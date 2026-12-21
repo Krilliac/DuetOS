@@ -913,6 +913,29 @@ void RefreshStatusText()
     ux::FormatNotesStatus(g_status_text, sizeof(g_status_text), name, g_dirty, lp.line, lp.col, g_len);
 }
 
+duetos::apps::settings::AppThemeSurface NotesSurface()
+{
+    const auto& th = duetos::drivers::video::ThemeCurrent();
+    const bool dark_theme = duetos::drivers::video::app_widgets::AppLuma(th.desktop_bg) <= 128U;
+    u32 raw_bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Notes)];
+    // Key dark vs light editor paper off the active theme's desktop luminance:
+    // dark themes (Duet, DuetAero, Slate10, Amber, HighContrast) can carry a
+    // light cream `role_client[Notes]` slot, which would force cream paper on
+    // a dark desktop. Fall back to the theme's dark client surface while
+    // keeping warm paper on light themes.
+    if (dark_theme && duetos::drivers::video::app_widgets::AppLuma(raw_bg) > 128U)
+    {
+        raw_bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
+        if (duetos::drivers::video::app_widgets::AppLuma(raw_bg) > 128U)
+        {
+            raw_bg = th.desktop_bg;
+        }
+    }
+    return duetos::apps::settings::ResolveAppThemeSurface(raw_bg, th.desktop_bg, th.console_fg, th.taskbar_accent,
+                                                          th.accent_peer, th.taskbar_bg, th.glass_alpha,
+                                                          th.aurora_wallpaper);
+}
+
 void DrawFindBar(u32 cx, u32 cy, u32 cw)
 {
     using duetos::drivers::video::FramebufferDrawString;
@@ -921,11 +944,7 @@ void DrawFindBar(u32 cx, u32 cy, u32 cw)
     if (!g.visible)
         return;
 
-    const auto& th = duetos::drivers::video::ThemeCurrent();
-    const u32 raw_bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Notes)];
-    const auto surf = duetos::apps::settings::ResolveAppThemeSurface(raw_bg, th.desktop_bg, th.console_fg,
-                                                                     th.taskbar_accent, th.accent_peer, th.taskbar_bg,
-                                                                     th.glass_alpha, th.aurora_wallpaper);
+    const auto surf = NotesSurface();
     const u32 kBarBg = surf.is_light ? 0x00D4D4C6U : surf.toolbar_bg;
     const u32 kBarBorder = surf.is_light ? 0x009C9C90U : surf.surface_line;
     const u32 kBoxBg = surf.is_light ? 0x00F6F6EEU : surf.surface_recess;
@@ -1007,10 +1026,7 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     RebindToolbarBounds(cx, cy, cw, ch);
     RefreshStatusText();
     const auto& th = duetos::drivers::video::ThemeCurrent();
-    const u32 raw_bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Notes)];
-    const auto surf = duetos::apps::settings::ResolveAppThemeSurface(raw_bg, th.desktop_bg, th.console_fg,
-                                                                     th.taskbar_accent, th.accent_peer, th.taskbar_bg,
-                                                                     th.glass_alpha, th.aurora_wallpaper);
+    const auto surf = NotesSurface();
     const u32 paper_bg = surf.is_light ? kPaperColour : surf.bg;
     const u32 ink_fg = surf.is_light ? kInkColour : surf.fg;
     const u32 status_bg = surf.is_light ? 0x00C8C8B8U : surf.footer_bg;

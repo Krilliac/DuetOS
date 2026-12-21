@@ -21,6 +21,10 @@ constexpr duetos::u32 kMaxTiles = 8;
 constexpr duetos::u32 kTileW = 58;
 constexpr duetos::u32 kTileH = 58;
 constexpr duetos::u32 kTileGap = 11;
+constexpr duetos::u32 kStartQuickChipCount = 4;
+constexpr duetos::u32 kStartQuickChipW = 92;
+constexpr duetos::u32 kStartQuickChipH = 22;
+constexpr duetos::u32 kStartQuickChipGap = 8;
 
 struct StartTile
 {
@@ -34,6 +38,7 @@ enum class StartHitKind : duetos::u8
     None = 0,
     Prompt = 1,
     Tile = 2,
+    QuickAsk = 3, // one-click Assistant starter chip below the prompt pill
 };
 
 struct StartHit
@@ -52,10 +57,19 @@ struct StartPage
 
     Rect WordmarkRect(const Rect& content) const;
     Rect PromptRect(const Rect& content) const;
+    Rect QuickChipRect(duetos::u32 i, const Rect& content) const;
     Rect TileRect(duetos::u32 i, const Rect& content) const;
     StartHit HitTest(const Rect& content, duetos::u32 cx, duetos::u32 cy) const;
     duetos::u32 TileAccentForPalette(duetos::u32 i, const tokens::BrowserPalette& pal) const;
+
+    static const char* QuickChipLabel(duetos::u32 i);
+    static const char* QuickChipQuery(duetos::u32 i);
 };
+
+// Paint the Start Page (wordmark + Ask/URL prompt + quick-ask chips + shortcut tiles)
+// with full Duet / DuetLight / DuetAero / DuetAeroLight palette cohesion.
+void PaintStartPage(const StartPage& page, const Rect& content, const tokens::BrowserPalette& pal,
+                    const StartHit& hoverHit);
 
 void StartPageSelfTest();
 

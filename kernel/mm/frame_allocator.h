@@ -136,6 +136,12 @@ void FreeContiguousFrames(PhysAddr base, u64 count);
 /// Diagnostic counters; cheap enough to read at any time.
 u64 TotalFrames();
 u64 FreeFramesCount();
+/// Boot-time frame-breakdown counters captured by `FrameAllocatorInit`.
+/// `HwReservedFrames()` covers firmware/ACPI/low-1MiB/MMIO/bitmap/MBI
+/// reservations; `KernelImageFrames()` covers the kernel ELF image
+/// (`.text`/`.rodata`/`.data`/`.bss` and optional embedded blob).
+u64 HwReservedFrames();
+u64 KernelImageFrames();
 /// Count free 4 KiB frames in the bitmap whose physical address is strictly
 /// less than `max_phys` (`max_phys == 0` returns `FreeFramesCount()`).
 /// Note: counts directly against `g_bitmap_frames` without clamping to

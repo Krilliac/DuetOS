@@ -5,13 +5,13 @@
 #include "util/string.h"
 
 /*
- * Assistant dock backend — LocalHeuristic self-test (Phase 2b §7/§8 Part B).
+ * Assistant dock backend — LocalHeuristic & AssistantSession boot self-test.
  *
- * Drives AssistantRespond for each fixed intent into a stack buffer and asserts
- * the reply carries the expected marker substring. Pure heuristic — no live
- * net/proc stack needed. Mirrors the priv-chrome self-test idiom: a `fail`
- * lambda emits a grep-able FAIL line + fires kBootSelftestFail, and a single
- * structural PASS sentinel is written via the raw serial path on all-pass.
+ * Validates both the legacy Phase 2b `AssistantRespond` contract AND the
+ * context-grounded `AssistantRespondWithContext` + `AssistantSession` features
+ * (HTML page summarization, link extraction, DNS/TLS error diagnostics, 0xFF /
+ * 256 KiB / 12*34 conversions, DuetOS shortcuts & commands, prompt history,
+ * word-wrap visual line layout, and logout scrub).
  */
 
 namespace duetos::apps::browser
@@ -20,7 +20,6 @@ namespace
 {
 using duetos::core::StrLen;
 
-// True if `needle` occurs anywhere in `hay` (both NUL-terminated).
 bool Contains(const char* hay, const char* needle)
 {
     if (hay == nullptr || needle == nullptr)
@@ -59,7 +58,7 @@ void AssistantHeuristicSelfTest()
         KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, c);
     };
 
-    char buf[128];
+    char buf[kAssistantMsgTextCap];
 
     // 1: help -> capability summary.
     AssistantRespond("help", buf, sizeof(buf));
@@ -93,7 +92,7 @@ void AssistantHeuristicSelfTest()
         return;
     }
 
-    // 5: "status" -> status request intent.
+    // 5: "status" -> status request intent (legacy 3-arg contract).
     AssistantRespond("status", buf, sizeof(buf));
     if (!Contains(buf, "status:requested"))
     {
@@ -109,7 +108,7 @@ void AssistantHeuristicSelfTest()
         return;
     }
 
-    // 7: unknown input -> fixed fallback pointing back at `help`.
+    // 7: unknown input -> honest local-mode fallback pointing back at `help`.
     AssistantRespond("brew me a coffee", buf, sizeof(buf));
     if (!Contains(buf, "Try `help`"))
     {
@@ -117,8 +116,88 @@ void AssistantHeuristicSelfTest()
         return;
     }
 
+    // 8: Page summarization + link extraction against real HTML context.
+    static constexpr char kSampleHtml[] =
+        "<html><head><title>Example Domain</title><script>var secret=1;</script></head>"
+        "<body><h1>Example Domain</h1><p>This domain is for documentation &amp; examples.</p>"
+        "<a href=\"/more\">Learn more</a></body></html>";
+    AssistantPageContext ctx{};
+    ctx.url = "https://example.com/";
+    ctx.title = "example.com";
+    ctx.html = kSampleHtml;
+    ctx.htmlLen = static_cast<duetos::u32>(sizeof(kSampleHtml) - 1u);
+    ctx.status = "[S] HTTP 200";
+    ctx.statusCode = 200u;
+    ctx.onStartPage = false;
+    ctx.renderReady = true;
+    ctx.isHttps = true;
+
+    AssistantRespondWithContext("summarize this page", ctx, buf, sizeof(buf));
+    if (!Contains(buf, "Example Domain") || !Contains(buf, "documentation & examples") || Contains(buf, "secret=1"))
+    {
+        fail(8);
+        return;
+    }
+
+    AssistantRespondWithContext("list links", ctx, buf, sizeof(buf));
+    if (!Contains(buf, "[Learn more]") || !Contains(buf, "https://example.com/more"))
+    {
+        fail(9);
+        return;
+    }
+
+    // 9: Inline base, unit, and expression evaluation.
+    AssistantRespondWithContext("0xFF", ctx, buf, sizeof(buf));
+    if (!Contains(buf, "255") || !Contains(buf, "0b11111111"))
+    {
+        fail(10);
+        return;
+    }
+    AssistantRespondWithContext("256 KiB", ctx, buf, sizeof(buf));
+    if (!Contains(buf, "262,144 bytes") || !Contains(buf, "0x40000"))
+    {
+        fail(11);
+        return;
+    }
+    AssistantRespondWithContext("12*34", ctx, buf, sizeof(buf));
+    if (!Contains(buf, "408"))
+    {
+        fail(12);
+        return;
+    }
+
+    // 10: Accurate DuetOS shortcut help & session history/scrub.
+    AssistantRespondWithContext("duetos shortcuts", ctx, buf, sizeof(buf));
+    if (!Contains(buf, "Alt+Space") || !Contains(buf, "Win+T"))
+    {
+        fail(13);
+        return;
+    }
+
+    static AssistantSession sess{};
+    sess.Scrub();
+    sess.SetInput("12*34");
+    char nav[256] = {};
+    if (sess.SubmitCurrentInput(ctx, nav, sizeof(nav), nullptr, 0u) != AssistantSubmitKind::HandledLocal ||
+        sess.inputLen != 0u || sess.messageCount < 3u)
+    {
+        fail(14);
+        return;
+    }
+    if (!sess.FeedKey(kAssistKeyArrowUp) || !Contains(sess.input, "12*34"))
+    {
+        fail(15);
+        return;
+    }
+    sess.Scrub();
+    if (sess.messageCount != 0u || sess.historyCount != 0u || sess.input[0] != '\0')
+    {
+        fail(16);
+        return;
+    }
+
     arch::SerialWrite("[assistant-heuristic-selftest] PASS (help/empty/null summary, open->navigate intent, "
-                      "status/arm?->status:requested, unknown->fallback)\n");
+                      "status/arm?->status:requested, page-summary+links, hex/KiB/math, shortcuts, session)\n");
 }
 
 } // namespace duetos::apps::browser

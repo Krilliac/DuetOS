@@ -54,14 +54,36 @@ inline u32 ShadowArgb(u8 atlas_a, u8 opacity, u32 colour)
     return (static_cast<u32>(a) << 24) | (colour & 0x00FFFFFFU);
 }
 
+// Bilinear-filtered atlas lookup in Q8 atlas coordinates `[0, kShadowAtlasSize << 8)`
+// so scaling a 32x32 shadow atlas to arbitrary bloom radii (16..28 px) produces
+// smooth gradients without concentric integer stair-stepping.
+inline u8 AtlasAlphaBilinearQ8(u32 ax_q8, u32 ay_q8)
+{
+    const u32 max_q8 = kShadowAtlasSize << 8;
+    if (ax_q8 >= max_q8 || ay_q8 >= max_q8)
+    {
+        return 0U;
+    }
+    const u32 x0 = ax_q8 >> 8;
+    const u32 y0 = ay_q8 >> 8;
+    const u32 fx = ax_q8 & 0xFFU;
+    const u32 fy = ay_q8 & 0xFFU;
+    const u32 a00 = AtlasAlpha(x0, y0);
+    const u32 a10 = AtlasAlpha(x0 + 1U, y0);
+    const u32 a01 = AtlasAlpha(x0, y0 + 1U);
+    const u32 a11 = AtlasAlpha(x0 + 1U, y0 + 1U);
+    const u32 top = (a00 * (256U - fx) + a10 * fx + 128U) >> 8;
+    const u32 bot = (a01 * (256U - fx) + a11 * fx + 128U) >> 8;
+    const u32 res = (top * (256U - fy) + bot * fy + 128U) >> 8;
+    return static_cast<u8>((res > 255U) ? 255U : res);
+}
+
 // Paint one of the four corner quadrants. (qx, qy) selects the
 // direction: (-1, -1) = TL, (+1, -1) = TR, (-1, +1) = BL,
 // (+1, +1) = BR. (cx, cy) is the corner-pixel anchor (just
 // outside the window). The atlas is sampled with (dx, dy) scaled
-// from [0, radius) to [0, kShadowAtlasSize) so any radius in
-// [4, 48] looks plausible. Uses a small stack row buffer and one
-// `FramebufferBlendRgba` per visible scanline to avoid O(radius^2)
-// per-pixel calls.
+// from [0, radius) to [0, kShadowAtlasSize) with Q8 bilinear
+// interpolation so any radius in [4, 48] looks smooth.
 void PaintCorner(i32 cx, i32 cy, u32 radius, u8 opacity, u32 colour, int qx, int qy, u32 fb_w, u32 fb_h)
 {
     constexpr u32 kMaxRadius = 48U;
@@ -88,14 +110,14 @@ void PaintCorner(i32 cx, i32 cy, u32 radius, u8 opacity, u32 colour, int qx, int
         {
             continue;
         }
-        const u32 ay = (dy * kShadowAtlasSize) / radius;
+        const u32 ay_q8 = (dy * (kShadowAtlasSize << 8)) / radius;
         bool any_nonzero = false;
         for (u32 col = 0; col < span_w; ++col)
         {
             const i32 px = clip_x0 + static_cast<i32>(col);
             const u32 dx = static_cast<u32>((qx > 0) ? (px - cx) : (cx - px));
-            const u32 ax = (dx * kShadowAtlasSize) / radius;
-            const u32 argb = ShadowArgb(AtlasAlpha(ax, ay), opacity, colour);
+            const u32 ax_q8 = (dx * (kShadowAtlasSize << 8)) / radius;
+            const u32 argb = ShadowArgb(AtlasAlphaBilinearQ8(ax_q8, ay_q8), opacity, colour);
             row_buf[col] = argb;
             if (argb != 0)
             {
@@ -180,30 +202,6 @@ void PaintHEdge(i32 x0, i32 ey, u32 w, u32 radius, u8 opacity, u32 colour, int q
     }
 }
 
-u32 IsqrtU64(u64 v)
-{
-    u64 r = 0U;
-    u64 bit = 1ULL << 30;
-    while (bit > v)
-    {
-        bit >>= 2;
-    }
-    while (bit != 0U)
-    {
-        if (v >= r + bit)
-        {
-            v -= r + bit;
-            r = (r >> 1) + bit;
-        }
-        else
-        {
-            r >>= 1;
-        }
-        bit >>= 2;
-    }
-    return static_cast<u32>(r);
-}
-
 // Paint one rounded corner quadrant of size `(cr + radius) x (cr + radius)`
 // around arc centre `(arc_cx, arc_cy)` in direction `(qx, qy)` in {-1, +1}^2.
 // Pixels inside the rounded interior (`dx^2 + dy^2 <= (cr - 1)^2`) are left
@@ -253,15 +251,17 @@ void PaintRoundedCorner(i32 arc_cx, i32 arc_cy, u32 cr, u32 radius, u8 opacity, 
                 row_buf[col] = 0U;
                 continue;
             }
-            const u32 dist = IsqrtU64(d2);
-            const u32 out_d = (dist > cr) ? (dist - cr) : 0U;
-            if (out_d >= radius)
+            const u32 dist_q8 = AaIsqrtU64(d2 << 16);
+            const u32 cr_q8 = cr << 8;
+            const u32 out_q8 = (dist_q8 > cr_q8) ? (dist_q8 - cr_q8) : 0U;
+            const u32 rad_q8 = radius << 8;
+            if (out_q8 >= rad_q8)
             {
                 row_buf[col] = 0U;
                 continue;
             }
-            const u32 ax = (out_d * kShadowAtlasSize) / radius;
-            const u32 argb = ShadowArgb(AtlasAlpha(ax, 0U), opacity, colour);
+            const u32 ax_q8 = (out_q8 * kShadowAtlasSize) / radius;
+            const u32 argb = ShadowArgb(AtlasAlphaBilinearQ8(ax_q8, 0U), opacity, colour);
             row_buf[col] = argb;
             if (argb != 0U)
             {

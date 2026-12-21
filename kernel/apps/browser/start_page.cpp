@@ -31,10 +31,10 @@ void AddTile(StartPage& p, const char* label, const char* url, u32 accent)
 void StartPage::InitDefault()
 {
     tileCount = 0;
-    AddTile(*this, "Home", "https://duetos.dev", tokens::kAccentTeal);
-    AddTile(*this, "Docs", "https://duetos.dev/docs", tokens::kAccentAmber);
+    AddTile(*this, "Home", "https://example.com", tokens::kAccentTeal);
+    AddTile(*this, "Docs", "https://lite.duckduckgo.com/lite/", tokens::kAccentAmber);
     AddTile(*this, "GitHub", "https://github.com/Krilliac/DuetOS", 0x005B8DEF);
-    AddTile(*this, "Wiki", "https://duetos.dev/wiki", 0x002F9E78);
+    AddTile(*this, "Wiki", "https://en.wikipedia.org/wiki/Main_Page", 0x002F9E78);
     AddTile(*this, "+ Pin", "", tokens::kInkDim);
 }
 
@@ -52,6 +52,33 @@ Rect StartPage::PromptRect(const Rect& content) const
     return Rect{content.x + (content.w - w) / 2, content.y + content.h * 38 / 100, w, h};
 }
 
+Rect StartPage::QuickChipRect(u32 i, const Rect& content) const
+{
+    if (i >= kStartQuickChipCount || content.w < 240u || content.h < 320u)
+    {
+        return Rect{0u, 0u, 0u, 0u};
+    }
+    const Rect pr = PromptRect(content);
+    const Rect tr = TileRect(0u, content);
+    const u32 y = pr.y + pr.h + 10u;
+    if (y + kStartQuickChipH + 8u > tr.y)
+    {
+        return Rect{0u, 0u, 0u, 0u};
+    }
+    const u32 availW = (content.w > 24u) ? (content.w - 24u) : content.w;
+    const u32 maxPerChip = (availW > (kStartQuickChipCount - 1u) * kStartQuickChipGap)
+                               ? ((availW - (kStartQuickChipCount - 1u) * kStartQuickChipGap) / kStartQuickChipCount)
+                               : 0u;
+    if (maxPerChip < 48u)
+    {
+        return Rect{0u, 0u, 0u, 0u};
+    }
+    const u32 chipW = (maxPerChip < kStartQuickChipW) ? maxPerChip : kStartQuickChipW;
+    const u32 totalW = kStartQuickChipCount * chipW + (kStartQuickChipCount - 1u) * kStartQuickChipGap;
+    const u32 startX = content.x + ((content.w > totalW) ? ((content.w - totalW) / 2u) : 0u);
+    return Rect{startX + i * (chipW + kStartQuickChipGap), y, chipW, kStartQuickChipH};
+}
+
 Rect StartPage::TileRect(u32 i, const Rect& content) const
 {
     const u32 n = tileCount ? tileCount : 1;
@@ -64,18 +91,56 @@ Rect StartPage::TileRect(u32 i, const Rect& content) const
 StartHit StartPage::HitTest(const Rect& content, u32 cx, u32 cy) const
 {
     if (PromptRect(content).Contains(cx, cy))
+    {
         return StartHit{StartHitKind::Prompt, 0};
+    }
+    for (u32 i = 0; i < kStartQuickChipCount; ++i)
+    {
+        const Rect cr = QuickChipRect(i, content);
+        if (cr.w > 0u && cr.Contains(cx, cy))
+        {
+            return StartHit{StartHitKind::QuickAsk, i};
+        }
+    }
     for (u32 i = 0; i < tileCount; ++i)
+    {
         if (TileRect(i, content).Contains(cx, cy))
+        {
             return StartHit{StartHitKind::Tile, i};
+        }
+    }
     return StartHit{StartHitKind::None, 0};
 }
 
 u32 StartPage::TileAccentForPalette(u32 i, const tokens::BrowserPalette& pal) const
 {
     if (i >= tileCount)
+    {
         return pal.ink_dim;
+    }
     return tokens::AdaptAccent(tiles[i].accent, pal);
+}
+
+const char* StartPage::QuickChipLabel(u32 i)
+{
+    static constexpr const char* kLabels[kStartQuickChipCount] = {
+        "Shortcuts",
+        "Commands",
+        "0xFF / Math",
+        "Welcome",
+    };
+    return (i < kStartQuickChipCount) ? kLabels[i] : "";
+}
+
+const char* StartPage::QuickChipQuery(u32 i)
+{
+    static constexpr const char* kQueries[kStartQuickChipCount] = {
+        "duetos shortcuts",
+        "shell commands",
+        "0xFF",
+        "open welcome",
+    };
+    return (i < kStartQuickChipCount) ? kQueries[i] : "help";
 }
 
 } // namespace duetos::apps::browser

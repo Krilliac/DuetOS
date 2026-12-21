@@ -551,10 +551,14 @@ void RegisterHeartbeatKstats()
         LogWithValue(LogLevel::Info, "kheartbeat", "heap_frees_delta", heap_frees_delta);
         LogWithValue(LogLevel::Info, "kheartbeat", "frames_free", mm::FreeFramesCount());
         LogWithValue(LogLevel::Info, "kheartbeat", "heartbeat_beat_ticks", beat_ticks);
-        // Translator overhead snapshot. Raw TSC counts — the reader
-        // divides by host TSC Hz to get ns. See translate.h for
-        // the rationale (no reliable TSC→ns calibration yet).
-        ::duetos::subsystems::translation::TranslatorOverheadDump();
+        // Translator overhead snapshot. Match the Info-level kheartbeat
+        // telemetry above: emit only when the runtime log threshold allows
+        // Info (debug builds or explicit `loglevel i`/`d`), preventing
+        // unconditional raw-serial zero-count spam every 5 s on release boots.
+        if (GetLogThreshold() <= LogLevel::Info)
+        {
+            ::duetos::subsystems::translation::TranslatorOverheadDump();
+        }
         // System CPU-busy fraction, since boot. total_ticks is the
         // raw 100 Hz timer count; idle_ticks is the subset spent in
         // the idle task (priority == Idle). 100 - idle/total = busy%.

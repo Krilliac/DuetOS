@@ -19,6 +19,7 @@
 #include "drivers/video/notify.h"
 #include "drivers/video/theme.h"
 #include "mm/frame_allocator.h"
+#include "mm/kheap.h"
 #include "sched/loadavg.h"
 #include "sched/sched.h"
 #include "security/auth.h"
@@ -426,6 +427,7 @@ struct Row
 {
     duetos::u64 task_id;
     duetos::u64 ticks_run;
+    duetos::u64 delta_ticks; // ticks run in the latest ~1 s sample window
     duetos::u64 owner_pid;
     char name[24];
     duetos::u32 mapped_kib; // per-process mapped user pages × 4 KiB
@@ -458,9 +460,27 @@ constinit duetos::u32 g_row_count = 0;     // valid rows in g_rows
 constinit duetos::u32 g_raw_row_count = 0; // pre-filter row count
 Row g_rows[kMaxRows];                      // last snapshot
 constinit ux::QueryBuffer<32> g_filter = {};
-constinit duetos::u64 g_total_ticks_snap = 1; // for CPU% denominator
+constinit duetos::u64 g_total_ticks_snap = 1; // for fallback CPU% denominator
 constinit duetos::u64 g_idle_ticks_snap = 0;
 constinit duetos::u64 g_kill_target_pid = 0; // pending kill-confirm
+
+// Per-task delta CPU% baseline updated at 1 Hz (kSampleIntervalTicks).
+// Eliminates stale since-boot averages so live busy processes rise immediately
+// and quiescent boot tasks settle to 0.0%.
+struct TaskTickBaseline
+{
+    duetos::u64 task_id;
+    duetos::u64 ticks_run;
+    duetos::u64 last_delta;
+};
+TaskTickBaseline g_task_baselines[kMaxRows];
+constinit duetos::u32 g_task_baseline_count = 0;
+constinit duetos::u64 g_delta_prev_total = 0;
+constinit duetos::u64 g_delta_prev_idle = 0;
+constinit duetos::u64 g_delta_last_tick = 0;
+constinit duetos::u64 g_delta_total_ticks = 1;
+constinit duetos::u64 g_delta_idle_ticks = 0;
+constinit bool g_have_delta = false;
 
 // View tabs. PROCESSES is the per-task list; PERFORMANCE is the
 // system-wide line-graph view (Windows Resource Monitor-style).
@@ -930,14 +950,17 @@ void RefreshTaskmanStatus()
         put(" processes  |  ");
         put_num(g_row_count);
         put(" threads  |  CPU ");
-        const duetos::u64 nonidle = g_total_ticks_snap > g_idle_ticks_snap ? g_total_ticks_snap - g_idle_ticks_snap : 0;
-        FmtCpuPercent(nonidle, g_total_ticks_snap, num, sizeof(num) - 1);
+        const duetos::u64 cpu_denom = g_have_delta ? g_delta_total_ticks : g_total_ticks_snap;
+        const duetos::u64 cpu_idle = g_have_delta ? g_delta_idle_ticks : g_idle_ticks_snap;
+        const duetos::u64 nonidle = (cpu_denom > cpu_idle) ? (cpu_denom - cpu_idle) : 0;
+        FmtCpuPercent(nonidle, cpu_denom, num, sizeof(num) - 1);
         TrimSpaces(num);
         put(num);
         put("%  |  Memory ");
-        const duetos::u64 total_mib = (duetos::mm::TotalFrames() * 4ull) / 1024ull;
-        const duetos::u64 free_mib = (duetos::mm::FreeFramesCount() * 4ull) / 1024ull;
-        put_num(total_mib > free_mib ? total_mib - free_mib : 0);
+        const auto mem_st = duetos::mm::SystemMemoryStatsRead();
+        const duetos::u64 total_mib = mem_st.total_bytes >> 20;
+        const duetos::u64 used_mib = mem_st.active_used_bytes >> 20;
+        put_num(used_mib);
         put(" / ");
         put_num(total_mib);
         put(" MiB");
@@ -1095,14 +1118,21 @@ void FmtCpuPercent(duetos::u64 num_ticks, duetos::u64 denom_ticks, char* out, du
     out[o] = '\0';
 }
 
-// SchedEnumerate callback: copy the task info into g_rows[].
+// SchedEnumerate callback: copy non-idle tasks into g_rows[].
+// Per-CPU idle threads (idle-bsp, idle-ap1..N) run at TaskPriority::Idle and
+// represent unused CPU capacity rather than busy processes; excluding them
+// keeps the Processes table focused on actual workloads (idle % is shown in
+// the aggregate CPU readout and Performance tab).
 void OnEnumTask(const duetos::sched::SchedTaskInfo& info, void* /*cookie*/)
 {
+    if (info.priority == static_cast<duetos::u8>(duetos::sched::TaskPriority::Idle))
+        return;
     if (g_row_count >= kMaxRows)
         return;
     Row& r = g_rows[g_row_count++];
     r.task_id = info.id;
     r.ticks_run = info.ticks_run;
+    r.delta_ticks = 0;
     r.owner_pid = info.has_process ? info.owner_pid : 0;
     r.mapped_kib = info.mapped_pages * 4u; // pages × 4 KiB/page
     r.state = info.state;
@@ -1162,6 +1192,8 @@ bool RowLess(const Row& a, const Row& b, SortMode m)
     {
     case SortMode::Cpu:
     {
+        if (g_have_delta && a.delta_ticks != b.delta_ticks)
+            return g_sort_asc ? a.delta_ticks < b.delta_ticks : a.delta_ticks > b.delta_ticks;
         if (a.ticks_run != b.ticks_run)
             return g_sort_asc ? a.ticks_run < b.ticks_run : a.ticks_run > b.ticks_run;
         return a.task_id < b.task_id;
@@ -1268,6 +1300,70 @@ void FilterRowsInPlace()
     g_row_count = write;
 }
 
+void UpdateTaskCpuDeltas(const duetos::sched::SchedStats& stats)
+{
+    const duetos::u64 now = duetos::arch::TimerTicks();
+    const bool window_due =
+        (g_delta_last_tick == 0) || (now >= g_delta_last_tick && (now - g_delta_last_tick) >= kSampleIntervalTicks);
+    if (window_due)
+    {
+        const bool had_prev = (g_delta_prev_total != 0 && stats.total_ticks > g_delta_prev_total);
+        if (had_prev)
+        {
+            const duetos::u64 dt = stats.total_ticks - g_delta_prev_total;
+            const duetos::u64 di =
+                (stats.idle_ticks > g_delta_prev_idle) ? (stats.idle_ticks - g_delta_prev_idle) : 0ULL;
+            g_delta_total_ticks = (dt == 0) ? 1ULL : dt;
+            g_delta_idle_ticks = (di > dt) ? dt : di;
+            g_have_delta = true;
+        }
+        TaskTickBaseline next_base[kMaxRows]{};
+        duetos::u32 next_count = 0;
+        for (duetos::u32 i = 0; i < g_row_count && next_count < kMaxRows; ++i)
+        {
+            duetos::u64 prev_t = 0;
+            bool found = false;
+            for (duetos::u32 j = 0; j < g_task_baseline_count; ++j)
+            {
+                if (g_task_baselines[j].task_id == g_rows[i].task_id)
+                {
+                    prev_t = g_task_baselines[j].ticks_run;
+                    found = true;
+                    break;
+                }
+            }
+            const duetos::u64 dt =
+                (had_prev && found && g_rows[i].ticks_run >= prev_t) ? (g_rows[i].ticks_run - prev_t) : 0ULL;
+            g_rows[i].delta_ticks = dt;
+            next_base[next_count++] = TaskTickBaseline{g_rows[i].task_id, g_rows[i].ticks_run, dt};
+        }
+        for (duetos::u32 i = 0; i < next_count; ++i)
+            g_task_baselines[i] = next_base[i];
+        g_task_baseline_count = next_count;
+        g_delta_prev_total = stats.total_ticks;
+        g_delta_prev_idle = stats.idle_ticks;
+        g_delta_last_tick = now;
+    }
+    else if (g_have_delta)
+    {
+        // Reuse the most recent 1 s window's delta between sample ticks so
+        // rapid redraws (hover/scroll) never flicker CPU% to 0.0%.
+        for (duetos::u32 i = 0; i < g_row_count; ++i)
+        {
+            duetos::u64 dt = 0;
+            for (duetos::u32 j = 0; j < g_task_baseline_count; ++j)
+            {
+                if (g_task_baselines[j].task_id == g_rows[i].task_id)
+                {
+                    dt = g_task_baselines[j].last_delta;
+                    break;
+                }
+            }
+            g_rows[i].delta_ticks = dt;
+        }
+    }
+}
+
 void RebuildSnapshot()
 {
     g_row_count = 0;
@@ -1276,6 +1372,7 @@ void RebuildSnapshot()
     const auto stats = duetos::sched::SchedStatsRead();
     g_total_ticks_snap = stats.total_ticks == 0 ? 1 : stats.total_ticks;
     g_idle_ticks_snap = stats.idle_ticks;
+    UpdateTaskCpuDeltas(stats);
     SortRows();
     FilterRowsInPlace();
     g_selected = ux::ClampSelection(g_selected, g_row_count);
@@ -1305,10 +1402,8 @@ void MaybeSampleHistory()
         cpu_tenths = static_cast<duetos::u16>(t);
     }
 
-    const duetos::u64 total = duetos::mm::TotalFrames();
-    const duetos::u64 freef = duetos::mm::FreeFramesCount();
-    const duetos::u64 used = (total > freef) ? total - freef : 0;
-    duetos::u64 m = (total == 0) ? 0 : (used * 1000ull) / total;
+    const auto mem_st = duetos::mm::SystemMemoryStatsRead();
+    duetos::u64 m = (mem_st.total_bytes == 0) ? 0 : (mem_st.active_used_bytes * 1000ull) / mem_st.total_bytes;
     if (m > 1000ull)
         m = 1000ull;
     const duetos::u16 mem_tenths = static_cast<duetos::u16>(m);
@@ -1340,15 +1435,16 @@ void DrawStatLine(duetos::u32 cx, duetos::u32 cy, duetos::u32 fg, duetos::u32 st
 
     char num_cpu[8];
     char num_idle[8];
-    const duetos::u64 nonidle = g_total_ticks_snap > g_idle_ticks_snap ? g_total_ticks_snap - g_idle_ticks_snap : 0;
-    FmtCpuPercent(nonidle, g_total_ticks_snap, num_cpu, sizeof(num_cpu) - 1);
-    FmtCpuPercent(g_idle_ticks_snap, g_total_ticks_snap, num_idle, sizeof(num_idle) - 1);
+    const duetos::u64 cpu_denom = g_have_delta ? g_delta_total_ticks : g_total_ticks_snap;
+    const duetos::u64 cpu_idle = g_have_delta ? g_delta_idle_ticks : g_idle_ticks_snap;
+    const duetos::u64 nonidle = (cpu_denom > cpu_idle) ? (cpu_denom - cpu_idle) : 0;
+    FmtCpuPercent(nonidle, cpu_denom, num_cpu, sizeof(num_cpu) - 1);
+    FmtCpuPercent(cpu_idle, cpu_denom, num_idle, sizeof(num_idle) - 1);
     char num_free[8];
     char num_total[8];
-    const duetos::u64 free_kib = duetos::mm::FreeFramesCount() * 4ull; // 4 KiB / frame
-    const duetos::u64 total_kib = duetos::mm::TotalFrames() * 4ull;
-    FmtU64Right(free_kib / 1024ull, num_free, sizeof(num_free) - 1); // MiB
-    FmtU64Right(total_kib / 1024ull, num_total, sizeof(num_total) - 1);
+    const auto mem_st = duetos::mm::SystemMemoryStatsRead();
+    FmtU64Right(mem_st.available_bytes >> 20, num_free, sizeof(num_free) - 1); // MiB available
+    FmtU64Right(mem_st.total_bytes >> 20, num_total, sizeof(num_total) - 1);
     char num_tasks[6];
     FmtU64Right(g_row_count, num_tasks, sizeof(num_tasks) - 1);
 
@@ -1576,7 +1672,10 @@ void DrawRows(duetos::u32 cx, duetos::u32 cy, duetos::u32 cw, duetos::u32 ch, du
         FmtU64Right(r.threads, col_threads, 3);
         FmtStrLeft(r.name, col_name, kColName);
         FmtStrLeft(StateGlyph(r.state), col_state, kColState);
-        FmtCpuPercent(r.ticks_run, g_total_ticks_snap, col_cpu, kColCpu);
+        if (g_have_delta)
+            FmtCpuPercent(r.delta_ticks, g_delta_total_ticks, col_cpu, kColCpu);
+        else
+            FmtCpuPercent(r.ticks_run, g_total_ticks_snap, col_cpu, kColCpu);
         FmtU64Right(r.ticks_run, col_ticks, kColTicks);
         // MEM: show KiB if < 9999, else show "  NNN K" style.
         // Kernel-only tasks (no user AS) show " ----".
@@ -1975,22 +2074,24 @@ void DrawPerformance(duetos::u32 cx, duetos::u32 cy, duetos::u32 cw, duetos::u32
     o = 0;
     fmt_tenths(cur_mem, cur_buf);
     fmt_tenths(peak_mem, peak_buf);
-    const duetos::u64 total = duetos::mm::TotalFrames();
-    const duetos::u64 freef = duetos::mm::FreeFramesCount();
-    const duetos::u64 used_kib = (total > freef) ? (total - freef) * 4ull : 0;
+    const auto mem_st = duetos::mm::SystemMemoryStatsRead();
     char num_used[10];
     char num_total[10];
-    FmtU64Right(used_kib / 1024ull, num_used, 5);
-    FmtU64Right(total * 4ull / 1024ull, num_total, 5);
-    append("MEM  cur ");
+    char num_pool_free[10];
+    FmtU64Plain(mem_st.active_used_bytes >> 20, num_used, sizeof(num_used));
+    FmtU64Plain(mem_st.total_bytes >> 20, num_total, sizeof(num_total));
+    FmtU64Plain(mem_st.heap_cached_bytes >> 20, num_pool_free, sizeof(num_pool_free));
+    append("MEM ");
     append(cur_buf);
-    append("  peak ");
+    append(" pk ");
     append(peak_buf);
     append("  ");
     append(num_used);
     append("/");
     append(num_total);
-    append(" MIB");
+    append("M (pool ");
+    append(num_pool_free);
+    append("M free)");
     line[o] = '\0';
     FramebufferDrawString(gx + kColPad, list_y + stack_h + 2, line, p.aurora ? p.ink_2 : fg_mem, list_bg);
     DrawSparkline(gx + kColPad, list_y + stack_h + lbl_h, gw - 2 * kColPad, graph_h, fg_mem, grid, frame, fill, false);
@@ -2627,6 +2728,21 @@ void TaskmanSelfTest()
     const duetos::u32 saved_first_visible = g_first_visible;
     const SortMode saved_mode = g_sort;
     const bool saved_asc = g_sort_asc;
+    const bool saved_have_delta = g_have_delta;
+    g_have_delta = false;
+
+    // Verify per-CPU idle tasks are filtered out by OnEnumTask.
+    {
+        g_row_count = 0;
+        duetos::sched::SchedTaskInfo idle_info{};
+        idle_info.id = 99;
+        idle_info.name = "idle-ap1";
+        idle_info.ticks_run = 99999;
+        idle_info.priority = static_cast<duetos::u8>(duetos::sched::TaskPriority::Idle);
+        OnEnumTask(idle_info, nullptr);
+        if (g_row_count != 0)
+            fail(24);
+    }
 
     g_row_count = 4;
     auto fill = [](Row& r, duetos::u64 id, duetos::u64 pid, const char* name, duetos::u64 ticks, duetos::u8 state,
@@ -2640,6 +2756,7 @@ void TaskmanSelfTest()
             r.name[o] = name[o];
         r.name[o] = '\0';
         r.ticks_run = ticks;
+        r.delta_ticks = ticks;
         r.mapped_kib = mem_kib;
         r.state = state;
         r.priority = 0;
@@ -2806,6 +2923,7 @@ void TaskmanSelfTest()
     g_row_count = saved_count;
     g_sort = saved_mode;
     g_sort_asc = saved_asc;
+    g_have_delta = saved_have_delta;
 
     // Pass D: drive a synthetic click on the REFRESH toolbar
     // button (kBtnRefresh slot) via the WidgetGroup dispatch
@@ -2912,6 +3030,7 @@ void TaskmanSelfTest()
         g_rows[i] = saved[i];
     g_sort = saved_mode;
     g_sort_asc = saved_asc;
+    g_have_delta = saved_have_delta;
 
     g_self_test_passed = pass;
     if (pass)

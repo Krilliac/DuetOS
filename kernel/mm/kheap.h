@@ -72,6 +72,71 @@ struct KernelHeapStats
     u64 routed_cached_free_bytes; ///< Bytes parked free in route caches (freelists + magazines).
 };
 
+/// System-wide physical memory breakdown combining the PMM frame allocator
+/// and the kernel heap pool so UIs (Top Strip, Task Manager, System Monitor,
+/// Desktop Gadgets) report honest live usage rather than counting the empty
+/// pre-reserved kheap freelist as "used RAM".
+///
+/// Exact partition invariant:
+///   hw_reserved_bytes + kernel_image_bytes + heap_used_bytes +
+///   heap_cached_bytes + direct_pages_bytes + free_frames_bytes == total_bytes
+/// (up to any sub-page rounding when pool_bytes is not page-aligned).
+struct SystemMemoryStats
+{
+    u64 total_bytes;        ///< Total hardware RAM covered by PMM (TotalFrames * 4 KiB).
+    u64 hw_reserved_bytes;  ///< Firmware/BIOS/UEFI/ACPI/low-1MiB/MMIO/bitmap reservations.
+    u64 kernel_image_bytes; ///< Kernel ELF (.text/.rodata/.data/.bss + optional blob).
+    u64 heap_pool_bytes;    ///< Total contiguous PMM pool carved for kheap (e.g. 128 MiB).
+    u64 heap_used_bytes;    ///< Live bytes allocated inside kheap (excl. cached slab free).
+    u64 heap_cached_bytes;  ///< Free reusable bytes inside kheap freelist/bins/slab caches.
+    u64 direct_pages_bytes; ///< Direct PMM allocations (FB shadow/backdrop, stacks, DMA, user pages).
+    u64 free_frames_bytes;  ///< Unallocated PMM frames (FreeFramesCount * 4 KiB).
+    u64 active_used_bytes;  ///< Live RAM in use: kernel_image + heap_used + direct_pages.
+    u64 available_bytes;    ///< Reclaimable/free RAM: free_frames + heap_cached.
+};
+
+/// Pure freestanding calculation of `SystemMemoryStats` from raw PMM frame
+/// counts and a `KernelHeapStats` snapshot. Host-testable with zero globals.
+[[nodiscard]] constexpr SystemMemoryStats ComputeSystemMemoryStats(u64 total_frames, u64 free_frames,
+                                                                   u64 hw_reserved_frames, u64 kernel_image_frames,
+                                                                   const KernelHeapStats& heap) noexcept
+{
+    constexpr u64 kPageBytes = 4096ULL;
+    const u64 total_bytes = total_frames * kPageBytes;
+    const u64 free_frames_bytes = free_frames * kPageBytes;
+    const u64 hw_reserved_bytes = hw_reserved_frames * kPageBytes;
+    const u64 kernel_image_bytes = kernel_image_frames * kPageBytes;
+
+    const u64 heap_pool_bytes = heap.pool_bytes;
+    const u64 cached_slab =
+        (heap.routed_cached_free_bytes <= heap.used_bytes) ? heap.routed_cached_free_bytes : heap.used_bytes;
+    const u64 heap_used_bytes = heap.used_bytes - cached_slab;
+    const u64 heap_cached_bytes = heap.free_bytes + cached_slab;
+
+    const u64 pmm_allocated_bytes = (total_bytes > free_frames_bytes) ? (total_bytes - free_frames_bytes) : 0ULL;
+    const u64 fixed_bytes = hw_reserved_bytes + kernel_image_bytes + heap_pool_bytes;
+    const u64 direct_pages_bytes = (pmm_allocated_bytes > fixed_bytes) ? (pmm_allocated_bytes - fixed_bytes) : 0ULL;
+
+    const u64 active_used_bytes = kernel_image_bytes + heap_used_bytes + direct_pages_bytes;
+    const u64 available_bytes = free_frames_bytes + heap_cached_bytes;
+
+    return SystemMemoryStats{
+        .total_bytes = total_bytes,
+        .hw_reserved_bytes = hw_reserved_bytes,
+        .kernel_image_bytes = kernel_image_bytes,
+        .heap_pool_bytes = heap_pool_bytes,
+        .heap_used_bytes = heap_used_bytes,
+        .heap_cached_bytes = heap_cached_bytes,
+        .direct_pages_bytes = direct_pages_bytes,
+        .free_frames_bytes = free_frames_bytes,
+        .active_used_bytes = active_used_bytes,
+        .available_bytes = available_bytes,
+    };
+}
+
+/// Snapshot of system-wide physical + heap memory breakdown.
+SystemMemoryStats SystemMemoryStatsRead();
+
 /// Carve a contiguous pool out of the physical frame allocator and seed the
 /// freelist. Panics on failure — boot can't continue without a heap.
 void KernelHeapInit();

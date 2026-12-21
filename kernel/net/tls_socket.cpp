@@ -457,8 +457,8 @@ bool RunRevocationDecision(TlsSocketState* s, HandshakeVerifyCtx* vctx)
     }
     if (info.state != TlsRevocationState::Good)
     {
-        KLOG_WARN_S("net/tls-sock", "revocation soft-fail (connection allowed)", "reason",
-                    info.reason != nullptr ? info.reason : TlsRevocationStateName(info.state));
+        KLOG_DEBUG_S("net/tls-sock", "revocation soft-fail (connection allowed)", "reason",
+                     info.reason != nullptr ? info.reason : TlsRevocationStateName(info.state));
     }
     return true;
 }
@@ -1543,6 +1543,8 @@ i32 TlsSocketConnect(TlsSocketState* s, const char* host, u32 ip_be, u16 port)
     if (!SocketConnect(static_cast<u32>(idx), peer, port))
     {
         KLOG_WARN("net/tls-sock", "connect: TCP connect failed");
+        s->conn.state = State::Failed;
+        s->conn.err = "TCP connect failed";
         SocketRelease(static_cast<u32>(idx));
         return -1;
     }

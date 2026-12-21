@@ -12,11 +12,14 @@ namespace
 
 using arch::SerialWrite;
 
-// 4× supersample → 16 subpixel rows per output row. Each subpixel
-// that's "inside" the outline contributes 1 to the per-pixel
-// coverage count; final alpha = count * 255 / (kSS * kSS).
-constexpr u32 kSS = 4;
-constexpr u32 kSSSquared = kSS * kSS;
+// 8x vertical supersample combined with Q6 (64-step) analytic horizontal span
+// coverage per subrow -> 512 subpixel levels mapped smoothly into 0..255 alpha
+// (16x finer grayscale gradation than the previous 4x4 grid, eliminating jagged
+// diagonal stems and curves in TTF titles, labels, and calculator numerals).
+constexpr u32 kSS = 8;
+constexpr u32 kHSubBits = 6; // 64 horizontal substeps per output pixel
+constexpr u32 kHSubSteps = 1U << kHSubBits;
+constexpr u32 kCoverMax = kSS * kHSubSteps; // 512 -> shift >> 9 for / 512
 
 // Max per-glyph edge count. Chrome glyphs have well under 200 edges
 // each at 4× supersample; at higher counts the rasterizer truncates
@@ -259,41 +262,54 @@ void RasterizeEdgesIntoCoverage(u8* dst, u32 width, u32 height)
                 }
                 isect[j] = v;
             }
-            // Fill spans pairwise.
+            // Fill spans pairwise using exact Q6 (1/64 px) horizontal coverage.
+            // `isect` is in Q16.16 supersample-pixel X units (1 output px =
+            // kSS * 65536 = 8 * 65536 = 524288; `>> 13` maps to 64 units/px).
+            const i32 max_x_q6 = static_cast<i32>(width << kHSubBits);
             for (u32 k = 0; k + 1 < ic; k += 2)
             {
-                // Convert Q16.16 supersample-pixel X into output-pixel X.
-                const i32 x0 = isect[k] >> 16;
-                const i32 x1 = isect[k + 1] >> 16;
-                const i32 px0 = (x0 < 0) ? 0 : (x0 / static_cast<i32>(kSS));
-                const i32 px1_inc = (x1 + static_cast<i32>(kSS) - 1) / static_cast<i32>(kSS);
-                const u32 px_start = static_cast<u32>(px0);
-                u32 px_end = static_cast<u32>(px1_inc);
+                i32 x0_q6 = isect[k] >> 13;
+                i32 x1_q6 = isect[k + 1] >> 13;
+                if (x1_q6 <= 0 || x0_q6 >= max_x_q6)
+                {
+                    continue;
+                }
+                if (x0_q6 < 0)
+                {
+                    x0_q6 = 0;
+                }
+                if (x1_q6 > max_x_q6)
+                {
+                    x1_q6 = max_x_q6;
+                }
+                const u32 px_start = static_cast<u32>(x0_q6 >> kHSubBits);
+                u32 px_end = static_cast<u32>((x1_q6 + static_cast<i32>(kHSubSteps) - 1) >> kHSubBits);
                 if (px_end > width)
+                {
                     px_end = width;
+                }
                 for (u32 px = px_start; px < px_end; ++px)
                 {
-                    // Each subpixel column we step into adds 1 to row_cover.
-                    // For partial coverage at the span ends, count the actual
-                    // number of subpixel columns inside [x0, x1).
-                    const i32 col_lo = static_cast<i32>(px) * static_cast<i32>(kSS);
-                    const i32 col_hi = col_lo + static_cast<i32>(kSS);
-                    const i32 lo = (x0 > col_lo) ? x0 : col_lo;
-                    const i32 hi = (x1 < col_hi) ? x1 : col_hi;
+                    const i32 col_lo = static_cast<i32>(px << kHSubBits);
+                    const i32 col_hi = col_lo + static_cast<i32>(kHSubSteps);
+                    const i32 lo = (x0_q6 > col_lo) ? x0_q6 : col_lo;
+                    const i32 hi = (x1_q6 < col_hi) ? x1_q6 : col_hi;
                     if (hi > lo)
+                    {
                         row_cover[px] += static_cast<u16>(hi - lo);
+                    }
                 }
             }
         }
-        // Convert accumulated counts (max kSSSquared per pixel, since
-        // the per-subrow span overlap can never exceed kSS) to alpha.
-        const u32 denom = kSSSquared;
+        // Convert accumulated coverage (0..512) to 8-bit alpha via rounded shift.
         for (u32 px = 0; px < width; ++px)
         {
             u32 cov = row_cover[px];
-            if (cov > denom)
-                cov = denom;
-            dst[y * width + px] = static_cast<u8>((cov * 255u + denom / 2u) / denom);
+            if (cov > kCoverMax)
+            {
+                cov = kCoverMax;
+            }
+            dst[y * width + px] = static_cast<u8>((cov * 255U + (kCoverMax / 2U)) >> 9);
         }
     }
 }
@@ -366,7 +382,7 @@ bool TtfRenderGlyph(const TtfFont& font, u32 codepoint, u32 pixel_height, u8* ds
     // in a line samples against the same output-pixel grid. The extra row
     // on either side is an AA guard and cancels out during compositing via
     // `out->ascent` below.
-    const i32 origin_x_q16 = -static_cast<i32>(glyph.x_min) * px_to_q16_scale + (1 << 16); // +1 px margin
+    const i32 origin_x_q16 = -static_cast<i32>(glyph.x_min) * px_to_q16_scale + static_cast<i32>(kSS << 14);
     const i32 baseline_q16 = static_cast<i32>(raster_ascent * kSS * 65536u);
     const i32 origin_y_q16 = 0; // unused for flip_y=true path
 
@@ -428,8 +444,8 @@ bool TtfRasterSelfTest()
     constinit static u8 dst[64 * 64];
     const u32 px_h = 32;
     const i32 scale = static_cast<i32>(((static_cast<u64>(px_h) * 65536ULL) / f.units_per_em) * kSS);
-    const i32 origin_x_q16 = -static_cast<i32>(g.x_min) * scale + (1 << 16);
-    const i32 ymax_q16 = static_cast<i32>(g.y_max) * scale + (1 << 16);
+    const i32 origin_x_q16 = -static_cast<i32>(g.x_min) * scale + static_cast<i32>(kSS << 14);
+    const i32 ymax_q16 = static_cast<i32>(g.y_max) * scale + static_cast<i32>(kSS << 14);
 
     g_edge_count = 0;
     WalkContour(g.points, 0, 3, scale, origin_x_q16, 0, ymax_q16, /*flip_y=*/true);
@@ -468,11 +484,11 @@ constinit TtfPoint g_glyph_pts[1024]{};
 constinit u16 g_glyph_endpoints[64]{};
 
 // Composite `cover` (one u8 per pixel, alpha 0..255) into the
-// framebuffer at (`dx`, `dy`) using `fg` as the ink. Per-pixel
-// src-over via the existing `FramebufferBlendFill` (1×1 rect).
-// Slow but correct; chrome paint paths can afford it. For larger
-// glyph counts a blit-coverage primitive in framebuffer.cpp would
-// be the optimisation hook (slice 4.1+).
+// framebuffer at (`dx`, `dy`) using `fg` as the ink. Coalesces
+// horizontal runs of identical non-zero alpha into a single
+// `FramebufferBlendFill` span to cut per-pixel call overhead while
+// staying 100% compatible with hosted TTF tests that stub only
+// `FramebufferBlendFill`.
 void CompositeCoverage(i32 dx, i32 dy, const u8* cover, u32 w, u32 h, u32 fg)
 {
     const u32 fg_rgb = fg & 0x00FFFFFFu;
@@ -481,16 +497,29 @@ void CompositeCoverage(i32 dx, i32 dy, const u8* cover, u32 w, u32 h, u32 fg)
         const i32 oy = dy + static_cast<i32>(cy);
         if (oy < 0)
             continue;
-        for (u32 cx = 0; cx < w; ++cx)
+        u32 cx = 0;
+        while (cx < w)
         {
             const u8 a = cover[cy * w + cx];
             if (a == 0)
+            {
+                ++cx;
                 continue;
+            }
             const i32 ox = dx + static_cast<i32>(cx);
             if (ox < 0)
+            {
+                ++cx;
                 continue;
+            }
+            u32 run = 1;
+            while (cx + run < w && cover[cy * w + cx + run] == a)
+            {
+                ++run;
+            }
             const u32 argb = (static_cast<u32>(a) << 24) | fg_rgb;
-            FramebufferBlendFill(static_cast<u32>(ox), static_cast<u32>(oy), 1, 1, argb);
+            FramebufferBlendFill(static_cast<u32>(ox), static_cast<u32>(oy), run, 1, argb);
+            cx += run;
         }
     }
 }

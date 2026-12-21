@@ -635,6 +635,7 @@ u32 BuildRequest(const HttpRequestSpec& spec, bool https, const char* host, u16 
     Append(buf, &pos, cap, spec.user_agent != nullptr ? spec.user_agent : "DuetOS/1.0");
     Append(buf, &pos, cap, "\r\nAccept: ");
     Append(buf, &pos, cap, spec.accept != nullptr ? spec.accept : "*/*");
+    Append(buf, &pos, cap, "\r\nAccept-Encoding: identity");
     Append(buf, &pos, cap, "\r\nConnection: ");
     Append(buf, &pos, cap, spec.keep_alive ? "keep-alive" : "close");
 
@@ -807,6 +808,74 @@ int ReadLine(Reader& r, char* line, u32 cap)
     }
 }
 
+// Read one CRLF-terminated header line into line[cap] (NUL-terminated, CRLF
+// stripped). If a legitimate informational header (such as a large CSP or
+// Report-To header on real websites) exceeds `cap - 1` bytes, drains the rest
+// of the line up to `kMaxHeaderLineDrain` (16 KiB) and sets `*out_truncated`
+// so `ParseHeaderLine` can fail closed on framing/redirect headers while
+// tolerating oversized non-critical headers. Rejects EOF, transport errors,
+// embedded NUL bytes anywhere in the line (including drained tail), and lines
+// exceeding `kMaxHeaderLineDrain` by returning -1.
+int ReadHeaderLine(Reader& r, char* line, u32 cap, bool* out_truncated)
+{
+    constexpr u32 kMaxHeaderLineDrain = 16384u;
+    if (out_truncated != nullptr)
+    {
+        *out_truncated = false;
+    }
+    if (cap == 0u)
+    {
+        return -1;
+    }
+    u32 stored = 0u;
+    u32 total = 0u;
+    bool truncated = false;
+    bool prev_cr = false;
+    for (;;)
+    {
+        const int c = r.GetByte();
+        if (c < 0 || c == 0)
+        {
+            return -1;
+        }
+        if (c == '\n')
+        {
+            if (!truncated)
+            {
+                if (stored > 0u && line[stored - 1u] == '\r')
+                {
+                    --stored;
+                }
+            }
+            else if (prev_cr && total == stored + 1u)
+            {
+                // The only byte past cap-1 was the trailing CR before LF.
+                truncated = false;
+            }
+            line[stored] = '\0';
+            if (out_truncated != nullptr)
+            {
+                *out_truncated = truncated;
+            }
+            return static_cast<int>(stored);
+        }
+        if (total >= kMaxHeaderLineDrain)
+        {
+            return -1;
+        }
+        ++total;
+        prev_cr = (c == '\r');
+        if (stored + 1u < cap)
+        {
+            line[stored++] = static_cast<char>(c);
+        }
+        else
+        {
+            truncated = true;
+        }
+    }
+}
+
 // Trim leading spaces/tabs in-place by advancing the pointer.
 const char* SkipWs(const char* s)
 {
@@ -854,7 +923,8 @@ bool IsTokenChar(u8 c); // defined below (RFC 9110 5.6.2 tchar)
 // an interim 1xx block, whose Set-Cookie is not honoured (only the final
 // response's header section establishes state). Returns false on
 // malformed (including embedded NUL bytes).
-bool ParseHeaderLine(const char* line, u32 line_len, const HttpRequestSpec& spec, bool final_response, HttpResult* out)
+bool ParseHeaderLine(const char* line, u32 line_len, const HttpRequestSpec& spec, bool final_response, HttpResult* out,
+                     bool truncated = false)
 {
     if (line == nullptr || static_cast<u32>(StrLen(line)) != line_len)
     {
@@ -889,6 +959,12 @@ bool ParseHeaderLine(const char* line, u32 line_len, const HttpRequestSpec& spec
     name[ci] = '\0';
 
     const char* value = SkipWs(line + ci + 1);
+    // RFC 9110 §5.5: trim trailing optional whitespace (SP / HTAB) as well.
+    u32 val_len = static_cast<u32>(StrLen(value));
+    while (val_len > 0u && (value[val_len - 1u] == ' ' || value[val_len - 1u] == '\t'))
+    {
+        --val_len;
+    }
 
     // Set-Cookie: fire the hook (once per header) and don't bother
     // storing it in the bounded map — callers consume via the hook.
@@ -897,11 +973,34 @@ bool ParseHeaderLine(const char* line, u32 line_len, const HttpRequestSpec& spec
         if (final_response)
         {
             out->has_set_cookie = true;
-            if (spec.on_set_cookie != nullptr)
+            if (!truncated && spec.on_set_cookie != nullptr)
             {
-                spec.on_set_cookie(value, spec.cookie_ctx);
+                char trimmed[kMaxHeaderValueLen];
+                const u32 take = (val_len < sizeof(trimmed) - 1u) ? val_len : static_cast<u32>(sizeof(trimmed) - 1u);
+                if (take > 0u)
+                {
+                    CopyMem(trimmed, value, take);
+                }
+                trimmed[take] = '\0';
+                spec.on_set_cookie(trimmed, spec.cookie_ctx);
             }
         }
+        return true;
+    }
+
+    if (truncated)
+    {
+        // Never act on a truncated framing, redirect, connection, or content
+        // representation header — fail closed on those, and drop oversized
+        // informational headers (e.g. multi-KiB Content-Security-Policy,
+        // Report-To, Link) while marking the response non-cacheable.
+        if (StrEqualCaseInsensitive(name, "Content-Length") || StrEqualCaseInsensitive(name, "Transfer-Encoding") ||
+            StrEqualCaseInsensitive(name, "Location") || StrEqualCaseInsensitive(name, "Connection") ||
+            StrEqualCaseInsensitive(name, "Content-Encoding") || StrEqualCaseInsensitive(name, "Content-Disposition"))
+        {
+            return false;
+        }
+        out->had_truncated_header = true;
         return true;
     }
 
@@ -909,11 +1008,20 @@ bool ParseHeaderLine(const char* line, u32 line_len, const HttpRequestSpec& spec
     {
         HttpHeader& h = out->headers[out->header_count++];
         CopyStr(h.name, sizeof(h.name), name);
-        CopyStr(h.value, sizeof(h.value), value);
+        const u32 take = (val_len < sizeof(h.value) - 1u) ? val_len : static_cast<u32>(sizeof(h.value) - 1u);
+        if (take > 0u)
+        {
+            CopyMem(h.value, value, take);
+        }
+        h.value[take] = '\0';
     }
     else if (StrEqualCaseInsensitive(name, "Content-Length") || StrEqualCaseInsensitive(name, "Transfer-Encoding"))
     {
         return false; // Never silently drop framing headers past the cap.
+    }
+    else
+    {
+        out->had_truncated_header = true;
     }
     // Over the cap we silently drop extra headers — bounded, not an
     // error (a hostile server can't force unbounded storage).
@@ -1108,6 +1216,19 @@ HttpError ReadChunkedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* ou
         }
         for (; line[i] != '\0' && line[i] != ';'; ++i)
         {
+            if (line[i] == ' ' || line[i] == '\t')
+            {
+                // RFC 9112 §7.1.1: optional BWS before chunk-ext or CRLF.
+                while (line[i] == ' ' || line[i] == '\t')
+                {
+                    ++i;
+                }
+                if (line[i] != '\0' && line[i] != ';')
+                {
+                    return HttpError::BadChunk;
+                }
+                break;
+            }
             if (!IsHexDigit(line[i]))
             {
                 return HttpError::BadChunk;
@@ -1246,15 +1367,17 @@ HttpError DoOne(const HttpRequestSpec& spec, bool https, const char* host, u16 p
         // Header block until a blank line.
         out->header_count = 0;
         out->trailer_count = 0;
+        out->had_truncated_header = false;
         u32 header_lines = 0;
         for (;;)
         {
-            const int n = ReadLine(r, line, sizeof(line));
+            bool line_truncated = false;
+            const int n = ReadHeaderLine(r, line, sizeof(line), &line_truncated);
             if (n < 0)
             {
-                return HttpError::HeadersTooLarge; // EOF/overflow mid-headers
+                return HttpError::HeadersTooLarge; // EOF/overflow/NUL mid-headers
             }
-            if (n == 0)
+            if (n == 0 && !line_truncated)
             {
                 break; // end of header block
             }
@@ -1262,9 +1385,9 @@ HttpError DoOne(const HttpRequestSpec& spec, bool https, const char* host, u16 p
             {
                 return HttpError::HeadersTooLarge; // hostile flood
             }
-            if (!ParseHeaderLine(line, static_cast<u32>(n), spec, /*final_response=*/!is_interim, out))
+            if (!ParseHeaderLine(line, static_cast<u32>(n), spec, /*final_response=*/!is_interim, out, line_truncated))
             {
-                return HttpError::HeadersTooLarge; // malformed header
+                return HttpError::HeadersTooLarge; // malformed or truncated critical header
             }
         }
         if (!is_interim)
@@ -1427,6 +1550,7 @@ bool HttpRequest(const HttpRequestSpec& spec, HttpTransport* transport, HttpResu
         out->reason[0] = '\0';
         out->header_count = 0;
         out->trailer_count = 0;
+        out->had_truncated_header = false;
         out->body_len = 0;
         out->body_truncated = false;
         out->body_framing_complete = false;

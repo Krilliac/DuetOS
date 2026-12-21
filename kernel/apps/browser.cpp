@@ -29,6 +29,7 @@
 #include "net/x509_verify.h"
 #include "sched/sched.h"
 #include "time/timekeeper.h"
+#include "util/deflate.h"
 #include "util/string.h"
 #include "apps/browser/assistant_backend.h"
 #include "apps/browser/dock_surface.h"
@@ -82,6 +83,7 @@ constexpr u32 kUrlCap = 256;
 // budget the v0 single-slot TCP RX buffer carried — keep it for
 // pages with large header / inline-CSS prefixes.
 constexpr u32 kHttpResponseCap = 65536;
+constexpr u32 kHtmlFetchCap = 384u * 1024u;
 constexpr u32 kBodyCap = kHttpResponseCap + 256;
 constexpr u32 kStatusCap = 96;
 // Assistant dock (Phase 2b): the editable query line + the last backend reply.
@@ -383,7 +385,9 @@ DownloadLog g_downloads{};
 constinit LibrarySection g_library_section = LibrarySection::Bookmarks;
 constinit u32 g_library_scroll = 0U;
 LibraryHit g_hover_library{};
-constinit DockHeaderHit g_hover_assistant_hdr = DockHeaderHit::None;
+AssistantSession g_assist_session{};
+AssistantHit g_hover_assistant{};
+StartHit g_hover_start{};
 constinit bool g_cursor_in_library = false;
 // Scroll offset to restore on the next RenderPage after switching back to
 // a previously scrolled tab. Consumed and reset to 0 by RenderPage.
@@ -400,8 +404,8 @@ tokens::BrowserPalette ActiveBrowserPalette()
 // heap needed at boot/selftest); additional tabs lazily allocate bounded
 // 256 KiB DOM + 256 KiB layout arenas via KMalloc and KFree them cleanly on
 // tab close (DestroyTabRuntime).
-constexpr u32 kTabDynDomArenaBytes = 256u * 1024u;
-constexpr u32 kTabDynLayoutArenaBytes = 256u * 1024u;
+constexpr u32 kTabDynDomArenaBytes = 512u * 1024u;
+constexpr u32 kTabDynLayoutArenaBytes = 512u * 1024u;
 
 struct TabRuntime
 {
@@ -2145,24 +2149,28 @@ bool ResolveHost(const char* host, net::Ipv4Address* out)
     // kMaxDnsAttempts times, inside the same 5-second budget.
     constexpr u32 kMaxDnsAttempts = 3;
     constexpr u32 kDnsBudgetTicks = 500;
+    constexpr u32 kDnsRetryIntervalTicks = 120;
     net::DnsQueryReceipt receipt = net::kInvalidDnsQueryReceipt;
     if (!net::NetDnsQueryA(iface_index, config.dns, host, &receipt))
         return false;
     u32 attempts = 1;
+    u32 ticks_since_send = 0;
     for (u32 i = 0; i < kDnsBudgetTicks; ++i)
     {
         sched::SchedSleepTicks(1);
+        ++ticks_since_send;
         const net::DnsResult r = net::NetDnsResultRead(receipt);
         if (r.resolved)
         {
             *out = r.ip;
             return true;
         }
-        if (r.superseded)
+        if (r.superseded || (ticks_since_send >= kDnsRetryIntervalTicks && attempts < kMaxDnsAttempts))
         {
             if (attempts >= kMaxDnsAttempts || !net::NetDnsQueryA(iface_index, config.dns, host, &receipt))
                 return false;
             ++attempts;
+            ticks_since_send = 0;
         }
     }
     return false;
@@ -2379,13 +2387,17 @@ void ReportTlsRevocation(const char* host, const net::tls::TlsRevocationInfo& in
         shown = TlsRevocationStatus::Unknown;
         break;
     }
-    if (info.state != TlsRevocationState::NotChecked && info.state != TlsRevocationState::Good)
+    if (info.state == TlsRevocationState::Revoked || info.state == TlsRevocationState::MustStapleViolation)
     {
         const char* const shown_host = (host != nullptr) ? host : "?";
-        KLOG_WARN_S("apps/browser", "TLS revocation check did not pass", "host", shown_host);
-        KLOG_WARN_S("apps/browser", "TLS revocation verdict", "state", net::tls::TlsRevocationStateName(info.state));
+        KLOG_WARN_S("apps/browser", "TLS revocation check failed", "host", shown_host);
         if (info.reason != nullptr)
-            KLOG_WARN_S("apps/browser", "TLS revocation verdict", "reason", info.reason);
+            KLOG_WARN_S("apps/browser", "TLS revocation reason", "reason", info.reason);
+    }
+    else if (info.state != TlsRevocationState::NotChecked && info.state != TlsRevocationState::Good)
+    {
+        const char* const shown_host = (host != nullptr) ? host : "?";
+        KLOG_DEBUG_S("apps/browser", "TLS revocation soft-fail", "host", shown_host);
     }
     BrowserSetTlsRevocationStatus(shown);
 }
@@ -2451,6 +2463,44 @@ enum class FetchStatus : u8
     Oom,
 };
 
+struct FetchErrorDetail
+{
+    char host[128] = {};
+    char reason[64] = {};
+    net::http::HttpError http_error = net::http::HttpError::None;
+};
+
+const char* HttpErrorReason(net::http::HttpError err)
+{
+    using net::http::HttpError;
+    switch (err)
+    {
+    case HttpError::None:
+        return "none";
+    case HttpError::TransportWrite:
+        return "connection write failed";
+    case HttpError::TransportRead:
+        return "connection reset or timed out";
+    case HttpError::MalformedStatus:
+        return "malformed HTTP response";
+    case HttpError::HeadersTooLarge:
+        return "response headers too large";
+    case HttpError::BadChunk:
+        return "invalid chunked encoding";
+    case HttpError::BodyOverflow:
+        return "page exceeds size limit";
+    case HttpError::TooManyRedirects:
+        return "too many redirects";
+    case HttpError::BadRedirect:
+        return "invalid redirect location";
+    case HttpError::BadUrl:
+        return "invalid URL";
+    case HttpError::TransportConnect:
+        return "connection failed";
+    }
+    return "unknown HTTP error";
+}
+
 // Open a transport to (scheme_https, host, port). On success fills
 // *out, sets *out_sock to the owning socket index (caller releases
 // it) and, for TLS, *out_tls to the heap TlsState (caller frees it).
@@ -2458,7 +2508,7 @@ enum class FetchStatus : u8
 // redirect connect hook.
 FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::http::HttpTransport* out, i32* out_sock,
                           TlsState** out_tls, priv::SpkiPin* out_spki = nullptr, bool* out_has_spki = nullptr,
-                          const net::Ipv4Address* pinned_ip = nullptr)
+                          const net::Ipv4Address* pinned_ip = nullptr, FetchErrorDetail* err_detail = nullptr)
 {
     *out_sock = -1;
     *out_tls = nullptr;
@@ -2472,6 +2522,11 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
     }
     else if (!ResolveHost(host, &ip))
     {
+        if (err_detail != nullptr)
+        {
+            StrCopyCap(err_detail->host, sizeof(err_detail->host), host != nullptr ? host : "");
+            StrCopyCap(err_detail->reason, sizeof(err_detail->reason), "DNS resolve failed");
+        }
         return FetchStatus::DnsFailed;
     }
     const u32 ip_be = static_cast<u32>(ip.octets[0]) | (static_cast<u32>(ip.octets[1]) << 8) |
@@ -2491,11 +2546,25 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
         ReportTlsRevocation(host, st->tls.revocation);
         if (sock < 0)
         {
+            const char* tls_err = st->tls.conn.err;
+            const auto rev_state = st->tls.revocation.state;
+            if (err_detail != nullptr)
+            {
+                StrCopyCap(err_detail->host, sizeof(err_detail->host), host != nullptr ? host : "");
+                StrCopyCap(err_detail->reason, sizeof(err_detail->reason),
+                           tls_err != nullptr ? tls_err : "TLS handshake failed");
+            }
+            if (tls_err != nullptr)
+            {
+                KLOG_WARN_S("apps/browser", "HTTPS connect failed", "reason", tls_err);
+            }
             mm::KFree(st);
-            // TlsSocketConnect collapses TCP-connect failure, verify
-            // rejection, and handshake failure into -1. The most
-            // actionable message for the test-only trust store is the
-            // cert one, but distinguish a clearly-unreachable host.
+            if (tls_err != nullptr && StrEqI(tls_err, "TCP connect failed"))
+                return FetchStatus::ConnectFailed;
+            if (rev_state == net::tls::TlsRevocationState::Revoked ||
+                rev_state == net::tls::TlsRevocationState::MustStapleViolation ||
+                (tls_err != nullptr && (StrContainsI(tls_err, "cert") || StrContainsI(tls_err, "revocation"))))
+                return FetchStatus::CertUntrusted;
             return FetchStatus::TlsHandshakeFailed;
         }
         priv::SpkiPin spki{};
@@ -2528,6 +2597,11 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
     if (sock < 0)
     {
         KLOG_ONCE_WARN("apps/browser", "socket pool exhausted on TCP open");
+        if (err_detail != nullptr)
+        {
+            StrCopyCap(err_detail->host, sizeof(err_detail->host), host != nullptr ? host : "");
+            StrCopyCap(err_detail->reason, sizeof(err_detail->reason), "socket pool exhausted");
+        }
         return FetchStatus::ConnectFailed;
     }
     // Small request/response flights: Nagle would park each tail behind the peer's delayed ACK (RFC 9293 3.7.4).
@@ -2535,6 +2609,11 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
     if (!net::SocketConnect(static_cast<u32>(sock), ip, port))
     {
         net::SocketRelease(static_cast<u32>(sock));
+        if (err_detail != nullptr)
+        {
+            StrCopyCap(err_detail->host, sizeof(err_detail->host), host != nullptr ? host : "");
+            StrCopyCap(err_detail->reason, sizeof(err_detail->reason), "TCP connect failed");
+        }
         return FetchStatus::ConnectFailed;
     }
     // Bound blocking recv so a silent-but-established peer can't hang the
@@ -2637,6 +2716,7 @@ void EnsureBrowserHttpPoolForSession(u64 session_generation)
 struct BrowserPoolConnectCtx
 {
     FetchStatus last_status = FetchStatus::Ok;
+    FetchErrorDetail err_detail{};
 };
 
 bool BrowserPoolConnect(bool scheme_https, const char* host, u16 port, net::http::HttpTransport* out, void* ctx)
@@ -2644,7 +2724,8 @@ bool BrowserPoolConnect(bool scheme_https, const char* host, u16 port, net::http
     BrowserPoolConnectCtx* c = static_cast<BrowserPoolConnectCtx*>(ctx);
     i32 sock = -1;
     TlsState* tls = nullptr;
-    const FetchStatus st = OpenTransport(scheme_https, host, port, out, &sock, &tls);
+    FetchErrorDetail* detail = (c != nullptr) ? &c->err_detail : nullptr;
+    const FetchStatus st = OpenTransport(scheme_https, host, port, out, &sock, &tls, nullptr, nullptr, nullptr, detail);
     if (c != nullptr)
         c->last_status = st;
     return st == FetchStatus::Ok;
@@ -2665,6 +2746,8 @@ struct RedirectTracker
     u32 count;
     priv::SpkiPin last_spki{};
     bool has_last_spki = false;
+    FetchStatus last_status = FetchStatus::Ok;
+    FetchErrorDetail err_detail{};
 };
 
 bool RedirectConnect(bool scheme_https, const char* host, u16 port, net::http::HttpTransport* out, void* ctx)
@@ -2676,7 +2759,10 @@ bool RedirectConnect(bool scheme_https, const char* host, u16 port, net::http::H
     TlsState* tls = nullptr;
     priv::SpkiPin hop_spki{};
     bool hop_has_spki = false;
-    if (OpenTransport(scheme_https, host, port, out, &sock, &tls, &hop_spki, &hop_has_spki) != FetchStatus::Ok)
+    const FetchStatus st =
+        OpenTransport(scheme_https, host, port, out, &sock, &tls, &hop_spki, &hop_has_spki, nullptr, &rt->err_detail);
+    rt->last_status = st;
+    if (st != FetchStatus::Ok)
         return false;
     rt->socks[rt->count] = sock;
     rt->tlss[rt->count] = tls;
@@ -2684,6 +2770,113 @@ bool RedirectConnect(bool scheme_https, const char* host, u16 port, net::http::H
     rt->has_last_spki = hop_has_spki;
     ++rt->count;
     return true;
+}
+
+// Bounded discarding sink for top-level page fetches: when a modern page
+// exceeds our buffered fetch cap, drain the rest cleanly (up to 2 MiB) so
+// the browser renders the captured prefix with a "(truncated)" notice
+// instead of failing with HttpError::BodyOverflow.
+struct DiscardSinkCtx
+{
+    static constexpr u64 kMaxDiscardBytes = 2u * 1024u * 1024u;
+    u64 discarded = 0u;
+};
+
+bool BrowserDiscardOverflowSink(const u8*, u32 len, void* ctx)
+{
+    auto* ds = static_cast<DiscardSinkCtx*>(ctx);
+    if (ds == nullptr)
+        return false;
+    ds->discarded += static_cast<u64>(len);
+    return ds->discarded <= DiscardSinkCtx::kMaxDiscardBytes;
+}
+
+// Decompress a gzip (RFC 1952) or deflate (RFC 1950/1951) HTTP response body
+// into dst[0..dst_cap) using util::DeflateInflate. Returns true on success.
+bool DecompressHttpBody(const char* content_encoding, const u8* src, u32 src_len, u8* dst, u32 dst_cap, u32* out_len)
+{
+    if (content_encoding == nullptr || src == nullptr || dst == nullptr || out_len == nullptr || src_len == 0u ||
+        dst_cap == 0u)
+        return false;
+    *out_len = 0u;
+
+    if (StrEqI(content_encoding, "gzip") || StrEqI(content_encoding, "x-gzip"))
+    {
+        // RFC 1952: 10-byte header + deflate stream + 8-byte trailer (CRC32 + ISIZE).
+        if (src_len < 18u || src[0] != 0x1Fu || src[1] != 0x8Bu || src[2] != 0x08u)
+            return false;
+        const u8 flg = src[3];
+        if ((flg & 0xE0u) != 0u)
+            return false; // reserved flags set
+        u32 off = 10u;
+        const u32 body_end = src_len - 8u;
+        if ((flg & 0x04u) != 0u) // FEXTRA
+        {
+            if (off + 2u > body_end)
+                return false;
+            const u32 xlen = static_cast<u32>(src[off]) | (static_cast<u32>(src[off + 1u]) << 8);
+            off += 2u;
+            if (xlen > body_end - off)
+                return false;
+            off += xlen;
+        }
+        if ((flg & 0x08u) != 0u) // FNAME (NUL-terminated)
+        {
+            while (off < body_end && src[off] != 0u)
+                ++off;
+            if (off >= body_end)
+                return false;
+            ++off;
+        }
+        if ((flg & 0x10u) != 0u) // FCOMMENT (NUL-terminated)
+        {
+            while (off < body_end && src[off] != 0u)
+                ++off;
+            if (off >= body_end)
+                return false;
+            ++off;
+        }
+        if ((flg & 0x02u) != 0u) // FHCRC
+        {
+            if (off + 2u > body_end)
+                return false;
+            off += 2u;
+        }
+        if (off > body_end)
+            return false;
+        const auto res = duetos::util::DeflateInflate(src + off, body_end - off, dst, dst_cap);
+        if (!res.has_value())
+            return false;
+        *out_len = res.value();
+        return true;
+    }
+
+    if (StrEqI(content_encoding, "deflate"))
+    {
+        // RFC 1950 zlib wrapper (2-byte header + optional 4-byte FDICT + 4-byte Adler32)
+        // when valid, falling back to raw RFC 1951 DEFLATE for servers that omit zlib.
+        if (src_len >= 6u && (src[0] & 0x0Fu) == 8u && ((src[0] >> 4) & 0x0Fu) <= 7u &&
+            (((static_cast<u32>(src[0]) << 8) | src[1]) % 31u) == 0u)
+        {
+            const u32 off = ((src[1] & 0x20u) != 0u) ? 6u : 2u;
+            if (off + 4u <= src_len)
+            {
+                const auto zres = duetos::util::DeflateInflate(src + off, src_len - off - 4u, dst, dst_cap);
+                if (zres.has_value())
+                {
+                    *out_len = zres.value();
+                    return true;
+                }
+            }
+        }
+        const auto raw_res = duetos::util::DeflateInflate(src, src_len, dst, dst_cap);
+        if (!raw_res.has_value())
+            return false;
+        *out_len = raw_res.value();
+        return true;
+    }
+
+    return false;
 }
 
 // Set-Cookie hook: feed every response header value into the jar,
@@ -2815,7 +3008,8 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
                      net::http::HttpConnect injected_connect = nullptr, void* injected_connect_ctx = nullptr,
                      char* ct_out = nullptr, u32 ct_cap = 0, char* cd_out = nullptr, u32 cd_cap = 0,
                      bool* redirected_out = nullptr, char* final_url_out = nullptr, u32 final_url_cap = 0,
-                     priv::SpkiPin* leaf_spki_out = nullptr, bool* has_spki_out = nullptr)
+                     priv::SpkiPin* leaf_spki_out = nullptr, bool* has_spki_out = nullptr, char* ce_out = nullptr,
+                     u32 ce_cap = 0, bool allow_truncate = false, FetchErrorDetail* err_out = nullptr)
 {
     *raw_len = 0;
     *status_out = 0;
@@ -2824,12 +3018,16 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
         ct_out[0] = '\0';
     if (cd_out != nullptr && cd_cap > 0)
         cd_out[0] = '\0';
+    if (ce_out != nullptr && ce_cap > 0)
+        ce_out[0] = '\0';
     if (redirected_out != nullptr)
         *redirected_out = false;
     if (final_url_out != nullptr && final_url_cap > 0)
         final_url_out[0] = '\0';
     if (has_spki_out != nullptr)
         *has_spki_out = false;
+    if (err_out != nullptr)
+        *err_out = FetchErrorDetail{};
 
     const auto p = ParseUrl(url);
     if (!p.ok)
@@ -2842,6 +3040,32 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
     if (core::AuthCurrentSession().generation != session_generation)
         return FetchStatus::HttpError;
 
+    // Heap-allocate HttpRequestSpec (~2.3 KiB) and HttpResult (~36 KiB) to
+    // keep them off the 128 KiB kernel thread stack during deep TLS/X.509/OCSP
+    // handshakes (eliminates >=75% kstack pressure warnings).
+    auto* spec = static_cast<net::http::HttpRequestSpec*>(mm::KMalloc(sizeof(net::http::HttpRequestSpec)));
+    auto* result = static_cast<net::http::HttpResult*>(mm::KMalloc(sizeof(net::http::HttpResult)));
+    if (spec == nullptr || result == nullptr)
+    {
+        if (spec != nullptr)
+            mm::KFree(spec);
+        if (result != nullptr)
+            mm::KFree(result);
+        return FetchStatus::Oom;
+    }
+    struct FreeHttpPair
+    {
+        net::http::HttpRequestSpec* s;
+        net::http::HttpResult* r;
+        ~FreeHttpPair()
+        {
+            mm::KFree(s);
+            mm::KFree(r);
+        }
+    } free_http{spec, result};
+    *spec = net::http::HttpRequestSpec{};
+    *result = net::http::HttpResult{};
+
     // The Cookie request header is built from the jar per hop by
     // BuildHopCookies. Secure cookies ride only over TLS; Strict/Lax
     // cookies only same-site (Lax also on a cross-site top-level
@@ -2850,30 +3074,35 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
     CookieCtx cookie_ctx{p.host, p.path, now, p.scheme_https, same_site, site.top_level_nav, session_generation};
     cookie_ctx.jar_epoch = jar_epoch;
     RedirectTracker redirects{};
+    DiscardSinkCtx discard_ctx{};
 
-    net::http::HttpRequestSpec spec{};
-    spec.method = net::http::HttpMethod::Get;
-    spec.scheme_https = p.scheme_https;
-    StrCopyCap(spec.host, sizeof(spec.host), p.host);
-    spec.port = p.port;
-    StrCopyCap(spec.path, sizeof(spec.path), p.path);
-    spec.user_agent = "DuetOS-Browser/0.2";
-    spec.accept = "text/html,*/*";
-    spec.cookie_provider = BuildHopCookies;
-    spec.cookie_has_any = HasHopCookies;
+    spec->method = net::http::HttpMethod::Get;
+    spec->scheme_https = p.scheme_https;
+    StrCopyCap(spec->host, sizeof(spec->host), p.host);
+    spec->port = p.port;
+    StrCopyCap(spec->path, sizeof(spec->path), p.path);
+    spec->user_agent = "DuetOS-Browser/0.2";
+    spec->accept = "text/html,*/*";
+    spec->cookie_provider = BuildHopCookies;
+    spec->cookie_has_any = HasHopCookies;
     // The self-test injects a canned redirect harness; production
     // uses the socket-opening RedirectConnect + tracker.
-    spec.on_connect = (injected_connect != nullptr) ? injected_connect : RedirectConnect;
-    spec.connect_ctx = (injected_connect != nullptr) ? injected_connect_ctx : &redirects;
-    spec.body_buf = raw_buf;
-    spec.body_cap = raw_cap;
-    spec.on_set_cookie = OnSetCookie;
+    spec->on_connect = (injected_connect != nullptr) ? injected_connect : RedirectConnect;
+    spec->connect_ctx = (injected_connect != nullptr) ? injected_connect_ctx : &redirects;
+    spec->body_buf = raw_buf;
+    spec->body_cap = raw_cap;
+    if (allow_truncate)
+    {
+        spec->body_sink = BrowserDiscardOverflowSink;
+        spec->sink_ctx = &discard_ctx;
+    }
+    spec->on_set_cookie = OnSetCookie;
     // BuildHopCookies tracks the redirect chain's SameSite context, so the
     // jar may follow an SSO / OAuth bounce to another origin (http.h).
-    spec.cross_origin_cookies = true;
+    spec->cross_origin_cookies = true;
     cookie_ctx.have_hop = false;
-    spec.cookie_ctx = &cookie_ctx;
-    spec.session_generation = session_generation;
+    spec->cookie_ctx = &cookie_ctx;
+    spec->session_generation = session_generation;
 
     // Privileged (pinned) origins never use the response cache, and may reuse
     // a pooled TLS connection only when its recorded leaf SPKI matches one of
@@ -2883,39 +3112,40 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
     if (priv_idx >= 0 && static_cast<u32>(priv_idx) < priv_policy.count)
     {
         const auto& origin = priv_policy.origins[priv_idx];
-        spec.bypass_cache = true;
-        spec.require_spki_pin = true;
+        spec->bypass_cache = true;
+        spec->require_spki_pin = true;
         const u32 n_pins =
             (origin.pins.count <= net::http::kHttpMaxSpkiPins) ? origin.pins.count : net::http::kHttpMaxSpkiPins;
-        spec.required_spki_pin_count = n_pins;
+        spec->required_spki_pin_count = n_pins;
         for (u32 pi = 0; pi < n_pins; ++pi)
         {
             for (u32 b = 0; b < net::http::kHttpSpkiPinBytes; ++b)
-                spec.required_spki_pins[pi][b] = origin.pins.pins[pi].sha256[b];
+                spec->required_spki_pins[pi][b] = origin.pins.pins[pi].sha256[b];
         }
     }
 
-    net::http::HttpResult result{};
     bool ok = false;
     FetchStatus connect_status = FetchStatus::Ok;
+    FetchErrorDetail connect_detail{};
     priv::SpkiPin primary_spki{};
     bool primary_has_spki = false;
     if (injected != nullptr)
     {
         net::http::HttpTransport transport = *injected;
-        ok = net::http::HttpRequest(spec, &transport, &result);
+        ok = net::http::HttpRequest(*spec, &transport, result);
     }
     else
     {
         EnsureBrowserHttpPoolForSession(session_generation);
         BrowserPoolConnectCtx conn_ctx{};
-        ok = net::http::HttpCachedPooledRequest(&g_browser_http_pool, &g_browser_http_cache, spec, BrowserPoolConnect,
-                                                BrowserHttpClose, &conn_ctx, now_sec, &result);
+        ok = net::http::HttpCachedPooledRequest(&g_browser_http_pool, &g_browser_http_cache, *spec, BrowserPoolConnect,
+                                                BrowserHttpClose, &conn_ctx, now_sec, result);
         connect_status = conn_ctx.last_status;
-        if (ok && result.redirect_count == 0u && result.has_leaf_spki)
+        connect_detail = conn_ctx.err_detail;
+        if (ok && result->redirect_count == 0u && result->has_leaf_spki)
         {
             for (u32 b = 0; b < net::http::kHttpSpkiPinBytes; ++b)
-                primary_spki.sha256[b] = result.leaf_spki[b];
+                primary_spki.sha256[b] = result->leaf_spki[b];
             primary_has_spki = true;
         }
         // If an auth-session change landed while this fetch was in flight,
@@ -2931,21 +3161,41 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
 
     if (!ok)
     {
-        if (result.error == net::http::HttpError::TransportConnect && connect_status != FetchStatus::Ok)
-            return connect_status;
+        if (result->error == net::http::HttpError::TransportConnect)
+        {
+            if (redirects.last_status != FetchStatus::Ok)
+            {
+                if (err_out != nullptr)
+                    *err_out = redirects.err_detail;
+                return redirects.last_status;
+            }
+            if (connect_status != FetchStatus::Ok)
+            {
+                if (err_out != nullptr)
+                    *err_out = connect_detail;
+                return connect_status;
+            }
+        }
+        if (err_out != nullptr)
+        {
+            StrCopyCap(err_out->host, sizeof(err_out->host), p.host);
+            StrCopyCap(err_out->reason, sizeof(err_out->reason), HttpErrorReason(result->error));
+            err_out->http_error = result->error;
+        }
+        KLOG_WARN_S("apps/browser", "HTTP request failed", "reason", HttpErrorReason(result->error));
         return FetchStatus::HttpError;
     }
 
-    *status_out = static_cast<u16>(result.status_code);
-    *raw_len = result.body_len;
-    *truncated_out = result.body_truncated || (result.body_len >= raw_cap);
+    *status_out = static_cast<u16>(result->status_code);
+    *raw_len = result->body_len;
+    *truncated_out = result->body_truncated;
     if (redirected_out != nullptr)
-        *redirected_out = (result.redirect_count > 0u);
+        *redirected_out = (result->redirect_count > 0u);
     if (final_url_out != nullptr && final_url_cap > 0)
-        StrCopyCap(final_url_out, final_url_cap, result.final_url);
+        StrCopyCap(final_url_out, final_url_cap, result->final_url);
     if (leaf_spki_out != nullptr && has_spki_out != nullptr)
     {
-        if (result.redirect_count == 0u)
+        if (result->redirect_count == 0u)
         {
             *leaf_spki_out = primary_spki;
             *has_spki_out = primary_has_spki;
@@ -2957,20 +3207,26 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
         }
     }
 
-    // Copy the content-classification headers out before `result` (a
-    // stack local) goes out of scope; the caller uses them to decide
-    // render-vs-download and to derive a saved filename.
+    // Copy the content-classification headers out before `result` is freed;
+    // the caller uses them to decide render-vs-download, decompression, and
+    // saved filename derivation.
     if (ct_out != nullptr && ct_cap > 0)
     {
-        const char* ct = result.FindHeader("Content-Type");
+        const char* ct = result->FindHeader("Content-Type");
         if (ct != nullptr)
             StrCopyCap(ct_out, ct_cap, ct);
     }
     if (cd_out != nullptr && cd_cap > 0)
     {
-        const char* cd = result.FindHeader("Content-Disposition");
+        const char* cd = result->FindHeader("Content-Disposition");
         if (cd != nullptr)
             StrCopyCap(cd_out, cd_cap, cd);
+    }
+    if (ce_out != nullptr && ce_cap > 0)
+    {
+        const char* ce = result->FindHeader("Content-Encoding");
+        if (ce != nullptr)
+            StrCopyCap(ce_out, ce_cap, ce);
     }
 
     // Persist any cookies the response set only if the session and cookie jar
@@ -3004,13 +3260,30 @@ void FetchWorker(void* arg_v)
 
 // Append the numeric HTTP status + any truncation banner to a
 // caller buffer. Shared by the OK path.
-void FormatHttpStatus(char* buf, u32 cap, u16 code, bool truncated)
+void FormatHttpStatus(char* buf, u32 cap, u16 code, bool truncated, u32 cap_kib = kHttpResponseCap / 1024u)
 {
     u32 sp = 0;
     auto append = [&](const char* s)
     {
         for (u32 k = 0; s[k] != '\0' && sp + 1 < cap; ++k)
             buf[sp++] = s[k];
+        buf[sp] = '\0';
+    };
+    auto appendU32 = [&](u32 v)
+    {
+        char d[12];
+        u32 dn = 0;
+        if (v == 0u)
+        {
+            d[dn++] = '0';
+        }
+        while (v > 0u && dn < sizeof(d))
+        {
+            d[dn++] = static_cast<char>('0' + v % 10u);
+            v /= 10u;
+        }
+        while (dn > 0u && sp + 1 < cap)
+            buf[sp++] = d[--dn];
         buf[sp] = '\0';
     };
     append("HTTP ");
@@ -3020,20 +3293,14 @@ void FormatHttpStatus(char* buf, u32 cap, u16 code, bool truncated)
     }
     else
     {
-        char d[6];
-        u32 dn = 0;
-        u32 c = code;
-        while (c > 0 && dn < sizeof(d))
-        {
-            d[dn++] = static_cast<char>('0' + c % 10);
-            c /= 10;
-        }
-        while (dn > 0 && sp + 1 < cap)
-            buf[sp++] = d[--dn];
-        buf[sp] = '\0';
+        appendU32(code);
     }
     if (truncated)
-        append(" (truncated to 64 KiB)");
+    {
+        append(" (truncated to ");
+        appendU32(cap_kib);
+        append(" KiB)");
+    }
 }
 
 // ---------------------------------------------------------------
@@ -4255,13 +4522,19 @@ void DoFetch(const char* url_arg)
         return;
     }
 
-    if (!FetchPublishStatus(epoch, active_tab_id, p.scheme_https ? "connecting (TLS) " : "connecting ", p.host))
+    if (!FetchPublishStatus(epoch, active_tab_id, p.scheme_https ? "Connecting (TLS) " : "Connecting ", p.host))
         return;
 
-    u8* raw = static_cast<u8*>(mm::KMalloc(kHttpResponseCap));
+    u32 fetch_cap = kHtmlFetchCap;
+    u8* raw = static_cast<u8*>(mm::KMalloc(fetch_cap));
     if (raw == nullptr)
     {
-        KLOG_ERROR_V("apps/browser", "KMalloc failed for HTTP response buffer (cap)", kHttpResponseCap);
+        fetch_cap = kHttpResponseCap;
+        raw = static_cast<u8*>(mm::KMalloc(fetch_cap));
+    }
+    if (raw == nullptr)
+    {
+        KLOG_ERROR_V("apps/browser", "KMalloc failed for HTTP response buffer (cap)", fetch_cap);
         (void)FetchPublishStatus(epoch, active_tab_id, "OOM (heap exhausted)", nullptr);
         return;
     }
@@ -4271,42 +4544,48 @@ void DoFetch(const char* url_arg)
     bool truncated = false;
     char content_type[128] = {};
     char content_disp[256] = {};
+    char content_enc[64] = {};
     bool redirected = false;
     char final_url[kUrlCap] = {};
     priv::SpkiPin leaf_spki{};
     bool has_spki = false;
-    const FetchStatus st =
-        FetchUrl(url, FetchSite{initiator, /*top_level_nav=*/true}, raw, kHttpResponseCap, &got, &code, &truncated,
-                 /*injected=*/nullptr,
-                 /*injected_connect=*/nullptr, /*injected_connect_ctx=*/nullptr, content_type, sizeof(content_type),
-                 content_disp, sizeof(content_disp), &redirected, final_url, sizeof(final_url), &leaf_spki, &has_spki);
+    FetchErrorDetail err_detail{};
+    const FetchStatus st = FetchUrl(url, FetchSite{initiator, /*top_level_nav=*/true}, raw, fetch_cap, &got, &code,
+                                    &truncated, /*injected=*/nullptr, /*injected_connect=*/nullptr,
+                                    /*injected_connect_ctx=*/nullptr, content_type, sizeof(content_type), content_disp,
+                                    sizeof(content_disp), &redirected, final_url, sizeof(final_url), &leaf_spki,
+                                    &has_spki, content_enc, sizeof(content_enc), /*allow_truncate=*/true, &err_detail);
 
     if (st != FetchStatus::Ok)
     {
-        const char* fail_msg = "no response / HTTP error";
-        const char* fail_detail = nullptr;
+        const char* fail_msg = "HTTP error: ";
+        const char* fail_detail = err_detail.reason[0] != '\0' ? err_detail.reason : "no response";
+        const char* err_host = err_detail.host[0] != '\0' ? err_detail.host : p.host;
         switch (st)
         {
         case FetchStatus::BadUrl:
-            fail_msg = "bad URL";
+            fail_msg = "Bad URL";
+            fail_detail = nullptr;
             break;
         case FetchStatus::DnsFailed:
             fail_msg = "DNS resolve failed: ";
-            fail_detail = p.host;
+            fail_detail = err_host;
             break;
         case FetchStatus::ConnectFailed:
-            fail_msg = "TCP connect failed";
+            fail_msg = "TCP connect failed: ";
+            fail_detail = err_host;
             break;
         case FetchStatus::CertUntrusted:
-            fail_msg = "certificate not trusted (TLS verify failed)";
+            fail_msg = "TLS cert error: ";
+            fail_detail = err_detail.reason[0] != '\0' ? err_detail.reason : "certificate not trusted";
             break;
         case FetchStatus::TlsHandshakeFailed:
-            // The test-only trust store rejects real-internet leaves;
-            // surface that as the most likely cause.
-            fail_msg = "TLS failed / certificate not trusted";
+            fail_msg = "TLS failed: ";
+            fail_detail = err_detail.reason[0] != '\0' ? err_detail.reason : "handshake error";
             break;
         case FetchStatus::Oom:
             fail_msg = "OOM (heap exhausted)";
+            fail_detail = nullptr;
             break;
         case FetchStatus::HttpError:
         default:
@@ -4315,6 +4594,28 @@ void DoFetch(const char* url_arg)
         mm::KFree(raw);
         (void)FetchPublishStatus(epoch, active_tab_id, fail_msg, fail_detail);
         return;
+    }
+
+    // Fallback decompression if a server sent gzip/deflate despite our
+    // Accept-Encoding: identity request header.
+    if (!truncated && content_enc[0] != '\0' &&
+        (StrEqI(content_enc, "gzip") || StrEqI(content_enc, "x-gzip") || StrEqI(content_enc, "deflate")))
+    {
+        u8* inflated = static_cast<u8*>(mm::KMalloc(fetch_cap));
+        if (inflated != nullptr)
+        {
+            u32 inflated_len = 0u;
+            if (DecompressHttpBody(content_enc, raw, got, inflated, fetch_cap, &inflated_len))
+            {
+                mm::KFree(raw);
+                raw = inflated;
+                got = inflated_len;
+            }
+            else
+            {
+                mm::KFree(inflated);
+            }
+        }
     }
 
     // Everything the worker writes from here to the end of the navigation is
@@ -4409,6 +4710,7 @@ void DoFetch(const char* url_arg)
     // are queued for the browser-img worker (ImagePrewarm::Queue).
     // (The lock and epoch / stop checks were taken once above and are still
     // held, so there is no unlocked gap between the checks and this publish.)
+    bool rendered_ok = false;
     {
         u32 keep = got;
         if (keep >= kBodyCap)
@@ -4421,25 +4723,39 @@ void DoFetch(const char* url_arg)
         // Viewport width for layout: the window content width minus the
         // scrollbar gutter; clamped to the canvas width. DrawBody re-lays
         // nothing — it paints this display list at the live scroll offset.
+        // Pass the full heap-fetched HTML buffer (up to 384 KiB) to RenderPage
+        // so large modern pages (GitHub, Wikipedia, Google) parse past their
+        // <head> styles/scripts into <body> without growing static BSS RAM.
         const u32 vw = (g_state.render_viewport_w != 0) ? g_state.render_viewport_w : 640;
-        RenderPage(g_state.body, g_state.body_len, effective_url, vw, ImagePrewarm::Queue);
+        RenderPage(reinterpret_cast<const char*>(raw), got, effective_url, vw, ImagePrewarm::Queue);
         if (!FetchEpochCurrentLocked(epoch))
         {
             duetos::drivers::video::CompositorUnlock();
             mm::KFree(raw);
             return;
         }
+        rendered_ok = g_state.render_ready && g_state.render_dl != nullptr;
+        if (!rendered_ok)
+        {
+            g_state.last_fetch_failed = true;
+            StatusSet("Page too complex or large to render");
+            SaveActiveTabRuntime(active_tab_id);
+            KLOG_WARN_S("apps/browser", "RenderPage produced no display list", "url", effective_url);
+        }
     }
     duetos::drivers::video::CompositorUnlock();
 
     mm::KFree(raw);
+
+    if (!rendered_ok)
+        return;
 
     // Fetch and decode live 16x16 favicon (<link rel="icon"> or fallback
     // /favicon.ico) on the fetch worker thread (never under CompositorLock).
     FetchAndStoreActiveTabFavicon(epoch, effective_url);
 
     char status_buf[kStatusCap];
-    FormatHttpStatus(status_buf, sizeof(status_buf), code, truncated);
+    FormatHttpStatus(status_buf, sizeof(status_buf), code, truncated, fetch_cap / 1024u);
     FetchPublishLanded(epoch, active_tab_id, effective_url, status_buf, is_history_replay);
 }
 
@@ -4543,7 +4859,15 @@ void DrawBody(u32 cx, u32 cy, u32 cw, u32 ch, u32 fg, u32 bg)
 
     if (!g_state.render_ready || g_state.render_dl == nullptr)
     {
-        if (g_state.last_fetch_failed)
+        if (g_state.fetch_in_flight)
+        {
+            const u32 lx = cx + 8;
+            const u32 ly = cy + top_reserved + 8;
+            FramebufferDrawString(lx, ly, "Loading...", fg, bg);
+            FramebufferDrawString(lx, ly + 18, g_state.url, fg, bg);
+            FramebufferDrawString(lx, ly + 36, g_state.status, fg, bg);
+        }
+        else if (g_state.last_fetch_failed)
         {
             // Clear, in-page failure state instead of a blank "(no content)"
             // or a silent revert to the start page. g_state.status already
@@ -4553,7 +4877,8 @@ void DrawBody(u32 cx, u32 cy, u32 cw, u32 ch, u32 fg, u32 bg)
             FramebufferDrawString(ex, ey, "Couldn't load this page", fg, bg);
             FramebufferDrawString(ex, ey + 18, g_state.url, fg, bg);
             FramebufferDrawString(ex, ey + 36, g_state.status, fg, bg);
-            FramebufferDrawString(ex, ey + 60, "Edit the address bar to try another site.", fg, bg);
+            FramebufferDrawString(ex, ey + 60, "Press R to retry, or edit the address bar to try another site.", fg,
+                                  bg);
         }
         else
         {
@@ -5624,34 +5949,15 @@ bool ShowStartPage()
 {
     // A failed navigation is NOT the start-page state — show the in-page
     // error (DrawBody) instead of silently reverting to the search tiles.
-    return (g_state.mode == Mode::View || g_state.mode == Mode::UrlEdit) && !g_state.fetch_in_flight &&
-           !g_state.render_ready && !g_state.last_fetch_failed;
+    return (g_state.mode == Mode::View || g_state.mode == Mode::UrlEdit || g_state.mode == Mode::AssistantEdit) &&
+           !g_state.fetch_in_flight && !g_state.render_ready && !g_state.last_fetch_failed;
 }
 
-// Render the new-tab start page (wordmark + Ask/URL prompt + tile row) into
-// the content rect, dynamically adapting to Aurora Dark and Aurora Light.
+// Render the new-tab start page (wordmark + Ask/URL prompt + quick-ask chips +
+// shortcut tiles) via PaintStartPage with full theme palette cohesion.
 void DrawStartPage(const Rect& content)
 {
-    const auto pal = ActiveBrowserPalette();
-    FramebufferFillRect(content.x, content.y, content.w, content.h, pal.canvas);
-    const Rect wm = g_startpage.WordmarkRect(content);
-    FramebufferDrawString(wm.x + 52U, wm.y + 8U, "DuetOS", pal.ink, pal.canvas);
-    const Rect pr = g_startpage.PromptRect(content);
-    duetos::drivers::video::FramebufferFillRoundRect(pr.x, pr.y, pr.w, pr.h, tokens::kRadPill, pal.prompt_bg);
-    duetos::drivers::video::FramebufferDrawRoundRect(pr.x, pr.y, pr.w, pr.h, tokens::kRadPill, pal.accent_teal);
-    DrawGlyphSpark(static_cast<i32>(pr.x + 18U), static_cast<i32>(pr.y + pr.h / 2U), pal.accent_teal);
-    FramebufferDrawString(pr.x + 30U, pr.y + pr.h / 2U - 4U, "Ask anything, or type a URL", pal.ink_mute,
-                          pal.prompt_bg);
-    for (u32 i = 0; i < g_startpage.tileCount; ++i)
-    {
-        const Rect t = g_startpage.TileRect(i, content);
-        duetos::drivers::video::FramebufferFillRoundRect(t.x, t.y, t.w, t.h, tokens::kRadTile, pal.panel);
-        if (pal.light)
-            duetos::drivers::video::FramebufferDrawRoundRect(t.x, t.y, t.w, t.h, tokens::kRadTile, pal.border);
-        duetos::drivers::video::FramebufferFillRoundRect(t.x + t.w / 2U - 8U, t.y + 12U, 16U, 16U, 4U,
-                                                         g_startpage.TileAccentForPalette(i, pal));
-        FramebufferDrawString(t.x + 6U, t.y + t.h - 12U, g_startpage.tiles[i].label, pal.ink_mute, pal.panel);
-    }
+    PaintStartPage(g_startpage, content, ActiveBrowserPalette(), g_hover_start);
 }
 
 u32 LibraryCurrentItemCount()
@@ -5740,26 +6046,6 @@ void DrawDockFrameHeader(const DockSurface& s, const char* title, const Rect& bo
         DrawGlyphCloseX(static_cast<i32>(closeBtn.x + closeBtn.w / 2U), static_cast<i32>(closeBtn.y + closeBtn.h / 2U),
                         3, hovClose ? 0x00FFFFFFU : pal.ink_mute);
     }
-}
-
-// Render the Assistant dockable surface over the content.
-void DrawDockSurface(const DockSurface& s, const char* title, const Rect& body, const char* bodyText,
-                     const char* inputLine, const tokens::BrowserPalette& pal, DockHeaderHit hover_hdr)
-{
-    if (s.mode == DockMode::Hidden)
-        return;
-    DrawDockSnapGhost(s, body, pal);
-    const Rect r = s.SurfaceRect(body);
-    if (r.w == 0U || r.h == 0U)
-        return;
-    DrawDockFrameHeader(s, title, body, pal, hover_hdr);
-    const u32 hH = kDockHeaderH;
-    const u32 textX = r.x + 8U;
-    const u32 maxChars = (r.w > 16U) ? (r.w - 16U) / 8U : 0U;
-    if (maxChars > 0U && r.h > hH + 18U)
-        DrawClippedString(textX, r.y + hH + 10U, bodyText, maxChars, pal.ink_mute, pal.panel);
-    if (inputLine != nullptr && maxChars > 0U && r.h > hH + 34U)
-        DrawClippedString(textX, r.y + hH + 26U, inputLine, maxChars, pal.accent_teal, pal.panel);
 }
 
 // Render the interactive Library dock surface with clickable Bookmarks, History,
@@ -5892,33 +6178,134 @@ void DrawLibrarySurface(const Rect& body, const tokens::BrowserPalette& pal)
     }
 }
 
-// Route a press to a generic visible dock surface (Assistant): close button
-// dismisses, dock/float button toggles Floating <-> Docked Right, header drag
-// begins edge-snap drag. Returns true if consumed.
-bool HandleDockClick(DockSurface& s, const Rect& body, u32 cx, u32 cy, bool is_assistant)
+void SubmitAssistantAction(const char* promptOrNull);
+
+AssistantPageContext BuildAssistantPageContext(AssistantLinkItem* outLinks, u32 linkCap)
 {
-    const DockHeaderHit hh = s.HitTestSurface(body, cx, cy);
-    if (hh == DockHeaderHit::None)
-        return false;
-    if (hh == DockHeaderHit::Close)
+    AssistantPageContext ctx{};
+    ctx.onStartPage = ShowStartPage();
+    ctx.fetchInFlight = g_state.fetch_in_flight;
+    ctx.lastFetchFailed = g_state.last_fetch_failed;
+    ctx.renderReady = g_state.render_ready;
+    ctx.truncated = g_state.truncated;
+    ctx.url = g_state.url;
+    ctx.title = (g_tabs.active < g_tabs.count) ? g_tabs.tabs[g_tabs.active].title : "";
+    ctx.status = g_state.status;
+    ctx.statusCode = g_state.status_code;
+    ctx.isHttps = (g_state.url[0] == 'h' && g_state.url[1] == 't' && g_state.url[2] == 't' && g_state.url[3] == 'p' &&
+                   g_state.url[4] == 's' && g_state.url[5] == ':');
+    ctx.privArmed = PrivShouldRenderArmed();
+    ctx.remoteConfigured = AssistantRemoteIsConfigured();
+
+    // CONCURRENCY: DoFetch / RenderPage own g_state.body and g_state.link_rects
+    // while fetch_in_flight is true. Only read them when !fetch_in_flight.
+    if (!g_state.fetch_in_flight)
     {
-        s.Dismiss();
-        if (is_assistant && g_state.mode == Mode::AssistantEdit)
+        if (g_state.body_len > 0U)
+        {
+            ctx.html = g_state.body;
+            ctx.htmlLen = g_state.body_len;
+        }
+        ctx.linkCount = g_state.link_count;
+        if (outLinks != nullptr && linkCap > 0U)
+        {
+            u32 n = 0U;
+            for (u32 i = 0U; i < g_state.link_count && n < linkCap; ++i)
+            {
+                if (g_state.link_rects[i].href[0] == '\0')
+                    continue;
+                // Deduplicate consecutive identical hrefs from multi-line anchors.
+                if (n > 0U)
+                {
+                    const char* prev = outLinks[n - 1U].href;
+                    const char* cur = g_state.link_rects[i].href;
+                    bool same = true;
+                    for (u32 k = 0U;; ++k)
+                    {
+                        if (prev[k] != cur[k])
+                        {
+                            same = false;
+                            break;
+                        }
+                        if (prev[k] == '\0')
+                            break;
+                    }
+                    if (same)
+                        continue;
+                }
+                outLinks[n].label = nullptr;
+                outLinks[n].href = g_state.link_rects[i].href;
+                ++n;
+            }
+            ctx.links = outLinks;
+            ctx.linkItemsCount = n;
+        }
+    }
+    return ctx;
+}
+
+// Route a press to the interactive Assistant dock surface: close, dock/float
+// toggle, header drag, quick-action chips, send button, scrollbar, or focus.
+bool HandleAssistantClick(const Rect& body, u32 cx, u32 cy)
+{
+    if (g_assistant.mode == DockMode::Hidden)
+        return false;
+    const bool hasScroll = (g_assist_session.cachedTotalLines > g_assist_session.cachedVisibleLines);
+    const AssistantHit hit = AssistantHitTest(g_assistant, body, cx, cy, hasScroll);
+    if (hit.kind == AssistantHitKind::None)
+        return false;
+
+    switch (hit.kind)
+    {
+    case AssistantHitKind::Close:
+        g_assistant.Dismiss();
+        if (g_state.mode == Mode::AssistantEdit)
             g_state.mode = Mode::View;
         MaybeReflowForDockChange();
-    }
-    else if (hh == DockHeaderHit::ToggleDock)
-    {
-        s.ToggleDockFloat(body, DockEdge::Right);
+        break;
+    case AssistantHitKind::ToggleDock:
+        g_assistant.ToggleDockFloat(body, DockEdge::Right);
         MaybeReflowForDockChange();
-    }
-    else if (hh == DockHeaderHit::DragBar)
-    {
-        s.DragBegin();
-    }
-    else if (is_assistant && hh == DockHeaderHit::Body)
+        break;
+    case AssistantHitKind::DragBar:
+        g_assistant.DragBegin();
+        break;
+    case AssistantHitKind::Chip:
     {
         g_state.mode = Mode::AssistantEdit;
+        AssistantLinkItem links[kAssistantMaxPageLinks];
+        const AssistantPageContext ctx = BuildAssistantPageContext(links, kAssistantMaxPageLinks);
+        SubmitAssistantAction(AssistantChipQuery(hit.chipIndex, ctx));
+        break;
+    }
+    case AssistantHitKind::SendBtn:
+        g_state.mode = Mode::AssistantEdit;
+        SubmitAssistantAction(nullptr);
+        break;
+    case AssistantHitKind::Scrollbar:
+    {
+        const Rect surf = g_assistant.SurfaceRect(body);
+        const Rect sb = AssistantScrollbarRect(surf, hasScroll);
+        duetos::drivers::video::ScrollbarState sbs{};
+        sbs.total = g_assist_session.cachedTotalLines;
+        sbs.visible = g_assist_session.cachedVisibleLines;
+        sbs.first = g_assist_session.scrollLine;
+        const u32 next = duetos::drivers::video::ScrollbarHitTest(cx, cy, sb.x, sb.y, sb.w, sb.h, sbs);
+        if (next != duetos::drivers::video::kScrollbarNoHit)
+        {
+            g_assist_session.scrollLine = next;
+            g_assist_session.autoScrollBottom =
+                (next + g_assist_session.cachedVisibleLines >= g_assist_session.cachedTotalLines);
+        }
+        g_state.mode = Mode::AssistantEdit;
+        break;
+    }
+    case AssistantHitKind::InputBox:
+    case AssistantHitKind::Transcript:
+    case AssistantHitKind::Body:
+    default:
+        g_state.mode = Mode::AssistantEdit;
+        break;
     }
     return true;
 }
@@ -6057,29 +6444,14 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     }
 
     // Dockable surfaces overlay/dock within `body`.
-    char assistHelp[kAssistReplyCap];
-    const char* replyLine;
-    if (g_state.assistant_reply[0] != '\0')
+    if (g_assistant.mode != DockMode::Hidden)
     {
-        replyLine = g_state.assistant_reply;
+        DrawDockSnapGhost(g_assistant, body, pal);
+        AssistantLinkItem assistLinks[kAssistantMaxPageLinks];
+        const AssistantPageContext assistCtx = BuildAssistantPageContext(assistLinks, kAssistantMaxPageLinks);
+        PaintAssistantDockSurface(g_assistant, g_assist_session, assistCtx, body, pal,
+                                  g_state.mode == Mode::AssistantEdit, g_hover_assistant);
     }
-    else
-    {
-        AssistantRespond("help", assistHelp, sizeof(assistHelp));
-        replyLine = assistHelp;
-    }
-    char inputLine[kAssistInputCap + 4];
-    {
-        u32 p = 0;
-        inputLine[p++] = '>';
-        inputLine[p++] = ' ';
-        for (u32 i = 0; i < g_state.assistant_input_len && p + 2U < sizeof(inputLine); ++i)
-            inputLine[p++] = g_state.assistant_input[i];
-        if (g_state.mode == Mode::AssistantEdit && p + 1U < sizeof(inputLine))
-            inputLine[p++] = '_'; // caret
-        inputLine[p] = '\0';
-    }
-    DrawDockSurface(g_assistant, "* Assistant", body, replyLine, inputLine, pal, g_hover_assistant_hdr);
     DrawLibrarySurface(body, pal);
 
     // Privileged-Origin armed: a crimson border around the content frame —
@@ -6230,6 +6602,8 @@ void RenderWelcomePage()
         vw = (cw > sbw) ? cw - sbw : cw;
     }
 
+    StrCopyCap(g_state.body, kBodyCap, kDemoHtml);
+    g_state.body_len = StrLen(g_state.body);
     RenderPage(kDemoHtml, StrLen(kDemoHtml), "duet://welcome", vw, ImagePrewarm::Queue);
     SyncActiveTabFromState("Welcome to DuetOS");
 }
@@ -6811,6 +7185,17 @@ void ClickSave()
     SaveDownload();
 }
 
+void SummonAssistantPanel(const Rect& body)
+{
+    g_assist_session.EnsureWelcome();
+    if (g_assistant.mode == DockMode::Hidden)
+    {
+        g_assistant.SummonWithSize(body, kAssistantFloatWidthPct, kAssistantFloatHeightPct, kAssistantFloatMinW,
+                                   kAssistantFloatMinH);
+    }
+    g_state.mode = Mode::AssistantEdit;
+}
+
 void HandleUrlEditChar(char c)
 {
     const u8 uc = static_cast<u8>(c);
@@ -6819,6 +7204,38 @@ void HandleUrlEditChar(char c)
         g_state.mode = Mode::View;
         if (g_state.url_len == 0)
             return;
+        if (StrEqI(g_state.url, "duet://welcome"))
+        {
+            if (!g_state.fetch_in_flight)
+                RenderWelcomePage();
+            return;
+        }
+        if (OmniboxShouldRouteToAssistant(g_state.url))
+        {
+            char askQuery[kAssistantInputMax] = {};
+            StrCopyCap(askQuery, sizeof(askQuery), g_state.url);
+            // Restore the URL bar to the active tab's real URL (or empty on Start Page).
+            if (g_tabs.active < g_tabs.count && (g_state.render_ready || g_state.last_fetch_failed))
+            {
+                StrCopyCap(g_state.url, kUrlCap, g_tabs.tabs[g_tabs.active].url);
+                g_state.url_len = StrLen(g_state.url);
+            }
+            else
+            {
+                g_state.url[0] = '\0';
+                g_state.url_len = 0U;
+            }
+            u32 bcx = 0, bcy = 0, bcw = 0, bch = 0;
+            Rect body{0U, 0U, 800U, 500U};
+            if (BrowserClientRect(&bcx, &bcy, &bcw, &bch))
+            {
+                const u32 top_band = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
+                body = Rect{bcx, bcy + top_band, bcw, (bch > top_band) ? (bch - top_band) : 0U};
+            }
+            SummonAssistantPanel(body);
+            SubmitAssistantAction(askQuery);
+            return;
+        }
         // Omnibox routing: a URL/host (explicit scheme, dotted host,
         // localhost, IP) navigates as typed; anything else (a bare word
         // or a multi-word phrase) becomes a search query instead of
@@ -6868,24 +7285,28 @@ void HandleUrlEditChar(char c)
 // Off-compositor worker thread for RemoteLlm queries so DNS/TLS never blocks
 // the compositor lock. Remote replies are strictly passive text — they NEVER
 // trigger browser navigation ("navigate:<url>" is local-heuristic-only).
+constexpr u32 kAssistRemotePromptCap = 640U;
+
 struct AssistantJob
 {
-    char query[kAssistInputCap];
+    char remotePrompt[kAssistRemotePromptCap];
+    char rawUserMsg[kAssistantInputMax];
     u32 epoch;
 };
 
 void AssistantWorker(void* arg_v)
 {
     AssistantJob* job = static_cast<AssistantJob*>(arg_v);
-    char reply[kAssistReplyCap] = {};
-    if (!AssistantRemoteQuery(job->query, reply, sizeof(reply)))
+    char reply[kAssistantMsgTextCap] = {};
+    const bool usedRemote = AssistantRemoteQuery(job->remotePrompt, reply, sizeof(reply));
+    if (!usedRemote)
     {
-        AssistantRespond(job->query, reply, sizeof(reply));
+        AssistantRespond(job->rawUserMsg, reply, sizeof(reply));
     }
     duetos::drivers::video::CompositorLock();
     if (FetchEpochCurrentLocked(job->epoch))
     {
-        StrCopyCap(g_state.assistant_reply, kAssistReplyCap, reply);
+        g_assist_session.CommitRemoteReply(reply, usedRemote);
         g_state.assistant_in_flight = false;
     }
     else
@@ -6898,6 +7319,80 @@ void AssistantWorker(void* arg_v)
     sched::SchedExit();
 }
 
+void SubmitAssistantAction(const char* promptOrNull)
+{
+    if (g_state.assistant_in_flight || g_assist_session.inFlight)
+        return;
+
+    char rawCopy[kAssistantInputMax] = {};
+    if (promptOrNull != nullptr)
+        StrCopyCap(rawCopy, sizeof(rawCopy), promptOrNull);
+    else
+        StrCopyCap(rawCopy, sizeof(rawCopy), g_assist_session.input);
+
+    AssistantLinkItem links[kAssistantMaxPageLinks];
+    const AssistantPageContext ctx = BuildAssistantPageContext(links, kAssistantMaxPageLinks);
+
+    char navUrl[kUrlCap] = {};
+    char remotePrompt[kAssistRemotePromptCap] = {};
+    const AssistantSubmitKind kind =
+        (promptOrNull != nullptr)
+            ? g_assist_session.SubmitPrompt(promptOrNull, ctx, navUrl, sizeof(navUrl), remotePrompt,
+                                            sizeof(remotePrompt))
+            : g_assist_session.SubmitCurrentInput(ctx, navUrl, sizeof(navUrl), remotePrompt, sizeof(remotePrompt));
+
+    if (kind == AssistantSubmitKind::Navigate)
+    {
+        if (g_state.fetch_in_flight)
+        {
+            g_assist_session.AppendMessage(AssistantMsgRole::AssistantLocal,
+                                           "A page load is already in progress. Wait or click Stop first.");
+            return;
+        }
+        if (StrEqI(navUrl, "duet://welcome"))
+        {
+            if (g_assistant.mode == DockMode::Floating)
+                g_assistant.Dismiss();
+            RenderWelcomePage();
+            return;
+        }
+        char norm[kUrlCap] = {};
+        if (!OmniboxNormalizeUrl(navUrl, norm, sizeof(norm)))
+        {
+            g_assist_session.AppendMessage(AssistantMsgRole::AssistantLocal, "Error: target URL is too long.");
+            return;
+        }
+        StrCopyCap(g_state.url, kUrlCap, norm);
+        g_state.url_len = StrLen(g_state.url);
+        g_state.mode = Mode::View;
+        if (g_assistant.mode == DockMode::Floating)
+            g_assistant.Dismiss();
+        StartFetch(norm);
+        return;
+    }
+
+    if (kind == AssistantSubmitKind::DispatchRemote)
+    {
+        AssistantJob* job = static_cast<AssistantJob*>(mm::KMalloc(sizeof(AssistantJob)));
+        if (job == nullptr)
+        {
+            g_assist_session.CommitRemoteReply("Error: out of memory starting assistant task.", false);
+            return;
+        }
+        StrCopyCap(job->remotePrompt, sizeof(job->remotePrompt), remotePrompt);
+        StrCopyCap(job->rawUserMsg, sizeof(job->rawUserMsg), rawCopy);
+        job->epoch = g_reset_epoch;
+        g_state.assistant_in_flight = true;
+        if (sched::SchedCreate(AssistantWorker, job, "browser-assist") == nullptr)
+        {
+            g_state.assistant_in_flight = false;
+            duetos::crypto::VolatileZero(job, sizeof(*job));
+            mm::KFree(job);
+            g_assist_session.CommitRemoteReply("Error: failed to start assistant task.", false);
+        }
+    }
+}
+
 // Per-char input for the Assistant dock query line (Phase 2b interactive input).
 // Enter runs either the asynchronous RemoteLlm worker (passive reply only) or
 // the local heuristic backend (where a "navigate:<url>" intent drives the
@@ -6905,90 +7400,19 @@ void AssistantWorker(void* arg_v)
 void HandleAssistantEditChar(char c)
 {
     const u8 uc = static_cast<u8>(c);
-    if (uc == 0x1B) // Esc — close the assistant
+    if (uc == 0x1B) // Esc — unfocus (and close if floating)
     {
         g_state.mode = Mode::View;
-        g_assistant.Dismiss();
+        if (g_assistant.mode == DockMode::Floating)
+            g_assistant.Dismiss();
         return;
     }
-    if (uc == 0x0A) // Enter — dispatch to RemoteLlm worker or LocalHeuristic
+    if (uc == 0x0A) // Enter — submit current input
     {
-        if (g_state.assistant_input_len == 0 || g_state.assistant_in_flight)
-            return;
-        const bool local_intent = StrEqI(g_state.assistant_input, "help") ||
-                                  StrEqI(g_state.assistant_input, "status") ||
-                                  StrEqI(g_state.assistant_input, "arm?") ||
-                                  (g_state.assistant_input_len >= 5u && g_state.assistant_input[0] == 'o' &&
-                                   g_state.assistant_input[1] == 'p' && g_state.assistant_input[2] == 'e' &&
-                                   g_state.assistant_input[3] == 'n' && g_state.assistant_input[4] == ' ');
-        if (!local_intent && AssistantRemoteIsConfigured())
-        {
-            AssistantJob* job = static_cast<AssistantJob*>(mm::KMalloc(sizeof(AssistantJob)));
-            if (job == nullptr)
-            {
-                StrCopyCap(g_state.assistant_reply, kAssistReplyCap, "Error: out of memory starting assistant task.");
-                return;
-            }
-            StrCopyCap(job->query, sizeof(job->query), g_state.assistant_input);
-            job->epoch = g_reset_epoch;
-            g_state.assistant_input[0] = '\0';
-            g_state.assistant_input_len = 0;
-            StrCopyCap(g_state.assistant_reply, kAssistReplyCap, "Thinking...");
-            g_state.assistant_in_flight = true;
-            if (sched::SchedCreate(AssistantWorker, job, "browser-assist") == nullptr)
-            {
-                g_state.assistant_in_flight = false;
-                duetos::crypto::VolatileZero(job, sizeof(*job));
-                mm::KFree(job);
-                StrCopyCap(g_state.assistant_reply, kAssistReplyCap, "Error: failed to start assistant task.");
-            }
-            return;
-        }
-        char reply[kAssistReplyCap] = {};
-        AssistantRespond(g_state.assistant_input, reply, sizeof(reply));
-        // "navigate:<url>" reply is ONLY honoured from the local heuristic backend.
-        const char* nav = "navigate:";
-        bool isNav = true;
-        for (u32 i = 0; nav[i] != '\0'; ++i)
-        {
-            if (reply[i] != nav[i])
-            {
-                isNav = false;
-                break;
-            }
-        }
-        g_state.assistant_input[0] = '\0';
-        g_state.assistant_input_len = 0;
-        if (isNav)
-        {
-            char tmp[kUrlCap];
-            if (!OmniboxNormalizeUrl(reply + 9, tmp, kUrlCap)) // past "navigate:"
-            {
-                StrCopyCap(g_state.assistant_reply, kAssistReplyCap, "Error: URL too long.");
-                return;
-            }
-            g_state.assistant_reply[0] = '\0';
-            g_state.mode = Mode::View;
-            StartFetch(tmp);
-            return;
-        }
-        StrCopyCap(g_state.assistant_reply, kAssistReplyCap, reply);
+        SubmitAssistantAction(nullptr);
         return;
     }
-    if (uc == 0x08) // Backspace
-    {
-        if (g_state.assistant_input_len > 0)
-        {
-            --g_state.assistant_input_len;
-            g_state.assistant_input[g_state.assistant_input_len] = '\0';
-        }
-        return;
-    }
-    if (uc >= 0x20 && uc <= 0x7E && g_state.assistant_input_len + 1 < kAssistInputCap)
-    {
-        g_state.assistant_input[g_state.assistant_input_len++] = c;
-        g_state.assistant_input[g_state.assistant_input_len] = '\0';
-    }
+    (void)g_assist_session.FeedChar(c);
 }
 
 // ---------------------------------------------------------------
@@ -7486,6 +7910,13 @@ void BrowserOnWheel(duetos::i32 dz, duetos::u8 modifiers)
         }
     }
 
+    // Vertical wheel scroll inside the Assistant dock surface when hovered.
+    if (g_hover_assistant.kind != AssistantHitKind::None && g_assistant.mode != DockMode::Hidden)
+    {
+        g_assist_session.ScrollByLines(-clamped * 3);
+        return;
+    }
+
     if (g_state.mode == Mode::View)
     {
         // Smooth pixel scroll: 48 px (3 lines) per wheel notch, 144 px with Shift.
@@ -7713,6 +8144,10 @@ bool BrowserFeedKey(duetos::u16 keycode, duetos::u8 modifiers)
         Reload();
         return true;
     }
+    if (!ctrl && !alt && g_state.mode == Mode::AssistantEdit && g_assist_session.FeedKey(keycode))
+    {
+        return true;
+    }
     if (keycode == kKeyArrowUp || keycode == kKeyArrowDown || keycode == kKeyPageUp || keycode == kKeyPageDown ||
         keycode == kKeyHome || keycode == kKeyEnd)
     {
@@ -7850,6 +8285,8 @@ WindowHandle BrowserWindow()
 
 bool BrowserFeedArrow(u16 keycode)
 {
+    if (g_state.mode == Mode::AssistantEdit)
+        return g_assist_session.FeedKey(keycode);
     if (g_state.mode == Mode::View)
     {
         // Scroll the rendered page (pixel units): arrows step one line,
@@ -9270,9 +9707,24 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
             g_hover_library = LibraryHit{};
             g_cursor_in_library = false;
         }
-        g_hover_assistant_hdr = (g_assistant.mode != DockMode::Hidden && !g_cursor_in_library)
-                                    ? g_assistant.HitTestSurface(body_all, cx, cy)
-                                    : DockHeaderHit::None;
+        if (g_assistant.mode != DockMode::Hidden && !g_cursor_in_library)
+        {
+            const bool hasScroll = (g_assist_session.cachedTotalLines > g_assist_session.cachedVisibleLines);
+            g_hover_assistant = AssistantHitTest(g_assistant, body_all, cx, cy, hasScroll);
+        }
+        else
+        {
+            g_hover_assistant = AssistantHit{};
+        }
+        if (ShowStartPage() && !g_cursor_in_library && g_hover_assistant.kind == AssistantHitKind::None)
+        {
+            const Rect startContent = DockSurface::ReflowContentRect(body_all, g_assistant, g_library);
+            g_hover_start = g_startpage.HitTest(startContent, cx, cy);
+        }
+        else
+        {
+            g_hover_start = StartHit{};
+        }
     }
     else
     {
@@ -9282,7 +9734,8 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
         g_hover_home = false;
         g_hover_library = LibraryHit{};
         g_cursor_in_library = false;
-        g_hover_assistant_hdr = DockHeaderHit::None;
+        g_hover_assistant = AssistantHit{};
+        g_hover_start = StartHit{};
     }
 
     if (press_edge && inside_window)
@@ -9423,8 +9876,7 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                 // ✦ toggles the Assistant dock surface + focuses its query line.
                 if (g_assistant.mode == DockMode::Hidden)
                 {
-                    g_assistant.Summon(body);
-                    g_state.mode = Mode::AssistantEdit; // focus the input line
+                    SummonAssistantPanel(body);
                 }
                 else
                 {
@@ -9480,17 +9932,29 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
         {
             const u32 body_top = client_y + kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
             const Rect body{client_x, body_top, client_w, (client_bottom > body_top) ? client_bottom - body_top : 0U};
-            if (HandleLibraryClick(body, cx, cy) || HandleDockClick(g_assistant, body, cx, cy, /*is_assistant=*/true))
+            if (HandleLibraryClick(body, cx, cy) || HandleAssistantClick(body, cx, cy))
                 return;
-            // Start page (blank tab): route tile / prompt clicks inside the reflowed rect.
+            // Start page (blank tab): route tile / quick-ask / prompt clicks inside the reflowed rect.
             if (ShowStartPage())
             {
                 const Rect contentRect = DockSurface::ReflowContentRect(body, g_assistant, g_library);
                 const StartHit sh = g_startpage.HitTest(contentRect, cx, cy);
                 if (sh.kind == StartHitKind::Tile && g_startpage.tiles[sh.index].url[0] != '\0')
-                    StartFetch(g_startpage.tiles[sh.index].url);
+                {
+                    if (StrEqI(g_startpage.tiles[sh.index].url, "duet://welcome"))
+                        RenderWelcomePage();
+                    else
+                        StartFetch(g_startpage.tiles[sh.index].url);
+                }
+                else if (sh.kind == StartHitKind::QuickAsk)
+                {
+                    SummonAssistantPanel(body);
+                    SubmitAssistantAction(StartPage::QuickChipQuery(sh.index));
+                }
                 else if (sh.kind == StartHitKind::Prompt)
+                {
                     EnterUrlEdit();
+                }
                 return; // the start page consumes body presses.
             }
         }
@@ -9760,6 +10224,9 @@ void CompleteDeferredLogoutTeardownLocked()
     ScrubBytes(g_state.link_rects, sizeof(g_state.link_rects));
     g_state.link_count = 0;
     g_state.focus_link = kNoLink;
+    g_assist_session.Scrub();
+    g_assistant.Dismiss();
+    g_library.Dismiss();
 }
 
 } // namespace
@@ -9812,6 +10279,9 @@ void BrowserResetForLogout()
     ScrubBytes(g_state.assistant_reply, sizeof(g_state.assistant_reply));
     ScrubBytes(g_state.assistant_query_buf, sizeof(g_state.assistant_query_buf));
     g_state.assistant_in_flight = false;
+    g_assist_session.Scrub();
+    g_assistant.Dismiss();
+    g_library.Dismiss();
     ScrubBytes(g_state.fetch_url, sizeof(g_state.fetch_url));
     ScrubBytes(g_state.fetch_initiator, sizeof(g_state.fetch_initiator));
     g_state.list_selection = 0;

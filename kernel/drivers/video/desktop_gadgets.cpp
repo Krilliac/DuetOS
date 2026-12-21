@@ -11,6 +11,7 @@
 #include "drivers/video/taskbar.h"
 #include "drivers/video/theme.h"
 #include "mm/frame_allocator.h"
+#include "mm/kheap.h"
 #include "sched/sched.h"
 #include "sched/sched_sample_ring.h"
 
@@ -29,7 +30,7 @@ constexpr u32 kColW = 220;
 constexpr u32 kEdgeInset = 24;
 constexpr u32 kClockH = 88;
 constexpr u32 kPanelGap = 12;
-constexpr u32 kKernelH = 126;
+constexpr u32 kKernelH = 142;
 constexpr u32 kAbiH = 92;
 constexpr u32 kColumnH = kClockH + kPanelGap + kKernelH + kPanelGap + kAbiH;
 constexpr u32 kPadX = 16;
@@ -384,12 +385,22 @@ void DesktopGadgetsPaint()
     DrawCpuSparkline(px + kPadX, kernel_y + 31U, kKernelSparkW, kKernelSparkH, samples, accent, pal.divider_rgb);
 
     char cpu_val[8];
+    char ram_val[24];
     char live_val[16];
     char sleep_val[16];
     char block_val[16];
     char ctx_val[22];
     char fps_val[8];
     FormatCpuPct(cpu_val, sizeof(cpu_val), cpu_pct);
+    {
+        const auto mem = mm::SystemMemoryStatsRead();
+        u32 rat = 0;
+        ram_val[0] = '\0';
+        AppendU64(ram_val, &rat, sizeof(ram_val), mem.active_used_bytes >> 20);
+        Append(ram_val, &rat, sizeof(ram_val), "/");
+        AppendU64(ram_val, &rat, sizeof(ram_val), mem.total_bytes >> 20);
+        Append(ram_val, &rat, sizeof(ram_val), "M");
+    }
     FormatU64(live_val, sizeof(live_val), live);
     FormatU64(sleep_val, sizeof(sleep_val), sleeping);
     FormatU64(block_val, sizeof(block_val), blocked);
@@ -401,6 +412,8 @@ void DesktopGadgetsPaint()
     const u32 row_step = ChromeTextRoleHeight(ChromeTextRole::Caption) + 3U;
     u32 row_y = kernel_y + 54U;
     DrawMetricRow(px + kPadX, row_y, "cpu", cpu_val, pal, pal.ink_rgb);
+    row_y += row_step;
+    DrawMetricRow(px + kPadX, row_y, "ram", ram_val, pal, pal.ink_rgb);
     row_y += row_step;
     DrawMetricRow(px + kPadX, row_y, "live", live_val, pal, pal.ink_rgb);
     row_y += row_step;

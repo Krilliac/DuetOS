@@ -285,4 +285,183 @@ inline bool OmniboxNormalizeUrl(const char* typed, char* out, unsigned cap)
     return true;
 }
 
+// High-level intent classification for unified "Ask anything, or type a URL"
+// inputs (Omnibox + Start Page prompt). Keeps OmniboxLooksLikeUrl /
+// OmniboxBuildSearchUrl / OmniboxNormalizeUrl unchanged while letting callers
+// distinguish URLs, deterministic on-device Assistant queries, and web searches.
+enum class OmniboxIntentKind : unsigned char
+{
+    Empty = 0,
+    Url = 1,
+    Assistant = 2,
+    WebSearch = 3,
+};
+
+namespace detail_classify
+{
+
+inline char LowerAscii(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+inline bool StartsWithCi(const char* s, const char* prefix)
+{
+    if (s == nullptr || prefix == nullptr)
+    {
+        return false;
+    }
+    while (*prefix != '\0')
+    {
+        if (LowerAscii(*s) != LowerAscii(*prefix))
+        {
+            return false;
+        }
+        ++s;
+        ++prefix;
+    }
+    return true;
+}
+
+inline bool EqualsCiTrimmed(const char* s, unsigned len, const char* lit)
+{
+    unsigned i = 0;
+    while (i < len && lit[i] != '\0')
+    {
+        if (LowerAscii(s[i]) != LowerAscii(lit[i]))
+        {
+            return false;
+        }
+        ++i;
+    }
+    return i == len && lit[i] == '\0';
+}
+
+inline bool LooksLikeInlineMathOrBase(const char* s, unsigned len)
+{
+    if (len == 0)
+    {
+        return false;
+    }
+    if (s[0] == '=')
+    {
+        return len > 1;
+    }
+    // Hex / binary / octal literal prefix ("0xFF", "0b1010", "0o755").
+    if (len >= 3 && s[0] == '0' &&
+        (s[1] == 'x' || s[1] == 'X' || s[1] == 'b' || s[1] == 'B' || s[1] == 'o' || s[1] == 'O'))
+    {
+        return true;
+    }
+    // Pure arithmetic expression containing at least one digit and one operator (+ - * / % ^ & | << >>).
+    bool hasDigit = false;
+    bool hasOp = false;
+    for (unsigned i = 0; i < len; ++i)
+    {
+        const char c = s[i];
+        if (c >= '0' && c <= '9')
+        {
+            hasDigit = true;
+        }
+        else if (c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '^' || c == '&' || c == '|' ||
+                 c == '<' || c == '>' || c == '~')
+        {
+            hasOp = true;
+        }
+        else if (c == ' ' || c == '\t' || c == '(' || c == ')' || c == '_' ||
+                 ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == 'x' || c == 'X'))
+        {
+            continue;
+        }
+        else
+        {
+            return false;
+        }
+    }
+    return hasDigit && hasOp;
+}
+
+} // namespace detail_classify
+
+// True when `typed` is an explicit on-device Assistant invocation (e.g.
+// "? summarize", "ask duetos shortcuts", "= 12*34", "0xFF in dec",
+// "summarize page", "list links", "duetos shortcuts", "shell commands").
+// Normal web search phrases ("weather", "news today") return false so they
+// continue routing to the search engine when typed in the URL bar.
+inline bool OmniboxShouldRouteToAssistant(const char* typed)
+{
+    if (typed == nullptr)
+    {
+        return false;
+    }
+    while (*typed == ' ' || *typed == '\t')
+    {
+        ++typed;
+    }
+    unsigned len = 0;
+    while (typed[len] != '\0')
+    {
+        ++len;
+    }
+    while (len > 0 && (typed[len - 1] == ' ' || typed[len - 1] == '\t'))
+    {
+        --len;
+    }
+    if (len == 0)
+    {
+        return false;
+    }
+    if (OmniboxLooksLikeUrl(typed))
+    {
+        return false;
+    }
+    if (typed[0] == '?' || detail_classify::StartsWithCi(typed, "ask ") ||
+        detail_classify::StartsWithCi(typed, "@ask "))
+    {
+        return true;
+    }
+    if (detail_classify::LooksLikeInlineMathOrBase(typed, len))
+    {
+        return true;
+    }
+    static constexpr const char* kExactIntents[] = {
+        "summarize",     "summarize page",   "summarize this page", "list links",     "extract links",   "page status",
+        "explain error", "duetos shortcuts", "browser shortcuts",   "shell commands", "duetos commands",
+    };
+    for (unsigned i = 0; i < static_cast<unsigned>(sizeof(kExactIntents) / sizeof(kExactIntents[0])); ++i)
+    {
+        if (detail_classify::EqualsCiTrimmed(typed, len, kExactIntents[i]))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline OmniboxIntentKind OmniboxClassifyInput(const char* typed)
+{
+    if (typed == nullptr)
+    {
+        return OmniboxIntentKind::Empty;
+    }
+    const char* p = typed;
+    while (*p == ' ' || *p == '\t')
+    {
+        ++p;
+    }
+    if (*p == '\0')
+    {
+        return OmniboxIntentKind::Empty;
+    }
+    if (OmniboxLooksLikeUrl(p))
+    {
+        return OmniboxIntentKind::Url;
+    }
+    if (OmniboxShouldRouteToAssistant(p))
+    {
+        return OmniboxIntentKind::Assistant;
+    }
+    return OmniboxIntentKind::WebSearch;
+}
+
 } // namespace duetos::apps::browser

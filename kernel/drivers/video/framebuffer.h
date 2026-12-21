@@ -364,6 +364,192 @@ constexpr u32 FramebufferComputeDpiScale(u32 width)
     return (width >= kFramebufferHiDpiWidthThreshold) ? 2U : 1U;
 }
 
+// ---------------------------------------------------------------------------
+// Pure integer subpixel anti-aliasing coverage math (zero FPU, constexpr).
+//
+// Shared by `framebuffer.cpp`, `shadow.cpp`, `desktop_icons.cpp`, and hosted
+// unit tests (`tests/host/test_shadow_atlas.cpp`). All corner-radius math uses
+// `r1 = radius - 1` so solid interiors match `RoundedCornerRowInset` in
+// `backdrop_blur.h` bit-for-bit with a smooth 1-pixel alpha-blended AA fringe.
+// ---------------------------------------------------------------------------
+
+/// Exact integer floor square root of a 64-bit unsigned value (zero FPU).
+constexpr u32 AaIsqrtU64(u64 v)
+{
+    if (v == 0ULL)
+    {
+        return 0U;
+    }
+    u64 res = 0ULL;
+    u64 bit = 1ULL << 62;
+    while (bit > v)
+    {
+        bit >>= 2;
+    }
+    while (bit != 0ULL)
+    {
+        if (v >= res + bit)
+        {
+            v -= res + bit;
+            res = (res >> 1) + bit;
+        }
+        else
+        {
+            res >>= 1;
+        }
+        bit >>= 2;
+    }
+    return static_cast<u32>(res);
+}
+
+/// Coverage (0..255) for a filled rounded-rect corner pixel at offset `(dx, dy)`
+/// from the outer corner (`0 <= dx <= r1`, `0 <= dy <= r1`, where `r1 = radius - 1`).
+/// Pixels with `vx^2 + vy^2 <= r1^2` return 255 (exact match with
+/// `RoundedCornerRowInset`), pixels with `d >= r1 + 1` return 0, and pixels in
+/// the 1-px outer fringe `(r1, r1 + 1)` ramp smoothly from 255 to 0.
+constexpr u8 AaRoundFillCoverage(u32 dx, u32 dy, u32 r1)
+{
+    if (r1 == 0U || dx >= r1 || dy >= r1)
+    {
+        return 255U;
+    }
+    const u64 vx = static_cast<u64>(r1 - dx);
+    const u64 vy = static_cast<u64>(r1 - dy);
+    const u64 d2 = vx * vx + vy * vy;
+    const u64 r1_sq = static_cast<u64>(r1) * static_cast<u64>(r1);
+    if (d2 <= r1_sq)
+    {
+        return 255U;
+    }
+    const u64 r_out = static_cast<u64>(r1) + 1ULL;
+    if (d2 >= r_out * r_out)
+    {
+        return 0U;
+    }
+    const u32 d_q8 = AaIsqrtU64(d2 << 16);
+    const u32 out_q8 = static_cast<u32>(r_out) << 8;
+    if (d_q8 >= out_q8)
+    {
+        return 0U;
+    }
+    const u32 cov = ((out_q8 - d_q8) * 255U + 128U) >> 8;
+    return static_cast<u8>((cov > 255U) ? 255U : cov);
+}
+
+/// Coverage (0..255) for a 1-px anti-aliased rounded-rect corner outline
+/// centered on radius `r1 = radius - 1` (`0 <= dx <= r1`, `0 <= dy <= r1`).
+/// Joins straight 1-px edges at `dx == 0, dy == r1` and `dx == r1, dy == 0`
+/// with coverage 255 and ramps smoothly across `(r1 - 1, r1 + 1)`.
+constexpr u8 AaRoundStrokeCoverage(u32 dx, u32 dy, u32 r1)
+{
+    if (r1 == 0U)
+    {
+        return (dx == 0U || dy == 0U) ? 255U : 0U;
+    }
+    if (dx > r1 || dy > r1)
+    {
+        return 0U;
+    }
+    const u64 vx = static_cast<u64>(r1 - dx);
+    const u64 vy = static_cast<u64>(r1 - dy);
+    const u64 d2 = vx * vx + vy * vy;
+    const u64 r_out = static_cast<u64>(r1) + 1ULL;
+    if (d2 >= r_out * r_out)
+    {
+        return 0U;
+    }
+    if (r1 > 1U)
+    {
+        const u64 r_in = static_cast<u64>(r1 - 1U);
+        if (d2 <= r_in * r_in)
+        {
+            return 0U;
+        }
+    }
+    const u32 d_q8 = AaIsqrtU64(d2 << 16);
+    const u32 r1_q8 = r1 << 8;
+    const u32 ad_q8 = (d_q8 >= r1_q8) ? (d_q8 - r1_q8) : (r1_q8 - d_q8);
+    if (ad_q8 >= 256U)
+    {
+        return 0U;
+    }
+    const u32 cov = ((256U - ad_q8) * 255U + 128U) >> 8;
+    return static_cast<u8>((cov > 255U) ? 255U : cov);
+}
+
+/// Coverage (0..255) for a 1-px anti-aliased circle outline of integer `radius`
+/// at offset `(abs_dx, abs_dy)` from the circle centre.
+constexpr u8 AaCircleStrokeCoverage(u32 abs_dx, u32 abs_dy, u32 radius)
+{
+    if (radius == 0U)
+    {
+        return (abs_dx == 0U && abs_dy == 0U) ? 255U : 0U;
+    }
+    const u64 d2 =
+        static_cast<u64>(abs_dx) * static_cast<u64>(abs_dx) + static_cast<u64>(abs_dy) * static_cast<u64>(abs_dy);
+    const u64 r_out = static_cast<u64>(radius) + 1ULL;
+    if (d2 >= r_out * r_out)
+    {
+        return 0U;
+    }
+    if (radius > 1U)
+    {
+        const u64 r_in = static_cast<u64>(radius - 1U);
+        if (d2 <= r_in * r_in)
+        {
+            return 0U;
+        }
+    }
+    const u32 d_q8 = AaIsqrtU64(d2 << 16);
+    const u32 r_q8 = radius << 8;
+    const u32 ad_q8 = (d_q8 >= r_q8) ? (d_q8 - r_q8) : (r_q8 - d_q8);
+    if (ad_q8 >= 256U)
+    {
+        return 0U;
+    }
+    const u32 cov = ((256U - ad_q8) * 255U + 128U) >> 8;
+    return static_cast<u8>((cov > 255U) ? 255U : cov);
+}
+
+/// Coverage (0..255) for a filled anti-aliased circle of integer `radius` at
+/// offset `(abs_dx, abs_dy)` from the circle centre. Interior `d <= radius - 0.5`
+/// returns 255; outer fringe `(radius - 0.5, radius + 0.5)` ramps smoothly to 0.
+constexpr u8 AaCircleFillCoverage(u32 abs_dx, u32 abs_dy, u32 radius)
+{
+    if (radius == 0U)
+    {
+        return (abs_dx == 0U && abs_dy == 0U) ? 255U : 0U;
+    }
+    const u64 d2 =
+        static_cast<u64>(abs_dx) * static_cast<u64>(abs_dx) + static_cast<u64>(abs_dy) * static_cast<u64>(abs_dy);
+    const u64 r_out = static_cast<u64>(radius) + 1ULL;
+    if (d2 >= r_out * r_out)
+    {
+        return 0U;
+    }
+    if (radius > 1U)
+    {
+        const u64 r_in = static_cast<u64>(radius - 1U);
+        if (d2 <= r_in * r_in)
+        {
+            return 255U;
+        }
+    }
+    const u32 d_q8 = AaIsqrtU64(d2 << 16);
+    const u32 inner_q8 = (radius << 8) - 128U;
+    const u32 outer_q8 = (radius << 8) + 128U;
+    if (d_q8 <= inner_q8)
+    {
+        return 255U;
+    }
+    if (d_q8 >= outer_q8)
+    {
+        return 0U;
+    }
+    const u32 cov = ((outer_q8 - d_q8) * 255U + 128U) >> 8;
+    return static_cast<u8>((cov > 255U) ? 255U : cov);
+}
+
 /// Axis-aligned dirty-rect that pixel-write primitives accumulate
 /// during a compose pass. The compose-end blit and the virtio-gpu
 /// present hook consult this so they only touch the changed pixels

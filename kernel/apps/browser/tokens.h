@@ -76,6 +76,48 @@ constexpr u32 kLightRowHover = 0x00E4ECF4;
 constexpr u32 kLightRowSel = 0x00D5EFEA;
 constexpr u32 kLightFocusHalo = 0x440F8C80; // ARGB 27% deep-teal halo
 
+// Duet Aero Dark palette (Deep Cobalt Studio glass — matches ThemeId::DuetAero 0x000B1120).
+constexpr u32 kAeroDarkCanvas = 0x00070D19;
+constexpr u32 kAeroDarkPanel = 0x000E182B;
+constexpr u32 kAeroDarkPanelHi = 0x0014223B;
+constexpr u32 kAeroDarkTabHover = 0x00182946;
+constexpr u32 kAeroDarkPromptBg = 0x000A1222;
+constexpr u32 kAeroDarkAskActiveBg = 0x00162D4C;
+constexpr u32 kAeroDarkScrim = 0x00040812;
+constexpr u32 kAeroDarkBorder = 0x00243C61;
+constexpr u32 kAeroDarkInk = 0x00D8E4F2;
+constexpr u32 kAeroDarkInkBright = 0x00F0F6FC;
+constexpr u32 kAeroDarkInkHover = 0x00FFFFFF;
+constexpr u32 kAeroDarkInkMute = 0x0096ACC8;
+constexpr u32 kAeroDarkInkDim = 0x0068809E;
+constexpr u32 kAeroDarkAccentSky = 0x0038BDF8;
+constexpr u32 kAeroDarkAccentAmber = 0x00F59E0B;
+constexpr u32 kAeroDarkAccentDanger = 0x00EF4444;
+constexpr u32 kAeroDarkRowHover = 0x00182B49;
+constexpr u32 kAeroDarkRowSel = 0x00163452;
+constexpr u32 kAeroDarkFocusHalo = 0x4438BDF8; // ARGB 27% sky-cobalt halo
+
+// Duet Aero Light palette (Alabaster Frosted glass — matches ThemeId::DuetAeroLight 0x00F4F8FD).
+constexpr u32 kAeroLightCanvas = 0x00E4EEF9;
+constexpr u32 kAeroLightPanel = 0x00F2F7FD;
+constexpr u32 kAeroLightPanelHi = 0x00FFFFFF;
+constexpr u32 kAeroLightTabHover = 0x00E6F0FB;
+constexpr u32 kAeroLightPromptBg = 0x00FFFFFF;
+constexpr u32 kAeroLightAskActiveBg = 0x00D8ECFC;
+constexpr u32 kAeroLightScrim = 0x00C2D4E8;
+constexpr u32 kAeroLightBorder = 0x00B4CBE4;
+constexpr u32 kAeroLightInk = 0x000F172A;
+constexpr u32 kAeroLightInkBright = 0x00080E1A;
+constexpr u32 kAeroLightInkHover = 0x00050912;
+constexpr u32 kAeroLightInkMute = 0x003E5068;
+constexpr u32 kAeroLightInkDim = 0x005C708A;
+constexpr u32 kAeroLightAccentSky = 0x000284C7;
+constexpr u32 kAeroLightAccentAmber = 0x00B4690E;
+constexpr u32 kAeroLightAccentDanger = 0x00DC2626;
+constexpr u32 kAeroLightRowHover = 0x00E0EEFC;
+constexpr u32 kAeroLightRowSel = 0x00D2E7FB;
+constexpr u32 kAeroLightFocusHalo = 0x440284C7; // ARGB 27% deep-cobalt halo
+
 /// Rec. 601 perceived luma in [0, 255].
 constexpr u32 RgbLuma(u32 rgb)
 {
@@ -151,31 +193,121 @@ constexpr BrowserPalette LightPalette()
     };
 }
 
+/// Duet Aero Dark palette (Deep Cobalt Studio glass).
+constexpr BrowserPalette AeroDarkPalette()
+{
+    return BrowserPalette{
+        false,
+        kAeroDarkCanvas,
+        kAeroDarkPanel,
+        kAeroDarkPanelHi,
+        kAeroDarkTabHover,
+        kAeroDarkPromptBg,
+        kAeroDarkAskActiveBg,
+        kAeroDarkScrim,
+        kAeroDarkBorder,
+        kAeroDarkInk,
+        kAeroDarkInkBright,
+        kAeroDarkInkHover,
+        kAeroDarkInkMute,
+        kAeroDarkInkDim,
+        kAeroDarkAccentSky,
+        kAeroDarkAccentAmber,
+        kAeroDarkAccentDanger,
+        kAeroDarkRowHover,
+        kAeroDarkRowSel,
+        kAeroDarkFocusHalo,
+    };
+}
+
+/// Duet Aero Light palette (Alabaster Frosted glass).
+constexpr BrowserPalette AeroLightPalette()
+{
+    return BrowserPalette{
+        true,
+        kAeroLightCanvas,
+        kAeroLightPanel,
+        kAeroLightPanelHi,
+        kAeroLightTabHover,
+        kAeroLightPromptBg,
+        kAeroLightAskActiveBg,
+        kAeroLightScrim,
+        kAeroLightBorder,
+        kAeroLightInk,
+        kAeroLightInkBright,
+        kAeroLightInkHover,
+        kAeroLightInkMute,
+        kAeroLightInkDim,
+        kAeroLightAccentSky,
+        kAeroLightAccentAmber,
+        kAeroLightAccentDanger,
+        kAeroLightRowHover,
+        kAeroLightRowSel,
+        kAeroLightFocusHalo,
+    };
+}
+
 /// Resolve the dynamic browser palette from the active theme's browser client
-/// background colour. Dark themes stay pixel-identical to DarkPalette().
+/// background colour. Dark Duet themes stay pixel-identical to DarkPalette(),
+/// DuetLight/Classic stay LightPalette(), and DuetAero/DuetAeroLight resolve
+/// their cobalt/alabaster glass palettes.
 constexpr BrowserPalette ResolvePalette(u32 client_bg_rgb)
 {
+    if (client_bg_rgb == 0x000B1120U)
+    {
+        return AeroDarkPalette();
+    }
+    if (client_bg_rgb == 0x00F4F8FDU)
+    {
+        return AeroLightPalette();
+    }
     return IsLightSurface(client_bg_rgb) ? LightPalette() : DarkPalette();
 }
 
 /// Adapt a dark-token accent colour for the active palette (identity in dark
-/// mode; maps teal/amber/danger/dim to crisp Aurora Light equivalents in light).
+/// Duet mode; maps teal/amber/danger/dim/tile accents to crisp equivalents on
+/// Aurora Light and Duet Aero Dark/Light).
 constexpr u32 AdaptAccent(u32 accent_rgb, const BrowserPalette& pal)
 {
-    if (!pal.light)
+    if (!pal.light && pal.accent_teal == kAccentTeal)
+    {
         return accent_rgb;
+    }
     if (accent_rgb == kAccentTeal)
+    {
         return pal.accent_teal;
+    }
     if (accent_rgb == kAccentAmber)
+    {
         return pal.accent_amber;
+    }
     if (accent_rgb == kAccentDanger)
+    {
         return pal.accent_danger;
+    }
     if (accent_rgb == kInkDim)
+    {
         return pal.ink_dim;
+    }
     if (accent_rgb == kInkMute)
+    {
         return pal.ink_mute;
+    }
     if (accent_rgb == kInk)
+    {
         return pal.ink;
+    }
+    if (pal.light)
+    {
+        if (accent_rgb == 0x005B8DEFU)
+        {
+            return 0x002563EBU; // GitHub royal cobalt on light panels
+        }
+        if (accent_rgb == 0x002F9E78U)
+        {
+            return 0x0015805DU; // Wiki deep emerald on light panels
+        }
+    }
     return accent_rgb;
 }
 

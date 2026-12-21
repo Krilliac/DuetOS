@@ -111,6 +111,44 @@ void TestChunkCap()
     res = HttpResult{};
     EXPECT_TRUE(Run(Chunked("40", 64u, true), &res, &sunk));
     EXPECT_EQ(sunk, 64ull);
+
+    // 5. RFC 9112 §7.1.1: optional BWS after hex digits before CRLF or ';ext'
+    // is accepted, while non-hex garbage after BWS is rejected.
+    res = HttpResult{};
+    EXPECT_TRUE(Run(Chunked("40  ", 64u, true), &res, &sunk));
+    EXPECT_EQ(sunk, 64ull);
+
+    res = HttpResult{};
+    EXPECT_TRUE(Run(Chunked("40 \t;ext=1", 64u, true), &res, &sunk));
+    EXPECT_EQ(sunk, 64ull);
+
+    res = HttpResult{};
+    EXPECT_FALSE(Run(Chunked("4 0", 64u, true), &res, &sunk));
+    EXPECT_EQ(static_cast<int>(res.error), static_cast<int>(HttpError::BadChunk));
+
+    // 6. Discarding sink keeps the buffered prefix and reports body_truncated
+    // cleanly instead of failing with BodyOverflow.
+    {
+        std::string large = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
+        large.append(100u, 'Z');
+        CannedPeer peer{&large, 0u};
+        HttpTransport tr{PeerRead, PeerWrite, &peer};
+        HttpRequestSpec spec{};
+        std::strcpy(spec.url, "http://example.com/big");
+        u8 prefix[16] = {};
+        u64 extra = 0u;
+        spec.body_buf = prefix;
+        spec.body_cap = sizeof(prefix);
+        spec.body_sink = CountSink;
+        spec.sink_ctx = &extra;
+        res = HttpResult{};
+        EXPECT_TRUE(HttpRequest(spec, &tr, &res));
+        EXPECT_TRUE(res.body_truncated);
+        EXPECT_EQ(res.body_len, 16u);
+        EXPECT_EQ(extra, 84ull);
+        EXPECT_EQ(prefix[0], static_cast<u8>('Z'));
+        EXPECT_EQ(prefix[15], static_cast<u8>('Z'));
+    }
 }
 
 } // namespace

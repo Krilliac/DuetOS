@@ -514,9 +514,8 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
     // System shortcuts (50..59).
     case 50: // SCREENSHOT
         SerialWrite("[ui] menu fire screenshot\n");
-        // ScreenshotCapture takes its own CompositorLock per its
-        // header contract; the menu close path that runs before
-        // we get here has already released the lock.
+        // Caller holds CompositorLock; ScreenshotCapture reads the framebuffer
+        // under that lock and writes the BMP without re-acquiring it.
         duetos::apps::screenshot::ScreenshotCapture();
         break;
     case kMenuActionToggleOsk: // ON-SCREEN KEYBOARD

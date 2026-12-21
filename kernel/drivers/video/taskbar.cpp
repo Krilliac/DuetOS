@@ -652,18 +652,6 @@ u32 LerpRgb(u32 a, u32 b, u32 num, u32 den)
     return (r << 16) | (g << 8) | bl;
 }
 
-u32 IntegerSqrt(u32 n)
-{
-    u32 x = n;
-    u32 y = (x + 1u) / 2u;
-    while (y < x)
-    {
-        x = y;
-        y = (x + n / x) / 2u;
-    }
-    return x;
-}
-
 // Render the Concept D (Aero Neo) 36px circular Start Orb:
 //   - Soft radial sky-blue halo glow (`16px` idle / `22px` hover/open)
 //   - Anti-aliased 3-stop vertical glass gradient (`#5EEAD4 -> #0EA5E9 -> #1D4ED8`)
@@ -684,7 +672,8 @@ void DrawAeroStartOrb(const AeroStartOrbRect& orb, const AeroStartOrbStyle& styl
     const u32 halo_rgb = style.halo_argb & 0x00FFFFFFu;
     const u32 halo_max_a = (style.halo_argb >> 24) & 0xFFu;
 
-    // 1. Radial outer sky-blue halo glow (quadratic falloff outside the orb rim).
+    // 1. Radial outer sky-blue halo glow (smooth Q8 quadratic falloff outside the orb rim).
+    const u32 r_q8 = static_cast<u32>(r) << 8;
     if (halo_max_a > 0u && style.glow_radius_px > 0u)
     {
         const i32 min_y = (cy - glow_r > 0) ? (cy - glow_r) : 0;
@@ -693,7 +682,7 @@ void DrawAeroStartOrb(const AeroStartOrbRect& orb, const AeroStartOrbStyle& styl
         const i32 min_x = (cx - glow_r > 0) ? (cx - glow_r) : 0;
         const i32 max_x =
             (cx + glow_r < static_cast<i32>(info.width)) ? (cx + glow_r) : static_cast<i32>(info.width) - 1;
-        const u32 inner_sq = static_cast<u32>(r * r);
+        const u32 glow_q8 = style.glow_radius_px << 8;
         const u32 outer_sq = static_cast<u32>(glow_r * glow_r);
         for (i32 py = min_y; py <= max_y; ++py)
         {
@@ -703,19 +692,24 @@ void DrawAeroStartOrb(const AeroStartOrbRect& orb, const AeroStartOrbStyle& styl
             {
                 const i32 dx = px - cx;
                 const u32 d2 = static_cast<u32>(dx * dx) + dy_sq;
-                if (d2 <= inner_sq || d2 >= outer_sq)
+                if (d2 >= outer_sq)
                 {
                     continue;
                 }
-                const u32 dist = IntegerSqrt(d2);
-                const u32 delta = (dist > static_cast<u32>(r)) ? (dist - static_cast<u32>(r)) : 0u;
-                if (delta >= style.glow_radius_px)
+                const u32 dist_q8 = AaIsqrtU64(static_cast<u64>(d2) << 16);
+                if (dist_q8 <= r_q8)
                 {
                     continue;
                 }
-                const u32 rem = style.glow_radius_px - delta;
-                const u32 a = (halo_max_a * rem * rem) / (style.glow_radius_px * style.glow_radius_px * 2u);
-                if (a > 2u)
+                const u32 delta_q8 = dist_q8 - r_q8;
+                if (delta_q8 >= glow_q8)
+                {
+                    continue;
+                }
+                const u64 rem_q8 = static_cast<u64>(glow_q8 - delta_q8);
+                const u64 denom = static_cast<u64>(glow_q8) * static_cast<u64>(glow_q8) * 2ULL;
+                const u32 a = static_cast<u32>((static_cast<u64>(halo_max_a) * rem_q8 * rem_q8) / denom);
+                if (a > 1u)
                 {
                     FramebufferBlendPixel(static_cast<u32>(px), static_cast<u32>(py), (a << 24) | halo_rgb);
                 }
@@ -723,51 +717,52 @@ void DrawAeroStartOrb(const AeroStartOrbRect& orb, const AeroStartOrbStyle& styl
         }
     }
 
-    // 2. Anti-aliased 3-stop vertical gradient body + curved top specular + rim.
+    // 2. Smooth Q8 anti-aliased 3-stop vertical gradient body + curved top specular + soft rim.
+    // Iterate symmetrically over [cy - r - 1, cy + r + 1] x [cx - r - 1, cx + r + 1] so all four
+    // quadrants receive full subpixel edge coverage without clipping the outer AA fringe.
     const u32 rim_a = (style.rim_argb >> 24) & 0xFFu;
     const u32 rim_rgb = style.rim_argb & 0x00FFFFFFu;
     const u32 spec_max_a = (style.specular_argb >> 24) & 0xFFu;
     const u32 spec_rgb = style.specular_argb & 0x00FFFFFFu;
-    const i32 r_scaled = r * 4;
-    const i32 r_outer_sq = (r_scaled + 2) * (r_scaled + 2);
-    const i32 r_inner_sq = (r_scaled - 4) * (r_scaled - 4);
-    const i32 r_rim_sq = (r_scaled - 7) * (r_scaled - 7);
     const u32 mid_row = (orb.diameter * 52u) / 100u;
+    const i32 body_y0 = (cy - r - 1 > 0) ? (cy - r - 1) : 0;
+    const i32 body_y1 = (cy + r + 1 < static_cast<i32>(info.height)) ? (cy + r + 1) : static_cast<i32>(info.height) - 1;
+    const i32 body_x0 = (cx - r - 1 > 0) ? (cx - r - 1) : 0;
+    const i32 body_x1 = (cx + r + 1 < static_cast<i32>(info.width)) ? (cx + r + 1) : static_cast<i32>(info.width) - 1;
+    const u32 r_outer_q8 = r_q8 + 128u;
+    const u32 r_inner_q8 = (r_q8 > 128u) ? (r_q8 - 128u) : 0u;
+    const u32 rim_center_q8 = (r_q8 > 256u) ? (r_q8 - 256u) : 0u;
 
-    for (u32 row = 0u; row < orb.diameter; ++row)
+    for (i32 py_i = body_y0; py_i <= body_y1; ++py_i)
     {
-        const u32 py = orb.y + row;
-        if (py >= info.height)
-        {
-            continue;
-        }
+        const u32 py = static_cast<u32>(py_i);
+        const u32 row = (py_i >= static_cast<i32>(orb.y))
+                            ? ((static_cast<u32>(py_i) - orb.y < orb.diameter) ? (static_cast<u32>(py_i) - orb.y)
+                                                                               : (orb.diameter - 1u))
+                            : 0u;
         const u32 base_rgb = (row <= mid_row)
                                  ? LerpRgb(style.grad_top_argb, style.grad_mid_argb, row, (mid_row > 0u) ? mid_row : 1u)
                                  : LerpRgb(style.grad_mid_argb, style.grad_bot_argb, row - mid_row,
                                            (orb.diameter > mid_row) ? (orb.diameter - mid_row) : 1u);
-        const i32 dy4 = (static_cast<i32>(py) - cy) * 4;
-        const i32 dy_sq = dy4 * dy4;
-        for (u32 col = 0u; col < orb.diameter; ++col)
+        const i32 dy = py_i - cy;
+        const u64 dy_sq = static_cast<u64>(static_cast<i64>(dy) * static_cast<i64>(dy));
+        for (i32 px_i = body_x0; px_i <= body_x1; ++px_i)
         {
-            const u32 px = orb.x + col;
-            if (px >= info.width)
+            const i32 dx = px_i - cx;
+            const u64 d2 = static_cast<u64>(static_cast<i64>(dx) * static_cast<i64>(dx)) + dy_sq;
+            const u32 dist_q8 = AaIsqrtU64(d2 << 16);
+            if (dist_q8 >= r_outer_q8)
             {
                 continue;
             }
-            const i32 dx4 = (static_cast<i32>(px) - cx) * 4;
-            const i32 d2 = dx4 * dx4 + dy_sq;
-            if (d2 > r_outer_sq)
-            {
-                continue;
-            }
-
+            const u32 px = static_cast<u32>(px_i);
             u32 px_rgb = base_rgb;
 
             // Curved upper-half Aero gloss specular dome.
             if (row > 1u && row < orb.diameter / 2u)
             {
-                const i32 sdx = static_cast<i32>(px) - cx;
-                const i32 sdy = static_cast<i32>(py) - (cy - r / 3);
+                const i32 sdx = dx;
+                const i32 sdy = py_i - (cy - r / 3);
                 const i32 ell =
                     (sdx * sdx * 100) / ((r - 3) * (r - 3) + 1) + (sdy * sdy * 100) / ((r / 2) * (r / 2) + 1);
                 if (ell < 90)
@@ -778,22 +773,29 @@ void DrawAeroStartOrb(const AeroStartOrbRect& orb, const AeroStartOrbStyle& styl
                 }
             }
 
-            // Crisp 1px inset rim highlight.
-            if (d2 >= r_rim_sq)
+            // Smooth anti-aliased 1px inset rim highlight (tent kernel centered at r - 1px).
+            const u32 rim_diff = (dist_q8 > rim_center_q8) ? (dist_q8 - rim_center_q8) : (rim_center_q8 - dist_q8);
+            if (rim_diff < 256u)
             {
-                px_rgb = BlendOver(px_rgb, rim_rgb, static_cast<u8>(rim_a));
+                const u32 eff_rim_a = (rim_a * (256u - rim_diff) + 128u) >> 8;
+                if (eff_rim_a > 0u)
+                {
+                    px_rgb = BlendOver(px_rgb, rim_rgb, static_cast<u8>(eff_rim_a));
+                }
             }
 
-            // Sub-pixel edge anti-aliasing.
-            if (d2 <= r_inner_sq)
+            // Sub-pixel edge anti-aliasing over [r - 0.5, r + 0.5].
+            if (dist_q8 <= r_inner_q8)
             {
                 FramebufferPutPixel(px, py, px_rgb);
             }
             else
             {
-                const u32 span = static_cast<u32>(r_outer_sq - r_inner_sq);
-                const u32 cov = (span > 0u) ? ((static_cast<u32>(r_outer_sq - d2) * 255u) / span) : 255u;
-                FramebufferBlendPixel(px, py, (cov << 24) | px_rgb);
+                const u32 cov = ((r_outer_q8 - dist_q8) * 255u + 128u) >> 8;
+                if (cov > 0u)
+                {
+                    FramebufferBlendPixel(px, py, (cov << 24) | px_rgb);
+                }
             }
         }
     }

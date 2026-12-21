@@ -94,6 +94,8 @@ constinit u64 g_next_hint = 0; // search hint for AllocateFrame
 constinit u64 g_free_count = 0;
 constinit u64 g_total_frames = 0;
 constinit u64 g_peak_used_frames = 0;
+constinit u64 g_hw_reserved_frames = 0;
+constinit u64 g_kernel_image_frames = 0;
 
 // Persistent UEFI/KASLR protected physical ranges recorded at
 // `FrameAllocatorInit` so `FreeFrame` panics on any bug attempting to free
@@ -832,10 +834,25 @@ void FrameAllocatorInit(uptr multiboot_info_phys, const FrameAllocatorBootLayout
 
     ForEachMmapEntry(multiboot_info_phys, [&](const MultibootMmapEntry& entry) { FreeAvailableMmapEntry(entry); });
 
+    // Hardware/firmware reserved holes already excluded by the Multiboot2 map.
+    u64 hw_reserved = (g_total_frames > g_free_count) ? (g_total_frames - g_free_count) : 0ULL;
+    u64 kernel_image = 0ULL;
+    auto charge_delta = [](u64 free_before, u64* bucket)
+    {
+        if (free_before > g_free_count)
+        {
+            *bucket += (free_before - g_free_count);
+        }
+    };
+
     // Low 1 MiB hosts BIOS structures, video memory, and real-mode IVT.
     // Even if Multiboot2 claimed it's "available", we never allocate from
     // there — too much legacy hardware still pokes around down here.
-    ReserveRange(0, 0x100000);
+    {
+        const u64 fb = g_free_count;
+        ReserveRange(0, 0x100000);
+        charge_delta(fb, &hw_reserved);
+    }
 
     // Kernel image (and, on slid UEFI boots, the full linked VA override
     // window so PhysToVirt(frame) can never alias the slid kernel image).
@@ -845,14 +862,22 @@ void FrameAllocatorInit(uptr multiboot_info_phys, const FrameAllocatorBootLayout
         linked_kernel_end = layout->kernel_linked_end_phys;
     }
     g_linked_override_end_phys = linked_kernel_end;
-    ReserveRange(reinterpret_cast<u64>(_kernel_start_phys), linked_kernel_end);
+    {
+        const u64 fb = g_free_count;
+        ReserveRange(reinterpret_cast<u64>(_kernel_start_phys), linked_kernel_end);
+        charge_delta(fb, &kernel_image);
+    }
 
     // Installer kernel-ELF embed blob. linker.ld floats .kernel_elf_blob at
     // max(32 MiB, post-.bss) inside the 1 GiB direct map so it stays disjoint
     // from [_kernel_start_phys, _kernel_end_phys); reserve its actual extent
     // so the allocator never hands those frames out. Zero-length when
     // DUETOS_INSTALLER_KERNEL_EMBED is OFF → no-op.
-    ReserveRange(reinterpret_cast<u64>(_kernel_blob_start_phys), reinterpret_cast<u64>(_kernel_blob_end_phys));
+    {
+        const u64 fb = g_free_count;
+        ReserveRange(reinterpret_cast<u64>(_kernel_blob_start_phys), reinterpret_cast<u64>(_kernel_blob_end_phys));
+        charge_delta(fb, &kernel_image);
+    }
 
     // Direct UEFI handoff physical ranges: slid kernel image, slid embedded
     // blob (if any), and UEFI loader persistent page-table / boot-info region.
@@ -868,7 +893,9 @@ void FrameAllocatorInit(uptr multiboot_info_phys, const FrameAllocatorBootLayout
         {
             g_slid_kernel_start_phys = layout->kernel_phys_base;
             g_slid_kernel_end_phys = layout->kernel_phys_end;
+            const u64 fb = g_free_count;
             ReserveRange(layout->kernel_phys_base, layout->kernel_phys_end);
+            charge_delta(fb, &kernel_image);
         }
         u64 slid_blob_base = 0;
         u64 slid_blob_end = 0;
@@ -876,66 +903,76 @@ void FrameAllocatorInit(uptr multiboot_info_phys, const FrameAllocatorBootLayout
         {
             g_slid_blob_start_phys = slid_blob_base;
             g_slid_blob_end_phys = slid_blob_end;
+            const u64 fb = g_free_count;
             ReserveRange(slid_blob_base, slid_blob_end);
+            charge_delta(fb, &kernel_image);
         }
         if (layout->uefi_reserved_end > layout->uefi_reserved_base)
         {
             g_uefi_reserved_start_phys = layout->uefi_reserved_base;
             g_uefi_reserved_end_phys = layout->uefi_reserved_end;
+            const u64 fb = g_free_count;
             ReserveRange(layout->uefi_reserved_base, layout->uefi_reserved_end);
+            charge_delta(fb, &hw_reserved);
         }
     }
 
-    // The bitmap itself.
-    ReserveRange(home, home + g_bitmap_bytes);
+    // The bitmap itself, multiboot info, xAPIC windows, AP trampoline, and frame 0.
+    {
+        const u64 fb = g_free_count;
+        ReserveRange(home, home + g_bitmap_bytes);
 
-    // Multiboot2 info structure — we still need to read it past Init, and
-    // downstream code may parse more tags. Pin its whole page range. Use
-    // info_size captured before any bitmap writes: FindBitmapHome already
-    // placed the bitmap past this range, so it's safe — but keeping the
-    // captured value is defensive.
-    ReserveRange(multiboot_info_phys, multiboot_info_phys + info_size);
+        // Multiboot2 info structure — we still need to read it past Init, and
+        // downstream code may parse more tags. Pin its whole page range. Use
+        // info_size captured before any bitmap writes: FindBitmapHome already
+        // placed the bitmap past this range, so it's safe — but keeping the
+        // captured value is defensive.
+        ReserveRange(multiboot_info_phys, multiboot_info_phys + info_size);
 
-    // Firmware MMIO windows. On a well-behaved BIOS / UEFI these are
-    // already marked "reserved" in the Multiboot2 mmap (so the
-    // "available" pass above never flipped their bits free in the
-    // first place). On a real-hardware box where firmware lied and
-    // reported these as available — or where the mmap simply stops
-    // below 0xFEE00000 and our `highest` extended the bitmap past it
-    // (any machine with > 4 GiB RAM crosses this threshold) — the
-    // bitmap would happily hand the LAPIC's MMIO page to a kernel
-    // allocator, and the next LapicWrite would scribble onto random
-    // kheap memory. Belt-and-braces: reserve the canonical xAPIC
-    // windows at every boot.
-    //
-    //   0xFEC00000  IOAPIC base (one 4 KiB window; multi-IOAPIC
-    //               firmware may use additional pages — covered by
-    //               the BIOS' "reserved" mmap entry for the wider
-    //               range).
-    //   0xFED00000  HPET base (one 4 KiB window).
-    //   0xFEE00000  LAPIC base (one 4 KiB window).
-    //
-    // The actual LAPIC base is read from IA32_APIC_BASE later, so a
-    // relocated LAPIC won't be covered here — but the default
-    // address is what 99%+ of real hardware uses, and the firmware
-    // mmap should cover any relocated case.
-    ReserveRange(0xFEC00000ull, 0xFEC00000ull + 0x1000);
-    ReserveRange(0xFED00000ull, 0xFED00000ull + 0x1000);
-    ReserveRange(0xFEE00000ull, 0xFEE00000ull + 0x1000);
+        // Firmware MMIO windows. On a well-behaved BIOS / UEFI these are
+        // already marked "reserved" in the Multiboot2 mmap (so the
+        // "available" pass above never flipped their bits free in the
+        // first place). On a real-hardware box where firmware lied and
+        // reported these as available — or where the mmap simply stops
+        // below 0xFEE00000 and our `highest` extended the bitmap past it
+        // (any machine with > 4 GiB RAM crosses this threshold) — the
+        // bitmap would happily hand the LAPIC's MMIO page to a kernel
+        // allocator, and the next LapicWrite would scribble onto random
+        // kheap memory. Belt-and-braces: reserve the canonical xAPIC
+        // windows at every boot.
+        //
+        //   0xFEC00000  IOAPIC base (one 4 KiB window; multi-IOAPIC
+        //               firmware may use additional pages — covered by
+        //               the BIOS' "reserved" mmap entry for the wider
+        //               range).
+        //   0xFED00000  HPET base (one 4 KiB window).
+        //   0xFEE00000  LAPIC base (one 4 KiB window).
+        //
+        // The actual LAPIC base is read from IA32_APIC_BASE later, so a
+        // relocated LAPIC won't be covered here — but the default
+        // address is what 99%+ of real hardware uses, and the firmware
+        // mmap should cover any relocated case.
+        ReserveRange(0xFEC00000ull, 0xFEC00000ull + 0x1000);
+        ReserveRange(0xFED00000ull, 0xFED00000ull + 0x1000);
+        ReserveRange(0xFEE00000ull, 0xFEE00000ull + 0x1000);
 
-    // SMP AP trampoline frame at 0x8000 — used by ap_trampoline.S
-    // when the BSP brings APs up via INIT/SIPI/SIPI. It's already
-    // covered by the broad 0..1MiB reserve above, but a future
-    // change that tightens the low reserve (e.g. for ISA DMA
-    // bounce buffers) would silently re-enable allocation from
-    // 0x8000 and corrupt the in-flight AP image during bring-up.
-    // Mark it explicitly so the dependency is greppable.
-    BitmapMarkUsed(0x8000 >> kPageSizeLog2);
+        // SMP AP trampoline frame at 0x8000 — used by ap_trampoline.S
+        // when the BSP brings APs up via INIT/SIPI/SIPI. It's already
+        // covered by the broad 0..1MiB reserve above, but a future
+        // change that tightens the low reserve (e.g. for ISA DMA
+        // bounce buffers) would silently re-enable allocation from
+        // 0x8000 and corrupt the in-flight AP image during bring-up.
+        // Mark it explicitly so the dependency is greppable.
+        BitmapMarkUsed(0x8000 >> kPageSizeLog2);
 
-    // Frame 0 is never handed out — it aliases kNullFrame, used as the
-    // "no memory" sentinel. Defense in depth over the 1 MiB reserve above.
-    BitmapMarkUsed(0);
+        // Frame 0 is never handed out — it aliases kNullFrame, used as the
+        // "no memory" sentinel. Defense in depth over the 1 MiB reserve above.
+        BitmapMarkUsed(0);
+        charge_delta(fb, &hw_reserved);
+    }
 
+    g_hw_reserved_frames = hw_reserved;
+    g_kernel_image_frames = kernel_image;
     g_peak_used_frames = g_total_frames - g_free_count;
     g_next_hint = 0;
 }
@@ -1999,6 +2036,16 @@ u64 TotalFrames()
 u64 FreeFramesCount()
 {
     return g_free_count;
+}
+
+u64 HwReservedFrames()
+{
+    return g_hw_reserved_frames;
+}
+
+u64 KernelImageFrames()
+{
+    return g_kernel_image_frames;
 }
 
 // Counts free bitmap bits strictly below `max_phys` against `g_bitmap_frames`;

@@ -75,62 +75,67 @@ u32 Rec601Luma(u32 rgb)
     return (299u * r + 587u * g + 114u * b) / 1000u;
 }
 
-u32 IsqrtU32(u32 v)
-{
-    u32 r = 0;
-    while ((r + 1) * (r + 1) <= v)
-    {
-        ++r;
-    }
-    return r;
-}
-
-// Horizontal inset of a rounded rectangle's row `row` (0-based from the
-// top of an `h`-tall box with corner radius `radius`). Rows in the
-// straight middle return 0.
-u32 RoundInset(u32 row, u32 h, u32 radius)
-{
-    u32 dy = 0;
-    if (row < radius)
-    {
-        dy = radius - row;
-    }
-    else if (row >= h - radius)
-    {
-        dy = row - (h - radius) + 1;
-    }
-    else
-    {
-        return 0;
-    }
-    if (dy > radius)
-    {
-        dy = radius;
-    }
-    return radius - IsqrtU32(radius * radius - dy * dy);
-}
-
 // Blend a rounded rectangle filled with a vertical alpha ramp of `rgb`,
-// from `a_top` at the first row to `a_bot` at the last. This is the one
-// primitive the Aurora icon tile needs that the framebuffer doesn't
-// already have: FillRoundRect is opaque, BlendFill is square, and the
-// design's tile is both rounded AND translucent so the wallpaper's glow
-// reads through it.
+// from `a_top` at the first row to `a_bot` at the last, with smooth
+// integer anti-aliased corners matching `AaRoundFillCoverage`. This is
+// the one primitive the Aurora icon tile needs that the framebuffer
+// doesn't already have: FillRoundRect is opaque, BlendFill is square,
+// and the design's tile is both rounded AND translucent so the
+// wallpaper's glow reads through it.
 void BlendRoundRectVGradient(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 rgb, u32 a_top, u32 a_bot)
 {
     if (w == 0 || h == 0)
     {
         return;
     }
+    const u32 max_r = (w < h ? w : h) / 2u;
+    const u32 r = (radius > max_r) ? max_r : radius;
+    const u32 rgb24 = rgb & 0x00FFFFFFu;
+    const u32 r1 = (r > 1u) ? (r - 1u) : 0u;
+
     for (u32 row = 0; row < h; ++row)
     {
-        const u32 inset = RoundInset(row, h, radius);
-        if (2 * inset >= w)
+        const u32 a = (a_top >= a_bot) ? (a_top - ((a_top - a_bot) * row) / h) : (a_top + ((a_bot - a_top) * row) / h);
+        if (a == 0u)
         {
             continue;
         }
-        const u32 a = a_top - ((a_top - a_bot) * row) / h;
-        FramebufferBlendFill(x + inset, y + row, w - 2 * inset, 1, (a << 24) | (rgb & 0x00FFFFFFu));
+        if (r <= 1u || (row >= r && row < h - r))
+        {
+            FramebufferBlendFill(x, y + row, w, 1u, (a << 24) | rgb24);
+            continue;
+        }
+
+        const u32 dy = (row < r) ? row : (h - 1u - row);
+        u32 solid_col = r;
+        for (u32 col = 0u; col < r; ++col)
+        {
+            const u8 cov = AaRoundFillCoverage(col, dy, r1);
+            if (cov == 255u)
+            {
+                solid_col = col;
+                break;
+            }
+            if (cov > 0u)
+            {
+                const u32 ea = (a * static_cast<u32>(cov) + 127u) / 255u;
+                if (ea > 0u)
+                {
+                    const u32 argb = (ea << 24) | rgb24;
+                    const u32 lx = x + col;
+                    const u32 rx = x + w - 1u - col;
+                    FramebufferBlendPixel(lx, y + row, argb);
+                    if (rx != lx)
+                    {
+                        FramebufferBlendPixel(rx, y + row, argb);
+                    }
+                }
+            }
+        }
+        if (2u * solid_col < w)
+        {
+            FramebufferBlendFill(x + solid_col, y + row, w - 2u * solid_col, 1u, (a << 24) | rgb24);
+        }
     }
 }
 

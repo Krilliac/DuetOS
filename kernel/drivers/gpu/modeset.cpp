@@ -1,11 +1,9 @@
 /*
  * DuetOS — runtime display modeset coordinator: implementation.
  *
- * Companion to modeset.h. The only backend wired today is virtio-gpu
- * (the autologin desktop boots `-vga virtio`); a Bochs-VBE direct
- * path could slot in behind the same DisplaySetMode facade later by
- * calling VbeSetMode + FramebufferRebind, but std-vga is not the
- * desktop's boot device so it stays out of scope.
+ * Companion to modeset.h. Supports both virtio-gpu (reset-scanout +
+ * FramebufferRebindExternal) and QEMU Bochs VBE (`0x1234:0x1111`,
+ * VbeSetMode + FramebufferRebind + PAT WC).
  */
 
 #include "drivers/gpu/modeset.h"
@@ -15,6 +13,12 @@
 #include "drivers/gpu/gpu_domain.h"
 #include "drivers/gpu/virtio_gpu.h"
 #include "drivers/video/framebuffer.h"
+
+#ifndef DUETOS_HOST_TEST
+#include "core/boot_safety_policy.h"
+#include "drivers/gpu/bochs_vbe.h"
+#include "drivers/gpu/gpu.h"
+#endif
 
 namespace duetos::drivers::gpu
 {
@@ -119,6 +123,68 @@ void SyncVirtualConnectorFromScanout()
     mgr.debounce_ms = prev_debounce;
 }
 
+#ifndef DUETOS_HOST_TEST
+struct BochsVbeCache
+{
+    bool probed = false;
+    bool available = false;
+    u16 max_xres = 0u;
+    u16 max_yres = 0u;
+    u64 lfb_phys = 0ull;
+    u64 lfb_size = 0ull;
+};
+
+constinit BochsVbeCache g_bochs_vbe{};
+
+// Probe QEMU Bochs VBE once and cache capabilities. Confirm a Bochs PCI
+// display device (0x1234) is present via GpuSnapshot() first so non-Bochs
+// hardware never touches legacy ports 0x1CE/0x1CF, and VbeQuery() (which
+// toggles GETCAPS and drops the compositor snapshot) never runs inside
+// per-frame Settings Draw() polls.
+const BochsVbeCache& ProbeBochsVbeOnce()
+{
+    if (g_bochs_vbe.probed)
+        return g_bochs_vbe;
+    g_bochs_vbe.probed = true;
+
+    if (::duetos::core::BootIsSafeMode() || ::duetos::core::BootNoModeset())
+        return g_bochs_vbe;
+
+    bool found_bochs = false;
+    u64 bar0_phys = 0ull;
+    u64 bar0_size = 0ull;
+    GpuInfo g{};
+    for (u64 i = 0; GpuSnapshot(i, &g); ++i)
+    {
+        if (g.vendor_id == kVendorQemuBochs)
+        {
+            found_bochs = true;
+            bar0_phys = g.mmio_phys;
+            bar0_size = g.mmio_size;
+            break;
+        }
+    }
+    if (!found_bochs)
+        return g_bochs_vbe;
+
+    const VbeCaps caps = VbeQuery();
+    if (!caps.present || caps.max_bpp < 32u)
+        return g_bochs_vbe;
+
+    const auto fb = ::duetos::drivers::video::FramebufferGet();
+    const u64 lfb_phys = (fb.phys != 0ull) ? fb.phys : bar0_phys;
+    if (lfb_phys == 0ull)
+        return g_bochs_vbe;
+
+    g_bochs_vbe.available = true;
+    g_bochs_vbe.max_xres = caps.max_xres;
+    g_bochs_vbe.max_yres = caps.max_yres;
+    g_bochs_vbe.lfb_phys = lfb_phys;
+    g_bochs_vbe.lfb_size = bar0_size;
+    return g_bochs_vbe;
+}
+#endif
+
 } // namespace
 
 const DisplayMode& DisplayModeAt(u32 index)
@@ -146,16 +212,24 @@ u32 DisplayCurrentModeIndex()
 
 bool DisplayModesetAvailable()
 {
-    // A live virtio-gpu scanout owns the framebuffer backing, so we
-    // can tear it down + rebuild at a new size. On any other backend
-    // the framebuffer is a fixed firmware / BGA aperture we can't
-    // re-program through this path.
     VirtioScanoutInfo sc{};
-    return VirtioGpuScanoutSnapshot(&sc) && sc.ready;
+    if (VirtioGpuScanoutSnapshot(&sc) && sc.ready)
+        return true;
+#ifndef DUETOS_HOST_TEST
+    return ProbeBochsVbeOnce().available;
+#else
+    return false;
+#endif
 }
 
 DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
 {
+#ifndef DUETOS_HOST_TEST
+    // Warm the one-shot Bochs VBE cache before taking GpuDomainScope because
+    // ProbeBochsVbeOnce() queries GpuSnapshot() which acquires the GPU domain.
+    const BochsVbeCache& bochs = ProbeBochsVbeOnce();
+#endif
+
     // Held across the scanout reset, the framebuffer rebind and the
     // compose-buffer drop, so a driver-domain restart cannot reset the
     // device in the middle of this resize and end up owning the backing
@@ -168,9 +242,96 @@ DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
         arch::SerialWrite("[modeset] refused: GPU driver domain busy (restart in progress)\n");
         return DisplaySetModeResult::kFailed;
     }
-    if (!DisplayModesetAvailable())
+
+    VirtioScanoutInfo sc_check{};
+    const bool virtio_ready = VirtioGpuScanoutSnapshot(&sc_check) && sc_check.ready;
+
+#ifndef DUETOS_HOST_TEST
+    if (!virtio_ready && bochs.available)
     {
-        arch::SerialWrite("[modeset] no re-programmable backend (virtio-gpu scanout not live)\n");
+        if (width == 0u || height == 0u || width > 0xFFFFu || height > 0xFFFFu ||
+            (bochs.max_xres != 0u && width > bochs.max_xres) || (bochs.max_yres != 0u && height > bochs.max_yres))
+        {
+            arch::SerialWrite("[modeset] bochs-vbe: requested mode outside controller caps\n");
+            return DisplaySetModeResult::kFailed;
+        }
+        const u64 pitch64 = static_cast<u64>(width) * 4ull;
+        const u64 bytes64 = pitch64 * static_cast<u64>(height);
+        if (pitch64 > 0xFFFFFFFFull || (bochs.lfb_size != 0ull && bytes64 > bochs.lfb_size))
+        {
+            arch::SerialWrite("[modeset] bochs-vbe: requested mode exceeds VRAM aperture\n");
+            return DisplaySetModeResult::kFailed;
+        }
+
+        const auto fb = ::duetos::drivers::video::FramebufferGet();
+        const u32 prev_width = fb.width;
+        const u32 prev_height = fb.height;
+        const u32 prev_pitch = fb.pitch;
+        const u64 lfb_phys = (fb.phys != 0ull) ? fb.phys : bochs.lfb_phys;
+        if (prev_width == width && prev_height == height)
+        {
+            SyncVirtualConnectorFromScanout();
+            DisplayTopologyManager& mgr = DisplayTopologyGlobal();
+            const u32 primary = DisplayTopologyGetSnapshot(mgr).primary_index;
+            if (primary != kDisplayInvalidConnector)
+                RefreshConnectorSignalPlan(mgr, primary, 0ull, /*update_hpd_ms=*/false);
+            return DisplaySetModeResult::kApplied;
+        }
+
+        if (!VbeSetMode(static_cast<u16>(width), static_cast<u16>(height), 32u))
+        {
+            if (prev_width > 0u && prev_height > 0u && prev_width <= 0xFFFFu && prev_height <= 0xFFFFu &&
+                VbeSetMode(static_cast<u16>(prev_width), static_cast<u16>(prev_height), 32u))
+            {
+                (void)::duetos::drivers::video::FramebufferRebind(lfb_phys, prev_width, prev_height, prev_pitch, 32u);
+                ::duetos::drivers::video::FramebufferDropComposeBuffers();
+                return DisplaySetModeResult::kRecoveredPrior;
+            }
+            return DisplaySetModeResult::kFailed;
+        }
+
+        const u32 new_pitch = static_cast<u32>(pitch64);
+        if (!::duetos::drivers::video::FramebufferRebind(lfb_phys, width, height, new_pitch, 32u))
+        {
+            arch::SerialWrite("[modeset] bochs-vbe: framebuffer rebind failed, restoring prior mode\n");
+            if (prev_width > 0u && prev_height > 0u && prev_width <= 0xFFFFu && prev_height <= 0xFFFFu &&
+                VbeSetMode(static_cast<u16>(prev_width), static_cast<u16>(prev_height), 32u))
+            {
+                (void)::duetos::drivers::video::FramebufferRebind(lfb_phys, prev_width, prev_height, prev_pitch, 32u);
+                ::duetos::drivers::video::FramebufferDropComposeBuffers();
+                return DisplaySetModeResult::kRecoveredPrior;
+            }
+            return DisplaySetModeResult::kFailed;
+        }
+
+        (void)::duetos::drivers::video::FramebufferEnableWriteCombining();
+        ::duetos::drivers::video::FramebufferDropComposeBuffers();
+        if (!DpmsReapply())
+            arch::SerialWrite(
+                "[modeset] DPMS low-power state refused after bochs-vbe modeset; bookkeeper reset to On\n");
+
+        SyncVirtualConnectorFromScanout();
+        DisplayTopologyManager& mgr = DisplayTopologyGlobal();
+        const u32 primary = DisplayTopologyGetSnapshot(mgr).primary_index;
+        if (primary != kDisplayInvalidConnector)
+        {
+            (void)DisplayTopologySetConnectorMode(&mgr, primary, static_cast<u16>(width), static_cast<u16>(height),
+                                                  kDisplayFallbackRefreshMhz);
+            RefreshConnectorSignalPlan(mgr, primary, 0ull, /*update_hpd_ms=*/false);
+        }
+
+        arch::SerialWrite("[modeset] bochs-vbe resolution changed to ");
+        arch::SerialWriteHex(width);
+        arch::SerialWrite("x");
+        arch::SerialWriteHex(height);
+        arch::SerialWrite("\n");
+        return DisplaySetModeResult::kApplied;
+    }
+#endif
+
+    if (!virtio_ready)
+    {
+        arch::SerialWrite("[modeset] no re-programmable backend (virtio-gpu / bochs-vbe not live)\n");
         return DisplaySetModeResult::kFailed;
     }
 

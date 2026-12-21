@@ -381,7 +381,7 @@ bool SpkiMatchesPinSet(bool has_spki, const u8 spki[kHttpSpkiPinBytes], const u8
 // Content-Type / Content-Disposition or any other header).
 bool HeadersFitInCache(const HttpResult& res)
 {
-    if (res.header_count > kMaxCacheHeaders)
+    if (res.had_truncated_header || res.header_count > kMaxCacheHeaders)
     {
         return false;
     }

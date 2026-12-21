@@ -378,7 +378,7 @@ void PaintNetstatusContent(u32 cx, u32 cy, u32 cw, u32 ch)
         ++row;
     };
 
-    emit("IDX  MAC                IPV4             STATE   RX-PKT RX-BYTE  TX-PKT TX-BYTE  FW-DRP", fg_dim);
+    emit("IDX MAC               IPV4            STATE  RX-PKT RX-BYTE  TX-PKT TX-BYTE FW-DRP", fg_dim);
 
     const u64 n = duetos::net::InterfaceCount();
     u32 bound_rows = 0;
@@ -405,13 +405,11 @@ void PaintNetstatusContent(u32 cx, u32 cy, u32 cw, u32 ch)
         line[o++] = static_cast<char>('0' + (i / 10));
         line[o++] = static_cast<char>('0' + (i % 10));
         line[o++] = ' ';
-        line[o++] = ' ';
 
         char mac_text[18];
         FormatMac(duetos::net::InterfaceMac(i), mac_text);
         for (u32 k = 0; k < 17; ++k)
             line[o++] = mac_text[k];
-        line[o++] = ' ';
         line[o++] = ' ';
 
         char ip_text[20];
@@ -419,18 +417,18 @@ void PaintNetstatusContent(u32 cx, u32 cy, u32 cw, u32 ch)
         u32 ip_len = 0;
         while (ip_text[ip_len] != '\0')
             line[o++] = ip_text[ip_len++];
-        while (ip_len < 17)
+        while (ip_len < 15)
         {
             line[o++] = ' ';
             ++ip_len;
         }
+        line[o++] = ' ';
 
         const bool bound = duetos::net::InterfaceIsBound(i);
         const char* state_str = bound ? "BOUND" : "DOWN ";
         u32 s = 0;
         while (state_str[s] != '\0')
             line[o++] = state_str[s++];
-        line[o++] = ' ';
         line[o++] = ' ';
 
         const auto cnt = duetos::net::InterfaceCountersRead(i);
@@ -446,8 +444,8 @@ void PaintNetstatusContent(u32 cx, u32 cy, u32 cw, u32 ch)
         U64Col(line + o, 7, cnt.tx_bytes);
         o += 7;
         line[o++] = ' ';
-        U64Col(line + o, 7, cnt.tx_dropped_firewall);
-        o += 7;
+        U64Col(line + o, 6, cnt.tx_dropped_firewall);
+        o += 6;
         line[o] = '\0';
 
         emit(line, bound ? bound_fg : unbound_fg);

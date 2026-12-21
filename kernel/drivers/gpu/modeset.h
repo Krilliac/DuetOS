@@ -87,10 +87,9 @@ bool DisplaySetMode(u32 width, u32 height);
 // ---- Connector-aware multi-monitor mode queries -------------------
 
 inline constexpr DisplayMode kDisplayStandardModes[] = {
-    {800u, 600u, "800 x 600"},
-    {1024u, 768u, "1024 x 768"},
-    {1280u, 720u, "1280 x 720"},
-    {1280u, 1024u, "1280 x 1024"},
+    {800u, 600u, "800 x 600"},     {1024u, 768u, "1024 x 768"}, {1280u, 720u, "1280 x 720"},
+    {1280u, 800u, "1280 x 800"},   {1440u, 900u, "1440 x 900"}, {1600u, 900u, "1600 x 900"},
+    {1920u, 1080u, "1920 x 1080"},
 };
 
 inline constexpr u32 kDisplayStandardModeCount =

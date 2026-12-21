@@ -22,32 +22,35 @@ constexpr u32 kCursorHeight = 20;
 enum : u8
 {
     kPxTransparent = 0,
-    kPxOutline = 1, // drawn as black
-    kPxFill = 2,    // drawn as white
+    kPxOutline = 1,     // drawn as opaque outline (black by default)
+    kPxFill = 2,        // drawn as opaque fill (white by default)
+    kPxAaOutlineHi = 3, // ~68% alpha outline anti-alias fringe
+    kPxAaOutlineLo = 4, // ~34% alpha outline anti-alias fringe
+    kPxAaShadow = 5,    // ~22% alpha subtle drop-shadow edge
 };
 
 // clang-format off
 constinit const u8 kArrowMask[kCursorHeight][kCursorWidth] = {
-    {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, // row 0  #
-    {1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, //        ##
-    {1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0}, //        #.#
-    {1, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0}, //        #..#
-    {1, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0},
-    {1, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0},
-    {1, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0},
-    {1, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0},
-    {1, 2, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0},
-    {1, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0, 0},
-    {1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0}, // widest
+    {1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, // row 0  tip + soft AA edge
+    {1, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0}, //        ##
+    {1, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0}, //        #.#
+    {1, 2, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0}, //        #..#
+    {1, 2, 2, 2, 1, 4, 0, 0, 0, 0, 0, 0},
+    {1, 2, 2, 2, 2, 1, 4, 0, 0, 0, 0, 0},
+    {1, 2, 2, 2, 2, 2, 1, 4, 0, 0, 0, 0},
+    {1, 2, 2, 2, 2, 2, 2, 1, 4, 0, 0, 0},
+    {1, 2, 2, 2, 2, 2, 2, 2, 1, 4, 0, 0},
+    {1, 2, 2, 2, 2, 2, 2, 2, 2, 1, 4, 0},
+    {1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 4}, // widest
     {1, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1}, // elbow — tail starts
-    {1, 2, 2, 2, 1, 2, 2, 1, 0, 0, 0, 0},
-    {1, 2, 2, 1, 1, 2, 2, 1, 0, 0, 0, 0},
-    {1, 2, 1, 0, 1, 2, 2, 1, 0, 0, 0, 0},
-    {1, 1, 0, 0, 0, 1, 2, 2, 1, 0, 0, 0},
-    {1, 0, 0, 0, 0, 1, 2, 2, 1, 0, 0, 0},
-    {0, 0, 0, 0, 0, 0, 1, 2, 2, 1, 0, 0},
-    {0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0},
-    {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {1, 2, 2, 2, 1, 2, 2, 1, 5, 5, 5, 5},
+    {1, 2, 2, 1, 1, 2, 2, 1, 4, 0, 0, 0},
+    {1, 2, 1, 4, 1, 2, 2, 1, 4, 0, 0, 0},
+    {1, 1, 4, 0, 4, 1, 2, 2, 1, 4, 0, 0},
+    {1, 4, 0, 0, 5, 1, 2, 2, 1, 4, 0, 0},
+    {4, 0, 0, 0, 0, 4, 1, 2, 2, 1, 4, 0},
+    {0, 0, 0, 0, 0, 5, 1, 1, 1, 1, 5, 0},
+    {0, 0, 0, 0, 0, 0, 5, 5, 5, 5, 0, 0},
 };
 
 // I-beam: vertical bar with serifs top + bottom. Hot spot is
@@ -153,18 +156,18 @@ constinit const u8 kResizeEWMask[kCursorHeight][kCursorWidth] = {
 
 // Diagonal NESW resize: ⤢, top-right ↔ bottom-left arrow.
 constinit const u8 kResizeNESWMask[kCursorHeight][kCursorWidth] = {
-    {0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0}, // top-right arrowhead
-    {0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 1, 0},
-    {0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 1, 0},
-    {0, 0, 0, 0, 0, 0, 1, 2, 2, 1, 1, 0},
-    {0, 0, 0, 0, 0, 1, 2, 2, 1, 0, 1, 0},
-    {0, 0, 0, 0, 1, 2, 2, 1, 0, 0, 0, 0},
-    {0, 0, 0, 1, 2, 2, 1, 0, 0, 0, 0, 0},
-    {0, 0, 1, 2, 2, 1, 0, 0, 0, 0, 0, 0},
-    {0, 1, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0},
-    {0, 1, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0},
-    {0, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0},
-    {1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0}, // bottom-left arrowhead
+    {0, 0, 0, 0, 0, 0, 4, 1, 1, 1, 1, 0}, // top-right arrowhead
+    {0, 0, 0, 0, 0, 0, 4, 1, 2, 2, 1, 0},
+    {0, 0, 0, 0, 0, 4, 4, 1, 2, 2, 1, 0},
+    {0, 0, 0, 0, 4, 4, 1, 2, 2, 1, 1, 0},
+    {0, 0, 0, 4, 4, 1, 2, 2, 1, 4, 1, 0},
+    {0, 0, 4, 4, 1, 2, 2, 1, 4, 0, 0, 0},
+    {0, 4, 4, 1, 2, 2, 1, 4, 0, 0, 0, 0},
+    {4, 4, 1, 2, 2, 1, 4, 0, 0, 0, 0, 0},
+    {4, 1, 2, 2, 1, 4, 0, 0, 0, 0, 0, 0},
+    {4, 1, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0},
+    {4, 1, 1, 4, 1, 1, 0, 0, 0, 0, 0, 0},
+    {1, 1, 1, 1, 4, 0, 0, 0, 0, 0, 0, 0}, // bottom-left arrowhead
     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -177,17 +180,17 @@ constinit const u8 kResizeNESWMask[kCursorHeight][kCursorWidth] = {
 
 // Diagonal NWSE resize: ⤡, top-left ↔ bottom-right arrow.
 constinit const u8 kResizeNWSEMask[kCursorHeight][kCursorWidth] = {
-    {1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0}, // top-left arrowhead
-    {1, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
-    {1, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
-    {1, 1, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0},
-    {1, 0, 1, 2, 2, 1, 0, 0, 0, 0, 0, 0},
-    {0, 0, 0, 1, 2, 2, 1, 0, 0, 0, 0, 0},
-    {0, 0, 0, 0, 1, 2, 2, 1, 0, 0, 0, 0},
-    {0, 0, 0, 0, 0, 1, 2, 2, 1, 0, 0, 0},
-    {0, 0, 0, 0, 0, 0, 1, 2, 2, 1, 0, 0},
-    {0, 0, 0, 0, 0, 0, 1, 1, 2, 1, 0, 0},
-    {0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0}, // bottom-right arrowhead
+    {1, 1, 1, 1, 4, 0, 0, 0, 0, 0, 0, 0}, // top-left arrowhead
+    {1, 2, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0},
+    {1, 2, 2, 1, 4, 4, 0, 0, 0, 0, 0, 0},
+    {1, 1, 2, 2, 1, 4, 4, 0, 0, 0, 0, 0},
+    {1, 4, 1, 2, 2, 1, 4, 4, 0, 0, 0, 0},
+    {0, 0, 4, 1, 2, 2, 1, 4, 4, 0, 0, 0},
+    {0, 0, 0, 4, 1, 2, 2, 1, 4, 4, 0, 0},
+    {0, 0, 0, 0, 4, 1, 2, 2, 1, 4, 4, 0},
+    {0, 0, 0, 0, 0, 4, 1, 2, 2, 1, 4, 0},
+    {0, 0, 0, 0, 0, 0, 1, 1, 2, 1, 4, 0},
+    {0, 0, 0, 0, 0, 4, 1, 1, 1, 1, 4, 0}, // bottom-right arrowhead
     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -380,8 +383,19 @@ void DrawAt(u32 x, u32 y)
             {
                 continue;
             }
-            const u32 rgb = (kind == kPxOutline) ? g_colour_outline : g_colour_fill;
-            FramebufferPutPixel(x + xi, y + yi, rgb);
+            if (kind == kPxOutline)
+            {
+                FramebufferPutPixel(x + xi, y + yi, g_colour_outline);
+            }
+            else if (kind == kPxFill)
+            {
+                FramebufferPutPixel(x + xi, y + yi, g_colour_fill);
+            }
+            else
+            {
+                const u32 alpha = (kind == kPxAaOutlineHi) ? 174U : ((kind == kPxAaOutlineLo) ? 88U : 56U);
+                FramebufferBlendPixel(x + xi, y + yi, (alpha << 24) | (g_colour_outline & 0x00FFFFFFU));
+            }
         }
     }
     // Tell the compositor we touched live-FB pixels here so the next

@@ -691,14 +691,10 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     //                                data collection during testing)
     duetos::env::PolicyConfigInitFromCmdline(duetos::core::FindBootCmdline(mb_info_phys));
 
-    // klog online as early as Serial. Self-test prints one line at
-    // each severity so visual inspection of the early boot log
-    // confirms the tag format + u64-value form are working. Trace
-    // calls are gated by the runtime threshold — boot-time default
-    // is keyed off `core::kKlogDefaultLevel` (Debug for debug
-    // builds, Info for release). Use `loglevel <t|d|i|w|e>` at the
-    // shell to flip live.
-    duetos::core::KLogSelfTest();
+    // klog online as early as Serial. Run the synthetic multi-severity
+    // sanity lines only when boot self-tests are compiled in so release
+    // boots do not start with fabricated [W]/[E]/[C] alarms.
+    DUETOS_BOOT_SELFTEST(duetos::core::KLogSelfTest());
 
     // Build-flavor banner. Single line so the boot log reader can
     // see at a glance which preset produced this image — useful
@@ -4470,8 +4466,8 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // ui-ticker beat, so kernel activity appears without the
     // user having to flip consoles.
     duetos::drivers::video::WindowChrome logview_chrome = theme_chrome(Role::LogView);
-    logview_chrome.x = 210;
-    logview_chrome.y = 220;
+    logview_chrome.x = 160;
+    logview_chrome.y = 260;
     logview_chrome.w = 540;
     logview_chrome.h = 260;
     const duetos::drivers::video::WindowHandle logview_handle =
@@ -4757,7 +4753,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     duetos::drivers::video::WindowChrome help_chrome = theme_chrome(Role::Help);
     help_chrome.x = 180;
     help_chrome.y = 50;
-    help_chrome.w = 496;
+    help_chrome.w = 544;
     help_chrome.h = 480;
     const duetos::drivers::video::WindowHandle help_handle =
         duetos::drivers::video::WindowRegister(help_chrome, "Help");
@@ -5007,7 +5003,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
         duetos::drivers::video::WindowChrome chrome = theme_chrome(Role::Settings);
         chrome.x = 220;
         chrome.y = 110;
-        chrome.w = 720;
+        chrome.w = 760;
         chrome.h = 260;
         const duetos::drivers::video::WindowHandle h = duetos::drivers::video::WindowRegister(chrome, "Network Status");
         duetos::drivers::video::WindowSetVisible(h, false);

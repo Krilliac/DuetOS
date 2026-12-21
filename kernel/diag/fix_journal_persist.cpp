@@ -85,6 +85,16 @@ constinit u32 g_consecutive_failures = 0;
 constexpr u32 kMaxConsecutiveFailures = 3;
 constinit bool g_back_off_logged = false;
 
+// Dirty-skip tracking (guarded by g_flush_mutex). The 1 Hz periodic tick
+// previously rewrote KERNEL.FIX to FAT32 every second even when zero
+// records had been added since the last flush, churning NVMe I/O and
+// holding the FAT32 driver mutex continuously. Explicit flushes (install,
+// dfix flush, self-test) set g_force_next_write so they always persist.
+constinit u64 g_last_flushed_recorded = 0;
+constinit u64 g_last_flushed_unique = 0;
+constinit bool g_has_flushed_once = false;
+constinit bool g_force_next_write = false;
+
 // File header — 16 bytes, prepended once before the FixRecord
 // concatenation. Format documented in fix_journal_persist.h.
 struct FixFileHeader
@@ -179,6 +189,13 @@ bool WriteRingSnapshot(const fs::fat32::Volume* v)
 {
     namespace fat = fs::fat32;
 
+    const FixJournalStats cur_stats = FixJournalGetStats();
+    if (g_has_flushed_once && !g_force_next_write && cur_stats.records_recorded == g_last_flushed_recorded &&
+        cur_stats.records_unique == g_last_flushed_unique)
+    {
+        return true;
+    }
+
     // Snapshot the entire ring into the static scratch up-front so
     // the header's record_count matches what we're about to write.
     // The snapshot is most-recent-first; we want oldest-first on
@@ -230,6 +247,10 @@ bool WriteRingSnapshot(const fs::fat32::Volume* v)
             KLOG_WARN("diag/fix-journal-persist", "replace KERNEL.FIX payload failed");
         return false;
     }
+    g_last_flushed_recorded = cur_stats.records_recorded;
+    g_last_flushed_unique = cur_stats.records_unique;
+    g_has_flushed_once = true;
+    g_force_next_write = false;
     return true;
 }
 
@@ -251,6 +272,7 @@ bool FixJournalPersistInstall()
     FlushLockScope lock;
     RotateChain(v);
 
+    g_force_next_write = true;
     if (!WriteRingSnapshot(v))
     {
         return false;
@@ -278,6 +300,7 @@ bool FixJournalPersistFlush()
         return false;
     }
     FlushLockScope lock;
+    g_force_next_write = true;
     if (!WriteRingSnapshot(v))
     {
         return false;

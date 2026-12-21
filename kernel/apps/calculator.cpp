@@ -12,6 +12,8 @@
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
+#include "drivers/video/ttf.h"
+#include "drivers/video/ttf_raster.h"
 #include "i18n/live_ui_hooks.h"
 
 namespace duetos::apps::calculator
@@ -1565,16 +1567,56 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     const u32 x = ox + 8u;
     const u32 w = (ow >= 16u) ? ow - 16u : ow;
 
-    // 2) Hero readout — right-aligned tabular digits. Clipped to the
-    //    strip so a long value never paints past the client rect
-    //    (F-051).
-    BuildDisplayView(w);
-    u32 vlen = 0;
-    while (g_state.display_view[vlen] != '\0')
-        ++vlen;
-    const u32 vw = vlen * 8u * kReadoutScale;
-    const u32 vx = (vw < w) ? x + w - vw : x;
-    FramebufferDrawStringScaled(vx, cy + kReadoutY, g_state.display_view, readout_fg, body, kReadoutScale);
+    // 2) Hero readout — right-aligned digits. On TTF-capable themes render
+    //    crisp anti-aliased TrueType numerals (stepping down 32 -> 26 -> 20 px
+    //    before applying the '>' overflow view) instead of blocky 4x 8x8 ROM
+    //    glyphs; bitmap themes keep the classic 4x tabular ROM readout.
+    const auto& th = duetos::drivers::video::ThemeCurrent();
+    const duetos::drivers::video::TtfFont* hero_font =
+        (th.font_kind == duetos::drivers::video::Theme::FontKind::Ttf)
+            ? ((duetos::drivers::video::TtfChromeBoldGet() != nullptr) ? duetos::drivers::video::TtfChromeBoldGet()
+                                                                       : duetos::drivers::video::TtfChromeFontGet())
+            : nullptr;
+    if (hero_font != nullptr)
+    {
+        const char* src = (g_state.display_len == 0) ? "0" : g_state.display;
+        u32 px_h = 32U;
+        u32 tw = duetos::drivers::video::TtfMeasureString(*hero_font, src, px_h);
+        if (tw > w)
+        {
+            px_h = 26U;
+            tw = duetos::drivers::video::TtfMeasureString(*hero_font, src, px_h);
+        }
+        if (tw > w)
+        {
+            px_h = 20U;
+            tw = duetos::drivers::video::TtfMeasureString(*hero_font, src, px_h);
+        }
+        const char* drawn = src;
+        if (tw > w)
+        {
+            BuildDisplayView(w);
+            drawn = g_state.display_view;
+            tw = duetos::drivers::video::TtfMeasureString(*hero_font, drawn, px_h);
+        }
+        const u32 vx = (tw < w) ? (x + w - tw) : x;
+        const u32 strip_h = (kRadixY > kReadoutY + 4U) ? (kRadixY - kReadoutY - 4U) : 32U;
+        // TtfDrawStringFont places the baseline at vy + px_h (cap height ~0.72 * px_h),
+        // so nudge up by 4 px to center numerals optically between expression and radix rows.
+        const u32 pad = (strip_h > px_h) ? (strip_h - px_h) / 2U : 0U;
+        const u32 vy = (cy + kReadoutY + pad >= 4U) ? (cy + kReadoutY + pad - 4U) : (cy + kReadoutY);
+        (void)duetos::drivers::video::TtfDrawStringFont(*hero_font, vx, vy, drawn, readout_fg, px_h);
+    }
+    else
+    {
+        BuildDisplayView(w);
+        u32 vlen = 0;
+        while (g_state.display_view[vlen] != '\0')
+            ++vlen;
+        const u32 vw = vlen * 8u * kReadoutScale;
+        const u32 vx = (vw < w) ? x + w - vw : x;
+        FramebufferDrawStringScaled(vx, cy + kReadoutY, g_state.display_view, readout_fg, body, kReadoutScale);
+    }
 
     // 3) Memory indicator — small "M" at the left of the expression
     //    line when the register holds a non-zero value.

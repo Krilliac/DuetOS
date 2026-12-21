@@ -149,6 +149,7 @@ IrqFlags SpinLockAcquire(SpinLock&)
 void SpinLockRelease(SpinLock&, IrqFlags) {}
 } // namespace duetos::sync
 
+#include "apps/browser/assistant_heuristic.cpp"
 #include "apps/browser/assistant_remote.cpp"
 #include "apps/browser/dock_surface.cpp"
 #include "apps/browser/favicon.cpp"
@@ -1261,6 +1262,224 @@ void TestRemoteLlmSecretStoreAndClient()
     EXPECT_FALSE(AssistantRemoteQuery("hi", reply, sizeof(reply)));
 }
 
+// =========================================================================
+// 8. Browser Assistant on-device intelligence, HTML page digest, math/base/unit
+//    evaluation, DuetOS OS help, prompt history, word-wrap & logout scrub
+// =========================================================================
+
+void TestAssistantGroundedEngineAndSession()
+{
+    using namespace duetos::apps::browser;
+
+    char out[kAssistantMsgTextCap] = {};
+
+    // Legacy 3-arg contract compatibility.
+    EXPECT_TRUE(AssistantRespond("help", out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "open <url>"));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "local mode"));
+    EXPECT_TRUE(AssistantRespond("open https://claude.ai/code", out, sizeof(out)));
+    EXPECT_STREQ(out, "navigate:https://claude.ai/code");
+    EXPECT_TRUE(AssistantRespond("status", out, sizeof(out)));
+    EXPECT_STREQ(out, "status:requested");
+    EXPECT_TRUE(AssistantRespond("arm?", out, sizeof(out)));
+    EXPECT_STREQ(out, "status:requested");
+    EXPECT_TRUE(AssistantRespond("who won the game tonight", out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "On-device mode"));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "Try `help`"));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "`search who won the game tonight`."));
+    char smallOut[128] = {};
+    EXPECT_TRUE(AssistantRespond("who won the game tonight", smallOut, sizeof(smallOut)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(smallOut, "Try `help`"));
+
+    // Rich HTML page awareness: strips <script>/<style>/comments, decodes entities,
+    // extracts <title>, <h1>/<h2> headings, <a href> links, and rejects javascript: links.
+    const char* sampleHtml = "<!doctype html><html><head><title>DuetOS &amp; Architecture</title>"
+                             "<style>body{color:red}</style><script>const secretToken = 42;</script></head>"
+                             "<body><!-- hidden comment -->"
+                             "<h1>Kernel Overview</h1><h2>Networking &mdash; TLS 1.2</h2>"
+                             "<p>Built from scratch with capability gates &amp; native PE/ELF execution.</p>"
+                             "<a href=\"/docs/guide\">Read Guide</a>"
+                             "<a href=\"javascript:alert(1)\">Evil</a>"
+                             "<a href=\"https://iana.org/domains/example\">IANA Spec</a>"
+                             "</body></html>";
+
+    AssistantPageContext ctx{};
+    ctx.url = "https://example.com/index.html";
+    ctx.title = "example.com";
+    ctx.html = sampleHtml;
+    ctx.htmlLen = ::duetos_host_test::StrLen32(sampleHtml);
+    ctx.status = "[S] HTTP 200";
+    ctx.statusCode = 200u;
+    ctx.linkCount = 2u;
+    ctx.onStartPage = false;
+    ctx.renderReady = true;
+    ctx.isHttps = true;
+
+    EXPECT_TRUE(AssistantRespondWithContext("summarize this page", ctx, out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "DuetOS & Architecture"));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "Kernel Overview"));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "Networking - TLS 1.2"));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "capability gates & native PE/ELF"));
+    EXPECT_FALSE(::duetos_host_test::StrContains(out, "secretToken"));
+    EXPECT_FALSE(::duetos_host_test::StrContains(out, "hidden comment"));
+
+    // Non-NUL-terminated HTML slice safety under ASan.
+    char exactBuf[64];
+    const char* rawFrag = "<h1>Exact</h1><p>Bounded slice</p>TRAILING_GARBAGE_SECRET";
+    const u32 exactLen = 34u; // excludes TRAILING_GARBAGE_SECRET
+    for (u32 i = 0u; i < exactLen; ++i)
+    {
+        exactBuf[i] = rawFrag[i];
+    }
+    AssistantPageContext sliceCtx = ctx;
+    sliceCtx.html = exactBuf;
+    sliceCtx.htmlLen = exactLen;
+    EXPECT_TRUE(AssistantRespondWithContext("summarize", sliceCtx, out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "Bounded slice"));
+    EXPECT_FALSE(::duetos_host_test::StrContains(out, "GARBAGE"));
+
+    // Link & heading extraction.
+    EXPECT_TRUE(AssistantRespondWithContext("list links", ctx, out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "[Read Guide] https://example.com/docs/guide"));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "[IANA Spec] https://iana.org/domains/example"));
+    EXPECT_FALSE(::duetos_host_test::StrContains(out, "javascript:"));
+
+    EXPECT_TRUE(AssistantRespondWithContext("headings", ctx, out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "Kernel Overview"));
+
+    // Page error diagnostics (DNS / TLS / HTTP 404).
+    AssistantPageContext errCtx{};
+    errCtx.url = "https://bad.invalid/";
+    errCtx.status = "DNS resolve failed: bad.invalid";
+    errCtx.onStartPage = false;
+    errCtx.lastFetchFailed = true;
+    EXPECT_TRUE(AssistantRespondWithContext("explain error", errCtx, out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "NXDOMAIN"));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "nslookup"));
+
+    // Base, unit, and UBSan-safe 64-bit math expressions.
+    EXPECT_TRUE(AssistantRespondWithContext("0xFF", ctx, out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "255 (dec)"));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "0b11111111"));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "0o377"));
+
+    EXPECT_TRUE(AssistantRespondWithContext("256 KiB", ctx, out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "262,144 bytes"));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "0x40000"));
+
+    EXPECT_TRUE(AssistantRespondWithContext("4 GiB in MiB", ctx, out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "4096 MiB"));
+
+    EXPECT_TRUE(AssistantRespondWithContext("100 C to F", ctx, out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "212 F"));
+
+    EXPECT_TRUE(AssistantRespondWithContext("(12 + 34) * 10", ctx, out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "460"));
+
+    EXPECT_TRUE(AssistantRespondWithContext("10 / 3", ctx, out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "3.333"));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "rem 1"));
+
+    EXPECT_TRUE(AssistantRespondWithContext("42 / 0", ctx, out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "division by zero"));
+
+    // Hostile 64-bit signed overflow checks (must return graceful overflow, zero UBSan traps).
+    EXPECT_TRUE(AssistantRespondWithContext("9223372036854775807 + 1", ctx, out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "overflow"));
+    EXPECT_TRUE(AssistantRespondWithContext("999999999999 * 999999999999", ctx, out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "overflow"));
+    EXPECT_TRUE(AssistantRespondWithContext("1 << 64", ctx, out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "overflow"));
+
+    // Accurate DuetOS OS & Browser shortcut/command reference + search/open intents.
+    EXPECT_TRUE(AssistantRespondWithContext("duetos shortcuts", ctx, out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "Alt+Space"));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "Win+`"));
+    EXPECT_TRUE(AssistantRespondWithContext("browser shortcuts", ctx, out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "Ctrl+Shift+Esc"));
+    EXPECT_TRUE(AssistantRespondWithContext("shell commands", ctx, out, sizeof(out)));
+    EXPECT_TRUE(::duetos_host_test::StrContains(out, "peexec"));
+    EXPECT_TRUE(AssistantRespondWithContext("open docs", ctx, out, sizeof(out)));
+    EXPECT_STREQ(out, "navigate:https://lite.duckduckgo.com/lite/");
+    EXPECT_TRUE(AssistantRespondWithContext("search rust os", ctx, out, sizeof(out)));
+    EXPECT_STREQ(out, "navigate:https://duckduckgo.com/html/?q=rust+os");
+
+    char groundedRemote[512] = {};
+    AssistantBuildRemotePromptWithContext("what does this page teach?", ctx, groundedRemote, sizeof(groundedRemote));
+    EXPECT_TRUE(::duetos_host_test::StrContains(groundedRemote, "DuetOS & Architecture"));
+    EXPECT_TRUE(::duetos_host_test::StrContains(groundedRemote, "User: what does this page teach?"));
+
+    // AssistantSession conversation flow, caret editing, Up/Down prompt history,
+    // word-wrap visual lines, scroll clamping, and VolatileZero Scrub().
+    AssistantSession sess{};
+    sess.EnsureWelcome();
+    EXPECT_EQ(sess.messageCount, 1u);
+
+    sess.FeedChar('1');
+    sess.FeedChar('2');
+    sess.FeedChar('*');
+    sess.FeedChar('4');
+    sess.FeedKey(kAssistKeyArrowLeft);
+    sess.FeedChar('3'); // "12*34"
+    EXPECT_STREQ(sess.input, "12*34");
+
+    char navUrl[256] = {};
+    char remotePrompt[512] = {};
+    EXPECT_EQ(
+        static_cast<u32>(sess.SubmitCurrentInput(ctx, navUrl, sizeof(navUrl), remotePrompt, sizeof(remotePrompt))),
+        static_cast<u32>(AssistantSubmitKind::HandledLocal));
+    EXPECT_EQ(sess.inputLen, 0u);
+    EXPECT_EQ(sess.messageCount, 3u);
+    EXPECT_TRUE(::duetos_host_test::StrContains(sess.messages[2].text, "408"));
+
+    sess.SetInput("summarize page");
+    EXPECT_EQ(
+        static_cast<u32>(sess.SubmitCurrentInput(ctx, navUrl, sizeof(navUrl), remotePrompt, sizeof(remotePrompt))),
+        static_cast<u32>(AssistantSubmitKind::HandledLocal));
+
+    // Draft preservation across Up/Down prompt history navigation.
+    sess.SetInput("my draft");
+    EXPECT_TRUE(sess.FeedKey(kAssistKeyArrowUp));
+    EXPECT_STREQ(sess.input, "summarize page");
+    EXPECT_TRUE(sess.FeedKey(kAssistKeyArrowUp));
+    EXPECT_STREQ(sess.input, "12*34");
+    EXPECT_TRUE(sess.FeedKey(kAssistKeyArrowDown));
+    EXPECT_STREQ(sess.input, "summarize page");
+    EXPECT_TRUE(sess.FeedKey(kAssistKeyArrowDown));
+    EXPECT_STREQ(sess.input, "my draft");
+
+    // Navigation submission normalizes bare domains and welcome demo page.
+    EXPECT_EQ(static_cast<u32>(sess.SubmitPrompt("open example.com", ctx, navUrl, sizeof(navUrl), remotePrompt,
+                                                 sizeof(remotePrompt))),
+              static_cast<u32>(AssistantSubmitKind::Navigate));
+    EXPECT_STREQ(navUrl, "https://example.com");
+    EXPECT_EQ(static_cast<u32>(
+                  sess.SubmitPrompt("open welcome", ctx, navUrl, sizeof(navUrl), remotePrompt, sizeof(remotePrompt))),
+              static_cast<u32>(AssistantSubmitKind::Navigate));
+    EXPECT_STREQ(navUrl, "duet://welcome");
+
+    // Word-wrap visual line layout & scroll clamping.
+    AssistantVisualLine vlines[kAssistantMaxVisualLines] = {};
+    const u32 totalLines = sess.BuildVisualLines(28u, vlines, kAssistantMaxVisualLines);
+    EXPECT_TRUE(totalLines > 8u);
+    const u32 bottomScroll = sess.ClampScroll(totalLines, 6u);
+    EXPECT_EQ(bottomScroll, totalLines - 6u);
+    sess.ScrollByLines(-3);
+    EXPECT_EQ(sess.scrollLine, bottomScroll - 3u);
+    EXPECT_FALSE(sess.autoScrollBottom);
+    sess.ScrollByLines(100);
+    EXPECT_EQ(sess.scrollLine, bottomScroll);
+    EXPECT_TRUE(sess.autoScrollBottom);
+
+    // Logout scrub wipes every byte of transcript, input, draft, and prompt history.
+    sess.Scrub();
+    EXPECT_EQ(sess.messageCount, 0u);
+    EXPECT_EQ(sess.historyCount, 0u);
+    EXPECT_EQ(sess.inputLen, 0u);
+    EXPECT_EQ(sess.input[0], '\0');
+    EXPECT_EQ(sess.history[0][0], '\0');
+}
+
 } // namespace
 
 int main()
@@ -1272,5 +1491,6 @@ int main()
     TestPrivExecArgvValidation();
     TestOriginPredicateSpkiPins();
     TestRemoteLlmSecretStoreAndClient();
+    TestAssistantGroundedEngineAndSession();
     return ::duetos_host_test::finish_main("apps_browser_wave12");
 }

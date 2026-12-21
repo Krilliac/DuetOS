@@ -942,6 +942,10 @@ inline u64 SchedSumReaped()
 // reported by the heartbeat and by the `top` shell command.
 constinit u64 g_total_ticks = 0;
 constinit u64 g_idle_ticks = 0;
+// Published once SchedInit installs the boot task. Lets Schedule()
+// distinguish benign pre-SchedInit self-test drains (CriticalSelfTest)
+// from a genuine post-init null-current bug.
+constinit bool g_sched_inited = false;
 // Shared 1 Hz scheduler sample ring for Aurora/taskbar diagnostic
 // surfaces. Written lazily by SchedStatsSampleSnapshotRead under this
 // small untagged lock, never from the hot timer path; this keeps
@@ -3697,6 +3701,7 @@ void SchedInit()
     __atomic_store_n(&boot_task->on_cpu, 1u, __ATOMIC_RELEASE);
 
     CurrentSlotIrqOff() = boot_task; // SchedInit: BSP only, no peer CPU exists to steal
+    __atomic_store_n(&g_sched_inited, true, __ATOMIC_RELEASE);
     SchedCpuIncCreated();
     SchedCpuIncLive();
     // Push the boot task onto the global "all live tasks" list.
@@ -4813,11 +4818,23 @@ void Schedule()
     KPATH_HOT(Manual, "sched.schedule.entry");
     if (Current() == nullptr)
     {
-        // pre-SchedInit timer tick (shouldn't happen, but be safe).
-        // Log once so a recurring null-current pattern is visible
-        // without burying the boot log in tick-rate spam.
         KPATH(Branch, "sched.schedule.no_current");
-        KLOG_ONCE_WARN("sched", "Schedule called with no current task (pre-SchedInit?)");
+        if (__atomic_load_n(&g_sched_inited, __ATOMIC_ACQUIRE))
+        {
+            // Post-SchedInit null current is unexpected — warn once.
+            KLOG_ONCE_WARN("sched", "Schedule called with no current task");
+        }
+        else
+        {
+            // Pre-SchedInit calls (e.g. CriticalSelfTest exercising the
+            // deferred-preempt drain before SchedInit) are expected.
+            static constinit bool s_pre_init_logged = false;
+            if (!s_pre_init_logged)
+            {
+                s_pre_init_logged = true;
+                KLOG_DEBUG("sched", "Schedule called before SchedInit (pre-init self-test)");
+            }
+        }
         return;
     }
 
@@ -9837,6 +9854,15 @@ u64 SchedSnapshotBlockedTasks(SchedBlockedTaskInfo* out, u64 cap)
             // but unactionable noise.
             continue;
         }
+        if (t->process != nullptr && t->waiting_on == &t->process->stdin_ring.waiters)
+        {
+            // Interactive console stdin wait: a foreground user shell (e.g.
+            // /bin/usershell.elf) legitimately blocks indefinitely waiting
+            // for user keystrokes. Scoped strictly to this wait queue so
+            // genuine deadlocks in the same process on mutexes, pipes, or
+            // filesystem locks remain fully covered by the hung-task detector.
+            continue;
+        }
         out[written].id = t->id;
         out[written].name = t->name;
         out[written].block_start_tick = t->block_start_tick;
@@ -11407,13 +11433,16 @@ void SchedStartIdle(const char* name)
             // peer's slot (panic = CurrentCpu mis-resolution).
             // Raw serial because we hold no locks and want zero
             // re-entry risk; klog routes through Tee.
-            arch::SerialWrite("[sched/idle] armed cpu_id=");
-            arch::SerialWriteHex(static_cast<u64>(self->cpu_id));
-            arch::SerialWrite(" perpcu=");
-            arch::SerialWriteHex(reinterpret_cast<u64>(self));
-            arch::SerialWrite(" idle=");
-            arch::SerialWriteHex(reinterpret_cast<u64>(self->idle_task));
-            arch::SerialWrite("\n");
+            {
+                arch::SerialLineGuard guard;
+                arch::SerialWrite("[sched/idle] armed cpu_id=");
+                arch::SerialWriteHex(static_cast<u64>(self->cpu_id));
+                arch::SerialWrite(" perpcu=");
+                arch::SerialWriteHex(reinterpret_cast<u64>(self));
+                arch::SerialWrite(" idle=");
+                arch::SerialWriteHex(reinterpret_cast<u64>(self->idle_task));
+                arch::SerialWrite("\n");
+            }
         }
     }
     core::Log(core::LogLevel::Info, "sched/idle", "idle task online");
@@ -11681,7 +11710,7 @@ void ReprimeIdleTaskForS3Resume(cpu::PerCpu* pcpu)
     //    AP's own LAPIC MMIO registers.
     arch::LapicTimerStartOnCurrent();
 
-    KLOG_WARN_S("sched/smp", "AP scheduler-join complete; entering idle loop", "cpu", name);
+    KLOG_INFO_S("sched/smp", "AP scheduler-join complete; entering idle loop", "cpu", name);
 
     // 4. Drop into idle. The first timer IRQ on this CPU enters
     //    Schedule(), pulls a runnable task off this CPU's runqueue

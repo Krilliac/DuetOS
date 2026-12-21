@@ -798,6 +798,12 @@ KernelHeapStats KernelHeapStatsRead()
     return CollectHeapStatsLocked(/*include_route_caches=*/true);
 }
 
+SystemMemoryStats SystemMemoryStatsRead()
+{
+    const KernelHeapStats heap = KernelHeapStatsRead();
+    return ComputeSystemMemoryStats(TotalFrames(), FreeFramesCount(), HwReservedFrames(), KernelImageFrames(), heap);
+}
+
 bool KernelHeapStatsTryRead(KernelHeapStats* out)
 {
     if (out == nullptr)

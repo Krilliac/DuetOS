@@ -539,7 +539,7 @@ void RefreshSysmonHeader()
 {
     const u32 off = (g_state.history_offset < g_state.count) ? g_state.history_offset : 0U;
     const Sample latest = (g_state.count > 0) ? RingAt(off) : Sample{};
-    const auto h = mm::KernelHeapStatsRead();
+    const auto mem = mm::SystemMemoryStatsRead();
     u32 lp = 0;
     AppendStr(g_header_text, &lp, sizeof(g_header_text), "CPU ");
     AppendU64(g_header_text, &lp, sizeof(g_header_text), latest.cpu_pct);
@@ -551,13 +551,16 @@ void RefreshSysmonHeader()
     }
     else
     {
-        AppendStr(g_header_text, &lp, sizeof(g_header_text), "%  UPTIME ");
+        AppendStr(g_header_text, &lp, sizeof(g_header_text), "%  UPT ");
     }
     AppendUptime(g_header_text, &lp, sizeof(g_header_text), time::TickCount(), time::TickHz());
-    AppendStr(g_header_text, &lp, sizeof(g_header_text), "  WIN ");
-    AppendU64(g_header_text, &lp, sizeof(g_header_text), latest.alive_windows);
-    AppendStr(g_header_text, &lp, sizeof(g_header_text), "  POOL ");
-    AppendBytes(g_header_text, &lp, sizeof(g_header_text), h.pool_bytes);
+    AppendStr(g_header_text, &lp, sizeof(g_header_text), "  RAM ");
+    AppendU64(g_header_text, &lp, sizeof(g_header_text), mem.active_used_bytes >> 20);
+    AppendStr(g_header_text, &lp, sizeof(g_header_text), "/");
+    AppendU64(g_header_text, &lp, sizeof(g_header_text), mem.total_bytes >> 20);
+    AppendStr(g_header_text, &lp, sizeof(g_header_text), "M  AVAIL ");
+    AppendU64(g_header_text, &lp, sizeof(g_header_text), mem.available_bytes >> 20);
+    AppendStr(g_header_text, &lp, sizeof(g_header_text), "M");
     g_header_text[(lp < sizeof(g_header_text)) ? lp : sizeof(g_header_text) - 1] = '\0';
 }
 
@@ -566,14 +569,17 @@ void RefreshSysmonDetail()
     const u32 off = (g_state.history_offset < g_state.count) ? g_state.history_offset : 0U;
     const Sample latest = (g_state.count > 0) ? RingAt(off) : Sample{};
     const auto h = mm::KernelHeapStatsRead();
+    const auto mem = mm::SystemMemoryStatsRead();
     u32 lp = 0;
-    AppendStr(g_detail_text, &lp, sizeof(g_detail_text), "USED ");
+    AppendStr(g_detail_text, &lp, sizeof(g_detail_text), "KRN ");
+    AppendU64(g_detail_text, &lp, sizeof(g_detail_text), mem.kernel_image_bytes >> 20);
+    AppendStr(g_detail_text, &lp, sizeof(g_detail_text), "M  HEAP ");
     AppendBytes(g_detail_text, &lp, sizeof(g_detail_text), h.used_bytes);
+    AppendStr(g_detail_text, &lp, sizeof(g_detail_text), "/");
+    AppendBytes(g_detail_text, &lp, sizeof(g_detail_text), h.pool_bytes);
     AppendStr(g_detail_text, &lp, sizeof(g_detail_text), " (");
     AppendU64(g_detail_text, &lp, sizeof(g_detail_text), latest.heap_used_pct);
-    AppendStr(g_detail_text, &lp, sizeof(g_detail_text), "%)  FREE ");
-    AppendBytes(g_detail_text, &lp, sizeof(g_detail_text), h.free_bytes);
-    AppendStr(g_detail_text, &lp, sizeof(g_detail_text), "  FRAG ");
+    AppendStr(g_detail_text, &lp, sizeof(g_detail_text), "%)  FRAG ");
     AppendU64(g_detail_text, &lp, sizeof(g_detail_text), h.free_chunk_count);
     g_detail_text[(lp < sizeof(g_detail_text)) ? lp : sizeof(g_detail_text) - 1] = '\0';
 }

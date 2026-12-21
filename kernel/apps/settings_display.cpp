@@ -321,6 +321,8 @@ constexpr u64 kRevertSeconds = 10;
 // to the live mode on first Draw so the highlight starts on "current".
 constinit u32 g_sel = 0;
 constinit bool g_sel_init = false;
+constinit u32 g_hovered_mode = 0xFFFFFFFFU;
+constinit bool g_hovered_mode_action = false;
 
 // Pending-confirm state. While `g_pending`, a revert is armed for
 // `g_revert_deadline_ticks` and the previous geometry is stashed.
@@ -328,6 +330,51 @@ constinit bool g_pending = false;
 constinit u64 g_revert_deadline_ticks = 0;
 constinit u32 g_prev_w = 0;
 constinit u32 g_prev_h = 0;
+
+void ApplySelectedResolutionMode()
+{
+    using duetos::drivers::gpu::DisplayModeAt;
+    using duetos::drivers::gpu::DisplaySetModeDetailed;
+    using duetos::drivers::gpu::DisplaySetModeResult;
+
+    const auto fb = duetos::drivers::video::FramebufferGet();
+    const auto& m = DisplayModeAt(g_sel);
+    if (m.width == fb.width && m.height == fb.height)
+    {
+        duetos::drivers::video::NotifyShow("already at that resolution");
+        return;
+    }
+    // Stash the live geometry so a lapsed confirm reverts to it, THEN switch.
+    g_prev_w = fb.width;
+    g_prev_h = fb.height;
+    const DisplaySetModeResult mode_res = DisplaySetModeDetailed(m.width, m.height);
+    if (mode_res == DisplaySetModeResult::kApplied || mode_res == DisplaySetModeResult::kAppliedDegradedMirrors)
+    {
+        g_pending = true;
+        g_revert_deadline_ticks = ::duetos::arch::TimerTicks() + kRevertSeconds * ::duetos::arch::kTickFrequencyHz;
+        duetos::drivers::video::NotifyShow(mode_res == DisplaySetModeResult::kAppliedDegradedMirrors
+                                               ? "resolution applied (mirror degraded) — press K to keep"
+                                               : "resolution applied — press K to keep");
+    }
+    else
+    {
+        duetos::drivers::video::NotifyShow("resolution change failed");
+    }
+}
+
+void KeepPendingResolutionMode()
+{
+    using duetos::drivers::gpu::DisplayCurrentModeIndex;
+    using duetos::drivers::gpu::DisplayModeCount;
+
+    if (!g_pending)
+        return;
+    g_pending = false;
+    g_sel = DisplayCurrentModeIndex();
+    if (g_sel >= DisplayModeCount())
+        g_sel = 0;
+    duetos::drivers::video::NotifyShow("resolution kept");
+}
 
 // Seconds remaining until auto-revert, clamped to [0, kRevertSeconds].
 u64 RevertSecondsLeft()
@@ -926,35 +973,76 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
     u32 cur_vy = kModeListVirtualY;
     if (DisplayModesetAvailable())
     {
-        draw_scrolled_line(cur_vy, ChromeTextRole::Body, x, "RESOLUTION (,/. select  M apply):", surf.header_fg);
+        const u32 mode_row_w = (w > kThemeSwatchScrollBarReserve) ? (w - kThemeSwatchScrollBarReserve) : w;
+        draw_scrolled_line(cur_vy, ChromeTextRole::Body, x, "RESOLUTION (click or ,/. + M):", surf.header_fg);
         cur_vy += 12U;
         const u32 cur_idx = DisplayCurrentModeIndex();
         for (u32 i = 0; i < DisplayModeCount(); ++i)
         {
             const auto& m = DisplayModeAt(i);
+            const i64 sy_i = static_cast<i64>(body_y0) + static_cast<i64>(cur_vy) - static_cast<i64>(scroll_y);
+            const bool row_vis = (sy_i >= static_cast<i64>(body_y0) && sy_i + 12 <= static_cast<i64>(body_y1));
+            const bool is_sel = (i == g_sel);
+            const bool is_hov = (i == g_hovered_mode);
+            u32 row_bg = bg;
+            if (row_vis && (is_sel || is_hov) && mode_row_w > 4U)
+            {
+                row_bg = is_sel ? surf.sel_bg : BlendOver(bg, surf.header_fg, 32U);
+                if (surf.aurora)
+                {
+                    duetos::drivers::video::FramebufferFillRoundRect(x, static_cast<u32>(sy_i), mode_row_w, 12U, 3U,
+                                                                     row_bg);
+                }
+                else
+                {
+                    duetos::drivers::video::FramebufferFillRect(x, static_cast<u32>(sy_i), mode_row_w, 12U, row_bg);
+                }
+            }
             o = 0;
-            AppendStr(line, sizeof(line), &o, (i == g_sel) ? "> " : "  ");
+            AppendStr(line, sizeof(line), &o, is_sel ? "> " : "  ");
             AppendStr(line, sizeof(line), &o, m.label);
             if (i == cur_idx)
                 AppendStr(line, sizeof(line), &o, "   (current)");
+            else if (is_sel)
+                AppendStr(line, sizeof(line), &o, "   [click to apply]");
             line[o] = '\0';
-            const u32 row_fg = (i == g_sel) ? fg : dim;
-            draw_scrolled_line(cur_vy, ChromeTextRole::Body, x + 8U, line, row_fg);
+            if (row_vis)
+            {
+                const u32 row_fg = is_sel ? PickContrastingInk(row_bg, surf.sel_fg) : (is_hov ? fg : dim);
+                ChromeTextDraw(ChromeTextRole::Body, x + 6U, static_cast<u32>(sy_i), line, row_fg, row_bg);
+            }
             cur_vy += 12U;
         }
 
+        const i64 act_sy_i = static_cast<i64>(body_y0) + static_cast<i64>(cur_vy) - static_cast<i64>(scroll_y);
+        const bool act_vis = (act_sy_i >= static_cast<i64>(body_y0) && act_sy_i + 12 <= static_cast<i64>(body_y1));
         if (g_pending)
         {
             o = 0;
-            AppendStr(line, sizeof(line), &o, "KEEP THIS MODE? press K  (auto-revert in ");
+            AppendStr(line, sizeof(line), &o, "KEEP THIS MODE? click here or K (");
             AppendDec(line, sizeof(line), &o, RevertSecondsLeft());
             AppendStr(line, sizeof(line), &o, "s)");
             line[o] = '\0';
-            draw_scrolled_line(cur_vy, ChromeTextRole::Body, x, line, surf.warn_fg);
+            if (act_vis)
+            {
+                const u32 act_bg = g_hovered_mode_action ? BlendOver(bg, surf.warn_fg, 40U) : bg;
+                if (g_hovered_mode_action && mode_row_w > 4U)
+                    duetos::drivers::video::FramebufferFillRoundRect(x, static_cast<u32>(act_sy_i), mode_row_w, 12U, 3U,
+                                                                     act_bg);
+                ChromeTextDraw(ChromeTextRole::Body, x, static_cast<u32>(act_sy_i), line, surf.warn_fg, act_bg);
+            }
         }
         else
         {
-            draw_scrolled_line(cur_vy, ChromeTextRole::Caption, x, "M: APPLY  K: KEEP  ,/.: SELECT", dim);
+            if (act_vis)
+            {
+                const u32 act_bg = g_hovered_mode_action ? BlendOver(bg, surf.header_fg, 32U) : bg;
+                if (g_hovered_mode_action && mode_row_w > 4U)
+                    duetos::drivers::video::FramebufferFillRoundRect(x, static_cast<u32>(act_sy_i), mode_row_w, 12U, 3U,
+                                                                     act_bg);
+                ChromeTextDraw(ChromeTextRole::Caption, x, static_cast<u32>(act_sy_i),
+                               "[Apply Selected]  |  M: APPLY  K: KEEP", g_hovered_mode_action ? fg : dim, act_bg);
+            }
         }
         cur_vy += 14U;
     }
@@ -1238,6 +1326,8 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
         g_hovered_aero_swatch = kAeroSwatchCount;
         g_hovered_aero_toggle = kAeroToggleCount;
         g_hovered_lang_a11y_toggle = kLangA11yToggleCount;
+        g_hovered_mode = 0xFFFFFFFFU;
+        g_hovered_mode_action = false;
         if (release_edge)
         {
             g_pressed_swatch = kThemeSwatchCount;
@@ -1388,6 +1478,74 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
             const BacklightOpResult res =
                 (was_btn == BrightnessBtn::Plus) ? BacklightStepUp(&applied) : BacklightStepDown(&applied);
             ShowBrightnessToast(res, applied);
+            changed = true;
+        }
+    }
+
+    // Resolution mode list click & hover handling (F-029).
+    u32 hit_mode = 0xFFFFFFFFU;
+    bool hit_mode_action = false;
+    if (duetos::drivers::gpu::DisplayModesetAvailable() && cy >= body_y0 && cy < body_y1 && cx >= x &&
+        cx < x + usable_hdr_w)
+    {
+        const u32 mode_cnt = duetos::drivers::gpu::DisplayModeCount();
+        const i64 cyi = static_cast<i64>(cy);
+        for (u32 i = 0U; i < mode_cnt; ++i)
+        {
+            const i64 ry = static_cast<i64>(body_y0) + static_cast<i64>(kModeListVirtualY + 12U + i * 12U) -
+                           static_cast<i64>(scroll_y);
+            if (cyi >= ry && cyi < ry + 12)
+            {
+                hit_mode = i;
+                break;
+            }
+        }
+        if (hit_mode == 0xFFFFFFFFU)
+        {
+            const i64 ay = static_cast<i64>(body_y0) + static_cast<i64>(kModeListVirtualY + (1U + mode_cnt) * 12U) -
+                           static_cast<i64>(scroll_y);
+            if (cyi >= ay && cyi < ay + 14)
+            {
+                hit_mode_action = true;
+            }
+        }
+    }
+    if (g_hovered_mode != hit_mode)
+    {
+        g_hovered_mode = hit_mode;
+        changed = true;
+    }
+    if (g_hovered_mode_action != hit_mode_action)
+    {
+        g_hovered_mode_action = hit_mode_action;
+        changed = true;
+    }
+    if (release_edge && duetos::drivers::gpu::DisplayModesetAvailable())
+    {
+        if (!g_sel_init)
+        {
+            const u32 ci = duetos::drivers::gpu::DisplayCurrentModeIndex();
+            g_sel = (ci < duetos::drivers::gpu::DisplayModeCount()) ? ci : 0U;
+            g_sel_init = true;
+        }
+        if (hit_mode < duetos::drivers::gpu::DisplayModeCount())
+        {
+            if (hit_mode == g_sel)
+            {
+                ApplySelectedResolutionMode();
+            }
+            else
+            {
+                g_sel = hit_mode;
+            }
+            changed = true;
+        }
+        else if (hit_mode_action)
+        {
+            if (g_pending)
+                KeepPendingResolutionMode();
+            else
+                ApplySelectedResolutionMode();
             changed = true;
         }
     }
@@ -1545,16 +1703,13 @@ void Metrics(u32 /*w*/, u32 h, u32* out_total_h, u32* out_view_h)
 bool Key(char c)
 {
     using duetos::drivers::gpu::DisplayCurrentModeIndex;
-    using duetos::drivers::gpu::DisplayModeAt;
     using duetos::drivers::gpu::DisplayModeCount;
     using duetos::drivers::gpu::DisplayModesetAvailable;
-    using duetos::drivers::gpu::DisplaySetModeDetailed;
-    using duetos::drivers::gpu::DisplaySetModeResult;
     using duetos::drivers::gpu::DpmsSetState;
     using duetos::drivers::gpu::DpmsState;
 
-    // Resolution selector controls (F-029). Only active when a
-    // re-programmable backend (virtio-gpu) owns the framebuffer.
+    // Resolution selector controls (F-029). Active on any re-programmable
+    // backend (virtio-gpu or QEMU Bochs VBE).
     if (DisplayModesetAvailable())
     {
         if (!g_sel_init)
@@ -1577,45 +1732,13 @@ bool Key(char c)
         // 'M' applies the selected mode + arms the confirm window.
         if (c == 'm' || c == 'M')
         {
-            const auto fb = duetos::drivers::video::FramebufferGet();
-            const auto& m = DisplayModeAt(g_sel);
-            if (m.width == fb.width && m.height == fb.height)
-            {
-                duetos::drivers::video::NotifyShow("already at that resolution");
-                return true;
-            }
-            // Stash the live geometry so a lapsed confirm reverts to
-            // it, THEN switch. If the switch fails the old mode is
-            // still live (reset-scanout is allocation-safe).
-            g_prev_w = fb.width;
-            g_prev_h = fb.height;
-            const DisplaySetModeResult mode_res = DisplaySetModeDetailed(m.width, m.height);
-            if (mode_res == DisplaySetModeResult::kApplied || mode_res == DisplaySetModeResult::kAppliedDegradedMirrors)
-            {
-                g_pending = true;
-                g_revert_deadline_ticks =
-                    ::duetos::arch::TimerTicks() + kRevertSeconds * ::duetos::arch::kTickFrequencyHz;
-                duetos::drivers::video::NotifyShow(mode_res == DisplaySetModeResult::kAppliedDegradedMirrors
-                                                       ? "resolution applied (mirror degraded) — press K to keep"
-                                                       : "resolution applied — press K to keep");
-            }
-            else
-            {
-                duetos::drivers::video::NotifyShow("resolution change failed");
-            }
+            ApplySelectedResolutionMode();
             return true;
         }
         // 'K' confirms (keep) the pending mode, disarming the revert.
         if (c == 'k' || c == 'K')
         {
-            if (g_pending)
-            {
-                g_pending = false;
-                g_sel = DisplayCurrentModeIndex();
-                if (g_sel >= DisplayModeCount())
-                    g_sel = 0;
-                duetos::drivers::video::NotifyShow("resolution kept");
-            }
+            KeepPendingResolutionMode();
             return true;
         }
     }
