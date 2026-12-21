@@ -2139,8 +2139,7 @@ void SettingsDisplaySelfTest()
             (void)Mouse(0U, 0U, 264U, 270U, row_x, action_y, false, true, false);
             const bool want_saved = SavedModeIsListed(live.width, live.height);
             const bool got_saved = SettingsDisplaySavedMode(&kept_w, &kept_h);
-            if (g_pending || got_saved != want_saved ||
-                (got_saved && (kept_w != live.width || kept_h != live.height)))
+            if (g_pending || got_saved != want_saved || (got_saved && (kept_w != live.width || kept_h != live.height)))
             {
                 ok = false;
                 SerialWrite("[settings-display-selftest] the Keep click did not save the live mode\n");

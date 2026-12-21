@@ -113,8 +113,7 @@ enum class SavedModeStep : u8
 /// One step of the after-boot restore. `confirm_pending` is true while
 /// Settings waits for Keep on a mode the user just applied; that newer
 /// choice wins over the one from the file.
-template <class Backend>
-SavedModeStep SavedModeRestoreTick(Backend& be, SavedDisplayMode& s, bool confirm_pending)
+template <class Backend> SavedModeStep SavedModeRestoreTick(Backend& be, SavedDisplayMode& s, bool confirm_pending)
 {
     if (s.restore_tries == 0)
     {

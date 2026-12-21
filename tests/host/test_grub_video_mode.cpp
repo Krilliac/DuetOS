@@ -373,7 +373,7 @@ int main()
 
     // The model of GRUB's choice at `boot`.
     const std::vector<VideoMode> std_vga = {
-        {640, 480, 32},  {800, 600, 32},  {1024, 768, 32},  {1280, 720, 32},
+        {640, 480, 32},  {800, 600, 32},   {1024, 768, 32}, {1280, 720, 32},
         {1280, 800, 32}, {1920, 1080, 32}, {1024, 768, 24}, {1280, 800, 24},
     };
     // QEMU `-vga cirrus`: nothing at 32 bpp, 24 bpp up to 1024x768.
