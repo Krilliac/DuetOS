@@ -11361,3 +11361,22 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
 )
+
+# a-memory: hosted runs of the kernel's own frame allocator / heap / slab code
+# (mm_host_world.h). The kernel image bounds are absolute symbols, hence no PIE;
+# the kernel sources use the GNU asm dialect, hence GCC/Clang on x86-64 only.
+function(host_mm_world name)
+    add_host_test(${name})
+    target_compile_definitions(test_${name} PRIVATE DUETOS_HOST_TEST=1)
+    target_compile_options(test_${name} PRIVATE -fno-pie -include "${CMAKE_CURRENT_SOURCE_DIR}/mm_host_cpu_shim.h")
+    target_include_directories(test_${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/mm/multiboot2_rust/include")
+    target_link_options(test_${name} PRIVATE -no-pie)
+    target_link_libraries(test_${name} PRIVATE Threads::Threads)
+    foreach(source ${ARGN})
+        target_sources(test_${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/mm/${source}")
+    endforeach()
+endfunction()
+if(UNIX AND NOT MSVC)
+    # MEM-01: total/free frames describe RAM that exists and can be handed out.
+    host_mm_world(mm_ram_accounting frame_allocator.cpp)
+endif()
