@@ -3075,6 +3075,14 @@ void IrqFreeVector(u8 vector)
         KLOG_WARN_V("arch/traps", "IrqFreeVector: concurrent double free", vector);
 }
 
+u32 IrqVectorsInUse()
+{
+    u32 used = 0;
+    for (u32 v = kIrqPoolFirst; v <= kIrqPoolLast; ++v)
+        used += g_irq_vector_pool.IsAllocated(static_cast<u8>(v)) ? 1u : 0u;
+    return used;
+}
+
 
 void RaiseSelfTestBreakpoint()
 {

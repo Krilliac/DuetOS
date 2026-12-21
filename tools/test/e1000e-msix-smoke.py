@@ -11,15 +11,18 @@ under 1 ms.
 Fails unless the driver came up in the expected mode, the replies arrive, the
 median is low enough and no interrupt was lost. With NIC_RESTART=1 the network
 domain is first stopped and started twice (`nic-restart-selftest`), which must
-hand the interrupt vector back each time.
+hand the interrupt vector back each time. With NIC_AFTER_S3=1 the machine first
+goes through one S3 suspend and resume, which clears the device and its route;
+that mode fails until the kernel restores PCI config space after S3 (Roadmap).
 
 Usage: python3 tools/test/e1000e-msix-smoke.py
 Env:   DUETOS_PRESET (x86_64-debug), DUETOS_TIMEOUT (300 s), NIC_MODE (msix, or
        poll to check the `e1000-msix=0` switch), NIC_RESTART (0),
-       NIC_MAX_MEDIAN_MS (3 for msix, 25 for poll)
+       NIC_AFTER_S3 (0), NIC_MAX_MEDIAN_MS (3 for msix, 25 for poll)
 Exit:  0 pass, 1 fail, 2 missing prerequisite.
 """
 
+import json
 import os
 import random
 import re
@@ -39,6 +42,7 @@ CODE = Path(os.environ.get("OVMF_CODE", "/usr/share/OVMF/OVMF_CODE_4M.fd"))
 LIMIT = float(os.environ.get("DUETOS_TIMEOUT", "300"))
 MODE = os.environ.get("NIC_MODE", "msix")
 RESTART = os.environ.get("NIC_RESTART", "0") == "1"
+AFTER_S3 = os.environ.get("NIC_AFTER_S3", "0") == "1"
 MAX_MEDIAN_MS = float(os.environ.get("NIC_MAX_MEDIAN_MS", "3" if MODE == "msix" else "25"))
 PROBES = 100
 GUEST_IP = bytes([10, 0, 2, 15])
@@ -91,6 +95,37 @@ def ask(sock: socket.socket, wait: float) -> float | None:
     return None
 
 
+def qmp(path: Path, command: str) -> dict:
+    """Run one QMP command on a fresh connection and return its result."""
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(10)
+        sock.connect(str(path))
+        stream = sock.makefile("rw")
+        stream.readline()  # greeting
+        reply: dict = {}
+        for name in ("qmp_capabilities", command):
+            stream.write(json.dumps({"execute": name}) + "\n")
+            stream.flush()
+            reply = json.loads(stream.readline())
+            while "event" in reply:
+                reply = json.loads(stream.readline())
+        return reply.get("return", {})
+
+
+def cycle_s3(work: Path, log: Path) -> bool:
+    """Wait for the guest's own S3 test to sleep, wake it, wait for the resume."""
+    end = time.monotonic() + LIMIT
+    woken = False
+    while time.monotonic() < end:
+        if "[suspend] resumed from S3" in log.read_text(errors="replace"):
+            return woken
+        if not woken and (work / "qmp").exists() and qmp(work / "qmp", "query-status").get("status") == "suspended":
+            qmp(work / "qmp", "system_wakeup")
+            woken = True
+        time.sleep(0.5)
+    return False
+
+
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -98,7 +133,8 @@ def free_port() -> int:
 
 
 def run(work: Path) -> int:
-    extra = ("e1000-msix=0 " if MODE == "poll" else "") + ("nic-restart-selftest" if RESTART else "")
+    extra = ("e1000-msix=0 " if MODE == "poll" else "") + ("nic-restart-selftest " if RESTART else "") + (
+        "s3test=smp" if AFTER_S3 else "")
     (work / "iso/boot/grub").mkdir(parents=True)
     shutil.copy(KERNEL, work / "iso/boot/duetos-kernel.elf")
     (work / "iso/boot/grub/grub.cfg").write_text(GRUB_CFG.replace("@EXTRA@", extra))
@@ -111,17 +147,22 @@ def run(work: Path) -> int:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("127.0.0.1", mine))
     sock.connect(("127.0.0.1", theirs))
+    # OVMF does not jump to the waking vector; SeaBIOS does (s3-cycle-smoke.sh).
+    firmware = [] if AFTER_S3 else ["-drive", f"if=pflash,format=raw,readonly=on,file={CODE}",
+                                    "-drive", f"if=pflash,format=raw,file={work / 'vars.fd'}"]
     qemu = subprocess.Popen(
         ["qemu-system-x86_64", "-machine", "q35,accel=kvm:tcg", "-cpu", "max", "-smp", "4", "-m", "1024M",
          "-display", "none", "-monitor", "none", "-no-reboot", "-serial", f"file:{log}",
-         "-drive", f"if=pflash,format=raw,readonly=on,file={CODE}",
-         "-drive", f"if=pflash,format=raw,file={work / 'vars.fd'}",
+         "-qmp", f"unix:{work / 'qmp'},server=on,wait=off", *firmware,
          "-drive", f"file={work / 's.iso'},index=2,media=cdrom,readonly=on,format=raw", "-boot", "d",
          "-netdev", "user,id=slirp,restrict=on", "-netdev", "hubport,id=h0,hubid=0,netdev=slirp",
          "-netdev", f"socket,id=peer,udp=127.0.0.1:{mine},localaddr=127.0.0.1:{theirs}",
          "-netdev", "hubport,id=h1,hubid=0,netdev=peer", "-netdev", "hubport,id=h2,hubid=0",
          "-device", "e1000e,netdev=h2,mac=52:54:00:12:34:56"])
     try:
+        if AFTER_S3 and not cycle_s3(work, log):
+            print("e1000e-msix: FAIL -- the machine did not suspend to S3 and resume")
+            return 1
         end = time.monotonic() + LIMIT
         while (text := log.read_text(errors="replace")).count("heartbeat_beat_ticks") < 3 or ask(sock, 1) is None:
             if time.monotonic() > end or qemu.poll() is not None:

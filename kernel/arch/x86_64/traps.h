@@ -138,6 +138,10 @@ u8 IrqAllocVector();
 /// logged and ignored.
 void IrqFreeVector(u8 vector);
 
+/// Pool vectors currently allocated. For leak checks; stale by the time the
+/// caller looks when other drivers bind concurrently.
+u32 IrqVectorsInUse();
+
 /// Deliberately trigger int3 to verify the IDT path is wired up correctly.
 /// Used only during early bring-up; remove from the boot sequence once
 /// there's real work to do after IdtInit().

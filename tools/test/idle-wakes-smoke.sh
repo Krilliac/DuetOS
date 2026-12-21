@@ -31,7 +31,7 @@ set -euo pipefail
 
 PRESET="${DUETOS_PRESET:-x86_64-debug}"
 TIMEOUT_SECS="${DUETOS_TIMEOUT:-300}"
-TASKS="${IDLE_TASKS:-xhci-hid-poll virtio-input-evt-poll virtio-net-rx-poll virtio-console-rx serial-input klog-drain tcp-timer}"
+TASKS="${IDLE_TASKS:-xhci-hid-poll virtio-input-evt-poll virtio-net-rx-poll virtio-console-rx serial-input klog-drain tcp-timer e1000-rx-poll}"
 MAX="${IDLE_MAX:-15}"
 BEATS="${IDLE_BEATS:-4}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -132,6 +132,7 @@ ATTACHED = {
     "virtio-input-evt-poll": r"drivers/virtio/input.*MSI-X bound",
     "virtio-net-rx-poll": r"drivers/virtio/net.*MSI-X bound",
     "virtio-console-rx": r"drivers/virtio/console.*MSI-X bound",
+    "e1000-rx-poll": r"\[e1000\] online .*mode=msix",
     "serial-input": r'created task .*name="serial-input"',
     "klog-drain": r'created task .*name="klog-drain"',
     "tcp-timer": r'created task .*name="tcp-timer"',
