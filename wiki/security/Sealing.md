@@ -305,7 +305,10 @@ boot`.
   back to `RandomCollectJitter()` (`kernel/util/random_jitter.cpp`); if
   its TSC jitter fails the SP 800-90B health tests (coarse or virtualized
   TSC), it stays unseeded and accounts stay RAM-only until a boot-loader
-  RNG handoff lands.
+  RNG handoff lands. The collector runs once per boot, ahead of
+  `AuthInit` (so the first-boot password draws on it) and therefore before
+  the timer and scheduler are up; a failed run is not retried later in the
+  boot.
 - GAP: only a PS/2 (or i8042-emulated) keyboard or COM1 can answer the
   passphrase prompt, and only that keyboard can confirm a re-provision: USB
   HID is not up at this boot stage. A USB-only TPM-less machine times out to

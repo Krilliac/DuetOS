@@ -519,8 +519,9 @@ void SetDisabledAccountRecord(Account* a)
 // CPU RNG that answers the probe but fails while seeding leaves only a
 // TSC seed, which a local attacker can partly model, so the caller marks
 // the credential weak. AuthInit runs before TPM / virtio-rng bring-up, so
-// there is no other entropy source to wait for; we still draw it and the
-// forced change at first login replaces it.
+// the only other source to wait for is the TSC-jitter collector, which the
+// boot runs first (BootBringupDesktop); if that fails too we still draw the
+// password and the forced change at first login replaces it.
 bool RandomPasswordInto(char* out, u32 n)
 {
     const bool hardware = duetos::core::RandomIsSeeded();

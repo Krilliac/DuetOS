@@ -5184,6 +5184,11 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // accounts, run the verify/reject self-test, then arm the
     // login gate below. Order matters: the gate consults the
     // account table, so AuthInit must precede LoginStart.
+    // On a CPU without RDRAND nothing has seeded the pool yet, and AuthInit
+    // draws the first-boot password from it: collect the health-tested
+    // TSC-jitter entropy first. No-op once seeded; if the health tests
+    // refuse it the password is still drawn and flagged weak.
+    (void)::duetos::core::RandomCollectJitter();
     duetos::core::AuthInit();
     DUETOS_BOOT_SELFTEST(duetos::core::AuthSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::core::AuthSnapshotSelfTest());
