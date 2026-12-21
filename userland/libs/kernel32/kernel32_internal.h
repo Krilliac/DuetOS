@@ -96,7 +96,9 @@ __declspec(dllexport) DWORD ExpandEnvironmentStringsW(const wchar_t16* src, wcha
 __declspec(dllexport) HANDLE CreateThread(void* lpThreadAttributes, SIZE_T dwStackSize, ThreadStartFn lpStartAddress,
                                           void* lpParameter, DWORD dwCreationFlags, DWORD* lpThreadId);
 __declspec(dllexport) HANDLE LocalAlloc(UINT flags, SIZE_T cb);
+__declspec(dllexport) HANDLE LocalFree(HANDLE h);
 __declspec(dllexport) BOOL FindClose(HANDLE h);
+__declspec(dllexport) BOOL CloseHandle(HANDLE h);
 __declspec(dllexport) void* VirtualAlloc(void* lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect);
 __declspec(dllexport) BOOL VirtualFree(void* lpAddress, SIZE_T dwSize, DWORD dwFreeType);
 __declspec(dllexport) BOOL VirtualProtect(void* lpAddress, SIZE_T dwSize, DWORD flNewProtect, DWORD* lpflOldProtect);

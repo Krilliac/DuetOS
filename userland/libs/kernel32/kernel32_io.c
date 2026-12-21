@@ -1977,14 +1977,31 @@ __declspec(dllexport) int GetCurrencyFormatW(unsigned long lcid, DWORD flags, co
 
 /* GetExitCodeThread is defined further down; v17 dup removed. */
 
-/* OpenThread on self-TID — return a sentinel handle. */
+#ifndef DUETOS_K32_IO_HOST_TEST
+static long long k32_io_sys_process_open(DWORD pid);
+static long long k32_io_sys_thread_open(DWORD tid);
+#endif
+
+/* OpenThread: reject tid==0, return self pseudo-handle only for the caller's
+ * own TID, otherwise delegate to SYS_THREAD_OPEN and fail closed on denial. */
 __declspec(dllexport) HANDLE OpenThread(DWORD access, BOOL inherit, DWORD tid)
 {
     (void)access;
     (void)inherit;
-    (void)tid;
-    /* Return current-thread pseudo-handle so callers can just use it. */
-    return (HANDLE)(long long)-2;
+    if (tid == 0u)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return (HANDLE)0;
+    }
+    if (tid == GetCurrentThreadId())
+        return (HANDLE)(long long)-2;
+    long long rv = k32_io_sys_thread_open(tid);
+    if (rv <= 0)
+    {
+        SetLastError(5u /* ERROR_ACCESS_DENIED */);
+        return (HANDLE)0;
+    }
+    return (HANDLE)rv;
 }
 
 /* GetPhysicallyInstalledSystemMemory — 8 GB. */
@@ -2316,13 +2333,26 @@ __declspec(dllexport) long CompareFileTime(const void* a, const void* b)
     return 0;
 }
 
-/* OpenProcess on self (or any pid; v0 returns a sentinel handle). */
+/* OpenProcess: reject pid==0, return self pseudo-handle only for the caller's
+ * own PID, otherwise delegate to SYS_PROCESS_OPEN and fail closed on denial. */
 __declspec(dllexport) HANDLE OpenProcess(DWORD access, BOOL inherit, DWORD pid)
 {
     (void)access;
     (void)inherit;
-    (void)pid;
-    return (HANDLE)(long long)-1; /* current-process pseudo-handle */
+    if (pid == 0u)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return (HANDLE)0;
+    }
+    if (pid == GetCurrentProcessId())
+        return (HANDLE)(long long)-1;
+    long long rv = k32_io_sys_process_open(pid);
+    if (rv <= 0)
+    {
+        SetLastError(5u /* ERROR_ACCESS_DENIED */);
+        return (HANDLE)0;
+    }
+    return (HANDLE)rv;
 }
 
 /* CreatePipe — anonymous cross-process pipe (T11-02).
@@ -2752,8 +2782,11 @@ __declspec(dllexport) int LCMapStringW(unsigned long Locale, DWORD dwMapFlags, c
     const unsigned long LCMAP_LOWERCASE = 0x00000100;
     const unsigned long LCMAP_UPPERCASE = 0x00000200;
     const unsigned long LCMAP_SORTKEY = 0x00000400;
-    if (lpSrcStr == (const WCHAR_t*)0)
+    if (lpSrcStr == (const WCHAR_t*)0 || cchSrc >= 0x7FFFFFFF || cchDest < 0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return 0;
+    }
 
     if (dwMapFlags & LCMAP_SORTKEY)
     {
@@ -2767,7 +2800,14 @@ __declspec(dllexport) int LCMapStringW(unsigned long Locale, DWORD dwMapFlags, c
         {
             n = 0;
             while (lpSrcStr[n] != 0)
+            {
+                if (n >= 0x7FFFFFFE)
+                {
+                    SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+                    return 0;
+                }
                 ++n;
+            }
         }
         return nls_sortkey_core(lpSrcStr, n, (unsigned char*)lpDestStr, cchDest);
     }
@@ -3152,20 +3192,51 @@ __declspec(dllexport) DWORD ExpandEnvironmentStringsA(const char* src, char* dst
     wsrc[slen] = 0;
 
     DWORD wresult = ExpandEnvironmentStringsW(wsrc, wdst, (DWORD)kScratch);
-    /* wresult includes the NUL. The expanded text is in wdst[0..wresult-1]. */
-    if (dst == (char*)0 || size == 0)
+    if (wresult == 0u)
+        return 0u;
+    /* wresult includes the NUL. */
+    if (dst == (char*)0 || size == 0u)
         return wresult;
+
+    const wchar_t16* src_wide = wdst;
+    wchar_t16* heap_wdst = (wchar_t16*)0;
+    DWORD available = (DWORD)kScratch;
+    if (wresult > (DWORD)kScratch)
+    {
+        if (wresult > 65536u)
+        {
+            SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+            return 0u;
+        }
+        heap_wdst = (wchar_t16*)LocalAlloc(0u, (SIZE_T)wresult * sizeof(wchar_t16));
+        if (heap_wdst == (wchar_t16*)0)
+        {
+            SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+            return 0u;
+        }
+        DWORD wresult2 = ExpandEnvironmentStringsW(wsrc, heap_wdst, wresult);
+        if (wresult2 == 0u || wresult2 > wresult)
+        {
+            (void)LocalFree((HANDLE)heap_wdst);
+            return wresult2;
+        }
+        src_wide = heap_wdst;
+        available = wresult;
+        wresult = wresult2;
+    }
 
     DWORD copy_len = wresult; /* includes NUL */
     if (copy_len > size)
         copy_len = size; /* truncate but always leave NUL */
-    if (copy_len == 0)
-        return wresult;
+    if (copy_len > available)
+        copy_len = available;
 
-    DWORD j;
-    for (j = 0; j + 1 < copy_len; ++j)
-        dst[j] = (char)(wdst[j] & 0xFF);
+    DWORD j = 0u;
+    for (; j + 1u < copy_len; ++j)
+        dst[j] = (char)(src_wide[j] & 0xFF);
     dst[j] = 0;
+    if (heap_wdst != (wchar_t16*)0)
+        (void)LocalFree((HANDLE)heap_wdst);
     return wresult;
 }
 
@@ -3504,6 +3575,77 @@ __declspec(dllexport) BOOL CloseHandle(HANDLE h)
  * (151). Used when SYS_FILE_OPEN rejects a directory so CreateFileA/W reports
  * ERROR_ACCESS_DENIED (5) instead of ERROR_FILE_NOT_FOUND (2), matching Windows
  * and allowing CPython's win32_xstat_impl to fall back to GetFileAttributesExW. */
+#ifndef DUETOS_K32_IO_HOST_TEST
+static long long k32_io_sys_query_attrs(const char* path, int path_len, unsigned char* fni, long long cap)
+{
+    long long status = -1;
+    register long long cap_reg __asm__("r10") = cap;
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)151) /* SYS_FILE_QUERY_ATTRIBUTES */, "D"((long long)path),
+                       "S"((long long)path_len), "d"((long long)fni), "r"(cap_reg)
+                     : "memory");
+    return status;
+}
+
+static long long k32_io_sys_file_open(const char* path, unsigned long long flags_len, DWORD desired_access,
+                                      DWORD share_mode)
+{
+    long long opened = -1;
+    register long long open_share __asm__("r10") = (long long)(unsigned long long)share_mode;
+    __asm__ volatile("int $0x80"
+                     : "=a"(opened)
+                     : "a"((long long)20), /* SYS_FILE_OPEN */
+                       "D"((long long)path), "S"((long long)flags_len),
+                       "d"((long long)(unsigned long long)desired_access), "r"(open_share)
+                     : "memory");
+    return opened;
+}
+
+static long long k32_io_sys_file_truncate(long long h, long long sz)
+{
+    long long trunc_rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(trunc_rv)
+                     : "a"((long long)232), /* SYS_FILE_TRUNCATE */
+                       "D"(h), "S"(sz)
+                     : "memory");
+    return trunc_rv;
+}
+
+static long long k32_io_sys_file_create(const char* path, int path_len)
+{
+    long long created;
+    register long long init_len __asm__("r10") = 0;
+    __asm__ volatile("int $0x80"
+                     : "=a"(created)
+                     : "a"((long long)44), /* SYS_FILE_CREATE */
+                       "D"((long long)path), "S"((long long)path_len), "d"((long long)0), "r"(init_len)
+                     : "memory");
+    return created;
+}
+
+static long long k32_io_sys_process_open(DWORD pid)
+{
+    long long rv = 0;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)131) /* SYS_PROCESS_OPEN */, "D"((long long)pid)
+                     : "memory");
+    return rv;
+}
+
+static long long k32_io_sys_thread_open(DWORD tid)
+{
+    long long rv = 0;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)139) /* SYS_THREAD_OPEN */, "D"((long long)tid)
+                     : "memory");
+    return rv;
+}
+#endif /* !DUETOS_K32_IO_HOST_TEST */
+
 static int win32_probe_is_directory(const char* path, int path_len)
 {
     if (path == (const char*)0 || path_len <= 0)
@@ -3511,13 +3653,7 @@ static int win32_probe_is_directory(const char* path, int path_len)
     unsigned char fni[56];
     for (int i = 0; i < 56; ++i)
         fni[i] = 0;
-    long long status = -1;
-    register long long cap_reg __asm__("r10") = 56LL;
-    __asm__ volatile("int $0x80"
-                     : "=a"(status)
-                     : "a"((long long)151) /* SYS_FILE_QUERY_ATTRIBUTES */, "D"((long long)path),
-                       "S"((long long)path_len), "d"((long long)fni), "r"(cap_reg)
-                     : "memory");
+    long long status = k32_io_sys_query_attrs(path, path_len, fni, 56LL);
     if (status != 0)
         return 0;
     unsigned int attrs = 0;
@@ -3575,13 +3711,8 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
      * existing target and the create-or-open variants can report it. */
     if (disposition >= 1UL && disposition <= 5UL)
     {
-        register long long open_share __asm__("r10") = (long long)(unsigned long long)share_mode;
-        __asm__ volatile("int $0x80"
-                         : "=a"(opened)
-                         : "a"((long long)20), /* SYS_FILE_OPEN */
-                           "D"((long long)path), "S"((long long)((unsigned long long)path_len | WIN32_FILE_OPEN_FLAGS)),
-                           "d"((long long)(unsigned long long)desired_access), "r"(open_share)
-                         : "memory");
+        opened = k32_io_sys_file_open(path, (unsigned long long)path_len | WIN32_FILE_OPEN_FLAGS, desired_access,
+                                      share_mode);
         if (opened != -1)
         {
             active_path = path;
@@ -3589,14 +3720,13 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
         }
         else if (disk_len > 0)
         {
-            register long long disk_share __asm__("r10") = (long long)(unsigned long long)share_mode;
-            __asm__ volatile("int $0x80"
-                             : "=a"(opened)
-                             : "a"((long long)20), /* SYS_FILE_OPEN */
-                               "D"((long long)disk_path),
-                               "S"((long long)((unsigned long long)disk_len | WIN32_FILE_OPEN_FLAGS)),
-                               "d"((long long)(unsigned long long)desired_access), "r"(disk_share)
-                             : "memory");
+            opened = k32_io_sys_file_open(disk_path, (unsigned long long)disk_len | WIN32_FILE_OPEN_FLAGS,
+                                          desired_access, share_mode);
+            if (opened != -1)
+            {
+                active_path = disk_path;
+                active_len = disk_len;
+            }
         }
         if (disposition == 1UL && opened != -1) /* CREATE_NEW */
         {
@@ -3639,58 +3769,65 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
     }
 
     /* SYS_FILE_CREATE is create-new, so CREATE_ALWAYS and TRUNCATE_EXISTING
-     * on an existing file truncate the open handle in place: the inode, its
-     * permissions and any hard links survive, and there is no window in which
-     * the name does not exist. Only when the handle cannot be truncated (it
-     * was opened without write access, which CREATE_ALWAYS must still honour)
-     * do we fall back to replacing the entry with unlink + create-new. */
+     * on an existing file truncate in place (never unlink+recreate, which would
+     * destroy the file on any subsequent create failure). When CREATE_ALWAYS
+     * opens an existing file without write access, truncate via a transient
+     * write handle on active_path; TRUNCATE_EXISTING requires write access on
+     * the opened handle and fails closed otherwise. */
     if (opened != -1 && (disposition == 2UL || disposition == 5UL))
     {
-        long long trunc_rv;
-        __asm__ volatile("int $0x80"
-                         : "=a"(trunc_rv)
-                         : "a"((long long)232), /* SYS_FILE_TRUNCATE */
-                           "D"((long long)opened), "S"((long long)0)
-                         : "memory");
+        long long trunc_rv = k32_io_sys_file_truncate(opened, 0);
         if (trunc_rv == 0)
         {
             SetLastError(disposition == 2UL ? ERROR_ALREADY_EXISTS : 0UL);
             return (HANDLE)opened;
         }
-    }
-    if (opened != -1)
-    {
-        (void)NtClose((HANDLE)opened);
-        long long unlink_status;
-        __asm__ volatile("int $0x80"
-                         : "=a"(unlink_status)
-                         : "a"((long long)143), /* SYS_FILE_UNLINK */
-                           "D"((long long)active_path), "S"((long long)active_len)
-                         : "memory");
-        if (unlink_status != 0)
+        if (disposition == 2UL)
         {
-            /* Another handle holds the file without FILE_SHARE_DELETE. */
-            SetLastError((unsigned long long)unlink_status == WIN32_STATUS_SHARING_VIOLATION ? ERROR_SHARING_VIOLATION
-                                                                                             : ERROR_ACCESS_DENIED);
-            return (HANDLE)(long long)-1;
+            long long tw = k32_io_sys_file_open(active_path, (unsigned long long)active_len | WIN32_FILE_OPEN_FLAGS,
+                                                0x40000000u /* GENERIC_WRITE */, 0x7u /* FILE_SHARE_ALL */);
+            if (tw != -1)
+            {
+                long long tw_rv = k32_io_sys_file_truncate(tw, 0);
+                (void)NtClose((HANDLE)tw);
+                if (tw_rv == 0)
+                {
+                    SetLastError(ERROR_ALREADY_EXISTS);
+                    return (HANDLE)opened;
+                }
+            }
         }
+        (void)NtClose((HANDLE)opened);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return (HANDLE)(long long)-1;
     }
 
-    long long created;
-    register long long init_len __asm__("r10") = 0;
-    __asm__ volatile("int $0x80"
-                     : "=a"(created)
-                     : "a"((long long)44), /* SYS_FILE_CREATE */
-                       "D"((long long)active_path), "S"((long long)active_len), "d"((long long)0), "r"(init_len)
-                     : "memory");
+    long long created = k32_io_sys_file_create(active_path, active_len);
+    if (created == -1 && disk_len > 0 && active_path != disk_path)
+    {
+        active_path = disk_path;
+        active_len = disk_len;
+        created = k32_io_sys_file_create(active_path, active_len);
+    }
     if (created == -1)
     {
         SetLastError(ERROR_GEN_FAILURE);
         return (HANDLE)(long long)-1;
     }
+    /* Close the unrestricted create handle and re-open with WIN32_FILE_OPEN_FLAGS
+     * so dwDesiredAccess and dwShareMode are enforced immediately without
+     * self-conflicting on exclusive share modes. */
+    (void)NtClose((HANDLE)created);
+    long long enforced = k32_io_sys_file_open(active_path, (unsigned long long)active_len | WIN32_FILE_OPEN_FLAGS,
+                                              desired_access, share_mode);
+    if (enforced == -1)
+    {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return (HANDLE)(long long)-1;
+    }
     if (disposition == 2UL || disposition == 4UL) /* CREATE_ALWAYS / OPEN_ALWAYS */
-        SetLastError(opened == -1 ? 0UL : ERROR_ALREADY_EXISTS);
-    return (HANDLE)created;
+        SetLastError(0UL);
+    return (HANDLE)enforced;
 }
 
 static int win32_normalize_create_path_a(const char* raw, char* out, int out_cap, int* out_c_drive)
@@ -3707,13 +3844,30 @@ static int win32_normalize_create_path_a(const char* raw, char* out, int out_cap
     if (raw[i] != '\0' && raw[i + 1] == ':')
     {
         const char d = raw[i];
-        if (d == 'X' || d == 'x')
+        if (d == 'C' || d == 'c')
         {
-            static const char kDisk[] = "/disk/0";
-            if (7 >= out_cap)
+            *out_c_drive = 1;
+            i += 2;
+        }
+        else if ((d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z'))
+        {
+            const char up = (d >= 'a' && d <= 'z') ? (char)(d - 'a' + 'A') : d;
+            const int idx = (up < 'C' || up == 'X') ? 0 : (int)(up - 'C');
+            static const char kDisk[] = "/disk/";
+            const int need = 6 + (idx >= 10 ? 2 : 1);
+            if (j + need >= out_cap)
                 return -1;
-            for (int k = 0; k < 7; ++k)
+            for (int k = 0; k < 6; ++k)
                 out[j++] = kDisk[k];
+            if (idx >= 10)
+            {
+                out[j++] = (char)('0' + (idx / 10));
+                out[j++] = (char)('0' + (idx % 10));
+            }
+            else
+            {
+                out[j++] = (char)('0' + idx);
+            }
             i += 2;
             if (raw[i] != '\0' && raw[i] != '\\' && raw[i] != '/')
             {
@@ -3721,15 +3875,6 @@ static int win32_normalize_create_path_a(const char* raw, char* out, int out_cap
                     return -1;
                 out[j++] = '/';
             }
-        }
-        else if (d == 'C' || d == 'c')
-        {
-            *out_c_drive = 1;
-            i += 2;
-        }
-        else if ((d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z'))
-        {
-            i += 2;
         }
     }
     while (j < out_cap - 1 && raw[i] != '\0')

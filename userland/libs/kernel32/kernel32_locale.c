@@ -2,6 +2,7 @@
 #include "kernel32_console_vt.h" /* screen-buffer mirror VT tracker */
 #include "kernel32_internal.h"
 #include "kernel32_nls_format.h" /* nls_locale_number (LOCALE_RETURN_NUMBER) */
+#include "kernel32_wpath.h"
 #else
 typedef unsigned int DWORD;
 typedef int BOOL;
@@ -839,13 +840,13 @@ __declspec(dllexport) unsigned short GlobalAddAtomW(const wchar_t16* name)
     if (name == (const wchar_t16*)0)
         return 0;
     char n[64];
-    int i = 0;
-    while (i < 63 && name[i] != 0)
+    const int len = Win32WidePathToNarrow(name, n, (int)sizeof(n));
+    if (len < 0)
     {
-        n[i] = (char)(name[i] & 0xFF);
-        ++i;
+        SetLastError(len == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */
+                                                 : 123u /* ERROR_INVALID_NAME */);
+        return 0;
     }
-    n[i] = '\0';
     return GlobalAddAtomA(n);
 }
 
@@ -868,13 +869,13 @@ __declspec(dllexport) unsigned short GlobalFindAtomW(const wchar_t16* name)
     if (name == (const wchar_t16*)0)
         return 0;
     char n[64];
-    int i = 0;
-    while (i < 63 && name[i] != 0)
+    const int len = Win32WidePathToNarrow(name, n, (int)sizeof(n));
+    if (len < 0)
     {
-        n[i] = (char)(name[i] & 0xFF);
-        ++i;
+        SetLastError(len == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */
+                                                 : 123u /* ERROR_INVALID_NAME */);
+        return 0;
     }
-    n[i] = '\0';
     return FindAtomA(n);
 }
 
@@ -1004,6 +1005,7 @@ void kernel32_console_vt_observe(HANDLE h, const void* buf, DWORD len)
  * SetConsoleCursorPosition, SetConsoleTextAttribute and
  * FillConsoleOutputCharacterA to push ANSI escapes to the
  * kernel terminal. */
+#ifndef DUETOS_K32_LOCALE_HOST_TEST
 static void console_emit_raw(const char* buf, int len)
 {
     long long discard;
@@ -1014,9 +1016,10 @@ static void console_emit_raw(const char* buf, int len)
                        "S"((long long)buf), "d"((long long)len)
                      : "memory");
 }
+#endif /* !DUETOS_K32_LOCALE_HOST_TEST */
 
-/* Format a small unsigned int (0..9999) into `out`, returning
- * the number of digits written. No NUL terminator. */
+/* Format an unsigned int (full 32-bit range, up to 10 digits) into `out`,
+ * returning the number of digits written. No NUL terminator. */
 static int console_itoa(unsigned v, char* out)
 {
     if (v == 0)
@@ -1024,9 +1027,9 @@ static int console_itoa(unsigned v, char* out)
         out[0] = '0';
         return 1;
     }
-    char tmp[8];
+    char tmp[12];
     int n = 0;
-    while (v > 0)
+    while (v > 0 && n < (int)sizeof(tmp))
     {
         tmp[n++] = (char)('0' + (v % 10));
         v /= 10;
@@ -1074,16 +1077,21 @@ typedef struct
 __declspec(dllexport) BOOL SetConsoleCursorPosition(HANDLE h, DUETOS_COORD pos)
 {
     (void)h;
+    if (pos.x < 0 || pos.y < 0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
     g_console_mirror.cur_x = pos.x;
     g_console_mirror.cur_y = pos.y;
     /* Emit ANSI CUP: ESC [ <row+1> ; <col+1> H */
-    char esc[24];
+    char esc[32];
     int p = 0;
     esc[p++] = '\x1b';
     esc[p++] = '[';
-    p += console_itoa((unsigned)(pos.y + 1), esc + p);
+    p += console_itoa((unsigned)((int)pos.y + 1), esc + p);
     esc[p++] = ';';
-    p += console_itoa((unsigned)(pos.x + 1), esc + p);
+    p += console_itoa((unsigned)((int)pos.x + 1), esc + p);
     esc[p++] = 'H';
     console_emit_raw(esc, p);
     return 1;

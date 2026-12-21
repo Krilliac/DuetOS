@@ -1,0 +1,327 @@
+/* Deep Pass FIX-dp-win32-libs (gm:s60:08, gm:s60:24):
+ *  - gm:s60:24: DeleteFileA, MoveFileA, CreateDirectoryA, FindFirstFileA must
+ *    reject truncated/over-long paths (>255 normalized bytes) with 0 syscalls.
+ *  - gm:s60:08 + gm:s60:24: GetFileAttributesW, GetFileAttributesExW,
+ *    SetFileAttributesW, CreateDirectoryW, SetCurrentDirectoryW, FindFirstFileW,
+ *    GetTempFileNameW must reject unrepresentable wide code units (> 0xFF) and
+ *    over-long paths instead of folding to '?'/'_' or masking `& 0xFF`. */
+#include "w2a_c_check.h"
+
+#define DUETOS_K32_FS_HOST_TEST 1
+
+static int g_dir_open_calls = 0;
+static int g_unlink_calls = 0;
+static int g_rename_calls = 0;
+static int g_mkdir_calls = 0;
+static int g_qattr_calls = 0;
+static int g_setmode_calls = 0;
+static int g_spawn_calls = 0;
+static int g_qattr_truncated_hits = 0;
+static char g_allow_dir_kpath[256];
+
+static long long DirOpenSyscall(const char* path)
+{
+    (void)path;
+    ++g_dir_open_calls;
+    return -1;
+}
+static long long DirNextSyscall(long long handle, void* report)
+{
+    (void)handle;
+    (void)report;
+    return 0;
+}
+static void k32_fs_sys_close(long long handle)
+{
+    (void)handle;
+}
+static long long k32_fs_sys_unlink(const char* kpath, int len)
+{
+    (void)kpath;
+    (void)len;
+    ++g_unlink_calls;
+    return 0;
+}
+static long long k32_fs_sys_rename(const char* ksrc, int slen, const char* kdst, int dlen)
+{
+    (void)ksrc;
+    (void)slen;
+    (void)kdst;
+    (void)dlen;
+    ++g_rename_calls;
+    return 0;
+}
+static long long k32_fs_sys_mkdir(const char* kpath, int len)
+{
+    (void)kpath;
+    (void)len;
+    ++g_mkdir_calls;
+    return 0;
+}
+static long long QueryAttrsSyscall(const char* kpath, int len, unsigned char* info56)
+{
+    ++g_qattr_calls;
+    if (len >= 255)
+        ++g_qattr_truncated_hits;
+    if (info56)
+        memset(info56, 0, 56u);
+    if (g_allow_dir_kpath[0] != '\0' && (int)strlen(g_allow_dir_kpath) == len &&
+        memcmp(g_allow_dir_kpath, kpath, (size_t)len) == 0)
+    {
+        if (info56)
+            *(unsigned*)(info56 + 48) = 0x10u; /* FILE_ATTRIBUTE_DIRECTORY */
+        return 0;
+    }
+    return -1;
+}
+static long long SetModeSyscall(const char* kpath, int len, unsigned clear_bits, unsigned set_bits)
+{
+    (void)kpath;
+    (void)len;
+    (void)clear_bits;
+    (void)set_bits;
+    ++g_setmode_calls;
+    return 0;
+}
+
+struct ProcessSpawnStdio_t;
+struct ProcessSpawnThreadOut_t;
+static long long k32_fs_sys_spawn(const char* path, long long spawn_flags, int have_bundle,
+                                  const struct ProcessSpawnStdio_t* bundle, long long has_cmdline,
+                                  long long cmdline_arg, int use_ex, long long has_cwd, const char* cwd_ptr,
+                                  long long want_thread, struct ProcessSpawnThreadOut_t* thread_out)
+{
+    (void)path;
+    (void)spawn_flags;
+    (void)have_bundle;
+    (void)bundle;
+    (void)has_cmdline;
+    (void)cmdline_arg;
+    (void)use_ex;
+    (void)has_cwd;
+    (void)cwd_ptr;
+    (void)want_thread;
+    (void)thread_out;
+    ++g_spawn_calls;
+    return 100LL;
+}
+
+#define __declspec(x)
+#include "../../userland/libs/kernel32/kernel32_fs.c"
+#undef __declspec
+
+void SetLastError(DWORD err)
+{
+    g_w2a_last_error = err;
+}
+long long syscall_get_tid(void)
+{
+    return 1LL;
+}
+DWORD GetEnvironmentVariableW(const wchar_t16* n, wchar_t16* b, DWORD s)
+{
+    (void)n;
+    (void)b;
+    (void)s;
+    return 0u;
+}
+DWORD GetModuleFileNameW(HANDLE h, wchar_t16* b, DWORD s)
+{
+    (void)h;
+    (void)b;
+    (void)s;
+    return 0u;
+}
+BOOL GetFileSizeEx(HANDLE h, long long* sz)
+{
+    (void)h;
+    if (sz)
+        *sz = 0;
+    return 1;
+}
+BOOL GetFileTime(HANDLE f, void* c, void* a, void* w)
+{
+    (void)f;
+    (void)c;
+    (void)a;
+    (void)w;
+    return 1;
+}
+BOOL GetFileInformationByHandle(HANDLE f, void* i)
+{
+    (void)f;
+    (void)i;
+    return 1;
+}
+DWORD GetFinalPathNameByHandleW(HANDLE h, wchar_t16* p, DWORD c, DWORD f)
+{
+    (void)h;
+    (void)p;
+    (void)c;
+    (void)f;
+    return 0u;
+}
+HANDLE CreateFileMappingW(HANDLE h, void* s, DWORD p, DWORD hi, DWORD lo, const WCHAR_t* n)
+{
+    (void)h;
+    (void)s;
+    (void)p;
+    (void)hi;
+    (void)lo;
+    (void)n;
+    return (HANDLE)0;
+}
+HANDLE OpenFileMappingW(DWORD d, BOOL i, const WCHAR_t* n)
+{
+    (void)d;
+    (void)i;
+    (void)n;
+    return (HANDLE)0;
+}
+int GetLocaleInfoW(unsigned long lcid, unsigned long lctype, wchar_t16* b, int c)
+{
+    (void)lcid;
+    (void)lctype;
+    (void)b;
+    (void)c;
+    return 0;
+}
+int kernel32_file_times_op(unsigned long long op, HANDLE f, unsigned long long times[3])
+{
+    (void)op;
+    (void)f;
+    (void)times;
+    return 0;
+}
+
+static void reset_fs_mock(void)
+{
+    g_dir_open_calls = 0;
+    g_unlink_calls = 0;
+    g_rename_calls = 0;
+    g_mkdir_calls = 0;
+    g_qattr_calls = 0;
+    g_setmode_calls = 0;
+    g_spawn_calls = 0;
+    g_qattr_truncated_hits = 0;
+    g_allow_dir_kpath[0] = '\0';
+    g_w2a_last_error = 0u;
+}
+
+static void test_overlong_a_paths_fail_closed(void)
+{
+    char over[300];
+    over[0] = 'C';
+    over[1] = ':';
+    over[2] = '\\';
+    for (int i = 3; i < 290; ++i)
+        over[i] = 'a';
+    over[290] = '\0';
+
+    reset_fs_mock();
+    W2A_EXPECT(DeleteFileA(over) == 0);
+    W2A_EXPECT(g_unlink_calls == 0);
+
+    W2A_EXPECT(MoveFileA(over, "C:\\dst.txt") == 0);
+    W2A_EXPECT(MoveFileA("C:\\src.txt", over) == 0);
+    W2A_EXPECT(g_rename_calls == 0);
+
+    W2A_EXPECT(CreateDirectoryA(over, (void*)0) == 0);
+    W2A_EXPECT(g_mkdir_calls == 0);
+
+    struct Win32FindDataA_t fd;
+    W2A_EXPECT(FindFirstFileA(over, &fd) == (HANDLE)(long long)-1);
+    W2A_EXPECT(g_dir_open_calls == 0);
+}
+
+static void test_wide_paths_reject_non_latin1_and_overflow(void)
+{
+    static const wchar_t16 kBad[] = {'C', ':', '\\', 'd', 'i', 'r', '\\', 0x0141u, 0};
+    struct Win32FileAttributeData_t fad;
+    struct Win32FindDataW_t fdw;
+    wchar_t16 tmp_out[260];
+    static const wchar_t16 kPre[] = {'t', 'm', 0};
+
+    reset_fs_mock();
+    W2A_EXPECT(GetFileAttributesW(kBad) == 0xFFFFFFFFu);
+    W2A_EXPECT(g_qattr_calls == 0);
+
+    W2A_EXPECT(GetFileAttributesExW(kBad, 0, &fad) == 0);
+    W2A_EXPECT(g_qattr_calls == 0);
+
+    W2A_EXPECT(SetFileAttributesW(kBad, 0x01u) == 0);
+    W2A_EXPECT(g_qattr_calls == 0 && g_setmode_calls == 0);
+
+    W2A_EXPECT(CreateDirectoryW(kBad, (void*)0) == 0);
+    W2A_EXPECT(g_mkdir_calls == 0 && g_qattr_calls == 0);
+
+    W2A_EXPECT(SetCurrentDirectoryW(kBad) == 0);
+    W2A_EXPECT(g_qattr_calls == 0);
+
+    W2A_EXPECT(FindFirstFileW(kBad, &fdw) == (HANDLE)(long long)-1);
+    W2A_EXPECT(g_dir_open_calls == 0);
+
+    W2A_EXPECT(GetTempFileNameW(kBad, kPre, 1u, tmp_out) == 0u);
+}
+
+static void test_createprocess_w_and_long_cwd_query(void)
+{
+    static const wchar_t16 kApp[] = {'C', ':', '\\', 'a', 'p', 'p', '.', 'e', 'x', 'e', 0};
+    static wchar_t16 kBadCmd[] = {'C', ':', '\\', 'a', 'p', 'p', '.', 'e', 'x', 'e', ' ', 0x0141u, 0};
+    static const wchar_t16 kBadCwd[] = {'C', ':', '\\', 0x0141u, 0};
+    wchar_t16 long_cmd[420];
+    for (int i = 0; i < 410; ++i)
+        long_cmd[i] = 'a';
+    long_cmd[410] = 0;
+    wchar_t16 long_cwd[160];
+    long_cwd[0] = 'C';
+    long_cwd[1] = ':';
+    long_cwd[2] = '\\';
+    for (int i = 3; i < 150; ++i)
+        long_cwd[i] = 'd';
+    long_cwd[150] = 0;
+
+    /* CreateProcessW must fail closed on non-Latin1 or overlong cmdline / cwd (0 spawns). */
+    reset_fs_mock();
+    W2A_EXPECT(CreateProcessW(kApp, kBadCmd, (void*)0, (void*)0, 0, 0u, (void*)0, (const wchar_t16*)0, (void*)0,
+                              (void*)0) == 0);
+    W2A_EXPECT(g_spawn_calls == 0);
+    W2A_EXPECT(CreateProcessW(kApp, long_cmd, (void*)0, (void*)0, 0, 0u, (void*)0, (const wchar_t16*)0, (void*)0,
+                              (void*)0) == 0);
+    W2A_EXPECT(g_spawn_calls == 0);
+    W2A_EXPECT(CreateProcessW(kApp, (wchar_t16*)0, (void*)0, (void*)0, 0, 0u, (void*)0, kBadCwd, (void*)0, (void*)0) ==
+               0);
+    W2A_EXPECT(g_spawn_calls == 0);
+    W2A_EXPECT(CreateProcessW(kApp, (wchar_t16*)0, (void*)0, (void*)0, 0, 0u, (void*)0, long_cwd, (void*)0, (void*)0) ==
+               0);
+    W2A_EXPECT(g_spawn_calls == 0);
+
+    /* QueryNetworkOpenInfoResolvedA: long CWD + relative leaf where abs_cwd fits 260 B
+     * (252 B "C:\...") but NormalizePathA expands "C:\" -> "/disk/0/" (257 B > 255 B)
+     * must NOT call QueryAttrsSyscall with a truncated 255-byte path! */
+    reset_fs_mock();
+    char long_win_cwd[230];
+    long_win_cwd[0] = 'C';
+    long_win_cwd[1] = ':';
+    long_win_cwd[2] = '\\';
+    for (int i = 3; i < 220; ++i)
+        long_win_cwd[i] = 'p';
+    long_win_cwd[220] = '\0';
+    memcpy(g_allow_dir_kpath, "/disk/0/", 8u);
+    for (int i = 0; i < 217; ++i)
+        g_allow_dir_kpath[8 + i] = 'p';
+    g_allow_dir_kpath[225] = '\0';
+    W2A_EXPECT(SetCurrentDirectoryA(long_win_cwd) == 1);
+
+    g_qattr_truncated_hits = 0;
+    W2A_EXPECT(GetFileAttributesA("relative_leaf_thirty_two_bytes_x") == 0xFFFFFFFFu);
+    W2A_EXPECT(g_qattr_truncated_hits == 0);
+}
+
+int main(void)
+{
+    test_overlong_a_paths_fail_closed();
+    test_wide_paths_reject_non_latin1_and_overflow();
+    test_createprocess_w_and_long_cwd_query();
+    return w2a_finish("dp_win32_kernel32_fs");
+}

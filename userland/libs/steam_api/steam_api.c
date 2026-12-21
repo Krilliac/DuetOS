@@ -13,6 +13,7 @@
  */
 
 #include "steam_appid_parse.h"
+#include "steam_stats_codec.h"
 
 __attribute__((used)) int _fltused = 0;
 
@@ -38,6 +39,7 @@ typedef u8 steam_bool;
  * Native DuetOS syscall thunks (x86_64 int $0x80)
  * ------------------------------------------------------------------ */
 
+#ifndef DUETOS_STEAM_HOST_TEST
 static i64 steam_sys0(i64 nr)
 {
     i64 rv;
@@ -73,6 +75,7 @@ static i64 steam_sys4(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4)
     __asm__ volatile("int $0x80" : "=a"(rv) : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10_reg) : "memory");
     return rv;
 }
+#endif /* !DUETOS_STEAM_HOST_TEST */
 
 /* ------------------------------------------------------------------
  * Freestanding string / memory helpers
@@ -135,27 +138,8 @@ static u64 g_steam_init_ns = 0ULL;
 static u64 g_steam_init_counter = 1ULL;
 static int g_steam_cloud_dir_ready = 0;
 
-/* In-memory stats & achievements (ISteamUserStats). */
-#define DUET_STEAM_MAX_STATS 32u
-#define DUET_STEAM_MAX_ACHS 64u
+/* In-memory stats & achievements (ISteamUserStats), persisted to FAT32. */
 #define DUET_STEAM_MAX_CLOUD_INDEX 32u
-
-struct SteamStatSlot
-{
-    int in_use;
-    int is_float;
-    i32 ival;
-    float fval;
-    char name[64];
-};
-
-struct SteamAchSlot
-{
-    int in_use;
-    steam_bool unlocked;
-    u32 unlock_time;
-    char name[64];
-};
 
 struct SteamCloudIndexSlot
 {
@@ -167,6 +151,8 @@ struct SteamCloudIndexSlot
 static struct SteamStatSlot g_stats[DUET_STEAM_MAX_STATS];
 static struct SteamAchSlot g_achs[DUET_STEAM_MAX_ACHS];
 static struct SteamCloudIndexSlot g_cloud_index[DUET_STEAM_MAX_CLOUD_INDEX];
+static u8 g_stats_io_buf[DUET_STEAM_STATS_BUF_CAP];
+static u32 g_steam_tmp_seq = 1u;
 
 /* Callback registration table (clean-room offline dispatch). */
 #define DUET_STEAM_MAX_CALLBACKS 32u
@@ -275,6 +261,55 @@ static void steam_ensure_cloud_dir(void)
     static const char kDir[] = "/disk/0/steam_cloud";
     (void)steam_sys2(180 /* SYS_FILE_MKDIR */, (i64)(u64)kDir, (i64)(sizeof(kDir) - 1u));
     g_steam_cloud_dir_ready = 1;
+}
+
+static steam_bool steam_atomic_write_path(const char* kpath, u32 plen, const void* pvData, u32 cubData)
+{
+    char tmp[240];
+    if (!kpath || plen == 0u || plen + 7u >= (u32)sizeof(tmp))
+        return STEAM_FALSE;
+    static const char kHex[] = "0123456789ABCDEF";
+    const u32 seq = g_steam_tmp_seq++;
+    for (u32 i = 0u; i < plen; ++i)
+        tmp[i] = kpath[i];
+    u32 tlen = plen;
+    tmp[tlen++] = '.';
+    tmp[tlen++] = 't';
+    tmp[tlen++] = kHex[(seq >> 12) & 0xFu];
+    tmp[tlen++] = kHex[(seq >> 8) & 0xFu];
+    tmp[tlen++] = kHex[(seq >> 4) & 0xFu];
+    tmp[tlen++] = kHex[seq & 0xFu];
+    tmp[tlen] = '\0';
+
+    steam_ensure_cloud_dir();
+    /* Only unlink a stale staging temp file, NEVER the live destination path. */
+    (void)steam_sys2(143 /* SYS_FILE_UNLINK */, (i64)(u64)tmp, (i64)tlen);
+
+    const i64 h = steam_sys4(44 /* SYS_FILE_CREATE */, (i64)(u64)tmp, (i64)tlen, 0, 0);
+    if (h < 0)
+        return STEAM_FALSE;
+
+    const u8* src = (const u8*)pvData;
+    u32 written = 0u;
+    while (written < cubData)
+    {
+        const i64 rc = steam_sys3(43 /* SYS_FILE_WRITE */, h, (i64)(u64)(src + written), (i64)(cubData - written));
+        if (rc <= 0)
+        {
+            (void)steam_sys1(22 /* SYS_FILE_CLOSE */, h);
+            (void)steam_sys2(143 /* SYS_FILE_UNLINK */, (i64)(u64)tmp, (i64)tlen);
+            return STEAM_FALSE;
+        }
+        written += (u32)rc;
+    }
+    (void)steam_sys1(22 /* SYS_FILE_CLOSE */, h);
+
+    if (steam_sys4(144 /* SYS_FILE_RENAME */, (i64)(u64)tmp, (i64)tlen, (i64)(u64)kpath, (i64)plen) != 0)
+    {
+        (void)steam_sys2(143 /* SYS_FILE_UNLINK */, (i64)(u64)tmp, (i64)tlen);
+        return STEAM_FALSE;
+    }
+    return STEAM_TRUE;
 }
 
 static void steam_cloud_index_record(const char* rel_name, i32 size)
@@ -742,6 +777,26 @@ static struct
 static steam_bool sus_RequestCurrentStats(void* self)
 {
     (void)self;
+    steam_ensure_appid_loaded();
+    char spath[96];
+    const u32 slen = DuetSteamBuildStatsPath(g_steam_appid, spath, (u32)sizeof(spath));
+    if (slen == 0u)
+        return STEAM_FALSE;
+    const i64 h = steam_sys2(20 /* SYS_FILE_OPEN */, (i64)(u64)spath, (i64)slen);
+    if (h < 0)
+        return STEAM_TRUE;
+    u32 total = 0u;
+    while (total < (u32)sizeof(g_stats_io_buf))
+    {
+        const i64 got = steam_sys3(21 /* SYS_FILE_READ */, h, (i64)(u64)(g_stats_io_buf + total),
+                                   (i64)((u32)sizeof(g_stats_io_buf) - total));
+        if (got <= 0)
+            break;
+        total += (u32)got;
+    }
+    (void)steam_sys1(22 /* SYS_FILE_CLOSE */, h);
+    if (total > 0u)
+        (void)DuetSteamDecodeStats(g_stats_io_buf, total, g_stats, DUET_STEAM_MAX_STATS, g_achs, DUET_STEAM_MAX_ACHS);
     return STEAM_TRUE;
 }
 
@@ -885,7 +940,16 @@ static steam_bool sus_GetAchievementAndUnlockTime(void* self, const char* name, 
 static steam_bool sus_StoreStats(void* self)
 {
     (void)self;
-    return STEAM_TRUE;
+    steam_ensure_appid_loaded();
+    char spath[96];
+    const u32 slen = DuetSteamBuildStatsPath(g_steam_appid, spath, (u32)sizeof(spath));
+    if (slen == 0u)
+        return STEAM_FALSE;
+    const u32 blob_len = DuetSteamEncodeStats(g_stats, DUET_STEAM_MAX_STATS, g_achs, DUET_STEAM_MAX_ACHS,
+                                              g_stats_io_buf, (u32)sizeof(g_stats_io_buf));
+    if (blob_len == 0u)
+        return STEAM_FALSE;
+    return steam_atomic_write_path(spath, slen, g_stats_io_buf, blob_len);
 }
 
 static void* const g_vtable_userstats[48] = {
@@ -952,32 +1016,13 @@ static steam_bool srs_FileWrite(void* self, const char* pchFile, const void* pvD
     (void)self;
     if (!pchFile || cubData < 0 || (cubData > 0 && !pvData))
         return STEAM_FALSE;
-    char kpath[160];
-    u32 plen = DuetSteamSanitizeCloudPath(pchFile, kpath, (u32)sizeof(kpath));
+    steam_ensure_appid_loaded();
+    char kpath[224];
+    u32 plen = DuetSteamSanitizeCloudPathForApp(g_steam_appid, pchFile, kpath, (u32)sizeof(kpath));
     if (plen == 0u)
         return STEAM_FALSE;
-    steam_ensure_cloud_dir();
-
-    /* Remove any existing file so SYS_FILE_CREATE (CREATE_NEW) succeeds cleanly. */
-    (void)steam_sys2(143 /* SYS_FILE_UNLINK */, (i64)(u64)kpath, (i64)plen);
-
-    i64 h = steam_sys4(44 /* SYS_FILE_CREATE */, (i64)(u64)kpath, (i64)plen, 0, 0);
-    if (h < 0)
+    if (!steam_atomic_write_path(kpath, plen, pvData, (u32)cubData))
         return STEAM_FALSE;
-
-    const u8* src = (const u8*)pvData;
-    i32 written = 0;
-    while (written < cubData)
-    {
-        i64 rc = steam_sys3(43 /* SYS_FILE_WRITE */, h, (i64)(u64)(src + written), (i64)(cubData - written));
-        if (rc <= 0)
-        {
-            (void)steam_sys1(22 /* SYS_FILE_CLOSE */, h);
-            return STEAM_FALSE;
-        }
-        written += (i32)rc;
-    }
-    (void)steam_sys1(22 /* SYS_FILE_CLOSE */, h);
     steam_cloud_index_record(pchFile, cubData);
     return STEAM_TRUE;
 }
@@ -987,8 +1032,9 @@ static i32 srs_FileRead(void* self, const char* pchFile, void* pvData, i32 cubDa
     (void)self;
     if (!pchFile || !pvData || cubDataToRead <= 0)
         return 0;
-    char kpath[160];
-    u32 plen = DuetSteamSanitizeCloudPath(pchFile, kpath, (u32)sizeof(kpath));
+    steam_ensure_appid_loaded();
+    char kpath[224];
+    u32 plen = DuetSteamSanitizeCloudPathForApp(g_steam_appid, pchFile, kpath, (u32)sizeof(kpath));
     if (plen == 0u)
         return 0;
     i64 h = steam_sys2(20 /* SYS_FILE_OPEN */, (i64)(u64)kpath, (i64)plen);
@@ -1017,8 +1063,9 @@ static steam_bool srs_FileForget(void* self, const char* pchFile)
 static steam_bool srs_FileDelete(void* self, const char* pchFile)
 {
     (void)self;
-    char kpath[160];
-    u32 plen = DuetSteamSanitizeCloudPath(pchFile, kpath, (u32)sizeof(kpath));
+    steam_ensure_appid_loaded();
+    char kpath[224];
+    u32 plen = DuetSteamSanitizeCloudPathForApp(g_steam_appid, pchFile, kpath, (u32)sizeof(kpath));
     if (plen == 0u)
         return STEAM_FALSE;
     i64 rc = steam_sys2(143 /* SYS_FILE_UNLINK */, (i64)(u64)kpath, (i64)plen);
@@ -1029,8 +1076,9 @@ static steam_bool srs_FileDelete(void* self, const char* pchFile)
 static steam_bool srs_FileExists(void* self, const char* pchFile)
 {
     (void)self;
-    char kpath[160];
-    u32 plen = DuetSteamSanitizeCloudPath(pchFile, kpath, (u32)sizeof(kpath));
+    steam_ensure_appid_loaded();
+    char kpath[224];
+    u32 plen = DuetSteamSanitizeCloudPathForApp(g_steam_appid, pchFile, kpath, (u32)sizeof(kpath));
     if (plen == 0u)
         return STEAM_FALSE;
     u8 info[56];
@@ -1044,8 +1092,9 @@ static steam_bool srs_FileExists(void* self, const char* pchFile)
 static i32 srs_GetFileSize(void* self, const char* pchFile)
 {
     (void)self;
-    char kpath[160];
-    u32 plen = DuetSteamSanitizeCloudPath(pchFile, kpath, (u32)sizeof(kpath));
+    steam_ensure_appid_loaded();
+    char kpath[224];
+    u32 plen = DuetSteamSanitizeCloudPathForApp(g_steam_appid, pchFile, kpath, (u32)sizeof(kpath));
     if (plen == 0u)
         return 0;
     i64 h = steam_sys2(20 /* SYS_FILE_OPEN */, (i64)(u64)kpath, (i64)plen);

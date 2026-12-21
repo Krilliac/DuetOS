@@ -1,4 +1,5 @@
 #include "kernel32_internal.h"
+#include "kernel32_wpath.h"
 
 #include "../common/pe_unwind_bounds.h"
 
@@ -274,6 +275,7 @@ __declspec(dllexport) BOOL IsWow64Process2(HANDLE hProc, unsigned short* proc_ma
  * Case-insensitive; tolerant of `.dll` suffix on either side.
  * An empty name (len = 0) requests the calling EXE's image base
  * — backs GetModuleHandleW(NULL). */
+#ifndef DUETOS_K32_MOD_HOST_TEST
 static unsigned long long sys_dll_base_by_name(const char* name)
 {
     int len = 0;
@@ -289,6 +291,7 @@ static unsigned long long sys_dll_base_by_name(const char* name)
                      : "memory");
     return (unsigned long long)rv;
 }
+#endif
 
 static const char* ExtractSafeDllLeaf(const char* name);
 static int NormalizeSafeDllSubpath(const char* name, char* out_subpath, int out_cap, const char** out_leaf);
@@ -320,13 +323,13 @@ __declspec(dllexport) void* GetModuleHandleW(const WCHAR_t* name)
     if (name == (const WCHAR_t*)0)
         return (void*)(unsigned long long)sys_dll_base_by_name("");
     char abuf[260];
-    int i = 0;
-    while (i < 259 && name[i] != 0)
+    const int n = Win32WidePathToNarrow(name, abuf, (int)sizeof(abuf));
+    if (n < 0)
     {
-        abuf[i] = (char)(name[i] & 0xFF);
-        ++i;
+        SetLastError(n == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */
+                                               : 123u /* ERROR_INVALID_NAME */);
+        return (void*)0;
     }
-    abuf[i] = 0;
     return GetModuleHandleA(abuf);
 }
 
@@ -334,6 +337,7 @@ __declspec(dllexport) void* GetModuleHandleW(const WCHAR_t* name)
  * the process's SxS origin volume (flat leaf or safe normalized relative
  * subpath, <= 127 bytes) or `/lib/<leaf>` in ramfs, map + bind imports,
  * register under the leaf filename, and return the base VA. */
+#ifndef DUETOS_K32_MOD_HOST_TEST
 static unsigned long long sys_dll_load_from_path(const char* name)
 {
     int len = 0;
@@ -351,6 +355,7 @@ static unsigned long long sys_dll_load_from_path(const char* name)
                      : "memory");
     return (unsigned long long)rv;
 }
+#endif
 
 /* LoadLibraryW / LoadLibraryA — Win32 dynamic DLL load by name.
  *
@@ -548,6 +553,7 @@ _Static_assert(sizeof(K32DllLifecycleEntry) == 32, "K32DllLifecycleEntry ABI mis
  * kernel locks across TLS callbacks or DllMain. Recursive per TID. */
 static unsigned char g_loader_cs[40];
 
+#ifndef DUETOS_K32_MOD_HOST_TEST
 /* Single int $0x80 multiplexer for SYS_DLL_LIFECYCLE = 233 (shared with kernel32_sync.c). */
 long long kernel32_dll_lifecycle(unsigned long long op, unsigned long long arg1, unsigned long long arg2,
                                  unsigned long long arg3)
@@ -561,6 +567,7 @@ long long kernel32_dll_lifecycle(unsigned long long op, unsigned long long arg1,
                      : "memory");
     return rv;
 }
+#endif
 
 static void k32_run_tls_callbacks(unsigned long long base_va, DWORD reason)
 {
@@ -702,13 +709,13 @@ __declspec(dllexport) void* LoadLibraryExW(const WCHAR_t* name, void* hFile, DWO
     if (name == (const WCHAR_t*)0)
         return (void*)(unsigned long long)sys_dll_base_by_name("");
     char abuf[260];
-    int i = 0;
-    while (i < 259 && name[i] != 0)
+    const int n = Win32WidePathToNarrow(name, abuf, (int)sizeof(abuf));
+    if (n < 0)
     {
-        abuf[i] = (char)(name[i] & 0xFF);
-        ++i;
+        SetLastError(n == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */
+                                               : 123u /* ERROR_INVALID_NAME */);
+        return (void*)0;
     }
-    abuf[i] = 0;
     return LoadLibraryA_Internal(abuf, flags);
 }
 
@@ -780,13 +787,15 @@ __declspec(dllexport) BOOL GetModuleHandleExW(DWORD flags, const WCHAR_t* name, 
         return k32_get_module_handle_ex_ascii(flags, (const char*)name, phmodule);
 
     char abuf[260];
-    int i = 0;
-    while (i < 259 && name[i] != 0)
+    const int n = Win32WidePathToNarrow(name, abuf, (int)sizeof(abuf));
+    if (n < 0)
     {
-        abuf[i] = (char)(name[i] & 0xFF);
-        ++i;
+        if (phmodule != (void**)0)
+            *phmodule = (void*)0;
+        SetLastError(n == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */
+                                               : 123u /* ERROR_INVALID_NAME */);
+        return 0;
     }
-    abuf[i] = 0;
     return k32_get_module_handle_ex_ascii(flags, abuf, phmodule);
 }
 

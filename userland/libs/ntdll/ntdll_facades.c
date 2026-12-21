@@ -1059,16 +1059,16 @@ __declspec(dllexport) NTSTATUS NtImpersonateThread(HANDLE ServerThreadHandle, HA
     (void)ServerThreadHandle;
     (void)ClientThreadHandle;
     (void)SecurityQos;
-    /* No impersonation engine in v0. Returning success keeps
-     * RPC-shaped probes happy; the actual identity of every
-     * task is the same single-user model. */
-    return NTSTATUS_SUCCESS;
+    /* Fail closed: no thread impersonation engine exists, so claiming success
+     * would mislead security-sensitive callers into thinking the thread adopted
+     * a lower-privilege client identity. */
+    return (NTSTATUS)0xC0000002UL; /* STATUS_NOT_IMPLEMENTED */
 }
 
 __declspec(dllexport) NTSTATUS NtImpersonateAnonymousToken(HANDLE ThreadHandle)
 {
     (void)ThreadHandle;
-    return NTSTATUS_SUCCESS;
+    return (NTSTATUS)0xC0000002UL; /* STATUS_NOT_IMPLEMENTED */
 }
 
 /* RtlSetImpersonationToken — referenced by some Win32 callers

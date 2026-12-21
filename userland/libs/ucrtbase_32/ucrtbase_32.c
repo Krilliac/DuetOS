@@ -12,9 +12,17 @@
 
 #include <stdarg.h>
 
+#ifndef DUETOS_UCRTBASE32_HOST_TEST
 #include "../common/duet32_syscall.h"
+#endif
 #include "../common/duet_checked_mul.h"
 #include "../common/duet_math_ieee754.h"
+
+#ifdef DUETOS_UCRTBASE32_HOST_TEST
+typedef unsigned long long ucrt32_uarg_t;
+#else
+typedef unsigned int ucrt32_uarg_t;
+#endif
 
 int _fltused = 0;
 
@@ -1437,15 +1445,33 @@ __declspec(dllexport) long _lseek(int fd, long offset, int origin)
     return (long)duet_syscall3(23 /* SYS_FILE_SEEK */, g_fd_handles[fd], (ULONG)offset, (ULONG)origin);
 }
 
+static long long ucrt32_seek64_handle(ULONG handle, long long offset, int origin)
+{
+    if (origin < 0 || origin > 2)
+        return -1LL;
+    long long io = offset;
+    int rc = duet_syscall4(240 /* SYS_WIN32_EXT_OP */, 1u /* FileSeek64 */, (ucrt32_uarg_t)handle,
+                           (ucrt32_uarg_t)(unsigned long)&io, (ucrt32_uarg_t)(ULONG)origin);
+    return rc == 0 ? io : -1LL;
+}
+
 __declspec(dllexport) long long _lseeki64(int fd, long long offset, int origin)
 {
-    return (long long)_lseek(fd, (long)offset, origin);
+    if (fd < 3 || fd >= 32 || g_fd_handles[fd] == 0)
+        return -1LL;
+    return ucrt32_seek64_handle(g_fd_handles[fd], offset, origin);
 }
 
 __declspec(dllexport) int _chsize_s(int fd, long long size)
 {
-    if (fd < 3 || fd >= 32 || g_fd_handles[fd] == 0 || size < 0)
-        return 9;
+    if (fd < 3 || fd >= 32 || g_fd_handles[fd] == 0)
+        return 9; /* EBADF */
+    if (size < 0)
+        return 22; /* EINVAL */
+    /* SYS_FILE_TRUNCATE takes a 32-bit length over the i386 syscall ABI; fail
+     * closed instead of silently wrapping >= 4 GiB into a small truncation. */
+    if (size > 0xFFFFFFFFLL)
+        return 27; /* EFBIG */
     int rv = duet_syscall2(232 /* SYS_FILE_TRUNCATE */, g_fd_handles[fd], (ULONG)size);
     return rv < 0 ? 5 : 0;
 }
@@ -1655,7 +1681,12 @@ __declspec(dllexport) int fseek(void* f, long off, int whence)
 
 __declspec(dllexport) int _fseeki64(void* f, long long off, int whence)
 {
-    return fseek(f, (long)off, whence);
+    Ucrt32File* fp = (Ucrt32File*)f;
+    if (!fp || !fp->used)
+        return -1;
+    fp->eof = 0;
+    fp->unget = -1;
+    return _lseeki64(fp->fd, off, whence) >= 0 ? 0 : -1;
 }
 __declspec(dllexport) long ftell(void* f)
 {
@@ -1664,7 +1695,8 @@ __declspec(dllexport) long ftell(void* f)
 }
 __declspec(dllexport) long long _ftelli64(void* f)
 {
-    return (long long)ftell(f);
+    Ucrt32File* fp = (Ucrt32File*)f;
+    return (fp && fp->used) ? _lseeki64(fp->fd, 0LL, 1) : -1LL;
 }
 __declspec(dllexport) int fflush(void* f)
 {

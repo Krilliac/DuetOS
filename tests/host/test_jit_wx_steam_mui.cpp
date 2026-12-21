@@ -373,11 +373,19 @@ void TestSteamAppIdParserAndCloudSanitizer()
     EXPECT_EQ(std::string(buf), "/disk/0/steam_cloud/save.dat");
 
     len = DuetSteamSanitizeCloudPath("saves/slot1.dat", buf, sizeof(buf));
-    EXPECT_EQ(std::string(buf), "/disk/0/steam_cloud/saves_slot1.dat");
+    EXPECT_EQ(std::string(buf), "/disk/0/steam_cloud/saves%2Fslot1.dat");
     EXPECT_EQ(len, static_cast<unsigned int>(std::strlen(buf)));
 
+    char buf_under[128]{};
+    EXPECT_TRUE(DuetSteamSanitizeCloudPath("saves_slot1.dat", buf_under, sizeof(buf_under)) > 0u);
+    EXPECT_NE(std::string(buf), std::string(buf_under));
+
     len = DuetSteamSanitizeCloudPath("profiles\\p1\\settings.json", buf, sizeof(buf));
-    EXPECT_EQ(std::string(buf), "/disk/0/steam_cloud/profiles_p1_settings.json");
+    EXPECT_EQ(std::string(buf), "/disk/0/steam_cloud/profiles%5Cp1%5Csettings.json");
+
+    len = DuetSteamSanitizeCloudPathForApp(480u, "saves/slot1.dat", buf, sizeof(buf));
+    EXPECT_EQ(std::string(buf), "/disk/0/steam_cloud/480_saves%2Fslot1.dat");
+    EXPECT_EQ(len, static_cast<unsigned int>(std::strlen(buf)));
 
     // Steam Cloud path sanitizer: security / boundary rejections.
     EXPECT_EQ(DuetSteamSanitizeCloudPath(nullptr, buf, sizeof(buf)), 0u);

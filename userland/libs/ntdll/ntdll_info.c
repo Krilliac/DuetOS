@@ -912,8 +912,11 @@ __declspec(dllexport) NTSTATUS NtFilterToken(HANDLE ExistingTokenHandle, ULONG F
     (void)RestrictedSids;
     if (NewTokenHandle == (HANDLE*)0)
         return NTSTATUS_INVALID_PARAMETER;
-    *NewTokenHandle = (HANDLE)0xA00;
-    return NTSTATUS_SUCCESS;
+    /* Fail closed: DuetOS does not yet create restricted/filtered tokens, so
+     * claiming success with a synthetic handle would mislead callers into
+     * assuming privilege reduction took effect. */
+    *NewTokenHandle = (HANDLE)0;
+    return (NTSTATUS)0xC0000002UL; /* STATUS_NOT_IMPLEMENTED */
 }
 
 /* ------------------------------------------------------------------

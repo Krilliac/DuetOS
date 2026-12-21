@@ -23,13 +23,16 @@
 /*
  * Narrow a Win32 path to the kernel's ASCII form.
  *
- * DuetOS has one logical volume, so the drive letter is vestigial:
- * "C:\Foo\bar" and "\Foo\bar" both resolve to "/Foo/bar". Same
- * transform the 64-bit CreateFileW does inline — factored out here
- * because four entry points need it.
+ * Maps Windows drive letters onto DuetOS volume mounts matching the
+ * 64-bit kernel32 (Win32PathPrefixA):
+ *   A:, B:, C:, X: -> /disk/0
+ *   D:..Z:         -> /disk/<letter - 'C'>  (D: -> /disk/1, E: -> /disk/2, ...)
+ * Drive-less paths (e.g. "/etc/version" or "\Foo\bar") keep their leading
+ * structure with '\' normalized to '/'.
  *
- * Returns the length written (excluding the NUL), or 0 for a null /
- * empty source or a capacity too small to hold anything.
+ * Returns the length written (excluding the NUL), or 0 for a null / empty
+ * source or when the normalized path does not fit in dst_cap (fails closed
+ * with dst[0] = '\0' rather than silently truncating).
  */
 static inline int Duet32NormalizePathA(const char* src, char* dst, int dst_cap)
 {
@@ -37,23 +40,57 @@ static inline int Duet32NormalizePathA(const char* src, char* dst, int dst_cap)
     int j = 0;
     if (src == 0 || dst == 0 || dst_cap < 1)
         return 0;
-    /* Map X:/x: onto the FAT32 disk mount (/disk/0) matching 64-bit
-     * kernel32_io.c; strip other single-letter drive prefixes (e.g. C:)
-     * onto the ramfs root. */
     if (src[0] != '\0' && src[1] == ':' && ((src[0] >= 'A' && src[0] <= 'Z') || (src[0] >= 'a' && src[0] <= 'z')))
     {
-        if (src[0] == 'X' || src[0] == 'x')
+        const char up = (src[0] >= 'a' && src[0] <= 'z') ? (char)(src[0] - 32) : src[0];
+        const int vol = (up == 'A' || up == 'B' || up == 'C' || up == 'X') ? 0 : (int)(up - 'C');
+        static const char kDisk[] = "/disk/";
+        for (int k = 0; kDisk[k] != '\0'; ++k)
         {
-            static const char kDisk0[] = "/disk/0";
-            for (int k = 0; kDisk0[k] != '\0' && j < dst_cap - 1; ++k)
-                dst[j++] = kDisk0[k];
-            if (src[2] != '\0' && src[2] != '/' && src[2] != '\\' && j < dst_cap - 1)
-                dst[j++] = '/';
+            if (j >= dst_cap - 1)
+            {
+                dst[0] = '\0';
+                return 0;
+            }
+            dst[j++] = kDisk[k];
+        }
+        if (vol >= 10)
+        {
+            if (j + 2 > dst_cap - 1)
+            {
+                dst[0] = '\0';
+                return 0;
+            }
+            dst[j++] = (char)('0' + (vol / 10));
+            dst[j++] = (char)('0' + (vol % 10));
+        }
+        else
+        {
+            if (j >= dst_cap - 1)
+            {
+                dst[0] = '\0';
+                return 0;
+            }
+            dst[j++] = (char)('0' + vol);
+        }
+        if (src[2] != '\0' && src[2] != '/' && src[2] != '\\')
+        {
+            if (j >= dst_cap - 1)
+            {
+                dst[0] = '\0';
+                return 0;
+            }
+            dst[j++] = '/';
         }
         i = 2;
     }
-    while (j < dst_cap - 1 && src[i] != '\0')
+    while (src[i] != '\0')
     {
+        if (j >= dst_cap - 1)
+        {
+            dst[0] = '\0';
+            return 0;
+        }
         const char c = src[i];
         dst[j++] = (c == '\\') ? '/' : c;
         ++i;

@@ -1351,24 +1351,101 @@ __declspec(dllexport) FILE* __acrt_iob_func(unsigned int index)
  * but we still fail a write-mode open on an unknown path the
  * same way — returns NULL. */
 
-static FILE* alloc_FILE_wrapping(long long handle)
+#ifndef DUETOS_UCRTBASE_HOST_TEST
+static long long ucrt_sys_heap_alloc_raw(long long sz)
 {
-    /* Heap-allocate the FILE struct so fclose can free it. SYS_HEAP_ALLOC = 11. */
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"(sz) : "memory");
+    return rv;
+}
+
+static void ucrt_sys_heap_free_raw(void* p)
+{
+    long long discard;
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)12) /* SYS_HEAP_FREE */, "D"((long long)p)
+                     : "memory");
+    (void)discard;
+}
+
+static long long ucrt_sys_open_raw(const char* p, long long len)
+{
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)sizeof(FILE))
+                     : "a"((long long)20) /* SYS_FILE_OPEN */, "D"((long long)p), "S"(len)
                      : "memory");
+    return duetos_is_file_handle(rv) ? rv : -1;
+}
+
+static long long ucrt_sys_close_raw(long long h)
+{
+    long long disc;
+    __asm__ volatile("int $0x80" : "=a"(disc) : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"(h) : "memory");
+    return disc;
+}
+
+static long long ucrt_sys_seek_raw(long long h, long long off, long long whence)
+{
+    long long disc;
+    __asm__ volatile("int $0x80"
+                     : "=a"(disc)
+                     : "a"((long long)23) /* SYS_FILE_SEEK */, "D"(h), "S"(off), "d"(whence)
+                     : "memory");
+    return disc;
+}
+
+static long long ucrt_sys_unlink_raw(const char* p, long long len)
+{
+    long long disc;
+    __asm__ volatile("int $0x80"
+                     : "=a"(disc)
+                     : "a"((long long)143) /* SYS_FILE_UNLINK */, "D"((long long)p), "S"(len)
+                     : "memory");
+    return disc;
+}
+
+static long long ucrt_sys_create_raw(const char* p, long long len)
+{
+    long long created;
+    register long long init_len __asm__("r10") = 0;
+    __asm__ volatile("int $0x80"
+                     : "=a"(created)
+                     : "a"((long long)44) /* SYS_FILE_CREATE */, "D"((long long)p), "S"(len), "d"((long long)0),
+                       "r"(init_len)
+                     : "memory");
+    return created;
+}
+
+static long long ucrt_sys_truncate_raw(long long h, long long sz)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)232) /* SYS_FILE_TRUNCATE */, "D"(h), "S"(sz) : "memory");
+    return rv;
+}
+
+static long long ucrt_sys_query_attrs_raw(const char* p, long long len, void* info, long long cap)
+{
+    long long rv;
+    register long long r10_cap __asm__("r10") = cap;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)151) /* SYS_FILE_QUERY_ATTRIBUTES */, "D"((long long)p), "S"(len),
+                       "d"((long long)info), "r"(r10_cap)
+                     : "memory");
+    return rv;
+}
+#endif /* !DUETOS_UCRTBASE_HOST_TEST */
+
+static FILE* alloc_FILE_wrapping(long long handle)
+{
+    /* Heap-allocate the FILE struct so fclose can free it. SYS_HEAP_ALLOC = 11. */
+    long long rv = ucrt_sys_heap_alloc_raw((long long)sizeof(FILE));
     if (rv == 0)
     {
         if (duetos_is_file_handle(handle))
-        {
-            long long discard;
-            __asm__ volatile("int $0x80"
-                             : "=a"(discard)
-                             : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"(handle)
-                             : "memory");
-        }
+            (void)ucrt_sys_close_raw(handle);
         return (FILE*)0;
     }
     FILE* f = (FILE*)rv;
@@ -1403,7 +1480,13 @@ static long long ucrt_norm_path(const char* in, char* out, int cap, int* is_rel_
         char up = (in[i] >= 'a' && in[i] <= 'z') ? (char)(in[i] - 'a' + 'A') : in[i];
         int idx = (up < 'C') ? 0 : (up == 'X' ? 0 : (up - 'C'));
         const char* pfx = "/disk/";
-        for (int k = 0; pfx[k] && o < cap - 4; ++k)
+        const int need_pfx = 6 + (idx >= 10 ? 2 : 1) + ((in[i + 2] != '\\' && in[i + 2] != '/') ? 1 : 0);
+        if (o + need_pfx >= cap)
+        {
+            out[0] = 0;
+            return 0;
+        }
+        for (int k = 0; pfx[k]; ++k)
             out[o++] = pfx[k];
         if (idx >= 10)
             out[o++] = (char)('0' + (idx / 10));
@@ -1425,20 +1508,15 @@ static long long ucrt_norm_path(const char* in, char* out, int cap, int* is_rel_
         out[o++] = c;
         ++i;
     }
+    if (in[i] != 0)
+    {
+        out[0] = 0;
+        return 0;
+    }
     out[o] = 0;
     if (is_rel_out)
         *is_rel_out = rel;
     return (long long)o;
-}
-
-static long long ucrt_sys_open_raw(const char* p, long long len)
-{
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)20) /* SYS_FILE_OPEN */, "D"((long long)p), "S"(len)
-                     : "memory");
-    return duetos_is_file_handle(rv) ? rv : -1;
 }
 
 static long long ucrt_open_or_create_path(const char* path, int want_create, int want_trunc, int want_append)
@@ -1449,8 +1527,7 @@ static long long ucrt_open_or_create_path(const char* path, int want_create, int
     if (n <= 0)
         return -1;
     char disk_path[272];
-    const char* create_path = norm;
-    long long create_len = n;
+    int has_disk_path = 0;
     if (rel && n + 8 < (long long)sizeof(disk_path))
     {
         const char* d0 = "/disk/0/";
@@ -1459,56 +1536,33 @@ static long long ucrt_open_or_create_path(const char* path, int want_create, int
             disk_path[k] = d0[k];
         for (int j = 0; j <= n; ++j)
             disk_path[k + j] = norm[j];
+        has_disk_path = 1;
     }
     long long h = ucrt_sys_open_raw(norm, n);
-    if (h < 0 && rel && n + 8 < (long long)sizeof(disk_path))
-    {
+    if (h < 0 && has_disk_path)
         h = ucrt_sys_open_raw(disk_path, n + 8);
-        create_path = disk_path;
-        create_len = n + 8;
-    }
     if (!want_create)
         return h;
     if (h >= 0)
     {
-        if (!want_trunc)
+        if (want_trunc)
         {
-            if (want_append)
+            /* Truncate in place on the already-resolved handle without unlinking. */
+            if (ucrt_sys_truncate_raw(h, 0) != 0)
             {
-                long long disc;
-                __asm__ volatile("int $0x80"
-                                 : "=a"(disc)
-                                 : "a"((long long)23) /* SYS_FILE_SEEK */, "D"(h), "S"((long long)0), "d"((long long)2)
-                                 : "memory");
+                (void)ucrt_sys_close_raw(h);
+                return -1;
             }
+            (void)ucrt_sys_seek_raw(h, 0, 0);
             return h;
         }
-        long long disc;
-        __asm__ volatile("int $0x80" : "=a"(disc) : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"(h) : "memory");
-        const char* upath = (rel && create_path != disk_path) ? norm : create_path;
-        long long ulen = (upath == disk_path) ? create_len : n;
-        if (rel)
-        {
-            upath = disk_path;
-            ulen = n + 8;
-        }
-        __asm__ volatile("int $0x80"
-                         : "=a"(disc)
-                         : "a"((long long)143) /* SYS_FILE_UNLINK */, "D"((long long)upath), "S"(ulen)
-                         : "memory");
+        if (want_append)
+            (void)ucrt_sys_seek_raw(h, 0, 2);
+        return h;
     }
-    else if (rel && n + 8 < (long long)sizeof(disk_path))
-    {
-        create_path = disk_path;
-        create_len = n + 8;
-    }
-    long long created;
-    register long long init_len __asm__("r10") = 0;
-    __asm__ volatile("int $0x80"
-                     : "=a"(created)
-                     : "a"((long long)44) /* SYS_FILE_CREATE */, "D"((long long)create_path), "S"(create_len),
-                       "d"((long long)0), "r"(init_len)
-                     : "memory");
+    long long created = ucrt_sys_create_raw(norm, n);
+    if (!duetos_is_file_handle(created) && has_disk_path)
+        created = ucrt_sys_create_raw(disk_path, n + 8);
     return duetos_is_file_handle(created) ? created : -1;
 }
 
@@ -1605,30 +1659,15 @@ __declspec(dllexport) int fclose(FILE* f)
     f->has_unget = 0;
     if (f->rbuf)
     {
-        long long discard_buf;
-        __asm__ volatile("int $0x80"
-                         : "=a"(discard_buf)
-                         : "a"((long long)12) /* SYS_HEAP_FREE */, "D"((long long)f->rbuf)
-                         : "memory");
-        (void)discard_buf;
+        ucrt_sys_heap_free_raw(f->rbuf);
         f->rbuf = (unsigned char*)0;
     }
     /* Close kernel handle if this is a real file (not a stdio
      * sentinel -10/-11/-12). SYS_FILE_CLOSE = 22. */
     if (duetos_is_file_handle(f->handle))
-    {
-        long long discard;
-        __asm__ volatile("int $0x80"
-                         : "=a"(discard)
-                         : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"(f->handle)
-                         : "memory");
-    }
+        (void)ucrt_sys_close_raw(f->handle);
     /* Free the FILE struct back to the heap. SYS_HEAP_FREE = 12. */
-    long long discard2;
-    __asm__ volatile("int $0x80"
-                     : "=a"(discard2)
-                     : "a"((long long)12) /* SYS_HEAP_FREE */, "D"((long long)f)
-                     : "memory");
+    ucrt_sys_heap_free_raw(f);
     return 0;
 }
 
@@ -3740,7 +3779,9 @@ struct ucrt_stat64i32
     long long st_mtime;
     long long st_ctime;
 };
+#ifndef DUETOS_UCRTBASE_HOST_TEST
 _Static_assert(sizeof(struct ucrt_stat64i32) == 48, "struct _stat64i32 ABI size");
+#endif
 
 struct ucrt_stat64
 {
@@ -3909,24 +3950,29 @@ __declspec(dllexport) int remove(const char* path)
     long long rv = -1;
     if (rel && n + 8 < 264)
     {
-        char dp[272];
-        const char* d0 = "/disk/0/";
-        int k = 0;
-        for (; d0[k]; ++k)
-            dp[k] = d0[k];
-        for (int j = 0; j <= n; ++j)
-            dp[k + j] = norm[j];
-        __asm__ volatile("int $0x80"
-                         : "=a"(rv)
-                         : "a"((long long)143) /* SYS_FILE_UNLINK */, "D"((long long)dp), "S"(n + 8)
-                         : "memory");
+        /* Probe the relative target first (matching ucrt_open_or_create_path's
+         * resolution order) so remove("foo") deletes "foo" instead of silently
+         * deleting "/disk/0/foo" when a local relative entry exists. */
+        unsigned char info[56];
+        if (ucrt_sys_query_attrs_raw(norm, n, info, (long long)sizeof(info)) == 0)
+        {
+            rv = ucrt_sys_unlink_raw(norm, n);
+        }
+        else
+        {
+            char dp[272];
+            const char* d0 = "/disk/0/";
+            int k = 0;
+            for (; d0[k]; ++k)
+                dp[k] = d0[k];
+            for (int j = 0; j <= n; ++j)
+                dp[k + j] = norm[j];
+            rv = ucrt_sys_unlink_raw(dp, n + 8);
+        }
     }
     else
     {
-        __asm__ volatile("int $0x80"
-                         : "=a"(rv)
-                         : "a"((long long)143) /* SYS_FILE_UNLINK */, "D"((long long)norm), "S"(n)
-                         : "memory");
+        rv = ucrt_sys_unlink_raw(norm, n);
     }
     if (rv != 0)
     {

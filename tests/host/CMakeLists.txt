@@ -10762,3 +10762,51 @@ add_test(
     COMMAND Python3::Interpreter -B
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-shell-dp-kshell-contract.py"
 )
+
+# Deep Pass FIX-dp-win32-libs: behavioral host tests for Win32 userland DLL
+# high-severity findings (advapi32/32, ntdll/32, ole32, msvcrt, ucrtbase/32,
+# kernel32/32, steam_api/32, winhttp).
+add_host_test(dp_win32_ole32)
+if(NOT MSVC)
+    target_compile_options(
+        test_dp_win32_ole32
+        PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function -Wno-unused-variable
+                -Wno-pedantic -Wno-old-style-cast
+    )
+endif()
+
+if(NOT MSVC)
+    set(_dp_win32_c_flags
+        -fno-builtin -Wno-conversion -Wno-sign-conversion -Wno-sign-compare -Wno-shadow -Wno-pedantic
+        -Wno-incompatible-pointer-types -Wno-unused-function -Wno-unused-variable -Wno-unused-parameter
+        -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast -Wno-cast-function-type -Wno-attributes
+        -Wno-builtin-declaration-mismatch
+    )
+    foreach(_dpw advapi32 advapi32_32 ntdll_32 winhttp kernel32_32 steam steam_32
+                 kernel32_sync kernel32_locale kernel32_io kernel32_fs kernel32_core kernel32_mod)
+        add_executable(test_dp_win32_${_dpw} test_dp_win32_${_dpw}.c)
+        target_compile_options(test_dp_win32_${_dpw} PRIVATE ${_dp_win32_c_flags})
+        add_test(NAME dp_win32_${_dpw} COMMAND test_dp_win32_${_dpw})
+    endforeach()
+
+    add_executable(
+        test_dp_win32_ntdll
+        test_dp_win32_ntdll.c
+        dp_win32_ntdll_info_unit.c
+        dp_win32_ntdll_facades_unit.c
+    )
+    target_compile_options(test_dp_win32_ntdll PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME dp_win32_ntdll COMMAND test_dp_win32_ntdll)
+
+    add_executable(test_dp_win32_msvcrt test_dp_win32_msvcrt.c dp_win32_msvcrt_unit.c)
+    target_compile_options(test_dp_win32_msvcrt PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME dp_win32_msvcrt COMMAND test_dp_win32_msvcrt)
+
+    add_executable(test_dp_win32_ucrtbase test_dp_win32_ucrtbase.c dp_win32_ucrtbase_unit.c)
+    target_compile_options(test_dp_win32_ucrtbase PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME dp_win32_ucrtbase COMMAND test_dp_win32_ucrtbase)
+
+    add_executable(test_dp_win32_ucrtbase_32 test_dp_win32_ucrtbase_32.c dp_win32_ucrtbase_32_unit.c)
+    target_compile_options(test_dp_win32_ucrtbase_32 PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME dp_win32_ucrtbase_32 COMMAND test_dp_win32_ucrtbase_32)
+endif()

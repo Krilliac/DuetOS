@@ -144,10 +144,12 @@ void test_msvcrt32_stdio_helpers()
     EXPECT_EQ(msvcrt32_is_file_handle(0x00001110u), 0); /* outside file band */
     EXPECT_EQ(msvcrt32_is_file_handle(0x80001100u), 0); /* bit 31 set */
 
-    /* Path normalization. */
+    /* Path normalization (unified with kernel32_32: C:/X: -> /disk/0, D: -> /disk/1). */
     char path[64] = {};
-    EXPECT_EQ(msvcrt32_normalize_path("C:\\dir\\file.txt", path, sizeof(path)), 13);
-    EXPECT_STREQ(path, "/dir/file.txt");
+    EXPECT_EQ(msvcrt32_normalize_path("C:\\dir\\file.txt", path, sizeof(path)), 20);
+    EXPECT_STREQ(path, "/disk/0/dir/file.txt");
+    EXPECT_EQ(msvcrt32_normalize_path("D:\\dir\\file.txt", path, sizeof(path)), 20);
+    EXPECT_STREQ(path, "/disk/1/dir/file.txt");
     EXPECT_EQ(msvcrt32_normalize_path("relative\\path.bin", path, sizeof(path)), 17);
     EXPECT_STREQ(path, "relative/path.bin");
     EXPECT_EQ(msvcrt32_normalize_path("toolong", path, 4), 0);

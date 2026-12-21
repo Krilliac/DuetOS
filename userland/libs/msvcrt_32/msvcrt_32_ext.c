@@ -40,29 +40,61 @@ void* __iob_func(void);
 
 static unsigned g_m32_fds[32] = {0, 0, 0};
 
+static int m32_has_disk_prefix(const char* p)
+{
+    return p[0] == '/' && p[1] == 'd' && p[2] == 'i' && p[3] == 's' && p[4] == 'k' && p[5] == '/';
+}
+
+static size_t m32_build_disk0_fallback(const char* kpath, char* out, size_t cap)
+{
+    static const char kPfx[] = "/disk/0";
+    size_t j = 0u;
+    for (size_t k = 0u; kPfx[k] != '\0'; ++k)
+    {
+        if (j + 1u >= cap)
+            return 0u;
+        out[j++] = kPfx[k];
+    }
+    if (kpath[0] != '/')
+    {
+        if (j + 1u >= cap)
+            return 0u;
+        out[j++] = '/';
+    }
+    for (size_t i = 0u; kpath[i] != '\0'; ++i)
+    {
+        if (j + 1u >= cap)
+            return 0u;
+        out[j++] = kpath[i];
+    }
+    out[j] = '\0';
+    return j;
+}
+
 __declspec(dllexport) int _open(const char* path, int oflag, ...)
 {
     char kpath[256];
-    if (!msvcrt32_normalize_path(path, kpath, sizeof(kpath)))
+    int klen = msvcrt32_normalize_path(path, kpath, (int)sizeof(kpath));
+    if (klen <= 0)
         return -1;
-    /* Prepend /disk/0 if rooted with '/' */
-    char full[264];
-    size_t j = 0;
-    if (kpath[0] == '/')
-    {
-        const char* pfx = "/disk/0";
-        while (*pfx)
-            full[j++] = *pfx++;
-    }
-    for (size_t i = 0; kpath[i] && j + 1 < sizeof(full); ++i)
-        full[j++] = kpath[i];
-    full[j] = '\0';
 
     int create = (oflag & 0x0100) != 0; /* _O_CREAT */
-    int h = create ? duet_syscall2(44 /* SYS_FILE_CREATE */, (ULONG)full, 0u)
-                   : duet_syscall2(20 /* SYS_FILE_OPEN */, (ULONG)full, 0u);
+    int h = create ? duet_syscall4(44 /* SYS_FILE_CREATE */, (ULONG)kpath, (ULONG)klen, 0u, 0u)
+                   : duet_syscall2(20 /* SYS_FILE_OPEN */, (ULONG)kpath, (ULONG)klen);
     if (h < 0 && create)
-        h = duet_syscall2(20 /* SYS_FILE_OPEN */, (ULONG)full, 0u);
+        h = duet_syscall2(20 /* SYS_FILE_OPEN */, (ULONG)kpath, (ULONG)klen);
+    if (h < 0 && !m32_has_disk_prefix(kpath))
+    {
+        char full[264];
+        size_t flen = m32_build_disk0_fallback(kpath, full, sizeof(full));
+        if (flen > 0u)
+        {
+            h = create ? duet_syscall4(44 /* SYS_FILE_CREATE */, (ULONG)full, (ULONG)flen, 0u, 0u)
+                       : duet_syscall2(20 /* SYS_FILE_OPEN */, (ULONG)full, (ULONG)flen);
+            if (h < 0 && create)
+                h = duet_syscall2(20 /* SYS_FILE_OPEN */, (ULONG)full, (ULONG)flen);
+        }
+    }
     if (h < 0)
         return -1;
     for (int fd = 3; fd < 32; ++fd)
@@ -169,20 +201,15 @@ __declspec(dllexport) int _stat(const char* path, void* st)
     if (!path || !st)
         return -1;
     char kpath[256];
-    if (!msvcrt32_normalize_path(path, kpath, sizeof(kpath)))
+    if (msvcrt32_normalize_path(path, kpath, (int)sizeof(kpath)) <= 0)
         return -1;
-    char full[264];
-    size_t j = 0;
-    if (kpath[0] == '/')
+    int attr = duet_syscall1(151 /* SYS_FILE_QUERY_ATTRIBUTES */, (ULONG)kpath);
+    if (attr < 0 && !m32_has_disk_prefix(kpath))
     {
-        const char* pfx = "/disk/0";
-        while (*pfx)
-            full[j++] = *pfx++;
+        char full[264];
+        if (m32_build_disk0_fallback(kpath, full, sizeof(full)) > 0u)
+            attr = duet_syscall1(151 /* SYS_FILE_QUERY_ATTRIBUTES */, (ULONG)full);
     }
-    for (size_t i = 0; kpath[i] && j + 1 < sizeof(full); ++i)
-        full[j++] = kpath[i];
-    full[j] = '\0';
-    int attr = duet_syscall1(151 /* SYS_FILE_QUERY_ATTRIBUTES */, (ULONG)full);
     if (attr < 0)
         return -1;
     memset(st, 0, 36);

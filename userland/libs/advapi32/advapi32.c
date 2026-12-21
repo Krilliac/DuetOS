@@ -283,6 +283,7 @@ static LSTATUS adv_ntstatus_to_win32(long long status, LSTATUS invalid_handle_er
     return ERROR_FILE_NOT_FOUND;
 }
 
+#ifndef DUETOS_ADVAPI32_REG_HOST_TEST
 static long long adv_sys_reg3(long long op, long long a1, long long a2, long long a3)
 {
     long long status;
@@ -321,6 +322,7 @@ static long long adv_sys_reg5(long long op, long long a1, long long a2, long lon
                      : "memory");
     return status;
 }
+#endif /* !DUETOS_ADVAPI32_REG_HOST_TEST */
 
 /* ------------------------------------------------------------------
  * Registry API (unified over SYS_REGISTRY)
@@ -530,7 +532,7 @@ __declspec(dllexport) LSTATUS RegCreateKeyW(HANDLE hKey, const wchar_t16* subkey
 
 __declspec(dllexport) LSTATUS RegDeleteKeyA(HANDLE hKey, const char* subkey)
 {
-    if (hKey == (HANDLE)0 || !subkey)
+    if (hKey == (HANDLE)0 || !subkey || subkey[0] == '\0')
         return ERROR_INVALID_PARAMETER;
     const unsigned long long norm_parent = adv_norm_hkey(hKey);
     /* Every failure reaches the caller: a built-in key (ACCESS_DENIED), a
@@ -542,8 +544,17 @@ __declspec(dllexport) LSTATUS RegDeleteKeyA(HANDLE hKey, const char* subkey)
 
 __declspec(dllexport) LSTATUS RegDeleteKeyW(HANDLE hKey, const wchar_t16* subkey)
 {
+    if (hKey == (HANDLE)0 || !subkey || subkey[0] == 0)
+        return ERROR_INVALID_PARAMETER;
     char abuf[256];
-    reg_w_to_a(subkey, abuf, sizeof(abuf));
+    unsigned long i = 0;
+    for (; subkey[i] != 0; ++i)
+    {
+        if (i + 1u >= sizeof(abuf) || subkey[i] >= 0x7Fu)
+            return ERROR_INVALID_PARAMETER;
+        abuf[i] = (char)subkey[i];
+    }
+    abuf[i] = '\0';
     return RegDeleteKeyA(hKey, abuf);
 }
 

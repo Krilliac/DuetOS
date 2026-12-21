@@ -73,19 +73,20 @@ unsigned resolve_whence(long long anchor, int distance, unsigned whence)
 int main()
 {
     // ---------------------------------------------------------------
-    // Duet32NormalizePathA — drive letter stripped, backslashes
-    // flipped. DuetOS has one logical volume, so "C:\x" and "\x" must
-    // land on the same kernel path.
+    // Duet32NormalizePathA — unified drive mapping matching 64-bit kernel32:
+    // A:/B:/C:/X: -> /disk/0, D:..Z: -> /disk/<letter-'C'>, drive-less paths
+    // preserved with '\' flipped to '/', and overflow fails closed (returns 0).
     // ---------------------------------------------------------------
-    EXPECT_STREQ(norm("C:\\Foo\\bar.txt"), "/Foo/bar.txt");
-    EXPECT_STREQ(norm("c:\\Foo\\bar.txt"), "/Foo/bar.txt");
+    EXPECT_STREQ(norm("C:\\Foo\\bar.txt"), "/disk/0/Foo/bar.txt");
+    EXPECT_STREQ(norm("c:\\Foo\\bar.txt"), "/disk/0/Foo/bar.txt");
+    EXPECT_STREQ(norm("D:\\Foo\\bar.txt"), "/disk/1/Foo/bar.txt");
     EXPECT_STREQ(norm("X:\\unsorted.txt"), "/disk/0/unsorted.txt");
     EXPECT_STREQ(norm("x:/sub\\file.bin"), "/disk/0/sub/file.bin");
     EXPECT_STREQ(norm("X:rel.txt"), "/disk/0/rel.txt");
     EXPECT_STREQ(norm("\\Foo\\bar.txt"), "/Foo/bar.txt");
     EXPECT_STREQ(norm("/etc/version"), "/etc/version");
     // Mixed separators — a real Win32 caller emits both.
-    EXPECT_STREQ(norm("C:\\Foo/bar"), "/Foo/bar");
+    EXPECT_STREQ(norm("C:\\Foo/bar"), "/disk/0/Foo/bar");
     // A relative path keeps its shape; the kernel anchors it.
     EXPECT_STREQ(norm("data\\cfg.ini"), "data/cfg.ini");
     // Only a *drive* prefix is stripped — "ab:" is not one.
@@ -97,12 +98,12 @@ int main()
         EXPECT_EQ(Duet32NormalizePathA(nullptr, buf, sizeof(buf)), 0);
         EXPECT_EQ(Duet32NormalizePathA("", buf, sizeof(buf)), 0);
     }
-    // Truncation must stay in bounds and stay NUL-terminated.
+    // Overflow must fail closed (return 0, empty string) rather than silently truncating.
     {
         char small[5];
         const int n = Duet32NormalizePathA("C:\\abcdefgh", small, static_cast<int>(sizeof(small)));
-        EXPECT_EQ(n, 4);
-        EXPECT_STREQ(small, "/abc");
+        EXPECT_EQ(n, 0);
+        EXPECT_STREQ(small, "");
     }
 
     // ---------------------------------------------------------------
