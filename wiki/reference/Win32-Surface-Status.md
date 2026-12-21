@@ -4100,6 +4100,22 @@ implementations:
   handle slot until process exit; it is SYS_FILE_CLOSE (22) now.
   Per-entry-point GAPs (truncation, 64-bit offsets, overlapped
   I/O, UTF-16 transcode) are listed below and marked in-source.
+- **PE32 CRT file I/O** (`msvcrt_32`, `ucrtbase_32`) passes the
+  kernel every argument it reads: a path length beside each path, the
+  56-byte output buffer for the attribute query, both lengths for a
+  rename. Before 2026-12-21 `ucrtbase_32` `_open` sent length 0 and
+  always failed, and both DLLs' stat calls were rejected. Seeks use
+  `SYS_WIN32_EXT_OP` FileSeek64 (a 32-bit syscall offset is
+  zero-extended, so negative ones jumped forward). `stat` results fill
+  mode and size in each UCRT layout (`_stat32` 36, `_stat32i64` and
+  `_stat64i32` 48, `_stat64` 56 bytes). `ucrtbase_32` `fopen("w")`
+  truncates and `"a"` appends (GAP: the position is set once at open),
+  and its `_s` printf family honours the buffer and `maxc` bounds.
+  `msvcrt_32` printf consumes `%lld` / `%I64d` as 64-bit arguments.
+  Guarded by the `dp_win32_ucrtbase_32` / `dp_win32_msvcrt_32` host
+  tests and the `SHORT_FILE_SYSCALL` rule in
+  `tools/test/check-syscall-arg-contracts.py`; not exercised by an
+  on-target PE32 image.
 - `user32_32` and `gdi32_32` are **REAL** as of 2026-07-28 — the
   USER32 rung of the PE32 ladder. Before that slice, every export in
   both files returned a constant and **neither file issued a single
