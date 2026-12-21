@@ -102,7 +102,14 @@ void SerialWrite(const char*) {}
 
 namespace duetos::drivers::video
 {
-void NotifyShowKind(const char*, NotifyKind) {}
+// Toasts do not stack: the last one raised is the one the user sees.
+std::string g_toast;
+void NotifyShowKind(const char* text, NotifyKind)
+{
+    g_toast = text;
+}
+void CompositorUnlock() {}
+inline constexpr u32 kWindowInvalid = 0xFFFFFFFFu;
 } // namespace duetos::drivers::video
 
 namespace duetos::fs::fat32
@@ -229,6 +236,11 @@ namespace
 #include "calendar_persist_save.inc"
 #include "calendar_persist_load.inc"
 
+u32 CalendarWindow()
+{
+    return 1;
+}
+
 } // namespace duetos::apps::calendar
 
 namespace
@@ -270,6 +282,43 @@ void NewSession()
 void AddOne()
 {
     EXPECT_TRUE(duetos::apps::calendar::CalendarAddEvent(2027, 1, 2, "new"));
+}
+
+// The real Ctrl+S calendar branch of core/boot_tasks.cpp, window active.
+void CtrlSOnCalendar()
+{
+    using duetos::arch::SerialWrite;
+    const u32 active = duetos::apps::calendar::CalendarWindow();
+    for (int once = 0; once < 1; ++once)
+    {
+#include "calendar_persist_ctrl_s.inc"
+        }
+    }
+}
+
+bool ToastSays(const char* text)
+{
+    return duetos::drivers::video::g_toast.find(text) != std::string::npos;
+}
+
+// What is left on screen after Ctrl+S must say what happened to the file.
+void CtrlSTellsTheUserWhereTheOldFileWent()
+{
+    ResetVolume();
+    NewSession();
+    AddOne();
+    CtrlSOnCalendar();
+    EXPECT_TRUE(ToastSays("calendar saved"));
+    EXPECT_FALSE(ToastSays(".BD"));
+
+    NewSession(); // never loaded: the file on disk is not the table's
+    AddOne();
+    CtrlSOnCalendar();
+    EXPECT_TRUE(ToastSays("calendar saved"));
+    EXPECT_TRUE(ToastSays(".BD0"));
+
+    CtrlSOnCalendar(); // nothing set aside this time
+    EXPECT_FALSE(ToastSays(".BD"));
 }
 
 void RoundTripLeavesNoCopies()
@@ -377,5 +426,6 @@ int main()
     DamagedFileSurvivesSaves();
     UnloadedFileSurvivesSaves();
     NoFreeAsideNameRefusesTheSave();
+    CtrlSTellsTheUserWhereTheOldFileWent();
     return ::duetos_host_test::finish_main("calendar_persist");
 }

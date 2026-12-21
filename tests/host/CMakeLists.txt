@@ -11398,6 +11398,13 @@ host_kernel_function(calendar_persist apps/calendar.cpp "bool SetAside" calendar
 host_kernel_function(calendar_persist apps/calendar.cpp "bool PrepareSave" calendar_persist_prepare_save)
 host_kernel_function(calendar_persist apps/calendar.cpp "bool CalendarSave" calendar_persist_save)
 host_kernel_function(calendar_persist apps/calendar.cpp "bool CalendarLoad" calendar_persist_load)
+fuvm_extract_span(
+    calendar_persist
+    core/boot_tasks.cpp
+    "if (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::calendar::CalendarWindow())"
+    "[ui] ^S calendar save FAILED\\n\");"
+    calendar_persist_ctrl_s
+)
 
 # LG-05: the hung-task detector keeps running while the heartbeat is stuck in
 # block I/O.
