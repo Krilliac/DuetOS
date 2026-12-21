@@ -1656,6 +1656,87 @@ void TestNoFlushDeviceProceeds()
     EXPECT_TRUE(ExfatFsck(lay, &why));
 }
 
+// Rewrite ValidDataLength of the first file set in the root cluster, as a
+// writer that preallocates would leave it, and refresh the set checksum.
+bool RawSetValidDataLength(const ExfatLayout& lay, u64 valid)
+{
+    u8* const root = g_disks[lay.handle].bytes.data() +
+                     static_cast<std::size_t>(lay.heap_lba + (lay.root_cluster - 2u) * lay.spc) * lay.bps;
+    for (u32 slot = 0; slot + 2u < lay.bps / 32u; ++slot)
+    {
+        u8* const set = root + slot * 32u;
+        if (set[0] != kDirEntryFile || set[32] != kDirEntryStreamExt)
+            continue;
+        StoreLe64(set + 32u + 0x08u, valid);
+        const u16 sum = ExfatComputeSetChecksum(set, static_cast<u32>(set[1]) + 1u);
+        set[2] = static_cast<u8>(sum & 0xFFu);
+        set[3] = static_cast<u8>(sum >> 8);
+        return true;
+    }
+    return false;
+}
+
+// DP-17: bytes past ValidDataLength were never written. They read as zeros
+// and stay zeros through append, grow and shrink; the clusters under them
+// hold whatever the disk had before (here 'S').
+void TestUnwrittenTailReadsAsZeros()
+{
+    constexpr u32 kSize = 2048;
+    for (const u32 valid : {700u, 512u, 0u})
+    {
+        ResetDisks();
+        const ExfatLayout lay = BuildExfatDisk(9, 0, 64);
+        Volume vol{};
+        REQUIRE(ExfatRemount(lay, &vol));
+        const std::string stale(kSize, 'S');
+        REQUIRE(ExfatCreateInRoot(&vol, "VDL.BIN", stale.data(), kSize) == static_cast<i64>(kSize));
+        REQUIRE(RawSetValidDataLength(lay, valid));
+        const std::vector<u8> base = g_disks[lay.handle].bytes;
+        const std::string want = std::string(valid, 'S') + std::string(kSize - valid, '\0');
+        std::string why;
+
+        // Whole file, a read across the boundary, one starting past it.
+        REQUIRE(ExfatRemount(lay, &vol));
+        EXPECT_TRUE(ExfatReadAll(&vol, "VDL.BIN") == want);
+        const DirEntry* e = ExfatFindInRoot(&vol, "VDL.BIN");
+        REQUIRE(e != nullptr);
+        for (const u32 at : {valid > 100u ? valid - 100u : 0u, valid, 1500u, kSize - 1u})
+        {
+            std::string got(300, 'x');
+            const std::size_t n = kSize - at < 300u ? kSize - at : 300u;
+            EXPECT_EQ(ExfatReadAt(&vol, e, at, got.data(), 300), static_cast<i64>(n));
+            EXPECT_TRUE(got.substr(0, n) == want.substr(at, n));
+        }
+
+        // A write that would leave its bytes invisible past the boundary is
+        // refused; one inside it works.
+        EXPECT_EQ(ExfatWriteInPlace(&vol, e, valid, "zz", 2), -1);
+        if (valid != 0)
+            EXPECT_EQ(ExfatWriteInPlace(&vol, e, valid - 2u, "SS", 2), 2);
+
+        const std::string tail(600, 'T');
+        EXPECT_EQ(ExfatAppendInRoot(&vol, "VDL.BIN", tail.data(), tail.size()), 600);
+        REQUIRE(ExfatRemount(lay, &vol));
+        EXPECT_TRUE(ExfatReadAll(&vol, "VDL.BIN") == want + tail);
+        EXPECT_TRUE(ExfatFsck(lay, &why));
+
+        g_disks[lay.handle].bytes = base;
+        REQUIRE(ExfatRemount(lay, &vol));
+        EXPECT_EQ(ExfatTruncateInRoot(&vol, "VDL.BIN", 3000), 3000);
+        REQUIRE(ExfatRemount(lay, &vol));
+        EXPECT_TRUE(ExfatReadAll(&vol, "VDL.BIN") == want + std::string(3000 - kSize, '\0'));
+        EXPECT_TRUE(ExfatFsck(lay, &why));
+
+        g_disks[lay.handle].bytes = base;
+        REQUIRE(ExfatRemount(lay, &vol));
+        EXPECT_EQ(ExfatTruncateInRoot(&vol, "VDL.BIN", 1100), 1100);
+        REQUIRE(ExfatRemount(lay, &vol));
+        EXPECT_TRUE(ExfatReadAll(&vol, "VDL.BIN") == want.substr(0, 1100));
+        EXPECT_TRUE(ExfatFsck(lay, &why));
+        EXPECT_EQ(why, std::string());
+    }
+}
+
 int main()
 {
     TestPureSlotAndChecksumHelpers();
@@ -1671,5 +1752,6 @@ int main()
     TestLandedFailedPublishLeaks(/*mkdir=*/false);
     TestLandedFailedPublishLeaks(/*mkdir=*/true);
     TestNoFlushDeviceProceeds();
+    TestUnwrittenTailReadsAsZeros();
     return ::duetos_host_test::finish_main("exfat_multisector");
 }
