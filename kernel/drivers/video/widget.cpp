@@ -79,6 +79,7 @@
 #include "drivers/video/volume_flyout.h"
 #include "drivers/video/wallpaper.h"
 #include "drivers/video/wallpaper_aurora.h"
+#include "drivers/video/window_refit.h"
 #include "drivers/video/window_tabs.h"
 #include "mm/kheap.h"
 #include "security/guard.h"
@@ -2622,16 +2623,23 @@ void SnapshotRestorableBoundsIfNormal(RegisteredWindow& w)
     }
 }
 
-SnapRect CurrentWorkAreaRect()
+// The work area a `fb_w` x `fb_h` screen has under the current theme and
+// dock. Takes the size so a mode change can ask about the screen it left.
+SnapRect WorkAreaRectFor(u32 fb_w, u32 fb_h)
 {
-    const auto info = FramebufferGet();
     const u32 top_h = ShellTopStripHeight();
     const bool tb_top = (TaskbarGetDock() == TaskbarDock::Top);
     if (top_h > 0u || (IsDuetAeroTheme(ThemeCurrentId()) && tb_top))
     {
-        return ComputeAeroWorkArea(info.width, info.height, top_h, TaskbarHeight(), tb_top);
+        return ComputeAeroWorkArea(fb_w, fb_h, top_h, TaskbarHeight(), tb_top);
     }
-    return ComputeSnapWorkArea(info.width, info.height, TaskbarHeight());
+    return ComputeSnapWorkArea(fb_w, fb_h, TaskbarHeight());
+}
+
+SnapRect CurrentWorkAreaRect()
+{
+    const auto info = FramebufferGet();
+    return WorkAreaRectFor(info.width, info.height);
 }
 
 void WindowSnapToRect(WindowHandle h, const SnapRect& rect)
@@ -6273,6 +6281,80 @@ void DesktopApplyBspTiling()
         g_windows[h].chrome.h = slots[i].rect.h;
         g_windows[h].dirty = true;
     }
+}
+
+void DesktopRelayoutAfterModeChange(u32 old_fb_w, u32 old_fb_h)
+{
+    if (!FramebufferAvailable())
+    {
+        return;
+    }
+    const auto info = FramebufferGet();
+    // Dock first: it only re-anchors when it is painted, and hit-tests
+    // between now and the next compose must already see the new position.
+    // Gadgets and desktop icons derive their place from the framebuffer
+    // and the taskbar on every paint, so they follow without help.
+    TaskbarReanchor();
+    const SnapRect new_wa = WorkAreaRectFor(info.width, info.height);
+    const SnapRect old_wa =
+        (old_fb_w != 0u && old_fb_h != 0u) ? WorkAreaRectFor(old_fb_w, old_fb_h) : SnapRect{0u, 0u, 0u, 0u};
+
+    for (u32 h = 0u; h < kMaxWindows; ++h)
+    {
+        RegisteredWindow& w = g_windows[h];
+        if (!w.alive)
+        {
+            continue;
+        }
+        // Land any tween first: its start and target rects were computed
+        // for the old screen. A minimize tween ends hidden, back on its
+        // pre-minimize rect, which is the rect that needs fitting.
+        for (u32 step = 0u; step < 256u && w.anim_active; ++step)
+        {
+            if (!WindowAnimateStepOne(w))
+            {
+                break;
+            }
+        }
+
+        const WindowPlacement placement =
+            w.maximized ? WindowPlacement::Maximized : (w.snapped ? WindowPlacement::Snapped : WindowPlacement::Normal);
+        const SnapRect cur{w.chrome.x, w.chrome.y, w.chrome.w, w.chrome.h};
+        const SnapRect next = ComputeWindowRefit(placement, cur, old_wa, new_wa, info.width, info.height);
+        if (!SnapRectEquals(cur, next))
+        {
+            w.chrome.x = next.x;
+            w.chrome.y = next.y;
+            w.chrome.w = next.w;
+            w.chrome.h = next.h;
+            w.dirty = true;
+        }
+        // The rect Restore goes back to has to be on the new screen too.
+        if ((w.maximized || w.snapped) && w.saved_w != 0u && w.saved_h != 0u)
+        {
+            const SnapRect saved =
+                ComputeWindowRefit(WindowPlacement::Normal, SnapRect{w.saved_x, w.saved_y, w.saved_w, w.saved_h},
+                                   old_wa, new_wa, info.width, info.height);
+            w.saved_x = saved.x;
+            w.saved_y = saved.y;
+            w.saved_w = saved.w;
+            w.saved_h = saved.h;
+        }
+    }
+    if (g_bsp_mgr.IsAutoBspEnabled())
+    {
+        DesktopApplyBspTiling();
+    }
+
+    // Transient surfaces anchored at coordinates of the old screen.
+    g_snap_popover = {};
+    g_tooltip_widget = kWidgetInvalid;
+    if (MenuIsOpen())
+    {
+        MenuClose();
+    }
+    // A screen that shrank can leave the pointer outside it.
+    CursorMove(0, 0);
 }
 
 void DesktopSetActiveWorkspace(u32 ws)

@@ -11381,3 +11381,7 @@ target_compile_definitions(
         FXM_BOOT_S="${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/boot.S"
 )
 target_link_libraries(test_grub_video_mode PRIVATE Threads::Threads)
+
+# fx-modeset (M6): where windows go when the screen geometry changes
+# (kernel/drivers/video/window_refit.h, DesktopRelayoutAfterModeChange).
+add_host_test(window_refit)

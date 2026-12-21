@@ -1425,6 +1425,25 @@ void DesktopSetWindowPinned(WindowHandle h, bool pinned);
 void DesktopToggleBspTiling();
 void DesktopApplyBspTiling();
 
+/// Lay the desktop out again after the framebuffer geometry changed. Every
+/// path that changes it calls this once, right after the change and before
+/// the next compose (Settings apply / revert / saved-mode restore).
+/// `old_fb_w` x `old_fb_h` is the geometry windows were laid out for; pass
+/// 0 x 0 when it is unknown (snapped windows are then only clamped).
+///   - every window stays reachable: one that no longer lies on screen with
+///     its title bar in the work area is moved (and, when larger than the
+///     work area, shrunk) inside it;
+///   - maximized windows fill the new work area, snapped windows keep their
+///     share of it, and their restore bounds are fitted too
+///     (`ComputeWindowRefit`, window_refit.h);
+///   - the taskbar is re-anchored now; gadgets and desktop icons place
+///     themselves from the framebuffer on every paint;
+///   - an open menu, the snap popover and the tooltip are dismissed, and
+///     the pointer is pulled back on screen.
+/// Running tweens are landed first. Caller holds CompositorLock and is
+/// outside a compose pass. No allocation.
+void DesktopRelayoutAfterModeChange(u32 old_fb_w, u32 old_fb_h);
+
 /// Cross-ABI Titlebar Tab-Stacking helpers under `CompositorLock()`.
 bool DesktopWindowPointInTabAddBox(WindowHandle h, u32 cx, u32 cy);
 bool DesktopWindowTabGroupAttachNext(WindowHandle host);
