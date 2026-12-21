@@ -25,7 +25,9 @@
 #include "web/css.h"
 #include "web/dom.h"
 #include "web/html.h"
+#include "web/js/builtins.h"
 #include "web/js/interp.h"
+#include "web/js/lexer.h"
 #include "web/js/object.h"
 #include "web/js/utf16.h"
 #include "web/js_dom.h"
@@ -722,27 +724,28 @@ void TestFixCycle3()
             if (p3.ctx != nullptr)
             {
                 Check(
-                    p3.Run("var out = [], onceHits = 0;"
-                           "var p1 = document.getElementById('p1'), p2 = document.getElementById('p2');"
-                           "var b = document.getElementById('b');"
-                           "function removedFn() { out.push('rem'); }"
-                           "b.addEventListener('ev', function () {"
-                           "  out.push('a');"
-                           "  b.removeEventListener('ev', removedFn);"
-                           "  b.addEventListener('ev', function () { out.push('late'); });"
-                           "});"
-                           "b.addEventListener('ev', removedFn);"
-                           "b.addEventListener('onceev', function () { onceHits++; b.dispatchEvent('onceev'); }, "
-                           "{once: true});"
-                           "p1.addEventListener('repar', function () { out.push('p1cap'); p2.appendChild(b); }, true);"
-                           "p1.addEventListener('repar', function () { out.push('p1bub'); });"
-                           "p2.addEventListener('repar', function () { out.push('p2bub'); });"
-                           "b.dispatchEvent('ev'); b.dispatchEvent('onceev'); b.dispatchEvent('repar');"
-                           "console.log('edge=' + out.join(',') + ' once=' + onceHits);"
-                           "b.addEventListener('keydown', function (e) { e.preventDefault(); });"
-                           "b.addEventListener('keydown', function () { throw new Error('kboom'); });"),
+                    p3.Run(
+                        "var out = [], onceHits = 0;"
+                        "var p1 = document.getElementById('p1'), p2 = document.getElementById('p2');"
+                        "var b = document.getElementById('b');"
+                        "function removedFn() { out.push('rem'); }"
+                        "b.addEventListener('ev', function () {"
+                        "  out.push('a');"
+                        "  b.removeEventListener('ev', removedFn);"
+                        "  b.addEventListener('ev', function () { out.push('late'); });"
+                        "});"
+                        "b.addEventListener('ev', removedFn);"
+                        "b.addEventListener('onceev', function () { onceHits++; b.dispatchEvent('onceev'); }, "
+                        "{once: true});"
+                        "p1.addEventListener('repar', function () { out.push('p1cap'); p2.appendChild(b); }, true);"
+                        "p1.addEventListener('repar', function () { out.push('p1bub'); });"
+                        "p2.addEventListener('repar', function () { out.push('p2bub'); });"
+                        "b.dispatchEvent('ev'); b.dispatchEvent('onceev'); b.dispatchEvent('repar');"
+                        "console.log('edge=' + out.join(',') + ' once=' + onceHits + ' rep=' + (b.parentNode === p2));"
+                        "b.addEventListener('keydown', function (e) { e.preventDefault(); });"
+                        "b.addEventListener('keydown', function () { throw new Error('kboom'); });"),
                     "fc3: event edge cases script runs");
-                Check(Contains(g_console, "edge=a,p1cap,p1bub once=1\n"),
+                Check(Contains(g_console, "edge=a,p1cap,p1bub once=1 rep=true\n"),
                       "fc3: dynamic remove/add, nested once, and reparented snapshotted path behave per DOM");
                 const bool kPrev = JsDomContextDispatchKey(p3.ctx, ById(p3.doc, "b"), "keydown", "Enter", 13);
                 Check(kPrev, "fc3: keyboard preventDefault survives a later throwing listener");
@@ -941,7 +944,8 @@ void TestFixCycle4()
         const ComputedStyle* ct = mNorm.Get(ById(d, "t"));
         Check(usedNorm > 0 && ce != nullptr && ct != nullptr && ce->color.r == 255 && ce->backgroundColor.g == 255 &&
                   ce->fontWeight == FontWeight::Bold && ce->textAlign == TextAlign::Center && ct->color.r == 255 &&
-                  ct->backgroundColor.g == 255,
+                  ct->backgroundColor.g == 255 && ct->fontWeight == FontWeight::Bold &&
+                  ct->textAlign == TextAlign::Center,
               "fc4: :not(:has(...)) positive control matches with budget");
 
         // Zero budget: EVERY :not(:has(...)) rule must fail closed (never match).
@@ -1054,14 +1058,15 @@ void TestFixCycle4()
                         "o[k1] = 1;"
                         "var g2 = o[k2], g3 = o[k3];"
                         "o[k2] = 2;"
+                        "var g2after = o[k1];"
                         "var ks = Object.keys(o);"
                         "var inOk = (k1 in o) && (k2 in o) && (k3 in o);"
                         "var delOk = delete o[k2];"
                         "var gone = (o[k1] === undefined) && (Object.keys(o).length === 0);"
-                        "console.log('pk=' + eq12 + ',' + eq13 + ',' + g2 + ',' + g3 + ',' + o[k1] + ',' + "
-                        "ks.length + ',' + (ks[0] === k2) + ',' + inOk + ',' + delOk + ',' + gone);"),
+                        "console.log('pk=' + eq12 + ',' + eq13 + ',' + g2 + ',' + g3 + ',' + g2after + ',' + o[k1] + "
+                        "',' + ks.length + ',' + (ks[0] === k2) + ',' + inOk + ',' + delOk + ',' + gone);"),
                   "fc4: bs53 prop-key script runs");
-            Check(Contains(g_console, "pk=true,true,1,1,undefined,1,true,true,true,true\n"),
+            Check(Contains(g_console, "pk=true,true,1,1,2,undefined,1,true,true,true,true\n"),
                   "fc4: joined/template/literal astral surrogate pairs share one property key");
         }
         // Direct C++ object-store test with raw unfused 6-byte WTF-8 vs canonical 4-byte UTF-8.
@@ -1152,6 +1157,263 @@ void TestFixCycle4()
         }
     }
 }
+
+void TestFollowups()
+{
+    // 1. FL-web-dom-css-followups (1): :has(~ span b) must stop immediately after matching inside
+    //    the sibling's subtree without executing an extra NextElementSibling step onto a later sibling.
+    {
+        Arena aA(g_dom, sizeof(g_dom));
+        Arena aB(g_dom2, sizeof(g_dom2));
+        const char* hA = "<div id=t></div><span><b></b></span>";
+        const char* hB = "<div id=t></div><span><b></b></span><p></p>";
+        Node* dA = ParseHtml(hA, Len(hA), aA);
+        Node* dB = ParseHtml(hB, Len(hB), aB);
+        StyleSheet ssA, ssB;
+        const char* css = "div:has(~ span b){color:#123456}";
+        ParseStyleSheet(ssA, css, Len(css), false, aA);
+        ParseStyleSheet(ssB, css, Len(css), false, aB);
+
+        u32 stepsA = 0;
+        StyleMap mA = ComputeStylesBudgeted(dA, ssA, aA, 1000, &stepsA);
+        const ComputedStyle* cA = mA.Get(ById(dA, "t"));
+        Check(stepsA > 0 && cA != nullptr && cA->color.r == 0x12 && cA->color.g == 0x34 && cA->color.b == 0x56,
+              "fu1: :has(~ span b) matches baseline DOM without trailing sibling");
+
+        // Supply the exact budget consumed by DOM A to DOM B (which adds a trailing <p></p> sibling).
+        // Without `if (anyHasMatched) break;`, the post-match NextElementSibling hop onto <p> exhausts
+        // the budget and makes #t fail to match.
+        u32 stepsB = 0;
+        StyleMap mB = ComputeStylesBudgeted(dB, ssB, aB, stepsA, &stepsB);
+        const ComputedStyle* cB = mB.Get(ById(dB, "t"));
+        Check(stepsB == stepsA && cB != nullptr && cB->color.r == 0x12 && cB->color.g == 0x34 && cB->color.b == 0x56,
+              "fu1: :has(~ span b) does not consume an extra NextElementSibling step after matching");
+    }
+
+    // 2. FL-web-dom-css-followups (2): UTF-16 code-unit substring search/match/split/replace on fused
+    //    4-byte astral sequences finds lone surrogate halves at their exact UTF-16 code-unit indices.
+    {
+        Page p("<div></div>");
+        Check(p.ctx != nullptr, "fu2a: utf16 search context");
+        if (p.ctx != nullptr)
+        {
+            Check(p.Run("var s=['\\uD800','\\uDC00'].join(''),t='x'+s+'y'+s;"
+                        "var a=s.indexOf('\\uD800')===0&&s.indexOf('\\uDC00')===1&&"
+                        "s.indexOf('\\uD800',1)===-1&&s.indexOf('\\uDC00',1)===1;"
+                        "var b=t.lastIndexOf('\\uDC00')===5&&t.lastIndexOf('\\uDC00',3)===2&&"
+                        "t.lastIndexOf('\\uD800',1)===1&&t.lastIndexOf('\\uDC00',NaN)===5&&"
+                        "'aba'.lastIndexOf('a',NaN)===2;"
+                        "var c=s.includes('\\uD800')&&s.includes('\\uDC00')&&"
+                        "s.startsWith('\\uD800')&&s.startsWith('\\uDC00',1)&&!s.startsWith('\\uDC00')&&"
+                        "s.endsWith('\\uDC00')&&s.endsWith('\\uD800',1)&&!s.endsWith('\\uD800');"
+                        "console.log('u16a='+a+','+b+','+c);"),
+                  "fu2a: utf16 indexOf/lastIndexOf/includes/startsWith/endsWith script runs");
+            Check(Contains(g_console, "u16a=true,true,true\n"),
+                  "fu2a: indexOf/lastIndexOf/includes/startsWith/endsWith handle lone surrogates in astral sequences");
+        }
+    }
+    {
+        Page p("<div></div>");
+        Check(p.ctx != nullptr, "fu2b: utf16 split/replace context");
+        if (p.ctx != nullptr)
+        {
+            Check(p.Run("var s=['\\uD800','\\uDC00'].join('');"
+                        "var p1=('a'+s+'b').split('\\uD800'),p2=('a'+s+'b').split('\\uDC00');"
+                        "var a=p1.length===2&&p1[0]==='a'&&p1[1].length===2&&p1[1].charCodeAt(0)===0xDC00&&"
+                        "p2.length===2&&p2[0].length===2&&p2[0].charCodeAt(1)===0xD800&&p2[1]==='b';"
+                        "var r1=s.replace('\\uD800','X'),r2=(s+s).replaceAll('\\uDC00','Y');"
+                        "var r3=s.replace('\\uDC00',function(m,o){return '['+m.charCodeAt(0)+'@'+o+']';});"
+                        "var r4=s.replaceAll('','-');"
+                        "var b=r1.charCodeAt(0)===88&&r1.charCodeAt(1)===0xDC00&&"
+                        "r2.length===4&&r2.charCodeAt(1)===89&&r2.charCodeAt(3)===89&&"
+                        "r3.charCodeAt(0)===0xD800&&r3.slice(1)==='[56320@1]'&&"
+                        "('X\\uDC00').replace('X','\\uD800')==='\\u{10000}'&&"
+                        "r4.length===5&&r4.charCodeAt(1)===0xD800&&r4.charCodeAt(3)===0xDC00;"
+                        "console.log('u16b='+a+','+b);"),
+                  "fu2b: utf16 split/replace/replaceAll script runs");
+            Check(Contains(g_console, "u16b=true,true\n"),
+                  "fu2b: split/replace/replaceAll handle lone surrogates in astral sequences");
+        }
+    }
+    // 2c. B2: Non-ASCII split / replace / replaceAll stream O(N) without from-0 re-scans
+    //     and honor I.stepBudget metering (clean ErrorCode::Timeout on tight budget).
+    {
+        auto runBudgeted = [](const char* src, u64 budget, core::ErrorCode& outErr, i64& outInt, u64& outTicksUsed)
+        {
+            alignas(16) static u8 jsMem[512 * 1024];
+            js::Arena ja(jsMem, sizeof(jsMem));
+            char cb[64] = {};
+            js::ConsoleBuf con{cb, sizeof(cb), 0};
+            js::Interp I(ja, con);
+            I.global = js::EnvNew(ja, nullptr);
+            I.stepBudget = budget;
+            I.maxDepth = 64;
+            I.depth = 0;
+            I.flow = js::Flow::Normal;
+            I.returnValue = js::JsValue::Undefined();
+            I.hasPendingThrow = false;
+            I.pendingThrow = js::JsValue::Undefined();
+            outErr = core::ErrorCode::OutOfMemory;
+            outInt = -1;
+            outTicksUsed = 0;
+            if (!I.global || !js::InstallBuiltins(I))
+                return false;
+            js::TokenStream lx = js::Lex(src, Len(src), ja);
+            if (!lx.ok)
+                return false;
+            js::ParseResult pr = js::Parse(lx, ja);
+            if (!pr.ok || !pr.program)
+                return false;
+            auto r = js::EvalStmt(I, pr.program, I.global);
+            outTicksUsed = budget - I.stepBudget;
+            if (!r)
+            {
+                outErr = r.error();
+                return false;
+            }
+            outErr = core::ErrorCode::Ok;
+            if (r.value().type == js::JsType::Number && r.value().as.num.isInt)
+                outInt = r.value().as.num.ival;
+            return true;
+        };
+
+        core::ErrorCode err = core::ErrorCode::Ok;
+        i64 iv = -1;
+        u64 used = 0;
+        // Tight budgets MUST hit Timeout on non-ASCII split, replace tail copy, and replaceAll.
+        Check(!runBudgeted("var s='\\u00e9'.repeat(4000); s.split('\\u00e9').length;", 60, err, iv, used) &&
+                  err == core::ErrorCode::Timeout,
+              "fu2c: non-ASCII split honors stepBudget timeout");
+        Check(!runBudgeted("var s='a'+'\\u00e9'.repeat(6000); s.replace('a','b').length;", 60, err, iv, used) &&
+                  err == core::ErrorCode::Timeout,
+              "fu2c: non-ASCII replace tail copy honors stepBudget timeout");
+        Check(!runBudgeted("var s='\\u00e9'.repeat(2000); s.replaceAll('\\u00e9','x').length;", 500, err, iv, used) &&
+                  err == core::ErrorCode::Timeout,
+              "fu2c: non-ASCII replaceAll honors stepBudget timeout");
+        Check(!runBudgeted("var s='\\u00e9'.repeat(2000); s.replaceAll('','-').length;", 500, err, iv, used) &&
+                  err == core::ErrorCode::Timeout,
+              "fu2c: non-ASCII empty-pattern replaceAll honors stepBudget timeout");
+
+        // Generous budgets succeed in O(N) with bounded tick counts.
+        Check(runBudgeted("var s='\\u00e9'.repeat(1500); s.split('\\u00e9').length;", 500000, err, iv, used) &&
+                  iv == 1501 && used >= 50 && used < 20000,
+              "fu2c: non-ASCII split(1500) succeeds in O(N) metered ticks");
+        Check(runBudgeted("var s='\\u00e9'.repeat(1500); s.replaceAll('\\u00e9','x').length;", 500000, err, iv, used) &&
+                  iv == 1500 && used >= 1500 && used < 20000,
+              "fu2c: non-ASCII replaceAll(1500) succeeds in O(N) metered ticks");
+        Check(runBudgeted("var s='\\u00e9'.repeat(1500); s.replaceAll('','-').length;", 500000, err, iv, used) &&
+                  iv == 3001 && used >= 1500 && used < 20000,
+              "fu2c: non-ASCII empty-pattern replaceAll(1500) succeeds in O(N) metered ticks");
+    }
+
+    // 3. FL-web-dom-css-followups (3): repeated deep (>64) event dispatches reuse DomCtx::ancScratch
+    //    without exhausting the 256 KiB tab JS arena, and nested re-entrant deep dispatches do not
+    //    clobber the outer ancestor snapshot.
+    {
+        static char deepHtml[16384];
+        char* w = deepHtml;
+        const int depth = 220;
+        for (int i = 0; i < depth; ++i)
+            w += std::snprintf(w, 16, "<div id=d%d>", i);
+        w += std::snprintf(w, 32, "<span id=leaf>ok</span>");
+        for (int i = 0; i < depth; ++i)
+            w += std::snprintf(w, 8, "</div>");
+
+        Page p(deepHtml);
+        Check(p.ctx != nullptr, "fu3a: deep event scratch context");
+        if (p.ctx != nullptr)
+        {
+            // 110 dispatches at depth ~223: allocating a fresh Node*[223] (~1784 B) per dispatch
+            // would consume ~200 KiB of ancestor arrays alone and OOM the 256 KiB tab JS arena;
+            // reusing DomCtx::ancScratch keeps the entire run comfortably inside the tab arena.
+            Check(p.Run("var h=0,el=document.getElementById('leaf');"
+                        "document.addEventListener('ping',function(){h++;},true);"
+                        "for(var i=0;i<110;i++)el.dispatchEvent('ping');"
+                        "console.log('deep='+h);"),
+                  "fu3a: 110 deep dispatches reuse ancScratch without OOM");
+            Check(Contains(g_console, "deep=110\n"), "fu3a: all 110 deep dispatches reach document listener");
+        }
+    }
+    {
+        static char nestedHtml[16384];
+        char* w = nestedHtml;
+        const int depth = 80;
+        for (int i = 0; i < depth; ++i)
+            w += std::snprintf(w, 16, "<div id=d%d>", i);
+        w += std::snprintf(w, 32, "<span id=l1>ok</span>");
+        for (int i = 0; i < depth; ++i)
+            w += std::snprintf(w, 8, "</div>");
+        for (int i = 0; i < depth; ++i)
+            w += std::snprintf(w, 16, "<div id=b%d>", i);
+        w += std::snprintf(w, 32, "<span id=l2>in</span>");
+        for (int i = 0; i < depth; ++i)
+            w += std::snprintf(w, 8, "</div>");
+
+        Page p(nestedHtml);
+        Check(p.ctx != nullptr, "fu3b: nested deep event context");
+        if (p.ctx != nullptr)
+        {
+            Check(p.Run("var tr=[],l1=document.getElementById('l1'),l2=document.getElementById('l2');"
+                        "var d0=document.getElementById('d0'),b0=document.getElementById('b0');"
+                        "d0.addEventListener('o',function(){tr.push('d0c');l2.dispatchEvent('i');},true);"
+                        "l1.addEventListener('o',function(){tr.push('l1');});"
+                        "d0.addEventListener('o',function(){tr.push('d0b');});"
+                        "b0.addEventListener('i',function(){tr.push('b0c');},true);"
+                        "l2.addEventListener('i',function(){tr.push('l2');});"
+                        "b0.addEventListener('i',function(){tr.push('b0b');});"
+                        "l1.dispatchEvent('o');"
+                        "console.log('nest='+tr.join(','));"),
+                  "fu3b: nested re-entrant deep dispatch runs");
+            Check(Contains(g_console, "nest=d0c,b0c,l2,b0b,l1,d0b\n"),
+                  "fu3b: nested re-entrant deep dispatch preserves outer ancestor snapshot");
+        }
+    }
+
+    // 4. NIT #2 / defensive WTF-8 concat: a malformed trailing high surrogate whose 3rd byte is
+    //    NOT a continuation byte (0x80..0xBF) must not fuse with a leading low surrogate.
+    {
+        const char bad[6] = {'\xED', '\xA0', 'A', '\xED', '\xB0', '\x80'};
+        char out[8] = {};
+        const u32 n = js::CanonicalizeWtf8Copy(bad, 6, out);
+        Check(n == 6 && out[2] == 'A', "fu3: CanonicalizeWtf8Copy does not fuse malformed 3rd byte");
+
+        static u8 concatBuf[65536];
+        js::Arena ja(concatBuf, sizeof(concatBuf));
+        char cb[32] = {};
+        js::ConsoleBuf con{cb, sizeof(cb), 0};
+        js::Interp I(ja, con);
+        I.global = js::EnvNew(ja, nullptr);
+        I.stepBudget = 10000;
+        I.maxDepth = 16;
+        I.depth = 0;
+        I.flow = js::Flow::Normal;
+        I.returnValue = js::JsValue::Undefined();
+        I.hasPendingThrow = false;
+        I.pendingThrow = js::JsValue::Undefined();
+        js::JsString sa{bad, 3, 0, 0};
+        js::JsString sb{bad + 3, 3, 0, 0};
+        Check(I.global != nullptr && js::EnvDefine(I.global, ja, "a", 1, js::JsValue::Str(&sa)) &&
+                  js::EnvDefine(I.global, ja, "b", 1, js::JsValue::Str(&sb)),
+              "fu3: ConcatStrings env setup");
+        js::AstNode lhs{};
+        lhs.kind = js::Ast::Ident;
+        lhs.str = "a";
+        lhs.strLen = 1;
+        js::AstNode rhs{};
+        rhs.kind = js::Ast::Ident;
+        rhs.str = "b";
+        rhs.strLen = 1;
+        js::AstNode add{};
+        add.kind = js::Ast::Binary;
+        add.op = js::Op::Add;
+        add.a = &lhs;
+        add.b = &rhs;
+        auto res = js::EvalExpr(I, &add, I.global);
+        Check(res.has_value() && res.value().type == js::JsType::String && res.value().as.str != nullptr &&
+                  res.value().as.str->len == 6 && res.value().as.str->data[2] == 'A',
+              "fu3: ConcatStrings does not fuse malformed non-continuation 3rd byte");
+    }
+}
 } // namespace
 
 int main()
@@ -1168,6 +1430,7 @@ int main()
     TestFixCycle2();
     TestFixCycle3();
     TestFixCycle4();
+    TestFollowups();
     if (g_failures != 0)
     {
         std::fprintf(stderr, "web_lg_dom_css: %d failure(s)\n", g_failures);

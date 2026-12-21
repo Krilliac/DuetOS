@@ -39,7 +39,7 @@ JsString* MakeString(Arena& a, const char* s, u32 n)
     JsString* js = a.New<JsString>();
     if (!js)
         return nullptr;
-    char* buf = static_cast<char*>(a.Alloc(n + 1, 1));
+    char* buf = static_cast<char*>(a.Alloc(static_cast<u64>(n) + 1u, 1));
     if (!buf)
         return nullptr;
     const u32 outLen = CanonicalizeWtf8Copy(s, n, buf);

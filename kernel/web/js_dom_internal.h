@@ -100,6 +100,16 @@ struct DomCtx
     // loop walks listener slots by index, so compaction waits until it is 0.
     u32 dispatchDepth = 0;
 
+    // Reusable ancestor-path scratch for deep (>64) event dispatches, owned
+    // by the tab's JS arena and pinned so inner loop/call scopes never rewind
+    // it. `ancScratchUsed` tracks the active prefix so sequential deep
+    // dispatches reuse the same slice with zero per-dispatch arena growth and
+    // nested re-entrant deep dispatches cannot clobber an outer dispatch's
+    // snapshot.
+    Node** ancScratch = nullptr;
+    u32 ancScratchCap = 0;
+    u32 ancScratchUsed = 0;
+
     // Timers (setTimeout / setInterval). Callbacks are JS closures living in
     // this context's JS arena, so they persist exactly like listeners. The
     // browser's event loop pumps them through JsDomContextRunTimers with its

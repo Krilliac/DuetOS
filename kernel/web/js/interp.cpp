@@ -349,11 +349,17 @@ JsValue EndCallScope(Interp& I, u64 mark, u64 saved, JsValue ret)
 }
 
 // DP-13: loop-iteration scopes. A loop frame owns at most one open scope at a
-// time (its body for the current iteration), kept in the frame's scoped /
-// scopeMark / scopeSaved fields. BeginIterScope runs after the iteration's
-// bindings are made and immediately before the body is pushed; EndIterScope
-// is the first thing the body-done phase does. A pending Return keeps the
-// scope (I.returnValue may point into it).
+// time (kept in the frame's scoped / scopeMark / scopeSaved fields). While and
+// non-per-iteration For loops open BeginIterScope immediately before pushing
+// the body; classic `for (let ...)` and `for-in`/`for-of` lexical loops open
+// it before cloning/allocating the per-iteration `iterEnv` so non-escaping
+// iterations rewind `iterEnv` as well. EndIterScope runs first in the
+// body-done phase (and on false `cond` for per-iteration `for (let ...)`). A
+// pending Return or throw keeps the scope (I.returnValue / pendingThrow may
+// point into it). Note that reassigning an enclosing pointer-bearing `var` or
+// a pointer-bearing `for (let ...)` header binding triggers NoteMutation on
+// the outer/carry slot, retaining that iteration's allocation so the value
+// survives the loop.
 void BeginIterScope(Interp& I, EvalFrame& f)
 {
     f.scopeMark = I.arena.Mark();
@@ -382,6 +388,7 @@ Result<Env*> BindCallEnv(Interp& I, JsFunction* fn, u32 argc, GetArg getArg, con
     Env* callEnv = EnvNew(I.arena, fn->closure);
     if (!callEnv)
         return Err{ErrorCode::OutOfMemory};
+    callEnv->isVarScope = true;
     const AstNode* fnode = fn->node;
     for (u32 i = 0; i < fnode->kidCount; ++i)
     {
@@ -499,16 +506,119 @@ JsFunction* MakeClosure(Interp& I, const AstNode* n, Env* env)
     return fn;
 }
 
+Env* VarScopeOf(Env* e)
+{
+    for (Env* s = e; s; s = s->parent)
+        if (s->isVarScope || !s->parent)
+            return s;
+    return e;
+}
+
 bool BlockNeedsScope(const AstNode* n)
 {
     for (u32 i = 0; i < n->kidCount; ++i)
     {
         const AstNode* s = n->kids[i];
-        if (s && (s->kind == Ast::VarDecl || (s->kind == Ast::Function && s->str) ||
-                  (s->kind == Ast::Class && s->boolVal) || (s->kind == Ast::Block && s->boolVal)))
+        if (!s)
+            continue;
+        if (s->kind == Ast::VarDecl && s->declKind != 0)
+            return true;
+        if ((s->kind == Ast::Function && s->str) || (s->kind == Ast::Class && s->boolVal))
+            return true;
+        if (s->kind == Ast::Block && s->boolVal && BlockNeedsScope(s))
             return true;
     }
     return false;
+}
+
+bool ForInitHasLexical(const AstNode* n)
+{
+    if (!n)
+        return false;
+    if (n->kind == Ast::VarDecl)
+        return n->declKind == 1 || n->declKind == 2;
+    if (n->kind == Ast::Block && n->boolVal)
+    {
+        for (u32 i = 0; i < n->kidCount; ++i)
+            if (ForInitHasLexical(n->kids[i]))
+                return true;
+    }
+    return false;
+}
+
+bool ForInitNeedsPerIterEnv(const AstNode* n)
+{
+    if (!n)
+        return false;
+    // ECMA-262 14.7.4.2: classic `for` creates per-iteration bindings for `let`
+    // (`declKind == 1`), not `const` (`declKind == 2`, which uses a single
+    // lexical loop env via ForInitHasLexical) or compiler-internal `%` temps.
+    if (n->kind == Ast::VarDecl)
+        return n->declKind == 1 && n->str && n->strLen > 0 && n->str[0] != '%';
+    if (n->kind == Ast::Block && n->boolVal)
+    {
+        for (u32 i = 0; i < n->kidCount; ++i)
+            if (ForInitNeedsPerIterEnv(n->kids[i]))
+                return true;
+    }
+    return false;
+}
+
+Result<void> HoistVars(Interp& I, const AstNode* n, Env* varEnv, u32 depth = 0)
+{
+    if (!n)
+        return {};
+    if (NativeStackLow() || depth > 512u)
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Overflow};
+    }
+    switch (n->kind)
+    {
+    case Ast::Function:
+    case Ast::Arrow:
+    case Ast::Class:
+        // Do not cross function / arrow / class scope boundaries.
+        return {};
+    case Ast::VarDecl:
+        if (n->declKind == 0 && n->str && !EnvHasOwn(varEnv, n->str, n->strLen))
+        {
+            if (!EnvDefine(varEnv, I.arena, n->str, n->strLen, JsValue::Undefined()))
+                return Err{ErrorCode::OutOfMemory};
+        }
+        return {};
+    case Ast::Program:
+    case Ast::Block:
+        for (u32 i = 0; i < n->kidCount; ++i)
+            JS_TRY(HoistVars(I, n->kids[i], varEnv, depth + 1));
+        return {};
+    case Ast::If:
+        JS_TRY(HoistVars(I, n->b, varEnv, depth + 1));
+        JS_TRY(HoistVars(I, n->c, varEnv, depth + 1));
+        return {};
+    case Ast::While:
+        return HoistVars(I, n->b, varEnv, depth + 1);
+    case Ast::For:
+        if (n->a && (n->a->kind == Ast::VarDecl || n->a->kind == Ast::Block))
+            JS_TRY(HoistVars(I, n->a, varEnv, depth + 1));
+        return HoistVars(I, n->d, varEnv, depth + 1);
+    case Ast::ForIn:
+    case Ast::ForOf:
+        if (n->declKind == 0 && n->str && !EnvHasOwn(varEnv, n->str, n->strLen))
+        {
+            if (!EnvDefine(varEnv, I.arena, n->str, n->strLen, JsValue::Undefined()))
+                return Err{ErrorCode::OutOfMemory};
+        }
+        return HoistVars(I, n->d, varEnv, depth + 1);
+    case Ast::Labeled:
+        return HoistVars(I, n->a, varEnv, depth + 1);
+    case Ast::Try:
+        JS_TRY(HoistVars(I, n->a, varEnv, depth + 1));
+        JS_TRY(HoistVars(I, n->b, varEnv, depth + 1));
+        return HoistVars(I, n->c, varEnv, depth + 1);
+    default:
+        return {};
+    }
 }
 
 // Build the strings array of a tagged template: cooked chunks with a
@@ -533,20 +643,23 @@ Result<JsValue> MakeTemplateObject(Interp& I, const AstNode* n)
 
 Result<JsValue> ConcatStrings(Interp& I, const JsString* sa, const JsString* sb)
 {
-    // WTF-8 concatenation: a trailing lone high surrogate (ED A0..AF xx)
-    // followed by a leading lone low surrogate (ED B0..BF xx) fuses into
+    // WTF-8 concatenation: a trailing lone high surrogate (ED A0..AF 80..BF)
+    // followed by a leading lone low surrogate (ED B0..BF 80..BF) fuses into
     // the 4-byte UTF-8 form of the astral code point.
     if (sa->len >= 3 && sb->len >= 3 && static_cast<u8>(sa->data[sa->len - 3]) == 0xEDu &&
-        (static_cast<u8>(sa->data[sa->len - 2]) & 0xF0u) == 0xA0u && static_cast<u8>(sb->data[0]) == 0xEDu &&
-        (static_cast<u8>(sb->data[1]) & 0xF0u) == 0xB0u)
+        (static_cast<u8>(sa->data[sa->len - 2]) & 0xF0u) == 0xA0u &&
+        (static_cast<u8>(sa->data[sa->len - 1]) & 0xC0u) == 0x80u && static_cast<u8>(sb->data[0]) == 0xEDu &&
+        (static_cast<u8>(sb->data[1]) & 0xF0u) == 0xB0u && (static_cast<u8>(sb->data[2]) & 0xC0u) == 0x80u)
     {
         const u32 hi = 0xD000u | ((static_cast<u32>(static_cast<u8>(sa->data[sa->len - 2])) & 0x3Fu) << 6) |
                        (static_cast<u32>(static_cast<u8>(sa->data[sa->len - 1])) & 0x3Fu);
         const u32 lo = 0xD000u | ((static_cast<u32>(static_cast<u8>(sb->data[1])) & 0x3Fu) << 6) |
                        (static_cast<u32>(static_cast<u8>(sb->data[2])) & 0x3Fu);
         const u32 cp = 0x10000u + ((hi - 0xD800u) << 10) + (lo - 0xDC00u);
-        const u32 ln2 = sa->len - 3 + 4 + sb->len - 3;
-        char* b2 = static_cast<char*>(I.arena.Alloc(ln2 + 1, 1));
+        const u64 ln2 = static_cast<u64>(sa->len - 3u) + 4u + static_cast<u64>(sb->len - 3u);
+        if (ln2 > 0xFFFFFFFFULL - 1u)
+            return Err{ErrorCode::OutOfMemory};
+        char* b2 = static_cast<char*>(I.arena.Alloc(ln2 + 1u, 1));
         JsString* js2 = I.arena.New<JsString>();
         if (!b2 || !js2)
             return Err{ErrorCode::OutOfMemory};
@@ -564,8 +677,11 @@ Result<JsValue> ConcatStrings(Interp& I, const JsString* sa, const JsString* sb)
         js2->len = o;
         return JsValue::Str(js2);
     }
-    const u32 ln = sa->len + sb->len;
-    char* buf = static_cast<char*>(I.arena.Alloc(ln + 1, 1));
+    const u64 ln64 = static_cast<u64>(sa->len) + static_cast<u64>(sb->len);
+    if (ln64 > 0xFFFFFFFFULL - 1u)
+        return Err{ErrorCode::OutOfMemory};
+    const u32 ln = static_cast<u32>(ln64);
+    char* buf = static_cast<char*>(I.arena.Alloc(ln64 + 1u, 1));
     if (!buf)
         return Err{ErrorCode::OutOfMemory};
     for (u32 i = 0; i < sa->len; ++i)
@@ -972,7 +1088,8 @@ Result<JsValue> InvokeNativeFromArgStack(Interp& I, JsFunction* fn, const JsValu
     return CallNative(I, fn->nativeId, recv, localArgs, n);
 }
 
-// Prepare an Env for a Block/Program, hoisting named function declarations.
+// Prepare an Env for a Block/Program, hoisting named function declarations
+// and (at function/program var-scope roots) function-scoped `var` bindings.
 Result<Env*> SetupBlockEnv(Interp& I, const AstNode* n, Env* parent, bool newScope)
 {
     Env* env = parent;
@@ -997,6 +1114,8 @@ Result<Env*> SetupBlockEnv(Interp& I, const AstNode* n, Env* parent, bool newSco
                 return Err{ErrorCode::OutOfMemory};
         }
     }
+    if (!newScope && env && env->isVarScope)
+        JS_TRY(HoistVars(I, n, env));
     return env;
 }
 
@@ -1313,6 +1432,13 @@ Result<void> PushBlock(Interp& I, const AstNode* n, Env* parent, bool newScope, 
     return {};
 }
 
+Result<void> PushFunctionBody(Interp& I, const AstNode* body, Env* callEnv, bool& immediate, JsValue& immVal)
+{
+    if (body && body->kind == Ast::Block && !body->boolVal)
+        return PushBlock(I, body, callEnv, false, immediate, immVal);
+    return PushStmt(I, body, callEnv, immediate, immVal);
+}
+
 Result<void> PushStmt(Interp& I, const AstNode* n, Env* env, bool& immediate, JsValue& immVal)
 {
     immediate = false;
@@ -1331,8 +1457,12 @@ Result<void> PushStmt(Interp& I, const AstNode* n, Env* env, bool& immediate, Js
     {
         if (!n->a)
         {
-            if (!EnvDefine(env, I.arena, n->str, n->strLen, JsValue::Undefined()))
-                return Err{ErrorCode::OutOfMemory};
+            Env* target = (n->declKind == 0) ? VarScopeOf(env) : env;
+            if (n->declKind != 0 || !EnvHasOwn(target, n->str, n->strLen))
+            {
+                if (!EnvDefine(target, I.arena, n->str, n->strLen, JsValue::Undefined()))
+                    return Err{ErrorCode::OutOfMemory};
+            }
             immediate = true;
             immVal = JsValue::Undefined();
             return {};
@@ -1388,13 +1518,30 @@ Result<void> PushStmt(Interp& I, const AstNode* n, Env* env, bool& immediate, Js
     }
     case Ast::For:
     {
-        Env* loopEnv = EnvNew(I.arena, env);
-        if (!loopEnv)
-            return Err{ErrorCode::OutOfMemory};
+        const bool hasLex = ForInitHasLexical(n->a);
+        const bool perIter = hasLex && ForInitNeedsPerIterEnv(n->a);
+        Env* frameEnv = env;
+        Env* initEnv = nullptr;
+        if (perIter)
+        {
+            initEnv = EnvNew(I.arena, env);
+            if (!initEnv)
+                return Err{ErrorCode::OutOfMemory};
+        }
+        else if (hasLex)
+        {
+            frameEnv = EnvNew(I.arena, env);
+            if (!frameEnv)
+                return Err{ErrorCode::OutOfMemory};
+        }
         JS_TRY_ASSIGN(EvalFrame * f, AllocFrame(I));
         f->kind = FrameKind::For;
         f->node = n;
-        f->env = loopEnv;
+        f->env = frameEnv;
+        f->env2 = initEnv;
+        f->env3 = nullptr;
+        f->flag = perIter;
+        f->extra = 0;
         f->phase = 0;
         return {};
     }
@@ -1459,7 +1606,10 @@ Result<void> PushFieldInit(Interp& I, JsFunction* ctor, JsObject* inst)
     if (!ctor || !inst || !ClassHasInstanceFields(ctor->cls))
         return {};
     Env* fe = EnvNew(I.arena, ctor->closure);
-    if (!fe || !EnvDefine(fe, I.arena, "this", 4, JsValue::Obj(inst)))
+    if (!fe)
+        return Err{ErrorCode::OutOfMemory};
+    fe->isVarScope = true;
+    if (!EnvDefine(fe, I.arena, "this", 4, JsValue::Obj(inst)))
         return Err{ErrorCode::OutOfMemory};
     JS_TRY_ASSIGN(EvalFrame * f, AllocFrame(I));
     f->kind = FrameKind::FieldInit;
@@ -2604,7 +2754,24 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 f.savedFlow = I.flow;
                 I.flow = Flow::Normal;
                 f.phase = 1;
-                pushChildStmt(fnode->a, callEnv);
+                {
+                    bool imm = false;
+                    JsValue iv{};
+                    Result<void> pr = PushFunctionBody(I, fnode->a, callEnv, imm, iv);
+                    if (!pr)
+                    {
+                        failWith(pr.error());
+                    }
+                    else if (imm)
+                    {
+                        hasResult = true;
+                        result = iv;
+                    }
+                    else
+                    {
+                        hasResult = false;
+                    }
+                }
                 // A base class runs its instance field initializers before the
                 // constructor body (pushed on top so they execute first).
                 if (!hasErr && isConstruct && fn->fnKind == kFnClassBase && ClassHasInstanceFields(fn->cls))
@@ -2666,10 +2833,25 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             else
             {
-                if (!EnvDefine(env, I.arena, n->str, n->strLen, result))
+                if (n->declKind == 0)
+                {
+                    // Resolve through lexical scopes first so `catch (e) { var e = ...; }`
+                    // updates the catch parameter per Annex B.3.5 while normal hoisted `var`
+                    // bindings resolve in `VarScopeOf(env)` (preserving DP-13 NoteMutation).
+                    if (!EnvAssign(env, I.arena, n->str, n->strLen, result) &&
+                        !EnvDefine(VarScopeOf(env), I.arena, n->str, n->strLen, result))
+                        failWith(ErrorCode::OutOfMemory);
+                    else
+                        completeWith(JsValue::Undefined());
+                }
+                else if (!EnvDefine(env, I.arena, n->str, n->strLen, result))
+                {
                     failWith(ErrorCode::OutOfMemory);
+                }
                 else
+                {
                     completeWith(JsValue::Undefined());
+                }
             }
             break;
 
@@ -2785,7 +2967,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 if (n->a)
                 {
                     f.phase = 1;
-                    pushChildStmt(n->a, env);
+                    pushChildStmt(n->a, f.flag ? f.env2 : env);
                 }
                 else
                 {
@@ -2799,43 +2981,94 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     completeWith(JsValue::Undefined());
                 else
                 {
+                    if (f.flag)
+                    {
+                        // Snapshot the initialized `let`/`const` bindings into a
+                        // loop-lifetime carry Env so `initEnv` stays untouched
+                        // (closures created inside `init` keep initial values) and
+                        // each iteration gets its own lexical Env.
+                        Env* carry = EnvCloneOwn(I.arena, f.env2, env);
+                        if (!carry)
+                        {
+                            failWith(ErrorCode::OutOfMemory);
+                            break;
+                        }
+                        f.env3 = carry;
+                        f.env2 = nullptr;
+                        f.extra = 0;
+                    }
                     f.phase = 2;
                     hasResult = false;
                 }
             }
-            else if (f.phase == 2) // cond start
+            else if (f.phase == 2) // iteration start (cond, or per-iter env + update)
             {
                 if (!I.Tick())
                 {
                     failWith(ErrorCode::Timeout);
                     break;
                 }
+                Env* iterEnv = env;
+                if (f.flag)
+                {
+                    // Open the per-iteration arena scope BEFORE allocating the
+                    // iteration's fresh lexical Env so iterations that do not
+                    // escape a closure or pointer binding rewind cleanly.
+                    BeginIterScope(I, f);
+                    iterEnv = EnvCloneOwn(I.arena, f.env3, env);
+                    if (!iterEnv)
+                    {
+                        failWith(ErrorCode::OutOfMemory);
+                        break;
+                    }
+                    f.env2 = iterEnv;
+                    if (f.extra == 1 && n->b)
+                    {
+                        f.extra = 0;
+                        f.phase = 5;
+                        pushChildExpr(n->b, iterEnv);
+                        break;
+                    }
+                    f.extra = 0;
+                }
                 if (n->c)
                 {
                     f.phase = 3;
-                    pushChildExpr(n->c, env);
+                    pushChildExpr(n->c, iterEnv);
                 }
                 else
                 {
                     f.phase = 4;
-                    BeginIterScope(I, f);
-                    pushChildStmt(n->d, env);
+                    if (!f.scoped)
+                        BeginIterScope(I, f);
+                    pushChildStmt(n->d, iterEnv);
                 }
             }
             else if (f.phase == 3) // cond done
             {
                 if (!ToBoolean(result))
+                {
+                    if (f.scoped)
+                        EndIterScope(I, f);
+                    if (f.flag)
+                        f.env2 = nullptr;
                     completeWith(JsValue::Undefined());
+                }
                 else
                 {
                     f.phase = 4;
-                    BeginIterScope(I, f);
-                    pushChildStmt(n->d, env);
+                    if (!f.scoped)
+                        BeginIterScope(I, f);
+                    pushChildStmt(n->d, f.flag ? f.env2 : env);
                 }
             }
             else if (f.phase == 4) // body done
             {
+                if (f.flag && f.env2 && f.env3)
+                    EnvCopyValues(I.arena, f.env3, f.env2);
                 EndIterScope(I, f);
+                if (f.flag)
+                    f.env2 = nullptr;
                 if (I.flow == Flow::Break)
                 {
                     if (JumpTargets(I, n, true))
@@ -2856,7 +3089,13 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                         I.flow = Flow::Normal;
                         I.flowTarget = nullptr;
                     }
-                    if (n->b)
+                    if (f.flag)
+                    {
+                        f.extra = 1;
+                        f.phase = 2;
+                        hasResult = false;
+                    }
+                    else if (n->b)
                     {
                         f.phase = 5;
                         pushChildExpr(n->b, env);
@@ -2870,8 +3109,24 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             else // phase == 5: update done
             {
-                f.phase = 2;
-                hasResult = false;
+                if (f.flag)
+                {
+                    if (n->c)
+                    {
+                        f.phase = 3;
+                        pushChildExpr(n->c, f.env2);
+                    }
+                    else
+                    {
+                        f.phase = 4;
+                        pushChildStmt(n->d, f.env2);
+                    }
+                }
+                else
+                {
+                    f.phase = 2;
+                    hasResult = false;
+                }
             }
             break;
 
@@ -3056,11 +3311,16 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     }
                 }
                 storeCursor(c);
-                // `var` binds once in the enclosing scope (visible after the loop).
-                if (n->declKind == 0 && !EnvDefine(env, I.arena, n->str, n->strLen, JsValue::Undefined()))
+                // `var` binds in the enclosing function/program var scope (visible after the loop).
+                if (n->declKind == 0)
                 {
-                    failWith(ErrorCode::OutOfMemory);
-                    break;
+                    Env* varEnv = VarScopeOf(env);
+                    if (!EnvHasOwn(varEnv, n->str, n->strLen) &&
+                        !EnvDefine(varEnv, I.arena, n->str, n->strLen, JsValue::Undefined()))
+                    {
+                        failWith(ErrorCode::OutOfMemory);
+                        break;
+                    }
                 }
                 f.phase = 2;
                 hasResult = false;
@@ -3137,6 +3397,15 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 BeginIterScope(I, f);
                 iterEnv = EnvNew(I.arena, env);
                 if (!iterEnv || !EnvDefine(iterEnv, I.arena, n->str, n->strLen, v))
+                {
+                    failWith(ErrorCode::OutOfMemory);
+                    break;
+                }
+            }
+            else if (n->declKind == 0)
+            {
+                if (!EnvAssign(env, I.arena, n->str, n->strLen, v) &&
+                    !EnvDefine(VarScopeOf(env), I.arena, n->str, n->strLen, v))
                 {
                     failWith(ErrorCode::OutOfMemory);
                     break;
@@ -3388,7 +3657,13 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 if (m->declKind == 3) // static field: evaluate with this = C
                 {
                     Env* sf = EnvNew(I.arena, f.env3);
-                    if (!sf || !EnvDefine(sf, I.arena, "this", 4, f.valA))
+                    if (!sf)
+                    {
+                        failWith(ErrorCode::OutOfMemory);
+                        break;
+                    }
+                    sf->isVarScope = true;
+                    if (!EnvDefine(sf, I.arena, "this", 4, f.valA))
                     {
                         failWith(ErrorCode::OutOfMemory);
                         break;
@@ -3611,7 +3886,24 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     cf->phase = 1;
                     I.flow = Flow::Normal;
                     I.depth++;
-                    pushChildStmt(pfn->node->a, ce2.value());
+                    {
+                        bool imm = false;
+                        JsValue iv{};
+                        Result<void> pr = PushFunctionBody(I, pfn->node->a, ce2.value(), imm, iv);
+                        if (!pr)
+                        {
+                            failWith(pr.error());
+                        }
+                        else if (imm)
+                        {
+                            hasResult = true;
+                            result = iv;
+                        }
+                        else
+                        {
+                            hasResult = false;
+                        }
+                    }
                     if (!hasErr && pfn->fnKind == kFnClassBase && ClassHasInstanceFields(pfn->cls) &&
                         inst.type == JsType::Object)
                     {
@@ -3795,7 +4087,7 @@ Result<JsValue> CallFunction(Interp& I, JsFunction* fn, const JsValue* args, u32
 
     bool imm = false;
     JsValue iv = JsValue::Undefined();
-    Result<void> pr = PushStmt(I, node->a, callEnv, imm, iv);
+    Result<void> pr = PushFunctionBody(I, node->a, callEnv, imm, iv);
     if (!pr)
     {
         // Invariant: nothing else opens a scope between ScopeBegin above and here.

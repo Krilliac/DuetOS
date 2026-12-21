@@ -459,7 +459,9 @@ inline constexpr u32 kMaxPageMatchSteps = 1u << 24;
 
 // Advance `cur` to the next node in a pre-order walk of `root`'s strict
 // descendants. Pass `cur = root` to get the first descendant. Returns
-// nullptr once every descendant of `root` has been visited.
+// nullptr once every descendant of `root` has been visited. The parent climb
+// on exit visits each already-entered descendant at most once (amortized O(1)
+// against the caller's per-node match step).
 const Node* NextInSubtree(const Node* root, const Node* cur)
 {
     if (cur == nullptr)
@@ -768,6 +770,10 @@ bool MatchesCompound(const SimpleSelector* sel, const Node* el, MatchBudget& b, 
                                 return false;
                             }
                         }
+                    }
+                    if (anyHasMatched)
+                    {
+                        break;
                     }
                 }
                 if (b.exhausted)
