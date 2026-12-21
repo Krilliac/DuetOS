@@ -1209,6 +1209,7 @@ void TestLostRecordNeverReseeded()
 // Installed-disk GRUB 2.12 EFI heap headroom: the kernel-generated grub.cfg
 // must carry the same pad function as boot/grub/grub.cfg and call it between
 // `multiboot2` and `boot` in every entry (OVMF #UD at RIP ~0x2129 otherwise).
+const char kExpectedPayloadLine[] = "    set gfxpayload=1280x800x32,1280x720x32,1024x768x32";
 const char kExpectedPadLine[] =
     "    set duetos_heap_pad=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"; "
     "for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; "
@@ -1233,7 +1234,7 @@ void CheckHeadroomShape(const char* label, const u8* buf, u64 len, u64 cap)
     int defs = 0;
     int mb2 = 0;
     bool video = false;
-    bool keep = false;
+    bool modes = false;
     bool shape_ok = true;
     for (size_t i = 0; i < lines.size(); ++i)
     {
@@ -1244,12 +1245,14 @@ void CheckHeadroomShape(const char* label, const u8* buf, u64 len, u64 cap)
         {
             ++defs;
             def_at = i;
-            shape_ok = shape_ok && i + 2 < lines.size() && lines[i + 1] == kExpectedPadLine && lines[i + 2] == "}";
+            // The video mode list first, the heap pad last (see boot/grub/grub.cfg).
+            shape_ok = shape_ok && i + 3 < lines.size() && lines[i + 1] == kExpectedPayloadLine &&
+                       lines[i + 2] == kExpectedPadLine && lines[i + 3] == "}";
         }
         if (i < first_entry && t == "insmod all_video")
             video = true;
-        if (i < first_entry && t == "set gfxpayload=keep")
-            keep = true;
+        if (i < first_entry && t == "set gfxmode=1280x800x32,1280x720x32,1024x768x32")
+            modes = true;
         if (t.rfind("multiboot2 ", 0) == 0)
         {
             ++mb2;
@@ -1257,15 +1260,15 @@ void CheckHeadroomShape(const char* label, const u8* buf, u64 len, u64 cap)
                        Trim(lines[i + 2]) == "boot";
         }
     }
-    if (!shape_ok || defs != 1 || mb2 != 3 || def_at >= first_entry || !video || !keep)
+    if (!shape_ok || defs != 1 || mb2 != 3 || def_at >= first_entry || !video || !modes)
         std::fprintf(stderr,
-                     "FAIL heap-headroom [%s]: shape_ok=%d defs=%d mb2=%d def_at=%zu first=%zu video=%d keep=%d\n",
-                     label, shape_ok ? 1 : 0, defs, mb2, def_at, first_entry, video ? 1 : 0, keep ? 1 : 0);
+                     "FAIL heap-headroom [%s]: shape_ok=%d defs=%d mb2=%d def_at=%zu first=%zu video=%d modes=%d\n",
+                     label, shape_ok ? 1 : 0, defs, mb2, def_at, first_entry, video ? 1 : 0, modes ? 1 : 0);
     EXPECT_TRUE(shape_ok);
     EXPECT_EQ(defs, 1);
     EXPECT_EQ(mb2, 3);
     EXPECT_TRUE(def_at < first_entry);
-    EXPECT_TRUE(video && keep);
+    EXPECT_TRUE(video && modes);
 }
 
 void TestGeneratedCfgReservesHeapHeadroom()

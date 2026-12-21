@@ -63,15 +63,23 @@ multiboot2_header_start:
     .long   12                  /* size = 8 header + 1 × u32 request */
     .long   12                  /* MULTIBOOT_TAG_TYPE_EFI64 (system table) */
 
-    /* Framebuffer request tag (type 5). Request a concrete, universally
-     * supported mode (1024x768x32) rather than 0/0/0 "any": with "any",
-     * GRUB lands at 1024x768 on QEMU std-vga but at the lowest VBE mode
-     * (640x480) under VirtualBox, which renders the desktop unusably
-     * oversized. 1024x768x32 is in every VBE/VBoxVGA mode list and fits
-     * default VBox VRAM (3 MiB). Flags bit 0 = 1 → optional: if the mode
-     * is unavailable GRUB still boots us (EGA text / serial); the
-     * kernel-side framebuffer driver treats "no tag 8" as "no graphics,
-     * keep using serial" rather than a hard failure. */
+    /* Framebuffer request tag (type 5). This is the FALLBACK mode, not
+     * the default. GRUB's `multiboot2` command copies this request into
+     * `gfxpayload` ("1024x768x32,1024x768,auto"), replacing whatever
+     * grub.cfg set before it. boot/grub/grub.cfg and the installed-disk
+     * grub.cfg (kernel/fs/boot_slot.cpp) assign their own list after
+     * `multiboot2` (1280x800x32, 1280x720x32, then this mode), so they
+     * boot at 1280x800; every other grub.cfg (tools/) and any loader that
+     * only reads this tag gets the mode below.
+     *
+     * A concrete, universally supported mode rather than 0/0/0 "any":
+     * with "any", GRUB lands at 1024x768 on QEMU std-vga but at the
+     * lowest VBE mode (640x480) under VirtualBox, which renders the
+     * desktop unusably oversized. 1024x768x32 is in every VBE/VBoxVGA
+     * mode list and fits default VBox VRAM (3 MiB). Flags bit 0 = 1 ->
+     * optional: if the mode is unavailable GRUB still boots us (EGA text
+     * / serial); the kernel-side framebuffer driver treats "no tag 8" as
+     * "no graphics, keep using serial" rather than a hard failure. */
     .align 8
     .word   5                   /* type = MULTIBOOT_HEADER_TAG_FRAMEBUFFER */
     .word   1                   /* flags = 1 → optional */
