@@ -379,6 +379,35 @@ void ScrollUp(SessionState& s)
         ClearCell(At(s, x, last));
 }
 
+// Take a new grid size and keep the cursor inside it. When the window gets
+// shorter than the cursor row, the content scrolls with the cursor; clamping
+// the row alone put the prompt on top of older text. cols and rows are at
+// least 1. Under g_grid_lock: one pass over the grid, however many rows go.
+void SetGridSize(SessionState& s, u32 cols, u32 rows)
+{
+    if (s.cur_y >= rows)
+    {
+        const u32 gone = s.cur_y - rows + 1;
+        for (u32 y = 0; y < gone; ++y)
+            ScrollbackPushRow(s, y);
+        for (u32 y = 0; y < kMaxRows; ++y)
+        {
+            for (u32 x = 0; x < kMaxCols; ++x)
+            {
+                if (y + gone < kMaxRows)
+                    At(s, x, y) = At(s, x, y + gone);
+                else
+                    ClearCell(At(s, x, y));
+            }
+        }
+        s.cur_y = rows - 1;
+    }
+    s.cols = cols;
+    s.rows = rows;
+    if (s.cur_x >= cols)
+        s.cur_x = cols - 1;
+}
+
 void AdvanceCursor(SessionState& s)
 {
     if (s.cols == 0 || s.rows == 0)
@@ -1133,12 +1162,7 @@ void RecomputeGridSize(SessionState& s, u32 cw, u32 ch, bool tweening)
         }
         const u32 cols = (cw - 2 * kPad) / kCellW;
         const u32 rows = (ch - 2 * kPad) / kCellH;
-        s.cols = (cols > kMaxCols) ? kMaxCols : cols;
-        s.rows = (rows > kMaxRows) ? kMaxRows : rows;
-        if (s.cur_x >= s.cols && s.cols > 0)
-            s.cur_x = s.cols - 1;
-        if (s.cur_y >= s.rows && s.rows > 0)
-            s.cur_y = s.rows - 1;
+        SetGridSize(s, (cols > kMaxCols) ? kMaxCols : cols, (rows > kMaxRows) ? kMaxRows : rows);
     }
 
     // cols and rows change only under the compositor lock, which this caller
@@ -2629,16 +2653,7 @@ bool TerminalResizeSession(duetos::drivers::video::ConsoleSessionId sid, duetos:
     const u32 clamped_rows = (rows > kMaxRows) ? kMaxRows : rows;
     {
         const GridGuard guard;
-        s.cols = clamped_cols;
-        s.rows = clamped_rows;
-        if (s.cur_x >= s.cols)
-        {
-            s.cur_x = s.cols - 1u;
-        }
-        if (s.cur_y >= s.rows)
-        {
-            s.cur_y = s.rows - 1u;
-        }
+        SetGridSize(s, clamped_cols, clamped_rows);
     }
 
     if (s.pty_master.IsValid())
