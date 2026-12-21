@@ -29,6 +29,7 @@ enum class KeyboardLayout : u8
     DE = 3, // German QWERTZ, ASCII characters only (no umlauts)
     FR = 4, // French AZERTY, ASCII characters only (no accented letters)
     Colemak = 5,
+    ES = 6, // Spanish, ASCII characters only
 };
 
 struct Keymap

@@ -31,7 +31,7 @@
  *   mouse.sens=128    ; WindowMouseSensitivity (0..255, identity=128)
  *   kbd.rate=11       ; PS/2 typematic rate idx (0..31)
  *   kbd.delay=1       ; PS/2 typematic delay idx (0..3)
- *   kbd.layout=us     ; us / uk / dvorak / de / fr / colemak
+ *   kbd.layout=us     ; us / uk / dvorak / de / fr / colemak / es
  *   sound.cues=1      ; SoundCueIsEnabled (0|1)
  *   tz.minutes=-330   ; signed UTC offset in minutes
  *   calc.mem=42       ; calculator M register (only emitted when set)
