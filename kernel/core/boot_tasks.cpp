@@ -2547,10 +2547,8 @@ void KbdReaderTask(void*)
             if (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::calendar::CalendarWindow())
             {
                 const bool ok = duetos::apps::calendar::CalendarSave();
+                duetos::apps::calendar::CalendarAnnounceSave(ok);
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShowKind(ok ? "calendar saved" : "calendar save failed",
-                                                       ok ? duetos::drivers::video::NotifyKind::Success
-                                                          : duetos::drivers::video::NotifyKind::Error);
                 SerialWrite(ok ? "[ui] ^S calendar saved\n" : "[ui] ^S calendar save FAILED\n");
                 continue;
             }

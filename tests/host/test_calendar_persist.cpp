@@ -215,6 +215,7 @@ struct StoredEvent
 StoredEvent g_events[kMaxEvents] = {};
 u32 g_event_count = 0;
 bool g_table_from_file = false;
+char g_kept_aside = 0;
 
 #include "calendar_persist_valid_date.inc"
 #include "calendar_persist_add_event.inc"
@@ -235,6 +236,7 @@ namespace
 
 #include "calendar_persist_save.inc"
 #include "calendar_persist_load.inc"
+#include "calendar_persist_announce.inc"
 
 u32 CalendarWindow()
 {
@@ -292,8 +294,8 @@ void CtrlSOnCalendar()
     for (int once = 0; once < 1; ++once)
     {
 #include "calendar_persist_ctrl_s.inc"
-        }
     }
+}
 }
 
 bool ToastSays(const char* text)

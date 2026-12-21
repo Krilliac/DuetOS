@@ -11398,6 +11398,7 @@ host_kernel_function(calendar_persist apps/calendar.cpp "bool SetAside" calendar
 host_kernel_function(calendar_persist apps/calendar.cpp "bool PrepareSave" calendar_persist_prepare_save)
 host_kernel_function(calendar_persist apps/calendar.cpp "bool CalendarSave" calendar_persist_save)
 host_kernel_function(calendar_persist apps/calendar.cpp "bool CalendarLoad" calendar_persist_load)
+host_kernel_function(calendar_persist apps/calendar.cpp "void CalendarAnnounceSave" calendar_persist_announce)
 fuvm_extract_span(
     calendar_persist
     core/boot_tasks.cpp

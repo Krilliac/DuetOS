@@ -189,6 +189,8 @@ constinit u32 g_event_count = 0;
 // True once the table has been read whole from, or written to, the user's
 // calendar file. A save replaces an existing file only then.
 constinit bool g_table_from_file = false;
+// Digit of the ".BDn" file the last CalendarSave set aside, or 0.
+constinit char g_kept_aside = 0;
 
 // Volatile stores so the compiler cannot drop the scrub as a dead store.
 void ScrubSlot(StoredEvent& e)
@@ -1641,9 +1643,7 @@ bool SetAside(const char* path)
         duetos::arch::SerialWrite("[calendar] save: earlier file kept aside at ");
         duetos::arch::SerialWrite(aside);
         duetos::arch::SerialWrite("\n");
-        char note[] = "calendar: earlier file kept as .BD0";
-        note[sizeof(note) - 2] = digit;
-        duetos::drivers::video::NotifyShowKind(note, duetos::drivers::video::NotifyKind::Warning);
+        g_kept_aside = digit;
         return true;
     }
     duetos::arch::SerialWrite("[calendar] save: cannot set the earlier file aside; save refused\n");
@@ -1685,6 +1685,7 @@ bool CalendarSave()
 {
     using duetos::arch::SerialWrite;
     namespace us = duetos::apps::user_scope;
+    g_kept_aside = 0;
     // GAP: per-user files are separate, not private - FAT32 has no per-file
     // owner, so any desktop user can open another user's CALENDAR/<64 hex>.TXT
     // from Files. The pre-per-user root CALENDAR.TXT stays on disk, unowned
@@ -1716,6 +1717,23 @@ bool CalendarSave()
     g_table_from_file = true;
     SerialWrite("[calendar] save: user calendar written (atomic via temp)\n");
     return true;
+}
+
+void CalendarAnnounceSave(bool ok)
+{
+    using duetos::drivers::video::NotifyKind;
+    using duetos::drivers::video::NotifyShowKind;
+    // Toasts do not stack, so the result and the set-aside name share one.
+    if (g_kept_aside == 0)
+    {
+        NotifyShowKind(ok ? "calendar saved" : "calendar save failed", ok ? NotifyKind::Success : NotifyKind::Error);
+        return;
+    }
+    char saved[] = "calendar saved; earlier file kept as .BD0";
+    char failed[] = "calendar save failed; earlier file kept as .BD0";
+    saved[sizeof(saved) - 2] = g_kept_aside;
+    failed[sizeof(failed) - 2] = g_kept_aside;
+    NotifyShowKind(ok ? saved : failed, ok ? NotifyKind::Warning : NotifyKind::Error);
 }
 
 bool CalendarLoad()

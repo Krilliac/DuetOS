@@ -158,6 +158,10 @@ void CalendarResetForLogout();
 /// volume is mounted or the I/O failed. Caller MUST hold the compositor lock.
 bool CalendarSave();
 
+/// Raise the one toast for the CalendarSave that returned `ok`, naming the
+/// file it set aside, if any. Caller MUST hold the compositor lock.
+void CalendarAnnounceSave(bool ok);
+
 /// Replace the in-RAM event table with the contents of the session user's
 /// `CALENDAR/<64 hex>.TXT`, restoring the .BAK of an interrupted save
 /// first. Lines that fail to parse are skipped; the live
