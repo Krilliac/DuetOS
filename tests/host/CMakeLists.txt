@@ -11454,3 +11454,6 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
 )
+
+# fx-dll-base: the shared DLL base picker (kernel/loader/dll_base_picker.h).
+add_host_test(dll_base_picker)
