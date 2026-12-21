@@ -199,6 +199,57 @@ def main() -> int:
     need("PaintHexBand" not in aurora and "Font8x8Lookup" not in aurora, "wallpaper_aurora.cpp: the hex-dump band is painted again")
     need(aurora.count("PaintGrid(w, h, pal);") == 2, "wallpaper_aurora.cpp: the grid layer calls moved (check ran on nothing)")
 
+    # --- 6. review findings ----------------------------------------------
+    widget = code("kernel/drivers/video/widget.cpp")
+    shell_display = code("kernel/shell/shell_display.cpp")
+
+    # One predicate answers "is a shell overlay up?", and it knows both
+    # start menus. The readers that must stand down under an overlay ask
+    # it instead of naming overlays one by one (the Duet start menu was
+    # missing from two such lists: tooltips painted over it, and pointer
+    # motion reached the PE window hidden under it).
+    overlay = function_body(widget, "bool ShellOverlayIsOpen(")
+    need(overlay is not None, "widget.cpp: no ShellOverlayIsOpen()")
+    for probe in ("MenuIsOpen()", "QuickLauncherIsOpen()", "AltTabHudIsOpen()", "DuetStartMenuIsOpen()", "AeroStartMenuIsOpen()"):
+        need(probe in (overlay or ""), f"widget.cpp: ShellOverlayIsOpen does not ask {probe}")
+    for sig in ("void WidgetTooltipTrack(", "void WidgetTooltipRender("):
+        need("ShellOverlayIsOpen()" in (function_body(widget, sig) or ""), f"widget.cpp: {sig[5:-1]} does not stand down under a shell overlay")
+    pe_guard = re.search(r"if \(([^{};]*)\)\s*\{\s*const auto captured = duetos::drivers::video::WindowGetCapture\(\);", boot)
+    need(pe_guard is not None, "boot_tasks.cpp: the PE mouse-routing guard was not found (check ran on nothing)")
+    if pe_guard is not None:
+        need(
+            "!duetos::drivers::video::ShellOverlayIsOpen()" in pe_guard.group(1),
+            "boot_tasks.cpp: pointer motion still reaches a PE window under an open shell overlay",
+        )
+
+    # The search field promises only what the catalog finds: apps, windows,
+    # settings and the fixed paths. There is no file-name search.
+    need(
+        re.search(r'"[^"\n]*Search[^"\n]*\bfiles?\b[^"\n]*"', duet, re.I) is None,
+        "duet_start_menu.cpp: the search prompt promises a file search the menu does not have",
+    )
+    need(re.search(r'"Search apps[^"\n]*"', duet) is not None, "duet_start_menu.cpp: no search prompt found (check ran on nothing)")
+
+    # Choosing a path takes Files there; it used to open Files wherever it
+    # was and show the path in a toast.
+    def case_body(src: str, label: str) -> str:
+        start = src.find(label)
+        if start < 0:
+            failures.append(f"boot_tasks.cpp: {label} not found")
+            return ""
+        end = src.find("break;", start)
+        return src[start:] if end < 0 else src[start:end]
+
+    need("FilesOpenPath(act.label)" in case_body(boot, "case QuickLaunchCommand::OpenPath:"), "boot_tasks.cpp: a chosen path does not navigate Files (Quick Launcher / Duet start menu)")
+    need("FilesOpenPath(act.path)" in case_body(boot, "case AeroStartActionKind::OpenPath:"), "boot_tasks.cpp: a chosen path does not navigate Files (Aero start menu)")
+
+    # A menu row shows a chord only when the chord does what the row does:
+    # action 2 cycles the active window, Alt+Tab opens the HUD.
+    need(re.search(r'"Cycle windows\\tAlt\+Tab"', boot) is None, "boot_tasks.cpp: 'Cycle windows' claims Alt+Tab, which opens the HUD instead")
+
+    # The present-rate sampler left the chrome (item 4) but keeps a caller.
+    need("RenderFpsSample(" in shell_display, "shell_display.cpp: RenderFpsSample has no kernel caller (wire it in or delete it)")
+
     if failures:
         for f in failures:
             print(f"FAIL: {f}")

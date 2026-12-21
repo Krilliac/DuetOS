@@ -11380,3 +11380,14 @@ add_host_test(duet_start_menu)
 # fx-shell: popup menu geometry and label split, cap-height text centring, the island dock's gloss / shadow geometry,
 # and the memory / uptime readouts that replaced the FPS figure.
 add_host_test(shell_chrome_layout)
+
+# fx-shell review: no hover tooltip arms or paints while a shell overlay (popup menu, Quick Launcher, Alt+Tab HUD, Duet or
+# Aero start menu) is up. Compiles the kernel's own WidgetTooltipTrack / WidgetTooltipRender against recording stand-ins.
+add_host_test(shell_overlay_guard)
+host_kernel_function_optional(shell_overlay_guard drivers/video/widget.cpp "bool ShellOverlayIsOpen" sog_shell_overlay_is_open)
+host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTooltipTrack" sog_tooltip_track)
+host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTooltipRender" sog_tooltip_render)
+
+# fx-shell review: a path chosen in the start menu or the Quick Launcher is split into the folder names Files walks
+# (kernel/apps/files_path.h); anything the breadcrumb cannot hold exactly is refused.
+add_host_test(files_open_path)
