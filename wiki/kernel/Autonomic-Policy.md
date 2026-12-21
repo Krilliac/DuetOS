@@ -137,6 +137,17 @@ regularizer + repeated rewards absorb by design. Host coverage:
 `tests/host/test_neural_policy_concurrency.cpp` (four threads; the TSan
 lane reported races on `g_ctx`/`g_net` before the fix).
 
+- **Policy mode & safety shield publication (`env/policy_shield.{h,cpp}`).**
+  `PolicyMode` and all six `ShieldConfig` flags are packed into one atomic
+  `u32` word (`g_policy_packed`, `PolicyConfigPack`/`PolicyConfigUnpack`)
+  accessed with acquire/release loads/stores and CAS updates for
+  `PolicyModeSet` and `ShieldMasterSet`. `PolicyConfigSnapshotGet()` hands
+  `env-monitor` (`PolicyDecide` and `AutonomicTick`) a coherent
+  `(PolicyMode, ShieldConfig)` pair in one atomic load, and `ShieldConfigGet()`
+  returns a by-value snapshot rather than a reference to mutable global state,
+  so concurrent shell toggles cannot tear the shield envelope or data-race
+  readers. Host coverage: `tests/host/test_policy_shield_snapshot.cpp`.
+
 ## Policy modes
 
 | Mode | Meaning |

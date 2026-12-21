@@ -442,8 +442,9 @@ AutoActionSet PolicyDecide(AutonomicState& st, const AutoInputs& in, u64 now)
     // Rule floor — always evaluated: the safety baseline AND the learner's
     // imitation teacher. Edge state is updated here.
     const AutoActionSet rule_set = AutonomicEvaluate(st, in);
-    const PolicyMode mode = PolicyModeGet();
-    const ShieldConfig& cfg = ShieldConfigGet();
+    const PolicyConfigSnapshot snap = PolicyConfigSnapshotGet();
+    const PolicyMode mode = snap.mode;
+    const ShieldConfig& cfg = snap.shield;
 
     // Learned proposal. Off: none. Shadow: advisory (pure decide, traced,
     // never actuated). Live: the learner drives — forward + explore +
@@ -480,9 +481,10 @@ void AutonomicTick()
 
     // Surface any reviewable proposals the learner has accumulated. Only
     // Live mode learns, so Shadow/Off scan empty — gate to avoid the call.
-    if (PolicyModeGet() == PolicyMode::Live)
+    const PolicyConfigSnapshot post_snap = PolicyConfigSnapshotGet();
+    if (post_snap.mode == PolicyMode::Live)
     {
-        EmitPolicyProposals(ShieldConfigGet());
+        EmitPolicyProposals(post_snap.shield);
         // Phase B dynamic fix-discovery: surface a bounded, evidence-backed
         // CONFIG proposal as DATA when runtime pressure crosses threshold —
         // here, inferred-gap discovery dropping distinct pins because the

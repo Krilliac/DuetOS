@@ -94,6 +94,46 @@ inline constexpr u64 kCapHccParams1 = 0x10;
 inline constexpr u64 kCapDbOff = 0x14;
 inline constexpr u64 kCapRtsOff = 0x18;
 
+// Shared MMIO aperture bounds (xHCI 1.2 sec. 5.3-5.5). Used identically by
+// InitOne and XhciShutdownLocked so corrupt/surprise-removed capability
+// offsets never produce out-of-bounds or +4 GiB wild MMIO accesses.
+inline constexpr u64 kXhciMmioMapCap = 1ULL * 1024 * 1024;
+inline constexpr u64 kXhciCapHeaderBytes = 0x20;
+inline constexpr u64 kXhciOpRegWindowBytes = 0x40; // covers through CONFIG + 4
+inline constexpr u64 kXhciIntr0WindowBytes = 0x40; // RTSOFF + 0x20 (intr0) + 0x20 (through ERDP)
+
+inline u64 XhciMappedMmioBytes(u64 mmio_size)
+{
+    return (mmio_size > kXhciMmioMapCap) ? kXhciMmioMapCap : mmio_size;
+}
+
+inline bool XhciCapLenValid(u32 cap_word, u64 mapped_bytes, u8* out_caplen = nullptr)
+{
+    if (mapped_bytes < kXhciCapHeaderBytes || cap_word == kXhciMmioGone)
+        return false;
+    const u8 caplen = static_cast<u8>(cap_word & 0xFFu);
+    if (caplen < kXhciCapHeaderBytes || static_cast<u64>(caplen) + kXhciOpRegWindowBytes > mapped_bytes)
+        return false;
+    if (out_caplen != nullptr)
+        *out_caplen = caplen;
+    return true;
+}
+
+inline bool XhciRtsOffValid(u32 rtsoff_raw, u64 mapped_bytes, u32* out_rtsoff = nullptr)
+{
+    if (mapped_bytes < kXhciCapHeaderBytes || rtsoff_raw == kXhciMmioGone)
+        return false;
+    const u32 rtsoff = rtsoff_raw & ~0x1Fu;
+    if (rtsoff == (kXhciMmioGone & ~0x1Fu) || rtsoff < kXhciCapHeaderBytes || static_cast<u64>(rtsoff) > mapped_bytes ||
+        kXhciIntr0WindowBytes > mapped_bytes - static_cast<u64>(rtsoff))
+    {
+        return false;
+    }
+    if (out_rtsoff != nullptr)
+        *out_rtsoff = rtsoff;
+    return true;
+}
+
 // Operational-reg offsets (relative to opbase = mmio + caplen).
 inline constexpr u64 kOpUsbCmd = 0x00;
 inline constexpr u64 kOpUsbSts = 0x04;

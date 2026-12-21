@@ -487,10 +487,13 @@ bool ConfigureBulkEndpointForDevice(DeviceState* dev, u8 ep_addr, u16 max_packet
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || (ep_addr & 0x0Fu) == 0 || max_packet == 0)
         return false;
     const bool is_in = (ep_addr & 0x80) != 0;
-    if (is_in && dev->bulk_in_ready)
-        return ep_addr == dev->bulk_in_ep_addr;
-    if (!is_in && dev->bulk_out_ready)
-        return ep_addr == dev->bulk_out_ep_addr;
+    {
+        XhciSpinLockGuard guard(is_in ? dev->bulk_in_lock : dev->bulk_out_lock);
+        if (is_in && dev->bulk_in_ready)
+            return ep_addr == dev->bulk_in_ep_addr;
+        if (!is_in && dev->bulk_out_ready)
+            return ep_addr == dev->bulk_out_ep_addr;
+    }
 
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "configure-bulk") || XhciIsDeviceGone(*dev) || dev->input_ctx_virt == nullptr)
@@ -654,6 +657,26 @@ u64 BulkSubmitForDevice(DeviceState* dev, u8 ep_addr, u64 buf_phys, u32 len)
     return trb_phys;
 }
 
+// Compute bytes transferred from a TRB's programmed transfer length minus the
+// Transfer Event residual. Caller MUST hold the matching endpoint spinlock.
+// Returns 0 whenever the endpoint is not ready, ep_addr mismatches, or trb_phys
+// falls outside the ring or is not 16-byte TRB aligned (never defaults to slot 0).
+u32 ComputeTransferBytesLocked(bool ready, u8 configured_ep, u8 ep_addr, const Trb* ring, u64 ring_phys_base, u32 slots,
+                               u64 trb_phys, u32 residual)
+{
+    if (!ready || configured_ep != ep_addr || ring == nullptr || slots == 0u)
+        return 0u;
+    if (trb_phys < ring_phys_base)
+        return 0u;
+    const u64 span = static_cast<u64>(slots) * sizeof(Trb);
+    const u64 off = trb_phys - ring_phys_base;
+    if (off >= span || (off % sizeof(Trb)) != 0u)
+        return 0u;
+    const u32 trb_idx = static_cast<u32>(off / sizeof(Trb));
+    const u32 trb_len = ring[trb_idx].status & 0x0001FFFFu;
+    return trb_len > residual ? trb_len - residual : 0u;
+}
+
 bool BulkPollForDevice(DeviceState* dev, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
 {
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || trb_phys == 0)
@@ -662,20 +685,35 @@ bool BulkPollForDevice(DeviceState* dev, u8 ep_addr, u64 trb_phys, u32* out_byte
         return false;
     }
 
+    const u32 expected_gen = AtomicLoadAcquireU32(&dev->device_gen);
+    const bool is_in = (ep_addr & 0x80u) != 0u;
+    XhciSpinLock& ep_lock = is_in ? dev->bulk_in_lock : dev->bulk_out_lock;
+    {
+        XhciSpinLockGuard guard(ep_lock);
+        const bool ready = is_in ? dev->bulk_in_ready : dev->bulk_out_ready;
+        const u8 cfg_ep = is_in ? dev->bulk_in_ep_addr : dev->bulk_out_ep_addr;
+        const Trb* ring = is_in ? dev->bulk_in_ring : dev->bulk_out_ring;
+        const u32 slots = is_in ? dev->bulk_in_ring_slots : dev->bulk_out_ring_slots;
+        if (!ready || cfg_ep != ep_addr || ring == nullptr || slots == 0u)
+        {
+            KLOG_WARN_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "BulkPoll: endpoint not ready or mismatch");
+            return false;
+        }
+    }
+
     // Helper to compute bytes-actually-transferred from the
-    // residual byte count + the TRB length we enqueued.
+    // residual byte count + the TRB length we enqueued under ep_lock.
     auto compute_bytes = [&](u32 residual) -> u32
     {
-        const Trb* ring = (ep_addr & 0x80) ? dev->bulk_in_ring : dev->bulk_out_ring;
-        const u32 slots = (ep_addr & 0x80) ? dev->bulk_in_ring_slots : dev->bulk_out_ring_slots;
-        const u64 ring_phys_base = (ep_addr & 0x80) ? dev->bulk_in_ring_phys : dev->bulk_out_ring_phys;
-        if (ring == nullptr || slots == 0)
-            return 0;
-        u32 trb_idx = 0;
-        if (trb_phys >= ring_phys_base && trb_phys < ring_phys_base + slots * sizeof(Trb))
-            trb_idx = u32((trb_phys - ring_phys_base) / sizeof(Trb));
-        const u32 trb_len = ring[trb_idx].status & 0x0001FFFF;
-        return trb_len > residual ? trb_len - residual : 0;
+        XhciSpinLockGuard guard(ep_lock);
+        if (AtomicLoadAcquireU32(&dev->device_gen) != expected_gen)
+            return 0u;
+        const bool ready = is_in ? dev->bulk_in_ready : dev->bulk_out_ready;
+        const u8 cfg_ep = is_in ? dev->bulk_in_ep_addr : dev->bulk_out_ep_addr;
+        const Trb* ring = is_in ? dev->bulk_in_ring : dev->bulk_out_ring;
+        const u32 slots = is_in ? dev->bulk_in_ring_slots : dev->bulk_out_ring_slots;
+        const u64 ring_phys_base = is_in ? dev->bulk_in_ring_phys : dev->bulk_out_ring_phys;
+        return ComputeTransferBytesLocked(ready, cfg_ep, ep_addr, ring, ring_phys_base, slots, trb_phys, residual);
     };
 
     // Runtime event-ring ownership belongs to HidPollEntry; bulk
@@ -685,17 +723,23 @@ bool BulkPollForDevice(DeviceState* dev, u8 ep_addr, u64 trb_phys, u32* out_byte
     const u64 polls = timeout_ticks == 0 ? 1 : timeout_ticks;
     for (u64 i = 0; i < polls; ++i)
     {
+        if (AtomicLoadAcquireU32(&dev->device_gen) != expected_gen || XhciIsDeviceGone(*dev) ||
+            XhciCheckControllerGone(rt, "bulk-poll"))
+            return false;
         u32 code = 0;
         u32 residual = 0;
         u32 len_unused = 0;
         if (TrbEventCacheTake(trb_phys, &code, &residual, &len_unused))
         {
+            if (AtomicLoadAcquireU32(&dev->device_gen) != expected_gen)
+                return false;
             if (out_bytes != nullptr)
                 *out_bytes = compute_bytes(residual);
             core::CleanroomTraceRecord("xhci", "bulk-cache-hit", trb_phys, code, residual);
             return code == kCompletionCodeSuccess || code == 13 /* Short Packet */;
         }
-        if (XhciIsDeviceGone(*dev) || XhciCheckControllerGone(rt, "bulk-poll"))
+        if (AtomicLoadAcquireU32(&dev->device_gen) != expected_gen || XhciIsDeviceGone(*dev) ||
+            XhciCheckControllerGone(rt, "bulk-poll"))
             return false;
         if (timeout_ticks != 0)
             duetos::sched::SchedSleepTicks(1);
@@ -945,8 +989,11 @@ bool ConfigureInterruptInEndpointForDevice(DeviceState* dev, u8 ep_addr, u16 max
                      static_cast<u64>(ep_addr));
         return false;
     }
-    if (dev->evt_in_ready)
-        return dev->evt_in_ep_addr == ep_addr;
+    {
+        XhciSpinLockGuard guard(dev->evt_in_lock);
+        if (dev->evt_in_ready)
+            return dev->evt_in_ep_addr == ep_addr;
+    }
 
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "configure-intr-in") || XhciIsDeviceGone(*dev) || dev->input_ctx_virt == nullptr)
@@ -1060,23 +1107,30 @@ u64 InterruptInSubmitForDevice(DeviceState* dev, u8 ep_addr, u64 buf_phys, u32 l
 
 bool InterruptInPollForDevice(DeviceState* dev, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
 {
-    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || trb_phys == 0 || !dev->evt_in_ready ||
-        ep_addr != dev->evt_in_ep_addr)
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || trb_phys == 0)
     {
         KLOG_WARN_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "InterruptInPoll: bad slot/ep/trb");
         return false;
     }
 
+    const u32 expected_gen = AtomicLoadAcquireU32(&dev->device_gen);
+    {
+        XhciSpinLockGuard guard(dev->evt_in_lock);
+        if (!dev->evt_in_ready || ep_addr != dev->evt_in_ep_addr || dev->evt_in_ring == nullptr ||
+            dev->evt_in_ring_slots == 0u)
+        {
+            KLOG_WARN_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "InterruptInPoll: bad slot/ep/trb");
+            return false;
+        }
+    }
+
     auto compute_bytes = [&](u32 residual) -> u32
     {
-        if (dev->evt_in_ring == nullptr || dev->evt_in_ring_slots == 0)
-            return 0;
-        u32 trb_idx = 0;
-        const u64 base = dev->evt_in_ring_phys;
-        if (trb_phys >= base && trb_phys < base + dev->evt_in_ring_slots * sizeof(Trb))
-            trb_idx = u32((trb_phys - base) / sizeof(Trb));
-        const u32 trb_len = dev->evt_in_ring[trb_idx].status & 0x0001FFFF;
-        return trb_len > residual ? trb_len - residual : 0;
+        XhciSpinLockGuard guard(dev->evt_in_lock);
+        if (AtomicLoadAcquireU32(&dev->device_gen) != expected_gen)
+            return 0u;
+        return ComputeTransferBytesLocked(dev->evt_in_ready, dev->evt_in_ep_addr, ep_addr, dev->evt_in_ring,
+                                          dev->evt_in_ring_phys, dev->evt_in_ring_slots, trb_phys, residual);
     };
 
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
@@ -1084,16 +1138,22 @@ bool InterruptInPollForDevice(DeviceState* dev, u8 ep_addr, u64 trb_phys, u32* o
     const u64 polls = timeout_ticks == 0 ? 1 : timeout_ticks;
     for (u64 i = 0; i < polls; ++i)
     {
+        if (AtomicLoadAcquireU32(&dev->device_gen) != expected_gen || XhciIsDeviceGone(*dev) ||
+            XhciCheckControllerGone(rt, "intr-in-poll"))
+            return false;
         u32 code = 0;
         u32 residual = 0;
         u32 len_unused = 0;
         if (TrbEventCacheTake(trb_phys, &code, &residual, &len_unused))
         {
+            if (AtomicLoadAcquireU32(&dev->device_gen) != expected_gen)
+                return false;
             if (out_bytes != nullptr)
                 *out_bytes = compute_bytes(residual);
             return code == kCompletionCodeSuccess || code == 13 /* Short Packet */;
         }
-        if (XhciIsDeviceGone(*dev) || XhciCheckControllerGone(rt, "intr-in-poll"))
+        if (AtomicLoadAcquireU32(&dev->device_gen) != expected_gen || XhciIsDeviceGone(*dev) ||
+            XhciCheckControllerGone(rt, "intr-in-poll"))
             return false;
         if (timeout_ticks != 0)
             duetos::sched::SchedSleepTicks(1);
@@ -1173,8 +1233,11 @@ bool ConfigureInterruptOutEndpointPinned(DeviceState* dev, u8 ep_addr, u16 max_p
                      static_cast<u64>(ep_addr));
         return false;
     }
-    if (dev->int_out_ready)
-        return dev->int_out_ep_addr == ep_addr;
+    {
+        XhciSpinLockGuard guard(dev->int_out_lock);
+        if (dev->int_out_ready)
+            return dev->int_out_ep_addr == ep_addr;
+    }
 
     const u8 slot_id = dev->slot_id;
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
@@ -1312,9 +1375,11 @@ bool InterruptOutPollPinned(DeviceState* dev, u8 ep_addr, u64 trb_phys, u32* out
         KLOG_WARN_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "InterruptOutPoll: bad slot/ep/trb");
         return false;
     }
+    const u32 expected_gen = AtomicLoadAcquireU32(&dev->device_gen);
     {
         XhciSpinLockGuard guard(dev->int_out_lock);
-        if (!dev->int_out_ready || ep_addr != dev->int_out_ep_addr)
+        if (!dev->int_out_ready || ep_addr != dev->int_out_ep_addr || dev->int_out_ring == nullptr ||
+            dev->int_out_ring_slots == 0u)
         {
             KLOG_WARN_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "InterruptOutPoll: bad slot/ep/trb");
             return false;
@@ -1324,14 +1389,10 @@ bool InterruptOutPollPinned(DeviceState* dev, u8 ep_addr, u64 trb_phys, u32* out
     auto compute_bytes = [&](u32 residual) -> u32
     {
         XhciSpinLockGuard guard(dev->int_out_lock);
-        if (dev->int_out_ring == nullptr || dev->int_out_ring_slots == 0)
-            return 0;
-        u32 trb_idx = 0;
-        const u64 base = dev->int_out_ring_phys;
-        if (trb_phys >= base && trb_phys < base + dev->int_out_ring_slots * sizeof(Trb))
-            trb_idx = u32((trb_phys - base) / sizeof(Trb));
-        const u32 trb_len = dev->int_out_ring[trb_idx].status & 0x0001FFFF;
-        return trb_len > residual ? trb_len - residual : 0;
+        if (AtomicLoadAcquireU32(&dev->device_gen) != expected_gen)
+            return 0u;
+        return ComputeTransferBytesLocked(dev->int_out_ready, dev->int_out_ep_addr, ep_addr, dev->int_out_ring,
+                                          dev->int_out_ring_phys, dev->int_out_ring_slots, trb_phys, residual);
     };
 
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
@@ -1339,16 +1400,22 @@ bool InterruptOutPollPinned(DeviceState* dev, u8 ep_addr, u64 trb_phys, u32* out
     const u64 polls = timeout_ticks == 0 ? 1 : timeout_ticks;
     for (u64 i = 0; i < polls; ++i)
     {
+        if (AtomicLoadAcquireU32(&dev->device_gen) != expected_gen || XhciIsDeviceGone(*dev) ||
+            XhciCheckControllerGone(rt, "intr-out-poll"))
+            return false;
         u32 code = 0;
         u32 residual = 0;
         u32 len_unused = 0;
         if (TrbEventCacheTake(trb_phys, &code, &residual, &len_unused))
         {
+            if (AtomicLoadAcquireU32(&dev->device_gen) != expected_gen)
+                return false;
             if (out_bytes != nullptr)
                 *out_bytes = compute_bytes(residual);
             return code == kCompletionCodeSuccess || code == 13 /* Short Packet */;
         }
-        if (XhciIsDeviceGone(*dev) || XhciCheckControllerGone(rt, "intr-out-poll"))
+        if (AtomicLoadAcquireU32(&dev->device_gen) != expected_gen || XhciIsDeviceGone(*dev) ||
+            XhciCheckControllerGone(rt, "intr-out-poll"))
             return false;
         if (timeout_ticks != 0)
             duetos::sched::SchedSleepTicks(1);

@@ -194,30 +194,104 @@ inline bool ShieldsEnabledFromCmdline(const char* cmdline)
 }
 
 // ---------------------------------------------------------------------
+// Synchronized snapshot packing (PolicyMode + ShieldConfig in one word).
+// Pure value helpers -- host-tested; used by policy_shield.cpp so every
+// reader (env-monitor, kselfthink, shell) observes a coherent pair with
+// zero torn shield masks and zero data races.
+// ---------------------------------------------------------------------
+
+struct PolicyConfigSnapshot
+{
+    PolicyMode mode;
+    ShieldConfig shield;
+};
+
+inline constexpr u32 kPolicyModeBitsMask = 0x3u;
+inline constexpr u32 kShieldBitEnabled = 1u << 8;
+inline constexpr u32 kShieldBitRuleFloorVeto = 1u << 9;
+inline constexpr u32 kShieldBitActionClamp = 1u << 10;
+inline constexpr u32 kShieldBitCircuitBreaker = 1u << 11;
+inline constexpr u32 kShieldBitExploreCap = 1u << 12;
+inline constexpr u32 kShieldBitForbiddenActions = 1u << 13;
+inline constexpr u32 kShieldAllBitsMask = kShieldBitEnabled | kShieldBitRuleFloorVeto | kShieldBitActionClamp |
+                                          kShieldBitCircuitBreaker | kShieldBitExploreCap | kShieldBitForbiddenActions;
+
+inline constexpr u32 PolicyConfigPack(PolicyMode mode, const ShieldConfig& cfg)
+{
+    u32 raw_mode = static_cast<u32>(PolicyMode::Shadow);
+    if (mode == PolicyMode::Off || mode == PolicyMode::Shadow || mode == PolicyMode::Live)
+    {
+        raw_mode = static_cast<u32>(mode);
+    }
+    u32 bits = raw_mode & kPolicyModeBitsMask;
+    if (cfg.shields_enabled)
+        bits |= kShieldBitEnabled;
+    if (cfg.rule_floor_veto)
+        bits |= kShieldBitRuleFloorVeto;
+    if (cfg.action_clamp)
+        bits |= kShieldBitActionClamp;
+    if (cfg.circuit_breaker)
+        bits |= kShieldBitCircuitBreaker;
+    if (cfg.explore_cap)
+        bits |= kShieldBitExploreCap;
+    if (cfg.forbidden_actions)
+        bits |= kShieldBitForbiddenActions;
+    return bits;
+}
+
+inline constexpr PolicyConfigSnapshot PolicyConfigUnpack(u32 packed)
+{
+    const u32 raw_mode = packed & kPolicyModeBitsMask;
+    PolicyMode mode = PolicyMode::Shadow;
+    if (raw_mode == static_cast<u32>(PolicyMode::Off))
+    {
+        mode = PolicyMode::Off;
+    }
+    else if (raw_mode == static_cast<u32>(PolicyMode::Live))
+    {
+        mode = PolicyMode::Live;
+    }
+    ShieldConfig cfg = {};
+    cfg.shields_enabled = (packed & kShieldBitEnabled) != 0u;
+    cfg.rule_floor_veto = (packed & kShieldBitRuleFloorVeto) != 0u;
+    cfg.action_clamp = (packed & kShieldBitActionClamp) != 0u;
+    cfg.circuit_breaker = (packed & kShieldBitCircuitBreaker) != 0u;
+    cfg.explore_cap = (packed & kShieldBitExploreCap) != 0u;
+    cfg.forbidden_actions = (packed & kShieldBitForbiddenActions) != 0u;
+    return PolicyConfigSnapshot{mode, cfg};
+}
+
+// ---------------------------------------------------------------------
 // Kernel runtime state (defined in policy_shield.cpp). The pure config
-// logic above is host-tested; these own the live singletons the
+// logic above is host-tested; these own the live atomic word the
 // PolicyDecide seam reads and the boot cmdline / shell write. Declared
 // here (not called by the host test) so the whole shield API is one file.
 // ---------------------------------------------------------------------
 
-/// The live shield config the PolicyDecide seam consults each tick.
-const ShieldConfig& ShieldConfigGet();
+/// Atomically capture a coherent (PolicyMode, ShieldConfig) snapshot.
+PolicyConfigSnapshot PolicyConfigSnapshotGet();
 
-/// Runtime master toggle (the shell `autonomic shields on|off`). Flips
-/// the whole envelope on the live config and logs the transition.
+/// Atomically publish both PolicyMode and ShieldConfig in one word.
+void PolicyConfigSet(PolicyMode mode, const ShieldConfig& shield);
+
+/// Snapshot of the live shield config (returned by value from one atomic load).
+ShieldConfig ShieldConfigGet();
+
+/// Runtime master toggle (the shell `autonomic shields on|off`). Atomically
+/// flips the whole envelope in the live config and logs the transition.
 void ShieldMasterSet(bool on);
 
-/// The live policy mode the PolicyDecide seam consults each tick.
+/// Snapshot of the live policy mode (one atomic load).
 PolicyMode PolicyModeGet();
 void PolicyModeSet(PolicyMode m);
 const char* PolicyModeName(PolicyMode m);
 
-/// Parse `autonomic=`/`shields=` from the boot cmdline and apply them to
-/// the live config. Call once early in boot (cmdline still mapped).
+/// Parse `autonomic=`/`shields=` from the boot cmdline and publish them
+/// atomically as one snapshot. Call once early in boot (cmdline still mapped).
 void PolicyConfigInitFromCmdline(const char* cmdline);
 
 /// Boot self-test: drives the pure config logic (defaults, master toggle
-/// round-trip, cmdline parse, ShieldApply passthrough) and emits
+/// round-trip, cmdline parse, pack/unpack, ShieldApply passthrough) and emits
 /// `[policy-shield] selftest pass`. Panics on mismatch.
 void PolicyShieldSelfTest();
 

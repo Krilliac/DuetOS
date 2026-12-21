@@ -95,7 +95,19 @@
   so a report read or TRB re-queue never lands in a freed frame.
   `XhciShutdown` / `XhciRestart` retire every live device the same way
   (class detach callbacks, then `TeardownDeviceState`): pages are freed
-  for a controller that latched HCH and quarantined otherwise. The
+  for a controller that latched HCH and quarantined otherwise. During
+  shutdown, `XhciShutdownLocked` validates `h.mmio_size`, `CAPLENGTH`,
+  `USBCMD != kXhciMmioGone`, and `RTSOFF` against the capped BAR0 aperture
+  (`XhciMappedMmioBytes`/`XhciCapLenValid`/`XhciRtsOffValid`, matching
+  `InitOne`) before writing operational or interrupter-0 registers, and
+  latches `halted[i]` only after `intr0` zeroing completes — surprise
+  removal or corrupt capability offsets abort cleanly without out-of-bounds
+  writes and quarantine the controller's frames. Transfer pollers
+  (`XhciBulkPoll*`, `XhciInterruptInPoll*`, `XhciInterruptOutPoll*`) hold
+  their matching endpoint spinlock while computing transferred bytes,
+  re-check `device_gen` across sleep ticks, and reject out-of-range or
+  misaligned TRB pointers (`ComputeTransferBytesLocked`, never falling back
+  to ring slot 0). Host coverage: `tests/host/test_xhci_dp_s18.cpp`. The
   controller-wide frames InitOne records on `ControllerInfo` (DCBAA,
   command / event ring, ERST, scratchpad array and buffers) follow the
   same rule after the device loop (`ReleaseControllerFrames`, visitor

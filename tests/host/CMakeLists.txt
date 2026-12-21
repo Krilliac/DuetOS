@@ -10963,3 +10963,46 @@ if(Python3_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-w8-followup-hardening-contract.py"
     )
 endif()
+
+# FIX-dp-xhci-usb (gm:s18:00..02): XhciShutdownLocked MMIO bounds + surprise-
+# removal guard, AC64=0 Bulk/IntrIn/IntrOut pin, and locked/gen-checked poll
+# ring dereference with TSan concurrency coverage. Uses __atomic builtins in
+# xhci_init.cpp/test body, so skipped under cl.exe (matching xhci_controller_frames).
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+add_host_test(xhci_dp_s18)
+target_compile_definitions(test_xhci_dp_s18 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_xhci_dp_s18
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ring.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_control.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ep_recover.cpp"
+)
+host_kernel_function(
+    xhci_dp_s18
+    drivers/usb/xhci_init.cpp
+    "::duetos::core::Result<void> XhciShutdownLocked"
+    xhci_shutdown_locked
+)
+target_link_libraries(test_xhci_dp_s18 PRIVATE Threads::Threads)
+endif()
+
+# FIX-dp-xhci-usb (FL-dp-kshell-followups / db:s37:00 secondary / gm:s21:15 /
+# db:s21:06): synchronized single-word atomic PolicyConfigSnapshot publication
+# for PolicyMode + ShieldConfig (coherence + TSan multi-thread race test).
+add_host_test(policy_shield_snapshot)
+target_compile_definitions(test_policy_shield_snapshot PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_policy_shield_snapshot
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/env/policy_shield.cpp"
+)
+target_link_libraries(test_policy_shield_snapshot PRIVATE Threads::Threads)
+
+# FIX-dp-xhci-usb structural contract for xhci_init/xhci_xfer + policy_shield.
+add_test(
+    NAME xhci_dp_s18_contract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-xhci-dp-s18-contract.py"
+)
