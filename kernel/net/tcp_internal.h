@@ -315,6 +315,11 @@ extern constinit u64 g_isn_secret;
 // Cross-CPU guard for the TCB table. Public entry points and the RX/timer
 // paths share this lock; internal state-machine helpers require it held.
 extern constinit sync::SpinLock g_tcb_lock;
+
+// Put a freshly reset slot in use and make sure the tcp-timer task runs: it
+// parks while no connection exists. Caller holds g_tcb_lock. Every path that
+// creates a connection TCB must come through here.
+void MarkTcbLive(Tcb& t);
 // NOLINTEND(bugprone-dynamic-static-initializers)
 
 // Helpers shared across the TCP TUs. All table/state-machine helpers

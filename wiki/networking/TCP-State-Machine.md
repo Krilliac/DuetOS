@@ -3,7 +3,7 @@
 > **Audience:** Net stack hackers, socket-layer authors
 >
 > **Execution context:** Kernel — segment dispatch from softirq /
-> driver RX task; timer task runs every 50 ms
+> driver RX task; timer task runs every 50 ms while a connection exists
 >
 > **Maturity:** v1 — full RFC-793 state machine + per-TCB retransmit
 > + sliding window + out-of-order reassembly + full SACK (RFC 2018
@@ -361,7 +361,9 @@ while data is outstanding: the retransmit timer owns liveness then.
 - [`tcp_internal.h`](../../kernel/net/tcp_internal.h) — TCB layout, internal helpers.
 - [`tcp.cpp`](../../kernel/net/tcp.cpp) — TCB table, public API, allocation/release.
 - [`tcp_segment.cpp`](../../kernel/net/tcp_segment.cpp) — segment build/parse, state machine, reassembly.
-- [`tcp_timer.cpp`](../../kernel/net/tcp_timer.cpp) — periodic timer task.
+- [`tcp_timer.cpp`](../../kernel/net/tcp_timer.cpp) — timer task: every 50 ms while
+  a non-listening TCB is in use, parked otherwise. `MarkTcbLive` puts a slot in
+  use and unparks it.
 - [`tcp_selftest.cpp`](../../kernel/net/tcp_selftest.cpp) — boot-time self-test.
 
 ## Wave 23 IPv6 SLAAC/TCP & HTTP/1.1 Connection Pool / Cache

@@ -11365,3 +11365,9 @@ target_sources(
 add_host_test(wake_rate)
 # a-pollers: sleep gate of the interrupt-driven driver tasks (kernel/drivers/irq_poll_gate.h + irq_poll_policy.h).
 add_host_test(irq_poll_gate)
+# a-pollers: COM1 receive ring between the UART interrupt and the serial-input task.
+add_host_test(serial_rx_ring)
+# a-pollers: tcp-timer parks without connections and still serves a deadline armed while parked. Includes the real tcp_timer.cpp.
+add_host_test(tcp_timer_park)
+target_include_directories(test_tcp_timer_park PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+target_compile_definitions(test_tcp_timer_park PRIVATE DUETOS_HOST_TEST=1)

@@ -182,6 +182,10 @@ u64 WaitQueueWakeAll(WaitQueue*)
 {
     return 0;
 }
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQueue*, const u64*, u64, u64)
+{
+    return WaitQueueBlockResult::TimedOut;
+}
 } // namespace duetos::sched
 
 namespace duetos::ipc

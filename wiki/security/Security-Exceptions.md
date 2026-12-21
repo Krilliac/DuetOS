@@ -234,12 +234,11 @@ checked again at the moment of decision. All of this is pinned by
 `ls -la`, `today`, `say` and `a` early and late.
 
 COM1 is read through `arch::SerialReadByteNonblocking`, the same read the
-serial-input pump and the sealing console use: a line status of 0xFF
+sealing console uses, before the serial-input pump starts: a line status of 0xFF
 means no UART decodes 0x3F8 (the floating bus; `SerialLsrRxReady` in
 `kernel/arch/x86_64/serial.h`), so it reports no byte and the receive
 register is never read. A machine without COM1 therefore never feeds the
-prompt a phantom serial byte, and the pump's drain loop still reaches its
-sleep there. Every pass takes one byte from COM1 and one from the PS/2
+prompt a phantom serial byte, and the pump is not started there. Every pass takes one byte from COM1 and one from the PS/2
 ring, so a busy serial line never starves the keyboard, and the console
 that does not own the session is drained and ignored. The pre-prompt
 flush runs until the PS/2 ring is empty (`Ps2KeyboardRawPending`), so a

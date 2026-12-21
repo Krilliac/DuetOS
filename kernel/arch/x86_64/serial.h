@@ -131,11 +131,28 @@ u64 SerialBytesDropped();
 /// Non-blocking read of one byte from COM1. Returns the received byte
 /// in the low 8 bits, or -1 if the receive buffer is empty or no UART
 /// answers (see SerialLsrRxReady). Lock-free, and the LSR + RBR pair is
-/// not atomic, so there must be one reader at a time: the serial-input
-/// pump task, or a boot security prompt (image guard, sealing console)
-/// polling in kboot before the pump exists. Costs one INB on the LSR +
+/// not atomic, so it is only for the boot security prompts (image guard,
+/// sealing console) polling in kboot before the serial-input pump exists.
+/// The pump reads through SerialRxTake. Costs one INB on the LSR +
 /// (when ready) one INB on the RBR.
 duetos::i32 SerialReadByteNonblocking();
+
+/// False when nothing decodes COM1 (the line status floats to 0xFF and the
+/// scratch byte does not hold a value). Call before SerialRxStart.
+bool SerialUartPresent();
+
+/// Turn on the COM1 receive interrupt (ISA IRQ 4). `notify` runs in interrupt
+/// context after received bytes were buffered; it must only wake the reader.
+/// Needs the IOAPIC, so not before it is up. Returns false when the interrupt
+/// could not be routed: the reader must then poll. Survives an S3 resume.
+bool SerialRxStart(void (*notify)());
+
+/// Next received byte, or -1 when there is none. One reader task only, after
+/// SerialRxStart. Also collects bytes whose interrupt was lost.
+duetos::i32 SerialRxTake();
+
+/// Bytes lost because the reader fell a full buffer behind.
+u64 SerialRxDropped();
 
 /// Bypass the serial spinlock from this point on. Called by core::Panic
 /// before the panic banner so a panic that fires while another CPU was

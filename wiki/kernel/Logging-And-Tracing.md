@@ -39,6 +39,13 @@ shell can adjust at runtime (`klog scope mm trace`, etc.).
 - **Serial sink (COM1)** — primary output during QEMU smoke and
   bringup. Color codes are emitted as ANSI when the host terminal
   supports them.
+  COM1 input is interrupt-driven: ISA IRQ 4 (vector 0x24) moves the bytes into
+  a 1 KiB ring and wakes the `serial-input` task (`arch::SerialRxStart`,
+  [`serial_input.cpp`](../../kernel/core/serial_input.cpp)). The task looks
+  for itself once a second, and polls every tick if interrupts are lost or
+  could not be routed. Without a UART the task is not started. `SerialInit`
+  re-arms the interrupt after S3. `tools/test/serial-paste-smoke.py` pastes 200
+  characters and measures the echo (`SERIAL_AFTER_S3=1`: after a resume).
 - **Ring buffer sink** — fixed-size lock-free in-RAM ring. Crash dump
   prints the last N entries inline. The cleanroom-trace surface reads
   the ring without bumping reader cursors so the boot survey is
@@ -69,6 +76,10 @@ log survives a reboot for post-mortem inspection.
 - **Flush** — `KlogPersistFlush()` drains the 4 KiB scratch to disk; it
   is called on the 1 Hz UI tick so a long-uptime log reflects the ring
   within roughly a second. Safe to call when the sink isn't installed.
+- **Drain worker** — when the pending ring fills past its high-water mark or
+  drops a line, the producer rings a doorbell. A timer callback looks at it
+  every 2 ticks and wakes the `klog-drain` task, which otherwise sleeps. A
+  producer never wakes the task itself: it may hold the scheduler's own lock.
 - **Cross-boot retention** — on install, `KERNEL.LOG` ages to
   `KERNEL.0`, the existing `KERNEL.<i>` archive chain shifts down one
   slot, and the oldest is dropped. A bounded number of past boots

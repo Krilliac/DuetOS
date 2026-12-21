@@ -2,8 +2,16 @@
 
 #include "acpi/acpi.h"
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/idt.h"
+#include "arch/x86_64/ioapic.h"
+#include "arch/x86_64/lapic.h"
+#include "arch/x86_64/serial_rx_ring.h"
+#include "arch/x86_64/traps.h"
 #include "cpu/percpu.h"
 #include "sync/spinlock.h"
+
+// IDT stub of vector 0x24 (ISA IRQ 4), arch/x86_64/exceptions.S.
+extern "C" void isr_36();
 
 namespace duetos::arch
 {
@@ -18,6 +26,7 @@ constexpr u16 kRegFifoControl = 2;  // FCR (write-only)
 constexpr u16 kRegLineControl = 3;  // LCR
 constexpr u16 kRegModemControl = 4; // MCR
 constexpr u16 kRegLineStatus = 5;   // LSR
+constexpr u16 kRegScratch = 7;      // SCR, plain storage
 
 constexpr u8 kLsrTransmitEmpty = 1u << 5;
 constexpr u8 kLcrDlab = 1u << 7;
@@ -323,11 +332,56 @@ inline void LeaveSerialCritical(const SerialLockScope& s)
     duetos::sync::SpinLockRelease(g_serial_lock, s.irq);
 }
 
+// --- COM1 receive -------------------------------------------------
+//
+// The interrupt handler and the pump task's safety pass both move bytes from
+// the UART FIFO into g_rx_ring under g_rx_lock, which also makes the LSR + RBR
+// pair atomic. The pump task is the ring's only reader.
+constexpr u8 kSerialIsaIrq = 4;
+constexpr u8 kSerialVector = 0x24;
+constexpr u8 kIerRxAvailable = 1u << 0;
+// More than a FIFO's worth, so a burst drains in one go; bounded, so a UART
+// stuck at "data ready" cannot hold the interrupt handler.
+constexpr u32 kRxPumpBudget = 64;
+
+duetos::sync::SpinLock g_rx_lock{};
+constinit SerialRxRing g_rx_ring{};
+void (*g_rx_notify)() = nullptr;
+bool g_rx_irq_wanted = false; // atomic; set once, re-armed by SerialInit after S3
+
+void RxPump()
+{
+    const duetos::sync::IrqFlags flags = duetos::sync::SpinLockAcquire(g_rx_lock);
+    for (u32 i = 0; i < kRxPumpBudget && SerialLsrRxReady(Inb(kCom1Port + kRegLineStatus)); ++i)
+        SerialRxRingPush(g_rx_ring, Inb(kCom1Port + kRegData));
+    duetos::sync::SpinLockRelease(g_rx_lock, flags);
+}
+
+void RxIrqHandler()
+{
+    RxPump();
+    g_rx_notify();
+}
+
+// Route ISA IRQ 4 to the BSP and let the UART raise it. False when the BSP's
+// APIC ID does not fit an IOAPIC destination (the pin then stays masked).
+bool RxIrqArm()
+{
+    u8 bsp_id = 0;
+    if (!ApicIdToDestination8(::duetos::cpu::BspPercpu()->lapic_id, &bsp_id))
+        return false;
+    IdtSetGate(kSerialVector, reinterpret_cast<u64>(&isr_36));
+    IrqInstall(kSerialVector, &RxIrqHandler);
+    IoApicRoute(::duetos::acpi::IsaIrqToGsi(kSerialIsaIrq), kSerialVector, bsp_id, kSerialIsaIrq);
+    Outb(kCom1Port + kRegInterruptEn, kIerRxAvailable);
+    return true;
+}
+
 } // namespace
 
 void SerialInit()
 {
-    // Disable all UART interrupts — we poll.
+    // Interrupts off while the UART is reprogrammed.
     Outb(kCom1Port + kRegInterruptEn, 0x00);
 
     // Enable DLAB so the next two writes set the divisor.
@@ -344,19 +398,63 @@ void SerialInit()
     Outb(kCom1Port + kRegFifoControl, 0xC7);
 
     // Assert RTS and DTR, enable auxiliary output 2 (required for IRQ routing
-    // on real hardware even though we don't use interrupts here).
+    // on real hardware).
     Outb(kCom1Port + kRegModemControl, 0x0B);
+
+    // First boot: too early for interrupts, SerialRxStart turns them on.
+    // S3 resume: the UART and the IOAPIC pin both lost their setup.
+    if (__atomic_load_n(&g_rx_irq_wanted, __ATOMIC_ACQUIRE))
+        (void)RxIrqArm();
+}
+
+bool SerialUartPresent()
+{
+    if (Inb(kCom1Port + kRegLineStatus) != 0xFF)
+        return true;
+    // All ones is a floating bus or, rarely, a UART reporting every line error
+    // at once. Only a real one remembers what is written to its scratch byte.
+    constexpr u8 kPatterns[] = {0x5A, 0xA5};
+    for (const u8 pattern : kPatterns)
+    {
+        Outb(kCom1Port + kRegScratch, pattern);
+        if (Inb(kCom1Port + kRegScratch) != pattern)
+            return false;
+    }
+    return true;
+}
+
+bool SerialRxStart(void (*notify)())
+{
+    g_rx_notify = notify;
+    __atomic_store_n(&g_rx_irq_wanted, true, __ATOMIC_RELEASE);
+    return RxIrqArm();
+}
+
+i32 SerialRxTake()
+{
+    // Pump first: this is the safety path when an interrupt was lost, and the
+    // only path when none was routed.
+    i32 byte = SerialRxRingPop(g_rx_ring);
+    if (byte < 0)
+    {
+        RxPump();
+        byte = SerialRxRingPop(g_rx_ring);
+    }
+    return byte;
+}
+
+u64 SerialRxDropped()
+{
+    return __atomic_load_n(&g_rx_ring.dropped, __ATOMIC_RELAXED);
 }
 
 i32 SerialReadByteNonblocking()
 {
-    // Read-side path — no spinlock. One reader at a time: the
-    // serial-input pump task (kernel/core/serial_input.cpp), or a
-    // boot security prompt polling in kboot before the pump runs,
-    // so nothing races the LSR + RBR sequence. Two INBs total per
+    // Read-side path — no spinlock. Only for the boot security prompts
+    // that poll in kboot before the serial-input pump starts (it reads
+    // through SerialRxTake), so nothing races the LSR + RBR sequence. Two INBs total per
     // byte; one INB per empty poll. With no UART the LSR reads 0xFF
-    // and this returns -1, so the pump's drain loop reaches its sleep
-    // instead of spinning on phantom 0xFF bytes.
+    // and this returns -1, so a prompt never sees phantom 0xFF bytes.
     if (!SerialLsrRxReady(Inb(kCom1Port + kRegLineStatus)))
     {
         return -1;

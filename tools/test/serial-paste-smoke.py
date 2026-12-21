@@ -10,14 +10,17 @@ autologin desktop with COM1 on a unix socket, then
      to come back, i.e. interrupt or poll, task wake-up and shell echo.
 
 Prints `serial-paste: PASS|FAIL ... median echo N ms`. A shell that never
-answers is a failure.
+answers is a failure. With SERIAL_AFTER_S3=1 the machine first goes through one
+S3 suspend and resume, which clears the UART and the interrupt routing.
 
 Usage: python3 tools/test/serial-paste-smoke.py
 Env:   DUETOS_PRESET (x86_64-debug), DUETOS_TIMEOUT (300 s),
-       SERIAL_MAX_MEDIAN_MS (fail above this median, default 25)
+       SERIAL_MAX_MEDIAN_MS (fail above this median, default 25),
+       SERIAL_AFTER_S3 (0)
 Exit:  0 pass, 1 fail, 2 missing prerequisite.
 """
 
+import json
 import os
 import re
 import shutil
@@ -35,18 +38,36 @@ KERNEL = BUILD / "kernel" / "duetos-kernel.elf"
 CODE = Path(os.environ.get("OVMF_CODE", "/usr/share/OVMF/OVMF_CODE_4M.fd"))
 LIMIT = float(os.environ.get("DUETOS_TIMEOUT", "300"))
 MAX_MEDIAN_MS = float(os.environ.get("SERIAL_MAX_MEDIAN_MS", "25"))
+AFTER_S3 = os.environ.get("SERIAL_AFTER_S3", "0") == "1"
 GRUB_CFG = """insmod all_video
 set gfxmode=1024x768x32
 set gfxpayload=keep
 set timeout=0
 set default=0
 menuentry "DuetOS -- serial paste smoke" {
-    multiboot2 /boot/duetos-kernel.elf boot=desktop autologin=1
+    multiboot2 /boot/duetos-kernel.elf boot=desktop autologin=1 @EXTRA@
     # GRUB 2.12 EFI heap headroom before boot; see boot/grub/grub.cfg.
     set duetos_heap_pad="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do set duetos_heap_pad="${duetos_heap_pad}${duetos_heap_pad}"; done; unset duetos_heap_pad; unset duetos_heap_i
     boot
 }
 """
+
+
+def qmp(path: Path, command: str) -> dict:
+    """Run one QMP command on a fresh connection and return its result."""
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(10)
+        sock.connect(str(path))
+        stream = sock.makefile("rw")
+        stream.readline()  # greeting
+        reply: dict = {}
+        for name in ("qmp_capabilities", command):
+            stream.write(json.dumps({"execute": name}) + "\n")
+            stream.flush()
+            reply = json.loads(stream.readline())
+            while "event" in reply:
+                reply = json.loads(stream.readline())
+        return reply.get("return", {})
 
 
 class Console:
@@ -78,16 +99,18 @@ class Console:
 def run(work: Path) -> int:
     (work / "iso/boot/grub").mkdir(parents=True)
     shutil.copy(KERNEL, work / "iso/boot/duetos-kernel.elf")
-    (work / "iso/boot/grub/grub.cfg").write_text(GRUB_CFG)
+    (work / "iso/boot/grub/grub.cfg").write_text(GRUB_CFG.replace("@EXTRA@", "s3test=smp" if AFTER_S3 else ""))
     subprocess.run(["grub-mkrescue", "--compress=xz", "-o", work / "s.iso", work / "iso"], check=True,
                    capture_output=True)
     shutil.copy(CODE.with_name("OVMF_VARS_4M.fd"), work / "vars.fd")
     sock = work / "com1"
+    # OVMF does not jump to the waking vector; SeaBIOS does (s3-cycle-smoke.sh).
+    firmware = [] if AFTER_S3 else ["-drive", f"if=pflash,format=raw,readonly=on,file={CODE}",
+                                    "-drive", f"if=pflash,format=raw,file={work / 'vars.fd'}"]
     qemu = subprocess.Popen(
         ["qemu-system-x86_64", "-machine", "q35,accel=kvm:tcg", "-cpu", "max", "-smp", "4", "-m", "1024M",
          "-display", "none", "-monitor", "none", "-no-reboot", "-serial", f"unix:{sock},server=on,wait=on",
-         "-drive", f"if=pflash,format=raw,readonly=on,file={CODE}",
-         "-drive", f"if=pflash,format=raw,file={work / 'vars.fd'}",
+         "-qmp", f"unix:{work / 'qmp'},server=on,wait=off", *firmware,
          "-drive", f"file={work / 's.iso'},index=2,media=cdrom,readonly=on,format=raw", "-boot", "d"])
     try:
         for _ in range(100):
@@ -98,6 +121,21 @@ def run(work: Path) -> int:
         if not con.wait(rb'created task .*name="serial-input"', LIMIT):
             print("serial-paste: FAIL -- the input pump never started")
             return 1
+        if AFTER_S3:
+            if not con.wait(rb"\[suspend\] entering S3", LIMIT):
+                print("serial-paste: FAIL -- the machine never entered S3")
+                return 1
+            for _ in range(100):
+                if qmp(work / "qmp", "query-status").get("status") == "suspended":
+                    break
+                time.sleep(0.1)
+            else:
+                print("serial-paste: FAIL -- QEMU never reported the machine suspended")
+                return 1
+            qmp(work / "qmp", "system_wakeup")
+            if not con.wait(rb"\[suspend\] resumed from S3", 60):
+                print("serial-paste: FAIL -- the machine never resumed")
+                return 1
         # Let the boot chatter finish; two heartbeats is well past it.
         con.wait(rb"(?s)(heartbeat_beat_ticks.*){3}", 60)
 

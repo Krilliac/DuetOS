@@ -285,8 +285,8 @@ each per pass so neither starves the other, never echoes, waits 60 s per
 attempt, and ends on an empty line or Ctrl-C. A COM1 line-status register
 that reads 0xFF (no UART at 0x3F8, the floating bus) is never data, so a
 machine without COM1 still answers on the keyboard. The COM1 read is
-`arch::SerialReadByteNonblocking` (the serial-input pump's own read, with
-the 0xFF test in `SerialLsrRxReady`), shared with the image guard prompt.
+`arch::SerialReadByteNonblocking` (with the 0xFF test in `SerialLsrRxReady`
+that the serial-input pump uses too), shared with the image guard prompt.
 Keys buffered before the prompt are flushed until the PS/2 ring is empty
 (`Ps2KeyboardRawPending`), so a key release in the queue does not stop
 the flush and leave later keys to leak into the passphrase.

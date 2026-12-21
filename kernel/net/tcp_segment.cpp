@@ -1936,7 +1936,7 @@ void HandleListenSyn(u32 listener_idx, const NetInterfaceSnapshot& interface, co
     const TcbId parent_id = MakeId(listener_idx, parent.generation);
     ResetTcbStorage(child);
     child.generation = gen;
-    child.in_use = true;
+    MarkTcbLive(child);
     child.initializing = true;
     sync::SpinLockRelease(g_tcb_lock, lock_flags);
     if (!AllocTcbBuffers(child))
@@ -2044,7 +2044,7 @@ void HandleListenSynV6(u32 listener_idx, const NetInterfaceSnapshot& interface, 
     const TcbId parent_id = MakeId(listener_idx, parent.generation);
     ResetTcbStorage(child);
     child.generation = gen;
-    child.in_use = true;
+    MarkTcbLive(child);
     child.initializing = true;
     sync::SpinLockRelease(g_tcb_lock, lock_flags);
     if (!AllocTcbBuffers(child))
