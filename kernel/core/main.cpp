@@ -759,6 +759,7 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     // the per-CPU topology table is complete. Pick a cluster-id
     // rule (NUMA-node, package, or single) and propagate to PerCpu.
     duetos::cpu::TopologyAssignClusters();
+    duetos::sched::SchedPlacementInit();
     duetos::cpu::TopologyDump();
 
     // Post-SMP live S3 suspend/resume self-test (`s3test=smp`): proves APs

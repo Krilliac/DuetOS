@@ -5,7 +5,7 @@
 /*
  * DuetOS - scheduler load decisions, as pure functions.
  *
- * When a CPU runs its balance pass. No kernel state, no locks, no libc:
+ * When a CPU runs its balance pass, and which idle CPU a woken task goes to. No kernel state, no locks, no libc:
  * sched.cpp feeds these from per-CPU data and tests/host/test_sched_load_policy.cpp
  * drives them with tables.
  */
@@ -32,6 +32,65 @@ constexpr u64 BalancePeriodIndex(u64 now, u32 cpu_id, u64 period)
 constexpr bool BalanceDue(u64 period_index, u64 last_period_index, bool forced)
 {
     return forced || period_index != last_period_index;
+}
+
+inline constexpr u32 kNoIdleCpu = ~0u;
+
+/// What wake placement knows. Bit N of a mask is CPU N.
+struct WakePlacement
+{
+    u32 prev_cpu;          // CPU the task last ran on
+    u32 idle;              // CPUs running their idle task with nothing queued
+    u32 allowed;           // CPUs the task may run on
+    u32 cluster;           // CPUs in prev_cpu's cluster
+    u32 efficiency;        // E-cores of a hybrid part, 0 elsewhere
+    const u32* core_mates; // [32] for each CPU, the other CPUs of its physical core
+};
+
+/// First set bit of `mask` above `after`, wrapping round; `mask` is not 0.
+/// Starting behind the previous CPU spreads wakes instead of filling CPU 0.
+constexpr u32 NextCpuAfter(u32 mask, u32 after)
+{
+    const u32 above = (after >= 31u) ? 0u : (mask & (~0u << (after + 1u)));
+    return static_cast<u32>(__builtin_ctz((above != 0u) ? above : mask));
+}
+
+/// Idle CPU to wake a task on, kNoIdleCpu when every allowed CPU is busy.
+///
+/// Order: the previous CPU (its caches are warm); a CPU whose whole physical
+/// core is idle, in the same cluster; any idle CPU in the cluster; then the
+/// same two outside it. Within a step a P-core is taken before an E-core.
+constexpr u32 PickIdleCpu(const WakePlacement& w)
+{
+    const u32 idle = w.idle & w.allowed;
+    if (idle == 0u)
+    {
+        return kNoIdleCpu;
+    }
+    if (w.prev_cpu < 32u && ((idle >> w.prev_cpu) & 1u) != 0u)
+    {
+        return w.prev_cpu;
+    }
+    u32 whole_core = 0u;
+    for (u32 rest = idle; rest != 0u; rest &= rest - 1u)
+    {
+        const u32 cpu = static_cast<u32>(__builtin_ctz(rest));
+        // A mate the task may not use still tells whether the core is idle.
+        if ((w.core_mates[cpu] & ~w.idle) == 0u)
+        {
+            whole_core |= 1u << cpu;
+        }
+    }
+    const u32 steps[4] = {whole_core & w.cluster, idle & w.cluster, whole_core, idle};
+    for (const u32 step : steps)
+    {
+        if (step != 0u)
+        {
+            const u32 performance = step & ~w.efficiency;
+            return NextCpuAfter((performance != 0u) ? performance : step, w.prev_cpu);
+        }
+    }
+    return kNoIdleCpu;
 }
 
 } // namespace duetos::sched::load

@@ -41,11 +41,13 @@ Three scheduler paths consume `cluster_id`:
    ```
 
 2. **Wake placement** (`PickClusterPlacement`, on every Normal-band
-   wake-side enqueue). Routes from the task's `last_cpu` to the
-   least-loaded peer in the same cluster when `last_cpu.runq_normal_len
-   - peer.runq_normal_len ≥ kClusterPlacementMargin (2)`. Cross-cluster
-   peers are skipped; cross-cluster routing is the work-stealing
-   pass-1 fallback's job.
+   wake-side enqueue). An idle CPU always wins: `last_cpu`, then a
+   wholly idle core and any idle CPU in its cluster, then the same
+   outside the cluster. With every allowed CPU busy it routes from
+   `last_cpu` to the least-loaded peer in the same cluster when the load
+   differs by `≥ kClusterPlacementMargin (2)`. `SchedPlacementInit`
+   turns the topology into the CPU sets this uses, right after
+   `TopologyAssignClusters`.
 
 3. **Periodic active load balancing** (`PeriodicBalanceTick`, fired
    from every CPU's timer tick once per `kBalancePeriodTicks`,
@@ -56,8 +58,8 @@ Three scheduler paths consume `cluster_id`:
 
 4. **SMT-aware placement** (`EffectiveLoad`, consumed by
    `PickClusterPlacement` and `PickBalanceVictim`). Effective load =
-   `runq_normal_len + kSmtSiblingPenalty (2)` when a CPU's SMT sibling
-   already has Normal-band work, else the raw length. Set equal to
+   Normal tasks on the CPU, queued and running, `+ kSmtSiblingPenalty
+   (2)` when a CPU's SMT sibling already has Normal-band work. Set equal to
    `kClusterPlacementMargin` so a fully-idle physical core always wins
    placement over an SMT sibling of a busy core with the same
    no-oscillation equilibrium. **`StealNormalFromPeer` is intentionally
@@ -66,8 +68,7 @@ Three scheduler paths consume `cluster_id`:
    situation — weighting it would only risk the byte-for-byte non-SMT
    ordering invariant for zero benefit. On non-SMT / undecoded CPUs
    (`core_group == kTopologyUnknownCoreGroup` or `smt_sibling_count ==
-   0`) `EffectiveLoad` returns the raw length verbatim, so every
-   decision stays byte-for-byte identical to the pre-SMT scheduler.
+   0`) `EffectiveLoad` adds no penalty.
 
 No new locks. `g_sched_lock` still covers all per-CPU runqueue access. `cluster_id` is a `u16` field on `cpu::PerCpu`, appended past the syscall-stub-relevant offsets (`kPerCpuKernelRsp = 32`, `kPerCpuUserRspScratch = 40` are guarded by `static_assert`s in `kernel/cpu/percpu.h`).
 

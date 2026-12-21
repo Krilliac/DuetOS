@@ -844,6 +844,12 @@ void DumpCurrentTaskSyscallTrail();
 /// self-tests when DUETOS_BOOT_SELFTESTS is on.
 void SyscallTrailSelfTest();
 
+/// Read the final CPU topology into the sets wake placement works with (threads
+/// of one core, clusters, E-cores). Call once, on the boot CPU, right after
+/// cpu::TopologyAssignClusters. Takes g_sched_lock. Until then every CPU is
+/// treated as a core of its own.
+void SchedPlacementInit();
+
 /// Boot-time check: verify the periodic-balance decision function
 /// against synthetic per-CPU queue lengths. Saves and restores
 /// every CPU's `runq_normal_len` under `g_sched_lock` so concurrent

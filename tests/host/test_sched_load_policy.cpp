@@ -85,10 +85,89 @@ void TestBalanceCadence()
     EXPECT_EQ(load::BalancePeriodIndex(123, 4, 0), 0u);
 }
 
+// Four cores of two threads: CPU n pairs with n ^ 1.
+constexpr u32 kPairs[32] = {1u << 1, 1u << 0, 1u << 3, 1u << 2, 1u << 5, 1u << 4, 1u << 7, 1u << 6};
+constexpr u32 kNoMates[32] = {};
+constexpr u32 kAll = ~0u;
+
+void TestPickIdleCpu()
+{
+    struct Row
+    {
+        const char* what;
+        load::WakePlacement in;
+        u32 want;
+    };
+    const Row rows[] = {
+        {"previous CPU idle: stay", {2, 0xFF, kAll, kAll, 0, kPairs}, 2},
+        {"previous CPU idle, sibling busy: still stay", {2, 0xF7, kAll, kAll, 0, kPairs}, 2},
+        {"previous CPU runs a hog, nothing queued: leave it", {2, 0xF0, kAll, kAll, 0, kPairs}, 4},
+        {"idle sibling of a busy core loses to an idle core", {0, 0x32, kAll, kAll, 0, kPairs}, 4},
+        {"only a sibling is idle: take it", {0, 0x02, kAll, kAll, 0, kPairs}, 1},
+        {"search wraps past the last CPU", {6, 0x03, kAll, kAll, 0, kPairs}, 0},
+        {"nothing idle", {3, 0, kAll, kAll, 0, kPairs}, load::kNoIdleCpu},
+        {"idle CPUs all forbidden", {3, 0xF0, 0x0F, kAll, 0, kPairs}, load::kNoIdleCpu},
+        {"previous CPU idle but forbidden", {4, 0xF0, 0xC0, kAll, 0, kPairs}, 6},
+        {"idle sibling the task may not use still counts as idle", {0, 0x34, 0x14, kAll, 0, kPairs}, 4},
+        {"idle thread in the cluster beats an idle core outside", {0, 0xF2, kAll, 0x0F, 0, kPairs}, 1},
+        {"no idle CPU in the cluster: go outside", {0, 0xE0, kAll, 0x0F, 0, kPairs}, 6},
+        {"P-core before E-core", {0, 0x3C, kAll, kAll, 0x0C, kNoMates}, 4},
+        {"only E-cores idle: use one", {0, 0x0C, kAll, kAll, 0x0C, kNoMates}, 2},
+        {"unknown previous CPU", {~0u, 0x06, kAll, kAll, 0, kNoMates}, 1},
+        {"CPU 31", {0, 1u << 31, kAll, kAll, 0, kNoMates}, 31},
+        {"after CPU 31", {31, 1u << 5, kAll, kAll, 0, kNoMates}, 5},
+    };
+    for (const Row& r : rows)
+    {
+        const u32 got = load::PickIdleCpu(r.in);
+        if (got != r.want)
+        {
+            std::fprintf(stderr, "%s:%d: FAIL: %s: got %u, want %u\n", __FILE__, __LINE__, r.what, got, r.want);
+            ++::duetos_host_test::failure_count();
+        }
+    }
+
+    // Whatever the masks, the answer is idle and allowed, and there is an
+    // answer whenever such a CPU exists.
+    u32 seed = 1;
+    const auto next = [&seed]
+    {
+        seed = static_cast<u32>((static_cast<std::uint64_t>(seed) * 48271u) % 2147483647u);
+        return seed;
+    };
+    for (u32 i = 0; i < 20000; ++i)
+    {
+        const load::WakePlacement w = {next() % 33u, next(), next(), next(), next(), kPairs};
+        const u32 got = load::PickIdleCpu(w);
+        const u32 usable = w.idle & w.allowed;
+        if (usable == 0)
+        {
+            EXPECT_EQ(got, load::kNoIdleCpu);
+        }
+        else
+        {
+            EXPECT_TRUE(got < 32u && ((usable >> got) & 1u) != 0u);
+        }
+    }
+
+    // Successive wakes from one busy CPU, each claiming the CPU it got, land
+    // on different cores before any core gets a second task.
+    u32 idle = 0xFC;
+    u32 cores = 0;
+    for (u32 i = 0; i < 3; ++i)
+    {
+        const u32 got = load::PickIdleCpu({0, idle, kAll, kAll, 0, kPairs});
+        idle &= ~(1u << got);
+        cores |= 1u << (got / 2);
+    }
+    EXPECT_EQ(cores, 0b1110u);
+}
+
 } // namespace
 
 int main()
 {
     TestBalanceCadence();
+    TestPickIdleCpu();
     return duetos_host_test::finish_main("sched_load_policy");
 }

@@ -25,11 +25,11 @@ thread with its own 64 KiB stack on the spawning CPU's runqueue. Sleep
 / wait queues / mutexes layer on top.
 
 Cross-CPU work routing: every Task carries a `last_cpu` field updated
-on every `Schedule()` switch-in. `RunqueuePush(t)` enqueues on
-`t->last_cpu`'s runqueue (cache affinity) and fires a reschedule-IPI
-(vector `0xF8`, see `arch::SmpSendReschedIpi`) at the target CPU when
-it's not the current one — wake-to-run latency drops from ~10 ms (next
-tick) to microseconds.
+on every `Schedule()` switch-in. `RunqueuePush(t)` picks a CPU for a
+woken task (see **Wake placement** below), enqueues it there and fires a
+reschedule-IPI (vector `0xF8`, see `arch::SmpSendReschedIpi`) at the
+target CPU when it's not the current one — wake-to-run latency drops
+from ~10 ms (next tick) to microseconds.
 
 Idle CPUs steal: when `RunqueuePopRunnable` finds the local runqueue
 empty, `StealNormalFromPeer` walks peer CPUs round-robin and lifts one
@@ -241,6 +241,23 @@ affinity-pinned to their owning CPU. A residual heavy-churn SMP
 double-run remains — see the Roadmap entry "SMP task double-run
 under heavy scheduler churn".
 
+**Wake placement** (`PickClusterPlacement`): a woken task goes to an
+idle CPU if its affinity allows one. `load::PickIdleCpu`
+(`kernel/sched/sched_load_policy.h`) tries, in this order:
+
+1. the CPU it last ran on, whose caches are warm;
+2. a CPU in the same cluster whose whole physical core is idle;
+3. any idle CPU in the same cluster;
+4. the same two steps outside the cluster.
+
+Within a step P-cores come before E-cores, and the search starts behind
+the last CPU so wakes spread. "Idle" is `g_cpus_idle`: the CPU runs its
+idle task and nothing is queued on it. Queueing a task takes the CPU out
+of the set, so two wakes in a row do not pick the same one. Queue length
+alone is not enough, because a CPU busy with one task has an empty queue.
+When no allowed CPU is idle, the last CPU keeps the task unless a peer in
+its cluster has `kClusterPlacementMargin` (2) less load.
+
 **Work-stealing**: when `RunqueuePopRunnable` finds the local
 runqueue empty, `StealNormalFromPeer` walks peer CPUs round-robin
 (starting from `cpu_id+1`) and lifts the head of the first non-empty
@@ -298,9 +315,10 @@ mask narrows migrates at its next reschedule, not instantly (no
 cross-CPU preemption kick in v0). `SchedSetAffinity(t, cpu)` remains
 as a one-CPU convenience wrapper over `SchedSetAffinityMask`.
 
-**SMT-aware placement**: `EffectiveLoad(p)` returns `p->runq_normal_len`
-plus `kSmtSiblingPenalty` (2) when an SMT sibling of `p` (a CPU with
-the same `cpu::Topology::core_group`) already has Normal-band work.
+**SMT-aware placement**: `EffectiveLoad(p)` returns the Normal tasks on
+`p`, queued and running, plus `kSmtSiblingPenalty` (2) when an SMT
+sibling of `p` (a CPU with the same `cpu::Topology::core_group`) already
+has Normal-band work, queued or running.
 `PickClusterPlacement` and `PickBalanceVictim` compare effective load
 instead of raw length, so under light load runnable threads spread
 across distinct physical cores before two land on the SMT siblings of
@@ -313,8 +331,7 @@ is going idle), so giving it work can never produce a two-on-one-core
 result, and weighting it would only risk the byte-for-byte non-SMT
 ordering invariant. On non-SMT / undecoded CPUs the penalty is always
 0 (`core_group == kTopologyUnknownCoreGroup` or `smt_sibling_count ==
-0`), so every decision is byte-for-byte identical to the pre-SMT
-scheduler. The default QEMU smoke topology exposes SMT
+0`). The default QEMU smoke topology exposes SMT
 (`-smp 4,sockets=1,cores=2,threads=2`); `DUETOS_SMP=4` reproduces the
 flat non-SMT boot.
 
@@ -336,7 +353,9 @@ Boot self-tests (Phase::Userland): `sched-loadbalance-selftest`
 verifies the balancer decision function — same-cluster scoping, margin
 threshold, UP short-circuit. `sched-apbalance-selftest` runs real tasks
 on two APs: every CPU must run a periodic pass and consume a forced one,
-and a busy AP must pull a task from a busier peer. The pure decisions
+and a busy AP must pull a task from a busier peer.
+`sched-wakeidle-selftest` wakes a task from a busy CPU 20 times and
+counts how often it lands on another one; it SKIPs below 3 CPUs. The pure decisions
 are tabled in `tests/host/test_sched_load_policy.cpp`. `smt-placement-selftest` verifies the
 `EffectiveLoad` sibling penalty, that `PickClusterPlacement` prefers a
 fully-idle physical core over an SMT sibling of a busy core, the
