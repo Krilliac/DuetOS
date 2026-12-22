@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "../../tools/vmm/src/debug/breakpoints.h"
+#include "../../tools/vmm/src/debug/gdb_watch.h"
 
 using namespace duetos::vmm::debug;
 
@@ -420,6 +421,43 @@ void SteppedPushfSavesNoTrapFlag()
     EXPECT_EQ(int(g.ram[0x2599]), 0x02);
 }
 
+// The stub reports a stop under the mutex that also guards the look for ^C.
+// Held during the wait and taken again right after, it kept the reporting
+// thread out for minutes: std::mutex is not fair.
+void LookingForCtrlCDoesNotHoldTheSocket()
+{
+    struct Mutex
+    {
+        bool held = false;
+        bool try_lock() { return held ? false : (held = true); }
+        void lock() { held = true; }
+        void unlock() { held = false; }
+    } socket;
+    int looks = 0;
+    const auto look = [&]
+    {
+        EXPECT_TRUE(socket.held);
+        ++looks;
+    };
+    const auto wait = [&](bool readable)
+    {
+        return [&socket, readable]
+        {
+            EXPECT_FALSE(socket.held);
+            return readable;
+        };
+    };
+    EXPECT_FALSE(WatchOnce(socket, wait(false), look));
+    EXPECT_EQ(looks, 0);
+    EXPECT_TRUE(WatchOnce(socket, wait(true), look));
+    EXPECT_EQ(looks, 1);
+    EXPECT_FALSE(socket.held);
+    // The other thread is at the socket: something is there, but not for us.
+    socket.held = true;
+    EXPECT_TRUE(WatchOnce(socket, [] { return true; }, look));
+    EXPECT_EQ(looks, 1);
+}
+
 } // namespace
 
 int main()
@@ -446,5 +484,6 @@ int main()
     OwnerChangesDuringAStep();
     StopBeforeTheStepRan();
     SteppedPushfSavesNoTrapFlag();
+    LookingForCtrlCDoesNotHoldTheSocket();
     return ::duetos_host_test::finish_main("vmm_breakpoints");
 }

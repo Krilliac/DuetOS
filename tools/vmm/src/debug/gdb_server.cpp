@@ -1,6 +1,7 @@
 #include "debug/gdb_server.h"
 
 #include "debug/gdb_packet.h"
+#include "debug/gdb_watch.h"
 
 #include <ws2tcpip.h>
 
@@ -249,44 +250,42 @@ void GdbServer::IrqWatcherLoop()
             std::this_thread::sleep_for(50ms);
             continue;
         }
-        // Cooperative: never block ServeStopped's RecvPacket /
-        // SendPacket. If main holds the socket lock, back off.
-        std::unique_lock<std::mutex> lk(m_socketMtx, std::try_to_lock);
-        if (!lk.owns_lock())
+        bool closed = false;
+        bool interrupt = false;
+        const bool readable = debug::WatchOnce(
+            m_socketMtx,
+            [&]
+            {
+                WSAPOLLFD pfd = {};
+                pfd.fd = m_conn;
+                pfd.events = POLLRDNORM;
+                const int r = WSAPoll(&pfd, 1, 100); // 100 ms wait
+                closed = r < 0 || (r > 0 && !(pfd.revents & POLLRDNORM));
+                return r > 0 && !closed;
+            },
+            [&]
+            {
+                if (m_inServeStopped.load()) return; // stopped meanwhile: not ours to read
+                char c = 0;
+                closed = recv(m_conn, &c, 1, MSG_PEEK) <= 0;
+                if (closed || c != '\x03') return;
+                // Consume the \x03 byte so ServeStopped's own \x03 handler
+                // doesn't double-fire after we report the stop.
+                recv(m_conn, &c, 1, 0);
+                m_irqPending.store(true);
+                interrupt = true;
+            });
+        if (closed) return; // socket dead — let dtor join us
+        if (interrupt)
         {
-            std::this_thread::sleep_for(10ms);
-            continue;
+            if (m_onInterrupt) m_onInterrupt();
         }
-        WSAPOLLFD pfd = {};
-        pfd.fd = m_conn;
-        pfd.events = POLLRDNORM;
-        const int r = WSAPoll(&pfd, 1, 100); // 100 ms wait
-        if (m_irqShutdown.load()) return;
-        if (r <= 0) continue;
-        if (!(pfd.revents & POLLRDNORM)) continue;
-        char c = 0;
-        const int n = recv(m_conn, &c, 1, MSG_PEEK);
-        if (n <= 0) return; // socket dead — let dtor join us
-        if (c != '\x03')
+        else
         {
-            // Stray byte while guest is running. gdb shouldn't send
-            // packets while waiting for a stop reply, but if it does
-            // we leave the byte for the next ServeStopped read. Drop
-            // the lock and yield so main can drain it on the next
-            // stop without us spinning here.
-            lk.unlock();
-            std::this_thread::sleep_for(50ms);
-            continue;
+            // Not readable: the poll has waited already. Any other byte is
+            // for the main thread's next read; do not spin on it.
+            std::this_thread::sleep_for(readable ? 50ms : 0ms);
         }
-        // Consume the \x03 byte so ServeStopped's own \x03 handler
-        // doesn't double-fire after we report the stop.
-        recv(m_conn, &c, 1, 0);
-        m_irqPending.store(true);
-        // Drop the lock BEFORE the callback — Partition::CancelRun
-        // doesn't touch the socket, but keeping the lock released
-        // means a slow callback can't stall main thread I/O.
-        lk.unlock();
-        if (m_onInterrupt) m_onInterrupt();
     }
 }
 
