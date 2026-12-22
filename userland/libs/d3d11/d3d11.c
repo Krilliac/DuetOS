@@ -494,7 +494,7 @@ static D11_COLD int d11_tex_encode(ID3D11Texture2DImpl* t)
         {2, 4, D11_COMP_F32},  {6, 3, D11_COMP_F32},  {10, 4, D11_COMP_F16}, {11, 4, D11_COMP_U16},
         {16, 2, D11_COMP_F32}, {24, 0, D11_COMP_U10}, {26, 0, D11_COMP_F11}, {34, 2, D11_COMP_F16},
         {35, 2, D11_COMP_U16}, {41, 1, D11_COMP_F32}, {49, 2, D11_COMP_U8},  {54, 1, D11_COMP_F16},
-        {56, 1, D11_COMP_U16}, {61, 1, D11_COMP_U8},
+        {56, 1, D11_COMP_U16}, {61, 1, D11_COMP_U8},  {65, 1, D11_COMP_U8},
     };
     UINT k = 0u;
     while (k < (UINT)(sizeof(kFormats) / sizeof(kFormats[0])) && kFormats[k].format != t->format)
@@ -503,6 +503,7 @@ static D11_COLD int d11_tex_encode(ID3D11Texture2DImpl* t)
         return 0;
     const UINT type = kFormats[k].type, comps = kFormats[k].comps;
     const UINT size = type == D11_COMP_U8 ? 1u : (type == D11_COMP_F32 ? 4u : 2u);
+    const UINT first = t->format == 65u ? 3u : 0u; /* A8 holds the alpha channel, all others start at red */
     DWORD code[256];
     for (UINT v = 0u; v < 256u; ++v)
         code[v] = d11_encode_unorm8(type, v);
@@ -525,7 +526,7 @@ static D11_COLD int d11_tex_encode(ID3D11Texture2DImpl* t)
             }
             for (UINT c = 0u; c < comps; ++c)
                 for (UINT i = 0u; i < size; ++i)
-                    *out++ = (BYTE)(code[rgba[c]] >> (8u * i));
+                    *out++ = (BYTE)(code[rgba[first + c]] >> (8u * i));
         }
     }
     return 1;

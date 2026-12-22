@@ -16,9 +16,8 @@
  * Ownership: firmware that handles AER itself says so with FIRMWARE_FIRST
  * in an HEST AER entry; then nothing here is read or written. A HEST that
  * cannot be walked counts the same way.
- * GAP: _OSC is never evaluated (the AML interpreter has no CreateDWordField),
- * so control of AER is not formally requested -- revisit with hot-plug or
- * AER interrupts.
+ * GAP: _OSC is not evaluated, so control of AER is not formally requested --
+ * revisit with hot-plug or AER interrupts, which need that request.
  *
  * Context: `PciAerPoll` runs on the heartbeat thread only (the sole writer).
  * `PciAerCountsFor` is lock-free, any context. The `aer` helpers below are

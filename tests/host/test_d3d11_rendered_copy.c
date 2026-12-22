@@ -150,6 +150,13 @@ static void check_readback(void)
     W2A_EXPECT(m.data[0] == 0xF8 && m.data[1] == 0x37 && m.data[2] == 0 && m.data[3] == 0);
     tx_Release(t);
 
+    /* A8 is the alpha channel, not red. */
+    t = texture(3, 2, 65, NULL);
+    clear(t, 1, 0, 0, 127.5f / 255.0f);
+    W2A_EXPECT(ctx_Map(g_rig_ctx, t, 0, D3D11_MAP_READ, 0, &m) == DX_S_OK);
+    W2A_EXPECT(m.data && m.data[0] == 0x7F && m.data[m.row_pitch + 2u] == 0x7F);
+    tx_Release(t);
+
     /* No conversion to B5G6R5: say so instead of returning zeros. */
     t = texture(4, 4, 85, NULL);
     W2A_EXPECT(ctx_Map(g_rig_ctx, t, 0, D3D11_MAP_READ, 0, &m) == DX_S_OK);

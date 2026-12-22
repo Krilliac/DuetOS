@@ -19405,7 +19405,7 @@ Rejected:
 
 - **Decision:** `PciAerPoll` reads and clears AER status from the heartbeat and only reports (log line, ereport, Device Manager count). AER is left alone when an HEST AER entry asks for firmware-first handling or the HEST cannot be walked. `_OSC` is not evaluated.
 - **Why:** a failing drive, riser or slot shows up as link errors first. Polling needs no vector, no root-port setup and no AML, and writes nothing but the status bits it just reported.
-- **Revisit when:** the AML interpreter gains `CreateDWordField` (then request AER control through `_OSC`), or PCIe hot-plug or AER interrupts are added, which need that request.
+- **Revisit when:** now possible: the AML interpreter has `CreateDWordField` in method bodies since 2026-12-22, so AER control can be requested through `_OSC` (not done yet). Needed at the latest when PCIe hot-plug or AER interrupts are added, which need that request.
 
 Rejected:
 - Treating the presence of an `_OSC` method as "firmware keeps AER": nearly every PCIe machine, QEMU's q35 included, has one, so nothing would ever be reported.
@@ -19447,11 +19447,11 @@ Rejected:
 
 - **Decision:** `DmaAliasResolve` takes the segment's root buses, read once from the ACPI host bridges (`AcpiPciRootBuses`). A bridge whose bus window reaches another root bus is `Untrusted`. When the machine has several host bridges and one bus number is unknown, every id a bridge rewrites is refused; a function that keeps its own id still attaches.
 - **Why:** a type-1 function on root bus 0 that names root bus 0x40 as its secondary is that bus's only claimant and looks like a real bridge in config space, so it received the DMA mappings of every function there.
-- **Revisit when:** the AML namespace table grows past 512 objects or its walker enters `If` blocks; the "one host bridge found" case can then be trusted on large firmware.
+- **Revisit when:** the AML walker can evaluate conditions (since 2026-12-22 the table holds 8192 objects, and `If` bodies are skipped instead of ending the walk); the "one host bridge found" case can then be trusted on large firmware.
 
 Rejected:
 - Dropping the forged claim and letting the victim attach with its own id. The topology is then known to be hostile or misread; every other bad claim is refused as well.
-- `_CRS` before `_BBN` (the Linux order). The v0 interpreter has no `CreateWordField`, so a `_CRS` method that patches its template would report the unpatched range, usually bus 0. `_CRS` is read when `_BBN` is absent, unreadable or 0.
+- `_CRS` before `_BBN` (the Linux order). `_CRS` is often a method that patches a template; when this was decided the interpreter had no `CreateWordField` and would have reported the unpatched range, usually bus 0. It has one since 2026-12-22, but `_BBN` stays first because one integer needs less of the interpreter. `_CRS` is read when `_BBN` is absent, unreadable or 0.
 - Treating a full namespace table as "root buses unknown" on a machine with one host bridge. Real firmware often declares more than 512 objects, and conventional slots on single-root boards would stop working under `iommu=strict`.
 - Root buses from the ECAM sweep (buses no bridge claims). A forged claim removes its victim from exactly that list.
 
