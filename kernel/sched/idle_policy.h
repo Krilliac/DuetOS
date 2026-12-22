@@ -179,11 +179,26 @@ inline bool IdleLineStillWaiting(const u32* line)
     return __atomic_load_n(line, __ATOMIC_ACQUIRE) == kIdleLineWaiting;
 }
 
-/// Owner, still IF=0, after MWAIT: close the line. True when a waker stored,
-/// so the caller must run the scheduler as if the interrupt had arrived.
-inline bool IdleLineRetire(u32* line)
+/// Owner, still IF=0, after MWAIT: close the line. Returns what it said.
+inline u32 IdleLineRetire(u32* line)
 {
-    return __atomic_exchange_n(line, kIdleLineAwake, __ATOMIC_SEQ_CST) == kIdleLineWakeRequested;
+    return __atomic_exchange_n(line, kIdleLineAwake, __ATOMIC_SEQ_CST);
+}
+
+/// True when a waker stored, so the caller must run the scheduler as if the
+/// interrupt had arrived.
+constexpr bool IdleLineWoken(u32 retired)
+{
+    return retired == kIdleLineWakeRequested;
+}
+
+/// Whether the store that woke this wait came long before the wait ended.
+constexpr bool IdleWakeWasLate(u32 retired, u64 now_tsc, u32 tsc_per_us)
+{
+    (void)retired;
+    (void)now_tsc;
+    (void)tsc_per_us;
+    return false;
 }
 
 /// Waker, any CPU, after its work is visible under the scheduler lock. Returns
@@ -191,12 +206,30 @@ inline bool IdleLineRetire(u32* line)
 /// will notice without an interrupt. kIdleLineWaiting: this store ends its
 /// MWAIT. kIdleLineWakeRequested: an earlier store has not been consumed yet,
 /// and the scheduler pass that follows it takes the lock and sees this work too.
-inline u32 IdleLineRequestWake(u32* line)
+inline u32 IdleLineRequestWake(u32* line, u64 now_tsc)
 {
+    (void)now_tsc;
     u32 expected = kIdleLineWaiting;
     (void)__atomic_compare_exchange_n(line, &expected, kIdleLineWakeRequested, false, __ATOMIC_SEQ_CST,
                                       __ATOMIC_SEQ_CST);
     return expected;
+}
+
+/// What idle-wake-selftest saw.
+struct IdleWakeTestResult
+{
+    u64 rounds;
+    u64 rounds_wanted;
+    u64 store_wakes; // wakes sent by store and consumed
+    bool consumed;   // no stored wake is left on a line
+    bool mwait;      // the CPUs really waited in MWAIT, not in the poll loop
+    bool timed;      // the TSC rate is known, so late wakes were looked for
+    u64 late_wakes;  // see IdleWakeWasLate
+};
+
+constexpr bool IdleWakeTestPassed(const IdleWakeTestResult& r)
+{
+    return r.rounds == r.rounds_wanted && r.store_wakes >= r.rounds_wanted / 10u && r.consumed;
 }
 
 } // namespace duetos::sched

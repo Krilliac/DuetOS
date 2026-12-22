@@ -204,7 +204,7 @@ void IdleEnter()
         else
             WaitOnLine(me, self);
     }
-    if (IdleLineRetire(&me.line))
+    if (IdleLineWoken(IdleLineRetire(&me.line)))
     {
         __atomic_fetch_add(&me.store_wakes, 1, __ATOMIC_RELAXED);
         self->need_resched = true; // what the reschedule interrupt would have set
@@ -224,7 +224,7 @@ bool IdleWakeByStore(u32 cpu_id)
     // one interrupt, never a wake.
     if (__atomic_load_n(line, __ATOMIC_RELAXED) == kIdleLineAwake)
         return false;
-    const u32 before = IdleLineRequestWake(line);
+    const u32 before = IdleLineRequestWake(line, time::ReadTsc());
     if (before == kIdleLineWaiting)
     {
         const u32 self = cpu::CurrentCpuIdOrBsp(); // a statistic: any CPU's slot will do

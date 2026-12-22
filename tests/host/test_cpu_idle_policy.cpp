@@ -245,7 +245,7 @@ void TestNoLostWake()
                     }
                     std::this_thread::yield();
                 }
-                const bool woken = IdleLineRetire(&line);
+                const bool woken = IdleLineWoken(IdleLineRetire(&line));
                 retired_with_wake += woken ? 1u : 0u;
                 const bool interrupted = irq.exchange(false);
                 if (woken || interrupted) // the scheduler pass
@@ -257,7 +257,7 @@ void TestNoLostWake()
     for (; posted < kRounds && !lost.load(); ++posted)
     {
         work.fetch_add(1);
-        if (IdleLineRequestWake(&line))
+        if (IdleLineRequestWake(&line, posted * 0x123456789ull))
             ++stores;
         else
             irq.store(true);
@@ -276,6 +276,84 @@ void TestNoLostWake()
     EXPECT_TRUE(stores > kRounds / 100); // the store path really ran
 }
 
+constexpr u32 kTscPerUs = 3000;
+
+// One wait whose waker stores at `stored` and whose owner is back at `back`.
+bool WaitIsLate(u64 stored, u64 back)
+{
+    u32 line = kIdleLineAwake;
+    IdleLinePublish(&line);
+    EXPECT_EQ(IdleLineRequestWake(&line, stored), kIdleLineWaiting);
+    EXPECT_FALSE(IdleLineStillWaiting(&line));
+    EXPECT_EQ(IdleLineRequestWake(&line, stored + 1), kIdleLineWakeRequested);
+    const u32 retired = IdleLineRetire(&line);
+    EXPECT_TRUE(IdleLineWoken(retired));
+    EXPECT_EQ(IdleLineRequestWake(&line, stored), kIdleLineAwake);
+    return IdleWakeWasLate(retired, back, kTscPerUs);
+}
+
+// A store that does not end the MWAIT is found by its age: the wait then lasts
+// until the next tick, up to 10 ms.
+void TestLateWake()
+{
+    // The clock values include ones where the stamp on the line wraps.
+    for (const u64 t : {u64(0), u64(1) << 20, u64(0xFFFFFFFFF0), ~u64(0) - 50000, u64(0x123456789ABCDEF)})
+    {
+        EXPECT_FALSE(WaitIsLate(t, t));
+        EXPECT_FALSE(WaitIsLate(t, t + 2ull * kTscPerUs));
+        EXPECT_FALSE(WaitIsLate(t, t + 890ull * kTscPerUs)); // the slowest exit, package C8
+        EXPECT_TRUE(WaitIsLate(t, t + 1100ull * kTscPerUs));
+        EXPECT_TRUE(WaitIsLate(t, t + 9900ull * kTscPerUs));
+        // Two CPUs' clocks may differ by a few cycles. By more than the limit
+        // no wake can be judged, and that must not read as "in time".
+        EXPECT_FALSE(WaitIsLate(t, t - 100));
+        EXPECT_TRUE(WaitIsLate(t, t - 5000ull * kTscPerUs));
+    }
+
+    // A wait nobody stored to was ended by an interrupt: nothing was late.
+    u32 line = kIdleLineAwake;
+    IdleLinePublish(&line);
+    const u32 retired = IdleLineRetire(&line);
+    EXPECT_FALSE(IdleLineWoken(retired));
+    EXPECT_FALSE(IdleWakeWasLate(retired, 1ull << 40, kTscPerUs));
+}
+
+void TestSelfTestVerdict()
+{
+    // A good run on a CPU that waits in MWAIT.
+    IdleWakeTestResult r = {.rounds = 10000,
+                            .rounds_wanted = 10000,
+                            .store_wakes = 7425,
+                            .consumed = true,
+                            .mwait = true,
+                            .timed = true,
+                            .late_wakes = 0};
+    EXPECT_TRUE(IdleWakeTestPassed(r));
+    r.late_wakes = 1; // one long SMI is not a missed store
+    EXPECT_TRUE(IdleWakeTestPassed(r));
+
+    // MONITOR on the wrong line for every 8th wait: each store is consumed in
+    // the end, by the tick, and only its age gives it away.
+    r.late_wakes = 10;
+    EXPECT_FALSE(IdleWakeTestPassed(r));
+
+    // Nobody looked for late wakes: that is not a pass.
+    r.late_wakes = 0;
+    r.timed = false;
+    EXPECT_FALSE(IdleWakeTestPassed(r));
+    r.mwait = false; // the poll loop has no MWAIT to test
+    EXPECT_TRUE(IdleWakeTestPassed(r));
+
+    r.rounds = 9999;
+    EXPECT_FALSE(IdleWakeTestPassed(r));
+    r.rounds = 10000;
+    r.store_wakes = 999;
+    EXPECT_FALSE(IdleWakeTestPassed(r));
+    r.store_wakes = 1000;
+    r.consumed = false;
+    EXPECT_FALSE(IdleWakeTestPassed(r));
+}
+
 } // namespace
 
 int main()
@@ -286,5 +364,7 @@ int main()
     TestHypervisorAndSwitch();
     TestPredictor();
     TestNoLostWake();
+    TestLateWake();
+    TestSelfTestVerdict();
     return finish_main("cpu_idle_policy");
 }
