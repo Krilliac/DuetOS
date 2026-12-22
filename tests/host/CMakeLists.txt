@@ -11824,3 +11824,8 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
 )
 target_compile_definitions(test_crypto_wipe PRIVATE DUETOS_WIPE_HOST_COUNT=1)
+
+# g-native-small: ps and Task Manager list a task in a wait with no timeout.
+add_host_test(sched_enumerate)
+target_compile_definitions(test_sched_enumerate PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(sched_enumerate sched/sched.cpp "void SchedEnumerate" sched_enumerate)
