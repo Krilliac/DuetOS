@@ -1891,7 +1891,7 @@ macro(duetos_stub_dll name base_va exports)
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h")
     elseif("${name}" STREQUAL "rpcrt4")
         list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_process_exit.h")
-    elseif("${name}" STREQUAL "shlwapi")
+    elseif("${name}" MATCHES "^(shlwapi|ole32)$")
         list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h")
     elseif("${name}" MATCHES "^(winhttp|wininet)$")
         # HTTP response framing shared by the two clients.

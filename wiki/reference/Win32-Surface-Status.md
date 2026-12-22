@@ -206,7 +206,9 @@ calls have backing.
 **MISSING:** `RtlGetCurrentDirectory_U`.
 
 **GAP:** `NtCreateEvent` and `NtCreateMutant` drop `ObjectAttributes`,
-so `NtOpenEvent` / `NtOpenMutant` of that name fail. `NtSetEvent`,
+so `NtOpenEvent` / `NtOpenMutant` of that name fail. Both opens also
+report `STATUS_OBJECT_NAME_NOT_FOUND` for a name with an embedded NUL, a
+code unit above 0xFF, or more than 63 units. `NtSetEvent`,
 `NtResetEvent` and `NtReleaseMutant` always report a previous state
 of 0. The x64 `NtAllocateVirtualMemory` does not write the
 page-rounded size back, and x64 free and protect write back neither
@@ -3778,6 +3780,10 @@ supply 16 bytes (no fallback generator; same in `ole32_32`). rpcrt4
 `UuidCreate` (and `rpcrt4_32`) likewise: v4 UUID from
 `SYS_RANDOM_BYTES`, `RPC_S_UUID_NO_ADDRESS` on failure;
 `UuidCreateSequential` seeds its clock sequence/node the same way.
+`StgCreateDocfile`, `StgCreateStorageEx` and `StgOpenStorage` refuse a
+file name with a code unit above 0xFF or more than 255 bytes with
+`STG_E_INVALIDNAME`; a commit replaces the file of that name, so it is
+never masked or cut.
 `CoGetClassObject`, `CoCreateInstance{,Ex}` — REAL for
 registered in-process class factories plus built-in factory
 registrations for StdComponentCategoriesMgr / FileOpenDialog /

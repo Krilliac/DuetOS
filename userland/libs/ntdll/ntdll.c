@@ -370,9 +370,11 @@ __declspec(dllexport) NTSTATUS NtReleaseMutant(HANDLE h, long* previous_count)
  * subset only (matches kernel32 CreateMutexW path).
  * ------------------------------------------------------------------ */
 
-/* Copy the wide ObjectName into an ASCII buffer (low byte) and
- * dispatch SYS_NAMED_KOBJ_OPEN_OR_CREATE with open_only=1.
+/* Narrow the wide ObjectName to bytes and dispatch
+ * SYS_NAMED_KOBJ_OPEN_OR_CREATE with open_only=1.
  *  type: 0=mutex, 1=event, 2=semaphore.
+ * A name with an embedded NUL or a unit above 0xFF, or longer than the
+ * kernel's 63 bytes, names no object: masked or cut it would open another.
  *  Returns the type-biased handle on success, or 0 (treated as
  *  STATUS_OBJECT_NAME_NOT_FOUND by the caller) on miss / bad input.
  *
@@ -403,12 +405,15 @@ static long long ntdll_named_kobj_open(unsigned int type, void* object_attribute
         return 0;
     char name[64] = {0};
     const unsigned short wchars = (unsigned short)(oa->ObjectName->Length / 2);
-    unsigned short i = 0;
-    for (; i < wchars && i < 63; ++i)
-        name[i] = (char)(unsigned char)(oa->ObjectName->Buffer[i] & 0xFF);
-    name[i] = 0;
-    if (name[0] == 0)
+    if (wchars == 0 || wchars >= sizeof(name))
         return 0;
+    for (unsigned short i = 0; i < wchars; ++i)
+    {
+        const unsigned short unit = oa->ObjectName->Buffer[i];
+        if (unit == 0 || unit > 0xFFu)
+            return 0;
+        name[i] = (char)(unsigned char)unit;
+    }
     long long rv;
     register long long r10 __asm__("r10") = 0;
     register long long r8 __asm__("r8") = 1; /* open_only */
