@@ -324,9 +324,8 @@ static int dfm_write_back(DUETOS_FILEMAPPING* m, unsigned long long begin, unsig
         unsigned long long done = 0;
         while (done < len)
         {
-            const long long put = win32_file_xfer_at(243 /* SYS_FILE_WRITE_AT */,
-                                                     (unsigned long long)(UINT_PTR)m->file, src + done, len - done,
-                                                     off + done);
+            const long long put = win32_file_xfer_at(243 /* SYS_FILE_WRITE_AT */, (unsigned long long)(UINT_PTR)m->file,
+                                                     src + done, len - done, off + done);
             if (put <= 0)
                 break;
             done += (unsigned long long)put;
