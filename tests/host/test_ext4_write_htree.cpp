@@ -44,6 +44,7 @@ struct HostDisk
     u32 write_calls = 0u;
     u32 fail_write_at_call = 0xFFFFFFFFu;
     u32 fail_write_at_call_2 = 0xFFFFFFFFu;
+    u32 generation = 1u; // goes up when the disk is replaced
     u64 fail_read_lba = ~u64{0}; // a read covering this sector fails (device error)
     const char* name = "ram0";
 };
@@ -1343,6 +1344,41 @@ void BlockOwnedRegionAdd(u32 handle, u64 first_lba, u64 count, const char* tag)
     g_owned_regions.push_back(OwnedRegionRecord{handle, first_lba, count, tag});
 }
 
+u32 BlockDeviceGeneration(u32 handle)
+{
+    return handle < g_disk_count ? g_disks[handle].generation : 0u;
+}
+
+// As drivers/storage/block.h: expected generation 0 switches the check off.
+i32 BlockDeviceReadForGeneration(u32 handle, u32 expected, u64 lba, u32 count, void* buf)
+{
+    if (expected != 0u && expected != BlockDeviceGeneration(handle))
+        return -1;
+    return BlockDeviceRead(handle, lba, count, buf);
+}
+
+i32 BlockDeviceWriteForGeneration(u32 handle, u32 expected, u64 lba, u32 count, const void* buf)
+{
+    if (expected != 0u && expected != BlockDeviceGeneration(handle))
+        return -1;
+    return BlockDeviceWrite(handle, lba, count, buf);
+}
+
+i32 BlockDeviceFlushForGeneration(u32 handle, u32 expected)
+{
+    if (expected != 0u && expected != BlockDeviceGeneration(handle))
+        return -1;
+    return BlockDeviceFlush(handle);
+}
+
+bool BlockOwnedRegionAddForGeneration(u32 handle, u32 expected, u64 first_lba, u64 count, const char* tag)
+{
+    if (expected != 0u && expected != BlockDeviceGeneration(handle))
+        return false;
+    BlockOwnedRegionAdd(handle, first_lba, count, tag);
+    return true;
+}
+
 } // namespace duetos::drivers::storage
 
 // Fix A3: an inode freed (by another OS: the driver has no unlink) and
@@ -1586,6 +1622,45 @@ void TestExt4ListDir()
     g_disks[h].fail_read_lba = ~u64{0};
 }
 
+// A block handle is a slot number: once the disk behind it was replaced, the
+// volume must neither read nor write the new one, whatever is on it.
+void TestVolumeStopsAfterDeviceSwap()
+{
+    ResetHostEnv();
+    Ext4ImageSpec spec{};
+    spec.total_blocks = 48u;
+    spec.inodes_per_group = 32u;
+    const u32 h = CreateExt4Disk(spec, nullptr, nullptr, nullptr, nullptr);
+    auto probed = Ext4Probe(h);
+    EXPECT_TRUE(probed.has_value());
+    Volume* v = Ext4VolumeByIndexMutable(probed.value());
+    EXPECT_TRUE(v != nullptr && Ext4IsWritable(*v));
+    if (v == nullptr)
+        return;
+    u32 ino = 0u;
+    u64 done = 0u;
+    u8 payload[64];
+    std::memset(payload, 0x42, sizeof(payload));
+    EXPECT_TRUE(Ext4CreateFile(*v, 2u, "one.txt", 0x01A4u, &ino).has_value());
+    EXPECT_TRUE(Ext4WriteFile(*v, ino, 0u, payload, sizeof(payload), &done).has_value());
+    InodeInfo info{};
+    EXPECT_TRUE(Ext4ReadInode(*v, ino, &info).has_value());
+
+    HostDisk& d = g_disks[h];
+    ++d.generation;
+    const std::vector<u8> new_disk = d.bytes;
+    const u32 writes = d.write_calls;
+    const u32 flushes = d.flush_count;
+    u8 back[64] = {};
+    EXPECT_FALSE(Ext4ReadFile(*v, info, 0u, back, sizeof(back), &done).has_value());
+    EXPECT_FALSE(Ext4ReadInode(*v, ino, &info).has_value());
+    EXPECT_FALSE(Ext4WriteFile(*v, ino, 0u, payload, sizeof(payload), &done).has_value());
+    EXPECT_FALSE(Ext4CreateFile(*v, 2u, "two.txt", 0x01A4u, &ino).has_value());
+    EXPECT_EQ(d.write_calls, writes);
+    EXPECT_EQ(d.flush_count, flushes);
+    EXPECT_TRUE(d.bytes == new_disk);
+}
+
 int main()
 {
     const u8 stack_top_anchor = 0u;
@@ -1600,6 +1675,7 @@ int main()
     TestReusedInodeGenerationDoesNotAlias();
     TestUnreadableBlockMapIsIoError();
     TestExt4ListDir();
+    TestVolumeStopsAfterDeviceSwap();
 
     EXPECT_FALSE(g_dma_on_stack_detected);
     return duetos_host_test::finish_main("ext4_write_htree");

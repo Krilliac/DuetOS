@@ -45,6 +45,7 @@ struct HostDisk
     u32 sector_size = 512;
     u64 sector_count = 0;
     bool writable = true;
+    u32 generation = 1;
     bool active = false;
     u64 fail_write_lba = ~u64{0};
     u64 swap_lba = ~u64{0};
@@ -640,6 +641,41 @@ u32 RamBlockDeviceCreate(const char* name, u32 sector_size, u64 sector_count)
     return h;
 }
 void BlockOwnedRegionAdd(u32, u64, u64, const char*) {}
+
+u32 BlockDeviceGeneration(u32 handle)
+{
+    return handle < g_disk_count ? g_disks[handle].generation : 0u;
+}
+
+// As drivers/storage/block.h: expected generation 0 switches the check off.
+i32 BlockDeviceReadForGeneration(u32 handle, u32 expected, u64 lba, u32 count, void* buf)
+{
+    if (expected != 0u && expected != BlockDeviceGeneration(handle))
+        return -1;
+    return BlockDeviceRead(handle, lba, count, buf);
+}
+
+i32 BlockDeviceWriteForGeneration(u32 handle, u32 expected, u64 lba, u32 count, const void* buf)
+{
+    if (expected != 0u && expected != BlockDeviceGeneration(handle))
+        return -1;
+    return BlockDeviceWrite(handle, lba, count, buf);
+}
+
+i32 BlockDeviceFlushForGeneration(u32 handle, u32 expected)
+{
+    if (expected != 0u && expected != BlockDeviceGeneration(handle))
+        return -1;
+    return BlockDeviceFlush(handle);
+}
+
+bool BlockOwnedRegionAddForGeneration(u32 handle, u32 expected, u64 first_lba, u64 count, const char* tag)
+{
+    if (expected != 0u && expected != BlockDeviceGeneration(handle))
+        return false;
+    BlockOwnedRegionAdd(handle, first_lba, count, tag);
+    return true;
+}
 
 } // namespace duetos::drivers::storage
 
