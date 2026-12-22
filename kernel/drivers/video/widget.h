@@ -1475,8 +1475,10 @@ gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_
 ///     themselves from the framebuffer on every paint;
 ///   - an open menu (a waiting TrackPopupMenu is answered with "cancel",
 ///     menu.h), the snap popover, both tooltips, the calendar, the network
-///     panel and the volume flyout are dismissed, and the pointer is pulled
-///     back on screen.
+///     panel, the volume flyout and the tray flyout (with the Control
+///     Center) are dismissed, and the pointer is pulled back on screen. The
+///     start menus, the quick launcher and the Alt-Tab HUD lay themselves
+///     out from the live screen on every paint and stay.
 /// Running tweens are landed first. Caller holds CompositorLock and is
 /// outside a compose pass. No allocation.
 void DesktopRelayoutAfterModeChange(u32 old_fb_w, u32 old_fb_h);

@@ -6428,7 +6428,12 @@ void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
     {
         MenuClose();
     }
-    // These three keep the anchor they were opened at.
+    // These keep the anchor they were opened at. The tray flyout's close is
+    // the Control Center's too.
+    if (TrayFlyoutIsOpen())
+    {
+        TrayFlyoutClose();
+    }
     if (CalendarIsOpen())
     {
         CalendarClose();
