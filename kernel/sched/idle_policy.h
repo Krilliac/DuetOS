@@ -173,8 +173,10 @@ inline constexpr u32 kIdleStampUnitShift = 6;
 inline constexpr u32 kIdleStampMask = 0x3FFFFFFF;
 
 /// A stored wake older than this did not end the MWAIT; the next interrupt
-/// did. The slowest state asked for wakes in under 0.3 ms, package C8 in 0.9 ms.
-inline constexpr u32 kIdleLateWakeUs = 1000;
+/// did. The slowest state asked for wakes in under 0.3 ms. On bare metal the
+/// next interrupt is mostly the 10 ms tick; under KVM the host's own, more
+/// frequent tick ends the wait too, so the limit must not be generous.
+inline constexpr u32 kIdleLateWakeUs = 500;
 
 constexpr u32 IdleStamp(u64 tsc)
 {
@@ -240,7 +242,7 @@ struct IdleWakeTestResult
 {
     u64 rounds;
     u64 rounds_wanted;
-    u64 store_wakes; // wakes sent by store and consumed, in the wait under test
+    u64 store_wakes; // wakes by store that ended the wait under test
     bool consumed;   // no stored wake is left on a line
     bool mwait;      // MWAIT was under test: every other block of rounds
     bool timed;      // the TSC rate is known, so late wakes were looked for
@@ -248,17 +250,22 @@ struct IdleWakeTestResult
     u64 late_polls;  // the same in the blocks between, which poll the line
 };
 
-/// Late wakes a good run may show: a long SMI, or a guest CPU that was not
-/// running, looks the same. A MONITOR that misses stores shows many more.
-inline constexpr u64 kIdleLateWakesAllowed = 2;
+/// Late wakes a good run may show. A long SMI looks like a missed store, and
+/// so does a guest CPU that had lost its host CPU. Polling the line cannot miss
+/// a store, so its late wakes measure that noise: none on a quiet machine.
+constexpr u64 IdleLateWakesAllowed(u64 late_polls)
+{
+    return 2u + 4u * late_polls;
+}
 
 /// Boot work shares both CPUs, so some hand-offs meet a busy CPU and use the
 /// interrupt. A tenth by store proves the path carried real wakes.
 constexpr bool IdleWakeTestPassed(const IdleWakeTestResult& r)
 {
-    if (r.mwait && (!r.timed || r.late_wakes > kIdleLateWakesAllowed))
+    if (r.mwait && (!r.timed || r.late_wakes > IdleLateWakesAllowed(r.late_polls)))
         return false;
-    return r.rounds == r.rounds_wanted && r.store_wakes >= r.rounds_wanted / 10u && r.consumed;
+    const u64 rounds_under_test = r.mwait ? r.rounds_wanted / 2u : r.rounds_wanted;
+    return r.rounds == r.rounds_wanted && r.store_wakes >= rounds_under_test / 10u && r.consumed;
 }
 
 } // namespace duetos::sched

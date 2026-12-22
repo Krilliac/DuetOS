@@ -301,8 +301,8 @@ void TestLateWake()
     {
         EXPECT_FALSE(WaitIsLate(t, t));
         EXPECT_FALSE(WaitIsLate(t, t + 2ull * kTscPerUs));
-        EXPECT_FALSE(WaitIsLate(t, t + 890ull * kTscPerUs)); // the slowest exit, package C8
-        EXPECT_TRUE(WaitIsLate(t, t + 1100ull * kTscPerUs));
+        EXPECT_FALSE(WaitIsLate(t, t + 290ull * kTscPerUs)); // the slowest exit, C6 on Sapphire Rapids
+        EXPECT_TRUE(WaitIsLate(t, t + 600ull * kTscPerUs));
         EXPECT_TRUE(WaitIsLate(t, t + 9900ull * kTscPerUs));
         // Two CPUs' clocks may differ by a few cycles. By more than the limit
         // no wake can be judged, and that must not read as "in time".

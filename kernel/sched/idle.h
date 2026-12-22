@@ -55,7 +55,9 @@ bool IdleC1Forced();
 /// the wake line in use (polled under a hypervisor, MWAIT otherwise). Checks
 /// that every round finished, that stores really replaced interrupts, and
 /// that every stored wake was consumed by its CPU and, with MWAIT, ended the
-/// wait at once (`late`). One `[idle-wake-selftest]` line. SKIPs with one CPU.
+/// wait at once (`late`). There every other 50 rounds poll too: late wakes
+/// among those are the machine's noise. One `[idle-wake-selftest]` line. SKIPs
+/// with one CPU.
 void IdleWakeSelfTest();
 
 } // namespace duetos::sched

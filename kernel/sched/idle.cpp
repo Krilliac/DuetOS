@@ -32,7 +32,9 @@ struct alignas(kIdleWakeLineBytes) IdleCpu
     u32 tsc_per_us;
     u64 entries[kIdleStateCount];
     u64 store_wakes; // consumed here
-    u64 late_wakes;  // of those, the ones whose store did not end the MWAIT
+    u64 mwait_wakes; // of those, consumed after an MWAIT
+    u64 late_wakes;  // of those, stored long before the MWAIT ended
+    u64 late_polls;  // self-test: like late_wakes, but the wait polled
     u64 stores_sent; // sent from here, to any CPU
     u64 stranded;    // waits skipped because a task was queued here
     bool asked_for_pass;
@@ -41,9 +43,11 @@ struct alignas(kIdleWakeLineBytes) IdleCpu
 constinit IdleCpu g_idle_cpus[acpi::kMaxCpus] = {};
 constinit bool g_force_c1 = false;
 
-// Self-test only: the CPUs (bit per id) that poll the wake line because they
-// cannot MWAIT on it (any guest), so the store path runs under QEMU too.
+// Self-test only: the CPUs (bit per id) it runs on. One that cannot MWAIT on
+// its wake line (any guest) polls it, so the store path runs under QEMU too.
+// One that can polls only while g_poll_phase is set, for comparison.
 constinit u32 g_poll_cpus = 0;
+constinit bool g_poll_phase = false;
 
 // Bounded: polling runs with IF=0 and cannot see a pending interrupt.
 constexpr u32 kPollSpins = 2000;
@@ -132,18 +136,20 @@ void WaitForInterrupt(IdleCpu& me)
 }
 
 // IF=0, line published. ECX[0] = 1: a pending interrupt ends the wait although
-// it is masked, and is taken at the caller's `sti`.
-void WaitOnLine(IdleCpu& me, const cpu::PerCpu* self)
+// it is masked, and is taken at the caller's `sti`. False when a wake came
+// first and there was no MWAIT.
+bool WaitOnLine(IdleCpu& me, const cpu::PerCpu* self)
 {
     Monitor(&me.line);
     if (!IdleLineStillWaiting(&me.line) || self->need_resched)
-        return;
+        return false;
     const IdleState state = IdlePickState(me.policy, IdlePredictUs(me.predictor));
     ++me.entries[static_cast<u32>(state)];
     const u64 begin = time::ReadTsc();
     asm volatile("mwait" : : "a"(IdleMwaitHint(state)), "c"(1) : "memory");
     if (me.tsc_per_us != 0u)
         IdlePredictorRecord(me.predictor, (time::ReadTsc() - begin) / me.tsc_per_us);
+    return true;
 }
 
 } // namespace
@@ -185,8 +191,8 @@ void IdleEnter()
     // The idle task is pinned, so the CPU cannot change under us.
     cpu::PerCpu* self = cpu::CurrentCpu();
     IdleCpu& me = g_idle_cpus[self->cpu_id];
-    const bool poll =
-        !me.policy.store_wake && (__atomic_load_n(&g_poll_cpus, __ATOMIC_ACQUIRE) & (1u << self->cpu_id)) != 0u;
+    const bool poll = (__atomic_load_n(&g_poll_cpus, __ATOMIC_ACQUIRE) & (1u << self->cpu_id)) != 0u &&
+                      (!me.policy.store_wake || __atomic_load_n(&g_poll_phase, __ATOMIC_RELAXED));
     if (!me.policy.store_wake && !poll)
     {
         WaitForInterrupt(me);
@@ -198,19 +204,22 @@ void IdleEnter()
     // to a CPU that is no longer looking.
     arch::Cli();
     IdleLinePublish(&me.line);
+    bool slept = false;
     if (!AskForPassInsteadOfWaiting(me, self))
     {
         if (poll)
             PollLine(me, self);
         else
-            WaitOnLine(me, self);
+            slept = WaitOnLine(me, self);
     }
     const u32 retired = IdleLineRetire(&me.line);
     if (IdleLineWoken(retired))
     {
         __atomic_fetch_add(&me.store_wakes, 1, __ATOMIC_RELAXED);
-        if (!poll && IdleWakeWasLate(retired, time::ReadTsc(), me.tsc_per_us))
-            __atomic_fetch_add(&me.late_wakes, 1, __ATOMIC_RELAXED);
+        if (slept)
+            __atomic_fetch_add(&me.mwait_wakes, 1, __ATOMIC_RELAXED);
+        if ((poll || slept) && IdleWakeWasLate(retired, time::ReadTsc(), me.tsc_per_us))
+            __atomic_fetch_add(poll ? &me.late_polls : &me.late_wakes, 1, __ATOMIC_RELAXED);
         self->need_resched = true; // what the reschedule interrupt would have set
     }
     if (TakeNeedResched() && !cpu::DeferPreemptIfCritical())
@@ -260,6 +269,11 @@ namespace
 constexpr u64 kPingPongRounds = 10000;
 constexpr u64 kPingPongDeadlineTicks = 2000; // 20 s; a lost wake costs a 10 ms tick
 constexpr u64 kPingPongRecheckTicks = 100;
+constexpr u64 kPingPongBlockRounds = 50; // MWAIT and polling take turns
+static_assert(kPingPongRounds % (2 * kPingPongBlockRounds) == 0);
+// With MWAIT under test each side holds the ball this long. An immediate
+// answer mostly arrives before the other CPU reaches its MWAIT.
+constexpr u64 kPingPongHoldUs = 20;
 
 // Static: a side that outlives the deadline must not touch a dead stack.
 struct PingPong
@@ -268,6 +282,7 @@ struct PingPong
     u64 posted[2]; // rounds handed to each side; the block's sequence word
     u64 rounds_done;
     u64 slow_rounds;
+    u64 hold_tsc;
     u32 sides_done;
     bool stop;
 };
@@ -304,7 +319,10 @@ void PingPongSide(void* arg)
                 ++pp.slow_rounds;
             last = now;
             __atomic_store_n(&pp.rounds_done, round, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_poll_phase, (round / kPingPongBlockRounds) % 2u != 0u, __ATOMIC_RELAXED);
         }
+        for (const u64 begin = time::ReadTsc(); time::ReadTsc() - begin < pp.hold_tsc;)
+            asm volatile("pause" : : : "memory");
         PingPongPost(side ^ 1u);
     }
     __atomic_fetch_add(&pp.sides_done, 1, __ATOMIC_ACQ_REL);
@@ -354,13 +372,25 @@ void IdleWakeSelfTest()
         return;
     }
 
+    IdleWakeTestResult r{};
+    r.rounds_wanted = kPingPongRounds;
+    r.mwait = g_idle_cpus[0].policy.store_wake || g_idle_cpus[peer].policy.store_wake;
+    r.timed = g_idle_cpus[0].tsc_per_us != 0u && g_idle_cpus[peer].tsc_per_us != 0u;
+
     PingPong& pp = g_ping_pong;
+    pp.hold_tsc = r.mwait ? kPingPongHoldUs * g_idle_cpus[0].tsc_per_us : 0u;
     const TaskCreateResult a = SchedCreate(&PingPongSide, reinterpret_cast<void*>(uptr{0}), "idle-wake-a");
     const TaskCreateResult b = SchedCreate(&PingPongSide, reinterpret_cast<void*>(uptr{1}), "idle-wake-b");
     const bool pinned = a.created && b.created && SchedSetAffinityByTid(a.tid, 0) == AffinityResult::Success &&
                         SchedSetAffinityByTid(b.tid, peer) == AffinityResult::Success;
-    const u64 wakes_before = SumOverCpus(&IdleCpu::store_wakes);
-    const u64 late_before = SumOverCpus(&IdleCpu::late_wakes);
+    const auto both = [peer](u64 IdleCpu::*counter)
+    {
+        return __atomic_load_n(&(g_idle_cpus[0].*counter), __ATOMIC_RELAXED) +
+               __atomic_load_n(&(g_idle_cpus[peer].*counter), __ATOMIC_RELAXED);
+    };
+    const u64 wakes_before = both(&IdleCpu::store_wakes);
+    const u64 slept_before = both(&IdleCpu::mwait_wakes);
+    const u64 late_before = both(&IdleCpu::late_wakes);
     const u64 stranded_before = SumOverCpus(&IdleCpu::stranded);
     const u64 begin = arch::TimerTicks();
     if (pinned)
@@ -374,14 +404,12 @@ void IdleWakeSelfTest()
     }
     __atomic_store_n(&pp.stop, true, __ATOMIC_RELEASE);
 
-    IdleWakeTestResult r{};
     r.rounds = __atomic_load_n(&pp.rounds_done, __ATOMIC_ACQUIRE);
-    r.rounds_wanted = kPingPongRounds;
-    r.store_wakes = SumOverCpus(&IdleCpu::store_wakes) - wakes_before;
+    const u64 store_wakes = both(&IdleCpu::store_wakes) - wakes_before;
+    r.store_wakes = r.mwait ? both(&IdleCpu::mwait_wakes) - slept_before : store_wakes;
     r.consumed = AllStoresConsumed();
-    r.mwait = g_idle_cpus[0].policy.store_wake || g_idle_cpus[peer].policy.store_wake;
-    r.timed = g_idle_cpus[0].tsc_per_us != 0u && g_idle_cpus[peer].tsc_per_us != 0u;
-    r.late_wakes = SumOverCpus(&IdleCpu::late_wakes) - late_before;
+    r.late_wakes = both(&IdleCpu::late_wakes) - late_before;
+    r.late_polls = both(&IdleCpu::late_polls); // only this test polls
     // `slow` (rounds over half a tick) is printed, not judged: boot work on
     // the same CPUs causes them too.
     const bool ok = pinned && IdleWakeTestPassed(r);
@@ -390,13 +418,20 @@ void IdleWakeSelfTest()
         arch::SerialWrite(ok ? "[idle-wake-selftest] PASS rounds=" : "[idle-wake-selftest] FAIL rounds=");
         arch::SerialWriteHex(r.rounds);
         arch::SerialWrite(" store_wakes=");
-        arch::SerialWriteHex(r.store_wakes);
+        arch::SerialWriteHex(store_wakes);
+        if (r.mwait)
+        {
+            arch::SerialWrite(" mwait_wakes=");
+            arch::SerialWriteHex(r.store_wakes);
+        }
         arch::SerialWrite(r.consumed ? " unconsumed=no" : " unconsumed=YES");
         arch::SerialWrite(r.mwait ? " wait=mwait late=" : " wait=poll late=");
         if (r.mwait && r.timed)
             arch::SerialWriteHex(r.late_wakes);
         else
             arch::SerialWrite("unmeasured");
+        arch::SerialWrite(" late_polls=");
+        arch::SerialWriteHex(r.late_polls);
         arch::SerialWrite(" stranded=");
         arch::SerialWriteHex(SumOverCpus(&IdleCpu::stranded) - stranded_before);
         arch::SerialWrite(" slow=");
