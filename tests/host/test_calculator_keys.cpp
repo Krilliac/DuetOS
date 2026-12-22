@@ -88,6 +88,40 @@ void TestProductsAndQuotients()
     Check(sums);
 }
 
+// An operand past the fixed-point range (about 9.2e12) is an error for '!' and
+// '~' as it is for '+'; it must not be read as 0.
+void TestOperandTooLargeForTheCalculator()
+{
+    const Sum sums[] = {
+        {"five_factorial_is_120", "5!", "120"},
+        {"not_seven_is_minus_eight", "7~", "-8"},
+        {"sixteen_nines_plus_is_err", "9999999999999999+", "ERR"},
+        {"sixteen_nines_factorial_is_err_not_1", "9999999999999999!", "ERR"},
+        {"not_sixteen_nines_is_err_not_minus_1", "9999999999999999~", "ERR"},
+    };
+    Check(sums);
+}
+
+// The HEX / BIN / OCT band under the display reads the same integer; for an
+// entry the calculator cannot hold it has to be told, or it shows 0x0.
+template <class Flag> void ExpectIntegerReadReportsOverflow(Flag* overflow)
+{
+    if constexpr (requires { ReadDisplayAsI64(overflow); })
+    {
+        (void)Type("9999999999999999");
+        (void)ReadDisplayAsI64(overflow);
+        EXPECT_TRUE(*overflow);
+        (void)Type("12");
+        EXPECT_EQ(ReadDisplayAsI64(overflow), 12);
+        EXPECT_FALSE(*overflow);
+    }
+    else
+    {
+        std::printf("radix_band_is_told_when_the_entry_does_not_fit: ReadDisplayAsI64 cannot report it\n");
+        EXPECT_TRUE(false);
+    }
+}
+
 #if defined(__SIZEOF_INT128__)
 __extension__ typedef __int128 Wide;
 
@@ -153,6 +187,9 @@ void TestFixedSqrt()
 int main()
 {
     TestProductsAndQuotients();
+    TestOperandTooLargeForTheCalculator();
+    bool overflow = false;
+    ExpectIntegerReadReportsOverflow(&overflow);
 #if defined(__SIZEOF_INT128__)
     TestMulDivAgainstWideArithmetic();
     TestFixedSqrt();
