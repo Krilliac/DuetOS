@@ -384,8 +384,8 @@ void UiTickerTask(void*)
 
         duetos::drivers::video::CompositorLock();
         const duetos::u64 tick_ms = duetos::time::MonotonicNs() / 1000000ULL;
-        const bool heads_changed = duetos::drivers::gpu::VirtioGpuHeadsPoll(tick_ms);
-        duetos::drivers::gpu::Svga2Poll();
+        const bool svga2_repaint = duetos::drivers::gpu::Svga2Poll();
+        const bool heads_changed = duetos::drivers::gpu::VirtioGpuHeadsPoll(tick_ms) || svga2_repaint;
         duetos::drivers::video::TopStripUpdateTelemetry(strip_tel);
         // F-029: drive the Display panel's timed resolution changes
         // here — OUTSIDE the compose pass (DesktopCompose below) but

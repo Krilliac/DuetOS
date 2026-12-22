@@ -128,8 +128,9 @@ the rectangle as the current scanout image. EDID parsing, CVT
 timing, and CEA-861 extension blocks are decoded; mode-set
 negotiation against a vendor-specific (Intel/AMD/NVIDIA) GPU driver
 is roadmap work, but **runtime resolution change** works on virtio-gpu
-(2026-06-08, F-029) and on Bochs VBE, QEMU's default VGA (2026-12) —
-see [Runtime modeset](#runtime-modeset-virtio-gpu-and-bochs-vbe-f-029).
+(2026-06-08, F-029), on Bochs VBE, QEMU's default VGA (2026-12), and on
+VMware SVGA II (2026-12) —
+see [Runtime modeset](#runtime-modeset-virtio-gpu-vmware-svga-ii-and-bochs-vbe-f-029).
 
 ### virtio-gpu multi-head
 
@@ -358,8 +359,11 @@ Device Developer Kit.
 - **DPMS.** Off clears `SVGA_REG_ENABLE`, which hands the screen to the
   adapter's VGA half; that half's palette is set to black first, or it
   would decode the desktop's pixels as VGA memory. On programs the mode
-  again and sends the whole screen. QEMU's adapter answers the Bochs VBE
-  ports too, for its VGA half, and `display_power.cpp` drives both.
+  again and sends the whole screen. The next `Svga2Poll` then has the
+  compositor blit every pixel again: the VGA half owned the video memory
+  in between, and an idle desktop has no damage of its own. QEMU's adapter
+  answers the Bochs VBE ports too, for its VGA half, and
+  `display_power.cpp` drives both.
 - **After a mode write** QEMU drops the updates it read before its first
   refresh. The driver sends the whole screen once more when the host has
   refreshed, from the next present or from `Svga2Poll` on the ui-ticker.

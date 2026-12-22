@@ -339,7 +339,7 @@ struct World
     u32 fail_rebinds = 0u; // the next N rebinds fail
     u32 drops = 0u;
     std::vector<Update> invalidated; // snapshot rects the next compose must blit
-    std::vector<u32> port_ios; // every port touched
+    std::vector<u32> port_ios;       // every port touched
 };
 
 World g_w;

@@ -100,6 +100,7 @@ struct Svga2State
     bool owe_full;     // presents were lost: the next one sends the whole screen
     bool unsettled;    // the mode registers were written: see SettleAfterModeSet
     bool probe_queued; // an update went in since, and no SYNC pulled it out
+    bool repaint;      // switched back on: the video memory may have lost the desktop
 
     u32 width;
     u32 height;
@@ -672,6 +673,7 @@ bool Svga2SetEnabled(bool enable)
         g_svga.fb_offset = offset;
         return false;
     }
+    g_svga.repaint = true;
     (void)QueueUpdate(0, 0, g_svga.width, g_svga.height);
     return true;
 }
@@ -681,12 +683,22 @@ bool Svga2Poll()
     if (!Svga2Ready())
         return false;
     GpuDomainScope domain;
-    if (!domain.Held() || !Svga2Ready() || !g_svga.enabled || !g_svga.unsettled)
+    if (!domain.Held() || !Svga2Ready() || !g_svga.enabled)
         return false;
-    SettleAfterModeSet();
-    if (!g_svga.unsettled || !g_svga.probe_queued)
-        (void)QueueUpdate(0, 0, g_svga.width, g_svga.height);
-    return false;
+    if (g_svga.unsettled)
+    {
+        SettleAfterModeSet();
+        if (!g_svga.unsettled || !g_svga.probe_queued)
+            (void)QueueUpdate(0, 0, g_svga.width, g_svga.height);
+    }
+    if (!g_svga.repaint)
+        return false;
+    // The VGA half owned the memory while the screen was dark. A compose
+    // copies only what changed since the last one, so an idle desktop would
+    // never be put back.
+    g_svga.repaint = false;
+    ::duetos::drivers::video::FramebufferInvalidateSnapshot(0, 0, g_svga.width, g_svga.height);
+    return true;
 }
 
 } // namespace duetos::drivers::gpu
