@@ -265,9 +265,10 @@ void Vmm::PumpReplay()
 debug::DebugExit Vmm::DbgExitState(const WHV_RUN_VP_EXIT_CONTEXT& exit) const
 {
     constexpr uint64_t kTrapFlag = 1ull << 8;
-    const WHV_REGISTER_NAME names[] = {WHvX64RegisterRip, WHvX64RegisterRsp, WHvX64RegisterRflags, WHvX64RegisterDr6};
-    WHV_REGISTER_VALUE v[4] = {};
-    m_part.GetRegisters(0, names, 4, v);
+    const WHV_REGISTER_NAME names[] = {WHvX64RegisterRip, WHvX64RegisterRsp, WHvX64RegisterRflags, WHvX64RegisterDr6,
+                                       WHvX64RegisterDr7};
+    WHV_REGISTER_VALUE v[5] = {};
+    m_part.GetRegisters(0, names, 5, v);
     debug::DebugExit at;
     if (exit.ExitReason == WHvRunVpExitReasonException)
     {
@@ -275,6 +276,7 @@ debug::DebugExit Vmm::DbgExitState(const WHV_RUN_VP_EXIT_CONTEXT& exit) const
         // names the cause.
         at.vector = exit.VpException.ExceptionType;
         at.dr6 = v[3].Reg64 | exit.VpException.ExceptionParameter;
+        at.dr7 = v[4].Reg64;
     }
     at.rip = v[0].Reg64;
     at.rsp = v[1].Reg64;
@@ -291,10 +293,45 @@ void Vmm::BeginStep()
 
 void Vmm::EndStep(const debug::DebugExit& at)
 {
-    if (m_step->End(at))
+    if (!m_step->End(at))
     {
-        m_part.SetTrapFlag(0, false);
+        return;
     }
+    m_part.SetTrapFlag(0, false);
+    if (at.vector == 1)
+    {
+        // DR6.BS stays set until software clears it. The guest would take its
+        // next own #DB for a single step.
+        constexpr uint64_t kStep = 1ull << 14;
+        const WHV_REGISTER_NAME n = WHvX64RegisterDr6;
+        WHV_REGISTER_VALUE v = {};
+        v.Reg64 = at.dr6 & ~kStep;
+        m_part.SetRegisters(0, &n, 1, &v);
+    }
+}
+
+bool Vmm::PassTrapOn(const WHV_RUN_VP_EXIT_CONTEXT& exit)
+{
+    const uint8_t et = exit.VpException.ExceptionType;
+    if (et != 1 && et != 3)
+    {
+        return false;
+    }
+    const debug::DebugExit at = DbgExitState(exit);
+    const debug::DebugTrap trap = m_step->Classify(at, /*ownBreakpoint=*/false);
+    if (trap != debug::DebugTrap::GuestDebug)
+    {
+        EndStep(at);
+    }
+    if (trap == debug::DebugTrap::GuestInt3)
+    {
+        m_part.DeliverGuestInt3(0, exit.VpContext);
+    }
+    else if (trap == debug::DebugTrap::GuestDebug || debug::GuestHitToo(at.dr6, at.dr7))
+    {
+        m_part.DeliverGuestDebugTrap(0, exit.VpException.ExceptionParameter);
+    }
+    return true;
 }
 
 bool Vmm::ApplyResume(GdbServer::Resume r)
@@ -580,7 +617,7 @@ bool Vmm::SyncDebugOwner()
         }
         ApplyResume(m_gdb->ServeStopped(5));
     }
-    m_part.SetDebugExits(debug::WantDebugExits(m_gdb != nullptr, hostOwns));
+    m_part.SetDebugExits(debug::WantDebugExits(m_gdb != nullptr, hostOwns, m_step->LateExpected()));
     return true;
 }
 
@@ -745,6 +782,11 @@ int Vmm::Run()
             const uint8_t et = exit.VpException.ExceptionType;
             if (!m_gdb)
             {
+                if (PassTrapOn(exit))
+                {
+                    haltSpins = 0;
+                    break;
+                }
                 std::printf("\n[vmm] exception %u with no debugger "
                             "rip=%s\n",
                             et, m_symbols.Symbolize(exit.VpContext.Rip).c_str());
@@ -759,14 +801,20 @@ int Vmm::Run()
             // alike). Asked before StepOffEnd(): an int3 that ran where a
             // breakpoint was lifted for a step is the guest's own.
             const debug::DebugExit at = DbgExitState(exit);
-            const bool guestInt3 =
-                m_step->Classify(at, m_gdb->OwnsBreakpoint(at.rip)) == debug::DebugTrap::GuestInt3;
+            const debug::DebugTrap trap = m_step->Classify(at, m_gdb->OwnsBreakpoint(at.rip));
+            const bool guestInt3 = trap == debug::DebugTrap::GuestInt3;
+            const bool guestHit = et == 1 && debug::GuestHitToo(at.dr6, at.dr7);
             EndStep(at);
+            if (trap == debug::DebugTrap::LateStep && !guestHit)
+            {
+                haltSpins = 0;
+                break; // gdb has long been told how that step ended
+            }
             m_gdb->StepOffEnd(); // re-plant a lifted 0xCC
             if (m_continueAfterStepOff)
             {
                 m_continueAfterStepOff = false;
-                if (et == 1)
+                if (trap == debug::DebugTrap::OwnStep && !guestHit)
                 {
                     // Finished stepping off a breakpoint for `continue`.
                     ApplyResume(GdbServer::Resume::Continue);
@@ -806,6 +854,9 @@ int Vmm::Run()
             if (m_gdb && m_gdb->IrqPending())
             {
                 m_gdb->ClearIrqPending();
+                EndStep(DbgExitState(exit)); // the pause can come in the middle of one
+                m_gdb->StepOffEnd();
+                m_continueAfterStepOff = false;
                 m_gdb->SendStopReply(5);
                 ApplyResume(m_gdb->ServeStopped(5));
                 haltSpins = 0;

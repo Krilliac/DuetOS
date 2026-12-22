@@ -108,7 +108,8 @@ bool HostAttachOwnsDebug();
 // Handles #BP (et==3) and #DB (et==1).  For any other exception type returns
 // false so the caller falls through to legacy handling.
 // Stops at a bridge breakpoint, after a Step() and at a guest int3 (which the
-// guest's own handler then gets).  A guest #DB goes straight to the guest.
+// guest's own handler then gets).  A guest #DB goes straight to the guest; the
+// #DB of a step that had already ended goes nowhere.
 bool HandleHostStop(Vmm& vmm, const WHV_RUN_VP_EXIT_CONTEXT& exit);
 
 } // namespace duetos::vmm

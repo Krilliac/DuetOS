@@ -118,6 +118,9 @@ private:
     // Applies a GDB resume decision (sets/clears TF, handles the
     // step-off-breakpoint dance). Returns false on detach.
     bool ApplyResume(GdbServer::Resume r);
+    // A #DB/#BP exit that no debugger answers: back to the guest, except for a
+    // step that a debugger has left behind. False for any other exception.
+    bool PassTrapOn(const WHV_RUN_VP_EXIT_CONTEXT& exit);
     // Acts on vmm_dbg::Claim()/Release(), holds the guest for a gdb client
     // and turns the debug exits on or off.
     bool SyncDebugOwner();

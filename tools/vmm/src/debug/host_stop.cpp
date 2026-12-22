@@ -62,7 +62,7 @@ bool HandleHostStop(Vmm& vmm, const WHV_RUN_VP_EXIT_CONTEXT& exit)
     {
         std::lock_guard<std::mutex> lk(bridge.mutex);
         trap = vmm.DbgStep().Classify(at, bridge.bps.Owns(at.rip));
-        if (vmm.DbgStep().Armed())
+        if (vmm.DbgStep().Armed() && trap != debug::DebugTrap::GuestDebug)
         {
             bridge.bps.Replant(); // whatever was lifted for the step
         }
@@ -70,9 +70,17 @@ bool HandleHostStop(Vmm& vmm, const WHV_RUN_VP_EXIT_CONTEXT& exit)
     if (trap == debug::DebugTrap::GuestDebug)
     {
         part.DeliverGuestDebugTrap(0, exit.VpException.ExceptionParameter);
-        return true;
+        return true; // an armed step goes on
     }
     vmm.EndStep(at);
+    if (et == 1 && debug::GuestHitToo(at.dr6, at.dr7))
+    {
+        part.DeliverGuestDebugTrap(0, exit.VpException.ExceptionParameter); // when the guest resumes
+    }
+    if (trap == debug::DebugTrap::LateStep)
+    {
+        return true;
+    }
     const bool runOn = bridge.runAfterStep && trap == debug::DebugTrap::OwnStep;
     bridge.runAfterStep = false;
     if (runOn)

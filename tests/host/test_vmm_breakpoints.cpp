@@ -45,11 +45,13 @@ struct FakeGuest final : GuestCode
 // make #DB/#BP leave the guest.
 void ExitChoice()
 {
-    EXPECT_TRUE(WantDebugExits(/*gdbStub=*/true, /*hostClaimed=*/false));
-    EXPECT_TRUE(WantDebugExits(false, true));
-    EXPECT_TRUE(WantDebugExits(true, true));
+    EXPECT_TRUE(WantDebugExits(/*gdbStub=*/true, /*hostClaimed=*/false, /*lateStep=*/false));
+    EXPECT_TRUE(WantDebugExits(false, true, false));
+    EXPECT_TRUE(WantDebugExits(true, true, false));
     // Nobody would answer: the guest keeps its own #DB/#BP.
-    EXPECT_FALSE(WantDebugExits(false, false));
+    EXPECT_FALSE(WantDebugExits(false, false, false));
+    // A debugger that has gone left a TF in the guest.
+    EXPECT_TRUE(WantDebugExits(false, false, true));
 }
 
 // A claimed bridge starts the guest without a gdb client.
@@ -85,11 +87,28 @@ void BreakpointBeforePagingIsKept()
 // Everything that is neither our 0xCC nor our step is the guest's.
 void TrapsAreToldApart()
 {
-    EXPECT_TRUE(ClassifyDebugTrap(3, /*ownBreakpoint=*/true, /*stepArmed=*/false) == DebugTrap::OwnBreakpoint);
-    EXPECT_TRUE(ClassifyDebugTrap(3, false, false) == DebugTrap::GuestInt3);
-    EXPECT_TRUE(ClassifyDebugTrap(3, false, true) == DebugTrap::GuestInt3);
-    EXPECT_TRUE(ClassifyDebugTrap(1, false, true) == DebugTrap::OwnStep);
-    EXPECT_TRUE(ClassifyDebugTrap(1, false, false) == DebugTrap::GuestDebug);
+    constexpr uint64_t kStep = 0xffff4ff0; // DR6.BS
+    EXPECT_TRUE(ClassifyDebugTrap(3, 0, /*ownBreakpoint=*/true, /*stepArmed=*/false, /*lateStep=*/false) ==
+                DebugTrap::OwnBreakpoint);
+    EXPECT_TRUE(ClassifyDebugTrap(3, 0, false, false, false) == DebugTrap::GuestInt3);
+    EXPECT_TRUE(ClassifyDebugTrap(3, 0, false, true, true) == DebugTrap::GuestInt3);
+    EXPECT_TRUE(ClassifyDebugTrap(1, kStep, false, true, false) == DebugTrap::OwnStep);
+    EXPECT_TRUE(ClassifyDebugTrap(1, kStep, false, true, true) == DebugTrap::OwnStep);
+    EXPECT_TRUE(ClassifyDebugTrap(1, kStep, false, false, true) == DebugTrap::LateStep);
+    EXPECT_TRUE(ClassifyDebugTrap(1, kStep, false, false, false) == DebugTrap::GuestDebug);
+    // No cause in DR6: a step that was asked for must still end.
+    EXPECT_TRUE(ClassifyDebugTrap(1, 0, false, true, false) == DebugTrap::OwnStep);
+    // The guest's DR0, whatever the debugger is doing.
+    EXPECT_TRUE(ClassifyDebugTrap(1, 0xffff0ff1, false, true, true) == DebugTrap::GuestDebug);
+}
+
+// A watchpoint of the guest on the very instruction that is stepped.
+void GuestHitInTheSteppedInstruction()
+{
+    EXPECT_TRUE(GuestHitToo(/*dr6=*/0xffff4ff1, /*dr7=*/0x401)); // DR0, L0
+    EXPECT_TRUE(GuestHitToo(0xffff4ff8, 0x480));                 // DR3, G3
+    EXPECT_FALSE(GuestHitToo(0xffff4ff1, 0x404));                // DR0 is off
+    EXPECT_FALSE(GuestHitToo(0xffff4ff0, 0x4ff));
 }
 
 const std::vector<ImageSegment> kImage = {
@@ -327,6 +346,41 @@ void SecondStepInterruptedToo()
     EXPECT_FALSE(step.Classify(StepTrap(kOther + 2, kOtherSp), false) == DebugTrap::GuestDebug);
 }
 
+// Stepping the handler's iretq puts the vCPU, with the first step's TF, on the
+// instruction that was interrupted, or behind it: both steps are over.
+void SteppedIretBringsTheTrapFlagBack()
+{
+    constexpr uint64_t kOwnStackOfTheHandler = 0xffffffffe0030fd8ull;
+    for (const uint64_t frame : {kTaskSp - 40, kOwnStackOfTheHandler})
+    {
+        FakeGuest g;
+        SingleStep step(g);
+        InterruptStep(step, kTask, kTaskSp);
+        step.Begin(kHandler + 0x80, frame);
+        EXPECT_TRUE(step.Classify(StepTrap(kTask, kTaskSp), false) == DebugTrap::OwnStep);
+        EXPECT_TRUE(step.End(StepTrap(kTask, kTaskSp)));
+        EXPECT_FALSE(step.LateExpected());
+    }
+    FakeGuest g;
+    SingleStep step(g);
+    InterruptStep(step, kTask, kTaskSp);
+    step.Begin(kHandler + 0x80, kTaskSp - 40);
+    EXPECT_TRUE(step.End(StepTrap(kTask + 3, kTaskSp)));
+    EXPECT_FALSE(step.LateExpected());
+}
+
+// The handler calls the function it interrupted. Stepping there does not touch
+// the TF that is still saved.
+void HandlerRunsTheInterruptedCode()
+{
+    FakeGuest g;
+    SingleStep step(g);
+    InterruptStep(step, kTask, kTaskSp);
+    step.Begin(kTask, kHandlerSp - 0x40);
+    EXPECT_TRUE(step.End(StepTrap(kTask + 3, kHandlerSp - 0x40)));
+    EXPECT_TRUE(step.LateExpected());
+}
+
 // Claim() or Release() while the interrupt handler runs.
 void OwnerChangesDuringAStep()
 {
@@ -334,6 +388,7 @@ void OwnerChangesDuringAStep()
     SingleStep step(g);
     step.Begin(kTask, kTaskSp);
     step.End({.rip = kHandler + 9, .rsp = kHandlerSp});
+    EXPECT_TRUE(step.LateExpected());
     EXPECT_FALSE(step.Classify(StepTrap(kTask + 3, kTaskSp), false) == DebugTrap::GuestDebug);
 }
 
@@ -373,6 +428,7 @@ int main()
     HoldForClient();
     BreakpointBeforePagingIsKept();
     TrapsAreToldApart();
+    GuestHitInTheSteppedInstruction();
     ImageCodeIsFoundBeforePaging();
     AnswersToZ0();
     PendingOneThatCannotBeSetIsReported();
@@ -385,6 +441,8 @@ int main()
     GuestsOwnStepStaysItsOwn();
     GuestsDebugRegisterDuringAStep();
     SecondStepInterruptedToo();
+    SteppedIretBringsTheTrapFlagBack();
+    HandlerRunsTheInterruptedCode();
     OwnerChangesDuringAStep();
     StopBeforeTheStepRan();
     SteppedPushfSavesNoTrapFlag();

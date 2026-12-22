@@ -14,6 +14,7 @@ itself. Windows only (WHP), so it is run by hand, not by CI.
   late    bridge: a Step() that a timer interrupt interrupts, with a breakpoint
           in the interrupt handler. TF then comes back when the handler
           returns, long after the step is over; the guest must not see it.
+          Then the same with a Release() before the handler returns.
 
 Usage:  python tools/test/vmm-live-breakpoints.py --kernel <duetos-kernel.elf>
             [--vmm tools/vmm/build/Debug/duetos-vmm.exe] [--mode stub|bridge|late|all]
@@ -112,8 +113,9 @@ def bridge_symbols(vmm: Path) -> dict[str, int]:
         r"VirtualAddress: (0x[0-9A-F]+)",
         subprocess.run(["llvm-readobj", "--sections", str(vmm)], capture_output=True, text=True, check=True).stdout)]
     found = {}
-    for name in ("Claim", "Bp", "Clr", "Run", "Step", "WriteB", "g_stop_state"):
-        m = re.search(rf"`\?{name}@[^`]*`\s*\n\s*flags = \w+, addr = (\d+):(\d+)", dump)
+    names = {name: "vmm_dbg" for name in ("Claim", "Release", "Bp", "Clr", "Run", "Step", "WriteB")}
+    for name, scope in (names | {"PassTrapOn": "Vmm", "g_stop_state": "vmm"}).items():
+        m = re.search(rf"`\?{name}@{scope}@[^`]*`\s*\n\s*flags = \w+, addr = (\d+):(\d+)", dump)
         if not m:
             sys.exit(f"{name} is not in the PDB of {vmm}")
         found[name] = sections[int(m[1]) - 1] + int(m[2])
@@ -128,9 +130,10 @@ class Bridge:
         self.fn = {name: f"($base + {off:#x})" for name, off in self.sym.items()}
         self.run = f'call ((void(*)()){self.fn["Run"]})()'
         self.step = f'call ((void(*)()){self.fn["Step"]})()'
+        self.claim, self.release = (f'printf "= {name}() -> %s\\n", ((char*(*)()){self.fn[name]})()'
+                                    for name in ("Claim", "Release"))
         self.start = ["set confirm off", "set pagination off", "run",
-                      "set $base = (unsigned long long)$_tlb->process_environment_block->image_base_address",
-                      f'printf "= Claim() -> %s\\n", ((char*(*)()){self.fn["Claim"]})()']
+                      "set $base = (unsigned long long)$_tlb->process_environment_block->image_base_address", self.claim]
 
     def state(self, off: int) -> str:
         return f"($base + {self.sym['g_stop_state'] + off:#x})"
@@ -174,12 +177,18 @@ def check_late(opt: argparse.Namespace) -> bool:
             # The handler returns and TF comes back; then the next tick, and
             # then a task that runs.
             b.run, "continue", b.stop(4),
-            *b.by_name("Clr", handler), *b.by_name("Bp", task), b.run, "continue", b.stop(5)]
+            *b.by_name("Clr", handler), *b.by_name("Bp", task), b.run, "continue", b.stop(5),
+            # Again, but the bridge has let go when TF comes back. PassTrapOn()
+            # is where the VMM then deals with it.
+            *b.by_name("Bp", handler), "shell sleep 1", b.step, "continue", b.stop(6),
+            b.release, f'tbreak *{b.fn["PassTrapOn"]}', b.run, "continue",
+            f'printf "= late step after Release(): %d\\n", $pc == {b.fn["PassTrapOn"]}',
+            b.claim, "continue", b.stop(7), *b.by_name("Clr", handler), b.run, "continue", b.stop(8)]
     out, stops = run_bridge(opt, cmds)
-    want = [(task, "3"), ("", "1"), (handler, "3"), (handler, "3"), (task, "3")]
+    want = [(task, "3"), ("", "1"), (handler, "3"), (handler, "3"), (task, "3"), (handler, "3"), (handler, "3"), (task, "3")]
     kernel_stopped = "[gdb-server] stop generation" in out
     print("    the guest's own debugger was entered:", kernel_stopped)
-    return (not kernel_stopped and len(stops) == len(want)
+    return (not kernel_stopped and "= late step after Release(): 1" in out and len(stops) == len(want)
             and all(r == reason and (not name or entry_of(name, where)) for (name, reason), (_, where, r) in zip(want, stops)))
 
 

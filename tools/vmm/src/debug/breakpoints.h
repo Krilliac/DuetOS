@@ -6,6 +6,7 @@
 // vmm_dbg.cpp, host_stop.cpp and vmm.cpp apply what is decided here.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -265,10 +266,11 @@ class BreakpointSet
 // Whether #DB/#BP leave the guest. `gdbStub`: the stub is open.
 // `hostClaimed`: vmm_dbg::Claim() is in effect. With neither, nobody would
 // answer such an exit, so the guest handles its own; that includes --break
-// followed by no Claim().
-constexpr bool WantDebugExits(bool gdbStub, bool hostClaimed)
+// followed by no Claim(). Except while `lateStep`: a debugger that is gone has
+// left a TF in the guest, whose #DB must be caught. The rest is passed on.
+constexpr bool WantDebugExits(bool gdbStub, bool hostClaimed, bool lateStep)
 {
-    return gdbStub || hostClaimed;
+    return gdbStub || hostClaimed || lateStep;
 }
 
 // Whether the guest is held until a gdb client connects.
@@ -282,6 +284,7 @@ struct DebugExit
 {
     uint8_t vector = 0; // 1 = #DB, 3 = #BP, 0 = neither
     uint64_t dr6 = 0;   // of a #DB
+    uint64_t dr7 = 0;
     uint64_t rip = 0;
     uint64_t rsp = 0;
     bool trapFlag = false; // RFLAGS.TF is set now
@@ -293,46 +296,195 @@ enum class DebugTrap
 {
     OwnBreakpoint, // stop here
     OwnStep,       // the single step that was armed is done
+    LateStep,      // TF of a step that had ended: nobody waits for it
     GuestInt3,     // the guest's own int3: goes back to the guest
     GuestDebug,    // the guest's own #DB: goes back to the guest
 };
 
-constexpr DebugTrap ClassifyDebugTrap(uint8_t vector, bool ownBreakpoint, bool stepArmed)
+// Whether a #DB comes from RFLAGS.TF. DR6.BS says so; a #DB that names no cause
+// at all counts too, so that a step is never lost.
+constexpr bool IsStepTrap(uint64_t dr6)
+{
+    constexpr uint64_t kStep = 1ull << 14;
+    constexpr uint64_t kOther = 0xF | 1ull << 13 | 1ull << 15; // DR0-DR3, DR access, task switch
+    return (dr6 & kStep) != 0 || (dr6 & kOther) == 0;
+}
+
+// `lateStep`: TF of an ended step can have raised a #DB here.
+constexpr DebugTrap ClassifyDebugTrap(uint8_t vector, uint64_t dr6, bool ownBreakpoint, bool stepArmed, bool lateStep)
 {
     if (vector == 3)
     {
         return ownBreakpoint ? DebugTrap::OwnBreakpoint : DebugTrap::GuestInt3;
     }
-    return stepArmed ? DebugTrap::OwnStep : DebugTrap::GuestDebug;
+    if (!IsStepTrap(dr6))
+    {
+        return DebugTrap::GuestDebug;
+    }
+    if (stepArmed)
+    {
+        return DebugTrap::OwnStep;
+    }
+    return lateStep ? DebugTrap::LateStep : DebugTrap::GuestDebug;
+}
+
+// Whether an enabled debug register of the guest hit in the same instruction as
+// the debugger's step: that part of the #DB is still the guest's.
+constexpr bool GuestHitToo(uint64_t dr6, uint64_t dr7)
+{
+    for (int i = 0; i < 4; ++i)
+    {
+        if ((dr6 >> i & 1) != 0 && (dr7 >> (2 * i) & 3) != 0)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 // The single step (RFLAGS.TF) that a debugger has begun; one for both, since
 // there is one vCPU. Not thread-safe: vCPU thread only.
+//
+// An interrupt or fault before the stepped instruction saves RFLAGS with TF
+// and clears it. If something else stops the guest in that handler, the step is
+// over, but TF comes back with the iret, perhaps much later: the late step. It
+// is the debugger's, and a kernel that is handed it stops in its own debugger.
+// So the place of each such step is kept until its #DB has come.
 class SingleStep
 {
   public:
-    explicit SingleStep(const GuestCode& /*guest*/) {}
+    explicit SingleStep(const GuestCode& guest) : m_guest(guest) {}
 
-    // The caller sets TF; the vCPU stands at `rip`.
-    void Begin(uint64_t /*rip*/, uint64_t /*rsp*/) { m_armed = true; }
+    // The caller sets TF; the vCPU stands at `rip` with no breakpoint on it.
+    void Begin(uint64_t rip, uint64_t rsp)
+    {
+        m_armed = true;
+        m_now = {rip, rsp, PushesFlags(rip)};
+    }
     bool Armed() const { return m_armed; }
+
+    // TF of an ended step is still saved somewhere in the guest, so #DB must
+    // go on leaving it.
+    bool LateExpected() const { return !m_late.empty(); }
 
     DebugTrap Classify(const DebugExit& at, bool ownBreakpoint) const
     {
-        return ClassifyDebugTrap(at.vector, ownBreakpoint, m_armed);
+        return ClassifyDebugTrap(at.vector, at.dr6, ownBreakpoint, m_armed, FindLate(at) != m_late.end());
     }
 
-    // Any stop ends the step. True when TF, if it is set now, is the
-    // debugger's: the caller clears it.
-    bool End(const DebugExit& /*at*/)
+    // The guest stops, or a late step came. True when TF, if it is set now, is
+    // the debugger's: the caller clears it.
+    bool End(const DebugExit& at)
     {
         const bool wasArmed = m_armed;
         m_armed = false;
-        return wasArmed;
+        const bool stepped = at.vector == 1 && IsStepTrap(at.dr6);
+        if (!at.trapFlag && !stepped)
+        {
+            if (wasArmed)
+            {
+                m_late.push_back(m_now); // saved by what interrupted the step
+            }
+            return wasArmed;
+        }
+        const auto late = FindLate(at);
+        if (late == m_late.end())
+        {
+            if (wasArmed)
+            {
+                DropPushedTrapFlag(m_now, at);
+            }
+            return wasArmed;
+        }
+        // This TF is of the earlier step. An armed step is done too if it was
+        // the iret that brought TF back; otherwise it was interrupted itself.
+        const Origin was = *late;
+        const bool atWas = at.rip == was.rip && at.rsp == was.rsp;
+        const bool armedDone = wasArmed && (m_now.Reaches(at) || atWas);
+        if (!armedDone || was.OnStack(at))
+        {
+            m_late.erase(late);
+        }
+        if (wasArmed && !armedDone)
+        {
+            m_late.push_back(m_now);
+        }
+        DropPushedTrapFlag(armedDone ? m_now : was, at);
+        return true;
     }
 
   private:
+    struct Origin
+    {
+        uint64_t rip = 0;
+        uint64_t rsp = 0;
+        bool pushesFlags = false;
+
+        // Whether `at` is on the stack where the step began, give or take one
+        // instruction. Nothing else runs there before the interrupted code goes
+        // on: the handler's frame lies below it.
+        bool OnStack(const DebugExit& at) const
+        {
+            constexpr uint64_t kPushed = 8;
+            constexpr uint64_t kMaxPopped = 256; // ret n
+            return at.rsp - (rsp - kPushed) <= kPushed + kMaxPopped;
+        }
+
+        // Whether a step from here can end at `at`: not far behind (an int n
+        // and one instruction), or, after a jump, call or return, on the same
+        // stack.
+        bool Reaches(const DebugExit& at) const
+        {
+            constexpr uint64_t kMaxAdvance = 2 + 15;
+            return at.rip - rip <= kMaxAdvance || OnStack(at);
+        }
+    };
+
+    std::vector<Origin>::const_iterator FindLate(const DebugExit& at) const
+    {
+        return std::find_if(m_late.begin(), m_late.end(), [&at](const Origin& from) { return from.Reaches(at); });
+    }
+
+    uint8_t* Byte(uint64_t gva) const
+    {
+        uint64_t gpa = 0;
+        return m_guest.Translate(gva, gpa) ? m_guest.Byte(gpa) : nullptr;
+    }
+
+    // pushf, with any operand-size or REX prefix.
+    bool PushesFlags(uint64_t rip) const
+    {
+        for (uint64_t i = 0; i < 3; ++i)
+        {
+            const uint8_t* p = Byte(rip + i);
+            if (p == nullptr)
+            {
+                return false;
+            }
+            if (*p != 0x66 && (*p & 0xF0) != 0x40)
+            {
+                return *p == 0x9C;
+            }
+        }
+        return false;
+    }
+
+    // A stepped pushf has pushed TF too; a later popf would bring it back.
+    void DropPushedTrapFlag(const Origin& from, const DebugExit& at) const
+    {
+        if (from.pushesFlags && at.rsp < from.rsp && from.rsp - at.rsp <= 8)
+        {
+            if (uint8_t* p = Byte(at.rsp + 1))
+            {
+                *p &= 0xFE; // bit 8 of the pushed flags
+            }
+        }
+    }
+
+    const GuestCode& m_guest;
     bool m_armed = false;
+    Origin m_now;               // while armed
+    std::vector<Origin> m_late; // ended, TF not back yet
 };
 
 // The stub's answer to Z0. A pending breakpoint is OK: the stub keeps it and

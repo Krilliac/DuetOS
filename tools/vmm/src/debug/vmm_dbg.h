@@ -136,7 +136,8 @@ bool Bp(const char* name);
 bool Clr(const char* name);
 
 // Step() lets the vCPU run exactly one instruction, also when it stands at a
-// breakpoint.  Only acts if g_stop_state.stopped is true.
+// breakpoint.  An interrupt that is due is handled first; a breakpoint in its
+// handler then ends the step.  Only acts if g_stop_state.stopped is true.
 void Step();
 
 // Run() lets the vCPU run until the next stop.  From a breakpoint it gets past
