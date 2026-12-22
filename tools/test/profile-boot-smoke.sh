@@ -620,6 +620,7 @@ case "${PROFILE}" in
             "[l11-truncate-sigbus-smoke] PASS"
             "[synproc] shared-memory PASS"
             "[synproc] shared-futex PASS"
+            "[synproc] memfd-protect PASS"
             "[synproc] big-munmap PASS"
             "[synproc] brk-shrink PASS"
             "[synproc] siglongjmp PASS"

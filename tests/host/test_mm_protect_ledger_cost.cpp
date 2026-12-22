@@ -2,8 +2,9 @@
 // program with a full heap calls it once per page, so a scan per call makes one
 // mprotect quadratic. Who owns the page is a bit in its PTE.
 //
-// The three production functions of mm/address_space.cpp run verbatim on a model
-// address space whose ledger counts every row that is read.
+// The production functions of mm/address_space.cpp run verbatim on a model
+// address space whose ledger counts every row that is read. The protect call for
+// borrowed pages runs too: it has to leave that bit in place.
 
 #include "host_test_helper.h"
 
@@ -12,7 +13,9 @@
 #include "mm/paging.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <map>
+#include <vector>
 
 namespace duetos::mm::ledger_cost
 {
@@ -94,6 +97,15 @@ void TlbShootdownAddr(AddressSpace*, u64)
 {
     ++g_flushes;
 }
+void TlbShootdownRange(AddressSpace*, u64, u64)
+{
+    ++g_flushes;
+}
+void PanicAs(const char* message, u64 value)
+{
+    std::printf("unexpected panic: %s (%llx)\n", message, static_cast<unsigned long long>(value));
+    std::abort();
+}
 
 #undef KLOG_ONCE_WARN
 #define KLOG_ONCE_WARN(subsys, msg) static_cast<void>(0)
@@ -102,6 +114,7 @@ void TlbShootdownAddr(AddressSpace*, u64)
 
 #include "mpl_flip_jit_page.inc"
 #include "mpl_mark_jit_page.inc"
+#include "mpl_protect_borrowed_range.inc"
 #include "mpl_protect_owned_leaf.inc"
 
 constexpr u64 kRo = kPagePresent | kPageUser | kPageNoExecute;
@@ -156,6 +169,79 @@ void TestBorrowedPagesAreRefused()
     EXPECT_EQ(g_flushes, 0u);
 }
 
+// The owner of borrowed pages may change their protection. They stay borrowed:
+// madvise, futex, mremap and the owned-page calls all ask that bit.
+void TestBorrowedProtectKeepsTheOwner()
+{
+    Reset();
+    // Pages 0..2 of the range; page 3 lies behind it.
+    std::vector<PhysAddr> frames;
+    for (u64 page = 0; page < 4; ++page)
+    {
+        g_leaves[kBorrowedVa + page * 4096] = (kFrame + page * 4096) | kRw | kPageUserBorrowed;
+        frames.push_back(kFrame + page * 4096);
+    }
+    const u64 rounds[] = {kRo, kRo | kPageWritable, kRo, kRo};
+    for (const u64 flags : rounds)
+    {
+        EXPECT_TRUE(AddressSpaceProtectBorrowedRangeExpected(&g_as, kBorrowedVa, frames.data(), 3, flags));
+        for (u64 page = 0; page < 3; ++page)
+        {
+            const u64 leaf = g_leaves[kBorrowedVa + page * 4096];
+            EXPECT_EQ(leaf, frames[page] | flags | kPageUserEverWritable | kPageUserBorrowed);
+            EXPECT_TRUE(UserPteIsSharedObject(leaf));
+            EXPECT_TRUE(!ProtectOwnedUserLeaf(&g_as, kBorrowedVa + page * 4096, kRo, false));
+        }
+    }
+    EXPECT_EQ(g_leaves[kBorrowedVa + 3 * 4096], frames[3] | kRw | kPageUserBorrowed);
+    EXPECT_EQ(g_flushes, 4u);
+
+    // A page that was never writable stays clean, and every other bit that
+    // describes the mapping survives as well.
+    g_leaves[kBorrowedVa] = frames[0] | kPagePresent | kPageUser | kPageUserSoftPolicyMask;
+    EXPECT_TRUE(AddressSpaceProtectBorrowedRangeExpected(&g_as, kBorrowedVa, frames.data(), 1, kRo));
+    EXPECT_EQ(g_leaves[kBorrowedVa], frames[0] | kRo | kPageUserSoftPolicyMask);
+}
+
+// A refused call changes no page of the range.
+void TestBorrowedProtectRefusals()
+{
+    Reset();
+    const u64 last_user_page = 0x0000800000000000ULL - 4096;
+    const PhysAddr frames[] = {kFrame, kFrame + 4096};
+    const PhysAddr swapped[] = {kFrame, kFrame + 2 * 4096};
+    g_leaves[kBorrowedVa + 4096] = (kFrame + 4096) | kRw | kPageUserBorrowed;
+    g_leaves[last_user_page] = kFrame | kRw | kPageUserBorrowed;
+    const std::map<u64, u64> before = g_leaves;
+    const auto protect = [](u64 va, const PhysAddr* expected, u64 count, u64 flags)
+    { return AddressSpaceProtectBorrowedRangeExpected(&g_as, va, expected, count, flags); };
+    EXPECT_TRUE(!protect(kBorrowedVa, frames, 0, kRo));
+    EXPECT_TRUE(!protect(kBorrowedVa, frames, kMaxBorrowedRangePages + 1, kRo));
+    EXPECT_TRUE(!protect(kBorrowedVa, nullptr, 2, kRo));
+    EXPECT_TRUE(!protect(kBorrowedVa, swapped, 2, kRo));
+    EXPECT_TRUE(!protect(kBorrowedVa + 4096, frames + 1, 2, kPagePresent | kPageNoExecute)); // no user bit
+    EXPECT_TRUE(!protect(kBorrowedVa, frames, 2, kPagePresent | kPageUser));                 // was writable
+    EXPECT_TRUE(!protect(kBorrowedVa, frames, 2, kPagePresent | kPageUser | kPageWritable));
+    const PhysAddr with_hole[] = {kFrame + 4096, kFrame + 2 * 4096};
+    EXPECT_TRUE(!protect(kBorrowedVa + 4096, with_hole, 2, kRo)); // second page is absent
+    g_busy = true;
+    EXPECT_TRUE(!protect(kBorrowedVa, frames, 2, kRo));
+    g_busy = false;
+    EXPECT_TRUE(g_leaves == before);
+    EXPECT_EQ(g_flushes, 0u);
+    EXPECT_TRUE(protect(last_user_page, frames, 1, kRo));
+
+    std::vector<PhysAddr> most;
+    for (u64 page = 0; page < kMaxBorrowedRangePages; ++page)
+    {
+        most.push_back(kFrame + page * 4096);
+        g_leaves[kBorrowedVa + page * 4096] = most.back() | kRw | kPageUserBorrowed;
+    }
+    EXPECT_TRUE(protect(kBorrowedVa, most.data(), most.size(), kRo));
+    EXPECT_EQ(g_leaves[kBorrowedVa + (most.size() - 1) * 4096],
+              most.back() | kRo | kPageUserEverWritable | kPageUserBorrowed);
+}
+
 void TestAbsentAndBusyPagesAreRefused()
 {
     Reset();
@@ -188,6 +274,8 @@ int main()
     using namespace duetos::mm::ledger_cost;
     TestCostDoesNotGrowWithTheLedger();
     TestBorrowedPagesAreRefused();
+    TestBorrowedProtectKeepsTheOwner();
+    TestBorrowedProtectRefusals();
     TestAbsentAndBusyPagesAreRefused();
     TestNoAccessRoundTrip();
     return ::duetos_host_test::finish_main("mm_protect_ledger_cost");

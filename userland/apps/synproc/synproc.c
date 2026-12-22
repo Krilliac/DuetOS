@@ -16,6 +16,7 @@ enum
     kSysWrite = 1,
     kSysClose = 3,
     kSysMmap = 9,
+    kSysMprotect = 10,
     kSysMunmap = 11,
     kSysBrk = 12,
     kSysSigaction = 13,
@@ -34,8 +35,10 @@ enum
     kSysExit = 60,
     kSysWait4 = 61,
     kSysKill = 62,
+    kSysFtruncate = 77,
     kSysFutex = 202,
     kSysExitGroup = 231,
+    kSysMemfdCreate = 319,
 };
 
 __attribute__((used)) void* memset(void* d, int c, unsigned long n)
@@ -131,11 +134,8 @@ static int shared_memory_probe(void)
 }
 
 // futex(2): a wake on a word in shared memory reaches the other process.
-static int shared_futex_probe(void)
+static int wake_other_process(u32* word)
 {
-    u32* word = (u32*)sc6(kSysMmap, 0, 4096, kProtRw, kMapShared | kMapAnon, (u64)-1, 0);
-    if ((i64)word < 0)
-        return 1;
     const i64 pid = sc1(kSysFork, 0);
     if (pid == 0)
     {
@@ -157,6 +157,33 @@ static int shared_futex_probe(void)
     if (woken != 1)
         return 3;
     return join_child(pid) == 0 ? 0 : 4;
+}
+
+static int shared_futex_probe(void)
+{
+    u32* word = (u32*)sc6(kSysMmap, 0, 4096, kProtRw, kMapShared | kMapAnon, (u64)-1, 0);
+    return (i64)word < 0 ? 1 : wake_other_process(word);
+}
+
+// mprotect(2) changes who may write to a memfd page, not who owns it.
+static int memfd_protect_probe(void)
+{
+    const i64 fd = sc4(kSysMemfdCreate, (u64) "synproc", 0, 0, 0);
+    if (fd < 0 || sc4(kSysFtruncate, (u64)fd, 4096, 0, 0) != 0)
+        return 1;
+    volatile u32* p = (volatile u32*)sc6(kSysMmap, 0, 4096, kProtRw, kMapShared, (u64)fd, 0);
+    if ((i64)p < 0)
+        return 1;
+    // Two calls: afterwards the page is as writable as before.
+    if (sc4(kSysMprotect, (u64)p, 4096, 1 /*PROT_READ*/, 0) != 0 || sc4(kSysMprotect, (u64)p, 4096, kProtRw, 0) != 0)
+        return 5;
+    *p = 42;
+    if (sc4(kSysMadvise, (u64)p, 4096, 4 /*MADV_DONTNEED*/, 0) != 0 || *p != 42)
+        return 6;
+    if (sc4(kSysMadvise, (u64)p, 4096, 8 /*MADV_FREE*/, 0) != -22 /*EINVAL*/)
+        return 7;
+    *p = 0;
+    return wake_other_process((u32*)p);
 }
 
 static int big_munmap_probe(void)
@@ -538,6 +565,7 @@ __attribute__((used)) static void synproc_main(void)
 {
     run("shared-memory", shared_memory_probe);
     run("shared-futex", shared_futex_probe);
+    run("memfd-protect", memfd_protect_probe);
     run("big-munmap", big_munmap_probe);
     run("brk-shrink", brk_probe);
     run("siglongjmp", siglongjmp_probe);
