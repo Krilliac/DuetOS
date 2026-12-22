@@ -19111,3 +19111,53 @@ Rejected:
 - W1C of EventOverflow in the drain (the old code): the unit stays stopped and
   nothing records that it needs a restart.
 - Forcing EventLogEn=0 while EventLogRun=1: the spec gives no such step.
+
+## 2026-12-21 - open(O_CREAT) on FAT32 creates the file at once
+
+`OpenOnFat32VolumeOnce` calls `Fat32CreateEmptyAtPath` (check, create and
+read-back in one volume-lock hold) and binds a descriptor that has its slot
+identity from the start. The create-on-first-write flag is gone from the
+descriptor, the open file description, `write`, `fallocate`, `copy_file_range`
+and the lock table.
+
+Rejected:
+- Creating the entry on `close` or `fstat` of a descriptor nobody wrote to: two
+  `O_EXCL` openers would still both succeed, and a missing parent or a full
+  volume would still be reported by a later call.
+- Charging a quota inode at this create only: `unlink` releases none on any
+  backend, so a user at the limit could never create a file again. It goes with
+  the unwired `QuotaPreCreate` / `QuotaOnUnlink` hooks (VFS page).
+
+## 2026-12-21 - An open file description owns a reference on its RamVol node
+
+`LinuxFdPrepare` takes it (`RamVolNodeAcquireById`) and the description release
+funnel drops it after the pool lock, so `dup`, `fork`, `SCM_RIGHTS` and an
+in-flight call all count once, and an unlinked `/tmp` file lives until its last
+close.
+
+Rejected:
+- One reference per descriptor slot: every dup, fork and close path would need
+  its own acquire and release.
+- An identity probe like FAT32's (ask the pool on unlink): the RamVol lock would
+  then be held around the pool lock, and the free would still need a second
+  hook at the last close.
+
+## 2026-12-21 - copy_file_range copies inside one FAT32 volume, else EXDEV
+
+Rejected:
+- A generic kernel copy between backends now: `EXDEV` is the answer on which
+  coreutils, Python and Go fall back to read + write, so nothing fails, and
+  the generic path belongs with `sendfile`.
+- `EINVAL` or `EIO` for those pairs: callers treat them as real errors.
+
+## 2026-12-21 - Linux inode numbers come from the backend's own identity
+
+`linux_file_id.h` builds (st_dev, st_ino) for path stat, `fstat` and
+`StatIsFat32Node`. A FAT32 file is its directory slot, a directory its first
+cluster.
+
+Rejected:
+- The first cluster for FAT32 files: 0 for every empty file, and it changes on
+  the first write, so `tail -F` and editors would see a new file.
+- A hash of the path for every backend: a rename would change `/tmp` numbers,
+  and a descriptor would stop matching its own file after one.

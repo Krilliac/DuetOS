@@ -24,6 +24,7 @@
 #include "proc/process.h"
 #include "security/canary.h"
 #include "subsystems/linux/fs_modify_notify.h"
+#include "subsystems/linux/linux_file_id.h"
 #include "subsystems/linux/syscall_internal.h"
 
 #include <cstdlib>
@@ -252,7 +253,6 @@ void PutStatU32(u8* out_144, u64 off, u32 v)
 }
 void LinuxStatPutTimes(u8*, const fs::file_times::FileTimes&) {}
 #include "lfco_fill_stat_raw.inc"
-#include "lfco_st_dev.inc"
 #include "lfco_fill_stat_entry.inc"
 #include "lfco_stat_path.inc"
 #include "lfco_open_once.inc"

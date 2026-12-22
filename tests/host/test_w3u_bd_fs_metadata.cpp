@@ -61,6 +61,7 @@
 #include "proc/process.h"
 #include "security/canary.h"
 #include "subsystems/linux/linux_stat_times.h"
+#include "subsystems/linux/linux_file_id.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "sync/spinlock.h"
 #include "util/nospec.h"
@@ -629,11 +630,10 @@ bool LinuxFillStatFromSnapshot(core::Process*, const core::Process::LinuxFd& sna
     return false;
 }
 
-// FAT32 stat as StatFat32Path: st_dev is the volume's (vol 0 -> 1, vol 1 -> 2,
-// then 16 + vol), st_ino the root cluster or the entry's first cluster.
-u64 FatStDev(u32 vol)
+// FAT32 stat as StatFat32Path.
+void PutFatStat(u8* st, u32 mode, const LinuxFileId& id)
 {
-    return vol <= 1 ? vol + 1ull : 16ull + vol;
+    PutStat(st, mode, id.dev, id.ino);
 }
 
 i64 StatFat32(u32 vol, const char* leaf, u8* st)
@@ -643,13 +643,13 @@ i64 StatFat32(u32 vol, const char* leaf, u8* st)
         return kENOENT;
     if (leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'))
     {
-        PutStat(st, 040755u, FatStDev(vol), v->root_cluster);
+        PutFatStat(st, 040755u, LinuxFat32RootId(vol, v->root_cluster));
         return 0;
     }
     fs::fat32::DirEntry e{};
     if (!fs::fat32::Fat32LookupPath(v, leaf, &e))
         return kENOENT;
-    PutStat(st, (e.attributes & 0x10) ? 040755u : 0100644u, FatStDev(vol), e.first_cluster);
+    PutFatStat(st, (e.attributes & 0x10) ? 040755u : 0100644u, LinuxFat32FileId(vol, e));
     return 0;
 }
 

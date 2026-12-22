@@ -53,6 +53,7 @@
 #include "subsystems/linux/linux_file_mmap.h"
 #include "subsystems/linux/linux_stat_times.h"
 #include "subsystems/linux/linux_tty_gate.h"
+#include "subsystems/linux/linux_file_id.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "time/tick.h"
 #include "util/nospec.h"
@@ -882,10 +883,6 @@ i64 LinuxDuetFsOpenCreate(core::Process*, const fs::VfsBackendTarget&, u64, u64,
 {
     return -1;
 }
-u64 Fat32StDevForVolume(u32)
-{
-    return 1;
-}
 void CopyCStringBounded(char* dst, u64 cap, const char* src)
 {
     CopyStr(dst, cap, src);
@@ -1101,10 +1098,15 @@ i64 EnforceCgroupIoThrottle(const core::Process*, const core::Process::LinuxFd&,
 #include "rvq_finish_write.inc"
 #include "rvq_write_clamp.inc"
 #include "rvq_fill_stat_raw.inc"
-#include "rvq_dir_fd_perm.inc"
+#include "rvq_dir_fd_stat.inc"
 #include "rvq_fill_stat_snap_untimed.inc"
 } // namespace
 
+// Only a directory descriptor asks; none is opened here.
+i64 LinuxStatCanonicalPath(core::Process*, const char*, bool, u8*)
+{
+    return kENOENT;
+}
 #include "rvq_fill_stat_snap.inc"
 #include "rvq_read_backing.inc"
 #include "rvq_open_canon.inc"

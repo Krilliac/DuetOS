@@ -2102,6 +2102,18 @@ bool RamVolStatWithNode(const char* path, u64* size_out, bool* is_dir_out, bool*
     return true;
 }
 
+bool RamVolLstat(const char* path, RamVolNodeInfo* out)
+{
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    const RamNode* n = RamWalk(path, false, nullptr, nullptr);
+    if (n == nullptr)
+    {
+        return false;
+    }
+    *out = {n->id, n->size, n->mode, n->kind == RamKind::Dir, n->kind == RamKind::Symlink};
+    return true;
+}
+
 void RamVolReaddir(const char* path, RamVolEnumCb cb, void* cookie)
 {
     sync::SpinLockRecursiveGuard g(g_ram_lock);

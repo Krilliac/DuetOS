@@ -479,6 +479,19 @@ bool RamVolStat(const char* path, u64* size_out, bool* is_dir_out, bool* sealed_
 /// (0 for directories / symlinks / miss) under the same g_ram_lock hold.
 bool RamVolStatWithNode(const char* path, u64* size_out, bool* is_dir_out, bool* sealed_out, u64* node_out);
 
+/// What lstat(2) reports about any kind of node, under one lock hold. Unlike
+/// `RamVolStatWithNode`, `id` is set for directories and symlinks too; it is
+/// for telling nodes apart, not for the node-addressed calls (regular files).
+struct RamVolNodeInfo
+{
+    u64 id;
+    u64 size; // a symlink's target length
+    u32 mode; // permission bits
+    bool is_dir;
+    bool is_symlink;
+};
+bool RamVolLstat(const char* path, RamVolNodeInfo* out);
+
 using RamVolEnumCb = void (*)(const char* name, u64 size, bool is_dir, bool sealed, void* cookie);
 /// Enumerate the immediate children of a directory.
 void RamVolReaddir(const char* path, RamVolEnumCb cb, void* cookie);

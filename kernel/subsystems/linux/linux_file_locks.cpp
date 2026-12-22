@@ -65,9 +65,9 @@ u64 FnvHashPath(const char* path, u64 cap)
 }
 
 // Key a descriptor by (st_dev, st_ino) from its own stat.
-// - Regular files on Ramfs always report constant st_ino 0x400, and empty
-//   FAT32 files report st_ino 0: hash snap.path (with vfs_volume mixed into
-//   dev) so distinct files never alias.
+// - FAT32 files by slot and generation, which a rename keeps; built-in files,
+//   and any file that reports st_ino 0, by a hash of snap.path (with
+//   vfs_volume mixed into dev).
 // - Anonymous objects (pipe/socket/memfd...) with st_ino 0 and empty path key
 //   by their own OFD incarnation key so unrelated objects never alias.
 bool LockKeyOf(core::Process* p, const core::Process::LinuxFd& snap, u64 ofd_key, fs::locks::FileLockKey* out,

@@ -33,6 +33,7 @@
 #include "subsystems/linux/devpts_linux.h"
 #include "fs/file_times.h"
 #include "subsystems/linux/linux_stat_times.h"
+#include "subsystems/linux/linux_file_id.h"
 #include "subsystems/linux/syscall_internal.h"
 
 #include <cstring>
@@ -218,6 +219,17 @@ bool RamVolMode(const char*, u32* mode_out)
     if (!g_ramvol_mode_present || mode_out == nullptr)
         return false;
     *mode_out = g_ramvol_stored_mode;
+    return true;
+}
+
+bool RamVolLstat(const char*, RamVolNodeInfo* out)
+{
+    ++g_ramvol_stat_calls;
+    if (!g_ramvol_exists)
+        return false;
+    *out = {g_excl_node_id, g_ramvol_size,
+            g_ramvol_mode_present ? g_ramvol_stored_mode : RamVolDefaultMode(g_ramvol_is_dir, false), g_ramvol_is_dir,
+            g_ramvol_is_symlink};
     return true;
 }
 
@@ -663,7 +675,7 @@ i64 BindSimpleRegularFd(core::Process*, const core::Process::LinuxFd&, u64)
     return 7;
 }
 
-#include "w3ubd_wire_dir_fd_perm.inc"
+#include "w3ubd_wire_dir_fd_stat.inc"
 
 } // namespace
 
