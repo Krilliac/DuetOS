@@ -157,6 +157,10 @@ struct FakeMscDevice
     u32 data_submits = 0; // doorbells rung for data phases
     u32 max_segs = 0;     // most segments one submit takes; 0 = all
     u32 stall_after = 0;  // data-IN: stall once this many bytes moved; 0 = never
+    // data-IN, once: the transfer errors after this many bytes, the last page
+    // is garbage, and the CSW claims success for exactly those bytes.
+    u32 babble_after = 0;
+    u32 residue = 0;
 
     // Last submitted bulk TRB state (one in-flight per device).
     u64 active_trb = 0;
@@ -674,6 +678,18 @@ bool XhciBulkPollByToken(u64 token, u8, u64 trb_phys, u32* out_bytes, u64)
                 *out_bytes = d->stall_after;
             return false;
         }
+        if (d->babble_after != 0)
+        {
+            std::vector<u8> torn(d->data_in.begin(), d->data_in.begin() + d->babble_after);
+            std::fill(torn.begin() + (d->babble_after - 1u) / 4096u * 4096u, torn.end(), u8(0xBD));
+            move_data(torn.data(), d->babble_after, /*to_host=*/true);
+            d->residue = d->data_len - d->babble_after;
+            d->phase = BotPhase::Csw;
+            if (out_bytes != nullptr)
+                *out_bytes = d->babble_after;
+            d->babble_after = 0;
+            return false;
+        }
         move_data(d->data_in.data() + d->data_done, n, /*to_host=*/true);
         d->data_done += n;
         // A short packet or the last byte ends the data phase.
@@ -687,7 +703,8 @@ bool XhciBulkPollByToken(u64 token, u8, u64 trb_phys, u32* out_bytes, u64)
     {
         std::memcpy(virt, "USBS", 4);
         PutLeU32(virt + 4, d->tag);
-        PutLeU32(virt + 8, 0);
+        PutLeU32(virt + 8, d->residue);
+        d->residue = 0;
         virt[12] = d->status;
         d->phase = BotPhase::Cbw;
         if (out_bytes != nullptr)
@@ -781,6 +798,20 @@ void TestLargeTransferRingsOneDoorbell()
     g_devs[0].stall_after = 0;
     EXPECT_EQ(desc.ops->read(desc.cookie, 200, kSectors, rd.data()), 0);
     EXPECT_EQ(std::memcmp(rd.data(), wr.data(), rd.size()), 0);
+
+    // The transfer errors, but the CSW says all is well and its residue matches
+    // the byte count of the failed transfer: in the last page, and mid-chain.
+    // The bytes of the page it failed on must never reach a successful read.
+    for (const u32 bytes : {kSectors * 512u, 3u * 4096u + 512u})
+    {
+        g_devs[0].babble_after = bytes;
+        std::fill(rd.begin(), rd.end(), u8(0));
+        const i32 rc = desc.ops->read(desc.cookie, 200, kSectors, rd.data());
+        EXPECT_EQ(g_devs[0].babble_after, 0u);
+        EXPECT_TRUE(rc != 0 || std::memcmp(rd.data(), wr.data(), rd.size()) == 0);
+        EXPECT_EQ(desc.ops->read(desc.cookie, 200, kSectors, rd.data()), 0);
+        EXPECT_EQ(std::memcmp(rd.data(), wr.data(), rd.size()), 0);
+    }
 
     // Unplugged with a chain on the ring: the controller may still write to
     // all sixteen frames, so all of them wait for Disable Slot.
