@@ -42,7 +42,7 @@ namespace
 {
 enum class Covered
 {
-    None,  // no mount entry covers the path
+    None, // no mount entry covers the path
     Mapped,
     Stale, // an entry covers it, but its backing no longer matches
 };

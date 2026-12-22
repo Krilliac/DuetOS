@@ -307,70 +307,100 @@ void FatBpb(u8* s)
 void TestRefusedTables()
 {
     // Whole-device filesystems. Boot code can look like entries: make it so.
-    ExpectNoViews("fat32", [](TestDisk& t) {
-        WriteSampleTable(t);
-        FatBpb(Sector(t, 0));
-        std::memcpy(Sector(t, 0) + 82, "FAT32   ", 8);
-    });
-    ExpectNoViews("exfat", [](TestDisk& t) {
-        WriteSampleTable(t);
-        std::memcpy(Sector(t, 0) + 3, "EXFAT   ", 8);
-    });
-    ExpectNoViews("ntfs", [](TestDisk& t) {
-        WriteSampleTable(t);
-        std::memcpy(Sector(t, 0) + 3, "NTFS    ", 8);
-    });
+    ExpectNoViews("fat32",
+                  [](TestDisk& t)
+                  {
+                      WriteSampleTable(t);
+                      FatBpb(Sector(t, 0));
+                      std::memcpy(Sector(t, 0) + 82, "FAT32   ", 8);
+                  });
+    ExpectNoViews("exfat",
+                  [](TestDisk& t)
+                  {
+                      WriteSampleTable(t);
+                      std::memcpy(Sector(t, 0) + 3, "EXFAT   ", 8);
+                  });
+    ExpectNoViews("ntfs",
+                  [](TestDisk& t)
+                  {
+                      WriteSampleTable(t);
+                      std::memcpy(Sector(t, 0) + 3, "NTFS    ", 8);
+                  });
     // One bad entry spoils the table.
-    ExpectNoViews("overlap", [](TestDisk& t) {
-        WriteSampleTable(t);
-        PutEntry(Sector(t, 0), 2, 0x00, 0x83, 163, 10);
-    });
-    ExpectNoViews("in-extended", [](TestDisk& t) {
-        WriteSampleTable(t);
-        PutEntry(Sector(t, 0), 2, 0x00, 0x83, 480, 10); // inside the extended partition
-    });
-    ExpectNoViews("past-end", [](TestDisk& t) {
-        WriteSampleTable(t);
-        PutEntry(Sector(t, 0), 2, 0x00, 0x83, 505, 8);
-    });
-    ExpectNoViews("huge", [](TestDisk& t) {
-        WriteSampleTable(t);
-        PutEntry(Sector(t, 0), 2, 0x00, 0x83, 0xFFFFFFFFu, 0xFFFFFFFFu);
-    });
-    ExpectNoViews("boot-byte", [](TestDisk& t) {
-        WriteSampleTable(t);
-        PutEntry(Sector(t, 0), 2, 0x17, 0x83, 170, 10);
-    });
-    ExpectNoViews("lba0", [](TestDisk& t) {
-        PutEntry(Sector(t, 0), 0, 0x80, 0x17, 0, 100); // isohybrid image
-    });
-    ExpectNoViews("empty-entry", [](TestDisk& t) {
-        WriteSampleTable(t);
-        PutEntry(Sector(t, 0), 2, 0x00, 0x83, 170, 0);
-    });
+    ExpectNoViews("overlap",
+                  [](TestDisk& t)
+                  {
+                      WriteSampleTable(t);
+                      PutEntry(Sector(t, 0), 2, 0x00, 0x83, 163, 10);
+                  });
+    ExpectNoViews("in-extended",
+                  [](TestDisk& t)
+                  {
+                      WriteSampleTable(t);
+                      PutEntry(Sector(t, 0), 2, 0x00, 0x83, 480, 10); // inside the extended partition
+                  });
+    ExpectNoViews("past-end",
+                  [](TestDisk& t)
+                  {
+                      WriteSampleTable(t);
+                      PutEntry(Sector(t, 0), 2, 0x00, 0x83, 505, 8);
+                  });
+    ExpectNoViews("huge",
+                  [](TestDisk& t)
+                  {
+                      WriteSampleTable(t);
+                      PutEntry(Sector(t, 0), 2, 0x00, 0x83, 0xFFFFFFFFu, 0xFFFFFFFFu);
+                  });
+    ExpectNoViews("boot-byte",
+                  [](TestDisk& t)
+                  {
+                      WriteSampleTable(t);
+                      PutEntry(Sector(t, 0), 2, 0x17, 0x83, 170, 10);
+                  });
+    ExpectNoViews("lba0",
+                  [](TestDisk& t)
+                  {
+                      PutEntry(Sector(t, 0), 0, 0x80, 0x17, 0, 100); // isohybrid image
+                  });
+    ExpectNoViews("empty-entry",
+                  [](TestDisk& t)
+                  {
+                      WriteSampleTable(t);
+                      PutEntry(Sector(t, 0), 2, 0x00, 0x83, 170, 0);
+                  });
     // EBR chains: a loop back to the first, one to itself, a logical partition
     // that leaves the extended one.
-    ExpectNoViews("ebr-loop", [](TestDisk& t) {
-        WriteSampleTable(t);
-        PutEntry(Sector(t, 300), 1, 0x00, 0x05, 0, 100);
-    });
-    ExpectNoViews("ebr-self", [](TestDisk& t) {
-        WriteSampleTable(t);
-        PutEntry(Sector(t, 300), 1, 0x00, 0x05, 100, 100);
-    });
-    ExpectNoViews("logical-out", [](TestDisk& t) {
-        WriteSampleTable(t);
-        PutEntry(Sector(t, 300), 0, 0x00, 0x83, 10, 195);
-    });
-    ExpectNoViews("no-entries", [](TestDisk& t) {
-        Sector(t, 0)[510] = 0x55;
-        Sector(t, 0)[511] = 0xAA;
-    });
+    ExpectNoViews("ebr-loop",
+                  [](TestDisk& t)
+                  {
+                      WriteSampleTable(t);
+                      PutEntry(Sector(t, 300), 1, 0x00, 0x05, 0, 100);
+                  });
+    ExpectNoViews("ebr-self",
+                  [](TestDisk& t)
+                  {
+                      WriteSampleTable(t);
+                      PutEntry(Sector(t, 300), 1, 0x00, 0x05, 100, 100);
+                  });
+    ExpectNoViews("logical-out",
+                  [](TestDisk& t)
+                  {
+                      WriteSampleTable(t);
+                      PutEntry(Sector(t, 300), 0, 0x00, 0x83, 10, 195);
+                  });
+    ExpectNoViews("no-entries",
+                  [](TestDisk& t)
+                  {
+                      Sector(t, 0)[510] = 0x55;
+                      Sector(t, 0)[511] = 0xAA;
+                  });
     // A damaged GPT is not read through its protective MBR.
-    ExpectNoViews("bad-gpt", [](TestDisk& t) {
-        PutEntry(Sector(t, 0), 0, 0x00, 0xEE, 1, 511);
-        PutEntry(Sector(t, 0), 1, 0x00, 0x0C, 64, 100);
-    });
+    ExpectNoViews("bad-gpt",
+                  [](TestDisk& t)
+                  {
+                      PutEntry(Sector(t, 0), 0, 0x00, 0xEE, 1, 511);
+                      PutEntry(Sector(t, 0), 1, 0x00, 0x0C, 64, 100);
+                  });
 }
 
 // An extended partition whose first EBR was never written: the primary stays.

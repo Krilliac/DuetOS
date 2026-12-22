@@ -114,8 +114,7 @@ int g_fat0_calls = 0; // stat / open calls that reached FAT32 volume 0
 bool UnderMount(const char* path, const char* point)
 {
     const std::size_t n = std::strlen(point);
-    return g_net_mounts && path != nullptr && std::strncmp(path, point, n) == 0 &&
-           (path[n] == '/' || path[n] == '\0');
+    return g_net_mounts && path != nullptr && std::strncmp(path, point, n) == 0 && (path[n] == '/' || path[n] == '\0');
 }
 
 i32 FakeDuetBlockRead(void*, u32, u8*)

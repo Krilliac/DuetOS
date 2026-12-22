@@ -304,8 +304,8 @@ bool ReconnectTcpSession(NfsSocketSession* s)
 // restart, network outage): connect again, so the mount recovers by itself.
 bool RestoreLostTcpSession(NfsSocketSession* s)
 {
-    if (s->reconnect_refused && ElapsedTicks(s->reconnect_refused_tick, s->ops.monotonic_ticks(s->ops.ctx)) <
-                                    kNfsReconnectHoldoffTicks)
+    if (s->reconnect_refused &&
+        ElapsedTicks(s->reconnect_refused_tick, s->ops.monotonic_ticks(s->ops.ctx)) < kNfsReconnectHoldoffTicks)
     {
         return false;
     }

@@ -72,7 +72,7 @@ struct FakeNfsServer
     std::atomic<bool> parked{false};
     std::atomic<bool> released{false};
     std::atomic<bool> finish{false}; // end the listing at the next reply
-    std::vector<u8> file_data;    // READ source
+    std::vector<u8> file_data;       // READ source
     // Observed.
     u32 write_calls = 0u;
     u32 read_calls = 0u;
