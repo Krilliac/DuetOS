@@ -45,7 +45,9 @@
 namespace duetos::acpi
 {
 
-inline constexpr u32 kMaxAmlNsEntries = 512;
+// Laptop firmware declares several thousand objects, and its touchpad sits far
+// into the table. A full table drops the rest, which reads as "not present".
+inline constexpr u32 kMaxAmlNsEntries = 8192;
 
 enum class AmlObjectKind : u8
 {

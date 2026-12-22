@@ -637,6 +637,32 @@ constexpr u16 kMaxExprDepth = 64;
 constexpr u16 kMaxTermDepth = 32;
 constexpr u8 kMaxRegionEvalDepth = 4u;
 
+// Names and buffer fields a method declares while it runs. They belong to that
+// one invocation: a called method does not see them, and they end with it.
+constexpr u8 kMaxMethodNames = 12;
+constexpr u8 kMaxMethodBufferFields = 12;
+
+struct MethodName
+{
+    char seg[5];
+    u16 node; // arena index of the value
+};
+
+struct MethodBufferField
+{
+    enum class Source : u8
+    {
+        Local,
+        Arg,
+        Node // arena value of a MethodName
+    };
+    char seg[5];
+    Source source;
+    u16 index;
+    u32 bit_offset;
+    u32 bit_width;
+};
+
 struct EvalState
 {
     Arena& arena;
@@ -652,6 +678,10 @@ struct EvalState
     u16 term_depth = 0;        // ExecTermList statement-block nesting depth guard
     u8 depth = 0;              // method-call recursion depth
     u8 region_eval_depth = 0u; // per-evaluation computed OperationRegion depth guard
+    u8 name_count = 0;
+    u8 buffer_field_count = 0;
+    MethodName names[kMaxMethodNames] = {};
+    MethodBufferField buffer_fields[kMaxMethodBufferFields] = {};
 
     EvalState(Arena& a, const char* s, const AmlValue* in_args, u32 in_argc) : arena(a), scope(s)
     {
@@ -681,6 +711,188 @@ u64 AsInteger(const AmlValue& v)
     default:
         return 0;
     }
+}
+
+// AML compares two buffers (a UUID, for example) or two strings byte by byte;
+// anything else compares as integers.
+bool AmlValuesEqual(const AmlValue& a, const AmlValue& b)
+{
+    if (a.type != b.type || (a.type != AmlType::Buffer && a.type != AmlType::String))
+        return AsInteger(a) == AsInteger(b);
+    if (a.len != b.len)
+        return false;
+    for (u32 i = 0; i < a.len; ++i)
+    {
+        if (a.bytes[i] != b.bytes[i])
+            return false;
+    }
+    return true;
+}
+
+// The single plain segment a method-local name is found by; nullptr when the
+// reference is rooted, has a '^', or spans several segments.
+const char* MethodLocalSeg(const NameRef& nr)
+{
+    return (!nr.root && nr.caret == 0 && nr.seg_count == 1) ? nr.segs[0] : nullptr;
+}
+
+bool SegEq(const char* a, const char* b)
+{
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+}
+
+MethodName* FindMethodName(EvalState& st, const char* seg)
+{
+    for (u8 i = 0; i < st.name_count; ++i)
+    {
+        if (SegEq(st.names[i].seg, seg))
+            return &st.names[i];
+    }
+    return nullptr;
+}
+
+const MethodBufferField* FindMethodBufferField(const EvalState& st, const char* seg)
+{
+    for (u8 i = 0; i < st.buffer_field_count; ++i)
+    {
+        if (SegEq(st.buffer_fields[i].seg, seg))
+            return &st.buffer_fields[i];
+    }
+    return nullptr;
+}
+
+// Declare `seg` (or give an existing declaration a new value: a Name inside a
+// While runs once per pass). False when the table or the arena is full.
+bool DeclareMethodName(EvalState& st, const char* seg, const AmlValue& value)
+{
+    MethodName* slot = FindMethodName(st, seg);
+    if (slot == nullptr)
+    {
+        if (st.name_count >= kMaxMethodNames)
+            return false;
+        const int node = st.arena.Alloc();
+        if (node < 0)
+            return false;
+        slot = &st.names[st.name_count++];
+        StrCopy(slot->seg, seg, sizeof(slot->seg));
+        slot->node = static_cast<u16>(node);
+    }
+    st.arena.nodes[slot->node] = value;
+    return true;
+}
+
+AmlValue* MethodBufferFieldSource(EvalState& st, const MethodBufferField& f)
+{
+    switch (f.source)
+    {
+    case MethodBufferField::Source::Local:
+        return &st.locals[f.index];
+    case MethodBufferField::Source::Arg:
+        return &st.args[f.index];
+    case MethodBufferField::Source::Node:
+    default:
+        return &st.arena.nodes[f.index];
+    }
+}
+
+// The source may have been reassigned since the field was declared, so the
+// range is checked on every access, not only at the declaration.
+bool MethodBufferFieldInRange(const AmlValue& src, const MethodBufferField& f)
+{
+    const u32 bits = static_cast<u32>(src.len) * 8u;
+    return src.type == AmlType::Buffer && f.bit_width != 0 && f.bit_width <= bits && f.bit_offset <= bits - f.bit_width;
+}
+
+bool ReadMethodBufferField(EvalState& st, const MethodBufferField& f, AmlValue& out)
+{
+    const AmlValue& src = *MethodBufferFieldSource(st, f);
+    if (!MethodBufferFieldInRange(src, f))
+        return false;
+    AmlValue v;
+    v.type = f.bit_width <= 64u ? AmlType::Integer : AmlType::Buffer;
+    v.len = v.type == AmlType::Buffer ? static_cast<u16>((f.bit_width + 7u) / 8u) : u16{0};
+    for (u32 i = 0; i < f.bit_width; ++i)
+    {
+        const u32 bit = f.bit_offset + i;
+        const u64 one = (src.bytes[bit / 8u] >> (bit % 8u)) & 1u;
+        if (v.type == AmlType::Integer)
+            v.integer |= one << i;
+        else
+            v.bytes[i / 8u] = static_cast<u8>(v.bytes[i / 8u] | (one << (i % 8u)));
+    }
+    out = v;
+    return true;
+}
+
+bool WriteMethodBufferField(EvalState& st, const MethodBufferField& f, const AmlValue& v)
+{
+    AmlValue& dst = *MethodBufferFieldSource(st, f);
+    if (!MethodBufferFieldInRange(dst, f))
+        return false;
+    for (u32 i = 0; i < f.bit_width; ++i)
+    {
+        // A value shorter than the field is extended with zeros.
+        u32 one = 0;
+        if (v.type == AmlType::Buffer)
+            one = (i / 8u) < v.len ? (static_cast<u32>(v.bytes[i / 8u]) >> (i % 8u)) & 1u : 0u;
+        else
+            one = i < 64u ? static_cast<u32>((AsInteger(v) >> i) & 1u) : 0u;
+        const u32 bit = f.bit_offset + i;
+        const u32 mask = 1u << (bit % 8u);
+        dst.bytes[bit / 8u] = static_cast<u8>((dst.bytes[bit / 8u] & ~mask) | (one != 0u ? mask : 0u));
+    }
+    return true;
+}
+
+// Length of a resource template without its End Tag; false when there is none.
+bool ResourceTemplateBodyLength(const AmlValue& t, u32* out_len)
+{
+    if (t.type != AmlType::Buffer)
+        return false;
+    u32 pos = 0;
+    while (pos < t.len)
+    {
+        const u8 tag = t.bytes[pos];
+        u32 step = 0;
+        if ((tag & 0x80u) == 0u)
+        {
+            if (((tag >> 3) & 0x0Fu) == 0x0Fu)
+            {
+                *out_len = pos;
+                return true;
+            }
+            step = 1u + (tag & 0x07u);
+        }
+        else
+        {
+            if (t.len - pos < 3u)
+                return false;
+            step = 3u + (static_cast<u32>(t.bytes[pos + 1u]) | (static_cast<u32>(t.bytes[pos + 2u]) << 8u));
+        }
+        if (step > t.len - pos)
+            return false;
+        pos += step;
+    }
+    return false;
+}
+
+// ConcatenateResTemplate: a's descriptors, then b's, then one End Tag.
+bool JoinResourceTemplates(const AmlValue& a, const AmlValue& b, AmlValue& out)
+{
+    u32 la = 0;
+    u32 lb = 0;
+    if (!ResourceTemplateBodyLength(a, &la) || !ResourceTemplateBodyLength(b, &lb) || la + lb + 2u > kAmlBufCap)
+        return false;
+    AmlValue v;
+    v.type = AmlType::Buffer;
+    v.len = static_cast<u16>(la + lb + 2u);
+    for (u32 i = 0; i < la; ++i)
+        v.bytes[i] = a.bytes[i];
+    for (u32 i = 0; i < lb; ++i)
+        v.bytes[la + i] = b.bytes[i];
+    v.bytes[la + lb] = 0x79; // End Tag; checksum 0 = "not computed"
+    out = v;
+    return true;
 }
 
 // Forward decls — the evaluator is mutually recursive.
@@ -797,10 +1009,14 @@ struct Target
         Local,
         Arg,
         Field,
-        Name
+        Name,
+        MethodName,
+        MethodBufferField
     } kind = Kind::Discard;
     u8 index = 0;
     const AmlFieldInfo* field = nullptr;
+    const struct MethodBufferField* buffer_field = nullptr;
+    u16 node = 0; // MethodName: arena index of its value
     char name_path[64] = {};
 };
 
@@ -835,6 +1051,21 @@ bool ReadTarget(const u8* p, u32 len, u32& pos, EvalState& st, Target& tgt)
     if (!ReadNameRef(p + pos, len - pos, &nr, &c))
         return false;
     pos += c;
+    if (const char* seg = MethodLocalSeg(nr))
+    {
+        if (const MethodBufferField* f = FindMethodBufferField(st, seg))
+        {
+            tgt.kind = Target::Kind::MethodBufferField;
+            tgt.buffer_field = f;
+            return true;
+        }
+        if (const MethodName* n = FindMethodName(st, seg))
+        {
+            tgt.kind = Target::Kind::MethodName;
+            tgt.node = n->node;
+            return true;
+        }
+    }
     char abs[64];
     for (u32 trim = 0;; ++trim)
     {
@@ -887,6 +1118,13 @@ void StoreToTarget(const Target& tgt, const AmlValue& v, EvalState& st)
                 KLOG_WARN("acpi/aml", "Store to Name dropped: Name overlay table full");
         }
         break;
+    case Target::Kind::MethodName:
+        st.arena.nodes[tgt.node] = v;
+        break;
+    case Target::Kind::MethodBufferField:
+        if (!WriteMethodBufferField(st, *tgt.buffer_field, v))
+            KLOG_WARN("acpi/aml", "Store to a buffer field outside its buffer dropped");
+        break;
     case Target::Kind::Discard:
     default:
         break;
@@ -897,6 +1135,16 @@ void StoreToTarget(const Target& tgt, const AmlValue& v, EvalState& st)
 // read; Name → decode its DataRefObject; otherwise Uninit.
 bool ResolveNameValue(const NameRef& nr, EvalState& st, const u8* p, u32 len, u32& pos, AmlValue& out)
 {
+    if (const char* seg = MethodLocalSeg(nr))
+    {
+        if (const MethodBufferField* f = FindMethodBufferField(st, seg))
+            return ReadMethodBufferField(st, *f, out);
+        if (const MethodName* n = FindMethodName(st, seg))
+        {
+            out = st.arena.nodes[n->node];
+            return true;
+        }
+    }
     char abs[64];
     for (u32 trim = 0;; ++trim)
     {
@@ -999,6 +1247,125 @@ struct TermDepthGuard
     explicit TermDepthGuard(EvalState& s) : st(s), ok(++s.term_depth <= kMaxTermDepth) {}
     ~TermDepthGuard() { --st.term_depth; }
 };
+
+// The four helpers below hold AmlValue copies (about 280 bytes each). They
+// stay out of line so EvalTermArg / ExecTermList, which recurse, do not carry
+// those copies in every frame.
+
+#if !defined(_MSC_VER)
+[[gnu::noinline]]
+#endif
+bool EvalValuesEqual(const u8* p, u32 len, u32& pos, EvalState& st, bool& equal)
+{
+    AmlValue a;
+    AmlValue b;
+    if (!EvalTermArg(p, len, pos, st, a) || !EvalTermArg(p, len, pos, st, b))
+        return false;
+    equal = AmlValuesEqual(a, b);
+    return true;
+}
+
+#if !defined(_MSC_VER)
+[[gnu::noinline]]
+#endif
+bool EvalConcatenateResTemplate(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
+{
+    AmlValue a;
+    AmlValue b;
+    if (!EvalTermArg(p, len, pos, st, a) || !EvalTermArg(p, len, pos, st, b))
+        return false;
+    Target t;
+    if (!ReadTarget(p, len, pos, st, t) || !JoinResourceTemplates(a, b, out))
+        return false;
+    StoreToTarget(t, out, st);
+    return true;
+}
+
+// Name(NameSeg, DataRefObject) inside a method; p[pos] is past the NameOp.
+#if !defined(_MSC_VER)
+[[gnu::noinline]]
+#endif
+bool ExecDeclareName(const u8* p, u32 len, u32& pos, EvalState& st)
+{
+    NameRef nr;
+    u32 c = 0;
+    if (!ReadNameRef(p + pos, len - pos, &nr, &c))
+        return false;
+    pos += c;
+    const char* seg = MethodLocalSeg(nr);
+    AmlValue v;
+    return seg != nullptr && EvalTermArg(p, len, pos, st, v) && DeclareMethodName(st, seg, v);
+}
+
+// Create{Bit,Byte,Word,DWord,QWord}Field(Source, Index, Name) and
+// CreateField(Source, BitIndex, NumBits, Name). `fixed_bits` 0 = CreateField.
+// GAP: a field on a Name outside the method edits a copy that ends with the
+// call, and a field declared in a device body is not modelled -- revisit
+// together with running _INI, the only place that needs either.
+#if !defined(_MSC_VER)
+[[gnu::noinline]]
+#endif
+bool ExecCreateField(const u8* p, u32 len, u32& pos, EvalState& st, u32 fixed_bits)
+{
+    if (pos >= len || st.buffer_field_count >= kMaxMethodBufferFields)
+        return false;
+    MethodBufferField f{};
+    const u8 op = p[pos];
+    if (op >= 0x60 && op <= 0x67)
+    {
+        f.source = MethodBufferField::Source::Local;
+        f.index = static_cast<u16>(op - 0x60);
+        ++pos;
+    }
+    else if (op >= 0x68 && op <= 0x6E)
+    {
+        f.source = MethodBufferField::Source::Arg;
+        f.index = static_cast<u16>(op - 0x68);
+        ++pos;
+    }
+    else
+    {
+        NameRef nr;
+        u32 c = 0;
+        if (!ReadNameRef(p + pos, len - pos, &nr, &c) || nr.seg_count == 0)
+            return false;
+        const char* seg = nr.segs[nr.seg_count - 1];
+        if (MethodLocalSeg(nr) == nullptr || FindMethodName(st, seg) == nullptr)
+        {
+            AmlValue v;
+            if (!EvalTermArg(p, len, pos, st, v) || !DeclareMethodName(st, seg, v))
+                return false;
+        }
+        else
+        {
+            pos += c;
+        }
+        f.source = MethodBufferField::Source::Node;
+        f.index = FindMethodName(st, seg)->node;
+    }
+
+    u64 index = 0;
+    u64 bits = fixed_bits;
+    if (!ReadIntArg(p, len, pos, st, index) || (fixed_bits == 0u && !ReadIntArg(p, len, pos, st, bits)))
+        return false;
+    constexpr u64 kMaxBits = static_cast<u64>(kAmlBufCap) * 8u;
+    if (index > kMaxBits || bits == 0u || bits > kMaxBits)
+        return false;
+    // CreateField and CreateBitField count in bits, the others in bytes.
+    f.bit_offset = static_cast<u32>(fixed_bits <= 1u ? index : index * 8u);
+    f.bit_width = static_cast<u32>(bits);
+
+    NameRef name;
+    u32 nc = 0;
+    if (!ReadNameRef(p + pos, len - pos, &name, &nc) || MethodLocalSeg(name) == nullptr)
+        return false;
+    pos += nc;
+    if (!MethodBufferFieldInRange(*MethodBufferFieldSource(st, f), f))
+        return false;
+    StrCopy(f.seg, name.segs[0], sizeof(f.seg));
+    st.buffer_fields[st.buffer_field_count++] = f;
+    return true;
+}
 
 // EvalTermArg — decode and evaluate one TermArg at p[pos], advance pos.
 bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
@@ -1270,6 +1637,10 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
         return true;
     }
 
+    // ConcatenateResTemplate(Source1, Source2, Target).
+    if (op == 0x84)
+        return EvalConcatenateResTemplate(p, len, pos, st, out);
+
     // Logical. LNot (0x92) doubles as a prefix for LNotEqual /
     // LLessEqual / LGreaterEqual (0x92 0x93/0x95/0x94).
     if (op == 0x90 || op == 0x91)
@@ -1285,10 +1656,18 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
         if (pos < len && (p[pos] == 0x93 || p[pos] == 0x94 || p[pos] == 0x95))
         {
             const u8 sub = p[pos++];
+            if (sub == 0x93)
+            {
+                bool eq = false;
+                if (!EvalValuesEqual(p, len, pos, st, eq))
+                    return false;
+                out = AmlValue::Int(eq ? 0 : ~0ULL);
+                return true;
+            }
             u64 a = 0, b = 0;
             if (!ReadIntArg(p, len, pos, st, a) || !ReadIntArg(p, len, pos, st, b))
                 return false;
-            bool r = sub == 0x93 ? (a != b) : sub == 0x94 ? (a <= b) : (a >= b);
+            bool r = sub == 0x94 ? (a <= b) : (a >= b);
             out = AmlValue::Int(r ? ~0ULL : 0);
             return true;
         }
@@ -1298,18 +1677,27 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
         out = AmlValue::Int(a ? 0 : ~0ULL);
         return true;
     }
-    if (op == 0x93 || op == 0x94 || op == 0x95)
+    if (op == 0x93)
+    {
+        bool eq = false;
+        if (!EvalValuesEqual(p, len, pos, st, eq))
+            return false;
+        out = AmlValue::Int(eq ? ~0ULL : 0);
+        return true;
+    }
+    if (op == 0x94 || op == 0x95)
     {
         u64 a = 0, b = 0;
         if (!ReadIntArg(p, len, pos, st, a) || !ReadIntArg(p, len, pos, st, b))
             return false;
-        bool r = op == 0x93 ? (a == b) : op == 0x94 ? (a > b) : (a < b);
+        bool r = op == 0x94 ? (a > b) : (a < b);
         out = AmlValue::Int(r ? ~0ULL : 0);
         return true;
     }
 
-    // Store(Source, Target) → value of Source.
-    if (op == 0x70)
+    // Store(Source, Target) / CopyObject(Source, Target) → value of Source.
+    // Values are copies in this model, so the two do the same.
+    if (op == 0x70 || op == 0x9D)
     {
         AmlValue v;
         if (!EvalTermArg(p, len, pos, st, v))
@@ -1322,8 +1710,8 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
         return true;
     }
 
-    // SizeOf / ToInteger / ToBuffer / ToHexString / ToDecimalString /
-    // ToString / DerefOf — single-operand, best-effort coercions.
+    // SizeOf / DerefOf (one operand) and ToInteger / ToBuffer / ToHexString /
+    // ToDecimalString / ToString (operand + Target): best-effort coercions.
     if (op == 0x87) // SizeOf
     {
         AmlValue v;
@@ -1342,9 +1730,11 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
             return false;
         if (op == 0x99)
         {
+            Target t;
+            if (!ReadTarget(p, len, pos, st, t))
+                return false;
             out = AmlValue::Int(AsInteger(v));
-            // ToInteger has an optional Target in ASL but the encoded
-            // form here is the 1-arg expression; no Target byte.
+            StoreToTarget(t, out, st);
         }
         else
             out = v;
@@ -1609,6 +1999,28 @@ bool ExecTermList(const u8* p, u32 len, u32 begin, u32 end, EvalState& st)
                 st.cont = false;
             }
             pos = w_end;
+            continue;
+        }
+        if (op == 0x08) // Name(NameSeg, DataRefObject)
+        {
+            ++pos;
+            if (!ExecDeclareName(p, len, pos, st))
+                return false;
+            continue;
+        }
+        if ((op >= 0x8A && op <= 0x8D) || op == 0x8F) // Create*Field
+        {
+            ++pos;
+            const u32 bits = op == 0x8A ? 32u : op == 0x8B ? 16u : op == 0x8C ? 8u : op == 0x8D ? 1u : 64u;
+            if (!ExecCreateField(p, len, pos, st, bits))
+                return false;
+            continue;
+        }
+        if (op == 0x5B && pos + 1 < len && p[pos + 1] == 0x13) // CreateField
+        {
+            pos += 2;
+            if (!ExecCreateField(p, len, pos, st, 0u))
+                return false;
             continue;
         }
         if (op == 0x86) // Notify(Object, Value)

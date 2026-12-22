@@ -22,6 +22,8 @@
  *     ObjectType / Match / Mid / Concatenate / To{Integer,Buffer,
  *     String,HexString,DecimalString} / FindSet{Left,Right}Bit.
  *   - Sleep / Stall / Acquire / Release / Notify / Noop.
+ *   - Name, Create*Field and ConcatenateResTemplate inside a method, which
+ *     is how firmware builds a _CRS at run time.
  *   - OperationRegion access for SystemIO, SystemMemory, PCI_Config
  *     directly; EmbeddedControl / SMBus via a registered handler
  *     (the EC driver plugs in here in a later slice).

@@ -48,8 +48,8 @@ constinit u32 g_entry_count = 0;
 // OperationRegion + FieldUnit index. Populated alongside the
 // namespace walk; consumed by the AML method interpreter
 // (aml_eval.cpp) to back FieldUnit reads/writes.
-inline constexpr u32 kMaxAmlRegions = 64;
-inline constexpr u32 kMaxAmlFields = 256;
+inline constexpr u32 kMaxAmlRegions = 256;
+inline constexpr u32 kMaxAmlFields = 4096;
 constinit AmlRegionInfo g_regions[kMaxAmlRegions] = {};
 constinit u32 g_region_count = 0;
 constinit AmlFieldInfo g_fields[kMaxAmlFields] = {};
@@ -311,6 +311,8 @@ void AmlNamespaceBuild()
     // so saturation against kMaxAmlNsEntries is grep-able from a
     // post-mortem.
     KLOG_INFO_2V("acpi/aml", "namespace built", "entries", g_entry_count, "cap", kMaxAmlNsEntries);
+    if (g_entry_count >= kMaxAmlNsEntries || g_region_count >= kMaxAmlRegions || g_field_count >= kMaxAmlFields)
+        KLOG_WARN("acpi/aml", "namespace table full: objects after this point are missing");
     arch::SerialWrite("[acpi/aml] namespace: ");
     arch::SerialWriteHex(g_entry_count);
     arch::SerialWrite(" entries (cap ");

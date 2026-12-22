@@ -128,8 +128,8 @@ inline Bytes I2cSerialBus(u16 addr, u32 hz, const char* source, u8 general_flags
 // Extended Interrupt descriptor (level, active low, exclusive) for one GSI.
 inline Bytes ExtInterrupt(u32 gsi)
 {
-    return {0x89, 0x06, 0x00, 0x05, 0x01, static_cast<u8>(gsi & 0xFFu), static_cast<u8>((gsi >> 8u) & 0xFFu), 0x00,
-            0x00};
+    return {0x89, 0x06, 0x00, 0x05, 0x01, static_cast<u8>(gsi & 0xFFu), static_cast<u8>((gsi >> 8u) & 0xFFu),
+            0x00, 0x00};
 }
 
 inline Bytes Memory32Fixed(u32 base, u32 size)

@@ -62,16 +62,24 @@ const OP_VARPACKAGE: u8 = 0x13;
 const OP_METHOD: u8 = 0x14;
 const OP_EXTERNAL: u8 = 0x15;
 const OP_EXT_PREFIX: u8 = 0x5B;
+const OP_CREATE_DWORD_FIELD: u8 = 0x8A;
+const OP_CREATE_BIT_FIELD: u8 = 0x8D;
+const OP_CREATE_QWORD_FIELD: u8 = 0x8F;
+const OP_IF: u8 = 0xA0;
+const OP_WHILE: u8 = 0xA2;
 
 // Extended opcodes (after the 0x5B prefix).
 const EXT_MUTEX: u8 = 0x01;
 const EXT_EVENT: u8 = 0x02;
+const EXT_CREATE_FIELD: u8 = 0x13;
 const EXT_OPREGION: u8 = 0x80;
 const EXT_FIELD: u8 = 0x81;
 const EXT_DEVICE: u8 = 0x82;
 const EXT_PROCESSOR: u8 = 0x83;
 const EXT_POWERRES: u8 = 0x84;
 const EXT_THERMALZONE: u8 = 0x85;
+const EXT_INDEXFIELD: u8 = 0x86;
+const EXT_BANKFIELD: u8 = 0x87;
 
 #[repr(C)]
 pub struct DuetosAmlEntry {
@@ -703,11 +711,62 @@ impl<'a, 'o> Walker<'a, 'o> {
                     pos += consumed + 2;
                     continue;
                 }
+                // A buffer field on a device-level template: not indexed, but
+                // what follows it (often _CID, _CRS) must still be.
+                OP_CREATE_DWORD_FIELD..=OP_CREATE_BIT_FIELD | OP_CREATE_QWORD_FIELD => {
+                    if !self.skip_create_field(pos, end, 2) {
+                        break;
+                    }
+                    pos = self.next_pos;
+                    continue;
+                }
+                // If / Else / While in a device body. The walker cannot
+                // evaluate the condition, so the body is skipped, not indexed.
+                // GAP: objects declared only inside such a body are missing --
+                // revisit when the walk can evaluate conditions.
+                OP_IF..=OP_WHILE => {
+                    if !self.skip_package(pos, end) {
+                        break;
+                    }
+                    pos = self.next_pos;
+                    continue;
+                }
                 _ => break,
             }
         }
 
         self.depth -= 1;
+    }
+
+    // PkgLength-delimited term nothing here indexes.
+    fn skip_package(&mut self, after_op: u32, end: u32) -> bool {
+        match read_pkg_length(self.span(after_op, end)) {
+            Some((pkg_len, consumed)) if pkg_len >= consumed && pkg_len <= end - after_op => {
+                self.next_pos = after_op + pkg_len;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // Create*Field: `operands` TermArgs (source, index[, bit count]), then the
+    // field's NameString.
+    fn skip_create_field(&mut self, after_op: u32, end: u32, operands: u32) -> bool {
+        let mut q = after_op;
+        for _ in 0..operands {
+            let c = skip_term_arg(self.span(q, end), 0);
+            if c == 0 {
+                return false;
+            }
+            q += c;
+        }
+        match read_name_string(self.span(q, end)) {
+            Some((_, c)) => {
+                self.next_pos = q + c;
+                true
+            }
+            None => false,
+        }
     }
 
     fn handle_ext(&mut self, start: u32, after_op: u32, end: u32, scope: &[u8], ext: u8) -> bool {
@@ -747,6 +806,8 @@ impl<'a, 'o> Walker<'a, 'o> {
                 true
             }
             EXT_FIELD => self.index_field_list(after_op, end, scope),
+            EXT_CREATE_FIELD => self.skip_create_field(after_op, end, 3),
+            EXT_INDEXFIELD | EXT_BANKFIELD => self.skip_package(after_op, end),
             _ => false,
         }
     }

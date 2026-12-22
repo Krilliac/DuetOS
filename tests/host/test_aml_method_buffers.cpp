@@ -118,9 +118,9 @@ void TestFieldOnADeviceLevelTemplate()
     AddName("\\_SB_.PCI0.I2C1.TPD0.SBFB", Buf(Cat({I2cSerialBus(0x15, 400000, "\\_SB.PCI0.I2C1"), EndTag()})));
     AddMethod("\\_SB_.PCI0.I2C1.TPD0.RDAD", 0,
               Cat({Cat({{0x8B}, Seg("SBFB"), Int(0x10), Seg("BADR")}), Return(Seg("BADR"))}));
-    AddMethod("\\_SB_.PCI0.I2C1.TPD0._CRS", 0,
-              Cat({Cat({{0x8B}, Seg("SBFB"), Int(0x10), Seg("BADR")}), Store(Int(0x2C), Seg("BADR")),
-                   Return(Seg("SBFB"))}));
+    AddMethod(
+        "\\_SB_.PCI0.I2C1.TPD0._CRS", 0,
+        Cat({Cat({{0x8B}, Seg("SBFB"), Int(0x10), Seg("BADR")}), Store(Int(0x2C), Seg("BADR")), Return(Seg("SBFB"))}));
     u64 v = 0;
     EXPECT_TRUE(AmlEvaluateInteger("\\_SB_.PCI0.I2C1.TPD0.RDAD", &v));
     EXPECT_EQ(v, 0x15u);
@@ -140,10 +140,10 @@ void TestMalformedShapesFailClosed()
 
     // A field index near 2^64 must not wrap back into the buffer.
     AddPad();
-    AddMethod("\\_SB_.PCI0.I2C1.TPD0._CRS", 0,
-              Cat({Name("SBFB", Buf(Cat({I2cSerialBus(0, 400000, "X"), EndTag()}))),
-                   Cat({{0x8B}, Seg("SBFB"), {0xFF}, Seg("BADR")}), Store(Int(0x2C), Seg("BADR")),
-                   Return(Seg("SBFB"))}));
+    AddMethod(
+        "\\_SB_.PCI0.I2C1.TPD0._CRS", 0,
+        Cat({Name("SBFB", Buf(Cat({I2cSerialBus(0, 400000, "X"), EndTag()}))),
+             Cat({{0x8B}, Seg("SBFB"), {0xFF}, Seg("BADR")}), Store(Int(0x2C), Seg("BADR")), Return(Seg("SBFB"))}));
     EXPECT_FALSE(AmlEvaluate("\\_SB_.PCI0.I2C1.TPD0._CRS", nullptr, 0, &out).has_value());
 
     // A resource template with no End Tag cannot be joined.
