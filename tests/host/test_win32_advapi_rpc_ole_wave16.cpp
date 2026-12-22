@@ -1352,7 +1352,6 @@ void test_sddl_fixed_sid_aliases()
         {"PO", "S-1-5-32-550"},
         {"BO", "S-1-5-32-551"},
         {"RE", "S-1-5-32-552"},
-        {"RS", "S-1-5-32-553"},
         {"RU", "S-1-5-32-554"},
         {"RD", "S-1-5-32-555"},
         {"NO", "S-1-5-32-556"},
@@ -1413,8 +1412,9 @@ void test_sddl_fixed_sid_aliases()
         HostSecFree(sd_code);
         HostSecFree(sd_sid);
     }
-    // Domain groups stay refused: there is no domain to take a SID from.
-    for (const char* code : {"O:DA", "O:DU", "O:DG", "O:EA", "O:QQ"})
+    // Domain-relative codes stay refused: there is no domain to take a SID
+    // from. Windows refuses RS on a machine outside a domain too.
+    for (const char* code : {"O:DA", "O:DU", "O:DG", "O:EA", "O:RS", "O:QQ"})
     {
         void* none = nullptr;
         EXPECT_FALSE(duet_sec_sddl_to_sd_a(code, DUET_SDDL_REVISION_1, &none, nullptr, &kHostSecOps, &err));
