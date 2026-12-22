@@ -59,6 +59,28 @@ int dp_ntdll_wait(unsigned long long handle)
     return NtWaitForSingleObject((HANDLE)handle, 0, &poll);
 }
 
+/* NtOpenEvent (is_event) or NtOpenMutant on `chars` units of `name`. */
+unsigned int dp_ntdll_open_named(int is_event, const unsigned short* name, unsigned chars)
+{
+    struct
+    {
+        unsigned short Length;
+        unsigned short MaximumLength;
+        const unsigned short* Buffer;
+    } us = {(unsigned short)(chars * 2u), (unsigned short)(chars * 2u), name};
+    struct
+    {
+        unsigned long Length;
+        void* RootDirectory;
+        void* ObjectName;
+        unsigned long Attributes;
+        void* SecurityDescriptor;
+        void* SecurityQualityOfService;
+    } oa = {sizeof(oa), 0, &us, 0, 0, 0};
+    HANDLE handle = 0;
+    return (unsigned int)(is_event ? NtOpenEvent(&handle, 0, &oa) : NtOpenMutant(&handle, 0, &oa));
+}
+
 /* which: 0 second chance, 1 unhandled first chance, 2 RtlUnwindEx with no
  * continuation, 3 NtContinue(NULL). */
 void dp_fatal_ntdll(int which, unsigned int code)

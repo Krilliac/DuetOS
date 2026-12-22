@@ -7054,6 +7054,11 @@ target_sources(
             "${CMAKE_SOURCE_DIR}/../../kernel/ipc/ksemaphore.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kmutex.cpp"
 )
 target_link_libraries(test_kwait_multi PRIVATE Threads::Threads)
+# a-win32-crt: SYS_WAIT_MULTI on a foreign-thread row that a suspended spawn has reserved but not filled.
+add_host_test(wait_reserved_thread_row)
+target_compile_definitions(test_wait_reserved_thread_row PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_wait_reserved_thread_row
+               PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/wait_syscall.cpp")
 if(NOT MSVC)
     add_executable(test_w2a_advapi32_ignore_etw test_w2a_advapi32_ignore_etw.c)
     target_compile_options(

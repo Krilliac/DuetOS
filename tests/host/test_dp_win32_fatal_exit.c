@@ -14,6 +14,7 @@ void dp_fatal_msvcp(void);
 void dp_fatal_ntdll(int which, unsigned int code);
 void dp_fatal_rpcrt4(long code);
 int dp_ntdll_wait(unsigned long long handle);
+unsigned int dp_ntdll_open_named(int is_event, const unsigned short* name, unsigned chars);
 
 static void expect_process_exit(const char* what, unsigned int code)
 {
@@ -61,6 +62,33 @@ static void test_native_wait_covers_whole_handle_bands(void)
     }
 }
 
+/* A name with no byte form, or one that does not fit, names no kernel object:
+ * masked or cut it would open somebody else's. */
+static void test_named_open_does_not_alias(void)
+{
+    static const unsigned short plain[] = {'A', 'b'};
+    static const unsigned short no_byte[] = {0x0141, 'b'};
+    static const unsigned short embedded_nul[] = {'A', 0, 'b'};
+    unsigned short filled[64];
+    for (unsigned i = 0; i < 64; ++i)
+        filled[i] = 'n';
+    g_int80_reply = 0x200;
+    for (int is_event = 0; is_event < 2; ++is_event)
+    {
+        g_int80_returned = 0;
+        W2A_EXPECT(dp_ntdll_open_named(is_event, plain, 2) == 0u);
+        W2A_EXPECT(dp_ntdll_open_named(is_event, filled, 63) == 0u);
+        W2A_EXPECT(g_int80_returned == 2);
+        W2A_EXPECT(g_int80_returned_nr == 185 /* SYS_NAMED_KOBJ_OPEN_OR_CREATE */);
+        g_int80_returned = 0;
+        W2A_EXPECT(dp_ntdll_open_named(is_event, no_byte, 2) == 0xC0000034u /* STATUS_OBJECT_NAME_NOT_FOUND */);
+        W2A_EXPECT(dp_ntdll_open_named(is_event, embedded_nul, 3) == 0xC0000034u);
+        W2A_EXPECT(dp_ntdll_open_named(is_event, filled, 64) == 0xC0000034u);
+        W2A_EXPECT(g_int80_returned == 0);
+    }
+    g_int80_reply = 0;
+}
+
 int main(void)
 {
     setvbuf(stdout, (char*)0, _IONBF, 0);
@@ -76,5 +104,6 @@ int main(void)
     EXPECT_FATAL(dp_fatal_ntdll(3, 0u), 0u);
     EXPECT_FATAL(dp_fatal_rpcrt4(1722), 1722u);
     test_native_wait_covers_whole_handle_bands();
+    test_named_open_does_not_alias();
     return w2a_finish("dp_win32_fatal_exit");
 }
