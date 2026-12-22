@@ -21,6 +21,8 @@ std::map<std::string, std::vector<duetos::u8>> g_files;
 std::vector<duetos::diag::selfthink::CausalEntry> g_ring; // oldest first
 duetos::u32 g_writes = 0;                                 // calls that change the volume
 duetos::u32 g_final_deletes = 0;                          // KERNEL.THK removed on its own
+duetos::u32 g_only_copy_deletes = 0;                      // KERNEL.THN removed with no KERNEL.THK
+bool g_cut_replace = false;                               // the replace stops after removing KERNEL.THK
 alignas(8) unsigned char g_volume_storage[sizeof(duetos::fs::fat32::Volume)] = {};
 
 constexpr const char* kFinal = "KERNEL.THK";
@@ -71,6 +73,17 @@ bool Fat32DeleteAtPath(const Volume*, const char* path)
     ++g_writes;
     if (std::strcmp(path, kFinal) == 0)
         ++g_final_deletes;
+    if (std::strcmp(path, kStaging) == 0 && g_files.count(kFinal) == 0)
+        ++g_only_copy_deletes;
+    return true;
+}
+bool Fat32RenameAtPath(const Volume*, const char* src_path, const char* dst_path)
+{
+    if (g_files.count(src_path) == 0 || g_files.count(dst_path) != 0)
+        return false;
+    ++g_writes;
+    g_files[dst_path] = g_files[src_path];
+    g_files.erase(src_path);
     return true;
 }
 Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume*, const char* final_path, const char* staging_path,
@@ -81,6 +94,12 @@ Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume*, const char* fi
     if (g_files.count(staging_path) != 0)
         return Fat32ReplaceStatus::OldPreserved;
     const auto* p = static_cast<const u8*>(buf);
+    if (g_cut_replace)
+    {
+        g_files[staging_path].assign(p, p + len);
+        g_files.erase(final_path);
+        return Fat32ReplaceStatus::RecoveryStaged;
+    }
     g_files[final_path].assign(p, p + len);
     return Fat32ReplaceStatus::Committed;
 }
@@ -191,6 +210,24 @@ void TestLeftoverStagingFileDoesNotWedgeTheFlush()
     EXPECT_EQ(g_files[kFinal].size(), kHeaderBytes + 3 * sizeof(CausalEntry));
 }
 
+// A replace that stops after removing KERNEL.THK leaves the staging copy as
+// the only one: the next flush must not remove it before new bytes are down.
+void TestOnlyStagedCopyIsNotDeletedByTheNextFlush()
+{
+    Record(4);
+    g_cut_replace = true;
+    persist::Flush();
+    g_cut_replace = false;
+    EXPECT_TRUE(g_files.count(kFinal) == 0);
+    EXPECT_TRUE(g_files.count(kStaging) == 1);
+
+    g_only_copy_deletes = 0;
+    persist::Flush();
+    EXPECT_EQ(g_only_copy_deletes, 0u);
+    EXPECT_EQ(g_files[kFinal].size(), kHeaderBytes + 4 * sizeof(CausalEntry));
+    EXPECT_TRUE(g_files.count(kStaging) == 0);
+}
+
 } // namespace
 
 int main()
@@ -199,5 +236,6 @@ int main()
     TestUnchangedRingIsNotRewritten();
     TestNewRecordIsWrittenOnceWithoutRemovingTheOldFile();
     TestLeftoverStagingFileDoesNotWedgeTheFlush();
+    TestOnlyStagedCopyIsNotDeletedByTheNextFlush();
     return ::duetos_host_test::finish_main("selfthink_persist_flush");
 }
