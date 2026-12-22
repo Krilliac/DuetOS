@@ -170,6 +170,21 @@ Exception: the AES in `kernel/net/wireless/eapol.cpp` and in userland
 [Roadmap](../reference/Roadmap.md) bullet "Table-based AES on secret
 keys".
 
+GHASH ([`crypto/ghash.h`](../../kernel/crypto/ghash.h)) keeps the intermediates of
+a block multiplication in the `Ghash` object, so destroying the object wipes them
+with the key state. Copies in registers, compiler spills (many under `-O0` with
+UBSan) and helper frames are not wiped. `tests/host/test_ghash_wipe.cpp` checks
+the named storage only.
+
+## Integer Sanitizer
+
+The `x86_64-debug-san` preset builds these sources with `-fsanitize=integer`, and
+CI accepts no report. A function that wraps or shifts bits out by design carries
+`DUETOS_NO_SANITIZE_WRAP` or `_UWRAP` (`util/compiler.h`).
+`tests/host/test_ubsan_integer_kat.cpp` builds every crypto file that has a
+self-test the same way (clang), so a missing mark fails in the host suite. A new
+crypto file with a self-test goes into its source list.
+
 ## Capability Gates
 
 The primitives themselves carry no capability gate — they are pure

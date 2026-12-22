@@ -19420,3 +19420,11 @@ Rejected:
 - `_CRS` before `_BBN` (the Linux order). The v0 interpreter has no `CreateWordField`, so a `_CRS` method that patches its template would report the unpatched range, usually bus 0. `_CRS` is read when `_BBN` is absent, unreadable or 0.
 - Treating a full namespace table as "root buses unknown" on a machine with one host bridge. Real firmware often declares more than 512 objects, and conventional slots on single-root boards would stop working under `iommu=strict`.
 - Root buses from the ECAM sweep (buses no bridge claims). A forged claim removes its victim from exactly that list.
+
+### GHASH block intermediates live in the object (2026-12-22, n-ghash-san)
+
+- **Decision:** the fourteen words `Ghash::Block` computes are a member of `Ghash`. The wipe on destruction covers them.
+- **Why:** they are functions of the subkey H, and the multiplication before ctmul64 wiped its intermediates. A wipe inside `Block` costs speed on the AEAD path (host, 16 KiB, ns/byte: 1.39 without a wipe, 2.19 with `VolatileZero` per block, 1.67 with a word-wise volatile wipe per block, 1.38 with the member).
+- **Rules out:** a per-block wipe; claiming that nothing of H stays on the stack. Compiler temporaries and the helpers' frames are outside what C++ can wipe, above all under `-O0` with UBSan.
+- **Revisit when:** `Ghash` objects start to live longer than one record, so that the last block's intermediates stay in memory for long.
+
