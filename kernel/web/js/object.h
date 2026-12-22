@@ -179,29 +179,41 @@ struct Env
     bool isVarScope;
 };
 
+// What one or more property lookups cost: slots looked at (plus one per
+// object) and key bytes compared or copied. Lookups are linear, so both can be
+// large when a page wants them to be. Every function below that searches for a
+// key adds to `work` when it is given; code that has an Interp and a key chosen
+// by the page passes a PropMeter (interp.h), which charges the step budget.
+struct PropWork
+{
+    u64 slots = 0;
+    u64 keyBytes = 0;
+};
+
 // ---- object property access ----
-bool ObjGet(const JsObject* o, const char* key, u32 keyLen, JsValue& out);
-bool ObjSet(JsObject* o, Arena& a, const char* key, u32 keyLen, const JsValue& v);
-bool ObjHas(const JsObject* o, const char* key, u32 keyLen);
-bool ObjGetSym(const JsObject* o, u32 symId, JsValue& out);
-bool ObjSetSym(JsObject* o, Arena& a, u32 symId, const JsValue& v);
-bool ObjHasSym(const JsObject* o, u32 symId);
+bool ObjGet(const JsObject* o, const char* key, u32 keyLen, JsValue& out, PropWork* work = nullptr);
+bool ObjSet(JsObject* o, Arena& a, const char* key, u32 keyLen, const JsValue& v, PropWork* work = nullptr);
+bool ObjHas(const JsObject* o, const char* key, u32 keyLen, PropWork* work = nullptr);
+bool ObjGetSym(const JsObject* o, u32 symId, JsValue& out, PropWork* work = nullptr);
+bool ObjSetSym(JsObject* o, Arena& a, u32 symId, const JsValue& v, PropWork* work = nullptr);
+bool ObjHasSym(const JsObject* o, u32 symId, PropWork* work = nullptr);
 JsObject* ObjNew(Arena& a, bool isArray);
 
 // Own-property slot lookup (string / symbol key); nullptr when absent.
 // The slot stays valid for the object's (arena) lifetime.
-Prop* ObjFindOwn(const JsObject* o, const char* key, u32 keyLen);
-Prop* ObjFindOwnSym(const JsObject* o, u32 symId);
+Prop* ObjFindOwn(const JsObject* o, const char* key, u32 keyLen, PropWork* work = nullptr);
+Prop* ObjFindOwnSym(const JsObject* o, u32 symId, PropWork* work = nullptr);
 // Define (or redefine) an own DATA property with explicit attrs.
-bool ObjDefine(JsObject* o, Arena& a, const char* key, u32 keyLen, const JsValue& v, u8 attrs);
+bool ObjDefine(JsObject* o, Arena& a, const char* key, u32 keyLen, const JsValue& v, u8 attrs,
+               PropWork* work = nullptr);
 // Define (or merge into) an own ACCESSOR property. A null getter/setter
 // keeps the existing half when the property is already an accessor
 // (so `get x` and `set x` in one literal combine).
 bool ObjDefineAccessor(JsObject* o, Arena& a, const char* key, u32 keyLen, JsFunction* getter, JsFunction* setter,
-                       u8 attrs);
+                       u8 attrs, PropWork* work = nullptr);
 // Remove an own string-keyed property (slot is freed for reuse).
 // Returns true when a property was removed.
-bool ObjDeleteOwn(JsObject* o, const char* key, u32 keyLen);
+bool ObjDeleteOwn(JsObject* o, const char* key, u32 keyLen, PropWork* work = nullptr);
 
 // ---- host objects (see JsHostKind) ----
 // Turn `o` into a host object of `kind` backed by `data`. `kind` must not be
@@ -225,14 +237,14 @@ bool ArrResize(JsObject* arr, Arena& a, u32 newLen);
 
 // ---- environment ----
 Env* EnvNew(Arena& a, Env* parent);
-bool EnvGet(const Env* e, const char* key, u32 keyLen, JsValue& out);
+bool EnvGet(const Env* e, const char* key, u32 keyLen, JsValue& out, PropWork* work = nullptr);
 // True iff `key` is bound directly on `e` (does not walk parent scopes).
-bool EnvHasOwn(const Env* e, const char* key, u32 keyLen);
+bool EnvHasOwn(const Env* e, const char* key, u32 keyLen, PropWork* work = nullptr);
 // Define a NEW binding in this exact scope (var/let/const/param).
-bool EnvDefine(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v);
+bool EnvDefine(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v, PropWork* work = nullptr);
 // Assign to an EXISTING binding, walking the parent chain. Returns
 // false if the name is not bound anywhere (caller may auto-global).
-bool EnvAssign(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v);
+bool EnvAssign(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v, PropWork* work = nullptr);
 // Clone `src`'s own bindings into a fresh lexical Env (parent = `parent`),
 // sharing `src`'s immutable arena-allocated key strings. Used for ES6
 // per-iteration `for (let ...)` environments.

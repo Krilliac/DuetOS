@@ -189,7 +189,7 @@ const Case kChargedLookups[] = {
     {"getOwnPropertyDescriptor with a long key",
      "var g=Object.getOwnPropertyDescriptor; function f(){ g(o,t); return 1; } for(i=0;i<1500;i++) f();", ""},
     {"read through a long chain", "for(i=0;i<3000;i++) p.zz;", ""},
-    {"write through a long chain", "for(i=0;i<3000;i++) p.zz=1;", ""},
+    {"write through a long chain", "for(i=0;i<3000;i++){ p.zz=1; delete p.zz; }", ""},
     {"in through a long chain", "for(i=0;i<3000;i++) 'zz' in p;", ""},
     {"symbol read through a long chain", "var y=Symbol.iterator; for(i=0;i<3000;i++) p[y];", ""},
     {"symbol in through a long chain", "var y=Symbol.iterator; for(i=0;i<3000;i++) y in p;", ""},

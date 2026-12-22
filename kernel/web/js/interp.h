@@ -202,14 +202,68 @@ struct Interp
 // Bytes of string scan or arena growth that count as one ChargeBulk item.
 inline constexpr u32 kBulkBytesPerItem = 8;
 
-// Property maps are linear chunk chains. Ordinary objects stay free to look
-// up; past this many properties each lookup is charged for the scan.
+// Property maps are linear chunk chains. Ordinary lookups stay free: one
+// operation is charged for slots once it has looked at more than this many
+// along the whole prototype chain, and for key bytes from kFreeKeyBytes on.
 inline constexpr u32 kFreePropScan = 256;
+inline constexpr u32 kFreeKeyBytes = 64;
 
-inline void ChargePropScan(Interp& I, const JsObject* o)
+// Meters the lookups of one operation and charges them when it goes out of
+// scope. Pass it as the `work` argument; for a single lookup a temporary does
+// (`ObjHas(o, k, n, PropMeter(I))`).
+class PropMeter
 {
-    if (o && o->propCount > kFreePropScan)
-        I.ChargeBulk(o->propCount);
+  public:
+    enum Mode : u8
+    {
+        kSlotsAndKeys,
+        kKeysOnly, // the caller charges the slots itself
+    };
+    explicit PropMeter(Interp& interp, Mode mode = kSlotsAndKeys) : I(interp), m_mode(mode) {}
+    ~PropMeter()
+    {
+        if (m_mode == kSlotsAndKeys && m_work.slots > kFreePropScan)
+            I.ChargeBulk(m_work.slots);
+        if (m_work.keyBytes >= kFreeKeyBytes)
+            I.ChargeBulk(m_work.keyBytes / kBulkBytesPerItem);
+    }
+    operator PropWork*() { return &m_work; }
+    PropMeter(const PropMeter&) = delete;
+    PropMeter& operator=(const PropMeter&) = delete;
+
+  private:
+    Interp& I;
+    PropWork m_work{};
+    Mode m_mode;
+};
+
+// The same for a variable lookup. GAP: only the bytes of the name count, not
+// the number of names in scope -- revisit with an index over scope names.
+class ScopeMeter : public PropMeter
+{
+  public:
+    explicit ScopeMeter(Interp& interp) : PropMeter(interp, kKeysOnly) {}
+};
+
+// Charges a walk over all own slots of `o` (keys, copy, freeze). Slots of
+// deleted properties stay in the chain, so propCount would be too low.
+inline void ChargeOwnSlots(Interp& I, const JsObject* o)
+{
+    u64 slots = 0;
+    for (const PropChunk* c = o ? o->head : nullptr; c; c = c->next)
+        slots += PropChunk::kSlots;
+    I.ChargeBulk(slots);
+}
+
+// True when `target` is `from` or on its prototype chain; one item per link.
+inline bool ProtoChainHas(Interp& I, const JsObject* from, const JsObject* target)
+{
+    u64 links = 0;
+    const JsObject* cur = from;
+    for (; cur && cur != target; cur = cur->proto)
+        ++links;
+    I.ChargeBulk(links);
+    return cur != nullptr;
 }
 
 // Charges the JS-arena bytes a native call or a host hook leaves behind. Every

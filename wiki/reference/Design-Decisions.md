@@ -18975,22 +18975,27 @@ Rejected:
 
 ### Script budget: charge at the dispatch point, no id index (2026-12-21, DP-16)
 
-Work done inside a builtin or DOM call counts against the script's step budget. Allocating builtins are metered in one place, by the arena bytes they leave behind (`ArenaWorkGuard`); only loops that allocate nothing carry their own charge. Where such a loop has one shared routine, the charge sits there (`StrictEquals`, `ReadAttr`, `SetAttribute`) and the routine takes the `Interp`, so a new caller cannot forget it. The budget saturates at zero, so a short single pass may ignore the result and the next evaluated node raises the Timeout.
+Work done inside a builtin or DOM call counts against the script's step budget. Allocating builtins are metered in one place, by the arena bytes they leave behind (`ArenaWorkGuard`); only loops that allocate nothing carry their own charge. Where such a loop has one shared routine, the charge sits there (`StrictEquals`, `ReadAttr`, `SetAttribute`) and the routine takes the `Interp`, so a new caller cannot forget it. Property lookups count their own work (`PropWork`: slots seen along the chain, key bytes compared or copied) and a `PropMeter` charges it; the first 256 slots and 64 bytes of an operation are free, so ordinary objects cost what they did. The budget saturates at zero, so a short single pass may ignore the result and the next evaluated node raises the Timeout.
 
 Rejected:
 - A `Tick()` in every loop of every builtin: dozens of sites, and the next new builtin would miss it.
 - Raising the 5,000,000-step budget: the ordinary-page test and the existing web tests all pass within it.
+- Charging a lookup by `propCount` per object: long keys, long prototype chains and the empty slots that deletes leave behind all went uncounted.
+- A hash per key instead of a charge: an equal key must still be compared in full, and a page can build colliding keys.
 - An id index for `getElementById`: it must follow every attribute and tree mutation, and charging the walk already bounds the cost. Worth its own change if real pages need the speed.
 
 ### Short interrupts-off windows for console, /tmp and service calls (2026-12-21, DP-10)
 
-- `SerialWriteN` holds the serial lock for at most 256 bytes at a time, cut at a newline where there is one. A 4 KiB write used to keep interrupts off for about 355 ms at 115200 baud (calculated).
-- RamVol allocates, zeroes and frees frames outside `g_ram_lock` (`RamFramePool`). The missing frames are charged to the quota before the lock is dropped.
+- Both syscall entry paths mask IF and nothing turned it on again, so a handler ran with interrupts off throughout and dropping a lock changed nothing. `sched::TaskIrqWindow` (moved out of `address_space.cpp`, where the TLB shootdown already used it) turns them on around long work when the CPU holds no spinlock, critical section or interrupt frame, and off again after it.
+- `SerialWriteN` holds the serial lock for at most 256 bytes on the wire at a time (a newline is CR+LF), cut at a newline where there is one. `SerialWriteFromTask` adds the window and is what every guest console write uses: native `SYS_WRITE`, Linux fd 1/2, `/dev/tty` and `sendfile`. A 4 KiB write used to keep interrupts off for about 355 ms at 115200 baud (calculated); now it is one slice, about 22 ms.
+- RamVol allocates, zeroes and frees frames outside `g_ram_lock` and inside a window (`RamFramePool`). The missing frames are charged to the quota before the lock is dropped.
 - `ServiceObjectPackageGetManifestV1` no longer hashes the package bytes; `ServiceObjectPackageAuditV1` does, at runtime bring-up and before a service is activated or restaged. Self-service control calls from a process that is no service are refused from the lifecycle table alone.
 
 **Owner decision (safe default taken):** corruption of a boot service's package bytes is now noticed when a service starts or restarts, not on the next status query. The bytes are kernel-image memory no program can write, and nothing executes them between those points.
 
 Rejected:
+- Turning interrupts on for every syscall at the entry stub: handlers that rely on IF=0 would all need an audit first. Worth its own change; until then long work opens a window.
+- Opening the window inside `SerialWriteN`: kernel callers that masked interrupts with a bare `Cli()` would get them back in the middle of their own critical region.
 - Zeroing frames outside the lock without charging them first: several callers could then hold far more memory than the `/tmp` quota.
 - Growing a file in chunks under separate lock holds: a grow that fails half-way would be visible to readers.
 - Keeping one lock hold per console write and shortening the syscall's maximum instead: programs would see short writes, and the kernel's own long writes would still block.

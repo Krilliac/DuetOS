@@ -285,7 +285,12 @@ live path.
   Scans that allocate nothing charge themselves: array search / reverse / shift
   / sort, string compare (`===`, `==`, `<`, `Object.is`, `startsWith`,
   `endsWith`), index into non-ASCII text, trim and number parsing,
-  lookups on objects with more than 256 properties, for-in and spread. DOM
+  for-in and spread. A property lookup (get, set, `in`, `hasOwnProperty`,
+  `delete`, define) is charged by a `PropMeter` for the slots it saw along the
+  whole prototype chain once they pass 256, and for the key bytes it compared
+  or copied from 64 on; variable names are charged for their bytes too.
+  `instanceof`, `isPrototypeOf` and the `__proto__` cycle check count one item
+  per link. `JSON.parse` stops when the budget runs out inside one call. DOM
   id/tag/class/`textContent` walks charge one step per visited node like
   `querySelector`. Sibling and ancestor walks, attribute lists and values
   (`ReadAttr`, `SetAttribute`: class lists, inline style and dataset too) and
