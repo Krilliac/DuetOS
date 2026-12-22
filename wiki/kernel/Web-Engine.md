@@ -256,8 +256,10 @@ live path.
   `s` (dotAll), `u` (unicode — UTF-8 code-point matching, `\u{H...}`,
   surrogate-pair combining, bounded `ReUnicodeRange` classes, strict
   identity-escape validation; without `u`, `\xHH` / `\uXXXX` match the character
-  too, but a class such as `[\u4e00-\u9fa5]` still matches single bytes, so
-  `[\xA0]` also matches the second byte of U+00E0), and `y` (sticky — strict `lastIndex`
+  too, except surrogate escapes: a pair such as `\ud83d\ude00` matches only with
+  `u`, and a lone half matches in neither mode; a class such as
+  `[\u4e00-\u9fa5]` without `u` still matches single bytes, so `[\xA0]` also
+  matches the second byte of U+00E0), and `y` (sticky — strict `lastIndex`
   anchoring across `exec`/`test`/`String.match`/`replace`/`split`/`search`,
   pinned by `selftest.cpp` 70b–70f and `tests/host/test_js_regexp_uy.cpp`);
   Wave 12 added positive/negative lookahead & lookbehind, numeric backreferences

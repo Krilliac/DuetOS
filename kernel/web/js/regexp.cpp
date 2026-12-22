@@ -1213,6 +1213,9 @@ Frag BuildAtom(ReCompiler& c, bool& isAssertion, bool& isLookbehind)
         // GAP: a class without `u` still matches single bytes, so `[\xE9]` and
         // `[\u4e00-\u9fa5]` do not match those characters -- needs a code-point
         // class for non-`u` patterns.
+        // GAP: surrogate escapes do not match without `u`, neither one half nor
+        // a pair such as `\ud83d\ude00` (with `u` a pair does, a lone half does
+        // not) -- needs matching by UTF-16 code unit.
         const bool namesChar = (e == 'x' || e == 'u') && cp >= 0x80u;
         if (c.unicode || namesChar)
             return BuildCodePoint(c, cp);
