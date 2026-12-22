@@ -591,7 +591,7 @@ I2cHidStatus I2cHidTouchpadBridge::InitDynamicHidPtp(const u8* hid_desc, usize h
 
 I2cHidStatus I2cHidTouchpadBridge::IngestInputPacket(const u8* raw_packet, usize raw_len, TouchpadEvent* out_event,
                                                      CompositorGestureAction* out_action,
-                                                     DecodeStatus* out_decode_status) noexcept
+                                                     DecodeStatus* out_decode_status, TouchpadFrame* out_frame) noexcept
 {
     if (out_event != nullptr)
     {
@@ -652,6 +652,10 @@ I2cHidStatus I2cHidTouchpadBridge::IngestInputPacket(const u8* raw_packet, usize
     const CompositorGestureAction act = m_translator.Translate(ev);
     ++m_stats.frames_decoded;
 
+    if (out_frame != nullptr)
+    {
+        *out_frame = frame;
+    }
     if (out_event != nullptr)
     {
         *out_event = ev;

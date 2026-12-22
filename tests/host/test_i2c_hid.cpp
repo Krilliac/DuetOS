@@ -1,0 +1,453 @@
+// HID-over-I2C touchpads, from the controller's registers to mouse packets:
+//   - DwI2cMaster (drivers/pci/smbus_i2c.cpp): the address allow-list, NACK,
+//     timeout, a held bus, lost arbitration, FIFO limits
+//   - I2cHidTouchpad (drivers/input/i2c_hid.cpp): descriptor, power, reset,
+//     finger-report mode, input reports
+//   - TouchpadPointer (drivers/input/touchpad_pointer.cpp)
+// against the register-level fakes in fake_i2c_touchpad.h.
+
+#include "host_test_helper.h"
+
+#include "debug/probes.h"
+#include "drivers/input/i2c_hid.h"
+#include "drivers/input/touchpad_pointer.h"
+#include "drivers/pci/smbus_i2c.h"
+#include "fake_i2c_touchpad.h"
+#include "sync/spinlock.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+
+using namespace duetos;
+using namespace duetos::i2c_test;
+using core::ErrorCode;
+using drivers::input::I2cHidPollResult;
+using drivers::input::I2cHidStartResult;
+using drivers::input::I2cHidTouchpad;
+using drivers::input::MousePacket;
+using drivers::pci::DwI2cMaster;
+using drivers::pci::DwI2cSpeed;
+
+// Kernel symbols the drivers' boot self-tests use.
+namespace duetos::arch
+{
+void SerialWrite(const char*) {}
+void SerialWriteHex(u64) {}
+void SerialWriteDec(u64) {}
+} // namespace duetos::arch
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return IrqFlags{0u};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
+} // namespace duetos::sync
+namespace duetos::core
+{
+[[noreturn]] void Panic(const char*, const char* msg)
+{
+    std::fprintf(stderr, "Panic: %s\n", msg);
+    std::abort();
+}
+[[noreturn]] void PanicWithValue(const char*, const char* msg, u64)
+{
+    std::fprintf(stderr, "Panic: %s\n", msg);
+    std::abort();
+}
+} // namespace duetos::core
+
+namespace
+{
+
+struct Rig
+{
+    FakeController ctl;
+    FakeTouchpad dev;
+    DwI2cMaster master;
+    I2cHidTouchpad pad;
+    u8 scratch[1024] = {};
+    u64 slept_ms = 0;
+    u16 address = 0x2C;
+
+    explicit Rig(u32 fifo = 64)
+    {
+        ctl.tx_depth = fifo;
+        ctl.rx_depth = fifo;
+        ctl.device = &dev;
+        EXPECT_TRUE(master.Init(ctl.Ops(), drivers::pci::DwI2cTimingForUnknownClock(DwI2cSpeed::Fast400k)).has_value());
+        EXPECT_TRUE(master.AllowTarget(address).has_value());
+    }
+
+    drivers::input::I2cHidTransport Transport()
+    {
+        drivers::input::I2cHidTransport t{};
+        t.ctx = this;
+        t.transfer = [](void* c, const u8* wr, u32 wl, u8* rd, u32 rl)
+        {
+            auto* r = static_cast<Rig*>(c);
+            return r->master.Transfer(r->address, wr, wl, rd, rl).has_value();
+        };
+        t.sleep_ms = [](void* c, u32 ms) { static_cast<Rig*>(c)->slept_ms += ms; };
+        return t;
+    }
+    I2cHidStartResult Start() { return pad.Start(Transport(), FakeTouchpad::kDescReg, scratch, sizeof(scratch)); }
+
+    // Poll until the queued reports are gone; collects every packet.
+    std::vector<MousePacket> Drain()
+    {
+        std::vector<MousePacket> all;
+        for (int i = 0; i < 1000 && !dev.input.empty(); ++i)
+        {
+            MousePacket out[2] = {};
+            u32 n = 0;
+            EXPECT_TRUE(pad.Poll(out, &n) == I2cHidPollResult::Report);
+            all.insert(all.end(), out, out + n);
+        }
+        return all;
+    }
+    void ExpectNoFaults()
+    {
+        for (const char* f : ctl.faults)
+            std::fprintf(stderr, "controller fault: %s\n", f);
+        EXPECT_EQ(ctl.faults.size(), static_cast<usize>(0));
+        EXPECT_FALSE(ctl.enabled);
+    }
+};
+
+template <typename R> bool FailedWith(const R& r, ErrorCode want)
+{
+    return !r.has_value() && r.error() == want;
+}
+
+// -- controller ---------------------------------------------------------------
+
+void TestOnlyAllowedAddressesReachTheBus()
+{
+    auto rig = std::make_unique<Rig>();
+    const u32 writes_before = rig->ctl.writes;
+    u8 b = 0;
+    // SPD EEPROMs, SPD write protect, PMIC / thermal, host range, reserved.
+    const u16 refused[] = {0x50, 0x57, 0x30, 0x36, 0x37, 0x48, 0x4F, 0x08, 0x0F, 0x00, 0x03, 0x78, 0x7F, 0x80, 0x12C};
+    for (const u16 a : refused)
+    {
+        EXPECT_TRUE(FailedWith(rig->master.AllowTarget(a), ErrorCode::PermissionDenied));
+        EXPECT_TRUE(FailedWith(rig->master.Transfer(a, &b, 1, nullptr, 0), ErrorCode::PermissionDenied));
+        EXPECT_TRUE(FailedWith(rig->master.Transfer(a, nullptr, 0, &b, 1), ErrorCode::PermissionDenied));
+    }
+    // A harmless address nobody allowed is refused as well.
+    EXPECT_TRUE(FailedWith(rig->master.Transfer(0x15, nullptr, 0, &b, 1), ErrorCode::PermissionDenied));
+    EXPECT_EQ(rig->ctl.writes, writes_before);
+    EXPECT_TRUE(rig->ctl.addressed.empty());
+
+    // A new Init starts with an empty list.
+    EXPECT_TRUE(
+        rig->master.Init(rig->ctl.Ops(), drivers::pci::DwI2cTimingForUnknownClock(DwI2cSpeed::Fast400k)).has_value());
+    EXPECT_TRUE(FailedWith(rig->master.Transfer(0x2C, nullptr, 0, &b, 1), ErrorCode::PermissionDenied));
+}
+
+void TestTransferErrors()
+{
+    u8 b[4] = {};
+    { // nobody at the address
+        auto rig = std::make_unique<Rig>();
+        rig->ctl.device = nullptr;
+        EXPECT_TRUE(FailedWith(rig->master.Transfer(0x2C, b, 2, b, 4), ErrorCode::NotReady));
+        rig->ExpectNoFaults();
+        // The controller works again as soon as the device answers.
+        rig->ctl.device = &rig->dev;
+        EXPECT_TRUE(rig->master.Transfer(0x2C, nullptr, 0, b, 2).has_value());
+        rig->ExpectNoFaults();
+    }
+    { // the device holds the clock for ever
+        auto rig = std::make_unique<Rig>();
+        rig->ctl.clock_stretched_forever = true;
+        const u64 t0 = rig->ctl.clock_us;
+        EXPECT_TRUE(FailedWith(rig->master.Transfer(0x2C, b, 2, b, 4), ErrorCode::Timeout));
+        EXPECT_TRUE(rig->ctl.clock_us - t0 < 250'000u);
+        EXPECT_EQ(rig->ctl.aborts, 1u);
+        rig->ExpectNoFaults();
+    }
+    { // another master never lets go: nothing is reprogrammed under it
+        auto rig = std::make_unique<Rig>();
+        rig->ctl.bus_held_by_other = true;
+        const u32 before = rig->ctl.writes;
+        EXPECT_TRUE(FailedWith(rig->master.Transfer(0x2C, b, 2, b, 4), ErrorCode::Busy));
+        EXPECT_EQ(rig->ctl.writes, before);
+    }
+    {
+        auto rig = std::make_unique<Rig>();
+        rig->ctl.lose_arbitration = true;
+        EXPECT_TRUE(FailedWith(rig->master.Transfer(0x2C, b, 2, b, 4), ErrorCode::Busy));
+        rig->ExpectNoFaults();
+    }
+    { // the controller fell off the bus, or was never a DesignWare block
+        auto rig = std::make_unique<Rig>();
+        rig->ctl.comp_type = 0xFFFFFFFFu;
+        const u32 before = rig->ctl.writes;
+        EXPECT_TRUE(FailedWith(rig->master.Transfer(0x2C, b, 2, b, 4), ErrorCode::NoDevice));
+        DwI2cMaster other;
+        EXPECT_TRUE(
+            FailedWith(other.Init(rig->ctl.Ops(), drivers::pci::DwI2cTimingForUnknownClock(DwI2cSpeed::Fast400k)),
+                       ErrorCode::NoDevice));
+        EXPECT_TRUE(FailedWith(other.AllowTarget(0x2C), ErrorCode::BadState));
+        EXPECT_TRUE(FailedWith(other.Transfer(0x2C, b, 2, b, 4), ErrorCode::BadState));
+        EXPECT_EQ(rig->ctl.writes, before);
+    }
+}
+
+void TestTimingForAnUnknownClock()
+{
+    // Never faster than the standard at the highest clock, 216 MHz.
+    for (const DwI2cSpeed s : {DwI2cSpeed::Standard100k, DwI2cSpeed::Fast400k})
+    {
+        const auto t = drivers::pci::DwI2cTimingForUnknownClock(s);
+        const u32 hz = s == DwI2cSpeed::Fast400k ? 400'000u : 100'000u;
+        const u32 low_ns = s == DwI2cSpeed::Fast400k ? 1300u : 4700u;
+        EXPECT_TRUE(t.speed == s);
+        EXPECT_TRUE(216'000'000u / (static_cast<u32>(t.hcnt) + t.lcnt) <= hz + hz / 100u);
+        EXPECT_TRUE(static_cast<u32>(t.lcnt) * 1000u / 216u >= low_ns);
+    }
+}
+
+// -- device bring-up ------------------------------------------------------------
+
+void TestBringUp()
+{
+    // A deep FIFO, and the smallest one: the report descriptor is longer than
+    // both, so refilling and draining have to work.
+    for (const u32 fifo : {64u, 2u})
+    {
+        auto rig = std::make_unique<Rig>(fifo);
+        EXPECT_TRUE(rig->Start() == I2cHidStartResult::Ok);
+        EXPECT_TRUE(rig->dev.powered);
+        EXPECT_EQ(rig->dev.resets, 1u);
+        EXPECT_EQ(rig->dev.mode, 3);
+        EXPECT_EQ(rig->pad.Descriptor().vendor_id, 0x06CBu);
+        EXPECT_TRUE(rig->ctl.max_rx_pending <= fifo);
+        EXPECT_EQ(rig->ctl.con, 0x65u); // master, 400 kHz, restart, slave off
+        EXPECT_EQ(rig->ctl.hcnt, 195u);
+        EXPECT_EQ(rig->ctl.lcnt, 346u);
+        for (const u16 a : rig->ctl.addressed)
+            EXPECT_EQ(a, 0x2C);
+        rig->ExpectNoFaults();
+    }
+}
+
+void TestBringUpFailures()
+{
+    {
+        auto rig = std::make_unique<Rig>();
+        rig->ctl.device = nullptr;
+        EXPECT_TRUE(rig->Start() == I2cHidStartResult::NoAnswer);
+        rig->ExpectNoFaults();
+    }
+    { // a descriptor that does not hold up: nothing is written to the device
+        auto rig = std::make_unique<Rig>();
+        rig->dev.hid_desc[2] = 0x55;
+        EXPECT_TRUE(rig->Start() == I2cHidStartResult::BadDescriptor);
+        EXPECT_EQ(rig->dev.writes.size(), static_cast<usize>(1)); // the register number only
+        EXPECT_FALSE(rig->dev.powered);
+    }
+    { // command register 0 would overwrite whatever lives there
+        auto rig = std::make_unique<Rig>();
+        rig->dev.hid_desc[16] = 0;
+        rig->dev.hid_desc[17] = 0;
+        EXPECT_TRUE(rig->Start() == I2cHidStartResult::BadDescriptor);
+        EXPECT_FALSE(rig->dev.powered);
+    }
+    { // input reports longer than the buffer
+        auto rig = std::make_unique<Rig>();
+        rig->dev.hid_desc[11] = 0x40;
+        EXPECT_TRUE(rig->Start() == I2cHidStartResult::BadDescriptor);
+    }
+    {
+        auto rig = std::make_unique<Rig>();
+        rig->dev.resets_complete = false;
+        EXPECT_TRUE(rig->Start() == I2cHidStartResult::ResetFailed);
+        EXPECT_TRUE(rig->slept_ms >= 5000u && rig->slept_ms < 6000u);
+    }
+    { // a mouse-only device
+        auto rig = std::make_unique<Rig>();
+        rig->dev.report_desc = {0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03,
+                                0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0xC0};
+        rig->dev.BuildHidDescriptor();
+        EXPECT_TRUE(rig->Start() == I2cHidStartResult::NotATouchpad);
+        EXPECT_EQ(rig->dev.mode, 0);
+        MousePacket out[2];
+        u32 n = 7;
+        EXPECT_TRUE(rig->pad.Poll(out, &n) == I2cHidPollResult::Lost);
+        EXPECT_EQ(n, 0u);
+    }
+    { // a report descriptor longer than the buffer
+        auto rig = std::make_unique<Rig>();
+        rig->dev.hid_desc[5] = 0x08;
+        EXPECT_TRUE(rig->Start() == I2cHidStartResult::ReportDescriptorLost);
+    }
+}
+
+// -- reports --------------------------------------------------------------------
+
+void TestOneFingerMovesThePointer()
+{
+    auto rig = std::make_unique<Rig>();
+    EXPECT_TRUE(rig->Start() == I2cHidStartResult::Ok);
+    i32 dx = 0;
+    i32 dy = 0;
+    for (u32 i = 0; i <= 20u; ++i)
+    {
+        rig->dev.input.push_back(TouchReport({{true, 1, 1500u + i * 30u, 1200u - i * 15u}}, i * 80u, false));
+        for (const MousePacket& p : rig->Drain())
+        {
+            dx += p.dx;
+            dy += p.dy;
+            EXPECT_EQ(p.buttons, 0u);
+            EXPECT_EQ(p.dz, 0);
+        }
+        // Between two reports the device has nothing to say. That must not be
+        // taken for a reset, which would drop the touch.
+        MousePacket out[2];
+        u32 n = 0;
+        EXPECT_TRUE(rig->pad.Poll(out, &n) == I2cHidPollResult::Idle);
+        EXPECT_EQ(n, 0u);
+    }
+    // 600 units right and 300 up, at 1/3 pixel per unit and some acceleration.
+    EXPECT_TRUE(dx >= 180 && dx <= 420);
+    EXPECT_TRUE(dy <= -85 && dy >= -210);
+    EXPECT_EQ(rig->pad.Stats().reset_sentinels, 0u);
+    EXPECT_TRUE(rig->ctl.long_sleeps > 0u); // waiting for a report leaves the CPU free
+    rig->ExpectNoFaults();
+}
+
+void TestTapButtonAndScroll()
+{
+    auto rig = std::make_unique<Rig>();
+    EXPECT_TRUE(rig->Start() == I2cHidStartResult::Ok);
+    u32 t = 100;
+    const auto frame = [&](const std::vector<Finger>& f, bool button)
+    {
+        rig->dev.input.push_back(TouchReport(f, t, button));
+        t += 80;
+        return rig->Drain();
+    };
+
+    // Tap: press, then release.
+    EXPECT_TRUE(frame({{true, 1, 2000, 1200}}, false).empty());
+    auto p = frame({{false, 1, 2000, 1200}}, false);
+    EXPECT_EQ(p.size(), static_cast<usize>(2));
+    EXPECT_TRUE(p.size() == 2u && p[0].buttons == drivers::input::kMouseButtonLeft && p[1].buttons == 0u);
+
+    // The pad's button, held while the finger moves: a drag.
+    p = frame({{true, 2, 2000, 1200}}, true);
+    EXPECT_TRUE(p.size() == 1u && p[0].buttons == drivers::input::kMouseButtonLeft);
+    i32 dx = 0;
+    for (u32 i = 1; i <= 10u; ++i)
+    {
+        for (const MousePacket& m : frame({{true, 2, 2000u + i * 30u, 1200}}, true))
+        {
+            EXPECT_EQ(m.buttons, drivers::input::kMouseButtonLeft);
+            dx += m.dx;
+        }
+    }
+    EXPECT_TRUE(dx > 50);
+    p = frame({{true, 2, 2300, 1200}}, false);
+    EXPECT_TRUE(!p.empty() && p.back().buttons == 0u);
+    (void)frame({{false, 2, 2300, 1200}}, false);
+
+    // Two fingers on the pad when its button goes down: right button.
+    (void)frame({{true, 3, 1500, 1200}, {true, 4, 2300, 1200}}, false);
+    p = frame({{true, 3, 1500, 1200}, {true, 4, 2300, 1200}}, true);
+    EXPECT_TRUE(p.size() == 1u && p[0].buttons == drivers::input::kMouseButtonRight);
+    p = frame({{false, 3, 1500, 1200}, {false, 4, 2300, 1200}}, false);
+    EXPECT_TRUE(p.size() == 1u && p[0].buttons == 0u);
+
+    // Two fingers moving down scroll the content down with them: wheel up.
+    i32 dz = 0;
+    i32 moved = 0;
+    for (u32 i = 0; i <= 30u; ++i)
+    {
+        for (const MousePacket& m : frame({{true, 5, 1500, 600u + i * 40u}, {true, 6, 2300, 600u + i * 40u}}, false))
+        {
+            dz += m.dz;
+            moved += m.dx != 0 || m.dy != 0 ? 1 : 0;
+        }
+    }
+    EXPECT_TRUE(dz >= 8 && dz <= 10); // 1200 units at 120 per tick
+    EXPECT_EQ(moved, 0);
+    rig->ExpectNoFaults();
+}
+
+void TestDamagedReportsAndLoss()
+{
+    auto rig = std::make_unique<Rig>();
+    EXPECT_TRUE(rig->Start() == I2cHidStartResult::Ok);
+    MousePacket out[2];
+    u32 n = 0;
+    // Longer than the device's own maximum, another report id, a length of 1.
+    for (const Bytes& bad : {Bytes{0xF0, 0x01, 0x01}, Bytes{0x05, 0x00, 0x09, 0x01, 0x02}, Bytes{0x01, 0x00}})
+    {
+        rig->dev.input.push_back(bad);
+        EXPECT_TRUE(rig->pad.Poll(out, &n) == I2cHidPollResult::Idle);
+        EXPECT_EQ(n, 0u);
+    }
+    // The button is down when the device disappears.
+    rig->dev.input.push_back(TouchReport({{true, 1, 2000, 1200}}, 10, true));
+    EXPECT_EQ(rig->Drain().size(), static_cast<usize>(1));
+    rig->ctl.device = nullptr;
+    u32 polls = 1;
+    while (polls < 1000u && rig->pad.Poll(out, &n) == I2cHidPollResult::BusError)
+        ++polls;
+    EXPECT_EQ(polls, 50u);
+    MousePacket release{};
+    release.buttons = 0xFF;
+    EXPECT_TRUE(rig->pad.Stop(&release));
+    EXPECT_EQ(release.buttons, 0u);
+    EXPECT_FALSE(rig->pad.Stop(&release));
+
+    // It comes back: a second start works on the same objects.
+    rig->ctl.device = &rig->dev;
+    rig->dev.mode = -1;
+    EXPECT_TRUE(rig->Start() == I2cHidStartResult::Ok);
+    EXPECT_EQ(rig->dev.mode, 3);
+}
+
+void TestInputModeFeature()
+{
+    using namespace drivers::input::touchpad;
+    const Bytes d = TouchpadReportDescriptor();
+    InputModeFeature f{};
+    EXPECT_TRUE(FindInputModeFeature(d.data(), d.size(), &f));
+    EXPECT_EQ(f.report_id, 3u);
+    EXPECT_EQ(f.report_bytes, 2u);
+    EXPECT_EQ(f.bit_offset, 8u);
+    EXPECT_EQ(f.bit_size, 8u);
+    u8 out[4] = {9, 9, 9, 9};
+    EXPECT_EQ(BuildInputModePayload(f, out, sizeof(out)), 2u);
+    EXPECT_TRUE(out[0] == 0u && out[1] == 3u && out[2] == 9u);
+    EXPECT_EQ(BuildInputModePayload(f, out, 1), 0u);
+    // Every truncation is refused or parses; none reads past the end (ASan).
+    for (usize n = 0; n < d.size(); ++n)
+    {
+        const Bytes cut(d.begin(), d.begin() + static_cast<std::ptrdiff_t>(n));
+        (void)FindInputModeFeature(cut.data(), cut.size(), &f);
+    }
+    const Bytes huge{0x05, 0x0D, 0x09, 0x52, 0x77, 0xFF, 0xFF, 0xFF, 0xFF, 0x97, 0xFF, 0xFF, 0xFF, 0xFF, 0xB1, 0x02};
+    EXPECT_FALSE(FindInputModeFeature(huge.data(), huge.size(), &f));
+}
+
+} // namespace
+
+int main()
+{
+    TestOnlyAllowedAddressesReachTheBus();
+    TestTransferErrors();
+    TestTimingForAnUnknownClock();
+    TestBringUp();
+    TestBringUpFailures();
+    TestOneFingerMovesThePointer();
+    TestTapButtonAndScroll();
+    TestDamagedReportsAndLoss();
+    TestInputModeFeature();
+    return ::duetos_host_test::finish_main("test_i2c_hid");
+}

@@ -214,9 +214,12 @@ class I2cHidTouchpadBridge
     ///   - `0x0000` reset sentinel resets active touch session state cleanly.
     ///   - Valid PTP reports decode through `TouchpadPtpDecode` into `TouchpadEvent`
     ///     and optional `CompositorGestureAction`.
+    ///   - `out_frame` (optional) receives the decoded frame: the pad's button
+    ///     is a state, not an event, so only the frame carries it.
     I2cHidStatus IngestInputPacket(const u8* raw_packet, usize raw_len, TouchpadEvent* out_event,
                                    CompositorGestureAction* out_action = nullptr,
-                                   DecodeStatus* out_decode_status = nullptr) noexcept;
+                                   DecodeStatus* out_decode_status = nullptr,
+                                   TouchpadFrame* out_frame = nullptr) noexcept;
 
     bool Initialized() const noexcept { return m_initialized; }
     bool UsesDynamicLayout() const noexcept { return m_use_dynamic_layout; }

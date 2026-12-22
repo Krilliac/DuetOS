@@ -1,0 +1,101 @@
+#pragma once
+
+#include "drivers/input/ps2mouse.h"
+#include "drivers/input/touchpad_pointer.h"
+#include "drivers/input/touchpad_ptp.h"
+#include "util/types.h"
+
+/*
+ * DuetOS -- HID over I2C (protocol 1.0): bring a precision touchpad up and
+ * read its input reports by polling.
+ *
+ * The bus is behind `I2cHidTransport`, so this file holds no address and no
+ * register: the kernel side (i2c_hid_task.cpp) supplies a transport that can
+ * reach exactly one ACPI-named device.
+ *
+ * Ownership: I2cHidTouchpad borrows the transport's ctx and the scratch buffer
+ * for its whole life. Thread affinity: one polling task. No allocation, no
+ * locks, no logging.
+ *
+ * GAP: reports are polled; the device's GPIO interrupt is not used -- revisit
+ * when there is a GPIO controller driver.
+ * GAP: no fallback to the device's mouse reports when it has no precision
+ * touchpad collection or refuses the mode switch -- revisit when such a
+ * machine is found.
+ */
+
+namespace duetos::drivers::input
+{
+
+/// Smallest scratch buffer `Start` accepts; a report descriptor longer than
+/// the buffer is refused.
+inline constexpr u32 kI2cHidMinScratch = 256u;
+
+struct I2cHidTransport
+{
+    void* ctx = nullptr;
+    /// Write `wr_len` bytes, then read `rd_len` in the same transaction.
+    bool (*transfer)(void* ctx, const u8* wr, u32 wr_len, u8* rd, u32 rd_len) = nullptr;
+    void (*sleep_ms)(void* ctx, u32 ms) = nullptr;
+};
+
+enum class I2cHidStartResult : u8
+{
+    Ok = 0,
+    BadArgument,
+    NoAnswer,             // the descriptor read failed (NACK or timeout)
+    BadDescriptor,        // not a HID over I2C 1.0 descriptor, or registers of 0
+    PowerFailed,          // SET_POWER was not accepted
+    ResetFailed,          // RESET was not accepted, or never completed
+    ReportDescriptorLost, // too long for the buffer, or the read failed
+    NotATouchpad,         // no precision touchpad collection
+    ModeRefused,          // the switch to finger reports was not accepted
+};
+
+const char* I2cHidStartResultName(I2cHidStartResult r);
+
+enum class I2cHidPollResult : u8
+{
+    Report = 0, // a report arrived; the packets, if any, are in `out`
+    Idle,       // nothing to report
+    BusError,   // this read failed
+    Lost,       // many reads in a row failed: start the device again
+};
+
+class I2cHidTouchpad
+{
+  public:
+    I2cHidTouchpad() = default;
+    I2cHidTouchpad(const I2cHidTouchpad&) = delete;
+    I2cHidTouchpad& operator=(const I2cHidTouchpad&) = delete;
+
+    /// Descriptor, power on, reset, report descriptor, finger reports. Blocks
+    /// for up to about six seconds (the time a device may take to reset).
+    I2cHidStartResult Start(const I2cHidTransport& bus, u16 descriptor_register, u8* scratch, u32 scratch_len);
+
+    /// Read one input report. `*count` packets are written to `out`.
+    I2cHidPollResult Poll(MousePacket (&out)[touchpad::TouchpadPointer::kMaxPackets], u32* count);
+
+    /// The device is going away (lost, suspend). True, with a packet, when a
+    /// held button must be released.
+    bool Stop(MousePacket* out);
+
+    const touchpad::I2cHidDescriptor& Descriptor() const { return m_desc; }
+    const touchpad::I2cHidBridgeStats& Stats() const { return m_bridge.Stats(); }
+
+  private:
+    bool Command(u8 opcode, u8 type_or_power, u8 report_id) const;
+    bool WaitForReset() const;
+    bool SelectFingerReports(const u8* report_desc) const;
+
+    I2cHidTransport m_bus{};
+    touchpad::I2cHidDescriptor m_desc{};
+    touchpad::I2cHidTouchpadBridge m_bridge{};
+    touchpad::TouchpadPointer m_pointer{};
+    u8* m_scratch = nullptr;
+    u32 m_scratch_len = 0u;
+    u32 m_failures = 0u; // reads that failed in a row
+    bool m_started = false;
+};
+
+} // namespace duetos::drivers::input

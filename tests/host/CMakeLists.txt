@@ -11567,3 +11567,31 @@ endif()
 add_host_test(aml_method_buffers)
 target_compile_definitions(test_aml_method_buffers PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_aml_method_buffers PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp")
+
+# c-i2c-touchpad: the DesignWare I2C master and the HID-over-I2C touchpad on
+# top of it, against a register-level fake controller and a fake device.
+add_host_test(i2c_hid)
+target_compile_definitions(test_i2c_hid PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_i2c_hid
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/pci/smbus_i2c.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/i2c_hid.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/touchpad.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/touchpad_hid.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/touchpad_pointer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/touchpad_ptp.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
+)
+
+# c-i2c-touchpad: which I2C addresses ACPI may give that driver.
+add_host_test(i2c_hid_acpi)
+target_compile_definitions(test_i2c_hid_acpi PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_i2c_hid_acpi
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/i2c_hid_acpi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/pci/smbus_i2c.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
+)

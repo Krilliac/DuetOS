@@ -573,6 +573,26 @@ Result<void> ProbeDwI2cReadOnly(const DwI2cReadOps& ops, DwI2cCaps* out) noexcep
     return {};
 }
 
+DwI2cTiming DwI2cTimingForUnknownClock(DwI2cSpeed) noexcept
+{
+    return {};
+}
+
+Result<void> DwI2cMaster::Init(const DwI2cMasterOps&, const DwI2cTiming&) noexcept
+{
+    return Err{ErrorCode::Unsupported};
+}
+
+Result<void> DwI2cMaster::AllowTarget(u16) noexcept
+{
+    return Err{ErrorCode::Unsupported};
+}
+
+Result<void> DwI2cMaster::Transfer(u16, const u8*, u32, u8*, u32) noexcept
+{
+    return Err{ErrorCode::Unsupported};
+}
+
 // ---------------------------------------------------------------------------
 // Kernel PCI discovery, inventory & boot self-test
 // ---------------------------------------------------------------------------
