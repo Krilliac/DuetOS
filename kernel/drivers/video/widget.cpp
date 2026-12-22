@@ -3541,9 +3541,9 @@ void WindowDrawAllOrdered()
             const u32 sep_w = ChromeTextMeasure(ChromeTextRole::Caption, "  ");
             if (sub_x + sep_w + 32u < close_left)
             {
+                const u32 dim = LightenRgb(drawn.colour_title, 96);
                 const u32 ink = aurora_glass ? (light_aurora ? 0x0068737Fu : 0x008A96A6u)
-                                             : PickReadableInk(LightenRgb(drawn.colour_title, 96), drawn.colour_title,
-                                                               LightenRgb(drawn.colour_title, 24));
+                                             : PickReadableInk(dim, drawn.colour_title, drawn.colour_title);
                 // Greedy fit: extend the clipped buffer one
                 // character at a time and stop the moment the
                 // measured advance would overrun the close-button
