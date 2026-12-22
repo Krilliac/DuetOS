@@ -2586,8 +2586,11 @@ every other call accepts. `IsThemeActive` returns TRUE.
 > regex (`PathMatchSpecW`) is REAL with limited glob support.
 
 `Path*`, `Str*`, `PathMatchSpecW` — all REAL for the v0
-inventory above. `PathCanonicalizeW` is GAP for `..` walks
-above the drive root.
+inventory above. The joins (`PathCombineW`, `PathAppendW`,
+`PathCanonicalizeW`, `PathAddBackslash*`, `PathRenameExtensionW`, i386
+`PathAppendA`; shared `common/duet_path.h`) never write past `MAX_PATH`
+and fail instead. `PathIsDirectoryW` asks the kernel. `SHDeleteKeyW`
+deletes recursively; GAP: a NULL or empty subkey is refused.
 
 `wnsprintfA/W` — REAL bounded printf; shares the user32
 restricted-printf engine (`user32_wsprintf_core.h`, one format
@@ -4451,8 +4454,8 @@ implementations:
   `kernel32_32_sync.c` is a 32-bit `int`. This is the same class as
   the `MSG` (28 vs 32) and `WNDCLASSEX` offset traps recorded for
   `user32_32` above.
-- `shlwapi_32::PathAppendA` walks the path and appends a
-  separator — the only non-stub in the rest of the surface.
+- `shlwapi_32::PathAppendA` is the bounded, canonicalising join
+  shared with the x64 DLL — the only non-stub in the rest of the surface.
 - `advapi32_32::SystemFunction036` and `bcrypt_32::BCryptGenRandom`
   return LCG entropy so consumers see non-zero bytes.
 
