@@ -1,0 +1,773 @@
+// SPDX-License-Identifier: MIT
+//
+// One SATA drive whose command engine will not stop (PxCMD.CR stays set even
+// after a COMRESET) must not cost the other drives of the same HBA, and must
+// never write into memory that went back to a caller.
+//
+// The whole kernel/drivers/storage/ahci.cpp is compiled here. storage_io.cmake
+// swaps only the body of its register accessor Reg() for the proxy below,
+// which gives the registers their hardware write semantics. A model HBA with
+// three ports steps on every HPET read, that is on every poll of a driver wait
+// loop: it runs slot-0 commands by DMA through the PRDT, wedges a port on
+// request, and obeys PCI bus mastering and GHC.HR.
+
+#include "host_test_helper.h"
+
+#include "drivers/storage/ahci.h"
+#include "drivers/storage/block.h"
+#include "util/types.h"
+
+#include <cstring>
+#include <vector>
+
+void HbaWrite(volatile duetos::u8* base, duetos::u64 off, duetos::u32 v);
+
+struct AhciRegProxy
+{
+    volatile duetos::u8* base;
+    duetos::u64 off;
+    operator duetos::u32() const { return *reinterpret_cast<volatile duetos::u32*>(base + off); }
+    AhciRegProxy& operator=(duetos::u32 v)
+    {
+        HbaWrite(base, off, v);
+        return *this;
+    }
+    AhciRegProxy& operator|=(duetos::u32 v) { return *this = static_cast<duetos::u32>(*this) | v; }
+    AhciRegProxy& operator&=(duetos::u32 v) { return *this = static_cast<duetos::u32>(*this) & v; }
+};
+
+#include "storage_io_ahci_driver.inc"
+
+using namespace duetos;
+using namespace duetos::drivers::storage;
+namespace pci = duetos::drivers::pci;
+
+// ---- model HBA --------------------------------------------------------------
+constexpr u32 kPorts = 3;
+constexpr u32 kSectors = 4096;
+constexpr u32 kHr = 1u << 0;
+constexpr u8 kNoCommand = 0;
+
+struct ModelPort
+{
+    bool present = true;
+    u8 wedge_on = kNoCommand; // ATA command that hangs with PxCMD.CR stuck on
+    bool wedged = false;
+    std::vector<u8> media = std::vector<u8>(kSectors * 512u);
+};
+
+struct ModelHba
+{
+    ModelPort ports[kPorts];
+    bool hr_works = true;
+    int resets = 0;
+    int resets_while_bus_master = 0;
+    int hr_writes = 0;
+};
+
+ModelHba g_hba;
+alignas(4096) u8 g_mmio[0x1000];
+u32 g_config[64];
+u64 g_now = 0;
+
+volatile u32& Raw(u64 off)
+{
+    return *reinterpret_cast<volatile u32*>(g_mmio + off);
+}
+u64 PortBase(u32 port)
+{
+    return 0x100u + port * 0x80u;
+}
+bool BusMaster()
+{
+    return (g_config[1] & 0x4u) != 0u;
+}
+
+void LinkUp(u32 port)
+{
+    const bool up = g_hba.ports[port].present;
+    Raw(PortBase(port) + kPortRegSsts) = up ? 0x133u : 0u;
+    Raw(PortBase(port) + kPortRegSig) = up ? kAhciSigSata : 0xFFFFFFFFu;
+    Raw(PortBase(port) + kPortRegTfd) = up ? 0x50u : 0x7Fu;
+}
+
+void HbaPowerOn()
+{
+    std::memset(g_mmio, 0, sizeof(g_mmio));
+    Raw(kHbaRegCap) = kAhciCapS64a | (kPorts - 1u);
+    Raw(kHbaRegPi) = (1u << kPorts) - 1u;
+    Raw(kHbaRegVs) = 0x00010301u;
+    for (u32 i = 0; i < kPorts; ++i)
+        LinkUp(i);
+}
+
+void RunSlot0(u32 port)
+{
+    ModelPort& m = g_hba.ports[port];
+    const u64 base = PortBase(port);
+    if (!BusMaster())
+        return; // cannot fetch the command list: the command just sits there
+    const u64 clb = Raw(base + kPortRegClb) | (static_cast<u64>(Raw(base + kPortRegClbu)) << 32u);
+    const auto* hdr = reinterpret_cast<const CmdHeader*>(clb);
+    const u64 tbl_addr = hdr->ctba | (static_cast<u64>(hdr->ctbau) << 32u);
+    const auto* tbl = reinterpret_cast<const CmdTable*>(tbl_addr);
+    const u64 buf_addr = tbl->prdt[0].dba | (static_cast<u64>(tbl->prdt[0].dbau) << 32u);
+    auto* buf = reinterpret_cast<u8*>(buf_addr);
+    const u32 bytes = (tbl->prdt[0].dbc & 0x3FFFFFu) + 1u;
+    const u8 cmd = tbl->cfis.command;
+    if (m.wedged || cmd == m.wedge_on)
+    {
+        // Hung for good, and still moving data into the buffer it was given.
+        m.wedged = true;
+        Raw(base + kPortRegTfd) = kTfdBsy;
+        if (hdr->prdtl != 0u && (hdr->flags & (1u << 6)) == 0u)
+            buf[0] = static_cast<u8>(buf[0] + 1u);
+        return;
+    }
+    const u64 lba = tbl->cfis.lba0 | (static_cast<u64>(tbl->cfis.lba1) << 8u);
+    if (cmd == kAtaCmdIdentify)
+    {
+        auto* words = reinterpret_cast<u16*>(buf);
+        std::memset(buf, 0, bytes);
+        words[83] = 1u << 10;
+        words[100] = static_cast<u16>(kSectors);
+    }
+    else if (cmd == kAtaCmdReadDmaExt)
+    {
+        std::memcpy(buf, m.media.data() + lba * 512u, bytes);
+    }
+    else if (cmd == kAtaCmdWriteDmaExt)
+    {
+        std::memcpy(m.media.data() + lba * 512u, buf, bytes);
+    }
+    Raw(base + kPortRegCi) = 0u;
+}
+
+void HbaTick()
+{
+    for (u32 i = 0; i < kPorts; ++i)
+    {
+        const u64 base = PortBase(i);
+        u32 cmd = Raw(base + kPortRegCmd);
+        const bool st = (cmd & kCmdSt) != 0u;
+        if (st)
+            cmd |= kCmdCr;
+        else if (!g_hba.ports[i].wedged)
+            cmd &= ~kCmdCr;
+        cmd = (cmd & kCmdFre) != 0u ? (cmd | kCmdFr) : (cmd & ~kCmdFr);
+        Raw(base + kPortRegCmd) = cmd;
+        if (!st && !g_hba.ports[i].wedged)
+            Raw(base + kPortRegCi) = 0u;
+        if ((cmd & kCmdCr) != 0u && (Raw(base + kPortRegCi) & 1u) != 0u)
+            RunSlot0(i);
+    }
+}
+
+void HbaWrite(volatile u8* reg_base, u64 off, u32 v)
+{
+    const uptr at = reinterpret_cast<uptr>(reg_base) - reinterpret_cast<uptr>(g_mmio);
+    if (at >= sizeof(g_mmio))
+    {
+        *reinterpret_cast<volatile u32*>(reg_base + off) = v; // not the HBA (self-test page)
+        return;
+    }
+    volatile u32& r = Raw(at + off);
+    if (at == 0u)
+    {
+        if (off == kHbaRegIs)
+        {
+            r = r & ~v;
+        }
+        else if (off == kHbaRegGhc && (v & kHr) != 0u)
+        {
+            ++g_hba.hr_writes;
+            r = v;
+            if (!g_hba.hr_works)
+                return; // GHC.HR stays set: the HBA is hung
+            ++g_hba.resets;
+            g_hba.resets_while_bus_master += BusMaster() ? 1 : 0;
+            for (ModelPort& m : g_hba.ports)
+                m.wedged = false;
+            HbaPowerOn();
+        }
+        else
+        {
+            r = v;
+        }
+        return;
+    }
+    if (off == kPortRegIs || off == kPortRegSerr)
+        r = r & ~v;
+    else if (off == kPortRegCi)
+        r = r | v;
+    else if (off == kPortRegCmd)
+        r = (v & ~(kCmdCr | kCmdFr)) | (r & (kCmdCr | kCmdFr));
+    else
+        r = v;
+    if (off == kPortRegSctl && (v & 0xFu) == 0u && at >= 0x100u && !g_hba.ports[(at - 0x100u) / 0x80u].wedged)
+        LinkUp(static_cast<u32>((at - 0x100u) / 0x80u)); // end of a COMRESET
+}
+
+// ---- kernel services --------------------------------------------------------
+namespace
+{
+const sched::Mutex* g_held_elsewhere = nullptr;
+int g_mutex_depth = 0;
+
+struct Disk
+{
+    BlockDesc desc;
+    bool live;
+};
+std::vector<Disk> g_disks;
+
+pci::Device g_device{};
+alignas(4096) u8 g_dma_pages[64][4096];
+bool g_dma_used[64];
+mm::DmaDevice g_dma_device{};
+} // namespace
+
+namespace duetos::arch
+{
+u64 HpetReadCounter()
+{
+    HbaTick();
+    g_now += 250u; // 1 ms at the period below
+    return g_now;
+}
+u32 HpetPeriodFemtoseconds()
+{
+    return 4'000'000'000u;
+}
+u64 TimerTscFrequencyHz()
+{
+    return 1'000'000'000u;
+}
+u32 LapicCurrentId()
+{
+    return 0u;
+}
+bool PanicInProgress()
+{
+    return false;
+}
+void IrqInstall(u8, IrqHandler) {}
+u8 IrqAllocVector()
+{
+    return 0x60u;
+}
+void IrqFreeVector(u8) {}
+void SerialWrite(const char*) {}
+void SerialWriteHex(u64) {}
+} // namespace duetos::arch
+
+namespace duetos::core
+{
+void Log(LogLevel, const char*, const char*, const char*, u32) {}
+void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
+void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
+void LogWith2Values(LogLevel, const char*, const char*, const char*, u64, const char*, u64, const char*, u32) {}
+bool DbgIsEnabled(DbgChannel)
+{
+    return false;
+}
+void DbgEmit(DbgChannel, const char*, const char*) {}
+void DbgEmit2V(DbgChannel, const char*, const char*, const char*, u64, const char*, u64) {}
+void DebugPanicOrWarn(const char*, const char*) {}
+} // namespace duetos::core
+
+namespace duetos::debug
+{
+void ProbeFire(ProbeId, u64, u64) {}
+} // namespace duetos::debug
+
+namespace duetos::diag::fma
+{
+void EreportPost(EreportClass, EreportSeverity, u64, u64, u64, const char*) {}
+} // namespace duetos::diag::fma
+
+namespace duetos::fs::gpt
+{
+bool GptFindCrashDumpRegion(u32, u64*, u64*)
+{
+    return false;
+}
+bool GptCrashDumpRegionSane(u64, u64, u64, u64)
+{
+    return false;
+}
+} // namespace duetos::fs::gpt
+
+namespace duetos::drivers::iommu
+{
+IommuVendor IommuDetectedVendor()
+{
+    return IommuVendor::None;
+}
+u32 IommuFaultPoll()
+{
+    return 0u;
+}
+bool IommuLastFaultFor(u16, IommuFaultInfo*)
+{
+    return false;
+}
+} // namespace duetos::drivers::iommu
+
+namespace duetos::mm
+{
+PhysAddr VirtToPhys(const void* v)
+{
+    return reinterpret_cast<PhysAddr>(v);
+}
+bool TryVirtToPhys(uptr v, PhysAddr* out)
+{
+    *out = v;
+    return true;
+}
+void* PhysToVirt(PhysAddr p)
+{
+    return reinterpret_cast<void*>(p);
+}
+core::Result<PhysAddr> AllocateFrame()
+{
+    return core::Err{core::ErrorCode::OutOfMemory};
+}
+void FreeFrame(PhysAddr) {}
+void* MapMmioShared(PhysAddr, u64)
+{
+    return g_mmio;
+}
+core::Result<DmaDevice*> DmaDeviceAttach(u16, u8, u8, u8, const char*, bool*)
+{
+    return &g_dma_device;
+}
+void DmaDeviceDetach(DmaDevice*) {}
+core::Result<void> DmaMapRange(DmaDevice&, PhysAddr, u64, bool)
+{
+    return {};
+}
+core::Result<void> DmaUnmapRange(DmaDevice&, PhysAddr, u64)
+{
+    return {};
+}
+bool DmaRangeIsMapped(const DmaDevice&, PhysAddr, u64)
+{
+    return true;
+}
+bool DmaDeviceIsolated(const DmaDevice&)
+{
+    return false;
+}
+core::Result<DmaBuffer> AllocDmaCoherent(DmaDevice& dev, u64 bytes, Zone zone)
+{
+    for (u32 i = 0; i < 64u; ++i)
+    {
+        if (g_dma_used[i])
+            continue;
+        g_dma_used[i] = true;
+        std::memset(g_dma_pages[i], 0, sizeof(g_dma_pages[i]));
+        return DmaBuffer{VirtToPhys(g_dma_pages[i]), g_dma_pages[i], bytes, zone, &dev};
+    }
+    return core::Err{core::ErrorCode::OutOfMemory};
+}
+void FreeDmaCoherent(const DmaBuffer& b)
+{
+    for (u32 i = 0; i < 64u; ++i)
+        if (b.virt == g_dma_pages[i])
+            g_dma_used[i] = false;
+}
+} // namespace duetos::mm
+
+namespace duetos::sched
+{
+void MutexLock(Mutex* m)
+{
+    if (m == g_held_elsewhere)
+    {
+        std::fprintf(stderr, "blocked on a mutex another task holds\n");
+        std::abort();
+    }
+    ++g_mutex_depth;
+}
+bool MutexTryLock(Mutex* m)
+{
+    if (m == g_held_elsewhere)
+        return false;
+    ++g_mutex_depth;
+    return true;
+}
+void MutexUnlock(Mutex*)
+{
+    --g_mutex_depth;
+}
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeout(WaitQueue*, const u64*, u64, u64)
+{
+    HbaTick();
+    return WaitQueueBlockResult::TimedOut;
+}
+u64 WaitQueueWakeAll(WaitQueue*)
+{
+    return 0u;
+}
+void SchedSleepTicks(u64) {}
+} // namespace duetos::sched
+
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return IrqFlags{0};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
+} // namespace duetos::sync
+
+namespace duetos::drivers::pci
+{
+u64 PciDeviceCount()
+{
+    return 1u;
+}
+const Device& PciDevice(u64)
+{
+    return g_device;
+}
+Bar PciReadBar(DeviceAddress, u8)
+{
+    Bar b{};
+    b.address = 0xFEB00000u;
+    b.size = sizeof(g_mmio);
+    return b;
+}
+u32 PciConfigRead32(DeviceAddress, u8 off)
+{
+    return g_config[off / 4u];
+}
+u16 PciConfigRead16(DeviceAddress, u8 off)
+{
+    return static_cast<u16>(g_config[off / 4u] >> ((off & 2u) * 8u));
+}
+void PciConfigWrite32(DeviceAddress, u8 off, u32 v)
+{
+    g_config[off / 4u] = v;
+}
+u8 PciFindCapability(DeviceAddress, u8)
+{
+    return 0x50u; // single-message MSI
+}
+} // namespace duetos::drivers::pci
+
+namespace duetos::drivers::storage
+{
+bool BlockBufferIsDmaDirect(const void*, u64)
+{
+    return true;
+}
+u32 BlockDeviceRegister(const BlockDesc& desc)
+{
+    g_disks.push_back({desc, true});
+    return static_cast<u32>(g_disks.size() - 1u);
+}
+bool BlockDeviceUnregister(u32 h)
+{
+    const bool was = h < g_disks.size() && g_disks[h].live;
+    if (was)
+        g_disks[h].live = false;
+    return was;
+}
+u32 BlockDeviceReattach(u32 prev, const BlockDesc& desc)
+{
+    if (prev < g_disks.size() && !g_disks[prev].live)
+    {
+        g_disks[prev] = {desc, true};
+        return prev;
+    }
+    return BlockDeviceRegister(desc);
+}
+i32 BlockDeviceRead(u32 h, u64 lba, u32 count, void* buf)
+{
+    if (h >= g_disks.size() || !g_disks[h].live)
+        return -1;
+    return g_disks[h].desc.ops->read(g_disks[h].desc.cookie, lba, count, buf);
+}
+} // namespace duetos::drivers::storage
+
+// ---- tests ------------------------------------------------------------------
+namespace
+{
+alignas(4096) u8 g_caller[4096];
+
+void PowerOnMachine()
+{
+    AhciTeardown();
+    // Forget the old HBA: every test starts on a fresh machine.
+    for (CachedCtrl& c : g_ctrls)
+        c = CachedCtrl{};
+    g_hba = ModelHba{};
+    for (u32 i = 0; i < kPorts; ++i)
+        std::memset(g_hba.ports[i].media.data(), 0x10 + static_cast<int>(i), g_hba.ports[i].media.size());
+    std::memset(g_config, 0, sizeof(g_config));
+    g_config[1] = 0x2u;     // memory decode on, bus mastering off
+    g_config[0x50 / 4] = 5; // MSI capability
+    g_disks.clear();
+    std::memset(g_dma_used, 0, sizeof(g_dma_used));
+    g_held_elsewhere = nullptr;
+    g_device = pci::Device{};
+    g_device.class_code = kPciClassMassStorage;
+    g_device.subclass = kPciSubclassSata;
+    g_device.prog_if = kPciProgIfAhci;
+    HbaPowerOn();
+}
+
+// The tracked port for HBA port `port`, or nullptr.
+Port* Tracked(u32 port)
+{
+    for (u32 i = 0; i < g_port_count; ++i)
+        if (g_ports[i].port_idx == port)
+            return &g_ports[i];
+    return nullptr;
+}
+
+u32 LiveHandles(u32 port)
+{
+    const Port* p = Tracked(port);
+    if (p == nullptr)
+        return 0u;
+    u32 n = 0;
+    for (const Disk& d : g_disks)
+        n += (d.live && std::strcmp(d.desc.name, p->name) == 0) ? 1u : 0u;
+    return n;
+}
+
+// Online, exactly one block handle, and a read returns that drive's data.
+bool Works(u32 port)
+{
+    Port* p = Tracked(port);
+    if (p == nullptr || !p->online || LiveHandles(port) != 1u)
+        return false;
+    static u8 buf[512];
+    std::memset(buf, 0, sizeof(buf));
+    return BlockDeviceRead(p->block_handle, 7u, 1u, buf) == 0 && buf[0] == 0x10u + port && buf[511] == 0x10u + port;
+}
+
+i32 ReadIntoCaller(u32 port)
+{
+    std::memset(g_caller, 0x77, sizeof(g_caller));
+    return BlockDeviceRead(Tracked(port)->block_handle, 0u, 1u, g_caller);
+}
+
+// Did the device write to the caller's page after the request had returned?
+bool WrittenAfterReturn()
+{
+    const u8 before = g_caller[0];
+    for (int i = 0; i < 20; ++i)
+        HbaTick();
+    return g_caller[0] != before;
+}
+
+// All three drives up, then the drive on port 0 wedges in a read.
+void WedgeInARead()
+{
+    PowerOnMachine();
+    AhciInit();
+    EXPECT_TRUE(Works(0) && Works(1) && Works(2));
+    g_hba.ports[0].wedge_on = kAtaCmdReadDmaExt;
+    EXPECT_EQ(ReadIntoCaller(0), -1);
+    EXPECT_FALSE(WrittenAfterReturn());
+    EXPECT_FALSE(BusMaster());
+}
+
+// A dead first drive (IDENTIFY hangs, engine stuck) at boot.
+void TestDeadDriveAtBoot()
+{
+    PowerOnMachine();
+    g_hba.ports[0].wedge_on = kAtaCmdIdentify;
+    AhciInit();
+    EXPECT_TRUE(Tracked(0) == nullptr);
+    EXPECT_TRUE(BusMaster());
+    EXPECT_TRUE(Works(1));
+    EXPECT_TRUE(Works(2));
+    AhciHotplugPoll(); // retries port 0
+    EXPECT_TRUE(Works(1));
+    EXPECT_TRUE(Works(2));
+}
+
+// The same drive plugged in while the others are in use.
+void TestDeadDriveHotplugged()
+{
+    PowerOnMachine();
+    g_hba.ports[0].present = false;
+    HbaPowerOn();
+    AhciInit();
+    EXPECT_TRUE(Works(1) && Works(2));
+    const u32 handle = Tracked(1)->block_handle;
+    g_hba.ports[0].present = true;
+    g_hba.ports[0].wedge_on = kAtaCmdIdentify;
+    LinkUp(0);
+    AhciHotplugPoll();
+    EXPECT_TRUE(g_hba.ports[0].wedged);
+    EXPECT_TRUE(Works(1));
+    EXPECT_TRUE(Works(2));
+    EXPECT_EQ(Tracked(1)->block_handle, handle);
+    EXPECT_EQ(g_hba.resets, 0);
+}
+
+// Commands that only name driver memory never go back to a caller: a wedged
+// flush or TRIM takes its own drive offline and nothing else.
+void TestStuckFlushCostsOneDrive(bool discard)
+{
+    PowerOnMachine();
+    AhciInit();
+    g_hba.ports[0].wedge_on = discard ? kAtaCmdDataSetManagement : kAtaCmdFlushCacheExt;
+    const BlockDesc d = g_disks[Tracked(0)->block_handle].desc;
+    EXPECT_EQ(discard ? d.ops->discard(d.cookie, 0u, 8u) : d.ops->flush(d.cookie), -1);
+    EXPECT_TRUE(g_hba.ports[0].wedged);
+    EXPECT_FALSE(Tracked(0)->online);
+    EXPECT_TRUE(BusMaster());
+    EXPECT_TRUE(Works(1));
+    EXPECT_TRUE(Works(2));
+    AhciHotplugPoll();
+    EXPECT_TRUE(Works(1));
+    EXPECT_TRUE(Works(2));
+    EXPECT_EQ(g_hba.resets, 0);
+}
+
+// A wedged read costs the HBA its bus mastering; the next poll resets the HBA
+// and every drive comes back with one handle and its interrupts on.
+void TestPollResetsTheHba()
+{
+    WedgeInARead();
+    static u8 buf[512];
+    const u64 t0 = g_now;
+    EXPECT_EQ(BlockDeviceRead(Tracked(1)->block_handle, 0u, 1u, buf), -1);
+    EXPECT_TRUE(g_now - t0 < 250u * 1000u); // refused at once, not after 30 s
+    AhciHotplugPoll();
+    EXPECT_EQ(g_hba.resets, 1);
+    EXPECT_EQ(g_hba.resets_while_bus_master, 0);
+    EXPECT_TRUE(BusMaster());
+    for (u32 i = 0; i < kPorts; ++i)
+        g_hba.ports[i].wedge_on = kNoCommand;
+    for (u32 i = 0; i < kPorts; ++i)
+    {
+        EXPECT_TRUE(Works(i));
+        EXPECT_EQ(static_cast<u32>(Raw(PortBase(i) + kPortRegIe)), kPortIeMask);
+    }
+    EXPECT_EQ(Raw(kHbaRegGhc) & (kGhcAe | kGhcIe), kGhcAe | kGhcIe);
+    EXPECT_FALSE(WrittenAfterReturn());
+    AhciHotplugPoll();
+    EXPECT_EQ(g_hba.resets, 1); // once
+}
+
+// Another drive's command is still running: reset later, not under it.
+void TestResetWaitsForABusyPort()
+{
+    WedgeInARead();
+    g_held_elsewhere = &Tracked(1)->lock;
+    EXPECT_FALSE(BusMaster());
+    AhciHotplugPoll();
+    EXPECT_EQ(g_hba.resets, 0);
+    g_held_elsewhere = nullptr;
+    AhciHotplugPoll();
+    EXPECT_EQ(g_hba.resets, 1);
+    EXPECT_TRUE(Works(1));
+}
+
+// The HBA ignores the reset: DMA stays off, the poll does not retry forever,
+// and the drives return if the engine stops by itself later.
+void TestResetThatFails()
+{
+    WedgeInARead();
+    g_hba.hr_works = false;
+    for (int i = 0; i < 10; ++i)
+        AhciHotplugPoll();
+    EXPECT_TRUE(g_hba.hr_writes >= 1 && g_hba.hr_writes <= 3);
+    EXPECT_FALSE(BusMaster());
+    EXPECT_FALSE(WrittenAfterReturn());
+    EXPECT_FALSE(Tracked(1)->online);
+    g_hba.ports[0].wedged = false;
+    g_hba.ports[0].wedge_on = kNoCommand;
+    HbaTick();
+    AhciHotplugPoll();
+    AhciHotplugPoll();
+    EXPECT_TRUE(BusMaster());
+    EXPECT_TRUE(Works(0));
+    EXPECT_TRUE(Works(1));
+    EXPECT_TRUE(Works(2));
+}
+
+// A driver restart must not switch DMA back on under the stuck engine.
+void TestRestartWithAStuckEngine()
+{
+    WedgeInARead();
+    AhciTeardown();
+    AhciInit();
+    EXPECT_EQ(g_hba.resets, 1);
+    EXPECT_EQ(g_hba.resets_while_bus_master, 0);
+    EXPECT_FALSE(WrittenAfterReturn());
+    EXPECT_TRUE(Works(1));
+
+    WedgeInARead();
+    g_hba.hr_works = false;
+    AhciTeardown();
+    AhciInit();
+    EXPECT_FALSE(BusMaster());
+    EXPECT_FALSE(WrittenAfterReturn());
+    EXPECT_EQ(g_port_count, 0u);
+}
+
+// The gate itself, on the real ReattachPortLocked.
+void TestReattachGate()
+{
+    WedgeInARead();
+    // (a) a drive cannot return while the other one's engine is stuck
+    EXPECT_FALSE(ReattachPortLocked(*Tracked(1)));
+    EXPECT_FALSE(BusMaster());
+    EXPECT_FALSE(Tracked(1)->online);
+    EXPECT_FALSE(WrittenAfterReturn());
+    // the stuck one cannot either
+    EXPECT_FALSE(ReattachPortLocked(*Tracked(0)));
+    EXPECT_FALSE(BusMaster());
+    // (b) its engine stops: the healthy drive comes back
+    g_hba.ports[0].wedged = false;
+    g_hba.ports[0].wedge_on = kNoCommand;
+    HbaTick();
+    EXPECT_TRUE(ReattachPortLocked(*Tracked(1)));
+    EXPECT_TRUE(BusMaster());
+    EXPECT_TRUE(Works(1));
+    EXPECT_TRUE(ReattachPortLocked(*Tracked(0)));
+    EXPECT_TRUE(Works(0));
+}
+
+// (c) offline but still registered (as StopStuckHbaDma leaves a drive): the
+// reattach retires the old handle first, so one handle is live, not two.
+void TestReattachRetiresTheOldHandle()
+{
+    WedgeInARead();
+    Port* p = Tracked(2);
+    EXPECT_FALSE(p->online);
+    EXPECT_EQ(LiveHandles(2), 1u);
+    const u32 gen = p->cookie_gen;
+    g_hba.ports[0].wedged = false;
+    HbaTick();
+    EXPECT_TRUE(ReattachPortLocked(*p));
+    EXPECT_EQ(LiveHandles(2), 1u);
+    EXPECT_NE(p->cookie_gen, gen);
+    EXPECT_TRUE(Works(2));
+}
+} // namespace
+
+int main()
+{
+    TestDeadDriveAtBoot();
+    TestDeadDriveHotplugged();
+    TestStuckFlushCostsOneDrive(/*discard=*/false);
+    TestStuckFlushCostsOneDrive(/*discard=*/true);
+    TestPollResetsTheHba();
+    TestResetWaitsForABusyPort();
+    TestResetThatFails();
+    TestRestartWithAStuckEngine();
+    TestReattachGate();
+    TestReattachRetiresTheOldHandle();
+    EXPECT_EQ(g_mutex_depth, 0);
+    return ::duetos_host_test::finish_main("storage_ahci_stuck_engine");
+}
