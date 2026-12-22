@@ -10,7 +10,7 @@
 #      ControllerOff      [shutdown] fat32-clean clean=N dirty=D busy=0
 #                         [nvme] shutdown-notify ctrl=0 shst=2
 #                         [ahci] shutdown quiesce ports=P flushed=P standby=P
-#   -> [shutdown] prepare done hooks=6 -> "trying ACPI S5" -> QEMU shutdown
+#   -> [shutdown] prepare done hooks=<all of shutdown_hooks.cpp> -> "trying ACPI S5" -> QEMU shutdown
 #
 # The default QEMU machine (tools/qemu/run.sh) carries an NVMe disk, a SATA
 # disk on its own AHCI controller and a virtio-blk disk, so one run covers
@@ -37,6 +37,11 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PRESET="${DUETOS_PRESET:-x86_64-debug}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 ISO="${BUILD_DIR}/duetos.iso"
+# Every hook that the kernel registers must have run.
+HOOK_COUNT="$(grep -cE '^ *PowerShutdownRegister\("' "${REPO_ROOT}/kernel/power/shutdown_hooks.cpp")" || {
+    echo "[shutdown-smoke] SETUP: no shutdown hooks found in kernel/power/shutdown_hooks.cpp" >&2
+    exit 2
+}
 BOOT_TIMEOUT="${SF_BOOT_TIMEOUT:-180}"
 PRESS_SECS="${SF_PRESS_SECS:-30}"
 SHUTDOWN_TIMEOUT="${SF_SHUTDOWN_TIMEOUT:-90}"
@@ -141,7 +146,7 @@ for step in \
     "[shutdown] fat32-clean clean=" \
     "[nvme] shutdown-notify ctrl=0 shst=2" \
     "[ahci] shutdown quiesce ports=" \
-    "[shutdown] prepare done hooks=6" \
+    "[shutdown] prepare done hooks=${HOOK_COUNT}" \
     "shutdown requested"; do
     n="$(line_of "${step}")"
     [[ -n "${n}" ]] || fail "missing: ${step}"

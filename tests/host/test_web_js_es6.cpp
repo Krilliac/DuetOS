@@ -327,7 +327,8 @@ void TestBoundNameAndLength()
     // of the page runs for it (ECMA-262 20.2.3.2, step 9).
     CHECK_JS("function f() {} Object.defineProperty(f, 'name', { value: true }); '[' + f.bind().name + ']';",
              "[bound ]");
-    CHECK_JS("let ran = 0; function f() {} Object.defineProperty(f, 'name', { value: { toString() { ran = 1; return 'x'; } } }); "
+    CHECK_JS("let ran = 0; function f() {} "
+             "Object.defineProperty(f, 'name', { value: { toString() { ran = 1; return 'x'; } } }); "
              "'[' + f.bind().bind().name + ']' + ran;",
              "[bound bound ]0");
     CHECK_JS("function f(a, b) {} let g = f.bind(); g.other = 1; g.bind().length;", "2");
