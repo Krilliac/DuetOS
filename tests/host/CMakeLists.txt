@@ -11579,3 +11579,27 @@ host_kernel_function(quota_mount_policy fs/mount.cpp "void StrCopyCapped" qmp_st
 host_kernel_function(quota_mount_policy fs/mount.cpp "bool ValidMountPoint" qmp_valid_mount_point)
 host_kernel_function(quota_mount_policy fs/mount.cpp "MountId MountPinnedImpl" qmp_mount_pinned_impl)
 host_kernel_function(quota_mount_policy fs/mount.cpp "bool VfsUmount" qmp_vfs_umount)
+
+# c-quota review: the real quota policy under the FAT32 mutators, with the
+# caller's uid sliced from fs/quota_policy_kernel.cpp (CQ-1, CQ-3).
+target_sources(
+    test_fat32_concurrency_wave14
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy.cpp"
+)
+host_kernel_function(fat32_concurrency_wave14 fs/quota_policy_kernel.cpp "u32 QuotaPolicyCallerUid" cq_caller_uid)
+
+# c-quota review: the Win32 routes' charges and refunds under the real quota
+# policy (CQ-7, CQ-10).
+target_sources(
+    test_dp_file_route_security
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy.cpp"
+)
+
+# c-quota review: open(O_TRUNC) on FAT32 refunds the freed blocks (CQ-7).
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "i64 OpenOnFat32VolumeOnce" rvq_open_fat32_once)

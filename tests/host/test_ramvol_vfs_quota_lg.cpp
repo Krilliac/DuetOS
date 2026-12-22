@@ -892,6 +892,11 @@ i64 OpenOnFat32Volume(core::Process*, u8, const char*, const char*, u64)
 {
     return -1;
 }
+void BuildFat32DirSnapshotPath(u8, const char*, char* out, u64 cap)
+{
+    if (cap != 0u)
+        out[0] = '\0';
+}
 i64 LinuxDuetFsOpenCreate(core::Process*, const fs::VfsBackendTarget&, u64, u64, fs::VfsNode*)
 {
     return -1;
@@ -1125,6 +1130,7 @@ i64 EnforceCgroupIoThrottle(const core::Process*, const core::Process::LinuxFd&,
 #include "rvq_fill_stat_snap.inc"
 #include "rvq_read_backing.inc"
 #include "rvq_open_canon.inc"
+#include "rvq_open_fat32_once.inc"
 #include "rvq_write_regular.inc"
 #include "rvq_do_lseek.inc"
 #include "rvq_do_fallocate.inc"
@@ -1677,6 +1683,26 @@ void TestFc1CommitErrorLoggedAndReturned()
     ResetQuotaWorld();
 }
 
+// A kernel task has no Process: the VFS write guard neither charges nor
+// refuses it, even with uid 0 at its limit.
+void TestKernelCallerNotCharged()
+{
+    ResetQuotaWorld();
+    EXPECT_EQ(fs::quota::QuotaInitVolume(101u, 100u, 100u, 60u, 60u), fs::quota::QuotaStatus::Ok);
+    EXPECT_EQ(fs::quota::QuotaSetLimit(101u, 0u, 0u, 1u, 0u, 0u), fs::quota::QuotaStatus::Ok);
+    EXPECT_EQ(fs::quota::QuotaBridgeRegisterMount(fs::VfsBackend::RamVol, 0u, 101u, 4096u, true, "/tmp"),
+              fs::quota::QuotaStatus::Ok);
+    fs::VfsQuotaWriteState st{};
+    EXPECT_TRUE(fs::VfsQuotaLockForWrite(fs::VfsBackend::RamVol, 0u, &st));
+    EXPECT_EQ(fs::VfsQuotaReserveLocked(nullptr, 0u, 8192u, &st), 0);
+    EXPECT_FALSE(st.active);
+    (void)fs::VfsQuotaFinishWrite(&st, true, 8192u, 0u);
+    fs::quota::QuotaEntry e{};
+    EXPECT_EQ(fs::quota::QuotaQuery(101u, 0u, &e), fs::quota::QuotaStatus::Ok);
+    EXPECT_EQ(e.blocks_used, 0u);
+    ResetQuotaWorld();
+}
+
 void TestFc1Fat32RetiredPinnedSlotFailsClosed()
 {
     ResetFds();
@@ -1959,6 +1985,11 @@ void TestRamVolQuotaHooks()
     EXPECT_TRUE(fs::RamVolRmdir("/tmp/qh"));
     EXPECT_EQ(g_tally.files, 0);
     EXPECT_EQ(g_tally.freed_bytes, 140);
+    // A symlink is charged a file and no blocks, so removing one frees none.
+    EXPECT_TRUE(fs::RamVolSymlink("/tmp/qh-link", "/tmp/a-rather-long-target-name"));
+    EXPECT_TRUE(fs::RamVolUnlink("/tmp/qh-link"));
+    EXPECT_EQ(g_tally.files, 0);
+    EXPECT_EQ(g_tally.freed_bytes, 140);
     g_tally.refuse = true;
     EXPECT_FALSE(fs::RamVolMkdir("/tmp/qh2"));
     EXPECT_FALSE(fs::RamVolCreate("/tmp/c", nullptr));
@@ -1972,6 +2003,14 @@ void TestRamVolQuotaHooks()
     EXPECT_EQ(g_fat_trunc_checked_calls.load(), 0u);
     g_tally = QuotaTally{};
     EXPECT_EQ(DoTruncate(reinterpret_cast<u64>("/disk/0/qh"), 0u), 0);
+    EXPECT_EQ(g_tally.freed_bytes, 10);
+
+    // open(O_TRUNC) on FAT32 frees the file's blocks.
+    g_fat_file.assign(10u, 'x');
+    g_tally = QuotaTally{};
+    bool retry = false;
+    EXPECT_TRUE(OpenOnFat32VolumeOnce(&g_proc, 0u, "qh", "/disk/0/qh", kO_WRONLY | kO_TRUNC, &retry) >= 0);
+    EXPECT_FALSE(retry);
     EXPECT_EQ(g_tally.freed_bytes, 10);
 
     fs::quota::g_quota_hooks = nullptr;
@@ -1996,5 +2035,6 @@ int main()
     TestConcurrentRamVolNodeAndQuotaStress();
     TestDualS22ExfatReadPathPinned();
     TestRamVolQuotaHooks();
+    TestKernelCallerNotCharged();
     return duetos_host_test::finish_main("ramvol_vfs_quota_lg");
 }

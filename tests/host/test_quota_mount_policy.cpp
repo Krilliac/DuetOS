@@ -42,7 +42,9 @@ namespace dfs = duetos::fs;
 namespace
 {
 u32 g_uid = 1000u;
-}
+u64 g_now = 100u;         // scheduler ticks, restart at each boot
+u64 g_wall = 1800000000u; // wall-clock seconds, keeps going across boots
+} // namespace
 
 // ----- kernel services the sliced mount code and the policy need -------------
 
@@ -54,7 +56,11 @@ u32 QuotaPolicyCallerUid()
 }
 u64 QuotaPolicyNow()
 {
-    return 100u;
+    return g_now;
+}
+u64 QuotaPolicyWallSeconds()
+{
+    return g_wall;
 }
 u32 QuotaPolicyFat32Index(const void*)
 {
@@ -182,6 +188,7 @@ void Reboot()
     }
     dfs::g_mount_count = 0;
     g_uid = 1000u;
+    g_now = 100u;
     QuotaPolicyInit();
 }
 
@@ -289,6 +296,43 @@ void TestSurvivesReboot()
     EXPECT_TRUE(Write(QuotaHookBackend::RamVol, 0u, 0u, 8192u));
 }
 
+// A soft limit's grace period runs across reboots: it ends seven days after
+// the limit was first passed, however often the machine restarts.
+void TestGraceSurvivesReboot()
+{
+    constexpr u64 kDay = 24u * 3600u;
+    static char text[kQuotaPolicyTextCap];
+    static char again[kQuotaPolicyTextCap];
+    Reboot();
+    EXPECT_TRUE(Mount("/disk/0", dfs::FsType::Fat32, 0u) != dfs::kInvalidMountId);
+    EXPECT_EQ(QuotaPolicyEnable("/disk/0"), QuotaPolicyStatus::Ok);
+    EXPECT_EQ(QuotaPolicySetLimit("/disk/0", 1000u, 4096u, 1u << 20, 0u, 0u), QuotaPolicyStatus::Ok);
+    EXPECT_TRUE(Write(QuotaHookBackend::Fat32, 0u, 0u, 8192u)); // over soft: the clock starts
+    const u32 len = QuotaPolicySerialize(text, sizeof(text));
+    EXPECT_TRUE(len != 0u);
+    // Unchanged state serialises to unchanged text, so the flush task stays idle.
+    g_now += 500u;
+    g_wall += 5u;
+    EXPECT_EQ(QuotaPolicySerialize(again, sizeof(again)), len);
+    EXPECT_EQ(std::memcmp(text, again, len), 0);
+
+    // One day on, after a reboot, six days remain.
+    Reboot();
+    g_wall += kDay;
+    EXPECT_TRUE(QuotaPolicyParse(text, len));
+    EXPECT_TRUE(Mount("/disk/0", dfs::FsType::Fat32, 0u) != dfs::kInvalidMountId);
+    EXPECT_TRUE(Write(QuotaHookBackend::Fat32, 0u, 8192u, 12288u));
+    g_now += 6u * kDay * 100u;
+    EXPECT_FALSE(Write(QuotaHookBackend::Fat32, 0u, 12288u, 16384u));
+
+    // Eight days on, the period is already over at boot.
+    Reboot();
+    g_wall += 8u * kDay;
+    EXPECT_TRUE(QuotaPolicyParse(text, len));
+    EXPECT_TRUE(Mount("/disk/0", dfs::FsType::Fat32, 0u) != dfs::kInvalidMountId);
+    EXPECT_FALSE(Write(QuotaHookBackend::Fat32, 0u, 8192u, 12288u));
+}
+
 void TestMalformedFileRefused()
 {
     Reboot();
@@ -346,6 +390,7 @@ int main()
     TestEnableAfterMountAndDisable();
     TestUnsupportedBackendRefused();
     TestSurvivesReboot();
+    TestGraceSurvivesReboot();
     TestMalformedFileRefused();
     TestCreateChargeAndRefund();
     return duetos_host_test::finish_main("quota_mount_policy");

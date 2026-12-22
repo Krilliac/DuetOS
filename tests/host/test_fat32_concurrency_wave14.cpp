@@ -22,14 +22,21 @@
 //      truncate, and PathCacheGetSeqlock hits with zero data corruption, zero
 //      UAF, and zero races (clean under Clang-18 ASan+UBSan, TSan, and MSVC /W4 /WX).
 
+#include "arch/x86_64/serial.h"
+#include "debug/probes.h"
 #include "drivers/storage/block.h"
 #include "fs/fat32.h"
 #include "fs/fat32_geometry.h"
 #include "fs/fat32_internal.h"
+#include "fs/quota.h"
+#include "fs/quota_bridge.h"
 #include "fs/quota_hooks.h"
+#include "fs/quota_policy.h"
 #include "host_test_helper.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "proc/credentials.h"
+#include "proc/process.h"
 
 #include <atomic>
 #include <chrono>
@@ -233,6 +240,63 @@ void LogAWith2Values(LogLevel, LogArea, const char*, const char*, const char*, u
 }
 
 } // namespace duetos::core
+
+// The quota engine and bridge report to the serial log and the probe table.
+namespace duetos::arch
+{
+void SerialWrite(const char*) {}
+void SerialWriteHex(u64) {}
+} // namespace duetos::arch
+
+namespace duetos::debug
+{
+void ProbeFire(ProbeId, u64, u64) {}
+} // namespace duetos::debug
+
+// The disk quota policy's kernel services. QuotaPolicyCallerUid is the real
+// one, sliced from fs/quota_policy_kernel.cpp: g_quota_caller stands for the
+// running task's Process (nullptr = a kernel task).
+namespace
+{
+duetos::core::Process* g_quota_caller = nullptr;
+}
+
+namespace duetos::core
+{
+Process* CurrentProcess()
+{
+    return g_quota_caller;
+}
+bool CredentialInspectExact(CredentialKey, CredentialSnapshot* out)
+{
+    *out = CredentialSnapshot{};
+    out->security.fs_uid = 0u; // a trusted-root program
+    return true;
+}
+} // namespace duetos::core
+
+namespace duetos::fs::quota
+{
+#include "cq_caller_uid.inc"
+
+u64 QuotaPolicyNow()
+{
+    return 100u;
+}
+u32 QuotaPolicyFat32Index(const void* volume)
+{
+    for (u32 i = 0; i < fat32::Fat32VolumeCount(); ++i)
+    {
+        if (fat32::Fat32Volume(i) == volume)
+            return i;
+    }
+    return ~0u;
+}
+bool QuotaPolicySystemWrite(const void*)
+{
+    return false;
+}
+} // namespace duetos::fs::quota
 
 // =========================================================================
 // Test cases
@@ -1031,6 +1095,69 @@ void TestQuotaHooks()
     (void)Fat32Shutdown();
 }
 
+// The real policy: a kernel task (desktop apps, the log writer) is neither
+// charged, refused nor refunded, so its files cannot wear down a user's limit
+// and a user at the limit cannot stop it.
+void TestQuotaKernelCallers()
+{
+    namespace q = duetos::fs::quota;
+    u32 idx0 = 0u;
+    u32 idx1 = 0u;
+    const Volume* v0 = nullptr;
+    const Volume* v1 = nullptr;
+    MountTwoVolumes(&idx0, &idx1, &v0, &v1);
+    q::QuotaPolicyResetAll();
+    q::QuotaBridgeResetAll();
+    q::QuotaResetAll();
+    EXPECT_EQ(q::QuotaPolicyEnable("/disk/0"), q::QuotaPolicyStatus::Ok);
+    q::QuotaPolicyOnMount("/disk/0", duetos::fs::FsType::Fat32, idx0);
+    // uid 0: two blocks, files to spare for now.
+    EXPECT_EQ(q::QuotaPolicySetLimit("/disk/0", 0u, 0u, 8192u, 0u, 10u), q::QuotaPolicyStatus::Ok);
+
+    static duetos::core::Process program{};
+    static char body[8192] = {};
+    const q::QuotaHookTarget vol{q::QuotaHookBackend::Fat32, idx0, nullptr};
+    const auto used = [](bool files) -> u64
+    {
+        q::QuotaPolicyMount m{};
+        EXPECT_TRUE(q::QuotaPolicyGet(0u, &m));
+        return files ? m.users[0].inodes_used : m.users[0].blocks_used;
+    };
+
+    // A program fills its two blocks, the way the Win32 routes charge them.
+    g_quota_caller = &program;
+    EXPECT_TRUE(q::QuotaHookCharge(vol, 0u, 0u, 8192u));
+    EXPECT_EQ(Fat32CreateAtPath(v0, "DATA1.BIN", body, 8192u), 8192);
+    EXPECT_EQ(Fat32CreateAtPath(v0, "EMPTY.BIN", body, 0u), 0);
+
+    // The kernel creating, replacing and deleting its own files leaves the
+    // program's usage alone.
+    g_quota_caller = nullptr;
+    EXPECT_EQ(Fat32CreateAtPath(v0, "KERN.BIN", body, 8192u), 8192);
+    EXPECT_TRUE(Fat32DeleteAtPath(v0, "KERN.BIN"));
+    EXPECT_EQ(Fat32CreateAtPath(v0, "NEW.TMP", body, 8192u), 8192);
+    EXPECT_EQ(Fat32CreateAtPath(v0, "OLD.BIN", body, 8192u), 8192);
+    EXPECT_TRUE(Fat32RenameAtPathOverwrite(v0, "NEW.TMP", "OLD.BIN"));
+    EXPECT_EQ(used(false), 2u);
+    EXPECT_EQ(used(true), 2u);
+
+    // With uid 0 at both limits, the kernel is still not held to them.
+    EXPECT_EQ(q::QuotaPolicySetLimit("/disk/0", 0u, 0u, 8192u, 0u, 2u), q::QuotaPolicyStatus::Ok);
+    EXPECT_EQ(Fat32CreateAtPath(v0, "LOG.BIN", body, 8192u), 8192);
+    EXPECT_TRUE(Fat32MkdirAtPath(v0, "KDIR"));
+    EXPECT_TRUE(q::QuotaHookCharge(vol, 0u, 0u, 65536u));
+
+    // The program still is.
+    g_quota_caller = &program;
+    EXPECT_FALSE(q::QuotaHookCharge(vol, 0u, 0u, 1u));
+    EXPECT_TRUE(Fat32CreateAtPath(v0, "DATA2.BIN", body, 1u) < 0);
+
+    q::QuotaPolicyResetAll();
+    q::g_quota_hooks = nullptr;
+    g_quota_caller = nullptr;
+    (void)Fat32Shutdown();
+}
+
 } // namespace
 
 int main()
@@ -1042,5 +1169,6 @@ int main()
     TestForgetAndShutdownDrainActiveVolumeGuard();
     TestConcurrentVolumeGuardVsForgetShutdownStress();
     TestQuotaHooks();
+    TestQuotaKernelCallers();
     return ::duetos_host_test::finish_main("fat32_concurrency_wave14");
 }
