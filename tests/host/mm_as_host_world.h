@@ -40,8 +40,15 @@ inline std::function<void()>& OnTaskWaits()
     return hook;
 }
 
+inline duetos::u64& Ticks()
+{
+    static duetos::u64 ticks = 1;
+    return ticks;
+}
+
 inline void TaskWaits()
 {
+    ++Ticks();
     if (!OnTaskWaits())
     {
         duetos::core::Panic("test", "the task waits for something nobody will do");
@@ -67,6 +74,10 @@ void SchedYield()
 void SchedSleepTicks(u64)
 {
     as_world::TaskWaits();
+}
+u64 SchedNowTicks()
+{
+    return as_world::Ticks();
 }
 } // namespace duetos::sched
 

@@ -12090,7 +12090,7 @@ endfunction()
 if(UNIX AND NOT MSVC)
     # A reservation given back while a kernel write lease covers part of it.
     host_as_world(as_reservation_lease)
-    # Process exit while a truncate holds a reference on the address space.
+    # Process exit while a truncate holds a reference on the address space, and the reaper's steps around it.
     host_as_world(exit_as_shared_ref)
     fuvm_extract_span(
         exit_as_shared_ref
@@ -12098,5 +12098,23 @@ if(UNIX AND NOT MSVC)
         "    // Drop the AS reference we took at create."
         "arch::SerialWrite(\"[proc] release: post-AS\\n\");"
         eas_teardown_as_step
+    )
+    host_kernel_function_optional(
+        exit_as_shared_ref proc/process.cpp "bool ProcessDeferExitFromReaper" eas_defer_exit)
+    host_kernel_function_optional(
+        exit_as_shared_ref proc/process.cpp "bool ProcessRetryDeferredExitsFromReaper" eas_retry_exits)
+    fuvm_extract_span(
+        exit_as_shared_ref
+        sched/sched.cpp
+        "        const bool service_runtime_work_pending = DriveServiceRuntimeMaintenance();"
+        "            ScheduleLockedHandoff(wait_flags);\n            continue;\n        }"
+        eas_reaper_pass
+    )
+    fuvm_extract_span(
+        exit_as_shared_ref
+        sched/sched.cpp
+        "                if (dead_was_last_process_task)\n                {"
+        "                core::ProcessRelease(dead_process);"
+        eas_reaper_completion
     )
 endif()
