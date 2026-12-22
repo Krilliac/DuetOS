@@ -3120,7 +3120,13 @@ GetAdapterIdentifier, 6..13, 15. `Direct3DCreate9Ex` returns
 instead of calling Ex slots past the 17-slot table.
 
 **IDirect3DDevice9** vtable slots (canonical d3d9.h order) —
-REAL: 0..2 IUnknown, 17 Present, 23 CreateTexture (BGRA8 backing
+REAL: 0..2 IUnknown, 3 TestCooperativeLevel (always `S_OK`), 4
+GetAvailableTextureMem (fixed 256 MiB), 7 GetDeviceCaps, 8
+GetDisplayMode, 9 GetCreationParameters, 14 GetSwapChain, 15
+GetNumberOfSwapChains (always 1), 16 Reset (recreates the back
+buffer at the new size), 17 Present, 18 GetBackBuffer, 19
+GetRasterStatus (always zero), 20 SetDialogBoxMode (accepted, no
+effect), 23 CreateTexture (BGRA8 backing
 storage), 26 CreateVertexBuffer, 27 CreateIndexBuffer, 41
 BeginScene, 42 EndScene, 43 Clear, 44 SetTransform, 45
 GetTransform, 47 SetViewport, 57 SetRenderState, 58
@@ -3133,10 +3139,14 @@ primitive whose vertex or index lies past the bound buffer's end
 `D3DERR_INVALIDCALL`). GAP: streams 1..15 are accepted and ignored.
 Host test: `test_w3eg4_d3d9`.
 
-STUB: every other slot (Reset, GetSwapChain, GetBackBuffer,
-SetMaterial, lighting, clip planes, vertex shaders 91..99,
-pixel shaders 106..114, queries 118). GAP: no depth test or
-texture sampling; render states are stored, not applied.
+GAP: GetSwapChain and GetBackBuffer return the device object
+itself, not a swap chain or a surface. Only the IUnknown calls
+behave as the caller expects; any other method called on the
+returned pointer runs the device method at that slot.
+
+STUB: every other slot (SetMaterial, lighting, clip planes, vertex
+shaders 91..99, pixel shaders 106..114, queries 118). GAP: no depth
+test or texture sampling; render states are stored, not applied.
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
@@ -3185,16 +3195,26 @@ IASetVertexBuffers, 19 IASetIndexBuffer, 20
 DrawIndexedInstanced, 21 DrawInstanced, 24
 IASetPrimitiveTopology, 33 OMSetRenderTargets, 35
 OMSetBlendState, 36 OMSetDepthStencilState,
-43 RSSetState (cull mode), 44 RSSetViewports, 45
-RSSetScissorRects (stored, not applied), 46
+43 RSSetState (cull mode, front-face winding, scissor enable),
+44 RSSetViewports, 45 RSSetScissorRects (first rect; applied when
+the rasterizer state enables scissor), 46
 CopySubresourceRegion, 47 CopyResource, 48 UpdateSubresource, 50
 ClearRenderTargetView, 53 ClearDepthStencilView, the state
-getters in 72..96, 110 Flush, 113 GetType.
+getters in 72..109 except 86, 90 and 93 (stages that cannot be set
+read back null), 110 ClearState (keeps viewport and topology),
+111 Flush (nothing to flush), 112 GetType, 113 GetContextFlags,
+116 UpdateSubresource1, 119 VSSetConstantBuffers1, 123
+PSSetConstantBuffers1.
+
+GAP: a draw that records through the Vulkan back end ignores the
+rasterizer state (no culling, no scissor). See
+[DirectX](../subsystems/DirectX.md) for which draws do.
 
 STUB: the remaining slots (predication, geometry/hull/domain
-stage setters, async queries, indirect draws, dispatch,
-SOSetTargets, OMSetRenderTargetsAndUnorderedAccessViews,
-ClearUnorderedAccessView*, ClearState, ResolveSubresource).
+stage setters, async queries (29 GetData zero-fills and returns
+`S_OK`), indirect draws, dispatch, SOSetTargets,
+OMSetRenderTargetsAndUnorderedAccessViews,
+ClearUnorderedAccessView*, ResolveSubresource).
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
