@@ -3507,7 +3507,8 @@ static HRESULT __stdcall stg_create_storage(OleStorageObj* self, const wchar_t16
     CfbNode* existing = cfb_find_child(self->node, name);
     if (existing)
     {
-        if ((mode & 0x00001000u /* STGM_CREATE */) == 0u)
+        /* A stream of that name is not a storage: children added to it are never saved. */
+        if ((mode & 0x00001000u /* STGM_CREATE */) == 0u || existing->obj_type != 1u)
             return STG_E_FILEALREADYEXISTS;
         return stg_wrap_node(self->doc, existing, ppstg);
     }
@@ -3546,38 +3547,49 @@ static HRESULT __stdcall stg_copy_to(OleStorageObj* self, DWORD ciid, const void
     if (!pstgDest)
         return STG_E_INVALIDPOINTER;
     OleStorageObj* dst = (OleStorageObj*)pstgDest;
-    for (CfbNode* ch = self->node->first_child; ch; ch = ch->next_sibling)
+    /* Our own storages say up front that they take nothing, which also covers an empty
+     * source. A program's IStorage answers through the calls below. */
+    if (dst->lpVtbl == ole_get_storage_vtbl())
+    {
+        if (cfb_node_is_destroyed(dst->node))
+            return STG_E_REVERTED;
+        if (cfb_doc_is_read_only(dst->doc))
+            return STG_E_ACCESSDENIED;
+    }
+    HRESULT hr = S_OK;
+    for (CfbNode* ch = self->node->first_child; ch && hr == S_OK; ch = ch->next_sibling)
     {
         if (ch->obj_type == 2u && ch->stream_buf)
         {
             void* d = (void*)0;
-            HRESULT hr = dst->lpVtbl->CreateStream(dst, ch->name, 0x1012u, 0, 0, &d);
+            hr = dst->lpVtbl->CreateStream(dst, ch->name, 0x1012u, 0, 0, &d);
             if (hr == S_OK && d)
             {
                 OleStreamObj* ds = (OleStreamObj*)d;
                 ULONG wr = 0;
                 if (ch->stream_buf->size > 0)
-                    ds->lpVtbl->Write(ds, ch->stream_buf->data, (ULONG)ch->stream_buf->size, &wr);
+                    hr = ds->lpVtbl->Write(ds, ch->stream_buf->data, (ULONG)ch->stream_buf->size, &wr);
                 ds->lpVtbl->Release(ds);
             }
         }
         else if (ch->obj_type == 1u)
         {
             void* sub_d = (void*)0;
-            HRESULT hr = dst->lpVtbl->CreateStorage(dst, ch->name, 0x1012u, 0, 0, &sub_d);
+            hr = dst->lpVtbl->CreateStorage(dst, ch->name, 0x1012u, 0, 0, &sub_d);
             if (hr == S_OK && sub_d)
             {
                 void* sub_s = (void*)0;
-                if (stg_wrap_node(self->doc, ch, &sub_s) == S_OK)
+                hr = stg_wrap_node(self->doc, ch, &sub_s);
+                if (hr == S_OK)
                 {
-                    stg_copy_to((OleStorageObj*)sub_s, 0, (const void*)0, (void*)0, sub_d);
+                    hr = stg_copy_to((OleStorageObj*)sub_s, 0, (const void*)0, (void*)0, sub_d);
                     ((OleStorageObj*)sub_s)->lpVtbl->Release((OleStorageObj*)sub_s);
                 }
                 ((OleStorageObj*)sub_d)->lpVtbl->Release((OleStorageObj*)sub_d);
             }
         }
     }
-    return S_OK;
+    return hr;
 }
 
 static HRESULT __stdcall stg_move_element(OleStorageObj* self, const wchar_t16* name, void* dest,
