@@ -194,11 +194,11 @@ CompileOutcome CompileAt(u64 startDepth, const std::string& pattern)
 }
 
 // The harness itself: a check that cannot see an overrun proves nothing.
-[[gnu::noinline]] void TouchStack(u64 bytes)
+[[gnu::noinline]] void TouchStack(u64 bytes, char value)
 {
     char* p = static_cast<char*>(alloca(bytes));
     asm volatile("" : : "r"(p) : "memory"); // or only the one byte is reserved
-    *static_cast<volatile char*>(p) = 1;
+    *static_cast<volatile char*>(p) = value;
 }
 
 void TestHarnessMeasures()
@@ -212,7 +212,8 @@ void TestHarnessMeasures()
         SpareBytes(kUsable - (16u << 10), [&] { lowAtEnd = web::WebStackExhausted(kJsStackGuardMargin); });
     EXPECT_TRUE(lowAtEnd);
     EXPECT_TRUE(tight > 0 && tight < static_cast<i64>(16u << 10));
-    EXPECT_TRUE(SpareBytes(8u << 10, [] { TouchStack(kUsable); }) < 0);
+    EXPECT_TRUE(SpareBytes(8u << 10, [] { TouchStack(kUsable, 1); }) < 0);
+    EXPECT_TRUE(SpareBytes(8u << 10, [] { TouchStack(kUsable, 0); }) < 0); // a frame that holds only zeros
 }
 
 // ---- regular expressions ----
