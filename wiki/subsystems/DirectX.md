@@ -4,7 +4,7 @@
 >
 > **Execution context:** Userland (D3D DLLs) -> kernel Vulkan ICD (D3D11) or shared software rasterizer (D3D9/12) -> SYS_GDI_BITBLT -> compositor
 >
-> **Maturity:** v0.2 — `D3D{9,11,12}CreateDevice` -> `Clear` + `Draw*` -> `Present` works on the canonical Win SDK ABI. D3D11 swap chains record Clear/Draw as real VkOps replayed by the kernel ICD; D3D9/D3D12 stay on the userland software rasterizer. No real GPU, no app-shader execution, no Z-buffer.
+> **Maturity:** v0.2 — `D3D{9,11,12}CreateDevice` -> `Clear` + `Draw*` -> `Present` works on the canonical Win SDK ABI. D3D11 swap chains record Clear/Draw as real VkOps replayed by the kernel ICD; D3D9/D3D12 stay on the userland software rasterizer. No real GPU. D3D11 and D3D12 vertex and pixel shaders run in a software VM; D3D9 shaders do not run.
 
 ## Overview
 
@@ -108,10 +108,9 @@ HLSL subset is small:
   and STAT (node + token totals).
 
 The blob is wrapped in an `ID3DBlob` with the canonical COM
-shape (IUnknown + GetBufferPointer + GetBufferSize). v0
-downstream code in `d3d11.dll` still ignores the bytecode at
-draw time — the rasterizer remains pass-through —  but the
-compiler is real enough that:
+shape (IUnknown + GetBufferPointer + GetBufferSize). D3D11 and
+D3D12 run the bytecode in the software VM
+(`userland/libs/dx_dxbc_vm.h`), and:
 
 - A second compile of identical source produces a byte-exact
   blob (deterministic hash).
@@ -122,18 +121,16 @@ compiler is real enough that:
 
 ## What Returns E_NOTIMPL
 
-- HLSL bytecode is **compiled** by `d3dcompiler.dll` but
-  **not executed** by the d3d11 / d3d12 draw path — the
-  rasterizer always uses pass-through position + per-vertex
-  colour.
-- Texture sampling (SRVs, samplers).
-- Geometry / hull / domain / compute shaders.
-- Multi-stream input (only slot 0 of `IASetVertexBuffers` honoured).
+D3D11 and D3D12 execute a DXBC SM4/SM5 subset for vertex and pixel
+shaders in a software VM, with depth testing, blending and texture
+sampling (D3D11 also stencil), within the `DXBC_MAX_*` caps in
+`dx_dxbc_vm.h`. Without:
+
+- Geometry, hull, domain or compute shaders.
+- D3D9 shader execution.
 - Cross-DLL DXGI <-> D3D11/12 swap-chain marriage (each DLL's
   swap chain is self-contained today).
 - Fence-driven GPU sync beyond software-immediate completion.
-- Z-buffer / depth test (the rasterizer paints in submission
-  order — no `OMSetDepthStencilState` effect).
 - D3D9 fixed-function lighting / texture stages.
 
 Each of those is its own multi-slice implementation track. The
@@ -253,12 +250,11 @@ and [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 The DirectX DLLs carry **zero** `// STUB:` / `// GAP:` markers in
 source — this page is the authoritative limit inventory. See
 [What Returns E_NOTIMPL](#what-returns-e_notimpl) above for the
-per-feature list (no shader execution, no texture sampling, no
-Z-buffer, no cross-DLL DXGI marriage, no fixed-function D3D9
-lighting). `d3dcompiler.dll` compiles a small HLSL subset to a
-DXBC-shaped blob, but the d3d11/d3d12 draw path ignores the
-bytecode on BOTH back ends — the Vulkan path is fixed-function
-pass-through too (app HLSL is still not executed).
+per-feature list (no geometry/hull/domain/compute shaders, no D3D9
+shader execution, no cross-DLL DXGI marriage, no fixed-function D3D9
+lighting). `d3dcompiler.dll` compiles a small HLSL subset to DXBC,
+which the D3D11/D3D12 software VM runs; the Vulkan path itself is
+fixed-function pass-through.
 
 D3D11 Vulkan back-end limits (v0):
 
@@ -277,7 +273,9 @@ D3D11 Vulkan back-end limits (v0):
   (~2730 triangles) and the kernel's 32-op command tape. Overflow
   submits what's recorded and finishes the draw in software (kept
   ordering-correct by the flush-then-sync step).
-- **No texture sampling / SRVs** on either back end.
+- **Shaders, textures and depth are software only** — a D3D11 draw
+  that needs them flushes the tape and runs on the software
+  rasterizer.
 - **Pixel sync copy** — the kernel-painted image backing is copied
   into the user-heap back buffer at flush, because
   `SYS_GDI_BITBLT` (correctly) rejects kernel-half pointers. One
