@@ -65,6 +65,9 @@ static BOOL kernel32_is_dir_handle(unsigned long long raw)
     return raw >= 0xA00ULL && raw < 0xA08ULL;
 }
 
+/* File syscalls of this TU. The host test (DUETOS_K32_IO_HOST_TEST) supplies
+ * its own bodies over an in-memory file table. */
+#ifndef DUETOS_K32_IO_HOST_TEST
 static long long kernel32_raw_sys_file_fstat(unsigned long long raw, long long* size_out)
 {
     long long status;
@@ -75,6 +78,78 @@ static long long kernel32_raw_sys_file_fstat(unsigned long long raw, long long* 
                      : "memory");
     return status;
 }
+
+static long long k32_io_sys_file_seek(unsigned long long h, long long offset, long long whence)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)23) /* SYS_FILE_SEEK */, "D"((long long)h), "S"(offset), "d"(whence)
+                     : "memory");
+    return rv;
+}
+
+static long long k32_io_sys_file_read(unsigned long long h, void* buf, unsigned long long n)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)21) /* SYS_FILE_READ */, "D"((long long)h), "S"((long long)(UINT_PTR)buf),
+                       "d"((long long)n)
+                     : "memory");
+    return rv;
+}
+
+static long long k32_io_sys_file_write(unsigned long long h, const void* buf, unsigned long long n)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)43) /* SYS_FILE_WRITE */, "D"((long long)h), "S"((long long)(UINT_PTR)buf),
+                       "d"((long long)n)
+                     : "memory");
+    return rv;
+}
+
+/* SYS_FILE_READ_AT (242) / SYS_FILE_WRITE_AT (243): positional transfer
+ * at `off` that neither uses nor moves the handle cursor. The offset
+ * travels as two 32-bit halves (r10 = low, r8 = high), the shape PE32
+ * callers can also produce. Returns the byte count or a negative value. */
+static long long win32_file_xfer_at(long long nr, unsigned long long h, const void* buf, unsigned long long n,
+                                    unsigned long long off)
+{
+    long long rv;
+    register long long r10_lo __asm__("r10") = (long long)(off & 0xFFFFFFFFULL);
+    register long long r8_hi __asm__("r8") = (long long)(off >> 32);
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"(nr), "D"((long long)h), "S"((long long)(UINT_PTR)buf), "d"((long long)n), "r"(r10_lo),
+                       "r"(r8_hi)
+                     : "memory");
+    return rv;
+}
+
+static long long k32_io_sys_create_pipe(unsigned long long* read_h, unsigned long long* write_h)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)186) /* SYS_WIN32_CREATE_PIPE */, "D"((long long)read_h), "S"((long long)write_h)
+                     : "memory");
+    return rv;
+}
+
+static long long k32_io_sys_file_truncate(long long h, long long sz)
+{
+    long long trunc_rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(trunc_rv)
+                     : "a"((long long)232), /* SYS_FILE_TRUNCATE */
+                       "D"(h), "S"(sz)
+                     : "memory");
+    return trunc_rv;
+}
+#endif /* !DUETOS_K32_IO_HOST_TEST */
 
 static BOOL kernel32_is_live_file_handle(HANDLE handle)
 {
@@ -259,12 +334,7 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
             }
         }
         long long fsize = 0;
-        long long fstat_rv;
-        __asm__ volatile("int $0x80"
-                         : "=a"(fstat_rv)
-                         : "a"((long long)24) /* SYS_FILE_FSTAT */, "D"((long long)fh_raw), "S"((long long)&fsize)
-                         : "memory");
-        if (fstat_rv != 0 || fsize < 0)
+        if (kernel32_raw_sys_file_fstat(fh_raw, &fsize) != 0 || fsize < 0)
         {
             SetLastError(ERROR_INVALID_HANDLE);
             return (HANDLE)0;
@@ -304,18 +374,8 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
 
     if (is_file_backed && file_bytes > 0)
     {
-        long long saved_pos = 0;
-        __asm__ volatile("int $0x80"
-                         : "=a"(saved_pos)
-                         : "a"((long long)23) /* SYS_FILE_SEEK */, "D"((long long)fh_raw), "S"((long long)0),
-                           "d"((long long)1) /* SEEK_CUR */
-                         : "memory");
-        long long seek0 = 0;
-        __asm__ volatile("int $0x80"
-                         : "=a"(seek0)
-                         : "a"((long long)23) /* SYS_FILE_SEEK */, "D"((long long)fh_raw), "S"((long long)0),
-                           "d"((long long)0) /* SEEK_SET */
-                         : "memory");
+        const long long saved_pos = k32_io_sys_file_seek(fh_raw, 0, 1 /* SEEK_CUR */);
+        (void)k32_io_sys_file_seek(fh_raw, 0, 0 /* SEEK_SET */);
         unsigned long long want = (file_bytes < total) ? file_bytes : total;
         unsigned long long got = 0;
         unsigned char* dst = (unsigned char*)mem;
@@ -324,27 +384,13 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
             unsigned long long chunk = want - got;
             if (chunk > 0x10000ULL)
                 chunk = 0x10000ULL;
-            long long rrv = 0;
-            __asm__ volatile("int $0x80"
-                             : "=a"(rrv)
-                             : "a"((long long)21) /* SYS_FILE_READ */, "D"((long long)fh_raw),
-                               "S"((long long)(dst + got)), "d"((long long)chunk)
-                             : "memory");
+            const long long rrv = k32_io_sys_file_read(fh_raw, dst + got, chunk);
             if (rrv <= 0)
                 break;
             got += (unsigned long long)rrv;
         }
         if (saved_pos >= 0)
-        {
-            long long restore_rv = 0;
-            __asm__ volatile("int $0x80"
-                             : "=a"(restore_rv)
-                             : "a"((long long)23) /* SYS_FILE_SEEK */, "D"((long long)fh_raw), "S"(saved_pos),
-                               "d"((long long)0) /* SEEK_SET */
-                             : "memory");
-            (void)restore_rv;
-        }
-        (void)seek0;
+            (void)k32_io_sys_file_seek(fh_raw, saved_pos, 0 /* SEEK_SET */);
     }
 
     if ((protect & 0xFFu) == 0x02u /* PAGE_READONLY */)
@@ -1036,24 +1082,6 @@ static unsigned long long win32_overlapped_offset(const void* ov)
     __builtin_memcpy(&lo, p + OVERLAPPED_OFF_OFFSET_LO, sizeof(lo));
     __builtin_memcpy(&hi, p + OVERLAPPED_OFF_OFFSET_HI, sizeof(hi));
     return ((unsigned long long)hi << 32) | lo;
-}
-
-/* SYS_FILE_READ_AT (242) / SYS_FILE_WRITE_AT (243): positional transfer
- * at `off` that neither uses nor moves the handle cursor. The offset
- * travels as two 32-bit halves (r10 = low, r8 = high), the shape PE32
- * callers can also produce. Returns the byte count or a negative value. */
-static long long win32_file_xfer_at(long long nr, unsigned long long h, const void* buf, unsigned long long n,
-                                    unsigned long long off)
-{
-    long long rv;
-    register long long r10_lo __asm__("r10") = (long long)(off & 0xFFFFFFFFULL);
-    register long long r8_hi __asm__("r8") = (long long)(off >> 32);
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"(nr), "D"((long long)h), "S"((long long)(UINT_PTR)buf), "d"((long long)n), "r"(r10_lo),
-                       "r"(r8_hi)
-                     : "memory");
-    return rv;
 }
 
 static void win32_overlapped_complete(void* ov, unsigned long long status, unsigned long long bytes)
@@ -2392,12 +2420,7 @@ __declspec(dllexport) BOOL CreatePipe(HANDLE* rd, HANDLE* wr, void* sa, DWORD sz
      * pool / table full. */
     unsigned long long read_h = 0;
     unsigned long long write_h = 0;
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)186) /* SYS_WIN32_CREATE_PIPE */, "D"((long long)&read_h),
-                       "S"((long long)&write_h)
-                     : "memory");
+    const long long rv = k32_io_sys_create_pipe(&read_h, &write_h);
     if (rv == 0 && read_h != 0 && write_h != 0)
     {
         *rd = (HANDLE)(UINT_PTR)read_h;
@@ -3342,13 +3365,7 @@ __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWO
         if (lpOverlapped != (void*)0 && !positional)
         {
             long long eof_size = -1;
-            long long fstat_rv;
-            __asm__ volatile("int $0x80"
-                             : "=a"(fstat_rv)
-                             : "a"((long long)24), /* SYS_FILE_FSTAT */
-                               "D"((long long)h_raw), "S"((long long)&eof_size)
-                             : "memory");
-            if (fstat_rv == 0 && eof_size >= 0)
+            if (kernel32_raw_sys_file_fstat(h_raw, &eof_size) == 0 && eof_size >= 0)
             {
                 ov_off = (unsigned long long)eof_size;
                 positional = 1;
@@ -3368,12 +3385,7 @@ __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWO
             }
             else
             {
-                __asm__ volatile("int $0x80"
-                                 : "=a"(rv)
-                                 : "a"((long long)43), /* SYS_FILE_WRITE */
-                                   "D"((long long)h_raw), "S"((long long)(src_bytes + total_written)),
-                                   "d"((long long)chunk)
-                                 : "memory");
+                rv = k32_io_sys_file_write(h_raw, src_bytes + total_written, chunk);
             }
             if (rv < 0 || (unsigned long long)rv == ~0ULL)
             {
@@ -3600,17 +3612,6 @@ static long long k32_io_sys_file_open(const char* path, unsigned long long flags
                        "d"((long long)(unsigned long long)desired_access), "r"(open_share)
                      : "memory");
     return opened;
-}
-
-static long long k32_io_sys_file_truncate(long long h, long long sz)
-{
-    long long trunc_rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(trunc_rv)
-                     : "a"((long long)232), /* SYS_FILE_TRUNCATE */
-                       "D"(h), "S"(sz)
-                     : "memory");
-    return trunc_rv;
 }
 
 static long long k32_io_sys_file_create(const char* path, int path_len)
@@ -4075,12 +4076,7 @@ __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpR
             }
             else
             {
-                __asm__ volatile("int $0x80"
-                                 : "=a"(rv)
-                                 : "a"((long long)21), /* SYS_FILE_READ */
-                                   "D"((long long)h_raw), "S"((long long)(dst_bytes + total_read)),
-                                   "d"((long long)chunk)
-                                 : "memory");
+                rv = k32_io_sys_file_read(h_raw, dst_bytes + total_read, chunk);
             }
             if (rv < 0)
             {
@@ -4096,12 +4092,7 @@ __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpR
     }
     else
     {
-        long long rv;
-        __asm__ volatile("int $0x80"
-                         : "=a"(rv)
-                         : "a"((long long)21), /* SYS_FILE_READ */
-                           "D"((long long)h_raw), "S"((long long)buf), "d"((long long)count)
-                         : "memory");
+        const long long rv = k32_io_sys_file_read(h_raw, buf, count);
         ok = (rv >= 0);
         bytes = ok ? (DWORD)rv : 0;
     }

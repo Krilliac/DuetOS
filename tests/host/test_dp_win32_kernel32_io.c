@@ -22,6 +22,7 @@ typedef struct
     int used;
     char path[256];
     int size;
+    unsigned char data[8192]; /* contents for the mapping and pipe-free I/O tests */
 } IoFile;
 
 typedef struct
@@ -30,6 +31,7 @@ typedef struct
     int fidx;
     unsigned int access;
     unsigned int share;
+    long long pos;
 } IoHandle;
 
 static IoFile g_ifiles[16];
@@ -40,6 +42,8 @@ static int g_io_truncate_calls = 0;
 static int g_io_open_calls = 0;
 static int g_io_fail_trunc_on_readonly = 0;
 static int g_io_fail_all_trunc = 0;
+static int g_io_fail_writes = 0;
+static int g_io_write_at_calls = 0;
 static char g_last_open_path[256];
 static unsigned int g_last_open_access = 0;
 static unsigned int g_last_open_share = 0;
@@ -67,6 +71,8 @@ static void reset_io_vfs(void)
     g_thr_open_calls = 0;
     g_proc_open_rv = 0;
     g_thr_open_rv = 0;
+    g_io_fail_writes = 0;
+    g_io_write_at_calls = 0;
     g_w2a_last_error = 0u;
 }
 
@@ -104,6 +110,7 @@ static long long ialloc_h(int fidx, unsigned int acc, unsigned int share)
             g_ihandles[i].fidx = fidx;
             g_ihandles[i].access = acc;
             g_ihandles[i].share = share;
+            g_ihandles[i].pos = 0;
             return (long long)((1ULL << 12) | (0x100ULL + (unsigned long long)i));
         }
     }
@@ -158,7 +165,12 @@ static long long k32_io_sys_file_truncate(long long h, long long sz)
         return -1;
     if (g_io_fail_trunc_on_readonly && (g_ihandles[s].access & 0x40000000u /* GENERIC_WRITE */) == 0u)
         return -1;
-    g_ifiles[g_ihandles[s].fidx].size = (int)sz;
+    if (sz < 0 || sz > (long long)sizeof(g_ifiles[0].data))
+        return -1;
+    IoFile* file = &g_ifiles[g_ihandles[s].fidx];
+    if (sz > file->size)
+        memset(file->data + file->size, 0, (size_t)(sz - file->size));
+    file->size = (int)sz;
     return 0;
 }
 
@@ -205,6 +217,98 @@ static long long k32_io_sys_thread_open(unsigned int tid)
     (void)tid;
     ++g_thr_open_calls;
     return g_thr_open_rv;
+}
+
+static long long kernel32_raw_sys_file_fstat(unsigned long long raw, long long* size_out)
+{
+    int s = ih_slot((long long)raw);
+    if (s < 0)
+        return -1;
+    *size_out = g_ifiles[g_ihandles[s].fidx].size;
+    return 0;
+}
+
+static long long k32_io_sys_file_seek(unsigned long long h, long long offset, long long whence)
+{
+    int s = ih_slot((long long)h);
+    if (s < 0)
+        return -1;
+    long long base = whence == 0 ? 0 : whence == 1 ? g_ihandles[s].pos : g_ifiles[g_ihandles[s].fidx].size;
+    if (base + offset < 0)
+        return -1;
+    g_ihandles[s].pos = base + offset;
+    return g_ihandles[s].pos;
+}
+
+/* Like the kernel, one call moves at most 4 KiB. */
+static long long io_read_at(int s, void* buf, unsigned long long n, long long pos)
+{
+    const IoFile* file = &g_ifiles[g_ihandles[s].fidx];
+    if (pos >= file->size)
+        return 0;
+    if (n > 4096u)
+        n = 4096u;
+    if (n > (unsigned long long)(file->size - pos))
+        n = (unsigned long long)(file->size - pos);
+    memcpy(buf, file->data + pos, (size_t)n);
+    return (long long)n;
+}
+
+/* A positional write past the end is refused, as SYS_FILE_WRITE_AT does. */
+static long long io_write_at(int s, const void* buf, unsigned long long n, long long pos)
+{
+    IoFile* file = &g_ifiles[g_ihandles[s].fidx];
+    if (g_io_fail_writes || (g_ihandles[s].access & 0x50000002u) == 0u || pos > file->size)
+        return -1;
+    if (n > 4096u)
+        n = 4096u;
+    if (pos + (long long)n > (long long)sizeof(file->data))
+        return -1;
+    memcpy(file->data + pos, buf, (size_t)n);
+    if (pos + (long long)n > file->size)
+        file->size = (int)(pos + (long long)n);
+    return (long long)n;
+}
+
+static long long k32_io_sys_file_read(unsigned long long h, void* buf, unsigned long long n)
+{
+    int s = ih_slot((long long)h);
+    if (s < 0)
+        return -1;
+    long long got = io_read_at(s, buf, n, g_ihandles[s].pos);
+    if (got > 0)
+        g_ihandles[s].pos += got;
+    return got;
+}
+
+static long long k32_io_sys_file_write(unsigned long long h, const void* buf, unsigned long long n)
+{
+    int s = ih_slot((long long)h);
+    if (s < 0)
+        return -1;
+    long long put = io_write_at(s, buf, n, g_ihandles[s].pos);
+    if (put > 0)
+        g_ihandles[s].pos += put;
+    return put;
+}
+
+static long long win32_file_xfer_at(long long nr, unsigned long long h, const void* buf, unsigned long long n,
+                                    unsigned long long off)
+{
+    int s = ih_slot((long long)h);
+    if (s < 0)
+        return -1;
+    if (nr == 242)
+        return io_read_at(s, (void*)(size_t)buf, n, (long long)off);
+    ++g_io_write_at_calls;
+    return io_write_at(s, buf, n, (long long)off);
+}
+
+static long long k32_io_sys_create_pipe(unsigned long long* read_h, unsigned long long* write_h)
+{
+    (void)read_h;
+    (void)write_h;
+    return -1;
 }
 
 #define __declspec(x)
@@ -478,8 +582,93 @@ static void test_open_process_and_thread_fail_closed(void)
     W2A_EXPECT(g_thr_open_calls == 1 && g_w2a_last_error == 5u);
 }
 
+static HANDLE open_rw(const char* path)
+{
+    return CreateFileA(path, 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */, 0u, (void*)0, 3u /* OPEN_EXISTING */, 0u,
+                       (HANDLE)0);
+}
+
+/* The view of the first test outlives the file handle, as in most programs
+ * that save through a mapping. */
+static void test_mapping_writes_reach_the_file(void)
+{
+    reset_io_vfs();
+    iseed("/disk/0/map.bin", 4);
+    memcpy(g_ifiles[0].data, "AAAA", 4u);
+    HANDLE f = open_rw("C:\\map.bin");
+    HANDLE m = CreateFileMappingW(f, (void*)0, 0x04u /* PAGE_READWRITE */, 0u, 0u, (const WCHAR_t*)0);
+    char* view = (char*)MapViewOfFile(m, 0x0002u /* FILE_MAP_WRITE */, 0u, 0u, 0u);
+    W2A_EXPECT(view != (char*)0);
+    if (view == (char*)0)
+        return;
+    view[0] = 'B';
+    W2A_EXPECT(CloseHandle(f));
+    W2A_EXPECT(UnmapViewOfFile(view));
+    W2A_EXPECT(memcmp(g_ifiles[0].data, "BAAA", 4u) == 0 && g_ifiles[0].size == 4);
+    W2A_EXPECT(CloseHandle(m));
+    /* The mapping held the last reference to the file handle. */
+    W2A_EXPECT(!g_ihandles[0].open);
+}
+
+/* Windows extends the file when the mapping is larger. */
+static void test_mapping_grows_the_file(void)
+{
+    reset_io_vfs();
+    iseed("/disk/0/new.bin", 0);
+    HANDLE f = open_rw("C:\\new.bin");
+    HANDLE m = CreateFileMappingW(f, (void*)0, 0x04u, 0u, 6000u, (const WCHAR_t*)0);
+    char* view = (char*)MapViewOfFile(m, 0x0002u, 0u, 0u, 0u);
+    W2A_EXPECT(view != (char*)0);
+    if (view == (char*)0)
+        return;
+    W2A_EXPECT(g_ifiles[0].size == 6000);
+    view[5999] = 'Z';
+    W2A_EXPECT(UnmapViewOfFile(view));
+    W2A_EXPECT(g_ifiles[0].data[5999] == 'Z' && g_ifiles[0].size == 6000);
+    CloseHandle(m);
+    CloseHandle(f);
+}
+
+/* Copy-on-write data stays private to the view. */
+static void test_writecopy_mapping_leaves_the_file(void)
+{
+    reset_io_vfs();
+    iseed("/disk/0/cow.bin", 4);
+    memcpy(g_ifiles[0].data, "AAAA", 4u);
+    HANDLE f = open_rw("C:\\cow.bin");
+    HANDLE m = CreateFileMappingW(f, (void*)0, 0x08u /* PAGE_WRITECOPY */, 0u, 0u, (const WCHAR_t*)0);
+    char* view = (char*)MapViewOfFile(m, 0x0001u /* FILE_MAP_COPY */, 0u, 0u, 0u);
+    W2A_EXPECT(view != (char*)0);
+    if (view == (char*)0)
+        return;
+    view[0] = 'B';
+    W2A_EXPECT(UnmapViewOfFile(view));
+    CloseHandle(m);
+    W2A_EXPECT(memcmp(g_ifiles[0].data, "AAAA", 4u) == 0);
+
+    /* Same for a copy view of a shared mapping: its writes reach neither the
+     * file nor the other views. */
+    m = CreateFileMappingW(f, (void*)0, 0x04u, 0u, 0u, (const WCHAR_t*)0);
+    char* shared = (char*)MapViewOfFile(m, 0x0002u, 0u, 0u, 0u);
+    view = (char*)MapViewOfFile(m, 0x0001u, 0u, 0u, 0u);
+    W2A_EXPECT(shared != (char*)0 && view != (char*)0);
+    if (shared == (char*)0 || view == (char*)0)
+        return;
+    view[1] = 'C';
+    W2A_EXPECT(shared[1] == 'A');
+    W2A_EXPECT(UnmapViewOfFile(view));
+    W2A_EXPECT(UnmapViewOfFile(shared));
+    CloseHandle(m);
+    CloseHandle(f);
+    W2A_EXPECT(memcmp(g_ifiles[0].data, "AAAA", 4u) == 0);
+}
+
 int main(void)
 {
+    test_mapping_writes_reach_the_file();
+    test_mapping_grows_the_file();
+    test_writecopy_mapping_leaves_the_file();
+
     test_expand_env_a_over_768_no_oob();
     test_lcmapstring_sortkey_int_max_guard();
     test_createfile_fallback_no_unlink_access_and_drive_d();
