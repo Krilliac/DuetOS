@@ -10919,6 +10919,10 @@ if(NOT MSVC)
         add_test(NAME dp_win32_${_dpw} COMMAND test_dp_win32_${_dpw})
     endforeach()
 
+    add_executable(test_kernel32_32_named_sync test_kernel32_32_named_sync.c)
+    target_compile_options(test_kernel32_32_named_sync PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME kernel32_32_named_sync COMMAND test_kernel32_32_named_sync)
+
     add_executable(
         test_dp_win32_ntdll
         test_dp_win32_ntdll.c

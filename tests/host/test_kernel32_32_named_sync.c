@@ -1,0 +1,171 @@
+/* PE32 named mutexes, events and semaphores (kernel32_32_sync.c).
+ *
+ * The kernel owns the names. When it refuses one, the call must fail: an
+ * unnamed object in its place is a private lock that two programs both
+ * believe they share. Every Open and every Create gets its own handle, so
+ * closing one does not close the other. */
+#include "w2a_c_check.h"
+
+/* The TU's own header brings in i386 trampolines; supply the pieces. */
+#define DUETOS_KERNEL32_32_INTERNAL_H 1
+#define DUETOS_K32_32_HOST_TEST 1
+#define WIN32_NORETURN __attribute__((noreturn))
+
+typedef unsigned int DWORD;
+typedef unsigned int UINT;
+typedef int BOOL;
+typedef void* HANDLE;
+typedef unsigned short wchar_t16;
+
+static int g_deny_named = 0;
+static int g_named_calls = 0;
+static int g_unnamed_calls = 0;
+static unsigned g_next_handle = 0x1201u;
+
+static void SetLastError(DWORD err)
+{
+    g_w2a_last_error = err;
+}
+
+static int fake_syscall(unsigned nr)
+{
+    if (nr == 185u /* SYS_NAMED_KOBJ_OPEN_OR_CREATE */)
+    {
+        ++g_named_calls;
+        return g_deny_named ? -1 : (int)(g_next_handle += 0x1000u);
+    }
+    if (nr == 25u /* SYS_MUTEX_CREATE */ || nr == 30u /* SYS_EVENT_CREATE */ || nr == 51u /* SYS_SEM_CREATE */)
+    {
+        ++g_unnamed_calls;
+        return (int)(g_next_handle += 0x1000u);
+    }
+    return 0;
+}
+
+static int duet_syscall0(unsigned nr)
+{
+    return fake_syscall(nr);
+}
+static int duet_syscall1(unsigned nr, unsigned long long a1)
+{
+    (void)a1;
+    return fake_syscall(nr);
+}
+static int duet_syscall2(unsigned nr, unsigned long long a1, unsigned long long a2)
+{
+    (void)a1;
+    (void)a2;
+    return fake_syscall(nr);
+}
+static __attribute__((unused)) int duet_syscall3(unsigned nr, unsigned long long a1, unsigned long long a2,
+                                                 unsigned long long a3)
+{
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    return fake_syscall(nr);
+}
+static int duet_syscall4(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3,
+                         unsigned long long a4)
+{
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    (void)a4;
+    return fake_syscall(nr);
+}
+static int duet_syscall5(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3,
+                         unsigned long long a4, unsigned long long a5)
+{
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    (void)a4;
+    (void)a5;
+    return fake_syscall(nr);
+}
+static int duet_syscall6(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3,
+                         unsigned long long a4, unsigned long long a5, unsigned long long a6)
+{
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    (void)a4;
+    (void)a5;
+    (void)a6;
+    return fake_syscall(nr);
+}
+
+DWORD GetTickCount(void)
+{
+    return 1u;
+}
+
+#define __declspec(x)
+#define __stdcall
+#include "../../userland/libs/kernel32_32/kernel32_32_sync.c"
+#undef __stdcall
+#undef __declspec
+
+static const wchar_t16 kName[] = {'A', 'p', 'p', 0};
+
+static void test_refused_name_is_no_private_object(void)
+{
+    g_deny_named = 1;
+    g_unnamed_calls = 0;
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(CreateMutexA((void*)0, 1, "App") == (HANDLE)0 && g_w2a_last_error == 5u);
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(CreateEventA((void*)0, 1, 0, "App") == (HANDLE)0 && g_w2a_last_error == 5u);
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(CreateSemaphoreA((void*)0, 1, 2, "App") == (HANDLE)0 && g_w2a_last_error == 5u);
+    W2A_EXPECT(g_unnamed_calls == 0);
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(OpenMutexW(0u, 0, kName) == (HANDLE)0 && g_w2a_last_error == 2u);
+    g_deny_named = 0;
+
+    /* Without a name nothing changes. */
+    W2A_EXPECT(CreateMutexA((void*)0, 0, (const char*)0) != (HANDLE)0);
+    W2A_EXPECT(CreateEventA((void*)0, 0, 0, "") != (HANDLE)0);
+    W2A_EXPECT(g_unnamed_calls == 2);
+}
+
+static void test_every_open_asks_the_kernel(void)
+{
+    g_named_calls = 0;
+    HANDLE created = CreateMutexA((void*)0, 0, "Shared");
+    static const wchar_t16 shared[] = {'S', 'h', 'a', 'r', 'e', 'd', 0};
+    HANDLE opened = OpenMutexW(0u, 0, shared);
+    W2A_EXPECT(created != (HANDLE)0 && opened != (HANDLE)0);
+    W2A_EXPECT(created != opened);
+    W2A_EXPECT(g_named_calls == 2);
+
+    HANDLE sem = CreateSemaphoreA((void*)0, 0, 1, "SharedSem");
+    static const wchar_t16 shared_sem[] = {'S', 'h', 'a', 'r', 'e', 'd', 'S', 'e', 'm', 0};
+    W2A_EXPECT(OpenSemaphoreW(0u, 0, shared_sem) != sem);
+}
+
+/* A name the kernel cannot hold is refused, not cut: two long names with the
+ * same start would otherwise be one object. */
+static void test_wide_names_are_not_cut_or_masked(void)
+{
+    wchar_t16 name[80];
+    for (int i = 0; i < 79; ++i)
+        name[i] = 'n';
+    name[79] = 0;
+    g_named_calls = 0;
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(CreateMutexW((void*)0, 0, name) == (HANDLE)0 && g_w2a_last_error == 206u);
+    name[0] = 0x0141; /* masks to 'A' */
+    name[1] = 0;
+    W2A_EXPECT(CreateEventW((void*)0, 0, 0, name) == (HANDLE)0 && g_w2a_last_error == 123u);
+    W2A_EXPECT(g_named_calls == 0);
+}
+
+int main(void)
+{
+    test_refused_name_is_no_private_object();
+    test_every_open_asks_the_kernel();
+    test_wide_names_are_not_cut_or_masked();
+    return w2a_finish("kernel32_32_named_sync");
+}
