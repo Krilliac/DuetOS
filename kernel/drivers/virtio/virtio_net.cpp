@@ -690,18 +690,21 @@ u32 DrainRx(NetState& state, u32 budget)
         KLOG_WARN("drivers/virtio/net", "device vanished; marked offline");
         return 0;
     }
+    bool broken = false;
     for (u32 checked = 0; checked < budget; ++checked)
     {
         u32 head = 0;
         u32 used_bytes = 0;
         if (!VirtioQueueTryPop(&state.rxq, &head, &used_bytes))
+        {
+            broken = state.rxq.faulted;
             break;
+        }
         ++processed;
         const contract::RxInspection inspection = contract::InspectRxCompletion(state.rxq.queue_size, head, used_bytes);
         if (inspection.close_admission)
         {
-            MarkDeviceFaulted(state);
-            (void)driver_lifetime::DriverOperationGateClose(&state.operations);
+            broken = true;
             break;
         }
         // Reject duplicate or unposted RX completions: a hostile device
@@ -710,8 +713,7 @@ u32 DrainRx(NetState& state, u32 budget)
         const u32 slot_bit = (head < contract::kRxSlots) ? (1u << head) : 0u;
         if (slot_bit == 0u || (state.rx_posted_mask & slot_bit) == 0u)
         {
-            MarkDeviceFaulted(state);
-            (void)driver_lifetime::DriverOperationGateClose(&state.operations);
+            broken = true;
             break;
         }
         state.rx_posted_mask &= ~slot_bit;
@@ -737,7 +739,15 @@ u32 DrainRx(NetState& state, u32 budget)
         }
         PostRxDescriptor(state, static_cast<u16>(head));
     }
+    if (broken)
+    {
+        MarkDeviceFaulted(state);
+        (void)driver_lifetime::DriverOperationGateClose(&state.operations);
+        driver_lifetime::NetRegistryMarkOffline(state.iface_index);
+    }
     ReleaseOperation(state);
+    if (broken)
+        KLOG_WARN("drivers/virtio/net", "forged RX completion; device held for explicit quiesce");
     return processed;
 }
 

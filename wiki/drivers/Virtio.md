@@ -245,6 +245,8 @@ still miss a runtime resize — revisit if a hot-resize workload appears.
     faults the device; a vanished device is marked offline.
   - RX: 1 descriptor per slot, 2 KiB buffer (12-byte virtio-net header +
     up to 2036 bytes of Ethernet frame). 32 slots pre-posted at probe.
+  - After a forged completion on either ring the device is faulted and marked
+    offline: nothing is sent or received until the driver is restarted.
   - The header is 12 bytes because `VIRTIO_F_VERSION_1` is always
     negotiated: `num_buffers` is then present even without `MRG_RXBUF`.
     Sent frames carry 0. Received frames must carry 0 or 1: the

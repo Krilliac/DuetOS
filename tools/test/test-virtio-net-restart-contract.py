@@ -225,7 +225,16 @@ class VirtioNetRestartContract(unittest.TestCase):
         self.assertNotIn("SpinLockAcquire", drain)
         self.assertIn("state.rxq.queue_size", drain)
         self.assertIn("HeaderIsSupported", drain)
-        ordered(drain, "if (inspection.close_admission)", "DriverOperationGateClose", "break")
+        ordered(
+            drain,
+            "if (inspection.close_admission)",
+            "broken = true",
+            "break",
+            "PostRxDescriptor",
+            "if (broken)",
+            "DriverOperationGateClose",
+            "NetRegistryMarkOffline",
+        )
         self.assertNotIn("NetStackInjectRx(kVirtioNetIfaceIndex", SOURCE)
 
     def test_worker_has_exact_retire_and_ack_generation(self) -> None:
