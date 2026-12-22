@@ -115,8 +115,14 @@ class SocketOwnershipDnsReceiptContract(unittest.TestCase):
             "net/net_smoke.cpp",
             "net/tls_revocation_net.cpp",
             "apps/browser.cpp",
+            "shell/shell_resolver.cpp",
         ):
             src = read(rel)
+            # Whoever takes a receipt gives its place in the shared table back, on every way out.
+            receipts = re.findall(r"DnsQueryReceipt (\w+) = [\w:]*kInvalidDnsQueryReceipt;", src)
+            self.assertTrue(receipts, rel)
+            for name in receipts:
+                self.assertRegex(src, rf"DnsQueryHold \w+\({name}\);", rel)
             self.assertIsNone(receiptless_read.search(src), rel)
             for call in receiptless_query.finditer(src):
                 self.assertIn("&", call.group(0), f"{rel}: receipt-less {call.group(0)}")

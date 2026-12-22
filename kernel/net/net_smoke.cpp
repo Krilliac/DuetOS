@@ -93,6 +93,7 @@ DnsLookupResult DoDnsLookup(u32 iface_index, Ipv4Address resolver, const char* n
                             u32 timeout_ticks)
 {
     DnsQueryReceipt receipt = kInvalidDnsQueryReceipt;
+    const DnsQueryHold hold(receipt); // given back on every way out
     if (!NetDnsQueryA(iface_index, resolver, name, &receipt))
     {
         // Distinguishes "query never made it onto the wire" (ARP fail

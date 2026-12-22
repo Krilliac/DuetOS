@@ -3557,15 +3557,21 @@ void SyscallDispatch(arch::TrapFrame* frame)
             }
             constexpr u64 kResolveTickBudget = 300;
             ::duetos::net::Ipv4Address ip{};
-            const auto resolved =
+            using ::duetos::net::DnsResolveStatus;
+            const DnsResolveStatus resolved =
                 ::duetos::net::NetDnsResolveA(iface_index, config.dns, host, caller_pid, kResolveTickBudget, &ip);
-            if (resolved != ::duetos::net::DnsResolveStatus::Ok)
-            {
-                rv = (resolved == ::duetos::net::DnsResolveStatus::NotSent) ? -22 : -110;
+            if (resolved == DnsResolveStatus::NoSuchName)
+                rv = -2; // -ENOENT
+            else if (resolved == DnsResolveStatus::TryAgain)
+                rv = -11; // -EAGAIN
+            else if (resolved == DnsResolveStatus::TimedOut)
+                rv = -110; // -ETIMEDOUT
+            else
+                rv = -22; // -EINVAL: not sent
+            if (resolved != DnsResolveStatus::Ok)
                 break;
-            }
-            const u32 be = (u32(ip.octets[0])) | (u32(ip.octets[1]) << 8) | (u32(ip.octets[2]) << 16) |
-                           (u32(ip.octets[3]) << 24);
+            const u32 be =
+                (u32(ip.octets[0])) | (u32(ip.octets[1]) << 8) | (u32(ip.octets[2]) << 16) | (u32(ip.octets[3]) << 24);
             if (!mm::CopyToUser(reinterpret_cast<void*>(frame->rdx), &be, sizeof(be)))
             {
                 rv = -14;

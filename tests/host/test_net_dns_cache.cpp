@@ -640,13 +640,55 @@ void TestKilledCallersHoldNoPlace()
 void TestOneThreadGivesUp()
 {
     Prepare();
-    const DnsQueryReceipt other = Ask("both.example", kPidA);
-    const std::vector<Query> q = TakeQueries();
+    DnsQueryReceipt other = Ask("both.example", kPidA);
+    std::vector<Query> q = TakeQueries();
     REQUIRE(q.size() == 1u);
     EXPECT_TRUE(Resolved("both.example", kPidA, kSecond / 2).status == DnsResolveStatus::TimedOut);
     EXPECT_TRUE(Waiting(other));
     Deliver(q[0], Reply(q[0], {{{}, 60, {198, 51, 100, 9}}}));
     EXPECT_EQ(Last(other), 9u);
+    DnsQueryReceipt copy = other; // giving up after the answer takes it from nobody
+    NetDnsQueryCancel(&copy);
+    EXPECT_FALSE(DnsQueryReceiptIsValid(copy));
+    EXPECT_EQ(Last(other), 9u);
+}
+
+// The query ends with the last of all who wait for it, whoever that is, and not before.
+void TestLastOneOutEndsTheQuery()
+{
+    Prepare();
+    DnsQueryReceipt a1 = Ask("shared.example", kPidA);
+    DnsQueryReceipt a2 = Ask("shared.example", kPidA);
+    DnsQueryReceipt b = Ask("shared.example", kPidB);
+    DnsQueryReceipt k = Ask("shared.example");
+    const std::vector<Query> q = TakeQueries();
+    REQUIRE(q.size() == 1u);
+    DnsQueryReceipt forged = b; // not the owner of that place
+    forged.owner = kPidC;
+    NetDnsQueryCancel(&forged);
+    const DnsQueryReceipt b_copy = b;
+    NetDnsQueryCancel(&a1);
+    NetDnsQueryCancel(&a1); // twice is once
+    EXPECT_TRUE(Waiting(a2));
+    NetDnsQueryCancel(&b);
+    EXPECT_TRUE(NetDnsResultRead(b_copy).superseded);
+    EXPECT_TRUE(Waiting(a2));
+    EXPECT_TRUE(Waiting(k));
+    NetDnsQueryCancel(&k);
+    // Asking again with the receipt in hand keeps the query, its id and its port.
+    Advance(kSecond + 1);
+    EXPECT_TRUE(NetDnsQueryA(0, kResolver, "shared.example", kPidA, &a2));
+    const std::vector<Query> again = TakeQueries();
+    REQUIRE(again.size() == 1u);
+    EXPECT_EQ(again[0].id, q[0].id);
+    EXPECT_EQ(again[0].port, q[0].port);
+    const DnsQueryReceipt last = a2;
+    NetDnsQueryCancel(&a2);
+    EXPECT_TRUE(NetDnsResultRead(last).superseded);
+    // Off the wire: a late answer is not believed.
+    Deliver(q[0], Reply(q[0], {{{}, 60, {198, 51, 100, 66}}}));
+    (void)Ask("shared.example");
+    EXPECT_EQ(TakeQueries().size(), 1u);
 }
 
 // "I cannot answer" from the resolver we asked ends the wait. It passes the same checks as an answer, says nothing
@@ -820,6 +862,7 @@ int main()
     TestDeadNamesHoldNoPlace();
     TestKilledCallersHoldNoPlace();
     TestOneThreadGivesUp();
+    TestLastOneOutEndsTheQuery();
     TestServerFailureEndsTheWait();
     TestNoSuchNameIsNotATimeout();
     TestFullTableMeansTryAgain();

@@ -258,6 +258,7 @@ void CmdLookup(const char* name)
         return;
     }
     net::DnsQueryReceipt receipt = net::kInvalidDnsQueryReceipt;
+    const net::DnsQueryHold hold(receipt); // given back on every way out
     if (!net::NetDnsQueryA(iface, cfg.dns, name, &receipt))
     {
         Out("RESOLVER LOOKUP FAIL ");

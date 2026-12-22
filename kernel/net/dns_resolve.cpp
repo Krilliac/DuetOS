@@ -5,6 +5,7 @@
 #include "net/dns_resolve.h"
 
 #include "sched/sched.h"
+#include "time/tick.h"
 
 namespace duetos::net
 {
@@ -12,40 +13,46 @@ namespace duetos::net
 DnsResolveStatus NetDnsResolveA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, u64 max_ticks,
                                 Ipv4Address* out_ip)
 {
-    // Each query carries a receipt (transaction id + this caller's
-    // PID) and only that receipt's answer is accepted, so a resolver
-    // racing in another process can never hand us its IP. When a
-    // later query supersedes ours, re-query (bounded) instead of
-    // waiting out the timeout for an answer that will never land.
-    constexpr u32 kResolveMaxAttempts = 4;
-    DnsResult dns{};
-    bool started = false;
-    u64 ticks = 0;
-    for (u32 attempt = 0; attempt < kResolveMaxAttempts && !dns.resolved && ticks < max_ticks; ++attempt)
+    // Asked again when its own process pushed the lookup out, its interface was bound anew, or it could not be sent.
+    // Waiting for a free place is not an attempt: that may take the whole budget.
+    constexpr u32 kMaxAttempts = 4;
+    const u64 start = time::TickCount();
+    const auto left = [&]
     {
-        DnsQueryReceipt receipt = kInvalidDnsQueryReceipt;
+        const u64 used = time::TickCount() - start;
+        return used < max_ticks ? max_ticks - used : 0;
+    };
+    // Every way out, a kill included, gives the place back.
+    DnsQueryReceipt receipt = kInvalidDnsQueryReceipt;
+    const DnsQueryHold hold(receipt);
+    DnsResolveStatus status = DnsResolveStatus::TryAgain;
+    for (u32 attempt = 0; attempt < kMaxAttempts && left() != 0 && !sched::SchedCurrentTaskKillPending();)
+    {
         if (!NetDnsQueryA(iface_index, resolver_ip, name, owner, &receipt))
         {
-            // Another query is mid-publication; give it a tick.
+            const bool busy = receipt.kind == DnsReceiptKind::Busy;
+            status = busy ? DnsResolveStatus::TryAgain : DnsResolveStatus::NotSent;
+            attempt += busy ? 0 : 1;
             sched::SchedSleepTicks(1);
-            ++ticks;
             continue;
         }
-        started = true;
-        while (ticks < max_ticks)
+        ++attempt;
+        // Only this receipt's answer is read, so a lookup of another process can never hand us its address.
+        const DnsResult dns = NetDnsResultWait(receipt, left());
+        if (dns.resolved)
         {
-            dns = NetDnsResultWait(receipt, 1);
-            ++ticks;
-            if (dns.resolved || dns.superseded)
-                break;
+            *out_ip = dns.ip;
+            return DnsResolveStatus::Ok;
         }
+        if (dns.no_such_name)
+            return DnsResolveStatus::NoSuchName;
+        if (dns.server_failed)
+            return DnsResolveStatus::TryAgain;
+        if (!dns.superseded)
+            return DnsResolveStatus::TimedOut; // or killed
+        status = DnsResolveStatus::TryAgain;
     }
-    if (!started)
-        return DnsResolveStatus::NotSent;
-    if (!dns.resolved)
-        return DnsResolveStatus::TimedOut;
-    *out_ip = dns.ip;
-    return DnsResolveStatus::Ok;
+    return status;
 }
 
 } // namespace duetos::net

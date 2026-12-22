@@ -80,6 +80,7 @@ bool ResolveIpv4(const char* host, Ipv4Address* out)
     if (ParseDottedQuad(host, out))
         return true;
     DnsQueryReceipt receipt = kInvalidDnsQueryReceipt;
+    const DnsQueryHold hold(receipt); // given back on every way out
     // Every attempt asks the resolver of that moment: the interface may have
     // come back on another network since the last one.
     const auto ask = [&]

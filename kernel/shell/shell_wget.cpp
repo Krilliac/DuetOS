@@ -185,6 +185,7 @@ bool ResolveHost(const char* host, duetos::net::Ipv4Address* out_ip)
     if (!duetos::net::ActiveIpv4ConfigRead(&iface_index, &config, duetos::net::Ipv4ConfigRequirement::Dns))
         return false;
     duetos::net::DnsQueryReceipt receipt = duetos::net::kInvalidDnsQueryReceipt;
+    const duetos::net::DnsQueryHold hold(receipt); // given back on every way out
     if (!duetos::net::NetDnsQueryA(iface_index, config.dns, host, &receipt))
         return false;
     for (u32 i = 0; i < 200; ++i)

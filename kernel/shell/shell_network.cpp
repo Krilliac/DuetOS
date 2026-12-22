@@ -495,6 +495,7 @@ void CmdNslookup(u32 argc, char** argv)
     if (argc < 3)
         resolver = config.dns;
     duetos::net::DnsQueryReceipt receipt = duetos::net::kInvalidDnsQueryReceipt;
+    const duetos::net::DnsQueryHold hold(receipt); // given back on every way out
     if (!duetos::net::NetDnsQueryA(iface_index, resolver, argv[1], &receipt))
     {
         ConsoleWriteln("NSLOOKUP: send failed (ARP miss, name too long, or no iface)");
@@ -505,7 +506,9 @@ void CmdNslookup(u32 argc, char** argv)
         const auto r = duetos::net::NetDnsResultWait(receipt, 1);
         if (r.superseded)
         {
-            ConsoleWriteln(r.no_such_name ? "NSLOOKUP: no such name" : "NSLOOKUP: query dropped; retry");
+            ConsoleWriteln(r.no_such_name    ? "NSLOOKUP: no such name"
+                           : r.server_failed ? "NSLOOKUP: the server could not answer"
+                                             : "NSLOOKUP: query dropped; retry");
             return;
         }
         if (r.resolved)
@@ -1565,6 +1568,7 @@ void CmdNet(u32 argc, char** argv)
 
         ConsoleWrite("NET TEST: dns ... ");
         duetos::net::DnsQueryReceipt dns_receipt = duetos::net::kInvalidDnsQueryReceipt;
+        const duetos::net::DnsQueryHold hold(dns_receipt); // given back on every way out
         if (Ipv4IsZero(config.dns) || !duetos::net::NetDnsQueryA(iface_index, config.dns, "example.com", &dns_receipt))
         {
             ConsoleWriteln("FAIL (send rejected)");
