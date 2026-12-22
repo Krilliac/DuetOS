@@ -144,9 +144,15 @@ A v1 ransomware defence layered above `SYS_FILE_*`:
 
 - **Multi-window byte caps**: 1 s / 5 min / 1 h tiers; a process
   exceeding any tier is killed with `KillReason::FsWriteRate*`.
-- **Canary path / suspicious-extension wall**: per-boot dynamic
-  canary salt; touching a canary-path file or writing a known-bad
-  extension (`.locked`, `.encrypted`, `.crypt`) trips the wall.
+- **Canary path / suspicious-extension wall**: creating, writing, renaming
+  or deleting a sentinel name (`/canary/...`, `DUETOS_CANARY.DAT`,
+  `DUETOS_HONEY`, `DO_NOT_DELETE.TXT`, the per-boot random names) or a file
+  with a ransomware-only extension (`.locked`, `.encrypted`, `.encrypt`,
+  `.crypt`, `.crypted`, `.ransom`, `.wcry`, `.wncry`, `.cerber`, `.thor`,
+  `.paymrts`, `.doxxed`) fails the call and ends the program. Names and
+  extensions ordinary programs use (`Cargo.lock`, `index.lock`, `id_rsa`,
+  `out.enc`, `important.docx`) are not on the list. Ransomware that keeps
+  the file names or uses an unlisted extension is left to the rate tiers.
 - **Persistence-drop detector**: writes to autostart-path registry
   fire `EventKind::PersistenceDrop`.
 - **Handle-stamped `is_canary`**: Win32 + Linux fd handles carry the

@@ -1036,7 +1036,7 @@ void TestRestoreScreenRefusesAnchoredProtectedPaths()
         ".duetos/services/S.CFG", "init.cfg",       "INIT.CFG",          "duetos/run/A.TXT",
         "ETC/INIT.D/X.TXT",
     };
-    static const char* const kCanary[] = {"canary/A.TXT", "CANARY/A.TXT", "canary/SUB/B.TXT", "SUB/WALLET.DAT"};
+    static const char* const kCanary[] = {"canary/A.TXT", "CANARY/A.TXT", "canary/SUB/B.TXT", "SUB/DUETOS_CANARY.DAT"};
     static const char* const kPlain[] = {"A.TXT", "SUB/A.TXT", "ETC/A.TXT", "CANARYX/A.TXT", "INITX.CFG"};
     for (int deny = 0; deny < 2; ++deny)
     {

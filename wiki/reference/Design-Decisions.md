@@ -19128,3 +19128,18 @@ Rejected:
   the scan would refuse them again for being large.
 - Allowing a streamed image whose tables cannot be read: a damaged table would
   be the way past the check.
+
+## 2026-12-21 - The canary wall lists only names no ordinary program writes
+
+A match fails the call and ends the program in every mode, so the list holds
+DuetOS's own sentinels, the per-boot random names and ransomware-only
+extensions. `wallet.dat`, `id_rsa`, `important.docx` and the like, and `.lock`,
+`.enc`, `.aes`, `.rsa`, `.pay` and `.crypto`, are gone.
+
+Rejected:
+- Keeping the bait names and exempting trusted programs: the wall cannot tell a
+  trusted program saving a file from one that was taken over.
+- Logging instead of ending the program for ordinary names: git and Cargo would
+  fill the event list with every commit and build.
+- Bait files placed by the kernel under such names, matched by file identity:
+  sound, but nothing creates bait files today; the sentinels stay until then.

@@ -388,8 +388,8 @@ void TestCanaryAndPersistenceNormalization()
     EXPECT_TRUE(sec::CanaryMatchesPath("//canary/secret.txt"));
     EXPECT_TRUE(sec::CanaryMatchesPath("/./canary/secret.txt"));
     EXPECT_TRUE(sec::CanaryMatchesPath("\\canary\\secret.txt"));
-    EXPECT_TRUE(sec::CanaryMatchesPath("/disk/0/wallet.dat/"));
-    EXPECT_TRUE(sec::CanaryMatchesPath("/disk/0/WALLET.DAT///"));
+    EXPECT_TRUE(sec::CanaryMatchesPath("/disk/0/duetos_canary.dat/"));
+    EXPECT_TRUE(sec::CanaryMatchesPath("/disk/0/DUETOS_CANARY.DAT///"));
     EXPECT_TRUE(sec::CanaryMatchesSuspiciousExtension("/disk/0/payload.locked/"));
     EXPECT_TRUE(sec::CanaryMatchesSuspiciousExtension("/disk/0/payload.locked"));
 
