@@ -209,6 +209,10 @@ struct NfsSocketSession
     bool reconnect_failed = false; // no new attempt for the ticks after the tick below
     u64 reconnect_failed_tick = 0u;
     u64 reconnect_holdoff_ticks = 0u;
+    /// All connects of one call, and the waits between them, happen within one
+    /// timeout window. It opens at `outage_tick`, with the call's first connect.
+    bool outage = false;
+    u64 outage_tick = 0u;
     bool client_rm_mode = false;
     bool tx_pending = false;
     bool has_buffered_rx = false;

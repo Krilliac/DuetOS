@@ -278,15 +278,30 @@ bool RetriesStopped(const NfsSocketSession* s)
     return NetfsFlagGet(s->retries_stopped) || (s->ops.kill_pending != nullptr && s->ops.kill_pending(s->ops.ctx));
 }
 
-// Waits at most `connect_ticks` for the server.
-bool ReconnectTcpSession(NfsSocketSession* s, u64 connect_ticks)
+// Ticks the current call may still spend on connects. The first question opens
+// the call's window.
+u64 OutageTicksLeft(NfsSocketSession* s)
+{
+    const u64 now = s->ops.monotonic_ticks(s->ops.ctx);
+    if (!s->outage)
+    {
+        s->outage = true;
+        s->outage_tick = now;
+    }
+    const u64 used = ElapsedTicks(s->outage_tick, now);
+    return (used < s->config.timeout_ticks) ? (s->config.timeout_ticks - used) : 0u;
+}
+
+// Waits for the server at most until the call's window ends.
+bool ReconnectTcpSession(NfsSocketSession* s)
 {
     if (s == nullptr || !s->owner_open || !s->config.use_tcp || s->scratch == nullptr || !ValidateNetOps(s->ops))
     {
         return false;
     }
     DropTcpSocket(s);
-    if (RetriesStopped(s))
+    const u64 connect_ticks = OutageTicksLeft(s);
+    if (connect_ticks == 0u || RetriesStopped(s))
     {
         return false;
     }
@@ -323,7 +338,7 @@ bool RestoreLostTcpSession(NfsSocketSession* s)
     {
         return false;
     }
-    return ReconnectTcpSession(s, s->config.timeout_ticks);
+    return ReconnectTcpSession(s);
 }
 
 // Wait until `wait_ticks` after `start_tick`, when the failed connect began: a
@@ -357,10 +372,6 @@ bool ReceiveMatchedReply(NfsSocketSession* s, bool initial_already_sent, usize* 
     const u32 max_retries = ClampRetransmits(s->config.max_retransmits);
     const u32 max_attempts = 1u + max_retries;
     bool need_tcp_reconnect = false;
-    // Every reconnect of this call, waits included, happens within one timeout
-    // window that starts with the first.
-    bool outage = false;
-    u64 outage_tick = 0u;
 
     for (u32 attempt = 0u; attempt < max_attempts; ++attempt)
     {
@@ -379,23 +390,19 @@ bool ReceiveMatchedReply(NfsSocketSession* s, bool initial_already_sent, usize* 
                 (need_tcp_reconnect || s->framer.failed || s->framer.in_fragment || s->framer.hdr_have != 0u))
             {
                 const u64 connect_tick = s->ops.monotonic_ticks(s->ops.ctx);
-                if (!outage)
-                {
-                    outage = true;
-                    outage_tick = connect_tick;
-                }
-                const u64 used = ElapsedTicks(outage_tick, connect_tick);
-                if (used >= s->config.timeout_ticks)
+                const u64 left = OutageTicksLeft(s);
+                if (left == 0u)
                 {
                     need_tcp_reconnect = true;
                     break;
                 }
-                if (!ReconnectTcpSession(s, s->config.timeout_ticks - used))
+                if (!ReconnectTcpSession(s))
                 {
                     need_tcp_reconnect = true;
                     if (attempt + 1u < max_attempts)
                     {
-                        WaitBeforeReconnect(s, connect_tick, s->config.timeout_ticks / max_retries);
+                        const u64 share = s->config.timeout_ticks / max_retries;
+                        WaitBeforeReconnect(s, connect_tick, (share < left) ? share : left);
                     }
                     continue;
                 }
@@ -605,6 +612,7 @@ i64 SessionTransportWrite(void* ctx, const u8* buf, u32 len)
     {
         return -1;
     }
+    s->outage = false;
     if (!s->connected && !RestoreLostTcpSession(s))
     {
         return -1;
@@ -653,7 +661,7 @@ i64 SessionTransportWrite(void* ctx, const u8* buf, u32 len)
             return -1;
         }
         ++s->retransmit_count;
-        if (!ReconnectTcpSession(s, s->config.timeout_ticks) || !SendPendingCall(s))
+        if (!ReconnectTcpSession(s) || !SendPendingCall(s))
         {
             s->tx_pending = false;
             return -1;
@@ -1794,6 +1802,7 @@ bool NfsSocketSessionTransact(NfsSocketSession* session, const u8* req, usize re
     session->expected_xid = LoadBe32(req);
     session->has_buffered_rx = false;
     session->tx_pending = false;
+    session->outage = false;
 
     usize reply_len = 0u;
     if (!ReceiveMatchedReply(session, /*initial_already_sent=*/false, &reply_len))
