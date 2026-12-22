@@ -121,6 +121,17 @@ void __cdecl mainCRTStartup(void)
             LocalFree(argv);
     }
 
+    /* A quoted argument stays one argument, quotes removed. */
+    {
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(L"prog \"C:\\My Files\\a --delete b.txt\"", &argc);
+        SmokeOut("[shell_smoke] CommandLineToArgvW(q) = ");
+        SmokeExpect(argv != NULL && argc == 2 && wstreq_a(argv[1], "C:\\My Files\\a --delete b.txt"),
+                    "PASS\r\n", "FAIL\r\n");
+        if (argv != NULL)
+            LocalFree(argv);
+    }
+
     SmokeOut("[shell_smoke] done\r\n");
     SmokeFinish("ring3-shell-smoke");
 }

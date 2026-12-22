@@ -12,14 +12,35 @@ typedef unsigned short wchar_t16;
 typedef unsigned long long SIZE_T;
 typedef unsigned long long UINT_PTR;
 
+#include "../common/duet_cmdline.h"
+
 #define S_OK 0UL
 #define E_FAIL 0x80004005UL
 
 static void* shell32_heap_alloc(SIZE_T cb);
 
-/* CommandLineToArgvW — minimal whitespace-split parser.
- * Allocates a single LocalAlloc block holding the argv pointer
- * array followed by a parallel buffer of the parsed tokens. */
+#ifndef DUETOS_SHELL32_HOST_TEST
+/* The running EXE's path, as kernel32!GetModuleFileNameW builds it from the
+ * proc-env page's argv[0]. */
+static unsigned shell32_exe_path(unsigned short* out, unsigned cap)
+{
+    const char* argv0 = (const char*)(UINT_PTR)0x0000000065000040ULL;
+    unsigned n = 0;
+    if (!(argv0[0] != 0 && argv0[1] == ':'))
+    {
+        const char* drive = "X:\\";
+        for (; drive[n] && n + 1u < cap; ++n)
+            out[n] = (unsigned short)drive[n];
+    }
+    for (unsigned i = 0; argv0[i] && n + 1u < cap; ++i)
+        out[n++] = (unsigned char)argv0[i];
+    out[n] = 0;
+    return n;
+}
+#endif /* !DUETOS_SHELL32_HOST_TEST */
+
+/* CommandLineToArgvW. One SYS_HEAP_ALLOC block (argv, its NULL slot, then the
+ * characters) that the caller releases with LocalFree. */
 __declspec(dllexport) wchar_t16** CommandLineToArgvW(const wchar_t16* cmd, int* argc)
 {
     if (argc == (int*)0)
@@ -27,54 +48,18 @@ __declspec(dllexport) wchar_t16** CommandLineToArgvW(const wchar_t16* cmd, int* 
     *argc = 0;
     if (cmd == (const wchar_t16*)0)
         return (wchar_t16**)0;
-    /* First pass: count tokens, total chars. */
-    int n = 0, total = 0;
-    int i = 0;
-    while (cmd[i] != 0)
-    {
-        while (cmd[i] == ' ' || cmd[i] == '\t')
-            ++i;
-        if (cmd[i] == 0)
-            break;
-        ++n;
-        while (cmd[i] != 0 && cmd[i] != ' ' && cmd[i] != '\t')
-        {
-            ++i;
-            ++total;
-        }
-        ++total; /* NUL */
-    }
-    /* Empty / whitespace-only commands count zero tokens. The syscall
-     * gladly returns success on a zero-byte allocation (some allocators
-     * hand out a non-null pointer to an empty block), at which point
-     * the second pass's `argv[k++] = ...` writes one wchar_t16* past
-     * the allocation. Short-circuit before we ask for nothing. */
-    if (n == 0)
+    wchar_t16 module[260] = {0};
+    if (cmd[0] == 0)
+        (void)shell32_exe_path(module, 260u);
+    const duet_cmd_size need = duet_cmdline_split(cmd, module, (duet_cmd_wc**)0, (duet_cmd_wc*)0);
+    if (need.argc > 0x7FFFFFFFull || need.units > 0x7FFFFFFFull)
         return (wchar_t16**)0;
-    /* Allocate via SYS_HEAP_ALLOC — argv pointers + parallel chars. */
-    unsigned long bytes = (unsigned long)n * sizeof(wchar_t16*) + (unsigned long)total * sizeof(wchar_t16);
-    const long long rv = (long long)shell32_heap_alloc(bytes);
-    if (rv == 0)
+    const unsigned long long slots = (need.argc + 1u) * sizeof(wchar_t16*);
+    wchar_t16** argv = (wchar_t16**)shell32_heap_alloc(slots + need.units * sizeof(wchar_t16));
+    if (!argv)
         return (wchar_t16**)0;
-    wchar_t16** argv = (wchar_t16**)rv;
-    wchar_t16* str_buf = (wchar_t16*)((unsigned char*)rv + n * sizeof(wchar_t16*));
-    /* Second pass: copy. */
-    int k = 0, w = 0;
-    i = 0;
-    while (cmd[i] != 0)
-    {
-        while (cmd[i] == ' ' || cmd[i] == '\t')
-            ++i;
-        if (cmd[i] == 0)
-            break;
-        argv[k++] = &str_buf[w];
-        while (cmd[i] != 0 && cmd[i] != ' ' && cmd[i] != '\t')
-        {
-            str_buf[w++] = cmd[i++];
-        }
-        str_buf[w++] = 0;
-    }
-    *argc = n;
+    (void)duet_cmdline_split(cmd, module, argv, (wchar_t16*)((unsigned char*)argv + slots));
+    *argc = (int)need.argc;
     return argv;
 }
 

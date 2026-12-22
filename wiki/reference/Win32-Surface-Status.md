@@ -2635,7 +2635,9 @@ hosted test `tests/host/test_kernel32_nls.cpp`.
 `SHBrowseForFolderW` is a compatibility stub. It ignores the browse information
 and returns NULL without displaying a folder picker.
 
-`CommandLineToArgvW` — REAL. `SHGetFolderPathW` /
+`CommandLineToArgvW` — REAL (both DLLs share `common/duet_cmdline.h`:
+Windows' quote and backslash rules, one `LocalFree`-able block, the module
+path for an empty line). `SHGetFolderPathW` /
 `SHGetFolderPathA` / `SHGetSpecialFolderPathW` /
 `SHGetSpecialFolderPathA` — REAL: dispatch the masked
 CSIDL value (`CSIDL_FLAG_MASK = 0xFF00`) against a per-CSIDL

@@ -1,5 +1,6 @@
 /* shell32_32.c — i386 shell32.dll (CommandLineToArgvW, SHGetFolderPathA, ShellAboutW/A). */
 #include "../common/duet32_syscall.h"
+#include "../common/duet_cmdline.h"
 
 typedef unsigned int DWORD;
 typedef int INT;
@@ -136,15 +137,53 @@ __declspec(dllexport) INT __stdcall ShellAboutA(HANDLE hWnd, const char* szApp, 
     return 1;
 }
 
+#ifndef DUETOS_SHELL32_HOST_TEST
+static void* shell32_heap_alloc(unsigned long long bytes)
+{
+    return (void*)(unsigned long)(unsigned)duet_syscall1(11 /* SYS_HEAP_ALLOC */, (unsigned)bytes);
+}
+
+/* The running EXE's path, as kernel32!GetModuleFileNameW builds it from the
+ * proc-env page's argv[0]. */
+static unsigned shell32_exe_path(unsigned short* out, unsigned cap)
+{
+    const char* argv0 = (const char*)(unsigned long)0x65000040u;
+    unsigned n = 0;
+    if (!(argv0[0] != 0 && argv0[1] == ':'))
+    {
+        const char* drive = "X:\\";
+        for (; drive[n] && n + 1u < cap; ++n)
+            out[n] = (unsigned short)drive[n];
+    }
+    for (unsigned i = 0; argv0[i] && n + 1u < cap; ++i)
+        out[n++] = (unsigned char)argv0[i];
+    out[n] = 0;
+    return n;
+}
+#endif /* !DUETOS_SHELL32_HOST_TEST */
+
+/* CommandLineToArgvW. One SYS_HEAP_ALLOC block (argv, its NULL slot, then the
+ * characters) that the caller releases with LocalFree. */
 __declspec(dllexport) wchar_t16** __stdcall CommandLineToArgvW(const wchar_t16* cmdline, INT* argc)
 {
-    /* v0: hand back a single-element argv with the program name.
-     * Static so the pointer remains live across the caller's use. */
-    static wchar_t16 prog[] = {'a', '.', 'e', 'x', 'e', 0};
-    static wchar_t16* argv[2] = {prog, 0};
-    (void)cmdline;
-    if (argc)
-        *argc = 1;
+    if (!argc)
+        return (wchar_t16**)0;
+    *argc = 0;
+    if (!cmdline)
+        return (wchar_t16**)0;
+    wchar_t16 module[260] = {0};
+    if (cmdline[0] == 0)
+        (void)shell32_exe_path(module, 260u);
+    const duet_cmd_size need = duet_cmdline_split(cmdline, module, (duet_cmd_wc**)0, (duet_cmd_wc*)0);
+    /* Bounded so the i386 byte count cannot wrap. */
+    if (need.argc > 0x0FFFFFFFull || need.units > 0x0FFFFFFFull)
+        return (wchar_t16**)0;
+    const unsigned long long slots = (need.argc + 1u) * sizeof(wchar_t16*);
+    wchar_t16** argv = (wchar_t16**)shell32_heap_alloc(slots + need.units * sizeof(wchar_t16));
+    if (!argv)
+        return (wchar_t16**)0;
+    (void)duet_cmdline_split(cmdline, module, argv, (wchar_t16*)((unsigned char*)argv + (unsigned long)slots));
+    *argc = (INT)need.argc;
     return argv;
 }
 
