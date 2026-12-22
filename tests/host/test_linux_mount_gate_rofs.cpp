@@ -73,6 +73,7 @@ FakeMount g_mounts_fake[] = {
     {"/duetro", fs::FsType::DuetFs, fs::VfsBackend::DuetFs, true, Covered::Mapped, 3},
     {"/duet", fs::FsType::DuetFs, fs::VfsBackend::DuetFs, false, Covered::Mapped, 4},
     {"/tmp", fs::FsType::RamVol, fs::VfsBackend::RamVol, false, Covered::Mapped},
+    {"/run", fs::FsType::RamVol, fs::VfsBackend::RamVol, false, Covered::Mapped},
 };
 
 const FakeMount* FindMount(const char* path, const char** sub)
@@ -96,6 +97,7 @@ int g_ram_mutations = 0;
 fs::fat32::Volume g_volumes[2]{};
 core::Process g_proc{};
 bool g_remote_exists = false; // what stat says about a path on a mount
+std::string g_cwd = "/";
 } // namespace
 
 namespace duetos::sync
@@ -184,7 +186,7 @@ u32 FsWatchNewCookie()
 {
     return 1;
 }
-// RamVol (/tmp) is only an endpoint of a rename to another mount.
+// RamVol (/tmp, /run) is only an endpoint of a rename.
 bool RamVolStat(const char*, u64*, bool*, bool*)
 {
     return false;
@@ -217,7 +219,7 @@ bool RamVolTruncateNode(u64, u64, i64*, u64*)
 RamVolRenameStatus RamVolRenameEx(const char*, const char*, RamVolRenameMode)
 {
     ++g_ram_mutations;
-    return RamVolRenameStatus::NotFound;
+    return RamVolRenameStatus::Ok;
 }
 
 bool VfsQuotaLockForWrite(VfsBackend, u32, VfsQuotaWriteState* out_state)
@@ -262,6 +264,16 @@ UserStringCopyResult CopyUserCString(char* dst, u64 cap, const void* src)
     return UserStringCopyResult{UserStringCopyStatus::Ok, std::strlen(dst)};
 }
 void PageCacheNoteFileTruncate(const PageCacheFileIdentity&, u64) {}
+bool CopyFromUser(void* dst, const void* src, u64 len)
+{
+    std::memcpy(dst, src, len);
+    return true;
+}
+bool CopyToUser(void* dst, const void* src, u64 len)
+{
+    std::memcpy(dst, src, len);
+    return true;
+}
 } // namespace duetos::mm
 
 namespace duetos::fs::duetfs
@@ -430,9 +442,15 @@ i64 LinuxStatCanonicalPath(core::Process*, const char* canon, bool, u8* out)
     std::memset(out, 0, 144);
     return (FindMount(canon, &sub) != nullptr && g_remote_exists) ? 0 : kENOENT;
 }
+// Joined to the cwd and with single slashes, as the real one does.
 i64 CopyAndCanonicalizeLinuxPath(core::Process*, u64 user_path, char (&out)[256], bool)
 {
-    std::strncpy(out, reinterpret_cast<const char*>(user_path), sizeof(out) - 1);
+    std::string path = reinterpret_cast<const char*>(user_path);
+    if (path.empty() || path[0] != '/')
+        path = g_cwd + "/" + path;
+    for (std::size_t at = path.find("//"); at != std::string::npos; at = path.find("//"))
+        path.erase(at, 1);
+    std::strncpy(out, path.c_str(), sizeof(out) - 1);
     out[sizeof(out) - 1] = '\0';
     return 0;
 }
@@ -474,6 +492,7 @@ constexpr i64 kRenameEBUSY = -16;
 #include "lmg_ro_create_error.inc"
 #include "lmg_do_truncate.inc"
 #include "lmg_do_symlinkat.inc"
+#include "lmg_do_name_to_handle_at.inc"
 } // namespace duetos::subsystems::linux::internal
 
 namespace duetos::core
@@ -580,11 +599,12 @@ void TestRenameAcrossMounts()
 }
 
 // `mv` copies and deletes only on EXDEV, so every pair of different mounts
-// answers that, RamVol (/tmp) and DuetFS included; "" is the system disk.
+// answers that, also /tmp and /run, two mounts on RamVol; "" is the system disk.
 void TestRenameBetweenEveryPairOfMounts()
 {
     Reset();
-    const char* const roots[] = {"", "/tmp", "/duet", "/duetro", "/usb", "/fatro", "/smb", "/nfs", "/exfat", "/gone"};
+    const char* const roots[] = {"",       "/tmp", "/run", "/duet",  "/duetro", "/usb",
+                                 "/fatro", "/smb", "/nfs", "/exfat", "/gone"};
     for (const char* from : roots)
     {
         for (const char* to : roots)
@@ -599,6 +619,35 @@ void TestRenameBetweenEveryPairOfMounts()
         }
     }
     EXPECT_EQ(g_fat_mutations + g_duet_mutations + g_ram_mutations, 0);
+    EXPECT_EQ(RenameCanonical(&g_proc, "/run/a.txt", "/run/b.txt", 0), 0);
+    EXPECT_EQ(g_ram_mutations, 1);
+}
+
+i64 NameToHandle(const char* path)
+{
+    u32 handle[4] = {8, 0, 0, 0}; // handle_bytes, handle_type, f_handle
+    return DoNameToHandleAt(static_cast<u64>(static_cast<i64>(-100)), reinterpret_cast<u64>(path),
+                            reinterpret_cast<u64>(handle), 0, 0);
+}
+
+// Handles name files on the system disk. A path under a mount has none, however
+// it is written, and a relative one starts at the cwd, not at the volume's root.
+void TestNameToHandleOfAPathOnAMount()
+{
+    Reset();
+    g_fat["a.txt"] = false; // the system disk's own /a.txt
+    EXPECT_EQ(NameToHandle("/docs/a.txt"), 0);
+    EXPECT_EQ(NameToHandle("a.txt"), 0);
+    EXPECT_EQ(NameToHandle("/smb/a.txt"), kEOPNOTSUPP);
+    EXPECT_EQ(NameToHandle("//smb/a.txt"), kEOPNOTSUPP);
+    EXPECT_EQ(NameToHandle("smb/a.txt"), kEOPNOTSUPP);
+    g_cwd = "/smb";
+    EXPECT_EQ(NameToHandle("a.txt"), kEOPNOTSUPP);
+    EXPECT_EQ(NameToHandle("/docs/a.txt"), 0);
+    g_cwd = "/docs";
+    EXPECT_EQ(NameToHandle("a.txt"), 0);
+    EXPECT_EQ(NameToHandle("docs/a.txt"), kENOENT);
+    g_cwd = "/";
 }
 
 // A DuetFS volume mounted `-o ro` on a writable device.
@@ -644,6 +693,7 @@ int main()
     TestTruncateOfAMissingName();
     TestRenameAcrossMounts();
     TestRenameBetweenEveryPairOfMounts();
+    TestNameToHandleOfAPathOnAMount();
     TestReadOnlyDuetFsMount();
     TestVolumeZeroStillReachable();
     return duetos_host_test::finish_main("linux_mount_gate_rofs");

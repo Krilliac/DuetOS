@@ -35,6 +35,7 @@
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
 #include "log/klog.h"
+#include "mm/kheap.h"
 #include "proc/process.h"
 #include "sched/sched.h"
 #include "security/canary.h"
@@ -48,6 +49,8 @@
 #include "subsystems/linux/syscall_internal.h"
 #include "util/nospec.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -61,6 +64,7 @@ using duetos::u8;
 struct FakeFd
 {
     u8 state = 0;
+    u8 flags = 0;
     u8 backing = 0;
     u32 volume = 0;
     u32 block_gen = 0;
@@ -122,6 +126,10 @@ u32 g_append_locks = 0;
 std::string* g_race_target = nullptr; // armed competitor's file
 bool g_competitor_pending = false;
 duetos::fs::fat32::Volume g_fat_volume{};
+
+bool g_fat_lookup_ok = false; // Fat32LookupPath finds an 8-byte file at every path
+std::string g_fat_write_path; // the last path written or created by name
+bool g_disk0_visible = true;  // the caller sees /disk/0
 
 void Competitor()
 {
@@ -264,6 +272,7 @@ void FillSnapshot(u32 fd, Process::LinuxFd* out)
     *out = Process::LinuxFd{};
     const FakeFd& f = g_fds[fd];
     out->state = f.state;
+    out->flags = f.flags;
     out->vfs_backing = f.backing;
     out->vfs_volume = f.volume;
     out->vfs_block_gen = f.block_gen;
@@ -346,6 +355,14 @@ bool CopyToUser(void* user_dst, const void* kernel_src, u64 len)
     return true;
 }
 void PageCacheNoteFileWrite(const PageCacheFileIdentity&, u64, const void*, u64) {}
+void* KMalloc(u64 bytes)
+{
+    return std::malloc(static_cast<std::size_t>(bytes));
+}
+void KFree(void* ptr)
+{
+    std::free(ptr);
+}
 } // namespace duetos::mm
 
 namespace duetos::sched
@@ -374,6 +391,14 @@ void MutexUnlock(Mutex* m)
 namespace duetos::security
 {
 void CanaryTrip(const char*, const char*) {}
+bool CanaryCheck(const char*, const char*)
+{
+    return false;
+}
+bool PersistenceCheck(const char*, const char*)
+{
+    return false;
+}
 } // namespace duetos::security
 
 namespace duetos::fs
@@ -442,6 +467,10 @@ i64 VfsQuotaFinishWrite(VfsQuotaWriteState*, bool, u64, u64)
 {
     return 0;
 }
+bool VfsMountVisibleFromRoot(const RamfsNode*, const char*)
+{
+    return g_disk0_visible;
+}
 const MountEntry* VfsMountResolve(const char*, const char**)
 {
     return nullptr;
@@ -504,18 +533,37 @@ bool Fat32EntryAtSlot(const Volume*, u64, u64, DirEntry* out)
     out->size_bytes = g_fat_live_size;
     return true;
 }
-bool Fat32LookupPath(const Volume*, const char*, DirEntry*)
+bool Fat32LookupPath(const Volume*, const char*, DirEntry* out)
 {
-    return false;
+    if (!g_fat_lookup_ok)
+        return false;
+    *out = DirEntry{};
+    out->size_bytes = 8;
+    return true;
+}
+i64 Fat32ReadAt(const Volume*, const DirEntry*, u64, void* out, u64 len)
+{
+    std::memset(out, 0x5A, static_cast<std::size_t>(len));
+    return static_cast<i64>(len);
+}
+i64 Fat32WriteAtPath(const Volume*, const char* path, u64, const void*, u64 len)
+{
+    ++g_fat_writes;
+    g_fat_write_path = path;
+    return static_cast<i64>(len);
 }
 i64 Fat32WriteInPlace(const Volume*, const DirEntry*, u64, const void*, u64)
 {
     ++g_fat_writes;
     return -1;
 }
-i64 Fat32CreateAtPath(const Volume*, const char*, const void*, u64)
+i64 Fat32CreateAtPath(const Volume*, const char* path, const void*, u64 len)
 {
-    return -1;
+    if (!g_fat_lookup_ok)
+        return -1;
+    ++g_fat_writes;
+    g_fat_write_path = path;
+    return static_cast<i64>(len);
 }
 i64 Fat32AppendAtPath(const Volume*, const char*, const void*, u64)
 {
@@ -804,6 +852,7 @@ namespace
 #include "lfio_do_pwritev2.inc"
 #include "lfio_do_sendfile.inc"
 #include "lfio_do_sync_file_range.inc"
+#include "lfio_do_copy_file_range.inc"
 } // namespace duetos::subsystems::linux::internal
 
 namespace
@@ -848,6 +897,9 @@ void Reset()
     g_duet_kind = fs::duetfs::kKindFile;
     g_fat_entry_ok = false;
     g_fat_live_size = 0;
+    g_fat_lookup_ok = false;
+    g_fat_write_path.clear();
+    g_disk0_visible = true;
     g_memfd_writes = 0;
     g_cgroup_writes = 0;
     g_append_held = false;
@@ -909,6 +961,100 @@ void TestWriteToReadOnlyTierNeverReachesFat32()
             EXPECT_EQ(g_fat_writes, 0);
         }
     }
+}
+
+// One end of a copy_file_range: a file on `backing`, volume `volume`.
+struct CopyEnd
+{
+    u8 backing;
+    u32 volume;
+    u32 status_flags;
+    u8 flags = 0;
+};
+
+i64 CopyRange(const CopyEnd& in, const CopyEnd& out)
+{
+    const bool visible = g_disk0_visible;
+    Reset();
+    g_disk0_visible = visible;
+    g_fat_writes = 0;
+    g_fat_lookup_ok = true; // the same names exist on every FAT32 volume
+    const CopyEnd* const ends[] = {&in, &out};
+    for (u32 i = 0; i < 2; ++i)
+    {
+        FakeFd& f = g_fds[3 + i];
+        f.state = 2;
+        f.backing = ends[i]->backing;
+        f.volume = ends[i]->volume;
+        f.status_flags = ends[i]->status_flags;
+        f.flags = ends[i]->flags;
+        f.size = 8;
+        f.path = i == 0 ? "HELLO.TXT" : "docs/a.txt";
+    }
+    return DoCopyFileRange(3, 0, 4, 0, 4, 0);
+}
+
+// Lane d-rofs: copy_file_range works on FAT32 volume 0 by path, so only two
+// descriptors on that volume may reach it. It took every regular descriptor: an
+// O_RDONLY one on an exFAT mount had the same-named file on the system disk
+// written, and the call reported success.
+void TestCopyFileRangeStaysOnItsVolume()
+{
+    using P = core::Process;
+    constexpr u32 kRd = 0;
+    constexpr u32 kWr = 1;
+    constexpr i64 kExdev = -18;
+    const CopyEnd fat_in{P::kLinuxFdBackingFat32, 0, kRd};
+    const CopyEnd fat_out{P::kLinuxFdBackingFat32, 0, kWr};
+    const struct
+    {
+        const char* what;
+        CopyEnd in;
+        CopyEnd out;
+        i64 want;
+    } cases[] = {
+        {"to exFAT, read-only fd", fat_in, {P::kLinuxFdBackingExfat, 0, kRd}, kEBADF},
+        {"to exFAT", fat_in, {P::kLinuxFdBackingExfat, 0, kORdwr}, kExdev},
+        {"to ext4", fat_in, {P::kLinuxFdBackingExt4, 0, kWr}, kExdev},
+        {"to NTFS", fat_in, {P::kLinuxFdBackingNtfs, 0, kWr}, kExdev},
+        {"to DuetFS", fat_in, {P::kLinuxFdBackingDuetFs, 3, kWr}, kExdev},
+        {"to RamVol", fat_in, {P::kLinuxFdBackingRamVol, 0, kWr}, kExdev},
+        {"to FAT32 volume 1", fat_in, {P::kLinuxFdBackingFat32, 1, kWr}, kExdev},
+        {"to a new file on FAT32 volume 1",
+         fat_in,
+         {P::kLinuxFdBackingFat32, 1, kWr, P::kLinuxFdFlagPendingCreate},
+         kExdev},
+        {"from exFAT", {P::kLinuxFdBackingExfat, 0, kRd}, fat_out, kExdev},
+        {"from DuetFS", {P::kLinuxFdBackingDuetFs, 3, kRd}, fat_out, kExdev},
+        {"from FAT32 volume 1", {P::kLinuxFdBackingFat32, 1, kRd}, fat_out, kExdev},
+        {"to a read-only fd", fat_in, {P::kLinuxFdBackingFat32, 0, kRd}, kEBADF},
+        {"to an append fd", fat_in, {P::kLinuxFdBackingFat32, 0, kOWronlyAppend}, kEBADF},
+        {"from a write-only fd", {P::kLinuxFdBackingFat32, 0, kWr}, fat_out, kEBADF},
+    };
+    for (const auto& c : cases)
+    {
+        const i64 rc = CopyRange(c.in, c.out);
+        if (rc != c.want || g_fat_writes != 0)
+            std::printf("copy_file_range %s: rc %lld, FAT32 writes %d (%s)\n", c.what, static_cast<long long>(rc),
+                        g_fat_writes, g_fat_write_path.c_str());
+        EXPECT_EQ(rc, c.want);
+        EXPECT_EQ(g_fat_writes, 0);
+    }
+
+    // Two files of volume 0 are copied, an existing output and a new one.
+    EXPECT_EQ(CopyRange(fat_in, fat_out), 4);
+    EXPECT_EQ(g_fat_writes, 1);
+    EXPECT_STREQ(g_fat_write_path.c_str(), "docs/a.txt");
+    EXPECT_EQ(CopyRange(fat_in, {P::kLinuxFdBackingFat32, 0, kWr, P::kLinuxFdFlagPendingCreate}), 4);
+    EXPECT_EQ(g_fat_writes, 1);
+
+    // Without /disk/0 there is no copy on it; files elsewhere still say EXDEV,
+    // on which callers use read and write.
+    g_disk0_visible = false;
+    EXPECT_EQ(CopyRange(fat_in, fat_out), kEACCES);
+    EXPECT_EQ(CopyRange({P::kLinuxFdBackingDuetFs, 3, kRd}, {P::kLinuxFdBackingDuetFs, 3, kWr}), kExdev);
+    EXPECT_EQ(g_fat_writes, 0);
+    g_disk0_visible = true;
 }
 
 // B19: another description's append lands inside our size-probe window.
@@ -1489,6 +1635,7 @@ void TestWriteStampsMtime()
 int main()
 {
     TestWriteToReadOnlyTierNeverReachesFat32();
+    TestCopyFileRangeStaysOnItsVolume();
     TestWritePublishesModify();
     TestWriteStampsMtime();
     TestAppendRaceRamVol();

@@ -6023,6 +6023,7 @@ host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "
 host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 DoTruncate" lmg_do_truncate)
 host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 DoSymlinkat" lmg_do_symlinkat)
 host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_pathutil.cpp "const char* StripFatPrefix" lmg_strip_fat_prefix)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/extra_syscalls.cpp "i64 DoNameToHandleAt" lmg_do_name_to_handle_at)
 host_kernel_function_optional(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 RefusalAfterLookup" lmg_refusal_after_lookup)
 
 # w2n (E-B14/B15/B26/B27/B28): the DX/DirectSound userland DLLs compiled
@@ -7871,6 +7872,7 @@ host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 Do
 host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 DoPwritev2" lfio_do_pwritev2)
 host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 DoSendfile" lfio_do_sendfile)
 host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 DoSyncFileRange" lfio_do_sync_file_range)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/extra_syscalls.cpp "i64 DoCopyFileRange" lfio_do_copy_file_range)
 # w3u-d5: triage-D H5 HTTP/cookies - ParseUrl query/fragment split (http + browser), Host: with non-default port, interim 1xx skipped, per-hop Cookie provider across redirects, cookie Path=/dir/ prefix match + query-free path, malformed Max-Age ignored, staged COOKIES.TXT replace + COOKIES.TMP recovery/promotion, no wedge after a retained/recovery staging copy, empty-jar save wipes both names, browser hop cookies follow the auth session (E-S7), If-None-Match not forwarded across redirects, pool POST never replayed on stale EOF, cache skips Vary / honours Age / never stores redirected or bare-304 responses; real http.cpp, http_pool.cpp, cookies.cpp, browser.cpp ParseUrl / OnSetCookie / BuildHopCookies.
 add_host_test(net_http_cookies_w3u_d5)
 target_compile_definitions(test_net_http_cookies_w3u_d5 PRIVATE DUETOS_HOST_TEST=1)

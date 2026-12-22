@@ -122,6 +122,9 @@ struct ScriptedNetBackend
     bool killed = false;              // the calling task has a pending kill
     u32 eof_recvs = 0u;               // answer this many TCP receives with EOF
     u32 drop_first_n_sends = 0u;
+    u32 fail_sends = 0u;   // this many sends fail (dead stream)
+    u32 slow_accepts = 0u; // accept this many connects, silent or not, after accept_delay ticks
+    u64 accept_delay = 0u;
     bool silent_mode = false;
     bool flood_wrong_xid = false;
     bool inject_corrupt_tcp_first = false;
@@ -164,6 +167,14 @@ struct ScriptedNetBackend
         if (!s.open)
         {
             return false;
+        }
+        if (self->slow_accepts > 0u)
+        {
+            --self->slow_accepts;
+            self->ticks += self->accept_delay;
+            s.peer_port = peer_port;
+            ++self->connect_counter;
+            return true;
         }
         if (self->ticks < self->silent_until)
         {
@@ -240,6 +251,11 @@ struct ScriptedNetBackend
             return -1;
         }
         ++self->send_counter;
+        if (self->fail_sends > 0u)
+        {
+            --self->fail_sends;
+            return -1;
+        }
 
         if (self->silent_mode)
         {
@@ -1194,6 +1210,57 @@ void TestTcpSessionWithASilentServer()
     NfsSocketSessionClose(&sess);
 }
 
+// 6d2. The window is the call's, not one per place that connects: a server that
+// accepts late and then drops the connection costs no second window, whether the
+// drop shows in the send or in the wait for the reply.
+void TestTcpSessionWithAServerThatAcceptsAndDrops()
+{
+    const Ipv4Address server_ip{{127u, 0u, 0u, 1u}};
+    u8 req[64] = {};
+    usize req_len = 0u;
+    EXPECT_TRUE(
+        NfsPortmapEncodeGetPort(0x14142135u, kNfsProgram, kNfsVersion3, kPortmapProtoTcp, req, sizeof(req), &req_len));
+    NfsTransportConfig cfg{};
+    cfg.use_tcp = true;
+    cfg.timeout_ticks = 200u;
+    cfg.max_retransmits = 3u;
+    for (const bool drop_in_send : {false, true})
+    {
+        ScriptedNetBackend net{};
+        NfsSocketSession sess{};
+        NfsSocketSessionInit(&sess, net.MakeOps(), cfg);
+        EXPECT_TRUE(NfsSocketSessionOpen(&sess, server_ip, kPortmapDefaultPort));
+        net.eof_recvs = 1u;
+        net.refuse_until = net.ticks + 500u;
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len)); // the connection is lost
+        net.ticks += 1000u;                             // past the hold-off
+
+        net.slow_accepts = 1u;
+        net.accept_delay = 150u;
+        net.eof_recvs = drop_in_send ? 0u : 1u;
+        net.fail_sends = drop_in_send ? 1u : 0u;
+        net.silent_until = net.ticks + 1000000u;
+        const u64 before = net.ticks;
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+        EXPECT_EQ(net.connect_counter, 2u);
+        EXPECT_TRUE(net.ticks - before <= cfg.timeout_ticks + 4u);
+
+        // Dropped again, but back at once: the same call gets its reply.
+        net.silent_until = 0u;
+        net.ticks += 1000u;
+        net.slow_accepts = 1u;
+        net.eof_recvs = drop_in_send ? 0u : 1u;
+        net.fail_sends = drop_in_send ? 1u : 0u;
+        EXPECT_TRUE(AdapterCall(&sess, req, req_len));
+        EXPECT_EQ(net.connect_counter, 4u);
+        // A later call has a window of its own.
+        net.ticks += 1000u;
+        net.eof_recvs = 1u;
+        EXPECT_TRUE(AdapterCall(&sess, req, req_len));
+        NfsSocketSessionClose(&sess);
+    }
+}
+
 // 6e. `mount -u` during an outage: the call in flight stops at the connect it is
 // in instead of using up its retries.
 void TestUnregisterEndsTheReconnects()
@@ -1286,6 +1353,7 @@ int main()
     TestLoopbackIntegrationMountReadWriteReaddir();
     TestTcpSessionSurvivesServerRestart();
     TestTcpSessionWithASilentServer();
+    TestTcpSessionWithAServerThatAcceptsAndDrops();
     TestUnregisterEndsTheReconnects();
     TestPendingKillEndsTheReconnects();
     TestNfsTransportSelfTest();
