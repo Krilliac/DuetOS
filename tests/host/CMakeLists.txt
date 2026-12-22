@@ -3985,6 +3985,9 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
 )
 target_include_directories(test_pkg_rdp_ops_wave22 PRIVATE "${CMAKE_SOURCE_DIR}/l19_release_keys")
+host_kernel_function(pkg_rdp_ops_wave22 shell/shell_pathutil.cpp "const char* TmpLeaf" wave22_tmp_leaf)
+host_kernel_function(pkg_rdp_ops_wave22 shell/shell_pathutil.cpp "const char* FatLeaf" wave22_fat_leaf)
+host_kernel_function(pkg_rdp_ops_wave22 shell/shell_pathutil.cpp "const char* DiskAliasPath" wave22_disk_alias_path)
 
 # Wave 22 Track 6: VFS path_limits.h (255-byte components) & Files/NTFS regression suite.
 add_host_test(vfs_files_ntfs_wave22)
@@ -13279,3 +13282,18 @@ host_kernel_function(linux_fat32_create_open proc/process.cpp "bool LinuxFdSlotU
 host_kernel_function(linux_fat32_create_open proc/process.cpp "void LinuxFdUnreserveLocked" lfco_unreserve)
 host_kernel_function(linux_fat32_create_open proc/process.cpp "LinuxFdReserveStatus LinuxFdReserve" lfco_reserve)
 host_kernel_function(linux_fat32_create_open proc/process.cpp "bool LinuxFdReservedSetFile" lfco_reserved_set_file)
+
+# g-pkg: a program the service manifest names under /bin can be started by name.
+add_test(NAME bin_manifest_nodes_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-bin-manifest-nodes-contract.py")
+
+# g-pkg: the authority and the cleanup of the package tool `pkg install` starts.
+add_host_test(shell_pkg_tool)
+target_compile_definitions(test_shell_pkg_tool PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_shell_pkg_tool PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_pkg_tool.cpp")
+
+# g-pkg: Ctrl+C reaches a child that prints nothing.
+add_host_test(shell_child_wait)
+target_compile_definitions(test_shell_child_wait PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "bool DrainPipeToBufferOrConsole" shell_drain_pipe)
+host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "void WaitForPipelineChildren" shell_wait_children)
+host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "i32 ShellDrainAndWaitChild" shell_drain_and_wait)

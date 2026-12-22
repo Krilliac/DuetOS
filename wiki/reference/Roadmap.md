@@ -1349,7 +1349,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   live network RDP transport (needs server-side TLS/CredSSP + certificate
   provisioning first; any listener ships off by default) and on-target
   `duet-pkg` remote HTTP/HTTPS fetch, Ed25519 detached signature verification,
-  and TOML manifest/dep resolution (on-target `duet-pkg` v0.2.0-pinned now ships
+  and TOML manifest/dep resolution (on-target `duet-pkg` v0.3.0-pinned now ships
   SHA-256-pinned `verify` and atomic local `install`; host `tools/pkg/`,
   authenticated RDP server, multi-user session switch, and AT-SPI/IME/locale
   stack landed).
@@ -1382,6 +1382,18 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   the resolve inside `Fat32WriteInPlace` / `Fat32AppendAtSlot`, and the
   trailing `Fat32EntryAtSlot` for the caller's entry. One resolved
   `RecordLoc` passed down the nested calls would remove the repeats.
+
+### FAT32 - an append costs more the longer the file is (open)
+
+- `AppendAtLoc` (`fat32_write.cpp`) finds the tail by walking the chain from the
+  first cluster on every call, one FAT sector read per 128 links, and a native
+  `SYS_FILE_WRITE` appends 4 KiB at a time. With 4 KiB clusters each append to a
+  48 MiB file reads 96 FAT sectors first; `pkg install` of 60 MiB took 360 s and
+  465 s in two QEMU runs (first 14 MiB 40 s, last 14 MiB 105 s). Remember
+  the tail (cluster number and index) with the open file or the slot identity,
+  dropped by truncate, delete, rename and remount.
+- The same walk gives up after 65536 clusters, so a file with 512-byte clusters
+  cannot grow past 32 MiB.
 
 ### FAT32 - leaked-cluster reclamation and Linux write(2) extend (open)
 

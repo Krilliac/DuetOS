@@ -238,6 +238,47 @@ void TestTryReadWrite()
     EXPECT_EQ(PipePoolHostLiveCount(), 0u);
 }
 
+// The timed read: gives up when nothing comes, and data, EOF or a cancel end
+// the wait long before the time is over.
+void TestTimedRead()
+{
+    PipePoolHostReset();
+    const u32 slot = NewPipe();
+    u8 rx[8] = {};
+    EXPECT_EQ(PipeReadKernelTimeout(slot, rx, sizeof(rx), 1), kPipeErrWouldBlock);
+    EXPECT_EQ(PipePoolHostWaiterCount(slot, true), 0u);
+    const u8 tx[3] = {1, 2, 3};
+    EXPECT_EQ(PipeWriteKernel(slot, tx, 3), 3);
+    EXPECT_EQ(PipeReadKernelTimeout(slot, rx, sizeof(rx), 1), 3);
+    EXPECT_EQ(std::memcmp(rx, tx, 3), 0);
+    EXPECT_EQ(PipeReadKernelTimeout(slot, rx, 0, 1), 0);
+    EXPECT_EQ(PipeReadKernelTimeout(kPipePoolCap, rx, sizeof(rx), 1), 0);
+
+    constexpr u64 kLong = 60000; // 60 s, past every deadline here
+    const auto ended_by = [&](const std::function<void()>& event) -> i64
+    {
+        std::atomic<u32> done{0};
+        i64 got = -999;
+        std::thread reader(
+            [&]()
+            {
+                got = PipeReadKernelTimeout(slot, rx, sizeof(rx), kLong);
+                done.fetch_add(1, std::memory_order_acq_rel);
+            });
+        EXPECT_TRUE(WaitForWaiters(slot, true, 1));
+        event();
+        EXPECT_TRUE(WaitForDone(done, 1));
+        reader.join();
+        PipePoolHostClearCancel();
+        return got;
+    };
+    EXPECT_EQ(ended_by([&]() { EXPECT_EQ(PipeWriteKernel(slot, tx, 2), 2); }), 2);
+    EXPECT_EQ(ended_by([]() { PipePoolHostCancelWaiters(); }), kPipeErrInterrupted);
+    EXPECT_EQ(ended_by([&]() { PipeReleaseWrite(slot); }), 0);
+    PipeReleaseRead(slot);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
 void TestSpliceTeeFullDst()
 {
     PipePoolHostReset();
@@ -492,6 +533,8 @@ void TestListenerReaderSeesClientGo()
     // Unread data of the old client does not reach the next one's session.
     u32 client = 0;
     EXPECT_TRUE(PipeConnect(slot, &client) == PipeConnectResult::Connected);
+    u8 none = 0;
+    EXPECT_EQ(PipeReadKernelTimeout(slot, &none, 1, 1), kPipeErrWouldBlock);
     EXPECT_EQ(PipeWriteKernel(client, reinterpret_cast<const u8*>("old"), 3), 3);
     EXPECT_EQ(PipeBytesReady(slot), 3u);
     EXPECT_EQ(PipeBytesReady(client), 3u); // a session token is a valid index too
@@ -664,6 +707,7 @@ int main()
     TestWritersCascade();
     TestSpliceCascadesToDstReaders();
     TestTryReadWrite();
+    TestTimedRead();
     TestSpliceTeeFullDst();
     TestSpliceParkOnDstPassesSrcWake();
     TestSpliceParkOnSrcPassesDstWake();

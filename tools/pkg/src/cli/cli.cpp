@@ -44,10 +44,15 @@ struct BoolFlag
 };
 
 constexpr BoolFlag kBoolFlags[] = {
-    {"--installed", &ParsedArgs::flag_installed}, {"--available", &ParsedArgs::flag_available},
-    {"--verbose", &ParsedArgs::flag_verbose},     {"-v", &ParsedArgs::flag_verbose},
-    {"--help", &ParsedArgs::flag_help},           {"-h", &ParsedArgs::flag_help},
-    {"--insecure", &ParsedArgs::flag_insecure},   {"--force", &ParsedArgs::flag_force},
+    {"--installed", &ParsedArgs::flag_installed},
+    {"--available", &ParsedArgs::flag_available},
+    {"--verbose", &ParsedArgs::flag_verbose},
+    {"-v", &ParsedArgs::flag_verbose},
+    {"--help", &ParsedArgs::flag_help},
+    {"-h", &ParsedArgs::flag_help},
+    {"--insecure", &ParsedArgs::flag_insecure},
+    {"--force", &ParsedArgs::flag_force},
+    {"--allow-unverified-source", &ParsedArgs::flag_allow_unverified_source},
 };
 
 // Every documented subcommand now has a real implementation, so
@@ -384,7 +389,8 @@ constexpr BoolFlag kBoolFlags[] = {
     duet::repo::RepoManager mgr{duet::repo::RepoManager::DefaultConfigRoot()};
     duet::install::Installer installer{duet::install::DefaultInstallPaths(), mgr};
     duet::build::Builder builder{installer};
-    auto rc = builder.Build(*recipe_or, args.flag_insecure);
+    auto rc = builder.Build(*recipe_or, {.allow_insecure = args.flag_insecure,
+                                         .allow_unverified_source = args.flag_allow_unverified_source});
     if (!rc)
         return std::unexpected(rc.error());
     std::printf("built + installed: %s %s\n", recipe_or->name.c_str(), recipe_or->version.c_str());
@@ -551,6 +557,7 @@ void PrintUsage()
                          "  update [<name>] [--insecure]                upgrade one (or all) installed packages\n"
                          "  install-local <tarball>                     install an unsigned local tarball\n"
                          "  build <recipe.toml> [--insecure]            build from a recipe + install\n"
+                         "        [--allow-unverified-source]           ... even if it has no source_sha256\n"
                          "  list --installed                            list locally installed packages\n"
                          "  info <repo.toml> <name>                     show one package from a local repo manifest\n"
                          "  search <query>                              search across all synced repos\n"

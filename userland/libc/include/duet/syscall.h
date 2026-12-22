@@ -61,6 +61,10 @@ long duet_socket_op(long op, long a1, long a2, long a3, long a4, long a5);
  * Implemented in userland/libc/src/syscall.c. */
 void duet_sleep_ms(unsigned long ms);
 
+/* The kernel's tick counter (SYS_PERF_COUNTER): 100 ticks per second, never
+ * goes back. Implemented in userland/libc/src/syscall.c. */
+unsigned long duet_perf_counter(void);
+
 /* SYS_PROCESS_SPAWN_EX flags (must match kernel/subsystems/win32/spawn_syscall.h). */
 #define DUET_SPAWN_FLAG_HAS_CMDLINE (1UL << 0)
 #define DUET_SPAWN_FLAG_SUSPENDED (1UL << 1)

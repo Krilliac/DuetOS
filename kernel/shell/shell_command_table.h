@@ -248,7 +248,7 @@ inline constexpr ShellCommandInfo kCommandSet[] = {
     {"print", ShellHelpGroup::Network, "print status|jobs", "IPP / USB PRINT SPOOLER QUEUE", nullptr},
     {"spooler", ShellHelpGroup::Network, "spooler status|jobs", "ALIAS OF PRINT", nullptr},
     {"pkg", ShellHelpGroup::Programs, "pkg list | info|verify|pin|unpin NAME", "PACKAGE STORE (CHANGES NEED ADMIN + CAP PkgInstall)",
-     "pkg remove NAME [--cascade]    pkg demo-seed"},
+     "pkg remove NAME [--cascade]    pkg demo-seed\npkg install SRC SHA256 DEST | verify-file PATH SHA256"},
     {"wg", ShellHelpGroup::Network, "wg status | new PORT | up IF | down | del IF", "WIREGUARD TUNNEL (CHANGES NEED ADMIN; OFF UNTIL `wg up`)",
      "wg peer IF PUBKEY64HEX IPV4 PORT CIDR | wg unblock"},
     {"resolver", ShellHelpGroup::Network, "resolver status | lookup NAME | cache | flush | mdns on|off",
