@@ -347,6 +347,9 @@ static u32 ValueToCharsRec(const JsValue& v, char* out, u32 cap, const JsObject*
     }
     case JsType::Object:
     {
+        // An arguments object is stored as an Array but is not one.
+        if (v.as.obj && v.as.obj->isArguments)
+            return lit("[object Arguments]");
         if (v.as.obj && v.as.obj->isArray)
         {
             if (depth >= kMaxValueToCharsDepth)

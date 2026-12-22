@@ -239,6 +239,19 @@ constinit Ps2ModifierState g_mods{};
 constinit bool g_extended_pending = false;
 constinit HeldKeys g_held_keys{}; // reader task only, by scan code
 
+// A reset keyboard never sends the releases of the keys that were down. Every
+// bring-up records in g_reset_at where its bytes start in the scan-code ring.
+// The reader task still decodes the bytes before that position, typed before
+// the reset, and releases what is held before the first byte after them.
+// g_reset_done is the reader's: the position it has dealt with. g_scan_again
+// too: the scan code (0 = none) that waits for those releases.
+// GAP: a second bring-up before the reader is past the first one's position
+// replaces it, so keys typed between the two are decoded with the older state
+// - revisit if resets can follow each other that closely.
+constinit u64 g_reset_at = 0;
+constinit u64 g_reset_done = 0;
+constinit u8 g_scan_again = 0;
+
 // Secure Attention Key reservation (secure_attention_key.h): every KeyEvent
 // Ps2KeyboardReadEvent returns that can be a Delete key goes through this
 // filter, whichever device produced it. Same single-reader rule as g_mods.
@@ -701,6 +714,10 @@ void Ps2KeyboardInit()
     // worse than halting.
     ControllerInit();
 
+    // IRQ 1 is still masked: what the ring holds was typed before this reset,
+    // what follows the route below comes from the reset keyboard.
+    __atomic_store_n(&g_reset_at, __atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+
     // Install the handler in BOTH tables: the low-level IDT stub for
     // vector 0x21, and the IRQ dispatcher's per-vector slot. The IDT
     // entry gets us into TrapDispatch; the dispatcher routes to our
@@ -975,7 +992,7 @@ KeyEvent Ps2KeyboardReadEvent()
             const bool ps2_turn =
                 g_inject_served_last && __atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) != g_ring_tail;
             KeyEvent injected{};
-            if (!ps2_turn && InjectRingPop(&injected))
+            if (g_scan_again == 0 && !ps2_turn && InjectRingPop(&injected))
             {
                 g_inject_served_last = true;
                 return g_sak.Apply(injected);
@@ -983,12 +1000,34 @@ KeyEvent Ps2KeyboardReadEvent()
         }
         g_inject_served_last = false;
 
-        const u8 sc = Ps2KeyboardRead();
+        const u8 sc = g_scan_again != 0 ? g_scan_again : Ps2KeyboardRead();
+        g_scan_again = 0;
         if (sc == 0)
         {
             // Woke up because an injected event landed after we
             // released the lock above. Loop back to drain it.
             continue;
+        }
+
+        // This byte is from a reset keyboard: nothing more is decoded until
+        // every held key is released, one per call. Looked at after the read,
+        // because the reset can come while the reader sleeps.
+        const u64 reset_at = __atomic_load_n(&g_reset_at, __ATOMIC_ACQUIRE);
+        if (reset_at != g_reset_done && g_ring_tail > reset_at)
+        {
+            g_mods = {};
+            g_extended_pending = false;
+            const u16 held = g_held_keys.ReleaseAny();
+            if (held != kKeyNone)
+            {
+                g_scan_again = sc;
+                KeyEvent release{};
+                release.code = held;
+                release.is_release = true;
+                release.modifiers = CurrentModifiers();
+                return g_sak.Apply(release);
+            }
+            g_reset_done = reset_at;
         }
 
         if (sc == kScanExtendedPrefix)
@@ -1037,6 +1076,8 @@ KeyEvent Ps2KeyboardReadEvent()
             {
                 continue; // unmapped extended key — drop
             }
+            // Bit 7, which a key's own code never has, tells it from the keypad key with the same code.
+            g_held_keys.Track(static_cast<u8>(code | kScanBreakBit), extended, released);
             ev.code = extended;
             ev.modifiers = (extended == kKeyDelete) ? DeleteModifiers() : CurrentModifiers();
             // Ctrl+Alt+Del is the Secure Attention Key, never a Delete key.
@@ -1078,35 +1119,19 @@ KeyEvent Ps2KeyboardReadEvent()
 
         // Named non-ASCII keys first so they don't slip past into
         // the printable-ASCII path below.
+        u16 named = TranslateFKey(code);
         if (code == kScanEscape)
+            named = kKeyEsc;
+        else if (code == kScanBackspace)
+            named = kKeyBackspace;
+        else if (code == kScanTab)
+            named = kKeyTab;
+        else if (code == kScanEnter)
+            named = kKeyEnter;
+        if (named != kKeyNone)
         {
-            ev.code = kKeyEsc;
-            ev.modifiers = CurrentModifiers();
-            return ev;
-        }
-        if (code == kScanBackspace)
-        {
-            ev.code = kKeyBackspace;
-            ev.modifiers = CurrentModifiers();
-            return ev;
-        }
-        if (code == kScanTab)
-        {
-            ev.code = kKeyTab;
-            ev.modifiers = CurrentModifiers();
-            return ev;
-        }
-        if (code == kScanEnter)
-        {
-            ev.code = kKeyEnter;
-            ev.modifiers = CurrentModifiers();
-            return ev;
-        }
-
-        const u16 fkey = TranslateFKey(code);
-        if (fkey != kKeyNone)
-        {
-            ev.code = fkey;
+            g_held_keys.Track(code, named, released);
+            ev.code = named;
             ev.modifiers = CurrentModifiers();
             return ev;
         }

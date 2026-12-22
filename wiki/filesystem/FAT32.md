@@ -349,7 +349,8 @@ cluster size. `tools/test/installer-uefi-boot-smoke.sh` installs to a sparse
 
 File data goes through a `StagingBuffer` (`fat32_internal.h`): the 4 KiB scratch
 for a transfer that fits, else one heap block of up to 64 KiB (`kRunBytes`) for
-the length of the call. Caller memory is never handed to a block driver: it may
+the length of the call. A run is at most `kMaxRunClusters` (16384) clusters, so
+it stays below 4 GiB, which the 32-bit byte count of a piece requires. Caller memory is never handed to a block driver: it may
 be outside the direct map, and an odd address is not a valid DMA address
 everywhere. When the heap is full the scratch is used again: more commands, the
 same result.

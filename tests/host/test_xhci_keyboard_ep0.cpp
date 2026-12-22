@@ -57,6 +57,9 @@ std::array<bool, kPoolFrames> g_used{};
 
 std::vector<duetos::drivers::input::KeyEvent> g_keys;
 const duetos::drivers::input::Keymap* g_keymap = &duetos::drivers::input::kKeymapDefault;
+
+// The slot GamepadConnect hands out; kGamepadMaxSlots = the device is no gamepad.
+u32 g_pad_slot = duetos::drivers::input::kGamepadMaxSlots;
 } // namespace
 
 extern "C" void rust_eh_personality() {}
@@ -147,7 +150,7 @@ namespace duetos::drivers::input
 void GamepadDisconnect(u32) {}
 u32 GamepadConnect(const HidGamepadLayout*)
 {
-    return kGamepadMaxSlots;
+    return g_pad_slot;
 }
 bool GamepadBindRumbleSink(u32, GamepadRumbleWriteFn, void*)
 {
@@ -155,7 +158,7 @@ bool GamepadBindRumbleSink(u32, GamepadRumbleWriteFn, void*)
 }
 bool GamepadExtractLayout(const u8*, u32, HidGamepadLayout*)
 {
-    return false;
+    return g_pad_slot < kGamepadMaxSlots;
 }
 void MouseInjectPacket(const MousePacket&) {}
 void KeyboardInjectEvent(const KeyEvent& ev)
@@ -254,6 +257,16 @@ std::vector<SetReport> g_set_reports; // accepted ones
 u32 g_set_report_requests = 0;        // all of them
 std::vector<u32> g_commands;          // endpoint commands for DCI 1
 u32 g_refuse_command = 0;             // the next one of this type fails
+
+// A HID interrupt endpoint as its doorbell was rung: from then on the poll
+// task takes its reports.
+struct Primed
+{
+    bool ready, is_mouse, is_gamepad;
+    u32 gamepad_slot;
+    bool operator==(const Primed&) const = default;
+};
+std::vector<Primed> g_primed;
 
 enum class Ep0 : u8
 {
@@ -458,6 +471,15 @@ void RingDoorbell(Runtime&, u32 db_index, u32 target, u32)
         RunCommands();
     else if (target == 1)
         RunEp0();
+    else
+    {
+        for (const HidEndpoint& ep : g_devices[0].hid_eps)
+        {
+            if (ep.ep_xhci_idx == target)
+                g_primed.push_back(
+                    {__atomic_load_n(&ep.ready, __ATOMIC_ACQUIRE), ep.is_mouse, ep.is_gamepad, ep.gamepad_slot});
+        }
+    }
 }
 #include "xke_alloc_ac64.inc"
 #include "xke_alloc.inc"
@@ -550,6 +572,7 @@ bool Plug(const std::vector<Interface>& ifaces, std::function<Answer(const Reque
     g_commands.clear();
     g_refuse_command = 0;
     g_keys.clear();
+    g_primed.clear();
     g_op_regs.fill(0);
     *reinterpret_cast<u32*>(&g_op_regs[0x400]) = kPortScCcs | kPortScPed | kPortScPp | (3u << 10);
 
@@ -834,10 +857,32 @@ void AnUnpluggedKeyboardLetsGoOfItsKeysOnce(bool bitmap, bool stuck)
     EXPECT_TRUE(!g_keys.empty() && g_keys.back().modifiers == 0);
     EXPECT_FALSE(HidConsumerClaim(g_devices[0], gen)); // a late report is not taken
 }
+
+// A report that completes right at the doorbell is routed by the kind of the
+// endpoint: with neither flag set it is typed as boot keyboard input.
+void TheKindIsSetWhenTheEndpointGoesLive()
+{
+    using Seen = std::vector<Primed>;
+    EXPECT_TRUE(Plug({kBootKeyboard}));
+    EXPECT_TRUE((g_primed == Seen{{true, false, false, 0}}));
+    EXPECT_TRUE(Plug({kBootMouse}));
+    EXPECT_TRUE((g_primed == Seen{{true, true, false, 0}}));
+    EXPECT_TRUE(Plug({{0, 0, 8, Mouse()}})); // a mouse without the boot protocol
+    EXPECT_TRUE((g_primed == Seen{{true, true, false, 0}}));
+    EXPECT_TRUE(Plug({{0, 0, 8, Keyboard(0, false)}})); // NKRO
+    EXPECT_TRUE((g_primed == Seen{{true, false, false, 0}}));
+
+    g_pad_slot = 2;
+    EXPECT_TRUE(Plug({{0, 0, 8, Application(1, 5, {0x09, 0x30, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02})}}));
+    EXPECT_TRUE((g_primed == Seen{{true, false, true, 2}}));
+    EXPECT_TRUE(g_devices[0].hid_eps[0].is_gamepad);
+    g_pad_slot = duetos::drivers::input::kGamepadMaxSlots;
+}
 } // namespace
 
 int main()
 {
+    TheKindIsSetWhenTheEndpointGoesLive();
     LightsGoToTheKeyboardThatHasThem();
     LightsHaveTheirOwnReportAndBit();
     LightsAreSentOnceEach();

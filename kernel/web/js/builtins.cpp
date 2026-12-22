@@ -2591,7 +2591,7 @@ static Result<JsString*> ArrJoinImpl(Interp& I, JsObject* arr, const char* sep, 
         const JsValue el = arr->elems[i];
         if (el.type == JsType::Undefined || el.type == JsType::Null)
             continue;
-        if (el.type == JsType::Object && el.as.obj && el.as.obj->isArray)
+        if (el.type == JsType::Object && el.as.obj && el.as.obj->isArray && !el.as.obj->isArguments)
         {
             bool cyclic = false;
             for (u32 d = 0; d <= depth && !cyclic; ++d)
@@ -7827,13 +7827,16 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
 
     case kObjToString:
         // Object.prototype.toString — the structural string form. RegExp
-        // instances render as /source/flags; plain objects yield "[object Object]".
+        // instances render as /source/flags, an arguments object has its own tag;
+        // plain objects yield "[object Object]".
         if (recv.type == JsType::Object && recv.as.obj && recv.as.obj->regexp)
         {
             char buf[256];
             u32 n = ValueToChars(recv, buf, static_cast<u32>(sizeof(buf)));
             return MakeStrVal(I.arena, buf, n);
         }
+        if (recv.type == JsType::Object && recv.as.obj && recv.as.obj->isArguments)
+            return MakeStrVal(I.arena, "[object Arguments]", 18);
         return MakeStrVal(I.arena, "[object Object]", 15);
     case kObjValueOf:
         // Object.prototype.valueOf returns `this` unchanged: a primitive

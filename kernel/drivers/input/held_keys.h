@@ -72,6 +72,17 @@ struct HeldKeys
         return kKeyNone;
     }
 
+    /// For a key that sends the same code on every edge (Enter, an arrow): the
+    /// press is remembered and the release forgets it, so that ReleaseAny can
+    /// send the release if the keyboard never does.
+    constexpr void Track(u8 k, u16 sent, bool released)
+    {
+        if (released)
+            (void)Release(k);
+        else
+            (void)Press(k, sent);
+    }
+
     /// For a keyboard that goes away: forgets one key and returns the code its
     /// press sent, kKeyNone when no key is left.
     constexpr u16 ReleaseAny()

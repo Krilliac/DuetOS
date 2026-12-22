@@ -187,7 +187,8 @@ u32 FindFreeExtents(const Volume& v, u32 want, ClusterExtent* out, u32 cap, u32*
                 // the root directory and corrupts later directory walks.
                 if (cluster == v.root_cluster || (LeU32(scratch + (cluster - base) * 4u) & kClusterNumberMask) != 0)
                     continue;
-                if (*out_count != 0 && out[*out_count - 1u].first + out[*out_count - 1u].count == cluster)
+                if (*out_count != 0 && out[*out_count - 1u].first + out[*out_count - 1u].count == cluster &&
+                    out[*out_count - 1u].count < kMaxRunClusters)
                     ++out[*out_count - 1u].count;
                 else if (*out_count == cap)
                     return found;
