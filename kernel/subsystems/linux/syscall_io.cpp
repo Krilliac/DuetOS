@@ -1693,7 +1693,77 @@ i64 DoLseek(u64 fd, i64 offset, u64 whence)
     return FinishRegularIo(&guard, &acquired, static_cast<i64>(new_offset));
 }
 
-// Linux: ioctl(fd, cmd, arg). Handle the three ioctls musl's
+namespace
+{
+
+// ioctl(FIONBIO): O_NONBLOCK of the open file description := (*arg != 0).
+// The reserved tty has no description and accepts it, as F_SETFL does.
+i64 IoctlSetNonblock(const core::LinuxFdAcquired& acquired, u64 arg)
+{
+    i32 on = 0;
+    if (!mm::CopyFromUser(&on, reinterpret_cast<const void*>(arg), sizeof(on)))
+        return kEFAULT;
+    if (acquired.snapshot.ofd == 0)
+        return 0;
+    core::LinuxFdIoGuard guard{};
+    if (!core::LinuxFdIoGuardEnter(&acquired, &guard))
+        return kEBADF;
+    u32 status_flags = 0;
+    bool updated = core::LinuxFdIoGuardGetStatusFlags(&guard, &status_flags);
+    if (updated)
+    {
+        const u32 wanted = (on != 0) ? (status_flags | kONonblock) : (status_flags & ~kONonblock);
+        updated = core::LinuxFdIoGuardSetStatusFlags(&guard, wanted);
+    }
+    core::LinuxFdIoGuardExit(&guard);
+    return updated ? 0 : kEBADF;
+}
+
+// ioctl(FIONREAD): how many bytes a read could return now, clamped to an int.
+// ENOTTY for a descriptor without such a count, as on Linux; never a false 0,
+// which a program that sizes its read from the answer takes for "nothing".
+i64 IoctlBytesReady(core::Process* p, const core::LinuxFdAcquired& acquired, u64 arg)
+{
+    const core::Process::LinuxFd& snap = acquired.snapshot;
+    const bool is_dev = snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingVirtualDev;
+    u64 ready = 0;
+    if (snap.state == 1 || (is_dev && snap.vfs_subkind == kDevTty))
+        ready = 0; // the serial tty has no input: a read is end-of-file
+    else if (snap.state == 3 || snap.state == 4)
+        ready = ::duetos::ipc::PipeBytesReady(snap.first_cluster);
+    else if (snap.state == 10)
+        ready = InotifyBytesReady(snap.first_cluster);
+    else if ((snap.state == 2 && !is_dev) || snap.state == 14)
+    {
+        constexpr u64 kStatSizeOffset = 48; // struct stat st_size, x86_64
+        u8 stat[144] = {};
+        u64 size = 0;
+        u64 offset = 0;
+        core::LinuxFdIoGuard guard{};
+        if (!LinuxFillStatFromSnapshot(p, snap, stat) || !core::LinuxFdIoGuardEnter(&acquired, &guard))
+            return kEBADF;
+        const bool have_offset = core::LinuxFdIoGuardGetOffset(&guard, &offset);
+        core::LinuxFdIoGuardExit(&guard);
+        if (!have_offset)
+            return kEBADF;
+        __builtin_memcpy(&size, stat + kStatSizeOffset, sizeof(size));
+        ready = (size > offset) ? size - offset : 0;
+    }
+    else
+    {
+        // GAP: a socket's queued byte count (SIOCINQ) is not available here --
+        // revisit when syscall_socket.cpp exports one.
+        return kENOTTY;
+    }
+    constexpr u64 kIntMax = 0x7FFFFFFF;
+    const i32 answer = static_cast<i32>((ready < kIntMax) ? ready : kIntMax);
+    return mm::CopyToUser(reinterpret_cast<void*>(arg), &answer, sizeof(answer)) ? 0 : kEFAULT;
+}
+
+} // namespace
+
+// Linux: ioctl(fd, cmd, arg). FIONBIO, FIOCLEX, FIONCLEX and FIONREAD work on
+// every kind of fd; the rest are the ioctls musl's
 // stdio actually reaches under a CRT bring-up:
 //   TCGETS      (0x5401) — "is this a tty?" probe.
 //   TCSETS      (0x5402) — swallow.
@@ -1710,6 +1780,9 @@ i64 DoIoctl(u64 fd, u64 cmd, u64 arg)
     constexpr u64 kTIOCGPGRP = 0x540F;
     constexpr u64 kTIOCSPGRP = 0x5410;
     constexpr u64 kFIONREAD = 0x541B;
+    constexpr u64 kFIONBIO = 0x5421;
+    constexpr u64 kFIONCLEX = 0x5450;
+    constexpr u64 kFIOCLEX = 0x5451;
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/io", "ioctl ENTRY; fd", fd);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/io", "  cmd", cmd);
     core::Process* p = core::CurrentProcess();
@@ -1721,6 +1794,18 @@ i64 DoIoctl(u64 fd, u64 cmd, u64 arg)
         KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/io", "ioctl: fd not open -> EBADF; fd", fd);
         return kEBADF;
     }
+    if (cmd == kFIONBIO)
+    {
+        const i64 rc = IoctlSetNonblock(acquired, arg);
+        core::LinuxFdAcquiredRelease(&acquired);
+        return rc;
+    }
+    if (cmd == kFIOCLEX || cmd == kFIONCLEX)
+    {
+        const bool done = core::LinuxFdSetCloexecAcquired(p, static_cast<u32>(fd), &acquired, cmd == kFIOCLEX);
+        core::LinuxFdAcquiredRelease(&acquired);
+        return done ? 0 : kEBADF;
+    }
     if (acquired.snapshot.state == 2 && LinuxDevPtsIsFd(acquired.snapshot))
     {
         // Keep `acquired` (and its pinned DevPtsHandle ref) live across ioctl so a
@@ -1731,10 +1816,9 @@ i64 DoIoctl(u64 fd, u64 cmd, u64 arg)
     }
     if (cmd == kFIONREAD)
     {
-        const i32 avail = 0;
-        const bool copied = mm::CopyToUser(reinterpret_cast<void*>(arg), &avail, sizeof(avail));
+        const i64 rc = IoctlBytesReady(p, acquired, arg);
         core::LinuxFdAcquiredRelease(&acquired);
-        return copied ? 0 : kEFAULT;
+        return rc;
     }
     const bool is_tty =
         (acquired.snapshot.state == 1) ||
@@ -2430,6 +2514,10 @@ i64 DoSendfile(u64 out_fd, u64 in_fd, u64 user_offset, u64 count)
         if (put < got)
             break;
         remaining -= static_cast<u64>(put);
+        if (sched::SchedCurrentTaskKillPending() || LinuxWaitInterrupted(p))
+            break;
+        if (++chunks % kChunksPerYield == 0)
+            sched::SchedYield();
     }
     return transferred;
 }
@@ -2514,10 +2602,6 @@ i64 DoFallocate(u64 fd, u64 mode, u64 offset, u64 len)
         core::LinuxFdAcquiredRelease(&acquired);
         return kEBADF;
     }
-        if (sched::SchedCurrentTaskKillPending() || LinuxWaitInterrupted(p))
-            break;
-        if (++chunks % kChunksPerYield == 0)
-            sched::SchedYield();
     // Explicit backend allowlist (gm:s41:00): only RamVol, Fat32, and DuetFs
     // support fallocate(mode=0). Read-only / virtual / unsupported backings
     // (Ramfs, Ext4, Ntfs, DevPts, Cgroup, VirtualDev, VirtualProc) return

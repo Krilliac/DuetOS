@@ -367,11 +367,15 @@ u32 Drain(core::Process* who, std::string* first_name = nullptr)
 {
     u32 events = 0;
     u8 buf[256];
+    // FIONREAD promises exactly what the reads below return.
+    const u64 promised = InotifyBytesReady(g_inotify_idx[who]);
+    u64 delivered = 0;
     while (true)
     {
         const i64 n = InotifyRead(g_inotify_idx[who], reinterpret_cast<u64>(buf), sizeof(buf), true);
         if (n <= 0)
             break;
+        delivered += static_cast<u64>(n);
         u64 off = 0;
         while (off + 16 <= static_cast<u64>(n))
         {
@@ -383,6 +387,7 @@ u32 Drain(core::Process* who, std::string* first_name = nullptr)
             off += 16 + name_len;
         }
     }
+    EXPECT_EQ(delivered, promised);
     return events;
 }
 

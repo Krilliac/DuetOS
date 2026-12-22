@@ -148,6 +148,9 @@ bool LinuxFillStatFromSnapshot(core::Process*, const core::Process::LinuxFd&, u8
 }
 namespace
 {
+// Same values as syscall_io.cpp's file-local constants.
+constexpr u8 kDevTty = 5;
+constexpr u32 kONonblock = 0x800;
 #include "lioc_fionbio.inc"
 #include "lioc_fionread.inc"
 } // namespace

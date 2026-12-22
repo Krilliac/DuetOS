@@ -789,6 +789,15 @@ bool PipeWriteReady(u32 idx)
     return p.in_use && !p.closing && (p.count < kPipeBufBytes || p.read_refs == 0);
 }
 
+u64 PipeBytesReady(u32 idx)
+{
+    if (idx >= kPipePoolCap)
+        return 0;
+    PipeLockGuard guard(g_pipe_lock);
+    const Pipe& p = g_pipe_pool[idx];
+    return (p.in_use && !p.closing) ? p.count : 0;
+}
+
 namespace
 {
 
