@@ -11,7 +11,10 @@
 // loop: it runs slot-0 commands by DMA through the PRDT, wedges a port on
 // request, and obeys PCI bus mastering and GHC.HR. After a reset (GHC.HR or a
 // COMRESET) PxSIG reads all ones and PxTFD busy until the drive's first FIS
-// can be received, as in QEMU's hw/ide/ahci.c: PxFB set, PxCMD.FRE on.
+// can be received, as in QEMU's hw/ide/ahci.c: PxFB set, PxCMD.FRE on. The link
+// itself takes a few ticks to train, and as AHCI 1.3.1 sec 10.4.3 has it, an HBA
+// with staggered spin-up (CAP.SSS) or cold presence detection does not even start
+// that until the driver sets PxCMD.SUD and POD again.
 
 #include "host_test_helper.h"
 
@@ -49,6 +52,8 @@ constexpr u32 kPorts = 3;
 constexpr u32 kSectors = 4096;
 constexpr u32 kHr = 1u << 0;
 constexpr u8 kNoCommand = 0;
+constexpr int kLinkTicks = 12; // a reset port trains its link this long
+constexpr u32 kSpunUp = kCmdSud | kCmdPod;
 
 struct ModelPort
 {
@@ -58,6 +63,7 @@ struct ModelPort
     u8 hang_on = kNoCommand;  // ATA command that never ends, but the engine still stops
     bool fis_pending = false; // reset done, first FIS (signature) not received yet
     bool mute = false;        // the drive does not send that FIS
+    int link_in = 0;          // ticks until the link is up, 0 = not training
     std::vector<u8> media = std::vector<u8>(kSectors * 512u);
 };
 
@@ -68,6 +74,9 @@ struct ModelHba
     int resets = 0;
     int resets_while_bus_master = 0;
     int hr_writes = 0;
+    bool staggered = false;     // CAP.SSS: PxCMD.SUD is writable, 0 after a reset
+    bool cold_presence = false; // PxCMD.CPD: the same for PxCMD.POD
+    int illegal_writes = 0;     // SUD/POD moved with ST set, COMRESET with SUD clear
 };
 
 ModelHba g_hba;
@@ -96,25 +105,31 @@ void LinkUp(u32 port)
     Raw(PortBase(port) + kPortRegTfd) = up ? 0x50u : 0x7Fu;
 }
 
-// The link is up again after a reset, but the drive has not reported yet.
+// A port reset, or a drive plugged in: the link is down. It starts to train if
+// the port is spun up, and the drive reports after that.
 void LinkReset(u32 port)
 {
-    LinkUp(port);
+    const bool starts = g_hba.ports[port].present && (Raw(PortBase(port) + kPortRegCmd) & kSpunUp) == kSpunUp;
+    Raw(PortBase(port) + kPortRegSsts) = 0u;
     Raw(PortBase(port) + kPortRegSig) = 0xFFFFFFFFu;
     Raw(PortBase(port) + kPortRegTfd) = 0x7Fu;
     Raw(PortBase(port) + kPortRegCi) = 0u;
-    g_hba.ports[port].fis_pending = g_hba.ports[port].present;
+    g_hba.ports[port].link_in = starts ? kLinkTicks : 0;
+    g_hba.ports[port].fis_pending = starts;
 }
 
 // The state the firmware hands over: every drive has reported.
 void HbaPowerOn()
 {
     std::memset(g_mmio, 0, sizeof(g_mmio));
-    Raw(kHbaRegCap) = kAhciCapS64a | (kPorts - 1u);
+    Raw(kHbaRegCap) = kAhciCapS64a | (g_hba.staggered ? kAhciCapSss : 0u) | (kPorts - 1u);
     Raw(kHbaRegPi) = (1u << kPorts) - 1u;
     Raw(kHbaRegVs) = 0x00010301u;
     for (u32 i = 0; i < kPorts; ++i)
+    {
+        Raw(PortBase(i) + kPortRegCmd) = kSpunUp;
         LinkUp(i);
+    }
 }
 
 // The state after GHC.HR or a power loss: no drive has reported.
@@ -124,6 +139,7 @@ void HbaReset()
     for (u32 i = 0; i < kPorts; ++i)
     {
         g_hba.ports[i].wedged = false;
+        Raw(PortBase(i) + kPortRegCmd) = (g_hba.staggered ? 0u : kCmdSud) | (g_hba.cold_presence ? 0u : kCmdPod);
         LinkReset(i);
     }
 }
@@ -189,7 +205,14 @@ void HbaTick()
         cmd = (cmd & kCmdFre) != 0u ? (cmd | kCmdFr) : (cmd & ~kCmdFr);
         Raw(base + kPortRegCmd) = cmd;
         ModelPort& m = g_hba.ports[i];
-        if (m.fis_pending && !m.mute && !m.wedged && (cmd & kCmdFre) != 0u && BusMaster() &&
+        if (m.link_in > 0 && --m.link_in == 0)
+        {
+            Raw(base + kPortRegSsts) = 0x133u;
+            Raw(base + kPortRegSerr) = Raw(base + kPortRegSerr) | kAhciSerrDiagExchanged;
+        }
+        const bool linked = Raw(base + kPortRegSsts) == 0x133u;
+        const bool noticed = (Raw(base + kPortRegSerr) & kAhciSerrDiagExchanged) == 0u; // sec 10.1.2
+        if (m.fis_pending && linked && noticed && !m.mute && !m.wedged && (cmd & kCmdFre) != 0u && BusMaster() &&
             Raw(base + kPortRegFb) != 0u)
         {
             m.fis_pending = false;
@@ -199,6 +222,20 @@ void HbaTick()
             Raw(base + kPortRegCi) = 0u;
         if ((cmd & kCmdCr) != 0u && (Raw(base + kPortRegCi) & 1u) != 0u)
             RunSlot0(i);
+    }
+}
+
+void WriteCmd(u32 port, u32 v)
+{
+    volatile u32& r = Raw(PortBase(port) + kPortRegCmd);
+    const u32 old = r;
+    const u32 fixed = kCmdCr | kCmdFr | (g_hba.staggered ? 0u : kCmdSud) | (g_hba.cold_presence ? 0u : kCmdPod);
+    r = (v & ~fixed) | (old & fixed);
+    if (((r ^ old) & kSpunUp) != 0u)
+    {
+        if ((old & kCmdSt) != 0u)
+            ++g_hba.illegal_writes; // sec 5.3.2.3
+        LinkReset(port);
     }
 }
 
@@ -238,11 +275,17 @@ void HbaWrite(volatile u8* reg_base, u64 off, u32 v)
     else if (off == kPortRegCi)
         r = r | v;
     else if (off == kPortRegCmd)
-        r = (v & ~(kCmdCr | kCmdFr)) | (r & (kCmdCr | kCmdFr));
+        WriteCmd(static_cast<u32>((at - 0x100u) / 0x80u), v);
     else
         r = v;
-    if (off == kPortRegSctl && (v & 0xFu) == 0u && at >= 0x100u && !g_hba.ports[(at - 0x100u) / 0x80u].wedged)
-        LinkReset(static_cast<u32>((at - 0x100u) / 0x80u)); // end of a COMRESET
+    if (off == kPortRegSctl && at >= 0x100u)
+    {
+        const u32 port = static_cast<u32>((at - 0x100u) / 0x80u);
+        if ((v & 0xFu) != 0u && (Raw(PortBase(port) + kPortRegCmd) & kCmdSud) == 0u)
+            ++g_hba.illegal_writes; // sec 10.10.1
+        if ((v & 0xFu) == 0u && !g_hba.ports[port].wedged)
+            LinkReset(port); // end of a COMRESET
+    }
 }
 
 // ---- kernel services --------------------------------------------------------
@@ -534,13 +577,15 @@ namespace
 {
 alignas(4096) u8 g_caller[4096];
 
-void PowerOnMachine()
+void PowerOnMachine(bool staggered = false, bool cold_presence = false)
 {
     AhciTeardown();
     // Forget the old HBA: every test starts on a fresh machine.
     for (CachedCtrl& c : g_ctrls)
         c = CachedCtrl{};
     g_hba = ModelHba{};
+    g_hba.staggered = staggered;
+    g_hba.cold_presence = cold_presence;
     for (u32 i = 0; i < kPorts; ++i)
         std::memset(g_hba.ports[i].media.data(), 0x10 + static_cast<int>(i), g_hba.ports[i].media.size());
     std::memset(g_config, 0, sizeof(g_config));
@@ -602,19 +647,40 @@ bool WrittenAfterReturn()
     return g_caller[0] != before;
 }
 
+// Time in which any link that trains comes up.
+void LinksTrain()
+{
+    for (int i = 0; i < 2 * kLinkTicks; ++i)
+        HbaTick();
+}
+
+// The poll after the one that reset the HBA. No link is up any earlier.
+void NextPoll()
+{
+    LinksTrain();
+    AhciHotplugPoll();
+}
+
+void PlugIn(u32 port)
+{
+    g_hba.ports[port].present = true;
+    LinkReset(port);
+    LinksTrain();
+}
+
 // The engine stops by itself; the drive went through the driver's COMRESET.
 void Unwedge(u32 port)
 {
     g_hba.ports[port].wedged = false;
     g_hba.ports[port].wedge_on = kNoCommand;
     LinkReset(port);
-    HbaTick();
+    LinksTrain();
 }
 
 // All three drives up, then the drive on port 0 wedges in a read.
-void WedgeInARead()
+void WedgeInARead(bool staggered = false, bool cold_presence = false)
 {
-    PowerOnMachine();
+    PowerOnMachine(staggered, cold_presence);
     AhciInit();
     EXPECT_TRUE(Works(0) && Works(1) && Works(2));
     g_hba.ports[0].wedge_on = kAtaCmdReadDmaExt;
@@ -647,9 +713,8 @@ void TestDeadDriveHotplugged()
     AhciInit();
     EXPECT_TRUE(Works(1) && Works(2));
     const u32 handle = Tracked(1)->block_handle;
-    g_hba.ports[0].present = true;
     g_hba.ports[0].wedge_on = kAtaCmdIdentify;
-    LinkReset(0);
+    PlugIn(0);
     AhciHotplugPoll();
     EXPECT_TRUE(g_hba.ports[0].wedged);
     EXPECT_TRUE(Works(1));
@@ -678,8 +743,9 @@ void TestStuckFlushCostsOneDrive(bool discard)
     EXPECT_EQ(g_hba.resets, 0);
 }
 
-// A wedged read costs the HBA its bus mastering; the next poll resets the HBA
-// and every drive comes back with one handle and its interrupts on.
+// A wedged read costs the HBA its bus mastering; the next poll resets the HBA,
+// and with the poll after that every drive is back with one handle and its
+// interrupts on.
 void TestPollResetsTheHba()
 {
     WedgeInARead();
@@ -691,8 +757,8 @@ void TestPollResetsTheHba()
     EXPECT_EQ(g_hba.resets, 1);
     EXPECT_EQ(g_hba.resets_while_bus_master, 0);
     EXPECT_TRUE(BusMaster());
-    for (u32 i = 0; i < kPorts; ++i)
-        g_hba.ports[i].wedge_on = kNoCommand;
+    g_hba.ports[0].wedge_on = kNoCommand;
+    NextPoll();
     for (u32 i = 0; i < kPorts; ++i)
     {
         EXPECT_TRUE(Works(i));
@@ -715,6 +781,7 @@ void TestResetWaitsForABusyPort()
     g_held_elsewhere = nullptr;
     AhciHotplugPoll();
     EXPECT_EQ(g_hba.resets, 1);
+    NextPoll();
     EXPECT_TRUE(Works(1));
 }
 
@@ -742,6 +809,7 @@ void TestResetThatFails()
     HbaReset();
     AhciHotplugPoll();
     EXPECT_TRUE(BusMaster());
+    NextPoll();
     EXPECT_TRUE(Works(0));
     EXPECT_TRUE(Works(1));
     EXPECT_TRUE(Works(2));
@@ -756,6 +824,7 @@ void TestRestartWithAStuckEngine()
     EXPECT_EQ(g_hba.resets, 1);
     EXPECT_EQ(g_hba.resets_while_bus_master, 0);
     EXPECT_FALSE(WrittenAfterReturn());
+    NextPoll();
     EXPECT_TRUE(Works(1));
 
     WedgeInARead();
@@ -833,14 +902,21 @@ void TestComresetAfterAnExchange()
     EXPECT_TRUE(Works(1));
 }
 
-// S3 takes the HBA's power: all registers lost, no drive has reported.
+// S3 takes the HBA's power: all registers lost, no drive has reported. The
+// firmware's part of the wake-up is time enough for a link that trains by itself.
+void SleepAndWake()
+{
+    EXPECT_EQ(static_cast<int>(AhciSuspendPrepare()), static_cast<int>(::duetos::power::SuspendVerdict::Ready));
+    HbaReset();
+    LinksTrain();
+    AhciSuspendResume();
+}
+
 void TestResumeAfterPowerLoss()
 {
     PowerOnMachine();
     AhciInit();
-    EXPECT_EQ(static_cast<int>(AhciSuspendPrepare()), static_cast<int>(::duetos::power::SuspendVerdict::Ready));
-    HbaReset();
-    AhciSuspendResume();
+    SleepAndWake();
     for (u32 i = 0; i < kPorts; ++i)
         EXPECT_TRUE(Works(i));
 }
@@ -853,6 +929,7 @@ void TestDriveThatStaysSilent()
     g_hba.ports[0].wedge_on = kNoCommand;
     g_hba.ports[0].mute = true;
     AhciHotplugPoll();
+    NextPoll();
     EXPECT_EQ(g_hba.resets, 1);
     EXPECT_FALSE(Tracked(0)->online);
     EXPECT_TRUE(Works(1));
@@ -864,6 +941,78 @@ void TestDriveThatStaysSilent()
     HbaTick();
     AhciHotplugPoll();
     EXPECT_TRUE(Works(0));
+}
+
+// An HBA whose ports stay without a link until the driver spins them up: a reset
+// or a power loss must not cost it a drive, nor the hotplug of an empty port.
+void TestPortsThatNeedASpinUp(bool staggered, bool cold_presence)
+{
+    // the HBA reset after a stuck engine
+    WedgeInARead(staggered, cold_presence);
+    g_hba.ports[0].wedge_on = kNoCommand;
+    AhciHotplugPoll();
+    EXPECT_EQ(g_hba.resets, 1);
+    NextPoll();
+    EXPECT_TRUE(Works(0));
+    EXPECT_TRUE(Works(1));
+    EXPECT_TRUE(Works(2));
+    EXPECT_EQ(g_hba.resets, 1);
+    EXPECT_EQ(g_hba.illegal_writes, 0);
+
+    // the same with a driver restart in place of the poll
+    WedgeInARead(staggered, cold_presence);
+    g_hba.ports[0].wedge_on = kNoCommand;
+    AhciTeardown();
+    AhciInit();
+    EXPECT_EQ(g_hba.resets, 1);
+    AhciHotplugPoll();
+    NextPoll();
+    EXPECT_TRUE(Works(0));
+    EXPECT_TRUE(Works(1));
+    EXPECT_TRUE(Works(2));
+    EXPECT_EQ(g_hba.illegal_writes, 0);
+
+    // S3 before a poll got to that reset: every drive was offline by then
+    WedgeInARead(staggered, cold_presence);
+    g_hba.ports[0].wedge_on = kNoCommand;
+    SleepAndWake();
+    AhciHotplugPoll();
+    NextPoll();
+    EXPECT_TRUE(Works(0));
+    EXPECT_TRUE(Works(1));
+    EXPECT_TRUE(Works(2));
+    EXPECT_EQ(g_hba.illegal_writes, 0);
+
+    // an empty port costs the poll no wait, and takes a drive later
+    for (const bool sleep : {false, true})
+    {
+        PowerOnMachine(staggered, cold_presence);
+        g_hba.ports[2].present = false;
+        HbaPowerOn();
+        AhciInit();
+        EXPECT_TRUE(Works(0) && Works(1));
+        if (sleep)
+        {
+            SleepAndWake();
+        }
+        else
+        {
+            g_hba.ports[0].wedge_on = kAtaCmdReadDmaExt;
+            EXPECT_EQ(ReadIntoCaller(0), -1);
+            g_hba.ports[0].wedge_on = kNoCommand;
+        }
+        AhciHotplugPoll();
+        NextPoll();
+        EXPECT_TRUE(Works(0));
+        EXPECT_TRUE(Works(1));
+        const u64 t0 = g_now;
+        AhciHotplugPoll();
+        EXPECT_TRUE(g_now - t0 < 250u * 100u); // under 100 ms
+        PlugIn(2);
+        AhciHotplugPoll();
+        EXPECT_TRUE(Works(2));
+        EXPECT_EQ(g_hba.illegal_writes, 0);
+    }
 }
 } // namespace
 
@@ -883,6 +1032,9 @@ int main()
     TestComresetAfterAnExchange();
     TestResumeAfterPowerLoss();
     TestDriveThatStaysSilent();
+    TestPortsThatNeedASpinUp(/*staggered=*/true, /*cold_presence=*/false);
+    TestPortsThatNeedASpinUp(/*staggered=*/false, /*cold_presence=*/true);
+    TestPortsThatNeedASpinUp(/*staggered=*/true, /*cold_presence=*/true);
     EXPECT_EQ(g_mutex_depth, 0);
     return ::duetos_host_test::finish_main("storage_ahci_stuck_engine");
 }
