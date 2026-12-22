@@ -90,6 +90,8 @@ namespace contract = ::duetos::drivers::virtio::virtio_net_contract;
 #include "nvp_mark_faulted.inc"
 #include "nvp_post_rx.inc"
 #include "nvp_release_operation.inc"
+#include "nvp_device_faulted.inc"
+#include "nvp_send_frame.inc"
 #include "nvp_drain_rx.inc"
 // clang-format on
 
@@ -230,6 +232,108 @@ void TestFrameClaimingMoreBuffersIsDropped()
     EXPECT_TRUE(driver_lifetime::DriverOperationGateIsOpen(&g_state.operations));
 }
 
+// Everything the device reads for one send: header first, then the frame.
+std::vector<u8> DeviceTransmitted(u16 head)
+{
+    std::vector<u8> wire;
+    for (u32 hops = 0; hops < 4; ++hops)
+    {
+        const VirtqDesc& descriptor = g_tx_ring.desc[head];
+        const u8* const bytes = reinterpret_cast<const u8*>(descriptor.addr);
+        wire.insert(wire.end(), bytes, bytes + descriptor.len);
+        if ((descriptor.flags & kVirtqDescNext) == 0)
+            break;
+        head = descriptor.next;
+    }
+    return wire;
+}
+
+// The host may complete a send much later (QEMU keeps it until its backend
+// queue drains). Sending goes on meanwhile, one ring entry per frame.
+void TestSendDoesNotWaitForTheHost()
+{
+    ResetState(g_state);
+    constexpr u32 kSends = 8;
+    u8 frames[kSends][60];
+    for (u32 i = 0; i < kSends; ++i)
+    {
+        FillFrame(frames[i], sizeof(frames[i]), static_cast<u8>(0x20 + i));
+        EXPECT_TRUE(SendFrame(g_state, frames[i], sizeof(frames[i])));
+    }
+    EXPECT_TRUE(driver_lifetime::DriverOperationGateIsOpen(&g_state.operations));
+    EXPECT_FALSE(g_state.device_faulted);
+    EXPECT_EQ(g_tx_ring.avail_hdr.idx, kSends);
+    bool seen[kVirtqDefaultSize] = {};
+    for (u32 i = 0; i < kSends; ++i)
+    {
+        u16 head = 0;
+        if (!g_tx_ring.Take(kVirtqDefaultSize, &head) || head >= kVirtqDefaultSize)
+        {
+            EXPECT_TRUE(false);
+            return;
+        }
+        EXPECT_FALSE(seen[head]);
+        seen[head] = true;
+        // No send may have changed the bytes of an earlier one.
+        const std::vector<u8> wire = DeviceTransmitted(head);
+        const std::vector<u8> zero_header(12, 0);
+        EXPECT_EQ(wire.size(), 12u + sizeof(frames[i]));
+        if (wire.size() != 12u + sizeof(frames[i]))
+            return;
+        EXPECT_TRUE(std::memcmp(wire.data(), zero_header.data(), 12) == 0);
+        EXPECT_TRUE(std::memcmp(wire.data() + 12, frames[i], sizeof(frames[i])) == 0);
+    }
+}
+
+void TestFullRingRefusesUntilOneSendCompletes()
+{
+    ResetState(g_state);
+    u8 frame[60];
+    FillFrame(frame, sizeof(frame), 0x31);
+    u32 accepted = 0;
+    while (accepted <= kVirtqDefaultSize && SendFrame(g_state, frame, sizeof(frame)))
+        ++accepted;
+    EXPECT_EQ(accepted, kVirtqDefaultSize);
+    EXPECT_TRUE(driver_lifetime::DriverOperationGateIsOpen(&g_state.operations));
+    EXPECT_FALSE(g_state.device_faulted);
+    EXPECT_EQ(g_marked_offline, 0u);
+
+    // Completions may arrive out of order.
+    g_tx_ring.Complete(kVirtqDefaultSize, 5, 0);
+    EXPECT_TRUE(SendFrame(g_state, frame, sizeof(frame)));
+    EXPECT_EQ(g_tx_ring.avail_ring[0], 5u);
+    EXPECT_FALSE(SendFrame(g_state, frame, sizeof(frame)));
+    EXPECT_TRUE(driver_lifetime::DriverOperationGateIsOpen(&g_state.operations));
+}
+
+// A completion for a slot that was never sent, or sent once and completed
+// twice, would hand out a buffer the device still reads.
+void TestForgedCompletionFaultsTheDevice()
+{
+    ResetState(g_state);
+    u8 frame[60];
+    FillFrame(frame, sizeof(frame), 0x55);
+    EXPECT_TRUE(SendFrame(g_state, frame, sizeof(frame)));
+    g_tx_ring.Complete(kVirtqDefaultSize, 9, 0);
+    EXPECT_FALSE(SendFrame(g_state, frame, sizeof(frame)));
+    EXPECT_TRUE(g_state.device_faulted);
+    EXPECT_FALSE(driver_lifetime::DriverOperationGateIsOpen(&g_state.operations));
+}
+
+void TestVanishedDeviceIsReportedOffline()
+{
+    ResetState(g_state);
+    u8 frame[60];
+    FillFrame(frame, sizeof(frame), 0x66);
+    for (u32 i = 0; i < kVirtqDefaultSize; ++i)
+        EXPECT_TRUE(SendFrame(g_state, frame, sizeof(frame)));
+    std::memset(g_common_cfg, 0xFF, sizeof(g_common_cfg));
+    EXPECT_FALSE(SendFrame(g_state, frame, sizeof(frame)));
+    EXPECT_TRUE(g_state.device_faulted);
+    EXPECT_FALSE(driver_lifetime::DriverOperationGateIsOpen(&g_state.operations));
+    EXPECT_EQ(g_marked_offline, 1u);
+}
+
 } // namespace
 } // namespace duetos::drivers::virtio
 
@@ -239,5 +343,9 @@ int main()
     TestReceivedFrameStartsAfterTwelveByteHeader();
     TestDeviceThatLeavesNumBuffersAlone();
     TestFrameClaimingMoreBuffersIsDropped();
+    TestSendDoesNotWaitForTheHost();
+    TestFullRingRefusesUntilOneSendCompletes();
+    TestForgedCompletionFaultsTheDevice();
+    TestVanishedDeviceIsReportedOffline();
     return ::duetos_host_test::finish_main("nic_virtio_net_path");
 }
