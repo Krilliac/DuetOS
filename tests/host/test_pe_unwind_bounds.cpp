@@ -229,7 +229,7 @@ int main()
         put32(f.image + 0x2014, 0x2100);
         DUET_PE_VIEW view{};
         EXPECT_TRUE(duet_pe_parse(f.image, &view));
-        // Overlapping ranges: a valid entry or none, never a read outside the table.
+        // overlapping runtime-function ranges: a valid entry or none, never a read outside the table
         const void* hit = duet_pe_lookup_function(&view, 0x1090);
         EXPECT_TRUE(hit == nullptr || duet_pe_runtime_function_pointer(&view, hit));
     }
