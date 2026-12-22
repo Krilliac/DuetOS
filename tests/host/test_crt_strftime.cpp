@@ -44,6 +44,10 @@ void TestHashFlagAndWeekCodes()
     EXPECT_TRUE(at("%#d/%#m", 0, 0, 0, 5, 0, 126, 1, 4) == "5/1");
     EXPECT_TRUE(at("%#I:%M %#S %#j %#y %#H", 9, 5, 13, 5, 0, 126, 1, 4) == "1:05 9 5 26 13");
     EXPECT_TRUE(at("%#B %#p", 0, 0, 1, 5, 0, 126, 1, 4) == "January AM"); // ignored elsewhere
+    // The composite codes and %V drop the zeros in every field, as the Windows UCRT does.
+    EXPECT_TRUE(at("%#D|%#F", 9, 5, 13, 5, 0, 126, 1, 4) == "1/5/26|2026-1-5");
+    EXPECT_TRUE(at("%#r|%#R|%#T|%#V", 9, 5, 13, 5, 0, 126, 1, 4) == "1:5:9 PM|13:5|13:5:9|2");
+    EXPECT_TRUE(at("%#X|%D|%F|%r|%V", 9, 5, 13, 5, 0, 126, 1, 4) == "13:05:09|01/05/26|2026-01-05|01:05:09 PM|02");
     EXPECT_TRUE(at("%#x", 0, 0, 0, 5, 0, 126, 1, 4) == "Monday, January 05, 2026");
     EXPECT_TRUE(at("%#c", 9, 5, 13, 5, 0, 126, 1, 4) == "Monday, January 05, 2026 13:05:09");
     EXPECT_TRUE(at("%r", 9, 5, 13, 5, 0, 126, 1, 4) == "01:05:09 PM");
