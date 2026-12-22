@@ -11840,3 +11840,7 @@ target_compile_definitions(
         DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
 )
 host_kernel_function(duetfs_foreign_format shell/shell_storage.cpp "void CmdMkfs" b1_cmd_mkfs)
+
+# h-build-speed: every build does its work once.
+add_test(NAME kernel_compile_once_contract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-kernel-compile-once-contract.py")
