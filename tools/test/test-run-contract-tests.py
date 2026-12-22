@@ -3,7 +3,8 @@
 
 Runs a copy of the runner on a folder of fake tests: verdicts and exit status for
 --jobs 1 and --jobs 4, the second chance alone for a test that fails next to
-others, and that several jobs really run at the same time.
+others and none for a test that ran alone, and that several jobs really run at
+the same time.
 """
 
 from __future__ import annotations
@@ -34,6 +35,14 @@ try:
         time.sleep(0.02)
 finally:
     mark.unlink()
+'''
+
+# Fails on its first run only, whether or not anything runs next to it.
+FIRST_RUN = '''import pathlib, sys
+mark = pathlib.Path(__file__).resolve().parent / "ran-before"
+if not mark.exists():
+    mark.touch()
+    sys.exit(3)
 '''
 
 
@@ -85,6 +94,18 @@ class RunnerTest(unittest.TestCase):
         self.assertRegex(out, r"(?m)^NOTE: test-crowd-a\.py failed next to other tests and passed alone")
         self.assertIn("not alone", out)
         self.assertEqual(rows["test-crowd-a.py"]["status"], "PASS")
+
+    def test_one_selected_test_gets_no_second_chance(self) -> None:
+        self.fake("good", "print('fine')\n")
+        for options in ([], ["--jobs", "4"], ["--jobs", "1"]):
+            with self.subTest(options=options):
+                (self.dir / "ran-before").unlink(missing_ok=True)
+                self.fake("first-run", FIRST_RUN)
+                code, out, rows = self.run_all("--pattern", "first-run", *options)
+                self.assertEqual(code, 1, out)
+                self.assertRegex(out, r"(?m)^TOTAL=1 PASS=0 FAIL=1 TIMEOUT=0 ")
+                self.assertNotIn("NOTE", out)
+                self.assertEqual(rows["test-first-run.py"]["returncode"], 3)
 
     def test_several_jobs_take_less_time_than_the_sum(self) -> None:
         for n in range(4):
