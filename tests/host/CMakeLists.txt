@@ -11561,3 +11561,43 @@ if(NOT MSVC)
             -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
     endforeach()
 endif()
+
+# fx-modeset (M5): the Bochs VBE runtime-modeset logic
+# (kernel/drivers/gpu/modeset_bochs.h) against a fake controller: probe,
+# caps and VRAM refusals, apply, both rollbacks, the framebuffer-in-BAR
+# check (M3) and the probe that must not cache a busy GPU table (M8).
+add_host_test(modeset_bochs)
+target_compile_definitions(test_modeset_bochs PRIVATE DUETOS_HOST_TEST=1)
+
+# fx-modeset (M1, T6): the video mode the kernel is handed, from the order
+# of statements in boot/grub/grub.cfg and in the grub.cfg the real
+# kernel/fs/boot_slot.cpp generator writes for installed disks.
+add_host_test(grub_video_mode)
+target_sources(test_grub_video_mode PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/boot_slot.cpp")
+target_compile_definitions(
+    test_grub_video_mode
+    PRIVATE
+        FXM_GRUB_CFG="${CMAKE_SOURCE_DIR}/../../boot/grub/grub.cfg"
+        FXM_BOOT_S="${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/boot.S"
+)
+target_link_libraries(test_grub_video_mode PRIVATE Threads::Threads)
+
+# fx-modeset (M6): where windows go when the screen geometry changes
+# (kernel/drivers/video/window_refit.h, DesktopRelayoutAfterModeChange).
+add_host_test(window_refit)
+
+# fx-modeset (appux-08): SESSION.CFG `display.mode=WxH` value parser and the
+# mode-list rule session restore applies to a saved resolution.
+add_host_test(session_display_mode)
+target_compile_definitions(test_session_display_mode PRIVATE DUETOS_HOST_TEST=1)
+
+# fx-modeset (appux-08): the saved-resolution rules Settings > Display runs
+# (kernel/apps/settings_saved_mode.h): Keep saves, an unlisted mode is
+# dropped, the after-boot restore waits / retries / applies once and forgets
+# a mode that fails to apply.
+add_host_test(settings_saved_mode)
+target_compile_definitions(test_settings_saved_mode PRIVATE DUETOS_HOST_TEST=1)
+
+# fx-modeset: a runtime resolution change has one way in (DesktopSetResolution),
+# so no caller can skip the window relayout or the compositor lock.
+add_test(NAME modeset_single_path_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-modeset-single-path-contract.py")

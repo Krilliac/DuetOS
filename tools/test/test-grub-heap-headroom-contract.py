@@ -17,14 +17,28 @@ WHY
 
 CHECKS
     - kernel/fs/boot_slot.cpp's generator literals (function + entry tail)
-      match the canonical pad, every menuentry closes through the entry tail,
-      its video setup lines all appear in boot/grub/grub.cfg, and it is the
-      only kernel generator;
-    - boot/grub/grub.cfg defines the function with the tested pad line, and
+      match the canonical text, every menuentry closes through the entry
+      tail, and it is the only kernel generator;
+    - boot/grub/grub.cfg defines the function with the tested lines, and
       the line after every `multiboot2 /boot/duetos-kernel.elf` calls it;
     - in every other file that emits such a line (tools/), the next line is
       the comment and the line after that is the pad line, with `\\$` in
       unquoted shell heredocs so GRUB, not bash, expands the variable.
+
+VIDEO MODE
+    The same function also sets `gfxpayload`. GRUB's `multiboot2` command
+    copies the kernel's Multiboot2 framebuffer request (boot.S, 1024x768x32)
+    into `gfxpayload`, replacing anything set earlier, and `boot` sets that
+    mode; so the default mode list only takes effect when it is assigned
+    after `multiboot2`, which is where this function runs. Pinned here:
+    the function sets the list before the pad line (the pad must be the
+    last thing freed), `gfxmode` is assigned exactly once per file with the
+    same list, and no `gfxpayload` assignment exists outside the function
+    (one before `multiboot2` would be dead). What GRUB ends up with, for
+    the ISO file and for the real generator's output, is compared by
+    tests/host/test_grub_video_mode.cpp. The list keeps GRUB's own tail
+    ("1024x768x32,1024x768,auto") so a BIOS machine without 32-bpp VBE
+    modes still gets a framebuffer instead of GRUB's ";text" default.
 """
 
 from __future__ import annotations
@@ -43,6 +57,13 @@ PAD_RE = re.compile(
     r'do set duetos_heap_pad="\\?\$\{duetos_heap_pad\}\\?\$\{duetos_heap_pad\}"; done; '
     r"unset duetos_heap_pad; unset duetos_heap_i"
 )
+# Default video modes, best first. The tail is what `multiboot2` itself puts
+# in gfxpayload for the boot.S request ("%dx%dx%d,%dx%d,auto"); without it a
+# PC BIOS whose VBE has none of the 32-bpp modes gets GRUB's ";text" default
+# and the kernel has no framebuffer.
+GRUB_TAG_TAIL = "1024x768x32,1024x768,auto"
+VIDEO_MODES = "1280x800x32,1280x720x32," + GRUB_TAG_TAIL
+FUNC_BODY_RE = r"function duetos_heap_headroom \{\n    set gfxpayload=" + re.escape(VIDEO_MODES) + r"\n    " + PAD_RE.pattern + r"\n\}"
 BOOT_SLOT = ROOT / "kernel" / "fs" / "boot_slot.cpp"
 _C_ESCAPES = {"n": "\n", '"': '"', "\\": "\\"}
 
@@ -76,7 +97,7 @@ def generator_files() -> list[str]:
 class GrubHeapHeadroomContract(unittest.TestCase):
     def test_canonical_grub_cfg(self) -> None:
         text = GRUB_CFG.read_text(encoding="utf-8")
-        self.assertRegex(text, r"function duetos_heap_headroom \{\n    " + PAD_RE.pattern + r"\n\}")
+        self.assertRegex(text, FUNC_BODY_RE)
         lines = text.splitlines()
         entries = [i for i, line in enumerate(lines) if MB_LINE.match(line)]
         self.assertGreater(len(entries), 0)
@@ -108,7 +129,7 @@ class GrubHeapHeadroomContract(unittest.TestCase):
     def test_kernel_slot_generator(self) -> None:
         src = BOOT_SLOT.read_text(encoding="utf-8")
         func = c_literal(src, "kGrubHeapHeadroomFn")
-        self.assertRegex(func, r"\Afunction duetos_heap_headroom \{\n    " + PAD_RE.pattern + r"\n\}\n\Z")
+        self.assertRegex(func, r"\A" + FUNC_BODY_RE + r"\n\Z")
         self.assertEqual(c_literal(src, "kGrubEntryTail"), "\n    duetos_heap_headroom\n    boot\n}\n")
         body = self._generator_body(src)
         self.assertNotIn("    boot\\n", body, "a generated menuentry ends without duetos_heap_headroom")
@@ -116,13 +137,25 @@ class GrubHeapHeadroomContract(unittest.TestCase):
         self.assertIn("kGrubHeapHeadroomFn);", body, "generator never emits the function definition")
         self.assertIn("kGrubVideoSetup);", body, "generator never emits the video setup")
 
-    def test_kernel_video_setup_matches_iso(self) -> None:
+    @staticmethod
+    def _assignments(text: str, name: str) -> list[str]:
+        """Values of every `set <name>=` statement outside comments."""
+        code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        return re.findall(r"\bset " + name + r"=(\S+)", code)
+
+    def test_video_modes_assigned_once_and_after_multiboot(self) -> None:
         src = BOOT_SLOT.read_text(encoding="utf-8")
-        iso = {line.strip() for line in GRUB_CFG.read_text(encoding="utf-8").splitlines()}
-        video = [line for line in c_literal(src, "kGrubVideoSetup").splitlines() if line.strip()]
-        self.assertGreater(len(video), 0)
-        for line in video:
-            self.assertIn(line.strip(), iso, f"kGrubVideoSetup line not in boot/grub/grub.cfg: {line!r}")
+        files = {
+            "boot/grub/grub.cfg": GRUB_CFG.read_text(encoding="utf-8"),
+            "kGrubVideoSetup + kGrubHeapHeadroomFn": c_literal(src, "kGrubVideoSetup") + c_literal(src, "kGrubHeapHeadroomFn"),
+        }
+        for where, text in files.items():
+            # A second gfxmode line would make the first one dead text.
+            self.assertEqual(self._assignments(text, "gfxmode"), [VIDEO_MODES], where)
+            # The only gfxpayload assignment is the one inside the function.
+            self.assertEqual(self._assignments(text, "gfxpayload"), [VIDEO_MODES], where)
+            self.assertRegex(text, FUNC_BODY_RE, where)
+        self.assertNotIn("gfxpayload", c_literal(src, "kGrubVideoSetup"))
 
     def test_kernel_has_one_grub_cfg_generator(self) -> None:
         out = subprocess.run(

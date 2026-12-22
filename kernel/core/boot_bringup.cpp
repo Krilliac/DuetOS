@@ -92,6 +92,7 @@
 #include "drivers/gpu/intel_gpu.h"
 #include "drivers/gpu/intel_gpu_cmds.h"
 #include "drivers/gpu/intel_gsc_fw.h"
+#include "drivers/gpu/modeset.h"
 #include "drivers/gpu/nvidia_gpu.h"
 #include "drivers/gpu/nvidia_gsp_fw.h"
 #include "drivers/input/hid_gamepad.h"
@@ -1196,22 +1197,38 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
         });
     // Linear framebuffer — the firmware-handoff direct-pixel
     // surface every console / splash / compositor path lowers
-    // onto. Restart is useful after a virtio-gpu mode-set
-    // attempt left the surface in a half-configured state, or
-    // when an operator wants to re-snapshot the boot-time
-    // baseline without a reboot.
+    // onto. Restart is useful after a mode-set attempt left the
+    // surface in a half-configured state.
+    //
+    // Like "pci" below, the init hook is the whole cycle and the
+    // teardown hook is a deliberate no-op: teardown, re-init and
+    // the modeset resync run under one CompositorLock hold, so no
+    // compose is in flight when the surface goes away and none
+    // ever sees it offline or at the wrong geometry (its shadow
+    // would be sized for the wrong surface).
+    //
+    // FramebufferReinit brings back the boot-time geometry. After
+    // a runtime Bochs modeset the controller is in another mode,
+    // so the re-init alone would shear the screen and leave
+    // Settings comparing against a geometry nothing displays;
+    // DisplayResyncFramebufferAfterRestart binds the framebuffer
+    // back to the mode the controller shows.
+    //
+    // The restart runs in task context with the lock free: shell
+    // commands are submitted outside it, and the boot probe runs
+    // before the UI threads exist.
     duetos::security::RegisterDriverDomain(
         "framebuffer",
         []() -> ::duetos::core::Result<void>
         {
+            duetos::drivers::video::CompositorLock();
+            duetos::drivers::video::FramebufferTeardown();
             duetos::drivers::video::FramebufferReinit();
+            (void)duetos::drivers::gpu::DisplayResyncFramebufferAfterRestart();
+            duetos::drivers::video::CompositorUnlock();
             return {};
         },
-        []() -> ::duetos::core::Result<void>
-        {
-            duetos::drivers::video::FramebufferTeardown();
-            return {};
-        });
+        []() -> ::duetos::core::Result<void> { return {}; });
     // PCI bus enumeration — the parent of every PCIe device
     // driver in the tree. Restart is useful after the operator
     // hot-plugs a device through QEMU's monitor (or a real
@@ -4364,6 +4381,9 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::WindowDisplayListSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::WindowMessageIdentitySelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::WindowForegroundLockSelfTest());
+    // Windows stay reachable when the resolution changes: the relayout
+    // every mode change runs (DesktopSetResolution), on scratch windows.
+    DUETOS_BOOT_SELFTEST(duetos::drivers::video::DesktopRelayoutSelfTest());
     // Pass D — app-widget framework. AppWidgetsSelfTest constructs
     // each concrete widget (button/listrow/label/panel), drives
     // synthetic mouse events, and verifies state-flag transitions
