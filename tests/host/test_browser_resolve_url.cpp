@@ -39,6 +39,7 @@ enum class UrlRefStatus : u8
     Ok,
     NotNavigable,
     TooLong,
+    SamePage,
 };
 
 #include "fx_net_str_copy_cap.inc"
@@ -52,6 +53,8 @@ enum class UrlRefStatus : u8
 #include "fx_net_append_origin.inc"
 
 #include "fx_net_resolve_url.inc"
+
+#include "fx_net_landed_url_usable.inc"
 
 // The browser state FollowHref touches.
 enum class Mode
@@ -88,11 +91,11 @@ void StartFetchFromPage(const char* url, const char*)
 
 const std::string kPage = "http://h.test/dir/page.html?old=1";
 
-void ExpectResolved(const std::string& ref, const std::string& want)
+void ExpectResolved(const std::string& ref, const std::string& want, const std::string& base = kPage)
 {
     char out[kUrlCap];
     std::memset(out, 'Z', sizeof(out));
-    ResolveUrl(kPage.c_str(), ref.c_str(), out, sizeof(out));
+    ResolveUrl(base.c_str(), ref.c_str(), out, sizeof(out));
     EXPECT_STREQ(out, want.c_str());
 }
 
@@ -143,6 +146,26 @@ void TestManySegmentsAreKept()
     ExpectResolved(path + "/x/../z", "http://h.test" + path + "/z");
 }
 
+// The base's host does not fit a ParsedUrl. A relative reference used to come
+// back as it was, and "img/a.png" was then fetched from the host "img".
+void TestABaseThatDoesNotParse()
+{
+    const std::string host = std::string(63, 'a') + "." + std::string(54, 'b') + ".bank.com.evil.com";
+    const std::string url = "http://" + host + "/x";
+    EXPECT_TRUE(host.size() >= sizeof(ParsedUrl::host) && url.size() < kUrlCap);
+    for (const std::string& base : {url, std::string(), std::string("duet://welcome")})
+    {
+        for (const char* ref : {"next.html", "img/a.png", "/abs", "?q=1", "//other.test/p"})
+            ExpectResolved(ref, "", base);
+        ExpectResolved("https://other.test/p", "https://other.test/p", base);
+    }
+    // So a redirect to it is refused, like one that is too long as a whole.
+    EXPECT_FALSE(LandedUrlUsable(url.c_str(), kUrlCap));
+    EXPECT_FALSE(LandedUrlUsable(("http://h.test/" + std::string(300, 'p')).c_str(), kUrlCap));
+    EXPECT_TRUE(LandedUrlUsable(kPage.c_str(), kUrlCap));
+    EXPECT_TRUE(LandedUrlUsable(("http://" + std::string(127, 'h') + "/x").c_str(), kUrlCap));
+}
+
 // A link that cannot be opened says why and leaves the page alone.
 void TestFollowHref()
 {
@@ -172,6 +195,16 @@ void TestFollowHref()
     EXPECT_EQ(g_starts, 0u);
     EXPECT_STREQ(g_state.url, kPage.c_str());
     EXPECT_FALSE(g_status.empty());
+
+    // A link into this page opens nothing and is no error.
+    for (const char* ref : {"#sec", "  #sec", "#"})
+    {
+        reset();
+        FollowHref(ref);
+        EXPECT_EQ(g_starts, 0u);
+        EXPECT_STREQ(g_state.url, kPage.c_str());
+        EXPECT_TRUE(g_status.empty());
+    }
 }
 } // namespace
 
@@ -180,6 +213,7 @@ int main()
     TestShortReferences();
     TestLongReferencesAreRefused();
     TestManySegmentsAreKept();
+    TestABaseThatDoesNotParse();
     TestFollowHref();
     return ::duetos_host_test::finish_main("browser_resolve_url");
 }

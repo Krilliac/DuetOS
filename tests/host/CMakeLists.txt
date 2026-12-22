@@ -11396,4 +11396,11 @@ host_kernel_function(browser_resolve_url apps/browser.cpp "void NormalizeUrlPath
 host_kernel_function(browser_resolve_url apps/browser.cpp "void AppendOrigin" fx_net_append_origin)
 host_kernel_function(browser_resolve_url apps/browser.cpp "UrlRefStatus ResolveUrl" fx_net_resolve_url)
 host_kernel_function(browser_resolve_url apps/browser.cpp "void FollowHref" fx_net_follow_href)
+host_kernel_function(browser_resolve_url apps/browser.cpp "bool LandedUrlUsable" fx_net_landed_url_usable)
+# fx-net: the assistant's HTTPS request against a slow, silent or cut-off peer.
+add_host_test(browser_assistant_fetch)
+target_compile_definitions(test_browser_assistant_fetch PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_browser_assistant_fetch PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/assistant_remote.cpp")
+fuvm_extract_span(browser_assistant_fetch apps/browser.cpp "bool IsDisallowedRemoteLlmIp(" "    return parsed;\n}" fx_net_remote_llm_transport)
+host_kernel_function(browser_assistant_fetch net/tls_socket.cpp "i64 SocketTransportRead" fx_net_tls_socket_read)
 add_test(NAME browser_fetch_limits_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-browser-fetch-limits-contract.py")
