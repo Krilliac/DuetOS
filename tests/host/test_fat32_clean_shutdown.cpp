@@ -359,6 +359,86 @@ void PowerCutAnywhere()
     EXPECT_TRUE(clean_final > 0u);
 }
 
+// Overwriting bytes in place changes no metadata, so the volume stays marked
+// clean, but the bytes must be on the media before the close-out says so.
+void InPlaceDataIsFlushed(bool shutdown)
+{
+    const Volume* v = FreshVolume();
+    REQUIRE(v != nullptr);
+    REQUIRE(Put(v, "A.TXT", Text('a', 9000)));
+    REQUIRE(Fat32ForgetVolume(0));
+    EXPECT_TRUE(RawVolume(g_disk.media).CleanBit());
+    for (const bool flush_fails : {false, true})
+    {
+        v = Mount();
+        REQUIRE(v != nullptr);
+        DirEntry e{};
+        REQUIRE(Fat32LookupPath(v, "A.TXT", &e));
+        g_disk.journal.clear();
+        g_disk.journal_on = true;
+        EXPECT_EQ(Fat32WriteInPlace(v, &e, 10, "new", 3), i64{3});
+        g_disk.journal_on = false;
+        REQUIRE(!g_disk.journal.empty());
+        EXPECT_EQ(g_disk.epoch, g_disk.journal.back().epoch); // still in the write cache
+        g_disk.fail_flush_at = flush_fails ? 1u : 0u;
+        if (shutdown)
+        {
+            const Fat32FreezeResult r = Fat32FreezeForShutdown();
+            EXPECT_EQ(r.clean, flush_fails ? 0u : 1u);
+            EXPECT_EQ(r.dirty, flush_fails ? 1u : 0u);
+        }
+        else
+        {
+            EXPECT_TRUE(Fat32ForgetVolume(0));
+        }
+        if (flush_fails)
+            EXPECT_EQ(g_disk.fail_flush_at, 0u);
+        else
+            EXPECT_TRUE(g_disk.epoch > g_disk.journal.back().epoch); // the bug: no flush at all
+        g_disk.fail_flush_at = 0;
+        EXPECT_TRUE(CheckVolume(g_disk.media).Sound());
+        DropMount();
+    }
+}
+
+// A frozen volume is still mounted: probing its disk again must not mount it a
+// second time, writable.
+void FrozenVolumeIsNotMountedTwice()
+{
+    const Volume* v = FreshVolume();
+    REQUIRE(v != nullptr);
+    SomeWork(v);
+    RunPhases(true);
+    const u32 count = Fat32VolumeCount();
+    EXPECT_TRUE(Mount() == v); // the bug: a second slot
+    EXPECT_EQ(Fat32VolumeCount(), count);
+    EXPECT_FALSE(Put(v, "LATE.TXT", "late"));
+    EXPECT_TRUE(RawVolume(g_disk.media).CleanBit());
+}
+
+// `mkfs` of a mounted disk: the new file system starts out marked clean, so the
+// mount of the old one, which knows it has cleared the bit, must not live on.
+void FormatEndsTheOldMount(bool frozen)
+{
+    const Volume* v = FreshVolume();
+    REQUIRE(v != nullptr);
+    SomeWork(v);
+    if (frozen)
+        RunPhases(true);
+    REQUIRE(Fat32Format(0, g_disk.sectors));
+    EXPECT_TRUE(RawVolume(g_disk.media).CleanBit());
+    v = Mount();
+    REQUIRE(v != nullptr);
+    EXPECT_EQ(Fat32VolumeCount(), 1u);
+    DirEntry e{};
+    EXPECT_FALSE(Fat32LookupPath(v, "A.TXT", &e));
+    EXPECT_TRUE(Put(v, "NEW.TXT", "new"));
+    EXPECT_FALSE(RawVolume(g_disk.media).CleanBit()); // in use: a crash now must be seen
+    EXPECT_TRUE(CheckVolume(g_disk.media).Sound());
+    EXPECT_TRUE(Fat32ForgetVolume(0));
+    EXPECT_TRUE(RawVolume(g_disk.media).CleanBit());
+}
+
 std::atomic<u64> g_held_pos{0};
 bool Held(u64 pos, u64)
 {
@@ -428,6 +508,11 @@ int main()
     DirtyMountStaysDirty();
     FailedFlushStaysDirty();
     PowerCutAnywhere();
+    InPlaceDataIsFlushed(false);
+    InPlaceDataIsFlushed(true);
+    FrozenVolumeIsNotMountedTwice();
+    FormatEndsTheOldMount(false);
+    FormatEndsTheOldMount(true);
     UnlinkedOpenFileIsFreed();
     BusyVolumeStaysDirty();
     EXPECT_EQ(g_disk.bad_transfers, 0u);

@@ -348,6 +348,91 @@ void FullVolumeChangesNothing()
     EXPECT_EQ(Append(v, "FITS.BIN", Pattern(1, 1)), i64{-1});
 }
 
+// Taking back a failed create must reach every cluster it took, also past
+// 65536 of them (32 MiB in 512-byte clusters), and must not hold the volume for
+// hundreds of thousands of commands.
+void LongRollbackLosesNothing()
+{
+    const Volume* v = FreshVolume(72'000u, 1);
+    REQUIRE(v != nullptr);
+    const RawVolume raw(g_disk.media);
+    const u32 free_before = raw.Clusters() - raw.AllocatedClusters();
+    REQUIRE(free_before > 65'536u + 1000u);
+    REQUIRE(Create(v, "F.BIN", Pattern(700, 60)) == 700);
+    // One cluster more than there is: every free cluster is taken first.
+    const Bytes big(std::size_t{raw.Clusters()} * 512u - 700u, 0x77);
+    for (const bool create : {true, false})
+    {
+        const u64 commands = g_disk.read_calls + g_disk.write_calls;
+        if (create)
+            EXPECT_EQ(Create(v, "BIG.BIN", big), i64{-1});
+        else
+            EXPECT_TRUE(Fat32WriteAtPath(v, "F.BIN", 700, big.data(), big.size()) < 0);
+        const u64 used = g_disk.read_calls + g_disk.write_calls - commands;
+        const RawCheck now = CheckVolume(g_disk.media);
+        std::printf("failed %s of 35 MiB: %u clusters lost, %llu commands\n", create ? "create" : "write", now.lost,
+                    static_cast<unsigned long long>(used));
+        EXPECT_TRUE(now.Sound()); // the bug: everything after 65536 clusters stayed allocated
+        EXPECT_TRUE(OnDisk(now, "/F.BIN") == Str(Pattern(700, 60)));
+        EXPECT_TRUE(used < 5000u);
+    }
+    // And the space is usable again.
+    const Bytes fits(std::size_t{free_before - 2u} * 512u, 0x78);
+    EXPECT_EQ(Create(v, "FITS.BIN", fits), static_cast<i64>(fits.size()));
+    EXPECT_TRUE(Fat32ForgetVolume(0));
+    EXPECT_TRUE(RawVolume(g_disk.media).CleanBit());
+}
+
+// A device error while a failed create is taken back: a cluster may be lost,
+// but then the volume must not be marked clean at the unmount.
+void BrokenRollbackIsNotMarkedClean(bool lands)
+{
+    u32 leaks = 0;
+    for (u32 n = 1; n < 400u; ++n)
+    {
+        const Volume* v = FreshVolume(48u * 2048u, 8);
+        REQUIRE(v != nullptr);
+        // 200 free clusters, in pieces of two: several rounds, several batches.
+        const RawVolume raw(g_disk.media);
+        u32 left = 200;
+        for (u32 c = raw.Clusters() + 1u; c >= 2u; --c)
+        {
+            if (raw.Fat(c) != 0)
+                continue;
+            if (left != 0 && c % 3u != 0)
+                --left;
+            else
+                PokeFat(c, 0x0FFFFFFFu);
+        }
+        v = Mount();
+        REQUIRE(v != nullptr);
+        const u32 lost = CheckVolume(g_disk.media).lost;
+        g_disk.fail_write_lands = lands;
+        g_disk.fail_write_at = n;
+        EXPECT_EQ(Create(v, "BIG.BIN", Bytes(std::size_t{300} * 4096u, 0x79)), i64{-1});
+        const bool failed = g_disk.fail_write_at == 0u;
+        g_disk.fail_write_at = 0;
+        EXPECT_TRUE(Fat32ForgetVolume(0));
+        const RawCheck after = CheckVolume(g_disk.media);
+        EXPECT_TRUE(after.errors.empty());
+        const bool leaked = after.lost > lost;
+        leaks += leaked ? 1u : 0u;
+        if (leaked && RawVolume(g_disk.media).CleanBit())
+        {
+            std::printf("write %u fails: %u clusters lost, marked clean\n", n, after.lost - lost);
+            EXPECT_TRUE(false);
+        }
+        if (!failed)
+        {
+            EXPECT_EQ(after.lost, lost);
+            EXPECT_TRUE(n > 10u);
+            EXPECT_TRUE(leaks != 0u); // the errors did reach the rollback
+            return;
+        }
+    }
+    EXPECT_TRUE(false); // never ran out of writes to fail
+}
+
 void RandomGrowthMatchesAModel(u32 spc, bool heap)
 {
     const Volume* v = FreshVolume(256u * 2048u, spc);
@@ -429,6 +514,9 @@ int main()
     MebibyteTakesFewCommands(128);
     AppendUsesClustersBehindTheEnd();
     FullVolumeChangesNothing();
+    LongRollbackLosesNothing();
+    BrokenRollbackIsNotMarkedClean(false);
+    BrokenRollbackIsNotMarkedClean(true);
     for (u32 spc : {1u, 8u, 64u})
     {
         SlackIsZero(spc);
