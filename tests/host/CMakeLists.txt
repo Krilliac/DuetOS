@@ -12128,3 +12128,26 @@ add_host_test(cyclic_selftest_wait)
 add_host_test(selfthink_persist_flush)
 target_compile_definitions(test_selfthink_persist_flush PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_selfthink_persist_flush PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/diag/selfthink_persist.cpp")
+
+# s-usb-robust: control transfers to a device that refuses, stays silent or goes
+# away. Real xHCI TUs against a controller thread. xhci_enum.cpp uses GCC/Clang
+# __atomic builtins, so skipped under cl.exe.
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    add_host_test(xhci_ep0_robust)
+    target_compile_definitions(test_xhci_ep0_robust PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(
+        test_xhci_ep0_robust
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_complete.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_context.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_control.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_descparse.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_enum.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ep_recover.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ring.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_speed.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp"
+    )
+    target_link_libraries(test_xhci_ep0_robust PRIVATE Threads::Threads)
+endif()
