@@ -153,6 +153,7 @@ template <class Backend> const BochsVbeState& BochsProbe(Backend& be, BochsVbeSt
 /// Put the controller back on the mode it showed before a failed switch.
 /// The framebuffer still describes `prev` (a failed rebind changes nothing),
 /// so re-binding it is belt and braces and its result does not matter.
+/// The switch cleared the screen, so a failure here is never the plain one.
 template <class Backend>
 DisplaySetModeResult BochsRestorePriorMode(Backend& be, BochsVbeState& st, const BochsFramebuffer& prev)
 {
@@ -166,7 +167,7 @@ DisplaySetModeResult BochsRestorePriorMode(Backend& be, BochsVbeState& st, const
         st.live_height = prev.height;
         return DisplaySetModeResult::kRecoveredPrior;
     }
-    return DisplaySetModeResult::kFailed;
+    return DisplaySetModeResult::kFailedFrameLost;
 }
 
 /// Switch the controller and the framebuffer to width x height x 32.

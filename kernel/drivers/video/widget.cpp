@@ -7150,7 +7150,8 @@ gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_
     }
     if (out_frame_lost != nullptr)
     {
-        *out_frame_lost = changed || result == gpu::DisplaySetModeResult::kRecoveredPrior;
+        *out_frame_lost = changed || result == gpu::DisplaySetModeResult::kRecoveredPrior ||
+                          result == gpu::DisplaySetModeResult::kFailedFrameLost;
     }
     return result;
 }

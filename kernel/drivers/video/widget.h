@@ -1504,8 +1504,9 @@ void DesktopApplyBspTiling();
 /// Returns the coordinator's result. `*out_frame_lost` (optional) is true
 /// when the screen holds no picture any more, so the caller must paint
 /// whatever owns it: the geometry changed (the new surface was filled with
-/// black here), or the display refused the mode and was put back on the old
-/// one (`kRecoveredPrior`, same size, and the device cleared its memory).
+/// black here), or the display refused the mode after it was touched and its
+/// memory was cleared (`kRecoveredPrior`: back on the old one, same size;
+/// `kFailedFrameLost`: the way back failed as well).
 /// Caller holds CompositorLock, is the only compositor user (true while it
 /// holds the lock) and is outside a compose pass. The compositor's own
 /// buffers are allocated by the next compose, at the new size. On

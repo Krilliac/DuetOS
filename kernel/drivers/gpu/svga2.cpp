@@ -638,7 +638,9 @@ DisplaySetModeResult Svga2ApplyMode(u32 width, u32 height, bool* out_changed)
         WriteReg(kRegEnable, 0);
         g_svga.enabled = false;
     }
-    return DisplaySetModeResult::kFailed;
+    // The refused modes may have scribbled over the shared memory: repaint.
+    ::duetos::drivers::video::FramebufferDropComposeBuffers();
+    return DisplaySetModeResult::kFailedFrameLost;
 }
 
 bool Svga2ResyncFramebuffer()

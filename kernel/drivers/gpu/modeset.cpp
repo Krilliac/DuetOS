@@ -343,7 +343,7 @@ DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
         // the compositor's blits stay in memory the driver owns. Surface
         // the failure.
         arch::SerialWrite("[modeset] scanout down after reset (no live mode to bind)\n");
-        return DisplaySetModeResult::kFailed;
+        return DisplaySetModeResult::kFailedFrameLost;
     }
 
     // 2) Rebind the framebuffer to the live backing (new mode on
@@ -355,7 +355,7 @@ DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
                                                              sc.pitch, 32))
     {
         arch::SerialWrite("[modeset] framebuffer rebind failed after scanout reset\n");
-        return DisplaySetModeResult::kFailed;
+        return DisplaySetModeResult::kFailedFrameLost;
     }
 
     // 3) Drop the compose shadow + snapshot — they were sized to the

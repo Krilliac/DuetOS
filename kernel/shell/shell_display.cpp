@@ -825,6 +825,9 @@ void CmdVbe(u32 argc, char** argv)
     case DisplaySetModeResult::kRecoveredPrior:
         ConsoleWriteln("VBE: mode refused by the display; the previous mode is back");
         break;
+    case DisplaySetModeResult::kFailedFrameLost:
+        ConsoleWriteln("VBE: mode refused by the display, and the previous mode did not come back");
+        break;
     case DisplaySetModeResult::kFailed:
         ConsoleWriteln("VBE: mode-set rejected (no re-programmable display, safe mode / nomodeset,");
         ConsoleWriteln("     size beyond the controller or its VRAM, or the GPU driver is restarting)");

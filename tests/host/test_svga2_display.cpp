@@ -774,7 +774,7 @@ void TestDoubleModeFailureKeepsTheScreenState()
     EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::Off));
     g_w.dev.Refresh();
     g_w.dev.red_mask = 0x000000FFu;
-    EXPECT_TRUE(gpu::DisplaySetModeDetailed(1024u, 768u) == gpu::DisplaySetModeResult::kFailed);
+    EXPECT_TRUE(gpu::DisplaySetModeDetailed(1024u, 768u) == gpu::DisplaySetModeResult::kFailedFrameLost);
     EXPECT_EQ(g_w.dev.enable, 0u);
     EXPECT_TRUE(gpu::DpmsGet() == gpu::DpmsState::Off);
     g_w.dev.Refresh();
@@ -794,8 +794,7 @@ void TestDoubleModeFailureKeepsTheScreenState()
     g_w.dev.red_mask = 0x000000FFu;
     const u32 drops = g_w.drops;
     const gpu::DisplaySetModeResult res = gpu::DisplaySetModeDetailed(1024u, 768u);
-    EXPECT_TRUE(res != gpu::DisplaySetModeResult::kApplied && res != gpu::DisplaySetModeResult::kRecoveredPrior);
-    EXPECT_TRUE(res != gpu::DisplaySetModeResult::kFailed);
+    EXPECT_TRUE(res == gpu::DisplaySetModeResult::kFailedFrameLost);
     EXPECT_EQ(g_w.drops, drops + 1u);
     EXPECT_EQ(g_w.dev.enable, 1u);
 }
