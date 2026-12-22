@@ -197,6 +197,11 @@ def main() -> int:
         need("RenderFps" not in src, f"{rel}: samples the present rate")
         need(re.search(r'"[^"\n]*\bFPS\b[^"\n]*"', src) is None, f"{rel}: draws an FPS label")
     need('"MEM"' in taskbar and "MemoryUsedPercent(" in taskbar, "taskbar.cpp: the stats pill shows no memory figure")
+    # A heap figure is a walk of every free chunk under the heap lock: once a
+    # second in UiTickerTask, never in a repaint (up to 100 a second).
+    for path in sorted((ROOT / "kernel/drivers/video").glob("*.cpp")):
+        rel = path.relative_to(ROOT).as_posix()
+        need(re.search(r"\b(?:SystemMemory|KernelHeap)StatsRead\(", code(rel)) is None, f"{rel}: walks the kernel heap while painting")
     need("FormatUptime(" in gadgets, "desktop_gadgets.cpp: the Kernel gadget shows no uptime")
 
     # --- 5. wallpaper hex band -------------------------------------------
