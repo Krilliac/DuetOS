@@ -4,21 +4,22 @@
 >
 > **Execution context:** Kernel — IRQ + softirq for buffer completions
 >
-> **Maturity:** Driver shells; minimal output backend
+> **Maturity:** HDA playback and capture through `hda_pcm` and the in-kernel mixer; not validated on real hardware
 
 ## Overview
 
-`kernel/drivers/audio/` houses the audio drivers. Today this is
-primarily Intel HDA (High Definition Audio) shell with stubs for the
-core mixer + audio-server surface that the Win32 `winmm` /
-`xaudio2` DLLs will eventually marshal through.
+`kernel/drivers/audio/` houses the audio drivers, mainly Intel HDA
+(High Definition Audio). HDA playback and capture run through
+`hda_pcm` and the in-kernel mixer, reached by `SYS_AUDIO_WRITE` /
+`SYS_AUDIO_READ`. The syscalls take 48 kHz S16LE stereo; the Win32
+audio DLLs convert and resample in user mode.
 
 ## Intel HDA driver
 
 PCI discovery + classification lives in `kernel/drivers/audio/audio.{h,cpp}`;
 HDA-specific bring-up + codec walking + stream programming lives in
 `kernel/drivers/audio/hda.{h,cpp}` (split out of `audio.cpp` once the
-HDA code grew past the bloat threshold). The shell calls
+HDA code grew past the bloat threshold). `AudioInit` calls
 `hda::BringUp(controller)` for the first HDA controller it finds.
 
 **DMA isolation (DP-20).** `BringUp` attaches the controller to its own IOMMU
@@ -46,9 +47,9 @@ The HDA driver:
   `SET_AMP_GAIN_MUTE`) doesn't re-marshal CORB writes.
 - Provides `hda::StreamArm(controller, dir, fmt, bdl_phys,
   buffer_bytes, lvi)` to program a free SD slot's BDL pointer,
-  CBL, LVI, FORMAT, and stream tag. `RUN` is **not** set —
-  flipping it requires real BDL entries pointing at audio buffer
-  pages, which lands in the audio-server slice.
+  CBL, LVI, FORMAT, and stream tag. `StreamArm` does **not** set
+  `RUN`; the caller starts the stream with `StreamRun` once the BDL
+  points at real buffer pages.
 - Provides `hda::FindFirstOutputPath()` as the v0 routing
   heuristic: prefer Speaker, then Headphone Out, then Line Out
   from the jack inventory, and pair the selected pin with the
@@ -73,7 +74,7 @@ Slice 2 of the ToaruOS clean-room port landed the in-kernel
 backend layer.
 
 ```
-[ Producer ]                       winmm / xaudio2 / native apps (future)
+[ Producer ]                       winmm / xaudio2 / native apps
         |
 [ Audio backend ]                  kernel/subsystems/audio/audio_backend.{h,cpp}
         |   (Init / Start / Stop / WritePcm* / WriteSine / AudioOnOutputDeviceChange)
@@ -91,14 +92,13 @@ DuetOS's compositor and toolkit are in-kernel rather than userland
 (see [Subsystem Isolation](../kernel/Subsystem-Isolation.md)), so
 the "audio server" in this stack is also an in-kernel subsystem
 (`kernel/subsystems/audio/`) rather than a separate IPC-isolated
-process. Producers reach it through an in-kernel API today; a
-future slice exposes `SYS_AUDIO_*` syscalls for ring-3 PE thunks
-(`winmm!waveOutWrite`, `xaudio2!IXAudio2SourceVoice::SubmitSourceBuffer`).
+process. In-kernel producers call its API directly; ring-3 callers
+(the Win32 audio DLLs) reach it through the `SYS_AUDIO_*` syscalls.
 
-The backend's v0 format is fixed at S16LE / 48 kHz / stereo —
+The backend's ring format is fixed at S16LE / 48 kHz / stereo,
 HDA's consumer default. Producers convert to that shape before
-calling `WritePcmS16Stereo`; a follow-up slice adds format /
-sample-rate conversion when a producer demands a different format.
+calling `WritePcmS16Stereo`. A kernel-side converting entrypoint
+(`AudioWritePcmConverted`) exists but has no kernel caller yet.
 
 ### Software master gain (F-030)
 
@@ -188,17 +188,19 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
   microphone running until it exits, because there is no capture-close
   syscall yet.
 - **Capture is cap-gated.** `SYS_AUDIO_READ` and the capture ops of
-  `SYS_AUDIO_DEVICE_INFO` require `kCapInput`
-  (`kernel/syscall/audio_syscall.cpp`); without it the caller sees no
+  `SYS_AUDIO_DEVICE_INFO` require `kCapAudioCapture` (cap 14,
+  `kernel/syscall/audio_syscall.cpp`). `kCapInput` does not grant
+  recording. No built-in role except `root` holds it; grant it
+  explicitly (`elevate AudioCapture`). Without it the caller sees no
   capture device and the microphone is never started. The refusal is not
   counted as a sandbox denial, so a polling capless app is not killed.
   Playback is ungated by design: it is an output, each process mixes only
   through its own producer cursor (it cannot read, overwrite or silence
   another producer), and the per-process mixer volume / mute lets the user
-  silence any process. GAP: capture shares `kCapInput` until a dedicated
-  capture cap exists. See [Capabilities](../security/Capabilities.md).
-- **No format conversion / sample-rate conversion.** Producers
-  must submit S16LE / 48 kHz / stereo.
+  silence any process. See [Capabilities](../security/Capabilities.md).
+- **No kernel-side format or sample-rate conversion on the syscall
+  path.** `SYS_AUDIO_WRITE` takes S16LE / 48 kHz / stereo; the Win32
+  audio DLLs convert and resample before they call it.
 
 ## Wave 23 HDA Codec Quirks (`hda_codec_quirks.h`)
 
