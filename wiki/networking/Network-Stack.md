@@ -229,7 +229,9 @@ Limits against a hostile server:
   cut off, over the cap) is neither rendered nor saved.
 - **Time.** `apps/browser/fetch_guard.h` gives each fetch one deadline that covers
   DNS, redirects, handshakes and body: 60 s for a navigation, 20 s for an image
-  or favicon, 180 s for an assistant request. Socket reads wake every 250 ms
+  or favicon, 180 s for an assistant request. 30 s without a byte ends a fetch
+  earlier, except an assistant request that has been sent: its server may be silent for
+  the whole 180 s (`TlsSocketSetIdleLimit`). Socket reads wake every 250 ms
   (`net/stream_poll.h`) and ask the guard, so Stop and logout also end a fetch
   that is waiting for data. The TLS layer asks through
   `TlsSocketSetInterruptCheck`. `SocketRecvStream` honours the receive timeout on
@@ -242,7 +244,14 @@ Limits against a hostile server:
   compared as another site. `ResolveUrl` reports `TooLong` and gives no URL: a
   clicked link shows "Link not opened: URL too long" in a toast and the page
   stays, and an image is not loaded. `StartFetch`, the address bar, searches,
-  favicon links and redirects refuse in the same way.
+  favicon links and redirects refuse in the same way. A host has at most 127
+  characters: a redirect to a longer one is refused too, and a relative link on a
+  page whose own address does not parse gives no URL. A click on a link into the
+  same page (`#section`) does nothing yet.
+- **Assistant replies.** `AssistantHttpReplyEnd` says when a reply is whole: all of
+  `Content-Length`, the last chunk, or, with neither, an orderly close. A reply that
+  was reset, cut off or longer than its 5 KiB buffer is dropped, and the on-device
+  assistant answers instead.
 - **Stack.** `HttpResult` is 37 KiB. Reset one with `HttpResultReset`; never
   assign `HttpResult{}`. `kernel/CMakeLists.txt` refuses frames over 16 KiB in
   the files of the fetch call chain.

@@ -247,6 +247,16 @@ bool AssistantBuildHttpsPostRequest(const char* host, const char* path, const ch
                                     duetos::u32 bodyLen, char* outReq, duetos::u32 outCap, duetos::u32* outLen);
 bool AssistantParseHttpsResponse(const char* rawResp, duetos::u32 rawLen, duetos::u32* outStatus, const char** outBody,
                                  duetos::u32* outBodyLen);
+
+// Where the reply received so far ends. A length that cannot be read, or a
+// second one that differs, is never reached.
+enum class AssistantReplyEnd : duetos::u8
+{
+    NotYet,   // more must come: headers, Content-Length or the last chunk
+    AtClose,  // no length given: whole once the peer closes in order
+    Complete, // everything announced has arrived
+};
+AssistantReplyEnd AssistantHttpReplyEnd(const char* rawResp, duetos::u32 rawLen);
 bool AssistantExtractLlmReplyText(const char* jsonResp, duetos::u32 jsonLen, char* outReply, duetos::u32 outCap);
 
 // Configure / teardown / query the live RemoteLlm backend. Teardown wipes the

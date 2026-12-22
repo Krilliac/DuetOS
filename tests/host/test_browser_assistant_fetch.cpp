@@ -183,8 +183,7 @@ bool BrowserFetchInterrupted()
 class FetchGuardScope
 {
   public:
-    FetchGuardScope(u64 budget_ticks, u32 cancel_seq)
-        : m_armed(g_guards.Enter(kTask, g_now, budget_ticks, cancel_seq))
+    FetchGuardScope(u64 budget_ticks, u32 cancel_seq) : m_armed(g_guards.Enter(kTask, g_now, budget_ticks, cancel_seq))
     {
     }
     ~FetchGuardScope() { g_guards.Leave(m_armed); }

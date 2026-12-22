@@ -2987,10 +2987,11 @@ bool FetchIsSameSite(const FetchSite& site, const ParsedUrl& target)
 }
 
 // May the page take its address from the landed URL? One that does not fit is
-// refused, never cut.
+// refused, never cut; so is one whose host is too long for a ParsedUrl, or no
+// link on the page would resolve.
 bool LandedUrlUsable(const char* landed, u32 cap)
 {
-    return StrLen(landed) < cap;
+    return StrLen(landed) < cap && ParseUrl(landed).ok;
 }
 
 // ---------------------------------------------------------------
@@ -3435,17 +3436,18 @@ void AppendOrigin(const ParsedUrl& bp, char* out, u32 cap)
 enum class UrlRefStatus : u8
 {
     Ok,
-    NotNavigable, // empty, "#fragment" only, or a scheme the browser does not fetch
+    NotNavigable, // empty, a scheme the browser does not fetch, or relative to a base that does not parse
     TooLong,      // the resolved URL does not fit
+    SamePage,     // "#fragment" only
 };
 
-// Resolve a (possibly relative) reference `ref` against `base` into
-// `out`. Unless the result is Ok, `out` is empty: a URL that does not fit is
-// refused, because a cut one asks the server for something else. Handles: absolute http(s)://, scheme-relative (//host/...),
-// root-relative (/path), query-relative (?k=v), and same-directory
-// relative (path, ./path, ../path) with RFC-3986 dot-segment collapsing,
-// non-default port preservation, fragment stripping, and non-HTTP scheme
-// rejection (javascript:, mailto:, data:, tel:).
+// Resolve a (possibly relative) reference `ref` against `base` into `out`.
+// Unless the result is Ok, `out` is empty: a URL that does not fit is refused,
+// because a cut one asks the server for something else. Handles: absolute
+// http(s)://, scheme-relative (//host/...), root-relative (/path),
+// query-relative (?k=v), and same-directory relative (path, ./path, ../path)
+// with RFC-3986 dot-segment collapsing, non-default port preservation, fragment
+// stripping, and non-HTTP scheme rejection (javascript:, mailto:, data:, tel:).
 UrlRefStatus ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
 {
     if (out == nullptr || cap == 0)
@@ -3455,8 +3457,10 @@ UrlRefStatus ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
         return UrlRefStatus::NotNavigable;
     while (*ref == ' ' || *ref == '\t' || *ref == '\r' || *ref == '\n')
         ++ref;
-    if (ref[0] == '\0' || ref[0] == '#')
+    if (ref[0] == '\0')
         return UrlRefStatus::NotNavigable;
+    if (ref[0] == '#')
+        return UrlRefStatus::SamePage;
     const auto tooLong = [out]
     {
         out[0] = '\0';
@@ -3529,9 +3533,10 @@ UrlRefStatus ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
     if (refCut)
         return tooLong();
 
+    // Without a base there is no URL: "img/a.png" alone would name the host "img".
     const auto bp = ParseUrl(base);
     if (!bp.ok)
-        return StrAppend(out, cap, cleanRef) ? UrlRefStatus::Ok : tooLong();
+        return UrlRefStatus::NotNavigable;
     // Scheme-relative: //host/path.
     if (cleanRef[0] == '/' && cleanRef[1] == '/')
     {
@@ -6936,6 +6941,9 @@ void FollowHref(const char* raw_href)
     // Resolve against the rendered page's URL (g_images.page_url is the
     // base BuildLinkRects also resolved against).
     const UrlRefStatus resolved = ResolveUrl(g_images.page_url, raw_href, abs, sizeof(abs));
+    // GAP: a link into this page does not scroll to its anchor -- revisit when layout records element ids.
+    if (resolved == UrlRefStatus::SamePage)
+        return;
     if (resolved != UrlRefStatus::Ok)
     {
         StatusAlert(resolved == UrlRefStatus::TooLong ? "Link not opened: URL too long"
@@ -7674,7 +7682,7 @@ bool BrowserRemoteLlmTransport(const RemoteLlmRequest& req, char* respBuf, u32 r
         return false; // RemoteLlm strictly requires HTTPS on port 443
     }
     // Deadline for the whole request; Stop and logout end it too.
-    const FetchGuardScope fetch_guard(kAssistantBudgetTicks, FetchCancelSeq());
+    FetchGuardScope fetch_guard(kAssistantBudgetTicks, FetchCancelSeq());
     if (!fetch_guard.Armed())
         return false;
 
@@ -7716,19 +7724,30 @@ bool BrowserRemoteLlmTransport(const RemoteLlmRequest& req, char* respBuf, u32 r
         sent += static_cast<u32>(w);
     }
 
+    // The server says nothing while the model thinks. Only from here on: a
+    // handshake keeps the usual 30 s limit.
+    fetch_guard.AllowSilence(kAssistantBudgetTicks);
+
     u32 rawGot = 0u;
     char* rawBuf = static_cast<char*>(mm::KMalloc(respCap + 1024u));
     if (ok && rawBuf != nullptr)
     {
-        while (rawGot < respCap + 1024u)
+        // Half a reply is not a reply. A whole one is taken at once: a server
+        // may keep the connection open, or drop it without close_notify.
+        bool whole = false;
+        while (!whole && rawGot < respCap + 1024u)
         {
             const i64 r =
                 transport.read(transport.ctx, reinterpret_cast<u8*>(rawBuf + rawGot), (respCap + 1024u) - rawGot);
             if (r <= 0)
+            {
+                whole = r == 0 && AssistantHttpReplyEnd(rawBuf, rawGot) == AssistantReplyEnd::AtClose;
                 break;
+            }
             rawGot += static_cast<u32>(r);
+            whole = AssistantHttpReplyEnd(rawBuf, rawGot) == AssistantReplyEnd::Complete;
         }
-        ok = !BrowserFetchInterrupted(); // half a reply is not a reply
+        ok = whole && !BrowserFetchInterrupted();
     }
     else
     {
