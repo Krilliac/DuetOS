@@ -247,6 +247,8 @@ void PipePoolHostReset();
 void PipePoolHostCancelWaiters();
 void PipePoolHostClearCancel();
 void PipePoolHostSetUserCopyFault(bool fail_from_user, bool fail_to_user);
+/// Called once per user write, before its bytes are copied in; null for none.
+void PipePoolHostSetUserCopyHook(void (*hook)());
 void PipePoolHostSetAllocFail(bool fail_alloc);
 u32 PipePoolHostLiveCount();
 /// Tasks currently parked on slot `idx`'s read (readers == true) or write queue.

@@ -77,6 +77,7 @@ std::atomic<bool> g_host_cancel{false};
 std::atomic<bool> g_host_fail_copy_from_user{false};
 std::atomic<bool> g_host_fail_copy_to_user{false};
 std::atomic<bool> g_host_fail_alloc{false};
+std::atomic<void (*)()> g_host_copy_hook{nullptr};
 
 LockToken LockAcquire(PipeLock& lock)
 {
@@ -183,6 +184,8 @@ bool CopyPipeToUser(u64 user_dst, const void* src, u64 len)
 
 bool CopyPipeFromUser(void* dst, u64 user_src, u64 len)
 {
+    if (void (*hook)() = g_host_copy_hook.load(std::memory_order_acquire); hook != nullptr)
+        hook();
     if (g_host_fail_copy_from_user.load(std::memory_order_acquire) || user_src == 0)
         return false;
     std::memcpy(dst, reinterpret_cast<const void*>(static_cast<uptr>(user_src)), static_cast<size_t>(len));
@@ -1337,6 +1340,7 @@ void PipePoolHostReset()
     g_host_fail_copy_from_user.store(false, std::memory_order_release);
     g_host_fail_copy_to_user.store(false, std::memory_order_release);
     g_host_fail_alloc.store(false, std::memory_order_release);
+    g_host_copy_hook.store(nullptr, std::memory_order_release);
 
     u8* to_free[kPipePoolCap] = {};
     {
@@ -1393,6 +1397,11 @@ void PipePoolHostSetUserCopyFault(bool fail_from_user, bool fail_to_user)
 {
     g_host_fail_copy_from_user.store(fail_from_user, std::memory_order_release);
     g_host_fail_copy_to_user.store(fail_to_user, std::memory_order_release);
+}
+
+void PipePoolHostSetUserCopyHook(void (*hook)())
+{
+    g_host_copy_hook.store(hook, std::memory_order_release);
 }
 
 void PipePoolHostSetAllocFail(bool fail_alloc)
