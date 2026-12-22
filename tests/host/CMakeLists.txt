@@ -11424,6 +11424,7 @@ add_host_test(browser_omnibox_keys)
 add_host_test(browser_address_bar)
 target_sources(test_browser_address_bar PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/tab_strip.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/dock_surface.cpp"
 )
 host_kernel_function(browser_address_bar apps/browser.cpp "u32 StrLen" ab_str_len)
 host_kernel_function(browser_address_bar apps/browser.cpp "bool StrEqI" ab_str_eqi)
@@ -11447,6 +11448,46 @@ host_kernel_function(browser_address_bar apps/browser.cpp "bool StartQueuedNavig
 host_kernel_function(browser_address_bar apps/browser.cpp "void BrowserNewTab" ab_new_tab)
 host_kernel_function_optional(browser_address_bar apps/browser.cpp "void ResumeUrlEdit" ab_resume_url_edit)
 host_kernel_function_optional(browser_address_bar apps/browser.cpp "bool OpenPendingNewTabLocked" ab_open_pending_new_tab)
+# Third review: the History / Bookmarks lists, the bookmark, the lock and the tab switches.
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "void GoToAddress" ab_go_to_address)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "bool BarNamesSecurePage" ab_bar_names_secure_page)
+host_kernel_function(browser_address_bar apps/browser.cpp "ParsedUrl ParseUrl" ab_parse_url)
+host_kernel_function(browser_address_bar apps/browser.cpp "bool BookmarkContains" ab_bookmark_contains)
+host_kernel_function(browser_address_bar apps/browser.cpp "void BookmarkCurrent" ab_bookmark_current)
+host_kernel_function(browser_address_bar apps/browser.cpp "BrowserKeyState CurrentKeyState" ab_current_key_state)
+host_kernel_function(browser_address_bar apps/browser.cpp "bool ShowStartPage" ab_show_start_page)
+host_kernel_function(browser_address_bar apps/browser.cpp "bool BrowserFeedChar" ab_feed_char)
+host_kernel_function(browser_address_bar apps/browser.cpp "bool BrowserOnDoubleClick" ab_double_click)
+host_kernel_function(browser_address_bar apps/browser.cpp "void BrowserCloseTab" ab_close_tab)
+host_kernel_function(browser_address_bar apps/browser.cpp "void BrowserCycleTab" ab_cycle_tab)
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "void ActivateTab(u32 idx, bool save_outgoing_scroll)\n{"
+    "    StartFetch(tmp);\n}"
+    ab_activate_tab
+)
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "void ShowBlankTab()\n{"
+    "    SaveActiveTabRuntime(ActiveTabHandleId());\n}"
+    ab_show_blank_tab
+)
+# SaveActiveTabRuntime: the address a tab is saved under.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    TabRuntime* tr = FindOrAllocTabRuntime(tab_id);"
+    "    tr->url_len = address_len;"
+    ab_save_tab_address_span
+)
+# RenderWelcomePage: what it does to the tab's address and the bar.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    g_pages.SetUrl(ActiveTabHandleId(), \"duet://welcome\");"
+    "    g_state.last_fetch_failed = false;"
+    ab_welcome_span
+)
+# The toolbar painter: lock or globe beside the bar's text.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    const bool hasUrl = (g_state.url[0] != '\\0');"
+    "    const i32 iconX = static_cast<i32>(pill.x + 14U);"
+    ab_lock_span
+)
 # Reload and SyncActiveTabFromState have forward declarations, so they are cut by span.
 fuvm_extract_span(browser_address_bar apps/browser.cpp
     "void Reload()\n{"
@@ -11473,7 +11514,7 @@ fuvm_extract_span(browser_address_bar apps/browser.cpp
 # BrowserTick: what it starts once no navigation owns the fetch token.
 fuvm_extract_span(browser_address_bar apps/browser.cpp
     "    // An address entered while the previous page was loading: go there now."
-    "        return true;"
+    "    if (StartQueuedNavigationLocked() || opened_tab)\n        return true;"
     ab_tick_span
 )
 # DoFetch: the lines that commit the address a response landed on.

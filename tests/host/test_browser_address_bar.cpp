@@ -5,8 +5,11 @@
 // state they run on and stands in for the fetch worker. Second review: what a
 // navigation or a new tab that had to wait for a load does to the bar (R2-2,
 // R2-3), BrowserTick's lines that start them (R2-5), and a worker that cannot
-// be started (R2-6).
+// be started (R2-6). Third review: Enter in the History / Bookmarks list during
+// a load (R3-1), a session switch while something waits (R3-2), an address that
+// waits when the tab changes, the bookmark (R3-4, SV-1) and the lock (SV-2).
 
+#include "apps/browser/dock_surface.h"
 #include "apps/browser/key_route.h"
 #include "apps/browser/omnibox_classify.h"
 #include "apps/browser/page_source.h"
@@ -84,6 +87,36 @@ void JsDomContextDestroyForTab(duetos::u32)
 }
 } // namespace duetos::web
 
+namespace
+{
+bool g_sessionSwitched = false; // a shell `su` / `login` the desktop has not followed yet
+} // namespace
+
+namespace duetos::apps::browser
+{
+void BrowserResetForLogout();
+}
+
+namespace duetos::core
+{
+// The real one scrubs the desktop's state (the browser's hook is
+// BrowserResetForLogout) the first time it is used in a new session.
+bool LoginDesktopFollowSession()
+{
+    if (!g_sessionSwitched)
+        return false;
+    g_sessionSwitched = false;
+    duetos::apps::browser::BrowserResetForLogout();
+    return true;
+}
+} // namespace duetos::core
+
+namespace duetos::arch
+{
+void SerialWrite(const char*) {}
+void SerialWriteHex(duetos::u64) {}
+} // namespace duetos::arch
+
 namespace duetos::apps::browser
 {
 using duetos::i32;
@@ -107,6 +140,27 @@ constexpr u32 kToolbarH = 30;
 constexpr u32 kUrlBarH = 0;
 constexpr u32 kStatusRowH = 0;
 constexpr u32 kNoLink = 0xFFFFFFFFu;
+constexpr u32 kBookmarkCap = 32;
+constexpr u32 kRowH = 10;
+constexpr u32 kFooterH = 12;
+using duetos::drivers::input::kKeyArrowDown;
+using duetos::drivers::input::kKeyArrowUp;
+
+namespace priv
+{
+struct SpkiPin
+{
+};
+} // namespace priv
+
+struct ParsedUrl
+{
+    bool ok;
+    bool scheme_https;
+    char host[128];
+    u16 port;
+    char path[160];
+};
 
 enum class Mode : u8
 {
@@ -139,6 +193,36 @@ struct State
     const void* page_doc;
     u32 link_count;
     u32 focus_link;
+    i32 render_total_h;
+    u32 status_code;
+    bool page_redirected;
+    bool page_has_spki;
+    priv::SpkiPin page_leaf_spki;
+    char bookmarks[kBookmarkCap][kUrlCap];
+    u32 bookmark_count;
+    u32 list_selection;
+};
+
+// What a tab keeps while another one is active, as far as these tests look.
+struct TabRuntime
+{
+    u32 tab_id;
+    char url[kUrlCap];
+    u32 url_len;
+    char history[kHistoryCap][kUrlCap];
+    u32 history_count;
+    u32 history_idx;
+    bool last_fetch_failed;
+    bool render_ready;
+    const void* render_dl;
+    const void* page_ctx;
+    const void* page_doc;
+};
+
+struct FakePriv
+{
+    bool IsArmed() const { return false; }
+    void OnNavigation(bool) {}
 };
 
 void* TestAlloc(u64 bytes)
@@ -158,11 +242,18 @@ duetos::apps::LineEdit g_url_edit{};
 char g_queued_nav[kUrlCap] = {};
 bool g_new_tab_pending = false;
 bool g_logout_teardown_pending = false;
+TabRuntime g_tab_runtimes[kMaxTabs] = {};
+FakePriv g_priv;
+bool g_priv_confirm = false;
+i32 g_pending_restore_scroll_y = 0;
+DockSurface g_assistant;
+DockSurface g_library;
 
 // What the stand-ins saw.
+u32 g_bookmarkSaves = 0;
+bool g_windowShown = false; // BrowserClientRect has a window to report
 u32 g_welcomeRenders = 0;
 u32 g_tabRuntimeSaves = 0;
-std::string g_savedTabAddress; // the address the last SaveActiveTabRuntime kept for its tab
 std::string g_assistantQuestion;
 
 struct FakeAssistantSession
@@ -196,9 +287,15 @@ TabAccent AccentForUrl(const char*)
     return TabAccent::Native;
 }
 
-bool BrowserClientRect(u32*, u32*, u32*, u32*)
+bool BrowserClientRect(u32* cx, u32* cy, u32* cw, u32* ch)
 {
-    return false;
+    if (!g_windowShown)
+        return false;
+    *cx = 0;
+    *cy = 0;
+    *cw = 640;
+    *ch = 480;
+    return true;
 }
 
 u32 PrivRibbonH()
@@ -220,13 +317,93 @@ void CompleteDeferredLogoutTeardownLocked() {}
 
 void EnsureActiveTabVisible() {}
 
-// The address rule of the real one: outside an edit the bar is taken to be
-// the tab's address; during one the tab's record is.
+TabRuntime* FindTabRuntime(u32 tab_id)
+{
+    for (TabRuntime& tr : g_tab_runtimes)
+    {
+        if (tr.tab_id == tab_id)
+            return &tr;
+    }
+    return nullptr;
+}
+
+TabRuntime* FindOrAllocTabRuntime(u32 tab_id)
+{
+    TabRuntime* tr = FindTabRuntime(tab_id);
+    if (tr == nullptr)
+    {
+        tr = FindTabRuntime(0);
+        if (tr != nullptr)
+            tr->tab_id = tab_id;
+    }
+    return tr;
+}
+
+// The real lines that pick the address, then the rest of what is kept here.
 void SaveActiveTabRuntime(u32 tab_id)
 {
     ++g_tabRuntimeSaves;
-    const PageSource* page = (g_state.mode == Mode::UrlEdit) ? g_pages.Find(tab_id) : nullptr;
-    g_savedTabAddress = (g_state.mode != Mode::UrlEdit) ? g_state.url : ((page != nullptr) ? page->url : "");
+#include "ab_save_tab_address_span.inc"
+    std::memcpy(tr->history, g_state.history, sizeof(tr->history));
+    tr->history_count = g_state.history_count;
+    tr->history_idx = g_state.history_idx;
+    tr->last_fetch_failed = g_state.last_fetch_failed;
+    tr->render_ready = g_state.render_ready;
+    tr->render_dl = g_state.render_dl;
+    tr->page_ctx = g_state.page_ctx;
+    tr->page_doc = g_state.page_doc;
+}
+
+bool RestoreTabRuntime(u32 tab_id)
+{
+    const TabRuntime* tr = FindTabRuntime(tab_id);
+    if (tr == nullptr)
+        return false;
+    std::memcpy(g_state.url, tr->url, sizeof(g_state.url));
+    g_state.url_len = tr->url_len;
+    std::memcpy(g_state.history, tr->history, sizeof(g_state.history));
+    g_state.history_count = tr->history_count;
+    g_state.history_idx = tr->history_idx;
+    g_state.last_fetch_failed = tr->last_fetch_failed;
+    g_state.render_ready = tr->render_ready;
+    g_state.render_dl = tr->render_dl;
+    g_state.page_ctx = tr->page_ctx;
+    g_state.page_doc = tr->page_doc;
+    return tr->render_ready && tr->render_dl != nullptr;
+}
+
+void DestroyTabRuntime(u32 tab_id)
+{
+    g_pages.Drop(tab_id);
+    TabRuntime* tr = FindTabRuntime(tab_id);
+    if (tr != nullptr)
+        *tr = TabRuntime{};
+}
+
+void PrivBindingTeardownCurrent() {}
+
+bool MaybeReflowForDockChange()
+{
+    return false;
+}
+
+void RescanBookmarks() {}
+
+void SaveBookmarks()
+{
+    ++g_bookmarkSaves;
+}
+
+// Keys BrowserFeedChar hands on that these tests do not press.
+void HandleAssistantEditChar(char) {}
+void BrowserOpenLibraryBookmarks() {}
+void BookmarkRemoveSelected() {}
+void SaveDownload() {}
+void FocusCycleLink(bool) {}
+void FollowLink(u32) {}
+bool BrowserFeedArrow(u16)
+{
+    return true;
 }
 
 void FetchWorker(void*) {}
@@ -234,6 +411,7 @@ void FetchWorker(void*) {}
 void StartFetch(const char* url);
 void SyncActiveTabFromState(const char* title_override = nullptr);
 void BrowserNewTab();
+void ActivateTab(u32 idx, bool save_outgoing_scroll = true);
 bool OpenPendingNewTabLocked();
 void ResumeUrlEdit(const char* typed, const duetos::apps::LineEdit& was);
 
@@ -243,34 +421,20 @@ void ResumeUrlEdit(const char* typed, const duetos::apps::LineEdit& was);
 #include "ab_url_bar_commit.inc"
 #include "ab_enter_url_edit.inc"
 
+#include "ab_parse_url.inc"
+
 // The welcome page is rendered from a built-in document; what matters here is
 // the address it leaves behind.
 void RenderWelcomePage()
 {
-    g_pages.SetUrl(ActiveTabHandleId(), "duet://welcome");
-    StrCopyCap(g_state.url, kUrlCap, "duet://welcome");
-    g_state.url_len = StrLen(g_state.url);
-    g_state.mode = Mode::View;
+#include "ab_welcome_span.inc"
+    static const char kWelcome = 0;
+    g_state.render_ready = true;
+    g_state.render_dl = &kWelcome;
     ++g_welcomeRenders;
 }
 
-// A blank tab: no page, no address, the start page shows.
-void ShowBlankTab()
-{
-    SetMode(Mode::View);
-    g_state.last_fetch_failed = false;
-    g_state.render_ready = false;
-    g_state.render_dl = nullptr;
-    g_state.page_ctx = nullptr;
-    g_state.page_doc = nullptr;
-    g_state.link_count = 0;
-    g_state.focus_link = kNoLink;
-    g_pages.Drop(ActiveTabHandleId());
-    g_state.status[0] = '\0';
-    g_state.url[0] = '\0';
-    g_state.url_len = 0;
-}
-
+#include "ab_show_blank_tab.inc"
 #include "ab_sync_active_tab.inc"
 #include "ab_forget_queued.inc"
 #include "ab_navigate_to.inc"
@@ -280,6 +444,7 @@ void ShowBlankTab()
 #include "ab_open_pending_new_tab.inc"
 #include "ab_nav_back_forward.inc"
 #include "ab_reload.inc"
+#include "ab_go_to_address.inc"
 #include "ab_submit_url_bar.inc"
 #include "ab_cancel_url_bar.inc"
 #include "ab_url_bar_copy.inc"
@@ -292,13 +457,51 @@ void StartFetch(const char* url)
 {
     if (g_state.fetch_in_flight)
         return;
+    (void)core::LoginDesktopFollowSession();
 #include "ab_start_fetch_span.inc"
     g_state.stop_requested = false;
     g_state.fetch_in_flight = true;
 #include "ab_start_fetch_worker_span.inc"
 }
 
+#include "ab_activate_tab.inc"
 #include "ab_new_tab.inc"
+#include "ab_close_tab.inc"
+#include "ab_cycle_tab.inc"
+#include "ab_bookmark_contains.inc"
+#include "ab_bookmark_current.inc"
+#include "ab_show_start_page.inc"
+#include "ab_current_key_state.inc"
+#include "ab_feed_char.inc"
+#include "ab_double_click.inc"
+#include "ab_bar_names_secure_page.inc"
+
+// The toolbar painter's choice beside the bar's text: a lock (true) or the globe.
+bool LockShown()
+{
+    const bool urlFocused = g_state.mode == Mode::UrlEdit;
+    const Rect pill{};
+#include "ab_lock_span.inc"
+    (void)iconX;
+    return isHttps;
+}
+
+// What the real one does to the state these tests hold: nothing of the
+// previous user's stays.
+void BrowserResetForLogout()
+{
+    g_pages.Clear();
+    for (TabRuntime& tr : g_tab_runtimes)
+        tr = TabRuntime{};
+    const bool in_flight = g_state.fetch_in_flight;
+    g_state = State{};
+    g_state.fetch_in_flight = in_flight;
+    g_tabs = TabStrip{};
+    (void)g_tabs.AddTab("", "DuetOS - Home", TabAccent::Native);
+    g_queued_nav[0] = '\0';
+    g_new_tab_pending = false;
+    g_url_edit = duetos::apps::LineEdit{};
+}
 
 // BrowserTick once the fetch token is free: the real lines that start what
 // was asked for during the load.
@@ -407,7 +610,13 @@ void ResetBrowser()
     g_lastFetch.clear();
     g_jsContextsDestroyed = 0;
     g_tabRuntimeSaves = 0;
-    g_savedTabAddress.clear();
+    for (TabRuntime& tr : g_tab_runtimes)
+        tr = TabRuntime{};
+    g_assistant = DockSurface{};
+    g_library = DockSurface{};
+    g_bookmarkSaves = 0;
+    g_windowShown = false;
+    g_sessionSwitched = false;
     g_welcomeRenders = 0;
     g_assistantQuestion.clear();
     g_clipText.clear();
@@ -418,6 +627,13 @@ const char* TabAddress()
 {
     const PageSource* page = g_pages.Find(ActiveTabHandleId());
     return (page != nullptr) ? page->url : "";
+}
+
+// The address the tab at `index` was last saved under.
+const char* SavedAddress(u32 index)
+{
+    const TabRuntime* tr = FindTabRuntime(g_tabs.tabs[index].id);
+    return (tr != nullptr) ? tr->url : "";
 }
 
 bool WholeBarSelected()
@@ -837,7 +1053,7 @@ void TestNewTabDuringALoadOpensWhenTheLoadEnds()
     EXPECT_FALSE(UrlBar().HasSelection());
     EXPECT_STREQ(TabAddress(), "");
     EXPECT_STREQ(g_tabs.tabs[0].url, kSlowPage);
-    EXPECT_STREQ(g_savedTabAddress.c_str(), kSlowPage); // the tab that was left keeps its own address
+    EXPECT_STREQ(SavedAddress(0), kSlowPage); // the tab that was left keeps its own address
     EXPECT_EQ(g_fetchStarts, 2u);
     EXPECT_FALSE(Tick()); // opened once
 
@@ -869,7 +1085,7 @@ void TestAddressEnteredForATabThatHasNotOpenedYet()
     EXPECT_STREQ(g_tabs.tabs[0].url, kSlowPage);
     // The tab that was left is saved under its own address, not under the one
     // the bar was showing for the new tab.
-    EXPECT_STREQ(g_savedTabAddress.c_str(), kSlowPage);
+    EXPECT_STREQ(SavedAddress(0), kSlowPage);
     EXPECT_TRUE(g_state.mode == Mode::View);
     EXPECT_STREQ(g_state.url, "https://example.com");
 
@@ -884,7 +1100,7 @@ void TestAddressEnteredForATabThatHasNotOpenedYet()
     EXPECT_EQ(g_fetchStarts, 2u);
     EXPECT_STREQ(g_tabs.tabs[1].url, "https://example.com");
     EXPECT_STREQ(g_tabs.tabs[0].url, kSlowPage);
-    EXPECT_STREQ(g_savedTabAddress.c_str(), kSlowPage);
+    EXPECT_STREQ(SavedAddress(0), kSlowPage);
     EXPECT_TRUE(g_state.mode == Mode::View);
     WorkerBegins();
     WorkerLands("");
@@ -1008,6 +1224,256 @@ void TestWorkerThatCannotStartIsAFailedLoad()
     EXPECT_EQ(g_state.history_count, 2u);
 }
 
+// The user enters `address` while a page loads, and that load ends before
+// BrowserTick has run: the address still waits, the fetch token is free.
+void EnterDuringALoadThatEnds(const char* address)
+{
+    EnterUrlEdit();
+    Type(address);
+    Key(kKeyEnter);
+    WorkerFailsOrStops();
+}
+
+// R3-1: page A loaded, the next load failed, History open, F5 (its retry
+// starts, the list stays), Enter on A. Enter in the list is Enter in the bar:
+// the retry stops and A is loaded next. At no point may the bar say A while
+// the tab is on the other address with nothing on its way to A.
+void TestEnterInAListDuringALoadGoesThereNext()
+{
+    ResetBrowser();
+    Load(kPageA);
+    BeginLoad(kSlowPage);
+    WorkerFailsOrStops();
+    EXPECT_TRUE(BrowserFeedChar('h'));
+    EXPECT_TRUE(g_state.mode == Mode::History);
+    Reload();
+    EXPECT_EQ(g_fetchStarts, 3u);
+    EXPECT_STREQ(g_lastFetch.c_str(), kSlowPage);
+    WorkerBegins();
+
+    EXPECT_TRUE(BrowserFeedChar('\n'));
+    EXPECT_TRUE(g_state.mode == Mode::View);
+    EXPECT_TRUE(g_state.stop_requested);
+    EXPECT_EQ(g_fetchStarts, 3u); // one navigation at a time
+    WorkerFailsOrStops();
+    EXPECT_TRUE(Tick());
+    EXPECT_EQ(g_fetchStarts, 4u);
+    EXPECT_STREQ(g_lastFetch.c_str(), kPageA);
+    EXPECT_STREQ(TabAddress(), kPageA);
+    EXPECT_STREQ(g_state.url, TabAddress());
+
+    // Esc takes that Enter back: the bar names the tab's page again.
+    ResetBrowser();
+    Load(kPageA);
+    BeginLoad(kSlowPage);
+    WorkerFailsOrStops();
+    (void)BrowserFeedChar('h');
+    Reload();
+    WorkerBegins();
+    (void)BrowserFeedChar('\n');
+    Key(kKeyEsc);
+    WorkerFailsOrStops();
+    EXPECT_FALSE(Tick());
+    EXPECT_STREQ(TabAddress(), kSlowPage);
+    EXPECT_STREQ(g_state.url, TabAddress());
+
+    // With nothing loading the list goes there at once.
+    (void)BrowserFeedChar('h');
+    (void)BrowserFeedChar('\n');
+    EXPECT_STREQ(g_lastFetch.c_str(), kPageA);
+    EXPECT_STREQ(g_state.url, kPageA);
+    EXPECT_STREQ(TabAddress(), kPageA);
+}
+
+// The same for a double-click on a bookmark, which was dropped without a word.
+void TestDoubleClickOnABookmarkDuringALoadGoesThereNext()
+{
+    ResetBrowser();
+    BeginLoad(kSlowPage);
+    WorkerFailsOrStops();
+    StrCopyCap(g_state.bookmarks[0], kUrlCap, kPageB);
+    g_state.bookmark_count = 1;
+    EXPECT_TRUE(BrowserFeedChar('l'));
+    EXPECT_TRUE(g_state.mode == Mode::Bookmarks);
+    Reload();
+    WorkerBegins();
+    g_windowShown = true;
+    EXPECT_TRUE(BrowserOnDoubleClick(20, kTabStripH + kToolbarH + 4 + kRowH * 2 + 1));
+    EXPECT_TRUE(g_state.mode == Mode::View);
+    WorkerFailsOrStops();
+    EXPECT_TRUE(Tick());
+    EXPECT_STREQ(g_lastFetch.c_str(), kPageB);
+    EXPECT_STREQ(g_state.url, TabAddress());
+}
+
+// R3-2: a shell `su` changes the session while an address, or a new tab with
+// text in its bar, waits for a load. Both are the previous user's: nothing is
+// fetched and nothing of them is on screen in the new session.
+void TestNothingThatWaitedCrossesASessionSwitch()
+{
+    ResetBrowser();
+    BeginLoad(kSlowPage);
+    EnterUrlEdit();
+    Type("https://b.example/private");
+    Key(kKeyEnter);
+    EnterUrlEdit();
+    Type("half typed");
+    g_sessionSwitched = true;
+    WorkerFailsOrStops();
+    EXPECT_TRUE(Tick());
+    EXPECT_EQ(g_fetchStarts, 1u);
+    EXPECT_STREQ(g_state.url, "");
+    EXPECT_STREQ(TabAddress(), "");
+    EXPECT_TRUE(g_state.mode == Mode::View);
+    EXPECT_FALSE(Tick());
+
+    ResetBrowser();
+    BeginLoad(kSlowPage);
+    BrowserNewTab();
+    Type("private words");
+    g_sessionSwitched = true;
+    WorkerFailsOrStops();
+    EXPECT_TRUE(Tick());
+    EXPECT_EQ(g_tabs.count, 1u);
+    EXPECT_STREQ(g_state.url, "");
+    EXPECT_TRUE(g_state.mode == Mode::View);
+    EXPECT_FALSE(Tick());
+
+    // Nothing waits: the tick leaves the session to the first use, as before.
+    ResetBrowser();
+    Load(kPageA);
+    g_sessionSwitched = true;
+    EXPECT_FALSE(Tick());
+    EXPECT_TRUE(g_sessionSwitched);
+}
+
+// SV-1: an address waits for a load that has just ended, and the tab changes
+// before BrowserTick has run. It was entered for the tab that was left: it is
+// not loaded in another one, and the tab that was left is saved under the
+// address it was loading.
+void TestAWaitingAddressStaysWithItsTab()
+{
+    // Ctrl+Tab.
+    ResetBrowser();
+    Load(kPageA);
+    BrowserNewTab();
+    BeginLoad(kSlowPage);
+    EnterDuringALoadThatEnds("https://b.example");
+    BrowserCycleTab(/*reverse=*/false);
+    EXPECT_EQ(g_tabs.active, 0u);
+    EXPECT_STREQ(SavedAddress(1), kSlowPage);
+    EXPECT_FALSE(Tick());
+    EXPECT_EQ(g_fetchStarts, 2u);
+    EXPECT_STREQ(TabAddress(), kPageA);
+    EXPECT_STREQ(g_state.url, kPageA);
+    EXPECT_TRUE(g_state.render_ready);
+    // Back again: that tab loads its own address.
+    BrowserCycleTab(/*reverse=*/false);
+    EXPECT_EQ(g_tabs.active, 1u);
+    EXPECT_STREQ(g_lastFetch.c_str(), kSlowPage);
+
+    // Closing the tab.
+    ResetBrowser();
+    Load(kPageA);
+    BrowserNewTab();
+    BeginLoad(kSlowPage);
+    EnterDuringALoadThatEnds("https://b.example");
+    BrowserCloseTab();
+    EXPECT_EQ(g_tabs.count, 1u);
+    EXPECT_FALSE(Tick());
+    EXPECT_EQ(g_fetchStarts, 2u);
+    EXPECT_STREQ(TabAddress(), kPageA);
+    EXPECT_STREQ(g_state.url, kPageA);
+
+    // A new tab opened directly: blank, its bar focused.
+    ResetBrowser();
+    BeginLoad(kSlowPage);
+    EnterDuringALoadThatEnds("https://b.example");
+    BrowserNewTab();
+    EXPECT_STREQ(SavedAddress(0), kSlowPage);
+    EXPECT_FALSE(Tick());
+    EXPECT_EQ(g_fetchStarts, 1u);
+    EXPECT_STREQ(TabAddress(), "");
+    EXPECT_TRUE(g_state.mode == Mode::UrlEdit);
+
+    // Home and the welcome page: the user has gone elsewhere since.
+    ResetBrowser();
+    BeginLoad(kSlowPage);
+    EnterDuringALoadThatEnds("https://b.example");
+    ShowBlankTab();
+    EXPECT_FALSE(Tick());
+    EXPECT_EQ(g_fetchStarts, 1u);
+    ResetBrowser();
+    BeginLoad(kSlowPage);
+    EnterDuringALoadThatEnds("https://b.example");
+    RenderWelcomePage();
+    EXPECT_FALSE(Tick());
+    EXPECT_EQ(g_fetchStarts, 1u);
+    EXPECT_STREQ(g_state.url, "duet://welcome");
+}
+
+// SV-1 / R3-4: a bookmark is the tab's address, not one that only waits, and
+// not what is left of a session that has just ended.
+void TestBookmarkIsTheTabsAddress()
+{
+    ResetBrowser();
+    BeginLoad(kPageA);
+    EnterDuringALoadThatEnds("https://b.example");
+    EXPECT_TRUE(BrowserFeedChar('m'));
+    EXPECT_EQ(g_state.bookmark_count, 1u);
+    EXPECT_STREQ(g_state.bookmarks[0], kPageA);
+    EXPECT_EQ(g_bookmarkSaves, 1u);
+
+    ResetBrowser();
+    Load(kPageA);
+    g_sessionSwitched = true;
+    BookmarkCurrent();
+    EXPECT_EQ(g_state.bookmark_count, 0u);
+    EXPECT_EQ(g_bookmarkSaves, 0u);
+}
+
+// SV-2: the lock says the page on screen came over a verified connection from
+// the address beside it. Not while that is still to happen, nor after it
+// failed, nor beside an address that only waits.
+void TestLockStandsForALandedPage()
+{
+    ResetBrowser();
+    BeginLoad(kPageA);
+    EXPECT_FALSE(LockShown()); // loading
+    WorkerLands("");
+    EXPECT_TRUE(LockShown());
+    EnterUrlEdit();
+    EXPECT_FALSE(LockShown()); // text being edited
+    Key(kKeyEsc);
+    EXPECT_TRUE(LockShown());
+
+    BeginLoad("https://nosuch.invalid/");
+    WorkerFailsOrStops();
+    EXPECT_FALSE(LockShown()); // the error page
+
+    ResetBrowser();
+    BeginLoad("http://plain.example/");
+    EnterUrlEdit();
+    Type("https://b.example");
+    Key(kKeyEnter);
+    EXPECT_FALSE(LockShown()); // waiting, the load still running
+    WorkerFailsOrStops();
+    EXPECT_FALSE(LockShown());
+
+    // A page that has landed but whose load has not let go yet (its icon is
+    // being fetched), then does, before the waiting address starts.
+    ResetBrowser();
+    Load(kPageA);
+    g_state.fetch_in_flight = true;
+    EnterDuringALoadThatEnds("https://b.example");
+    EXPECT_STREQ(g_state.url, "https://b.example");
+    EXPECT_FALSE(LockShown());
+
+    ResetBrowser();
+    Load("http://plain.example/");
+    EXPECT_FALSE(LockShown());
+}
+
 } // namespace
 
 int main()
@@ -1032,6 +1498,12 @@ int main()
     TestNewTabRequestEdges();
     TestNewTabOpensAtOnceWhenNothingLoads();
     TestWorkerThatCannotStartIsAFailedLoad();
+    TestEnterInAListDuringALoadGoesThereNext();
+    TestDoubleClickOnABookmarkDuringALoadGoesThereNext();
+    TestNothingThatWaitedCrossesASessionSwitch();
+    TestAWaitingAddressStaysWithItsTab();
+    TestBookmarkIsTheTabsAddress();
+    TestLockStandsForALandedPage();
     g_pages.Clear();
     return ::duetos_host_test::finish_main("browser_address_bar");
 }

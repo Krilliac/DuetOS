@@ -164,6 +164,11 @@ void TestOmniboxRouting()
     // Two years, the earlier one first, are a range to look up, spaced or not.
     static constexpr const char* kYearRanges[] = {"2020 - 2024", "1990 - 2024", "1999 -2001"};
     ExpectRoutes(kYearRanges, OmniboxIntentKind::WebSearch, "be a web search");
+    // A date stays a date when it is typed with spaces (R3-3).
+    static constexpr const char* kSpacedDates[] = {
+        "2024 - 12 - 25", "2024 / 12 / 25", "25 / 12 / 2024", "12 / 25 / 2024", "2024 -12 -25", "1 - 2 - 2026?",
+    };
+    ExpectRoutes(kSpacedDates, OmniboxIntentKind::WebSearch, "be a web search");
 
     static constexpr const char* kAssistant[] = {
         "12*34",       "(16+8)*4",         "12 - 5",     "1 << 8",  "0xFF + 1",    "100 / 4",
@@ -176,7 +181,12 @@ void TestOmniboxRouting()
                                                     "-40 f to celsius "};
     ExpectRoutes(kTemperatures, OmniboxIntentKind::Assistant, "reach the assistant");
     // The later year first is a sum (an age), and so are other four-digit numbers.
-    static constexpr const char* kSums[] = {"2024 - 1990", "2020 - 20", "5000 - 6000", "2020 + 2024"};
+    static constexpr const char* kSums[] = {
+        "2024 - 1990", "2020 - 20", "5000 - 6000", "2020 + 2024",
+        // Three numbers that are no date: two signs, no such month and day, no year.
+        "2024 - 12 / 25", "2024 - 40 - 25", "2024 - 25 - 25", "2024 - 0 - 5", "100 - 12 - 25", "24 / 4 / 2",
+        "2024 - 12 - 25 - 1",
+    };
     ExpectRoutes(kSums, OmniboxIntentKind::Assistant, "reach the assistant");
 }
 
