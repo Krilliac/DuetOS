@@ -256,6 +256,40 @@ bool Folder(const Volume* v, const std::string& path)
            Fat32MkdirAtPath(v, (path + "/Inner").c_str()) && Put(v, path + "/Inner/two.txt", "2");
 }
 
+// Windows lets a long-name run cross a sector border; DuetOS does not write one.
+// "Docs" (alias DOCS) with its long-name slot last in the root's first sector
+// and its 8.3 record first in the second.
+bool FolderAcrossASectorBorder(const Volume* v)
+{
+    const RawVolume raw(g_disk.media);
+    const u64 lba = raw.ClusterLba(raw.root);
+    u8 first[512];
+    u8 second[512];
+    bool ok = true;
+    fat32_sparse::LoadSector(g_disk.media, lba, first);
+    for (u32 i = 0; ok && first[15 * 32] == 0; ++i) // empty files up to the last slot
+    {
+        ok = Put(v, "PAD" + std::to_string(i) + ".BIN", "");
+        fat32_sparse::LoadSector(g_disk.media, lba, first);
+    }
+    ok = ok && Folder(v, "Docs");
+    (void)Fat32ForgetVolume(0);
+    fat32_sparse::LoadSector(g_disk.media, lba, first);
+    fat32_sparse::LoadSector(g_disk.media, lba + 1, second);
+    ok = ok && second[11] == 0x0F && std::memcmp(second + 32, "DOCS~1     ", 11) == 0;
+    std::memcpy(second + 32, "DOCS       ", 11); // the alias Windows gives it
+    u8 sum = 0;
+    for (u32 i = 0; i < 11; ++i)
+        sum = static_cast<u8>(((sum & 1u) << 7) + (sum >> 1) + second[32 + i]);
+    second[13] = sum;
+    std::memcpy(first + 15 * 32, second, 32);
+    std::memcpy(second, second + 32, 32);
+    second[32] = 0xE5;
+    fat32_sparse::StoreSector(g_disk.media, lba, first);
+    fat32_sparse::StoreSector(g_disk.media, lba + 1, second);
+    return ok && Mount() != nullptr;
+}
+
 const std::vector<Scenario>& Scenarios()
 {
     static const std::vector<Scenario> all = {
@@ -286,6 +320,9 @@ const std::vector<Scenario>& Scenarios()
         {"letter case, short name to long name", [](const Volume* v) { return Folder(v, "DOCS") && FillRoot(v, 20); },
          "DOCS", "Docs"},
         {"letter case, long name to short name", [](const Volume* v) { return Folder(v, "Docs"); }, "Docs", "DOCS"},
+        {"letter case, long name in the sector before", FolderAcrossASectorBorder, "Docs", "DOCS"},
+        {"rename to the folder's own 8.3 alias", [](const Volume* v) { return Folder(v, "My folder"); }, "My folder",
+         "MYFOLD~1"},
     };
     return all;
 }
