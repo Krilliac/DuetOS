@@ -206,9 +206,10 @@ clear.
 
 All ops run in process context, polling-synchronous, and do not sleep
 across DMA. Three scratch buffers (`g_dir_scratch`, `g_set_scratch`,
-`g_write_scratch`) and the volume registry are guarded by
-`g_exfat_mutex` through `ExfatGuard`: a sleeping mutex, re-entrant for
-nested calls, bypassed only before the scheduler runs.
+`g_write_scratch`), the volume registry, the FAT sector cache, the chain
+position and the allocation hints are guarded by `g_exfat_mutex` through
+`ExfatGuard`: a sleeping mutex, re-entrant for nested calls, bypassed only
+before the scheduler runs.
 
 ## Capability / Privilege Surface
 
