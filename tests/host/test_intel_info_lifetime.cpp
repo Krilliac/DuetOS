@@ -245,6 +245,7 @@ bool ForcewakeGetForRing(const GpuInfo&)
     return true;
 }
 
+void ForcewakePutForRing(const GpuInfo&) {}
 void IntelRingUnstop(const GpuInfo&) {}
 
 u64 GgttInit(const GpuInfo&)

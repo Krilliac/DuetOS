@@ -206,6 +206,16 @@ bool StopAndQuiesceRcsRing(const GpuInfo& g)
     return true;
 }
 
+// Give the live ring up for the boot: stop it, let the GT sleep again, and
+// refuse every later submission. The ring pages stay allocated.
+void RetireRcsRing(const GpuInfo& g)
+{
+    (void)StopAndQuiesceRcsRing(g);
+    ForcewakePutForRing(g);
+    g_brought_up = false;
+    g_blt_color_fill_verified = false;
+}
+
 // Map the FUSE_STRAP DISPLAY_FUSE field (bits 0..3) to a coarse
 // display-version tag. Real i915 reads many more fuse bits; this
 // is just a boot-log breadcrumb so the operator sees that the
@@ -673,8 +683,8 @@ void Probe(GpuInfo& g)
     // Slice 1 precondition: real silicon power-gates the GT register
     // block, so hold forcewake on RENDER+GT (the two domains the RCS
     // 0x2000 block straddles) and un-stop the ring before programming
-    // it — otherwise the writes below are dropped on metal. Held for
-    // the boot. Reached only on a live Intel BAR0 (QEMU never gets
+    // it — otherwise the writes below are dropped on metal. Held while the
+    // ring lives; every path that gives it up releases both. Reached only on a live Intel BAR0 (QEMU never gets
     // here), and on a forcewake-ack miss the HEAD poll below still
     // reports the failure uniformly, so we don't early-return.
     ForcewakeGetForRing(g);
@@ -744,6 +754,7 @@ void Probe(GpuInfo& g)
         const u32 final_head = Mmio32(g, kIntelRcsHead);
         const u32 final_tail = Mmio32(g, kIntelRcsTail);
         const u32 final_ctl = Mmio32(g, kIntelRcsCtl);
+        ForcewakePutForRing(g);
         KBP_PROBE_V(::duetos::debug::ProbeId::kGpuRingBringupFail, final_head);
         KLOG_WARN_V("drivers/gpu/intel", "RCS ring head never caught tail (head)", final_head);
         KLOG_DEBUG_V("drivers/gpu/intel", "RCS final tail", final_tail);
@@ -959,9 +970,7 @@ u32 IntelBatchExecProbe(u32 cookie)
     {
         // Timeout: halt/disarm the RCS ring and quarantine the GGTT-mapped batch
         // page instead of freeing it while delayed GPU fetches may still target it.
-        (void)StopAndQuiesceRcsRing(g);
-        g_brought_up = false;
-        g_blt_color_fill_verified = false;
+        RetireRcsRing(g);
         QuarantineDma(batch);
         KLOG_WARN("drivers/gpu/intel",
                   "RCS batch-exec: HEAD did not catch TAIL; ring halted and batch DMA page quarantined");
@@ -1064,9 +1073,7 @@ u32 IntelBltColorFillProbe(u32 argb)
     {
         // Timeout: halt/disarm the RCS ring and quarantine the GGTT-mapped surface
         // page instead of freeing it while a delayed BLT write may still land.
-        (void)StopAndQuiesceRcsRing(g);
-        g_brought_up = false;
-        g_blt_color_fill_verified = false;
+        RetireRcsRing(g);
         QuarantineDma(surf);
         KLOG_WARN("drivers/gpu/intel",
                   "RCS blt-fill: HEAD did not catch TAIL; ring halted and surface DMA page quarantined");
@@ -1116,9 +1123,7 @@ bool IntelBltColorFill(const BltSurfaceDescriptor& surface, u32 x, u32 y, u32 wi
         // A timeout means the ring can no longer be trusted for this boot.
         // Halt the ring and disarm accelerated fills; callers continue with
         // their existing CPU implementation and no later operation is submitted.
-        (void)StopAndQuiesceRcsRing(*g_intel_info);
-        g_blt_color_fill_verified = false;
-        g_brought_up = false;
+        RetireRcsRing(*g_intel_info);
         KLOG_WARN("drivers/gpu/intel", "RCS blt-fill: serialized compose submission timed out; CPU fallback armed");
         return false;
     }
@@ -1215,6 +1220,7 @@ void IntelRcsRingSelfTest()
         arch::SerialWrite("[gpu/intel/rcs] selftest FAIL (ring online but MI_STORE_DWORD_IMM readback=");
         arch::SerialWriteHex(readback);
         arch::SerialWrite(")\n");
+        RetireRcsRing(*g_intel_info); // nothing may submit to a ring that drops commands
         return;
     }
 

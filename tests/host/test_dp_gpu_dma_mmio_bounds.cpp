@@ -372,6 +372,7 @@ bool ForcewakeGetForRing(const GpuInfo&)
 {
     return true;
 }
+void ForcewakePutForRing(const GpuInfo&) {}
 void IntelRingUnstop(const GpuInfo&) {}
 ::duetos::core::Result<void> IntelGscFwParse(const u8*, u32, IntelGscFwParsed*)
 {

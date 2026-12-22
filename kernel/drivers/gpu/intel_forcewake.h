@@ -200,15 +200,18 @@ bool ForcewakeGetWithPolicy(const GpuInfo& g, const ForcewakeDomain& d, bool use
 // meaningful on a live Intel device.
 bool ForcewakeGet(const GpuInfo& g, const ForcewakeDomain& d);
 
-// Release a forcewake domain (clears KERNEL). v0 ring bring-up never
-// calls this — forcewake is held for the boot — but it completes the
-// API for a future suspend/idle path.
+// Release a forcewake domain (clears KERNEL).
 void ForcewakePut(const GpuInfo& g, const ForcewakeDomain& d);
 
 // Acquire RENDER + GT (the two domains the RCS 0x2000 block spans) using
 // `IntelForcewakeProfile(g.device_id)`. Refuses unverified generations or
 // non-Intel/unmapped BAR0. Returns true iff both acked. Logs the outcome.
 bool ForcewakeGetForRing(const GpuInfo& g);
+
+// Release what ForcewakeGetForRing requested, acked or not. A working ring
+// holds both domains for the boot; whoever gives the ring up calls this after
+// its last ring register access, otherwise the GT never enters RC6.
+void ForcewakePutForRing(const GpuInfo& g);
 
 // Un-stop the RCS via RING_MI_MODE (masked-clear STOP_RING), then
 // bounded-poll until MODE_IDLE de-asserts. MMIO. Required before the
