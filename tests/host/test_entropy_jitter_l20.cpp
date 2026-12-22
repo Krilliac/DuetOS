@@ -1,12 +1,13 @@
 // test_entropy_jitter_l20.cpp — hosted unit test for the SP 800-90B TSC-jitter
 // entropy collector (kernel/util/random_jitter.cpp).
 //
-// Modes (selected at compile time because RandomCollectJitter is once-per-boot):
+// Modes (selected at compile time because RandomCollectJitter keeps per-boot state):
 //   L20_JITTER_MODE=1 : healthy variable delta stream -> seeded, >= 1024 samples
 //   L20_JITTER_MODE=2 : constant delta (stuck) -> not seeded, WARNs once
 //   L20_JITTER_MODE=3 : RCT trip (kRandomJitterRctCutoff identical deltas) -> not seeded
 //   L20_JITTER_MODE=4 : APT trip (first value dominates 512-sample window) -> not seeded
 //   L20_JITTER_MODE=5 : healthy stream with different seed -> output bytes differ from mode 1
+//   L20_JITTER_MODE=6 : stuck first run, healthy second run -> the retry seeds the pool
 
 #include "host_test_helper.h"
 
@@ -41,6 +42,9 @@ std::atomic<duetos::u64> g_fake_clock{100};
 std::atomic<duetos::u64> g_sample_idx{0};
 std::atomic<duetos::u64> g_tsc{1000};
 std::atomic<int> g_warns{0};
+#if L20_JITTER_MODE == 6
+std::atomic<bool> g_source_recovered{false}; // set after the failed first run
+#endif
 
 duetos::u64 NextScriptedDelta(duetos::u64 idx)
 {
@@ -49,6 +53,12 @@ duetos::u64 NextScriptedDelta(duetos::u64 idx)
     duetos::u64 z = (idx + 1ULL) * 0x9E3779B97F4A7C15ULL;
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return 1000ULL + ((z ^ (z >> 31)) & 0xFFFFULL);
+#elif L20_JITTER_MODE == 6
+    if (!g_source_recovered.load())
+        return 500ULL;
+    duetos::u64 z = (idx + 1ULL) * 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
     return 1000ULL + ((z ^ (z >> 31)) & 0xFFFFULL);
 #elif L20_JITTER_MODE == 2
     // Constant delta: stuck filter refuses every sample.
@@ -181,12 +191,26 @@ int main()
     EXPECT_FALSE(RandomCollectJitter());
     EXPECT_FALSE(RandomIsSeeded());
     EXPECT_TRUE(g_warns.load() >= 1);
+    // The boot calls it a second time; a source that stays stuck is refused
+    // again, and there is no third run.
+    EXPECT_FALSE(RandomCollectJitter());
+    const duetos::u64 sampled = g_sample_idx.load();
+    EXPECT_FALSE(RandomCollectJitter());
+    EXPECT_EQ(g_sample_idx.load(), sampled);
+    EXPECT_FALSE(RandomIsSeeded());
     return finish_main("entropy_jitter_l20_stuck");
 #elif L20_JITTER_MODE == 3
     EXPECT_FALSE(RandomCollectJitter());
     EXPECT_FALSE(RandomIsSeeded());
     EXPECT_TRUE(g_warns.load() >= 1);
     return finish_main("entropy_jitter_l20_rct");
+#elif L20_JITTER_MODE == 6
+    EXPECT_FALSE(RandomCollectJitter()); // before AuthInit: health tests refuse
+    EXPECT_FALSE(RandomIsSeeded());
+    g_source_recovered.store(true);
+    EXPECT_TRUE(RandomCollectJitter()); // later in the boot: fresh tests pass
+    EXPECT_TRUE(RandomIsSeeded());
+    return finish_main("entropy_jitter_l20_retry");
 #elif L20_JITTER_MODE == 4
     EXPECT_FALSE(RandomCollectJitter());
     EXPECT_FALSE(RandomIsSeeded());

@@ -4,7 +4,7 @@
 >
 > **Execution context:** Kernel — `Schedule()` runs after IRQ EOI or in `cli` cooperative paths
 >
-> **Maturity:** SMP-online — per-CPU runqueues, work-stealing, reschedule-IPI, cluster-aware wake placement, periodic active load balancer, SMT-aware placement, hybrid P/E-core bias, hard CPU affinity, MWAIT low-power idle; per-CPU runqueue locks with a per-CPU switch fast path, `g_sched_lock` still covers the blocking and exit paths
+> **Maturity:** SMP-online — per-CPU runqueues, work-stealing, reschedule-IPI, cluster-aware wake placement, periodic active load balancer, SMT-aware placement, hybrid P/E-core bias, hard CPU affinity, MWAIT low-power idle; per-CPU runqueue locks with a per-CPU switch fast path, both nested under the global `g_sched_lock`, which every switch still takes
 
 ## Overview
 
@@ -248,8 +248,9 @@ the current task to the tail and pop the head.
 **Lock granularity**: each per-CPU runqueue has its own lock
 (`g_runq_locks`), and stealing and balancing try-lock the peer. The
 per-CPU fast path of lock-split step 4 is in place
-(`SchedSetPercpuFastpath`, counters in `SchedPercpuFastpathStats`);
-`g_sched_lock` still covers the remaining paths.
+(`SchedSetPercpuFastpath`, counters in `SchedPercpuFastpathStats`), but
+it holds the local runqueue lock in addition to `g_sched_lock`: every
+switch still takes the global lock.
 
 **Lock-passing across `ContextSwitch`**: `Schedule()` holds
 `g_sched_lock` across the stack swap. The source CPU writes the
@@ -477,10 +478,11 @@ must transition `Ready` and re-enqueue.
 
 ## Known Limits / GAPs
 
-- **`g_sched_lock` is still taken on the remaining paths.** Per-CPU
+- **`g_sched_lock` is still taken on every switch.** Per-CPU
   runqueue locks (`g_runq_locks`, class `kLockClassSchedRunq`) bracket
-  every list mutation, and the step-4 per-CPU fast path is in place; the
-  blocking and exit paths still hand off under the global lock.
+  every list mutation, and the step-4 per-CPU fast path is in place, but
+  both nest under the global lock; the blocking and exit paths hand off
+  under the global lock alone.
   Wave 22 hardened the exit/reap handoff by
   draining `PerCpu::ctxsw_dying_task_to_zombie`, setting
   `Task::zombie_queued`, pushing onto `g_zombies`, and waking

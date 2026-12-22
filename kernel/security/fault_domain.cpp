@@ -138,11 +138,14 @@ FaultDomainId FaultDomainRegister(const char* name, Result<void> (*init)(), Resu
     d.restarting = 0;
     d.status_seq = 0;
     __atomic_store_n(&g_domain_count, cur_count + 1u, __ATOMIC_RELEASE);
-    arch::SerialWrite("[fault-domain] register id=");
-    arch::SerialWriteHex(id);
-    arch::SerialWrite(" name=");
-    arch::SerialWrite(name);
-    arch::SerialWrite("\n");
+    if (core::SerialTraceEnabled())
+    {
+        arch::SerialWrite("[fault-domain] register id=");
+        arch::SerialWriteHex(id);
+        arch::SerialWrite(" name=");
+        arch::SerialWrite(name);
+        arch::SerialWrite("\n");
+    }
     return id;
 }
 

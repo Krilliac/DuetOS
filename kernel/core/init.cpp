@@ -14,6 +14,7 @@
 #include "core/init.h"
 
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/timer.h"
 #include "core/panic.h"
 #include "diag/boot_observe.h"
 #include "log/klog.h"
@@ -168,7 +169,9 @@ Result<void> RunPhase(Phase phase)
         }
 
         KLOG_INFO_S("init", "invoke", "name", rec.name);
+        const u64 start_tsc = arch::TscRead();
         Result<void> r = rec.fn();
+        diag::BootStepRecord(rec.name, arch::TscRead() - start_tsc);
         ++rec.invoke_count;
         rec.ran_ok = r.has_value();
 

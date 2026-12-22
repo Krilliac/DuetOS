@@ -142,8 +142,14 @@ owns a single declarative manifest of nine userland programs
 autostarted) — replacing the hand-unrolled `SpawnElfFile` blocks that used
 to live inline in `boot_bringup.cpp`. `ServiceManagerStartAll()` (called
 from boot) spawns every `autostart` entry in manifest order through the
-canonical `core::Spawn*File` API and starts the `svcmon` supervisor task,
-which:
+canonical `core::Spawn*File` API and starts the `svcmon` supervisor task.
+Everything except `usershell` is a test program (the probes and the `netd`
+echo daemon): `core/boot_optins.h` lets only a test build
+(`kBootSelfTests`) start those at boot, so a release boot spawns no probe
+and runs no demo daemon; the authenticated bootstrap activation pass, which
+also carries `netd`, applies the same gate
+(`reason=test-build-only` in its report). `svc start <name>` still starts
+any of them. The supervisor:
 
 - polls liveness via `SchedProcessAlive(pid)` to track each service's
   state (`Running` → `Exited`). This walks the scheduler's *all-tasks*
@@ -161,7 +167,7 @@ The `svc` shell command drives the set at runtime (`list` for any user;
 service manifest governs (`netd`) gets capabilities and budgets no wider
 than its row (`ResolveCompatLaunch` in `service.cpp`); the others keep the
 trusted profile. All entries but one are oneshot (`Never`); **`netd`** — a resident TCP echo
-server on :7777 (`userland/native-apps/netd`, using the native-libc BSD
+server on 127.0.0.1:7777, loopback only (`userland/native-apps/netd`, using the native-libc BSD
 socket wrappers in `duet/socket.h`) — is the first `Always` entry, so the
 respawn path is exercised by a real resident process as well as by
 `ServiceManagerSelfTest`'s crash-loop-rate-limiter unit test. `netd`

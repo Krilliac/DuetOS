@@ -17,7 +17,7 @@
  *   - Repetition Count Test: kRandomJitterRctCutoff identical deltas in a row.
  *   - Adaptive Proportion Test: the first delta of a kRandomJitterAptWindow
  *     window recurs kRandomJitterAptCutoff times inside that window.
- * Either failure ends collection for this boot with nothing credited.
+ * Either failure ends that run with nothing credited.
  * A sample whose delta, 2nd or 3rd derivative is zero is 'stuck': it is
  * hashed but never counted toward the credit.
  *
@@ -30,8 +30,12 @@
  * restart/IID estimate, and a hypervisor can influence virtualized TSC timing;
  * revisit when EFI_RNG_PROTOCOL handoff lands via a direct UEFI loader.
  *
- * Context: kernel, boot task, once per boot (claimed atomically). Spins for
- * a few milliseconds; not IRQ-safe.
+ * Runs: at most kJitterMaxRuns per boot. The first runs before AuthInit, so
+ * before the timer and scheduler are up; a refused run is retried once later
+ * in the boot with fresh health-test state.
+ *
+ * Context: kernel, boot task (one run at a time, claimed atomically). Spins
+ * for a few milliseconds; not IRQ-safe.
  */
 
 #include "util/random.h"
@@ -64,17 +68,19 @@ constexpr u32 kJitterMemBytes = 64u * 1024u; // > typical 32 KiB L1D: misses int
 constexpr u32 kJitterMemAccesses = 256u;
 constexpr u32 kJitterMemStride = 67u;
 constexpr u32 kJitterStartupSamples = 1024u; // SP 800-90B 4.3 start-up test length
+constexpr u32 kJitterMaxRuns = 2u;           // before AuthInit, then before the deferred seals
 
-// Written only by the single claimed collection (g_jitter_claimed).
+// Both written only by the run that holds g_jitter_busy.
 volatile u8 g_jitter_mem[kJitterMemBytes];
-constinit u32 g_jitter_claimed = 0;
+constinit u32 g_jitter_runs = 0;
+constinit u32 g_jitter_busy = 0;
 
-u32 ClaimOnce()
+u32 SwapBusy(u32 value)
 {
 #if defined(_MSC_VER)
-    return std::atomic_ref<u32>(g_jitter_claimed).exchange(1u, std::memory_order_acq_rel);
+    return std::atomic_ref<u32>(g_jitter_busy).exchange(value, std::memory_order_acq_rel);
 #else
-    return __atomic_exchange_n(&g_jitter_claimed, 1u, __ATOMIC_ACQ_REL);
+    return __atomic_exchange_n(&g_jitter_busy, value, __ATOMIC_ACQ_REL);
 #endif
 }
 
@@ -169,15 +175,9 @@ bool HealthFeed(JitterHealth& h, u64 delta)
     return true;
 }
 
-} // namespace
-
-bool RandomCollectJitter()
+// One complete collection: fresh conditioner, health tests and counters.
+bool CollectJitterRun()
 {
-    if (RandomIsSeeded())
-        return false;
-    if (ClaimOnce() != 0u)
-        return false;
-
     crypto::Sha256Ctx ctx;
     crypto::Sha256Init(ctx);
     static constexpr u8 kDomain[8] = {'D', 'U', 'E', 'T', 'J', 'T', 'R', '1'};
@@ -217,7 +217,7 @@ bool RandomCollectJitter()
 
     if (!health_ok)
     {
-        KLOG_WARN("core/random", "TSC jitter failed the SP 800-90B health test; not credited this boot");
+        KLOG_WARN("core/random", "TSC jitter failed the SP 800-90B health test; not credited");
         KLOG_DEBUG_V("core/random", "jitter samples before health failure", taken);
         return false;
     }
@@ -233,6 +233,24 @@ bool RandomCollectJitter()
     {
         KLOG_INFO_V("core/random", "TSC jitter entropy credited; samples", taken);
     }
+    return seeded;
+}
+
+} // namespace
+
+bool RandomCollectJitter()
+{
+    if (RandomIsSeeded())
+        return false;
+    if (SwapBusy(1u) != 0u)
+        return false;
+    bool seeded = false;
+    if (g_jitter_runs < kJitterMaxRuns)
+    {
+        ++g_jitter_runs;
+        seeded = CollectJitterRun();
+    }
+    (void)SwapBusy(0u);
     return seeded;
 }
 

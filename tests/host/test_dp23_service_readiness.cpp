@@ -312,6 +312,12 @@ void TestBootReportOutcomesAndLineFormat()
                                                ServiceBootBlockReason::DependencyFailed);
     EXPECT_EQ(Line(restarted), std::string("service=displayd state=ready reason=serving"));
 
+    // A release boot leaves a test service alone: stopped by the pass with
+    // its reason, neither failed nor blocked.
+    const ServiceBootReportRow skipped =
+        Row("netd", ServiceTransitionPhase::Stopped, kServiceReadinessInitial, ServiceBootBlockReason::TestOnly);
+    EXPECT_EQ(Line(skipped), std::string("service=netd state=stopped reason=test-build-only"));
+
     // Bounded: truncates, stays NUL terminated, never overruns.
     char tiny[12];
     std::memset(tiny, 'X', sizeof(tiny));

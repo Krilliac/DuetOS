@@ -13,13 +13,15 @@ size_t print_fmt(const char* fmt, ...);
 size_t print_int(long v);
 ssize_t duet_stdio_host_write(int fd, const void* buf, size_t len);
 
-static char g_out[256];
+static char g_out[512];
 static size_t g_len;
 static size_t g_cap = sizeof(g_out) - 1u;
 static int g_failures;
+static int g_writes;
 
 ssize_t duet_stdio_host_write(int fd, const void* buf, size_t len)
 {
+    ++g_writes;
     if (fd != 1 || g_len + len > g_cap)
         return -1;
     memcpy(g_out + g_len, buf, len);
@@ -31,6 +33,7 @@ ssize_t duet_stdio_host_write(int fd, const void* buf, size_t len)
 static void reset(void)
 {
     g_len = 0;
+    g_writes = 0;
     g_cap = sizeof(g_out) - 1u;
     g_out[0] = '\0';
 }
@@ -93,7 +96,31 @@ int main(void)
     reset();
     g_cap = 2u;
     r = print_fmt("ab%lu", ULONG_MAX);
-    expect("write failure excluded", r, "ab");
+    expect("write failure excluded", r, "");
+
+    /* Longer than the internal buffer: everything still goes out, in order. */
+    {
+        char long_arg[400];
+        char want[405];
+        memset(long_arg, 'a', sizeof(long_arg) - 1u);
+        long_arg[sizeof(long_arg) - 1u] = '\0';
+        snprintf(want, sizeof(want), "<%s>\n", long_arg);
+        reset();
+        g_cap = sizeof(g_out) - 1u;
+        r = print_fmt("<%s>\n", long_arg);
+        expect("longer than the buffer", r, want);
+    }
+
+    /* One write per call: each write is a separate serial line fragment, and
+     * another process's output can land between two of them. */
+    reset();
+    r = print_fmt("[x] pid=%d rc=%x %s%c 100%%\n", 7, 0xCAFEu, "ok", '!');
+    expect("mixed line", r, "[x] pid=7 rc=cafe ok! 100%\n");
+    if (g_writes != 1)
+    {
+        fprintf(stderr, "FAIL one write per line: got %d writes\n", g_writes);
+        ++g_failures;
+    }
 
     if (g_failures == 0)
         printf("[libc-stdio-fmt] PASS\n");

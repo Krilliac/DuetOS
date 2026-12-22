@@ -42,6 +42,9 @@ Output options:
   --strict                  Exit 1 on warnings, safety-gated items, or missing
                             drivers (default exits 1 only on PANIC / [E] errors)
   -h, --help                Show this help
+
+Section 3 reads the PCIe device table, which a release boot writes to serial
+only with loglevel=d on the kernel command line.
 USAGE
     exit 2
 }
@@ -596,8 +599,13 @@ fi
     PCI_DEV_COUNT="$(gc '^[[:space:]]*pci[[:space:]]+(0x)?[0-9a-fA-F]+:(0x)?[0-9a-fA-F]+\.(0x)?[0-9a-fA-F]+|^[[:space:]]*[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9]|\[pci\].*([0-9a-fA-F]{4}:[0-9a-fA-F]{4}|vid=)')"
     ABOVE4G_BAR_COUNT="$(gc '\(m64\)>4g|>4 ?GiB|above[- ]4 ?GiB|BAR1_SIZE=0x[1-9a-fA-F][0-9a-fA-F]{8,}')"
     REBAR_COUNT="$(gc '(^|[[:space:]])rebar([[:space:]]|$)|ReBAR|Resizable BAR')"
-    echo "  detected PCIe device lines: ${PCI_DEV_COUNT}"
-    echo "  above-4GiB BARs: ${ABOVE4G_BAR_COUNT}   rebar_devices=${REBAR_COUNT}"
+    if [[ "${PCI_DEV_COUNT}" != "0" ]]; then
+        echo "  detected PCIe device lines: ${PCI_DEV_COUNT}"
+        echo "  above-4GiB BARs: ${ABOVE4G_BAR_COUNT}   rebar_devices=${REBAR_COUNT}"
+    else
+        # No table is not "no devices": a release boot writes it only at debug level.
+        echo "  detected PCIe device lines: none (table hidden, boot with loglevel=d)"
+    fi
     emit_lines 16 '^[[:space:]]*pci[[:space:]]+(0x)?[0-9a-fA-F]+:|^[[:space:]]*[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9]|\[pci\]|\[pci/|ECAM|\(m64\)>4g|>4 ?GiB|(^|[[:space:]])rebar([[:space:]]|$)|ReBAR|Resizable BAR'
 
     hr

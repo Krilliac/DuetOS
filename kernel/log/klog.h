@@ -201,6 +201,16 @@ void SetLogThreshold(LogLevel level);
 /// Current runtime threshold. Defaults to the compile-time floor.
 LogLevel GetLogThreshold();
 
+/// Whether the routine raw serial breadcrumbs (`[sched] created task`,
+/// `[as] ...`, `[acpi] step=`, device tables) are printed. They are Debug
+/// detail: on in debug builds, off in release until `loglevel=d` on the
+/// boot command line or `loglevel d` in the shell. Lines a harness waits
+/// for, warnings and errors are not gated by this.
+inline bool SerialTraceEnabled()
+{
+    return GetLogThreshold() <= LogLevel::Debug;
+}
+
 /// Post-emit hook — called once after every klog line is fully
 /// written to serial + tee. Used by the kernel shell to redraw
 /// its prompt + current input buffer on a fresh line so an

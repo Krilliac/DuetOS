@@ -520,6 +520,21 @@ class BaremetalReconClassificationTests(unittest.TestCase):
                 self.assertIn("SUMMARY: fatal=0  errors=0  warnings=0  safety_gated=0  missing_drivers=0", out)
                 self.assertIn("VERDICT: READY", out)
 
+    def test_a_hidden_pci_table_is_not_reported_as_zero_devices(self) -> None:
+        # A release boot writes the PCI table only with loglevel=d, so a
+        # capture without it says nothing about how many devices there are.
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "release.log"
+            log.write_bytes(b"[boot] DuetOS kernel reached long mode.\n[boot] All subsystems online.\n")
+            res = subprocess.run(
+                [shutil.which("bash"), RECON.as_posix(), "--log", log.as_posix()],
+                capture_output=True,
+                text=True,
+                cwd=ROOT,
+            )
+        self.assertIn("table hidden, boot with loglevel=d", res.stdout, res.stdout + res.stderr)
+        self.assertNotIn("detected PCIe device lines: 0", res.stdout)
+
     def test_panic_and_error_log_exits_1_and_reports_blocked(self) -> None:
         for strict in (False, True):
             with self.subTest(strict=strict):

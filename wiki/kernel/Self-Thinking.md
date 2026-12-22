@@ -222,10 +222,15 @@ to `/KERNEL.THK` on the FAT32 root volume:
 
 - **On install** (called from boot_bringup after FAT32 mount): read
   existing `KERNEL.THK` into the in-RAM "prior boot" buffer, then
-  delete + recreate with an empty header so the periodic flush
-  starts fresh.
-- **On every 6th kselfthink wake** (~6 s): rewrite `KERNEL.THK`
-  from the current causal ring.
+  replace it with an empty header so the periodic flush starts fresh.
+- **On every 30th kselfthink wake** (~30 s): replace `KERNEL.THK`
+  from the current causal ring, only if a record was added since the
+  last write. The new bytes are written and read back at
+  `KERNEL.THN` before the old file is touched
+  (`Fat32ReplaceAtPathPreservingOld`), and install reads `KERNEL.THN`
+  when a cut-off replace left no `KERNEL.THK`. The next write then
+  renames that copy to `KERNEL.THK` first; `KERNEL.THN` is deleted
+  only while `KERNEL.THK` exists.
 - **`selfthink prev`** displays the prior-boot ring restored at
   install time.
 
