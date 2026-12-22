@@ -793,7 +793,8 @@ void NextQueryDraws(u16 port)
     }
 }
 
-u32 g_releases = 0;             // of any spinlock
+int g_locks_held = 0;
+u32 g_releases = 0;             // how often the last held spinlock was released
 u32 g_act_at = 0;               // the release after which ...
 std::function<void()> g_action; // ... this runs once: another CPU between two critical sections
 
@@ -1026,9 +1027,10 @@ void TestManyNames()
 
 } // namespace
 
-void duetos::sync::HostSpinReleased()
+void duetos::sync::HostSpinHook(int held)
 {
-    if (++g_releases == g_act_at && g_action)
+    g_locks_held += held;
+    if (g_locks_held == 0 && ++g_releases == g_act_at && g_action)
         std::exchange(g_action, nullptr)();
 }
 

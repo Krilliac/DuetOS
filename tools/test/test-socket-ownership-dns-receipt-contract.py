@@ -104,11 +104,12 @@ class SocketOwnershipDnsReceiptContract(unittest.TestCase):
         resolve = case_body(self.block, "kSockOpResolveA")
         self.assertRegex(resolve, r"NetDnsResolveA\(iface_index, config\.dns, host, caller_pid,")
         blocking = read("net/dns_resolve.cpp")
-        self.assertIn("NetDnsQueryA(iface_index, resolver_ip, name, owner, &receipt)", blocking)
+        self.assertIn("NetDnsQueryA(iface_index, resolver_ip, name, owner, route, &receipt)", blocking)
         self.assertIn("NetDnsResultWait(receipt, ", blocking)
         receiptless_read = re.compile(r"NetDnsResult(?:Read|Wait)\(\s*\)")
         receiptless_query = re.compile(r"NetDnsQueryA\([^;()]*(\([^;()]*\)[^;()]*)*\)")
         for rel in (
+            "syscall/syscall.cpp",
             "net/dns_resolve.cpp",
             "shell/shell_network.cpp",
             "shell/shell_wget.cpp",
@@ -120,7 +121,9 @@ class SocketOwnershipDnsReceiptContract(unittest.TestCase):
             src = read(rel)
             # Whoever takes a receipt gives its place in the shared table back, on every way out.
             receipts = re.findall(r"DnsQueryReceipt (\w+) = [\w:]*kInvalidDnsQueryReceipt;", src)
-            self.assertTrue(receipts, rel)
+            # The system call leaves its lookup to NetDnsResolveA; a direct one there needs a receipt like any other.
+            if receiptless_query.search(src):
+                self.assertTrue(receipts, rel)
             for name in receipts:
                 self.assertRegex(src, rf"DnsQueryHold \w+\({name}\);", rel)
             self.assertIsNone(receiptless_read.search(src), rel)

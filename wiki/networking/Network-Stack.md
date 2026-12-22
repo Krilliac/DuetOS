@@ -685,6 +685,10 @@ and transaction id.
   answers can hold all six places and so delay or fail other processes' lookups for as long as they
   go on, but not the kernel's. One process alone holds at most four;
   a fifth name pushes out its own oldest lookup, which asks again after 100 ms, 400 ms and 1.6 s.
+  The name-resolution policy (`NetDnsRouteFor`) is asked once per lookup, not per retry, so counters
+  and encrypted exchanges are per lookup; a policy changed meanwhile applies from the next lookup on.
+- **Ports.** A lookup never draws a port whose UDP binding still exists, also not one that is just
+  being given back: it would share that binding and lose it.
 - **A lookup ends with its last waiter.** Receipts are counted per principal. `NetDnsQueryCancel`
   gives one back, and when nobody else waits, the query leaves the wire and its place is free at
   once. `DnsQueryHold` does that on every way out of a wait; a killed thread unwinds its system call
@@ -698,7 +702,8 @@ and transaction id.
   name and is not cached. mDNS ignores it: one host of many cannot speak for the others.
 - **Windows names for it.** `gethostbyname` and `getaddrinfo` map -EAGAIN and -ETIMEDOUT to
   WSATRY_AGAIN and the rest to WSAHOST_NOT_FOUND; `DnsQuery` returns DNS_ERROR_RCODE_SERVER_FAILURE,
-  ERROR_TIMEOUT or DNS_ERROR_RCODE_NAME_ERROR.
+  ERROR_TIMEOUT or DNS_ERROR_RCODE_NAME_ERROR. WinHTTP and WinINet map -ETIMEDOUT to their timeout
+  error (12002) and the rest to "name not resolved" (12007).
 
 `DnsCache` keeps 128 names with up to 4 addresses that take turns. An entry belongs to a lower-case
 name, a resolver, and one generation of one interface. It is filled only by `DnsOnUdp`, after the

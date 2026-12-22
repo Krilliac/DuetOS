@@ -720,8 +720,8 @@ inline constexpr bool DnsQueryReceiptIsValid(DnsQueryReceipt receipt)
 /// Receipt-bearing DNS query start on behalf of `owner` (a PID, or
 /// kDnsOwnerKernel). `*out_receipt` is invalidated first and receives the
 /// exact interface generation + transaction + owner only if the UDP binding
-/// is live, TX succeeds, and the transaction was not concurrently
-/// superseded. This is the required form for concurrent/restartable callers.
+/// is live and TX succeeds. It may already read superseded: the owner's other
+/// lookups can push it out at any time.
 ///
 /// `*out_receipt` must be initialised: a receipt still in it is given up, as by
 /// NetDnsQueryCancel, once the new one is taken. After false, its `kind` is
@@ -747,7 +747,14 @@ struct DnsRoute
     Ipv4Address answer{};
 };
 
-/// Called once per NetDnsQueryA, in the caller's task context, before any packet is built. May
+/// The two halves of NetDnsQueryA, for a caller that may ask more than once for one lookup (NetDnsResolveA): the route
+/// is decided once, so a retry neither counts nor starts an encrypted exchange again. May block, see DnsRouteFn.
+DnsRoute NetDnsRouteFor(const char* name, u64 owner);
+/// `route` must come from NetDnsRouteFor for the same name and lookup, never from the caller itself.
+bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, const DnsRoute& route,
+                  DnsQueryReceipt* out_receipt);
+
+/// Called once per lookup, in the caller's task context, before any packet is built. May
 /// block (a DoH exchange). `owner` is the query's principal (a PID or kDnsOwnerKernel).
 using DnsRouteFn = DnsRoute (*)(const char* name, u64 owner);
 

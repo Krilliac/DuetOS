@@ -8,9 +8,10 @@
 
 namespace duetos::sync
 {
-#if defined(DUETOS_HOST_SPIN_RELEASE_HOOK)
-// Defined by the test: called after every release, so that it can act between two critical sections.
-void HostSpinReleased();
+#if defined(DUETOS_HOST_SPIN_HOOK)
+// Defined by the test: called with +1 after every acquire and -1 after every release, so that it can act between two
+// critical sections.
+void HostSpinHook(int held);
 #endif
 // Field-for-field mirror of kernel/sync/spinlock.h's SpinLock.
 //
@@ -55,6 +56,9 @@ inline IrqFlags SpinLockAcquire(SpinLock& lock)
 #else
     (void)lock;
 #endif
+#if defined(DUETOS_HOST_SPIN_HOOK)
+    HostSpinHook(1);
+#endif
     return IrqFlags{0};
 }
 inline void SpinLockRelease(SpinLock& lock, IrqFlags)
@@ -65,8 +69,8 @@ inline void SpinLockRelease(SpinLock& lock, IrqFlags)
 #else
     (void)__atomic_fetch_add(&lock.now_serving, 1u, __ATOMIC_RELEASE);
 #endif
-#if defined(DUETOS_HOST_SPIN_RELEASE_HOOK)
-    HostSpinReleased();
+#if defined(DUETOS_HOST_SPIN_HOOK)
+    HostSpinHook(-1);
 #endif
 #else
     (void)lock;

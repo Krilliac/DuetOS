@@ -657,6 +657,16 @@ void UdpBindingUnbindExact(UdpBindingReceipt receipt)
     }
 }
 
+// A binding for `port` is live, or on its way out.
+bool UdpBindingExists(u16 port)
+{
+    const sync::SpinLockGuard guard(g_udp_lock);
+    for (const UdpBinding& binding : g_udp_bindings)
+        if ((binding.in_use || binding.closing) && binding.port == port)
+            return true;
+    return false;
+}
+
 void UdpBindingUnbindPort(u16 port)
 {
     UdpBindingReceipt receipt = kInvalidUdpBindingReceipt;
@@ -3322,12 +3332,14 @@ DnsSlot* DnsPickSlotLocked(u64 owner)
     return reusable;
 }
 
+// A slot gives up its port before the UDP binding goes, which happens without g_dns_lock. Until then the port is taken
+// too: a new query would get that same binding and lose it a moment later. Takes g_udp_lock inside g_dns_lock.
 bool DnsPortTakenLocked(u16 port, const DnsSlot* except)
 {
     for (const DnsSlot& slot : g_dns_slots)
         if (&slot != except && slot.src_port == port)
             return true;
-    return false;
+    return UdpBindingExists(port);
 }
 
 // Drop queries that are over their time. Before anything counts slots: they must not use up anybody's share.
@@ -3672,7 +3684,16 @@ void NetDnsSetRouteHook(DnsRouteFn fn)
     __atomic_store_n(&g_dns_route_hook, fn, __ATOMIC_RELEASE);
 }
 
-bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, DnsQueryReceipt* out_receipt)
+DnsRoute NetDnsRouteFor(const char* name, u64 owner)
+{
+    if (name == nullptr)
+        return DnsRoute{.kind = DnsRouteKind::Refused};
+    const DnsRouteFn route_hook = __atomic_load_n(&g_dns_route_hook, __ATOMIC_ACQUIRE);
+    return route_hook != nullptr ? route_hook(name, owner) : DnsRoute{};
+}
+
+bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, const DnsRoute& route,
+                  DnsQueryReceipt* out_receipt)
 {
     if (out_receipt == nullptr)
         return false;
@@ -3681,17 +3702,7 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
     DnsQueryReceipt older = *out_receipt;
     const DnsQueryHold give_up_older(older);
     *out_receipt = kInvalidDnsQueryReceipt;
-    if (name == nullptr)
-        return false;
-
-    // System name-resolution policy (net/name_resolver): every A lookup in the kernel passes
-    // through here, so this is where a name is kept off plaintext UDP/53. The hook may block (a
-    // DoH exchange), so it runs before the interface is pinned.
-    DnsRoute route{};
-    const DnsRouteFn route_hook = __atomic_load_n(&g_dns_route_hook, __ATOMIC_ACQUIRE);
-    if (route_hook != nullptr)
-        route = route_hook(name, owner);
-    if (route.kind == DnsRouteKind::Refused)
+    if (name == nullptr || route.kind == DnsRouteKind::Refused)
         return false;
 
     const InterfaceOperationGuard interface_guard(iface_index);
@@ -3896,10 +3907,20 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
         UdpBindingUnbindExact(failed_binding);
         DnsSignal();
     }
-    if (!sent || !still_current)
+    if (!sent)
         return false;
+    // No longer current: the owner's other lookups pushed it out meanwhile. The receipt then reads superseded, as it
+    // does when that happens a moment later.
     *out_receipt = DnsQueryReceipt{.binding = binding, .transaction = transaction, .owner = owner};
     return true;
+}
+
+bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, DnsQueryReceipt* out_receipt)
+{
+    // System name-resolution policy (net/name_resolver): every A lookup in the kernel asks it first, here or in
+    // NetDnsResolveA, so this is where a name is kept off plaintext UDP/53. The hook may block (a DoH exchange), so
+    // it runs before the interface is pinned.
+    return NetDnsQueryA(iface_index, resolver_ip, name, owner, NetDnsRouteFor(name, owner), out_receipt);
 }
 
 bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, DnsQueryReceipt* out_receipt)

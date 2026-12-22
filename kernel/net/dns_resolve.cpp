@@ -27,9 +27,13 @@ DnsResolveStatus NetDnsResolveA(u32 iface_index, Ipv4Address resolver_ip, const 
     DnsQueryReceipt receipt = kInvalidDnsQueryReceipt;
     const DnsQueryHold hold(receipt);
     DnsResolveStatus status = DnsResolveStatus::TryAgain;
+    // Once, and inside the budget: it may be a whole encrypted exchange.
+    const DnsRoute route = NetDnsRouteFor(name, owner);
+    if (route.kind == DnsRouteKind::Refused)
+        return DnsResolveStatus::NotSent;
     for (u32 attempt = 0; attempt < kMaxAttempts && left() != 0 && !sched::SchedCurrentTaskKillPending();)
     {
-        if (!NetDnsQueryA(iface_index, resolver_ip, name, owner, &receipt))
+        if (!NetDnsQueryA(iface_index, resolver_ip, name, owner, route, &receipt))
         {
             const bool busy = receipt.kind == DnsReceiptKind::Busy;
             status = busy ? DnsResolveStatus::TryAgain : DnsResolveStatus::NotSent;
