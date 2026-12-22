@@ -24,6 +24,26 @@ struct MousePacket;
 
 inline constexpr u32 kPointerAbsMax = 0xFFFF;
 
+// Devices may report any 32-bit motion. Sums and products of it saturate: a
+// wrapped one would send the cursor the opposite way.
+constexpr i32 ClampToI32(i64 value)
+{
+    constexpr i64 kMax = 0x7FFFFFFF;
+    constexpr i64 kMin = -kMax - 1;
+    return static_cast<i32>(value < kMin ? kMin : (value > kMax ? kMax : value));
+}
+
+constexpr i32 SaturatingAddI32(i32 a, i32 b)
+{
+    return ClampToI32(static_cast<i64>(a) + b);
+}
+
+/// Motion scaled by the pointer speed setting, 128 = unchanged.
+constexpr i32 ScalePointerMotion(i32 delta, u8 sensitivity)
+{
+    return ClampToI32(static_cast<i64>(delta) * sensitivity / 128);
+}
+
 /// Scale `raw` from the field's logical range to 0..kPointerAbsMax. False
 /// when the range is empty or `raw` is outside it: HID 1.11 6.2.2.5 calls
 /// that the null state (pen out of range, no contact), which is no position.
@@ -74,8 +94,8 @@ constexpr PacketT ResolveAbsolutePacket(PacketT p, u32 cursor_x, u32 cursor_y, u
 {
     if (!p.absolute || width == 0 || height == 0)
         return p;
-    p.dx += static_cast<i32>(PointerAbsToPixel(p.abs_x, width)) - static_cast<i32>(cursor_x);
-    p.dy += static_cast<i32>(PointerAbsToPixel(p.abs_y, height)) - static_cast<i32>(cursor_y);
+    p.dx = ClampToI32(static_cast<i64>(p.dx) + PointerAbsToPixel(p.abs_x, width) - cursor_x);
+    p.dy = ClampToI32(static_cast<i64>(p.dy) + PointerAbsToPixel(p.abs_y, height) - cursor_y);
     return p;
 }
 

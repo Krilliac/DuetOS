@@ -246,6 +246,15 @@ mis-resolves into a neighbour's arena slot (ML-08, CWE-682). Both are
 covered by the `[acpi/aml-eval]` boot self-test (incl. a nested-package
 case). (Security audit, 2026-06-07.)
 
+An object can also lead back to itself: `Name (_HID, _HID)`, two names that
+name each other, a method that calls itself, a package that holds itself, a
+computed region whose offset is one of its own fields. The limits that end
+this belong to the whole evaluation (`Arena` in `aml_eval.cpp`, numbers
+[above](#overview)). Hitting one fails the whole evaluation: no partial value
+comes out, also when the object sat inside a `Package`. An `Alias` is never
+followed. Covered by `tests/host/test_aml_eval_recursion.cpp` and
+`tests/fuzz/fuzz_aml_eval`.
+
 ## Rust Decoders
 
 [`kernel/acpi/acpi_rust/`](../../kernel/acpi/acpi_rust/) is a small Rust

@@ -9918,6 +9918,26 @@ host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void Keybo
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void KeyboardWakeReaderAfter" lg_fair_wake_after)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void KeyboardUnreadEvent" lg_fair_unread_event)
 
+# The keyboard reader against producers on other CPUs: an event that comes
+# between its look at the rings and its sleep, and the rings' cursors.
+add_host_test(ps2_reader_wakeup)
+add_test(NAME ps2_reader_wakeup_threads COMMAND test_ps2_reader_wakeup threads)
+set_tests_properties(ps2_reader_wakeup_threads PROPERTIES TIMEOUT 120)
+target_link_libraries(test_ps2_reader_wakeup PRIVATE Threads::Threads)
+if(NOT MSVC)
+    target_compile_options(test_ps2_reader_wakeup PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function)
+endif()
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constexpr u16 kDataPort = 0x60;" "constexpr u16 kStatusPort = 0x64;" ps2_wake_ports)
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constexpr u8 kStatusOutputFull = 1U << 0;" "constexpr u8 kStatusMouseData = 1U << 5;" ps2_wake_status)
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constexpr u64 kRingSize = 64;" "constinit u64 g_ring_tail = 0; // read cursor (task)" ps2_wake_ring)
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constinit util::SatU64 g_irqs_seen = 0;" "constinit util::SatU64 g_bytes_dropped = 0;" ps2_wake_stats)
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constinit bool g_command_waiting = false;" "constexpr u8 kKbdResend = 0xFE;" ps2_wake_command_state)
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constexpr u64 kInjectRingSize = 32;" "    ++g_inject_tail;\n    return true;\n}" ps2_wake_inject)
+host_kernel_function(ps2_reader_wakeup drivers/input/ps2kbd.cpp "void IrqHandler" ps2_wake_irq_handler)
+host_kernel_function(ps2_reader_wakeup drivers/input/ps2kbd.cpp "void KeyboardInjectEvent" ps2_wake_inject_event)
+host_kernel_function(ps2_reader_wakeup drivers/input/ps2kbd.cpp "u8 Ps2KeyboardRead" ps2_wake_read)
+host_kernel_function(ps2_reader_wakeup drivers/input/ps2kbd.cpp "::duetos::core::Result<void> Ps2KeyboardShutdown" ps2_wake_shutdown)
+
 # rdbs: the runtime checker's boot-sector baseline/scan skip RAM-backed block
 # devices (the exFAT self-test disk "ramexfat" keeps its FAT at LBA 1); a real
 # whole disk is still baselined, guarded and reported. CaptureMissingDiskBaselines
@@ -12876,6 +12896,29 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/acpi/pci_roots.cpp"
 )
 host_kernel_function(pci_rescan_gate drivers/pci/pci.cpp "void LoadRootBuses" pcirg_load_root_buses)
+
+# Firmware AML that leads the evaluator back into itself: one test per way in.
+add_host_test(aml_eval_recursion)
+# The test runs each case on a stack of about 4 MiB of its own.
+target_compile_definitions(test_aml_eval_recursion PRIVATE DUETOS_HOST_TEST=1
+    "DUETOS_AML_UNKNOWN_STACK_BUDGET=(2560u*1024u)")
+target_sources(test_aml_eval_recursion PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp")
+target_link_libraries(test_aml_eval_recursion PRIVATE Threads::Threads)
+set_tests_properties(aml_eval_recursion PROPERTIES TIMEOUT 120)
+foreach(_aml_case name_self name_pair package_self method_self name_method alias_self region_self name_chain
+        method_chain fan_out nested_loops deepest)
+    add_test(NAME aml_eval_recursion_${_aml_case} COMMAND test_aml_eval_recursion ${_aml_case})
+    set_tests_properties(aml_eval_recursion_${_aml_case} PROPERTIES TIMEOUT 60)
+endforeach()
+
+# The pointer events of a virtio-input device, any 32-bit value in them.
+add_host_test(virtio_input_pointer)
+target_compile_definitions(test_virtio_input_pointer PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_virtio_input_pointer PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function)
+endif()
+target_sources(test_virtio_input_pointer PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/keymaps.cpp")
+fuvm_extract_span(virtio_input_pointer drivers/virtio/virtio_input.cpp "using duetos::drivers::input::KeyboardInjectEvent;" "    ev.modifiers = ModMask(dev);\n    EmitEvent(ev);\n}" virtio_input_decoder)
 
 # c-dma-alias (review SV-2): the namespace counts as ready when its tables have
 # been walked, not when the walk starts.

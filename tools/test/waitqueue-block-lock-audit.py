@@ -82,7 +82,6 @@ SPIN_RE = re.compile(r"\b(?:SpinLockAcquire|SpinLockTryAcquire(?:For)?|SpinLock(
 # way; the gate exists so the count only ever goes down.
 BASELINE = {
     "kernel/diag/hung_task.cpp": 1,
-    "kernel/drivers/input/ps2kbd.cpp": 1,
     "kernel/drivers/input/ps2mouse.cpp": 1,
     "kernel/drivers/storage/nvme.cpp": 1,
     "kernel/drivers/usb/xhci_init.cpp": 1,

@@ -20648,3 +20648,13 @@ Rejected:
 - Treating every single-step `#DB` after a cut-short step as the debugger's: the kernel steps too, to put its own breakpoints back, and would lose that step.
 - Clearing `TF` in the saved frame at the stop: the frame may belong to a task that is not running, on a stack that only the scheduler knows.
 - Injecting `#BP` as a pending exception: WHP then refuses to run the vCPU (exit reason 5).
+
+### An AML evaluation has one budget, and hitting it refuses the whole evaluation (2026-12-22, n-audit-drivers)
+
+- Nesting, steps, delays and stack are counted for the evaluation as a whole, and the stack limit is measured, not derived from a depth. See [ACPI](../kernel/ACPI.md).
+
+Rejected:
+- Only raising the call depth for a Name: the operand, block and call limits still multiply to several times a task's stack, and a graph without a loop can run for years.
+- One depth limit small enough for the worst frame: the cost per level differs by a factor of five between the operators and between debug and release, so it would refuse real tables.
+- A list of the Names being evaluated, to refuse a loop at once: the depth and stack limits end it as well, and they also end what is deep without a loop.
+- Giving up only on the object that hit the limit: a `Package` would hand out a value with a hole in it.

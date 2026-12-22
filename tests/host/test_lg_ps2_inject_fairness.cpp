@@ -54,7 +54,7 @@ struct WaitQueue
 };
 // Both rings empty: the kernel would park the reader. Every test below
 // keeps something queued or a wake pending, so getting here is a failure.
-void WaitQueueBlock(WaitQueue*)
+bool WaitQueueBlockIfSequenceUnchanged(WaitQueue*, const u64*, u64)
 {
     std::fprintf(stderr, "FAIL: the reader would block (both rings empty)\n");
     std::exit(1);
@@ -66,7 +66,12 @@ duetos::u64 SchedNowTicks()
 {
     return g_ticks;
 }
-bool WaitQueueBlockTimeout(WaitQueue*, duetos::u64 ticks)
+enum class WaitQueueBlockResult
+{
+    Woken,
+    TimedOut
+};
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeout(WaitQueue*, const u64*, u64, u64 ticks)
 {
     if (g_during_wait != nullptr)
     {
@@ -74,10 +79,10 @@ bool WaitQueueBlockTimeout(WaitQueue*, duetos::u64 ticks)
         void (*const run)() = g_during_wait;
         g_during_wait = nullptr;
         run();
-        return true;
+        return WaitQueueBlockResult::Woken;
     }
     g_ticks += ticks;
-    return false;
+    return WaitQueueBlockResult::TimedOut;
 }
 } // namespace duetos::sched
 
