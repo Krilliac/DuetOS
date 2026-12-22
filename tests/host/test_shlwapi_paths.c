@@ -233,6 +233,9 @@ static void test_join_answers(void)
         {"C:\\a\\b", "sub\\..\\", "C:\\a\\b\\"},
         {"C:\\a\\b\\c", "..\\..\\", "C:\\a\\"},
         {"C:\\a", "..\\..\\", "C:\\"},
+        {"\\\\srv\\", "\\x", "\\\\srv\\x"},
+        {"\\\\srv", "\\x", "\\\\srv\\x"},
+        {"\\\\srv\\sh\\d", "\\x", "\\\\srv\\sh\\x"},
     };
     static const char* const kAppend[][3] = {
         {"C:\\a", "\\b", "C:\\a\\b"},

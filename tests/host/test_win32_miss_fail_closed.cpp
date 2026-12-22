@@ -73,6 +73,7 @@ int main()
     ExpectFails("NCrypt.dll", "NCryptOpenStorageProvider");
     ExpectFails("wintrust.dll", "WinVerifyTrust");
     ExpectFails("WINTRUST.dll", "WinVerifyTrustEx");
+    ExpectFails("wintrust.dll", "WTHelperCertCheckValidSignature"); // HRESULT, S_OK = "valid"
     // LONG, 0 = "within its validity period".
     ExpectFails("crypt32.dll", "CertVerifyTimeValidity");
     ExpectFails("CRYPT32.dll", "CertVerifyCRLTimeValidity");
@@ -83,6 +84,7 @@ int main()
     // would be used as a pointer.
     ExpectReturnsZero("wintrust.dll", "WTHelperProvDataFromStateData");
     ExpectReturnsZero("wintrust.dll", "CryptCATAdminAcquireContext");
+    ExpectReturnsZero("ncrypt.dll", "NCryptIsKeyHandle"); // BOOL: a status code would say TRUE
     ExpectReturnsZero("crypt32.dll", "CertOpenSystemStoreW");
     ExpectReturnsZero("user32.dll", "Foo");
     ExpectReturnsZero("bcryptprimitives.dll", "Foo");

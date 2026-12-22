@@ -32,6 +32,7 @@ struct PadShape
     bool dsm = true;
     int sta = 0x0F;
     u16 type_flags = 0;
+    Bytes cid = Str("PNP0C50");
 };
 
 // A PCI Express root with an Intel-style controller at 15.1 and a touchpad.
@@ -46,7 +47,7 @@ void BuildIntel(const PadShape& s)
     AddMethod("\\_SB_.PCI0.I2C1.FMCN", 0, Return(Pkg(0x12, Cat({{3}, Int(0x80), Int(0xE8), Int(30)}))));
     AddDevice("\\_SB_.PCI0.I2C1.TPD0");
     AddName("\\_SB_.PCI0.I2C1.TPD0._HID", Str("SYNA3602"));
-    AddName("\\_SB_.PCI0.I2C1.TPD0._CID", Str("PNP0C50"));
+    AddName("\\_SB_.PCI0.I2C1.TPD0._CID", s.cid);
     AddMethod("\\_SB_.PCI0.I2C1.TPD0._STA", 0, Return(Int(static_cast<u64>(s.sta))));
     const Bytes i2c = Cat({I2cSerialBus(s.address, 400000, s.source, 0x02, s.type_flags), EndTag()});
     AddMethod("\\_SB_.PCI0.I2C1.TPD0._CRS", 0,
@@ -101,6 +102,24 @@ void TestControllerNames()
         BuildIntel(s);
         EXPECT_EQ(I2cHidFindAcpiDevices(d, 4), 0u);
     }
+}
+
+// _CID as a list, whose ids may be strings or integers (ACPI 6.5, 6.1.2).
+void TestCompatibleIdLists()
+{
+    I2cHidAcpiDevice d[4];
+    const auto found = [&d](const Bytes& cid)
+    {
+        PadShape s;
+        s.cid = cid;
+        BuildIntel(s);
+        return I2cHidFindAcpiDevices(d, 4);
+    };
+    EXPECT_EQ(found(Pkg(0x12, Cat({{2}, Str("SYNA0000"), Str("PNP0C50")}))), 1u);
+    EXPECT_EQ(found(Pkg(0x12, Cat({{1}, Str("ACPI0C50")}))), 1u);
+    EXPECT_EQ(found(Pkg(0x12, Cat({{2}, Str("SYNA0000"), Int(kPnp0C50)}))), 1u);
+    EXPECT_EQ(found(Pkg(0x12, Cat({{2}, Str("SYNA0000"), Str("PNP0C5")}))), 0u);
+    EXPECT_EQ(found(Pkg(0x12, {0})), 0u);
 }
 
 // An AMD laptop: static resources, integer _CID, a memory-mapped controller.
@@ -207,6 +226,7 @@ int main()
 {
     TestIntelTouchpad();
     TestControllerNames();
+    TestCompatibleIdLists();
     TestAmdTouchpad();
     TestRefusals();
     TestDescriptorParser();

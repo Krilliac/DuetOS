@@ -126,6 +126,7 @@ class ThunkRowStubTests(unittest.TestCase):
             ("NCRYPT.dll", "NCryptVerifySignature"),
             ("wintrust.dll", "WinVerifyTrust"),
             ("wintrust.dll", "WinVerifyTrustEx"),
+            ("wintrust.dll", "WTHelperCertCheckValidSignature"),
             ("crypt32.dll", "CertVerifyTimeValidity"),
             ("Crypt32.dll", "CertVerifyCRLTimeValidity"),
         ):
@@ -136,7 +137,11 @@ class ThunkRowStubTests(unittest.TestCase):
             self.assertIn(", kOffMissLoggerStatus}", self.row(*GEN.parse_thunk_pin(pin)), pin)
 
     def test_other_imports_keep_the_zero_stub(self) -> None:
-        for dll, fn in (("user32.dll", "Bar"), ("wintrust.dll", "WTHelperProvDataFromStateData")):
+        for dll, fn in (
+            ("user32.dll", "Bar"),
+            ("wintrust.dll", "WTHelperProvDataFromStateData"),
+            ("ncrypt.dll", "NCryptIsKeyHandle"),
+        ):
             self.assertIn(", kOffMissLogger}", self.row(dll, fn), f"{dll}!{fn}")
 
 
