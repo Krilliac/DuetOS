@@ -24,7 +24,7 @@ static unsigned int g_exit_code;
 static unsigned char g_wire[8192];
 static unsigned int g_wire_len;
 static unsigned int g_wire_pos;
-static unsigned int g_max_read; /* most bytes one read returns */
+static unsigned int g_max_read;  /* most bytes one read returns */
 static unsigned int g_end_error; /* 0: TRUE with 0 bytes, as at the end of a file */
 static unsigned int g_reads_after_end;
 static unsigned int g_stdin_closes;
