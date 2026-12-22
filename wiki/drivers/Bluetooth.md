@@ -10,8 +10,10 @@
 
 Bluetooth on DuetOS lives at [`kernel/net/bluetooth/`](../../kernel/net/bluetooth/).
 USB (`btusb`, [bound automatically](USB.md#automatic-binding-network-and-bluetooth))
-and legacy-UART H:4 controllers attach to `bt_host`, which does LE scan,
-connect, SMP pairing and HID-over-GATT for keyboard, mouse and gamepad.
+and legacy-UART H:4 controllers hand HCI events and ACL data to `bt_host`, which
+runs the LE host: scanning, connecting, SMP pairing, GATT discovery and HID input
+for keyboard, mouse and gamepad. An admin drives it with the `bt` shell command.
+There is no Settings page yet.
 
 Limits: a UART controller is attached only by `bt uart`, bonds are lost
 at reboot, there is no H:5 or high-speed-UART / ACPI serdev support, SCO
@@ -19,17 +21,86 @@ is not bridged to audio, and none of it has been verified with a real
 radio.
 
 ```
-   userland radio control       (not yet wired; `bt` is a kernel shell verb)
+   `bt` shell command (admin; userland radio control is not wired)
               |
        bt_host            ----  kernel/net/bluetooth/bt_host.{h,cpp}
-              |                 (LE scan / connect, SMP, GATT, HOGP)
+              |                 (le_conn / l2cap / smp / gatt / hid / ssp / sco)
        HCI command codec  ----  kernel/net/bluetooth/hci.{h,cpp}
               |
        BtHciTransport     ----  btusb (USB) or btuart H:4 (COM2..COM4)
               |
-              v
           Bluetooth radio
 ```
+
+Everything a peer sends is untrusted, also before pairing. No input reaches the
+system from a link whose bond is not authenticated or approved by the user.
+
+## Connecting, scanning and pairing (LE)
+
+| Command | Effect |
+|---------|--------|
+| `bt scan` | Active scan; prints up to 16 nearby devices with address, type, signal and claimed name |
+| `bt connect <number \| address [public\|random]>` | Connect and pair; the number is the line of the last `bt scan` |
+| `bt devices` | Paired and connected devices, and what a running pairing waits for |
+| `bt confirm <handle> yes\|no`, `bt passkey <handle> <n>` | Answer a pairing |
+| `bt disconnect <handle>` | End a link; no automatic reconnect until the next `bt connect` |
+| `bt forget <address> [public\|random]` | Delete the bond (LE and classic) and end the link |
+
+All of these need admin, and so do `bt probe` and `bt uart`. Names come from strangers' radios: non-printable bytes
+are replaced, and a name proves nothing.
+
+**A connection attempt always ends.** LE Create Connection runs in the
+controller until a link forms or the host cancels it. `LeConnManager::Tick`
+cancels after 20 s (user) or 5 s (automatic), and gives up 2 s later if the
+answer to the cancel is lost.
+
+**Scan modes** (`UpdateScan` in `bt_host.cpp`, evaluated on every HCI event and
+250 ms timer tick):
+
+| Mode | When | Scan |
+|------|------|------|
+| Off | No trusted bond is waiting for its device | none, also right after attach |
+| Background | A trusted bond has no link and a link slot is free | passive, 30 ms of every 320 ms |
+| Discovery | 30 s after `bt scan` | active, 30 ms of every 60 ms |
+
+A bonded HID device reconnects on its next advert. A directed advert carries no
+AD data, so there the bond alone decides. An advertiser address can be copied:
+after an attempt that did not end in a trusted link, that bond's automatic
+reconnects wait 2 s, doubling up to 60 s (`BtReconnectBackoff`). A user's
+`bt connect` does not wait for that: it cancels an automatic attempt that is
+under way and starts when the controller has ended it, 2 s later at most.
+
+A scan the controller refuses, or does not answer, is started again every 2 s
+while it is needed (`LeConnManager::ScanCommandDone`).
+
+**A link that is being ended is never trusted again** (`DropLink`). Its input is
+revoked at once, later pairing and encryption events are ignored, and the
+disconnect is repeated until the command queue takes it. A link that forms after
+`bt forget` withdrew the automatic attempt is ended without pairing.
+
+**A lost bond is never replaced silently.** A device that was reset refuses the
+stored key, and so does a stranger using its address. The host drops the link,
+logs a warning that names `bt forget`, and keeps the bond until the user removes
+it.
+
+**Held input is released.** `BtHidUnregister` and `BtHidResetAll` emit the
+releases for every key still down, and `bt_host` sends a mouse packet without
+buttons when a mouse drops with one pressed.
+
+## What a peer can ask of us
+
+- **ATT requests** (CID 0x0004) are answered at any time from one read-only
+  table: GAP (Device Name `DuetOS`, Appearance) and GATT services, ATT_MTU 23.
+  Everything else gets an Error Response. A peer whose request stays open for
+  30 s stops sending, key reports included.
+- **Connection parameter updates** (L2CAP code 0x12 on CID 0x0005) are checked
+  against the HCI ranges, answered with 0x13 and applied with LE Connection
+  Update, one at a time per link. Mice and keyboards use this to save power.
+- **CID 0x0001** is the BR/EDR signalling channel. LE links get no answer on it;
+  on classic links a packet above the 48-octet signalling MTU gets one Command
+  Reject.
+- **Send queue.** All LE links share 32 ACL fragments (`LeAclFlow`). Three slots
+  stay free for every other handle, enough for the longest pairing PDU.
 
 ## File Layout
 
@@ -68,7 +139,8 @@ HCI command/event packet structure (Core Spec Vol 4 Part E).
 
 ### v0 command set
 
-The core builders and parsers cover this set:
+`hci.cpp` serialises and parses the bring-up set below. Connection commands
+are built in `le_conn.cpp`:
 
 | Opcode | OGF | OCF | Purpose |
 |--------|-----|-----|---------|
@@ -170,8 +242,8 @@ functions — so no bulk/HID/EP0 caller is perturbed. An adapter is
 claimed when it is enumerated, at boot or on hot-plug
 ([USB](USB.md#automatic-binding-network-and-bluetooth)); `bt probe`
 tries every device by hand. A successful bring-up attaches
-`bt_host`, which scans, connects, pairs over SMP and runs GATT (HOGP)
-discovery.
+`bt_host`, which registers the HID connection once GATT discovery has
+found the report handles.
 
 btusb binds to the xHCI device token it brought up through a
 `UsbClassGate` (`usb_class_gate.h`, same model as the USB NIC drivers
@@ -286,27 +358,37 @@ See [Rust Subsystems](../tooling/Rust-Subsystems.md).
 - The codec is stateless and reentrant. Any thread can build and parse
   packets concurrently as long as each has its own buffer.
 - The diagnostic layer is guarded by one spinlock.
-- `bt_host` serialises every entry point (transport RX tasks and API
-  callers) on one sleeping mutex: task context only, never IRQ. It
-  releases HCI commands per controller credit, and a `bt-host-timer`
-  task ticks the SMP timeout and the command watchdog.
+- `bt_host` serialises every entry point (the transport's RX tasks, the
+  250 ms `bt-host-timer` task and the shell) on one sleeping mutex
+  (`g_mu`): task context only, never IRQ. It releases HCI commands per
+  controller credit; the timer task drives the SMP timeout, the
+  connection deadline, the scan and the command watchdog.
 
 ## Capability Gates
 
-The HCI codec has no gate (pure arithmetic). `bt connect`, `confirm`,
-`passkey` and `uart` require an administrator shell line
-(`RequireAdmin`); there is no Bluetooth capability. `bt probe` has no
-administrator check today, although it powers the radio and starts an
-active LE scan. Automatic binding does the same for any adapter plugged
-in, but not while the sign-in screen is up.
+The HCI codec has no gate (pure arithmetic). There is no Bluetooth syscall and
+no Bluetooth capability: the only front-end is the kernel shell's `bt` command,
+and every subcommand that brings up a controller, scans, connects, answers a
+pairing or removes a bond needs admin (`RequireAdmin`). A user-mode front-end
+will need its own capability first. Automatic binding brings up any USB adapter
+that is plugged in, but not while the sign-in screen is up, and it does not
+scan.
 
 ## Known Limits / GAPs
 
 - **No automatic bind for UART controllers.** They need `bt uart`; USB
   adapters bind by themselves.
-- **Bonds are in memory only** and are lost at reboot.
-- **Never verified with a real radio.** The layers are boot self-tested
-  and host-tested.
+- **Not proven on real hardware.** No Bluetooth radio exists on the dev or CI
+  hosts. The host stack is tested against a fake controller
+  (`test_bt_host_security` and the other `test_bt_*` host tests) and by the boot
+  self-tests.
+- **Bonds live in memory only.** A reboot or unplugging the adapter forgets
+  every paired device.
+- **No Settings page**, and no inquiry or outgoing connection for classic
+  (BR/EDR) devices: `bt scan` finds LE devices only.
+- **A link can still hold every controller buffer.** The queue share above is
+  the host's queue. A connected peer that keeps its link alive but accepts no
+  data keeps the controller's LE ACL buffers busy until it is disconnected.
 - **SCO voice transport landed; HFP audio bridge still GAP.** `sco.{h,cpp}`
   and `btusb.{h,cpp}` now carry SCO packets over xHCI interface-1 isochronous
   endpoints (`ScoIsochReassembler`, `ScoIsochSegment`, `ScoManager::SendAudio`,

@@ -11591,6 +11591,18 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/btuart_link.cpp"
 )
 
+# `bt` shell command: which subcommands need admin.
+add_host_test(shell_bt_admin)
+target_compile_definitions(test_shell_bt_admin PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_shell_bt_admin PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_sources(
+    test_shell_bt_admin
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_bluetooth.cpp"
+)
+
 # L13b (btuart-unwired + db:s17:00 + gm:s28:00): real bt_host transport seam,
 # single-controller policy, BtHostDetach HID authorization teardown + generation
 # bump, and fail-closed LE encryption drop / failed key refresh.

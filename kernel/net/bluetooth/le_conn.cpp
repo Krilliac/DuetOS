@@ -205,6 +205,17 @@ u32 HciBuildLeSetEventMask(u8* out, u32 cap, u64 mask)
     return BuildCmd(out, cap, kOgfLeController, kOcfLeSetEventMask, p, 8u);
 }
 
+bool LeConnParamsValid(u16 interval_min, u16 interval_max, u16 latency, u16 timeout)
+{
+    if (interval_min < 0x0006u || interval_max > 0x0C80u || interval_min > interval_max)
+        return false;
+    if (latency > 0x01F3u || timeout < 0x000Au || timeout > 0x0C80u)
+        return false;
+    // Supervision timeout must exceed (1 + latency) * interval_max * 2.
+    const u32 min_to_ms = (1u + latency) * static_cast<u32>(interval_max) * 125u * 2u / 100u; // 1.25 ms units
+    return static_cast<u32>(timeout) * 10u > min_to_ms;
+}
+
 u32 HciBuildLeCreateConnection(u8* out, u32 cap, u16 scan_interval, u16 scan_window, const LeAddress& peer,
                                u8 own_addr_type, u16 interval_min, u16 interval_max, u16 latency, u16 timeout)
 {
@@ -213,13 +224,7 @@ u32 HciBuildLeCreateConnection(u8* out, u32 cap, u16 scan_interval, u16 scan_win
         return 0u;
     if (peer.type > 0x03u || own_addr_type > 0x03u)
         return 0u;
-    if (interval_min < 0x0006u || interval_max > 0x0C80u || interval_min > interval_max)
-        return 0u;
-    if (latency > 0x01F3u || timeout < 0x000Au || timeout > 0x0C80u)
-        return 0u;
-    // Supervision timeout must exceed (1 + latency) * interval_max * 2.
-    const u32 min_to_ms = (1u + latency) * static_cast<u32>(interval_max) * 125u * 2u / 100u; // 1.25 ms units
-    if (static_cast<u32>(timeout) * 10u <= min_to_ms)
+    if (!LeConnParamsValid(interval_min, interval_max, latency, timeout))
         return 0u;
     u8 p[25] = {};
     Put16(p + 0, scan_interval);
@@ -241,6 +246,20 @@ u32 HciBuildLeCreateConnection(u8* out, u32 cap, u16 scan_interval, u16 scan_win
 u32 HciBuildLeCreateConnectionCancel(u8* out, u32 cap)
 {
     return BuildCmd(out, cap, kOgfLeController, kOcfLeCreateConnectionCancel, nullptr, 0u);
+}
+
+u32 HciBuildLeConnectionUpdate(u8* out, u32 cap, u16 handle, u16 interval_min, u16 interval_max, u16 latency,
+                               u16 timeout)
+{
+    if (handle > 0x0EFFu || !LeConnParamsValid(interval_min, interval_max, latency, timeout))
+        return 0u;
+    u8 p[14] = {}; // the last four octets: min / max CE length 0, as in Create Connection
+    Put16(p, handle);
+    Put16(p + 2, interval_min);
+    Put16(p + 4, interval_max);
+    Put16(p + 6, latency);
+    Put16(p + 8, timeout);
+    return BuildCmd(out, cap, kOgfLeController, kOcfLeConnectionUpdate, p, sizeof(p));
 }
 
 u32 HciBuildDisconnect(u8* out, u32 cap, u16 handle, u8 reason)
@@ -302,7 +321,13 @@ void LeConnManager::Reset()
     listener_ = {};
     state_ = LeManagerState::Idle;
     scan_enabled_ = false;
+    scan_params_ok_ = false;
+    scan_cmds_pending_ = 0u;
+    scan_retry_at_ms_ = 0u;
     pending_peer_ = {};
+    now_ms_ = 0u;
+    attempt_since_ms_ = 0u;
+    attempt_timeout_ms_ = 0u;
     malformed_ = 0u;
     scan_seq_ = 0u;
     for (u32 i = 0u; i < kLeMaxScanResults; ++i)
@@ -334,11 +359,51 @@ bool LeConnManager::ConfigureController()
     return Send(cmd, n);
 }
 
+// Counted before Send: a transport that refuses the command at once reports its
+// failure from inside Send.
+bool LeConnManager::SendScanCommand(const u8* cmd, u32 len)
+{
+    ++scan_cmds_pending_;
+    if (Send(cmd, len))
+        return true;
+    --scan_cmds_pending_;
+    return false;
+}
+
+// Results arrive in the order the commands were sent, and a start is the
+// parameters followed by the enable. So the last enable says what the
+// controller does now, together with the parameters result before it.
+void LeConnManager::ScanCommandDone(u16 opcode, u8 status)
+{
+    if (scan_cmds_pending_ > 0u)
+        --scan_cmds_pending_;
+    if (opcode == HciOpcode(kOgfLeController, kOcfLeSetScanParameters))
+    {
+        scan_params_ok_ = (status == 0u);
+        return;
+    }
+    if (scan_cmds_pending_ != 0u || state_ != LeManagerState::Scanning || (status == 0u && scan_params_ok_))
+        return;
+    // scan_enabled_ stays set: if only the answer was lost, the scan runs, and
+    // the next start or connect has to stop it first.
+    state_ = LeManagerState::Idle;
+    scan_retry_at_ms_ = now_ms_ + kLeScanRetryDelayMs;
+    if (status == kHciStatusCommandDisallowed)
+    {
+        // The controller may still be busy with a connection attempt whose
+        // cancel was lost. Without one, this cancel does nothing.
+        u8 cmd[8];
+        (void)Send(cmd, HciBuildLeCreateConnectionCancel(cmd, sizeof(cmd)));
+    }
+}
+
 bool LeConnManager::StartScan(bool active, u16 interval, u16 window, bool filter_duplicates)
 {
     if (state_ == LeManagerState::Connecting || state_ == LeManagerState::Cancelling)
         return false;
     if (interval < 0x0004u || interval > 0x4000u || window < 0x0004u || window > interval)
+        return false;
+    if (now_ms_ < scan_retry_at_ms_)
         return false;
     u8 p[7];
     p[0] = active ? kLeScanTypeActive : kLeScanTypePassive;
@@ -350,15 +415,19 @@ bool LeConnManager::StartScan(bool active, u16 interval, u16 window, bool filter
     if (scan_enabled_ && !StopScan())
         return false;
     u32 n = BuildCmd(cmd, sizeof(cmd), kOgfLeController, kOcfLeSetScanParameters, p, 7u);
-    if (!Send(cmd, n))
+    if (!SendScanCommand(cmd, n))
         return false;
     const u8 en[2] = {1u, static_cast<u8>(filter_duplicates ? 1u : 0u)};
     n = BuildCmd(cmd, sizeof(cmd), kOgfLeController, kOcfLeSetScanEnable, en, 2u);
-    if (!Send(cmd, n))
-        return false;
+    // State first: the command may fail inside Send.
     scan_enabled_ = true;
     state_ = LeManagerState::Scanning;
-    return true;
+    if (!SendScanCommand(cmd, n))
+    {
+        scan_enabled_ = false;
+        state_ = LeManagerState::Idle;
+    }
+    return state_ == LeManagerState::Scanning;
 }
 
 bool LeConnManager::StopScan()
@@ -366,7 +435,7 @@ bool LeConnManager::StopScan()
     const u8 en[2] = {0u, 0u};
     u8 cmd[8];
     const u32 n = BuildCmd(cmd, sizeof(cmd), kOgfLeController, kOcfLeSetScanEnable, en, 2u);
-    if (!Send(cmd, n))
+    if (!SendScanCommand(cmd, n))
         return false;
     scan_enabled_ = false;
     if (state_ == LeManagerState::Scanning)
@@ -380,7 +449,7 @@ void LeConnManager::ClearScanResults()
         results_[i] = {};
 }
 
-bool LeConnManager::Connect(const LeAddress& peer, const LeConnParams& p)
+bool LeConnManager::Connect(const LeAddress& peer, const LeConnParams& p, u64 timeout_ms)
 {
     if (state_ == LeManagerState::Connecting || state_ == LeManagerState::Cancelling)
         return false;
@@ -394,11 +463,15 @@ bool LeConnManager::Connect(const LeAddress& peer, const LeConnParams& p)
         return false;
     if (scan_enabled_ && !StopScan())
         return false;
-    if (!Send(cmd, n))
-        return false;
+    // State first: a transport that refuses the command at once ends the
+    // attempt from inside Send.
     pending_peer_ = peer;
+    attempt_since_ms_ = now_ms_;
+    attempt_timeout_ms_ = timeout_ms;
     state_ = LeManagerState::Connecting;
-    return true;
+    if (!Send(cmd, n))
+        state_ = LeManagerState::Idle;
+    return state_ == LeManagerState::Connecting;
 }
 
 bool LeConnManager::CancelConnect()
@@ -412,7 +485,34 @@ bool LeConnManager::CancelConnect()
     // The controller answers with LE Connection Complete (status 0x02)
     // or, if the link won the race, a successful one.
     state_ = LeManagerState::Cancelling;
+    attempt_since_ms_ = now_ms_;
     return true;
+}
+
+void LeConnManager::AttemptFailed(u8 status)
+{
+    state_ = LeManagerState::Idle;
+    if (listener_.on_connect_failed != nullptr)
+        listener_.on_connect_failed(listener_.ctx, status);
+}
+
+void LeConnManager::Tick(u64 now_ms)
+{
+    now_ms_ = now_ms;
+    if (now_ms < attempt_since_ms_)
+        return;
+    const u64 elapsed = now_ms - attempt_since_ms_;
+    if (state_ == LeManagerState::Connecting && elapsed >= attempt_timeout_ms_)
+    {
+        // False when the command queue is full: still Connecting, so the
+        // next Tick tries again.
+        (void)CancelConnect();
+    }
+    else if (state_ == LeManagerState::Cancelling && elapsed >= kLeCancelTimeoutMs)
+    {
+        // The answer to the cancel was lost. Report what it would have said.
+        AttemptFailed(kHciStatusUnknownConnectionId);
+    }
 }
 
 bool LeConnManager::Disconnect(u16 handle, u8 reason)
@@ -422,6 +522,20 @@ bool LeConnManager::Disconnect(u16 handle, u8 reason)
     u8 cmd[8];
     const u32 n = HciBuildDisconnect(cmd, sizeof(cmd), handle, reason);
     return Send(cmd, n);
+}
+
+bool LeConnManager::UpdateConnection(u16 handle, u16 interval_min, u16 interval_max, u16 latency, u16 timeout)
+{
+    LeConnection* c = FindMut(handle);
+    if (c == nullptr || c->role != 0u || c->update_pending)
+        return false;
+    u8 cmd[20];
+    // Before Send: a transport that refuses the command at once clears it from
+    // inside Send, and no completion follows.
+    c->update_pending = true;
+    if (!Send(cmd, HciBuildLeConnectionUpdate(cmd, sizeof(cmd), handle, interval_min, interval_max, latency, timeout)))
+        c->update_pending = false;
+    return c->update_pending;
 }
 
 bool LeConnManager::StartEncryption(u16 handle, const u8 ltk[16], u16 ediv, const u8 rand[8])
@@ -643,6 +757,8 @@ bool LeConnManager::HandleLeMeta(const u8* params, u32 len)
             return true;
         }
         LeConnection* c = FindMut(static_cast<u16>(Get16(params + 2) & 0x0FFFu));
+        if (c != nullptr)
+            c->update_pending = false;
         if (c != nullptr && params[1] == 0u)
         {
             c->interval = Get16(params + 4);
@@ -724,6 +840,16 @@ bool LeConnManager::HandleEvent(const u8* evt, u32 len)
             listener_.on_encryption(listener_.ctx, h, p[0], enc_ok);
         return true;
     }
+    case kEvtCommandComplete:
+    {
+        // [0]=num_packets [1..2]=opcode [3]=status
+        const u16 opcode = (plen >= 4u) ? Get16(p + 1) : static_cast<u16>(0u);
+        if (opcode != HciOpcode(kOgfLeController, kOcfLeSetScanParameters) &&
+            opcode != HciOpcode(kOgfLeController, kOcfLeSetScanEnable))
+            return false;
+        ScanCommandDone(opcode, p[3]);
+        return true;
+    }
     case kEvtCommandStatus:
     {
         // [0]=status [1]=num_packets [2..3]=opcode
@@ -732,12 +858,30 @@ bool LeConnManager::HandleEvent(const u8* evt, u32 len)
             ++malformed_;
             return false;
         }
-        if (Get16(p + 2) == HciOpcode(kOgfLeController, kOcfLeCreateConnection) && p[0] != 0u &&
-            state_ == LeManagerState::Connecting)
+        if (p[0] != 0u && (Get16(p + 2) == HciOpcode(kOgfLeController, kOcfLeSetScanParameters) ||
+                           Get16(p + 2) == HciOpcode(kOgfLeController, kOcfLeSetScanEnable)))
         {
-            state_ = LeManagerState::Idle;
-            if (listener_.on_connect_failed != nullptr)
-                listener_.on_connect_failed(listener_.ctx, p[0]);
+            ScanCommandDone(Get16(p + 2), p[0]);
+            return true;
+        }
+        if (Get16(p + 2) == HciOpcode(kOgfLeController, kOcfLeConnectionUpdate) && p[0] != 0u)
+        {
+            // The event names no handle. Forgetting every pending update only
+            // means that one more may be sent.
+            for (u32 i = 0u; i < kLeMaxConnections; ++i)
+                conns_[i].update_pending = false;
+            return true;
+        }
+        if (Get16(p + 2) == HciOpcode(kOgfLeController, kOcfLeCreateConnection) && p[0] != 0u &&
+            (state_ == LeManagerState::Connecting || state_ == LeManagerState::Cancelling))
+        {
+            // Command Disallowed: the controller may still be busy with an
+            // attempt whose cancel was lost. Stop that one, or every later
+            // connect would be refused the same way.
+            u8 cmd[8];
+            if (p[0] == kHciStatusCommandDisallowed)
+                (void)Send(cmd, HciBuildLeCreateConnectionCancel(cmd, sizeof(cmd)));
+            AttemptFailed(p[0]);
             return true;
         }
         return false;
