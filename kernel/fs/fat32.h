@@ -105,12 +105,12 @@ struct Volume
     u32 fat_size_sectors;
     u32 total_sectors;
     u32 root_cluster;
-    u32 data_start_sector; // LBA (within the partition) of cluster 2
-    u32 volume_id;         // BS_VolID serial (BPB offset 67)
-    char volume_label[12]; // BS_VolLab (BPB offset 71, 11 bytes), NUL-terminated
-    bool read_only;        // writes refused: a read-only mount, or a writable one that was stopped later
+    u32 data_start_sector;  // LBA (within the partition) of cluster 2
+    u32 volume_id;          // BS_VolID serial (BPB offset 67)
+    char volume_label[12];  // BS_VolLab (BPB offset 71, 11 bytes), NUL-terminated
+    bool read_only;         // writes refused: a read-only mount, or a writable one that was stopped later
     bool mounted_read_only; // read_only as it was at mount time (device write-protected, or a foreign mount)
-    u32 root_entry_count;  // filled count of root_entries below
+    u32 root_entry_count;   // filled count of root_entries below
     DirEntry root_entries[kMaxDirEntries];
 };
 
