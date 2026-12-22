@@ -337,13 +337,17 @@ things over COM1:
 It does not tell a ticker that composes on every pass from one that composes on
 changed passes: under TCG the CPU readout differs on nearly every pass.
 Exit 5 is a failed verdict (one `FAIL:` line per failure mode), 4 is a command
-whose output never parsed (or a login screen), 3 is `bringup-complete` never
-appearing. CI runs it as the `gfx-clean-smoke` job in `build.yml` (needs
-`build-debug`: the smoke boots with autologin=1, which release kernels will not
-honour) and uploads `gfx-clean.serial.log` on failure. `gfx stats` and
-`gfx recompose` are ungated because COM1 is never an admin line; bare `gfx`
-stays admin-only. `tools/test/test-gfx-clean-smoke-contract.py` pins the gates
-and runs the script's verdict against each failure mode.
+whose output never parsed or a guest sitting at the login screen (COM1 then
+types into the login form; the script reads the `[boot] login gate up` line),
+3 is `bringup-complete` never appearing. CI runs it as the `gfx-clean-smoke`
+job in `build.yml` (needs `build-debug`: the smoke boots with autologin=1,
+which release kernels will not honour) and uploads `gfx-clean.serial.log` on
+failure. `gfx stats` and `gfx recompose` are ungated because COM1 is never an
+admin line; bare `gfx` stays admin-only. Kernel log records can land in the
+middle of a reply, so the script cuts them out before it matches.
+`tools/test/test-gfx-clean-smoke-contract.py` pins the gates, runs the script's
+verdict against each failure mode and runs its driver against a fake COM1
+(login screen, replies cut in two).
 
 ## Screenshot Capture
 

@@ -36,7 +36,8 @@
 #   DUETOS_PRESET     build preset (default x86_64-debug; the boot uses autologin=1,
 #                     which release kernels will not honour)
 #   DUETOS_IDLE_SECS  idle window between the two gfx reads (default 65, minimum 65)
-#   DUETOS_BOOT_TIMEOUT  max secs to wait for bringup-complete (default 180)
+#   DUETOS_BOOT_TIMEOUT  max secs to wait for bringup-complete (default 480: the
+#                     debug kernel under TCG on a loaded host takes minutes)
 #   DUETOS_OVMF_CODE / DUETOS_OVMF_VARS  OVMF firmware overrides
 #
 # EXIT 0 = all three proven. Non-zero otherwise, with one FAIL line per failure
@@ -50,7 +51,7 @@ PRESET="${DUETOS_PRESET:-x86_64-debug}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 KERNEL_ELF="${BUILD_DIR}/kernel/duetos-kernel.elf"
 IDLE_SECS="${DUETOS_IDLE_SECS:-65}"
-BOOT_TIMEOUT="${DUETOS_BOOT_TIMEOUT:-180}"
+BOOT_TIMEOUT="${DUETOS_BOOT_TIMEOUT:-480}"
 OVMF_CODE="${DUETOS_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 OVMF_VARS_TEMPLATE="${DUETOS_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
 
@@ -192,10 +193,16 @@ STATS = re.compile(r"frames composed:\s+(\d+)\s.*?\(clean=(\d+)\s+partial=(\d+)\
                    r".*?ui-ticker passes:\s+(\d+)\s", re.S)
 RECOMPOSE = re.compile(r"recompose: composed=(\d+) clean=(\d+) partial=(\d+) full=(\d+)\s")
 BURST = 8
+# Kernel log records are written whole, but can land in the middle of a shell
+# reply (even between two digits): "[wall-clock] [t=...] ...newline".
+LOG_RECORD = re.compile(r"(?:\[\d{4}-\d\d-\d\dT[^\]\n]*\] )?\[t[=~]\d[^\n]*\n")
+# kernel/core/boot_bringup.cpp. At the login screen COM1 types into the login
+# form, so no command reaches the shell and nothing would answer.
+LOGIN_GATE = "[boot] login gate up"
 
 def command(line, pattern, tag):
-    """Send one COM1 command; return the pattern's integers. Log lines can split
-    the reply, so send it again if it does not parse."""
+    """Send one COM1 command; return the pattern's integers. A reply can still be
+    lost among other serial writes, so send it again if it does not parse."""
     for _ in range(3):
         with lock:
             mark = len(buf)
@@ -206,12 +213,13 @@ def command(line, pattern, tag):
         while time.time() < end:
             with lock:
                 chunk = bytes(buf[mark:]).decode("utf-8", "replace")
-            m = pattern.search(chunk)
+            if LOGIN_GATE in text():
+                print("FAIL: `%s` cannot run: the guest is at the login screen "
+                      "(autologin=1 not honoured; release kernels refuse it)" % line)
+                sys.exit(4)
+            m = pattern.search(LOG_RECORD.sub("", chunk))
             if m:
                 return [int(g) for g in m.groups()]
-            if "recompose refused" in chunk:
-                print("FAIL: `%s` refused: the desktop is still at the login screen" % line)
-                sys.exit(4)
             time.sleep(0.5)
     print("FAIL: `%s` output not parsed (%s)" % (line, tag))
     print("---- last 1500 chars on COM1 ----")

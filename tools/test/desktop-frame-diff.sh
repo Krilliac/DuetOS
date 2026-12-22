@@ -20,7 +20,8 @@
 # USAGE: tools/test/desktop-frame-diff.sh [out_dir]
 # ENV:   DUETOS_PRESET (x86_64-debug; release kernels refuse autologin=1)
 #        DUETOS_GAP_MS (1500)
-#        DUETOS_BOOT_TIMEOUT (200) DUETOS_SETTLE (12)
+#        DUETOS_BOOT_TIMEOUT (480: the debug kernel under TCG takes minutes)
+#        DUETOS_SETTLE (12)
 
 set -euo pipefail
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,7 +31,7 @@ BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 KERNEL_ELF="${BUILD_DIR}/kernel/duetos-kernel.elf"
 OUT_DIR="${1:-${BUILD_DIR}}"
 GAP_MS="${DUETOS_GAP_MS:-1500}"
-BOOT_TIMEOUT="${DUETOS_BOOT_TIMEOUT:-200}"
+BOOT_TIMEOUT="${DUETOS_BOOT_TIMEOUT:-480}"
 SETTLE="${DUETOS_SETTLE:-12}"
 OVMF_CODE="${DUETOS_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 OVMF_VARS_TEMPLATE="${DUETOS_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
