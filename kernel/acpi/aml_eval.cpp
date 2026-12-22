@@ -26,6 +26,7 @@
 #include "log/klog.h"
 #include "mm/page.h"
 #include "time/timekeeper.h"
+#include "web/stack_guard.h"
 
 #if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/cpu.h"
@@ -625,7 +626,17 @@ struct Arena
 {
     AmlValue nodes[kAmlArenaCap];
     u16 used = 0;
+    // Bounds of the whole evaluation. They live here, not in EvalState: every
+    // method call and every Name lookup starts a new EvalState, so a limit kept
+    // there starts again at zero (a Name that names itself recursed for ever).
+    u16 expr_depth = 0;          // TermArg operand recursion (ML-04)
+    u16 term_depth = 0;          // ExecTermList statement-block nesting
+    u32 steps = 0;               // statements and operands evaluated
+    u64 delay_left_ns = 0;       // Stall / Sleep time still allowed
+    bool stopped = false;        // a bound was hit: every level gives up
+    Arena();
     int Alloc() { return used < kAmlArenaCap ? int(used++) : -1; }
+    bool Step();
 };
 
 constexpr u8 kMaxCallDepth = 12;
@@ -636,6 +647,31 @@ constexpr u8 kMaxCallDepth = 12;
 constexpr u16 kMaxExprDepth = 64;
 constexpr u16 kMaxTermDepth = 32;
 constexpr u8 kMaxRegionEvalDepth = 4u;
+// Real methods need a few thousand steps; a loop inside a loop, or methods
+// that call each other in a tree, would otherwise run for hours.
+constexpr u32 kMaxEvalSteps = 250'000u;
+// Longest total Stall + Sleep: _PTS and _WAK of real machines stay far below.
+constexpr u64 kMaxEvalDelayNs = 10'000'000'000ULL;
+// One nested call costs up to 12 KiB of frames between two checks.
+constexpr u64 kEvalStackMargin = 24u * 1024u;
+
+Arena::Arena() : delay_left_ns(kMaxEvalDelayNs) {}
+
+// Account for one statement or operand. False once the evaluation is over any
+// of its bounds; it then stays false, so that a caller which ignores a failed
+// operand cannot carry on.
+bool Arena::Step()
+{
+    if (stopped)
+        return false;
+    if (++steps > kMaxEvalSteps || web::WebStackExhausted(kEvalStackMargin))
+    {
+        stopped = true;
+        KLOG_ONCE_WARN_V("acpi/aml-eval", "evaluation stopped: too much work or too deep, steps", steps);
+        return false;
+    }
+    return true;
+}
 
 struct EvalState
 {
@@ -648,8 +684,6 @@ struct EvalState
     bool returned = false;
     bool brk = false;
     bool cont = false;
-    u16 expr_depth = 0;        // TermArg operand recursion depth (ML-04 guard)
-    u16 term_depth = 0;        // ExecTermList statement-block nesting depth guard
     u8 depth = 0;              // method-call recursion depth
     u8 region_eval_depth = 0u; // per-evaluation computed OperationRegion depth guard
 
@@ -988,16 +1022,16 @@ struct ExprDepthGuard
 {
     EvalState& st;
     bool ok;
-    explicit ExprDepthGuard(EvalState& s) : st(s), ok(++s.expr_depth <= kMaxExprDepth) {}
-    ~ExprDepthGuard() { --st.expr_depth; }
+    explicit ExprDepthGuard(EvalState& s) : st(s), ok(++s.arena.expr_depth <= kMaxExprDepth && s.arena.Step()) {}
+    ~ExprDepthGuard() { --st.arena.expr_depth; }
 };
 
 struct TermDepthGuard
 {
     EvalState& st;
     bool ok;
-    explicit TermDepthGuard(EvalState& s) : st(s), ok(++s.term_depth <= kMaxTermDepth) {}
-    ~TermDepthGuard() { --st.term_depth; }
+    explicit TermDepthGuard(EvalState& s) : st(s), ok(++s.arena.term_depth <= kMaxTermDepth) {}
+    ~TermDepthGuard() { --st.arena.term_depth; }
 };
 
 // EvalTermArg — decode and evaluate one TermArg at p[pos], advance pos.
@@ -1457,6 +1491,13 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
             const u64 max_d = (ext == 0x21) ? (~0ULL / 1000ULL) : (~0ULL / 1000000ULL);
             const u64 ns = (d > max_d) ? ~0ULL : (ext == 0x21 ? d * 1000ULL : d * 1000000ULL);
             const u64 capped_ns = ns > 5'000'000'000ULL ? 5'000'000'000ULL : ns;
+            if (capped_ns > st.arena.delay_left_ns)
+            {
+                st.arena.stopped = true;
+                KLOG_ONCE_WARN_V("acpi/aml-eval", "evaluation stopped: Sleep / Stall total too long, ns", capped_ns);
+                return false;
+            }
+            st.arena.delay_left_ns -= capped_ns;
 #if !defined(DUETOS_HOST_TEST)
             // SpinDeadline, not `while (MonotonicNs() < deadline)`: a
             // frozen or absent clocksource must not hang the AML method.
@@ -1500,6 +1541,8 @@ bool ExecTermList(const u8* p, u32 len, u32 begin, u32 end, EvalState& st)
     {
         if (st.returned || st.brk || st.cont)
             return true;
+        if (!st.arena.Step())
+            return false;
         const u8 op = p[pos];
 
         if (op == 0xA4) // Return(TermArg)
