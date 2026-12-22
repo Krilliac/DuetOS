@@ -188,7 +188,6 @@ This is the *only* mechanically-sound shape of "emit a fix patch in response to 
 Current in-tree marker coverage is intentionally source-aware rather than blanket. The journal is fed from the actual runtime branches of:
 
 - GPU bring-up — `nvidia_gpu` GSP channel, Intel GSC manufacturing partitions.
-- DuetFS emulator probe gating.
 - iwlwifi legacy RBD encoding + TFD DMA upload.
 - virtio transport — unprobed scsi/input/socket device classes (carries `cls_idx`/`device_id` as ctx), virtio-blk single-in-flight request assumption, virtio-balloon inflate/deflate dispatch.
 - Security — RBAC role/membership tables that re-seed every boot (persistence pending a writable system FS).
