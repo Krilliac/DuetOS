@@ -19194,6 +19194,8 @@ Rejected:
 - `winhttp.dll` and `wininet.dll` share one response-head parser and body decoder
   (`userland/libs/common/duet_http_framing.h`). A connection that ends before the declared
   `Content-Length` or the last chunk is an error, never a short success.
+  Chunk framing has a limit too (4 KiB between two chunks, 64 KiB of trailer): it yields no body bytes and every
+  packet restarts the receive timeout, so without one a server could keep a single read from ever returning.
 - `SO_RCVTIMEO` / `SO_SNDTIMEO` are socket-layer state (`SocketSetRecvTimeout` / `SocketSetSendTimeout`),
   set through `kSockOpSetOpt` in milliseconds; an expired wait returns `-ETIMEDOUT`. Connect and resolve
   keep their fixed kernel limits.

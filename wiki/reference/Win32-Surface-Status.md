@@ -3017,7 +3017,8 @@ GAP: connect timeout ignored; response head capped at 4096 bytes.
 Caller header lengths are honoured
 (`-1` = NUL-terminated). `InternetReadFile` transparently decodes
 `Transfer-Encoding: chunked` responses (hex size lines, chunk
-extensions, inter-chunk + terminal CRLFs stripped) so the caller
+extensions, inter-chunk + terminal CRLFs stripped; more than 4 KiB of
+framing between two chunks or 64 KiB of trailer = 12152) so the caller
 only ever sees the entity body — matching the Win32 contract. This
 is exercised live: real google.com / example.com `200` responses
 are chunked, and the `smoke=browser` profile verifies the decoded
@@ -3070,7 +3071,8 @@ no synthesized response. Header lengths are honoured; a resend keeps
 
 The response head is read however the server splits it (64 KiB limit,
 12182). `ReadData` / `QueryDataAvailable` follow `Content-Length` and
-chunked framing (chunk framing is stripped); a body cut short or reset
+chunked framing (stripped; more than 4 KiB of it between two chunks or
+64 KiB of trailer = 12152); a body cut short or reset
 fails with 12030 instead of ending cleanly. `WinHttpSetTimeouts` and the
 `SEND_TIMEOUT` / `RECEIVE_TIMEOUT` options reach the socket (defaults
 30 s, expiry = 12002). CR / LF in a host, verb or path is refused (87).

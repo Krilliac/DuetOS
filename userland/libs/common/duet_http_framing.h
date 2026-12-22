@@ -16,6 +16,12 @@
 /* Whole head, interim 1xx blocks included (WinHTTP's documented default
  * for WINHTTP_OPTION_MAX_RESPONSE_HEADER_SIZE). */
 #define DUET_HTTP_MAX_HEAD_BYTES 65536u
+/* Chunked framing between two pieces of data: the CRLF after a chunk and the
+ * next size line with its extension. The trailer may be as long as a head.
+ * Framing never ends a read by itself and the receive timeout starts again
+ * with every packet, so without a limit a server that keeps sending it would
+ * keep the caller in one read forever. */
+#define DUET_HTTP_MAX_CHUNK_LINE_BYTES 4096u
 /* Kept per header line. Only the status line, Content-Length and
  * Transfer-Encoding are interpreted, and all three are short. */
 #define DUET_HTTP_LINE_CAP 128u
@@ -50,7 +56,8 @@ typedef struct
 typedef struct
 {
     unsigned long long remaining; /* bytes left of the entity or of the chunk */
-    unsigned long trailer_len;
+    unsigned long trailer_len;   /* of the current trailer line */
+    unsigned long framing_bytes; /* since the last data byte or the last chunk's size line */
     int mode;
     int done;
     int bad; /* malformed chunk framing */
@@ -206,6 +213,7 @@ static inline void duet_http_body_init(duet_http_body* b, const duet_http_head* 
 {
     b->remaining = 0;
     b->trailer_len = 0;
+    b->framing_bytes = 0;
     b->mode = DUET_HTTP_BODY_CLOSE;
     b->done = 0;
     b->bad = 0;
@@ -238,6 +246,12 @@ static inline int duet_http_body_close_is_end(const duet_http_body* b)
 /* One byte of chunk framing (size line, the CRLF after data, trailer). */
 static inline void duet_http_chunk_byte(duet_http_body* b, char c)
 {
+    const int trailer = b->chunk_state == DUET_HTTP_CHUNK_TRAILER;
+    if (++b->framing_bytes > (trailer ? DUET_HTTP_MAX_HEAD_BYTES : DUET_HTTP_MAX_CHUNK_LINE_BYTES))
+    {
+        b->bad = 1;
+        return;
+    }
     if (b->chunk_state == DUET_HTTP_CHUNK_SIZE)
     {
         if (c == '\n')
@@ -248,6 +262,7 @@ static inline void duet_http_chunk_byte(duet_http_body* b, char c)
                 b->chunk_state = b->remaining ? DUET_HTTP_CHUNK_DATA : DUET_HTTP_CHUNK_TRAILER;
             b->digits = 0;
             b->ext = 0;
+            b->framing_bytes = 0;
             return;
         }
         if (b->ext || c == '\r' || c == ' ' || c == '\t')
