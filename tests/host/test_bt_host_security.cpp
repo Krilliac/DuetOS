@@ -40,6 +40,8 @@ std::mutex g_spin_mu;
 std::mutex g_log_mu;
 std::atomic<u64> g_ticks{100u};
 std::atomic<u32> g_kbd_events{0u};
+duetos::drivers::input::MousePacket g_mouse_last{};
+u32 g_mouse_packets = 0u;
 std::atomic<u32> g_bdaddr_sentinel_logs{0u};
 std::string g_bdaddr_sentinel_transport;
 
@@ -132,7 +134,11 @@ void KeyboardInjectEvent(const KeyEvent&)
 {
     g_kbd_events.fetch_add(1u, std::memory_order_relaxed);
 }
-void MouseInjectPacket(const MousePacket&) {}
+void MouseInjectPacket(const MousePacket& p)
+{
+    g_mouse_last = p;
+    ++g_mouse_packets;
+}
 u32 GamepadConnect(const HidGamepadLayout*)
 {
     return 0xFFFFFFFFu;
@@ -1032,6 +1038,45 @@ void TestSignallingFloodStaysOnItsLink()
     BtHostDetach(t.Make());
 }
 
+// A button held while the link drops must not stay pressed.
+void TestHeldMouseButtonIsReleased()
+{
+    FakeTransport t;
+    const u8 bd[6] = {0x91u, 0x92u, 0x93u, 0x94u, 0x95u, 0x96u};
+    const u8 peer[6] = {0xF1u, 0xF2u, 0xF3u, 0xF4u, 0xF5u, 0xF6u};
+    // 5-button mouse with 8-bit X/Y/Wheel, no report ID.
+    const u8 map[] = {0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19,
+                      0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02,
+                      0x95, 0x01, 0x75, 0x03, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09,
+                      0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06, 0xC0, 0xC0};
+    EXPECT_TRUE(BtHostAttach(t.Make()));
+    t.AckQueuedCommands(bd);
+    for (u32 round = 0u; round < 2u; ++round)
+    {
+        const bool held = round == 0u;
+        const u16 h = static_cast<u16>(0x0049u + round);
+        const u8 addr[6] = {static_cast<u8>(peer[0] + round), peer[1], peer[2], peer[3], peer[4], peer[5]};
+        PairAndAuthorizeLink(t, h, bd, addr);
+        t.EmitEvent({kEvtNumberOfCompletedPackets, 5u, 1u, static_cast<u8>(h), 0x00u, 0x10u, 0x00u});
+        EXPECT_TRUE(BtHidRegisterLeKeyboard(h, 0x0010u).has_value());
+        EXPECT_TRUE(BtHidAttachReportMap(h, map, sizeof(map)));
+        EXPECT_TRUE(BtHidMapReportHandle(h, 0x0011u, 0u));
+        const u8 press[7] = {kAttHandleValueNotification, 0x11u, 0x00u, 0x01u, 0x05u, 0x00u, 0x00u};
+        const u8 release[7] = {kAttHandleValueNotification, 0x11u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+        g_mouse_packets = 0u;
+        (void)BtHidDeliverAttSdu(h, press, sizeof(press), false);
+        EXPECT_EQ(g_mouse_packets, static_cast<u32>(1u));
+        EXPECT_EQ(g_mouse_last.buttons, static_cast<u8>(1u));
+        if (!held)
+            (void)BtHidDeliverAttSdu(h, release, sizeof(release), false);
+        EmitDisconnection(t, h, 0x08u);                   // supervision timeout
+        EXPECT_EQ(g_mouse_packets, static_cast<u32>(2u)); // the release, sent exactly once
+        EXPECT_EQ(g_mouse_last.buttons, static_cast<u8>(0u));
+        EXPECT_EQ(g_mouse_last.dx, 0);
+    }
+    BtHostDetach(t.Make());
+}
+
 } // namespace
 
 int main()
@@ -1042,6 +1087,7 @@ int main()
     TestBondedDevicesReconnect();
     TestSpoofedReconnectBacksOff();
     TestSignallingFloodStaysOnItsLink();
+    TestHeldMouseButtonIsReleased();
     TestConcurrentAttachDetachAndEventsTsan();
     return ::duetos_host_test::finish_main("bt_host_security");
 }

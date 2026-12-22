@@ -559,6 +559,35 @@ void TestClassicWithMap()
     BtHidSetPointerSink(nullptr, nullptr);
 }
 
+// Keys held when the link (or the whole adapter) goes away are released.
+void TestHeldKeysReleasedOnDisconnect()
+{
+    constexpr u16 kAcl = 0x0061;
+    const u8 held[11] = {kAttHandleValueNotification, 0x10, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00};
+    BtHidInit();
+    BtHidSetRequireAuthorizedInput(true);
+    for (int by_reset = 0; by_reset < 2; ++by_reset)
+    {
+        EXPECT_TRUE(BtHidRegisterLeKeyboard(kAcl, 0x0010).has_value());
+        EXPECT_TRUE(BtHidSetLinkAuthorized(kAcl, true));
+        g_kbd_events = 0;
+        EXPECT_TRUE(BtHidDeliverAttSdu(kAcl, held, sizeof(held), false));
+        EXPECT_EQ(g_kbd_events, 1u);
+        // Trust is often withdrawn before the disconnect arrives.
+        EXPECT_TRUE(BtHidSetLinkAuthorized(kAcl, false));
+        if (by_reset != 0)
+            BtHidResetAll(false);
+        else
+            BtHidUnregister(kAcl);
+        EXPECT_EQ(g_kbd_events, 2u);
+        EXPECT_TRUE(g_last_kbd.is_release);
+        EXPECT_EQ(g_last_kbd.code, static_cast<u16>('a'));
+        BtHidUnregister(kAcl); // nothing is held any more
+        EXPECT_EQ(g_kbd_events, 2u);
+    }
+    BtHidSetRequireAuthorizedInput(false);
+}
+
 } // namespace
 
 int main()
@@ -567,5 +596,6 @@ int main()
     TestHogpEndToEnd();
     TestHogpMapDenied();
     TestClassicWithMap();
+    TestHeldKeysReleasedOnDisconnect();
     return duetos_host_test::finish_main("bt_hogp");
 }
