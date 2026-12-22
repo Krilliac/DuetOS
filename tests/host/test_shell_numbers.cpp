@@ -6,6 +6,7 @@
 
 #define DUETOS_HOST_TEST 1
 #include "sched/sched.h"
+#include "security/event_ring.h"
 #include "shell/shell_internal.h"
 
 #include <initializer_list>
@@ -18,7 +19,20 @@ duetos::u32 g_kills = 0;
 int g_exit_requests = 0;
 int g_exit_code = 0;
 int g_status = 0;
+duetos::u64 g_events_wanted = 0; // what `secevents` asked the event ring for
 } // namespace
+
+namespace duetos::security
+{
+EventRingStats EventRingStatsRead()
+{
+    return {};
+}
+void EventRingDumpRecent(u64 n)
+{
+    g_events_wanted = n;
+}
+} // namespace duetos::security
 
 namespace duetos::drivers::video
 {
@@ -73,6 +87,7 @@ void ScriptRequestExit(i32 code)
 #include "shnum_cmd_exit.inc"
 #include "shnum_cmd_expr.inc"
 #include "shnum_cmd_kill.inc"
+#include "shnum_cmd_sec_events.inc"
 #include "shnum_cmd_seq.inc"
 #include "shnum_line_count.inc"
 #include "shnum_parse_bare_hex.inc"
@@ -150,6 +165,23 @@ void ExitCodeOutsideI32IsRefused()
     EXPECT_EQ(g_exit_requests, 2);
 }
 
+// `secevents [COUNT]`: 0 and every count past the ring mean "all of it"; a word
+// that is no number keeps the default of 32.
+void SecEventsCountIsCappedNotWrapped()
+{
+    Run(sh::CmdSecEvents, "3");
+    EXPECT_EQ(g_events_wanted, 3u);
+    Run(sh::CmdSecEvents, "18446744073709551615");
+    EXPECT_EQ(g_events_wanted, ~0ull);
+    for (const char* past : {"18446744073709551617", "184467440737095516170"}) // 2^64 + 1 and ten times that
+    {
+        Run(sh::CmdSecEvents, past);
+        EXPECT_EQ(g_events_wanted, ~0ull);
+    }
+    Run(sh::CmdSecEvents, "12x");
+    EXPECT_EQ(g_events_wanted, 32u);
+}
+
 // `expr A OP B`, as typed. Returns what it printed, without the newline.
 std::string Expr(const char* a, const char* op, const char* b)
 {
@@ -190,6 +222,7 @@ int main()
     ParsersRefuseWhatDoesNotFit();
     KillOfAnOverlongTidKillsNothing();
     CountsAreRefusedOrCapped();
+    SecEventsCountIsCappedNotWrapped();
     ExitCodeOutsideI32IsRefused();
     ExprAtTheEndsOfTheI64Range();
     return duetos_host_test::finish_main("shell_numbers");

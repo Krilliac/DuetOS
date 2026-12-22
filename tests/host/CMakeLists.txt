@@ -12098,6 +12098,7 @@ host_kernel_function(calendar_dates apps/calendar.cpp "void StepSelectionByDays"
 add_host_test(shell_numbers)
 host_kernel_function(shell_numbers shell/shell_extra.cpp "void CmdExit" shnum_cmd_exit)
 host_kernel_function(shell_numbers shell/shell_process.cpp "void CmdKill" shnum_cmd_kill)
+host_kernel_function(shell_numbers shell/shell_security.cpp "void CmdSecEvents" shnum_cmd_sec_events)
 host_kernel_function(shell_numbers shell/shell_utilities.cpp "void CmdSeq" shnum_cmd_seq)
 host_kernel_function(shell_numbers shell/shell_filesystem.cpp "u32 ParseLineCount" shnum_line_count)
 host_kernel_function(shell_numbers shell/shell_hardware.cpp "bool ParseBareHex64" shnum_parse_bare_hex)
