@@ -501,16 +501,83 @@ void PromptSurvivesAModeChange()
             std::memcpy(g_up.px.data(), small, 800u * 600u * 4u);
         }
     };
-    // 'y' already pressed before the switch does not count for the new picture.
-    g_answer_from = 99;
-    g_answer_sent = 0;
-    EXPECT_TRUE(RunPrompt("evil.exe", 300) == PromptChoice::Deny);
+    (void)RunPrompt("evil.exe", 300);
     g_on_tick = nullptr;
     const u32 lost = DifferInPrompt(clean, g_up);
     std::printf("after a mode change %u px of the prompt are missing\n", lost);
     EXPECT_EQ(lost, 0u);
     FramebufferDropComposeBuffers();
     std::free(small);
+}
+
+// What takes the picture away between two looks of the prompt's task.
+enum class Change
+{
+    None,
+    Rebind,         // a mode switch (Bochs, VMware SVGA II)
+    RebindExternal, // a mode switch (virtio-gpu)
+    Restart,        // the display driver starts over
+    LoginGate,      // the screen was locked and unlocked
+};
+
+// 'y' is read at tick 199 and Enter at 201: enough quiet before the 'y', so
+// without a change the image is allowed. At tick 200 another task changes the
+// display, and `repaints` under the same lock hold, as the ui ticker does
+// (SettingsDisplayRevertTick, then DesktopCompose). The prompt's task then
+// finds itself on the screen, but it is another showing.
+void AnswerDoesNotOutliveTheShowing(Change change, bool repaints, u64 answer_from, PromptChoice want)
+{
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    Composes(2);
+    static u8* other;
+    static Change what;
+    static bool again;
+    static u32 painted;
+    other = static_cast<u8*>(std::calloc(1, 800u * 600u * 4u));
+    what = change;
+    again = repaints;
+    painted = 0;
+    g_on_tick = [](u64 t)
+    {
+        if (t != 200 || what == Change::None)
+            return;
+        CompositorLock();
+        if (what == Change::LoginGate)
+        {
+            g_login_active = true;
+            DesktopCompose(kDesktop, nullptr);
+            g_login_active = false;
+        }
+        else
+        {
+            FramebufferDropComposeBuffers(); // a teardown keeps them on purpose
+            g_mmio = other;
+            g_exact_bytes = 800u * 600u * 4u;
+            if (what == Change::Restart)
+                FramebufferTeardown();
+            EXPECT_TRUE(what == Change::RebindExternal
+                            ? FramebufferRebindExternal(other, 0x2000000, 800, 600, 800 * 4, 32)
+                            : FramebufferRebind(0x2000000, 800, 600, 800 * 4, 32));
+        }
+        EXPECT_FALSE(duetos::security::GuardPromptScreenShown());
+        if (again)
+        {
+            DesktopCompose(kDesktop, nullptr);
+            painted = duetos::security::GuardPromptScreenShown();
+        }
+        CompositorUnlock();
+    };
+    g_answer_from = answer_from;
+    const PromptChoice got = RunPrompt("evil.exe", 0);
+    std::printf("change %d at 200, %s, 'y' at %llu: %s\n", static_cast<int>(change),
+                repaints ? "repainted at once" : "not repainted", static_cast<unsigned long long>(answer_from),
+                got == PromptChoice::Deny ? "denied" : "allowed");
+    EXPECT_TRUE(got == want);
+    EXPECT_EQ(painted, repaints ? 1u : 0u);
+    ResetInput();
+    FramebufferDropComposeBuffers();
+    std::free(other);
 }
 
 // A program chooses its file name. The name stays inside the prompt.
@@ -733,6 +800,14 @@ int main()
     PixelsLostDuringThePaint();
     DesktopOwnsTheScreenAgainWithTheClosingFrame();
     PromptSurvivesAModeChange();
+    AnswerDoesNotOutliveTheShowing(Change::None, false, 199, PromptChoice::AllowOnce);
+    for (const Change change : {Change::Rebind, Change::RebindExternal, Change::Restart, Change::LoginGate})
+    {
+        AnswerDoesNotOutliveTheShowing(change, false, 199, PromptChoice::Deny); // Enter after it
+        AnswerDoesNotOutliveTheShowing(change, true, 199, PromptChoice::Deny);
+        AnswerDoesNotOutliveTheShowing(change, true, 205, PromptChoice::Deny); // 'y' within its quiet second
+        AnswerDoesNotOutliveTheShowing(change, true, 320, PromptChoice::AllowOnce);
+    }
     LongNameStaysInside();
     NameIsBounded();
     AnswerCountsOnlyWhenShown();
