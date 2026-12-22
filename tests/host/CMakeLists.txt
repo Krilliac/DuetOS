@@ -12218,6 +12218,9 @@ host_kernel_function(overlay_input_order security/login.cpp "void LoginStart" oi
 fuvm_extract_span(overlay_input_order security/login.cpp "struct DesktopScrubHook\n{" "\n};" oio_scrub_hook_struct)
 fuvm_extract_span(overlay_input_order security/login.cpp "constexpr DesktopScrubHook kDesktopScrubHooks[] = {" "\n};" oio_scrub_hook_table)
 host_kernel_function(overlay_input_order security/login.cpp "void ScrubDesktopAppState" oio_scrub_app_state)
+# UX-3: the gate's admission itself, for "the same account comes back after a keyboard lock" (a new session).
+host_kernel_function(overlay_input_order security/login.cpp "void HandDesktopTo" oio_hand_desktop)
+host_kernel_function_optional(overlay_input_order drivers/video/dialog.cpp "void DialogOpenerCameBack" oio_dialog_opener_came_back)
 # video-ui-4: TrackPopupMenu aligns against the popup's real size (menu_layout.h), not a private copy of the old
 # 22 px rows. The syscall's own alignment lines over the real layout helpers.
 add_host_test(track_popup_align)

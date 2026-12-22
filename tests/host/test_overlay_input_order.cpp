@@ -220,6 +220,10 @@ void CalendarResetForLogout()
 {
     ++g_other_hooks_run;
 }
+bool CalendarLoad()
+{
+    return false;
+}
 } // namespace calendar
 namespace browser
 {
@@ -710,6 +714,7 @@ DialogLayout CurrentLayout()
 #include "oio_dialog_feed_key.inc"
 #include "oio_dialog_feed_char.inc"
 #include "oio_dialog_cancel_for_session_change.inc"
+#include "oio_dialog_opener_came_back.inc"
 } // namespace duetos::drivers::video
 
 namespace duetos::core
@@ -738,6 +743,11 @@ struct State
     u32 attempts;
     u8 input_channels;
     u64 gate_generation;
+    // What HandDesktopTo reads and BindDesktopToSession writes.
+    bool locked;
+    bool desktop_bound;
+    u64 desktop_generation;
+    char desktop_owner[kUsernameFieldMax];
 };
 State g_login = {};
 
@@ -749,6 +759,7 @@ AuthSessionSnapshot AuthCurrentSession()
     AuthSessionSnapshot snap{};
     snap.active = true;
     snap.generation = g_generation;
+    snap.channel = AuthChannel::Local;
     return snap;
 }
 bool AuthPersistenceBlocked()
@@ -789,6 +800,21 @@ void ExecuteQuickLaunchActionOnItsLine(const video::QuickLaunchAction&, bool) {}
 #include "oio_scrub_hook_struct.inc"
 #include "oio_scrub_hook_table.inc"
 #include "oio_scrub_app_state.inc"
+bool StrEqual(const char* a, const char* b)
+{
+    return std::strcmp(a, b) == 0;
+}
+void ScrubDesktopState()
+{
+    ScrubDesktopAppState();
+}
+void BindDesktopToSession(u64 generation, const char* user)
+{
+    std::strncpy(g_login.desktop_owner, user, sizeof(g_login.desktop_owner) - 1);
+    g_login.desktop_generation = generation;
+    g_login.desktop_bound = true;
+}
+#include "oio_hand_desktop.inc"
 namespace
 {
 
@@ -1498,6 +1524,32 @@ void TestTheSameUserIsToldTheirBoxWasClosed()
     EXPECT_EQ(g_dialog_log.cancel, 1u);
     EXPECT_EQ(g.error_cues, 0u);
     EXPECT_TRUE(g.toast == "DELETE: closed when the screen locked");
+
+    // The same person after a keyboard lock (Ctrl+Alt+Del, L): that lock
+    // logs the session out, so they come back in a new session, to their
+    // own desktop, scrubbed. They are told as well.
+    DialogReset();
+    BindDesktopToSession(g_generation, "alice");
+    AliceFillsInARenameBox();
+    LoginStart(LoginMode::Gui);
+    ++g_generation;
+    HandDesktopTo("alice");
+    LoginActiveStore(false);
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.ok, 0u);
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+    EXPECT_TRUE(g.toast == "RENAME: closed when the screen locked");
+    // Another account at the same gate is not.
+    DialogReset();
+    BindDesktopToSession(g_generation, "alice");
+    AliceFillsInARenameBox();
+    LoginStart(LoginMode::Gui);
+    ++g_generation;
+    HandDesktopTo("bob");
+    LoginActiveStore(false);
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+    EXPECT_TRUE(g.toast.empty());
 
     // The next user is told nothing about the previous user's box.
     DialogReset();
