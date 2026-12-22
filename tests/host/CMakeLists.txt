@@ -11706,6 +11706,11 @@ host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool ResolveImports"
 host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool ResolveImportsFromMappedAs" pil_resolve_imports_mapped)
 host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool ResolveDelayImports" pil_resolve_delay)
 host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool ResolveDelayImportsFromMappedAs" pil_resolve_delay_mapped)
+# Names bound after relocation go back to the guard.
+fuvm_extract_span(pe_import_limits security/guard.cpp "constexpr const char* kSuspiciousApis[] = {" "constexpr u32 kSuspiciousApiCount = sizeof(kSuspiciousApis) / sizeof(kSuspiciousApis[0]);" pil_guard_apis)
+host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool ApplyRelocationsFromMappedAs" pil_relocate_mapped)
+host_kernel_function_optional(pe_import_limits security/guard.cpp "u32 GuardInjectionApis" pil_guard_api_mask)
+host_kernel_function_optional(pe_import_limits loader/pe_loader.cpp "bool GuardAdmitsBoundImports" pil_guard_admits_bound)
 
 # d-security: a policy profile is applied against the modes in force, not the
 # ones the last `policy set` left behind.

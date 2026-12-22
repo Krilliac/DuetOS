@@ -92,6 +92,19 @@ std::size_t LocalKeysLeft()
     return n;
 }
 
+// The local keys still to be read, in order.
+std::string LocalKeys()
+{
+    std::lock_guard<std::mutex> guard(g_keys_mutex);
+    std::string keys;
+    for (const KeyEvent& ev : g_keys)
+    {
+        if (ev.source == duetos::drivers::input::kKeySourceLocal)
+            keys += ev.code == duetos::drivers::input::kKeyEnter ? '\n' : static_cast<char>(ev.code);
+    }
+    return keys;
+}
+
 } // namespace
 
 namespace duetos::arch
@@ -194,6 +207,11 @@ void KeyboardInjectEvent(const KeyEvent& ev)
 {
     std::lock_guard<std::mutex> guard(g_keys_mutex);
     g_keys.push_back(ev);
+}
+void KeyboardUnreadEvent(const KeyEvent& ev)
+{
+    std::lock_guard<std::mutex> guard(g_keys_mutex);
+    g_keys.push_front(ev);
 }
 void KeyboardWakeReaderAfter(u64 ticks)
 {
@@ -464,7 +482,7 @@ void TestPumpLeavesKeysToTheGate()
     };
     EXPECT_TRUE(RequestAsGuest() == BrokerOutcome::Cancelled);
     EXPECT_FALSE(taken);
-    EXPECT_EQ(LocalKeysLeft(), std::size_t{7});
+    EXPECT_EQ(LocalKeys(), std::string("secret\n"));
     EXPECT_EQ(g_paints, 0);
     EXPECT_EQ(g_verify_calls, 0);
     EXPECT_EQ(g_leases, 0);
@@ -472,7 +490,8 @@ void TestPumpLeavesKeysToTheGate()
 }
 
 // The gate comes up after two keys: the prompt ends, what was typed is not
-// used, and every key from then on is still there for the gate.
+// used, and every key from then on is still there for the gate, in the order
+// it was typed.
 void TestGateRaisedDuringThePrompt()
 {
     for (const bool tty : {false, true})
@@ -484,7 +503,7 @@ void TestGateRaisedDuringThePrompt()
         EXPECT_TRUE(RequestAsGuest() == BrokerOutcome::Cancelled);
         EXPECT_EQ(g_verify_calls, 0);
         EXPECT_EQ(g_leases, 0);
-        EXPECT_EQ(LocalKeysLeft(), std::size_t{5});
+        EXPECT_EQ(LocalKeys(), std::string("cret\n"));
     }
 }
 
@@ -614,41 +633,6 @@ void TestSecondCallerIsToldBusy()
     EXPECT_TRUE(RequestAsGuest() == BrokerOutcome::Granted);
     EXPECT_EQ(second, std::string("Busy"));
     EXPECT_EQ(third, std::string("Busy"));
-}
-
-// The prompt is on the screen, nothing typed, and its request goes away: the
-// prompt closes without a key.
-void TestPromptClosesWithItsRequest()
-{
-    for (const bool tty : {false, true})
-    {
-        Reset();
-        g_tty = tty;
-        Signal posted;
-        Signal killed;
-        g_on_wait = [&posted, &killed]
-        {
-            posted.Set();
-            (void)killed.Wait();
-            return WaitQueueBlockResult::Cancelled;
-        };
-        std::thread asker([] { (void)RequestAsGuest(); });
-        EXPECT_TRUE(posted.Wait());
-        g_on_no_key = [&asker, &killed]
-        {
-            killed.Set();
-            asker.join();
-        };
-        bool slept = false;
-        EXPECT_TRUE(ReaderTurnOrSleep(&slept));
-        EXPECT_FALSE(slept);
-        if (asker.joinable())
-        {
-            killed.Set();
-            asker.join();
-        }
-        EXPECT_EQ(g_verify_calls, 0);
-    }
 }
 
 // The request goes away while the password is being typed. The rest of the
@@ -814,6 +798,50 @@ void TestQuietAfterTheKillCloses()
         }
 }
 
+// The prompt is on the screen, nothing typed, and its request goes away. The
+// asking program picks that moment, so a prompt that is younger than ten
+// seconds stays that long: the user may be about to press the first key. After
+// that it closes at once. No key is needed either way.
+void TestUntypedPromptClosesWithItsRequest()
+{
+    for (const bool tty : {false, true})
+        for (const u64 kill_after_ns : {0ull, 3'000'000'000ull, 30'000'000'000ull})
+        {
+            Reset();
+            g_tty = tty;
+            const u64 opened_at = g_now_ns.load();
+            const KilledWhilePrompting run("", "", kill_after_ns, nullptr);
+            EXPECT_FALSE(run.slept);
+            EXPECT_TRUE(run.taken);
+            const u64 open_for = g_now_ns.load() - opened_at;
+            const u64 least = kill_after_ns < 10'000'000'000 ? 10'000'000'000 : kill_after_ns;
+            EXPECT_TRUE(open_for >= least && open_for < least + 1'000'000'000);
+            EXPECT_EQ(g_verify_calls, 0);
+        }
+}
+
+// The program withdraws its request just before the user's first key.
+void TestFirstKeyAfterTheWithdrawalStays()
+{
+    for (const bool tty : {false, true})
+    {
+        Reset();
+        g_tty = tty;
+        const KilledWhilePrompting run("", "", 1'000'000'000,
+                                       []
+                                       {
+                                           g_now_ns.fetch_add(500'000'000);
+                                           Type("secret\n");
+                                       });
+        EXPECT_FALSE(run.slept);
+        EXPECT_TRUE(run.taken);
+        if (g_on_no_key)
+            g_on_no_key(); // the prompt is gone: the user types into the focused window
+        EXPECT_EQ(LocalKeys(), std::string());
+        EXPECT_EQ(g_verify_calls, 0);
+    }
+}
+
 // The user goes on typing 11 s after the last key, before the prompt has been
 // told that the quiet time is over. A key press never closes the prompt: that
 // key would be lost and the rest would go to the focused window.
@@ -880,10 +908,11 @@ int main()
     TestKilledRequesterFreesTheSlot();
     TestUnansweredRequestEnds();
     TestSecondCallerIsToldBusy();
-    TestPromptClosesWithItsRequest();
     TestWithdrawnWhileTyping();
     TestAbandonedEntryCloses();
     TestQuietAfterTheKillCloses();
+    TestUntypedPromptClosesWithItsRequest();
+    TestFirstKeyAfterTheWithdrawalStays();
     TestKeyAfterTheQuietTimeStays();
     TestFirstKeyBeforeTheWakeStays();
     TestBusyOnRetryArmsTheCooldown();

@@ -238,6 +238,25 @@ std::vector<u8> Build(const Spec& spec)
     return f;
 }
 
+// Cut the section that holds the import data in two at `at`: the second part
+// becomes a section of its own at the next address. The mapped image is the
+// same, but in the file `gap` other bytes lie between the parts.
+std::vector<u8> SplitDataSection(const Spec& spec, std::vector<u8> f, u32 at, u32 gap)
+{
+    const u32 text_raw = AlignUp(spec.text_bytes, 0x200);
+    const u32 data_rva = kTextRva + AlignUp(text_raw, 0x1000);
+    const u32 data_off = 0x400 + text_raw;
+    const u32 rest = static_cast<u32>(f.size()) - data_off - at;
+    f.insert(f.begin() + data_off + at, gap, u8{'x'});
+    Put16(f, 0x86, 3);
+    Put32(f, SectionHeader(spec, 1) + 8, at);
+    Put32(f, SectionHeader(spec, 1) + 16, at);
+    const u32 second[4] = {rest, data_rva + at, rest, data_off + at + gap};
+    for (u32 w = 0; w < 4; ++w)
+        Put32(f, SectionHeader(spec, 2) + 8 + w * 4, second[w]);
+    return f;
+}
+
 struct File
 {
     const std::vector<u8>* bytes;
@@ -400,6 +419,59 @@ void TestCraftedTablesAreBounded()
     EXPECT_TRUE(GateStreamed(f) == Verdict::Warn);
 }
 
+// The offset of `name` in the section that holds the import data.
+u32 NameInData(const Spec& spec, const std::vector<u8>& f, const std::string& name)
+{
+    const auto found = std::search(f.begin(), f.end(), name.begin(), name.end());
+    EXPECT_TRUE(found != f.end());
+    return static_cast<u32>(found - f.begin()) - 0x400 - AlignUp(spec.text_bytes, 0x200);
+}
+
+// The loader reads a name from the mapped image, where the next section
+// follows without a gap. A name that runs from one section into the next must
+// not be judged by its first half.
+void TestNameAcrossTwoSections()
+{
+    for (const bool pe32 : {false, true})
+    {
+        Spec s{};
+        s.pe32 = pe32;
+        s.text_bytes = 1024 * 1024;
+        s.imports = kInjection;
+        const std::vector<u8> f = Build(s);
+        const u32 name_at = NameInData(s, f, "CreateRemoteThread");
+        for (u32 letters = 0; letters < 24; ++letters)
+        {
+            const bool split = letters > 0 && letters < 19; // 18 letters and the NUL
+            std::vector<u8> cut = SplitDataSection(s, f, name_at + letters, 0x200);
+            EXPECT_TRUE(GateStreamed(cut) == (split ? Verdict::Warn : Verdict::Deny));
+
+            // The first section has file data for the rest of the name too,
+            // but the second one lies over it.
+            Put32(cut, SectionHeader(s, 1) + 8, name_at + letters + 0x100);
+            Put32(cut, SectionHeader(s, 1) + 16, name_at + letters + 0x100);
+            EXPECT_TRUE(GateStreamed(cut) == (letters < 19 ? Verdict::Warn : Verdict::Deny));
+        }
+    }
+}
+
+// The file data of a section may end with the last letter of a name: memory
+// is zero behind it, so the name is complete there.
+void TestNameAtTheEndOfTheFileData()
+{
+    Spec s{};
+    s.text_bytes = 1024 * 1024;
+    s.imports = {{"KERNEL32.dll", {"WriteProcessMemory", "CreateRemoteThread"}}};
+    std::vector<u8> f = Build(s);
+    Put32(f, SectionHeader(s, 1) + 16, NameInData(s, f, "CreateRemoteThread") + 18);
+    EXPECT_TRUE(GateStreamed(f) == Verdict::Deny);
+
+    s.imports = {{"KERNEL32.dll", {"WriteProcessMemory", "ExitProcess"}}};
+    f = Build(s);
+    Put32(f, SectionHeader(s, 1) + 16, NameInData(s, f, "ExitProcess") + 11);
+    EXPECT_TRUE(GateStreamed(f) == Verdict::Allow);
+}
+
 // Import data that cannot be read is never "nothing suspicious".
 void TestUnreadableImportData()
 {
@@ -503,6 +575,8 @@ int main()
     TestStreamedReadVolume();
     TestManyFunctionsFromOneDll();
     TestCraftedTablesAreBounded();
+    TestNameAcrossTwoSections();
+    TestNameAtTheEndOfTheFileData();
     TestUnreadableImportData();
     TestWholeImages();
     TestDamagedImages();
