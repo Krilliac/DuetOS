@@ -21,7 +21,7 @@ vendored binary blob.
 
 | Step | Command | Notes |
 |------|---------|-------|
-| Fetch | `wget http://host/foo.zip /downloads/foo.zip` | HTTP works. HTTPS works (TLS 1.3, or TLS 1.2 ECDHE/RSA). Reports Content-Type / Content-Length, decodes `Transfer-Encoding: chunked`, surfaces `Location:` on 3xx without auto-following. |
+| Fetch | `wget http://host/foo.zip /downloads/foo.zip` | HTTP works. HTTPS works over TLS 1.2 (ECDHE/RSA) only; a TLS 1.3-only server fails. Reports Content-Type / Content-Length, decodes `Transfer-Encoding: chunked`, surfaces `Location:` on 3xx without auto-following. |
 | Verify | `sha256sum /downloads/foo.zip` <br> `crc32 /downloads/foo.zip` | Streams via Fat32ReadFileStream — no scratch-cap. SHA-256 is the canonical published hash; CRC-32 is fast sanity. |
 | Extract | `unzip /downloads/foo.zip` | Lands at `/unzip/<archive>/...` on FAT32 vol 0. Auto-mkdirs intermediate directories so nested zip entries work. |
 | Install | `cp /unzip/foo/foo.dll /lib/foo.dll` <br> (or extract a zip whose entries land directly under `/lib/`) | Any `.dll` under FAT32 `/lib/` is auto-preloaded into every PE process. |
