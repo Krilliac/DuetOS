@@ -61,8 +61,8 @@ disables RX/TX and PCI bus mastering, restores the original safe PCI command,
 then frees DMA; failed proofs quarantine and retain the context (for a card
 that was pulled see [Vanished cards](#vanished-cards)). The
 implementation intentionally performs no PHY, OCP, or firmware writes. Link
-state is reported only from the primary-sourced `PHYstatus` bit; no carrier
-means no DHCP claim. RTL8125A firmware/link-management behavior
+state is reported only from the primary-sourced `PHYstatus` bit. DHCP starts
+without a carrier too and repeats its request until a cable is there. RTL8125A firmware/link-management behavior
 and live Node1 traffic remain silicon-only gates; the host contract test does
 not claim those gates.
 

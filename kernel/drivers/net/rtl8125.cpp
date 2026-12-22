@@ -636,8 +636,7 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
                  g_context.link_state.speed_mbps);
     KLOG_INFO_2V("drivers/net/rtl8125", "aperture and interrupt mode", "bar", g_context.mmio_bar, "msix",
                  g_context.irq_mode == InterruptMode::Msix ? 1u : 0u);
-    if (nic.link_up)
-        ::duetos::net::DhcpStart(iface_index);
+    ::duetos::net::DhcpStart(iface_index); // without a cable too: it keeps asking
     return true;
 }
 

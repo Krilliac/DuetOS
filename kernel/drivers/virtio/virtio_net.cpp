@@ -1196,6 +1196,21 @@ bool VirtioNetTransmit(const void* frame, u32 len)
     return SendFrame(g_net, frame, len);
 }
 
+void VirtioNetHealthPoll()
+{
+    if (!driver_lifetime::DriverOperationGateTryAcquire(&g_net.operations))
+        return;
+    // ReadActivation checked that the config window covers the field. The read
+    // comes first: a device that vanishes in between is then seen as gone.
+    if ((g_net.negotiated_features & kNetFeatureStatus) != 0)
+    {
+        const u16 status = *reinterpret_cast<volatile u16*>(g_net.layout.device_cfg + kNetStatusOffset);
+        if (!VirtioPciDeviceGone(&g_net.layout))
+            ::duetos::drivers::net::NetRegistrySetLinkState(g_net.iface_index, (status & kNetStatusLinkUp) != 0);
+    }
+    ReleaseOperation(g_net);
+}
+
 bool VirtioNetIsStaged(pci::DeviceAddress addr)
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_net.lifecycle_lock);

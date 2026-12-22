@@ -49,6 +49,7 @@
 #include "sched/sched.h"
 #include "security/driver_domain.h"
 #include "sync/spinlock.h"
+#include "time/tick.h"
 
 namespace duetos::drivers::net
 {
@@ -1892,11 +1893,16 @@ void NetRegistrySetLinkState(u32 iface_index, bool link_up)
     {
         KLOG_INFO_2V("drivers/net", link_up ? "NIC link up" : "NIC link down", "iface", iface_index, "link_up",
                      link_up ? 1 : 0);
+        // The cable may lead to another network than before.
+        if (link_up)
+            (void)::duetos::net::DhcpStart(iface_index);
     }
 }
 
 void NetHealthPoll()
 {
+    // First: USB adapters use DHCP too and are not in this registry.
+    ::duetos::net::DhcpTick(::duetos::time::TickCount());
     {
         sync::SpinLockGuard guard(g_nic_registry_lock);
         if (g_nic_registry_state != NicRegistryState::Running)
@@ -1906,6 +1912,7 @@ void NetHealthPoll()
     PcnetHealthPoll();
     Rtl8125HealthPoll();
     IntelWiredHealthPoll();
+    ::duetos::drivers::virtio::VirtioNetHealthPoll();
 }
 
 void NetSurpriseRemovalSelfTest()

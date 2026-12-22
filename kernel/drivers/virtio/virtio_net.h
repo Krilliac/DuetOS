@@ -168,6 +168,10 @@ bool VirtioNetProbe(const VirtioPciLayout& layout);
 /// idempotent; every other concurrent/live request fails.
 bool VirtioNetRestart(pci::DeviceAddress expected_address, u32 iface_index, VirtioNetActivation* out_activation);
 
+/// Report the device's current link bit to the NIC registry. Does nothing when
+/// the device has no such bit, is gone, or is not running. Task context.
+void VirtioNetHealthPoll();
+
 /// Send one standard Ethernet frame through the current exact publication.
 bool VirtioNetTransmit(const void* frame, u32 len);
 

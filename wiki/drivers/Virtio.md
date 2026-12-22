@@ -250,7 +250,7 @@ still miss a runtime resize — revisit if a hot-resize workload appears.
     Sent frames carry 0. Received frames must carry 0 or 1: the
     specification asks for 1, QEMU before 10.0 does not write the field.
 - **Features negotiated**: `MAC` (use device-cfg MAC), `STATUS` (read
-  link state), `MQ` (advertised; v0 still uses one queue pair).
+  link state, once a second), `MQ` (advertised; v0 still uses one queue pair).
 - **TX**: live via `VirtioNetTransmit` + the kernel net stack's owned
   interface binding (`NetStackBindInterfaceOwned`). **RX**: live —
   `VirtioNetRestart` binds MSI-X entry 0 for `receiveq` when available

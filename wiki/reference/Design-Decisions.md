@@ -19130,3 +19130,19 @@ Rejected:
   the host behind it is not a card in a slot.
 - Letting the worker acknowledge a lease that was not retired: the acknowledge
   would then no longer mean that the owner asked for the stop.
+
+## 2026-12-21 - DHCP timers run from the 1 Hz health poll (d-nic)
+
+`DhcpTick` is called from `NetHealthPoll`, before that function looks at the NIC
+registry, so USB adapters are served too. A NAK does not send the next DISCOVER
+itself; the next tick does.
+
+Rejected:
+- A task or timer of its own: one second is fine enough for waits of 4 seconds
+  and more.
+- Answering a NAK at once: a host that refuses everything could then make us
+  send at wire speed from the receive path.
+- Remembering a server that offered and stayed silent, to ignore it: its
+  identifier is whatever it writes into option 54.
+- Keeping an address after its lease ran out until a new one arrives: the server
+  may have given it to somebody else (RFC 2131 4.4.5).

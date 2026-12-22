@@ -15,12 +15,6 @@
 #include <cstring>
 #include <vector>
 
-namespace duetos::net
-{
-// Loses against the real function once stack.h declares one.
-template <int = 0> void DhcpTick(u64) {}
-} // namespace duetos::net
-
 namespace
 {
 using namespace duetos;
@@ -323,6 +317,30 @@ void TestAskingAgainDoesNotMakeALeaseEternal()
     EXPECT_TRUE(Same(InterfaceIp(0), kNone));
 }
 
+// A full tunnel owns every address, the DHCP server's included. The renewal is
+// about the address of the card underneath and must not go into the tunnel.
+u32 g_tunnel_claims = 0;
+bool TunnelOwns(const u8*, u64)
+{
+    return true;
+}
+bool TunnelClaim(const u8*, u64)
+{
+    ++g_tunnel_claims;
+    return true;
+}
+constinit const Ipv4EgressHooks kFullTunnel{.owns = TunnelOwns, .claim = TunnelClaim};
+
+void TestRenewalDoesNotEnterATunnel()
+{
+    Lease(3600);
+    NetStackSetIpv4EgressHook(&kFullTunnel);
+    Wait(1805);
+    NetStackSetIpv4EgressHook(nullptr);
+    EXPECT_EQ(g_tunnel_claims, 0u);
+    EXPECT_EQ(g_sent.size(), 1u);
+}
+
 void TestEndlessLeaseIsLeftAlone()
 {
     Lease(0xFFFFFFFFu);
@@ -403,6 +421,7 @@ int main()
     TestExpiryDropsTheAddress();
     TestRefusedRenewalDropsTheAddress();
     TestAskingAgainDoesNotMakeALeaseEternal();
+    TestRenewalDoesNotEnterATunnel();
     TestEndlessLeaseIsLeftAlone();
     duetos::drivers::net::TestPluggingInTheCableStartsDhcp();
     duetos::drivers::net::TestHealthPollServesEveryInterface();

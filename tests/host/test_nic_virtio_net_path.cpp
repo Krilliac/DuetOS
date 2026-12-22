@@ -81,9 +81,6 @@ inline constexpr u64 kCcDeviceStatus = 0x14;
 #include "nvp_queue_publish.inc"
 #include "nvp_queue_try_pop.inc"
 
-// Loses against the real function once virtio_net.cpp has one.
-template <int = 0> void VirtioNetHealthPoll() {}
-
 namespace
 {
 namespace driver_lifetime = ::duetos::drivers::net;
@@ -151,9 +148,9 @@ alignas(64) u8 g_common_cfg[0x40];
 alignas(64) u8 g_notify[0x40];
 NetState g_net;
 NetState& g_state = g_net;
-[[maybe_unused]] constexpr u64 kNetFeatureStatus = 1ULL << 16;
-[[maybe_unused]] constexpr u64 kNetStatusOffset = 6;
-[[maybe_unused]] constexpr u16 kNetStatusLinkUp = 1;
+constexpr u64 kNetFeatureStatus = 1ULL << 16;
+constexpr u64 kNetStatusOffset = 6;
+constexpr u16 kNetStatusLinkUp = 1;
 } // namespace
 
 #include "nvp_health_poll.inc"
