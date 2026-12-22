@@ -1098,6 +1098,9 @@ bool ChainLast(const Volume& v, u32 first, u32* out_last)
     if (!IsValidCluster(v, first))
         return false;
     u32 cur = first;
+    u32 mark = first;
+    u32 lap = 1;
+    u32 since_mark = 0;
     for (u32 step = 0; step < kMaxChainClusters; ++step)
     {
         u32 next = 0;
@@ -1110,9 +1113,21 @@ bool ChainLast(const Volume& v, u32 first, u32* out_last)
         }
         if (next == kExfatBadCluster || !IsValidCluster(v, next))
             return false; // corrupt chain
+        // Brent's cycle check: `mark` jumps to the current cluster after 1, 2,
+        // 4, ... steps, so a chain that loops comes back to it within a small
+        // multiple of its length instead of running to the step bound (one
+        // sector read per step, under the volume lock).
+        if (next == mark)
+            return false;
+        if (++since_mark == lap)
+        {
+            mark = next;
+            lap *= 2u;
+            since_mark = 0;
+        }
         cur = next;
     }
-    return false; // chain too long / self-loop
+    return false; // chain too long
 }
 
 // Free a cluster chain starting at `first`: clear each FAT entry and
