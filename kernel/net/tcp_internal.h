@@ -40,7 +40,9 @@ inline constexpr u8 kOptSackPermitted = 4;
 inline constexpr u8 kOptSack = 5;
 inline constexpr u8 kOptTimestamp = 8;
 
-inline constexpr u8 kBucketNone = 0xFF;
+// End of a hash chain. Links are slot numbers, so no slot may have this one.
+inline constexpr u16 kBucketNone = 0xFFFF;
+static_assert(kTcbCap <= kBucketNone);
 
 class StackInterfacePinGuard
 {
@@ -275,8 +277,7 @@ struct Tcb
     u64 event_seq;
 
     // Bucket linkage. kBucketNone for chain tail.
-    u8 bucket_next;
-    u8 _pad1[3];
+    u16 bucket_next;
 
     // Heap-backed buffers (allocated by AllocTcbBuffers, freed by
     // FreeTcbBuffers).
@@ -317,7 +318,7 @@ struct Tcb
 // definition from here; suppress with that rationale.
 // NOLINTBEGIN(bugprone-dynamic-static-initializers)
 extern constinit Tcb g_tcbs[kTcbCap];
-extern constinit u8 g_buckets[kTcbBuckets];
+extern constinit u16 g_buckets[kTcbBuckets];
 extern constinit Stats g_stats;
 extern constinit bool g_initialised;
 extern constinit u16 g_ephemeral_cursor;

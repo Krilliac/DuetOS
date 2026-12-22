@@ -41,7 +41,7 @@ namespace internal
 // early boot paths; constant (zero) initialization is required because the
 // kernel only walks .init_array after the heap is online.
 constinit Tcb g_tcbs[kTcbCap] = {};
-constinit u8 g_buckets[kTcbBuckets] = {};
+constinit u16 g_buckets[kTcbBuckets] = {};
 constinit Stats g_stats = {};
 constinit bool g_initialised = false;
 
@@ -190,7 +190,7 @@ void BucketInsert(u32 idx)
     const u32 h = t.is_ipv6 ? BucketHashV6(t.interface_binding, t.local_ip6, t.local_port, t.remote_ip6, t.peer_port)
                             : BucketHash(t.interface_binding, t.local_ip, t.local_port, t.peer_ip, t.peer_port);
     t.bucket_next = g_buckets[h];
-    g_buckets[h] = u8(idx);
+    g_buckets[h] = u16(idx);
 }
 
 void BucketRemove(u32 idx)
@@ -198,10 +198,10 @@ void BucketRemove(u32 idx)
     Tcb& t = g_tcbs[idx];
     const u32 h = t.is_ipv6 ? BucketHashV6(t.interface_binding, t.local_ip6, t.local_port, t.remote_ip6, t.peer_port)
                             : BucketHash(t.interface_binding, t.local_ip, t.local_port, t.peer_ip, t.peer_port);
-    u8* prev = &g_buckets[h];
+    u16* prev = &g_buckets[h];
     while (*prev != kBucketNone)
     {
-        if (*prev == u8(idx))
+        if (*prev == u16(idx))
         {
             *prev = t.bucket_next;
             t.bucket_next = kBucketNone;
@@ -214,7 +214,7 @@ void BucketRemove(u32 idx)
 u32 LookupExact(NetInterfaceBinding binding, Ipv4Address local_ip, u16 local_port, Ipv4Address peer_ip, u16 peer_port)
 {
     const u32 h = BucketHash(binding, local_ip, local_port, peer_ip, peer_port);
-    u8 idx = g_buckets[h];
+    u16 idx = g_buckets[h];
     while (idx != kBucketNone)
     {
         Tcb& t = g_tcbs[idx];
@@ -231,7 +231,7 @@ u32 LookupExactV6(NetInterfaceBinding binding, const Ipv6Address& local_ip6, u16
                   const Ipv6Address& remote_ip6, u16 peer_port)
 {
     const u32 h = BucketHashV6(binding, local_ip6, local_port, remote_ip6, peer_port);
-    u8 idx = g_buckets[h];
+    u16 idx = g_buckets[h];
     while (idx != kBucketNone)
     {
         Tcb& t = g_tcbs[idx];
