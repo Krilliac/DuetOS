@@ -8,8 +8,7 @@
 //   2. Strict 64-hex pin parsing (`DuetPkgParseSha256Hex`), constant-time
 //      digest comparison (`DuetPkgDigestEqual`), and `DuetPkgVerifyPinned`.
 //   3. Live `duet-pkg.c` `verify` and `install` subcommands:
-//      - exact 64 KiB boundary (no grow), 64 KiB + 1 byte (grows to 4 MiB),
-//        and > 4 MiB rejection (3-way overflow probe).
+//      - 64 KiB, 64 KiB + 1 byte, and a 5 MiB file (streamed, one buffer).
 //      - atomic `<dest>.<pid>.part` -> rename install, cleanup on write/rename error,
 //        overlong dest path rejection, tamper rejection without touching `<dest>`.
 //      - zero leaked file handles or VM allocations across every path.
@@ -360,9 +359,9 @@ void TestCliVerifyInstallAndBoundaries()
     EXPECT_EQ(g_vfs.handles.size(), 0u);
     EXPECT_EQ(g_vfs.vm_allocs.size(), 0u);
 
-    // 4. Exact 64 KiB boundary succeeds without growing to 4 MiB.
+    // 4. A file of exactly 64 KiB.
     {
-        std::vector<uint8_t> exact64k(DUETPKG_INITIAL_BUF_BYTES, 0x5Au);
+        std::vector<uint8_t> exact64k(64u * 1024u, 0x5Au);
         const std::string pin = Sha256HexOf(exact64k.data(), exact64k.size());
         g_vfs.files["/tmp/exact64k.bin"] = exact64k;
         const int before = g_vfs.vm_alloc_calls;
@@ -372,28 +371,16 @@ void TestCliVerifyInstallAndBoundaries()
         EXPECT_EQ(g_vfs.vm_allocs.size(), 0u);
     }
 
-    // 5. 64 KiB + 1 byte triggers growth to 4 MiB and verifies OK.
+    // 5. One byte past the read buffer still verifies, with the one buffer.
     {
-        std::vector<uint8_t> over64k(DUETPKG_INITIAL_BUF_BYTES + 1u, 0xA5u);
+        std::vector<uint8_t> over64k(64u * 1024u + 1u, 0xA5u);
         const std::string pin = Sha256HexOf(over64k.data(), over64k.size());
         g_vfs.files["/tmp/over64k.bin"] = over64k;
         const int before = g_vfs.vm_alloc_calls;
         EXPECT_EQ(RunCli({"duet-pkg", "verify", "/tmp/over64k.bin", pin}), 0);
-        EXPECT_EQ(g_vfs.vm_alloc_calls - before, 2);
+        EXPECT_EQ(g_vfs.vm_alloc_calls - before, 1);
         EXPECT_EQ(g_vfs.handles.size(), 0u);
         EXPECT_EQ(g_vfs.vm_allocs.size(), 0u);
-    }
-
-    // 6. > 4 MiB (DUETPKG_MAX_PACKAGE_BYTES + 1) is rejected cleanly (3-way overflow probe).
-    {
-        std::vector<uint8_t> huge(DUETPKG_MAX_PACKAGE_BYTES + 1u, 0x33u);
-        g_vfs.files["/tmp/huge.bin"] = std::move(huge);
-        g_vfs.stdout_log.clear();
-        EXPECT_EQ(RunCli({"duet-pkg", "verify", "/tmp/huge.bin", g_fixture_pin_storage}), 1);
-        EXPECT_TRUE(g_vfs.stdout_log.find("exceeds 4 MiB limit") != std::string::npos);
-        EXPECT_EQ(g_vfs.handles.size(), 0u);
-        EXPECT_EQ(g_vfs.vm_allocs.size(), 0u);
-        g_vfs.files.erase("/tmp/huge.bin");
     }
 
     // 7. Atomic install creates a temp, renames to dest, and leaves none behind.
@@ -476,11 +463,49 @@ void TestLeftoverTempDoesNotBlockInstall()
     EXPECT_TRUE(g_vfs.files.count("/tmp/out.7.part") == 0u);
 }
 
+// Packages are larger than any buffer the tool can hold: the file is hashed
+// while it is copied, and only a matching digest publishes the copy.
+void TestLargePackageIsStreamed()
+{
+    g_vfs.Reset();
+    std::vector<uint8_t> package(5u * 1024u * 1024u);
+    for (size_t i = 0u; i < package.size(); ++i)
+        package[i] = static_cast<uint8_t>((i * 31u) ^ (i >> 12u));
+    const std::string pin = Sha256HexOf(package.data(), package.size());
+    std::string wrong_pin = pin;
+    wrong_pin[0] = (wrong_pin[0] == '0') ? '1' : '0';
+    g_vfs.files["/tmp/big.pkg"] = package;
+
+    EXPECT_EQ(RunCli({"duet-pkg", "verify", "/tmp/big.pkg", pin}), 0);
+    EXPECT_EQ(RunCli({"duet-pkg", "verify", "/tmp/big.pkg", wrong_pin}), 1);
+
+    // Wrong pin: neither the destination nor a temp file is left.
+    g_vfs.stdout_log.clear();
+    EXPECT_EQ(RunCli({"duet-pkg", "install", "/tmp/big.pkg", wrong_pin, "/tmp/big.out"}), 1);
+    EXPECT_NE(g_vfs.stdout_log.find("MISMATCH"), std::string::npos);
+    EXPECT_EQ(g_vfs.files.size(), 1u);
+    EXPECT_EQ(g_vfs.rename_calls, 0);
+
+    // Wrong pin over an existing file: that file keeps its bytes.
+    const std::vector<uint8_t> original = {'k', 'e', 'e', 'p'};
+    g_vfs.files["/tmp/big.out"] = original;
+    EXPECT_EQ(RunCli({"duet-pkg", "install", "/tmp/big.pkg", wrong_pin, "/tmp/big.out"}), 1);
+    EXPECT_TRUE(g_vfs.files["/tmp/big.out"] == original);
+    EXPECT_TRUE(NoTempLeft());
+
+    EXPECT_EQ(RunCli({"duet-pkg", "install", "/tmp/big.pkg", pin, "/tmp/big.out"}), 0);
+    EXPECT_TRUE(g_vfs.files["/tmp/big.out"] == package);
+    EXPECT_TRUE(NoTempLeft());
+    EXPECT_EQ(g_vfs.handles.size(), 0u);
+    EXPECT_EQ(g_vfs.vm_allocs.size(), 0u);
+}
+
 } // namespace
 
 int main()
 {
     TestSha256AndPinParsing();
+    TestLargePackageIsStreamed();
     TestCliVerifyInstallAndBoundaries();
     TestLeftoverTempDoesNotBlockInstall();
     return duetos_host_test::finish_main("duet_pkg_core");

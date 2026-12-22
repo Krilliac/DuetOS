@@ -599,6 +599,17 @@ void TestShellCmdPkgAndRdpOps()
     EXPECT_NE(cap.output.find("DENIED"), std::string::npos);
     EXPECT_EQ(GlobalPkgCount(), 0u);
 
+    // Installing a file and reading one for its digest are refused the same way.
+    const std::string pin(64u, 'a');
+    cap.output.clear();
+    CmdPkg(("install /tmp/src " + pin + " /tmp/dst").c_str());
+    EXPECT_EQ(cap.last_exit, 1);
+    EXPECT_NE(cap.output.find("PKG INSTALL: DENIED (admin role required)"), std::string::npos);
+    cap.output.clear();
+    CmdPkg(("verify-file /tmp/src " + pin).c_str());
+    EXPECT_EQ(cap.last_exit, 1);
+    EXPECT_NE(cap.output.find("PKG VERIFY-FILE: DENIED (admin role required)"), std::string::npos);
+
     cap.output.clear();
     CmdPkg("list");
     EXPECT_EQ(cap.last_exit, 0);

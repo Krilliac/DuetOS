@@ -11840,3 +11840,6 @@ target_compile_definitions(
         DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
 )
 host_kernel_function(duetfs_foreign_format shell/shell_storage.cpp "void CmdMkfs" b1_cmd_mkfs)
+
+# g-pkg: a program the service manifest names under /bin can be started by name.
+add_test(NAME bin_manifest_nodes_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-bin-manifest-nodes-contract.py")
