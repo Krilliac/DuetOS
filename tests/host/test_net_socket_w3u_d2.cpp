@@ -359,7 +359,7 @@ void TestBs19OversizedDatagramEmsgsize()
     static u8 big[2000];
     i32 a = -1;
     i32 b = -1;
-    EXPECT_TRUE(SocketPairUnix(kSocketTypeDgram, &a, &b));
+    EXPECT_TRUE(SocketPairUnix(kSocketTypeDgram, &a, &b, 0));
     EXPECT_EQ(SocketSendUnixDgram(static_cast<u32>(a), nullptr, 0, big, sizeof(big)), -90);
     EXPECT_EQ(Recv4(b), -11);
     EXPECT_EQ(SocketSendUnixDgram(static_cast<u32>(a), nullptr, 0, big, kSocketDgramPayloadCap),

@@ -43,9 +43,9 @@ coverage)**. Handlers are split across 22 `syscall_*.cpp` TUs.
 
 Linux ELF spawn is not a sketch: the self-test spawners in
 `kernel/subsystems/linux/ring3_smoke.cpp` (`SpawnSynxTestElf`,
-`SpawnSynfsElf`, `SpawnSynetElf`, `SpawnSynfullElf` and
+`SpawnSynfsElf`, `SpawnSynprocElf`, `SpawnSynetElf`, `SpawnSynfullElf` and
 `SpawnRing3LinuxElfSmoke`) call `SpawnElfLinux`. `synxtest`, `synfs`,
-`synet` and `synfull` run with `smoke=linux` (for example
+`synproc`, `synet` and `synfull` run with `smoke=linux` (for example
 `DUETOS_SMOKE_PROFILE=linux tools/qemu/run.sh`) or on bare metal with no
 smoke profile; `linux-elf-smoke` runs only in the bare-metal case. A
 default QEMU boot starts none of them. Real signal delivery is wired —
@@ -104,6 +104,23 @@ workloads that print their results hold `kCapSerialConsole`
 the `/dev/tty` path with and without it.
 
 **Socket fd data is cap-gated.** Every socket-family syscall number needs `kCapNet` at the dispatcher, and so do `read` / `write` on a socket fd. `readv` / `writev` and io_uring `READ` / `WRITE` use the same `DoRead` / `DoWrite` arms, so they are covered (`LinuxSocketFdIoAllowed`, `syscall_io.cpp`). A socket fd carries no authority of its own: one opened under an expired lease, or received over `SCM_RIGHTS`, moves no data without the live cap. A denial returns `-EACCES` and logs `[linux] denied socket-fd-io`.
+
+**Sockets in flight.** A descriptor sent with `SCM_RIGHTS` is owned by the receiving socket's queue (`scm_rights_queue.h`), and it can be a socket with a queue of its own. Three rules keep that bounded (`syscall_socket.cpp`):
+- Release is iterative. The outermost `SocketFdRelease` on a task works nested releases off in a loop, so `close()` uses the same stack for one socket and for a chain of 60.
+- Sockets that only queued messages still refer to, and that no reachable socket leads to, are released (a socket sent to itself, a cycle, a listener queued in its own pending connection). The check runs when a reference to a socket is dropped while that socket is itself queued somewhere, and after a send that queues a socket. For every other socket it costs one load.
+- Sending a socket with more than 4 levels of sockets queued below it fails with `-ETOOMANYREFS`, as in Linux. The payload is not sent.
+Host test: `test_linux_scm_rights_lifetime`.
+
+**Receive flags** (`RecvToUser`, `syscall_socket.cpp`; the same for `recvfrom`, `recvmsg` and `recvmmsg`).
+- `MSG_PEEK` copies and leaves the data queued. On a stream it shows everything queued, up to the length asked for.
+- `MSG_WAITALL` on a stream returns early only at end of stream, on an error, a receive timeout or a caught signal, and then with the bytes so far. A caught signal ends a sleeping receive (also `read` on a socket) at once: with the bytes so far, or `-EINTR` when there are none.
+- `SA_RESTART`: the dispatcher runs `read`, `readv`, `recvfrom` and `recvmsg` again after the handler, unless the socket has `SO_RCVTIMEO` (`LinuxPendingSignalRestarts`).
+- `SO_RCVTIMEO` ends a wait with `-EAGAIN`.
+- `MSG_TRUNC` returns the real datagram length. On TCP it discards the bytes instead of storing them, as in `tcp(7)`.
+- `recvmsg` always writes `msg_controllen` and `msg_flags`: `MSG_TRUNC` for a cut datagram, `MSG_CTRUNC` when the control buffer or the fd table had no room for every descriptor. Those that fit are delivered; the rest are closed.
+- `MSG_OOB` gives `-EOPNOTSUPP`. `MSG_ERRQUEUE` gives `-EAGAIN`, because nothing is ever queued there. Other flags are ignored.
+
+Known gaps (`GAP:` markers): `MSG_PEEK | MSG_WAITALL` does not wait for more than what is queued, `SO_RCVTIMEO` bounds each wait of a `MSG_WAITALL` call and not the whole call, a peek does not show queued `SCM_RIGHTS` descriptors (they arrive with the consuming receive), and `SA_RESTART` restarts no other call. Host tests: `test_linux_recv_flags`, `test_linux_signal_frame_from_rsp` (restart decision). Boot tests: `synproc` `recv-flags` and `recv-signal`.
 
 **Path policy.** `readlink` / `readlinkat` narrow `bufsiz` to 32-bit signed `int` (matching Linux `do_readlinkat`), reject `<= 0` with `-EINVAL` before copying the path or resolving `dirfd`, and bound the copy by the narrowed count; reading a real filesystem symlink needs `kCapFsRead` (non-symlinks return `-EINVAL` regardless of caps so glibc `realpath` works capless; a capless caller also gets `-EINVAL` for missing paths without probing the backing store); the process's own virtual links (`/proc/self`, `/proc/self/exe`, `/proc/self/fd/N`, `/dev/std*`) do not need `kCapFsRead`. `chdir` resolves its argument the way `open` does, stats it through the same `kCapFsRead` gate (`-ENOENT` / `-ENOTDIR` / `-EACCES`; `chdir("/")` is ungated), and stores the canonical absolute path. `openat2` checks every field of `struct open_how`:
 - `size < 24` gives `-EINVAL`; `size > 4096`, or any nonzero byte past byte 24, gives `-E2BIG`.
@@ -263,6 +280,62 @@ exit, execve) and `test_linux_munmap_uring_seal_w3s.cpp`
 `tools/test/test-linux-mmap-vm-receipt-contract.py`); boot coverage: `[io-uring-selftest] PASS`
 (deferred link, GETEVENTS `-ETIME`, `-EINTR`, and a wait that outlives the
 entry sweep).
+
+### Memory ranges
+
+- *Range calls cost what is mapped, not what is asked for.* `munmap`,
+  `MAP_FIXED`, a shrinking `mremap` and the search for a free mapping address
+  step from one present page to the next (`AddressSpaceNextPresentPage`,
+  `mm/sparse_pte_walk.h`: an empty page-table subtree is one step). A
+  `munmap` of any length works. Owned pages leave in one pass over the page
+  ledger (`AddressSpaceUnmapOwnedRange`). `mprotect` takes up to 65534 pages
+  per call and does the same work for each, however large the address space is.
+  An anonymous `mmap` or a growing `mremap` larger than the free part of the
+  frame budget is `-ENOMEM` before a page is allocated.
+- *Shared pages belong to every mapping.* Anonymous `MAP_SHARED` pages carry
+  `kPageUserShared`, so `fork` shares them instead of copying them.
+  Pages of a memfd, a System V segment or an io_uring ring carry
+  `kPageUserBorrowed`. Both are PTE bits, so asking costs no ledger scan, and
+  `mprotect` keeps them.
+  `MADV_DONTNEED` leaves a shared page (anonymous, memfd or System V) as it is,
+  `MADV_FREE` on one is `-EINVAL`, and `MADV_REMOVE` clears a writable shared
+  page for all mappings (`-EINVAL` on private memory, `-EACCES` when read-only).
+  GAP: an `mremap` that has to move shared pages is `-EINVAL`, because the move
+  copies; `MADV_REMOVE` punches no hole into a mapped regular file.
+- *`brk` gives memory back.* Lowering the break unmaps the pages above it,
+  returns their cgroup charge and zeroes the rest of the last kept page, so a
+  heap that grows again reads zeros. A sealed (`mseal`) page in the way leaves
+  the break where it was.
+
+Host tests: `test_linux_vm_range_walks`, `test_mm_protect_ledger_cost`,
+`test_linux_shared_pages`, `test_linux_brk_shrink` (the whole `syscall_mm.cpp` on a model address space,
+`linux_mm_rig.h`).
+
+### Threads, signals and children
+
+- *Thread end.* The `clear_child_tid` pointer lives in the `Task`. The
+  cancellation boundary every ring-3 exit and kill passes
+  (`FinalizeCurrentCancellation`) zeroes the word, wakes one futex waiter and
+  drops the thread's `sigaltstack` row (`LinuxOnThreadExitClearTid`), so a
+  killed thread can be joined. The last thread of a process writes nothing.
+- *Futex words.* A word in a shared page (`kPageUserShared`, files included, or
+  `kPageUserBorrowed`) is known by its physical address, so a wake reaches every
+  process that maps it, at any address. Any other word, and every word used
+  with `FUTEX_PRIVATE_FLAG`, belongs to one address space. A waiter whose shared
+  page is unmapped or replaced returns 0 like a spurious wake. `FUTEX_REQUEUE`
+  wakes waiters of other processes instead of moving them.
+- *Signal frames.* `rt_sigreturn` finds its frame from the user stack pointer.
+  The kernel keeps no list of live frames, so a handler may leave with
+  `siglongjmp`, fork, or nest without a limit. The frame must be 16-byte
+  aligned user memory with the frame magic, and its register, flag and FPU
+  values are validated; otherwise the process is killed.
+- *Children nobody waits for.* With `SIGCHLD` set to `SIG_IGN`, or
+  `SA_NOCLDWAIT`, an exiting child leaves no zombie: its row is freed at once,
+  `wait4` returns `-ECHILD` when none is left, and its CPU time is not added to
+  the parent's children totals. A handler with `SA_NOCLDWAIT` still runs.
+
+Host tests: `test_linux_futex_shared`, `test_linux_clear_tid_per_task`, `test_linux_signal_frame_from_rsp`,
+`test_linux_sigchld_ignore`. Boot test: `synproc` (`linux` smoke profile).
 
 ## vDSO
 

@@ -820,6 +820,8 @@ static HRESULT ac_IsFormatSupported(AudioClientImpl* self, DWORD share_mode, con
         *closest = NULL;
     if (!fmt)
         return DX_E_POINTER;
+    /* Same question ac_Initialize asks, so the two cannot disagree. No
+     * closest match is offered in either share mode. */
     return duet_audio_format_ok(fmt) ? DX_S_OK : AUDCLNT_E_UNSUPPORTED_FORMAT;
 }
 

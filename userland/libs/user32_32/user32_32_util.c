@@ -53,6 +53,7 @@ struct user32_window_record
     HWND hwnd;
     HWND parent;
     int ctrl_id;
+    void* background; /* the class brush, for WM_ERASEBKGND */
     char cls[USER32_CLASS_NAME_MAX];
     char title[WIN_TITLE_MAX];
     struct user32_wnd_extra_buf extra;
@@ -94,9 +95,23 @@ void user32_record_create(HWND hwnd, const char* cls, const char* title, HWND pa
         return;
     r->parent = parent;
     r->ctrl_id = ctrl_id;
+    r->background = 0;
     user32_strcpy_ascii(r->cls, USER32_CLASS_NAME_MAX, cls);
     user32_strcpy_ascii(r->title, WIN_TITLE_MAX, title);
     user32_wnd_extra_init(&r->extra, cb_wnd_extra);
+}
+
+void user32_record_set_background(HWND hwnd, void* brush)
+{
+    struct user32_window_record* r = user32_record_find(hwnd);
+    if (r)
+        r->background = brush;
+}
+
+void* user32_record_background(HWND hwnd)
+{
+    const struct user32_window_record* r = user32_record_find(hwnd);
+    return r ? r->background : 0;
 }
 
 int user32_record_get_extra_long(HWND hwnd, int index, unsigned* out_val)

@@ -130,7 +130,7 @@ u64 ProfileSleepTicks(SmokeProfile profile)
     case SmokeProfile::PeWinkill:
         return kTicksPerSecond * 10; // real-world MSVC PE w/ DLL preload
     case SmokeProfile::Linux:
-        return kTicksPerSecond * 5; // single Linux ABI smoke
+        return kTicksPerSecond * 10; // Linux ABI exercisers; synproc forks ~100 children
     case SmokeProfile::Browser:
         return kTicksPerSecond * 25; // 2 browser PEs: DNS + TCP + HTTP x4
     case SmokeProfile::CancellationSmp:

@@ -152,6 +152,11 @@ static void check_one_second(void)
     unsigned char other[40];
     make_fmt(other, 1, 1, 22050, 8);
     W2A_EXPECT(waveOutOpen(NULL, 0xFFFFFFFFu, other, NULL, 0, 1 /* WAVE_FORMAT_QUERY */) == 0);
+    /* So does a format the mixer cannot read, asked about or opened. */
+    HANDLE refused = (HANDLE)&hdr;
+    make_fmt(other, 2 /* ADPCM */, 1, 22050, 4);
+    W2A_EXPECT(waveOutOpen(NULL, 0xFFFFFFFFu, other, NULL, 0, 1) == 32); /* WAVERR_BADFORMAT */
+    W2A_EXPECT(waveOutOpen(&refused, 0xFFFFFFFFu, other, NULL, 0, 0) == 32 && refused == NULL);
 
     fad_advance(500);
     W2A_EXPECT((hdr.flags & 1u) == 0u);

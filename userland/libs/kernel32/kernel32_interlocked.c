@@ -962,21 +962,7 @@ __declspec(dllexport) void* RtlLookupFunctionEntry(unsigned long long ControlPc,
         return (void*)0;
     if (ImageBase != (unsigned long long*)0)
         *ImageBase = base;
-    const K32_RUNTIME_FUNCTION* fns = (const K32_RUNTIME_FUNCTION*)(view.base + view.pdata_rva);
-    const unsigned int n = view.pdata_size / (unsigned int)sizeof(K32_RUNTIME_FUNCTION);
-    const unsigned int off = (unsigned int)(ControlPc - base);
-    unsigned int lo = 0, hi = n;
-    while (lo < hi)
-    {
-        const unsigned int mid = lo + (hi - lo) / 2;
-        if (off < fns[mid].BeginAddress)
-            hi = mid;
-        else if (off >= fns[mid].EndAddress)
-            lo = mid + 1;
-        else
-            return (void*)&fns[mid];
-    }
-    return (void*)0;
+    return (void*)duet_pe_lookup_function(&view, (unsigned int)(ControlPc - base));
 }
 
 /* ------------------------------------------------------------------

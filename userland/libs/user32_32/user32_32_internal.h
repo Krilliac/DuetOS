@@ -220,6 +220,11 @@ void user32_strcpy_ascii(char* dst, unsigned cap, const char* src);
  * ------------------------------------------------------------------ */
 void user32_record_create(HWND hwnd, const char* cls, const char* title, HWND parent, int ctrl_id, int cb_wnd_extra);
 void user32_record_destroy(HWND hwnd);
+/* The class background brush a window was created with (NULL = none), and
+ * the DefWindowProc erase that uses it (user32_32_misc.c). */
+void user32_record_set_background(HWND hwnd, void* brush);
+void* user32_record_background(HWND hwnd);
+LRESULT user32_default_erase(HWND hwnd, HDC dc);
 void user32_dialog_on_destroy(HWND hwnd);
 void user32_record_set_title(HWND hwnd, const char* title);
 int user32_record_get_extra_long(HWND hwnd, int index, unsigned* out_val);

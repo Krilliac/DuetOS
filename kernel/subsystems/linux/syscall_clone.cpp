@@ -57,9 +57,6 @@
 namespace duetos::subsystems::linux::internal
 {
 
-// Defined in syscall_misc.cpp — avoids modifying shared syscall_internal.h.
-void LinuxRegisterClearChildTid(u64 tid, core::Process* proc, u64 user_tid_ptr);
-
 namespace
 {
 
@@ -202,16 +199,12 @@ void InitForkChildSignalState(sched::Task* task, void* context)
     mm::KFree(arg);
 
     const u64 my_tid = sched::CurrentTaskId();
-    core::Process* my_proc = core::CurrentProcess();
     if (d.child_settid_va != 0)
     {
         const u32 tid_u32 = static_cast<u32>(my_tid);
         (void)mm::CopyToUser(reinterpret_cast<void*>(d.child_settid_va), &tid_u32, sizeof(tid_u32));
     }
-    if (d.clear_child_tid_va != 0 && my_proc != nullptr)
-    {
-        LinuxRegisterClearChildTid(my_tid, my_proc, d.clear_child_tid_va);
-    }
+    sched::SchedLinuxClearChildTidStore(sched::CurrentTask(), d.clear_child_tid_va);
 
     arch::SerialWrite("[linux/clone] task tid=");
     arch::SerialWriteHex(my_tid);

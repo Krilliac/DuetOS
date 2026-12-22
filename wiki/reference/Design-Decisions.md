@@ -20202,6 +20202,78 @@ Rejected:
   eight entries, and spread, `apply` and `[].slice.call` would each need a
   second path.
 
+## 2026-12-21 - Unreachable in-flight sockets are found on drop, not by a sweeper
+
+Dropping a reference to a socket that is itself in a queue checks whether queued
+`SCM_RIGHTS` messages now hold the only references left, and releases what nobody
+can receive any more (`FindUnreachable`, `scm_rights_queue.h`). No other drop can
+make a queue unreachable, so an unread message does not slow down the sockets of
+other programs. A send that queues a socket checks too, because the last
+descriptor may have been closed before the transfer was queued. References are
+compared with the number of queued transfers under the queue lock, so the
+answer cannot go stale while it is acted on.
+
+Rejected:
+- Refusing to send AF_UNIX sockets at all: passing sockets is a normal use.
+- A periodic sweep: until it runs, `pipe()` and `socket()` fail for everyone.
+- Relying on the nesting limit to bound the release stack: a chain can also be
+  built from its tail, where every single send looks shallow.
+
+## 2026-12-21 - rt_sigreturn finds its frame from the user stack pointer
+
+`LinuxSignalRestoreFrame` reads the frame at the user `rsp`, as Linux does, and
+the per-process list of live signal frames is gone. What protects the kernel is
+the validation of the frame's contents, not who wrote it: a program can only
+load registers it could have set itself.
+
+Rejected:
+- A longer list, or dropping rows below the current stack pointer: handlers can
+  run on several stacks, so no rule can tell a live frame from a dead one.
+- Copying the list at fork: it repairs one symptom and keeps the limit.
+
+## 2026-12-22 - A futex in a shared page is keyed by its physical address
+
+The kind of page decides the key (`FutexKeyFromPte`): physical address for
+shared and borrowed pages, address space plus virtual address for the rest.
+Frames get reused, so a waiter only matches while its own page table still maps
+the frame.
+
+Rejected:
+- The physical address for every word: a copy-on-write break moves a private
+  page and would strand its waiters.
+- Pinning the frame for the length of the wait: `munmap` and exit would then
+  have to wait for, or hand the frame over to, the futex table.
+- Moving a waiter of another process in `FUTEX_REQUEUE`: its address for the
+  second word is unknown, so its key could not be checked later. It is woken.
+
+## 2026-12-22 - SA_RESTART re-executes the syscall instruction
+
+The dispatcher sets `rip` back to the `syscall` instruction and `rax` to the
+number before the signal frame is built, so the handler returns into the call.
+
+Rejected:
+- A loop around the handler inside the kernel: the handler runs in ring 3 and
+  may leave with `siglongjmp`.
+- Restarting every interrupted call: a call that sleeps for a relative time
+  would start its time again. The list holds reads and receives only.
+
+## 2026-12-21 — Untrusted tables and quotas are checked where they are used
+
+- **PE unwind data.** `duet_pe_parse` checks the headers, sections and the
+  `.pdata` range only; `duet_pe_lookup_function` validates the one entry its
+  binary search returns. **Rules out** walking the whole function table at
+  parse time: it ran several times per stack frame, and one odd entry turned
+  off unwinding for the module.
+- **Socket pool quota.** The per-process share is counted by scanning the 256
+  slots under the pool lock. **Rules out** a separate per-process counter,
+  which every teardown path would have to keep in step.
+- **Text to floating point.** `duet_strtod.h` has two paths: one exact double
+  operation for a double of at most 15 digits with a power of ten within 22
+  (only where `FLT_EVAL_METHOD` is 0 and, on i386, doubles are SSE2), and
+  big-integer long division for everything else, including every float.
+  **Rules out** a table-driven Eisel-Lemire path: more code and data to verify
+  for a CRT parser.
+
 ### Counters shared by several CPUs are `SatAtomicU64` (2026-12-22, n-tsan)
 
 - **Decision:** a saturating counter that no single lock or CPU owns is declared `util::SatAtomicU64`; its operators are one relaxed compare-exchange each. `SatU64` stays the plain load, add and store, for counters under one lock.
