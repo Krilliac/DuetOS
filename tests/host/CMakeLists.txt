@@ -12236,6 +12236,10 @@ fuvm_extract_span(track_popup_align subsystems/win32/window_syscall.cpp
 # sv2-3: a program may not take the kernel console down with a popup; the syscall's own opening lines.
 fuvm_extract_span(track_popup_align subsystems/win32/window_syscall.cpp
     "    else if (ay > max_ay)" "    CompositorUnlock();" tpa_open)
+# The sign-in gate covers the desktop on the themes whose wallpaper does not fill the frame.
+add_host_test(login_gate_opaque)
+fuvm_extract_span(login_gate_opaque security/login.cpp
+    "    FramebufferBeginCompose();\n\n    // 1. Backdrop" "    WallpaperPaint(ThemeCurrent().desktop_bg);" lgo_backdrop)
 # UX2-3: the flat toast's text is drawn in an ink that reads on the toast's own fill (white on High Contrast's
 # yellow measured 1.07:1). KindPanelRgb and the lines of NotifyRedraw that bind fill, border and ink.
 add_host_test(notify_toast_ink)
