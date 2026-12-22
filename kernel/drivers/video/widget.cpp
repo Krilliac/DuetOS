@@ -6295,12 +6295,14 @@ namespace
 
 // A resolution on trial (widget.h DesktopLayoutHoldBegin): every window as
 // it was before, by window slot, and the geometry that layout belongs to.
-// Under CompositorLock, except the flag, which the session autosave reads
-// without it.
+// Written under CompositorLock. A session save reads the flag, the epoch and
+// the `before` rectangles without it (DesktopLayoutHoldBounds).
 constinit WindowTrialHold g_layout_hold[kMaxWindows] = {};
 constinit u32 g_layout_hold_fb_w = 0;
 constinit u32 g_layout_hold_fb_h = 0;
 constinit u8 g_layout_hold_active = 0;
+// One more for every hold that begins or ends (DesktopLayoutHoldEpoch).
+constinit u32 g_layout_hold_epoch = 0;
 // Set by every relayout, taken by the mouse reader (DesktopRelayoutTakeHappened).
 constinit bool g_relayout_happened = false;
 
@@ -6482,12 +6484,44 @@ void DesktopLayoutHoldBegin()
         }
         WindowTrialHoldTake(g_layout_hold[h], w.generation, WindowLayoutOf(w));
     }
-    __atomic_store_n(&g_layout_hold_active, static_cast<u8>(1), __ATOMIC_RELEASE);
+    // Epoch before the flag: a reader that sees this epoch sees a whole table.
+    __atomic_fetch_add(&g_layout_hold_epoch, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_layout_hold_active, static_cast<u8>(1), __ATOMIC_SEQ_CST);
 }
 
 void DesktopLayoutHoldDrop()
 {
-    __atomic_store_n(&g_layout_hold_active, static_cast<u8>(0), __ATOMIC_RELEASE);
+    // Flag before the epoch: the table is not written again until a later
+    // Begin, and a reader that was in it by then sees the epoch move.
+    if (__atomic_exchange_n(&g_layout_hold_active, static_cast<u8>(0), __ATOMIC_SEQ_CST) != 0)
+    {
+        __atomic_fetch_add(&g_layout_hold_epoch, 1u, __ATOMIC_SEQ_CST);
+    }
+}
+
+u32 DesktopLayoutHoldEpoch()
+{
+    return __atomic_load_n(&g_layout_hold_epoch, __ATOMIC_SEQ_CST);
+}
+
+bool DesktopLayoutHoldBounds(WindowHandle h, u32* x_out, u32* y_out, u32* w_out, u32* h_out)
+{
+    if (!DesktopLayoutHoldActive() || h >= kMaxWindows)
+    {
+        return false;
+    }
+    const WindowTrialHold& hold = g_layout_hold[h];
+    const RegisteredWindow& w = g_windows[h];
+    // A window opened during the trial has no earlier place.
+    if (!hold.held || !w.alive || hold.generation != w.generation)
+    {
+        return false;
+    }
+    *x_out = hold.before.rect.x;
+    *y_out = hold.before.rect.y;
+    *w_out = hold.before.rect.w;
+    *h_out = hold.before.rect.h;
+    return true;
 }
 
 bool DesktopLayoutHoldActive()

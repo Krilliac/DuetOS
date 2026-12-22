@@ -329,6 +329,13 @@ void FormatPayload(char* dst, u64 cap, u64* len_out)
             // one, and writing it would lose the layout for good.
             SessionHeldWinOverlay(g_held_win[i], &x, &y, &w, &hgt);
         }
+        else
+        {
+            // A resolution on trial has moved the windows for a screen
+            // nobody confirmed (widget.h DesktopLayoutHoldBegin): the place
+            // the window had before it is the one a save records.
+            (void)v::DesktopLayoutHoldBounds(h, &x, &y, &w, &hgt);
+        }
         Append(dst, &pos, cap, "win.");
         AppendU32(dst, &pos, cap, i);
         Append(dst, &pos, cap, ".x=");
@@ -1238,18 +1245,24 @@ void SessionRestoreSave()
         return;
     }
     // A resolution on trial has moved the windows for a screen the user has
-    // not confirmed. Nothing is written until it is kept or taken back
-    // (widget.h DesktopLayoutHoldBegin); the next save after that carries
-    // whatever else changed meanwhile. Asked again after the format, which
-    // reads the windows without the compositor lock.
-    if (drivers::video::DesktopLayoutHoldActive())
-    {
-        return;
-    }
+    // not confirmed. The save still happens: it carries the theme and every
+    // setting, and the last one runs at power-off. FormatPayload writes each
+    // window where it was before the trial. It reads the windows and that
+    // hold without the compositor lock, so a trial that begins or ends
+    // meanwhile could leave a payload with both layouts in it: format again.
     char buf[kPayloadCap];
     u64 len = 0;
-    FormatPayload(buf, kPayloadCap, &len);
-    if (len == 0 || drivers::video::DesktopLayoutHoldActive())
+    for (u32 attempt = 0; attempt < 3u; ++attempt)
+    {
+        const u32 epoch = drivers::video::DesktopLayoutHoldEpoch();
+        FormatPayload(buf, kPayloadCap, &len);
+        if (epoch == drivers::video::DesktopLayoutHoldEpoch())
+        {
+            break;
+        }
+        len = 0; // a mixed payload is never written
+    }
+    if (len == 0)
     {
         return;
     }

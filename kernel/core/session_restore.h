@@ -74,6 +74,10 @@ void SessionRestoreApply();
 /// byte-for-byte, the FAT32 write is skipped (so the 1 Hz
 /// autosave doesn't beat the FAT mirror). Safe to call when no
 /// FAT32 volume is mounted (no-op).
+/// While a resolution is on trial (Settings > Display, widget.h
+/// DesktopLayoutHoldBegin) a save writes each window where it was before
+/// the trial and everything else as it is now, so the save at power-off
+/// keeps a setting changed during the trial.
 void SessionRestoreSave();
 
 /// Apply the window rectangles SESSION.CFG saved for the kept resolution.

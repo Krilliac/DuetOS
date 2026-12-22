@@ -322,10 +322,12 @@ disk must not keep an unreadable mode on screen.
   (`DesktopLayoutHoldBegin`, rule in `window_refit.h`): the relayout that
   lands back on the old geometry gives every window its old rectangle
   and restore bounds, unless the user moved or resized it during the
-  trial. Keep drops the hold. While it is active the session autosave
-  writes nothing, so the trial layout never reaches `SESSION.CFG`. A
-  second Apply during the 10 s keeps the first mode as the one to return
-  to.
+  trial. Keep drops the hold. While it is active a session save still
+  writes the theme and every setting (the last save runs at power-off),
+  but each window where it was before the trial
+  (`DesktopLayoutHoldBounds`), so the trial layout never reaches
+  `SESSION.CFG`. A second Apply during the 10 s keeps the first mode as
+  the one to return to.
 - **A double click does not confirm.** The action line turns into
   "KEEP THIS MODE? click here" under the pointer; a click there counts
   only once the double-click time or one second, whichever is longer,

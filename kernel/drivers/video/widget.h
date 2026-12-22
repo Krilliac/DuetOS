@@ -1495,8 +1495,8 @@ bool DesktopRelayoutTakeHappened();
 ///     window moved onto a smaller screen would stay there), unless the
 ///     window was moved, resized, maximized or restored since the last
 ///     relayout, in which case its new place stands; the hold then ends;
-///   - the session autosave does not write window rectangles
-///     (`DesktopLayoutHoldActive`).
+///   - a session save writes each window where it was before the trial
+///     (`DesktopLayoutHoldBounds`), and everything else as it is now.
 /// A second call while a hold is active keeps the first layout. `Drop` ends
 /// the hold and restores nothing (Keep, or a return that failed). Caller
 /// holds CompositorLock, outside a compose pass (running tweens are landed).
@@ -1504,6 +1504,18 @@ bool DesktopRelayoutTakeHappened();
 void DesktopLayoutHoldBegin();
 void DesktopLayoutHoldDrop();
 bool DesktopLayoutHoldActive();
+
+/// For the session save, which runs without CompositorLock (it does disk
+/// I/O and is also called under the lock, from Settings' power buttons).
+/// `Bounds`: true, with the rectangle window `h` had when the trial began,
+/// while a hold is active and `h` is a window it remembers; false (outputs
+/// untouched) otherwise, and the live rectangle is then the one to save.
+/// `Epoch` moves whenever a hold begins or ends. A reader takes it before
+/// and after its pass over the windows and throws the pass away when it
+/// moved: only then can it have read one window from before a trial and the
+/// next from during it, or a table that was being rewritten.
+bool DesktopLayoutHoldBounds(WindowHandle h, u32* x_out, u32* y_out, u32* w_out, u32* h_out);
+u32 DesktopLayoutHoldEpoch();
 
 /// Boot self-test of the relayout wiring: a normal window with a running
 /// tween, a maximized and a snapped scratch window laid out for a screen
