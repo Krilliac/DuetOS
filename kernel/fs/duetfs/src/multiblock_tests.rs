@@ -4,17 +4,19 @@
 //   - every offset / length / extent shape reads back byte-exact whether the
 //     device offers runs, refuses large ones or offers none;
 //   - a bad block inside a run is reported and its bytes are not returned;
-//   - a read-only journal overlay shows through a run.
+//   - a read-only journal overlay shows through a run;
+//   - a store to the caller's buffer during a write never leaves a block whose
+//     checksum does not match its data.
 
 use alloc::vec::Vec;
 
 use crate::crc32::crc32;
-use crate::ffi::{duetfs_read_file, duetfs_truncate, DuetFsDevice};
+use crate::ffi::{duetfs_read_file, duetfs_truncate, duetfs_write_at, duetfs_write_in_place, DuetFsDevice};
 use crate::format::{BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK, CRC_TABLE_LBA, NODE_KIND_FILE, ROOT_NODE_ID};
 use crate::fs::Fs;
 use crate::journal;
 use crate::meta_lock::MetaLockGuard;
-use crate::mount_cache_tests::{create, pattern, stat, write, Medium, STATUS_OK};
+use crate::mount_cache_tests::{create, pattern, stat, write, Medium, RACING_BYTE, STATUS_OK};
 use crate::test_support::VecBlockDev;
 
 const STATUS_CORRUPT: u32 = 13;
@@ -111,6 +113,48 @@ fn every_run_shape_is_byte_exact() {
             (rep.missing_blocks, rep.block_crc_mismatch, rep.leaked_blocks),
             (0, 0, 0)
         );
+    }
+}
+
+/// Page-cache writeback passes the live shared page: another CPU can store to
+/// it at any moment of the call.
+#[test]
+fn a_store_to_the_buffer_during_the_write_leaves_the_file_readable() {
+    let _hold = MetaLockGuard::acquire().expect("lock");
+    for (serial, (len, max_run, in_place)) in [
+        (BLOCK_SIZE, 16u32, true),
+        (KIB_256, 16, false),
+        (KIB_256, 16, true),
+        (KIB_256, 0, false),
+        (KIB_256 - 100, 16, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let what = std::format!("{len} bytes, max_run {max_run}, in_place {in_place}");
+        let m = Medium::formatted(1024);
+        m.max_run.set(max_run);
+        let d = m.desc(0x1_0000_0070 + serial as u64);
+        let (_, id) = create(&d, "/shared", NODE_KIND_FILE);
+        assert_eq!(write(&d, id, 0, &pattern(len, 1)), STATUS_OK);
+
+        let data = pattern(len, 2);
+        let mut page = data.clone();
+        let (start, mut n) = (page.as_mut_ptr(), 0usize);
+        m.racing_store.set(Some((start, len)));
+        let write_fn = if in_place { duetfs_write_in_place } else { duetfs_write_at };
+        let st = unsafe { write_fn(&d, id, 0, start.cast(), len, &mut n) };
+        m.racing_store.set(None);
+        assert_eq!((st, n), (STATUS_OK, len), "{what}");
+        assert_eq!(page[0], RACING_BYTE, "{what}: nothing raced the write");
+
+        let mut back = alloc::vec![0u8; len];
+        assert_eq!(read(&d, id, 0, &mut back), (STATUS_OK, len), "{what}");
+        // Either side of the race is fine for the bytes stored to.
+        for (i, (got, want)) in back.iter().zip(&data).enumerate() {
+            let raced = i % BLOCK_SIZE == 0 && *got == RACING_BYTE;
+            assert!(got == want || raced, "{what}: byte {i}");
+        }
     }
 }
 

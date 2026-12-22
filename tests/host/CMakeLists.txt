@@ -11381,3 +11381,14 @@ set_property(
     TARGET test_exfat_allocator
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
 )
+
+# b1-exfat-duetfs: laying another filesystem over a block device makes DuetFS
+# forget the mount state it keeps.
+add_host_test(duetfs_foreign_format)
+target_compile_definitions(
+    test_duetfs_foreign_format
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)
+host_kernel_function(duetfs_foreign_format shell/shell_storage.cpp "void CmdMkfs" b1_cmd_mkfs)

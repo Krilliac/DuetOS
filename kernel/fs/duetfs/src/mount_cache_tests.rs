@@ -33,6 +33,9 @@ use crate::test_support::VecBlockDev;
 pub(crate) const STATUS_OK: u32 = 0;
 const STATUS_NOT_FOUND: u32 = 2;
 
+/// What `Medium::racing_store` stores.
+pub(crate) const RACING_BYTE: u8 = 0xEE;
+
 pub(crate) type Block = [u8; BLOCK_SIZE];
 
 /// In-memory medium that counts device calls, logs writes and fails on demand.
@@ -45,6 +48,9 @@ pub(crate) struct Medium {
     log: RefCell<Option<Vec<(u32, Block)>>>,
     /// Writes and flushes still allowed before every later one fails.
     budget: Cell<Option<u64>>,
+    /// `(start, bytes)` of a caller buffer someone else keeps storing to: each
+    /// block write first changes one byte of every page of it.
+    pub(crate) racing_store: Cell<Option<(*mut u8, usize)>>,
 }
 
 impl Medium {
@@ -56,6 +62,7 @@ impl Medium {
             max_run: Cell::new(16),
             log: RefCell::new(None),
             budget: Cell::new(None),
+            racing_store: Cell::new(None),
         }
     }
 
@@ -141,6 +148,11 @@ unsafe extern "C" fn write_cb(cookie: *mut c_void, lba: u32, src: *const u8) -> 
     m.writes.set(m.writes.get() + 1);
     if !m.spend() {
         return -1;
+    }
+    if let Some((page, bytes)) = m.racing_store.get() {
+        for at in (0..bytes).step_by(BLOCK_SIZE) {
+            unsafe { core::ptr::write_volatile(page.add(at), RACING_BYTE) };
+        }
     }
     let mut block = [0u8; BLOCK_SIZE];
     unsafe { core::ptr::copy_nonoverlapping(src, block.as_mut_ptr(), BLOCK_SIZE) };
