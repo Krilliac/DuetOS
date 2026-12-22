@@ -121,10 +121,12 @@ static void duet_ae_sys_wake(DuetAeU32* addr)
 {
     (void)duet_ae_syscall(209 /* SYS_WAKE_BY_ADDRESS */, (DuetAePtr)addr, 1, 0, 0);
 }
-/* Returns the thread handle, negative on failure. */
+/* Returns the thread handle, negative on failure. The program's callbacks run
+ * on this thread, so it gets the 1 MiB of stack a Windows thread has; the
+ * default here is 64 KiB. The pages are committed when they are touched. */
 static long long duet_ae_sys_thread_create(DuetAeThreadFn fn, void* arg)
 {
-    return duet_ae_syscall(45 /* SYS_THREAD_CREATE */, (DuetAePtr)fn, (DuetAePtr)arg, 0, 0);
+    return duet_ae_syscall(45 /* SYS_THREAD_CREATE */, (DuetAePtr)fn, (DuetAePtr)arg, 0x100000u, 0);
 }
 static void duet_ae_sys_close(long long handle)
 {
