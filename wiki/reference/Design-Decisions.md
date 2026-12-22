@@ -19210,3 +19210,18 @@ Rejected:
 - A user-mode poll loop for timeouts: it would leave `ws2_32` callers, which share the kernel socket, unbounded.
 - Infinite WinINet defaults: a silent server would hang every program that sets no timeout.
 - Reading a timeout value as signed: it refused `INFINITE`.
+
+## 2026-12-22 - An endless wait on latches only is not a hung task (g-native-small)
+
+`KMultiWait` marks its wait queue `idle_wait` when the wait has no timeout and
+every item is a latch (a process or thread to exit, a key, the current process),
+and the hung-task detector skips such a sleeper. Parked services and a shell
+behind a long command block for as long as that takes.
+
+Rejected:
+- Sleeping in a loop in user mode to stay out of `Blocked`: it brings the timer
+  wake-ups back and leaves every other program's endless wait reported.
+- `SchedExemptCurrentFromHungTask()` in the syscall: it is never cleared, so a
+  later real hang of the same thread would go unreported.
+- Skipping every user-mode wait: an event, semaphore or mutex that nobody
+  signals is the deadlock the detector is there to name.

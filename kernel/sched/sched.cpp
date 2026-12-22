@@ -9868,6 +9868,12 @@ u64 SchedSnapshotBlockedTasks(SchedBlockedTaskInfo* out, u64 cap)
             // filesystem locks remain fully covered by the hung-task detector.
             continue;
         }
+        if (t->waiting_on != nullptr && t->waiting_on->idle_wait)
+        {
+            // An endless wait for an exit, or for nothing (a parked
+            // service, a shell behind a long command): see KMultiWait.
+            continue;
+        }
         out[written].id = t->id;
         out[written].name = t->name;
         out[written].block_start_tick = t->block_start_tick;

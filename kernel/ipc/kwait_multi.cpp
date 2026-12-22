@@ -228,6 +228,22 @@ bool TryAll(const KMultiWaitRequest& request, WaitState& state, KMultiWaitResult
 
 } // namespace
 
+namespace
+{
+
+// Nothing but latches (a thread or process to exit, a key, nothing at all):
+// with no timeout such a wait is as long as what it waits for, not a hang.
+// An event, semaphore or mutex that nobody signals stays reportable.
+bool OnlyLatches(const KMultiWaitRequest& request)
+{
+    for (u32 i = 0; i < request.count; ++i)
+        if (request.items[i].kind != KWaitKind::Latch)
+            return false;
+    return true;
+}
+
+} // namespace
+
 KMultiWaitResult KMultiWait(const KMultiWaitRequest& request)
 {
     const bool alertable = request.alerted != nullptr;
@@ -261,6 +277,8 @@ KMultiWaitResult KMultiWait(const KMultiWaitRequest& request)
     // Most calls end here, before any list is touched.
     if (settled(true) || (!request.infinite && request.ticks == 0))
         return result;
+
+    state.waiter.queue.idle_wait = request.infinite && OnlyLatches(request);
 
     const u64 start = sched::SchedNowTicks();
     const u64 budget = request.ticks > kMaxRelativeWaitTicks ? kMaxRelativeWaitTicks : request.ticks;
