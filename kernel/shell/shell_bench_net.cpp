@@ -10,10 +10,11 @@
  *                               TLS record size), MB/s.
  *
  * Context: shell task (process context, may block). A command typed at the
- * desktop runs in the keyboard reader itself: until it returns there are no
- * keys, and no Ctrl+C either. ShellInterruptRequested() only sees one from
- * another task (COM1), so every run needs a limit of its own. Rig: start any HTTP
- * server on the QEMU host and use 10.0.2.2; adding
+ * desktop runs in the keyboard reader itself, one typed on COM1 in the reader
+ * of COM1: until it returns, that console takes no keys, and no Ctrl+C either.
+ * ShellInterruptRequested() only sees one from the other console, so every run
+ * needs a limit of its own. Rig: start any HTTP server on the QEMU host and use
+ * 10.0.2.2; adding
  *   -object filter-buffer,id=f0,netdev=net0,queue=rx,interval=25000
  * to QEMU delays delivery to the guest and so models a longer round trip.
  */

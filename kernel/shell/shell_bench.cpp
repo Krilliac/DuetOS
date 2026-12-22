@@ -540,8 +540,8 @@ void PrintUsage()
     ConsoleWriteChar('\n');
     ConsoleWriteln("  reports cycles/op, ns/op, ops/sec");
     ConsoleWriteln("  every run ends by itself: ITERS at most 20x the default, sched 60 s,");
-    ConsoleWriteln("  tcp 30 s or 256 MiB, aesgcm 65536 KiB. ^C typed at the desktop has no");
-    ConsoleWriteln("  effect before that; from COM1 it stops tcp and aesgcm");
+    ConsoleWriteln("  tcp 30 s or 256 MiB, aesgcm 65536 KiB. ^C stops tcp and aesgcm only from");
+    ConsoleWriteln("  the other console: COM1 for a run started at the desktop, and vice versa");
 }
 
 } // namespace
