@@ -12386,3 +12386,8 @@ host_kernel_function(aml_namespace_ready acpi/aml.cpp "bool AmlNamespaceReady" a
 
 # n-usb-smokes: the QEMU smokes take values only out of finished log lines.
 add_test(NAME guest_log_reading_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-guest-log-reading-contract.py")
+
+# n-usb-smokes: the sign-in screen's own repaint keeps the mouse pointer.
+add_host_test(login_cursor)
+target_compile_definitions(test_login_cursor PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(login_cursor security/login.cpp "void GuiRepaint" login_cursor_gui_repaint)
