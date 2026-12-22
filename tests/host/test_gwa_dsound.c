@@ -35,9 +35,11 @@ static int acquire_with_window(void)
 {
     const int ok = duet_ae_acquire();
     void (*const other)(void) = g_in_window;
-    g_in_window = NULL;
     if (other)
+    {
+        g_in_window = NULL;
         other();
+    }
     return ok;
 }
 #define duet_ae_acquire acquire_with_window
