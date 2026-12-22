@@ -316,7 +316,7 @@ All write-side FAT operations are admin-gated.
 | `read <handle> <lba> [count]` | Hexdump sectors from a block device (admin) |
 | `mkfs <handle> ERASE` | Lay down a fresh FAT32 BPB on the named handle (DESTRUCTIVE, admin) |
 | `mkfs.duetfs <handle> ERASE` | Lay down a fresh DuetFS image on the named handle (DESTRUCTIVE, admin) |
-| `install <handle> INSTALL [--duetfs]` | Run the disk-installer pipeline: GPT (ESP / system / crash-dump) + FAT32 ESP format + system format (FAT32 default, DuetFS with `--duetfs`) + ESP grub.cfg stub + BOOTX64.EFI copy + auto-mount /esp + /system (DESTRUCTIVE, admin, ≥about 550 MiB minimum disk) |
+| `install <handle> INSTALL [--duetfs]` | Run the disk-installer pipeline: GPT (ESP / system / crash-dump) + FAT32 ESP format + system format (FAT32 default, DuetFS with `--duetfs`) + ESP grub.cfg stub + BOOTX64.EFI copy + auto-mount /esp + /system (DESTRUCTIVE, admin; needs a disk of at least about 550 MiB) |
 | `lastdump` | Last in-RAM minidump readout (signature + size). Copies under the minidump emit claim: while a dump is being built or persisted it prints `a minidump is being written right now; try again`, and a crash dump on another CPU during the short copy is skipped (see [Logging-And-Tracing](../kernel/Logging-And-Tracing.md), Design-Decisions DP-12) |
 | `pe-triage [pid]` | Win32 PE first-run import report — unresolved IAT entries per process (no args = every process with misses) |
 | `caplog [count]` | Newest-first dump of the cap-gate denial ring (sequence, tick, pid, syscall #, missing cap). Counts of total calls / denies / dropped-from-ring print as a header. |
@@ -483,7 +483,7 @@ All write-side FAT operations are admin-gated.
 | `trace [on\|off]` | Toggle trace threshold + show in-flight scopes (admin) | |
 | `metrics` | Log resource snapshot | |
 | `health`, `checkup` | Runtime invariant scan (heap/frames/sched/CRX) | |
-| `leakcheck [class <name>\|pid <n>\|<class>]` | Unified resource-leak summary | Aggregates heap / frames / kstack / AS regions / kobject + Win32 handles / sockets / GDI / CPU runaway / GPU contexts+surfaces+cmdbufs+VRAM. `leakcheck heap` shows top-N caller RIPs (same as `heap leaks`). `leakcheck pid <n>` reports residue attributable to a single PID. GPU rows return zero today — populated by the GPU driver as resource tracking lands. |
+| `leakcheck [class <name>\|pid <n>\|<class>]` | Unified resource-leak summary (admin) | Aggregates heap / frames / kstack / AS regions / kobject + Win32 handles / sockets / GDI / CPU runaway / GPU contexts+surfaces+cmdbufs+VRAM. `leakcheck heap` shows top-N caller RIPs (same as `heap leaks`). `leakcheck pid <n>` reports residue attributable to a single PID. GPU rows return zero today — populated by the GPU driver as resource tracking lands. |
 | `dumpstate` | Snapshot every kernel subsystem to serial (admin) | |
 | `selfthink [sub]` | Cross-subsystem self-portrait + causal-chain ring | No gate — pure read over the same counters `resmon` / `ps` / `health` / `dfix` expose. Subcommands: `causality [N]` (last N causal entries, default 32), `baselines` (per-metric mean/stddev/anomalies), `feedback` (autonomic action outcomes), `why` (operator narrative), `prev` (prior-boot chain from `KERNEL.THK`). See [Self-Thinking](../kernel/Self-Thinking.md). |
 | `kpath <sub>` | Code-path execution ledger | No gate — reflects what the boot log already exposed. `list` (per-category visit summary), `show <category>`, `hits <substring>`, `dump` (full TSV to console), `flush` (rewrite `KERNEL.KPATH.TSV`). See [Code Path Ledger](../kernel/Code-Path-Ledger.md). |
@@ -494,7 +494,7 @@ All write-side FAT operations are admin-gated.
 | `bp`, `breakpoint` | Kernel breakpoints (sw + hw) (admin) | |
 | `dbg <subcmd>` | Native interactive debugger (admin) | Subcommands: `ps`, `mem <pid> <addr> [len]`, `dis <pid> <addr> [rows]`, `bp {list\|add\|rm\|resume\|step}`, `regs <bp_id>`, `watch {add\|list\|rm}`, `scan <pid> <hexbytes>`, `sysinfo`, `syms`, `threads`. Mirrors the GUI debugger app — see [Debugger](../tooling/Debugger.md). |
 | `probe <args>` | Runtime probe arming (admin) | |
-| `livepatch status\|selftest` | Signed kernel livepatches | |
+| `livepatch status\|selftest` | Signed kernel livepatches | `selftest` is (admin) |
 | `lockdep panic on\|off` | Toggle lock-inversion-promotes-panic (admin) | |
 | `cap-audit mode <off\|sample\|full>` | Cap-gate audit verbosity (admin) | |
 | `domain <args>` | DEPRECATED — alias for `module` (admin) | Removed in a future slice. |

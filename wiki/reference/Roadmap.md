@@ -494,13 +494,13 @@ call sites remain in `kernel/`).
 
 - **Still gated:** HLSL bytecode already runs on the userland DXBC SM4/SM5
   register-machine VM (`userland/libs/dx_dxbc_vm.h`, used by d3d11/d3d12/
-  `dx_raster`; on the D3D11 VM path texture sampling and the Z-buffer are live
-  — D3D9/D3D12 not re-checked); remaining is a DXBC->SPIR-V transpiler so
+  `dx_raster`; on the D3D11 and D3D12 VM paths texture sampling and the
+  Z-buffer are live — D3D9 runs no shaders); remaining is a DXBC->SPIR-V transpiler so
   draws use the now-live in-kernel SPIR-V interpreter (see
   [Vulkan ICD](../subsystems/Vulkan-ICD.md)) plus coverage of unsupported
   opcodes (related: `VkWaitForFences` is a polled yield loop, GAP in
   `graphics_vk.cpp`), geometry/hull/domain/compute shaders,
-  multi-stream input, D3D9 fixed-function lighting,
+  D3D9 multi-stream input and fixed-function lighting,
   real GPU command-ring submission.
 - **Blocks on:** per-vendor GPU drivers landing real
   command-ring submission; DXBC→SPIR-V transpile for app HLSL.
@@ -1134,7 +1134,8 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
 - **GDI completeness (residuals):**
   - The kernel fill/stroke ops accept all 16 `R2_*` codes and PE32 `gdi32`
     uses them; the x64 `gdi32` still applies a destination-independent colour
-    transform for primitives other than `PatBlt`/`Ellipse`.
+    transform for its line, rectangle, ellipse and pixel calls (`PatBlt`
+    applies all 16).
   - Clip enforcement for outlines, lines and text is whole-shape / whole-run
     bounding-box reject rather than per-pixel (`FillRect` clips per-piece).
   - A path holds at most 512 points and 32 subpaths (`GDI_PATH_MAX_PTS` /
@@ -1390,7 +1391,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 
 - **CreateProcess hProcess is a raw PID (triage-E B10).** `CreateProcessA/W` (`userland/libs/kernel32/kernel32_fs.c`) store the child PID in `PROCESS_INFORMATION.hProcess`, so `WaitForSingleObject`, `GetExitCodeProcess`, `TerminateProcess` and `CloseHandle` act on a number, not a handle. Fix: `kernel/subsystems/win32/spawn_syscall.cpp` already returns a process handle alone (`kProcessSpawnFlagOutProcess`, `spawn_syscall.h`) or a thread handle alone, but CreateProcess needs both together and it rejects `OutThread | OutProcess` (`spawn_syscall.cpp` around line 616), and the kernel32 wait/exit-code paths need a process-handle branch. Exit: a host or QEMU test that waits on `hProcess` and reads the child exit code. **Owner:** kernel Win32 subsystem (`spawn_syscall.cpp`) plus kernel32 (`kernel32_fs.c`, L23's file); no 2026-12-19 lane owns it.
 - **PE32 C++ catch (B34 rest).** `__CxxFrameHandler3` in `userland/libs/vcruntime140_32/vcruntime140_32.c` returns ExceptionContinueSearch (`// GAP:`), so a 0xE06D7363 throw is never caught and `__scrt_common_main_seh`'s `_seh_filter_exe` exits the app. Exit: an MSVC-built PE32 fixture with try/catch that returns from its catch block.
-- **Remaining `& 0xFF` name narrowing.** These still mask UTF-16 code units, so distinct names can alias: `kernel32_32_sync.c` (named PE32 sync objects) and `kernel32_32.c` (`GetModuleHandleW`). Route them through `Win32WidePathToNarrow` / `Duet32WideToAscii` and fail on a code unit above 0xFF.
+- **Remaining `& 0xFF` name narrowing.** These still mask UTF-16 code units, so distinct names can alias. Known name and path sites: `kernel32_32_sync.c` (named PE32 sync objects), `kernel32_32.c` (`GetModuleHandleW`), `advapi32.c` (`reg_w_to_a`, registry subkey and value names), `user32.c` (the `LoadImageW` `LR_LOADFROMFILE` path and `RegisterClassW`), `msvcrt.c` / `ucrtbase.c` (`_wopen` and siblings), `ws2_32.c` (`ws2_w2a`), `wininet.c` (`wininet_w2a`), `shlwapi.c` (`PathFileExistsW`) and `vcruntime140.c` (`__vcrt_GetModuleHandleW`). The list is not exhaustive; `git grep -nE '\(char\) ?\(.*& ?0x[Ff][Ff]u?\)' -- userland/libs` shows the candidates. Route them through `Win32WidePathToNarrow` / `Duet32WideToAscii` and fail on a code unit above 0xFF.
 
 ### ResourceDomain frame + tick charging
 
