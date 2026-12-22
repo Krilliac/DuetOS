@@ -25,6 +25,24 @@ static void dx_gfx_trace(int kind)
 {
     (void)kind;
 }
+
+/* dsound-first-play-race: runs once between a first start's duet_ae_acquire
+ * and what follows it, where a second thread can get in. */
+#define DUET_AE_STREAM DUET_AE_STREAM_DSOUND
+#include "../../userland/libs/common/duet_audio_engine.h"
+static void (*g_in_window)(void);
+static int acquire_with_window(void)
+{
+    const int ok = duet_ae_acquire();
+    void (*const other)(void) = g_in_window;
+    g_in_window = NULL;
+    if (other)
+        other();
+    return ok;
+}
+#define duet_ae_acquire acquire_with_window
+#undef DUET_AE_STREAM
+
 #pragma push_macro("__declspec")
 #undef __declspec
 #define __declspec(x)
@@ -149,6 +167,66 @@ static void check_cursor(DsImpl* ds)
     W2A_EXPECT(dsb_Release(b) == 0u); /* while it plays */
 }
 
+static DsBufferImpl* g_raced;
+static HRESULT g_raced_result;
+static void play_raced(void)
+{
+    g_raced_result = dsb_Play(g_raced, 0, 0, 0);
+}
+/* Two threads play one buffer for the first time: it is one voice, holding
+ * the engine once. */
+static void check_first_play_race(DsImpl* ds)
+{
+    W2A_EXPECT(g_ds_voices == NULL && g_duet_ae.users == 0u);
+    g_raced = new_buffer(ds, 48000, 2, 1920);
+    g_raced_result = DX_E_POINTER;
+    g_in_window = play_raced;
+    W2A_EXPECT(dsb_Play(g_raced, 0, 0, 0) == DX_S_OK && g_raced_result == DX_S_OK);
+    W2A_EXPECT(g_ds_voices == g_raced && g_raced->next != g_raced);
+    W2A_EXPECT(g_duet_ae.users == 1u);
+    if (g_ds_voices == g_raced && g_raced->next == g_raced)
+        exit(w2a_finish("gwa_dsound")); /* the engine would walk that list for ever */
+    fad_forget();
+    fad_advance(100);
+    W2A_EXPECT(g_fad.rec_frames == 480u && status_of(g_raced) == 0u);
+    W2A_EXPECT(dsb_Release(g_raced) == 0u);
+    W2A_EXPECT(g_ds_voices == NULL && g_duet_ae.users == 0u && fad_threads_alive() == 0);
+}
+
+static void* play_thread(void* start)
+{
+    /* Both leave together. */
+    __atomic_fetch_sub((int*)start, 1, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n((int*)start, __ATOMIC_ACQUIRE) != 0)
+        ;
+    return (void*)(size_t)(unsigned)dsb_Play(g_raced, 0, 0, 0);
+}
+/* The same with real threads, for ThreadSanitizer. */
+static void check_first_play_threads(DsImpl* ds)
+{
+    DsBufferImpl* holder = new_buffer(ds, 48000, 2, 1920);
+    W2A_EXPECT(dsb_Play(holder, 0, 0, 0) == DX_S_OK);
+    g_fad.test_threads = 1;
+    for (int round = 0; round < 200; ++round)
+    {
+        int start = 2;
+        pthread_t t[2];
+        void* hr[2] = {NULL, NULL};
+        g_raced = new_buffer(ds, 48000, 2, 1920);
+        for (int i = 0; i < 2; ++i)
+            W2A_EXPECT(pthread_create(&t[i], NULL, play_thread, &start) == 0);
+        for (int i = 0; i < 2; ++i)
+            W2A_EXPECT(pthread_join(t[i], &hr[i]) == 0 && hr[i] == NULL);
+        W2A_EXPECT(g_ds_voices == g_raced && g_raced->next == holder && g_duet_ae.users == 2u);
+        if (g_raced->next == g_raced)
+            exit(w2a_finish("gwa_dsound"));
+        W2A_EXPECT(dsb_Release(g_raced) == 0u);
+    }
+    g_fad.test_threads = 0;
+    W2A_EXPECT(dsb_Release(holder) == 0u);
+    W2A_EXPECT(fad_threads_alive() == 0);
+}
+
 int main(void)
 {
     DsImpl* ds = NULL;
@@ -198,6 +276,8 @@ int main(void)
     if (b8)
         (void)dsb_Release(a);
     W2A_EXPECT(dsb_Release(a) == 0u && dsb_Release(b) == 0u);
+    check_first_play_race(ds);
+    check_first_play_threads(ds);
     W2A_EXPECT(ds_Release(ds) == 0u);
     W2A_EXPECT(fad_threads_alive() == 0);
     return w2a_finish("gwa_dsound");
