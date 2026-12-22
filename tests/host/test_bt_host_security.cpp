@@ -1535,6 +1535,51 @@ void TestUserConnectBeatsReconnect()
     }
 }
 
+// The transport refuses a connect at once: no attempt runs, so the next one
+// must not have to wait for a deadline.
+void TestRefusedConnectEndsAtOnce()
+{
+    const LeAddress x{0u, {0x31u, 0x33u, 0x33u, 0x34u, 0x35u, 0x36u}};
+    const u8 bd[6] = {0x4Au, 0x42u, 0x43u, 0x44u, 0x45u, 0x46u};
+    FakeTransport t;
+    EXPECT_TRUE(BtHostAttach(t.Make()));
+    t.AckQueuedCommands(bd);
+    t.refuse_cmds = true;
+    EXPECT_FALSE(BtHostConnect(x));
+    t.refuse_cmds = false;
+    const usize mark = CmdMark(t);
+    EXPECT_TRUE(BtHostConnect(x));
+    EXPECT_TRUE(ConnectsTo(t, mark, x));
+    BtHostDetach(t.Make());
+}
+
+// Only the answer to a scan start was lost, and nothing needs the scan any
+// more: the controller must not go on scanning. One stop is enough.
+void TestUnansweredScanIsStopped()
+{
+    const LeAddress kbd{0u, {0x33u, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u}};
+    FakeTransport t;
+    usize mark = AttachWithSleepingKeyboard(t, kbd);
+    t.EmitEvent({kEvtCommandComplete, 4u, 1u, static_cast<u8>(kOpScanParams & 0xFFu),
+                 static_cast<u8>(kOpScanParams >> 8u), 0u});
+    EXPECT_EQ(ScanStarts(t, mark), static_cast<usize>(1u));
+    AdvanceMs(2500u); // the command watchdog gives up on it
+    Nudge(t);
+    mark = CmdMark(t);
+    BtHostSetAutoConnectHid(false);
+    AckFrom(t, mark);
+    for (u32 i = 0u; i < 5u; ++i)
+    {
+        AdvanceMs(3000u);
+        Nudge(t);
+        AckFrom(t, mark);
+    }
+    const auto scans = CmdsWithOpcode(t, kOpScanEnable, mark);
+    EXPECT_EQ(scans.size(), static_cast<usize>(1u));
+    EXPECT_TRUE(!scans.empty() && scans[0][3] == 0u);
+    BtHostDetach(t.Make());
+}
+
 } // namespace
 
 int main()
@@ -1554,6 +1599,8 @@ int main()
     TestForgottenLinkStaysUntrusted();
     TestForgetWithdrawsReconnect();
     TestUserConnectBeatsReconnect();
+    TestRefusedConnectEndsAtOnce();
+    TestUnansweredScanIsStopped();
     TestConcurrentAttachDetachAndEventsTsan();
     return ::duetos_host_test::finish_main("bt_host_security");
 }
