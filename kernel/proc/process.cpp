@@ -4210,29 +4210,6 @@ bool DllNameEq(const char* a, const char* b)
     return *a == *b;
 }
 
-void TrimDllSuffix(const char* src, char (&dst)[64])
-{
-    u32 i = 0;
-    if (src != nullptr)
-    {
-        while (i < sizeof(dst) - 1 && src[i] != '\0')
-        {
-            dst[i] = src[i];
-            ++i;
-        }
-    }
-    dst[i] = '\0';
-    if (i >= 4)
-    {
-        char* tail = dst + i - 4;
-        if (tail[0] == '.' && AsciiToLower(tail[1]) == 'd' && AsciiToLower(tail[2]) == 'l' &&
-            AsciiToLower(tail[3]) == 'l')
-        {
-            tail[0] = '\0';
-        }
-    }
-}
-
 bool TidMatchesOwner(u64 owner_tid, u64 caller_tid)
 {
     return caller_tid == 0 || caller_tid == ~0ULL || owner_tid == caller_tid;
@@ -4375,19 +4352,12 @@ u64 FindMatchingDllIndexByNameLocked(const Process* proc, const char* dll_name, 
 
     auto find_exact = [&](const char* needle) -> u64
     {
-        char trimmed[64];
-        TrimDllSuffix(needle, trimmed);
         for (u64 j = 0; j < proc->dll_image_count; ++j)
         {
             const DllImage& img = proc->dll_images[j];
             if (!img.has_exports || !IsDllVisibleToTid(img, caller_tid, /*allow_unloading=*/false))
                 continue;
-            const char* name = PeExportsDllName(img.exports);
-            if (name == nullptr)
-                continue;
-            char other[64];
-            TrimDllSuffix(name, other);
-            if (DllNameEq(trimmed, other))
+            if (detail::PeDllStemEqCi(PeExportsDllName(img.exports), needle))
                 return j;
         }
         return proc->dll_image_count;

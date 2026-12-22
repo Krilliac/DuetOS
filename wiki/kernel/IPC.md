@@ -100,7 +100,12 @@ no periodic re-check that would hide the mistake.
 | Lock order | Held while |
 |------------|------------|
 | event / semaphore `inner` mutexes, by address | testing and consuming a wait-all |
+| one `inner` -> `KWaitList::lock` | signalling an event or a semaphore |
 | `KWaitList::lock` -> `g_sched_lock` | linking, unlinking, signalling |
+
+`KEventSet` and `KSemaphoreRelease` do not touch the object after they unlock
+`inner`, so a caller may signal an object whose last reference belongs to the
+waiter. Every other source holds a reference across `KWaitListSignal`.
 
 ## Handle Table
 

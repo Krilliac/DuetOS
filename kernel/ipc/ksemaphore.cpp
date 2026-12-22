@@ -195,8 +195,8 @@ void KSemaphoreRelease(KSemaphore* s, u32 n)
     // waiter rechecks count under this mutex; at most n can consume
     // permits, and any excess waiter reparks without changing state.
     (void)sched::CondvarBroadcast(&s->cv);
+    KWaitListSignal(&s->waiters); // before the unlock: see KEventSet
     sched::MutexUnlock(&s->inner);
-    KWaitListSignal(&s->waiters);
 }
 
 bool KSemaphoreTryRelease(KSemaphore* s, u32 n, u32* prev_out)
@@ -225,8 +225,8 @@ bool KSemaphoreTryRelease(KSemaphore* s, u32 n, u32* prev_out)
     // Keep wake cost independent of the user-controlled release count.
     // The count predicate, not the number of wake calls, grants permits.
     (void)sched::CondvarBroadcast(&s->cv);
+    KWaitListSignal(&s->waiters); // before the unlock: see KEventSet
     sched::MutexUnlock(&s->inner);
-    KWaitListSignal(&s->waiters);
     if (prev_out != nullptr)
     {
         *prev_out = prev;

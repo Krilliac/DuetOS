@@ -14,10 +14,13 @@
 
 static long long g_poll_ready[64]; /* kSockOpPollEvents answer per socket */
 static int g_next_rv;
-static unsigned int g_slept_ms;
+static unsigned long long g_slept_ms;
+static unsigned long long g_ready_after_ms; /* when set, a poll answers FD_READ once this much time was slept */
 
 static int ws2op1(int op, int a1)
 {
+    if (op == 14 && g_ready_after_ms != 0)
+        return g_slept_ms >= g_ready_after_ms;
     if (op == 14 && a1 >= 0 && a1 < 64)
         return (int)g_poll_ready[a1];
     return g_next_rv;
@@ -129,6 +132,18 @@ static void test_select(void)
     W2A_EXPECT(g_wsa_last_error == 10022); /* WSAEINVAL */
 }
 
+/* A server with idle sockets blocks in select for weeks: past 2^31 ms, which
+ * is 24.8 days, the loop must still only wait. */
+static void test_select_blocks_past_int_ms(void)
+{
+    FdSet32 idle = {1, {3}};
+    g_slept_ms = 0;
+    g_ready_after_ms = 0x80000000ull + 100;
+    W2A_EXPECT(select(0, &idle, (void*)0, (void*)0, (void*)0) == 1);
+    W2A_EXPECT(idle.count == 1 && g_slept_ms >= g_ready_after_ms);
+    g_ready_after_ms = 0;
+}
+
 static void test_datagram_failures(void)
 {
     g_next_rv = -11; /* -EAGAIN from the kernel */
@@ -171,6 +186,7 @@ int main(void)
     test_inet();
     test_fd_isset();
     test_select();
+    test_select_blocks_past_int_ms();
     test_datagram_failures();
     test_timeout_options();
     test_iphlpapi();

@@ -29,9 +29,14 @@
  *   every block is removed, to the waiter. The waiter must keep the
  *   object that embeds the list alive until then.
  *
+ *   The signaler needs the object as well. An event or a semaphore signals
+ *   while it holds its `inner` mutex, because a woken waiter may drop the
+ *   last reference as soon as it has had that mutex. Every other source
+ *   holds a reference to the object across the signal.
+ *
  * LOCK ORDER
- *   KWaitList::lock -> g_sched_lock. Never signal with a scheduler or
- *   wait-list lock held.
+ *   event / semaphore `inner` -> KWaitList::lock -> g_sched_lock. Never
+ *   signal with a scheduler or wait-list lock held.
  */
 
 namespace duetos::ipc
@@ -66,7 +71,8 @@ void KWaitListAdd(KWaitList* list, KWaitBlock* block, KMultiWaiter* waiter);
 void KWaitListRemove(KWaitList* list, KWaitBlock* block);
 
 /// Tell every linked waiter to look at its objects again. Call it after
-/// the state change is visible. An empty list costs one uncontended lock.
+/// the state change, and while something keeps the object that embeds the
+/// list alive. An empty list costs one uncontended lock.
 void KWaitListSignal(KWaitList* list);
 
 } // namespace duetos::ipc
