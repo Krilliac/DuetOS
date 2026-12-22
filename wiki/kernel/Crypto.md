@@ -180,10 +180,18 @@ the named storage only.
 
 The `x86_64-debug-san` preset builds these sources with `-fsanitize=integer`, and
 CI accepts no report. A function that wraps or shifts bits out by design carries
-`DUETOS_NO_SANITIZE_WRAP` or `_UWRAP` (`util/compiler.h`).
-`tests/host/test_ubsan_integer_kat.cpp` builds every crypto file that has a
-self-test the same way (clang), so a missing mark fails in the host suite. A new
-crypto file with a self-test goes into its source list.
+`DUETOS_NO_SANITIZE_WRAP` or `_UWRAP` (`util/compiler.h`). Neither mark covers
+implicit conversions: a byte counter that wraps is written with an explicit cast,
+`ctr = static_cast<u8>(ctr + 1u)`, not `++ctr`.
+
+`tests/host/test_ubsan_integer_kat.cpp` builds the same way (clang) and fails on
+any report. It runs the self-tests of `kernel/crypto`, of the KDF, hash and AEAD
+files in `kernel/security`, of `net/ec`, `net/x509_verify`, TLS 1.2 and 1.3,
+CCMP, GCMP, DRSH SPAKE2+ and the TPM disk unlock, then long messages and the
+Bluetooth P-256 code. It does not run the self-tests of `net/tls_socket`,
+`net/wireless/{eapol,fourway,wnetif}` or `security/auth`, so a missing mark in
+those shows only in the sanitizer boot. A report also needs an input that reaches
+the line. A new crypto file goes into the test's source list.
 
 ## Capability Gates
 
