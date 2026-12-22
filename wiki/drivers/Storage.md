@@ -183,6 +183,7 @@ correctness.
   Falls back to the fully-serialised polling path (per-device
   sleeping mutex) when MSI-X is unavailable. Boot self-test
   drives 3 concurrent patterned read/write lanes against `vblk0`
+  (read-only lanes unless the disk carries the scratch marker)
   and asserts the completions flowed through the ISR.
 
 ## SDHCI (PCI SD host controllers)

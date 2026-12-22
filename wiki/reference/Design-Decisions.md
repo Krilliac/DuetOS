@@ -19323,3 +19323,12 @@ Rejected:
 - First-fit fallback (what the curated preload did): the address is the same in every process.
 - A scan over all of user space from a random start: a 64-bit DLL could land terabytes away, and 32-bit relocations in a low image would truncate.
 - Negative relocation deltas to use the space below the preferred base: `DllLoad` takes an unsigned delta and nothing needs that space.
+
+### The virtio-blk self-test writes only to a marked disk (2026-12-21, s-disk-safety)
+
+- `VirtioBlkSelfTest` writes only when sector 0 starts with the marker that `tools/qemu/make-scratch-disk.sh` puts there; any other disk gets the read-only lanes. This replaces the rule "no partition signature" of the 2026-06-10 IRQ-completion entry. See [Virtio](../drivers/Virtio.md).
+
+Rejected:
+- Recognising foreign content (file system and container signatures): the list is never complete, and a miss costs the user's data.
+- Taking an empty sector 0 as "unused": several file systems leave it empty.
+- Saving and restoring the old sectors: a reset in between still loses them.
