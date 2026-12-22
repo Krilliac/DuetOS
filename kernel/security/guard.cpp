@@ -387,7 +387,7 @@ Verdict CheckHashDeny(const ImageDescriptor& desc, Report& r)
 //
 // "Appear" is a text search of the bytes in memory, which also finds names a
 // program hands to GetProcAddress, plus the import tables of a streamed image.
-// GAP: a streamed image's names outside its import tables are not seen —
+// GAP: a streamed image's names outside its import tables are not seen -
 // revisit if the guard ever scans the whole file while it is hashed.
 Verdict CheckPeImports(const ImageDescriptor& desc, Report& r)
 {

@@ -19157,3 +19157,15 @@ Rejected:
   the prompt, and a stuck key would hold the slot for ever.
 - Handing the open prompt to the next request: the text was typed for another
   program's name and right.
+
+## 2026-12-21 - A stored login lockout is bounded when it is loaded
+
+The deadline is a time on the since-boot clock, so it means nothing after a
+reboot. Loading the store bounds it to 60 s from now; a lockout that is over is
+stored as none.
+
+Rejected:
+- Dropping every lockout at boot: a restart would then buy five more guesses.
+- Storing wall-clock time: the clock can be set, and can be wrong at boot.
+- Storing the time left: it is only right if the store is rewritten while the
+  lockout runs.

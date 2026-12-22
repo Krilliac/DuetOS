@@ -86,7 +86,7 @@ process might attempt:
 | **Purple** | Coverage | Scorecard wrapping AttackSimRun with event-ring snapshot brackets |
 | **Green** | Hardening | W^X / SMEP / SMAP / NX / KASLR (UEFI-loader path only) / FS write-rate guard; CFI planned |
 | **Orange** | Education | Boot self-tests + IR runbook |
-| **White** | Policy | Default / Lab / Production / Forensic profiles compose Guard / Persistence / Blockguard modes atomically (`policy show / set / diff` shell command) |
+| **White** | Policy | Default / Lab / Production / Forensic profiles compose Guard / Persistence / Blockguard modes with `policy show / set / diff`. `show` and `set` read the modes in force, not a stored copy: `show` prints `(modified)` when a subsystem was switched on its own, and `set` puts it back. `Default` has no modes of its own and changes none |
 
 The IR runbook publishes per-EventKind follow-up guidance (summary +
 steps + escalation, 20 entries) back to the event ring. A boot-time

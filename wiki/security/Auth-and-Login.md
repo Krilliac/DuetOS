@@ -849,6 +849,11 @@ is drawn for the next user.
 - **No Kerberos / domain login.** Local accounts only.
 - **Grace cache is global per pid.** Per-thread or per-syscall-class
   granularity not modelled.
+- **A lockout ends at most 60 s after a boot.** The stored deadline is a time
+  on the since-boot clock of the boot that wrote it. It is bounded to 60 s from
+  the load, and a lockout that was over when the store was written is stored as
+  none. The rest of a lockout after a restart is therefore not exact: up to 60 s,
+  less when it was set early in the previous boot.
 - **Lockout duration is fixed.** Adaptive (exponential) backoff is a
   Roadmap entry.
 - **`autologin=1` is a lab-build property.** Release kernels refuse it
