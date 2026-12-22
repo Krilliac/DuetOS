@@ -147,7 +147,7 @@ namespace
 namespace duetos::drivers::video
 {
 using WindowHandle = u32;
-constexpr WindowHandle kTerminal = 1, kNotes = 2, kFiles = 3, kProgram = 4, kNone = 0xFFFFFFFFu;
+constexpr WindowHandle kTerminal = 1, kNotes = 2, kFiles = 3, kProgram = 4, kBrowser = 5, kNone = 0xFFFFFFFFu;
 WindowHandle g_active = kTerminal;
 WindowHandle WindowActive()
 {
@@ -186,6 +186,13 @@ drivers::video::WindowHandle FilesWindow()
     return drivers::video::kFiles;
 }
 } // namespace files
+namespace browser
+{
+drivers::video::WindowHandle BrowserWindow()
+{
+    return drivers::video::kBrowser;
+}
+} // namespace browser
 namespace terminal
 {
 drivers::video::WindowHandle TerminalWindow()
@@ -477,7 +484,7 @@ void TestOtherKeysReachTheReaderInOrder()
 void TestCtrlCOfSomeoneElseIsLeftAlone()
 {
     namespace video = drivers::video;
-    for (const u32 window : {video::kNotes, video::kFiles, video::kProgram})
+    for (const u32 window : {video::kNotes, video::kFiles, video::kBrowser, video::kProgram})
     {
         Reset();
         video::g_active = window;
