@@ -19125,3 +19125,17 @@ Rejected:
 - Streaming the GFX9 way on GFX10/GFX10.3: those parts fetch the images from
   memory through `CP_*_IC_BASE` and take only a jump table through the data
   port (Linux v6.12 `gfx_v10_0.c`). It needs a GPU-visible buffer first.
+
+## 2026-12-21 - virtio-gpu: time budget per command, and the driver requests its own restart
+
+A control-queue command gets 500 ms of `MonotonicNs` time. A timeout still
+poisons the queue (the device may own the DMA buffers) and now marks the
+`drivers/gpu` fault domain, also when the fault happens during a restart. The
+fault-domain throttle (5 restarts in 60 s) bounds the retries.
+
+Rejected:
+- A loop count (the old 1,000,000 PAUSEs): it is 10 to 50 ms depending on the
+  CPU, less than an ordinary host hiccup.
+- Reusing the queue after a timeout: a late completion would write into the
+  buffers of the next command.
+- A rate limiter inside the driver: the fault domain already has one.

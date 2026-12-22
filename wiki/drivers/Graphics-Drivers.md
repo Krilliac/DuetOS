@@ -69,7 +69,12 @@ primitives). See [Compositor and Window Manager](../subsystems/Compositor.md).
   framebuffer drawing into it. The probe's own
   reset does the same, so a re-probe can never leave `BringUp` or
   `SetupScanout` reporting a configuration the device forgot. A restart
-  also recovers a faulted controlq. A device that never completes its
+  also recovers a faulted controlq, and the driver asks for it itself: a
+  command may take 500 ms (50 ms while the kernel panics); past that, or on
+  a malformed reply, the queue is poisoned and `MarkControlqFaulted` marks
+  the `drivers/gpu` domain. The heartbeat restarts it within about 5 s and
+  parks it after 5 restarts in 60 s, after which `domain restart
+  drivers/gpu` is manual again. A device that never completes its
   reset fails the teardown (`Timeout`, domain stays Stopped) and keeps
   every buffer it may still own. Intel / AMD / NVIDIA ring state stays
   live across a restart (their Bringup is once per boot).
