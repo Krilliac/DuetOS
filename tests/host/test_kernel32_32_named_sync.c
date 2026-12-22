@@ -21,6 +21,7 @@ static int g_deny_named = 0;
 static int g_named_exists = 0;
 static int g_named_calls = 0;
 static int g_unnamed_calls = 0;
+static int g_wait_multi_calls = 0;
 static unsigned g_next_handle = 0x1201u;
 
 static void SetLastError(DWORD err)
@@ -81,6 +82,7 @@ static int duet_syscall4(unsigned nr, unsigned long long a1, unsigned long long 
     (void)a2;
     (void)a3;
     (void)a4;
+    g_wait_multi_calls += nr == 48u; /* SYS_WAIT_MULTI */
     return fake_syscall(nr);
 }
 static int duet_syscall5(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3,
@@ -191,11 +193,30 @@ static void test_create_reports_existing_object(void)
     W2A_EXPECT(CreateMutexA((void*)0, 0, (const char*)0) != (HANDLE)0 && g_w2a_last_error == 0u);
 }
 
+/* Every row of the process and foreign-thread tables waits in the kernel; the
+ * value after each band does not. */
+static void test_wait_covers_whole_handle_bands(void)
+{
+    static const unsigned waited[] = {0x1700u, 0x1708u, 0x171Fu, 0x800u, 0x808u, 0x81Fu};
+    static const unsigned other[] = {0x700u, 0x1720u, 0x820u};
+    for (unsigned i = 0; i < sizeof(waited) / sizeof(waited[0]); ++i)
+    {
+        g_wait_multi_calls = 0;
+        W2A_EXPECT(WaitForSingleObject((HANDLE)(unsigned long)waited[i], 0u) == 0u);
+        W2A_EXPECT(g_wait_multi_calls == 1);
+    }
+    g_wait_multi_calls = 0;
+    for (unsigned i = 0; i < sizeof(other) / sizeof(other[0]); ++i)
+        (void)WaitForSingleObject((HANDLE)(unsigned long)other[i], 0u);
+    W2A_EXPECT(g_wait_multi_calls == 0);
+}
+
 int main(void)
 {
     test_refused_name_is_no_private_object();
     test_every_open_asks_the_kernel();
     test_wide_names_are_not_cut_or_masked();
     test_create_reports_existing_object();
+    test_wait_covers_whole_handle_bands();
     return w2a_finish("kernel32_32_named_sync");
 }
