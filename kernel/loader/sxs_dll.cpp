@@ -1,6 +1,7 @@
 #include "loader/sxs_dll.h"
 
 #include "arch/x86_64/serial.h"
+#include "drivers/storage/block.h"
 #include "fs/fat32.h"
 #include "loader/pe_exports.h"
 #include "loader/pe_loader.h"
@@ -8,7 +9,6 @@
 #include "mm/kheap.h"
 #include "security/guard.h"
 #include "sync/spinlock.h"
-#include "util/random.h"
 
 namespace duetos::loader
 {
@@ -48,43 +48,13 @@ u64 FindInSet(const DllSet& set, const char* dll_name)
 {
     if (set.images == nullptr || set.count == nullptr || dll_name == nullptr)
         return 0;
-    // Strip a trailing ".dll" from the wanted name once.
-    char want[64];
-    u32 n = 0;
-    while (dll_name[n] != '\0' && n < sizeof(want) - 1)
-    {
-        want[n] = dll_name[n];
-        ++n;
-    }
-    want[n] = '\0';
-    if (n >= 4 && want[n - 4] == '.' && AsciiLower(want[n - 3]) == 'd' && AsciiLower(want[n - 2]) == 'l' &&
-        AsciiLower(want[n - 1]) == 'l')
-    {
-        want[n - 4] = '\0';
-    }
-
     for (u64 i = 0; i < *set.count; ++i)
     {
         const core::DllImage& img = set.images[i];
         if (!img.has_exports)
             continue;
-        const char* have = core::PeExportsDllName(img.exports);
-        if (have == nullptr)
-            continue;
-        char other[64];
-        u32 m = 0;
-        while (have[m] != '\0' && m < sizeof(other) - 1)
-        {
-            other[m] = have[m];
-            ++m;
-        }
-        other[m] = '\0';
-        if (m >= 4 && other[m - 4] == '.' && AsciiLower(other[m - 3]) == 'd' && AsciiLower(other[m - 2]) == 'l' &&
-            AsciiLower(other[m - 1]) == 'l')
-        {
-            other[m - 4] = '\0';
-        }
-        if (NameCiEqual(want, other))
+        // Compared in place: an import may be 255 characters long.
+        if (core::detail::PeDllStemEqCi(core::PeExportsDllName(img.exports), dll_name))
             return img.base_va;
     }
     return 0;
@@ -111,6 +81,7 @@ constexpr u32 kCacheSlots = 48;
 struct CacheEntry
 {
     u32 volume;
+    u64 mount_incarnation; // slots are reused: the mount the bytes came from
     char path[128];
     u8* bytes;
     u64 len;
@@ -123,11 +94,11 @@ CacheEntry g_cache[kCacheSlots];
 u64 g_cache_bytes = 0;
 u64 g_cache_seq = 0;
 
-CacheEntry* CacheFindLocked(u32 volume, const char* path)
+CacheEntry* CacheFindLocked(u32 volume, u64 incarnation, const char* path)
 {
     for (auto& e : g_cache)
     {
-        if (e.bytes == nullptr || e.volume != volume)
+        if (e.bytes == nullptr || e.volume != volume || e.mount_incarnation != incarnation)
             continue;
         if (NameCiEqual(e.path, path))
             return &e;
@@ -185,7 +156,7 @@ bool CacheDetachRoomLocked(u64 need_bytes, u8* (&to_free)[kCacheSlots], u32& fre
     return true;
 }
 
-bool CachePlaceLocked(u32 volume, const char* path, u8* bytes, u64 len)
+bool CachePlaceLocked(u32 volume, u64 incarnation, const char* path, u8* bytes, u64 len)
 {
     for (auto& e : g_cache)
     {
@@ -199,6 +170,7 @@ bool CachePlaceLocked(u32 volume, const char* path, u8* bytes, u64 len)
         }
         e.path[i] = '\0';
         e.volume = volume;
+        e.mount_incarnation = incarnation;
         e.bytes = bytes;
         e.len = len;
         e.ref_count = 1;
@@ -218,16 +190,19 @@ void FreeDetachedBuffers(u8* const* ptrs, u32 count)
     }
 }
 
-// Read `path` off `volume` into the refcounted LRU file cache.
+// Read `path` off mount `incarnation` of `volume` into the refcounted LRU
+// file cache.
 // On success returns true and holds +1 refcount on the cached entry.
-// Returns false on any of: no such volume, no such file, empty /
+// Returns false on any of: no such mount, no such file, empty /
 // oversize file, cache full, budget exhausted, short read. Every one
 // of those is a fail-closed outcome — the caller drops the DLL.
-bool ReadCached(u32 volume, const char* path, const u8** out_bytes, u64* out_len)
+bool ReadCached(u32 volume, u64 incarnation, const char* path, const u8** out_bytes, u64* out_len)
 {
+    if (incarnation == 0u)
+        return false;
     {
         sync::SpinLockGuard guard(g_sxs_cache_lock);
-        if (auto* hit = CacheFindLocked(volume, path); hit != nullptr)
+        if (auto* hit = CacheFindLocked(volume, incarnation, path); hit != nullptr)
         {
             ++hit->ref_count;
             hit->last_used_seq = ++g_cache_seq;
@@ -243,6 +218,8 @@ bool ReadCached(u32 volume, const char* path, const u8** out_bytes, u64* out_len
     fat::DirEntry entry{};
     if (!fat::Fat32LookupPath(v, path, &entry))
         return false;
+    if (entry.mount_incarnation != incarnation)
+        return false; // another volume took the slot
     if ((entry.attributes & 0x10) != 0)
         return false; // directory
     // Bound the advertised size BEFORE allocating: a corrupt or
@@ -268,6 +245,12 @@ bool ReadCached(u32 volume, const char* path, const u8** out_bytes, u64* out_len
     }
 
     auto* buf = static_cast<u8*>(mm::KMalloc(entry.size_bytes));
+    if (buf == nullptr && SxsCacheEvictUnused() != 0)
+    {
+        // The heap needs one contiguous run for the file. Cached files no
+        // program uses any more may be what is in the way.
+        buf = static_cast<u8*>(mm::KMalloc(entry.size_bytes));
+    }
     if (buf == nullptr)
     {
         KLOG_WARN("sxs", "KMalloc for side-by-side DLL failed (OOM)");
@@ -292,7 +275,7 @@ bool ReadCached(u32 volume, const char* path, const u8** out_bytes, u64* out_len
         // Re-check after unlocked FAT32 I/O: if a concurrent loader already
         // populated (volume, path), reuse its entry and free our duplicate
         // buffer after releasing the lock.
-        if (auto* hit = CacheFindLocked(volume, path); hit != nullptr)
+        if (auto* hit = CacheFindLocked(volume, incarnation, path); hit != nullptr)
         {
             ++hit->ref_count;
             hit->last_used_seq = ++g_cache_seq;
@@ -302,7 +285,7 @@ bool ReadCached(u32 volume, const char* path, const u8** out_bytes, u64* out_len
             inserted_or_hit = true;
         }
         else if (CacheDetachRoomLocked(entry.size_bytes, post_free, post_free_count) &&
-                 CachePlaceLocked(volume, path, buf, entry.size_bytes))
+                 CachePlaceLocked(volume, incarnation, path, buf, entry.size_bytes))
         {
             *out_bytes = buf;
             *out_len = entry.size_bytes;
@@ -319,104 +302,36 @@ bool ReadCached(u32 volume, const char* path, const u8** out_bytes, u64* out_len
     return inserted_or_hit;
 }
 
-// Map `bytes` into `as` with a collision-avoiding ASLR roll and
-// append it to `set`. Mirrors the roll loop the preload path in
-// spawn.cpp uses — two DLLs whose preferred bases are close would
-// otherwise land on top of each other after jitter, and the LATER
-// load silently overwrites the EARLIER one's pages.
+// Map `bytes` into `as` at a free base and append it to `set`.
 u64 MapAndAppend(const char* label, const u8* bytes, u64 len, duetos::mm::AddressSpace* as, const DllSet& set)
 {
+    auto report = [&](SxsLoadFailure why)
+    {
+        if (set.failure != nullptr)
+            *set.failure = why;
+    };
     // Refuse cross-bitness SxS loads (e.g. a 64-bit DLL in /LIB while
     // spawning a 32-bit PE32, or vice-versa) using the already-preloaded
     // set's bitness as ground truth.
     if (*set.count > 0 && set.images[0].file != nullptr && set.images[0].file_len > 0)
     {
         if (core::PeIsPe32(bytes, len) != core::PeIsPe32(set.images[0].file, set.images[0].file_len))
+        {
+            report(SxsLoadFailure::BadImage);
             return 0;
-    }
-    const bool dyn = core::PeIsDynamicBase(bytes, len);
-    const u64 size = core::PeImageSizeOf(bytes, len);
-    const u64 pref = core::PePreferredBaseOf(bytes, len);
-    u64 delta = 0;
-    core::DllLoadResult loaded{};
-    loaded.status = core::DllLoadStatus::HeaderParseFailed;
-    constexpr u32 kMaxRolls = 32;
-    constexpr u64 kSubsysStart = 0x50000000ull; // Win32 heap/stubs/proc-env/TEB/stack block
-    constexpr u64 kSubsysEnd = 0x80000000ull;
-    const u64 limit = core::PeIsPe32(bytes, len) ? 0x100000000ull : 0x00007FFF00000000ull;
-    // Return base if the complete image fits, the next candidate on a
-    // collision, or limit if there is no room left in user space.
-    auto next_candidate = [&](u64 base) -> u64
-    {
-        if (base >= limit || size > limit - base)
-            return limit;
-        const u64 end = base + size;
-        if (kSubsysStart < end && base < kSubsysEnd)
-            return kSubsysEnd;
-        for (u64 j = 0; j < *set.count; ++j)
-        {
-            const u64 a_start = set.images[j].base_va;
-            if (a_start >= end)
-                continue;
-            if (set.images[j].size > limit - a_start)
-                return limit;
-            const u64 a_end = a_start + set.images[j].size;
-            if (base < a_end)
-                return (a_end + 0xFFFFull) & ~0xFFFFull; // limit is 64 KiB aligned
         }
-        return base;
-    };
-    if (size == 0 || pref == 0)
-    {
-        // Unparseable extents — let DllLoad re-detect and reject.
-        delta = dyn ? (core::RandomU64() & 0x3FFu) * 0x10000ull : 0ull;
-        loaded = core::DllLoad(bytes, len, as, delta);
     }
-    else if (!dyn)
-    {
-        delta = 0;
-        if (pref < limit && next_candidate(pref) == pref)
-            loaded = core::DllLoad(bytes, len, as, delta);
-        else
-            loaded.status = core::DllLoadStatus::MapFailed;
-    }
-    else
-    {
-        bool found = false;
-        const u64 span_mask = 0x3FFu; // up to 64 MiB in 64 KiB steps
-        for (u32 attempt = 0; attempt < kMaxRolls; ++attempt)
-        {
-            const u64 trial = (core::RandomU64() & span_mask) * 0x10000ull;
-            if (pref < limit && trial < limit - pref && next_candidate(pref + trial) == pref + trial)
-            {
-                delta = trial;
-                found = true;
-                break;
-            }
-        }
-        if (!found)
-        {
-            // Deterministic fallback scan past occupied images & subsystem band.
-            u64 cand = pref;
-            while (cand < limit)
-            {
-                const u64 next_cand = next_candidate(cand);
-                if (next_cand == cand)
-                {
-                    delta = cand - pref;
-                    found = true;
-                    break;
-                }
-                cand = next_cand;
-            }
-        }
-        if (found)
-            loaded = core::DllLoad(bytes, len, as, delta);
-        else
-            loaded.status = core::DllLoadStatus::MapFailed;
-    }
+    const core::DllPlacement placed =
+        core::DllLoadAtFreeBase(bytes, len, as, set.images, *set.count, set.exe, kDllRollSxs);
+    const core::DllLoadResult& loaded = placed.load;
     if (loaded.status != core::DllLoadStatus::Ok)
     {
+        auto why = SxsLoadFailure::BadImage;
+        if (placed.no_base)
+            why = SxsLoadFailure::NoBase;
+        else if (loaded.status == core::DllLoadStatus::MapFailed)
+            why = SxsLoadFailure::MapFailed;
+        report(why);
         SerialLineGuard guard;
         SerialWrite("[sxs] DllLoad failed name=\"");
         SerialWrite(label);
@@ -442,7 +357,7 @@ u64 MapAndAppend(const char* label, const u8* bytes, u64 len, duetos::mm::Addres
         SerialWrite(" size=");
         SerialWriteHex(loaded.image.size);
         SerialWrite(" aslr_delta=");
-        SerialWriteHex(delta);
+        SerialWriteHex(placed.delta);
         SerialWrite("\n");
     }
     return loaded.image.base_va;
@@ -514,26 +429,7 @@ bool CandidateEatMatchesName(const u8* bytes, u64 len, const char* want_name)
     const char* have = core::PeExportsDllName(exp);
     if (have == nullptr || have[0] == '\0')
         return true;
-    auto strip_dll = [](const char* src, char(&dst)[64])
-    {
-        u32 n = 0;
-        while (src[n] != '\0' && n < sizeof(dst) - 1)
-        {
-            dst[n] = src[n];
-            ++n;
-        }
-        dst[n] = '\0';
-        if (n >= 4 && dst[n - 4] == '.' && AsciiLower(dst[n - 3]) == 'd' && AsciiLower(dst[n - 2]) == 'l' &&
-            AsciiLower(dst[n - 1]) == 'l')
-        {
-            dst[n - 4] = '\0';
-        }
-    };
-    char a[64];
-    char b[64];
-    strip_dll(have, a);
-    strip_dll(want_name, b);
-    return NameCiEqual(a, b);
+    return core::detail::PeDllStemEqCi(have, want_name);
 }
 
 } // namespace
@@ -647,6 +543,7 @@ bool SxsSourceFromPath(u32 volume, const char* image_path, SxsSource* out)
         return false;
     out->valid = false;
     out->volume = volume;
+    out->mount_incarnation = 0;
     out->dir[0] = '\0';
     if (image_path == nullptr || image_path[0] == '\0')
         return false;
@@ -720,7 +617,7 @@ u64 SxsLoadNamed(const SxsSource& src, const char* dll_name, duetos::mm::Address
 
     const u8* bytes = nullptr;
     u64 len = 0;
-    if (!ReadCached(src.volume, path, &bytes, &len))
+    if (!ReadCached(src.volume, src.mount_incarnation, path, &bytes, &len))
     {
         // FAT32 volumes may store either plain 8.3 truncation ("UNITYPLA.DLL")
         // or VFAT tilde-disambiguated short names ("UNITYP~1.DLL", "UNITYP~2.DLL",
@@ -731,7 +628,7 @@ u64 SxsLoadNamed(const SxsSource& src, const char* dll_name, duetos::mm::Address
         char sfn[16];
         SxsShortName83(dll_name, sfn, sizeof(sfn));
         if (sfn[0] != '\0' && !NameCiEqual(sfn, dll_name) && JoinPath(src.dir, sfn, path, sizeof(path)) &&
-            ReadCached(src.volume, path, &bytes, &len))
+            ReadCached(src.volume, src.mount_incarnation, path, &bytes, &len))
         {
             if (CandidateEatMatchesName(bytes, len, dll_name))
                 found_short = true;
@@ -749,7 +646,7 @@ u64 SxsLoadNamed(const SxsSource& src, const char* dll_name, duetos::mm::Address
                     continue;
                 const u8* cand_bytes = nullptr;
                 u64 cand_len = 0;
-                if (!ReadCached(src.volume, path, &cand_bytes, &cand_len))
+                if (!ReadCached(src.volume, src.mount_incarnation, path, &cand_bytes, &cand_len))
                     continue;
                 if (CandidateEatMatchesName(cand_bytes, cand_len, dll_name))
                 {
@@ -876,6 +773,7 @@ u32 SxsLoadDirectory(u32 volume, const char* dir_path, duetos::mm::AddressSpace*
     SxsSource src{};
     if (!SxsSourceFromPath(volume, dir_path, &src))
         return 0;
+    src.mount_incarnation = dir.mount_incarnation;
     // SxsSourceFromPath strips the basename; for a directory path we
     // want the directory itself plus a separator.
     if (!JoinPath(dir_path, "/", src.dir, sizeof(src.dir)))
@@ -895,8 +793,12 @@ u32 SxsLoadDirectory(u32 volume, const char* dir_path, duetos::mm::AddressSpace*
     };
     KidsGuard kids_guard(kids);
     u32 count = 0;
-    if (!fat::Fat32ListDirByClusterChecked(v, dir.first_cluster, kids, kMaxListing, &count))
-        return 0; // never bind an assembly from a partial directory listing
+    {
+        // `dir` is a cluster number: it means nothing on another volume.
+        fat::Fat32PinnedVolumeGuard pin(v, drivers::storage::kBlockHandleInvalid, 0u, dir.mount_incarnation);
+        if (!pin.Valid() || !fat::Fat32ListDirByClusterChecked(v, dir.first_cluster, kids, kMaxListing, &count))
+            return 0; // never bind an assembly from a partial directory listing
+    }
 
     u32 loaded = 0;
     for (u32 i = 0; i < count && *set.count < set.cap && loaded < kSxsMaxLoads; ++i)

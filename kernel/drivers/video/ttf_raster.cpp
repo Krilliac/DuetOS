@@ -2,7 +2,12 @@
 
 #include "arch/x86_64/serial.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/glyph_cache.h"
 #include "util/utf8.h"
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h> // _InterlockedExchange8 (hosted test build only)
+#endif
 
 namespace duetos::drivers::video
 {
@@ -12,11 +17,14 @@ namespace
 
 using arch::SerialWrite;
 
-// 4× supersample → 16 subpixel rows per output row. Each subpixel
-// that's "inside" the outline contributes 1 to the per-pixel
-// coverage count; final alpha = count * 255 / (kSS * kSS).
-constexpr u32 kSS = 4;
-constexpr u32 kSSSquared = kSS * kSS;
+// 8x vertical supersample combined with Q6 (64-step) analytic horizontal span
+// coverage per subrow -> 512 subpixel levels mapped smoothly into 0..255 alpha
+// (16x finer grayscale gradation than the previous 4x4 grid, eliminating jagged
+// diagonal stems and curves in TTF titles, labels, and calculator numerals).
+constexpr u32 kSS = 8;
+constexpr u32 kHSubBits = 6; // 64 horizontal substeps per output pixel
+constexpr u32 kHSubSteps = 1U << kHSubBits;
+constexpr u32 kCoverMax = kSS * kHSubSteps; // 512 -> shift >> 9 for / 512
 
 // Max per-glyph edge count. Chrome glyphs have well under 200 edges
 // each at 4× supersample; at higher counts the rasterizer truncates
@@ -39,6 +47,14 @@ struct Edge
 // concurrently.
 constinit Edge g_edges[kMaxEdges]{};
 constinit u32 g_edge_count = 0;
+
+// Raster work counters behind `TtfRasterStatsRead` (the glyph cache keeps
+// its own). Plain u64: bumped only on the paint path, read racily by
+// diagnostics.
+constinit u64 g_glyphs_drawn = 0;
+constinit u64 g_glyphs_rasterised = 0;
+constinit u64 g_edge_tests = 0;
+constinit u64 g_cache_bypassed = 0;
 
 // Map a Q16.16 coordinate to the nearest supersample row. Truncating with
 // `>> 16` biased every edge upward by as much as one complete 4x subrow;
@@ -227,6 +243,10 @@ void RasterizeEdgesIntoCoverage(u8* dst, u32 width, u32 height)
     constinit static i32 isect[256];
     const u32 max_isect = sizeof(isect) / sizeof(isect[0]);
 
+    // Every sub-scanline below visits every edge.
+    ++g_glyphs_rasterised;
+    g_edge_tests += static_cast<u64>(height) * kSS * g_edge_count;
+
     for (u32 y = 0; y < height; ++y)
     {
         for (u32 i = 0; i < width; ++i)
@@ -259,55 +279,68 @@ void RasterizeEdgesIntoCoverage(u8* dst, u32 width, u32 height)
                 }
                 isect[j] = v;
             }
-            // Fill spans pairwise.
+            // Fill spans pairwise using exact Q6 (1/64 px) horizontal coverage.
+            // `isect` is in Q16.16 supersample-pixel X units (1 output px =
+            // kSS * 65536 = 8 * 65536 = 524288; `>> 13` maps to 64 units/px).
+            const i32 max_x_q6 = static_cast<i32>(width << kHSubBits);
             for (u32 k = 0; k + 1 < ic; k += 2)
             {
-                // Convert Q16.16 supersample-pixel X into output-pixel X.
-                const i32 x0 = isect[k] >> 16;
-                const i32 x1 = isect[k + 1] >> 16;
-                const i32 px0 = (x0 < 0) ? 0 : (x0 / static_cast<i32>(kSS));
-                const i32 px1_inc = (x1 + static_cast<i32>(kSS) - 1) / static_cast<i32>(kSS);
-                const u32 px_start = static_cast<u32>(px0);
-                u32 px_end = static_cast<u32>(px1_inc);
+                i32 x0_q6 = isect[k] >> 13;
+                i32 x1_q6 = isect[k + 1] >> 13;
+                if (x1_q6 <= 0 || x0_q6 >= max_x_q6)
+                {
+                    continue;
+                }
+                if (x0_q6 < 0)
+                {
+                    x0_q6 = 0;
+                }
+                if (x1_q6 > max_x_q6)
+                {
+                    x1_q6 = max_x_q6;
+                }
+                const u32 px_start = static_cast<u32>(x0_q6 >> kHSubBits);
+                u32 px_end = static_cast<u32>((x1_q6 + static_cast<i32>(kHSubSteps) - 1) >> kHSubBits);
                 if (px_end > width)
+                {
                     px_end = width;
+                }
                 for (u32 px = px_start; px < px_end; ++px)
                 {
-                    // Each subpixel column we step into adds 1 to row_cover.
-                    // For partial coverage at the span ends, count the actual
-                    // number of subpixel columns inside [x0, x1).
-                    const i32 col_lo = static_cast<i32>(px) * static_cast<i32>(kSS);
-                    const i32 col_hi = col_lo + static_cast<i32>(kSS);
-                    const i32 lo = (x0 > col_lo) ? x0 : col_lo;
-                    const i32 hi = (x1 < col_hi) ? x1 : col_hi;
+                    const i32 col_lo = static_cast<i32>(px << kHSubBits);
+                    const i32 col_hi = col_lo + static_cast<i32>(kHSubSteps);
+                    const i32 lo = (x0_q6 > col_lo) ? x0_q6 : col_lo;
+                    const i32 hi = (x1_q6 < col_hi) ? x1_q6 : col_hi;
                     if (hi > lo)
+                    {
                         row_cover[px] += static_cast<u16>(hi - lo);
+                    }
                 }
             }
         }
-        // Convert accumulated counts (max kSSSquared per pixel, since
-        // the per-subrow span overlap can never exceed kSS) to alpha.
-        const u32 denom = kSSSquared;
+        // Convert accumulated coverage (0..512) to 8-bit alpha via rounded shift.
         for (u32 px = 0; px < width; ++px)
         {
             u32 cov = row_cover[px];
-            if (cov > denom)
-                cov = denom;
-            dst[y * width + px] = static_cast<u8>((cov * 255u + denom / 2u) / denom);
+            if (cov > kCoverMax)
+            {
+                cov = kCoverMax;
+            }
+            dst[y * width + px] = static_cast<u8>((cov * 255U + (kCoverMax / 2U)) >> 9);
         }
     }
 }
 
-} // namespace
-
-bool TtfRenderGlyph(const TtfFont& font, u32 codepoint, u32 pixel_height, u8* dst, u32 dst_capacity,
-                    TtfPoint* points_scratch, u32 max_points, u16* endpoints_scratch, u16 max_contours,
-                    TtfRenderedGlyph* out)
+// Rasterise glyph `gid` of `font`. The body of `TtfRenderGlyph`, which maps
+// a code point to its glyph first; the cached draws look the glyph up
+// themselves because the glyph index is part of the cache key.
+bool RenderGlyphIndex(const TtfFont& font, u16 gid, u32 pixel_height, u8* dst, u32 dst_capacity,
+                      TtfPoint* points_scratch, u32 max_points, u16* endpoints_scratch, u16 max_contours,
+                      TtfRenderedGlyph* out)
 {
     if (out == nullptr || dst == nullptr || pixel_height == 0 || font.units_per_em == 0)
         return false;
 
-    const u16 gid = TtfGlyphIndex(font, codepoint);
     auto glyph_r = TtfDecodeGlyph(font, gid, points_scratch, max_points, endpoints_scratch, max_contours);
     if (!glyph_r.has_value())
         return false;
@@ -366,7 +399,7 @@ bool TtfRenderGlyph(const TtfFont& font, u32 codepoint, u32 pixel_height, u8* ds
     // in a line samples against the same output-pixel grid. The extra row
     // on either side is an AA guard and cancels out during compositing via
     // `out->ascent` below.
-    const i32 origin_x_q16 = -static_cast<i32>(glyph.x_min) * px_to_q16_scale + (1 << 16); // +1 px margin
+    const i32 origin_x_q16 = -static_cast<i32>(glyph.x_min) * px_to_q16_scale + static_cast<i32>(kSS << 14);
     const i32 baseline_q16 = static_cast<i32>(raster_ascent * kSS * 65536u);
     const i32 origin_y_q16 = 0; // unused for flip_y=true path
 
@@ -394,6 +427,18 @@ bool TtfRenderGlyph(const TtfFont& font, u32 codepoint, u32 pixel_height, u8* ds
     out->descent = static_cast<i32>(glyph_descent_px);
     out->advance = static_cast<u32>((static_cast<u64>(hm.advance_width) * pixel_height) / font.units_per_em);
     return true;
+}
+
+} // namespace
+
+bool TtfRenderGlyph(const TtfFont& font, u32 codepoint, u32 pixel_height, u8* dst, u32 dst_capacity,
+                    TtfPoint* points_scratch, u32 max_points, u16* endpoints_scratch, u16 max_contours,
+                    TtfRenderedGlyph* out)
+{
+    if (out == nullptr || dst == nullptr || pixel_height == 0 || font.units_per_em == 0)
+        return false;
+    return RenderGlyphIndex(font, TtfGlyphIndex(font, codepoint), pixel_height, dst, dst_capacity, points_scratch,
+                            max_points, endpoints_scratch, max_contours, out);
 }
 
 bool TtfRasterSelfTest()
@@ -428,8 +473,8 @@ bool TtfRasterSelfTest()
     constinit static u8 dst[64 * 64];
     const u32 px_h = 32;
     const i32 scale = static_cast<i32>(((static_cast<u64>(px_h) * 65536ULL) / f.units_per_em) * kSS);
-    const i32 origin_x_q16 = -static_cast<i32>(g.x_min) * scale + (1 << 16);
-    const i32 ymax_q16 = static_cast<i32>(g.y_max) * scale + (1 << 16);
+    const i32 origin_x_q16 = -static_cast<i32>(g.x_min) * scale + static_cast<i32>(kSS << 14);
+    const i32 ymax_q16 = static_cast<i32>(g.y_max) * scale + static_cast<i32>(kSS << 14);
 
     g_edge_count = 0;
     WalkContour(g.points, 0, 3, scale, origin_x_q16, 0, ymax_q16, /*flip_y=*/true);
@@ -468,11 +513,11 @@ constinit TtfPoint g_glyph_pts[1024]{};
 constinit u16 g_glyph_endpoints[64]{};
 
 // Composite `cover` (one u8 per pixel, alpha 0..255) into the
-// framebuffer at (`dx`, `dy`) using `fg` as the ink. Per-pixel
-// src-over via the existing `FramebufferBlendFill` (1×1 rect).
-// Slow but correct; chrome paint paths can afford it. For larger
-// glyph counts a blit-coverage primitive in framebuffer.cpp would
-// be the optimisation hook (slice 4.1+).
+// framebuffer at (`dx`, `dy`) using `fg` as the ink. Coalesces
+// horizontal runs of identical non-zero alpha into a single
+// `FramebufferBlendFill` span to cut per-pixel call overhead while
+// staying 100% compatible with hosted TTF tests that stub only
+// `FramebufferBlendFill`.
 void CompositeCoverage(i32 dx, i32 dy, const u8* cover, u32 w, u32 h, u32 fg)
 {
     const u32 fg_rgb = fg & 0x00FFFFFFu;
@@ -481,18 +526,138 @@ void CompositeCoverage(i32 dx, i32 dy, const u8* cover, u32 w, u32 h, u32 fg)
         const i32 oy = dy + static_cast<i32>(cy);
         if (oy < 0)
             continue;
-        for (u32 cx = 0; cx < w; ++cx)
+        u32 cx = 0;
+        while (cx < w)
         {
             const u8 a = cover[cy * w + cx];
             if (a == 0)
+            {
+                ++cx;
                 continue;
+            }
             const i32 ox = dx + static_cast<i32>(cx);
             if (ox < 0)
+            {
+                ++cx;
                 continue;
+            }
+            u32 run = 1;
+            while (cx + run < w && cover[cy * w + cx + run] == a)
+            {
+                ++run;
+            }
             const u32 argb = (static_cast<u32>(a) << 24) | fg_rgb;
-            FramebufferBlendFill(static_cast<u32>(ox), static_cast<u32>(oy), 1, 1, argb);
+            FramebufferBlendFill(static_cast<u32>(ox), static_cast<u32>(oy), run, 1, argb);
+            cx += run;
         }
     }
+}
+
+// ---- Glyph cache --------------------------------------------------------
+//
+// Finished coverage bitmaps, so a repaint blits a glyph instead of
+// rasterising it again. About 1.1 MiB of .bss; see glyph_cache.h.
+constinit GlyphCache g_glyph_cache;
+
+// Font registry generation the cache contents belong to.
+constinit u32 g_cache_generation = 0;
+
+// 1 while a draw owns the cache.
+constinit char g_cache_busy = 0;
+
+// Take the cache for one draw, without waiting.
+//
+// Text is drawn under the compositor lock, so in normal operation this
+// always succeeds and costs one exchange. Beyond that it covers one case: a
+// draw that starts while another is in progress and never returns to it,
+// which is a panic that interrupts a compose. That draw loses the claim,
+// rasterises into the scratch as every draw did before the cache existed,
+// and neither reads nor changes the cache. So no text path waits on a lock
+// or depends on the cache to get its glyphs.
+//
+// It does NOT make two contexts drawing at the same moment safe. They share
+// the raster scratch (g_glyph_pts, g_edges, g_glyph_cover) unprotected: the
+// loser and the owner overwrite each other's glyph and can read past the
+// point buffer, and the owner copies whatever the scratch holds into the
+// cache, where a damaged glyph stays until fonts are registered again. The
+// same goes for an interrupting draw that does return. Concurrent text
+// draws need CompositorLock().
+class CacheClaim
+{
+  public:
+    CacheClaim() : m_owned(TryClaim())
+    {
+        if (!m_owned)
+        {
+            return;
+        }
+        // Fonts were registered since the entries were made: the bytes
+        // behind a face may be different ones now.
+        const u32 generation = TtfChromeFontGeneration();
+        if (generation != g_cache_generation)
+        {
+            g_glyph_cache.Clear();
+            g_cache_generation = generation;
+        }
+    }
+    ~CacheClaim()
+    {
+        if (m_owned)
+        {
+#if defined(_MSC_VER) && !defined(__clang__)
+            _InterlockedExchange8(&g_cache_busy, 0);
+#else
+            __atomic_store_n(&g_cache_busy, static_cast<char>(0), __ATOMIC_RELEASE);
+#endif
+        }
+    }
+    CacheClaim(const CacheClaim&) = delete;
+    CacheClaim& operator=(const CacheClaim&) = delete;
+
+    bool Owned() const { return m_owned; }
+
+  private:
+    static bool TryClaim()
+    {
+#if defined(_MSC_VER) && !defined(__clang__)
+        return _InterlockedExchange8(&g_cache_busy, 1) == 0;
+#else
+        return __atomic_exchange_n(&g_cache_busy, static_cast<char>(1), __ATOMIC_ACQUIRE) == 0;
+#endif
+    }
+
+    const bool m_owned;
+};
+
+// Coverage for `codepoint` in `face` at `pixel_height`: out of the cache
+// when this draw owns it, otherwise (and on a miss) rasterised into the
+// scratch and, when owned, remembered. `out->pixels` is good until the next
+// call. Returns false when the glyph cannot be rendered.
+bool GlyphCoverage(const TtfFont& face, u32 codepoint, u32 pixel_height, bool cache_owned, GlyphCacheBitmap* out)
+{
+    if (pixel_height == 0 || face.units_per_em == 0)
+        return false;
+    const u16 gid = TtfGlyphIndex(face, codepoint);
+    const GlyphCacheKey key{face.bytes, face.size, pixel_height, gid};
+    if (cache_owned && g_glyph_cache.Find(key, out))
+        return true;
+
+    TtfRenderedGlyph rg{};
+    if (!RenderGlyphIndex(face, gid, pixel_height, g_glyph_cover, sizeof(g_glyph_cover), g_glyph_pts,
+                          sizeof(g_glyph_pts) / sizeof(g_glyph_pts[0]), g_glyph_endpoints,
+                          sizeof(g_glyph_endpoints) / sizeof(g_glyph_endpoints[0]), &rg))
+        return false;
+    out->pixels = rg.pixels;
+    out->width = rg.width;
+    out->height = rg.height;
+    out->ascent = rg.ascent;
+    out->descent = rg.descent;
+    out->advance = rg.advance;
+    // The caller still draws from the scratch this time; a refused insert
+    // (a bitmap over the cache's per-glyph limit) just stays uncached.
+    if (!cache_owned || !g_glyph_cache.Insert(key, *out))
+        ++g_cache_bypassed;
+    return true;
 }
 
 } // namespace
@@ -538,20 +703,18 @@ bool TtfDrawStringFont(const TtfFont& font, u32 x, u32 y, const char* text, u32 
     if (text == nullptr || pixel_height == 0)
         return false;
 
+    const CacheClaim cache;
     i32 pen_x = static_cast<i32>(x);
     const i32 baseline_y = static_cast<i32>(y) + static_cast<i32>(pixel_height);
     while (*text != '\0')
     {
-        TtfRenderedGlyph rg{};
+        GlyphCacheBitmap glyph{};
         u32 used = 1;
         const u32 cp = ::duetos::util::Utf8DecodeNext(text, ::duetos::util::kUtf8NulTerminated, &used);
         // A code point `font` cannot draw (no glyph, or a composite one)
         // comes from the first fallback font that can.
         const TtfFont& face = TtfResolveFace(font, cp);
-        const bool ok = TtfRenderGlyph(face, cp, pixel_height, g_glyph_cover, sizeof(g_glyph_cover), g_glyph_pts,
-                                       sizeof(g_glyph_pts) / sizeof(g_glyph_pts[0]), g_glyph_endpoints,
-                                       sizeof(g_glyph_endpoints) / sizeof(g_glyph_endpoints[0]), &rg);
-        if (!ok)
+        if (!GlyphCoverage(face, cp, pixel_height, cache.Owned(), &glyph))
         {
             // Skip on render failure; advance an em-width so layout
             // stays roughly stable for the rest of the line.
@@ -559,11 +722,12 @@ bool TtfDrawStringFont(const TtfFont& font, u32 x, u32 y, const char* text, u32 
             text += used;
             continue;
         }
-        if (rg.width != 0 && rg.height != 0)
+        ++g_glyphs_drawn;
+        if (glyph.width != 0 && glyph.height != 0)
         {
-            CompositeCoverage(pen_x, baseline_y - rg.ascent, rg.pixels, rg.width, rg.height, fg);
+            CompositeCoverage(pen_x, baseline_y - glyph.ascent, glyph.pixels, glyph.width, glyph.height, fg);
         }
-        pen_x += static_cast<i32>(rg.advance);
+        pen_x += static_cast<i32>(glyph.advance);
         text += used;
     }
     return true;
@@ -603,11 +767,11 @@ bool TtfDrawGlyphInCell(u32 x, u32 y, u32 cell_w, u32 cell_h, u32 codepoint, u32
     const TtfFont* face = FirstFontThatDraws(codepoint);
     if (face == nullptr)
         return false;
-    TtfRenderedGlyph rg{};
-    if (!TtfRenderGlyph(*face, codepoint, cell_h, g_glyph_cover, sizeof(g_glyph_cover), g_glyph_pts,
-                        sizeof(g_glyph_pts) / sizeof(g_glyph_pts[0]), g_glyph_endpoints,
-                        sizeof(g_glyph_endpoints) / sizeof(g_glyph_endpoints[0]), &rg))
+    const CacheClaim cache;
+    GlyphCacheBitmap rg{};
+    if (!GlyphCoverage(*face, codepoint, cell_h, cache.Owned(), &rg))
         return false;
+    ++g_glyphs_drawn;
     if (rg.width == 0 || rg.height == 0)
         return true; // a space: nothing to paint
     // The em box is the cell. The baseline sits one eighth of the cell above
@@ -621,6 +785,32 @@ bool TtfDrawGlyphInCell(u32 x, u32 y, u32 cell_w, u32 cell_h, u32 codepoint, u32
     const i32 pad_x = (ink_w < cell_w) ? static_cast<i32>((cell_w - ink_w) / 2u) : 0;
     CompositeCoverage(static_cast<i32>(x) + pad_x, baseline_y - rg.ascent, rg.pixels, rg.width, rg.height, fg);
     return true;
+}
+
+TtfRasterStats TtfRasterStatsRead()
+{
+    const GlyphCacheCounters cache = g_glyph_cache.Counters();
+    TtfRasterStats stats{};
+    stats.glyphs_drawn = g_glyphs_drawn;
+    stats.glyphs_rasterised = g_glyphs_rasterised;
+    stats.edge_tests = g_edge_tests;
+    stats.cache_hits = cache.hits;
+    stats.cache_misses = cache.misses;
+    stats.cache_evictions = cache.evictions;
+    stats.cache_clears = cache.clears;
+    stats.cache_bypassed = g_cache_bypassed;
+    stats.cache_entries = cache.entries;
+    stats.cache_bytes = cache.bytes;
+    return stats;
+}
+
+void TtfRasterStatsReset()
+{
+    g_glyphs_drawn = 0;
+    g_glyphs_rasterised = 0;
+    g_edge_tests = 0;
+    g_cache_bypassed = 0;
+    g_glyph_cache.ResetCounters();
 }
 
 bool TtfDrawString(u32 x, u32 y, const char* text, u32 fg, u32 pixel_height)

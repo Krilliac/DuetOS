@@ -54,6 +54,20 @@ inline constexpr u16 kUserDataSelector = 0x30 | 0x3;
 inline constexpr u16 kUserCode32Selector = 0x38 | 0x3;
 inline constexpr u16 kUserData32Selector = 0x40 | 0x3;
 
+/// Load the PE32 data selectors into DS, ES and FS of the current CPU, as
+/// EnterUserMode32 does. 64-bit code ignores them, so nothing else in the
+/// kernel keeps them valid, but compatibility mode faults without them.
+/// Clears FS_BASE: write that MSR afterwards. Preemption must be off.
+inline void LoadPe32DataSegments()
+{
+    asm volatile("movw %w0, %%ds \n\t"
+                 "movw %w0, %%es \n\t"
+                 "movw %w0, %%fs \n\t"
+                 :
+                 : "r"(static_cast<u32>(kUserData32Selector))
+                 : "memory");
+}
+
 // IST indices are 1..7 in the IDT (0 means "use the RSP-for-this-DPL
 // from TSS"); we reserve 1..3 for the three critical faults.
 inline constexpr u8 kIstDoubleFault = 1;

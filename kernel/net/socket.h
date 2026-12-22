@@ -66,6 +66,16 @@ namespace duetos::net
 {
 
 inline constexpr u32 kSocketPoolCap = 256;
+// One process may hold at most kSocketPerOwnerCap pool slots, and the last
+// kSocketKernelReserve slots go only to the kernel (owner 0): drsh, RDP, DoQ,
+// the browser and wget keep working whatever a program does.
+// GAP: two or more cooperating processes can still fill the whole non-reserved
+// share between them - revisit with per-job resource limits.
+inline constexpr u32 kSocketPerOwnerCap = 128;
+inline constexpr u32 kSocketKernelReserve = 32;
+// Failure values of SocketAllocForOwner (EMFILE / ENFILE in the Linux ABI).
+inline constexpr i32 kSocketAllocFailed = -1;       // pool or reserve exhausted, bad arguments, OOM
+inline constexpr i32 kSocketAllocOwnerLimit = -2;   // the owner holds kSocketPerOwnerCap slots
 inline constexpr u32 kSocketUdpRxQueueCap = 8;      // per-socket RX queue depth
 inline constexpr u32 kSocketDgramPayloadCap = 1500; // standard MTU
 
@@ -168,7 +178,7 @@ struct Socket
     u32 udp_head;
     u32 udp_tail;
     u32 udp_count;
-    u32 _pad2;
+    u32 poll_arrivals;   // datagrams and loopback connections ever queued (SocketPollStateRead)
     SocketDgram* udp_rx; // KMalloc'd kSocketUdpRxQueueCap * sizeof(SocketDgram)
 
     // SOCK_STREAM — a handle into the TCB table (net/tcp.cpp). 0
@@ -200,13 +210,14 @@ struct Socket
     i32 loopback_pending_accept_idx;
 
     // Receive timeout (SO_RCVTIMEO-style), in scheduler ticks. 0 = block
-    // forever (POSIX default). When non-zero, a blocking stream recv that
-    // would otherwise wait indefinitely for a silent-but-established peer
-    // gives up after this many ticks and returns -ETIMEDOUT, so a caller
-    // (e.g. the browser fetch worker) can't hang the system on a stalled
-    // connection. Set via SocketSetRecvTimeout; honoured by
-    // SocketRecvStream's would-block wait.
+    // forever (POSIX default). When non-zero, a blocking recv that would
+    // otherwise wait indefinitely for a silent peer gives up after this many
+    // ticks and returns -ETIMEDOUT, so a caller (e.g. the browser fetch
+    // worker) can't hang the system on a stalled connection. Set via
+    // SocketSetRecvTimeout; honoured by the stream and datagram recv waits.
     u64 recv_timeout_ticks;
+    // SO_SNDTIMEO-style twin, honoured by SocketSendStream.
+    u64 send_timeout_ticks;
 
     // Blocking primitives — readers wait on this when the queue /
     // TCP state isn't ready; writers / RX paths wake it.
@@ -220,6 +231,12 @@ struct Socket
 /// Allocate a fresh socket (refs = 1). Returns pool index or -1 on
 /// pool full / OOM.
 i32 SocketAlloc(u16 domain, u16 type);
+
+/// SocketAlloc charged to process `owner` (0 = the kernel): also refuses with
+/// kSocketAllocOwnerLimit at the per-process cap and with kSocketAllocFailed
+/// when only the kernel reserve is left. The charge is accounting only -- it
+/// does not create a native handle (SocketSetOwner does).
+i32 SocketAllocForOwner(u16 domain, u16 type, u64 owner);
 
 /// Increment refs (dup / fork-inherit). Idempotent on bad idx.
 void SocketRetain(u32 idx);
@@ -349,6 +366,18 @@ bool SocketHasPendingAccept(u32 idx);
 bool SocketStreamReadReady(u32 idx);
 bool SocketStreamWriteReady(u32 idx);
 bool SocketPeerClosed(u32 idx);
+
+/// What an edge-triggered or EPOLLRDHUP poll needs beside the ready probes
+/// above. The tokens behave like tcp::PollTokens / ipc::PipePollTokens;
+/// `peer_finished` is true once a connected stream's peer has stopped sending,
+/// even while its last bytes are still unread. False for an invalid slot.
+struct SocketPollState
+{
+    u64 in;
+    u64 out;
+    bool peer_finished;
+};
+bool SocketPollStateRead(u32 idx, SocketPollState* out);
 i32 SocketUnixPeerOf(u32 idx);
 i32 SocketFindUnixBound(const char* path, u32 path_len, u16 type);
 
@@ -359,8 +388,13 @@ i32 SocketFindUnixBound(const char* path, u32 path_len, u16 type);
 SocketRef SocketUnixPeerRef(u32 idx);
 SocketRef SocketFindUnixBoundRef(const char* path, u32 path_len, u16 type);
 
+/// Slot of the connection waiting in listener `idx`'s backlog, or ~0u.
+/// Nothing but the listener refers to that socket until accept().
+u32 SocketPendingAcceptOf(u32 idx);
+
 /// Create a connected AF_UNIX socketpair (SOCK_STREAM or SOCK_DGRAM).
-bool SocketPairUnix(u16 type, i32* out_a, i32* out_b);
+/// Both ends are charged to `owner` (see SocketAllocForOwner).
+bool SocketPairUnix(u16 type, i32* out_a, i32* out_b, u64 owner, i32* out_error = nullptr);
 
 /// Bind / connect / send on AF_UNIX sockets.
 bool SocketBindUnix(u32 idx, const char* path, u32 path_len);
@@ -370,12 +404,15 @@ void SocketGetUnixLocal(u32 idx, char* out, u32 cap, u32* out_len);
 void SocketGetUnixPeer(u32 idx, char* out, u32 cap, u32* out_len);
 
 /// Extended DGRAM recv (optional nonblocking and AF_UNIX source path).
+/// `peek` (MSG_PEEK) leaves the datagram at the head of the queue.
 i64 SocketRecvDgramEx(u32 idx, u8* out, u32 cap, u32* out_len, Ipv4Address* out_src_ip, u16* out_src_port,
-                      char* out_unix_path, u32* out_unix_path_len, bool nonblocking);
+                      char* out_unix_path, u32* out_unix_path_len, bool nonblocking, bool peek = false);
 
 /// Non-blocking stream send/recv (returns -11 / -EAGAIN when would block).
 i64 SocketSendStreamNonblocking(u32 idx, const u8* data, u32 len);
-i64 SocketRecvStreamNonblocking(u32 idx, u8* out, u32 cap);
+/// MSG_PEEK: `peek_at` >= 0 copies from that many bytes into the queued data
+/// and leaves all of it queued; tcp::kRecvTake consumes.
+i64 SocketRecvStreamNonblocking(u32 idx, u8* out, u32 cap, i32 peek_at = tcp::kRecvTake);
 
 /// Socket option getters/setters.
 void SocketSetReuseAddr(u32 idx, bool enable);
@@ -420,8 +457,9 @@ i64 SocketSendtoV6(u32 idx, const Ipv6Address& dst_ip6, u16 dst_port, const u8* 
 
 /// SOCK_DGRAM recv on an AF_INET6 socket. Populates `*out_src_ip6` (mapping
 /// IPv4 senders to `::ffff:a.b.c.d` on dual-stack sockets) and `*out_src_port`.
+/// `peek` leaves the datagram queued.
 i64 SocketRecvDgramExV6(u32 idx, u8* out, u32 cap, u32* out_len, Ipv6Address* out_src_ip6, u16* out_src_port,
-                        bool nonblocking);
+                        bool nonblocking, bool peek = false);
 
 /// Get local / peer IPv6 endpoints for an AF_INET6 (or dual-stack) socket.
 void SocketGetSockNameV6(u32 idx, Ipv6Address* out_ip6, u16* out_port);
@@ -440,7 +478,11 @@ bool SocketUdpDispatchV6(u32 iface_index, const Ipv6Address& src_ip6, const Ipv6
 bool SocketBind(u32 idx, Ipv4Address local_ip, u16 local_port);
 
 /// Set peer endpoint. UDP: just records peer. TCP: kicks off the
-/// active-connect state machine in tcp::Connect.
+/// active-connect state machine in tcp::Connect. Blocks up to
+/// `timeout_ticks` (10 s without it) for the TCP handshake; resolving the
+/// next hop's MAC address first can add up to 0.6 s.
+inline constexpr u64 kSocketConnectTimeoutTicks = 1000u;
+bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port, u64 timeout_ticks);
 bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port);
 
 /// Mark socket as listening (TCP). Allocates a tcp::TcbId via
@@ -501,10 +543,27 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap);
 
 /// Set a receive timeout (SO_RCVTIMEO-style) on a socket, in scheduler
 /// ticks. 0 (the default) blocks forever. A non-zero value bounds how
-/// long a blocking stream recv waits for an established-but-silent peer
-/// before returning -ETIMEDOUT, so a network client cannot hang
-/// indefinitely on a stalled connection. No-op on an invalid index.
+/// long a blocking recv waits for a silent peer before returning
+/// -ETIMEDOUT, so a network client cannot hang indefinitely on a stalled
+/// connection. No-op on an invalid index.
 void SocketSetRecvTimeout(u32 idx, u64 ticks);
+
+/// The SO_SNDTIMEO twin: bounds how long a blocking stream send waits for
+/// buffer room. 0 (the default) blocks forever.
+void SocketSetSendTimeout(u32 idx, u64 ticks);
+
+/// Current timeouts in ticks; 0 = none or an invalid index.
+u64 SocketGetRecvTimeout(u32 idx);
+u64 SocketGetSendTimeout(u32 idx);
+
+/// Winsock option names SocketTimeoutOption takes (SOL_SOCKET level).
+inline constexpr u64 kSocketOptSndTimeo = 0x1005;
+inline constexpr u64 kSocketOptRcvTimeo = 0x1006;
+
+/// setsockopt / getsockopt for the two timeout options. `ms` is the DWORD
+/// the caller passed (ignored on get). Returns 0 on set, the timeout in
+/// milliseconds on get (0 = none). The caller holds the socket's pin.
+i64 SocketTimeoutOption(u32 idx, bool set, u64 name, u32 ms);
 
 /// shutdown(2) half-close. how: 0 = SHUT_RD, 1 = SHUT_WR, 2 = SHUT_RDWR.
 bool SocketShutdown(u32 idx, u32 how);

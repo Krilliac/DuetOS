@@ -14,6 +14,8 @@
  */
 
 #include "drivers/input/hid_keyboard.h"
+#include "drivers/input/keyboard_leds.h"
+#include "drivers/input/pointer_abs.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/usb/hid_descriptor.h"
@@ -94,6 +96,17 @@ constexpr XhciMouseFieldSpec ToMouseFieldSpec(const hid::HidMouseField& f)
     return spec;
 }
 
+// Position of an absolute axis, normalised to the screen. False when the
+// report is too short to hold the field or carries the null state: neither is
+// a position, and reading it as 0 would throw the cursor into the corner.
+bool ReadAbsoluteAxis(const hid::HidMouseField& f, i32 value, u32 payload_len, u16* out)
+{
+    if (u64{f.bit_offset} + f.bit_size > u64{payload_len} * 8u)
+        return false;
+    const i64 raw = f.is_signed ? i64{value} : i64{static_cast<u32>(value)};
+    return input::PointerAbsNormalize(raw, f.logical_min, f.logical_max, out);
+}
+
 bool UsageListContains(const u8* list, u8 count, u8 usage)
 {
     for (u8 i = 0u; i < count; ++i)
@@ -133,8 +146,28 @@ void HidMouseInjectWithLayout(const u8* report, u32 len, const void* layout_opaq
         p.buttons |= kMouseButton4;
     if ((decoded.buttons_5bit & 0x10u) != 0u)
         p.buttons |= kMouseButton5;
-    p.dx = decoded.dx;
-    p.dy = decoded.dy;
+    if (layout->x.is_absolute || layout->y.is_absolute)
+    {
+        // Tablet or touch screen. dx / dy stay 0: the reader moves the cursor
+        // to the position. A device with only one absolute axis has no usable
+        // position and keeps its buttons and wheel.
+        const u32 clamped = (len > kXhciMaxHidMouseReportBytes) ? kXhciMaxHidMouseReportBytes : len;
+        const u32 payload = clamped - ((layout->report_id != 0u) ? 1u : 0u);
+        u16 ax = 0;
+        u16 ay = 0;
+        if (layout->x.is_absolute && layout->y.is_absolute && ReadAbsoluteAxis(layout->x, decoded.dx, payload, &ax) &&
+            ReadAbsoluteAxis(layout->y, decoded.dy, payload, &ay))
+        {
+            p.absolute = true;
+            p.abs_x = ax;
+            p.abs_y = ay;
+        }
+    }
+    else
+    {
+        p.dx = decoded.dx;
+        p.dy = decoded.dy;
+    }
     p.dz = decoded.dz;
     // AC Pan (`decoded.ac_pan`) is decoded and validated cleanly by
     // XhciDecodeMouseReport; MousePacket currently carries vertical Z only.
@@ -182,7 +215,7 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
         for (u32 b = 0u; b < 8u; ++b)
             curr[b] = report[b];
         // ErrorRollOver reports inject nothing and do not replace ep.prev.
-        HidKeyboardBootReportStep(ep.prev, curr);
+        HidKeyboardBootReportStep(ep.prev, curr, &ep.held_keys);
         return;
     }
 
@@ -192,17 +225,9 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
     if (decoded.rollover_error)
         return;
 
-    const u8 mods = HidKeyboardTranslateModifiers(decoded.modifiers);
-    const bool shift = (mods & kKeyModShift) != 0u;
-
     if (decoded.modifiers != ep.prev_nkro_mod)
     {
-        KeyEvent ev{};
-        ev.code = kKeyNone;
-        ev.modifiers = mods;
-        ev.is_release = false;
-        ev.source = duetos::drivers::input::InputSource::Local;
-        KeyboardInjectEvent(ev);
+        HidKeyboardDeliverEvent(HidKeyboardMakeEvent(0u, decoded.modifiers, false));
     }
 
     for (u8 i = 0u; i < ep.prev_nkro_count; ++i)
@@ -210,15 +235,9 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
         const u8 usage = ep.prev_nkro_usages[i];
         if (UsageListContains(decoded.usages, decoded.usage_count, usage))
             continue;
-        const u16 code = HidKeyboardTranslateUsage(usage, shift);
-        if (code == kKeyNone)
-            continue;
-        KeyEvent ev{};
-        ev.code = code;
-        ev.modifiers = mods;
-        ev.is_release = true;
-        ev.source = duetos::drivers::input::InputSource::Local;
-        KeyboardInjectEvent(ev);
+        const KeyEvent ev = HidKeyboardKeyEvent(&ep.held_keys, usage, decoded.modifiers, true);
+        if (ev.code != kKeyNone)
+            HidKeyboardDeliverEvent(ev);
     }
 
     for (u8 i = 0u; i < decoded.usage_count; ++i)
@@ -226,15 +245,9 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
         const u8 usage = decoded.usages[i];
         if (UsageListContains(ep.prev_nkro_usages, ep.prev_nkro_count, usage))
             continue;
-        const u16 code = HidKeyboardTranslateUsage(usage, shift);
-        if (code == kKeyNone)
-            continue;
-        KeyEvent ev{};
-        ev.code = code;
-        ev.modifiers = mods;
-        ev.is_release = false;
-        ev.source = duetos::drivers::input::InputSource::Local;
-        KeyboardInjectEvent(ev);
+        const KeyEvent ev = HidKeyboardKeyEvent(&ep.held_keys, usage, decoded.modifiers, false);
+        if (ev.code != kKeyNone)
+            HidKeyboardDeliverEvent(ev);
     }
 
     ep.prev_nkro_mod = decoded.modifiers;
@@ -243,4 +256,80 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
         ep.prev_nkro_usages[i] = decoded.usages[i];
 }
 
+void HidKeyboardReleaseAll(HidEndpoint& ep)
+{
+    using namespace duetos::drivers::input;
+    const u8 none_held[8] = {};
+    HidKeyboardBootReportStep(ep.prev, none_held, &ep.held_keys); // no events when nothing was held
+
+    if (ep.prev_nkro_mod != 0u)
+        HidKeyboardDeliverEvent(HidKeyboardMakeEvent(0u, 0u, false));
+    for (u8 i = 0u; i < ep.prev_nkro_count; ++i)
+    {
+        const KeyEvent ev = HidKeyboardKeyEvent(&ep.held_keys, ep.prev_nkro_usages[i], 0u, true);
+        if (ev.code != kKeyNone)
+            HidKeyboardDeliverEvent(ev);
+    }
+    ep.prev_nkro_mod = 0u;
+    ep.prev_nkro_count = 0u;
+}
+
 } // namespace duetos::drivers::usb::xhci::internal
+
+namespace duetos::drivers::usb::xhci
+{
+
+bool XhciKeyboardsSetLeds(u8 mask)
+{
+    using namespace internal;
+    const bool caps = (mask & input::kHidLedCapsLock) != 0u;
+    bool all_ok = true;
+    for (u32 i = 0u; i < kMaxDevicesTotal; ++i)
+    {
+        const u64 token = XhciMakeDeviceToken(i, __atomic_load_n(&g_devices[i].device_gen, __ATOMIC_ACQUIRE));
+        for (u32 k = 0u; k < kMaxHidInterfacesPerPort; ++k)
+        {
+            // Copied under the pin; the send takes its own.
+            u8 iface = 0u;
+            HidKeyboardLight light{};
+            {
+                DeviceOpScope pin(DeviceOpAcquireByToken(token));
+                const DeviceState* dev = pin.Get();
+                if (dev == nullptr || !XhciIsEnumerated(*dev)) // XhciEnumerationFinished asks again
+                    break;
+                const HidEndpoint& ep = dev->hid_eps[k];
+                if (!ep.ready || ep.is_mouse || ep.is_gamepad)
+                    continue;
+                iface = ep.iface_num;
+                light = ep.kbd_light;
+            }
+            if (!light.present || light.lit == caps)
+                continue;
+
+            u8 report[kXhciMaxHidOutputReportBytes] = {};
+            const u32 prefix = light.report_id != 0u ? 1u : 0u;
+            report[0] = light.report_id;
+            if (caps)
+                report[prefix + light.caps_bit / 8u] |= static_cast<u8>(1u << (light.caps_bit % 8u));
+            u32 code = 0u;
+            const bool ok = XhciSendHidOutputReportByToken(token, iface, /*int_out_ep=*/0u, light.report_id, report,
+                                                           prefix + light.bytes, &code);
+            const bool refused = !ok && code == kCompletionCodeStall;
+            if (!ok && !refused)
+            {
+                all_ok = false;
+                continue;
+            }
+            DeviceOpScope pin(DeviceOpAcquireByToken(token));
+            if (pin.Get() == nullptr)
+                break;
+            if (refused)
+                pin.Get()->hid_eps[k].kbd_light.present = false; // asking again changes nothing
+            else
+                pin.Get()->hid_eps[k].kbd_light.lit = caps;
+        }
+    }
+    return all_ok;
+}
+
+} // namespace duetos::drivers::usb::xhci

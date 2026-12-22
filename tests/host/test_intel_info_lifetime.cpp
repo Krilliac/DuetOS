@@ -27,6 +27,7 @@
 #include "drivers/gpu/intel_forcewake.h"
 #include "drivers/gpu/intel_ggtt.h"
 #include "drivers/gpu/intel_gpu.h"
+#include "drivers/gpu/intel_gpu_cmds.h"
 #include "drivers/gpu/intel_gsc_fw.h"
 #include "drivers/gpu/intel_guc.h"
 #include "drivers/gpu/virtio_gpu.h"
@@ -114,6 +115,16 @@ void RunFakeEngine()
                     ++g_stores_executed;
                 }
                 dw = (dw + 4u) % ring_dw;
+                continue;
+            }
+            // Bringup keeps the ring only if a 2D fill lands: paint its one row.
+            if ((ring[dw] & 0xFFC00000u) == kXyFastColorBltCmd && dw + kXyFastColorBltDwords <= ring_dw)
+            {
+                const u64 addr = static_cast<u64>(ring[dw + 4u]) | (static_cast<u64>(ring[dw + 5u]) << 32);
+                auto* px = static_cast<u32*>(DmaVirtForPhys(addr));
+                for (u32 x = 0; px != nullptr && x < (ring[dw + 3u] & 0xFFFFu); ++x)
+                    px[x] = ring[dw + 7u];
+                dw = (dw + kXyFastColorBltDwords) % ring_dw;
                 continue;
             }
             dw = (dw + 1u) % ring_dw;
@@ -245,21 +256,24 @@ bool ForcewakeGetForRing(const GpuInfo&)
     return true;
 }
 
+void ForcewakePutForRing(const GpuInfo&) {}
 void IntelRingUnstop(const GpuInfo&) {}
 
+// Identity page table: this test is about the GpuInfo record, not translation
+// (test_intel_ring_live.cpp).
 u64 GgttInit(const GpuInfo&)
 {
-    return 0ull;
+    return 1ull;
 }
 
 bool GgttReady()
 {
-    return false;
+    return true;
 }
 
-u64 GgttMapPage(const GpuInfo&, u64)
+u64 GgttMapPage(const GpuInfo&, u64 phys)
 {
-    return 0ull;
+    return phys;
 }
 
 ::duetos::core::Result<void> IntelGscFwParse(const u8*, u32, IntelGscFwParsed*)
@@ -318,9 +332,10 @@ int main()
 
     // A later ring submission must not touch the dead record: the store
     // executes through the driver's own copy of the BAR mapping.
+    const u32 stores_before = g_stores_executed;
     const u32 stored = intel::IntelRcsStoreImmProbe(0x5EED1234u);
     EXPECT_EQ(stored, 0x5EED1234u);
-    EXPECT_EQ(g_stores_executed, 1u);
+    EXPECT_EQ(g_stores_executed, stores_before + 1u);
 
     // A second Bringup is refused (ring already owned) and keeps the copy.
     GpuInfo again{};

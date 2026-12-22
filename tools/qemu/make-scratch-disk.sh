@@ -2,7 +2,7 @@
 # Make a raw 16 MiB disk image that DuetOS self-tests may overwrite.
 #
 # The virtio-blk boot self-test writes only to a disk whose sector 0 starts
-# with this marker (kStScratchMarker in kernel/drivers/virtio/virtio_blk.cpp;
+# with this marker (kScratchDiskMarker in kernel/drivers/storage/scratch_disk.h;
 # tools/test/test-vblk-scratch-marker.py compares the two). An image that
 # already exists is left as it is: without the marker it may hold real data,
 # and the self-test then only reads from it.

@@ -439,9 +439,16 @@ struct TopStripDropdownLayout
 // ---------------------------------------------------------------------------
 
 void TopStripRedraw();
+/// The open global menu's drop-down. Painted after the taskbar: it is a menu,
+/// and lies over whatever it covers.
+void TopStripMenuRedraw();
 bool TopStripIsVisible();
 u32 TopStripEffectiveHeight();
 void TopStripUpdateTelemetry(const TopStripTelemetry& telemetry);
+/// The figures of the last update, about one a second: what everything that
+/// paints shows, so no repaint walks the heap for them. Before the first
+/// update the memory figure is the frame allocator's count.
+TopStripTelemetry TopStripTelemetryRead();
 void TopStripSetActiveWindow(const char* title, u8 abi_kind);
 void TopStripSetActiveWorkspace(u32 workspace_index);
 u32 TopStripActiveWorkspace();

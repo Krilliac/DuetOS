@@ -145,9 +145,11 @@ void LoginFocusUsername();
 void LoginFocusPassword();
 
 /// Re-open the gate for a caller that has already ended the session itself:
-/// clears the fields and the lock policy and raises the gate in the mode the
-/// display is in (Desktop: GUI gate; Tty: TTY banner), re-paints. Never the
-/// stored mode, which is the zero value Tty after an autologin=1 boot. Shell
+/// clears the fields and the lock policy and raises the gate, re-paints. It is
+/// the GUI gate on every screen, text mode included: that console holds what
+/// the session typed and read, and the TTY form would only be appended to it.
+/// The TTY form comes up only without a framebuffer. Never the stored mode,
+/// which is the zero value Tty after an autologin=1 boot. Shell
 /// `logout` uses it (it ends the session with AuthLogoutIfGeneration and
 /// calls this only when that succeeded); desktop logouts name their mode
 /// (LoginDesktopLogout). Leaves the auth session untouched. Caller holds the
@@ -155,9 +157,7 @@ void LoginFocusPassword();
 void LoginReopenGate();
 
 /// Lock the screen: re-engage the gate WITHOUT clearing the auth session,
-/// in the mode the display is in (Desktop: the GUI gate, the only one that
-/// holds back desktop mouse input; Tty: the TTY banner), never the stored
-/// mode, which is stale after an autologin=1 boot. Captures the active user
+/// in the mode LoginReopenGate chooses. Captures the active user
 /// at lock time and rejects unlock attempts with any other username —
 /// Windows-style "only the same user can unlock". A different user must use
 /// the "switch user" affordance (Ctrl+Alt+S on the locked gate, or

@@ -26,11 +26,9 @@
  *     primitive supports it via AesKeyExpand256 but the wrapper
  *     here is 128-only until a 256-only server forces our hand.
  *
- * GHASH implementation: bitwise GF(2^128) multiplication. Slow
- * relative to a table-based or CLMUL-based version but easy to
- * audit. The TLS data path is bounded by the record-layer MTU
- * (16 KiB max plaintext) so per-record cost is acceptable for
- * v0.
+ * GHASH is the constant-time multiplication of `crypto/ghash.h`. AES is
+ * the constant-time circuit of `crypto/aes.cpp`, one block at a time,
+ * and takes most of the time of a record.
  */
 
 namespace duetos::crypto

@@ -3,6 +3,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
 #include "drivers/iommu/iommu.h"
+#include "drivers/pci/pci_aer.h"
 #include "drivers/storage/ahci.h"
 #include "drivers/storage/nvme.h"
 #include "drivers/usb/xhci.h"
@@ -28,6 +29,7 @@
 #include "diag/perf_profile.h"
 #include "diag/perf_report.h"
 #include "diag/runtime_checker.h"
+#include "diag/wake_rate.h"
 
 namespace duetos::core
 {
@@ -150,9 +152,8 @@ bool BootSlotStep(bool confirm_healthy)
     // heartbeat, `update commit` and slotinfo).
     const bs::Slot cmdline_slot = bs::BootRunningSlot();
 
-    // The heartbeat drives HungTaskTick(), so it must never block on the
-    // filesystem: an I/O hang here silences the detector whose entire job
-    // is to report I/O hangs. That is not hypothetical — on 2026-08-03 a
+    // The heartbeat must not block on the filesystem: every other periodic
+    // health duty waits behind it. That is not hypothetical - on 2026-08-03 a
     // wedged FAT32 write stopped the heartbeat at t=18.2s and the
     // hung-task detector never ran again for the remaining 455 seconds,
     // so a task hung for 459 s produced zero warnings and CI saw only an
@@ -160,7 +161,10 @@ bool BootSlotStep(bool confirm_healthy)
     //
     // Resolve the selected ESP and take ONLY its actual volume slot mutex
     // with a bound, retrying on the next beat if it is contended. Delaying
-    // a boot-slot update is cheap; losing the watchdog is not.
+    // a boot-slot update is cheap; losing the heartbeat is not. The reads
+    // under that lock can still wedge (USB mass storage has no timeout on
+    // its session lock), which is why the hung-task detector has a task of
+    // its own (HungTaskWatchMain).
     const ::duetos::fs::fat32::Volume* vol = nullptr;
     const auto esp_st = ::duetos::fs::fat32::Fat32TryAcquireEspVolume(::duetos::fs::fat32::kFat32BestEffortTicks, &vol);
     if (esp_st == ::duetos::fs::fat32::Fat32TryStatus::Busy)
@@ -394,6 +398,23 @@ u32 BridgePmuSamplesToProfiler()
     return prof::ProfilerIngestPerfSamples(prof::ProfilerDefaultSession(), g_pmu_bridge_buf, got);
 }
 
+// Per-task wake-ups since the previous beat (heartbeat thread only).
+constinit ::duetos::diag::wake_rate::Table g_wake_rate = {};
+
+void ReportWakeRate()
+{
+    namespace wr = ::duetos::diag::wake_rate;
+    wr::Begin(g_wake_rate);
+    sched::SchedEnumerate([](const sched::SchedTaskInfo& info, void* cookie)
+                          { wr::Feed(*static_cast<wr::Table*>(cookie), info.id, info.name, info.wakeups); },
+                          &g_wake_rate);
+    const u64 total = wr::End(g_wake_rate);
+    char top[320]; // the rest of a 384-byte klog line is its prefix
+    wr::FormatTop(g_wake_rate, top, sizeof(top));
+    LogWithValue(LogLevel::Info, "kheartbeat", "task_wakes_delta", total);
+    LogWithString(LogLevel::Info, "kheartbeat", "task_wakes_top", "wakes", top);
+}
+
 // One-shot registration of every heartbeat-observed counter into
 // the kstat registry. Called from the first heartbeat beat — the
 // scheduler / heap / frame-allocator surfaces all exist by then
@@ -524,12 +545,6 @@ void RegisterHeartbeatKstats()
             DeltaClampMonotonic("heap_free_count", heap_stats.free_count, prev_heap_stats.free_count);
         const u64 ctx_switches_per_sec = (beat_ticks > 0) ? (ctx_switches_delta * kTimerHz) / beat_ticks : 0;
 
-        // Hung-task detector FIRST, before any Info-level logging or
-        // status work below. Running the watchdog at the top of the beat
-        // ensures it fires even if a downstream diagnostic call stalls;
-        // HungTaskTick() takes no filesystem locks and allocates nothing.
-        ::duetos::diag::HungTaskTick();
-
         // One compound line per stat category. Keeping each line short
         // enough that grep extracts one field cleanly, and keeping the
         // category on the left so log reading is predictable.
@@ -551,10 +566,15 @@ void RegisterHeartbeatKstats()
         LogWithValue(LogLevel::Info, "kheartbeat", "heap_frees_delta", heap_frees_delta);
         LogWithValue(LogLevel::Info, "kheartbeat", "frames_free", mm::FreeFramesCount());
         LogWithValue(LogLevel::Info, "kheartbeat", "heartbeat_beat_ticks", beat_ticks);
-        // Translator overhead snapshot. Raw TSC counts — the reader
-        // divides by host TSC Hz to get ns. See translate.h for
-        // the rationale (no reliable TSC→ns calibration yet).
-        ::duetos::subsystems::translation::TranslatorOverheadDump();
+        ReportWakeRate();
+        // Translator overhead snapshot. Match the Info-level kheartbeat
+        // telemetry above: emit only when the runtime log threshold allows
+        // Info (debug builds or explicit `loglevel i`/`d`), preventing
+        // unconditional raw-serial zero-count spam every 5 s on release boots.
+        if (GetLogThreshold() <= LogLevel::Info)
+        {
+            ::duetos::subsystems::translation::TranslatorOverheadDump();
+        }
         // System CPU-busy fraction, since boot. total_ticks is the
         // raw 100 Hz timer count; idle_ticks is the subset spent in
         // the idle task (priority == Idle). 100 - idle/total = busy%.
@@ -572,8 +592,6 @@ void RegisterHeartbeatKstats()
         const auto& h = RuntimeCheckerStatusRead();
         LogWithValue(LogLevel::Info, "kheartbeat", "health_last_scan_issues", h.last_scan_issues);
         LogWithValue(LogLevel::Info, "kheartbeat", "health_issues_total", h.issues_found_total);
-
-        // (Hung-task detector runs at the top of the beat — see there.)
 
         // Drain any deferred fault-react reports recorded from
         // the trap handler since the previous beat. Each pending
@@ -596,6 +614,10 @@ void RegisterHeartbeatKstats()
         // and report them per device. Silent when clean; no-op without an
         // IOMMU.
         (void)::duetos::drivers::iommu::IommuFaultPoll();
+
+        // PCIe link errors: read, clear and count each function's AER status,
+        // one log line per burst. Silent when clean.
+        ::duetos::drivers::pci::PciAerPoll();
 
         // Sweep the storage controllers for surprise-removal: a SATA
         // drive or NVMe controller unplugged while idle never raises an
@@ -665,6 +687,18 @@ void RegisterHeartbeatKstats()
     }
 }
 
+// The hung-task detector on its own task. Nothing here touches storage: the
+// heartbeat does (boot-slot record, boot-sector health scan), and a read
+// that never returns must not silence the detector that reports it.
+[[noreturn]] void HungTaskWatchMain(void* /*arg*/)
+{
+    for (;;)
+    {
+        sched::SchedSleepTicks(kHeartbeatTicks);
+        ::duetos::diag::HungTaskTick();
+    }
+}
+
 } // namespace
 
 void BootSlotChargeEarly()
@@ -687,6 +721,7 @@ void StartHeartbeatThread()
     s_started = true;
 
     sched::SchedCreate(&HeartbeatMain, nullptr, "kheartbeat");
+    sched::SchedCreate(&HungTaskWatchMain, nullptr, "khungtask");
 }
 
 } // namespace duetos::core

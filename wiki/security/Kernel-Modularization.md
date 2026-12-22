@@ -7,6 +7,10 @@ when one driver scribbles a bad pointer or trips an internal
 invariant, only that subsystem's state is torn down and (typically)
 re-initialised; the kernel and every other driver keep running.
 
+Today no production driver has a domain-bound recovery region, so an
+ordinary driver fault still panics. Restarts come from an operator or from
+code that reports a fault itself.
+
 This page is the design doc for the operator-visible side of
 that story. The synchronous trap path that catches faults is
 covered separately in [Runtime-Recovery](Runtime-Recovery.md).
@@ -19,9 +23,10 @@ restart counter, and a lifecycle state. Modules are registered
 via `RegisterDriverDomain` (or `core::FaultDomainRegister` for
 non-driver subsystems).
 
-Today the registry has capacity for **48 modules**. About 20 are
-registered at boot in `kernel/core/main.cpp`; the rest is
-headroom for follow-up migrations.
+The registry has capacity for **48 modules**. The registrations are in
+`kernel/core/boot_bringup.cpp` and in the driver files themselves (NVMe,
+GPU, net, virtio, audio, PS/2 keyboard, power, backlight, FAT32, ramfs).
+`module list` prints what a given boot registered.
 
 ## Lifecycle states
 
@@ -54,8 +59,8 @@ single-writer registry — they're never observable to a reader.
   init.
 - **Running** — init has succeeded; subsystem is live.
 - **Crashed** — a trap landed inside an `EXTABLE_BIND` region
-  for this domain. The watchdog hasn't drained the restart yet
-  (~ one heartbeat tick away). Operators see this state after a
+  for this domain. The heartbeat hasn't drained the restart yet
+  (up to about 5 s, one heartbeat). Operators see this state after a
   fault for a brief window before the heartbeat restores
   Running.
 
@@ -71,7 +76,7 @@ Every state flip fires the `kModuleStateChange` probe — set
 ## Per-domain crash dump
 
 When a fault domain trips, `FaultReactDrainPending` (running on
-the heartbeat thread, ~1 ms after the trap) emits a structured
+the heartbeat thread, up to about 5 s after the trap) emits a structured
 record on serial **and** stores a copy in an in-kernel
 recent-dumps ring (last 8 records, replayable via `module dumps
 <name>`).
@@ -112,6 +117,11 @@ Not every kernel area is a module. Tearing down paging or the
 heap mid-flight isn't recovery — it's "rewrite the kernel mid-
 boot." Foundational pieces stay non-restartable; their faults
 go through `core::Panic` instead.
+
+The table classifies what *could* be restarted. "Restartable" does not mean
+the area is registered: the loaders, the net stack above the drivers, the
+Win32 and Linux subsystems, ext4, NTFS, exFAT, auth, the shell and the apps
+have no fault domain today. `module list` shows the registered ones.
 
 | Area | Classification | Why |
 |------|----------------|-----|
@@ -233,8 +243,10 @@ The earlier `EXTABLE_BIND_BEGIN` / `EXTABLE_BIND_END` /
 labels in separate asm statements and took a fixup function, so
 they could not work; they had no user and were removed.
 
-Today **only mm/CopyFromUser and mm/CopyToUser** have extable
-rows in production. Wiring more drivers requires per-driver
+The production extable rows are `CopyFromUser`, `CopyToUser`,
+`SafeReadKernel`, and the safe MSR accessors (`rdmsr_safe`,
+`wrmsr_safe`). None of them is bound to a domain, so none restarts a
+module. Wiring drivers requires per-driver
 fault models — what's the right fixup return value, what's
 held when the fault trips, what state needs cleanup. That's
 slice-by-slice work.
@@ -306,12 +318,12 @@ fixed-depth: a domain can be in `Crashed` once per beat).
 ## /proc/dumps — userland-visible dump records
 
 The in-kernel recent-dumps ring is mirrored to `/proc/dumps`
-in ramfs, refreshed every heartbeat tick. Userland tools can
-`cat /proc/dumps` (or read it through the VFS) to see the same
-serialised records the shell emits via `module dumps`. Updates
-are bounded: at most ~10 ms stale (one heartbeat at the 100 Hz
-default tick rate). Buffer is 32 KiB — enough for ~16 records
-of average size; the formatter truncates oversized records.
+in ramfs, refreshed every heartbeat. A process needs `kCapDiag` to
+open it. Userland tools can `cat /proc/dumps` (or read it through the
+VFS) to see the same serialised records the shell emits via
+`module dumps`. Updates are bounded: at most about 5 s stale (one
+heartbeat, 500 ticks at 100 Hz). Buffer is 32 KiB — enough for ~16
+records of average size; the formatter truncates oversized records.
 
 Disk persistence (writing dumps to a partition that survives
 reboot) remains out of scope: the FS module needed to host the
@@ -322,7 +334,7 @@ lands.
 ## Wave-1 KERNEL_INITCALL migration — pattern + status
 
 The fault-domain registry started life as inline
-`RegisterDriverDomain(...)` calls in `kernel/core/main.cpp`.
+`RegisterDriverDomain(...)` calls in `kernel/core/boot_bringup.cpp`.
 The `KERNEL_INITCALL(Drivers, "<name>.module", fn)` macro lets
 each driver self-register from its own TU; `RunPhase(Drivers)`
 in kernel_main fires every registered callback.
@@ -354,8 +366,7 @@ KERNEL_INITCALL(Drivers, "drivers/foo.module", RegisterFooModule)
 ```
 
 Then delete the matching inline block in
-`kernel/core/main.cpp:1100..1300` for early drivers, or after
-`RunPhase(Drivers)` in the late driver block (≈ line 2600+).
+`kernel/core/boot_bringup.cpp`, if there is one.
 
 **Wave-1 migration is complete.** All six wave-1 modules now
 self-register from their own TUs. The previous concern about

@@ -7,7 +7,7 @@
 //   - gm:s40:05: FileCtxWrite uses DuetFsWriteInPlaceTracked under g_tracked_unlink_lock.
 //   - gm:s41:00: DoFallocate whitelists RamVol/Fat32/DuetFs, queries live size
 //                (never shrinks), checks Fat32VolumeIsReadOnly & PersistenceCheck,
-//                and handles kLinuxFdFlagPendingCreate.
+//                and grows a just-created empty file.
 
 #include "host_test_helper.h"
 
@@ -68,7 +68,6 @@ bool g_fat_exists = true;
 u32 g_fat_live_size = 0;
 u32 g_fat_trunc_slot_calls = 0;
 u32 g_fat_trunc_path_calls = 0;
-u32 g_fat_create_calls = 0;
 u64 g_fat_last_trunc_size = 0;
 fs::fat32::Volume g_fat_vol{};
 
@@ -101,7 +100,6 @@ void ResetAll()
     g_fat_live_size = 0;
     g_fat_trunc_slot_calls = 0;
     g_fat_trunc_path_calls = 0;
-    g_fat_create_calls = 0;
     g_fat_last_trunc_size = 0;
     g_duet_live_size = 0;
     g_duet_gen = 1;
@@ -226,8 +224,6 @@ bool LinuxFdCommitRegularMetadataAcquired(Process*, u32 fd, const LinuxFdAcquire
         g_fds[fd].vfs_object = c->vfs_object;
         g_fds[fd].vfs_generation = c->vfs_generation;
     }
-    if (c->flags_mask != 0)
-        g_fds[fd].flags = static_cast<u8>((g_fds[fd].flags & ~c->flags_mask) | (c->flags_value & c->flags_mask));
     return true;
 }
 } // namespace duetos::core
@@ -424,15 +420,6 @@ bool Fat32LookupPath(const Volume*, const char*, DirEntry* out)
     out->slot_gen = 1;
     return true;
 }
-i64 Fat32CreateAtPath(const Volume*, const char*, const void*, u64 len)
-{
-    ++g_fat_create_calls;
-    if (g_fat_ro)
-        return -1;
-    g_fat_exists = true;
-    g_fat_live_size = static_cast<u32>(len);
-    return static_cast<i64>(len);
-}
 i64 Fat32TruncateAtSlot(const Volume*, u64, u64, u64 new_size)
 {
     ++g_fat_trunc_slot_calls;
@@ -548,7 +535,6 @@ u32 DuetFsGrowTracked(const Device* dev, u32 mount_handle, u32 node_id, u64 gene
 namespace duetos::subsystems::linux::internal
 {
 void LinuxPollEventWake() {}
-void LinuxFileLocksRekeyFat32(u32, const char*, u64, u64) {}
 void LinuxPageCacheNoteTruncate(const core::Process::LinuxFd&, u64) {}
 void LinuxPageCacheNoteWrite(const core::Process::LinuxFd&, u64, const void*, u64) {}
 i64 CopyAndCanonicalizeLinuxPath(core::Process*, u64 user_path, char (&out)[256], bool)
@@ -759,7 +745,7 @@ void TestGmS4005DuetFsMmapWritebackUsesTrackedWrapper()
     EXPECT_EQ(g_duet_tracked_write_in_place_calls, 1u);
 }
 
-// gm:s41:00 -- DoFallocate explicit backend dispatch, live size, RO, PersistenceCheck, PendingCreate.
+// gm:s41:00 -- DoFallocate explicit backend dispatch, live size, RO, PersistenceCheck, empty file.
 void TestGmS4100FallocateBackendsAndLiveSize()
 {
     ResetAll();
@@ -816,20 +802,20 @@ void TestGmS4100FallocateBackendsAndLiveSize()
     EXPECT_EQ(DoFallocate(6, 0, 0, 16384), kEACCES);
     g_persistence_deny = false;
 
-    // 6. kLinuxFdFlagPendingCreate materializes the file and extends it cleanly.
+    // 6. A file open(O_CREAT) just made (empty, no cluster) grows by its slot.
     g_fds[7].state = 2;
     g_fds[7].vfs_backing = core::Process::kLinuxFdBackingFat32;
     g_fds[7].vfs_volume = 0;
-    g_fds[7].vfs_object = 0;
+    g_fds[7].vfs_object = 56;
+    g_fds[7].vfs_generation = 1;
     g_fds[7].size = 0;
-    g_fds[7].flags = core::Process::kLinuxFdFlagPendingCreate;
     CopyStr(g_fds[7].path, sizeof(g_fds[7].path), "/PEND.BIN");
-    g_fat_exists = false;
     g_fat_live_size = 0;
     EXPECT_EQ(DoFallocate(7, 0, 0, 2048), 0);
-    EXPECT_EQ(g_fat_create_calls, 1u);
+    EXPECT_EQ(g_fat_trunc_slot_calls, 1u);
+    EXPECT_EQ(g_fat_trunc_path_calls, 0u);
     EXPECT_EQ(g_fat_live_size, 2048u);
-    EXPECT_EQ(g_fds[7].flags & core::Process::kLinuxFdFlagPendingCreate, 0u);
+    EXPECT_EQ(g_fds[7].size, 2048u);
 }
 
 } // namespace

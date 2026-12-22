@@ -80,11 +80,29 @@ def build():
     return bytes(img)
 
 
+# Script-only inputs (fuzz_ntfs.cpp RunScript) for a freshly formatted volume.
+def many(count):
+    return b"".join(bytes([0, 0x80 | (i & 0x3F)]) for i in range(count))
+
+
+SCRIPTS = {
+    "files": bytes([0, 0, 2, 0]) + b"\0\0\x20\0" + bytes([2, 0]) + b"\0\x04\0\x10" + bytes([8, 4, 0]) + b"\x40\0",
+    "dirs": bytes([1, 2, 0, 0x82, 1, 0x92, 2, 0x82]) + b"\0\x10\0\x18" + bytes([8, 6, 0x82, 1, 5, 2, 8]),
+    "index": bytes([1, 2]) + many(20) + bytes([0, 0, 0, 1, 0, 3, 8, 5, 1, 5, 3, 8]),
+    "fragment": bytes([0, 0, 0, 1]) + b"".join(
+        bytes([2, i & 1]) + struct.pack("<HH", i * 1024, 1024) for i in range(8)) + bytes([4, 0, 0, 4, 8]),
+    "poke": bytes([0, 0, 2, 0]) + b"\0\0\0\x10" + bytes([7]) + b"\x00\x68\0\x55" + bytes([8, 2, 0]) + b"\0\0\x20\0",
+}
+
+
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "corpus/ntfs"
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "valid.ntfs"), "wb") as fh:
         fh.write(build())
+    for label, script in SCRIPTS.items():
+        with open(os.path.join(out, "script-%s.ntfs" % label), "wb") as fh:
+            fh.write(script)
     print(f"seeded {out}: {len(os.listdir(out))} files")
 
 

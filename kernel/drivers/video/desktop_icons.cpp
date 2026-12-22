@@ -4,8 +4,10 @@
 #include "arch/x86_64/serial.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/chrome_text_layout.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/quick_launcher_ink.h"
 #include "drivers/video/theme.h"
 #include "security/auth.h"
 
@@ -36,14 +38,20 @@ int g_hover = -1; // index of the hovered icon, or -1
 // do — put the second icon UNDER the first, which is the layout of a
 // nine-item Windows-style column, not of the design's 2x2 block.
 constexpr u32 kTopY = 24;
-constexpr u32 kColX0 = 20;
-constexpr u32 kColStride = 96;
+constexpr u32 kColX0 = 18;
+constexpr u32 kColStride = 108;
 constexpr u32 kRowPitch = 92;
-constexpr u32 kCellW = 84;
+constexpr u32 kCellW = 98;
 constexpr u32 kCellH = 84;
 constexpr u32 kTileW = 56;
 constexpr u32 kBottomReserve = 52;
 constexpr u32 kGridCols = 2;
+
+u32 EffectiveTopY()
+{
+    const u32 strip_h = ShellTopStripHeight();
+    return (strip_h > 0u) ? (strip_h + 14u) : kTopY;
+}
 
 // Longest label the paint pass will render before truncating. 20 covers
 // every registered label with room to spare; the cell-width clamp below
@@ -53,7 +61,6 @@ constexpr u32 kMaxLabel = 20;
 // 0x00RRGGBB, matching the rest of the chrome.
 constexpr u32 kWhite = 0x00FFFFFFu;
 constexpr u32 kTileBorder = 0x00101418u;
-constexpr u32 kLabelChip = 0x00141A20u;
 
 // Aurora tile metrics — docs/aurora-theme/README.md §1 "Desktop icon",
 // scaled to the 1024x768 column of IMPLEMENTATION.md §7 (52 -> 40 px
@@ -69,62 +76,67 @@ u32 Rec601Luma(u32 rgb)
     return (299u * r + 587u * g + 114u * b) / 1000u;
 }
 
-u32 IsqrtU32(u32 v)
-{
-    u32 r = 0;
-    while ((r + 1) * (r + 1) <= v)
-    {
-        ++r;
-    }
-    return r;
-}
-
-// Horizontal inset of a rounded rectangle's row `row` (0-based from the
-// top of an `h`-tall box with corner radius `radius`). Rows in the
-// straight middle return 0.
-u32 RoundInset(u32 row, u32 h, u32 radius)
-{
-    u32 dy = 0;
-    if (row < radius)
-    {
-        dy = radius - row;
-    }
-    else if (row >= h - radius)
-    {
-        dy = row - (h - radius) + 1;
-    }
-    else
-    {
-        return 0;
-    }
-    if (dy > radius)
-    {
-        dy = radius;
-    }
-    return radius - IsqrtU32(radius * radius - dy * dy);
-}
-
 // Blend a rounded rectangle filled with a vertical alpha ramp of `rgb`,
-// from `a_top` at the first row to `a_bot` at the last. This is the one
-// primitive the Aurora icon tile needs that the framebuffer doesn't
-// already have: FillRoundRect is opaque, BlendFill is square, and the
-// design's tile is both rounded AND translucent so the wallpaper's glow
-// reads through it.
+// from `a_top` at the first row to `a_bot` at the last, with smooth
+// integer anti-aliased corners matching `AaRoundFillCoverage`. This is
+// the one primitive the Aurora icon tile needs that the framebuffer
+// doesn't already have: FillRoundRect is opaque, BlendFill is square,
+// and the design's tile is both rounded AND translucent so the
+// wallpaper's glow reads through it.
 void BlendRoundRectVGradient(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 rgb, u32 a_top, u32 a_bot)
 {
     if (w == 0 || h == 0)
     {
         return;
     }
+    const u32 max_r = (w < h ? w : h) / 2u;
+    const u32 r = (radius > max_r) ? max_r : radius;
+    const u32 rgb24 = rgb & 0x00FFFFFFu;
+    const u32 r1 = (r > 1u) ? (r - 1u) : 0u;
+
     for (u32 row = 0; row < h; ++row)
     {
-        const u32 inset = RoundInset(row, h, radius);
-        if (2 * inset >= w)
+        const u32 a = (a_top >= a_bot) ? (a_top - ((a_top - a_bot) * row) / h) : (a_top + ((a_bot - a_top) * row) / h);
+        if (a == 0u)
         {
             continue;
         }
-        const u32 a = a_top - ((a_top - a_bot) * row) / h;
-        FramebufferBlendFill(x + inset, y + row, w - 2 * inset, 1, (a << 24) | (rgb & 0x00FFFFFFu));
+        if (r <= 1u || (row >= r && row < h - r))
+        {
+            FramebufferBlendFill(x, y + row, w, 1u, (a << 24) | rgb24);
+            continue;
+        }
+
+        const u32 dy = (row < r) ? row : (h - 1u - row);
+        u32 solid_col = r;
+        for (u32 col = 0u; col < r; ++col)
+        {
+            const u8 cov = AaRoundFillCoverage(col, dy, r1);
+            if (cov == 255u)
+            {
+                solid_col = col;
+                break;
+            }
+            if (cov > 0u)
+            {
+                const u32 ea = (a * static_cast<u32>(cov) + 127u) / 255u;
+                if (ea > 0u)
+                {
+                    const u32 argb = (ea << 24) | rgb24;
+                    const u32 lx = x + col;
+                    const u32 rx = x + w - 1u - col;
+                    FramebufferBlendPixel(lx, y + row, argb);
+                    if (rx != lx)
+                    {
+                        FramebufferBlendPixel(rx, y + row, argb);
+                    }
+                }
+            }
+        }
+        if (2u * solid_col < w)
+        {
+            FramebufferBlendFill(x + solid_col, y + row, w - 2u * solid_col, 1u, (a << 24) | rgb24);
+        }
     }
 }
 
@@ -135,7 +147,8 @@ void BlendRoundRectVGradient(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 rgb, u3
 void IconCell(u32 index, u32* out_x, u32* out_y)
 {
     const FramebufferInfo fb = FramebufferGet();
-    const u32 usable = (fb.height > kTopY + kBottomReserve) ? (fb.height - kTopY - kBottomReserve) : kRowPitch;
+    const u32 top_y = EffectiveTopY();
+    const u32 usable = (fb.height > top_y + kBottomReserve) ? (fb.height - top_y - kBottomReserve) : kRowPitch;
     u32 rows_that_fit = usable / kRowPitch;
     if (rows_that_fit == 0)
     {
@@ -147,7 +160,7 @@ void IconCell(u32 index, u32* out_x, u32* out_y)
         ++cols;
     }
     *out_x = kColX0 + (index % cols) * kColStride;
-    *out_y = kTopY + (index / cols) * kRowPitch;
+    *out_y = top_y + (index / cols) * kRowPitch;
 }
 
 // Draw the iconographic glyph for `kind` inside the `tile`-square tile at
@@ -269,6 +282,26 @@ void DesktopIconsPaint()
         u32 cell_x = 0, cell_y = 0;
         IconCell(i, &cell_x, &cell_y);
 
+        // Labels are truncated to the cell rather than being allowed to
+        // run past it. The proportional TTF caption fits "Task Manager"
+        // inside 84 px; the fixed 8-px bitmap caption the flat palettes
+        // use does not, and an untruncated label ran straight into the
+        // next column's.
+        char label[kMaxLabel];
+        u32 n = 0;
+        while (n + 1u < kMaxLabel && g_icons[i].label[n] != '\0')
+        {
+            label[n] = g_icons[i].label[n];
+            ++n;
+        }
+        label[n] = '\0';
+        while (n > 1u && ChromeTextMeasure(ChromeTextRole::Caption, label, ChromeTextWeight::Bold) > kCellW)
+        {
+            label[--n] = '\0';
+        }
+        const u32 lw = ChromeTextMeasure(ChromeTextRole::Caption, label, ChromeTextWeight::Bold);
+        const u32 lx = cell_x + (kCellW > lw ? (kCellW - lw) / 2u : 0u);
+
         // Hover wash behind the whole cell — adaptive translucent tint under
         // Aurora Light/Dark so light wallpapers never get a harsh dark slab.
         if (static_cast<int>(i) == g_hover)
@@ -283,7 +316,11 @@ void DesktopIconsPaint()
             }
             else
             {
-                FramebufferFillRoundRect(cell_x, cell_y - 2, kCellW, kCellH, 6, light ? 0x00D4DCE6u : 0x002A3442u);
+                // As wide as the name bar below, which has 4 px at each end
+                // of the text and can outgrow the cell.
+                const u32 hover_x = (lx - 4u < cell_x) ? lx - 4u : cell_x;
+                const u32 hover_w = (lw + 8u > kCellW) ? lw + 8u : kCellW;
+                FramebufferFillRoundRect(hover_x, cell_y - 2, hover_w, kCellH, 6, light ? 0x00D4DCE6u : 0x002A3442u);
             }
         }
 
@@ -313,32 +350,49 @@ void DesktopIconsPaint()
         {
             FramebufferFillRect(tile_x - 1u, tile_y - 1u, tile_side + 2u, tile_side + 2u, kTileBorder);
             FramebufferFillRect(tile_x, tile_y, tile_side, tile_side, accent);
-            DrawGlyph(g_icons[i].glyph, tile_x, tile_y, tile_side, kWhite);
+            const u32 glyph_fg = (Rec601Luma(accent) > 150u) ? 0x00101418u : kWhite;
+            DrawGlyph(g_icons[i].glyph, tile_x, tile_y, tile_side, glyph_fg);
         }
 
-        // Labels are truncated to the cell rather than being allowed to
-        // run past it. The proportional TTF caption fits "Task Manager"
-        // inside 84 px; the fixed 8-px bitmap caption the flat palettes
-        // use does not, and an untruncated label ran straight into the
-        // next column's.
-        char label[kMaxLabel];
-        u32 n = 0;
-        while (n + 1u < kMaxLabel && g_icons[i].label[n] != '\0')
-        {
-            label[n] = g_icons[i].label[n];
-            ++n;
-        }
-        label[n] = '\0';
-        while (n > 1u && ChromeTextMeasure(ChromeTextRole::Caption, label, ChromeTextWeight::Bold) > kCellW)
-        {
-            label[--n] = '\0';
-        }
-        const u32 lw = ChromeTextMeasure(ChromeTextRole::Caption, label, ChromeTextWeight::Bold);
-        const u32 lx = cell_x + (kCellW > lw ? (kCellW - lw) / 2u : 0u);
         const u32 ly = tile_y + tile_side + 6u;
         const u32 label_fg = light ? 0x00111A24u : kWhite;
-        const u32 label_bg = light ? (aurora ? theme.desktop_bg : 0x00E4EBF2u) : kLabelChip;
-        ChromeTextDraw(ChromeTextRole::Caption, lx, ly, label, label_fg, label_bg, ChromeTextWeight::Bold);
+        if (ChromeTextUsesTtf())
+        {
+            // The TTF path blends the glyphs over the wallpaper; it paints
+            // no cell behind them.
+            ChromeTextDraw(ChromeTextRole::Caption, lx, ly, label, label_fg, theme.desktop_bg, ChromeTextWeight::Bold);
+            continue;
+        }
+
+        // 8x8 text: ChromeTextDraw would stamp an opaque cell behind every
+        // glyph, and a bar under each name read as four selected icons. Only
+        // the hovered icon gets a bar: the accent, 12 px high (the 8 px text
+        // plus 4) with 4 px at each end, and the on-accent ink.
+        if (static_cast<int>(i) == g_hover)
+        {
+            FramebufferFillRect(lx - 4u, ly - 2u, lw + 8u, 12u, accent);
+            FramebufferDrawStringTransparent(lx, ly, label, QuickInkOnAccent(accent));
+            continue;
+        }
+
+        // Every other name stands on the wallpaper inside a one-pixel
+        // outline of the opposite pole, on all eight neighbours: the
+        // wallpaper paints its own colours over desktop_bg, and white on
+        // Duet Classic's teal was 3.97:1 with a shadow on two sides only.
+        // The ink is one pass; a second pass one pixel right closed the
+        // counters of M and n.
+        const u32 outline = light ? kWhite : 0x00000000u;
+        for (u32 dy = 0; dy < 3u; ++dy)
+        {
+            for (u32 dx = 0; dx < 3u; ++dx)
+            {
+                if (dx != 1u || dy != 1u)
+                {
+                    FramebufferDrawStringTransparent(lx + dx - 1u, ly + dy - 1u, label, outline);
+                }
+            }
+        }
+        FramebufferDrawStringTransparent(lx, ly, label, label_fg);
     }
 }
 

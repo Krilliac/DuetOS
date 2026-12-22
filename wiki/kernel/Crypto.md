@@ -5,8 +5,8 @@
 > **Execution context:** Kernel — pure C++, stateless, no allocator calls
 > on the hot path
 >
-> **Maturity:** v0 — all primitives KAT-verified at boot; constant-time
-> review pending for AES/Poly1305
+> **Maturity:** v0 — KATs run at boot in self-test builds only (see
+> below); constant-time review pending for AES/Poly1305
 
 ## Overview
 
@@ -25,7 +25,8 @@ other (no `kernel/crypto/` file `#include`s a `kernel/security/` header).
 
 Everything in this tree is **freestanding** — no kernel heap, no IPC,
 no log allocations on the hot path. The only side effect a primitive
-has is writing its output buffer. That keeps them callable from
+has is writing its output buffer (Argon2id is the exception: it
+allocates its working matrix). That keeps them callable from
 contexts that can't afford to sleep or fail (e.g. the boot self-test,
 the panic-time persistence flush).
 
@@ -38,7 +39,7 @@ the panic-time persistence flush).
 | AES-128 / AES-256 | [`crypto/aes.h`](../../kernel/crypto/aes.h) | 16-byte block, 10/14 rounds | AES-Key-Wrap unwrap, 802.11 CCMP/GCMP, future TLS |
 | AES Key Wrap (RFC 3394) | [`crypto/aes_keywrap.h`](../../kernel/crypto/aes_keywrap.h) | 8-byte semi-blocks | 802.11i EAPOL-Key M3 GTK/IGTK delivery |
 | SHA-1 | [`crypto/sha1.h`](../../kernel/crypto/sha1.h) | 20-byte digest, 64-byte block | HMAC-SHA1, PBKDF2 (WPA2 only — legacy) |
-| SHA-256 | [`crypto/sha256.h`](../../kernel/crypto/sha256.h) | 32-byte digest, 64-byte block | HMAC-SHA256, modern AKMs, Argon2id `H` |
+| SHA-256 | [`crypto/sha256.h`](../../kernel/crypto/sha256.h) | 32-byte digest, 64-byte block | HMAC-SHA256, modern AKMs |
 | HMAC-SHA1 / HMAC-SHA256 | [`crypto/hmac.h`](../../kernel/crypto/hmac.h) | per underlying hash | PBKDF2, EAPOL MIC, WPA3-SAE PMK |
 | PBKDF2 | [`crypto/pbkdf2.h`](../../kernel/crypto/pbkdf2.h) | 4096 iters (WPA2 locked); configurable for password hash V1 | WPA2 PMK derivation, password hash V1 |
 | 802.11 PRF / KDF-Hash | [`crypto/prf.h`](../../kernel/crypto/prf.h) | SHA-1 PRF-384 → 48 B PTK; SHA-256 KDF variant | 4-way handshake PTK derivation, EAPOL MIC key, WPA3-suite AKMs |
@@ -69,7 +70,7 @@ the panic-time persistence flush).
 |-----------|--------|-------|----------|
 | BLAKE2b | [`security/blake2b.h`](../../kernel/security/blake2b.h) | 1–64 byte output, 128-byte block | Argon2id `H` / `H'`, future content-addressed storage |
 | ChaCha20-Poly1305 AEAD | [`security/chacha20_poly1305.h`](../../kernel/security/chacha20_poly1305.h) | 32-byte key, 12-byte nonce, 16-byte tag | Persistence envelope for the sealed account + role tables |
-| Argon2id (RFC 9106) | [`security/argon2id.h`](../../kernel/security/argon2id.h) | memory 8–1024 KiB, time ≥ 1, parallelism ≥ 1, output 4–64 B | Password hash V2, persistence KEK derivation |
+| Argon2id (RFC 9106) | [`security/argon2id.h`](../../kernel/security/argon2id.h) | memory 8–65536 KiB, time 1–64, parallelism 1–16, output 4–64 B | Password hash V2, persistence KEK derivation |
 
 ## Selection Guide
 
@@ -91,13 +92,24 @@ The two **don't-do-it** rules:
   any new code should reach for it.
 - Do not write a new PRNG. Random comes from
   [`kernel/util/random.h`](../../kernel/util/random.h), seeded by
-  virtio-rng (when present), RDRAND, and entropy mixed in from the
-  HPET reads + driver IRQ timing.
+  RDSEED / RDRAND, a TPM, virtio-rng or timing jitter, whichever the
+  machine has. A key or a nonce uses `RandomFillKeyBytes`, which refuses
+  while none of them has delivered (see [Util](Util.md)).
+
+## Published Vectors in the Host Tests
+
+`tests/host/wycheproof_vectors.h` is a committed subset of Project
+Wycheproof (ECDSA P-256 and P-384 as certificate signatures, X25519,
+AES-128-GCM, AES key wrap), with the upstream commit and each tcId.
+`tools/test/gen-wycheproof-header.py` makes it; nothing is downloaded at
+build time.
 
 ## Known-Answer Tests at Boot
 
-Every primitive ships with a `*SelfTest()` whose KAT vectors come from
-the spec's test appendix:
+KATs run only in builds with `DUETOS_BOOT_SELFTESTS` (on in debug, off
+in release). The RSA, X.509 and SHA-384 KATs also need `selftests=full`
+on the kernel command line. X25519 has no KAT. The `*SelfTest()` vectors
+come from the spec's test appendix:
 
 | Primitive | Vector source |
 |-----------|--------------|
@@ -118,16 +130,17 @@ the spec's test appendix:
 | ChaCha20-Poly1305 | RFC 8439 §2.6.2 / §2.8.2 |
 | Argon2id | RFC 9106 §6 |
 
-All KATs run from the boot self-test orchestrator. Most KAT failures fire
+Most KAT failures fire
 `kBootSelftestFail` with the primitive's tag and panic — there is no
-recovery path for "AES-256 isn't AES-256." The AES-GCM, RSA and HKDF
-self-tests are the exception: they print `[<name>] FAIL <step>`, fire the probe
-with a per-step code (0x6Cxx, 0x5Axx, 0x4Bxx) and return without panicking, so
-the boot verdict counts them instead of relying on a scraped FAIL line. Host
-tests force each failure through `AesGcmSelfTestWith`, `HkdfSelfTestWith` and
-`RsaSelfTestWith` and assert the probe fires once with the step code.
+recovery path for "AES-256 isn't AES-256." The AES-GCM, AES-CCM, RSA and
+HKDF self-tests are the exception: they report the failure through the
+probe (with a per-step code such as 0x6Cxx, 0x5Axx or 0x4Bxx) and return
+without panicking, so the boot verdict counts them instead of relying on
+a scraped FAIL line. Host tests force failures through
+`AesGcmSelfTestWith`, `HkdfSelfTestWith` and `RsaSelfTestWith` and assert
+the probe fires once with the step code.
 
-A failed RSA KAT is fail closed: it latches, and every RSA verify entry point
+A failed RSA KAT, where it runs, is fail closed: it latches, and every RSA verify entry point
 (`RsaPkcs1V15Verify`, `RsaVerifyPkcs1v15Sha512`, `RsaPss*Verify`) returns false
 until reboot, so update bundles, the package index and FWSG firmware cannot be
 vouched for by a broken primitive (`tests/host/test_fw_blob_provenance_w3s8.cpp`
@@ -140,26 +153,60 @@ through `crypto/hmac_parts.h` (header-only HMAC over a gather list) rather than
 copying into a bounded scratch array. `Pbkdf2HmacSha1/256` and
 `HkdfSha256Extract` return `bool` (false = invalid arguments, output untouched).
 
+PBKDF2 hashes the inner and outer HMAC key pads once per call and copies those
+two hash states for every iteration: two compressions each instead of four, so
+a WPA2 PMK takes 16,386 instead of 32,768
+(`tests/host/test_pbkdf2_midstates.cpp` counts them).
+
 ## Threading and Locking
 
 - All primitives are **stateless** at the call surface. The state lives
   on the caller's stack (`AesCtx`, `Sha256State`, etc.). Multiple CPUs
   can be encrypting in parallel without coordination as long as each
   has its own context.
-- No allocator calls on the hot path. The caller provides the output
-  buffer.
-- No `KLOG` calls on the hot path. A failure case (e.g. Argon2id memory
-  spec out of range) returns `Err{ErrorCode::Invalid}` and lets the
-  caller decide whether to log.
+- No allocator calls on the hot path, except Argon2id, which allocates
+  its matrix from physical frames (not from IRQ context). The caller
+  provides the output buffer.
+- No `KLOG` calls on the hot path. A refusal (e.g. Argon2id memory spec
+  out of range) returns `false` and lets the caller decide whether to
+  log.
 
 ## Side-Channel Posture
 
 The primitives are written with constant-time intent — no
-table-lookup-by-key for AES, BLAKE2b uses no key-dependent branching —
-but DuetOS does not yet ship side-channel sanitisers or a power-side
-test bench. Treat constant-time as a **design intent**, not a verified
-property. The Roadmap entry is
-[`crypto/constant-time-audit`](../reference/Roadmap.md).
+table-lookup-by-key for AES in `kernel/crypto/`, BLAKE2b uses no
+key-dependent branching — but DuetOS does not yet ship side-channel
+sanitisers or a power-side test bench. Treat constant-time as a **design
+intent**, not a verified property.
+
+Exception: the AES in `kernel/net/wireless/eapol.cpp` and in userland
+`bcrypt.c` is table-based on secret keys; see the
+[Roadmap](../reference/Roadmap.md) bullet "Table-based AES on secret
+keys".
+
+GHASH ([`crypto/ghash.h`](../../kernel/crypto/ghash.h)) keeps the intermediates of
+a block multiplication in the `Ghash` object, so destroying the object wipes them
+with the key state. Copies in registers, compiler spills (many under `-O0` with
+UBSan) and helper frames are not wiped. `tests/host/test_ghash_wipe.cpp` checks
+the named storage only.
+
+## Integer Sanitizer
+
+The `x86_64-debug-san` preset builds these sources with `-fsanitize=integer`, and
+CI accepts no report. A function that wraps or shifts bits out by design carries
+`DUETOS_NO_SANITIZE_WRAP` or `_UWRAP` (`util/compiler.h`). Neither mark covers
+implicit conversions: a byte counter that wraps is written with an explicit cast,
+`ctr = static_cast<u8>(ctr + 1u)`, not `++ctr`.
+
+`tests/host/test_ubsan_integer_kat.cpp` builds the same way (clang) and fails on
+any report. It runs the self-tests of `kernel/crypto`, of the KDF, hash and AEAD
+files in `kernel/security`, of `net/ec`, `net/x509_verify`, TLS 1.2 and 1.3,
+CCMP, GCMP, DRSH SPAKE2+ and the TPM disk unlock, then long messages, the
+Bluetooth P-256 code and OCSP. It does not run every self-test of the protocol
+code around these primitives (for example `net/tls_socket`, `net/wireguard`,
+`net/smb2`, `net/wireless/{eapol,fourway,wnetif}` and `security/auth`), so a
+missing mark in those shows only in the sanitizer boot. A report also needs an
+input that reaches the line. A new crypto file goes into the test's source list.
 
 ## Capability Gates
 
@@ -172,11 +219,11 @@ the cap table.
 
 ## Known Limits / GAPs
 
-- **P-521 / Ed448 not yet implemented.** RSA (PKCS#1 v1.5 + RSASSA-PSS
+- **Ed448 is not implemented.** RSA (PKCS#1 v1.5 + RSASSA-PSS
   over SHA-256/384/512), Ed25519 (`crypto/ed25519.h`, RFC 8032), X25519
-  (`crypto/x25519.h`), and NIST P-256/P-384 ECDSA (`net/ec.h`,
-  uncompressed + compressed SEC1 points) are live; P-521 and Ed448 fail
-  closed.
+  (`crypto/x25519.h`), and NIST P-256/P-384/P-521 ECDSA verify
+  (`net/ec.h`, uncompressed + compressed SEC1 points) are live; Ed448
+  fails closed.
 - **PBKDF2 is locked to 4096 iters in the WPA2 path.** That is the
   spec; if you want stronger stretch for password storage, use
   Argon2id (V2 password hash) instead.
@@ -189,7 +236,7 @@ the cap table.
   without updating its vector. There is no recovery path; fix the
   primitive or the vector. Check the failing tag against the
   Known-Answer-Tests table to find which `*SelfTest()` tripped.
-- **`Err{ErrorCode::Invalid}` from a KDF call.** A spec parameter is out
+- **A KDF call returns `false`.** A spec parameter is out
   of range (Argon2id memory/time/parallelism, HKDF output length). The
   primitives don't log — inspect the caller's parameters.
 

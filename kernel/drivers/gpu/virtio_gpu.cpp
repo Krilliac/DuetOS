@@ -35,6 +35,8 @@
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "security/fault_domain.h"
+#include "time/timekeeper.h"
 
 namespace duetos::drivers::gpu
 {
@@ -363,6 +365,7 @@ VirtioGpuLayout VirtioGpuProbe(u8 bus, u8 device, u8 function)
         KLOG_INFO_V("drivers/gpu/virtio_gpu",
                     "additional virtio-gpu function left unused; driver stays on common_cfg phys",
                     g_last.common_cfg_phys);
+        L.left_unused = true;
         return L;
     }
     if (L.common_cfg == nullptr && same_function)
@@ -694,11 +697,76 @@ void PublishControlqHealthy()
     __atomic_store_n(&g_cq_healthy, static_cast<u8>(ControlqUsable() ? 1u : 0u), __ATOMIC_RELEASE);
 }
 
+// Budget for one command. QEMU serves the control queue from a bottom half of
+// its main loop, so a busy host, a VM snapshot or a blocked display delays a
+// reply by far more than the device's own work takes. The compositor may hold
+// CompositorLock while it waits here; other users of the domain lock give up
+// after kGpuDomainWaitBudgetNs (250 ms) and queue a full redraw, so a wait up
+// to this budget costs them a frame, not correctness.
+constexpr u64 kControlqTimeoutNs = 500ull * 1000ull * 1000ull;
+// The crash screen must not sit behind a device that no longer answers.
+constexpr u64 kControlqPanicTimeoutNs = 50ull * 1000ull * 1000ull;
+// No clock selected yet (it reads 0): bound the wait by iterations.
+constexpr u64 kControlqSpinCapNoClock = 1'000'000;
+// Backstop for a clock that stops counting. 2^28 PAUSEs take several seconds
+// on any x86_64, so this never ends a wait before the time budget does.
+constexpr u64 kControlqSpinCap = 1ull << 28;
+
+// The device's used index. Acquire: the ring entry and the response bytes that it
+// announces are read after it, never before (virtio spec, "Receiving Used Buffers From
+// The Device"; the shared queue in virtio_queue.cpp reads it the same way). A volatile
+// read alone gives that order on x86 only.
+u16 UsedIdx()
+{
+    return __atomic_load_n(&g_cq.used_hdr->idx, __ATOMIC_ACQUIRE);
+}
+
+// Wait until the device publishes a used-ring entry. False past the budget.
+bool WaitControlqUsed()
+{
+    const u64 budget_ns = GpuDomainInPanic() ? kControlqPanicTimeoutNs : kControlqTimeoutNs;
+    const u64 start_ns = ::duetos::time::MonotonicNs();
+    const u64 spin_cap = (start_ns != 0) ? kControlqSpinCap : kControlqSpinCapNoClock;
+    for (u64 spins = 0; spins < spin_cap; ++spins)
+    {
+        if (UsedIdx() != g_cq.last_used_idx)
+            return true;
+        asm volatile("pause" ::: "memory");
+        // Read the clock every 64th round: an HPET-backed read is an uncached
+        // MMIO access, far slower than the reply it would delay.
+        if (start_ns != 0 && (spins & 63u) == 63u)
+        {
+            const u64 now_ns = ::duetos::time::MonotonicNs();
+            if (now_ns > start_ns && now_ns - start_ns > budget_ns)
+                break;
+        }
+    }
+    // One last look: this CPU may have been preempted past the budget while
+    // the reply arrived.
+    return UsedIdx() != g_cq.last_used_idx;
+}
+
+// Poison the queue: the device may still own descriptor 0 and both DMA
+// buffers. Only a device reset recovers it, and that is what a drivers/gpu
+// domain restart does, so ask for one here instead of leaving the screen
+// frozen until somebody types `domain restart drivers/gpu`. A faulted queue
+// takes no further command, so this runs once per fault. The mark is a single
+// atomic store (legal under CompositorLock); the heartbeat's FaultDomainTick
+// performs the restart, and parks the domain after 5 of them in 60 s. A fault
+// during such a restart marks again on purpose: a host that stays blocked for
+// longer than one restart still gets its picture back.
 void MarkControlqFaulted()
 {
     g_cq.faulted = true;
     g_cq.up = false;
     PublishControlqHealthy();
+    if (GpuDomainInPanic())
+        return;
+    const ::duetos::core::FaultDomainId id = ::duetos::core::FaultDomainFind("drivers/gpu");
+    if (id == ::duetos::core::kFaultDomainInvalid)
+        return; // first GpuInit of the boot: the domain is not registered yet
+    KLOG_WARN("drivers/gpu/virtio_gpu", "controlq faulted; drivers/gpu restart requested");
+    ::duetos::core::FaultDomainMarkRestart(id);
 }
 
 } // namespace
@@ -863,7 +931,7 @@ void ResetLastDisplay()
 
 // Generic command submission over controlq. Builds a two-descriptor
 // chain (device-read of req, device-write of resp), kicks the
-// device, polls the used ring with a bounded spin, returns true on
+// device, polls the used ring within a time budget, returns true on
 // a timely completion. `resp_bytes_out` (optional) captures the
 // used-ring len field so callers can verify a variable-length
 // response shape.
@@ -926,22 +994,17 @@ bool SubmitControlq(u32 req_len, u32 resp_len, u32* resp_bytes_out)
     }
 #endif
 
-    u64 spins = 0;
-    while (g_cq.used_hdr->idx == g_cq.last_used_idx)
+    if (!WaitControlqUsed())
     {
-        asm volatile("pause" ::: "memory");
-        if (++spins > 1'000'000)
-        {
-            arch::SerialWrite("[virtio-gpu] submit: timeout waiting for used ring\n");
-            // The device may still own descriptor 0 and either DMA
-            // buffer. Poison the queue rather than overwriting those
-            // buffers on a later call; the caller stays on CPU paint.
-            MarkControlqFaulted();
-            return false;
-        }
+        arch::SerialWrite("[virtio-gpu] submit: timeout waiting for used ring\n");
+        // The device may still own descriptor 0 and either DMA
+        // buffer. Poison the queue rather than overwriting those
+        // buffers on a later call; the caller stays on CPU paint.
+        MarkControlqFaulted();
+        return false;
     }
     const u16 expected_used_idx = static_cast<u16>(g_cq.last_used_idx + 1);
-    if (g_cq.used_hdr->idx != expected_used_idx)
+    if (UsedIdx() != expected_used_idx)
     {
         arch::SerialWrite("[virtio-gpu] submit: used-ring index jumped; controlq faulted\n");
         MarkControlqFaulted();
@@ -1054,9 +1117,12 @@ const VirtioDisplayInfo& VirtioGpuGetDisplayInfo()
             g_last_display.active_scanouts++;
     }
 
-    arch::SerialWrite("[virtio-gpu] GET_DISPLAY_INFO: active_scanouts=");
-    arch::SerialWriteHex(g_last_display.active_scanouts);
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[virtio-gpu] GET_DISPLAY_INFO: active_scanouts=");
+        arch::SerialWriteHex(g_last_display.active_scanouts);
+        arch::SerialWrite("\n");
+    }
     for (u32 i = 0; i < kVirtioGpuMaxScanouts; ++i)
     {
         if (g_last_display.enabled[i] == 0)
@@ -2561,8 +2627,8 @@ u32 VirtioGpuNumScanouts()
 
 bool VirtioGpuConsumeDisplayEvent()
 {
-    // One attempt, no wait: this runs every ui-ticker slice, and a busy
-    // domain (restart, modeset) just means "look again next slice".
+    // One attempt, no wait: this runs in the ui-ticker's 1 Hz pass, and a
+    // busy domain (restart, modeset) just means "look again next second".
     GpuDomainScope domain(0);
     if (!domain.Held() || !g_cq.up || g_last.device_cfg == nullptr ||
         g_device_cfg_length < kDevCfgEventsClear + sizeof(u32))

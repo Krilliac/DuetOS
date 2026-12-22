@@ -22,11 +22,8 @@
  */
 
 #include "mm/kstack.h"
+#include "mm/stack_guard.h"
 #include "util/types.h"
-
-#if defined(_MSC_VER) && !defined(__clang__)
-#include <intrin.h>
-#endif
 
 namespace duetos::web
 {
@@ -44,38 +41,12 @@ inline constexpr u64 kWebStackGuardMargin = 8u * 1024u;
 // or selector chain reaches it, shallow enough to bound a hostile one.
 inline constexpr u32 kWebMaxWalkDepth = 512;
 
-// Return an approximation of the current native stack-frame address.
-// Uses __builtin_frame_address(0) under Clang/GCC (preserving the freestanding
-// kernel build verbatim), _AddressOfReturnAddress() under MSVC, and a volatile
-// stack anchor as a portable fallback.
-inline u64 CurrentStackFrameAddr()
-{
-#if defined(__clang__) || defined(__GNUC__)
-    return static_cast<u64>(reinterpret_cast<uptr>(__builtin_frame_address(0)));
-#elif defined(_MSC_VER)
-    return static_cast<u64>(reinterpret_cast<uptr>(_AddressOfReturnAddress()));
-#else
-    volatile u8 anchor = 0;
-    return static_cast<u64>(reinterpret_cast<uptr>(const_cast<const u8*>(&anchor)));
-#endif
-}
+// The measurement itself is shared with other recursive kernel code.
+using mm::CurrentStackFrameAddr;
 
-// Pure boundary predicate: true iff `frameAddr` lies inside the kernel-stack
-// arena and within `margin` bytes of its slot's guard page. Exposed so host
-// tests can verify exact guard-page arithmetic independently of the host stack.
 inline bool IsStackFrameNearKernelGuard(u64 frameAddr, u64 margin = kWebStackGuardMargin)
 {
-    if (frameAddr >= mm::kKernelStackArenaBase && frameAddr < mm::kKernelStackArenaBase + mm::kKernelStackArenaBytes)
-    {
-        const u64 offInSlot = (frameAddr - mm::kKernelStackArenaBase) % mm::kKernelStackSlotBytes;
-        const u64 guardBytes = mm::kKernelStackGuardPages * mm::kPageSize;
-        if (margin >= mm::kKernelStackSlotBytes - guardBytes)
-        {
-            return true;
-        }
-        return offInSlot <= guardBytes + margin;
-    }
-    return false;
+    return mm::IsStackFrameNearKernelGuard(frameAddr, margin);
 }
 
 // True when the current frame is within `margin` bytes of this thread's
@@ -84,7 +55,7 @@ inline bool IsStackFrameNearKernelGuard(u64 frameAddr, u64 margin = kWebStackGua
 // partial result); there is no way to recover from the guard-page #PF.
 inline bool WebStackExhausted(u64 margin = kWebStackGuardMargin)
 {
-    return IsStackFrameNearKernelGuard(CurrentStackFrameAddr(), margin);
+    return mm::KernelStackNearGuard(margin);
 }
 
 } // namespace duetos::web

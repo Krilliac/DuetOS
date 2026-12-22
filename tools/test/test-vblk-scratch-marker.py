@@ -20,13 +20,13 @@ from pathlib import Path
 from qemu_run_harness import ROOT, launch
 
 SCRIPT = ROOT / "tools/qemu/make-scratch-disk.sh"
-KERNEL = (ROOT / "kernel/drivers/virtio/virtio_blk.cpp").read_text(encoding="utf-8")
+KERNEL = (ROOT / "kernel/drivers/storage/scratch_disk.h").read_text(encoding="utf-8")
 
 
 def kernel_marker() -> bytes:
-    match = re.search(r'constexpr char kStScratchMarker\[\]\s*=\s*"([^"\\]+)";', KERNEL)
+    match = re.search(r'constexpr char kScratchDiskMarker\[\]\s*=\s*"([^"\\]+)";', KERNEL)
     if match is None:
-        raise AssertionError("virtio_blk.cpp has no kStScratchMarker")
+        raise AssertionError("scratch_disk.h has no kScratchDiskMarker")
     return match.group(1).encode("ascii") + b"\0"
 
 

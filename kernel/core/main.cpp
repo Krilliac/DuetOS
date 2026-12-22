@@ -72,11 +72,13 @@
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/lbr.h"
 #include "arch/x86_64/nmi_watchdog.h"
+#include "arch/x86_64/pat.h"
 #include "arch/x86_64/pic.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/timer.h"
+#include "arch/x86_64/kernel_simd_probe.h"
 #include "arch/x86_64/va_ceiling_probe.h"
 #include "cpu/ipi_call.h"
 #include "cpu/percpu.h"
@@ -230,6 +232,7 @@
 #include "mm/zone.h"
 #include "ipc/handle_table.h"
 #include "ipc/iocp.h"
+#include "diag/boot_observe.h"
 #include "diag/event_trace.h"
 #include "diag/fault_inject.h"
 #include "diag/fault_react.h"
@@ -326,6 +329,7 @@
 #include "mm/kstack.h"
 #include "mm/multiboot2.h"
 #include "mm/paging.h"
+#include "sched/idle.h"
 #include "sched/sched.h"
 #include "sched/workpool.h"
 #include "security/attack_sim.h"
@@ -643,6 +647,9 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
         // prints `[full] <nr>=<rc>`. Coverage matrix for the
         // entire Linux ABI surface.
         duetos::subsystems::linux::SpawnSynfullElf();
+        // synproc checks behaviour instead of return codes: shared
+        // memory, brk, signal handlers, SIGCHLD and thread end.
+        duetos::subsystems::linux::SpawnSynprocElf();
 
         if (duetos::test::SmokeProfileGet() == duetos::test::SmokeProfile::None)
         {
@@ -759,6 +766,7 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     // the per-CPU topology table is complete. Pick a cluster-id
     // rule (NUMA-node, package, or single) and propagate to PerCpu.
     duetos::cpu::TopologyAssignClusters();
+    duetos::sched::SchedPlacementInit();
     duetos::cpu::TopologyDump();
 
     // Post-SMP live S3 suspend/resume self-test (`s3test=smp`): proves APs
@@ -767,6 +775,10 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     {
         DUETOS_BOOT_SELFTEST(duetos::power::PowerSuspendSelfTest(true));
     }
+
+    // Every CPU must read the shared page tables with the same memory types.
+    // After the s3test=smp block, so that boot also covers the resume path.
+    DUETOS_BOOT_SELFTEST(duetos::arch::PatSelfTest());
 
     // Controllers whose driver has no S3 restore path (xHCI, HDA, display,
     // virtio-blk, IOMMU) veto S3 from here on, so UI Sleep refuses and names
@@ -783,7 +795,7 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
         duetos::power::PowerSuspendVetoSelfTest();
     }
 
-    // `stress=cpu|mem|mix|spin` arms the stress driver in
+    // `stress=cpu|mem|mix|spin|sched` arms the stress driver in
     // kernel/diag/stress_driver.cpp. No-op when the token is absent, so a
     // normal boot pays nothing. Tunables come from the same cmdline:
     // stress-secs=N, stress-workers=N, stress-mib=N.
@@ -968,12 +980,47 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
                                                   duetos::sched::SchedApTickSelfTest();
                                                   return duetos::core::Result<void>{};
                                               });
+        // Active balancing on the APs, with real tasks on real CPUs.
+        duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "sched-apbalance-selftest",
+                                              []()
+                                              {
+                                                  duetos::sched::SchedApBalanceSelfTest();
+                                                  return duetos::core::Result<void>{};
+                                              });
+        // Wake placement prefers an idle CPU over the busy waker's own.
+        duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "sched-wakeidle-selftest",
+                                              []()
+                                              {
+                                                  duetos::sched::SchedWakeIdleSelfTest();
+                                                  return duetos::core::Result<void>{};
+                                              });
+        // The tick enters the scheduler only when it could change something.
+        duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "sched-tickpass-selftest",
+                                              []()
+                                              {
+                                                  duetos::sched::SchedTickPassSelfTest();
+                                                  return duetos::core::Result<void>{};
+                                              });
+        // A yielding task rests on its CPU instead of hopping between idle ones.
+        duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "sched-yieldrest-selftest",
+                                              []()
+                                              {
+                                                  duetos::sched::SchedYieldRestSelfTest();
+                                                  return duetos::core::Result<void>{};
+                                              });
         // MWAIT-idle feature-gate test. PASSes on every guest
         // (reports mwait vs hlt-fallback) — a real green signal.
         duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "idle-power-selftest",
                                               []()
                                               {
                                                   duetos::sched::IdlePowerSelfTest();
+                                                  return duetos::core::Result<void>{};
+                                              });
+        // Write-to-wake line, 10,000 wakes between two CPUs.
+        duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "idle-wake-selftest",
+                                              []()
+                                              {
+                                                  duetos::sched::IdleWakeSelfTest();
                                                   return duetos::core::Result<void>{};
                                               });
         // APIC-mode consistency test (x2APIC vs xAPIC). PASSes on
@@ -1038,10 +1085,19 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     // before a smoke profile may print its completion sentinel. No-op by
     // default; graded by tools/test/top-page-syscall-smoke.sh.
     duetos::arch::VaCeilingProbeRunIfRequested();
+    // Opt-in (`simd_probe=1`) stress run of the kernel vector sections.
+    duetos::arch::KernelSimdProbeRunIfRequested();
 
     SerialWrite("[boot] >>> SmokeProfileSleepAndExit\n");
     duetos::test::SmokeProfileSleepAndExit();
     SerialWrite("[boot] <<< SmokeProfileSleepAndExit (returned, profile=None path)\n");
+
+    // A smoke profile emits the report before its completion sentinel; a
+    // plain boot has no sentinel, so emit it here.
+    if (duetos::test::SmokeProfileGet() == duetos::test::SmokeProfile::None)
+    {
+        duetos::diag::BootReportEmit();
+    }
 
 #ifdef DUETOS_CRTRACE_SURVEY
     // Survey-mode dump. The shell-side `crtrace show` command also

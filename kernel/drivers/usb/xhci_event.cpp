@@ -3,17 +3,17 @@
  *
  * Sibling TU. Houses the one event-ring pop primitive every consumer
  * goes through (EventRingPopRouted), the synchronous waiters built on
- * it (WaitEvent, WaitCmdCompletion, XhciDisableSlot), and the
+ * it (WaitEvent, WaitControlTd, WaitCmdCompletion, XhciDisableSlot), and the
  * TU-private side cache that hands an event popped by one consumer
  * to the waiter that owns it.
  *
  * Two kinds of thread drain interrupter 0's ring concurrently: the
  * per-controller poll task (HidPollEntry) and any thread spinning in
- * WaitEvent for a control / command completion. Whoever pops an event
+ * WaitControlTd / WaitEvent for a control / command completion. Whoever pops an event
  * it does not own stashes it here — Transfer Events AND Command
  * Completion Events — while still holding evt_lock, so a waiter that
  * sees a later event in ring order always finds every earlier one
- * already in the cache (DoControlInActual relies on that to read the
+ * already in the cache (WaitControlTd relies on that to read the
  * Data Stage's short-packet residual after the Status Stage).
  *
  * Lock order: Runtime::evt_lock, then g_trb_event_cache_lock; and
@@ -321,6 +321,39 @@ bool ClaimExpectedEvent(const Trb& e, void* raw)
     return type == want->type && ptr == want->phys;
 }
 
+bool IsControlTdTrb(const ControlTd& td, u64 ptr)
+{
+    return ptr != 0u && (ptr == td.setup || ptr == td.data || ptr == td.status);
+}
+
+bool ClaimControlTdEvent(const Trb& e, void* raw)
+{
+    const u64 ptr = (u64(e.param_hi) << 32) | u64(e.param_lo);
+    return ((e.control >> 10) & 0x3F) == kTrbTypeTransferEvent &&
+           IsControlTdTrb(*static_cast<const ControlTd*>(raw), ptr);
+}
+
+// The oldest parked event of the transfer: its events must be seen in ring
+// order, or a short data stage would be missed.
+bool TakeCachedControlEvent(const ControlTd& td, u64* out_ptr, u32* out_status)
+{
+    XhciSpinLockGuard guard(g_trb_event_cache_lock);
+    TrbEventCacheEntry* oldest = nullptr;
+    for (auto& e : g_trb_event_cache)
+    {
+        if (e.valid && e.type == kTrbTypeTransferEvent && IsControlTdTrb(td, e.trb_phys) &&
+            (oldest == nullptr || e.seq < oldest->seq))
+            oldest = &e;
+    }
+    if (oldest == nullptr)
+        return false;
+    *out_ptr = oldest->trb_phys;
+    *out_status = oldest->status;
+    oldest->valid = false;
+    oldest->trb_phys = 0;
+    return true;
+}
+
 void CpuRelax()
 {
 #if defined(_MSC_VER)
@@ -399,9 +432,15 @@ EventRouteResult EventRingPopRouted(Runtime& rt, EventClaimFn claim, void* ctx, 
     XhciSpinLockGuard evt_guard(rt.evt_lock);
     if (rt.evt_ring == nullptr || rt.evt_slots == 0 || rt.evt_idx >= rt.evt_slots)
         return EventRouteResult::Empty;
-    const Trb e = rt.evt_ring[rt.evt_idx];
-    if ((e.control & 1u) != (rt.evt_cycle & 1u))
+    // The controller writes the cycle bit last, so it must be read first. A
+    // plain struct copy loads the pointer before it: caught mid-write, that
+    // pairs last lap's pointer with a fresh cycle bit, the completion goes to
+    // the wrong transfer and its waiter runs into the timeout.
+    const Trb& slot = rt.evt_ring[rt.evt_idx];
+    const u32 control = AtomicLoadU32Acquire(&slot.control);
+    if ((control & 1u) != (rt.evt_cycle & 1u))
         return EventRouteResult::Empty;
+    const Trb e = slot;
     AdvanceEventRing(rt);
     if (claim != nullptr && claim(e, ctx))
     {
@@ -435,6 +474,17 @@ EventRouteResult EventRingPopRouted(Runtime& rt, EventClaimFn claim, void* ctx, 
     return EventRouteResult::Dropped;
 }
 
+bool XhciRearmEventInterrupt(Runtime& rt)
+{
+    XhciSpinLockGuard evt_guard(rt.evt_lock);
+    if (XhciIsControllerGone(rt) || rt.intr0 == nullptr || rt.evt_ring == nullptr || rt.evt_idx >= rt.evt_slots)
+        return false;
+    // Same dequeue pointer, EHB (bit 3) written as 1 to clear it.
+    WriteMmio64(rt.intr0, /*kIntrErdpLo=*/0x18, (rt.evt_phys + u64(rt.evt_idx) * sizeof(Trb)) | (1ull << 3));
+    const volatile u32* const control = &rt.evt_ring[rt.evt_idx].control;
+    return (*control & 1u) == (rt.evt_cycle & 1u);
+}
+
 bool WaitEvent(Runtime& rt, u64 expect_phys, u32 expect_type, Trb* out, u64 iters)
 {
     if (XhciIsControllerGone(rt) || rt.evt_ring == nullptr || rt.evt_slots == 0)
@@ -462,6 +512,66 @@ bool WaitEvent(Runtime& rt, u64 expect_phys, u32 expect_type, Trb* out, u64 iter
         }
     }
     return false;
+}
+
+ControlWait WaitControlTd(Runtime& rt, const DeviceState& dev, const ControlTd& td, u64 iters, ControlTdResult* out)
+{
+    *out = ControlTdResult{};
+    if (XhciIsControllerGone(rt) || rt.evt_ring == nullptr || rt.evt_slots == 0)
+        return ControlWait::Aborted;
+    ControlTd want = td;
+    for (u64 i = 0; i < iters; ++i)
+    {
+        if (XhciIsDeviceGone(dev))
+            return ControlWait::Aborted;
+        u64 ptr = 0;
+        u32 status = 0;
+        if (!TakeCachedControlEvent(td, &ptr, &status))
+        {
+            Trb e{};
+            const EventRouteResult r = EventRingPopRouted(rt, ClaimControlTdEvent, &want, &e);
+            if (r == EventRouteResult::Empty)
+            {
+                if (XhciCheckControllerGone(rt, "wait-control"))
+                    return ControlWait::Aborted;
+                CpuRelax();
+            }
+            if (r != EventRouteResult::Claimed)
+                continue;
+            ptr = (u64(e.param_hi) << 32) | u64(e.param_lo);
+            status = e.status;
+        }
+        const u32 code = (status >> 24) & 0xFFu;
+        if (ptr != td.status)
+        {
+            // Success / Short Packet: the transfer goes on to its Status Stage.
+            if (code == kCompletionCodeSuccess || code == kCompletionCodeShortPacket)
+            {
+                if (ptr == td.data)
+                {
+                    out->data_event = true;
+                    out->data_residual = status & 0x00FFFFFFu;
+                }
+                continue;
+            }
+            out->code = code;
+            return ControlWait::Completed;
+        }
+        out->code = code;
+        // Another consumer may have parked the data-stage event between our
+        // look at the cache and our pop of the status event.
+        u32 data_code = 0;
+        u32 residual = 0;
+        if (!out->data_event && td.data != 0u && TrbEventCacheTake(td.data, &data_code, &residual, nullptr))
+        {
+            out->data_event = true;
+            out->data_residual = residual;
+            if (data_code != kCompletionCodeSuccess && data_code != kCompletionCodeShortPacket)
+                out->code = data_code;
+        }
+        return ControlWait::Completed;
+    }
+    return ControlWait::TimedOut;
 }
 
 bool WaitCmdCompletion(Runtime& rt, u64 expect_phys, u32* out_status, u8* out_slot_id)

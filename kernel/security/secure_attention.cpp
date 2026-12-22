@@ -20,6 +20,7 @@
 #include "security/auth.h"
 #include "security/broker.h"
 #include "security/guard.h"
+#include "security/guard_prompt_screen.h"
 #include "security/login.h"
 #include "security/secure_attention_policy.h"
 
@@ -176,6 +177,12 @@ bool SecureAttentionScreenActive()
 void SecureScreenPaintComposed(void (*paint)(void* ctx), void* ctx)
 {
     using namespace duetos::drivers::video;
+    // An image guard prompt that ended while another task had the compositor
+    // may still hold the screen, and every write below would be dropped while
+    // the caller reads keys. The gate takes the hold off, and the whole frame
+    // is then new.
+    if (GuardPromptComposeGate())
+        return; // one is open: it is on the screen instead
     // Into the shadow surface, not the live framebuffer: EndCompose then
     // blits what changed and keeps the presented snapshot equal to the
     // screen, which is what lets the next DesktopCompose take these pixels
@@ -194,6 +201,15 @@ void SecureScreenPaintComposed(void (*paint)(void* ctx), void* ctx)
 void SecureScreenForceFullRepaint()
 {
     duetos::drivers::video::FramebufferDropSnapshot();
+}
+
+void TextConsolePaint()
+{
+    using namespace duetos::drivers::video;
+    CompositorLock();
+    ConsoleSelectShell();
+    DesktopCompose(0x00000000, nullptr);
+    CompositorUnlock();
 }
 
 void SecureAttentionRepaint()
@@ -220,12 +236,17 @@ SakResult SecureAttentionRun()
     using namespace duetos::drivers::video;
 
     // The security-guard modal busy-waits on its own thread and owns the
-    // framebuffer; it is kernel-drawn already.
-    if (GuardPromptActive())
+    // framebuffer; it is kernel-drawn already. While this screen reads the
+    // keyboard the guard in turn opens no prompt over it.
+    if (!GuardPromptHoldOffBegin())
     {
         arch::SerialWrite("[sak] ignored: security guard prompt owns the screen\n");
         return SakResult::Ignored;
     }
+    struct HoldOffGuard
+    {
+        ~HoldOffGuard() { GuardPromptHoldOffEnd(); }
+    } hold_off_guard;
 
     // Login gate up: it is the kernel's own screen. Draw it again from kernel
     // state, over anything that got painted on top of it.
@@ -249,20 +270,20 @@ SakResult SecureAttentionRun()
     // take over. Say so, and run a waiting request's prompt right here.
     if (GetDisplayMode() == DisplayMode::Tty)
     {
-        ConsoleWriteln("");
-        ConsoleWriteln("[sak] secure attention: this console is drawn by the kernel.");
+        ConsoleWriteScreen("\n[sak] secure attention: this console is drawn by the kernel.\n");
         if (view.pending)
         {
-            ConsoleWriteln("[sak] an elevation request is waiting; its prompt follows.");
+            ConsoleWriteScreen("[sak] an elevation request is waiting; its prompt follows.\n");
             arch::SerialWrite("[sak] tty notice pending=1\n");
             (void)BrokerKbdReaderPumpDeferred();
         }
         else
         {
-            ConsoleWriteln("[sak] no elevation request is waiting. A password prompt that was on");
-            ConsoleWriteln("[sak] screen before this line was not DuetOS asking.");
+            ConsoleWriteScreen("[sak] no elevation request is waiting. A password prompt that was on\n");
+            ConsoleWriteScreen("[sak] screen before this line was not DuetOS asking.\n");
             arch::SerialWrite("[sak] tty notice pending=0\n");
         }
+        TextConsolePaint();
         return SakResult::Returned;
     }
 
@@ -300,11 +321,11 @@ SakResult SecureAttentionRun()
         if (act == SakMenuAction::YieldToGate)
         {
             // Another task raised the login gate while the menu was up; the
-            // gate is what the user sees. Hand this event back to the queue
-            // so the gate gets it (a SAK press is dropped: the filter would
-            // neutralise it anyway, and the compose below repaints the gate).
+            // gate is what the user sees. Hand this event back so the gate
+            // gets it, ahead of the keys behind it (a SAK press is dropped:
+            // the compose below repaints the gate).
             if (ev.code != duetos::drivers::input::kKeySecureAttention)
-                duetos::drivers::input::KeyboardInjectEvent(ev);
+                duetos::drivers::input::KeyboardUnreadEvent(ev);
             result = SakResult::GateRepainted;
             break;
         }

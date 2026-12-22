@@ -24,11 +24,10 @@ DuetOS loads four distinct kinds of binary out of the same
    (iwlwifi ucode, Intel GSC, AMDGPU firmware, etc.). Loaded through
    a separate path so file-layout assumptions can't bleed.
 
-Each loader has the same shape: a `Validate()` pass over the header, a
-`Load()` pass that issues `mm::*` calls to map the image, and a
-`Entry()` query that returns the entry point for the spawn path to jump
-to. None of them executes code on its own — they construct an
-`AddressSpace`, populate it, and return.
+The loaders do not share one interface; each header declares its own.
+None of them executes code on its own. The PE, ELF and DLL loaders parse
+the image and map it into an `AddressSpace` the caller passes in; the
+firmware loader returns a blob.
 
 ## File Layout
 
@@ -38,12 +37,14 @@ to. None of them executes code on its own — they construct an
 | [`pe_exports.h`](../../kernel/loader/pe_exports.h) | PE export table walker (used by both DLL resolution and runtime `GetProcAddress` thunks) |
 | [`elf_loader.h`](../../kernel/loader/elf_loader.h) / `.cpp` | ELF64 validate + PT_LOAD segment load into an `AddressSpace` (`ElfLoad`) |
 | [`dll_loader.h`](../../kernel/loader/dll_loader.h) / `.cpp` | DLL loader + export resolver |
+| [`dll_base_picker.h`](../../kernel/loader/dll_base_picker.h) | Pure choice of a DLL load base (host-tested) |
+| `dll_place.cpp` | `DllLoadAtFreeBase` -- picker + address-space query + `DllLoad` |
 | `dll_loader_selftest.cpp` | KAT-style boot test of name + ordinal resolution |
 | [`firmware_loader.h`](../../kernel/loader/firmware_loader.h) / `.cpp` | Firmware blob loader + trace ring |
 | [`firmware_package.h`](../../kernel/loader/firmware_package.h) / `.cpp` | Firmware package format parser |
-| [`compat_shim.h`](../../kernel/loader/compat_shim.h) / `.cpp` | Per-image compat policies (e.g. "this PE expects a 1 MiB stack guarantee", "ignore debugger checks") |
+| [`compat_shim.h`](../../kernel/loader/compat_shim.h) / `.cpp` | Per-image compat policy flags read from a `.duetcompat` sidecar (e.g. "ignore debugger checks") |
 | [`apiset_static.h`](../../kernel/loader/apiset_static.h) / `.cpp` | Static API-set schema (`api-ms-win-*` virtual DLL → host DLL redirection) for PE import resolution |
-| [`image_patch.h`](../../kernel/loader/image_patch.h) | Per-image byte-patch table applied to known-bad header/code bytes before spawn |
+| [`image_patch.h`](../../kernel/loader/image_patch.h) | Bounds-checked helpers the loaders use to write relocations and thunks into mapped image pages |
 | [`exec_meta_rust/`](../../kernel/loader/exec_meta_rust/) | Rust crate — common image header decoders (see [Rust Subsystems](../tooling/Rust-Subsystems.md)) |
 
 ## ELF64 Loader
@@ -51,23 +52,26 @@ to. None of them executes code on its own — they construct an
 `elf_loader.h` answers structural questions about an ELF64 image:
 
 ```cpp
-loader::Result<void> ElfValidate(span<const u8> file);
-loader::Result<u64>  ElfEntry(span<const u8> file);
-loader::Result<loader::ElfProgramHeaderInfo> ElfProgramHeaderInfo(span<const u8> file);
+ElfStatus ElfValidate(const u8* file, u64 file_len);
+u64       ElfEntry(const u8* file);
+void      ElfProgramHeaderInfo(const u8* file, u64* phoff_out, u16* phnum_out, u16* phentsize_out);
 ```
 
 Beyond the structural queries above, the loader **loads**:
 
 ```cpp
-core::ElfLoadResult ElfLoad(const u8* file, u64 file_len, mm::AddressSpace* as);
+ElfLoadResult ElfLoad(const u8* file, u64 file_len, mm::AddressSpace* as);
+ElfLoadResult ElfLoadEx(const u8* file, u64 file_len, mm::AddressSpace* as, const ElfLoadOptions& opts);
 ```
 
-`ElfLoad` ([`elf_loader.cpp:314`](../../kernel/loader/elf_loader.cpp))
+`ElfLoad` ([`elf_loader.cpp`](../../kernel/loader/elf_loader.cpp))
 walks each PT_LOAD segment, allocates one frame per 4 KiB page, copies
 the file slice in (zero-padding the `memsz - filesz` tail), and installs
 the mapping into `as` with R/W/X flags derived from `p_flags`. It also
-maps a fixed v0 stack page and returns the entry RIP, stack VA, and
-stack top in `ElfLoadResult`.
+maps the requested number of stack pages below `0x7FFFF000` (API default
+1; the spawn paths pick the count from the frame budget, up to 128 for
+Linux images) and returns the entry RIP, stack VA, and stack top in
+`ElfLoadResult`. The stack does not grow.
 
 Allocation is fully unwound on failure: an internal
 `LoaderUnwindGuard` ([`elf_loader.cpp`](../../kernel/loader/elf_loader.cpp))
@@ -166,10 +170,12 @@ in topological order, polling for dependency readiness between tiers.
 explicit `LoadLibrary` calls:
 
 ```cpp
-struct DllImage { /* base, exports table cache, ref count */ };
+struct DllImage { /* file, base_va, exports, ref_count, ... */ };
 
-loader::Result<void*> DllResolveExport(const DllImage& img, const char* name);
-loader::Result<void*> DllResolveOrdinal(const DllImage& img, u16 ordinal);
+DllLoadResult DllLoad(const u8* file, u64 file_len, mm::AddressSpace* as, u64 aslr_delta);
+bool DllUnload(mm::AddressSpace* as, const DllImage& img);
+u64  DllResolveExport(const DllImage& dll, const char* name);   // 0 = not found
+u64  DllResolveOrdinal(const DllImage& dll, u32 ordinal);
 ```
 
 Resolution paths:
@@ -178,14 +184,14 @@ Resolution paths:
    on load, asks the DLL loader to resolve each name against the named
    DLL's export table. Misses fire `kWin32StubMiss` and route through
    the [thunk table](../subsystems/Win32-DLLs.md) for known stubs.
-2. **Explicit imports** — `GetProcAddress` thunks call back into
-   `DllResolveExport` at runtime. The cache lives on each `DllImage`
-   so repeated calls are O(1) after the first miss.
+2. **Explicit imports** — `GetProcAddress` thunks call back into the
+   kernel at runtime. Export lookup is uncached. Forwarder chains are
+   followed up to 4 hops (`kMaxForwarderDepth`); deeper chains fail.
 
 The DLL loader does **not** synthesise a fake DLL for missing names —
 that's the job of the Win32 thunk table. The loader either resolves to
-a real export in a real DLL, or returns `Err{ErrorCode::NotFound}` and
-lets the PE loader decide how loud to be.
+a real export in a real DLL, or returns 0 and lets the PE loader decide
+how loud to be.
 
 `dll_loader_selftest.cpp` runs at boot: load a known DLL, resolve a
 known export by name and by ordinal, assert the addresses match. A
@@ -226,45 +232,40 @@ hand the device. The loader exists to enforce three things:
   Every refused package logs a `[W] core/fw-loader ... REFUSED` line with
   the reason (no trusted root / unsigned / bad signature / lab opt-in).
 - **Trace ring** — every firmware load (request, hit, miss) leaves a
-  one-liner in the firmware trace ring, readable with the shell `fw`
-  command. The cleanroom-trace exercise in
+  one-liner in the firmware trace ring, readable with the shell
+  `fwtrace` command. The cleanroom-trace exercise in
   [`kernel/diag/crprobe.cpp`](../../kernel/diag/crprobe.cpp) deliberately
   asks for a missing blob to keep the miss path warm.
-- **Package format** — `firmware_package.h` parses the
-  multi-blob package format that bundles per-device firmware variants
-  with a manifest. `FwPackageHasFlag` / `FwPackageLooksLike` answer
-  the driver's "does this package contain the variant my device wants?"
-  questions before mapping the bytes.
+- **Package format** — `firmware_package.h` parses one header envelope
+  around a single firmware payload. `FwPackageLooksLike` detects the
+  envelope and `FwPackageHasFlag` reads its flags.
 
 ```cpp
-loader::Result<span<const u8>> FwLoad(const char* name);
-void FwSetSourcePolicy(FwSourcePolicy);
-void FwTraceRead(span<FwTraceEntry> out);
+core::Result<FwBlob> FwLoad(const FwLoadRequest& req);  // vendor, basename, size bounds
+void FwRelease(const FwBlob& blob);
+void FwSetSourcePolicy(FwSourcePolicy policy);
+u32  FwTraceCount();
+bool FwTraceRead(u32 index, FwTraceEntry* out);          // 0 = oldest
 ```
 
 ## Compat Shims
 
-`compat_shim.h` keeps the small list of per-image compat tweaks the
-loader honours. v0 entries:
+`compat_shim.h` holds the per-process compat policy the loader reads from
+a sidecar file next to the image. It accepts three keys; no key changes
+the stack or heap size.
 
-- **Stack-size sidecar** — some PEs expect a 1 MiB stack even though
-  the header says 64 KiB. The sidecar lists which image basenames get
-  the bump.
-- **Debugger-bypass** — PEs that probe `IsDebuggerPresent` and refuse
-  to run get a sidecar-controlled "always return FALSE" promise.
-- **ETW bypass** — same shape, for Event Tracing for Windows hooks
-  that the v0 thunk table doesn't service.
+- `ignore_debugger_present` — `IsDebuggerPresent` returns 0.
+- `ignore_etw` — `EventWrite*` / `EventRegister*` become no-ops that
+  return `ERROR_SUCCESS`.
+- `fake_ok_stack_guarantee` — `SetThreadStackGuarantee` returns TRUE.
 
 ```cpp
-void ApplySidecar(loader::LoadedImage&);   // adjust stack / heap before spawn
-void ApplyBuffer(span<const u8>&);         // patch known-bad header bytes
-bool ShouldIgnoreDebugger(const LoadedImage&);
+bool ApplySidecar(Process* proc, const fs::RamfsNode* root, const char* program_name);
+bool ApplyBuffer(Process* proc, const u8* buf, u64 buf_len); // same parser, from memory
+bool ShouldIgnoreDebugger(const Process* proc);
+bool ShouldIgnoreEtw(const Process* proc);
+bool ShouldFakeOkStackGuarantee(const Process* proc);
 ```
-
-The sidecar table is human-maintained, small, and reviewed alongside
-every new PE that needs an entry. Anything that grows to >32 rows is a
-sign the underlying ABI surface needs a real fix rather than another
-sidecar.
 
 The sidecar (`<program>.duetcompat` next to the PE) is one `key=value`
 per line. Keys and boolean values (`1`/`true`/`yes`/`on`,
@@ -282,8 +283,9 @@ counting, `JoinSuffix`, `PackBits`, under ASan). Boot: `compat::SelfTest`.
 `pe_exports.h` is the shared walker over a PE's `IMAGE_DIRECTORY_ENTRY_EXPORT`:
 
 ```cpp
-loader::Result<void*> PeExportFind(const PeImage& img, const char* name);
-loader::Result<void*> PeExportFindByOrdinal(const PeImage& img, u16 ordinal);
+PeExportStatus PeParseExports(const u8* file, u64 file_len, PeExports& out);
+bool PeExportLookupName(const PeExports& exp, const char* name, PeExport& out);
+bool PeExportLookupOrdinal(const PeExports& exp, u32 ordinal, PeExport& out);
 ```
 
 Both `DllResolveExport` and the runtime `GetProcAddress` thunk are thin
@@ -294,33 +296,77 @@ in exactly one TU.
 ## Capability Gates
 
 Image loading itself is not user-facing — the spawn path is. The
-loader assumes the caller has already passed `kCapSpawnExec` (for the
-syscalls that spawn a process) and concerns itself only with the bytes.
+loader assumes the caller has already passed the syscall gate
+(`kCapFsRead` and `kCapSpawnThread` to spawn a process; `kCapFsRead`
+alone for `SYS_DLL_LOAD_FROM_PATH`) and concerns itself only with the
+bytes.
 
 Two loader-facing syscalls reach this surface from user mode:
 `SYS_DLL_LOAD_FROM_PATH` (205) loads a DLL by path through the DLL
 loader, and `SYS_COMPAT_QUERY` (206) exposes the per-image compat /
 API-set policy state to a caller. See [Syscalls](Syscalls.md).
 
+## How a DLL gets its address
+
+Every loader that maps a DLL into a process (the curated preload and the
+`/lib` auto-preload in `proc/spawn.cpp`, the side-by-side loader, and the
+runtime `LoadLibrary` syscall) goes through `core::DllLoadAtFreeBase`. It
+asks `loader::PickDllBase` for a base and then calls `DllLoad` there.
+
+| Image | Where it goes |
+|-------|---------------|
+| `DYNAMICBASE` | 32 random rolls above the origin: 4 KiB steps within 1 MiB for curated and `/lib` DLLs, 64 KiB steps within 64 MiB for side-by-side DLLs |
+| `DYNAMICBASE`, all rolls collide | 64 KiB steps from a random slot between the origin and `0x20000000` (or origin + 256 MiB for an origin higher up), wrapping; then on upwards through user space |
+| no `DYNAMICBASE` | the preferred base, or nothing |
+
+The origin is the preferred base. If the image does not fit between it and the
+next keep-out range (below), the origin is the end of that range instead, so a
+DLL linked at `0x30000000` or `0x6xxxxxxx` still gets a random base (from
+`0x80000000`) and not the first one past the range. ImageBase 0 counts as
+`0x10000`: the first 64 KiB are never used, and without `DYNAMICBASE` such a
+DLL is refused. An image whose headers the PE parser cannot read is not mapped.
+
+A base is never below the preferred one (the relocation delta is unsigned),
+never in the Win32 subsystem block `[0x50000000, 0x80000000)`, and below
+4 GiB for PE32. It is clear of the EXE image, of every DLL already loaded and
+of anything else mapped or reserved in the address space
+(`mm::AddressSpaceUserOccupantEnd`: owned pages, borrowed section views,
+reservations, file VMAs). Relocatable images also stay out of
+`[0x20000000, 0x50000000)` (automatic mappings, then `VirtualAlloc`) and out
+of the 64-bit `VirtualAlloc` arena, so that a later allocation is not handed
+pages a DLL already holds.
+
+With no base, runtime `LoadLibrary` returns NULL with
+`ERROR_NOT_ENOUGH_MEMORY` (8) and logs
+`[dll-load] DllLoad FAIL status=MapFailed reason=no free base` (the
+side-by-side path logs `no room in the address space`). A DLL that was found
+but is malformed or of the wrong bitness gives `ERROR_BAD_EXE_FORMAT` (193)
+on both paths.
+
 ## Threading and Locking
 
 - The loader is **per-image stateless**: every call takes the image's
   bytes and a fresh `AddressSpace` to populate. No global mutable state.
-- Firmware loader trace ring is lock-free (`KEvent`-bounded ring).
+- The firmware trace ring is a plain unsynchronized buffer, written from
+  driver bring-up only.
 - DLL image cache is per-process, kept in the process's `LoadedDlls`
   table.
 
 ## Known Limits / GAPs
 
-- **Fixed v0 stack VA.** `ElfLoad` maps a single stack page at a fixed
-  low-canonical VA (`0x7FFFE000`) rather than a per-process stack arena;
-  stacks are neither growable nor TLS-aware yet.
-- **No PE forwarder chains.** A DLL export that forwards to another
-  DLL's export resolves to one hop; multi-hop chains fail and need to
-  be detected in the parser.
-- **DLL TLS is parsed but not initialised.** The PE loader builds the
-  TLS template; the per-thread allocator + callback dispatch are still
-  on the v0 happy path (see Roadmap).
+- **Huge images.** A DLL whose `SizeOfImage` is above 65534 pages (just
+  under 256 MiB) gets no base: the address-space query cannot vet a longer
+  range.
+- **Fixed-base DLLs and `VirtualAlloc` reserves.** A DLL without
+  `DYNAMICBASE` may sit in a mapping arena. A `MEM_RESERVE` region with no
+  committed page is not visible to the address space, so it is not seen.
+- **Fixed v0 stack VA.** `ElfLoad` places the stack below a fixed
+  low-canonical top (`0x7FFFF000`) rather than in a per-process stack
+  arena; stacks do not grow.
+- **Static TLS** works for the EXE, spawn-time DLLs and runtime-loaded
+  64-bit DLLs, including attach callbacks; some detach callbacks never run
+  (see [PE Loader](../subsystems/PE-Loader.md)). Runtime-loaded DLLs in a PE32
+  process get no static TLS slot.
 - **No relocation streaming.** Whole-image relocation runs in one pass
   before the image is handed back. Lazy relocation is not planned.
 

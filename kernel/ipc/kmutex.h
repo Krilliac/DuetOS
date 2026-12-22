@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ipc/kobject.h"
+#include "ipc/kwait_list.h"
 #include "sched/sched.h"
 #include "util/result.h"
 #include "util/types.h"
@@ -109,6 +110,9 @@ struct KMutex
     /// Scheduler tick at creation. Pure diagnostic; helps a
     /// future `inspect ipc mutexes` rank the oldest live mutex.
     u64 created_tick;
+
+    /// Multi-object waits (kwait_multi.h) that include this mutex.
+    KWaitList waiters;
 };
 
 /// Allocate + zero-init + KObjectInit a fresh KMutex on the
@@ -136,6 +140,16 @@ KMutexWaitResult KMutexAcquire(KMutex* m);
 /// roadmap routes through here once the surface is moved onto
 /// `Process::kobj_handles`.
 KMutexWaitResult KMutexAcquireTimed(KMutex* m, u64 ticks);
+
+/// Largest set `KMutexTryAcquireAll` accepts.
+inline constexpr u32 kMutexTryAcquireMax = 64;
+
+/// Take every mutex in the set or none, without blocking. Mutexes the
+/// caller already owns gain one recursion level. The entries must be
+/// distinct, and the caller holds a reference to each. On success
+/// `*abandoned` becomes true if any of them had lost its owner. Backs the
+/// multi-object wait.
+bool KMutexTryAcquireAll(KMutex* const* mutexes, u32 count, bool* abandoned);
 
 /// Drop one recursion level. The outermost release transfers
 /// ownership to the next FIFO waiter (or unlocks if the queue is

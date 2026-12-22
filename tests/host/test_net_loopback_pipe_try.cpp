@@ -13,12 +13,20 @@
 // would park is counted in `g_blocking_parks`; a PipeTry* transfer returns
 // kPipeErrWouldBlock there. The pool's own lock-held decision is covered by
 // tests/host/test_pipe_wake_nonblock.cpp.
+//
+// fx-net: a blocking SocketRecvStream on a loopback pair honours the receive
+// timeout. It used to park in PipeReadKernel until data or EOF, so a silent
+// local listener held a browser fetch past its deadline, Stop and logout.
 
 #include "ipc/pipe_pool.h"
 #include "net/socket.h"
 #include "net/stack.h"
+#include "net/stream_poll.h"
+#include "sched/sched.h"
+#include "time/tick.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -36,6 +44,9 @@ constexpr u32 kFakeRingCap = 16;
 struct FakePipe
 {
     bool live = false;
+    bool writers_gone = false;
+    u64 wrote = 0; // successful transfers, standing in for the pool's change tokens
+    u64 read = 0;
     std::string ring;
 };
 
@@ -49,6 +60,37 @@ FakePipe* PipeAt(u32 idx)
     return (idx < kFakePipes && g_pipes[idx].live) ? &g_pipes[idx] : nullptr;
 }
 } // namespace
+
+// One task on a virtual clock: a sleep or a timed wait (net_stubs.cpp) passes
+// its time, then runs `g_on_sleep`, which stands for what other tasks do
+// meanwhile.
+namespace
+{
+u64 g_now = 0;
+void (*g_on_sleep)() = nullptr;
+} // namespace
+
+namespace duetos::time
+{
+u64 TickCount()
+{
+    return g_now;
+}
+} // namespace duetos::time
+
+namespace duetos::sched
+{
+TaskCreateResult SchedCreate(TaskEntry, void*, const char*, TaskPriority)
+{
+    return TaskCreateResult{false, 0};
+}
+void SchedSleepTicks(u64 ticks)
+{
+    g_now += (ticks != 0) ? ticks : 1;
+    if (g_on_sleep != nullptr)
+        g_on_sleep();
+}
+} // namespace duetos::sched
 
 namespace duetos::ipc
 {
@@ -92,6 +134,7 @@ i64 FakeReadKernel(u32 idx, u8* dst, u64 len, bool nonblocking)
     const u64 n = (len < p->ring.size()) ? len : p->ring.size();
     std::memcpy(dst, p->ring.data(), static_cast<std::size_t>(n));
     p->ring.erase(0, static_cast<std::size_t>(n));
+    ++p->read;
     return static_cast<i64>(n);
 }
 i64 FakeWriteKernel(u32 idx, const u8* src, u64 len, bool nonblocking)
@@ -111,6 +154,7 @@ i64 FakeWriteKernel(u32 idx, const u8* src, u64 len, bool nonblocking)
     const u64 room = kFakeRingCap - p->ring.size();
     const u64 n = (len < room) ? len : room;
     p->ring.append(reinterpret_cast<const char*>(src), static_cast<std::size_t>(n));
+    ++p->wrote;
     return static_cast<i64>(n);
 }
 } // namespace
@@ -126,6 +170,10 @@ i64 PipeTryReadKernel(u32 idx, u8* dst, u64 len)
 {
     return FakeReadKernel(idx, dst, len, true);
 }
+i64 PipeTryPeekKernel(u32, u64, u8*, u64)
+{
+    std::abort(); // nothing here uses MSG_PEEK
+}
 i64 PipeTryWriteKernel(u32 idx, const u8* src, u64 len)
 {
     return FakeWriteKernel(idx, src, len, true);
@@ -138,7 +186,10 @@ void PipeReleaseRead(u32 idx)
 void PipeReleaseWrite(u32 idx)
 {
     if (idx < kFakePipes)
+    {
         g_pipes[idx].live = false;
+        g_pipes[idx].writers_gone = true;
+    }
 }
 // The probe sees the ring as it is; a competitor then drains it.
 bool PipeReadReady(u32 idx)
@@ -161,6 +212,15 @@ bool PipeWriteReady(u32 idx)
     if (g_competitor)
         p->ring.resize(kFakeRingCap, 'C');
     return ready;
+}
+void PipePollTokens(u32 idx, u64* readable, u64* writable)
+{
+    *readable = g_pipes[idx].wrote;
+    *writable = g_pipes[idx].read;
+}
+bool PipeWritersGone(u32 idx)
+{
+    return g_pipes[idx].writers_gone;
 }
 } // namespace duetos::ipc
 
@@ -224,6 +284,8 @@ void Reset()
     g_competitor = false;
     g_blocking_parks = 0;
     g_try_calls = 0;
+    g_now = 0;
+    g_on_sleep = nullptr;
 }
 
 void TestSendNeverParks()
@@ -288,13 +350,216 @@ void TestRecvNeverParks()
     ClosePair(pr);
 }
 
+SocketPollState PollState(i32 idx)
+{
+    SocketPollState state{};
+    CHECK(SocketPollStateRead(static_cast<u32>(idx), &state));
+    return state;
+}
+
+// g-linux-events: each side's tokens come from its own two pipes, a waiting
+// connection changes the listener's, and the peer's SHUT_WR is reported.
+void TestPollStateOfAPair()
+{
+    const i32 idle = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    CHECK(SocketBind(static_cast<u32>(idle), Ipv4Address{{127, 0, 0, 1}}, 40605));
+    CHECK(SocketListen(static_cast<u32>(idle), 1));
+    const u64 before_connect = PollState(idle).in;
+    const i32 caller = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    CHECK(!PollState(caller).peer_finished);
+    CHECK(SocketConnect(static_cast<u32>(caller), Ipv4Address{{127, 0, 0, 1}}, 40605));
+    CHECK(PollState(idle).in != before_connect);
+    SocketRelease(static_cast<u32>(caller));
+    SocketRelease(static_cast<u32>(idle));
+
+    const Pair pr = MakePair(40606);
+    if (pr.server < 0)
+        return;
+    Reset();
+    const SocketPollState server = PollState(pr.server);
+    const SocketPollState client = PollState(pr.client);
+    CHECK(!server.peer_finished && !client.peer_finished);
+    const u8 msg[2] = {'h', 'i'};
+    CHECK(SocketSendStreamNonblocking(static_cast<u32>(pr.client), msg, sizeof(msg)) == 2);
+    CHECK(PollState(pr.server).in != server.in && PollState(pr.server).out == server.out);
+    CHECK(PollState(pr.client).in == client.in && PollState(pr.client).out == client.out);
+    u8 buf[4] = {};
+    CHECK(SocketRecvStreamNonblocking(static_cast<u32>(pr.server), buf, sizeof(buf)) == 2);
+    CHECK(PollState(pr.client).out != client.out && PollState(pr.client).in == client.in);
+    CHECK(SocketShutdown(static_cast<u32>(pr.client), 1));
+    CHECK(PollState(pr.server).peer_finished && !PollState(pr.client).peer_finished);
+    ClosePair(pr);
+}
+
+// DP-03: SO_RCVTIMEO bounds a loopback recv too (it parked in the blocking
+// pipe read and never came back).
+void TestRecvTimeoutBoundsLoopback()
+{
+    const Pair pr = MakePair(40603);
+    if (pr.server < 0)
+        return;
+    u8 buf[16] = {};
+    Reset();
+    SocketSetRecvTimeout(static_cast<u32>(pr.server), 20);
+    CHECK(SocketRecvStream(static_cast<u32>(pr.server), buf, sizeof(buf)) == -110);
+    CHECK(g_blocking_parks == 0u);
+    ClosePair(pr);
+}
+
+// SO_SNDTIMEO bounds a loopback send into a full ring the same way.
+void TestSendTimeoutBoundsLoopback()
+{
+    const Pair pr = MakePair(40604);
+    if (pr.server < 0)
+        return;
+    const u8 fill[kFakeRingCap] = {};
+    CHECK(SocketSendStreamNonblocking(static_cast<u32>(pr.client), fill, sizeof(fill)) ==
+          static_cast<i64>(kFakeRingCap));
+    Reset();
+    CHECK(SocketTimeoutOption(static_cast<u32>(pr.client), true, kSocketOptSndTimeo, 200) == 0);
+    CHECK(SocketSendStream(static_cast<u32>(pr.client), fill, sizeof(fill)) == -110);
+    CHECK(g_blocking_parks == 0u);
+    ClosePair(pr);
+}
+
+// SO_RCVTIMEO bounds a datagram recv on an empty queue, IPv4 and IPv6, and ends
+// it on time. A missing deadline check spins here until the ctest timeout.
+void TestRecvTimeoutBoundsDatagram()
+{
+    const i32 v4 = SocketAlloc(kSocketDomainInet, kSocketTypeDgram);
+    const i32 v6 = SocketAlloc(kSocketDomainInet6, kSocketTypeDgram);
+    CHECK(v4 >= 0 && v6 >= 0);
+    if (v4 < 0 || v6 < 0)
+        return;
+    u8 buf[16] = {};
+    CHECK(SocketTimeoutOption(static_cast<u32>(v4), true, kSocketOptRcvTimeo, 200) == 0);
+    CHECK(SocketTimeoutOption(static_cast<u32>(v6), true, kSocketOptRcvTimeo, 200) == 0);
+    Reset();
+    CHECK(SocketRecvDgramEx(static_cast<u32>(v4), buf, sizeof(buf), nullptr, nullptr, nullptr, nullptr, nullptr,
+                            false) == -110);
+    CHECK(g_now == 20);
+    Reset();
+    CHECK(SocketRecvDgramExV6(static_cast<u32>(v6), buf, sizeof(buf), nullptr, nullptr, nullptr, false) == -110);
+    CHECK(g_now == 20);
+    SocketRelease(static_cast<u32>(v4));
+    SocketRelease(static_cast<u32>(v6));
+}
+
+// The setsockopt / getsockopt mapping: which direction each name sets, DWORD
+// milliseconds in, ticks stored (rounded up), milliseconds back.
+void TestTimeoutOptionMapping()
+{
+    const i32 sock = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    CHECK(sock >= 0);
+    if (sock < 0)
+        return;
+    const u32 idx = static_cast<u32>(sock);
+    CHECK(SocketTimeoutOption(idx, false, kSocketOptSndTimeo, 0) == 0);
+    CHECK(SocketTimeoutOption(idx, false, kSocketOptRcvTimeo, 0) == 0);
+
+    CHECK(SocketTimeoutOption(idx, true, kSocketOptSndTimeo, 1) == 0); // 1 ms is 1 tick, not "none"
+    CHECK(SocketGetSendTimeout(idx) == 1u);
+    CHECK(SocketGetRecvTimeout(idx) == 0u);
+    CHECK(SocketTimeoutOption(idx, false, kSocketOptSndTimeo, 0) == 10);
+
+    CHECK(SocketTimeoutOption(idx, true, kSocketOptRcvTimeo, 25) == 0);
+    CHECK(SocketGetRecvTimeout(idx) == 3u);
+    CHECK(SocketGetSendTimeout(idx) == 1u);
+    CHECK(SocketTimeoutOption(idx, false, kSocketOptRcvTimeo, 0) == 30);
+
+    CHECK(SocketTimeoutOption(idx, true, kSocketOptRcvTimeo, 0) == 0);
+    CHECK(SocketGetRecvTimeout(idx) == 0u);
+
+    // The option is a DWORD: INFINITE is "none", other large values are kept.
+    CHECK(SocketTimeoutOption(idx, true, kSocketOptSndTimeo, 0xFFFFFFFFu) == 0);
+    CHECK(SocketGetSendTimeout(idx) == 0u);
+    CHECK(SocketTimeoutOption(idx, true, kSocketOptRcvTimeo, 0x80000001u) == 0);
+    CHECK(SocketGetRecvTimeout(idx) == 214748365u);
+    CHECK(SocketTimeoutOption(idx, false, kSocketOptRcvTimeo, 0) == 2147483650LL);
+    // Read-back stays below the range a PE32 caller would take for -errno.
+    CHECK(SocketTimeoutOption(idx, true, kSocketOptRcvTimeo, 0xFFFFFFFEu) == 0);
+    CHECK(SocketTimeoutOption(idx, false, kSocketOptRcvTimeo, 0) == 0xFFFFF000LL);
+    SocketRelease(idx);
+}
+
+Pair g_pair;
+
+void TestRecvTimeoutIsHonoured()
+{
+    const Pair pr = MakePair(40603);
+    if (pr.server < 0)
+        return;
+    g_pair = pr;
+    const u32 client = static_cast<u32>(pr.client);
+    u8 buf[16] = {};
+    const auto recv = [&] { return SocketRecvStream(client, buf, sizeof(buf)); };
+    SocketSetRecvTimeout(client, kStreamRecvPollTicks);
+
+    // The peer accepted (or never will) and says nothing.
+    Reset();
+    CHECK(recv() == kStreamRecvTimedOut);
+    CHECK(g_blocking_parks == 0u);
+    CHECK(g_now >= kStreamRecvPollTicks && g_now <= kStreamRecvPollTicks + 1);
+
+    // What a fetch does with it: Stop is noticed within one poll, and silence
+    // ends the read even when nobody stops it.
+    Reset();
+    CHECK(StreamRecvPolled(recv, [] { return g_now >= 500; }) == kStreamRecvInterrupted);
+    CHECK(g_blocking_parks == 0u);
+    CHECK(g_now >= 500 && g_now <= 500 + kStreamRecvPollTicks + 1);
+    Reset();
+    CHECK(StreamRecvPolled(recv, [] { return false; }) == kStreamRecvTimedOut);
+    CHECK(g_now >= kStreamRecvIdleTicks);
+
+    // Data that arrives during the wait is delivered.
+    Reset();
+    g_on_sleep = []
+    {
+        const u8 late[2] = {'h', 'i'};
+        if (g_now == 7)
+            (void)SocketSendStreamNonblocking(static_cast<u32>(g_pair.server), late, sizeof(late));
+    };
+    CHECK(recv() == 2);
+    CHECK(std::memcmp(buf, "hi", 2) == 0);
+    CHECK(g_now == 7);
+
+    // A local shutdown during the wait ends it as EOF.
+    Reset();
+    g_on_sleep = []
+    {
+        if (g_now == 3)
+            (void)SocketShutdown(static_cast<u32>(g_pair.client), 0);
+    };
+    CHECK(recv() == 0);
+    CHECK(g_now == 3);
+    CHECK(g_blocking_parks == 0u);
+    Reset();
+    ClosePair(pr);
+
+    // Without a timeout the reader still parks: no polling.
+    const Pair forever = MakePair(40604);
+    if (forever.server < 0)
+        return;
+    Reset();
+    CHECK(SocketRecvStream(static_cast<u32>(forever.client), buf, sizeof(buf)) == duetos::ipc::kPipeErrInterrupted);
+    CHECK(g_blocking_parks == 1u);
+    CHECK(g_now == 0);
+    ClosePair(forever);
+}
+
 } // namespace
 
 int main()
 {
     NetStackInit();
+    TestRecvTimeoutIsHonoured();
     TestSendNeverParks();
     TestRecvNeverParks();
+    TestPollStateOfAPair();
+    TestRecvTimeoutBoundsLoopback();
+    TestSendTimeoutBoundsLoopback();
+    TestRecvTimeoutBoundsDatagram();
+    TestTimeoutOptionMapping();
     if (g_failures != 0)
     {
         std::fprintf(stderr, "test_net_loopback_pipe_try: %d failure(s)\n", g_failures);

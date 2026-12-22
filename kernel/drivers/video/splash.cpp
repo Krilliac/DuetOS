@@ -171,6 +171,9 @@ void SplashAdvancePhase(const char* name)
     // ~10 ms total — invisible against subsystem-bringup wall time.
     WallpaperPaint(ThemeCurrent().desktop_bg);
     DrawTickerLine();
+    // Drawn outside a compose: an adapter with a present hook (virtio-gpu,
+    // SVGA II, live from GpuInit on) shows nothing it is not told about.
+    FramebufferPresent();
 }
 
 void SplashTick()
@@ -201,6 +204,7 @@ void SplashDismiss()
         const u32 bg_rgb = ThemeCurrent().desktop_bg;
 
         FramebufferFillRect(kTickerX, ticker_y, fb_w - kTickerX, kTickerH, bg_rgb);
+        FramebufferPresentRect(kTickerX, ticker_y, fb_w - kTickerX, kTickerH);
     }
 
     g_state = State::kDismissed;

@@ -33,6 +33,11 @@
  * from the mouse reader thread.
  */
 
+namespace duetos::drivers::gpu
+{
+enum class DisplaySetModeResult : u8; // drivers/gpu/modeset.h
+}
+
 namespace duetos::drivers::video
 {
 
@@ -73,6 +78,11 @@ bool WidgetRegisterButton(const ButtonWidget& button);
 /// the cursor is rendered. Idempotent.
 void WidgetDrawAll();
 
+/// Re-colour all registered window-owned button widgets after a runtime
+/// theme change so legacy ButtonWidgets (e.g. Settings action column)
+/// never stay stuck in boot-time palette colours.
+void WidgetRethemeAll(u32 normal, u32 pressed, u32 border, u32 label);
+
 /// Feed a mouse state sample to the router. If any widget changes
 /// visual state (press or release edge), the router returns that
 /// widget's id; otherwise returns `kWidgetInvalid`. Only one
@@ -91,8 +101,10 @@ bool WidgetCursorOverButton(u32 cx, u32 cy);
 /// Track cursor hover for tooltips. Called from the mouse loop
 /// every packet; the implementation timestamps the first
 /// hover-on-a-widget so a 1-second linger triggers a tooltip
-/// in the next compose.
-void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick);
+/// in the next compose. Only what is topmost under the cursor has
+/// one (overlay_order.h). True when a tooltip on the screen is not
+/// valid any more: the caller composes. Compositor lock held.
+bool WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick);
 
 /// Render a tooltip if one is currently armed. Called from
 /// `DesktopCompose` after every other surface paints (just
@@ -358,9 +370,9 @@ void WindowSnapLeft(WindowHandle h);
 // `WindowSnap*` family route their rect change through
 // `WindowAnimate` so the user sees the window slide / scale to
 // its new position over ~100 ms instead of jumping in one frame.
-// `WindowAnimateStepAll` is driven by the 100 Hz `WinTimerTicker`
-// task; each tick advances every armed window one step toward
-// its target and snaps to the exact target rect on completion.
+// `WindowAnimateAdvance` is driven by the `WinTimerTicker` task; each
+// elapsed tick advances every armed window one step toward its
+// target and snaps to the exact target rect on completion.
 //
 // Drag-move (`WindowMoveTo` per motion packet) does NOT route
 // through this primitive — animating live input would lag the
@@ -374,8 +386,8 @@ enum class WindowAnimEase : u8
 };
 
 /// Arm an animation from `h`'s current bounds to (target_x,
-/// target_y, target_w, target_h) spread across `ticks` compose
-/// ticks. `ease` picks the interpolation curve. Skipped (no-op)
+/// target_y, target_w, target_h) spread across `ticks` scheduler
+/// ticks (10 ms). `ease` picks the interpolation curve. Skipped (no-op)
 /// when the source and target rects are already identical, when
 /// the handle is invalid, OR when an animation is already in
 /// flight for `h` (the in-flight one is allowed to complete; the
@@ -386,13 +398,15 @@ void WindowAnimate(WindowHandle h, u32 target_x, u32 target_y, u32 target_w, u32
 /// True iff `h` currently has an animation in flight.
 bool WindowAnimateActive(WindowHandle h);
 
-/// Advance every armed window's animation by one tick. Called
-/// from the 100 Hz `WinTimerTicker` task under the compositor
-/// lock. Returns true iff at least one window was stepped this
-/// call (the caller can use this to gate a follow-up
-/// `DesktopCompose` — no animations active means no extra
-/// recompose work is needed).
+/// Advance every armed window's animation by one step, whatever the
+/// time. For callers that drain a tween at once (Alt+Tab commit, drag
+/// restore). Returns true iff at least one window was stepped.
 bool WindowAnimateStepAll();
+
+/// Advance the animations by the ticks elapsed since the last call, one
+/// step on the first call after idle. Returns true iff a tween moved.
+/// [win-timer thread, compositor lock held]
+bool WindowAnimateAdvance(u64 now_ticks);
 
 /// Snap `h` to the right half. Mirrors Win10's Win+Right.
 void WindowSnapRight(WindowHandle h);
@@ -531,6 +545,17 @@ const char* WindowTitle(WindowHandle h);
 /// cookie is passed back unchanged.
 using WindowContentFn = void (*)(u32 x, u32 y, u32 w, u32 h, void* cookie);
 void WindowSetContentDraw(WindowHandle handle, WindowContentFn fn, void* cookie);
+
+/// Ask for a repaint every `period_ms` while the window is visible, for
+/// content that changes with time and not with input (a clock, an uptime, a
+/// countdown, live statistics). 0 = none, the default. The 1 Hz ui-ticker
+/// serves it, so a shorter period means once a second.
+/// [compositor lock held or boot]
+void WindowSetRepaintPeriod(WindowHandle handle, u32 period_ms);
+
+/// True when a visible window's repaint period has elapsed; marks it served,
+/// so the caller must compose. [ui-ticker, compositor lock held]
+bool WindowRepaintDue(u64 now_ticks);
 
 /// Per-window mouse-wheel callback. `dz` is the signed wheel-tick
 /// delta (positive = scroll up / away from user) clamped to ±8 by
@@ -1155,12 +1180,44 @@ bool WindowThreadTimerKill(u64 pid, u32 timer_id);
 /// [compositor lock held]
 void WindowThreadTimerReap(u64 pid, u64 tid);
 
-/// Advance every registered timer by one scheduler tick. Posts
-/// WM_TIMER into the target window's queue when a timer's
-/// remaining counter reaches 0 and resets it to `interval`.
-/// Intended to be called from a dedicated timer-ticker thread
-/// under the compositor lock.
-void WindowTimerTick();
+/// Post WM_TIMER for every timer whose due tick is at or before
+/// `now_ticks` (sched::SchedNowTicks). The caller may come at any
+/// interval: a late pass keeps the timer's phase, a stall gives one
+/// message, and a timer whose last WM_TIMER is still queued gets no
+/// second one. [win-timer thread, compositor lock held]
+void WindowTimerTick(u64 now_ticks);
+
+// --- win-timer schedule ---
+//
+// The win-timer thread sleeps until the earliest deadline of the things it
+// drives: timers, window tweens, the quake-console slide, the tooltip delay,
+// the caret blink and a resolution on trial (Settings > Display). Arming an
+// earlier one wakes it (CompositorUnlock).
+
+/// Serve everything due at `now_ticks`. True when the caller must compose.
+/// `desktop_visible` is DesktopOwnsScreen(); without it only timers and tween
+/// geometry advance. [win-timer thread, compositor lock held]
+bool WindowCadenceStep(u64 now_ticks, bool desktop_visible);
+
+/// Tick of the earliest deadline, or kUiNoDeadline (ui_cadence.h).
+/// [win-timer thread, compositor lock held]
+u64 WindowCadenceNextDue(u64 now_ticks, bool desktop_visible);
+
+/// Read under the compositor lock together with WindowCadenceNextDue, then
+/// pass to WindowCadenceWait, which returns after `ticks` or as soon as the
+/// schedule changed since that read. [task context, no lock held for the wait]
+u64 WindowCadenceSequence();
+void WindowCadenceWait(u64 observed_sequence, u64 ticks);
+
+/// The caller armed a deadline the win-timer thread serves for it outside
+/// this file: run a pass as soon as the lock is dropped, so that the thread
+/// plans its sleep again. [compositor lock held]
+void WindowCadenceKick();
+
+/// True while DesktopCompose paints the desktop, i.e. no login gate, security
+/// prompt, Secure Attention screen or TTY has the framebuffer.
+/// [compositor lock held]
+bool DesktopOwnsScreen();
 
 // ---------------------------------------------------------------
 // Per-window user-data slot + dirty region for WM_PAINT.
@@ -1238,8 +1295,8 @@ bool WindowShowDesktopActive();
 // focus without raising to top use the distinction.
 //
 // Caret: a single global blinking rectangle. Drawn by the
-// compositor at the caret's (x, y) when visible; blink is
-// driven by the ui-ticker's 1 Hz compose.
+// compositor at the caret's (x, y) when visible; the win-timer
+// thread flips it between composes (WindowCaretTick).
 // ---------------------------------------------------------------
 
 /// Set a window's parent. Pass `kWindowInvalid` to clear.
@@ -1346,6 +1403,12 @@ bool WindowCaretSetBlinkTime(u32 msec);
 /// Read the caret state for the compositor's paint path.
 const Caret& WindowCaretGet();
 
+/// Flip the caret if its blink phase changed, writing only the caret's
+/// pixels. True when that is not possible (moved or hidden since the last
+/// compose, covered, or under the mouse pointer) and a compose is needed.
+/// [win-timer thread, compositor lock held]
+bool WindowCaretTick(u64 now_ticks);
+
 /// Paint every registered window in z-order (bottom first, top
 /// last) + render the stored title string across each title bar
 /// in the default ink colour. Intended as part of a full-desktop
@@ -1371,6 +1434,10 @@ void DesktopCompose(u32 desktop_rgb, const char* banner);
 /// to block in task context, NEVER call from IRQ.
 void CompositorLock();
 void CompositorUnlock();
+/// Take the lock only if it is free, for a caller that must not block.
+/// Release it with CompositorUnlock.
+bool CompositorTryLock();
+bool CompositorHeldByCurrentTask();
 
 // ---------------------------------------------------------------
 // Display mode — desktop (windows + taskbar + cursor) vs TTY
@@ -1420,6 +1487,96 @@ void DesktopSetWindowPinned(WindowHandle h, bool pinned);
 void DesktopToggleBspTiling();
 void DesktopApplyBspTiling();
 
+/// Change the display resolution and lay the desktop out for it. This is
+/// the one way to change the resolution at runtime: Settings (apply, the
+/// auto-revert, the saved-mode restore) and the shell's `vbe W H` all call
+/// it, and nothing else may call the modeset coordinator or re-bind the
+/// framebuffer (tools/test/test-modeset-single-path-contract.py).
+///   1. `gpu::DisplaySetModeDetailed(width, height)`: program the device,
+///      re-bind the framebuffer, drop the old-sized compose buffers;
+///   2. when the live geometry is no longer what it was on entry (the new
+///      mode, or a recovery that landed elsewhere),
+///      `DesktopRelayoutAfterModeChange` with the geometry on entry.
+/// Returns the coordinator's result. `*out_frame_lost` (optional) is true
+/// when the screen holds no picture any more, so the caller must paint
+/// whatever owns it: the geometry changed (the new surface was filled with
+/// black here), or the display refused the mode after it was touched and its
+/// memory was cleared (`kRecoveredPrior`: back on the old one, same size;
+/// `kFailedFrameLost`: the way back failed as well).
+/// Caller holds CompositorLock, is the only compositor user (true while it
+/// holds the lock) and is outside a compose pass. The compositor's own
+/// buffers are allocated by the next compose, at the new size. On
+/// virtio-gpu the switch itself allocates the new contiguous scanout
+/// backing here, under the lock (`VirtioGpuResetScanout`); Bochs does not
+/// allocate.
+gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_frame_lost);
+
+/// Lay the desktop out again after the framebuffer geometry changed.
+/// `DesktopSetResolution` above calls it; nothing else needs to.
+/// `old_fb_w` x `old_fb_h` is the geometry windows were laid out for; pass
+/// 0 x 0 when it is unknown (snapped windows are then only clamped).
+///   - every window stays reachable: one that no longer lies on screen with
+///     its title bar in the work area is moved (and, when larger than the
+///     work area, shrunk) inside it;
+///   - maximized windows fill the new work area, snapped windows keep their
+///     share of it, and their restore bounds are fitted too
+///     (`ComputeWindowRefit`, window_refit.h);
+///   - the taskbar is re-anchored now; gadgets and desktop icons place
+///     themselves from the framebuffer on every paint;
+///   - an open menu (a waiting TrackPopupMenu is answered with "cancel",
+///     menu.h), the snap popover, both tooltips, the calendar, the network
+///     panel, the volume flyout and the tray flyout (with the Control
+///     Center) are dismissed, and the pointer is pulled back on screen. The
+///     start menus, the quick launcher and the Alt-Tab HUD lay themselves
+///     out from the live screen on every paint and stay.
+/// Running tweens are landed first. Caller holds CompositorLock and is
+/// outside a compose pass. No allocation.
+void DesktopRelayoutAfterModeChange(u32 old_fb_w, u32 old_fb_h);
+
+/// True once after each relayout (and clears the note). The mouse reader asks
+/// on every packet: a border resize re-applies the rectangle it latched at
+/// its press, and after a relayout that rectangle belongs to the old screen,
+/// so the resize ends. Caller holds CompositorLock.
+bool DesktopRelayoutTakeHappened();
+
+/// A resolution is about to go on trial (Settings > Display: 10 s to confirm,
+/// then the old mode comes back). Remembers every window's rectangle and
+/// restore bounds for the live geometry. While the hold is active:
+///   - a relayout that lands back on that geometry gives each window its old
+///     place instead of fitting it a second time (the fit is one way: a
+///     window moved onto a smaller screen would stay there), unless the
+///     window was moved, resized, maximized or restored since the last
+///     relayout, in which case its new place stands; the hold then ends;
+///   - a session save writes each window where it was before the trial
+///     (`DesktopLayoutHoldBounds`), and everything else as it is now.
+/// A second call while a hold is active keeps the first layout. `Drop` ends
+/// the hold and restores nothing (Keep, or a return that failed). Caller
+/// holds CompositorLock, outside a compose pass (running tweens are landed).
+/// No allocation. `DesktopLayoutHoldActive` may be called without the lock.
+void DesktopLayoutHoldBegin();
+void DesktopLayoutHoldDrop();
+bool DesktopLayoutHoldActive();
+
+/// For the session save, which runs without CompositorLock (it does disk
+/// I/O and is also called under the lock, from Settings' power buttons).
+/// `Bounds`: true, with the rectangle window `h` had when the trial began,
+/// while a hold is active and `h` is a window it remembers; false (outputs
+/// untouched) otherwise, and the live rectangle is then the one to save.
+/// `Epoch` moves before and after a hold begins or ends, and is odd between.
+/// A reader takes it before and after its pass over the windows and throws
+/// the pass away when it was odd or moved: only then can it have read one
+/// window from before a trial and the next from during it, or a table that
+/// was being rewritten.
+bool DesktopLayoutHoldBounds(WindowHandle h, u32* x_out, u32* y_out, u32* w_out, u32* h_out);
+u32 DesktopLayoutHoldEpoch();
+
+/// Boot self-test of the relayout wiring: a normal window with a running
+/// tween, a maximized and a snapped scratch window laid out for a screen
+/// twice the size, and a menu with a waiter open, then the relayout. Emits
+/// `[desktop-relayout-selftest] PASS` / `FAIL ...`. Runs before the UI tasks exist; restores every other
+/// window's rectangles and closes its scratch windows.
+void DesktopRelayoutSelfTest();
+
 /// Cross-ABI Titlebar Tab-Stacking helpers under `CompositorLock()`.
 bool DesktopWindowPointInTabAddBox(WindowHandle h, u32 cx, u32 cy);
 bool DesktopWindowTabGroupAttachNext(WindowHandle host);
@@ -1433,6 +1590,8 @@ bool DesktopSnapGridIsOpen();
 WindowHandle DesktopSnapGridWindow();
 void DesktopSnapGridUpdateHover(u32 cx, u32 cy);
 bool DesktopSnapGridHandleClick(u32 cx, u32 cy);
+/// True when the open popover's panel holds the point.
+bool DesktopSnapGridContains(u32 cx, u32 cy);
 void DesktopApplySnapGridCell(WindowHandle h, u8 cell_raw);
 
 } // namespace duetos::drivers::video

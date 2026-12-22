@@ -34,11 +34,19 @@
 #include "crypto/wipe.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
+#include "core/boot_tasks.h"
 #include "debug/probes.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/video/aero_start_menu.h"
+#include "drivers/usb/usb_class_bind.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/console.h"
+#include "drivers/video/cursor.h"
+#include "drivers/video/dialog.h"
+#include "drivers/video/duet_start_menu.h"
+#include "drivers/video/field_frame.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/quick_launcher.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/wallpaper.h"
@@ -48,6 +56,7 @@
 #include "sched/sched.h"
 #include "security/auth.h"
 #include "security/guard_boot_policy.h"
+#include "security/guard_prompt_screen.h"
 #include "shell/shell.h"
 #include "time/tick.h"
 #include "util/datetime.h"
@@ -70,9 +79,9 @@ using duetos::drivers::video::ConsoleSetActiveSession;
 using duetos::drivers::video::ConsoleWrite;
 using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
+using duetos::drivers::video::CursorOverlayInCompose;
 using duetos::drivers::video::FramebufferBeginCompose;
 using duetos::drivers::video::FramebufferDrawCircle;
-using duetos::drivers::video::FramebufferDrawRect;
 using duetos::drivers::video::FramebufferEndCompose;
 using duetos::drivers::video::FramebufferFillCircle;
 using duetos::drivers::video::FramebufferFillRect;
@@ -80,7 +89,6 @@ using duetos::drivers::video::FramebufferGet;
 using duetos::drivers::video::RenderSoftShadowWithStroke;
 using duetos::drivers::video::ThemeCurrent;
 using duetos::drivers::video::WallpaperPaint;
-using duetos::drivers::video::WindowPaintFocusGlow;
 
 namespace
 {
@@ -165,6 +173,8 @@ bool LoginActiveLoad()
 void LoginActiveStore(bool v)
 {
     __atomic_store_n(&g_login.active, v, __ATOMIC_RELEASE);
+    if (!v)
+        duetos::drivers::usb::UsbClassBindSignedIn(); // adapters plugged in at the gate waited for this
 }
 
 // Colours for the Pass B corner-card login screen.
@@ -330,7 +340,9 @@ void CopyName(char* dst, const char* src, u32 cap)
 //
 // Every desktop app that keeps session-scoped state in RAM has one row in
 // kDesktopScrubHooks; LoginDesktopScrubSelfTest pins the row names so a
-// dropped hook fails the boot self-test.
+// dropped hook fails the boot self-test. The shell overlays that take
+// typed text count: a query one user typed into a start menu or the Quick
+// Launcher must not be there for the next user's Enter.
 struct DesktopScrubHook
 {
     const char* name;
@@ -346,6 +358,15 @@ constexpr DesktopScrubHook kDesktopScrubHooks[] = {
     {"calculator", &duetos::apps::calculator::CalculatorResetForLogout},
     {"notify", &duetos::apps::notify_center::NotifyCenterResetForLogout},
     {"clipboard", &duetos::drivers::video::WindowClipboardClear},
+    {"start-menu", &duetos::drivers::video::DuetStartMenuResetForLogout},
+    {"quick-launcher", &duetos::drivers::video::QuickLauncherResetForLogout},
+    {"aero-start", &duetos::drivers::video::AeroStartMenuResetForLogout},
+    // A session change that raises no gate (`su` in the Terminal) must not
+    // leave the previous user's input box up for the next user's Enter.
+    {"dialog", &duetos::drivers::video::DialogCancelForSessionChange},
+    // What the kernel's console shows in text mode: the Terminal's own grid
+    // is a copy of it.
+    {"console", &duetos::drivers::video::ConsoleResetForLogout},
 };
 
 // In-RAM desktop app state of one session. No I/O.
@@ -389,10 +410,20 @@ void HandDesktopTo(const char* user)
     const bool unlocked_same_session = g_login.locked && g_login.desktop_bound &&
                                        g_login.gate_generation == g_login.desktop_generation &&
                                        StrEqual(g_login.desktop_owner, user) && session.channel == AuthChannel::Local;
+    // The same account in a new session: a lock from the keyboard logs out,
+    // so the person who comes back is not the same session any more. Read
+    // before the bind below overwrites the owner.
+    const bool same_account_returns =
+        g_login.desktop_bound && StrEqual(g_login.desktop_owner, user) && session.channel == AuthChannel::Local;
     if (!unlocked_same_session)
     {
         ScrubDesktopState();
         KLOG_INFO("login", "desktop handed to a new session: cookie jar cleared, notes buffer empty");
+    }
+    if (same_account_returns)
+    {
+        // A dialog the gate closed was theirs: its drain may say so.
+        duetos::drivers::video::DialogOpenerCameBack();
     }
     BindDesktopToSession(session.generation, user);
     if (!unlocked_same_session)
@@ -674,10 +705,10 @@ void LoginFormatDate(char* out, u32 cap)
     }
 }
 
-// Layout-rect helpers — mirror the arithmetic chain in GuiRepaint
+// Layout-rect helpers — mirror the arithmetic chain in GuiPaintFrame
 // (card → username row / password field / sign-in button). Shared
-// between GuiRepaint (paint) and the LoginHitTest* mouse helpers.
-// Any change to GuiRepaint's coordinate math MUST update these too.
+// between GuiPaintFrame (paint) and the LoginHitTest* mouse helpers.
+// Any change to GuiPaintFrame's coordinate math MUST update these too.
 
 void ComputeUsernameRowRect(u32 fb_w, u32 fb_h, u32* x, u32* y, u32* w, u32* h)
 {
@@ -727,7 +758,7 @@ void ComputeSignInButtonRect(u32 fb_w, u32 fb_h, u32* x, u32* y, u32* w, u32* h)
         *h = btn_h;
 }
 
-void GuiRepaint()
+void GuiPaintFrame()
 {
     // Pass B corner-card layout. See spec §4.2 / §5.
     //
@@ -744,6 +775,11 @@ void GuiRepaint()
 
     // 1. Backdrop — wallpaper pattern continuous from splash, repainted
     //    here to recover pixels on every LoginRepaint / mode flip.
+    //    WallpaperPaint fills the frame only on the Aurora palettes; on the
+    //    flat themes it draws marks over what is there, and that is the
+    //    locked user's desktop. So the ground is laid first, always.
+    const auto& ground = FramebufferGet();
+    FramebufferFillRect(0, 0, ground.width, ground.height, ThemeCurrent().desktop_bg);
     WallpaperPaint(ThemeCurrent().desktop_bg);
 
     // 2. Big clock left — 84-px digit clock (scale=8 on the 8×8 font)
@@ -910,17 +946,16 @@ void GuiRepaint()
 
     // Field body: taskbar_bg gives the same elevated-panel surface used by the
     // avatar fill — reads as a recessed input well inside the card.
-    FramebufferFillRect(pwd_x, pwd_y, pwd_w, pwd_h, ThemeCurrent().taskbar_bg);
-
-    // Focus indicator: Pass A WindowPaintFocusGlow when the password field has
-    // keyboard focus; thin window_border stroke otherwise (matches Task 13).
-    if (g_login.focus == Field::Password)
+    // Focus indicator: the theme's focus ring when the password field has
+    // keyboard focus (an accent outline on a theme without one); thin
+    // window_border stroke otherwise. FieldFramePaint rounds the body and
+    // the resting stroke with the ring's own radius, so the body's corners
+    // stay inside the ring.
     {
-        WindowPaintFocusGlow(pwd_x, pwd_y, pwd_w, pwd_h, /*is_pe_window=*/false);
-    }
-    else
-    {
-        FramebufferDrawRect(pwd_x, pwd_y, pwd_w, pwd_h, ThemeCurrent().window_border, 1u);
+        const duetos::drivers::video::FieldFrameColours field_colours{
+            ThemeCurrent().taskbar_bg, ThemeCurrent().window_border, ThemeCurrent().taskbar_accent};
+        duetos::drivers::video::FieldFramePaint(pwd_x, pwd_y, pwd_w, pwd_h, field_colours,
+                                                g_login.focus == Field::Password);
     }
 
     // Masked password echo: render one asterisk per typed character.
@@ -980,12 +1015,26 @@ void GuiRepaint()
                        ThemeCurrent().desktop_bg, ChromeTextWeight::Bold);
     }
 
+    // The pointer goes into this frame, as in DesktopCompose: the screen repaints
+    // by itself (status area, typed keys), and a frame without the pointer takes
+    // it off the screen until the mouse moves again.
+    CursorOverlayInCompose();
+
     // Flush offscreen shadow → live framebuffer (no-op if BeginCompose
     // fell back to direct mode).
     FramebufferEndCompose();
     // Push to the active backend (virtio-gpu TRANSFER_TO_HOST_2D +
     // RESOURCE_FLUSH; no-op for direct firmware-handoff framebuffers).
     drivers::video::FramebufferPresent();
+}
+
+// Every repaint of the gate comes through here, also the ones that do not go
+// through DesktopCompose. An image guard prompt that ended while another task
+// had the compositor may still hold the screen; it goes first.
+void GuiRepaint()
+{
+    (void)duetos::security::GuardPromptComposeGate();
+    GuiPaintFrame();
 }
 
 bool GuiTrySubmit()
@@ -1109,8 +1158,12 @@ void LoginDesktopScrubSelfTest()
     // Non-destructive: it only checks that the handover scrub table still
     // carries a hook for every desktop app that keeps session state. Each
     // hook's behaviour is covered by its own app test.
-    constexpr const char* kRequired[] = {"notes",    "files",      "calendar", "browser",
-                                         "terminal", "calculator", "notify",   "clipboard"};
+    constexpr const char* kRequired[] = {"notes",      "files",  "calendar",  "browser",    "terminal",
+                                         "calculator", "notify", "clipboard", "start-menu", "quick-launcher",
+                                         "aero-start", "dialog", "console"};
+    // One bit per row, from bit 0; the clipboard behaviour check below owns
+    // 0x4000 and 0x8000 (the probe value carries 16 bits).
+    static_assert(sizeof(kRequired) / sizeof(kRequired[0]) <= 14u, "row bits run into the behaviour bits");
     u32 fail = 0;
     u32 bit = 1;
     for (const char* name : kRequired)
@@ -1138,13 +1191,13 @@ void LoginDesktopScrubSelfTest()
         if (duetos::drivers::video::WindowClipboardGetText(probe, sizeof(probe)) == 0 ||
             duetos::drivers::video::WindowClipboardHistoryCount() == 0)
         {
-            fail |= 0x100u; // setup did not land: the check below would be vacuous
+            fail |= 0x4000u; // setup did not land: the check below would be vacuous
         }
         duetos::drivers::video::WindowClipboardClear();
         if (duetos::drivers::video::WindowClipboardGetText(probe, sizeof(probe)) != 0 ||
             duetos::drivers::video::WindowClipboardHistoryCount() != 0)
         {
-            fail |= 0x200u;
+            fail |= 0x8000u;
         }
     }
     if (fail == 0)
@@ -1260,6 +1313,11 @@ void LoginStart(LoginMode mode)
     AuthEndBootSelfTestWindow();
     ShellConfigSealBootSeeds(); // no-op after boot; backstop if boot order changes (opus-sec-authz:1)
     EndChangeStage();
+    // Nothing typed or highlighted on the desktop waits behind the gate for
+    // the next person's Enter: every lock, logout and switch-user path ends
+    // here. A same-user unlock finds the overlays closed and an open input
+    // or confirm box cancelled, nothing else lost.
+    ShellOverlaysCloseForGate();
     g_login.input_channels = 0u;
     g_login.gate_generation = AuthCurrentSession().generation;
     LoginActiveStore(true);
@@ -1277,6 +1335,7 @@ void LoginStart(LoginMode mode)
     else
     {
         TtyPrintBanner();
+        LoginRepaint();
         KLOG_INFO("login", "gate up (tty)");
     }
 }
@@ -1388,25 +1447,24 @@ bool FeedKeyImpl(u16 code)
     using duetos::drivers::input::kKeyBackspace;
     using duetos::drivers::input::kKeyEnter;
     using duetos::drivers::input::kKeyTab;
-    if (code == kKeyEnter)
+    // Tab on the TTY login is a convenience: skip the current
+    // field (submit it as-is) to move focus forward.
+    if (code == kKeyEnter || code == kKeyTab)
     {
-        return TtySubmit();
+        if (!TtySubmit())
+        {
+            return false; // signed in: the caller paints what comes next
+        }
     }
-    if (code == kKeyBackspace)
+    else if (code == kKeyBackspace)
     {
         TtyBackspace();
-        return true;
     }
-    if (code == kKeyTab)
-    {
-        // Tab on the TTY login is a convenience: skip the current
-        // field (submit it as-is) to move focus forward.
-        return TtySubmit();
-    }
-    if (code >= 0x20 && code <= 0x7E)
+    else if (code >= 0x20 && code <= 0x7E)
     {
         TtyFeedChar(static_cast<char>(code));
     }
+    LoginRepaint();
     return true;
 }
 
@@ -1465,8 +1523,11 @@ void LoginRepaint()
     {
         GuiRepaint();
     }
-    // TTY login re-uses the console's own redraw path from
-    // DesktopCompose; no dedicated work needed here.
+    else if (duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty)
+    {
+        // The TTY form is text on the console: writing it paints nothing.
+        duetos::drivers::video::DesktopCompose(0x00000000, nullptr);
+    }
 }
 
 bool LoginHitTestSignInButton(u32 cx, u32 cy)
@@ -1555,22 +1616,24 @@ void ReopenGateIn(LoginMode mode)
     LoginStart(mode);
 }
 
-// The gate mode that matches what is on screen: the GUI gate on the
-// desktop (only it holds back desktop mouse input), the TTY banner on the
-// full-screen console.
+// The gate that goes up over a session: the GUI one wherever there is a
+// screen. It holds back the desktop's mouse input, and it covers text mode,
+// whose console holds what the session typed and read; the TTY form would only
+// be appended to that. Without a screen the TTY form is on the serial line.
 LoginMode GateModeForDisplay()
 {
-    return duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Desktop ? LoginMode::Gui
-                                                                                                    : LoginMode::Tty;
+    const bool has_screen = duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Desktop ||
+                            duetos::drivers::video::FramebufferAvailable();
+    return has_screen ? LoginMode::Gui : LoginMode::Tty;
 }
 
 } // namespace
 
 void LoginReopenGate()
 {
-    // The display's mode, not the stored one (the zero value Tty after an
-    // autologin=1 boot): shell `logout` typed in a desktop terminal must
-    // raise the GUI gate, the one that holds back desktop mouse input.
+    // Never the stored mode (the zero value Tty after an autologin=1 boot):
+    // shell `logout` typed in a desktop terminal must raise the GUI gate, the
+    // one that holds back desktop mouse input.
     ReopenGateIn(GateModeForDisplay());
 }
 
@@ -1678,9 +1741,9 @@ void LoginLock()
     // no session is active when LoginLock fires (programmer
     // error — locking an empty desktop), fall back to a regular
     // login gate without the same-user constraint so the box
-    // doesn't become unreachable. The mode follows the display, not the
-    // stored mode: after an autologin=1 boot that is the zero value Tty, and
-    // a TTY gate on the desktop leaves the windows taking mouse clicks.
+    // doesn't become unreachable. Never the stored mode: after an autologin=1
+    // boot that is the zero value Tty, and a TTY gate on the desktop leaves
+    // the windows taking mouse clicks.
     const LoginMode mode = GateModeForDisplay();
     char active[kUsernameFieldMax] = {};
     (void)AuthCurrentSessionUser(active, sizeof(active));

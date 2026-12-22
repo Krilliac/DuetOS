@@ -1,15 +1,18 @@
 #include "drivers/video/notify.h"
 
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/timer.h"
 #include "drivers/video/app_widgets/app_label.h"
 #include "drivers/video/app_widgets/app_panel.h"
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/sound_cue.h"
 #include "drivers/video/taskbar.h"
 #include "drivers/video/theme.h"
+#include "sched/sched.h"
 
 namespace duetos::drivers::video
 {
@@ -21,11 +24,25 @@ struct ToastState
 {
     char text[kNotifyMaxText + 1];
     u32 len;
-    u32 ttl;
+    u32 ttl; // requested lifetime in seconds; 0 = no toast
     NotifyKind kind;
+    u64 expire_tick; // arch::TimerTicks() at which the toast ends
 };
 
 constinit ToastState g_toast = {};
+
+// The last compose left a toast in the frame.
+constinit bool g_toast_painted = false;
+
+// Where the last NotifyRedraw painted the toast; w == 0 while none is up.
+struct ToastBox
+{
+    u32 x, y, w, h;
+};
+constinit ToastBox g_toast_box = {};
+
+// See NotifyMuteTask. 0 = nobody.
+constinit u64 g_muted_task = 0;
 
 // History ring. Front-loaded: index 0 is the most recent
 // displayed toast, index `count - 1` is the oldest. Pushed on
@@ -88,11 +105,12 @@ bool HistoryPush(const char* text, u32 len, NotifyKind kind)
     return true;
 }
 
-// RGB swatches for each severity. Picked to read against
-// `theme.banner_fg` (which is light in every shipped theme) and
-// to match the "panel + 1px dark border" chrome the live toast
-// uses. Info falls through to the theme's accent so each
-// theme's palette still drives the neutral case.
+// RGB swatches for each severity, picked to match the "panel +
+// 1px dark border" chrome of the live toast. The three fixed ones
+// are dark; Info falls through to the theme's accent, so each
+// theme's palette still drives the neutral case. The text ink is
+// picked against the fill actually used (see NotifyRedraw), not
+// taken from the theme.
 u32 KindPanelRgb(NotifyKind kind, u32 theme_accent)
 {
     switch (kind)
@@ -131,7 +149,7 @@ u32 StrLenCapped(const char* s, u32 cap)
 // there is no NotifyMouseInput and no AppButton.
 //
 // Carve-outs: none. The full toast chrome composes through the
-// WidgetGroup — the per-frame ttl decrement + headless-fb early
+// WidgetGroup — the expiry check + headless-fb early
 // exit stay in NotifyRedraw since they are state mechanics, not
 // paint.
 
@@ -277,8 +295,18 @@ void NotifyShowKind(const char* text, NotifyKind kind)
     NotifyShowKindFor(text, kind, kNotifyDefaultTtlTicks);
 }
 
+void NotifyMuteTask(u64 task_id)
+{
+    __atomic_store_n(&g_muted_task, task_id, __ATOMIC_RELEASE);
+}
+
 void NotifyShowKindFor(const char* text, NotifyKind kind, u32 ttl_ticks)
 {
+    const u64 muted = __atomic_load_n(&g_muted_task, __ATOMIC_ACQUIRE);
+    if (muted != 0 && muted == duetos::sched::CurrentTaskId())
+    {
+        return;
+    }
     if (text == nullptr || text[0] == '\0' || ttl_ticks == 0)
     {
         const bool was_active = (g_toast.ttl > 0 && g_toast.len > 0);
@@ -299,6 +327,7 @@ void NotifyShowKindFor(const char* text, NotifyKind kind, u32 ttl_ticks)
     g_toast.text[n] = '\0';
     g_toast.len = n;
     g_toast.ttl = ttl_ticks;
+    g_toast.expire_tick = arch::TimerTicks() + static_cast<u64>(ttl_ticks) * arch::kTickFrequencyHz;
     g_toast.kind = kind;
     const bool pushed = HistoryPush(g_toast.text, n, kind);
     // UI sound cue — gated on `pushed` so a service that keeps
@@ -387,22 +416,50 @@ void NotifyScrubAll()
 
 bool NotifyIsActive()
 {
-    return g_toast.ttl > 0 && g_toast.len > 0;
+    return g_toast.ttl > 0 && g_toast.len > 0 && arch::TimerTicks() < g_toast.expire_tick;
+}
+
+bool NotifyNeedsCompose()
+{
+    return g_toast_painted || NotifyIsActive();
+}
+
+bool NotifyContains(u32 x, u32 y)
+{
+    return x >= g_toast_box.x && x - g_toast_box.x < g_toast_box.w && y >= g_toast_box.y &&
+           y - g_toast_box.y < g_toast_box.h;
+}
+
+void NotifyDismiss()
+{
+    g_toast.ttl = 0;
+    g_toast.len = 0;
+    g_toast.text[0] = '\0';
+    g_toast_box = {};
+    FramebufferDropSnapshot();
 }
 
 void NotifyRedraw()
 {
+    g_toast_painted = false;
+    g_toast_box = {};
     if (g_toast.ttl == 0 || g_toast.len == 0)
     {
+        return;
+    }
+    if (!NotifyIsActive())
+    {
+        // Expired since the last compose. The lifetime is a tick deadline: a
+        // drag composes a hundred times a second, an idle desktop hardly ever.
+        g_toast.ttl = 0;
+        g_toast.len = 0;
+        g_toast.text[0] = '\0';
+        FramebufferDropSnapshot();
         return;
     }
     const auto fb = FramebufferGet();
     if (fb.width == 0 || fb.height == 0)
     {
-        // Decrement the TTL anyway so a head-less compose still
-        // ages the toast — matches the user expectation that "3
-        // seconds" is wall-clock, not paint count.
-        --g_toast.ttl;
         return;
     }
 
@@ -418,10 +475,10 @@ void NotifyRedraw()
         const NotifyToastLayout layout = ComputeNotifyToastLayout(fb.width, fb.height, tb_h, text_w, text_h, true);
         if (!layout.valid)
         {
-            --g_toast.ttl;
             return;
         }
 
+        g_toast_box = {layout.box_x, layout.box_y, layout.box_w, layout.box_h};
         const u32 stripe_rgb = NotifyCategoryAccentRgb(g_toast.kind, pal);
         const u32 max_r = ((layout.box_w < layout.box_h) ? layout.box_w : layout.box_h) / 2u;
         const u32 radius = (pal.corner_radius > 10u ? 10u : pal.corner_radius);
@@ -457,6 +514,7 @@ void NotifyRedraw()
         BindNotifyOnce();
         RebindNotifyBounds(layout.box_x, layout.box_y, layout.box_w, layout.box_h, layout.text_x, layout.text_y,
                            layout.text_w, layout.text_h, pal.surface_rgb, pal.border_rgb, pal.ink_rgb);
+        g_toast_painted = true;
     }
     else
     {
@@ -468,34 +526,33 @@ void NotifyRedraw()
         const u32 margin = 8;
         if (box_w + margin > fb.width)
         {
-            --g_toast.ttl;
             return;
         }
         const u32 box_x = fb.width - box_w - margin;
         const u32 baseline = (fb.height > tb_h) ? fb.height - tb_h : 0;
         const u32 box_y = (baseline > box_h + margin) ? baseline - box_h - margin : 0;
+        g_toast_box = {box_x, box_y, box_w, box_h};
 
         // Background panel: severity-driven (Info uses theme accent;
         // Warning / Error / Success use fixed swatches that read as
         // "system chrome" but visually distinct from neutral status).
         const u32 panel_rgb = KindPanelRgb(g_toast.kind, th.taskbar_accent);
+        // The theme's banner ink is not chosen for this panel: High Contrast
+        // has white ink and a yellow accent, and the fixed swatches are dark
+        // under a light theme's dark ink. Kept only where it reaches 4.5:1
+        // on the panel; a luma difference let white on Duet Classic's teal
+        // through at 1.86:1.
+        const u32 ink_rgb = PickReadableInk(th.banner_fg, panel_rgb, panel_rgb);
 
         BindNotifyOnce();
         const u32 text_x = box_x + padding_x;
         const u32 text_y = box_y + padding_y;
         RebindNotifyBounds(box_x, box_y, box_w, box_h, text_x, text_y, text_w, box_h - 2 * padding_y, panel_rgb,
-                           th.window_border, th.banner_fg);
+                           th.window_border, ink_rgb);
 
         Compose compose_ctx{};
         g_notify.PaintAll(compose_ctx);
-    }
-
-    --g_toast.ttl;
-    if (g_toast.ttl == 0)
-    {
-        g_toast.len = 0;
-        g_toast.text[0] = '\0';
-        FramebufferDropSnapshot();
+        g_toast_painted = true;
     }
 }
 

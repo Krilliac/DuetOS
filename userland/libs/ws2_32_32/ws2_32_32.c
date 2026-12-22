@@ -10,6 +10,7 @@ typedef void* HANDLE;
 #define INVALID_SOCKET (~(SOCKET)0)
 #define SOCKET_ERROR (-1)
 
+#ifndef DUETOS_WS2_32_32_HOST_TEST /* host tests supply the ws2op* trampolines */
 /* Six-arg syscall trampoline for SYS_SOCKET_OP (153). i386 calling
  * convention (Linux): eax = nr, ebx/ecx/edx/esi/edi/ebp = args.
  * ebp cannot be named as an asm constraint when a frame pointer is live,
@@ -49,7 +50,31 @@ static int ws2op2(int op, int a1, int a2)
     return rv;
 }
 
+static void ws2_sleep_ms(unsigned int ms)
+{
+    int rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"(19 /* SYS_SLEEP_MS */), "b"(ms) : "memory");
+    (void)rv;
+}
+#endif
+
 static int g_wsa_last_error = 0;
+
+/* winsock2.h WSADATA, 32-bit member order (strings before the counts).
+ * The vendor pointer is spelled as its 4-byte PE32 width. */
+typedef struct
+{
+    USHORT wVersion;
+    USHORT wHighVersion;
+    char szDescription[257];
+    char szSystemStatus[129];
+    USHORT iMaxSockets;
+    USHORT iMaxUdpDg;
+    unsigned int lpVendorInfo;
+} WS2_WSADATA32;
+_Static_assert(sizeof(WS2_WSADATA32) == 400 && __builtin_offsetof(WS2_WSADATA32, iMaxSockets) == 390 &&
+                   __builtin_offsetof(WS2_WSADATA32, lpVendorInfo) == 396,
+               "PE32 WSADATA layout");
 
 __declspec(dllexport) INT __stdcall WSAStartup(USHORT req_ver, void* wsa_data)
 {
@@ -57,7 +82,7 @@ __declspec(dllexport) INT __stdcall WSAStartup(USHORT req_ver, void* wsa_data)
     if (wsa_data != (void*)0)
     {
         unsigned char* p = (unsigned char*)wsa_data;
-        for (int i = 0; i < 408; ++i)
+        for (unsigned i = 0; i < sizeof(WS2_WSADATA32); ++i)
             p[i] = 0;
         p[0] = (unsigned char)(req_ver & 0xFF);
         p[1] = (unsigned char)((req_ver >> 8) & 0xFF);
@@ -141,14 +166,16 @@ __declspec(dllexport) INT __stdcall recv(SOCKET s, void* buf, INT len, INT flags
 __declspec(dllexport) INT __stdcall sendto(SOCKET s, const void* buf, INT len, INT flags, const void* addr, INT cb)
 {
     (void)flags;
-    return ws2op5(6 /* kSockOpSendto */, (int)s, (int)(unsigned long)buf, len, (int)(unsigned long)addr, cb);
+    int rv = ws2op5(6 /* kSockOpSendto */, (int)s, (int)(unsigned long)buf, len, (int)(unsigned long)addr, cb);
+    return rv < 0 ? SOCKET_ERROR : rv;
 }
 
 __declspec(dllexport) INT __stdcall recvfrom(SOCKET s, void* buf, INT len, INT flags, void* addr, INT* cb)
 {
     (void)flags;
-    return ws2op5(7 /* kSockOpRecvfrom */, (int)s, (int)(unsigned long)buf, len, (int)(unsigned long)addr,
-                  (int)(unsigned long)cb);
+    int rv = ws2op5(7 /* kSockOpRecvfrom */, (int)s, (int)(unsigned long)buf, len, (int)(unsigned long)addr,
+                    (int)(unsigned long)cb);
+    return rv < 0 ? SOCKET_ERROR : rv;
 }
 
 __declspec(dllexport) INT __stdcall shutdown(SOCKET s, INT how)
@@ -157,45 +184,166 @@ __declspec(dllexport) INT __stdcall shutdown(SOCKET s, INT how)
     return rv < 0 ? SOCKET_ERROR : 0;
 }
 
+/* The options the kernel maps, as in the x64 ws2_32: SO_KEEPALIVE, SO_REUSEADDR, SO_SNDTIMEO, SO_RCVTIMEO at
+ * SOL_SOCKET and TCP_NODELAY at IPPROTO_TCP. Anything else is accepted and ignored. */
+static int ws2_opt_is_mapped(INT lvl, INT opt)
+{
+    if (lvl == 0xFFFF)
+        return opt == 0x0008 || opt == 0x0004 || opt == 0x1005 || opt == 0x1006;
+    return lvl == 6 && opt == 0x0001;
+}
+
 __declspec(dllexport) INT __stdcall setsockopt(SOCKET s, INT lvl, INT opt, const void* v, INT vl)
 {
-    (void)s;
-    (void)lvl;
-    (void)opt;
-    (void)v;
-    (void)vl;
-    return 0; /* accept-and-ignore */
+    if (!ws2_opt_is_mapped(lvl, opt))
+        return 0;
+    if (v == 0 || vl < 1)
+        return SOCKET_ERROR;
+    const INT val = (vl >= (INT)sizeof(INT)) ? *(const INT*)v : (INT)(*(const unsigned char*)v);
+    return ws2op5(19 /* kSockOpSetOpt */, (int)s, lvl, opt, val, 0) < 0 ? SOCKET_ERROR : 0;
 }
 
 __declspec(dllexport) INT __stdcall getsockopt(SOCKET s, INT lvl, INT opt, void* v, INT* vl)
 {
-    (void)s;
-    (void)lvl;
-    (void)opt;
-    (void)v;
-    if (vl)
-        *vl = 0;
+    if (!ws2_opt_is_mapped(lvl, opt))
+    {
+        if (vl)
+            *vl = 0;
+        return 0;
+    }
+    if (v == 0 || vl == 0 || *vl < (INT)sizeof(INT))
+        return SOCKET_ERROR;
+    const int rv = ws2op5(20 /* kSockOpGetOpt */, (int)s, lvl, opt, 0, 0);
+    /* Only -errno is a failure: a timeout read-back is a DWORD and may have the top bit set. */
+    if (rv < 0 && rv >= -4095)
+        return SOCKET_ERROR;
+    *(INT*)v = rv;
+    *vl = (INT)sizeof(INT);
     return 0;
 }
 
-__declspec(dllexport) INT __stdcall select(INT nfds, void* rfd, void* wfd, void* efd, const void* tv)
+/* PE32 fd_set: SOCKET is UINT_PTR (4 bytes), so fd_array starts at +4. */
+#define WS2_FDSET_MAX 64
+typedef struct
 {
-    (void)nfds;
-    (void)rfd;
-    (void)wfd;
-    (void)efd;
-    (void)tv;
-    return 0; /* timeout */
-}
+    unsigned int fd_count;
+    SOCKET fd_array[WS2_FDSET_MAX];
+} WS2_FD_SET32;
+_Static_assert(__builtin_offsetof(WS2_FD_SET32, fd_array) == 4 && sizeof(WS2_FD_SET32) == 260, "PE32 fd_set layout");
 
-__declspec(dllexport) INT __stdcall __WSAFDIsSet(unsigned long long s, void* set)
+/* FD_* readiness bits of kSockOpPollEvents. */
+#define WS2_FD_READ 0x01
+#define WS2_FD_WRITE 0x02
+#define WS2_FD_ACCEPT 0x08
+#define WS2_FD_CONNECT 0x10
+#define WS2_FD_CLOSE 0x20
+#define WSAEINVAL 10022
+
+static unsigned int ws2_fdset_count(const WS2_FD_SET32* set)
 {
     if (!set)
         return 0;
-    unsigned int count = *(unsigned int*)set;
-    unsigned long long* arr = (unsigned long long*)((unsigned char*)set + 8);
+    return set->fd_count > WS2_FDSET_MAX ? WS2_FDSET_MAX : set->fd_count;
+}
+
+static unsigned int ws2_poll_events(SOCKET s)
+{
+    const int rv = ws2op1(14 /* kSockOpPollEvents */, (int)s);
+    return rv < 0 ? 0u : (unsigned int)rv;
+}
+
+/* One poll pass: record each socket's readiness and count the wanted ones. */
+static INT ws2_fdset_probe(const WS2_FD_SET32* set, unsigned int* probe, unsigned int want)
+{
+    INT ready = 0;
+    const unsigned int n = ws2_fdset_count(set);
+    for (unsigned int i = 0; i < n; ++i)
+    {
+        probe[i] = ws2_poll_events(set->fd_array[i]);
+        if (probe[i] & want)
+            ++ready;
+    }
+    return ready;
+}
+
+/* Leave only the ready sockets in the set, as select() reports them. */
+static void ws2_fdset_filter(WS2_FD_SET32* set, const unsigned int* probe, unsigned int want)
+{
+    if (!set)
+        return;
+    const unsigned int n = ws2_fdset_count(set);
+    unsigned int kept = 0;
+    for (unsigned int i = 0; i < n; ++i)
+    {
+        if (probe[i] & want)
+            set->fd_array[kept++] = set->fd_array[i];
+    }
+    set->fd_count = kept;
+}
+
+/* Same contract as the PE32+ select: 10 ms poll cadence up to the timeout,
+ * NULL timeval blocks, exceptfds always comes back empty. timeval is two
+ * 32-bit longs; the millisecond math saturates and stays 32-bit because this
+ * DLL links without the 64-bit division helpers. */
+__declspec(dllexport) INT __stdcall select(INT nfds, void* rfd, void* wfd, void* efd, const void* tv)
+{
+    (void)nfds; /* Winsock ignores it */
+    WS2_FD_SET32* rd = (WS2_FD_SET32*)rfd;
+    WS2_FD_SET32* wr = (WS2_FD_SET32*)wfd;
+    WS2_FD_SET32* ex = (WS2_FD_SET32*)efd;
+    if (ws2_fdset_count(rd) + ws2_fdset_count(wr) + ws2_fdset_count(ex) == 0)
+    {
+        g_wsa_last_error = WSAEINVAL;
+        return SOCKET_ERROR;
+    }
+    int timeout_ms = -1; /* infinite */
+    if (tv)
+    {
+        const int sec = ((const int*)tv)[0];
+        const int usec = ((const int*)tv)[1];
+        if (sec < 0 || usec < 0)
+            timeout_ms = 0;
+        else if (sec >= 2000000)
+            timeout_ms = 2000000000;
+        else
+            timeout_ms = sec * 1000 + (int)(((unsigned int)usec + 999u) / 1000u);
+    }
+
+    const unsigned int read_mask = WS2_FD_READ | WS2_FD_ACCEPT | WS2_FD_CLOSE;
+    const unsigned int write_mask = WS2_FD_WRITE | WS2_FD_CONNECT;
+    unsigned int rprobe[WS2_FDSET_MAX];
+    unsigned int wprobe[WS2_FDSET_MAX];
+    int elapsed_ms = 0;
+    for (;;)
+    {
+        const INT ready = ws2_fdset_probe(rd, rprobe, read_mask) + ws2_fdset_probe(wr, wprobe, write_mask);
+        if (ready > 0 || (timeout_ms >= 0 && elapsed_ms >= timeout_ms))
+        {
+            ws2_fdset_filter(rd, rprobe, read_mask);
+            ws2_fdset_filter(wr, wprobe, write_mask);
+            if (ex)
+                ex->fd_count = 0;
+            return ready;
+        }
+        int step = 10;
+        if (timeout_ms >= 0)
+        {
+            /* Counted only against a timeout: a wait without one may last
+             * longer than an int of milliseconds. */
+            if (timeout_ms - elapsed_ms < step)
+                step = timeout_ms - elapsed_ms;
+            elapsed_ms += step;
+        }
+        ws2_sleep_ms((unsigned int)step);
+    }
+}
+
+__declspec(dllexport) INT __stdcall __WSAFDIsSet(SOCKET s, void* set)
+{
+    const WS2_FD_SET32* fds = (const WS2_FD_SET32*)set;
+    const unsigned int count = ws2_fdset_count(fds);
     for (unsigned int i = 0; i < count; ++i)
-        if (arr[i] == s)
+        if (fds->fd_array[i] == s)
             return 1;
     return 0;
 }
@@ -220,6 +368,9 @@ __declspec(dllexport) DWORD __stdcall ntohl(DWORD v)
     return htonl(v);
 }
 
+/* Returns the address with its bytes in network order (first octet lowest).
+ * GAP: the classful and octal / hex forms inet_addr also accepts are refused -
+ * add when a PE is seen passing one. */
 __declspec(dllexport) DWORD __stdcall inet_addr(const char* s)
 {
     if (!s)
@@ -253,7 +404,7 @@ __declspec(dllexport) DWORD __stdcall inet_addr(const char* s)
     }
     if (idx != 4)
         return 0xFFFFFFFFu;
-    return (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3];
+    return parts[0] | (parts[1] << 8) | (parts[2] << 16) | (parts[3] << 24);
 }
 
 __declspec(dllexport) const char* __stdcall inet_ntoa(DWORD addr)
@@ -324,7 +475,11 @@ __declspec(dllexport) void* __stdcall gethostbyname(const char* n)
     g_host_name[i] = 0;
     int rv = ws2op2(12 /* kSockOpResolveA */, (int)(unsigned long)g_host_name, (int)(unsigned long)&g_addr_be);
     if (rv < 0)
+    {
+        /* No answer (-ETIMEDOUT) and a busy or failing resolver (-EAGAIN) say nothing about the name. */
+        g_wsa_last_error = (rv == -11 || rv == -110) ? 11002 /* WSATRY_AGAIN */ : 11001 /* WSAHOST_NOT_FOUND */;
         return 0;
+    }
     g_addr_list[0] = (char*)&g_addr_be;
     g_addr_list[1] = 0;
     g_hostent.h_name = g_host_name;

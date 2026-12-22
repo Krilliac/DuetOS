@@ -4,9 +4,9 @@
  * Freestanding Windows PE64 consumer for DuetOS's PE <-> ELF kernel-pipe
  * interop proof (Direction 1: Linux ELF stdout -> KPipe -> Windows PE stdin).
  *
- * Imports strictly kernel32.dll (GetStdHandle, ReadFile, WriteFile,
- * CloseHandle, ExitProcess) — zero Linux or kernel coupling. Reads
- * STD_INPUT_HANDLE until EOF, verifies exact header + 5120-byte binary
+ * Imports strictly kernel32.dll (GetStdHandle, ReadFile, GetLastError,
+ * WriteFile, CloseHandle, ExitProcess) — zero Linux or kernel coupling. Reads
+ * STD_INPUT_HANDLE to its end, verifies exact header + 5120-byte binary
  * payload + FNV-1a checksum + byte count, emits
  * `[pe-elf-interop] linux-to-win32: PASS` on stdout, and exits 0.
  */
@@ -20,10 +20,12 @@ typedef unsigned long long ULONG_PTR;
 #define STD_INPUT_HANDLE ((DWORD)0xFFFFFFF6u)
 #define STD_OUTPUT_HANDLE ((DWORD)0xFFFFFFF5u)
 #define INVALID_HANDLE_VAL ((HANDLE)(ULONG_PTR)0xFFFFFFFFFFFFFFFFULL)
+#define ERROR_BROKEN_PIPE ((DWORD)109u)
 
 __declspec(dllimport) HANDLE __stdcall GetStdHandle(DWORD nStdHandle);
 __declspec(dllimport) BOOL __stdcall ReadFile(HANDLE hFile, void* lpBuffer, DWORD nNumberOfBytesToRead,
                                               DWORD* lpNumberOfBytesRead, void* lpOverlapped);
+__declspec(dllimport) DWORD __stdcall GetLastError(void);
 __declspec(dllimport) BOOL __stdcall WriteFile(HANDLE hFile, const void* lpBuffer, DWORD nNumberOfBytesToWrite,
                                                DWORD* lpNumberOfBytesWritten, void* lpOverlapped);
 __declspec(dllimport) BOOL __stdcall CloseHandle(HANDLE hObject);
@@ -64,13 +66,19 @@ void _start(void)
         const BOOL ok = ReadFile(hIn, buf, (DWORD)sizeof(buf), &got, (void*)0);
         if (!ok)
         {
+            /* The end of a pipe is a failed read: the Linux ELF writer has
+             * closed fd 1 and everything it wrote has been read. */
+            if (GetLastError() == ERROR_BROKEN_PIPE)
+            {
+                break;
+            }
             (void)CloseHandle(hIn);
             write_str(hOut, "[pe-elf-interop] linux-to-win32: FAIL (ReadFile error)\n");
             ExitProcess(11u);
         }
         if (got == 0u)
         {
-            break; /* Clean EOF once Linux ELF writer closes fd 1. */
+            break; /* The end of a file, when stdin is not a pipe. */
         }
         duetos_interop_verifier_feed(&verifier, buf, (unsigned int)got);
     }

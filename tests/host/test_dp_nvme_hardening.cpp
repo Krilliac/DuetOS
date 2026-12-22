@@ -292,10 +292,10 @@ bool NvmePanicBypassLocks()
     return false;
 }
 
-void EnablePciBusMaster(pci::DeviceAddress addr)
+void EnablePciDecode(pci::DeviceAddress addr)
 {
     const u32 cmd_status = pci::PciConfigRead32(addr, 0x04);
-    pci::PciConfigWrite32(addr, 0x04, (cmd_status & 0xFFFFu) | kPciCmdMmio | kPciCmdBusMaster);
+    pci::PciConfigWrite32(addr, 0x04, (cmd_status & 0xFFFFu) | kPciCmdMmio);
 }
 
 alignas(4096) u8 g_io_buf[kIoBufPages * 4096];
@@ -303,6 +303,7 @@ alignas(4096) u8 g_io_buf[kIoBufPages * 4096];
 bool ResetAndEnable(Controller& ctrl)
 {
     ++g_reset_enable_calls;
+    pci::PciConfigWrite32(ctrl.pci_addr, 0x04, kPciCmdMmio | kPciCmdBusMaster); // as production, once RDY=0
     ctrl.admin.sq_phys = 0x10000u;
     ctrl.admin.cq_phys = 0x11000u;
     Reg32(ctrl, kRegCc) = kCcEnable;

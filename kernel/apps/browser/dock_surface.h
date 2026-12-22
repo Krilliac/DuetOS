@@ -1,5 +1,6 @@
 #pragma once
 
+#include "apps/browser/tokens.h"
 #include "drivers/video/app_widgets/widget.h" // Rect
 #include "util/types.h"
 
@@ -66,8 +67,12 @@ constexpr duetos::u32 kDockHeaderBtnH = 18;
 struct DockSurface
 {
     DockMode mode = DockMode::Hidden;
-    DockEdge edge = DockEdge::None;      // valid when mode == Docked
-    Rect floatRect{};                    // valid when mode == Floating (client space)
+    DockEdge edge = DockEdge::None; // valid when mode == Docked
+    // The floating panel, x / y counted from the client's top-left corner, so
+    // it moves with its window. Not clamped here: SurfaceRect fits it into the
+    // client it is asked about, so a window that shrinks and grows again gives
+    // the panel its size back. w == 0 or h == 0: never floated yet.
+    Rect floatRect{};
     bool dragging = false;               // header drag in progress
     DockEdge hoverEdge = DockEdge::None; // ghost-preview edge while dragging (None = no snap)
     duetos::u32 sidePct = kDockSidePct;
@@ -86,7 +91,8 @@ struct DockSurface
     // If currently Hidden, summons Floating first.
     void ToggleDockFloat(const Rect& client, DockEdge preferredEdge = DockEdge::Right);
 
-    // Header drag lifecycle. `cx,cy` are the cursor in client space.
+    // Header drag lifecycle. `cx,cy` are the cursor, in the same (screen)
+    // coordinates as `client`.
     void DragBegin();
     void DragUpdate(const Rect& client, duetos::u32 cx, duetos::u32 cy);
     void DragEnd(const Rect& client);
@@ -190,6 +196,58 @@ struct DownloadLog
 // Format a byte count into a short human-readable ASCII string ("0 B", "512 B",
 // "1.5 KB", "2.0 MB") using pure integer math (zero floating-point).
 void FormatDownloadBytes(duetos::u32 bytes, char* out, duetos::u32 cap);
+
+// ---------------------------------------------------------------------------
+// Interactive Assistant (`✦ Ask`) dock panel layout, hit-testing & paint.
+// ---------------------------------------------------------------------------
+
+struct AssistantPageContext;
+struct AssistantSession;
+
+constexpr duetos::u32 kAssistantFloatWidthPct = 48;
+constexpr duetos::u32 kAssistantFloatHeightPct = 76;
+constexpr duetos::u32 kAssistantFloatMinW = 300;
+constexpr duetos::u32 kAssistantFloatMinH = 236;
+constexpr duetos::u32 kAssistantChipCount = 4;
+constexpr duetos::u32 kAssistantChipBarH = 24;
+constexpr duetos::u32 kAssistantInputBarH = 30;
+constexpr duetos::u32 kAssistantLineH = 13;
+
+enum class AssistantHitKind : duetos::u8
+{
+    None = 0,
+    Close = 1,
+    ToggleDock = 2,
+    DragBar = 3,
+    Chip = 4,
+    Transcript = 5,
+    Scrollbar = 6,
+    InputBox = 7,
+    SendBtn = 8,
+    Body = 9,
+};
+
+struct AssistantHit
+{
+    AssistantHitKind kind = AssistantHitKind::None;
+    duetos::u32 chipIndex = 0; // valid when kind == Chip
+};
+
+Rect AssistantChipBarRect(const Rect& surface);
+Rect AssistantChipRect(const Rect& surface, duetos::u32 chipIndex);
+Rect AssistantInputPillRect(const Rect& surface);
+Rect AssistantSendBtnRect(const Rect& surface);
+Rect AssistantTranscriptRect(const Rect& surface);
+Rect AssistantScrollbarRect(const Rect& surface, bool hasOverflow);
+duetos::u32 AssistantVisibleLines(const Rect& surface);
+duetos::u32 AssistantMaxCharsPerLine(const Rect& surface, bool hasOverflow);
+AssistantHit AssistantHitTest(const DockSurface& dock, const Rect& client, duetos::u32 cx, duetos::u32 cy,
+                              bool hasScrollOverflow = false);
+
+// Kernel framebuffer painter for the Assistant dock surface (defined in assistant_paint.cpp).
+void PaintAssistantDockSurface(const DockSurface& dock, AssistantSession& session, const AssistantPageContext& ctx,
+                               const Rect& body, const tokens::BrowserPalette& pal, bool inputFocused,
+                               const AssistantHit& hoverHit);
 
 // Boot self-test (registered in boot_bringup.cpp).
 void DockSurfaceSelfTest();

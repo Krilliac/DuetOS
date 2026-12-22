@@ -616,9 +616,24 @@ void TestJsEngineIntegration()
     CHECK_JS("'ab cd'.replace(/\\b/g, '|');", "|ab| |cd|");
     CHECK_JS("'\xF0\x9F\x98\x80'.replace(/$/gu, '-');", "\xF0\x9F\x98\x80-");
 
-    // Byte-mode vs Unicode-mode \xFF escape semantics in JS.
+    // \xFF is the character U+00FF in a string and in a pattern, with and without `u`.
     CHECK_JS("/\\xFF/.test('\\xFF') + ',' + /\\xFF/u.test('\xC3\xBF') + ',' + /\\xFF/u.test('\\xFF');",
-             "true,true,false");
+             "true,true,true");
+    CHECK_JS("/^\\u00e9+$/.test('\xC3\xA9\xC3\xA9') + ',' + /\\xE9/.test('caf\xC3\xA9') + ',' + "
+             "/^\\\xC3\xA9$/.test('\xC3\xA9') + ',' + /\\xE9/.test('\xC3\xA8');",
+             "true,true,true,false");
+    // A byte in the middle of a character is not a character, seen from either side.
+    CHECK_JS(
+        "/\\xA0/.test('\\u00e0') + ',' + ('\\u00e0'.replace(/\\xA0/g, ' ') === '\\u00e0') + ',' + "
+        "'caf\\u00e9'.split(/\\xA9/).length + ',' + /\\x82/.test('\\u20ac') + ',' + /\\xAC/.test('\\u20ac') + ',' + "
+        "/\\x9F/.test('\\u{1F600}');",
+        "false,true,1,false,false,false");
+    CHECK_JS("/(?<=\\xC3)/.test('\\u00e9') + ',' + /(?<=\\xA9)/.test('\\u00e9') + ',' + /(?<=\\xE9)$/.test('\\u00e9');",
+             "false,false,true");
+    CHECK_JS("/\\xA0/.test('\\ud800') + ',' + /\\xED/.test('\\ud800');", "false,false");
+    CHECK_JS("'a\\xA0b'.replace(/\\xA0/g, ' ') + ',' + /\\xFF/.test('\xFF') + ',' + "
+             "/\\xA9/.test('\xC3\xA9\xA9') + ',' + /(?<=\\xFF)$/.test('\xFF');",
+             "a b,true,true,true");
 
     // Long alternation chain via RegExp constructor fails cleanly with Overflow (no stack overflow).
     CHECK_JS_ERR("new RegExp('|'.repeat(2000), 'u');", ErrorCode::Overflow);

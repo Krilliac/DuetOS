@@ -101,13 +101,17 @@ struct JsSymbol
 // as 2 units, a BMP code point (1..3 bytes) as 1. web/js/utf16.h maps
 // between unit indices and byte offsets; `unitLen`/`unitState` cache
 // the unit length (state 0 = not yet computed, 1 = pure ASCII so
-// units == bytes, 2 = non-ASCII and unitLen is valid).
+// units == bytes, 2 = non-ASCII and unitLen is valid). `seekUnit` /
+// `seekByte` remember the character last looked up in a non-ASCII string (its
+// first unit and first byte), so reading near it does not start over.
 struct JsString
 {
     const char* data; // arena-owned, NUL-terminated
     u32 len;          // BYTES (not code units)
     mutable u32 unitLen = 0;
     mutable u8 unitState = 0;
+    mutable u32 seekUnit = 0;
+    mutable u32 seekByte = 0;
 };
 
 // A closure: an AST function/arrow node + the lexical environment it
@@ -256,6 +260,10 @@ JsValue NumMul(const JsValue& a, const JsValue& b);
 JsValue NumDiv(const JsValue& a, const JsValue& b);
 JsValue NumMod(const JsValue& a, const JsValue& b);
 JsValue NumNeg(const JsValue& a);
+// `**` / Math.pow: exact while the result stays a safe integer.
+JsValue NumPow(const JsValue& base, const JsValue& exp);
+// ECMA-262 7.1.7 ToUint32 of a number (ToInt32 is the same bits as an i32).
+u32 NumToU32(const JsValue& v);
 
 // Number ordering: -1 a<b, 0 a==b, 1 a>b, 2 unordered (NaN).
 int NumCompare(const JsValue& a, const JsValue& b);

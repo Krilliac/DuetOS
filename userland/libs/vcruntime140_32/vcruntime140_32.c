@@ -6,7 +6,9 @@
  * handlers, and C++ exception / RTTI runtime helpers.
  */
 
+#include "../common/duet32_process_exit.h"
 #include "../common/duet32_syscall.h"
+#include "../common/duet_cxx_frame32.h"
 #include "../common/duet_cxx_throw32.h"
 #include "../common/duet_seh32.h"
 
@@ -174,39 +176,52 @@ __declspec(dllexport) int _except_handler4_common(ULONG* cookie, void* check_fn,
                                              (DUET32_CONTEXT*)ctx, disp);
 }
 
-// GAP: no C++ catch matching or destructor unwinding for PE32 yet. Returning 1
-// (ExceptionContinueSearch) is the correct answer for "this frame has no
-// handler", but it is also returned for frames that do have catch blocks.
-// _CxxThrowException (common/duet_cxx_throw32.h) now delivers the throw to the
-// SEH chain, so __try/__except frames see it.
-__declspec(dllexport) int __CxxFrameHandler3(void* rec, void* frame, void* ctx, void* disp)
+__attribute__((used)) int __cdecl vcrt32_cxx_frame_handler(DUET32_EXCEPTION_RECORD* rec, void* frame,
+                                                           DUET32_CONTEXT* ctx, void* disp,
+                                                           const DUET32_CXX_FUNC_INFO* func_info)
 {
-    (void)rec;
-    (void)frame;
-    (void)ctx;
     (void)disp;
-    return 1;
+    return duet_cxx32_frame_handler(rec, frame, ctx, func_info);
+}
+
+/* C++ frame personality. The per-function thunk the compiler emits passes
+ * FuncInfo* in EAX, next to the four ordinary SEH handler arguments. */
+__attribute__((naked)) __declspec(dllexport) int __CxxFrameHandler3(void* rec, void* frame, void* ctx, void* disp)
+{
+    __asm__("cld\n\t"
+            "pushl %eax\n\t"
+            "pushl 20(%esp)\n\t"
+            "pushl 20(%esp)\n\t"
+            "pushl 20(%esp)\n\t"
+            "pushl 20(%esp)\n\t"
+            "call _vcrt32_cxx_frame_handler\n\t"
+            "addl $20, %esp\n\t"
+            "ret");
 }
 
 __declspec(dllexport) void __stdcall _CxxThrowException(void* obj, const void* throw_info)
 {
+    if (!obj && !throw_info)
+        duet_cxx32_rethrow(); /* `throw;` */
     duet_cxx_throw32(obj, throw_info);
     __asm__ volatile("ud2" ::: "memory");
     __builtin_unreachable();
 }
 
+/* std::terminate for compiler-generated code (noexcept functions). */
+__declspec(dllexport) __attribute__((noreturn)) void __std_terminate(void)
+{
+    duet_seh32_terminate(DUET32_CXX_TERMINATE_CODE);
+}
+
 __declspec(dllexport) int _purecall(void)
 {
-    duet_syscall1(0 /* SYS_EXIT */, 3u);
-    __asm__ volatile("ud2" ::: "memory");
-    __builtin_unreachable();
+    duet32_process_exit(3u);
 }
 
 __declspec(dllexport) void __report_gsfailure(void)
 {
-    duet_syscall1(0 /* SYS_EXIT */, 0xC0000409u);
-    __asm__ volatile("ud2" ::: "memory");
-    __builtin_unreachable();
+    duet32_process_exit(0xC0000409u);
 }
 
 struct __std_exception_data32
@@ -278,22 +293,32 @@ __declspec(dllexport) const char* __std_type_info_name(void* data, void* list)
     return (const char*)data + 4;
 }
 
-static void* g_cur_exc = (void*)0;
-static void* g_cur_ctx = (void*)0;
-
+/* What the innermost running catch handles. Outside a catch both return a
+ * cell that reads as null; it is reset on every call because the caller may
+ * write through the pointer. */
 __declspec(dllexport) void** __current_exception(void)
 {
-    return &g_cur_exc;
+    static void* none;
+    DUET32_CXX_CATCH_GUARD* current = duet_cxx32_current_catch();
+    if (current)
+        return &current->Record;
+    none = (void*)0;
+    return &none;
 }
 
 __declspec(dllexport) void** __current_exception_context(void)
 {
-    return &g_cur_ctx;
+    static void* none;
+    DUET32_CXX_CATCH_GUARD* current = duet_cxx32_current_catch();
+    if (current)
+        return &current->Context;
+    none = (void*)0;
+    return &none;
 }
 
 __declspec(dllexport) int __uncaught_exceptions(void)
 {
-    return 0;
+    return duet_cxx32_uncaught_exceptions();
 }
 
 __declspec(dllexport) int __stdcall __vcrt_InitializeCriticalSectionEx(void* cs, ULONG spin, ULONG flags)

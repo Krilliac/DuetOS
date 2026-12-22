@@ -25,6 +25,10 @@ static_assert(alignof(DuetosUsbHidMouseField) == alignof(HidMouseField),
               "Rust HID mouse field ABI alignment drifted from the C++ wrapper");
 static_assert(__builtin_offsetof(DuetosUsbHidMouseField, bit_offset) == __builtin_offsetof(HidMouseField, bit_offset),
               "Rust HID mouse field ABI field drifted from the C++ wrapper");
+static_assert(__builtin_offsetof(DuetosUsbHidMouseField, is_absolute) == __builtin_offsetof(HidMouseField, is_absolute),
+              "Rust HID mouse field ABI field drifted from the C++ wrapper");
+static_assert(__builtin_offsetof(DuetosUsbHidMouseField, logical_max) == __builtin_offsetof(HidMouseField, logical_max),
+              "Rust HID mouse field ABI field drifted from the C++ wrapper");
 static_assert(sizeof(DuetosUsbHidMouseLayout) == sizeof(HidMouseLayout),
               "Rust HID mouse layout ABI drifted from the C++ wrapper");
 static_assert(alignof(DuetosUsbHidMouseLayout) == alignof(HidMouseLayout),
@@ -78,7 +82,10 @@ void CopyField(const DuetosUsbHidMouseField& src, HidMouseField& dst)
     dst.present = src.present;
     dst.is_signed = src.is_signed;
     dst.bit_size = src.bit_size;
+    dst.is_absolute = src.is_absolute;
     dst.bit_offset = src.bit_offset;
+    dst.logical_min = src.logical_min;
+    dst.logical_max = src.logical_max;
 }
 
 } // namespace
@@ -150,6 +157,17 @@ bool HidExtractMouseLayout(const u8* buf, u32 len, HidMouseLayout* out)
     CopyField(rustLayout.y, out->y);
     CopyField(rustLayout.wheel, out->wheel);
     CopyField(rustLayout.h_tilt, out->h_tilt);
+    return ok;
+}
+
+bool HidExtractKeyboardLayout(const u8* buf, u32 len, HidKeyboardLayout* out)
+{
+    if (out == nullptr)
+        return false;
+    DuetosUsbHidKeyboardLayout rust{};
+    const bool ok = duetos_usbhid_extract_keyboard_layout(buf, len, &rust);
+    *out = {rust.valid,         rust.has_report_ids, rust.key_report_id,   rust.led_present,
+            rust.led_report_id, rust.caps_lock_bit,  rust.led_report_bytes};
     return ok;
 }
 

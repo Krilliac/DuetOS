@@ -137,6 +137,15 @@ bool LoginDesktopBoundGeneration(u64* out_generation)
         *out_generation = 0;
     return false;
 }
+
+int g_follow_session_calls = 0;
+bool g_follow_session_result = false;
+
+bool LoginDesktopFollowSession()
+{
+    ++g_follow_session_calls;
+    return g_follow_session_result;
+}
 } // namespace duetos::core
 
 namespace duetos::arch
@@ -526,6 +535,15 @@ int g_kick_img_calls = 0;
 int g_follow_href_calls = 0;
 int g_restore_tab_calls = 0;
 int g_reload_calls = 0;
+// What waited for the fetch token (review R2-5): calls, and what they report.
+int g_pending_tab_calls = 0;
+int g_queued_start_calls = 0;
+int g_queued_starts_before_tab = -1;
+bool g_pending_tab_result = false;
+bool g_queued_start_result = false;
+char g_queued_nav[kUrlCap] = {};
+char g_notice[128] = {};
+bool g_new_tab_pending = false;
 
 void ResetBrowserHarness()
 {
@@ -552,6 +570,15 @@ void ResetBrowserHarness()
     g_follow_href_calls = 0;
     g_restore_tab_calls = 0;
     g_reload_calls = 0;
+    g_pending_tab_calls = 0;
+    g_queued_start_calls = 0;
+    g_queued_starts_before_tab = -1;
+    g_pending_tab_result = false;
+    g_queued_start_result = false;
+    g_queued_nav[0] = '\0';
+    g_new_tab_pending = false;
+    duetos::core::g_follow_session_calls = 0;
+    duetos::core::g_follow_session_result = false;
     duetos::drivers::video::g_dialog_dismiss_calls = 0;
     duetos::web::g_timer_return = 1;
     duetos::web::g_set_logout_in_timer = false;
@@ -569,6 +596,19 @@ void CompleteDeferredLogoutTeardownLocked()
     g_logout_teardown_pending = false;
     g_state.page_ctx = nullptr;
     g_state.page_doc = nullptr;
+}
+
+bool OpenPendingNewTabLocked()
+{
+    ++g_pending_tab_calls;
+    g_queued_starts_before_tab = g_queued_start_calls;
+    return g_pending_tab_result;
+}
+
+bool StartQueuedNavigationLocked()
+{
+    ++g_queued_start_calls;
+    return g_queued_start_result;
 }
 
 void Reload()
@@ -781,6 +821,76 @@ void TestBrowserDeferredLogoutBehavior()
     EXPECT_EQ(g_restore_tab_calls, 0);
 }
 
+// R2-5: the real BrowserTick is what starts an address or a tab that waited
+// for the fetch token. Never while a navigation owns it; the tab first.
+void TestBrowserTickStartsWhatWaitedForTheFetchToken()
+{
+    using namespace duetos::apps::browser;
+
+    ResetBrowserHarness();
+    g_state.fetch_in_flight = true;
+    g_pending_tab_result = true;
+    g_queued_start_result = true;
+    EXPECT_FALSE(BrowserTick(100));
+    EXPECT_EQ(g_pending_tab_calls, 0);
+    EXPECT_EQ(g_queued_start_calls, 0);
+
+    g_state.fetch_in_flight = false;
+    EXPECT_TRUE(BrowserTick(100));
+    EXPECT_EQ(g_pending_tab_calls, 1);
+    EXPECT_EQ(g_queued_start_calls, 1);
+    EXPECT_EQ(g_queued_starts_before_tab, 0);
+    EXPECT_EQ(g_relayout_calls, 0); // the old page's timers did not run this tick
+
+    // Either one alone is a change to repaint.
+    ResetBrowserHarness();
+    g_queued_start_result = true;
+    EXPECT_TRUE(BrowserTick(100));
+    EXPECT_EQ(g_queued_start_calls, 1);
+    EXPECT_EQ(g_relayout_calls, 0);
+    ResetBrowserHarness();
+    g_pending_tab_result = true;
+    EXPECT_TRUE(BrowserTick(100));
+    EXPECT_EQ(g_pending_tab_calls, 1);
+    EXPECT_EQ(g_relayout_calls, 0);
+
+    // Nothing waited: both were asked once and the tick went on to the page.
+    ResetBrowserHarness();
+    EXPECT_TRUE(BrowserTick(100));
+    EXPECT_EQ(g_pending_tab_calls, 1);
+    EXPECT_EQ(g_queued_start_calls, 1);
+    EXPECT_TRUE(g_relayout_calls > 0);
+
+    // The session is followed before anything that waited is started, and a
+    // session that changed meanwhile starts nothing (review R3-2). With nothing
+    // waiting the tick does not ask.
+    EXPECT_EQ(duetos::core::g_follow_session_calls, 0);
+    ResetBrowserHarness();
+    std::strcpy(g_queued_nav, "https://b.example");
+    g_queued_start_result = true;
+    EXPECT_TRUE(BrowserTick(100));
+    EXPECT_EQ(duetos::core::g_follow_session_calls, 1);
+    EXPECT_EQ(g_queued_start_calls, 1);
+    ResetBrowserHarness();
+    g_new_tab_pending = true;
+    g_pending_tab_result = true;
+    g_queued_start_result = true;
+    duetos::core::g_follow_session_result = true;
+    EXPECT_TRUE(BrowserTick(100));
+    EXPECT_EQ(duetos::core::g_follow_session_calls, 1);
+    EXPECT_EQ(g_pending_tab_calls, 0);
+    EXPECT_EQ(g_queued_start_calls, 0);
+
+    // A logout teardown that was waiting for the token too comes first.
+    ResetBrowserHarness();
+    g_logout_teardown_pending = true;
+    g_queued_start_result = true;
+    EXPECT_TRUE(BrowserTick(100));
+    EXPECT_EQ(g_teardown_calls, 1);
+    EXPECT_EQ(g_queued_start_calls, 0);
+    EXPECT_EQ(g_pending_tab_calls, 0);
+}
+
 void TestFatWriteAtomicBehavior()
 {
     using duetos::apps::user_scope::CheckExistingDocOwner;
@@ -924,7 +1034,7 @@ void TestRemainingSourceContracts()
     EXPECT_TRUE(Before(notes_save, "RecoverFatBackup(dst)", "CheckExistingDocOwner(dst, user)"));
 
     const std::string browser_src = ReadSrc("kernel/apps/browser.cpp");
-    const std::string save_bm = FuncBody(browser_src, "void SaveBookmarks()");
+    const std::string save_bm = FuncBody(browser_src, "bool SaveBookmarks()");
     EXPECT_TRUE(!save_bm.empty());
     EXPECT_TRUE(Before(save_bm, "RecoverFatBackup(dst)", "CheckExistingDocOwner(dst, user)"));
 
@@ -978,6 +1088,7 @@ int main()
 {
     TestCancelPendingDownloadBehavior();
     TestBrowserDeferredLogoutBehavior();
+    TestBrowserTickStartsWhatWaitedForTheFetchToken();
     TestFatWriteAtomicBehavior();
     TestNotesReplaceAllBehavior();
     TestFilesTrashSelectedPendingIdentityBehavior();

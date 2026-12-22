@@ -1,5 +1,6 @@
 #include "arch/x86_64/nmi_watchdog.h"
 
+#include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
 
@@ -128,8 +129,11 @@ void NmiWatchdogInit()
             return;
         s_unavail_emitted = true;
 
-        KLOG_WARN_2V("arch/nmi-watchdog", "perfmon unavailable — disabled", "version", u64(version), "width",
-                     u64(width));
+        // Expected in a VM without a virtual PMU. On real hardware it costs the
+        // hard-lockup detector, so it stays a warning there.
+        const core::LogLevel level = arch::IsEmulator() ? core::LogLevel::Info : core::LogLevel::Warn;
+        core::LogWith2Values(level, "arch/nmi-watchdog", "perfmon unavailable — disabled", "version", u64(version),
+                             "width", u64(width), __FILE__, __LINE__);
         SerialWrite("[nmi-watchdog] perfmon unavailable (version=");
         SerialWriteHex(u64(version));
         SerialWrite(" counters=");

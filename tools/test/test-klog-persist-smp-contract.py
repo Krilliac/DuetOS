@@ -92,9 +92,17 @@ class ConsumerContract(unittest.TestCase):
         self.assertIn("klog_pending::Dequeue", owned)
         self.assertNotIn("g_in_flush", PERSIST)
 
-    def test_drain_worker_polls_doorbell_in_process_context(self) -> None:
+    def test_drain_worker_sleeps_until_the_timer_sees_the_doorbell(self) -> None:
         worker = function_body(PERSIST, "void DrainWorkerMain(")
-        self.assertIn("SchedSleepTicks", worker)
+        # The sequence is sampled before the doorbell is taken, so a ring that
+        # lands in between ends the sleep at once instead of being slept on.
+        self.assertLess(worker.index("&g_drain_seq"), worker.index("TakeDrainRequest"))
+        self.assertIn("WaitQueueBlockIfSequenceUnchangedTimeoutCancellable", worker)
+        tick = function_body(PERSIST, "void DrainDoorbellTick(")
+        self.assertIn("DrainRequested", tick)
+        self.assertNotIn("TakeDrainRequest", tick)
+        self.assertNotIn("FlushAllAreas", tick)
+        self.assertLess(tick.index("&g_drain_seq"), tick.index("WaitQueueWakeAll"))
         self.assertIn("TakeDrainRequest", worker)
         self.assertIn("FlushAllAreas()", worker)
         install = function_body(PERSIST, "bool KlogPersistInstall(")

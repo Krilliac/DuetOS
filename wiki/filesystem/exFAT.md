@@ -9,7 +9,9 @@
 > recursive subdirectories up to depth 32: `mkdir` / `create` /
 > `in-place` / `append` / `truncate`). VFS-mounted read-only at
 > `/disk/exfat<N>` with multi-component path resolution for volumes the
-> ownership gate admits.
+> ownership gate admits; Linux and Win32 programs and the shell read files
+> there. The write functions are driver-level: only self-tests and host tests
+> call them.
 
 ## Overview
 
@@ -80,15 +82,17 @@ boot sector first and dispatch by signature.
 | `ExfatProbe(handle)`        | Sniff a block device; on `EXFAT` signature, parse the boot sector and root. |
 | `ExfatVolumeCount()`        | Live volume count.                                                          |
 | `ExfatVolumeByIndex(i)`     | Stable pointer to the `Volume` record for inspection.                       |
+| `ExfatVolumeInfo(i, epoch, out)` | Copy the mount epoch, block identity, root cluster and read-only flag of slot `i` under the driver lock. Epoch 0 takes the current mount. |
+| `Exfat{FindByPath,ReadAt,ReadPath,ListDir}Pinned(i, epoch, ...)` | The calls the VFS uses: they fail once slot `i` holds another mount. |
 | `ExfatScanAll()`            | Iterate every registered block handle and call `ExfatProbe`.               |
 | `ExfatRefreshVolume(index)` | Re-walk the root directory for registry slot `index` in place. Needed after mutating a volume through a caller-owned working copy (the mutation API takes `Volume*`, but `ExfatVolumeByIndex` only hands out `const Volume*`) — resyncs the registry's own cached listing before a reader (e.g. the VFS path) goes through it. |
 | `ExfatFindInRoot(v, name)`  | Look up a root entry by name; returns the cached `DirEntry` or nullptr.     |
-| `ExfatReadAt(v, e, off, out, len)` | Offset-aware read-only access (mirrors `fat32::Fat32ReadAt`); the VFS read-dispatch entry point. Fails closed (-1) on corrupt metadata — nonzero size with no valid first cluster, or a FAT chain that ends before `size_bytes` is satisfied — rather than returning something that looks like EOF or a short read. |
+| `ExfatReadAt(v, e, off, out, len)` | Offset-aware read-only access (mirrors `fat32::Fat32ReadAt`); for a volume the caller keeps mounted. Fails closed (-1) on corrupt metadata — nonzero size with no valid first cluster, or a FAT chain that ends before the written part of the file is satisfied — rather than returning something that looks like EOF or a short read. Disk is read only up to ValidDataLength; the rest of the file reads as zeros. |
 | `ExfatWriteInPlace(...)`    | Write `len` bytes at `offset` within an existing root file (FAT chain walk + flush). |
 | `ExfatAppendInRoot(...)`    | Append to a root file, extending the FAT chain, then flush.                 |
 | `ExfatCreateInRoot(...)`    | Create a new root file from a byte buffer, then flush.                      |
 | `ExfatTruncateInRoot(...)`  | Grow / shrink a root file's logical size (zero-fill on grow), then flush.   |
-| `ExfatFindByPath(v, path, out)` | Recursive case-insensitive path lookup across nested subdirectories (depth ≤ 32, cycle-checked, supports both FAT-chained and contiguous `NoFatChain=1` dirs). Backed directly by VFS `ExfatLookup`. |
+| `ExfatFindByPath(v, path, out)` | Recursive case-insensitive path lookup across nested subdirectories (depth ≤ 32, cycle-checked, supports both FAT-chained and contiguous `NoFatChain=1` dirs). |
 | `ExfatListDir(v, path, out, max)` | Enumerate root (`""`/`"/"`) or nested subdirectory entries across full multi-cluster chains. |
 | `ExfatMkdir(v, path)`       | Create a subdirectory on a DuetOS-owned writable volume (allocates/zeros cluster, updates parent StreamExtension on growth, rolls back on failure). |
 | `Exfat{Create,Append,Truncate}AtPath(...)` | Path-addressed file create, append, and truncate inside root or nested subdirectories (with `NoFatChain=1` FAT materialization on growth). |
@@ -100,6 +104,37 @@ buffer (`g_write_scratch`) serialised by `g_exfat_mutex` /
 `ExfatGuard` (`fs/exfat.cpp`) — a direct mirror of FAT32's
 `g_fat32_mutex` / `Fat32Guard` — since exFAT reads are now reachable
 from concurrent VFS callers.
+
+### Transfer and allocation cost
+
+- **File data moves in runs.** `TransferSpan` coalesces consecutive clusters
+  (a `NoFatChain` stream is one run) and `TransferRun` moves up to 64 KiB per
+  command straight to or from the caller's buffer; only a partial first or
+  last sector is read-modify-written through `g_write_scratch`. 64 KiB is what
+  the NVMe staging buffer accepts. A failed command is retried at 4 KiB and
+  then one sector, so a controller with a shorter limit works, and a failed
+  write leaves everything before the bad sector written and the rest
+  untouched. A buffer that is not 4-byte aligned moves 4 KiB per command.
+- **FAT sector cache and chain position.** The FAT sector used last stays in
+  memory (write-through), and the driver remembers where the last transfer
+  stopped in its chain, so a sequential reader does not re-walk it. Both are
+  dropped on mount, forget and `ExfatRefreshVolume`; the position also on
+  every FAT write. Both belong to the block generation of the volume and are
+  used only while it is the device's: a disk pulled and put back on the same
+  port keeps its handle, and may have been written elsewhere
+  (`test_exfat_device_change`; the volume itself is refused then, see
+  "Threading & Locking Model"). Code that changes the media
+  of a mounted volume behind the driver without a new generation must call
+  `ExfatRefreshVolume`.
+- **Allocator.** `AllocateRun` reads the bitmap up to 4 KiB at a time, scans it
+  by word from a per-device hint (first cluster that may be free; lowered on
+  every free, cleared on mount) and wraps once, over every cluster the bitmap
+  file describes. A free run is taken with one bitmap write and one write per
+  FAT sector.
+
+1 MiB contiguous on 4 KiB clusters costs 19 commands to read or overwrite;
+allocating 8 clusters with 10,000 in use took 80,052 reads and now stays under
+50 (`test_exfat_multisector`, `test_exfat_allocator`).
 
 ### Crash ordering
 
@@ -169,6 +204,23 @@ The high bit of the type byte distinguishes "in-use" (1) from
 "deleted" (0). The walker rejects every entry with the high bit
 clear.
 
+## Reading from programs
+
+- **Linux** `open` / `read` keep volume slot, mount epoch and path in the fd.
+- **Win32** `CreateFile` for reading works on `/disk/exfat<N>/...`
+  (`FsBackingKind::Exfat` in `file_route.cpp`). The handle keeps the same three
+  values, so after an unmount or a replaced volume reads fail instead of
+  reaching the new volume. A handle asked for read and write is opened
+  read-only, as on every read-only mount; write-only opens and directories are
+  refused. Child processes can inherit the handle.
+- **Shell** `cat` streams exFAT (also ext4 and NTFS) files of any size. The size
+  is the one the metadata claims, so `cat` checks for Ctrl+C before every piece,
+  on every file system, and ends when a pipe or drsh takes no more. When another
+  disk comes into the slot meanwhile, that is a read error.
+
+Host tests: `test_dp_file_route_security` (`exfat_open_and_read`),
+`test_shell_cat_foreign_rofs`.
+
 ## Known Limits / GAPs
 
 - **No POSIX mode or owner.** Linux `chmod` / `chown` on an exFAT object
@@ -184,7 +236,9 @@ clear.
   `tests/host/test_exfat_multisector.cpp`). The in-memory `Volume`
   registry still caches the first `kMaxDirEntries = 32` entries for
   quick inspection, while on-disk lookup and write operations traverse
-  the full root FAT chain (capped at `kMaxRootDirClusters = 1024`).
+  the full root FAT chain. Every directory walk ends after
+  `kMaxDirClusters = 1024` clusters or `kMaxDirBytes` (256 MiB, the format's
+  limit for a directory), whichever comes first.
 - **Subdirectory recursion & multi-component VFS landed (Wave 9).**
   `ExfatFindByPath`, `ExfatListDir`, `ExfatMkdir`, and
   `Exfat{Create,Append,Truncate}AtPath` walk and mutate arbitrary nested
@@ -203,32 +257,33 @@ clear.
 
 ## Threading & Locking Model
 
-All ops run in process context, polling-synchronous, and do not
-sleep across DMA. The read/write paths share three file-static
-scratch buffers: `g_scratch` (boot-sector probe only),
-`g_dir_scratch` (root-directory walk, used by probe and by the
-post-mutation snapshot refresh), and `g_write_scratch` (everything
-else — `ExfatReadAt` and the whole mutation API). `g_write_scratch`
-is serialised by `g_exfat_mutex` / the `ExfatGuard` RAII lock
-(`fs/exfat.cpp`) — a direct mirror of `fs/fat32.cpp`'s
-`g_fat32_mutex` / `Fat32Guard`: a sleep-capable `sched::Mutex`
-(class `kLockClassExfat`), recursive re-entry (the write path's
-internal nested calls, e.g. `ExfatAppendInRoot` → `ExfatWriteInPlace`),
-and a pre-scheduler bypass for `ExfatProbe`/`ExfatScanAll`, which run
-before the scheduler is online. This was added once `VfsBackend::Exfat`
-made `ExfatReadAt` reachable from concurrent ring-3 readers; before
-that, exFAT's only caller was the single-threaded boot self-test.
-`g_scratch` and `g_dir_scratch` are NOT guarded — both are still only
-touched from single-threaded boot-time contexts (`ExfatProbe` /
-`ExfatScanAll` / `ExfatRefreshVolume`), none of which run concurrently
-with each other today.
+All ops run in process context, polling-synchronous, and do not sleep
+across DMA. Three scratch buffers (`g_dir_scratch`, `g_set_scratch`,
+`g_write_scratch`), the volume registry, the FAT sector cache, the chain
+position and the allocation hints are guarded by `g_exfat_mutex` through
+`ExfatGuard`: a sleeping mutex, re-entrant for nested calls, bypassed only
+before the scheduler runs.
+
+A volume keeps the block generation it was mounted on
+(`Volume::block_generation`) and every read, write and flush names it. After
+the device behind the handle was detached or replaced, the volume only
+returns I/O errors, as FAT32 and DuetFS do; the caches are keyed by the
+generation too. It keeps its slot until it is unmounted, and mounting the
+handle again reads the new disk into another slot
+(`tests/host/test_exfat_stale_device.cpp`).
+
+An unmount empties the slot and the next mount can take it. Every mount draws a
+new epoch (`ExfatVolumeEpoch`); a resolved `VfsNode` carries it in
+`expected_mount_incarnation`, and every lookup, read and listing of that node
+fails when the slot has another epoch
+(`tests/host/test_vfs_remount_read.cpp`).
 
 ## Capability / Privilege Surface
 
-exFAT writes are gated by `kCapFsWrite`, reads by `kCapFsRead`. As
-with FAT32, the gate is enforced in the **syscall layer** — not in
-`kernel/fs/` — by `kernel/subsystems/linux/syscall_io.cpp`,
-`syscall_fs_mut.cpp`, `syscall_file.cpp`, and the Win32 `SyscallGate`.
+Write functions are driver-level and used only by self-tests and host
+tests; every ABI sees these volumes read-only. Programs can read these
+volumes through the Linux ABI only (gated by `kCapFsRead`); the kernel
+shell can also read them. A Win32 `CreateFile` on an exFAT file fails.
 See [`security/Capabilities.md`](../security/Capabilities.md).
 
 ## Reference
@@ -242,7 +297,8 @@ strings, and triad ordering.
 
 - [FAT32](FAT32.md) — sibling backend for ≤ 32 GiB volumes.
 - [VFS](VFS.md) — `VfsBackend::Exfat` is wired into the per-FsType
-  lookup vtable; reads dispatch through `ExfatReadAt`, root dir only.
+  lookup vtable; reads dispatch through `ExfatReadAtPinned`, and subdirectory
+  paths resolve.
 - [Mount Registry](Mount-Registry.md) — `FsType::Exfat` volumes
   auto-mount at `/disk/exfat<N>` (read-only) once the boot-tail
   `ExfatScanAll` probe admits them.

@@ -94,6 +94,17 @@ constinit u64 g_ring_tail = 0;
 // scheduler enqueue without SMP lost wakeups.
 constinit u64 g_ring_seq = 0;
 
+// The buttons of one input line (InputSource) around a capture
+// (PointerCaptureBegin). Guarded by g_ring_lock.
+struct CaptureButtons
+{
+    u8 told;   // down, as far as the reader knows
+    u8 held;   // of these, still down without a break since the capture began
+    u8 unseen; // went down during a capture: not a press for the reader, ever
+};
+constinit bool g_captured = false;
+constinit CaptureButtons g_capture_buttons[2] = {};
+
 // Per-packet IRQ-side state. Three bytes come in; we assemble them
 // and only push a complete packet onto the ring.
 constinit u8 g_packet_cursor = 0;
@@ -110,7 +121,8 @@ constinit duetos::sched::WaitQueue g_readers{};
 // arithmetic that SatU64 would freeze).
 constinit util::SatU64 g_irqs_seen = 0;
 constinit util::SatU64 g_packets_decoded = 0;
-constinit util::SatU64 g_bytes_dropped = 0;
+// Atomic: the IRQ handler counts resync bytes outside g_ring_lock.
+constinit util::SatAtomicU64 g_bytes_dropped = 0;
 
 // "Available" guard. Ps2MouseInit flips this true only after the
 // mouse ACKed its enable-reporting command. If init failed softly,
@@ -342,11 +354,31 @@ MousePacket DecodePacket(const u8* b)
     return p;
 }
 
+// False: the packet belongs to a capture and nobody gets it. True: it goes to
+// the reader, without the buttons that went down during a capture.
+bool CaptureLetsThroughLocked(MousePacket& p)
+{
+    CaptureButtons& b = g_capture_buttons[p.source == InputSource::Local ? 0 : 1];
+    if (g_captured)
+    {
+        b.held &= p.buttons;
+        b.unseen = static_cast<u8>(p.buttons & ~b.held);
+        return false;
+    }
+    b.unseen &= p.buttons;
+    p.buttons = static_cast<u8>(p.buttons & ~b.unseen);
+    b.told = p.buttons;
+    return true;
+}
+
 // Push a decoded packet onto g_ring under g_ring_lock. Returns true if
 // the ring was full and an oldest packet was discarded (caller logs
 // outside g_ring_lock so logging never nests under an IRQ spinlock).
-bool PushPacketLocked(const MousePacket& p)
+// Every pointer device ends up here, so a capture is decided here.
+bool PushPacketLocked(MousePacket p)
 {
+    if (!CaptureLetsThroughLocked(p))
+        return false;
     bool dropped = false;
     if (g_ring_head - g_ring_tail >= kRingSize)
     {
@@ -511,21 +543,9 @@ bool Ps2MouseControllerBringup()
 
 } // namespace
 
-// Namespace scope so the S3 resume path can reset it — see
-// Ps2MouseResume below.
+// Namespace scope so Ps2MouseShutdown can clear it: a restart and a wake from
+// sleep (Ps2InputResume) run the bring-up again.
 static constinit bool s_mouse_initialised = false;
-
-void Ps2MouseInit();
-
-void Ps2MouseResume()
-{
-    // Re-entry after ACPI S3: the aux channel lost power and the
-    // IOAPIC route was rebuilt masked, so the bring-up has to run
-    // again. Not the accidental second init the guard catches.
-    KASSERT(s_mouse_initialised, "drivers/ps2mouse", "Ps2MouseResume before Ps2MouseInit");
-    s_mouse_initialised = false;
-    Ps2MouseInit();
-}
 
 void Ps2MouseInit()
 {
@@ -661,6 +681,35 @@ void MouseInjectPacket(const MousePacket& p)
     // ps2kbd.cpp). Without this wake, headless / USB-HID / VirtIO /
     // DRSH / gui-fuzz pointer injection stalls forever as soon as
     // Ps2MouseReadPacket drains the ring once and blocks on g_readers.
+    duetos::sched::WaitQueueWakeOne(&g_readers);
+}
+
+void PointerCaptureBegin()
+{
+    sync::SpinLockGuard guard{g_ring_lock};
+    g_captured = true;
+    for (CaptureButtons& b : g_capture_buttons)
+        b.held = b.told;
+}
+
+void PointerCaptureEnd()
+{
+    {
+        sync::SpinLockGuard guard{g_ring_lock};
+        g_captured = false;
+        for (u32 line = 0; line < 2; ++line)
+        {
+            const CaptureButtons& b = g_capture_buttons[line];
+            if (b.held == b.told)
+                continue;
+            // A button that was down before the capture went up during it. The
+            // reader has to know, or a window sticks to the pointer.
+            MousePacket release{};
+            release.buttons = static_cast<u8>(b.held | b.unseen);
+            release.source = line == 0 ? InputSource::Local : InputSource::Remote;
+            (void)PushPacketLocked(release);
+        }
+    }
     duetos::sched::WaitQueueWakeOne(&g_readers);
 }
 

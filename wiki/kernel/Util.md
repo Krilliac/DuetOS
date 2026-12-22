@@ -34,7 +34,7 @@ the log, it does not belong here.
 | File | Purpose |
 |------|---------|
 | [`types.h`](../../kernel/util/types.h) | Fixed-width integer aliases (`u8..u64`, `i8..i64`, `uptr`, `usize`, `isize`). The kernel-wide naming convention. |
-| [`saturating.h`](../../kernel/util/saturating.h) | Saturating arithmetic — `SatAddU64`, `SatSubU64`, etc. Avoid wrap on counters. |
+| [`saturating.h`](../../kernel/util/saturating.h) | Saturating arithmetic: `SatAdd`, `SatSub`, `SatMul`, and counters that clamp instead of wrapping. `SatU8`..`SatU64` are for a counter that one lock or one CPU owns; `SatAtomicU64` (or `SatAtomicAdd` on a plain word) is for one that several CPUs change without a common lock. |
 | [`debug_assert.h`](../../kernel/util/debug_assert.h) | `DEBUG_ASSERT(cond)` (compile-out in release), `DEBUG_UNREACHABLE()`. |
 | [`build_config.h`](../../kernel/util/build_config.h) | Compile-time feature gates (`DUETOS_KLOG_COMPILE_FLOOR`, etc.). |
 | [`cache.h`](../../kernel/util/cache.h) | Cache-line size, alignment helpers, prefetch wrappers. |
@@ -68,9 +68,9 @@ rule (no `-1` / `nullptr` / `false` sentinels in new code).
 
 | File | Purpose |
 |------|---------|
-| [`string.h`](../../kernel/util/string.h) + `.cpp` | `StringLength`, `StringCat`, `StringEq`, `StringSplit`, format helpers. Kernel-safe — no syscalls. |
+| [`string.h`](../../kernel/util/string.h) + `.cpp` | `StrLen`, `StrEqual`, `StrEqualCaseInsensitive`, `AppendStr`, `MemcpyChecked` / `MemsetChecked` / `MemmoveChecked`. Kernel-safe — no syscalls. |
 | [`unicode.h`](../../kernel/util/unicode.h) + `.cpp` | UTF-8 ↔ UTF-32 encode/decode, validation. Used by every path that touches PE paths, file paths, registry strings. |
-| [`symbols.h`](../../kernel/util/symbols.h) / `symbols.cpp` / `symbols_stub.cpp` | Kernel symbol table lookup (`SymbolForAddress`, `AddressForSymbol`). Used by stack walkers, the inspect tool, GDB server. |
+| [`symbols.h`](../../kernel/util/symbols.h) / `symbols.cpp` / `symbols_stub.cpp` | Kernel symbol table lookup, address to symbol only (`ResolveAddress`, `WriteResolvedAddress`, `WriteAddressWithSymbol`). Used by stack walkers, the inspect tool, GDB server. |
 | [`datetime.h`](../../kernel/util/datetime.h) + `.cpp` | Gregorian ↔ Julian; ISO-8601 format/parse; broken-down time. Used by the clock app and log timestampers. |
 
 ### Compression and Image Codecs
@@ -80,21 +80,22 @@ rule (no `-1` / `nullptr` / `false` sentinels in new code).
 | [`deflate.h`](../../kernel/util/deflate.h) + `.cpp` | Raw DEFLATE inflate (RFC 1951). The base of PNG IDAT and gzip. |
 | [`gzip.h`](../../kernel/util/gzip.h) + `.cpp` | gzip + zlib container parsers wrapping DEFLATE. |
 | [`zip.h`](../../kernel/util/zip.h) + `.cpp` | In-memory ZIP reader (stored + deflate entries). `ZipExtractEntry` checks each entry's CRC-32 against the central directory and returns `CrcMismatch` on corruption; the self-test archive writer stores real CRCs (triage S18, 2026-12-19). |
-| [`png.h`](../../kernel/util/png.h) + `.cpp` | PNG decoder — palette + truecolour, 8/16-bit, alpha, interlace. Used by `imageview` + wallpaper loader. |
-| [`jpeg.h`](../../kernel/util/jpeg.h) + `.cpp` | JPEG baseline decoder. |
+| [`png.h`](../../kernel/util/png.h) + `.cpp` | PNG decoder — palette + truecolour, 8/16-bit, alpha, interlace. Used only by its self-test; `imageview` and the browser use `kernel/web/png`. |
+| [`jpeg.h`](../../kernel/util/jpeg.h) + `.cpp` | JPEG baseline decoder. Used only by its self-test; `imageview` and the browser use `kernel/web/jpeg`. |
 | [`bmp.h`](../../kernel/util/bmp.h) + `.cpp` | BMP decoder + encoder (encoder used by `screenshot`). |
-| [`tga.h`](../../kernel/util/tga.h) + `.cpp` | TGA decoder, for the small set of legacy assets that ship in TGA. |
+| [`tga.h`](../../kernel/util/tga.h) + `.cpp` | TGA decoder + 32-bit encoder (`TgaEncode32`). |
 
-All codecs decode into a caller-provided `Image{width, height, bpp,
-pixels}` buffer. None of them allocate; if the caller's buffer is too
-small the decoder returns `Err{ErrorCode::Overflow}`. Selection guide:
+Each codec has its own signature and error type (see its header); there
+is no shared image struct. Output goes into a caller-provided buffer, and
+a too-small buffer gives `BufferTooSmall` (`GzipInflate` returns a `u32`
+length and ZIP returns a `ZipStatus`). Selection guide:
 
 | Want | Use |
 |------|-----|
-| Decode any PNG / JPEG / BMP / TGA the user threw at us | `imageview` does the format detection wrapper |
-| Encode a framebuffer snapshot | `Bmp` (the only format with an encoder) |
+| Decode user images (PNG / JPEG) | `kernel/web/png` and `kernel/web/jpeg`; `imageview` does the format detection |
+| Encode a framebuffer snapshot | `Bmp` or `Tga` (the formats with an encoder) |
 | Decompress a gzip blob (e.g. fonts) | `Gzip` |
-| Decompress an in-memory PNG | `Png` (calls `Deflate` internally) |
+| Decompress an in-memory PNG | `kernel/web/png` |
 
 ### Hashes / Checksums
 
@@ -114,7 +115,28 @@ unless the call is genuinely about integrity-without-authentication.
 
 | File | Purpose |
 |------|---------|
-| [`random.h`](../../kernel/util/random.h) + `.cpp` | Kernel RNG: RDSEED / RDRAND when the CPU has them, else a forward-secure SHA-256 CTR-DRBG. Spinlock-guarded; `RandomU64` / `RandomFillBytes`. `RandomMix` takes hardware-RNG bytes (TPM2 GetRandom, virtio-rng) and credits them; `RandomIsSeeded()` is the readiness gate for key and nonce consumers. |
+| [`random.h`](../../kernel/util/random.h) + `.cpp` | Kernel RNG: a forward-secure SHA-256 CTR-DRBG that hashes up to four RDSEED / RDRAND words into every request. A raw CPU word never reaches a caller. Spinlock-guarded; `RandomU64` / `RandomFillBytes`. `RandomMix` takes hardware-RNG bytes (TPM2 GetRandom, virtio-rng) and credits them; `RandomIsSeeded()` is the readiness gate for key and nonce consumers. |
+
+**Bounded lock time.** One request takes the RNG spinlock (interrupts off)
+for one DRBG block, whatever its length: at most four CPU words and two
+hashes. Up to 32 bytes are copied from that block; longer requests use it as a
+one-time ChaCha20 key after the lock is released. `bench rand` prints the cost
+of a 4096-byte request and of a 32-byte one, which is about the longest hold.
+
+**Requests of a program.** `RandomFillUser` (`kernel/syscall/random_user.cpp`)
+is the body of `getrandom(2)` and `SYS_RANDOM_BYTES`. It makes each 256-byte
+piece with interrupts on (`sched::TaskIrqWindow`), because both system
+call gates arrive with them off and the program chooses the length.
+
+**A CPU generator that sticks.** Two equal words in a row drop the CPU source
+for good, with one WARN (`CPU RNG repeated a word`). The DRBG keeps its
+credited state and goes on without it.
+
+**Keys and nonces** come from `RandomFillKeyBytes`, which returns false and
+writes nothing while the pool is unseeded. TLS (browser, DoH, `wget`), the
+WPA3-SAE scalars, the WPA2 SNonce and WireGuard's ephemeral keys use it and
+stop with an error; Bluetooth refuses to start pairing (a bonded peer still
+reconnects). `RandomFillBytes` never fails and is for everything else.
 
 **Seeding and readiness.** `RandomInit` runs before HPET and the timer
 are up, so on a CPU without RDRAND/RDSEED its seed is effectively one
@@ -175,7 +197,8 @@ If the helper:
 
 None. Every helper here is pure arithmetic / parsing / formatting. The
 capability gates live at the subsystems that *use* the helpers (e.g.
-the screenshot syscall is gated on `kCapFsWrite`, not on `Bmp::Encode`).
+`SYS_FILE_CREATE` is gated on `kCapFsWrite`, not the `Bmp` encoder that
+produces the bytes).
 
 ## Threading and Locking
 
@@ -187,7 +210,7 @@ the screenshot syscall is gated on `kCapFsWrite`, not on `Bmp::Encode`).
 | Codecs (PNG / JPEG / BMP / TGA) | Stateless; reentrant. |
 | `Crc32`, `Adler32`, `Base64` | Stateless. |
 | `Datetime` | Stateless. |
-| `Symbols` | RWLock-guarded — read fast path. |
+| `Symbols` | Read-only generated table; no lock is needed. |
 | `Random` | Spinlock-guarded pool. |
 
 ## Known Limits / GAPs
@@ -197,9 +220,8 @@ the screenshot syscall is gated on `kCapFsWrite`, not on `Bmp::Encode`).
 - **No JPEG encoder.** Decoder only.
 - **Datetime is integer-second only.** Sub-second precision lives in
   [`timekeeper`](Time.md), not here.
-- **String formatting is not printf-compatible.** Use the kernel-native
-  `Format()` helpers; printf-style strings are intentionally absent
-  to keep the binary small.
+- **No format-string helper.** `string.h` has no `printf`-style
+  formatting; it is intentionally absent to keep the binary small.
 
 ## Related Pages
 

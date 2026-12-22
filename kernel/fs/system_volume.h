@@ -163,7 +163,7 @@ enum class SystemFileLookup : u8
 /// apart from a failed walk): Absent only after a real end-of-directory
 /// slot or a real end-of-chain marker; a failed FAT or cluster read, a free /
 /// bad / out-of-range link, or a chain past kRootChainMaxClusters (64
-/// clusters, at most 256 KiB at the 4 KiB maximum cluster size) is Error. On
+/// clusters: 256 KiB of root at 4 KiB clusters) is Error. On
 /// Found fills `*out`. Task context; takes the volume guard.
 SystemFileLookup SystemVolumeLookupRootFile(const fat32::Volume* v, const char* name, fat32::DirEntry* out);
 

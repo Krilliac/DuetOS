@@ -461,6 +461,28 @@ QuotaStatus QuotaSetLimit(u32 volume_id, u32 uid, u64 block_soft, u64 block_hard
     return QuotaStatus::Ok;
 }
 
+QuotaStatus QuotaRestoreGrace(u32 volume_id, u32 uid, u64 block_deadline, u64 inode_deadline)
+{
+    QuotaLockGuard guard(g_quota_lock);
+
+    QuotaEntry* entry = (FindVolumeLocked(volume_id) != nullptr) ? FindEntryLocked(volume_id, uid) : nullptr;
+    if (entry == nullptr)
+    {
+        return QuotaStatus::NotTracked;
+    }
+    if (block_deadline != 0ull && QuotaIsOverBlockSoft(*entry))
+    {
+        entry->block_grace_active = true;
+        entry->block_grace_deadline = block_deadline;
+    }
+    if (inode_deadline != 0ull && QuotaIsOverInodeSoft(*entry))
+    {
+        entry->inode_grace_active = true;
+        entry->inode_grace_deadline = inode_deadline;
+    }
+    return QuotaStatus::Ok;
+}
+
 QuotaStatus QuotaQuery(u32 volume_id, u32 uid, QuotaEntry* out)
 {
     if (out == nullptr)
@@ -627,6 +649,41 @@ QuotaStatus QuotaRelease(u32 volume_id, u32 uid, u64 sub_blocks, u64 sub_inodes)
     vol->used_inodes -= sub_inodes;
     entry->blocks_used -= sub_blocks;
     entry->inodes_used -= sub_inodes;
+    RefreshGraceAfterDropLocked(*entry);
+    return QuotaStatus::Ok;
+}
+
+QuotaStatus QuotaReleaseCapped(u32 volume_id, u32 uid, u64 exact_blocks, u64 capped_blocks, u64 capped_inodes)
+{
+    QuotaLockGuard guard(g_quota_lock);
+
+    QuotaVolume* vol = FindVolumeLocked(volume_id);
+    if (vol == nullptr)
+    {
+        return QuotaStatus::NotTracked;
+    }
+
+    QuotaEntry* entry = FindEntryLocked(volume_id, uid);
+    if (entry == nullptr)
+    {
+        return (exact_blocks == 0ull) ? QuotaStatus::Ok : QuotaStatus::UnderflowBlocked;
+    }
+    if (exact_blocks > entry->blocks_used || exact_blocks > vol->used_blocks)
+    {
+        return QuotaStatus::UnderflowBlocked;
+    }
+
+    // What is left of the uid's charge (and of the volume's total) bounds the rest.
+    u64 room = entry->blocks_used - exact_blocks;
+    room = (vol->used_blocks - exact_blocks < room) ? vol->used_blocks - exact_blocks : room;
+    const u64 blocks = exact_blocks + ((capped_blocks < room) ? capped_blocks : room);
+    u64 inodes = (capped_inodes < entry->inodes_used) ? capped_inodes : entry->inodes_used;
+    inodes = (inodes < vol->used_inodes) ? inodes : vol->used_inodes;
+
+    vol->used_blocks -= blocks;
+    vol->used_inodes -= inodes;
+    entry->blocks_used -= blocks;
+    entry->inodes_used -= inodes;
     RefreshGraceAfterDropLocked(*entry);
     return QuotaStatus::Ok;
 }

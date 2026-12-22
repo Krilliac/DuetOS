@@ -6,13 +6,13 @@
 >
 > **Maturity:** pattern + libc + build helper land; four native
 > apps ship and boot every smoke run (`hello_native`, `nat_calc`,
-> `nat_sysinfo`, `duet-pkg`); migration of the 57 in-kernel apps is
+> `nat_sysinfo`, `duet-pkg`; test builds only, `core/boot_optins.h`); migration of the in-kernel apps is
 > multi-slice future work — see "Migration roadmap" at the bottom
 
 ## Why this exists
 
-Today **57 native DuetOS apps** (~20.5k LOC, see
-`kernel/apps/`) are statically linked into the kernel image.
+Today the native DuetOS apps in `kernel/apps/` are statically
+linked into the kernel image.
 That's an architectural pile-up:
 
 - Every app shares the kernel's address space, capability set,
@@ -41,18 +41,18 @@ userland/libc/src/string.S             ← strlen rax-clobber fix
 userland/native-apps/<name>/<name>.c   ← per-app source root
 ```
 
-Plus four portable native apps that boot every smoke run:
+Plus four portable native apps that boot every smoke run. They are test
+programs: a release boot does not start them (`svc start <name>` does).
 
 | App | Source | Sentinel | Demonstrates |
 |-----|--------|----------|--------------|
 | `hello_native` | `userland/native-apps/hello_native/hello_native.c` | `[hello-native] portable native ELF spawned` | The pipeline works; libc `print_fmt` substitutes `%d` / `%x`. |
 | `nat_calc` | `userland/native-apps/nat_calc/nat_calc.c` | `[nat-calc] all eval cases passed` | Real logic in a portable app — recursive-descent arithmetic eval with operator precedence + parens. |
 | `nat_sysinfo` | `userland/native-apps/nat_sysinfo/nat_sysinfo.c` | `[nat-sysinfo] report complete` | Real syscalls (SYS_SYSTEM_INFO=49, SYS_MEM_STATUS=47, SYS_GETTIME_ST=40) reached from portable user code; reports arch + CPU count + memory + UTC time. Pure-CLI peer of the in-kernel `sysmon` widget app. |
-| `duet-pkg` | `userland/native-apps/duet-pkg/{duet-pkg.c,duet_pkg_core.h}` | `[duet-pkg-selftest] PASS (sha256 vectors + streaming parity + pin verify + tamper reject + file verify + local install)` | On-target package manager (`v0.2.0-pinned`, `duetos_native_app(duet-pkg)`, spawned from `/bin/duet-pkg`). Exercises FIPS 180-4 SHA-256 NIST KATs, strict 64-hex pin verification, tamper rejection, live `/bin/duet-pkg-fixture.toml` verification, and atomic `<dest>.part` -> rename local install; subcommands `selftest`, `hash`, `verify`, `install`, `version`, `help` work. Remote HTTP/HTTPS fetch, Ed25519 detached signatures, and TOML manifest/dep resolution remain deferred to host `tools/pkg/`. |
+| `duet-pkg` | `userland/native-apps/duet-pkg/{duet-pkg.c,duet_pkg_core.h}` | `[duet-pkg-selftest] PASS (sha256 vectors + streaming parity + pin verify + tamper reject + file verify + local install)` | On-target package manager (`v0.3.0-pinned`, `duetos_native_app(duet-pkg)`, started as the `duet-pkg` service, by name from the ring-3 shell, or by `pkg install` / `pkg verify-file`). Exercises FIPS 180-4 SHA-256 NIST KATs, strict 64-hex pin verification, tamper rejection, live `/bin/duet-pkg-fixture.toml` verification, and atomic `<dest>.<task id>.part` -> rename local install; subcommands `selftest`, `hash`, `verify`, `install`, `version`, `help` work. Remote HTTP/HTTPS fetch, Ed25519 detached signatures, and TOML manifest/dep resolution remain deferred to host `tools/pkg/`. |
 
-All four spawn at boot (the first three from `kernel/core/main.cpp`
-next to `usershell.elf`; `duet-pkg` from `boot_bringup.cpp` via
-`SpawnElfFile("/bin/duet-pkg", ...)`). The smoke harness can grep
+All four are rows in `kManifest` in `kernel/core/service.cpp`, started
+by the service manager. The smoke harness can grep
 for any sentinel to detect a regression in the native-app pipeline.
 
 Two more native apps are the terminal pair (service-manager rows in
@@ -60,7 +60,7 @@ Two more native apps are the terminal pair (service-manager rows in
 
 | App | Source | Sentinel | Demonstrates |
 |-----|--------|----------|--------------|
-| `pty_probe` | `userland/native-apps/pty_probe/pty_probe.c` | `[pty-probe] PASS (open+ioctl+spawn-stdio+shell+grandchild+hangup)` | Autostart oneshot. Opens `/dev/ptmx` and its slave through `SYS_FILE_OPEN`, sets termios and window size with `SYS_PTY_IOCTL`, runs `/bin/usershell.elf` on the slave as stdio, and requires the banner, a builtin, a program started by that shell, and hangup + end of file when the shell exits. A `[pty-probe] FAIL (<step>)` line names the first step that did not hold. |
+| `pty_probe` | `userland/native-apps/pty_probe/pty_probe.c` | `[pty-probe] PASS (open+ioctl+spawn-stdio+shell+grandchild+hangup)` | Test-build autostart oneshot. Opens `/dev/ptmx` and its slave through `SYS_FILE_OPEN`, sets termios and window size with `SYS_PTY_IOCTL`, runs `/bin/usershell.elf` on the slave as stdio, and requires the banner, a builtin, a program started by that shell, and hangup + end of file when the shell exits. A `[pty-probe] FAIL (<step>)` line names the first step that did not hold. |
 | `duet-term` | `userland/native-apps/duet-term/duet-term.c` (+ `vt.h`, `font8x8_data.h`) | `[duet-term] ready cols=80 rows=25 pts=<N>` | The windowed terminal emulator. See the next section. Not started at boot: `svc start duet-term`. |
 
 ## Terminal emulator (`duet-term`)
@@ -101,7 +101,8 @@ cell grid -> BGRA pixel buffer -> one SYS_GDI_BITBLT per changed frame
 - **What the interpreter handles:** UTF-8; C0 controls; cursor movement,
   erase, insert/delete of characters and lines; scroll regions, origin /
   autowrap / insert modes; tab stops; SGR with 16, 256 and (mapped to the
-  256 palette) 24-bit colours; the alternate screen; cursor save/restore;
+  nearest 256-palette entry) 24-bit colours, in the `;` form and the `:`
+  sub-parameter form (`38:2::r:g:b`, `4:0`); the alternate screen; cursor save/restore;
   DEC special graphics (mapped to ASCII); cursor-position and
   device-attribute replies; OSC 0/2 window title; bracketed paste; a
   1000-line scrollback. Unknown sequences are consumed whole.
@@ -204,9 +205,8 @@ EOF
 # spawn the app at boot. See RamfsHelloNativeBytes for the
 # template.
 
-# 4. Optional: spawn at boot from kernel/core/main.cpp via
-# `core::SpawnElfFile`. See the hello_native + nat_calc spawn
-# block right after the usershell.elf spawn.
+# 4. Optional: start at boot by adding a kManifest row in
+# kernel/core/service.cpp.
 ```
 
 ## libc surface
@@ -218,7 +218,7 @@ Every app links against it via the `duetos_native_app()` helper.
 - `<string.h>` — `strlen`, `strcmp`, `memcpy`, `memmove`, `memset`
 - `<stdio.h>` — `puts_str`, `puts_char`, `println`, `print_int`, `print_hex`, `print_fmt`
 - `<setjmp.h>` — `setjmp`, `longjmp`
-- `<duet/syscall.h>` — raw `int 0x80` numbers, `errno` constants, `duet_vm_alloc_rw` / `duet_vm_free`, and native file/process/pipe/socket wrappers (`duet_file_open`, `duet_file_create`, `duet_file_unlink`, `duet_file_rename`, `duet_handle_*`, `duet_spawn_ex`, `duet_process_wait`, `duet_socket_op`). `duet_process_wait` polls `SYS_PROCESS_QUERY_INFO` `ProcessTimes` (`ExitTime != 0`) before fetching `ProcessBasicInformation.ExitStatus`, so children exiting with `259` (`STILL_ACTIVE`) complete cleanly.
+- `<duet/syscall.h>` — raw `int 0x80` numbers, `errno` constants, `duet_vm_alloc_rw` / `duet_vm_free`, and native file/process/pipe/socket wrappers (`duet_file_open`, `duet_file_create`, `duet_file_unlink`, `duet_file_rename`, `duet_handle_*`, `duet_spawn_ex`, `duet_process_wait`, `duet_wait_handles`, `duet_park_forever`, `duet_socket_op`). `duet_process_wait` reads `SYS_PROCESS_QUERY_INFO` `ProcessTimes` once, blocks in `SYS_WAIT_MULTI` on the process handle while `ExitTime == 0`, then fetches `ProcessBasicInformation.ExitStatus`, so children exiting with `259` (`STILL_ACTIVE`) complete cleanly and nothing polls.
 - `<duet/pty.h>` — pseudo-terminals: `duet_pty_open_master`, `duet_pty_open_slave`, `duet_pty_ioctl`, `duet_pty_poll`, `duet_isatty`, `duet_file_open`, the termios / winsize structs and request codes
 - **Startup ABI (`userland/libc/src/crt0.S`):** `SpawnElfFile` (and `SYS_PROCESS_SPAWN_EX` via `TokenizeCmdlineForElf`, plus native `SYS_EXECVE`) builds a 16-byte-aligned SysV AMD64 initial stack `[argc, argv[0..argc-1], NULL, envp[0..envc-1], NULL, strings]` via `ElfBuildNativeInitialStack`. `_start` loads `argc` (`%rdi`), `argv` (`%rsi`), and `envp` (`%rdx`) and calls `main` with `%rsp % 16 == 8` (compatible with `int main(void)`, `int main(int, char**)`, and `int main(int, char**, char**)`), so `usershell --pts`/`--pty-fd`/`--no-echo`/`DUET_PTS` and `duet-pkg` CLI subcommands (`hash`, `verify`, `install`, `version`, `help`) receive their arguments live on target. Legacy `-8`-biased zeroed stacks synthesize `argc = 0, argv = {NULL}, envp = {NULL}`.
 
@@ -230,8 +230,8 @@ is set on the build so no float varargs work even if you ask for them.
 
 ## Stay vs move — verdict (audit of `kernel/apps/`)
 
-Per-file scan of every TU in `kernel/apps/` (33 unique app
-stems, 36 cpp files, 20.5 k LOC) looking for widget-framework
+The table below is an older per-file scan of `kernel/apps/` (the
+directory has grown since). It looked for widget-framework
 references (`widget::`, `drivers::video::`, `Window()`,
 `DrawText`, `FillRect`, `RegisterWindow`, `InvalidateRect`,
 `BeginPaint`, `Framebuffer*`):
@@ -277,7 +277,7 @@ the same kernel state is reachable from portable user code.
    TU-internal helpers (`dbg_core`, `notes_persist`) alongside
    their parents.
 4. **Remove `kernel/apps/`** sources once all apps are out;
-   the kernel image drops by ~20.5 k LOC.
+   the kernel image drops their code.
 5. **Wire duet-pkg** to ship native apps as packages — the
    app embeds today are temporary; once the installer is
    common, apps should be installed, not embedded.
@@ -305,7 +305,7 @@ its own slice.
    -nostdlib -fno-pic -fno-pie -mno-red-zone -fno-stack-protector
    -mgeneral-regs-only -O2 -Wall -Wextra -Wpedantic`.
 2. Links via `lld` against `userland/libc/usershell.lds`
-   (single PT_LOAD at 0x400000 — the v0 ELF loader's contract).
+   (one PT_LOAD at 0x400000).
 3. Runs `tools/build/embed-blob.py` to wrap the bytes into a
    `constexpr u8 array[]` C++ header in
    `${CMAKE_BINARY_DIR}/kernel/generated_<name>_native.h`.
@@ -316,9 +316,6 @@ Pascal-cased symbol convention: `<name>` → `<Name>` →
 
 ## Known limits
 
-- Apps don't yet receive `argc` / `argv` — `main`'s signature is
-  `int main(void)`. The kernel spawn path doesn't push them.
-  Add when a workload depends on it.
 - No userland heap. `print_fmt` and friends use stack-bound
   buffers (`char buf[24]` etc.). A `malloc` lands when something
   needs it — defer. The stack is one 4 KiB page and the image is
@@ -326,10 +323,8 @@ Pascal-cased symbol convention: `<name>` → `<Name>` →
   maps it with `SYS_VM_ALLOCATE` (`netd`, `duet-term`).
 - No SSE / FPU registers. `-mgeneral-regs-only` is enforced
   because the kernel's userland fpu init isn't on by default.
-- ELF loader is single-PT_LOAD only (the v0 contract). Multi-
-  segment ELFs are rejected at spawn. The linker script
-  `userland/libc/usershell.lds` collapses everything into one
-  PT_LOAD.
+- The loader maps every PT_LOAD; native apps use one segment because
+  `userland/libc/usershell.lds` collapses them.
 
 ## Related Pages
 

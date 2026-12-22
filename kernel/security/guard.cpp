@@ -29,11 +29,18 @@
 #include "security/guard_boot_policy.h"
 #include "security/guard_exploit_load.h"
 #include "security/guard_image_digest.h"
+#include "security/guard_pe_imports.h"
 
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/traps.h"
+#include "cpu/critical.h"
+#include "cpu/percpu.h"
+#include "proc/process.h"
+#include "sched/sched.h"
 #include "security/event_ring.h"
 #include "security/exception_id.h"
 #include "security/guard_preauth.h"
+#include "security/guard_prompt_screen.h"
 #include "security/ir_runbook.h"
 #include "core/boot_cmdline.h"
 #include "debug/probes.h"
@@ -43,12 +50,14 @@
 #include "time/tick.h"
 #include "crypto/sha256.h"
 #include "log/klog.h"
+#include "mm/kheap.h"
 #include "sync/adaptive_mutex.h"
 #include "sync/spinlock.h"
 #include "util/string.h"
 #include "util/types.h"
 #include "drivers/input/hid_console.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/input/ps2mouse.h"
 #include "security/auth.h"
 #include "security/login.h"
 #include "drivers/video/framebuffer.h"
@@ -90,23 +99,17 @@ constinit Report g_last_report = {};
 constinit bool g_init_done = false;
 
 // True while `PromptUser` is blocked on a user decision. Read by
-// `GuardPromptActive()` (public). The desktop compositor short-
-// circuits while this is set so the prompt's directly-painted
-// pixels (the guard modal does NOT use the compose shadow surface
-// — it runs synchronously on the kboot/loader thread, not on the
-// ui-ticker that owns BeginCompose/EndCompose) are not clobbered
-// by an in-flight `DesktopCompose` shadow->live diff blit. Without
-// this, ui-ticker-driven redraws race the prompt and the user sees
-// terminal / desktop content bleeding through the modal panel.
-//
-// Claimed with an atomic exchange (one prompt at a time) and released by the
-// owning PromptUser's RAII guard; many-reader (DesktopCompose check). The readers
-// tolerate a one-frame stale read either way
-// (a frame painted just before the flag is set is fine — the
-// prompt's next iteration repaints over it; a frame skipped just
-// after the flag is cleared is fine — the next compose paints
-// normally).
+// `GuardPromptActive()` (public), lock-free. Claimed with an atomic exchange
+// (one prompt at a time) and released by the owning PromptUser's RAII guard.
+// What is on the screen meanwhile is guard_prompt_screen.h's business.
 constinit bool g_prompt_active = false;
+// Other kernel prompts that read the keyboard now, or wait for this one to end
+// (GuardPromptHoldOffBegin, GuardPromptHoldOffRaise).
+constinit u32 g_prompt_hold_offs = 0;
+// Until this tick no program raises a prompt (kProgramPromptQuietTicks).
+// Written by the prompt that is up, read by the next one: g_prompt_active
+// orders the two.
+constinit u64 g_program_prompts_quiet_until = 0;
 
 // Operator exception list, keyed by SHA-256 image digest. A digest
 // that landed here — because the user answered "always" at a
@@ -225,7 +228,22 @@ constexpr const char* kSuspiciousApis[] = {
     "CreateRemoteThread", "NtCreateThreadEx", "ZwCreateThreadEx", "WriteProcessMemory", "ReadProcessMemory",
     "VirtualAllocEx",     "VirtualProtectEx", "SetWindowsHookEx", "SetThreadContext",   "QueueUserAPC",
 };
+constexpr bool IsApi(const char* have, const char* want)
+{
+    while (*have != '\0' && *have == *want)
+    {
+        ++have;
+        ++want;
+    }
+    return *have == *want;
+}
+// Indexes of the pair that is refused, not only warned about.
+constexpr u32 kApiCreateRemoteThread = 0;
+constexpr u32 kApiWriteProcessMemory = 3;
 constexpr u32 kSuspiciousApiCount = sizeof(kSuspiciousApis) / sizeof(kSuspiciousApis[0]);
+static_assert(kSuspiciousApiCount <= 32, "one bit each in PeImportSummary::api_mask");
+static_assert(IsApi(kSuspiciousApis[kApiCreateRemoteThread], "CreateRemoteThread"));
+static_assert(IsApi(kSuspiciousApis[kApiWriteProcessMemory], "WriteProcessMemory"));
 
 // ---------------------------------------------------------------
 // String + hash helpers (no libc in kernel).
@@ -365,8 +383,13 @@ Verdict CheckHashDeny(const ImageDescriptor& desc, Report& r)
 // - If BOTH CreateRemoteThread and WriteProcessMemory appear ==> Deny
 //   (the classic CreateRemoteThread-based process injection combo).
 // - Else if >= 2 of the suspicious-API list appear ==> Warn.
-// - Else if zero imports AND the PE-header magic is present ==> Warn
+// - Else if the import directory cannot be read or is empty ==> Warn
 //   (likely packed / self-contained loader — worth a prompt).
+//
+// "Appear" is a text search of the bytes in memory, which also finds names a
+// program hands to GetProcAddress, plus the import tables of a streamed image.
+// GAP: a streamed image's names outside its import tables are not seen -
+// revisit if the guard ever scans the whole file while it is hashed.
 Verdict CheckPeImports(const ImageDescriptor& desc, Report& r)
 {
     if (desc.kind != ImageKind::WindowsPE)
@@ -379,9 +402,26 @@ Verdict CheckPeImports(const ImageDescriptor& desc, Report& r)
     if (desc.bytes[0] != 'M' || desc.bytes[1] != 'Z')
         return Verdict::Allow;
 
-    const bool has_crt = BytesContain(desc.bytes, desc.size, "CreateRemoteThread");
-    const bool has_wpm = BytesContain(desc.bytes, desc.size, "WriteProcessMemory");
-    if (has_crt && has_wpm)
+    PeImportSummary imports{};
+    if (desc.pe_imports != nullptr)
+    {
+        imports = *desc.pe_imports;
+    }
+    else
+    {
+        // Whole image: the text search below covers the names, count only.
+        const PeImportSource whole{desc.bytes, desc.size, desc.size, nullptr, nullptr, nullptr, 0};
+        imports = PeSummarizeImports(whole, nullptr, 0);
+    }
+
+    u32 seen = imports.api_mask;
+    for (u32 i = 0; i < kSuspiciousApiCount; ++i)
+    {
+        if (BytesContain(desc.bytes, desc.size, kSuspiciousApis[i]))
+            seen |= 1u << i;
+    }
+    constexpr u32 kPair = (1u << kApiCreateRemoteThread) | (1u << kApiWriteProcessMemory);
+    if ((seen & kPair) == kPair)
     {
         AppendFinding(r, kFindingPeInjection, "CreateRemoteThread + WriteProcessMemory");
         return Verdict::Deny;
@@ -390,7 +430,7 @@ Verdict CheckPeImports(const ImageDescriptor& desc, Report& r)
     u32 hits = 0;
     for (u32 i = 0; i < kSuspiciousApiCount; ++i)
     {
-        if (BytesContain(desc.bytes, desc.size, kSuspiciousApis[i]))
+        if ((seen & (1u << i)) != 0)
             ++hits;
     }
     if (hits >= 2)
@@ -399,13 +439,19 @@ Verdict CheckPeImports(const ImageDescriptor& desc, Report& r)
         return Verdict::Warn;
     }
 
-    // No-imports heuristic: if the PE import-dir table is blank
-    // (the ASCII byte "api-ms-" / ".dll" stringprint is absent)
-    // the image is either a loader / packer or a stripped binary.
-    const bool has_dll_literal = BytesContain(desc.bytes, desc.size, ".dll");
-    if (!has_dll_literal)
+    // Import data the walk cannot follow is not evidence of anything
+    // harmless: never Allow on it.
+    if (!imports.readable)
     {
-        AppendFinding(r, kFindingPeNoImports, "no .dll references in image");
+        AppendFinding(r, kFindingPeNoImports, "import directory unreadable");
+        return Verdict::Warn;
+    }
+    // No imports: a loader / packer or a stripped binary. A DLL without
+    // imports is ordinary (resources, leaf code), so one that names a DLL
+    // somewhere, usually itself in its export directory, passes.
+    if (imports.descriptor_count == 0 && !(imports.is_dll && BytesContain(desc.bytes, desc.size, ".dll")))
+    {
+        AppendFinding(r, kFindingPeNoImports, "empty import directory");
         return Verdict::Warn;
     }
     return Verdict::Allow;
@@ -539,20 +585,31 @@ const char* FindingName(u32 code)
     }
 }
 
+// The name is the program's own file name (or null): it must not end its log
+// line or forge another one.
+void WriteImageName(const ImageDescriptor& desc)
+{
+    arch::SerialWriteUntrusted(desc.name != nullptr ? desc.name : "<unnamed>");
+}
+
 void LogReport(const ImageDescriptor& desc, const Report& r)
 {
     using arch::SerialWrite;
-    SerialWrite("[guard] ");
-    SerialWrite(VerdictName(r.verdict));
-    SerialWrite(" kind=");
-    SerialWrite(KindName(desc.kind));
-    SerialWrite(" name=\"");
-    SerialWrite(desc.name);
-    SerialWrite("\" findings=");
-    arch::SerialWriteHex(r.finding_count);
-    SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        SerialWrite("[guard] ");
+        SerialWrite(VerdictName(r.verdict));
+        SerialWrite(" kind=");
+        SerialWrite(KindName(desc.kind));
+        SerialWrite(" name=\"");
+        WriteImageName(desc);
+        SerialWrite("\" findings=");
+        arch::SerialWriteHex(r.finding_count);
+        SerialWrite("\n");
+    }
     for (u32 i = 0; i < r.finding_count; ++i)
     {
+        arch::SerialLineGuard line;
         SerialWrite("[guard]   - ");
         SerialWrite(FindingName(r.findings[i].code));
         SerialWrite(": ");
@@ -876,68 +933,6 @@ void SaveAllowlist()
     sync::AdaptiveMutexUnlock(g_persist_mutex);
 }
 
-// ---------------------------------------------------------------
-// GUI modal. Draws a centered dialog on the framebuffer. Poll
-// loop unified with the serial reader so the user can answer
-// from either channel.
-// ---------------------------------------------------------------
-
-void DrawModal(const ImageDescriptor& desc, const Report& r)
-{
-    if (!duetos::drivers::video::FramebufferAvailable())
-        return;
-    const auto info = duetos::drivers::video::FramebufferGet();
-    namespace fb = duetos::drivers::video;
-
-    // Modal dimensions: 600x240, centred. 8x8 font so a 70-char
-    // line fits in ~560 px. Colours: RED border, dark grey body,
-    // white text. Matches the kernel's existing console palette
-    // so users read it as "this is a system dialog", not "this
-    // is an app".
-    constexpr u32 kBorderRgb = 0xCC2222;
-    constexpr u32 kBodyRgb = 0x101418;
-    constexpr u32 kTextRgb = 0xEEEEEE;
-    constexpr u32 kHeaderRgb = 0xFFCC00;
-
-    const u32 mw = 600, mh = 240;
-    const u32 mx = (info.width > mw) ? (info.width - mw) / 2 : 0;
-    const u32 my = (info.height > mh) ? (info.height - mh) / 2 : 0;
-
-    fb::FramebufferFillRect(mx, my, mw, mh, kBodyRgb);
-    fb::FramebufferDrawRect(mx, my, mw, mh, kBorderRgb, 3);
-
-    fb::FramebufferDrawString(mx + 16, my + 12, "!! SECURITY GUARD PROMPT !!", kHeaderRgb, kBodyRgb);
-    fb::FramebufferDrawString(mx + 16, my + 40, "image  :", kTextRgb, kBodyRgb);
-    fb::FramebufferDrawString(mx + 96, my + 40, desc.name, kTextRgb, kBodyRgb);
-    fb::FramebufferDrawString(mx + 16, my + 56, "kind   :", kTextRgb, kBodyRgb);
-    fb::FramebufferDrawString(mx + 96, my + 56, KindName(desc.kind), kTextRgb, kBodyRgb);
-    fb::FramebufferDrawString(mx + 16, my + 72, "verdict:", kTextRgb, kBodyRgb);
-    fb::FramebufferDrawString(mx + 96, my + 72, VerdictName(r.verdict), kBorderRgb, kBodyRgb);
-
-    u32 line_y = my + 100;
-    fb::FramebufferDrawString(mx + 16, line_y, "findings:", kTextRgb, kBodyRgb);
-    for (u32 i = 0; i < r.finding_count && i < 4; ++i)
-    {
-        line_y += 16;
-        fb::FramebufferDrawString(mx + 32, line_y, FindingName(r.findings[i].code), kTextRgb, kBodyRgb);
-    }
-
-    fb::FramebufferDrawString(mx + 16, my + mh - 40, "Wait 1s: once [y Ent] always [a Ent] deny [n]", kHeaderRgb,
-                              kBodyRgb);
-}
-
-void DrawModalDecision(const char* what, u32 rgb)
-{
-    if (!duetos::drivers::video::FramebufferAvailable())
-        return;
-    const auto info = duetos::drivers::video::FramebufferGet();
-    namespace fb = duetos::drivers::video;
-    const u32 mw = 600, mh = 240;
-    const u32 mx = (info.width > mw) ? (info.width - mw) / 2 : 0;
-    const u32 my = (info.height > mh) ? (info.height - mh) / 2 : 0;
-    fb::FramebufferDrawString(mx + 16, my + mh - 20, what, rgb, 0x101418);
-}
-
 // What the operator chose at the prompt.
 //
 // `AllowOnce` and `AllowAlways` are deliberately separate keys. The
@@ -958,6 +953,9 @@ struct GateOptions
     bool override_mode = false;
     Mode mode = Mode::Enforce;    // read only when override_mode is set
     u64 prompt_timeout_ticks = 0; // 0 => production kPromptTimeoutSecs * kTickHz
+    // Set when the admin answers "always", in place of storing the exception:
+    // the caller has not asked its last question about the image yet.
+    bool* always_out = nullptr;
 };
 
 // Quiet period (no key at all) required before a lone `y`/`a` can arm the
@@ -965,6 +963,17 @@ struct GateOptions
 // keystroke the user was already typing (or one a malicious launcher timed)
 // cannot approve an image. 1 s at kTickHz=100.
 constexpr u64 kPromptIdleTicks = 100;
+
+// A prompt takes the whole console: the screen, the keys and Ctrl+Alt+Del. A
+// program can gate one image after another, so when one that a program raised
+// ends without an allow, no program gets the next for 30 s; its images are
+// refused unseen. For all programs together: a new process or another file is
+// no way around it. What the user starts from the desktop or the kernel shell
+// is gated on a kernel task and always gets its prompt.
+constexpr u64 kProgramPromptQuietTicks = 30 * ::duetos::time::kTickHz;
+
+// How long the decision stays readable before the prompt gives the screen back.
+constexpr u64 kPromptDecisionTicks = 40;
 
 // Drain both prompt channels. Bounded so a stuck RX line cannot wedge us.
 // The PS/2 half asks the ring whether a byte is left rather than trusting
@@ -996,6 +1005,34 @@ void FlushPromptInput()
     }
 }
 
+// Show the decision for a moment. The login gate does not wait for it.
+void ShowPromptDecision(const char* what, u32 rgb)
+{
+    if (!GuardPromptScreenShown())
+        return;
+    GuardPromptScreenDecide(what, rgb);
+    const u64 start = arch::TimerTicks();
+    while (arch::TimerTicks() - start < kPromptDecisionTicks && !duetos::core::LoginIsActive())
+    {
+        (void)GuardPromptScreenPump();
+        asm volatile("pause" ::: "memory");
+    }
+}
+
+// With interrupts off: may this context turn them on? Yes in a system call,
+// which only entered that way (int 0x80, SYSCALL) and may sleep; no with a
+// spinlock held, in a critical section or in an interrupt or NMI frame.
+bool PromptMayEnableInterrupts()
+{
+    if (!cpu::BspInstalled() || sched::CurrentTask() == nullptr || cpu::CriticalNesting() != 0 ||
+        arch::HardIrqNestDepth() != 0 || arch::NmiIstNestDepth() != 0)
+    {
+        return false;
+    }
+    const cpu::PerCpu* self = cpu::CurrentCpu();
+    return self != nullptr && self->held_locks_count == 0;
+}
+
 PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeout_ticks_override)
 {
     // Unified prompt: draws the modal dialog (if framebuffer is
@@ -1006,10 +1043,10 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
     // Only an authenticated admin with the login gate / lock screen down
     // may answer. Everyone else (no session, a non-admin session, the
     // login gate, early boot) gets a default-deny without a prompt: the
-    // prompt reads raw PS/2 + COM1, so otherwise anyone at the console,
+    // prompt reads the raw console keys, so otherwise anyone at the console,
     // or a process timing a spawn while the user types, could approve.
     // Role and console come from ONE auth snapshot, so they name one
-    // session. The prompt reads only PS/2 and COM1, so a drsh (Remote)
+    // session. The prompt reads only local keyboards and COM1, so a drsh (Remote)
     // session cannot answer it and gets no prompt: otherwise a network
     // admin session would let whoever is at the local keyboard approve.
     const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSession();
@@ -1018,46 +1055,129 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
     if (!GuardPromptAuthorized(session.active, session_admin_at_console, duetos::core::LoginIsActive()))
     {
         SerialWrite("[guard] prompt suppressed for ");
-        SerialWrite(desc.name);
+        WriteImageName(desc);
         SerialWrite(": no admin session at the console - default-deny\n");
         return PromptChoice::Deny;
     }
 
-    // Hold the compositor short-circuit flag for the entire prompt
-    // lifetime — `DesktopCompose` returns immediately while this is
-    // set so the modal's directly-painted pixels aren't clobbered
-    // by an in-flight ui-ticker redraw. RAII so an early return on
-    // any decision path (serial / keyboard / timeout) clears the
-    // flag and the desktop resumes composing. See `g_prompt_active`
-    // declaration for the full rationale.
-    //
+    // The console that may answer has to show the prompt. A COM1 session
+    // reads it there; with a display in the machine it has to be up as well,
+    // so that nobody at the desk misses what is being decided.
+    const bool session_on_serial = session.channel == duetos::core::AuthChannel::Serial;
+    const bool needs_screen = !session_on_serial || duetos::drivers::video::FramebufferAvailable();
+    if (needs_screen && !duetos::drivers::video::FramebufferAvailable())
+    {
+        SerialWrite("[guard] prompt suppressed for ");
+        WriteImageName(desc);
+        SerialWrite(": no display to show it on - default-deny\n");
+        return PromptChoice::Deny;
+    }
+
+    // The prompt waits on the tick counter, which the boot CPU's timer
+    // interrupt advances. A program's spawn or DLL load gets here from a
+    // system call with interrupts off: on that CPU the wait would never end.
+    constexpr u64 kRflagsIf = 1ULL << 9;
+    const bool interrupts_off = (arch::ReadRflags() & kRflagsIf) == 0;
+    if (interrupts_off && !PromptMayEnableInterrupts())
+    {
+        SerialWrite("[guard] prompt suppressed for ");
+        WriteImageName(desc);
+        SerialWrite(": interrupts are off, the prompt could not time out - default-deny\n");
+        return PromptChoice::Deny;
+    }
+    struct InterruptsOnGuard
+    {
+        const bool enabled_here;
+        explicit InterruptsOnGuard(bool enable) : enabled_here(enable)
+        {
+            if (enabled_here)
+                arch::Sti();
+        }
+        ~InterruptsOnGuard()
+        {
+            if (enabled_here)
+                arch::Cli();
+        }
+    } interrupts_on_guard(interrupts_off); // outlives the prompt's screen, whose close waits on the tick too
+    // From here on the time is the user's: a program whose CPU budget is as
+    // long as the prompt's window must not be killed for it.
+    const duetos::sched::ScopedPromptWait prompt_wait;
+
     // One prompt at a time: two concurrent prompts would paint the same modal
     // rectangle and read the same keyboard, so the key typed for the image on
     // screen could approve the other one, and the first prompt to finish would
     // clear the flag under the still-live second. The second gate default-denies
     // (fail-safe: the loader reports a refusal).
-    if (__atomic_exchange_n(&g_prompt_active, true, __ATOMIC_ACQ_REL))
+    if (__atomic_exchange_n(&g_prompt_active, true, __ATOMIC_SEQ_CST))
     {
         SerialWrite("[guard] prompt already up for another image - default-deny for ");
-        SerialWrite(desc.name);
+        WriteImageName(desc);
+        SerialWrite("\n");
+        return PromptChoice::Deny;
+    }
+    // The same for the broker's password prompt and the Ctrl+Alt+Del screen:
+    // this one would hide them while they still read the keyboard. Each side
+    // raises its own mark before it looks at the other's.
+    if (__atomic_load_n(&g_prompt_hold_offs, __ATOMIC_SEQ_CST) != 0)
+    {
+        __atomic_store_n(&g_prompt_active, false, __ATOMIC_RELEASE);
+        SerialWrite("[guard] another kernel prompt has the keyboard - default-deny for ");
+        WriteImageName(desc);
+        SerialWrite("\n");
+        return PromptChoice::Deny;
+    }
+    const bool program_asks = duetos::core::CurrentProcess() != nullptr;
+    if (program_asks && arch::TimerTicks() < g_program_prompts_quiet_until)
+    {
+        __atomic_store_n(&g_prompt_active, false, __ATOMIC_RELEASE);
+        SerialWrite("[guard] a program's image was refused a moment ago, no new prompt yet - default-deny for ");
+        WriteImageName(desc);
         SerialWrite("\n");
         return PromptChoice::Deny;
     }
     struct PromptActiveGuard
     {
-        ~PromptActiveGuard() { __atomic_store_n(&g_prompt_active, false, __ATOMIC_RELEASE); }
-    } prompt_active_guard;
-    // Divert USB / Bluetooth HID keys to the prompt for its lifetime: they reach
-    // it through HidConsoleTryReadChar below and never the shell.
-    struct HidCaptureGuard
+        const bool program_asks;
+        bool allowed = false;
+        ~PromptActiveGuard()
+        {
+            GuardPromptScreenClose();
+            duetos::drivers::input::PointerCaptureEnd(); // the desktop is visible again
+            if (program_asks && !allowed)
+                g_program_prompts_quiet_until = arch::TimerTicks() + kProgramPromptQuietTicks;
+            __atomic_store_n(&g_prompt_active, false, __ATOMIC_RELEASE);
+        }
+    } prompt_active_guard{program_asks};
+    // The prompt is answered with keys only. The desktop below it cannot be
+    // seen, so the pointer does not work it.
+    duetos::drivers::input::PointerCaptureBegin();
+    // Divert the local keyboards (PS/2, USB, Bluetooth, virtio) to the prompt for its lifetime: the keys reach
+    // it through the two TryReadChar calls below and never the shell or a
+    // window. The keyboard reader is another task when a program loads the image.
+    struct KeyCaptureGuard
     {
-        HidCaptureGuard() { duetos::drivers::input::HidConsoleCaptureBegin(); }
-        ~HidCaptureGuard() { duetos::drivers::input::HidConsoleCaptureEnd(); }
-    } hid_capture_guard;
+        KeyCaptureGuard()
+        {
+            duetos::drivers::input::Ps2KeyboardCaptureBegin();
+            duetos::drivers::input::HidConsoleCaptureBegin();
+        }
+        ~KeyCaptureGuard()
+        {
+            duetos::drivers::input::HidConsoleCaptureEnd();
+            duetos::drivers::input::Ps2KeyboardCaptureEnd();
+        }
+    } key_capture_guard;
+    // Same for COM1. The shell pump may be this very task (a line typed on COM1
+    // runs on it) or run beside it; either way it gets no byte until the end.
+    struct SerialCaptureGuard
+    {
+        SerialCaptureGuard() { arch::SerialRxCaptureBegin(); }
+        ~SerialCaptureGuard() { arch::SerialRxCaptureEnd(); }
+    } serial_capture_guard;
     SerialWrite("\n[guard] ========================================\n");
     SerialWrite("[guard]  SECURITY GUARD PROMPT\n");
     SerialWrite("[guard]    image  : ");
-    SerialWrite(desc.name);
+    WriteImageName(desc);
     SerialWrite("\n[guard]    kind   : ");
     SerialWrite(KindName(desc.kind));
     SerialWrite("\n[guard]    verdict: ");
@@ -1074,7 +1194,13 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
 
     // Never honour a keystroke buffered before the prompt existed.
     FlushPromptInput();
-    DrawModal(desc, r);
+    GuardPromptView view{};
+    GuardPromptSetImage(view, desc.name);
+    view.kind = KindName(desc.kind);
+    view.verdict = VerdictName(r.verdict);
+    for (u32 i = 0; i < r.finding_count && i < GuardPromptView::kMaxFindings; ++i)
+        view.findings[view.finding_count++] = FindingName(r.findings[i].code);
+    GuardPromptScreenOpen(view);
 
     // Timeout source: arch::TimerTicks() (scheduler-tick counter),
     // NOT HpetReadCounter(). HPET is OPTIONAL hardware — VirtualBox
@@ -1096,9 +1222,48 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
     // Only the console that owns the admin session may answer (a COM1 gate
     // login answers on COM1, everything else on the local keyboard). The
     // other channel is drained and ignored.
-    const bool session_on_serial = session.channel == duetos::core::AuthChannel::Serial;
+    u64 last_try = start_ticks - 1;
+    // The showing (GuardPromptScreenEpoch) that `keys` counts for. An answer
+    // belongs to one uninterrupted showing, so each new one starts it over:
+    // also when the display went off and on while this task did not look.
+    constexpr u64 kNotShown = ~0ULL;
+    u64 keys_epoch = kNotShown;
     for (;;)
     {
+        // The login gate or the lock screen came up: the screen is its, and
+        // nobody is signed in to answer.
+        if (duetos::core::LoginIsActive())
+        {
+            SerialWrite("\n[guard] admin session gone during prompt: default-deny\n");
+            return PromptChoice::Deny;
+        }
+        // Read before the look at the screen: a wake after it is seen next time.
+        const u64 epoch = GuardPromptScreenEpoch();
+        if (needs_screen && (!GuardPromptScreenShown() || epoch != keys_epoch))
+        {
+            // Not on the screen (yet, or not any more: the display changed
+            // its mode or was dark). Nothing typed until now is an answer to
+            // it. One try per tick; the time to answer keeps running, so a
+            // prompt that never gets on the screen ends in the default deny.
+            keys_epoch = kNotShown;
+            const u64 now = arch::TimerTicks();
+            const bool shown = now != last_try && GuardPromptScreenPump();
+            last_try = now;
+            FlushPromptInput();
+            if (!shown)
+            {
+                if (now >= deadline_ticks)
+                {
+                    SerialWrite("\n[guard] prompt could not be shown on the display: default-deny\n");
+                    return PromptChoice::Deny;
+                }
+                asm volatile("pause" ::: "memory");
+                continue;
+            }
+            keys = GuardPromptKeys{arch::TimerTicks(), kPromptIdleTicks};
+            keys_epoch = epoch;
+        }
+
         // Both channels feed the same decision table. `channel` only
         // colours the log line; the mapping from key to choice is
         // identical either way. Every pass takes one byte from each
@@ -1108,7 +1273,7 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
         // at 0x3F8 (LSR reads 0xFF), so a machine without COM1 never
         // yields a phantom serial key.
         const i32 serial = arch::SerialReadByteNonblocking();
-        // PS/2 and USB / Bluetooth HID are both the local console keyboard channel.
+        // PS/2 and the other keyboards (USB, Bluetooth, virtio) are both the local console keyboard channel.
         char keyboard = duetos::drivers::input::Ps2KeyboardTryReadChar();
         if (keyboard == 0)
             keyboard = duetos::drivers::input::HidConsoleTryReadChar();
@@ -1138,24 +1303,38 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
             if (duetos::core::AuthCurrentSession().generation != session.generation || duetos::core::LoginIsActive())
             {
                 SerialWrite("\n[guard] admin session gone during prompt: default-deny\n");
-                DrawModalDecision("*** DENIED: NO ADMIN SESSION ***", 0xEE6666);
+                ShowPromptDecision("*** DENIED: NO ADMIN SESSION ***", 0xEE6666);
                 return PromptChoice::Deny;
             }
+            // The same for the screen: it went dark since the look at it above.
+            if (needs_screen && (!GuardPromptScreenShown() || GuardPromptScreenEpoch() != keys_epoch))
+            {
+                keys_epoch = kNotShown;
+                continue;
+            }
+            prompt_active_guard.allowed = true;
         }
         if (step == PromptKeyResult::AllowOnce)
         {
             SerialWrite("y");
             SerialWrite(channel);
             SerialWrite("[guard] admin ALLOWED once (no exception stored)\n");
-            DrawModalDecision("*** ALLOWED ONCE ***", 0x66EE66);
+            ShowPromptDecision("*** ALLOWED ONCE ***", 0x66EE66);
             return PromptChoice::AllowOnce;
         }
         if (step == PromptKeyResult::AllowAlways)
         {
             SerialWrite("a");
             SerialWrite(channel);
+            if (desc.pe_imports != nullptr)
+            {
+                // A streamed image: GateBoundPeImports stores the exception.
+                SerialWrite("[guard] admin ALLOWED always (stored once the imports are bound)\n");
+                ShowPromptDecision("*** ALLOWED ***", 0x66EE66);
+                return PromptChoice::AllowAlways;
+            }
             SerialWrite("[guard] admin ALLOWED and added a persistent exception\n");
-            DrawModalDecision("*** ALLOWED - EXCEPTION ADDED ***", 0x66EE66);
+            ShowPromptDecision("*** ALLOWED - EXCEPTION ADDED ***", 0x66EE66);
             return PromptChoice::AllowAlways;
         }
         if (step == PromptKeyResult::Deny)
@@ -1163,7 +1342,7 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
             SerialWrite("n");
             SerialWrite(channel);
             SerialWrite("[guard] user DENIED\n");
-            DrawModalDecision("*** DENIED BY USER ***", 0xEE6666);
+            ShowPromptDecision("*** DENIED BY USER ***", 0xEE6666);
             return PromptChoice::Deny;
         }
         if (arch::TimerTicks() >= deadline_ticks)
@@ -1173,7 +1352,7 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
             // approval nobody gave. Pre-authorisation is explicit
             // (`guard-allow=`), never implicit.
             SerialWrite("\n[guard] prompt timeout: default-deny\n");
-            DrawModalDecision("*** TIMEOUT: DEFAULT-DENY ***", 0xEE6666);
+            ShowPromptDecision("*** TIMEOUT: DEFAULT-DENY ***", 0xEE6666);
             return PromptChoice::Deny;
         }
         // `pause` not SchedYield: this loop runs in kboot context
@@ -1189,13 +1368,17 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
 // Run the prompt and apply the operator's choice. Shared by the
 // Warn and Deny legs so the two can never drift apart on what
 // "allow" stores.
-bool PromptAndApply(const ImageDescriptor& desc, const Report& r, u64 timeout_ticks_override)
+bool PromptAndApply(const ImageDescriptor& desc, const Report& r, const GateOptions& opts)
 {
-    const PromptChoice choice = PromptUser(desc, r, timeout_ticks_override);
+    const PromptChoice choice = PromptUser(desc, r, opts.prompt_timeout_ticks);
     if (choice == PromptChoice::Deny)
         return false;
 
-    if (choice == PromptChoice::AllowAlways)
+    if (choice == PromptChoice::AllowAlways && opts.always_out != nullptr)
+    {
+        *opts.always_out = true;
+    }
+    else if (choice == PromptChoice::AllowAlways)
     {
         u8 h[kImageDigestBytes];
         if (DescriptorDigest(desc, h))
@@ -1266,13 +1449,15 @@ void MakeSuspiciousPe(u8* pe, u32 len, u8 tag)
         pe[128 + i] = static_cast<u8>(wpm[i]);
 }
 
-bool GateWithOptions(const ImageDescriptor& desc, const GateOptions& opts)
+Mode EffectiveMode(const GateOptions& opts)
 {
-    ++g_scan_count;
+    return opts.override_mode ? opts.mode : static_cast<Mode>(__atomic_load_n(&g_mode_raw, __ATOMIC_ACQUIRE));
+}
 
-    const Mode effective_mode =
-        opts.override_mode ? opts.mode : static_cast<Mode>(__atomic_load_n(&g_mode_raw, __ATOMIC_ACQUIRE));
-
+// True when the image loads without being looked at: the guard is off, or
+// there is an exception for this very file.
+bool AdmittedUnseen(const ImageDescriptor& desc, Mode effective_mode)
+{
     if (effective_mode == Mode::Off)
     {
         ++g_allow_count;
@@ -1296,12 +1481,18 @@ bool GateWithOptions(const ImageDescriptor& desc, const GateOptions& opts)
         {
             ++g_allow_count;
             arch::SerialWrite("[guard] allowlist hit (pre-approved): ");
-            arch::SerialWrite(desc.name);
+            WriteImageName(desc);
             arch::SerialWrite("\n");
             return true;
         }
     }
+    return false;
+}
 
+// Inspect the image, report what was found and decide. Exceptions are not
+// looked at here (AdmittedUnseen).
+bool JudgeImage(const ImageDescriptor& desc, const GateOptions& opts, Mode effective_mode)
+{
     const Report r = Inspect(desc);
     CopyReport(g_last_report, r);
     LogReport(desc, r);
@@ -1346,13 +1537,37 @@ bool GateWithOptions(const ImageDescriptor& desc, const GateOptions& opts)
         return true;
 
     case GateAction::Prompt:
-        return PromptAndApply(desc, r, opts.prompt_timeout_ticks);
+        return PromptAndApply(desc, r, opts);
 
     case GateAction::Deny:
     default:
         // Fail closed on any unexpected verdict or mode value.
         return false;
     }
+}
+
+bool GateWithOptions(const ImageDescriptor& desc, const GateOptions& opts)
+{
+    ++g_scan_count;
+    const Mode effective_mode = EffectiveMode(opts);
+    return AdmittedUnseen(desc, effective_mode) || JudgeImage(desc, opts, effective_mode);
+}
+
+// Fill `out` for a PE of which only the first `prefix_len` bytes are in
+// memory; `read_at` reads the rest. When the import data cannot be read (or
+// there is no memory for the read buffer) the summary says so and
+// CheckPeImports does not allow the image on it.
+void SummarizePeImports(const u8* prefix, u64 prefix_len, u64 file_len, PeImportReadFn read_at, void* ctx,
+                        PeImportSummary* out)
+{
+    constexpr u64 kScratchBytes = 64 * 1024;
+    *out = PeImportSummary{};
+    auto* scratch = static_cast<u8*>(mm::KMalloc(kScratchBytes));
+    if (scratch == nullptr)
+        return;
+    const PeImportSource src{prefix, prefix_len, file_len, read_at, ctx, scratch, kScratchBytes};
+    *out = PeSummarizeImports(src, kSuspiciousApis, kSuspiciousApiCount);
+    mm::KFree(scratch);
 }
 
 // A-S13 load-time Exploit Guard body over `table` (defined after the public
@@ -1782,6 +1997,11 @@ void MitigationSelfTest()
 // Public API.
 // ---------------------------------------------------------------
 
+u32 GuardInjectionApis(const char* function_name)
+{
+    return PeImportNameMask(function_name, detail::kPeImportNameBytes, kSuspiciousApis, kSuspiciousApiCount);
+}
+
 Report Inspect(const ImageDescriptor& desc)
 {
     Report r;
@@ -2052,6 +2272,50 @@ bool Gate(const ImageDescriptor& desc)
     return GateWithOptions(desc, GateOptions{});
 }
 
+bool GateStreamedPe(ImageDescriptor& desc, u64 file_len, PeImportReadFn read_at, void* ctx, StreamedPeJudgement& j)
+{
+    j = StreamedPeJudgement{};
+    ++g_scan_count;
+    GateOptions opts{};
+    opts.always_out = &j.remember;
+    const Mode mode = EffectiveMode(opts);
+    j.unseen = AdmittedUnseen(desc, mode);
+    if (j.unseen)
+        return true;
+    SummarizePeImports(desc.bytes, desc.size, file_len, read_at, ctx, &j.imports);
+    desc.pe_imports = &j.imports;
+    return JudgeImage(desc, opts, mode);
+}
+
+bool GateBoundPeImports(const ImageDescriptor& desc, u32 bound_apis, StreamedPeJudgement& j)
+{
+    // GAP: an exception covers whatever the file binds, also names that depend on the load address and were not on the
+    // screen when it was given - revisit if the judged api_mask is stored with the exception.
+    if (j.unseen)
+        return true;
+    if ((bound_apis & ~j.imports.api_mask) != 0)
+    {
+        arch::SerialWrite("[guard] bound import names differ from the ones in the file: judging the image again\n");
+        j.imports.api_mask |= bound_apis;
+        ImageDescriptor bound = desc;
+        bound.pe_imports = &j.imports;
+        // Only this answer counts now: it was given with the real names on the
+        // screen. An exception is not looked up, one stored since the first
+        // question was given without them.
+        j.remember = false;
+        ++g_scan_count;
+        GateOptions opts{};
+        opts.always_out = &j.remember;
+        if (!JudgeImage(bound, opts, EffectiveMode(opts)))
+            return false;
+    }
+    u8 h[kImageDigestBytes];
+    if (j.remember && DescriptorDigest(desc, h))
+        GuardRememberAllow(h);
+    j.remember = false;
+    return true;
+}
+
 bool GateThread(ImageKind kind, const char* name)
 {
     // Kernel-internal threads (idle-bsp, reaper, smp-apN, future
@@ -2203,7 +2467,27 @@ const Report* GuardLastReport()
 
 bool GuardPromptActive()
 {
-    return __atomic_load_n(&g_prompt_active, __ATOMIC_ACQUIRE);
+    // SEQ_CST: after GuardPromptHoldOffRaise a false means that no prompt opens.
+    return __atomic_load_n(&g_prompt_active, __ATOMIC_SEQ_CST);
+}
+
+void GuardPromptHoldOffRaise()
+{
+    __atomic_add_fetch(&g_prompt_hold_offs, 1, __ATOMIC_SEQ_CST);
+}
+
+bool GuardPromptHoldOffBegin()
+{
+    GuardPromptHoldOffRaise();
+    if (!GuardPromptActive())
+        return true;
+    GuardPromptHoldOffEnd();
+    return false;
+}
+
+void GuardPromptHoldOffEnd()
+{
+    __atomic_sub_fetch(&g_prompt_hold_offs, 1, __ATOMIC_SEQ_CST);
 }
 
 namespace

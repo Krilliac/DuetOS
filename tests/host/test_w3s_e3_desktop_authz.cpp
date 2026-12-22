@@ -110,6 +110,30 @@ void WindowClipboardClear()
 {
     ++g_scrub_hook_calls;
 }
+// Its behaviour: test_login_text_mode_gate.cpp.
+void ConsoleResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
+// The shell overlays' rows (start menus, Quick Launcher); their behaviour is
+// covered by test_shell_overlay_handover.cpp.
+void DuetStartMenuResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
+void QuickLauncherResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
+void AeroStartMenuResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
+void DialogOpenerCameBack() {}
+void DialogCancelForSessionChange()
+{
+    ++g_scrub_hook_calls;
+}
 } // namespace duetos::drivers::video
 
 namespace duetos::core
@@ -777,6 +801,7 @@ enum class MoveResult : u8
     TooBig = 5,
     IntoItself = 6,
     Partial = 7,
+    PathTooLong = 8,
 };
 using TreeScreenFn = bool (*)(const char* src_path, const char* dst_path, void* ctx);
 MoveResult g_job_rc = MoveResult::Ok;
@@ -932,9 +957,12 @@ enum class Mode : u8
     Fat32,
     Trash,
 };
+#include "w3s_e3_files_pending_enum.inc"
 struct FilesState
 {
     Mode mode;
+    Pending pending;
+    char pending_ramfs_name[64];
     duetos::fs::fat32::DirEntry fat_entries[kFatMax];
     u32 fat_count;
     u32 fat_depth;
@@ -1105,6 +1133,7 @@ namespace duetos::apps::files
 #include "w3s_e3_files_paste.inc"
 #include "w3s_e3_files_copy_selection.inc"
 #include "w3s_e3_files_pub_paste.inc"
+#include "w3s_e3_files_clear_pending.inc"
 #include "w3s_e3_files_reset_logout.inc"
 #include "w3s_e3_files_empty_trash.inc"
 #include "w3s_e3_files_perm_delete.inc"
@@ -1177,6 +1206,35 @@ void TestFilesPermDeleteNeedsAdmin()
     g_state.pending_idx = 5;
     EXPECT_TRUE(PermDeleteSelectedTrash());
     EXPECT_EQ(duetos::apps::trash::g_perm_deletes, 0);
+}
+
+// rv-4: the two-step delete prompt is armed without an admin check, and its
+// confirm checks only the session current at that moment. Armed by one user
+// and left behind the gate, it was committed by the next user's first 'y'.
+void TestFilesArmedDeleteDoesNotOutliveItsSession()
+{
+    using namespace duetos::apps::files;
+    ResetCommon();
+    duetos::apps::trash::g_perm_deletes = 0;
+    g_state.trash_count = 1;
+    g_state.trash_selection = 0;
+    g_state.pending = Pending::PermDeleteFromTrash;
+    g_state.pending_idx = 0;
+    g_state.pending_mode = Mode::Trash;
+    g_state.trash_entries[0].slot_pos = 42;
+    g_state.trash_entries[0].slot_gen = 7;
+    g_state.pending_slot_pos = 42;
+    g_state.pending_slot_gen = 7;
+    std::strcpy(g_state.pending_name, "OLD.TXT");
+    std::strcpy(g_state.trash_entries[0].name, "OLD.TXT");
+    AsGuest();
+    FilesResetForLogout(); // the desktop is handed to the next user
+    AsLocalAdmin();
+    EXPECT_TRUE(g_state.pending == Pending::None);
+    EXPECT_TRUE(g_state.pending_name[0] == '\0');
+    (void)PermDeleteSelectedTrash(); // the admin's 'y': nothing is armed, nothing to handle
+    EXPECT_EQ(duetos::apps::trash::g_perm_deletes, 0);
+    g_state.trash_count = 0;
 }
 
 void TestFilesCreateNeedsAdmin()
@@ -1252,9 +1310,9 @@ void TestFilesRenameNeedsAdmin()
     EXPECT_EQ(duetos::drivers::video::g_lock_depth, 0);
 }
 
-// L05: FAT32 has no in-place folder rename, so RENAME on a folder row is
-// handed to the Files worker as a tree move of the listed folder. It never
-// takes the regular-file rename path, and it needs the same admin rule.
+// L05: RENAME on a folder row is handed to the Files worker, which screens the
+// whole tree and then renames the folder in place. It never takes the
+// regular-file rename path, and it needs the same admin rule.
 void TestFilesFolderRenameGoesToWorker()
 {
     namespace fat = duetos::fs::fat32;
@@ -1325,9 +1383,9 @@ std::string LastToast()
     return shown.empty() ? std::string() : shown.back();
 }
 
-// L05 fix cycle 1: a folder delete / move that stops while removing the
-// source has already taken entries and subfolders away (trash.cpp
-// TreeRemoveHeld). Files must list again and drop every path-stack /
+// L05 fix cycle 1: a folder delete that stops part-way has already taken
+// entries and subfolders away (trash.cpp TreeRemoveHeld), and a folder move
+// that the device failed shows under both names. Files must list again and drop every path-stack /
 // history frame that may point at a freed cluster, and say what is left.
 // Pre-fix the worker did that only on Ok: the listing stayed stale and the
 // toast was the plain "failed" one.
@@ -1346,18 +1404,18 @@ void TestFilesWorkerRelistsAfterPartialFolderRemove()
     EXPECT_EQ(g_trash_slot.finishes, 1);
     EXPECT_EQ(duetos::drivers::video::g_lock_depth, 0);
 
-    // A move to another folder: the copy is whole, the source is not.
+    // A move the device failed: one folder under two names.
     RunFolderJob(TrashJobKind::MoveTo, "/B/SRC", MoveResult::Partial);
     EXPECT_EQ(g_refreshes, 1);
     EXPECT_EQ(g_state.fat_depth, 0u);
     EXPECT_EQ(g_state.fat_hist_len, 0u);
     EXPECT_FALSE(g_clip.live); // a second paste would only collide
-    EXPECT_EQ(LastToast(), std::string("move: the copy is complete - the old folder is partly left"));
+    EXPECT_EQ(LastToast(), std::string("disk error: folder shows twice, disk is read-only until restart"));
 
     // A rename (same parent) says so, instead of "rename failed".
     RunFolderJob(TrashJobKind::MoveTo, "/A/NEW", MoveResult::Partial);
     EXPECT_EQ(g_refreshes, 1);
-    EXPECT_EQ(LastToast(), std::string("rename: the new folder is complete - the old one is partly left"));
+    EXPECT_EQ(LastToast(), std::string("disk error: folder shows twice, disk is read-only until restart"));
 
     // A refusal before anything changed leaves the view where it was.
     RunFolderJob(TrashJobKind::RmDir, "", MoveResult::Failed);
@@ -1479,10 +1537,13 @@ void TestFilesWorkerScreensFolderVerbsAndRestore()
         EXPECT_TRUE(move_fn(kCanary, kFree, nullptr));
     }
 
-    // A folder "moved" onto itself within one parent is a rename that
-    // changes letter case only: said as such, not as a paste into itself.
-    RunFolderJob(TrashJobKind::MoveTo, "/A/src", MoveResult::IntoItself);
-    EXPECT_EQ(LastToast(), std::string("rename: only the letter case differs; not supported for folders"));
+    // A rename that changes letter case only is an ordinary one.
+    RunFolderJob(TrashJobKind::MoveTo, "/A/src", MoveResult::Ok);
+    EXPECT_EQ(LastToast(), std::string("folder renamed"));
+    EXPECT_EQ(g_refreshes, 1);
+    // A folder whose entries would get too long a path: said as such.
+    RunFolderJob(TrashJobKind::MoveTo, "/A/LONG", MoveResult::PathTooLong);
+    EXPECT_EQ(LastToast(), std::string("folder: a path inside would be too long; nothing changed"));
     EXPECT_EQ(g_refreshes, 0);
     RunFolderJob(TrashJobKind::MoveTo, "/A/SRC/SUB/SRC", MoveResult::IntoItself);
     EXPECT_EQ(LastToast(), std::string("paste: a folder cannot go inside itself"));
@@ -3200,9 +3261,15 @@ struct SpkiPin
 } // namespace priv
 namespace net::x509
 {
+bool g_leaf_key_short = false;
+bool g_refuse = false;
 bool Verify(const u8*, u32, const u8* const*, const u32*, u32, const char*, u64)
 {
-    return true;
+    return !g_leaf_key_short && !g_refuse;
+}
+bool CertificateRsaKeyTooShort(const u8*, u32)
+{
+    return g_leaf_key_short;
 }
 } // namespace net::x509
 namespace sched
@@ -3232,9 +3299,11 @@ bool g_last_verified_spki_valid = false;
 u64 g_last_verified_task = 0;
 char g_last_verified_host[256] = {};
 priv::SpkiPin g_last_verified_spki{};
+u64 g_last_short_key_task = 0;
 #include "w3s_e3_browser_cert_verify.inc"
 #include "w3s_e3_browser_reset_spki.inc"
 #include "w3s_e3_browser_take_spki.inc"
+#include "w3s_e3_browser_take_short_key.inc"
 // FetchUrl's Set-Cookie sink (mirrors browser.cpp's CookieCtx).
 namespace net
 {
@@ -3335,6 +3404,49 @@ void TestSpkiRecordIsPerTask()
     pin = priv::SpkiPin{};
     EXPECT_TRUE(TakeVerifiedSpki("claude.ai", &pin));
     EXPECT_EQ(pin.sha256[0], 0xC3);
+    EXPECT_EQ(g_tls_verify_lock.held, 0);
+}
+
+// rsa-minimum-modulus: "the key is too short" is told only to the task whose
+// chain was refused for it, and once.
+void TestShortKeyReasonIsPerTask()
+{
+    using namespace duetos::apps::browser;
+    const u8 leaf[1] = {0xD4};
+    const auto refused = [&] { return !BrowserCertVerify(leaf, 1, nullptr, nullptr, 0, "claude.ai", nullptr); };
+    sched::g_current_task = 7;
+    ResetVerifiedSpki();
+    net::x509::g_leaf_key_short = true;
+    EXPECT_TRUE(refused());
+    sched::g_current_task = 9;
+    EXPECT_FALSE(TakeShortKeyRefusal());
+    sched::g_current_task = 7;
+    EXPECT_TRUE(TakeShortKeyRefusal());
+    EXPECT_FALSE(TakeShortKeyRefusal());
+
+    // The next handshake starts clean, and another refusal has its own reason.
+    EXPECT_TRUE(refused());
+    ResetVerifiedSpki();
+    EXPECT_FALSE(TakeShortKeyRefusal());
+    EXPECT_TRUE(refused());
+    net::x509::g_leaf_key_short = false;
+    net::x509::g_refuse = true;
+    EXPECT_TRUE(refused());
+    EXPECT_FALSE(TakeShortKeyRefusal());
+
+    // Task 9's refusal for another reason does not take task 7's away.
+    sched::g_current_task = 7;
+    net::x509::g_refuse = false;
+    net::x509::g_leaf_key_short = true;
+    EXPECT_TRUE(refused());
+    net::x509::g_leaf_key_short = false;
+    net::x509::g_refuse = true;
+    sched::g_current_task = 9;
+    EXPECT_TRUE(refused());
+    EXPECT_FALSE(TakeShortKeyRefusal());
+    sched::g_current_task = 7;
+    EXPECT_TRUE(TakeShortKeyRefusal());
+    net::x509::g_refuse = false;
     EXPECT_EQ(g_tls_verify_lock.held, 0);
 }
 } // namespace
@@ -3458,6 +3570,7 @@ int main()
     TestFilesWorkerScreensFolderVerbsAndRestore();
     TestFilesWorkerScreensSingleFileAgain();
     TestFilesClipScrub();
+    TestFilesArmedDeleteDoesNotOutliveItsSession();
     TestFilesClipAndPasteRules();
     TestRemoteUnlockScrubsLocalDesktop();
     TestNotesSavesPerUser();
@@ -3476,5 +3589,6 @@ int main()
     TestScrubWarnsOnCookieJarSaveFailure();
     TestLateSetCookieIsDropped();
     TestSpkiRecordIsPerTask();
+    TestShortKeyReasonIsPerTask();
     return duetos_host_test::finish_main("w3s_e3_desktop_authz");
 }

@@ -385,6 +385,12 @@ void OskShow();
 void OskHide();
 void OskToggle();
 bool OskIsVisible();
+
+/// Forget the key under the pointer. For a caller that moved the panel or
+/// the pointer without a pointer packet (the relayout after a mode change):
+/// the old highlight would stay on a key the pointer is no longer over.
+/// The next pointer packet sets it again. Caller holds the compositor lock.
+void OskClearHover();
 #ifndef DUETOS_HOST_TEST
 /// The one user-facing toggle: flips visibility and, when `announce` is set,
 /// raises the on/off toast and logs `[ui] osk on|off`. The Ctrl+Alt+O hotkey,

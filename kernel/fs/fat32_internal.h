@@ -5,7 +5,7 @@
 // primitives below:
 //
 //   fat32.cpp        — volume registry, per-volume lock & scratch
-//                      storage, mount-table lock, FAT sector cache,
+//                      storage, mount-table lock, FAT window cache,
 //                      and BPB/probe primitives.
 //   fat32_dir.cpp    — directory entry decoding & cluster-chain walk.
 //   fat32_lookup.cpp — per-volume seqlock path cache & path resolver.
@@ -20,10 +20,13 @@
 
 #include "drivers/storage/block.h"
 #include "fs/fat32.h"
+#include "fs/fat32_geometry.h"
+#include "mm/kheap.h"
 #include "util/types.h"
 
 #ifdef DUETOS_HOST_TEST
 #include <atomic>
+#include <cstring>
 #include <new>
 #endif
 
@@ -37,8 +40,14 @@ inline constexpr u8 kAttrDirectory = 0x10;
 inline constexpr u8 kAttrLongName = 0x0F; // read_only | hidden | system | volume_id
 
 // Size of each per-volume (and mount-table) direct-mapped I/O scratch buffer.
-// Fits one 512 B..4 KiB sector or cluster (<= 4 KiB).
+// Fits one sector (512 B..4 KiB), NOT one cluster: clusters go up to
+// kMaxClusterBytes (64 KiB), so their contents are moved with
+// ClusterPieceAt / ReadClusterPiece below, never by sectors_per_cluster.
 inline constexpr u32 kScratchBytes = 4096u;
+static_assert(kMaxSectorBytes <= kScratchBytes, "one sector must fit the I/O scratch");
+// Longest single data command (StagingBuffer below). 64 KiB is what the block
+// layer bounces in one piece and what the NVMe driver takes in one command.
+inline constexpr u32 kRunBytes = 65536u;
 // FAT spec: at most 65536 x 32-byte records per directory.
 inline constexpr u32 kMaxDirBytes = 2u * 1024u * 1024u;
 inline constexpr u32 kInvalidVolumeSlot = kMaxVolumes;
@@ -145,7 +154,7 @@ inline u64 AtomicBumpNonZeroGen(u64* gen)
 // When fat32.cpp IS linked (e.g. test_fat32_concurrency_wave14.cpp), its static
 // registrar populates `g_host_volume_ops` so every call uses true per-volume
 // mutexes and per-volume scratch buffers with zero cross-volume serialization.
-extern u8 g_scratch[4096];
+extern u8 g_scratch[kScratchBytes];
 
 class Fat32Guard
 {
@@ -399,6 +408,11 @@ inline i32 VolumeBlockRead(const Volume& v, u64 lba, u32 count, void* buf)
 
 inline i32 VolumeBlockWrite(const Volume& v, u64 lba, u32 count, const void* buf)
 {
+    // Every mutator refuses a read-only volume up front; this also stops one
+    // that passed that check and then waited while Fat32FreezeForShutdown
+    // marked the volume clean.
+    if (v.read_only)
+        return -1;
 #ifdef DUETOS_HOST_TEST
     if (!VolumeBlockGenerationMatches(v))
         return -1;
@@ -425,6 +439,8 @@ inline i32 VolumeBlockFlush(const Volume& v)
 
 inline i32 VolumeBlockDiscard(const Volume& v, u64 lba, u32 count)
 {
+    if (v.read_only)
+        return -1;
 #ifdef DUETOS_HOST_TEST
     if (!VolumeBlockGenerationMatches(v))
         return -1;
@@ -436,10 +452,133 @@ inline i32 VolumeBlockDiscard(const Volume& v, u64 lba, u32 count)
 #endif
 }
 
-// One-sector read into an explicit caller-provided direct-mapped buffer, and
-// one-cluster read into `VolumeScratch(&v)`.
+// One-sector read into an explicit caller-provided direct-mapped buffer.
 bool ReadSectorInto(u32 handle, u64 lba, u8* dst);
-bool ReadCluster(const Volume& v, u32 cluster);
+
+// memcpy (non-overlapping) and memset. The kernel branch takes the compiler
+// builtins, not util/string.h: a host test that includes this header without
+// DUETOS_HOST_TEST also has the C library's declarations.
+inline void CopyBytes(void* dst, const void* src, u64 n)
+{
+#ifdef DUETOS_HOST_TEST
+    std::memcpy(dst, src, static_cast<std::size_t>(n));
+#else
+    __builtin_memcpy(dst, src, n);
+#endif
+}
+
+inline void ZeroBytes(void* dst, u64 n)
+{
+#ifdef DUETOS_HOST_TEST
+    std::memset(dst, 0, static_cast<std::size_t>(n));
+#else
+    __builtin_memset(dst, 0, n);
+#endif
+}
+
+// The buffer file data passes through on its way to or from the disk. Caller
+// memory is never handed to a block driver: it may be outside the direct map,
+// and an odd address is not a valid DMA address everywhere (AHCI).
+// Up to kScratchBytes this is the volume scratch; more takes one KMalloc block
+// (direct map) of at most kRunBytes, freed with the object. When the heap is
+// full it is the scratch again: more commands, same result.
+// `bytes()` is a power of two. While `owned()` is false every other user of
+// the scratch (FAT reads and writes too) overwrites the contents.
+// Stack-only; caller holds `v`'s volume guard for the object's lifetime.
+class StagingBuffer
+{
+  public:
+    StagingBuffer(const Volume& v, u64 want)
+    {
+        if (want > kScratchBytes)
+        {
+            u32 size = kScratchBytes * 2u;
+            while (size < kRunBytes && size < want)
+                size *= 2u;
+            heap_ = static_cast<u8*>(mm::KMalloc(size));
+            if (heap_ != nullptr)
+            {
+                data_ = heap_;
+                bytes_ = size;
+                return;
+            }
+        }
+        data_ = VolumeScratch(&v);
+    }
+    ~StagingBuffer()
+    {
+        if (heap_ != nullptr)
+            mm::KFree(heap_);
+    }
+    StagingBuffer(const StagingBuffer&) = delete;
+    StagingBuffer& operator=(const StagingBuffer&) = delete;
+
+    u8* data() const { return data_; }
+    u32 bytes() const { return bytes_; }
+    bool owned() const { return heap_ != nullptr; }
+
+  private:
+    u8* heap_ = nullptr;
+    u8* data_ = nullptr;
+    u32 bytes_ = kScratchBytes;
+};
+
+// The longest run of adjacent clusters that is moved as one. RunPieceAt
+// counts a run's bytes in 32 bits, so a run stays well below 4 GiB with the
+// largest cluster.
+inline constexpr u32 kMaxRunClusters = 16384u;
+static_assert(u64(kMaxRunClusters) * kMaxClusterBytes <= 0x40000000ull, "a run must stay far below 4 GiB");
+
+// The transfer for the bytes from `offset` on of a run: `clusters` data
+// clusters, adjacent on disk, the first being `first`. At most `want` bytes
+// and at most one buffer of `staging_bytes` (see NextClusterPiece).
+// False when the geometry is bad or the run leaves the volume: a chain link
+// past the BPB-declared volume may still be on the device, and it must never
+// be read (and so never written back).
+inline bool RunPieceAt(const Volume& v, u32 first, u32 clusters, u64 offset, u64 want, u32 staging_bytes,
+                       ClusterPiece* out)
+{
+    if (first < 2 || clusters == 0 || !ValidateGeometry(v))
+        return false;
+    const u64 cluster_end = (u64(v.total_sectors) - v.data_start_sector) / v.sectors_per_cluster + 2u;
+    const u64 run_bytes = u64(clusters) * v.sectors_per_cluster * v.bytes_per_sector;
+    if (u64(first) + clusters > cluster_end || run_bytes > 0xFFFFFFFFull)
+        return false;
+    const u64 lba = u64(v.data_start_sector) + u64(first - 2) * v.sectors_per_cluster;
+    return NextClusterPiece(lba, v.bytes_per_sector, static_cast<u32>(run_bytes), offset, want, staging_bytes, out);
+}
+
+// RunPieceAt for one cluster and the volume scratch.
+inline bool ClusterPieceAt(const Volume& v, u32 cluster, u64 offset, u64 want, ClusterPiece* out)
+{
+    return RunPieceAt(v, cluster, 1u, offset, want, kScratchBytes, out);
+}
+
+// ClusterPieceAt, then read it into `VolumeScratch(&v)`: the wanted bytes are
+// at scratch[out->skip .. out->skip + out->bytes). Caller holds `v`'s guard.
+inline bool ReadClusterPiece(const Volume& v, u32 cluster, u64 offset, u64 want, ClusterPiece* out)
+{
+    return ClusterPieceAt(v, cluster, offset, want, out) &&
+           VolumeBlockRead(v, out->lba, out->sectors, VolumeScratch(&v)) == 0;
+}
+
+// Read the aligned window of up to kScratchBytes of the first FAT copy that
+// holds FAT sector `sec_off` (< fat_size_sectors) into `buf`. Returns the
+// sectors read, with the first one's offset in *first; 0 on an I/O error.
+// If the window cannot be read, `sec_off` alone is tried, so a bad sector
+// only fails the entries it holds.
+inline u32 ReadFatWindow(const Volume& v, u64 sec_off, u8* buf, u64* first)
+{
+    const u32 per_window = kScratchBytes / v.bytes_per_sector;
+    const u64 base = sec_off - sec_off % per_window;
+    const u64 left = v.fat_size_sectors - base;
+    const u32 count = left < per_window ? static_cast<u32>(left) : per_window;
+    *first = base;
+    if (VolumeBlockRead(v, v.reserved_sectors + base, count, buf) == 0)
+        return count;
+    *first = sec_off;
+    return count > 1u && VolumeBlockRead(v, v.reserved_sectors + sec_off, 1, buf) == 0 ? 1u : 0u;
+}
 
 // Read the raw FAT entry for `cluster` (low 28 bits). Returns 0x0FFFFFFF on
 // an I/O error or an entry outside the first FAT copy, i.e. an error reads
@@ -447,7 +586,7 @@ bool ReadCluster(const Volume& v, u32 cluster);
 // (Fat32Trim, which discards free clusters only). Never follow a chain with
 // it: use ReadFatLink, which tells an error from the end of the chain.
 //
-// Backed by a per-volume single-entry FAT sector cache guarded by
+// Backed by a per-volume FAT cache of one window (ReadFatWindow) guarded by
 // `v`'s volume mutex.
 u32 ReadFatEntry(const Volume& v, u32 cluster);
 
@@ -468,6 +607,20 @@ enum class FatLink : u8
 // I/O error on Error: it is never the tail of the chain.
 FatLink ReadFatLink(const Volume& v, u32 cluster, u32* out_next);
 
+// Clusters of the chain from `cluster` on that are adjacent on disk, at least
+// 1 and at most `limit` and kMaxRunClusters. Every link inside the run was read and checked by
+// ReadFatLink; an unreadable or invalid one ends the run, and the caller meets
+// it again when it follows the link of the run's last cluster.
+inline u32 ChainRunLength(const Volume& v, u32 cluster, u64 limit)
+{
+    u32 n = 1;
+    u32 next = 0;
+    while (n < limit && n < kMaxRunClusters && ReadFatLink(v, cluster + n - 1u, &next) == FatLink::Next &&
+           next == cluster + n)
+        ++n;
+    return n;
+}
+
 // Invalidate the Fat32ReadAt sequential cluster-cursor cache. O(1)
 // atomic generation bump per volume — safe even from paths that don't
 // hold Fat32VolumeGuard (such as Fat32Format). When `v == nullptr`,
@@ -479,6 +632,12 @@ void Fat32InvalidateClusterCursorCache(const Volume* v = nullptr);
 // `Fat32InvalidatePathCache(v)` before returning. When `v == nullptr`,
 // invalidates every volume slot.
 void Fat32InvalidatePathCache(const Volume* v = nullptr);
+
+// The device behind `block_handle` is about to be formatted: end its writable
+// mount without touching the disk (a foreign read-only mount stays). That mount
+// believes the clean-shutdown bit is already cleared, while the new file system
+// starts out marked clean. Caller holds Fat32MountGuard.
+void Fat32RetireForFormatLocked(u32 block_handle);
 
 // System-volume selection (fs/system_volume.cpp decides; fat32.cpp holds
 // the state). States, per registry generation (Fat32Shutdown resets):

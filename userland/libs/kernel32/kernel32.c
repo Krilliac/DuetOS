@@ -114,10 +114,22 @@ __declspec(dllexport) void SetLastError(DWORD err)
  * Noreturn terminators (SYS_EXIT = 0, rdi = exit code)
  * ------------------------------------------------------------------ */
 
+extern void kernel32_flush_mapped_views(void); /* kernel32_io.c */
+
+#ifndef DUETOS_K32_CORE_HOST_TEST
+/* SYS_PROCESS_TERMINATE on the current process: ends every thread and makes
+ * `code` the process exit code. SYS_EXIT would end only this thread. */
+static WIN32_NORETURN void k32_sys_process_exit(unsigned int code)
+{
+    __asm__ volatile("int $0x80" : : "a"((long long)145), "D"((long long)-1), "S"((long long)code) : "memory");
+    DUET_USER_TRAP_UNREACHABLE();
+}
+#endif /* !DUETOS_K32_CORE_HOST_TEST */
+
 __declspec(dllexport) WIN32_NORETURN void ExitProcess(UINT uExitCode)
 {
-    __asm__ volatile("int $0x80" : : "a"((long)0) /* SYS_EXIT */, "D"((long)uExitCode));
-    DUET_USER_TRAP_UNREACHABLE();
+    kernel32_flush_mapped_views();
+    k32_sys_process_exit((unsigned int)uExitCode);
 }
 
 /* TerminateProcess(hProcess, uExitCode) — routes through
@@ -731,22 +743,14 @@ __declspec(dllexport) void* DecodePointer(void* Ptr)
     return Ptr;
 }
 
+extern DWORD kernel32_wait_multiple_objects_ex(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
+                                               DWORD dwMilliseconds, BOOL bAlertable);
+
 __declspec(dllexport) DWORD WaitForMultipleObjects(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
                                                    DWORD dwMilliseconds)
 {
-    long long rv;
-    register long long r10_reg __asm__("r10") = (long long)(unsigned long long)dwMilliseconds;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)48), /* SYS_WAIT_MULTI */
-                       "D"((long long)(unsigned long long)nCount), "S"((long long)(UINT_PTR)lpHandles),
-                       "d"((long long)(unsigned long long)bWaitAll), "r"(r10_reg)
-                     : "memory");
-    return (DWORD)rv;
+    return kernel32_wait_multiple_objects_ex(nCount, lpHandles, bWaitAll, dwMilliseconds, 0);
 }
-
-extern DWORD kernel32_wait_multiple_objects_ex(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
-                                               DWORD dwMilliseconds, BOOL bAlertable);
 
 __declspec(dllexport) DWORD WaitForMultipleObjectsEx(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
                                                      DWORD dwMilliseconds, BOOL bAlertable)

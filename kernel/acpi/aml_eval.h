@@ -22,6 +22,8 @@
  *     ObjectType / Match / Mid / Concatenate / To{Integer,Buffer,
  *     String,HexString,DecimalString} / FindSet{Left,Right}Bit.
  *   - Sleep / Stall / Acquire / Release / Notify / Noop.
+ *   - Name, Create*Field and ConcatenateResTemplate inside a method, which
+ *     is how firmware builds a _CRS at run time.
  *   - OperationRegion access for SystemIO, SystemMemory, PCI_Config
  *     directly; EmbeddedControl / SMBus via a registered handler
  *     (the EC driver plugs in here in a later slice).
@@ -33,6 +35,11 @@
  *   - Regions with computed (non-constant) offset/length are lazily
  *     evaluated via AmlEvaluateComputedRegionBounds on FieldRead /
  *     FieldWrite with recursion + overflow + length bounds checks.
+ *
+ * Limits: tables are firmware input, so an evaluation that would need itself
+ * (a Name whose value leads back to the Name), nests deeper than its stack
+ * allows or runs too long is refused as a whole: every entry point then
+ * reports failure, never a partial value. The numbers are in aml_eval.cpp.
  *
  * Context: kernel, process context only (Stall/Sleep busy-wait on
  * the monotonic clock; never call from IRQ context).
@@ -110,6 +117,15 @@ bool AmlEvaluateInteger(const char* path, u64* out, const AmlValue* args = nullp
 bool AmlEvaluatePackageInts(const char* path, u64* out, u32 cap, u32* count, const AmlValue* args = nullptr,
                             u32 argc = 0);
 
+// Evaluate a method/name that returns a Package and report whether
+// `match` accepts one of its top-level elements. For lists that may
+// hold strings (`_CID`), which the integer flattener above cannot
+// show. `match` runs while the 26 KiB arena is on the stack and must
+// not evaluate AML itself, which would put a second one there.
+// Returns false also when the path is missing / evaluation failed /
+// the result is not a Package.
+bool AmlPackageAnyElement(const char* path, bool (*match)(const AmlValue& element));
+
 // Run a raw method-body TermList directly (used by the boot
 // self-test to exercise the interpreter on synthetic bytecode
 // without depending on firmware DSDT contents). `aml`/`len`
@@ -153,6 +169,8 @@ struct AmlHostMmioCacheStats
 void AmlSetHostMmioHooks(AmlHostMapPageFn map_fn, AmlHostRemapPageFn remap_fn, void* ctx);
 void AmlSetHostRegionExprHook(AmlHostRegionExprFn fn, void* ctx);
 void AmlResetHostMmioCache();
+// Forgets every value a Store() left in a Name, as a reboot does.
+void AmlResetHostNameOverlay();
 AmlHostMmioCacheStats AmlGetHostMmioCacheStats();
 #endif
 

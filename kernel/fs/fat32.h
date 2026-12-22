@@ -105,11 +105,12 @@ struct Volume
     u32 fat_size_sectors;
     u32 total_sectors;
     u32 root_cluster;
-    u32 data_start_sector; // LBA (within the partition) of cluster 2
-    u32 volume_id;         // BS_VolID serial (BPB offset 67)
-    char volume_label[12]; // BS_VolLab (BPB offset 71, 11 bytes), NUL-terminated
-    bool read_only;        // true for opt-in foreign interop mounts (writes refused)
-    u32 root_entry_count;  // filled count of root_entries below
+    u32 data_start_sector;  // LBA (within the partition) of cluster 2
+    u32 volume_id;          // BS_VolID serial (BPB offset 67)
+    char volume_label[12];  // BS_VolLab (BPB offset 71, 11 bytes), NUL-terminated
+    bool read_only;         // writes refused: a read-only mount, or a writable one that was stopped later
+    bool mounted_read_only; // read_only as it was at mount time (device write-protected, or a foreign mount)
+    u32 root_entry_count;   // filled count of root_entries below
     DirEntry root_entries[kMaxDirEntries];
 };
 
@@ -159,6 +160,10 @@ bool Fat32OwnedRegistryContains(u32 block_handle);
 /// `Fat32MountForeignReadOnly`). Every mutating FAT32 entry point
 /// refuses volumes where this is true.
 bool Fat32VolumeIsReadOnly(const Volume* v);
+
+/// Guarded read of `mounted_read_only` (false if null or not live). Unlike
+/// Fat32VolumeIsReadOnly it stays false for a writable volume stopped later.
+bool Fat32VolumeMountedReadOnly(const Volume* v);
 
 /// Probe a block-device handle for a DuetOS-owned FAT32 volume. On
 /// success: validates BPB geometry (`ValidateGeometry`), verifies
@@ -276,8 +281,8 @@ const Volume* Fat32EspVolume();
 /// That distinction is not academic. On 2026-08-03 a FAT32 write wedged
 /// while holding the volume lock; the kheartbeat task then blocked
 /// acquiring it inside PersistBootSlotState and never beat again for 455
-/// seconds. Because HungTaskTick() runs from inside the heartbeat beat,
-/// the hung-task detector went with it — so a task hung for 459 s
+/// seconds. HungTaskTick() then ran from inside the heartbeat beat (it has
+/// its own task now), so the detector went with it - a task hung for 459 s
 /// produced zero warnings and the whole thing surfaced only as an opaque
 /// `qemu_timeout`. A watchdog that the watched subsystem can block is not
 /// a watchdog.
@@ -399,7 +404,8 @@ i64 Fat32ListDirWindowAtSlot(const Volume* v, u32 first_cluster, u64 dir_slot_po
 /// the number of bytes actually written (0..file.size_bytes), or
 /// -1 on any I/O failure. Safe to call with max==0 (trivially
 /// returns 0). Follows the cluster chain through the FAT; no
-/// caching, no prefetch — a fresh BlockDeviceRead per cluster.
+/// caching, no prefetch. Clusters that are adjacent on disk are
+/// read with one command per 64 KiB.
 ///
 /// Bounded: caps at 65536 clusters (256 MiB at 4 KiB cluster), so
 /// a corrupt chain that self-loops can't spin forever. Bounded
@@ -421,9 +427,11 @@ i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
 /// Returning false stops the stream cleanly.
 using ReadChunkCb = bool (*)(const u8* data, u64 len, void* ctx);
 
-/// Stream a file's contents cluster-by-cluster, calling `cb` once
-/// per cluster with the valid byte count (trimmed to the file's
-/// size on the last cluster). Good for piping to the console or
+/// Stream a file's contents in order, calling `cb` with chunks of at
+/// most 4 KiB, each starting at a 4 KiB boundary of its cluster (one
+/// chunk per cluster when clusters are 4 KiB or smaller; the last one
+/// is trimmed to the file's size). `cb` may call back into this
+/// driver on the same volume. Good for piping to the console or
 /// a network socket without needing to allocate a size-of-file
 /// buffer. Returns true on clean completion OR when cb stops the
 /// walk; false on I/O error.
@@ -507,6 +515,8 @@ i64 Fat32CreateInRoot(const Volume* v, const char* name, const void* buf, u64 le
 /// Returns true on success, false if the file is not found or
 /// I/O fails mid-way. On partial failure the on-disk state MAY
 /// be inconsistent — v0 has no journaling.
+/// A directory is refused, as in Fat32DeleteAtPath and Fat32DeleteAtPathIf;
+/// Fat32RmdirAtPath removes one.
 bool Fat32DeleteInRoot(const Volume* v, const char* name);
 
 /// Flush the volume's underlying block device. Routes through
@@ -569,6 +579,25 @@ i64 Fat32TruncateInRoot(const Volume* v, const char* name, u64 new_size);
 // ---------------------------------------------------------------
 
 i64 Fat32CreateAtPath(const Volume* v, const char* path, const void* buf, u64 len);
+
+enum class Fat32CreateStatus : u8
+{
+    Created,
+    Exists,    // the name is taken (by a file or a directory)
+    NoParent,  // the parent directory does not resolve
+    BadName,   // not a name FAT32 can store
+    NoSpace,   // the directory needs a cluster and none is free
+    OverQuota, // the caller's disk quota allows no further file
+    ReadOnly,
+    Refused, // system-reserved path without a SystemFileWriteScope
+    Io,
+};
+
+/// open(O_CREAT): create the empty file `path` unless the name is taken.
+/// The check, the create and the read-back of the new entry (`out`, set on
+/// Created only) are one Fat32VolumeGuard hold, so of two racing creators
+/// exactly one gets Created. Task context; may sleep.
+Fat32CreateStatus Fat32CreateEmptyAtPath(const Volume* v, const char* path, DirEntry* out);
 bool Fat32DeleteAtPath(const Volume* v, const char* path);
 i64 Fat32TruncateAtPath(const Volume* v, const char* path, u64 new_size);
 i64 Fat32AppendAtPath(const Volume* v, const char* path, const void* buf, u64 len);
@@ -618,6 +647,19 @@ bool Fat32RegisterIdentityProbe(Fat32IdentityInUseFn fn);
 /// when the incarnation is gone. Takes the volume lock.
 bool Fat32EntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out);
 
+/// The same entry, but `out->slot_pos / slot_gen` name the record the file
+/// has NOW, as a path lookup of its present name returns them. An unlinked
+/// file keeps the last ones it had, which no other file ever gets. For
+/// comparing a holder's file with a path (fstat against stat); every
+/// identity-addressed call still wants the identity the holder keeps.
+bool Fat32CurrentEntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out);
+
+/// True when two identities name one file. Holders that opened it on either
+/// side of a rename have different ones, so comparing the pairs is not enough.
+/// Both are resolved in one volume-lock hold: between two, a rename could make
+/// one file look like two. False when either incarnation is gone. No I/O.
+bool Fat32SameFileAtSlots(const Volume* v, u64 a_pos, u64 a_gen, u64 b_pos, u64 b_gen);
+
 /// Identity-addressed append / resize (no path): the same semantics as
 /// Fat32AppendAtPath / Fat32TruncateAtPath on the file incarnation
 /// (`slot_pos`, `slot_gen`), following renames and orphans like
@@ -645,8 +687,9 @@ enum class Fat32SlotWriteMode : u8
 /// snapshot and the write can never turn into -1 (Fat32WriteInPlace on a
 /// stale snapshot refuses a write past the live size). Returns the bytes
 /// written (a short count only for InPlaceClip or a partial append), -1 when
-/// the incarnation is gone, is a directory, the mode refuses the offset, or
-/// on I/O error. `*out_size_before` (optional) receives the live size seen
+/// the incarnation is gone, is a directory, the mode refuses the offset, the
+/// volume is full, or on I/O error; a failed write past the end takes its
+/// zero-extension back, so the size is as before. `*out_size_before` (optional) receives the live size seen
 /// under the lock before any extension; `*out_after` (optional) the live
 /// entry after the write.
 i64 Fat32WriteAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 offset, const void* buf, u64 len,
@@ -657,6 +700,11 @@ i64 Fat32WriteAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 offset, co
 /// FAT32; the next close / unlink / rename on the volume reaps). No-op when
 /// nothing is tracked (one relaxed load). Task context, no spinlock held.
 void Fat32ReapUnreferenced(const Volume* v);
+
+/// Disk space, in `block_bytes` units rounded up per file, of the unlinked but
+/// still open files on `v` that a quota counts against `uid`. 0 when `v` is
+/// null. Takes the volume lock when anything is tracked; task context.
+u64 Fat32OrphanBlocks(const Volume* v, u32 uid, u32 block_bytes);
 
 /// True iff `pred` holds for the live incarnation (`slot_pos`, `slot_gen`)
 /// itself or for an older identity a rename forward maps to it (a holder
@@ -735,23 +783,35 @@ enum class Fat32ReplaceStatus : u8
 Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* final_path, const char* staging_path,
                                                    const void* buf, u64 len);
 
-/// Rename a regular file from `src_path` to `dst_path`. v0
-/// implementation is a copy-then-delete: read the source's
-/// bytes via Fat32ReadFile, Fat32CreateAtPath the destination
-/// with the same bytes, then Fat32DeleteAtPath the source.
-/// Both paths are volume-relative (leading '/' tolerated).
-///
-/// Constraints (v0):
-///   - Source must exist and be a regular file (not a directory).
-///   - Destination must NOT exist (no implicit overwrite).
-///   - Source size must fit in the bounce buffer (kRenameMax).
-///     Larger files return false rather than performing a
-///     truncating copy.
-///
-/// Returns true on success, false on any validation / I/O /
-/// allocation failure. Non-atomic: a power loss between the
-/// create and delete leaves both names live (sub-GAP).
+/// Room for the folder part of a path (its NUL included, leading '/' left out)
+/// in every call that creates, changes, renames or removes the entry at a path;
+/// a longer one fails. Lookups and listings have no such limit, so whatever
+/// moves entries without touching them must check it (trash::DirMove does).
+inline constexpr u32 kParentPathCap = 256;
+
+/// Rename or move the regular file `src_path` to `dst_path` (both
+/// volume-relative, leading '/' tolerated) by moving its directory record:
+/// the cluster chain stays, no data is copied, open descriptions follow.
+/// Refuses a directory (Fat32RenameDirAtPath) and an existing destination.
+/// A power cut leaves the old name, the new name, or both; the next mount
+/// drops one of a pair. False = refused or an I/O error.
 bool Fat32RenameAtPath(const Volume* v, const char* src_path, const char* dst_path);
+
+/// Rename or move the directory `src_path` to `dst_path` in place, in a
+/// handful of sector writes whatever the folder holds. First cluster, times
+/// and attributes are kept, ".." follows a new parent, and files open inside
+/// stay open. A new name that differs only in letter case is allowed.
+/// Refuses the root, a destination that exists or lies inside `src_path`, a
+/// system-reserved path, and a folder whose dot records are damaged.
+/// False = refused, or an I/O error: then the old name is back, or, when the
+/// device failed that as well, both names show and the volume is read-only.
+/// After a power cut the next mount shows the whole folder under the old or
+/// the new name (wiki/filesystem/FAT32.md "Crash consistency").
+///
+/// It checks these two paths only. A caller must check every entry inside the
+/// folder first, as trash::DirMove does: rules on paths (canary files, protected
+/// persistence paths) under the old and new path, and kParentPathCap.
+bool Fat32RenameDirAtPath(const Volume* v, const char* src_path, const char* dst_path);
 
 /// Overwrite-capable rename variant (POSIX rename(2) / atomic-replace
 /// semantics): if `dst_path` already exists as a regular file, replaces it
@@ -793,6 +853,23 @@ void Fat32OwnershipSelfTest();
 /// dumps).
 void Fat32DriverLockOwner(u64* tid_out, u64* acquire_rip_out);
 
+/// What Fat32FreezeForShutdown did, counted per writable volume.
+struct Fat32FreezeResult
+{
+    u32 clean; ///< marked clean on disk
+    u32 dirty; ///< frozen but left marked dirty (needs fsck, or an I/O error)
+    u32 busy;  ///< its lock was not free in time: not frozen, left as it is
+};
+
+/// Last FAT32 writes before a reboot or power-off: for every writable volume,
+/// free the files that were unlinked while open, make everything durable, set
+/// the clean-shutdown bit, and turn the volume read-only so nothing written
+/// later (log drain, running programs) can make the bit a lie. A volume that
+/// was mounted dirty, leaked clusters or has shared chains is never marked
+/// clean. One way: do not use it on a path that keeps running, such as S3.
+/// Task context; waits at most 2 s per volume for its lock.
+Fat32FreezeResult Fat32FreezeForShutdown();
+
 /// Drop the in-memory volume registry. Used by the
 /// `fs/fat32` fault-domain teardown so a subsequent `Fat32Probe`
 /// re-walks the block layer cleanly. The on-disk content is left
@@ -817,7 +894,7 @@ bool Fat32ForgetVolume(u32 block_handle);
 bool Fat32ForgetVolumeForGeneration(u32 block_handle, u32 expected_generation);
 
 /// Drop the foreign read-only volume at registry slot `index`. Refuses slot 0
-/// and any slot that is not `read_only`, returning false, so a foreign-mount
+/// and any slot that was mounted writable, returning false, so a foreign-mount
 /// teardown can never retract the RW system volume that shares its block
 /// handle (Fat32ForgetVolume matches the first slot with that handle).
 bool Fat32ForgetVolumeAt(u32 index);

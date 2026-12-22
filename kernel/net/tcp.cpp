@@ -41,7 +41,7 @@ namespace internal
 // early boot paths; constant (zero) initialization is required because the
 // kernel only walks .init_array after the heap is online.
 constinit Tcb g_tcbs[kTcbCap] = {};
-constinit u8 g_buckets[kTcbBuckets] = {};
+constinit u16 g_buckets[kTcbBuckets] = {};
 constinit Stats g_stats = {};
 constinit bool g_initialised = false;
 
@@ -51,6 +51,7 @@ constinit u16 g_ephemeral_cursor = 49152;
 
 // ML-02 (net-0): see tcp_internal.h. Seeded in tcp::Init (tcp_timer.cpp).
 constinit u64 g_isn_secret = 0;
+constinit u32 g_rcv_growth_bytes = 0;
 // Tagged with `kLockClassNetTcb` for lockdep. May nest above
 // `kLockClassNetInterface` (via NetStackTransmit) and `kLockClassSched`
 // (via WaitQueueWakeAll); never acquires `kLockClassNetSocket` or any
@@ -150,24 +151,26 @@ DUETOS_NO_SANITIZE_WRAP u32 GenIsnV6(const Ipv6Address& local_ip6, u16 local_por
     return u32(NowTicks() >> 6) + keyed;
 }
 
-TcbId MakeId(u32 idx, u8 generation)
+static_assert(kTcbCap < 0xFFFFu);
+
+TcbId MakeId(u32 idx, u64 generation)
 {
-    // Bits[31:24] = generation, bits[23:0] = idx + 1 (so idx 0 is
+    // Bits[63:16] = generation, bits[15:0] = idx + 1 (so idx 0 is
     // a valid handle and TcbId == 0 still means "invalid").
-    return (u32(generation) << 24) | ((idx + 1) & 0x00FFFFFFu);
+    return (generation << 16) | ((idx + 1) & 0xFFFFu);
 }
 
 bool DecodeId(TcbId id, u32* out_idx)
 {
     if (id == kInvalidTcbId)
         return false;
-    const u32 idx_plus_one = id & 0x00FFFFFFu;
+    const u32 idx_plus_one = u32(id & 0xFFFFu);
     if (idx_plus_one == 0 || idx_plus_one > kTcbCap)
         return false;
     const u32 idx = idx_plus_one - 1;
     if (!g_tcbs[idx].in_use || g_tcbs[idx].initializing)
         return false;
-    if (g_tcbs[idx].generation != u8(id >> 24))
+    if (MakeId(idx, g_tcbs[idx].generation) != id)
         return false;
     *out_idx = idx;
     return true;
@@ -187,7 +190,7 @@ void BucketInsert(u32 idx)
     const u32 h = t.is_ipv6 ? BucketHashV6(t.interface_binding, t.local_ip6, t.local_port, t.remote_ip6, t.peer_port)
                             : BucketHash(t.interface_binding, t.local_ip, t.local_port, t.peer_ip, t.peer_port);
     t.bucket_next = g_buckets[h];
-    g_buckets[h] = u8(idx);
+    g_buckets[h] = u16(idx);
 }
 
 void BucketRemove(u32 idx)
@@ -195,10 +198,10 @@ void BucketRemove(u32 idx)
     Tcb& t = g_tcbs[idx];
     const u32 h = t.is_ipv6 ? BucketHashV6(t.interface_binding, t.local_ip6, t.local_port, t.remote_ip6, t.peer_port)
                             : BucketHash(t.interface_binding, t.local_ip, t.local_port, t.peer_ip, t.peer_port);
-    u8* prev = &g_buckets[h];
+    u16* prev = &g_buckets[h];
     while (*prev != kBucketNone)
     {
-        if (*prev == u8(idx))
+        if (*prev == u16(idx))
         {
             *prev = t.bucket_next;
             t.bucket_next = kBucketNone;
@@ -211,7 +214,7 @@ void BucketRemove(u32 idx)
 u32 LookupExact(NetInterfaceBinding binding, Ipv4Address local_ip, u16 local_port, Ipv4Address peer_ip, u16 peer_port)
 {
     const u32 h = BucketHash(binding, local_ip, local_port, peer_ip, peer_port);
-    u8 idx = g_buckets[h];
+    u16 idx = g_buckets[h];
     while (idx != kBucketNone)
     {
         Tcb& t = g_tcbs[idx];
@@ -228,7 +231,7 @@ u32 LookupExactV6(NetInterfaceBinding binding, const Ipv6Address& local_ip6, u16
                   const Ipv6Address& remote_ip6, u16 peer_port)
 {
     const u32 h = BucketHashV6(binding, local_ip6, local_port, remote_ip6, peer_port);
-    u8 idx = g_buckets[h];
+    u16 idx = g_buckets[h];
     while (idx != kBucketNone)
     {
         Tcb& t = g_tcbs[idx];
@@ -394,6 +397,8 @@ void ResetTcbStorage(Tcb& t)
     t.nodelay = false;
     t.sws_override = false;
     t.max_snd_wnd = 0;
+    t.ack_reply_round_start = 0;
+    t.ack_replies = 0;
     t.peer_fin_seen = false;
     t.peer_fin_seq = 0;
     t.tx_closed = false;
@@ -411,8 +416,13 @@ void ResetTcbStorage(Tcb& t)
     t.rcvbuf_tail = 0;
     t.rcvbuf_count = 0;
     t.rtx_count = 0;
-    for (u32 i = 0; i < kReassQueueMax; ++i)
-        t.oo_queue[i].in_use = false;
+    t.oo_count = 0;
+    t.oo_newest = 0;
+    t.rcv_round_start = 0;
+    t.rcv_round_bytes = 0;
+    t.rcv_growing = false;
+    t.handshake_rtt_ticks = kDefaultRcvRttTicks;
+    t.handshake_sent_ticks = 0;
 }
 
 bool AllocTcbBuffers(Tcb& t)
@@ -438,6 +448,24 @@ bool AllocTcbBuffers(Tcb& t)
     }
     for (u32 i = 0; i < kRtxQueueMax; ++i)
         t.rtx_queue[i].len = 0;
+    t.rcvbuf_cap = kRcvBufBytes;
+    return true;
+}
+
+static void ReleaseRcvGrowth(u32 bytes)
+{
+    __atomic_fetch_sub(&g_rcv_growth_bytes, bytes, __ATOMIC_RELAXED);
+}
+
+static bool ReserveRcvGrowth(u32 bytes)
+{
+    u32 used = __atomic_load_n(&g_rcv_growth_bytes, __ATOMIC_RELAXED);
+    do
+    {
+        if (used > kRcvGrowthBudgetBytes || bytes > kRcvGrowthBudgetBytes - used)
+            return false;
+    } while (!__atomic_compare_exchange_n(&g_rcv_growth_bytes, &used, used + bytes, false, __ATOMIC_RELAXED,
+                                          __ATOMIC_RELAXED));
     return true;
 }
 
@@ -453,6 +481,9 @@ void FreeTcbBuffers(Tcb& t)
     {
         mm::KFree(t.rcvbuf);
         t.rcvbuf = nullptr;
+        if (t.rcvbuf_cap > kRcvBufBytes)
+            ReleaseRcvGrowth(t.rcvbuf_cap - kRcvBufBytes);
+        t.rcvbuf_cap = 0;
     }
     if (t.rtx_queue != nullptr)
     {
@@ -538,7 +569,7 @@ TcbId Listen(u32 iface_index, Ipv4Address local_ip, u16 local_port, u32 backlog)
         return kInvalidTcbId;
     }
     Tcb& t = g_tcbs[idx];
-    const u8 gen = u8(t.generation + 1);
+    const u64 gen = t.generation + 1;
     ResetTcbStorage(t);
     t.generation = gen;
     t.in_use = true;
@@ -675,10 +706,10 @@ TcbId Connect(u32 iface_index, Ipv4Address dst_ip, u16 dst_port, u16 local_port)
         return kInvalidTcbId;
     }
     Tcb& t = g_tcbs[idx];
-    const u8 gen = u8(t.generation + 1);
+    const u64 gen = t.generation + 1;
     ResetTcbStorage(t);
     t.generation = gen;
-    t.in_use = true;
+    MarkTcbLive(t);
     t.initializing = true;
     // Pin the chosen local port before releasing g_tcb_lock so a peer CPU
     // running AllocEphemeralPort() cannot hand out the same port while
@@ -724,8 +755,8 @@ TcbId Connect(u32 iface_index, Ipv4Address dst_ip, u16 dst_port, u16 local_port)
     // ML-02 (net-0): RFC 6528 keyed ISN — see GenIsn.
     t.iss = GenIsn(t.local_ip, t.local_port, t.peer_ip, t.peer_port);
     t.snd_una = t.iss;
-    t.snd_nxt = t.iss + 1;   // SYN consumes one
-    t.ecn_react_seq = t.iss; // ECE reactions armed from the first byte
+    t.snd_nxt = SeqAdd(t.iss, 1); // SYN consumes one
+    t.ecn_react_seq = t.iss;      // ECE reactions armed from the first byte
     t.rcv_wnd = kRcvBufBytes;
     t.mss_send = kDefaultMss;
     BucketInsert(idx);
@@ -737,6 +768,7 @@ TcbId Connect(u32 iface_index, Ipv4Address dst_ip, u16 dst_port, u16 local_port)
     // classic fallback); a non-ECN peer clears all three bits.
     AccEcnInitClientSyn(t.accecn);
     SendSegment(t, kFlagSyn | kFlagEce | kFlagCwr, t.iss, 0, nullptr, 0);
+    t.handshake_sent_ticks = NowTicks();
     // Arm retransmit.
     t.rtx_deadline = NowTicks() + t.rto_ticks;
     sync::SpinLockRelease(g_tcb_lock, flags);
@@ -756,7 +788,9 @@ bool WaitConnected(TcbId id, u64 timeout_ticks)
             sync::SpinLockRelease(g_tcb_lock, flags);
             return false;
         }
-        if (t->state == State::Established)
+        // Anything past the handshake counts: a server that answers and closes at once has already moved us on to
+        // CLOSE_WAIT, with its data waiting to be read.
+        if (static_cast<u8>(t->state) >= static_cast<u8>(State::Established))
         {
             sync::SpinLockRelease(g_tcb_lock, flags);
             return true;
@@ -772,10 +806,10 @@ bool WaitConnected(TcbId id, u64 timeout_ticks)
             sync::SpinLockRelease(g_tcb_lock, flags);
             return false;
         }
-        const u64 wait = deadline - now;
-        const u64 step = (wait < 5) ? wait : 5;
+        const StreamWait wait{&t->connect_wq, &t->event_seq, __atomic_load_n(&t->event_seq, __ATOMIC_RELAXED)};
         sync::SpinLockRelease(g_tcb_lock, flags);
-        sched::SchedSleepTicks(step);
+        if (StreamWaitPark(wait, deadline - now) == sched::WaitQueueBlockResult::Cancelled)
+            return false;
     }
 }
 
@@ -803,11 +837,9 @@ i32 Send(TcbId id, const u8* data, u32 len)
     }
     const u32 free_bytes = kSndBufBytes - t->sndbuf_count;
     const u32 take = (len < free_bytes) ? len : free_bytes;
-    for (u32 i = 0; i < take; ++i)
-    {
-        t->sndbuf[t->sndbuf_head] = data[i];
-        t->sndbuf_head = (t->sndbuf_head + 1) % kSndBufBytes;
-    }
+    if (take > 0)
+        RingWrite(t->sndbuf, kSndBufBytes, t->sndbuf_head, data, take);
+    t->sndbuf_head = RingAdvance(t->sndbuf_head, take, kSndBufBytes);
     t->sndbuf_count += take;
     DrainSendBuffer(*t);
     sync::SpinLockRelease(g_tcb_lock, flags);
@@ -816,9 +848,85 @@ i32 Send(TcbId id, const u8* data, u32 len)
     return i32(take);
 }
 
-i32 RecvNonblocking(TcbId id, u8* out, u32 cap)
+namespace
+{
+
+// Caller holds g_tcb_lock. Counts `taken` bytes the reader just removed and, once per round trip, decides whether the
+// ring limits the connection: a reader that takes at least half the ring per round trip is keeping up with a sender
+// that our window holds back (or is about to). Half, not all, so the window is already open when the sender's own
+// window doubles. Returns the capacity to grow to, or 0.
+u32 RcvGrowthTarget(internal::Tcb& t, u32 taken)
+{
+    t.rcv_round_bytes = (taken > 0xFFFFFFFFu - t.rcv_round_bytes) ? 0xFFFFFFFFu : t.rcv_round_bytes + taken;
+    const u64 now = internal::NowTicks();
+    u32 rtt = t.rtt_have_sample ? t.srtt_ticks : t.handshake_rtt_ticks;
+    rtt = (rtt == 0) ? 1 : rtt; // below one tick: judge per tick
+    const u64 elapsed = now - t.rcv_round_start;
+    if (elapsed < rtt)
+        return 0;
+    const u64 per_round = u64(t.rcv_round_bytes) * rtt / elapsed;
+    t.rcv_round_start = now;
+    t.rcv_round_bytes = 0;
+    const u32 limit = (t.rcv_wscale != 0) ? kRcvBufMaxBytes : kRcvBufUnscaledMaxBytes;
+    if (per_round < t.rcvbuf_cap / 2 || t.rcvbuf_cap >= limit || t.rcv_growing || t.peer_fin_seen)
+        return 0;
+    return t.rcvbuf_cap * 2;
+}
+
+// Bytes from the first unread one to the end of the last out-of-order run. Those runs sit behind rcvbuf_count.
+DUETOS_NO_SANITIZE_WRAP u32 RcvBytesInUse(const internal::Tcb& t)
+{
+    const u32 runs = (t.oo_count == 0) ? 0 : t.oo_ranges[t.oo_count - 1].right - t.rcv_nxt;
+    return (runs > t.rcvbuf_cap - t.rcvbuf_count) ? t.rcvbuf_cap : t.rcvbuf_count + runs;
+}
+
+// Swap in a ring of `new_cap` bytes (twice the current one). Task context, no locks held: the allocation happens
+// unlocked with t.rcv_growing set, so at most one grower works on a TCB, and the id is checked again afterwards. Over
+// budget or out of memory the connection keeps its ring. The copy runs under g_tcb_lock with interrupts off. A reader
+// that keeps up leaves little to copy; the worst case is a full ring, 256 KiB on the last of at most four doublings.
+void GrowRcvBuffer(TcbId id, u32 new_cap)
 {
     using namespace internal;
+    const u32 extra = new_cap / 2;
+    const bool reserved = ReserveRcvGrowth(extra);
+    u8* unused = reserved ? static_cast<u8*>(mm::KMalloc(new_cap)) : nullptr;
+    bool grown = false;
+    auto flags = sync::SpinLockAcquire(g_tcb_lock);
+    Tcb* t = TcbFromId(id);
+    if (t != nullptr)
+    {
+        if (unused != nullptr && t->rcvbuf != nullptr && t->rcvbuf_cap == new_cap - extra)
+        {
+            RingRead(t->rcvbuf, t->rcvbuf_cap, t->rcvbuf_tail, unused, RcvBytesInUse(*t));
+            u8* const old = t->rcvbuf;
+            t->rcvbuf = unused;
+            unused = old;
+            t->rcvbuf_cap = new_cap;
+            t->rcvbuf_tail = 0;
+            t->rcvbuf_head = t->rcvbuf_count;
+            grown = true;
+            if (!t->peer_fin_seen)
+            {
+                t->rcv_wnd = t->rcvbuf_cap - t->rcvbuf_count;
+                SendSegment(*t, kFlagAck, t->snd_nxt, t->rcv_nxt, nullptr, 0);
+            }
+        }
+        t->rcv_growing = false;
+    }
+    sync::SpinLockRelease(g_tcb_lock, flags);
+    if (unused != nullptr)
+        mm::KFree(unused);
+    if (reserved && !grown)
+        ReleaseRcvGrowth(extra);
+}
+
+} // namespace
+
+i32 RecvNonblocking(TcbId id, u8* out, u32 cap, i32 peek_at)
+{
+    using namespace internal;
+    if (cap > kRecvCopyMaxBytes)
+        cap = kRecvCopyMaxBytes;
     if (cap > 0 && out == nullptr)
         return -1;
     auto flags = sync::SpinLockAcquire(g_tcb_lock);
@@ -828,7 +936,8 @@ i32 RecvNonblocking(TcbId id, u8* out, u32 cap)
         sync::SpinLockRelease(g_tcb_lock, flags);
         return -1;
     }
-    if (t->rcvbuf_count == 0)
+    const u32 skip = (peek_at > 0) ? static_cast<u32>(peek_at) : 0;
+    if (t->rcvbuf_count <= skip)
     {
         // Peer FIN consumed and buffer drained → orderly EOF.
         if (t->peer_fin_seen)
@@ -844,22 +953,32 @@ i32 RecvNonblocking(TcbId id, u8* out, u32 cap)
         sync::SpinLockRelease(g_tcb_lock, flags);
         return -2; // would block
     }
-    const u32 take = (cap < t->rcvbuf_count) ? cap : t->rcvbuf_count;
-    for (u32 i = 0; i < take; ++i)
+    const u32 available = t->rcvbuf_count - skip;
+    const u32 take = (cap < available) ? cap : available;
+    if (take > 0)
+        RingRead(t->rcvbuf, t->rcvbuf_cap, RingAdvance(t->rcvbuf_tail, skip, t->rcvbuf_cap), out, take);
+    if (peek_at >= 0)
     {
-        out[i] = t->rcvbuf[t->rcvbuf_tail];
-        t->rcvbuf_tail = (t->rcvbuf_tail + 1) % kRcvBufBytes;
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        return i32(take);
     }
+    t->rcvbuf_tail = RingAdvance(t->rcvbuf_tail, take, t->rcvbuf_cap);
     t->rcvbuf_count -= take;
-    // Advance the advertised window — peer can send more now.
-    const u32 free_bytes = kRcvBufBytes - t->rcvbuf_count;
-    if (free_bytes > t->rcv_wnd && (free_bytes - t->rcv_wnd) >= t->mss_send)
+    // Tell the peer about the space only when it matters (RFC 9293 3.8.6.2.2): at least a segment more, and either the
+    // window it knows is running low or the step is large. Otherwise the ACK of its next segment carries the news.
+    const u32 free_bytes = t->rcvbuf_cap - t->rcvbuf_count;
+    const u32 gain = (free_bytes > t->rcv_wnd) ? free_bytes - t->rcv_wnd : 0;
+    if (gain >= t->mss_send && !t->peer_fin_seen && (t->rcv_wnd < t->rcvbuf_cap / 2 || gain >= t->rcvbuf_cap / 4))
     {
         t->rcv_wnd = free_bytes;
-        // Window opened — send an ACK so the peer learns.
         SendSegment(*t, kFlagAck, t->snd_nxt, t->rcv_nxt, nullptr, 0);
     }
+    const u32 grow_to = RcvGrowthTarget(*t, take);
+    if (grow_to != 0)
+        t->rcv_growing = true;
     sync::SpinLockRelease(g_tcb_lock, flags);
+    if (grow_to != 0)
+        GrowRcvBuffer(id, grow_to);
     if (take > 0)
         SocketNotifyActivity();
     return i32(take);
@@ -893,6 +1012,7 @@ void Close(TcbId id)
     // update -- moving the TCB to FinWait1 / LastAck at that point.
     t->tx_closed = true;
     DrainSendBuffer(*t);
+    SignalTcb(*t, t->write_wq); // a writer parked on a full buffer must learn that no more bytes are taken
     sync::SpinLockRelease(g_tcb_lock, flags);
     SocketNotifyActivity();
 }
@@ -1035,6 +1155,21 @@ bool PeerClosed(TcbId id)
     return (t->peer_fin_seen || t->state == State::Closed) && t->rcvbuf_count == 0;
 }
 
+PollTokens PollTokensRead(TcbId id)
+{
+    using namespace internal;
+    sync::SpinLockGuard guard(g_tcb_lock);
+    const Tcb* t = TcbFromId(id);
+    if (t == nullptr)
+        return {0, 0, true};
+    if (t->is_listener)
+        return {t->backlog_arrivals, 0, false};
+    // Stream positions: received up to / read up to, and sent up to / queued up to.
+    return {(u64(t->rcv_nxt) << 32) | SeqSub(t->rcv_nxt, t->rcvbuf_count),
+            (u64(t->snd_nxt) << 32) | SeqAdd(t->snd_nxt, t->sndbuf_count),
+            t->peer_fin_seen || t->state == State::Closed};
+}
+
 bool GetLocalEndpoint(TcbId id, Ipv4Address* out_ip, u16* out_port)
 {
     using namespace internal;
@@ -1113,7 +1248,7 @@ TcbId ListenV6(u32 iface_index, const Ipv6Address& local_ip6, u16 local_port, u3
         return kInvalidTcbId;
     }
     Tcb& t = g_tcbs[idx];
-    const u8 gen = u8(t.generation + 1);
+    const u64 gen = t.generation + 1;
     ResetTcbStorage(t);
     t.generation = gen;
     t.in_use = true;
@@ -1232,10 +1367,10 @@ TcbId ConnectV6(u32 iface_index, const Ipv6Address& dst_ip6, u16 dst_port, u16 l
         return kInvalidTcbId;
     }
     Tcb& t = g_tcbs[idx];
-    const u8 gen = u8(t.generation + 1);
+    const u64 gen = t.generation + 1;
     ResetTcbStorage(t);
     t.generation = gen;
-    t.in_use = true;
+    MarkTcbLive(t);
     t.initializing = true;
     t.local_port = local_port;
     sync::SpinLockRelease(g_tcb_lock, flags);
@@ -1275,7 +1410,7 @@ TcbId ConnectV6(u32 iface_index, const Ipv6Address& dst_ip6, u16 dst_port, u16 l
     t.refs = 1;
     t.iss = GenIsnV6(t.local_ip6, t.local_port, t.remote_ip6, t.peer_port);
     t.snd_una = t.iss;
-    t.snd_nxt = t.iss + 1;
+    t.snd_nxt = SeqAdd(t.iss, 1);
     t.ecn_react_seq = t.iss;
     t.rcv_wnd = kRcvBufBytes;
     t.mss_send = kDefaultMssV6;
@@ -1284,6 +1419,7 @@ TcbId ConnectV6(u32 iface_index, const Ipv6Address& dst_ip6, u16 dst_port, u16 l
     ++g_stats.connects;
     AccEcnInitClientSyn(t.accecn);
     SendSegment(t, kFlagSyn | kFlagEce | kFlagCwr, t.iss, 0, nullptr, 0);
+    t.handshake_sent_ticks = NowTicks();
     t.rtx_deadline = NowTicks() + t.rto_ticks;
     sync::SpinLockRelease(g_tcb_lock, flags);
     return MakeId(idx, gen);
@@ -1325,20 +1461,43 @@ bool IsIpv6(TcbId id)
     return t != nullptr && t->is_ipv6;
 }
 
-sched::WaitQueue* RecvWaitQueue(TcbId id)
+bool RecvWaitSnapshot(TcbId id, StreamWait* out)
 {
     using namespace internal;
     sync::SpinLockGuard guard(g_tcb_lock);
     Tcb* t = TcbFromId(id);
-    return (t == nullptr) ? nullptr : &t->read_wq;
+    if (t == nullptr)
+        return false;
+    *out = StreamWait{&t->read_wq, &t->event_seq, __atomic_load_n(&t->event_seq, __ATOMIC_RELAXED)};
+    return true;
 }
 
-sched::WaitQueue* SendWaitQueue(TcbId id)
+bool SendWaitSnapshot(TcbId id, StreamWait* out)
 {
     using namespace internal;
     sync::SpinLockGuard guard(g_tcb_lock);
     Tcb* t = TcbFromId(id);
-    return (t == nullptr) ? nullptr : &t->write_wq;
+    if (t == nullptr)
+        return false;
+    *out = StreamWait{&t->write_wq, &t->event_seq, __atomic_load_n(&t->event_seq, __ATOMIC_RELAXED)};
+    return true;
+}
+
+sched::WaitQueueBlockResult StreamWaitPark(const StreamWait& wait, u64 ticks)
+{
+    const u64 park = (ticks < kStreamParkMaxTicks) ? ticks : kStreamParkMaxTicks;
+    return sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(wait.wq, wait.sequence, wait.observed, park);
+}
+
+void WakeStreamWaiters(TcbId id)
+{
+    using namespace internal;
+    sync::SpinLockGuard guard(g_tcb_lock);
+    Tcb* t = TcbFromId(id);
+    if (t == nullptr)
+        return;
+    SignalTcb(*t, t->read_wq);
+    SignalTcb(*t, t->write_wq);
 }
 
 // TCP_NODELAY. The socket layer forwards opt_tcp_nodelay here (SocketSetTcpNodelay and on every TCB a socket

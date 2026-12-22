@@ -101,8 +101,12 @@ void FormatIp(const duetos::net::Ipv4Address& ip, char* out)
     u32 o = 0;
     for (u32 i = 0; i < 4; ++i)
     {
-        Dec3(out + o, ip.octets[i]);
-        o += 3;
+        const u8 v = ip.octets[i];
+        if (v >= 100)
+            out[o++] = static_cast<char>('0' + (v / 100));
+        if (v >= 10)
+            out[o++] = static_cast<char>('0' + ((v / 10) % 10));
+        out[o++] = static_cast<char>('0' + (v % 10));
         if (i < 3)
             out[o++] = '.';
     }
@@ -354,17 +358,27 @@ void PaintNetstatusContent(u32 cx, u32 cy, u32 cw, u32 ch)
 
     u32 row = 0U;
     u32 drawn = 0U;
+    const u32 max_chars = (cw > 2U * kMargin) ? ((cw - 2U * kMargin) / 8U) : 0U;
     auto emit = [&](const char* txt, u32 col)
     {
-        if (row >= g_ns_scroll_row && drawn < visible_rows)
+        if (row >= g_ns_scroll_row && drawn < visible_rows && max_chars > 0U && txt != nullptr)
         {
-            FramebufferDrawString(cx + kMargin, cy + drawn * kRowH, txt, col, bg);
+            char clipped[160];
+            const u32 cap = (max_chars < sizeof(clipped) - 1U) ? max_chars : (sizeof(clipped) - 1U);
+            u32 len = 0U;
+            while (len < cap && txt[len] != '\0')
+            {
+                clipped[len] = txt[len];
+                ++len;
+            }
+            clipped[len] = '\0';
+            FramebufferDrawString(cx + kMargin, cy + drawn * kRowH, clipped, col, bg);
             ++drawn;
         }
         ++row;
     };
 
-    emit("IDX  MAC                IPV4             STATE   RX-PKT RX-BYTE  TX-PKT TX-BYTE  FW-DRP", fg_dim);
+    emit("IDX MAC               IPV4            STATE  RX-PKT RX-BYTE  TX-PKT TX-BYTE FW-DRP", fg_dim);
 
     const u64 n = duetos::net::InterfaceCount();
     u32 bound_rows = 0;
@@ -391,13 +405,11 @@ void PaintNetstatusContent(u32 cx, u32 cy, u32 cw, u32 ch)
         line[o++] = static_cast<char>('0' + (i / 10));
         line[o++] = static_cast<char>('0' + (i % 10));
         line[o++] = ' ';
-        line[o++] = ' ';
 
         char mac_text[18];
         FormatMac(duetos::net::InterfaceMac(i), mac_text);
         for (u32 k = 0; k < 17; ++k)
             line[o++] = mac_text[k];
-        line[o++] = ' ';
         line[o++] = ' ';
 
         char ip_text[20];
@@ -405,18 +417,18 @@ void PaintNetstatusContent(u32 cx, u32 cy, u32 cw, u32 ch)
         u32 ip_len = 0;
         while (ip_text[ip_len] != '\0')
             line[o++] = ip_text[ip_len++];
-        while (ip_len < 17)
+        while (ip_len < 15)
         {
             line[o++] = ' ';
             ++ip_len;
         }
+        line[o++] = ' ';
 
         const bool bound = duetos::net::InterfaceIsBound(i);
         const char* state_str = bound ? "BOUND" : "DOWN ";
         u32 s = 0;
         while (state_str[s] != '\0')
             line[o++] = state_str[s++];
-        line[o++] = ' ';
         line[o++] = ' ';
 
         const auto cnt = duetos::net::InterfaceCountersRead(i);
@@ -432,8 +444,8 @@ void PaintNetstatusContent(u32 cx, u32 cy, u32 cw, u32 ch)
         U64Col(line + o, 7, cnt.tx_bytes);
         o += 7;
         line[o++] = ' ';
-        U64Col(line + o, 7, cnt.tx_dropped_firewall);
-        o += 7;
+        U64Col(line + o, 6, cnt.tx_dropped_firewall);
+        o += 6;
         line[o] = '\0';
 
         emit(line, bound ? bound_fg : unbound_fg);
@@ -672,6 +684,7 @@ void NetStatusInit(duetos::drivers::video::WindowHandle handle)
 {
     g_handle = handle;
     duetos::drivers::video::WindowSetContentDraw(handle, DrawFn, nullptr);
+    duetos::drivers::video::WindowSetRepaintPeriod(handle, 1000U);
     duetos::drivers::video::WindowSetWheelHandler(handle, OnWheel);
     BindNetstatusOnce();
 }

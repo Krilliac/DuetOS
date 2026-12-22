@@ -17,8 +17,10 @@
 #include "host_test_helper.h"
 
 #include "drivers/input/ps2_modifiers.h"
+#include "drivers/input/held_keys.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/secure_attention_key.h"
+#include "sync/spinlock.h"
 
 #include <deque>
 #include <initializer_list>
@@ -38,6 +40,15 @@ void Cli() {}
 void Sti() {}
 } // namespace duetos::arch
 
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return IrqFlags{0};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
+} // namespace duetos::sync
+
 namespace duetos::drivers::input
 {
 
@@ -47,23 +58,24 @@ namespace
 #include "lg_ps2_scan_consts_a.inc"
 #include "lg_ps2_scan_consts_b.inc"
 
-std::deque<u8> g_script;
-
 char g_test_lower[kKeymapSize] = {};
 char g_test_upper[kKeymapSize] = {};
-const char* g_keymap_lower = g_test_lower;
-const char* g_keymap_upper = g_test_upper;
+Keymap g_test_keymap{KeyboardLayout::US, g_test_lower, g_test_upper, nullptr};
+const Keymap* g_keymap = &g_test_keymap;
 
-bool g_capslock_on = false;
-bool g_extended_pending = false;
-Ps2ModifierState g_mods{};
+HeldKeys g_held_keys{};
+u64 g_reset_done = 0;
+u8 g_scan_again = 0;
 SakFilter g_sak{};
 bool g_inject_served_last = false;
+KeyEvent g_unread_event{};
+bool g_unread_pending = false;
+#include "lg_ps2_ahead.inc"
 
-constexpr u64 kRingMask = 63;
-u8 g_ring[64] = {};
-u64 g_ring_head = 0;
-u64 g_ring_tail = 0;
+#include "lg_ps2_ring.inc"
+#include "lg_ps2_ring_pop.inc"
+#include "lg_ps2_current_modifiers.inc"
+#include "lg_ps2_held.inc"
 
 std::deque<KeyEvent> g_inject;
 
@@ -78,11 +90,11 @@ bool InjectRingPop(KeyEvent* out)
 
 void ResetDecoder()
 {
-    g_script.clear();
     g_inject.clear();
-    g_capslock_on = false;
-    g_extended_pending = false;
+    CapsLockSet(false);
+    g_popped_prefix = false;
     g_mods = Ps2ModifierState{};
+    g_held_keys = HeldKeys{};
     g_sak = SakFilter{};
     g_inject_served_last = false;
     g_ring_head = g_ring_tail = 0;
@@ -100,41 +112,52 @@ void InitKeymap()
 
 } // namespace
 
+void KeyboardInjectEvent(const KeyEvent& ev)
+{
+    g_inject.push_back(ev);
+}
+
 // The blocking raw-byte source. A test that runs the script dry would block
 // forever in the kernel; here it is a test bug.
 u8 Ps2KeyboardRead()
 {
-    if (g_script.empty())
+    if (!RingPop(&g_read, true))
     {
         std::fprintf(stderr, "FAIL: scan-code script ran dry\n");
         std::exit(1);
     }
-    const u8 b = g_script.front();
-    g_script.pop_front();
-    return b;
+    return g_read.byte;
 }
 
 namespace
 {
-#include "lg_ps2_current_modifiers.inc"
+#include "lg_ps2_delete_modifiers.inc"
 #include "lg_ps2_translate_ext.inc"
 #include "lg_ps2_translate_fkey.inc"
 } // namespace
 
 #include "lg_ps2_read_char.inc"
+namespace
+{
+#include "lg_ps2_decode_at_prompt.inc"
+void LetGoForReader(const ScanCode&) {} // test_ps2_prompt_capture.cpp
+} // namespace
 #include "lg_ps2_try_read_char.inc"
+namespace
+{
+u8 TryReadScanCode()
+{
+    return 0; // only KeyboardLookAhead asks
+}
+#include "lg_ps2_read_key_rings.inc"
+} // namespace
 #include "lg_ps2_read_event.inc"
 
 namespace
 {
 
+// The bytes wait in the shipped ring, for either decoder.
 void Script(std::initializer_list<u8> bytes)
-{
-    for (u8 b : bytes)
-        g_script.push_back(b);
-}
-
-void RawRing(std::initializer_list<u8> bytes)
 {
     for (u8 b : bytes)
         g_ring[g_ring_head++ & kRingMask] = b;
@@ -234,12 +257,12 @@ void TestCharDecodersTrackBothShiftKeys()
     EXPECT_EQ(Ps2KeyboardReadChar(), 'a');
 
     ResetDecoder();
-    RawRing({kMakeRShift, kMakeLShift, static_cast<u8>(kMakeRShift | kBreak), kMakeA});
+    Script({kMakeRShift, kMakeLShift, static_cast<u8>(kMakeRShift | kBreak), kMakeA});
     EXPECT_EQ(Ps2KeyboardTryReadChar(), 0);
     EXPECT_EQ(Ps2KeyboardTryReadChar(), 0);
     EXPECT_EQ(Ps2KeyboardTryReadChar(), 0);
     EXPECT_EQ(Ps2KeyboardTryReadChar(), 'A');
-    RawRing({static_cast<u8>(kMakeLShift | kBreak), kMakeA});
+    Script({static_cast<u8>(kMakeLShift | kBreak), kMakeA});
     EXPECT_EQ(Ps2KeyboardTryReadChar(), 0);
     EXPECT_EQ(Ps2KeyboardTryReadChar(), 'a');
 }

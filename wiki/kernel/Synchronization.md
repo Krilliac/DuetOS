@@ -5,7 +5,7 @@
 > **Execution context:** Kernel — sleeping vs. non-sleeping primitives are
 > distinct; see the table below
 >
-> **Maturity:** Spinlock + RCU + Seqlock active; rwlock + lockdep functional
+> **Maturity:** Spinlock + Seqlock active; RCU built with no production user; rwlock + lockdep functional
 
 ## Overview
 
@@ -16,11 +16,8 @@ small — every name on it is described here, and code that grows a new
 primitive (lock-free queue, hazard pointer, etc.) should land in this
 directory first so callers can find it.
 
-The kernel is preemptive and SMP-aware, but only the boot CPU is online in v0
-until the SMP AP bring-up slice lands (see
-[SMP AP Bring-up Scope](../advanced/SMP-AP-Bringup-Scope.md)). Most primitives
-are written for the SMP case and exercise the same IRQ-save / IRQ-restore
-brackets even on uniprocessor.
+The kernel is preemptive and SMP-aware. All CPUs are online after
+`SmpStartAps`, so every primitive must be correct across CPUs.
 
 ## Primitive Selection Table
 
@@ -185,6 +182,18 @@ id at DEBUG; the panic itself fires `kPanicEnter`. The host test
 against a two-CPU model and fires the migration at every interrupt window of a
 Lock/Unlock pair.
 
+**Long work in a syscall (`sched::TaskIrqWindow`).** Both syscall entry paths
+mask IF, and `SpinLockRelease` restores the caller's IF, so a handler runs with
+interrupts off until it returns or sleeps, whatever locks it drops. Work whose
+length a program chooses goes inside a `TaskIrqWindow`
+(`kernel/sched/task_irq_window.h`): it turns interrupts on when a task is
+current and the CPU holds no spinlock, critical section, hardware-IRQ or IST
+frame, and off again at scope exit. Otherwise it does nothing. Users: the TLB
+shootdown barriers in `address_space.cpp`, `arch::SerialWriteFromTask` (console
+bytes a program prints) and `/tmp` frame work (`RamFramePool`). Never open one
+inside a bare `arch::Cli()` region: it looks the same as a syscall. Host test:
+`test_irq_off_windows`.
+
 **Per-CPU access rule (`cpu::CurrentCpuPinned`).** The same two-step shape
 (resolve the per-CPU block, then load or store one of its fields) is unsafe
 anywhere it runs with IF=1. `cpu::CurrentCpuPinned` (`kernel/cpu/percpu.h`) is
@@ -250,10 +259,11 @@ If you need a read-side that never blocks, use [Seqlock](#seqlock) or
 locked writer:
 
 ```cpp
+u32 seq;
 do {
-    u32 seq = SeqlockReadBegin(sl);
-    // copy fields ...
-} while (SeqlockReadRetry(sl, seq));
+    seq = SeqLockBeginRead(lock);
+    snap = data; // copy the fields
+} while (!SeqLockEndRead(lock, seq)); // true = consistent copy
 ```
 
 - Writer takes a spinlock, increments seq to odd, writes, increments seq to
@@ -269,17 +279,17 @@ do {
 [`RCU`](../../kernel/sync/rcu.h) is a lite read-copy-update with deferred
 reclaim. Two halves:
 
-- **Read path**: `RcuRead()` brackets a critical section. Nothing in the
-  bracket blocks; nothing in the bracket touches a writer-managed pointer
-  past a `RcuRead()` exit.
-- **Reclaim**: `RcuCall(ptr, free_fn)` queues a callback to fire after every
-  currently-executing read-side critical section has finished. The
-  draining itself runs from the heartbeat thread (`RcuTick()`).
+- **Read path**: `RcuReadLock()` / `RcuReadUnlock()` bracket a critical
+  section. Nothing in the bracket blocks, and no writer-managed pointer is
+  used past the unlock.
+- **Reclaim**: `RcuCall(cb, arg)` queues a callback to fire after every
+  currently-executing read-side critical section has finished.
+  `RcuTick()` tracks that on every CPU's timer tick; the idle task of the
+  CPU that queued the callback then runs it (`RcuReclaimLocal()`).
 
-Used for: capability tables, the syscall name index, anything where a writer
-swaps a pointer and the old value's lifetime is the union of all in-flight
-read-side critical sections. **Not** a general "all reads are free" magic
-button — the reclaim cadence is set by `RcuTick()` cadence.
+RCU has no production user yet. Quiescent states are recorded per CPU in
+`RcuTick()` (called by the scheduler), and callbacks run from
+`RcuReclaimLocal()` in the idle loop.
 
 ## Lockdep
 
@@ -340,14 +350,15 @@ into a CI failure across `profile-boot-smoke.sh`, `ctest-boot-smoke.sh`,
   sweep; this is the precondition for the fail-stop `g_promote_to_panic`
   gate.
 
-`LockdepReset()` is wired to the boot self-test and to the panic path so a
-late-boot crash doesn't poison subsequent test runs.
+`LockdepReset()` is called only from the lockdep fault-domain restart
+registered in `boot_bringup.cpp`.
 
 ## Common Pitfalls
 
 - **Spinlock + sleep**: never call a function that can sleep (e.g. `KMalloc`
   if you grow past one slab, `KFile` I/O, condition wait) while holding a
-  spinlock. The runtime checker scans for this.
+  spinlock. Lockdep warns when a sleeping lock is taken under a spinlock.
+  A plain sleep or wait under a spinlock is not detected.
 - **IRQ context restrictions**: anything reachable from a timer or device
   IRQ must use IRQ-safe primitives only (`SpinLock`, `Seqlock` reader,
   `RCU` reader). Touching a `KMutex` from IRQ is a triple-fault waiting
@@ -368,9 +379,15 @@ late-boot crash doesn't poison subsequent test runs.
 - **Full lockdep graph**: cycle detection is one-step; deep cycles
   (`A → B → C → A`) are not yet caught. Add when the kernel's lock graph
   grows past ~30 named classes.
-- **RCU grace-period detection**: `RcuTick()` is a single counter advanced
-  on the heartbeat. A true tree-RCU is overkill for the current core count;
-  revisit when SMP scales past 8 CPUs.
+- **RCU grace-period detection**: per-CPU quiescent states recorded in
+  `RcuTick()`, not a tree-RCU. A tree-RCU is overkill for the current core
+  count; revisit when SMP scales past 8 CPUs.
+- **RCU reclaim needs an idle moment**: only the idle task drains a CPU's
+  callback queue (`RcuReclaimLocal` in `IdleMain`). A task that keeps a CPU
+  to itself never lets the idle task in, so callbacks queued there wait, and
+  once 64 are queued `RcuCall` returns false. Nothing outside the RCU
+  self-test calls `RcuCall` today; before something does, drain the queues
+  from a kernel worker too (`RcuReclaim`).
 
 ## Related Pages
 

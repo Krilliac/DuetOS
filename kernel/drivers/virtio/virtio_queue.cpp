@@ -429,8 +429,9 @@ bool VirtioQueueTryPop(VirtioQueue* q, u32* out_desc_head, u32* out_used_len)
                     static_cast<u64>(q->queue_index));
         return false;
     }
-    // VirtIO 1.0 §2.6.14: enforce read ordering so used_ring[slot] is never
-    // speculatively loaded before observing the updated used_hdr->idx.
+    // Virtio spec, "Receiving Used Buffers From The Device": enforce read
+    // ordering so used_ring[slot] is never speculatively loaded before
+    // observing the updated used_hdr->idx.
     asm volatile("lfence" ::: "memory");
     const u16 slot = q->last_used_idx % q->queue_size;
     const u32 id = q->used_ring[slot].id;

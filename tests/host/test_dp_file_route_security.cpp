@@ -14,10 +14,12 @@
 #include "host_test_helper.h"
 
 #include "arch/x86_64/serial.h"
+#include "debug/probes.h"
 #include "drivers/tty/devpts_native.h"
 #include "fs/disk_path_policy.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
+#include "fs/exfat.h"
 #include "fs/fat32.h"
 #include "fs/file_route.h"
 #include "fs/file_times.h"
@@ -25,6 +27,10 @@
 #include "fs/mount.h"
 #include "fs/ntfs.h"
 #include "fs/page_cache_identity.h"
+#include "fs/quota.h"
+#include "fs/quota_bridge.h"
+#include "fs/quota_hooks.h"
+#include "fs/quota_policy.h"
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
@@ -56,9 +62,14 @@ struct MockState
     bool canary_check_enforces = true;
     u32 duet_open_node_id = 100u;
     u64 duet_open_node_gen = 1u;
+    u64 exfat_epoch = 7u;
+    u32 exfat_index = 0u; // volume the last lookup or read named
+    core::Process::Win32FileHandle child_row{};
     core::Process::Win32FileHandle table[16] = {};
     bool table_used[16] = {};
     u64 next_handle = 1u;
+    u64 file_size = 64u;   // what every fake size lookup reports
+    i64 write_result = -2; // -2: all of it, -1: failure, else a short count
 };
 
 MockState g_mock{};
@@ -112,6 +123,12 @@ i32 FakeDuetRead(void*, u32, u8*)
     return 0;
 }
 
+i64 FakeWrite(u64 len)
+{
+    ++g_mock.backend_mutations;
+    return (g_mock.write_result == -2) ? static_cast<i64>(len) : g_mock.write_result;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -124,6 +141,12 @@ void SerialWrite(const char*) {}
 void SerialWriteHex(u64) {}
 } // namespace duetos::arch
 
+// The quota engine and bridge report to the probe table.
+namespace duetos::debug
+{
+void ProbeFire(ProbeId, u64, u64) {}
+} // namespace duetos::debug
+
 namespace duetos::mm
 {
 void* KMalloc(u64 bytes)
@@ -133,6 +156,15 @@ void* KMalloc(u64 bytes)
 void KFree(void* p)
 {
     std::free(p);
+}
+bool ProbeUserWriteRange(const void*, u64)
+{
+    return true;
+}
+bool CopyToUser(void* dst, const void* src, u64 len)
+{
+    std::memcpy(dst, src, static_cast<std::size_t>(len));
+    return true;
 }
 void PageCacheNoteFileWrite(const PageCacheFileIdentity&, u64, const void*, u64) {}
 void PageCacheNoteFileTruncate(const PageCacheFileIdentity&, u64) {}
@@ -162,6 +194,26 @@ u64 RecordSandboxDenial(Cap)
     return 0;
 }
 void RecordFsWrite(Process*, u64) {}
+[[noreturn]] void Panic(const char*, const char*)
+{
+    std::abort();
+}
+bool ProcessReserveWin32FileHandle(Process*, Process::Win32FileReservation*)
+{
+    return true;
+}
+bool ProcessPublishWin32FileHandle(Process*, const Process::Win32FileReservation&,
+                                   const Process::Win32FileHandle& candidate, u64* handle_out)
+{
+    g_mock.child_row = candidate;
+    *handle_out = 0x1100u;
+    return true;
+}
+void ProcessAbortWin32FileHandle(Process*, const Process::Win32FileReservation&) {}
+bool ProcessDetachWin32FileHandle(Process*, u64, Process::Win32FileHandle*)
+{
+    return true;
+}
 } // namespace duetos::core
 
 namespace duetos::security
@@ -197,6 +249,15 @@ DevPtsNativePathKind DevPtsNativeMatchPath(const char*, u32*)
 {
     return DevPtsNativePathKind::None;
 }
+u64 DevPtsNativeRead(DevPtsHandle, u8*, u64)
+{
+    return u64(-1);
+}
+bool DevPtsNativeDup(DevPtsHandle)
+{
+    return false;
+}
+void DevPtsNativeClose(DevPtsHandle) {}
 u64 DevPtsNativeWrite(DevPtsHandle, const u8*, u64)
 {
     return u64(-1);
@@ -205,7 +266,11 @@ u64 DevPtsNativeWrite(DevPtsHandle, const u8*, u64)
 
 namespace duetos::ipc
 {
-i64 PipeWriteKernel(u32, const u8*, u64)
+i64 PipeReadKernel(u32, u8*, u64, const PipeMark&)
+{
+    return -1;
+}
+i64 PipeWriteKernel(u32, const u8*, u64, const PipeMark&)
 {
     return -1;
 }
@@ -296,6 +361,8 @@ bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBacken
         return true;
     if (MapPrefix(path, "/rw-ntfs", VfsBackend::Ntfs, 2u, false, out))
         return true;
+    if (MapPrefix(path, "/disk/exfat0", VfsBackend::Exfat, 3u, true, out))
+        return true;
     if (MapPrefix(path, "/ro-rv", VfsBackend::RamVol, 0u, true, out))
         return true;
     if (MapPrefix(path, "/rw-rv", VfsBackend::RamVol, 0u, false, out))
@@ -344,7 +411,7 @@ bool VfsNodeIsDir(const VfsNode& n)
 bool RamVolStat(const char*, u64* sz, bool* is_dir, bool* sealed)
 {
     if (sz != nullptr)
-        *sz = 64u;
+        *sz = g_mock.file_size;
     if (is_dir != nullptr)
         *is_dir = false;
     if (sealed != nullptr)
@@ -369,10 +436,9 @@ bool RamVolUnlink(const char*)
 }
 i64 RamVolWrite(const char*, u64, const void*, u64 len, u64* node_out)
 {
-    ++g_mock.backend_mutations;
     if (node_out != nullptr)
         *node_out = 77u;
-    return static_cast<i64>(len);
+    return FakeWrite(len);
 }
 bool RamVolTruncate(const char*, u64, u64* node_out)
 {
@@ -437,8 +503,63 @@ u32 DuetFsRenameTracked(const Device*, u32, const u8*, usize, const u8*, usize)
 }
 } // namespace duetfs
 
+// One exFAT volume in slot 3 holding /A.TXT ("exfat bytes") and /dir.
+constexpr char kExfatBody[] = "exfat bytes";
+constexpr u64 kExfatBodyLen = sizeof(kExfatBody) - 1;
+
+namespace exfat
+{
+u64 ExfatVolumeEpoch(u32 index)
+{
+    return index == 3u ? g_mock.exfat_epoch : 0u;
+}
+bool ExfatFindByPathPinned(u32 index, u64 epoch, const char* rel, DirEntry* out)
+{
+    g_mock.exfat_index = index;
+    if (index != 3u || epoch == 0u || epoch != g_mock.exfat_epoch)
+        return false;
+    *out = DirEntry{};
+    if (std::strcmp(rel, "/dir") == 0 || std::strcmp(rel, "/") == 0)
+    {
+        out->attributes = kAttrDirectory;
+        return true;
+    }
+    out->size_bytes = kExfatBodyLen;
+    return std::strcmp(rel, "/A.TXT") == 0 || std::strcmp(rel, "/WALLET.DAT") == 0;
+}
+i64 ExfatReadPathPinned(u32 index, u64 epoch, const char* rel, u64 offset, void* out, u64 len)
+{
+    DirEntry e{};
+    if (!ExfatFindByPathPinned(index, epoch, rel, &e))
+        return -1;
+    if (offset >= kExfatBodyLen)
+        return 0;
+    const u64 take = len < kExfatBodyLen - offset ? len : kExfatBodyLen - offset;
+    std::memcpy(out, kExfatBody + offset, static_cast<std::size_t>(take));
+    return static_cast<i64>(take);
+}
+} // namespace exfat
+
+// Backends of the read path no test here reads from.
+u64 RamfsCopyFileBytes(const RamfsNode*, u64, void*, u64)
+{
+    return 0;
+}
+i64 RamVolRead(const char*, u64, void*, u64)
+{
+    return -1;
+}
+i64 fat32::Fat32ReadAt(const Volume*, const DirEntry*, u64, void*, u64)
+{
+    return -1;
+}
+
 namespace ntfs
 {
+core::Result<void> NtfsReadFile(const Volume&, const u8*, const DataLocation&, u64, void*, u64, u64*)
+{
+    return core::Err{core::ErrorCode::IoError};
+}
 const Volume* NtfsVolumeByHandle(u32)
 {
     return &g_fake_ntfs;
@@ -543,7 +664,7 @@ bool Fat32LookupPath(const Volume*, const char*, DirEntry* out)
         std::memset(out, 0, sizeof(*out));
         out->slot_pos = 4096u;
         out->slot_gen = 1u;
-        out->size_bytes = 64u;
+        out->size_bytes = static_cast<u32>(g_mock.file_size);
         out->mount_incarnation = 1u;
     }
     return true;
@@ -566,8 +687,7 @@ bool Fat32EntryMatchesLiveVolume(const Volume*, const DirEntry&)
 }
 i64 Fat32CreateAtPath(const Volume*, const char*, const void*, u64 len)
 {
-    ++g_mock.backend_mutations;
-    return static_cast<i64>(len);
+    return FakeWrite(len);
 }
 bool Fat32DeleteAtPath(const Volume*, const char*)
 {
@@ -586,27 +706,24 @@ bool Fat32RmdirAtPath(const Volume*, const char*)
 }
 i64 Fat32WriteAtSlot(const Volume*, u64, u64, u64, const void*, u64 len, Fat32SlotWriteMode, u64* sb, DirEntry* after)
 {
-    ++g_mock.backend_mutations;
     if (sb != nullptr)
-        *sb = 64u;
+        *sb = g_mock.file_size;
     if (after != nullptr)
     {
         std::memset(after, 0, sizeof(*after));
         after->slot_pos = 4096u;
         after->slot_gen = 1u;
-        after->size_bytes = 64u;
+        after->size_bytes = static_cast<u32>(g_mock.file_size);
     }
-    return static_cast<i64>(len);
+    return FakeWrite(len);
 }
 i64 Fat32WriteInPlace(const Volume*, const DirEntry*, u64, const void*, u64 len)
 {
-    ++g_mock.backend_mutations;
-    return static_cast<i64>(len);
+    return FakeWrite(len);
 }
 i64 Fat32WriteAtPath(const Volume*, const char*, u64, const void*, u64 len)
 {
-    ++g_mock.backend_mutations;
-    return static_cast<i64>(len);
+    return FakeWrite(len);
 }
 i64 Fat32TruncateAtSlot(const Volume*, u64, u64, u64 new_size)
 {
@@ -630,6 +747,14 @@ extern "C"
         if (out_id != nullptr)
             *out_id = 55u;
         return duetos::fs::duetfs::kStatusOk;
+    }
+    u32 duetfs_read_file(const duetos::fs::duetfs::Device*, u32, u32, void*, usize, usize*)
+    {
+        return duetos::fs::duetfs::kStatusIo;
+    }
+    u32 duetfs_node_size(const duetos::fs::duetfs::Device*, u32, u32*)
+    {
+        return duetos::fs::duetfs::kStatusIo;
     }
     u32 duetfs_write_at(const duetos::fs::duetfs::Device*, u32, u32, const void*, usize len, usize* wrote)
     {
@@ -663,6 +788,35 @@ extern "C"
         return duetos::fs::duetfs::kStatusOk;
     }
 } // extern "C"
+
+// The disk quota policy's kernel services (fs/quota_policy.h).
+namespace duetos::fs::quota
+{
+u32 QuotaPolicyCallerUid()
+{
+    return 1000u;
+}
+u64 QuotaPolicyNow()
+{
+    return 100u;
+}
+u64 QuotaPolicyWallSeconds()
+{
+    return 1800000000u;
+}
+u32 QuotaPolicyFat32Index(const void*)
+{
+    return 0u;
+}
+bool QuotaPolicySystemWrite(const void*)
+{
+    return false;
+}
+u64 QuotaPolicyOrphanBlocks(u32, u32)
+{
+    return 0u;
+}
+} // namespace duetos::fs::quota
 
 // ---------------------------------------------------------------------------
 // Extracted verbatim functions from kernel/fs/file_route.cpp
@@ -781,7 +935,7 @@ bool ResolveNtfsFileSize(const ntfs::Volume&, u64, u64* out, u16 = 0)
 }
 u64 HandleSize(const core::Process::Win32FileHandle&)
 {
-    return 64u;
+    return g_mock.file_size;
 }
 
 drivers::tty::DevPtsHandle DevPtsHandleOf(const core::Process::Win32FileHandle&)
@@ -792,6 +946,16 @@ u64 OpenDevPtsForProcess(core::Process*, const char*, u32, u32)
 {
     return u64(-1);
 }
+
+class NtfsRecordBuffer final
+{
+  public:
+    explicit NtfsRecordBuffer(u32) {}
+    u8* data() { return m_buf; }
+
+  private:
+    u8 m_buf[ntfs::kMaxMftRecordSize] = {};
+};
 
 class HandleReservation final
 {
@@ -812,10 +976,12 @@ class HandleReservation final
 class HandleOperation final
 {
   public:
-    HandleOperation(core::Process*, u64 handle) : m_slot(handle) {}
+    HandleOperation(core::Process*, u64 handle, const ipc::PipeMark* = nullptr) : m_slot(handle) {}
+    ipc::PipeMark PipeStart() const { return {}; }
     bool IsValid() const { return m_slot < 16u && g_mock.table_used[m_slot]; }
     const core::Process::Win32FileHandle& Snapshot() const { return g_mock.table[m_slot]; }
     void KeepCursor() { m_keep = true; }
+    bool TransferPipeRetainToTable() { return false; }
     bool CommitMutable(const core::Process::Win32FileHandle& updated)
     {
         if (!IsValid())
@@ -832,6 +998,13 @@ class HandleOperation final
     bool m_keep = false;
 };
 
+bool IsStreamHandle(core::Process*, u64 slot)
+{
+    using Kind = core::Process::FsBackingKind;
+    return slot < 16u && g_mock.table_used[slot] &&
+           (g_mock.table[slot].kind == Kind::Pipe || g_mock.table[slot].kind == Kind::DevPts);
+}
+
 #include "dpfr_ro_access_helper.inc"
 #include "dpfr_canary_node_helpers.inc"
 #include "dpfr_parse_disk_path.inc"
@@ -839,11 +1012,20 @@ class HandleOperation final
 #include "dpfr_duetfs_matches_pin.inc"
 #include "dpfr_parse_ramvol_path.inc"
 #include "dpfr_parse_ntfs_path.inc"
+#include "dpfr_parse_exfat_path.inc"
+#include "dpfr_is_live_file_kind.inc"
+#include "dpfr_deliver_regular_read.inc"
+#define HandleSize RealHandleSize
+#include "dpfr_handle_size.inc"
+#undef HandleSize
 #include "dpfr_allow_rename_endpoints.inc"
 
 } // namespace
 
 #include "dpfr_open_for_process.inc"
+#include "dpfr_read_for_process_impl.inc"
+#include "dpfr_read_for_process.inc"
+#include "dpfr_duplicate_for_child.inc"
 #include "dpfr_file_write_cap_kind.inc"
 #include "dpfr_write_for_process_impl.inc"
 #include "dpfr_write_for_process.inc"
@@ -877,7 +1059,8 @@ void TestReadOnlyMountEnforcement()
     const u8 data[4] = {'T', 'E', 'S', 'T'};
 
     // Path-based mutators on every RO mount must fail with 0 backend mutations.
-    const char* ro_paths[] = {"/ro-duet/f.txt", "/ro-fat/f.txt", "/ro-ntfs/f.txt", "/ro-rv/f.txt"};
+    const char* ro_paths[] = {"/ro-duet/f.txt", "/ro-fat/f.txt", "/ro-ntfs/f.txt", "/ro-rv/f.txt",
+                              "/disk/exfat0/A.TXT"};
     for (const char* p : ro_paths)
     {
         g_mock.backend_mutations = 0;
@@ -1022,6 +1205,163 @@ void TestRamVolHandleStampsCanary()
     EXPECT_TRUE(g_mock.table[hc].is_canary);
 }
 
+// ---------------------------------------------------------------------------
+// 4. d-rofs -- a Win32 program opens and reads a file on an exFAT mount
+// ---------------------------------------------------------------------------
+void TestExfatOpenAndRead()
+{
+    ResetMock();
+    core::Process proc{};
+    char buf[32] = {};
+
+    const u32 read_access = Win32FileAccessNormalize(kGenericRead);
+    const u64 h = OpenForProcess(&proc, "/disk/exfat0/A.TXT", read_access, 0);
+    EXPECT_TRUE(h != u64(-1));
+    if (h != u64(-1))
+    {
+        EXPECT_EQ(ReadForProcess(&proc, h, buf, 6), 6u);
+        EXPECT_EQ(ReadForProcess(&proc, h, buf + 6, sizeof(buf) - 6), kExfatBodyLen - 6);
+        EXPECT_EQ(std::string(buf), std::string(kExfatBody));
+        EXPECT_EQ(ReadForProcess(&proc, h, buf, sizeof(buf)), 0u); // end of file
+        EXPECT_EQ(g_mock.exfat_index, 3u);
+
+        core::Process::Win32FileHandle& row = g_mock.table[h];
+        EXPECT_TRUE(IsLiveFileKind(row.kind));
+        EXPECT_TRUE(FileWriteKindRequiresFsWriteCap(row.kind));
+        EXPECT_EQ(RealHandleSize(row), kExfatBodyLen);
+        // Even an untracked row (granted access 0) cannot write or resize.
+        const u32 granted = row.granted_access;
+        row.granted_access = 0;
+        g_mock.backend_mutations = 0;
+        EXPECT_EQ(WriteForProcess(&proc, h, buf, 4), u64(-1));
+        EXPECT_EQ(TruncateForProcess(&proc, h, 0), u64(-1));
+        EXPECT_EQ(g_mock.backend_mutations, 0);
+        row.granted_access = granted;
+
+        // A child inherits the open file with its position.
+        core::Process child{};
+        EXPECT_EQ(DuplicateForChild(&proc, h, &child), 0x1100u);
+        EXPECT_TRUE(g_mock.child_row.kind == row.kind);
+        EXPECT_EQ(g_mock.child_row.cursor, kExfatBodyLen);
+
+        // The volume was replaced: the old handle reads nothing from the new one.
+        row.cursor = 0;
+        g_mock.exfat_epoch = 8u;
+        EXPECT_EQ(ReadForProcess(&proc, h, buf, sizeof(buf)), u64(-1));
+        g_mock.exfat_epoch = 7u;
+    }
+
+    EXPECT_EQ(OpenForProcess(&proc, "/disk/exfat0/A.TXT", Win32FileAccessNormalize(kGenericWrite), 0), u64(-1));
+    EXPECT_EQ(OpenForProcess(&proc, "/disk/exfat0/NONE.TXT", read_access, 0), u64(-1));
+    EXPECT_EQ(OpenForProcess(&proc, "/disk/exfat0/dir", read_access, 0), u64(-1));
+    EXPECT_EQ(OpenForProcess(&proc, "/disk/exfat0", read_access, 0), u64(-1));
+    const u64 canary = OpenForProcess(&proc, "/disk/exfat0/WALLET.DAT", read_access, 0);
+    EXPECT_TRUE(canary != u64(-1) && g_mock.table[canary].is_canary);
+}
+
+// ---------------------------------------------------------------------------
+// 5. The Win32 routes charge disk quota for what they grow and refund what
+//    they free, on FAT32 and RamVol.
+// ---------------------------------------------------------------------------
+namespace q = duetos::fs::quota;
+
+u64 BlocksUsedOn(const char* mount_point)
+{
+    q::QuotaPolicyMount m{};
+    for (u32 i = 0; q::QuotaPolicyGet(i, &m); ++i)
+    {
+        if (std::strcmp(m.mount_point, mount_point) == 0)
+            return m.users[0].blocks_used;
+    }
+    return ~0ull;
+}
+
+void TestRoutesApplyQuota()
+{
+    struct Volume
+    {
+        const char* mount_point;
+        duetos::fs::FsType type;
+        const char* file;
+    };
+    const Volume volumes[] = {{"/rw-fat", duetos::fs::FsType::Fat32, "/rw-fat/q.bin"},
+                              {"/tmp", duetos::fs::FsType::RamVol, "/tmp/q.bin"}};
+    static u8 data[1u << 20] = {};
+
+    q::QuotaPolicyResetAll();
+    q::QuotaBridgeResetAll();
+    q::QuotaResetAll();
+    for (const Volume& v : volumes)
+    {
+        EXPECT_EQ(q::QuotaPolicyEnable(v.mount_point), q::QuotaPolicyStatus::Ok);
+        q::QuotaPolicyOnMount(v.mount_point, v.type, 0u, 1u);
+        // Four blocks.
+        EXPECT_EQ(q::QuotaPolicySetLimit(v.mount_point, 1000u, 0u, 16384u, 0u, 0u), q::QuotaPolicyStatus::Ok);
+    }
+
+    for (const Volume& v : volumes)
+    {
+        ResetMock();
+        core::Process proc{};
+        g_mock.file_size = 0u;
+        const u64 h = OpenForProcess(&proc, v.file, Win32FileAccessLegacy(), 0);
+        EXPECT_TRUE(h != u64(-1));
+
+        // A write charges what it grows the file by.
+        EXPECT_EQ(WriteForProcess(&proc, h, data, 8192u), 8192u);
+        EXPECT_EQ(BlocksUsedOn(v.mount_point), 2u);
+        // A short write keeps only what was written; a failed one, nothing.
+        g_mock.file_size = 8192u;
+        g_mock.write_result = 100;
+        EXPECT_EQ(WriteForProcess(&proc, h, data, 8192u), 100u);
+        EXPECT_EQ(BlocksUsedOn(v.mount_point), 3u);
+        g_mock.file_size = 8292u;
+        g_mock.write_result = -1;
+        EXPECT_EQ(WriteForProcess(&proc, h, data, 8192u), u64(-1));
+        EXPECT_EQ(BlocksUsedOn(v.mount_point), 3u);
+        // Past the limit nothing reaches the volume.
+        g_mock.write_result = -2;
+        g_mock.backend_mutations = 0;
+        EXPECT_EQ(WriteForProcess(&proc, h, data, sizeof(data)), u64(-1));
+        EXPECT_EQ(g_mock.backend_mutations, 0);
+
+        // Truncate by handle: growth is charged, a shrink refunded.
+        g_mock.file_size = 12288u;
+        EXPECT_EQ(TruncateForProcess(&proc, h, 16384), 0u);
+        EXPECT_EQ(BlocksUsedOn(v.mount_point), 4u);
+        g_mock.file_size = 16384u;
+        g_mock.backend_mutations = 0;
+        EXPECT_EQ(TruncateForProcess(&proc, h, 1 << 20), u64(-1));
+        EXPECT_EQ(g_mock.backend_mutations, 0);
+        EXPECT_EQ(TruncateForProcess(&proc, h, 0), 0u);
+        EXPECT_EQ(BlocksUsedOn(v.mount_point), 0u);
+
+        // Truncate by path does the same.
+        g_mock.file_size = 0u;
+        EXPECT_TRUE(TruncateForProcess(&proc, v.file, 8192u));
+        EXPECT_EQ(BlocksUsedOn(v.mount_point), 2u);
+        g_mock.file_size = 8192u;
+        g_mock.backend_mutations = 0;
+        EXPECT_FALSE(TruncateForProcess(&proc, v.file, 1u << 20));
+        EXPECT_EQ(g_mock.backend_mutations, 0);
+        EXPECT_TRUE(TruncateForProcess(&proc, v.file, 0u));
+        EXPECT_EQ(BlocksUsedOn(v.mount_point), 0u);
+
+        // Create with contents.
+        EXPECT_TRUE(CreateForProcess(&proc, v.file, data, 8192u) != u64(-1));
+        EXPECT_EQ(BlocksUsedOn(v.mount_point), 2u);
+        g_mock.write_result = -1;
+        EXPECT_EQ(CreateForProcess(&proc, v.file, data, 4096u), u64(-1));
+        EXPECT_EQ(BlocksUsedOn(v.mount_point), 2u);
+        g_mock.write_result = -2;
+        g_mock.backend_mutations = 0;
+        EXPECT_EQ(CreateForProcess(&proc, v.file, data, 16384u), u64(-1));
+        EXPECT_EQ(BlocksUsedOn(v.mount_point), 2u);
+    }
+    q::QuotaPolicyResetAll();
+    q::g_quota_hooks = nullptr;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1035,6 +1375,10 @@ int main(int argc, char** argv)
         TestCanaryPersistenceAndHardlinkBypassBlocked();
     if (want("ramvol_canary_handle"))
         TestRamVolHandleStampsCanary();
+    if (want("exfat_open_and_read"))
+        TestExfatOpenAndRead();
+    if (want("routes_apply_quota"))
+        TestRoutesApplyQuota();
 
     return duetos_host_test::finish_main("dp_file_route_security");
 }

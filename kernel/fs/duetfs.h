@@ -32,7 +32,8 @@ Device MakeMemoryDevice(u8* buf, usize len, bool read_only);
 /// (registered in kernel/drivers/storage/block.h). Sector
 /// translation lives inside this adapter — the Rust crate always
 /// sees 4 KiB blocks. `block_handle` must be a valid handle whose
-/// sector_size divides 4096.
+/// sector_size divides 4096. The Device is pinned to the medium behind the
+/// handle now: if the handle is re-registered, its transfers fail.
 Device MakeBlockHandleDevice(u32 block_handle);
 
 /// Generation-checked sibling of `MakeBlockHandleDevice`: routes every 4 KiB
@@ -40,6 +41,11 @@ Device MakeBlockHandleDevice(u32 block_handle);
 /// expected_generation, ...)` and fails closed if `expected_generation == 0` or
 /// `block_handle` detaches / changes generation.
 Device MakeBlockHandleDeviceForGeneration(u32 block_handle, u32 expected_generation);
+
+/// How many block writes went out through the Devices built above, on any
+/// volume. A reader that samples it before it walks a volume knows, while the
+/// count stands still, that the walk still describes the volume.
+u64 DeviceWriteCount();
 
 /// Fast header check on raw block 0 bytes before invoking the full Rust
 /// superblock/layout/CRC validator. Verifies little-endian magic `"DuetFS01"`

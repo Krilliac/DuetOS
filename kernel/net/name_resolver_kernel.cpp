@@ -7,6 +7,7 @@
 #include "net/socket.h"
 #include "net/tls_socket.h"
 #include "net/x509_verify.h"
+#include "security/auth.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "time/timekeeper.h"
@@ -270,8 +271,23 @@ void EncryptedLeave()
     g_encrypted_owner_task = 0;
 }
 
+constinit u64 g_session_seen = 0; // auth session generation the DNS cache was filled under
+
+// The names in the cache say what the last user looked up: a new login session starts with an empty one. Checked on
+// every lookup and listing, because the single auth session-change hook belongs to security/grace.cpp.
+void FlushOnSessionChange()
+{
+    const u64 generation = core::AuthCurrentSession().generation;
+    if (__atomic_load_n(&g_session_seen, __ATOMIC_ACQUIRE) == generation)
+        return;
+    // Emptied before it counts as seen: a second caller meanwhile must not find the old names either.
+    NetDnsCacheFlush();
+    __atomic_store_n(&g_session_seen, generation, __ATOMIC_RELEASE);
+}
+
 DnsRoute RouteHook(const char* name, u64 /*owner*/)
 {
+    FlushOnSessionChange();
     const ResolverPolicy policy = PolicySnapshot();
     ResolverCounters delta{};
     u8 literal[4] = {};
@@ -346,10 +362,15 @@ ResolverPolicy PolicySnapshot()
     return g_policy;
 }
 
+// Every policy change also empties the DNS cache: what plain DNS answered must not outlive the switch to an encrypted
+// resolver, and the other way round.
 void PolicySetMdns(bool enabled)
 {
-    const sync::SpinLockGuard guard(g_lock);
-    g_policy.mdns_enabled = enabled;
+    {
+        const sync::SpinLockGuard guard(g_lock);
+        g_policy.mdns_enabled = enabled;
+    }
+    NetDnsCacheFlush();
 }
 
 bool PolicySetDoh(const u8 server[4], u16 port, const char* host, bool fallback_udp)
@@ -373,28 +394,34 @@ bool PolicySetDoh(const u8 server[4], u16 port, const char* host, bool fallback_
     next.doh_enabled = true;
     if (!DohPolicyUsable(next))
         return false;
-    const sync::SpinLockGuard guard(g_lock);
-    // Preserve concurrent updates to mDNS and DoQ fields; only update DoH fields.
-    for (u32 i = 0; i < 4; ++i)
-        g_policy.doh_server_ipv4[i] = next.doh_server_ipv4[i];
-    g_policy.doh_port = next.doh_port;
-    for (u32 i = 0; i < kResolverHostCap; ++i)
-        g_policy.doh_host[i] = next.doh_host[i];
-    g_policy.doh_fallback_udp = next.doh_fallback_udp;
-    g_policy.doh_enabled = true;
+    {
+        const sync::SpinLockGuard guard(g_lock);
+        // Preserve concurrent updates to mDNS and DoQ fields; only update DoH fields.
+        for (u32 i = 0; i < 4; ++i)
+            g_policy.doh_server_ipv4[i] = next.doh_server_ipv4[i];
+        g_policy.doh_port = next.doh_port;
+        for (u32 i = 0; i < kResolverHostCap; ++i)
+            g_policy.doh_host[i] = next.doh_host[i];
+        g_policy.doh_fallback_udp = next.doh_fallback_udp;
+        g_policy.doh_enabled = true;
+    }
+    NetDnsCacheFlush();
     return true;
 }
 
 void PolicyClearDoh()
 {
-    const sync::SpinLockGuard guard(g_lock);
-    g_policy.doh_enabled = false;
-    g_policy.doh_fallback_udp = false;
-    for (u32 i = 0; i < 4; ++i)
-        g_policy.doh_server_ipv4[i] = 0;
-    g_policy.doh_port = 443;
-    for (u32 i = 0; i < kResolverHostCap; ++i)
-        g_policy.doh_host[i] = '\0';
+    {
+        const sync::SpinLockGuard guard(g_lock);
+        g_policy.doh_enabled = false;
+        g_policy.doh_fallback_udp = false;
+        for (u32 i = 0; i < 4; ++i)
+            g_policy.doh_server_ipv4[i] = 0;
+        g_policy.doh_port = 443;
+        for (u32 i = 0; i < kResolverHostCap; ++i)
+            g_policy.doh_host[i] = '\0';
+    }
+    NetDnsCacheFlush();
 }
 
 bool PolicySetDoq(const u8 server[4], u16 port, const char* host, bool fallback_udp)
@@ -418,34 +445,46 @@ bool PolicySetDoq(const u8 server[4], u16 port, const char* host, bool fallback_
     next.doq_enabled = true;
     if (!DoqPolicyUsable(next))
         return false;
-    const sync::SpinLockGuard guard(g_lock);
-    // Preserve concurrent updates to mDNS and DoH fields; only update DoQ fields.
-    for (u32 i = 0; i < 4; ++i)
-        g_policy.doq_server_ipv4[i] = next.doq_server_ipv4[i];
-    g_policy.doq_port = next.doq_port;
-    for (u32 i = 0; i < kResolverHostCap; ++i)
-        g_policy.doq_host[i] = next.doq_host[i];
-    g_policy.doq_fallback_udp = next.doq_fallback_udp;
-    g_policy.doq_enabled = true;
+    {
+        const sync::SpinLockGuard guard(g_lock);
+        // Preserve concurrent updates to mDNS and DoH fields; only update DoQ fields.
+        for (u32 i = 0; i < 4; ++i)
+            g_policy.doq_server_ipv4[i] = next.doq_server_ipv4[i];
+        g_policy.doq_port = next.doq_port;
+        for (u32 i = 0; i < kResolverHostCap; ++i)
+            g_policy.doq_host[i] = next.doq_host[i];
+        g_policy.doq_fallback_udp = next.doq_fallback_udp;
+        g_policy.doq_enabled = true;
+    }
+    NetDnsCacheFlush();
     return true;
 }
 
 void PolicyClearDoq()
 {
-    const sync::SpinLockGuard guard(g_lock);
-    g_policy.doq_enabled = false;
-    g_policy.doq_fallback_udp = false;
-    for (u32 i = 0; i < 4; ++i)
-        g_policy.doq_server_ipv4[i] = 0;
-    g_policy.doq_port = kResolverDefaultDoqPort;
-    for (u32 i = 0; i < kResolverHostCap; ++i)
-        g_policy.doq_host[i] = '\0';
+    {
+        const sync::SpinLockGuard guard(g_lock);
+        g_policy.doq_enabled = false;
+        g_policy.doq_fallback_udp = false;
+        for (u32 i = 0; i < 4; ++i)
+            g_policy.doq_server_ipv4[i] = 0;
+        g_policy.doq_port = kResolverDefaultDoqPort;
+        for (u32 i = 0; i < kResolverHostCap; ++i)
+            g_policy.doq_host[i] = '\0';
+    }
+    NetDnsCacheFlush();
 }
 
 ResolverCounters CountersRead()
 {
     const sync::SpinLockGuard guard(g_lock);
     return g_counters;
+}
+
+bool CacheRead(u32 index, DnsCacheView* out, u32* out_slots)
+{
+    FlushOnSessionChange();
+    return NetDnsCacheRead(index, out, out_slots);
 }
 
 #if defined(DUETOS_HOST_TEST)

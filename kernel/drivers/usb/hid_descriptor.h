@@ -32,7 +32,7 @@
  *     collection summaries).
  *   - Per-field usage tables (a real driver would want to know
  *     "byte 2 bit 3 is KEY_CAPSLOCK" — we just count bits).
- *   - Value mapping (logical/physical min/max scaling).
+ *   - Physical units (Physical Minimum / Maximum, Unit).
  *
  * References:
  *   - USB HID 1.11 §6.2.2 "Report Descriptor"
@@ -123,13 +123,18 @@ bool HidParseDescriptor(const u8* buf, u32 len, HidReportSummary* out);
 /// or 16 bits in shipping hardware. `is_signed` is true for
 /// relative axes (X / Y / wheel / horizontal tilt — Logical
 /// Minimum < 0); false for absolute fields (button bits, report
-/// IDs, digitizer pressure).
+/// IDs, digitizer pressure). `is_absolute` is the Input item's
+/// Relative bit inverted: the field is a position in
+/// [logical_min, logical_max], not a movement.
 struct HidMouseField
 {
     bool present;
     bool is_signed;
     u8 bit_size;
+    bool is_absolute;
     u32 bit_offset; ///< from the start of the report bit stream
+    i32 logical_min;
+    i32 logical_max;
 };
 
 /// Resolved mouse-report layout. `report_size_bits` is the total
@@ -159,6 +164,24 @@ struct HidMouseLayout
 /// collections only have the first one captured (matches what
 /// the v0 input dispatcher consumes).
 bool HidExtractMouseLayout(const u8* buf, u32 len, HidMouseLayout* out);
+
+/// What a keyboard interface needs beside its keys: the report they come in,
+/// and where its Caps Lock light sits. `caps_lock_bit` and `led_report_bytes`
+/// do not count the report-ID byte.
+struct HidKeyboardLayout
+{
+    bool valid;          ///< the descriptor parsed
+    bool has_report_ids; ///< every report starts with an ID byte
+    u8 key_report_id;    ///< 0 = no IDs, or keys in several reports
+    bool led_present;    ///< an Output item declares Caps Lock
+    u8 led_report_id;    ///< 0 = no ID
+    u16 caps_lock_bit;
+    u16 led_report_bytes;
+};
+
+/// Fill `*out` from a report descriptor. Any descriptor that parses is valid;
+/// whether it is a keyboard is HidParseDescriptor's answer.
+bool HidExtractKeyboardLayout(const u8* buf, u32 len, HidKeyboardLayout* out);
 
 /// Boot-time sanity test — feeds the canonical USB boot-keyboard
 /// and boot-mouse descriptors through the parser and KASSERTs

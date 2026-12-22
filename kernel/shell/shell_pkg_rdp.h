@@ -14,6 +14,8 @@
  *   pkg pin <name>
  *   pkg unpin <name>
  *   pkg remove <name> [--cascade]
+ *   pkg install <src> <sha256> <dest>   run /bin/duet-pkg (shell_pkg_tool.h)
+ *   pkg verify-file <path> <sha256>     run /bin/duet-pkg, without fs write
  *   pkg demo-seed
  *
  *   rdp status
@@ -28,7 +30,8 @@
  *     never mutate state.
  *   - Mutating `pkg` commands fail closed unless BOTH `ShellLineIsAdmin()`
  *     (an admin session on the calling line's own console) AND the active
- *     kernel session holds `kCapPkgInstall`.
+ *     kernel session holds `kCapPkgInstall`. `pkg verify-file` takes the same
+ *     gate: it reads any file by path.
  *   - Mutating `rdp` commands fail closed unless `ShellLineIsAdmin()` holds, and
  *     `rdp init` / `rdp bind` enforce unlocked `Active` session state and
  *     `kCapRemoteDesktop` via `RdpServerSession` + `SessionManager`.

@@ -18,6 +18,7 @@ static int g_setmode_calls = 0;
 static int g_spawn_calls = 0;
 static int g_qattr_truncated_hits = 0;
 static char g_allow_dir_kpath[256];
+static long long g_spawn_flags_seen = 0;
 
 static long long DirOpenSyscall(const char* path)
 {
@@ -92,7 +93,6 @@ static long long k32_fs_sys_spawn(const char* path, long long spawn_flags, int h
                                   long long want_thread, struct ProcessSpawnThreadOut_t* thread_out)
 {
     (void)path;
-    (void)spawn_flags;
     (void)have_bundle;
     (void)bundle;
     (void)has_cmdline;
@@ -101,8 +101,18 @@ static long long k32_fs_sys_spawn(const char* path, long long spawn_flags, int h
     (void)has_cwd;
     (void)cwd_ptr;
     (void)want_thread;
-    (void)thread_out;
     ++g_spawn_calls;
+    g_spawn_flags_seen = spawn_flags;
+    if (thread_out)
+    {
+        /* The kernel's out layout: {thread_handle, tid}, followed by the
+         * process handle when OutThread and OutProcess are both set. */
+        unsigned long long* out = (unsigned long long*)thread_out;
+        out[0] = 0x800ULL;
+        out[1] = 101ULL;
+        if ((spawn_flags & 8) != 0 && (spawn_flags & 16) != 0)
+            out[2] = 0x1700ULL;
+    }
     return 100LL;
 }
 
@@ -114,9 +124,43 @@ void SetLastError(DWORD err)
 {
     g_w2a_last_error = err;
 }
+
+/* What the kernel says about a handle: {FILE_TYPE_*, flags (1 write end, 2 the
+ * other side has gone), bytes available, bytes copied}. */
+static long long g_pipe_state_rv = 0;
+static unsigned int g_pipe_state[4];
+long long kernel32_pipe_state(HANDLE h, void* buf, DWORD cap, unsigned int out[4])
+{
+    (void)h;
+    memcpy(out, g_pipe_state, sizeof(g_pipe_state));
+    if (g_pipe_state_rv == 0 && buf != (void*)0)
+        memcpy(buf, "xyz", cap < out[3] ? cap : out[3]);
+    return g_pipe_state_rv;
+}
+/* kWin32ExtPipeFlush: 0 the reader has everything (or no pipe), 1 it left. */
+static long long g_ext_op_rv = 0;
+static unsigned long long g_ext_op = 0;
+long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsigned long long b)
+{
+    (void)a;
+    (void)b;
+    g_ext_op = op;
+    return g_ext_op_rv;
+}
 long long syscall_get_tid(void)
 {
     return 1LL;
+}
+/* GetProcessId queries a process handle; this test only spawns. */
+unsigned long NtQueryInformationProcess(void* handle, unsigned long info_class, void* info, unsigned long len,
+                                        unsigned long* got)
+{
+    (void)handle;
+    (void)info_class;
+    (void)info;
+    (void)len;
+    (void)got;
+    return 0xC0000008ul;
 }
 DWORD GetEnvironmentVariableW(const wchar_t16* n, wchar_t16* b, DWORD s)
 {
@@ -318,10 +362,94 @@ static void test_createprocess_w_and_long_cwd_query(void)
     W2A_EXPECT(g_qattr_truncated_hits == 0);
 }
 
+static void set_pipe_state(long long rv, unsigned int kind, unsigned int flags, unsigned int avail, unsigned int copied)
+{
+    g_pipe_state_rv = rv;
+    g_pipe_state[0] = kind;
+    g_pipe_state[1] = flags;
+    g_pipe_state[2] = avail;
+    g_pipe_state[3] = copied;
+    g_w2a_last_error = 0u;
+}
+
+static void test_peek_named_pipe_reports_the_pipe(void)
+{
+    const HANDLE h = (HANDLE)0x1100;
+    char buf[8] = {0};
+    DWORD copied = 77u;
+    DWORD avail = 77u;
+    DWORD left = 77u;
+
+    set_pipe_state(0, 3u, 0u, 3u, 3u);
+    W2A_EXPECT(PeekNamedPipe(h, buf, sizeof(buf), &copied, &avail, &left) != 0);
+    W2A_EXPECT(copied == 3u && avail == 3u && left == 0u && memcmp(buf, "xyz", 3) == 0);
+
+    /* Empty with the writer still there: fine, nothing to read. */
+    set_pipe_state(0, 3u, 0u, 0u, 0u);
+    W2A_EXPECT(PeekNamedPipe(h, (void*)0, 0u, (DWORD*)0, &avail, (DWORD*)0) != 0 && avail == 0u);
+
+    /* The writer has gone: data that is left still counts, then broken pipe. */
+    set_pipe_state(0, 3u, 2u, 3u, 0u);
+    W2A_EXPECT(PeekNamedPipe(h, (void*)0, 0u, (DWORD*)0, &avail, (DWORD*)0) != 0 && avail == 3u);
+    set_pipe_state(0, 3u, 2u, 0u, 0u);
+    W2A_EXPECT(PeekNamedPipe(h, (void*)0, 0u, (DWORD*)0, &avail, (DWORD*)0) == 0);
+    W2A_EXPECT(g_w2a_last_error == 109u /* ERROR_BROKEN_PIPE */);
+
+    set_pipe_state(0, 3u, 1u, 0u, 0u); /* the write end */
+    W2A_EXPECT(PeekNamedPipe(h, (void*)0, 0u, (DWORD*)0, &avail, (DWORD*)0) == 0);
+    W2A_EXPECT(g_w2a_last_error == 5u /* ERROR_ACCESS_DENIED */);
+    set_pipe_state(0, 1u, 0u, 0u, 0u); /* a disk file */
+    W2A_EXPECT(PeekNamedPipe(h, (void*)0, 0u, (DWORD*)0, &avail, (DWORD*)0) == 0);
+    W2A_EXPECT(g_w2a_last_error == 6u /* ERROR_INVALID_HANDLE */);
+    set_pipe_state(-1, 0u, 0u, 0u, 0u); /* no such handle */
+    W2A_EXPECT(PeekNamedPipe(h, (void*)0, 0u, (DWORD*)0, &avail, (DWORD*)0) == 0);
+    W2A_EXPECT(g_w2a_last_error == 6u);
+}
+
+/* The kernel waits until the other side has read everything. */
+static void test_flush_waits_for_the_reader(void)
+{
+    const HANDLE h = (HANDLE)0x1100;
+    g_ext_op_rv = 0;
+    W2A_EXPECT(FlushFileBuffers(h) != 0);
+    W2A_EXPECT(g_ext_op == 18u);
+    g_ext_op_rv = 1;
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(FlushFileBuffers(h) == 0);
+    W2A_EXPECT(g_w2a_last_error == 109u /* ERROR_BROKEN_PIPE */);
+}
+
+/* CreateProcess must hand back a process handle, not the child's PID: a PID
+ * is not waitable, so a launcher that waits on it continues at once. */
+static void test_createprocess_returns_process_handle(void)
+{
+    struct
+    {
+        void* hProcess;
+        void* hThread;
+        unsigned int dwProcessId;
+        unsigned int dwThreadId;
+    } pi = {0, 0, 0u, 0u};
+
+    reset_fs_mock();
+    W2A_EXPECT(CreateProcessA("C:\\app.exe", (char*)0, (void*)0, (void*)0, 0, 0u, (void*)0, (const char*)0, (void*)0,
+                              &pi) == 1);
+    W2A_EXPECT(g_spawn_calls == 1);
+    W2A_EXPECT((g_spawn_flags_seen & 8) != 0);  /* OutThread */
+    W2A_EXPECT((g_spawn_flags_seen & 16) != 0); /* OutProcess */
+    W2A_EXPECT(pi.hProcess == (void*)0x1700);
+    W2A_EXPECT(pi.hThread == (void*)0x800);
+    W2A_EXPECT(pi.dwProcessId == 100u);
+    W2A_EXPECT(pi.dwThreadId == 101u);
+}
+
 int main(void)
 {
+    test_flush_waits_for_the_reader();
+    test_createprocess_returns_process_handle();
     test_overlong_a_paths_fail_closed();
     test_wide_paths_reject_non_latin1_and_overflow();
     test_createprocess_w_and_long_cwd_query();
+    test_peek_named_pipe_reports_the_pipe();
     return w2a_finish("dp_win32_kernel32_fs");
 }

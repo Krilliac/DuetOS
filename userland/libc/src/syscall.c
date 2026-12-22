@@ -114,7 +114,25 @@ long duet_spawn_ex(const char* path, unsigned long flags, const duet_spawn_stdio
 extern long duet_libc_host_process_query_info(unsigned long proc_handle, unsigned long info_class, void* buf,
                                               unsigned long buf_len, unsigned int* out_retlen);
 extern void duet_libc_host_sleep_ms(unsigned long ms);
+extern long duet_libc_host_wait_handles(unsigned long count, const unsigned long* handles, int wait_all,
+                                        unsigned int timeout_ms);
 #endif
+
+long duet_wait_handles(unsigned long count, const unsigned long* handles, int wait_all, unsigned int timeout_ms)
+{
+#ifdef DUET_LIBC_HOST_TEST
+    return duet_libc_host_wait_handles(count, handles, wait_all, timeout_ms);
+#else
+    long rv;
+    __asm__ volatile("mov %5, %%r10\n\t"
+                     "int $0x80"
+                     : "=a"(rv)
+                     : "a"((long)DUET_SYS_WAIT_MULTI), "D"(count), "S"(handles), "d"((long)(wait_all != 0)),
+                       "r"((unsigned long)timeout_ms)
+                     : "r10", "rcx", "r11", "memory");
+    return rv;
+#endif
+}
 
 static long duet_sys_process_query_info(unsigned long proc_handle, unsigned long info_class, void* buf,
                                         unsigned long buf_len, unsigned int* out_retlen)
@@ -160,27 +178,17 @@ int duet_process_wait(unsigned long proc_handle, unsigned int* out_exit_code)
         uint64_t inherited_from_pid;
     };
 
-    /* Poll ProcessTimes::exit_time rather than comparing exit_status against
-     * STILL_ACTIVE (259u), so a child that legitimately exits with 259 does
-     * not hang forever. */
-    for (;;)
-    {
-        struct duet_proc_times times;
-        unsigned int retlen = 0;
-        __builtin_memset(&times, 0, sizeof(times));
-
-        const long status =
-            duet_sys_process_query_info(proc_handle, kProcessTimes, &times, (unsigned long)sizeof(times), &retlen);
-        if (status != 0)
-            return -1;
-        if (times.exit_time != 0)
-            break;
-#ifdef DUET_LIBC_HOST_TEST
-        duet_libc_host_sleep_ms(10);
-#else
-        duet_sleep_ms(10);
-#endif
-    }
+    /* Ask ProcessTimes::exit_time rather than comparing exit_status against
+     * STILL_ACTIVE (259u), so a child that legitimately exits with 259 is not
+     * taken for a running one. A running child is then waited for in the
+     * kernel: no timer wakes this process until the child has ended. */
+    struct duet_proc_times times;
+    unsigned int times_len = 0;
+    __builtin_memset(&times, 0, sizeof(times));
+    if (duet_sys_process_query_info(proc_handle, kProcessTimes, &times, (unsigned long)sizeof(times), &times_len) != 0)
+        return -1;
+    if (times.exit_time == 0 && duet_wait_handles(1, &proc_handle, 0, DUET_WAIT_INFINITE) != DUET_WAIT_OBJECT_0)
+        return -1;
 
     if (out_exit_code != NULL)
     {
@@ -491,9 +499,35 @@ void exit(int code)
 
 void duet_sleep_ms(unsigned long ms)
 {
+#ifdef DUET_LIBC_HOST_TEST
+    duet_libc_host_sleep_ms(ms);
+#else
     long rv;
     __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long)DUET_SYS_SLEEP_MS), "D"(ms) : "memory", "rcx", "r11");
     (void)rv;
+#endif
+}
+
+void duet_park_forever(void)
+{
+    /* The current-process pseudo-handle is never signaled to its own caller,
+     * so an infinite wait on it costs no timer wake-up and still ends when the
+     * process is killed. */
+    const unsigned long self = ~0UL;
+    for (;;)
+    {
+        /* The wait cannot return for this handle. Should a kernel refuse it,
+         * sleep rather than spin. */
+        (void)duet_wait_handles(1, &self, 0, DUET_WAIT_INFINITE);
+        duet_sleep_ms(1000UL);
+    }
+}
+
+unsigned long duet_perf_counter(void)
+{
+    long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long)DUET_SYS_PERF_COUNTER) : "memory", "rcx", "r11");
+    return (unsigned long)rv;
 }
 
 long duet_socket_op(long op, long a1, long a2, long a3, long a4, long a5)

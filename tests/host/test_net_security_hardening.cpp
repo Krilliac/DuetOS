@@ -42,6 +42,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 // -----------------------------------------------------------------
@@ -128,6 +129,12 @@ Task* WaitQueueWakeOne(WaitQueue*)
 {
     return nullptr;
 }
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQueue*, const u64* sequence, u64 observed,
+                                                                         u64)
+{
+    return __atomic_load_n(sequence, __ATOMIC_ACQUIRE) != observed ? WaitQueueBlockResult::SequenceChanged
+                                                                   : WaitQueueBlockResult::TimedOut;
+}
 u64 WaitQueueWakeAll(WaitQueue*)
 {
     return 0;
@@ -171,6 +178,10 @@ i64 PipeTryReadKernel(u32, u8*, u64)
 {
     return kPipeErrWouldBlock;
 }
+i64 PipeTryPeekKernel(u32, u64, u8*, u64)
+{
+    std::abort(); // nothing here uses MSG_PEEK
+}
 i64 PipeTryWriteKernel(u32, const u8*, u64)
 {
     return kPipeErrWouldBlock;
@@ -198,6 +209,15 @@ bool PipeReadReady(u32)
 bool PipeWriteReady(u32)
 {
     return false;
+}
+void PipePollTokens(u32, u64* readable, u64* writable)
+{
+    *readable = 0;
+    *writable = 0;
+}
+bool PipeWritersGone(u32)
+{
+    return true;
 }
 } // namespace duetos::ipc
 
@@ -230,6 +250,17 @@ void RandomFillBytes(void* buf, u64 len)
         for (u32 b = 0; b < 8u && i < len; ++b, ++i)
             p[i] = static_cast<u8>((r >> (b * 8u)) & 0xFFu);
     }
+}
+// false: the boot-clock-only pool that key consumers must refuse.
+static bool g_pool_seeded = true;
+// The pool becomes seeded right after the next question about it.
+static bool g_seed_after_next_ask = false;
+bool RandomIsSeeded()
+{
+    const bool now = g_pool_seeded;
+    g_pool_seeded = g_pool_seeded || g_seed_after_next_ask;
+    g_seed_after_next_ask = false;
+    return now;
 }
 const char* FindBootCmdline(uptr)
 {
@@ -622,10 +653,9 @@ void TestC1TcpOptionsSackOverflow()
     t.ts_recent = 0x12345678u;
     for (u32 i = 0; i < 4; ++i)
     {
-        t.oo_queue[i].in_use = true;
-        t.oo_queue[i].seq = 1000u + i * 200u;
-        t.oo_queue[i].len = 100u;
+        t.oo_ranges[i] = {1000u + i * 200u, 1100u + i * 200u};
     }
+    t.oo_count = 4;
     u8 opts[40] = {};
     const u32 opt_len = tcp::internal::BuildOptions(t, 0x10u /*ACK*/, opts);
     EXPECT_TRUE(opt_len <= 40u);
@@ -2293,6 +2323,61 @@ void TestS9Icmpv6FirewallCoverage()
 
 } // namespace
 
+// unseeded-pool-key-consumers: with no credited entropy the ephemeral keys, the
+// pre-master secret and the SNonce would come from clock readings.
+void TestUnseededPoolRefusesKeys()
+{
+    using namespace duetos::net::wireless;
+    core::g_pool_seeded = false;
+    {
+        DupCertMockServer srv{};
+        tls::TlsSocketState sock{};
+        tls::TlsTransport tr{DupCertRead, DupCertWrite, &srv};
+        u8 cr[tls::kClientRandomBytes] = {};
+        u8 pms[tls::kPreMasterSecretBytes] = {0x03, 0x03};
+        EXPECT_FALSE(tls::TlsSocketHandshake(&sock, tr, "tls-loopback.duetos.test", cr, pms));
+        EXPECT_EQ(srv.writes_seen, 0u); // no ClientHello
+        EXPECT_EQ(sock.conn.state, tls::State::Failed);
+        EXPECT_TRUE(sock.conn.err != nullptr && std::strcmp(sock.conn.err, "no secure random source") == 0);
+    }
+    u8 pmk[32];
+    std::memset(pmk, 0x5Au, sizeof(pmk));
+    const u8 spa[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    const u8 aa[6] = {0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE};
+    EapolKeyFrame m1{};
+    m1.version = 2;
+    m1.packet_type = kEapolPacketTypeKey;
+    m1.descriptor_type = kEapolKeyDescriptorRsn;
+    m1.key_info = kKiKeyType | kKiAck | kKdvHmacSha1;
+    m1.key_length = 16;
+    u8 m1_buf[256];
+    u32 m1_len = 0;
+    EXPECT_TRUE(EapolKeyBuild(m1, m1_buf, sizeof(m1_buf), &m1_len).has_value());
+    FourWayContext ctx{};
+    FourWayInit(ctx, pmk, spa, aa, false, false);
+    EXPECT_FALSE(FourWayProcessIncoming(ctx, m1_buf, m1_len).has_value());
+    EXPECT_FALSE(ctx.ptk_valid);
+    core::g_pool_seeded = true;
+    // The access point repeats M1; the refusal must not have used it up.
+    EXPECT_TRUE(FourWayProcessIncoming(ctx, m1_buf, m1_len).has_value());
+    EXPECT_TRUE(ctx.ptk_valid);
+}
+
+// The pre-master secret is drawn before the handshake asks about the pool, so the
+// pool may be seeded by then. The secret's own draw has to be the one that asks.
+void TestUnseededPreMasterSecretIsNotUsed()
+{
+    core::g_pool_seeded = false;
+    core::g_seed_after_next_ask = true;
+    tls::TlsSocketState sock{};
+    EXPECT_EQ(tls::TlsSocketConnect(&sock, "tls-loopback.duetos.test", 0x0100007Fu, 443), -1);
+    EXPECT_FALSE(core::g_seed_after_next_ask); // it asked before it connected
+    EXPECT_EQ(sock.conn.state, tls::State::Failed);
+    EXPECT_TRUE(sock.conn.err != nullptr && std::strcmp(sock.conn.err, "no secure random source") == 0);
+    core::g_seed_after_next_ask = false;
+    core::g_pool_seeded = true;
+}
+
 int main()
 {
     TestC1TcpOptionsSackOverflow();
@@ -2312,5 +2397,7 @@ int main()
     TestWave10Ipv6ConntrackAndLoopbackIsolation();
     TestWave11Ipv6PrefixFirewallRules();
     TestS9Icmpv6FirewallCoverage();
+    TestUnseededPoolRefusesKeys();
+    TestUnseededPreMasterSecretIsNotUsed();
     return duetos_host_test::finish_main("net_security_hardening");
 }

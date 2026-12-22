@@ -15,7 +15,7 @@
  *   - Theme cycle / direct picker
  *   - Active-window opacity (only meaningful when another window
  *     is active; the Settings window itself stays opaque)
- *   - Wall-clock readout (RTC, refreshed on each compose tick)
+ *   - Wall-clock readout (RTC, repainted once a second)
  *   - About / build banner
  *
  * The Ctrl+Alt chords still work — the Settings window is just a
@@ -36,7 +36,9 @@
  * Right of the buttons, a stacked text readout shows: current
  * theme name, current active-window opacity, the wall clock, and
  * the boot version banner. The clock readout uses RtcRead on
- * every paint, so the 1 Hz compositor tick refreshes it for free.
+ * every paint. Nothing composes the desktop once a second by
+ * itself: SettingsInit asks for a 1 s repaint with
+ * WindowSetRepaintPeriod.
  *
  * Input routes:
  *   - Mouse clicks — `SettingsOnWidgetEvent(id)` is called by the
@@ -117,7 +119,8 @@ enum class Panel : u8
 Panel SettingsActivePanel();
 
 /// Switch sub-panel. The next compose paints the new content;
-/// no immediate redraw — the ui-ticker's recompose handles it.
+/// no immediate redraw — the caller's compose or the window's 1 s
+/// repaint shows it.
 void SettingsSetActivePanel(Panel p);
 
 /// Per-panel draw callback. Receives the sub-panel content
@@ -176,14 +179,89 @@ bool SettingsDateTimeSelfTestPassed();
 void SettingsDisplaySelfTest();
 bool SettingsDisplaySelfTestPassed();
 
-/// Drive the Display panel's resolution revert-timeout (F-029). If a
-/// resolution change is pending confirmation and its 10 s window has
-/// lapsed without a Keep, revert to the previous mode. MUST be called
-/// OUTSIDE a compose pass (it re-binds the framebuffer + drops the
-/// compose shadow), under the compositor lock — the UiTickerTask
-/// calls it after CompositorLock and before DesktopCompose. No-op
-/// when nothing is pending. Returns true iff it performed a revert.
+/// Drive the Display panel's timed resolution changes (F-029):
+///   - a change awaiting confirmation whose 10 s window lapsed without a
+///     Keep is reverted to the previous mode;
+///   - after boot, the resolution the last session kept
+///     (`SettingsDisplayLoadSavedMode`) is applied once, when the desktop
+///     owns the screen and a runtime-modeset backend is available.
+/// MUST be called OUTSIDE a compose pass (it re-binds the framebuffer +
+/// drops the compose shadow), under the compositor lock — the UiTickerTask
+/// calls it after CompositorLock and before DesktopCompose. Windows are
+/// re-laid out here. Returns true iff the screen lost its picture (a new
+/// geometry, or a refused switch that was rolled back): the caller must then
+/// repaint whatever owns the screen (desktop, login panel, console).
 bool SettingsDisplayRevertTick();
+
+/// Only the first half of `SettingsDisplayRevertTick`: the return of a
+/// resolution that was applied and not confirmed within its 10 s. One load
+/// and a compare when nothing is pending. Same contract (CompositorLock,
+/// outside a compose pass, true iff the screen lost its picture and the
+/// caller must repaint). The win-timer task calls it on every pass and wakes for
+/// the deadline (`SettingsDisplayTrialNextDue`), because the UI ticker
+/// reaches the display only after its disk work (log flush, session save,
+/// drive walk) and a stalled disk must not keep a mode on screen that the
+/// user may be unable to read.
+bool SettingsDisplayTrialTick();
+
+/// True when Settings > Display wants a frame nothing else would give it;
+/// asking takes the request. Once after Settings changed the resolution
+/// (the new surface is black), and while a resolution is on trial each time
+/// its keep line would read differently: a whole second less, or the click
+/// guard ran out and the statement turns into the prompt. Also when the
+/// pointer went to another row of the list or onto or off its action line: a
+/// mouse packet composes only for hovers the reader knows of. Two loads when
+/// nothing is pending. Caller holds CompositorLock, is outside a compose
+/// pass, and composes the desktop if the desktop owns the screen. The
+/// win-timer task asks on every pass; the mouse reader asks at the end of a
+/// packet that composed nothing, so a click on Apply paints at once.
+bool SettingsDisplayTrialFrameDue();
+
+/// Tick (`arch::TimerTicks`) at which one of the two calls above has
+/// something to do next: the next whole second of the countdown, the end of
+/// the click guard or the return; 0 when a frame is owed now, and
+/// `drivers::video::kUiNoDeadline` when no resolution is on trial. The
+/// win-timer task sleeps until then. Apply arms it and wakes the task. Caller
+/// holds CompositorLock.
+duetos::u64 SettingsDisplayTrialNextDue();
+
+/// Keep the resolution that is on trial, as the K key on the Display panel
+/// does. False, and nothing done, when none is. `SettingsFeedChar` calls it
+/// for K on every panel: the trial and its 10 s do not stop when the user
+/// steps to another panel, and the toast said "Press K to keep it". Caller
+/// holds CompositorLock.
+bool SettingsDisplayKeepTrial();
+
+/// The resolution the user confirmed with Keep (or that the session file
+/// carried in), for SessionRestoreSave's `display.mode=WxH` line. False
+/// when there is none; a mode that was applied but not confirmed is never
+/// reported.
+bool SettingsDisplaySavedMode(duetos::u32* width, duetos::u32* height);
+
+/// SessionRestoreApply read `display.mode=WxH`. A mode the mode list does
+/// not offer is ignored (and so drops out of the file at the next save).
+/// Otherwise it is remembered and SettingsDisplayRevertTick applies it; a
+/// mode that then fails to apply is forgotten, so it cannot fail on every
+/// boot.
+void SettingsDisplayLoadSavedMode(duetos::u32 width, duetos::u32 height);
+
+/// True from the moment SESSION.CFG handed over a saved mode until the
+/// ui-ticker applied it or gave up for this boot (console owns the screen:
+/// still pending). While it is true the windows are laid out for the boot
+/// geometry, not for the saved one: session restore holds the saved window
+/// rectangles back and does not write the clamped ones over them.
+/// Changes under CompositorLock; a caller without it gets a value that may
+/// be one tick old.
+bool SettingsDisplaySavedModeRestorePending();
+
+/// Self-test support (core/session_restore.cpp): copy the saved-mode state
+/// out and put a copy back, so a test that loads a synthetic
+/// `display.mode=` can leave the user's state as it found it. Caller holds
+/// CompositorLock, which is what keeps the ui-ticker from acting on the
+/// synthetic value in between.
+struct SavedDisplayMode; // apps/settings_saved_mode.h
+void SettingsDisplaySavedModeSnapshot(SavedDisplayMode* out);
+void SettingsDisplaySavedModePut(const SavedDisplayMode& state);
 void SettingsKeyboardSelfTest();
 bool SettingsKeyboardSelfTestPassed();
 void SettingsMouseSelfTest();
@@ -262,10 +340,17 @@ struct AppThemeSurface
     duetos::u32 footer_fg;
 };
 
-constexpr AppThemeSurface ResolveAppThemeSurface(duetos::u32 raw_client_rgb, duetos::u32 desktop_bg,
+/// `raw_client_rgb` is the window's client colour (`Theme::role_client`).
+/// WindowDrawInternal paints the body of an app window in exactly that
+/// colour, solid, on every theme, so it is the surface as it stands: the
+/// tints below are resolved against it and a panel filled with `bg` meets
+/// the body without a seam (tests/host/test_app_surface_solid_body.cpp).
+/// The desktop colour and the glass alpha are not read: they only mattered
+/// while the body was blended over the backdrop.
+constexpr AppThemeSurface ResolveAppThemeSurface(duetos::u32 raw_client_rgb, duetos::u32 /*desktop_bg*/,
                                                  duetos::u32 console_fg, duetos::u32 taskbar_accent,
                                                  duetos::u32 accent_peer, duetos::u32 taskbar_bg,
-                                                 duetos::u8 glass_alpha, bool aurora_wallpaper)
+                                                 duetos::u8 /*glass_alpha*/, bool aurora_wallpaper)
 {
     using duetos::drivers::video::BlendOver;
     using duetos::drivers::video::app_widgets::AppLuma;
@@ -274,10 +359,7 @@ constexpr AppThemeSurface ResolveAppThemeSurface(duetos::u32 raw_client_rgb, due
     using duetos::drivers::video::app_widgets::kAppInkDark;
     using duetos::drivers::video::app_widgets::kAppInkLight;
 
-    const duetos::u32 body = (glass_alpha != 0U && glass_alpha != 255U)
-                                 ? BlendOver(desktop_bg, raw_client_rgb, glass_alpha)
-                                 : (raw_client_rgb & 0x00FFFFFFU);
-    const AppPalette pal = AppPaletteMake(body, taskbar_accent, accent_peer, aurora_wallpaper);
+    const AppPalette pal = AppPaletteMake(raw_client_rgb & 0x00FFFFFFU, taskbar_accent, accent_peer, aurora_wallpaper);
     const bool light = AppLuma(pal.body) > 128U;
 
     AppThemeSurface s{};

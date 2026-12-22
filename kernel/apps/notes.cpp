@@ -106,6 +106,7 @@ inline bool RegisterNotesA11y(u32 a11y_win_id, u32 locale_session_id = 0u)
 
 #include "apps/files_filter.h"
 #include "apps/notes_internal.h"
+#include "apps/settings.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
 #include "drivers/input/ps2kbd.h"
@@ -912,6 +913,29 @@ void RefreshStatusText()
     ux::FormatNotesStatus(g_status_text, sizeof(g_status_text), name, g_dirty, lp.line, lp.col, g_len);
 }
 
+duetos::apps::settings::AppThemeSurface NotesSurface()
+{
+    const auto& th = duetos::drivers::video::ThemeCurrent();
+    const bool dark_theme = duetos::drivers::video::app_widgets::AppLuma(th.desktop_bg) <= 128U;
+    u32 raw_bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Notes)];
+    // Key dark vs light editor paper off the active theme's desktop luminance:
+    // dark themes (Duet, DuetAero, Slate10, Amber, HighContrast) can carry a
+    // light cream `role_client[Notes]` slot, which would force cream paper on
+    // a dark desktop. Fall back to the theme's dark client surface while
+    // keeping warm paper on light themes.
+    if (dark_theme && duetos::drivers::video::app_widgets::AppLuma(raw_bg) > 128U)
+    {
+        raw_bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
+        if (duetos::drivers::video::app_widgets::AppLuma(raw_bg) > 128U)
+        {
+            raw_bg = th.desktop_bg;
+        }
+    }
+    return duetos::apps::settings::ResolveAppThemeSurface(raw_bg, th.desktop_bg, th.console_fg, th.taskbar_accent,
+                                                          th.accent_peer, th.taskbar_bg, th.glass_alpha,
+                                                          th.aurora_wallpaper);
+}
+
 void DrawFindBar(u32 cx, u32 cy, u32 cw)
 {
     using duetos::drivers::video::FramebufferDrawString;
@@ -920,13 +944,14 @@ void DrawFindBar(u32 cx, u32 cy, u32 cw)
     if (!g.visible)
         return;
 
-    constexpr u32 kBarBg = 0x00D4D4C6U;
-    constexpr u32 kBarBorder = 0x009C9C90U;
-    constexpr u32 kBoxBg = 0x00F6F6EEU;
-    constexpr u32 kBoxFocus = 0x003070D0U;
-    constexpr u32 kBtnBg = 0x00C2C2B4U;
-    constexpr u32 kInk = 0x00181828U;
-    constexpr u32 kMuted = 0x00585868U;
+    const auto surf = NotesSurface();
+    const u32 kBarBg = surf.is_light ? 0x00D4D4C6U : surf.toolbar_bg;
+    const u32 kBarBorder = surf.is_light ? 0x009C9C90U : surf.surface_line;
+    const u32 kBoxBg = surf.is_light ? 0x00F6F6EEU : surf.surface_recess;
+    const u32 kBoxFocus = surf.is_light ? 0x003070D0U : surf.header_fg;
+    const u32 kBtnBg = surf.is_light ? 0x00C2C2B4U : surf.surface_wash;
+    const u32 kInk = surf.is_light ? 0x00181828U : surf.fg;
+    const u32 kMuted = surf.is_light ? 0x00585868U : surf.fg_muted;
 
     FramebufferFillRect(g.bar_x, g.bar_y, g.bar_w, g.bar_h, kBarBg);
     FramebufferFillRect(g.bar_x, g.bar_y + g.bar_h - 1U, g.bar_w, 1U, kBarBorder);
@@ -1000,13 +1025,33 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     RefreshToolbarLocalizedLabels();
     RebindToolbarBounds(cx, cy, cw, ch);
     RefreshStatusText();
-    // Pre-paint the status-band backdrop so the AppLabel's
-    // text sits on a uniform tone (AppLabel only paints its
-    // glyphs, not a full-width band).
-    constexpr u32 kStatusBg = 0x00C8C8B8;
-    constexpr u32 kStatusFg = 0x00181828;
-    constexpr u32 kStatusFgDirty = 0x00B82020;
-    FramebufferFillRect(cx, cy + ch - kFooterH, cw, kFooterH, kStatusBg);
+    const auto& th = duetos::drivers::video::ThemeCurrent();
+    const auto surf = NotesSurface();
+    const u32 paper_bg = surf.is_light ? kPaperColour : surf.bg;
+    const u32 ink_fg = surf.is_light ? kInkColour : surf.fg;
+    const u32 status_bg = surf.is_light ? 0x00C8C8B8U : surf.footer_bg;
+    const u32 status_fg = surf.is_light ? 0x00181828U : surf.footer_fg;
+    const u32 status_fg_dirty = surf.is_light ? 0x00B82020U : surf.danger_fg;
+
+    auto& toolbar = g_notes.chain.head;
+    toolbar.bg_rgb = surf.toolbar_bg;
+    AppButton* buttons[4] = {
+        &g_notes.chain.tail.head,
+        &g_notes.chain.tail.tail.head,
+        &g_notes.chain.tail.tail.tail.head,
+        &g_notes.chain.tail.tail.tail.tail.head,
+    };
+    for (u32 i = 0; i < 4; ++i)
+    {
+        buttons[i]->bg_rgb = surf.aurora ? surf.surface_recess : 0U;
+        buttons[i]->fg_rgb =
+            surf.aurora ? surf.fg : duetos::apps::settings::PickContrastingInk(surf.toolbar_bg, surf.fg);
+    }
+    auto& status_lbl = g_notes.chain.tail.tail.tail.tail.tail.head;
+    status_lbl.fg_rgb = status_fg;
+    status_lbl.bg_rgb = status_bg;
+
+    FramebufferFillRect(cx, cy + ch - kFooterH, cw, kFooterH, status_bg);
     Compose compose_ctx{};
     g_notes.PaintAll(compose_ctx);
     DrawFindBar(cx, cy, cw);
@@ -1015,10 +1060,10 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     const u32 eh0 = (ch > top_off + kFooterH) ? ch - top_off - kFooterH : 0U;
     if (eh0 > 0U)
     {
-        // Paint opaque editor paper so Aurora's translucent window fill keeps
-        // frosted glass on the titlebar without letting lower windows bleed
-        // through behind Notepad's text.
-        FramebufferFillRect(cx, ey0, cw, eh0, kPaperColour);
+        // The editor paper is its own colour (cream on the light themes),
+        // not the window's client colour, so it is filled here. The body
+        // under it is already solid; only the title bar is glass.
+        FramebufferFillRect(cx, ey0, cw, eh0, paper_bg);
     }
     if (cw <= 2 * kPad || eh0 <= 2 * kPad)
         return;
@@ -1060,8 +1105,10 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
         sel_lo = (a < g_cursor) ? a : g_cursor;
         sel_hi = (a > g_cursor) ? a : g_cursor;
     }
-    const u32 sel_paper = duetos::drivers::video::ThemeCurrent().taskbar_accent;
-    constexpr u32 kFindMatchPaper = 0x00F4E29CU;
+    const u32 sel_paper = th.taskbar_accent;
+    const u32 sel_ink = duetos::apps::settings::PickContrastingInk(sel_paper, ink_fg);
+    const u32 match_paper = surf.is_light ? 0x00F4E29CU : 0x005A4A18U;
+    const u32 match_ink = duetos::apps::settings::PickContrastingInk(match_paper, ink_fg);
 
     // Incremental find-match span tracker [m_lo, m_hi) across g_buf.
     // Every match paints with warm highlight, and the active match
@@ -1108,9 +1155,10 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
         }
         if (row >= g_view_top)
         {
-            const u32 paper = in_sel ? sel_paper : (in_match ? kFindMatchPaper : kPaperColour);
+            const u32 paper = in_sel ? sel_paper : (in_match ? match_paper : paper_bg);
+            const u32 glyph_fg = in_sel ? sel_ink : (in_match ? match_ink : ink_fg);
             const u32 vis_row = row - g_view_top;
-            FramebufferDrawChar(x0 + col * kGlyphW, y0 + vis_row * kGlyphH, c, kInkColour, paper);
+            FramebufferDrawChar(x0 + col * kGlyphW, y0 + vis_row * kGlyphH, c, glyph_fg, paper);
         }
         ++col;
     }
@@ -1127,7 +1175,7 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     if (cp.row >= g_view_top && cp.row < g_view_top + max_row && cp.col < max_col)
     {
         const u32 vis_row = cp.row - g_view_top;
-        FramebufferDrawChar(x0 + cp.col * kGlyphW, y0 + vis_row * kGlyphH, '_', kInkColour, kPaperColour);
+        FramebufferDrawChar(x0 + cp.col * kGlyphW, y0 + vis_row * kGlyphH, '_', ink_fg, paper_bg);
     }
 
     // Status footer overlays: the AppLabel already painted the
@@ -1146,7 +1194,7 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
         if (cw > kModW + 2 * kPad)
         {
             const u32 mx = cx + cw - kPad - kModW;
-            FramebufferDrawString(mx, sy, kModTag, kStatusFgDirty, kStatusBg);
+            FramebufferDrawString(mx, sy, kModTag, status_fg_dirty, status_bg);
         }
     }
 
@@ -1184,9 +1232,8 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
         const u32 fx = sx + base_len * kGlyphW;
         const u32 max_x = cx + cw - kPad;
         if (fx + fo * kGlyphW < max_x)
-            FramebufferDrawString(fx, sy, fbuf, kStatusFgDirty, kStatusBg);
+            FramebufferDrawString(fx, sy, fbuf, status_fg_dirty, status_bg);
     }
-    (void)kStatusFg; // referenced inside the AppLabel path, suppress unused
 }
 
 } // namespace

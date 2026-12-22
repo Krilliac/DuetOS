@@ -12,7 +12,12 @@
  * Each function takes a Runtime + DeviceState* — both internal::
  * types — and a USB Setup Packet's worth of fields, then enqueues
  * the canonical Setup / Data / Status TRB chain on the device's
- * EP0 ring and waits for the Status Stage Transfer Event.
+ * EP0 ring and waits for the transfer to end. A transfer that fails
+ * or is never answered leaves EP0 recovered (Ep0Recover), so it does
+ * not take the device's later transfers with it.
+ *
+ * The caller owns EP0 and the scratch page: enumeration until
+ * DeviceState::enumerated is set, the Ep0Scope holder afterwards.
  */
 
 #include "arch/x86_64/serial.h"
@@ -21,18 +26,81 @@
 namespace duetos::drivers::usb::xhci::internal
 {
 
+namespace
+{
+
+// Before anything is queued: is it worth asking this device, and is EP0 ours?
+bool Ep0Ready(Runtime& rt, DeviceState& dev)
+{
+    if (XhciIsDeviceGone(dev) || Ep0GivenUp(dev))
+        return false;
+    return !dev.ep0_recover_pending || Ep0Recover(rt, dev);
+}
+
+void DropControlTdEvents(const ControlTd& td)
+{
+    (void)TrbEventCacheTake(td.setup, nullptr, nullptr, nullptr);
+    if (td.data != 0)
+        (void)TrbEventCacheTake(td.data, nullptr, nullptr, nullptr);
+    (void)TrbEventCacheTake(td.status, nullptr, nullptr, nullptr);
+}
+
+// Ring the doorbell for a queued control TD and see it through. False after a
+// failed, unanswered or aborted transfer; EP0 is then usable again unless the
+// device is gone (or ep0_recover_pending says otherwise).
+bool RunControlTd(Runtime& rt, DeviceState& dev, const ControlTd& td, const char* kind, const char* diag,
+                  ControlTdResult* out)
+{
+    // EP0 TRB slots are reused once the ring wraps: drop any orphan
+    // completion an earlier transfer left at these addresses so it can't be
+    // mistaken for this transfer's.
+    DropControlTdEvents(td);
+
+    RingDoorbell(rt, dev.slot_id, 1);
+
+    const ControlWait wait = WaitControlTd(rt, dev, td, 4'000'000, out);
+    if (wait == ControlWait::Completed && out->code == kCompletionCodeSuccess)
+        return true;
+
+    arch::SerialWrite("[xhci]   ");
+    arch::SerialWrite(kind);
+    arch::SerialWrite(" ");
+    arch::SerialWrite(diag);
+    if (wait == ControlWait::Completed)
+    {
+        arch::SerialWrite(" failed code=");
+        arch::SerialWriteHex(out->code);
+        arch::SerialWrite(" (");
+        arch::SerialWrite(CompletionCodeName(out->code));
+        arch::SerialWrite(")");
+    }
+    else
+    {
+        arch::SerialWrite(wait == ControlWait::TimedOut ? " timed out" : " aborted, device gone");
+    }
+    arch::SerialWrite(" slot=");
+    arch::SerialWriteHex(dev.slot_id);
+    arch::SerialWrite("\n");
+
+    // The detach path disables the slot of a device that is gone.
+    if (wait == ControlWait::Aborted)
+        return false;
+    if (wait == ControlWait::TimedOut)
+        ++dev.ep0_timeouts;
+    (void)Ep0Recover(rt, dev);
+    DropControlTdEvents(td); // Stop Endpoint posts one for the abandoned TD
+    return false;
+}
+
+} // namespace
+
 // Generic USB control-IN transfer on EP0. Builds a three-TRB chain
-// (Setup / Data / Status), rings DB[slot_id] target=1, and waits
-// for the Transfer Event matching the Status Stage TRB.
+// (Setup / Data / Status) and runs it.
 //
 // The Data Stage TRB carries ISP: when the device answers with fewer
 // than wLength bytes the controller posts a Short Packet Transfer
 // Event for the Data TRB (residual = bytes not transferred) and then
-// still runs the Status Stage. That event precedes the Status Stage
-// event in ring order, and every event-ring consumer parks events it
-// doesn't own in the side cache before releasing evt_lock, so once the
-// Status Stage completes the Data Stage event (if any) is already in
-// the cache. Taking it here also keeps it from lingering there.
+// still runs the Status Stage; WaitControlTd collects both.
 //
 // bmRequestType / bRequest / wValue / wIndex / wLength map to the
 // USB 2.0 §9.3 Setup Packet. Direction bit is expected to be IN
@@ -42,6 +110,8 @@ bool DoControlInActual(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequ
 {
     if (out_actual != nullptr)
         *out_actual = 0;
+    if (!Ep0Ready(rt, *dev))
+        return false;
     const u32 setup_lo = u32(bmRequestType) | (u32(bRequest) << 8) | (u32(wValue) << 16);
     const u32 setup_hi = u32(wIndex) | (u32(wLength) << 16);
     const u32 setup_status = 8u;
@@ -49,7 +119,6 @@ bool DoControlInActual(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequ
     const u64 setup_phys =
         EnqueueRingTrb(dev->ep0_ring, dev->ep0_ring_phys, dev->ep0_slots, dev->ep0_idx, dev->ep0_cycle,
                        kTrbTypeSetupStage, setup_lo, setup_hi, setup_status, setup_ctl);
-    (void)setup_phys;
 
     const u64 data_phys = EnqueueRingTrb(dev->ep0_ring, dev->ep0_ring_phys, dev->ep0_slots, dev->ep0_idx,
                                          dev->ep0_cycle, kTrbTypeDataStage, u32(dev->scratch_phys),
@@ -57,51 +126,15 @@ bool DoControlInActual(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequ
 
     const u64 status_phys = EnqueueRingTrb(dev->ep0_ring, dev->ep0_ring_phys, dev->ep0_slots, dev->ep0_idx,
                                            dev->ep0_cycle, kTrbTypeStatusStage, 0, 0, 0, kTrbCtlIoc);
-    if (data_phys == 0 || status_phys == 0)
+    if (setup_phys == 0 || data_phys == 0 || status_phys == 0)
         return false;
 
-    // EP0 TRB slots are reused once the ring wraps: drop any orphan
-    // completion a timed-out earlier transfer left for these addresses
-    // so it can't be mistaken for this transfer's.
-    (void)TrbEventCacheTake(data_phys, nullptr, nullptr, nullptr);
-    (void)TrbEventCacheTake(status_phys, nullptr, nullptr, nullptr);
-
-    RingDoorbell(rt, dev->slot_id, 1);
-
-    Trb event{};
-    if (!WaitEvent(rt, status_phys, kTrbTypeTransferEvent, &event, 4'000'000))
-    {
-        arch::SerialWrite("[xhci]   control-IN ");
-        arch::SerialWrite(diag);
-        arch::SerialWrite(" timed out slot=");
-        arch::SerialWriteHex(dev->slot_id);
-        arch::SerialWrite("\n");
+    ControlTdResult result{};
+    if (!RunControlTd(rt, *dev, ControlTd{setup_phys, data_phys, status_phys}, "control-IN", diag, &result))
         return false;
-    }
-    u32 data_code = 0;
-    u32 data_residual = 0;
-    const bool data_event = TrbEventCacheTake(data_phys, &data_code, &data_residual, nullptr);
-    const u32 code = (event.status >> 24) & 0xFF;
-    if (code != kCompletionCodeSuccess)
-    {
-        arch::SerialWrite("[xhci]   control-IN ");
-        arch::SerialWrite(diag);
-        arch::SerialWrite(" failed code=");
-        arch::SerialWriteHex(code);
-        arch::SerialWrite(" (");
-        arch::SerialWrite(CompletionCodeName(code));
-        arch::SerialWrite(") slot=");
-        arch::SerialWriteHex(dev->slot_id);
-        arch::SerialWrite("\n");
-        return false;
-    }
     u16 actual = wLength;
-    if (data_event)
-    {
-        if (data_code != kCompletionCodeSuccess && data_code != kCompletionCodeShortPacket)
-            return false;
-        actual = data_residual >= wLength ? u16(0) : u16(wLength - data_residual);
-    }
+    if (result.data_event)
+        actual = result.data_residual >= wLength ? u16(0) : u16(wLength - result.data_residual);
     if (out_actual != nullptr)
         *out_actual = actual;
     return true;
@@ -122,6 +155,8 @@ bool DoControlIn(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequest, u
 bool DoControlNoData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex,
                      const char* diag)
 {
+    if (!Ep0Ready(rt, *dev))
+        return false;
     const u32 setup_lo = u32(bmRequestType) | (u32(bRequest) << 8) | (u32(wValue) << 16);
     const u32 setup_hi = u32(wIndex); // wLength = 0 for no-data transfer
     const u32 setup_status = 8u;
@@ -129,50 +164,24 @@ bool DoControlNoData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bReques
     const u64 setup_phys =
         EnqueueRingTrb(dev->ep0_ring, dev->ep0_ring_phys, dev->ep0_slots, dev->ep0_idx, dev->ep0_cycle,
                        kTrbTypeSetupStage, setup_lo, setup_hi, setup_status, setup_ctl);
-    (void)setup_phys;
 
     // Status Stage IN (direction opposite of implied OUT data), IOC=1.
     const u64 status_phys = EnqueueRingTrb(dev->ep0_ring, dev->ep0_ring_phys, dev->ep0_slots, dev->ep0_idx,
                                            dev->ep0_cycle, kTrbTypeStatusStage, 0, 0, 0, kTrbCtlIoc | kTrbCtlDirIn);
-    if (status_phys == 0)
+    if (setup_phys == 0 || status_phys == 0)
         return false;
 
-    // Reused EP0 slot: drop an orphan completion left at this address
-    // by a timed-out earlier transfer (see DoControlInActual).
-    (void)TrbEventCacheTake(status_phys, nullptr, nullptr, nullptr);
-
-    RingDoorbell(rt, dev->slot_id, 1);
-
-    Trb event{};
-    if (!WaitEvent(rt, status_phys, kTrbTypeTransferEvent, &event, 4'000'000))
-    {
-        arch::SerialWrite("[xhci]   control-NoData ");
-        arch::SerialWrite(diag);
-        arch::SerialWrite(" timed out slot=");
-        arch::SerialWriteHex(dev->slot_id);
-        arch::SerialWrite("\n");
-        return false;
-    }
-    const u32 code = (event.status >> 24) & 0xFF;
-    if (code != kCompletionCodeSuccess)
-    {
-        arch::SerialWrite("[xhci]   control-NoData ");
-        arch::SerialWrite(diag);
-        arch::SerialWrite(" failed code=");
-        arch::SerialWriteHex(code);
-        arch::SerialWrite(" (");
-        arch::SerialWrite(CompletionCodeName(code));
-        arch::SerialWrite(") slot=");
-        arch::SerialWriteHex(dev->slot_id);
-        arch::SerialWrite("\n");
-        return false;
-    }
-    return true;
+    ControlTdResult result{};
+    return RunControlTd(rt, *dev, ControlTd{setup_phys, 0, status_phys}, "control-NoData", diag, &result);
 }
 
 bool ControlOutWithData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex,
-                        const void* buf, u16 len, const char* diag)
+                        const void* buf, u16 len, const char* diag, u32* out_code)
 {
+    if (out_code != nullptr)
+        *out_code = 0;
+    if (!Ep0Ready(rt, *dev))
+        return false;
     // bmRequestType bit 7 must be 0 (host-to-device).
     const u32 setup_lo = u32(bmRequestType) | (u32(bRequest) << 8) | (u32(wValue) << 16);
     const u32 setup_hi = u32(wIndex) | (u32(len) << 16);
@@ -184,7 +193,6 @@ bool ControlOutWithData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bReq
     const u64 setup_phys =
         EnqueueRingTrb(dev->ep0_ring, dev->ep0_ring_phys, dev->ep0_slots, dev->ep0_idx, dev->ep0_cycle,
                        kTrbTypeSetupStage, setup_lo, setup_hi, setup_status, setup_ctl);
-    (void)setup_phys;
 
     u64 data_phys = 0;
     if (has_data)
@@ -201,36 +209,14 @@ bool ControlOutWithData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bReq
     // Status stage IN (opposite of OUT data), IOC=1.
     const u64 status_phys = EnqueueRingTrb(dev->ep0_ring, dev->ep0_ring_phys, dev->ep0_slots, dev->ep0_idx,
                                            dev->ep0_cycle, kTrbTypeStatusStage, 0, 0, 0, kTrbCtlIoc | kTrbCtlDirIn);
-    if (status_phys == 0)
+    if (setup_phys == 0 || status_phys == 0 || (has_data && data_phys == 0))
         return false;
-    // Reused EP0 slots: drop orphan completions a timed-out earlier
-    // transfer left at these addresses (an error on the Data Stage
-    // posts an event for the Data TRB).
-    if (data_phys != 0)
-        (void)TrbEventCacheTake(data_phys, nullptr, nullptr, nullptr);
-    (void)TrbEventCacheTake(status_phys, nullptr, nullptr, nullptr);
-    RingDoorbell(rt, dev->slot_id, 1);
-    Trb e{};
-    if (!WaitEvent(rt, status_phys, kTrbTypeTransferEvent, &e, 4'000'000))
-    {
-        arch::SerialWrite("[xhci]   control-OUT ");
-        arch::SerialWrite(diag);
-        arch::SerialWrite(" timed out\n");
-        return false;
-    }
-    const u32 code = (e.status >> 24) & 0xFF;
-    if (code != kCompletionCodeSuccess)
-    {
-        arch::SerialWrite("[xhci]   control-OUT ");
-        arch::SerialWrite(diag);
-        arch::SerialWrite(" failed code=");
-        arch::SerialWriteHex(code);
-        arch::SerialWrite(" (");
-        arch::SerialWrite(CompletionCodeName(code));
-        arch::SerialWrite(")\n");
-        return false;
-    }
-    return true;
+
+    ControlTdResult result{};
+    const bool ok = RunControlTd(rt, *dev, ControlTd{setup_phys, data_phys, status_phys}, "control-OUT", diag, &result);
+    if (out_code != nullptr)
+        *out_code = result.code;
+    return ok;
 }
 
 } // namespace duetos::drivers::usb::xhci::internal

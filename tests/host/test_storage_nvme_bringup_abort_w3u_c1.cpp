@@ -302,10 +302,10 @@ bool HpetDeadlinePassed(u64)
     return true;
 }
 
-void EnablePciBusMaster(pci::DeviceAddress addr)
+void EnablePciDecode(pci::DeviceAddress addr)
 {
     const u32 cmd_status = pci::PciConfigRead32(addr, 0x04);
-    pci::PciConfigWrite32(addr, 0x04, (cmd_status & 0xFFFFu) | kPciCmdMmio | kPciCmdBusMaster);
+    pci::PciConfigWrite32(addr, 0x04, (cmd_status & 0xFFFFu) | kPciCmdMmio);
 }
 
 // The controller owns these fake "pages" once programmed; NvmeDmaFree checks
@@ -315,6 +315,7 @@ alignas(4096) u8 g_io_buf[kIoBufPages * 4096];
 
 bool ResetAndEnable(Controller& ctrl)
 {
+    pci::PciConfigWrite32(ctrl.pci_addr, 0x04, kPciCmdMmio | kPciCmdBusMaster); // as production, once RDY=0
     ctrl.admin.sq_phys = kAdminSq;
     ctrl.admin.cq_phys = kAdminCq;
     Reg32(ctrl, kRegCc) = kCcEnable;

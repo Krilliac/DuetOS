@@ -134,7 +134,9 @@ constinit LogMirror g_log_mirror = nullptr;
 // result to the wrong persistence file. Explicit metadata plus a local buffer
 // makes publication independent per call. The 384-byte ceiling preserves the
 // existing line-sink contract; serial remains the untruncated authority.
-void EmitTeeLine(LogLevel level, LogArea area, const char* const* parts, u32 part_count)
+// `untrusted_part` is the index of the part, if any, whose text a program may
+// have chosen: its bytes are written as SerialWriteUntrusted writes them.
+void EmitTeeLine(LogLevel level, LogArea area, const char* const* parts, u32 part_count, u32 untrusted_part = ~0u)
 {
     const LogTee tee = __atomic_load_n(&g_tee, __ATOMIC_ACQUIRE);
     const LogLineSink line_sink = __atomic_load_n(&g_line_sink, __ATOMIC_ACQUIRE);
@@ -155,9 +157,10 @@ void EmitTeeLine(LogLevel level, LogArea area, const char* const* parts, u32 par
         {
             continue;
         }
-        while (*part != '\0' && used + 1 < sizeof(line))
+        const bool untrusted = part_index == untrusted_part;
+        for (; *part != '\0' && used + 1 < sizeof(line); ++part)
         {
-            line[used++] = *part++;
+            line[used++] = untrusted ? arch::SerialUntrustedChar(*part) : *part;
         }
     }
     // Every caller supplies a newline. If truncation consumed the buffer before
@@ -988,14 +991,15 @@ void LogWithString(LogLevel level, const char* subsystem, const char* message, c
         arch::SerialWrite("   ");
         arch::SerialWrite(label ? label : "str");
         arch::SerialWrite("=\"");
-        arch::SerialWrite(value_str ? value_str : "(null)");
+        arch::SerialWriteUntrusted(value_str);
         arch::SerialWrite("\"");
         WriteAtLocation(file, line);
         arch::SerialWrite("\n");
     }
 
     const char* const tee_parts[] = {tag, subsystem, " : ", message, " ", label, "=", value_str, "\n"};
-    EmitTeeLine(level, inferred_area, tee_parts);
+    constexpr u32 kValuePart = 7;
+    EmitTeeLine(level, inferred_area, tee_parts, sizeof(tee_parts) / sizeof(tee_parts[0]), kValuePart);
 
     // Ring-buffer entry records the message only; the string pointer
     // would need per-entry deep-copy storage we don't have yet.
@@ -1565,7 +1569,7 @@ void LogAWithString(LogLevel level, LogArea area, const char* subsystem, const c
         arch::SerialWrite("   ");
         arch::SerialWrite(label);
         arch::SerialWrite("=\"");
-        arch::SerialWrite(value_str);
+        arch::SerialWriteUntrusted(value_str);
         arch::SerialWrite("\"");
         WriteAtLocation(file, line);
         arch::SerialWrite("\n");

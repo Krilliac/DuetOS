@@ -5,10 +5,13 @@
 /*
  * DuetOS kernel heap — v0.
  *
- * A first-fit + coalescing freelist allocator over a single contiguous pool
- * carved out of the physical frame allocator at boot. Backed by the static
- * higher-half direct map, so the heap's virtual range is always
- * [KERNEL_VIRTUAL_BASE + base_phys .. + base_phys + pool_bytes).
+ * A first-fit + coalescing freelist allocator over segments: runs of
+ * contiguous frames taken from the physical frame allocator and used through
+ * the higher-half direct map. Boot takes one small segment. When a request does
+ * not fit, KMalloc adds another, up to KernelHeapLimitBytes(). A grown segment
+ * goes back to the frame allocator when all of it is free; one is kept spare
+ * so that a load that hovers around the edge does not take and return frames
+ * on every call.
  *
  * Small allocations (1..512 B) are routed to per-size SlabCaches once
  * KMallocSlabRoutingInit() runs — O(1) alloc/free with the classic
@@ -16,8 +19,8 @@
  * pure routing/discrimination logic and its hosted unit test.
  *
  * Scope limits that will be fixed in later commits:
- *   - Single fixed-size pool. No growth. KernelHeapInit() panics if the pool
- *     can't be obtained; KMalloc returns nullptr when the pool is exhausted.
+ *   - A segment is physically contiguous, so one allocation can be no larger
+ *     than the longest free run of frames.
  *   - First fit, not best fit (above the routed 512 B ceiling). Fine for the
  *     allocation mix the kernel makes today.
  *   - 32-byte header per classic allocation (16 B route header on routed
@@ -27,8 +30,9 @@
  *
  * Context: kernel. Init runs once after FrameAllocatorInit. KMalloc/KFree
  * are IRQ-safe and SMP-safe: a recursive irqsave spinlock guards the
- * freelist + size-class bins (see g_kheap_lock in kheap.cpp), and the
- * route caches use irq-safe slab mode.
+ * freelist, size-class bins and segment list (see g_kheap_lock in kheap.cpp),
+ * and the route caches use irq-safe slab mode. Frames are taken and returned
+ * outside that lock; the lock order is heap lock, then frame lock.
  */
 
 namespace duetos::mm
@@ -39,18 +43,21 @@ namespace duetos::mm
 /// same 16-byte payload slot.
 inline constexpr u64 kHeapAlignment = 16;
 
-/// Kernel heap pool size. 128 MiB (= 32768 contiguous 4 KiB frames).
-/// Safely fits within the default 512 MiB QEMU/Bochs RAM budget (~285+
-/// MiB of physical frames remain free after kernel image + heap) while
-/// providing headroom for large Win32 PE read buffers (e.g. VNGame.exe
-/// ~24 MiB), the side-by-side DLL file cache (`kSxsCacheBudgetBytes` =
-/// 80 MiB), and on-demand `AddressSpace` region tables up to 32768
-/// entries without exhausting `KMalloc`.
-inline constexpr u64 kKernelHeapBytes = 128ULL * 1024 * 1024;
+/// Heap taken at boot and never given back. An idle desktop uses about 1 MiB.
+inline constexpr u64 kKernelHeapInitialBytes = 16ULL * 1024 * 1024;
+
+/// Smallest amount the heap normally grows by.
+inline constexpr u64 kKernelHeapStepBytes = 8ULL * 1024 * 1024;
+
+/// The heap may grow at least this far on every machine. Leaves room for large
+/// Win32 PE read buffers (~24 MiB) next to the side-by-side DLL file cache
+/// (`kSxsCacheBudgetBytes` = 80 MiB).
+inline constexpr u64 kKernelHeapMinLimitBytes = 128ULL * 1024 * 1024;
 
 struct KernelHeapStats
 {
-    u64 pool_bytes;         // total pool size including all headers
+    u64 pool_bytes;         // heap memory held now, including all chunk headers
+    u64 limit_bytes;        // most the pool may grow to; the base for "percent used"
     u64 used_bytes;         // sum of allocated chunk sizes (incl. headers)
     u64 free_bytes;         // sum of free chunk sizes (incl. headers, including binned)
     u64 alloc_count;        // lifetime KMalloc calls that returned non-null
@@ -72,12 +79,85 @@ struct KernelHeapStats
     u64 routed_cached_free_bytes; ///< Bytes parked free in route caches (freelists + magazines).
 };
 
-/// Carve a contiguous pool out of the physical frame allocator and seed the
+/// System-wide physical memory breakdown combining the PMM frame allocator
+/// and the kernel heap pool so UIs (Top Strip, Task Manager, System Monitor,
+/// Desktop Gadgets) report honest live usage rather than counting the free
+/// part of the heap as "used RAM".
+///
+/// Exact partition invariant:
+///   hw_reserved_bytes + kernel_image_bytes + heap_used_bytes +
+///   heap_cached_bytes + direct_pages_bytes + free_frames_bytes == total_bytes
+/// (up to any sub-page rounding when pool_bytes is not page-aligned).
+struct SystemMemoryStats
+{
+    u64 installed_bytes;    ///< All RAM fitted (InstalledFrames * 4 KiB). Not part of the partition.
+    u64 total_bytes;        ///< RAM the PMM can hand out (TotalFrames * 4 KiB).
+    u64 hw_reserved_bytes;  ///< Firmware/BIOS/UEFI/ACPI/low-1MiB/MMIO/bitmap reservations.
+    u64 kernel_image_bytes; ///< Kernel ELF (.text/.rodata/.data/.bss + optional blob).
+    u64 heap_pool_bytes;    ///< Frames the kheap holds now.
+    u64 heap_used_bytes;    ///< Live bytes allocated inside kheap (excl. cached slab free).
+    u64 heap_cached_bytes;  ///< Free reusable bytes inside kheap freelist/bins/slab caches.
+    u64 direct_pages_bytes; ///< Direct PMM allocations (FB shadow/backdrop, stacks, DMA, user pages).
+    u64 free_frames_bytes;  ///< Unallocated PMM frames (FreeFramesCount * 4 KiB).
+    u64 active_used_bytes;  ///< Live RAM in use: kernel_image + heap_used + direct_pages.
+    u64 available_bytes;    ///< Reclaimable/free RAM: free_frames + heap_cached.
+};
+
+/// Pure freestanding calculation of `SystemMemoryStats` from raw PMM frame
+/// counts and a `KernelHeapStats` snapshot. Host-testable with zero globals.
+[[nodiscard]] constexpr SystemMemoryStats ComputeSystemMemoryStats(u64 total_frames, u64 free_frames,
+                                                                   u64 hw_reserved_frames, u64 kernel_image_frames,
+                                                                   const KernelHeapStats& heap) noexcept
+{
+    constexpr u64 kPageBytes = 4096ULL;
+    const u64 total_bytes = total_frames * kPageBytes;
+    const u64 free_frames_bytes = free_frames * kPageBytes;
+    const u64 hw_reserved_bytes = hw_reserved_frames * kPageBytes;
+    const u64 kernel_image_bytes = kernel_image_frames * kPageBytes;
+
+    const u64 heap_pool_bytes = heap.pool_bytes;
+    const u64 cached_slab =
+        (heap.routed_cached_free_bytes <= heap.used_bytes) ? heap.routed_cached_free_bytes : heap.used_bytes;
+    const u64 heap_used_bytes = heap.used_bytes - cached_slab;
+    const u64 heap_cached_bytes = heap.free_bytes + cached_slab;
+
+    const u64 pmm_allocated_bytes = (total_bytes > free_frames_bytes) ? (total_bytes - free_frames_bytes) : 0ULL;
+    const u64 fixed_bytes = hw_reserved_bytes + kernel_image_bytes + heap_pool_bytes;
+    const u64 direct_pages_bytes = (pmm_allocated_bytes > fixed_bytes) ? (pmm_allocated_bytes - fixed_bytes) : 0ULL;
+
+    const u64 active_used_bytes = kernel_image_bytes + heap_used_bytes + direct_pages_bytes;
+    const u64 available_bytes = free_frames_bytes + heap_cached_bytes;
+
+    return SystemMemoryStats{
+        .installed_bytes = total_bytes,
+        .total_bytes = total_bytes,
+        .hw_reserved_bytes = hw_reserved_bytes,
+        .kernel_image_bytes = kernel_image_bytes,
+        .heap_pool_bytes = heap_pool_bytes,
+        .heap_used_bytes = heap_used_bytes,
+        .heap_cached_bytes = heap_cached_bytes,
+        .direct_pages_bytes = direct_pages_bytes,
+        .free_frames_bytes = free_frames_bytes,
+        .active_used_bytes = active_used_bytes,
+        .available_bytes = available_bytes,
+    };
+}
+
+/// Snapshot of system-wide physical + heap memory breakdown.
+SystemMemoryStats SystemMemoryStatsRead();
+
+/// Take the first segment from the physical frame allocator and seed the
 /// freelist. Panics on failure — boot can't continue without a heap.
 void KernelHeapInit();
 
-/// Allocate `bytes` of memory aligned to kHeapAlignment. Returns nullptr if
-/// the pool is exhausted. `bytes == 0` returns nullptr.
+/// Most memory the heap may hold: a quarter of usable RAM, and at least
+/// kKernelHeapMinLimitBytes. Keeps a runaway user of the heap from taking the
+/// whole machine. 0 before KernelHeapInit.
+u64 KernelHeapLimitBytes();
+
+/// Allocate `bytes` of memory aligned to kHeapAlignment, growing the heap if
+/// needed. Returns nullptr if the heap is at its limit or no run of free frames
+/// is long enough. `bytes == 0` returns nullptr.
 void* KMalloc(u64 bytes);
 
 /// Release a pointer previously returned by KMalloc. nullptr is a no-op.
@@ -97,8 +177,9 @@ KernelHeapStats KernelHeapStatsRead();
 bool KernelHeapStatsTryRead(KernelHeapStats* out);
 
 /// Push every chunk currently parked in a size-class bin back onto the
-/// main coalescing freelist. After this returns, the bin fast path is
-/// empty for every size class — the next round of size-class alloc/free
+/// main coalescing freelist, then give every wholly free grown segment
+/// (the spare one too) back to the frame allocator. After this returns,
+/// the bin fast path is empty for every size class — the next round of size-class alloc/free
 /// activity warms it up again. Used by the self-test (so the
 /// "everything coalesced back" invariant is checkable after small-size
 /// allocations) and available to memory-pressure paths that prefer
@@ -114,11 +195,10 @@ void KernelHeapDrainBins();
 /// initialised would be worse than not at all.
 void KMallocSlabRoutingInit();
 
-/// Memory-pressure helper: push every routed object cached in ALL CPUs'
-/// per-cache magazines back onto the route caches' global freelists (see
-/// SlabCacheDrainAllMagazines). Invoked by KernelHeapDrainBins so existing
-/// reclaim call sites cover both layers across SMP. No-op before
-/// KMallocSlabRoutingInit.
+/// Memory-pressure helper: give the route caches' empty slabs back to the
+/// heap, keeping one per cache (see SlabCacheTrim). Invoked by
+/// KernelHeapDrainBins so existing reclaim call sites cover both layers.
+/// No-op before KMallocSlabRoutingInit.
 void KMallocRouteDrain();
 
 /// Boot self-test for the routing layer: per-class route + header

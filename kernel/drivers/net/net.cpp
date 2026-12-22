@@ -7,9 +7,9 @@
  *   shell-facing inventory behind `ifconfig` / `netscan`.
  *
  * HOW
- *   The enabled 8086:100E and 8086:10D3 e1000 profiles, AMD 1022:2000
+ *   The enabled 8086:100E, 100F and 10D3 e1000 profiles, AMD 1022:2000
  *   PCnet profile, and modern 1AF4:1041 virtio-net profile publish an
- *   exact-generation `NetInterfaceBinding`. Their polling workers inject RX
+ *   exact-generation `NetInterfaceBinding`. Their receive workers inject RX
  *   through that receipt, while stack TX enters through a closable
  *   driver-operation gate. Shutdown closes and drains both domains before
  *   hardware DMA or stable context storage can be reclaimed.
@@ -23,7 +23,12 @@
 #include "drivers/net/net.h"
 
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/ioapic.h"
+#include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/traps.h"
+#include "core/boot_cmdline.h"
+#include "core/boot_optins.h"
 #include "core/init.h"
 #include "core/panic.h"
 #include "debug/probes.h"
@@ -34,11 +39,13 @@
 #include "drivers/net/intel_wired.h"
 #include "drivers/net/iwlwifi.h"
 #include "drivers/net/mt76.h"
+#include "drivers/net/nic_absent.h"
 #include "drivers/net/pcnet.h"
 #include "drivers/net/rtl8125.h"
 #include "drivers/net/rtl8125_contract.h"
 #include "drivers/net/rtl88xx.h"
 #include "drivers/net/wireless_watch.h"
+#include "drivers/irq_poll_gate.h"
 #include "drivers/pci/pci.h"
 #include "drivers/virtio/virtio_net.h"
 #include "log/klog.h"
@@ -48,6 +55,7 @@
 #include "sched/sched.h"
 #include "security/driver_domain.h"
 #include "sync/spinlock.h"
+#include "util/build_config.h"
 
 namespace duetos::drivers::net
 {
@@ -236,16 +244,18 @@ void ProbeE1000State(NicInfo& n)
 }
 
 // ---------------------------------------------------------------
-// Intel e1000 driver — reset, link, legacy RX/TX rings, packet send, and
-// bounded polling worker. Functional admission is intentionally restricted
-// to the two emulator-backed profiles in nic_ids.h: 82540EM (100E) and
-// 82574L/e1000e (10D3). Other exact Intel IDs remain inventory-only until
+// Intel e1000 driver — reset, link, legacy RX/TX rings, packet send, and a
+// receive worker (MSI-X on the 82574L, polled on the 82540EM and 82545EM).
+// Functional admission is intentionally restricted to the emulator-backed
+// profiles in nic_ids.h: 82540EM (100E), 82545EM (100F) and 82574L/e1000e
+// (10D3). Other exact Intel IDs remain inventory-only until
 // their generation-specific PHY, reset, and queue contracts are implemented.
 // ---------------------------------------------------------------
 
 // Additional e1000 register offsets (CTRL / STATUS already above).
 constexpr u64 kE1000RegCtrl = 0x00000;
 constexpr u64 kE1000RegIcr = 0x000C0;   // Interrupt Cause Read (RC)
+constexpr u64 kE1000RegIms = 0x000D0;   // Interrupt Mask Set
 constexpr u64 kE1000RegImc = 0x000D8;   // Interrupt Mask Clear
 constexpr u64 kE1000RegRctl = 0x00100;  // Receive Control
 constexpr u64 kE1000RegTctl = 0x00400;  // Transmit Control
@@ -266,6 +276,23 @@ constexpr u64 kE1000RegMta0 = 0x05200; // multicast table array base (128 × u32
 constexpr u32 kE1000CtrlRst = 1u << 26; // Software reset
 constexpr u32 kE1000CtrlSlu = 1u << 6;  // Set Link Up
 constexpr u32 kE1000CtrlAsde = 1u << 5; // Auto-Speed Detect Enable
+
+// 82574 MSI-X (datasheet 10.2.4; same programming as Linux e1000e's
+// e1000_configure_msix, with one vector instead of three).
+constexpr u64 kE1000RegCtrlExt = 0x00018; // Extended Device Control
+constexpr u64 kE1000RegEiac = 0x000DC;    // Extended Interrupt Auto Clear
+constexpr u64 kE1000RegIvar = 0x000E4;    // cause to MSI-X entry map
+constexpr u64 kE1000RegEitr0 = 0x000E8;   // entry 0 throttle, 256 ns units
+constexpr u64 kE1000RegRfctl = 0x05008;   // Receive Filter Control
+constexpr u32 kE1000IntRxQ0 = 1u << 20;   // ICR / IMS / IMC / EIAC: RX queue 0
+constexpr u32 kE1000CtrlExtEiame = 1u << 24;
+constexpr u32 kE1000CtrlExtIame = 1u << 27;
+constexpr u32 kE1000CtrlExtPbaClr = 1u << 31;
+constexpr u32 kE1000RfctlAckDis = 1u << 12; // no ACK-frame causes: spurious MSI-X on 82574
+// RX queue 0 (bits 3:0), TX queue 0 (11:8) and other causes (19:16), each
+// "valid, entry 0". Only RX queue 0 is ever unmasked in IMS.
+constexpr u32 kE1000IvarAllToEntry0 = 0x00080808u;
+constexpr u32 kE1000EitrIntervalUnits = 195; // about 50 us between interrupts
 
 // RCTL bits and the enable-time RCTL word live in drivers/net/e1000_rctl.h.
 
@@ -337,6 +364,12 @@ struct E1000Ctx
     // a future worker.
     DriverWorkerLease rx_worker;
     sync::SpinLock tx_lock;
+    // What rx_worker sleeps on. Also stable: the interrupt handler signals it.
+    irq_poll::Gate rx_gate;
+    // MSI-X entry 0. msix_vector is 0 while the worker polls; it is freed only
+    // once the device can no longer signal it (E1000ReleaseMsix).
+    pci::MsixRoute msix_route;
+    u8 msix_vector;
     pci::DeviceAddress pci_address;
     nic_ids::IntelE1000BringUpProfile profile;
     u16 pci_command_original;
@@ -460,6 +493,8 @@ void E1000ClearRuntimeFields(E1000Ctx& ctx)
     KASSERT(!DriverOperationGateIsOpen(&ctx.operations), "drivers/net/e1000", "clear with operation gate open");
     KASSERT(DriverOperationGatePinCount(&ctx.operations) == 0, "drivers/net/e1000", "clear with operation pins");
     KASSERT(DriverWorkerLeaseActiveGeneration(&ctx.rx_worker) == 0, "drivers/net/e1000", "clear with live worker");
+    KASSERT(ctx.msix_vector == 0, "drivers/net/e1000", "clear with live interrupt vector");
+    ctx.msix_route = {};
     ctx.pci_address = {};
     ctx.profile = nic_ids::IntelE1000BringUpProfile::None;
     ctx.pci_command_original = 0;
@@ -570,6 +605,92 @@ bool E1000Reset(E1000Ctx& ctx)
     }
     arch::SerialWrite("[e1000] reset timed out\n");
     return false;
+}
+
+// Interrupt context. Masks the cause until the worker has drained the ring
+// (E1000ArmRxInterrupt); ctx.mmio stays mapped for as long as the vector is
+// allocated.
+template <u32 Slot> void E1000RxIrqHandler()
+{
+    E1000Ctx& ctx = g_e1000s[Slot];
+    E1000Write(ctx, kE1000RegImc, kE1000IntRxQ0);
+    irq_poll::GateSignalIrq(ctx.rx_gate);
+}
+constexpr arch::IrqHandler kE1000RxIrqHandlers[] = {&E1000RxIrqHandler<0>, &E1000RxIrqHandler<1>, &E1000RxIrqHandler<2>,
+                                                    &E1000RxIrqHandler<3>};
+static_assert(sizeof(kE1000RxIrqHandlers) / sizeof(kE1000RxIrqHandlers[0]) == kMaxE1000);
+
+// Device side of the MSI-X setup; a device reset clears it. Every cause stays
+// masked until the worker's first pass.
+void E1000ProgramMsix(E1000Ctx& ctx)
+{
+    E1000Write(ctx, kE1000RegRfctl, E1000Read(ctx, kE1000RegRfctl) | kE1000RfctlAckDis);
+    E1000Write(ctx, kE1000RegEitr0, kE1000EitrIntervalUnits);
+    E1000Write(ctx, kE1000RegIvar, kE1000IvarAllToEntry0);
+    E1000Write(ctx, kE1000RegEiac, kE1000IntRxQ0);
+    const u32 ctrl_ext = E1000Read(ctx, kE1000RegCtrlExt) & ~kE1000CtrlExtIame;
+    E1000Write(ctx, kE1000RegCtrlExt, ctrl_ext | kE1000CtrlExtPbaClr | kE1000CtrlExtEiame);
+    (void)E1000Read(ctx, kE1000RegStatus);
+}
+
+// Bind MSI-X entry 0 to the calling CPU. On any refusal the worker polls every
+// tick, as it does for the 82540EM, which has no MSI-X. `e1000-msix=0` on the
+// cmdline forces that for a board whose MSI-X misbehaves.
+void E1000BindMsix(E1000Ctx& ctx)
+{
+    if (ctx.profile != nic_ids::IntelE1000BringUpProfile::E1000e82574Emulated)
+        return;
+    if (core::CmdlineMatches(core::FindBootCmdline(0), "e1000-msix", "0"))
+    {
+        KLOG_INFO("drivers/net/e1000", "MSI-X off (e1000-msix=0) - polling every tick");
+        return;
+    }
+    const auto bound =
+        pci::PciMsixBindSimple(ctx.pci_address, 0, kE1000RxIrqHandlers[&ctx - g_e1000s], &ctx.msix_route);
+    if (!bound)
+    {
+        KLOG_WARN("drivers/net/e1000", "MSI-X not available - polling every tick");
+        return;
+    }
+    ctx.msix_vector = bound.value();
+    E1000ProgramMsix(ctx);
+}
+
+// Give the vector back. Only once bus mastering is off: an MSI-X message is a
+// device write. IrqFreeVector waits for a handler that is still running.
+void E1000ReleaseMsix(E1000Ctx& ctx)
+{
+    KASSERT(!ctx.dma_armed, "drivers/net/e1000", "freeing the vector while the device may signal it");
+    if (ctx.msix_vector == 0)
+        return;
+    arch::IrqFreeVector(ctx.msix_vector);
+    ctx.msix_vector = 0;
+}
+
+// S3 lost the MSI-X table entry and the device registers; the vector, its
+// handler and the table mapping are still ours.
+void E1000ResumeMsix(E1000Ctx& ctx)
+{
+    if (ctx.msix_vector == 0)
+        return;
+    const pci::MsixRoute& route = ctx.msix_route;
+    u8 lapic_id = 0;
+    if (!arch::ApicIdToDestination8(arch::LapicCurrentId(), &lapic_id))
+        return; // the worker's safety timeout notices and polls
+    pci::PciMsixSetEntry(route.table_base, route.table_size, route.entry_index, lapic_id, ctx.msix_vector);
+    pci::PciMsixUnmaskEntry(route.table_base, route.table_size, route.entry_index);
+    pci::PciMsixEnable(ctx.pci_address);
+    E1000ProgramMsix(ctx);
+}
+
+// Worker only, after a drain. A frame that landed since the drain began has its
+// cause latched, so unmasking raises the interrupt at once.
+void E1000ArmRxInterrupt(E1000Ctx& ctx)
+{
+    if (ctx.msix_vector == 0 || E1000IsGone(ctx) || !E1000AcquireOperation(ctx))
+        return;
+    E1000Write(ctx, kE1000RegIms, kE1000IntRxQ0);
+    E1000ReleaseOperation(ctx);
 }
 
 void E1000ClearMulticastTable(E1000Ctx& ctx)
@@ -747,6 +868,15 @@ u32 E1000DrainRx(E1000Ctx& ctx, u32 budget_packets)
 {
     if (E1000IsGone(ctx) || !DriverOperationGateIsOpen(&ctx.operations) || !E1000AcquireOperation(ctx))
         return 0;
+    // Forget the cause of the frames this pass is about to take. One that lands
+    // later latches it again, and unmasking then raises the interrupt. The read
+    // pushes the posted write out first: still on its way, it could wipe the
+    // cause of a frame that lands after the ring was seen empty.
+    if (ctx.msix_vector != 0)
+    {
+        E1000Write(ctx, kE1000RegIcr, kE1000IntRxQ0);
+        (void)E1000Read(ctx, kE1000RegStatus);
+    }
     u32 drained = 0;
     for (u32 checked = 0; checked < kE1000RxRingSlots; ++checked)
     {
@@ -816,21 +946,22 @@ void E1000RxPollEntry(void* arg)
     if (generation == 0)
         return;
     constexpr u32 kRxPollBudget = 64;
+    irq_poll::GateOpen(ctx->rx_gate, ctx->msix_vector != 0);
     while (DriverWorkerLeaseShouldRun(&ctx->rx_worker, generation))
     {
         if (E1000IsGone(*ctx))
             break;
+        irq_poll::GateBeginPass(ctx->rx_gate);
         const u32 drained = E1000DrainRx(*ctx, kRxPollBudget);
         if (drained == kRxPollBudget)
             continue;
+        E1000ArmRxInterrupt(*ctx);
         if (!DriverWorkerLeaseShouldRun(&ctx->rx_worker, generation))
             break;
-        // Polling is intentional for both admitted v0 profiles. It avoids
-        // owning a monotonic IRQ vector/table mapping across restart until a
-        // reusable MSI-X route and exact 82574 IVAR contract exist.
-        duetos::sched::SchedSleepTicks(1);
+        irq_poll::GateSleep(ctx->rx_gate, drained != 0, "drivers/net/e1000");
     }
-    (void)DriverWorkerLeaseAcknowledge(&ctx->rx_worker, generation);
+    (void)DriverWorkerLeaseFinish(&ctx->rx_worker, generation,
+                                  [] { duetos::sched::SchedSleepTicks(kNicGoneSleepTicks); });
 }
 
 // Spec-defined broadcast address for the self-test ARP-like blast.
@@ -908,18 +1039,33 @@ void E1000FreeDmaStorage(E1000Ctx& ctx)
     ctx.tx_buf_base_virt = nullptr;
 }
 
+// For a card whose registers no longer answer. An empty slot cannot do DMA;
+// a function that still answers in config space has to show bus mastering off.
+bool E1000DisarmGone(E1000Ctx& ctx)
+{
+    if (PciFunctionAbsent(ctx.pci_address))
+    {
+        ctx.dma_armed = false;
+        return true;
+    }
+    return E1000DisableBusMaster(ctx) && E1000RestorePciCommand(ctx);
+}
+
 bool E1000DisableHardware(E1000Ctx& ctx)
 {
     if (!ctx.pci_command_saved)
         return true;
+    // Mask first: no message may be raised while the device is being stopped.
+    if (ctx.msix_vector != 0)
+        pci::PciMsixFunctionMask(ctx.pci_address);
     if (ctx.mmio == nullptr || E1000IsGone(ctx))
-        return E1000DisableBusMaster(ctx) && E1000RestorePciCommand(ctx);
+        return E1000DisarmGone(ctx);
     if (!ctx.dma_armed && !E1000UpdatePciCommand(ctx, kPciCommandMemorySpace, kPciCommandBusMaster))
-        return false;
+        return PciFunctionAbsent(ctx.pci_address);
     if (E1000StatusGone(E1000Read(ctx, kE1000RegStatus)))
     {
         E1000MarkGone(ctx, kNicMmioGone, "quiesce");
-        return E1000DisableBusMaster(ctx) && E1000RestorePciCommand(ctx);
+        return E1000DisarmGone(ctx);
     }
     E1000Write(ctx, kE1000RegImc, 0xFFFFFFFFu);
     (void)E1000Read(ctx, kE1000RegIcr);
@@ -997,6 +1143,7 @@ void E1000AbortUnstartedBringUp(E1000Ctx& ctx, u32 saved_count, u64 worker_gener
         KLOG_ERROR("drivers/net/e1000", "failed bring-up hardware teardown quarantined");
         return;
     }
+    E1000ReleaseMsix(ctx);
     E1000FreeDmaStorage(ctx);
     E1000ClearRuntimeFields(ctx);
     g_e1000_count = saved_count;
@@ -1071,6 +1218,7 @@ bool E1000BringUp(NicInfo& n, u32 iface_index)
     }
     E1000SetupRxRing(*ctx);
     E1000SetupTxRing(*ctx);
+    E1000BindMsix(*ctx);
 
     const u64 worker_generation = DriverWorkerLeasePrepare(&ctx->rx_worker);
     if (worker_generation == 0)
@@ -1110,30 +1258,36 @@ bool E1000BringUp(NicInfo& n, u32 iface_index)
     n.wireless_fw_state = NicInfo::WirelessFwState::NotApplicable;
     duetos::net::DhcpStart(iface_index);
 
-    arch::SerialWrite("[e1000] online iface=");
-    arch::SerialWriteHex(iface_index);
-    arch::SerialWrite(" pci=");
-    arch::SerialWriteHex(n.bus);
-    arch::SerialWrite(":");
-    arch::SerialWriteHex(n.device);
-    arch::SerialWrite(".");
-    arch::SerialWriteHex(n.function);
-    arch::SerialWrite(" mac=");
-    for (u64 i = 0; i < 6; ++i)
+    // The guard closes with the line: what follows takes driver locks and does MMIO.
     {
-        if (i != 0)
-            arch::SerialWrite(":");
-        arch::SerialWriteHex(n.mac[i]);
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[e1000] online iface=");
+        arch::SerialWriteHex(iface_index);
+        arch::SerialWrite(" pci=");
+        arch::SerialWriteHex(n.bus);
+        arch::SerialWrite(":");
+        arch::SerialWriteHex(n.device);
+        arch::SerialWrite(".");
+        arch::SerialWriteHex(n.function);
+        arch::SerialWrite(" mac=");
+        for (u64 i = 0; i < 6; ++i)
+        {
+            if (i != 0)
+                arch::SerialWrite(":");
+            arch::SerialWriteHex(n.mac[i]);
+        }
+        arch::SerialWrite(n.link_up ? " link=up" : " link=down");
+        arch::SerialWrite(" rx_ring=");
+        arch::SerialWriteHex(ctx->rx_ring_dma.phys);
+        arch::SerialWrite(" tx_ring=");
+        arch::SerialWriteHex(ctx->tx_ring_dma.phys);
+        arch::SerialWrite(ctx->msix_vector != 0 ? " mode=msix\n" : " mode=poll\n");
     }
-    arch::SerialWrite(n.link_up ? " link=up" : " link=down");
-    arch::SerialWrite(" rx_ring=");
-    arch::SerialWriteHex(ctx->rx_ring_dma.phys);
-    arch::SerialWrite(" tx_ring=");
-    arch::SerialWriteHex(ctx->tx_ring_dma.phys);
-    arch::SerialWrite(" mode=poll\n");
-    core::CleanroomTraceRecord("e1000", "poll-worker-online", n.device_id, iface_index, worker_generation);
+    core::CleanroomTraceRecord("e1000", "rx-worker-online", n.device_id, iface_index, worker_generation);
 
-    E1000SelfTestTx(*ctx, n);
+    // A broadcast onto the user's LAN: test builds only.
+    if (core::BootNicTestFrameEnabled(core::kBootSelfTests))
+        E1000SelfTestTx(*ctx, n);
     return true;
 }
 
@@ -1186,7 +1340,7 @@ bool RunVendorProbe(NicInfo& n, u32 iface_index)
     bool wireless_shell = false;
     if (n.vendor_id == kVendorIntel && nic_ids::IntelE1000BringUpEligible(n.device_id))
     {
-        // Only the explicit 100E and 10D3 emulator-backed profiles reach
+        // Only the explicit emulator-backed profiles (100E, 100F, 10D3) reach
         // MMIO. E1000BringUp enables PCI memory decode before its sole
         // post-reset MAC/status read; every other Intel family is inventory.
         brought_up = E1000BringUp(n, iface_index);
@@ -1483,7 +1637,7 @@ bool NicRecordIsWireless(const NicInfo& nic)
 namespace
 {
 
-// Quiesce one polling e1000 controller and release its DMA rings + buffers.
+// Quiesce one e1000 controller and release its DMA rings + buffers.
 // Close driver admission, retire/join the exact worker generation, drain
 // already-pinned TX, then unbind the exact stack receipt before disabling PCI
 // bus mastering. Any failed proof retains the stable context and DMA storage.
@@ -1506,6 +1660,7 @@ bool E1000QuiesceOne(E1000Ctx& ctx)
 
     if (generation != 0)
         (void)DriverWorkerLeaseRequestRetire(&ctx.rx_worker, generation);
+    irq_poll::GateSignal(ctx.rx_gate);
 
     constexpr u32 kRetireBudgetTicks = 200;
     bool worker_done = generation == 0;
@@ -1548,6 +1703,7 @@ bool E1000QuiesceOne(E1000Ctx& ctx)
         ctx.quarantined = true;
         return false;
     }
+    E1000ReleaseMsix(ctx);
     E1000FreeDmaStorage(ctx);
 
     if (iface_index < g_nic_count)
@@ -1647,8 +1803,14 @@ void E1000SuspendResume()
 
         // Re-initialize hardware using cached MMIO and existing DMA rings ONLY
         // (never call mm::MapMmio or AllocDmaCoherent during S3 resume).
+        // GAP: nothing restores the ECAM window and the BARs when firmware does
+        // not (SeaBIOS), so config reads return 0 and the NIC stays down --
+        // revisit with a PCI core S3 save/restore (Roadmap).
         if (!E1000PreparePciCommand(ctx) || !E1000Reset(ctx))
+        {
+            KLOG_WARN_V("drivers/net/e1000", "S3 resume: controller did not come back; iface", ctx.iface_index);
             continue;
+        }
         const u32 ctrl = E1000Read(ctx, kE1000RegCtrl) | kE1000CtrlSlu | kE1000CtrlAsde;
         E1000Write(ctx, kE1000RegCtrl, ctrl);
         E1000ClearMulticastTable(ctx);
@@ -1688,8 +1850,10 @@ void E1000SuspendResume()
         E1000Write(ctx, kE1000RegTdt, 0u);
         E1000Write(ctx, kE1000RegTipg, 0x0060200Au);
 
+        E1000ResumeMsix(ctx);
         if (E1000EnableDatapath(ctx))
             (void)DriverOperationGateOpen(&ctx.operations);
+        irq_poll::GateSignal(ctx.rx_gate); // its next pass unmasks the interrupt
     }
 }
 
@@ -1799,6 +1963,29 @@ bool E1000SuspendPrepare()
     return {};
 }
 
+void NetRestartSelfTest()
+{
+    const u32 vectors = arch::IrqVectorsInUse();
+    const u64 nics = NicCount();
+    for (u32 round = 0; round < 2; ++round)
+    {
+        if (!NetShutdown() || !NetInit() || NicCount() != nics || arch::IrqVectorsInUse() != vectors)
+        {
+            arch::SerialLineGuard line;
+            arch::SerialWrite("[nic-restart-selftest] FAIL round=");
+            arch::SerialWriteHex(round);
+            arch::SerialWrite(" vectors before=");
+            arch::SerialWriteHex(vectors);
+            arch::SerialWrite(" now=");
+            arch::SerialWriteHex(arch::IrqVectorsInUse());
+            arch::SerialWrite("\n");
+            KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, round);
+            return;
+        }
+    }
+    arch::SerialWrite("[nic-restart-selftest] PASS (two restarts, no vector leaked)\n");
+}
+
 ::duetos::power::SuspendVerdict NetSuspendPrepare()
 {
     {
@@ -1864,6 +2051,7 @@ void NetRegistryMarkOffline(u32 iface_index)
 void NetRegistrySetLinkState(u32 iface_index, bool link_up)
 {
     bool changed = false;
+    bool online = false; // the driver passes packets, so it owns stack slot `iface_index`
     {
         sync::SpinLockGuard guard(g_nic_registry_lock);
         if (g_nic_registry_state != NicRegistryState::Running || iface_index >= g_nic_count)
@@ -1873,16 +2061,23 @@ void NetRegistrySetLinkState(u32 iface_index, bool link_up)
             g_nics[iface_index].link_up = link_up;
             changed = true;
         }
+        online = g_nics[iface_index].driver_online;
     }
     if (changed)
     {
         KLOG_INFO_2V("drivers/net", link_up ? "NIC link up" : "NIC link down", "iface", iface_index, "link_up",
                      link_up ? 1 : 0);
+        // The cable may lead to another network than before. Not for a NIC
+        // that only reports its link: a USB adapter may own that slot.
+        if (link_up && online)
+            (void)::duetos::net::DhcpStart(iface_index);
     }
 }
 
 void NetHealthPoll()
 {
+    // First: USB adapters use DHCP too and are not in this registry.
+    ::duetos::net::DhcpTick();
     {
         sync::SpinLockGuard guard(g_nic_registry_lock);
         if (g_nic_registry_state != NicRegistryState::Running)
@@ -1892,6 +2087,7 @@ void NetHealthPoll()
     PcnetHealthPoll();
     Rtl8125HealthPoll();
     IntelWiredHealthPoll();
+    ::duetos::drivers::virtio::VirtioNetHealthPoll();
 }
 
 void NetSurpriseRemovalSelfTest()
@@ -1987,6 +2183,8 @@ const char* IntelNicTag(u16 device_id)
         return wifi;
     if (device_id == 0x100E)
         return "e1000-82540em";
+    if (device_id == 0x100F)
+        return "e1000-82545em";
     if (device_id == 0x10D3)
         return "e1000e-82574";
     switch (nic_ids::IntelWiredFamilyFromDeviceId(device_id))

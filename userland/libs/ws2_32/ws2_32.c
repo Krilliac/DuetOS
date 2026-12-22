@@ -6,7 +6,7 @@
  * the kernel arbitrates the gate (kCapNet) + the actual I/O.
  *
  * SOCKET = kernel socket pool index (small unsigned int). The
- * pool cap is 8; INVALID_SOCKET is 0xFFFFFFFF.
+ * pool cap is 256; INVALID_SOCKET is 0xFFFFFFFF.
  *
  * Errno mapping: SYS_SOCKET_OP returns negative Linux errno on
  * failure. We translate to Win32 Winsock codes (WSAExxx) and
@@ -60,6 +60,7 @@ typedef unsigned long long USIZE_T;
 #define WSAEHOSTDOWN 10064
 #define WSAEHOSTUNREACH 10065
 #define WSAHOST_NOT_FOUND 11001
+#define WSATRY_AGAIN 11002
 
 static int g_wsa_last_error = 0;
 
@@ -174,7 +175,8 @@ static long long ws2_op(long long op, long long a1, long long a2, long long a3, 
  * blocking, so non-blocking semantics are emulated DLL-side: recv / send /
  * accept consult kSockOpPollEvents first and fail fast with WSAEWOULDBLOCK
  * when the matching readiness bit is absent. Socket handles are kernel pool
- * indices (pool cap 8), so one 64-bit mask covers every possible handle. */
+ * indices (pool cap 256); the mask covers the first 64. */
+// GAP: sockets 64 to 255 stay blocking after FIONBIO / WSAAsyncSelect -- widen the mask when a program holds that many.
 static unsigned long long g_ws2_nonblock_mask;
 
 static int ws2_is_nonblocking(SOCKET s)
@@ -192,6 +194,34 @@ static void ws2_set_nonblocking(SOCKET s, int on)
         g_ws2_nonblock_mask &= ~(1ULL << s);
 }
 
+/* How often closesocket ran per handle (kernel pool cap 256). The kernel gives
+ * a closed socket's number to the next one at once, so an overlapped operation
+ * compares the count before every kernel call and never goes on there. */
+#define WS2_SOCKET_CAP 256u
+static unsigned g_ws2_close_count[WS2_SOCKET_CAP];
+
+static unsigned ws2_close_count(SOCKET s)
+{
+    return s < WS2_SOCKET_CAP ? __atomic_load_n(&g_ws2_close_count[s], __ATOMIC_ACQUIRE) : 0u;
+}
+
+// GAP: only WSARecv can stay pending (its worker's queue holds 16); WSASend, WSARecvFrom and a WSARecv that finds the queue full wait in the calling thread -- hand them to the worker when a program posts one on a quiet socket.
+/* One send (op 6) or receive (op 7) of an overlapped operation posted when
+ * ws2_close_count(s) was `closes`. SO_SNDTIMEO and SO_RCVTIMEO bound blocking
+ * calls only, so a kernel timeout (-ETIMEDOUT) means "still pending": ask
+ * again, in place, so that operations on one socket keep their order. */
+static long long ws2_overlapped_op(long long op, SOCKET s, const void* buf, long long len, const void* addr,
+                                   long long cb, unsigned closes)
+{
+    while (ws2_close_count(s) == closes)
+    {
+        const long long rv = ws2_op(op, (long long)s, (long long)buf, len, (long long)addr, cb);
+        if (rv != -110)
+            return rv;
+    }
+    return -9; /* -EBADF: closed since the operation was posted */
+}
+
 /* Defined further down (poll producer + WSAAsyncSelect registry); recv /
  * send / accept / connect above them need these for the non-blocking gate,
  * the re-arm hooks, and the FD_CONNECT completion post. */
@@ -200,18 +230,32 @@ static void ws2_async_rearm(SOCKET s, long bits);
 static void ws2_async_notify_connect(SOCKET s, int wsa_err);
 static void ws2_drop_socket_state(SOCKET s);
 
+/* winsock2.h WSADATA, x64 member order (the 32-bit order differs). */
+typedef struct
+{
+    USHORT wVersion;
+    USHORT wHighVersion;
+    USHORT iMaxSockets;
+    USHORT iMaxUdpDg;
+    char* lpVendorInfo;
+    char szDescription[257];
+    char szSystemStatus[129];
+} WS2_WSADATA64;
+_Static_assert(sizeof(WS2_WSADATA64) == 408 && __builtin_offsetof(WS2_WSADATA64, lpVendorInfo) == 8,
+               "x64 WSADATA layout");
+
 __declspec(dllexport) INT WSAStartup(USHORT req_ver, void* wsa_data)
 {
     /* Touch the optional WSADATA so callers passing a real
      * struct see deterministic bytes. The Win32 contract is
      * "filled with version + system status"; v0 zero-fills the
-     * caller-provided 408-byte struct (wHighVersion = req_ver,
+     * caller-provided WSADATA (wHighVersion = req_ver,
      * wVersion = req_ver, szDescription / szSystemStatus empty). */
     (void)req_ver;
     if (wsa_data != (void*)0)
     {
         unsigned char* p = (unsigned char*)wsa_data;
-        for (int i = 0; i < 408; ++i)
+        for (unsigned i = 0; i < sizeof(WS2_WSADATA64); ++i)
             p[i] = 0;
         p[0] = (unsigned char)(req_ver & 0xFF);
         p[1] = (unsigned char)((req_ver >> 8) & 0xFF);
@@ -252,6 +296,8 @@ __declspec(dllexport) INT closesocket(SOCKET s)
      * non-blocking bit would silently attach to the next socket that lands
      * on this index. */
     ws2_drop_socket_state(s);
+    if (s < WS2_SOCKET_CAP)
+        (void)__atomic_add_fetch(&g_ws2_close_count[s], 1u, __ATOMIC_RELEASE);
     long long rv = ws2_op(9 /* kSockOpClose */, (long long)s, 0, 0, 0, 0);
     if (rv < 0)
     {
@@ -336,18 +382,26 @@ static int ws2_send_would_block(SOCKET s)
     return 1;
 }
 
-__declspec(dllexport) INT send(SOCKET s, const void* buf, INT len, INT flags)
+/* Body of every send; `overlapped` says that SO_SNDTIMEO does not apply. */
+static INT ws2_send_to(SOCKET s, const void* buf, INT len, const void* addr, INT cb, int overlapped)
 {
-    (void)flags;
     if (ws2_send_would_block(s))
         return SOCKET_ERROR;
-    long long rv = ws2_op(6 /* kSockOpSendto */, (long long)s, (long long)buf, (long long)len, 0, 0);
+    const long long rv = overlapped ? ws2_overlapped_op(6 /* kSockOpSendto */, s, buf, (long long)len, addr,
+                                                        (long long)cb, ws2_close_count(s))
+                                    : ws2_op(6 /* kSockOpSendto */, (long long)s, (long long)buf, (long long)len,
+                                             (long long)addr, (long long)cb);
     if (rv < 0)
     {
         g_wsa_last_error = wsa_translate_errno(rv);
         return SOCKET_ERROR;
     }
     return (INT)rv;
+}
+__declspec(dllexport) INT send(SOCKET s, const void* buf, INT len, INT flags)
+{
+    (void)flags;
+    return ws2_send_to(s, buf, len, (const void*)0, 0, 0);
 }
 /* Shared non-blocking gate for recv / recvfrom. Calling either re-enables
  * FD_READ for an async-selected socket (Winsock re-arm contract: the next
@@ -370,46 +424,37 @@ static int ws2_recv_would_block(SOCKET s)
     return 1;
 }
 
-__declspec(dllexport) INT recv(SOCKET s, void* buf, INT len, INT flags)
+/* Body of every receive; `overlapped` says that SO_RCVTIMEO does not apply. */
+static INT ws2_recv_from(SOCKET s, void* buf, INT len, void* addr, INT* cb, int overlapped)
 {
-    (void)flags;
     if (ws2_recv_would_block(s))
         return SOCKET_ERROR;
-    long long rv = ws2_op(7 /* kSockOpRecvfrom */, (long long)s, (long long)buf, (long long)len, 0, 0);
+    const long long rv = overlapped ? ws2_overlapped_op(7 /* kSockOpRecvfrom */, s, buf, (long long)len, addr,
+                                                        (long long)cb, ws2_close_count(s))
+                                    : ws2_op(7 /* kSockOpRecvfrom */, (long long)s, (long long)buf, (long long)len,
+                                             (long long)addr, (long long)cb);
     if (rv < 0)
     {
         g_wsa_last_error = wsa_translate_errno(rv);
         return SOCKET_ERROR;
     }
     return (INT)rv;
+}
+
+__declspec(dllexport) INT recv(SOCKET s, void* buf, INT len, INT flags)
+{
+    (void)flags;
+    return ws2_recv_from(s, buf, len, (void*)0, (INT*)0, 0);
 }
 __declspec(dllexport) INT sendto(SOCKET s, const void* buf, INT len, INT flags, const void* addr, INT cb)
 {
     (void)flags;
-    if (ws2_send_would_block(s))
-        return SOCKET_ERROR;
-    long long rv =
-        ws2_op(6 /* kSockOpSendto */, (long long)s, (long long)buf, (long long)len, (long long)addr, (long long)cb);
-    if (rv < 0)
-    {
-        g_wsa_last_error = wsa_translate_errno(rv);
-        return SOCKET_ERROR;
-    }
-    return (INT)rv;
+    return ws2_send_to(s, buf, len, addr, cb, 0);
 }
 __declspec(dllexport) INT recvfrom(SOCKET s, void* buf, INT len, INT flags, void* addr, INT* cb)
 {
     (void)flags;
-    if (ws2_recv_would_block(s))
-        return SOCKET_ERROR;
-    long long rv =
-        ws2_op(7 /* kSockOpRecvfrom */, (long long)s, (long long)buf, (long long)len, (long long)addr, (long long)cb);
-    if (rv < 0)
-    {
-        g_wsa_last_error = wsa_translate_errno(rv);
-        return SOCKET_ERROR;
-    }
-    return (INT)rv;
+    return ws2_recv_from(s, buf, len, addr, cb, 0);
 }
 __declspec(dllexport) INT shutdown(SOCKET s, INT how)
 {
@@ -421,13 +466,14 @@ __declspec(dllexport) INT shutdown(SOCKET s, INT how)
     }
     return 0;
 }
-/* Options the kernel maps (kSockOpSetOpt / kSockOpGetOpt, Winsock numbering): SO_KEEPALIVE, SO_REUSEADDR at
- * SOL_SOCKET and TCP_NODELAY at IPPROTO_TCP. Anything else is accepted and ignored.
- * GAP: SO_LINGER, SO_RCVTIMEO, SO_SNDTIMEO, SO_RCVBUF, SIO_KEEPALIVE_VALS and the rest are ignored. */
+/* Options the kernel maps (kSockOpSetOpt / kSockOpGetOpt, Winsock numbering): SO_KEEPALIVE, SO_REUSEADDR,
+ * SO_SNDTIMEO and SO_RCVTIMEO (DWORD milliseconds, 0 = none) at SOL_SOCKET and TCP_NODELAY at IPPROTO_TCP.
+ * Anything else is accepted and ignored.
+ * GAP: SO_LINGER, SO_RCVBUF, SO_SNDBUF, SIO_KEEPALIVE_VALS and the rest are ignored. */
 static int ws2_opt_is_mapped(INT lvl, INT opt)
 {
     if (lvl == (INT)0xFFFF)
-        return opt == 0x0008 || opt == 0x0004;
+        return opt == 0x0008 || opt == 0x0004 || opt == 0x1005 || opt == 0x1006;
     if (lvl == 6)
         return opt == 0x0001;
     return 0;
@@ -575,20 +621,23 @@ __declspec(dllexport) INT select(INT nfds, void* rfd, void* wfd, void* efd, cons
     }
 }
 
-/* Backing function for the FD_ISSET macro. mingw-w64's winsock2.h
- * lays out fd_set as { u_int fd_count; SOCKET fd_array[FD_SETSIZE]; }
- * where SOCKET is UINT_PTR (8 bytes on x64), so fd_array starts at
- * offset 8 (4-byte fd_count + 4 bytes of padding). Walk fd_count
- * entries with 8-byte stride matching the caller's struct. */
+/* Backing function for the FD_ISSET macro. winsock2.h lays out fd_set as
+ * { u_int fd_count; SOCKET fd_array[FD_SETSIZE]; } where SOCKET is UINT_PTR
+ * (8 bytes on x64), so fd_array starts at offset 8. */
+typedef struct
+{
+    unsigned int fd_count;
+    unsigned long long fd_array[WS2_FDSET_MAX];
+} WS2_FD_SET64;
+_Static_assert(__builtin_offsetof(WS2_FD_SET64, fd_array) == 8 && sizeof(WS2_FD_SET64) == 520, "x64 fd_set layout");
+
 __declspec(dllexport) INT __WSAFDIsSet(unsigned long long s, void* set)
 {
-    if (set == 0)
-        return 0;
-    unsigned int count = *(unsigned int*)set;
-    unsigned long long* arr = (unsigned long long*)((unsigned char*)set + 8);
+    const unsigned int count = ws2_fdset_count(set);
+    const WS2_FD_SET64* fds = (const WS2_FD_SET64*)set;
     for (unsigned int i = 0; i < count; ++i)
     {
-        if (arr[i] == s)
+        if (fds->fd_array[i] == s)
             return 1;
     }
     return 0;
@@ -610,11 +659,13 @@ __declspec(dllexport) DWORD ntohl(DWORD v)
     return htonl(v);
 }
 
-__declspec(dllexport) DWORD inet_addr(const char* s)
+/* Strict dotted quad. Stores the four bytes in network order and returns 1.
+ * 255.255.255.255 is a valid address here even though inet_addr's return
+ * value cannot tell it apart from INADDR_NONE.
+ * GAP: the classful "a", "a.b", "a.b.c" and octal / hex part forms inet_addr
+ * also accepts are refused - add when a PE is seen passing one. */
+static int ws2_parse_ipv4(const char* s, unsigned char out[4])
 {
-    if (!s)
-        return 0xFFFFFFFFu;
-    DWORD parts[4] = {0, 0, 0, 0};
     int idx = 0;
     int saw_digit = 0;
     DWORD acc = 0;
@@ -625,13 +676,13 @@ __declspec(dllexport) DWORD inet_addr(const char* s)
             saw_digit = 1;
             acc = acc * 10u + (DWORD)(*p - '0');
             if (acc > 255u)
-                return 0xFFFFFFFFu;
+                return 0;
         }
         else if (*p == '.' || *p == 0)
         {
             if (!saw_digit || idx >= 4)
-                return 0xFFFFFFFFu;
-            parts[idx++] = acc;
+                return 0;
+            out[idx++] = (unsigned char)acc;
             acc = 0;
             saw_digit = 0;
             if (*p == 0)
@@ -639,12 +690,24 @@ __declspec(dllexport) DWORD inet_addr(const char* s)
         }
         else
         {
-            return 0xFFFFFFFFu;
+            return 0;
         }
     }
-    if (idx != 4)
-        return 0xFFFFFFFFu;
-    return (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3];
+    return idx == 4;
+}
+
+/* The in_addr DWORD whose in-memory bytes are `b` (network order). */
+static DWORD ws2_pack_ipv4(const unsigned char b[4])
+{
+    return (DWORD)b[0] | ((DWORD)b[1] << 8) | ((DWORD)b[2] << 16) | ((DWORD)b[3] << 24);
+}
+
+__declspec(dllexport) DWORD inet_addr(const char* s)
+{
+    unsigned char b[4];
+    if (!s || !ws2_parse_ipv4(s, b))
+        return 0xFFFFFFFFu; /* INADDR_NONE */
+    return ws2_pack_ipv4(b);
 }
 
 __declspec(dllexport) const char* inet_ntoa(DWORD addr)
@@ -680,25 +743,24 @@ __declspec(dllexport) const char* inet_ntoa(DWORD addr)
 
 __declspec(dllexport) INT inet_pton(INT af, const char* src, void* dst)
 {
-    if (af != 2 || !src || !dst)
-        return 0;
-    DWORD a = inet_addr(src);
-    if (a == 0xFFFFFFFFu)
+    /* GAP: AF_INET6 text parsing - needs an IPv6 parser; reported as an
+     * unsupported family until then. */
+    if (af != 2 /* AF_INET */)
     {
-        const char broadcast[] = "255.255.255.255";
-        for (int i = 0;; ++i)
-        {
-            if (broadcast[i] == 0 && src[i] == 0)
-                break;
-            if (broadcast[i] != src[i])
-                return 0;
-        }
+        g_wsa_last_error = WSAEAFNOSUPPORT;
+        return -1;
     }
+    if (!src || !dst)
+    {
+        g_wsa_last_error = WSAEFAULT;
+        return -1;
+    }
+    unsigned char b[4];
+    if (!ws2_parse_ipv4(src, b))
+        return 0;
     unsigned char* d = (unsigned char*)dst;
-    d[0] = (unsigned char)(a >> 24);
-    d[1] = (unsigned char)(a >> 16);
-    d[2] = (unsigned char)(a >> 8);
-    d[3] = (unsigned char)(a);
+    for (int i = 0; i < 4; ++i)
+        d[i] = b[i];
     return 1;
 }
 
@@ -714,6 +776,13 @@ __declspec(dllexport) const char* inet_ntop(INT af, const void* src, char* dst, 
         dst[i] = str[i];
     dst[i] = 0;
     return dst;
+}
+
+/* kSockOpResolveA failure: no answer (-ETIMEDOUT) and a busy or failing
+ * resolver (-EAGAIN) say nothing about the name. */
+static int ws2_resolve_error(long long rv)
+{
+    return (rv == -11 || rv == -110) ? WSATRY_AGAIN : WSAHOST_NOT_FOUND;
 }
 
 /* Static hostent storage. Single-threaded callers only — matches the
@@ -746,7 +815,7 @@ __declspec(dllexport) void* gethostbyname(const char* n)
         ws2_op(12 /* kSockOpResolveA */, (long long)g_gethostbyname_name, (long long)&g_gethostbyname_addr_be, 0, 0, 0);
     if (rv < 0)
     {
-        g_wsa_last_error = WSAHOST_NOT_FOUND;
+        g_wsa_last_error = ws2_resolve_error(rv);
         return (void*)0;
     }
     g_gethostbyname_addr_list[0] = (char*)&g_gethostbyname_addr_be;
@@ -876,12 +945,15 @@ typedef struct
 {
     SHORT sin_family;
     USHORT sin_port;
-    unsigned long sin_addr;
+    DWORD sin_addr; /* not `long`: 4 bytes on every host that builds this TU */
     char sin_zero[8];
 } WS2_SOCKADDR_IN;
+_Static_assert(sizeof(WS2_SOCKADDR_IN) == 16 && __builtin_offsetof(WS2_SOCKADDR_IN, sin_addr) == 4,
+               "sockaddr_in layout");
 
 /* HeapAlloc-style allocation through SYS_HEAP_ALLOC (11). The
  * matching free goes through SYS_HEAP_FREE (12) in freeaddrinfo. */
+#ifndef DUETOS_WS2_32_HOST_HEAP /* host tests supply ws2_alloc / ws2_free */
 static void* ws2_alloc(unsigned long bytes)
 {
     long long rv;
@@ -902,6 +974,7 @@ static void ws2_free(void* p)
                      : "a"((long long)12) /* SYS_HEAP_FREE */, "D"((long long)p)
                      : "memory");
 }
+#endif
 
 /* SYS_SLEEP_MS (19): suspend the calling thread for `ms`
  * milliseconds. ms == 0 yields the time slice. */
@@ -919,6 +992,7 @@ static void ws2_sleep_ms(unsigned long ms)
  * kernel32 import. The handle values are the same opaque cookies
  * kernel32 returns; the syscall validates them against the
  * process's win32 handle table. */
+#ifndef DUETOS_WS2_32_HOST_EVENTS /* host tests supply ws2_event_set / ws2_event_wait */
 static void ws2_event_set(void* handle)
 {
     if (handle == (void*)0)
@@ -939,6 +1013,7 @@ static long long ws2_event_wait(void* handle, unsigned long timeout_ms)
                      : "memory");
     return rv;
 }
+#endif
 
 /* Query the kernel's FD_* readiness bitmask for a socket. Issues
  * SYS_SOCKET_OP with op=kSockOpPollEvents=14, rsi=sock_idx. */
@@ -971,6 +1046,21 @@ static int ws2_parse_port(const char* svc)
     return port;
 }
 
+/* ASCII case-insensitive equality; hostnames compare without case. */
+static int ws2_name_is(const char* name, const char* lower)
+{
+    for (;; ++name, ++lower)
+    {
+        char c = *name;
+        if (c >= 'A' && c <= 'Z')
+            c = (char)(c - 'A' + 'a');
+        if (c != *lower)
+            return 0;
+        if (c == '\0')
+            return 1;
+    }
+}
+
 __declspec(dllexport) INT getaddrinfo(const char* node, const char* service, const void* hints, void** result)
 {
     (void)hints; /* AF_INET assumed; AF_INET6 is GAP. */
@@ -983,52 +1073,36 @@ __declspec(dllexport) INT getaddrinfo(const char* node, const char* service, con
         return WSAEINVAL;
     }
 
-    /* Resolve the hostname. IP literals short-circuit via
-     * inet_addr; "localhost" / "localhost.localdomain" map to
-     * 127.0.0.1 directly so smoke tests work without a DNS server;
-     * everything else hits the cache then the kernel. */
-    unsigned long addr_be = inet_addr(node);
-    if (addr_be == 0xFFFFFFFFu) /* INADDR_NONE — not an IP literal. */
+    /* Resolve the hostname. IP literals are parsed here; "localhost" and
+     * "localhost.localdomain" (only those two names) map to 127.0.0.1 so no
+     * DNS server is needed; everything else hits the cache then the kernel. */
+    unsigned long addr_be = 0;
+    unsigned char literal[4];
+    if (ws2_parse_ipv4(node, literal))
     {
-        /* Match "localhost" + "localhost.localdomain" case-
-         * sensitively. Win32 hostnames are case-insensitive in
-         * principle; the smoke fixtures only ever use lowercase. */
-        const char* loc = "localhost";
-        int matches = 1;
-        for (int j = 0; loc[j] != '\0'; ++j)
+        addr_be = ws2_pack_ipv4(literal);
+    }
+    else if (ws2_name_is(node, "localhost") || ws2_name_is(node, "localhost.localdomain"))
+    {
+        addr_be = 0x0100007Fu; /* 127.0.0.1 in network byte order */
+    }
+    else if (!ws2_dns_cache_lookup(node, &addr_be))
+    {
+        /* Cache miss - ask the kernel resolver, then cache the result. */
+        unsigned long resolved_be = 0;
+        char name_copy[256];
+        int j = 0;
+        for (; j < (int)sizeof(name_copy) - 1 && node[j] != '\0'; ++j)
+            name_copy[j] = node[j];
+        name_copy[j] = '\0';
+        long long rv = ws2_op(12 /* kSockOpResolveA */, (long long)name_copy, (long long)&resolved_be, 0, 0, 0);
+        if (rv < 0)
         {
-            if (node[j] != loc[j])
-            {
-                matches = 0;
-                break;
-            }
+            g_wsa_last_error = ws2_resolve_error(rv);
+            return g_wsa_last_error;
         }
-        if (matches && (node[9] == '\0' || (node[9] == '.' && node[10] != '\0')))
-        {
-            addr_be = 0x0100007Fu; /* 127.0.0.1 in network byte order */
-        }
-        else if (!ws2_dns_cache_lookup(node, &addr_be))
-        {
-            /* Cache miss — fall through to the kernel resolver, then
-             * cache the result for the next call. The buffer the
-             * kernel writes is in our own static `g_gethostbyname_addr_be`,
-             * but we copy out of a local to avoid the gethostbyname
-             * shape's TID-unsafe contract for one-off uses. */
-            unsigned long resolved_be = 0;
-            char name_copy[256];
-            int j = 0;
-            for (; j < (int)sizeof(name_copy) - 1 && node[j] != '\0'; ++j)
-                name_copy[j] = node[j];
-            name_copy[j] = '\0';
-            long long rv = ws2_op(12 /* kSockOpResolveA */, (long long)name_copy, (long long)&resolved_be, 0, 0, 0);
-            if (rv < 0)
-            {
-                g_wsa_last_error = WSAHOST_NOT_FOUND;
-                return WSAHOST_NOT_FOUND;
-            }
-            addr_be = resolved_be;
-            ws2_dns_cache_insert(node, addr_be);
-        }
+        addr_be = resolved_be;
+        ws2_dns_cache_insert(node, addr_be);
     }
 
     int port = ws2_parse_port(service);
@@ -1055,7 +1129,7 @@ __declspec(dllexport) INT getaddrinfo(const char* node, const char* service, con
     ai->ai_next = (WS2_ADDRINFO*)0;
     sa->sin_family = 2;
     sa->sin_port = (USHORT)((port & 0xFF) << 8 | ((port >> 8) & 0xFF));
-    sa->sin_addr = addr_be;
+    sa->sin_addr = (DWORD)addr_be;
     for (int z = 0; z < 8; ++z)
         sa->sin_zero[z] = 0;
     *result = ai;
@@ -1560,8 +1634,9 @@ static void ws2_complete_overlapped(SOCKET s, void* ov, unsigned long long bytes
 /* Pending async WSARecv worker: when WSARecv is issued with non-NULL
  * LPWSAOVERLAPPED on a socket with no data yet, the call stamps STATUS_PENDING
  * and returns WSA_IO_PENDING; this worker wakes on a real kernel KEvent (zero
- * polling sleep), executes the blocking kernel recv, stamps OVERLAPPED, and
- * posts the genuine ipc::IocpCompletion packet via kSockOpCompleteIocp. */
+ * polling sleep), executes the blocking kernel recv (as often as SO_RCVTIMEO
+ * ends it), stamps OVERLAPPED, and posts the genuine ipc::IocpCompletion
+ * packet via kSockOpCompleteIocp. */
 #define WS2_OV_PENDING_MAX 16
 typedef struct
 {
@@ -1570,6 +1645,7 @@ typedef struct
     char* buf;
     DWORD len;
     void* ov;
+    unsigned closes; /* ws2_close_count(s) when it was posted */
 } WS2_OV_OP;
 
 static WS2_OV_OP g_ws2_ov_ops[WS2_OV_PENDING_MAX];
@@ -1593,10 +1669,12 @@ static void ws2_ov_worker_thread(void* arg)
             char* buf = g_ws2_ov_ops[i].buf;
             const DWORD len = g_ws2_ov_ops[i].len;
             void* ov = g_ws2_ov_ops[i].ov;
+            const unsigned closes = g_ws2_ov_ops[i].closes;
             __atomic_store_n(&g_ws2_ov_ops[i].state, 0, __ATOMIC_RELEASE);
             did_work = 1;
 
-            const long long rv = ws2_op(7 /* kSockOpRecvfrom */, (long long)s, (long long)buf, (long long)len, 0, 0);
+            const long long rv =
+                ws2_overlapped_op(7 /* kSockOpRecvfrom */, s, buf, (long long)len, (void*)0, 0, closes);
             if (rv < 0)
                 ws2_complete_overlapped(s, ov, 0ULL, WS2_STATUS_UNSUCCESSFUL);
             else
@@ -1671,6 +1749,7 @@ static int ws2_ov_enqueue_recv(SOCKET s, char* buf, DWORD len, void* ov)
             g_ws2_ov_ops[i].buf = buf;
             g_ws2_ov_ops[i].len = len;
             g_ws2_ov_ops[i].ov = ov;
+            g_ws2_ov_ops[i].closes = ws2_close_count(s);
             ws2_stamp_overlapped(ov, WS2_STATUS_PENDING, 0ULL);
             __atomic_store_n(&g_ws2_ov_ops[i].state, 1, __ATOMIC_RELEASE);
             ws2_event_set(wake_ev);
@@ -1686,6 +1765,7 @@ static int ws2_ov_enqueue_recv(SOCKET s, char* buf, DWORD len, void* ov)
 __declspec(dllexport) INT WSARecv(SOCKET s, void* buffers, DWORD buffer_count, DWORD* bytes_recvd, DWORD* flags,
                                   void* overlapped, void* completion)
 {
+    (void)flags;
     (void)completion;
     if (bytes_recvd != (DWORD*)0)
         *bytes_recvd = 0;
@@ -1695,7 +1775,6 @@ __declspec(dllexport) INT WSARecv(SOCKET s, void* buffers, DWORD buffer_count, D
         return SOCKET_ERROR;
     }
     WS2_WSABUF* bufs = (WS2_WSABUF*)buffers;
-    const INT in_flags = (flags != (DWORD*)0) ? (INT)*flags : 0;
 
     if (overlapped != (void*)0)
     {
@@ -1720,7 +1799,7 @@ __declspec(dllexport) INT WSARecv(SOCKET s, void* buffers, DWORD buffer_count, D
     {
         if (bufs[i].len == 0)
             continue;
-        const INT n = recv(s, bufs[i].buf, (INT)bufs[i].len, in_flags);
+        const INT n = ws2_recv_from(s, bufs[i].buf, (INT)bufs[i].len, (void*)0, (INT*)0, overlapped != (void*)0);
         if (n == SOCKET_ERROR)
         {
             if (total > 0)
@@ -1747,6 +1826,7 @@ __declspec(dllexport) INT WSARecv(SOCKET s, void* buffers, DWORD buffer_count, D
 __declspec(dllexport) INT WSASend(SOCKET s, void* buffers, DWORD buffer_count, DWORD* bytes_sent, DWORD flags,
                                   void* overlapped, void* completion)
 {
+    (void)flags;
     (void)completion;
     if (bytes_sent != (DWORD*)0)
         *bytes_sent = 0;
@@ -1761,7 +1841,7 @@ __declspec(dllexport) INT WSASend(SOCKET s, void* buffers, DWORD buffer_count, D
     {
         if (bufs[i].len == 0)
             continue;
-        const INT n = send(s, bufs[i].buf, (INT)bufs[i].len, (INT)flags);
+        const INT n = ws2_send_to(s, bufs[i].buf, (INT)bufs[i].len, (const void*)0, 0, overlapped != (void*)0);
         if (n == SOCKET_ERROR)
         {
             if (total > 0)
@@ -2199,6 +2279,7 @@ __declspec(dllexport) INT WSARecvFrom(SOCKET s, void* lpBuffers, DWORD dwBufferC
                                       DWORD* lpFlags, void* lpFrom, INT* lpFromlen, void* lpOverlapped,
                                       void* lpCompletionRoutine)
 {
+    (void)lpFlags;
     (void)lpCompletionRoutine;
     if (lpNumberOfBytesRecvd)
         *lpNumberOfBytesRecvd = 0;
@@ -2208,8 +2289,7 @@ __declspec(dllexport) INT WSARecvFrom(SOCKET s, void* lpBuffers, DWORD dwBufferC
         return SOCKET_ERROR;
     }
     WS2_WSABUF* bufs = (WS2_WSABUF*)lpBuffers;
-    INT flags = lpFlags ? (INT)*lpFlags : 0;
-    INT n = recvfrom(s, bufs[0].buf, (INT)bufs[0].len, flags, lpFrom, lpFromlen);
+    INT n = ws2_recv_from(s, bufs[0].buf, (INT)bufs[0].len, lpFrom, lpFromlen, lpOverlapped != (void*)0);
     if (n == SOCKET_ERROR)
     {
         if (lpOverlapped != (void*)0 && g_wsa_last_error != WSAEWOULDBLOCK)

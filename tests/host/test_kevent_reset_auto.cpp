@@ -80,7 +80,20 @@ u64 SchedNowTicks()
 {
     return 1000;
 }
+u64 WaitQueueWakeAll(WaitQueue*)
+{
+    core::Panic("test", "WaitQueueWakeAll reached without a multi-object waiter");
+}
 } // namespace duetos::sched
+
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return {};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
+} // namespace duetos::sync
 
 namespace duetos::ipc
 {

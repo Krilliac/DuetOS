@@ -59,6 +59,9 @@ struct SxsSource
 {
     /// FAT32 volume index (as accepted by `fs::fat32::Fat32Volume`).
     u32 volume;
+    /// The mount in that slot (`fat32::Volume::mount_incarnation`). Only that
+    /// mount is searched; 0 finds nothing.
+    u64 mount_incarnation;
     /// True when `volume` + `dir` describe a real on-disk origin.
     /// A PE spawned from an embedded blob or from ramfs has none.
     bool valid;
@@ -84,6 +87,34 @@ struct SxsSource
     const u8* host_sha256 = nullptr;
 };
 
+/// Why a DLL that was found and read could not be loaded.
+enum class SxsLoadFailure : u8
+{
+    None,      // nothing of the kind: a miss or a refusal reads as this too
+    NoBase,    // no free range could hold the image
+    MapFailed, // a page could not be reserved or mapped
+    BadImage,  // not a DLL this process can load
+};
+
+/// The Win32 last error for a LoadLibrary that has no DLL to return.
+constexpr u32 SxsLoadError(SxsLoadFailure failure)
+{
+    constexpr u32 kErrorNotEnoughMemory = 8;
+    constexpr u32 kErrorModNotFound = 126;
+    constexpr u32 kErrorBadExeFormat = 193;
+    switch (failure)
+    {
+    case SxsLoadFailure::NoBase:
+    case SxsLoadFailure::MapFailed:
+        return kErrorNotEnoughMemory;
+    case SxsLoadFailure::BadImage:
+        return kErrorBadExeFormat;
+    case SxsLoadFailure::None:
+        break;
+    }
+    return kErrorModNotFound;
+}
+
 /// The mutable DLL-resolution set `SpawnPeFile` builds before
 /// `PeLoad` and hands to the import binder. `count` is a pointer
 /// because this module appends to the caller's stack-local array.
@@ -92,6 +123,8 @@ struct DllSet
     core::DllImage* images;
     u64* count;
     u64 cap;
+    DllBaseRange exe{};                // the EXE image, which no DLL may overlap; empty if unknown
+    SxsLoadFailure* failure = nullptr; // written when a DLL was read but not loaded; valid after a 0 return
 };
 
 /// How deep a side-by-side dependency chain may go: the .exe is
@@ -117,15 +150,16 @@ inline constexpr u64 kSxsMaxDllBytes = 64ull * 1024 * 1024;
 /// When a new load would exceed the budget (or all cache slots are
 /// full), unreferenced (`ref_count == 0`) entries are evicted in LRU
 /// order before refusing the load. Bounded to 80 MiB inside the 128 MiB
-/// `kKernelHeapBytes` pool so boot state plus a concurrent ~24 MiB
-/// `peexec_buf` read never OOM `KMalloc`.
+/// (`kKernelHeapMinLimitBytes`) every machine's heap may reach, so boot
+/// state plus a concurrent ~24 MiB `peexec_buf` read stay under the limit.
 inline constexpr u64 kSxsCacheBudgetBytes = 80ull * 1024 * 1024;
 
 /// Derive the search directory from the path an image was read
 /// from. `image_path` is a FAT32 path with either shape the
 /// existing callers use: "FOO.EXE" (volume root) or
 /// "/GAMES/FOO.EXE". Returns false — and leaves `out->valid` false
-/// — when the path is absent, too long, or has no basename.
+/// — when the path is absent, too long, or has no basename. The caller sets
+/// `out->mount_incarnation`.
 bool SxsSourceFromPath(u32 volume, const char* image_path, SxsSource* out);
 
 /// Load ONE named DLL from the source directory into `as` and

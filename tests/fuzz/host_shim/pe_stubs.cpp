@@ -285,6 +285,18 @@ bool Gate(const ImageDescriptor&)
 {
     Trap("security::Gate");
 }
+bool GateStreamedPe(ImageDescriptor&, u64, PeImportReadFn, void*, StreamedPeJudgement&)
+{
+    Trap("security::GateStreamedPe");
+}
+bool GateBoundPeImports(const ImageDescriptor&, u32, StreamedPeJudgement&)
+{
+    Trap("security::GateBoundPeImports");
+}
+u32 GuardInjectionApis(const char*)
+{
+    Trap("security::GuardInjectionApis");
+}
 // Load-time Exploit Guard admission (security/guard.cpp). Only
 // PeLoadInternal calls these, never the validate/report path.
 bool GuardAdmitHostImage(const ExploitGuardHostId&, const u8*, u64)
@@ -323,9 +335,9 @@ void Win32ThunksPopulate(u8*)
 {
     Trap("Win32ThunksPopulate");
 }
-bool Win32ThunksLookupCatchAll(u64*)
+bool Win32ThunksLookupMiss(const char*, const char*, u64*)
 {
-    Trap("Win32ThunksLookupCatchAll");
+    Trap("Win32ThunksLookupMiss");
 }
 bool Win32ThunksLookupDataCatchAll(u64*)
 {

@@ -32,7 +32,7 @@ array, so the import binder has one code path regardless of origin.
 
 | Source | Trust | Gated? | Selection |
 |---|---|---|---|
-| Preload table (`spawn.cpp`) | kernel image | no — part of the TCB | fixed ~44-entry list |
+| Preload table (`spawn.cpp`) | kernel image | no — part of the TCB | `kPreloadTable` (32-bit: `kPreloadTablePe32`) |
 | ramfs `/lib/*.dll` | kernel image | no — part of the TCB | every `*.dll` in the directory |
 | FAT32 `/LIB/*.dll` on volume 0 | operator-curated disk | **yes** | every `*.dll` in the directory |
 | The image's OWN directory | guest-writable disk | **yes** | driven by the import table |
@@ -40,10 +40,12 @@ array, so the import binder has one code path regardless of origin.
 The last row is **side-by-side loading** — how essentially all real
 software ships. `SpawnPeFile` takes an on-disk origin (volume + path),
 derives the directory once, and records it on the `Process`
-(`sxs_volume` / `sxs_dir`). Both the load-time import binder and the
-runtime `SYS_DLL_LOAD_FROM_PATH` (`LoadLibraryW`) read that one field,
-so there is a single search path per process rather than a bind-time
-and a run-time answer that can disagree.
+(`sxs_volume` / `sxs_mount_incarnation` / `sxs_dir`). Both the load-time
+import binder and the runtime `SYS_DLL_LOAD_FROM_PATH` (`LoadLibraryW`) read
+those fields, so there is a single search path per process rather than a
+bind-time and a run-time answer that can disagree. The search and the file
+cache stay on that one mount: another disk in the same volume slot has no DLLs
+for this process.
 
 Runtime loading is coordinated by `SYS_DLL_LIFECYCLE` (`233`) and
 `SYS_DLL_LOAD_FROM_PATH` (`205`) under userland recursive `g_loader_cs`:
@@ -91,8 +93,8 @@ the loader at a game folder does not drag the folder in. It is also
 recursive — a side-by-side DLL's own side-by-side dependencies resolve
 — under two hard bounds:
 
-- `kSxsMaxDepth = 4` — the .exe is depth 0.
-- `kSxsMaxLoads = 16` per spawn, independent of depth, so a *wide*
+- `kSxsMaxDepth = 6` — the .exe is depth 0.
+- `kSxsMaxLoads = 48` per spawn, independent of depth, so a *wide*
   hostile import table is bounded as well as a deep one.
 
 Cycles terminate for free: a name already present in the resolution set
@@ -106,7 +108,8 @@ exposure a disk-sourced `.exe` has. Both disk sources therefore pass
 `security::Gate` with `ImageKind::WindowsPE`, exactly as `PeLoad` gates
 the `.exe`. Blobs compiled into the kernel image and files under the
 trusted ramfs root are part of the TCB and are deliberately not
-re-gated (44 guard scans per spawn would be pure cost).
+re-gated (a guard scan per preloaded DLL on every spawn would be pure
+cost).
 
 This is observable. Booting `BattleBit.exe` with its real
 `UnityPlayer.dll` staged beside it, with the autonomic engine having
@@ -121,8 +124,9 @@ escalated the guard to Enforce, produces:
 
 Everything else fails closed too: the advertised file size is bounded
 before any allocation, a short read is refused rather than handed to the
-PE parser, the never-freed byte cache has both a slot count
-(`kCacheSlots = 16`) and a total budget (`kSxsCacheBudgetBytes = 40 MiB`),
+PE parser, the reference-counted byte cache (LRU eviction of unreferenced
+entries) has both a slot count (`kCacheSlots = 48`) and a total budget
+(`kSxsCacheBudgetBytes = 80 MiB`),
 and a path join that would truncate declines the load instead.
 
 API-set contract names (`api-ms-win-*` / `ext-ms-win-*`) are never taken
@@ -133,9 +137,10 @@ to disk. No filesystem, here or on Windows, has a file by those names.
 `tools/qemu/make-gpt-image.py` writes 8.3 short names only, so an import
 naming `UnityPlayer.dll` will not match a directory entry literally. The
 resolver retries against the truncated uppercase form
-(`UNITYPLA.DLL`). **GAP**: no `~1` tilde disambiguation — that needs
-on-demand directory enumeration to count collisions, which the FAT32
-layer does not expose yet.
+(`UNITYPLA.DLL`), then against the VFAT forms `UNITYP~1.DLL` to
+`UNITYP~4.DLL`. A short name can belong to another file with the same
+stem, so a file found this way is used only if the DLL name in its export
+directory matches (a file without an export directory is accepted).
 
 ## Load Sequence
 
@@ -156,19 +161,17 @@ layer does not expose yet.
    `PEEXEC: NOT A VALID PE: ManagedClrImage`.
 3. **Address space**: allocate `mm::AddressSpace`, mirror kernel half.
 4. **Preload set**: register every userland DLL into the per-process
-   DLL table (`Process::dll_images[]`). All 44 production DLLs in
-   `userland/libs/` are preloaded on real hardware (plus 2 customdll
-   test fixtures, for 46 total entries in `preload_set[]`). Under
-   `arch::IsEmulator()` the 9 entries marked `essential=false`
-   (7 production DLLs + 2 fixtures) are skipped to keep CI runs
-   short; the 37 essential production DLLs always preload.
-   ~1100 exports total.
+   DLL table (`Process::dll_images[]`). `kPreloadTable` lists them, for
+   32-bit programs `kPreloadTablePe32`. Under `arch::IsEmulator()` a
+   non-essential entry loads only when the .exe or a DLL beside it imports
+   it. DLL and export counts are in Project Statistics in
+   [Home](../Home.md).
    Per-DLL status lives in
    [`Win32-Surface-Status`](../reference/Win32-Surface-Status.md).
 5. **Map sections**: each PE section mapped at `ImageBase + VA` with
    flags from `Characteristics` (`MEM_EXECUTE`, `MEM_WRITE`,
-   `MEM_READ`). W^X is enforced — a section requesting both write +
-   execute is rejected at map time.
+   `MEM_READ`). W^X is enforced — a write+execute section is mapped
+   writable and non-executable.
 6. **Apply relocations**: `IMAGE_REL_BASED_DIR64` (PE32+) and
    `IMAGE_REL_BASED_HIGHLOW` (PE32) entries are applied; `ABSOLUTE` is padding;
    any other type rejects the image. Every block header goes through one
@@ -188,6 +191,9 @@ layer does not expose yet.
    - **If the export is a forwarder** (`Dll.Func` or `Dll.#N`),
      recurse through the per-process DLL table. Bounded depth.
    - Patch the IAT slot with the absolute VA of the resolved entry.
+   - Limits (`loader/pe_import_limits.h`, shared with the image guard): 128
+     DLLs and 16384 functions from one DLL (the rest stay unbound), and 65536
+     functions in one table (more fails the load).
 8. **Bootstrap heap + main thread**. The main thread's stack is a
    demand-grown reservation sized from the Optional Header — see
    [Ring-3 Stacks](#ring-3-stacks).
@@ -388,34 +394,18 @@ false` because it dies by design).
   directory 14 with a zero field, or an image declaring fewer than 15
   directories, is treated as native. No CLR is hosted (see Roadmap: .NET /
   CLR hosting).
-- **Only the main thread's stack grows on demand.** Win32
-  `CreateThread` stacks still come off the fixed-size thread-stack
-  arena (`Process::thread_stack_cursor`, 0x68000000,
-  `Process::kV0ThreadStackPages` each) and overflow into the next
-  thread's slot with no guard region. The main-thread reservation is
-  demand-grown — see [Ring-3 Stacks](#ring-3-stacks) below.
-- **Side-by-side DLL bytes are never freed.** `DllImage` borrows its
-  `file` pointer and the parsed export table points into that buffer,
-  so the bytes must outlive every process that mapped them. The cache
-  is bounded rather than reclaimed; a refcounted unload path lands with
-  process-teardown DLL unmapping, which does not exist yet.
-- **Runtime `LoadLibrary` does not dispatch `DllMain`.** The image is mapped,
-  its own imports are bound before publication, and exports are callable, but
-  `DLL_PROCESS_ATTACH` / `_DETACH`, per-DLL TLS, refcounts, and unload rollback
-  need a pending-attach + user-trampoline + finalize protocol. A direct jump
-  from the load syscall would be unsafe because `DllMain(FALSE)` must roll the
-  mapping and module-table row back, and no VM lock may be held while user code
-  executes.
-- **No SEH unwinding by the loader**. SEH tables are mapped (so the
-  `__C_specific_handler` finds them) but DuetOS does not unwind on
-  exception — exceptions inside a PE produce a process kill.
-- **Main-image TLS callbacks on DETACH**: `DLL_PROCESS_ATTACH` and
+- **Secondary thread stacks** grow on demand inside their reservation,
+  with guard pages and an unmapped gap between slots.
+- **Exceptions.** A fault is delivered to `ntdll`; the process is killed
+  only when no handler takes it or `ntdll` is not mapped.
+- **TLS callbacks on DETACH**: `DLL_PROCESS_ATTACH` and
   `DLL_THREAD_ATTACH` are both delivered for the executable's TLS callback
   array (see
-  [TLS](#tls-static-data-and-callbacks) below), but neither
-  `DLL_THREAD_DETACH` nor `DLL_PROCESS_DETACH` is — thread and
-  process teardown do not walk the callback array. A CRT that frees
-  per-thread state in its detach callback leaks it.
+  [TLS](#tls-static-data-and-callbacks) below). No module's TLS callbacks
+  run for `DLL_THREAD_DETACH` (thread exit calls only `DllMain`), and the
+  executable's callbacks do not run for `DLL_PROCESS_DETACH`. DLL callbacks
+  do run `DLL_PROCESS_DETACH` on `FreeLibrary` and load rollback. A CRT that
+  frees per-thread state in its detach callback leaks it.
 - **VC6-form delay-load descriptors** (`dlattrRva` clear, fields are
   absolute VAs rather than RVAs) are skipped rather than bound. No
   linker since VC7 emits that form.

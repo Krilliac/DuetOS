@@ -50,11 +50,23 @@ static int dx_get_mouse_delta(void* out)
 
 #define HR(x) ((HRESULT)(x##UL))
 
-typedef HRESULT (*Fn0)(void*);
-typedef HRESULT (*Fn1)(void*, void*);
-typedef HRESULT (*Fn2)(void*, void*, void*);
-typedef HRESULT (*Fn3)(void*, void*, void*, void*);
-typedef HRESULT (*Fn4)(void*, void*, void*, void*, void*);
+/* Method signatures as dinput.h declares them (This is the implementation
+ * struct). UBSan makes a call through the wrong type fatal, so these also check
+ * the DLL's parameter lists. */
+typedef HRESULT (*FnQueryInterface)(DiDeviceImpl*, REFIID, void**);
+typedef HRESULT (*FnNoArgs)(DiDeviceImpl*);                    /* Acquire, Unacquire */
+typedef HRESULT (*FnEnum)(DiDeviceImpl*, void*, void*, DWORD); /* EnumObjects, EnumCreatedEffectObjects */
+typedef HRESULT (*FnOneStruct)(DiDeviceImpl*, void*);          /* GetDeviceInfo, Escape, GetImageInfo */
+typedef HRESULT (*FnGetDeviceState)(DiDeviceImpl*, DWORD, void*);
+typedef HRESULT (*FnSetDataFormat)(DiDeviceImpl*, const void*);
+typedef HRESULT (*FnSetEventNotification)(DiDeviceImpl*, HANDLE);
+typedef HRESULT (*FnGetObjectInfo)(DiDeviceImpl*, void*, DWORD, DWORD);
+typedef HRESULT (*FnRunControlPanel)(DiDeviceImpl*, HWND, DWORD);
+typedef HRESULT (*FnInitialize)(DiDeviceImpl*, HMODULE, DWORD, REFIID);
+typedef HRESULT (*FnSendDeviceData)(DiDeviceImpl*, DWORD, const void*, DWORD*, DWORD);
+typedef HRESULT (*FnCreateDevice)(DiImpl*, REFIID, void**, void*);
+typedef HRESULT (*FnGetDeviceStatus)(DiImpl*, REFIID);
+typedef HRESULT (*FnDiRunControlPanel)(DiImpl*, HWND, DWORD);
 
 static DiDeviceImpl* make_dev(DiDeviceImpl* d, UINT kind, UINT unicode)
 {
@@ -113,35 +125,35 @@ static void test_acquire_state_machine(void)
     void** vt = (void**)d->lpVtbl;
 
     /* GetDeviceState before Acquire. */
-    W2A_EXPECT(((Fn2)vt[9])(d, (void*)(uintptr_t)sizeof(state), state) == HR(0x8007000C));
+    W2A_EXPECT(((FnGetDeviceState)vt[9])(d, (DWORD)sizeof(state), state) == HR(0x8007000C));
     /* SetDataFormat(NULL) is E_POINTER, a short header is E_INVALIDARG. */
-    W2A_EXPECT(((Fn1)vt[11])(d, NULL) == DX_E_POINTER);
+    W2A_EXPECT(((FnSetDataFormat)vt[11])(d, NULL) == DX_E_POINTER);
     {
         unsigned int bad[6] = {8u, 16u, 2u, 256u, 0u, 0u};
-        W2A_EXPECT(((Fn1)vt[11])(d, bad) == DX_E_INVALIDARG);
+        W2A_EXPECT(((FnSetDataFormat)vt[11])(d, bad) == DX_E_INVALIDARG);
     }
     /* Acquire needs a data format. */
-    W2A_EXPECT(((Fn0)vt[7])(d) == DX_E_INVALIDARG);
-    W2A_EXPECT(((Fn1)vt[11])(d, fmt) == DX_S_OK);
+    W2A_EXPECT(((FnNoArgs)vt[7])(d) == DX_E_INVALIDARG);
+    W2A_EXPECT(((FnSetDataFormat)vt[11])(d, fmt) == DX_S_OK);
     W2A_EXPECT(d->format_size == 256u);
     /* Unacquire when not acquired is DI_NOEFFECT (S_FALSE). */
-    W2A_EXPECT(((Fn0)vt[8])(d) == DX_S_FALSE);
-    W2A_EXPECT(((Fn0)vt[7])(d) == DX_S_OK);
-    W2A_EXPECT(((Fn1)vt[11])(d, fmt) == HR(0x800700AA)); /* DIERR_ACQUIRED */
-    W2A_EXPECT(((Fn1)vt[12])(d, (void*)1) == HR(0x800700AA));
+    W2A_EXPECT(((FnNoArgs)vt[8])(d) == DX_S_FALSE);
+    W2A_EXPECT(((FnNoArgs)vt[7])(d) == DX_S_OK);
+    W2A_EXPECT(((FnSetDataFormat)vt[11])(d, fmt) == HR(0x800700AA)); /* DIERR_ACQUIRED */
+    W2A_EXPECT(((FnSetEventNotification)vt[12])(d, (void*)1) == HR(0x800700AA));
 
     g_key_down_vk = 'A';
     memset(state, 0, sizeof(state));
-    W2A_EXPECT(((Fn2)vt[9])(d, (void*)(uintptr_t)sizeof(state), state) == DX_S_OK);
+    W2A_EXPECT(((FnGetDeviceState)vt[9])(d, (DWORD)sizeof(state), state) == DX_S_OK);
     W2A_EXPECT(state[0x1E] == 0x80);
     W2A_EXPECT(state[0x30] == 0);
     g_key_down_vk = 0;
 
-    W2A_EXPECT(((Fn0)vt[8])(d) == DX_S_OK);
-    W2A_EXPECT(((Fn2)vt[9])(d, (void*)(uintptr_t)sizeof(state), state) == HR(0x8007000C));
+    W2A_EXPECT(((FnNoArgs)vt[8])(d) == DX_S_OK);
+    W2A_EXPECT(((FnGetDeviceState)vt[9])(d, (DWORD)sizeof(state), state) == HR(0x8007000C));
 
     /* SetEventNotification: polled device. */
-    W2A_EXPECT(((Fn1)vt[12])(d, (void*)1) == HR(0x00000002));
+    W2A_EXPECT(((FnSetEventNotification)vt[12])(d, (void*)1) == HR(0x00000002));
 }
 
 typedef struct
@@ -172,58 +184,58 @@ static void test_objects(void)
     d = make_dev(&dev, kDiKindMouse, 1);
     vt = (void**)d->lpVtbl;
     memset(&c, 0, sizeof(c));
-    W2A_EXPECT(((Fn3)vt[4])(d, (void*)enum_cb, &c, (void*)0) == DX_S_OK);
+    W2A_EXPECT(((FnEnum)vt[4])(d, (void*)enum_cb, &c, 0u) == DX_S_OK);
     W2A_EXPECT(c.count == 11u);
     W2A_EXPECT(c.last_size == 576u);
     memset(&c, 0, sizeof(c));
-    W2A_EXPECT(((Fn3)vt[4])(d, (void*)enum_cb, &c, (void*)(uintptr_t)DI_DIDFT_PSHBUTTON) == DX_S_OK);
+    W2A_EXPECT(((FnEnum)vt[4])(d, (void*)enum_cb, &c, DI_DIDFT_PSHBUTTON) == DX_S_OK);
     W2A_EXPECT(c.count == 8u);
     memset(&c, 0, sizeof(c));
     c.stop_after = 2u;
-    W2A_EXPECT(((Fn3)vt[4])(d, (void*)enum_cb, &c, (void*)0) == DX_S_OK);
+    W2A_EXPECT(((FnEnum)vt[4])(d, (void*)enum_cb, &c, 0u) == DX_S_OK);
     W2A_EXPECT(c.count == 2u);
-    W2A_EXPECT(((Fn3)vt[4])(d, NULL, &c, (void*)0) == DX_E_INVALIDARG);
+    W2A_EXPECT(((FnEnum)vt[4])(d, NULL, &c, 0u) == DX_E_INVALIDARG);
 
     /* GetObjectInfo by offset: lY is at offset 4. */
     memset(&w, 0, sizeof(w));
     w.dwSize = sizeof(w);
-    W2A_EXPECT(((Fn3)vt[14])(d, &w, (void*)4, (void*)1) == DX_S_OK);
+    W2A_EXPECT(((FnGetObjectInfo)vt[14])(d, &w, 4u, 1u) == DX_S_OK);
     W2A_EXPECT(w.dwOfs == 4u);
     W2A_EXPECT(w.dwType == (DI_DIDFT_RELAXIS | DI_DIDFT_MAKEINSTANCE(1)));
     W2A_EXPECT(w.tszName[0] == 'Y');
     memset(&w, 0, sizeof(w));
     w.dwSize = sizeof(w);
-    W2A_EXPECT(((Fn3)vt[14])(d, &w, (void*)200, (void*)1) == HR(0x80070002));
+    W2A_EXPECT(((FnGetObjectInfo)vt[14])(d, &w, 200u, 1u) == HR(0x80070002));
     /* An A-sized struct on a W device is rejected. */
     memset(&a, 0, sizeof(a));
     a.dwSize = sizeof(a);
-    W2A_EXPECT(((Fn3)vt[14])(d, &a, (void*)4, (void*)1) == DX_E_INVALIDARG);
+    W2A_EXPECT(((FnGetObjectInfo)vt[14])(d, &a, 4u, 1u) == DX_E_INVALIDARG);
 
     /* ANSI device uses the A layout. */
     d = make_dev(&dev, kDiKindMouse, 0);
     vt = (void**)d->lpVtbl;
     memset(&c, 0, sizeof(c));
-    W2A_EXPECT(((Fn3)vt[4])(d, (void*)enum_cb, &c, (void*)0) == DX_S_OK);
+    W2A_EXPECT(((FnEnum)vt[4])(d, (void*)enum_cb, &c, 0u) == DX_S_OK);
     W2A_EXPECT(c.last_size == 316u);
     memset(&a, 0, sizeof(a));
     a.dwSize = sizeof(a);
-    W2A_EXPECT(((Fn3)vt[14])(d, &a, (void*)12, (void*)1) == DX_S_OK);
+    W2A_EXPECT(((FnGetObjectInfo)vt[14])(d, &a, 12u, 1u) == DX_S_OK);
     W2A_EXPECT(a.tszName[0] == 'B' && a.tszName[7] == '0');
 
     /* Keyboard and gamepad object counts. */
     d = make_dev(&dev, kDiKindKeyboard, 1);
     vt = (void**)d->lpVtbl;
     memset(&c, 0, sizeof(c));
-    W2A_EXPECT(((Fn3)vt[4])(d, (void*)enum_cb, &c, (void*)0) == DX_S_OK);
+    W2A_EXPECT(((FnEnum)vt[4])(d, (void*)enum_cb, &c, 0u) == DX_S_OK);
     W2A_EXPECT(c.count > 50u);
     d = make_dev(&dev, kDiKindGamepad, 1);
     vt = (void**)d->lpVtbl;
     memset(&c, 0, sizeof(c));
-    W2A_EXPECT(((Fn3)vt[4])(d, (void*)enum_cb, &c, (void*)0) == DX_S_OK);
+    W2A_EXPECT(((FnEnum)vt[4])(d, (void*)enum_cb, &c, 0u) == DX_S_OK);
     W2A_EXPECT(c.count == 17u);
     memset(&w, 0, sizeof(w));
     w.dwSize = sizeof(w);
-    W2A_EXPECT(((Fn3)vt[14])(d, &w, (void*)48, (void*)1) == DX_S_OK);
+    W2A_EXPECT(((FnGetObjectInfo)vt[14])(d, &w, 48u, 1u) == DX_S_OK);
     W2A_EXPECT(w.dwType == (DI_DIDFT_PSHBUTTON | DI_DIDFT_MAKEINSTANCE(0)));
 
     /* GetDeviceInfo. */
@@ -231,11 +243,11 @@ static void test_objects(void)
     vt = (void**)d->lpVtbl;
     memset(&inst_w, 0, sizeof(inst_w));
     inst_w.dwSize = sizeof(inst_w);
-    W2A_EXPECT(((Fn1)vt[15])(d, &inst_w) == DX_S_OK);
+    W2A_EXPECT(((FnOneStruct)vt[15])(d, &inst_w) == DX_S_OK);
     W2A_EXPECT(inst_w.dwDevType == DUET_DI8DEVTYPE_MOUSE);
     inst_w.dwSize = 4u;
-    W2A_EXPECT(((Fn1)vt[15])(d, &inst_w) == DX_E_INVALIDARG);
-    W2A_EXPECT(((Fn1)vt[15])(d, NULL) == DX_E_POINTER);
+    W2A_EXPECT(((FnOneStruct)vt[15])(d, &inst_w) == DX_E_INVALIDARG);
+    W2A_EXPECT(((FnOneStruct)vt[15])(d, NULL) == DX_E_POINTER);
 }
 
 static int fx_cb(void* fx, void* ctx)
@@ -255,19 +267,19 @@ static void test_residual_slots(void)
     DWORD io = 77;
     void* out = NULL;
 
-    W2A_EXPECT(((Fn2)vt[16])(d, NULL, NULL) == HR(0x80004001)); /* RunControlPanel */
-    W2A_EXPECT(((Fn3)vt[17])(d, NULL, NULL, NULL) == DX_S_OK);  /* Initialize */
-    W2A_EXPECT(((Fn1)vt[24])(d, NULL) == HR(0x80004001));       /* Escape */
-    W2A_EXPECT(((Fn4)vt[26])(d, NULL, NULL, &io, NULL) == HR(0x80004001));
+    W2A_EXPECT(((FnRunControlPanel)vt[16])(d, NULL, 0u) == HR(0x80004001)); /* RunControlPanel */
+    W2A_EXPECT(((FnInitialize)vt[17])(d, NULL, 0u, NULL) == DX_S_OK);       /* Initialize */
+    W2A_EXPECT(((FnOneStruct)vt[24])(d, NULL) == HR(0x80004001));           /* Escape */
+    W2A_EXPECT(((FnSendDeviceData)vt[26])(d, 0u, NULL, &io, 0u) == HR(0x80004001));
     W2A_EXPECT(io == 0);
-    W2A_EXPECT(((Fn1)vt[31])(d, NULL) == HR(0x80004001)); /* GetImageInfo */
+    W2A_EXPECT(((FnOneStruct)vt[31])(d, NULL) == HR(0x80004001)); /* GetImageInfo */
 
     /* EnumCreatedEffectObjects walks live_fx[]. */
     d->live_fx[2] = (struct DiEffectImpl*)(void*)&n;
     d->live_fx[5] = (struct DiEffectImpl*)(void*)&n;
-    W2A_EXPECT(((Fn3)vt[23])(d, (void*)fx_cb, &n, (void*)0) == DX_S_OK);
+    W2A_EXPECT(((FnEnum)vt[23])(d, (void*)fx_cb, &n, 0u) == DX_S_OK);
     W2A_EXPECT(n == 2u);
-    W2A_EXPECT(((Fn3)vt[23])(d, (void*)fx_cb, &n, (void*)1) == DX_E_INVALIDARG);
+    W2A_EXPECT(((FnEnum)vt[23])(d, (void*)fx_cb, &n, 1u) == DX_E_INVALIDARG);
 
     /* IDirectInput8 side: unknown GUID is not registered; no allocation happens. */
     {
@@ -281,21 +293,21 @@ static void test_residual_slots(void)
         di.is_unicode = 1;
         dvt = (void**)di.lpVtbl;
         out = (void*)1;
-        W2A_EXPECT(((Fn3)dvt[3])(&di, &unknown, &out, NULL) == HR(0x80040154));
+        W2A_EXPECT(((FnCreateDevice)dvt[3])(&di, &unknown, &out, NULL) == HR(0x80040154));
         W2A_EXPECT(out == NULL);
-        W2A_EXPECT(((Fn3)dvt[3])(&di, NULL, &out, NULL) == DX_E_POINTER);
-        W2A_EXPECT(((Fn3)dvt[3])(&di, (void*)&kGUID_SysKeyboard, &out, (void*)1) == HR(0x80040110));
-        W2A_EXPECT(((Fn1)dvt[5])(&di, &unknown) == HR(0x80040154));
-        W2A_EXPECT(((Fn1)dvt[5])(&di, (void*)&kGUID_SysKeyboard) == DX_S_OK);
-        W2A_EXPECT(((Fn1)dvt[5])(&di, (void*)&kGUID_SysMouseEm) == DX_S_OK);
-        W2A_EXPECT(((Fn2)dvt[6])(&di, NULL, NULL) == HR(0x80004001));
+        W2A_EXPECT(((FnCreateDevice)dvt[3])(&di, NULL, &out, NULL) == DX_E_POINTER);
+        W2A_EXPECT(((FnCreateDevice)dvt[3])(&di, &kGUID_SysKeyboard, &out, (void*)1) == HR(0x80040110));
+        W2A_EXPECT(((FnGetDeviceStatus)dvt[5])(&di, &unknown) == HR(0x80040154));
+        W2A_EXPECT(((FnGetDeviceStatus)dvt[5])(&di, &kGUID_SysKeyboard) == DX_S_OK);
+        W2A_EXPECT(((FnGetDeviceStatus)dvt[5])(&di, &kGUID_SysMouseEm) == DX_S_OK);
+        W2A_EXPECT(((FnDiRunControlPanel)dvt[6])(&di, NULL, 0u) == HR(0x80004001));
     }
     /* The ANSI device IID is accepted by the device QueryInterface. */
     {
         DiDeviceImpl dev2;
         DiDeviceImpl* e = make_dev(&dev2, kDiKindKeyboard, 0);
         void* got = NULL;
-        W2A_EXPECT(((Fn2)((void**)e->lpVtbl)[0])(e, (void*)&kIID_IDirectInputDevice8A, &got) == DX_S_OK);
+        W2A_EXPECT(((FnQueryInterface)((void**)e->lpVtbl)[0])(e, &kIID_IDirectInputDevice8A, &got) == DX_S_OK);
         W2A_EXPECT(got == e);
     }
 }

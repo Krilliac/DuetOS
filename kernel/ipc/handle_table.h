@@ -82,16 +82,28 @@ inline constexpr u32 HandleSlotIndex(Handle handle)
     return HandleDecode(handle, &slot, nullptr) ? slot : 0;
 }
 
+/// The Event band. OVERLAPPED.hEvent uses bit 0 of an event handle as the
+/// Win32 "post no completion packet" tag, so an event handle must have that
+/// bit clear. Events therefore take two values per slot and fill
+/// 0x302..0x37E, still below the thread band at 0x400.
+inline constexpr u32 kHandleEventTagBase = 0x300;
+
+inline constexpr u32 HandleTagStride(u32 tag_base)
+{
+    return tag_base == kHandleEventTagBase ? 2 : 1;
+}
+
 /// Preserve the generation while substituting a low-12-bit ABI type
 /// band (0x200 for Mutex, 0x300 for Event, 0x500 for Semaphore, etc.).
 inline constexpr bool HandleEncodeTagged(Handle handle, u32 tag_base, u64* out_value)
 {
     u32 slot = 0;
     u32 generation = 0;
-    if (out_value == nullptr || tag_base > kHandleSlotMask || tag_base + kHandleTableCapacity > 0x1000u ||
+    const u32 stride = HandleTagStride(tag_base);
+    if (out_value == nullptr || tag_base > kHandleSlotMask || tag_base + stride * kHandleTableCapacity > 0x1000u ||
         !HandleDecode(handle, &slot, &generation))
         return false;
-    *out_value = static_cast<u64>((generation << kHandleSlotBits) | (tag_base + slot));
+    *out_value = static_cast<u64>((generation << kHandleSlotBits) | (tag_base + stride * slot));
     return true;
 }
 
@@ -99,15 +111,17 @@ inline constexpr bool HandleEncodeTagged(Handle handle, u32 tag_base, u64* out_v
 /// generation zero, slot zero, or a tag outside the requested band fail.
 inline constexpr bool HandleDecodeTagged(u64 value, u32 tag_base, Handle* out_handle)
 {
+    const u32 stride = HandleTagStride(tag_base);
     if (out_handle == nullptr || value == 0 || value > kHandlePositiveMax || tag_base > kHandleSlotMask ||
-        tag_base + kHandleTableCapacity > 0x1000u)
+        tag_base + stride * kHandleTableCapacity > 0x1000u)
         return false;
     const u32 raw = static_cast<u32>(value);
     const u32 low_tag = raw & kHandleSlotMask;
     const u32 generation = raw >> kHandleSlotBits;
-    if (low_tag <= tag_base || low_tag >= tag_base + kHandleTableCapacity || generation == 0)
+    if (low_tag <= tag_base || low_tag >= tag_base + stride * kHandleTableCapacity ||
+        (low_tag - tag_base) % stride != 0 || generation == 0)
         return false;
-    const Handle decoded = HandleEncode(low_tag - tag_base, generation);
+    const Handle decoded = HandleEncode((low_tag - tag_base) / stride, generation);
     if (decoded == kHandleInvalid)
         return false;
     *out_handle = decoded;
@@ -177,6 +191,12 @@ struct HandleTable
 /// Zero or unsupported rights are rejected rather than publishing a
 /// rightsless or silently-masked production handle.
 ::duetos::core::Result<Handle> HandleTableInsert(HandleTable& table, KObject* obj, u64 requested_rights);
+
+/// As HandleTableInsert, for a caller that already holds a handle count
+/// (KObjectAcquireHandle, or the named-object registry): success adopts the
+/// reference and the count, failure leaves both with the caller. The object is
+/// never without a counted handle in between.
+::duetos::core::Result<Handle> HandleTableInsertHeld(HandleTable& table, KObject* obj, u64 requested_rights);
 
 /// Exact unpublished slot reservation for a multi-object transaction.
 /// The returned handle is not visible to lookup, rights, live-count, or

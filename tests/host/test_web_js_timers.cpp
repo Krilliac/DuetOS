@@ -142,7 +142,8 @@ int main()
         "  setTimeout(function () { document.getElementById('c').textContent = 'N2'; }, 0);"
         "}, 20);"
         "console.log(typeof t, typeof iv, t !== iv);";
-    Check(static_cast<bool>(JsDomContextRunScript(ctx, script, static_cast<u32>(duetos::core::StrLen(script)))), "script runs");
+    Check(static_cast<bool>(JsDomContextRunScript(ctx, script, static_cast<u32>(duetos::core::StrLen(script)))),
+          "script runs");
     Check(Contains(g_console, "number number true"), "timer ids are distinct numbers");
 
     u64 due = 0;
@@ -164,7 +165,8 @@ int main()
     // 1100: timeout (due 1100) and interval #2 (re-armed to 1100).
     Check(JsDomContextRunTimers(ctx, 1100) == 2, "pump 1100 fires timeout + interval");
     Check(Eq(TextOf(ById(doc, "b")), "I2"), "interval count 2");
-    Check(Eq(TextOf(ById(doc, "a")), "T1"), "setTimeout(100) fires before the interval tick that ties at 1100 (registration order)");
+    Check(Eq(TextOf(ById(doc, "a")), "T1"),
+          "setTimeout(100) fires before the interval tick that ties at 1100 (registration order)");
     // A stalled loop: pump at 5000. The interval fires ONCE (re-armed from now,
     // no replay of missed periods), clears itself at n == 3, and nothing remains.
     Check(JsDomContextRunTimers(ctx, 5000) == 1, "stalled pump fires interval once");
@@ -175,10 +177,10 @@ int main()
 
     // A throwing callback does not stop later timers in the same pump.
     JsDomContextSetClock(ctx, 10000);
-    const char* script2 =
-        "setTimeout(function () { throw new Error('boom'); }, 5);"
-        "setTimeout(function () { document.getElementById('c').textContent = 'after'; }, 6);";
-    Check(static_cast<bool>(JsDomContextRunScript(ctx, script2, static_cast<u32>(duetos::core::StrLen(script2)))), "script2 runs");
+    const char* script2 = "setTimeout(function () { throw new Error('boom'); }, 5);"
+                          "setTimeout(function () { document.getElementById('c').textContent = 'after'; }, 6);";
+    Check(static_cast<bool>(JsDomContextRunScript(ctx, script2, static_cast<u32>(duetos::core::StrLen(script2)))),
+          "script2 runs");
     Check(JsDomContextRunTimers(ctx, 10010) == 2, "both timers fire despite the throw");
     Check(Eq(TextOf(ById(doc, "c")), "after"), "timer after a throwing one still ran");
 
@@ -187,7 +189,8 @@ int main()
         "var bad = setTimeout('alert(1)', 10);"
         "var cnt = 0; for (var i = 0; i < 100; i++) { if (setTimeout(function(){}, 1000) !== undefined) cnt++; }"
         "console.log(typeof bad, cnt);";
-    Check(static_cast<bool>(JsDomContextRunScript(ctx, script3, static_cast<u32>(duetos::core::StrLen(script3)))), "script3 runs");
+    Check(static_cast<bool>(JsDomContextRunScript(ctx, script3, static_cast<u32>(duetos::core::StrLen(script3)))),
+          "script3 runs");
     Check(Contains(g_console, "undefined 64"), "string callback ignored; table capped at 64", 0, 0);
 
     JsDomContextDestroy(ctx);
@@ -205,11 +208,11 @@ int main()
         // A load script registers an interval, then burns its whole budget.
         // The script fails (Timeout), but the interval it registered must
         // still fire: the pump does not inherit the exhausted budget.
-        const char* load =
-            "var k = 0;"
-            "setInterval(function () { k++; document.getElementById('a').textContent = 'K' + k; }, 10);"
-            "while (true) {}";
-        Check(!JsDomContextRunScript(c2, load, static_cast<u32>(duetos::core::StrLen(load))), "runaway load script times out");
+        const char* load = "var k = 0;"
+                           "setInterval(function () { k++; document.getElementById('a').textContent = 'K' + k; }, 10);"
+                           "while (true) {}";
+        Check(!JsDomContextRunScript(c2, load, static_cast<u32>(duetos::core::StrLen(load))),
+              "runaway load script times out");
         Check(JsDomContextRunTimers(c2, 1010) == 1, "interval due after an exhausted load script");
         Check(Eq(TextOf(ById(doc2, "a")), "K1"), "interval ran after the load script exhausted its budget");
         Check(JsDomContextRunTimers(c2, 1020) == 1, "interval fires again");
@@ -218,21 +221,47 @@ int main()
         // A runaway interval is cut per pump (at the smaller pump budget), not
         // permanently: it makes progress again on the next pump.
         const char* runaway = "var spins = 0; var hog = setInterval(function () { while (true) { spins++; } }, 5);";
-        Check(static_cast<bool>(JsDomContextRunScript(c2, runaway, static_cast<u32>(duetos::core::StrLen(runaway)))), "runaway script registers");
+        Check(static_cast<bool>(JsDomContextRunScript(c2, runaway, static_cast<u32>(duetos::core::StrLen(runaway)))),
+              "runaway script registers");
         JsDomContextRunTimers(c2, 1025);
         const char* probe = "console.log('spins=' + (spins > 0) + ',' + (spins < 500000) + ';');";
-        Check(static_cast<bool>(JsDomContextRunScript(c2, probe, static_cast<u32>(duetos::core::StrLen(probe)))), "probe 1 runs");
+        Check(static_cast<bool>(JsDomContextRunScript(c2, probe, static_cast<u32>(duetos::core::StrLen(probe)))),
+              "probe 1 runs");
         Check(Contains(g_console2, "spins=true,true;"), "runaway interval ran but was capped by the per-pump budget");
         const char* save = "var s1 = spins;";
-        Check(static_cast<bool>(JsDomContextRunScript(c2, save, static_cast<u32>(duetos::core::StrLen(save)))), "save runs");
+        Check(static_cast<bool>(JsDomContextRunScript(c2, save, static_cast<u32>(duetos::core::StrLen(save)))),
+              "save runs");
         JsDomContextRunTimers(c2, 1040);
-        const char* probe2 = "console.log('again=' + (spins > s1) + ',' + (spins - s1 < 500000) + ';'); clearInterval(hog);";
-        Check(static_cast<bool>(JsDomContextRunScript(c2, probe2, static_cast<u32>(duetos::core::StrLen(probe2)))), "probe 2 runs");
+        const char* probe2 =
+            "console.log('again=' + (spins > s1) + ',' + (spins - s1 < 500000) + ';'); clearInterval(hog);";
+        Check(static_cast<bool>(JsDomContextRunScript(c2, probe2, static_cast<u32>(duetos::core::StrLen(probe2)))),
+              "probe 2 runs");
         Check(Contains(g_console2, "again=true,true;"), "runaway interval cut per pump, not permanently");
         // The well-behaved interval was not starved for good by the hog.
         JsDomContextRunTimers(c2, 1100);
         Check(!Eq(TextOf(ById(doc2, "a")), "K2"), "other interval still fires once the hog is gone");
         JsDomContextDestroy(c2);
+    }
+
+    // A named function expression can re-arm itself by its own name.
+    {
+        Arena dom3(g_dom, sizeof(g_dom));
+        const char* html3 = "<p id=a>0</p>";
+        Node* doc3 = ParseHtml(html3, static_cast<u32>(duetos::core::StrLen(html3)), dom3);
+        JsDomContext* c3 = JsDomContextCreate(doc3, dom3, g_console, sizeof(g_console));
+        Check(c3 != nullptr, "context 3 created");
+        if (c3 == nullptr)
+            return 1;
+        JsDomContextSetClock(c3, 1000);
+        const char* poll = "var n = 0; setTimeout(function tick() { n++;"
+                           " document.getElementById('a').textContent = 'P' + n; setTimeout(tick, 50); }, 50);";
+        Check(static_cast<bool>(JsDomContextRunScript(c3, poll, static_cast<u32>(duetos::core::StrLen(poll)))),
+              "self-arming script runs");
+        Check(JsDomContextRunTimers(c3, 1050) == 1, "tick 1");
+        Check(JsDomContextRunTimers(c3, 1100) == 1, "tick 2");
+        Check(JsDomContextRunTimers(c3, 1150) == 1, "tick 3");
+        Check(Eq(TextOf(ById(doc3, "a")), "P3"), "the callback ran three times");
+        JsDomContextDestroy(c3);
     }
 
     if (g_failures != 0)

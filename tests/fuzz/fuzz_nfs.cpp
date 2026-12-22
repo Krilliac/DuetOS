@@ -94,7 +94,7 @@ i32 FuzzNetOpen(void* ctx, bool use_tcp)
     return 0;
 }
 
-bool FuzzNetConnect(void* ctx, i32 handle, Ipv4Address, u16)
+bool FuzzNetConnect(void* ctx, i32 handle, Ipv4Address, u16, u64)
 {
     auto* st = static_cast<FuzzNetState*>(ctx);
     return handle == 0 && st->open;

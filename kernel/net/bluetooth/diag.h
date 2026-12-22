@@ -122,10 +122,19 @@ void BluetoothDiagRecordEvent(u32 slot, const HciEventHeader& evt);
 /// failure.
 void BluetoothDiagSelfTest();
 
-/// Diagnostic accessors — used by the `bt` shell command.
+/// Diagnostic accessors — used by the `bt` shell command. An adapter can be
+/// unplugged between any two calls, so they copy under the table lock and
+/// report what is not there instead of handing out references.
 u32 BluetoothDiagAdapterCount();
-const BluetoothAdapter& BluetoothDiagAdapter(u32 slot);
+
+/// Copy one adapter. False (and `*out` untouched) when `slot` is out of range
+/// or no adapter is registered there.
+bool BluetoothDiagAdapterCopy(u32 slot, BluetoothAdapter* out);
+
 u32 BluetoothDiagEventRingFill(u32 slot);
-const BluetoothEventRecord& BluetoothDiagEventRingAt(u32 slot, u32 index);
+
+/// Copy the `index`-th oldest event still in the slot's ring. False (and `*out`
+/// untouched) when there is no such adapter or event (any more).
+bool BluetoothDiagEventCopy(u32 slot, u32 index, BluetoothEventRecord* out);
 
 } // namespace duetos::net::bluetooth

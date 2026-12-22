@@ -21,10 +21,14 @@
  *   - One-shot `Beep(freq_hz, duration_ms)` — busy-waits for the
  *     duration, then disables the speaker. Blocks the calling
  *     task; don't call from IRQ.
+ *   - `Start(freq_hz)` / `Stop()` gate a tone without waiting, for a
+ *     caller that times the tone itself (the UI sound cues).
  *   - No channel-1 timer preservation: PC timer is channel 0, so
  *     programming channel 2 doesn't disturb the scheduler tick.
  *
- * Context: kernel. Callable from task context only.
+ * Context: kernel. `Beep` is task context only; `Start` and `Stop`
+ * are IRQ-safe. One internal spinlock (a leaf) keeps the PIT byte
+ * pair and the port 0x61 read-modify-write whole.
  */
 
 namespace duetos::drivers::audio
@@ -61,6 +65,11 @@ constexpr u64 PcSpeakerComputeHpetTicks(u32 duration_ms, u64 period_fs)
 /// via the scheduler when safe and busy-waits only sub-tick remainders using
 /// overflow-safe HPET ticks. Returns false if frequency is outside range.
 bool PcSpeakerBeep(u32 freq_hz, u32 duration_ms);
+
+/// Start a tone at `freq_hz` and return at once; it sounds until
+/// `PcSpeakerStop`. Returns false (speaker untouched) if the frequency
+/// is outside range. Safe from IRQ context.
+bool PcSpeakerStart(u32 freq_hz);
 
 /// Immediate stop — kills any in-progress beep by clearing the
 /// speaker gate bits in port 0x61. Safe from IRQ context.

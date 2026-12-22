@@ -1,6 +1,7 @@
 #pragma once
 
 #include "drivers/input/input_source.h"
+#include "drivers/input/keymaps.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -55,12 +56,15 @@ void Ps2KeyboardInit();
 /// `RestartDriverDomain("drivers/input")` can cleanly re-run bring-up.
 ::duetos::core::Result<void> Ps2KeyboardShutdown();
 
-/// Re-run the full controller bring-up after an ACPI S3 resume. The
-/// platform reset powered the 8042 down and IoApicInit rebuilt the
-/// redirection table masked, so both the device dialogue and the IRQ
-/// route have to be re-established. Panics if called before the
-/// matching Init — resume is a re-entry, not an alternative entry.
-void Ps2KeyboardResume();
+/// Sleep and wake of the 8042 with both of its devices. Suspend waits for a
+/// keyboard command on the wire (well under a second) and keeps later ones
+/// back. Resume runs the full bring-up again, keyboard first (its start-up
+/// switches the mouse port off), then lets the commands through; it is also
+/// right after a sleep that was called off. Every Suspend needs one Resume,
+/// from the same task. A stopped "drivers/input" module stays stopped.
+/// Suspend sleeps; Resume also runs with interrupts off (S3).
+void Ps2InputSuspend();
+void Ps2InputResume();
 
 /// Block the calling task until at least one scan-code byte is
 /// available, then return it. If the buffer has multiple queued bytes
@@ -81,7 +85,9 @@ char Ps2KeyboardReadChar();
 /// is empty. Used by the security guard prompt to poll both COM1
 /// and the keyboard in one loop without taking the lock away from
 /// the shell reader task. Releases / modifier scancodes consume a
-/// byte and return 0 (the release is still swallowed).
+/// byte and return 0. The release of a key that the reader task saw
+/// go down is passed on to it as an injected event, so that the key
+/// does not stay down for the programs.
 char Ps2KeyboardTryReadChar();
 
 /// Non-destructive: true when the raw scan-code ring holds at least one
@@ -91,6 +97,14 @@ char Ps2KeyboardTryReadChar();
 /// leave later keys queued. Same unsynchronised head/tail read as
 /// Ps2KeyboardTryReadChar; the IRQ only ever adds bytes.
 bool Ps2KeyboardRawPending();
+
+/// While captured the scan codes belong to a prompt that polls
+/// Ps2KeyboardTryReadChar: the blocking readers (Ps2KeyboardRead and what is
+/// built on it) see an empty ring and serve injected events only. End drops
+/// what is still queued. One capture at a time (guard.cpp's g_prompt_active);
+/// USB and Bluetooth keyboards: drivers/input/hid_console.h.
+void Ps2KeyboardCaptureBegin();
+void Ps2KeyboardCaptureEnd();
 
 // ---------------------------------------------------------------
 // Higher-level KeyEvent API.
@@ -235,19 +249,34 @@ Ps2Stats Ps2KeyboardStats();
 /// injected event.
 void KeyboardInjectEvent(const KeyEvent& ev);
 
-/// Selectable scancode → ASCII keymap. Affects the PS/2
-/// translator only — xHCI HID keyboards already deliver
-/// decoded events via KeyboardInjectEvent and bypass this
-/// layout. Default is US.
-enum class KeyboardLayout : u8
-{
-    US = 0,
-    UK = 1,
-    Dvorak = 2,
-    DE = 3, // German QWERTZ — ASCII subset (umlauts collapse to base letter)
-    FR = 4, // French AZERTY — ASCII subset (accented letters collapse)
-    Colemak = 5,
-};
+/// Hand back the event just read: the next Ps2KeyboardReadEvent returns it
+/// unchanged, ahead of everything that is queued. For a prompt that finds the
+/// keyboard now belongs to someone else; KeyboardInjectEvent would put the key
+/// behind the ones typed after it. Holds one event. Call only on the task that
+/// reads the keyboard: the state has no lock.
+void KeyboardUnreadEvent(const KeyEvent& ev);
+
+/// Look at the waiting keys without waiting for one. For work that runs on the
+/// task that reads the keyboard and so keeps it from reading (a shell command,
+/// core/ctrl_c.h). Each event is shown to `wanted` once. The one it accepts is
+/// taken and the call returns true; the others are kept, in order, for the next
+/// Ps2KeyboardReadEvent.
+///
+/// Ctrl+Alt+Del is never shown to `wanted` and never dropped: the look ends
+/// there, and this call and every later one return true until the reader has
+/// read it, so that the work ends and the secure screen comes up.
+///
+/// Holds 127 events; ordinary keys after that are still shown to `wanted` and
+/// then dropped, as a full scan-code ring drops them. Call only on the task
+/// that reads the keyboard: the state has no lock.
+bool KeyboardLookAhead(bool (*wanted)(const KeyEvent&));
+
+/// Give the reader one internal wake event (kKeyNone, kKeySourceInternal) once
+/// `ticks` (at least 1) scheduler ticks have passed and it is waiting for
+/// input: whatever is queued is read first. A later call replaces an earlier
+/// one; a wake nobody needs any more is a no-op event. Call only on the task
+/// that reads the keyboard: the state has no lock.
+void KeyboardWakeReaderAfter(u64 ticks);
 
 /// Switch the active layout. Returns true if the id was
 /// known. Idempotent — repeated calls with the same id no-op.
@@ -264,12 +293,17 @@ KeyboardLayout Ps2KeyboardLayout();
 const char* Ps2KeyboardActiveLowerMap();
 const char* Ps2KeyboardActiveUpperMap();
 
-/// The 128-entry scancode -> ASCII lower / upper maps of any layout
+/// The active layout with all its levels (keymaps.h). [any context, no locks]
+const Keymap& Ps2KeyboardActiveKeymap();
+
+/// The 128-entry scancode -> ASCII lower / upper / AltGr maps of any layout
 /// the translator supports (not just the active one), so the Win32
 /// MapVirtualKeyEx surface can answer for an explicit HKL. Returns
-/// false for an unknown id and leaves the outputs untouched. The
-/// arrays are static rodata. [any context, no locks]
-bool Ps2KeyboardLayoutMaps(KeyboardLayout layout, const char** lower_out, const char** upper_out);
+/// false for an unknown id and leaves the outputs untouched. The AltGr
+/// map is nullptr for a layout without that level. The arrays are static
+/// rodata. [any context, no locks]
+bool Ps2KeyboardLayoutMaps(KeyboardLayout layout, const char** lower_out, const char** upper_out,
+                           const char** altgr_out = nullptr);
 
 /// Program the PS/2 keyboard typematic rate + delay via the 0xF3
 /// "Set Typematic Rate/Delay" command.
@@ -280,10 +314,14 @@ bool Ps2KeyboardLayoutMaps(KeyboardLayout layout, const char** lower_out, const 
 /// `delay_idx` ∈ [0..3] → initial delay before repeat starts:
 ///   0 → 250 ms, 1 → 500 ms, 2 → 750 ms, 3 → 1000 ms.
 ///
-/// Returns true if the controller ACK'd both bytes. On a USB-
-/// only system (no PS/2 controller) returns false silently —
-/// QEMU's i8042 always exists, real systems with a Legacy USB
-/// hand-off do too.
+/// Returns true when the setting is valid and queued: the "kbd-cmd" task
+/// (keyboard_leds.h) sends it, so this does not wait for the keyboard.
 bool Ps2KeyboardSetTypematic(u8 rate_idx, u8 delay_idx);
+
+/// Send the byte of command 0xF3, or the light mask of command 0xED, to the
+/// PS/2 keyboard and wait for both acknowledgements. Sleeps; for the
+/// "kbd-cmd" task only. False when there is no keyboard or it refused.
+bool Ps2KeyboardSendTypematic(u8 encoded);
+bool Ps2KeyboardSendLeds(u8 mask);
 
 } // namespace duetos::drivers::input

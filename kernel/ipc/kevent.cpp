@@ -95,6 +95,10 @@ void KEventSet(KEvent* e)
         // signaled stays true until one arrives.
         sched::CondvarSignal(&e->cv);
     }
+    // Signal before the unlock, which must be the last access: every waiter
+    // takes `inner` before it returns, and it may then drop the last
+    // reference while a caller without its own is still in here.
+    KWaitListSignal(&e->waiters);
     sched::MutexUnlock(&e->inner);
 }
 
@@ -278,16 +282,6 @@ bool KEventIsSignaled(KEvent* e)
     const bool s = e->signaled;
     sched::MutexUnlock(&e->inner);
     return s;
-}
-
-void KEventClearAutoReset(KEvent* e)
-{
-    sched::MutexLock(&e->inner);
-    if (!e->manual_reset)
-    {
-        e->signaled = false;
-    }
-    sched::MutexUnlock(&e->inner);
 }
 
 void KEventSelfTest()

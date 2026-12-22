@@ -50,6 +50,7 @@ MIN_TONE_SEC="${HDA_MIN_TONE_SEC:-0.8}"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
+source "${SCRIPT_DIR}/guest-log.sh"
 BUILD_DIR="${DUETOS_BUILD_DIR:-${REPO_ROOT}/build/${PRESET}}"
 KERNEL_ELF="${BUILD_DIR}/kernel/duetos-kernel.elf"
 OUT_DIR="${OUT_DIR:-${BUILD_DIR}/hda-audible-smoke}"
@@ -147,7 +148,7 @@ while ((SECONDS < deadline)); do
     if [[ -f "${LOG}" ]]; then
         # -o from the tag on: a fragment glued in front of the verdict on the
         # shared COM1 must not hide it, and RESULT must still start with the tag.
-        RESULT="$(grep -aoE '\[hda-tone\] (PASS|FAIL).*' "${LOG}" | tail -1 || true)"
+        RESULT="$(finished_lines "${LOG}" | grep -aoE '\[hda-tone\] (PASS|FAIL).*' | tail -1 || true)"
         if [[ -n "${RESULT}" ]]; then
             break
         fi

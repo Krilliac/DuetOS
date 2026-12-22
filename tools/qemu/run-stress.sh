@@ -4,7 +4,8 @@
 #
 # Usage:
 #   tools/qemu/run-stress.sh <mode> [secs] [workers] [mib]
-#     mode    : cpu | mem | mix | spin
+#     mode    : cpu | mem | mix | spin | sched (scheduler benchmark:
+#               `[sched-bench]` lines, secs = idle and load window)
 #     secs    : run window in seconds (default 10)
 #     workers : CPU worker count for cpu/mix (default 8)
 #     mib     : MiB to allocate for mem/mix (default 32)
@@ -19,7 +20,9 @@
 #
 # Env overrides forwarded to run.sh:
 #   DUETOS_PRESET   — build preset under build/<preset> (default x86_64-release)
-#   DUETOS_TIMEOUT  — outer wallclock cap in seconds (default secs + 30)
+#   DUETOS_TIMEOUT  — outer wallclock cap in seconds (default secs + 30;
+#                     sched: 3 * secs + 160). The guest never powers off,
+#                     so every run lasts this long: set it for a quick look
 #   DUETOS_RAM      — QEMU -m (default 512M)
 #   DUETOS_SMP      — QEMU -smp (default 4, via run.sh; set =1 for
 #                     a single-CPU regression run)
@@ -33,7 +36,7 @@ readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 if [[ $# -lt 1 ]]; then
-    echo "usage: $0 <cpu|mem|mix|spin> [secs] [workers] [mib]" >&2
+    echo "usage: $0 <cpu|mem|mix|spin|sched> [secs] [workers] [mib]" >&2
     exit 2
 fi
 
@@ -43,8 +46,8 @@ WORKERS="${3:-8}"
 MIB="${4:-32}"
 
 case "${MODE}" in
-    cpu|mem|mix|spin) ;;
-    *) echo "error: bad mode '${MODE}' (expected cpu|mem|mix|spin)" >&2; exit 2 ;;
+    cpu|mem|mix|spin|sched) ;;
+    *) echo "error: bad mode '${MODE}' (expected cpu|mem|mix|spin|sched)" >&2; exit 2 ;;
 esac
 
 PRESET="${DUETOS_PRESET:-x86_64-release}"
@@ -84,6 +87,12 @@ grub-mkrescue --compress=xz -o "${ISO_OUT}" "${ISO_STAGE}" >/dev/null 2>&1
 # Outer timeout: stress window + heap settle + boot bring-up. Bring-up
 # is the dominant cost (a few seconds on TCG); 30s is generous.
 TIMEOUT_DEFAULT=$((SECS + 30))
+if [[ "${MODE}" == sched ]]; then
+    # The benchmark (kernel/diag/sched_bench.cpp) runs three windows of SECS:
+    # idle, one hog, four hogs. Before them it waits up to 120 s for the
+    # machine to go quiet, and its wake phase takes a few seconds more.
+    TIMEOUT_DEFAULT=$((3 * SECS + 160))
+fi
 export DUETOS_TIMEOUT="${DUETOS_TIMEOUT:-${TIMEOUT_DEFAULT}}"
 export DUETOS_SMOKE_ISO="${ISO_OUT}"
 export DUETOS_PRESET="${PRESET}"
@@ -107,6 +116,13 @@ set -o pipefail
 # The sentinel is emitted exactly once by the driver-completion
 # path, so an unanchored match is unambiguous.
 if grep -q "\[stress\] done" "${SERIAL_LOG}"; then
+    # The driver prints its sentinel whatever the scheduler benchmark
+    # returned; a benchmark that could not create a worker task says
+    # "[sched-bench] INCOMPLETE" and never "[sched-bench] done".
+    if [[ "${MODE}" == "sched" ]] && ! grep -q "\[sched-bench\] done" "${SERIAL_LOG}"; then
+        echo "[run-stress] FAIL — the scheduler benchmark did not finish ('[sched-bench] done' not seen in ${SERIAL_LOG})" >&2
+        exit 1
+    fi
     echo "[run-stress] OK — stress driver completed cleanly"
     exit 0
 fi

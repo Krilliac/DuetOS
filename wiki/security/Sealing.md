@@ -141,8 +141,9 @@ the accounts RAM-only with auth's persistence block set. An admin on the
 local console can then replace the store (`unlock --auth-store`,
 `AuthReplaceUnreadableStore`), which commits `counter + 1` over it.
 
-`counter_bound` is fixed at provisioning and authenticated, and nothing
-rewrites `SEALKEY.DAT` after it is written. If the TPM refuses `NV_DefineSpace`
+`counter_bound` is fixed at provisioning and authenticated. The only later
+rewrite of `SEALKEY.DAT` during unlock is the passphrase re-wrap to a higher
+KDF cost, which keeps it unchanged. If the TPM refuses `NV_DefineSpace`
 (auth failure or NV space exhausted) the install proceeds unbound and
 every boot prints `[seal] WARNING: auth store has NO rollback protection`.
 Other TPM errors (busy, lockout, transport) provision nothing and retry
@@ -236,8 +237,8 @@ walks the root directory itself and keeps three answers apart: found,
 absent, and could-not-tell. Absent means the walk reached a real 0x00
 end-of-directory slot or a real on-disk end-of-chain marker. A failed
 cluster or FAT-sector read, a free, bad or out-of-range chain link, and a
-root chain longer than 64 clusters (`kRootChainMaxClusters`, at most
-256 KiB at the 4 KiB maximum cluster size) are all errors (locked or
+root chain longer than 64 clusters (`kRootChainMaxClusters`, 256 KiB of
+root at 4 KiB clusters) are all errors (locked or
 RAM-only), never "no key file" (which would provision over the real one) or
 "no store" (which would migrate the default accounts over an unbound store).
 The generic FAT32 walker (`WalkDirChain`) is bounded at the 2 MiB FAT
@@ -259,8 +260,9 @@ counter-bound stores, where a power cut that loses the unflushed
 closed, RAM-only until an admin replace), never on an older store.
 
 Entropy: the install root key, the passphrase salt and wrap nonce, and every
-`AUTH.DUE` nonce come only from a kernel pool a hardware RNG has seeded
-(`core::RandomIsSeeded`: CPU RDSEED/RDRAND, TPM2 GetRandom or virtio-rng;
+`AUTH.DUE` nonce come only from a kernel pool that is seeded
+(`core::RandomIsSeeded`: CPU RDSEED/RDRAND, TPM2 GetRandom, virtio-rng or
+the health-tested TSC-jitter collector;
 the TSC-seeded DRBG alone is modelable). `SealPlatform::random` returns
 false otherwise and the core refuses with `NoEntropy`, the same rule as
 `PersistenceEncode`. Provisioning draws everything before the TPM counter
@@ -285,8 +287,9 @@ each per pass so neither starves the other, never echoes, waits 60 s per
 attempt, and ends on an empty line or Ctrl-C. A COM1 line-status register
 that reads 0xFF (no UART at 0x3F8, the floating bus) is never data, so a
 machine without COM1 still answers on the keyboard. The COM1 read is
-`arch::SerialReadByteNonblocking` (the serial-input pump's own read, with
-the 0xFF test in `SerialLsrRxReady`), shared with the image guard prompt.
+`arch::SerialReadByteNonblocking` (with the 0xFF test in `SerialLsrRxReady`),
+shared with the image guard prompt. It passes through the same receive ring as
+the serial-input pump's read; a ring slot is wiped when its byte is taken.
 Keys buffered before the prompt are flushed until the PS/2 ring is empty
 (`Ps2KeyboardRawPending`), so a key release in the queue does not stop
 the flush and leave later keys to leak into the passphrase.
@@ -305,7 +308,10 @@ boot`.
   back to `RandomCollectJitter()` (`kernel/util/random_jitter.cpp`); if
   its TSC jitter fails the SP 800-90B health tests (coarse or virtualized
   TSC), it stays unseeded and accounts stay RAM-only until a boot-loader
-  RNG handoff lands.
+  RNG handoff lands. The collector runs ahead of `AuthInit` (so the
+  first-boot password draws on it), before the timer and scheduler are up;
+  if that run is refused it is retried once before the deferred seals. The
+  password drawn after a refused run stays flagged weak.
 - GAP: only a PS/2 (or i8042-emulated) keyboard or COM1 can answer the
   passphrase prompt, and only that keyboard can confirm a re-provision: USB
   HID is not up at this boot stage. A USB-only TPM-less machine times out to
@@ -366,9 +372,11 @@ boot`.
   host-test fake; the swtpm two-boot QEMU test the design calls for has
   not run (swtpm missing on the dev host) - run it before relying on a
   TPM install.
-- GAP: PCR 10 covers the kernel image, so a kernel update fails the TPM
-  unseal until the update path re-seals (later sealing slice); the boot
-  then runs RAM-only with the store kept.
+- GAP: PCR 10 holds the kernel's own build identity (git hash and branch),
+  reported by the kernel itself. An update to another commit fails the
+  unseal until the update path re-seals; the boot then runs RAM-only with
+  the store kept. It does not hash the kernel file, so a modified kernel
+  that reports the same identity still unseals.
 - The 60 s prompt busy-waits on the boot task; the soft-lockup watchdog
   may WARN while it waits.
 - The unbound-install warning is printed at every boot by the kernel,

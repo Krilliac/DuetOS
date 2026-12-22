@@ -55,6 +55,18 @@ class DormantServiceContract(unittest.TestCase):
             # Declared after the engine self-check, before parking.
             self.assertLess(source.index("duet_service_mark_dormant("), source.index("ParkWithoutEndpoint();"))
 
+    def test_parked_services_neither_tick_nor_hold_their_engine(self) -> None:
+        # A service that serves nothing waits in the kernel for good (no
+        # one-second timer wake-ups) and returns its engine storage first.
+        for service in ("serviced", "execd", "displayd"):
+            source = strip_comments(read(f"userland/native-apps/{service}/{service}.c"))
+            self.assertNotIn("duet_sleep_ms", source, service)
+            self.assertIn("duet_park_forever();", source, service)
+            allocations = source.count("duet_vm_alloc_rw(")
+            self.assertGreaterEqual(allocations, 1, service)
+            self.assertEqual(source.count("duet_vm_free("), allocations, service)
+            self.assertLess(source.rindex("duet_vm_free("), source.rindex("ParkWithoutEndpoint();"), service)
+
     def test_serving_service_marks_ready_only_after_it_can_serve(self) -> None:
         netd = strip_comments(read("userland/native-apps/netd/netd.c"))
         self.assertNotIn("duet_service_mark_dormant", netd)

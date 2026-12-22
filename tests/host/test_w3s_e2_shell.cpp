@@ -43,6 +43,7 @@
 #include "security/login.h"
 #include "shell/shell.h"
 #include "shell/shell_internal.h"
+#include "shell/shell_interrupt.h"
 #include "shell/shell_secret_line.h"
 #include "sync/spinlock.h"
 
@@ -295,8 +296,22 @@ void WriteU64Hex(u64 v, u32)
 {
     g_w3_console += std::to_string(v);
 }
+// What the running command does about Ctrl+C: nothing, poll it, or get one from another task first.
+enum class W3Run
+{
+    Ignores,
+    Polls,
+    Interrupted,
+};
+W3Run g_w3_run = W3Run::Ignores;
+bool g_w3_run_stopped = false;
+
 void Dispatch(char* line)
 {
+    if (g_w3_run == W3Run::Interrupted)
+        duetos::core::ShellInterrupt();
+    if (g_w3_run != W3Run::Ignores)
+        g_w3_run_stopped = duetos::core::ShellInterruptRequested();
     ++g_w3_dispatch_calls;
     g_w3_last_dispatched = (line != nullptr) ? line : "";
     g_w3_last_dispatch_channel = duetos::core::AuthTaskChannelOr(1u, duetos::core::AuthChannel::Local);
@@ -333,6 +348,14 @@ bool RequireAdmin(const char* cmd)
 #include "w3s_e2_checkpoint_list.inc"
 #include "w3s_e2_checkpoint_verify.inc"
 } // namespace duetos::core::shell::internal
+
+namespace duetos::drivers::video
+{
+void ConsoleWriteln(const char* s) // shell_interrupt.cpp's "^C"
+{
+    duetos::core::shell::internal::ConsoleWriteln(s);
+}
+} // namespace duetos::drivers::video
 
 // ---------------------------------------------------------------------------
 // The live shell state ShellHistorySecureWipe reaches through LiveSessionView
@@ -2289,10 +2312,39 @@ void TestL07PasteNeverSubmits()
     video::WindowClipboardClear();
 }
 
+// Ctrl+C at an idle prompt, or typed during a run that the keyboard reader itself was busy with, is over when the next
+// line is submitted: it must not stop that line's command. One that arrives while a command runs still does.
+void TestStaleInterruptDoesNotStopTheNextLine()
+{
+    using namespace duetos::core;
+    const auto run = [](sh::W3Run how)
+    {
+        ResetLocalLine();
+        sh::g_w3_run = how;
+        sh::g_w3_run_stopped = false;
+        ShellSubmit();
+        EXPECT_EQ(sh::g_w3_dispatch_calls, 1u);
+        sh::g_w3_run = sh::W3Run::Ignores;
+        return sh::g_w3_run_stopped;
+    };
+    ShellInterruptLine();
+    EXPECT_FALSE(run(sh::W3Run::Polls));
+    ShellInterrupt();
+    EXPECT_FALSE(run(sh::W3Run::Polls));
+    EXPECT_TRUE(run(sh::W3Run::Interrupted));
+    EXPECT_FALSE(run(sh::W3Run::Polls));
+    // One that a command did not look at does not reach the next one either.
+    (void)run(sh::W3Run::Ignores);
+    ShellInterrupt();
+    (void)run(sh::W3Run::Ignores);
+    EXPECT_FALSE(run(sh::W3Run::Polls));
+}
+
 } // namespace
 
 int main()
 {
+    TestStaleInterruptDoesNotStopTheNextLine();
     TestCheckpointListVerifyAdminOnly();
     TestHistorySecureWipeAllSessions();
     TestWipeScrubsConsoleOutputAndClosedSlotResidue();

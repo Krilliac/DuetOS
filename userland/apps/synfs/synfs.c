@@ -338,7 +338,37 @@ void _start(void)
     report_rc("link(HELLO.TXT,HELLO.LNK)", sc2(86, (u64) "HELLO.TXT", (u64) "HELLO.LNK"));
     report_rc("symlink(HELLO.TXT,HELLO.SLK)", sc2(88, (u64) "HELLO.TXT", (u64) "HELLO.SLK"));
 
-    // === flock + fcntl record locks (PendingCreate, two OFDs, dup/close, fork, zombie) ===
+    // === open(O_CREAT) makes the file at once, before any write ===
+    {
+        const char* path = "SYNFS.NEW";
+        const char* why = 0;
+        unsigned char st[144];
+        sc1(87 /*unlink*/, (u64)path);
+        i64 fd = sc3(2 /*open*/, (u64)path, 0xC1 /*O_WRONLY|O_CREAT|O_EXCL*/, 0644);
+        if (fd < 0)
+            why = "open";
+        else if (sc3(2, (u64)path, 0xC1, 0644) != -17 /*-EEXIST*/)
+            why = "second-excl";
+        else if (sc1(3 /*close*/, (u64)fd) != 0)
+            why = "close";
+        else if (sc2(4 /*stat*/, (u64)path, (u64)st) != 0)
+            why = "stat";
+        else if (sc3(2, (u64) "SYNFS.NIL/X", 0x41 /*O_WRONLY|O_CREAT*/, 0644) != -2 /*-ENOENT*/)
+            why = "no-parent";
+        sc1(87, (u64)path);
+        if (why == 0)
+        {
+            TAG("[synfs] creat PASS\n");
+        }
+        else
+        {
+            TAG("[synfs] creat FAIL ");
+            TAG(why);
+            TAG("\n");
+        }
+    }
+
+    // === flock + fcntl record locks (empty file, two OFDs, dup/close, fork, zombie) ===
     {
         struct synfs_flock
         {
@@ -355,9 +385,9 @@ void _start(void)
         const char* why = "ok";
         sc1(87 /*unlink*/, (u64)lock_path);
         i64 a = sc6(257, (u64)-100, (u64)lock_path, 0x42 /*O_RDWR|O_CREAT*/, 0644, 0, 0);
-        /* Lock while FAT32 entry is still PendingCreate (vfs_object == 0), then
-         * write 1 byte to materialize it so the second open sees the slot identity. */
-        i64 pending_lock_rc = (a >= 0) ? sc2(73 /*flock*/, (u64)a, 2 /*LOCK_EX*/) : -1;
+        /* Lock the empty file, then write: the first write gives it a cluster
+         * and must not change what the lock is on. */
+        i64 empty_lock_rc = (a >= 0) ? sc2(73 /*flock*/, (u64)a, 2 /*LOCK_EX*/) : -1;
         if (a >= 0)
             (void)sc3(1 /*write*/, (u64)a, (u64) "x", 1);
         i64 b = sc6(257, (u64)-100, (u64)lock_path, 0x02 /*O_RDWR*/, 0, 0, 0);
@@ -372,7 +402,7 @@ void _start(void)
             ok = 0;
             why = "open";
         }
-        else if (pending_lock_rc != 0)
+        else if (empty_lock_rc != 0)
         {
             ok = 0;
             why = "ex-a";
@@ -381,9 +411,9 @@ void _start(void)
         {
             if (sc2(73, (u64)b, 6 /*LOCK_EX|LOCK_NB*/) != -11 /*-EAGAIN*/)
             {
-                TAG("[synfs] flock FAIL pending-create\n");
+                TAG("[synfs] flock FAIL empty-file\n");
                 ok = 0;
-                why = "pending-create";
+                why = "empty-file";
                 /* b acquired LOCK_EX above; unlock it before re-locking via a. */
                 (void)sc2(73, (u64)b, 8 /*LOCK_UN*/);
                 (void)sc2(73, (u64)a, 2 /*LOCK_EX*/);

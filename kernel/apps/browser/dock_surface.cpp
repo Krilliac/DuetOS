@@ -40,6 +40,18 @@ Rect ClampFloatToClient(const Rect& r, const Rect& client)
     return Rect{x, y, w, h};
 }
 
+// Between screen coordinates and DockSurface::floatRect's, which count from
+// the client's top-left corner. `r` lies inside `client` for the first.
+Rect ToClientSpace(const Rect& r, const Rect& client)
+{
+    return Rect{r.x - client.x, r.y - client.y, r.w, r.h};
+}
+
+Rect ToScreenSpace(const Rect& r, const Rect& client)
+{
+    return Rect{r.x + client.x, r.y + client.y, r.w, r.h};
+}
+
 void AppendUint(char* out, u32 cap, u32* pos, u32 val)
 {
     if (out == nullptr || pos == nullptr || *pos + 1u >= cap)
@@ -230,7 +242,7 @@ void DockSurface::ResizeDockedByDelta(const Rect& client, duetos::i32 deltaPx)
 Rect DockSurface::SurfaceRect(const Rect& client) const
 {
     if (mode == DockMode::Floating)
-        return floatRect;
+        return ClampFloatToClient(ToScreenSpace(floatRect, client), client);
 
     if (mode == DockMode::Docked)
         return DockedRectForEdge(client, edge);
@@ -277,7 +289,7 @@ void DockSurface::Summon(const Rect& client)
         const u32 h = client.h * kDockBottomPct / 100;
         const u32 x = (client.w > w + 16) ? client.x + client.w - w - 16 : client.x;
         const u32 y = (client.h > h + 16) ? client.y + client.h - h - 16 : client.y;
-        floatRect = Rect{x, y, w, h};
+        floatRect = ToClientSpace(Rect{x, y, w, h}, client);
     }
     mode = DockMode::Floating;
 }
@@ -300,11 +312,7 @@ void DockSurface::SummonWithSize(const Rect& client, u32 widthPct, u32 heightPct
             h = client.h;
         const u32 x = (client.w > w + 12u) ? (client.x + client.w - w - 12u) : client.x;
         const u32 y = (client.h > h + 12u) ? (client.y + client.h - h - 12u) : client.y;
-        floatRect = ClampFloatToClient(Rect{x, y, w, h}, client);
-    }
-    else
-    {
-        floatRect = ClampFloatToClient(floatRect, client);
+        floatRect = ToClientSpace(ClampFloatToClient(Rect{x, y, w, h}, client), client);
     }
     mode = DockMode::Floating;
 }
@@ -332,16 +340,15 @@ void DockSurface::ToggleDockFloat(const Rect& client, DockEdge preferredEdge)
         mode = DockMode::Docked;
         return;
     }
-    // Docked -> Floating: restore previous floatRect (clamped) or create default.
+    // Docked -> Floating: the previous floatRect, or a default one.
     if (floatRect.w == 0u || floatRect.h == 0u)
     {
         const u32 w = client.w * kDockSidePct / 100u;
         const u32 h = client.h * kDockBottomPct / 100u;
         const u32 x = (client.w > w + 16u) ? (client.x + client.w - w - 16u) : client.x;
         const u32 y = (client.h > h + 16u) ? (client.y + client.h - h - 16u) : client.y;
-        floatRect = Rect{x, y, w, h};
+        floatRect = ToClientSpace(Rect{x, y, w, h}, client);
     }
-    floatRect = ClampFloatToClient(floatRect, client);
     mode = DockMode::Floating;
 }
 
@@ -360,8 +367,11 @@ void DockSurface::DragUpdate(const Rect& client, u32 cx, u32 cy)
     // A floating surface tracks the cursor (grabbed at its header).
     if (mode == DockMode::Floating)
     {
-        const u32 w = floatRect.w ? floatRect.w : client.w * kDockSidePct / 100;
-        const u32 h = floatRect.h ? floatRect.h : client.h * kDockBottomPct / 100;
+        // What is on screen is what the pointer holds: the clamped size.
+        const u32 fullW = floatRect.w ? floatRect.w : client.w * kDockSidePct / 100;
+        const u32 fullH = floatRect.h ? floatRect.h : client.h * kDockBottomPct / 100;
+        const u32 w = (fullW < client.w) ? fullW : client.w;
+        const u32 h = (fullH < client.h) ? fullH : client.h;
         i64 nx = static_cast<i64>(cx) - static_cast<i64>(w) / 2;
         i64 ny = static_cast<i64>(cy) - 8;
         const i64 maxX = static_cast<i64>(client.x) + static_cast<i64>(client.w) - static_cast<i64>(w);
@@ -374,7 +384,7 @@ void DockSurface::DragUpdate(const Rect& client, u32 cx, u32 cy)
             nx = (maxX < static_cast<i64>(client.x)) ? client.x : maxX;
         if (ny > maxY)
             ny = (maxY < static_cast<i64>(client.y)) ? client.y : maxY;
-        floatRect = Rect{static_cast<u32>(nx), static_cast<u32>(ny), w, h};
+        floatRect = ToClientSpace(Rect{static_cast<u32>(nx), static_cast<u32>(ny), fullW, fullH}, client);
     }
 }
 
@@ -391,7 +401,7 @@ void DockSurface::DragEnd(const Rect& client)
         // Released in the middle while docked — pop back to a centred float.
         const u32 w = client.w * kDockSidePct / 100;
         const u32 h = client.h * kDockBottomPct / 100;
-        floatRect = Rect{client.x + (client.w - w) / 2, client.y + (client.h - h) / 2, w, h};
+        floatRect = Rect{(client.w - w) / 2, (client.h - h) / 2, w, h};
         mode = DockMode::Floating;
     }
     hoverEdge = DockEdge::None;
@@ -600,6 +610,174 @@ void FormatDownloadBytes(u32 bytes, char* out, u32 cap)
     AppendLit(out, cap, &pos, ".");
     AppendUint(out, cap, &pos, tenth);
     AppendLit(out, cap, &pos, " MB");
+}
+
+// ---------------------------------------------------------------------------
+// Interactive Assistant (`✦ Ask`) dock panel layout & hit-testing.
+// ---------------------------------------------------------------------------
+
+Rect AssistantChipBarRect(const Rect& surface)
+{
+    const u32 topOffset = 1u + kDockHeaderH;
+    if (surface.w < 48u || surface.h <= topOffset + kAssistantInputBarH + kAssistantChipBarH + 8u)
+    {
+        return Rect{0u, 0u, 0u, 0u};
+    }
+    return Rect{surface.x + 6u, surface.y + topOffset + 3u, surface.w - 12u, kAssistantChipBarH - 4u};
+}
+
+Rect AssistantChipRect(const Rect& surface, u32 chipIndex)
+{
+    if (chipIndex >= kAssistantChipCount)
+    {
+        return Rect{0u, 0u, 0u, 0u};
+    }
+    const Rect bar = AssistantChipBarRect(surface);
+    constexpr u32 kGap = 4u;
+    const u32 totalGap = (kAssistantChipCount - 1u) * kGap;
+    if (bar.w < kAssistantChipCount * 20u + totalGap || bar.h == 0u)
+    {
+        return Rect{0u, 0u, 0u, 0u};
+    }
+    const u32 usable = bar.w - totalGap;
+    const u32 baseW = usable / kAssistantChipCount;
+    const u32 x = bar.x + chipIndex * (baseW + kGap);
+    const u32 w = (chipIndex + 1u == kAssistantChipCount) ? (bar.x + bar.w - x) : baseW;
+    return Rect{x, bar.y, w, bar.h};
+}
+
+Rect AssistantInputPillRect(const Rect& surface)
+{
+    const u32 topOffset = 1u + kDockHeaderH;
+    if (surface.w < 48u || surface.h <= topOffset + kAssistantInputBarH + 8u)
+    {
+        return Rect{0u, 0u, 0u, 0u};
+    }
+    return Rect{surface.x + 6u, surface.y + surface.h - kAssistantInputBarH - 4u, surface.w - 12u,
+                kAssistantInputBarH - 2u};
+}
+
+Rect AssistantSendBtnRect(const Rect& surface)
+{
+    const Rect pill = AssistantInputPillRect(surface);
+    if (pill.w < 104u || pill.h <= 6u)
+    {
+        return Rect{0u, 0u, 0u, 0u};
+    }
+    constexpr u32 kBtnW = 34u;
+    return Rect{pill.x + pill.w - kBtnW - 3u, pill.y + 3u, kBtnW, pill.h - 6u};
+}
+
+Rect AssistantTranscriptRect(const Rect& surface)
+{
+    const u32 topOffset = 1u + kDockHeaderH;
+    if (surface.w <= 12u || surface.h <= topOffset + 12u)
+    {
+        return Rect{0u, 0u, 0u, 0u};
+    }
+    const Rect chips = AssistantChipBarRect(surface);
+    const Rect input = AssistantInputPillRect(surface);
+    const u32 top = (chips.w > 0u) ? (chips.y + chips.h + 4u) : (surface.y + topOffset + 4u);
+    const u32 bot = (input.w > 0u) ? ((input.y > 4u) ? (input.y - 4u) : input.y)
+                                   : ((surface.y + surface.h > 4u) ? (surface.y + surface.h - 4u) : surface.y);
+    if (bot <= top || (bot - top) < kAssistantLineH)
+    {
+        return Rect{0u, 0u, 0u, 0u};
+    }
+    return Rect{surface.x + 6u, top, surface.w - 12u, bot - top};
+}
+
+Rect AssistantScrollbarRect(const Rect& surface, bool hasOverflow)
+{
+    if (!hasOverflow)
+    {
+        return Rect{0u, 0u, 0u, 0u};
+    }
+    const Rect tr = AssistantTranscriptRect(surface);
+    if (tr.w < 36u || tr.h < kAssistantLineH)
+    {
+        return Rect{0u, 0u, 0u, 0u};
+    }
+    return Rect{tr.x + tr.w - 8u, tr.y, 8u, tr.h};
+}
+
+u32 AssistantVisibleLines(const Rect& surface)
+{
+    const Rect tr = AssistantTranscriptRect(surface);
+    if (tr.w == 0u || tr.h < kAssistantLineH)
+    {
+        return 0u;
+    }
+    return tr.h / kAssistantLineH;
+}
+
+u32 AssistantMaxCharsPerLine(const Rect& surface, bool hasOverflow)
+{
+    const Rect tr = AssistantTranscriptRect(surface);
+    const u32 sbW = hasOverflow ? 10u : 0u;
+    constexpr u32 kBubblePadX = 14u;
+    if (tr.w <= sbW + kBubblePadX + 8u)
+    {
+        return 0u;
+    }
+    return (tr.w - sbW - kBubblePadX) / 8u;
+}
+
+AssistantHit AssistantHitTest(const DockSurface& dock, const Rect& client, u32 cx, u32 cy, bool hasScrollOverflow)
+{
+    const DockHeaderHit hh = dock.HitTestSurface(client, cx, cy);
+    if (hh == DockHeaderHit::None)
+    {
+        return AssistantHit{};
+    }
+    if (hh == DockHeaderHit::Close)
+    {
+        return AssistantHit{AssistantHitKind::Close, 0u};
+    }
+    if (hh == DockHeaderHit::ToggleDock)
+    {
+        return AssistantHit{AssistantHitKind::ToggleDock, 0u};
+    }
+    if (hh == DockHeaderHit::DragBar)
+    {
+        return AssistantHit{AssistantHitKind::DragBar, 0u};
+    }
+
+    const Rect surf = dock.SurfaceRect(client);
+    for (u32 i = 0u; i < kAssistantChipCount; ++i)
+    {
+        const Rect cr = AssistantChipRect(surf, i);
+        if (cr.w > 0u && cr.Contains(cx, cy))
+        {
+            return AssistantHit{AssistantHitKind::Chip, i};
+        }
+    }
+
+    const Rect sendBtn = AssistantSendBtnRect(surf);
+    if (sendBtn.w > 0u && sendBtn.Contains(cx, cy))
+    {
+        return AssistantHit{AssistantHitKind::SendBtn, 0u};
+    }
+
+    const Rect pill = AssistantInputPillRect(surf);
+    if (pill.w > 0u && pill.Contains(cx, cy))
+    {
+        return AssistantHit{AssistantHitKind::InputBox, 0u};
+    }
+
+    const Rect sb = AssistantScrollbarRect(surf, hasScrollOverflow);
+    if (sb.w > 0u && sb.Contains(cx, cy))
+    {
+        return AssistantHit{AssistantHitKind::Scrollbar, 0u};
+    }
+
+    const Rect tr = AssistantTranscriptRect(surf);
+    if (tr.w > 0u && tr.Contains(cx, cy))
+    {
+        return AssistantHit{AssistantHitKind::Transcript, 0u};
+    }
+
+    return AssistantHit{AssistantHitKind::Body, 0u};
 }
 
 } // namespace duetos::apps::browser

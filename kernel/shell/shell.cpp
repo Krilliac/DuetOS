@@ -106,6 +106,7 @@
 #include "crypto/wipe.h"
 #include "shell/shell_depth.h"
 #include "shell/shell_internal.h"
+#include "shell/shell_interrupt.h"
 #include "shell/shell_pipe.h"
 #include "shell/shell_secret_line.h"
 #include "sync/spinlock.h"
@@ -614,7 +615,9 @@ void ShellSubmit()
         Prompt();
         return;
     }
+    ShellInterruptLineBegin();
     Dispatch(line);
+    ShellInterruptLineEnd();
     if (bound_here)
         duetos::core::AuthTaskChannelUnbind(task_id);
     // Every line, not only secret-carrying ones: 256 bytes, once per Enter.
@@ -791,18 +794,14 @@ void ShellHistoryNext()
 // CompletePath + the CompleteCandidate / CompleteCollector
 // helpers + kCompleteMax all moved to shell_complete.cpp,
 // alongside the public ShellTabComplete entry point.
-void ShellInterrupt()
-{
-    g_interrupt = true;
-}
-
 void ShellInterruptLine()
 {
     // Discard any partially-typed input and show "^C" on the current
     // line, then draw a fresh prompt — readline / bash Ctrl+C
-    // behaviour. Also latches g_interrupt so a command that happens
-    // to start executing in the same tick also sees the signal.
-    g_interrupt = true;
+    // behaviour. Also latches g_interrupt so a command that runs on
+    // another task (COM1, drsh) sees the signal. The next line does
+    // not: ShellSubmit drops an older one.
+    __atomic_store_n(&g_interrupt, true, __ATOMIC_RELEASE);
     // Drop the line AND its origin mark in one g_history_lock hold, mark
     // first. COM1 edits never take g_history_lock, so one can land anywhere
     // inside the hold; clearing the mark after the drop let a complete edit
@@ -841,16 +840,6 @@ void ShellInterruptLine()
     ConsoleWriteln("^C");
     g_redraw_suppressed = false;
     Prompt();
-}
-
-bool ShellInterruptRequested()
-{
-    if (g_interrupt)
-    {
-        g_interrupt = false;
-        return true;
-    }
-    return false;
 }
 
 // The active session was closed externally and the mux fell back to session

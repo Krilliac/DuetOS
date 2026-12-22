@@ -16,6 +16,11 @@ namespace duetos::arch
 struct TrapFrame; // forward decl; defined in kernel/arch/x86_64/traps.h
 }
 
+namespace duetos::cpu
+{
+struct SchedCpuCounters; // forward decl; defined in kernel/cpu/percpu.h
+}
+
 namespace duetos::core
 {
 struct Process;        // forward decl; defined in kernel/proc/process.h
@@ -288,6 +293,10 @@ bool SchedCurrentTaskKillPending();
 /// Per-thread Linux blocked signal mask accessors (atomic acquire/release).
 u64 SchedLinuxSigBlocked(const Task* task);
 void SchedLinuxSigBlockedStore(Task* task, u64 mask);
+/// Per-thread clear_child_tid user pointer (set_tid_address,
+/// CLONE_CHILD_CLEARTID; 0 = none). Only the owning thread touches it.
+u64 SchedLinuxClearChildTid(const Task* task);
+void SchedLinuxClearChildTidStore(Task* task, u64 user_ptr);
 /// Per-thread saved blocked mask for rt_sigsuspend / ppoll / pselect6 / epoll_pwait.
 u64 SchedLinuxSigSavedBlocked(const Task* task);
 void SchedLinuxSigSavedBlockedStore(Task* task, u64 mask);
@@ -443,6 +452,25 @@ class ScopedSyscallServiceAccounting
     Task* task_;
 };
 
+/// RAII scope around a kernel prompt that a task shows for the user and waits
+/// on without blocking (security/guard.cpp, PromptUser): the time is the
+/// user's, so timer ticks are charged neither to the process's CPU budget nor
+/// to its utime / stime or cgroup. The task's own `ticks_run` and time slice go
+/// on. Owning task only; nests; inert for kernel-only tasks. Nothing the
+/// program chose may run inside it.
+class ScopedPromptWait
+{
+  public:
+    ScopedPromptWait();
+    ~ScopedPromptWait();
+
+    ScopedPromptWait(const ScopedPromptWait&) = delete;
+    ScopedPromptWait& operator=(const ScopedPromptWait&) = delete;
+
+  private:
+    Task* task_;
+};
+
 /// User / system CPU ticks of the current task (0 for kernel-only tasks).
 void SchedCurrentTaskCpuTicks(u64* utime_out, u64* stime_out);
 
@@ -533,6 +561,12 @@ void Schedule();
 /// Flag set by the timer IRQ (or any preemption source) to request that
 /// the IRQ dispatcher call Schedule() before iretq.
 void SetNeedResched();
+
+/// Last step of every CPU's timer tick: request a scheduler pass if one could
+/// change what the CPU runs (sched_load_policy.h, TickWantsPass). Timer IRQ
+/// context, no locks; reads peers' queue lengths without one, so an answer can
+/// be one tick late.
+void SchedTickRequestPass();
 bool TakeNeedResched(); // read-and-clear
 
 /// Timer IRQ hook. Called exactly once per timer tick from interrupt
@@ -778,6 +812,10 @@ enum class AffinityResult : u8
     InvalidMask,
 };
 
+/// CPU the task was last placed on or ran on, ~0 if there is no such live task.
+/// A snapshot: the task may move as soon as this returns.
+u32 SchedLastCpuByTid(u64 target_tid);
+
 /// Set/get affinity by immutable TID while holding the scheduler lifetime
 /// lock across lookup and Task access. The setter intersects `mask` with
 /// online CPUs and returns InvalidMask if the effective set is empty. The
@@ -834,6 +872,12 @@ void DumpCurrentTaskSyscallTrail();
 /// reads). Called from kernel_main alongside the other diag
 /// self-tests when DUETOS_BOOT_SELFTESTS is on.
 void SyscallTrailSelfTest();
+
+/// Read the final CPU topology into the sets wake placement works with (threads
+/// of one core, clusters, E-cores). Call once, on the boot CPU, right after
+/// cpu::TopologyAssignClusters. Takes g_sched_lock. Until then every CPU is
+/// treated as a core of its own.
+void SchedPlacementInit();
 
 /// Boot-time check: verify the periodic-balance decision function
 /// against synthetic per-CPU queue lengths. Saves and restores
@@ -976,6 +1020,36 @@ void SchedReaperRaceSelfTest();
 /// VirtualBox boot.
 void SchedApTickSelfTest();
 
+/// Boot self-test: active balancing on the application processors, with real
+/// tasks. Passes when every online CPU ran a periodic pass within 40 ticks, a
+/// forced request was consumed by every CPU, and a busy AP pulled a task from a
+/// busier peer. Sleeps; needs SMP online (Phase::Userland). Non-panicking;
+/// emits one `[sched-apbalance-selftest] PASS`/`FAIL`/`SKIP` line.
+void SchedApBalanceSelfTest();
+
+/// Which CPUs could take a wake right now, bit N = CPU N, read in one step under
+/// g_sched_lock. `*marked` is the set wake placement uses. `*halted` is worked
+/// out afresh from what each CPU runs and has queued, to check the first
+/// against. A CPU whose queued task was just stolen is halted but not marked
+/// until its next scheduler pass. Diagnostic; both pointers must be non-null.
+void SchedIdleCpuSnapshot(u32* marked, u32* halted);
+
+/// Boot self-test: a task woken by a busy CPU goes to an idle one instead of
+/// waiting behind the waker. Same context and verdict rules as above;
+/// `[sched-wakeidle-selftest]`, SKIPs below 3 CPUs.
+void SchedWakeIdleSelfTest();
+
+/// Boot self-test: the timer tick does not enter the scheduler while one task
+/// has a CPU to itself, and still shares the CPU evenly between two.
+/// Same context and verdict rules; `[sched-tickpass-selftest]`.
+void SchedTickPassSelfTest();
+
+/// Boot self-test: a task that polls with SchedYield on an idle machine rests
+/// between two looks instead of hopping to another idle CPU and running on.
+/// Same context and verdict rules; `[sched-yieldrest-selftest]`, SKIPs below
+/// 3 CPUs.
+void SchedYieldRestSelfTest();
+
 /// Verifies the MWAIT-idle feature gate: the cached MONITOR
 /// feature bit must agree with a fresh CPUID.1:ECX[3], and
 /// CpuInfo must be initialised. Emits one
@@ -1102,6 +1176,11 @@ bool SchedStatsLatestSample(SchedStatsSample* out);
 /// returns false, to build a per-core display.
 bool SchedStatsReadCpu(u32 cpu_id, u64* total_ticks, u64* idle_ticks);
 
+/// Copy CPU `cpu_id`'s lifetime scheduler event counts into `*out`. Same
+/// return value and staleness rules as SchedStatsReadCpu: false (and `*out`
+/// untouched) for an unknown CPU, no lock, a peer's count may be one behind.
+bool SchedCpuCountersRead(u32 cpu_id, cpu::SchedCpuCounters* out);
+
 /// Runtime power/performance bias for the scheduler. A hint, not a
 /// correctness input: it only scales how often the *active* load
 /// balancer fires (PowerSave balances less aggressively → fewer
@@ -1143,6 +1222,10 @@ const char* SchedPowerBiasName(PowerBias b);
 /// store); safe from any task context.
 void SchedRequestActiveBalance();
 
+/// CPUs that still owe the pass asked for by SchedRequestActiveBalance (bit N =
+/// CPU N). Diagnostics only.
+u32 SchedActiveBalancePending();
+
 // `SchedTaskInfo::abi` values. A u8 rather than an enum class so the
 // struct's layout stays a plain POD snapshot (it is memcpy'd into
 // display rows by every consumer).
@@ -1165,6 +1248,10 @@ struct SchedTaskInfo
     // creation. Divide by `SchedTotalTicks()` for a since-boot
     // CPU-%; a `top`-style periodic delta is built by the shell.
     u64 ticks_run;
+    // Times this task was woken from a sleep or a wait since creation
+    // (timer expiry, explicit wake or cancellation). The heartbeat turns
+    // two snapshots into the per-task idle wake-up rate.
+    u64 wakeups;
     // Owning process's pid, or 0 if this is a kernel-only task
     // (the boot task, idle, workers, the keyboard reader, etc.).
     // Lets `dbg ps` walk SchedEnumerate + dedupe by pid instead of
@@ -1189,12 +1276,11 @@ struct SchedTaskInfo
     u32 mapped_pages;
 };
 
-/// Enumerate every known task — runqueues (Normal + Idle),
-/// sleep queue, zombie list, and the currently-running task.
-/// `cb` is invoked once per task with a snapshot; safe to call
-/// Console* / printf-equivalents from inside the callback.
-/// Internally brackets the walk with CLI to protect against
-/// the timer tick mutating the lists mid-visit.
+/// Enumerate every task in the registry, the currently-running one
+/// first. `cb` is invoked once per task with a snapshot. It runs
+/// under g_sched_lock, so it must copy and return: no blocking, no
+/// re-entry into the scheduler. The shell's `ps`, `top` and `inspect
+/// threads` still print from the callback; do not add another.
 using SchedEnumCb = void (*)(const SchedTaskInfo& info, void* cookie);
 void SchedEnumerate(SchedEnumCb cb, void* cookie);
 
@@ -1422,8 +1508,8 @@ void SchedStartReaper();
 
 /// Spawn the per-CPU idle task. On the BSP, call once after SchedInit
 /// so the runqueue is never empty when the boot task (or any other
-/// task) blocks. The idle task does `sti; hlt` forever — it consumes
-/// no CPU while halted, but its presence on the runqueue means
+/// task) blocks. The idle task loops on IdleEnter() (sched/idle.h),
+/// which waits in HLT or MWAIT; its presence on the runqueue means
 /// Schedule() always has a fallback to pick. On SMP, each AP's
 /// bring-up will call this again with a distinct `name` per CPU.
 void SchedStartIdle(const char* name);
@@ -1456,6 +1542,9 @@ struct WaitQueue
 {
     Task* head;
     Task* tail;
+    /// Set by a waiter whose wait is as long as what it waits for (a process
+    /// to exit, nothing at all): the hung-task detector skips it.
+    bool idle_wait = false;
 };
 
 /// Result from a result-bearing cancellable wait-queue operation. The shared
@@ -1501,6 +1590,18 @@ bool WaitQueueBlockIfSequenceUnchanged(WaitQueue* wq, const u64* sequence, u64 o
 /// Relative durations above INT64_MAX are clamped so signed modular
 /// comparison cannot reinterpret them as already expired.
 bool WaitQueueBlockTimeout(WaitQueue* wq, u64 ticks);
+
+/// Timed form of WaitQueueBlockIfSequenceUnchanged, for kernel waits that keep
+/// a timeout as a backstop (driver command completions). Same contract: the
+/// caller snapshots `*sequence` BEFORE its last look at the predicate, and
+/// every producer publishes the new sequence before it wakes `wq`, so a wake
+/// sent between that look and the enqueue is seen here as SequenceChanged
+/// instead of being lost until the timeout. Returns SequenceChanged (never
+/// blocked), Woken, or TimedOut (`ticks` elapsed; `ticks == 0` yields once).
+/// Not cancellable. Owns interrupt save/restore; callable from task context
+/// outside a critical section. Durations above INT64_MAX are clamped.
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeout(WaitQueue* wq, const u64* sequence, u64 observed_sequence,
+                                                              u64 ticks);
 
 /// Result-bearing counterparts for user-visible operations that can unwind
 /// retained references after cancellation. These APIs own interrupt
@@ -1597,6 +1698,11 @@ void MutexLock(Mutex* m);
 void MutexUnlock(Mutex* m);
 /// Non-blocking acquire. Returns true on success, false if already held.
 bool MutexTryLock(Mutex* m);
+/// Take all `count` mutexes in one scheduler-lock transaction, or none.
+/// Never blocks and never leaves a partial set behind, so two callers that
+/// want overlapping sets cannot livelock. The entries must be distinct and
+/// none may be owned by the caller. O(count) under g_sched_lock.
+bool MutexTryLockAll(Mutex* const* mutexes, u32 count);
 /// Timed acquire. Identical to MutexLock on the uncontended fast
 /// path; on contention, blocks at most `ticks` timer ticks via
 /// `WaitQueueBlockTimeout`. Returns true if the lock is held on

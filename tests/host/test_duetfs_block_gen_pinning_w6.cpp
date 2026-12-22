@@ -613,9 +613,13 @@ i64 RamVolWriteNode(const char*, u64, u64, const void*, u64)
 {
     return -1;
 }
-u64 RamVolNodeAcquire(const char*)
+bool RamVolNodeAcquireById(u64)
 {
-    return 0;
+    return false;
+}
+bool RamVolStatNode(u64, u64*, bool*, bool*, u32*)
+{
+    return false;
 }
 void RamVolNodeRelease(u64) {}
 

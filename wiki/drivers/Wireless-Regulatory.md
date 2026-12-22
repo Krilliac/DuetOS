@@ -125,10 +125,13 @@ A clean run emits one line:
 [regdb-selftest] PASS (domains=0x00000003 us_rules=0x00000005 eu_rules=0x00000004 jp_rules=0x00000005)
 ```
 
-A regression fires `kBootSelftestFail` via the probe table.
+A regression prints `[regdb-selftest] FAIL: <what>`; no probe fires.
 
 ## Known Limits / GAPs
 
+- GAP: 5 GHz Country IE triplets are read as consecutive channel numbers,
+  so `(36, 4)` covers only up to channel 39 (5170-5205 MHz). This errs on
+  the restrictive side. Fix the step to 4 before the MLME uses this.
 - **Built but not yet consumed by the MLME.** The tables, the 802.11d
   intersector, and the boot self-test all exist and pass, but no caller
   in the wireless stack invokes `regdb::FreqAllowed` / `MaxEirpMbm` /

@@ -144,8 +144,19 @@ and the teardown hook prints `[kpti-selftest] bad-iret probe PASS
 conversions=1`, or `[kpti-selftest] FAIL bad-iret-probe code=...` (a re-delivery
 loop would never reach teardown). It is opt-in because the deliberate kill
 line is a failure under the default boot verdicts.
-`tools/test/profile-boot-smoke.sh` requires both lines on a
-`DUETOS_EXTRA_CMDLINE=kpti=on` row and forbids the FAIL line everywhere.
+On a `DUETOS_EXTRA_CMDLINE=kpti=on` row, `tools/test/profile-boot-smoke.sh`
+requires `[kpti] active:` and, except in the bringup profile,
+`[kpti-selftest] PASS`. It forbids `[kpti-selftest] FAIL` everywhere. It
+does not check the bad-iret line: that probe is manual.
+
+## Non-canonical user RSP
+
+A ring-3 task may load any value into RSP. The return `iretq` was probed
+with KPTI off (the bare `iretq` path) and RSP set to 2^47 and to
+`0xdead000000000000`, through `int 0x80`, `syscall` and timer interrupts:
+under KVM on an AMD Zen host the task kept running and the kernel took no
+fault, so the exit path has no RSP check. Only a non-canonical RIP needs the
+gate. Intel hardware was not probed.
 
 ## Known limits
 

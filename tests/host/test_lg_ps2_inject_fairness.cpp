@@ -18,6 +18,7 @@
 #include "host_test_helper.h"
 
 #include "drivers/input/ps2_modifiers.h"
+#include "drivers/input/held_keys.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/secure_attention_key.h"
 #include "sync/spinlock.h"
@@ -52,13 +53,37 @@ struct WaitQueue
     int unused = 0;
 };
 // Both rings empty: the kernel would park the reader. Every test below
-// keeps something queued, so getting here is a failure.
-void WaitQueueBlock(WaitQueue*)
+// keeps something queued or a wake pending, so getting here is a failure.
+bool WaitQueueBlockIfSequenceUnchanged(WaitQueue*, const u64*, u64)
 {
     std::fprintf(stderr, "FAIL: the reader would block (both rings empty)\n");
     std::exit(1);
 }
 void WaitQueueWakeOne(WaitQueue*) {}
+duetos::u64 g_ticks = 100;
+void (*g_during_wait)() = nullptr; // runs half way through the next timed wait
+duetos::u64 SchedNowTicks()
+{
+    return g_ticks;
+}
+enum class WaitQueueBlockResult
+{
+    Woken,
+    TimedOut
+};
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeout(WaitQueue*, const u64*, u64, u64 ticks)
+{
+    if (g_during_wait != nullptr)
+    {
+        g_ticks += ticks / 2;
+        void (*const run)() = g_during_wait;
+        g_during_wait = nullptr;
+        run();
+        return WaitQueueBlockResult::Woken;
+    }
+    g_ticks += ticks;
+    return WaitQueueBlockResult::TimedOut;
+}
 } // namespace duetos::sched
 
 namespace duetos::drivers::input
@@ -70,31 +95,38 @@ namespace
 #include "lg_fair_scan_consts_a.inc"
 #include "lg_fair_scan_consts_b.inc"
 #include "lg_fair_scan_ring.inc"
+#include "lg_fair_ring_pop.inc"
 
 constinit duetos::sched::WaitQueue g_readers{};
+#include "lg_fair_wake_reader.inc"
 
 #include "lg_fair_inject_ring.inc"
 
 char g_test_lower[kKeymapSize] = {};
 char g_test_upper[kKeymapSize] = {};
-const char* g_keymap_lower = g_test_lower;
-const char* g_keymap_upper = g_test_upper;
+Keymap g_test_keymap{KeyboardLayout::US, g_test_lower, g_test_upper, nullptr};
+const Keymap* g_keymap = &g_test_keymap;
 
-bool g_capslock_on = false;
-bool g_extended_pending = false;
-Ps2ModifierState g_mods{};
+HeldKeys g_held_keys{};
+u64 g_reset_done = 0;
+u8 g_scan_again = 0;
 SakFilter g_sak{};
 bool g_inject_served_last = false;
+#include "lg_fair_current_modifiers.inc"
+#include "lg_fair_held.inc"
 
 void ResetAll()
 {
     g_ring_head = g_ring_tail = 0;
     g_inject_head = g_inject_tail = 0;
-    g_capslock_on = false;
-    g_extended_pending = false;
+    CapsLockSet(false);
+    g_popped_prefix = false;
     g_mods = Ps2ModifierState{};
+    g_held_keys = HeldKeys{};
     g_sak = SakFilter{};
     g_inject_served_last = false;
+    g_reader_wake_tick = 0;
+    g_unread_pending = false;
 }
 
 // What IrqHandler does with a byte it read from the 8042.
@@ -120,13 +152,17 @@ u64 InjectDepth()
 
 namespace
 {
-#include "lg_fair_current_modifiers.inc"
+#include "lg_fair_delete_modifiers.inc"
 #include "lg_fair_translate_ext.inc"
 #include "lg_fair_translate_fkey.inc"
+#include "lg_fair_try_read_scan.inc"
+#include "lg_fair_read_key_rings.inc"
 } // namespace
 
 #include "lg_fair_read_event.inc"
 #include "lg_fair_inject_event.inc"
+#include "lg_fair_wake_after.inc"
+#include "lg_fair_unread_event.inc"
 
 namespace
 {
@@ -276,6 +312,67 @@ void TestOrderWithinEachSourceIsKept()
         EXPECT_EQ(Ps2KeyboardReadEvent().code, static_cast<u16>(want));
 }
 
+// KeyboardUnreadEvent: the event comes back next, once, as it was, ahead of
+// what is queued in either ring; nothing else changes its order. A full
+// inject ring loses nothing to it.
+void TestUnreadEventComesNext()
+{
+    ResetAll();
+    g_test_lower[0x02] = '1';
+    g_test_lower[0x03] = '2';
+    KeyEvent usb{};
+    for (u16 c = 'a'; c <= 'c'; ++c)
+    {
+        usb.code = c;
+        KeyboardInjectEvent(usb);
+    }
+    Ps2Irq({0x02, 0x03});
+    const KeyEvent first = Ps2KeyboardReadEvent();
+    EXPECT_EQ(first.code, static_cast<u16>('a'));
+    KeyboardUnreadEvent(first);
+    for (char want : {'a', '1', 'b', '2', 'c'})
+        EXPECT_EQ(Ps2KeyboardReadEvent().code, static_cast<u16>(want));
+
+    ResetAll();
+    FloodFill();
+    KeyEvent held = RemoteKey('h', kKeyModCtrl);
+    held.is_release = true;
+    KeyboardUnreadEvent(held);
+    const KeyEvent back = Ps2KeyboardReadEvent();
+    EXPECT_EQ(back.code, held.code);
+    EXPECT_EQ(back.modifiers, held.modifiers);
+    EXPECT_TRUE(back.is_release && back.source == kKeySourceRemote);
+    EXPECT_EQ(InjectDepth(), kInjectRingSize);
+}
+
+// KeyboardWakeReaderAfter: one internal wake when the time is up, after
+// everything that is queued, and bytes that decode to no event do not lose it.
+void TestTimedWake()
+{
+    ResetAll();
+    KeyboardInjectEvent(RemoteKey('a'));
+    KeyboardWakeReaderAfter(50);
+    const u64 start = duetos::sched::g_ticks;
+    EXPECT_EQ(Ps2KeyboardReadEvent().code, static_cast<u16>('a'));
+    EXPECT_EQ(duetos::sched::g_ticks, start);
+
+    duetos::sched::g_during_wait = [] { Ps2Irq({0x7F, kE0}); }; // unmapped, and a lone prefix
+    KeyEvent ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, static_cast<u16>(kKeyNone));
+    EXPECT_TRUE(ev.source == kKeySourceInternal);
+    EXPECT_EQ(duetos::sched::g_ticks, start + 50);
+
+    // Once only, and a key that is there when the time is up comes first.
+    ResetAll();
+    KeyboardWakeReaderAfter(1);
+    duetos::sched::g_ticks += 10;
+    KeyboardInjectEvent(RemoteKey('b'));
+    EXPECT_EQ(Ps2KeyboardReadEvent().code, static_cast<u16>('b'));
+    EXPECT_TRUE(Ps2KeyboardReadEvent().source == kKeySourceInternal);
+    EXPECT_EQ(g_reader_wake_tick, u64{0});
+    EXPECT_EQ(InjectDepth(), u64{0});
+}
+
 } // namespace
 
 } // namespace duetos::drivers::input
@@ -286,5 +383,7 @@ int main()
     duetos::drivers::input::TestFloodChordReleaseAndNextKey();
     duetos::drivers::input::TestPs2DoesNotHoldOffInjectedEvents();
     duetos::drivers::input::TestOrderWithinEachSourceIsKept();
+    duetos::drivers::input::TestUnreadEventComesNext();
+    duetos::drivers::input::TestTimedWake();
     return ::duetos_host_test::finish_main("lg_ps2_inject_fairness");
 }

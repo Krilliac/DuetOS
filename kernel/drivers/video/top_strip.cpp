@@ -5,6 +5,7 @@
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/shadow.h"
+#include "drivers/video/shell_stats_text.h"
 #include "drivers/video/taskbar.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/wallpaper_aurora.h"
@@ -235,6 +236,11 @@ void TopStripUpdateTelemetry(const TopStripTelemetry& telemetry)
     g_has_explicit_telemetry = true;
 }
 
+TopStripTelemetry TopStripTelemetryRead()
+{
+    return ReadEffectiveTelemetry();
+}
+
 void TopStripSetActiveWindow(const char* title, u8 abi_kind)
 {
     g_active_abi = (abi_kind <= kTopStripAbiElf) ? abi_kind : kTopStripAbiDuet;
@@ -274,7 +280,11 @@ void TopStripSetTilingMode(bool bsp_enabled)
 
 bool TopStripIsMenuOpen()
 {
-    return g_open_menu_idx >= 0 && static_cast<u32>(g_open_menu_idx) < kTopStripGlobalMenuCount;
+    // Open means on the screen. The strip goes when the theme or the shell
+    // style changes; an open drop-down that is not painted would still take
+    // every press and key (overlay_surfaces.h).
+    return g_open_menu_idx >= 0 && static_cast<u32>(g_open_menu_idx) < kTopStripGlobalMenuCount &&
+           CurrentTopLayout().visible;
 }
 
 i32 TopStripOpenMenuIndex()
@@ -365,6 +375,7 @@ bool TopStripHandleClick(u32 x, u32 y)
     const TopStripLayout lay = CurrentTopLayout();
     if (!lay.visible || !FramebufferAvailable())
     {
+        TopStripCloseMenu();
         return false;
     }
     const auto info = FramebufferGet();
@@ -608,15 +619,10 @@ void TopStripRedraw()
     {
         const TopStripTelemetry tel = ReadEffectiveTelemetry();
 
-        char cpu_buf[12] = {};
-        cpu_buf[0] = 'C';
-        cpu_buf[1] = 'P';
-        cpu_buf[2] = 'U';
-        cpu_buf[3] = ' ';
-        cpu_buf[4] = static_cast<char>('0' + (tel.cpu_pct / 10u));
-        cpu_buf[5] = static_cast<char>('0' + (tel.cpu_pct % 10u));
-        cpu_buf[6] = '%';
-        cpu_buf[7] = '\0';
+        // "CPU 7%", as the dock pill and the Kernel gadget write it; the
+        // value is capped at 99 above, so it always fits the chip.
+        char cpu_buf[12] = {'C', 'P', 'U', ' '};
+        (void)FormatPercent(cpu_buf + 4, sizeof(cpu_buf) - 4u, tel.cpu_pct);
         FramebufferFillRoundRect(lay.telemetry_cpu.x, lay.telemetry_cpu.y + 5u, 5u, 5u, 2u, 0x0034D399u);
         ChromeTextDraw(ChromeTextRole::Caption, lay.telemetry_cpu.x + 8u, lay.telemetry_cpu.y + 2u, cpu_buf,
                        text_primary, bar_bg_rgb);
@@ -684,8 +690,26 @@ void TopStripRedraw()
         const u32 cx = lay.clock_btn.x + ((lay.clock_btn.w > cw) ? (lay.clock_btn.w - cw) / 2u : 2u);
         ChromeTextDraw(ChromeTextRole::Caption, cx, text_y, clk, text_primary, bar_bg_rgb, ChromeTextWeight::Bold);
     }
+}
 
-    // --- Optional open Global Menu Dropdown ---
+void TopStripMenuRedraw()
+{
+    const TopStripLayout lay = CurrentTopLayout();
+    if (!lay.visible)
+    {
+        // The strip went away: it does not come back with its drop-down open
+        // or a header lit. (This frame paints everything anew, no snapshot to
+        // drop.)
+        g_open_menu_idx = -1;
+        g_hover_kind = TopStripHitKind::None;
+        g_hover_index = 0u;
+        return;
+    }
+    const auto info = FramebufferGet();
+    const bool light = (ThemeCurrentId() == ThemeId::DuetAeroLight);
+    const ShellStyleConfig& style = ShellStyleCurrent();
+    const u32 text_primary = light ? 0x000F172Au : 0x00E6EDF7u;
+    const u32 accent_rgb = light ? 0x000284C7u : 0x0038BDF8u;
     if (TopStripIsMenuOpen())
     {
         const u32 m = static_cast<u32>(g_open_menu_idx);

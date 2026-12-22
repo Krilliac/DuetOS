@@ -62,3 +62,61 @@ int dp_msvcrt_remove(const char* path)
 {
     return remove(path);
 }
+
+int dp_msvcrt_open(const char* path, int oflag)
+{
+    return _open(path, oflag);
+}
+
+int dp_msvcrt_wopen(const unsigned short* path, int oflag)
+{
+    return _wopen(path, oflag);
+}
+
+void* dp_msvcrt_wfopen(const unsigned short* path, const unsigned short* mode)
+{
+    return (void*)_wfopen(path, mode);
+}
+
+int dp_msvcrt_errno(void)
+{
+    return *_errno();
+}
+
+int dp_msvcrt_write(int fd, const void* buf, unsigned cnt)
+{
+    return _write(fd, buf, cnt);
+}
+
+int dp_msvcrt_puts(const char* s)
+{
+    return puts(s);
+}
+
+int dp_msvcrt_cputs(const char* s)
+{
+    return _cputs(s);
+}
+
+unsigned long long dp_msvcrt_fwrite_stdout(const void* p, unsigned long long n)
+{
+    return fwrite(p, 1, n, &_iob[1]);
+}
+
+int dp_msvcrt_format(char* out, int cap, const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = msvcrt_vfmt(out, (size_t)cap, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+int dp_msvcrt_wformat(unsigned short* out, int cap, const unsigned short* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vswprintf_s(out, (size_t)cap, fmt, ap);
+    va_end(ap);
+    return n;
+}

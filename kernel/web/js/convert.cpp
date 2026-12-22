@@ -347,6 +347,9 @@ static u32 ValueToCharsRec(const JsValue& v, char* out, u32 cap, const JsObject*
     }
     case JsType::Object:
     {
+        // An arguments object is stored as an Array but is not one.
+        if (v.as.obj && v.as.obj->isArguments)
+            return lit("[object Arguments]");
         if (v.as.obj && v.as.obj->isArray)
         {
             if (depth >= kMaxValueToCharsDepth)
@@ -486,33 +489,34 @@ const char* TypeofString(const JsValue& v)
 
 // ----------------------- equality -----------------------
 
-static bool StrEq(const JsString* a, const JsString* b)
+static bool StrEq(const JsString* a, const JsString* b, u32& looked)
 {
+    looked = 0;
     if (a == b)
         return true;
     if (!a || !b)
         return (!a || a->len == 0) && (!b || b->len == 0);
     if (a->len == b->len)
     {
-        bool same = true;
-        for (u32 i = 0; i < a->len; ++i)
-        {
-            if (a->data[i] != b->data[i])
-            {
-                same = false;
-                break;
-            }
-        }
-        if (same)
+        while (looked < a->len && a->data[looked] == b->data[looked])
+            ++looked;
+        if (looked == a->len)
             return true;
     }
     if (JsStrIsAscii(a) && JsStrIsAscii(b))
         return false;
-    return CompareStringsUtf16(a, b) == 0;
+    // The second walk starts over: count the longer of the two.
+    u32 decoded = 0;
+    const bool equal = CompareStringsUtf16(a, b, &decoded) == 0;
+    if (decoded > looked)
+        looked = decoded;
+    return equal;
 }
 
-bool StrictEquals(const JsValue& a, const JsValue& b)
+bool StrictEquals(const JsValue& a, const JsValue& b, u32* looked)
 {
+    if (looked)
+        *looked = 0;
     if (a.type != b.type)
         return false;
     switch (a.type)
@@ -525,7 +529,13 @@ bool StrictEquals(const JsValue& a, const JsValue& b)
     case JsType::Number:
         return NumCompare(a, b) == 0;
     case JsType::String:
-        return StrEq(a.as.str, b.as.str);
+    {
+        u32 compared = 0;
+        const bool equal = StrEq(a.as.str, b.as.str, compared);
+        if (looked)
+            *looked = compared;
+        return equal;
+    }
     case JsType::Object:
         return a.as.obj == b.as.obj;
     case JsType::Function:
@@ -536,14 +546,30 @@ bool StrictEquals(const JsValue& a, const JsValue& b)
     return false;
 }
 
-static JsValue StringToNumberValue(const char* s, u32 len);
+bool StrictEquals(Interp& I, const JsValue& a, const JsValue& b)
+{
+    u32 looked = 0;
+    const bool equal = StrictEquals(a, b, &looked);
+    I.ChargeBulk(looked);
+    return equal;
+}
+
+int CompareStringsCharged(Interp& I, const JsString* a, const JsString* b)
+{
+    u32 looked = 0;
+    const int order = CompareStringsUtf16(a, b, &looked);
+    I.ChargeBulk(looked);
+    return order;
+}
+
+static JsValue StringToNumberValue(Interp& I, const JsString* str);
 
 // Loose == with full ToPrimitive / StringToNumber / Symbol semantics and
 // exception propagation.
 Result<bool> LooseEqualsResult(Interp& I, const JsValue& a, const JsValue& b)
 {
     if (a.type == b.type)
-        return StrictEquals(a, b);
+        return StrictEquals(I, a, b);
     if ((a.type == JsType::Null && b.type == JsType::Undefined) ||
         (a.type == JsType::Undefined && b.type == JsType::Null))
         return true;
@@ -557,7 +583,7 @@ Result<bool> LooseEqualsResult(Interp& I, const JsValue& a, const JsValue& b)
     // number vs string
     if (a.type == JsType::Number && b.type == JsType::String)
     {
-        const JsValue bn = StringToNumberValue(b.as.str ? b.as.str->data : "", b.as.str ? b.as.str->len : 0);
+        const JsValue bn = StringToNumberValue(I, b.as.str);
         return NumCompare(a, bn) == 0;
     }
     if (a.type == JsType::String && b.type == JsType::Number)
@@ -693,7 +719,7 @@ static bool ParseRadixInt(const char* s, u32 start, u32 end, u32 radix, bool& is
                 v = v * radix + d;
             }
         }
-        else
+        else if (!Sf32IsInf(sf)) // stays infinite: no soft-float work for the rest of a long text
         {
             sf = Sf32Add(Sf32Mul(sf, radF), Sf32FromU32(d));
         }
@@ -709,6 +735,24 @@ static bool ParseRadixInt(const char* s, u32 start, u32 end, u32 radix, bool& is
         fv = sf;
     }
     return true;
+}
+
+// num / den rounded once, to nearest even. `num` must not be 0 and `den` is at
+// most 10^9, so the result is always a normal number.
+static Sf32 DivideRounded(u64 num, u32 den)
+{
+    i32 exp = 0;
+    for (; (num >> 63) == 0; --exp)
+        num <<= 1;
+    u64 q = num / den;
+    u32 sticky = (num % den) != 0 ? 1u : 0u;
+    for (; (q >> 32) != 0; ++exp)
+    {
+        sticky |= static_cast<u32>(q & 1u);
+        q >>= 1;
+    }
+    // q keeps 32 bits; Sf32FromU32 rounds them, and a power of two scales exactly.
+    return Sf32Mul(Sf32FromU32(static_cast<u32>(q) | sticky), Sf32FromBits(static_cast<u32>(127 + exp) << 23));
 }
 
 bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
@@ -761,8 +805,12 @@ bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
     u64 intPart = 0;
     Sf32 intFloat = Sf32Zero();
     bool fractional = false;
-    Sf32 fracAcc = Sf32Zero();
-    Sf32 fracScale = Sf32One();
+    // Fraction digits as an integer over a power of ten. Nine significant ones
+    // cover binary32 and 10^9 is an exact binary32 value; the leading zeros of a
+    // small number do not count, they move into `fracShift` instead.
+    u32 fracNum = 0;
+    u32 fracDen = 1;
+    i64 fracShift = 0;
     Sf32 ten = Sf32FromI32(10);
 
     int expSign = 1;
@@ -783,12 +831,18 @@ bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
             else if (sawDot)
             {
                 sawMantissaDigit = true;
-                fracScale = Sf32Div(fracScale, ten);
-                if (d != 0)
+                if (fracDen < 1000000000u)
                 {
-                    fracAcc = Sf32Add(fracAcc, Sf32Mul(Sf32FromU32(d), fracScale));
-                    fractional = true;
+                    fracNum = fracNum * 10u + d;
+                    fracDen *= 10u;
                 }
+                else if (intPart == 0 && !intOverflow && fracNum < 100000000u)
+                {
+                    fracNum = fracNum * 10u + d;
+                    --fracShift;
+                }
+                if (d != 0)
+                    fractional = true;
             }
             else
             {
@@ -806,7 +860,7 @@ bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
                         intPart = intPart * 10u + d;
                     }
                 }
-                else
+                else if (!Sf32IsInf(intFloat))
                 {
                     intFloat = Sf32Add(Sf32Mul(intFloat, ten), Sf32FromU32(d));
                 }
@@ -842,16 +896,26 @@ bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
 
     // Float path
     Sf32 baseInt = intOverflow ? intFloat : NumberToSf32(JsValue::Int(static_cast<i64>(intPart)));
-    Sf32 val = Sf32Add(baseInt, fracAcc);
-    if (sawExp && !Sf32IsZero(val))
+    Sf32 val = baseInt;
+    if (fracNum != 0)
+    {
+        // One division of the whole decimal while it is exact as an integer.
+        if (!intOverflow && intPart <= (kSafeMax - fracNum) / fracDen)
+            val = DivideRounded(intPart * fracDen + fracNum, fracDen);
+        else
+            val = Sf32Add(baseInt, Sf32Div(Sf32FromU32(fracNum), Sf32FromU32(fracDen)));
+    }
+    const i64 exp10 = expSign * expVal + fracShift;
+    if (exp10 != 0 && !Sf32IsZero(val))
     {
         // Scale iteratively rather than computing 10^expVal into a single
         // factor: 10^39 overflows binary32 to +Inf even when the final scaled
         // value (e.g. 1e10 * 1e-40 = 1e-30 or 1e-10 * 1e40 = 1e30) fits.
-        const i64 steps = expVal > 100 ? 100 : expVal;
+        const i64 absExp = exp10 < 0 ? -exp10 : exp10;
+        const i64 steps = absExp > 100 ? 100 : absExp;
         for (i64 q = 0; q < steps; ++q)
         {
-            val = (expSign < 0) ? Sf32Div(val, ten) : Sf32Mul(val, ten);
+            val = (exp10 < 0) ? Sf32Div(val, ten) : Sf32Mul(val, ten);
             if (Sf32IsZero(val) || Sf32IsInf(val))
                 break;
         }
@@ -863,10 +927,13 @@ bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
     return true;
 }
 
-static JsValue StringToNumberValue(const char* s, u32 len)
+static JsValue StringToNumberValue(Interp& I, const JsString* str)
 {
-    if (!s)
+    if (!str || !str->data)
         return JsValue::Int(0);
+    const char* s = str->data;
+    const u32 len = str->len;
+    I.ChargeBulk(len);
     u32 i = 0;
     u32 e = len;
     TrimJsSpace(s, len, i, e);
@@ -895,7 +962,7 @@ Result<JsValue> ToNumber(Interp& I, const JsValue& v)
     case JsType::Boolean:
         return JsValue::Int(v.as.boolean ? 1 : 0);
     case JsType::String:
-        return StringToNumberValue(v.as.str ? v.as.str->data : "", v.as.str ? v.as.str->len : 0);
+        return StringToNumberValue(I, v.as.str);
     case JsType::Symbol:
         return ThrowTypeError(I, "Cannot convert a Symbol value to a number");
     case JsType::Object:

@@ -432,10 +432,156 @@ static void TestLargeStreamAndCorruptChainError()
         static_cast<OleStorageObj*>(bad_stg_raw)->lpVtbl->Release(static_cast<OleStorageObj*>(bad_stg_raw));
 }
 
+// CoRegisterClassObject holds its own reference on the factory until revoked.
+namespace
+{
+struct CountingFactory
+{
+    host_ole32_dp::IClassFactoryLike iface;
+    unsigned refs;
+    bool destroyed;
+    uint32_t revoke_in_qi; // cookie revoked from inside QueryInterface, 0 = none
+};
+
+CountingFactory* AsCounting(host_ole32_dp::IClassFactoryLike* p)
+{
+    return reinterpret_cast<CountingFactory*>(p);
+}
+
+host_ole32_dp::ULONG CountingAddRef(host_ole32_dp::IClassFactoryLike* p)
+{
+    return ++AsCounting(p)->refs;
+}
+
+host_ole32_dp::ULONG CountingRelease(host_ole32_dp::IClassFactoryLike* p)
+{
+    CountingFactory* f = AsCounting(p);
+    if (--f->refs == 0)
+        f->destroyed = true;
+    return f->refs;
+}
+
+host_ole32_dp::HRESULT CountingQi(host_ole32_dp::IClassFactoryLike* p, const host_ole32_dp::Guid*, void** ppv)
+{
+    CountingFactory* f = AsCounting(p);
+    if (f->revoke_in_qi != 0)
+    {
+        const uint32_t cookie = f->revoke_in_qi;
+        f->revoke_in_qi = 0;
+        EXPECT_EQ(host_ole32_dp::CoRevokeClassObject(cookie), 0u);
+        EXPECT_TRUE(!f->destroyed); // the activation in flight keeps it alive
+    }
+    ++f->refs;
+    *ppv = p;
+    return 0u;
+}
+} // namespace
+
+static void TestRegisteredFactoryIsReferenced()
+{
+    using namespace host_ole32_dp;
+    static IClassFactoryVtbl vtbl = {};
+    vtbl.QueryInterface = CountingQi;
+    vtbl.AddRef = CountingAddRef;
+    vtbl.Release = CountingRelease;
+    const struct Guid clsid = {0xABCD0001u, 1u, 2u, {1, 2, 3, 4, 5, 6, 7, 8}};
+    CountingFactory f = {};
+    f.iface.lpVtbl = &vtbl;
+    f.refs = 1;
+
+    DWORD cookie = 0;
+    EXPECT_EQ(CoRegisterClassObject(&clsid, &f, 0u, 1u, &cookie), 0u);
+    EXPECT_EQ(f.refs, 2u);
+    CountingRelease(&f.iface); // the registrant lets go
+    EXPECT_TRUE(!f.destroyed);
+
+    void* out = nullptr;
+    EXPECT_EQ(CoGetClassObject(&clsid, 0u, nullptr, &clsid, &out), 0u);
+    EXPECT_TRUE(out == &f);
+    CountingRelease(&f.iface);
+    EXPECT_EQ(f.refs, 1u);
+
+    f.revoke_in_qi = cookie;
+    out = nullptr;
+    EXPECT_EQ(CoGetClassObject(&clsid, 0u, nullptr, &clsid, &out), 0u);
+    EXPECT_TRUE(!f.destroyed);
+    CountingRelease(&f.iface); // the caller's reference was the last one
+    EXPECT_EQ(f.refs, 0u);
+    EXPECT_TRUE(f.destroyed);
+    EXPECT_NE(CoRevokeClassObject(cookie), 0u); // already revoked
+
+    // A full table gives the reference back.
+    CountingFactory g = {};
+    g.iface.lpVtbl = &vtbl;
+    g.refs = 1;
+    std::vector<DWORD> cookies;
+    DWORD c = 0;
+    while (CoRegisterClassObject(&clsid, &g, 0u, 1u, &c) == 0u && cookies.size() < 64u)
+        cookies.push_back(c);
+    EXPECT_EQ(g.refs, 1u + cookies.size());
+    for (DWORD k : cookies)
+        EXPECT_EQ(CoRevokeClassObject(k), 0u);
+    EXPECT_EQ(g.refs, 1u);
+}
+
+// A wide name with no byte form, or one that does not fit, is refused. Masking
+// or cutting it would replace, or open, a file the caller never named.
+static void TestNamesAreNotMaskedOrCut()
+{
+    using namespace host_ole32_dp;
+    ResetVfs();
+    const std::vector<uint8_t> victim = {'k', 'e', 'e', 'p'};
+    g_vfs["/disk/0/A.doc"] = victim;
+
+    auto masked = ToUtf16("/disk/0/A.doc");
+    masked[8] = 0x0141; // & 0x7F is 'A'
+    void* stg_raw = nullptr;
+    EXPECT_EQ(StgCreateDocfile(masked.data(), 0x1012u, 0, &stg_raw), STG_E_INVALIDNAME);
+    EXPECT_TRUE(stg_raw == nullptr);
+    if (stg_raw)
+        static_cast<OleStorageObj*>(stg_raw)->lpVtbl->Release(static_cast<OleStorageObj*>(stg_raw));
+    EXPECT_EQ(g_vfs["/disk/0/A.doc"], victim);
+    EXPECT_EQ(g_vfs.size(), 1u);
+
+    stg_raw = nullptr;
+    EXPECT_EQ(StgOpenStorage(masked.data(), nullptr, 0x10u, nullptr, 0, &stg_raw), STG_E_INVALIDNAME);
+    EXPECT_TRUE(stg_raw == nullptr);
+
+    // 255 bytes is the longest name that fits; one more used to be cut to it.
+    const std::string longest = "/disk/0/" + std::string(247, 'n');
+    g_vfs[longest] = victim;
+    auto too_long = ToUtf16((longest + "x").c_str());
+    stg_raw = nullptr;
+    EXPECT_EQ(StgCreateStorageEx(too_long.data(), 0x1012u, 0, 0, nullptr, nullptr, &kIID_IStorage, &stg_raw),
+              STG_E_INVALIDNAME);
+    EXPECT_TRUE(stg_raw == nullptr);
+    if (stg_raw)
+        static_cast<OleStorageObj*>(stg_raw)->lpVtbl->Release(static_cast<OleStorageObj*>(stg_raw));
+    EXPECT_EQ(g_vfs[longest], victim);
+    stg_raw = nullptr;
+    EXPECT_EQ(StgOpenStorage(too_long.data(), nullptr, 0x10u, nullptr, 0, &stg_raw), STG_E_INVALIDNAME);
+    EXPECT_TRUE(stg_raw == nullptr);
+
+    // Latin-1 has a byte form: U+00E4 stays 0xE4 instead of becoming 'd'.
+    auto latin = ToUtf16("/disk/0/\xE4.doc");
+    stg_raw = nullptr;
+    EXPECT_EQ(StgCreateDocfile(latin.data(), 0x1012u, 0, &stg_raw), S_OK);
+    if (stg_raw)
+        static_cast<OleStorageObj*>(stg_raw)->lpVtbl->Release(static_cast<OleStorageObj*>(stg_raw));
+    EXPECT_TRUE(g_vfs.count("/disk/0/\xE4.doc") == 1);
+    EXPECT_TRUE(g_vfs.count("/disk/0/d.doc") == 0);
+    stg_raw = nullptr;
+    EXPECT_EQ(StgOpenStorage(latin.data(), nullptr, 0x10u, nullptr, 0, &stg_raw), S_OK);
+    if (stg_raw)
+        static_cast<OleStorageObj*>(stg_raw)->lpVtbl->Release(static_cast<OleStorageObj*>(stg_raw));
+}
+
 int main()
 {
+    TestRegisteredFactoryIsReferenced();
     TestCommitExistingFileAndErrorPropagation();
     TestOver256Nodes();
     TestLargeStreamAndCorruptChainError();
+    TestNamesAreNotMaskedOrCut();
     return ::duetos_host_test::finish_main("dp_win32_ole32");
 }

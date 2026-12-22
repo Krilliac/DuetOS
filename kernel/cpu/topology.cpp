@@ -619,7 +619,7 @@ void TopologyAssignClusters()
     // distinct physical cores before packing SMT siblings.
     AssignCoreGroups();
 
-    KLOG_WARN_2V("cpu/topo", "topology summary", "cpus", static_cast<u64>(limit), "clusters",
+    KLOG_INFO_2V("cpu/topo", "topology summary", "cpus", static_cast<u64>(limit), "clusters",
                  static_cast<u64>(g_cluster_count));
 }
 

@@ -54,6 +54,9 @@ struct RenderStats
     u64 presents_banded;      // present passes flushed as N disjoint rects (N > 1)
     u64 presents_coalesced;   // present passes flushed as a single bbox (N == 1).
                               // Excludes clean passes (frames_clean).
+    u64 compose_ns_total;     // wall time from BeginCompose to EndCompose, summed
+    u64 compose_ns_last;      // the same for the newest compose
+    u64 compose_ns_max;       // the slowest compose since boot / reset
     u32 max_band_count;       // high-water mark of disjoint rects in any one present
     u32 last_damage_x;        // last presented damage bbox, for debugging
     u32 last_damage_y;
@@ -62,6 +65,7 @@ struct RenderStats
     u32 last_rect_count; // number of disjoint rects in the last present
                          // (0 for clean, 1 for coalesced, >1 for banded)
     bool last_damage_valid;
+    u64 ui_ticker_passes; // 1 Hz ui-ticker passes, whether or not the pass composed
 };
 
 /// Snapshot every counter. Returned by value; no reset.
@@ -73,6 +77,10 @@ RenderStats RenderStatsRead();
 /// frame, by design (this is a debug counter, not a coherence-
 /// critical observable).
 void RenderStatsReset();
+
+/// Mark "the ui-ticker ran one 1 Hz pass." On a desktop where nothing changes
+/// the ticker composes nothing, so this is what shows it is still running.
+void RenderStatsOnUiTickerPass();
 
 /// Minimum window before a present rate means anything, in scheduler
 /// ticks. `frames_presented` advances at most once per compose, and
@@ -130,6 +138,10 @@ RenderFps RenderFpsSample(RenderFpsWindow& window, u64 now_ticks, u32 tick_hz);
 /// Mark "the compositor ran a compose pass to completion."
 /// `FramebufferEndCompose` calls this once per frame.
 void RenderStatsOnComposeEnd();
+
+/// Record how long the compose pass that just ended took. The caller reads
+/// the clock, so this translation unit keeps no arch dependency.
+void RenderStatsOnComposeTime(u64 ns);
 
 /// Mark "the compositor ran a present hook (or would have, if no
 /// hook was registered)." Pass:

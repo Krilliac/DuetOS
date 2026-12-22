@@ -314,67 +314,25 @@ constexpr const char* BuildFlavorName()
 }
 
 // -----------------------------------------------------------------
-// Build-identity accessors — git hash + branch + subject + author
-// date + build date, baked in at CMake-configure time.
+// Build identity: which commit this image was built from, and when.
 //
-// The DUETOS_GIT_* / DUETOS_BUILD_DATE macros come from a
-// configure_file-generated header (kernel/CMakeLists.txt). It is
-// delivered as a header, NOT `-D` defines, because the git subject is
-// free-form text and a `;`/backtick/`$` in a commit message would
-// otherwise break the compiler command line via /bin/sh. The
-// `__has_include` guard keeps the `"(undefined)"` fallback working
-// for out-of-tree builds where the header was never generated.
-// Used by the BSoD header, the About app, and the
-// `live-update version` shell command.
+// Functions instead of constants, because the values change with every
+// commit and every link, and this header is included by most of the
+// kernel. The git strings are taken when CMake configures and live in
+// util/build_info.cpp; the build time is taken right before the kernel
+// is linked (cmake/DuetOSBuildDate.cmake). Used by the panic dump, the
+// BSoD header, the About app, the measured boot and `live-update version`.
 // -----------------------------------------------------------------
-#if __has_include("duetos_build_info.h")
-#include "duetos_build_info.h"
-#endif
 
-constexpr const char* BuildGitHash()
-{
-#if defined(DUETOS_GIT_HASH)
-    return DUETOS_GIT_HASH;
-#else
-    return "(undefined)";
-#endif
-}
-
-constexpr const char* BuildGitSubject()
-{
-#if defined(DUETOS_GIT_SUBJECT)
-    return DUETOS_GIT_SUBJECT;
-#else
-    return "(undefined)";
-#endif
-}
-
-constexpr const char* BuildGitBranch()
-{
-#if defined(DUETOS_GIT_BRANCH)
-    return DUETOS_GIT_BRANCH;
-#else
-    return "(undefined)";
-#endif
-}
-
-constexpr const char* BuildGitAuthorDate()
-{
-#if defined(DUETOS_GIT_AUTHOR_DATE)
-    return DUETOS_GIT_AUTHOR_DATE;
-#else
-    return "(undefined)";
-#endif
-}
-
-constexpr const char* BuildDate()
-{
-#if defined(DUETOS_BUILD_DATE)
-    return DUETOS_BUILD_DATE;
-#else
-    return "(undefined)";
-#endif
-}
+/// Short commit hash; a trailing `+` means uncommitted edits.
+const char* BuildGitHash();
+const char* BuildGitSubject();
+const char* BuildGitBranch();
+/// "<hash> <branch>": the identity that measured boot extends into its PCR.
+const char* BuildGitHashAndBranch();
+const char* BuildGitAuthorDate();
+/// UTC, ISO 8601. Not linked into the aarch64 kernel, which does not show it.
+const char* BuildDate();
 
 } // namespace duetos::core
 

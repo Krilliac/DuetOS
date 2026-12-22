@@ -3,7 +3,7 @@
 > **Audience:** FS authors, kernel hackers, anyone touching
 > per-process root jails or `/proc` / `/sys` / `/tmp` paths
 >
-> **Execution context:** Kernel — ramfs is read-only and safe at any
+> **Execution context:** Kernel — ramfs built-in trees are read-only and safe at any
 > interrupt level; tmpfs is task-context only (no IRQ safety)
 >
 > **Maturity:** ramfs v1 (constinit + per-process root + mutable
@@ -14,13 +14,20 @@
 
 DuetOS has two in-RAM filesystem tiers, separated by mutability:
 
-- **ramfs** — read-only, constinit tree of files and directories
+- **ramfs** — constinit, read-only tree of files and directories
   served from `.rodata`. Hosts `/`, `/etc`, `/bin`, and the
   mutable-but-kernel-owned snapshot files under `/proc/*` and
   `/sys/*`.
-- **tmpfs** — writable, flat-namespaced tier mounted at `/tmp`. 16
-  named slots × 512-byte content buffers. Lives in `.bss` so boot
-  layout is fully static.
+- **tmpfs** — writable, flat-namespaced table behind the kernel
+  shell's `/tmp`. 16 named slots × 512-byte content buffers. Lives in
+  `.bss` so boot layout is fully static.
+
+There are two `/tmp` views. Processes (Win32, Linux, native) get RamVol:
+nested, quota-bounded, with subdirectories and stored mode bits. The
+kernel shell's file commands on `/tmp` use the separate private tmpfs
+table (16 files of 512 bytes, flat), which also holds `boot.log` and
+pipe hand-off files. A file written in one view is not visible in the
+other.
 
 Together they let the kernel run with a complete VFS — including
 per-process root jails — before any on-disk backend lands.
@@ -29,8 +36,8 @@ per-process root jails — before any on-disk backend lands.
 
 - Adding a new `/proc` or `/sys` virtual file.
 - Investigating why a sandboxed process can or can't see a path.
-- Wiring a kernel app's persistent-ish state to `/tmp` before a
-  real on-disk write path is available.
+- Working out why a file written in the shell's `/tmp` is not visible
+  to a process, or the reverse.
 - Reviewing teardown semantics around the snapshot buffers.
 
 ## ramfs ([`kernel/fs/ramfs.{h,cpp}`](../../kernel/fs/ramfs.h))
@@ -47,10 +54,11 @@ struct RamfsNode {
 };
 ```
 
-Every node lives in `.rodata`. There is no allocation, no
-mutation, and no reference counting. A rogue user-mode pointer
-cannot corrupt the tree because the underlying pages are
-read-only.
+The built-in nodes are constinit: there is no allocation and no
+reference counting, and a rogue user-mode pointer cannot reach them. The
+exception is `/scratch`, a small writable directory (32 files, 64-byte
+names, 512 bytes each) used by kernel code, backed by a `.bss` node
+pool.
 
 ### Two trees
 
@@ -75,7 +83,9 @@ pointing at a static buffer that the kernel periodically rewrites:
 | `/proc/boottrace`     | `RamfsBoottraceSnapshot`    | Once at end of boot.                 |
 | `/proc/dumps`         | `RamfsDumpsSnapshot`        | Every heartbeat tick.                |
 | `/proc/fixjournal`    | `RamfsFixJournalSnapshot`   | Every heartbeat tick.                |
-| `/proc/cpuhist`       | (push from `RamfsCpuSample`)| Per call (no auto-sampler yet).      |
+| `/proc/cpuhist`       | `RamfsCpuhistSnapshot`      | Once at end of boot.                 |
+| `/proc/kstat`         | `RamfsKstatSnapshot`        | Every heartbeat tick.                |
+| `/sys/inspect`        | `RamfsInspectSnapshot`      | Once at end of boot.                 |
 | `/proc/abi/native`    | `RamfsAbiSnapshot`          | Once at boot — constexpr table.      |
 | `/proc/abi/win32`     | `RamfsAbiSnapshot`          | Once at boot — constexpr table.      |
 | `/sys/syscalls`       | `RamfsSyscallsSnapshot`     | Once at boot.                        |
@@ -90,12 +100,9 @@ empty. The constinit subtrees are not touched.
 Lookups go through a 128-slot direct-mapped dentry cache keyed on
 `(parent, name)`. Both positive **and** negative results cache,
 which kills the repeated-absent-name probe storm that loader and
-DLL-search paths otherwise produce. Because the topology is
-immutable for the kernel's lifetime, negative entries need no
-invalidation.
-
-The contract is pinned by the in-code `CONTRACT` comment in
-`vfs.cpp`. A future mutable-ramfs slice MUST flush the cache.
+DLL-search paths otherwise produce. Every create, unlink or teardown
+bumps `RamfsGeneration()`, and the cache flushes itself when the number
+changes, so neither positive nor negative entries go stale.
 
 ## tmpfs ([`kernel/fs/tmpfs.{h,cpp}`](../../kernel/fs/tmpfs.h))
 
@@ -112,10 +119,9 @@ dependency.
 
 There is no nested directory structure under `/tmp`, no `mtime`,
 no `ctime`, no permissions, no reference counting. The shape is
-deliberately primitive — the first writable tier exists to prove
-the syscall surface, not to be a complete FS.
+deliberately primitive — it serves the kernel shell, not programs.
 
-### Operations (exposed through VFS)
+### Operations (kernel shell and boot.log sink)
 
 | Operation              | Behaviour                                                                |
 |------------------------|--------------------------------------------------------------------------|
@@ -152,15 +158,11 @@ prefix. The shell's pipe stages use this for their handoff files.
 
 ### Why kept separate from ramfs
 
-ramfs's read-only constinit shape is the wrong fit for a writable
-tier: making it mutable would require allocation, child-array
-resizing, and reference counting — and would force every reader to
-take a lock that the read-only design avoids today. tmpfs is the
-narrow, audited alternative.
-
-Every later writable tier (on-disk FS, network mount) plugs into
-the VFS instead of routing through tmpfs. tmpfs is not a stepping
-stone toward "ramfs with writes" — it is a permanent /tmp backend.
+ramfs's read-only constinit shape is the wrong fit for a general writable
+tier: that needs allocation, child-array resizing and reference counting,
+and would force every reader to take a lock that the read-only design
+avoids. Processes use RamVol for that; tmpfs stays the small fixed table
+behind the shell.
 
 ## RamVol (the writable RAM volume, also in `tmpfs.{h,cpp}`)
 
@@ -179,12 +181,16 @@ rules are what file mmaps and the page cache depend on:
   `RamVolTruncate` reached under the same lock hold (`node_out`). Looking
   the path up again after the call could already name a different file
   (unlink + create in between). A RamVol note without an id is dropped.
-- **Unlinked while mapped (POSIX).** A Linux mmap takes a node reference
-  (`RamVolNodeAcquire`), and the page-cache context's destroy callback drops
-  it (`RamVolNodeRelease`). An unlink, or a rename that replaces the node,
+- **Unlinked while open or mapped (POSIX).** A Linux open file description
+  takes a node reference when it is created (`LinuxFdPrepare`,
+  `RamVolNodeAcquireById`) and drops it in the release funnel on the last
+  close (`OfdReleaseAndReap` in `proc/linux_ofd_pool.h`). A Linux mmap takes
+  its own, by the descriptor's node id and never by its path, and the
+  page-cache context's destroy callback drops it (`RamVolNodeRelease`). An unlink, or a rename that replaces the node,
   removes the name. A referenced node stays alive as an orphan: out of the
   tree, still in the id index, frames still charged to the quota. Unfaulted
-  or evicted pages of the mapping still read the file's data. The last
+  or evicted pages of the mapping, and every call on the descriptor, still
+  reach the file's data. The last
   release frees it and retires its id. A fill that finds no node is an I/O
   error (SIGBUS), never a zero fill.
 - **Retention.** Dirty pages a writeback could not deliver are retained,
@@ -214,11 +220,9 @@ Create, write and mode rules:
   `RamVolReadNode`, `RamVolWriteFileNode`, `RamVolStatNode`,
   `RamVolChmodNode`, and `RamVolTruncateNode` (leaving `RamVolWriteNode`
   in-place-only for mmap writeback). A rename or recreate under the old path
-  never redirects an open fd. `GAP:` unlinked-while-open retention still
-  requires `RamVolNodeAcquire`/`RamVolNodeRelease` hooks in
-  `kernel/proc/linux_ofd_pool.h`, Win32 `Win32FileHandle` (`file_route.cpp`)
-  stays path-based without a node-id field, and `linux_file_mmap.cpp` still
-  calls `RamVolNodeAcquire(ctx->snap.path)`.
+  never redirects an open fd. `GAP:` a Win32 `Win32FileHandle`
+  (`file_route.cpp`) stays path-based without a node-id field, so it holds
+  no reference.
 - **Metadata quota and caps.** Every post-init RamVol node charges
   `kRamVolNodeQuotaBytes` (256 B, plus `target_len + 1` for symlinks) to
   `g_ram_used_bytes` and refunds it in `RamDestroyNodeLocked`. `RamVolInit`'s
@@ -234,7 +238,7 @@ Create, write and mode rules:
   subsequent regrows or writes past EOF never expose stale tail bytes.
 - **Failed writes roll back.** A write or grow that runs out of frames
   part-way frees the frames it took, so the file keeps exactly its old
-  frames and quota charge (`RamEnsureFrames`). A `RamVolWrite` /
+  frames and quota charge (`RamFramePool`). A `RamVolWrite` /
   `RamVolAppend` that created its file and then failed removes it again:
   a failed write never leaves an empty file behind. Host test:
   `test_w3u_bd_fs_metadata`.
@@ -247,11 +251,13 @@ Create, write and mode rules:
   bits. Linux `chmod` / `fchmod` / `fchmodat2` on RamVol store through it
   and publish `IN_ATTRIB`. Other backends: FAT32 and exFAT take Linux `chmod` and
   `chown` as a silent no-op (vfat `quiet`, `EROFS` on a read-only volume;
-  see [FAT32](FAT32.md#known-limits--gaps)); DuetFS, ext4, NTFS, the
-  embedded ramfs and the virtual `/dev`, `/proc` and cgroup objects keep no
-  mode either, so there a request for exactly the
-  mode `stat` reports succeeds and anything else is `EPERM` (chown: only
-  uid/gid 0 or -1).
+  see [FAT32](FAT32.md#known-limits--gaps)). DuetFS stores modes, so
+  `chmod` sticks there and `stat` reports it (see
+  [DuetFS](DuetFS.md#posix-permission-bits)). ext4, NTFS, the embedded
+  ramfs and the virtual `/dev`, `/proc` and cgroup objects keep no mode,
+  so there a request for exactly the mode `stat` reports succeeds and
+  anything else is `EPERM`. On all of these, DuetFS included, `chown`
+  takes only uid/gid 0 or -1.
 
 ## Threading & Locking Model
 
@@ -264,7 +270,15 @@ Create, write and mode rules:
 - **RamVol**: one reentrant spinlock (`g_ram_lock`) covers every
   public op; existence checks and the mutation they guard (exclusive
   create, `RENAME_NOREPLACE` / `RENAME_EXCHANGE`, node-id I/O) are one
-  hold of it.
+  hold of it. The lock keeps interrupts off, so frames are never
+  allocated, zeroed or freed under it (`RamFramePool`): a growing call
+  charges the missing frames to the quota, drops the lock, zeroes them and
+  tries again; dropped frames are freed after the lock is released. A
+  syscall runs with interrupts off from entry to return, so that work also
+  sits in a `sched::TaskIrqWindow`, which turns them on when no lock or
+  interrupt frame is active. What stays under the lock is attaching the
+  frames (one pointer copy) and copying the caller's bytes. Host test:
+  `test_irq_off_windows` (it models IF).
 
 ## Capability Surface
 
@@ -272,19 +286,20 @@ Neither ramfs nor tmpfs themselves are cap-gated; the VFS
 syscalls that reach them are. A sandboxed process with the
 sandbox root cannot reach `/tmp` because the path simply does not
 exist under its root. A trusted process with the trusted root
-sees `/tmp` and reaches the tmpfs slot table.
+sees `/tmp` and reaches RamVol. The tmpfs slot table is reached only by
+kernel code (the shell and the boot.log sink).
 
 See [Capabilities](../security/Capabilities.md) for `kCapFsRead` /
 `kCapFsWrite` definitions.
 
 ## Known Limits / GAPs
 
-- **ramfs is immutable in v0.** Adding a new `/proc` file means
-  editing the constinit tree in `ramfs.cpp`; mutable directories
-  are a future slice that must flush the dentry cache.
+- **The built-in ramfs trees are immutable.** Adding a new `/proc` file
+  means editing the constinit tree in `ramfs.cpp`. Only `/scratch` is
+  writable.
 - **tmpfs has no subdirectories.** `/tmp/foo/bar` is rejected.
-- **tmpfs has no permissions or owner.** Every process with VFS
-  visibility can read/write/delete every slot.
+- **tmpfs has no permissions or owner.** Shell commands can read, write
+  and delete every slot except another task's private pipe files.
 - **tmpfs is not persisted.** A reboot wipes every slot.
 - **tmpfs slot count is fixed at 16.** Bumping the limit is a
   one-line constant; sizing is conservative until a real workload

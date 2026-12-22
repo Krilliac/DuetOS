@@ -4,6 +4,7 @@
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/tray_flyout.h"
@@ -135,7 +136,7 @@ void VolumeFlyoutRedraw()
 
     u32 cur_x = 0u;
     u32 cur_y = 0u;
-    CursorPosition(&cur_x, &cur_y);
+    OverlayCursorFor(OverlaySurface::VolumeFlyout, &cur_x, &cur_y);
     const bool hover_mute = VolumeFlyoutMuteContains(cur_x, cur_y);
     const bool hover_slider = g_dragging || VolumeFlyoutSliderContains(cur_x, cur_y);
 

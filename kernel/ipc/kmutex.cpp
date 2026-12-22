@@ -50,6 +50,7 @@ void KMutexAbandonOwnership(sched::AbandonableOwnershipNode* node)
         core::DebugPanicOrWarn("ipc/kmutex", "dead-owner ledger did not match scheduler mutex owner");
         return;
     }
+    KWaitListSignal(&m->waiters);
     KObjectRelease(&m->base);
 }
 
@@ -114,6 +115,16 @@ struct KMutexAbandonSelfTestContext
     sched::SchedExit();
 }
 
+/// First-level ownership bookkeeping. The caller has just taken `m->inner`
+/// and passed in one reference that becomes the holder reference.
+bool PublishOwnership(KMutex* m, u64 tid)
+{
+    __atomic_store_n(&m->recursion, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&m->owner_tid, tid, __ATOMIC_RELAXED);
+    __atomic_store_n(&m->held, true, __ATOMIC_RELEASE);
+    return sched::SchedTrackCurrentAbandonableOwnership(&m->ownership_node);
+}
+
 KMutexWaitResult KMutexAcquireImpl(KMutex* m, bool timed, u64 ticks)
 {
     if (m == nullptr)
@@ -155,6 +166,9 @@ KMutexWaitResult KMutexAcquireImpl(KMutex* m, bool timed, u64 ticks)
     }
     if (acquire_result == sched::MutexAcquireResult::Cancelled)
     {
+        // A cancelled waiter may have been handed the mutex and given it
+        // back, which leaves it free with nobody else told.
+        KWaitListSignal(&m->waiters);
         KObjectRelease(&m->base);
         return KMutexWaitResult::Cancelled;
     }
@@ -164,15 +178,13 @@ KMutexWaitResult KMutexAcquireImpl(KMutex* m, bool timed, u64 ticks)
         return KMutexWaitResult::Failed;
     }
 
-    __atomic_store_n(&m->recursion, 1u, __ATOMIC_RELAXED);
-    __atomic_store_n(&m->owner_tid, current_tid, __ATOMIC_RELAXED);
-    __atomic_store_n(&m->held, true, __ATOMIC_RELEASE);
-    if (!sched::SchedTrackCurrentAbandonableOwnership(&m->ownership_node))
+    if (!PublishOwnership(m, current_tid))
     {
         __atomic_store_n(&m->recursion, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&m->owner_tid, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&m->held, false, __ATOMIC_RELEASE);
         sched::MutexUnlock(&m->inner);
+        KWaitListSignal(&m->waiters);
         KObjectRelease(&m->base);
         return KMutexWaitResult::Failed;
     }
@@ -182,6 +194,11 @@ KMutexWaitResult KMutexAcquireImpl(KMutex* m, bool timed, u64 ticks)
         return KMutexWaitResult::Abandoned;
     }
     return KMutexWaitResult::Acquired;
+}
+
+bool OwnedByTid(const KMutex* m, u64 tid)
+{
+    return __atomic_load_n(&m->held, __ATOMIC_ACQUIRE) && __atomic_load_n(&m->owner_tid, __ATOMIC_RELAXED) == tid;
 }
 
 } // namespace
@@ -209,6 +226,65 @@ KMutexWaitResult KMutexAcquire(KMutex* m)
 KMutexWaitResult KMutexAcquireTimed(KMutex* m, u64 ticks)
 {
     return KMutexAcquireImpl(m, true, ticks);
+}
+
+bool KMutexTryAcquireAll(KMutex* const* mutexes, u32 count, bool* abandoned)
+{
+    const u64 tid = sched::CurrentTaskId();
+    if (mutexes == nullptr || abandoned == nullptr || count > kMutexTryAcquireMax || tid == ~u64{0})
+        return false;
+
+    // Split the set. Only this task can change whether it owns a mutex, so
+    // the split stays valid for the whole call.
+    KMutex* fresh[kMutexTryAcquireMax];
+    KMutex* owned[kMutexTryAcquireMax];
+    sched::Mutex* inner[kMutexTryAcquireMax];
+    u32 fresh_count = 0;
+    u32 owned_count = 0;
+    for (u32 i = 0; i < count; ++i)
+    {
+        KMutex* m = mutexes[i];
+        if (!OwnedByTid(m, tid))
+        {
+            fresh[fresh_count] = m;
+            inner[fresh_count++] = &m->inner;
+        }
+        else if (__atomic_load_n(&m->recursion, __ATOMIC_RELAXED) == ~u32{0})
+        {
+            return false;
+        }
+        else
+        {
+            owned[owned_count++] = m;
+        }
+    }
+
+    // Holder references first: after the lock step nothing may fail.
+    u32 referenced = 0;
+    while (referenced < fresh_count && KObjectAcquire(&fresh[referenced]->base))
+        ++referenced;
+    if (referenced != fresh_count || !sched::MutexTryLockAll(inner, fresh_count))
+    {
+        while (referenced > 0)
+            KObjectRelease(&fresh[--referenced]->base);
+        return false;
+    }
+
+    bool any_abandoned = false;
+    for (u32 i = 0; i < fresh_count; ++i)
+    {
+        // Tracking refuses only a null task or a node that is already
+        // linked, and both are excluded by the lock that was just taken.
+        const bool tracked = PublishOwnership(fresh[i], tid);
+        KASSERT(tracked, "ipc/kmutex", "a mutex with no owner was still on an ownership ledger");
+        if (__atomic_exchange_n(&fresh[i]->abandoned_pending, false, __ATOMIC_ACQ_REL))
+            any_abandoned = true;
+    }
+    for (u32 i = 0; i < owned_count; ++i)
+        __atomic_store_n(&owned[i]->recursion, __atomic_load_n(&owned[i]->recursion, __ATOMIC_RELAXED) + 1,
+                         __ATOMIC_RELAXED);
+    *abandoned = any_abandoned;
+    return true;
 }
 
 bool KMutexRelease(KMutex* m)
@@ -241,6 +317,7 @@ bool KMutexRelease(KMutex* m)
     __atomic_store_n(&m->owner_tid, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&m->held, false, __ATOMIC_RELEASE);
     sched::MutexUnlock(&m->inner);
+    KWaitListSignal(&m->waiters);
     KObjectRelease(&m->base);
     return true;
 }

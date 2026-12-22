@@ -58,7 +58,7 @@ enum class FixDetector : u8
     StubMarker = 1,         // `// STUB:` site reached; behaviour known incomplete
     GapMarker = 2,          // `// GAP:` site reached; happy path ok, edge missing
     UnknownSyscall = 3,     // syscall.cpp default arm fired with no GapFill match
-    UnmappedThunk = 4,      // Win32ThunksLookupCatchAll hit (kOffMissLogger)
+    UnmappedThunk = 4,      // Win32ThunksLookupMiss hit (kOffMissLogger*)
     SoftFaultRecov = 5,     // RetryWithBackoff success after >=1 retry, page-fault
                             // fixup recovered, OOM-after-evict succeeded, etc.
     LoaderReject = 6,       // PE/ELF loader rejected an image
@@ -191,6 +191,7 @@ struct FixJournalStats
     u64 dedup_hits;       // intern calls that bumped repeat_count instead of allocating
     u64 trap_deferred;    // trap-context records posted (FixJournalRecordFromTrap*)
     u64 trap_dropped;     // trap records lost: replaced before a drain, or a nested post on one CPU
+    u64 audit_marks;      // records newly marked audited; the KERNEL.FIX sink's dirty check needs it
 };
 
 /// One-time init. Zeroes the ring, resets stats, sets the boot

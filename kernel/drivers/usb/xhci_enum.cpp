@@ -32,7 +32,9 @@
 #include "drivers/usb/rndis.h"
 #include "drivers/usb/usb_audio.h"
 #include "drivers/usb/usb_audio_isoch.h"
+#include "drivers/usb/usb_class_bind.h"
 #include "drivers/input/hid_gamepad.h"
+#include "drivers/input/keyboard_leds.h"
 
 namespace duetos::drivers::usb::xhci::internal
 {
@@ -199,6 +201,14 @@ bool DrainAndHoldConsumersImpl(DeviceState& dev, bool allow_quarantined, bool no
         }
         return false;
     };
+    // No report of this incarnation is taken any more, so nobody else will
+    // release the keys it holds. First, because the drain below may give up.
+    if (acquire_bounded(dev.hid_busy))
+    {
+        for (u32 e = 0u; e < kMaxHidInterfacesPerPort; ++e)
+            HidKeyboardReleaseAll(dev.hid_eps[e]);
+        __atomic_store_n(&dev.hid_busy, 0u, __ATOMIC_RELEASE);
+    }
     if (!wait_op_drained())
     {
         MarkDeviceDrainQuarantined(dev, pre_bump_token);
@@ -878,6 +888,10 @@ bool FetchAndParseConfig(Runtime& rt, PortRecord& port)
         }
     }
 
+    // USB network and Bluetooth: XhciEnumerationFinished wakes the "usb-bind" task.
+    const UsbClassDriver class_driver = UsbClassMatchConfig(port.device_class, dev->scratch_virt, want);
+    __atomic_store_n(&dev->class_driver, static_cast<u8>(class_driver), __ATOMIC_RELEASE);
+
     return ParseConfigForHidBoot(dev->scratch_virt, want, port);
 }
 
@@ -967,6 +981,41 @@ bool FetchHidMouseReportLayout(Runtime& rt, DeviceState* dev, const HidInterface
     return true;
 }
 
+// Take the report IDs and the Caps Lock light from the report descriptor.
+// In boot protocol the light report is one byte without an ID, and only its
+// presence comes from the descriptor; a keyboard that does not show one gets
+// the benefit of the doubt.
+void ApplyHidKeyboardLayout(HidEndpoint* ep, const hid::HidKeyboardLayout& layout, bool report_protocol)
+{
+    ep->is_nkro_kbd = report_protocol;
+    HidKeyboardLight& light = ep->kbd_light;
+    if (!layout.valid || !report_protocol)
+    {
+        light.present = !layout.valid || layout.led_present;
+        light.bytes = 1u;
+        light.caps_bit = 1u;
+        return;
+    }
+    ep->kbd_has_report_id = layout.has_report_ids;
+    ep->kbd_report_id = layout.key_report_id;
+    if (!layout.led_present || layout.led_report_bytes >= kXhciMaxHidOutputReportBytes ||
+        layout.caps_lock_bit / 8u >= layout.led_report_bytes) // XhciKeyboardsSetLeds sets that bit in its buffer
+        return;
+    light.present = true;
+    light.report_id = layout.led_report_id;
+    light.bytes = static_cast<u8>(layout.led_report_bytes);
+    light.caps_bit = layout.caps_lock_bit;
+}
+
+bool FetchHidReportDescriptorRaw(Runtime& rt, DeviceState* dev, const HidInterfaceRecord& iface, u16* out_len);
+
+// Who decodes the reports of a HID interrupt-IN endpoint.
+enum class HidRoute : u8
+{
+    Keyboard,
+    Mouse,
+    Gamepad,
+};
 
 // Shared tail of every HID interrupt-IN bring-up (keyboard, mouse,
 // gamepad): allocate the transfer ring + report buffer, build +
@@ -975,10 +1024,12 @@ bool FetchHidMouseReportLayout(Runtime& rt, DeviceState* dev, const HidInterface
 // claimed by AllocHidEndpoint — a composite device runs several of
 // these concurrently behind one slot, so nothing here may touch
 // device-wide HID state. The per-controller polling task picks up
-// from the primed TRB.
-bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, const HidInterfaceRecord& iface)
+// from the primed TRB. `route` says who decodes its reports;
+// `gamepad_slot` counts for a gamepad only.
+bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, const HidInterfaceRecord& iface,
+                             HidRoute route, u32 gamepad_slot = 0)
 {
-    if (dev == nullptr || ep == nullptr || iface.ep_addr == 0)
+    if (dev == nullptr || ep == nullptr || (iface.ep_addr & kEpAddrNumberMask) == 0u)
         return false;
 
     const u16 xfer_mps = XhciSanitizeInterruptMaxPacket(iface.ep_max_packet);
@@ -1017,7 +1068,7 @@ bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, con
     ep->ep_addr = iface.ep_addr;
     ep->ep_xhci_idx = EndpointDci(iface.ep_addr);
     ep->ep_max_packet = xfer_mps;
-    ep->is_mouse = (iface.kind == HidIfaceKind::BootMouse);
+    ep->iface_num = iface.interface_num;
 
     // Configure Endpoint command — uses the command ring, not EP0.
     // Raise the slot's context-entries high-water first so adding a
@@ -1095,9 +1146,18 @@ bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, con
     ep->outstanding_phys = trb_phys;
     for (u32 i = 0; i < 8; ++i)
         ep->prev[i] = 0;
+    ep->held_keys = {};
+    // The kind before `ready`: a report claimed with neither flag set is typed
+    // as keyboard input. Only here, past the last failure: a teardown releases
+    // the gamepad slot of an endpoint flagged as one, and on failure the
+    // caller does that itself.
+    ep->is_mouse = route == HidRoute::Mouse;
+    ep->is_gamepad = route == HidRoute::Gamepad;
+    ep->gamepad_slot = gamepad_slot;
+    // Ready before the doorbell: a report that completes at once must find an
+    // endpoint the poll task can claim, or it waits in the side cache.
+    __atomic_store_n(&ep->ready, true, __ATOMIC_RELEASE);
     RingDoorbell(rt, dev->slot_id, ep->ep_xhci_idx);
-
-    ep->ready = true;
     return true;
 }
 
@@ -1144,6 +1204,11 @@ bool BringUpHidKeyboard(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface
     }
     else if (iface.kind == HidIfaceKind::BootKeyboard)
     {
+        hid::HidKeyboardLayout layout{};
+        u16 report_len = 0u;
+        if (FetchHidReportDescriptorRaw(rt, dev, iface, &report_len))
+            (void)hid::HidExtractKeyboardLayout(dev->scratch_virt, report_len, &layout);
+        bool report_protocol = true;
         // Large-packet gaming keyboards (NKRO) stay in Report protocol;
         // standard 8-byte boot keyboards request Boot protocol and fall
         // back to Report protocol if the device STALLs Boot mode.
@@ -1151,18 +1216,22 @@ bool BringUpHidKeyboard(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface
         {
             (void)DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetProtocol, kUsbHidProtocolReport,
                                   u16(iface.interface_num), "HID SET_PROTOCOL(Report,nkro-kbd)");
-            ep->is_nkro_kbd = true;
         }
         else if (!DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetProtocol, kUsbHidProtocolBoot,
                                   u16(iface.interface_num), "HID SET_PROTOCOL(Boot,kbd)"))
         {
             (void)DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetProtocol, kUsbHidProtocolReport,
                                   u16(iface.interface_num), "HID SET_PROTOCOL(Report,kbd-fallback)");
-            ep->is_nkro_kbd = true;
         }
+        else
+        {
+            report_protocol = false;
+        }
+        ApplyHidKeyboardLayout(ep, layout, report_protocol);
     }
 
-    if (!ConfigureHidInterruptIn(rt, dev, ep, iface))
+    const HidRoute route = iface.kind == HidIfaceKind::BootMouse ? HidRoute::Mouse : HidRoute::Keyboard;
+    if (!ConfigureHidInterruptIn(rt, dev, ep, iface, route))
     {
         ReleaseHidEndpoint(dev, ep);
         return false;
@@ -1184,7 +1253,7 @@ bool FetchHidReportDescriptorRaw(Runtime& rt, DeviceState* dev, const HidInterfa
         dev->scratch_virt[i] = 0u;
 
     if (!DoControlIn(rt, dev, /*bmRequestType=*/0x81u, kUsbReqGetDescriptor, u16(u16(kDescTypeReport) << 8),
-                     u16(iface.interface_num), reportLen, "GET_DESCRIPTOR(HID Report, non-boot)"))
+                     u16(iface.interface_num), reportLen, "GET_DESCRIPTOR(HID Report)"))
         return false;
 
     *out_len = reportLen;
@@ -1251,13 +1320,11 @@ bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
                     (void)DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetProtocol,
                                           kUsbHidProtocolReport, u16(iface.interface_num),
                                           "HID SET_PROTOCOL(Report,non-boot-mouse)");
-                    if (!ConfigureHidInterruptIn(rt, dev, ep, iface))
+                    if (!ConfigureHidInterruptIn(rt, dev, ep, iface, HidRoute::Mouse))
                     {
                         ReleaseHidEndpoint(dev, ep);
                         return false;
                     }
-                    ep->is_mouse = true;
-                    ep->is_gamepad = false;
                     iface.bound = true;
                     port.hid_mouse = true;
                     return true;
@@ -1268,18 +1335,21 @@ bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
                 HidEndpoint* ep = AllocHidEndpoint(dev);
                 if (ep == nullptr)
                     return false;
-                ep->is_nkro_kbd = true;
-                ep->kbd_has_report_id = (summary.report_id_count > 0u);
-                ep->kbd_report_id = 0u;
+                hid::HidKeyboardLayout kbd_layout{};
+                if (!hid::HidExtractKeyboardLayout(dev->scratch_virt, reportLen, &kbd_layout))
+                {
+                    // Keys in any report, and no light: nothing declared one.
+                    kbd_layout.valid = true;
+                    kbd_layout.has_report_ids = summary.report_id_count > 0u;
+                }
+                ApplyHidKeyboardLayout(ep, kbd_layout, /*report_protocol=*/true);
                 (void)DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetProtocol, kUsbHidProtocolReport,
                                       u16(iface.interface_num), "HID SET_PROTOCOL(Report,nkro)");
-                if (!ConfigureHidInterruptIn(rt, dev, ep, iface))
+                if (!ConfigureHidInterruptIn(rt, dev, ep, iface, HidRoute::Keyboard))
                 {
                     ReleaseHidEndpoint(dev, ep);
                     return false;
                 }
-                ep->is_mouse = false;
-                ep->is_gamepad = false;
                 iface.bound = true;
                 port.hid_keyboard = true;
                 return true;
@@ -1341,7 +1411,7 @@ bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
         }
     }
 
-    if (!ConfigureHidInterruptIn(rt, dev, ep, iface))
+    if (!ConfigureHidInterruptIn(rt, dev, ep, iface, HidRoute::Gamepad, slot))
     {
         // Roll back the input-driver registration so the connected
         // mask never advertises a pad whose endpoint isn't feeding it,
@@ -1352,8 +1422,6 @@ bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
         return false;
     }
 
-    ep->is_gamepad = true;
-    ep->gamepad_slot = slot;
     iface.bound = true;
 
     // Rumble transport: the interface's interrupt-OUT endpoint when
@@ -1408,7 +1476,7 @@ bool ConfigureHubSlotContext(Runtime& rt, DeviceState* hub_dev, u8 int_ep_addr, 
     mm::PhysAddr ring_phys = 0;
     Trb* ring = nullptr;
     u8 dci = 0u;
-    if (int_ep_addr != 0u && int_mps != 0u)
+    if ((int_ep_addr & kEpAddrNumberMask) != 0u && int_mps != 0u)
     {
         void* ring_virt = nullptr;
         if (!AllocZeroPageForAc64(rt.ac64, &ring_phys, &ring_virt))
@@ -1591,6 +1659,8 @@ void EnumerateHubDownstream(Runtime& rt, ControllerInfo& info, PortRecord& hub_p
                               /*wIndex=*/0u, "HUB SET_HUB_DEPTH");
     }
 
+    // It answered its descriptor: an optional request it ignored before does not count.
+    hub_dev->ep0_timeouts = 0u;
     hub_dev->topology.is_hub = true;
     hub_dev->topology.hub_num_ports = hub_info.num_ports;
     hub_dev->topology.hub_ttt = hub_info.tt_think_time;
@@ -1618,12 +1688,18 @@ void EnumerateHubDownstream(Runtime& rt, ControllerInfo& info, PortRecord& hub_p
         (void)DoControlNoData(rt, hub_dev, /*bmRequestType=*/0x23u, kUsbHubReqSetFeature, kUsbHubFeatPortPower,
                               static_cast<u16>(p), "HUB SET_FEATURE(PORT_POWER)");
     }
+    if (Ep0GivenUp(*hub_dev))
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "hub stopped answering, ports not scanned; slot",
+                     static_cast<u64>(hub_dev->slot_id));
+        return;
+    }
     XhciBusyWaitMs(hub_info.power_on_good_ms);
 
     // Probe each downstream port, reset connected devices, and bring them up.
     for (u8 p = 1u; p <= hub_info.num_ports; ++p)
     {
-        if (XhciIsControllerGone(rt))
+        if (XhciIsControllerGone(rt) || XhciIsDeviceGone(*hub_dev) || Ep0GivenUp(*hub_dev))
             break;
 
         for (u32 b = 0u; b < 4u; ++b)
@@ -1755,6 +1831,26 @@ void EnumerateHubDownstream(Runtime& rt, ControllerInfo& info, PortRecord& hub_p
                                    static_cast<u8>(depth + 1u));
         }
     }
+}
+
+void XhciEnumerationFinished(u32 ctrlr_idx, u8 port_num)
+{
+    bool bindable = false;
+    bool keyboard = false;
+    for (DeviceState& dev : g_devices)
+    {
+        if (IsDeviceDrainQuarantined(dev) || !__atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE) ||
+            dev.ctrlr_idx != ctrlr_idx || (port_num != 0u && dev.port_num != port_num))
+            continue;
+        __atomic_store_n(&dev.enumerated, true, __ATOMIC_RELEASE);
+        bindable = bindable || dev.class_driver != static_cast<u8>(UsbClassDriver::None);
+        for (const HidEndpoint& ep : dev.hid_eps)
+            keyboard = keyboard || (__atomic_load_n(&ep.ready, __ATOMIC_ACQUIRE) && !ep.is_mouse && !ep.is_gamepad);
+    }
+    if (bindable)
+        UsbClassBindArrived();
+    if (keyboard)
+        ::duetos::drivers::input::KeyboardLedsRefresh();
 }
 
 } // namespace duetos::drivers::usb::xhci::internal
@@ -1991,6 +2087,7 @@ bool XhciPortReattachLocked(u32 ctrlr_idx, u8 port_num)
         ++info.hubs_enumerated;
         EnumerateHubDownstream(rt, info, rec, DeviceForControllerSlot(ctrlr_idx, rec.slot_id), /*depth=*/0u);
     }
+    XhciEnumerationFinished(ctrlr_idx, port_num);
 
     KLOG_INFO_2V("drivers/usb/xhci", "port re-attached online", "port", static_cast<u64>(port_num), "slot",
                  static_cast<u64>(rec.slot_id));

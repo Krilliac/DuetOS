@@ -9,6 +9,7 @@ LIBRARY kernel32.dll
 EXPORTS
     CloseHandle
     ExitProcess
+    GetLastError
     GetStdHandle
     ReadFile
     WriteFile

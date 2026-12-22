@@ -48,6 +48,10 @@ void End();
 /// (dropping it when full) and return true; else return false.
 bool CaptureChar(char c);
 
+/// True when the calling task is capturing and its innermost capture takes
+/// no more bytes: whatever it prints now is dropped.
+bool Full();
+
 /// Key of the calling task (never 0). Kernel: from sched::CurrentTaskId();
 /// hosted tests provide their own definition.
 u64 CaptureTaskKey();

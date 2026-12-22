@@ -7,44 +7,39 @@
 #include "util/types.h"
 
 /*
- * DuetOS NVMe driver — v0.
+ * DuetOS NVMe driver.
  *
- * Minimum viable driver for the "SSD path" — M.2 NVMe is the
- * dominant storage form factor for modern PCs, and QEMU's
- * `-device nvme` exercises the same register + queue model as
+ * M.2 NVMe is the dominant storage form factor for modern PCs, and
+ * QEMU's `-device nvme` exercises the same register + queue model as
  * real silicon (PCIe class 0x01 / subclass 0x08 / prog_if 0x02).
  *
- * Scope limits (v0):
- *   - Polling-mode only. No IRQ wiring. Each I/O busy-waits
- *     on the completion queue's phase tag flip, with an
- *     HPET-based deadline derived from CAP.TO. Fine for a
- *     boot-time self-test + initial filesystem bring-up;
- *     MSI-X wiring lands when a workload cares about CPU
- *     time during I/O.
+ * Shape and limits:
+ *   - I/O completions are MSI-X interrupt driven (the waiter
+ *     sleeps on a sequence-checked wait queue); the admin queue,
+ *     the panic writer and controllers without MSI-X poll. Every
+ *     wait has a deadline derived from CAP.TO.
  *   - One admin queue pair (QID 0) + one I/O queue pair
  *     (QID 1), each sized against CAP.MQES (capped at 64
  *     entries so both queues fit on one 4 KiB page each).
- *     No per-CPU queues, no interrupt coalescing.
- *   - Namespace 1 only. NVMe supports 1..65535; NSID=1 is the
- *     only namespace QEMU exposes by default and covers every
- *     consumer-class SSD.
+ *     One I/O command is outstanding per controller at a time.
+ *   - Up to kNvmeMaxNamespaces active namespaces per controller.
  *   - 512-byte or 4 KiB sector support (whichever the
  *     namespace reports via LBA Format 0). No multi-format
  *     namespaces.
- *   - Multi-page transfers via PRP1 + PRP2 (two pages) or
- *     PRP1 + single-level PRP list (up to 16 pages per
- *     command, bounded by the staging buffer + MDTS from
- *     Identify Controller). Chained PRP lists not yet
- *     implemented — a single list page covers 2 MiB of
- *     payload, well above our staging cap.
- *   - All I/O goes through a pre-allocated 64 KiB contiguous
- *     staging buffer (physically contiguous by construction,
- *     required because user buffers aren't guaranteed to be).
- *     Read = device-to-staging + staging-to-user memcpy;
- *     write = user-to-staging memcpy + staging-to-device.
- *   - No write path beyond `NvmeWrite` — there's no write
- *     coalescing, no FUA flag, no Flush command. Writes hit
- *     the device immediately.
+ *   - A request of any length is split into commands of at most
+ *     MDTS bytes. A buffer that is physically contiguous
+ *     direct-map memory, dword aligned and inside the
+ *     controller's IOMMU domain is named by the PRPs directly, up
+ *     to 1 MiB per command (one PRP list page; lists are not
+ *     chained). Everything else, and every panic write, is copied
+ *     through a pre-allocated 64 KiB staging buffer.
+ *   - A failed direct transfer returns only once the controller
+ *     cannot touch the caller's pages any more: the command was
+ *     aborted and its CQE consumed, the reset was confirmed
+ *     (CSTS.RDY=0), or bus mastering reads back 0. If none of
+ *     these can be had the request keeps waiting.
+ *   - Flush and Dataset Management (Deallocate) are wired; there
+ *     is no FUA write.
  *
  * Real-hardware hardening (present, differs from QEMU-only v0):
  *   - CAP.MPSMIN / MPSMAX validated against the host 4 KiB page
@@ -96,7 +91,8 @@ bool NvmeNoDiskWriteEnabled();
 /// `NvmeInit` re-walks PCI cleanly. The MMIO mapping for BAR0
 /// and the block-layer handle leak (same caveat ahci / pci /
 /// framebuffer document for their MMIO mappings + block
-/// handles). Idempotent.
+/// handles). Idempotent. Does nothing while a request keeps its
+/// buffer because a controller will not stop its DMA.
 void NvmeTeardown();
 
 /// S3 suspend hooks. Prepare refuses when any I/O is in flight; otherwise
@@ -288,6 +284,11 @@ u32 NvmeControllerCount();
 
 /// True iff controller slot `ctrl_idx` is currently online.
 bool NvmeControllerOnline(u32 ctrl_idx);
+
+/// Completions, over all controllers since boot, that a waiter found only by
+/// its timeout because no interrupt arrived. Stays 0 on a healthy interrupt
+/// path; each one cost that request up to a timer tick. Shown by `lsblk`.
+u64 NvmeMissedIrqCompletions();
 
 /// Number of active namespaces on controller `ctrl_idx`.
 u32 NvmeControllerNamespaceCount(u32 ctrl_idx);

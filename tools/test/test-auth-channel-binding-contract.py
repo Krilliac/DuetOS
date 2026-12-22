@@ -644,12 +644,14 @@ class AuthChannelBindingContract(unittest.TestCase):
         reopen = body(LOGIN, "void LoginReopenGate()")
         self.assertIn("ReopenGateIn(GateModeForDisplay());", reopen)
         self.assertNotIn("g_login.mode", reopen)
-        # LoginLock: the display's mode, never the stored one.
+        # LoginLock: the same choice, never the stored mode.
         lock = body(LOGIN, "void LoginLock()")
         self.assertIn("const LoginMode mode = GateModeForDisplay();", lock)
         self.assertNotIn("g_login.mode", lock)
         display = body(LOGIN, "LoginMode GateModeForDisplay()")
-        self.assertIn("GetDisplayMode() == duetos::drivers::video::DisplayMode::Desktop ? LoginMode::Gui", display)
+        # On every screen the GUI gate: the text one shows the session's console.
+        self.assertRegex(display, r"DisplayMode::Desktop\s*\|\|\s*duetos::drivers::video::FramebufferAvailable\(\)")
+        self.assertRegex(display, r"\?\s*LoginMode::Gui\s*:\s*LoginMode::Tty;")
         # The COM1 gate login opens the session as Local and re-marks it
         # Serial afterwards; a desktop logout (always under the compositor
         # lock) must not land between the two, so the serial pump feeds the
@@ -743,9 +745,9 @@ class AuthChannelBindingContract(unittest.TestCase):
         broker_h = (KERNEL_DIR / "security/broker.h").read_text(encoding="utf-8")
         self.assertIn("const char* origin;", broker_h[broker_h.index("struct BrokerRequest"):])
         broker = (KERNEL_DIR / "security/broker.cpp").read_text(encoding="utf-8")
-        run = body(broker, "bool RunPrompt(const char* reason, const char* origin, char* out_pw, u32 cap)")
-        for path in ("RunPromptDeferred(reason, origin, out_pw, cap)", "DefaultPromptCli(reason, origin, out_pw, cap)",
-                     "DefaultPromptGui(reason, origin, out_pw, cap)"):
+        run = body(broker, "PromptResult RunPrompt(const char* reason, const char* origin, char* out_pw, u32 cap,")
+        for path in ("RunPromptDeferred(reason, origin, out_pw, cap)", "DefaultPromptCli(reason, origin, out_pw, cap, request_id)",
+                     "DefaultPromptGui(reason, origin, out_pw, cap, request_id)"):
             self.assertIn(path, run)
         self.assertIn("req.origin, pw, sizeof(pw))", body(broker, "BrokerOutcome BrokerRequestElevation("))
         self.assertIn("StrCopyBounded(g_deferred.origin, origin", broker)

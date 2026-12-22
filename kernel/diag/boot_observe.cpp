@@ -29,15 +29,28 @@ struct PhaseSlot
                    ///< that start before HPET is calibrated still have
                    ///< a finalize-time duration.
     u64 dur_ms;    ///< Finalised span (next-enter or report); valid iff dur_known.
+    u64 dur_tsc;   ///< Same span in TSC ticks; the report converts it for a
+                   ///< phase that ended before the TSC rate was known.
     bool dur_known;
 };
 
+constexpr u32 kSlowestSteps = 10;
+
+struct StepCost
+{
+    const char* name; ///< nullptr == free row.
+    u64 tsc_ticks;
+};
+
 constinit PhaseSlot g_slots[kPhaseCount] = {};
-constinit i32 g_active = -1;               ///< Ordinal of the active phase, -1 == none.
-constinit i32 g_last_entered = -1;         ///< For panic attribution.
-constinit u64 g_boot_first_ms = 0;         ///< First non-zero NowMs() seen (total basis).
-constinit bool g_suppressed = false;       ///< InitSelfTest plumbing window.
-constinit u32 g_stall_phase = kPhaseCount; ///< == kPhaseCount means disarmed.
+constinit i32 g_active = -1;                      ///< Ordinal of the active phase, -1 == none.
+constinit i32 g_last_entered = -1;                ///< For panic attribution.
+constinit StepCost g_slowest[kSlowestSteps] = {}; ///< Longest first.
+constinit const char* g_step_name = nullptr;      ///< Open step, nullptr == none.
+constinit u64 g_step_tsc = 0;                     ///< TscRead() when it was opened.
+constinit bool g_suppressed = false;              ///< InitSelfTest plumbing window.
+constinit u32 g_stall_phase = kPhaseCount;        ///< == kPhaseCount means disarmed.
+constinit u64 g_first_compose_tsc = 0;            ///< 0 == nothing composed yet.
 
 u64 NowMs()
 {
@@ -125,6 +138,7 @@ void FinalisePhase(u32 ord, u64 now_ms)
     // the cycles-only path so a later BootReportEmit pass that has
     // since calibrated TSC can re-derive ms from enter_tsc on its own.
     g_slots[ord].dur_ms = (src == DurSource::TscCycles) ? 0 : dur;
+    g_slots[ord].dur_tsc = cycles;
     g_slots[ord].dur_known = (src == DurSource::Ms || src == DurSource::TscMs);
 
     // Hold g_serial_lock for the whole sentinel so a concurrent AP-
@@ -161,6 +175,15 @@ void FinalisePhase(u32 ord, u64 now_ms)
     arch::SerialWrite("\n");
 }
 
+void CloseStep()
+{
+    if (g_step_name != nullptr)
+    {
+        BootStepRecord(g_step_name, arch::TscRead() - g_step_tsc);
+        g_step_name = nullptr;
+    }
+}
+
 } // namespace
 
 void BootObserveSetStallPhase(core::Phase phase)
@@ -191,6 +214,7 @@ void BootPhaseEnter(core::Phase phase)
         return;
     }
 
+    CloseStep();
     const u64 now = NowMs();
 
     // A phase is active until the NEXT phase enters — the real boot
@@ -208,10 +232,6 @@ void BootPhaseEnter(core::Phase phase)
     // emit a meaningful duration for the early phases (Earlycon ..
     // Vfs) once the calibration completes mid-boot.
     g_slots[ord].enter_tsc = arch::TscRead();
-    if (g_boot_first_ms == 0 && now != 0)
-    {
-        g_boot_first_ms = now;
-    }
     g_active = static_cast<i32>(ord);
     g_last_entered = static_cast<i32>(ord);
 
@@ -303,8 +323,50 @@ void BootWatchdogOnWedge()
     }
 }
 
+void BootStepMark(const char* name)
+{
+    if (g_suppressed)
+    {
+        return;
+    }
+    CloseStep();
+    g_step_name = name;
+    g_step_tsc = arch::TscRead();
+}
+
+void BootStepRecord(const char* name, u64 tsc_ticks)
+{
+    if (name == nullptr || g_suppressed)
+    {
+        return;
+    }
+    u32 at = kSlowestSteps;
+    while (at > 0 && (g_slowest[at - 1].name == nullptr || tsc_ticks > g_slowest[at - 1].tsc_ticks))
+    {
+        --at;
+    }
+    if (at == kSlowestSteps)
+    {
+        return;
+    }
+    for (u32 i = kSlowestSteps - 1; i > at; --i)
+    {
+        g_slowest[i] = g_slowest[i - 1];
+    }
+    g_slowest[at] = {name, tsc_ticks};
+}
+
+void BootMarkFirstCompose()
+{
+    if (g_first_compose_tsc == 0)
+    {
+        g_first_compose_tsc = arch::TscRead();
+    }
+}
+
 void BootReportEmit()
 {
+    CloseStep();
     const u64 now = NowMs();
 
     // Finalise the phase still active at the sentinel (typically
@@ -343,9 +405,17 @@ void BootReportEmit()
         }
     }
     const BootReportSummary summary = SummarizeBootReport(initcall_pass, initcall_fail, debug::BootSelftestFailCount());
-    const bool total_known = (now != 0 && g_boot_first_ms != 0);
-    const u64 total_ms = total_known ? (now - g_boot_first_ms) : 0;
     const char* result_str = BootReportResultString(summary);
+    // Both totals are measured from the first phase's TSC: the clocksource
+    // comes up part-way through the boot, after the first compose. The rate is
+    // the LAPIC-timer bring-up's; the timekeeper registers none without an
+    // invariant TSC.
+    const u64 first_tsc = g_slots[static_cast<u32>(core::Phase::Earlycon)].enter_tsc;
+    const u64 tsc_khz = arch::TimerTscFrequencyHz() / 1000;
+    const bool total_known = first_tsc != 0 && tsc_khz != 0;
+    const u64 total_ms = total_known ? (arch::TscRead() - first_tsc) / tsc_khz : 0;
+    const bool compose_known = total_known && g_first_compose_tsc > first_tsc;
+    const u64 compose_ms = compose_known ? (g_first_compose_tsc - first_tsc) / tsc_khz : 0;
 
     {
         arch::SerialLineGuard guard;
@@ -360,7 +430,22 @@ void BootReportEmit()
             arch::SerialWrite("[boot-report] phase=");
             arch::SerialWrite(phase_name);
             arch::SerialWrite(" dur_ms=");
-            EmitDurField(g_slots[p].dur_ms, g_slots[p].dur_known);
+            if (!g_slots[p].dur_known && g_slots[p].dur_tsc != 0 && tsc_khz != 0)
+            {
+                SerialWriteDec(g_slots[p].dur_tsc / tsc_khz);
+            }
+            else
+            {
+                EmitDurField(g_slots[p].dur_ms, g_slots[p].dur_known);
+            }
+            arch::SerialWrite("\n");
+        }
+        for (u32 i = 0; i < kSlowestSteps && g_slowest[i].name != nullptr && tsc_khz != 0; ++i)
+        {
+            arch::SerialWrite("[boot-report] slow_step=");
+            arch::SerialWrite(g_slowest[i].name);
+            arch::SerialWrite(" ms=");
+            SerialWriteDec(g_slowest[i].tsc_ticks / tsc_khz);
             arch::SerialWrite("\n");
         }
         arch::SerialWrite("[boot-report] selftests pass=");
@@ -368,6 +453,12 @@ void BootReportEmit()
         arch::SerialWrite(" fail=");
         SerialWriteDec(summary.selftest_fail);
         arch::SerialWrite("\n");
+        if (compose_known)
+        {
+            arch::SerialWrite("[boot-report] first_compose_ms=");
+            SerialWriteDec(compose_ms);
+            arch::SerialWrite("\n");
+        }
         arch::SerialWrite("[boot-report] total_ms=");
         if (total_known)
         {

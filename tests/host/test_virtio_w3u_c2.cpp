@@ -220,6 +220,8 @@ struct ReqSlot
 {
     volatile u8 done;
     u8 in_use;
+    u64 wake_seq;
+    duetos::sched::WaitQueue wait;
 };
 
 struct DeviceState
@@ -243,6 +245,7 @@ struct DeviceState
     sync::SpinLock vq_lock;
     duetos::sched::WaitQueue cq_wait;
     duetos::sched::WaitQueue slot_free_wait;
+    u64 slot_free_seq;
 };
 DeviceState g_blk = {};
 
@@ -266,6 +269,7 @@ void VirtioDmaFreePage(const VirtioPciLayout*, u64)
 namespace
 {
 #include "w3uc2_park_keeping.inc"
+#include "w3uc2_wake_slot_owners.inc"
 #include "w3uc2_quiesce_device.inc"
 #include "w3uc2_unwind_failed_probe.inc"
 } // namespace

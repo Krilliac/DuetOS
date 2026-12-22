@@ -604,15 +604,42 @@ def wait_for_serial_marker(
     return False
 
 
-def launch_start_menu_app(qmp: QmpClient, root_steps: int, sub_steps: int, step_delay: float = 0.08) -> None:
+# What each app is called in the start menu's search field, and the id the kernel
+# prints when it opens: `[ui] menu fire action=0x...`, 100 + the app's role
+# (DispatchBootMenuAction, kernel/core/menu_dispatch.cpp).
+START_MENU_APPS: dict[str, int] = {
+    "calculator": 100,
+    "notepad": 101,
+    "task manager": 102,
+    "files": 104,
+    "browser": 111,
+}
+MENU_FIRE_RE = re.compile(r"\[ui\] menu fire action=(?:0x)?([0-9a-fA-F]+)")
+
+
+def launch_start_menu_app(qmp: QmpClient, serial_log: Path, app: str, step_delay: float = 0.08) -> bool:
+    """Open `app` from the start menu by its name and say whether it opened.
+
+    Ctrl+Esc puts the keyboard in the menu's search field on every theme, so
+    the name is typed and Enter takes the top hit. Positions in the menu are
+    not used: they differ per theme and the list begins with recent apps.
+    True only when the serial log shows that this app's action ran.
+    """
+    action = START_MENU_APPS[app]
     nav_pause = min(0.14, max(0.005, step_delay * 1.5))
-    qmp.send_key(["ctrl", "esc"], settle_s=nav_pause)
-    for _ in range(root_steps):
-        qmp.send_key(["down"], settle_s=nav_pause)
-    qmp.send_key(["right"], settle_s=nav_pause)
-    for _ in range(sub_steps):
-        qmp.send_key(["down"], settle_s=nav_pause)
+    before = len(read_serial_text(serial_log))
+    qmp.send_key(["ctrl", "esc"], settle_s=max(nav_pause, min(0.4, step_delay * 4)))
+    qmp.type_text(app, gap_s=step_delay)
+    time.sleep(min(0.4, max(0.005, step_delay * 4)))
     qmp.send_key(["ret"], settle_s=min(0.28, max(0.01, step_delay * 3.0)))
+    deadline = time.monotonic() + min(5.0, max(0.2, step_delay * 60))
+    while True:
+        fired = [int(m, 16) for m in MENU_FIRE_RE.findall(read_serial_text(serial_log)[before:])]
+        if fired:
+            return action in fired
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
 
 
 def _frame_rendered_ok(frame: FrameMetrics) -> bool:
@@ -706,10 +733,13 @@ def run_ux_window_stages(
 
     # 4. App launches (Calculator, Notepad, Task Manager) + Alt+Tab
     t0 = time.monotonic()
-    launch_start_menu_app(qmp, 0, 0, step_delay=step_delay)  # Calculator
-    qmp.type_text("7+5=", gap_s=step_delay)
-    launch_start_menu_app(qmp, 0, 1, step_delay=step_delay)  # Notepad
-    launch_start_menu_app(qmp, 2, 1, step_delay=step_delay)  # Task Manager
+    apps_launched: list[str] = []
+    if launch_start_menu_app(qmp, serial_log, "calculator", step_delay=step_delay):
+        apps_launched.append("calculator")
+        qmp.type_text("7+5=", gap_s=step_delay)
+    for app in ("notepad", "task manager"):
+        if launch_start_menu_app(qmp, serial_log, app, step_delay=step_delay):
+            apps_launched.append(app)
     f_apps = qmp.screendump_png(shots_dir / "04a-apps-launched.png", scratch_dir, prev=idle_frame, keep_ppm=keep_ppm)
     qmp.send_key(["alt", "tab"], settle_s=max(0.28, step_delay * 3))
     f_alttab = qmp.screendump_png(shots_dir / "04b-alt-tab.png", scratch_dir, prev=f_apps, keep_ppm=keep_ppm)
@@ -719,7 +749,8 @@ def run_ux_window_stages(
         StageResult(
             name="app_launches_and_alt_tab",
             ok=(
-                _frame_rendered_ok(f_apps)
+                apps_launched == ["calculator", "notepad", "task manager"]
+                and _frame_rendered_ok(f_apps)
                 and _frame_rendered_ok(f_alttab)
                 and f_apps.pixel_delta_vs_prev > 0.01
                 and f_alttab.pixel_delta_vs_prev > 0.005
@@ -727,7 +758,7 @@ def run_ux_window_stages(
             duration_ms=round((time.monotonic() - t0) * 1000, 1),
             screenshots=[f_apps.to_dict(), f_alttab.to_dict()],
             serial_markers_seen=markers,
-            details={"apps_launched": ["calculator", "notepad", "taskmanager"]},
+            details={"apps_launched": apps_launched},
         )
     )
 
@@ -831,9 +862,9 @@ def run_ux_v2_browser_and_files_stages(
     # Tile static Files on the right half first so Task Manager's 100 Hz sparkline
     # cannot contaminate Browser tab/Library deltas and both panes test DuetLight.
     t0 = time.monotonic()
-    launch_start_menu_app(qmp, 0, 2, step_delay=step_delay)  # APPS -> FILES
+    files_tiled = launch_start_menu_app(qmp, serial_log, "files", step_delay=step_delay)
     qmp.send_key(["ctrl", "alt", "right"], settle_s=snap_settle)
-    launch_start_menu_app(qmp, 0, 5, step_delay=step_delay)  # APPS -> BROWSER
+    browser_opened = launch_start_menu_app(qmp, serial_log, "browser", step_delay=step_delay)
     qmp.send_key(["ctrl", "alt", "left"], settle_s=snap_settle)
     f_br_open = qmp.screendump_png(shots_dir / "08a-browser-open.png", scratch_dir, keep_ppm=keep_ppm)
     qmp.send_key(["ctrl", "t"], settle_s=act_settle)
@@ -869,7 +900,9 @@ def run_ux_v2_browser_and_files_stages(
     ser = read_serial_text(serial_log)
     light_markers = [m for m in ("[ui] theme set -> duetlight", "[ui] theme set ->") if m in ser]
     browser_ok = (
-        _frame_rendered_ok(f_br_open)
+        files_tiled
+        and browser_opened
+        and _frame_rendered_ok(f_br_open)
         and _frame_rendered_ok(f_br_tabs)
         and _frame_rendered_ok(f_br_closed)
         and _frame_rendered_ok(f_br_lib)
@@ -888,6 +921,7 @@ def run_ux_v2_browser_and_files_stages(
             screenshots=[f_br_open.to_dict(), f_br_tabs.to_dict(), f_br_closed.to_dict(), f_br_lib.to_dict(), f_light.to_dict()],
             serial_markers_seen=light_markers,
             details={
+                "apps_launched": [a for a, ok in (("files", files_tiled), ("browser", browser_opened)) if ok],
                 "library_trigger": lib_trigger,
                 "dark_bright_ratio": round(f_br_lib.bright_pixel_ratio, 5),
                 "light_bright_ratio": round(f_light.bright_pixel_ratio, 5),
@@ -897,7 +931,7 @@ def run_ux_v2_browser_and_files_stages(
 
     # 9. Files live '/' filter + Esc clear
     t0 = time.monotonic()
-    launch_start_menu_app(qmp, 0, 2, step_delay=step_delay)  # APPS -> FILES
+    files_opened = launch_start_menu_app(qmp, serial_log, "files", step_delay=step_delay)
     f_files_open = qmp.screendump_png(shots_dir / "09a-files-open.png", scratch_dir, keep_ppm=keep_ppm)
     qmp.type_text("/zz", gap_s=step_delay)
     time.sleep(min(0.2, max(0.01, step_delay * 2)))
@@ -908,7 +942,8 @@ def run_ux_v2_browser_and_files_stages(
         StageResult(
             name="files_live_filter",
             ok=(
-                _frame_rendered_ok(f_files_open)
+                files_opened
+                and _frame_rendered_ok(f_files_open)
                 and _frame_rendered_ok(f_files_filt)
                 and _frame_rendered_ok(f_files_clr)
                 and f_files_filt.pixel_delta_vs_prev > 0.001
@@ -916,6 +951,7 @@ def run_ux_v2_browser_and_files_stages(
             ),
             duration_ms=round((time.monotonic() - t0) * 1000, 1),
             screenshots=[f_files_open.to_dict(), f_files_filt.to_dict(), f_files_clr.to_dict()],
+            details={"apps_launched": ["files"] if files_opened else []},
         )
     )
     return stages
@@ -934,7 +970,7 @@ def run_ux_v2_notes_and_context_stages(
 
     # 10. Notes Ctrl+F inline Find bar + Esc close
     t0 = time.monotonic()
-    launch_start_menu_app(qmp, 0, 1, step_delay=step_delay)  # APPS -> NOTEPAD
+    notes_opened = launch_start_menu_app(qmp, serial_log, "notepad", step_delay=step_delay)
     f_notes_open = qmp.screendump_png(shots_dir / "10a-notes-open.png", scratch_dir, keep_ppm=keep_ppm)
     qmp.send_key(["ctrl", "f"], settle_s=act_settle)
     qmp.type_text("note", gap_s=step_delay)
@@ -947,7 +983,8 @@ def run_ux_v2_notes_and_context_stages(
         StageResult(
             name="notes_inline_find",
             ok=(
-                _frame_rendered_ok(f_notes_open)
+                notes_opened
+                and _frame_rendered_ok(f_notes_open)
                 and _frame_rendered_ok(f_notes_find)
                 and _frame_rendered_ok(f_notes_closed)
                 and f_notes_find.pixel_delta_vs_prev > 0.001
@@ -956,6 +993,7 @@ def run_ux_v2_notes_and_context_stages(
             duration_ms=round((time.monotonic() - t0) * 1000, 1),
             screenshots=[f_notes_open.to_dict(), f_notes_find.to_dict(), f_notes_closed.to_dict()],
             serial_markers_seen=find_markers,
+            details={"apps_launched": ["notepad"] if notes_opened else []},
         )
     )
 
@@ -1245,7 +1283,7 @@ def run_live_admin_purple_stage(
                         details={"transport": transport, "serial_health": health_now},
                         error=f"kernel fault during live purple: {health_now['hard_fault_samples'][0]}",
                     )
-                if "[purple]   coverage:" in ser_now:
+                if PURPLE_COVERAGE_RE.search(ser_now):  # with its %: the line may still be being written
                     break
                 time.sleep(0.05)
             qmp.send_key(["ctrl", "alt", "t"], settle_s=tty_settle)

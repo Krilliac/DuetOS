@@ -1,8 +1,9 @@
 /*
  * DuetOS — TCP v1 periodic timer.
  *
- * Spawned as a kernel task by tcp::Init. Sleeps kTimerTickMs ms,
- * grabs the global net-stack lock, walks every TCB, and fires:
+ * Spawned as a kernel task by tcp::Init. While any connection exists it
+ * sleeps kTimerTickMs ms at a time, grabs g_tcb_lock, walks every TCB, and
+ * fires (with no connection it parks, see TcpTimerEntry):
  *   - retransmits when rtx_deadline expired
  *   - the delayed-ACK timer
  *   - TIME_WAIT expiry → DropTcb
@@ -37,7 +38,7 @@ void RetransmitFirstUnacked(Tcb& t)
     {
         if (t.rtx_queue[i].len == 0)
             continue;
-        const u32 off = t.rtx_queue[i].seq - t.snd_una;
+        const u32 off = SeqSub(t.rtx_queue[i].seq, t.snd_una);
         if (off < best)
         {
             best = off;
@@ -65,7 +66,7 @@ void RetransmitFirstUnacked(Tcb& t)
     }
     else
     {
-        t.ssthresh = (t.snd_nxt - t.snd_una) / 2;
+        t.ssthresh = SeqSub(t.snd_nxt, t.snd_una) / 2;
         if (t.ssthresh < 2u * t.mss_send)
             t.ssthresh = 2u * t.mss_send;
     }
@@ -154,7 +155,7 @@ void TimerTick()
             t.rto_ticks = t.rto_ticks * 2;
             if (t.rto_ticks > MsToTicks(kMaxRtoMs))
                 t.rto_ticks = MsToTicks(kMaxRtoMs);
-            SendSegment(t, kFlagAck | kFlagFin, t.snd_nxt - 1, t.rcv_nxt, nullptr, 0);
+            SendSegment(t, kFlagAck | kFlagFin, SeqSub(t.snd_nxt, 1), t.rcv_nxt, nullptr, 0);
             ++g_stats.retrans;
             t.rtx_deadline = now + t.rto_ticks;
         }
@@ -209,7 +210,7 @@ void TimerTick()
         {
             // Empty ACK at the stale sequence snd_una - 1: unacceptable to the peer, which MUST answer with an ACK
             // (RFC 9293 3.10.7.4).
-            SendSegment(t, kFlagAck, t.snd_una - 1, t.rcv_nxt, nullptr, 0);
+            SendSegment(t, kFlagAck, SeqSub(t.snd_una, 1), t.rcv_nxt, nullptr, 0);
             ++g_stats.keepalive_probes;
             ++t.keepalive_unanswered;
             t.keepalive_deadline = now + MsToTicks(kKeepAliveIntervalMs);
@@ -261,7 +262,7 @@ void TimerTick()
                 }
                 ++t.retries;
             }
-            SendSegment(t, kFlagAck, t.snd_una - 1, t.rcv_nxt, nullptr, 0);
+            SendSegment(t, kFlagAck, SeqSub(t.snd_una, 1), t.rcv_nxt, nullptr, 0);
             ++g_stats.persist_probes;
             t.persist_backoff_ticks = t.persist_backoff_ticks ? (t.persist_backoff_ticks * 2) : t.rto_ticks;
             if (t.persist_backoff_ticks > MsToTicks(kMaxRtoMs))
@@ -275,10 +276,40 @@ void TimerTick()
 namespace
 {
 
+// Parked tcp-timer task. `g_timer_seq` moves before every wake (atomic).
+constinit sched::WaitQueue g_timer_wait = {};
+constinit u64 g_timer_seq = 0;
+
+// Backstop for a slot that went live without MarkTcbLive (the in-kernel
+// self-tests build theirs by hand).
+constexpr u64 kTimerParkMs = 1000;
+
+// True when some connection may need a deadline served. A listener has none.
+bool AnyConnectionLive()
+{
+    using namespace internal;
+    const auto flags = sync::SpinLockAcquire(g_tcb_lock);
+    bool live = false;
+    for (u32 i = 0; i < kTcbCap && !live; ++i)
+        live = g_tcbs[i].in_use && !g_tcbs[i].is_listener;
+    sync::SpinLockRelease(g_tcb_lock, flags);
+    return live;
+}
+
 void TcpTimerEntry(void*)
 {
     while (true)
     {
+        // Sampled before the table is read: a connection made after the scan
+        // moves the sequence, so the park below returns at once.
+        const u64 observed = __atomic_load_n(&g_timer_seq, __ATOMIC_ACQUIRE);
+        if (!AnyConnectionLive())
+        {
+            const auto woke = sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
+                &g_timer_wait, &g_timer_seq, observed, internal::MsToTicks(kTimerParkMs));
+            if (woke == sched::WaitQueueBlockResult::TimedOut)
+                continue;
+        }
         sched::SchedSleepTicks(internal::MsToTicks(kTimerTickMs));
         TimerTick();
     }
@@ -288,6 +319,13 @@ void TcpTimerEntry(void*)
 
 namespace internal
 {
+
+void MarkTcbLive(Tcb& t)
+{
+    t.in_use = true;
+    (void)__atomic_add_fetch(&g_timer_seq, 1ULL, __ATOMIC_RELEASE);
+    (void)sched::WaitQueueWakeAll(&g_timer_wait);
+}
 
 void StartTimerTask()
 {

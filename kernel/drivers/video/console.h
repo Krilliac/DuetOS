@@ -50,6 +50,12 @@ void ConsoleInit(u32 x, u32 y, u32 fg, u32 bg);
 /// DesktopCompose if visible update is wanted.
 void ConsoleClear();
 
+/// Clear the default session's grid and output ring, whichever session is
+/// active: the desktop goes to another login session (login.cpp
+/// kDesktopScrubHooks), and text mode would show it what the last one typed
+/// and read. Does NOT repaint. Task context, takes the console locks only.
+void ConsoleResetForLogout();
+
 /// Append one character at the cursor position and advance.
 /// '\n' moves to the next row + column 0. '\r' moves to column 0
 /// without changing row. Any other non-printable is rendered as
@@ -66,6 +72,11 @@ void ConsoleWrite(const char* s);
 
 /// Stream a string followed by a newline.
 void ConsoleWriteln(const char* s);
+
+/// ConsoleWrite for text the user must see before they answer it (a password
+/// prompt): always into the shell console's grid, also while the calling task
+/// is captured (a pipe) or another session is active (a second Terminal tab).
+void ConsoleWriteScreen(const char* s);
 
 /// Fill the console's bounding rect with the bg colour, then draw
 /// every character in the buffer. Safe to call repeatedly; called
@@ -128,6 +139,11 @@ bool ConsoleBeginCapture(char* buf, u32 cap, u32* len_out);
 /// to the enclosing capture, or to the scrollback.
 void ConsoleEndCapture();
 
+/// True when the calling task's innermost capture is full, so that nothing it
+/// prints from here on goes anywhere. A command that streams without a bound
+/// (`cat` of a huge file through a pipe or drsh) ends there.
+bool ConsoleCaptureFull();
+
 /// Toggle COM1 mirroring of the shell console. When on, every
 /// byte the shell writes to its scrollback also goes out the
 /// 16550 — a host terminal connected via QEMU's `-serial stdio`
@@ -148,6 +164,9 @@ void ConsoleEnableSerialMirror(bool on);
 // ---------------------------------------------------------------
 
 void ConsoleSetPaintEnabled(bool enabled);
+/// Text mode shows nothing but the console, so while it is on the toggle above
+/// is only the desktop's setting. Set by SetDisplayMode (widget.cpp).
+void ConsoleSetTextMode(bool on);
 bool ConsoleIsPaintEnabled();
 
 // ---------------------------------------------------------------

@@ -4,7 +4,7 @@
 >
 > **Execution context:** Userland (D3D DLLs) -> kernel Vulkan ICD (D3D11) or shared software rasterizer (D3D9/12) -> SYS_GDI_BITBLT -> compositor
 >
-> **Maturity:** v0.2 — `D3D{9,11,12}CreateDevice` -> `Clear` + `Draw*` -> `Present` works on the canonical Win SDK ABI. D3D11 swap chains record Clear/Draw as real VkOps replayed by the kernel ICD; D3D9/D3D12 stay on the userland software rasterizer. No real GPU, no app-shader execution, no Z-buffer.
+> **Maturity:** v0.2 — `D3D{9,11,12}CreateDevice` -> `Clear` + `Draw*` -> `Present` works on the canonical Win SDK ABI. D3D11 swap chains record Clear/Draw as real VkOps replayed by the kernel ICD; D3D9/D3D12 stay on the userland software rasterizer. D3D11 and D3D12 run app vertex/pixel shaders on a userland DXBC VM with texture sampling and a Z-buffer; D3D9 has neither shader execution nor a Z-buffer. No real GPU.
 
 ## Overview
 
@@ -28,7 +28,10 @@ and triangle `Draw*` record real VkOps into the kernel command tape;
 `Present` submits it and the **kernel** rasterizer
 (`kernel/subsystems/graphics/graphics_vk_raster.cpp`) paints the
 pixels, which are then synced into the user-heap back buffer for the
-existing BitBlt present. Driver types NULL / SOFTWARE / WARP — and
+existing BitBlt present. A draw with an app vertex or pixel shader
+bound does not go on the tape: the DLL flushes the tape and runs the
+shader on the userland DXBC VM (see
+[Shader execution](#shader-execution)). Driver types NULL / SOFTWARE / WARP — and
 any vk-setup failure (one `[d3d11] vk backend unavailable; software
 fallback` debug line) — keep the software path. The
 `DuetOS_D3D11_PeekBackendKind(swapchain)` export reports which back
@@ -89,18 +92,27 @@ The userland `d3dcompiler.dll` (source:
 `D3DReflect` / `D3DDisassemble`. The compiler is real but the
 HLSL subset is small:
 
-- Lexer recognises the `float`/`floatN`/`int`/`uint`/`half`/
-  `Texture2D`/`SamplerState` keyword set, identifiers, decimal
-  numbers (with optional `f` / `h` suffix), line + block
-  comments, and the punctuation needed for the supported
-  grammar.
-- Parser is recursive-descent over a top-level grammar of
-  struct declarations, `cbuffer` blocks, and function
-  definitions; statements are `return`, local-decl with
-  optional initialiser, and expression-statements; expressions
-  are arithmetic with `+ - * /`, unary `-`, parenthesisation,
-  field access (`.xyzw`), function calls, and type
-  constructors (`float4(x, y, z, w)`).
+- Lexer recognises the type keywords (`float`/`floatN`,
+  `float4x4`/`matrix`, `int`/`uint`/`half`/`bool`, `Texture2D`,
+  `SamplerState`), identifiers, decimal numbers (with optional `f` /
+  `h` suffix), comments, and the punctuation of the grammar below.
+  There is no preprocessor: `#` lines are skipped, and the `defines`
+  and include handler arguments are ignored.
+- Parser is recursive-descent over struct declarations, `cbuffer`
+  blocks, texture and sampler globals and functions. Statements are
+  blocks, local declarations with an optional initialiser,
+  expression statements, `if`/`else`, `discard` and `return`. There
+  are no loops.
+- Expressions are `+ - * /`, the comparisons `< > <= >= == !=`,
+  assignment (with a write mask), unary `-`, parentheses, field access
+  and swizzles, type constructors, `tex.Sample`, and the intrinsics
+  `mul`, `dot`, `lerp`, `saturate`, `abs`, `clip`, `min`, `max`,
+  `clamp`, `sin`, `cos`, `normalize`, `length`, `sqrt`, `rsqrt`,
+  `frac`, `floor`, `ceil`, `trunc`, `round`, `log2` and `exp2`. No
+  logical operators, `?:` or `%`.
+- GAP: source outside this subset that still looks like a shader
+  compiles with `S_OK` to a placeholder blob with no shader
+  instructions.
 - Bytecode emitter produces a deterministic DXBC-shaped blob:
   `DXBC` magic + 16-byte FNV-1a-derived hash + reserved + total
   size + chunk directory pointing at SHEX (executable opcode
@@ -108,32 +120,53 @@ HLSL subset is small:
   and STAT (node + token totals).
 
 The blob is wrapped in an `ID3DBlob` with the canonical COM
-shape (IUnknown + GetBufferPointer + GetBufferSize). v0
-downstream code in `d3d11.dll` still ignores the bytecode at
-draw time — the rasterizer remains pass-through —  but the
-compiler is real enough that:
+shape (IUnknown + GetBufferPointer + GetBufferSize). D3D11 and
+D3D12 run the bytecode in the software VM
+(`userland/libs/dx_dxbc_vm.h`), and:
 
 - A second compile of identical source produces a byte-exact
   blob (deterministic hash).
-- `D3DReflect` round-trips the blob (echoes the source bytes
-  in a refcounted blob the caller can poke directly).
+- STUB: `D3DReflect` ignores the requested interface ID and returns
+  an `ID3DBlob` copy of the input with `S_OK`, so a caller that asked
+  for `ID3D11ShaderReflection` calls through the wrong vtable.
 - `DuetOS_D3DCompiler_PeekBlobMagic(blob)` returns the `DXBC`
   magic for smoke tests.
 
-## What Returns E_NOTIMPL
+## Shader execution
 
-- HLSL bytecode is **compiled** by `d3dcompiler.dll` but
-  **not executed** by the d3d11 / d3d12 draw path — the
-  rasterizer always uses pass-through position + per-vertex
-  colour.
-- Texture sampling (SRVs, samplers).
-- Geometry / hull / domain / compute shaders.
-- Multi-stream input (only slot 0 of `IASetVertexBuffers` honoured).
-- Cross-DLL DXGI <-> D3D11/12 swap-chain marriage (each DLL's
-  swap chain is self-contained today).
+SM4/SM5 vertex and pixel shaders run on the userland DXBC VM
+(`userland/libs/dx_dxbc_vm.h`, driven by `dx_raster.h`).
+
+- **D3D11:** `CreateVertexShader` / `CreatePixelShader` decode the
+  bytecode. A draw with a decoded shader bound runs it, with constant
+  buffers, pixel-shader resource views and samplers (the first four of
+  each), blend state and a Z-buffer. Vertex shaders get no resource
+  views or samplers. Bytecode that does not decode leaves that stage
+  without a program.
+- **D3D12:** the graphics pipeline state carries the VS / PS programs
+  to the same rasterizer, with root CBVs, pixel-shader SRVs, blend and
+  depth state. Samplers are fixed (bilinear, wrap).
+- **D3D9:** no programmable shaders, texture sampling or Z-buffer.
+
+## What Is Not Implemented
+
+D3D11 and D3D12 execute a DXBC SM4/SM5 subset for vertex and pixel
+shaders in a software VM, with depth testing, blending and texture
+sampling (D3D11 also stencil), within the `DXBC_MAX_*` caps in
+`dx_dxbc_vm.h`. Without:
+
+- Geometry, hull, domain or compute shaders. On D3D11 their create
+  calls still return `S_OK`, with an object that is never run.
+- D3D9 app shaders and texture sampling.
+- D3D12 on a DXGI swap chain. With D3D11 it works: `GetBuffer` hands out
+  a bridge object that D3D11 accepts as a render target and as a texture.
+- Shader instructions the VM has no case for (`ld`, `gather4`,
+  `switch`, comparison samples, doubles, UAV access): skipped, with
+  one debug line when the shader is created.
+- Texture sampling below the top mip level.
+- D3D9 multi-stream input (streams 1..15 are accepted and ignored).
 - Fence-driven GPU sync beyond software-immediate completion.
-- Z-buffer / depth test (the rasterizer paints in submission
-  order — no `OMSetDepthStencilState` effect).
+- D3D9 depth test (triangles paint in submission order).
 - D3D9 fixed-function lighting / texture stages.
 
 Each of those is its own multi-slice implementation track. The
@@ -250,15 +283,60 @@ and [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 
 ## Known Limits / GAPs / STUBs
 
-The DirectX DLLs carry **zero** `// STUB:` / `// GAP:` markers in
-source — this page is the authoritative limit inventory. See
-[What Returns E_NOTIMPL](#what-returns-e_notimpl) above for the
-per-feature list (no shader execution, no texture sampling, no
-Z-buffer, no cross-DLL DXGI marriage, no fixed-function D3D9
-lighting). `d3dcompiler.dll` compiles a small HLSL subset to a
-DXBC-shaped blob, but the d3d11/d3d12 draw path ignores the
-bytecode on BOTH back ends — the Vulkan path is fixed-function
-pass-through too (app HLSL is still not executed).
+The limits below and the per-feature list in
+[What Is Not Implemented](#what-is-not-implemented) are the summary. The
+DLL sources mark single limits where they are, with `STUB:` and `GAP:`
+comments: `git grep -nE "(STUB|GAP):" userland/libs/d3d* userland/libs/dx*`.
+
+SM4/SM5 vertex and pixel shaders run in a CPU register machine
+(`userland/libs/dx_dxbc_vm.h`) that d3d11, d3d12 and the tests of
+`d3dcompiler.dll` share. A D3D11 draw with a valid shader bound uses the
+software rasteriser even when the Vulkan back end is live. The VM reads
+the published opcode numbers, pinned by static asserts, because shaders
+from a real compiler must run: `d3dcompiler.dll` uses the same macros, so
+a wrong number would still round-trip. It executes float, integer,
+bitwise, conversion and structured control-flow instructions and 2D
+samples. GAP: derivatives are 0, and an immediate constant buffer reads
+as 0.
+
+D3D11 depth and stencil tests run on the software rasteriser against
+the bound depth-stencil view. Without a view, or with one whose size
+differs from the render target (one debug line), both tests are off, as
+on Windows. GAP: d3d12.dll still falls back to a private depth buffer.
+
+D3D11 texture storage: a texture has the width, height (up to 16384),
+format and level count of its descriptor, or `CreateTexture*` fails;
+nothing is clamped. The rasteriser paints and samples a BGRA8 surface.
+`R8G8B8A8` and `B8G8R8A8`/`X8` textures live in it; an `R8G8B8A8` one
+changes between its own byte order and the rasteriser's when drawing
+follows an upload or `Map` follows drawing. Every other colour format has
+a second store with the program's bytes at its own pitch. The copies carry
+the rendered picture and the bytes, so a copy of a rendered HDR target
+samples like the original, and reading a texture with `Map` does not
+change what the next draw shows (host test `test_d3d11_rendered_copy`). `Map`
+converts a rendered picture to the float, UNORM, `R10G10B10A2` and
+`R11G11B10` formats; values are 8 bits deep and end at 1.0. GAP: `Map` of
+a rendered texture in a typeless, integer, SNORM or packed 16-bit format
+returns `E_NOTIMPL`. GAP: an upload in a format with a second store
+(`R32_FLOAT`, `R10G10B10A2`, `R8`, BC and so on) samples as black, also
+where it replaces part or all of a rendered picture. Bytes written through a
+`Map` without `WRITE_DISCARD` leave the old picture for samplers. Any draw
+into a texture with uploaded bytes, even one that hits no pixel, makes a
+later `Map` return the picture alone, black where nothing was drawn.
+GAP: depth and stencil values stay with the depth view: copies, `Map` and
+samplers do not see them. GAP: mip levels, array slices and volume slices
+above the first have no storage: `Map` returns a failure and uploads to
+them are dropped.
+
+D3D9 limits:
+
+- **No depth test** — there is no Z-buffer; `Clear` ignores its `z`
+  and stencil arguments.
+- **No app shaders** — the vertex and pixel shader slots are stubs.
+- **No texture sampling** — `SetTexture` is a no-op.
+- **Render states are stored, not applied** — so no blending.
+- **One vertex stream** — `SetStreamSource` accepts streams 1..15
+  and ignores them; draws read stream 0.
 
 D3D11 Vulkan back-end limits (v0):
 
@@ -274,14 +352,26 @@ D3D11 Vulkan back-end limits (v0):
   other entry points never reach the D3D11 draw path. Instancing
   replays the draw per instance, as the software path does.
 - **Bounded per-frame capacity** — a 64 KiB vertex staging buffer
-  (~2730 triangles) and the kernel's 32-op command tape. Overflow
-  submits what's recorded and finishes the draw in software (kept
-  ordering-correct by the flush-then-sync step).
-- **No texture sampling / SRVs** on either back end.
+  (~2730 triangles) and the kernel's 1024-command tape (a draw takes
+  two). d3d11 counts both and, before one overflows, submits what is
+  recorded and finishes the frame in software (kept ordering-correct
+  by the flush-then-sync step). It must not find out by being refused:
+  the kernel rejects a whole command buffer that lost a command.
+- **No shaders, textures, blending or depth on the tape** — a draw with app
+  shaders, a VS constant buffer, a depth view, depth/stencil test,
+  blending or an SRV in PS slot 0 submits what is recorded and runs on
+  the software rasterizer.
+- **No rasterizer state on the Vulkan back end** — a draw that
+  records on the tape is not culled or scissored, whatever
+  `RSSetState` / `RSSetScissorRects` set. A rasterizer state alone
+  does not send a draw to the software rasterizer.
 - **Pixel sync copy** — the kernel-painted image backing is copied
   into the user-heap back buffer at flush, because
   `SYS_GDI_BITBLT` (correctly) rejects kernel-half pointers. One
   w*h*4 copy per present.
+- **Window smaller than the back buffer** — the picture is cropped,
+  not scaled. `SYS_GDI_BITBLT` has no stride argument, so the DLL
+  always sends full-width rows and the compositor clips them.
 - **D3D12 next** — d3d12.dll still paints in userland; the DXGI
   factory's own swap chains are also unchanged.
 

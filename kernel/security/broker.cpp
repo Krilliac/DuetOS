@@ -26,10 +26,13 @@
 #include "security/broker_cooldown.h"
 #include "security/event_ring.h"
 #include "security/grace.h"
+#include "security/guard.h"
+#include "security/login.h"
 #include "security/rbac.h"
 #include "security/secure_attention.h"
 #include "security/secure_attention_policy.h"
 #include "sync/spinlock.h"
+#include "time/tick.h"
 #include "time/timekeeper.h"
 #include "util/random.h"
 #include "util/types.h"
@@ -67,25 +70,113 @@ constexpr u32 kPwBufSize = 64;
 // the inline prompt functions, but RunPrompt selects between the two
 // paths.
 extern u64 g_kbd_reader_tid;
-bool RunPromptDeferred(const char* reason, const char* origin, char* out_pw, u32 buf_size);
+enum class PromptResult : u8
+{
+    Answered,
+    Cancelled,
+    Busy,   // another request holds the one deferred slot; no prompt was shown
+    GateUp, // the login gate owns the keyboard; no prompt was shown, no key read
+};
+PromptResult RunPromptDeferred(const char* reason, const char* origin, char* out_pw, u32 buf_size);
+bool DeferredRequestLive(u64 request_id);
 
-bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 out_pw_cap)
+// What became of the request an open prompt is for.
+enum class PromptRequest : u8
+{
+    Live,
+    Ended, // withdrawn while the user was typing: keep the keyboard, use nothing
+    Close, // withdrawn: end the prompt now
+};
+
+// A withdrawn request (its program was killed, or nobody answered in time)
+// closes the prompt at once, unless the user typed a moment ago or the prompt
+// has only just appeared and they are about to. Closing under their hands
+// would send the password, or the rest of it, to the window with the focus,
+// and a program can time that by ending its own request. The prompt then stays
+// until Enter or Esc, or until there was no key for this long.
+constexpr u64 kPromptOrphanQuietNs = 10ull * 1000ull * 1000ull * 1000ull; // 10 s
+
+// `ev` is the event the prompt just read. A local key never closes the prompt:
+// it would be lost, and the ones after it would go to the focused window.
+// While the prompt outlives its request it therefore asks for a wake at the
+// end of the quiet time. Any event that is not a local key closes it too: the
+// prompt drops those, and the wake waits for an empty input ring, which a
+// remote client that keeps sending keys can prevent.
+// `request_id` 0: the prompt runs inline for the keyboard reader itself and
+// has no request to lose. `last_key_ns`: MonotonicNs of the last local key
+// press; the prompt's opening counts as one.
+PromptRequest PromptRequestState(const duetos::drivers::input::KeyEvent& ev, u64 request_id, u64 last_key_ns)
+{
+    if (request_id == 0 || DeferredRequestLive(request_id))
+        return PromptRequest::Live;
+    const u64 now = duetos::time::MonotonicNs();
+    const u64 idle = now > last_key_ns ? now - last_key_ns : 0;
+    const bool quiet = idle >= kPromptOrphanQuietNs;
+    if (quiet && ev.source != duetos::drivers::input::kKeySourceLocal)
+        return PromptRequest::Close;
+    const u64 wait_ns = quiet ? 0 : kPromptOrphanQuietNs - idle;
+    duetos::drivers::input::KeyboardWakeReaderAfter(wait_ns / duetos::time::TickPeriodNs() + 1);
+    return PromptRequest::Ended;
+}
+
+// While the login gate is up every key is input to the gate, never to a
+// password prompt: the unlock password must not answer a program's request,
+// nor its user name count as a wrong password. True when an open prompt has
+// to end for that reason: what was typed so far is wiped, and the event it just
+// read is handed back so the gate gets it, ahead of the keys behind it. Not
+// handed back: Ctrl+Alt+Del (the prompt repaints the gate itself) and the
+// internal wake events, which are not keys.
+bool PromptYieldsToGate(const duetos::drivers::input::KeyEvent& ev, char* out_pw, u32 out_pw_cap)
+{
+    if (!duetos::core::LoginIsActive())
+        return false;
+    duetos::crypto::VolatileZero(out_pw, out_pw_cap);
+    if (ev.code != duetos::drivers::input::kKeySecureAttention &&
+        ev.source != duetos::drivers::input::kKeySourceInternal)
+        duetos::drivers::input::KeyboardUnreadEvent(ev);
+    duetos::arch::SerialWrite("[broker] prompt cancelled: the sign-in gate is up\n");
+    return true;
+}
+
+bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 out_pw_cap, u64 request_id = 0)
 {
     using namespace duetos::drivers::video;
     if (origin != nullptr && origin[0] != '\0')
     {
-        ConsoleWrite("[elevate] requested from ");
-        ConsoleWrite(origin);
-        ConsoleWrite("\n");
+        ConsoleWriteScreen("[elevate] requested from ");
+        ConsoleWriteScreen(origin);
+        ConsoleWriteScreen("\n");
     }
-    ConsoleWrite("[elevate] password required for ");
-    ConsoleWrite(reason != nullptr ? reason : "(unknown)");
-    ConsoleWrite(" (esc to cancel): ");
+    ConsoleWriteScreen("[elevate] password required for ");
+    ConsoleWriteScreen(reason != nullptr ? reason : "(unknown)");
+    ConsoleWriteScreen(" (esc to cancel): ");
 
     u32 pos = 0;
+    u64 last_key_ns = duetos::time::MonotonicNs();
+    bool told_ended = false;
     for (;;)
     {
+        // Before every key: the question, then what the last key did to it.
+        TextConsolePaint();
         const auto ev = duetos::drivers::input::Ps2KeyboardReadEvent();
+        if (PromptYieldsToGate(ev, out_pw, out_pw_cap))
+        {
+            ConsoleWriteScreen("\n[elevate] cancelled: the screen was locked\n");
+            return false;
+        }
+        // Checked on every event: a withdrawal is announced by an internal
+        // wake, which the source filter below drops.
+        const PromptRequest request = PromptRequestState(ev, request_id, last_key_ns);
+        if (request == PromptRequest::Close)
+        {
+            ConsoleWriteScreen("\n[elevate] the request has ended\n");
+            return false;
+        }
+        if (request == PromptRequest::Ended && !told_ended)
+        {
+            told_ended = true;
+            ConsoleWriteScreen("\n[elevate] the request has ended; press esc\n");
+        }
         // Record a remote-tagged key first (owner-authority prompts refuse a
         // password any remote key touched), then drop it: the prompt belongs
         // to the local console, so a key the drsh desktop channel (or the
@@ -96,6 +187,7 @@ bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 
             continue;
         if (ev.is_release)
             continue;
+        last_key_ns = duetos::time::MonotonicNs();
         if (ev.code == duetos::drivers::input::kKeySecureAttention)
         {
             // Ctrl+Alt+Del: the console is the kernel's own surface, so there
@@ -103,21 +195,21 @@ bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 
             // again so nothing typed before the check is used.
             duetos::crypto::VolatileZero(out_pw, out_pw_cap);
             pos = 0;
-            ConsoleWrite("\n[sak] secure attention: this prompt is drawn by the kernel. entry restarted.\n");
-            ConsoleWrite("[elevate] password required for ");
-            ConsoleWrite(reason != nullptr ? reason : "(unknown)");
-            ConsoleWrite(" (esc to cancel): ");
+            ConsoleWriteScreen("\n[sak] secure attention: this prompt is drawn by the kernel. entry restarted.\n");
+            ConsoleWriteScreen("[elevate] password required for ");
+            ConsoleWriteScreen(reason != nullptr ? reason : "(unknown)");
+            ConsoleWriteScreen(" (esc to cancel): ");
             duetos::arch::SerialWrite("[sak] elevation prompt verified (tty)\n");
             continue;
         }
         if (ev.code == duetos::drivers::input::kKeyEsc)
         {
-            ConsoleWrite("\n[elevate] cancelled\n");
+            ConsoleWriteScreen("\n[elevate] cancelled\n");
             return false;
         }
         if (ev.code == duetos::drivers::input::kKeyEnter)
         {
-            ConsoleWrite("\n");
+            ConsoleWriteScreen("\n");
             if (pos < out_pw_cap)
                 out_pw[pos] = '\0';
             else
@@ -127,14 +219,17 @@ bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 
         if (ev.code == duetos::drivers::input::kKeyBackspace)
         {
             if (pos > 0)
+            {
                 --pos;
+                ConsoleWriteScreen("\b");
+            }
             continue;
         }
         if (ev.code >= 0x20 && ev.code <= 0x7E && pos + 1 < out_pw_cap)
         {
             out_pw[pos++] = static_cast<char>(ev.code);
             // Echo a single mask char so the user sees they typed.
-            ConsoleWrite("*");
+            ConsoleWriteScreen("*");
         }
     }
 }
@@ -156,8 +251,9 @@ struct GuiPromptView
 // paint goes through SecureScreenPaintComposed (secure_attention.h), so the
 // panel and the secure screen are composed frames the next DesktopCompose
 // can take off the display again.
-//  - normal: a centred modal panel over the desktop (v0). Any later compose
-//    can paint over it, and a full-screen surface can cover it.
+//  - normal: a centred modal panel over the desktop (v0). DesktopCompose
+//    paints it again instead of the desktop while it is up (BrokerPromptActive),
+//    but a window could have drawn the same panel.
 //  - secure: the kernel's full-screen secure screen with the same panel on
 //    it. DesktopCompose repaints it instead of composing windows, so nothing
 //    can cover it (security/secure_attention.h).
@@ -213,7 +309,13 @@ void PaintGuiPromptThunk(void* ctx)
     PaintGuiPrompt(*static_cast<const GuiPromptView*>(ctx));
 }
 
-bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 out_pw_cap)
+// The panel DesktopCompose repaints (BrokerPromptRepaint): a mode change or a
+// driver restart moves the screen to a surface that has no frame. Set only
+// while DefaultPromptGui runs, with the compositor lock held; it points into
+// that function's stack frame.
+constinit GuiPromptView* g_gui_prompt_view = nullptr;
+
+bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 out_pw_cap, u64 request_id = 0)
 {
     using namespace duetos::drivers::video;
 
@@ -237,6 +339,7 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
         prev = SecureScreenSwapPainter(SecureScreenPainter{&PaintGuiPromptThunk, &view});
         owns_secure_screen = true;
     }
+    g_gui_prompt_view = &view;
     CursorHide();
     SecureScreenPaintComposed(&PaintGuiPromptThunk, &view);
     CursorShow();
@@ -244,9 +347,35 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
 
     u32 pos = 0;
     bool ok = false;
+    // Set when the prompt ends without a key of its own: no input routing
+    // follows that would recompose the desktop over the panel.
+    bool repaint = false;
+    u64 last_key_ns = duetos::time::MonotonicNs();
+    bool told_ended = false;
     for (;;)
     {
         const auto ev = duetos::drivers::input::Ps2KeyboardReadEvent();
+        if (PromptYieldsToGate(ev, out_pw, out_pw_cap))
+        {
+            repaint = true;
+            break;
+        }
+        // Checked on every event: a withdrawal is announced by an internal
+        // wake, which the source filter below drops.
+        const PromptRequest request = PromptRequestState(ev, request_id, last_key_ns);
+        if (request == PromptRequest::Close)
+        {
+            repaint = true;
+            break;
+        }
+        if (request == PromptRequest::Ended && !told_ended)
+        {
+            told_ended = true;
+            CompositorLock();
+            view.reason = "NOTHING (REQUEST ENDED, PRESS ESC)";
+            SecureScreenPaintComposed(&PaintGuiPromptThunk, &view);
+            CompositorUnlock();
+        }
         // Record a remote-tagged key first (owner-authority prompts refuse a
         // password any remote key touched), then drop it: the prompt belongs
         // to the local console, so a key the drsh desktop channel (or the
@@ -264,6 +393,7 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
         // `view.secure` is written by this task only.
         if (!SecurePromptActsOnKey(view.secure, ev.source))
             continue;
+        last_key_ns = duetos::time::MonotonicNs();
         if (ev.code == duetos::drivers::input::kKeySecureAttention)
         {
             // Ctrl+Alt+Del (local keyboards only; no user-mode code can
@@ -291,10 +421,7 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
         }
         if (ev.code == duetos::drivers::input::kKeyEsc)
         {
-            // Not secure: the panel stays until the next compositor
-            // recompose triggered by the kbd reader's normal flow clears
-            // it (v0 accepts the brief flash). Secure: restored below.
-            break;
+            break; // RunPrompt gives the screen back
         }
         if (ev.code == duetos::drivers::input::kKeyEnter)
         {
@@ -331,30 +458,33 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
         }
     }
 
+    // RunPrompt gives the screen to its next owner. That one repaints every
+    // pixel: none of this prompt's secure screen may stay on the display.
+    CompositorLock();
+    g_gui_prompt_view = nullptr;
     if (owns_secure_screen)
-    {
-        // Hand the framebuffer back: to the secure screen's menu if the
-        // prompt came from it, else to the desktop.
-        CompositorLock();
         (void)SecureScreenSwapPainter(prev);
-        // The next owner repaints every pixel: none of this prompt's secure
-        // screen may stay on the display.
+    if (owns_secure_screen || repaint)
         SecureScreenForceFullRepaint();
-        CursorHide();
-        if (prev.paint != nullptr)
-            SecureAttentionRepaint();
-        else
-            DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
-        CursorShow();
-        CompositorUnlock();
-    }
+    CompositorUnlock();
     return ok;
 }
 
-bool RunPrompt(const char* reason, const char* origin, char* out_pw, u32 cap)
+// See BrokerPromptActive (broker.h).
+constinit bool g_gui_prompt_active = false;
+
+// `request_id`: the deferred request the keyboard reader is answering, 0 for a
+// caller that wants a prompt of its own.
+PromptResult RunPrompt(const char* reason, const char* origin, char* out_pw, u32 cap, u64 request_id = 0)
 {
     if (g_prompt_hook != nullptr)
-        return g_prompt_hook(reason, out_pw, cap);
+        return g_prompt_hook(reason, out_pw, cap) ? PromptResult::Answered : PromptResult::Cancelled;
+    // No prompt over the login gate or the lock screen (PromptYieldsToGate).
+    if (duetos::core::LoginIsActive())
+    {
+        KLOG_DEBUG("broker", "prompt refused: the login gate is up");
+        return PromptResult::GateUp;
+    }
     // Path selection — see deferred-prompt state below.
     //   * On the kbd-reader thread: Ps2KeyboardReadEvent is safe;
     //     run the prompt UI inline (TTY or GUI based on display mode).
@@ -362,15 +492,65 @@ bool RunPrompt(const char* reason, const char* origin, char* out_pw, u32 cap)
     const u64 kbd_tid = g_kbd_reader_tid;
     if (kbd_tid != 0 && duetos::sched::CurrentTaskId() != kbd_tid)
         return RunPromptDeferred(reason, origin, out_pw, cap);
-    if (duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty)
-        return DefaultPromptCli(reason, origin, out_pw, cap);
-    return DefaultPromptGui(reason, origin, out_pw, cap);
+    // One kernel prompt at a time: while the image guard's prompt is up it holds
+    // the screen, and this panel would wait there unseen. From here to the end
+    // of this prompt the guard opens no other, so the wait is for one prompt
+    // (10 s at most), however many images a program gates meanwhile.
+    GuardPromptHoldOffRaise();
+    while (GuardPromptActive())
+        duetos::sched::SchedSleepTicks(5);
+    using namespace duetos::drivers::video;
+    // It could not take its panel off if another task had the compositor. That
+    // panel is larger than this prompt's and names other keys: off with it
+    // before this one is drawn.
+    if (FramebufferScreenHeld())
+    {
+        CompositorLock();
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+        CompositorUnlock();
+    }
+    // The gate may have come up during that wait.
+    if (duetos::core::LoginIsActive())
+    {
+        GuardPromptHoldOffEnd();
+        KLOG_DEBUG("broker", "prompt refused: the login gate is up");
+        return PromptResult::GateUp;
+    }
+    bool ok = false;
+    if (GetDisplayMode() == DisplayMode::Tty)
+    {
+        ok = DefaultPromptCli(reason, origin, out_pw, cap, request_id);
+        TextConsolePaint(); // how it ended
+    }
+    else
+    {
+        // While the panel is up the desktop is not composed over it
+        // (DesktopCompose asks BrokerPromptActive) and the pointer has nothing
+        // under it.
+        __atomic_store_n(&g_gui_prompt_active, true, __ATOMIC_RELEASE);
+        ok = DefaultPromptGui(reason, origin, out_pw, cap, request_id);
+        __atomic_store_n(&g_gui_prompt_active, false, __ATOMIC_RELEASE);
+        // Give the screen back: to the desktop, with whatever was held back
+        // meanwhile, to the secure screen's menu if the prompt came from it,
+        // or to the login gate when it came up under the prompt.
+        CompositorLock();
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+        CompositorUnlock();
+    }
+    GuardPromptHoldOffEnd();
+    return ok ? PromptResult::Answered : PromptResult::Cancelled;
 }
 
-void ZeroBuf(char* buf, u32 n)
+// The gate may have come up between Enter and this point: the text is then
+// neither counted against the account nor used. The self-tests' hook is not
+// behind the gate (RunPrompt): without autologin the gate is up when they run.
+bool PromptAnswerCounts(PromptResult got)
 {
-    for (u32 i = 0; i < n; ++i)
-        buf[i] = 0;
+    return got == PromptResult::Answered && (g_prompt_hook != nullptr || !duetos::core::LoginIsActive());
 }
 
 void StrCopyBounded(char* dst, const char* src, u32 cap)
@@ -385,16 +565,22 @@ void StrCopyBounded(char* dst, const char* src, u32 cap)
 
 // --------------------------------------------------------------------
 // Deferred-prompt state. Single-slot. All access is guarded by
-// arch::Cli/Sti — same discipline as Process::StdinRing
-// (kernel/proc/process.cpp).
+// g_deferred_lock. The task that filed the request owns the slot: it alone
+// sets `busy` and clears it, on every way out of its wait (answered,
+// cancelled, killed, timed out). The keyboard reader only fills in the
+// answer, and only while the slot still holds the id it read.
 // --------------------------------------------------------------------
 
 constexpr u32 kDeferredReasonMax = 48;
 constexpr u32 kDeferredOriginMax = kBrokerOriginMax;
 constexpr u32 kDeferredPasswordMax = kPwBufSize;
+// How long a request waits for an answer. Long enough to walk back to the
+// keyboard; it bounds how long one program can hold the only slot.
+constexpr u64 kDeferredWaitTicks = 2 * 60 * duetos::time::kTickHz;
 
 struct DeferredSlot
 {
+    u64 id; // of the request in the slot; never reused, never 0
     bool busy;
     bool completed;
     bool result_ok;
@@ -405,33 +591,33 @@ struct DeferredSlot
 
 constinit duetos::sync::SpinLock g_deferred_lock{};
 constinit u64 g_deferred_seq = 0;
+constinit u64 g_deferred_last_id = 0;
 DeferredSlot g_deferred{};
 duetos::sched::WaitQueue g_deferred_waiters{};
 u64 g_kbd_reader_tid = 0;
 
-bool RunPromptDeferred(const char* reason, const char* origin, char* out_pw, u32 buf_size)
+bool DeferredRequestLive(u64 request_id)
 {
-    if (out_pw == nullptr || buf_size == 0)
-        return false;
+    duetos::sync::SpinLockGuard guard(g_deferred_lock);
+    return g_deferred.busy && g_deferred.id == request_id;
+}
 
-    // Single-flight: a second concurrent request fails fast.
-    {
-        duetos::sync::SpinLockGuard guard(g_deferred_lock);
-        if (g_deferred.busy)
-            return false;
-        g_deferred.busy = true;
-        g_deferred.completed = false;
-        g_deferred.result_ok = false;
-        StrCopyBounded(g_deferred.reason, reason, sizeof(g_deferred.reason));
-        StrCopyBounded(g_deferred.origin, origin, sizeof(g_deferred.origin));
-        ZeroBuf(g_deferred.password, sizeof(g_deferred.password));
-        __atomic_store_n(&g_deferred_seq, g_deferred_seq + 1, __ATOMIC_RELEASE);
-    }
+// Empty the slot. Caller holds g_deferred_lock and filed the request in it.
+void ReleaseDeferredSlotLocked()
+{
+    duetos::crypto::VolatileZero(g_deferred.password, sizeof(g_deferred.password));
+    g_deferred.busy = false;
+    g_deferred.completed = false;
+    g_deferred.result_ok = false;
+    __atomic_store_n(&g_deferred_seq, g_deferred_seq + 1, __ATOMIC_RELEASE);
+}
 
-    // Wake the kbd reader if it's currently blocked on the input
-    // ring. kKeyNone is the modifier-only sentinel the reade
-    // already tolerates as a no-op, so injecting it costs nothing
-    // when the pump path has nothing to do.
+// Make the keyboard reader look at the slot: it may be blocked on the input
+// ring, in its own loop or inside a prompt. kKeyNone is the modifier-only
+// sentinel the reader already tolerates as a no-op, so injecting it costs
+// nothing when there is nothing to do.
+void WakeKbdReader()
+{
     duetos::drivers::input::KeyEvent wake{};
     wake.code = duetos::drivers::input::kKeyNone;
     wake.is_release = false;
@@ -440,11 +626,36 @@ bool RunPromptDeferred(const char* reason, const char* origin, char* out_pw, u32
     // (that would re-arm a chord the user is still holding).
     wake.source = duetos::drivers::input::kKeySourceInternal;
     duetos::drivers::input::KeyboardInjectEvent(wake);
+}
+
+PromptResult RunPromptDeferred(const char* reason, const char* origin, char* out_pw, u32 buf_size)
+{
+    if (out_pw == nullptr || buf_size == 0)
+        return PromptResult::Cancelled;
+
+    // Single-flight: a second concurrent request fails fast.
+    {
+        duetos::sync::SpinLockGuard guard(g_deferred_lock);
+        if (g_deferred.busy)
+            return PromptResult::Busy;
+        g_deferred.id = ++g_deferred_last_id;
+        g_deferred.busy = true;
+        g_deferred.completed = false;
+        g_deferred.result_ok = false;
+        StrCopyBounded(g_deferred.reason, reason, sizeof(g_deferred.reason));
+        StrCopyBounded(g_deferred.origin, origin, sizeof(g_deferred.origin));
+        duetos::crypto::VolatileZero(g_deferred.password, sizeof(g_deferred.password));
+        __atomic_store_n(&g_deferred_seq, g_deferred_seq + 1, __ATOMIC_RELEASE);
+    }
+
+    WakeKbdReader();
 
     // Block on the wait queue using an atomic sequence handoff. The
     // kbd-reader pump fills in result_ok + password, sets completed =
     // true, advances g_deferred_seq under g_deferred_lock, and wakes
-    // us after dropping the lock.
+    // us after dropping the lock. The wait is cancellable, so killing the
+    // program that asked takes its request back, and it has an end.
+    const u64 start_ticks = duetos::sched::SchedNowTicks();
     while (true)
     {
         u64 observed_seq = 0;
@@ -455,16 +666,33 @@ bool RunPromptDeferred(const char* reason, const char* origin, char* out_pw, u32
                 const bool ok = g_deferred.result_ok;
                 if (ok)
                     StrCopyBounded(out_pw, g_deferred.password, buf_size);
-                ZeroBuf(g_deferred.password, sizeof(g_deferred.password));
-                g_deferred.busy = false;
-                g_deferred.completed = false;
-                g_deferred.result_ok = false;
-                __atomic_store_n(&g_deferred_seq, g_deferred_seq + 1, __ATOMIC_RELEASE);
-                return ok;
+                ReleaseDeferredSlotLocked();
+                return ok ? PromptResult::Answered : PromptResult::Cancelled;
             }
             observed_seq = __atomic_load_n(&g_deferred_seq, __ATOMIC_ACQUIRE);
         }
-        (void)duetos::sched::WaitQueueBlockIfSequenceUnchanged(&g_deferred_waiters, &g_deferred_seq, observed_seq);
+        const u64 waited = duetos::sched::SchedNowTicks() - start_ticks;
+        const u64 left = waited < kDeferredWaitTicks ? kDeferredWaitTicks - waited : 0;
+        using duetos::sched::WaitQueueBlockResult;
+        const WaitQueueBlockResult why = duetos::sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
+            &g_deferred_waiters, &g_deferred_seq, observed_seq, left);
+        if (why != WaitQueueBlockResult::Cancelled && why != WaitQueueBlockResult::TimedOut)
+            continue;
+        {
+            duetos::sync::SpinLockGuard guard(g_deferred_lock);
+            // The answer may have come in with the timeout. A killed asker
+            // gets none.
+            const bool ok = why == WaitQueueBlockResult::TimedOut && g_deferred.completed && g_deferred.result_ok;
+            if (ok)
+                StrCopyBounded(out_pw, g_deferred.password, buf_size);
+            ReleaseDeferredSlotLocked();
+            if (ok)
+                return PromptResult::Answered;
+        }
+        // Withdrawn: the prompt may still be on the screen.
+        WakeKbdReader();
+        KLOG_DEBUG_V("broker", "elevation request withdrawn (1 = timed out)", why == WaitQueueBlockResult::TimedOut);
+        return PromptResult::Cancelled;
     }
 }
 
@@ -493,10 +721,37 @@ void BrokerSetKbdReaderTid(u64 tid)
     __atomic_store_n(&g_kbd_reader_tid, tid, __ATOMIC_RELEASE);
 }
 
+bool BrokerPromptActive()
+{
+    return __atomic_load_n(&g_gui_prompt_active, __ATOMIC_ACQUIRE);
+}
+
+void BrokerPromptRepaint()
+{
+    if (g_gui_prompt_view != nullptr)
+        SecureScreenPaintComposed(&PaintGuiPromptThunk, g_gui_prompt_view);
+}
+
 bool BrokerKbdReaderPumpDeferred()
 {
     char reason_local[kDeferredReasonMax] = {};
     char origin_local[kDeferredOriginMax] = {};
+    u64 request_id = 0;
+    if (duetos::core::LoginIsActive())
+    {
+        // The gate came up after the request was posted. Cancel the request
+        // and return false: the event the reader holds belongs to the gate.
+        {
+            duetos::sync::SpinLockGuard guard(g_deferred_lock);
+            if (!g_deferred.busy || g_deferred.completed)
+                return false;
+            g_deferred.result_ok = false;
+            g_deferred.completed = true;
+            __atomic_store_n(&g_deferred_seq, g_deferred_seq + 1, __ATOMIC_RELEASE);
+        }
+        duetos::sched::WaitQueueWakeOne(&g_deferred_waiters);
+        return false;
+    }
     {
         duetos::sync::SpinLockGuard guard(g_deferred_lock);
         if (!g_deferred.busy || g_deferred.completed)
@@ -504,16 +759,27 @@ bool BrokerKbdReaderPumpDeferred()
         // Snapshot reason + origin so we can release g_deferred_lock across the prompt UI.
         StrCopyBounded(reason_local, g_deferred.reason, sizeof(reason_local));
         StrCopyBounded(origin_local, g_deferred.origin, sizeof(origin_local));
+        request_id = g_deferred.id;
     }
 
-    // Run the prompt — we're the legal Ps2KeyboardReadEvent consumer.
+    // Run the prompt — we're the legal Ps2KeyboardReadEvent consumer. Not
+    // while the sign-in gate is up: the gate is on the screen, and what the
+    // user types into it must not answer a request they cannot see. The
+    // request ends as cancelled.
     char pw_local[kPwBufSize] = {};
-    const bool ok = RunPrompt(reason_local, origin_local, pw_local, sizeof(pw_local));
+    const PromptResult result = RunPrompt(reason_local, origin_local, pw_local, sizeof(pw_local), request_id);
+    const bool ok = result == PromptResult::Answered;
 
-    // Hand the result back to the waiter.
+    // Hand the result back to the waiter, but only to the one the prompt was
+    // for: its request may have been withdrawn and another one filed since.
+    bool another_waits = false;
     {
         duetos::sync::SpinLockGuard guard(g_deferred_lock);
-        if (g_deferred.busy && !g_deferred.completed)
+        if (g_deferred.busy && g_deferred.id != request_id)
+        {
+            another_waits = true;
+        }
+        else if (g_deferred.busy && !g_deferred.completed)
         {
             if (ok)
                 StrCopyBounded(g_deferred.password, pw_local, sizeof(g_deferred.password));
@@ -522,9 +788,14 @@ bool BrokerKbdReaderPumpDeferred()
             __atomic_store_n(&g_deferred_seq, g_deferred_seq + 1, __ATOMIC_RELEASE);
         }
     }
-    ZeroBuf(pw_local, sizeof(pw_local));
-    duetos::sched::WaitQueueWakeOne(&g_deferred_waiters);
-    return true;
+    duetos::crypto::VolatileZero(pw_local, sizeof(pw_local));
+    if (another_waits)
+        WakeKbdReader(); // the old prompt may have read the new request's wake
+    else
+        duetos::sched::WaitQueueWakeOne(&g_deferred_waiters);
+    // The gate can come up after the check at the top. No prompt was shown
+    // then, and the event the reader holds belongs to the gate.
+    return result != PromptResult::GateUp;
 }
 
 bool BrokerPendingPromptInfo(char* reason, u32 reason_cap, char* origin, u32 origin_cap)
@@ -568,6 +839,8 @@ const char* BrokerOutcomeName(BrokerOutcome o)
         return "CeilingDenied";
     case BrokerOutcome::RateLimited:
         return "RateLimited";
+    case BrokerOutcome::Busy:
+        return "Busy";
     }
     return "?";
 }
@@ -637,11 +910,20 @@ BrokerOutcome BrokerRequestElevation(const BrokerRequest& req)
     char pw[kPwBufSize] = {};
     for (u32 attempt = 0; attempt < kBrokerMaxAttempts; ++attempt)
     {
-        ZeroBuf(pw, sizeof(pw));
-        const bool got = RunPrompt(req.reason != nullptr ? req.reason : CapName(req.cap), req.origin, pw, sizeof(pw));
-        if (!got)
+        duetos::crypto::VolatileZero(pw, sizeof(pw));
+        const PromptResult got =
+            RunPrompt(req.reason != nullptr ? req.reason : CapName(req.cap), req.origin, pw, sizeof(pw));
+        if (got == PromptResult::Busy)
         {
-            ZeroBuf(pw, sizeof(pw));
+            // Another request took the slot. No cooldown on the first try:
+            // this caller has raised no prompt then.
+            if (attempt != 0 && req.rate_limit)
+                ArmPromptCooldown(req.proc->pid, duetos::time::MonotonicNs());
+            return BrokerOutcome::Busy;
+        }
+        if (!PromptAnswerCounts(got))
+        {
+            duetos::crypto::VolatileZero(pw, sizeof(pw));
             if (req.rate_limit)
             {
                 ArmPromptCooldown(req.proc->pid, duetos::time::MonotonicNs());
@@ -655,13 +937,13 @@ BrokerOutcome BrokerRequestElevation(const BrokerRequest& req)
         // verified for it.
         if (duetos::core::AuthCurrentSession().generation != session.generation)
         {
-            ZeroBuf(pw, sizeof(pw));
+            duetos::crypto::VolatileZero(pw, sizeof(pw));
             KLOG_WARN("broker", "elevation denied: session changed during the prompt");
             return BrokerOutcome::NoSession;
         }
         if (AuthVerify(user, pw))
         {
-            ZeroBuf(pw, sizeof(pw));
+            duetos::crypto::VolatileZero(pw, sizeof(pw));
             // The prompt may have waited a long time: the password backs only
             // the session snapshotted above.
             if (duetos::core::AuthCurrentSession().generation != session.generation)
@@ -696,7 +978,7 @@ BrokerOutcome BrokerRequestElevation(const BrokerRequest& req)
         }
         KLOG_WARN("broker", "elevation: bad password");
     }
-    ZeroBuf(pw, sizeof(pw));
+    duetos::crypto::VolatileZero(pw, sizeof(pw));
     if (req.rate_limit)
     {
         ArmPromptCooldown(req.proc->pid, duetos::time::MonotonicNs());
@@ -714,23 +996,24 @@ LocalAdminResult BrokerConfirmLocalAdminPassword(const char* reason)
     char pw[kPwBufSize] = {};
     for (u32 attempt = 0; attempt < kBrokerMaxAttempts; ++attempt)
     {
-        ZeroBuf(pw, sizeof(pw));
+        duetos::crypto::VolatileZero(pw, sizeof(pw));
         __atomic_store_n(&g_prompt_saw_remote, false, __ATOMIC_RELEASE);
-        const bool got = RunPrompt(reason != nullptr ? reason : "LOCAL ADMIN CONFIRM", "LOCAL CONSOLE", pw, sizeof(pw));
+        const PromptResult got =
+            RunPrompt(reason != nullptr ? reason : "LOCAL ADMIN CONFIRM", "LOCAL CONSOLE", pw, sizeof(pw));
         const bool remote = __atomic_load_n(&g_prompt_saw_remote, __ATOMIC_ACQUIRE);
         if (remote)
         {
-            ZeroBuf(pw, sizeof(pw));
+            duetos::crypto::VolatileZero(pw, sizeof(pw));
             KLOG_WARN("broker", "local admin confirmation refused: remote-injected key in the password prompt");
             return LocalAdminResult::RemoteKeystroke;
         }
-        if (!got)
+        if (!PromptAnswerCounts(got))
         {
-            ZeroBuf(pw, sizeof(pw));
+            duetos::crypto::VolatileZero(pw, sizeof(pw));
             return LocalAdminResult::Cancelled;
         }
         const bool ok = AuthVerify(user, pw);
-        ZeroBuf(pw, sizeof(pw));
+        duetos::crypto::VolatileZero(pw, sizeof(pw));
         if (ok)
         {
             // The prompt may have waited a long time: the password backs only the session seen above.

@@ -1,6 +1,6 @@
 #include "drivers/video/app_widgets/app_toolbar.h"
+#include "drivers/video/app_widgets/app_palette.h"
 #include "drivers/video/framebuffer.h"
-#include "drivers/video/shadow.h"
 #include "drivers/video/theme.h"
 
 namespace duetos::drivers::video::app_widgets
@@ -12,17 +12,15 @@ void AppToolbar::PaintSelf(Compose& /*c*/) const
         return;
     const auto& theme = ThemeCurrent();
     const u32 bg = (bg_rgb == 0) ? theme.taskbar_bg : bg_rgb;
-    if (ThemeTactilityEffective())
-    {
-        const u8 opacity = ThemeIntensityEffective(theme.shadow_intensity_active);
-        if (opacity > 0)
-        {
-            RenderSoftShadow(static_cast<i32>(bounds.x), static_cast<i32>(bounds.y), bounds.w, bounds.h, 8U, opacity,
-                             0x00000000U);
-        }
-    }
+    // A bar inside a window casts no shadow: a soft shadow paints only
+    // outside the rect it is given, so one here darkened the title bar
+    // above the toolbar and the app body below it.
     FramebufferFillRect(bounds.x, bounds.y, bounds.w, bounds.h, bg);
-    FramebufferFillRect(bounds.x, bounds.y + bounds.h - 1, bounds.w, 1, theme.window_border);
+    // The bar ends in a hairline, never in the accent. Glass themes use the
+    // app palette's line (Duet Aero's window_border is its accent); bitmap
+    // themes keep window_border.
+    const u32 rule = theme.aurora_wallpaper ? AppPaletteFor(theme.role_client[0]).line : theme.window_border;
+    FramebufferFillRect(bounds.x, bounds.y + bounds.h - 1, bounds.w, 1, rule);
 }
 
 } // namespace duetos::drivers::video::app_widgets

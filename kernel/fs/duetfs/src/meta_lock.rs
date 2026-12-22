@@ -1,7 +1,8 @@
 // DuetFS metadata lock — serializes every FFI entry that touches a device.
 //
-// Each FFI call opens its own `Fs` (superblock, bitmap, node table read
-// fresh from the device) and mutates on-disk metadata through it. Two
+// Each FFI call has its own `Fs` (superblock, bitmap, CRC table: read from
+// the device, or taken from the state the last call left, mount_cache.rs,
+// which this lock guards too) and mutates on-disk metadata through it. Two
 // tasks running such calls at once each scan the node table / bitmap
 // privately, pick the same free inode or block, and publish over each
 // other: the per-block I/O mutex on the C++ side only keeps single 4 KiB
@@ -9,9 +10,11 @@
 // allocate, publish, journal commit) makes every FFI entry atomic with
 // respect to every other.
 //
-// The lock is global (all DuetFS volumes share it), not per volume: block
-// transfers are already serialized globally through one DMA bounce buffer,
-// so a per-volume lock would buy no parallelism today.
+// The lock is global (all DuetFS volumes share it), not per volume, because
+// it guards the one slot of kept mount state (mount_cache.rs), whose rules
+// need every call of every volume to pass through it one at a time.
+// Transfers do not serialize volumes by themselves; only the C++ side's
+// buffer for unaligned blocks is shared, and it has its own mutex.
 //
 // Kernel builds call two C symbols the kernel defines
 // (kernel/fs/duetfs_block_dev.cpp, backed by a sleeping `sched::Mutex`):

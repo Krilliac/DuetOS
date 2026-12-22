@@ -19,6 +19,7 @@
 #include "ipc/kmutex.h"
 #include "ipc/kobject.h"
 #include "ipc/ksemaphore.h"
+#include "ipc/pipe_pool.h"
 #include "proc/process.h"
 #include "syscall/syscall.h"
 #include "fs/file_route.h"
@@ -339,6 +340,7 @@ void DoFileClose(arch::TrapFrame* frame)
         if (h.in_use)
         {
             h.in_use = false;
+            h.spawned_child = false;
             h.tid = 0;
         }
         sync::SpinLockRelease(proc->win32_thread_lock, flags);
@@ -461,12 +463,14 @@ void DoFileWrite(arch::TrapFrame* frame)
     if (cap_bytes > kStageBytes)
         cap_bytes = kStageBytes;
     u8 stage[kStageBytes];
+    // The copy can sleep; the write belongs to the pipe session of this moment.
+    const ipc::PipeMark start = fs::routing::PipeCallStart(proc, handle);
     if (!mm::CopyFromUser(stage, reinterpret_cast<const void*>(frame->rsi), cap_bytes))
     {
         frame->rax = static_cast<u64>(-1);
         return;
     }
-    const u64 wrote = fs::routing::WriteForProcessSyscall(proc, handle, stage, cap_bytes);
+    const u64 wrote = fs::routing::WriteForProcessSyscall(proc, handle, stage, cap_bytes, start);
     frame->rax = wrote;
 }
 
@@ -658,8 +662,16 @@ void DoFileUnlink(arch::TrapFrame* frame)
     bool sharing_violation = false;
     if (!fs::routing::UnlinkForProcess(proc, kpath, &sharing_violation))
     {
-        // A FAT32 file held by a Win32 handle without FILE_SHARE_DELETE.
-        frame->rax = sharing_violation ? kStatusSharingViolation : kStatusObjectNameNotFound;
+        // Sharing violation: a FAT32 file held by a Win32 handle without
+        // FILE_SHARE_DELETE. DeleteFile on a directory is "access denied".
+        u64 size = 0;
+        bool is_dir = false;
+        if (sharing_violation)
+            frame->rax = kStatusSharingViolation;
+        else if (fs::routing::StatPathForProcess(proc, kpath, &size, &is_dir) && is_dir)
+            frame->rax = kStatusAccessDenied;
+        else
+            frame->rax = kStatusObjectNameNotFound;
         return;
     }
     frame->rax = kStatusSuccess;

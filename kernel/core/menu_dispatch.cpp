@@ -242,7 +242,8 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
     case 5: // SWITCH TO TTY
         duetos::drivers::video::SetDisplayMode(duetos::drivers::video::DisplayMode::Tty);
         duetos::drivers::video::ConsoleSetOrigin(16, 16);
-        duetos::drivers::video::ConsoleSetColours(duetos::drivers::video::ThemeCurrent().console_fg, 0x00000000);
+        duetos::drivers::video::ConsoleSetColours(
+            duetos::drivers::video::TextModeInk(duetos::drivers::video::ThemeCurrent().console_fg), 0x00000000);
         break;
     case 7: // NEW TEXT FILE — prompt, then create an empty file on
             // the FAT32 disk root (the user-visible writable volume
@@ -514,9 +515,8 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
     // System shortcuts (50..59).
     case 50: // SCREENSHOT
         SerialWrite("[ui] menu fire screenshot\n");
-        // ScreenshotCapture takes its own CompositorLock per its
-        // header contract; the menu close path that runs before
-        // we get here has already released the lock.
+        // Caller holds CompositorLock; ScreenshotCapture reads the framebuffer
+        // under that lock and writes the BMP without re-acquiring it.
         duetos::apps::screenshot::ScreenshotCapture();
         break;
     case kMenuActionToggleOsk: // ON-SCREEN KEYBOARD
@@ -654,9 +654,10 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
                             }
                             cmdline_buf[ci] = '\0';
                             pid = duetos::core::SpawnPeFromFat32(
-                                launch_name, /*origin_volume=*/0, path_buf, duetos::core::CapSetUserLaunch(),
-                                duetos::fs::RamfsSandboxRoot(), kAppsLaunchFrames, duetos::core::kTickBudgetTrusted,
-                                duetos::core::CapSetUserLaunch(), nullptr, nullptr, cmdline_buf);
+                                launch_name, /*origin_volume=*/0, path_buf, ent.mount_incarnation,
+                                duetos::core::CapSetUserLaunch(), duetos::fs::RamfsSandboxRoot(), kAppsLaunchFrames,
+                                duetos::core::kTickBudgetTrusted, duetos::core::CapSetUserLaunch(), nullptr, nullptr,
+                                cmdline_buf);
                         }
                         else
                         {

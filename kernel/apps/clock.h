@@ -12,8 +12,9 @@
  *   - Proves the content-draw path can host purely graphical
  *     (non-font) rendering — each digit is composed of seven
  *     filled rectangles.
- *   - Auto-refreshes via the ui-ticker's 1 Hz recompose, so
- *     the second counter advances with no user interaction.
+ *   - ClockInit asks for a 1 s repaint with
+ *     WindowSetRepaintPeriod, so the second counter advances
+ *     with no user interaction.
  *
  * No input routing: the clock is read-only. Arrow keys,
  * printable chars, and clicks on the window body are all

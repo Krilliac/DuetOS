@@ -66,6 +66,9 @@ void VirtioRngQuiesce();
 bool VirtioRngDetach(pci::DeviceAddress addr);
 bool VirtioBlkProbe(const VirtioPciLayout& L);
 bool VirtioBlkIsAttached(pci::DeviceAddress addr);
+/// Completions a virtio-blk waiter found only by its timeout because no
+/// interrupt arrived (0 in polling mode, where there is no interrupt to miss).
+u64 VirtioBlkMissedIrqCompletions();
 VirtioDetachResult VirtioBlkDetach(pci::DeviceAddress addr);
 bool VirtioNetProbe(const VirtioPciLayout& L);
 bool VirtioNetIsStaged(pci::DeviceAddress addr);

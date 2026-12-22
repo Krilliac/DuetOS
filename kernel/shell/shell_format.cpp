@@ -84,7 +84,7 @@ void WriteI64Dec(i64 v)
     if (v < 0)
     {
         ConsoleWriteChar('-');
-        WriteU64Dec(static_cast<u64>(-v));
+        WriteU64Dec(0 - static_cast<u64>(v)); // -v is undefined for INT64_MIN
     }
     else
     {

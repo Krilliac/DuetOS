@@ -1,6 +1,7 @@
 #pragma once
 
 #include "security/guard_mitigations.h"
+#include "security/guard_pe_imports.h"
 #include "util/types.h"
 
 /*
@@ -75,7 +76,7 @@ enum FindingCode : u32
     kFindingPeSuspicious = 4,        // PE imports 2+ from the suspicious-API family
     kFindingElfWx = 5,               // ELF has a PT_LOAD segment that is both W and X
     kFindingHighEntropy = 6,         // image contains a region with Shannon entropy > 7.0
-    kFindingPeNoImports = 7,         // PE with zero import descriptors (classic packer signature)
+    kFindingPeNoImports = 7,         // PE whose import directory is empty (packer) or unreadable
     kFindingMitigationViolation = 8, // image violates its Per-Image Exploit Guard mitigation policy
 };
 
@@ -105,7 +106,23 @@ struct ImageDescriptor
     // Allowlist hits, the hash deny list and "always" exceptions key on it, so
     // a header prefix never stands in for the image.
     const u8* full_sha256 = nullptr;
+    // What the whole PE file imports, set by GateStreamedPe when `bytes` is
+    // only a prefix; nullptr means `bytes`/`size` is the whole image.
+    const PeImportSummary* pe_imports = nullptr;
 };
+
+/// What the guard keeps between its two questions about one streamed PE load.
+/// Lives on the loading task's stack; not shared.
+struct StreamedPeJudgement
+{
+    PeImportSummary imports{}; ///< the names judged so far
+    bool unseen = false;       ///< guard off, or the file had an exception before this load
+    bool remember = false;     ///< the admin answered "always"; not stored yet
+};
+
+/// The injection-family APIs an imported function's name stands for: the same
+/// bits as PeImportSummary::api_mask. Pure.
+u32 GuardInjectionApis(const char* function_name);
 
 /// Scan an image and produce a Report. Pure function — no side
 /// effects, no prompts, no state changes. Always safe to call
@@ -121,6 +138,24 @@ Report Inspect(const ImageDescriptor& desc);
 /// true even on Deny — findings are logged so operators can see
 /// what the guard would have done.
 bool Gate(const ImageDescriptor& desc);
+
+/// Gate for a PE of which only a header prefix is in memory (`desc.bytes`, with
+/// `desc.full_sha256` set). Reads the import tables through `read_at`, unless
+/// the guard is off or has an exception for the file. `desc.pe_imports` then
+/// points into `j`, which must outlive it. An "always" answer is held in `j`:
+/// the exception is stored by GateBoundPeImports, so a load that ends before
+/// that stores none. Task context: reads the file, may prompt.
+bool GateStreamedPe(ImageDescriptor& desc, u64 file_len, PeImportReadFn read_at, void* ctx, StreamedPeJudgement& j);
+
+/// Second half of GateStreamedPe, for the same `desc` and `j`: call it after
+/// the imports are bound and before any code of the image runs. The guard
+/// judged the names in the file; the binder reads them from the mapped image,
+/// after relocation and with the addresses of earlier imports already written,
+/// so a crafted file can swap a name in between. No linker makes such a file.
+/// When `bound_apis` (GuardInjectionApis bits) holds one the guard has not seen,
+/// the image is judged and reported again, whatever was answered before. False:
+/// refuse the load.
+bool GateBoundPeImports(const ImageDescriptor& desc, u32 bound_apis, StreamedPeJudgement& j);
 
 /// Mode control. `SetGuardMode` logs the transition.
 Mode GuardMode();
@@ -315,15 +350,23 @@ bool GuardAdmitDllImage(const ExploitGuardHostId& host, const char* dll_name, co
 /// Prints PASS/FAIL to COM1.
 void GuardSelfTest();
 
-/// True iff a `PromptUser` modal is currently up. The desktop
-/// compositor (`drivers::video::DesktopCompose`) short-circuits
-/// when this returns true so the prompt's directly-painted pixels
-/// (the guard modal bypasses BeginCompose / EndCompose because it
-/// runs synchronously on the kboot/loader thread, not on the ui-
-/// ticker) are not overwritten by an in-flight desktop redraw.
-/// Mirrors the `LoginIsActive()` short-circuit pattern.
+/// True iff a `PromptUser` modal is currently up. The screen side of the
+/// prompt, which DesktopCompose asks first, is guard_prompt_screen.h.
 ///
-/// Safe to call from any context — single-byte read, no locks.
+/// Safe to call from any context - single-byte read, no locks.
 bool GuardPromptActive();
+
+/// One kernel prompt at a time. The broker's password prompt and the
+/// Ctrl+Alt+Del screen read the same keyboard as the guard's prompt, so while
+/// either has it no guard prompt opens: an image that would need one is
+/// refused. Begin returns false, and holds nothing off, while a guard prompt
+/// is up; each Begin that returned true needs one End. Counts, so the two may
+/// nest. Any task, no locks.
+bool GuardPromptHoldOffBegin();
+/// The same for a caller that waits: from here to End no guard prompt opens,
+/// and the one that may be up now is the last (GuardPromptActive turns false
+/// when it ends).
+void GuardPromptHoldOffRaise();
+void GuardPromptHoldOffEnd();
 
 } // namespace duetos::security

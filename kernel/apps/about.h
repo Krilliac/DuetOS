@@ -18,8 +18,8 @@
  *   - Kernel heap stats — pool / used / free / largest-free-run
  *   - Live window count
  *
- * No buttons, no input. Refreshes on every compositor paint so
- * uptime + heap counters tick visibly. Closing happens through
+ * No buttons, no input. Asks for a 1 s repaint with
+ * WindowSetRepaintPeriod so uptime + heap counters tick visibly. Closing happens through
  * the chrome's [X] button like every other kernel app window.
  *
  * Context: kernel. Caller MUST hold the compositor lock — same

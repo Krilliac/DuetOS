@@ -226,8 +226,11 @@ u64 OpPresent(arch::TrapFrame* frame)
     // FramebufferPresent on the swapchain image; the simplified v0
     // syscall just fires the present hook directly so a userland
     // PE that wrote pixels via DuetOS_Vk_ClearFramebufferRgba can
-    // hand them off to the compositor for display.
+    // hand them off to the compositor for display. Present takes the damage
+    // of the frame, so it must not run beside a compose.
+    ::duetos::drivers::video::CompositorLock();
     ::duetos::drivers::video::FramebufferPresent();
+    ::duetos::drivers::video::CompositorUnlock();
     return 1;
 }
 
@@ -381,7 +384,19 @@ u64 OpBeginCommandBuffer(arch::TrapFrame* frame)
 
 u64 OpEndCommandBuffer(arch::TrapFrame* frame)
 {
-    return (vk::VkEndCommandBuffer(frame->rdx) == vk::VkResult::Success) ? 1 : 0;
+    // vkCmd* reports nothing, so this is where the program learns that a command
+    // was refused for lack of memory. kVkBadOp takes the value of the real
+    // VkResult (-1), hence the separate code; mirrored in vulkan_1.c.
+    constexpr u64 kEndOutOfHostMemory = 2;
+    switch (vk::VkEndCommandBuffer(frame->rdx))
+    {
+    case vk::VkResult::Success:
+        return 1;
+    case vk::VkResult::ErrorOutOfHostMemory:
+        return kEndOutOfHostMemory;
+    default:
+        return 0;
+    }
 }
 
 u64 OpCmdClearColorImage(arch::TrapFrame* frame)
@@ -1023,8 +1038,8 @@ u64 OpPresentClient(arch::TrapFrame* frame)
         else
             mm::KFree(to_free);
     }
-    if (ok)
-        drivers::video::FramebufferPresent();
+    // DesktopCompose has presented the frame. A second present here, without
+    // the lock, would take the damage of a compose on another CPU.
     return ok ? 1 : 0;
 }
 
@@ -1043,8 +1058,19 @@ u64 OpClearFramebufferRgba(arch::TrapFrame* frame)
     const auto di = ::duetos::drivers::video::Query();
     if (!di.available || di.width == 0 || di.height == 0)
         return 0;
+    // Straight to the live surface: under the compositor's lock, and the next
+    // desktop frame has to repaint every pixel. Not over the login gate, a
+    // security prompt, the secure screen or the text console.
+    ::duetos::drivers::video::CompositorLock();
+    if (!::duetos::drivers::video::DesktopOwnsScreen())
+    {
+        ::duetos::drivers::video::CompositorUnlock();
+        return 0;
+    }
     ::duetos::drivers::video::FramebufferFillRect(0, 0, di.width, di.height, argb);
     ::duetos::drivers::video::FramebufferAddDamage(0, 0, di.width, di.height);
+    ::duetos::drivers::video::FramebufferDropSnapshot();
+    ::duetos::drivers::video::CompositorUnlock();
     return 1;
 }
 

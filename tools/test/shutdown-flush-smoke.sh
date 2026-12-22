@@ -7,9 +7,10 @@
 #   -> core::KernelHalt -> power::PowerShutdownPrepare(PowerOff)
 #      Filesystem phase   (session + klog persist)
 #      BlockFlush phase   [shutdown] block-flush flushed=N failed=0 ...
-#      ControllerOff      [nvme] shutdown-notify ctrl=0 shst=2
+#      ControllerOff      [shutdown] fat32-clean clean=N dirty=D busy=0
+#                         [nvme] shutdown-notify ctrl=0 shst=2
 #                         [ahci] shutdown quiesce ports=P flushed=P standby=P
-#   -> [shutdown] prepare done hooks=5 -> "trying ACPI S5" -> QEMU shutdown
+#   -> [shutdown] prepare done hooks=<all of shutdown_hooks.cpp> -> "trying ACPI S5" -> QEMU shutdown
 #
 # The default QEMU machine (tools/qemu/run.sh) carries an NVMe disk, a SATA
 # disk on its own AHCI controller and a virtio-blk disk, so one run covers
@@ -36,6 +37,11 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PRESET="${DUETOS_PRESET:-x86_64-debug}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 ISO="${BUILD_DIR}/duetos.iso"
+# Every hook that the kernel registers must have run.
+HOOK_COUNT="$(grep -cE '^ *PowerShutdownRegister\("' "${REPO_ROOT}/kernel/power/shutdown_hooks.cpp")" || {
+    echo "[shutdown-smoke] SETUP: no shutdown hooks found in kernel/power/shutdown_hooks.cpp" >&2
+    exit 2
+}
 BOOT_TIMEOUT="${SF_BOOT_TIMEOUT:-180}"
 PRESS_SECS="${SF_PRESS_SECS:-30}"
 SHUTDOWN_TIMEOUT="${SF_SHUTDOWN_TIMEOUT:-90}"
@@ -137,9 +143,10 @@ for step in \
     "[env/sci] power button -> ACPI shutdown" \
     "[shutdown] prepare kind=poweroff" \
     "[shutdown] block-flush flushed=" \
+    "[shutdown] fat32-clean clean=" \
     "[nvme] shutdown-notify ctrl=0 shst=2" \
     "[ahci] shutdown quiesce ports=" \
-    "[shutdown] prepare done hooks=5" \
+    "[shutdown] prepare done hooks=${HOOK_COUNT}" \
     "shutdown requested"; do
     n="$(line_of "${step}")"
     [[ -n "${n}" ]] || fail "missing: ${step}"
@@ -158,11 +165,14 @@ blk_failed="$(sed -nE 's/.*failed=([0-9]+).*/\1/p' <<<"${blk}")"
     fail "block-flush flushed=${blk_flushed:-?}; expected >= 3 (nvme0n1, SATA disk, virtio-blk)"
 [[ "${blk_failed}" == "0" ]] || fail "block-flush reported failed=${blk_failed}"
 
+fat="$(grep -oE '\[shutdown\] fat32-clean clean=[0-9]+ dirty=[0-9]+ busy=[0-9]+' "${LOG}" | head -n 1)"
+[[ "${fat}" == *" busy=0" ]] || fail "FAT32 volumes not closed out (${fat:-no line})"
+
 ahci="$(grep -oE '\[ahci\] shutdown quiesce ports=[0-9]+ flushed=[0-9]+ standby=[0-9]+' "${LOG}" | head -n 1)"
 read -r a_ports a_flushed a_standby < <(sed -nE 's/.*ports=([0-9]+) flushed=([0-9]+) standby=([0-9]+)/\1 \2 \3/p' <<<"${ahci}")
 [[ -n "${a_ports:-}" && "${a_ports}" -ge 1 ]] || fail "AHCI quiesced no port (${ahci:-no line})"
 [[ "${a_flushed}" == "${a_ports}" && "${a_standby}" == "${a_ports}" ]] ||
     fail "AHCI ports=${a_ports} flushed=${a_flushed} standby=${a_standby}; every port must flush and spin down"
 
-say "PASS: ${blk}; [nvme] shst=2; ${ahci}; all before the S5 write"
+say "PASS: ${blk}; ${fat}; [nvme] shst=2; ${ahci}; all before the S5 write"
 exit 0

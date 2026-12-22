@@ -27,14 +27,18 @@
 #include "apps/terminal.h"
 #include "apps/trash.h"
 #include "arch/x86_64/hypervisor.h"
+#include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
+#include "core/ctrl_c.h"
 #include "core/menu_dispatch.h"
 #include "core/session_restore.h"
 #include "diag/fix_journal_persist.h"
 #include "drivers/input/hid_keyboard.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/input/pointer_abs.h"
 #include "drivers/input/pointer_line_guard.h"
+#include "drivers/input/press_series.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/iommu/iommu.h"
 #include "drivers/net/net.h"
@@ -50,6 +54,8 @@
 #include "drivers/video/desktop_icons.h"
 #include "drivers/video/dialog.h"
 #include "drivers/video/dnd.h"
+#include "drivers/video/drive_index.h"
+#include "drivers/video/duet_start_menu.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/magnifier.h"
 #include "drivers/video/menu.h"
@@ -57,8 +63,10 @@
 #include "drivers/video/netpanel.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/osk.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/quake_shell.h"
 #include "drivers/video/quick_launcher.h"
+#include "drivers/video/render_stats.h"
 #include "drivers/video/scrollbar.h"
 #include "drivers/video/snap_zone_core.h"
 #include "drivers/video/start_menu_apps.h"
@@ -70,13 +78,17 @@
 #include "drivers/video/tray_flyout.h"
 #include "drivers/video/ttf.h"
 #include "drivers/video/ttf_raster.h"
+#include "drivers/video/ui_cadence.h"
 #include "drivers/video/volume_flyout.h"
 #include "drivers/video/wallpaper.h"
+#include "drivers/gpu/svga2.h"
 #include "drivers/gpu/virtio_gpu_heads.h"
 #include "drivers/video/widget.h"
+#include "drivers/video/window_held_keys.h"
 #include "log/klog.h"
 #include "log/klog_persist.h"
 #include "mm/frame_allocator.h"
+#include "mm/kheap.h"
 #include "net/wireguard.h"
 #include "power/suspend.h"
 #include "proc/process.h"
@@ -88,6 +100,7 @@
 #include "security/login.h"
 #include "security/secure_attention.h"
 #include "shell/shell.h"
+#include "shell/shell_interrupt.h"
 #include "subsystems/audio/audio_backend.h"
 #include "time/tick.h"
 #include "time/timekeeper.h"
@@ -250,86 +263,79 @@ void UiTickerTask(void*)
     duetos::u64 prev_cpu_total = 0;
     duetos::u64 prev_cpu_idle = 0;
     bool cpu_seeded = false;
-    // The 1 Hz housekeeping pass below is split into 20 x 50 ms slices so
-    // the browser's page JS timers (setTimeout / setInterval) fire at a
-    // usable resolution. BrowserTick runs under the compositor lock, the
-    // same serialisation BrowserMouseInput gets from MouseReaderTask.
-    constexpr duetos::u32 kUiTickerSlices = 20;
-    constexpr duetos::u64 kUiTickerSliceTicks = 5; // 5 x 10 ms scheduler ticks
+    bool prev_tel_valid = false;
+    duetos::u32 prev_cpu_pct = 0u;
+    duetos::u32 prev_ram_used_mb = 0u;
+    duetos::u64 prev_tasks_live = 0ULL;
+    duetos::u64 prev_tasks_blocked = 0ULL;
+    duetos::u8 prev_rtc_hour = 0xFFu;
+    duetos::u8 prev_rtc_minute = 0xFFu;
+    bool prev_vtd = false;
+    bool prev_wg0 = false;
+    bool prev_guard = false;
+    // The 1 Hz housekeeping pass is split into sub-slices so Browser JS
+    // timers (setTimeout / setInterval) fire at ~50 ms resolution when the
+    // Browser window is visible. A hidden Browser is throttled to one tick
+    // per pass (background-tab behaviour), not frozen: its timers and loads
+    // go on, and the 250 ms slice only notices when the window comes back.
+    // The pass itself runs at a deadline, so neither the work above nor a
+    // late wake-up stretches the second.
+    constexpr duetos::u64 kBrowserActiveSliceTicks = 5; // 50 ms
+    constexpr duetos::u64 kBrowserIdleSliceTicks = 25;  // 250 ms
+    constexpr duetos::u64 kOneSecondTicks = duetos::drivers::video::kUiTicksPerSecond;
+    duetos::u64 pass_due = duetos::sched::SchedNowTicks() + kOneSecondTicks;
     for (;;)
     {
-        for (duetos::u32 slice = 0; slice < kUiTickerSlices; ++slice)
+        bool pass_reached = false;
+        while (!pass_reached)
         {
-            duetos::sched::SchedSleepTicks(kUiTickerSliceTicks);
-            duetos::drivers::video::CompositorLock();
-            const duetos::u64 slice_ms = duetos::time::MonotonicNs() / 1000000ULL;
-            // Display hot-plug: one MMIO read per slice; a head change (or a
-            // GPU driver restart) re-syncs the connector topology here, on
-            // the thread that owns it, and repaints so an open Settings
-            // page shows the new head list.
-            const bool heads_changed = duetos::drivers::gpu::VirtioGpuHeadsPoll(slice_ms);
-            const bool relaid = duetos::apps::browser::BrowserTick(slice_ms) || heads_changed;
-            // A timer callback changed the page (or deferred images arrived):
-            // repaint now rather than at the next 1 Hz compose (skipped while
-            // the login panel or the TTY own the framebuffer; the 1 Hz pass
-            // handles those).
-            if (relaid && !duetos::core::LoginIsActive() &&
-                duetos::drivers::video::GetDisplayMode() != duetos::drivers::video::DisplayMode::Tty)
+            const auto browser_win = duetos::apps::browser::BrowserWindow();
+            const bool browser_exists = browser_win != duetos::drivers::video::kWindowInvalid;
+            const bool browser_open = browser_exists && duetos::drivers::video::WindowIsVisible(browser_win);
+            duetos::sched::SchedSleepTicks(
+                duetos::drivers::video::UiSleepTicks(duetos::sched::SchedNowTicks(), pass_due,
+                                                     browser_open ? kBrowserActiveSliceTicks : kBrowserIdleSliceTicks));
+            pass_reached = duetos::sched::SchedNowTicks() >= pass_due;
+            if (browser_open || (browser_exists && pass_reached))
             {
-                duetos::drivers::video::CursorHide();
-                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-                duetos::drivers::video::CursorShow();
+                duetos::drivers::video::CompositorLock();
+                const duetos::u64 slice_ms = duetos::time::MonotonicNs() / 1000000ULL;
+                const bool relaid = duetos::apps::browser::BrowserTick(slice_ms);
+                if (relaid && browser_open && !duetos::core::LoginIsActive() &&
+                    duetos::drivers::video::GetDisplayMode() != duetos::drivers::video::DisplayMode::Tty)
+                {
+                    duetos::drivers::video::CursorHide();
+                    duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                    duetos::drivers::video::CursorShow();
+                }
+                duetos::drivers::video::CompositorUnlock();
             }
-            duetos::drivers::video::CompositorUnlock();
         }
+        pass_due = duetos::drivers::video::UiNextDeadline(duetos::sched::SchedNowTicks(), pass_due, kOneSecondTicks);
         // Drain buffered log chunks to KERNEL.LOG once per
         // tick. Outside the compositor lock so a slow FAT32
         // append never stalls the desktop redraw.
         duetos::core::KlogPersistFlush();
         // Mirror the in-RAM fix journal to KERNEL.FIX on the
-        // same cadence. Bounded I/O — full ring snapshot is at
-        // most 128 KiB + 16 byte header, no-op when no records
-        // have been added since the last flush could be cheaply
-        // detected via stats but the rewrite itself is small
-        // enough that we just always write.
+        // same cadence. Dirty-gated inside WriteRingSnapshot so
+        // an idle system with no new records performs zero disk I/O.
         duetos::diag::FixJournalPersistPeriodicTick();
         // Autosave the theme + window-position session state.
         // Internally throttled — bytewise-equal payloads skip
         // the FAT32 write, so a stable session writes once
         // and then idles.
         duetos::core::SessionRestoreSave();
+        // Re-walk the main drive's names for the start menu and Quick
+        // Launcher search. Here, with no compositor lock held: the walk
+        // reads the volume, and the overlays only copy the published table.
+        duetos::drivers::video::DriveIndexRefresh();
         // Sweep idle xHCI host controllers / USB devices and wired NICs
         // for surprise-removal or link-state changes (1 Hz ticker hook).
         duetos::drivers::usb::xhci::XhciHealthPoll();
         duetos::drivers::net::NetHealthPoll();
-        // Push one CPU-utilisation sample into the global ring.
-        // Same arithmetic as the heartbeat's cpu_busy_pct but
-        // sampled every second (not every 5 s) so the sparkline
-        // has 60 s of 1 Hz history. The ring is read by the
-        // compositor (gadget column + taskbar pill) under the
-        // same thread — no lock needed.
-        {
-            const auto ss = duetos::sched::SchedStatsRead();
-            duetos::u8 pct = 0;
-            if (ss.total_ticks > 0)
-            {
-                const duetos::u64 busy = (ss.total_ticks > ss.idle_ticks) ? (ss.total_ticks - ss.idle_ticks) : 0;
-                pct = static_cast<duetos::u8>((busy * 100u) / ss.total_ticks);
-                if (pct > 100)
-                    pct = 100;
-            }
-            duetos::sched::g_cpu_sample_ring.Push(pct);
-        }
-        // Push one sample into Sysmon's rolling ring. Cheap —
-        // a heap stats read + a registry walk. No-op when the
-        // app hasn't been initialised yet.
-        duetos::apps::sysmon::SysmonTick();
-        duetos::apps::dbg::DbgTick();
-        (void)duetos::i18n::UiDrainNarrationsToCue(true);
-        if (duetos::i18n::UiHasPendingAudioCue())
-        {
-            (void)duetos::i18n::UiFlushPendingAudioCues();
-        }
+        // Compute instantaneous 1-second CPU utilization delta first so the
+        // global CPU sparkline ring and TopStrip telemetry share one honest
+        // live reading (rather than a stale since-boot cumulative average).
         const auto sched_st = duetos::sched::SchedStatsRead();
         duetos::u32 cpu_pct = 0u;
         if (cpu_seeded && sched_st.total_ticks > prev_cpu_total)
@@ -344,46 +350,100 @@ void UiTickerTask(void*)
         prev_cpu_total = sched_st.total_ticks;
         prev_cpu_idle = sched_st.idle_ticks;
         cpu_seeded = true;
-        const duetos::u64 tot_frames = duetos::mm::TotalFrames();
-        const duetos::u64 free_frames = duetos::mm::FreeFramesCount();
-        const duetos::u64 used_frames = (tot_frames > free_frames) ? (tot_frames - free_frames) : 0ULL;
+        duetos::sched::g_cpu_sample_ring.Push(static_cast<duetos::u8>(cpu_pct));
+        // Push one sample into Sysmon's rolling ring. Cheap —
+        // a heap stats read + a registry walk. No-op when the
+        // app hasn't been initialised yet.
+        duetos::apps::sysmon::SysmonTick();
+        duetos::apps::dbg::DbgTick();
+        (void)duetos::i18n::UiDrainNarrationsToCue(true);
+        if (duetos::i18n::UiHasPendingAudioCue())
+        {
+            (void)duetos::i18n::UiFlushPendingAudioCues();
+        }
+        const auto mem_st = duetos::mm::SystemMemoryStatsRead();
         duetos::drivers::video::TopStripTelemetry strip_tel{};
         strip_tel.cpu_pct = cpu_pct;
-        strip_tel.ram_total_mb = static_cast<duetos::u32>((tot_frames * 4ULL) >> 10);
-        strip_tel.ram_used_mb = static_cast<duetos::u32>((used_frames * 4ULL) >> 10);
+        strip_tel.ram_total_mb = static_cast<duetos::u32>(mem_st.total_bytes >> 20);
+        strip_tel.ram_used_mb = static_cast<duetos::u32>(mem_st.active_used_bytes >> 20);
         strip_tel.vtd_active = duetos::drivers::iommu::IommuTranslationActive();
         strip_tel.wg0_up = duetos::net::wireguard::AnyPeerActiveSession();
         strip_tel.guard_enforcing = (duetos::security::GuardMode() == duetos::security::Mode::Enforce);
 
+        duetos::arch::RtcTime rtc_now{};
+        duetos::arch::RtcRead(&rtc_now);
+        const bool telemetry_changed =
+            !prev_tel_valid || (strip_tel.cpu_pct != prev_cpu_pct) || (strip_tel.ram_used_mb != prev_ram_used_mb) ||
+            (sched_st.tasks_live != prev_tasks_live) || (sched_st.tasks_blocked != prev_tasks_blocked) ||
+            (rtc_now.hour != prev_rtc_hour) || (rtc_now.minute != prev_rtc_minute) ||
+            (strip_tel.vtd_active != prev_vtd) || (strip_tel.wg0_up != prev_wg0) ||
+            (strip_tel.guard_enforcing != prev_guard);
+        prev_tel_valid = true;
+        prev_cpu_pct = strip_tel.cpu_pct;
+        prev_ram_used_mb = strip_tel.ram_used_mb;
+        prev_tasks_live = sched_st.tasks_live;
+        prev_tasks_blocked = sched_st.tasks_blocked;
+        prev_rtc_hour = rtc_now.hour;
+        prev_rtc_minute = rtc_now.minute;
+        prev_vtd = strip_tel.vtd_active;
+        prev_wg0 = strip_tel.wg0_up;
+        prev_guard = strip_tel.guard_enforcing;
+
         duetos::drivers::video::CompositorLock();
+        const duetos::u64 tick_ms = duetos::time::MonotonicNs() / 1000000ULL;
+        const bool svga2_repaint = duetos::drivers::gpu::Svga2Poll();
+        const bool heads_changed = duetos::drivers::gpu::VirtioGpuHeadsPoll(tick_ms) || svga2_repaint;
         duetos::drivers::video::TopStripUpdateTelemetry(strip_tel);
-        // F-029: drive the Display panel's resolution revert-timeout
+        duetos::drivers::video::RenderStatsOnUiTickerPass();
+        // F-029: drive the Display panel's timed resolution changes
         // here — OUTSIDE the compose pass (DesktopCompose below) but
         // under the compositor lock, so the framebuffer rebind +
-        // compose-shadow drop the revert performs can't race a live
-        // compose. No-op unless a resolution change is awaiting an
-        // unconfirmed Keep past its 10 s deadline.
-        duetos::apps::settings::SettingsDisplayRevertTick();
-        (void)duetos::apps::terminal::TerminalPumpPtySessions();
+        // compose-shadow drop they perform can't race a live compose.
+        // No-op unless a change is past its 10 s Keep deadline or the
+        // saved resolution is still to be restored after boot. True
+        // when the screen lost its picture (a switch, or a refused one
+        // that put the old mode back), so whichever
+        // branch below owns the screen must paint this tick.
+        const bool display_mode_changed = duetos::apps::settings::SettingsDisplayRevertTick();
+        // Window rectangles saved for the kept resolution go on screen once
+        // that resolution is live (one atomic load when none are held).
+        duetos::core::SessionRestoreApplyHeldWindows();
+        const duetos::u32 pty_pumped = duetos::apps::terminal::TerminalPumpPtySessions();
         // While the login gate is up the full-screen login
         // panel owns the framebuffer. Repaint it from its
         // own canonical state so the 1 Hz compose doesn't
         // clobber the field bounds / title bar.
         if (duetos::core::LoginIsActive() && duetos::core::LoginCurrentMode() == duetos::core::LoginMode::Gui)
         {
-            duetos::core::LoginRepaint();
+            if (telemetry_changed || heads_changed || display_mode_changed)
+            {
+                duetos::core::LoginRepaint();
+            }
             duetos::drivers::video::CompositorUnlock();
             continue;
         }
         if (duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty)
         {
-            duetos::drivers::video::DesktopCompose(0x00000000, nullptr);
+            if (telemetry_changed || heads_changed || pty_pumped > 0u || display_mode_changed)
+            {
+                duetos::drivers::video::DesktopCompose(0x00000000, nullptr);
+            }
         }
         else
         {
-            duetos::drivers::video::CursorHide();
-            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-            duetos::drivers::video::CursorShow();
+            // Windows whose content follows the clock ask for their repaint
+            // (WindowSetRepaintPeriod); the tray flyout shows a live uptime,
+            // the network panel link and lease state.
+            const bool repaint_due =
+                duetos::drivers::video::WindowRepaintDue(duetos::sched::SchedNowTicks()) ||
+                duetos::drivers::video::TrayFlyoutIsOpen() || duetos::drivers::video::NetPanelIsOpen() ||
+                duetos::drivers::video::NotifyNeedsCompose() || duetos::i18n::UiNarrationCaptionNeedsCompose();
+            if (telemetry_changed || heads_changed || pty_pumped > 0u || repaint_due || display_mode_changed)
+            {
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+            }
         }
         duetos::drivers::video::CompositorUnlock();
     }
@@ -435,6 +495,84 @@ void CopyAsciiBounded(char* dst, duetos::u32 cap, const char* src)
     dst[i] = '\0';
 }
 
+// Close every flyout (OverlayIsFlyout) but `keep`. True when one was open.
+// Caller MUST hold CompositorLock().
+bool CloseFlyoutsExceptLocked(duetos::drivers::video::OverlaySurface keep)
+{
+    using namespace duetos::drivers::video;
+    bool closed = false;
+    if (keep != OverlaySurface::SnapGrid && DesktopSnapGridIsOpen())
+    {
+        DesktopSnapGridHide();
+        closed = true;
+    }
+    if (keep != OverlaySurface::Calendar && CalendarIsOpen())
+    {
+        CalendarClose();
+        closed = true;
+    }
+    if (keep != OverlaySurface::NetPanel && NetPanelCurrentMode() != NetPanelMode::Closed)
+    {
+        NetPanelClose();
+        closed = true;
+    }
+    if (keep != OverlaySurface::VolumeFlyout && VolumeFlyoutIsOpen())
+    {
+        VolumeFlyoutClose();
+        closed = true;
+    }
+    if (keep != OverlaySurface::TrayFlyout && TrayFlyoutIsOpen())
+    {
+        TrayFlyoutClose();
+        closed = true;
+    }
+    if (keep != OverlaySurface::TrayFlyout && ControlCenterIsOpen())
+    {
+        ControlCenterClose();
+        closed = true;
+    }
+    if (keep != OverlaySurface::QuakeShell && QuakeShellIsTargetOpen())
+    {
+        QuakeShellClose();
+        closed = true;
+    }
+    return closed;
+}
+
+// Close every other shell overlay: each of them calls this before it opens,
+// so there is one at a time. Caller MUST hold CompositorLock().
+void CloseOverlaysForQuickLauncher()
+{
+    using namespace duetos::drivers::video;
+    if (MenuIsOpen())
+    {
+        if (MenuContext() == duetos::subsystems::win32::kTrackPopupSentinelCtx)
+        {
+            duetos::subsystems::win32::TrackPopupCompleteFromKernel(0);
+        }
+        MenuClose();
+    }
+    if (AltTabHudIsOpen())
+    {
+        AltTabHudClose();
+    }
+    if (AeroStartMenuIsOpen())
+    {
+        AeroStartMenuClose();
+    }
+    if (DuetStartMenuIsOpen())
+    {
+        DuetStartMenuClose();
+    }
+    if (TopStripIsMenuOpen())
+    {
+        TopStripCloseMenu();
+    }
+    // The drop-down console is one of them. It is drawn over all of the above:
+    // left open, it would keep the keys of the overlay that opens now.
+    (void)CloseFlyoutsExceptLocked(OverlaySurface::Desktop);
+}
+
 void OpenAltTabHudFromKbd(bool reverse)
 {
     using namespace duetos::drivers::video;
@@ -450,18 +588,8 @@ void OpenAltTabHudFromKbd(bool reverse)
     duetos::u32 snap_count = 0;
 
     CompositorLock();
-    if (QuickLauncherIsOpen())
-    {
-        QuickLauncherClose();
-    }
-    if (MenuIsOpen())
-    {
-        if (MenuContext() == duetos::subsystems::win32::kTrackPopupSentinelCtx)
-        {
-            duetos::subsystems::win32::TrackPopupCompleteFromKernel(0);
-        }
-        MenuClose();
-    }
+    QuickLauncherClose();
+    CloseOverlaysForQuickLauncher();
     AltTabHudPruneMinimized();
 
     bool seen[kMaxWindows]{};
@@ -687,52 +815,21 @@ void DispatchBootMenuActionOnItsLine(duetos::u32 action, duetos::u32 ctx, duetos
     DispatchBootMenuAction(action, ctx, window_identity);
 }
 
-// Close competing desktop overlays before opening QuickLauncher.
+// Win+` and the palette's console command. The console and the other
+// overlays are never up together (overlay_order.h): opening it closes them,
+// and CloseOverlaysForQuickLauncher closes it when one of them opens.
 // Caller MUST hold CompositorLock().
-void CloseOverlaysForQuickLauncher()
+void QuakeShellToggleExclusive()
 {
     using namespace duetos::drivers::video;
-    if (MenuIsOpen())
+    if (QuakeShellIsTargetOpen())
     {
-        if (MenuContext() == duetos::subsystems::win32::kTrackPopupSentinelCtx)
-        {
-            duetos::subsystems::win32::TrackPopupCompleteFromKernel(0);
-        }
-        MenuClose();
+        QuakeShellClose();
+        return;
     }
-    if (AltTabHudIsOpen())
-    {
-        AltTabHudClose();
-    }
-    if (CalendarIsOpen())
-    {
-        CalendarClose();
-    }
-    if (NetPanelCurrentMode() != NetPanelMode::Closed)
-    {
-        NetPanelClose();
-    }
-    if (VolumeFlyoutIsOpen())
-    {
-        VolumeFlyoutClose();
-    }
-    if (TrayFlyoutIsOpen())
-    {
-        TrayFlyoutClose();
-    }
-    if (ControlCenterIsOpen())
-    {
-        ControlCenterClose();
-    }
-    if (AeroStartMenuIsOpen())
-    {
-        AeroStartMenuClose();
-    }
-    if (TopStripIsMenuOpen())
-    {
-        TopStripCloseMenu();
-    }
-    DesktopSnapGridHide();
+    CloseOverlaysForQuickLauncher();
+    QuickLauncherClose();
+    QuakeShellOpen();
 }
 
 // Execute a pending action activated from the Quick-Search overlay.
@@ -836,8 +933,14 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
         }
         else
         {
+            CloseOverlaysForQuickLauncher();
             duetos::u32 vx = 0, vy = 0, vw = 0, vh = 0;
             TaskbarVolumeBounds(&vx, &vy, &vw, &vh);
+            if (vw == 0u)
+            {
+                // The Aero dock has the Control Center pill in this place.
+                TaskbarControlCenterBounds(&vx, &vy, &vw, &vh);
+            }
             const duetos::u32 fw = VolumeFlyoutWidth();
             const duetos::u32 fh = VolumeFlyoutHeight();
             const duetos::u32 ax = (vx + vw > fw) ? (vx + vw - fw) : 0u;
@@ -858,8 +961,14 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
         }
         else
         {
+            CloseOverlaysForQuickLauncher();
             duetos::u32 nx = 0, ny = 0, nw = 0, nh = 0;
             TaskbarNetCellBounds(&nx, &ny, &nw, &nh);
+            if (nw == 0u)
+            {
+                // The Aero dock has the Control Center pill in this place.
+                TaskbarControlCenterBounds(&nx, &ny, &nw, &nh);
+            }
             constexpr duetos::u32 kFullW = 320u;
             NetPanelOpen(0u, 0u, NetPanelMode::Full);
             const duetos::u32 fh = NetPanelHeight();
@@ -881,6 +990,7 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
         }
         else
         {
+            CloseOverlaysForQuickLauncher();
             duetos::u32 kx = 0, ky = 0, kw = 0, kh = 0;
             TaskbarClockBounds(&kx, &ky, &kw, &kh);
             const duetos::u32 ph = CalendarPanelHeight();
@@ -928,7 +1038,7 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
         compose_desktop_locked();
         const bool ok = duetos::apps::screenshot::ScreenshotCapture();
         CompositorUnlock();
-        NotifyShowKind(ok ? "screenshot saved" : "screenshot failed", ok ? NotifyKind::Success : NotifyKind::Error);
+        NotifyShowKindSafe(ok ? "screenshot saved" : "screenshot failed", ok ? NotifyKind::Success : NotifyKind::Error);
         SerialWrite(ok ? "[ui] quick-launch screenshot saved\n" : "[ui] quick-launch screenshot FAILED\n");
         break;
     }
@@ -974,12 +1084,12 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
     }
     case QuickLaunchCommand::OpenPath:
     {
+        // Raise Files and take it to the folder, or to the file in its
+        // folder. FilesOpenPath says what happened in a toast of its own
+        // (opened, file selected, not found, not a main-drive path).
         CompositorLock();
         DispatchBootMenuAction(100u + static_cast<duetos::u32>(ThemeRole::Files), 0u, 0u);
-        if (act.label[0] != '\0')
-        {
-            NotifyShow(act.label);
-        }
+        (void)duetos::apps::files::FilesOpenPath(act.label);
         compose_desktop_locked();
         CompositorUnlock();
         SerialWrite("[ui] palette open-path\n");
@@ -987,10 +1097,16 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
     }
     case QuickLaunchCommand::RunShellCommand:
     {
+        // Open QuakeShell and buffer the command characters under
+        // CompositorLock(), then DROP CompositorLock() before submitting
+        // '\n' (ShellSubmit). Shell commands such as `theme duetaero`
+        // (CmdTheme -> ApplyThemeAndRepaint) acquire CompositorLock()
+        // themselves; submitting while holding CompositorLock() causes a
+        // lockdep self-deadlock panic on kbd-reader.
         CompositorLock();
         if (!QuakeShellIsTargetOpen())
         {
-            QuakeShellOpen();
+            QuakeShellToggleExclusive();
         }
         duetos::u32 start = (act.label[0] == '>') ? 1u : 0u;
         while (act.label[start] == ' ' || act.label[start] == '\t')
@@ -999,9 +1115,17 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
         }
         for (duetos::u32 i = start; act.label[i] != '\0'; ++i)
         {
+            if (act.label[i] == '\r' || act.label[i] == '\n')
+            {
+                continue;
+            }
             (void)duetos::apps::terminal::TerminalFeedCharDirect(act.label[i]);
         }
+        CompositorUnlock();
+
         (void)duetos::apps::terminal::TerminalFeedCharDirect('\n');
+
+        CompositorLock();
         compose_desktop_locked();
         CompositorUnlock();
         SerialWrite("[ui] palette run-shell\n");
@@ -1036,9 +1160,16 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
             num_buf[pos++] = rev[--ri];
         }
         num_buf[pos] = '\0';
+        char toast[48] = "Copied ";
+        duetos::u32 out = 7u;
+        for (duetos::u32 i = 0u; num_buf[i] != '\0' && out + 1u < sizeof(toast); ++i)
+        {
+            toast[out++] = num_buf[i];
+        }
+        toast[out] = '\0';
         CompositorLock();
         WindowClipboardSetText(num_buf);
-        NotifyShow(act.label[0] != '\0' ? act.label : num_buf);
+        NotifyShow(toast);
         compose_desktop_locked();
         CompositorUnlock();
         SerialWrite("[ui] palette copy-math\n");
@@ -1081,7 +1212,7 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
     case QuickLaunchCommand::ToggleQuakeShell:
     {
         CompositorLock();
-        QuakeShellToggle();
+        QuakeShellToggleExclusive();
         compose_desktop_locked();
         CompositorUnlock();
         SerialWrite("[ui] palette quake-shell\n");
@@ -1098,6 +1229,7 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
         }
         else
         {
+            CloseOverlaysForQuickLauncher();
             ApplyControlCenterStatusLocked(guard_on, wg_on, vtd_on);
             const auto fb = FramebufferGet();
             const duetos::u32 fb_w = fb.width ? fb.width : 1024u;
@@ -1315,10 +1447,14 @@ void ExecuteAeroStartAction(const duetos::drivers::video::AeroStartAction& act)
     {
         CompositorLock();
         DispatchBootMenuAction(100u + static_cast<duetos::u32>(ThemeRole::Files), 0u, 0u);
-        if (act.path[0] != '\0')
-        {
-            NotifyShow(act.path);
-        }
+        // A recent item that names a main-drive folder takes Files there,
+        // and one that names a file selects it in its folder. A missing
+        // one leaves Files in the deepest folder that exists (the drive
+        // root at worst); a row that is no main-drive path (a window
+        // title, an APPS/ name) leaves Files where it was. FilesOpenPath
+        // shows which of these happened; this used to toast the path as
+        // if it had opened.
+        (void)duetos::apps::files::FilesOpenPath(act.path);
         CursorHide();
         DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
         CursorShow();
@@ -1454,6 +1590,7 @@ void ExecuteTopStripAction(const duetos::drivers::video::TopStripAction& act)
         }
         else
         {
+            CloseOverlaysForQuickLauncher();
             ApplyControlCenterStatusLocked(guard_on, wg_on, vtd_on);
             const auto fb = FramebufferGet();
             const duetos::u32 fb_w = fb.width ? fb.width : 1024u;
@@ -1474,6 +1611,7 @@ void ExecuteTopStripAction(const duetos::drivers::video::TopStripAction& act)
         }
         else
         {
+            CloseOverlaysForQuickLauncher();
             const auto fb = FramebufferGet();
             const duetos::u32 fb_w = fb.width ? fb.width : 1024u;
             const duetos::u32 pw = CalendarPanelWidth();
@@ -1574,6 +1712,16 @@ void ExecuteTopStripAction(const duetos::drivers::video::TopStripAction& act)
 
 } // namespace
 
+void ShellOverlaysCloseForGate()
+{
+    // Every transient overlay: the drop-down console (the closer's last
+    // step), the Quick Launcher and the modal dialog included. Each close is
+    // a no-op when its overlay is not up, so this is safe from the first
+    // gate at boot, before any reader task exists.
+    CloseOverlaysForQuickLauncher();
+    duetos::drivers::video::QuickLauncherClose();
+    duetos::drivers::video::DialogCancelForSessionChange();
+}
 
 namespace
 {
@@ -1608,6 +1756,45 @@ void LockScreenFromKeyboard()
     duetos::arch::SerialWrite("[ui] screen locked\n");
 }
 
+// WM_KEYUP for a key whose WM_KEYDOWN `key.window` got; with Alt held it is
+// WM_SYSKEYUP. Nothing when there is no such key or the window has closed.
+// Compositor lock held.
+void PostKeyUpLocked(const duetos::drivers::video::WindowHeldKeys::Key& key, bool alt_held)
+{
+    const auto window = duetos::drivers::video::WindowResolvePublicHandle(key.window);
+    if (window == duetos::drivers::video::kWindowInvalid)
+    {
+        return;
+    }
+    // lParam: repeat count 1, bit 29 = Alt context, bit 30 (previous state)
+    // and bit 31 (transition state) = 1.
+    constexpr duetos::u32 kWmKeyUp = 0x0101;
+    constexpr duetos::u32 kWmSysKeyUp = 0x0105;
+    const duetos::u64 lp = 1ull | (alt_held ? (1ull << 29) : 0ull) | (1ull << 30) | (1ull << 31);
+    duetos::drivers::video::WindowPostMessage(window, alt_held ? kWmSysKeyUp : kWmKeyUp, key.vk, lp);
+}
+
+// Something else has the keyboard now: every key a window still holds is up
+// as far as that window is concerned. Compositor lock held.
+void LetGoWindowKeysLocked(duetos::drivers::video::WindowHeldKeys& keys, bool alt_held)
+{
+    while (keys.Any())
+    {
+        PostKeyUpLocked(keys.TakeFirst(), alt_held);
+    }
+}
+
+// The same for a caller that does not hold the compositor lock.
+void LetGoWindowKeys(duetos::drivers::video::WindowHeldKeys& keys)
+{
+    if (keys.Any())
+    {
+        duetos::drivers::video::CompositorLock();
+        LetGoWindowKeysLocked(keys, false);
+        duetos::drivers::video::CompositorUnlock();
+    }
+}
+
 } // namespace
 
 // Keyboard reader task: consumes Ps2 KeyEvents, runs the
@@ -1623,6 +1810,9 @@ void KbdReaderTask(void*)
     // through a 60s boot with no input at all). The detector would
     // otherwise correctly report it as "blocked > 30s" every minute.
     duetos::sched::SchedExemptCurrentFromHungTask();
+    // A line submitted here runs here, so the command looks for its own Ctrl+C.
+    if (!duetos::core::ShellInterruptRegisterReader(&duetos::core::KbdReaderInterruptPoll))
+        KLOG_WARN("input/kbd", "no slot for the Ctrl+C check of commands typed here");
     duetos::i18n::UiArmHardwareAudioCues(true);
     // Sample at each compose call so Ctrl+Alt+Y (theme cycle)
     // takes effect on the very next repaint — don't cache.
@@ -1671,6 +1861,8 @@ void KbdReaderTask(void*)
     duetos::u64 last_release_ns = 0;                     // MonotonicNs of that release
     duetos::u16 repeat_run_code = kKeyNone;              // key whose auto-repeat run we're eating
     duetos::u64 repeat_run_ns = 0;                       // MonotonicNs of the last suppressed repeat
+    // Keys the programs' windows were told are down, and which window.
+    duetos::drivers::video::WindowHeldKeys window_keys{};
     for (;;)
     {
         const KeyEvent ev = Ps2KeyboardReadEvent();
@@ -1688,6 +1880,8 @@ void KbdReaderTask(void*)
         // is the same lock as Ctrl+Alt+K.
         if (ev.code == kKeySecureAttention)
         {
+            // It reads the keyboard itself: a held key comes up in there.
+            LetGoWindowKeys(window_keys);
             if (duetos::security::SecureAttentionRun() == duetos::security::SakResult::LockRequested)
                 LockScreenFromKeyboard();
             continue;
@@ -1703,10 +1897,16 @@ void KbdReaderTask(void*)
         // posted a deferred prompt, the kbd reader takes over the
         // prompt UI here (safe because we ARE the legal
         // Ps2KeyboardReadEvent consumer). On a real handled
-        // prompt, skip the normal routing for the synthetic
-        // kKeyNone wake event that brought us here.
+        // prompt, skip the normal routing for the event that
+        // brought us here (the synthetic kKeyNone wake, as a rule).
+        // A request refused under the sign-in gate is not one: this
+        // may be a key of the password.
         if (duetos::security::BrokerKbdReaderPumpDeferred())
+        {
+            // The prompt read the keyboard itself, held keys' releases too.
+            LetGoWindowKeys(window_keys);
             continue;
+        }
         // A real key PRESS voids every banked one-shot foreground grant.
         // Releases, modifier-only kKeyNone transitions and the broker's
         // synthetic wake must not: a launcher mints its grant on the press,
@@ -1749,6 +1949,29 @@ void KbdReaderTask(void*)
             last_release_code = ev.code;
             last_release_ns = duetos::time::MonotonicNs();
         }
+        // Key releases for programs. The press / char part below is skipped
+        // for releases (the legacy reader contract is "press only"), but a
+        // program that tracks WM_KEYUP / WM_SYSKEYUP - game input, shortcut
+        // handlers, anything that distinguishes hold from tap - needs that
+        // edge too. A release goes to the window that got the press and to no
+        // other (window_held_keys.h): with an overlay up the active window is
+        // still the program's, and its user is typing into the overlay. A
+        // window that loses the keyboard is told at once that its keys are up.
+        if (ev.is_release || window_keys.Any())
+        {
+            using namespace duetos::drivers::video;
+            const bool alt_held = (ev.modifiers & kKeyModAlt) != 0;
+            CompositorLock();
+            if (auth_screen_active || OverlayKeyboardOwner() != OverlaySurface::Desktop)
+            {
+                LetGoWindowKeysLocked(window_keys, alt_held);
+            }
+            else if (ev.is_release && ev.code != kKeyNone)
+            {
+                PostKeyUpLocked(window_keys.Release(vk ? vk : static_cast<duetos::u16>(ev.code)), alt_held);
+            }
+            CompositorUnlock();
+        }
         if (ev.is_release || ev.code == kKeyNone)
         {
             if (!auth_screen_active && (ev.modifiers & kKeyModAlt) == 0 && duetos::drivers::video::AltTabHudIsOpen())
@@ -1766,44 +1989,6 @@ void KbdReaderTask(void*)
                 }
                 duetos::drivers::video::CompositorUnlock();
                 continue;
-            }
-            // PE-routed key release. The press / char branch
-            // below is skipped for releases (the legacy reader
-            // contract is "press only"), but a focused PE that
-            // tracks WM_KEYUP / WM_SYSKEYUP -- game input,
-            // shortcut handlers, anything that distinguishes
-            // hold-vs-tap -- needs the release edge too. Modifier-
-            // only transitions (kKeyNone) carry no VK so they
-            // skip; modifier state itself is already tracked via
-            // WindowInputTrackKey above. Never route key releases
-            // to a ring-3 PE while an auth screen (login / SAK) is active.
-            if (!auth_screen_active && ev.is_release && ev.code != kKeyNone)
-            {
-                duetos::drivers::video::CompositorLock();
-                const auto active_pe = duetos::drivers::video::WindowActive();
-                const duetos::u64 pe_pid = (active_pe != duetos::drivers::video::kWindowInvalid)
-                                               ? duetos::drivers::video::WindowOwnerPid(active_pe)
-                                               : 0;
-                if (pe_pid > 0)
-                {
-                    // lParam layout for KEYUP: bit 30 (previous
-                    // state) = 1, bit 31 (transition state) = 1,
-                    // bit 29 = Alt context (mirrors WM_KEYDOWN).
-                    // Repeat count (bits 0..15) is always 1 for
-                    // releases -- auto-repeat collapses on press.
-                    constexpr duetos::u32 kWmKeyUp = 0x0101;
-                    constexpr duetos::u32 kWmSysKeyUp = 0x0105;
-                    const bool alt_held = (ev.modifiers & kKeyModAlt) != 0;
-                    const duetos::u64 lp_base = 1ull | (1ull << 30) | (1ull << 31);
-                    const duetos::u64 lp = alt_held ? (lp_base | (1ull << 29)) : lp_base;
-                    const duetos::u32 keyup_msg = alt_held ? kWmSysKeyUp : kWmKeyUp;
-                    duetos::drivers::video::WindowPostMessage(active_pe, keyup_msg, vk ? vk : ev.code, lp);
-                    duetos::drivers::video::CompositorUnlock();
-                }
-                else
-                {
-                    duetos::drivers::video::CompositorUnlock();
-                }
             }
             continue;
         }
@@ -1931,13 +2116,44 @@ void KbdReaderTask(void*)
                 }
             }
             duetos::drivers::video::CompositorUnlock();
+            // The gate came down. A dialog it cancelled when it came up still
+            // owes its opener the Cancel callback: run it now, so the notice
+            // about the closed box shows on the desktop the user returns to
+            // and not beside whatever their next key opens.
+            if (!still_active && DrainResolvedDialogOnItsLine() &&
+                duetos::drivers::video::GetDisplayMode() != duetos::drivers::video::DisplayMode::Tty)
+            {
+                duetos::drivers::video::CompositorLock();
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+                duetos::drivers::video::CompositorUnlock();
+            }
+            continue;
+        }
+
+        // A dialog the sign-in gate or a desktop handover cancelled still owes
+        // its opener the Cancel callback. The mouse reader runs it on its next
+        // packet; this covers a desk where only the keyboard is used. No lock
+        // is held here, and nothing is pending on almost every key.
+        (void)DrainResolvedDialogOnItsLine();
+
+        // Whose key this is: the topmost surface that takes keys
+        // (overlay_order.h). Each block below acts only for its own surface,
+        // and what an overlay's block does not take ends at the chord gate
+        // after them. Read without the lock: the blocks look again under it.
+        using duetos::drivers::video::OverlaySurface;
+        const OverlaySurface keys = duetos::drivers::video::OverlayKeyboardOwner();
+        if (duetos::drivers::video::OverlayTakesScreen(keys) && keys != OverlaySurface::Tty)
+        {
+            // A guard or elevation prompt reads its own keys.
             continue;
         }
 
         // DnD active: Esc cancels the drag, every other
         // key is consumed silently so a stray keypress
         // doesn't bleed through.
-        if (duetos::drivers::video::DndIsActive())
+        if (keys == OverlaySurface::DragSession && duetos::drivers::video::DndIsActive())
         {
             duetos::drivers::video::CompositorLock();
             if (ev.code == kKeyEsc)
@@ -1955,7 +2171,7 @@ void KbdReaderTask(void*)
         // cancels and restores the anchor; everything else
         // is consumed silently so a stray key doesn't bleed
         // through to apps.
-        if (duetos::drivers::video::ModalInputIsActive())
+        if (keys == OverlaySurface::DragSession)
         {
             duetos::drivers::video::CompositorLock();
             if (ev.code == kKeyEsc)
@@ -2003,8 +2219,19 @@ void KbdReaderTask(void*)
         // InputBox buffer on printable chars, and resolves
         // its callback when the user picks a button. Keeps
         // the modal contract simple: while a dialog is open,
-        // nothing else hears keys.
-        if (duetos::drivers::video::DialogIsActive())
+        // nothing else hears keys. A chord is not an answer: Ctrl+Esc does
+        // not cancel, Win+E types no letter. Two pass and are handled further
+        // down: Ctrl+Alt+O shows the on-screen keyboard, the only way to
+        // answer the box on a desk without a hardware keyboard, and Ctrl+Alt+K
+        // locks the screen, which an open box must not prevent (the lock
+        // cancels the box).
+        const bool passes_dialog =
+            ctrl && alt && !shift && !meta && (ev.code == 'o' || ev.code == 'O' || ev.code == 'k' || ev.code == 'K');
+        if (keys == OverlaySurface::Dialog && (ctrl || alt || meta) && !passes_dialog)
+        {
+            continue;
+        }
+        if (keys == OverlaySurface::Dialog && !passes_dialog)
         {
             duetos::drivers::video::CompositorLock();
             duetos::drivers::video::DialogFeedKey(static_cast<duetos::u16>(ev.code), ev.is_release, ev.modifiers);
@@ -2040,7 +2267,7 @@ void KbdReaderTask(void*)
         }
 
         // Aurora Alt+Tab HUD navigation: modal keyboard focus while open.
-        if (duetos::drivers::video::AltTabHudIsOpen())
+        if (keys == OverlaySurface::AltTabHud)
         {
             duetos::drivers::video::CompositorLock();
             if (!duetos::drivers::video::AltTabHudIsOpen())
@@ -2085,7 +2312,7 @@ void KbdReaderTask(void*)
         // Ctrl+Space toggles closed; non-modified keys filter, navigate,
         // activate (Enter), or dismiss (Esc) cleanly. Pending actions execute
         // outside CompositorLock() so FAT32/session-save work never nests.
-        if (duetos::drivers::video::QuickLauncherIsOpen())
+        if (keys == OverlaySurface::QuickLauncher)
         {
             if (((ctrl && !alt) || (alt && !ctrl)) && !shift && !meta && ev.code == ' ')
             {
@@ -2140,7 +2367,7 @@ void KbdReaderTask(void*)
         }
 
         // Aero Two-Column Start Menu keyboard navigation & type-to-filter.
-        if (duetos::drivers::video::AeroStartMenuIsOpen() && !ctrl && !alt && !meta)
+        if (keys == OverlaySurface::AeroStart && !ctrl && !alt && !meta)
         {
             duetos::drivers::video::CompositorLock();
             if (!duetos::drivers::video::AeroStartMenuIsOpen())
@@ -2171,9 +2398,53 @@ void KbdReaderTask(void*)
             }
         }
 
-        // Win+` Quake Shell Dropdown active key capture (toggles off on Win+` or Esc).
-        if (duetos::drivers::video::QuakeShellIsTargetOpen())
+        // Duet start menu: the search field has the keyboard for as long as
+        // the menu is open. Typing filters, arrows and Tab move, Enter
+        // activates, Esc closes. The action is a QuickLaunchAction and runs
+        // through the same executor and line rule as the launcher's.
+        if (keys == OverlaySurface::DuetStart && !ctrl && !alt && !meta)
         {
+            duetos::drivers::video::CompositorLock();
+            if (!duetos::drivers::video::DuetStartMenuIsOpen())
+            {
+                duetos::drivers::video::CompositorUnlock();
+            }
+            else
+            {
+                bool consumed =
+                    duetos::drivers::video::DuetStartMenuFeedKey(static_cast<duetos::u16>(ev.code), ev.modifiers);
+                if (!consumed && ev.code >= 0x20 && ev.code <= 0x7E)
+                {
+                    consumed = duetos::drivers::video::DuetStartMenuFeedChar(static_cast<char>(ev.code));
+                }
+                const duetos::drivers::video::QuickLaunchAction pending =
+                    duetos::drivers::video::DuetStartMenuTakePendingAction();
+                const bool pending_remote = duetos::drivers::video::DuetStartMenuNeedsRemoteLine();
+                if (consumed || pending.IsValid() || !duetos::drivers::video::DuetStartMenuIsOpen())
+                {
+                    duetos::drivers::video::CursorHide();
+                    duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                    duetos::drivers::video::CursorShow();
+                }
+                duetos::drivers::video::CompositorUnlock();
+                if (pending.IsValid())
+                {
+                    ExecuteQuickLaunchActionOnItsLine(pending, pending_remote);
+                }
+                continue;
+            }
+        }
+
+        // Win+` Quake Shell Dropdown active key capture (toggles off on Win+` or Esc).
+        if (keys == OverlaySurface::QuakeShell)
+        {
+            if (ctrl && !alt && !shift && !meta && (ev.code == 'c' || ev.code == 'C'))
+            {
+                // The console's own interrupt, not "copy" in the window under it.
+                duetos::core::ShellInterruptLine();
+                SerialWrite("[ui] ^C console\n");
+                continue;
+            }
             if (meta && !alt && !ctrl && (ev.code == '`' || ev.code == '~'))
             {
                 duetos::drivers::video::CompositorLock();
@@ -2186,10 +2457,27 @@ void KbdReaderTask(void*)
             }
             if (!ctrl && !alt && !meta)
             {
+                if (ev.code == kKeyEnter)
+                {
+                    // Submit outside CompositorLock() so shell commands like
+                    // `theme duetaero` (ApplyThemeAndRepaint -> CompositorLock)
+                    // never self-deadlock.
+                    (void)duetos::apps::terminal::TerminalFeedCharDirect('\n');
+                    duetos::drivers::video::CompositorLock();
+                    duetos::drivers::video::CursorHide();
+                    duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                    duetos::drivers::video::CursorShow();
+                    duetos::drivers::video::CompositorUnlock();
+                    continue;
+                }
                 duetos::drivers::video::CompositorLock();
                 bool consumed =
                     duetos::drivers::video::QuakeShellFeedKey(static_cast<duetos::u16>(ev.code), ev.modifiers);
-                if (!consumed && ev.code >= 0x20 && ev.code <= 0x7E)
+                if (!consumed && ev.code == kKeyBackspace)
+                {
+                    consumed = duetos::drivers::video::QuakeShellFeedChar(static_cast<char>(0x08));
+                }
+                else if (!consumed && ev.code >= 0x20 && ev.code <= 0x7E)
                 {
                     consumed = duetos::drivers::video::QuakeShellFeedChar(static_cast<char>(ev.code));
                 }
@@ -2207,6 +2495,25 @@ void KbdReaderTask(void*)
             }
         }
 
+        // The flyouts and the top strip's drop-down take the keyboard while
+        // they are up, as the user expects of what they just opened: Esc
+        // closes them, and no key reaches the window below.
+        if (!ctrl && !alt && !meta && ev.code == kKeyEsc &&
+            (keys == OverlaySurface::Calendar || keys == OverlaySurface::NetPanel ||
+             keys == OverlaySurface::VolumeFlyout || keys == OverlaySurface::TrayFlyout ||
+             keys == OverlaySurface::TopStripMenu))
+        {
+            duetos::drivers::video::CompositorLock();
+            duetos::drivers::video::TopStripCloseMenu();
+            (void)CloseFlyoutsExceptLocked(OverlaySurface::Desktop);
+            duetos::drivers::video::CursorHide();
+            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+            duetos::drivers::video::CursorShow();
+            duetos::drivers::video::CompositorUnlock();
+            SerialWrite("[ui] flyout close (esc)\n");
+            continue;
+        }
+
         // Menu navigation: when a context / start menu is
         // open, arrow keys move the highlight, Enter activates
         // the hovered item, Esc closes, Right opens a submenu,
@@ -2215,7 +2522,7 @@ void KbdReaderTask(void*)
         // wins over per-app focus. Skipped on modifier-held
         // chords so Ctrl+C / Alt+Tab still reach the global
         // shortcuts below.
-        if (!ctrl && !alt && duetos::drivers::video::MenuIsOpen())
+        if (keys == OverlaySurface::PopupMenu && !ctrl && !alt)
         {
             duetos::drivers::video::CompositorLock();
             // Capture context BEFORE feeding the key — Esc /
@@ -2229,7 +2536,8 @@ void KbdReaderTask(void*)
             const bool still_open = duetos::drivers::video::MenuIsOpen();
             if (fired != 0)
             {
-                duetos::drivers::video::MenuClose();
+                // The dispatch delivers the pick; a plain close reports "cancel".
+                duetos::drivers::video::MenuCloseAfterPick();
                 DispatchBootMenuActionOnItsLine(fired, ctx_before, window_identity_before, menu_remote);
             }
             else if (!still_open && ctx_before == duetos::subsystems::win32::kTrackPopupSentinelCtx)
@@ -2243,6 +2551,52 @@ void KbdReaderTask(void*)
             duetos::drivers::video::CursorShow();
             duetos::drivers::video::CompositorUnlock();
             continue;
+        }
+
+        // Chord gate. While an overlay has the keyboard, only the shell's own
+        // chords go on (anything with Win or Ctrl+Alt, Ctrl+Esc, Ctrl+Space,
+        // Alt+Space, Alt+Tab). Most close or replace the overlay.
+        // Some change what is under it (the theme, the taskbar, the workspace)
+        // and leave it open. The rest act on the active window (Ctrl+X, Ctrl+S,
+        // Alt+F4, F1, plain typing), which is not what the user is looking at.
+        if (keys != OverlaySurface::Desktop && keys != OverlaySurface::Tty)
+        {
+            const bool shell_chord = meta || (ctrl && alt) || (ctrl && (ev.code == kKeyEsc || ev.code == ' ')) ||
+                                     (alt && (ev.code == ' ' || ev.code == kKeyTab));
+            if (!shell_chord)
+            {
+                continue;
+            }
+        }
+        // Text mode shows the console alone. Plain keys are its own and so is
+        // Ctrl+C. Of the chords only those go on whose effect is on the screen
+        // there: leave text mode, lock, pick the console, brightness, a
+        // picture, the theme. The rest are for windows, panels and workspaces,
+        // and would act where nobody can see it.
+        if (keys == OverlaySurface::Tty)
+        {
+            if (ctrl && !alt && !shift && !meta && (ev.code == 'c' || ev.code == 'C'))
+            {
+                // Like the plain keys below: for the user's shell while it has
+                // the console, else for the kernel's.
+                if (duetos::core::ProcessFeedStdinFocusChar('\x03'))
+                    duetos::core::ShellInterrupt();
+                else
+                    duetos::core::ShellInterruptLine();
+                SerialWrite("[ui] ^C console\n");
+                continue;
+            }
+            const bool notice_history =
+                ctrl && shift && !alt && !meta && (ev.code == 'n' || ev.code == 'N'); // printed there
+            const bool text_mode_chord =
+                ctrl && alt && !meta &&
+                (ev.code == 't' || ev.code == 'T' || ev.code == 'k' || ev.code == 'K' || ev.code == kKeyF1 ||
+                 ev.code == kKeyF2 || ev.code == kKeyF5 || ev.code == kKeyF6 || ev.code == 'p' || ev.code == 'P' ||
+                 ev.code == 'y' || ev.code == 'Y' || (ev.code >= '1' && ev.code <= '9'));
+            if ((ctrl || alt || meta || ev.code == kKeyF3) && !notice_history && !text_mode_chord)
+            {
+                continue;
+            }
         }
 
         // Ctrl+C / Ctrl+X / Ctrl+V in the Files disk view - copy / cut /
@@ -2276,7 +2630,24 @@ void KbdReaderTask(void*)
             }
         }
 
-        // Ctrl+C latches the shell interrupt flag. No
+        // Ctrl+C in the Browser copies (the address-bar selection, or the
+        // page address) and must not interrupt the kernel shell.
+        if (ctrl && !alt && !shift && (ev.code == 'c' || ev.code == 'C'))
+        {
+            duetos::drivers::video::CompositorLock();
+            if (duetos::core::CtrlCTargetNow() == duetos::core::CtrlCTarget::Browser)
+            {
+                duetos::apps::browser::BrowserFeedKey(static_cast<duetos::u16>(ev.code), ev.modifiers);
+                duetos::drivers::video::CompositorUnlock();
+                SerialWrite("[ui] ^C browser copy\n");
+                continue;
+            }
+            duetos::drivers::video::CompositorUnlock();
+        }
+
+        // Ctrl+C latches the shell interrupt flag, for a command
+        // on another task: one that runs on this task finds its
+        // Ctrl+C itself (KbdReaderInterruptPoll). No
         // DesktopCompose here — the long-running command
         // holding the shell will notice next time it polls.
         // When the terminal is focused and no command is running
@@ -2296,22 +2667,19 @@ void KbdReaderTask(void*)
             // active window — preserves the established
             // ^C-aborts-shell-command behaviour.
             duetos::drivers::video::CompositorLock();
-            const auto active = duetos::drivers::video::WindowActive();
-            const bool notes_focused =
-                (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::notes::NotesWindow());
-            const bool terminal_focused = (active != duetos::drivers::video::kWindowInvalid &&
-                                           active == duetos::apps::terminal::TerminalWindow());
+            const duetos::core::CtrlCTarget target = duetos::core::CtrlCTargetNow();
+            const bool notes_focused = target == duetos::core::CtrlCTarget::Notes;
+            const bool terminal_focused = target == duetos::core::CtrlCTarget::Terminal;
             // A window owned by a ring-3 process gets the chord itself
             // (WM_KEYDOWN 'C' with Ctrl held): a terminal emulator turns
             // it into ETX for its PTY, a Win32 app into "copy". The
             // kernel shell is not what the user is talking to.
-            const bool ring3_focused = (active != duetos::drivers::video::kWindowInvalid &&
-                                        duetos::drivers::video::WindowOwnerPid(active) > 0);
+            const bool ring3_focused = target == duetos::core::CtrlCTarget::Process;
             duetos::drivers::video::CompositorUnlock();
             if (notes_focused)
             {
                 duetos::apps::notes::NotesCopyToClipboard();
-                duetos::drivers::video::NotifyShow("copied to clipboard");
+                NotifyShowKindSafe("copied to clipboard", duetos::drivers::video::NotifyKind::Info);
                 SerialWrite("[ui] ^C copy notes -> clipboard\n");
                 continue;
             }
@@ -2321,8 +2689,8 @@ void KbdReaderTask(void*)
                 {
                     // ShellInterruptLine: clears the typed line, prints
                     // "^C", and redraws the prompt — readline-style. It
-                    // also latches g_interrupt so any command starting in
-                    // the same tick sees the signal.
+                    // also latches g_interrupt for a command that another
+                    // task (COM1) is running.
                     duetos::core::ShellInterruptLine();
                     SerialWrite("[ui] ^C line-cancel\n");
                 }
@@ -2371,11 +2739,11 @@ void KbdReaderTask(void*)
                     toast[o++] = '.';
                 }
                 toast[o] = '\0';
-                duetos::drivers::video::NotifyShow(toast);
+                NotifyShowKindSafe(toast, duetos::drivers::video::NotifyKind::Info);
             }
             else
             {
-                duetos::drivers::video::NotifyShow("clip history empty");
+                NotifyShowKindSafe("clip history empty", duetos::drivers::video::NotifyKind::Info);
             }
             SerialWrite("[ui] ^+V clipboard rotate\n");
             continue;
@@ -2395,7 +2763,7 @@ void KbdReaderTask(void*)
             {
                 duetos::apps::terminal::TerminalCopyVisibleViewport();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShow("copied viewport to clipboard");
+                NotifyShowKindSafe("copied viewport to clipboard", duetos::drivers::video::NotifyKind::Info);
                 SerialWrite("[ui] ^+C terminal copy viewport\n");
                 continue;
             }
@@ -2415,7 +2783,7 @@ void KbdReaderTask(void*)
                 duetos::drivers::video::CompositorUnlock();
                 if (n > 0)
                 {
-                    duetos::drivers::video::NotifyShow("pasted from clipboard");
+                    NotifyShowKindSafe("pasted from clipboard", duetos::drivers::video::NotifyKind::Info);
                 }
                 SerialWrite("[ui] ^V paste -> notes\n");
                 continue;
@@ -2442,10 +2810,8 @@ void KbdReaderTask(void*)
             if (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::calendar::CalendarWindow())
             {
                 const bool ok = duetos::apps::calendar::CalendarSave();
+                duetos::apps::calendar::CalendarAnnounceSave(ok);
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShowKind(ok ? "calendar saved" : "calendar save failed",
-                                                       ok ? duetos::drivers::video::NotifyKind::Success
-                                                          : duetos::drivers::video::NotifyKind::Error);
                 SerialWrite(ok ? "[ui] ^S calendar saved\n" : "[ui] ^S calendar save FAILED\n");
                 continue;
             }
@@ -2461,7 +2827,7 @@ void KbdReaderTask(void*)
             {
                 duetos::apps::notes::NotesSelectAll();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShow("notes: selected all");
+                NotifyShowKindSafe("notes: selected all", duetos::drivers::video::NotifyKind::Info);
                 continue;
             }
             duetos::drivers::video::CompositorUnlock();
@@ -2496,6 +2862,10 @@ void KbdReaderTask(void*)
                         duetos::drivers::video::CompositorUnlock();
                     },
                     nullptr);
+                // Paint the box now: it has the keys from this moment on.
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
                 duetos::drivers::video::CompositorUnlock();
                 continue;
             }
@@ -2619,7 +2989,8 @@ void KbdReaderTask(void*)
             {
                 const bool ok = duetos::apps::notes::NotesFindNext();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShow(ok ? "find: next match" : "find: no match");
+                NotifyShowKindSafe(ok ? "find: next match" : "find: no match",
+                                   duetos::drivers::video::NotifyKind::Info);
                 continue;
             }
             duetos::drivers::video::CompositorUnlock();
@@ -2787,7 +3158,7 @@ void KbdReaderTask(void*)
             {
                 const bool ok = duetos::apps::notes::NotesUndo();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShow(ok ? "undo" : "nothing to undo");
+                NotifyShowKindSafe(ok ? "undo" : "nothing to undo", duetos::drivers::video::NotifyKind::Info);
                 SerialWrite(ok ? "[ui] ^Z undo notes\n" : "[ui] ^Z notes undo (empty)\n");
                 continue;
             }
@@ -2816,9 +3187,9 @@ void KbdReaderTask(void*)
             {
                 const bool ok = duetos::apps::calendar::CalendarLoad();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShowKind(ok ? "calendar loaded" : "calendar load failed",
-                                                       ok ? duetos::drivers::video::NotifyKind::Success
-                                                          : duetos::drivers::video::NotifyKind::Error);
+                NotifyShowKindSafe(ok ? "calendar loaded" : "calendar load failed",
+                                   ok ? duetos::drivers::video::NotifyKind::Success
+                                      : duetos::drivers::video::NotifyKind::Error);
                 SerialWrite(ok ? "[ui] ^O calendar loaded\n" : "[ui] ^O calendar load FAILED\n");
                 continue;
             }
@@ -2854,17 +3225,27 @@ void KbdReaderTask(void*)
             // Raise the windowed Help reference; new users see
             // a persistent panel they can leave open. Falls
             // through to PrintShortcutHelp so the framebuffer
-            // console scrollback also carries the same text.
+            // console scrollback also carries the same text. In
+            // text mode that text is all: the window would come
+            // up on the desktop nobody is looking at.
+            const bool is_tty = (duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty);
             const duetos::drivers::video::WindowHandle hh =
                 duetos::drivers::video::ThemeRoleWindow(duetos::drivers::video::ThemeRole::Help);
-            if (hh != duetos::drivers::video::kWindowInvalid)
+            if (!is_tty && hh != duetos::drivers::video::kWindowInvalid)
             {
                 duetos::drivers::video::WindowRaise(hh);
             }
             duetos::core::PrintShortcutHelp();
-            duetos::drivers::video::CursorHide();
-            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-            duetos::drivers::video::CursorShow();
+            if (is_tty)
+            {
+                duetos::drivers::video::DesktopCompose(0x00000000, nullptr);
+            }
+            else
+            {
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+            }
             duetos::drivers::video::CompositorUnlock();
             SerialWrite("[ui] F1 help\n");
             continue;
@@ -2988,8 +3369,8 @@ void KbdReaderTask(void*)
                 duetos::drivers::video::CursorHide();
                 duetos::drivers::video::SetDisplayMode(duetos::drivers::video::DisplayMode::Tty);
                 duetos::drivers::video::ConsoleSetOrigin(16, 16);
-                duetos::drivers::video::ConsoleSetColours(duetos::drivers::video::ThemeCurrent().console_fg,
-                                                          0x00000000);
+                duetos::drivers::video::ConsoleSetColours(
+                    duetos::drivers::video::TextModeInk(duetos::drivers::video::ThemeCurrent().console_fg), 0x00000000);
                 duetos::drivers::video::DesktopCompose(0x00000000, nullptr);
             }
             else
@@ -3174,7 +3555,7 @@ void KbdReaderTask(void*)
         if (meta && !alt && !ctrl && (ev.code == '`' || ev.code == '~'))
         {
             duetos::drivers::video::CompositorLock();
-            duetos::drivers::video::QuakeShellToggle();
+            QuakeShellToggleExclusive();
             duetos::drivers::video::CursorHide();
             duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
             duetos::drivers::video::CursorShow();
@@ -3541,7 +3922,17 @@ void KbdReaderTask(void*)
         // never reach this block because they `continue` out.
         {
             duetos::drivers::video::CompositorLock();
-            const auto active_pe = duetos::drivers::video::WindowActive();
+            // Asked again under the lock: a chord that was let through the
+            // gate above and that nobody had is not typing for the window
+            // under the overlay, nor is a key once an overlay has opened.
+            const OverlaySurface keys_now = duetos::drivers::video::OverlayKeyboardOwner();
+            if (keys_now != OverlaySurface::Desktop && keys_now != OverlaySurface::Tty)
+            {
+                duetos::drivers::video::CompositorUnlock();
+                continue;
+            }
+            const auto active_pe = (keys_now == OverlaySurface::Desktop) ? duetos::drivers::video::WindowActive()
+                                                                         : duetos::drivers::video::kWindowInvalid;
             const duetos::u64 pe_pid = (active_pe != duetos::drivers::video::kWindowInvalid)
                                            ? duetos::drivers::video::WindowOwnerPid(active_pe)
                                            : 0;
@@ -3561,7 +3952,12 @@ void KbdReaderTask(void*)
                 const duetos::u64 lp = alt_held ? (lp_base | (1ull << 29)) : lp_base;
                 const duetos::u32 keydown_msg = alt_held ? kWmSysKeyDown : kWmKeyDown;
                 const duetos::u32 char_msg = alt_held ? kWmSysChar : kWmChar;
-                duetos::drivers::video::WindowPostMessage(active_pe, keydown_msg, vk ? vk : ev.code, lp);
+                const duetos::u16 posted_vk = vk ? vk : static_cast<duetos::u16>(ev.code);
+                if (duetos::drivers::video::WindowPostMessage(active_pe, keydown_msg, posted_vk, lp))
+                {
+                    PostKeyUpLocked(window_keys.Press(posted_vk, duetos::drivers::video::WindowPublicHandle(active_pe)),
+                                    alt_held);
+                }
                 // WM_CHAR carries the CHARACTER code, not the VK.
                 // Use the original ev.code for printable ASCII.
                 if (ev.code >= 0x20 && ev.code <= 0x7E)
@@ -3596,8 +3992,11 @@ void KbdReaderTask(void*)
         // serialises with the ui-ticker's draw.
         {
             bool app_consumed = false;
+            bool defer_terminal_submit = false;
             duetos::drivers::video::CompositorLock();
-            const auto active = duetos::drivers::video::WindowActive();
+            // In text mode the shell gets it, below.
+            const auto active = (keys == OverlaySurface::Tty) ? duetos::drivers::video::kWindowInvalid
+                                                              : duetos::drivers::video::WindowActive();
             auto feed_char_to_active = [&](char ch) -> bool
             {
                 if (active == duetos::apps::notes::NotesWindow())
@@ -3628,7 +4027,17 @@ void KbdReaderTask(void*)
                 if (active == duetos::apps::charmap::CharMapWindow())
                     return duetos::apps::charmap::CharMapFeedChar(ch);
                 if (active == duetos::apps::terminal::TerminalWindow())
+                {
+                    // Defer newline/CR submission until after CompositorUnlock()
+                    // so ShellSubmit() commands that acquire CompositorLock()
+                    // (e.g. `theme duetaero`) never self-deadlock.
+                    if (ch == '\n' || ch == '\r')
+                    {
+                        defer_terminal_submit = true;
+                        return true;
+                    }
                     return duetos::apps::terminal::TerminalFeedChar(ch);
+                }
                 if (active == duetos::apps::sysmon::SysmonWindow())
                     return duetos::apps::sysmon::SysmonFeedChar(ch);
                 if (active == duetos::apps::dbg::DbgWindow())
@@ -3714,7 +4123,8 @@ void KbdReaderTask(void*)
                     app_consumed = duetos::apps::imageview::ImageViewFeedArrow(static_cast<duetos::u16>(ev.code));
                 }
                 else if (active == duetos::apps::browser::BrowserWindow() &&
-                         (ev.code == kKeyEsc || ev.code == kKeyArrowUp || ev.code == kKeyArrowDown ||
+                         (ctrl || ev.code == kKeyEsc || ev.code == kKeyArrowUp || ev.code == kKeyArrowDown ||
+                          ev.code == kKeyArrowLeft || ev.code == kKeyArrowRight || ev.code == kKeyDelete ||
                           ev.code == kKeyPageUp || ev.code == kKeyPageDown || ev.code == kKeyHome ||
                           ev.code == kKeyEnd || ev.code == kKeyF5))
                 {
@@ -3841,6 +4251,10 @@ void KbdReaderTask(void*)
                 }
             }
             duetos::drivers::video::CompositorUnlock();
+            if (defer_terminal_submit)
+            {
+                (void)duetos::apps::terminal::TerminalFeedChar('\n');
+            }
             (void)duetos::i18n::UiDrainNarrationsToCue(true);
             if (app_consumed)
             {
@@ -3987,6 +4401,7 @@ void FlushTrailingMotionForCompose(PendingMousePacket& pending, const duetos::dr
     tail.source = current.source;
     const duetos::u32 merged = duetos::drivers::video::CoalesceSameButtonPackets(
         tail, pending.valid, pending.pkt, duetos::drivers::input::Ps2MouseTryReadPacket);
+    tail = duetos::drivers::input::ResolvePointerPacket(tail);
     if (merged == 0 || (tail.dx == 0 && tail.dy == 0 && tail.dz == 0))
     {
         return;
@@ -3996,129 +4411,59 @@ void FlushTrailingMotionForCompose(PendingMousePacket& pending, const duetos::dr
     const bool gesture_active = duetos::drivers::video::ModalInputIsActive() || duetos::drivers::video::DndIsActive();
     duetos::i32 edx = tail.dx;
     duetos::i32 edy = tail.dy;
-    if (sens != 128 && !gesture_active)
+    if (sens != 128 && !gesture_active && !tail.absolute)
     {
-        edx = static_cast<duetos::i32>((static_cast<duetos::i64>(edx) * sens) / 128);
-        edy = static_cast<duetos::i32>((static_cast<duetos::i64>(edy) * sens) / 128);
+        edx = duetos::drivers::input::ScalePointerMotion(edx, sens);
+        edy = duetos::drivers::input::ScalePointerMotion(edy, sens);
     }
     duetos::drivers::video::CursorMove(edx, edy);
     duetos::drivers::video::CursorPosition(cx_io, cy_io);
 }
 
 // ============================================================
-// Start menu — shared between the mouse-reader (click on START
-// button) and the kbd-reader (Ctrl+Esc / Super). Item arrays
-// live at file scope so both tasks can rebuild + open the same
-// menu without a copy-paste of the layout.
+// Start menu toggle, shared between the mouse reader (click on the
+// Start button) and the kbd reader (Ctrl+Esc).
 // ============================================================
 namespace
 {
-using StartMenuRole = duetos::drivers::video::ThemeRole;
-using duetos::drivers::video::kMenuItemFlagDisabled;
-using duetos::drivers::video::kMenuItemFlagSeparator;
-using duetos::drivers::video::kMenuItemFlagSubmenu;
 
-const duetos::drivers::video::MenuItem kStartMenuAppsItems[] = {
-    {"CALCULATOR", 100 + static_cast<duetos::u32>(StartMenuRole::Calculator), 0, nullptr, 0},
-    {"NOTEPAD", 100 + static_cast<duetos::u32>(StartMenuRole::Notes), 0, nullptr, 0},
-    {"FILES", 100 + static_cast<duetos::u32>(StartMenuRole::Files), 0, nullptr, 0},
-    {"CLOCK", 100 + static_cast<duetos::u32>(StartMenuRole::Clock), 0, nullptr, 0},
-    {"CALENDAR", 100 + static_cast<duetos::u32>(StartMenuRole::Calendar), 0, nullptr, 0},
-    {"BROWSER", 100 + static_cast<duetos::u32>(StartMenuRole::Browser), 0, nullptr, 0},
-    {"IMAGE VIEWER", 100 + static_cast<duetos::u32>(StartMenuRole::ImageView), 0, nullptr, 0},
-    {"GFX DEMO", 100 + static_cast<duetos::u32>(StartMenuRole::GfxDemo), 0, nullptr, 0},
-    {"ABOUT", 100 + static_cast<duetos::u32>(StartMenuRole::About), 0, nullptr, 0},
-    {"HELP", 100 + static_cast<duetos::u32>(StartMenuRole::Help), 0, nullptr, 0},
-};
-const duetos::drivers::video::MenuItem kStartMenuSystemItems[] = {
-    {"SETTINGS", 100 + static_cast<duetos::u32>(StartMenuRole::Settings), 0, nullptr, 0},
-    {"TASK MANAGER", 100 + static_cast<duetos::u32>(StartMenuRole::TaskManager), 0, nullptr, 0},
-    {"SYSTEM MONITOR", 100 + static_cast<duetos::u32>(StartMenuRole::Sysmon), 0, nullptr, 0},
-    {"KERNEL LOG", 100 + static_cast<duetos::u32>(StartMenuRole::LogView), 0, nullptr, 0},
-    {"NOTIFICATIONS", 100 + static_cast<duetos::u32>(StartMenuRole::NotifyCenter), 0, nullptr, 0},
-    {"NETWORK STATUS", 60, 0, nullptr, 0},
-    {"DEVICE MANAGER", 61, 0, nullptr, 0},
-    {"FIREWALL", 62, 0, nullptr, 0},
-    {"DEBUGGER", 63, 0, nullptr, 0},
-    {nullptr, 0, kMenuItemFlagSeparator, nullptr, 0},
-    {"CYCLE WINDOWS", 2, 0, nullptr, 0},
-    {"SWITCH TO TTY", 5, 0, nullptr, 0},
-};
-const duetos::drivers::video::MenuItem kStartMenuUtilitiesItems[] = {
-    {"HEX VIEWER", 100 + static_cast<duetos::u32>(StartMenuRole::HexView), 0, nullptr, 0},
-    {"CHARACTER MAP", 100 + static_cast<duetos::u32>(StartMenuRole::CharMap), 0, nullptr, 0},
-    {"TERMINAL", 100 + static_cast<duetos::u32>(StartMenuRole::Terminal), 0, nullptr, 0},
-};
-const duetos::drivers::video::MenuItem kStartMenuPowerItems[] = {
-    {"LOCK", 42, 0, nullptr, 0},   {"LOG OUT", 43, 0, nullptr, 0},   {nullptr, 0, kMenuItemFlagSeparator, nullptr, 0},
-    {"REBOOT", 40, 0, nullptr, 0}, {"SHUT DOWN", 41, 0, nullptr, 0},
-};
-
-constexpr duetos::u32 kStartMenuUserAppsCap = 12;
-duetos::drivers::video::MenuItem g_start_menu_user_apps[kStartMenuUserAppsCap] = {};
-duetos::drivers::video::MenuItem g_start_menu_root[8] = {};
-
-// Rebuild the root from the current /APPS scan + open the menu
-// anchored above the START button. Closing-on-toggle is the
-// caller's responsibility (the mouse path wraps with MenuIsOpen,
-// the kbd path does too).
-void StartMenuRebuildAndOpen()
+// Open or close the start menu of the active theme: the two-column Aero
+// menu on Duet Aero / Duet Aero Light, the Duet start menu on every other
+// theme. Shared by the Start button and Ctrl+Esc so the two cannot drift
+// apart. Caller holds CompositorLock().
+void StartMenuToggleLocked()
 {
-    duetos::u32 user_apps_count = 0;
-    duetos::drivers::video::StartMenuAppsAppendTo(g_start_menu_user_apps, &user_apps_count, kStartMenuUserAppsCap);
-
-    g_start_menu_root[0] = {"APPS", 0, kMenuItemFlagSubmenu, kStartMenuAppsItems,
-                            sizeof(kStartMenuAppsItems) / sizeof(kStartMenuAppsItems[0])};
-    g_start_menu_root[1] = {"UTILITIES", 0, kMenuItemFlagSubmenu, kStartMenuUtilitiesItems,
-                            sizeof(kStartMenuUtilitiesItems) / sizeof(kStartMenuUtilitiesItems[0])};
-    g_start_menu_root[2] = {"SYSTEM", 0, kMenuItemFlagSubmenu, kStartMenuSystemItems,
-                            sizeof(kStartMenuSystemItems) / sizeof(kStartMenuSystemItems[0])};
-    g_start_menu_root[3] = {(user_apps_count == 0) ? "USER APPS (EMPTY)" : "USER APPS", 0,
-                            kMenuItemFlagSubmenu | (user_apps_count == 0 ? kMenuItemFlagDisabled : 0u),
-                            g_start_menu_user_apps, user_apps_count};
-    g_start_menu_root[4] = {nullptr, 0, kMenuItemFlagSeparator, nullptr, 0};
-    g_start_menu_root[5] = {"SCREENSHOT", 50, 0, nullptr, 0};
-    // Mouse / touch entry point for the on-screen keyboard: a user with
-    // no physical keyboard cannot press Ctrl+Alt+O. Root level because the
-    // SYSTEM submenu is at the renderer's 12-row cap.
-    g_start_menu_root[6] = {"ON-SCREEN KEYBOARD", duetos::core::kMenuActionToggleOsk, 0, nullptr, 0};
-    g_start_menu_root[7] = {"POWER", 0, kMenuItemFlagSubmenu, kStartMenuPowerItems,
-                            sizeof(kStartMenuPowerItems) / sizeof(kStartMenuPowerItems[0])};
-
-    duetos::u32 sx = 0, sy = 0, sw = 0, sh = 0;
-    duetos::drivers::video::TaskbarStartBounds(&sx, &sy, &sw, &sh);
-    constexpr duetos::u32 kStartMenuItemsCount = sizeof(g_start_menu_root) / sizeof(g_start_menu_root[0]);
-    duetos::drivers::video::MenuOpen(g_start_menu_root, kStartMenuItemsCount, sx, sy, 0);
-    const duetos::u32 mh = duetos::drivers::video::MenuPanelHeight();
-    const duetos::u32 my = (sy > mh) ? sy - mh : 0;
-    duetos::drivers::video::MenuOpen(g_start_menu_root, kStartMenuItemsCount, sx, my, 0);
+    using namespace duetos::drivers::video;
+    if (QuickLauncherIsOpen())
+    {
+        QuickLauncherClose();
+    }
+    if (IsDuetAeroTheme(ThemeCurrentId()))
+    {
+        const bool aero_was_open = AeroStartMenuIsOpen();
+        // Closes every competing overlay, this menu included.
+        CloseOverlaysForQuickLauncher();
+        if (!aero_was_open)
+        {
+            duetos::u32 sx = 0, sy = 0, sw = 0, sh = 0;
+            TaskbarStartBounds(&sx, &sy, &sw, &sh);
+            AeroStartMenuToggle(sx);
+        }
+        return;
+    }
+    const bool was_open = DuetStartMenuIsOpen();
+    // Closes every competing overlay, this menu included.
+    CloseOverlaysForQuickLauncher();
+    if (!was_open)
+    {
+        DuetStartMenuOpen();
+    }
 }
 
 void StartMenuToggle()
 {
     duetos::drivers::video::CompositorLock();
-    if (duetos::drivers::video::QuickLauncherIsOpen())
-    {
-        duetos::drivers::video::QuickLauncherClose();
-    }
-    if (duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()))
-    {
-        if (duetos::drivers::video::MenuIsOpen())
-        {
-            duetos::drivers::video::MenuClose();
-        }
-        duetos::u32 sx = 0, sy = 0, sw = 0, sh = 0;
-        duetos::drivers::video::TaskbarStartBounds(&sx, &sy, &sw, &sh);
-        duetos::drivers::video::AeroStartMenuToggle(sx);
-    }
-    else if (duetos::drivers::video::MenuIsOpen())
-    {
-        duetos::drivers::video::MenuClose();
-    }
-    else
-    {
-        StartMenuRebuildAndOpen();
-    }
+    StartMenuToggleLocked();
     // Force a full desktop recompose so the menu open/close is
     // visible immediately. Without this the mouse-click path
     // schedules a recompose on the next ui-ticker beat (~33 ms);
@@ -4182,9 +4527,29 @@ void MouseReaderTask(void*)
         duetos::u32 grab_offset_in_thumb;
     };
     static ScrollbarDrag sb_drag{false, duetos::drivers::video::kWindowInvalid, 0, 0};
-    static bool prev_left = false;
-    static bool prev_right = false;
+    // Whose each button's press is, and what the pointer is on
+    // (overlay_order.h). Decided once per packet, before any block below.
+    static duetos::drivers::video::OverlayPointer pointer;
+    // The window whose native app has the pointer (route_to_apps).
+    static duetos::drivers::video::WindowHandle apps_window = duetos::drivers::video::kWindowInvalid;
     auto desktop_bg = []() { return duetos::drivers::video::ThemeCurrent().desktop_bg; };
+
+    // The title drag, edge resize and scrollbar drag end without their release
+    // when a whole-screen surface takes the pointer: it would come up there,
+    // and the window would hang on the pointer afterwards.
+    auto drop_window_gestures = []()
+    {
+        const bool any = drag.active || resize.active || sb_drag.active;
+        drag.active = false;
+        drag.pending_max_restore = false;
+        drag.window_identity = 0;
+        resize.active = false;
+        resize.window_identity = 0;
+        resize.edge = duetos::drivers::video::WindowResizeEdge::None;
+        sb_drag.active = false;
+        sb_drag.window_identity = 0;
+        return any;
+    };
 
     // Menu item sets — static so their label pointers outlive
     // the menu's open state. action_id scheme is documented in
@@ -4205,40 +4570,38 @@ void MouseReaderTask(void*)
     //   100..199 — open app by ThemeRole (id = 100 + role).
     //   200..255 — /APPS shortcut slots (StartMenuAppsResolveLaunch).
     //
-    // Layout: a six-row root that fans out to four submenus
-    // (APPS, SYSTEM, USER APPS, POWER) plus a leaf SCREENSHOT
-    // and a separator. Each leaf panel stays under the menu
-    // renderer's 12-item-per-panel cap (kMaxItems in menu.cpp).
-    using duetos::drivers::video::kMenuItemFlagDisabled;
+    // Labels are sentence case. Text after a TAB is the row's keyboard
+    // shortcut, drawn right-aligned (menu_layout.h MenuSplitLabel); only
+    // chords that do exactly what the row does are listed
+    // (kernel/apps/shortcut_table.h is the source).
     using duetos::drivers::video::kMenuItemFlagSeparator;
-    using duetos::drivers::video::kMenuItemFlagSubmenu;
     static const duetos::drivers::video::MenuItem kDesktopMenuItems[] = {
-        {"TERMINAL", 117, 0, nullptr, 0},
-        {"FILES", 104, 0, nullptr, 0},
-        {"NOTES", 101, 0, nullptr, 0},
-        {"SETTINGS", 107, 0, nullptr, 0},
+        {"Terminal", 117, 0, nullptr, 0},
+        {"Files", 104, 0, nullptr, 0},
+        {"Notes", 101, 0, nullptr, 0},
+        {"Settings", 107, 0, nullptr, 0},
         {nullptr, 0, kMenuItemFlagSeparator, nullptr, 0},
-        {"CYCLE THEME", kMenuActionCycleTheme, 0, nullptr, 0},
-        {"SHOW DESKTOP", 9, 0, nullptr, 0},
-        {"SCREENSHOT", 50, 0, nullptr, 0},
-        {"ON-SCREEN KEYBOARD", duetos::core::kMenuActionToggleOsk, 0, nullptr, 0},
+        {"Cycle theme\tCtrl+Alt+Y", kMenuActionCycleTheme, 0, nullptr, 0},
+        {"Show desktop", 9, 0, nullptr, 0},
+        {"Screenshot\tCtrl+Alt+P", 50, 0, nullptr, 0},
+        {"On-screen keyboard\tCtrl+Alt+O", duetos::core::kMenuActionToggleOsk, 0, nullptr, 0},
     };
     // Taskbar tab right-click menu — explicit Restore / Minimize / Maximize / Close
     // scoped to the hovered tab's public window identity.
     static const duetos::drivers::video::MenuItem kTaskbarTabMenuItems[] = {
-        {"RESTORE", kMenuActionTabRestore, 0, nullptr, 0},   {"MINIMIZE", kMenuActionTabMinimize, 0, nullptr, 0},
-        {"MAXIMIZE", kMenuActionTabMaximize, 0, nullptr, 0}, {nullptr, 0, kMenuItemFlagSeparator, nullptr, 0},
-        {"CLOSE", kMenuActionTabClose, 0, nullptr, 0},
+        {"Restore", kMenuActionTabRestore, 0, nullptr, 0},   {"Minimize", kMenuActionTabMinimize, 0, nullptr, 0},
+        {"Maximize", kMenuActionTabMaximize, 0, nullptr, 0}, {nullptr, 0, kMenuItemFlagSeparator, nullptr, 0},
+        {"Close", kMenuActionTabClose, 0, nullptr, 0},
     };
     // Taskbar right-click menu — the everyday "manage windows
-    // from the bar" gesture. TASK MANAGER uses the 100+role
+    // from the bar" gesture. Task Manager uses the 100+role
     // raise band (ThemeRole::TaskManager == 2 -> 102); the rest
     // reuse the existing global window actions.
     static const duetos::drivers::video::MenuItem kTaskbarMenuItems[] = {
-        {"TASK MANAGER", 102, 0, nullptr, 0},
-        {"CYCLE WINDOWS", 2, 0, nullptr, 0},
-        {"LIST WINDOWS", 3, 0, nullptr, 0},
-        {"SHOW DESKTOP", 9, 0, nullptr, 0},
+        {"Task Manager", 102, 0, nullptr, 0},
+        {"Cycle windows", 2, 0, nullptr, 0},
+        {"List windows", 3, 0, nullptr, 0},
+        {"Show desktop", 9, 0, nullptr, 0},
     };
     // Window body menu (right-click on a native window's
     // client area). Enriches the original Raise/Close pair
@@ -4246,26 +4609,30 @@ void MouseReaderTask(void*)
     // so a user who right-clicks the body gets full controls
     // without aiming at the title bar.
     static const duetos::drivers::video::MenuItem kWindowMenuItems[] = {
-        {"RAISE", 10, 0, nullptr, 0},   {"MINIMIZE", 23, 0, nullptr, 0}, {"MAXIMIZE", 24, 0, nullptr, 0},
-        {"RESTORE", 20, 0, nullptr, 0}, {"CLOSE", 11, 0, nullptr, 0},
+        {"Raise", 10, 0, nullptr, 0},   {"Minimize", 23, 0, nullptr, 0}, {"Maximize", 24, 0, nullptr, 0},
+        {"Restore", 20, 0, nullptr, 0}, {"Close", 11, 0, nullptr, 0},
     };
-    // Terminal client-area right-click — text actions (COPY /
-    // PASTE / CLEAR via the 70..72 dispatch band) on top of the
+    // Terminal client-area right-click — text actions (Copy /
+    // Paste / Clear via the 70..72 dispatch band) on top of the
     // standard window controls, so a right-click in the terminal
     // body is the everyday "copy what I see" gesture. This is the
     // popup that stands in for true drag-selection until the
     // widget layer grows an in-content mouse-press hook.
     static const duetos::drivers::video::MenuItem kTerminalMenuItems[] = {
-        {"COPY", 70, 0, nullptr, 0},  {"PASTE", 71, 0, nullptr, 0}, {"CLEAR", 72, 0, nullptr, 0},
-        {"RAISE", 10, 0, nullptr, 0}, {"CLOSE", 11, 0, nullptr, 0},
+        {"Copy\tCtrl+Shift+C", 70, 0, nullptr, 0},
+        {"Paste", 71, 0, nullptr, 0},
+        {"Clear\tCtrl+L", 72, 0, nullptr, 0},
+        {nullptr, 0, kMenuItemFlagSeparator, nullptr, 0},
+        {"Raise", 10, 0, nullptr, 0},
+        {"Close", 11, 0, nullptr, 0},
     };
     // Title-bar (NC) right-click — the classic Win32 system
-    // menu. All six actions are wired; MOVE and SIZE enter the
+    // menu. All six actions are wired; Move and Size enter the
     // compositor's modal-input mode and revalidate the target's
     // public identity on each callback.
     static const duetos::drivers::video::MenuItem kSystemMenuItems[] = {
-        {"RESTORE", 20, 0, nullptr, 0},  {"MOVE", 21, 0, nullptr, 0},     {"SIZE", 22, 0, nullptr, 0},
-        {"MINIMIZE", 23, 0, nullptr, 0}, {"MAXIMIZE", 24, 0, nullptr, 0}, {"CLOSE", 25, 0, nullptr, 0},
+        {"Restore", 20, 0, nullptr, 0},  {"Move", 21, 0, nullptr, 0},     {"Size", 22, 0, nullptr, 0},
+        {"Minimize", 23, 0, nullptr, 0}, {"Maximize", 24, 0, nullptr, 0}, {"Close", 25, 0, nullptr, 0},
     };
 
     // Carries a button-change packet across iterations when the
@@ -4280,6 +4647,9 @@ void MouseReaderTask(void*)
     static duetos::drivers::input::PointerLineArbiter line_arbiter{};
     static duetos::drivers::input::DeferredPointerPacket<duetos::drivers::input::MousePacket> line_deferred{};
 
+    // A double-click belongs to what its first press hit (press_series.h).
+    static duetos::drivers::input::PressSeries press_series{};
+
     for (;;)
     {
         duetos::drivers::input::MousePacket arbitrated{};
@@ -4290,7 +4660,7 @@ void MouseReaderTask(void*)
         {
             continue; // Remote packet while the local console holds a button
         }
-        const duetos::drivers::input::MousePacket p = arbitrated;
+        const duetos::drivers::input::MousePacket p = duetos::drivers::input::ResolvePointerPacket(arbitrated);
         // Same rule as the keyboard reader: a drsh-injected packet is a
         // Remote line for its whole dispatch; a failed bind drops it.
         duetos::core::DesktopInputLine input_line(p.source == duetos::drivers::input::InputSource::Remote);
@@ -4303,6 +4673,31 @@ void MouseReaderTask(void*)
                 line_deferred.valid = false;
             continue;
         }
+
+        // Apply primary/secondary button swap if enabled. When
+        // swapped, the physical right button fires the primary
+        // (left) action and vice versa. Swap is a simple bit
+        // exchange of the L and R bits in the buttons byte;
+        // all downstream code sees the adjusted mask.
+        u8 buttons_eff = p.buttons;
+        if (duetos::drivers::video::WindowMouseButtonSwap())
+        {
+            const bool phys_left = (buttons_eff & duetos::drivers::input::kMouseButtonLeft) != 0;
+            const bool phys_right = (buttons_eff & duetos::drivers::input::kMouseButtonRight) != 0;
+            buttons_eff &= ~(duetos::drivers::input::kMouseButtonLeft | duetos::drivers::input::kMouseButtonRight);
+            if (phys_left)
+                buttons_eff |= duetos::drivers::input::kMouseButtonRight;
+            if (phys_right)
+                buttons_eff |= duetos::drivers::input::kMouseButtonLeft;
+        }
+        const bool left_down = (buttons_eff & duetos::drivers::input::kMouseButtonLeft) != 0;
+        const bool right_down = (buttons_eff & duetos::drivers::input::kMouseButtonRight) != 0;
+        // What the apps may see of it: not a press that something in front of
+        // them took (a dialog, a menu, a drag) while the button is still down.
+        const u8 apps_buttons = line_arbiter.AppsButtons(buttons_eff);
+        // This packet's button mask now reaches the desktop's edge detection,
+        // whichever way the packet leaves this loop.
+        line_arbiter.desktop.Deliver(p.source, buttons_eff);
 
         // In TTY mode the cursor is hidden and windows aren't
         // painted — ignore UI-side mouse handling entirely.
@@ -4317,6 +4712,10 @@ void MouseReaderTask(void*)
             SerialWrite(" btn=");
             SerialWriteHex(p.buttons);
             SerialWrite("\n");
+            // The console has the buttons too: a press made here is not one on
+            // the desktop after a switch back, and a release made here counts.
+            pointer.Step(duetos::drivers::video::OverlaySurface::Tty, left_down, right_down);
+            (void)drop_window_gestures();
             if (cancel_packet)
                 line_deferred.valid = false;
             continue;
@@ -4366,6 +4765,18 @@ void MouseReaderTask(void*)
                 SerialWrite("[ui] stale resize cancelled\n");
             }
         }
+        // A resolution change laid the windows out again (the return of an
+        // unconfirmed mode can land in the middle of a drag). The rectangle
+        // a border resize latched at its press is for the old screen, and
+        // re-applying it put the window back off screen. Asked on every
+        // packet, so a resize that begins later is not ended by it.
+        if (duetos::drivers::video::DesktopRelayoutTakeHappened() && resize.active)
+        {
+            resize.active = false;
+            resize.window_identity = 0;
+            resize.edge = duetos::drivers::video::WindowResizeEdge::None;
+            SerialWrite("[ui] resize cancelled: the screen changed\n");
+        }
         if (sb_drag.active)
         {
             sb_drag.hwnd = duetos::drivers::video::WindowResolvePublicHandle(sb_drag.window_identity);
@@ -4386,15 +4797,96 @@ void MouseReaderTask(void*)
             duetos::drivers::video::ModalInputIsActive() || duetos::drivers::video::DndIsActive();
         duetos::i32 mdx = p.dx;
         duetos::i32 mdy = p.dy;
-        if (sens != 128 && !gesture_active)
+        if (sens != 128 && !gesture_active && !p.absolute)
         {
-            mdx = static_cast<duetos::i32>((static_cast<duetos::i64>(mdx) * sens) / 128);
-            mdy = static_cast<duetos::i32>((static_cast<duetos::i64>(mdy) * sens) / 128);
+            mdx = duetos::drivers::input::ScalePointerMotion(mdx, sens);
+            mdy = duetos::drivers::input::ScalePointerMotion(mdy, sens);
         }
         duetos::drivers::video::CursorMove(mdx, mdy);
 
         duetos::u32 cx = 0, cy = 0;
         duetos::drivers::video::CursorPosition(&cx, &cy);
+
+        // Who gets this packet, decided here once for both buttons, the wheel
+        // and the hover, before any block or early return (overlay_order.h).
+        // Every block below acts only for its own surface: `pressed_on` for a
+        // left press, pointer.right for a right one, pointer.on for the rest.
+        using duetos::drivers::video::OverlaySurface;
+        pointer.Step(duetos::drivers::video::OverlaySurfaceAt(cx, cy), left_down, right_down);
+        const OverlaySurface on = pointer.on;
+        const bool press_edge = pointer.left.pressed;
+        const bool release_edge = pointer.left.released;
+        const bool right_press = pointer.right.pressed;
+        const bool right_release = pointer.right.released;
+        // Taken by something in front until it is handed to a window below, so
+        // that every early way out of this loop counts as that.
+        if (press_edge)
+            press_series.Press(cx, cy, duetos::arch::TimerTicks(), duetos::drivers::video::WindowDoubleClickTicks());
+        if (press_edge)
+            duetos::core::ProcessNoteUserInput(); // a mouse press voids banked foreground grants
+
+        // A key pressed on the on-screen keyboard is let go wherever the
+        // pointer is by then, a sign-in gate or secure screen that came up
+        // meanwhile included: its release event is not a local key, and those
+        // screens ignore it.
+        bool osk_released = false;
+        if (release_edge && pointer.left.HeldBy(OverlaySurface::Osk) && duetos::drivers::video::OskIsVisible())
+        {
+            osk_released = duetos::drivers::video::OskHandleMouse(cx, cy, false, true);
+        }
+
+        // The sign-in gate, the secure screen (Ctrl+Alt+Del), a guard or an
+        // elevation prompt is painted instead of the desktop: nothing on the
+        // desktop gets the pointer, hover included. Clicking through to apps
+        // would bypass auth entirely. The cursor sprite still moves (above);
+        // the prompts and the secure screen are keyboard-only.
+        if (duetos::drivers::video::OverlayTakesScreen(on))
+        {
+            if (drop_window_gestures())
+            {
+                duetos::drivers::video::SnapPreviewArm(duetos::drivers::video::SnapZone::None);
+            }
+            if (release_edge && duetos::drivers::video::TaskbarIsDragging())
+            {
+                // Ends where it is: the release says nothing about an edge.
+                const bool top = duetos::drivers::video::TaskbarGetDock() == duetos::drivers::video::TaskbarDock::Top;
+                duetos::drivers::video::TaskbarEndDrag(top ? 0u : duetos::drivers::video::FramebufferGet().height);
+            }
+            if (duetos::drivers::video::CursorGetShape() != duetos::drivers::video::CursorShape::Wait)
+            {
+                duetos::drivers::video::CursorSetShape(duetos::drivers::video::CursorShape::Arrow);
+            }
+            // The pointer is not on the dock or an icon any more: neither is
+            // labelled or lit when the desktop comes back.
+            (void)duetos::drivers::video::WidgetTooltipTrack(cx, cy, duetos::arch::TimerTicks());
+            (void)duetos::drivers::video::DesktopIconSetHover(-1);
+            const bool sign_in_press = pointer.left.PressedOn(OverlaySurface::SignInGate);
+            if (sign_in_press)
+            {
+                // Route by hit-test, sign-in button first (it overlaps no
+                // other field), then password input, then the username
+                // row (avatar/name/role). Anything else is inert.
+                if (duetos::core::LoginHitTestSignInButton(cx, cy))
+                {
+                    duetos::core::LoginFeedKey(duetos::drivers::input::kKeyEnter);
+                }
+                else if (duetos::core::LoginHitTestPasswordField(cx, cy))
+                {
+                    duetos::core::LoginFocusPassword();
+                }
+                else if (duetos::core::LoginHitTestUsernameField(cx, cy))
+                {
+                    duetos::core::LoginFocusUsername();
+                }
+            }
+            duetos::drivers::video::CompositorUnlock();
+            // Signed in by a click: the same drain as the keyboard reader's.
+            if (sign_in_press && !duetos::core::LoginIsActive())
+            {
+                (void)DrainResolvedDialogOnItsLine();
+            }
+            continue;
+        }
 
         // Topmost window under the cursor. Used twice below — once
         // by the cursor-shape hit-test (assigned to `over_resize`)
@@ -4412,10 +4904,10 @@ void MouseReaderTask(void*)
         // returns true only when the hovered icon actually changes, so the
         // recompose below fires at most once per icon crossing, never per
         // packet (the discipline that keeps the PS/2 ring from overflowing).
-        const int desk_icon_hover = (cached_topmost_under_cursor == duetos::drivers::video::kWindowInvalid &&
-                                     !duetos::drivers::video::TaskbarContains(cx, cy))
-                                        ? duetos::drivers::video::DesktopIconHitTest(cx, cy)
-                                        : -1;
+        const int desk_icon_hover =
+            (cached_topmost_under_cursor == duetos::drivers::video::kWindowInvalid && on == OverlaySurface::Desktop)
+                ? duetos::drivers::video::DesktopIconHitTest(cx, cy)
+                : -1;
         const bool icon_hover_changed = duetos::drivers::video::DesktopIconSetHover(desk_icon_hover);
 
         // Track menu hover. Cheap when no menu is open. When
@@ -4425,18 +4917,27 @@ void MouseReaderTask(void*)
         // highlighted row actually moved, not on every cursor
         // jiggle within a row (the cursor sprite itself is
         // already repainted by CursorMove above).
-        const bool alt_tab_hover_changed = duetos::drivers::video::AltTabHudTrackHover(cx, cy);
-        const bool quick_hover_changed = duetos::drivers::video::QuickLauncherIsOpen() &&
-                                         duetos::drivers::video::QuickLauncherFeedMouse(cx, cy, false);
-        const bool aero_start_hover_changed = duetos::drivers::video::AeroStartMenuIsOpen() &&
-                                              duetos::drivers::video::AeroStartMenuHandleMouse(cx, cy, false);
-        const bool top_strip_hover_changed = duetos::drivers::video::TopStripHandleHover(cx, cy);
+        // Each surface tracks the pointer only while it is the one under it;
+        // the strip and the menu are told when the pointer left them, so no
+        // row stays lit (or stays armed for Enter) under something else.
+        const bool alt_tab_hover_changed =
+            on == OverlaySurface::AltTabHud && duetos::drivers::video::AltTabHudTrackHover(cx, cy);
+        const bool quick_hover_changed =
+            on == OverlaySurface::QuickLauncher && duetos::drivers::video::QuickLauncherFeedMouse(cx, cy, false);
+        const bool aero_start_hover_changed =
+            on == OverlaySurface::AeroStart && duetos::drivers::video::AeroStartMenuHandleMouse(cx, cy, false);
+        const bool duet_start_hover_changed =
+            on == OverlaySurface::DuetStart && duetos::drivers::video::DuetStartMenuHandleMouse(cx, cy, false);
+        const bool on_strip = on == OverlaySurface::TopStrip || on == OverlaySurface::TopStripMenu;
+        const bool top_strip_hover_changed =
+            duetos::drivers::video::TopStripHandleHover(on_strip ? cx : ~0u, on_strip ? cy : ~0u);
+        const bool on_osk = on == OverlaySurface::Osk;
         const bool osk_hover_changed =
-            duetos::drivers::video::OskIsVisible() && duetos::drivers::video::OskHandleMouse(cx, cy, false, false);
+            duetos::drivers::video::OskIsVisible() &&
+            duetos::drivers::video::OskHandleMouse(on_osk ? cx : ~0u, on_osk ? cy : ~0u, false, false);
         bool snap_grid_hover_changed = false;
         if (duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()) &&
-            duetos::drivers::video::ShellStyleCurrent().snap_grid_hover_enabled &&
-            !duetos::drivers::video::MenuIsOpen() && !duetos::drivers::video::QuickLauncherIsOpen())
+            duetos::drivers::video::ShellStyleCurrent().snap_grid_hover_enabled && on <= OverlaySurface::SnapGrid)
         {
             const auto max_hover_win = cached_topmost_under_cursor;
             if (max_hover_win != duetos::drivers::video::kWindowInvalid &&
@@ -4484,12 +4985,19 @@ void MouseReaderTask(void*)
                 }
             }
         }
-        const bool menu_hover_changed = duetos::drivers::video::MenuTrackHoverAt(cx, cy);
+        else if (on > OverlaySurface::SnapGrid && duetos::drivers::video::DesktopSnapGridIsOpen())
+        {
+            duetos::drivers::video::DesktopSnapGridHide();
+            snap_grid_hover_changed = true;
+        }
+        const bool on_menu = on == OverlaySurface::PopupMenu;
+        const bool menu_hover_changed =
+            duetos::drivers::video::MenuTrackHoverAt(on_menu ? cx : ~0u, on_menu ? cy : ~0u);
 
         // Tooltip hover tracker. Records widget-under-cursor
         // + first-hover tick so a 1-second linger can promote
         // to a tooltip on the next compose.
-        duetos::drivers::video::WidgetTooltipTrack(cx, cy, duetos::arch::TimerTicks());
+        const bool tooltip_dropped = duetos::drivers::video::WidgetTooltipTrack(cx, cy, duetos::arch::TimerTicks());
 
         // Modal-input session (Move / Size from system menu)
         // — feed every motion frame to the registered handler
@@ -4529,7 +5037,13 @@ void MouseReaderTask(void*)
             using duetos::drivers::video::WindowResizeEdge;
             CursorShape want = CursorShape::Arrow;
             bool want_chosen = false; // gates the PE-request fallback
-            const auto over_resize = cached_topmost_under_cursor;
+            // The shape belongs to what is under the pointer, like the click: a
+            // window hidden by an overlay has none here, unless it holds a
+            // button and the gesture goes on.
+            const bool window_shape =
+                on == OverlaySurface::Desktop || pointer.BelowHolds() || drag.active || resize.active || sb_drag.active;
+            const auto over_resize =
+                window_shape ? cached_topmost_under_cursor : duetos::drivers::video::kWindowInvalid;
             WindowResizeEdge edge = WindowResizeEdge::None;
             if (over_resize != duetos::drivers::video::kWindowInvalid)
             {
@@ -4555,7 +5069,7 @@ void MouseReaderTask(void*)
                 want = CursorShape::ResizeNESW;
                 want_chosen = true;
             }
-            else if (duetos::drivers::video::WidgetCursorOverButton(cx, cy))
+            else if (window_shape && duetos::drivers::video::WidgetCursorOverButton(cx, cy))
             {
                 want = CursorShape::Hand;
                 want_chosen = true;
@@ -4596,84 +5110,6 @@ void MouseReaderTask(void*)
             duetos::drivers::video::CursorSetShape(want);
         }
 
-        // Apply primary/secondary button swap if enabled. When
-        // swapped, the physical right button fires the primary
-        // (left) action and vice versa. Swap is a simple bit
-        // exchange of the L and R bits in the buttons byte;
-        // all downstream code sees the adjusted mask.
-        u8 buttons_eff = p.buttons;
-        if (duetos::drivers::video::WindowMouseButtonSwap())
-        {
-            const bool phys_left = (buttons_eff & duetos::drivers::input::kMouseButtonLeft) != 0;
-            const bool phys_right = (buttons_eff & duetos::drivers::input::kMouseButtonRight) != 0;
-            buttons_eff &= ~(duetos::drivers::input::kMouseButtonLeft | duetos::drivers::input::kMouseButtonRight);
-            if (phys_left)
-                buttons_eff |= duetos::drivers::input::kMouseButtonRight;
-            if (phys_right)
-                buttons_eff |= duetos::drivers::input::kMouseButtonLeft;
-        }
-
-        // This packet's button mask now reaches the desktop's edge detection.
-        line_arbiter.desktop.Deliver(p.source, p.buttons);
-
-        const bool left_down = (buttons_eff & duetos::drivers::input::kMouseButtonLeft) != 0;
-        const bool press_edge = left_down && !prev_left;
-        const bool release_edge = !left_down && prev_left;
-        prev_left = left_down;
-        if (press_edge)
-            duetos::core::ProcessNoteUserInput(); // a mouse press voids banked foreground grants
-
-        const bool right_down = (buttons_eff & duetos::drivers::input::kMouseButtonRight) != 0;
-        const bool right_press = right_down && !prev_right;
-        const bool right_release = !right_down && prev_right;
-        prev_right = right_down;
-
-        // Login gate — Pass B fix. While LoginIsActive() in Gui mode the
-        // desktop chrome (windows, taskbar, widget table) must NOT receive
-        // mouse events: clicking through to apps would bypass auth entirely.
-        // We still let CursorMove (above) update the sprite position so the
-        // cursor tracks visually, and we route a press-edge click on the
-        // sign-in button to LoginFeedKey(kKeyEnter) — same submit path as
-        // pressing Enter. Everything else (drag, widget routing, window
-        // hit-test, DesktopCompose) is skipped. The compositor lock taken
-        // above is released and the loop continues.
-        // Secure Attention screen up: the windows underneath are hidden, so a
-        // click must not reach them (the same rule as the login gate below).
-        // The screen is keyboard-only. A button release still reaches the
-        // on-screen keyboard, so a key pressed there before the screen came
-        // up is let go instead of staying down behind it; its release event
-        // is not a local key and the secure screen ignores it.
-        if (duetos::security::SecureAttentionScreenActive())
-        {
-            if (release_edge && duetos::drivers::video::OskIsVisible())
-                (void)duetos::drivers::video::OskHandleMouse(cx, cy, false, true);
-            duetos::drivers::video::CompositorUnlock();
-            continue;
-        }
-        if (duetos::core::LoginIsActive() && duetos::core::LoginCurrentMode() == duetos::core::LoginMode::Gui)
-        {
-            if (press_edge)
-            {
-                // Route by hit-test, sign-in button first (it overlaps no
-                // other field), then password input, then the username
-                // row (avatar/name/role). Anything else is inert.
-                if (duetos::core::LoginHitTestSignInButton(cx, cy))
-                {
-                    duetos::core::LoginFeedKey(duetos::drivers::input::kKeyEnter);
-                }
-                else if (duetos::core::LoginHitTestPasswordField(cx, cy))
-                {
-                    duetos::core::LoginFocusPassword();
-                }
-                else if (duetos::core::LoginHitTestUsernameField(cx, cy))
-                {
-                    duetos::core::LoginFocusUsername();
-                }
-            }
-            duetos::drivers::video::CompositorUnlock();
-            continue;
-        }
-
         // The widget table and the per-app pointer handlers keep their own
         // pressed state (ButtonWidget::pressed, AppButton Pressed, each app's
         // previous-button bit) and act on the release. They are fed only from
@@ -4693,29 +5129,46 @@ void MouseReaderTask(void*)
                 duetos::apps::calculator::CalculatorOnWidgetEvent(hit);
                 duetos::apps::settings::SettingsOnWidgetEvent(hit);
             }
-            // Pass D: migrated apps own their own hit-testing and
-            // need to see every motion packet so AppButton hover
-            // state can track the cursor across tactility themes.
-            // Each call is internal-edge-detecting so press / release
-            // events still fire exactly once per click.
-            duetos::apps::calculator::CalculatorMouseInput(cx, cy, raw_mask);
-            duetos::apps::notes::NotesMouseInput(cx, cy, raw_mask);
-            duetos::apps::files::FilesMouseInput(cx, cy, raw_mask);
-            duetos::apps::taskman::TaskmanMouseInput(cx, cy, raw_mask);
-            duetos::apps::settings::SettingsMouseInput(cx, cy, raw_mask);
-            duetos::apps::browser::BrowserMouseInput(cx, cy, raw_mask);
-            duetos::apps::calendar::CalendarMouseInput(cx, cy, raw_mask);
-            duetos::apps::imageview::ImageViewMouseInput(cx, cy, raw_mask);
-            duetos::apps::clock::ClockMouseInput(cx, cy, raw_mask);
-            duetos::apps::hexview::HexViewMouseInput(cx, cy, raw_mask);
-            duetos::apps::notify_center::NotifyCenterMouseInput(cx, cy, raw_mask);
-            duetos::apps::charmap::CharMapMouseInput(cx, cy, raw_mask);
-            duetos::apps::devicemgr::DeviceMgrMouseInput(cx, cy, raw_mask);
-            duetos::apps::firewall::FirewallMouseInput(cx, cy, raw_mask);
-            duetos::apps::help::HelpMouseInput(cx, cy, raw_mask);
-            duetos::apps::netstatus::NetStatusMouseInput(cx, cy, raw_mask);
-            duetos::apps::sysmon::SysmonMouseInput(cx, cy, raw_mask);
-            duetos::apps::about::AboutMouseInput(cx, cy, raw_mask);
+            // The native apps do their own hit-testing against their client
+            // rectangle, which a covered or closed window has too. So each of
+            // them sees every packet (a pressed or hovered control must learn
+            // that the pointer left), but only the one whose window is on top
+            // is told where the pointer is; the rest get a point that is in
+            // no rectangle. While they hold a button that is the window the
+            // press landed on, wherever the pointer is by then.
+            struct NativeApp
+            {
+                duetos::drivers::video::WindowHandle (*window)();
+                void (*mouse_input)(duetos::u32, duetos::u32, duetos::u8);
+            };
+            static constexpr NativeApp kNativeApps[] = {
+                {&duetos::apps::calculator::CalculatorWindow, &duetos::apps::calculator::CalculatorMouseInput},
+                {&duetos::apps::notes::NotesWindow, &duetos::apps::notes::NotesMouseInput},
+                {&duetos::apps::files::FilesWindow, &duetos::apps::files::FilesMouseInput},
+                {&duetos::apps::taskman::TaskmanWindow, &duetos::apps::taskman::TaskmanMouseInput},
+                {&duetos::apps::settings::SettingsWindow, &duetos::apps::settings::SettingsMouseInput},
+                {&duetos::apps::browser::BrowserWindow, &duetos::apps::browser::BrowserMouseInput},
+                {&duetos::apps::calendar::CalendarWindow, &duetos::apps::calendar::CalendarMouseInput},
+                {&duetos::apps::imageview::ImageViewWindow, &duetos::apps::imageview::ImageViewMouseInput},
+                {&duetos::apps::clock::ClockWindow, &duetos::apps::clock::ClockMouseInput},
+                {&duetos::apps::hexview::HexViewWindow, &duetos::apps::hexview::HexViewMouseInput},
+                {&duetos::apps::notify_center::NotifyCenterWindow,
+                 &duetos::apps::notify_center::NotifyCenterMouseInput},
+                {&duetos::apps::charmap::CharMapWindow, &duetos::apps::charmap::CharMapMouseInput},
+                {&duetos::apps::devicemgr::DeviceMgrWindow, &duetos::apps::devicemgr::DeviceMgrMouseInput},
+                {&duetos::apps::firewall::FirewallWindow, &duetos::apps::firewall::FirewallMouseInput},
+                {&duetos::apps::help::HelpWindow, &duetos::apps::help::HelpMouseInput},
+                {&duetos::apps::netstatus::NetStatusWindow, &duetos::apps::netstatus::NetStatusMouseInput},
+                {&duetos::apps::sysmon::SysmonWindow, &duetos::apps::sysmon::SysmonMouseInput},
+                {&duetos::apps::about::AboutWindow, &duetos::apps::about::AboutMouseInput},
+            };
+            if (!line_arbiter.apps.Held())
+                apps_window = cached_topmost_under_cursor;
+            for (const NativeApp& app : kNativeApps)
+            {
+                const bool on_top = app.window() == apps_window;
+                app.mouse_input(on_top ? cx : ~0u, on_top ? cy : ~0u, raw_mask);
+            }
         };
         // Cancel packet: these consumers get the release now, on the Remote
         // line this iteration is bound to, even when a drag or an overlay
@@ -4727,6 +5180,42 @@ void MouseReaderTask(void*)
             route_to_apps(0, 0);
             line_arbiter.apps.Deliver(duetos::drivers::input::InputSource::Remote, 0);
             apps_served = true;
+        }
+
+        // Set by the block that acted on this packet's left press; the later
+        // ones stand down.
+        bool menu_handled = false;
+        bool need_compose = osk_released;
+        bool composed_this_iter = false;
+        duetos::drivers::video::QuickLaunchAction quick_mouse_action{};
+        duetos::drivers::video::ControlCenterAction cc_mouse_action{};
+        duetos::drivers::video::AeroStartAction aero_start_mouse_action{};
+        duetos::drivers::video::QuickLaunchAction duet_start_mouse_action{};
+        bool duet_start_mouse_remote = false;
+        bool quick_mouse_remote = false;
+        bool aero_start_mouse_remote = false;
+        duetos::drivers::video::TopStripAction top_strip_mouse_action{};
+        bool cc_open_pill_requested = false;
+        duetos::u32 cc_open_pill_x = 0u;
+        duetos::u32 cc_open_pill_y = 0u;
+        const auto pressed_on = [&](OverlaySurface surface)
+        { return !menu_handled && pointer.left.PressedOn(surface); };
+
+        // A press of either button on the desktop, a bar or a menu closes the
+        // flyouts beside it, and goes on to what it landed on. The controls
+        // that toggle a flyout ask what was open before this press: it is
+        // closed now, and opening it again would make the click do nothing.
+        const bool calendar_was_open = duetos::drivers::video::CalendarIsOpen();
+        const bool net_panel_was_open =
+            duetos::drivers::video::NetPanelCurrentMode() == duetos::drivers::video::NetPanelMode::Full;
+        const bool volume_was_open = duetos::drivers::video::VolumeFlyoutIsOpen();
+        const bool tray_was_open = duetos::drivers::video::TrayFlyoutIsOpen();
+        const bool control_center_was_open = duetos::drivers::video::ControlCenterIsOpen();
+        if ((press_edge || right_press) && duetos::drivers::video::OverlayPressClosesFlyouts(on) &&
+            CloseFlyoutsExceptLocked(on))
+        {
+            SerialWrite("[ui] flyout close (press outside)\n");
+            need_compose = true;
         }
 
         // Right-click opens a context menu. Different item set
@@ -4745,21 +5234,33 @@ void MouseReaderTask(void*)
         //   - Desktop: desktop menu (ABOUT / CYCLE / LIST /
         //     TTY), ctx = 0.
         // If a menu is already open, a right-click simply
-        // closes it — matches Windows behaviour.
+        // closes it — matches Windows behaviour. The other
+        // surfaces have no right-button action: the press ends
+        // there, and is none on what they hide.
         bool pe_right_skip = false;
         if (right_press)
         {
-            if (duetos::drivers::video::QuickLauncherIsOpen())
+            if (on == OverlaySurface::QuickLauncher)
             {
                 duetos::drivers::video::QuickLauncherClose();
                 SerialWrite("[ui] quick-launcher dismiss (rclick)\n");
             }
-            else if (duetos::drivers::video::AltTabHudIsOpen())
+            else if (on == OverlaySurface::DuetStart)
+            {
+                duetos::drivers::video::DuetStartMenuClose();
+                SerialWrite("[ui] start menu dismiss (rclick)\n");
+            }
+            else if (on == OverlaySurface::AeroStart)
+            {
+                duetos::drivers::video::AeroStartMenuClose();
+                SerialWrite("[ui] start menu dismiss (rclick)\n");
+            }
+            else if (on == OverlaySurface::AltTabHud)
             {
                 duetos::drivers::video::AltTabHudClose();
                 SerialWrite("[ui] alt-tab dismiss (rclick)\n");
             }
-            else if (duetos::drivers::video::MenuIsOpen())
+            else if (on == OverlaySurface::PopupMenu)
             {
                 // If the open menu belongs to a PE
                 // TrackPopupMenu syscall, signal cancel so the
@@ -4770,7 +5271,12 @@ void MouseReaderTask(void*)
                 }
                 duetos::drivers::video::MenuClose();
             }
-            else if (duetos::drivers::video::TaskbarContains(cx, cy))
+            else if (on == OverlaySurface::TopStripMenu)
+            {
+                duetos::drivers::video::TopStripCloseMenu();
+                SerialWrite("[ui] strip menu dismiss (rclick)\n");
+            }
+            else if (on == OverlaySurface::Taskbar)
             {
                 const duetos::u32 tab_hit = duetos::drivers::video::TaskbarTabAt(cx, cy);
                 if (tab_hit != duetos::drivers::video::kWindowInvalid)
@@ -4789,7 +5295,7 @@ void MouseReaderTask(void*)
                     SerialWrite("[ui] right-click target=taskbar\n");
                 }
             }
-            else
+            else if (on == OverlaySurface::Desktop)
             {
                 const auto hit = cached_topmost_under_cursor;
                 if (hit != duetos::drivers::video::kWindowInvalid)
@@ -4854,79 +5360,54 @@ void MouseReaderTask(void*)
                     SerialWrite("[ui] right-click target=desktop\n");
                 }
             }
-            duetos::drivers::video::CursorHide();
-            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-            duetos::drivers::video::CursorShow();
+            // This press has an owner until the button comes up: the PE window
+            // that is about to get WM_RBUTTONDOWN, or else the shell. A left
+            // press in the same packet is over too when the shell answered.
+            pointer.right.shell = !pe_right_skip;
             if (!pe_right_skip)
             {
-                duetos::drivers::video::CompositorUnlock();
-                continue;
+                menu_handled = press_edge;
             }
-            // PE-bound right-click: fall through so the PE
-            // mouse-routing block below can post WM_RBUTTONDOWN
-            // / WM_RBUTTONUP / WM_CONTEXTMENU. drag.active stays
-            // false, so the ordinary press_edge cases that
-            // follow are bypassed naturally (right_press is
-            // handled here, left state unchanged).
+            need_compose = true;
         }
 
-        // Priority for press edges (highest first):
-        //   0a. Menu open + click on item → fire action, close.
-        //   0b. Menu open + click outside → close.
-        //   1.  Click on START → open/close menu.
-        //   2.  Taskbar tab → raise tab's window.
-        //   3.  Close-box on topmost window → close it.
-        //   4.  Title bar → raise + begin drag.
-        //   5.  Any other part of a window → raise only.
-        bool menu_handled = false;
-        bool need_compose = false;
-        bool composed_this_iter = false;
-        duetos::drivers::video::QuickLaunchAction quick_mouse_action{};
-        duetos::drivers::video::ControlCenterAction cc_mouse_action{};
-        duetos::drivers::video::AeroStartAction aero_start_mouse_action{};
-        bool quick_mouse_remote = false;
-        bool aero_start_mouse_remote = false;
-        duetos::drivers::video::TopStripAction top_strip_mouse_action{};
-        bool cc_open_pill_requested = false;
-        duetos::u32 cc_open_pill_x = 0u;
-        duetos::u32 cc_open_pill_y = 0u;
-        // DnD gate: a press edge during a drag resolves the
-        // drop at the cursor position. Consume the click so
-        // it doesn't fall through.
-        if (press_edge && duetos::drivers::video::DndIsActive())
+        // A left press goes to the block of the surface it landed on
+        // (pressed_on): a menu's row fires or the menu closes; a bar's
+        // control or tab acts; on a window, close box, title bar (raise and
+        // drag) or body (raise; the window gets the press below).
+        // A drag-and-drop drops here; a keyboard Move / Size commits here.
+        if (pressed_on(OverlaySurface::DragSession))
         {
-            duetos::drivers::video::DndResolveAt(cx, cy);
-            need_compose = true;
+            if (duetos::drivers::video::DndIsActive())
+            {
+                duetos::drivers::video::DndResolveAt(cx, cy);
+            }
+            else
+            {
+                duetos::drivers::video::ModalInputOnPress(cx, cy);
+            }
             menu_handled = true;
         }
-        // Modal-input gate: a press edge during a Move /
-        // Size session commits and exits. Consume the click
-        // so it doesn't fall through to chrome handling.
-        if (press_edge && duetos::drivers::video::ModalInputIsActive())
-        {
-            duetos::drivers::video::ModalInputOnPress(cx, cy);
-            need_compose = true;
-            menu_handled = true;
-        }
-        // Modal-dialog gate: if a MessageBox / InputBox is up,
-        // route press edges into it and consume the click.
-        // The dialog runs OK / Cancel hit-tests + dismiss
-        // logic itself.
-        if (press_edge && duetos::drivers::video::DialogIsActive())
+        // MessageBox / InputBox: the dialog runs OK / Cancel hit-tests and
+        // dismissal itself. Its callback is drained below, right after
+        // CompositorUnlock(), so FAT32/storage or NotifyShow callbacks never
+        // nest under the compositor lock.
+        if (pressed_on(OverlaySurface::Dialog))
         {
             duetos::drivers::video::DialogOnPress(cx, cy);
-            duetos::drivers::video::CursorHide();
-            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-            duetos::drivers::video::CursorShow();
-            composed_this_iter = true;
-            // Same contract as the keyboard path: resolved callback is
-            // drained below right after CompositorUnlock() so FAT32/storage
-            // or NotifyShow callbacks never nest under the compositor lock.
-            menu_handled = true; // suppress every downstream press path
+            menu_handled = true;
+        }
+        // A press on the toast takes it off the screen, and what it covered
+        // is there for the next one.
+        if (pressed_on(OverlaySurface::Toast))
+        {
+            duetos::drivers::video::NotifyDismiss();
+            SerialWrite("[ui] toast dismiss\n");
+            menu_handled = true;
         }
         // Aurora Alt+Tab HUD mouse click: click a card to switch, click outside
         // to dismiss; consume clicks over the overlay padding cleanly.
-        if (press_edge && !menu_handled && duetos::drivers::video::AltTabHudIsOpen())
+        if (pressed_on(OverlaySurface::AltTabHud))
         {
             const duetos::i32 card = duetos::drivers::video::AltTabHudHitTest(cx, cy);
             if (card >= 0)
@@ -4946,58 +5427,67 @@ void MouseReaderTask(void*)
             }
             menu_handled = true;
         }
-        if (press_edge && !menu_handled && duetos::drivers::video::DesktopSnapGridIsOpen())
+        if (pressed_on(OverlaySurface::SnapGrid))
         {
-            if (duetos::drivers::video::DesktopSnapGridHandleClick(cx, cy))
-            {
-                need_compose = true;
-                menu_handled = true;
-            }
+            (void)duetos::drivers::video::DesktopSnapGridHandleClick(cx, cy);
+            menu_handled = true;
         }
-        if (!menu_handled && duetos::drivers::video::ControlCenterIsOpen())
+        // The Control Center follows the pointer while it is on it, and holds
+        // a slider drag that began there wherever the pointer goes. (The tray
+        // icons' panel has no control of its own.)
+        if (duetos::drivers::video::ControlCenterIsOpen() &&
+            (press_edge ? pressed_on(OverlaySurface::TrayFlyout)
+                        : (pointer.left.HeldBy(OverlaySurface::TrayFlyout) ||
+                           (on == OverlaySurface::TrayFlyout && !left_down))) &&
+            duetos::drivers::video::ControlCenterFeedMouse(cx, cy, press_edge, release_edge, left_down))
         {
-            if (duetos::drivers::video::ControlCenterFeedMouse(cx, cy, press_edge, release_edge, left_down))
-            {
-                cc_mouse_action = duetos::drivers::video::ControlCenterTakePendingAction();
-                need_compose = true;
-                menu_handled = true;
-            }
-            else if (press_edge && !duetos::drivers::video::ControlCenterContains(cx, cy))
-            {
-                duetos::drivers::video::ControlCenterClose();
-                need_compose = true;
-            }
+            cc_mouse_action = duetos::drivers::video::ControlCenterTakePendingAction();
+            need_compose = true;
+            menu_handled = press_edge;
         }
-        if (press_edge && !menu_handled && duetos::drivers::video::AeroStartMenuIsOpen())
+        // Aero start menu: a press beside the panel closes it.
+        if (pressed_on(OverlaySurface::AeroStart))
         {
             if (duetos::drivers::video::AeroStartMenuHandleMouse(cx, cy, true))
             {
                 aero_start_mouse_action = duetos::drivers::video::AeroStartMenuTakePendingAction();
                 aero_start_mouse_remote = duetos::drivers::video::AeroStartMenuNeedsRemoteLine();
-                need_compose = true;
-                menu_handled = true;
             }
             else if (!duetos::drivers::video::AeroStartMenuContains(cx, cy))
             {
                 duetos::drivers::video::AeroStartMenuClose();
-                need_compose = true;
             }
-        }
-        if (press_edge && !menu_handled && duetos::drivers::video::QuakeShellIsOpen() &&
-            duetos::drivers::video::QuakeShellFeedMouse(cx, cy, true))
-        {
-            need_compose = true;
             menu_handled = true;
         }
-        if ((press_edge || release_edge) && !menu_handled && duetos::drivers::video::OskIsVisible() &&
-            duetos::drivers::video::OskHandleMouse(cx, cy, press_edge, release_edge))
+        // Duet start menu: a press on a tile, a row or a power button
+        // activates it (the action runs after the lock drops, on its line);
+        // a press anywhere else, the Start button included, dismisses the
+        // menu. The wheel scrolls the app list.
+        if (pressed_on(OverlaySurface::DuetStart))
+        {
+            (void)duetos::drivers::video::DuetStartMenuHandleMouse(cx, cy, true);
+            duet_start_mouse_action = duetos::drivers::video::DuetStartMenuTakePendingAction();
+            duet_start_mouse_remote = duetos::drivers::video::DuetStartMenuNeedsRemoteLine();
+            menu_handled = true;
+        }
+        if (p.dz != 0 && on == OverlaySurface::DuetStart && duetos::drivers::video::DuetStartMenuContains(cx, cy) &&
+            duetos::drivers::video::DuetStartMenuWheel(static_cast<duetos::i32>(p.dz)))
         {
             need_compose = true;
+        }
+        if (pressed_on(OverlaySurface::QuakeShell))
+        {
+            (void)duetos::drivers::video::QuakeShellFeedMouse(cx, cy, true);
+            menu_handled = true;
+        }
+        if (pressed_on(OverlaySurface::Osk))
+        {
+            (void)duetos::drivers::video::OskHandleMouse(cx, cy, true, false);
             menu_handled = true;
         }
         {
             duetos::u32 hover_close_win = duetos::drivers::video::kWindowInvalid;
-            if (press_edge && !menu_handled &&
+            if (pressed_on(OverlaySurface::TaskbarPreview) &&
                 duetos::drivers::video::TaskbarHoverPreviewCloseHit(cx, cy, &hover_close_win) &&
                 hover_close_win != duetos::drivers::video::kWindowInvalid)
             {
@@ -5014,19 +5504,24 @@ void MouseReaderTask(void*)
                 menu_handled = true;
             }
         }
-        if (press_edge && !menu_handled &&
-            (duetos::drivers::video::TopStripContains(cx, cy) || duetos::drivers::video::TopStripIsMenuOpen()))
+        if (pressed_on(OverlaySurface::TopStrip) || pressed_on(OverlaySurface::TopStripMenu))
         {
             if (duetos::drivers::video::TopStripHandleClick(cx, cy))
             {
+                using duetos::drivers::video::TopStripActionKind;
                 top_strip_mouse_action = duetos::drivers::video::TopStripTakePendingAction();
-                need_compose = true;
-                menu_handled = true;
+                // Both toggle, and this press has closed the panel already.
+                if ((top_strip_mouse_action.kind == TopStripActionKind::ToggleCalendar && calendar_was_open) ||
+                    (top_strip_mouse_action.kind == TopStripActionKind::OpenControlCenter && control_center_was_open))
+                {
+                    top_strip_mouse_action = {};
+                }
             }
+            menu_handled = true;
         }
         // Aurora Quick-Search / Command Palette modal mouse click: click a row
         // to activate (deferred outside CompositorLock), click outside to dismiss.
-        if (press_edge && !menu_handled && duetos::drivers::video::QuickLauncherIsOpen())
+        if (pressed_on(OverlaySurface::QuickLauncher))
         {
             (void)duetos::drivers::video::QuickLauncherFeedMouse(cx, cy, true);
             quick_mouse_action = duetos::drivers::video::QuickLauncherTakePendingAction();
@@ -5034,7 +5529,7 @@ void MouseReaderTask(void*)
             need_compose = true;
             menu_handled = true;
         }
-        if (press_edge && !menu_handled && duetos::drivers::video::MenuIsOpen())
+        if (pressed_on(OverlaySurface::PopupMenu))
         {
             // Track stack depth around MenuItemAt so we can
             // detect "click on a submenu row opened a child
@@ -5053,7 +5548,11 @@ void MouseReaderTask(void*)
             }
             else
             {
-                duetos::drivers::video::MenuClose();
+                // A pick is delivered by the dispatch; a plain close reports "cancel".
+                if (action != 0)
+                    duetos::drivers::video::MenuCloseAfterPick();
+                else
+                    duetos::drivers::video::MenuClose();
                 if (action != 0)
                 {
                     DispatchBootMenuActionOnItsLine(action, ctx, window_identity, menu_remote);
@@ -5072,17 +5571,13 @@ void MouseReaderTask(void*)
         // the clock lives on the opposite side of the
         // taskbar; a hit here can never overlap the START
         // rect.
-        if (press_edge && !menu_handled && !drag.active)
+        if (pressed_on(OverlaySurface::Taskbar))
         {
             duetos::u32 kx = 0, ky = 0, kw = 0, kh = 0;
             duetos::drivers::video::TaskbarClockBounds(&kx, &ky, &kw, &kh);
             if (kw > 0 && cx >= kx && cx < kx + kw && cy >= ky && cy < ky + kh)
             {
-                if (duetos::drivers::video::CalendarIsOpen())
-                {
-                    duetos::drivers::video::CalendarClose();
-                }
-                else
+                if (!calendar_was_open)
                 {
                     // Anchor upper-left so the popup sits
                     // flush above the taskbar's top edge.
@@ -5099,31 +5594,19 @@ void MouseReaderTask(void*)
         }
 
         // Clicking inside an open calendar drives `<`/`>` month stepping
-        // and header click-to-today; clicking outside dismisses it.
-        if (press_edge && !menu_handled && duetos::drivers::video::CalendarIsOpen())
+        // and header click-to-today.
+        if (pressed_on(OverlaySurface::Calendar))
         {
-            if (duetos::drivers::video::CalendarContains(cx, cy))
-            {
-                if (duetos::drivers::video::CalendarOnPress(cx, cy))
-                {
-                    need_compose = true;
-                }
-                menu_handled = true;
-            }
-            else
-            {
-                duetos::drivers::video::CalendarClose();
-                need_compose = true;
-            }
+            (void)duetos::drivers::video::CalendarOnPress(cx, cy);
+            menu_handled = true;
         }
 
         // Desktop icons — double-click on a bare-desktop icon raises its
         // app. Gated on "no window under the cursor" so an icon covered
         // by a window is never clickable (icons paint beneath windows).
         // Double-click uses the same tick window as title-bar dbl-click.
-        if (press_edge && !menu_handled && !drag.active &&
-            cached_topmost_under_cursor == duetos::drivers::video::kWindowInvalid &&
-            !duetos::drivers::video::TaskbarContains(cx, cy))
+        if (pressed_on(OverlaySurface::Desktop) &&
+            cached_topmost_under_cursor == duetos::drivers::video::kWindowInvalid)
         {
             const int icon = duetos::drivers::video::DesktopIconHitTest(cx, cy);
             if (icon >= 0)
@@ -5165,19 +5648,14 @@ void MouseReaderTask(void*)
         //   - Click on RENEW button inside Full → kick DHCP.
         // Aero Control Center trigger pill (Guard / Net / Audio) on taskbar, evaluated
         // BEFORE legacy tray handlers so legacy cells never shadow it.
-        if (press_edge && !menu_handled &&
+        if (pressed_on(OverlaySurface::Taskbar) &&
             duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()))
         {
             duetos::u32 ccx = 0, ccy = 0, ccw = 0, cch = 0;
             duetos::drivers::video::TaskbarControlCenterBounds(&ccx, &ccy, &ccw, &cch);
             if (ccw > 0 && cx >= ccx && cx < ccx + ccw && cy >= ccy && cy < ccy + cch)
             {
-                if (duetos::drivers::video::ControlCenterIsOpen())
-                {
-                    duetos::drivers::video::ControlCenterClose();
-                    need_compose = true;
-                }
-                else
+                if (!control_center_was_open)
                 {
                     cc_open_pill_requested = true;
                     cc_open_pill_x = ccx + ccw;
@@ -5187,33 +5665,30 @@ void MouseReaderTask(void*)
             }
         }
 
-        // Legacy taskbar tray popups (NetPanel, VolumeFlyout, TrayFlyout) for themes 0..9.
-        if (!duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()))
+        // Legacy taskbar tray cells (network, volume, chevron) for themes 0..9.
+        // The panels they open answer on every theme: on Aero the Quick
+        // Launcher opens them.
+        const bool tray_cells = !duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId());
         {
             duetos::u32 nx = 0, ny = 0, nw = 0, nh = 0;
             duetos::drivers::video::TaskbarNetCellBounds(&nx, &ny, &nw, &nh);
-            const bool over_cell = (nw > 0) && cx >= nx && cx < nx + nw && cy >= ny && cy < ny + nh;
+            const bool over_cell = tray_cells && (nw > 0) && cx >= nx && cx < nx + nw && cy >= ny && cy < ny + nh;
             const auto net_mode = duetos::drivers::video::NetPanelCurrentMode();
 
-            // RENEW button — handled BEFORE the click-outside
-            // dismissal so the press doesn't simultaneously
-            // close the panel.
-            if (press_edge && !menu_handled && net_mode == duetos::drivers::video::NetPanelMode::Full &&
-                duetos::drivers::video::NetPanelRenewButtonContains(cx, cy))
+            if (pressed_on(OverlaySurface::NetPanel))
             {
-                (void)duetos::drivers::video::NetPanelDoRenew();
-                SerialWrite("[ui] netpanel renew\n");
+                if (net_mode == duetos::drivers::video::NetPanelMode::Full &&
+                    duetos::drivers::video::NetPanelRenewButtonContains(cx, cy))
+                {
+                    (void)duetos::drivers::video::NetPanelDoRenew();
+                    SerialWrite("[ui] netpanel renew\n");
+                }
                 menu_handled = true;
             }
-
             // Click on the NET tray cell — toggle modes.
-            if (press_edge && !menu_handled && over_cell)
+            else if (pressed_on(OverlaySurface::Taskbar) && over_cell)
             {
-                if (net_mode == duetos::drivers::video::NetPanelMode::Full)
-                {
-                    duetos::drivers::video::NetPanelClose();
-                }
-                else
+                if (!net_panel_was_open)
                 {
                     // Always (re-)open in Full mode on click,
                     // even if Preview was already up — clicking
@@ -5228,20 +5703,13 @@ void MouseReaderTask(void*)
                 }
                 menu_handled = true;
             }
-            // Click outside an open Full panel → close.
-            else if (press_edge && !menu_handled && net_mode == duetos::drivers::video::NetPanelMode::Full &&
-                     !duetos::drivers::video::NetPanelContains(cx, cy))
-            {
-                duetos::drivers::video::NetPanelClose();
-                SerialWrite("[ui] netpanel close (click outside)\n");
-                // Don't set menu_handled — the click might still
-                // legitimately fall through to a window or other
-                // taskbar widget.
-            }
             // Hover open / close — runs every packet, no
             // press_edge gate. Only mutates state if the panel
             // isn't already in Full mode (Full ignores hover-out).
-            else if (over_cell && net_mode == duetos::drivers::video::NetPanelMode::Closed)
+            // One panel at a time: not while the user has another one up.
+            else if (over_cell && on == OverlaySurface::Taskbar &&
+                     net_mode == duetos::drivers::video::NetPanelMode::Closed &&
+                     duetos::drivers::video::OverlayKeyboardOwner() == OverlaySurface::Desktop)
             {
                 const duetos::u32 pw = 220; // matches netpanel kPreviewW
                 const duetos::u32 ph = 56;  // matches kPreviewH
@@ -5249,20 +5717,21 @@ void MouseReaderTask(void*)
                 const duetos::u32 ay = (ny > ph) ? ny - ph : 0;
                 duetos::drivers::video::NetPanelOpen(ax, ay, duetos::drivers::video::NetPanelMode::Preview);
                 SerialWrite("[ui] netpanel hover preview\n");
+                need_compose = true;
             }
-            else if (!over_cell && net_mode == duetos::drivers::video::NetPanelMode::Preview &&
-                     !duetos::drivers::video::NetPanelContains(cx, cy))
+            else if (net_mode == duetos::drivers::video::NetPanelMode::Preview && on != OverlaySurface::NetPanel &&
+                     !(over_cell && on == OverlaySurface::Taskbar))
             {
                 duetos::drivers::video::NetPanelClose();
+                need_compose = true;
             }
         }
 
-        if (!duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()))
         {
             namespace audio = duetos::subsystems::audio;
             duetos::u32 vx = 0, vy = 0, vw = 0, vh = 0;
             duetos::drivers::video::TaskbarVolumeBounds(&vx, &vy, &vw, &vh);
-            const bool over_vol = (vw > 0) && cx >= vx && cx < vx + vw && cy >= vy && cy < vy + vh;
+            const bool over_vol = tray_cells && (vw > 0) && cx >= vx && cx < vx + vw && cy >= vy && cy < vy + vh;
 
             if (duetos::drivers::video::VolumeFlyoutIsDragging())
             {
@@ -5275,36 +5744,26 @@ void MouseReaderTask(void*)
                     duetos::drivers::video::VolumeFlyoutUpdateDrag(cx);
                 }
                 need_compose = true;
-                menu_handled = true;
             }
 
-            if (p.dz != 0 && !menu_handled && duetos::drivers::video::VolumeFlyoutIsOpen() &&
-                duetos::drivers::video::VolumeFlyoutContains(cx, cy))
+            if (p.dz != 0 && on == OverlaySurface::VolumeFlyout &&
+                duetos::drivers::video::VolumeFlyoutOnWheel(static_cast<duetos::i32>(p.dz)))
             {
-                if (duetos::drivers::video::VolumeFlyoutOnWheel(static_cast<duetos::i32>(p.dz)))
-                {
-                    need_compose = true;
-                }
-                menu_handled = true;
+                need_compose = true;
             }
 
-            if (over_vol && p.dz != 0 && !menu_handled)
+            if (over_vol && p.dz != 0 && on == OverlaySurface::Taskbar)
             {
                 duetos::i32 next = static_cast<duetos::i32>(audio::AudioGetMasterVolume()) + (p.dz > 0 ? 5 : -5);
                 next = (next < 0) ? 0 : (next > 100 ? 100 : next);
                 audio::AudioSetMasterVolume(static_cast<duetos::u8>(next));
                 audio::AudioSetMuted(false);
                 need_compose = true;
-                menu_handled = true;
             }
 
-            if (press_edge && !menu_handled && over_vol)
+            if (pressed_on(OverlaySurface::Taskbar) && over_vol)
             {
-                if (duetos::drivers::video::VolumeFlyoutIsOpen())
-                {
-                    duetos::drivers::video::VolumeFlyoutClose();
-                }
-                else
+                if (!volume_was_open)
                 {
                     const duetos::u32 fw = duetos::drivers::video::VolumeFlyoutWidth();
                     const duetos::u32 fh = duetos::drivers::video::VolumeFlyoutHeight();
@@ -5315,8 +5774,7 @@ void MouseReaderTask(void*)
                 need_compose = true;
                 menu_handled = true;
             }
-            else if (press_edge && !menu_handled && duetos::drivers::video::VolumeFlyoutIsOpen() &&
-                     duetos::drivers::video::VolumeFlyoutContains(cx, cy))
+            else if (pressed_on(OverlaySurface::VolumeFlyout))
             {
                 if (duetos::drivers::video::VolumeFlyoutMuteContains(cx, cy))
                 {
@@ -5329,15 +5787,9 @@ void MouseReaderTask(void*)
                 need_compose = true;
                 menu_handled = true;
             }
-            else if (press_edge && !menu_handled && duetos::drivers::video::VolumeFlyoutIsOpen() &&
-                     !duetos::drivers::video::VolumeFlyoutContains(cx, cy))
-            {
-                duetos::drivers::video::VolumeFlyoutClose();
-                need_compose = true;
-            }
         }
 
-        if (!duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()))
+        if (tray_cells)
         {
             duetos::u32 chx = 0, chy = 0, chw = 0, chh = 0;
             duetos::drivers::video::TaskbarChevronBounds(&chx, &chy, &chw, &chh);
@@ -5347,18 +5799,13 @@ void MouseReaderTask(void*)
             // gate). The taskbar redraw consults this on the
             // next compose to decide whether to enlarge the
             // chevron glyph.
-            duetos::drivers::video::TaskbarChevronSetHover(over_chev);
-            duetos::drivers::video::TrayFlyoutSetHover(over_chev);
+            duetos::drivers::video::TaskbarChevronSetHover(over_chev && on == OverlaySurface::Taskbar);
+            duetos::drivers::video::TrayFlyoutSetHover(over_chev && on == OverlaySurface::Taskbar);
 
             // Click on the chevron toggles the flyout.
-            if (press_edge && !menu_handled && over_chev)
+            if (pressed_on(OverlaySurface::Taskbar) && over_chev)
             {
-                if (duetos::drivers::video::TrayFlyoutIsOpen())
-                {
-                    duetos::drivers::video::TrayFlyoutClose();
-                    SerialWrite("[ui] tray flyout close (chevron)\n");
-                }
-                else
+                if (!tray_was_open)
                 {
                     // Anchor the flyout's bottom edge against
                     // the chevron's top — the popup paints
@@ -5368,67 +5815,33 @@ void MouseReaderTask(void*)
                 }
                 menu_handled = true;
             }
-            // Click outside an open flyout dismisses it.
-            else if (press_edge && !menu_handled && duetos::drivers::video::TrayFlyoutIsOpen() &&
-                     !duetos::drivers::video::TrayFlyoutContains(cx, cy))
-            {
-                duetos::drivers::video::TrayFlyoutClose();
-                SerialWrite("[ui] tray flyout close (click outside)\n");
-            }
         }
 
         // START button (or 36px Concept D Start Orb on Duet Aero) opens / toggles Start Menu.
-        if (press_edge && !menu_handled && !drag.active)
+        if (pressed_on(OverlaySurface::Taskbar))
         {
             duetos::u32 sx = 0, sy = 0, sw = 0, sh = 0;
             duetos::drivers::video::TaskbarStartBounds(&sx, &sy, &sw, &sh);
             if (cx >= sx && cx < sx + sw && cy >= sy && cy < sy + sh)
             {
-                if (duetos::drivers::video::QuickLauncherIsOpen())
-                {
-                    duetos::drivers::video::QuickLauncherClose();
-                }
-                if (duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()))
-                {
-                    if (duetos::drivers::video::MenuIsOpen())
-                    {
-                        duetos::drivers::video::MenuClose();
-                    }
-                    duetos::drivers::video::AeroStartMenuToggle(sx);
-                    SerialWrite("[ui] aero-start toggle\n");
-                }
-                else if (duetos::drivers::video::MenuIsOpen())
-                {
-                    duetos::drivers::video::MenuClose();
-                }
-                else
-                {
-                    StartMenuRebuildAndOpen();
-                    SerialWrite("[ui] menu open\n");
-                }
+                StartMenuToggleLocked();
+                SerialWrite("[ui] start menu toggle (button)\n");
                 need_compose = true;
                 menu_handled = true;
             }
         }
 
-        // Search pill toggles the Aurora Quick-Search / Command Palette.
-        if (press_edge && !menu_handled && !drag.active)
+        // Search pill opens the Aurora Quick-Search / Command Palette.
+        if (pressed_on(OverlaySurface::Taskbar))
         {
             duetos::u32 qx = 0, qy = 0, qw = 0, qh = 0;
             duetos::drivers::video::TaskbarSearchBounds(&qx, &qy, &qw, &qh);
             if (qw > 0 && cx >= qx && cx < qx + qw && cy >= qy && cy < qy + qh)
             {
-                if (duetos::drivers::video::QuickLauncherIsOpen())
-                {
-                    duetos::drivers::video::QuickLauncherClose();
-                    SerialWrite("[ui] search pill -> quick-launcher close\n");
-                }
-                else
-                {
-                    CloseOverlaysForQuickLauncher();
-                    duetos::drivers::video::QuickLauncherOpen();
-                    SerialWrite("[ui] search pill -> quick-launcher open\n");
-                }
+                // (Open, it covers the screen: this press would be its own.)
+                CloseOverlaysForQuickLauncher();
+                duetos::drivers::video::QuickLauncherOpen();
+                SerialWrite("[ui] search pill -> quick-launcher open\n");
                 need_compose = true;
                 menu_handled = true;
             }
@@ -5440,7 +5853,7 @@ void MouseReaderTask(void*)
         // restores the snapshotted state. Tab-click + START
         // clicks already consumed earlier presses, so this
         // hit-test runs on the residual press_edge stream.
-        if (press_edge && !menu_handled && !drag.active)
+        if (pressed_on(OverlaySurface::Taskbar))
         {
             duetos::u32 dx = 0, dy = 0, dw = 0, dh = 0;
             duetos::drivers::video::TaskbarShowDesktopBounds(&dx, &dy, &dw, &dh);
@@ -5459,7 +5872,7 @@ void MouseReaderTask(void*)
         // gesture than "raise window". Track click sets a
         // new `first` (page-back / page-forward / on-thumb).
         // On-thumb captures into sb_drag for follow-up motion.
-        if (press_edge && !menu_handled && !drag.active && !resize.active)
+        if (pressed_on(OverlaySurface::Desktop))
         {
             const auto sh = duetos::drivers::video::WindowTopmostAt(cx, cy);
             duetos::drivers::video::WindowScrollbarSurface s{};
@@ -5493,7 +5906,7 @@ void MouseReaderTask(void*)
         // through to title-bar drag-start. Handles the press
         // edge only — the motion + release branches further
         // down do the actual resize.
-        if (press_edge && !menu_handled && !drag.active && !resize.active)
+        if (pressed_on(OverlaySurface::Desktop))
         {
             const auto rh = duetos::drivers::video::WindowTopmostAt(cx, cy);
             if (rh != duetos::drivers::video::kWindowInvalid)
@@ -5524,7 +5937,7 @@ void MouseReaderTask(void*)
             }
         }
 
-        if (press_edge && !menu_handled && !drag.active && duetos::drivers::video::TaskbarContains(cx, cy))
+        if (pressed_on(OverlaySurface::Taskbar))
         {
             const duetos::u32 tab_hit = duetos::drivers::video::TaskbarTabAt(cx, cy);
             if (tab_hit != duetos::drivers::video::kWindowInvalid)
@@ -5577,17 +5990,27 @@ void MouseReaderTask(void*)
             }
         }
 
-        if (press_edge && menu_handled && !composed_this_iter)
+        if (press_edge && menu_handled)
         {
-            duetos::drivers::video::CursorHide();
-            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-            duetos::drivers::video::CursorShow();
-            composed_this_iter = true;
+            need_compose = true;
         }
-        else if (press_edge && !drag.active && !menu_handled)
+        if (pressed_on(OverlaySurface::Desktop))
         {
             const auto hit = duetos::drivers::video::WindowTopmostAt(cx, cy);
-            if (hit != duetos::drivers::video::kWindowInvalid)
+            const bool on_frame = hit != duetos::drivers::video::kWindowInvalid &&
+                                  (duetos::drivers::video::WindowPointInTitle(hit, cx, cy) ||
+                                   duetos::drivers::video::WindowPointInCloseBox(hit, cx, cy) ||
+                                   duetos::drivers::video::WindowPointInMaxBox(hit, cx, cy) ||
+                                   duetos::drivers::video::WindowPointInMinBox(hit, cx, cy) ||
+                                   duetos::drivers::video::DesktopWindowPointInTabAddBox(hit, cx, cy));
+            // The second press of a double-click on a dialog's button, a menu
+            // item or a window that has closed is not for the window that is
+            // under the pointer now.
+            const bool counts = press_series.ReachesWindow(on_frame, duetos::drivers::video::WindowPublicHandle(hit));
+            // A press on a title bar ends here: when it closes the window, the
+            // one behind it must not get the same press below.
+            menu_handled = on_frame || !counts;
+            if (counts && hit != duetos::drivers::video::kWindowInvalid)
             {
                 if (duetos::drivers::video::WindowPointInCloseBox(hit, cx, cy))
                 {
@@ -5601,6 +6024,7 @@ void MouseReaderTask(void*)
                     // and "closed Calculator" should mean "the
                     // window is gone for now," not "Calculator
                     // is unrecoverable for this session."
+                    menu_handled = true;
                     if (duetos::drivers::video::WindowOwnerPid(hit) > 0)
                     {
                         constexpr duetos::u32 kWmClose = 0x0010;
@@ -5622,6 +6046,7 @@ void MouseReaderTask(void*)
                 else if (duetos::drivers::video::WindowPointInMaxBox(hit, cx, cy))
                 {
                     // Toggle: max → restore, restore → max.
+                    menu_handled = true;
                     if (duetos::drivers::video::WindowIsMaximized(hit))
                     {
                         duetos::drivers::video::WindowRestore(hit);
@@ -5638,11 +6063,13 @@ void MouseReaderTask(void*)
                 }
                 else if (duetos::drivers::video::DesktopWindowPointInTabAddBox(hit, cx, cy))
                 {
+                    menu_handled = true;
                     (void)duetos::drivers::video::DesktopWindowTabGroupAttachNext(hit);
                     SerialWrite("[ui] tab-stack add\n");
                 }
                 else if (duetos::drivers::video::WindowPointInMinBox(hit, cx, cy))
                 {
+                    menu_handled = true;
                     duetos::drivers::video::WindowMinimize(hit);
                     duetos::drivers::video::AltTabHudMarkMinimized(duetos::drivers::video::WindowPublicHandle(hit),
                                                                    true);
@@ -5658,6 +6085,7 @@ void MouseReaderTask(void*)
                     const bool in_title = duetos::drivers::video::WindowPointInTitle(hit, cx, cy);
                     if (in_title)
                     {
+                        menu_handled = true;
                         if (duetos::drivers::video::DesktopWindowTabStripClick(hit, cx, cy))
                         {
                             need_compose = true;
@@ -5841,19 +6269,29 @@ void MouseReaderTask(void*)
                             : "bottom (drag-snap)\n");
         }
 
+        // A press that a block above acted on is the shell's until the button
+        // comes up, the close box of a window that is gone by now included. What
+        // is left of the presses on the desktop layer goes to the window below.
+        if (press_edge && menu_handled)
+        {
+            pointer.left.shell = true;
+        }
+
         // Mouse-message routing to PE windows. Posts
         // WM_MOUSEMOVE / WM_LBUTTONDOWN / WM_LBUTTONUP to the
         // topmost PE window under the cursor — unless a
         // window has SetCapture'd the mouse, in which case
         // events always go to the captured window regardless
-        // of cursor location. Skipped in the obvious
-        // compositor-owned states (menu open, mid-drag, over
-        // the taskbar / calendar). Close-box presses on a PE
-        // re-route to WM_CLOSE (already handled below).
-        if (!drag.active && !menu_handled && !duetos::drivers::video::AltTabHudIsOpen() &&
-            !duetos::drivers::video::QuickLauncherIsOpen() && !duetos::drivers::video::TaskbarContains(cx, cy) &&
-            !duetos::drivers::video::MenuIsOpen() && !duetos::drivers::video::CalendarContains(cx, cy) &&
-            !duetos::drivers::video::VolumeFlyoutContains(cx, cy) && !duetos::drivers::video::VolumeFlyoutIsDragging())
+        // of cursor location. What they get is what `pointer`
+        // leaves them (overlay_order.h): a press and its release
+        // when it landed on the window's body, wherever the pointer
+        // is by then; moves while they hold a button or nothing
+        // covers them; the wheel when nothing covers them.
+        // Close-box presses on a PE re-route to WM_CLOSE (already
+        // handled above).
+        const bool moves_reach_below = pointer.BelowSeesMoves();
+        const bool wheel_reaches_below = p.dz != 0 && pointer.BelowSeesWheel();
+        if (moves_reach_below || wheel_reaches_below)
         {
             const auto captured = duetos::drivers::video::WindowGetCapture();
             const auto pe_hit = (captured != duetos::drivers::video::kWindowInvalid)
@@ -5882,18 +6320,19 @@ void MouseReaderTask(void*)
                 const duetos::u64 lparam = (static_cast<duetos::u64>(client_x) & 0xFFFF) |
                                            ((static_cast<duetos::u64>(client_y) & 0xFFFF) << 16);
                 duetos::u64 wparam = 0;
-                if (left_down)
+                // A button another surface holds is not down for this window.
+                if (left_down && pointer.left.Below())
                     wparam |= kMkLButton;
-                if (right_down)
+                if (right_down && pointer.right.Below())
                     wparam |= kMkRButton;
                 // WM_MOUSEMOVE on every packet that actually
                 // moved — dx/dy are signed byte deltas in
                 // the PS/2 packet.
-                if (p.dx != 0 || p.dy != 0)
+                if (moves_reach_below && (p.dx != 0 || p.dy != 0))
                 {
                     duetos::drivers::video::WindowPostMessage(pe_hit, kWmMouseMove, wparam, lparam);
                 }
-                if (press_edge)
+                if (press_edge && pointer.left.Below())
                 {
                     // Double-click detection: two press edges
                     // within ~500ms (50 ticks @ 100Hz) at the
@@ -5924,15 +6363,15 @@ void MouseReaderTask(void*)
                         s_last_click_y = cy;
                     }
                 }
-                if (release_edge)
+                if (release_edge && pointer.left.Below())
                 {
                     duetos::drivers::video::WindowPostMessage(pe_hit, kWmLButtonUp, wparam, lparam);
                 }
-                if (right_press)
+                if (right_press && pointer.right.Below())
                 {
                     duetos::drivers::video::WindowPostMessage(pe_hit, kWmRButtonDown, wparam, lparam);
                 }
-                if (right_release)
+                if (right_release && pointer.right.Below())
                 {
                     duetos::drivers::video::WindowPostMessage(pe_hit, kWmRButtonUp, wparam, lparam);
                     // Win32 WM_CONTEXTMENU contract: posted on
@@ -5949,7 +6388,7 @@ void MouseReaderTask(void*)
                     SerialWrite("\n");
                 }
             }
-            else if (pe_hit != duetos::drivers::video::kWindowInvalid && press_edge)
+            else if (pe_hit != duetos::drivers::video::kWindowInvalid && press_edge && pointer.left.Below())
             {
                 // Native-window double-click dispatch. Only
                 // fires on press_edge for owner_pid == 0
@@ -6002,7 +6441,7 @@ void MouseReaderTask(void*)
             // The dispatcher fans out: PE windows get
             // WM_MOUSEWHEEL posted; native windows invoke their
             // registered WindowWheelFn handler.
-            if (p.dz != 0 && pe_hit != duetos::drivers::video::kWindowInvalid)
+            if (wheel_reaches_below && pe_hit != duetos::drivers::video::kWindowInvalid)
             {
                 duetos::i32 dz = p.dz;
                 if (dz > 8)
@@ -6014,9 +6453,9 @@ void MouseReaderTask(void*)
                 const duetos::i32 client_x = static_cast<duetos::i32>(cx) - static_cast<duetos::i32>(wx) - 2;
                 const duetos::i32 client_y = static_cast<duetos::i32>(cy) - static_cast<duetos::i32>(wy) - 22 - 2;
                 duetos::u64 mk = 0;
-                if (left_down)
+                if (left_down && pointer.left.Below())
                     mk |= 0x0001U;
-                if (right_down)
+                if (right_down && pointer.right.Below())
                     mk |= 0x0002U;
                 // Modifiers come from the kbd-reader's last
                 // published state. Wheel handlers branch on
@@ -6140,30 +6579,37 @@ void MouseReaderTask(void*)
             duetos::drivers::video::CursorShow();
             composed_this_iter = true;
         }
-        else if (!menu_handled && !duetos::drivers::video::AltTabHudIsOpen() &&
-                 !duetos::drivers::video::QuickLauncherIsOpen())
+
+        // The widget table and the native apps, under the same rule: the mask
+        // they get has only the buttons whose press was theirs, so a button
+        // the shell or an overlay holds is never one going down on an app, and
+        // an app that holds one always gets its release.
+        // Never against a press these consumers still hold from the other line
+        // (possible only when the sign-in gate swallowed its cancel packet):
+        // the packet is withheld and the next one cancels first.
+        if ((moves_reach_below || line_arbiter.apps.Held()) && !apps_served && !line_arbiter.apps.NeedsCancel(p.source))
         {
-            // Non-drag path: route clicks + motion through the
-            // widget table as before. Only reachable when the
-            // cursor is NOT pinning a window move; this keeps
-            // the button widget inert during drag, matching
-            // Windows' "modal drag" semantics.
-            // Never against a press these consumers still hold from the other
-            // line (possible only when the login gate swallowed its cancel
-            // packet): the packet is withheld and the next one cancels first.
-            if (!apps_served && !line_arbiter.apps.NeedsCancel(p.source))
-            {
-                route_to_apps(p.buttons, buttons_eff);
-                line_arbiter.apps.Deliver(p.source, p.buttons);
-            }
+            // apps_buttons keeps out a press the apps were never told of (any
+            // button); `pointer` keeps out one that another surface or the
+            // shell has, a second press of a series on something else included.
+            duetos::u8 app_mask = apps_buttons;
+            if (!pointer.left.Below())
+                app_mask &= static_cast<duetos::u8>(~duetos::drivers::input::kMouseButtonLeft);
+            if (!pointer.right.Below())
+                app_mask &= static_cast<duetos::u8>(~duetos::drivers::input::kMouseButtonRight);
+            route_to_apps(app_mask, app_mask);
+            line_arbiter.apps.Deliver(p.source, app_mask);
         }
 
         // Single change-gated recompose for open overlays, hover transitions,
         // or deferred non-press updates (wheel volume, outside-flyout close).
+        // Last, and only when nothing else composed: a click in Settings
+        // changed the resolution, and the new surface holds no frame.
         if (!drag.active && !composed_this_iter &&
             (need_compose || alt_tab_hover_changed || quick_hover_changed || aero_start_hover_changed ||
-             top_strip_hover_changed || snap_grid_hover_changed || osk_hover_changed ||
-             (duetos::drivers::video::MenuIsOpen() && menu_hover_changed) || icon_hover_changed))
+             duet_start_hover_changed || top_strip_hover_changed || snap_grid_hover_changed || osk_hover_changed ||
+             (duetos::drivers::video::MenuIsOpen() && menu_hover_changed) || icon_hover_changed || tooltip_dropped ||
+             duetos::apps::settings::SettingsDisplayTrialFrameDue()))
         {
             duetos::drivers::video::CursorHide();
             duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
@@ -6194,6 +6640,7 @@ void MouseReaderTask(void*)
             bool guard_on = false, wg_on = false, vtd_on = false;
             SyncControlCenterTelemetryOutsideLock(&guard_on, &wg_on, &vtd_on);
             duetos::drivers::video::CompositorLock();
+            CloseOverlaysForQuickLauncher();
             ApplyControlCenterStatusLocked(guard_on, wg_on, vtd_on);
             duetos::drivers::video::ControlCenterOpen(cc_open_pill_x, cc_open_pill_y, false);
             duetos::drivers::video::CursorHide();
@@ -6204,6 +6651,10 @@ void MouseReaderTask(void*)
         if (cc_mouse_action.IsValid())
         {
             ExecuteControlCenterAction(cc_mouse_action);
+        }
+        if (duet_start_mouse_action.IsValid())
+        {
+            ExecuteQuickLaunchActionOnItsLine(duet_start_mouse_action, duet_start_mouse_remote);
         }
         if (aero_start_mouse_action.IsValid())
         {
@@ -6230,69 +6681,75 @@ void MouseReaderTask(void*)
     }
 }
 
-// Win32 timer ticker: walks the per-window timer table every
-// scheduler tick and posts WM_TIMER under the compositor lock.
-// Doubles as the 100 Hz driver for `WindowAnimateStepAll` — the
-// min / max / restore / snap tweens advance one step per call
-// here (the only path in the kernel that runs at 100 Hz under
-// the compositor lock). When a tween is actively stepping, the
-// task forces a `DesktopCompose` so the user sees the motion;
-// the 1 Hz `UiTickerTask`'s cadence is too coarse to render
-// a ~100 ms transition smoothly.
+// Win32 timer ticker: posts WM_TIMER and drives everything else on the
+// desktop that moves between composes - window tweens, the quake-console
+// slide, the tooltip delay, the caret blink and, with `motion=on`, the
+// wallpaper. It sleeps until the earliest deadline among them
+// (WindowCadenceNextDue, and SettingsDisplayTrialNextDue for a resolution on
+// trial) and is woken when an earlier one is armed, so an idle desktop costs
+// one wake-up a second. Everything it calls takes the current tick: the number
+// of passes says nothing about time.
 void WinTimerTickerTask(void*)
 {
     auto desktop_bg = []() { return duetos::drivers::video::ThemeCurrent().desktop_bg; };
-    // Wallpaper motion runs at ~25 FPS nominal. This task fires every
-    // 10 ms (SchedSleepTicks(1) = 1 scheduler tick = 10 ms); every 4th
-    // call is 40 ms ≈ 25 FPS nominal. Effective FPS depends on how long
-    // each DesktopCompose takes (~25-30 ms on VBox, so effective ~8 Hz);
-    // on QEMU/real-HW DesktopCompose is faster and you get closer to the
-    // 25 Hz nominal. Previously kWallpaperSubDiv was 7 which targeted
-    // 14 Hz but VBox delivered 4 Hz — slideshow territory. Drop to 4.
-    static u32 s_wallpaper_sub = 0;
-    static constexpr u32 kWallpaperSubDiv = 4; // 10 ms × 4 = 40 ms ≈ 25 FPS nominal
+    // Longest sleep. Every deadline is armed with a wake-up, so this only
+    // bounds the damage of a path that changes state without the lock.
+    constexpr duetos::u64 kMaxSleepTicks = duetos::drivers::video::kUiTicksPerSecond;
+    constexpr duetos::u64 kWallpaperFrameTicks = 4; // 25 FPS
+    duetos::u64 wallpaper_due = 0;
     for (;;)
     {
-        duetos::sched::SchedSleepTicks(1);
         duetos::drivers::video::CompositorLock();
-        duetos::drivers::video::WindowTimerTick();
-        const bool anim_stepped = duetos::drivers::video::WindowAnimateStepAll();
-
-        // Advance ambient wallpaper motion at ~15 FPS. WallpaperTick()
-        // updates arc rotation, pulse, and topo drift phases then marks
-        // dirty rects. Skip during the login gate (LoginRepaint owns the
-        // framebuffer) and in TTY mode (no wallpaper is painted there).
-        const bool gate_active =
-            duetos::core::LoginIsActive() && duetos::core::LoginCurrentMode() == duetos::core::LoginMode::Gui;
-        const bool is_tty = duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty;
-        bool wallpaper_ticked = false;
-        if (!gate_active && !is_tty)
+        // A resolution on trial goes back from here when nobody confirmed
+        // it. Not from the UI ticker alone: that task does disk work before
+        // it reaches the display, this one takes no lock but this one.
+        // Outside a compose pass, as the switch requires.
+        const bool trial_returned = duetos::apps::settings::SettingsDisplayTrialTick();
+        // The keep line of a trial counts its seconds down. Nothing else
+        // composes while the pointer rests, so it asks for its frames here.
+        const bool trial_frame_due = duetos::apps::settings::SettingsDisplayTrialFrameDue();
+        const bool desktop_visible = duetos::drivers::video::DesktopOwnsScreen();
+        const duetos::u64 now = duetos::sched::SchedNowTicks();
+        bool compose = duetos::drivers::video::WindowCadenceStep(now, desktop_visible);
+        const bool wallpaper_moves = desktop_visible && duetos::drivers::video::ThemeMotionRequested();
+        if (wallpaper_moves && now >= wallpaper_due)
         {
-            if (++s_wallpaper_sub >= kWallpaperSubDiv)
+            wallpaper_due = duetos::drivers::video::UiNextDeadline(now, wallpaper_due, kWallpaperFrameTicks);
+            // False while the wallpaper on screen has nothing that moves.
+            compose = duetos::drivers::video::WallpaperTick() || compose;
+        }
+        if (desktop_visible && (compose || trial_returned || trial_frame_due))
+        {
+            // No CursorHide around it: DesktopCompose puts the pointer into the
+            // frame, and hiding it would publish each frame without one.
+            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+        }
+        else if (trial_returned)
+        {
+            // The new surface holds no frame yet and the desktop is not what
+            // is on it: whoever owns the screen paints it now.
+            if (duetos::core::LoginIsActive() && duetos::core::LoginCurrentMode() == duetos::core::LoginMode::Gui)
             {
-                s_wallpaper_sub = 0;
-                duetos::drivers::video::WallpaperTick();
-                wallpaper_ticked = true;
+                duetos::core::LoginRepaint();
+            }
+            else
+            {
+                const bool is_tty =
+                    duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty;
+                duetos::drivers::video::DesktopCompose(is_tty ? 0x00000000u : desktop_bg(), nullptr);
             }
         }
-
-        if (anim_stepped || wallpaper_ticked)
+        const duetos::u64 sequence = duetos::drivers::video::WindowCadenceSequence();
+        const duetos::u64 planned = duetos::sched::SchedNowTicks();
+        duetos::u64 due = duetos::drivers::video::WindowCadenceNextDue(planned, desktop_visible);
+        if (wallpaper_moves)
         {
-            // Skip recompose while the login gate owns the framebuffer or
-            // in TTY mode — desktop-only affordance.
-            //
-            // CursorHide/Show is no longer needed: DesktopCompose now
-            // paints the cursor sprite into the offscreen buffer via
-            // CursorOverlayInCompose, and cursor.cpp's DrawAt/RestoreAt
-            // call FramebufferInvalidateSnapshot to force-blit cursor's
-            // prior live-FB positions. Together these eliminate cursor
-            // flash entirely without ghosts, lag, or trails.
-            if (!gate_active && !is_tty)
-            {
-                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-            }
+            due = duetos::drivers::video::UiEarlier(due, wallpaper_due);
         }
+        due = duetos::drivers::video::UiEarlier(due, duetos::apps::settings::SettingsDisplayTrialNextDue());
         duetos::drivers::video::CompositorUnlock();
+        duetos::drivers::video::WindowCadenceWait(sequence,
+                                                  duetos::drivers::video::UiSleepTicks(planned, due, kMaxSleepTicks));
     }
 }
 

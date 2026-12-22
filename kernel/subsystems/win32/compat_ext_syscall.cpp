@@ -24,13 +24,16 @@
 #include "ipc/kevent.h"
 #include "ipc/kmutex.h"
 #include "ipc/kobject.h"
+#include "ipc/pipe_pool.h"
 #include "ipc/ksemaphore.h"
+#include "mm/kheap.h"
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "sched/sched.h"
 #include "subsystems/win32/custom.h"
 #include "subsystems/win32/file_iocp.h"
 #include "subsystems/win32/iocp_syscall.h"
+#include "subsystems/win32/named_pipe_syscall.h"
 #include "time/timekeeper.h"
 
 namespace duetos::subsystems::win32
@@ -51,6 +54,39 @@ constexpr i64 kI64Max = static_cast<i64>(~0ULL >> 1);
 // ---------------------------------------------------------------------
 // File ops
 // ---------------------------------------------------------------------
+
+u64 OpPipeState(core::Process* proc, u64 handle, u64 user_out, u64 user_buf, u64 cap)
+{
+    constexpr u32 kFileTypeDisk = 1;
+    constexpr u32 kFileTypeChar = 2;
+    constexpr u32 kFileTypePipe = 3;
+    if (user_out == 0)
+        return kFail;
+    // The pipe's bytes are copied under its lock, so they go through a kernel
+    // buffer; most callers only ask for the state and do not need one.
+    const u32 peek_cap = user_buf == 0 ? 0 : static_cast<u32>(cap < ipc::kPipeBufBytes ? cap : ipc::kPipeBufBytes);
+    u8* staging = nullptr;
+    if (peek_cap != 0)
+    {
+        staging = static_cast<u8*>(mm::KMalloc(peek_cap));
+        if (staging == nullptr)
+            return kFail;
+    }
+    fs::routing::HandleStreamState state{};
+    bool ok = fs::routing::StreamStateForProcess(proc, handle, staging, peek_cap, &state);
+    if (ok && state.pipe_copied != 0)
+        ok = mm::CopyToUser(reinterpret_cast<void*>(user_buf), staging, state.pipe_copied);
+    if (staging != nullptr)
+        mm::KFree(staging);
+    if (!ok)
+        return kFail;
+    using Kind = fs::routing::HandleStreamState::Kind;
+    const u32 out[4] = {
+        state.kind == Kind::Pipe ? kFileTypePipe : (state.kind == Kind::Terminal ? kFileTypeChar : kFileTypeDisk),
+        (state.pipe_write_end ? kWin32ExtPipeWriteEnd : 0) | (state.pipe_other_gone ? kWin32ExtPipeOtherGone : 0),
+        state.pipe_available, state.pipe_copied};
+    return mm::CopyToUser(reinterpret_cast<void*>(user_out), out, sizeof(out)) ? 0 : kFail;
+}
 
 u64 OpFileSeek64(core::Process* proc, u64 handle, u64 user_inout, u64 whence)
 {
@@ -305,6 +341,8 @@ u32 KlidForLayout(drivers::input::KeyboardLayout layout)
         // Not a shipped Windows layout; MSKLC-style custom KLID over
         // the en-US language id.
         return 0xA0000409u;
+    case KeyboardLayout::ES:
+        return 0x0000040Au; // es-ES
     case KeyboardLayout::US:
     default:
         return 0x00000409u; // en-US
@@ -543,6 +581,32 @@ void DoWin32ExtOp(arch::TrapFrame* frame)
     case kWin32ExtFileIocpComplete:
         frame->rax = FileIocpComplete(proc, frame->rsi, frame->rdx, frame->r10, static_cast<u32>(frame->r8));
         return;
+    case kWin32ExtPipeState:
+        frame->rax = OpPipeState(proc, frame->rsi, frame->rdx, frame->r10, frame->r8);
+        return;
+    case kWin32ExtNamedPipeDisconnect:
+        frame->rax = fs::routing::NamedPipeDisconnectForProcess(proc, frame->rsi) ? 0 : kFail;
+        return;
+    case kWin32ExtNamedPipeListed:
+    {
+        const ipc::NamedPipeAvailability state = NamedPipeQueryForProcess(proc, frame->rsi, frame->rdx);
+        frame->rax = state == ipc::NamedPipeAvailability::Missing ? kFail
+                     : state == ipc::NamedPipeAvailability::Busy  ? 1
+                                                                  : 0;
+        return;
+    }
+    case kWin32ExtPipeFlush:
+    {
+        const i64 rv = fs::routing::PipeFlushForProcess(proc, frame->rsi);
+        frame->rax = rv == ipc::kPipeErrBrokenPipe ? 1 : rv == 0 ? 0 : kFail;
+        return;
+    }
+    case kWin32ExtFileDuplicate:
+    {
+        const u64 duplicate = fs::routing::DuplicateForChild(proc, frame->rsi, proc);
+        frame->rax = (duplicate != 0) ? duplicate : kFail;
+        return;
+    }
     default:
         frame->rax = kFail;
         return;

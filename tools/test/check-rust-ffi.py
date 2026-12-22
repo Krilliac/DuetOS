@@ -64,6 +64,7 @@ SCALAR_SAFE_EXPORTS = frozenset(
         "DUETFS_KIND_FILE",
         "DUETFS_KIND_UNUSED",
         "DUETFS_ROOT_NODE_ID",
+        "duetfs_forget_mounts",
         "duetos_ntfs_decode_mft_record_size",
     }
 )

@@ -113,6 +113,11 @@ inline bool QuotaIsOverInodeSoft(const QuotaEntry& entry)
 [[nodiscard]] QuotaStatus QuotaSetLimit(u32 volume_id, u32 uid, u64 block_soft, u64 block_hard, u64 inode_soft,
                                         u64 inode_hard);
 
+/// Re-arm the soft-limit grace timers of `(volume_id, uid)` at saved
+/// deadlines, in the caller's ticks. A zero deadline, or usage at or below the
+/// soft limit, leaves that timer alone. `NotTracked` without an entry.
+[[nodiscard]] QuotaStatus QuotaRestoreGrace(u32 volume_id, u32 uid, u64 block_deadline, u64 inode_deadline);
+
 /// Snapshot the quota entry for `(volume_id, uid)` into `*out`.
 /// Returns `InvalidArg` if `out == nullptr`, or `NotTracked` if either the
 /// volume or the `(volume_id, uid)` entry is not tracked.
@@ -148,6 +153,14 @@ u32 QuotaEntryCount();
 /// zero mutation. Clears active/expired grace deadlines when usage drops to or
 /// below the configured soft limit.
 [[nodiscard]] QuotaStatus QuotaRelease(u32 volume_id, u32 uid, u64 sub_blocks, u64 sub_inodes);
+
+/// `QuotaRelease` for a caller that cannot know how much of its refund was ever
+/// charged (a file older than the quota), under one lock hold: `exact_blocks` is
+/// released in full or nothing is (`UnderflowBlocked`), then up to
+/// `capped_blocks` / `capped_inodes` of what the uid is still charged. A uid
+/// without an entry has nothing capped to get back and returns `Ok`.
+[[nodiscard]] QuotaStatus QuotaReleaseCapped(u32 volume_id, u32 uid, u64 exact_blocks, u64 capped_blocks,
+                                             u64 capped_inodes);
 
 /// Atomic UID ownership transfer (for `chown`). Volume totals are unchanged.
 /// Validates source balance (`UnderflowBlocked`), destination entry slot

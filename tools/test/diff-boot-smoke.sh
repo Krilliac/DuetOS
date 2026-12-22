@@ -145,6 +145,10 @@ CANON_TAGS='smoke|boot|panic|panic-summary|health|bringup-tail|string-selftest|h
 #      The klog line is split out and the sentinel is rejoined with the
 #      next line, unless that line starts a new stamp or sentinel (the
 #      fragment then stands alone, e.g. a `duet$ ` prompt).
+#      A boot marker (`[boot] >>> Name`) is one write too, newline included,
+#      and gets the same treatment whatever stands in front of it:
+#        [guard] [boot] >>> SmokeProfileSleepAndExit
+#        ALLOW kind=pe ...
 #   2. A guarded sentinel can start while an unguarded writer is mid-line,
 #      gluing that writer's fragment in front of it:
 #        0xffffffff8954c810[smoke] sleeping ticks=0x64
@@ -159,6 +163,7 @@ untangle_serial() {
         BEGIN {
             tag = "\\[(" ENVIRON["CANON_TAGS"] ")\\]"
             stamp = "\\[t[=~][0-9]+(\\.[0-9]+)?ms\\]"
+            whole = stamp "|\\[boot\\] (>>>|<<<) "
             carry = ""
         }
         function emit(s) {
@@ -176,7 +181,7 @@ untangle_serial() {
             }
             buf = carry $0
             carry = ""
-            if (match(buf, stamp) && RSTART > 1) {
+            if (match(buf, whole) && RSTART > 1) {
                 carry = substr(buf, 1, RSTART - 1)
                 emit(substr(buf, RSTART))
                 next

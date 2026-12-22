@@ -11,7 +11,7 @@
  *     - its own recursive `sched::Mutex` (tagged `kLockClassFat32`),
  *     - its own tear-free seqlock lock-owner breadcrumb `(tid, acquire_rip)`,
  *     - its own direct-mapped 4 KiB I/O staging buffer `io_scratch[4096]`,
- *     - its own single-sector FAT cache with atomic generation invalidation,
+ *     - its own one-window (4 KiB) FAT cache with atomic generation invalidation,
  *     - its own free-cluster allocation rover hint.
  *   A separate tiny `g_mount_table_mutex` (`Fat32MountGuard`,
  *   `kLockClassFat32Mount`) and `g_mount_lock.io_scratch[4096]` protect ONLY
@@ -101,7 +101,7 @@ constinit u32 g_volume_count = 0;
 constinit u64 g_next_mount_incarnation = 0;
 #endif
 
-// Per-volume single-entry FAT sector cache. Protected for writes by that
+// Per-volume cache of one FAT window (ReadFatWindow). Protected for writes by that
 // volume's mutex; invalidated in O(1) via an atomic generation counter so
 // mount/format/shutdown paths can drop stale entries without taking the
 // volume mutex.
@@ -112,7 +112,8 @@ struct FatSectorCache
     u64 mount_incarnation = 0;
     u32 block_handle = 0;
     u32 block_generation = 0;
-    u64 lba = 0;
+    u64 first = 0;   // offset in the FAT of the first cached sector
+    u32 sectors = 0; // cached sectors
     u32 sector_bytes = 0;
     u8 data[internal::kScratchBytes] = {};
 };
@@ -591,19 +592,6 @@ bool ReadSectorInto(u32 handle, u64 lba, u8* dst)
     return drivers::storage::BlockDeviceRead(handle, lba, 1, dst) == 0;
 }
 
-bool ReadCluster(const Volume& v, u32 cluster)
-{
-    if (cluster < 2 || !ValidateGeometry(v, kScratchBytes))
-        return false;
-    // A chain link past the BPB-declared volume may still be on the device:
-    // never read (and so never write back) a cluster outside the volume.
-    if ((u64(v.total_sectors) - v.data_start_sector) / v.sectors_per_cluster + 2u <= cluster)
-        return false;
-    u8* const scratch = g_volume_locks[ResolveVolumeSlot(&v)].io_scratch;
-    const u64 lba = v.data_start_sector + u64(cluster - 2) * v.sectors_per_cluster;
-    return VolumeBlockRead(v, lba, v.sectors_per_cluster, scratch) == 0;
-}
-
 namespace
 {
 
@@ -612,7 +600,7 @@ namespace
 // copy (*out untouched). Caller holds `v`'s volume guard.
 bool ReadFatRaw(const Volume& v, u32 cluster, u32* out)
 {
-    if (!ValidateGeometry(v, kScratchBytes))
+    if (!ValidateGeometry(v))
         return false;
     if (!VolumeBlockGenerationMatches(v))
         return false;
@@ -627,37 +615,34 @@ bool ReadFatRaw(const Volume& v, u32 cluster, u32* out)
     // from data sectors: refuse it instead (mirrors WriteFatEntry).
     if (sec_off >= v.fat_size_sectors)
         return false;
-    const u64 lba = v.reserved_sectors + sec_off;
 
     VolumeLockState& state = g_volume_locks[ResolveVolumeSlot(&v)];
     FatSectorCache& cache = state.fat_cache;
     const u64 cur_gen = AtomicLoadAcquire(&cache.gen);
 
     if (cache.cached_gen == cur_gen && cache.mount_incarnation == v.mount_incarnation &&
-        cache.block_handle == v.block_handle && cache.block_generation == v.block_generation && cache.lba == lba &&
-        cache.sector_bytes == v.bytes_per_sector)
+        cache.block_handle == v.block_handle && cache.block_generation == v.block_generation &&
+        cache.sector_bytes == v.bytes_per_sector && sec_off >= cache.first && sec_off - cache.first < cache.sectors)
     {
-        *out = LeU32(cache.data + byte_in_sec) & 0x0FFFFFFFu;
+        *out = LeU32(cache.data + (sec_off - cache.first) * v.bytes_per_sector + byte_in_sec) & 0x0FFFFFFFu;
         return true;
     }
 
-    if (VolumeBlockRead(v, lba, 1, state.io_scratch) != 0)
+    u64 first = 0;
+    const u32 sectors = ReadFatWindow(v, sec_off, state.io_scratch, &first);
+    if (sectors == 0)
         return false;
 
-    const u32 cache_bytes = (v.bytes_per_sector <= kScratchBytes) ? v.bytes_per_sector : kScratchBytes;
-#ifdef DUETOS_HOST_TEST
-    std::memcpy(cache.data, state.io_scratch, cache_bytes);
-#else
-    memcpy(cache.data, state.io_scratch, cache_bytes);
-#endif
+    CopyBytes(cache.data, state.io_scratch, u64(sectors) * v.bytes_per_sector);
     cache.mount_incarnation = v.mount_incarnation;
     cache.block_handle = v.block_handle;
     cache.block_generation = v.block_generation;
-    cache.lba = lba;
+    cache.first = first;
+    cache.sectors = sectors;
     cache.sector_bytes = v.bytes_per_sector;
-    cache.cached_gen = (cache_bytes == v.bytes_per_sector && AtomicLoadAcquire(&cache.gen) == cur_gen) ? cur_gen : 0u;
+    cache.cached_gen = AtomicLoadAcquire(&cache.gen) == cur_gen ? cur_gen : 0u;
 
-    *out = LeU32(state.io_scratch + byte_in_sec) & 0x0FFFFFFFu;
+    *out = LeU32(cache.data + (sec_off - first) * v.bytes_per_sector + byte_in_sec) & 0x0FFFFFFFu;
     return true;
 }
 
@@ -671,7 +656,7 @@ u32 ReadFatEntry(const Volume& v, u32 cluster)
 
 FatLink ReadFatLink(const Volume& v, u32 cluster, u32* out_next)
 {
-    if (!ValidateGeometry(v, kScratchBytes))
+    if (!ValidateGeometry(v))
         return FatLink::Error;
     // Data clusters are [2, cluster_end); ValidateGeometry bounds the count
     // to 28 bits, so cluster_end never reaches the 0x0FFFFFF7 bad mark.
@@ -808,7 +793,7 @@ bool ParseAndValidateBpb(u32 block_handle, u32 expected_gen, Volume& v, u8* scra
 
     const u32 dev_sector_size = drivers::storage::BlockDeviceSectorSize(block_handle);
     const u64 dev_sector_count = drivers::storage::BlockDeviceSectorCount(block_handle);
-    if (dev_sector_size < kMinSectorBytes || dev_sector_size > kScratchBytes || !IsPowerOfTwo(dev_sector_size))
+    if (dev_sector_size < kMinSectorBytes || dev_sector_size > kMaxSectorBytes || !IsPowerOfTwo(dev_sector_size))
     {
         if (fail_msg_out != nullptr)
             *fail_msg_out = "probe: unsupported block-device sector size";
@@ -851,7 +836,7 @@ bool ParseAndValidateBpb(u32 block_handle, u32 expected_gen, Volume& v, u8* scra
         return false;
     }
 
-    const GeometryStatus geom = CheckGeometry(v, kScratchBytes);
+    const GeometryStatus geom = CheckGeometry(v);
     if (geom != GeometryStatus::Ok)
     {
         if (fail_msg_out != nullptr)
@@ -884,6 +869,9 @@ void LogEntry(const DirEntry& e)
     HostSerialWriteHex(static_cast<u64>(e.attributes));
     HostSerialWriteFatAttr(static_cast<u64>(e.attributes));
 #else
+    // A directory listing of the user's files: trace only.
+    if (!::duetos::core::SerialTraceEnabled())
+        return;
     using arch::SerialWrite;
     using arch::SerialWriteHex;
     SerialWrite("[fs/fat32]   - ");
@@ -910,6 +898,14 @@ bool Fat32VolumeIsReadOnly(const Volume* v)
     if (!VolumeIsLiveLocked(v))
         return true;
     return v->read_only;
+}
+
+bool Fat32VolumeMountedReadOnly(const Volume* v)
+{
+    if (v == nullptr)
+        return false;
+    Fat32VolumeGuard guard(v);
+    return VolumeIsLiveLocked(v) && v->mounted_read_only;
 }
 
 u64 Fat32VolumeMountIncarnation(const Volume* v)
@@ -1070,7 +1066,10 @@ bool ProbeImpl(u32 block_handle, u32* out_index, bool run_selection, bool requir
                     ForgetUsedSlotLocked(i, /*allow_disk_reap=*/false);
                     continue;
                 }
-                if (g_volumes[i].read_only == want_read_only)
+                // Compare the mode it was mounted in: a writable volume that
+                // was stopped later (Fat32LatchShared, the shutdown freeze) is
+                // still this device's mount, never to be doubled.
+                if (g_volumes[i].mounted_read_only == want_read_only)
                 {
                     adopted_slot = i;
                     adopted_incarnation = g_volumes[i].mount_incarnation;
@@ -1108,6 +1107,7 @@ bool ProbeImpl(u32 block_handle, u32* out_index, bool run_selection, bool requir
                     else
                     {
                         v.read_only = want_read_only;
+                        v.mounted_read_only = want_read_only;
                         v.mount_incarnation = AtomicBumpNonZeroGen(&g_next_mount_incarnation);
                         g_volume_locks[slot].alloc_rover = 2;
                         Fat32InvalidateFatCache(&v);
@@ -1565,7 +1565,7 @@ bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index)
                 ForgetUsedSlotLocked(i, /*allow_disk_reap=*/false);
                 continue;
             }
-            if (i >= 1u && g_volumes[i].read_only)
+            if (i >= 1u && g_volumes[i].mounted_read_only)
             {
                 mounted_slot = i;
                 outcome = Outcome::AlreadyMounted;
@@ -1597,6 +1597,7 @@ bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index)
                 else
                 {
                     v.read_only = true;
+                    v.mounted_read_only = true;
                     v.mount_incarnation = AtomicBumpNonZeroGen(&g_next_mount_incarnation);
                     g_volume_locks[slot].alloc_rover = 2;
                     Fat32InvalidateFatCache(&v);
@@ -2023,6 +2024,16 @@ void ForgetUsedSlotLocked(u32 i, bool allow_disk_reap)
 
 } // namespace
 
+void internal::Fat32RetireForFormatLocked(u32 block_handle)
+{
+    for (u32 i = 0; i < kMaxVolumes; ++i)
+    {
+        if (AtomicLoadRelaxed(&g_volume_used[i]) && g_volumes[i].block_handle == block_handle &&
+            !g_volumes[i].mounted_read_only)
+            ForgetUsedSlotLocked(i, /*allow_disk_reap=*/false);
+    }
+}
+
 bool Fat32ForgetVolume(u32 block_handle)
 {
     Fat32MountGuard guard;
@@ -2059,10 +2070,41 @@ bool Fat32ForgetVolumeAt(u32 index)
     if (index == 0 || index >= kMaxVolumes)
         return false;
     Fat32MountGuard guard;
-    if (!AtomicLoadRelaxed(&g_volume_used[index]) || !g_volumes[index].read_only)
+    if (!AtomicLoadRelaxed(&g_volume_used[index]) || !g_volumes[index].mounted_read_only)
         return false;
     ForgetUsedSlotLocked(index);
     return true;
+}
+
+Fat32FreezeResult Fat32FreezeForShutdown()
+{
+    // Bounded: a task stuck inside a device call must not hang the reboot.
+    constexpr u64 kLockTicks = 200; // 2 s at 100 Hz
+    Fat32FreezeResult out{};
+    for (u32 i = 0; i < kMaxVolumes; ++i)
+    {
+        if (!AtomicLoadAcquire(&g_volume_used[i]))
+            continue;
+        // The slot lock alone keeps the slot mounted: unmount zeroes it, and
+        // mount fills it, with this lock held.
+        if (!BeginBestEffortSlot(i, kLockTicks, CurrentReturnAddress()))
+        {
+            ++out.busy;
+            KLOG_WARN_V("fs/fat32", "shutdown: volume busy, left marked dirty; slot", i);
+            continue;
+        }
+        Volume& v = g_volumes[i];
+        if (AtomicLoadAcquire(&g_volume_used[i]) && v.mount_incarnation != 0u && !v.read_only && VolumeIsLiveImpl(&v))
+        {
+            if (internal_write::Fat32CloseOutLocked(v, /*free_held=*/true))
+                ++out.clean;
+            else
+                ++out.dirty;
+            v.read_only = true;
+        }
+        EndBestEffortSlot(i);
+    }
+    return out;
 }
 
 ::duetos::core::Result<void> Fat32Shutdown()

@@ -21,6 +21,8 @@ typedef long DNS_STATUS;
 #define ERROR_INVALID_PARAMETER 87L
 #define ERROR_NOT_ENOUGH_MEMORY 8L
 #define ERROR_MORE_DATA 234L
+#define ERROR_TIMEOUT 1460L
+#define DNS_ERROR_RCODE_SERVER_FAILURE 9002L
 #define DNS_ERROR_RCODE_NAME_ERROR 9003L
 #define DNS_INFO_NO_RECORDS 9501L
 
@@ -163,6 +165,10 @@ static DNS_STATUS dns_resolve_common(const char* host_a, int wide_name, WORD wTy
             long long r = dns_sock_op(12 /* kSockOpResolveA */, (long long)host_a, (long long)&ip_be);
             if (r == 0 && ip_be != 0)
                 ok = 1;
+            else if (r == -11) /* -EAGAIN: resolver busy or failing */
+                return DNS_ERROR_RCODE_SERVER_FAILURE;
+            else if (r == -110) /* -ETIMEDOUT */
+                return ERROR_TIMEOUT;
         }
     }
     if (!ok)

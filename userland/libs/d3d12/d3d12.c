@@ -1044,6 +1044,9 @@ static D12_COLD void pso_attach_shader(const void* code, SIZE_T len, BYTE** out_
         dx_heap_free(copy);
         return;
     }
+    char note[DXBC_UNSUPPORTED_TEXT_BYTES];
+    if (dxbc_unsupported_text(prog, note))
+        dx_dbg(note);
     *out_buf = copy;
     *out_len = len;
     *out_prog = prog;

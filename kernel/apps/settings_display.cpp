@@ -1,5 +1,7 @@
 #include "apps/settings.h"
 
+#include "apps/settings_saved_mode.h"
+
 #include "accessibility/a11y_compositor.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
@@ -11,14 +13,19 @@
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/chrome_text_layout.h"
+#include "drivers/video/contrast.h"
+#include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/osk.h"
 #include "drivers/video/theme.h"
+#include "drivers/video/ui_cadence.h"
 #include "drivers/video/widget.h"
 #include "i18n/ime_input_bridge.h"
 #include "i18n/live_ui_hooks.h"
 #include "i18n/locale_table.h"
+#include "log/klog.h"
 
 namespace duetos::apps::settings
 {
@@ -124,6 +131,19 @@ constexpr u32 kBrightnessCtrlVirtualY = kBrightnessVirtualY + 17U;
 constexpr u32 kBrightnessHintVirtualY = kBrightnessVirtualY + 36U;
 constexpr u32 kBrightnessSectionH = 48U;
 constexpr u32 kModeListVirtualY = kBrightnessVirtualY + kBrightnessSectionH + 8U;
+// The action line under the mode list ("Apply selected", or the line of a
+// trial): its pitch, its shape and its hit rectangle, in Draw and in Mouse.
+// Twice a row's 12 px: it is the one control of the list, and for ten seconds
+// the one that keeps the screen the user sees.
+constexpr u32 kModeActionH = 24U;
+// Above it, clear of the last row, whose 13 px text reaches below its 12 px;
+// and below it, clear of the bitmap font's next line, which starts at its top.
+constexpr u32 kModeActionGap = 4U;
+// The line of a trial has a bar in the warning colour on its leading edge.
+// Both lines start their text here, clear of it, so that the text does not
+// jump when a trial begins or ends.
+constexpr u32 kTrialBarW = 3U;
+constexpr u32 kTrialTextInset = 12U;
 
 struct BrightnessControlLayout
 {
@@ -208,8 +228,11 @@ u32 AeroStudioVirtualY()
 {
     using duetos::drivers::gpu::DisplayModeCount;
     using duetos::drivers::gpu::DisplayModesetAvailable;
-    const u32 mode_rows = DisplayModesetAvailable() ? (DisplayModeCount() + 2U) : 1U;
-    return kModeListVirtualY + mode_rows * 12U + 28U + DisplayHeadListHeight();
+    // The list, or the one line that says there is none; then the DPMS line
+    // and a gap.
+    const u32 list_h =
+        DisplayModesetAvailable() ? (1U + DisplayModeCount()) * 12U + 2U * kModeActionGap + kModeActionH : 14U;
+    return kModeListVirtualY + list_h + 14U + 12U + DisplayHeadListHeight();
 }
 
 u32 LangA11yVirtualY()
@@ -290,18 +313,15 @@ void DrawCheckmarkBadge(u32 bx, u32 by, u32 size, u32 badge_rgb, u32 tick_rgb)
         return;
     const u32 ox = bx + 2U;
     const u32 oy = by + 3U;
-    duetos::drivers::video::FramebufferPutPixel(ox + 0U, oy + 2U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 1U, oy + 3U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 2U, oy + 4U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 3U, oy + 3U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 4U, oy + 2U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 5U, oy + 1U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 6U, oy + 0U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 1U, oy + 4U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 2U, oy + 5U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 3U, oy + 4U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 4U, oy + 3U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 5U, oy + 2U, tick_rgb);
+    // A two-pixel-wide tick: short stroke down-right, long stroke up-right,
+    // each drawn twice one pixel apart. Lines, not hand-placed pixels, so the
+    // 45-degree edges get the line primitive's anti-aliased fringe.
+    const i32 tx = static_cast<i32>(ox);
+    const i32 ty = static_cast<i32>(oy);
+    duetos::drivers::video::FramebufferDrawLine(tx + 0, ty + 2, tx + 2, ty + 4, tick_rgb);
+    duetos::drivers::video::FramebufferDrawLine(tx + 2, ty + 4, tx + 6, ty + 0, tick_rgb);
+    duetos::drivers::video::FramebufferDrawLine(tx + 1, ty + 4, tx + 2, ty + 5, tick_rgb);
+    duetos::drivers::video::FramebufferDrawLine(tx + 2, ty + 5, tx + 5, ty + 2, tick_rgb);
 }
 
 // ---------------------------------------------------------------
@@ -321,6 +341,31 @@ constexpr u64 kRevertSeconds = 10;
 // to the live mode on first Draw so the highlight starts on "current".
 constinit u32 g_sel = 0;
 constinit bool g_sel_init = false;
+constinit u32 g_hovered_mode = 0xFFFFFFFFU;
+constinit bool g_hovered_mode_action = false;
+// The list moved or changed under a pointer that did not: Draw works the
+// hover out again from where the pointer is (RehitModeHover).
+constinit bool g_mode_hover_stale = false;
+// The scroll offset of the frame before. A wheel packet composes before it
+// hands the pointer to the panel, so Draw notices by itself that the list
+// moved under it.
+constinit u32 g_mode_hover_scroll_y = 0U;
+// Set only while the boot self-test clicks the resolution rows. The rows
+// are live only when a modeset backend exists, and the CI smoke boots
+// without a framebuffer, so without this the row click logic would never
+// run there. The self-test never applies a mode.
+constinit bool g_selftest_mode_rows = false;
+
+bool ModeListShown()
+{
+    return g_selftest_mode_rows || duetos::drivers::gpu::DisplayModesetAvailable();
+}
+// Row / action line the left button went down on (kNoModeRow / false when
+// none). A release acts only on the control its own press latched, like
+// every other control in Mouse(): a release alone is not a click.
+constexpr u32 kNoModeRow = 0xFFFFFFFFU;
+constinit u32 g_pressed_mode = kNoModeRow;
+constinit bool g_pressed_mode_action = false;
 
 // Pending-confirm state. While `g_pending`, a revert is armed for
 // `g_revert_deadline_ticks` and the previous geometry is stashed.
@@ -328,6 +373,180 @@ constinit bool g_pending = false;
 constinit u64 g_revert_deadline_ticks = 0;
 constinit u32 g_prev_w = 0;
 constinit u32 g_prev_h = 0;
+// "Apply selected" turns into "Keep it?" in place, under the
+// pointer. A click on that line confirms only from this tick on, so the
+// second half of a double click cannot keep (and save for every boot) a mode
+// the user has not seen yet; until then the line does not offer the click.
+// The K key is not held back: it is not the key that applied.
+constinit u64 g_keep_click_from_ticks = 0;
+
+// The frames nothing else would give the resolution list and its trial
+// (SettingsDisplayTrialFrameDue). Owed: Settings changed the resolution and
+// the new surface holds no picture, or the pointer went to another row or
+// off the action line. The other two are what the keep line
+// read when a frame was last asked for: the whole seconds left (~0 while no
+// trial is pending) and whether a click counted yet.
+constinit bool g_trial_frame_owed = false;
+constinit u64 g_trial_frame_seconds = ~0ULL;
+constinit bool g_trial_frame_click_live = false;
+
+// The double-click time or one second, whichever is longer: a display also
+// needs a moment to show the new mode.
+u64 KeepClickGuardTicks()
+{
+    const u64 double_click = duetos::drivers::video::WindowDoubleClickTicks();
+    return double_click > ::duetos::arch::kTickFrequencyHz ? double_click : ::duetos::arch::kTickFrequencyHz;
+}
+
+// The resolution the user confirmed with Keep, or that SESSION.CFG carried
+// in from the last session (`display.mode=WxH`). An applied but unconfirmed
+// mode never lands here, so a mode nobody could see is never saved. The
+// rules are in settings_saved_mode.h, where the host test runs them.
+constinit SavedDisplayMode g_saved{};
+
+void ApplySelectedResolutionMode()
+{
+    using duetos::drivers::gpu::DisplayModeAt;
+    using duetos::drivers::gpu::DisplaySetModeResult;
+
+    const auto fb = duetos::drivers::video::FramebufferGet();
+    const auto& m = DisplayModeAt(g_sel);
+    if (m.width == fb.width && m.height == fb.height)
+    {
+        duetos::drivers::video::NotifyShow("Already at that resolution.");
+        return;
+    }
+    // Stash the live geometry so a lapsed confirm reverts to it, THEN switch.
+    // Not when a confirm is already pending: the mode on screen is then one
+    // nobody confirmed, and the way back stays the mode before it.
+    if (!g_pending)
+    {
+        g_prev_w = fb.width;
+        g_prev_h = fb.height;
+    }
+    // The windows as they are now come back with the mode (widget.h).
+    duetos::drivers::video::DesktopLayoutHoldBegin();
+    // Switches and re-lays the windows out (widget.h).
+    bool frame_lost = false;
+    const DisplaySetModeResult mode_res = duetos::drivers::video::DesktopSetResolution(m.width, m.height, &frame_lost);
+    // The new surface is black until somebody composes. The key reader does
+    // after every key; a mouse packet composes only for what it knows about.
+    g_trial_frame_owed = g_trial_frame_owed || frame_lost;
+    // The win-timer task sleeps until the deadlines it knew when it last ran.
+    duetos::drivers::video::WindowCadenceKick();
+    const bool applied =
+        mode_res == DisplaySetModeResult::kApplied || mode_res == DisplaySetModeResult::kAppliedDegradedMirrors;
+    if (applied)
+    {
+        // The windows moved and the pointer did not: the row it was last
+        // seen on is one of the old layout.
+        g_hovered_mode = 0xFFFFFFFFU;
+        g_hovered_mode_action = false;
+        g_mode_hover_stale = true;
+    }
+    if (applied && m.width == g_prev_w && m.height == g_prev_h)
+    {
+        // Applied by hand, during a trial, the mode the trial began on:
+        // nothing is left to confirm.
+        g_pending = false;
+        duetos::drivers::video::DesktopLayoutHoldDrop();
+        duetos::drivers::video::NotifyShow("Went back to the earlier resolution.");
+    }
+    else if (applied)
+    {
+        g_pending = true;
+        g_revert_deadline_ticks = ::duetos::arch::TimerTicks() + kRevertSeconds * ::duetos::arch::kTickFrequencyHz;
+        g_keep_click_from_ticks = ::duetos::arch::TimerTicks() + KeepClickGuardTicks();
+        // It names the key for a user who is not looking at the keep line,
+        // so it stays as long as the trial does. Every way out of the trial
+        // puts its own toast in its place.
+        duetos::drivers::video::NotifyShowKindFor(mode_res == DisplaySetModeResult::kAppliedDegradedMirrors
+                                                      ? "Resolution applied (mirror degraded). Press K to keep it."
+                                                      : "Resolution applied. Press K to keep it.",
+                                                  duetos::drivers::video::NotifyKind::Info,
+                                                  static_cast<u32>(kRevertSeconds));
+    }
+    else
+    {
+        if (!g_pending)
+            duetos::drivers::video::DesktopLayoutHoldDrop();
+        duetos::drivers::video::NotifyShow("The resolution could not be changed.");
+    }
+}
+
+void KeepPendingResolutionMode()
+{
+    using duetos::drivers::gpu::DisplayCurrentModeIndex;
+    using duetos::drivers::gpu::DisplayModeCount;
+
+    if (!g_pending)
+        return;
+    g_pending = false;
+    g_mode_hover_stale = true; // the action line is another one now
+    // The layout on screen is the user's now; nothing is given back later.
+    duetos::drivers::video::DesktopLayoutHoldDrop();
+    g_sel = DisplayCurrentModeIndex();
+    if (g_sel >= DisplayModeCount())
+        g_sel = 0;
+    // Confirmed: this is the mode the next boot comes back to. The 1 Hz
+    // session autosave writes it (no disk I/O under CompositorLock here).
+    const auto fb = duetos::drivers::video::FramebufferGet();
+    SavedModeKeep(g_saved, fb.width, fb.height);
+    // The boot self-test clicks Keep for real; it must not leave a toast
+    // in the notification history of every boot.
+    if (!g_selftest_mode_rows)
+        duetos::drivers::video::NotifyShow("Resolution kept.");
+}
+
+// The compositor side of the after-boot restore (settings_saved_mode.h).
+struct SavedModeBackend
+{
+    bool frame_lost = false;
+
+    static bool DesktopOwnsScreen()
+    {
+        return duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Desktop;
+    }
+    static void Geometry(u32* width, u32* height)
+    {
+        const auto fb = duetos::drivers::video::FramebufferGet();
+        *width = fb.width;
+        *height = fb.height;
+    }
+    static bool ModesetAvailable() { return duetos::drivers::gpu::DisplayModesetAvailable(); }
+    bool SetMode(u32 width, u32 height)
+    {
+        using duetos::drivers::gpu::DisplaySetModeResult;
+        const DisplaySetModeResult res = duetos::drivers::video::DesktopSetResolution(width, height, &frame_lost);
+        return res == DisplaySetModeResult::kApplied || res == DisplaySetModeResult::kAppliedDegradedMirrors;
+    }
+};
+
+// Boot: bring back the resolution the last session kept. Runs from the
+// ui-ticker (CompositorLock held, outside a compose), once the desktop is
+// the visible surface. True iff the screen lost its picture.
+bool RestoreSavedModeTick()
+{
+    SavedModeBackend backend;
+    switch (SavedModeRestoreTick(backend, g_saved, g_pending))
+    {
+    case SavedModeStep::kApplied:
+        g_sel = duetos::drivers::gpu::DisplayCurrentModeIndex();
+        if (g_sel >= duetos::drivers::gpu::DisplayModeCount())
+            g_sel = 0;
+        g_sel_init = true;
+        KLOG_INFO("settings/display", "saved resolution restored");
+        break;
+    case SavedModeStep::kForgotten:
+        KLOG_WARN("settings/display", "saved resolution did not apply; forgetting it");
+        break;
+    case SavedModeStep::kNothingOwed:
+    case SavedModeStep::kWaiting:
+    case SavedModeStep::kSettled:
+        break;
+    }
+    return backend.frame_lost;
+}
 
 // Seconds remaining until auto-revert, clamped to [0, kRevertSeconds].
 u64 RevertSecondsLeft()
@@ -365,15 +584,7 @@ void RefreshLocalizedChromeLabels()
     g_disp_header[ho] = '\0';
 
     u32 fo = 0U;
-    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo,
-              duetos::i18n::LookupString(loc, duetos::i18n::MsgId::InputMethod));
-    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo, ": L  ");
-    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo,
-              duetos::i18n::LookupString(loc, duetos::i18n::MsgId::AccessScreenReader));
-    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo, ": R  ");
-    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo,
-              duetos::i18n::LookupString(loc, duetos::i18n::MsgId::AccessOnScreenKeyboard));
-    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo, ": O  [-/+]: bright");
+    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo, "L:Lang  R:Reader  O:OSK  [-/+]:Bright");
     g_disp_footer[fo] = '\0';
 }
 
@@ -511,7 +722,7 @@ void BindSettingsDisplayOnce()
 
     AppLabel& h = DspHeader();
     h.text = g_disp_header;
-    h.role = ChromeTextRole::Title;
+    h.role = ChromeTextRole::Body;
     h.weight = ChromeTextWeight::Bold;
     h.fg_rgb = surf.fg;
     h.bg_rgb = surf.bg;
@@ -814,10 +1025,60 @@ void DrawBrightnessSection(u32 x, u32 w, u32 body_y0, u32 body_y1, u32 scroll_y,
         static_cast<i64>(body_y0) + static_cast<i64>(kBrightnessHintVirtualY) - static_cast<i64>(scroll_y);
     if (hint_y_s >= static_cast<i64>(body_y0) && hint_y_s + 12 <= static_cast<i64>(body_y1))
     {
-        const char* hint =
-            available ? "[ / ] or - / + : brightness  Ctrl+Alt+F5/F6" : "Unavailable (no backlight)   Ctrl+Alt+F5/F6";
+        const char* hint = available ? "[-/+]: brightness (Ctrl+Alt+F5/F6)" : "No backlight (Ctrl+Alt+F5/F6)";
         ChromeTextDraw(ChromeTextRole::Caption, x, static_cast<u32>(hint_y_s), hint, surf.fg_muted, surf.bg);
     }
+}
+
+constexpr const char* kModeApplyLabel = "Apply selected";
+constexpr const char* kModeApplyKey = "M";
+
+// Width of the action line's shape and hit rectangle: a button as wide as its
+// label and its key, or the whole row for the line of a trial.
+u32 ModeActionWidth(u32 row_w)
+{
+    using duetos::drivers::video::ChromeTextMeasure;
+    const u32 button_w = ChromeTextMeasure(ChromeTextRole::Body, kModeApplyLabel) +
+                         ChromeTextMeasure(ChromeTextRole::Caption, kModeApplyKey) + 3U * kTrialTextInset;
+    return (g_pending || button_w > row_w) ? row_w : button_w;
+}
+
+// What of the resolution list lies under the point: a row (kNoModeRow for
+// none) or the action line. `row_w` is the width of a row from `x`.
+void HitModeList(u32 x, u32 row_w, u32 body_y0, u32 body_y1, u32 scroll_y, u32 cx, u32 cy, u32* mode_out,
+                 bool* action_out)
+{
+    *mode_out = kNoModeRow;
+    *action_out = false;
+    if (cy < body_y0 || cy >= body_y1 || cx < x || cx - x >= row_w)
+        return;
+    const u32 mode_cnt = duetos::drivers::gpu::DisplayModeCount();
+    const i64 vy = static_cast<i64>(cy) - static_cast<i64>(body_y0) + static_cast<i64>(scroll_y) -
+                   static_cast<i64>(kModeListVirtualY + 12U);
+    if (vy < 0)
+        return;
+    if (vy < static_cast<i64>(mode_cnt) * 12)
+        *mode_out = static_cast<u32>(vy / 12);
+    else
+    {
+        const i64 action_vy = vy - static_cast<i64>(mode_cnt) * 12 - static_cast<i64>(kModeActionGap);
+        *action_out = action_vy >= 0 && action_vy < static_cast<i64>(kModeActionH) && cx - x < ModeActionWidth(row_w);
+    }
+}
+
+// The hover of a list that changed under a resting pointer, from where the
+// pointer is now. Without this the line that asks "Keep it?" does not light up
+// under the pointer that applied until the next mouse packet.
+void RehitModeHover(u32 x, u32 row_w, u32 body_y0, u32 body_y1, u32 scroll_y)
+{
+    if (!g_mode_hover_stale && g_mode_hover_scroll_y == scroll_y)
+        return;
+    g_mode_hover_stale = false;
+    g_mode_hover_scroll_y = scroll_y;
+    u32 cx = 0U, cy = 0U;
+    duetos::drivers::video::CursorPosition(&cx, &cy);
+    if (duetos::drivers::video::WindowTopmostAt(cx, cy) == SettingsWindow())
+        HitModeList(x, row_w, body_y0, body_y1, scroll_y, cx, cy, &g_hovered_mode, &g_hovered_mode_action);
 }
 
 void Draw(u32 x, u32 y, u32 w, u32 h)
@@ -835,6 +1096,31 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
     RebindSettingsDisplayBounds(x, y, w, h);
     Compose ctx{};
     g_settings_display.PaintAll(ctx);
+
+    const u32 usable_hdr_w = (w > kThemeSwatchScrollBarReserve) ? (w - kThemeSwatchScrollBarReserve) : w;
+    constexpr const char* kAeroJumpLabel = "Aero Studio >";
+    const u32 jump_w = duetos::drivers::video::ChromeTextMeasure(ChromeTextRole::Caption, kAeroJumpLabel) + 10U;
+    if (usable_hdr_w > jump_w + 80U)
+    {
+        const u32 jx = x + usable_hdr_w - jump_w;
+        const u32 jy = y;
+        const u32 jh = 13U;
+        const u32 jbg = surf.sel_bg;
+        const u32 jfg = PickContrastingInk(jbg, surf.sel_fg);
+        if (surf.aurora)
+        {
+            duetos::drivers::video::FramebufferFillRoundRect(jx, jy, jump_w, jh, 4U, jbg);
+            duetos::drivers::video::FramebufferDrawRoundRect(jx, jy, jump_w, jh, 4U, surf.header_fg);
+        }
+        else
+        {
+            duetos::drivers::video::FramebufferFillRect(jx, jy, jump_w, jh, jbg);
+            duetos::drivers::video::FramebufferDrawRect(jx, jy, jump_w, jh, surf.header_fg, 1U);
+        }
+        const u32 jth = duetos::drivers::video::ChromeTextRoleHeight(ChromeTextRole::Caption);
+        const u32 jty = (jh > jth) ? (jy + (jh - jth) / 2U) : jy;
+        ChromeTextDraw(ChromeTextRole::Caption, jx + 5U, jty, kAeroJumpLabel, jfg, jbg);
+    }
 
     u32 body_y0 = 0, body_y1 = 0, view_h = 0;
     DisplayBodyBounds(y, h, &body_y0, &body_y1, &view_h);
@@ -910,37 +1196,145 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
     u32 cur_vy = kModeListVirtualY;
     if (DisplayModesetAvailable())
     {
-        draw_scrolled_line(cur_vy, ChromeTextRole::Body, x, "RESOLUTION (,/. select  M apply):", surf.header_fg);
+        const u32 mode_row_w = (w > kThemeSwatchScrollBarReserve) ? (w - kThemeSwatchScrollBarReserve) : w;
+        RehitModeHover(x, mode_row_w, body_y0, body_y1, scroll_y);
+        draw_scrolled_line(cur_vy, ChromeTextRole::Body, x, "RESOLUTION (click or ,/. + M):", surf.header_fg);
         cur_vy += 12U;
         const u32 cur_idx = DisplayCurrentModeIndex();
         for (u32 i = 0; i < DisplayModeCount(); ++i)
         {
             const auto& m = DisplayModeAt(i);
+            const i64 sy_i = static_cast<i64>(body_y0) + static_cast<i64>(cur_vy) - static_cast<i64>(scroll_y);
+            const bool row_vis = (sy_i >= static_cast<i64>(body_y0) && sy_i + 12 <= static_cast<i64>(body_y1));
+            const bool is_sel = (i == g_sel);
+            const bool is_hov = (i == g_hovered_mode);
+            u32 row_bg = bg;
+            if (row_vis && (is_sel || is_hov) && mode_row_w > 4U)
+            {
+                row_bg = is_sel ? surf.sel_bg : BlendOver(bg, surf.header_fg, 32U);
+                if (surf.aurora)
+                {
+                    duetos::drivers::video::FramebufferFillRoundRect(x, static_cast<u32>(sy_i), mode_row_w, 12U, 3U,
+                                                                     row_bg);
+                }
+                else
+                {
+                    duetos::drivers::video::FramebufferFillRect(x, static_cast<u32>(sy_i), mode_row_w, 12U, row_bg);
+                }
+            }
             o = 0;
-            AppendStr(line, sizeof(line), &o, (i == g_sel) ? "> " : "  ");
+            AppendStr(line, sizeof(line), &o, is_sel ? "> " : "  ");
             AppendStr(line, sizeof(line), &o, m.label);
             if (i == cur_idx)
                 AppendStr(line, sizeof(line), &o, "   (current)");
+            else if (is_sel)
+                AppendStr(line, sizeof(line), &o, "   [click to apply]");
             line[o] = '\0';
-            const u32 row_fg = (i == g_sel) ? fg : dim;
-            draw_scrolled_line(cur_vy, ChromeTextRole::Body, x + 8U, line, row_fg);
+            if (row_vis)
+            {
+                const u32 row_fg = is_sel ? PickContrastingInk(row_bg, surf.sel_fg) : (is_hov ? fg : dim);
+                ChromeTextDraw(ChromeTextRole::Body, x + 6U, static_cast<u32>(sy_i), line, row_fg, row_bg);
+            }
             cur_vy += 12U;
         }
 
+        cur_vy += kModeActionGap;
+        const i64 act_sy_i = static_cast<i64>(body_y0) + static_cast<i64>(cur_vy) - static_cast<i64>(scroll_y);
+        const bool act_vis = (act_sy_i >= static_cast<i64>(body_y0) &&
+                              act_sy_i + static_cast<i64>(kModeActionH) <= static_cast<i64>(body_y1));
+        using duetos::drivers::video::ChromeTextCenterY;
+        using duetos::drivers::video::PickReadableInk;
+        // High Contrast tells nothing apart by a tint: the hover there is an
+        // outline in the ink. The bitmap themes have square corners.
+        const bool act_hc = ThemeCurrentId() == ThemeId::HighContrast;
+        const u32 act_sy = act_vis ? static_cast<u32>(act_sy_i) : 0U;
         if (g_pending)
         {
+            // Until the click guard has run out a click here does nothing
+            // (g_keep_click_from_ticks): the line then says what is going on
+            // instead of asking, and does not answer the pointer.
+            const bool click_live = ::duetos::arch::TimerTicks() >= g_keep_click_from_ticks;
             o = 0;
-            AppendStr(line, sizeof(line), &o, "KEEP THIS MODE? press K  (auto-revert in ");
+            // 37 characters at most: the bitmap-font themes (High Contrast)
+            // draw 8 px a character and the column holds 40, less the inset.
+            AppendStr(line, sizeof(line), &o,
+                      click_live ? "Keep it? Click here or press K (" : "Checking the new resolution (");
             AppendDec(line, sizeof(line), &o, RevertSecondsLeft());
-            AppendStr(line, sizeof(line), &o, "s)");
+            AppendStr(line, sizeof(line), &o, " s)");
             line[o] = '\0';
-            draw_scrolled_line(cur_vy, ChromeTextRole::Body, x, line, surf.warn_fg);
+            if (act_vis)
+            {
+                using duetos::drivers::video::FaceContrastX1000;
+                using duetos::drivers::video::kContrastTextMinX1000;
+                // The rows' hover colour.
+                const u32 band = act_hc ? bg : BlendOver(bg, surf.header_fg, 32U);
+                const bool act_hov = click_live && g_hovered_mode_action;
+                const u32 act_bg = act_hov ? band : bg;
+                if (act_hov && surf.aurora)
+                    duetos::drivers::video::FramebufferFillRoundRect(x, act_sy, mode_row_w, kModeActionH, 3U, band);
+                else if (act_hov && act_hc)
+                    duetos::drivers::video::FramebufferDrawRect(x, act_sy, mode_row_w, kModeActionH, fg, 1U);
+                else if (act_hov)
+                    duetos::drivers::video::FramebufferFillRect(x, act_sy, mode_row_w, kModeActionH, band);
+                // A bar in the warning colour marks the line of the trial on
+                // every theme: the text cannot always carry that colour, and
+                // on Amber every line has it.
+                duetos::drivers::video::FramebufferFillRect(x, act_sy, kTrialBarW, kModeActionH, surf.warn_fg);
+                // The warning colour is one constant for light and one for
+                // dark surfaces. The text takes it only where it reaches
+                // 4.5:1 on the body and on the hover band (3.12:1 on Duet
+                // Classic's grey, less on Duet Light's band), otherwise the
+                // body ink: hovering never changes the colour of the text.
+                const u32 ask_ink = FaceContrastX1000(surf.warn_fg, bg, band) >= kContrastTextMinX1000
+                                        ? surf.warn_fg
+                                        : PickReadableInk(fg, bg, band);
+                // Muted while it does not ask. Where the muted ink cannot be
+                // read (Amber) it is the body ink, never a stronger one.
+                const u32 wait_ink =
+                    FaceContrastX1000(dim, bg, bg) >= kContrastTextMinX1000 ? dim : PickReadableInk(fg, bg, bg);
+                ChromeTextDraw(ChromeTextRole::Body, x + kTrialTextInset,
+                               ChromeTextCenterY(ChromeTextRole::Body, act_sy, kModeActionH), line,
+                               click_live ? ask_ink : wait_ink, act_bg);
+            }
         }
-        else
+        else if (act_vis)
         {
-            draw_scrolled_line(cur_vy, ChromeTextRole::Caption, x, "M: APPLY  K: KEEP  ,/.: SELECT", dim);
+            // A button: ink over the body on the glass themes, the theme's
+            // idle tab with its border on the bitmap ones.
+            const u32 act_w = ModeActionWidth(mode_row_w);
+            const u32 rest = surf.aurora ? BlendOver(bg, fg, 24U) : (act_hc ? bg : ThemeCurrent().taskbar_tab_inactive);
+            const u32 lit = act_hc ? bg : BlendOver(rest, surf.header_fg, 32U);
+            const u32 act_bg = g_hovered_mode_action ? lit : rest;
+            if (surf.aurora)
+            {
+                duetos::drivers::video::FramebufferFillRoundRect(x, act_sy, act_w, kModeActionH, 6U, act_bg);
+            }
+            else
+            {
+                duetos::drivers::video::FramebufferFillRect(x, act_sy, act_w, kModeActionH, act_bg);
+                duetos::drivers::video::FramebufferDrawRect(x, act_sy, act_w, kModeActionH,
+                                                            act_hc ? fg : ThemeCurrent().window_border,
+                                                            (act_hc && g_hovered_mode_action) ? 2U : 1U);
+            }
+            const u32 label_ink = PickReadableInk(fg, rest, lit);
+            ChromeTextDraw(ChromeTextRole::Body, x + kTrialTextInset,
+                           ChromeTextCenterY(ChromeTextRole::Body, act_sy, kModeActionH), kModeApplyLabel, label_ink,
+                           act_bg);
+            // Its key, as a menu shows one: muted, at the right edge, and in
+            // the label's ink where the muted one cannot be read. K is
+            // offered by the line of a trial, where there is something to keep.
+            const u32 key_ink = duetos::drivers::video::FaceContrastX1000(dim, rest, lit) >=
+                                        duetos::drivers::video::kContrastTextMinX1000
+                                    ? dim
+                                    : label_ink;
+            const u32 key_w = duetos::drivers::video::ChromeTextMeasure(ChromeTextRole::Caption, kModeApplyKey);
+            if (act_w > key_w + kTrialTextInset)
+                ChromeTextDraw(ChromeTextRole::Caption, x + act_w - kTrialTextInset - key_w,
+                               ChromeTextCenterY(ChromeTextRole::Caption, act_sy, kModeActionH), kModeApplyKey, key_ink,
+                               act_bg);
         }
-        cur_vy += 14U;
+        cur_vy += kModeActionH;
+        cur_vy += kModeActionGap;
     }
     else
     {
@@ -1222,6 +1616,8 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
         g_hovered_aero_swatch = kAeroSwatchCount;
         g_hovered_aero_toggle = kAeroToggleCount;
         g_hovered_lang_a11y_toggle = kLangA11yToggleCount;
+        g_hovered_mode = 0xFFFFFFFFU;
+        g_hovered_mode_action = false;
         if (release_edge)
         {
             g_pressed_swatch = kThemeSwatchCount;
@@ -1231,8 +1627,26 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
             g_pressed_aero_swatch = kAeroSwatchCount;
             g_pressed_aero_toggle = kAeroToggleCount;
             g_pressed_lang_a11y_toggle = kLangA11yToggleCount;
+            g_pressed_mode = kNoModeRow;
+            g_pressed_mode_action = false;
         }
         return false;
+    }
+
+    const u32 usable_hdr_w = (w > kThemeSwatchScrollBarReserve) ? (w - kThemeSwatchScrollBarReserve) : w;
+    constexpr const char* kAeroJumpLabel = "Aero Studio >";
+    const u32 jump_w = duetos::drivers::video::ChromeTextMeasure(ChromeTextRole::Caption, kAeroJumpLabel) + 10U;
+    if (press_edge && usable_hdr_w > jump_w + 80U && cy >= y && cy < y + 13U)
+    {
+        const u32 jx = x + usable_hdr_w - jump_w;
+        if (cx >= jx && cx < jx + jump_w)
+        {
+            const u32 total_h = DisplayTotalContentHeight();
+            const u32 max_scroll = (total_h > view_h) ? (total_h - view_h) : 0U;
+            const u32 target = AeroStudioVirtualY();
+            SettingsSetPanelScrollY(Panel::Display, (target < max_scroll) ? target : max_scroll);
+            return true;
+        }
     }
 
     const u32 scroll_y = SettingsPanelScrollY(Panel::Display);
@@ -1356,6 +1770,73 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
             const BacklightOpResult res =
                 (was_btn == BrightnessBtn::Plus) ? BacklightStepUp(&applied) : BacklightStepDown(&applied);
             ShowBrightnessToast(res, applied);
+            changed = true;
+        }
+    }
+
+    // Resolution mode list click & hover handling (F-029).
+    u32 hit_mode = 0xFFFFFFFFU;
+    bool hit_mode_action = false;
+    if (ModeListShown())
+        HitModeList(x, usable_hdr_w, body_y0, body_y1, scroll_y, cx, cy, &hit_mode, &hit_mode_action);
+    g_mode_hover_stale = false;
+    if (g_hovered_mode != hit_mode)
+    {
+        g_trial_frame_owed = true; // the packet composes for this at its end
+        g_hovered_mode = hit_mode;
+        changed = true;
+    }
+    if (g_hovered_mode_action != hit_mode_action)
+    {
+        g_trial_frame_owed = true;
+        g_hovered_mode_action = hit_mode_action;
+        changed = true;
+    }
+    if (press_edge)
+    {
+        g_pressed_mode = hit_mode;
+        g_pressed_mode_action = hit_mode_action;
+    }
+    const u32 was_mode = g_pressed_mode;
+    const bool was_mode_action = g_pressed_mode_action;
+    if (release_edge)
+    {
+        g_pressed_mode = kNoModeRow;
+        g_pressed_mode_action = false;
+    }
+    if (release_edge && ModeListShown())
+    {
+        if (!g_sel_init)
+        {
+            const u32 ci = duetos::drivers::gpu::DisplayCurrentModeIndex();
+            g_sel = (ci < duetos::drivers::gpu::DisplayModeCount()) ? ci : 0U;
+            g_sel_init = true;
+        }
+        // A click is a press and a release on the same row. A release the
+        // row did not see the press for (begun on another control or
+        // another window) does nothing.
+        if (hit_mode < duetos::drivers::gpu::DisplayModeCount() && hit_mode == was_mode)
+        {
+            if (hit_mode == g_sel)
+            {
+                ApplySelectedResolutionMode();
+            }
+            else
+            {
+                g_sel = hit_mode;
+            }
+            changed = true;
+        }
+        else if (hit_mode_action && was_mode_action)
+        {
+            if (g_pending)
+            {
+                // Not the second half of the double click that applied it.
+                if (::duetos::arch::TimerTicks() >= g_keep_click_from_ticks)
+                    KeepPendingResolutionMode();
+            }
+            else
+                ApplySelectedResolutionMode();
             changed = true;
         }
     }
@@ -1513,16 +1994,13 @@ void Metrics(u32 /*w*/, u32 h, u32* out_total_h, u32* out_view_h)
 bool Key(char c)
 {
     using duetos::drivers::gpu::DisplayCurrentModeIndex;
-    using duetos::drivers::gpu::DisplayModeAt;
     using duetos::drivers::gpu::DisplayModeCount;
     using duetos::drivers::gpu::DisplayModesetAvailable;
-    using duetos::drivers::gpu::DisplaySetModeDetailed;
-    using duetos::drivers::gpu::DisplaySetModeResult;
     using duetos::drivers::gpu::DpmsSetState;
     using duetos::drivers::gpu::DpmsState;
 
-    // Resolution selector controls (F-029). Only active when a
-    // re-programmable backend (virtio-gpu) owns the framebuffer.
+    // Resolution selector controls (F-029). Active on any re-programmable
+    // backend (virtio-gpu, VMware SVGA II or QEMU Bochs VBE).
     if (DisplayModesetAvailable())
     {
         if (!g_sel_init)
@@ -1545,45 +2023,13 @@ bool Key(char c)
         // 'M' applies the selected mode + arms the confirm window.
         if (c == 'm' || c == 'M')
         {
-            const auto fb = duetos::drivers::video::FramebufferGet();
-            const auto& m = DisplayModeAt(g_sel);
-            if (m.width == fb.width && m.height == fb.height)
-            {
-                duetos::drivers::video::NotifyShow("already at that resolution");
-                return true;
-            }
-            // Stash the live geometry so a lapsed confirm reverts to
-            // it, THEN switch. If the switch fails the old mode is
-            // still live (reset-scanout is allocation-safe).
-            g_prev_w = fb.width;
-            g_prev_h = fb.height;
-            const DisplaySetModeResult mode_res = DisplaySetModeDetailed(m.width, m.height);
-            if (mode_res == DisplaySetModeResult::kApplied || mode_res == DisplaySetModeResult::kAppliedDegradedMirrors)
-            {
-                g_pending = true;
-                g_revert_deadline_ticks =
-                    ::duetos::arch::TimerTicks() + kRevertSeconds * ::duetos::arch::kTickFrequencyHz;
-                duetos::drivers::video::NotifyShow(mode_res == DisplaySetModeResult::kAppliedDegradedMirrors
-                                                       ? "resolution applied (mirror degraded) — press K to keep"
-                                                       : "resolution applied — press K to keep");
-            }
-            else
-            {
-                duetos::drivers::video::NotifyShow("resolution change failed");
-            }
+            ApplySelectedResolutionMode();
             return true;
         }
         // 'K' confirms (keep) the pending mode, disarming the revert.
         if (c == 'k' || c == 'K')
         {
-            if (g_pending)
-            {
-                g_pending = false;
-                g_sel = DisplayCurrentModeIndex();
-                if (g_sel >= DisplayModeCount())
-                    g_sel = 0;
-                duetos::drivers::video::NotifyShow("resolution kept");
-            }
+            KeepPendingResolutionMode();
             return true;
         }
     }
@@ -1816,6 +2262,112 @@ void SettingsDisplaySelfTest()
         RefreshLocalizedChromeLabels();
     }
 
+    // Resolution rows act on a click, not on a bare release: a release that
+    // no press on the row preceded (a click that began on another window, a
+    // brightness drag let go over the list) must not select a mode, and a
+    // second one must not apply it. No leg here releases twice on one row,
+    // so the self-test never switches the display mode.
+    {
+        g_selftest_mode_rows = true;
+        const u32 saved_sel = g_sel;
+        const bool saved_sel_init = g_sel_init;
+        const u32 mode_cnt = duetos::drivers::gpu::DisplayModeCount();
+        const u32 base_row = 0U;
+        const u32 row_a = 1U % mode_cnt;
+        const u32 row_b = 2U % mode_cnt;
+        SettingsSetPanelScrollY(Panel::Display, kModeListVirtualY);
+        const auto row_y = [&](u32 row) { return body_y0 + 12U + row * 12U + 6U; };
+        const u32 row_x = 40U;
+
+        g_sel_init = true;
+        g_sel = base_row;
+        (void)Mouse(0U, 0U, 264U, 270U, row_x, row_y(row_a), false, true, false);
+        if (g_sel != base_row)
+        {
+            ok = false;
+            SerialWrite("[settings-display-selftest] release without a press selected a mode row\n");
+        }
+
+        g_sel = base_row;
+        (void)Mouse(0U, 0U, 264U, 270U, row_x, row_y(row_a), true, false, true);
+        (void)Mouse(0U, 0U, 264U, 270U, row_x, row_y(row_b), false, true, false);
+        if (g_sel != base_row)
+        {
+            ok = false;
+            SerialWrite("[settings-display-selftest] press on one row, release on another selected a mode\n");
+        }
+
+        g_sel = base_row;
+        (void)Mouse(0U, 0U, 264U, 270U, row_x, row_y(row_b), true, false, true);
+        (void)Mouse(0U, 0U, 264U, 270U, row_x, row_y(row_b), false, true, false);
+        if (g_sel != row_b)
+        {
+            ok = false;
+            SerialWrite("[settings-display-selftest] click on a mode row did not select it\n");
+        }
+
+        // Keep is what saves a resolution for the next boot. The real click
+        // on the action line, with a confirm pending: before it an applied
+        // but unconfirmed mode is not reported as saved; after it the live
+        // mode replaces the older saved one (and with no listed live mode,
+        // as on a boot without a framebuffer, the older one is cleared).
+        {
+            const SavedDisplayMode saved_state = g_saved;
+            const bool saved_pending = g_pending;
+            u32 kept_w = 0U;
+            u32 kept_h = 0U;
+            g_saved = SavedDisplayMode{};
+            g_pending = true;
+            if (SettingsDisplaySavedMode(&kept_w, &kept_h))
+            {
+                ok = false;
+                SerialWrite("[settings-display-selftest] an unconfirmed mode is reported as saved\n");
+            }
+
+            const auto live = duetos::drivers::video::FramebufferGet();
+            const bool live_is_800 = (live.width == 800U && live.height == 600U);
+            SavedModeKeep(g_saved, live_is_800 ? 1024U : 800U, live_is_800 ? 768U : 600U); // an older choice
+            const u32 action_y = body_y0 + (1U + mode_cnt) * 12U + kModeActionGap + kModeActionH / 2U;
+            // First as the second half of a double click on Apply: the line
+            // already reads "Keep it?", and the click must not keep.
+            const u64 saved_keep_from = g_keep_click_from_ticks;
+            g_keep_click_from_ticks = ~0ULL;
+            (void)Mouse(0U, 0U, 264U, 270U, row_x, action_y, true, false, true);
+            (void)Mouse(0U, 0U, 264U, 270U, row_x, action_y, false, true, false);
+            if (!g_pending)
+            {
+                ok = false;
+                SerialWrite("[settings-display-selftest] a click right after Apply kept the mode\n");
+                g_pending = true;
+            }
+            // Then a click the user had time to mean.
+            g_keep_click_from_ticks = 0;
+            (void)Mouse(0U, 0U, 264U, 270U, row_x, action_y, true, false, true);
+            (void)Mouse(0U, 0U, 264U, 270U, row_x, action_y, false, true, false);
+            const bool want_saved = SavedModeIsListed(live.width, live.height);
+            const bool got_saved = SettingsDisplaySavedMode(&kept_w, &kept_h);
+            if (g_pending || got_saved != want_saved || (got_saved && (kept_w != live.width || kept_h != live.height)))
+            {
+                ok = false;
+                SerialWrite("[settings-display-selftest] the Keep click did not save the live mode\n");
+            }
+            g_saved = saved_state;
+            g_pending = saved_pending;
+            g_keep_click_from_ticks = saved_keep_from;
+            SerialWrite("[settings-display-selftest] keep-saves-mode leg ran\n");
+        }
+
+        g_sel = saved_sel;
+        g_sel_init = saved_sel_init;
+        g_hovered_mode = 0xFFFFFFFFU;
+        g_hovered_mode_action = false;
+        g_pressed_mode = kNoModeRow;
+        g_pressed_mode_action = false;
+        g_trial_frame_owed = false;
+        g_selftest_mode_rows = false;
+        SerialWrite("[settings-display-selftest] mode-row click legs ran\n");
+    }
+
     g_hovered_swatch = kThemeSwatchCount;
     g_pressed_swatch = kThemeSwatchCount;
     g_hovered_bright_btn = BrightnessBtn::None;
@@ -1844,6 +2396,15 @@ bool SettingsDisplaySelfTestPassed()
 
 bool SettingsDisplayRevertTick()
 {
+    // The resolution owed after boot, then the trial's return (which the
+    // win-timer task normally got to first).
+    const bool restored = RestoreSavedModeTick();
+    const bool returned = SettingsDisplayTrialTick();
+    return restored || returned;
+}
+
+bool SettingsDisplayTrialTick()
+{
     if (!g_pending)
         return false;
     if (::duetos::arch::TimerTicks() < g_revert_deadline_ticks)
@@ -1853,15 +2414,112 @@ bool SettingsDisplayRevertTick()
     // hold the compositor lock, so the FB rebind + compose-buffer
     // drop inside DisplaySetMode are safe.
     g_pending = false;
-    if (duetos::drivers::gpu::DisplaySetMode(g_prev_w, g_prev_h))
+    using duetos::drivers::gpu::DisplaySetModeResult;
+    bool frame_lost = false;
+    const DisplaySetModeResult revert_res =
+        duetos::drivers::video::DesktopSetResolution(g_prev_w, g_prev_h, &frame_lost);
+    // The relayout gave the windows back and ended the hold. If the switch
+    // did not get there, the trial layout is what stays on screen.
+    duetos::drivers::video::DesktopLayoutHoldDrop();
+    if (revert_res == DisplaySetModeResult::kApplied || revert_res == DisplaySetModeResult::kAppliedDegradedMirrors)
     {
         g_sel = duetos::drivers::gpu::DisplayCurrentModeIndex();
         if (g_sel >= duetos::drivers::gpu::DisplayModeCount())
             g_sel = 0;
-        duetos::drivers::video::NotifyShow("resolution reverted (not confirmed)");
-        return true;
+        // As in Apply: the windows moved under the pointer.
+        g_hovered_mode = 0xFFFFFFFFU;
+        g_hovered_mode_action = false;
+        g_mode_hover_stale = true;
+        // The only thing that says why the screen jumped back, for someone
+        // who looked away: a warning, and for longer than the default.
+        duetos::drivers::video::NotifyShowKindFor("Resolution not confirmed. The earlier one is back.",
+                                                  duetos::drivers::video::NotifyKind::Warning,
+                                                  3U * duetos::drivers::video::kNotifyDefaultTtlTicks);
     }
-    return false;
+    else
+    {
+        // The unconfirmed mode is still on screen. Say so: the user must
+        // know the timer is no longer going to undo it.
+        duetos::drivers::video::NotifyShowKindFor("Could not go back to the earlier resolution.",
+                                                  duetos::drivers::video::NotifyKind::Warning,
+                                                  3U * duetos::drivers::video::kNotifyDefaultTtlTicks);
+        KLOG_WARN("settings/display", "resolution revert failed; unconfirmed mode stays live");
+    }
+    return frame_lost;
+}
+
+bool SettingsDisplayTrialFrameDue()
+{
+    const bool owed = g_trial_frame_owed;
+    g_trial_frame_owed = false;
+    if (!g_pending)
+    {
+        g_trial_frame_seconds = ~0ULL;
+        return owed;
+    }
+    // What the keep line shows: the seconds, and a statement until the
+    // click guard has run out, the prompt after it.
+    const u64 seconds = RevertSecondsLeft();
+    const bool click_live = ::duetos::arch::TimerTicks() >= g_keep_click_from_ticks;
+    if (seconds == g_trial_frame_seconds && click_live == g_trial_frame_click_live)
+        return owed;
+    g_trial_frame_seconds = seconds;
+    g_trial_frame_click_live = click_live;
+    return true;
+}
+
+u64 SettingsDisplayTrialNextDue()
+{
+    if (g_trial_frame_owed)
+        return 0;
+    if (!g_pending)
+        return duetos::drivers::video::kUiNoDeadline;
+    // Worked out from what the keep line read when a frame was last asked
+    // for, not from the clock: a compose can run past the next second, and
+    // that frame is then due at once instead of skipped.
+    if (g_trial_frame_seconds > kRevertSeconds)
+        return 0; // not asked for this trial yet
+    const u64 left_after = g_trial_frame_seconds == 0 ? 0 : g_trial_frame_seconds - 1;
+    u64 due = g_revert_deadline_ticks - left_after * ::duetos::arch::kTickFrequencyHz;
+    if (!g_trial_frame_click_live)
+        due = duetos::drivers::video::UiEarlier(due, g_keep_click_from_ticks);
+    return due;
+}
+
+bool SettingsDisplayKeepTrial()
+{
+    if (!g_pending)
+        return false;
+    KeepPendingResolutionMode();
+    return true;
+}
+
+bool SettingsDisplaySavedMode(duetos::u32* width, duetos::u32* height)
+{
+    return SavedModeGet(g_saved, width, height);
+}
+
+void SettingsDisplayLoadSavedMode(duetos::u32 width, duetos::u32 height)
+{
+    // Only a mode the list offers: a hand-edited or damaged value is
+    // dropped (and so leaves SESSION.CFG at the next save).
+    (void)SavedModeLoad(g_saved, width, height);
+}
+
+bool SettingsDisplaySavedModeRestorePending()
+{
+    return SavedModeRestorePending(g_saved);
+}
+
+void SettingsDisplaySavedModeSnapshot(SavedDisplayMode* out)
+{
+    if (out != nullptr)
+        *out = g_saved;
+}
+
+void SettingsDisplaySavedModePut(const SavedDisplayMode& state)
+{
+    g_saved = state;
 }
 
 } // namespace duetos::apps::settings

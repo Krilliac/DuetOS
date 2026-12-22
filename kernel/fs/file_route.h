@@ -43,6 +43,11 @@ struct FileTimesKey;
 struct FileTimes;
 } // namespace duetos::fs::file_times
 
+namespace duetos::ipc
+{
+struct PipeMark;
+} // namespace duetos::ipc
+
 namespace duetos::fs::routing
 {
 
@@ -137,7 +142,17 @@ u64 WriteForProcess(::duetos::core::Process* proc, u64 handle, const void* src, 
 /// backing, while allowing writes to already-held `Pipe` and `DevPts` stream
 /// handles without `kCapFsWrite` so least-privilege children
 /// (`CapSetUserLaunch`) can write to inherited pipes and pseudo-terminals.
-u64 WriteForProcessSyscall(::duetos::core::Process* proc, u64 handle, const void* src, u64 len);
+/// `start` is PipeCallStart from before the copy-in of the program's bytes.
+u64 WriteForProcessSyscall(::duetos::core::Process* proc, u64 handle, const void* src, u64 len,
+                           const ::duetos::ipc::PipeMark& start);
+
+/// Where the pipe behind `handle` stands now; an empty mark for any other
+/// handle. A call on a pipe belongs to the named-pipe session in which the
+/// program made it, so this comes before everything that can wait: the handle's
+/// operation mutex, a user copy. The row is not held. Only an operation on the
+/// same handle may use the mark: if that finds the row live, its generation says
+/// that it was the same row, which holds its pipe, all the time.
+::duetos::ipc::PipeMark PipeCallStart(::duetos::core::Process* proc, u64 handle);
 
 /// Positional WriteForProcess (SYS_FILE_WRITE_AT): writes at `position`
 /// (which may equal, but not exceed, the current live file size: no holes)
@@ -202,7 +217,42 @@ u64 CloseForProcess(::duetos::core::Process* proc, u64 handle);
 /// the endpoint does not take, -EINVAL for a bad argument.
 i64 DevPtsIoctlForProcess(::duetos::core::Process* proc, u64 handle, u32 request, void* arg, u64 arg_len);
 
-/// Duplicate one inheritable Win32 file handle into an unpublished child.
+/// What a handle is and, for a pipe, what it holds right now.
+struct HandleStreamState
+{
+    enum class Kind : u8
+    {
+        File,
+        Pipe,
+        Terminal,
+    };
+    Kind kind;
+    bool pipe_write_end;
+    bool pipe_other_gone; // nobody is left on the other side of the pipe
+    u32 pipe_available;
+    u32 pipe_copied; // bytes of the ring put into `peek`; they stay in the ring
+};
+
+/// Fill `out` for a live handle. `peek` is a kernel buffer of `peek_cap` bytes
+/// (null with 0) for the front of a pipe's ring; only the read end gets data.
+/// Never waits, neither for data nor for a transfer in flight on the handle:
+/// the DLLs ask this before their own transfer. The positional calls, SeekForProcess
+/// and FstatForProcess answer for a pipe or terminal without waiting as well.
+/// False for a dead handle.
+[[nodiscard]] bool StreamStateForProcess(::duetos::core::Process* proc, u64 handle, u8* peek, u32 peek_cap,
+                                         HandleStreamState* out);
+
+/// DisconnectNamedPipe: only the handle that CreateNamedPipe made may do it.
+[[nodiscard]] bool NamedPipeDisconnectForProcess(::duetos::core::Process* proc, u64 handle);
+
+/// FlushFileBuffers on the write end of a pipe: waits, cancellably, until the
+/// other side has read what is in the pipe now. 0 (also for any other handle),
+/// `ipc::kPipeErrBrokenPipe` when the readers left some of it, or another
+/// negative value for a dead handle or a killed caller.
+[[nodiscard]] i64 PipeFlushForProcess(::duetos::core::Process* proc, u64 handle);
+
+/// Duplicate one inheritable Win32 file handle into an unpublished child, or
+/// into the running process itself (`child == parent`).
 /// Parent row validation, snapshot, and pipe-end retain are atomic with
 /// respect to CloseForProcess; child publication uses the generation-checked
 /// reserve/publish protocol. Returns 0 on failure, otherwise the child handle.
@@ -234,8 +284,8 @@ bool UnlinkForProcess(::duetos::core::Process* proc, const char* path, bool* out
 /// from `proc->root` and live on the same fat32 volume (cross-volume
 /// rename returns false in v0 — needs a streaming copy).
 /// Implementation is copy-then-delete: non-atomic with respect to
-/// power loss. `dst` must
-/// not already exist (no implicit overwrite). Returns true on
+/// power loss. An existing
+/// `dst` file is replaced. Returns true on
 /// success. FAT32: a source (or replaced destination) held by a Win32 handle
 /// without FILE_SHARE_DELETE fails with `*out_sharing_violation` set
 /// (optional); open handles on the source follow the rename.

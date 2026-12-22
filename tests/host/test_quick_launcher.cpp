@@ -96,7 +96,7 @@ void TestBuiltInCatalogAndActions()
     // Every ThemeRole app + bespoke viewer + Settings panel + desktop applet present.
     const char* expected_apps[] = {
         "Calculator",
-        "Notepad",
+        "Notes",
         "Task Manager",
         "Kernel Log",
         "Files",
@@ -220,9 +220,10 @@ void TestOpenWindowsAndCapacityBounds()
     // Empty query places active -> visible -> minimized windows ahead of apps.
     CHECK(s.MatchedItem(0)->kind == QuickLaunchKind::Window && StrEq(s.MatchedItem(0)->title, "Notepad"));
     CHECK(s.MatchedItem(1)->kind == QuickLaunchKind::Window && StrEq(s.MatchedItem(1)->title, "Browser"));
-    CHECK(StrEq(s.MatchedItem(1)->subtitle, "Open Window - Jump"));
+    CHECK(StrEq(s.MatchedItem(0)->subtitle, "Active window"));
+    CHECK(StrEq(s.MatchedItem(1)->subtitle, "Open window"));
     CHECK(s.MatchedItem(2)->kind == QuickLaunchKind::Window && StrEq(s.MatchedItem(2)->title, "Files"));
-    CHECK(StrEq(s.MatchedItem(2)->subtitle, "Minimized - Restore"));
+    CHECK(StrEq(s.MatchedItem(2)->subtitle, "Minimized"));
     CHECK(s.MatchedItem(2)->window_minimized);
 
     // Search jumps directly to minimized PE window.
@@ -427,6 +428,26 @@ void TestTaskbarTabStateAndTooltipFormatting()
     CHECK(StrEq(tiny, "VeryLo (Active)"));
 }
 
+void TestFriendlySearchAliases()
+{
+    QuickLauncherCoreState st{};
+    st.OpenWithBuiltInCatalog();
+
+    auto assert_top_is = [&](const char* q, const char* expected_title)
+    {
+        st.SetQuery(q);
+        CHECK(st.MatchCount() > 0);
+        const QuickLaunchItem* top = st.MatchedItem(0);
+        CHECK(top != nullptr && StrEq(top->title, expected_title));
+    };
+
+    assert_top_is("cmd", "Terminal");
+    assert_top_is("bash", "Terminal");
+    assert_top_is("folder", "Files");
+    assert_top_is("prefs", "Settings");
+    assert_top_is("perf", "System Monitor");
+}
+
 } // namespace
 
 int main()
@@ -438,6 +459,7 @@ int main()
     TestMouseGeometryAndActions();
     TestSystemActionDispatchMetadata();
     TestTaskbarTabStateAndTooltipFormatting();
+    TestFriendlySearchAliases();
 
     if (g_failures != 0)
     {

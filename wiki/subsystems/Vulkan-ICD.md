@@ -23,10 +23,11 @@ kernel means Vulkan calls funnel into the same place as every other
 GPU-touching code path.
 
 The v0 ICD is **CPU-side only**. Command buffers record opcodes into a
-per-buffer tape. `vkQueueSubmit` replays the tape on the CPU; the only
-opcodes that produce visible output are `vkCmdClearColorImage` (against
-a scanout-backed image) and `vkQueuePresentKHR` (which flushes the
-damage rect through the compositor).
+per-buffer tape. `vkQueueSubmit` replays the tape on the CPU: clears,
+copies, `Draw` (SPIR-V shader rasterizer, with a fixed-function
+fallback), `DrawIndexed` (fixed-function rasterizer only) and
+`Dispatch` (SPIR-V compute) all produce real results. Nothing is
+submitted to GPU hardware.
 
 What that buys us today:
 
@@ -37,9 +38,8 @@ What that buys us today:
   real device + queue + command list shape.
 - The WSI surface acquires + presents real framebuffer pixels.
 
-What it does **not** buy us yet: pixel-shader execution, vertex
-processing, or any submission to real silicon. Those are the gating
-slices for the per-vendor GPU drivers
+What it does **not** buy us yet: any submission to real silicon. That
+is the gating slice for the per-vendor GPU drivers
 ([Graphics Drivers](../drivers/Graphics-Drivers.md)) to actually paint
 their commands.
 
@@ -58,7 +58,7 @@ their commands.
 | [`graphics_vk_spirv.h`](../../kernel/subsystems/graphics/graphics_vk_spirv.h) | SPIR-V interpreter public interface |
 | [`graphics_vk_spirv_parse.cpp`](../../kernel/subsystems/graphics/graphics_vk_spirv_parse.cpp) | Module parser (types, constants, decorations, basic blocks) |
 | [`graphics_vk_spirv_exec.cpp`](../../kernel/subsystems/graphics/graphics_vk_spirv_exec.cpp) | Interpreter execution engine |
-| [`graphics_vk_spirv_selftest.cpp`](../../kernel/subsystems/graphics/graphics_vk_spirv_selftest.cpp) | Boot self-test (3 canonical SPIR-V modules) |
+| [`graphics_vk_spirv_selftest.cpp`](../../kernel/subsystems/graphics/graphics_vk_spirv_selftest.cpp) | Boot self-test (7 canonical SPIR-V modules) |
 | [`graphics_vk_shaderraster.cpp`](../../kernel/subsystems/graphics/graphics_vk_shaderraster.cpp) | Shader-based rasterizer hook (`vkCmdDraw` -> SPIR-V interpreter) |
 | [`graphics_vk_selftest.cpp`](../../kernel/subsystems/graphics/graphics_vk_selftest.cpp) | Boot self-test (lifecycle) |
 | [`graphics_vk_internal.h`](../../kernel/subsystems/graphics/graphics_vk_internal.h) | Shared per-handle structures |
@@ -68,9 +68,10 @@ their commands.
 Every Vulkan handle (`VkInstance`, `VkDevice`, `VkQueue`,
 `VkCommandBuffer`, `VkImage`, `VkBuffer`, `VkPipeline`, …) is a
 slot-indexed 64-bit ID. Per-kind pools live in the subsystem with
-fixed slot counts (32 per kind in v0). The ID is composed
+fixed slot counts (256 per kind). The ID is composed
 `base + slot` where the base differs per kind (e.g. instance handles
-start at `0x10000`, devices at `0x20000`, …). That makes a stray
+start at `0x10000`, physical devices at `0x20000`, devices at
+`0x30000`, …). That makes a stray
 "wrong kind of handle" obvious in a debugger without paying the cost
 of a real opaque dispatch table.
 
@@ -81,9 +82,18 @@ syscall path.
 
 ## Command Buffer Tape
 
-`vkBeginCommandBuffer` allocates a fresh tape; every `vkCmd*` call
-appends an opcode + parameters. `vkEndCommandBuffer` flips the buffer
-state from "recording" to "executable."
+`vkBeginCommandBuffer` rewinds the buffer's tape; every `vkCmd*` call
+appends an opcode + parameters. The tape is kernel heap: it starts at 32
+commands on the first `vkCmd*`, grows to at most 1024, and stays with the
+buffer until that is freed. `vkEndCommandBuffer` flips the buffer state from
+"recording" to "executable."
+
+Tape bytes are charged to the owning process before they are allocated (16 MiB
+per process, 48 MiB for all) and refunded when the tape is replaced or the
+buffer is freed or reaped. `vkCmd*` returns nothing to the program, so a command
+that is refused (tape full, charge or heap exhausted) is remembered in the buffer
+and `vkEndCommandBuffer` returns `VK_ERROR_OUT_OF_HOST_MEMORY`. That buffer does
+not become executable; `vkBeginCommandBuffer` and the resets clear the error.
 
 `vkQueueSubmit` walks the tape. Today's opcodes:
 
@@ -92,10 +102,38 @@ state from "recording" to "executable."
 | `vkCmdClearColorImage` | Writes the clear colour to the image's backing memory. If the image is scanout-backed, the framebuffer's damage rect is widened. |
 | `vkCmdBindPipeline`, `vkCmdBindDescriptorSets`, `vkCmdBindIndexBuffer` | Update tape-local "current state" only. |
 | `vkCmdBindVertexBuffers` | Recorded; the binding-0 buffer + offset feed the software triangle rasterizer at `vkCmdDraw` replay time. |
-| `vkCmdDraw` | Software triangle rasterizer — paints flat-shaded triangles into the bound scanout-backed render target via the DuetOS v0 fixed vertex format (see below). Bumps `vk_triangles_drawn` by `vertex_count / 3` regardless of whether pixels reach the framebuffer. |
-| `vkCmdDrawIndexed`, `vkCmdDispatch` | Bump a counter. No pixels move (no index-buffer fetch in the rasterizer yet; no shader to run for compute). |
+| `vkCmdDraw` | Tries the SPIR-V shader rasterizer first (triangle list, pipeline with a parsed VS and FS). Otherwise the fixed-function rasterizer draws the DuetOS v0/v1 vertex format (see below); only that path bumps `vk_triangles_drawn`. |
+| `vkCmdDrawIndexed` | Fixed-function rasterizer only: fetches indices and draws the DuetOS v0/v1 vertex format. No shaders run. |
+| `vkCmdDispatch` | Runs the compute shader in the SPIR-V interpreter. |
 | `vkCmdCopyBuffer`, `vkCmdCopyImage`, `vkCmdCopyBufferToImage` | Real `memcpy` between mapped backing buffers. |
-| `vkCmdPipelineBarrier`, `vkCmdSetViewport`, `vkCmdSetScissor` | No-op (state recorded, not enforced). |
+| `vkCmdPipelineBarrier`, `vkCmdSetViewport` | No-op (state recorded, not enforced). |
+| `vkCmdSetScissor` | Enforced by the rasterizer. |
+
+### Freeing mapped device memory
+
+`vkFreeMemory` on memory that is mapped into the program unmaps first and
+releases afterwards. The kernel refuses the unmap while a write lease covers
+the range (a GUI send whose packet lies in the mapping holds one). The record
+then stays `retiring`: the handle is dead, but the slot, the quota charge and
+the frames are kept, because the program can still reach them. The owner's next
+`vkAllocateMemory` or submit tries again, and so does `VkReapByOwner` at process
+exit. Nothing is refunded or freed before the mapping is gone
+(`BeginMemoryTeardownLocked` / `FinishMemoryTeardown`).
+
+### Long submits and killed programs
+
+A submit replays on the calling thread, inside the syscall, and cancellation is
+cooperative. The replay looks at `SchedCurrentTaskKillPending()` once per tape
+op, blit row and compute workgroup (`ReplayCancelled`), and after every 65536
+units of the [work budget](#work-budget) in between, which is a few shader runs
+at most. A replay that is killed or out of budget unwinds normally, so shader
+locks, pins and deferred frees are released, and `vkQueueSubmit` returns
+`VK_ERROR_DEVICE_LOST`.
+
+Fixed-function draws walk only the vertices or indices that the bound buffer
+holds past the start index, whatever count the program passes; `g_triangles_drawn`
+counts the clamped number. Only a primary command buffer may record
+`vkCmdExecuteCommands`, so the replay nests one level deep at most.
 
 ## Software triangle rasterizer (v1)
 
@@ -103,8 +141,8 @@ state from "recording" to "executable."
 turns `vkCmdDraw` and `vkCmdDrawIndexed` into visible pixels when
 the caller fills its vertex buffer with one of the DuetOS fixed
 vertex formats and points the draw at a scanout-backed render
-target. No SPIR-V execution, no vertex transform — positions are
-already in pixel space — but the rasterizer interpolates colour
+target. This fixed-function path runs no SPIR-V and no vertex transform
+— positions are already in pixel space — but the rasterizer interpolates colour
 (Gouraud), honours per-pixel alpha (src-over) and runs a
 hardware-style depth test on the v1 vertex format.
 
@@ -149,17 +187,17 @@ with the most-recent `vkCmdSetScissor` rect when it's
 non-empty. A zero-extent scissor disables enforcement.
 
 **Depth test:** when the vertex format is v1 AND
-`vkCmdSetDepthTestEnable(cb, 1)` has run AND the shared depth
+`vkCmdSetDepthTestEnable(cb, 1)` has run AND the target's depth
 surface allocates successfully:
 
 - Z is interpolated barycentrically per pixel using the same
   weights as colour.
-- The depth surface is a single `u16` per-pixel buffer sized to
-  the live framebuffer extent (one buffer total — v0 doesn't
-  multi-target). Lazy-allocated through `kheap` on the first
+- There is one 16-bit (`u16`) depth surface per render target (scanout
+  or `VkImage`), sized to the target extent, up to 64
+  (`kMaxDepthSurfaces`). Lazy-allocated through `kheap` on the first
   Z-test draw; cleared to `0xFFFF` (far) at alloc and by
-  `vkCmdClearDepthStencilImage` (recognising the canonical
-  `0.0f` / `1.0f` bit patterns to avoid pulling in soft-float).
+  `vkCmdClearDepthStencilImage` (any depth value is clamped to
+  [0, 1] and scaled to 16 bits; NaN clears to far).
 - `vkCmdSetDepthCompareOp(cb, op)` honours every Vulkan
   compare op (Never / Less / Equal / LessOrEqual / Greater /
   NotEqual / GreaterOrEqual / Always). Default Less.
@@ -194,15 +232,17 @@ rasterizer at submit time:
 | `vkCmdSetPrimitiveTopology` | sets `topology` |
 | `vkCmdSetVertexFormatDuet` *(extension)* | sets `vertex_format` (0 = v0, 1 = v1) |
 | `vkCmdSetDepthTestEnable` / `SetDepthWriteEnable` / `SetDepthCompareOp` | gates depth |
-| `vkCmdClearDepthStencilImage` | lazy-allocates + clears the shared depth surface |
+| `vkCmdClearDepthStencilImage` | lazy-allocates + clears the target's depth surface |
 
 State is per-command-buffer; a secondary cb invoked via
-`vkCmdExecuteCommands` starts with fresh state in its own
-recursion of the replay walker.
+`vkCmdExecuteCommands` starts with fresh state in its own pass of the
+replay walker. Only a primary can record `vkCmdExecuteCommands`,
+and the replay skips one found in a secondary, so replay is one level deep.
 
 **Counters** — `vk_triangles_drawn` ticks per dispatched
 triangle (TriangleList: `vertex_count / 3`; strip/fan:
-`vertex_count - 2`; same for indexed-draw counts) regardless of
+`vertex_count - 2`; same for indexed-draw counts; the count is first
+cut to what the bound buffer holds) regardless of
 whether the rasterizer actually paints (counter bumps before
 the scanout / host-visible / format gates), so the dispatch
 chain is observable to tests that don't own the live
@@ -217,23 +257,24 @@ culling at raster time. Cull modes: 0=None, 1=Front, 2=Back,
 triangles whose orientation matches the cull selection are
 dropped before the bbox walk. Default is "no culling".
 
+**Perspective-correct interpolation:** the shader-path rasterizer
+enables it automatically when every triangle vertex reports a
+positive `gl_Position.w` from the VS — each vertex's `1/w` is
+computed once, varyings are pre-divided by `w`, both `value/w` and
+`1/w` are interpolated linearly across the triangle, and a per-pixel
+divide recovers the correct attribute. Orthographic projections
+(`w == 0` or NaN) fall back to the affine path without producing
+artefacts. The fixed-function v0/v1 vertex format rasterizer remains
+affine — its inputs are pixel-space pre-projected, so perspective
+correction would be a no-op there anyway.
+
 Out of scope — deferred:
 
-- Texture sampling. The descriptor surface accepts
-  `CombinedImageSampler` binds but the rasterizer has no
-  per-pixel sampler fetch path; the bound image-view is recorded
-  for stats only.
-- Perspective-correct attribute interpolation. The shader-path
-  rasterizer enables it automatically when every triangle vertex
-  reports a positive `gl_Position.w` from the VS — each vertex's
-  `1/w` is computed once, varyings are pre-divided by `w`, both
-  `value/w` and `1/w` are interpolated linearly across the
-  triangle, and a per-pixel divide recovers the correct attribute.
-  Orthographic projections (`w == 0` or NaN) fall back to the
-  affine path without producing artefacts. The fixed-function
-  v0/v1 vertex format rasterizer remains affine — its inputs are
-  pixel-space pre-projected, so perspective correction would be a
-  no-op there anyway.
+- Texture sampling in the fixed-function rasterizer. It has no
+  per-pixel sampler fetch path. The SPIR-V shader path does sample
+  (see below).
+- Shaders for indexed draws: `ShaderRasterizeDrawIndexed` returns
+  false, so `vkCmdDrawIndexed` always takes the fixed-function path.
 - Multi-binding vertex buffers — the fixed-function (DuetOS v0/v1
   vertex format) rasterizer reads only binding 0. The SPIR-V
   shader rasterizer honours per-attribute binding indices via
@@ -242,10 +283,6 @@ Out of scope — deferred:
   attribute up against the matching `RasterState::vb_per_binding`
   slot.
 - Multi-rect scissor — only the first scissor rect is recorded.
-
-The reason `Copy*` works while `Draw*` doesn't: copy operations don't
-need shader execution. The framebuffer's pixels move because the
-copy is `memcpy` on CPU memory the framebuffer already mirrors.
 
 ## WSI Path
 
@@ -360,20 +397,44 @@ moved onto this path yet; it still paints in userland.
 
 ## Threading and Locking
 
-- One global spinlock protects the per-kind handle pools — handle
-  allocation is rare, so the contention cost is negligible.
-- Command-buffer recording is per-buffer; concurrent recording of
-  *different* buffers is lock-free.
-- `vkQueueSubmit` takes the queue's spinlock and serialises submits
-  on that queue.
+- One global spinlock (`g_vk_lock`) protects the handle pools and the
+  command tapes.
+- Every `vkCmd*` append takes that lock briefly; tape growth is
+  allocated outside it.
+- `vkQueueSubmit` holds it only to validate handles and pin memory and
+  shaders, then replays with it released. Submits to the same queue are
+  not serialised: as Vulkan requires, the caller must synchronise access
+  to a `VkQueue`.
 - Boot self-test runs single-threaded.
+
+## Work Budget
+
+Replay runs on the submitting thread, so its length is bounded per submit
+(`ReplayWork` in `graphics_vk_internal.h`, `kReplayWorkPerSubmit` = 2^32
+units; one unit is about a pixel, a copied word or a shader step).
+
+- One budget covers all command buffers of a `vkQueueSubmit`, secondaries
+  included. Every op, primitive, pixel row, shader run and compute workgroup
+  charges it.
+- The replay looks at the task's kill flag every 65536 units, and at each tape
+  op, blit row and compute workgroup.
+- When the budget is used up or the task is being killed, the rest of the
+  submit is dropped, the fence is signalled and `vkQueueSubmit` returns
+  `VK_ERROR_DEVICE_LOST`. The next submit starts with a full budget.
+- The fixed-function rasterizer cuts draw counts to the vertices and indices
+  the bound buffers hold. A shader draw runs its full count, because a vertex
+  shader need not read a buffer; only the budget limits it.
 
 ## Capability Gates
 
-Graphics runs in kernel context; the ICD doesn't gate at the
-Vulkan-call level. Capability checks happen one layer up — at the
-syscalls that the Win32 thunks issue to reach the ICD. See
-[Capabilities](../security/Capabilities.md).
+`DoVkCall` (`kernel/syscall/syscall_vk.cpp`) refuses every op unless
+the process holds `kCapSerialConsole` or `kCapDebug`.
+`DuetOS_Vk_Present` and `ClearFramebufferRgba`, which touch the
+scanout, also need `kCapDebug` or `kCapServiceControl` and return 0
+otherwise. `ClearFramebufferRgba` also returns 0 while the desktop does not own
+the screen (login gate, security prompt, secure screen, text console). Clears, copies, blits and draws reach the scanout only when the
+kernel itself owns the command buffer (pid 0); a program's draw needs an
+image of its own as target. See [Capabilities](../security/Capabilities.md).
 
 ## SPIR-V interpreter (v1)
 
@@ -393,7 +454,7 @@ function that indexes the fixed `[kMaxIds]` `ExecContext` / `Program`
 tables bounds the id at its choke point — `SetScalar`, `AllocComposite`,
 `IsComposite`, `DoLoad`, `DoStore`, `DoAccessChain` all reject
 `id == 0 || id >= kMaxIds` before touching the table. Without this a
-module with `result_id ≥ 512` was a guest-driven OOB write into kernel
+module with `result_id >= 2048` was a guest-driven OOB write into kernel
 `.bss`. See [Design-Decisions](../reference/Design-Decisions.md)
 (2026-06-17).
 
@@ -412,7 +473,7 @@ the kernel is compiled `-mno-sse -mno-sse2` and cannot link any
 compiler-rt soft-float helpers. Sf32 covers Add / Sub / Mul / Div
 / Sqrt / Neg / Abs / Min / Max / Clamp / Mix / Step + comparison
 + int<->float conversion, all with NaN-unordered IEEE
-semantics. 43-vector boot self-test validates the implementation.
+semantics. 63-vector boot self-test validates the implementation.
 
 **Opcodes the executor dispatches today:**
 
@@ -429,7 +490,8 @@ semantics. 43-vector boot self-test validates the implementation.
 | Function call | `OpFunctionCall` — real call: positional arg→`OpFunctionParameter` binding, callee block execution, `OpReturnValue`→result copy |
 | Extended | `OpExtInst` against `GLSL.std.450`: `Sqrt`, `Sin`, `Cos`, `Pow`, `FMin`, `FMax`, `FClamp`, `FMix`, `Step`, `Length`, `Normalize`, `Cross` |
 
-Per-shader step budget (`kStepBudget = 8192`) caps runaway loops.
+Per-shader step budget (`kStepBudget = 32768`) caps runaway loops. An
+instruction costs one step plus one for every 16 words of its length.
 
 **Function calls** are real, not inlined-away by assumption: a
 front-end (DXC especially) that leaves helper functions as
@@ -456,7 +518,7 @@ error on the reduced range). `Sf32Exp` / `Sf32Log` use degree-5
 polynomial expansions with 2^n / log2 mantissa decomposition; `Sf32Pow`
 composes `exp(y * log(x))` for positive bases. The soft-float
 self-test asserts each with ULP-tolerance bounds — `Sf32SelfTest`
-emits `[util/soft_float] self-test PASS (55 vectors)` on clean
+emits `[util/soft_float] self-test PASS (63 vectors)` on clean
 boot.
 
 **Shader-rasterizer hook** (`graphics_vk_shaderraster.cpp`):
@@ -474,7 +536,7 @@ boot.
   packed BGRA8 for the framebuffer.
 - Topology: TriangleList only on the shader path; other
   topologies fall back to the fixed-function rasterizer.
-- Painted-pixel cap (65k per draw) so a runaway fullscreen
+- Painted-pixel cap (2,097,152 per draw) so a runaway fullscreen
   shader cannot brick the boot.
 
 **Compute shader dispatch** (`ShaderDispatchCompute`):
@@ -534,12 +596,8 @@ boot.
   `OpTypeSampledImage` and decorates variables with
   `DescriptorSet` / `Binding` indices.
 - `OpSampledImage` (combined image+sampler), `OpImageSampleImplicitLod`,
-  and `OpImageSampleExplicitLod` execute. Today they return the UV
-  coordinate as `(u, v, 0, 1)` — the "missing texture" diagnostic
-  pattern. A shader that samples a 2D texture now produces a
-  smooth gradient instead of zero; the descriptor-set fetch path
-  that replaces the fallback with real texel data lands in the
-  next slice.
+  and `OpImageSampleExplicitLod` execute. They fetch real texels from
+  the bound sampled-image descriptor (`SampleImageSf32`).
 
 **Multi-format image support:**
 
@@ -548,17 +606,17 @@ boot.
   `0 = B8G8R8A8_UNORM`, `1 = R8G8B8A8_UNORM`, `2 = R8_UNORM`,
   `3 = R8G8_UNORM`, `4 = R16_UNORM`, `5 = R32G32B32A32_SFLOAT`.
   All report the baseline feature set (sampled / color
-  attachment / transfer); format-aware sample + blit paths land
-  with the texel-fetch slice.
+  attachment / transfer).
 
 **Boot self-tests:**
 
-- `[util/soft_float] self-test PASS (43 vectors)` — soft-float
+- `[util/soft_float] self-test PASS (63 vectors)` — soft-float
   primitives.
-- `[subsys/graphics/spirv] self-test PASS (3 modules executed)` —
-  three hand-crafted SPIR-V modules (constant vec4 fragment,
-  Sf32 add via OpFAdd, vec3*scalar via OpVectorTimesScalar) parse
-  and execute end-to-end with the expected outputs.
+- `[subsys/graphics/spirv] self-test PASS (7 modules executed)` —
+  seven hand-crafted SPIR-V modules (among them a constant vec4
+  fragment, Sf32 add via OpFAdd and vec3*scalar via
+  OpVectorTimesScalar) parse and execute end-to-end with the expected
+  outputs.
 
 The shader hook is OPT-IN — it returns false (no paint) when:
 
@@ -601,7 +659,7 @@ syscall whose `rdi` argument selects which `VkOp` to invoke.
 | `vkAllocateMemory` / `vkFreeMemory` | `kVkOpAllocateMemory` / `kVkOpFreeMemory` (host-visible coherent memory type) |
 | `vkCreateBuffer` / `vkDestroyBuffer` | `kVkOpCreateBuffer` / `kVkOpDestroyBuffer` |
 | `vkBindBufferMemory` | `kVkOpBindBufferMemory` |
-| `vkMapMemory` / `vkUnmapMemory` | `kVkOpMapMemory` / `kVkOpUnmapMemory` (returns the kernel's kheap-backed host pointer; userland reads / writes directly since v0 has no per-process VM gate on this surface) |
+| `vkMapMemory` / `vkUnmapMemory` | `kVkOpMapMemory` / `kVkOpUnmapMemory` (maps the memory object's frames into the caller's address space and returns that user address; no kernel pointer is exposed) |
 | `vkCreateImage` / `vkDestroyImage` / `vkBindImageMemory` | `kVkOpCreateImage` / `kVkOpDestroyImage` / `kVkOpBindImageMemory` (BGRA8 default format) |
 | `vkCreateCommandPool` / `vkDestroyCommandPool` | `kVkOpCreateCommandPool` / `kVkOpDestroyCommandPool` |
 | `vkAllocateCommandBuffers` | `kVkOpAllocateCommandBuffer` (v0 single buffer per call) |
@@ -641,12 +699,13 @@ because the DX DLLs are freestanding single-TU builds.
 
 ### Guest-pointer & bounds validation (security boundary)
 
-`SYS_VK_CALL` is reachable from any Win32 PE, so every op treats its
+`SYS_VK_CALL` is reachable from any PE that holds `kCapSerialConsole`
+or `kCapDebug`, so every op treats its
 trap-frame arguments as hostile. Two disciplines are enforced uniformly:
 
 - **No raw guest-pointer dereference in the ICD.** Scalar out-params go
   through `mm::CopyToUser` / `CopyFromUser` (`UserStore` / `UserLoad`), and
-  `OpCreateShaderModule` bounces the SPIR-V into a capped (16 MiB) kernel
+  `OpCreateShaderModule` bounces the SPIR-V into a capped (1 MiB) kernel
   buffer via `CopyFromUser` before the parser ever reads it — the ICD keeps
   its own owning copy, so the bounce is freed immediately. A bad / unmapped /
   read-only guest pointer or an oversized length yields a clean failure, not
@@ -680,7 +739,7 @@ to mint an image whose clears paint the live framebuffer), and
   binds parseable VS + FS modules (TriangleList only).
 - **SPIR-V texture sampling.** `OpImageSampleImplicitLod` /
   `OpImageSampleExplicitLod` fetch through the bound (set 0,
-  binding 0) sampled-image descriptor via `SampleImageRgba8`. The
+  binding 0) sampled-image descriptor via `SampleImageSf32`. The
   per-axis addressing mode is driven by the VkSampler the caller
   pinned at descriptor-update time — `VkCreateSampler` records
   `addressModeU` / `_V` / `_W` into a per-handle `SamplerRecord`,
@@ -698,9 +757,8 @@ to mint an image whose clears paint the live framebuffer), and
   the other axis follows its own fold. v0's CLAMP_TO_BORDER
   border colour is always transparent black (0,0,0,0); per-sampler
   border tints land when `VkSamplerCreateInfo` grows a
-  `borderColor` field. Unbound samples still return the UV
-  coordinate as `(u, v, 0, 1)` — the "missing texture"
-  diagnostic. Explicit LOD (no mipmap chain) is still
+  `borderColor` field. Unbound or invalid descriptors return opaque
+  black `(0, 0, 0, 1)`. Explicit LOD (no mipmap chain) is still
   unimplemented; the W axis is recorded but only meaningful for
   3D / cube images that v0 doesn't yet ship.
 - **SPIR-V storage-image access.** `OpImageRead` / `OpImageFetch`
@@ -723,11 +781,12 @@ to mint an image whose clears paint the live framebuffer), and
   OOB-no-clobber invariant. Explicit LOD (no mipmap chain) and
   multisample images remain unimplemented.
 - **SPIR-V derivative / barrier / atomic opcodes.** `OpDPdx`,
-  `OpDPdy`, `OpFwidth` (plus `Fine` / `Coarse` variants) return
-  zero — GAP: real derivatives need 2×2-quad fragment execution
-  that the serial interpreter doesn't model. `OpControlBarrier`
-  and `OpMemoryBarrier` are no-ops because invocations run
-  serially (the barrier is satisfied trivially). `OpAtomicLoad`,
+  `OpDPdy`, `OpFwidth` (plus `Fine` / `Coarse` variants) are finite
+  differences across a 2×2 pixel quad: a fragment shader that uses
+  them runs its four lanes in step (`ExecuteFragmentQuad`).
+  `OpControlBarrier` pauses each compute invocation until the whole
+  workgroup has reached it (`ExecuteComputeWorkgroup`);
+  `OpMemoryBarrier` is a memory fence. `OpAtomicLoad`,
   `OpAtomicStore`, and the RMW family (`Exchange` / `IIncrement` /
   `IDecrement` / `IAdd` / `ISub` / `SMin` / `UMin` / `SMax` /
   `UMax` / `And` / `Or` / `Xor`) collapse to non-atomic
@@ -736,32 +795,20 @@ to mint an image whose clears paint the live framebuffer), and
   `OpFRem` / `OpFMod` dispatch through the soft-float scalar path
   (FRem = trunc-quotient remainder, FMod = floor-quotient with
   sign of divisor).
-- **SPIR-V perspective correction.** The shader rasterizer is
-  affine (linear pixel-space interpolation in pixel space).
-  Perspective-correct attribute interpolation needs a per-fragment
-  1/w divide which the v2 hook doesn't perform.
-- **Vertex input descriptions.** The shader hook uses a canonical
-  16-byte-per-Location layout instead of consuming the caller's
-  `VkVertexInputAttributeDescription` / `VkVertexInputBindingDescription`.
-  A caller whose vertex layout differs gets garbage values fed
-  into the VS Input variables.
 - **Render targets.** `vkCmdDraw` / `vkCmdDrawIndexed` and clear
   replay paint scanout-backed images (the framebuffer) and
   image-backed targets (non-scanout images bound to host-visible
-  memory) — but image-backed paint is **BGRA8-only** and the
-  software depth test is **scanout-only** (the shared depth surface
-  is sized to the framebuffer extent).
+  memory). Image-backed targets accept every recognised format. There
+  is one 16-bit depth surface per render target (scanout or `VkImage`),
+  up to 64.
 - **Register ABI contract (`vulkan_vk_abi` hosted test).** Every
   `SYS_VK_CALL` (211) site in `vulkan_1.c`, `dx_vk.h`, and `d3d11_smoke.c`
   pads the unused `rsi` trampoline slot with `0` and places arguments in
   `rdx`/`r10`/`r8`/`r9` matching `DoVkCall` in `kernel/syscall/syscall_vk.cpp`;
   [`tools/test/vulkan-vk-abi.py`](../../tools/test/vulkan-vk-abi.py) pins all
-  53 `VkOp` dispatch slots against the userland call sites in CI.
-- **Per-process cleanup.** Kernel handle pools are global with a
-  fixed capacity and no per-process ledger — a PE that exits
-  without destroying its Vulkan handles leaks the slots until
-  reboot. The D3D11 backend tears down on swap-chain destroy; a
-  killed PE doesn't get the chance.
+  84 `VkOp` dispatch slots against the userland call sites in CI.
+- **Handle pools are global** with a fixed capacity. Each handle records
+  its owner pid; process exit frees them (`VkReapByOwner`).
 - **Single queue family.** No async compute, no transfer queue
   separation.
 - **No swapchain resize.** Recreating the swapchain is supported;

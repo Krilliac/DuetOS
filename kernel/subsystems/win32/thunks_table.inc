@@ -725,7 +725,7 @@
     {"kernel32.dll", "CreateFileMappingW", kOffPinReturn0}, {"kernel32.dll", "CreateFileMappingA", kOffPinReturn0},
     {"kernel32.dll", "OpenFileMappingW", kOffPinReturn0}, {"kernel32.dll", "MapViewOfFile", kOffPinReturn0},
     {"kernel32.dll", "MapViewOfFileEx", kOffPinReturn0}, {"kernel32.dll", "UnmapViewOfFile", kOffPinReturn1},
-    {"kernel32.dll", "FlushViewOfFile", kOffPinReturn1}, {"kernel32.dll", "ExpandEnvironmentStringsW", kOffPinReturn0},
+    {"kernel32.dll", "ExpandEnvironmentStringsW", kOffPinReturn0},
     {"kernel32.dll", "ExpandEnvironmentStringsA", kOffPinReturn0},
     {"kernel32.dll", "GetEnvironmentStringsA", kOffPinReturn0},
     // FreeEnvironmentStringsA lives with its W sibling below, on
@@ -833,10 +833,10 @@
     {"kernelbase.dll", "lstrcmpiA", kOffStricmp}, {"kernelbase.dll", "MultiByteToWideChar", kOffMBtoWC},
     {"kernelbase.dll", "WideCharToMultiByte", kOffWCtoMB},
 
-    // bcrypt.dll — CNG crypto. All "no-op success" for v0; real
-    // entropy comes from RtlGenRandom (below) if callers fall
-    // through to it. Most callers handle STATUS_UNSUCCESSFUL by
-    // bailing the crypto path cleanly.
+    // bcrypt.dll — CNG crypto. The real code is userland/libs/bcrypt;
+    // these rows only answer when that DLL is not loaded, and then with
+    // a failure status. A name in neither place gets the status-returning
+    // miss stub (Win32ThunksLookupMiss).
     {"bcrypt.dll", "BCryptOpenAlgorithmProvider", kOffReturnStatusNotImpl},
     {"bcrypt.dll", "BCryptCloseAlgorithmProvider", kOffPinReturn0},
     {"bcrypt.dll", "BCryptGenRandom", kOffReturnStatusNotImpl},

@@ -100,6 +100,9 @@ duetos::net::NetInterfaceUnbindResult g_unbind_result = duetos::net::NetInterfac
 std::atomic<u32> g_active_tx_pins{0};
 std::atomic<u32> g_unbind_while_tx_pinned{0};
 std::atomic<bool> g_park_is_alive{false};
+std::atomic<bool> g_park_control{false}; // the next control-IN waits for g_release_control
+std::atomic<bool> g_in_control{false};
+std::atomic<bool> g_release_control{false};
 std::atomic<bool> g_in_is_alive{false};
 std::atomic<bool> g_release_is_alive{false};
 thread_local bool g_in_rx_harness = false;
@@ -425,6 +428,12 @@ u64 XhciDeviceToken(u8 slot_id)
 }
 bool XhciControlInActual(u8, u8 bmRequestType, u8 bRequest, u16 wValue, u16, void* buf, u16 len, u16* out_actual)
 {
+    if (g_park_control.exchange(false, std::memory_order_acq_rel))
+    {
+        g_in_control.store(true, std::memory_order_release);
+        while (!g_release_control.load(std::memory_order_acquire))
+            std::this_thread::yield();
+    }
     auto* out = static_cast<u8*>(buf);
     std::vector<u8> reply;
     if (bmRequestType == 0x80 && bRequest == 0x06 && (wValue >> 8) == 0x02)
@@ -1501,6 +1510,55 @@ void TestDualControllerEqualSlotCollisionForCdcAndRndis()
     EXPECT_EQ(FramesInUse(), frames_start);
 }
 
+// A bring-up waits for a slow device under the driver's life lock. Taking out
+// any other USB device must not wait for it: the detach callback runs on the
+// hot-plug task. Taking out the device itself must.
+void TestDetachOfAnotherDeviceDoesNotWaitForBringUp()
+{
+    using duetos::drivers::usb::xhci::XhciMakeDeviceToken;
+    (void)CdcEcmDetachDevice(g_device_token, /*dma_released=*/true);
+    (void)RndisDetachDevice(XhciMakeDeviceToken(6, 11), /*dma_released=*/true);
+    const u64 unrelated = XhciMakeDeviceToken(9, 3);
+    const u64 token = XhciMakeDeviceToken(1, 300);
+    for (const Device kind : {Device::CdcEcm, Device::Rndis})
+    {
+        ResetFakes(kind);
+        const bool cdc = kind == Device::CdcEcm;
+        EXPECT_FALSE(cdc ? CdcEcmStatsRead().online : RndisStatsRead().online);
+        g_config = cdc ? CdcEcmConfig() : RndisConfig();
+        g_device_token = token;
+        const u32 frames = FramesInUse();
+        g_in_control.store(false);
+        g_release_control.store(false);
+        g_park_control.store(true);
+        std::thread bring_up([&] { (void)(cdc ? CdcEcmProbeDevice(token) : RndisProbeDevice(token)); });
+        EXPECT_TRUE(WaitForFlag(g_in_control));
+
+        std::atomic<bool> other_done{false};
+        std::atomic<bool> own_done{false};
+        std::thread other(
+            [&]
+            {
+                EXPECT_FALSE(cdc ? CdcEcmDetachDevice(unrelated, true) : RndisDetachDevice(unrelated, true));
+                other_done.store(true);
+            });
+        EXPECT_TRUE(WaitForFlag(other_done));
+        std::thread own(
+            [&]
+            {
+                EXPECT_TRUE(cdc ? CdcEcmDetachDevice(token, true) : RndisDetachDevice(token, true));
+                own_done.store(true);
+            });
+        EXPECT_FALSE(WaitForFlag(own_done, 100));
+        g_release_control.store(true);
+        bring_up.join();
+        other.join();
+        own.join();
+        EXPECT_FALSE(cdc ? CdcEcmStatsRead().online : RndisStatsRead().online);
+        EXPECT_EQ(FramesInUse(), frames);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1528,5 +1586,6 @@ int main(int argc, char** argv)
     TestCdcDrainTimeoutQuarantinesAndBlocksRebind();
     TestRndisDeferredUnbindOutsideTxPinAndRejectedAdmissionRace();
     TestDualControllerEqualSlotCollisionForCdcAndRndis();
+    TestDetachOfAnotherDeviceDoesNotWaitForBringUp();
     return duetos_host_test::finish_main("usbnet_w3c4");
 }

@@ -11,10 +11,17 @@
 
 namespace duetos::time
 {
+inline constexpr u64 kTickHz = 100;
 inline u64 g_w2i_test_ticks = 0;
 
 inline u64 TickCount()
 {
     return g_w2i_test_ticks;
+}
+
+// Time spent in S3 (time/timekeeper.h): this test never sleeps.
+inline u64 BoottimeOffsetNs()
+{
+    return 0;
 }
 } // namespace duetos::time

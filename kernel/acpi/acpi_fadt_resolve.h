@@ -137,6 +137,14 @@ inline constexpr bool AcpiPhysRangeValid(u64 phys, u64 len)
     return len > 0ULL && phys < kMaxPhysAddr && len <= (kMaxPhysAddr - phys);
 }
 
+/// True iff `bytes` consecutive x86 I/O ports starting at `port` exist. Firmware
+/// stores port numbers in 32- and 64-bit fields; check the whole span with this
+/// before narrowing to u16, or port 0x10060 silently becomes port 0x60.
+inline constexpr bool AcpiIoPortSpanValid(u64 port, u64 bytes)
+{
+    return bytes > 0ULL && port <= 0xFFFFULL && bytes <= (0x10000ULL - port);
+}
+
 struct AmlSystemMemoryPlan
 {
     bool valid = false;

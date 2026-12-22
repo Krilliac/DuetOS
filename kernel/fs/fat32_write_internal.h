@@ -28,11 +28,28 @@ namespace duetos::fs::fat32::internal_write
 // freshly allocated cluster's data sectors. FreeClusterChain zeroes
 // a chain's FAT entries with no flush and no discard: it is ONLY the
 // rollback free for clusters this operation allocated and never
-// published (no record or published chain ever pointed at them).
+// published (no record or published chain ever pointed at them). On false
+// (I/O error) the clusters it could not free were reported leaked.
 bool WriteFatEntry(const Volume& v, u32 cluster, u32 value);
 u32 AllocateFreeCluster(const Volume& v);
 bool ZeroCluster(const Volume& v, u32 cluster);
 bool FreeClusterChain(const Volume& v, u32 first_cluster);
+
+// A chain that no record and no other chain leads to yet.
+struct FreshChain
+{
+    u32 first = 0;
+    u32 lowest = 0xFFFFFFFFu; // lowest and highest cluster number in it
+    u32 highest = 0;
+};
+
+// Allocate a chain for `len` (> 0) bytes, fill it with `src` (zeros when null)
+// and the rest of its last cluster with zeros. Clusters are found, filled and
+// marked in runs, not one by one. Nothing is flushed: the caller owes a
+// Fat32Barrier before it publishes the chain (I1), and FreeClusterChain if it
+// gives up before that. `src` must not be the volume scratch. On false (full
+// disk, I/O error) every cluster is free again, or was reported leaked.
+bool Fat32BuildChain(const Volume& v, const u8* src, u64 len, FreshChain* out);
 
 // Rollback after a FAILED write that would have referenced `first_cluster`
 // from a published structure (record, size, FAT link): a failed write may
@@ -71,22 +88,44 @@ bool Fat32ChainShared(const Volume& v, u32 first_cluster);
 // Mount-time duplicate-chain reconciliation (Fat32Probe, writable volume
 // whose clean bit is clear; mount + slot guard held). Retires the second
 // record of an exact torn-rename twin pair (equal first cluster, size and
-// attributes, distinct records) without freeing; records every other shared
+// attributes, distinct records) without freeing - for a folder, the record in
+// the directory its ".." does not name; records every other shared
 // chain in the volume's shared table (or inhibits frees) and WARNs "needs
 // fsck". Bounded by a per-mount I/O budget; an incomplete scan inhibits
 // frees for the mount. It repairs torn renames only and never certifies the
 // volume: a volume found dirty stays dirty until an fsck clears the bit.
 void Fat32ReconcileSharedChains(const Volume& v);
-// Unmount: set the FAT[1] clean bit iff this mount found the volume clean,
-// dirtied it, leaked nothing, the shared table is empty and frees were never
-// inhibited (called from Fat32TrackResetVolume with unmount = true).
-void Fat32MarkCleanAtUnmount(const Volume& v);
+// Make everything written so far durable (file data overwritten in place too),
+// then set the FAT[1] clean bit and flush it. Refused (false, the volume stays
+// dirty) when the mount found the volume dirty, leaked clusters, has shared
+// chains or inhibited frees, or when a write or flush fails. Only a mount that
+// wrote no metadata leaves the bit set on false: the file system is sound, but
+// file data may be lost. A later mutation clears the bit again first.
+bool Fat32MarkClean(const Volume& v);
+// End of this mount's life: free the chains of files unlinked while open
+// whose holders are gone, then Fat32MarkClean. A chain still held is freed too
+// when `free_held` (shutdown: the volume is frozen next, so the clusters cannot
+// be handed out again while a holder lives); otherwise (unmount) it leaks and
+// the volume stays dirty. True = the volume is marked clean on disk.
+bool Fat32CloseOutLocked(const Volume& v, bool free_held);
 // Mount / unmount: forget the per-volume durability state (frees-inhibited,
 // dirty-marked, shared table). Called from Fat32TrackResetVolume.
 void Fat32ResetDurability(const Volume& v);
 // Stamp the SFN record at (lba, off) and its same-sector LFN fragments 0xE5
 // in one sector write. Frees nothing and touches no tracking state.
 bool RetireRecordOnDisk(const Volume& v, u64 lba, u32 off);
+
+// The parent directory that the ".." record of the directory at `dir` names
+// (the root is returned as v.root_cluster). False on a read error, or unless
+// the directory starts with a "." record naming itself and a ".." record.
+bool ReadDirParent(const Volume& v, u32 dir, u32* parent);
+// Point that ".." record at `parent`, in one sector write. Same checks.
+bool WriteDirParent(const Volume& v, u32 dir, u32 parent);
+// Two live records may own the chain at `first` (a move that could neither be
+// finished nor taken back): refuse every further write of this mount, since a
+// delete through one record would empty the other, and leave the volume dirty
+// so that the next mount settles it.
+void Fat32LatchShared(const Volume& v, u32 first, const char* why);
 
 // On-disk SFN walker. `visit` receives the absolute sector LBA,
 // the 32-byte offset inside that sector, the raw 32-byte record,
@@ -141,8 +180,8 @@ struct RecordLoc
 // generation captured before it); true = it is still referenced, now an
 // orphan: the caller must NOT free its chain. Fat32TrackMoved: a rename moved the record (old -> new
 // identity). Fat32TrackReapLocked: drop unreferenced forwards, free
-// unreferenced orphan chains. Fat32TrackResetVolume: mount / unmount (on a
-// writable unmount it first frees unreferenced orphan chains).
+// unreferenced orphan chains. Fat32TrackResetVolume: mount / unmount (an
+// unmount runs Fat32CloseOutLocked first).
 // Fat32TrackResolve: identity -> live record (follows a forward; orphans).
 // Fat32RecordLoad / Fat32RecordStore: read / patch first cluster and size.
 bool Fat32TrackDeleteKeepsChain(const Volume& v, u64 slot_pos, u64 slot_gen, u32 first_cluster, u32 size,

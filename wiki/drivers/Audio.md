@@ -4,21 +4,22 @@
 >
 > **Execution context:** Kernel — IRQ + softirq for buffer completions
 >
-> **Maturity:** Driver shells; minimal output backend
+> **Maturity:** HDA playback and capture through `hda_pcm` and the in-kernel mixer; not validated on real hardware
 
 ## Overview
 
-`kernel/drivers/audio/` houses the audio drivers. Today this is
-primarily Intel HDA (High Definition Audio) shell with stubs for the
-core mixer + audio-server surface that the Win32 `winmm` /
-`xaudio2` DLLs will eventually marshal through.
+`kernel/drivers/audio/` houses the audio drivers, mainly Intel HDA
+(High Definition Audio). HDA playback and capture run through
+`hda_pcm` and the in-kernel mixer (`kernel/subsystems/audio/`), reached
+by `SYS_AUDIO_WRITE` / `SYS_AUDIO_READ`. The syscalls take 48 kHz S16LE stereo; the Win32
+audio DLLs convert and resample in user mode.
 
 ## Intel HDA driver
 
 PCI discovery + classification lives in `kernel/drivers/audio/audio.{h,cpp}`;
 HDA-specific bring-up + codec walking + stream programming lives in
 `kernel/drivers/audio/hda.{h,cpp}` (split out of `audio.cpp` once the
-HDA code grew past the bloat threshold). The shell calls
+HDA code grew past the bloat threshold). `AudioInit` calls
 `hda::BringUp(controller)` for the first HDA controller it finds.
 
 **DMA isolation (DP-20).** `BringUp` attaches the controller to its own IOMMU
@@ -43,12 +44,14 @@ The HDA driver:
   the SD index range.
 - Provides `hda::IssueVerbAndPoll(...)` so future codec
   configuration code (`SET_PIN_WIDGET_CONTROL`,
-  `SET_AMP_GAIN_MUTE`) doesn't re-marshal CORB writes.
+  `SET_AMP_GAIN_MUTE`) doesn't re-marshal CORB writes. The wait for
+  the answer always ends at its deadline, also while unsolicited
+  responses keep arriving.
 - Provides `hda::StreamArm(controller, dir, fmt, bdl_phys,
   buffer_bytes, lvi)` to program a free SD slot's BDL pointer,
-  CBL, LVI, FORMAT, and stream tag. `RUN` is **not** set —
-  flipping it requires real BDL entries pointing at audio buffer
-  pages, which lands in the audio-server slice.
+  CBL, LVI, FORMAT, and stream tag. `StreamArm` does **not** set
+  `RUN`; the caller starts the stream with `StreamRun` once the BDL
+  points at real buffer pages.
 - Provides `hda::FindFirstOutputPath()` as the v0 routing
   heuristic: prefer Speaker, then Headphone Out, then Line Out
   from the jack inventory, and pair the selected pin with the
@@ -73,7 +76,7 @@ Slice 2 of the ToaruOS clean-room port landed the in-kernel
 backend layer.
 
 ```
-[ Producer ]                       winmm / xaudio2 / native apps (future)
+[ Producer ]                       winmm / xaudio2 / mmdevapi / dsound engines, native apps
         |
 [ Audio backend ]                  kernel/subsystems/audio/audio_backend.{h,cpp}
         |   (Init / Start / Stop / WritePcm* / WriteSine / AudioOnOutputDeviceChange)
@@ -91,14 +94,14 @@ DuetOS's compositor and toolkit are in-kernel rather than userland
 (see [Subsystem Isolation](../kernel/Subsystem-Isolation.md)), so
 the "audio server" in this stack is also an in-kernel subsystem
 (`kernel/subsystems/audio/`) rather than a separate IPC-isolated
-process. Producers reach it through an in-kernel API today; a
-future slice exposes `SYS_AUDIO_*` syscalls for ring-3 PE thunks
-(`winmm!waveOutWrite`, `xaudio2!IXAudio2SourceVoice::SubmitSourceBuffer`).
+process. In-kernel producers call its API directly; ring-3 callers
+(the Win32 audio DLLs) play through `SYS_AUDIO_WRITE` (210) and ask
+`SYS_AUDIO_DEVICE_INFO` (198) how much is still queued.
 
-The backend's v0 format is fixed at S16LE / 48 kHz / stereo —
+The backend's ring format is fixed at S16LE / 48 kHz / stereo,
 HDA's consumer default. Producers convert to that shape before
-calling `WritePcmS16Stereo`; a follow-up slice adds format /
-sample-rate conversion when a producer demands a different format.
+calling `WritePcmS16Stereo`. A kernel-side converting entrypoint
+(`AudioWritePcmConverted`) exists but has no kernel caller yet.
 
 ### Software master gain (F-030)
 
@@ -124,8 +127,19 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
 
 `kernel/subsystems/audio/audio_backend.{h,cpp}` owns a lock-safe
 (`g_mixer_lock`), LPIB-anchored per-producer write-cursor table
-(`AudioCursorTable`, `kMaxAudioProducers = 8`,
+(`AudioCursorTable`, `kMaxAudioProducers = 32`,
 `kDefaultLeadFrames = 128` ≈ 2.67 ms at 48 kHz):
+
+- **Streams of a process**: `SYS_AUDIO_WRITE` takes a stream id 0..7 in its
+  third argument (`kMaxStreamsPerOwner`). Every process and stream has a slot
+  of its own (`WritePcmForOwner`), so they are all mixed;
+  `SYS_AUDIO_DEVICE_INFO` op 10 reports what one of the caller's streams has
+  queued (`QueuedFramesForOwner`). The user's mixer still shows one entry and
+  one volume per process.
+- **USB output**: the same slots carry a second cursor for the primary USB
+  device's ring (`UsbAudioPrimaryMixPcmS16Stereo`). Writers are summed there
+  too, and a full ring takes less instead of dropping queued sound. Only the
+  kernel's own tones (`WritePcmS16Stereo`) still append and overwrite.
 
 - **Producer lifecycle**: `AcquireProducer(owner_tag)` allocates a slot,
   `WritePcmProducer(producer_id, samples, frame_count)` mixes frames at
@@ -148,6 +162,25 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
   at caller-supplied `frame_offset`) and `WritePcmS16StereoOverwrite`
   (replace at `frame_offset`, used by `WriteSine`) remain available and
   serialized under `g_mixer_lock`.
+
+### User-mode engine of the Win32 audio DLLs
+
+`winmm`, `winmm_32`, `xaudio2_8`, `mmdevapi` and `dsound` include
+`userland/libs/common/duet_audio_engine.h`. One thread per DLL and process
+starts with the first stream and is joined when the last one goes. Each DLL
+plays as a kernel stream of its own (`DUET_AE_STREAM_*`), so a program that
+uses DirectSound for music and waveOut for the rest hears both, and neither
+engine waits for the other. Every 10 ms an engine asks the kernel how much of
+its stream is still queued
+(`SYS_AUDIO_DEVICE_INFO` op 10: 1 + frames, 0 without an active output),
+mixes 10 ms blocks until 50 ms (2400 frames) are queued, keeps what a short
+write did not take, and reports what has been heard. A missing device, one
+whose DMA stands still for 250 ms, or one that takes no frame for that long
+(HDMI reported active without an open stream) drops the sound at the speed of
+the clock, so a program that waits for "buffer done" goes on.
+
+- A stream's resampler keeps its phase and last frame between blocks
+  (`duet_audio_stream_mix`), so 44.1 kHz sound is continuous.
 
 ## Known Limits / GAPs
 
@@ -188,17 +221,24 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
   microphone running until it exits, because there is no capture-close
   syscall yet.
 - **Capture is cap-gated.** `SYS_AUDIO_READ` and the capture ops of
-  `SYS_AUDIO_DEVICE_INFO` require `kCapInput`
-  (`kernel/syscall/audio_syscall.cpp`); without it the caller sees no
-  capture device and the microphone is never started. The refusal is not
+  `SYS_AUDIO_DEVICE_INFO` require `kCapAudioCapture` (cap 14,
+  `kernel/syscall/audio_syscall.cpp`). `kCapInput` does not grant
+  recording. No built-in role except `root` holds it; grant it
+  explicitly (`elevate AudioCapture`). The trusted set
+  (`CapSetTrusted()`) holds every cap, this one included. Without it the
+  caller sees no capture device and the microphone is never started. The refusal is not
   counted as a sandbox denial, so a polling capless app is not killed.
   Playback is ungated by design: it is an output, each process mixes only
-  through its own producer cursor (it cannot read, overwrite or silence
+  through its own producer cursors (it cannot read, overwrite or silence
   another producer), and the per-process mixer volume / mute lets the user
-  silence any process. GAP: capture shares `kCapInput` until a dedicated
-  capture cap exists. See [Capabilities](../security/Capabilities.md).
-- **No format conversion / sample-rate conversion.** Producers
-  must submit S16LE / 48 kHz / stereo.
+  silence any process. See [Capabilities](../security/Capabilities.md).
+- **No kernel-side format or sample-rate conversion on the syscall
+  path.** `SYS_AUDIO_WRITE` takes S16LE / 48 kHz / stereo; the Win32
+  audio DLLs convert and resample before they call it
+  (`userland/libs/common/duet_audio_mix.h`).
+- **The ring repeats when nobody writes.** After the last producer stops,
+  the DMA keeps reading the 85 ms ring; only space a later write enters is
+  cleared.
 
 ## Wave 23 HDA Codec Quirks (`hda_codec_quirks.h`)
 
@@ -213,6 +253,7 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
 
 - `kernel/drivers/usb/usb_audio_isoch.{h,cpp}` drives the primary USB Audio device's isochronous OUT endpoint over xHCI (`xhci_isoch.cpp`) using three 10 ms batches filled from `UsbAudioIsochFillPacket` (backed by `UsbAudioIsochPacer` for 44.1 / 48 / 96 kHz cadence, emitting zero-padded silence on PCM ring underrun).
 - `UsbAudioHasActiveOutput()` is gated on `isoch_drain_online`, which flips true only after hardware completes its first isochronous OUT batch and flips false on detach, overdue completion (>100 ms), or fatal transfer error so `audio_backend` falls back cleanly to HDA.
+- The device's PCM ring holds 4096 frames (85 ms at 48 kHz). A backend write takes only the frames that fit and returns that number, as on HD Audio, so a producer can pace itself; it no longer throws away sound that was already accepted (`test_speech_usb_output`). Every program and the narrator have their own cursor in the ring, so their sounds are mixed (`test_gwa_usb_mix`). GAP: a device that completes nothing for 100 ms is taken offline until it is plugged in again; an overloaded QEMU host is enough to cause that.
 - Verified on QEMU `-device usb-audio` via `tools/test/usb-audio-isoch-smoke.sh` (both `[usb-audio-isoch] drain online` and `[usb-audio-isoch] drain progress` with advancing packet counts) and host tests `test_usb_audio_isoch_gate`, `test_xhci_isoch`, and `test_xhci_lifecycle_w3sc2`; physical bare-metal UAC1/UAC2 silicon audible output and USB Audio capture (isochronous IN) remain unverified / GAP.
 
 ## Related Pages

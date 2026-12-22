@@ -121,6 +121,16 @@ duetos_validate_grub_inputs() {
     fi
 }
 duetos_validate_grub_inputs
+# Build a sidecar boot ISO. grub-mkrescue is chatty on success, so its output
+# is shown only when it fails; `set -e` must not end the script before that.
+duetos_build_iso() {
+    local out_iso="$1" stage_dir="$2" output
+    if ! output="$(grub-mkrescue --compress=xz -o "${out_iso}" "${stage_dir}" 2>&1)" || [[ ! -f "${out_iso}" ]]; then
+        printf '%s\n' "${output}" >&2
+        echo "error: ISO build failed: grub-mkrescue did not produce ${out_iso}" >&2
+        exit 1
+    fi
+}
 # Boot firmware: UEFI (OVMF) by default, SeaBIOS when
 # DUETOS_LEGACY=1. UEFI is the primary target for commodity
 # PC hardware post-2010; SeaBIOS stays available for
@@ -277,8 +287,7 @@ menuentry "DuetOS — extra cmdline" {
     boot
 }
 EOF
-    grub-mkrescue --compress=xz -o "${EXTRA_ISO}" "${EXTRA_ISO_STAGE}" >/dev/null 2>&1
-    [[ -f "${EXTRA_ISO}" ]] || { echo "error: failed to build extra-cmdline ISO ${EXTRA_ISO}" >&2; exit 1; }
+    duetos_build_iso "${EXTRA_ISO}" "${EXTRA_ISO_STAGE}"
     ISO_IMAGE="${EXTRA_ISO}"
     BOOT_SOURCE=(-cdrom "${ISO_IMAGE}" -boot d)
     echo "[run.sh] extra cmdline ISO: ${ISO_IMAGE}"
@@ -326,11 +335,7 @@ menuentry "DuetOS — smoke ${SMOKE_PROFILE}" {
     boot
 }
 EOF
-    grub-mkrescue --compress=xz -o "${SMOKE_ISO}" "${SMOKE_ISO_STAGE}" >/dev/null 2>&1
-    if [[ ! -f "${SMOKE_ISO}" ]]; then
-        echo "error: failed to build smoke ISO ${SMOKE_ISO}" >&2
-        exit 1
-    fi
+    duetos_build_iso "${SMOKE_ISO}" "${SMOKE_ISO_STAGE}"
     BOOT_SOURCE=(-drive "file=${SMOKE_ISO},index=2,media=cdrom,readonly=on,format=raw" -boot d)
     echo "[run.sh] smoke profile=${SMOKE_PROFILE} iso=${SMOKE_ISO}" >&2
 fi

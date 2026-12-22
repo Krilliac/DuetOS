@@ -23,6 +23,7 @@
 // C++ surface and is fuzzed by fuzz_aml — see that harness.
 
 #include "acpi/acpi_rust/include/acpi_rust.h"
+#include "fuzz_fixup.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -88,6 +89,31 @@ void WalkSrat(const u8* buf, usize len)
 }
 } // namespace
 
+// The RSDP, the generic header and the ECDT are read only when their additive
+// checksum holds, which a mutated table never satisfies on its own: set the
+// length field to the table's size and repair the sums.
+extern "C" size_t LLVMFuzzerCustomMutator(uint8_t* data, size_t size, size_t max_size, unsigned int seed)
+{
+    const size_t n = LLVMFuzzerMutate(data, size, max_size);
+    if ((seed & 15u) == 0)
+        return n;
+    if (n >= 20 && data[0] == 'R' && data[1] == 'S' && data[2] == 'D')
+    {
+        fuzzfix::FixSum8(data, 20, 8);
+        if (n >= 36)
+        {
+            fuzzfix::PutLe32(data + 20, static_cast<uint32_t>(n));
+            fuzzfix::FixSum8(data, n, 32);
+        }
+    }
+    else if (n >= 36)
+    {
+        fuzzfix::PutLe32(data + 4, static_cast<uint32_t>(n));
+        fuzzfix::FixSum8(data, n, 9);
+    }
+    return n;
+}
+
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
 {
     // Cap the input so the chained walkers can't be handed a
@@ -109,6 +135,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
 
     DuetosAcpiHpet hpet{};
     (void)duetos_acpi_parse_hpet(buf, len, &hpet);
+
+    DuetosAcpiEcdt ecdt{};
+    if (duetos_acpi_parse_ecdt(buf, len, &ecdt) && ecdt.ec_id[sizeof(ecdt.ec_id) - 1] != 0)
+        __builtin_trap(); // the device path must come back NUL-terminated
 
     // MCFG is an array of 16-byte entries past the header; walk a
     // bounded count so a crafted length can't drive an unbounded

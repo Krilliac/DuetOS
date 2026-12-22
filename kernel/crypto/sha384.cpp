@@ -49,10 +49,8 @@ DUETOS_NO_SANITIZE_WRAP inline u64 Ror64(u64 x, u32 n)
     return (x >> n) | (x << (64u - n));
 }
 
-DUETOS_NO_SANITIZE_WRAP void Sha384ProcessBlock(Sha384Ctx& ctx, const u8* block)
+DUETOS_NO_SANITIZE_WRAP void Sha384ProcessBlock(Sha384Ctx& ctx, const u8* block, u64 (&w)[80])
 {
-    u64 w[80];
-    ScopeWipe wipe_w{w, sizeof(w)};
     for (u32 i = 0; i < 16; ++i)
     {
         const u8* p = block + i * 8;
@@ -128,6 +126,11 @@ void Sha384Update(Sha384Ctx& ctx, const u8* data, u32 length)
 {
     if (data == nullptr || length == 0)
         return;
+    // One message schedule for the whole call, wiped once on the way out. It is
+    // left alone when the call only buffers bytes.
+    u64 w[80];
+    const bool hashes_a_block = static_cast<u64>(ctx.buffered_bytes) + length >= kSha384BlockBytes;
+    ScopeWipe wipe_w{w, hashes_a_block ? sizeof(w) : 0};
     const u64 add_bits = static_cast<u64>(length) * 8u;
     const u64 before = ctx.length_low;
     ctx.length_low += add_bits;
@@ -145,13 +148,13 @@ void Sha384Update(Sha384Ctx& ctx, const u8* data, u32 length)
         i = take;
         if (ctx.buffered_bytes == kSha384BlockBytes)
         {
-            Sha384ProcessBlock(ctx, ctx.block);
+            Sha384ProcessBlock(ctx, ctx.block, w);
             ctx.buffered_bytes = 0;
         }
     }
     while (HasFullBlock(i, length, kSha384BlockBytes))
     {
-        Sha384ProcessBlock(ctx, data + i);
+        Sha384ProcessBlock(ctx, data + i, w);
         i += kSha384BlockBytes;
     }
     while (i < length)
@@ -164,12 +167,14 @@ void Sha384Final(Sha384Ctx& ctx, u8 out[kSha384DigestBytes])
         return;
     // SHA-512 family uses a 128-bit length field at the end of the
     // padded block.
+    u64 w[80];
+    ScopeWipe wipe_w{w, sizeof(w)};
     ctx.block[ctx.buffered_bytes++] = 0x80;
     if (ctx.buffered_bytes > kSha384BlockBytes - 16)
     {
         while (ctx.buffered_bytes < kSha384BlockBytes)
             ctx.block[ctx.buffered_bytes++] = 0;
-        Sha384ProcessBlock(ctx, ctx.block);
+        Sha384ProcessBlock(ctx, ctx.block, w);
         ctx.buffered_bytes = 0;
     }
     while (ctx.buffered_bytes < kSha384BlockBytes - 16)
@@ -179,7 +184,7 @@ void Sha384Final(Sha384Ctx& ctx, u8 out[kSha384DigestBytes])
         ctx.block[ctx.buffered_bytes++] = static_cast<u8>((ctx.length_high >> (i * 8)) & 0xFFu);
     for (i32 i = 7; i >= 0; --i)
         ctx.block[ctx.buffered_bytes++] = static_cast<u8>((ctx.length_low >> (i * 8)) & 0xFFu);
-    Sha384ProcessBlock(ctx, ctx.block);
+    Sha384ProcessBlock(ctx, ctx.block, w);
 
     // Output the first 6 of 8 state words (48 bytes) — the SHA-384
     // truncation.

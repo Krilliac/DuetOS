@@ -119,6 +119,11 @@ PipeStageResult RunBuiltinPipeStage(char* left, const char* right, u32 chain_ind
         // console (or another capture) and feed the right half nothing.
         return PipeStageResult::CaptureBusy;
     }
+    // After the capture: the "^C" the left half printed went into it.
+    if (ShellStopRequested())
+    {
+        return PipeStageResult::Stopped;
+    }
 
     if (!duetos::fs::TmpFsWritePrivate(name, captured_buf, captured))
     {

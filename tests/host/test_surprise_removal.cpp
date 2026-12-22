@@ -58,7 +58,7 @@ bool DoControlInActual(Runtime&, DeviceState*, u8, u8, u16, u16, u16, const char
 {
     return false;
 }
-bool ControlOutWithData(Runtime&, DeviceState*, u8, u8, u16, u16, const void*, u16, const char*)
+bool ControlOutWithData(Runtime&, DeviceState*, u8, u8, u16, u16, const void*, u16, const char*, u32*)
 {
     return false;
 }
@@ -231,6 +231,7 @@ int main()
     DeviceState& dev = g_devices[0];
     dev = {};
     dev.in_use = true;
+    dev.enumerated = true;
     dev.slot_id = 1;
     dev.port_num = 1;
     dev.ctrlr_idx = 0;

@@ -24,6 +24,8 @@
 #if !defined(DUETOS_HOST_TEST)
 #include "sync/spinlock.h"
 #endif
+#include "drivers/input/held_keys.h"
+#include "drivers/irq_poll_gate.h"
 #include "drivers/usb/hid_descriptor.h"
 #include "drivers/usb/xhci.h"
 #include "drivers/usb/xhci_quirks.h"
@@ -182,6 +184,8 @@ inline constexpr u32 kTrbCtlIoc = 1u << 5; // Interrupt On Completion
 // Interrupt on Short Packet (Normal / Data Stage TRBs, §6.4.1.1): a short
 // IN transfer posts a Short Packet Transfer Event carrying the residual.
 inline constexpr u32 kTrbCtlIsp = 1u << 2;
+// Chain bit: this TRB and the next belong to the same transfer (TD).
+inline constexpr u32 kTrbCtlChain = 1u << 4;
 // "Transfer Type" field in Setup/Status Stage control bits 17:16.
 [[maybe_unused]] inline constexpr u32 kTransferTypeNoData = 0;
 [[maybe_unused]] inline constexpr u32 kTransferTypeReservedBulk = 1; // invalid for control
@@ -219,11 +223,12 @@ inline constexpr u8 kIfaceClassHub = 0x09;
 
 // Endpoint descriptor bmAttributes bits 0..1 = transfer type
 // (0=control, 1=iso, 2=bulk, 3=interrupt). bEndpointAddress bit 7
-// is direction (1=IN, 0=OUT).
+// is direction (1=IN, 0=OUT), bits 0..3 the endpoint number.
 inline constexpr u8 kEpAttrTypeMask = 0x03;
 inline constexpr u8 kEpAttrTypeBulk = 0x02;
 inline constexpr u8 kEpAttrTypeInterrupt = 0x03;
 inline constexpr u8 kEpAddrDirIn = 0x80;
+inline constexpr u8 kEpAddrNumberMask = 0x0F;
 
 // PORTSC bit layout we care about.
 inline constexpr u32 kPortScCcs = 1u << 0;  // current-connect status (RO)
@@ -241,6 +246,7 @@ inline constexpr u32 kPortScRw1cMask = (1u << 1) | (0x7Fu << 17);
 // Command Completion event: status bits 31:24 carry a completion
 // code; 1 = success.
 inline constexpr u32 kCompletionCodeSuccess = 1;
+inline constexpr u32 kCompletionCodeStall = 6;
 // Transfer Event completion codes (§6.4.5).
 inline constexpr u32 kCompletionCodeShortPacket = 13;
 inline constexpr u32 kCompletionCodeRingUnderrun = 14;
@@ -288,6 +294,9 @@ void HidMouseInjectWithLayout(const u8* report, u32 len, const void* layout);
 // Report-ID-prefixed boot reports, and NKRO bitmap reports (>6 keys).
 struct HidEndpoint;
 void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len);
+// Release every key `ep` still holds; again does nothing. For a device that
+// goes away: caller owns hid_busy and no later claim can succeed.
+void HidKeyboardReleaseAll(HidEndpoint& ep);
 
 // MMIO accessors. xHCI registers are word- or qword-sized and
 // require strict-aliased volatile access so the compiler doesn't
@@ -311,6 +320,19 @@ inline void WriteMmio32(volatile u8* base, u64 offset, u32 value)
 inline void WriteMmio64(volatile u8* base, u64 offset, u64 value)
 {
     *reinterpret_cast<volatile u64*>(base + offset) = value;
+}
+
+// One plain mov on x86-64, also for a register. Everything the caller wrote
+// before is visible to whoever sees `value`: a task that takes a flag over, or
+// the controller that finds a cycle bit or a doorbell.
+inline void AtomicStoreReleaseU32(volatile u32* ptr, u32 value)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    static_assert(sizeof(long) == sizeof(u32));
+    (void)_InterlockedExchange(reinterpret_cast<volatile long*>(ptr), static_cast<long>(value));
+#else
+    __atomic_store_n(ptr, value, __ATOMIC_RELEASE);
+#endif
 }
 
 inline void StoreFence()
@@ -385,7 +407,7 @@ struct Runtime
 
 // Per-device state allocated at Address Device time. Sized to cover
 // root ports plus depth-1..2 hub-cascaded downstream devices.
-inline constexpr u32 kMaxDevicesTotal = 48;
+inline constexpr u32 kMaxDevicesTotal = kMaxDeviceTokens;
 
 // Where a gamepad's rumble / output reports go. Filled at bring-up and
 // handed to drivers/input as the opaque sink context.
@@ -398,6 +420,16 @@ struct HidRumbleTransport
     u8 report_id;     // Output report ID (0 = none)
     u32 device_gen;   // DeviceState::device_gen captured at bring-up
     u64 device_token; // globally unique (device_index+1, device_gen) token for multi-controller safety
+};
+
+// The Caps Lock light of a keyboard interface, from its report descriptor.
+struct HidKeyboardLight
+{
+    bool present; // declared, and never refused
+    u8 report_id; // 0 = the report has no ID byte
+    u8 bytes;     // report length without the ID byte
+    u16 caps_bit; // in those bytes
+    bool lit;     // last state the keyboard took; dark after power-on
 };
 
 // One live HID interrupt-IN endpoint. A composite HID device (a
@@ -414,6 +446,7 @@ struct HidEndpoint
     bool is_mouse;   // route completions through the mouse injector
     bool is_gamepad; // route completions into drivers/input gamepad slot
     u8 ep_addr;      // e.g. 0x81 = EP1 IN
+    u8 iface_num;    // HID interface, for SET_REPORT to a keyboard
     u8 ep_xhci_idx;  // DCI for Input Context + doorbell target
     u16 ep_max_packet;
     mm::PhysAddr ring_phys;
@@ -426,10 +459,13 @@ struct HidEndpoint
     u8 prev[8];       // keyboard: previous boot report (mouse is stateless on keys)
     bool is_nkro_kbd; // keyboard uses Report Protocol / NKRO bitmap decoding
     bool kbd_has_report_id;
-    u8 kbd_report_id;
+    u8 kbd_report_id; // 0 = keys in any report
+    HidKeyboardLight kbd_light;
     u8 prev_nkro_mod;
     u8 prev_nkro_count;
     u8 prev_nkro_usages[kXhciMaxNkroSimultaneousKeys];
+    // What each key that is down sent.
+    input::HeldKeys held_keys;
     u64 outstanding_phys; // TRB phys addr we're waiting on, or 0
     u32 gamepad_slot;     // drivers/input slot index, valid iff is_gamepad
     bool mouse_layout_valid;
@@ -583,11 +619,20 @@ struct DeviceState
     u16 msc_bulk_in_mps;
     u8 msc_bulk_out_ep;
     u16 msc_bulk_out_mps;
+    u8 class_driver; // UsbClassDriver that can run the device; the binder reads it lock-free
+    // Set by XhciEnumerationFinished. Until then enumeration alone owns EP0, the
+    // scratch page and the input context; its transfers do not take Ep0Scope.
+    bool enumerated;
     // Bitmask indexed by DCI (bits 1..31): set when ResetEndpoint succeeded on
     // a Halted endpoint whose SetTrDequeue or CLEAR_FEATURE(ENDPOINT_HALT)
     // failed, cleared only once CLEAR_FEATURE(ENDPOINT_HALT) succeeds.
     volatile u32 ep_halt_clear_pending_mask;
-    bool gone; // latched true on device/controller unplug
+    // EP0 recovery state, owned by whoever may run a control transfer
+    // (enumeration, later the Ep0Scope holder). `ep0_recover_pending`: a
+    // failed transfer's TD may still sit on the ring, see Ep0Recover.
+    bool ep0_recover_pending;
+    u32 ep0_timeouts; // transfers the device never answered
+    bool gone;        // latched true on device/controller unplug
     // Fields from ep0_in_use onward sit OUTSIDE the ZeroBytes prefix in
     // ResetDeviceState so teardown drains in-flight users and preserves
     // monotonic generations + locks without zeroing them mid-flight.
@@ -598,6 +643,9 @@ struct DeviceState
     // ResetDeviceState while it wipes the record. Teardown drains it
     // before any HID ring / buffer page goes back to the allocator.
     volatile u32 hid_busy;
+    // Owner word of the input-context page and ctx_entries_high_water once the
+    // device is enumerated (InputContextScope).
+    volatile u32 ctx_in_use;
     // Generation-checked active device-operation claim (bulk/control/intr/
     // recover). Bit 31 (kDeviceOpClosing) is set by ResetDeviceState before
     // draining bits 0..30 to zero; if undrained, the record and its rings are
@@ -623,8 +671,8 @@ extern constinit DeviceState g_devices[kMaxDevicesTotal];
 extern constinit u32 g_device_count;
 
 // Per-controller poll-task arg + IRQ-routing state. The HID poll
-// task in xhci.cpp blocks on `g_poll_args[i].wait`; the per-controller
-// IRQ stubs in xhci_irq.cpp wake it. Runtime mirrors live in
+// task in xhci_init.cpp sleeps on `g_poll_args[i].gate`; the per-controller
+// IRQ stubs in xhci_irq.cpp signal it. Runtime mirrors live in
 // g_poll_rt[i] so the public xfer surface (XhciControlIn,
 // XhciBulkSubmit, etc.) can reach the controller without going
 // back through ControllerInfo.
@@ -632,7 +680,7 @@ struct PollTaskArg
 {
     Runtime* rt;
     ControllerInfo* info;
-    duetos::sched::WaitQueue wait;
+    duetos::drivers::irq_poll::Gate gate;
     u8 irq_vector; // 0 == MSI-X not bound, polling fallback
     // 1 from InitOne's spawn until HidPollEntry leaves its loop (release
     // store). XhciShutdown waits for 0 before it frees the controller's
@@ -702,6 +750,11 @@ u64 SubmitCmd(Runtime& rt, u32 type, u32 param_lo, u32 param_hi, u32 status, u32
 // cleared — write-1-to-clear per spec).
 void AdvanceEventRing(Runtime& rt);
 
+// Clear interrupter 0's Event Handler Busy flag without consuming anything, so
+// the next event raises an interrupt again. Takes evt_lock. Returns true when
+// an event is waiting after the clear (it may have raised no interrupt).
+bool XhciRearmEventInterrupt(Runtime& rt);
+
 // =====================================================================
 // Event-ring waiters + side cache (xhci_event.cpp)
 // =====================================================================
@@ -733,6 +786,43 @@ EventRouteResult EventRingPopRouted(Runtime& rt, EventClaimFn claim, void* ctx, 
 // Other events are routed through EventRingPopRouted. `out` captures
 // the matching TRB by value. Returns false on timeout / controller gone.
 bool WaitEvent(Runtime& rt, u64 expect_phys, u32 expect_type, Trb* out, u64 iters);
+
+// The TRBs of one control transfer. `data` is 0 without a data stage.
+struct ControlTd
+{
+    u64 setup;
+    u64 data;
+    u64 status;
+};
+
+enum class ControlWait : u8
+{
+    Completed, // see ControlTdResult::code
+    TimedOut,
+    Aborted, // the device or its controller is gone
+};
+
+struct ControlTdResult
+{
+    u32 code;          // completion code that ended the transfer
+    u32 data_residual; // bytes not transferred; valid with data_event
+    bool data_event;   // the data stage posted an event of its own (short packet)
+};
+
+// Wait for a control transfer to end: its Status Stage completed, or an earlier
+// stage failed (the controller then halts EP0, names the failing TRB and never
+// runs the Status Stage). Stops at once when `dev` is gone, because a detach
+// waits for the caller's device pin. The caller owns EP0. Busy-waits; task
+// context.
+ControlWait WaitControlTd(Runtime& rt, const DeviceState& dev, const ControlTd& td, u64 iters, ControlTdResult* out);
+
+// Take EP0 back from the controller after a failed or unanswered control
+// transfer: Stop / Reset Endpoint, then Set TR Dequeue past every queued TRB.
+// Without it a Halted EP0 ignores every later doorbell. A failure stays
+// recorded in ep0_recover_pending and the next transfer tries again first. The
+// device side needs nothing: the next SETUP clears a control-endpoint STALL
+// (USB 2.0 8.5.3.4). The caller owns EP0. Task context.
+bool Ep0Recover(Runtime& rt, DeviceState& dev);
 
 // WaitEvent specialised for command-completion events. 4M iter cap.
 bool WaitCmdCompletion(Runtime& rt, u64 expect_phys, u32* out_status, u8* out_slot_id);
@@ -848,9 +938,10 @@ bool DoControlNoData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bReques
 
 // USB control-OUT with optional data payload. Used by class
 // drivers to push small bulk-class control requests (e.g. CDC-ECM
-// SET_ETHERNET_MULTICAST_FILTERS).
+// SET_ETHERNET_MULTICAST_FILTERS). `out_code` gets the completion code of
+// the transfer, 0 when none came; kCompletionCodeStall = the device refused.
 bool ControlOutWithData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex,
-                        const void* buf, u16 len, const char* diag);
+                        const void* buf, u16 len, const char* diag, u32* out_code = nullptr);
 
 // =====================================================================
 // Slot/endpoint accessors (xhci_xfer.cpp + xhci.cpp callers)
@@ -907,6 +998,27 @@ class DeviceOpScope
     DeviceState* m_dev;
 };
 
+// Sole use of a device's input-context page, from before it is built until its
+// Configure Endpoint has completed and ctx_entries_high_water plus the endpoint
+// record are written. Class drivers run in tasks of their own, and
+// DeviceOpScope only keeps the record alive: without this, one driver rebuilds
+// the page before the controller has fetched the other one's command.
+// Sleeps between tries; gives up (Held() == false) once the device or its
+// controller is gone, so a waiter never holds up a detach. The caller holds a
+// DeviceOpScope pin. Take it before any endpoint spinlock, never under one.
+class InputContextScope
+{
+  public:
+    InputContextScope(DeviceState& dev, const Runtime& rt);
+    ~InputContextScope();
+    bool Held() const { return m_dev != nullptr; }
+    InputContextScope(const InputContextScope&) = delete;
+    InputContextScope& operator=(const InputContextScope&) = delete;
+
+  private:
+    DeviceState* m_dev;
+};
+
 // True when a prior ResetDeviceState timed out draining a live consumer on
 // `dev`, so the slot and its DMA pages are permanently quarantined.
 bool IsDeviceDrainQuarantined(const DeviceState& dev);
@@ -952,6 +1064,27 @@ inline bool XhciIsDeviceGone(const DeviceState& dev)
     return dev.gone;
 #else
     return __atomic_load_n(&dev.gone, __ATOMIC_ACQUIRE);
+#endif
+}
+
+inline constexpr u32 kEp0EnumTimeoutLimit = 3;
+
+// Enumeration runs in the hotplug / boot path with the xHCI life lock held, so
+// a device that stops answering may cost it only a few transfer timeouts; a
+// hub, which is asked about each of its ports, just one. Refused (STALLed)
+// requests do not count. After enumeration only the device's own class driver
+// waits, and there is no limit.
+inline bool Ep0GivenUp(const DeviceState& dev)
+{
+    return !dev.enumerated && dev.ep0_timeouts >= (dev.topology.is_hub ? 1u : kEp0EnumTimeoutLimit);
+}
+
+inline bool XhciIsEnumerated(const DeviceState& dev)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    return dev.enumerated;
+#else
+    return __atomic_load_n(&dev.enumerated, __ATOMIC_ACQUIRE);
 #endif
 }
 
@@ -1048,6 +1181,12 @@ bool ResetRootPortWithWarmFallback(Runtime& rt, u64 portsc_off, u32* out_portsc,
 // Bounded depth-1..2 USB Hub bring-up and downstream port enumeration.
 void EnumerateHubDownstream(Runtime& rt, ControllerInfo& info, PortRecord& hub_port, DeviceState* hub_dev, u8 depth);
 
+// Enumeration is done with every device below root port `port_num` (0 = all
+// ports) of a published controller: hand them to the class drivers and the
+// keyboard lights. Every path that enumerates must end here. Task context,
+// caller holds the life lock.
+void XhciEnumerationFinished(u32 ctrlr_idx, u8 port_num);
+
 // GET_DESCRIPTOR(Device) on EP0; populates port->dev_class / etc.
 bool FetchDeviceDescriptor(Runtime& rt, PortRecord& port);
 
@@ -1093,8 +1232,9 @@ bool XhciSendHidOutputReportChecked(u8 slot_id, u32 expected_gen, u8 iface_num, 
 
 // Multi-controller-safe token-addressed HID output report helper (interrupt-OUT
 // submission + polling + EP0 SET_REPORT fallback all pinned by device_token).
+// `out_code`: see ControlOutWithData; 0 when the report did not go out on EP0.
 bool XhciSendHidOutputReportByToken(u64 device_token, u8 iface_num, u8 int_out_ep, u8 report_id, const u8* data,
-                                    u32 len);
+                                    u32 len, u32* out_code = nullptr);
 
 // Hook run after an EP0 control transfer issued on behalf of the HID
 // output path (SET_REPORT fallback). Control-transfer completion waits

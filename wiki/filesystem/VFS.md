@@ -9,16 +9,19 @@
 ## Overview
 
 The DuetOS VFS routes path operations through a single namespace. Each
-process holds a `Process::root` pointer into the VFS tree; **every
-path is root-relative**. There is no per-process cwd, no ambient global
-root, and `..` is rejected outright (allowing it would break any jail
-whose root is embedded inside a larger tree).
+process holds a `Process::root` pointer into the VFS tree. The VFS
+walker and native / Win32 file calls take root-relative paths and reject
+`..` (allowing it would break any jail whose root is embedded inside a
+larger tree). The Linux ABI keeps a per-process cwd and resolves relative
+paths and `..` inside the process root before calling the walker. There
+is no ambient global root.
 
 ## Files
 
 - `kernel/fs/vfs.{h,cpp}` — VFS API + path walker
 - `kernel/fs/ramfs.{h,cpp}` — in-memory tree used as boot root + jails
-- `kernel/fs/tmpfs.{h,cpp}` — writable in-RAM tier mounted at `/tmp`
+- `kernel/fs/tmpfs.{h,cpp}` — the kernel shell's private `/tmp` table
+  (tmpfs) and RamVol, the writable RAM volume at `/run` and `/tmp`
 - `kernel/fs/mount.{h,cpp}` — mount registry + per-FsType lookup vtable
 - `kernel/fs/file_route.{h,cpp}` — syscall-path routing layer used
   by `kernel/subsystems/win32/` and `kernel/subsystems/linux/` (see
@@ -39,8 +42,8 @@ whose root is embedded inside a larger tree).
 
 A process with `CapSetEmpty` and a one-file ramfs subtree as its root
 cannot name `/etc/version` even if the global VFS contains it. The
-boot-time VFS self-test asserts this (`"JAIL BROKEN"` in the panic if
-it regresses).
+boot-time VFS self-test asserts this (on a regression it prints
+`[fs/vfs-selftest] FAIL ...` and panics).
 
 Non-ramfs per-process namespace roots and global root pivoting are live
 (`ProcessSetVfsRoot`, `VfsResolveFromNode`, `VfsResolveForProcess`,
@@ -52,13 +55,11 @@ Ramfs component lookups go through a 128-slot direct-mapped **dentry
 cache** keyed on `(parent, name)`. Both resolved *and* not-found
 results are memoized — negative caching kills the repeated-absent-name
 probe storm (loader / DLL-search / shell-completion) that otherwise
-re-pays an O(children) linear scan every call. Because the ramfs tree
-topology is immutable for the kernel's lifetime (`RamfsInit` is a
-no-op; `RamfsTeardown` only rewinds /proc·/sys snapshot sizes, never
-adds/removes/renames a node), negative entries need **no invalidation
-or generation counter**. A future mutable-ramfs slice must flush this
-cache — the in-code `CONTRACT` comment in `vfs.cpp` pins the
-invariant.
+re-pays an O(children) linear scan every call. The built-in trees are
+immutable. `/scratch` is a small writable directory (32 files, 64-byte
+names, 512 bytes each) used by kernel code. Every create, unlink or
+teardown bumps `RamfsGeneration()`, and the dentry cache flushes itself
+when the number changes.
 
 ## Syscall Path Routing
 
@@ -69,7 +70,9 @@ WRITE / STAT` stay generic. It:
 - **Routes by prefix.** Paths under `/bin/` resolve to the embedded
   ramfs (binaries baked into the kernel image at build time);
   everything else routes to the active mount at the longest
-  matching prefix (FAT32 / ext4 / tmpfs / ramfs / DuetFS).
+  matching prefix. Win32 and native opens reach FAT32 / DuetFS / NTFS /
+  RamVol / ramfs. exFAT and ext4 are readable from the Linux ABI and the
+  kernel shell only. No production code mounts an ext4 or NTFS volume.
 - **Normalises before any FS sees the path.** Leading-`/`
   enforcement and `..`-escape rejection happen here, so a guest
   binary can't climb out of its mount via `..` regardless of which
@@ -83,11 +86,12 @@ WRITE / STAT` stay generic. It:
 
 | Backend | Path | Status |
 |---------|------|--------|
-| ramfs | `kernel/fs/ramfs.{h,cpp}` | Read-only constinit tree + mutable `/proc` snapshots |
-| tmpfs | `kernel/fs/tmpfs.{h,cpp}` | Writable flat `/tmp` (16 slots × 512 B) |
+| ramfs | `kernel/fs/ramfs.{h,cpp}` | Read-only constinit tree + mutable `/proc` snapshots + small writable `/scratch` |
+| tmpfs | `kernel/fs/tmpfs.{h,cpp}` | Kernel-shell private `/tmp` (flat, 16 slots × 512 B) |
+| RamVol | `kernel/fs/tmpfs.{h,cpp}` | Writable RAM volume at `/run` and `/tmp` |
 | FAT32 | `kernel/fs/fat32.{h,cpp}` + `fat32_*.cpp` | Read + write (in-place / append / create / delete / rename); LFN-validated |
-| exFAT | `kernel/fs/exfat.{h,cpp}` + `exfat_rust/` | Read + bounded root-dir write (in-place / append / create / truncate); first-cluster enumeration. VFS-mounted read-only at `/disk/exfat<N>`, root dir only |
-| ext4 | `kernel/fs/ext4.{h,cpp}` + `ext4_rust/` | Read + ownership-gated scoped write on DuetOS-owned journal-free volumes (foreign/journaled/64-bit strictly read-only); HTree + multi-depth extents |
+| exFAT | `kernel/fs/exfat.{h,cpp}` + `exfat_rust/` | Mounted read-only at `/disk/exfat<N>`; subdirectory paths resolve. The driver also has root and subdirectory write functions, but nothing outside the driver and its tests calls them |
+| ext4 | `kernel/fs/ext4.{h,cpp}` + `ext4_rust/` | Read; HTree + multi-depth extents. The driver has ownership-gated write functions, used only by self-tests and host tests; every ABI sees these volumes read-only |
 | NTFS | `kernel/fs/ntfs.{h,cpp}` + `ntfs_rust/` | Read + ownership-gated scoped write on DuetOS-owned volumes (`kDuetOsVolumeSerial`, foreign strictly read-only); `$I30` B-tree, multi-run/sparse `$DATA`, `$LogFile` commit journal |
 | DuetFS | `kernel/fs/duetfs.{h,cpp}` + `duetfs/` | Native Rust FS; v9, multi-block CRCs (128 MiB), journaled CoW, `DEXT`/`DDIR`, AES-XTS + Argon2id, LZ4, snapshots, `root=duetfs` boot pivot |
 | GPT | `kernel/fs/gpt.{h,cpp}` | Partition discovery |
@@ -123,10 +127,12 @@ reset), still holds the drained window and still waits at the same cursor
 the same FAT32 volume-lock hold as the walk, so an rmdir'ed directory is never
 listed from reused clusters. Entries created or deleted between windows
 may or may not appear (POSIX readdir permits it). The root directory has no slot,
-so its cursor carries the volume's `block_handle`, checked in that same hold: a
-refill after the volume was forgotten and the index reused fails.
+so its cursor carries the volume's `mount_incarnation`, checked in that same hold:
+a refill after the volume was forgotten and the index reused fails.
 
-Linux dirfds (`OpenDirSnapshotFd`) open through `DirSnapshotOpenFull` instead:
+Linux dirfds (`OpenDirSnapshotFd`) open through `DirSnapshotOpenFull` instead, or
+`DirSnapshotOpenFullNode` when the open has already found the FAT32 directory
+(that entry is listed; its path is not looked up a second time):
 `getdents` / `getdents64` read `win32_dirs[slot].entries` directly with a `d_off`
 of `next_index + 1` and never refill, so they need the whole directory in one
 array. GAP: that path keeps the 4096-entry cap (a larger FAT32 directory fails
@@ -156,19 +162,31 @@ and `kernel/net/nfs.cpp`. Both follow the same rules:
   logging non-`Ok` commit/abort statuses via `KLOG_WARN_V`, and releasing
   blocks on short write or shrink. Pinned FAT32 fds (`vfs_object != 0`) never
   fall back to `Fat32LookupPath` on a retired slot (`-ENOENT`).
-  `GAP:` RamVol and FAT32 carry no per-file owner UID so quota charges and
-  releases bill the calling process's `fs_uid` (`uid 0` when unavailable);
-  `QuotaBridgeRegisterMount` still has no boot-time/shell provisioning caller
-  outside `QuotaBridgeSelfTest`; `DoTruncate` DuetFS/FAT32 branches and Win32
-  `file_route.cpp` write/truncate paths are not yet wired; and
-  create/unlink/chown inode hooks (`QuotaPreCreate`/`QuotaOnUnlink`/
-  `QuotaOnChown`) remain unwired.
+  Provisioning, the other hooks and their limits are in
+  [Disk quotas](#disk-quotas).
 - NFS writes ask for `FILE_SYNC` and count a chunk only when the reply's
   `committed` is `FILE_SYNC` (RFC 1813 3.3.7 requires it); an `UNSTABLE` or
   `DATA_SYNC` reply ends the write there.
+- A TCP NFS mount recovers by itself (`nfs_transport.cpp`). A call that loses
+  its connection connects again; all its connects and the waits between them
+  share one timeout window (2 s), also when the server does not answer at all
+  (powered off, unreachable). Address resolution of a host that left the local
+  network can add up to 0.6 s. If the server is still away the call fails and a
+  later call connects again. After a failed connect, calls fail at once for 1 s
+  or four times as long as that connect took, whichever is longer, so callers
+  that keep using a dead mount spend at most a fifth of the time blocked and the
+  mount is back within about 10 s of the server. A `mount -u` or a pending kill
+  of the caller ends the retries at the next attempt. A session its owner closed
+  (`mount -u`) is never opened again. Opening a session still waits up to 10 s.
 - Directory streams page until the server's end marker (`STATUS_NO_MORE_FILES`,
-  READDIRPLUS `eof`). A reply that makes no progress, or 65536 pages
-  without an end, returns -1 instead of a truncated listing.
+  READDIRPLUS `eof`). A listing the server does not end returns -1 instead
+  of a truncated listing (`kernel/net/netfs_list_guard.h`): a third reply that
+  holds only `.` / `..`, a READDIRPLUS cookie that comes round again, 60 s in
+  total, 65536 pages, a pending kill of the caller, or an unregister.
+- An unregister (`mount -u`) marks the slot as going away, waits for the call
+  in flight and removes it. New calls fail at once and a running listing stops
+  after its current RPC. GAP: a file read or write in flight finishes all its
+  chunks first.
 - Each mount slot has a sleeping lock held across the whole call. A second
   call on a busy mount waits; it fails only if the mount is gone or is
   read-only for a mutation. Calls on different mounts run in parallel,
@@ -178,6 +196,9 @@ and `kernel/net/nfs.cpp`. Both follow the same rules:
   above the slot bits. A handle kept past unmount, such as an open file's
   `VfsNode`, fails closed after `mount -u` and a new mount reuse the slot: it
   resolves to nothing rather than to the new mount.
+
+Win32 `CreateFile` cannot open a file on an SMB2 or NFSv3 mount: the
+file router has no arm for either backend.
 
 Host tests: `tests/host/test_smb2_vfs_io_lg.cpp`,
 `tests/host/test_nfs_vfs_io_lg.cpp`.
@@ -197,7 +218,7 @@ Win32 handle semantics in `file_route.cpp` (deep pass, 2026-12-13):
   the handle: a reader parked at EOF reads bytes another handle (or a
   Linux fd) appended. Reads let each backend clamp to its live end;
   seek-from-end and `GetFileSizeEx` re-read the FAT32 directory record,
-  NTFS MFT record, or DuetFS node (`duetfs_node_size`; RamVol and ramfs are
+  NTFS MFT record, exFAT directory entry, or DuetFS node (`duetfs_node_size`; RamVol and ramfs are
   always live).
 - **Writes past EOF extend without ever shrinking; positional writes past
   live EOF refuse.** Sequential cursor writes after `SetFilePointerEx`
@@ -219,8 +240,8 @@ Win32 handle semantics in `file_route.cpp` (deep pass, 2026-12-13):
 - **`SetEndOfFile`** resizes NTFS, FAT32, RamVol and DuetFS handles.
 - **`SYS_FILE_CREATE` is create-new on every backend**: an existing RamVol
   name fails and is left untouched, and a failed create rolls back only
-  the node it created. `// GAP:` the RamVol check is check-then-create
-  until RamVol has an exclusive create.
+  the node it created. RamVol uses
+  `RamVolCreateExclusive`, one lock hold for the check and the create.
 - **Inherited handles start at the parent's position.** `// GAP:` the
   position is copied, not shared (Windows shares one file-object offset).
 - **Seeking a pipe handle** reports position 0 and leaves it alone (a pipe
@@ -235,16 +256,20 @@ Win32 handle semantics in `file_route.cpp` (deep pass, 2026-12-13):
 
 ## Capability Surface
 
-- `kCapFsRead` — `SYS_FILE_OPEN` (RO), `SYS_FILE_READ`, `SYS_STAT`
-- `kCapFsWrite` — `SYS_FILE_WRITE` and the create/delete/rename/
-  truncate mutators (on-disk write paths are live)
+`SYS_FILE_OPEN` checks `kCapFsRead` and `SYS_FILE_UNLINK` checks
+`kCapFsWrite` in the handler; `SYS_FILE_WRITE` checks `kCapFsWrite` in
+the file router (pipes and PTYs exempt). `SYS_FILE_READ` has no
+capability check: an open handle is the authority, so an inherited handle
+can be read without `kCapFsRead`. The other file and directory calls
+(`SYS_STAT`, `FSTAT`, `CREATE`, `RENAME`, `TRUNCATE`, `WRITE_AT`,
+`MKDIR`, `SYS_DIR_*`) are rows in `cap_table.def`, checked by
+`SyscallGate`.
 
-The gate is enforced in the **syscall layer**, not in `kernel/fs/`:
+The gates are in the **syscall layer**, not in `kernel/fs/`'s backends:
 the Linux ABI checks `kCapFsWrite` in
 `kernel/subsystems/linux/syscall_io.cpp`, `syscall_fs_mut.cpp`, and
-`syscall_file.cpp`; the Win32 ABI gates it centrally through
-`SyscallGate` (`cap_table.def`). The FS backends trust the gate has
-already run. See [Capabilities](../security/Capabilities.md).
+`syscall_file.cpp`. The FS backends trust the gate has already run. See
+[Capabilities](../security/Capabilities.md).
 
 ## Known Limits / GAPs
 
@@ -266,10 +291,9 @@ already run. See [Capabilities](../security/Capabilities.md).
 - **DuetFS symlinks/hard links live; on FAT32 / ext4 / NTFS they
   are not surfaced.** DuetFS resolves symlinks with cycle detection
   capped at 8 hops.
-- **No file caching layer** between VFS and FS backends. Each
-  backend serialises against the block device directly. Tracked
-  in [Roadmap.md](../reference/Roadmap.md) — Haiku-style
-  transactional `block_cache` is the next slice.
+- **No cache for ordinary reads and writes** between the VFS and the
+  backends. File-backed mappings use the page cache
+  (`kernel/mm/page_cache.h`), which file writes keep up to date.
 
 ## Durability path (2026-05-27)
 
@@ -293,10 +317,11 @@ test device, partition views (which forward to the parent), and
 read-only mounts.
 
 `BlockDeviceDiscard` rounds out the SSD-friendly tier:
-`Fat32Delete*`/`Fat32Truncate*`/`FreeClusterChain` all hand the
+`Fat32Delete*`/`Fat32Truncate*`/`Fat32ReleaseChain` all hand the
 freed-cluster LBAs to the block layer, which dispatches via
 NVMe DSM Deallocate / AHCI DSM TRIM / virtio-blk DISCARD. The
-`fstrim <volume>` shell command exposes the batch path.
+`fstrim <volume>` shell command exposes the batch path. Rollback frees
+skip the discard; `fstrim` recovers those clusters.
 
 ## Related Pages
 
@@ -309,3 +334,76 @@ NVMe DSM Deallocate / AHCI DSM TRIM / virtio-blk DISCARD. The
 - [Storage (NVMe + AHCI)](../drivers/Storage.md)
 - [Capabilities](../security/Capabilities.md)
 - [Sandboxing](../security/Sandboxing.md)
+
+## Disk quotas
+
+Off until an administrator enables one on a mount point:
+`quota on MOUNT`, `quota set MOUNT UID SOFT-KIB HARD-KIB [SOFT-FILES HARD-FILES]`,
+`quota off MOUNT`, `quota` to report. FAT32 and RamVol (`/run` and `/tmp` are
+one RamVol) are supported; other backends are refused.
+
+**A quota is per uid, not per signed-in account.** Accounts have no uid of
+their own, and a process has one of two:
+
+| UID | Who |
+|-----|-----|
+| 0 | Programs on the trusted root: system services and what they start |
+| 65534 | Programs on the sandbox root: what a user starts from Files, the menus or the Terminal, whichever account is signed in |
+
+The sandbox root shows no mounted volume, so **today only a limit on uid 0 has
+an effect**: a sandboxed program cannot reach `/disk/0` or `/tmp` to use up a
+quota there. A limit on any other uid never applies. Kernel tasks (the
+desktop's own apps, including Notes, Files and the Terminal's own commands, and
+the log and settings writers) are never charged or refused.
+
+- `fs/quota_policy` keys settings by mount point. The mount registry reports
+  each mount and unmount to it, and it binds the volume in `fs/quota_bridge`.
+- Inodes are charged by the mutator that creates the name, blocks by whoever
+  grows the file (`VfsQuotaWriteGuard` on the Linux paths, the hooks of
+  `fs/quota_hooks.h` on the Win32 routes and FAT32 `truncate`). Delete and
+  replace-rename refund the inode at once and the blocks when the space is
+  freed.
+- A file that is unlinked while open keeps its blocks, so it counts until its
+  last handle closes; writes and `ftruncate` in between are charged and
+  refunded as usual. FAT32 keeps the uid to refund in the orphan row
+  (`Fat32TrackReapLocked`). Such a file does not outlive the boot, so the saved
+  usage leaves it out (`Fat32OrphanBlocks`).
+- Who gets a refund: RamVol records the creator, so the refund goes there
+  whoever deletes (a file the kernel created has no creator to refund). FAT32
+  records nobody, so the refund goes to the deleting process, and a kernel
+  task's delete refunds nobody. A Linux truncate (RamVol and FAT32) refunds
+  the truncating process, never more than it has charged itself.
+- A soft limit's 7-day grace is saved as a wall-clock end time, so it runs
+  across reboots.
+- Limits and usage persist in `/QUOTA.DAT` on the system volume, a
+  system-reserved name, saved every 5 s when changed and on an orderly
+  shutdown. While the file cannot be written the retries slow down to one in
+  5 minutes, with one warning per failure streak; any save that works (an
+  admin's `quota set`, say) ends the slow-down. With no quota configured the
+  `quota-flush` task blocks. Without a system volume the settings last one boot.
+- Mount and unmount reports carry `MountEntry::mount_seq`, so a remount that
+  overtakes the unmount before it keeps its quota, also when it arrives in the
+  middle of an older mount's report.
+
+Known limits (`GAP:` in `fs/quota_policy.h`, `quota_hooks.h`,
+`quota_policy.cpp`, `quota_policy_kernel.cpp`):
+
+- Two users cannot be limited separately (see the table above).
+- FAT32 stores no owner. A file a program wrote and Files or Trash deletes
+  stays counted: the admin clears the count with `quota off MOUNT`, `quota on
+  MOUNT` and the limits again. A file the kernel wrote, or one older than the
+  quota, and a program deletes or truncates is refunded although it was never
+  charged (capped at what that uid has charged, `QuotaReleaseCapped`).
+- RamVol: blocks a program writes into another creator's file are refunded to
+  the creator, or to nobody when the kernel created it.
+- A crash or power cut loses the last few seconds of charges. After a streak of
+  failed writes it loses everything since the last save that worked, and the
+  next retry can be up to 5 minutes after the disk recovers.
+- When the last handle of an unlinked file closes at the very moment its volume
+  is mounted, unmounted or gets its quota, the usage of its user can end up
+  wrong by that file (too low after an unmount, too high otherwise). When an
+  open file is unlinked at the moment of an unmount, its blocks stay counted
+  (too high).
+- DuetFS has no quota. `chown` needs no transfer: no backend stores an owner,
+  so giving a file to another user is refused.
+- Over-quota creates fail with the backend's generic error, not `EDQUOT`.

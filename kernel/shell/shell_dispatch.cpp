@@ -353,9 +353,9 @@ void ApplyThemeAndRepaint()
 // `theme`                 — print the current theme.
 // `theme list`            — list every registered theme, mark the current.
 // `theme next` / `cycle`  — advance to the next theme and repaint.
-// `theme <name>`          — switch by name (case-insensitive); no-op +
-//                           error if the name doesn't match a registered
-//                           theme.
+// `theme <name>`          — switch by name (case-insensitive); the current
+//                           theme's name repaints it; no-op + error if the
+//                           name doesn't match a registered theme.
 void CmdTheme(u32 argc, char** argv)
 {
     using namespace duetos::drivers::video;
@@ -399,8 +399,11 @@ void CmdTheme(u32 argc, char** argv)
     }
     if (id == ThemeCurrentId())
     {
-        ConsoleWrite("THEME ALREADY ");
-        ConsoleWriteln(ThemeIdName(id));
+        // Publish anyway: someone who names the theme they already have is
+        // looking at a desktop that does not show it.
+        ApplyThemeAndRepaint();
+        ConsoleWrite(ThemeDisplayName(id));
+        ConsoleWriteln(" is already the theme. Repainted.");
         return;
     }
     ThemeSet(id);
@@ -663,7 +666,8 @@ void CmdRepeat(u32 argc, char** argv)
             ConsoleWriteln("REPEAT: BAD COUNT");
             return;
         }
-        n = n * 10 + static_cast<u32>(argv[1][i] - '0');
+        if (n <= 100) // past the cap below already: further digits cannot wrap it
+            n = n * 10 + static_cast<u32>(argv[1][i] - '0');
     }
     // Cap at 100 to keep the output bounded until we have
     // proper stdout throttling.
@@ -944,6 +948,15 @@ bool PipelineHasExternalStage(const char* line)
     }
 }
 
+void KillPipelineChildren(duetos::core::ScopedProcessRef* procs, const u64* pids, u32 proc_count, u32 exit_code)
+{
+    for (u32 i = 0; i < proc_count; ++i)
+    {
+        if (procs[i].Get() != nullptr && pids[i] != 0)
+            (void)duetos::sched::SchedKillByProcess(procs[i].Get(), exit_code);
+    }
+}
+
 bool DrainPipeToBufferOrConsole(u32 pipe_idx, char* dst_buf, u32 dst_cap, u32* out_len, bool echo_console,
                                 duetos::core::ScopedProcessRef* procs, const u64* pids, u32 proc_count,
                                 bool* out_interrupted)
@@ -959,15 +972,15 @@ bool DrainPipeToBufferOrConsole(u32 pipe_idx, char* dst_buf, u32 dst_cap, u32* o
         {
             *out_interrupted = true;
             ConsoleWriteln("^C");
-            for (u32 k = 0; k < proc_count; ++k)
-            {
-                if (procs[k].Get() != nullptr && pids[k] != 0)
-                    (void)duetos::sched::SchedKillByProcess(procs[k].Get(), 130);
-            }
+            KillPipelineChildren(procs, pids, proc_count, 130);
             return false;
         }
 
-        const i64 rc = ::duetos::ipc::PipeReadKernel(pipe_idx, chunk, sizeof(chunk));
+        // Wait one tick at most: a child that prints nothing must not hold off
+        // the interrupt check above until it ends.
+        const i64 rc = ::duetos::ipc::PipeReadKernelTimeout(pipe_idx, chunk, sizeof(chunk), 1);
+        if (rc == ::duetos::ipc::kPipeErrWouldBlock)
+            continue;
         if (rc == 0)
             return true;
         if (rc < 0)
@@ -1018,24 +1031,14 @@ void WaitForPipelineChildren(duetos::core::ScopedProcessRef* procs, const u64* p
         {
             interrupted = true;
             ConsoleWriteln("^C");
-            for (u32 i = 0; i < proc_count; ++i)
-            {
-                if (procs[i].Get() != nullptr && pids[i] != 0)
-                    (void)duetos::sched::SchedKillByProcess(procs[i].Get(), 130);
-            }
+            KillPipelineChildren(procs, pids, proc_count, 130);
         }
         duetos::sched::SchedSleepTicks(1);
         ++waited;
     }
 
     if (waited >= kMaxWaitTicks)
-    {
-        for (u32 i = 0; i < proc_count; ++i)
-        {
-            if (procs[i].Get() != nullptr && pids[i] != 0)
-                (void)duetos::sched::SchedKillByProcess(procs[i].Get(), 124);
-        }
-    }
+        KillPipelineChildren(procs, pids, proc_count, 124);
 
     if (out_last_exit != nullptr && proc_count > 0)
     {
@@ -1306,6 +1309,16 @@ void ExecuteMultiAbiPipeline(const char* line, u32 chain_index)
                 refuse("SHELL: PIPE CAPTURE BUSY, COMMAND NOT RUN");
                 break;
             }
+            // As in RunBuiltinPipeStage: Ctrl+C ends the whole pipeline, also
+            // a program further left that still runs.
+            if (ShellStopRequested())
+            {
+                interrupted = true;
+                KillPipelineChildren(stage_procs, stage_pids, spawned_count, 130);
+                ::duetos::ipc::PipeReleaseRead(static_cast<u32>(next_pipe));
+                ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(next_pipe));
+                break;
+            }
 
             const u32 to_push = (captured < ::duetos::ipc::kPipeBufBytes) ? captured : ::duetos::ipc::kPipeBufBytes;
             if (to_push > 0)
@@ -1387,6 +1400,16 @@ void ExecuteMultiAbiPipeline(const char* line, u32 chain_index)
 
 } // namespace
 
+i32 ShellDrainAndWaitChild(u32 read_pipe, duetos::core::ScopedProcessRef& child, u64 pid)
+{
+    bool interrupted = false;
+    (void)DrainPipeToBufferOrConsole(read_pipe, nullptr, 0, nullptr, /*echo_console=*/true, &child, &pid, 1,
+                                     &interrupted);
+    ::duetos::ipc::PipeReleaseRead(read_pipe);
+    i32 exit_code = 1;
+    WaitForPipelineChildren(&child, &pid, 1, interrupted, &exit_code);
+    return exit_code;
+}
 
 // ============================================================
 // Cross-TU surface.
@@ -2263,6 +2286,13 @@ void Dispatch(char* line)
             CmdGfxStats();
             return;
         }
+        // Also ungated for the smoke's sake: bounded, refused at the login gate,
+        // and it prints the same counters (see GfxRecompose).
+        if (argc >= 2 && StrEq(argv[1], "recompose"))
+        {
+            CmdGfx(argc, argv);
+            return;
+        }
         if (!RequireAdmin("GFX"))
             return;
         CmdGfx(argc, argv);
@@ -2878,6 +2908,11 @@ void Dispatch(char* line)
             CmdMount();
         return;
     }
+    if (StrEq(cmd, "quota"))
+    {
+        CmdQuota(argc, argv);
+        return;
+    }
     if (StrEq(cmd, "lsmod"))
     {
         CmdLsmod();
@@ -3374,6 +3409,11 @@ void Dispatch(char* line)
     if (StrEq(cmd, "beep"))
     {
         CmdBeep(argc, argv);
+        return;
+    }
+    if (StrEq(cmd, "narrator"))
+    {
+        CmdNarrator(argc, argv);
         return;
     }
     if (StrEq(cmd, "mkdir"))

@@ -71,13 +71,9 @@ class Fat32EmptyWriteContract(unittest.TestCase):
         grow_start = body.index("if (new_size > old_size)")
         prefix = body[:grow_start]
         grow = block_body(body, "if (new_size > old_size)")
-        self.assertRegex(
-            grow,
-            r"static\s+constexpr\s+u8\s+kZeros\s*\[\s*\d+\s*\]\s*=\s*\{\s*\}\s*;",
-            "growth path should source zero bytes from an immutable .rodata buffer",
-        )
-        self.assertIn("AppendAtLoc(v, loc, kZeros, chunk)", grow)
-        self.assertIn("return static_cast<i64>(new_size);", grow)
+        # One append with no source (zeros): the growth is all or nothing.
+        self.assertIn("AppendAtLoc(v, loc, nullptr, grow)", grow)
+        self.assertIn("static_cast<i64>(new_size)", grow)
         self.assertNotRegex(
             prefix + grow,
             r"if\s*\(e->first_cluster\s*<\s*2\)\s*return\s+-1",

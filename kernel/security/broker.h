@@ -44,13 +44,14 @@ enum class BrokerOutcome : u8
     Granted = 0,    ///< Authority already effective or a bounded lease was installed.
     Denied,         ///< Role table refused (no role grants this cap).
     BadPassword,    ///< Verify failed N times; broker gives up.
-    Cancelled,      ///< User pressed Escape.
+    Cancelled,      ///< User pressed Escape, the login gate is up, nobody answered in time, or the caller was killed.
     NotInteractive, ///< No keyboard ready (e.g. headless boot smoke).
     NoSession,      ///< No user is currently logged in.
     InvalidCap,     ///< Bad cap argument (kCapNone, out of range).
     NoLease,        ///< Zero-grace policy cannot back an ambient grant.
     CeilingDenied,  ///< Process permanently removed this capability.
     RateLimited,    ///< Same pid cancelled / failed a prompt recently; no prompt shown.
+    Busy,           ///< Another task's request is waiting for the keyboard; no prompt shown.
 };
 
 /// Bytes the broker keeps of BrokerRequest::origin (including NUL) when a
@@ -146,9 +147,13 @@ void BrokerSetPromptHook(BrokerPromptHook hook);
 // reader IS the legal Ps2KeyboardReadEvent consumer) and wakes the
 // blocked broker task.
 //
-// v0 is single-flight: a second concurrent deferred request returns
-// false immediately. The shell `elevate` path still uses the
-// direct-read fast path (no mailbox traversal).
+// Single-flight: a second concurrent deferred request returns Busy
+// immediately. A request ends by itself: it is withdrawn when its task is
+// killed and after two minutes without an answer. Its prompt closes with it,
+// except within ten seconds of the prompt's opening or of the last key: then
+// it stays, answers nothing, and keeps the keyboard until Enter, Esc or ten
+// seconds without a key (wiki/security/RBAC-and-Elevation.md). The local
+// shell's `elevate` uses the direct-read fast path (no mailbox traversal).
 // --------------------------------------------------------------------
 
 /// Record the kbd-reader task ID so the broker can pick fast-path
@@ -161,9 +166,21 @@ void BrokerSetKbdReaderTid(u64 tid);
 /// Run any pending deferred prompt from the kbd-reader thread. No-op
 /// when no request is pending. Called by the kbd-reader loop after
 /// each `Ps2KeyboardReadEvent` returns. Returns true if a prompt
-/// was actually handled (so the caller can skip its usual routing
-/// for the synthetic wake-up event that arrived alongside).
+/// ran (so the caller can skip its usual routing for the event that
+/// arrived alongside). False also for a request that was refused because
+/// the sign-in gate is up: the event the caller holds may be a key the
+/// user typed into the gate, and goes on.
 bool BrokerKbdReaderPumpDeferred();
+
+/// True while the graphical password prompt is up. It owns the screen:
+/// DesktopCompose paints it instead of the desktop and the mouse reader gives
+/// nothing on the desktop behind it a click. Single-byte atomic read, any
+/// context.
+bool BrokerPromptActive();
+
+/// Paint that prompt again. For DesktopCompose, compositor lock held; nothing
+/// happens while the prompt is only just opening or closing.
+void BrokerPromptRepaint();
 
 /// True when a deferred elevation request is waiting for the keyboard reader
 /// to run its prompt; then `reason` / `origin` (each optional, NUL-terminated,

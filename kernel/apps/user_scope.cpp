@@ -204,7 +204,7 @@ bool FatWriteAtomic(const char* tmp, const char* dst, const char* data, u32 len)
         return false;
     }
 
-    // Large document (existing or new content > 64 KiB rename bounce cap): use
+    // Large document (existing or new content > 64 KiB): use
     // Fat32ReplaceAtPathPreservingOld so the old document (if present) stays
     // intact until the staged copy is verified.
     if ((dst_exists && dst_e.size_bytes > 65536u) || len > 65536u)

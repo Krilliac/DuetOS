@@ -16,10 +16,10 @@
  * stub's `ret` is plain (no operand byte).
  */
 
+#include "../common/duet32_process_exit.h"
 #include "../common/duet32_syscall.h"
 #include "msvcrt_32_stdio.h"
 
-#define SYS_EXIT 0
 #define SYS_WRITE 2
 #define SYS_HEAP_ALLOC 11
 #define SYS_HEAP_FREE 12
@@ -229,10 +229,9 @@ __declspec(dllexport) int* _errno(void)
 
 __declspec(dllexport) void _amsg_exit(int code)
 {
-    /* MSVC CRT's assertion-failure path. SYS_EXIT with the message
+    /* MSVC CRT's assertion-failure path. End with the message
      * code so the boot log shows which CRT assertion fired. */
-    __asm__ volatile("int $0x80" : : "a"(0), "b"(code) : "memory");
-    __builtin_unreachable();
+    duet32_process_exit((unsigned)code);
 }
 
 __declspec(dllexport) void _assert(const char* msg, const char* file, unsigned line)
@@ -245,8 +244,7 @@ __declspec(dllexport) void _assert(const char* msg, const char* file, unsigned l
 
 __declspec(dllexport) void exit(int code)
 {
-    __asm__ volatile("int $0x80" : : "a"(0), "b"(code) : "memory");
-    __builtin_unreachable();
+    duet32_process_exit((unsigned)code);
 }
 
 __declspec(dllexport) void _exit(int code)

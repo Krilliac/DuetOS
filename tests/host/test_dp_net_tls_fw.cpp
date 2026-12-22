@@ -26,6 +26,7 @@
 #include "sched/sched.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -178,6 +179,12 @@ Task* WaitQueueWakeOne(WaitQueue*)
     g_wq_wake_calls.fetch_add(1, std::memory_order_relaxed);
     return nullptr;
 }
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQueue*, const u64* sequence, u64 observed,
+                                                                         u64)
+{
+    return __atomic_load_n(sequence, __ATOMIC_ACQUIRE) != observed ? WaitQueueBlockResult::SequenceChanged
+                                                                   : WaitQueueBlockResult::TimedOut;
+}
 u64 WaitQueueWakeAll(WaitQueue*)
 {
     return 0;
@@ -245,6 +252,11 @@ i64 PipeTryReadKernel(u32 idx, u8* dst, u64 len)
     return PipeReadKernel(idx, dst, len);
 }
 
+i64 PipeTryPeekKernel(u32, u64, u8*, u64)
+{
+    std::abort(); // nothing here uses MSG_PEEK
+}
+
 i64 PipeTryWriteKernel(u32 idx, const u8* src, u64 len)
 {
     return PipeWriteKernel(idx, src, len);
@@ -287,6 +299,15 @@ bool PipeWriteReady(u32 idx)
     std::lock_guard<std::mutex> lk(g_pipe_mu);
     if (idx == 0 || idx >= kMockPipeCap || !g_pipes[idx].live)
         return false;
+    return true;
+}
+void PipePollTokens(u32, u64* readable, u64* writable)
+{
+    *readable = 0;
+    *writable = 0;
+}
+bool PipeWritersGone(u32)
+{
     return true;
 }
 } // namespace duetos::ipc
@@ -673,7 +694,7 @@ void TestLoopbackPipePinnedAcrossShutdown()
     {
         i32 a = -1;
         i32 b = -1;
-        EXPECT_TRUE(SocketPairUnix(kSocketTypeStream, &a, &b));
+        EXPECT_TRUE(SocketPairUnix(kSocketTypeStream, &a, &b, 0));
         if (a < 0 || b < 0)
             return;
 
@@ -716,7 +737,7 @@ void TestLoopbackPipePinnedAcrossShutdown()
     {
         i32 a = -1;
         i32 b = -1;
-        EXPECT_TRUE(SocketPairUnix(kSocketTypeStream, &a, &b));
+        EXPECT_TRUE(SocketPairUnix(kSocketTypeStream, &a, &b, 0));
         if (a < 0 || b < 0)
             break;
 
@@ -847,7 +868,7 @@ void TestUnixDgramPeerGenAndCleanMeta()
 
         i32 a = -1;
         i32 b = -1;
-        EXPECT_TRUE(SocketPairUnix(kSocketTypeDgram, &a, &b));
+        EXPECT_TRUE(SocketPairUnix(kSocketTypeDgram, &a, &b, 0));
         const u8 msg[3] = {'a', 'b', 'c'};
         EXPECT_EQ(SocketSendUnixDgram(static_cast<u32>(a), nullptr, 0, msg, sizeof(msg)), 3);
 

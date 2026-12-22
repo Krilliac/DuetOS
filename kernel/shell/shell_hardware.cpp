@@ -70,6 +70,7 @@
 #include "mm/kheap.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "sched/idle.h"
 #include "sched/sched.h"
 #include "subsystems/graphics/graphics.h"
 #include "time/tick.h"
@@ -296,12 +297,20 @@ void CmdCpuid(u32 argc, char** argv)
                 leaf = 0;
                 continue;
             }
+            u32 digit = 16; // not a hex digit: skipped
             if (ch >= '0' && ch <= '9')
-                leaf = leaf * 16 + (ch - '0');
+                digit = static_cast<u32>(ch - '0');
             else if (ch >= 'a' && ch <= 'f')
-                leaf = leaf * 16 + (ch - 'a' + 10);
+                digit = static_cast<u32>(ch - 'a' + 10);
             else if (ch >= 'A' && ch <= 'F')
-                leaf = leaf * 16 + (ch - 'A' + 10);
+                digit = static_cast<u32>(ch - 'A' + 10);
+            u64 wide = leaf;
+            if (digit < 16 && !AccumulateDigit(&wide, 16, digit, 0xFFFFFFFFull))
+            {
+                ConsoleWriteln("CPUID: BAD LEAF");
+                return;
+            }
+            leaf = static_cast<u32>(wide);
         }
         CpuidRaw(leaf, 0, a, b, c, d);
         ConsoleWrite("LEAF=");
@@ -482,17 +491,20 @@ void CmdMsr(u32 argc, char** argv)
         const char ch = argv[1][i];
         if (ch == 'x' || ch == 'X')
             continue;
+        u32 digit = 16;
         if (ch >= '0' && ch <= '9')
-            idx = idx * 16 + (ch - '0');
+            digit = static_cast<u32>(ch - '0');
         else if (ch >= 'a' && ch <= 'f')
-            idx = idx * 16 + (ch - 'a' + 10);
+            digit = static_cast<u32>(ch - 'a' + 10);
         else if (ch >= 'A' && ch <= 'F')
-            idx = idx * 16 + (ch - 'A' + 10);
-        else
+            digit = static_cast<u32>(ch - 'A' + 10);
+        u64 wide = idx;
+        if (digit >= 16 || !AccumulateDigit(&wide, 16, digit, 0xFFFFFFFFull))
         {
             ConsoleWriteln("MSR: BAD HEX");
             return;
         }
+        idx = static_cast<u32>(wide);
     }
     // rdmsr on a reserved / model-specific index raises #GP. Gate
     // reads to the architectural indices the kernel already uses
@@ -586,7 +598,8 @@ bool ParseBareHex64(const char* s, u64* out)
             nib = static_cast<u8>(ch - 'A' + 10);
         else
             return false;
-        v = (v << 4) | nib;
+        if (!AccumulateDigit(&v, 16, nib, ~0ull))
+            return false;
         any = true;
     }
     if (!any)
@@ -681,7 +694,7 @@ void CmdIo(u32 argc, char** argv)
         return;
     }
     u64 val = 0;
-    if (!ParseBareHex64(argv[3], &val))
+    if (!ParseBareHex64(argv[3], &val) || val > (outb ? 0xFFull : 0xFFFFull))
     {
         ConsoleWriteln("IO: BAD VALUE (hex)");
         return;
@@ -1079,7 +1092,13 @@ void CmdHeap(u32 argc, char** argv)
                     ConsoleWriteln("HEAP LEAKS WATCH: BAD NUMBER");
                     return;
                 }
-                secs = secs * 10 + static_cast<u32>(argv[3][i] - '0');
+                u64 wide = secs;
+                if (!AccumulateDigit(&wide, 10, static_cast<u64>(argv[3][i] - '0'), 0xFFFFFFFFull))
+                {
+                    ConsoleWriteln("HEAP LEAKS WATCH: BAD NUMBER");
+                    return;
+                }
+                secs = static_cast<u32>(wide);
             }
             CmdHeapLeaksWatch(secs);
             return;
@@ -1091,6 +1110,9 @@ void CmdHeap(u32 argc, char** argv)
     const auto s = duetos::mm::KernelHeapStatsRead();
     ConsoleWrite("POOL BYTES:       ");
     WriteU64Dec(s.pool_bytes);
+    ConsoleWriteChar('\n');
+    ConsoleWrite("LIMIT BYTES:      ");
+    WriteU64Dec(s.limit_bytes);
     ConsoleWriteChar('\n');
     ConsoleWrite("USED BYTES:       ");
     WriteU64Dec(s.used_bytes);
@@ -1671,6 +1693,67 @@ static void PrintCpuFreqCaps(const duetos::arch::CpuFreqControlCaps& caps)
     }
 }
 
+// Autonomous half of `cpufreq`: what HWP / CPPC says on this CPU.
+static void PrintCpuFreqAuto()
+{
+    namespace policy = duetos::arch::cpufreq_policy;
+    const policy::PolicyState s = duetos::arch::CpuFreqAutoRead();
+    ConsoleWrite("AUTO MODE:    ");
+    ConsoleWrite(duetos::arch::CpuFreqAutoEnabled() ? "on (booted with cpufreq=auto), "
+                                                    : "off (boot with cpufreq=auto), ");
+    if (s.mechanism == policy::Mechanism::None)
+    {
+        ConsoleWriteln("no HWP or CPPC on this part");
+        return;
+    }
+    ConsoleWrite(duetos::arch::CpuFreqAutoMechanismName(s.mechanism));
+    ConsoleWriteln(s.enabled ? " active" : " available, not active");
+    if (s.readable)
+    {
+        ConsoleWrite("AUTO WINDOW:  ");
+        WriteU64Dec(s.lowest);
+        ConsoleWrite(" .. ");
+        WriteU64Dec(s.highest);
+        ConsoleWrite("  preference ");
+        WriteU64Dec(s.epp);
+        ConsoleWriteln(" (0=performance .. 255=power-save)");
+    }
+}
+
+// Idle half of `cpufreq`: how CPU 0 waits, and what all CPUs did so far.
+static void PrintIdleStates()
+{
+    namespace sched = duetos::sched;
+    sched::IdleCpuStats first{};
+    if (!sched::IdleStatsRead(0, &first))
+        return;
+    u64 entries[sched::kIdleStateCount] = {};
+    u64 store_wakes = 0;
+    for (u32 cpu = 0; cpu < duetos::arch::SmpCpuIdLimit(); ++cpu)
+    {
+        sched::IdleCpuStats one{};
+        if (!sched::IdleStatsRead(cpu, &one))
+            continue;
+        for (u32 s = 0; s < sched::kIdleStateCount; ++s)
+            entries[s] += one.entries[s];
+        store_wakes += one.store_wakes;
+    }
+    ConsoleWrite("IDLE:         ");
+    ConsoleWrite(first.mwait ? "MWAIT" : "HLT");
+    ConsoleWrite(first.store_wake ? ", woken by a store, deepest " : ", woken by interrupts, deepest ");
+    ConsoleWrite(first.deepest == sched::IdleState::C6 ? "C6" : first.deepest == sched::IdleState::C1E ? "C1E" : "C1");
+    ConsoleWriteln(sched::IdleC1Forced() ? " (booted with idle=c1)" : "");
+    ConsoleWrite("IDLE ENTRIES: C1=");
+    WriteU64Dec(entries[0]);
+    ConsoleWrite(" C1E=");
+    WriteU64Dec(entries[1]);
+    ConsoleWrite(" C6=");
+    WriteU64Dec(entries[2]);
+    ConsoleWrite("  STORE WAKES: ");
+    WriteU64Dec(store_wakes);
+    ConsoleWriteln("");
+}
+
 // `cpufreq` — show the P-state control window; `cpufreq set <n>`
 // selects an operating point.
 //
@@ -1688,6 +1771,9 @@ void CmdCpuFreq(u32 argc, char** argv)
     ConsoleWrite("TUNE MODE:    ");
     ConsoleWriteln(duetos::arch::CpuFreqTuneEnabled() ? "on (booted with cpufreq=tune)"
                                                       : "off (boot with cpufreq=tune to unlock writes)");
+
+    PrintIdleStates();
+    PrintCpuFreqAuto();
 
     // EPB is independent of the P-state window (it also exists where no
     // ratio control does), so it is shown and dispatched first.

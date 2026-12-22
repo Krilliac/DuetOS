@@ -420,6 +420,27 @@ void PaintHelpContent(u32 cx, u32 cy, u32 cw, u32 ch)
     const u32 sb_w = need_sb ? duetos::drivers::video::kScrollbarWidth : 0;
     const u32 content_w = (cw > sb_w) ? cw - sb_w : cw;
 
+    auto draw_clipped = [&](u32 rx, u32 ry, const char* txt, u32 col, u32 rbg)
+    {
+        const u32 right_lim = cx + content_w;
+        if (txt == nullptr || rx + 4U >= right_lim)
+            return;
+        const u32 avail_w = right_lim - rx - 4U;
+        const u32 max_chars = avail_w / 8U;
+        if (max_chars == 0U)
+            return;
+        char clipped[128];
+        const u32 cap = (max_chars < sizeof(clipped) - 1U) ? max_chars : (sizeof(clipped) - 1U);
+        u32 len = 0U;
+        while (len < cap && txt[len] != '\0')
+        {
+            clipped[len] = txt[len];
+            ++len;
+        }
+        clipped[len] = '\0';
+        FramebufferDrawString(rx, ry, clipped, col, rbg);
+    };
+
     u32 y = cy + 2;
     u32 logical_row = 0; // index among matching rows
     for (u32 i = 0; i < kRowCount; ++i)
@@ -447,7 +468,7 @@ void PaintHelpContent(u32 cx, u32 cy, u32 cw, u32 ch)
                     continue;
                 }
             }
-            FramebufferDrawString(cx + 6, y, kRows[i].text, sec_fg, bg);
+            draw_clipped(cx + 6, y, kRows[i].text, sec_fg, bg);
         }
         else
         {
@@ -463,7 +484,7 @@ void PaintHelpContent(u32 cx, u32 cy, u32 cw, u32 ch)
                 row_bg = duetos::drivers::video::BlendOver(bg, th.taskbar_accent, 28U);
                 FramebufferFillRect(cx + 4U, y, (content_w > 8U) ? (content_w - 8U) : content_w, kRowH, row_bg);
             }
-            FramebufferDrawString(cx + 8, y, kRows[i].text, fg, row_bg);
+            draw_clipped(cx + 8, y, kRows[i].text, fg, row_bg);
         }
         y += kRowH;
         ++logical_row;

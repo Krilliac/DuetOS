@@ -1757,7 +1757,7 @@
       "authorization": {
         "capabilities": [],
         "mode": "dynamic",
-        "owner": "kernel/syscall/syscall.cpp",
+        "owner": "kernel/subsystems/win32/wait_syscall.cpp",
         "rationale": "The dispatcher or delegated handler owns argument-dependent or intentionally open policy."
       },
       "fuzz": {
@@ -1774,7 +1774,7 @@
       },
       "returns": "WAIT_OBJECT_0+i / WAIT_TIMEOUT / WAIT_FAILED",
       "status": "implemented",
-      "summary": "SYS_WAIT_MULTI: rdi = count, rsi = user pointer to handle array, rdx = bWaitAll, r10 = timeout_ms. Returns WAIT_OBJECT_0+i / WAIT_TIMEOUT / WAIT_FAILED. Backs Win32 WaitForMultipleObjects.",
+      "summary": "SYS_WAIT_MULTI: rdi = count, rsi = user pointer to handle array, rdx = mode (bWaitAll, or an alertable mode), r10 = timeout_ms. Blocks without polling. Returns WAIT_OBJECT_0+i / WAIT_ABANDONED_0+i / WAIT_IO_COMPLETION / STATUS_ALERTED / WAIT_TIMEOUT / WAIT_FAILED. Backs Win32 WaitForMultipleObjects(Ex).",
       "trace": {
         "category": "ipc",
         "sensitive": false
@@ -2271,7 +2271,7 @@
       },
       "returns": "Legacy documentation does not state the return contract.",
       "status": "implemented",
-      "summary": "SYS_WIN_MSGBOX — synchronous message-box surrogate. No modal dialog is drawn in v0; the text + caption are emitted to the serial console as a single [msgbox] record so the call is visible + debuggable, and IDOK is returned so callers that branch on the result continue along the \"user clicked OK\" path. rdi = user pointer to NUL-terminated ASCII text (bounded to kWinMsgBoxTextMax) rsi = user pointer",
+      "summary": "SYS_WIN_MSGBOX — synchronous message-box surrogate. No modal dialog is drawn in v0; the text + caption are emitted to the serial console as a single [msgbox] record so the call is visible + debuggable, if the caller holds kCapSerialConsole (control bytes show as '?'). IDOK is returned either way, so callers that branch on the result continue along the \"user clicked OK\" path. rdi = user pointer to NUL-terminated ASCII text (bounded to kWinMsgBoxTextMax) rsi = user pointer",
       "trace": {
         "category": "graphics",
         "sensitive": false
@@ -6784,7 +6784,7 @@
           "register": "rdi"
         },
         {
-          "description": "byte capacity, must be >= sizeof(SystemPerformanceInfo) Returns 0 on success, -1 on bad pointer / short buffer",
+          "description": "byte capacity, must be >= sizeof(SystemPerformanceInfo); with room for SystemPerformanceInfoEx that is written instead. Returns 0 on success, -1 on bad pointer / short buffer",
           "kind": "user_buffer",
           "register": "rsi"
         }
@@ -7366,13 +7366,18 @@
           "description": "u64 op 0 = number of HDA-class output devices (typically 0 on a non-audio host or 1 with HDA brought up) 1 = first device's preferred sample rate (Hz), 0 if no device",
           "kind": "scalar",
           "register": "rdi"
+        },
+        {
+          "description": "u64 stream id 0..7 of SYS_AUDIO_WRITE, op 10 only",
+          "kind": "scalar",
+          "register": "rsi"
         }
       ],
       "authorization": {
         "capabilities": [],
         "mode": "dynamic",
         "owner": "kernel/syscall/audio_syscall.cpp",
-        "rationale": "Playback ops (0-3, 8) are open. Capture ops (4-7, 9) report capture presence, format and position only to callers holding kCapAudioCapture (the SYS_AUDIO_READ capture gate); other callers see no capture device."
+        "rationale": "Playback ops (0-3, 8, 10) are open; op 10 reports only the queue of one of the caller's own streams. Capture ops (4-7, 9) report capture presence, format and position only to callers holding kCapAudioCapture (the SYS_AUDIO_READ capture gate); other callers see no capture device."
       },
       "fuzz": {
         "enabled": true,
@@ -7854,16 +7859,21 @@
           "register": "rdi"
         },
         {
-          "description": "u64 byte length of the PCM buffer The kernel bounded-copies (CopyFromUser, capped at the backend ring size), writes from frame offset 0, and flips the stream RUN bit",
+          "description": "u64 byte length of the PCM buffer The kernel bounded-copies (CopyFromUser, capped at the backend ring size), mixes at the stream's write position, and flips the stream RUN bit",
           "kind": "user_buffer",
           "register": "rsi"
+        },
+        {
+          "description": "u64 stream id 0..7; each stream of a process has its own write position and all of them are mixed",
+          "kind": "scalar",
+          "register": "rdx"
         }
       ],
       "authorization": {
         "capabilities": [],
         "mode": "dynamic",
         "owner": "kernel/syscall/syscall.cpp",
-        "rationale": "Intentionally open: playback is an output, not an eavesdropping surface. Each process mixes only through its own producer cursor (it cannot read, overwrite or silence another producer), and the per-process mixer volume / mute lets the user silence any process."
+        "rationale": "Intentionally open: playback is an output, not an eavesdropping surface. Each process mixes only through its own producer cursors (it cannot read, overwrite or silence another producer), and the per-process mixer volume / mute lets the user silence any process."
       },
       "fuzz": {
         "enabled": true,
@@ -7879,7 +7889,7 @@
       },
       "returns": "the number of frames accepted, or 0 if no audio backend is active / bad arguments",
       "status": "implemented",
-      "summary": "SYS_AUDIO_WRITE — submit interleaved S16LE-stereo PCM to the in-kernel HDA audio backend and ensure the stream is running. Backs Win32 winmm `waveOutWrite`. rdi = const i16* user pointer to PCM samples [L,R,L,R,...] rsi = u64 byte length of the PCM buffer The kernel bounded-copies (CopyFromUser, capped at the backend ring size), mixes the frames at the calling process's own producer cursor (saturating-add with other producers, scaled by that process's mixer volume / mute), and flips the stream RUN bit. Returns the",
+      "summary": "SYS_AUDIO_WRITE — submit interleaved S16LE-stereo PCM to the in-kernel HDA audio backend and ensure the stream is running. Backs Win32 winmm `waveOutWrite`. rdi = const i16* user pointer to PCM samples [L,R,L,R,...] rsi = u64 byte length of the PCM buffer The kernel bounded-copies (CopyFromUser, capped at the backend ring size), mixes the frames at the producer cursor of the calling process's stream rdx (saturating-add with other producers, scaled by that process's mixer volume / mute), and flips the stream RUN bit. Returns the",
       "trace": {
         "category": "audio",
         "sensitive": false
@@ -9118,7 +9128,7 @@
       },
       "returns": "op-specific result; u64(-1) (or 0 where the op documents it) on bad argument, faulting user pointer, or denied capability",
       "status": "implemented",
-      "summary": "SYS_WIN32_EXT_OP - versioned, register-multiplexed Win32 compatibility ops (64-bit file seek, file timestamps, window owner/title read-back, thread timers, keyboard layout tables, own-thread liveness, atomic signal-and-wait, IOCP create-with-capacity / post-with-full-status, file-handle IOCP association and overlapped file completion packets). Op table and per-op registers: kernel/subsystems/win32/compat_ext_syscall.h.",
+      "summary": "SYS_WIN32_EXT_OP - versioned, register-multiplexed Win32 compatibility ops (64-bit file seek, file timestamps, window owner/title read-back, thread timers, keyboard layout tables, own-thread liveness, atomic signal-and-wait, IOCP create-with-capacity / post-with-full-status, file-handle IOCP association and overlapped file completion packets, pipe state, peek and flush, named-pipe disconnect and lookup, file-handle duplication). Op table and per-op registers: kernel/subsystems/win32/compat_ext_syscall.h.",
       "trace": {
         "category": "system",
         "sensitive": false

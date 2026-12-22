@@ -1,5 +1,9 @@
 #include "ntdll_internal.h"
 
+#include "../common/duet_handle_bands.h"
+#include "../common/duet_nt_object_name.h"
+#include "../common/duet_process_exit.h"
+
 /*
  * userland/libs/ntdll/ntdll.c
  *
@@ -71,7 +75,7 @@ __declspec(dllexport) NTSTATUS NtReturnNotImpl(void)
  *
  * Native syscall bindings (same as kernel32.dll's Win32 calls —
  * Nt* is just the NT ABI underneath):
- *   SYS_EXIT         = 0  — NtTerminateProcess / Thread / NtContinue
+ *   SYS_EXIT         = 0  — NtTerminateThread on self
  *   SYS_YIELD        = 3  — NtYieldExecution
  *   SYS_FILE_CLOSE   = 22 — NtClose
  *   SYS_VM_ALLOCATE  = 148 — NtAllocateVirtualMemory
@@ -108,6 +112,37 @@ __declspec(dllexport) NTSTATUS NtYieldExecution(void)
     return NTSTATUS_SUCCESS;
 }
 
+/* Relative NT timeout (negative, 100 ns units) to milliseconds, rounded up so
+ * that a wait is never cut short. NULL means INFINITE. A positive value is an
+ * absolute time, which is approximated as "already due". */
+unsigned long long ntdll_timeout_ms(const long long* timeout100ns)
+{
+    if (timeout100ns == (const long long*)0)
+        return 0xFFFFFFFFull;
+    if (*timeout100ns >= 0)
+        return 0;
+    const unsigned long long ms = (0ull - (unsigned long long)*timeout100ns + 9999ull) / 10000ull;
+    return ms > 0xFFFFFFFEull ? 0xFFFFFFFEull : ms;
+}
+
+/* SYS_WAIT_MULTI (48), with the queued APCs run when they end the wait. */
+NTSTATUS ntdll_wait_multi(ULONG count, const HANDLE* handles, int wait_all, int alertable, unsigned long long ms)
+{
+    /* 0x40000000 = kWaitModeAlertable in kernel wait_syscall.h. */
+    const long long mode = (alertable ? 0x40000000LL : 0LL) | (wait_all ? 1LL : 0LL);
+    long long rv;
+    register long long r10_reg __asm__("r10") = (long long)ms;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)48), "D"((long long)count), "S"((long long)handles), "d"(mode), "r"(r10_reg)
+                     : "memory");
+    if (rv < 0)
+        return (NTSTATUS)0xC0000008; /* STATUS_INVALID_HANDLE */
+    if (rv == 0xC0)
+        (void)ntdll_run_user_apcs();
+    return (NTSTATUS)rv; /* index, abandoned, user APC, alerted or timeout */
+}
+
 /* NtDelayExecution(bAlertable=rcx, DelayInterval=rdx).
  * DelayInterval is a pointer to LARGE_INTEGER (100 ns units).
  * Negative value = relative; positive = absolute. v0 converts
@@ -115,15 +150,14 @@ __declspec(dllexport) NTSTATUS NtYieldExecution(void)
  * absolute times are approximated as a zero-delay yield. */
 __declspec(dllexport) NTSTATUS NtDelayExecution(BOOL bAlertable, const long long* DelayInterval)
 {
-    (void)bAlertable;
     if (DelayInterval == (const long long*)0)
         return NtYieldExecution();
-    long long ns100 = *DelayInterval;
-    unsigned long long ms;
-    if (ns100 < 0)
-        ms = (unsigned long long)(-ns100) / 10000ULL; /* 100 ns -> ms */
-    else
-        ms = 0; /* Absolute time — approximate as yield. */
+    const unsigned long long ms = ntdll_timeout_ms(DelayInterval);
+    if (bAlertable)
+    {
+        const NTSTATUS st = ntdll_wait_multi(0, (const HANDLE*)0, 0, 1, ms);
+        return st == NTSTATUS_TIMEOUT ? NTSTATUS_SUCCESS : st;
+    }
     long long discard;
     __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)19), "D"((long long)ms) : "memory");
     return NTSTATUS_SUCCESS;
@@ -201,9 +235,8 @@ __declspec(dllexport) NTDLL_NORETURN NTSTATUS NtContinue(void* context, BOOL bTe
     (void)bTestAlert;
     if (context != (void*)0)
         RtlRestoreContext(context, (void*)0); /* noreturn */
-    /* Null context: nothing to resume — terminate. */
-    __asm__ volatile("int $0x80" : : "a"((long long)0), "D"((long long)0));
-    DUET_USER_TRAP_UNREACHABLE();
+    /* Null context: nothing to resume — terminate the process. */
+    duet_process_fatal_exit(0);
 }
 
 /* NtAllocateVirtualMemory — honours hProcess (NtCurrentProcess()
@@ -330,24 +363,23 @@ __declspec(dllexport) NTSTATUS NtReleaseMutant(HANDLE h, long* previous_count)
  * NtCreateMutant / NtOpenMutant / NtReleaseMutant — Win32 mutexes.
  *
  * Mutant is the NT-internal name for what Win32 calls a mutex.
- * NtCreateMutant forwards directly to SYS_MUTEX_CREATE (unnamed
- * variant). NtOpenMutant routes through SYS_NAMED_KOBJ_OPEN_OR_CREATE
- * (=185) with open_only=1 so a Create+Open pair on the same name
- * resolves through the kernel-resident named-object table.
- * OBJECT_ATTRIBUTES->ObjectName carries the UNICODE_STRING; ASCII
- * subset only (matches kernel32 CreateMutexW path).
+ * Without a name NtCreateMutant forwards to SYS_MUTEX_CREATE. With one,
+ * it and NtOpenMutant go to SYS_NAMED_KOBJ_OPEN_OR_CREATE (185), the
+ * same table that kernel32 CreateMutexW uses.
+ * OBJECT_ATTRIBUTES->ObjectName carries the UNICODE_STRING; units
+ * up to 0xFF are bytes, as in kernel32 CreateMutexW. An absolute path
+ * ("\Sessions\1\BaseNamedObjects\X") names the Win32 object "X".
  * ------------------------------------------------------------------ */
 
-/* Copy the wide ObjectName into an ASCII buffer (low byte) and
- * dispatch SYS_NAMED_KOBJ_OPEN_OR_CREATE with open_only=1.
- *  type: 0=mutex, 1=event, 2=semaphore.
- *  Returns the type-biased handle on success, or 0 (treated as
- *  STATUS_OBJECT_NAME_NOT_FOUND by the caller) on miss / bad input.
+/* The object name as kernel32 would pass it: 1 = copied, 0 = no name, -1 = a
+ * name that is refused, with the reason in *status. *attributes gets the OBJ_*
+ * flags.
  *
  * UNICODE_STRING / OBJECT_ATTRIBUTES layouts are inlined here so
  * this helper can live above the full typedefs further down in the
  * TU; field order matches the Win32 ABI exactly. */
-static long long ntdll_named_kobj_open(unsigned int type, void* object_attributes)
+static int ntdll_object_name(void* object_attributes, char name[DUET_NT_OBJECT_NAME_CAP], unsigned long* attributes,
+                             NTSTATUS* status)
 {
     typedef struct
     {
@@ -366,20 +398,22 @@ static long long ntdll_named_kobj_open(unsigned int type, void* object_attribute
     } _OA_View;
     if (object_attributes == (void*)0)
         return 0;
-    _OA_View* oa = (_OA_View*)object_attributes;
+    const _OA_View* oa = (const _OA_View*)object_attributes;
     if (oa->ObjectName == (_OA_UniStr*)0 || oa->ObjectName->Buffer == (unsigned short*)0 || oa->ObjectName->Length == 0)
         return 0;
-    char name[64] = {0};
-    const unsigned short wchars = (unsigned short)(oa->ObjectName->Length / 2);
-    unsigned short i = 0;
-    for (; i < wchars && i < 63; ++i)
-        name[i] = (char)(unsigned char)(oa->ObjectName->Buffer[i] & 0xFF);
-    name[i] = 0;
-    if (name[0] == 0)
-        return 0;
+    *status = duet_nt_object_name(oa->ObjectName->Buffer, oa->ObjectName->Length / 2u, name);
+    if (*status != NTSTATUS_SUCCESS)
+        return -1;
+    *attributes = oa->Attributes;
+    return 1;
+}
+
+#ifndef DUETOS_NTDLL_HOST_TEST
+static long long ntdll_sys_named_kobj(unsigned int type, const char* name, unsigned long long init, int open_only)
+{
     long long rv;
-    register long long r10 __asm__("r10") = 0;
-    register long long r8 __asm__("r8") = 1; /* open_only */
+    register long long r10 __asm__("r10") = (long long)init;
+    register long long r8 __asm__("r8") = open_only;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((long long)185), "D"((long long)type), "S"((long long)name), "d"((long long)64), "r"(r10),
@@ -387,14 +421,59 @@ static long long ntdll_named_kobj_open(unsigned int type, void* object_attribute
                      : "memory");
     return rv;
 }
+#endif
+
+/* type: 0=mutex, 1=event, 2=semaphore. The handle, or 0 (the caller reports
+ * STATUS_OBJECT_NAME_NOT_FOUND) on a miss or a bad name. */
+static long long ntdll_named_kobj_open(unsigned int type, void* object_attributes)
+{
+    char name[DUET_NT_OBJECT_NAME_CAP];
+    unsigned long attributes = 0;
+    NTSTATUS status;
+    if (ntdll_object_name(object_attributes, name, &attributes, &status) <= 0)
+        return 0;
+    return ntdll_sys_named_kobj(type, name, 0, 1);
+}
+
+int ntdll_create_named(unsigned int kind, void* object_attributes, unsigned long long init, HANDLE* out,
+                       NTSTATUS* status)
+{
+    char name[DUET_NT_OBJECT_NAME_CAP];
+    unsigned long attributes = 0;
+    const int named = ntdll_object_name(object_attributes, name, &attributes, status);
+    if (named == 0)
+        return 0;
+    if (named < 0)
+        return 1;
+    /* 0x100: bit 31 of the handle reports an object that was already there. */
+    const long long rv = ntdll_sys_named_kobj(kind | 0x100u, name, init, 0);
+    if (rv <= 0)
+    {
+        *status = (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED */
+        return 1;
+    }
+    const HANDLE handle = (HANDLE)(rv & 0x7FFFFFFFLL);
+    const int existed = (rv & 0x80000000LL) != 0;
+    if (existed && (attributes & 0x80u /* OBJ_OPENIF */) == 0)
+    {
+        (void)NtClose(handle);
+        *status = (NTSTATUS)0xC0000035; /* STATUS_OBJECT_NAME_COLLISION */
+        return 1;
+    }
+    *out = handle;
+    *status = existed ? (NTSTATUS)0x40000000 /* STATUS_OBJECT_NAME_EXISTS */ : NTSTATUS_SUCCESS;
+    return 1;
+}
 
 __declspec(dllexport) NTSTATUS NtCreateMutant(HANDLE* MutantHandle, ULONG DesiredAccess, void* ObjectAttributes,
                                               BOOL InitialOwner)
 {
     (void)DesiredAccess;
-    (void)ObjectAttributes;
     if (MutantHandle == (HANDLE*)0)
         return NTSTATUS_INVALID_PARAMETER;
+    NTSTATUS status;
+    if (ntdll_create_named(0, ObjectAttributes, InitialOwner ? 1u : 0u, MutantHandle, &status))
+        return status;
     long long handle;
     /* SYS_MUTEX_CREATE = 25. rdi = bInitialOwner. */
     __asm__ volatile("int $0x80" : "=a"(handle) : "a"((long long)25), "D"((long long)InitialOwner) : "memory");
@@ -434,16 +513,18 @@ __declspec(dllexport) NTSTATUS ZwOpenMutant(HANDLE* MutantHandle, ULONG DesiredA
  *             1 = SynchronizationEvent (auto reset).
  *
  * Maps to SYS_EVENT_CREATE which takes (bManualReset,
- * bInitialState). NtOpenEvent stays NotImpl pending named-
- * object plumbing.
+ * bInitialState), or to the named-object table when there is a name.
  * ------------------------------------------------------------------ */
 __declspec(dllexport) NTSTATUS NtCreateEvent(HANDLE* EventHandle, ULONG DesiredAccess, void* ObjectAttributes,
                                              ULONG EventType, BOOL InitialState)
 {
     (void)DesiredAccess;
-    (void)ObjectAttributes;
     if (EventHandle == (HANDLE*)0)
         return NTSTATUS_INVALID_PARAMETER;
+    NTSTATUS status;
+    if (ntdll_create_named(1, ObjectAttributes, (EventType == 0 ? 1u : 0u) | (InitialState ? 2u : 0u), EventHandle,
+                           &status))
+        return status;
     long long handle;
     /* SYS_EVENT_CREATE = 30. rdi = bManualReset, rsi = bInitialState. */
     const long long manual_reset = (EventType == 0) ? 1 : 0;
@@ -489,7 +570,6 @@ __declspec(dllexport) NTSTATUS ZwOpenEvent(HANDLE* EventHandle, ULONG DesiredAcc
  * kernel32!WaitForSingleObject). */
 __declspec(dllexport) NTSTATUS NtWaitForSingleObject(HANDLE h, BOOL bAlertable, const long long* timeout100ns)
 {
-    (void)bAlertable;
     unsigned long long handle = (unsigned long long)h;
     const unsigned long long low_tag = handle & 0xFFFULL;
     const int opaque_kobj = handle <= 0x7FFFFFFFULL && (handle >> 12) != 0;
@@ -499,23 +579,19 @@ __declspec(dllexport) NTSTATUS NtWaitForSingleObject(HANDLE h, BOOL bAlertable, 
      * full value for the syscall; classify only valid positive opaque tokens. */
     if (opaque_kobj && low_tag > 0x200ULL && low_tag < 0x240ULL)
         syscall_num = 26; /* SYS_MUTEX_WAIT */
-    else if (opaque_kobj && low_tag > 0x300ULL && low_tag < 0x340ULL)
+    else if (opaque_kobj && low_tag > 0x300ULL && low_tag < 0x380ULL)
         syscall_num = 33; /* SYS_EVENT_WAIT */
     else if (opaque_kobj && low_tag > 0x500ULL && low_tag < 0x540ULL)
         syscall_num = 53; /* SYS_SEM_WAIT */
     else if (handle >= 0x400 && handle < 0x440)
         syscall_num = 54; /* SYS_THREAD_WAIT */
+    else if (duet_is_process_handle(handle) || duet_is_foreign_thread_handle(handle) || handle >= ~1ULL)
+        syscall_num = 48; /* process, foreign thread, current process / thread: SYS_WAIT_MULTI only */
     else
         return NTSTATUS_SUCCESS; /* Unknown — pseudo-signal. */
-    /* Convert 100 ns units to ms. Negative = relative; positive =
-     * absolute (we approximate as 0 = no-wait). NULL = INFINITE. */
-    unsigned long long ms;
-    if (timeout100ns == (const long long*)0)
-        ms = 0xFFFFFFFFull; /* INFINITE */
-    else if (*timeout100ns < 0)
-        ms = (unsigned long long)(-*timeout100ns) / 10000ULL;
-    else
-        ms = 0;
+    const unsigned long long ms = ntdll_timeout_ms(timeout100ns);
+    if (bAlertable || syscall_num == 48)
+        return ntdll_wait_multi(1, &h, 0, bAlertable, ms);
     long long rv;
     __asm__ volatile("int $0x80" : "=a"(rv) : "a"(syscall_num), "D"((long long)h), "S"((long long)ms) : "memory");
     return (NTSTATUS)rv;

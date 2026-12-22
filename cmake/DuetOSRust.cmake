@@ -91,9 +91,11 @@ function(duetos_collect_rust_workspace_depends)
         message(FATAL_ERROR "Rust workspace checker returned no build dependencies")
     endif()
 
-    # The bounded checker supplies the authoritative current dependency list.
-    # Do not duplicate its traversal with an unbounded CMake GLOB_RECURSE.
-    # The build-time audit target runs on every requested Rust/kernel build;
+    # The bounded checker supplies the authoritative current dependency list;
+    # never take it from a CMake glob. The CONFIGURE_DEPENDS glob in
+    # kernel/rust/CMakeLists.txt only makes a new or removed file configure
+    # again, which runs this checker.
+    # The checker runs again right before Cargo (CHECK_COMMAND below), and
     # Cargo is restricted to --lib, so every newly compiled module must be
     # introduced through an already tracked source or manifest.
     list(APPEND workspace_depends "${checker}")
@@ -138,7 +140,8 @@ endfunction()
 function(duetos_add_rust_staticlib)
     set(options)
     set(oneValueArgs NAME MANIFEST_PATH OUTPUT_NAME INCLUDE_DIR CARGO_HOME CARGO_WORKING_DIRECTORY LIB_VAR INCLUDE_VAR TARGET_VAR)
-    set(multiValueArgs EXTRA_DEPENDS)
+    # CHECK_COMMAND runs in the build step right before Cargo, which does not start if it fails.
+    set(multiValueArgs CHECK_COMMAND EXTRA_DEPENDS)
     cmake_parse_arguments(DUETOS_RUST "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
     foreach(required_arg NAME MANIFEST_PATH OUTPUT_NAME CARGO_HOME CARGO_WORKING_DIRECTORY LIB_VAR INCLUDE_VAR TARGET_VAR)
@@ -198,12 +201,18 @@ function(duetos_add_rust_staticlib)
     endwhile()
     list(REMOVE_DUPLICATES workspace_deps)
 
+    set(check_command)
+    if(DUETOS_RUST_CHECK_COMMAND)
+        set(check_command COMMAND ${DUETOS_RUST_CHECK_COMMAND})
+    endif()
+
     add_custom_command(
         OUTPUT "${build_stamp}"
         BYPRODUCTS "${static_lib}"
         COMMAND "${CMAKE_COMMAND}" -E remove_directory "${cargo_sandbox_root}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${cargo_home}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${cargo_working_directory}"
+        ${check_command}
         COMMAND "${CMAKE_COMMAND}" -E chdir "${cargo_working_directory}"
                 "${CMAKE_COMMAND}" -E env
                 --unset=RUSTC

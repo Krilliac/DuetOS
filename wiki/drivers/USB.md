@@ -29,7 +29,10 @@
   spaces.
 - Allocates command ring + event ring + transfer rings.
 - Address Device + Get Descriptor(Device) on enumeration.
-- Bulk-transfer API shared with class drivers.
+- Bulk-transfer API shared with class drivers. `XhciBulkSubmitChainByToken`
+  queues a list of physical segments as one transfer (chained TRBs, one
+  doorbell, one completion). It never spans the ring's Link TRB: it stops
+  there and reports how many bytes it queued.
 - **Event routing (`xhci_event.cpp`).** Every consumer of interrupter
   0's event ring pops through `EventRingPopRouted`: under `evt_lock` it
   hands the event to the caller if the caller's claim accepts it, and
@@ -50,6 +53,13 @@
   completion for the address it is about to hand the controller before
   ringing the doorbell, so a late completion of a timed-out earlier
   command or transfer can't satisfy the new waiter.
+- **Hand-over to the controller.** `EnqueueRingTrb` stores the cycle bit
+  (also the one of the Link TRB) and `RingDoorbell` the doorbell with
+  release order (`AtomicStoreReleaseU32`), after everything the controller
+  may read once it sees them. On x86-64 that is the same plain store; it
+  also lets a host test play the controller on a second thread under the
+  thread sanitizer without a suppression. Such a double loads the cycle bit
+  or the doorbell with acquire order before it reads anything else.
 - **Control-IN length.** The Data Stage TRB carries ISP, so a short
   reply posts its residual; `XhciControlInActual` reports the bytes
   received and `XhciControlIn` zero-fills the rest of the caller's
@@ -116,6 +126,11 @@
   loop (`PollTaskArg::running`), and a task that does not leave keeps its
   controller's frames, per-device pages, and `g_poll_rt[c]` slot
   quarantined (skipped on re-init so the stuck poller cannot UAF).
+  With MSI-X bound the task sleeps until the interrupt, with a 1 s safety
+  timeout ([shared gate](Virtio.md#idle-sleep-of-the-interrupt-driven-tasks)).
+  A pass that popped nothing writes ERDP back with Event Handler Busy set
+  (`XhciRearmEventInterrupt`): the controller raises no further interrupt
+  until that bit is cleared, and another consumer may have popped the event.
   `xhci-restart-selftest` on the cmdline restarts once after bring-up and
   checks every recorded frame came back and the frame-allocator delta
   matches (`[xhci-restart-selftest] PASS freed=N`;
@@ -149,15 +164,30 @@
   escalation. Boot self-test `[xhci-eprecover-selftest]`; host test
   `test_xhci_ep_recover` (real ring / event / xfer / control TUs over a
   fake command and event ring).
-- **Configure-endpoint callers are serialised against teardown.**
-  `XhciConfigureBulkEndpoint` / `InterruptIn` / `InterruptOut` write
-  the input context and store a ring into the record with no EP0 claim
-  and no `gone` re-check after the slot lookup. They are safe only
-  because CDC-ECM, RNDIS and btusb call them under their lifecycle
-  mutex, which their detach callbacks take before `XhciPortDetach`
-  frees the record's pages, and the HID interrupt-OUT path runs on the
-  enumeration / hotplug task itself. A new caller needs the same
-  serialisation (contract in `xhci.h`).
+- **Control transfers (`xhci_control.cpp`) leave EP0 usable.**
+  `WaitControlTd` ends when the Status Stage completes, when an earlier stage
+  fails (the controller then names that stage's TRB and halts EP0), or at once
+  when the device is gone, so a detach is not held up by the caller's
+  device-operation pin. After a failed or unanswered transfer `Ep0Recover` runs
+  the same Stop / Reset Endpoint / Set TR Dequeue sequence on DCI 1 before the
+  call returns. A failed recovery is kept in `ep0_recover_pending`, and the next
+  transfer retries it before it queues anything. While a device is being
+  enumerated `Ep0GivenUp` stops asking it after 3 unanswered transfers, or 1 for
+  a hub, because every one costs a full busy-wait with the xHCI life lock held;
+  refused requests do not count, and a hub that answers its hub descriptor
+  starts from zero. GAP: no `CLEAR_TT_BUFFER` for a full- or low-speed device
+  behind a high-speed hub. Host tests: `test_xhci_ep0_robust`,
+  `test_xhci_keyboard_ep0`.
+- **Configuring an endpoint needs the input context
+  (`InputContextScope`, `xhci_xfer.cpp`).** Every device has one input-context
+  page. The bulk, interrupt-IN, interrupt-OUT and isochronous configure calls
+  and `XhciDropIsochEndpoint` hold `DeviceState::ctx_in_use` from before they
+  build the page until the command has completed and the endpoint is recorded,
+  so class drivers in different tasks cannot rebuild it under a queued
+  command. Waiters sleep, and leave with `false` once the device or controller
+  is gone. The device-operation pin keeps the record and its pages alive for
+  the whole call. Enumeration builds the page without the scope: it is the
+  only user until `XhciEnumerationFinished`. Host test: `test_xhci_isoch`.
 - **Device tokens.** `XhciDeviceToken(slot)` names one device
   incarnation: its `g_devices` index + 1 and that entry's monotonic
   `device_gen` (`XhciMakeDeviceToken`). `ResetDeviceState` advances the
@@ -215,7 +245,27 @@ pointer/length pair.
 End-to-end USB keyboard input on boot. The boot-protocol report layout
 (8-byte fixed-format report) is decoded into key events and routed
 into the input subsystem. Key events feed the kernel shell + the
-compositor's focused window.
+compositor's focused window. Caps Lock toggles the latch all local keyboards
+share, and `XhciKeyboardsSetLeds` sends its light to every USB keyboard
+([Input](Input.md#caps-lock-and-keyboard-lights)). The report goes to the
+interface that has the keys, with the report ID, bit and length its descriptor
+declares (`HidExtractKeyboardLayout`); a boot-protocol keyboard gets the fixed
+one-byte report. A keyboard that shows the state already gets nothing, and one
+that refuses the report with a STALL is not asked again.
+
+The configuration parsers for boot HID, mass storage and hubs skip an endpoint
+descriptor whose endpoint number is 0: that is the default control endpoint, and
+configuring it as an interrupt or bulk pipe would take EP0 away from the device.
+Host test: `test_xhci_hid_composite`.
+
+## USB tablet and other absolute pointers
+
+An Input item without the Relative flag carries a position. `hid_rust` reports
+the flag and the logical range of each axis; `xhci_input.cpp` scales the value
+to 0..65535 and marks the packet absolute
+([Input](Input.md#absolute-pointers)). A report outside the logical range
+(null state) or too short moves nothing. Covers QEMU's `usb-tablet` and
+devices whose top collection is Mouse; digitizer collections are declined.
 
 ## CDC-ECM
 
@@ -227,8 +277,8 @@ adapters. Class requests go to the communication interface named by
 the CDC Union descriptor (fallback `data_iface - 1` with a one-time
 WARN for devices without one).
 
-GAP: probe is manual (`CdcEcmProbe()` from the shell's network
-commands) — no hot-plug auto-probe yet.
+One device at a time; it starts by itself (see
+[Automatic binding](#automatic-binding-network-and-bluetooth)).
 
 ## RNDIS
 
@@ -275,10 +325,71 @@ Both USB NIC drivers (CDC-ECM, RNDIS):
   the DMA pair when the controller dropped the slot or quarantines it
   otherwise. A binding reset under the driver without a detach (xHCI
   shutdown / restart) is found by the next probe and retired with its
-  buffers quarantined. The RX task is spawned once and reused across
+  buffers quarantined. A detach of a device the driver has nothing to do with
+  returns before the mutex (`MayInvolveDevice`), so unplugging a mouse does not
+  wait for an adapter that is still being brought up. The RX task is spawned once and reused across
   re-probes. `test_usbnet_w3c4` pins all of it.
 
-GAP: probe is manual (`RndisProbe()`) — no hot-plug auto-probe yet.
+## Automatic binding (network and Bluetooth)
+
+`kernel/drivers/usb/usb_class_bind.{h,cpp}`.
+
+A USB network adapter, a tethered phone or a Bluetooth adapter starts by
+itself, at boot and on hot-plug:
+
+- `UsbClassMatchConfig` reads the configuration descriptor enumeration has
+  just fetched and names the one driver that can run the device: CDC-ECM
+  (control interface 02/06, address descriptor, data endpoints on alternate
+  setting 1), RNDIS (02/02/FF, EF/04/01 or E0/01/03) or btusb (E0/01/01 with
+  bulk and event endpoints). NCM, modems, vendor-specific adapters and hubs
+  are not matches. `DeviceState::class_driver` keeps the answer.
+- The `usb-bind` task calls that driver's `*ProbeDevice(token)`; no control
+  transfer goes to any other device. The task is created when the first such
+  device appears and then sleeps until the next one.
+- Enumeration owns a device until `XhciEnumerationFinished` marks it
+  (`DeviceState::enumerated`): at the end of `InitOne`, and at the end of a
+  port re-attach for the device and everything behind it. Before that
+  `XhciDeviceClassDriver`, `XhciDeviceHasMassStorage` and
+  `XhciKeyboardsSetLeds` skip the device and the public control transfers
+  refuse it, because enumeration's own transfers do not take `Ep0Scope`. A new
+  enumeration path must end with that call.
+- **Sign-in screen:** while it is up (also when the PC is locked) no new device
+  starts. It waits without using up an attempt and starts right after the
+  sign-in. A running adapter keeps running, and an image without a sign-in
+  starts devices at once.
+- Devices present at power-on bind when boot has finished: the boot self-tests
+  use fixed interface slots. A failed bring-up
+  is retried after 1, 2, 4 and 8 s, counted from the end of the attempt, and
+  then given up until the device is
+  plugged in again. A second device for a busy driver takes over when the
+  first leaves.
+- `[usb-bind] rndis online` on the serial log and a "USB network adapter ready"
+  notice on the desktop mark success. `usbnet probe` and `bt probe` still try
+  every device by hand.
+- **Default route:** the interface slot is the metric. PCI NICs fill slots
+  from 0, USB NICs from the top, and the lowest slot with a lease carries the
+  default route and DNS. A USB NIC is the way out only while no PCI NIC has a
+  lease.
+- **What a USB lease can and cannot capture:** a neighbour match beats every
+  gateway, and whoever plugs the adapter in runs its DHCP server. While a
+  built-in NIC has a gateway, a USB NIC (with a static address too) is therefore
+  chosen only for targets that are both in its subnet and in a private (10/8,
+  172.16/12, 192.168/16), link-local or carrier-grade NAT range
+  (`net/removable_iface.h`, `Ipv4ConfigForTargetRead`). The built-in NIC's own
+  gateway and DNS server are never among them, so name lookups stay on the
+  built-in network. The DHCP client refuses a lease wider than /8 on every NIC.
+  Limit: any other private address behind the built-in gateway, such as a file
+  server in another office subnet, goes to the USB NIC when its lease covers it.
+
+GAP: a device that also has an audio, HID or storage function is not bound
+automatically, because that function already selected the configuration.
+
+Tests: `test_usb_class_match`; `tools/test/usb-net-hotplug-smoke.sh`
+(`USBNET_COLD=1` for an adapter present from power-on, `USBNET_BOOTS=N`)
+checks the lease and that the e1000e still answers; `USBNET_SIGN_IN=1` checks
+that nothing starts at the sign-in screen. `test_xhci_lifecycle_w3sc2` checks
+that no driver is offered a device enumeration still talks to. Bluetooth is covered by
+the host test only: QEMU has no Bluetooth adapter.
 
 ## Known Limits / GAPs
 
@@ -307,7 +418,7 @@ GAP: probe is manual (`RndisProbe()`) — no hot-plug auto-probe yet.
 ## Wave 23 xHCI Quirks, UAS & PTP Touchpad
 
 - **xHCI 1.0–1.2 Controller Quirks & Composite HID (`xhci_quirks.h`, `xhci*.{h,cpp}`):** Adds `XhciControllerFamily` quirks (Intel port routing, AMD port power stabilize, warm reset fallback, Renesas reset delay) and composite HID interface depth (`kMaxHidInterfacesPerPort = 8`).
-- **USB Attached SCSI & Touchpad PTP (`uas.h`, `touchpad_ptp.{h,cpp}`):** Adds freestanding UAS wire codec (`uas::CommandIu`/`SenseIu`/`ResponseIu`) and I2C-HID/USB PTP touchpad transport wiring (`TouchpadPtpSelfTest`, wired in `boot_bringup.cpp`; `test_xhci_hw_wave23`, `test_usb_storage_bt_wave23`; host unit-tested and QEMU-smoke exercised only, unverified on physical silicon pending bare-metal boot).
+- **USB Attached SCSI & Touchpad PTP (`uas.h`, `touchpad_ptp.{h,cpp}`):** Adds freestanding UAS wire codec (`uas::CommandIu`/`SenseIu`/`ResponseIu`) and an I2C-HID/USB PTP touchpad codec, bridge and boot self-test; no USB or I2C transport feeds it (`TouchpadPtpSelfTest`, wired in `boot_bringup.cpp`; `test_xhci_hw_wave23`, `test_usb_storage_bt_wave23`; host unit-tested and QEMU-smoke exercised only, unverified on physical silicon pending bare-metal boot).
 
 ## Related Pages
 

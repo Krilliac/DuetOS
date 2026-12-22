@@ -29,6 +29,20 @@
 namespace duetos::subsystems::linux::internal
 {
 
+/// Publish `mask` for a FAT32 file named by its volume-relative path, with or
+/// without the leading '/' (the watch keys carry it).
+inline void PublishFat32FileEvent(u32 volume, const char* path, u32 mask)
+{
+    char key[sizeof(core::Process::LinuxFd::path) + 1];
+    usize n = 0;
+    if (path[0] != '/')
+        key[n++] = '/';
+    for (usize i = 0; n < sizeof(key) - 1 && path[i] != '\0'; ++i)
+        key[n++] = path[i];
+    key[n] = '\0';
+    fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(fs::VfsBackend::Fat32), volume}, key, mask);
+}
+
 inline void PublishLinuxFdModify(const core::Process* process, const core::Process::LinuxFd& snap)
 {
     if (snap.path[0] == '\0')
@@ -40,15 +54,7 @@ inline void PublishLinuxFdModify(const core::Process* process, const core::Proce
     }
     else if (snap.vfs_backing == core::Process::kLinuxFdBackingFat32)
     {
-        char key[sizeof(snap.path) + 1];
-        usize n = 0;
-        if (snap.path[0] != '/')
-            key[n++] = '/';
-        for (usize i = 0; i < sizeof(snap.path) && snap.path[i] != '\0'; ++i)
-            key[n++] = snap.path[i];
-        key[n] = '\0';
-        fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(fs::VfsBackend::Fat32), snap.vfs_volume}, key,
-                                   fs::FsWatchMask::kModify);
+        PublishFat32FileEvent(snap.vfs_volume, snap.path, fs::FsWatchMask::kModify);
     }
     else if (snap.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
     {

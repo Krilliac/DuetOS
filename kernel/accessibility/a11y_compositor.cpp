@@ -492,6 +492,33 @@ bool A11yCompositorBridge::ClearFocus()
     return SetFocus(kInvalidNodeId);
 }
 
+bool A11yCompositorBridge::FocusIsInWindow(u32 window_id)
+{
+    const u32 focused = GetFocusedNode(); // takes the tree's lock, so before ours
+    if (focused == kInvalidNodeId)
+    {
+        return false;
+    }
+    sync::SpinLockGuard guard(g_compositor_lock);
+    const WindowA11yBinding* win = FindWindowLocked(window_id);
+    if (win == nullptr)
+    {
+        return false;
+    }
+    if (win->root_node_id == focused)
+    {
+        return true;
+    }
+    for (const WidgetA11yBinding& widget : win->widgets)
+    {
+        if (widget.active && widget.node_id == focused)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool A11yCompositorBridge::UpdateWidgetValue(u32 window_id, u32 widget_id, const char* value)
 {
     const u32 node_id = ResolveNode(window_id, widget_id);

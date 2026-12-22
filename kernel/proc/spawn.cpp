@@ -336,8 +336,10 @@ bool ReadResolvedVfsFile(const fs::VfsNode& v, u8** out_buf, u64* out_len, u64 m
         {
             fs::ext4::InodeInfo info{};
             u64 got = 0;
+            // Another disk in the slot since the lookup: not this file.
             if (fs::ext4::Ext4ReadInode(*vol, v.ext4_inode, &info) &&
-                fs::ext4::Ext4ReadFile(*vol, info, 0, buf, sz, &got) && got == sz)
+                fs::ext4::Ext4ReadFile(*vol, info, 0, buf, sz, &got) && got == sz &&
+                vol->block_generation == v.expected_block_generation)
             {
                 ok = true;
             }
@@ -345,7 +347,8 @@ bool ReadResolvedVfsFile(const fs::VfsNode& v, u8** out_buf, u64* out_len, u64 m
     }
     else if (v.backend == VfsBackend::DuetFs)
     {
-        const auto dev = fs::duetfs::DeviceForMountHandle(v.duetfs_block_handle);
+        const auto dev =
+            fs::duetfs::DeviceForMountHandleForGeneration(v.duetfs_block_handle, v.expected_block_generation);
         if (dev.read != nullptr)
         {
             usize got = 0;
@@ -370,7 +373,8 @@ bool ReadResolvedVfsFile(const fs::VfsNode& v, u8** out_buf, u64* out_len, u64 m
                     fs::ntfs::DataLocation data{};
                     u64 got = 0;
                     if (fs::ntfs::NtfsResolveData(*vol, rec, &data) && data.valid &&
-                        fs::ntfs::NtfsReadFile(*vol, rec, data, 0, buf, sz, &got) && got == sz)
+                        fs::ntfs::NtfsReadFile(*vol, rec, data, 0, buf, sz, &got) && got == sz &&
+                        vol->block_generation == v.expected_block_generation)
                     {
                         ok = true;
                     }
@@ -381,11 +385,8 @@ bool ReadResolvedVfsFile(const fs::VfsNode& v, u8** out_buf, u64* out_len, u64 m
     }
     else if (v.backend == VfsBackend::Exfat)
     {
-        const fs::exfat::Volume* vol = fs::exfat::ExfatVolumeByIndex(v.exfat_volume_idx);
-        if (vol != nullptr)
-        {
-            ok = (fs::exfat::ExfatReadAt(vol, &v.exfat_entry, 0, buf, sz) == static_cast<i64>(sz));
-        }
+        ok = (fs::exfat::ExfatReadAtPinned(v.exfat_volume_idx, v.expected_mount_incarnation, &v.exfat_entry, 0, buf,
+                                           sz) == static_cast<i64>(sz));
     }
 
     if (!ok)
@@ -788,7 +789,7 @@ u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps
     {
         arch::SerialLineGuard guard;
         SerialWrite("[ring3] elf spawn name=\"");
-        SerialWrite(name);
+        arch::SerialWriteUntrusted(name);
         SerialWrite("\" pid=");
         SerialWriteHex(proc->pid);
         SerialWrite(" entry=");
@@ -952,7 +953,7 @@ u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, CapSet cap
     {
         arch::SerialLineGuard guard;
         SerialWrite("[ring3] linux elf spawn name=\"");
-        SerialWrite(name);
+        arch::SerialWriteUntrusted(name);
         SerialWrite("\" pid=");
         SerialWriteHex(proc->pid);
         SerialWrite(" entry=");
@@ -1280,8 +1281,8 @@ namespace
 
 u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByteSource* stream_src, CapSet caps,
                   const fs::RamfsNode* root, u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, u32 origin_volume,
-                  const char* origin_path, SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline,
-                  u64* out_primary_tid)
+                  const char* origin_path, u64 origin_incarnation, SpawnPrepareCallback prepare, void* prepare_context,
+                  const char* cmdline, u64* out_primary_tid)
 {
     using arch::SerialWrite;
     using arch::SerialWriteHex;
@@ -1314,7 +1315,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
         }
         arch::SerialLineGuard line;
         SerialWrite("[ring3] spawn-trace name=\"");
-        SerialWrite(name);
+        arch::SerialWriteUntrusted(name);
         SerialWrite("\" step=");
         SerialWrite(step);
         SerialWrite("\n");
@@ -1333,7 +1334,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
         {
             arch::SerialLineGuard guard;
             SerialWrite("[ring3] pe report name=\"");
-            SerialWrite(name);
+            arch::SerialWriteUntrusted(name);
             SerialWrite("\"\n");
         }
         PeReport(pe_bytes, pe_len);
@@ -1352,7 +1353,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
         {
             arch::SerialLineGuard guard;
             SerialWrite("[ring3] pe reject name=\"");
-            SerialWrite(name);
+            arch::SerialWriteUntrusted(name);
             SerialWrite("\" reason=");
             SerialWrite(PeStatusName(vs));
             SerialWrite("\n");
@@ -1373,6 +1374,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     // searches the same directory the import binder did.
     ::duetos::loader::SxsSource sxs_src{};
     (void)::duetos::loader::SxsSourceFromPath(origin_volume, origin_path, &sxs_src);
+    sxs_src.mount_incarnation = origin_incarnation;
     auto as_r = AddressSpaceCreate(frame_budget);
     AddressSpace* as = as_r.has_value() ? as_r.value() : nullptr;
     if (as == nullptr)
@@ -1502,6 +1504,17 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     static_assert(kPreloadSlotCap <= Process::kDllImageCap, "Preload slot cap exceeds Process::kDllImageCap");
     static_assert(kPreloadTableCount <= kPreloadSlotCap, "Preload DLL list exceeds slot cap");
     static_assert(kPreloadTablePe32Count <= kPreloadSlotCap, "PE32 preload list exceeds cap");
+    // The DLL picker's keep-out windows (loader/dll_base_picker.h) are this layout.
+    static_assert(::duetos::loader::kDllBaseLowArenas.base == Process::kCompatAutoVmBase &&
+                      ::duetos::loader::kDllBaseLowArenas.base + ::duetos::loader::kDllBaseLowArenas.size ==
+                          Process::kWin32VmapBase + Process::kWin32VmapCapPages * mm::kPageSize &&
+                      ::duetos::loader::kDllBaseHighArena.base == Process::kWin32VmapHighVa &&
+                      ::duetos::loader::kDllBaseHighArena.size == Process::kWin32VmapHighCapPages * mm::kPageSize,
+                  "DLL placement must keep out of the mapping arenas");
+    static_assert(::duetos::loader::kDllBaseSubsystemBlock.base == ::duetos::win32::kWin32HeapVa &&
+                      ::duetos::loader::kDllBaseSubsystemBlock.base + ::duetos::loader::kDllBaseSubsystemBlock.size >=
+                          kUserStackTopVa,
+                  "DLL placement must keep out of the Win32 subsystem block");
 
     // Pick the bitness-correct list.
     const PreloadEntry* active_set = pe_is_pe32 ? kPreloadTablePe32 : kPreloadTable;
@@ -1544,73 +1557,19 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     {
         if (preloaded_count >= kPreloadSlotCap)
             return 0;
-        const bool dll_dynamic_base = duetos::core::PeIsDynamicBase(entry.data, entry.size);
         if (::duetos::test::SmokeProfileGet() != ::duetos::test::SmokeProfile::None)
         {
             arch::SerialLineGuard line;
             SerialWrite("[ring3] spawn-trace name=\"");
-            SerialWrite(name);
+            arch::SerialWriteUntrusted(name);
             SerialWrite("\" step=dll-attempt label=");
             SerialWrite(entry.name);
             SerialWrite("\n");
         }
-        u64 dll_aslr_delta = 0;
-        DllLoadResult dll{};
-        dll.status = DllLoadStatus::HeaderParseFailed;
-        constexpr u32 kMaxRollAttempts = 32;
-        for (u32 attempt = 0; attempt < kMaxRollAttempts; ++attempt)
-        {
-            const u64 dll_entropy = duetos::core::RandomU64();
-            const u64 trial_delta = dll_dynamic_base ? (dll_entropy & 0xFF) * 4096ULL : 0ULL;
-            const u64 trial_size = duetos::core::PeImageSizeOf(entry.data, entry.size);
-            const u64 trial_pref = duetos::core::PePreferredBaseOf(entry.data, entry.size);
-            if (trial_size == 0 || trial_pref == 0)
-            {
-                dll_aslr_delta = trial_delta;
-                dll = DllLoad(entry.data, entry.size, as, dll_aslr_delta);
-                break;
-            }
-            const u64 trial_base = trial_pref + trial_delta;
-            auto range_collides = [&](u64 start, u64 size) -> bool
-            {
-                const u64 end = start + size;
-                for (u64 j = 0; j < preloaded_count; ++j)
-                {
-                    const u64 a_start = preloaded_dlls[j].base_va;
-                    const u64 a_end = a_start + preloaded_dlls[j].size;
-                    if (a_start < end && start < a_end)
-                        return true;
-                }
-                if (pe_base_va != 0 && pe_img_size != 0 && pe_base_va < end && start < pe_base_va + pe_img_size)
-                    return true;
-                return false;
-            };
-            bool collides = range_collides(trial_base, trial_size);
-            if (collides && dll_dynamic_base)
-            {
-                if (attempt + 1 < kMaxRollAttempts)
-                    continue;
-                // All random rolls collided (e.g. densely packed preferred bases
-                // around 0x10160000..0x103D0000); scan deterministically above
-                // 0x10400000 in 64 KiB steps so preloads never fail MapFailed.
-                u64 scan = (trial_pref > 0x10400000ULL) ? trial_pref : 0x10400000ULL;
-                for (; scan + trial_size <= 0x3F000000ULL; scan += 0x10000ULL)
-                {
-                    if (!range_collides(scan, trial_size))
-                    {
-                        dll_aslr_delta = scan - trial_pref;
-                        dll = DllLoad(entry.data, entry.size, as, dll_aslr_delta);
-                        collides = false;
-                        break;
-                    }
-                }
-                if (!collides)
-                    break;
-            }
-            dll_aslr_delta = trial_delta;
-            dll = DllLoad(entry.data, entry.size, as, dll_aslr_delta);
-            break;
-        }
+        const duetos::core::DllPlacement placed =
+            duetos::core::DllLoadAtFreeBase(entry.data, entry.size, as, preloaded_dlls, preloaded_count,
+                                            {pe_base_va, pe_img_size}, ::duetos::loader::kDllRollBuiltin);
+        const DllLoadResult& dll = placed.load;
         if (dll.status == DllLoadStatus::Ok)
         {
             preloaded_dlls[preloaded_count] = dll.image;
@@ -1623,7 +1582,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
             SerialWrite(" base=");
             SerialWriteHex(dll.image.base_va);
             SerialWrite(" aslr_delta=");
-            SerialWriteHex(dll_aslr_delta);
+            SerialWriteHex(placed.delta);
             SerialWrite(" (pre-PeLoad — visible to ResolveImports)\n");
             return dll.image.base_va;
         }
@@ -1633,7 +1592,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
             SerialWrite("[ring3] ");
             SerialWrite(entry.name);
             SerialWrite(" DllLoad failed for \"");
-            SerialWrite(name);
+            arch::SerialWriteUntrusted(name);
             SerialWrite("\" status=");
             SerialWrite(DllLoadStatusName(dll.status));
             SerialWrite(" — this DLL's exports won't be resolvable via-DLL\n");
@@ -1765,44 +1724,10 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
                 }
                 if (already)
                     continue;
-                // ASLR + collision-roll: same shape as the
-                // curated preload above, but smaller — we
-                // expect /lib/ to hold a handful of v0 DLLs.
-                const bool dyn_base = duetos::core::PeIsDynamicBase(child->file_bytes, child->file_size);
-                u64 lib_aslr_delta = 0;
-                DllLoadResult dyn{};
-                dyn.status = DllLoadStatus::HeaderParseFailed;
-                constexpr u32 kMaxLibRoll = 32;
-                for (u32 attempt = 0; attempt < kMaxLibRoll; ++attempt)
-                {
-                    const u64 trial = dyn_base ? (duetos::core::RandomU64() & 0xFF) * 4096ULL : 0ULL;
-                    const u64 size = duetos::core::PeImageSizeOf(child->file_bytes, child->file_size);
-                    const u64 pref = duetos::core::PePreferredBaseOf(child->file_bytes, child->file_size);
-                    if (size == 0 || pref == 0)
-                    {
-                        lib_aslr_delta = trial;
-                        dyn = DllLoad(child->file_bytes, child->file_size, as, lib_aslr_delta);
-                        break;
-                    }
-                    bool collides = false;
-                    for (u64 j = 0; j < preloaded_count; ++j)
-                    {
-                        const u64 a_start = preloaded_dlls[j].base_va;
-                        const u64 a_end = a_start + preloaded_dlls[j].size;
-                        const u64 b_start = pref + trial;
-                        const u64 b_end = b_start + size;
-                        if (a_start < b_end && b_start < a_end)
-                        {
-                            collides = true;
-                            break;
-                        }
-                    }
-                    if (collides && dyn_base && attempt + 1 < kMaxLibRoll)
-                        continue;
-                    lib_aslr_delta = trial;
-                    dyn = DllLoad(child->file_bytes, child->file_size, as, lib_aslr_delta);
-                    break;
-                }
+                const duetos::core::DllPlacement lib_placed = duetos::core::DllLoadAtFreeBase(
+                    child->file_bytes, child->file_size, as, preloaded_dlls, preloaded_count, {pe_base_va, pe_img_size},
+                    ::duetos::loader::kDllRollBuiltin);
+                const DllLoadResult& dyn = lib_placed.load;
                 if (dyn.status == DllLoadStatus::Ok)
                 {
                     preloaded_dlls[preloaded_count] = dyn.image;
@@ -1811,7 +1736,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
                         dyn.image.file, dyn.image.file_len, as, dyn.image.base_va, preloaded_dlls, preloaded_count - 1);
                     arch::SerialLineGuard guard;
                     SerialWrite("[ring3] /lib auto-preload ");
-                    SerialWrite(child->name);
+                    arch::SerialWriteUntrusted(child->name);
                     SerialWrite(" base=");
                     SerialWriteHex(dyn.image.base_va);
                     SerialWrite(" (pre-PeLoad — visible to ResolveImports)\n");
@@ -1820,7 +1745,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
                 {
                     arch::SerialLineGuard guard;
                     SerialWrite("[ring3] /lib skip ");
-                    SerialWrite(child->name);
+                    arch::SerialWriteUntrusted(child->name);
                     SerialWrite(" DllLoad failed: ");
                     SerialWrite(DllLoadStatusName(dyn.status));
                     SerialWrite("\n");
@@ -1853,7 +1778,8 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     // process's authority.
     const u64 pre_sxs_count = preloaded_count;
     {
-        const ::duetos::loader::DllSet dll_set{preloaded_dlls, &preloaded_count, kPreloadSlotCap};
+        const ::duetos::loader::DllSet dll_set{
+            preloaded_dlls, &preloaded_count, kPreloadSlotCap, {pe_base_va, pe_img_size}};
         if (preloaded_count < kPreloadSlotCap)
         {
             (void)::duetos::loader::SxsLoadDirectory(/*volume=*/0, "/LIB", as, dll_set);
@@ -2076,6 +2002,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     if (sxs_src.valid)
     {
         proc->sxs_volume = sxs_src.volume;
+        proc->sxs_mount_incarnation = sxs_src.mount_incarnation;
         u64 i = 0;
         for (; sxs_src.dir[i] != '\0' && i + 1 < sizeof(proc->sxs_dir); ++i)
             proc->sxs_dir[i] = sxs_src.dir[i];
@@ -2135,6 +2062,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
      * with an empty / NULL name can return it for
      * GetModuleHandleW(NULL). */
     proc->pe_image_base = r.image_base;
+    proc->pe_image_size = r.image_size;
     // Transfer any catch-all IAT miss (slot_va -> name) entries
     // the loader queued during ResolveImports. This arms the
     // runtime miss-logger: on the first call to an unstubbed
@@ -2170,7 +2098,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
             {
                 arch::SerialLineGuard guard;
                 SerialWrite("[ring3] win32 heap init failed for \"");
-                SerialWrite(name);
+                arch::SerialWriteUntrusted(name);
                 SerialWrite("\"\n");
             }
             ProcessRelease(proc);
@@ -2190,7 +2118,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
             {
                 arch::SerialLineGuard guard;
                 SerialWrite("[ring3] DLL register failed for \"");
-                SerialWrite(name);
+                arch::SerialWriteUntrusted(name);
                 SerialWrite("\" (table full?)\n");
                 break;
             }
@@ -2216,7 +2144,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
         // `pe spawn name="ring3-..."` to remain a single substring.
         arch::SerialLineGuard guard;
         SerialWrite("[ring3] pe spawn name=\"");
-        SerialWrite(name);
+        arch::SerialWriteUntrusted(name);
         SerialWrite("\" pid=");
         SerialWriteHex(proc->pid);
         SerialWrite(" entry=");
@@ -2249,18 +2177,20 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
                 u64 frame_budget, u64 tick_budget, CapSet cap_ceiling)
 {
     return SpawnPeFile(name, pe_bytes, pe_len, caps, root, frame_budget, tick_budget, cap_ceiling,
-                       /*origin_volume=*/0, /*origin_path=*/nullptr);
+                       /*origin_volume=*/0, /*origin_path=*/nullptr, /*origin_incarnation=*/0);
 }
 
 u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, const fs::RamfsNode* root,
                 u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, u32 origin_volume, const char* origin_path,
-                SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline, u64* out_primary_tid)
+                u64 origin_incarnation, SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline,
+                u64* out_primary_tid)
 {
     return SpawnPeCommon(name, pe_bytes, pe_len, /*stream_src=*/nullptr, caps, root, frame_budget, tick_budget,
-                         cap_ceiling, origin_volume, origin_path, prepare, prepare_context, cmdline, out_primary_tid);
+                         cap_ceiling, origin_volume, origin_path, origin_incarnation, prepare, prepare_context, cmdline,
+                         out_primary_tid);
 }
 
-u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_path, CapSet caps,
+u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_path, u64 origin_incarnation, CapSet caps,
                      const fs::RamfsNode* root, u64 frame_budget, u64 tick_budget, CapSet cap_ceiling,
                      SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline, u64* out_primary_tid)
 {
@@ -2275,6 +2205,9 @@ u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_pat
     fat::DirEntry entry{};
     if (!fat::Fat32LookupPath(vol, origin_path, &entry))
         return 0;
+    // The entry names the mount it was read from, and so do its reads below.
+    if (origin_incarnation != 0u && entry.mount_incarnation != origin_incarnation)
+        return 0; // another volume took the slot
     if ((entry.attributes & 0x10) != 0)
         return 0; // directory
 
@@ -2296,9 +2229,10 @@ u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_pat
             const i64 got = fat::Fat32ReadFile(vol, &entry, buf, file_bytes);
             if (got == static_cast<i64>(file_bytes))
             {
-                const u64 pid = SpawnPeCommon(name, buf, file_bytes, /*stream_src=*/nullptr, caps, root, frame_budget,
-                                              tick_budget, cap_ceiling, origin_volume, origin_path, prepare,
-                                              prepare_context, cmdline, out_primary_tid);
+                const u64 pid =
+                    SpawnPeCommon(name, buf, file_bytes, /*stream_src=*/nullptr, caps, root, frame_budget, tick_budget,
+                                  cap_ceiling, origin_volume, origin_path, entry.mount_incarnation, prepare,
+                                  prepare_context, cmdline, out_primary_tid);
                 mm::KFree(buf);
                 return pid;
             }
@@ -2357,14 +2291,15 @@ u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_pat
     {
         arch::SerialLineGuard guard;
         arch::SerialWrite("[ring3] pe stream-spawn name=\"");
-        arch::SerialWrite(name);
+        arch::SerialWriteUntrusted(name);
         arch::SerialWrite("\" file_bytes=");
         arch::SerialWriteHex(file_bytes);
         arch::SerialWrite("\n");
     }
 
-    const u64 pid = SpawnPeCommon(name, hdr_buf, hdr_len, &src, caps, root, frame_budget, tick_budget, cap_ceiling,
-                                  origin_volume, origin_path, prepare, prepare_context, cmdline, out_primary_tid);
+    const u64 pid =
+        SpawnPeCommon(name, hdr_buf, hdr_len, &src, caps, root, frame_budget, tick_budget, cap_ceiling, origin_volume,
+                      origin_path, entry.mount_incarnation, prepare, prepare_context, cmdline, out_primary_tid);
     mm::KFree(hdr_buf);
     return pid;
 }
@@ -2381,7 +2316,7 @@ bool SpawnAttachPipeStdio(Process* child, const SpawnStdioPipeConfig& config)
             continue;
         if (end != StdioPipeEnd::Read && end != StdioPipeEnd::Write)
             return false;
-        if (config.streams[i].pipe_idx >= ::duetos::ipc::kPipePoolCap)
+        if (::duetos::ipc::PipeSlotOf(config.streams[i].pipe_idx) >= ::duetos::ipc::kPipePoolCap)
             return false;
     }
 

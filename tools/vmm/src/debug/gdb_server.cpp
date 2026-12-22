@@ -1,6 +1,7 @@
 #include "debug/gdb_server.h"
 
 #include "debug/gdb_packet.h"
+#include "debug/gdb_watch.h"
 
 #include <ws2tcpip.h>
 
@@ -55,8 +56,8 @@ constexpr WHV_REGISTER_NAME kRegs[] = {
 
 } // namespace
 
-GdbServer::GdbServer(Partition& part, GuestMemory& mem, uint16_t port)
-    : m_part(part), m_mem(mem), m_port(port)
+GdbServer::GdbServer(Partition& part, const debug::GuestCode& code, uint16_t port)
+    : m_part(part), m_code(code), m_port(port), m_bps(code)
 {
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
@@ -109,12 +110,20 @@ GdbServer::~GdbServer()
     WSACleanup();
 }
 
-void GdbServer::WaitForConnection()
+bool GdbServer::WaitForConnection(const std::function<bool()>& giveUp)
 {
     std::printf("[vmm] gdb: waiting for a client on tcp:%u "
                 "(VS: F5 the attach config)\n",
                 m_port);
     std::fflush(stdout);
+    for (;;)
+    {
+        if (giveUp()) return false;
+        WSAPOLLFD pfd = {};
+        pfd.fd = m_listen;
+        pfd.events = POLLRDNORM;
+        if (WSAPoll(&pfd, 1, 100) != 0) break; // a client, or an error accept() reports
+    }
     m_conn = accept(m_listen, nullptr, nullptr);
     if (m_conn == INVALID_SOCKET)
     {
@@ -131,6 +140,22 @@ void GdbServer::WaitForConnection()
     // keeps it dormant while ServeStopped owns the protocol so it
     // never races the main thread's RecvPacket / SendPacket.
     m_irqThread = std::thread(&GdbServer::IrqWatcherLoop, this);
+    return true;
+}
+
+void GdbServer::SetArmed(bool armed)
+{
+    m_haveStepOver = false;
+    m_bps.SetArmed(armed);
+}
+
+void GdbServer::PlantPending()
+{
+    if (m_haveStepOver) return; // the lifted one must stay lifted until its #DB
+    m_bps.Replant([](uint64_t gva, debug::BpState state)
+                  { std::printf("[vmm] gdb: pending breakpoint at 0x%llx %s\n", (unsigned long long)gva,
+                                state == debug::BpState::Planted ? "is set now" : "cannot be set: no RAM there");
+                    std::fflush(stdout); });
 }
 
 std::string GdbServer::RecvPacket()
@@ -225,44 +250,42 @@ void GdbServer::IrqWatcherLoop()
             std::this_thread::sleep_for(50ms);
             continue;
         }
-        // Cooperative: never block ServeStopped's RecvPacket /
-        // SendPacket. If main holds the socket lock, back off.
-        std::unique_lock<std::mutex> lk(m_socketMtx, std::try_to_lock);
-        if (!lk.owns_lock())
+        bool closed = false;
+        bool interrupt = false;
+        const bool readable = debug::WatchOnce(
+            m_socketMtx,
+            [&]
+            {
+                WSAPOLLFD pfd = {};
+                pfd.fd = m_conn;
+                pfd.events = POLLRDNORM;
+                const int r = WSAPoll(&pfd, 1, 100); // 100 ms wait
+                closed = r < 0 || (r > 0 && !(pfd.revents & POLLRDNORM));
+                return r > 0 && !closed;
+            },
+            [&]
+            {
+                if (m_inServeStopped.load()) return; // stopped meanwhile: not ours to read
+                char c = 0;
+                closed = recv(m_conn, &c, 1, MSG_PEEK) <= 0;
+                if (closed || c != '\x03') return;
+                // Consume the \x03 byte so ServeStopped's own \x03 handler
+                // doesn't double-fire after we report the stop.
+                recv(m_conn, &c, 1, 0);
+                m_irqPending.store(true);
+                interrupt = true;
+            });
+        if (closed) return; // socket dead — let dtor join us
+        if (interrupt)
         {
-            std::this_thread::sleep_for(10ms);
-            continue;
+            if (m_onInterrupt) m_onInterrupt();
         }
-        WSAPOLLFD pfd = {};
-        pfd.fd = m_conn;
-        pfd.events = POLLRDNORM;
-        const int r = WSAPoll(&pfd, 1, 100); // 100 ms wait
-        if (m_irqShutdown.load()) return;
-        if (r <= 0) continue;
-        if (!(pfd.revents & POLLRDNORM)) continue;
-        char c = 0;
-        const int n = recv(m_conn, &c, 1, MSG_PEEK);
-        if (n <= 0) return; // socket dead — let dtor join us
-        if (c != '\x03')
+        else
         {
-            // Stray byte while guest is running. gdb shouldn't send
-            // packets while waiting for a stop reply, but if it does
-            // we leave the byte for the next ServeStopped read. Drop
-            // the lock and yield so main can drain it on the next
-            // stop without us spinning here.
-            lk.unlock();
-            std::this_thread::sleep_for(50ms);
-            continue;
+            // Not readable: the poll has waited already. Any other byte is
+            // for the main thread's next read; do not spin on it.
+            std::this_thread::sleep_for(readable ? 50ms : 0ms);
         }
-        // Consume the \x03 byte so ServeStopped's own \x03 handler
-        // doesn't double-fire after we report the stop.
-        recv(m_conn, &c, 1, 0);
-        m_irqPending.store(true);
-        // Drop the lock BEFORE the callback — Partition::CancelRun
-        // doesn't touch the socket, but keeping the lock released
-        // means a slow callback can't stall main thread I/O.
-        lk.unlock();
-        if (m_onInterrupt) m_onInterrupt();
     }
 }
 
@@ -306,14 +329,11 @@ std::string GdbServer::ReadMem(uint64_t gva, uint64_t len)
     for (uint64_t i = 0; i < len; ++i)
     {
         uint64_t gpa = 0;
-        if (!m_part.TranslateGva(0, gva + i, gpa)) return "E14";
-        uint8_t* p = static_cast<uint8_t*>(m_mem.HostPtr(gpa, 1));
+        if (!m_code.Translate(gva + i, gpa)) return "E14";
+        const uint8_t* p = m_code.Byte(gpa);
         if (!p) return "E14";
-        uint8_t b = *p;
         // Show the shadowed original byte, not the planted 0xCC.
-        auto it = m_bps.find(gva + i);
-        if (it != m_bps.end()) b = it->second;
-        HexByte(out, b);
+        HexByte(out, m_bps.Original(gva + i, *p));
     }
     return out;
 }
@@ -323,117 +343,30 @@ bool GdbServer::WriteMem(uint64_t gva, const std::string& hexData)
     for (size_t i = 0; i + 1 < hexData.size(); i += 2)
     {
         uint64_t gpa = 0;
-        if (!m_part.TranslateGva(0, gva + i / 2, gpa)) return false;
-        uint8_t* p = static_cast<uint8_t*>(m_mem.HostPtr(gpa, 1));
+        if (!m_code.Translate(gva + i / 2, gpa)) return false;
+        uint8_t* p = m_code.Byte(gpa);
         if (!p) return false;
         *p = (Unhex(hexData[i]) << 4) | Unhex(hexData[i + 1]);
     }
     return true;
 }
 
-void GdbServer::InsertBreakpoint(uint64_t gva)
-{
-    if (m_bps.count(gva)) return;
-    uint64_t gpa = 0;
-    if (!m_part.TranslateGva(0, gva, gpa)) return;
-    uint8_t* p = static_cast<uint8_t*>(m_mem.HostPtr(gpa, 1));
-    if (!p) return;
-    m_bps[gva] = *p;
-    *p = 0xCC;
-}
-
-void GdbServer::RemoveBreakpoint(uint64_t gva)
-{
-    auto it = m_bps.find(gva);
-    if (it == m_bps.end()) return;
-    uint64_t gpa = 0;
-    if (m_part.TranslateGva(0, gva, gpa))
-    {
-        uint8_t* p = static_cast<uint8_t*>(m_mem.HostPtr(gpa, 1));
-        if (p) *p = it->second;
-    }
-    m_bps.erase(it);
-}
-
-void GdbServer::ReinsertAll()
-{
-    for (auto& kv : m_bps)
-    {
-        uint64_t gpa = 0;
-        if (m_part.TranslateGva(0, kv.first, gpa))
-        {
-            uint8_t* p =
-                static_cast<uint8_t*>(m_mem.HostPtr(gpa, 1));
-            if (p) *p = 0xCC;
-        }
-    }
-}
-
-int GdbServer::OnException(uint32_t vp, uint8_t exceptionType)
-{
-    if (exceptionType == 3) // #BP
-    {
-        // Two flavours of #BP exit here, and the rewind is only
-        // correct for one of them:
-        //
-        // (1) Gdb-planted soft breakpoint. We replaced the original
-        //     instruction byte at bp_va with 0xCC. The CPU executed
-        //     0xCC and #BP'd; RIP now points just PAST the 0xCC
-        //     (= bp_va + 1). Gdb (and the step-off-bp dance in
-        //     ApplyResume() → StepOffBegin) both assume the reported
-        //     PC equals bp_va, so we rewind by one.
-        //
-        // (2) Source-hardcoded `int3` not owned by gdb — e.g. the
-        //     kernel's traps self-test in kernel/arch/x86_64/traps.cpp
-        //     ("[traps] self-test" sentinel) or any in-kernel KBP
-        //     probe. The byte at rip-1 IS 0xCC but WE didn't plant
-        //     it; we just want the client to see a one-shot SIGTRAP
-        //     and resume past it. Rewinding instead loops the int3
-        //     forever (each `c` resumes at the same 0xCC, re-traps,
-        //     rewinds again — the previous behaviour halted boot
-        //     permanently at the traps self-test under any attached
-        //     debugger).
-        //
-        // Distinguish by membership in m_bps. If rip-1 is one we
-        // planted, it's ours; otherwise hands off.
-        const uint64_t rip = m_part.GetRip(vp);
-        if (m_bps.count(rip - 1) != 0)
-        {
-            m_part.SetRip(vp, rip - 1);
-        }
-    }
-    return 5; // SIGTRAP for both #BP and #DB(single-step)
-}
-
 bool GdbServer::RipAtBreakpoint(uint32_t vp) const
 {
-    return m_bps.count(m_part.GetRip(vp)) != 0;
+    return m_bps.Owns(m_part.GetRip(vp));
 }
 
 void GdbServer::StepOffBegin(uint32_t vp)
 {
     const uint64_t rip = m_part.GetRip(vp);
-    auto it = m_bps.find(rip);
-    if (it == m_bps.end()) return;
-    uint64_t gpa = 0;
-    if (m_part.TranslateGva(0, rip, gpa))
-    {
-        uint8_t* p = static_cast<uint8_t*>(m_mem.HostPtr(gpa, 1));
-        if (p) *p = it->second; // restore original; keep shadow
-    }
-    m_stepOverBp = rip;
+    if (!m_bps.Lift(rip)) return;
     m_haveStepOver = true;
 }
 
 void GdbServer::StepOffEnd()
 {
     if (!m_haveStepOver) return;
-    uint64_t gpa = 0;
-    if (m_part.TranslateGva(0, m_stepOverBp, gpa))
-    {
-        uint8_t* p = static_cast<uint8_t*>(m_mem.HostPtr(gpa, 1));
-        if (p) *p = 0xCC;
-    }
+    m_bps.Replant();
     m_haveStepOver = false;
 }
 
@@ -534,8 +467,14 @@ GdbServer::Resume GdbServer::ServeStopped(int sig)
                 SendPacket("E22");
                 continue;
             }
-            InsertBreakpoint(a);
-            SendPacket("OK");
+            const debug::BpState state = m_bps.Insert(a);
+            if (state == debug::BpState::Pending)
+            {
+                std::printf("[vmm] gdb: breakpoint at 0x%llx is pending: nothing is mapped there yet\n",
+                            (unsigned long long)a);
+                std::fflush(stdout);
+            }
+            SendPacket(debug::InsertReply(state));
         }
         else if (cmd == 'z' && pkt[1] == '0')
         {
@@ -545,17 +484,17 @@ GdbServer::Resume GdbServer::ServeStopped(int sig)
                 SendPacket("E22");
                 continue;
             }
-            RemoveBreakpoint(a);
+            m_bps.Remove(a);
             SendPacket("OK");
         }
         else if (cmd == 'c')
         {
-            ReinsertAll();
+            m_bps.Replant();
             return Resume::Continue;
         }
         else if (cmd == 's')
         {
-            ReinsertAll();
+            m_bps.Replant();
             return Resume::Step;
         }
         else if (cmd == 'D' || cmd == 'k')

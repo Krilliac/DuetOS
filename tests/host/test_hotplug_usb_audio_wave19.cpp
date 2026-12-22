@@ -208,6 +208,9 @@ void TestAhciNvmeXhciHotplugPredicates()
               static_cast<u8>(AhciHotplugAction::Reattach));
     EXPECT_EQ(static_cast<u8>(AhciEvaluateHotplugTransition(false, 0x00000133u, 0xEB140101u)),
               static_cast<u8>(AhciHotplugAction::None));
+    // Reset done, signature not received yet: only a started port receives it.
+    EXPECT_EQ(static_cast<u8>(AhciEvaluateHotplugTransition(false, 0x00000133u, 0xFFFFFFFFu)),
+              static_cast<u8>(AhciHotplugAction::Reattach));
     EXPECT_EQ(static_cast<u8>(AhciEvaluateHotplugTransition(false, 0x00000000u, 0x00000101u)),
               static_cast<u8>(AhciHotplugAction::None));
 
@@ -695,10 +698,10 @@ void TestUsbAudioRingTransportAndBackendRouting()
     EXPECT_EQ(UsbAudioPopPcmS16Stereo(dev, out, 4u), 0u);
     EXPECT_EQ(dev->underrun_count, 1u);
 
-    // Push more than kUsbAudioRingFrames (1024 + 10) -> bounded at 1024, overrun == 10,
-    // newest 1024 frames retained.
+    // Push more than kUsbAudioRingFrames (+ 10) -> bounded at the ring size, overrun == 10,
+    // newest frames retained.
     i16 chunk[64 * 2] = {};
-    for (u32 batch = 0u; batch < 16u; ++batch)
+    for (u32 batch = 0u; batch < kUsbAudioRingFrames / 64u; ++batch)
     {
         for (u32 f = 0u; f < 64u; ++f)
         {

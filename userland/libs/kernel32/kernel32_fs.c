@@ -1,9 +1,11 @@
 #if !defined(DUETOS_VERIFY_VERSION_IMPL_ONLY) && !defined(DUETOS_WAVE25_HOST_TEST)
+#include "../common/duet_handle_bands.h"
 #include "kernel32_internal.h"
 #include "createprocess_cmdline.h"
 #include "kernel32_wpath.h"
 #endif
 #include "kernel32_fattr.h"
+#include "../common/duet_path.h"
 
 #ifndef DUETOS_VERIFY_VERSION_IMPL_ONLY
 /* Case-insensitive ASCII DOS wildcard glob matcher for FindFirstFile /
@@ -1004,10 +1006,12 @@ struct ProcessSpawnStdio_t
     unsigned long long stderr_handle;
 };
 
+/* SYS_PROCESS_SPAWN_EX out layout with OutThread | OutProcess. */
 struct ProcessSpawnThreadOut_t
 {
     unsigned long long thread_handle;
     unsigned long long thread_id;
+    unsigned long long process_handle;
 };
 
 static char g_win32_cwd[260];
@@ -1088,12 +1092,14 @@ __declspec(dllexport) BOOL CreateProcessA(const char* lpApplicationName, char* l
     long long cmdline_arg = has_cmdline ? (long long)lpCommandLine : 0LL;
     long long create_suspended = (dwCreationFlags & 0x00000004u) ? 2LL : 0LL;
     long long has_cwd = (cwd_ptr != (const char*)0 && cwd_ptr[0] != '\0') ? 4LL : 0LL;
-    long long want_thread = (lpProcessInformation != (void*)0) ? 8LL : 0LL;
+    /* OutThread | OutProcess: PROCESS_INFORMATION carries two real handles. */
+    long long want_thread = (lpProcessInformation != (void*)0) ? (8LL | 16LL) : 0LL;
     long long spawn_flags = has_cmdline | create_suspended | has_cwd | want_thread;
 
     struct ProcessSpawnThreadOut_t thread_out;
     thread_out.thread_handle = 0;
     thread_out.thread_id = 0;
+    thread_out.process_handle = 0;
 
     long long pid;
 #ifdef DUETOS_K32_FS_HOST_TEST
@@ -1127,7 +1133,7 @@ __declspec(dllexport) BOOL CreateProcessA(const char* lpApplicationName, char* l
     if (lpProcessInformation != (void*)0)
     {
         struct ProcessInformation_t* pi = (struct ProcessInformation_t*)lpProcessInformation;
-        pi->hProcess = (HANDLE)(long long)pid;
+        pi->hProcess = (HANDLE)(unsigned long long)thread_out.process_handle;
         pi->hThread = (HANDLE)(unsigned long long)thread_out.thread_handle;
         pi->dwProcessId = (DWORD)pid;
         pi->dwThreadId = (DWORD)(thread_out.thread_id != 0 ? thread_out.thread_id : (unsigned long long)pid);
@@ -1923,9 +1929,16 @@ __declspec(dllexport) BOOL RemoveDirectoryW(const wchar_t16* path)
     return 0;
 }
 
+/* On the write end of a pipe this waits until the other side has read all of
+ * it, so that a server can disconnect without losing its reply. Writes to a
+ * disk file go through the kernel's file system at once. */
 __declspec(dllexport) BOOL FlushFileBuffers(HANDLE h)
 {
-    (void)h;
+    if (kernel32_pipe_ext_op(18 /* kWin32ExtPipeFlush */, (unsigned long long)(UINT_PTR)h, 0) == 1)
+    {
+        SetLastError(109 /* ERROR_BROKEN_PIPE */);
+        return 0;
+    }
     return 1;
 }
 
@@ -2997,9 +3010,26 @@ __declspec(dllexport) BOOL CheckRemoteDebuggerPresent(HANDLE p, BOOL* present)
  * == self. The correct paths are SYS_GETPROCID (= 8) for the pid
  * and SYS_GETPID (= 1) for the scheduler task id, mirroring
  * GetCurrentProcessId / GetCurrentThreadId. */
+extern unsigned long NtQueryInformationProcess(HANDLE ProcessHandle, ULONG ProcessInformationClass,
+                                               void* ProcessInformation, ULONG ProcessInformationLength,
+                                               ULONG* ReturnLength);
+
 __declspec(dllexport) DWORD GetProcessId(HANDLE p)
 {
-    (void)p;
+    /* A process handle is (generation << 12) | (0x700 + slot): report the
+     * pid it refers to. Anything else reports the caller's own pid. */
+    const unsigned long long h = (unsigned long long)p;
+    if (duet_is_process_handle(h))
+    {
+        unsigned long long info[6]; /* PROCESS_BASIC_INFORMATION; [4] = UniqueProcessId */
+        ULONG got = 0;
+        if (NtQueryInformationProcess(p, 0, info, (ULONG)sizeof(info), &got) != 0)
+        {
+            SetLastError(6u /* ERROR_INVALID_HANDLE */);
+            return 0;
+        }
+        return (DWORD)info[4];
+    }
     long long rv;
     __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)8) : "memory");
     return (DWORD)rv;
@@ -3079,69 +3109,21 @@ __declspec(dllexport) DWORD GetConsoleProcessList(DWORD* pids, DWORD count)
     return 1;
 }
 
-/* PathCanonicalizeW — collapse "..". */
+/* PathCanonicalizeW and PathRenameExtensionW: the same bounded helpers as shlwapi's,
+ * since the MAX_PATH buffer comes without a size. */
 __declspec(dllexport) BOOL PathCanonicalizeW(wchar_t16* dst, const wchar_t16* src)
 {
     if (dst == (wchar_t16*)0 || src == (const WCHAR_t*)0)
         return 0;
-    /* Simple v0: copy everything, then collapse "\\..\\X" → "\\X". */
-    int j = 0;
-    int i = 0;
-    while (src[i] != 0)
-        dst[j++] = src[i++];
-    dst[j] = 0;
-    /* One pass: search for "\\..\\". When found, back up to the prior '\\'. */
-    int k = 0;
-    while (k + 3 < j)
-    {
-        if (dst[k] == '\\' && dst[k + 1] == '.' && dst[k + 2] == '.' && dst[k + 3] == '\\')
-        {
-            int back = k;
-            while (back > 0 && dst[back - 1] != '\\')
-                --back;
-            if (back > 0)
-                --back; /* Skip the leading '\\' too. */
-            int shift = (k + 3) - back;
-            for (int m = back; m + shift <= j; ++m)
-                dst[m] = dst[m + shift];
-            j -= shift;
-            k = back > 0 ? back - 1 : 0;
-        }
-        else
-            ++k;
-    }
-    dst[j] = 0;
-    return 1;
+    /* Through combine: it bounds the input and allows dst == src. */
+    return duet_path_combine(dst, src, (const wchar_t16*)0);
 }
 
-/* PathRenameExtensionW — replace extension. */
 __declspec(dllexport) BOOL PathRenameExtensionW(wchar_t16* path, const wchar_t16* new_ext)
 {
     if (path == (wchar_t16*)0 || new_ext == (const WCHAR_t*)0)
         return 0;
-    int n = 0;
-    while (path[n] != 0)
-        ++n;
-    int dot = -1;
-    for (int i = n - 1; i >= 0; --i)
-    {
-        if (path[i] == '.')
-        {
-            dot = i;
-            break;
-        }
-        if (path[i] == '\\' || path[i] == '/')
-            break;
-    }
-    int trim = (dot >= 0) ? dot : n;
-    int j = 0;
-    while (new_ext[j] != 0)
-    {
-        path[trim + j] = new_ext[j];
-        ++j;
-    }
-    path[trim + j] = 0;
-    return 1;
+    return duet_path_rename_ext(path, new_ext);
 }
 
 /* GetMaximumProcessorCount — was missing while GetActiveProcessorCount
@@ -4199,15 +4181,28 @@ __declspec(dllexport) BOOL CreateDirectoryExW(const wchar_t16* lpTemplateDirecto
 __declspec(dllexport) BOOL PeekNamedPipe(HANDLE hNamedPipe, void* lpBuffer, DWORD nBufferSize, DWORD* lpBytesRead,
                                          DWORD* lpTotalBytesAvail, DWORD* lpBytesLeftThisMessage)
 {
-    (void)hNamedPipe;
-    (void)lpBuffer;
-    (void)nBufferSize;
+    unsigned int state[4] = {0u, 0u, 0u, 0u};
+    if (kernel32_pipe_state(hNamedPipe, lpBuffer, nBufferSize, state) != 0 || state[0] != 3u)
+    {
+        SetLastError(6 /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    if ((state[1] & 1u) != 0u)
+    {
+        SetLastError(5 /* ERROR_ACCESS_DENIED: the write end */);
+        return 0;
+    }
+    if (state[2] == 0u && (state[1] & 2u) != 0u)
+    {
+        SetLastError(109 /* ERROR_BROKEN_PIPE */);
+        return 0;
+    }
     if (lpBytesRead != (DWORD*)0)
-        *lpBytesRead = 0u;
+        *lpBytesRead = state[3];
     if (lpTotalBytesAvail != (DWORD*)0)
-        *lpTotalBytesAvail = 0u;
+        *lpTotalBytesAvail = state[2];
     if (lpBytesLeftThisMessage != (DWORD*)0)
-        *lpBytesLeftThisMessage = 0u;
+        *lpBytesLeftThisMessage = 0u; /* byte pipes have no messages */
     return 1;
 }
 

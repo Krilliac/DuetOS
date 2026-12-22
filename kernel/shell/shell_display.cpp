@@ -37,6 +37,8 @@
 #include "drivers/gpu/dpms.h"
 #include "drivers/gpu/edid.h"
 #include "drivers/gpu/gpu.h"
+#include "drivers/gpu/modeset.h"
+#include "drivers/gpu/svga2.h"
 #include "drivers/gpu/virtio_gpu.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
@@ -49,14 +51,20 @@
 #include "drivers/usb/usb.h"
 #include "drivers/usb/xhci.h"
 #include "drivers/video/console.h"
+#include "drivers/video/cursor.h"
 #include "drivers/video/display_info.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/render_stats.h"
+#include "drivers/video/theme.h"
+#include "drivers/video/ttf_raster.h"
+#include "drivers/video/widget.h"
 #include "mm/kheap.h"
 #include "mm/page.h"
 #include "mm/paging.h"
 #include "sched/sched.h"
+#include "security/login.h"
 #include "subsystems/graphics/graphics.h"
+#include "sync/spinlock.h"
 #include "time/tick.h"
 #include "util/symbols.h"
 
@@ -69,6 +77,14 @@ namespace
 using duetos::drivers::video::ConsoleWrite;
 using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
+
+// Present-rate window for the `gfx stats` readout. It has to outlive one
+// command (RenderFpsSample refuses a window shorter than a second), and
+// more than one shell can run the command, so a leaf spinlock guards it.
+// Nothing is called with the lock held but the sampler's integer
+// arithmetic.
+constinit ::duetos::sync::SpinLock g_gfx_rate_lock{};
+constinit ::duetos::drivers::video::RenderFpsWindow g_gfx_rate_window{};
 
 } // namespace
 
@@ -208,13 +224,36 @@ void CmdGpu()
             ConsoleWriteln(" B");
         }
     }
+
+    duetos::drivers::gpu::Svga2Info sv{};
+    if (duetos::drivers::gpu::Svga2Snapshot(&sv) && sv.ready)
+    {
+        ConsoleWrite("svga2: ");
+        WriteU64Dec(sv.width);
+        ConsoleWrite("x");
+        WriteU64Dec(sv.height);
+        ConsoleWrite(sv.enabled ? " on" : " off");
+        ConsoleWrite("  max ");
+        WriteU64Dec(sv.max_width);
+        ConsoleWrite("x");
+        WriteU64Dec(sv.max_height);
+        ConsoleWrite("  updates=");
+        WriteU64Dec(sv.updates);
+        ConsoleWrite(" lost=");
+        WriteU64Dec(sv.dropped);
+        ConsoleWrite(" fifo-pending=");
+        WriteU64Dec(sv.fifo_pending);
+        ConsoleWriteln(" B");
+    }
 }
 
 void CmdGfxStats()
 {
-    // Read-only frame counters: no address, pixel or device content.
-    // The one format source for `gfx stats` and the head of `gfx`;
-    // tools/test/gfx-frames-clean-smoke.sh parses these two lines.
+    // Frame counters and the present rate: no address, pixel or device
+    // content. The one format source for `gfx stats` and the head of
+    // `gfx`; tools/test/gfx-frames-clean-smoke.sh parses `frames composed:`,
+    // `(clean= partial= full=)` and `ui-ticker passes:` by pattern: do not
+    // reword those, other lines may follow them.
     const auto rs = duetos::drivers::video::RenderStatsRead();
     ConsoleWriteln("Render stats (since boot)");
     ConsoleWrite("  frames composed:   ");
@@ -229,7 +268,135 @@ void CmdGfxStats()
     ConsoleWrite(" full=");
     WriteU64Dec(rs.frames_full);
     ConsoleWrite(")\n");
+    ConsoleWrite("  ui-ticker passes:  ");
+    WriteU64Dec(rs.ui_ticker_passes);
+    ConsoleWriteChar('\n');
+    // BeginCompose to EndCompose: paint, content diff and blit.
+    ConsoleWrite("  compose time us:   avg=");
+    WriteU64Dec(rs.frames_composed != 0 ? rs.compose_ns_total / rs.frames_composed / 1000 : 0);
+    ConsoleWrite(" last=");
+    WriteU64Dec(rs.compose_ns_last / 1000);
+    ConsoleWrite(" max=");
+    WriteU64Dec(rs.compose_ns_max / 1000);
+    ConsoleWriteChar('\n');
+    // TrueType raster work. Divide a delta by the frames-composed delta for
+    // the cost of one compose.
+    const auto ts = duetos::drivers::video::TtfRasterStatsRead();
+    ConsoleWrite("  glyphs drawn:      ");
+    WriteU64Dec(ts.glyphs_drawn);
+    ConsoleWrite("  (rasterised=");
+    WriteU64Dec(ts.glyphs_rasterised);
+    ConsoleWrite(" edge-tests=");
+    WriteU64Dec(ts.edge_tests);
+    ConsoleWrite(")\n");
+    ConsoleWrite("  glyph cache:       hits=");
+    WriteU64Dec(ts.cache_hits);
+    ConsoleWrite(" misses=");
+    WriteU64Dec(ts.cache_misses);
+    ConsoleWrite(" evicted=");
+    WriteU64Dec(ts.cache_evictions);
+    ConsoleWrite(" cleared=");
+    WriteU64Dec(ts.cache_clears);
+    ConsoleWrite(" bypassed=");
+    WriteU64Dec(ts.cache_bypassed);
+    ConsoleWrite("\n                     holds ");
+    WriteU64Dec(ts.cache_entries);
+    ConsoleWrite(" glyphs, ");
+    WriteU64Dec(ts.cache_bytes);
+    ConsoleWrite(" B\n");
+
+    // Present rate since the previous reading (any shell's `gfx` or
+    // `gfx stats`). The desktop repaints on change, so a figure near zero
+    // on an idle desktop is the compositor doing nothing, not a slow
+    // machine; that is why it is printed here and not in the dock. The
+    // first call only seeds the window.
+    ::duetos::drivers::video::RenderFps rate{};
+    {
+        ::duetos::sync::SpinLockGuard guard(g_gfx_rate_lock);
+        rate = ::duetos::drivers::video::RenderFpsSample(g_gfx_rate_window, ::duetos::arch::TimerTicks(),
+                                                         static_cast<u32>(::duetos::arch::kTickFrequencyHz));
+    }
+    ConsoleWrite("  present rate:      ");
+    if (rate.valid)
+    {
+        WriteU64Dec(rate.fps_x10 / 10U);
+        ConsoleWriteChar('.');
+        WriteU64Dec(rate.fps_x10 % 10U);
+        ConsoleWriteln(" frames/s since the last reading");
+    }
+    else
+    {
+        ConsoleWriteln("n/a (read again in a second)");
+    }
 }
+
+namespace
+{
+
+constexpr u64 kGfxRecomposeMax = 16;
+
+// `gfx recompose [N]`: N back-to-back recomposes of a scene nobody changed, so the
+// gfx-clean smoke can see the content diff elide them -- the ui-ticker no longer
+// issues such recomposes itself. COM1 is never an admin line, so this is ungated
+// like `gfx stats`: N is bounded, it is refused while the login gate is up (a
+// compose would paint the desktop over it), and it prints counters only, no
+// pixel, address or device content.
+void GfxRecompose(u32 argc, char** argv)
+{
+    using namespace duetos::drivers::video;
+    u64 n = 1;
+    if (argc >= 3 && (!ParseU64Str(argv[2], &n) || n == 0 || n > kGfxRecomposeMax))
+    {
+        ConsoleWriteln("gfx: recompose count must be 1..16");
+        return;
+    }
+
+    RenderStats before{};
+    RenderStats after{};
+    CompositorLock();
+    const bool refused = duetos::core::LoginIsActive();
+    if (!refused)
+    {
+        // The ui-ticker's own calls. The pointer is lifted once around the whole
+        // run, so only the first compose has to repair the pixels under it.
+        const bool tty = GetDisplayMode() == DisplayMode::Tty;
+        const u32 bg = tty ? 0x00000000U : ThemeCurrent().desktop_bg;
+        before = RenderStatsRead();
+        if (!tty)
+        {
+            CursorHide();
+        }
+        for (u64 i = 0; i < n; ++i)
+        {
+            DesktopCompose(bg, nullptr);
+        }
+        if (!tty)
+        {
+            CursorShow();
+        }
+        after = RenderStatsRead();
+    }
+    CompositorUnlock();
+
+    if (refused)
+    {
+        ConsoleWriteln("gfx: recompose refused while the login screen is up");
+        return;
+    }
+    // Deltas taken under the lock, so no other compose is counted in them.
+    ConsoleWrite("gfx: recompose: composed=");
+    WriteU64Dec(after.frames_composed - before.frames_composed);
+    ConsoleWrite(" clean=");
+    WriteU64Dec(after.frames_clean - before.frames_clean);
+    ConsoleWrite(" partial=");
+    WriteU64Dec(after.frames_partial - before.frames_partial);
+    ConsoleWrite(" full=");
+    WriteU64Dec(after.frames_full - before.frames_full);
+    ConsoleWriteChar('\n');
+    CmdGfxStats();
+}
+
+} // namespace
 
 void CmdGfx(u32 argc, char** argv)
 {
@@ -243,6 +410,7 @@ void CmdGfx(u32 argc, char** argv)
         if (StrEq(argv[1], "reset"))
         {
             duetos::drivers::video::RenderStatsReset();
+            duetos::drivers::video::TtfRasterStatsReset();
             ConsoleWriteln("gfx: render stats reset");
             return;
         }
@@ -251,9 +419,14 @@ void CmdGfx(u32 argc, char** argv)
             CmdGfxStats();
             return;
         }
+        if (StrEq(argv[1], "recompose"))
+        {
+            GfxRecompose(argc, argv);
+            return;
+        }
         ConsoleWrite("gfx: unknown subcommand '");
         ConsoleWrite(argv[1]);
-        ConsoleWriteln("' (try: gfx, gfx stats, gfx reset)");
+        ConsoleWriteln("' (try: gfx, gfx stats, gfx recompose [N], gfx reset)");
         return;
     }
 
@@ -556,7 +729,6 @@ void CmdVbe(u32 argc, char** argv)
 {
     using duetos::drivers::gpu::VbeCaps;
     using duetos::drivers::gpu::VbeQuery;
-    using duetos::drivers::gpu::VbeSetMode;
 
     if (argc == 1)
     {
@@ -582,16 +754,16 @@ void CmdVbe(u32 argc, char** argv)
         ConsoleWrite("x");
         WriteU64Dec(c.max_bpp);
         ConsoleWriteChar('\n');
-        ConsoleWriteln("Usage: vbe <width> <height> [bpp]   — set mode (bpp defaults to 32)");
-        ConsoleWriteln("       vbe                          — show current + max");
-        ConsoleWriteln("NOTE: mode-set programs the controller; the framebuffer driver");
-        ConsoleWriteln("      keeps its original layout until the compositor rewires.");
+        ConsoleWriteln("Usage: vbe <width> <height> [32]    - set mode (32 bpp only)");
+        ConsoleWriteln("       vbe                          - show current + max");
+        ConsoleWriteln("NOTE: switches the way Settings > Display does (windows are re-laid");
+        ConsoleWriteln("      out for the new size); the mode is not saved across reboots.");
         return;
     }
 
     if (argc < 3)
     {
-        ConsoleWriteln("VBE: usage: vbe [width height [bpp]]");
+        ConsoleWriteln("VBE: usage: vbe [width height [32]]");
         return;
     }
     u16 width = 0, height = 0, bpp = 32;
@@ -602,58 +774,64 @@ void CmdVbe(u32 argc, char** argv)
     }
     if (argc >= 4 && !ParseU16Decimal(argv[3], &bpp))
     {
-        ConsoleWriteln("VBE: bpp must be decimal (8, 15, 16, 24, or 32)");
+        ConsoleWriteln("VBE: bpp must be decimal");
         return;
     }
-    if (VbeSetMode(width, height, bpp))
+    if (bpp != 32)
     {
-        ConsoleWrite("VBE: mode set OK — ");
-        WriteU64Dec(width);
-        ConsoleWrite("x");
-        WriteU64Dec(height);
-        ConsoleWrite("x");
-        WriteU64Dec(bpp);
-        ConsoleWriteln("");
+        // The runtime path re-binds a 32-bpp surface and the compositor's
+        // buffers are 32 bpp; another depth would only garble the screen.
+        ConsoleWriteln("VBE: only 32 bpp can be set at runtime");
+        return;
+    }
 
-        // Rebind the kernel framebuffer driver to the Bochs-
-        // stdvga BAR0 at the new dimensions so subsequent
-        // paints land at the requested resolution. Find the
-        // Bochs GPU in the discovery cache — BAR0 is the
-        // linear framebuffer aperture.
-        u64 lfb_phys = 0;
-        const u64 gn = duetos::drivers::gpu::GpuCount();
-        for (u64 i = 0; i < gn; ++i)
+    // The one way to change the resolution (video::DesktopSetResolution):
+    // device + framebuffer under the GPU domain lock, compose buffers
+    // dropped, windows re-laid out, all under CompositorLock so no compose
+    // sees half of it. Programming the controller from here directly left
+    // windows off screen and the modeset bookkeeping stale.
+    using duetos::drivers::gpu::DisplaySetModeResult;
+    namespace video = duetos::drivers::video;
+    video::CompositorLock();
+    bool frame_lost = false;
+    const DisplaySetModeResult res = video::DesktopSetResolution(width, height, &frame_lost);
+    if (frame_lost)
+    {
+        // The surface holds no frame: whoever owns the screen paints one.
+        if (video::GetDisplayMode() == video::DisplayMode::Tty)
         {
-            // Snapshot, not Gpu(i): a driver-domain restart may drop the table mid-walk.
-            duetos::drivers::gpu::GpuInfo g{};
-            if (!duetos::drivers::gpu::GpuSnapshot(i, &g))
-                break;
-            if (g.vendor_id == duetos::drivers::gpu::kVendorQemuBochs && g.mmio_phys != 0)
-            {
-                lfb_phys = g.mmio_phys;
-                break;
-            }
-        }
-        if (lfb_phys == 0)
-        {
-            ConsoleWriteln("VBE: hardware programmed, but no Bochs BAR0 found — fb not rebound");
-            return;
-        }
-        const u32 pitch = static_cast<u32>(width) * 4;
-        if (duetos::drivers::video::FramebufferRebind(lfb_phys, width, height, pitch, static_cast<u8>(bpp)))
-        {
-            duetos::drivers::video::FramebufferClear(0);
-            ConsoleWriteln("VBE: framebuffer rebound; next recompose paints at the new size");
-            ConsoleWriteln("     (overlay widgets retain boot-time positions — known limitation)");
+            video::DesktopCompose(0x00000000, nullptr);
         }
         else
         {
-            ConsoleWriteln("VBE: hardware programmed, but framebuffer rebind failed");
+            video::CursorHide();
+            video::DesktopCompose(video::ThemeCurrent().desktop_bg, nullptr);
+            video::CursorShow();
         }
     }
-    else
+    video::CompositorUnlock();
+
+    // Console output only after the lock is released.
+    switch (res)
     {
-        ConsoleWriteln("VBE: mode-set rejected (dimensions exceed max, bpp unsupported, or no BGA)");
+    case DisplaySetModeResult::kApplied:
+    case DisplaySetModeResult::kAppliedDegradedMirrors:
+        ConsoleWrite("VBE: mode set OK: ");
+        WriteU64Dec(width);
+        ConsoleWrite("x");
+        WriteU64Dec(height);
+        ConsoleWriteln("x32");
+        break;
+    case DisplaySetModeResult::kRecoveredPrior:
+        ConsoleWriteln("VBE: mode refused by the display; the previous mode is back");
+        break;
+    case DisplaySetModeResult::kFailedFrameLost:
+        ConsoleWriteln("VBE: mode refused by the display, and the previous mode did not come back");
+        break;
+    case DisplaySetModeResult::kFailed:
+        ConsoleWriteln("VBE: mode-set rejected (no re-programmable display, safe mode / nomodeset,");
+        ConsoleWriteln("     size beyond the controller or its VRAM, or the GPU driver is restarting)");
+        break;
     }
 }
 

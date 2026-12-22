@@ -109,12 +109,15 @@ nothing inside a cycle may call a public PCI writer.
 BAR sizing disables memory/I/O decode for the probe window, and the
 config lock does not stop a live driver's MMIO on another CPU (reads
 return all-ones, doorbell writes are lost). So only the first
-enumeration that sees a function (keyed by address + vendor/device ID)
-sizes its BARs for the `bar<N>=` log tags and caches the set; a rescan
-logs the cached set without touching the device (`EnumerationBars`;
-valid because this layer never relocates BARs). A function new to the
-boot (hot-added, nothing bound yet) is still sized. The cache holds 128
-functions; past that a new function logs `bars=unsized`.
+enumeration that sees a type-0 function (keyed by address +
+vendor/device ID) sizes its BARs and caches the set, at every log level
+and before any driver binds. A rescan uses the cached set without
+touching the device (`EnumerationBars`; valid because this layer never
+relocates BARs). A function new to the boot (hot-added, nothing bound
+yet) is still sized. The cache has two users: `PciValidateMsixBar`, which
+refuses an MSI-X table inside another device's BAR, and the `bar<N>=`
+tags of the device table. It holds 128 functions; past that a new
+function is not sized, one WARN says so, and its tag is `bars=unsized`.
 
 ## What Gets Recorded
 
@@ -122,8 +125,10 @@ Per device:
 
 - `(vendor_id, device_id)` for driver matching
 - Class / subclass / prog-IF for class-based matching
-- Up to 6 BARs with type (MMIO / IO), 64-bit aware
-- Capability list (MSI / MSI-X / PCIe extended caps)
+- Subsystem IDs, revision and header type
+
+BARs and capabilities are not stored; drivers read them with
+`PciReadBar` and the capability finders.
 
 The list lives in `kernel/drivers/pci/pci.{h,cpp}`.
 
@@ -149,14 +154,17 @@ example `NvmeInit` matches class `01/08/02`.
   table is static, never freed); new readers use `PciDeviceSnapshot`.
   A generation counter that validates old references is deferred
   until hot-plug removes a device under a bound driver.
-- **The boot log prints the device table only when it changes.** A
-  re-walk that finds the same device count through the same ECAM
-  windows logs only its `enumerated devices` count; the `  pci ...`
+- **The boot log prints the device table only at debug or trace level,
+  and only when it changes.** Without serial tracing
+  (`core::SerialTraceEnabled`, see
+  [Boot](../kernel/Boot.md)) a walk logs just its `enumerated devices`
+  count; `lspci` shows the table at any time. With it, the `  pci ...`
   lines appear again only when the count or the window set differs
   (on a self-test boot: once for the pre-ACPI walk, once for the boot
   walk). The teardown line is debug-level.
-- **MSI/MSI-X**: capability list is parsed; full programming is
-  driver-specific (NVMe and e1000 use MSI-X today).
+- **MSI/MSI-X**: full programming is driver-specific. NVMe, xHCI,
+  virtio, `rtl8125` and the `intel_wired` scaffold bind MSI-X; e1000
+  is polled.
   `PciMsixBindSimple` targets the calling CPU's `LapicCurrentId()`
   (x2APIC-aware) in compatibility format, which carries 8 destination
   bits: an APIC ID above 0xFF is refused with `Unsupported` before a
@@ -181,6 +189,61 @@ records BAR0 (framebuffer), BAR2 (config / I/O), and the capability
 chain. Vendor classification (Intel iGPU / AMD GFX / NVIDIA) is by
 PCI vendor-ID bit pattern and used by [Graphics Drivers](Graphics-Drivers.md)
 to dispatch to the per-vendor probe.
+
+## Link Error Reporting (AER)
+
+`kernel/drivers/pci/pci_aer.{h,cpp}` reports PCIe errors. It does not
+recover from them: no link or device reset, no AER interrupts, and the
+mask, severity and Root Error Command registers are never written.
+
+- **Poll.** The heartbeat calls `PciAerPoll` once per beat (5 s). Every
+  function with the AER extended capability has its correctable and
+  uncorrectable status read; unmasked bits are counted and written back to
+  clear them. A clean function costs two config reads. Config space that
+  reads all-ones (a vanished or powered-off device) is neither counted nor
+  written.
+- **Baseline.** The first poll of a function clears what firmware and bus
+  enumeration left behind and counts nothing. The same happens after any PCI
+  cycle (Device Manager rescan, `pci` fault-domain restart), which re-probes
+  the bus: the poller watches `PciTableGeneration`, keeps its totals, and
+  skips a beat while a cycle is running. The discarded bits go to the log at
+  DEBUG, so a boot-time error can still be identified; a real error raised
+  between the last poll and a rescan is discarded the same way.
+- **Classes.** Corrected, non-fatal and fatal; the severity register splits
+  the uncorrectable bits.
+- **Bursts.** A burst is per function and class and ends after 30 s without
+  that class. It logs one `pci-aer` line and posts one FMA ereport
+  (`EreportClass::PcieError`) when it starts, so a board that floods
+  correctable errors logs once while every error is still counted. An
+  uncorrectable type not yet seen in the burst gets its own line and ereport.
+- **Log ring.** The ring (`dmesg`, the panic dump) keeps a line's message
+  pointer and no string value, so the device is part of the message. The
+  poller stores each distinct line once, up to 64; past that the ring loses
+  the device (serial still prints `dev=`).
+- **Counts.** `PciAerCountsFor` feeds Device Manager, whose status column
+  shows `N ERR` for a function that has reported errors. A count is one
+  error type seen by one poll: repeats within 5 s count once.
+- **Ownership.** An HEST AER entry with `FIRMWARE_FIRST`, or an HEST that
+  cannot be walked, leaves AER alone entirely. So does an HEST whose header
+  is damaged, and, when no HEST is found, an ACPI root entry that cannot be
+  read: it may be the HEST.
+
+```text
+[W] pci-aer : corrected error: Bad TLP 01:00.0 8086:10d3
+```
+
+`tools/test/pcie-aer-smoke.sh` injects errors with QEMU's
+`pcie_aer_inject_error` and reads the captured serial log;
+`tests/host/test_pci_aer.cpp` covers the decoder, the all-ones read, the burst
+rule and the HEST walk, and `test_pci_aer_poll.cpp` runs the poller itself
+(what `dmesg` prints from the ring, baseline after a rescan, an unusable or
+firmware-first HEST).
+
+GAPs: `_OSC` is not evaluated, so AER control is not formally requested (the
+AML interpreter has `CreateDWordField` now, so the request can be built); any
+firmware-first HEST entry disables polling for all functions, not only the one
+it names; functions outside ECAM (legacy `0xCF8` only) have no extended config
+space and are not watched.
 
 ## Related Pages
 

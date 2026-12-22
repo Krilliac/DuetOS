@@ -4,8 +4,10 @@
 #include "arch/x86_64/cpu_sensor_math.h"
 #include "arch/x86_64/cpufreq_epb.h"
 #include "arch/x86_64/cpufreq_msr.h"
+#include "arch/x86_64/cpufreq_policy.h"
 #include "arch/x86_64/msr_safe.h"
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/smp.h"
 #include "core/panic.h"
 #include "cpu/ipi_call.h"
 #include "log/klog.h"
@@ -26,6 +28,9 @@
  * inside a window read from this part's own registers on this call.
  * Ratios and P-state indices only. Never a voltage.
  *
+ * The one other writer here is `cpufreq=auto` (CpuFreqAutoPoll), a switch of
+ * its own: it turns HWP / CPPC on and sets the energy preference, nothing else.
+ *
  * Context: kernel. wrmsr in ring 0, through the extable-guarded
  * WriteMsrSafe so a #GP on an unimplemented MSR is recovered.
  */
@@ -38,6 +43,7 @@ namespace
 
 namespace csm = ::duetos::arch::cpu_sensor_math;
 namespace msr = ::duetos::arch::cpufreq_msr;
+namespace policy = ::duetos::arch::cpufreq_policy;
 
 // Operator unlock. Default false, so a boot that does not carry
 // `cpufreq=tune` cannot write a P-state MSR no matter what else it
@@ -72,7 +78,8 @@ constinit CtlAvail g_ctl = {};
 
 /// Does this part advertise HWP, and has firmware already turned it on?
 ///
-/// We deliberately do NOT enable HWP ourselves. IA32_PM_ENABLE bit 0 is
+/// The tune path deliberately does NOT enable HWP itself (only the separate
+/// `cpufreq=auto` switch does, see CpuFreqAutoPoll). IA32_PM_ENABLE bit 0 is
 /// write-once until reset, and switching the platform into
 /// hardware-managed P-states changes the behaviour of the whole machine,
 /// not just the operating point we were asked to set — a much larger
@@ -96,6 +103,38 @@ bool HwpActive()
     return (pm_enable & 0x1u) != 0;
 }
 
+// The `cpufreq=auto` half. Written by the environment monitor's task and the
+// boot path only.
+struct AutoControl
+{
+    bool enabled;   // booted with cpufreq=auto
+    bool manual;    // `cpufreq set` took over
+    bool attempted; // the fields below describe a real attempt
+    policy::EnergyPolicy policy;
+    policy::Outcome outcome;
+    u64 cpus_online;
+};
+constinit AutoControl g_auto = {};
+
+struct SafeMsr
+{
+    bool Read(u32 reg, u64* out) { return ReadMsrSafe(reg, out); }
+    bool Write(u32 reg, u64 value) { return WriteMsrSafe(reg, value); }
+};
+
+policy::PolicyCpuid ReadPolicyCpuid()
+{
+    policy::PolicyCpuid c{};
+    if (!CpuHas(kCpuFeatMsr))
+        return c;
+    c.intel = CpuVendorIsIntel();
+    c.amd = CpuVendorIsAmd();
+    c.leaf6_eax = CpuInfoGet().cpuid6_eax;
+    if (CpuInfoGet().max_ext_leaf >= 0x80000008u)
+        c.leaf80000008_ebx = msr::Cpuid(0x80000008u).ebx;
+    return c;
+}
+
 void ResolveCtlAvail(bool intel, bool amd)
 {
     u64 scratch = 0;
@@ -113,7 +152,8 @@ void ResolveCtlAvail(bool intel, bool amd)
     }
     else if (amd && csm::ZenFamilySupported(CpuInfoGet().family))
     {
-        g_ctl.amd_ctl = ReadMsrSafe(msr::kAmdPstateCtl, &scratch);
+        // With CPPC on, the part ignores P-state index requests.
+        g_ctl.amd_ctl = !CpuFreqAutoRead().enabled && ReadMsrSafe(msr::kAmdPstateCtl, &scratch);
     }
     g_ctl.resolved = true;
 }
@@ -405,6 +445,40 @@ const char* CpuFreqSetStatusName(CpuFreqSetStatus status)
     return "<unknown>";
 }
 
+const char* CpuFreqAutoMechanismName(policy::Mechanism mechanism)
+{
+    switch (mechanism)
+    {
+    case policy::Mechanism::IntelHwp:
+        return "hwp";
+    case policy::Mechanism::AmdCppc:
+        return "cppc";
+    case policy::Mechanism::None:
+        break;
+    }
+    return "none";
+}
+
+const char* CpuFreqAutoOutcomeName(policy::Outcome outcome)
+{
+    switch (outcome)
+    {
+    case policy::Outcome::Applied:
+        return "ok";
+    case policy::Outcome::FlagOff:
+        return "off";
+    case policy::Outcome::Unsupported:
+        return "unsupported";
+    case policy::Outcome::ReadFailed:
+        return "read-failed";
+    case policy::Outcome::WriteFailed:
+        return "write-failed";
+    case policy::Outcome::NotVerified:
+        return "not-verified";
+    }
+    return "?";
+}
+
 void CpuFreqTuneEnable()
 {
     g_tune_enabled = true;
@@ -505,7 +579,10 @@ CpuFreqSetStatus ApplyTargetInternal(u32 target, bool set_epp, i32 epp)
         status = CpuFreqSetStatus::Unsupported;
 
     if (status == CpuFreqSetStatus::Ok)
+    {
+        g_auto.manual = true; // a point chosen by hand is not overwritten
         LogTransition(caps, target, set_epp, clamped_epp, ok);
+    }
     else
         KLOG_WARN("arch/cpufreq", "P-state SMP broadcast write did not take effect on all CPUs");
     return status;
@@ -521,6 +598,100 @@ CpuFreqSetStatus CpuFreqSetTarget(u32 target)
 CpuFreqSetStatus CpuFreqSetTargetWithEpp(u32 target, i32 epp)
 {
     return ApplyTargetInternal(target, true, epp);
+}
+
+namespace
+{
+
+struct AutoBroadcast
+{
+    policy::PolicyCpuid cpuid;
+    policy::EnergyPolicy wanted;
+    u32 ok_count;
+    u8 first_error; // policy::Outcome, Applied = none
+};
+
+// Every online CPU, IF=0, no sleep. The enable is per package and the request
+// per logical CPU, so each CPU does both; the second enable finds it set.
+void ApplyAutoOnCpu(void* raw_arg)
+{
+    auto* req = static_cast<AutoBroadcast*>(raw_arg);
+    SafeMsr regs;
+    const policy::Outcome out = policy::PolicyApply(regs, req->cpuid, req->wanted, g_auto.enabled);
+    if (out == policy::Outcome::Applied)
+    {
+        __atomic_fetch_add(&req->ok_count, 1, __ATOMIC_ACQ_REL);
+        return;
+    }
+    u8 expected = static_cast<u8>(policy::Outcome::Applied);
+    __atomic_compare_exchange_n(&req->first_error, &expected, static_cast<u8>(out), false, __ATOMIC_ACQ_REL,
+                                __ATOMIC_ACQUIRE);
+}
+
+} // namespace
+
+void CpuFreqAutoEnable()
+{
+    g_auto.enabled = true;
+    SerialWrite("[cpufreq] auto=enabled (HWP / CPPC energy preference follows the power policy)\n");
+}
+
+bool CpuFreqAutoEnabled()
+{
+    return g_auto.enabled;
+}
+
+policy::PolicyState CpuFreqAutoRead()
+{
+    SafeMsr regs;
+    return policy::PolicyRead(regs, ReadPolicyCpuid());
+}
+
+void CpuFreqAutoPoll(policy::EnergyPolicy wanted)
+{
+    if (!g_auto.enabled || g_auto.manual)
+        return;
+    // The part does not grow the hardware later: say so once.
+    if (g_auto.attempted && g_auto.outcome == policy::Outcome::Unsupported)
+        return;
+    const u64 online = SmpCpusOnline();
+    if (g_auto.attempted && g_auto.policy == wanted && g_auto.cpus_online == online)
+    {
+        if (g_auto.outcome != policy::Outcome::Applied)
+            return;
+        if (policy::PolicyHolds(CpuFreqAutoRead(), wanted))
+            return;
+    }
+
+    AutoBroadcast req{};
+    req.cpuid = ReadPolicyCpuid();
+    req.wanted = wanted;
+    // A part without the hardware is not worth an interrupt to every CPU.
+    if (policy::PolicyMechanism(req.cpuid) == policy::Mechanism::None)
+        req.first_error = static_cast<u8>(policy::Outcome::Unsupported);
+    else
+        (void)::duetos::cpu::IpiCallEach(&ApplyAutoOnCpu, &req, /*wait=*/true);
+    const auto outcome = static_cast<policy::Outcome>(__atomic_load_n(&req.first_error, __ATOMIC_ACQUIRE));
+
+    g_auto.attempted = true;
+    g_auto.policy = wanted;
+    g_auto.outcome = outcome;
+    g_auto.cpus_online = online;
+    // HWP or CPPC may just have come on: probe the tune path's registers again.
+    g_ctl.resolved = false;
+
+    if (outcome != policy::Outcome::Applied && outcome != policy::Outcome::Unsupported)
+        KLOG_WARN("arch/cpufreq", "cpufreq=auto did not take effect on all CPUs");
+    SerialLineGuard guard;
+    SerialWrite("[cpufreq] auto mechanism=");
+    SerialWrite(CpuFreqAutoMechanismName(policy::PolicyMechanism(req.cpuid)));
+    SerialWrite(" result=");
+    SerialWrite(CpuFreqAutoOutcomeName(outcome));
+    SerialWrite(" preference=");
+    SerialWriteHex(policy::PolicyEpp(wanted));
+    SerialWrite(" cpus=");
+    SerialWriteHex(__atomic_load_n(&req.ok_count, __ATOMIC_ACQUIRE));
+    SerialWrite("\n");
 }
 
 CpuFreqEpbInfo CpuFreqEpbRead()

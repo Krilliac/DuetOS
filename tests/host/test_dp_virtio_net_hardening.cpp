@@ -19,6 +19,7 @@
 
 #include "arch/x86_64/traps.h"
 #include "core/panic.h"
+#include "drivers/irq_poll_gate.h"
 #include "drivers/net/wireless_watch.h"
 #include "drivers/pci/pci.h"
 #include "drivers/virtio/virtio_net.h"
@@ -215,15 +216,13 @@ struct NetState
     u32 iface_index;
     VirtioNetActivation activation;
     u8 mac[6];
-    mm::PhysAddr header_phys;
-    u8* header_virt;
-    mm::PhysAddr tx_buffer_phys;
-    u8* tx_buffer_virt;
+    mm::DmaBuffer tx_dma;
+    u32 tx_posted_mask;
     mm::DmaBuffer rx_dma;
     mm::PhysAddr rx_buffer_phys[contract::kRxSlots];
     u8* rx_buffer_virt[contract::kRxSlots];
     u32 rx_posted_mask;
-    sched::WaitQueue rx_wait;
+    irq_poll::Gate rx_gate;
     u8 irq_vector;
     u64 irq_notifications;
 };
@@ -309,8 +308,8 @@ void ResetNet(LifecyclePhase phase)
     g_net.iface_index = 0u;
     g_net.dma_armed = true;
     g_net.dma_published = true;
-    g_net.header_phys = 0x100000u;
-    g_net.tx_buffer_phys = 0x101000u;
+    g_net.tx_dma.phys = 0x100000u;
+    g_net.tx_dma.virt = reinterpret_cast<void*>(0x100000u);
     g_net.rx_dma.phys = 0x102000u;
     g_net.rx_dma.virt = reinterpret_cast<void*>(0x102000u);
     g_net.irq_vector = 0x55u;

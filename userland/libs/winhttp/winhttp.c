@@ -18,12 +18,30 @@ typedef unsigned int SOCKET;
 typedef void* HANDLE;
 typedef unsigned short wchar_t16;
 
+#include "../common/duet_http_framing.h"
+
 #define WHTTP_INVALID_SOCK (~(SOCKET)0)
 #define WHTTP_HANDLE_MAGIC 0x5000u
 #define WHTTP_KIND_SESSION 1
 #define WHTTP_KIND_CONNECT 2
 #define WHTTP_KIND_REQUEST 3
 #define WHTTP_POOL_SIZE 6
+#define WHTTP_KIND_CLAIMED (-1) /* slot taken, not yet published */
+
+/* Documented WinHttpSetTimeouts initial values. */
+#define WHTTP_DEFAULT_SEND_MS 30000
+#define WHTTP_DEFAULT_RECEIVE_MS 30000
+
+#define WINHTTP_OPTION_SEND_TIMEOUT 5u
+#define WINHTTP_OPTION_RECEIVE_TIMEOUT 6u
+
+/* Winsock setsockopt constants, as the kernel's socket op takes them. */
+#define WHTTP_SOL_SOCKET 0xFFFF
+#define WHTTP_SO_SNDTIMEO 0x1005
+#define WHTTP_SO_RCVTIMEO 0x1006
+/* Kernel socket-op errno values that mean a timeout expired. */
+#define WHTTP_K_EAGAIN (-11)
+#define WHTTP_K_ETIMEDOUT (-110)
 
 #define WINHTTP_FLAG_SECURE 0x00800000u
 #define WHTTP_HEADERS_NUL_TERMINATED 0xFFFFFFFFu /* (DWORD)-1L header length */
@@ -31,12 +49,15 @@ typedef unsigned short wchar_t16;
 #define WHTTP_ERROR_INVALID_HANDLE 6u
 #define WHTTP_ERROR_INVALID_PARAMETER 87u
 #define WHTTP_ERROR_INSUFFICIENT_BUFFER 122u
+#define WHTTP_ERROR_TIMEOUT 12002u
+#define WHTTP_ERROR_OPERATION_CANCELLED 12017u
 #define WHTTP_ERROR_NAME_NOT_RESOLVED 12007u
 #define WHTTP_ERROR_INCORRECT_HANDLE_STATE 12019u
 #define WHTTP_ERROR_CANNOT_CONNECT 12029u
 #define WHTTP_ERROR_CONNECTION_ERROR 12030u
 #define WHTTP_ERROR_INVALID_SERVER_RESPONSE 12152u
 #define WHTTP_ERROR_SECURE_FAILURE 12175u
+#define WHTTP_ERROR_HEADER_SIZE_OVERFLOW 12182u
 
 #ifndef DUETOS_WINHTTP_HOST_TEST
 /* Per-thread last-error is kernel-owned (SYS_SETLASTERROR = 10), the same
@@ -46,6 +67,14 @@ static void whttp_set_last_error(DWORD err)
     long long discard;
     __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)10), "D"((long long)err) : "memory");
     (void)discard;
+}
+
+/* SYS_GETLASTERROR = 9, for the exports that return the error code itself. */
+static DWORD whttp_get_last_error(void)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)9) : "memory");
+    return (DWORD)rv;
 }
 
 static long long winhttp_sock_op(long long op, long long a1, long long a2, long long a3, long long a4, long long a5)
@@ -65,7 +94,7 @@ static long long winhttp_sock_op(long long op, long long a1, long long a2, long 
 
 typedef struct
 {
-    int kind;
+    int kind; /* first: slot claim and release are atomic on it */
     int parent_slot;
     char host[256];
     unsigned short port;
@@ -80,19 +109,35 @@ typedef struct
     int secure; /* WINHTTP_FLAG_SECURE: needs TLS, which this DLL lacks */
     int sent;
     int received;
+    /* 0 = no timeout. Relaxed atomics: one thread may set them while another
+     * opens a child handle, which copies them. */
+    int send_ms;
+    int receive_ms;
     int has_chunked_te;
     DWORD total_body_len;
     DWORD body_sent;
     DWORD error; /* sticky ERROR_WINHTTP_* once the request has failed */
-    int eof;
     DWORD status_code;
-    int body_start;
+    duet_http_head head;
+    duet_http_body body;
     int rxlen;
     int rxpos;
-    unsigned char rxbuf[4096];
+    /* One recv returns at most 1500 bytes (the kernel's stage buffer); a larger
+     * buffer only pushes the image past its 64 KiB preferred-base window. */
+    unsigned char rxbuf[2048];
 } WinHttpSlot;
 
 static WinHttpSlot g_whttp_pool[WHTTP_POOL_SIZE];
+/* Bumped when a slot is freed. A call that was blocked in recv compares it to
+ * learn that another thread closed its handle, and then leaves the slot (free,
+ * or already another handle's) alone. */
+// GAP: covers the recv return path only - a recv copy into a reused slot, a close between the check and the slot writes, and failed connects/sends stay open; reference-count slots before relying on cross-thread close
+static unsigned int g_whttp_generation[WHTTP_POOL_SIZE];
+
+static unsigned int whttp_generation(const WinHttpSlot* slot)
+{
+    return __atomic_load_n(&g_whttp_generation[slot - g_whttp_pool], __ATOMIC_ACQUIRE);
+}
 
 static void whttp_zero(void* p, unsigned long n)
 {
@@ -156,27 +201,85 @@ static int whttp_decode_handle(HANDLE h, int want_kind)
         return -1;
     int kind = (int)((v >> 8) & 0xFu);
     int slot = (int)(v & 0xFFu);
-    if (slot < 0 || slot >= WHTTP_POOL_SIZE || g_whttp_pool[slot].kind != kind)
+    if (kind == 0) /* what a free slot holds */
+        return -1;
+    /* Acquire: pairs with whttp_publish_slot, so the fields it set are visible. */
+    if (slot < 0 || slot >= WHTTP_POOL_SIZE || __atomic_load_n(&g_whttp_pool[slot].kind, __ATOMIC_ACQUIRE) != kind)
         return -1;
     if (want_kind != 0 && kind != want_kind)
         return -1;
     return slot;
 }
 
-static int whttp_alloc_slot(int kind)
+/* Claim a free slot with a compare-exchange so two threads cannot take the
+ * same one. No handle names it until whttp_publish_slot. */
+static int whttp_alloc_slot(void)
 {
     for (int i = 0; i < WHTTP_POOL_SIZE; ++i)
     {
-        if (g_whttp_pool[i].kind == 0)
-        {
-            whttp_zero(&g_whttp_pool[i], sizeof(g_whttp_pool[i]));
-            g_whttp_pool[i].kind = kind;
-            g_whttp_pool[i].parent_slot = -1;
-            g_whttp_pool[i].sock = WHTTP_INVALID_SOCK;
-            return i;
-        }
+        WinHttpSlot* slot = &g_whttp_pool[i];
+        int expected = 0;
+        if (!__atomic_compare_exchange_n(&slot->kind, &expected, WHTTP_KIND_CLAIMED, 0, __ATOMIC_ACQUIRE,
+                                         __ATOMIC_RELAXED))
+            continue;
+        whttp_zero((unsigned char*)slot + sizeof(slot->kind), sizeof(*slot) - sizeof(slot->kind));
+        slot->parent_slot = -1;
+        slot->sock = WHTTP_INVALID_SOCK;
+        __atomic_store_n(&slot->send_ms, WHTTP_DEFAULT_SEND_MS, __ATOMIC_RELAXED);
+        __atomic_store_n(&slot->receive_ms, WHTTP_DEFAULT_RECEIVE_MS, __ATOMIC_RELAXED);
+        return i;
     }
     return -1;
+}
+
+/* All fields are set: make the claimed slot a live handle. */
+static HANDLE whttp_publish_slot(int kind, int slot)
+{
+    __atomic_store_n(&g_whttp_pool[slot].kind, kind, __ATOMIC_RELEASE);
+    return whttp_make_handle(kind, slot);
+}
+
+/* A CR or LF in a request-line or Host component would let the caller's
+ * data add headers or a second request. */
+static int whttp_has_line_break(const wchar_t16* s)
+{
+    for (; s && *s; ++s)
+    {
+        if (*s == '\r' || *s == '\n')
+            return 1;
+    }
+    return 0;
+}
+
+static void whttp_close_socket(WinHttpSlot* req)
+{
+    if (req->sock != WHTTP_INVALID_SOCK)
+    {
+        winhttp_sock_op(9 /* kSockOpClose */, (long long)req->sock, 0, 0, 0, 0);
+        req->sock = WHTTP_INVALID_SOCK;
+    }
+}
+
+static void whttp_inherit_timeouts(WinHttpSlot* child, const WinHttpSlot* parent)
+{
+    __atomic_store_n(&child->send_ms, __atomic_load_n(&parent->send_ms, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    __atomic_store_n(&child->receive_ms, __atomic_load_n(&parent->receive_ms, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+}
+
+static void whttp_apply_timeouts(const WinHttpSlot* req)
+{
+    if (req->sock == WHTTP_INVALID_SOCK)
+        return;
+    winhttp_sock_op(19 /* kSockOpSetOpt */, (long long)req->sock, WHTTP_SOL_SOCKET, WHTTP_SO_SNDTIMEO,
+                    __atomic_load_n(&req->send_ms, __ATOMIC_RELAXED), 0);
+    winhttp_sock_op(19 /* kSockOpSetOpt */, (long long)req->sock, WHTTP_SOL_SOCKET, WHTTP_SO_RCVTIMEO,
+                    __atomic_load_n(&req->receive_ms, __ATOMIC_RELAXED), 0);
+}
+
+/* Map a failed socket call (0 = the peer closed early) to a WinHTTP error. */
+static DWORD whttp_io_error(long long rv)
+{
+    return (rv == WHTTP_K_ETIMEDOUT || rv == WHTTP_K_EAGAIN) ? WHTTP_ERROR_TIMEOUT : WHTTP_ERROR_CONNECTION_ERROR;
 }
 
 static int whttp_parse_ipv4(const char* s, unsigned int* out_be)
@@ -249,21 +352,30 @@ __declspec(dllexport) HANDLE WinHttpOpen(const wchar_t16* agent, DWORD accessTyp
     (void)proxy;
     (void)bypass;
     (void)flags;
-    int s = whttp_alloc_slot(WHTTP_KIND_SESSION);
-    return s >= 0 ? whttp_make_handle(WHTTP_KIND_SESSION, s) : (HANDLE)0;
+    int s = whttp_alloc_slot();
+    return s >= 0 ? whttp_publish_slot(WHTTP_KIND_SESSION, s) : (HANDLE)0;
 }
 
 __declspec(dllexport) HANDLE WinHttpConnect(HANDLE h, const wchar_t16* server, unsigned short port, DWORD rsv)
 {
     (void)rsv;
+    if (whttp_has_line_break(server))
+    {
+        whttp_set_last_error(WHTTP_ERROR_INVALID_PARAMETER);
+        return (HANDLE)0;
+    }
     int ps = whttp_decode_handle(h, WHTTP_KIND_SESSION);
-    int s = whttp_alloc_slot(WHTTP_KIND_CONNECT);
+    int s = whttp_alloc_slot();
     if (s < 0)
         return (HANDLE)0;
     g_whttp_pool[s].parent_slot = ps;
+    if (ps >= 0)
+    {
+        whttp_inherit_timeouts(&g_whttp_pool[s], &g_whttp_pool[ps]);
+    }
     whttp_w2a(g_whttp_pool[s].host, sizeof(g_whttp_pool[s].host), server);
     g_whttp_pool[s].port = port ? port : 80u;
-    return whttp_make_handle(WHTTP_KIND_CONNECT, s);
+    return whttp_publish_slot(WHTTP_KIND_CONNECT, s);
 }
 
 __declspec(dllexport) HANDLE WinHttpOpenRequest(HANDLE h, const wchar_t16* verb, const wchar_t16* obj,
@@ -273,8 +385,13 @@ __declspec(dllexport) HANDLE WinHttpOpenRequest(HANDLE h, const wchar_t16* verb,
     (void)ver;
     (void)ref;
     (void)types;
+    if (whttp_has_line_break(verb) || whttp_has_line_break(obj))
+    {
+        whttp_set_last_error(WHTTP_ERROR_INVALID_PARAMETER);
+        return (HANDLE)0;
+    }
     int cs = whttp_decode_handle(h, WHTTP_KIND_CONNECT);
-    int s = whttp_alloc_slot(WHTTP_KIND_REQUEST);
+    int s = whttp_alloc_slot();
     if (s < 0)
         return (HANDLE)0;
     WinHttpSlot* req = &g_whttp_pool[s];
@@ -285,6 +402,7 @@ __declspec(dllexport) HANDLE WinHttpOpenRequest(HANDLE h, const wchar_t16* verb,
         for (unsigned long i = 0; i < sizeof(req->host); ++i)
             req->host[i] = g_whttp_pool[cs].host[i];
         req->port = g_whttp_pool[cs].port;
+        whttp_inherit_timeouts(req, &g_whttp_pool[cs]);
     }
     if (verb && verb[0])
         whttp_w2a(req->verb, sizeof(req->verb), verb);
@@ -302,12 +420,13 @@ __declspec(dllexport) HANDLE WinHttpOpenRequest(HANDLE h, const wchar_t16* verb,
         req->path[0] = '/';
         req->path[1] = '\0';
     }
-    return whttp_make_handle(WHTTP_KIND_REQUEST, s);
+    return whttp_publish_slot(WHTTP_KIND_REQUEST, s);
 }
 
 /* The kernel clamps each stream send (1500 bytes) and returns the count sent:
- * loop until every byte is out; a zero or failed send is a failure. */
-static int whttp_send_all(long long sock, const void* buf, unsigned long long len)
+ * loop until every byte is out; a zero or failed send is a failure. Returns 0
+ * or the ERROR_WINHTTP_* code. */
+static DWORD whttp_send_all(long long sock, const void* buf, unsigned long long len)
 {
     const char* p = (const char*)buf;
     unsigned long long off = 0;
@@ -315,10 +434,10 @@ static int whttp_send_all(long long sock, const void* buf, unsigned long long le
     {
         long long n = winhttp_sock_op(6 /* kSockOpSendto */, sock, (long long)(p + off), (long long)(len - off), 0, 0);
         if (n <= 0)
-            return 0;
+            return whttp_io_error(n);
         off += (unsigned long long)n;
     }
-    return 1;
+    return 0;
 }
 
 static int whttp_has_header_ci(const char* headers, const char* name)
@@ -392,16 +511,10 @@ __declspec(dllexport) BOOL WinHttpSendRequest(HANDLE h, const wchar_t16* hdrs, D
     WinHttpSlot* req = &g_whttp_pool[s];
     /* A resend (e.g. after an auth challenge) starts from a clean
      * response state; a previous failure must not stick to it. */
-    if (req->sock != WHTTP_INVALID_SOCK)
-    {
-        winhttp_sock_op(9 /* kSockOpClose */, (long long)req->sock, 0, 0, 0, 0);
-        req->sock = WHTTP_INVALID_SOCK;
-    }
+    whttp_close_socket(req);
     req->error = 0;
     req->received = 0;
-    req->eof = 0;
     req->status_code = 0;
-    req->body_start = 0;
     req->rxlen = 0;
     req->rxpos = 0;
     req->total_body_len = 0;
@@ -462,18 +575,23 @@ __declspec(dllexport) BOOL WinHttpSendRequest(HANDLE h, const wchar_t16* hdrs, D
         return whttp_fail(req, WHTTP_ERROR_INSUFFICIENT_BUFFER);
 
     unsigned int ip_be = 0;
+    DWORD resolve_err = WHTTP_ERROR_NAME_NOT_RESOLVED;
     int resolved = whttp_parse_ipv4(req->host, &ip_be);
     if (!resolved && req->host[0] != '\0')
     {
         long long r = winhttp_sock_op(12 /* kSockOpResolveA */, (long long)req->host, (long long)&ip_be, 0, 0, 0);
         if (r == 0 && ip_be != 0)
             resolved = 1;
+        else if (r == WHTTP_K_ETIMEDOUT)
+            resolve_err = WHTTP_ERROR_TIMEOUT; /* nothing is known about the name */
     }
     if (!resolved)
-        return whttp_fail(req, WHTTP_ERROR_NAME_NOT_RESOLVED);
+        return whttp_fail(req, resolve_err);
     long long sock = winhttp_sock_op(1 /* kSockOpCreate */, 2 /* AF_INET */, 1 /* SOCK_STREAM */, 0, 0, 0);
     if (sock < 0)
         return whttp_fail(req, WHTTP_ERROR_CANNOT_CONNECT);
+    req->sock = (SOCKET)sock;
+    whttp_apply_timeouts(req);
     unsigned char sa[16];
     whttp_zero(sa, sizeof(sa));
     sa[0] = 2; /* AF_INET */
@@ -485,16 +603,17 @@ __declspec(dllexport) BOOL WinHttpSendRequest(HANDLE h, const wchar_t16* hdrs, D
     sa[7] = (unsigned char)((ip_be >> 24) & 0xFFu);
     if (winhttp_sock_op(3 /* kSockOpConnect */, sock, (long long)sa, 16, 0, 0) < 0)
     {
-        winhttp_sock_op(9 /* kSockOpClose */, sock, 0, 0, 0, 0);
+        whttp_close_socket(req);
         return whttp_fail(req, WHTTP_ERROR_CANNOT_CONNECT);
     }
-    req->sock = (SOCKET)sock;
 
-    if (!whttp_send_all(sock, wire, (unsigned long long)pos) || (opt && ol > 0 && !whttp_send_all(sock, opt, ol)))
+    DWORD send_err = whttp_send_all(sock, wire, (unsigned long long)pos);
+    if (send_err == 0 && opt && ol > 0)
+        send_err = whttp_send_all(sock, opt, ol);
+    if (send_err != 0)
     {
-        winhttp_sock_op(9 /* kSockOpClose */, sock, 0, 0, 0, 0);
-        req->sock = WHTTP_INVALID_SOCK;
-        return whttp_fail(req, WHTTP_ERROR_CONNECTION_ERROR);
+        whttp_close_socket(req);
+        return whttp_fail(req, send_err);
     }
     req->total_body_len = effective_total;
     req->body_sent = ol;
@@ -514,58 +633,86 @@ __declspec(dllexport) BOOL WinHttpReceiveResponse(HANDLE h, void* rsv)
         return 1;
     if (!req->sent || req->sock == WHTTP_INVALID_SOCK)
         return whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_INCORRECT_HANDLE_STATE);
-    req->received = 1;
-    long long got =
-        winhttp_sock_op(7 /* kSockOpRecvfrom */, (long long)req->sock, (long long)req->rxbuf, sizeof(req->rxbuf), 0, 0);
-    if (got <= 0)
+    /* A server may split the head anywhere: read until the blank line. */
+    duet_http_head_init(&req->head);
+    req->rxlen = 0;
+    req->rxpos = 0;
+    DWORD err = 0;
+    const unsigned int generation = whttp_generation(req);
+    for (;;)
     {
-        winhttp_sock_op(9 /* kSockOpClose */, (long long)req->sock, 0, 0, 0, 0);
-        req->sock = WHTTP_INVALID_SOCK;
-        return whttp_fail(req, WHTTP_ERROR_CONNECTION_ERROR);
-    }
-    if (got > (long long)sizeof(req->rxbuf))
-        got = (long long)sizeof(req->rxbuf);
-    req->rxlen = (int)got;
-    /* Status line must be "HTTP/x.y NNN"; anything else is not an HTTP
-     * response and must not be reported as one. */
-    req->status_code = 0;
-    if (req->rxlen >= 12 && req->rxbuf[0] == 'H' && req->rxbuf[1] == 'T' && req->rxbuf[2] == 'T' &&
-        req->rxbuf[3] == 'P' && req->rxbuf[4] == '/')
-    {
-        for (int i = 5; i + 3 < req->rxlen && req->rxbuf[i] != '\r' && req->rxbuf[i] != '\n'; ++i)
+        long long got = winhttp_sock_op(7 /* kSockOpRecvfrom */, (long long)req->sock, (long long)req->rxbuf,
+                                        sizeof(req->rxbuf), 0, 0);
+        if (whttp_generation(req) != generation)
+            return whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_OPERATION_CANCELLED);
+        if (got <= 0)
         {
-            if (req->rxbuf[i] == ' ')
-            {
-                if (req->rxbuf[i + 1] >= '1' && req->rxbuf[i + 1] <= '5' && req->rxbuf[i + 2] >= '0' &&
-                    req->rxbuf[i + 2] <= '9' && req->rxbuf[i + 3] >= '0' && req->rxbuf[i + 3] <= '9')
-                {
-                    req->status_code = (DWORD)((req->rxbuf[i + 1] - '0') * 100 + (req->rxbuf[i + 2] - '0') * 10 +
-                                               (req->rxbuf[i + 3] - '0'));
-                }
-                break;
-            }
-        }
-    }
-    if (req->status_code == 0)
-    {
-        winhttp_sock_op(9 /* kSockOpClose */, (long long)req->sock, 0, 0, 0, 0);
-        req->sock = WHTTP_INVALID_SOCK;
-        req->rxlen = 0;
-        return whttp_fail(req, WHTTP_ERROR_INVALID_SERVER_RESPONSE);
-    }
-    /* Locate "\r\n\r\n" header/body separator */
-    req->body_start = 0;
-    for (int i = 0; i + 3 < req->rxlen; ++i)
-    {
-        if (req->rxbuf[i] == '\r' && req->rxbuf[i + 1] == '\n' && req->rxbuf[i + 2] == '\r' &&
-            req->rxbuf[i + 3] == '\n')
-        {
-            req->body_start = i + 4;
+            err = whttp_io_error(got);
             break;
         }
+        if (got > (long long)sizeof(req->rxbuf))
+            got = (long long)sizeof(req->rxbuf);
+        unsigned long used = 0;
+        const int r = duet_http_head_feed(&req->head, req->rxbuf, (unsigned long)got, &used);
+        if (r == DUET_HTTP_MORE)
+            continue;
+        if (r == DUET_HTTP_DONE)
+        {
+            req->rxlen = (int)got;
+            req->rxpos = (int)used;
+        }
+        else
+            err = (r == DUET_HTTP_TOO_LARGE) ? WHTTP_ERROR_HEADER_SIZE_OVERFLOW : WHTTP_ERROR_INVALID_SERVER_RESPONSE;
+        break;
     }
-    req->rxpos = req->body_start;
+    if (err != 0)
+    {
+        whttp_close_socket(req);
+        return whttp_fail(req, err);
+    }
+    const int head_request = req->verb[0] == 'H' && req->verb[1] == 'E' && req->verb[2] == 'A' && req->verb[3] == 'D' &&
+                             req->verb[4] == '\0';
+    duet_http_body_init(&req->body, &req->head, head_request);
+    req->status_code = req->head.status;
+    req->received = 1;
     return 1;
+}
+
+/* Refill the drained receive buffer. 1 = bytes to decode, 0 = the body is
+ * complete, -1 = failed (error recorded). */
+static int whttp_fill(WinHttpSlot* req)
+{
+    if (req->body.done)
+        return 0;
+    if (req->sock == WHTTP_INVALID_SOCK)
+    {
+        whttp_fail(req, WHTTP_ERROR_CONNECTION_ERROR);
+        return -1;
+    }
+    const unsigned int generation = whttp_generation(req);
+    long long got =
+        winhttp_sock_op(7 /* kSockOpRecvfrom */, (long long)req->sock, (long long)req->rxbuf, sizeof(req->rxbuf), 0, 0);
+    if (whttp_generation(req) != generation)
+    {
+        whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_OPERATION_CANCELLED);
+        return -1;
+    }
+    if (got > 0)
+    {
+        req->rxpos = 0;
+        req->rxlen = got > (long long)sizeof(req->rxbuf) ? (int)sizeof(req->rxbuf) : (int)got;
+        return 1;
+    }
+    if (got == 0 && duet_http_body_close_is_end(&req->body))
+    {
+        req->body.done = 1;
+        return 0;
+    }
+    /* A reset, a timeout, or a close before the declared end: the download
+     * is incomplete and must not look finished. */
+    whttp_close_socket(req);
+    whttp_fail(req, whttp_io_error(got));
+    return -1;
 }
 
 __declspec(dllexport) BOOL WinHttpReadData(HANDLE h, void* buf, DWORD cb, DWORD* read)
@@ -582,29 +729,28 @@ __declspec(dllexport) BOOL WinHttpReadData(HANDLE h, void* buf, DWORD cb, DWORD*
         return whttp_fail(req, req->error);
     if (!req->received && !WinHttpReceiveResponse(h, (void*)0))
         return 0;
-    if (req->rxpos < req->rxlen)
+    for (;;)
     {
-        DWORD avail = (DWORD)(req->rxlen - req->rxpos);
-        DWORD copy = (cb < avail) ? cb : avail;
-        unsigned char* dst = (unsigned char*)buf;
-        for (DWORD i = 0; i < copy; ++i)
-            dst[i] = req->rxbuf[req->rxpos + (int)i];
-        req->rxpos += (int)copy;
-        if (read)
-            *read = copy;
-        return 1;
+        if (req->rxpos < req->rxlen)
+        {
+            unsigned long used = 0;
+            const unsigned long n =
+                duet_http_body_decode(&req->body, req->rxbuf + req->rxpos, (unsigned long)(req->rxlen - req->rxpos),
+                                      (unsigned char*)buf, cb, &used);
+            req->rxpos += (int)used;
+            if (n > 0)
+            {
+                if (read)
+                    *read = (DWORD)n;
+                return 1;
+            }
+            if (req->body.bad)
+                return whttp_fail(req, WHTTP_ERROR_INVALID_SERVER_RESPONSE);
+        }
+        const int r = whttp_fill(req);
+        if (r <= 0)
+            return r == 0;
     }
-    if (req->sock == WHTTP_INVALID_SOCK || req->eof)
-        return 1;
-    long long got = winhttp_sock_op(7 /* kSockOpRecvfrom */, (long long)req->sock, (long long)buf, (long long)cb, 0, 0);
-    if (got <= 0)
-    {
-        req->eof = 1;
-        return 1;
-    }
-    if (read)
-        *read = (DWORD)got;
-    return 1;
 }
 
 __declspec(dllexport) BOOL WinHttpCloseHandle(HANDLE h)
@@ -612,16 +758,25 @@ __declspec(dllexport) BOOL WinHttpCloseHandle(HANDLE h)
     int s = whttp_decode_handle(h, 0);
     if (s >= 0)
     {
-        if (g_whttp_pool[s].sock != WHTTP_INVALID_SOCK)
-        {
-            winhttp_sock_op(9 /* kSockOpClose */, (long long)g_whttp_pool[s].sock, 0, 0, 0, 0);
-            g_whttp_pool[s].sock = WHTTP_INVALID_SOCK;
-        }
-        whttp_zero(&g_whttp_pool[s], sizeof(g_whttp_pool[s]));
+        WinHttpSlot* slot = &g_whttp_pool[s];
+        /* Of two threads that close one handle, one gets the slot. The other
+         * must not close the socket again, nor free the slot once it is
+         * someone else's. */
+        int kind = (int)(((unsigned long long)h >> 8) & 0xFu);
+        if (!__atomic_compare_exchange_n(&slot->kind, &kind, WHTTP_KIND_CLAIMED, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return 1;
+        /* Before the close: that is what wakes a thread blocked in recv. */
+        __atomic_add_fetch(&g_whttp_generation[s], 1, __ATOMIC_RELEASE);
+        whttp_close_socket(slot);
+        whttp_zero((unsigned char*)slot + sizeof(slot->kind), sizeof(*slot) - sizeof(slot->kind));
+        slot->sock = WHTTP_INVALID_SOCK; /* zero is a real socket index */
+        __atomic_store_n(&slot->kind, 0, __ATOMIC_RELEASE);
     }
     return 1;
 }
 
+/* Blocks until body bytes are buffered; 0 available means the response is
+ * complete, never merely that the buffer ran dry. */
 __declspec(dllexport) BOOL WinHttpQueryDataAvailable(HANDLE h, DWORD* avail)
 {
     if (avail)
@@ -634,13 +789,31 @@ __declspec(dllexport) BOOL WinHttpQueryDataAvailable(HANDLE h, DWORD* avail)
         return whttp_fail(req, req->error);
     if (!req->received && !WinHttpReceiveResponse(h, (void*)0))
         return 0;
-    if (req->rxpos < req->rxlen)
+    for (;;)
     {
-        if (avail)
-            *avail = (DWORD)(req->rxlen - req->rxpos);
-        return 1;
+        if (req->rxpos < req->rxlen)
+        {
+            duet_http_body peek = req->body;
+            unsigned long used = 0;
+            const unsigned long left = (unsigned long)(req->rxlen - req->rxpos);
+            const unsigned long n =
+                duet_http_body_decode(&peek, req->rxbuf + req->rxpos, left, (unsigned char*)0, left, &used);
+            if (n > 0)
+            {
+                if (avail)
+                    *avail = (DWORD)n;
+                return 1;
+            }
+            /* Framing only: consume it and look further. */
+            req->body = peek;
+            req->rxpos += (int)used;
+            if (req->body.bad)
+                return whttp_fail(req, WHTTP_ERROR_INVALID_SERVER_RESPONSE);
+        }
+        const int r = whttp_fill(req);
+        if (r <= 0)
+            return r == 0;
     }
-    return 1;
 }
 
 __declspec(dllexport) BOOL WinHttpQueryHeaders(HANDLE h, DWORD info_level, const wchar_t16* name, void* buf, DWORD* len,
@@ -712,10 +885,22 @@ __declspec(dllexport) BOOL WinHttpAddRequestHeaders(HANDLE h, const wchar_t16* h
 
 __declspec(dllexport) BOOL WinHttpSetOption(HANDLE h, DWORD opt, const void* val, DWORD len)
 {
-    (void)h;
-    (void)opt;
-    (void)val;
-    (void)len;
+    if (opt != WINHTTP_OPTION_SEND_TIMEOUT && opt != WINHTTP_OPTION_RECEIVE_TIMEOUT)
+        return 1;
+    int s = whttp_decode_handle(h, 0);
+    if (s < 0)
+        return whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_INVALID_HANDLE);
+    if (val == (const void*)0 || len < sizeof(DWORD))
+        return whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_INVALID_PARAMETER);
+    /* 0 and 0xFFFFFFFF both mean no timeout. */
+    const DWORD ms = *(const DWORD*)val;
+    const int clamped = ms == 0xFFFFFFFFu ? 0 : ms > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)ms;
+    WinHttpSlot* slot = &g_whttp_pool[s];
+    if (opt == WINHTTP_OPTION_SEND_TIMEOUT)
+        __atomic_store_n(&slot->send_ms, clamped, __ATOMIC_RELAXED);
+    else
+        __atomic_store_n(&slot->receive_ms, clamped, __ATOMIC_RELAXED);
+    whttp_apply_timeouts(slot);
     return 1;
 }
 
@@ -731,11 +916,17 @@ __declspec(dllexport) BOOL WinHttpQueryOption(HANDLE h, DWORD opt, void* val, DW
 
 __declspec(dllexport) BOOL WinHttpSetTimeouts(HANDLE h, int resolve, int connect, int send, int receive)
 {
-    (void)h;
-    (void)resolve;
-    (void)connect;
-    (void)send;
-    (void)receive;
+    int s = whttp_decode_handle(h, 0);
+    if (s < 0)
+        return whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_INVALID_HANDLE);
+    /* 0 and -1 mean no timeout; other negatives are errors. */
+    if (resolve < -1 || connect < -1 || send < -1 || receive < -1)
+        return whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_INVALID_PARAMETER);
+    // GAP: resolve and connect timeouts are accepted but the kernel uses its own fixed limits (3 s / 10 s) - add a per-socket connect timeout when a caller needs a different one
+    WinHttpSlot* slot = &g_whttp_pool[s];
+    __atomic_store_n(&slot->send_ms, send > 0 ? send : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot->receive_ms, receive > 0 ? receive : 0, __ATOMIC_RELAXED);
+    whttp_apply_timeouts(slot);
     return 1;
 }
 
@@ -1199,7 +1390,8 @@ __declspec(dllexport) DWORD WinHttpReadDataEx(HANDLE h, void* buf, DWORD cb, DWO
     (void)flags;
     (void)prop_buf_size;
     (void)prop_buf;
-    return WinHttpReadData(h, buf, cb, read) ? 0 : 1;
+    /* The result is a Win32 error code, ERROR_SUCCESS (0) included. */
+    return WinHttpReadData(h, buf, cb, read) ? 0 : whttp_get_last_error();
 }
 
 /* WinHttpWriteData — transmit streamed request-body bytes on the live request
@@ -1223,11 +1415,11 @@ __declspec(dllexport) BOOL WinHttpWriteData(HANDLE h, const void* buf, DWORD cb,
         return whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_INVALID_PARAMETER);
     if (!req->has_chunked_te && (req->body_sent > req->total_body_len || cb > req->total_body_len - req->body_sent))
         return whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_INVALID_PARAMETER);
-    if (!whttp_send_all((long long)req->sock, buf, (unsigned long long)cb))
+    const DWORD send_err = whttp_send_all((long long)req->sock, buf, (unsigned long long)cb);
+    if (send_err != 0)
     {
-        winhttp_sock_op(9 /* kSockOpClose */, (long long)req->sock, 0, 0, 0, 0);
-        req->sock = WHTTP_INVALID_SOCK;
-        return whttp_fail(req, WHTTP_ERROR_CONNECTION_ERROR);
+        whttp_close_socket(req);
+        return whttp_fail(req, send_err);
     }
     req->body_sent += cb;
     if (written)

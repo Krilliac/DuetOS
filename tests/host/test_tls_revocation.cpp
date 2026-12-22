@@ -24,6 +24,7 @@
 
 #include "host_test_helper.h"
 
+#include "crl_idp_fixtures.h"
 #include "debug/probes.h"
 #include "net/socket.h"
 #include "net/tls.h"
@@ -79,6 +80,16 @@ u64 RandomU64()
     static u64 s = 0x243F6A8885A308D3ull;
     s = s * 6364136223846793005ull + 1442695040888963407ull;
     return s;
+}
+void RandomFillBytes(void* buf, u64 len)
+{
+    auto* p = static_cast<u8*>(buf);
+    for (u64 i = 0; i < len; ++i)
+        p[i] = static_cast<u8>(RandomU64() >> 56);
+}
+bool RandomIsSeeded()
+{
+    return true;
 }
 } // namespace duetos::core
 
@@ -419,6 +430,92 @@ void TestCrlVerdicts()
               RevocationStatus::Revoked);
 }
 
+// Partitioned CRLs (RFC 5280 6.3.3): the CRL's issuingDistributionPoint must name a distribution point of the
+// certificate and must not limit the CRL to something the certificate is not. Anything else proves nothing, so it is
+// Invalid, never Good: over plain HTTP an attacker can hand us any other genuine shard of the same CA.
+template <size_t A, size_t B> RevocationStatus PartCrl(const unsigned char (&leaf)[A], const unsigned char (&crl)[B])
+{
+    using namespace crl_idp_fixtures;
+    return x509::VerifyCrlForCertEx(leaf, L(leaf), k_ca, L(k_ca), crl, L(crl), kNow, 300, nullptr);
+}
+
+void TestPartitionedCrl()
+{
+    using namespace crl_idp_fixtures;
+    // The shape real CAs publish.
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_7_user), RevocationStatus::Good);
+    EXPECT_EQ(PartCrl(k_leaf_revoked, k_crl_7_user), RevocationStatus::Revoked);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_7), RevocationStatus::Good);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_two_names), RevocationStatus::Good);
+    EXPECT_EQ(PartCrl(k_leaf_two_points, k_crl_7_user), RevocationStatus::Good);
+    // No name: the CRL covers every user certificate of the CA.
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_user), RevocationStatus::Good);
+    EXPECT_EQ(PartCrl(k_leaf_no_point, k_crl_user), RevocationStatus::Good);
+    EXPECT_EQ(PartCrl(k_leaf_revoked, k_crl_user), RevocationStatus::Revoked);
+
+    // Another shard, or a name that only looks like ours.
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_8_user), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_8_soft), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_7_case), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_7_longer), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_relative), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_no_point, k_crl_7_user), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_reasons, k_crl_7_user), RevocationStatus::Invalid);
+    // A scope that does not fit, or that we do not evaluate.
+    EXPECT_EQ(PartCrl(k_subordinate_ca, k_crl_7_user), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_ca_only), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_attr_only), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_reasons), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_indirect), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_delta), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_delta_soft), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_unknown_critical), RevocationStatus::Invalid);
+    // Not DER, or not an issuingDistributionPoint.
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_empty_idp), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_false_flag), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_flag_order), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_flag_twice), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_unknown_field), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_trailing), RevocationStatus::Invalid);
+    EXPECT_EQ(PartCrl(k_leaf_good, k_crl_stale), RevocationStatus::Invalid);
+    // A certificate its own issuer lists is revoked whatever the CRL's scope says.
+    EXPECT_EQ(PartCrl(k_leaf_revoked, k_crl_8_user), RevocationStatus::Revoked);
+    EXPECT_EQ(PartCrl(k_leaf_revoked, k_crl_8_soft), RevocationStatus::Revoked);
+    EXPECT_EQ(PartCrl(k_leaf_revoked, k_crl_delta_soft), RevocationStatus::Revoked);
+    EXPECT_EQ(PartCrl(k_leaf_revoked, k_crl_reasons), RevocationStatus::Revoked);
+
+    // Each kind of refusal says why.
+    const auto why = [](const u8* ca, u32 ca_len, const u8* crl, u32 crl_len)
+    {
+        const char* reason = "untouched";
+        x509::VerifyCrlForCertEx(k_leaf_good, L(k_leaf_good), ca, ca_len, crl, crl_len, kNow, 300, nullptr, &reason);
+        return std::string(reason != nullptr ? reason : "none");
+    };
+    EXPECT_EQ(why(k_ca, L(k_ca), k_crl_7_user, L(k_crl_7_user)), std::string("none"));
+    EXPECT_EQ(why(k_ca, L(k_ca), k_crl_8_user, L(k_crl_8_user)), std::string("CRL does not cover this certificate"));
+    EXPECT_EQ(why(k_ca, L(k_ca), k_crl_delta, L(k_crl_delta)),
+              std::string("CRL extension malformed, or critical and not supported"));
+    EXPECT_EQ(why(k_ca, L(k_ca), k_crl_stale, L(k_crl_stale)), std::string("CRL stale or not yet valid"));
+    EXPECT_EQ(why(k_ca, L(k_ca), k_ec_ca_crl, L(k_ec_ca_crl)), std::string("CRL from another issuer"));
+    EXPECT_EQ(why(k_ca, L(k_ca), k_crl_7_user, L(k_crl_7_user) - 1), std::string("CRL malformed"));
+    EXPECT_EQ(why(k_ec_ca, L(k_ec_ca), k_crl_7_user, L(k_crl_7_user)),
+              std::string("CRL issuer certificate not usable"));
+    Bytes forged(k_crl_7_user, k_crl_7_user + sizeof(k_crl_7_user));
+    forged.back() ^= 0x01;
+    EXPECT_EQ(why(k_ca, L(k_ca), forged.data(), L(k_crl_7_user)), std::string("CRL signature invalid"));
+
+    // No single changed byte turns the accepted CRL into another accepted one.
+    Bytes crl(k_crl_7_user, k_crl_7_user + sizeof(k_crl_7_user));
+    for (size_t i = 0; i < crl.size(); ++i)
+    {
+        crl[i] ^= 0x01;
+        EXPECT_EQ(x509::VerifyCrlForCertEx(k_leaf_good, L(k_leaf_good), k_ca, L(k_ca), crl.data(), L(k_crl_7_user),
+                                           kNow, 300, nullptr),
+                  RevocationStatus::Invalid);
+        crl[i] ^= 0x01;
+    }
+}
+
 // The CRL mutation sweeps are separate ctest shards: flips == false runs the
 // truncation loop, true the bit-flip loop. One iteration per CRL byte; the
 // leaf-signature memo (see LeafMemoScope) leaves one real leaf check per shard.
@@ -618,14 +715,16 @@ struct Run
 
 // One simulated handshake through the checker callbacks, exactly as
 // tls_socket drives them.
-template <size_t A> Run Handshake(const unsigned char (&leaf)[A], const u8* staple, u32 staple_len)
+template <size_t A>
+Run Handshake(const unsigned char (&leaf)[A], const u8* staple, u32 staple_len, const u8* ca = k_ec_ca,
+              u32 ca_len = L(k_ec_ca))
 {
     const TlsRevocationChecker* ck = TlsRevocationGetChecker();
     Bytes st(ck->state_bytes, 0);
     Run r{};
     ck->begin(st.data(), "revoke.test");
-    const u8* chain[1] = {k_ec_ca};
-    const u32 lens[1] = {L(k_ec_ca)};
+    const u8* chain[1] = {ca};
+    const u32 lens[1] = {ca_len};
     ck->on_chain(st.data(), leaf, L(leaf), chain, lens, 1);
     if (staple != nullptr)
         r.staple_ok = ck->on_staple(st.data(), staple, staple_len);
@@ -868,6 +967,28 @@ void TestChecker()
     EXPECT_EQ(r.info.state, TlsRevocationState::Good);
     EXPECT_EQ(r.info.source, TlsRevocationSource::Crl);
     EXPECT_TRUE(g_fetch.last_url == "http://crl.revoke.test/ca.crl");
+    // Another shard proves nothing: the connection goes on as "unavailable" with the reason, and nothing is
+    // cached, so the next handshake asks again and gets the right shard's answer.
+    {
+        namespace f = crl_idp_fixtures;
+        TlsRevocationCacheClear();
+        ResetFetch();
+        g_fetch.get_body = f::k_crl_8_user;
+        g_fetch.get_len = L(f::k_crl_8_user);
+        r = Handshake(f::k_leaf_good, nullptr, 0, f::k_ca, L(f::k_ca));
+        EXPECT_TRUE(r.decide_ok);
+        EXPECT_EQ(r.info.state, TlsRevocationState::Unavailable);
+        EXPECT_EQ(std::string(r.info.reason != nullptr ? r.info.reason : ""),
+                  std::string("CRL does not cover this certificate"));
+        g_fetch.get_body = f::k_crl_7_user;
+        g_fetch.get_len = L(f::k_crl_7_user);
+        r = Handshake(f::k_leaf_good, nullptr, 0, f::k_ca, L(f::k_ca));
+        EXPECT_TRUE(r.decide_ok);
+        EXPECT_EQ(r.info.state, TlsRevocationState::Good);
+        r = Handshake(f::k_leaf_revoked, nullptr, 0, f::k_ca, L(f::k_ca));
+        EXPECT_FALSE(r.decide_ok);
+        EXPECT_EQ(r.info.state, TlsRevocationState::Revoked);
+    }
     // CRL fallback disabled -> soft fail without a fetch.
     TlsRevocationConfig cfg = TlsRevocationDefaultConfig();
     cfg.now_unix = FakeClock;
@@ -1327,6 +1448,7 @@ void RunCore()
     TestLeafMemoCannotMaskTampering();
     TestOcspVerdicts();
     TestCrlVerdicts();
+    TestPartitionedCrl();
     TestCertInfo();
     TestRequestEncoding();
     TestChecker();
@@ -1364,6 +1486,7 @@ int main(int argc, char** argv)
             if (std::strncmp(sh.name, "sweep_", 6) == 0)
                 sh.run();
         TestCrlVerdicts();
+        TestPartitionedCrl();
         CrlSweep(false);
         CrlSweep(true);
         TestCertInfo();

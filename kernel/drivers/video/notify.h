@@ -9,10 +9,10 @@
  * A single transient banner painted at the bottom-right of the
  * desktop, above the taskbar and below the cursor. Other kernel
  * code calls `NotifyShow(text)` to surface a one-line message;
- * the toast decays after `kDefaultTtlSec` seconds of compose
- * ticks and then disappears. Mirrors the behaviour an end user
- * expects from a system tray ("file saved", "battery low", "no
- * network"), without coupling any caller to a window.
+ * the toast disappears `kNotifyDefaultTtlTicks` seconds later,
+ * however often the desktop composes. Mirrors the behaviour an
+ * end user expects from a system tray ("file saved", "battery
+ * low", "no network"), without coupling any caller to a window.
  *
  * Storage: single global slot. A second `NotifyShow` while a
  * toast is live overwrites it and resets the TTL — the user
@@ -29,7 +29,7 @@ namespace duetos::drivers::video
 {
 
 inline constexpr u32 kNotifyMaxText = 80;
-inline constexpr u32 kNotifyDefaultTtlTicks = 3; // seconds at 1 Hz compose
+inline constexpr u32 kNotifyDefaultTtlTicks = 3; // seconds
 
 /// Severity classification for a toast. Drives the panel
 /// background colour so an operator can distinguish a passive
@@ -225,7 +225,8 @@ constexpr NotifyToastLayout ComputeNotifyToastLayout(u32 fb_w, u32 fb_h, u32 tas
 /// Equivalent to `NotifyShowKind(text, NotifyKind::Info)`.
 void NotifyShow(const char* text);
 
-/// Display `text` for `ttl_ticks` compose ticks (≈ seconds).
+/// Display `text` for `ttl_ticks` seconds, however often the desktop
+/// composes in the meantime.
 /// `ttl_ticks == 0` dismisses any active toast. Equivalent to
 /// `NotifyShowKindFor(text, NotifyKind::Info, ttl_ticks)`.
 void NotifyShowFor(const char* text, u32 ttl_ticks);
@@ -243,11 +244,26 @@ void NotifyShowKindFor(const char* text, NotifyKind kind, u32 ttl_ticks);
 /// True iff a toast is currently visible.
 bool NotifyIsActive();
 
+/// True while a toast is live, and after that until a compose has run
+/// without it: the frame on screen still shows a toast that expired or was
+/// taken back. The ui-ticker composes for this; comparing two samples of
+/// NotifyIsActive would miss a toast that came and went between two passes.
+/// Caller holds the compositor lock.
+bool NotifyNeedsCompose();
+
 /// Paint the active toast at the bottom-right of the desktop.
 /// Called by DesktopCompose between NetPanelRedraw and the
-/// caret. Decrements the TTL on every call; when TTL reaches
-/// 0 the toast self-clears and the next call is a no-op.
+/// caret. The first call after the toast's deadline clears it and
+/// later calls are no-ops; the ui-ticker composes for that.
 void NotifyRedraw();
+
+/// True when the toast on the screen covers (x, y): the box the last
+/// NotifyRedraw painted. Compositor lock held.
+bool NotifyContains(u32 x, u32 y);
+
+/// Take the live toast off the screen (a press on it). Its history row
+/// stays. Compositor lock held.
+void NotifyDismiss();
 
 /// One-shot self-test: shows + dismisses a toast through the
 /// public API and asserts state transitions match, then drives
@@ -288,6 +304,14 @@ NotifyKind NotifyHistoryGetKind(u32 idx);
 /// or wait for the TTL. After this call `NotifyHistoryCount()`
 /// returns 0.
 void NotifyHistoryClear();
+
+/// Toasts the task `task_id` raises go nowhere: neither on the screen nor in
+/// the history, and what is there stays. 0 ends it. For a caller that runs
+/// another one's callback and tells the user itself: dialog.cpp, when a session
+/// change ended a dialog and its Cancel callback would speak for a user who did
+/// not cancel. Toasts of other tasks are not touched. One task at a time (the
+/// pending-dialog slot has one drainer). Any context.
+void NotifyMuteTask(u64 task_id);
 
 /// Desktop handover scrub: drop the history ring AND the live toast, and
 /// zero every text byte (NotifyHistoryClear only empties the entries).

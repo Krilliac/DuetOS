@@ -3,18 +3,24 @@
 Two gates in DuetOS can refuse something an operator actually wants: the
 **image guard** (`kernel/security/guard.cpp`) blocks a PE or ELF whose
 static analysis looks like injection tooling, and the **firewall**
-(`kernel/net/firewall.cpp`) drops a packet no rule permits. Both now
-offer the same escape hatch — an *exception* — and both keep the same
-property that makes the gate worth having: **nothing is allowed unless
-someone explicitly said so.**
+(`kernel/net/firewall.cpp`) drops a packet that a Deny rule or a deny
+default matches. Both offer the same escape hatch: an *exception*.
 
 ## The rule that does not bend
 
-An image or packet with no matching exception, on a boot with nobody at
-the console, is **denied**. The guard prompt default-denies on timeout;
-the firewall drops on its default policy. There is no permissive mode,
-no "allow on timeout" switch, and no blanket allow-everything token.
-Every widening of the gate is per-item, explicit, and logged.
+An image with a Warn or Deny verdict and nobody at the console is
+**denied**: the guard prompt default-denies on timeout, and there is no
+"allow on timeout" switch. Only an operator can weaken the guard:
+
+- `guard=advisory` at boot
+- `guard advisory|off` or `policy set lab` from an admin line (the Lab
+  profile sets the guard to Advisory)
+- the Control Center guard toggle, with a local admin session (it switches
+  between Enforce and Advisory)
+
+The firewall is different. It ships with default **allow** in both
+directions and drops only what a Deny rule matches, until an operator sets
+`firewall default <in|out> deny`.
 
 ## Image guard boot mode
 
@@ -32,7 +38,7 @@ mode comes from `GuardResolveBootMode` in
 
 There is no cmdline route to `Off`. The last `guard=` token wins. The
 runtime switches need the same authority: the shell `guard
-advisory|enforce|off` needs `kCapDebug`, and the Control Center guard
+advisory|enforce|off` needs an admin line (`RequireAdmin`), and the Control Center guard
 toggle needs an admin session (`AuthIsAdmin`).
 `[guard-default-mode-selftest] PASS` proves a Deny verdict is enforced in
 the default mode (it prints SKIP on an operator `guard=advisory` boot).
@@ -162,19 +168,6 @@ consulted only by self-tests, so a rule changed nothing.
   `ExploitGuardAdmitsLoadSet` out of `pe_loader.cpp` and
   `SxsExploitGuardAdmits` out of `sxs_dll.cpp`.
 
-Not wired yet, and marked `// GAP:` in `guard.cpp`:
-`GuardValidateIndirectCallTarget` (CFG) has no caller because the loader
-does not publish a CFG target bitmap from `GuardCFFunctionTable` (and
-the 4096-target bitmap is too small for real images).
-`GuardCheckStackPivot` has no caller because its hook point is the
-native/NT syscall dispatcher in `kernel/syscall/`. Stack bounds are
-recorded for the PE main thread (`Process::stack`, `user_stack_va`)
-and for Win32 threads (`user_stack_va`, `stack_slot_lo`). Linux
-`clone()` threads run on stacks the caller supplies, with no recorded
-range, and Win32 fibers legitimately move RSP onto heap stacks. A check
-therefore needs a per-task record of the current stack that fiber
-switches update.
-
 ### CFG and stack-pivot enforcement (L08, 2026-12-20)
 
 `hardened` and `strict` rules enforce two more checks, opt-in per image (the default rule is `permissive`). One default applies to system images: a host that lives in the kernel's read-only image and that no rule names gets the stack-pivot check (a rule for it, even `permissive`, overrides this). CFG is not defaulted: missing GuardCF metadata fails closed.
@@ -203,8 +196,13 @@ cost this accepts (an updated binary must be re-approved).
 | Route | Who can use it | When |
 |---|---|---|
 | Answer `a` + Enter at the prompt | an authenticated **admin** session, login gate / lock screen down | Enforce mode, Warn or Deny verdict |
-| `guard except add <sha256>` | `kCapDebug` | any time |
+| `guard except add <sha256>` | an admin line (`RequireAdmin`) | any time |
 | `guard-allow=<sha256>[,...]` boot token | whoever sets the cmdline | boot, unattended |
+
+For a program over 16 MiB the exception is stored only once its imports are
+bound: the guard may ask a second time then, about the names the program really
+got, and only the last answer counts (`GateBoundPeImports`,
+[Driver Domains](Driver-Domains.md)).
 
 The prompt reads raw COM1, the PS/2 ring and a kernel-owned USB / Bluetooth HID capture queue, so who may answer it is checked first
 (`GuardPromptAuthorized` in `kernel/security/guard_boot_policy.h`). With
@@ -218,13 +216,74 @@ cannot approve for a local admin. A drsh (network) admin session gets no
 prompt and a default-deny, since neither console belongs to it. A gate login counts as a COM1 session only if
 every key typed into the gate since it came up came from COM1; mixed
 input is a local session. The owning console is checked again at the
-moment of decision. A USB or Bluetooth HID keyboard answers like the PS/2 one:
-while the prompt is up the HID report handler offers each newly pressed ASCII
-key to `HidConsoleOfferChar` first, and a captured key never reaches the
-shell (`kernel/drivers/input/hid_console.h`). Only one prompt runs at a time; a
+moment of decision. A USB (boot report or NKRO), Bluetooth or virtio keyboard
+answers like the PS/2 one: while the prompt is up the shared delivery step
+(`HidKeyboardDeliverEvent`) offers each newly pressed ASCII key to `HidConsoleOfferChar` first, and a captured key never reaches the
+shell (`kernel/drivers/input/hid_console.h`).
+PS/2 scan codes are captured the
+same way (`Ps2KeyboardCaptureBegin`): the keyboard reader task sees none until
+the prompt ends, and what is still queued then is dropped. A key that was down before and goes up at
+the prompt is released for the programs too; nothing else of what is typed there
+reaches them from a PS/2 keyboard. The pointer does not
+answer the prompt and does not work the desktop behind it either: from the
+prompt's start until the desktop is painted again, the queue that all pointer
+devices share (PS/2, USB, touch, tablet, virtio, Bluetooth, remote desktop)
+takes no packet (`PointerCaptureBegin` in `kernel/drivers/input/ps2mouse.h`).
+No click, drag or wheel turn is lost to the wrong window later: a button let go
+meanwhile is reported when the prompt ends, one pressed meanwhile counts only
+when it is pressed again. Only one prompt runs at a time; a
 second concurrent gate default-denies, so a key typed for the modal on screen
 cannot answer another image. Input buffered before the prompt (PS/2, COM1 and
 HID) is flushed.
+
+An answer counts only while the prompt can be read. The modal is a composed
+frame, painted under the compositor lock by the prompt's task or by whoever
+composes next, and from then on it holds the screen: no window, direct
+framebuffer write, scanout present or pointer move reaches the display until
+it closes (`kernel/security/guard_prompt_screen.h`). A panic screen and the
+login gate outrank it; the gate ends the prompt with a deny. When the display
+changes its mode or the adapter lost the pixels (SVGA II after DPMS), the modal
+is painted again, and keys typed in between do not count. Neither do keys typed
+while DPMS keeps the display dark or in the second after it wakes up: an answer
+belongs to one uninterrupted showing (`GuardPromptScreenEpoch` counts the DPMS
+changes, the lost pixels, the mode changes and the times the prompt lost the
+screen), and each new one starts the quiet second over, also when the prompt
+was painted again before its task looked. If the modal cannot be painted within the 10 s, or a local session has
+no framebuffer, the image is refused. The task only tries for the compositor
+lock and never blocks on it, because a gate can run on the boot task.
+
+A program's spawn or DLL load reaches the gate from a system call, which runs
+with interrupts off. The prompt turns them on for its wait: on the CPU that
+counts the ticks its 10 s would otherwise never pass. Where it must not (a
+spinlock is held, an interrupt frame) the image is refused at once with a log
+line. The broker's password prompt and the Ctrl+Alt+Del screen read the same
+keyboard, so while either is up an image that would need a prompt is refused
+(`GuardPromptHoldOffBegin`), and neither opens while the modal is up. A
+password prompt that falls due then is next: it waits for the one modal that is
+up, and no other opens before it (`GuardPromptHoldOffRaise`). A
+password prompt left open therefore refuses every image that is not clean.
+
+The time a program spends in the prompt is the user's, not the program's.
+Programs from Files, the browser and `peexec` have 10 s of CPU time in all
+(`kTickBudgetSandbox`), as long as the prompt's window, so the wait is charged
+neither to the budget nor to the CPU time that the process reads
+(`sched::ScopedPromptWait`).
+
+A program cannot keep the console with prompt after prompt. When one that a
+program raised ends without an allow (`n`, the timeout, a locked session), no
+program gets another for 30 s (`kProgramPromptQuietTicks`): its images are
+refused unseen, with a line in the serial log. That holds for all programs
+together, because a new process or a changed file would get around a limit per
+process or per digest. Images that the user starts from Files, the Start menu or
+the kernel shell are gated on a kernel task and always get their prompt. An
+allow starts no such period. Limits: a refused program also holds off the
+prompt of another program for those 30 s, and while a modal is up Ctrl+Alt+Del
+is still ignored; it works again when the modal ends, after 10 s at most.
+Pinned by
+`tests/host/test_desktop_compose_screen.cpp`,
+`tests/host/test_guard_prompt_gp.cpp` and, under ThreadSanitizer,
+`tests/host/test_guard_prompt_race.cpp`.
+
 Allow needs a sequence ordinary typing cannot produce: at least 1 s with
 no key at all (from the prompt appearing, and from every key since),
 then a lone `y` or `a`, then Enter with no key in between. Any other key
@@ -234,12 +293,18 @@ checked again at the moment of decision. All of this is pinned by
 `ls -la`, `today`, `say` and `a` early and late.
 
 COM1 is read through `arch::SerialReadByteNonblocking`, the same read the
-serial-input pump and the sealing console use: a line status of 0xFF
-means no UART decodes 0x3F8 (the floating bus; `SerialLsrRxReady` in
+sealing console uses. It takes from the receive ring the UART interrupt fills.
+While the prompt is up it holds a COM1 capture (`arch::SerialRxCaptureBegin` /
+`End`, the serial twin of the HID capture): the shell's input pump gets nothing,
+whether it runs beside the prompt or is itself the prompting task (an image
+started from a COM1 line), and bytes typed before or at the prompt are
+discarded, so an answer never becomes a shell command.
+`tools/test/guard-prompt-serial-smoke.py` answers prompts over COM1.
+A line status of 0xFF means no UART decodes 0x3F8 (the floating bus;
+`SerialLsrRxReady` in
 `kernel/arch/x86_64/serial.h`), so it reports no byte and the receive
 register is never read. A machine without COM1 therefore never feeds the
-prompt a phantom serial byte, and the pump's drain loop still reaches its
-sleep there. Every pass takes one byte from COM1 and one from the PS/2
+prompt a phantom serial byte, and the pump is not started there. Every pass takes one byte from COM1 and one from the PS/2
 ring, so a busy serial line never starves the keyboard, and the console
 that does not own the session is drained and ignored. The pre-prompt
 flush runs until the PS/2 ring is empty (`Ps2KeyboardRawPending`), so a
@@ -262,8 +327,8 @@ being asked.
 ```
 guard                         status, incl. exception count and how many were seeded at boot
 guard except                  list exceptions (unprivileged — an allowlist is configuration, not a secret)
-guard except add <sha256>     add one            (kCapDebug)
-guard except del <index>      revoke one         (kCapDebug)
+guard except add <sha256>     add one            (admin line)
+guard except del <index>      revoke one         (admin line)
 ```
 
 ### Unattended boots
@@ -306,8 +371,10 @@ pinned in `tests/host/test_image_guard_preauth.cpp` (exercising
 authoritative store for the running system.
 
 **On-disk (cross-reboot):** exceptions are also persisted to `GUARD.DAT`
-on the DuetOS-owned FAT32 volume (identified by BPB serial
-`kDuetOsVolumeId` + label "DUETOS"; see [Hardware-Safety](Hardware-Safety.md)).
+on the system volume chosen from the install record (`SYSVOL.DAT`; see
+[FAT32](../filesystem/FAT32.md#system-volume-selection-install-record)).
+When no unique recorded volume exists, disk exceptions are neither loaded
+nor saved.
 The file format is simple binary: raw 32-byte SHA-256 digests
 concatenated, no header. File size is always a multiple of 32.
 
@@ -409,8 +476,8 @@ guard-allow=e6420b2efd342cd736b57fe1570f04cf5d9c6ff4dc095fad2261bc5a1ebdefa8
 ## Can a guest reach any of this?
 
 No, and this is the reviewable signal for the slice. Every route in is
-either a kernel-side console command behind a capability
-(`kCapDebug` for the guard, `kCapNetAdmin` for the firewall), a
+either a kernel-side console command behind a gate
+(an admin line for the guard, `kCapNetAdmin` for the firewall), a
 physical-presence prompt, or a boot token set before any guest exists. A
 PE or ELF has no syscall that adds an exception for itself, so it cannot
 do anything a native DuetOS process could not — the property

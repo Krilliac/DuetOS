@@ -42,9 +42,24 @@ namespace duetos::net::tcp
 inline constexpr u32 kTcbCap = 256;    ///< Max simultaneous TCBs.
 inline constexpr u32 kTcbBuckets = 64; ///< Hash buckets for the lookup table (power of two).
 inline constexpr u32 kListenBacklogMax = 32;
-inline constexpr u32 kReassQueueMax = 8; ///< Out-of-order seg queue depth per TCB.
-inline constexpr u32 kRtxQueueMax = 16;  ///< Retransmit queue depth per TCB.
+/// Separate runs of out-of-order data remembered per TCB. The bytes sit in the receive ring at their final place, so a
+/// run costs 8 bytes however long it is, and adjacent segments merge into one.
+inline constexpr u32 kReassRangesMax = 32;
+inline constexpr u32 kRtxQueueMax = 16; ///< Retransmit queue depth per TCB.
+/// Receive ring a connection starts with. It doubles up to kRcvBufMaxBytes while the reader keeps up with a sender that
+/// is limited by our window. The growth of all connections together stays under kRcvGrowthBudgetBytes, because a remote
+/// peer decides how much of it is used; past the budget a connection simply keeps the ring it has.
 inline constexpr u32 kRcvBufBytes = 32768;
+inline constexpr u32 kRcvBufMaxBytes = 512u * 1024u;
+inline constexpr u32 kRcvBufUnscaledMaxBytes = 65536; ///< All a peer without window scaling can be told about.
+inline constexpr u32 kRcvGrowthBudgetBytes = 8u * 1024u * 1024u;
+inline constexpr u8 kRcvWindowShift = 4; ///< RFC 7323 shift we offer: 65535 << 4 covers kRcvBufMaxBytes.
+static_assert((kRcvBufMaxBytes >> kRcvWindowShift) <= 0xFFFFu);
+/// Bytes one RecvNonblocking call may copy to its caller; bounds the time g_tcb_lock is held with interrupts off. Buffer
+/// growth is the exception: at most four times per connection it moves the bytes in use, up to half of kRcvBufMaxBytes.
+inline constexpr u32 kRecvCopyMaxBytes = 64u * 1024u;
+/// Round-trip guess (100 ms) for receive-buffer growth when neither the handshake nor an ACK gave a sample.
+inline constexpr u32 kDefaultRcvRttTicks = 10;
 inline constexpr u32 kSndBufBytes = 32768;
 inline constexpr u32 kSegmentBytes = 1460; ///< One MSS-sized segment payload buffer.
 inline constexpr u32 kDefaultMss = 1460;
@@ -94,11 +109,13 @@ const char* StateName(State s);
 
 // -------------------------------------------------------------------
 // TcbId — a stable handle into the table. Packs (index | generation)
-// so a stale handle can't accidentally resurrect a freed slot.
+// so a stale handle can't accidentally resurrect a freed slot. A remote
+// peer decides how often a slot is reused, so the generation has 48 bits:
+// it does not come round while the machine runs.
 // 0 is reserved for "no TCB".
 // -------------------------------------------------------------------
 
-using TcbId = u32;
+using TcbId = u64;
 inline constexpr TcbId kInvalidTcbId = 0;
 
 // -------------------------------------------------------------------
@@ -124,14 +141,21 @@ struct Stats
     u64 connects;
     u64 accepts;
     u64 closes;
-    u64 oo_segs;           // out-of-order segments received
-    u64 reass_drops;       // OOO segment dropped (queue full)
-    u64 backlog_drops;     // SYN dropped — listener backlog full
-    u64 timeouts;          // retransmit gave up
-    u64 keepalive_probes;  // keepalive probes sent
-    u64 persist_probes;    // zero-window persist probes sent
-    u64 paws_drops;        // segments dropped by PAWS (RFC 7323)
-    u64 limited_transmits; // RFC 3042 limited-transmit sends
+    u64 oo_segs;          // out-of-order segments received
+    u64 reass_drops;      // OOO segment dropped (queue full)
+    u64 backlog_drops;    // SYN dropped — listener backlog full
+    u64 timeouts;         // retransmit gave up
+    u64 keepalive_probes; // keepalive probes sent
+    u64 persist_probes;   // zero-window persist probes sent
+    u64 paws_drops;       // segments dropped by PAWS (RFC 7323)
+    // Segments dropped before they reach a connection. Some are normal: peers keep sending to our old address after it
+    // changed, and one that rebooted can send an ACK that does not fit. Numbers that keep growing without that point at
+    // a middlebox that rewrites ACK numbers, or at spoofing.
+    u64 dst_not_ours;           // IPv4 destination is not the interface's address
+    u64 ack_missing;            // synchronized state, no ACK flag
+    u64 ack_unacceptable;       // ACK outside RFC 5961's range, or not for our SYN+ACK
+    u64 ack_replies_suppressed; // unacceptable ACK left unanswered, reply cap reached
+    u64 limited_transmits;      // RFC 3042 limited-transmit sends
     u64 tcbs_alive;
 };
 
@@ -195,9 +219,14 @@ i32 Send(TcbId id, const u8* data, u32 len);
 
 /// Non-blocking recv. Pops from the per-TCB delivered RX buffer.
 /// Returns bytes copied; 0 means "peer FIN seen and buffer drained"
-/// (orderly EOF); -1 on dead TCB; -2 on temporarily empty (caller
-/// blocks on RecvWaitQueue and retries).
-i32 RecvNonblocking(TcbId id, u8* out, u32 cap);
+/// (orderly EOF); -1 on dead TCB; -2 on temporarily empty (to block,
+/// loop with RecvWaitSnapshot before the call and StreamWaitPark after).
+///
+/// `peek_at` >= 0 (MSG_PEEK) copies from that many bytes past the read
+/// position and consumes nothing: no window update, and -2 / 0 as above when
+/// no byte lies past it.
+inline constexpr i32 kRecvTake = -1;
+i32 RecvNonblocking(TcbId id, u8* out, u32 cap, i32 peek_at = kRecvTake);
 
 /// Initiate active close. Idempotent. The FIN is queued behind every
 /// byte already accepted by Send (RFC 9293 3.10.4): it goes out once the
@@ -236,6 +265,19 @@ u32 SendFreeBytes(TcbId id);
 /// report orderly EOF after the RX buffer is drained.
 bool PeerClosed(TcbId id);
 
+/// Change tokens for edge-triggered polling. `in` differs from an earlier
+/// sample iff bytes, a FIN or (on a listener) a connection arrived or bytes
+/// were read since; `out` iff bytes were queued by Send or moved out of the
+/// send buffer. `peer_finished`: the peer's FIN arrived or the TCB is gone,
+/// whether or not bytes are still queued.
+struct PollTokens
+{
+    u64 in;
+    u64 out;
+    bool peer_finished;
+};
+PollTokens PollTokensRead(TcbId id);
+
 /// Endpoint accessors. Either out pointer may be null.
 bool GetLocalEndpoint(TcbId id, Ipv4Address* out_ip, u16* out_port);
 bool GetPeerEndpoint(TcbId id, Ipv4Address* out_ip, u16* out_port);
@@ -250,9 +292,31 @@ bool GetLocalEndpointV6(TcbId id, Ipv6Address* out_ip6, u16* out_port);
 bool GetPeerEndpointV6(TcbId id, Ipv6Address* out_ip6, u16* out_port);
 bool IsIpv6(TcbId id);
 
-/// Wait queues for blocking I/O at the socket layer.
-sched::WaitQueue* RecvWaitQueue(TcbId id);
-sched::WaitQueue* SendWaitQueue(TcbId id);
+/// Blocking I/O at the socket layer. Usage, in a loop: take the snapshot, make the non-blocking attempt, re-check any
+/// caller-side condition (socket closed, shut down), then StreamWaitPark. An event that arrives anywhere after the
+/// snapshot makes the park return at once. The pointers name static TCB storage and stay valid after the connection is
+/// gone; the sequence is never reset, so reuse of the slot also ends the wait.
+struct StreamWait
+{
+    sched::WaitQueue* wq;
+    const u64* sequence;
+    u64 observed;
+};
+
+/// False when `id` is dead (the non-blocking attempt reports that too).
+bool RecvWaitSnapshot(TcbId id, StreamWait* out);
+bool SendWaitSnapshot(TcbId id, StreamWait* out);
+
+/// Longest single park. Well under the hung-task threshold (30 s), so a reader of an idle connection is not reported as
+/// a stuck task.
+inline constexpr u64 kStreamParkMaxTicks = 1000;
+
+/// Park for at most min(ticks, kStreamParkMaxTicks). Task context, no locks held. Callers loop on every result except
+/// Cancelled, which means the task is being killed and must unwind.
+sched::WaitQueueBlockResult StreamWaitPark(const StreamWait& wait, u64 ticks);
+
+/// Make every task parked on this connection look again: something outside TCP changed (socket shutdown or close).
+void WakeStreamWaiters(TcbId id);
 
 /// Per-TCB options.
 bool SetNoDelay(TcbId id, bool on);
@@ -269,10 +333,14 @@ bool SetKeepAlive(TcbId id, bool on);
 // IPv4 recv path threads it through so AccECN and classic ECN
 // connections observe every ECN marking. Callers without an ECN-capable
 // network layer leave the default (0 = Not-ECT).
+//
+// `dst_ip` is the destination in the IPv4 header. A segment for any other
+// address than the interface's own (another host, broadcast, multicast, or
+// an interface without an address) is dropped without an answer.
 // -------------------------------------------------------------------
 
-void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len,
-               u8 ip_ecn = 0);
+void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip, Ipv4Address dst_ip, const u8* tcp,
+               u64 tcp_len, u8 ip_ecn = 0);
 
 /// IPv6 TCP RX hook. Called from `Ipv6HandleIncoming` in `net/ipv6.cpp` after
 /// RFC 8200 fixed/extension header parsing, pseudo-header checksum validation,
@@ -281,8 +349,8 @@ void OnSegmentV6(u32 iface_index, const MacAddress& peer_mac, const Ipv6Address&
                  const u8* tcp, u64 tcp_len, u8 ip_ecn = 0);
 
 // -------------------------------------------------------------------
-// Timer tick. The tcp-timer kernel task calls this every kTimerTickMs
-// ms to walk the TCB table for RTO / TIME_WAIT / delack / keepalive.
+// Timer tick. While a connection exists the tcp-timer kernel task calls
+// this every kTimerTickMs ms to walk the TCB table for RTO / TIME_WAIT / delack / keepalive.
 // Exposed for selftests; production wiring is internal.
 // -------------------------------------------------------------------
 

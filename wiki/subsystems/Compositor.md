@@ -65,7 +65,9 @@ and the present hook flushes per compose. See
 
 - `SYS_WIN_CREATE` — `user32!CreateWindowExA/W`
 - `SYS_WIN_SHOW` — `user32!ShowWindow`
-- `SYS_WIN_MSGBOX` — `user32!MessageBoxA/W`
+- `SYS_WIN_MSGBOX` — `user32!MessageBoxA/W`: a `[msgbox]` trace line on the
+  serial console, written only when the caller holds `kCapSerialConsole`. The
+  box itself is an ordinary window that `user32` draws.
 - `SYS_WIN_DESTROY` — `user32!DestroyWindow`
 
 The kernel-side handlers route into the compositor in
@@ -84,13 +86,23 @@ window in the screenshots comes from a real PE issuing
 
 ## Themes
 
-`kernel/drivers/video/theme.cpp` is a flat token table sampled by the
-window registry, taskbar, console, and cursor backing on every
-recompose. See [Graphics Drivers > Themes](../drivers/Graphics-Drivers.md#themes)
+`kernel/drivers/video/theme.cpp` is a flat token table. Painters that
+call `ThemeCurrent()` while drawing (wallpaper, app interiors) follow a
+theme switch by themselves. The window frames, taskbar, menus, popups,
+buttons, console and cursor keep their own copy of the colours and change
+only when `ThemeApplyToAll()` publishes the palette to them. So a switch
+is always `ThemeSet` **and** `ThemeApplyToAll`, the second one under
+`CompositorLock`, followed by a compose. See
+[Graphics Drivers > Themes](../drivers/Graphics-Drivers.md#themes)
 and [Duet Theme Spec](../specifications/Duet-Theme-Spec.md).
 
 `Ctrl+Alt+Y` (or `theme=<name>` on the kernel cmdline / `theme <name>`
-in the kernel shell) hot-swaps every chrome colour.
+in the kernel shell) hot-swaps every chrome colour. `theme <name>` with
+the current theme's name publishes and repaints it again. A theme saved in
+`SESSION.CFG` wins over the cmdline: `SessionRestoreApply` reads it after
+the desktop was built with the boot theme and, when it differs, publishes
+it and composes one frame in the same lock hold. The boot theme's desktop
+is on screen by then, and the publish alone repaints only the pointer.
 
 ## Mouse Wheel
 
@@ -114,7 +126,7 @@ fast-wheel runaway and recomposes after each dispatch.
 
 ## Window Chrome Interactions
 
-The kernel mouse-reader (`kernel/core/main.cpp`) owns every
+The kernel mouse-reader (`kernel/core/boot_tasks.cpp`) owns every
 non-client-area gesture; PE and native windows go through the same
 path. On a press inside a window:
 
@@ -224,9 +236,9 @@ the drag behaves normally.
 
 ## Double-Click
 
-Press-edge double-click detection lives in
-`kernel/core/main.cpp` mouse loop. Fires on two press edges
-within `kDblClickTicks` (50 ticks @ 100 Hz ≈ 500 ms) at the
+Press-edge double-click detection lives in the mouse loop
+(`MouseReaderTask`, `kernel/core/boot_tasks.cpp`). Fires on two press edges
+within `WindowDoubleClickTicks()` (default 50 ticks = 500 ms, configurable) at the
 same pixel on the same HWND. Three independent detectors:
 
 - **PE client area** — posts `WM_LBUTTONDBLCLK` (`0x0203`).
@@ -236,6 +248,18 @@ same pixel on the same HWND. Three independent detectors:
 - **Title bar (any window)** — toggles
   `WindowMaximize` / `WindowRestore`. The detector lives in the
   chrome branch so it short-circuits the drag-start.
+
+A double-click belongs to what its first press hit (`PressSeries`,
+`kernel/drivers/input/press_series.h`). A press that follows another
+one within the double-click time and 8 pixels goes to a window only
+when the one before went to the same window. When the first one was
+taken by a dialog, a menu, a flyout, the taskbar or the sign-in screen,
+the second one does nothing, unless something in front takes it too.
+GAP: only the press is held back from a Windows program; the release
+still arrives there as a `WM_LBUTTONUP` without a button-down.
+A press on a title bar or one of its buttons ends there: the window
+behind a closed window does not get it. Title-bar buttons act on the
+window that is there now, so maximized windows can be closed in a row.
 
 ## Cursor Shapes
 
@@ -276,8 +300,8 @@ blocking entirely.
   `DialogFeedKey` / `DialogFeedChar`; every press_edge goes
   to `DialogOnPress`. Menus, app shortcuts, app routing all
   skipped.
-- `DialogCompose()` — paints a 50% theme-coloured dim over the
-  desktop + a centred 400×140 panel + OK/Cancel buttons. Drawn
+- `DialogCompose()` — paints a 40% dim (27% on light Aurora themes) over the
+  desktop + a centred 400×148 panel + OK/Cancel buttons. Drawn
   from `DesktopCompose` after every other surface so it lands
   above chrome and tooltips.
 
@@ -302,8 +326,8 @@ and fires the callback via `WindowDispatchScroll`; thumb click arms an
 `sb_drag` that follows the cursor through subsequent motion via
 `ScrollbarDragTo` + `WindowDispatchScroll`. Wheel dispatch remains the
 incremental fast path. v1 consumers: Files (FAT32 list), Browser
-(body), HexView (grid), Notification Center. Notes / Help skip the
-scrollbar because their content fits the typical render area.
+(body), HexView (grid), Notification Center, Help. Notes skips the
+scrollbar because its content fits the typical render area.
 
 ## Tooltips
 
@@ -314,6 +338,12 @@ pale-yellow panel near the cursor. State lives in `widget.cpp`
 calls `WidgetTooltipTrack(cx, cy, now_tick)` every packet,
 and `DesktopCompose` calls `WidgetTooltipRender()` after
 chrome but before modal dialogs.
+
+Neither arms nor paints a tooltip for a control that is not topmost at the
+pointer (`OverlaySurfaceAt`, see
+[Input follows the paint order](UI-Toolkit.md#input-follows-the-paint-order)).
+`WidgetTooltipTrack` returns true when a tooltip on the screen has lost its
+control, and the reader composes (`tests/host/test_shell_overlay_guard.cpp`).
 
 ## Window Edge + Corner Resize
 
@@ -340,9 +370,16 @@ different-kind push of the same text DOES land so an operator
 sees an Info→Warning→Error transition. The history is exposed
 via `NotifyHistoryCount()` + `NotifyHistoryGet(idx, out, cap)`
 + `NotifyHistoryGetKind(idx)` + `NotifyHistoryClear()`.
+`NotifyMuteTask(task)` drops what that task shows until it is called with 0:
+the dialog drain mutes itself around the callback of a dialog that a session
+change ended, so the opener's own "cancelled" toast is neither shown to nor
+listed for the next account. A press on a toast takes it down. On the themes
+without the frosted card the toast keeps the theme's banner ink where that
+reaches 4.5:1 on the toast's own fill and takes black or white otherwise
+(`PickReadableInk`), so a plain notice reads on High Contrast's yellow accent.
 Consumers:
 
-- `Ctrl+Shift+N` in `kernel/core/main.cpp` — dumps the ring to
+- `Ctrl+Shift+N` in `kernel/core/boot_tasks.cpp` — dumps the ring to
   the framebuffer console between two banner lines.
 - **Notification Center** (`kernel/apps/notify_center.cpp`) —
   windowed reader. Bindings: J/K Up/Down navigate, PageUp /
@@ -368,7 +405,7 @@ load / rename, trash move, calendar / notes save) ship with
 ## First-Run Welcome
 
 After login completes (post-greeter, post-banner-Console
-write), main.cpp fires a one-shot `NotifyShowFor("Welcome to
+write), boot_tasks.cpp fires a one-shot `NotifyShowFor("Welcome to
 DuetOS - press F1 for shortcuts", 8)` with extended TTL. The
 static gate (`s_welcome_shown`) makes it strictly per-boot;
 TTY mode skips the toast since toasts don't paint there.
@@ -412,7 +449,7 @@ chrome (not type) scales by ≈ 0.53.
 | `taskbar_inset` | 12 | 0 | gap from the screen edge when island |
 | `accent_peer` | `#ffc046` | 0 | second accent — "Win32 PE peer" amber |
 | `aurora_wallpaper` | true | false | six-layer backdrop instead of the flat painter |
-| `glass_alpha` | 148 | 0 | window body / title-bar composite alpha |
+| `glass_alpha` | 148 | 0 | glass alpha of the title bar and of a body without a content painter |
 
 All of them ride `ThemeTactilityEffective()`, so `tactility=off` on the
 cmdline (or `tactility off` at the shell) still yields genuinely flat
@@ -433,30 +470,45 @@ chrome for the debug / screenshot workflow.
   fade reads as a generic gradient.
 - **Sheen hairline.** 1-px white line on the very top edge, fading to
   nothing at both ends, approximated with 16 constant-alpha segments.
-- **Glass body.** With `glass_alpha` set, the body and title bar are
-  `FramebufferBlendFill`ed over the compose surface rather than stamped
-  opaque, so the wallpaper's glow reads through the chrome. Windows are
-  already drawn back-to-front, so an overlapping sibling shows through
-  too. The title bar runs denser than the body (`a + (255-a)/2`) so a
-  13-px title still reads. Corners are cut by splitting the blend into
-  a full-width band plus an inset cap — `BlendFill` is square and
-  `FillRoundRect` is opaque, and at radius 8 a single inset is within a
-  pixel of the true arc.
-  **GAP:** no backdrop blur. The design's 36-px blur-behind would need
-  a cached per-window box blur of the compose surface
-  (`IMPLEMENTATION.md` §4 "full version"); the glass tints but does not
-  frost.
+- **Glass body.** With `glass_alpha` set, the title bar of every window
+  and the body of a window **without** a content painter are frosted,
+  each in its own way, so the wallpaper and lower windows read through
+  as a soft glow:
+  - body: `FramebufferApplyBackdropBlur` with radius 4 and one pass,
+    tinted with the client colour at `glass_alpha`;
+  - title bar: radius 5 and two passes, tinted with the lightened
+    desktop colour (`LightenRgb(desktop_bg, 10)`, not a per-role hue)
+    at the denser `a + (255-a)/3`, so a 13-px title still reads.
+
+  On the Aero themes the shell's glass mode decides instead:
+  `Preblurred` blits the pre-blurred wallpaper under the Aero tint
+  (window colour for the body, title-bar colour for the bar) when one
+  is cached and falls back to the live blur when not, and
+  `Solid` paints both opaque, the body as a flat fill and the title bar
+  as a gradient.
+  A window **with** a content painter (`content_fn`, every kernel app)
+  gets a solid `colour_client` body on every theme, rounded by
+  `FramebufferFillRoundRect`: a painter need not cover the client area
+  (Settings paints its right half and lets button widgets stand on the
+  body), and a body blended without blur showed the sharp text of the
+  window behind between the widgets. `WindowSetOpacity` still blends the
+  finished window toward the desktop colour once.
+  `tests/host/test_window_solid_body.cpp` pins all three.
+- **Button label ink.** `PaintButton` keeps the theme's label colour
+  when it reads at 4.5:1 (WCAG AA) on both ends of the button face as
+  painted; otherwise `PickReadableInk` (`contrast.h`, the contrast ratio
+  in integer maths) takes the better of dark slate and white, or black
+  on a mid-tone accent where neither reaches it.
+  `tests/host/test_button_ink_contrast.cpp` checks every theme in the
+  normal, hovered and pressed state.
 - **Rounded corners are punched, not painted.** The chrome rounds the
   body, then the display list and `content_fn` fill the client rect
-  square and square the corners straight back off. After all content
-  lands, `AuroraWallpaperRestoreCorners` replays the exact wallpaper
-  pixels outside each corner arc from the cached backdrop — the cache
-  is what makes this exact rather than a flat-colour punch, since
-  `FramebufferReadPixel` cannot see the compose surface. Skipped on
-  maximized windows.
-  **GAP:** the replay is of the *wallpaper*, so a corner overlapping a
-  lower window shows wallpaper rather than that window (~14 px per
-  corner at radius 8).
+  square and square the corners straight back off. So the pixels under
+  each corner are captured before chrome is painted
+  (`FramebufferCaptureCornerUnderlay`) and restored after content
+  (`FramebufferRestoreCornerUnderlay`), and a lower window shows
+  through. `AuroraWallpaperRestoreCorners` is the fallback when the
+  capture fails. Skipped on maximized windows.
 - **No seam.** On glass the title/client divider and the inner client
   highlight are suppressed: the design's window is one continuous
   surface, and those two lines are what made the title strip read as a
@@ -480,12 +532,14 @@ painter can express. `AuroraWallpaperPaint` builds it:
 1. `linear-gradient(158deg, --bg-2, --bg-1 52%, --bg-0)`
 2. three radial accent blobs (teal 74%/20%, amber 16%/86%, teal 22%/14%)
 3. a 32-px hairline grid under a radial mask
-4. the hex-dump band — `((r*40+c)*1103515245+12345) & 0xff`, 24 bytes a
-   row, under a 105° linear mask
+4. the hex-dump band — **not painted**. It ran down the left side in the
+   8x8 font, under the desktop icons, and read as stray debug text rather
+   than a motif (see Design-Decisions, "Duet start menu, popup restyle,
+   island dock surface, no frame rate in the chrome, no hex band")
 5. the counter-rotating arcs watermark at 56% / 46%
 6. the vignette
 
-Layers 1–4 and 6 are static for a given (geometry, palette) pair and
+Layers 1–3 and 6 are static for a given (geometry, palette) pair and
 cost roughly 800 k per-pixel blends, so they are generated once into a
 cached full-screen surface (`AllocateContiguousFrames`, ~3 MB at
 1024 × 768) and blitted per compose; `DesktopCompose` skips its own
@@ -533,6 +587,18 @@ proportional TTF caption fits "Task Manager"; the fixed 8-px bitmap
 caption the flat palettes use does not, and an untruncated label ran
 into the next column's.
 
+When the caption is the 8x8 font (`!ChromeTextUsesTtf()`) the name is
+drawn with `FramebufferDrawStringTransparent`: a one-pixel outline of the
+opposite pole on all eight neighbours, then the ink, once. The outline
+makes the name independent of what the wallpaper painted there (white on
+Duet Classic's teal was 3.97:1 with a shadow on two sides only); a second
+ink pass for bold closed the counters of M and n. Nothing opaque is
+painted behind it; `ChromeTextDraw` would stamp a cell behind every
+glyph, and a bar under each name read as four selected icons. Only the
+hovered icon gets a bar: the accent, 12 px high with 4 px at each end,
+and the on-accent ink (`QuickInkOnAccent`). Pinned by
+`tests/host/test_desktop_icon_labels.cpp`.
+
 Aurora tiles are 40 × 40 at radius 10: a translucent accent wash
 (`accent` 30% → 8%) under a white gloss dome (.30 → .06, gone by 52% of
 the tile), an accent border, and the glyph stroked in the accent rather
@@ -555,8 +621,11 @@ reserve. It now carries the three reference panels:
   runs at 1 Hz at best, so a sweeping second hand would claim a
   freshness the reading does not have.
 - **Kernel:** the scheduler-owned 1 Hz sample ring feeds a 46-px CPU
-  sparkline plus live/sleep/blocked/context-switch/FPS rows. FPS reuses
-  the compositor render-stat sampler instead of inventing a second rate.
+  sparkline plus cpu / ram / live / sleep / blocked / context-switch
+  rows, with the uptime (`FormatUptime`, `shell_stats_text.h`) beside the
+  sparkline. That slot showed frames per second until 2026-12-21; the
+  desktop repaints on change, so the honest idle reading was 0.4 to 7 FPS
+  and it looked like a failing machine.
 - **ABI peers:** the same scheduler sample carries process buckets for
   native, Win32 PE and Linux peers. The scheduler maintains one counted
   task representative per process so compositor paint can read the
@@ -596,14 +665,41 @@ Per `README.md` §10 the island's content is different from the strip's:
   has no framebuffer equivalent, so the halo is a hard 1-px accent
   ring);
 - START drops its label and paints the arcs mark alone at 44 px;
-- the right-hand reserve is 270 px, not 400 — the island's cells pack
+- the right-hand reserve is `RightReserve()` in `taskbar.cpp` (353 px
+  with the stats pill), not the strip's 460 — the island's cells pack
   tighter than the strip's.
 
-The right-hand stats pill now matches the README shape: CPU percent,
-a 52-px sparkline from the scheduler sample ring, FPS from
-`RenderFpsSample`, and the clock/date card. The scheduler-owned ring is
-shared with the desktop gadget column so the two surfaces report the
-same CPU answer.
+The right-hand stats pill carries CPU percent, a 52-px sparkline from
+the scheduler sample ring, and memory in use (`MEM nn%`,
+`MemoryUsedPercent` over `TopStripTelemetryRead`, the figures
+`UiTickerTask` takes once a second: `mm::SystemMemoryStatsRead` walks the
+whole heap under its lock, so nothing that paints calls it). The scheduler-owned
+ring is shared with the desktop gadget column so the two surfaces report
+the same CPU answer. The pill's right half was the README's "fps" until
+2026-12-21: a true number (`RenderFpsSample`) that reads as a fault on a
+compositor that only repaints on change. No chrome surface shows a frame
+rate now; `gfx stats` in the shell keeps the frame counters and prints
+the present rate since the previous reading (the sampler's one
+remaining caller).
+
+The island's surface treatment follows its rounded outline
+(`taskbar_island.h`, shared with `tests/host/test_shell_chrome_layout.cpp`):
+
+- **Shadow.** `RenderSoftShadowRounded` around the island's own rect with
+  the island's corner radius (bloom 14 px, two thirds of the theme's active
+  shadow opacity). It was a 6-px rectangle above the bar's bounding box,
+  which showed as a detached dark strip over the rounded top edge. The
+  full-width strip keeps the upward 6-px lift.
+- **Gloss.** Each row of the wash is clipped by `TaskbarIslandInnerSpan`
+  to the pixels inside the corner arc and the border, and its alpha follows
+  `TaskbarIslandGlossAlpha` (full at the top, a fifth at 44% of the height,
+  gone by 52%). It was a band inset a full radius from each end with a hard
+  terminator at half height: a square strip on a round surface.
+- **Icons.** App buttons, the search magnifier and the network / volume
+  tray cells draw from the shared set in `shell_icons.{h,cpp}`: 2-px
+  anti-aliased strokes on a 16-unit grid, the same glyphs the Duet start
+  menu uses. The earlier glyphs were 10-px drawings of 1-px rects and lines
+  scaled into a 16-px box.
 
 Together those put the island near the reference's ~65% of screen
 width. Hit rects follow the painted geometry, so click dispatch is
@@ -611,7 +707,7 @@ unchanged.
 
 The island's middle then gained the two cells §10 calls for:
 
-- **Search pill** (132 × 22, radius 10) between START and the app
+- **Search pill** (168 × 22, radius 10) between START and the app
   buttons: a sheer well, a magnifier mark and a dim "Search" prompt.
   It is a launcher affordance, not a query box — clicking it opens the
   Start menu, and it accepts no typed input. Carries a `// GAP:` marker
@@ -685,10 +781,14 @@ Two properties keep it honest:
 - **Relative to the surface.** The framebuffer has no per-pixel alpha
   and `FramebufferDrawString` stamps an opaque cell behind every
   glyph, so a zebra row cannot be a live blend. `AppPaletteFor(body)`
-  resolves every token against the app's own client fill — and, when
-  the theme publishes `glass_alpha`, first flattens that fill over
-  `desktop_bg` so the app's opaque interior seams into its own glass
-  chrome instead of stamping a darker patch inside it. The ink ramp
+  resolves every token against the app's own client fill as it is.
+  The body of an app window is that same solid colour on every theme,
+  so a panel an app fills with `body` (or with
+  `ResolveAppThemeSurface(...).bg`, `apps/settings.h`) meets the window
+  body without a seam; `tests/host/test_app_surface_solid_body.cpp`
+  pins this for every theme and window role. Neither function blends
+  the fill over `desktop_bg` any more: that was right only while the
+  body itself was blended. The ink ramp
   inverts when the surface is light (Notes' cream paper, the whole
   DuetLight family).
 
@@ -700,6 +800,13 @@ collapse without a boot.
 sentinel through the same palette: a `--recess` chip with muted ink
 under Aurora, the historical role-title hue under the flat palettes.
 That is what quiets the app toolbars that never opted in individually.
+
+`AppToolbar` paints inside its own rectangle: the fill, then a 1 px rule
+on its last row. It casts no shadow (a soft shadow paints only outside
+the rect it is given, so it darkened the title bar above the toolbar and
+the app body below it). The rule is the palette's `line` on the Aurora
+themes and `window_border` on the bitmap themes, never the accent.
+Pinned on all twelve palettes by `tests/host/test_app_toolbar_paint.cpp`.
 
 ### Bitmap font lowercase
 
@@ -727,6 +834,16 @@ over dst" + `ScaleAlpha(argb, scale)` modulator. Pure - no kernel
 deps - so `tests/host/test_blend.cpp` exercises the rounding +
 fast-path math without a QEMU boot.
 
+**Row loops** over RAM surfaces live in
+`kernel/drivers/video/blend_rows.{h,cpp}`: blend fill, per-pixel-alpha
+blend, copy, and the box blur behind glass. They run SSE2 or AVX2 rows
+inside [kernel vector sections](../kernel/Scheduler.md#kernel-vector-sections)
+and fall back to one pixel at a time for small areas and where no section
+can be had. Every path gives the pixels of `BlendOver` bit for bit
+(`tests/host/test_blend.cpp`). The live framebuffer gets 16-byte stores at
+most. `bench blend` measures the loops; the `compose time us` line of
+`gfx stats` shows what one compose costs.
+
 **Atlas-based shadow renderer** lives in
 `kernel/drivers/video/shadow.{h,cpp}`. Reads the 32 x 32
 quadratic-falloff atlas baked at configure time
@@ -734,8 +851,13 @@ quadratic-falloff atlas baked at configure time
 and paints a 9-slice soft shadow OUTSIDE the rect.
 `RenderSoftShadow(x, y, w, h, radius, opacity, colour)` for the
 basic case; `RenderSoftShadowWithStroke(...)` adds the 1-px inner
-accent stroke for focus glow. Radius clamps to [8, 48]; opacity
-== 0 is a no-op.
+accent stroke for focus glow. Radius clamps to [4, 48]; opacity
+== 0 is a no-op. The rect is always the object that casts the
+shadow, never a strip beside it: only what lies outside the rect is
+painted. A shadow that falls to one side goes through
+`RenderShadowProfile` (`offset_y`), which fills the rows the offset
+uncovers at the ring's inner strength
+(`tests/host/test_shadow_no_gap.cpp`).
 
 **Framebuffer alpha primitives** in
 `kernel/drivers/video/framebuffer.{h,cpp}` route Porter-Duff blends
@@ -779,9 +901,10 @@ tactility-aware paint path consults.
 - `SnapPreviewCompose` (widget.cpp): accent-coloured 16-px halo
   added under the existing 25% translucent fill so the snap target
   reads as "the window will hover here".
-- `TaskbarRedraw` (taskbar.cpp): 6-px shadow bleeds upward from
-  the strip's top edge (the bar floats above the desktop, not
-  pasted onto it); per-tab hover wash + 8-px soft shadow under
+- `TaskbarRedraw` (taskbar.cpp): the bar casts its own shadow
+  through `DrawTaskbarShadow` (bloom 8 for a full-width bar, bloom
+  14 following the corners for the island; the bar floats above the
+  desktop, not pasted onto it); per-tab hover wash + 8-px soft shadow under
   the hovered tab via `CursorPosition()` hit-test.
 - `MenuRedraw` (menu.cpp): swap from strip-shadow to atlas-shadow
   for the menu panel itself (radius 12 — proportional to the
@@ -789,9 +912,9 @@ tactility-aware paint path consults.
 - `WindowPaintFocusGlow(x, y, w, h, is_pe_window)`: available for
   focused-input + button paint paths; Win32-role windows force
   the accent to amber so the dual-accent identity reads
-  consistently across themes. Not yet wired into a caller — the
-  call site lands with whichever focus-aware widget needs it
-  first.
+  consistently across themes. Used by push buttons, dialog buttons
+  and the dialog input box, `FieldFramePaint` text fields and the
+  Move/Size HUD.
 
 **Self-tests** run from `boot_bringup.cpp` after the existing
 ThemeSelfTest:
@@ -845,24 +968,76 @@ Overlays (phase ticker, login card, desktop chrome) paint on top
 without recomposing the backdrop — the arcs centroid at (512, 384)
 never moves between scenes.
 
-**Ambient motion** (~15 FPS via WinTimerTickerTask): arcs rotate ±5° / 60s
-(via `FramebufferStrokeArcFloat` for sub-degree smoothness), soft pulse
-glow (8s breath via smoothstep), topo curves drift 1 px/s horizontally
-(theme-tinted via the new `SvgRender(..., tint_argb)` parameter), login
-clock refreshes on minute roll. Gated by `Theme::motion_intensity` (new
-field) and the existing `tactility_enabled` master gate — HighContrast
-opts out entirely; Classic runs at 30% intensity; others run full.
-Runtime override via `motion=on|off|auto` cmdline (mirrors Pass A's
-`tactility=` pattern, with `tactility_enabled` as the unbypassable
-master gate).
+**Ambient motion** is off on the desktop by default: the wallpaper is
+still, because moving it costs a full compose per frame. With
+`motion=on` on the kernel command line the win-timer thread calls
+`WallpaperTick` at 25 FPS: a soft pulse glow (6 s breath via smoothstep)
+and the topo curves, which drift 15 px/s (theme-tinted via the
+`SvgRender(..., tint_argb)` parameter). The phases come from the clock, so
+the speed does not depend on the frame rate. There is no in-between rate:
+motion is smooth or absent.
+
+`WallpaperTick` returns whether the wallpaper on screen shows any of this,
+and win-timer composes only then. The cached Aurora backdrop does not, so on
+the Aurora and Aero themes `motion=on` costs no compose and marks no region
+as damaged. The arcs do not move: they used to rock by ±5°, which showed as
+jumps of about 11 px at the outer ring, so they are drawn at a fixed angle
+with the anti-aliased integer `FramebufferStrokeArc` (see
+[Glyph Cache and Anti-Aliased Strokes](#glyph-cache-and-anti-aliased-strokes)).
+
+The boot splash ticks the same phases once per boot stage under
+`motion=auto`, scaled by `Theme::motion_intensity`. `tactility_enabled`
+stays the unbypassable master gate (HighContrast never moves); `motion=off`
+also stills the splash.
+
+### Periodic work: elapsed ticks, not passes
+
+Two kernel threads drive everything on the desktop that changes without
+input. Both sleep a varying number of ticks and can be late by a compose,
+so nothing they call may count calls. Every period is an absolute due
+tick; the arithmetic is in `kernel/drivers/video/ui_cadence.h`.
+
+| Thread | Runs | Drives |
+|---|---|---|
+| `win-timer` | at the earliest deadline of `WindowCadenceNextDue`, at most 1 s apart | `WM_TIMER`, window tweens, quake-console slide, tooltip delay, caret blink, `motion=on` wallpaper, the countdown and return of a resolution on trial (`SettingsDisplayTrialNextDue`) |
+| `ui-ticker` | a 1 Hz pass at a fixed phase; 50 ms slices while the Browser is visible | telemetry, log / session flush, health polls, display hot-plug, `BrowserTick`, periodic window repaints, toast expiry, narrator caption |
+
+- **`WM_TIMER`.** `WindowTimerTick(now)` posts when the due tick is
+  reached and moves it on by whole periods: no drift from late passes, one
+  message after a stall. `GuiMessagePostTimer` keeps at most one
+  `WM_TIMER` per timer in the queue, as on Windows.
+- **Toasts and captions.** Both ask whether the frame on screen still
+  shows something that is over (`NotifyNeedsCompose`,
+  `UiNarrationCaptionNeedsCompose`), so a pass that was held up for longer
+  than a toast lives still erases it.
+- **Wake-up.** Arming a timer, tween, tooltip or caret under the
+  compositor lock records a kick (code outside `widget.cpp` that adds a
+  deadline calls `WindowCadenceKick`); `CompositorUnlock` wakes `win-timer`
+  after dropping the lock. An idle desktop costs one wake-up a second.
+- **Caret.** `DesktopCompose` saves the pixels below the caret;
+  `WindowCaretTick` flips it by writing only those pixels. It falls back to
+  a compose when the caret moved, is covered, or is under the pointer.
+- **Pointer.** `win-timer` composes without `CursorHide`:
+  `CursorOverlayInCompose` puts the pointer into the frame and takes its
+  backing pixels from that frame. Hiding it first publishes a frame without
+  a pointer, which at 25 FPS makes it vanish most of the time.
+- **Live windows.** A window whose content follows the clock calls
+  `WindowSetRepaintPeriod(handle, 1000)` in its init (Clock, Task Manager,
+  System Monitor, Kernel Log, Network, Debugger, Settings, About, Gfx
+  Demo). The ui-ticker composes while such a window is visible; there is no
+  list of app names.
+- **Toasts** end at a tick deadline, whatever composes in between.
+- **Narrator caption.** `UiNarrationCaptionNeedsCompose` compares the
+  caption that is due now with the one in the last frame. The ui-ticker
+  composes when they differ, so a caption appears and goes within a second
+  of its time and costs at most two composes.
+- **Network panel.** The ui-ticker composes each pass while it is open.
 
 **Files:**
 
 - `kernel/drivers/video/splash.{h,cpp}` (new) — boot splash module
-- `kernel/drivers/video/wallpaper.cpp` — adds `WallpaperTick()`, three
-  motion math helpers, motion threading into arcs + topo paint
-- `kernel/drivers/video/framebuffer.{h,cpp}` — `FramebufferStrokeArcFloat`
-  variant for sub-degree rotation
+- `kernel/drivers/video/wallpaper.cpp` — adds `WallpaperTick()`, the pulse
+  and drift math helpers, motion threading into the arcs' colour + topo paint
 - `kernel/drivers/video/svg.{h,cpp}` — optional `tint_argb` parameter
   on `SvgRender` for topo pulse-breath
 - `kernel/drivers/video/theme.{h,cpp}` — `motion_intensity` field +
@@ -897,7 +1072,7 @@ directly to keep cell width predictable.
 | Role | TTF px | Bitmap scale | Surfaces |
 |---|---|---|---|
 | Display | 72 | 8 (64 px) | Login clock, hero numerals |
-| Title | 16 | 2 (16 px) | Window titlebars, dialog titles, login card name, taskbar clock |
+| Title | 13 | 2 (16 px) | Window titlebars, dialog titles, login card name, taskbar clock |
 | Body | 13 | 1 (8 px) | Menu rows, button labels, dialog body, tile labels, password echo |
 | Caption | 11 | 1 (8 px) | Hints, status, date, splash phase ticker, settings hints, taskbar date |
 
@@ -910,8 +1085,8 @@ the bold font failed to load).
 
 `Theme::font_kind` determines path:
 
-- **TTF themes** (`Duet`, `DuetLight`, `DuetSoft`, `DuetDeep`,
-  `DuetMono`): all roles use Liberation Sans Regular + Bold companion.
+- **TTF themes** (`Duet`, `DuetLight`, `DuetBlue`, `DuetViolet`,
+  `DuetGreen`, `DuetAero`, `DuetAeroLight`): all roles use Liberation Sans Regular + Bold companion.
 - **Bitmap themes** (`Classic`, `Slate10`, `Amber`, `HighContrast`,
   `DuetClassic`): roles map to integer-scaled 8×8.
 
@@ -931,8 +1106,10 @@ Verify via:
 
 - `tools/test/boot-log-analyze.sh <log>` — Pass C section reports
   `chrome-text=N umbrella=N` + bold-font status.
-- `tools/test/tactility-screenshot-matrix.sh --typography` — 10 themes
-  × 3 surfaces reference set.
+- `tools/test/tactility-screenshot-matrix.sh --typography --all` — 3
+  surfaces × 10 themes = 30 PPMs. Without `--all` it captures only the
+  default theme (3 PPMs). `duetaero` and `duetaerolight` are not in the
+  script's `ALL_THEMES`; pass them with `--theme`.
 - `tools/test/pass-c-soak.sh` — 30 s sustained-load regression guard.
 
 ### API Summary
@@ -944,6 +1121,127 @@ u32 h = ChromeTextRoleHeight(role);                 // pixel height
 ```
 
 See `kernel/drivers/video/chrome_text.h` for the full declaration set.
+
+## Glyph Cache and Anti-Aliased Strokes
+
+### Glyph cache (`glyph_cache.{h,cpp}`, used by `ttf_raster.cpp`)
+
+The desktop is recomposed in full for every update, and every TTF string
+on it is drawn again each time. Rasterising a glyph means decoding its
+outline, flattening the curves and scan-converting at 8 sub-scanlines per
+row with every edge tested on every sub-scanline. The cache keeps the
+finished 8-bit coverage bitmap, so a glyph is rasterised once and blitted
+after that.
+
+- **Key:** the face (address and length of its font bytes), the pixel
+  height and the glyph index. The rasteriser places glyphs on whole
+  pixels, so there is no sub-pixel phase in the key; a rasteriser that
+  gains one must add it.
+- **Memory:** fixed, static, about 1.1 MiB of `.bss`: a 1 MiB arena of
+  coverage bytes used as a ring, 2048 entry records and a hash index.
+  Nothing is allocated. When a new bitmap does not fit, the oldest
+  entries are dropped first. Any bitmap the rasteriser can produce
+  (up to 128 x 128) is cacheable, including the 72 px Display role.
+- **Fonts loaded again:** every `TtfChromeFontSet` / `TtfChromeBoldSet` /
+  `TtfChromeFallbackAdd` / `TtfChromeFallbackClear` bumps
+  `TtfChromeFontGeneration()`. The next draw sees the change and drops the
+  whole cache, so a font loaded into the same storage as an older one is
+  never drawn from the older one's entries.
+- **Contexts:** text is drawn under `CompositorLock()`, and that lock is
+  what makes it safe: the rasteriser has one unprotected scratch (points,
+  edges, coverage). The cache takes no lock and never waits. A draw claims
+  it with one atomic exchange; a draw that cannot rasterises into the
+  scratch exactly as before the cache existed and neither reads nor
+  changes the cache. That covers a draw which interrupts another and never
+  returns to it: a panic in the middle of a compose.
+  It does **not** cover two contexts drawing text at the same moment
+  without the lock. They overwrite each other's scratch and can read past
+  it, and the owner copies what the scratch holds into the cache, where a
+  damaged glyph stays until fonts are registered again. The boot splash
+  and the first login paint do run without the lock, before the UI tasks
+  exist. The BSOD and the TTY console draw with the 8x8 ROM font and never
+  reach the TTF code.
+- **Output** is byte-identical with and without the cache
+  (`tests/host/test_glyph_cache.cpp`, every role size, both weights, the
+  fallback faces).
+- **Counters:** `gfx stats` prints glyphs drawn, glyphs rasterised, edge
+  tests, and the cache's hits / misses / evictions / clears / bypasses
+  and fill. Divide a delta by the `frames composed` delta for the cost of
+  one compose.
+
+Measured in QEMU at 1024x768 on the idle Duet desktop with the Terminal
+open, over 30 s (two `gfx stats` readings):
+
+| per compose | before | after |
+|---|---|---|
+| glyphs drawn | 279 | 279 |
+| glyphs rasterised | 261 | 0.12 (3 in 26 composes) |
+| edge tests | 1,176,086 | 939 |
+
+After the change the cache held 104 glyphs in 10,692 bytes, with a hit
+rate of 99.96 % over the window.
+
+### Anti-aliased strokes (`aa_stroke.h`)
+
+Two integer rasterisers share one rule: a pixel's coverage is how far its
+centre lies inside the stroke, ramped from 0 to full over one pixel. It
+is the rule the rounded-rect and circle helpers in `framebuffer.h` use.
+No floating point anywhere; each reports the pixels it touches through a
+callback, so the hosted tests run the same code as the kernel.
+
+- **`FramebufferDrawLine`** — horizontal and vertical lines are a crisp
+  opaque run, as before. Every other slope goes through `AaStrokeLine`.
+  The previous Wu loop has no fractional part to work with at exactly
+  45 degrees and drew a hard staircase there, which is the angle of the
+  window close X, the browser chevrons and arrows, and the top-strip
+  diamond.
+- **`FramebufferStrokePath`** — sloped pieces are anti-aliased with round
+  caps at their true thickness (the old square stamps were hard-edged and
+  up to 41 % too wide on a diagonal). Axis-aligned pieces keep the same
+  crisp rectangle as before.
+- **`FramebufferStrokeArc`** — walks only the span of each row that the
+  ring crosses instead of the whole bounding box, and uses a division in
+  place of a square root for the distance on large radii. A very short
+  arc no longer leaves a mark on the far side of the circle, and an almost
+  closed one no longer gets a notch there. The double-precision
+  `FramebufferStrokeArcFloat`, which plotted hard pixels, is gone; the
+  wallpaper's arcs use the integer primitive.
+- The Settings theme check mark is four lines instead of twelve
+  hand-placed pixels.
+
+### Text fields (`field_frame.{h,cpp}`)
+
+`FieldFramePaint` draws a single-line field's body and outline. When the
+theme draws a focus ring (`WindowPaintFocusGlow`, rounded with
+`Theme::window_radius`), the body and the resting border are rounded with
+the same radius, so the body's corners stay inside the ring and the field
+has one outline with and without focus. Themes without a ring keep a
+square field with a 2 px outline for focus. Callers: the login password
+field and `AppInput`.
+
+### Soft-shadow seams (`shadow.cpp`)
+
+The straight edge strips and the corner pieces take their falloff from one
+expression (`EdgeFalloffAlpha`: the atlas edge profile, stretched to the
+bloom radius, bilinear-filtered). Before, the strips took the nearest
+atlas texel while the corners filtered, and the falloff stepped by 10 to
+14 of 255 levels at the seam for any bloom radius that does not divide
+the 32-texel atlas evenly.
+
+### Tests
+
+| Host test | Covers |
+|---|---|
+| `glyph_cache` | cache through the text entry points with the real fonts; a draw nested inside another stays off the cache |
+| `glyph_cache_unit` | the cache alone: bounds, eviction order, exact bytes across arena wraps |
+| `aa_line_pixels` | `FramebufferDrawLine` / `FramebufferStrokePath` pixels |
+| `aa_arc_pixels` | `FramebufferStrokeArc` against a floating-point model, far-side marks, wallpaper arcs |
+| `field_frame_corners` | `AppInput` body and outline against the focus ring |
+| `shadow_edge_join` | `RenderSoftShadow` / `RenderSoftShadowRounded` seams, overlap, clipping |
+| `wallpaper_tick_damage` | what `WallpaperTick` reports and marks, per wallpaper |
+
+The line, arc, shadow and wallpaper-tick tests compile the production
+function bodies against an in-memory surface.
 
 ## App Widgets (Pass D)
 
@@ -987,9 +1285,11 @@ compose pass.
 The compositor owns a single global popup menu primitive
 (`kernel/drivers/video/menu.{h,cpp}`) used by:
 
-- **Native menus**: Start menu, desktop right-click,
-  per-window right-click, title-bar (NC) right-click system
-  menu, and the Files-app per-row context menu.
+- **Native menus**: desktop right-click, taskbar and taskbar-tab
+  right-click, per-window right-click, title-bar (NC) right-click system
+  menu, and the Files-app per-row context menu. The Start menu is not
+  one of them any more: it is a separate overlay
+  ([Start Menu](../kernel/Start-Menu.md)).
 - **PE TrackPopupMenu**: USER32's `TrackPopupMenu` /
   `TrackPopupMenuEx` marshal the userland HMENU into a fixed
   request struct and issue `SYS_WIN_TRACK_POPUP` (173). The
@@ -1010,7 +1310,33 @@ Capabilities of the primitive:
 - Per-item flags: `kMenuItemFlagDisabled`, `kMenuItemFlagChecked`,
   `kMenuItemFlagSubmenu`, `kMenuItemFlagSeparator`.
 
-Right-click dispatch in the mouse-reader (`kernel/core/main.cpp`):
+Look and geometry (`menu_layout.h`, shared with
+`tests/host/test_shell_chrome_layout.cpp`):
+
+- A panel is 240 px wide with 5 px of padding above the first and below
+  the last row. Text rows are 28 px; a separator is a 9 px row with a
+  hairline, so a row's top is a running sum (`MenuRowTop`), and paint and
+  hit-test both go through it.
+- Corners follow the theme: `MenuCornerRadius(Theme::surface_radius)`,
+  capped at 10 px, square on the flat palettes. The shadow is
+  `RenderSoftShadowRounded` with the same radius.
+- Labels are centred on the font's cap height (`ChromeTextCenterY`,
+  `chrome_text_layout.h`), which reads the cap height from the chrome
+  font's own `H`. The old fixed 7 px offset under a 13 px TTF baseline put
+  the text on the row separators.
+- Kernel-authored labels are sentence case. Text after a TAB in a label
+  (`"Copy\tCtrl+C"`, the Win32 accelerator convention) is the row's
+  shortcut, drawn right-aligned in muted ink; only chords that do exactly
+  what the row does are listed. A label wider than its row ends in `..`.
+- Row states: hover (accent wash plus outline on rounded palettes, the
+  solid accent bar on flat ones, ink chosen for contrast), disabled (dim
+  ink, no hover), submenu (a chevron; the row stays lit while its child
+  panel is open), checked (a check mark in a gutter the panel reserves
+  only when a row is checked).
+- A submenu opens beside its parent row, tucked 4 px under the parent's
+  edge, and flips to the parent's left when the right side has no room.
+
+Right-click dispatch in the mouse-reader (`kernel/core/boot_tasks.cpp`):
 
 | Cursor target | Menu opened |
 |---|---|
@@ -1018,7 +1344,7 @@ Right-click dispatch in the mouse-reader (`kernel/core/main.cpp`):
 | Body of a kernel-app window | Enriched window menu (Raise + Min/Max/Restore/Close) |
 | Body of a PE window | No kernel menu — `WM_CONTEXTMENU` (0x007B) is posted to the PE |
 | Body of the Files app | Per-row context menu tuned to the active mode (FAT32: Open / Rename / Delete / Properties / Refresh / New File / New Folder; DuetFS: Open / Properties / Refresh; Trash: Open / Restore / Delete Forever / Properties / Refresh; Ramfs: Open / Delete (disabled) / Properties / Refresh) |
-| Desktop background | Desktop menu (Help / About / Cycle / List / TTY) |
+| Desktop background | Desktop menu (Terminal / Files / Notes / Settings / Cycle Theme / Show Desktop / Screenshot / On-Screen Keyboard) |
 
 PE apps process `WM_CONTEXTMENU` in their `WndProc` — `wparam` is
 the receiving HWND, `lparam` packs screen X/Y. They typically
@@ -1029,7 +1355,7 @@ Action-id allocation:
 
 | Range | Owner |
 |---|---|
-| 1–6 | Desktop menu |
+| 1–9 | General desktop actions (About, Cycle windows, List windows, Ping console, TTY, Help, New text file, Refresh, Show desktop) |
 | 10–11 | Window menu (Raise / Close legacy) |
 | 20–25 | System menu (NC) — Restore / Move / Size / Min / Max / Close |
 | 30–39 | Files app FAT32 + non-FAT generic menus (30–33 OPEN / RENAME / DELETE / PROPERTIES, 34 REFRESH, 35–36 NEW FILE / FOLDER, 37–39 generic OPEN / PROPERTIES / REFRESH reused by DuetFS + ramfs) |
@@ -1037,7 +1363,9 @@ Action-id allocation:
 | 44–47 | Files app Trash + ramfs row menus (44 OPEN trash / 45 RESTORE / 46 DELETE FOREVER / 47 ramfs DELETE — disabled placeholder) |
 | 48–49 | Files app disk view: 48 COPY (row) / PASTE (empty space, ctx = `kFilesNoRow`), 49 CUT. These exhaust the Files band. |
 | 50–59 | System shortcuts (50 SCREENSHOT, 51 ON-SCREEN KEYBOARD toggle) |
-| 60–69 | Bespoke viewer windows (Net Status / Device Manager / Firewall) |
+| 60–63 | Net Status, Device Manager, Firewall, Debugger |
+| 70–72 | Terminal Copy, Paste, Clear |
+| 73–77 | Taskbar tab Restore, Minimize, Maximize, Close, and Cycle Theme |
 | 100–199 | ThemeRole launchers (Calculator, Notes, …) |
 | 200+ | `/APPS/*.MNF` shortcuts |
 | ≥ 0x10000 | PE-app dynamic ids (opaque to kernel) |
@@ -1047,7 +1375,7 @@ Action-id allocation:
 The compositor is **in-kernel** and single-surface: one global
 window registry (`g_windows`, `kMaxWindows = 40`) and one global
 present path. Recompose, hit-testing, and chrome paint run from the
-kernel input readers (`kernel/core/main.cpp` mouse / keyboard loops)
+kernel input readers (`kernel/core/boot_tasks.cpp` mouse / keyboard loops)
 and the `WinTimerTicker` task, all in process context — not from an
 IRQ handler. Userland never touches the registry directly; it reaches
 the surface only through the `SYS_WIN_*` / `SYS_GDI_*` syscalls, which
@@ -1176,6 +1504,15 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
 - **Concurrent `TrackPopupMenu` from two PE processes**: serialise
   on the single-instance kernel menu — the second caller cancels
   with action_id = 0 and returns immediately.
+- **A closed popup always answers its caller.** The call waits without a
+  timeout, so the popup's menu is opened with a cancel callback
+  (`MenuSetCancelNotify`, `TrackPopupMenuCancelled`): whatever closes it
+  without a pick (a click outside, Esc, another overlay or menu, the
+  start key, a resolution change) completes the call with 0. The two
+  reader branches that deliver a pick close with `MenuCloseAfterPick`.
+  Until 2026-12-22 each closer had to complete the popup itself; the
+  mode-change relayout and the start key on the Aero themes did not, the
+  program hung and every later popup was refused.
 - **PE `SetCursor`**: live. Win32 PEs request a cursor shape via
   `user32!SetCursor(LoadCursor(NULL, IDC_*))`, which marshals
   through `SYS_GDI_SET_CURSOR` (174). The handler stamps the
@@ -1222,11 +1559,19 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
   are wired into UI error/click events and Wave 22's screen-reader
   narration drainer (`kernel/i18n/live_ui_hooks.{h,cpp}`,
   `[ime-a11y-hooks-selftest] PASS`, gated off during pre-HPET boot
-  self-tests); full spoken TTS and HDA PCM system chimes remain pending.
+  self-tests). The narrator speaks through the audio backend
+  ([Narrator Speech](Narrator-Speech.md)); HDA PCM system chimes remain
+  pending.
+  A cue never waits for its tone, because toasts raise cues under the
+  compositor lock: the call gates the PC speaker on and returns, and a
+  1-tick cyclic timer (`SoundCueInit`) steps the notes and gates it off.
+  A cue raised while one is sounding is dropped, and cues raised before
+  the timer is registered are silent.
 - **Accessibility output and entry points (2026-12-19)**:
   - *On-screen keyboard*: opened with Ctrl+Alt+O, menu action 51
-    (`kMenuActionToggleOsk`: Start menu root, desktop right-click menu,
-    Aero Start all-apps) or Settings > Display (toggle / O key), all through
+    (`kMenuActionToggleOsk`: the Duet start menu's app list, the desktop
+    right-click menu, Aero Start all-apps) or Settings > Display (toggle /
+    O key), all through
     `OskToggleWithNotice`. Its keys are injected into the kernel keyboard
     queue (`KeyboardInjectEvent`), so they reach hotkeys, the IME and the
     active app like physical keys. Not available while the GUI login gate
@@ -1235,8 +1580,12 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
     Display, R), each narration drain publishes a caption that
     `DesktopCompose` paints for 5 s (`UiRenderNarrationCaption`) above the
     OSK when it is up, else above the taskbar. Off by default; cleared on
-    lock / logout. Narration text never reaches klog or COM1: the drain
-    logs the utterance's byte count only (Debug level). Apps report through
+    lock / logout. The same drain is read aloud
+    ([Narrator Speech](Narrator-Speech.md)). Narration text never reaches klog or COM1: the drain
+    logs the utterance's byte count only (Debug level). `DesktopCompose`
+    reports the active window once per frame (`UiNoteActiveWindow`), and a
+    change is announced unless the application has already put the focus on
+    something inside that window. Apps report through
     `UiNotifyWidgetFocused` / `UiNotifyWidgetValueChanged`: Settings (the
     toggle), Calculator (the display after every key), Files (the selected
     row, "<name>, i of n", `apps/files_a11y.h`) and Notes (focus entering
@@ -1250,6 +1599,7 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
     masked. The GUI login gate is not in the a11y tree.
   - *Persistence* (`SESSION.CFG`, `core/session_restore.cpp`):
     `i18n.locale=<tag>`, `a11y.screen_reader=0|1` (narrator output),
+    `a11y.speech_rate=50..300`, `a11y.speech_volume=0..100`,
     `a11y.osk=0|1` (restore shows only), `a11y.magnifier=0|1`.
   - *Text*: strings are UTF-8. The 8x8 path walks code points with
     `Font8x8NextCell` (one cell each), the TTF path looks glyphs up by
@@ -1320,6 +1670,17 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
   `MessageBox` / `InputBox`; native scrollbars ship via
   `scrollbar.{h,cpp}` with full hit-test + drag-the-thumb
   wiring in the kernel mouse loop.)
+- **Stroke joints are blended twice**: where two anti-aliased pieces of
+  a stroked path meet, the fringe pixels both pieces touch come out
+  slightly heavier than the rest of the edge (`// GAP:` in
+  `framebuffer.cpp`, `StrokeThickLine`). Fully covered pixels are not
+  affected.
+- **Wallpaper arcs are static and painted live**: they are stroked on
+  every compose rather than baked into the cached Aurora backdrop, and
+  they do not rotate (see Pass B above and the Roadmap).
+- **Glyph cache eviction is first in, first out**, not least recently
+  used: under a working set larger than the cache a hot glyph is
+  rasterised again once per turn of the arena.
 - **Pass C typography — bitmap Caption collapses to Body scale**:
   both render at 8 px on bitmap themes because the bitmap font is
   single-size. Acceptable v0.
@@ -1349,7 +1710,7 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
   `TaskbarRedraw` and `TaskbarStartBounds`. On Aurora island themes,
   START paints as a sheer rounded 44×36 dark cell carrying the dual-ABI
   teal + amber Duet arcs mark with distinct idle, hovered, and
-  menu-open (`MenuIsStartMenuOpen()`) states rather than a solid
+  menu-open (`DuetStartMenuIsOpen()`) states rather than a solid
   `taskbar_accent` block. Non-island palettes retain their solid accent
   fill, top ridge highlight, and text label.
 - **Native app client-rect hit-testing**: all native desktop apps

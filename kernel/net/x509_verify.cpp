@@ -13,6 +13,7 @@
 #include "net/x509_ext_vectors.h"
 #include "net/x509_root_store_generated.h"
 #include "net/x509_wave3_vectors.h"
+#include "util/compiler.h"
 #include "util/datetime.h"
 
 /*
@@ -82,6 +83,8 @@ constexpr u8 kOidOcspNonce[] = {0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 
 constexpr u8 kOidAuthorityInfoAccess[] = {0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01};
 constexpr u8 kOidAdOcsp[] = {0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01};
 constexpr u8 kOidCrlDistributionPoints[] = {0x55, 0x1D, 0x1F};
+constexpr u8 kOidDeltaCrlIndicator[] = {0x55, 0x1D, 0x1B};        // 2.5.29.27
+constexpr u8 kOidIssuingDistributionPoint[] = {0x55, 0x1D, 0x1C}; // 2.5.29.28
 constexpr u8 kOidTlsFeature[] = {0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x18};
 // TLS Feature value for status_request (RFC 6066 extension type 5).
 constexpr u8 kTlsFeatureStatusRequest = 5;
@@ -241,6 +244,9 @@ struct ParsedCert
     u32 ocsp_url_len = 0;
     const u8* crl_url = nullptr;
     u32 crl_url_len = 0;
+    // The whole CRLDistributionPoints value, to match a partitioned CRL's own name against.
+    const u8* crldp = nullptr;
+    u32 crldp_len = 0;
 
     // RFC 7633 TLS Feature extension. `must_staple` is set when the
     // Features list carries status_request(5). The value is enforced by the
@@ -1269,6 +1275,8 @@ bool DecodeExtensionSeq(const Element& ext_seq, ParsedCert* pc)
         }
         else if (!critical && OidEquals(oid, kOidCrlDistributionPoints, sizeof(kOidCrlDistributionPoints)))
         {
+            pc->crldp = extn_value.value;
+            pc->crldp_len = extn_value.len;
             DecodeCrlDistributionPoints(extn_value, pc);
         }
         else if (critical)
@@ -1917,8 +1925,10 @@ bool EcdsaIntField(const Element& integer, const u8** out, u32* out_len)
     u32 n = integer.len;
     if (v[0] & 0x80)
         return false;
-    while (n > 1 && v[0] == 0x00)
+    if (n > 1 && v[0] == 0x00)
     {
+        if ((v[1] & 0x80) == 0)
+            return false; // DER: a pad byte only where the sign bit needs it (X.690 8.3.2)
         ++v;
         --n;
     }
@@ -1955,18 +1965,22 @@ bool VerifyRawSigEc(const u8* tbs, u32 tbs_len, CertSigAlgo sig_algo, const u8* 
         return false;
     }
 
+    // Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER } (RFC 3279 2.2.3), one DER encoding per signature: the
+    // SEQUENCE fills the BIT STRING, and r and s fill the SEQUENCE.
     using namespace duetos::crypto::asn1;
     Element sig_seq{};
-    if (Read(sig, sig_len, &sig_seq) != Status::Ok || sig_seq.tag != kTagSequence)
+    if (!ReadStrict(sig, sig_len, &sig_seq) || sig_seq.tag != kTagSequence ||
+        sig_seq.header_len + sig_seq.len != sig_len)
         return false;
     Element r_int{};
-    if (Read(sig_seq.value, sig_seq.len, &r_int) != Status::Ok)
+    if (!ReadStrict(sig_seq.value, sig_seq.len, &r_int))
         return false;
     const u32 r_step = r_int.header_len + r_int.len;
     if (r_step >= sig_seq.len)
         return false;
     Element s_int{};
-    if (Read(sig_seq.value + r_step, sig_seq.len - r_step, &s_int) != Status::Ok)
+    if (!ReadStrict(sig_seq.value + r_step, sig_seq.len - r_step, &s_int) ||
+        r_step + s_int.header_len + s_int.len != sig_seq.len)
         return false;
 
     const u8 *r_bytes = nullptr, *s_bytes = nullptr;
@@ -2020,9 +2034,31 @@ bool VerifyRawSignature(const u8* tbs, u32 tbs_len, CertSigAlgo sig_algo, const 
     }
 }
 
+u32 BigIntBitLengthLocal(const crypto::BigInt& x)
+{
+    if (x.used == 0u)
+        return 0u;
+    u32 top = x.limbs[x.used - 1u];
+    u32 bits = (x.used - 1u) * 32u;
+    while (top != 0u)
+    {
+        ++bits;
+        top >>= 1u;
+    }
+    return bits;
+}
+
+// CA/Browser Forum Baseline Requirements 6.1.5: an RSA modulus of at least 2048 bits, leading zeros not counted.
+constexpr u32 kMinRsaModulusBits = 2048;
+
+bool RsaKeyTooShort(const ParsedCert& c)
+{
+    return c.base.subject_rsa_present && BigIntBitLengthLocal(c.base.subject_rsa.n) < kMinRsaModulusBits;
+}
+
 bool HasUsableKey(const ParsedCert& c)
 {
-    return c.base.subject_rsa_present || c.ec_present || c.base.subject_ed25519_present;
+    return (c.base.subject_rsa_present && !RsaKeyTooShort(c)) || c.ec_present || c.base.subject_ed25519_present;
 }
 
 bool DnEquals(const u8* a, u32 alen, const u8* b, u32 blen)
@@ -2057,20 +2093,6 @@ struct VerifyBudgetRecorder
     VerifyBudgetRecorder(const VerifyBudgetRecorder&) = delete;
     VerifyBudgetRecorder& operator=(const VerifyBudgetRecorder&) = delete;
 };
-
-u32 BigIntBitLengthLocal(const crypto::BigInt& x)
-{
-    if (x.used == 0u)
-        return 0u;
-    u32 top = x.limbs[x.used - 1u];
-    u32 bits = (x.used - 1u) * 32u;
-    while (top != 0u)
-    {
-        ++bits;
-        top >>= 1u;
-    }
-    return bits;
-}
 
 bool ChargeSignatureBudget(CertSigAlgo sig_algo, const ParsedCert& issuer, VerifyBudget* budget)
 {
@@ -3154,6 +3176,8 @@ bool VerifyWithOptionalAnchor(const u8* leaf_der, u32 leaf_len, const u8* const*
         return finish(false);
     if (!EkuPermits(leaf, purpose))
         return finish(false);
+    if (RsaKeyTooShort(leaf))
+        return finish(false);
 
     // Path A (depth 1): leaf signed directly by a trusted root.
     if (AnchorVerifiesWithOverride(leaf, leaf, now_unix, 0, explicit_anchor, purpose, &budget))
@@ -3173,6 +3197,12 @@ u64 g_host_test_distrust_after_override = 0;
 #endif
 } // namespace
 
+bool CertificateRsaKeyTooShort(const u8* der, u32 der_len)
+{
+    ParsedCert cert{};
+    return der != nullptr && ParseOne(der, der_len, &cert) && RsaKeyTooShort(cert);
+}
+
 u32 LastVerifySigChecks()
 {
     return __atomic_load_n(&g_last_verify_sig_checks, __ATOMIC_RELAXED);
@@ -3190,6 +3220,18 @@ void SetHostTestLeafSignatureMemo(bool enable)
     g_host_leaf_memo.valid = false;
     HostMemoUnlock();
     __atomic_store_n(&g_host_leaf_memo.enabled, enable, __ATOMIC_RELEASE);
+}
+
+bool HostTestVerifyEcdsaSignature(const u8* point, u32 point_len, const u8* tbs, u32 tbs_len, const u8* sig,
+                                  u32 sig_len)
+{
+    const bool p256 = point_len == 65;
+    const duetos::net::ec::CurveId id = p256 ? duetos::net::ec::CurveId::P256 : duetos::net::ec::CurveId::P384;
+    duetos::net::ec::Curve curve{};
+    duetos::net::ec::Point q{};
+    return duetos::net::ec::GetCurve(id, &curve) && duetos::net::ec::ParsePublicKey(curve, point, point_len, &q) &&
+           VerifyRawSigEc(tbs, tbs_len, p256 ? CertSigAlgo::EcdsaWithSha256 : CertSigAlgo::EcdsaWithSha384, sig,
+                          sig_len, id, q);
 }
 #endif
 
@@ -3686,8 +3728,9 @@ void OcspSha1Hash(const u8* data, u32 len, u8 out[20])
     u32 h3 = 0x10325476u;
     u32 h4 = 0xC3D2E1F0u;
 
-    auto rotl = [](u32 x, u32 n) -> u32 { return (x << n) | (x >> (32u - n)); };
-    auto process_block = [&](const u8 block[64])
+    // SHA-1 rotates and adds modulo 2^32. A mark on this function would not reach into the lambdas.
+    auto rotl = [](u32 x, u32 n) DUETOS_NO_SANITIZE_WRAP -> u32 { return (x << n) | (x >> (32u - n)); };
+    auto process_block = [&](const u8 block[64]) DUETOS_NO_SANITIZE_WRAP
     {
         u32 w[80];
         for (u32 i = 0; i < 16; ++i)
@@ -3807,9 +3850,10 @@ bool BytesEq(const u8* a, const u8* b, u32 len)
 // Strict RFC 5280 / RFC 6960 Extensions validator for CRL & OCSP extension blocks:
 // requires SEQUENCE SIZE (1..MAX) OF Extension, canonical OIDs, no duplicate
 // extension OIDs, exact DER BOOLEAN encoding, and REJECTS ANY critical extension
-// (e.g. deltaCRLIndicator, issuingDistributionPoint, certificateIssuer, or
-// critical OCSP extensions) so unrecognized critical semantics never fail open.
-bool ValidateNoCriticalExtensions(const u8* seq_val, u32 seq_len)
+// (e.g. deltaCRLIndicator, certificateIssuer, or critical OCSP extensions) so
+// unrecognized critical semantics never fail open. The one exception is
+// `known_critical`, an extension the caller promises to evaluate itself.
+bool ValidateExtensions(const u8* seq_val, u32 seq_len, const u8* known_critical = nullptr, u32 known_critical_len = 0)
 {
     using namespace duetos::crypto::asn1;
     if (seq_val == nullptr || seq_len == 0)
@@ -3847,15 +3891,157 @@ bool ValidateNoCriticalExtensions(const u8* seq_val, u32 seq_len)
             return false;
         if (f.tag == kDerTagBoolean)
         {
-            // DER forbids encoding default FALSE (0x00) and we fail closed on
-            // ANY critical (0xFF) CRL/OCSP extension.
-            return false;
+            // DER forbids encoding default FALSE (0x00).
+            if (known_critical == nullptr || !OidEquals(oid, known_critical, known_critical_len) || f.len != 1 ||
+                f.value[0] != 0xFF)
+                return false;
+            eoff += f.header_len + f.len;
+            if (eoff >= ext.len || !ReadStrict(ext.value + eoff, ext.len - eoff, &f))
+                return false;
         }
         if (f.tag != kTagOctetString || eoff + f.header_len + f.len != ext.len)
             return false;
         off += ext.header_len + ext.len;
     }
     return off == seq_len && seen_count > 0;
+}
+
+// Locate the extnValue OCTET STRING content of `oid` inside an already
+// ValidateExtensions-checked Extensions SEQUENCE body. Returns
+// false when absent.
+bool FindExtnValue(const u8* seq_val, u32 seq_len, const u8* oid_body, u32 oid_len, const u8** out, u32* out_len)
+{
+    using namespace duetos::crypto::asn1;
+    u32 off = 0;
+    while (off < seq_len)
+    {
+        Element ext{};
+        if (!ReadStrict(seq_val + off, seq_len - off, &ext) || ext.tag != kTagSequence)
+            return false;
+        Element oid{};
+        if (!ReadStrict(ext.value, ext.len, &oid))
+            return false;
+        u32 eoff = oid.header_len + oid.len;
+        Element val{};
+        if (eoff >= ext.len || !ReadStrict(ext.value + eoff, ext.len - eoff, &val))
+            return false;
+        if (val.tag == kDerTagBoolean)
+        {
+            eoff += val.header_len + val.len;
+            if (eoff >= ext.len || !ReadStrict(ext.value + eoff, ext.len - eoff, &val))
+                return false;
+        }
+        if (val.tag != kTagOctetString)
+            return false;
+        if (OidEquals(oid, oid_body, oid_len))
+        {
+            *out = val.value;
+            *out_len = val.len;
+            return true;
+        }
+        off += ext.header_len + ext.len;
+    }
+    return false;
+}
+
+// GeneralNames bodies share a URI, compared byte for byte.
+bool ShareUri(const Element& a, const Element& b)
+{
+    using namespace duetos::crypto::asn1;
+    for (u32 aoff = 0; aoff < a.len;)
+    {
+        Element an{};
+        if (!ReadStrict(a.value + aoff, a.len - aoff, &an))
+            return false;
+        aoff += an.header_len + an.len;
+        for (u32 boff = 0; an.tag == 0x86 && boff < b.len;)
+        {
+            Element bn{};
+            if (!ReadStrict(b.value + boff, b.len - boff, &bn))
+                return false;
+            boff += bn.header_len + bn.len;
+            if (bn.tag == 0x86 && bn.len == an.len && BytesEq(an.value, bn.value, an.len))
+                return true;
+        }
+    }
+    return false;
+}
+
+// One of the certificate's distribution points has a name in `full_name`. As
+// in DecodeCrlDistributionPoints, a point limited to some reasons or served
+// by another CRL issuer does not count.
+bool CertNamesPoint(const ParsedCert& cert, const Element& full_name)
+{
+    using namespace duetos::crypto::asn1;
+    Element points{};
+    if (cert.crldp == nullptr || !ReadExact(cert.crldp, cert.crldp_len, kTagSequence, &points))
+        return false;
+    for (u32 off = 0; off < points.len;)
+    {
+        Element point{};
+        if (!ReadStrict(points.value + off, points.len - off, &point) || point.tag != kTagSequence)
+            return false;
+        off += point.header_len + point.len;
+        Element dpn{};
+        Element names{};
+        if (ReadExact(point.value, point.len, 0xA0, &dpn) && ReadExact(dpn.value, dpn.len, 0xA0, &names) &&
+            ShareUri(names, full_name))
+            return true;
+    }
+    return false;
+}
+
+// RFC 5280 sec. 6.3.3 (b)(2): may this CRL's silence about `cert` be read as
+// "not revoked"? `exts` is the ValidateExtensions-checked crlExtensions body.
+// A CRL for one shard names its distribution point, and the certificate must
+// name the same one: plain HTTP lets an attacker swap in another genuine shard.
+//   IssuingDistributionPoint ::= SEQUENCE { distributionPoint [0] OPT, onlyContainsUserCerts [1],
+//     onlyContainsCACerts [2], onlySomeReasons [3] OPT, indirectCRL [4], onlyContainsAttributeCerts [5] }
+bool CrlCoversCert(const Element& exts, const ParsedCert& cert)
+{
+    using namespace duetos::crypto::asn1;
+    const u8* val = nullptr;
+    u32 val_len = 0;
+    // A delta CRL lists only changes since its base (it must be critical, but do not rely on that).
+    if (FindExtnValue(exts.value, exts.len, kOidDeltaCrlIndicator, sizeof(kOidDeltaCrlIndicator), &val, &val_len))
+        return false;
+    if (!FindExtnValue(exts.value, exts.len, kOidIssuingDistributionPoint, sizeof(kOidIssuingDistributionPoint), &val,
+                       &val_len))
+        return true;
+    Element idp{};
+    if (!ReadExact(val, val_len, kTagSequence, &idp) || idp.len == 0)
+        return false;
+    const bool is_ca = cert.bc_seen && cert.bc_is_ca;
+    u32 next_field = 0;
+    for (u32 off = 0; off < idp.len;)
+    {
+        Element f{};
+        if (!ReadStrict(idp.value + off, idp.len - off, &f))
+            return false;
+        off += f.header_len + f.len;
+        const u32 field = f.tag & 0x1Fu;
+        if (field < next_field)
+            return false; // repeated or out of order
+        next_field = field + 1;
+        Element full_name{};
+        if (f.tag == 0xA0)
+        {
+            // nameRelativeToCRLIssuer [1] is not supported and so never matches.
+            if (!ReadExact(f.value, f.len, 0xA0, &full_name) || !CertNamesPoint(cert, full_name))
+                return false;
+        }
+        else if (f.tag == 0x81 || f.tag == 0x82)
+        {
+            const bool wants_ca = f.tag == 0x82;
+            if (f.len != 1 || f.value[0] != 0xFF || wants_ca != is_ca)
+                return false;
+        }
+        else
+        {
+            return false; // some reasons only, indirect, attribute certificates, or unknown
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -3868,13 +4054,17 @@ RevocationStatus VerifyCrlForCert(const u8* cert_der, u32 cert_len, const u8* is
 
 RevocationStatus VerifyCrlForCertEx(const u8* cert_der, u32 cert_len, const u8* issuer_der, u32 issuer_len,
                                     const u8* crl_der, u32 crl_len, u64 now_unix, u32 clock_skew_sec,
-                                    u64* out_next_update)
+                                    u64* out_next_update, const char** out_reason)
 {
     using namespace duetos::crypto::asn1;
     VerifyBudget budget{};
     VerifyBudgetRecorder record_budget(&budget);
     if (out_next_update != nullptr)
         *out_next_update = 0;
+    // What the next checks reject for; dropped again once the CRL is accepted.
+    const char* unused_reason = nullptr;
+    const char*& reason = out_reason != nullptr ? *out_reason : unused_reason;
+    reason = "CRL issuer certificate not usable";
     if (cert_der == nullptr || issuer_der == nullptr || crl_der == nullptr || crl_len == 0 || crl_len > 256u * 1024u)
         return RevocationStatus::Invalid;
 
@@ -3895,6 +4085,7 @@ RevocationStatus VerifyCrlForCertEx(const u8* cert_der, u32 cert_len, const u8* 
     if (!IssuerSignsBudgeted(cert, issuer, &budget))
         return RevocationStatus::Invalid;
 
+    reason = "CRL malformed";
     // CertificateList ::= SEQUENCE { tbsCertList, signatureAlgorithm, signatureValue }
     Element outer{};
     if (!ReadExact(crl_der, crl_len, kTagSequence, &outer))
@@ -3951,14 +4142,20 @@ RevocationStatus VerifyCrlForCertEx(const u8* cert_der, u32 cert_len, const u8* 
 
     const CertSigAlgo sig_algo = ClassifyAlgorithmIdentifier(outer_alg);
     if (sig_algo == CertSigAlgo::Other)
+    {
+        reason = "CRL signature algorithm not supported";
         return RevocationStatus::Invalid;
+    }
 
     // Issuer Name must match issuer certificate's subject DN.
     Element crl_issuer{};
     if (toff >= tbs.len || !ReadStrict(tbs.value + toff, tbs.len - toff, &crl_issuer) || crl_issuer.tag != kTagSequence)
         return RevocationStatus::Invalid;
     if (!DnEquals(tbs.value + toff, crl_issuer.header_len + crl_issuer.len, issuer.subject_dn, issuer.subject_dn_len))
+    {
+        reason = "CRL from another issuer";
         return RevocationStatus::Invalid;
+    }
     toff += crl_issuer.header_len + crl_issuer.len;
 
     // thisUpdate (mandatory Time).
@@ -3989,6 +4186,7 @@ RevocationStatus VerifyCrlForCertEx(const u8* cert_der, u32 cert_len, const u8* 
 
     // Freshness window check (thisUpdate may be up to `clock_skew_sec` in
     // the future, nextUpdate up to `clock_skew_sec` in the past).
+    reason = "CRL stale or not yet valid";
     const u64 skew = clock_skew_sec;
     if (this_update_unix > now_unix + skew)
         return RevocationStatus::Invalid;
@@ -3996,9 +4194,11 @@ RevocationStatus VerifyCrlForCertEx(const u8* cert_der, u32 cert_len, const u8* 
         return RevocationStatus::Invalid;
 
     // Verify CA signature over raw TBSCertList before trusting entries.
+    reason = "CRL signature invalid";
     if (!VerifyRawSignatureBudgeted(tbs_raw, tbs_raw_len, sig_algo, sig_bs.value + 1, sig_bs.len - 1, issuer, &budget))
         return RevocationStatus::Invalid;
 
+    reason = "CRL entry malformed or with a critical extension";
     // Optional revokedCertificates (SEQUENCE OF SEQUENCE { userCertificate, revocationDate, ... }).
     bool found_revoked = false;
     if (toff < tbs.len)
@@ -4030,7 +4230,7 @@ RevocationStatus VerifyCrlForCertEx(const u8* cert_der, u32 cert_len, const u8* 
                     // Optional crlEntryExtensions SEQUENCE (reject any critical entry extension).
                     Element eext{};
                     if (!ReadStrict(entry.value + eoff, entry.len - eoff, &eext) || eext.tag != kTagSequence ||
-                        !ValidateNoCriticalExtensions(eext.value, eext.len))
+                        !ValidateExtensions(eext.value, eext.len))
                         return RevocationStatus::Invalid;
                     eoff += eext.header_len + eext.len;
                 }
@@ -4047,20 +4247,33 @@ RevocationStatus VerifyCrlForCertEx(const u8* cert_der, u32 cert_len, const u8* 
         }
     }
 
-    // Optional crlExtensions [0] EXPLICIT Extensions (reject critical deltaCRLIndicator /
-    // issuingDistributionPoint / any other critical CRL extension).
+    // Optional crlExtensions [0] EXPLICIT Extensions. issuingDistributionPoint may be critical because
+    // CrlCoversCert evaluates it; any other critical extension is refused.
+    reason = "CRL extension malformed, or critical and not supported";
+    bool covers = true;
     if (toff < tbs.len)
     {
         Element cext{};
         Element cext_seq{};
         if (!ReadStrict(tbs.value + toff, tbs.len - toff, &cext) || cext.tag != 0xA0 ||
             !ReadExact(cext.value, cext.len, kTagSequence, &cext_seq) ||
-            !ValidateNoCriticalExtensions(cext_seq.value, cext_seq.len))
+            !ValidateExtensions(cext_seq.value, cext_seq.len, kOidIssuingDistributionPoint,
+                                sizeof(kOidIssuingDistributionPoint)))
             return RevocationStatus::Invalid;
+        covers = CrlCoversCert(cext_seq, cert);
         toff += cext.header_len + cext.len;
     }
     if (toff != tbs.len)
         return RevocationStatus::Invalid;
+
+    // The certificate's own issuer listed it, so it is revoked whatever part of its certificates this CRL is
+    // about. Only the absence of an entry depends on the scope.
+    if (!found_revoked && !covers)
+    {
+        reason = "CRL does not cover this certificate";
+        return RevocationStatus::Invalid;
+    }
+    reason = nullptr;
 
     if (out_next_update != nullptr && has_next_update)
         *out_next_update = next_update_unix;
@@ -4069,36 +4282,6 @@ RevocationStatus VerifyCrlForCertEx(const u8* cert_der, u32 cert_len, const u8* 
 
 namespace
 {
-
-// Locate the extnValue OCTET STRING content of `oid` inside an already
-// ValidateNoCriticalExtensions-checked Extensions SEQUENCE body. Returns
-// false when absent.
-bool FindExtnValue(const u8* seq_val, u32 seq_len, const u8* oid_body, u32 oid_len, const u8** out, u32* out_len)
-{
-    using namespace duetos::crypto::asn1;
-    u32 off = 0;
-    while (off < seq_len)
-    {
-        Element ext{};
-        if (!ReadStrict(seq_val + off, seq_len - off, &ext) || ext.tag != kTagSequence)
-            return false;
-        Element oid{};
-        if (!ReadStrict(ext.value, ext.len, &oid))
-            return false;
-        const u32 eoff = oid.header_len + oid.len;
-        Element val{};
-        if (eoff >= ext.len || !ReadStrict(ext.value + eoff, ext.len - eoff, &val) || val.tag != kTagOctetString)
-            return false;
-        if (OidEquals(oid, oid_body, oid_len))
-        {
-            *out = val.value;
-            *out_len = val.len;
-            return true;
-        }
-        off += ext.header_len + ext.len;
-    }
-    return false;
-}
 
 // RFC 8954 nonce comparison: the extnValue content is either the nonce
 // wrapped in an OCTET STRING (RFC 8954 / OpenSSL) or, from older
@@ -4284,7 +4467,7 @@ RevocationStatus VerifyOcspResponseEx(const u8* cert_der, u32 cert_len, const u8
         Element rext_seq{};
         if (!ReadStrict(tbs_rd.value + rdoff, tbs_rd.len - rdoff, &rext) || rext.tag != 0xA1 ||
             !ReadExact(rext.value, rext.len, kTagSequence, &rext_seq) ||
-            !ValidateNoCriticalExtensions(rext_seq.value, rext_seq.len))
+            !ValidateExtensions(rext_seq.value, rext_seq.len))
             return fail("responseExtensions malformed or critical");
         nonce_present = FindExtnValue(rext_seq.value, rext_seq.len, kOidOcspNonce, sizeof(kOidOcspNonce), &nonce_val,
                                       &nonce_val_len);
@@ -4501,7 +4684,7 @@ RevocationStatus VerifyOcspResponseEx(const u8* cert_der, u32 cert_len, const u8
             Element sext_seq{};
             if (!ReadStrict(sr.value + o, sr.len - o, &sext) || sext.tag != 0xA1 ||
                 !ReadExact(sext.value, sext.len, kTagSequence, &sext_seq) ||
-                !ValidateNoCriticalExtensions(sext_seq.value, sext_seq.len))
+                !ValidateExtensions(sext_seq.value, sext_seq.len))
                 return fail("singleExtensions malformed or critical");
             o += sext.header_len + sext.len;
         }

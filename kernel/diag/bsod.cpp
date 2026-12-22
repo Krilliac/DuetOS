@@ -5,6 +5,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
 #include "cpu/percpu.h"
+#include "drivers/gpu/display_power.h"
 #include "drivers/video/framebuffer.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
@@ -425,8 +426,8 @@ u32 DrawMitigationsLine(u32 x, u32 y, u32 fg, u32 bg)
     return y + kLineH;
 }
 
-// Memory + free-frame snapshot. Heap is a single 2 MiB pool today
-// so used/free reads in KiB.
+// Memory + free-frame snapshot. used/free describe the memory the heap holds
+// right now; it grows on demand, so a small "free" is not an exhausted heap.
 u32 DrawMemoryLine(u32 x, u32 y, u32 fg, u32 bg)
 {
     // Never block here (B56): a CPU the panic NMI-halted may hold the heap
@@ -642,10 +643,16 @@ void BsodRender(const char* subsystem, const char* message, duetos::u64 rip, due
     // write, not IRQ-driven, so disabling interrupts is safe.
     asm volatile("cli" ::: "memory");
 
+    // DPMS may hold the screen dark. Wake it before drawing: with SVGA II off,
+    // the adapter's VGA half owns the video memory.
+    drivers::gpu::DisplayLightForPanic();
+
     drivers::video::FramebufferInfo fb = drivers::video::FramebufferGet();
     const u32 W = fb.width;
     const u32 H = fb.height;
 
+    // A panic outranks the image guard's prompt, which may hold the screen.
+    drivers::video::FramebufferHoldScreen(false);
     drivers::video::FramebufferFillRect(0, 0, W, H, kBgBlue);
 
     // Title strip.

@@ -76,6 +76,21 @@ bool GuiMessageEnsureQueue(u64 pid, u64 tid);
 /// [any task, IRQ-safe, thread-safe]
 bool GuiMessagePost(u64 pid, u64 tid, const WindowMsg& message);
 
+enum class GuiTimerPostResult : u8
+{
+    Posted,
+    Pending, // a message for the same timer is still queued
+    Full,
+    Gone, // no such task queue
+};
+
+/// Post a timer message unless one with the same hwnd, message and wparam is
+/// still queued: a task that does not pump holds at most one message per timer,
+/// as on Windows, and cannot fill its queue with them. The scan (bounded by
+/// kGuiTaskQueueDepth) and the append are one queue-lock transaction.
+/// [any task, IRQ-safe, thread-safe]
+GuiTimerPostResult GuiMessagePostTimer(u64 pid, u64 tid, const WindowMsg& message);
+
 /// Probe an established task queue without conflating "currently empty" with
 /// "reaped/gone". Message returns a transactional claim, Empty returns only a
 /// token, and Gone zeroes every non-null output. The per-slot token changes on

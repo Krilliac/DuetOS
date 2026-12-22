@@ -8,10 +8,17 @@
 
 #include "drivers/input/hid_keyboard.h"
 
+#include "drivers/input/caps_lock.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 
-#if !defined(DUETOS_HOST_TEST)
+// Most host tests link this file without the prompt and UI hooks; one that
+// covers them defines DUETOS_HOST_HID_CAPTURE.
+#if !defined(DUETOS_HOST_TEST) || defined(DUETOS_HOST_HID_CAPTURE)
+#define HID_KEYBOARD_CAPTURE 1
+#endif
+
+#if defined(HID_KEYBOARD_CAPTURE)
 #include "drivers/input/hid_console.h"
 #include "i18n/live_ui_hooks.h"
 #endif
@@ -34,13 +41,13 @@ constexpr u8 kHidUsageToScancode[256] = {
     /* 0x18 */ 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C, 0x02, 0x03,
     /* 0x20 */ 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
     /* 0x28 */ 0,    0,    0,    0,    0,    0x0C, 0x0D, 0x1A,
-    /* 0x30 */ 0x1B, 0x2B, 0,    0x27, 0x28, 0x29, 0x33, 0x34,
+    /* 0x30 */ 0x1B, 0x2B, 0x2B, 0x27, 0x28, 0x29, 0x33, 0x34,
     /* 0x38 */ 0x35, 0,    0,    0,    0,    0,    0,    0,
     /* 0x40 */ 0,    0,    0,    0,    0,    0,    0,    0,
     /* 0x48 */ 0,    0,    0,    0,    0,    0,    0,    0,
     /* 0x50 */ 0,    0,    0,    0,    0,    0,    0,    0,
     /* 0x58 */ 0,    0,    0,    0,    0,    0,    0,    0,
-    /* 0x60 */ 0,    0,    0,    0,    0,    0,    0,    0,
+    /* 0x60 */ 0,    0,    0,    0,    0x56, 0,    0,    0,
     /* 0x68 */ 0,    0,    0,    0,    0,    0,    0,    0,
     /* 0x70 */ 0,    0,    0,    0,    0,    0,    0,    0,
     /* 0x78 */ 0,    0,    0,    0,    0,    0,    0,    0,
@@ -62,6 +69,8 @@ constexpr u8 kHidUsageToScancode[256] = {
     /* 0xF8 */ 0,    0,    0,    0,    0,    0,    0,    0,
 };
 
+constexpr u8 kHidUsageCapsLock = 0x39;
+
 bool UsageInReport(u8 usage, const u8 report[8])
 {
     for (u32 i = 2; i < 8; ++i)
@@ -74,15 +83,17 @@ bool UsageInReport(u8 usage, const u8 report[8])
 
 } // namespace
 
-u16 HidKeyboardTranslateUsage(u8 usage, bool shift)
+u16 HidKeyboardTranslateUsage(u8 usage, bool shift, bool altgr, bool caps)
 {
     const u8 scan = kHidUsageToScancode[usage];
     if (scan != 0)
     {
-        const char* table = shift ? Ps2KeyboardActiveUpperMap() : Ps2KeyboardActiveLowerMap();
-        const char ch = table[scan];
+        const Keymap& map = Ps2KeyboardActiveKeymap();
+        const char ch = KeymapGlyph(map, scan, shift, altgr, caps);
         if (ch != 0)
             return u16(static_cast<u8>(ch));
+        if (altgr && map.altgr != nullptr)
+            return u16(kKeyNone); // no third-level glyph on this key
         // Active layout has no glyph for this scancode (e.g. DE
         // layout umlaut positions). Fall through to the US table
         // so the user still sees something printable.
@@ -145,8 +156,20 @@ u16 HidKeyboardTranslateUsage(u8 usage, bool shift)
         return u16(kKeyF11);
     case 0x45:
         return u16(kKeyF12);
+    // The navigation block, as the PS/2 driver maps it. Shift does not
+    // change these: Shift+Home is Home carrying the Shift modifier.
+    case 0x49:
+        return u16(kKeyInsert);
+    case 0x4A:
+        return u16(kKeyHome);
+    case 0x4B:
+        return u16(kKeyPageUp);
     case 0x4C: // Delete Forward (the grey Delete key)
         return u16(kKeyDelete);
+    case 0x4D:
+        return u16(kKeyEnd);
+    case 0x4E:
+        return u16(kKeyPageDown);
     case 0x4F:
         return u16(kKeyArrowRight);
     case 0x50:
@@ -178,6 +201,47 @@ u8 HidKeyboardTranslateModifiers(u8 hid_mod)
     return m;
 }
 
+KeyEvent HidKeyboardMakeEvent(u8 usage, u8 hid_mod, bool is_release)
+{
+    constexpr u8 kHidRAlt = 0x40u;
+    const bool altgr = (hid_mod & kHidRAlt) != 0 && Ps2KeyboardActiveKeymap().altgr != nullptr;
+    if (usage == kHidUsageCapsLock && !is_release)
+        CapsLockToggle();
+    const bool caps = CapsLockOn();
+    KeyEvent ev{};
+    ev.code = (usage == 0) ? u16(kKeyNone) : HidKeyboardTranslateUsage(usage, (hid_mod & 0x22u) != 0, altgr, caps);
+    // AltGr picks a glyph and is not the Alt modifier, except for a Delete
+    // key: either Alt completes the Secure Attention chord on every layout.
+    const bool is_delete = ev.code == kKeyDelete || ev.code == kKeyKeypadDelete;
+    ev.modifiers = HidKeyboardTranslateModifiers((altgr && !is_delete) ? u8(hid_mod & ~kHidRAlt) : hid_mod);
+    if (caps)
+        ev.modifiers |= kKeyModCapsLock;
+    ev.is_release = is_release;
+    ev.source = InputSource::Local;
+    return ev;
+}
+
+KeyEvent HidKeyboardKeyEvent(HeldKeys* held, u8 usage, u8 hid_mod, bool is_release)
+{
+    KeyEvent ev = HidKeyboardMakeEvent(usage, hid_mod, is_release);
+    if (held == nullptr)
+        return ev;
+    if (is_release)
+    {
+        const u16 pressed = held->Release(usage);
+        if (pressed != kKeyNone)
+            ev.code = pressed;
+    }
+    else if (ev.code != kKeyNone)
+    {
+        // A HID press is an edge, never a repeat: an entry it finds is one
+        // whose release got lost.
+        (void)held->Release(usage);
+        (void)held->Press(usage, ev.code);
+    }
+    return ev;
+}
+
 bool HidKeyboardReportIsRollover(const u8 report[8])
 {
     if (report == nullptr)
@@ -190,7 +254,7 @@ bool HidKeyboardReportIsRollover(const u8 report[8])
     return false;
 }
 
-u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32 max)
+u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32 max, HeldKeys* held)
 {
     if (prev == nullptr || curr == nullptr || out == nullptr || max == 0)
         return 0;
@@ -201,8 +265,6 @@ u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32
 
     const u8 prev_mod = prev[0];
     const u8 curr_mod = curr[0];
-    const bool shift = (curr_mod & 0x22u) != 0;
-    const u8 kernel_mods = HidKeyboardTranslateModifiers(curr_mod);
     u32 n = 0;
 
     // Modifier-only event on any modifier-byte change — mirrors the
@@ -210,11 +272,7 @@ u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32
     // polling.
     if (prev_mod != curr_mod && n < max)
     {
-        KeyEvent ev{};
-        ev.code = kKeyNone;
-        ev.modifiers = kernel_mods;
-        ev.is_release = false;
-        out[n++] = ev;
+        out[n++] = HidKeyboardMakeEvent(0, curr_mod, false);
     }
 
     // Release edges — usages in prev that aren't in curr.
@@ -225,11 +283,7 @@ u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32
             continue;
         if (UsageInReport(u, curr))
             continue;
-        KeyEvent ev{};
-        ev.code = HidKeyboardTranslateUsage(u, shift);
-        ev.modifiers = kernel_mods;
-        ev.is_release = true;
-        out[n++] = ev;
+        out[n++] = HidKeyboardKeyEvent(held, u, curr_mod, true);
     }
     // Press edges — usages in curr that weren't in prev.
     for (u32 i = 2; i < 8 && n < max; ++i)
@@ -239,43 +293,41 @@ u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32
             continue;
         if (UsageInReport(u, prev))
             continue;
-        KeyEvent ev{};
-        ev.code = HidKeyboardTranslateUsage(u, shift);
-        ev.modifiers = kernel_mods;
-        ev.is_release = false;
-        out[n++] = ev;
+        out[n++] = HidKeyboardKeyEvent(held, u, curr_mod, false);
     }
     return n;
 }
 
-void HidKeyboardDiffAndInject(const u8 prev[8], const u8 curr[8])
+void HidKeyboardDeliverEvent(const KeyEvent& ev)
 {
-    KeyEvent evs[kHidKbMaxEventsPerDiff];
-    const u32 n = HidKeyboardDiffEvents(prev, curr, evs, kHidKbMaxEventsPerDiff);
-    for (u32 i = 0; i < n; ++i)
-    {
-#if !defined(DUETOS_HOST_TEST)
-        // A kernel-modal prompt (Security Guard consent) captures newly pressed ASCII keys so a
-        // USB / Bluetooth keyboard can answer it; a captured key never reaches the shell.
-        // Releases, modifier-only edges and non-ASCII keys are never offered.
-        if (!evs[i].is_release && evs[i].code != kKeyNone && evs[i].code < 0x80u &&
-            HidConsoleOfferChar(static_cast<char>(evs[i].code)))
-            continue;
+#if defined(HID_KEYBOARD_CAPTURE)
+    // A kernel-modal prompt (Security Guard consent) captures newly pressed ASCII keys so a
+    // USB / Bluetooth keyboard can answer it; a captured key never reaches the shell.
+    // Releases, modifier-only edges and non-ASCII keys are never offered.
+    if (!ev.is_release && ev.code != kKeyNone && ev.code < 0x80u && HidConsoleOfferChar(static_cast<char>(ev.code)))
+        return;
 #endif
-        KeyboardInjectEvent(evs[i]);
-#if !defined(DUETOS_HOST_TEST)
-        duetos::i18n::UiNotifyHidKeyInjected(0u, evs[i].code, evs[i].modifiers, evs[i].is_release);
+    KeyboardInjectEvent(ev);
+#if defined(HID_KEYBOARD_CAPTURE)
+    duetos::i18n::UiNotifyHidKeyInjected(0u, ev.code, ev.modifiers, ev.is_release);
 #endif
-    }
 }
 
-void HidKeyboardBootReportStep(u8 prev[8], const u8 curr[8])
+void HidKeyboardDiffAndInject(const u8 prev[8], const u8 curr[8], HeldKeys* held)
+{
+    KeyEvent evs[kHidKbMaxEventsPerDiff];
+    const u32 n = HidKeyboardDiffEvents(prev, curr, evs, kHidKbMaxEventsPerDiff, held);
+    for (u32 i = 0; i < n; ++i)
+        HidKeyboardDeliverEvent(evs[i]);
+}
+
+void HidKeyboardBootReportStep(u8 prev[8], const u8 curr[8], HeldKeys* held)
 {
     if (prev == nullptr || curr == nullptr)
         return;
     if (HidKeyboardReportIsRollover(curr))
         return; // keep the last trusted report as the diff base
-    HidKeyboardDiffAndInject(prev, curr);
+    HidKeyboardDiffAndInject(prev, curr, held);
     for (u32 i = 0; i < 8; ++i)
         prev[i] = curr[i];
 }

@@ -5,6 +5,7 @@
 #include "drivers/video/calendar.h"
 #include "drivers/video/console.h"
 #include "drivers/video/cursor.h"
+#include "drivers/video/framebuffer.h"
 #include "drivers/video/menu.h"
 #include "drivers/video/netpanel.h"
 #include "drivers/video/taskbar.h"
@@ -92,11 +93,11 @@ constexpr Theme kClassic = {
             0x00121828, // Help  — same as About
             0x00101828, // Browser — dark blue ground for plain-text reading
             0x00101828, // Calendar  — same as Browser/About/Help (info-panel family)
-            0x00305880, // NotifyCenter
-            0x00306070, // Sysmon  — teal "monitor" hue, shared across themes pending tuning
-            0x00404858, // HexView — slate "tool" hue
-            0x00604070, // CharMap — muted-purple "utility" hue
-            0x00202830, // Terminal — near-black slate "console" hue
+            0x00101828, // NotifyCenter
+            0x00101828, // Sysmon
+            0x00101828, // HexView
+            0x00101828, // CharMap
+            0x00081018, // Terminal — deep slate console ground
         },
 
     .console_fg = 0x0080F088,
@@ -175,11 +176,11 @@ constexpr Theme kAmber = {
             0x00503818, // Help     — same as About
             0x00604024, // Browser  — amber-tinted bronze
             0x00604024, // Calendar  — same as Browser/About/Help (info-panel family)
-            0x00305880, // NotifyCenter
-            0x00306070, // Sysmon  — teal "monitor" hue, shared across themes pending tuning
-            0x00404858, // HexView — slate "tool" hue
-            0x00604070, // CharMap — muted-purple "utility" hue
-            0x00202830, // Terminal — near-black slate "console" hue
+            0x00604020, // NotifyCenter
+            0x00704018, // Sysmon
+            0x00503018, // HexView
+            0x00603818, // CharMap
+            0x00402010, // Terminal
         },
     .role_client =
         {
@@ -196,11 +197,11 @@ constexpr Theme kAmber = {
             0x00100800, // Help
             0x00100800, // Browser
             0x00100800, // Calendar  — same as Browser/About/Help (info-panel family)
-            0x00305880, // NotifyCenter
-            0x00306070, // Sysmon  — teal "monitor" hue, shared across themes pending tuning
-            0x00404858, // HexView — slate "tool" hue
-            0x00604070, // CharMap — muted-purple "utility" hue
-            0x00202830, // Terminal — near-black slate "console" hue
+            0x00100800, // NotifyCenter
+            0x00100800, // Sysmon
+            0x00100800, // HexView
+            0x00100800, // CharMap
+            0x00080400, // Terminal
         },
 
     .console_fg = 0x00FFA830,
@@ -304,11 +305,11 @@ constexpr Theme kSlate10 = {
             0x00252529, // Help  — Slate panel
             0x00252529, // Browser — Slate panel
             0x00252529, // Calendar  — same as Browser/About/Help (info-panel family)
-            0x00305880, // NotifyCenter
-            0x00306070, // Sysmon  — teal "monitor" hue, shared across themes pending tuning
-            0x00404858, // HexView — slate "tool" hue
-            0x00604070, // CharMap — muted-purple "utility" hue
-            0x00202830, // Terminal — near-black slate "console" hue
+            0x00252529, // NotifyCenter
+            0x00252529, // Sysmon
+            0x00252529, // HexView
+            0x00252529, // CharMap
+            0x001A1A20, // Terminal — deep slate console ground
         },
 
     .console_fg = 0x00D4D4D4, // VSCode default editor ink
@@ -418,11 +419,11 @@ constexpr Theme kDuet = {
             0x00141A22, // Help
             0x00141A22, // Browser
             0x00141A22, // Calendar  — same as Browser/About/Help (info-panel family)
-            0x00305880, // NotifyCenter
-            0x00306070, // Sysmon  — teal "monitor" hue, shared across themes pending tuning
-            0x00404858, // HexView — slate "tool" hue
-            0x00604070, // CharMap — muted-purple "utility" hue
-            0x00202830, // Terminal — near-black slate "console" hue
+            0x00141A22, // NotifyCenter
+            0x00141A22, // Sysmon
+            0x00141A22, // HexView
+            0x00141A22, // CharMap
+            0x000F1319, // Terminal — slate console ground
         },
 
     .console_fg = 0x00E8EDF2, // `--ink` — JetBrains-Mono ink in the prototype
@@ -533,11 +534,11 @@ constexpr Theme kDuetLight = {
             0x00ECEEF1, // Help
             0x00ECEEF1, // Browser
             0x00ECEEF1, // Calendar  — same as Browser/About/Help (info-panel family)
-            0x00305880, // NotifyCenter
-            0x00306070, // Sysmon  — teal "monitor" hue, shared across themes pending tuning
-            0x00404858, // HexView — slate "tool" hue
-            0x00604070, // CharMap — muted-purple "utility" hue
-            0x00202830, // Terminal — near-black slate "console" hue
+            0x00F4F5F7, // NotifyCenter
+            0x00F4F5F7, // Sysmon
+            0x00F4F5F7, // HexView
+            0x00F4F5F7, // CharMap
+            0x00161A20, // Terminal — dark contrast ground for VT output
         },
 
     .console_fg = 0x00161A20,
@@ -635,11 +636,11 @@ constexpr Theme kDuetBlue = {
             0x00141A22, // Help
             0x00141A22, // Browser
             0x00141A22, // Calendar  — same as Browser/About/Help (info-panel family)
-            0x00305880, // NotifyCenter
-            0x00306070, // Sysmon  — teal "monitor" hue, shared across themes pending tuning
-            0x00404858, // HexView — slate "tool" hue
-            0x00604070, // CharMap — muted-purple "utility" hue
-            0x00202830, // Terminal — near-black slate "console" hue
+            0x00141A22, // NotifyCenter
+            0x00141A22, // Sysmon
+            0x00141A22, // HexView
+            0x00141A22, // CharMap
+            0x000F1319, // Terminal — slate console ground
         },
     .console_fg = 0x00E8EDF2,
     .console_bg = 0x000F1319,
@@ -720,11 +721,11 @@ constexpr Theme kDuetViolet = {
             0x00141A22, // Help
             0x00141A22, // Browser
             0x00141A22, // Calendar  — same as Browser/About/Help (info-panel family)
-            0x00305880, // NotifyCenter
-            0x00306070, // Sysmon  — teal "monitor" hue, shared across themes pending tuning
-            0x00404858, // HexView — slate "tool" hue
-            0x00604070, // CharMap — muted-purple "utility" hue
-            0x00202830, // Terminal — near-black slate "console" hue
+            0x00141A22, // NotifyCenter
+            0x00141A22, // Sysmon
+            0x00141A22, // HexView
+            0x00141A22, // CharMap
+            0x000F1319, // Terminal — slate console ground
         },
     .console_fg = 0x00E8EDF2,
     .console_bg = 0x000F1319,
@@ -805,11 +806,11 @@ constexpr Theme kDuetGreen = {
             0x00141A22, // Help
             0x00141A22, // Browser
             0x00141A22, // Calendar  — same as Browser/About/Help (info-panel family)
-            0x00305880, // NotifyCenter
-            0x00306070, // Sysmon  — teal "monitor" hue, shared across themes pending tuning
-            0x00404858, // HexView — slate "tool" hue
-            0x00604070, // CharMap — muted-purple "utility" hue
-            0x00202830, // Terminal — near-black slate "console" hue
+            0x00141A22, // NotifyCenter
+            0x00141A22, // Sysmon
+            0x00141A22, // HexView
+            0x00141A22, // CharMap
+            0x000F1319, // Terminal — slate console ground
         },
     .console_fg = 0x00E8EDF2,
     .console_bg = 0x000F1319,
@@ -915,11 +916,11 @@ constexpr Theme kDuetClassic = {
             0x00C0C0C0, // Help         — Win9x panel grey
             0x00FFFFFF, // Browser      — paper white for readability
             0x00FFFFFF, // Calendar  — same as Browser/About/Help (info-panel family)
-            0x00305880, // NotifyCenter
-            0x00306070, // Sysmon  — teal "monitor" hue, shared across themes pending tuning
-            0x00404858, // HexView — slate "tool" hue
-            0x00604070, // CharMap — muted-purple "utility" hue
-            0x00202830, // Terminal — near-black slate "console" hue
+            0x00C0C0C0, // NotifyCenter
+            0x00C0C0C0, // Sysmon
+            0x00C0C0C0, // HexView
+            0x00C0C0C0, // CharMap
+            0x00000000, // Terminal — classic black VT ground
         },
 
     .console_fg = 0x00000000,
@@ -1002,11 +1003,11 @@ constexpr Theme kHighContrast = {
             0x00FFFF00, // Help
             0x00FFFF00, // Browser
             0x00FFFF00, // Calendar  — same as Browser/About/Help (info-panel family)
-            0x00305880, // NotifyCenter
-            0x00306070, // Sysmon  — teal "monitor" hue, shared across themes pending tuning
-            0x00404858, // HexView — slate "tool" hue
-            0x00604070, // CharMap — muted-purple "utility" hue
-            0x00202830, // Terminal — near-black slate "console" hue
+            0x00FFFF00, // NotifyCenter
+            0x00FFFF00, // Sysmon
+            0x00FFFF00, // HexView
+            0x00FFFF00, // CharMap
+            0x00FFFF00, // Terminal
         },
     .role_client =
         {
@@ -1017,11 +1018,11 @@ constexpr Theme kHighContrast = {
             0x00000000, // Help
             0x00000000, // Browser
             0x00000000, // Calendar  — same as Browser/About/Help (info-panel family)
-            0x00305880, // NotifyCenter
-            0x00306070, // Sysmon  — teal "monitor" hue, shared across themes pending tuning
-            0x00404858, // HexView — slate "tool" hue
-            0x00604070, // CharMap — muted-purple "utility" hue
-            0x00202830, // Terminal — near-black slate "console" hue
+            0x00000000, // NotifyCenter
+            0x00000000, // Sysmon
+            0x00000000, // HexView
+            0x00000000, // CharMap
+            0x00000000, // Terminal
         },
 
     .console_fg = 0x00FFFFFF,
@@ -1427,13 +1428,22 @@ void ThemeApplyToAll()
         WindowSetColours(h, t.window_border, t.role_title[i], t.role_client[i], t.window_close);
     }
 
-    // Taskbar colours + console ink / bg + cursor backing all get
-    // refreshed. The caller triggers DesktopCompose afterwards —
-    // these calls only update state, they don't paint.
+    // Taskbar colours + console ink / bg + cursor backing + legacy button
+    // widgets all get refreshed. Drop the presented snapshot so the next
+    // DesktopCompose publishes a clean full-surface frame on theme switch.
+    WidgetRethemeAll(t.taskbar_tab_inactive, t.taskbar_accent, t.window_border, t.banner_fg);
     TaskbarSetColours(t.taskbar_bg, t.taskbar_fg, t.taskbar_accent, t.taskbar_tab_inactive, t.taskbar_border);
-    ConsoleSetColours(t.console_fg, t.console_bg);
+    if (GetDisplayMode() == DisplayMode::Tty)
+    {
+        ConsoleSetColours(TextModeInk(t.console_fg), 0x00000000); // as on entering text mode
+    }
+    else
+    {
+        ConsoleSetColours(t.console_fg, t.console_bg);
+    }
     CursorSetDesktopBackground(t.desktop_bg);
     CursorSetColours(t.cursor_outline, t.cursor_fill);
+    FramebufferDropSnapshot();
 
     // Start menu / popup palette: body = inactive-tab recess panel
     // (taskbar's "darkest" surface so the menu reads as a deeper
@@ -1849,6 +1859,11 @@ u8 ThemeEffectiveMotionIntensity()
         return t.motion_intensity;
     }
     return t.motion_intensity;
+}
+
+bool ThemeMotionRequested()
+{
+    return g_motion_override == MotionOverride::kOn && ThemeEffectiveMotionIntensity() != 0;
 }
 
 const ShellStyleConfig& ShellStyleCurrent() noexcept

@@ -31,6 +31,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -268,6 +269,34 @@ RawDirAudit AuditRawDirOnDisk(const duetos::fs::fat32::Volume& v, duetos::u32 fi
 // Minimal hosted shims backing kernel/fs/fat32_{dir,lookup,read,write,create}.cpp
 // =========================================================================
 
+namespace duetos
+{
+namespace
+{
+// Live KMalloc blocks (address -> bytes).
+std::map<const u8*, u64> g_heap_blocks;
+std::mutex g_heap_lock;
+
+// The kernel direct-map DMA contract: every FAT32 transfer uses `g_scratch` or
+// a KMalloc block (never a caller / stack buffer outside the direct map).
+bool DmaBufferAllowed(const void* buf, std::size_t bytes)
+{
+    const auto* b = static_cast<const u8*>(buf);
+    const u8* lo = fs::fat32::internal::g_scratch;
+    const u8* hi = lo + sizeof(fs::fat32::internal::g_scratch);
+    if (b >= lo && b <= hi && bytes <= static_cast<std::size_t>(hi - b))
+        return true;
+    const std::lock_guard<std::mutex> lock(g_heap_lock);
+    auto it = g_heap_blocks.upper_bound(b);
+    if (it == g_heap_blocks.begin())
+        return false;
+    --it;
+    const u64 at = static_cast<u64>(b - it->first);
+    return at < it->second && bytes <= it->second - at;
+}
+} // namespace
+} // namespace duetos
+
 namespace duetos::drivers::storage
 {
 
@@ -275,13 +304,8 @@ i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
 {
     if (handle >= 2 || buf == nullptr)
         return -1;
-    // Enforce the kernel direct-map DMA contract: every FAT32 BlockDeviceRead
-    // must target `g_scratch` (never a caller/stack buffer outside direct map).
-    const auto* b = static_cast<const u8*>(buf);
-    const u8* scratch_lo = fs::fat32::internal::g_scratch;
-    const u8* scratch_hi = scratch_lo + sizeof(fs::fat32::internal::g_scratch);
     const std::size_t bytes = static_cast<std::size_t>(count) * kSectorBytes;
-    if (b < scratch_lo || b > scratch_hi || bytes > static_cast<std::size_t>(scratch_hi - b))
+    if (!DmaBufferAllowed(buf, bytes))
         g_dma_buf_outside_scratch.store(true, std::memory_order_relaxed);
     const RamDisk& d = g_disks[handle];
     if (d.inject_read_error || lba > d.sector_count || count > d.sector_count - lba)
@@ -294,11 +318,8 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
 {
     if (handle >= 2 || buf == nullptr)
         return -1;
-    const auto* b = static_cast<const u8*>(buf);
-    const u8* scratch_lo = fs::fat32::internal::g_scratch;
-    const u8* scratch_hi = scratch_lo + sizeof(fs::fat32::internal::g_scratch);
     const std::size_t bytes = static_cast<std::size_t>(count) * kSectorBytes;
-    if (b < scratch_lo || b > scratch_hi || bytes > static_cast<std::size_t>(scratch_hi - b))
+    if (!DmaBufferAllowed(buf, bytes))
         g_dma_buf_outside_scratch.store(true, std::memory_order_relaxed);
     RamDisk& d = g_disks[handle];
     if (d.inject_write_error || lba > d.sector_count || count > d.sector_count - lba)
@@ -332,11 +353,18 @@ namespace duetos::mm
 
 void* KMalloc(u64 bytes)
 {
-    return std::malloc(static_cast<std::size_t>(bytes == 0 ? 1 : bytes));
+    void* const p = std::malloc(static_cast<std::size_t>(bytes == 0 ? 1 : bytes));
+    const std::lock_guard<std::mutex> lock(g_heap_lock);
+    g_heap_blocks[static_cast<const u8*>(p)] = bytes;
+    return p;
 }
 
 void KFree(void* ptr)
 {
+    {
+        const std::lock_guard<std::mutex> lock(g_heap_lock);
+        g_heap_blocks.erase(static_cast<const u8*>(ptr));
+    }
     std::free(ptr);
 }
 
@@ -397,14 +425,6 @@ u32 LeU32(const u8* p)
 bool ReadSector(u32 handle, u64 lba)
 {
     return drivers::storage::BlockDeviceRead(handle, lba, 1, g_scratch) == 0;
-}
-
-bool ReadCluster(const Volume& v, u32 cluster)
-{
-    if (cluster < 2)
-        return false;
-    const u64 lba = static_cast<u64>(v.data_start_sector) + static_cast<u64>(cluster - 2) * v.sectors_per_cluster;
-    return drivers::storage::BlockDeviceRead(v.block_handle, lba, v.sectors_per_cluster, g_scratch) == 0;
 }
 
 void Fat32InvalidateFatCache()

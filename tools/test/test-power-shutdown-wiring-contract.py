@@ -163,8 +163,10 @@ class ShutdownWiringContract(unittest.TestCase):
         init = function_body(hooks, r"void\s+PowerShutdownInit\s*\(\s*\)")
         for needle in (
             r"ShutdownPhase::Filesystem\s*,\s*&SessionRestoreHook",
+            r"ShutdownPhase::Filesystem\s*,\s*&QuotaSaveHook",
             r"ShutdownPhase::Filesystem\s*,\s*&KlogPersistHook",
             r"ShutdownPhase::BlockFlush\s*,\s*&BlockFlushAllHook",
+            r"ShutdownPhase::ControllerOff\s*,\s*&Fat32CleanHook",
             r"ShutdownPhase::ControllerOff\s*,\s*&drivers::storage::NvmeShutdownPrepare",
             r"ShutdownPhase::ControllerOff\s*,\s*&drivers::storage::AhciShutdownPrepare",
             r"PowerSuspendSetStorageFlush\s*\(\s*&PowerFlushStorage\s*\)",
@@ -172,7 +174,14 @@ class ShutdownWiringContract(unittest.TestCase):
             self.assertRegex(init, needle)
         self.assertRegex(function_body(hooks, r"void\s+SessionRestoreHook\s*\("), r"SessionRestoreSave\s*\(")
         self.assertRegex(function_body(hooks, r"void\s+KlogPersistHook\s*\("), r"KlogPersistFlush\s*\(")
+        # Usage is otherwise saved every 5 s: an orderly reboot must not lose it.
+        self.assertRegex(function_body(hooks, r"void\s+QuotaSaveHook\s*\("), r"QuotaPolicyFlush\s*\(")
         self.assertRegex(function_body(hooks, r"void\s+BlockFlushAllHook\s*\("), r"BlockDeviceFlush\s*\(")
+        # The clean mark is the last file system write: after the flush phase (which S3 also runs, so it
+        # must not be in it) and before the first controller goes offline.
+        self.assertRegex(function_body(hooks, r"void\s+Fat32CleanHook\s*\("), r"Fat32FreezeForShutdown\s*\(")
+        self.assert_before(init, r"&Fat32CleanHook", r"&drivers::storage::NvmeShutdownPrepare", "PowerShutdownInit")
+        self.assertNotRegex(code_only("kernel/power/suspend.cpp"), r"Fat32FreezeForShutdown")
         self.assertRegex(code_only("kernel/core/boot_bringup.cpp"), r"power::PowerShutdownInit\s*\(\s*\)\s*;")
 
     def test_suspend_flushes_before_any_prepare(self) -> None:

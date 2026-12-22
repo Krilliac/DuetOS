@@ -57,6 +57,11 @@
  * time self-tests log.
  */
 
+namespace duetos::drivers::usb
+{
+enum class UsbClassDriver : u8; // usb_class_bind.h
+}
+
 namespace duetos::drivers::usb::xhci
 {
 
@@ -389,14 +394,26 @@ u64 XhciDeviceToken(u8 slot_id);
 /// Lock-free snapshot of the device table; task context.
 bool XhciDeviceDetachPending(u64 token);
 
+/// Room for the token of every device the driver can hold.
+inline constexpr u32 kMaxDeviceTokens = 48;
+
 /// Enumerate every live (in-use, not gone) device's globally unique token
 /// across all xHCI controllers (distinguishes identical slot IDs on different
 /// controllers). Returns count written.
 u32 XhciEnumerateDeviceTokens(u64* out, u32 max);
 
+/// The network or Bluetooth driver that can run the live device `token`, as
+/// enumeration read it from the configuration descriptor. None for other
+/// devices and while enumeration still talks to the device.
+UsbClassDriver XhciDeviceClassDriver(u64 token);
+
 /// True when `token` names a live (in-use, not gone) device on a live
 /// controller.
 bool XhciDeviceIsAlive(u64 token);
+
+/// True when `token` names a live device that enumeration has finished with.
+/// Control transfers to any other device are refused.
+bool XhciDeviceIsEnumerated(u64 token);
 
 /// True when `token` names a live device whose host controller advertises
 /// 64-bit DMA addressing (HCCPARAMS1.AC64). Returns false on unknown/gone
@@ -449,17 +466,11 @@ bool XhciControlIn(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wI
 /// failure completion. `len` must be <= mm::kPageSize.
 bool XhciControlOut(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, const void* buf, u16 len);
 
-/// Teardown contract for the three XhciConfigure*Endpoint calls below:
-/// they write the device's input context and store a new ring into its
-/// record with no EP0 claim and no `gone` re-check after the initial
-/// slot lookup. XhciPortDetach frees those pages (TeardownDeviceState)
-/// right after the class-driver detach callbacks return, so a caller
-/// must be serialised against that point: CDC-ECM, RNDIS and btusb call
-/// these only under their lifecycle mutex, which their detach callbacks
-/// take before returning; the HID interrupt-OUT path runs on the
-/// enumeration / hotplug task that also runs XhciPortDetach. A new caller
-/// must hold such a lock (and a detach callback that takes it) or run
-/// on that task.
+/// The XhciConfigure*Endpoint calls below pin the device record for the whole
+/// call and take turns on its one input-context page, so callers in different
+/// tasks need no lock of their own. They sleep while another task configures an
+/// endpoint of the same device, and return false once the device is gone: task
+/// context only, no spinlock held.
 ///
 /// Allocate a transfer ring and submit Configure Endpoint so the
 /// given bulk endpoint becomes active. `ep_addr` is the USB
@@ -476,6 +487,24 @@ bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet);
 /// caller passes to XhciBulkPoll, or 0 on error (endpoint not
 /// configured / ring full).
 u64 XhciBulkSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len);
+
+/// One physically contiguous piece of a chained bulk transfer. It must not
+/// cross a 64 KiB boundary (xHCI 6.4.1), and every piece except the last must
+/// be a multiple of the endpoint's max packet size.
+struct XhciBulkSegment
+{
+    u64 phys;
+    u32 len;
+};
+
+/// Submit `segs` as one transfer (chained Normal TRBs) with one doorbell and
+/// one completion. Returns the address for XhciBulkPollByToken, or 0 when
+/// nothing was queued. A transfer never spans the ring's Link TRB, so fewer
+/// segments than asked may be queued: `*out_len` is the byte count that was,
+/// and the caller submits the rest once this part completed. The segments
+/// belong to the controller until then or until XhciEndpointRecoverByToken
+/// succeeds. Task context; takes the endpoint lock, never sleeps.
+u64 XhciBulkSubmitChainByToken(u64 token, u8 ep_addr, const XhciBulkSegment* segs, u32 count, u32* out_len);
 
 /// Poll the event ring for a Transfer Event completing `trb_phys`.
 /// Returns true on Success (and writes the byte count the
@@ -587,6 +616,13 @@ inline constexpr u32 kXhciMaxHidOutputReportBytes = 256;
 /// call from process context with no spinlock held. Fails fast
 /// (returns false) once the controller or device has been marked gone.
 bool XhciSendHidOutputReport(u8 slot_id, u8 iface_num, u8 int_out_ep, u8 report_id, const u8* data, u32 len);
+
+/// Send the HID keyboard light mask (keyboard_leds.h) to every live USB
+/// keyboard that has a Caps Lock light and does not show it yet. False when a
+/// report did not get through and is worth another try; a keyboard that
+/// refuses its report is not asked again. Waits for each transfer: task
+/// context, no lock held.
+bool XhciKeyboardsSetLeds(u8 mask);
 
 // ---- Isochronous endpoints (xhci_isoch.cpp) ----
 

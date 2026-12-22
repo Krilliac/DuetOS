@@ -291,7 +291,8 @@ inline constexpr u8 kPatTypeWp = 0x05U;
 inline constexpr u8 kPatTypeWb = 0x06U;
 inline constexpr u8 kPatTypeUcMinus = 0x07U;
 // PA6 (PAT=1, PCD=1, PWT=0) resets to UC- (0x07) architecturally, so any CPU
-// that has not yet loaded the WC entry falls back safely to UC- rather than WB.
+// without the WC entry falls back safely to UC- rather than WB. APs load it
+// during bring-up (arch/x86_64/pat.h).
 inline constexpr u8 kPatWcSlotIndex = 6U;
 
 constexpr u64 PatEncodeSlot(u64 pat_msr, u8 slot, u8 mem_type)
@@ -362,6 +363,192 @@ inline constexpr u32 kFramebufferHiDpiWidthThreshold = 2200U;
 constexpr u32 FramebufferComputeDpiScale(u32 width)
 {
     return (width >= kFramebufferHiDpiWidthThreshold) ? 2U : 1U;
+}
+
+// ---------------------------------------------------------------------------
+// Pure integer subpixel anti-aliasing coverage math (zero FPU, constexpr).
+//
+// Shared by `framebuffer.cpp`, `shadow.cpp`, `desktop_icons.cpp`, and hosted
+// unit tests (`tests/host/test_shadow_atlas.cpp`). All corner-radius math uses
+// `r1 = radius - 1` so solid interiors match `RoundedCornerRowInset` in
+// `backdrop_blur.h` bit-for-bit with a smooth 1-pixel alpha-blended AA fringe.
+// ---------------------------------------------------------------------------
+
+/// Exact integer floor square root of a 64-bit unsigned value (zero FPU).
+constexpr u32 AaIsqrtU64(u64 v)
+{
+    if (v == 0ULL)
+    {
+        return 0U;
+    }
+    u64 res = 0ULL;
+    u64 bit = 1ULL << 62;
+    while (bit > v)
+    {
+        bit >>= 2;
+    }
+    while (bit != 0ULL)
+    {
+        if (v >= res + bit)
+        {
+            v -= res + bit;
+            res = (res >> 1) + bit;
+        }
+        else
+        {
+            res >>= 1;
+        }
+        bit >>= 2;
+    }
+    return static_cast<u32>(res);
+}
+
+/// Coverage (0..255) for a filled rounded-rect corner pixel at offset `(dx, dy)`
+/// from the outer corner (`0 <= dx <= r1`, `0 <= dy <= r1`, where `r1 = radius - 1`).
+/// Pixels with `vx^2 + vy^2 <= r1^2` return 255 (exact match with
+/// `RoundedCornerRowInset`), pixels with `d >= r1 + 1` return 0, and pixels in
+/// the 1-px outer fringe `(r1, r1 + 1)` ramp smoothly from 255 to 0.
+constexpr u8 AaRoundFillCoverage(u32 dx, u32 dy, u32 r1)
+{
+    if (r1 == 0U || dx >= r1 || dy >= r1)
+    {
+        return 255U;
+    }
+    const u64 vx = static_cast<u64>(r1 - dx);
+    const u64 vy = static_cast<u64>(r1 - dy);
+    const u64 d2 = vx * vx + vy * vy;
+    const u64 r1_sq = static_cast<u64>(r1) * static_cast<u64>(r1);
+    if (d2 <= r1_sq)
+    {
+        return 255U;
+    }
+    const u64 r_out = static_cast<u64>(r1) + 1ULL;
+    if (d2 >= r_out * r_out)
+    {
+        return 0U;
+    }
+    const u32 d_q8 = AaIsqrtU64(d2 << 16);
+    const u32 out_q8 = static_cast<u32>(r_out) << 8;
+    if (d_q8 >= out_q8)
+    {
+        return 0U;
+    }
+    const u32 cov = ((out_q8 - d_q8) * 255U + 128U) >> 8;
+    return static_cast<u8>((cov > 255U) ? 255U : cov);
+}
+
+/// Coverage (0..255) for a 1-px anti-aliased rounded-rect corner outline
+/// centered on radius `r1 = radius - 1` (`0 <= dx <= r1`, `0 <= dy <= r1`).
+/// Joins straight 1-px edges at `dx == 0, dy == r1` and `dx == r1, dy == 0`
+/// with coverage 255 and ramps smoothly across `(r1 - 1, r1 + 1)`.
+constexpr u8 AaRoundStrokeCoverage(u32 dx, u32 dy, u32 r1)
+{
+    if (r1 == 0U)
+    {
+        return (dx == 0U || dy == 0U) ? 255U : 0U;
+    }
+    if (dx > r1 || dy > r1)
+    {
+        return 0U;
+    }
+    const u64 vx = static_cast<u64>(r1 - dx);
+    const u64 vy = static_cast<u64>(r1 - dy);
+    const u64 d2 = vx * vx + vy * vy;
+    const u64 r_out = static_cast<u64>(r1) + 1ULL;
+    if (d2 >= r_out * r_out)
+    {
+        return 0U;
+    }
+    if (r1 > 1U)
+    {
+        const u64 r_in = static_cast<u64>(r1 - 1U);
+        if (d2 <= r_in * r_in)
+        {
+            return 0U;
+        }
+    }
+    const u32 d_q8 = AaIsqrtU64(d2 << 16);
+    const u32 r1_q8 = r1 << 8;
+    const u32 ad_q8 = (d_q8 >= r1_q8) ? (d_q8 - r1_q8) : (r1_q8 - d_q8);
+    if (ad_q8 >= 256U)
+    {
+        return 0U;
+    }
+    const u32 cov = ((256U - ad_q8) * 255U + 128U) >> 8;
+    return static_cast<u8>((cov > 255U) ? 255U : cov);
+}
+
+/// Coverage (0..255) for a 1-px anti-aliased circle outline of integer `radius`
+/// at offset `(abs_dx, abs_dy)` from the circle centre.
+constexpr u8 AaCircleStrokeCoverage(u32 abs_dx, u32 abs_dy, u32 radius)
+{
+    if (radius == 0U)
+    {
+        return (abs_dx == 0U && abs_dy == 0U) ? 255U : 0U;
+    }
+    const u64 d2 =
+        static_cast<u64>(abs_dx) * static_cast<u64>(abs_dx) + static_cast<u64>(abs_dy) * static_cast<u64>(abs_dy);
+    const u64 r_out = static_cast<u64>(radius) + 1ULL;
+    if (d2 >= r_out * r_out)
+    {
+        return 0U;
+    }
+    if (radius > 1U)
+    {
+        const u64 r_in = static_cast<u64>(radius - 1U);
+        if (d2 <= r_in * r_in)
+        {
+            return 0U;
+        }
+    }
+    const u32 d_q8 = AaIsqrtU64(d2 << 16);
+    const u32 r_q8 = radius << 8;
+    const u32 ad_q8 = (d_q8 >= r_q8) ? (d_q8 - r_q8) : (r_q8 - d_q8);
+    if (ad_q8 >= 256U)
+    {
+        return 0U;
+    }
+    const u32 cov = ((256U - ad_q8) * 255U + 128U) >> 8;
+    return static_cast<u8>((cov > 255U) ? 255U : cov);
+}
+
+/// Coverage (0..255) for a filled anti-aliased circle of integer `radius` at
+/// offset `(abs_dx, abs_dy)` from the circle centre. Interior `d <= radius - 0.5`
+/// returns 255; outer fringe `(radius - 0.5, radius + 0.5)` ramps smoothly to 0.
+constexpr u8 AaCircleFillCoverage(u32 abs_dx, u32 abs_dy, u32 radius)
+{
+    if (radius == 0U)
+    {
+        return (abs_dx == 0U && abs_dy == 0U) ? 255U : 0U;
+    }
+    const u64 d2 =
+        static_cast<u64>(abs_dx) * static_cast<u64>(abs_dx) + static_cast<u64>(abs_dy) * static_cast<u64>(abs_dy);
+    const u64 r_out = static_cast<u64>(radius) + 1ULL;
+    if (d2 >= r_out * r_out)
+    {
+        return 0U;
+    }
+    if (radius > 1U)
+    {
+        const u64 r_in = static_cast<u64>(radius - 1U);
+        if (d2 <= r_in * r_in)
+        {
+            return 255U;
+        }
+    }
+    const u32 d_q8 = AaIsqrtU64(d2 << 16);
+    const u32 inner_q8 = (radius << 8) - 128U;
+    const u32 outer_q8 = (radius << 8) + 128U;
+    if (d_q8 <= inner_q8)
+    {
+        return 255U;
+    }
+    if (d_q8 >= outer_q8)
+    {
+        return 0U;
+    }
+    const u32 cov = ((outer_q8 - d_q8) * 255U + 128U) >> 8;
+    return static_cast<u8>((cov > 255U) ? 255U : cov);
 }
 
 /// Axis-aligned dirty-rect that pixel-write primitives accumulate
@@ -545,21 +732,26 @@ struct DamageBandSet
 /// second call is a no-op. If GRUB didn't provide a tag or the tag
 /// describes an unsupported mode, logs the reason to the serial
 /// console and leaves the driver `Available() == false`. The
-/// multiboot info phys passed here is stashed so a later
-/// `FramebufferReinit` can re-locate the tag.
+/// surface it binds (address, geometry, colour layout) is copied so a
+/// later `FramebufferReinit` can bind it again. Boot only: the
+/// Multiboot2 info is read through the low identity map.
 void FramebufferInit(uptr multiboot_info_phys);
 
-/// Re-init using the multiboot info phys captured during the
-/// first FramebufferInit call. Used by the driver fault-domain
-/// registry to drive the surface through a teardown + re-init
-/// without needing the boot-time multiboot pointer threaded
-/// through every call site.
+/// Bind the boot surface again from the copy the first
+/// FramebufferInit took; it does not read the Multiboot2 info, so it
+/// is safe at runtime. Used by the driver fault-domain registry to
+/// drive the surface through a teardown + re-init. Leaves the driver
+/// disabled when boot found no usable framebuffer. Idempotent until
+/// the next `FramebufferTeardown`. The caller holds CompositorLock
+/// when a compositor may be running.
 void FramebufferReinit();
 
 /// Drop the active framebuffer surface so a subsequent
 /// `FramebufferReinit` runs cleanly: clears Available(), zeroes
 /// the cached info, drops the present-hook + compose state, and
-/// resets the init-once guard. The MMIO mapping leaks (the arena
+/// resets the init-once guard. The compose shadow and the presented
+/// snapshot are freed, unless a compose is in flight (callers hold
+/// CompositorLock, so none is). The MMIO mapping leaks (the arena
 /// is a bump allocator); see FramebufferRebind for the same
 /// caveat. Idempotent.
 void FramebufferTeardown();
@@ -573,8 +765,8 @@ void FramebufferTeardown();
 /// shadow either reads out-of-bounds (new res larger) or mis-blits
 /// (new res smaller). No-op while a compose pass is active (the
 /// caller must not be mid-frame) and when no shadow exists yet.
-/// Returns the freed pages to the frame allocator — unlike
-/// `FramebufferTeardown`, which leaks them.
+/// Returns the freed pages to the frame allocator. `FramebufferTeardown`
+/// calls it too, unless a compose is in flight.
 void FramebufferDropComposeBuffers();
 
 /// True if init found a usable framebuffer and drawing is permitted.
@@ -613,8 +805,8 @@ void FramebufferPutPixel(u32 x, u32 y, u32 rgb);
 /// Read one pixel from the LIVE framebuffer at (x, y). Returns
 /// `0` for out-of-range coordinates or `!Available()`. Bypasses
 /// the compose shadow buffer — callers that need "what was just
-/// written this compose pass" must finish their pass + EndCompose
-/// first. The cursor backing-store sampler is the primary client.
+/// written this compose pass" use FramebufferReadComposePixel or
+/// finish their pass + EndCompose first.
 u32 FramebufferReadPixel(u32 x, u32 y);
 
 /// Read one pixel from the active compose target (`g_shadow_base`
@@ -750,16 +942,18 @@ void FramebufferBlendRoundRect(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 argb)
 /// Clipped; no-op on empty dimensions or !Available().
 void FramebufferDrawRoundRect(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 rgb);
 
-/// Bresenham line from (x0, y0) to (x1, y1) inclusive in `rgb`.
-/// Iterates pixels one at a time — useful for chrome details
-/// (close-button "X" glyphs, accent strips, simple icons) where
-/// a Manhattan-aligned filled rect would look wrong. Works for
-/// every octant; coordinates are clipped per-pixel against the
-/// surface so off-screen segments are silent no-ops.
+/// One-pixel line from (x0, y0) to (x1, y1) inclusive in `rgb`, for
+/// chrome details (close-button "X" glyphs, chevrons, simple icons).
 ///
-/// Cost is O(max(|dx|, |dy|)) — one branch + one per-pixel
-/// PutPixel. Bounded by `kFbMaxLinePixels` so a malicious caller
-/// with insane endpoints can't spin the loop forever.
+/// Horizontal and vertical lines are a crisp run of opaque pixels. Any
+/// other slope is anti-aliased from each pixel's distance to the segment
+/// (`AaStrokeLine` in `aa_stroke.h`, integer only), exact diagonals
+/// included: the line's own pixels are opaque and their neighbours carry
+/// a soft fringe.
+///
+/// Clipped to the surface, and only the visible part is walked, so
+/// off-screen segments cost nothing. An endpoint more than
+/// `kAaMaxLineCoord` from the origin draws nothing.
 ///
 /// No-op if `!Available()`.
 void FramebufferDrawLine(i32 x0, i32 y0, i32 x1, i32 y1, u32 rgb);
@@ -801,45 +995,25 @@ void FramebufferFillCircle(i32 cx, i32 cy, u32 radius, u32 rgb);
 /// no-op on empty dimensions or `!Available()`.
 void FramebufferPunchCorners(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 punch_rgb);
 
-/// Stroke a partial circular arc — every pixel in the
-/// `[start_deg, start_deg + sweep_deg)` sector at distance
-/// `radius` from `(cx, cy)`, plotted in `rgb`. Iterates `θ` in
-/// 1° steps so the arc is dense enough at small radii (≤ 64 px)
-/// to look continuous; larger radii will see visible gaps until
-/// a per-radius step refinement lands.
+/// Stroke a circular arc: the part of the ring of `radius` around
+/// `(cx, cy)` from `start_deg` for `sweep_deg` degrees, in `rgb`,
+/// anti-aliased on its inner and outer edge and at both ends (integer
+/// coverage, no floating point; `AaStrokeArc` in `aa_stroke.h`).
 ///
-/// `thickness` paints `thickness` concentric arcs at radii
-/// `[radius - thickness/2, radius + (thickness+1)/2)` so a
-/// 1-px stroke is a single arc, 2-px is `r-0` and `r+1`, 3-px
-/// is `r-1`, `r`, `r+1`, etc. Pixel-aligned, no anti-aliasing.
+/// `thickness` is the ring's width in pixels (clamped to 64). An odd
+/// thickness is centred on `radius`; an even one sits half a pixel further
+/// out, so a 2 px ring covers `radius` and `radius + 1`.
 ///
-/// Angles are in degrees, with 0° = positive X (3 o'clock) and
-/// increasing clockwise (matching a Y-down framebuffer's
-/// "counterclockwise on screen" intuition would require
-/// flipping the sin sign — left as-is so the API matches an
-/// SVG-style coordinate system the way the prototype's design
-/// language thinks).
+/// Angles are whole degrees, 0 = positive X (3 o'clock), increasing
+/// clockwise on the Y-down framebuffer (the SVG convention). `sweep_deg`
+/// may be negative (the arc runs the other way from `start_deg`); 360 or
+/// more draws the full ring.
 ///
-/// `sweep_deg` may be negative (sweep counter-clockwise) or
-/// > 360 (multiple revolutions). Negative `radius` is a no-op.
-/// No-op if `!Available()` or `thickness == 0`.
+/// Cost follows the ring's visible area, not its bounding box: each row is
+/// walked only where the ring crosses it. `radius` is clamped to the larger
+/// framebuffer dimension. No-op if `!Available()`, `radius <= 0` or
+/// `thickness == 0`.
 void FramebufferStrokeArc(i32 cx, i32 cy, i32 radius, i32 start_deg, i32 sweep_deg, u32 thickness, u32 rgb);
-
-/// Double-precision variant of `FramebufferStrokeArc`. Accepts fractional
-/// degree values for both `start_deg` and `sweep_deg`, giving smooth
-/// sub-degree arc rotation without integer-step quantisation.
-///
-/// The step size is approximately 1 pixel of arc length at `radius`
-/// (≈ 57.3 / radius degrees, clamped to [0.1°, 1.0°]) so arcs stay
-/// dense and gapless across the full radius range the wallpaper uses.
-///
-/// Uses linear interpolation of the Q16.16 integer sin/cos table
-/// (no <math.h> dependency). Accuracy vs true sin/cos is < 0.0015
-/// relative error — invisible at any screen resolution.
-///
-/// All other semantics match `FramebufferStrokeArc`. No-op if
-/// `!Available()`, `radius <= 0`, or `thickness == 0`.
-void FramebufferStrokeArcFloat(i32 cx, i32 cy, i32 radius, double start_deg, double sweep_deg, u32 thickness, u32 rgb);
 
 /// Path-op tag for `FramebufferStrokePath`. The op carries 0–3
 /// `(x, y)` pairs depending on the tag.
@@ -866,17 +1040,20 @@ struct PathSegment
 };
 
 /// Stroke a sequence of path segments at `thickness` pixels in
-/// `rgb`. Lines are walked Bresenham-style and stamped with a
-/// `thickness × thickness` square at each pixel; cubic Bézier
-/// segments are flattened with adaptive de Casteljau
-/// subdivision (depth-capped at 8) until each leaf segment's
-/// chord deviation is ≤ 1 pixel, then stroked as line segments.
-/// `Close` strokes from the current pen back to the most recent
-/// `Move`. A bare `Line`/`Cubic`/`Close` without a preceding
+/// `rgb`. Cubic Bezier segments are flattened with adaptive de
+/// Casteljau subdivision (depth-capped at 8) until each leaf
+/// segment's chord deviation is <= 1 pixel, then stroked as line
+/// segments. `Close` strokes from the current pen back to the most
+/// recent `Move`. A bare `Line`/`Cubic`/`Close` without a preceding
 /// `Move` implicitly anchors at `(0, 0)`.
 ///
+/// Each straight piece is anti-aliased with round caps
+/// (`AaStrokeLine`), true to `thickness` at any angle. Axis-aligned
+/// pieces stay a crisp rectangle with the square ends a
+/// `thickness`-square pen leaves. `thickness` is clamped to 64.
+///
 /// Cost is bounded by the sum of segment lengths in pixels
-/// times `thickness` — fine for chrome / wallpaper geometry,
+/// times `thickness`: fine for chrome / wallpaper geometry,
 /// not intended for blitting bulk imagery.
 ///
 /// `thickness == 0` or `count == 0` is a no-op. No-op if
@@ -938,6 +1115,9 @@ void FramebufferDrawStringTransparent(u32 x, u32 y, const char* text, u32 fg);
 /// framebuffer. Stops at NUL or when the next cell would
 /// exceed framebuffer width.
 void FramebufferDrawStringScaled(u32 x, u32 y, const char* text, u32 fg, u32 bg, u32 scale);
+
+/// The same without a background: only the ink is painted.
+void FramebufferDrawStringScaledTransparent(u32 x, u32 y, const char* text, u32 fg, u32 scale);
 
 /// Pixel width of `text` rendered at scale (i.e. strlen * 8 *
 /// scale, bounded). NUL-safe.
@@ -1015,6 +1195,14 @@ using FramebufferPresentFn = void (*)(const DamageRect& damage);
 void FramebufferSetPresentHook(FramebufferPresentFn fn);
 void FramebufferPresent();
 
+/// Send one rectangle of the live surface to the present hook now, outside
+/// the compositor's damage accounting. For writers that draw on the live
+/// surface between composes: the mouse pointer, the security guard's prompt.
+/// No-op without a hook (firmware framebuffer, Bochs VBE) and during a
+/// compose, whose pixels are not on the live surface yet. The caller owns
+/// the live surface (CompositorLock, or the guard's exclusive prompt).
+void FramebufferPresentRect(u32 x, u32 y, u32 w, u32 h);
+
 /// Manually extend the damage union by `(x, y, w, h)`. Called
 /// internally by every pixel-write primitive after it clips its
 /// rect to the surface; advanced callers (a backend that paints
@@ -1086,6 +1274,33 @@ void FramebufferInvalidateSnapshot(u32 x, u32 y, u32 w, u32 h);
 /// drop-shadow has scribbled live pixels that aren't tracked in
 /// the per-frame damage rect).
 void FramebufferDropSnapshot();
+
+/// Give the screen to one painter (the image guard's prompt,
+/// security/guard_prompt_screen.h). While it is held, every primitive in
+/// this header and every compose pass writes nothing, except between
+/// FramebufferHoldPaintBegin and FramebufferHoldPaintEnd. Everything a
+/// program can reach the screen with goes through these primitives, so
+/// nothing can cover the holder. Caller holds CompositorLock; the panic
+/// screen alone releases the hold without it.
+void FramebufferHoldScreen(bool held);
+bool FramebufferScreenHeld();
+void FramebufferHoldPaintBegin();
+void FramebufferHoldPaintEnd();
+/// True from FramebufferHoldPaintEnd until the hold ends, the framebuffer
+/// moves to another surface or its pixels are lost: what the holder painted is on the screen.
+/// Lock-free.
+bool FramebufferHoldPainted();
+/// The live surface no longer shows what was painted (the adapter was off, or
+/// something else owned its memory): the next frame, or the holder of the
+/// screen, paints every pixel again. FramebufferInvalidateSnapshot does
+/// nothing while the screen is held. A driver that wakes its adapter calls this
+/// before DPMS reports On. Without the compositor lock it reaches the holder
+/// for sure, but a compose that is running may still finish its snapshot.
+void FramebufferPixelsLost();
+/// How often that happened, a new or removed surface and a released hold
+/// included: whatever makes FramebufferHoldPainted false counts, so that a
+/// holder which was painted again in the meantime can tell. Lock-free.
+u64 FramebufferPixelsLostCount();
 
 /// Begin an offscreen compose pass. While compose is active every
 /// pixel-write primitive in this header (`FramebufferPutPixel`,

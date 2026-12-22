@@ -60,7 +60,9 @@
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "security/canary.h"
+#include "subsystems/linux/linux_mount_gate.h"
 #include "subsystems/linux/linux_stat_times.h"
+#include "subsystems/linux/linux_file_id.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "sync/spinlock.h"
 #include "util/nospec.h"
@@ -410,6 +412,12 @@ bool VfsMountVisibleFromRoot(const RamfsNode*, const char* mount_point)
     return g_fat_mount_visible && std::strcmp(mount_point, "/disk/0") == 0;
 }
 
+// Unmapped paths in this test lie outside every mount.
+bool VfsMountResolveVisibleCopy(const RamfsNode*, const char*, u64, MountEntry*, const char**)
+{
+    return false;
+}
+
 const MountEntry* VfsMountResolve(const char*, const char**)
 {
     return nullptr;
@@ -531,6 +539,13 @@ bool Fat32LookupPath(const Volume* v, const char* path, DirEntry* out)
     {
         if (v != &g_fat_volumes[i])
             continue;
+        if (std::strcmp(path, "/") == 0)
+        {
+            *out = DirEntry{};
+            out->attributes = 0x10;
+            out->first_cluster = v->root_cluster;
+            return true;
+        }
         auto it = g_fat_entries.find({i, path});
         if (it == g_fat_entries.end())
             return false;
@@ -629,8 +644,12 @@ bool LinuxFillStatFromSnapshot(core::Process*, const core::Process::LinuxFd& sna
     return false;
 }
 
-// FAT32 stat as StatFat32Path: a volume root reports st_dev vol + 1 and
-// st_ino root_cluster, an entry st_dev 1 and st_ino its first cluster.
+// FAT32 stat as StatFat32Path.
+void PutFatStat(u8* st, u32 mode, const LinuxFileId& id)
+{
+    PutStat(st, mode, id.dev, id.ino);
+}
+
 i64 StatFat32(u32 vol, const char* leaf, u8* st)
 {
     const fs::fat32::Volume* v = fs::fat32::Fat32Volume(vol);
@@ -638,13 +657,13 @@ i64 StatFat32(u32 vol, const char* leaf, u8* st)
         return kENOENT;
     if (leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'))
     {
-        PutStat(st, 040755u, vol + 1ull, v->root_cluster);
+        PutFatStat(st, 040755u, LinuxFat32RootId(vol, v->root_cluster));
         return 0;
     }
     fs::fat32::DirEntry e{};
     if (!fs::fat32::Fat32LookupPath(v, leaf, &e))
         return kENOENT;
-    PutStat(st, (e.attributes & 0x10) ? 040755u : 0100644u, 1, e.first_cluster);
+    PutFatStat(st, (e.attributes & 0x10) ? 040755u : 0100644u, LinuxFat32FileId(vol, e));
     return 0;
 }
 
@@ -778,7 +797,6 @@ namespace
 #include "w3ubd_utimens_timespec_error.inc"
 #include "w3ubd_utimes_timeval_error.inc"
 #include "w3ubd_ramvol_chmod_errno.inc"
-#include "fuchmod_fat32_mount_visible.inc"
 #include "fuchmod_stat_u64_at.inc"
 #include "fuchmod_stat_is_fat32_node.inc"
 #include "fuchmod_resolve_modeless_fat.inc"

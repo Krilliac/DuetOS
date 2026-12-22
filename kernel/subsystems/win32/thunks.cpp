@@ -97,7 +97,8 @@ constexpr u32 kOffGetTickCount = 0x213;                      // 12 bytes (shared
 constexpr u32 kOffHeapSize = 0x21F;                          // 11 bytes
 constexpr u32 kOffHeapRealloc = 0x22A;                       // 16 bytes
 constexpr u32 kOffRealloc = 0x23A;                           // 16 bytes
-constexpr u32 kOffMissLogger = 0x24A;                        // 41 bytes
+constexpr u32 kOffMissLogger = 0x24A;                        // 19 bytes
+constexpr u32 kOffMissLoggerStatus = 0x25D;                  // 22 bytes (same report, returns a failure status)
 constexpr u32 kOffPArgc = 0x273;                             // 6 bytes
 constexpr u32 kOffPArgv = 0x279;                             // 6 bytes
 constexpr u32 kOffPCommode = 0x27F;                          // 6 bytes
@@ -781,6 +782,27 @@ bool AsciiEqual(const char* a, const char* b)
     return *a == 0 && *b == 0;
 }
 
+// Does a caller of this import read a returned 0 as "it worked"? Every
+// function of bcrypt.dll (NTSTATUS) and ncrypt.dll (SECURITY_STATUS) is such
+// a function, except NCryptIsKeyHandle (BOOL). Of wintrust.dll only the three
+// verdict calls are: its other helpers return pointers and BOOLs, where a
+// status code would be used as a pointer.
+// The same holds for the two validity checks of crypt32.dll (LONG, 0 = "now
+// is within the period"); a negative value there reads as "not yet valid".
+// The ".dll" is optional in an import name, as on Windows.
+bool ZeroMeansSuccess(const char* dll, const char* func)
+{
+    if (AsciiCaseEqual(dll, "bcrypt.dll") || AsciiCaseEqual(dll, "bcrypt"))
+        return true;
+    if (AsciiCaseEqual(dll, "ncrypt.dll") || AsciiCaseEqual(dll, "ncrypt"))
+        return !AsciiEqual(func, "NCryptIsKeyHandle");
+    if (AsciiCaseEqual(dll, "crypt32.dll") || AsciiCaseEqual(dll, "crypt32"))
+        return AsciiEqual(func, "CertVerifyTimeValidity") || AsciiEqual(func, "CertVerifyCRLTimeValidity");
+    return (AsciiCaseEqual(dll, "wintrust.dll") || AsciiCaseEqual(dll, "wintrust")) &&
+           (AsciiEqual(func, "WinVerifyTrust") || AsciiEqual(func, "WinVerifyTrustEx") ||
+            AsciiEqual(func, "WTHelperCertCheckValidSignature"));
+}
+
 #if defined(DUETOS_WIN32_THUNKS_VALIDATE_LINEAR)
 bool Win32ThunksLookupLinear(const char* dll, const char* func, u64* out_va, bool* out_is_noop)
 {
@@ -849,38 +871,28 @@ void Win32ThunksPopulate(u8* dst)
 // handler at offset 0. Encoded byte-by-byte so the layout is
 // unambiguous and matches the header's documented offsets.
 //
-// The stub is intentionally compact (13 bytes) so the page is
-// almost entirely zero; future stubs grow into the rest of the
-// page if/when we need different unresolved-import behaviours
-// (per-import-name logging, runtime DLL load attempt, etc.).
+// The stub is intentionally compact so the page is almost entirely zero;
+// future stubs grow into the rest of the page if/when we need different
+// unresolved-import behaviours (per-import-name logging, runtime DLL load
+// attempt, etc.). The layout is in thunks.h.
 //
-//   00: B8 42 00 AD DE   mov eax, 0xDEAD0042  ; syscall number? no — SYS_EXIT is 0,
-//                                                we put the sentinel in eax/ebx so
-//                                                a triple fault dump retains "DEAD0042"
-//   05: B8 00 00 00 00   mov eax, 0           ; SYS_EXIT
-//   0A: BB 42 00 AD DE   mov ebx, 0xDEAD0042  ; exit code = sentinel
-//   0F: CD 80            int 0x80             ; SYS_EXIT
-//   11: F4               hlt                  ; unreachable
-//
-// Note the first mov eax is overwritten on the second line; both
-// land for cleanliness (the immediate value is visible in a hex dump
-// of the page, which makes "is this stub really mapped" debuggable
-// from a panic-rip readback even before the int 0x80 fires).
+// Not SYS_EXIT: that ends only the calling thread, and a thread the program
+// or one of its DLLs started would keep the process.
 constexpr u8 kThunks32Bytes[] = {
-    /* mov eax, 0xDEAD0042 (overwritten — diagnostic-only) */
+    /* mov eax, 145 (SYS_PROCESS_TERMINATE) */
     0xB8,
-    0x42,
-    0x00,
-    0xAD,
-    0xDE,
-    /* mov eax, 0 (SYS_EXIT) */
-    0xB8,
+    0x91,
     0x00,
     0x00,
     0x00,
-    0x00,
-    /* mov ebx, 0xDEAD0042 (exit code sentinel) */
+    /* mov ebx, -1 (the current process) */
     0xBB,
+    0xFF,
+    0xFF,
+    0xFF,
+    0xFF,
+    /* mov ecx, 0xDEAD0042 (exit code sentinel) */
+    0xB9,
     0x42,
     0x00,
     0xAD,
@@ -916,6 +928,16 @@ bool Win32ThunksLookupCatchAll(u64* out_va)
     // [win32-miss] line so the boot log identifies, in real
     // time, exactly which unstubbed import the PE just reached.
     *out_va = kWin32ThunksVa + kOffMissLogger;
+    return true;
+}
+
+bool Win32ThunksLookupMiss(const char* dll, const char* func, u64* out_va)
+{
+    if (out_va == nullptr)
+        return false;
+    if (!ZeroMeansSuccess(dll, func))
+        return Win32ThunksLookupCatchAll(out_va);
+    *out_va = kWin32ThunksVa + kOffMissLoggerStatus;
     return true;
 }
 

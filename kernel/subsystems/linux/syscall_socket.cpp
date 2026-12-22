@@ -15,11 +15,13 @@
  *     socketpair, filesystem & abstract namespace paths, SCM_RIGHTS FD passing)
  */
 
+#include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/scm_rights_queue.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/linux/syscall_socket.h"
 
 #include "arch/x86_64/serial.h"
+#include "core/panic.h"
 #include "ipc/kfile.h"
 #include "mm/paging.h"
 #include "net/dgram_stage.h"
@@ -33,6 +35,11 @@
 namespace duetos::subsystems::linux::internal
 {
 
+// Defined in pidfd_splice.cpp.
+u64 LinuxPollEventSequenceSnapshot();
+const u64* LinuxPollEventSequenceAddress();
+sched::WaitQueue* LinuxPollEventWq();
+
 namespace
 {
 
@@ -41,13 +48,22 @@ constexpr i64 kEProtoNoSupport = -93;
 constexpr i64 kEAddrInUse = -98;
 constexpr i64 kENotConn = -107;
 constexpr i64 kENetDown = -100;
+constexpr i64 kETooManyRefs = -109;
 
 constexpr u64 kSockNonBlock = 0x800;
 constexpr u64 kSockCloExec = 0x80000;
 constexpr u64 kSockTypeMask = 0xFFFFFFFFu & ~(kSockNonBlock | kSockCloExec);
 
+constexpr u64 kMsgOob = 0x1;
+constexpr u64 kMsgPeek = 0x2;
+constexpr u64 kMsgCtrunc = 0x8;
+constexpr u64 kMsgTrunc = 0x20;
 constexpr u64 kMsgDontwait = 0x40;
+constexpr u64 kMsgWaitall = 0x100;
+constexpr u64 kMsgErrqueue = 0x2000;
 constexpr u64 kMsgCmsgCloexec = 0x40000000;
+// Linux's MAX_RW_COUNT: the most one receive call transfers.
+constexpr u64 kRecvMaxBytes = 0x7FFFF000;
 
 constexpr u16 kAfUnix = 1;
 constexpr u16 kAfInet = 2;
@@ -68,6 +84,9 @@ constexpr u64 kIpv6V6Only = 26;
 
 constexpr i32 kScmRights = 1;
 constexpr u32 kScmMaxFdsPerMsg = 4;
+// Linux's MAX_RECURSION_LEVEL: a socket with more levels of queued sockets
+// below it cannot be sent.
+constexpr u32 kScmMaxNesting = 4;
 
 struct LinuxSockaddrIn
 {
@@ -123,7 +142,15 @@ struct LinuxCmsghdr
 // (slot + generation) so a transfer can never land in a closed target or in
 // a recycled slot's new socket. See scm_rights_queue.h. Zero-initialized
 // static storage (trivial type): no dynamic initializer.
-using ScmRightsQueue = ScmRightsTable<core::LinuxFdTransfer, ::duetos::net::kSocketPoolCap, kScmMaxFdsPerMsg>;
+struct ScmCarriedSocket
+{
+    static u32 SocketOf(const core::LinuxFdTransfer& t)
+    {
+        return t.snapshot.state == 6 && t.kfile_ref != nullptr ? t.snapshot.first_cluster : ~u32{0};
+    }
+};
+using ScmRightsQueue =
+    ScmRightsTable<core::LinuxFdTransfer, ::duetos::net::kSocketPoolCap, kScmMaxFdsPerMsg, ScmCarriedSocket>;
 ScmRightsQueue g_scm_rights;
 constinit sync::SpinLock g_scm_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
@@ -133,21 +160,92 @@ void EnsureSocketPollWakeRegistered()
     ::duetos::net::SocketRegisterPollWakeCallback(&LinuxPollEventWake);
 }
 
-// The last KFile holder of `ref` is closing. Marking the incarnation closed
-// and draining it is one g_scm_lock transaction, so an EnqueueScmRights that
-// resolved this target before blocking in its send is refused afterwards.
-void DrainScmRightsForSocket(::duetos::net::SocketRef ref)
+// Socket releases in progress, one per task; guarded by g_scm_lock.
+using ScmRelease = ScmReleaseScope<::duetos::net::kSocketPoolCap>;
+ScmRelease* g_scm_releases = nullptr;
+
+// g_scm_lock held. The KObject and socket pool locks taken inside are leaves:
+// neither is ever held while entering this file.
+u32 FindUnreachableScmQueueLocked()
 {
-    if (!::duetos::net::SocketRefIsValid(ref))
-        return;
-    core::LinuxFdTransfer dropped[kScmMaxFdsPerMsg]{};
-    u32 count = 0;
+    return g_scm_rights.FindUnreachable(
+        [](const core::LinuxFdTransfer& t) { return ::duetos::ipc::KObjectRefcount(t.kfile_ref); },
+        [](u32 idx, u64 generation) { return ::duetos::net::SocketRefIsLive({idx, generation}); },
+        [](u32 idx) { return ::duetos::net::SocketPendingAcceptOf(idx); });
+}
+
+// Release the pool reference of every socket in this task's scope, then every
+// queue nobody can reach any more, until there is nothing left. Releasing a
+// transfer can destroy another socket's KFile; its SocketFdRelease finds the
+// scope and only adds to it, so the stack depth does not depend on how the
+// sockets were nested.
+void RunScmReleases(u32 first_idx)
+{
+    ScmRelease scope{};
+    scope.task = sched::CurrentTask();
+    if (first_idx < ::duetos::net::kSocketPoolCap)
+        scope.pending.Add(first_idx);
     {
         sync::SpinLockGuard guard(g_scm_lock);
-        count = g_scm_rights.Close(ref.idx, ref.generation, dropped);
+        scope.Link(&g_scm_releases);
     }
+    for (;;)
+    {
+        core::LinuxFdTransfer dropped[kScmMaxFdsPerMsg]{};
+        u32 count = 0;
+        u32 closing = ScmRightsQueue::kNoSlot;
+        {
+            sync::SpinLockGuard guard(g_scm_lock);
+            closing = scope.pending.Pop();
+            if (closing != ScmRightsQueue::kNoSlot)
+            {
+                // Marking the incarnation closed and draining it is one
+                // transaction, so an EnqueueScmRights that resolved this
+                // target before blocking in its send is refused afterwards.
+                const ::duetos::net::SocketRef ref = ::duetos::net::SocketRefOf(closing);
+                if (::duetos::net::SocketRefIsValid(ref))
+                    count = g_scm_rights.Close(ref.idx, ref.generation, dropped);
+            }
+            else
+            {
+                const u32 unreachable = FindUnreachableScmQueueLocked();
+                if (unreachable == ScmRightsQueue::kNoSlot)
+                {
+                    scope.Unlink(&g_scm_releases);
+                    return;
+                }
+                count = g_scm_rights.TakeAll(unreachable, dropped);
+            }
+        }
+        for (u32 i = 0; i < count; ++i)
+            core::LinuxFdTransferRelease(&dropped[i]);
+        if (closing != ScmRightsQueue::kNoSlot)
+            ::duetos::net::SocketRelease(closing);
+    }
+}
+
+// Release what nobody can receive any more, if there is anything.
+void CollectUnreachableScm()
+{
+    {
+        sync::SpinLockGuard guard(g_scm_lock);
+        if (ScmRelease::Find(g_scm_releases, sched::CurrentTask()) != nullptr ||
+            FindUnreachableScmQueueLocked() == ScmRightsQueue::kNoSlot)
+            return;
+    }
+    RunScmReleases(ScmRightsQueue::kNoSlot);
+}
+
+// Would sending these descriptors nest sockets too deeply?
+bool ScmNestingTooDeep(const core::LinuxFdTransfer* transfers, u32 count)
+{
+    sync::SpinLockGuard guard(g_scm_lock);
     for (u32 i = 0; i < count; ++i)
-        core::LinuxFdTransferRelease(&dropped[i]);
+    {
+        if (g_scm_rights.NestedDeeperThan(ScmCarriedSocket::SocketOf(transfers[i]), kScmMaxNesting))
+            return true;
+    }
+    return false;
 }
 
 // Queue `transfers` for the exact target incarnation `target` captured before
@@ -162,6 +260,9 @@ bool EnqueueScmRights(::duetos::net::SocketRef target, core::LinuxFdTransfer* tr
     core::LinuxFdTransfer refused[ScmRightsQueue::kRefusedCap]{};
     u32 refused_count = 0;
     bool queued = false;
+    bool sends_socket = false;
+    for (u32 i = 0; i < count; ++i)
+        sends_socket |= ScmCarriedSocket::SocketOf(transfers[i]) != ScmRightsQueue::kNoSlot;
     {
         sync::SpinLockGuard guard(g_scm_lock);
         const u32 before = g_scm_rights.QueuedFor(target.idx, target.generation);
@@ -177,6 +278,10 @@ bool EnqueueScmRights(::duetos::net::SocketRef target, core::LinuxFdTransfer* tr
         for (u32 i = 0; i < count; ++i)
             core::LinuxFdTransferRelease(&transfers[i]);
     }
+    // The last descriptor of a socket sent here may have been closed after it
+    // was exported and before it was queued. That close saw nothing in flight.
+    if (queued && sends_socket)
+        CollectUnreachableScm();
     return queued;
 }
 
@@ -339,6 +444,14 @@ bool WriteSockaddrUn(u64 user_addr, u64 user_addrlen_ptr, const char* path, u32 
     return true;
 }
 
+// The socket layer says -110 when SO_SNDTIMEO runs out, which Winsock reports
+// as WSAETIMEDOUT; for send(2) it is EAGAIN. A connection that died is -107
+// there, so no other timeout is hidden. Receives time out in ReceiveOrSleep.
+i64 SocketTimeoutToEagain(i64 result)
+{
+    return result == -110 ? kEAGAIN : result;
+}
+
 i64 BindSocket(::duetos::core::Process* p, u32 sock_idx, u64 socket_flags,
                ::duetos::core::LinuxFdAcquired* acquired_out = nullptr)
 {
@@ -401,9 +514,9 @@ i64 DoSocket(u64 domain, u64 type, u64 protocol)
     auto* p = ::duetos::core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
-    const i32 sock = ::duetos::net::SocketAlloc(static_cast<u16>(domain), static_cast<u16>(base_type));
+    const i32 sock = ::duetos::net::SocketAllocForOwner(static_cast<u16>(domain), static_cast<u16>(base_type), p->pid);
     if (sock < 0)
-        return kENFILE;
+        return sock == ::duetos::net::kSocketAllocOwnerLimit ? kEMFILE : kENFILE;
     // No SocketSetOwner: the creation reference belongs to the KFile that
     // BindSocket wraps it in, and is released only when the last fd holder
     // (including a fork-inherited child's) closes it — never by a process
@@ -635,7 +748,7 @@ static i64 SendBufferToSocket(u32 idx, const u8* stage, u32 len, u64 flags, u64 
         return ::duetos::net::SocketSendDgram(idx, dst_ip, dst_port, stage, len);
     }
     return nonblocking ? ::duetos::net::SocketSendStreamNonblocking(idx, stage, len)
-                       : ::duetos::net::SocketSendStream(idx, stage, len);
+                       : SocketTimeoutToEagain(::duetos::net::SocketSendStream(idx, stage, len));
 }
 
 static i64 SendToSocket(u32 idx, u64 user_buf, u64 len, u64 flags, u64 user_dest_addr, u64 addrlen, bool fd_nonblocking)
@@ -673,62 +786,185 @@ i64 DoSendto(u64 fd, u64 user_buf, u64 len, u64 flags, u64 user_dest_addr, u64 a
     return result;
 }
 
-static i64 RecvFromSocket(u32 idx, u64 user_buf, u64 len, u64 flags, u64 user_src_addr, u64 user_addrlen,
-                          bool fd_nonblocking)
+// Who sent a datagram; which fields are set depends on the socket's family.
+struct RecvSource
+{
+    ::duetos::net::Ipv4Address ip;
+    ::duetos::net::Ipv6Address ip6;
+    u16 port;
+    u32 unix_path_len;
+    char unix_path[::duetos::net::kSocketUnixPathCap];
+};
+
+static bool WriteRecvSource(u16 family, const RecvSource& src, u64 user_addr, u64 user_addrlen_ptr)
+{
+    if (family == kAfUnix)
+        return WriteSockaddrUn(user_addr, user_addrlen_ptr, src.unix_path, src.unix_path_len);
+    if (family == kAfInet6)
+        return WriteSockaddrIn6(user_addr, user_addrlen_ptr, src.ip6, src.port);
+    return WriteSockaddrIn(user_addr, user_addrlen_ptr, src.ip, src.port);
+}
+
+// Copy `len` bytes to the user vector, starting `offset` bytes into it.
+static bool ScatterToUser(const LinuxIovec* iovs, u64 iov_count, u64 offset, const u8* src, u64 len)
+{
+    for (u64 i = 0; i < iov_count && len > 0; ++i)
+    {
+        if (offset >= iovs[i].len)
+        {
+            offset -= iovs[i].len;
+            continue;
+        }
+        const u64 room = iovs[i].len - offset;
+        const u64 chunk = (len < room) ? len : room;
+        if (!mm::CopyToUser(reinterpret_cast<void*>(iovs[i].base + offset), src, chunk))
+            return false;
+        src += chunk;
+        len -= chunk;
+        offset = 0;
+    }
+    return true;
+}
+
+// Run `try_receive` (a non-blocking receive on socket `idx`) until it gives
+// something other than -EAGAIN. A caught signal or a kill ends the wait with
+// -EINTR, SO_RCVTIMEO with -EAGAIN. Sleeps on the poll queue, which socket
+// activity and sent signals both wake. An arriving TCP segment does not wake
+// that queue, so a socket on the wire sleeps on its connection instead and
+// looks for signals every tick. No lock or socket pin is held meanwhile, and
+// the caller's descriptor reference keeps the socket.
+template <typename TryReceive> static i64 ReceiveOrSleep(core::Process* p, u32 idx, TryReceive try_receive)
+{
+    constexpr u64 kFallbackTicks = 10; // as poll() does
+    const u64 timeout = ::duetos::net::SocketGetRecvTimeout(idx);
+    const u64 now = sched::SchedNowTicks();
+    const u64 deadline = (timeout == 0 || timeout > ~u64{0} - now) ? ~u64{0} : now + timeout;
+    while (true)
+    {
+        ::duetos::net::tcp::StreamWait wire{};
+        const bool on_wire = ::duetos::net::tcp::RecvWaitSnapshot(::duetos::net::SocketTcbOf(idx), &wire);
+        const u64 observed = LinuxPollEventSequenceSnapshot();
+        const i64 got = try_receive();
+        if (got != kEAGAIN)
+            return got;
+        if (LinuxWaitInterrupted(p))
+            return kEINTR;
+        const u64 step = LinuxWaitClampTicks(p, deadline, on_wire ? 1 : kFallbackTicks);
+        if (step == 0)
+            return kEAGAIN;
+        const auto woken = on_wire ? ::duetos::net::tcp::StreamWaitPark(wire, step)
+                                   : sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
+                                         LinuxPollEventWq(), LinuxPollEventSequenceAddress(), observed, step);
+        if (woken == sched::WaitQueueBlockResult::Cancelled)
+            return kEINTR;
+    }
+}
+
+static i64 ReceiveDgram(core::Process* p, u32 idx, u16 family, u8* out, u32 cap, u32* truth, RecvSource* src,
+                        bool nonblocking, bool peek)
+{
+    const auto try_receive = [&]
+    {
+        return (family == kAfInet6)
+                   ? ::duetos::net::SocketRecvDgramExV6(idx, out, cap, truth, &src->ip6, &src->port, true, peek)
+                   : ::duetos::net::SocketRecvDgramEx(idx, out, cap, truth, &src->ip, &src->port, src->unix_path,
+                                                      &src->unix_path_len, true, peek);
+    };
+    return nonblocking ? try_receive() : ReceiveOrSleep(p, idx, try_receive);
+}
+
+static i64 ReceiveStream(core::Process* p, u32 idx, u8* out, u32 cap, i32 peek_at, bool nonblocking)
+{
+    const auto try_receive = [&] { return ::duetos::net::SocketRecvStreamNonblocking(idx, out, cap, peek_at); };
+    return nonblocking ? try_receive() : ReceiveOrSleep(p, idx, try_receive);
+}
+
+static i64 RecvDgramToUser(core::Process* p, u32 idx, u16 family, const LinuxIovec* iovs, u64 iov_count, u64 len,
+                           u64 flags, bool nonblocking, RecvSource* src, u64* msg_flags)
+{
+    u8 stage[::duetos::net::kSocketDgramPayloadCap];
+    const u32 cap = static_cast<u32>((len < sizeof(stage)) ? len : sizeof(stage));
+    u32 truth = 0;
+    const i64 got = ReceiveDgram(p, idx, family, stage, cap, &truth, src, nonblocking, (flags & kMsgPeek) != 0);
+    if (got < 0)
+        return got;
+    if (!ScatterToUser(iovs, iov_count, 0, stage, static_cast<u64>(got)))
+        return kEFAULT;
+    if (truth > static_cast<u64>(got))
+        *msg_flags |= kMsgTrunc;
+    return ((flags & kMsgTrunc) != 0) ? static_cast<i64>(truth) : got;
+}
+
+// One staging buffer per round. A plain receive is one round, so it may return
+// less than is queued; MSG_WAITALL goes on until `len` bytes, end of stream, an
+// error or a signal, and MSG_PEEK until everything queued has been copied.
+// Whatever ends the call after the first byte, the bytes so far are the result.
+// GAP: MSG_WAITALL with MSG_PEEK does not wait for more than what is queued (the
+// receive buffer may be smaller than the request) - revisit with SO_RCVLOWAT.
+// GAP: SO_RCVTIMEO bounds each wait of a MSG_WAITALL receive, not the whole call
+// - revisit when a caller needs a hard deadline from a trickling peer.
+static i64 RecvStreamToUser(core::Process* p, u32 idx, u16 family, const LinuxIovec* iovs, u64 iov_count, u64 len,
+                            u64 flags, bool nonblocking)
+{
+    u8 stage[1500];
+    const bool peek = (flags & kMsgPeek) != 0;
+    const bool until_full = peek || (flags & kMsgWaitall) != 0;
+    // tcp(7): MSG_TRUNC discards the received bytes instead of storing them.
+    const bool discard = (flags & kMsgTrunc) != 0 && family != kAfUnix;
+    u64 done = 0;
+    while (true)
+    {
+        const u64 left = len - done;
+        const u32 cap = static_cast<u32>((left < sizeof(stage)) ? left : sizeof(stage));
+        const i32 peek_at = peek ? static_cast<i32>(done) : ::duetos::net::tcp::kRecvTake;
+        const bool try_only = nonblocking || (peek && done != 0);
+        const i64 got = ReceiveStream(p, idx, stage, cap, peek_at, try_only);
+        if (got <= 0)
+            return (done != 0) ? static_cast<i64>(done) : got;
+        if (!discard && !ScatterToUser(iovs, iov_count, done, stage, static_cast<u64>(got)))
+            return (done != 0) ? static_cast<i64>(done) : kEFAULT;
+        done += static_cast<u64>(got);
+        if (!until_full || done >= len || LinuxWaitInterrupted(p))
+            return static_cast<i64>(done);
+    }
+}
+
+// Shared body of recvfrom and recvmsg. Sets MSG_TRUNC in `*msg_flags` for a
+// datagram that did not fit. Flags without a case here are safe to ignore.
+static i64 RecvToUser(core::Process* p, u32 idx, const LinuxIovec* iovs, u64 iov_count, u64 len, u64 flags,
+                      bool fd_nonblocking, RecvSource* src, u64* msg_flags)
 {
     const u16 socket_type = ::duetos::net::SocketTypeOf(idx);
     const u16 family = ::duetos::net::SocketFamilyOf(idx);
     if (socket_type == 0)
         return kEBADF;
+    // GAP: no urgent (out-of-band) data, received URG bytes stay in the stream - revisit if a program needs SIGURG.
+    if ((flags & kMsgOob) != 0)
+        return kEOPNOTSUPP;
+    // Nothing is ever put on a socket's error queue, so it reads as empty.
+    if ((flags & kMsgErrqueue) != 0)
+        return kEAGAIN;
     const bool nonblocking = fd_nonblocking || (flags & kMsgDontwait) != 0;
-    constexpr u64 kStageCap = 1500;
-    if (len > kStageCap)
-        len = kStageCap;
-    u8 stage[kStageCap];
+    if (len > kRecvMaxBytes)
+        len = kRecvMaxBytes;
     if (socket_type == ::duetos::net::kSocketTypeDgram)
-    {
-        if (family == kAfInet6)
-        {
-            ::duetos::net::Ipv6Address src_ip6{};
-            u16 src_port = 0;
-            u32 truth = 0;
-            const i64 got = ::duetos::net::SocketRecvDgramExV6(idx, stage, static_cast<u32>(len), &truth, &src_ip6,
-                                                               &src_port, nonblocking);
-            if (got < 0)
-                return got;
-            if (got > 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_buf), stage, static_cast<u64>(got)))
-                return kEFAULT;
-            if (user_src_addr != 0 && user_addrlen != 0)
-            {
-                if (!WriteSockaddrIn6(user_src_addr, user_addrlen, src_ip6, src_port))
-                    return kEFAULT;
-            }
-            return got;
-        }
-        ::duetos::net::Ipv4Address src_ip = {};
-        u16 src_port = 0;
-        u32 truth = 0;
-        char src_unix[::duetos::net::kSocketUnixPathCap];
-        u32 src_unix_len = 0;
-        const i64 got = ::duetos::net::SocketRecvDgramEx(idx, stage, static_cast<u32>(len), &truth, &src_ip, &src_port,
-                                                         src_unix, &src_unix_len, nonblocking);
-        if (got < 0)
-            return got;
-        if (got > 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_buf), stage, static_cast<u64>(got)))
-            return kEFAULT;
-        if (user_src_addr != 0 && user_addrlen != 0)
-        {
-            const bool addr_ok = (family == kAfUnix)
-                                     ? WriteSockaddrUn(user_src_addr, user_addrlen, src_unix, src_unix_len)
-                                     : WriteSockaddrIn(user_src_addr, user_addrlen, src_ip, src_port);
-            if (!addr_ok)
-                return kEFAULT;
-        }
+        return RecvDgramToUser(p, idx, family, iovs, iov_count, len, flags, nonblocking, src, msg_flags);
+    return RecvStreamToUser(p, idx, family, iovs, iov_count, len, flags, nonblocking);
+}
+
+static i64 RecvFromSocket(core::Process* p, u32 idx, u64 user_buf, u64 len, u64 flags, u64 user_src_addr,
+                          u64 user_addrlen, bool fd_nonblocking)
+{
+    const LinuxIovec iov{user_buf, len};
+    RecvSource src{};
+    u64 msg_flags = 0;
+    const i64 got = RecvToUser(p, idx, &iov, 1, len, flags, fd_nonblocking, &src, &msg_flags);
+    if (got < 0)
         return got;
-    }
-    const i64 got = nonblocking ? ::duetos::net::SocketRecvStreamNonblocking(idx, stage, static_cast<u32>(len))
-                                : ::duetos::net::SocketRecvStream(idx, stage, static_cast<u32>(len));
-    if (got > 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_buf), stage, static_cast<u64>(got)))
+    // A stream has no per-message source; its peer is getpeername's business.
+    if (user_src_addr != 0 && user_addrlen != 0 &&
+        ::duetos::net::SocketTypeOf(idx) == ::duetos::net::kSocketTypeDgram &&
+        !WriteRecvSource(::duetos::net::SocketFamilyOf(idx), src, user_src_addr, user_addrlen))
         return kEFAULT;
     return got;
 }
@@ -743,7 +979,7 @@ i64 DoRecvfrom(u64 fd, u64 user_buf, u64 len, u64 flags, u64 user_src_addr, u64 
     if (!FdAcquireSocket(p, fd, &acquired, idx))
         return kEBADF;
     const bool nonblocking = SnapshotSocketNonblocking(acquired);
-    const i64 result = RecvFromSocket(idx, user_buf, len, flags, user_src_addr, user_addrlen, nonblocking);
+    const i64 result = RecvFromSocket(p, idx, user_buf, len, flags, user_src_addr, user_addrlen, nonblocking);
     ::duetos::core::LinuxFdAcquiredRelease(&acquired);
     return result;
 }
@@ -836,6 +1072,20 @@ static i64 SendMsgSocket(core::Process* p, u32 idx, u64 user_msg, u64 flags, boo
                     return kEBADF;
                 }
                 ++scm_count;
+                // A directory's snapshot belongs to this process; the receiver
+                // could never use it. Refuse before anything is sent.
+                if (::duetos::ipc::KFileIsOwnerBound(scm_transfers[scm_count - 1].kfile_ref))
+                {
+                    for (u32 j = 0; j < scm_count; ++j)
+                        core::LinuxFdTransferRelease(&scm_transfers[j]);
+                    return kEINVAL;
+                }
+            }
+            if (ScmNestingTooDeep(scm_transfers, scm_count))
+            {
+                for (u32 j = 0; j < scm_count; ++j)
+                    core::LinuxFdTransferRelease(&scm_transfers[j]);
+                return kETooManyRefs;
             }
             if (mh.msg_name != 0 && mh.msg_namelen > 0)
             {
@@ -883,125 +1133,75 @@ static i64 RecvMsgSocket(core::Process* p, u32 idx, u64 user_msg, u64 flags, boo
         if (!mm::CopyFromUser(iovs, reinterpret_cast<const void*>(mh.msg_iov), mh.msg_iovlen * sizeof(LinuxIovec)))
             return kEFAULT;
         for (u64 i = 0; i < mh.msg_iovlen; ++i)
-            total_cap += iovs[i].len;
+            total_cap += (iovs[i].len < kRecvMaxBytes - total_cap) ? iovs[i].len : kRecvMaxBytes - total_cap;
     }
 
-    constexpr u64 kStageCap = 1500;
-    if (total_cap > kStageCap)
-        total_cap = kStageCap;
-    u8 stage[kStageCap];
-
-    const u16 socket_type = ::duetos::net::SocketTypeOf(idx);
-    const u16 family = ::duetos::net::SocketFamilyOf(idx);
-    if (socket_type == 0)
-        return kEBADF;
-    const bool nonblocking = fd_nonblocking || (flags & kMsgDontwait) != 0;
-
-    i64 got = 0;
-    ::duetos::net::Ipv4Address src_ip = {};
-    ::duetos::net::Ipv6Address src_ip6 = {};
-    u16 src_port = 0;
-    char src_unix[::duetos::net::kSocketUnixPathCap];
-    u32 src_unix_len = 0;
-
-    if (socket_type == ::duetos::net::kSocketTypeDgram)
-    {
-        u32 truth = 0;
-        if (family == kAfInet6)
-            got = ::duetos::net::SocketRecvDgramExV6(idx, stage, static_cast<u32>(total_cap), &truth, &src_ip6,
-                                                     &src_port, nonblocking);
-        else
-            got = ::duetos::net::SocketRecvDgramEx(idx, stage, static_cast<u32>(total_cap), &truth, &src_ip, &src_port,
-                                                   src_unix, &src_unix_len, nonblocking);
-    }
-    else
-    {
-        got = nonblocking ? ::duetos::net::SocketRecvStreamNonblocking(idx, stage, static_cast<u32>(total_cap))
-                          : ::duetos::net::SocketRecvStream(idx, stage, static_cast<u32>(total_cap));
-    }
+    RecvSource src{};
+    u64 out_flags = flags & kMsgCmsgCloexec; // echoed, as on Linux
+    const i64 got = RecvToUser(p, idx, iovs, mh.msg_iovlen, total_cap, flags, fd_nonblocking, &src, &out_flags);
     if (got < 0)
         return got;
 
-    // Scatter received bytes across iovs.
-    u64 copied = 0;
-    for (u64 i = 0; i < mh.msg_iovlen && copied < static_cast<u64>(got); ++i)
-    {
-        if (iovs[i].len == 0)
-            continue;
-        u64 chunk = static_cast<u64>(got) - copied;
-        if (chunk > iovs[i].len)
-            chunk = iovs[i].len;
-        if (!mm::CopyToUser(reinterpret_cast<void*>(iovs[i].base), stage + copied, chunk))
-            return kEFAULT;
-        copied += chunk;
-    }
-
+    const u16 family = ::duetos::net::SocketFamilyOf(idx);
     if (mh.msg_name != 0)
     {
         if (user_msg > (~u64(0) - 8))
             return kEFAULT;
         const u64 addrlen_user = user_msg + 8;
-        bool addr_ok = false;
-        if (family == kAfUnix)
-            addr_ok = WriteSockaddrUn(mh.msg_name, addrlen_user, src_unix, src_unix_len);
-        else if (family == kAfInet6)
-            addr_ok = WriteSockaddrIn6(mh.msg_name, addrlen_user, src_ip6, src_port);
-        else
-            addr_ok = WriteSockaddrIn(mh.msg_name, addrlen_user, src_ip, src_port);
-        if (!addr_ok)
+        if (!WriteRecvSource(family, src, mh.msg_name, addrlen_user))
             return kEFAULT;
     }
 
     // Deliver any queued SCM_RIGHTS FDs on AF_UNIX sockets.
+    // GAP: MSG_PEEK leaves queued descriptors out of the result (Linux duplicates them); they arrive with the
+    // consuming receive - revisit if a program reads descriptors from a peek.
     u64 cmsg_written = 0;
-    if (family == kAfUnix)
+    if (family == kAfUnix && (flags & kMsgPeek) == 0)
     {
         core::LinuxFdTransfer transfers[kScmMaxFdsPerMsg]{};
         // The caller's fd holds this socket, so its incarnation is stable.
         const u32 nfds = DequeueScmRights(::duetos::net::SocketRefOf(idx), transfers, kScmMaxFdsPerMsg);
         if (nfds > 0)
         {
-            const u64 need = sizeof(LinuxCmsghdr) + nfds * sizeof(i32);
-            const u64 aligned_need = (need + 7ull) & ~7ull;
-            if (mh.msg_control != 0 && mh.msg_controllen >= need)
+            // As many as the control buffer holds; the rest are closed and reported with MSG_CTRUNC.
+            const u64 room = (mh.msg_control != 0 && mh.msg_controllen > sizeof(LinuxCmsghdr))
+                                 ? (mh.msg_controllen - sizeof(LinuxCmsghdr)) / sizeof(i32)
+                                 : 0;
+            i32 imported[kScmMaxFdsPerMsg]{};
+            u32 imported_count = 0;
+            const bool cloexec = (flags & kMsgCmsgCloexec) != 0;
+            for (u32 i = 0; i < nfds; ++i)
             {
-                i32 imported[kScmMaxFdsPerMsg]{};
-                u32 imported_count = 0;
-                const bool cloexec = (flags & kMsgCmsgCloexec) != 0;
-                for (u32 i = 0; i < nfds; ++i)
+                const i32 new_fd = (i < room) ? core::LinuxFdImportLowest(p, 3, &transfers[i], cloexec) : -1;
+                if (new_fd >= 0)
                 {
-                    const i32 new_fd = core::LinuxFdImportLowest(p, 3, &transfers[i], cloexec);
-                    if (new_fd >= 0)
-                        imported[imported_count++] = new_fd;
-                    else
-                        core::LinuxFdTransferRelease(&transfers[i]);
+                    imported[imported_count++] = new_fd;
+                    continue;
                 }
-                if (imported_count > 0)
-                {
-                    LinuxCmsghdr ch{};
-                    ch.cmsg_len = sizeof(LinuxCmsghdr) + imported_count * sizeof(i32);
-                    ch.cmsg_level = static_cast<i32>(kSolSocket);
-                    ch.cmsg_type = kScmRights;
-                    if (mm::CopyToUser(reinterpret_cast<void*>(mh.msg_control), &ch, sizeof(ch)) &&
-                        mm::CopyToUser(reinterpret_cast<void*>(mh.msg_control + sizeof(ch)), imported,
-                                       imported_count * sizeof(i32)))
-                    {
-                        cmsg_written = (aligned_need <= mh.msg_controllen) ? aligned_need : ch.cmsg_len;
-                    }
-                }
+                core::LinuxFdTransferRelease(&transfers[i]);
+                out_flags |= kMsgCtrunc;
             }
-            else
+            if (imported_count > 0)
             {
-                for (u32 i = 0; i < nfds; ++i)
-                    core::LinuxFdTransferRelease(&transfers[i]);
+                LinuxCmsghdr ch{};
+                ch.cmsg_len = sizeof(LinuxCmsghdr) + imported_count * sizeof(i32);
+                ch.cmsg_level = static_cast<i32>(kSolSocket);
+                ch.cmsg_type = kScmRights;
+                const u64 aligned_len = (ch.cmsg_len + 7ull) & ~7ull;
+                if (mm::CopyToUser(reinterpret_cast<void*>(mh.msg_control), &ch, sizeof(ch)) &&
+                    mm::CopyToUser(reinterpret_cast<void*>(mh.msg_control + sizeof(ch)), imported,
+                                   imported_count * sizeof(i32)))
+                {
+                    cmsg_written = (aligned_len <= mh.msg_controllen) ? aligned_len : ch.cmsg_len;
+                }
             }
         }
     }
-    if (mh.msg_control != 0 && user_msg <= (~u64(0) - 48))
-    {
-        // Update msg_controllen at offset 40 in LinuxMsghdr.
-        (void)mm::CopyToUser(reinterpret_cast<void*>(user_msg + 40), &cmsg_written, sizeof(cmsg_written));
-    }
+    // msg_controllen (offset 40) and msg_flags (offset 48) are results.
+    const u32 flags_word = static_cast<u32>(out_flags);
+    if (!mm::CopyToUser(reinterpret_cast<void*>(user_msg + 40), &cmsg_written, sizeof(cmsg_written)) ||
+        !mm::CopyToUser(reinterpret_cast<void*>(user_msg + 48), &flags_word, sizeof(flags_word)))
+        return kEFAULT;
     return got;
 }
 
@@ -1290,8 +1490,9 @@ i64 DoSocketpair(u64 domain, u64 type, u64 protocol, u64 user_sv)
 
     i32 sock_a = -1;
     i32 sock_b = -1;
-    if (!::duetos::net::SocketPairUnix(static_cast<u16>(base_type), &sock_a, &sock_b))
-        return kENFILE;
+    i32 why = ::duetos::net::kSocketAllocFailed;
+    if (!::duetos::net::SocketPairUnix(static_cast<u16>(base_type), &sock_a, &sock_b, p->pid, &why))
+        return why == ::duetos::net::kSocketAllocOwnerLimit ? kEMFILE : kENFILE;
     // Both ends are held by their KFiles (see DoSocket); no native owner.
 
     auto kf_a = ::duetos::ipc::KFileCreate(::duetos::ipc::KFileKind::Socket, static_cast<u32>(sock_a), &SocketFdRelease,
@@ -1382,22 +1583,34 @@ i64 SocketFdRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
     if (len > kStageCap)
         len = kStageCap;
     u8 stage[kStageCap];
+    core::Process* p = core::CurrentProcess();
     if (socket_type == ::duetos::net::kSocketTypeDgram)
     {
         u32 truth = 0;
-        const i64 got = ::duetos::net::SocketRecvDgramEx(idx, stage, static_cast<u32>(len), &truth, nullptr, nullptr,
-                                                         nullptr, nullptr, nonblocking);
+        RecvSource src{};
+        const i64 got = ReceiveDgram(p, idx, ::duetos::net::SocketFamilyOf(idx), stage, static_cast<u32>(len), &truth,
+                                     &src, nonblocking, /*peek=*/false);
         if (got < 0)
             return got;
         if (got > 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_dst), stage, static_cast<u64>(got)))
             return kEFAULT;
         return got;
     }
-    const i64 got = nonblocking ? ::duetos::net::SocketRecvStreamNonblocking(idx, stage, static_cast<u32>(len))
-                                : ::duetos::net::SocketRecvStream(idx, stage, static_cast<u32>(len));
+    const i64 got = ReceiveStream(p, idx, stage, static_cast<u32>(len), ::duetos::net::tcp::kRecvTake, nonblocking);
     if (got > 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_dst), stage, static_cast<u64>(got)))
         return kEFAULT;
     return got;
+}
+
+bool SocketFdHasReceiveTimeout(core::Process* p, u64 fd)
+{
+    core::LinuxFdAcquired acquired{};
+    u32 idx;
+    if (!FdAcquireSocket(p, fd, &acquired, idx))
+        return false;
+    const bool has_timeout = ::duetos::net::SocketGetRecvTimeout(idx) != 0;
+    core::LinuxFdAcquiredRelease(&acquired);
+    return has_timeout;
 }
 
 i64 SocketFdWrite(u32 idx, u64 user_src, u64 len, bool nonblocking)
@@ -1427,16 +1640,33 @@ i64 SocketFdWrite(u32 idx, u64 user_src, u64 len, bool nonblocking)
     if (socket_type == ::duetos::net::kSocketTypeDgram)
         return ::duetos::net::SocketSendDgram(idx, {}, 0, stage, static_cast<u32>(len));
     return nonblocking ? ::duetos::net::SocketSendStreamNonblocking(idx, stage, static_cast<u32>(len))
-                       : ::duetos::net::SocketSendStream(idx, stage, static_cast<u32>(len));
+                       : SocketTimeoutToEagain(::duetos::net::SocketSendStream(idx, stage, static_cast<u32>(len)));
 }
 
 void SocketFdRelease(u32 idx)
 {
-    // The KFile still holds its reference here, so SocketRefOf names this
-    // KFile's incarnation; closing it in the SCM table before the release
-    // makes drain + close atomic with respect to a concurrent enqueue.
-    DrainScmRightsForSocket(::duetos::net::SocketRefOf(idx));
-    ::duetos::net::SocketRelease(idx);
+    if (idx >= ::duetos::net::kSocketPoolCap)
+        return;
+    {
+        sync::SpinLockGuard guard(g_scm_lock);
+        if (ScmRelease* outer = ScmRelease::Find(g_scm_releases, sched::CurrentTask()); outer != nullptr)
+        {
+            // One KFile per socket reference: a slot cannot be pending twice.
+            KASSERT(!outer->pending.Has(idx), "linux/socket", "socket released twice");
+            outer->pending.Add(idx);
+            return;
+        }
+    }
+    RunScmReleases(idx);
+}
+
+void SocketFdHolderDropped(u32 idx)
+{
+    // A queue becomes unreachable when a socket that is itself in a queue
+    // loses its last holder, so no other socket has to look. A send that
+    // queues this one right now checks for itself (EnqueueScmRights).
+    if (g_scm_rights.IsCarried(idx))
+        CollectUnreachableScm();
 }
 
 bool SocketFdReadReady(u32 idx)
@@ -1452,6 +1682,20 @@ bool SocketFdWriteReady(u32 idx)
 bool SocketFdHangup(u32 idx)
 {
     return ::duetos::net::SocketPeerClosed(idx);
+}
+
+void SocketFdPollTokens(u32 idx, u64* in, u64* out)
+{
+    ::duetos::net::SocketPollState state{};
+    (void)::duetos::net::SocketPollStateRead(idx, &state);
+    *in = state.in;
+    *out = state.out;
+}
+
+bool SocketFdPeerFinished(u32 idx)
+{
+    ::duetos::net::SocketPollState state{};
+    return !::duetos::net::SocketPollStateRead(idx, &state) || state.peer_finished;
 }
 
 // =============================================================

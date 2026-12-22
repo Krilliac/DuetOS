@@ -474,8 +474,8 @@ struct Theme
     bool cursor_microshadow_enabled;
 
     // Motion intensity (0..255, where 255 means "full motion per the
-    // Pass B spec"). Scales arc rotation speed, pulse alpha amplitude,
-    // and topo drift speed. Gated by tactility_enabled — if tactility
+    // Pass B spec"). Scales the pulse alpha amplitude and the topo
+    // drift speed. Gated by tactility_enabled — if tactility
     // is off, motion is off regardless of this value.
     //
     // See docs/superpowers/specs/2026-05-24-duetos-pass-b-design.md §7.
@@ -543,13 +543,16 @@ struct Theme
     // False keeps whatever wallpaper.cpp's per-theme painter draws.
     bool aurora_wallpaper;
 
-    // Alpha (0..255) of a window's client-area fill when the body is
-    // composited rather than stamped. 0 (and 255) keep the historical
-    // opaque body; any value in between makes the body a real
-    // Porter-Duff blend over the already-painted backdrop, which is
-    // what lets the wallpaper's aurora glow read through the chrome
-    // (IMPLEMENTATION.md §4). Rides the tactility gate. The design's
-    // `--glass-2` rgba(11,16,22,.58) is 148.
+    // Alpha (0..255) of window glass. 0 (and 255) keep the historical
+    // opaque chrome. Any value in between frosts two things over the
+    // already-painted backdrop, which is what lets the wallpaper's
+    // aurora glow read through the chrome (IMPLEMENTATION.md §4): the
+    // title bar of every window (denser, a + (255 - a) / 3), and the
+    // body of a window WITHOUT a content painter. A window with a
+    // content painter (every kernel app) has a solid `colour_client`
+    // body on every theme; this value does not touch it. Rides the
+    // tactility gate. The design's `--glass-2` rgba(11,16,22,.58) is
+    // 148.
     u8 glass_alpha;
 };
 
@@ -559,6 +562,15 @@ struct Theme
 /// that just want to sample a colour at init time run before any
 /// theme-switch hotkey is armed).
 const Theme& ThemeCurrent();
+
+/// The console's ink on the black of text mode: the theme's own, unless that
+/// was chosen for a light panel and could not be read here.
+constexpr u32 TextModeInk(u32 console_fg)
+{
+    const u32 luma =
+        (((console_fg >> 16) & 0xFFu) * 77u + ((console_fg >> 8) & 0xFFu) * 150u + (console_fg & 0xFFu) * 29u) >> 8;
+    return luma < 96u ? 0x00E8EDF2u : console_fg;
+}
 
 /// Id of the active theme.
 ThemeId ThemeCurrentId();
@@ -644,7 +656,8 @@ void ThemeSetTactilityOverride(i8 v);
 
 // ----- Motion runtime override (Pass B) -----
 //
-// Three-state: kAuto = honour active theme's motion_intensity,
+// Three-state: kAuto = honour active theme's motion_intensity (splash
+// only; the desktop wallpaper stays still, see ThemeMotionRequested),
 // kOff = force 0 (no motion), kOn = force 255 (full motion).
 // tactility_enabled is the master gate — kOn under HighContrast
 // still produces zero motion (see spec §7). Set via the `motion=`
@@ -661,6 +674,11 @@ void ThemeSetMotionOverride(MotionOverride o);
 /// runtime override and the tactility_enabled master gate.
 /// Use this from every motion-aware paint path.
 u8 ThemeEffectiveMotionIntensity();
+
+/// True when `motion=on` asked for motion and the theme allows it. Continuous
+/// desktop motion needs this explicit request; under kAuto the wallpaper is
+/// still, because animating it costs a full compose per frame.
+bool ThemeMotionRequested();
 
 /// Resolved tactility setting for the active theme. Equivalent to
 /// `(override == -1) ? current_theme.tactility_enabled

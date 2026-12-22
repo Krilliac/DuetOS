@@ -12,11 +12,14 @@
 
 #include "shell/shell_internal.h"
 
+#include "drivers/video/console.h"
 #include "fs/duetfs.h"
 #include "fs/exfat.h"
 #include "fs/ext4.h"
 #include "fs/fat32.h"
 #include "fs/ntfs.h"
+#include "fs/quota_bridge.h"
+#include "fs/quota_policy.h"
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
@@ -118,7 +121,8 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
             return static_cast<u32>(-1);
         }
         duetos::u64 got = 0;
-        if (!ext4::Ext4ReadFile(*vol, info, 0, buf, cap, &got))
+        // Another disk in the slot since the lookup: not this file.
+        if (!ext4::Ext4ReadFile(*vol, info, 0, buf, cap, &got) || vol->block_generation != v.expected_block_generation)
         {
             return static_cast<u32>(-1);
         }
@@ -146,7 +150,8 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
             return static_cast<u32>(-1);
         }
         duetos::u64 got = 0;
-        if (!ntfs::NtfsReadFile(*vol, rec, data, 0, buf, cap, &got))
+        if (!ntfs::NtfsReadFile(*vol, rec, data, 0, buf, cap, &got) ||
+            vol->block_generation != v.expected_block_generation)
         {
             return static_cast<u32>(-1);
         }
@@ -154,17 +159,10 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
     }
     if (v.backend == VfsBackend::Exfat)
     {
-        // exFAT read-only: the VfsNode already carries a snapshotted
-        // root-dir DirEntry (re-resolved on every VfsResolve call), so
-        // no re-derivation step is needed — just stream through the FAT
-        // chain via ExfatReadAt clamped to `cap`.
-        namespace exf = duetos::fs::exfat;
-        const exf::Volume* vol = exf::ExfatVolumeByIndex(v.exfat_volume_idx);
-        if (vol == nullptr)
-        {
-            return static_cast<u32>(-1);
-        }
-        const i64 got = exf::ExfatReadAt(vol, &v.exfat_entry, 0, buf, cap);
+        // The node carries the DirEntry and the mount it came from: a disk
+        // mounted into the slot since then is refused.
+        const i64 got = duetos::fs::exfat::ExfatReadAtPinned(v.exfat_volume_idx, v.expected_mount_incarnation,
+                                                             &v.exfat_entry, 0, buf, cap);
         if (got < 0)
         {
             return static_cast<u32>(-1);
@@ -179,7 +177,7 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
     // DuetFS — read sequential chunks until the buffer is full or
     // the file ends.
     namespace df = duetos::fs::duetfs;
-    const df::Device dev = df::DeviceForMountHandle(v.duetfs_block_handle);
+    const df::Device dev = df::DeviceForMountHandleForGeneration(v.duetfs_block_handle, v.expected_block_generation);
     u32 used = 0;
     while (used < cap)
     {
@@ -196,6 +194,29 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
         used += static_cast<u32>(got);
     }
     return used;
+}
+
+bool ShellStreamFat32(const duetos::fs::fat32::Volume* v, const duetos::fs::fat32::DirEntry* e,
+                      bool (*cb)(const u8* data, u64 len, void* ctx), void* ctx, bool* stopped)
+{
+    struct Stream
+    {
+        bool (*cb)(const u8* data, u64 len, void* ctx);
+        void* ctx;
+        bool stopped;
+    };
+    Stream s{cb, ctx, false};
+    const bool ok = duetos::fs::fat32::Fat32ReadFileStream(
+        v, e,
+        [](const u8* data, u64 len, void* cx) -> bool
+        {
+            auto* st = static_cast<Stream*>(cx);
+            st->stopped = ShellStopRequested();
+            return !st->stopped && st->cb(data, len, st->ctx);
+        },
+        &s);
+    *stopped = s.stopped;
+    return ok || s.stopped;
 }
 
 // Walk `scratch[0..n)` and populate `offs`/`lens` with one
@@ -217,6 +238,122 @@ u32 SliceLines(const char* scratch, u32 n, u32* offs, u32* lens, u32 cap)
         }
     }
     return count;
+}
+
+namespace
+{
+
+using duetos::drivers::video::ConsoleWrite;
+using duetos::drivers::video::ConsoleWriteln;
+namespace quota = duetos::fs::quota;
+
+const char* QuotaPolicyErrorText(quota::QuotaPolicyStatus st)
+{
+    switch (st)
+    {
+    case quota::QuotaPolicyStatus::Ok:
+        return "OK";
+    case quota::QuotaPolicyStatus::BadArg:
+        return "BAD MOUNT POINT OR LIMIT (SOFT MUST NOT EXCEED HARD)";
+    case quota::QuotaPolicyStatus::Unsupported:
+        return "ONLY FAT32 AND RAMVOL VOLUMES SUPPORT QUOTAS";
+    case quota::QuotaPolicyStatus::NotEnabled:
+        return "NO QUOTA ON THAT MOUNT (USE `quota on`)";
+    case quota::QuotaPolicyStatus::Full:
+        return "QUOTA TABLE FULL";
+    case quota::QuotaPolicyStatus::Busy:
+        return "THAT VOLUME ALREADY HAS A QUOTA THROUGH ANOTHER MOUNT POINT";
+    }
+    return "ERROR";
+}
+
+// A limit in KiB or files; 0 = none. Capped so the byte value cannot wrap.
+bool ParseLimit(const char* s, u64* out)
+{
+    return ParseU64Str(s, out) && *out <= (1ull << 50);
+}
+
+void QuotaReport()
+{
+    quota::QuotaPolicyMount mount{};
+    u32 shown = 0;
+    for (u32 i = 0; quota::QuotaPolicyGet(i, &mount); ++i, ++shown)
+    {
+        ConsoleWrite(mount.mount_point);
+        ConsoleWriteln(mount.attached ? "  (ENFORCED)" : "  (NOT MOUNTED)");
+        for (u32 u = 0; mount.attached && u < mount.user_count; ++u)
+        {
+            char text[512];
+            if (quota::QuotaFormatReport(mount.volume_id, mount.users[u].uid, false, text, sizeof(text),
+                                         quota::QuotaPolicyNow()) != 0u)
+            {
+                ConsoleWrite(text);
+            }
+        }
+    }
+    if (shown == 0u)
+    {
+        ConsoleWriteln("QUOTA: NONE ENABLED");
+    }
+}
+
+} // namespace
+
+void CmdQuota(u32 argc, char** argv)
+{
+    if (argc < 2 || StrEq(argv[1], "report"))
+    {
+        QuotaReport();
+        return;
+    }
+    const bool on = argc == 3 && StrEq(argv[1], "on");
+    const bool off = argc == 3 && StrEq(argv[1], "off");
+    const bool set = (argc == 6 || argc == 8) && StrEq(argv[1], "set");
+    if (!on && !off && !set)
+    {
+        ConsoleWriteln("USAGE: quota [report | on MOUNT | off MOUNT |");
+        ConsoleWriteln("              set MOUNT UID SOFT-KIB HARD-KIB [SOFT-FILES HARD-FILES]]");
+        ShellSetExit(1);
+        return;
+    }
+    if (!RequireAdmin("QUOTA"))
+    {
+        return;
+    }
+    quota::QuotaPolicyStatus st = quota::QuotaPolicyStatus::BadArg;
+    if (on)
+    {
+        st = quota::QuotaPolicyEnable(argv[2]);
+    }
+    else if (off)
+    {
+        st = quota::QuotaPolicyDisable(argv[2]);
+    }
+    else
+    {
+        u64 uid = 0;
+        u64 soft_kib = 0;
+        u64 hard_kib = 0;
+        u64 soft_files = 0;
+        u64 hard_files = 0;
+        const bool parsed = ParseU64Str(argv[3], &uid) && uid < quota::kQuotaPolicyMaxUid &&
+                            ParseLimit(argv[4], &soft_kib) && ParseLimit(argv[5], &hard_kib) &&
+                            (argc == 6 || (ParseLimit(argv[6], &soft_files) && ParseLimit(argv[7], &hard_files)));
+        if (parsed)
+        {
+            st = quota::QuotaPolicySetLimit(argv[2], static_cast<u32>(uid), soft_kib * 1024u, hard_kib * 1024u,
+                                            soft_files, hard_files);
+        }
+    }
+    if (st != quota::QuotaPolicyStatus::Ok)
+    {
+        ConsoleWrite("QUOTA: ");
+        ConsoleWriteln(QuotaPolicyErrorText(st));
+        ShellSetExit(1);
+        return;
+    }
+    ConsoleWriteln(quota::QuotaPolicySave() ? "QUOTA: SAVED"
+                                            : "QUOTA: APPLIED, BUT NOT SAVED (NO SYSTEM VOLUME, OR THE WRITE FAILED)");
 }
 
 } // namespace duetos::core::shell::internal

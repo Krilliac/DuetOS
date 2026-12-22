@@ -105,7 +105,7 @@ void CheckPbkdf2(u32 salt_len, const u8 (&want256)[40], const u8 (&want1)[30])
 }
 
 // A password longer than the 64-byte SHA block takes HmacPartsPads' K' = H(K)
-// branch for U_1 (hmac_parts.h) while U_2.. go through hmac.cpp; a divergence
+// branch (hmac_parts.h), which has to agree with hmac.cpp's; a divergence
 // would silently change stored PBKDF2 records. Vectors: Python hashlib.pbkdf2_hmac.
 void TestPbkdf2LongPassword()
 {

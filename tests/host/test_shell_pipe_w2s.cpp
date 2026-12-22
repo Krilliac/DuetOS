@@ -70,6 +70,11 @@ u64 ShellChainKey()
 {
     return Key();
 }
+// Nobody presses Ctrl+C here (test_shell_pipeline_interrupt does).
+bool ShellStopRequested()
+{
+    return false;
+}
 } // namespace duetos::core::shell::internal
 
 namespace duetos::drivers::video

@@ -174,7 +174,7 @@ void TestAeroStartMenuStateAndFiltering()
     EXPECT_TRUE(menu.IsOpen());
     EXPECT_EQ(menu.AbiFilter(), AeroStartAbiFilter::All);
     EXPECT_EQ(menu.FocusColumn(), 0u);
-    EXPECT_STREQ(menu.UserLabel(), "nathan@duet");
+    EXPECT_STREQ(menu.UserLabel(), "user");
 
     // Verify all 8 pinned apps exist in the pinned spec.
     EXPECT_STREQ(kAeroStartPinnedApps[0].label, "Terminal");

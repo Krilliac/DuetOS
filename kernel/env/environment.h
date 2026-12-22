@@ -11,7 +11,7 @@
  *   arch::HypervisorInfoGet()        — hypervisor kind / bare-metal
  *   arch::CpuInfoGet()               — vendor / features
  *   acpi::CpuCount() + smp::*Online  — logical-CPU census
- *   mm::TotalFrames()                — physical RAM size
+ *   mm::InstalledFrames()            — physical RAM size
  *   acpi::srat::*                    — NUMA presence / node count
  *   drivers::power::PowerSnapshot*   — AC / battery / lid / thermal
  *   cpu::TopologyForCpu()            — hybrid (P/E) core presence
@@ -29,10 +29,8 @@
  * value under a spinlock, and on a power-policy transition leaves a
  * gated KLOG sentinel + a `kEnvPolicyChange` probe. The cached
  * state is therefore live, not frozen at boot — that is the
- * "reactive" half. The idle-path C-state reaction is deferred to
- * slice 3, where deep C-states (a real lever) and a consumer land
- * together; wiring a no-op policy read into the hot idle loop now
- * would be a facade.
+ * "reactive" half. The idle path does not read the policy: it picks
+ * its C-state from recent idle lengths (sched/idle.cpp).
  *
  * Slice 3 (this revision) wires the ACPI SCI: the monitor blocks
  * on a WaitQueue the SCI handler wakes, so a power-button press

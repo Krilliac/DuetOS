@@ -34,6 +34,7 @@
 #include "fs/disk_path_policy.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
+#include "fs/exfat.h"
 #include "fs/fat32.h"
 #include "fs/file_times.h"
 #include "fs/fs_watch.h"
@@ -450,6 +451,21 @@ bool ParseNtfsPath(const ::duetos::core::Process* proc, const char* path, u32* o
     return CopyCStringCap(out_subpath, sizeof(out_subpath), target.backend_path);
 }
 
+// exFAT sibling of ParseNtfsPath. The mount maps the volume's registry slot and
+// is always read-only for processes.
+bool ParseExfatPath(const ::duetos::core::Process* proc, const char* path, u32* out_volume,
+                    char (&out_subpath)[kPathMax])
+{
+    if (proc == nullptr || path == nullptr || out_volume == nullptr)
+        return false;
+    out_subpath[0] = '\0';
+    VfsBackendTarget target{};
+    if (!duetos::fs::VfsMapPathForProcess(proc, path, kPathMax, &target) || target.backend != VfsBackend::Exfat)
+        return false;
+    *out_volume = target.handle;
+    return CopyCStringCap(out_subpath, sizeof(out_subpath), target.backend_path);
+}
+
 class NtfsRecordBuffer final
 {
   public:
@@ -608,7 +624,45 @@ bool IsLiveFileKind(::duetos::core::Process::FsBackingKind kind)
 {
     using Kind = ::duetos::core::Process::FsBackingKind;
     return kind == Kind::Ramfs || kind == Kind::Fat32 || kind == Kind::DuetFs || kind == Kind::Ntfs ||
-           kind == Kind::RamVol || kind == Kind::Pipe || kind == Kind::DevPts;
+           kind == Kind::RamVol || kind == Kind::Pipe || kind == Kind::DevPts || kind == Kind::Exfat;
+}
+
+// What the row of `handle` is now, or None for a dead handle; for a pipe also
+// which one and which end. Read under win32_file_lock only: a transfer that is
+// parked on a pipe holds the row's operation mutex for as long as the other side
+// likes, and a DLL asks about the handle before its own transfer. If it had to
+// wait here, that transfer would start in a later named-pipe session than the
+// program's call (see PipeCallStart). The kind is fixed for a generation, but
+// nothing keeps the row live after the return.
+::duetos::core::Process::FsBackingKind LiveRowKind(::duetos::core::Process* proc, u64 handle, u32* pipe = nullptr,
+                                                   bool* pipe_write_end = nullptr)
+{
+    using ::duetos::core::Process;
+    Process::Win32FileHandleIdentity identity{};
+    if (proc == nullptr || !::duetos::core::DecodeWin32FileHandle(handle, &identity))
+        return Process::FsBackingKind::None;
+    Process::FsBackingKind kind = Process::FsBackingKind::None;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_file_lock);
+    const Process::Win32FileHandle& row = proc->win32_handles[identity.slot];
+    if (row.generation == identity.generation && IsLiveFileKind(row.kind))
+    {
+        kind = row.kind;
+        if (pipe != nullptr)
+            *pipe = row.pipe_pool_idx;
+        if (pipe_write_end != nullptr)
+            *pipe_write_end = row.pipe_is_write_end;
+    }
+    sync::SpinLockRelease(proc->win32_file_lock, flags);
+    return kind;
+}
+
+// A pipe or terminal has no position and no size. Calls that need one answer
+// for it before they wait for the row.
+bool IsStreamHandle(::duetos::core::Process* proc, u64 handle)
+{
+    using Kind = ::duetos::core::Process::FsBackingKind;
+    const Kind kind = LiveRowKind(proc, handle);
+    return kind == Kind::Pipe || kind == Kind::DevPts;
 }
 
 // Snapshot one live row while it is protected by both the per-slot operation
@@ -620,8 +674,10 @@ bool IsLiveFileKind(::duetos::core::Process::FsBackingKind kind)
 class HandleOperation final
 {
   public:
-    HandleOperation(::duetos::core::Process* process, u64 handle)
-        : m_guard(process, handle), m_process(process), m_valid(false), m_pipe_retained(false)
+    // `start` is for a caller that has waited already: PipeCallStart from before.
+    HandleOperation(::duetos::core::Process* process, u64 handle, const ::duetos::ipc::PipeMark* start = nullptr)
+        : m_pipe_start(start != nullptr ? *start : PipeCallStart(process, handle)), m_guard(process, handle),
+          m_process(process), m_valid(false), m_pipe_retained(false)
     {
         if (!m_guard.IsValid())
             return;
@@ -661,6 +717,7 @@ class HandleOperation final
 
     [[nodiscard]] bool IsValid() const { return m_valid; }
     [[nodiscard]] const ::duetos::core::Process::Win32FileHandle& Snapshot() const { return m_snapshot; }
+    [[nodiscard]] const ::duetos::ipc::PipeMark& PipeStart() const { return m_pipe_start; }
 
     // Positional (READ_AT / WRITE_AT) transfer: the I/O runs at a caller
     // offset and CommitMutable must leave the shared cursor alone (it still
@@ -707,6 +764,7 @@ class HandleOperation final
     }
 
   private:
+    ::duetos::ipc::PipeMark m_pipe_start; // before m_guard, whose constructor can wait
     HandleSlotGuard m_guard;
     ::duetos::core::Process* m_process;
     ::duetos::core::Process::Win32FileHandle m_snapshot{};
@@ -759,7 +817,7 @@ class HandleReservation final
 // wherever the backend can say: another handle (or a Linux fd) may have
 // grown or shrunk the file since this handle cached its size. FAT32 re-reads
 // the directory record by identity, NTFS the MFT record (incarnation-
-// checked); the refreshed value is stored into `h` (a snapshot copy). If the
+// checked), exFAT the directory entry (epoch-checked); the refreshed value is stored into `h` (a snapshot copy). If the
 // refresh fails (file gone) the cached value is returned and the I/O paths,
 // which re-check identity themselves, fail closed.
 u64 HandleSize(::duetos::core::Process::Win32FileHandle& h)
@@ -798,6 +856,13 @@ u64 HandleSize(::duetos::core::Process::Win32FileHandle& h)
     {
         u64 sz = 0;
         return duetos::fs::RamVolStat(h.ramvol_path, &sz, nullptr, nullptr) ? sz : 0;
+    }
+    if (h.kind == Process::FsBackingKind::Exfat)
+    {
+        exfat::DirEntry entry{};
+        if (exfat::ExfatFindByPathPinned(h.vfs_volume, h.vfs_generation, h.ramvol_path, &entry))
+            h.vfs_size_bytes = entry.size_bytes;
+        return h.vfs_size_bytes;
     }
     return 0;
 }
@@ -1169,6 +1234,44 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path, u32 granted_
         return handle;
     }
 
+    u32 exfat_volume = 0;
+    if (ParseExfatPath(proc, path, &exfat_volume, h.ramvol_path))
+    {
+        bool ro_denied = false;
+        h.granted_access = ApplyReadOnlyMountAccess(granted_access, &ro_denied);
+        if (ro_denied)
+            return u64(-1);
+        // The epoch is read first and the lookup checks it: the row can only
+        // name the volume whose file was found.
+        h.vfs_volume = exfat_volume;
+        h.vfs_generation = exfat::ExfatVolumeEpoch(exfat_volume);
+        exfat::DirEntry entry{};
+        if (!exfat::ExfatFindByPathPinned(exfat_volume, h.vfs_generation, h.ramvol_path, &entry) ||
+            (entry.attributes & exfat::kAttrDirectory) != 0)
+        {
+            SerialWrite("[fs/route] open: exfat miss or directory path=\"");
+            SerialWrite(path);
+            SerialWrite("\"\n");
+            return u64(-1);
+        }
+        h.kind = Process::FsBackingKind::Exfat;
+        h.vfs_size_bytes = entry.size_bytes;
+        h.is_canary = ::duetos::security::CanaryMatchesPath(h.ramvol_path);
+        const u64 handle = reservation.Publish(h);
+        if (handle == u64(-1))
+            return u64(-1);
+        SerialWrite("[fs/route] open ok pid=");
+        SerialWriteHex(proc->pid);
+        SerialWrite(" path=\"");
+        SerialWrite(path);
+        SerialWrite("\" backing=exfat vol=");
+        SerialWriteHex(exfat_volume);
+        SerialWrite(" size=");
+        SerialWriteHex(entry.size_bytes);
+        SerialWrite("\n");
+        return handle;
+    }
+
     // Ramfs fall-through (process-root-aware).
     const VfsNode vn = VfsResolveForProcess(proc, path, kPathMax);
     const RamfsNode* n = (vn.backend == VfsBackend::Ramfs) ? vn.ramfs : nullptr;
@@ -1220,6 +1323,8 @@ static u64 ReadForProcessImpl(::duetos::core::Process* proc, u64 handle, void* d
     using ::duetos::core::Process;
     if (proc == nullptr || dst == nullptr)
         return u64(-1);
+    if (position != nullptr && IsStreamHandle(proc, handle))
+        return u64(-1);
     HandleOperation operation(proc, handle);
     if (!operation.IsValid())
         return u64(-1);
@@ -1250,7 +1355,8 @@ static u64 ReadForProcessImpl(::duetos::core::Process* proc, u64 handle, void* d
         // wait-queue when the ring is empty AND writers remain.
         if (h.pipe_is_write_end)
             return u64(-1);
-        const i64 got = ::duetos::ipc::PipeReadKernel(h.pipe_pool_idx, static_cast<u8*>(dst), len);
+        const i64 got =
+            ::duetos::ipc::PipeReadKernel(h.pipe_pool_idx, static_cast<u8*>(dst), len, operation.PipeStart());
         if (got < 0)
             return u64(-1);
         if (user_dst != nullptr && got != 0 && !mm::CopyToUser(user_dst, dst, static_cast<u64>(got)))
@@ -1341,6 +1447,14 @@ static u64 ReadForProcessImpl(::duetos::core::Process* proc, u64 handle, void* d
         return DeliverRegularRead(operation, h, dst, user_dst, got);
     }
 
+    if (h.kind == Process::FsBackingKind::Exfat)
+    {
+        const i64 got = exfat::ExfatReadPathPinned(h.vfs_volume, h.vfs_generation, h.ramvol_path, h.cursor, dst, len);
+        if (got < 0)
+            return u64(-1); // volume unmounted or replaced since the open, or I/O error
+        return DeliverRegularRead(operation, h, dst, user_dst, static_cast<u64>(got));
+    }
+
     // Fat32 backing — stream through the offset-aware reader so
     // we can resume from any cursor without staging the whole file.
     const fat32::Volume* vol = fat32::Fat32Volume(h.fat32_volume_idx);
@@ -1400,18 +1514,21 @@ bool FileWriteKindRequiresFsWriteCap(::duetos::core::Process::FsBackingKind kind
     case Kind::DuetFs:
     case Kind::Ntfs:
     case Kind::RamVol:
+    case Kind::Exfat:
         return true;
     }
     return true;
 }
 
 static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const void* src, u64 len, const u64* position,
-                               bool enforce_fs_write_cap = false)
+                               bool enforce_fs_write_cap = false, const ::duetos::ipc::PipeMark* start = nullptr)
 {
     using ::duetos::core::Process;
     if (proc == nullptr || src == nullptr)
         return u64(-1);
-    HandleOperation operation(proc, handle);
+    if (position != nullptr && IsStreamHandle(proc, handle))
+        return u64(-1);
+    HandleOperation operation(proc, handle, start);
     if (!operation.IsValid())
         return u64(-1);
     Process::Win32FileHandle h = operation.Snapshot();
@@ -1450,7 +1567,8 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         // every reader has closed.
         if (!h.pipe_is_write_end)
             return u64(-1);
-        const i64 wrote = ::duetos::ipc::PipeWriteKernel(h.pipe_pool_idx, static_cast<const u8*>(src), len);
+        const i64 wrote =
+            ::duetos::ipc::PipeWriteKernel(h.pipe_pool_idx, static_cast<const u8*>(src), len, operation.PipeStart());
         if (wrote < 0)
             return u64(-1);
         return static_cast<u64>(wrote);
@@ -1474,8 +1592,20 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         return u64(-1);
     }
 
-    if (h.kind == Process::FsBackingKind::Ramfs)
-        return u64(-1); // ramfs is .rodata
+    if (h.kind == Process::FsBackingKind::Ramfs || h.kind == Process::FsBackingKind::Exfat)
+        return u64(-1); // ramfs is .rodata, exFAT handles are read-only
+
+    const ::duetos::fs::quota::QuotaHookResize quota_file(
+        h.kind == Process::FsBackingKind::Fat32 || h.kind == Process::FsBackingKind::RamVol,
+        {h.kind == Process::FsBackingKind::Fat32 ? ::duetos::fs::quota::QuotaHookBackend::Fat32
+                                                 : ::duetos::fs::quota::QuotaHookBackend::RamVol,
+         h.kind == Process::FsBackingKind::Fat32 ? h.fat32_volume_idx : 0u, nullptr},
+        [&h] { return HandleSize(h); });
+    const u64 quota_end = (len > u64(-1) - h.cursor) ? u64(-1) : h.cursor + len;
+    ::duetos::fs::quota::QuotaHookReservation growth(quota_file.Target(), 0u, quota_file.Old(),
+                                                     quota_file.GrownTo(quota_end));
+    if (!growth.Ok())
+        return u64(-1); // over the disk quota
 
     if (h.kind == Process::FsBackingKind::RamVol)
     {
@@ -1489,6 +1619,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         const duetos::i64 wrote = duetos::fs::RamVolWrite(h.ramvol_path, h.cursor, src, len, &ram_node);
         if (wrote < 0)
             return u64(-1);
+        growth.KeepUpTo(h.cursor + static_cast<u64>(wrote));
         // Keep Linux file mmaps of the same file coherent (page cache): by
         // the node the write reached, never by re-resolving the path.
         PageCacheNoteBackingWrite(BackingIdentityOf(Process::kLinuxFdBackingRamVol, 0, ram_node, 0), h.ramvol_path,
@@ -1618,14 +1749,16 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         }
         if (wrote < 0)
         {
-            // The hole-extend truncate may have grown the file before the append
-            // failed (disk full / I/O error): zero cached pages past the old EOF
-            // anyway. Harmless if the file did not grow (those pages are past EOF).
+            // Fat32WriteAtSlot takes the zero gap back when the append fails. The
+            // file is longer only if the disk refused that shrink as well: zero
+            // cached pages past the old EOF anyway. Harmless if it did not grow
+            // (those pages are past EOF).
             if (size_before != kSizeUnknown && h.cursor > size_before)
                 PageCacheNoteBackingTruncate(BackingIdentityFat32(h.fat32_volume_idx, h.fat32_entry), h.fat32_path,
                                              h.cursor);
             return u64(-1);
         }
+        growth.KeepUpTo(h.cursor + u64(wrote));
         if (h.cursor > size_before)
             PageCacheNoteBackingTruncate(BackingIdentityFat32(h.fat32_volume_idx, h.fat32_entry), h.fat32_path,
                                          h.cursor);
@@ -1697,6 +1830,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
     }
     if (wrote < 0)
         return u64(-1);
+    growth.KeepUpTo(write_at + u64(wrote));
     if (branch == LegacyWriteBranch::InPlace)
     {
         PageCacheNoteBackingWrite(BackingIdentityFat32(h.fat32_volume_idx, h.fat32_entry), h.fat32_path, write_at, src,
@@ -1735,9 +1869,10 @@ u64 WriteForProcess(::duetos::core::Process* proc, u64 handle, const void* src, 
     return WriteForProcessImpl(proc, handle, src, len, nullptr, /*enforce_fs_write_cap=*/false);
 }
 
-u64 WriteForProcessSyscall(::duetos::core::Process* proc, u64 handle, const void* src, u64 len)
+u64 WriteForProcessSyscall(::duetos::core::Process* proc, u64 handle, const void* src, u64 len,
+                           const ::duetos::ipc::PipeMark& start)
 {
-    return WriteForProcessImpl(proc, handle, src, len, nullptr, /*enforce_fs_write_cap=*/true);
+    return WriteForProcessImpl(proc, handle, src, len, nullptr, /*enforce_fs_write_cap=*/true, &start);
 }
 
 u64 WriteAtForProcess(::duetos::core::Process* proc, u64 handle, const void* src, u64 len, u64 position)
@@ -1785,9 +1920,19 @@ u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)
         const u64 target_size = (new_size < 0) ? h.cursor : static_cast<u64>(new_size);
         // Shrinks free frames, grows zero-fill against the quota; a sealed
         // file refuses. Noted by the node the truncate reached, as writes are.
+        const ::duetos::fs::quota::QuotaHookResize quota_file(
+            h.kind == Process::FsBackingKind::Fat32 || h.kind == Process::FsBackingKind::RamVol,
+            {h.kind == Process::FsBackingKind::Fat32 ? ::duetos::fs::quota::QuotaHookBackend::Fat32
+                                                     : ::duetos::fs::quota::QuotaHookBackend::RamVol,
+             h.kind == Process::FsBackingKind::Fat32 ? h.fat32_volume_idx : 0u, nullptr},
+            [&h] { return HandleSize(h); });
+        ::duetos::fs::quota::QuotaHookReservation growth(quota_file.Target(), 0u, quota_file.Old(),
+                                                         quota_file.GrownTo(target_size));
         duetos::u64 ram_node = 0;
-        if (!duetos::fs::RamVolTruncate(h.ramvol_path, target_size, &ram_node))
+        if (!growth.Ok() || !duetos::fs::RamVolTruncate(h.ramvol_path, target_size, &ram_node))
             return u64(-1);
+        growth.Keep();
+        quota_file.ShrunkTo(target_size);
         PageCacheNoteBackingTruncate(BackingIdentityOf(Process::kLinuxFdBackingRamVol, 0, ram_node, 0), h.ramvol_path,
                                      target_size);
         PublishHandleModify(h);
@@ -1831,6 +1976,16 @@ u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)
             return u64(-1);
         trunc_pin.expected_incarnation = live_inc;
     }
+    const ::duetos::fs::quota::QuotaHookResize quota_file(
+        h.kind == Process::FsBackingKind::Fat32 || h.kind == Process::FsBackingKind::RamVol,
+        {h.kind == Process::FsBackingKind::Fat32 ? ::duetos::fs::quota::QuotaHookBackend::Fat32
+                                                 : ::duetos::fs::quota::QuotaHookBackend::RamVol,
+         h.kind == Process::FsBackingKind::Fat32 ? h.fat32_volume_idx : 0u, nullptr},
+        [&h] { return HandleSize(h); });
+    ::duetos::fs::quota::QuotaHookReservation growth(quota_file.Target(), 0u, quota_file.Old(),
+                                                     quota_file.GrownTo(target_size));
+    if (!growth.Ok())
+        return u64(-1); // over the disk quota
     BackingFileIdentity before{};
     fat32::DirEntry refreshed{};
     {
@@ -1846,6 +2001,8 @@ u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)
             !fat32::Fat32EntryAtSlot(vol, h.fat32_entry.slot_pos, h.fat32_entry.slot_gen, &refreshed))
             return u64(-1);
     }
+    growth.Keep();
+    quota_file.ShrunkTo(target_size);
     PageCacheNoteBackingTruncate(before, h.fat32_path, target_size);
 
     // This handle follows the file to its (possibly new) slot generation.
@@ -2038,13 +2195,16 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
             return u64(-1);
         if (init_len > 0 && init_bytes != nullptr)
         {
+            ::duetos::fs::quota::QuotaHookReservation blocks(
+                {::duetos::fs::quota::QuotaHookBackend::RamVol, 0u, nullptr}, 0u, 0u, init_len);
             duetos::u64 ram_node = 0;
-            const i64 wrote = duetos::fs::RamVolWrite(rv_abs, 0, init_bytes, init_len, &ram_node);
+            const i64 wrote = blocks.Ok() ? duetos::fs::RamVolWrite(rv_abs, 0, init_bytes, init_len, &ram_node) : -1;
             if (wrote < 0 || static_cast<u64>(wrote) != init_len || ram_node != created_node)
             {
                 rollback_create();
                 return u64(-1);
             }
+            blocks.Keep();
             PageCacheNoteBackingWrite(BackingIdentityOf(Process::kLinuxFdBackingRamVol, 0, ram_node, 0), rv_abs, 0,
                                       init_bytes, init_len);
         }
@@ -2136,7 +2296,11 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
         Fat32RoutePinGuard pin_guard(vol, create_pin);
         if (!pin_guard.Valid())
             return u64(-1);
-        const i64 created = fat32::Fat32CreateAtPath(vol, disk_rest, init_bytes, init_len);
+        ::duetos::fs::quota::QuotaHookReservation blocks(
+            {::duetos::fs::quota::QuotaHookBackend::Fat32, disk_idx, nullptr}, 0u, 0u, init_len);
+        const i64 created = blocks.Ok() ? fat32::Fat32CreateAtPath(vol, disk_rest, init_bytes, init_len) : -1;
+        if (created >= 0)
+            blocks.Keep();
         if (created < 0)
         {
             SerialWrite("[fs/route] create: Fat32CreateAtPath failed path=\"");
@@ -2227,14 +2391,14 @@ u64 SeekForProcess(::duetos::core::Process* proc, u64 handle, i64 offset, u32 wh
     using ::duetos::core::Process;
     if (proc == nullptr)
         return u64(-1);
+    // A pipe is a non-seeking device: its I/O ignores the cursor. Report
+    // position 0 and leave the handle alone, as before the past-EOF change.
+    if (IsStreamHandle(proc, handle))
+        return 0;
     HandleOperation operation(proc, handle);
     if (!operation.IsValid())
         return u64(-1);
     Process::Win32FileHandle h = operation.Snapshot();
-    // A pipe is a non-seeking device: its I/O ignores the cursor. Report
-    // position 0 and leave the handle alone, as before the past-EOF change.
-    if (h.kind == Process::FsBackingKind::Pipe || h.kind == Process::FsBackingKind::DevPts)
-        return 0;
     u64 base = 0;
     switch (whence)
     {
@@ -2264,6 +2428,11 @@ u64 FstatForProcess(::duetos::core::Process* proc, u64 handle, u64* out_size)
     using ::duetos::core::Process;
     if (proc == nullptr || out_size == nullptr)
         return u64(-1);
+    if (IsStreamHandle(proc, handle))
+    {
+        *out_size = 0;
+        return 0;
+    }
     HandleOperation operation(proc, handle);
     if (!operation.IsValid())
         return u64(-1);
@@ -2314,6 +2483,12 @@ bool FileTimesForProcess(::duetos::core::Process* proc, u64 handle, file_times::
         backend_time = file_times::FatDateTimeToFiletime(h.fat32_entry.mtime_date, h.fat32_entry.mtime_time);
         break;
     case Process::FsBackingKind::RamVol:
+        if (!copy_path(h.ramvol_path, Process::Win32FileHandle::kRamVolPathCap))
+            return false;
+        break;
+    case Process::FsBackingKind::Exfat:
+        key.volume = h.vfs_volume;
+        key.id = h.vfs_generation;
         if (!copy_path(h.ramvol_path, Process::Win32FileHandle::kRamVolPathCap))
             return false;
         break;
@@ -2374,10 +2549,10 @@ u64 CloseForProcess(::duetos::core::Process* proc, u64 handle)
             ::duetos::ipc::PipeReleaseWrite(detached.pipe_pool_idx);
         else
             ::duetos::ipc::PipeReleaseRead(detached.pipe_pool_idx);
-        // Server end of a named pipe: remove the exact registry entry and
-        // release its always-owned opposite-end reservation. Any client has a
-        // distinct fresh retain. Client ends and anonymous pipes keep slot ==
-        // -1 and skip this hook.
+        // Server end of a named pipe: remove the exact registry entry and give
+        // back its listener hold, which is neither a reader nor a writer. A
+        // connected client keeps the reference of its own session. Client ends
+        // and anonymous pipes keep slot == -1 and skip this hook.
         if (detached.named_pipe_registry_slot >= 0)
             ::duetos::ipc::NamedPipeOnServerClose(detached.named_pipe_registry_slot, detached.named_pipe_registry_gen);
     }
@@ -2400,6 +2575,72 @@ i64 DevPtsIoctlForProcess(::duetos::core::Process* proc, u64 handle, u32 request
     return ::duetos::drivers::tty::DevPtsNativeIoctl(DevPtsHandleOf(h), request, arg, static_cast<usize>(arg_len));
 }
 
+bool StreamStateForProcess(::duetos::core::Process* proc, u64 handle, u8* peek, u32 peek_cap, HandleStreamState* out)
+{
+    using Kind = ::duetos::core::Process::FsBackingKind;
+    if (out == nullptr)
+        return false;
+    u32 pipe = 0;
+    bool write_end = false;
+    const Kind kind = LiveRowKind(proc, handle, &pipe, &write_end);
+    if (kind == Kind::None)
+        return false;
+    *out = {};
+    if (kind == Kind::DevPts)
+        out->kind = HandleStreamState::Kind::Terminal;
+    if (kind != Kind::Pipe)
+        return true;
+
+    ::duetos::ipc::PipeEndState state{};
+    const bool seen =
+        ::duetos::ipc::PipePeek(pipe, write_end, write_end ? nullptr : peek, write_end ? 0 : peek_cap, &state);
+    // Nothing held the pipe during the look. A row that is still live has held
+    // it all the time. If the handle is closed by now, the slot may have been
+    // another pipe's already, and those bytes are not for this program.
+    if (!seen || LiveRowKind(proc, handle) != Kind::Pipe)
+        return false;
+    out->kind = HandleStreamState::Kind::Pipe;
+    out->pipe_write_end = write_end;
+    out->pipe_other_gone = state.other_gone;
+    out->pipe_available = write_end ? 0 : state.available;
+    out->pipe_copied = state.copied;
+    return true;
+}
+
+bool NamedPipeDisconnectForProcess(::duetos::core::Process* proc, u64 handle)
+{
+    using ::duetos::core::Process;
+    if (proc == nullptr)
+        return false;
+    HandleOperation operation(proc, handle);
+    if (!operation.IsValid())
+        return false;
+    const Process::Win32FileHandle& h = operation.Snapshot();
+    return h.kind == Process::FsBackingKind::Pipe && h.named_pipe_registry_slot >= 0 &&
+           ::duetos::ipc::NamedPipeDisconnect(h.named_pipe_registry_slot, h.named_pipe_registry_gen);
+}
+
+::duetos::ipc::PipeMark PipeCallStart(::duetos::core::Process* proc, u64 handle)
+{
+    u32 pipe = 0;
+    const bool is_pipe = LiveRowKind(proc, handle, &pipe) == ::duetos::core::Process::FsBackingKind::Pipe;
+    return is_pipe ? ::duetos::ipc::PipeMarkNow(pipe) : ::duetos::ipc::PipeMark{};
+}
+
+i64 PipeFlushForProcess(::duetos::core::Process* proc, u64 handle)
+{
+    using ::duetos::core::Process;
+    if (proc == nullptr)
+        return -1;
+    HandleOperation operation(proc, handle);
+    if (!operation.IsValid())
+        return -1;
+    const Process::Win32FileHandle& h = operation.Snapshot();
+    if (h.kind != Process::FsBackingKind::Pipe || !h.pipe_is_write_end)
+        return 0;
+    return ::duetos::ipc::PipeFlush(h.pipe_pool_idx, operation.PipeStart());
+}
+
 u64 DuplicateForChild(::duetos::core::Process* parent, u64 parent_handle, ::duetos::core::Process* child)
 {
     using ::duetos::core::Process;
@@ -2419,7 +2660,8 @@ u64 DuplicateForChild(::duetos::core::Process* parent, u64 parent_handle, ::duet
     bool valid = false;
     if (source.kind == Process::FsBackingKind::Pipe || source.kind == Process::FsBackingKind::Fat32 ||
         source.kind == Process::FsBackingKind::Ramfs || source.kind == Process::FsBackingKind::DuetFs ||
-        source.kind == Process::FsBackingKind::Ntfs || source.kind == Process::FsBackingKind::RamVol)
+        source.kind == Process::FsBackingKind::Ntfs || source.kind == Process::FsBackingKind::RamVol ||
+        source.kind == Process::FsBackingKind::Exfat)
     {
         valid = true;
     }
@@ -3103,9 +3345,20 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
             return false;
         if (::duetos::security::PersistenceCheck(rv_abs, "truncate"))
             return false;
+        const ::duetos::fs::quota::QuotaHookResize quota_file(
+            true, {::duetos::fs::quota::QuotaHookBackend::RamVol, 0u, nullptr},
+            [&rv_abs]
+            {
+                duetos::u64 size = 0;
+                return duetos::fs::RamVolStat(rv_abs, &size, nullptr, nullptr) ? size : duetos::u64(0);
+            });
+        ::duetos::fs::quota::QuotaHookReservation growth(quota_file.Target(), 0u, quota_file.Old(),
+                                                         quota_file.GrownTo(new_size));
         duetos::u64 ram_node = 0;
-        if (!duetos::fs::RamVolTruncate(rv_abs, new_size, &ram_node))
+        if (!growth.Ok() || !duetos::fs::RamVolTruncate(rv_abs, new_size, &ram_node))
             return false;
+        growth.Keep();
+        quota_file.ShrunkTo(new_size);
         PageCacheNoteBackingTruncate(BackingIdentityOf(::duetos::core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
                                      rv_abs, new_size);
         ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::RamVol, 0), rv_abs,
@@ -3125,6 +3378,18 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
     const fat32::Volume* vol = fat32::Fat32Volume(disk_idx);
     if (vol == nullptr)
         return false;
+    const ::duetos::fs::quota::QuotaHookResize quota_file(
+        true, {::duetos::fs::quota::QuotaHookBackend::Fat32, disk_idx, nullptr},
+        [vol, &disk_rest]
+        {
+            fat32::DirEntry now{};
+            return fat32::Fat32LookupPath(vol, disk_rest, &now) ? static_cast<duetos::u64>(now.size_bytes)
+                                                                : duetos::u64(0);
+        });
+    ::duetos::fs::quota::QuotaHookReservation growth(quota_file.Target(), 0u, quota_file.Old(),
+                                                     quota_file.GrownTo(new_size));
+    if (!growth.Ok())
+        return false; // over the disk quota
     // Identity captured under the same volume-lock hold as the truncate.
     fat32::DirEntry before{};
     bool trunc_ok = false;
@@ -3137,6 +3402,8 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
     }
     if (!trunc_ok)
         return false;
+    growth.Keep();
+    quota_file.ShrunkTo(new_size);
     PageCacheNoteBackingTruncate(BackingIdentityFat32(disk_idx, before), disk_rest, new_size);
     ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Fat32, disk_idx), disk_rest,
                                          ::duetos::fs::FsWatchMask::kModify);
@@ -3761,6 +4028,17 @@ u32 RamVolFdHandleSemanticsFailures(::duetos::core::Process& p, const char* path
           "inherited handle keeps the file position", 7);
     if (inherited != 0)
         CloseForProcess(&child, inherited);
+
+    // A duplicate inside one process outlives the handle it came from.
+    const u64 own = DuplicateForChild(&p, w, &p);
+    CloseForProcess(&p, w);
+    check(own != 0 && own != w && WriteAtForProcess(&p, w, "N", 1, 0) == u64(-1) &&
+              WriteAtForProcess(&p, own, "M", 1, 0) == 1 && duetos::fs::RamVolRead(path, 0, &first, 1) == 1 &&
+              first == 'M',
+          "own duplicate outlives its source", 9);
+    if (own != 0)
+        CloseForProcess(&p, own);
+    check(DuplicateForChild(&p, w, &p) == 0, "closed handle does not duplicate", 10);
 
     CloseForProcess(&p, r);
     CloseForProcess(&p, w);

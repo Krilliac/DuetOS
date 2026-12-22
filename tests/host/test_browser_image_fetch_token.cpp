@@ -165,9 +165,10 @@ void TestRenderPagePublishedUnderLock(const std::string& src)
     // Nothing inside that lock may block on the network (ImagePrewarm::Queue).
     // The publish hold has early-return branches that unlock (stale epoch,
     // stop click, download); the fall-through path keeps the lock.
+    // Which buffer is rendered, and that the token, lock and epoch cover it,
+    // is checked by behaviour in test_browser_fetch_publish.
     EXPECT_EQ(Count(fetch, "RenderPage("), 1u);
-    const std::size_t render =
-        fetch.find("RenderPage(g_state.body, g_state.body_len, effective_url, vw, ImagePrewarm::Queue)");
+    const std::size_t render = fetch.find("RenderPage(");
     EXPECT_TRUE(render != std::string::npos);
     if (render == std::string::npos)
         return;
@@ -204,7 +205,9 @@ void TestReloadStopX(const std::string& src)
     EXPECT_FALSE(click.empty());
     // The stop X drawn while a navigation is in flight must stop it, not
     // fall through to Reload() (which ignores the click while in flight).
-    EXPECT_TRUE(Has(click, "g_state.stop_requested = true"));
+    EXPECT_TRUE(Has(click, "RequestStopLocked()"));
+    const std::string request = FunctionBody(src, "void RequestStopLocked()");
+    EXPECT_TRUE(Has(request, "g_state.stop_requested = true"));
     // The worker honours the stop click in the publish hold: it reads
     // stop_requested under CompositorLock, after the logout-epoch check of
     // that same hold and before the page is published, and the stopped branch

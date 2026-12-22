@@ -5,6 +5,7 @@
 #include "cpu/critical.h"
 #include "log/klog.h"
 #include "sched/sched.h"
+#include "sync/spinlock.h"
 
 namespace duetos::drivers::audio
 {
@@ -29,6 +30,11 @@ constexpr u8 kPitCmdCh2Squarewave = 0xB6;
 // Speaker-gate bits on port 0x61.
 constexpr u8 kSpeakerGate = 0x01; // PIT ch2 gate enable
 constexpr u8 kSpeakerData = 0x02; // speaker data-line enable
+
+// Guards the PIT channel 2 programming sequence and port 0x61: a cue
+// timer in IRQ context can otherwise land between the divider bytes of a
+// task's beep.
+constinit sync::SpinLock g_speaker_lock{};
 
 // Wait for `ms` milliseconds (clamped to `kPcSpeakerMaxDurationMs`).
 // Sleeps on the scheduler when running from an interruptible task
@@ -75,14 +81,33 @@ bool PcSpeakerBeep(u32 freq_hz, u32 duration_ms)
         KLOG_WARN_V("drivers/audio/pcspk", "PcSpeakerBeep: frequency out of range", freq_hz);
         return false;
     }
+    const u32 clamped_duration_ms = PcSpeakerClampDurationMs(duration_ms);
+    if (!PcSpeakerStart(freq_hz))
+    {
+        return false;
+    }
+    KLOG_INFO_2V("drivers/audio/pcspk", "PcSpeakerBeep: gate on", "freq", freq_hz, "duration_ms", clamped_duration_ms);
+
+    WaitMs(clamped_duration_ms);
+
+    PcSpeakerStop();
+    return true;
+}
+
+bool PcSpeakerStart(u32 freq_hz)
+{
+    if (!PcSpeakerFreqInRange(freq_hz))
+    {
+        return false;
+    }
     const u32 divider = kPitBaseFreq / freq_hz;
     if (divider < 1 || divider > 0xFFFFu)
     {
-        KLOG_WARN_V("drivers/audio/pcspk", "PcSpeakerBeep: divider out of range", divider);
+        KLOG_WARN_V("drivers/audio/pcspk", "PcSpeakerStart: divider out of range", divider);
         return false; // frequency out of range
     }
 
-    const u32 clamped_duration_ms = PcSpeakerClampDurationMs(duration_ms);
+    sync::SpinLockGuard guard(g_speaker_lock);
 
     // Program PIT channel 2 for a square wave at the target
     // frequency. Mode + access pattern first, then lo-byte +
@@ -95,17 +120,13 @@ bool PcSpeakerBeep(u32 freq_hz, u32 duration_ms)
     // gate + data bits without disturbing the other ISA state.
     const u8 prev = arch::Inb(kSpeakerPort);
     arch::Outb(kSpeakerPort, prev | kSpeakerGate | kSpeakerData);
-    KLOG_INFO_2V("drivers/audio/pcspk", "PcSpeakerBeep: gate on", "freq", freq_hz, "duration_ms", clamped_duration_ms);
-
-    WaitMs(clamped_duration_ms);
-
-    PcSpeakerStop();
     return true;
 }
 
 void PcSpeakerStop()
 {
     KLOG_TRACE("drivers/audio/pcspk", "PcSpeakerStop: gate off");
+    sync::SpinLockGuard guard(g_speaker_lock);
     const u8 prev = arch::Inb(kSpeakerPort);
     arch::Outb(kSpeakerPort, prev & static_cast<u8>(~(kSpeakerGate | kSpeakerData)));
 }

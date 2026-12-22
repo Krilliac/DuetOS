@@ -132,6 +132,17 @@ TEST(elf64_parse_rejects_paddr_memsz_overflow)
     CHECK(!Parse(v, pe));
 }
 
+// The debugger finds code by its link address before the guest has paging on.
+TEST(elf64_parse_keeps_link_address)
+{
+    auto v = BuildElf({{kPtLoad, kEhdrSize + kPhdrSize, 0x207000, 8, 8}}, 32);
+    PutU64(v, kEhdrSize + 16, 0xffffffff80207000ull); // p_vaddr
+    ParsedElf pe;
+    CHECK(Parse(v, pe));
+    CHECK_EQ(pe.segments[0].vaddr, 0xffffffff80207000ull);
+    CHECK_EQ(pe.segments[0].paddr, 0x207000ull);
+}
+
 TEST(elf64_parse_rejects_filesz_greater_than_memsz)
 {
     auto v = BuildElf({{kPtLoad, kEhdrSize + kPhdrSize, 0x100000, 64, 8}}, 64);

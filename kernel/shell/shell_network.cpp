@@ -31,16 +31,9 @@
 #include "arch/x86_64/serial.h"
 #include "diag/fix_journal.h"
 #include "drivers/net/net.h"
-#if defined(__x86_64__)
-#include "drivers/serial/bt_uart16550.h"
-#endif
-#include "drivers/usb/btusb.h"
 #include "drivers/usb/cdc_ecm.h"
 #include "drivers/usb/rndis.h"
 #include "drivers/video/console.h"
-#include "net/bluetooth/bt_host.h"
-#include "net/bluetooth/diag.h"
-#include "net/bluetooth/hid.h"
 #include "net/firewall.h"
 #include "net/ipv4_parse.h"
 #include "net/ipv6_wire.h"
@@ -357,6 +350,7 @@ void CmdHttp(u32 argc, char** argv)
         ConsoleWriteln("HTTP: connect failed");
         return;
     }
+    duetos::net::SocketSetRecvTimeout(static_cast<u32>(sock), kShellRecvPollTicks);
     ConsoleWrite("HTTP: connecting to ");
     ConsoleWrite(argv[1]);
     ConsoleWriteln(" ...");
@@ -378,7 +372,14 @@ void CmdHttp(u32 argc, char** argv)
     u32 total = 0;
     for (u32 round = 0; round < 400 && total < sizeof(buf); ++round)
     {
+        if (ShellStopRequested())
+        {
+            duetos::net::SocketRelease(static_cast<u32>(sock));
+            return;
+        }
         const i64 n = duetos::net::SocketRecvStream(static_cast<u32>(sock), buf + total, sizeof(buf) - total);
+        if (n == kShellRecvTimedOut)
+            continue; // look for Ctrl+C again; 400 rounds are 40 s of silence
         if (n == 0)
             break; // peer FIN
         if (n < 0)
@@ -495,6 +496,7 @@ void CmdNslookup(u32 argc, char** argv)
     if (argc < 3)
         resolver = config.dns;
     duetos::net::DnsQueryReceipt receipt = duetos::net::kInvalidDnsQueryReceipt;
+    const duetos::net::DnsQueryHold hold(receipt); // given back on every way out
     if (!duetos::net::NetDnsQueryA(iface_index, resolver, argv[1], &receipt))
     {
         ConsoleWriteln("NSLOOKUP: send failed (ARP miss, name too long, or no iface)");
@@ -502,11 +504,12 @@ void CmdNslookup(u32 argc, char** argv)
     }
     for (u32 i = 0; i < 200; ++i) // wait up to ~2 seconds
     {
-        duetos::sched::SchedSleepTicks(1);
-        const auto r = duetos::net::NetDnsResultRead(receipt);
+        const auto r = duetos::net::NetDnsResultWait(receipt, 1);
         if (r.superseded)
         {
-            ConsoleWriteln("NSLOOKUP: query superseded by another lookup; retry");
+            ConsoleWriteln(r.no_such_name    ? "NSLOOKUP: no such name"
+                           : r.server_failed ? "NSLOOKUP: the server could not answer"
+                                             : "NSLOOKUP: query dropped; retry");
             return;
         }
         if (r.resolved)
@@ -1183,7 +1186,10 @@ void CmdWifi(u32 argc, char** argv)
                     n = 0;
                     break;
                 }
-                n = n * 10u + static_cast<u32>(*p - '0');
+                u64 wide = n;
+                if (!AccumulateDigit(&wide, 10, static_cast<u64>(*p - '0'), 0xFFFFFFFFull))
+                    wide = 0xFFFFFFFFull; // a count: everything there is
+                n = static_cast<u32>(wide);
             }
             max = n;
         }
@@ -1268,7 +1274,7 @@ void CmdFwTrace(u32 argc, char** argv)
     if (argc >= 3 && StrEq(argv[1], "show"))
     {
         const i64 parsed = ParseInt(argv[2]);
-        if (parsed > 0)
+        if (parsed > 0 && parsed < limit)
             limit = static_cast<u32>(parsed);
     }
 
@@ -1352,12 +1358,13 @@ void CmdCrTrace(u32 argc, char** argv)
         u64 a = 0;
         u64 b = 0;
         u64 c = 0;
-        if (argc >= 5)
-            ParseU64Str(argv[4], &a);
-        if (argc >= 6)
-            ParseU64Str(argv[5], &b);
-        if (argc >= 7)
-            ParseU64Str(argv[6], &c);
+        if ((argc >= 5 && !ParseU64Str(argv[4], &a)) || (argc >= 6 && !ParseU64Str(argv[5], &b)) ||
+            (argc >= 7 && !ParseU64Str(argv[6], &c)))
+        {
+            ShellSetExit(1);
+            ConsoleWriteln("CRTRACE: USAGE: CRTRACE MARK <SUBSYS> <EVENT> [A [B [C]]]");
+            return;
+        }
         duetos::core::CleanroomTraceRecord(argv[2], argv[3], a, b, c);
         ConsoleWrite("CRTRACE: marked ");
         ConsoleWrite(argv[2]);
@@ -1370,7 +1377,7 @@ void CmdCrTrace(u32 argc, char** argv)
     if (argc >= 3 && StrEq(argv[1], "show"))
     {
         const i64 parsed = ParseInt(argv[2]);
-        if (parsed > 0)
+        if (parsed > 0 && parsed < limit)
             limit = static_cast<u32>(parsed);
     }
 
@@ -1566,6 +1573,7 @@ void CmdNet(u32 argc, char** argv)
 
         ConsoleWrite("NET TEST: dns ... ");
         duetos::net::DnsQueryReceipt dns_receipt = duetos::net::kInvalidDnsQueryReceipt;
+        const duetos::net::DnsQueryHold hold(dns_receipt); // given back on every way out
         if (Ipv4IsZero(config.dns) || !duetos::net::NetDnsQueryA(iface_index, config.dns, "example.com", &dns_receipt))
         {
             ConsoleWriteln("FAIL (send rejected)");
@@ -1574,8 +1582,7 @@ void CmdNet(u32 argc, char** argv)
         duetos::net::DnsResult dr{};
         for (u32 i = 0; i < 300; ++i)
         {
-            duetos::sched::SchedSleepTicks(1);
-            dr = duetos::net::NetDnsResultRead(dns_receipt);
+            dr = duetos::net::NetDnsResultWait(dns_receipt, 1);
             if (dr.resolved || dr.superseded)
                 break;
         }
@@ -1766,8 +1773,8 @@ bool ParseFwPrefix(const char* s, duetos::net::firewall::Ipv4Prefix* out)
     {
         return false;
     }
-    const i64 mask = ParseInt(s + i + 1);
-    if (mask < 0 || mask > 32)
+    u32 mask = 0;
+    if (!ParseU32Str(s + i + 1, &mask) || mask > 32)
     {
         return false;
     }
@@ -1792,8 +1799,9 @@ bool ParseFwPortRange(const char* s, duetos::net::firewall::PortRange* out)
         ++i;
     }
     buf[i] = '\0';
-    const i64 lo = ParseInt(buf);
-    if (lo < 0 || lo > 0xFFFF)
+    // A low end longer than buf stops at neither '-' nor the end.
+    u32 lo = 0;
+    if ((s[i] != '\0' && s[i] != '-') || !ParseU32Str(buf, &lo) || lo > 0xFFFF)
     {
         return false;
     }
@@ -1803,8 +1811,8 @@ bool ParseFwPortRange(const char* s, duetos::net::firewall::PortRange* out)
         out->hi = static_cast<u16>(lo);
         return true;
     }
-    const i64 hi = ParseInt(s + i + 1);
-    if (hi < lo || hi > 0xFFFF)
+    u32 hi = 0;
+    if (!ParseU32Str(s + i + 1, &hi) || hi < lo || hi > 0xFFFF)
     {
         return false;
     }
@@ -2081,13 +2089,13 @@ void CmdFirewall(u32 argc, char** argv)
             FirewallUsage();
             return;
         }
-        const i64 idx = ParseInt(argv[2]);
-        if (idx < 0 || idx >= static_cast<i64>(duetos::net::firewall::kFwMaxRules))
+        u32 idx = 0;
+        if (!ParseU32Str(argv[2], &idx) || idx >= duetos::net::firewall::kFwMaxRules)
         {
             ConsoleWriteln("FIREWALL: index out of range");
             return;
         }
-        duetos::net::firewall::FwRemove(static_cast<u32>(idx));
+        duetos::net::firewall::FwRemove(idx);
         ConsoleWriteln("FIREWALL: rule removed");
         return;
     }
@@ -2098,13 +2106,13 @@ void CmdFirewall(u32 argc, char** argv)
             FirewallUsage();
             return;
         }
-        const i64 idx = ParseInt(argv[2]);
-        if (idx < 0 || idx >= static_cast<i64>(duetos::net::firewall::kFwMaxRules))
+        u32 idx = 0;
+        if (!ParseU32Str(argv[2], &idx) || idx >= duetos::net::firewall::kFwMaxRules)
         {
             ConsoleWriteln("FIREWALL: index out of range");
             return;
         }
-        duetos::net::firewall::FwToggle(static_cast<u32>(idx));
+        duetos::net::firewall::FwToggle(idx);
         ConsoleWriteln("FIREWALL: rule toggled");
         return;
     }
@@ -2241,428 +2249,6 @@ void CmdFirewall(u32 argc, char** argv)
         return;
     }
     FirewallUsage();
-}
-
-namespace
-{
-
-void WriteHexU8(u8 v)
-{
-    auto nibble = [](u8 n) -> char { return static_cast<char>(n < 10 ? '0' + n : 'a' + (n - 10)); };
-    char buf[3] = {nibble(u8((v >> 4) & 0xF)), nibble(u8(v & 0xF)), '\0'};
-    ConsoleWrite(buf);
-}
-
-void WriteBdAddr(const u8 bd[6])
-{
-    // BD_ADDR is little-endian on the wire; render the canonical
-    // human form (high-byte-first colon-separated).
-    for (i32 i = 5; i >= 0; --i)
-    {
-        WriteHexU8(bd[i]);
-        if (i > 0)
-            ConsoleWriteChar(':');
-    }
-}
-
-void WriteHexU16(u16 v)
-{
-    WriteHexU8(u8((v >> 8) & 0xFF));
-    WriteHexU8(u8(v & 0xFF));
-}
-
-const char* BtHidKindName(duetos::net::bluetooth::BtHidKind k)
-{
-    switch (k)
-    {
-    case duetos::net::bluetooth::BtHidKind::LeHogp:
-        return "le-hogp";
-    case duetos::net::bluetooth::BtHidKind::Classic:
-        return "classic-hidp";
-    case duetos::net::bluetooth::BtHidKind::None:
-        break;
-    }
-    return "?";
-}
-
-void BtPrintBtusb()
-{
-    const auto s = duetos::drivers::usb::BtusbStatsRead();
-    ConsoleWrite("  btusb transport: ");
-    if (!s.online)
-    {
-        ConsoleWriteln("offline (run `bt probe`)");
-        return;
-    }
-    ConsoleWrite("online slot=");
-    WriteHexU16(s.slot_id);
-    ConsoleWrite(" acl_in=");
-    WriteHexU16(s.acl_in_ep);
-    ConsoleWrite(" acl_out=");
-    WriteHexU16(s.acl_out_ep);
-    ConsoleWrite(" evt_in=");
-    WriteHexU16(s.event_in_ep);
-    ConsoleWriteln("");
-    ConsoleWrite("    acl rx pkts=");
-    WriteU64Dec(s.acl_packets_rx);
-    ConsoleWrite(" bytes=");
-    WriteU64Dec(s.acl_bytes_rx);
-    ConsoleWrite(" short_drops=");
-    WriteU64Dec(s.acl_short_drops);
-    ConsoleWrite(" hci_cmds=");
-    WriteU64Dec(s.hci_cmds_sent);
-    ConsoleWrite(" acl tx pkts=");
-    WriteU64Dec(s.acl_packets_tx);
-    ConsoleWriteln("");
-    ConsoleWrite("    sco alt=");
-    WriteU64Dec(s.sco_alt);
-    ConsoleWrite(" rx=");
-    WriteU64Dec(s.sco_packets_rx);
-    ConsoleWrite(" tx=");
-    WriteU64Dec(s.sco_packets_tx);
-    ConsoleWrite(" drops=");
-    WriteU64Dec(s.sco_tx_drops);
-    if (s.fw_required || s.fw_downloaded)
-    {
-        ConsoleWrite(" fw=");
-        if (s.fw_downloaded)
-        {
-            ConsoleWrite("downloaded(ver=");
-            WriteU64Dec(s.fw_version);
-            ConsoleWrite(")");
-        }
-        else if (s.fw_staged)
-        {
-            ConsoleWrite("staged");
-        }
-        else
-        {
-            ConsoleWrite("rom");
-        }
-    }
-    ConsoleWriteln("");
-}
-
-void BtPrintHidKeyboards()
-{
-    const u32 hid = duetos::net::bluetooth::BtHidConnectionCount();
-    ConsoleWrite("  HID keyboards: ");
-    WriteU64Dec(hid);
-    if (hid == 0)
-    {
-        ConsoleWriteln(" (none connected)");
-        return;
-    }
-    ConsoleWriteln("");
-    for (u32 i = 0; i < duetos::net::bluetooth::kBtHidMaxConnections; ++i)
-    {
-        const auto c = duetos::net::bluetooth::BtHidConnectionAt(i);
-        if (!c.live)
-            continue;
-        ConsoleWrite("    acl=");
-        WriteHexU16(c.acl_handle);
-        ConsoleWrite(" kind=");
-        ConsoleWrite(BtHidKindName(c.kind));
-        ConsoleWrite((c.kind == duetos::net::bluetooth::BtHidKind::Classic) ? " int_cid=" : " rpt_handle=");
-        WriteHexU16(c.match_id);
-        ConsoleWrite(" reports=");
-        WriteU64Dec(c.reports_seen);
-        ConsoleWriteln("");
-    }
-}
-
-// "AA:BB:CC:DD:EE:FF" (most significant first, as printed) -> HCI order.
-bool ParseBdAddrText(const char* s, u8 out_lsb_first[6])
-{
-    if (s == nullptr)
-        return false;
-    for (u32 i = 0; i < 6u; ++i)
-    {
-        u32 v = 0;
-        for (u32 k = 0; k < 2u; ++k)
-        {
-            const char c = s[i * 3u + k];
-            u32 d = 0;
-            if (c >= '0' && c <= '9')
-                d = static_cast<u32>(c - '0');
-            else if (c >= 'a' && c <= 'f')
-                d = static_cast<u32>(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F')
-                d = static_cast<u32>(c - 'A' + 10);
-            else
-                return false;
-            v = (v << 4) | d;
-        }
-        const char sep = s[i * 3u + 2u];
-        if ((i < 5u && sep != ':') || (i == 5u && sep != '\0'))
-            return false;
-        out_lsb_first[5u - i] = static_cast<u8>(v);
-    }
-    return true;
-}
-
-bool ParseBtHandle(const char* s, u16* out)
-{
-    u64 v = 0;
-    if (!ParseU64Str(s, &v) || v > 0x0EFFu)
-        return false;
-    *out = static_cast<u16>(v);
-    return true;
-}
-
-void BtPrintHost()
-{
-    const auto s = duetos::net::bluetooth::BtHostStatsRead();
-    ConsoleWrite("  host stack: ");
-    if (!s.attached)
-    {
-        ConsoleWriteln("not attached (run `bt probe`)");
-        return;
-    }
-    ConsoleWrite("le_links=");
-    WriteU64Dec(s.le_links);
-    ConsoleWrite(" smp_bonds=");
-    WriteU64Dec(s.smp_bonds);
-    ConsoleWrite(" ssp_bonds=");
-    WriteU64Dec(s.ssp_bonds);
-    ConsoleWrite(" bond_conflicts=");
-    WriteU64Dec(s.bond_conflicts);
-    ConsoleWrite(" hid_untrusted_drops=");
-    WriteU64Dec(duetos::net::bluetooth::BtHidUnauthorizedDrops());
-    ConsoleWriteln("");
-    ConsoleWrite("    hci cmds queued=");
-    WriteU64Dec(s.hci_cmds_queued);
-    ConsoleWrite(" dropped=");
-    WriteU64Dec(s.hci_cmds_dropped);
-    ConsoleWrite(" timeouts=");
-    WriteU64Dec(s.hci_cmd_timeouts);
-    ConsoleWrite(" credits=");
-    WriteU64Dec(s.hci_cmd_credits);
-    ConsoleWriteln("");
-    ConsoleWrite("    le acl ");
-    if (!s.acl_configured)
-    {
-        ConsoleWriteln("buffers unknown (LE Read Buffer Size pending)");
-        return;
-    }
-    ConsoleWrite("frag=");
-    WriteU64Dec(s.acl_fragment_bytes);
-    ConsoleWrite(" credits=");
-    WriteU64Dec(s.acl_credits_free);
-    ConsoleWrite("/");
-    WriteU64Dec(s.acl_credits_total);
-    ConsoleWrite(" sent=");
-    WriteU64Dec(s.acl_packets_sent);
-    ConsoleWrite(" waited=");
-    WriteU64Dec(s.acl_packets_waited);
-    ConsoleWrite(" rejected=");
-    WriteU64Dec(s.acl_pdus_rejected);
-    ConsoleWriteln("");
-}
-
-// `bt connect|confirm|passkey|host`. Returns true if argv[1] was one of
-// them. Pairing answers and new connections admit an input device that
-// can type into the system, so they need admin.
-bool CmdBtHost(u32 argc, char** argv)
-{
-    if (argc < 2)
-        return false;
-    if (StrEq(argv[1], "host"))
-    {
-        BtPrintHost();
-        return true;
-    }
-    if (StrEq(argv[1], "connect"))
-    {
-        if (!RequireAdmin("BT"))
-            return true;
-        duetos::net::bluetooth::LeAddress a{};
-        a.type = (argc >= 4 && StrEq(argv[3], "random")) ? 1u : 0u;
-        if (argc < 3 || !ParseBdAddrText(argv[2], a.addr) ||
-            (argc >= 4 && !StrEq(argv[3], "random") && !StrEq(argv[3], "public")))
-        {
-            ConsoleWriteln("BT: usage: bt connect <AA:BB:CC:DD:EE:FF> [public|random]");
-            return true;
-        }
-        ConsoleWriteln(duetos::net::bluetooth::BtHostConnect(a) ? "BT: connecting (pairing answers: `bt confirm`)"
-                                                                : "BT: connect refused (host not attached / busy)");
-        return true;
-    }
-    if (StrEq(argv[1], "confirm"))
-    {
-        if (!RequireAdmin("BT"))
-            return true;
-        u16 h = 0;
-        const bool yes = argc >= 4 && StrEq(argv[3], "yes");
-        const bool no = argc >= 4 && StrEq(argv[3], "no");
-        if (argc < 4 || !ParseBtHandle(argv[2], &h) || (!yes && !no))
-        {
-            ConsoleWriteln("BT: usage: bt confirm <handle> yes|no");
-            return true;
-        }
-        ConsoleWriteln(duetos::net::bluetooth::BtHostConfirm(h, yes)
-                           ? "BT: answer delivered"
-                           : "BT: no pairing on that handle is waiting for a confirmation");
-        return true;
-    }
-    if (StrEq(argv[1], "passkey"))
-    {
-        if (!RequireAdmin("BT"))
-            return true;
-        u16 h = 0;
-        u64 pk = 0;
-        if (argc < 4 || !ParseBtHandle(argv[2], &h) || !ParseU64Str(argv[3], &pk) || pk > 999999u)
-        {
-            ConsoleWriteln("BT: usage: bt passkey <handle> <000000-999999>");
-            return true;
-        }
-        ConsoleWriteln(duetos::net::bluetooth::BtHostPasskey(h, static_cast<u32>(pk))
-                           ? "BT: passkey delivered"
-                           : "BT: no pairing on that handle is waiting for a passkey");
-        return true;
-    }
-    if (StrEq(argv[1], "uart"))
-    {
-        if (!RequireAdmin("BT"))
-            return true;
-#if defined(__x86_64__)
-        u64 base = 0;
-        u64 baud = 0;
-        u64 target = 0;
-        if (argc < 4 || !ParseU64Str(argv[2], &base) || !ParseU64Str(argv[3], &baud) ||
-            (argc >= 5 && !ParseU64Str(argv[4], &target)) || base > 0xFFFFu || baud > 0xFFFFFFFFu ||
-            target > 0xFFFFFFFFu)
-        {
-            ConsoleWriteln("BT: usage: bt uart <io-base> <baud> [target-baud]");
-            return true;
-        }
-        const bool ok = duetos::drivers::serial::BtUart16550Attach(static_cast<u16>(base), static_cast<u32>(baud),
-                                                                   static_cast<u32>(target));
-        ConsoleWriteln(ok ? "BT: UART H:4 bring-up started" : "BT: UART attach refused (see kernel log)");
-#else
-        ConsoleWriteln("BT: legacy 16550 UART attach is x86_64-only");
-#endif
-        return true;
-    }
-    return false;
-}
-
-} // namespace
-
-void CmdBt(u32 argc, char** argv)
-{
-    if (CmdBtHost(argc, argv))
-        return;
-    if (argc >= 2 && StrEq(argv[1], "probe"))
-    {
-        ConsoleWriteln("BT: probing for a USB Bluetooth controller...");
-        const bool ok = duetos::drivers::usb::BtusbProbe();
-        ConsoleWrite("BT: btusb probe ");
-        ConsoleWriteln(ok ? "online (ACL RX pump started)" : "no controller found / bring-up failed");
-        return;
-    }
-
-    const u32 count = duetos::net::bluetooth::BluetoothDiagAdapterCount();
-    const bool show_events = (argc >= 2 && StrEq(argv[1], "events"));
-
-    if (count == 0)
-    {
-        ConsoleWriteln("BT: no Bluetooth adapter registered");
-        ConsoleWriteln("    (USB Bluetooth: declare class=0xE0/sub=0x01/prog=0x01)");
-        ConsoleWriteln("    (run `bt probe` to bring up an attached USB Bluetooth controller)");
-        BtPrintBtusb();
-        BtPrintHidKeyboards();
-        return;
-    }
-
-    ConsoleWrite("BT: ");
-    WriteU64Dec(count);
-    ConsoleWriteln(" adapter(s)");
-
-    for (u32 i = 0; i < duetos::net::bluetooth::kBluetoothMaxAdapters; ++i)
-    {
-        const auto& a = duetos::net::bluetooth::BluetoothDiagAdapter(i);
-        if (!a.live)
-            continue;
-        ConsoleWrite("  [");
-        WriteU64Dec(i);
-        ConsoleWrite("] transport=");
-        ConsoleWrite(duetos::net::bluetooth::BluetoothTransportName(a.transport));
-        ConsoleWrite(" name=\"");
-        ConsoleWrite(a.name);
-        ConsoleWrite("\" mfr=");
-        WriteHexU16(a.manufacturer_id);
-        ConsoleWrite(" hci=");
-        WriteHexU8(a.hci_version);
-        ConsoleWrite(" lmp=");
-        WriteHexU8(a.lmp_version);
-        ConsoleWrite(" bdaddr=");
-        if (a.bd_addr_valid)
-            WriteBdAddr(a.bd_addr);
-        else
-            ConsoleWrite("?");
-        ConsoleWriteln("");
-        ConsoleWrite("       events=");
-        WriteU64Dec(a.events_seen);
-        ConsoleWrite(" cc=");
-        WriteU64Dec(a.cmd_complete_seen);
-        ConsoleWrite(" cs=");
-        WriteU64Dec(a.cmd_status_seen);
-        ConsoleWrite(" disc=");
-        WriteU64Dec(a.disconnection_seen);
-        ConsoleWrite(" le=");
-        WriteU64Dec(a.le_meta_seen);
-        ConsoleWrite(" unknown=");
-        WriteU64Dec(a.unknown_seen);
-        ConsoleWrite(" overflow=");
-        WriteU64Dec(a.ring_overflows);
-        ConsoleWriteln("");
-
-        if (show_events)
-        {
-            const u32 fill = duetos::net::bluetooth::BluetoothDiagEventRingFill(i);
-            ConsoleWrite("       events ring (");
-            WriteU64Dec(fill);
-            ConsoleWriteln("):");
-            for (u32 e = 0; e < fill; ++e)
-            {
-                const auto& r = duetos::net::bluetooth::BluetoothDiagEventRingAt(i, e);
-                ConsoleWrite("         seq=");
-                WriteU64Dec(r.sequence);
-                ConsoleWrite(" code=");
-                WriteHexU8(r.event_code);
-                ConsoleWrite(" plen=");
-                WriteU64Dec(r.parameter_total_length);
-                if (r.command_opcode != 0)
-                {
-                    ConsoleWrite(" opcode=");
-                    WriteHexU16(r.command_opcode);
-                }
-                if (r.le_subevent != 0)
-                {
-                    ConsoleWrite(" le_sub=");
-                    WriteHexU8(r.le_subevent);
-                }
-                if (r.event_code == duetos::net::bluetooth::kEvtCommandStatus)
-                {
-                    ConsoleWrite(" status=");
-                    WriteHexU8(r.status);
-                }
-                ConsoleWriteln("");
-            }
-        }
-    }
-
-    BtPrintBtusb();
-    BtPrintHidKeyboards();
-
-    if (!show_events)
-    {
-        ConsoleWriteln("  (try `bt events` to dump per-adapter event ring, `bt probe` to bring up btusb, "
-                       "`bt uart <io-base> <baud> [target]` for COM2-4 H:4)");
-        ConsoleWriteln("  (`bt host` stack state; `bt connect <addr>`, `bt confirm <handle> yes|no`, "
-                       "`bt passkey <handle> <n>` to pair)");
-    }
 }
 
 // ---------------------------------------------------------------------------

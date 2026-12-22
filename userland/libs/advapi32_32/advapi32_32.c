@@ -11,12 +11,8 @@
  */
 #include "../common/duet32_syscall.h"
 #define DUET_CAPI_HANDLE32 1
+#include "../common/duet32_random.h"
 #include "../common/duet_capi_hash.h"
-
-/* SYS_RANDOM_BYTES (kernel/syscall/syscall.h) — kernel CSPRNG, RDSEED/RDRAND
- * seeded. Returns the number of bytes written; a short count means the copy
- * faulted part-way and the buffer must NOT be treated as random. */
-#define SYS_RANDOM_BYTES 212
 
 typedef unsigned int DWORD;
 typedef int BOOL;
@@ -49,8 +45,7 @@ static BOOL duet32_csprng_fill(void* buf, unsigned len)
         return 0;
     if (len == 0)
         return 1;
-    int wrote = duet_syscall2(SYS_RANDOM_BYTES, (unsigned)(unsigned long)buf, len);
-    return (wrote >= 0 && (unsigned)wrote == len) ? 1 : 0;
+    return duet32_random_fill(buf, len);
 }
 #endif /* host tests (DUETOS_ADVAPI32_32_HOST_TEST) supply their own fill */
 

@@ -30,7 +30,7 @@ Read these first:
 
 | Item | Decision | Size |
 |---|---|---|
-| DP-20 IOMMU (PARTIAL 2026-12-19) | Real per-device domains for every DMA driver. IommuCreateDeviceDomain/IommuMapDeviceRange already exist and are unused. Strict mode must stop identity-mapping 512 GiB | Multi-lane: IOMMU core first, then each DMA driver (nvme, ahci, virtio-*, xhci, e1000, hda, gpu). Status: the core, mm/dma API and the AHCI, NVMe, virtio, HDA, e1000/intel_wired and other NIC drivers use per-device domains (DmaDeviceAttach). Still on legacy identity (iommu.cpp:2508, IommuLegacyIdentityCandidate): xHCI, display/GPU and Wi-Fi. Open: AMD-Vi event IRQ and bridge aliasing (backlog: drivers-misc:amdvi-event-irq, drivers-misc:iommu-bridge-alias). The QEMU Strict smoke has run (Intel Strict + fault probe, 34732631a) |
+| DP-20 IOMMU (PARTIAL 2026-12-19) | Real per-device domains for every DMA driver. IommuCreateDeviceDomain/IommuMapDeviceRange already exist and are unused. Strict mode must stop identity-mapping 512 GiB | Multi-lane: IOMMU core first, then each DMA driver (nvme, ahci, virtio-*, xhci, e1000, hda, gpu). Status: the core, mm/dma API and the AHCI, NVMe, virtio, HDA, e1000/intel_wired and other NIC drivers use per-device domains (DmaDeviceAttach). Only xHCI requests legacy identity; display/GPU and Wi-Fi have neither a domain nor legacy identity, so Strict blocks their DMA. Open: AMD-Vi event IRQ and bridge aliasing (backlog: drivers-misc:amdvi-event-irq, drivers-misc:iommu-bridge-alias). The QEMU Strict smoke has run (Intel Strict + fault probe, 34732631a) |
 | DP-21 KPTI (DONE 2026-12-19: 2ee3449f2, 2dad70948, 07a16e88a, 19903acad) | Implement KPTI on Meltdown-affected CPUs, with PCID where available | One lane in arch/x86_64 + mm; entry stubs (coordinate with the 34fbca44 RIP gate). PCID is used; residuals are the 'Known limits' in wiki/security/KPTI.md (e.g. no per-address-space PCID retention) |
 | DP-22 Browser privileged origins (DONE 2026-12-19: 42ccb0f08, 02767b2a9) | Load the pins from a signed config file, verified with the existing firmware/package signing | One lane (web + loader). GAPs kept from the commits: rollback protection is only a compiled-in minimum, no production root or real SPKI pin ships |
 | DP-23 Dormant services (DONE 2026-12-19: DORMANT state landed in bdd0943cf, 5c9a61658) | A separate DORMANT state; "ready" means serving | One lane (serviced, supervisor, boot report). The native services still park dormant: separate open item (backlog: userland-apps:native-services-dormant) |
@@ -56,7 +56,7 @@ Overlaps to merge into one owner (OBSOLETE 2026-12-19: waves 2-4 merged; kept as
 **Security**
 - DONE (58a80fd12): E-S10: RtlGenRandom/CryptGenRandom are predictable. Use SYS_RANDOM_BYTES 212.
 - DONE (f4308b774): E-S5/S5b: Task Manager and live-update pass a PID as a TID.
-- PARTIAL: A-S7/B-S4: microphone read is now gated by kCapInput (fb97c1b97, d091b0c50); a dedicated capability is still open (backlog: ledger-deep-pass:mic-shares-kcapinput).
+- DONE: A-S7/B-S4: microphone read is gated by its own capability, kCapAudioCapture.
 - DONE (603203d7a): C-S1: Intel GPU dangling `g_intel_info`.
 - DONE (3820d94d0): D-S2: SMB2 is not signed after login.
 - DONE (ab0284645): A-S3: admin/admin and a passwordless guest. Autologin in release is tracked separately (backlog: core-diag-util:autologin-in-release).
@@ -120,7 +120,7 @@ From the waves 3-25 integration (STATE.md "Queue" lines):
 | Queue | Work |
 |---|---|
 | q (ABI follow-up 3; unverified 2026-12-19: no item traced to a fix, treat as open; loosely related backlog: ledger-deep-pass:waitabletimer-apc) | 8.3 names, mount enum, ws2 sockopts; section-from-file + gdi32_32 CreateDIBSection hSection + kernel32_32 shared mappings; APC push delivery (ki_user_dispatchers.S); drsh absolute pointer; 64-bit kernel32 IOCP ops 11-14; virtio-blk polling-mode resize |
-| l (Win32 runtime; PARTIAL 2026-12-19: msvcp140 __ExceptionPtr* exports landed in 7274b6ec7; x86 __CxxFrameHandler3 is still a stub (vcruntime140_32.c:176-183); the rest is open and needs its own backlog ids) | x86 __CxxFrameHandler3 (fs:[0], _CallSettingFrame, ntdll_32 unwind), msvcp140 __ExceptionPtr*, _set_se_translator, __uncaught_exceptions, real UTF-16 wide formatter in ucrtbase, ntdll_32 RtlAllocateHeap dispatching growable heaps, HeapCreate max > 1 MiB, set_unexpected export |
+| l (Win32 runtime; PARTIAL 2026-12-19: msvcp140 __ExceptionPtr* exports landed in 7274b6ec7; x86 __CxxFrameHandler3 landed 2026-12-21 (lane c-pe32-cxx, duet_cxx_frame32.h); the rest is open and needs its own backlog ids) | x86 __CxxFrameHandler3 (fs:[0], _CallSettingFrame, ntdll_32 unwind), msvcp140 __ExceptionPtr*, _set_se_translator, __uncaught_exceptions, real UTF-16 wide formatter in ucrtbase, ntdll_32 RtlAllocateHeap dispatching growable heaps, HeapCreate max > 1 MiB, set_unexpected export |
 | m (user32; unverified 2026-12-19: not traced individually, needs backlog ids) | 32-bit dialog Tab/Enter + DS_SETFONT base units, SPI_GETWORKAREA work-area metric, SPI wallpaper, WM_SETTINGCHANGE broadcast, font-honouring TextOut + dialog font in the window DC, per-thread focus handles |
 | o (GDI; unverified 2026-12-19: not traced individually, needs backlog ids) | 64-bit gdi32 (growable paths, CreateEllipticRgn/CreatePolygonRgn, module lock), CreateDIBSection hSection, StretchBlt dest-reading ROP, BS_DIBPATTERN, wide dashed pens, dashed ellipse, ext ops and text on memory DCs, lfOrientation, per-DC extents |
 | i (IOMMU pass 3; PARTIAL 2026-12-19: DMAR device scopes, VT-d IOAPIC remap via the DRHD hook, CAP.ND-bounded DIDs and atomic AMD DTE writes landed with DP-20 (34732631a) with host tests; the intremap=on smokes and the g_live_amd_ir_tables/g_vtd_ir_active locking were not verified) | VT-d IOAPIC remappable RTEs + DRHD device scope in dmar_rust, domain-ID wrap, lock g_live_amd_ir_tables/g_vtd_ir_active, atomic DTE restore, IOAPIC remap host test, QEMU iommu smoke (intel and amd-iommu intremap=on). Do it together with DP-20 |
@@ -138,7 +138,7 @@ From the waves 3-25 integration (STATE.md "Queue" lines):
 **Today** (checked 2026-12-19):
 - The in-kernel VMM (`kernel/virt/`) only builds VMCS/VMCB/EPT structures and interprets guests; it never executes VMX or SVM.
 - `tools/vmm` (WHP) emulates serial/PIT/IOAPIC/PS2/ACPI and has no PCI.
-- OBSOLETE (2026-12-19): the per-device domain API is now used through mm/dma by AHCI, NVMe, virtio, HDA and the NICs; xHCI, GPU and Wi-Fi are still on legacy identity.
+- OBSOLETE (2026-12-19): the per-device domain API is now used through mm/dma by AHCI, NVMe, virtio, HDA and the NICs; only xHCI requests legacy identity; GPU and Wi-Fi have neither a domain nor legacy identity.
 
 **Route A: QEMU + VFIO on a Linux host.** Do this first; it is the fastest. (**Landed** tooling 2026-12-21 in L30-vmm-passthrough; real-hardware target runs remain.)
 - **Landed:** `--vfio <BDF>` (repeatable) and `DUETOS_VFIO` in `tools/qemu/run.sh` + fail-closed preflight in `tools/qemu/vfio-args.sh`, emitting `-device vfio-pci,host=<BDF>,id=vfioN` (pins `accel=kvm`, enables `intel-iommu` `caching-mode=on`, warns on insufficient `ulimit -l`).

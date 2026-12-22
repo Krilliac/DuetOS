@@ -790,6 +790,21 @@ void TestW43bHardeningRules()
     const char* got_long = res.FindHeader("X-Long");
     EXPECT_TRUE(got_long != nullptr && std::string(got_long) == long_val);
 
+    // 6b2. Oversized informational header (>1024 chars, e.g. real-world CSP)
+    //      succeeds cleanly and is NOT stored in the cache (had_truncated_header).
+    const std::string csp_val(2048u, 'p');
+    const std::string csp_hdrs =
+        "Cache-Control: max-age=600\r\nContent-Security-Policy: " + csp_val + "\r\nConnection: close\r\n";
+    h.next_response = MakeResp("200 OK", csp_hdrs.c_str(), "csp-ok");
+    auto csp_spec = MakeGetSpec(false, "files.test", 80, "/csp", buf, sizeof(buf), 1u);
+    EXPECT_TRUE(HttpCachedPooledRequest(pool.get(), cache.get(), csp_spec, MockConnect, MockClose, &h, 5018u, &res,
+                                        &from_cache));
+    EXPECT_FALSE(from_cache);
+    EXPECT_TRUE(res.had_truncated_header);
+    EXPECT_EQ(res.status_code, 200u);
+    EXPECT_EQ(std::string(reinterpret_cast<char*>(buf), res.body_len), std::string("csp-ok"));
+    EXPECT_EQ(cache->LiveCount(), 0u);
+
     // 6c. Cookie-carrying request (via cookie_header OR cookie_provider) must
     //     neither hit the cache nor store its response in the cache.
     h.next_response = MakeResp("200 OK", "Cache-Control: max-age=600\r\nConnection: close\r\n", "anon-home");

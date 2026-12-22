@@ -93,15 +93,20 @@ roll back, instead of being zero-filled as if it were a hole.
 - **Directory names of 128+ bytes are not listed.** `Ext4DirEntry::name`
   holds 127 bytes, so `Ext4ListDir` skips longer names (`// GAP:` in
   `ext4.h`). The listing walk is bounded at 4096 directory blocks and
-  reports `Overflow` past it.
+  reports `Overflow` past it; create and mkdir refuse such a directory.
 - **No VFS-level symlink traversal.** `Ext4ReadSymlink` decodes symlink
   targets safely; automatic multi-hop VFS symlink following remains
   unwired.
 
 ## Capability / Privilege Surface
 
-Foreign ext4 is read-only; reads are gated by `kCapFsRead`, and
-ownership-gated writes route through `kCapFsWrite` and `BlockOwnedRegionAdd`.
+A volume keeps the block generation it was probed on and every transfer names
+it, so after the disk behind the handle was replaced it only returns I/O
+errors (see [exFAT](exFAT.md#threading--locking-model)).
+
+Write functions are driver-level and used only by self-tests and host
+tests; every ABI sees these volumes read-only, and nothing outside the
+boot self-tests mounts one.
 See [FAT32](FAT32.md#capability--privilege-surface) for the gate locations.
 
 ## Related Pages

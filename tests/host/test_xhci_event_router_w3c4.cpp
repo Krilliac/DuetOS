@@ -260,6 +260,7 @@ void TestShortControlInCopiesOnlyReceivedBytes()
     DeviceState& dev = g_devices[0];
     dev = {};
     dev.in_use = true;
+    dev.enumerated = true;
     dev.slot_id = 1;
     dev.ctrlr_idx = 0;
     dev.ep0_ring = ep0.data();
@@ -288,6 +289,15 @@ void TestShortControlInCopiesOnlyReceivedBytes()
     EXPECT_TRUE((ep0[1].control & kTrbCtlIsp) != 0);                       // Data Stage asks for the short-packet event
     EXPECT_FALSE(TrbEventCacheTake(data_phys, nullptr, nullptr, nullptr)); // consumed, not left behind
 
+    // While enumeration owns EP0 a class driver's transfer is refused before
+    // it writes a TRB.
+    const u32 ring_index = dev.ep0_idx;
+    dev.enumerated = false;
+    EXPECT_FALSE(XhciControlIn(1, 0x80, 0x06, 0x0300, 0, buf.data(), 64));
+    EXPECT_FALSE(XhciControlOut(1, 0x21, 0x09, 0x0200, 0, buf.data(), 1));
+    EXPECT_EQ(dev.ep0_idx, ring_index);
+    dev.enumerated = true;
+
     // Full-length reply: no Data Stage event, actual == requested.
     const u64 status2 = PhysOf(&ep0[5]);
     PostEvent(kTrbTypeTransferEvent, status2, kCompletionCodeSuccess << 24);
@@ -296,6 +306,37 @@ void TestShortControlInCopiesOnlyReceivedBytes()
     EXPECT_EQ(actual, 18u);
     EXPECT_EQ(buf[0], 1u);
     dev = {};
+}
+
+// Interrupter 0's registers as the driver sees them (ERDP at +0x18).
+void TestRearmClearsHandlerBusy()
+{
+    Runtime& rt = ResetRuntime();
+    alignas(8) static std::array<u32, 8> intr{};
+    intr = {};
+    rt.intr0 = reinterpret_cast<volatile u8*>(intr.data());
+    // Empty ring: Event Handler Busy (bit 3) is written back to clear it, the
+    // dequeue pointer stays put, and nothing is waiting.
+    EXPECT_FALSE(XhciRearmEventInterrupt(rt));
+    u64 erdp = u64(intr[6]) | (u64(intr[7]) << 32);
+    EXPECT_EQ(erdp, rt.evt_phys | (1ull << 3));
+    EXPECT_EQ(rt.evt_idx, 0u);
+    // An event that landed before the clear raised no interrupt of its own:
+    // the caller is told to look again, and the event is not consumed.
+    PostEvent(kTrbTypeTransferEvent, 0x9000, kCompletionCodeSuccess << 24);
+    EXPECT_TRUE(XhciRearmEventInterrupt(rt));
+    EXPECT_EQ(rt.evt_idx, 0u);
+    u64 want = 0x9000;
+    EXPECT_EQ(static_cast<u32>(EventRingPopRouted(rt, ClaimOnly, &want, nullptr)),
+              static_cast<u32>(EventRouteResult::Claimed));
+    EXPECT_FALSE(XhciRearmEventInterrupt(rt));
+    erdp = u64(intr[6]) | (u64(intr[7]) << 32);
+    EXPECT_EQ(erdp, (rt.evt_phys + sizeof(Trb)) | (1ull << 3));
+    // A controller that is gone is never touched.
+    intr = {};
+    rt.gone = true;
+    EXPECT_FALSE(XhciRearmEventInterrupt(rt));
+    EXPECT_EQ(intr[6], 0u);
 }
 
 void TestDisableSlotChecksCompletion()
@@ -352,6 +393,7 @@ void TestReusedTransferSlotIgnoresStaleCompletion()
     DeviceState& dev = g_devices[0];
     dev = {};
     dev.in_use = true;
+    dev.enumerated = true;
     dev.slot_id = 1;
     dev.ctrlr_idx = 0;
     dev.ep0_ring = ep0.data();
@@ -431,6 +473,7 @@ int main()
     TestPollerRoutesCmdAndBulkToCache();
     TestCacheEvictsOldest();
     TestShortControlInCopiesOnlyReceivedBytes();
+    TestRearmClearsHandlerBusy();
     TestDisableSlotChecksCompletion();
     TestReusedCommandSlotIgnoresStaleCompletion();
     TestReusedTransferSlotIgnoresStaleCompletion();

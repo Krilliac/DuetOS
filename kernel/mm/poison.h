@@ -1,5 +1,6 @@
 #pragma once
 
+#include "util/string.h"
 #include "util/types.h"
 
 /*
@@ -38,7 +39,7 @@
  *   memory-safe" behind a debug-only knob is the wrong default.
  *
  * CONTEXT
- *   Header-only, freestanding, no external deps. Safe to include
+ *   Header-only, freestanding; needs only memset (util/string.h). Safe to include
  *   from anywhere in the kernel.
  */
 
@@ -171,11 +172,7 @@ inline bool CheckHeapTrailerCanary(const void* ptr)
 /// allocator) — this is not allocator-aware.
 inline void PoisonFreedPage(void* ptr, u64 bytes)
 {
-    auto* p = static_cast<u8*>(ptr);
-    for (u64 i = 0; i < bytes; ++i)
-    {
-        p[i] = kFreedPagePoison;
-    }
+    memset(ptr, kFreedPagePoison, bytes);
 }
 
 // ---------------------------------------------------------------------------

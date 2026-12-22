@@ -79,6 +79,8 @@ void ReleaseSyntheticAuthorization(Process& process)
         Panic("cap-gate", "synthetic authorization final release failed");
 }
 
+constinit bool g_in_self_test = false;
+
 } // namespace
 
 Result<void> SyscallGate(u64 syscall_number, const Process* proc)
@@ -111,7 +113,10 @@ Result<void> SyscallGate(u64 syscall_number, const Process* proc)
     }
 
     RecordSandboxDenial(missing);
-    KLOG_WARN_V("syscall-gate", "cap denied", syscall_number);
+    if (!g_in_self_test)
+    {
+        KLOG_WARN_V("syscall-gate", "cap denied", syscall_number);
+    }
     return Err{ErrorCode::PermissionDenied};
 }
 
@@ -124,6 +129,7 @@ void SyscallGateSelfTest()
     // fix-journal mirror for the duration so they don't pollute KERNEL.FIX
     // with "proc 0" cap-denial records the patch generator flags as bugs.
     duetos::security::CapAuditSuppressJournal(true);
+    g_in_self_test = true;
 
     // Static-storage so we don't put a full Process on the boot
     // stack — the struct is ~hundreds of bytes and growing.
@@ -315,6 +321,7 @@ void SyscallGateSelfTest()
     ReleaseSyntheticAuthorization(empty);
     ReleaseSyntheticAuthorization(trusted);
 
+    g_in_self_test = false;
     duetos::security::CapAuditSuppressJournal(false);
     arch::SerialWrite("[cap-gate] self-test: empty fails, trusted passes, nullptr respects mask. OK.\n");
 }

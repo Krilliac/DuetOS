@@ -316,24 +316,40 @@ class NetProtocolStateSyncContractTests(unittest.TestCase):
         self.assertIn("DhcpState::Stage::CommittingAck", incoming)
 
         start = function_body(self.stack, "DhcpStart")
-        ordered(start, "g_dhcp_next_transaction", "state.transaction", "SpinLockRelease(g_dhcp_lock", "DhcpSendDiscover")
+        ordered(start, "DhcpDiscoverLocked(", "SpinLockRelease(g_dhcp_lock", "DhcpSendDiscover")
+        discover = function_body(self.stack, "DhcpDiscoverLocked")
+        ordered(discover, "DhcpClearLocked(", "DhcpNewTransactionLocked(")
+        renumber = function_body(self.stack, "DhcpNewTransactionLocked")
+        ordered(renumber, "g_dhcp_next_transaction", "state.transaction = next_transaction")
         read_lease = function_bodies(self.stack, "DhcpLeaseRead")[0]
-        ordered(read_lease, "snapshot = g_dhcp", "InterfaceOperationGuard", "current.transaction == snapshot.transaction")
+        ordered(
+            read_lease,
+            "snapshot = g_dhcp",
+            "InterfaceOperationGuard",
+            "current.binding_generation == snapshot.binding_generation",
+        )
 
     def test_dns_and_ntp_revalidate_exact_transactions(self) -> None:
         dns_rx = function_body(self.stack, "DnsOnUdp")
-        ordered(dns_rx, "DnsStateReadLocked", "SpinLockRelease(g_dns_lock", "InterfaceOperationGuard")
+        ordered(dns_rx, "snapshot = slot", "SpinLockRelease(g_dns_lock", "InterfaceOperationGuard")
         for token in (
-            "current.transaction == snapshot.transaction",
+            "current.query == snapshot.query",
             "NetInterfaceBindingEqual(current.binding, snapshot.binding)",
             "current.xid == snapshot.xid",
             "current.src_port == snapshot.src_port",
         ):
             self.assertIn(token, dns_rx)
 
-        dns_query = function_body(self.stack, "NetDnsQueryA")
-        ordered(dns_query, "g_dns_starting = true", "SpinLockRelease(g_dns_lock", "UdpBindingUnbindExact", "UdpBindingBind")
-        self.assertIn("g_dns_binding_generation = operation.generation", dns_query)
+        dns_query = function_body(self.stack, "NetDnsQueryRouted")
+        ordered(
+            dns_query,
+            "slot.phase = DnsPhase::Starting",
+            "SpinLockRelease(g_dns_lock",
+            "UdpBindingUnbindExact",
+            "UdpBindingBind",
+        )
+        self.assertIn("binding{iface_index, operation.generation}", dns_query)
+        self.assertIn("slot.binding = binding", dns_query)
 
         ntp_rx = function_body(self.stack, "NtpOnUdp")
         ordered(ntp_rx, "NtpStateReadLocked", "SpinLockRelease(g_ntp_lock", "InterfaceOperationGuard")
@@ -359,7 +375,7 @@ class NetProtocolStateSyncContractTests(unittest.TestCase):
         ):
             self.assertIn(token, self.header)
 
-        dns_queries = function_bodies(self.stack, "NetDnsQueryA")
+        dns_queries = function_bodies(self.stack, "NetDnsQueryRouted")
         exact_dns_query = next(body for body in dns_queries if "out_receipt" in body)
         ordered(
             exact_dns_query,
@@ -371,8 +387,9 @@ class NetProtocolStateSyncContractTests(unittest.TestCase):
         )
         dns_reads = function_bodies(self.stack, "NetDnsResultRead")
         exact_dns_read = next(body for body in dns_reads if "DnsQueryReceiptIsValid" in body)
-        self.assertIn("snapshot.transaction != receipt.transaction", exact_dns_read)
-        self.assertIn("NetInterfaceBindingEqual(snapshot.binding, receipt.binding)", exact_dns_read)
+        self.assertIn("DnsFindTransactionLocked(receipt.transaction", exact_dns_read)
+        self.assertIn("NetInterfaceBindingEqual(slot->binding, receipt.binding)", exact_dns_read)
+        self.assertIn("waiter.owner != receipt.owner", exact_dns_read)
 
         ntp_queries = function_bodies(self.stack, "NetNtpQuery")
         exact_ntp_query = next(body for body in ntp_queries if "out_receipt" in body)
@@ -400,7 +417,7 @@ class NetProtocolStateSyncContractTests(unittest.TestCase):
             "snapshot.stage == DhcpState::Stage::Requesting",
             "!IpEq(server_id, snapshot.server_ip)",
             "!IpEq(yiaddr, snapshot.offered_ip)",
-            "current.stage != DhcpState::Stage::Requesting",
+            "current.stage != snapshot.stage",
             "!IpEq(current.server_ip, snapshot.server_ip)",
             "!IpEq(current.offered_ip, snapshot.offered_ip)",
         ):
@@ -414,7 +431,7 @@ class NetProtocolStateSyncContractTests(unittest.TestCase):
             "ArpRetireBinding(binding)",
             "SpinLockAcquire(g_dhcp_lock)",
             "SpinLockAcquire(g_dns_lock)",
-            "UdpBindingUnbindExact(dns_udp_binding)",
+            "UdpBindingUnbindExact(dns_udp_bindings[i])",
             "SpinLockAcquire(g_ntp_lock)",
             "UdpBindingUnbindExact(ntp_udp_binding)",
             "SpinLockAcquire(g_interface_lock)",

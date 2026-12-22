@@ -2,15 +2,15 @@
 
 > **Audience:** Kernel hackers, driver authors, debuggers
 >
-> **Execution context:** Kernel — `klog` is async-safe (lock-free ring + sink dispatch)
+> **Execution context:** Kernel — `klog` takes no lock (IRQ-safe to call; concurrent lines may interleave)
 >
 > **Maturity:** v0 stable
 
 ## Overview
 
 `klog` is the kernel-wide logging facility. It is intentionally
-**not** `printf` — log lines are tagged with severity, scope, and
-metric metadata; sinks fan out to the serial console, an in-RAM ring
+**not** `printf` — log lines are tagged with severity, subsystem, and
+an optional value; sinks fan out to the serial console, an in-RAM ring
 buffer, and (when graphics are up) the kernel-log window.
 
 `SerialWrite` is the early-bringup primitive used before `klog` is
@@ -21,25 +21,48 @@ panic handlers.
 
 ```cpp
 // kernel/log/klog.h
-KLOG_INFO("subsys", "value=%u", value);
-KLOG_WARN("subsys", "..."); 
-KLOG_ERR ("subsys", "...");
-KLOG_TRACE("subsys", scope_id, "...");
+KLOG_INFO("subsys", "message");
+KLOG_INFO_V("mm", "value", value);
+KLOG_WARN("subsys", "message");
+KLOG_WARN_S("pe", "missing DLL", "name", dll_name);
+KLOG_ERROR("subsys", "message");
+KLOG_TRACE("subsys", "message");
 
-// kernel/util/serial.h (raw bringup)
-SerialWrite("[boot] ...");
+// kernel/arch/x86_64/serial.h (raw bringup)
+duetos::arch::SerialWrite("[boot] ...");
 ```
 
-Each line is timestamped with the current LAPIC tick. The `subsys`
-string (a 3-8 char tag) routes through scope filters that the kernel
-shell can adjust at runtime (`klog scope mm trace`, etc.).
+There is no `printf`-style formatting. Each line carries the monotonic
+timestamp. The kernel shell changes the runtime filter with `loglevel`
+(severity threshold) and `logarea` (per-area on / off).
+
+Text that a program, a disk or the network chose (a DLL name, a path, a task
+name) must not be able to end its record and start a forged one. The value of
+`KLOG_*_S` is cleaned on every sink: non-ASCII and control bytes print as `?`,
+a double quote as a single one. In a direct serial line, write such text with
+`arch::SerialWriteUntrusted`, which follows the same rule, and never with
+`SerialWrite`. Not every older direct line does so yet (see the
+[Roadmap](../reference/Roadmap.md)).
+
+The ring takes no lock. Concurrent writers on several CPUs can interleave
+or overwrite a line; an SMP-safe ring is future work (`klog.h`).
 
 ## Sinks
 
 - **Serial sink (COM1)** — primary output during QEMU smoke and
   bringup. Color codes are emitted as ANSI when the host terminal
   supports them.
-- **Ring buffer sink** — fixed-size lock-free in-RAM ring. Crash dump
+  COM1 input is interrupt-driven: ISA IRQ 4 (vector 0x24) moves the bytes into
+  a 1 KiB ring and wakes the `serial-input` task (`arch::SerialRxStart`,
+  [`serial_input.cpp`](../../kernel/core/serial_input.cpp)). The task looks
+  for itself once a second, and polls every tick if interrupts are lost or
+  could not be routed. Without a UART the task is not started. `SerialInit`
+  re-arms the interrupt after S3. `tools/test/serial-paste-smoke.py` pastes 200
+  characters and measures the echo (`SERIAL_AFTER_S3=1`: after a resume); it
+  fails when a receive interrupt is reported lost or the echo is as slow as a poll.
+  A kernel prompt takes COM1 over with `arch::SerialRxCaptureBegin` / `End`;
+  until it gives it back the task gets no bytes.
+- **Ring buffer sink** — fixed-size in-RAM ring with no lock. Crash dump
   prints the last N entries inline. The cleanroom-trace surface reads
   the ring without bumping reader cursors so the boot survey is
   non-destructive.
@@ -69,6 +92,10 @@ log survives a reboot for post-mortem inspection.
 - **Flush** — `KlogPersistFlush()` drains the 4 KiB scratch to disk; it
   is called on the 1 Hz UI tick so a long-uptime log reflects the ring
   within roughly a second. Safe to call when the sink isn't installed.
+- **Drain worker** — when the pending ring fills past its high-water mark or
+  drops a line, the producer rings a doorbell. A timer callback looks at it
+  every 2 ticks and wakes the `klog-drain` task, which otherwise sleeps. A
+  producer never wakes the task itself: it may hold the scheduler's own lock.
 - **Cross-boot retention** — on install, `KERNEL.LOG` ages to
   `KERNEL.0`, the existing `KERNEL.<i>` archive chain shifts down one
   slot, and the oldest is dropped. A bounded number of past boots
@@ -83,10 +110,11 @@ SKIP to COM1 (SKIP when FAT32 isn't mounted).
 
 ## Trace Scopes
 
-Trace scopes carry a 32-bit scope_id. Filtering is by `subsys` plus
-`scope_id`, so a single subsystem can keep multiple low-volume trace
-streams (e.g. `mm` `frame_alloc` vs `mm` `unmap`) and the operator can
-enable one without drowning the log in the other.
+`KLOG_TRACE_SCOPE(subsys, name)` declares a scope object that logs
+function entry and exit with timing at Trace level. `subsys` and `name`
+must be static strings. It compiles to nothing when trace logging is
+compiled out. Use `loglevel` to turn trace output on and `logarea` to
+narrow it.
 
 ## STUB / GAP Markers
 
@@ -145,6 +173,12 @@ thread's `LoadLibrary` holds the ledger the dump logs `[minidump]
 module list omitted: DLL ledger busy` and carries an empty module
 list. Each build owns its write cursor, so the buffer cannot be
 overrun even by a build that bypassed the claim.
+
+A ring-3 program chooses its own RSP and RIP, so a dump of a ring-3
+frame (`CS.RPL == 3`) never copies supervisor memory: the stack and
+code windows read as zeros when they point into the kernel, and the
+`[task-kill]` path's `user-fault-rip` line reads its bytes through
+`CopyFromUser`. Kernel-mode dumps are unchanged.
 
 The shell `lastdump` reads the buffer back only through
 `ReadLastMinidump`, which copies the bytes under the same emit claim

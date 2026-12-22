@@ -4,10 +4,10 @@
 >
 > **Execution context:** Userland — DLLs run in the target process's user-mode context
 >
-> **Maturity:** 44 production DLLs in tree, all preloaded on real
-> hardware; 9 preload entries (7 non-essential production DLLs +
-> 2 `customdll*` fixtures) are skipped under `arch::IsEmulator()`
-> to keep CI runs short
+> **Maturity:** the preload set is `kPreloadTable` (32-bit:
+> `kPreloadTablePe32`) in `kernel/proc/spawn.cpp`; counts are in Project
+> Statistics in [Home](../Home.md). Under emulation a non-essential entry
+> loads only if the exe or a DLL beside it imports it
 
 ## Overview
 
@@ -17,7 +17,10 @@ They are *not* parallel subsystems — there is one TCP stack in the
 kernel, one VFS, one registry, one window manager. The DLLs marshal
 Win32 calls into syscalls and trust the kernel's return.
 
-## DLL Inventory (44 production DLLs)
+## DLL Inventory
+
+The full list is `kPreloadTable` in `kernel/proc/spawn.cpp`. The core
+groups:
 
 | Group | DLLs |
 |-------|------|
@@ -30,36 +33,29 @@ Win32 calls into syscalls and trust the kernel's return.
 | DirectX surface | `d3d9`, `d3d11`, `d3d12`, `dxgi`, `d2d1`, `dwrite`, `dinput8`, `ddraw`, `d3dcompiler` |
 | Vulkan | `vulkan-1` |
 
-Total: ~1100 exports across the 44 production DLLs (plus 2
-`customdll*` test fixtures used by the dev-time export-resolver
-smoke). For per-DLL drilldown, LOC, and per-method REAL / GAP /
+DLL and export counts are in Project Statistics in [Home](../Home.md).
+The table also holds 2 `customdll*` test fixtures used by the dev-time
+export-resolver smoke. For per-DLL drilldown and per-method REAL / GAP /
 STUB / MISSING status, see
 [`Win32-Surface-Status`](../reference/Win32-Surface-Status.md).
 
 ### PE32 (32-bit) variants
 
-Thirteen DLLs ship a parallel 32-bit (`i386`) build under a `_32`
-suffix so a WoW64-shaped PE32 import table resolves against a
-matching PE32 image. These are not counted in the 44 production
-total — they are alternate-arch builds of DLLs already in the list:
-
-`advapi32_32`, `bcrypt_32`, `comctl32_32`, `comdlg32_32`,
-`crypt32_32`, `gdi32_32`, `iphlpapi_32`, `kernel32_32`,
-`msvcrt_32`, `shell32_32`, `shlwapi_32`, `user32_32`, `ws2_32_32`.
+32-bit (`i386`) builds live under `_32`-suffixed directories so a
+PE32 import table resolves against a matching PE32 image. The kernel
+preloads them from `kPreloadTablePe32`.
 
 ## Load Time
 
-Every Win32-imports PE process preloads the production DLL set at
-spawn on real hardware. The PE loader maps each DLL into the new
-process's `AddressSpace`, applies relocations, and registers the DLL
-with the per-process DLL table. Per-process cost: ~96 frames for the
-default essential subset.
+Every Win32-imports PE process preloads the curated set at spawn on
+real hardware. The PE loader maps each DLL into the new process's
+`AddressSpace`, applies relocations, and registers the DLL with the
+per-process DLL table.
 
-Under `arch::IsEmulator()` the 9 entries in `preload_set[]` flagged
-`essential=false` (7 production DLLs + 2 customdll test fixtures)
-are skipped. Each skipped slot saves a page alloc + PE parse + EAT
-walk, which compounds to seconds of guest time per PE under
-TCG / oversubscribed-KVM. On real hardware everything preloads.
+Under `arch::IsEmulator()` an entry marked `essential=false` loads
+only when the .exe imports it (`ShouldPreloadCuratedEntryBeforeSxs`,
+`kernel/proc/spawn.h`). Each skipped entry saves a page alloc, PE
+parse and export walk. On real hardware everything preloads.
 
 This is a deliberate v0 simplification. Lazy
 (`LoadLibrary`-on-demand) loading would save frames for small PEs
@@ -70,30 +66,23 @@ trim today.
 
 The DLLs are not flat stubs. Real implementations land per slice:
 
-- **Registry** (`advapi32`): hand-curated static tree with
-  `HKLM\Software\Microsoft\Windows NT\CurrentVersion`, `HKCU\Volatile
-  Environment`, etc., plus 8 prefix entries
-  (`HKLM\Software\Microsoft`, `HKCU\Software\Microsoft\Windows`, …)
-  so a caller can walk the tree one component at a time. Real
-  case-insensitive `RegOpenKeyEx` / `RegQueryValueEx` with `REG_SZ`
-  / `REG_DWORD` and `ERROR_MORE_DATA`. Enumeration is real:
-  `RegEnumKey*` / `RegEnumValue*` / `RegQueryInfoKey*` walk the
-  static tree and report `MaxNameLen` / `MaxValueNameLen` /
-  `MaxValueDataLen` so callers can size buffers up-front.
+- **Registry** (`advapi32`): the `Reg*` calls drive the kernel-owned
+  registry through `SYS_REGISTRY`; it is writable and persistent. See
+  [Win32 Registry](Win32-Registry.md).
 - **File I/O** (`ucrtbase`): `fopen` / `fread` / `fseek` / `ftell` /
   `fgets` / `fgetc` / `fclose` wrap a `FILE*` around a real kernel
   handle and route through `SYS_FILE_*`.
 - **`printf` family** (`ucrtbase`): real `vsnprintf` + variants with
   `%d/%i/%u/%x/%X/%p/%s/%c/%%` + width + 0-pad + `l/ll/z` modifiers.
-- **Environment variables** (`kernel32`): 17-entry static block
-  (`PATH`, `TEMP`, `USERNAME`, `COMPUTERNAME`, `SYSTEMROOT`,
-  `WINDIR`, …).
+- **Environment variables** (`kernel32`): a writable 16-slot
+  per-process table seeded with defaults (`kernel32_env.c`).
 - **Time** (`kernel32`): `GetSystemTimeAsFileTime`,
   `QueryPerformanceCounter`, `GetTickCount{64}` — HPET-backed,
   100 Hz LAPIC timer.
 - **Heap** (`kernel32`, `ucrtbase`): `malloc` / `free` / `HeapAlloc` /
-  `HeapFree` route to `SYS_HEAP_*`, a real first-fit allocator with
-  O(1) free-prepend on a 64 KiB per-process arena.
+  `HeapFree` reach the kernel heap, a first-fit allocator with an
+  address-ordered, coalescing free list that grows to 80 MiB per
+  process.
 - **Atomics** (`kernel32`): full `Interlocked*` (32-bit and 64-bit)
   via `__atomic_*` intrinsics that compile to single `lock xadd` /
   `lock cmpxchg` / `xchg`.
@@ -150,15 +139,14 @@ do. See
 
 ## Known Limits / GAPs / STUBs
 
-The userland DLLs carry **zero** `// STUB:` / `// GAP:` markers in
-source today — this wiki and
-[`Win32-Surface-Status`](../reference/Win32-Surface-Status.md) are
-the authoritative stub inventory. The per-method REAL / GAP /
-STUB / MISSING breakdown lives there; consult it before assuming a
-named export is real. Page-level limits:
+Source markers are part of the inventory:
+`git grep -nE "(STUB|GAP):" -- userland/libs`. The per-method REAL /
+GAP / STUB / MISSING breakdown is in
+[`Win32-Surface-Status`](../reference/Win32-Surface-Status.md); consult
+it before assuming a named export is real. Page-level limits:
 
-- No lazy `LoadLibrary`-on-demand load — the whole production set
-  preloads at spawn (the emulator skip-list is the only trim).
+- The curated set preloads at spawn; the emulator trim is the only
+  skip.
 - No full writable TEB yet; `GetLastError` uses a scheduler slot.
 - Win32 privilege APIs are facades (see above); they do not gate.
 - Wave 22 wired ring-3 syscalls across `user32`/`comctl32`
@@ -182,11 +170,11 @@ named export is real. Page-level limits:
 
 ## Adding a New DLL
 
-1. Create `userland/libs/<name>/` with `CMakeLists.txt` and the
-   sources.
-2. Build target produces `<name>.dll` (PE32+, x86_64).
-3. Register the DLL in the preload set wired through
-   `kernel/loader/dll_loader.cpp` so every spawning PE picks it up.
+1. Create `userland/libs/<name>/<name>.c`.
+2. Add `tools/build/build-<name>-dll.sh` or a `duetos_stub_dll` entry,
+   and embed the DLL in `kernel/CMakeLists.txt`.
+3. Add a row to `kPreloadTable` (and `kPreloadTablePe32` for 32-bit) in
+   `kernel/proc/spawn.cpp`.
 4. Add to the DLL inventory in [Win32 PE Subsystem](Win32-PE-Subsystem.md)
    and refresh `docs/sync-wiki.sh` output.
 
@@ -195,27 +183,27 @@ named export is real. Page-level limits:
 
 | DLL | Exports (approx) | Path |
 |-----|------------------|------|
-| `advapi32_32` | 94 | `userland/libs/advapi32_32/` |
-| `advapi32` | 149 | `userland/libs/advapi32/` |
+| `advapi32` | 154 | `userland/libs/advapi32/` |
+| `advapi32_32` | 99 | `userland/libs/advapi32_32/` |
 | `avrt` | 5 | `userland/libs/avrt/` |
+| `bcrypt` | 13 | `userland/libs/bcrypt/` |
 | `bcrypt_32` | 1 | `userland/libs/bcrypt_32/` |
 | `bcryptprimitives` | 1 | `userland/libs/bcryptprimitives/` |
-| `bcrypt` | 13 | `userland/libs/bcrypt/` |
-| `comctl32_32` | 5 | `userland/libs/comctl32_32/` |
 | `comctl32` | 58 | `userland/libs/comctl32/` |
-| `comdlg32_32` | 1 | `userland/libs/comdlg32_32/` |
+| `comctl32_32` | 5 | `userland/libs/comctl32_32/` |
 | `comdlg32` | 19 | `userland/libs/comdlg32/` |
+| `comdlg32_32` | 1 | `userland/libs/comdlg32_32/` |
 | `comtest` | 2 | `userland/libs/comtest/` |
-| `crypt32_32` | 10 | `userland/libs/crypt32_32/` |
 | `crypt32` | 49 | `userland/libs/crypt32/` |
-| `customdll2` | 4 | `userland/libs/customdll2/` |
+| `crypt32_32` | 10 | `userland/libs/crypt32_32/` |
 | `customdll` | 3 | `userland/libs/customdll/` |
+| `customdll2` | 4 | `userland/libs/customdll2/` |
 | `d2d1` | 1 | `userland/libs/d2d1/` |
 | `d3d11` | 5 | `userland/libs/d3d11/` |
 | `d3d12` | 5 | `userland/libs/d3d12/` |
 | `d3d9` | 3 | `userland/libs/d3d9/` |
-| `d3dcompiler_47` | 4 | `userland/libs/d3dcompiler_47/` |
 | `d3dcompiler` | 0 | `userland/libs/d3dcompiler/` |
+| `d3dcompiler_47` | 4 | `userland/libs/d3dcompiler_47/` |
 | `dbghelp` | 36 | `userland/libs/dbghelp/` |
 | `ddraw` | 4 | `userland/libs/ddraw/` |
 | `dinput8` | 1 | `userland/libs/dinput8/` |
@@ -225,66 +213,66 @@ named export is real. Page-level limits:
 | `dwrite` | 1 | `userland/libs/dwrite/` |
 | `dxgi` | 6 | `userland/libs/dxgi/` |
 | `faultrep` | 3 | `userland/libs/faultrep/` |
-| `gdi32_32` | 80 | `userland/libs/gdi32_32/` |
 | `gdi32` | 127 | `userland/libs/gdi32/` |
+| `gdi32_32` | 80 | `userland/libs/gdi32_32/` |
 | `gdiplus` | 51 | `userland/libs/gdiplus/` |
 | `hid` | 26 | `userland/libs/hid/` |
-| `imm32_32` | 20 | `userland/libs/imm32_32/` |
 | `imm32` | 31 | `userland/libs/imm32/` |
-| `iphlpapi_32` | 4 | `userland/libs/iphlpapi_32/` |
+| `imm32_32` | 20 | `userland/libs/imm32_32/` |
 | `iphlpapi` | 57 | `userland/libs/iphlpapi/` |
-| `kernel32_32` | 253 | `userland/libs/kernel32_32/` |
-| `kernel32` | 626 | `userland/libs/kernel32/` |
+| `iphlpapi_32` | 4 | `userland/libs/iphlpapi_32/` |
+| `kernel32` | 628 | `userland/libs/kernel32/` |
+| `kernel32_32` | 255 | `userland/libs/kernel32_32/` |
 | `kernelbase` | 0 | `userland/libs/kernelbase/` |
 | `mmdevapi` | 3 | `userland/libs/mmdevapi/` |
 | `mpr` | 17 | `userland/libs/mpr/` |
 | `msimg32` | 5 | `userland/libs/msimg32/` |
 | `msvcp140` | 203 | `userland/libs/msvcp140/` |
+| `msvcrt` | 213 | `userland/libs/msvcrt/` |
 | `msvcrt_32` | 152 | `userland/libs/msvcrt_32/` |
-| `msvcrt` | 212 | `userland/libs/msvcrt/` |
-| `ntdll_32` | 83 | `userland/libs/ntdll_32/` |
 | `ntdll` | 621 | `userland/libs/ntdll/` |
+| `ntdll_32` | 83 | `userland/libs/ntdll_32/` |
+| `ole32` | 53 | `userland/libs/ole32/` |
 | `ole32_32` | 28 | `userland/libs/ole32_32/` |
-| `ole32` | 52 | `userland/libs/ole32/` |
 | `oleaut32` | 14 | `userland/libs/oleaut32/` |
-| `opengl32_32` | 88 | `userland/libs/opengl32_32/` |
 | `opengl32` | 111 | `userland/libs/opengl32/` |
+| `opengl32_32` | 88 | `userland/libs/opengl32_32/` |
 | `powrprof` | 13 | `userland/libs/powrprof/` |
 | `psapi` | 45 | `userland/libs/psapi/` |
 | `riched32` | 2 | `userland/libs/riched32/` |
-| `rpcrt4_32` | 14 | `userland/libs/rpcrt4_32/` |
 | `rpcrt4` | 35 | `userland/libs/rpcrt4/` |
+| `rpcrt4_32` | 14 | `userland/libs/rpcrt4_32/` |
 | `secur32` | 34 | `userland/libs/secur32/` |
 | `setupapi` | 45 | `userland/libs/setupapi/` |
 | `shcore` | 6 | `userland/libs/shcore/` |
-| `shell32_32` | 4 | `userland/libs/shell32_32/` |
 | `shell32` | 33 | `userland/libs/shell32/` |
-| `shlwapi_32` | 1 | `userland/libs/shlwapi_32/` |
+| `shell32_32` | 4 | `userland/libs/shell32_32/` |
 | `shlwapi` | 48 | `userland/libs/shlwapi/` |
-| `steam_api_32` | 135 | `userland/libs/steam_api_32/` |
+| `shlwapi_32` | 1 | `userland/libs/shlwapi_32/` |
 | `steam_api` | 135 | `userland/libs/steam_api/` |
+| `steam_api_32` | 135 | `userland/libs/steam_api_32/` |
 | `sxslib` | 2 | `userland/libs/sxslib/` |
-| `ucrtbase_32` | 239 | `userland/libs/ucrtbase_32/` |
 | `ucrtbase` | 390 | `userland/libs/ucrtbase/` |
+| `ucrtbase_32` | 240 | `userland/libs/ucrtbase_32/` |
 | `uiautomationcore` | 12 | `userland/libs/uiautomationcore/` |
-| `user32_32` | 177 | `userland/libs/user32_32/` |
-| `user32` | 383 | `userland/libs/user32/` |
+| `user32` | 385 | `userland/libs/user32/` |
+| `user32_32` | 179 | `userland/libs/user32_32/` |
 | `userenv` | 27 | `userland/libs/userenv/` |
 | `uxtheme` | 41 | `userland/libs/uxtheme/` |
-| `vcruntime140_1` | 0 | `userland/libs/vcruntime140_1/` |
-| `vcruntime140_32` | 26 | `userland/libs/vcruntime140_32/` |
 | `vcruntime140` | 44 | `userland/libs/vcruntime140/` |
-| `version_32` | 10 | `userland/libs/version_32/` |
+| `vcruntime140_1` | 0 | `userland/libs/vcruntime140_1/` |
+| `vcruntime140_32` | 27 | `userland/libs/vcruntime140_32/` |
 | `version` | 16 | `userland/libs/version/` |
+| `version_32` | 10 | `userland/libs/version_32/` |
 | `vulkan_1` | 0 | `userland/libs/vulkan_1/` |
 | `winhttp` | 35 | `userland/libs/winhttp/` |
-| `wininet_32` | 19 | `userland/libs/wininet_32/` |
 | `wininet` | 55 | `userland/libs/wininet/` |
+| `wininet_32` | 19 | `userland/libs/wininet_32/` |
+| `winmm` | 34 | `userland/libs/winmm/` |
 | `winmm_32` | 20 | `userland/libs/winmm_32/` |
-| `winmm` | 32 | `userland/libs/winmm/` |
 | `wldap32` | 16 | `userland/libs/wldap32/` |
-| `ws2_32_32` | 41 | `userland/libs/ws2_32_32/` |
 | `ws2_32` | 70 | `userland/libs/ws2_32/` |
+| `ws2_32_32` | 41 | `userland/libs/ws2_32_32/` |
 | `wtsapi32` | 20 | `userland/libs/wtsapi32/` |
 | `xaudio2_8` | 3 | `userland/libs/xaudio2_8/` |
 | `xinput1_3` | 11 | `userland/libs/xinput1_3/` |

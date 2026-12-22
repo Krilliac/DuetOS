@@ -4,8 +4,12 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
 #include "core/panic.h"
+#include "drivers/input/held_keys.h"
+#include "drivers/input/hid_keyboard.h"
+#include "drivers/input/pointer_abs.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
+#include "drivers/irq_poll_gate.h"
 #include "drivers/net/wireless_watch.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
@@ -33,8 +37,8 @@
  * design, so the printable path reuses the SAME active PS/2 keymap
  * the PS/2 and USB-HID keyboard decoders use — one source of truth
  * for layout (CLAUDE.md rule 6). Decoded `KeyEvent`s go through
- * `KeyboardInjectEvent`, the same kernel input queue PS/2 / xHCI
- * HID / Bluetooth HID feed.
+ * `HidKeyboardDeliverEvent`, the same delivery step (prompt capture,
+ * then the kernel input queue) xHCI HID / Bluetooth HID use.
  *
  * Pointer devices (virtio-mouse) are decoded too: EV_REL deltas
  * (REL_X / REL_Y / REL_WHEEL) and the mouse-button EV_KEY codes
@@ -45,10 +49,10 @@
  * truth).
  *
  * Tablets (virtio-tablet) advertise EV_ABS axes ABS_X / ABS_Y that
- * carry absolute device coordinates rather than deltas. To keep the
- * one-source-of-truth invariant — `MousePacket` is relative-only,
- * fed by every pointer driver — the decoder converts absolute axes
- * into deltas at the driver boundary: it remembers the last raw
+ * carry absolute device coordinates rather than deltas. `MousePacket`
+ * can carry a position (`absolute`, `abs_x`, `abs_y`; USB tablets use
+ * it), but this decoder still converts absolute axes into deltas at
+ * the driver boundary: it remembers the last raw
  * ABS_X / ABS_Y per device and the next frame's packet carries
  * `dx = curr - last`. The first frame after an EV_ABS axis appears
  * anchors the baseline and emits no movement (so a freshly attached
@@ -60,9 +64,9 @@
  * GAP: single device — a second virtio-input function is rejected
  * (matches virtio-console's v0 stance).
  *
- * Context: kernel. Probe runs at boot (no IRQ); a dedicated poll
- * task drains the eventq on the same 10 ms cadence virtio-net's
- * RX task uses. IRQ-driven completion is the next layer.
+ * Context: kernel. Probe runs at boot (no IRQ); a dedicated task per
+ * device drains the eventq when its MSI-X vector fires
+ * (drivers/irq_poll_gate.h), or every tick when no vector was bound.
  */
 
 namespace duetos::drivers::virtio
@@ -71,7 +75,6 @@ namespace duetos::drivers::virtio
 namespace
 {
 
-using duetos::drivers::input::KeyboardInjectEvent;
 using duetos::drivers::input::KeyEvent;
 using duetos::drivers::input::MouseInjectPacket;
 using duetos::drivers::input::MousePacket;
@@ -143,6 +146,7 @@ struct InputState
     bool caps_lock;
     bool num_lock;
     bool scroll_lock;
+    input::HeldKeys held_keys; // by evdev code
     // Pointer accumulator. dx/dy/dz collect EV_REL deltas within a
     // frame and reset on flush; buttons hold level state (evdev
     // reports a button only on its press/release edge). EV_ABS axes
@@ -163,7 +167,7 @@ struct InputState
     VirtioQueue evtq;
     VirtioQueue stsq;
     sync::SpinLock vq_lock;
-    duetos::sched::WaitQueue poll_wait;
+    irq_poll::Gate poll_gate; // evt worker sleep; signalled by the MSI-X handler
     driver_lifetime::DriverWorkerLease poll_worker;
     mm::PhysAddr evt_buf_phys;
     u8* evt_buf_virt;
@@ -183,7 +187,6 @@ constinit u8 g_shared_led_mask = 0;
 inline constexpr u16 kNumEvtSlots = 16;
 inline constexpr u32 kEvtRecBytes = sizeof(virtio_input_event); // 8
 inline constexpr u32 kStsBufOffset = 256;                       // statusq records live at +256 in the shared 4 KiB page
-inline constexpr u32 kEvtPollSleepTicks = 1;                    // ~10 ms at 100 Hz
 inline constexpr u32 kEvtPollBudget = 32;
 inline constexpr u32 kInputJoinBudgetTicks = 200;
 
@@ -207,7 +210,7 @@ void EmitEvent(const KeyEvent& ev)
             g_cap_buf[g_cap_count++] = ev;
         return;
     }
-    KeyboardInjectEvent(ev);
+    ::duetos::drivers::input::HidKeyboardDeliverEvent(ev); // offers the key to an open prompt first
 }
 
 void EmitMouse(const MousePacket& p)
@@ -366,13 +369,13 @@ void HandleRel(InputState& dev, u16 code, i32 delta)
     switch (code)
     {
     case kRelX:
-        dev.ptr_dx += delta;
+        dev.ptr_dx = input::SaturatingAddI32(dev.ptr_dx, delta);
         break;
     case kRelY:
-        dev.ptr_dy += delta;
+        dev.ptr_dy = input::SaturatingAddI32(dev.ptr_dy, delta);
         break;
     case kRelWheel:
-        dev.ptr_dz += delta;
+        dev.ptr_dz = input::SaturatingAddI32(dev.ptr_dz, delta);
         break;
     default:
         return; // unmapped axis — no frame activity
@@ -395,8 +398,7 @@ void HandleAbs(InputState& dev, u16 code, i32 value)
     case kAbsX:
         if (dev.abs_seen_x)
         {
-            const i32 delta = value - dev.last_abs_x;
-            dev.ptr_dx += delta;
+            dev.ptr_dx = input::ClampToI32(static_cast<i64>(dev.ptr_dx) + value - dev.last_abs_x);
             dev.ptr_dirty = true;
         }
         else
@@ -408,8 +410,7 @@ void HandleAbs(InputState& dev, u16 code, i32 value)
     case kAbsY:
         if (dev.abs_seen_y)
         {
-            const i32 delta = value - dev.last_abs_y;
-            dev.ptr_dy += delta;
+            dev.ptr_dy = input::ClampToI32(static_cast<i64>(dev.ptr_dy) + value - dev.last_abs_y);
             dev.ptr_dirty = true;
         }
         else
@@ -518,14 +519,45 @@ void TranslateRecord(const virtio_input_event& e, InputState& dev = g_inputs[0])
         return;
     }
 
-    const u16 kc = EvdevToKeyCode(dev, e.code);
+    u16 kc = EvdevToKeyCode(dev, e.code);
+    KeyEvent ev{};
+    ev.is_release = is_release;
+    const u8 key = e.code <= 0xFFu ? static_cast<u8>(e.code) : u8(0);
+    if (is_release)
+    {
+        const u16 pressed = dev.held_keys.Release(key);
+        kc = pressed != u16(input::kKeyNone) ? pressed : kc;
+    }
+    else if (kc != u16(input::kKeyNone))
+    {
+        const u16 other = dev.held_keys.Press(key, kc);
+        if (other != u16(input::kKeyNone))
+        {
+            kc = other;
+            ev.is_release = true;
+        }
+    }
     if (kc == u16(input::kKeyNone))
         return;
-    KeyEvent ev{};
     ev.code = kc;
     ev.modifiers = ModMask(dev);
-    ev.is_release = is_release;
     EmitEvent(ev);
+}
+
+// The device goes away: nobody reports the release of what is still down.
+// Caller owns the decoder state (its worker is gone).
+void ReleaseHeldInput(InputState& dev)
+{
+    const bool modifiers = dev.shift || dev.ctrl || dev.alt || dev.meta;
+    dev.shift = dev.ctrl = dev.alt = dev.meta = false;
+    KeyEvent ev{};
+    ev.code = u16(input::kKeyNone);
+    ev.modifiers = ModMask(dev);
+    if (modifiers)
+        EmitEvent(ev);
+    ev.is_release = true;
+    while ((ev.code = dev.held_keys.ReleaseAny()) != u16(input::kKeyNone))
+        EmitEvent(ev);
 }
 
 // Release the event/status page: unmapped from the DMA domain it was
@@ -580,7 +612,7 @@ void VirtioInputIrqForSlot(u32 slot)
         }
         sync::SpinLockRelease(dev.vq_lock, flags);
     }
-    duetos::sched::WaitQueueWakeAll(&dev.poll_wait);
+    irq_poll::GateSignalIrq(dev.poll_gate);
 }
 
 void VirtioInputIrqSlot0()
@@ -650,6 +682,7 @@ void VirtioInputPollEntry(void* arg)
     if (generation == 0)
         return;
     const u32 my_gen = VirtioModuleGeneration();
+    irq_poll::GateOpen(dev->poll_gate, dev->irq_vector != 0);
     while (driver_lifetime::DriverWorkerLeaseShouldRun(&dev->poll_worker, generation) &&
            VirtioModuleGeneration() == my_gen)
     {
@@ -662,16 +695,14 @@ void VirtioInputPollEntry(void* arg)
             KLOG_WARN("drivers/virtio/input", "device vanished; stopping poll worker");
             break;
         }
+        irq_poll::GateBeginPass(dev->poll_gate);
         const u32 drained = DrainEvents(*dev, kEvtPollBudget);
         if (drained == kEvtPollBudget)
             continue; // burst — keep draining before we sleep.
         if (!driver_lifetime::DriverWorkerLeaseShouldRun(&dev->poll_worker, generation) ||
             VirtioModuleGeneration() != my_gen)
             break;
-        if (dev->irq_vector != 0)
-            (void)duetos::sched::WaitQueueBlockTimeout(&dev->poll_wait, kEvtPollSleepTicks);
-        else
-            duetos::sched::SchedSleepTicks(kEvtPollSleepTicks);
+        irq_poll::GateSleep(dev->poll_gate, drained != 0, "drivers/virtio/input");
     }
     (void)driver_lifetime::DriverWorkerLeaseAcknowledge(&dev->poll_worker, generation);
 }
@@ -860,6 +891,7 @@ bool VirtioInputProbe(const VirtioPciLayout& L)
     const u8 cur_leds = __atomic_load_n(&g_shared_led_mask, __ATOMIC_ACQUIRE);
     dev.led_mask = cur_leds;
     dev.shift = dev.ctrl = dev.alt = dev.meta = false;
+    dev.held_keys = {};
     dev.caps_lock = (cur_leds & virtio_irq_contract::kLedBitCapsLock) != 0;
     dev.num_lock = (cur_leds & virtio_irq_contract::kLedBitNumLock) != 0;
     dev.scroll_lock = (cur_leds & virtio_irq_contract::kLedBitScrollLock) != 0;
@@ -960,12 +992,12 @@ void VirtioInputQuiesceSlot(u32 s)
     if (gen != 0)
     {
         (void)driver_lifetime::DriverWorkerLeaseRequestRetire(&dev.poll_worker, gen);
-        duetos::sched::WaitQueueWakeAll(&dev.poll_wait);
+        irq_poll::GateSignal(dev.poll_gate);
         for (u32 waited = 0; waited < kInputJoinBudgetTicks; ++waited)
         {
             if (driver_lifetime::DriverWorkerLeaseIsAcknowledged(&dev.poll_worker, gen))
                 break;
-            duetos::sched::WaitQueueWakeAll(&dev.poll_wait);
+            irq_poll::GateSignal(dev.poll_gate);
             duetos::sched::SchedSleepTicks(1);
         }
     }
@@ -991,6 +1023,7 @@ void VirtioInputQuiesceSlot(u32 s)
         KLOG_ERROR_V("drivers/virtio/input", "poll worker join timed out; DMA retained for slot", static_cast<u64>(s));
         return;
     }
+    ReleaseHeldInput(dev);
     if (!quiescent)
     {
         KLOG_WARN_V("drivers/virtio/input", "device stop unconfirmed; DMA retained for slot", static_cast<u64>(s));
@@ -1002,7 +1035,6 @@ void VirtioInputQuiesceSlot(u32 s)
     VirtioQueueTeardown(&dev.stsq);
     FreeEvtBuf(dev);
     dev.led_mask = 0;
-    dev.shift = dev.ctrl = dev.alt = dev.meta = false;
     dev.caps_lock = dev.num_lock = dev.scroll_lock = false;
     dev.ptr_dx = dev.ptr_dy = dev.ptr_dz = 0;
     dev.ptr_buttons = 0;
@@ -1093,6 +1125,7 @@ void VirtioInputSelfTest()
 {
     g_cap_active = true;
     g_input.shift = g_input.ctrl = g_input.alt = g_input.meta = g_input.caps_lock = false;
+    g_input.held_keys = {};
 
     // Press 'a' (evdev KEY_A = 30) → lower 'a', no mods.
     g_cap_count = 0;
@@ -1115,7 +1148,17 @@ void VirtioInputSelfTest()
     TranslateRecord(MkKey(30, 1));
     Expect(g_cap_count == 1 && g_cap_buf[0].code == u16('A'), "shifted 'a' is 'A'");
     Expect((g_cap_buf[0].modifiers & input::kKeyModShift) != 0, "press carries shift");
-    TranslateRecord(MkKey(kKeyLeftShift, 0)); // release shift, clear state
+    // Shift goes up first: the release still names the key that was pressed.
+    TranslateRecord(MkKey(30, 0));
+    TranslateRecord(MkKey(kKeyLeftShift, 1));
+    g_cap_count = 0;
+    TranslateRecord(MkKey(3, 1)); // KEY_2
+    const u16 shifted_two = g_cap_buf[0].code;
+    TranslateRecord(MkKey(kKeyLeftShift, 0));
+    g_cap_count = 0;
+    TranslateRecord(MkKey(3, 0));
+    Expect(g_cap_count == 1 && g_cap_buf[0].code == shifted_two && g_cap_buf[0].is_release,
+           "a release names the pressed key");
 
     // Enter (evdev KEY_ENTER = 28) → kKeyEnter via the PS/2 map.
     g_cap_count = 0;
@@ -1246,9 +1289,11 @@ void VirtioInputSelfTest()
     // Teardown: leave decoder state pristine for production.
     __atomic_store_n(&g_shared_led_mask, 0, __ATOMIC_RELEASE);
     g_input.shift = g_input.ctrl = g_input.alt = g_input.meta = g_input.caps_lock = false;
+    g_input.held_keys = {};
     g_input.num_lock = g_input.scroll_lock = false;
     g_input.led_mask = 0;
     slot1.shift = slot1.ctrl = slot1.alt = slot1.meta = slot1.caps_lock = false;
+    slot1.held_keys = {};
     slot1.num_lock = slot1.scroll_lock = false;
     slot1.led_mask = 0;
     g_input.ptr_dx = g_input.ptr_dy = g_input.ptr_dz = 0;

@@ -30,8 +30,11 @@ crypto, etc. The smokes share three properties:
   fails on `failed>0`, and `ctest-boot-smoke.sh` / `bochs-smoke.sh` forbid
   both `] FAIL` and `[pe-compat-smoke] fail name=` (a row that reported
   FAIL or never printed a verdict). `ctest-boot-smoke.sh` also requires the
-  `[pe-compat-smoke] passed=` summary line and fails on `failed>0`, so an
-  Always row that hangs and never reports now fails the required gate.
+  `[pe-compat-smoke] passed=` summary line and fails on `failed>0`. It is
+  the release gate (`release.yml`) and a local CTest; pull-request CI does
+  not run it. PR CI runs `profile-boot-smoke.sh`, which fails on `] FAIL`
+  but does not check the summary, so a row that never reports is caught
+  only by the release gate or `boot-log-analyze.sh`.
 - **No internal deps.** Smokes don't link against each other; each
   binary stands alone.
 
@@ -49,23 +52,42 @@ page is the per-test inventory.
 
 Battery smokes are embedded in the kernel image and spawned by the PE-compat
 battery. Where a build stages one on the FAT32 volume, it can also be run from
-the shell:
+the shell in an administrator session (`exec` is the ELF loader):
 
 ```
-exec /APPS/console_smoke.exe
+peexec /APPS/console_smoke.exe
 ```
 
 From CI, the boot dispatcher launches the smoke that matches the
-profile selected by the `smoke=` cmdline:
+profile selected by the `smoke=` cmdline. The kernel is Multiboot2 only,
+so `qemu -kernel` does not boot it. Run a profile with its verdict:
 
 ```
-qemu -kernel … -append "smoke=pe-hello"           # spawns hello_pe.exe
-qemu -kernel … -append "smoke=pe-winapi"          # spawns hello_winapi.exe
-qemu -kernel … -append "smoke=pe-winkill"         # spawns windows_kill.exe
-qemu -kernel … -append "smoke=linux"              # spawns the Linux smoke
-qemu -kernel … -append "smoke=browser"           # spawns browser_pe.exe + mini_browser.exe
-qemu -kernel … -append "smoke=cancellation-smp"  # runs the four SMP cancellation races
-qemu -kernel … -append "smoke=bringup"           # boots to desktop, runs nothing
+tools/test/profile-boot-smoke.sh <profile> build/x86_64-debug
+```
+
+where `<profile>` is one of these (the cmdline token is in the second
+column):
+
+| `<profile>` | cmdline | Spawns |
+|---|---|---|
+| `pe-hello` | `smoke=pe-hello` | `hello_pe.exe` |
+| `pe-winapi` | `smoke=pe-winapi` | `hello_winapi.exe` |
+| `pe-winkill` | `smoke=pe-winkill` | `windows_kill.exe` |
+| `linux` | `smoke=linux` | the Linux smoke |
+| `browser` | `smoke=browser` | `browser_pe.exe` + `mini_browser.exe` |
+| `cancellation-smp` | `smoke=cancellation-smp` | the five SMP cancellation cases |
+| `bringup` | `smoke=bringup` | nothing (boots to desktop) |
+| `ring3` | `smoke=ring3` | `ring3-smoke-A/B/sandbox` and the ring-3 fixtures the script names |
+| `pe-threads` | `smoke=pe-threads` | the thread, wait and syscall-stress PEs |
+| `domain-fault` | `smoke=domain-fault` | no program; injects a kernel fault into a test domain (needs a `DUETOS_INJECT_DOMAIN_FAULT=ON` build) |
+| `hw-passthrough` | `smoke=bringup` | nothing; host-only profile that needs `DUETOS_VFIO` devices |
+
+To boot without the verdict (`hw-passthrough` is not a kernel token; use
+`bringup`):
+
+```
+DUETOS_SMOKE_PROFILE=<profile> tools/qemu/run.sh build/x86_64-debug/duetos.iso
 ```
 
 `smoke=browser` is the emulator-friendly path for the two browser PEs (they
@@ -137,6 +159,7 @@ the closest existing smoke before adding a new one.
 | Smoke | What it checks |
 |-------|----------------|
 | `thread2_smoke`, `thread3_smoke`, `thread_stress` | `CreateThread`, `WaitForSingleObject`, thread-exit, stress |
+| `wait_smoke` (PE64), `pe32_wait` (PE32) | `WaitForMultipleObjects(Ex)`: wait-any / wait-all, consumption, abandoned mutex, close during the wait, APC alert, and that an INFINITE wait uses no CPU. Shared checks in `wait_smoke/wait_tests.h` |
 | `tls_smoke` | TLS slot allocation + thread-local fetch |
 | `fiber_smoke` | `CreateFiber`, `SwitchToFiber` |
 | `critsec_smoke` | `EnterCriticalSection`, `LeaveCriticalSection` |
@@ -151,7 +174,7 @@ the closest existing smoke before adding a new one.
 
 | Smoke | What it checks |
 |-------|----------------|
-| `process_smoke`, `proc2_smoke`, `proc3_smoke` | `CreateProcess`, `OpenProcess`, `GetExitCodeProcess` |
+| `process_smoke`, `proc2_smoke`, `proc3_smoke` | `CreateProcess`, `OpenProcess`, `GetExitCodeProcess`; `proc3_smoke` also runs in the `pe-hello` profile: wait, exit code, resume and terminate through the handles of `CreateProcess`, and that a PE32 child (`pe32_exit`) that leaves a `waveOut` stream open still ends |
 | `debug_smoke`, `debug2_smoke` | `DebugActiveProcess`, `WaitForDebugEvent`, debug event loop |
 | `psapi_smoke` | `EnumProcessModules`, `GetModuleFileNameEx` (GAP: built by `build-smokes.sh` but never spawned from `kernel/`, so no gate runs it; its exit code is unchecked) |
 | `dbghelp_smoke` | `MiniDumpWriteDump`, `SymGetLineFromAddr` |
@@ -166,7 +189,7 @@ the closest existing smoke before adding a new one.
 
 | Smoke | What it checks |
 |-------|----------------|
-| `fs_smoke`, `fs2_smoke`, `fs3_smoke` | `CreateFile`, `ReadFile`, `WriteFile`, `SetFilePointer` |
+| `fs_smoke`, `fs2_smoke`, `fs3_smoke` | `CreateFile`, `ReadFile`, `WriteFile`, `SetFilePointer`; a file mapping saves after its file handle was closed |
 | `find_smoke` | `FindFirstFile`, `FindNextFile`, `FindClose` |
 
 ### GDI, User, Windows
@@ -251,6 +274,7 @@ the closest existing smoke before adding a new one.
 | `synfs` | Linux-ABI ELF: FS-mutation syscalls with fs caps |
 | `synet` | Linux-ABI ELF: socket-family syscalls with `kCapNet` |
 | `synfull` | Linux-ABI ELF: every spec syscall with zero args, rc per call |
+| `synproc` | Linux-ABI ELF: process, signal and memory behaviour, one `[synproc] <name> PASS` line per probe (the `linux` profile requires all of them) |
 | `syscall_stress` | high-rate syscall loop |
 | `pe_stress` | rapid PE load / unload |
 
@@ -263,7 +287,7 @@ the closest existing smoke before adding a new one.
 | `windowed_hello` | `WM_PAINT` with GDI primitives, `WM_TIMER`, registered WndProc |
 | `dx_demo`, `dx_demo_window` | DirectX device + window cycle |
 | `mini_browser` | composite HTTP + UI demo (uses winhttp + windowing) |
-| `windows_kill` | real-world MSVC PE (~80 KB, 52 imports across 6 DLLs, SEH + TLS + resources) |
+| `windows_kill` | real-world MSVC PE (~80 KB, 100 imports across 12 DLLs, SEH + TLS + resources) |
 
 ### virtio-gpu display smokes (own ISO, `-vga virtio`)
 
@@ -276,6 +300,7 @@ hand or from a lane; they are not part of `ctest-boot-smoke.sh`.
 |---|---|
 | `tools/test/gpu-restart-stress-smoke.sh` | cmdline `gpu-restart-stress=1`: 16 `drivers/gpu` domain restarts while one task flushes under `CompositorLock` and another switches mode and DPMS. Expects `[gpu-domain-selftest] PASS (... DPMS replayed ...)` and `[gpu-restart-stress] PASS ... scanout=virtio`; fails on `controlq poisoned`, a panic, or a FAIL / SKIP line. |
 | `tools/test/virtio-gpu-multihead-smoke.sh` | `-device virtio-vga,max_outputs=2`: expects `[display] heads=2 connected=1 primary=virtio-0`. A headless QEMU enables one output, so the second head's connect / mirror path is host-tested only. |
+| `tools/test/svga2-smoke.sh` | `-vga vmware` with `gpu-restart-stress=1`: the VMware SVGA II driver comes up and the host reads its command FIFO (`first-update=done`), a mode switch goes through it, and `[gpu-restart-stress] PASS ... scanout=svga2`. |
 
 ## Adding a New Smoke
 
@@ -298,8 +323,9 @@ A smoke that misses a step is silently never built, never run or never graded.
    asserted against its stub return and the step text ends `(stub-contract)`,
    so implementing the export flips the check deliberately.
 2. **Build.** Add `[<name>_smoke]="-lkernel32 ..."` to the `APPS` table in
-   `userland/apps/build-smokes.sh`. The kernel build re-runs it when
-   `smoke_common.h` or any app source changes.
+   `userland/apps/build-smokes.sh`, one row per line. The kernel build
+   compiles a program again when its source, a header it includes or the
+   script changes; a row without a source stops the configure step.
 3. **Embed.** In `kernel/CMakeLists.txt` add
    `duetos_embed_smoke_pe(<name>_smoke kBin<Name>SmokeBytes)` next to the
    `accel_smoke` line (it generates `generated_<name>_smoke_pe.h`), and
@@ -346,11 +372,12 @@ catalogue:
 - `Bringup` — run the bring-up suite (no app spawn)
 - `Ring3` — spawn the ring-3 verification harness
 - `PeHello` / `PeWinapi` / `PeWinkill` — single named PE smoke
-- `PeThreads` — `thread_stress`, `thread2_smoke`, `thread3_smoke` and the
+- `PeThreads` — `thread_stress`, `thread2_smoke`, `thread3_smoke`,
+  `wait_smoke`, `pe32_wait` and the
   syscall-stress rows
 - `Linux` — Linux ABI verification harness
 - `Browser` — `browser_pe` + `mini_browser` (`PASS outcome=` gate)
-- `CancellationSmp` — the four SMP cancellation races
+- `CancellationSmp` — the five SMP cancellation cases
 
 See [QEMU Smoke](../tooling/QEMU-Smoke.md) for the profile contract
 and what each profile asserts at boot exit.
@@ -381,7 +408,7 @@ reaches `boot : metrics bringup-complete` in ~45 s of guest time instead
 of ~520 s. A full on-target verification run passes `selftests=full` —
 e.g. `DUETOS_EXTRA_CMDLINE="selftests=full" tools/qemu/run.sh`, or with
 the bringup profile via `DUETOS_EXTRA_CMDLINE="selftests=full"
-tools/test/profile-boot-smoke.sh bringup`.
+tools/test/profile-boot-smoke.sh bringup build/x86_64-debug`.
 
 **Where the per-PR crypto coverage actually lives: hosted ctest.** The
 heavy crypto verification is pure computation over embedded byte
@@ -420,6 +447,16 @@ dedicated script:
 - The KPTI bad-iret probe (`kpti_probe=bad-iret`, see
   [KPTI](../security/KPTI.md)) is the older probe of this kind; no smoke
   script runs it yet.
+
+### Kernel vector section stress (`simd_probe=1`)
+
+`tools/test/kernel-simd-smoke.sh` boots the `bringup` profile with
+`simd_probe=1`. For 2 s every CPU runs a ring-3 task that keeps a pattern in
+xmm/ymm0-15 and a kernel task that blends in vector sections while it keeps
+a pattern of its own (`kernel/arch/x86_64/kernel_simd_probe.cpp`). Any changed
+register or wrong pixel fails the run. The probe also prints the throughput
+of the compositor's row loops. `DUETOS_CPU=qemu64 DUETOS_SIMD_LEVEL=sse2`
+covers the FXSAVE and SSE2 path. CI: the `tool-smokes` matrix.
 
 ## Known Limits / GAPs
 

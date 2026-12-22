@@ -150,16 +150,18 @@ u16 TcpChecksum4(Ipv4Address src_ip, Ipv4Address dst_ip, const u8* tcp, u32 tcp_
     return u16(~sum & 0xFFFFu);
 }
 
-// Inject one peer -> host IPv4/TCP segment (no options, no payload).
-void InjectTcp4(Ipv4Address src, u16 sport, u16 dport, u32 seq, u32 ack, u8 flags)
+// Inject one peer -> host IPv4/TCP segment (no options).
+void InjectTcp4(Ipv4Address src, u16 sport, u16 dport, u32 seq, u32 ack, u8 flags, const char* text = "")
 {
-    std::vector<u8> f(14 + 20 + 20, 0);
+    const u32 plen = static_cast<u32>(std::strlen(text));
+    std::vector<u8> f(14 + 20 + 20 + plen, 0);
+    std::memcpy(f.data() + 54, text, plen);
     std::memcpy(f.data(), kHostMac.octets, 6);
     std::memcpy(f.data() + 6, kPeerMac.octets, 6);
     f[12] = 0x08;
     u8* ip = f.data() + 14;
     ip[0] = 0x45;
-    ip[3] = 40;
+    ip[3] = u8(40 + plen);
     ip[8] = 64;
     ip[9] = 6;
     PutIp(ip + 12, src);
@@ -181,7 +183,7 @@ void InjectTcp4(Ipv4Address src, u16 sport, u16 dport, u32 seq, u32 ack, u8 flag
     tcp[13] = flags;
     tcp[14] = 0xFF;
     tcp[15] = 0xFF;
-    const u16 ck = TcpChecksum4(src, kHostIp, tcp, 20);
+    const u16 ck = TcpChecksum4(src, kHostIp, tcp, 20 + plen);
     tcp[16] = u8(ck >> 8);
     tcp[17] = u8(ck & 0xFF);
     NetStackInjectRx(g_binding, f.data(), f.size());
@@ -357,7 +359,7 @@ void TestBs19OversizedDatagramEmsgsize()
     static u8 big[2000];
     i32 a = -1;
     i32 b = -1;
-    EXPECT_TRUE(SocketPairUnix(kSocketTypeDgram, &a, &b));
+    EXPECT_TRUE(SocketPairUnix(kSocketTypeDgram, &a, &b, 0));
     EXPECT_EQ(SocketSendUnixDgram(static_cast<u32>(a), nullptr, 0, big, sizeof(big)), -90);
     EXPECT_EQ(Recv4(b), -11);
     EXPECT_EQ(SocketSendUnixDgram(static_cast<u32>(a), nullptr, 0, big, kSocketDgramPayloadCap),
@@ -1237,6 +1239,72 @@ void TestWireTcpHalfCloseReportsFdWriteAndFdClose()
     SocketRelease(static_cast<u32>(srv));
 }
 
+SocketPollState PollState(i32 idx)
+{
+    SocketPollState state{};
+    EXPECT_TRUE(SocketPollStateRead(static_cast<u32>(idx), &state));
+    return state;
+}
+
+// g-linux-events: the change tokens behind EPOLLET, on the real stack. Each
+// arrival changes `in` even while older data is unread; an ACK or an idle
+// connection changes nothing.
+void TestPollStateTokens()
+{
+    const i32 udp = Dgram4();
+    EXPECT_TRUE(SocketBind(static_cast<u32>(udp), kAnyIp, 46020));
+    u64 last = PollState(udp).in;
+    for (u32 i = 0; i < 3; ++i)
+    {
+        InjectUdp4(kPeerIp, 700, kHostIp, 46020, "x");
+        EXPECT_NE(PollState(udp).in, last);
+        last = PollState(udp).in;
+    }
+    EXPECT_EQ(PollState(udp).in, last);
+    EXPECT_FALSE(PollState(udp).peer_finished);
+    SocketRelease(static_cast<u32>(udp));
+
+    const i32 srv = Alloc(kSocketDomainInet, kSocketTypeStream);
+    EXPECT_TRUE(SocketBind(static_cast<u32>(srv), kAnyIp, 46021));
+    EXPECT_TRUE(SocketListen(static_cast<u32>(srv), 4));
+    const u64 no_caller = PollState(srv).in;
+    const size_t before = FrameCount();
+    InjectTcp4(kPeerIp, 51030, 46021, 0x9000, 0, kSyn);
+    std::vector<u8> frame;
+    EXPECT_TRUE(WaitForFrame(before, [](const std::vector<u8>& f) { return IsSynAckTo(f, 51030); }, &frame));
+    const u32 ack = ParseTcp4(frame).seq + 1;
+    EXPECT_EQ(PollState(srv).in, no_caller);
+    InjectTcp4(kPeerIp, 51030, 46021, 0x9001, ack, kAck);
+    EXPECT_NE(PollState(srv).in, no_caller);
+
+    const i32 c = SocketAcceptNonblocking(static_cast<u32>(srv), nullptr, nullptr);
+    EXPECT_TRUE(c >= 0);
+    if (c >= 0)
+    {
+        const u32 conn = static_cast<u32>(c);
+        const SocketPollState idle = PollState(c);
+        InjectTcp4(kPeerIp, 51030, 46021, 0x9001, ack, kAck);
+        EXPECT_EQ(PollState(c).in, idle.in);
+        EXPECT_EQ(PollState(c).out, idle.out);
+        InjectTcp4(kPeerIp, 51030, 46021, 0x9001, ack, kAck | kPsh, "abc");
+        const SocketPollState first = PollState(c);
+        EXPECT_NE(first.in, idle.in);
+        EXPECT_EQ(first.out, idle.out);
+        InjectTcp4(kPeerIp, 51030, 46021, 0x9004, ack, kAck | kPsh, "de");
+        EXPECT_NE(PollState(c).in, first.in);
+        const u8 reply[2] = {'o', 'k'};
+        EXPECT_EQ(SocketSendStreamNonblocking(conn, reply, 2), 2);
+        EXPECT_NE(PollState(c).out, idle.out);
+        // The peer is done, its last bytes are not read yet.
+        EXPECT_FALSE(PollState(c).peer_finished);
+        InjectTcp4(kPeerIp, 51030, 46021, 0x9006, ack, 0x01 | kAck);
+        EXPECT_TRUE(PollState(c).peer_finished);
+        EXPECT_FALSE(SocketPeerClosed(conn));
+        SocketRelease(conn);
+    }
+    SocketRelease(static_cast<u32>(srv));
+}
+
 } // namespace
 
 int main()
@@ -1265,5 +1333,6 @@ int main()
     TestDualStackAcceptWake();
     TestWireTcpHalfCloseReportsFdWriteAndFdClose();
     TestStreamSocketBusyRefusals();
+    TestPollStateTokens();
     return ::duetos_host_test::finish_main("net_socket_w3u_d2");
 }

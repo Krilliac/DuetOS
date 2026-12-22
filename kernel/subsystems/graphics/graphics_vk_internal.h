@@ -488,11 +488,20 @@ struct CmdBufferRecord
 {
     CbState state;
     bool is_secondary;
+    // First recording failure since Begin / Reset. vkCmd* returns nothing to the
+    // program, so VkEndCommandBuffer reports it and refuses to make the buffer
+    // executable.
+    VkResult record_error;
     u32 op_count;
     u32 op_capacity;
     u64 generation; // bumped on alloc/free/reap so AppendOp unlock/relock detects slot reuse
     CmdRecord* ops; // KMalloc-backed growable tape (kCmdTapeInitialCapacity .. kCmdTapeCapacity)
 };
+
+/// Return a live command buffer slot to its initial, empty state and refund its
+/// tape charge. Caller holds g_vk_lock, calls this before PoolFree (the charge is
+/// keyed by the slot's owner) and KFrees the returned tape after dropping the lock.
+[[nodiscard]] CmdRecord* DetachCmdBufferLocked(u32 slot);
 
 /// Per-pipeline record. Today only tracks the bound shade
 /// handles so the rasterizer can find the SPIR-V Program at
@@ -939,6 +948,41 @@ void PaintClear(VkImage image, VkClearColorValue color);
 VkResult AppendOp(VkCommandBuffer cb, const CmdRecord& op);
 void ReplayCommandBuffer(VkCommandBuffer cb);
 
+/// Work one VkQueueSubmit may do before its replay stops, in units of about
+/// one pixel, one copied word or one shader step. The default is far above any
+/// real frame (some 18 full-HD passes of a small fragment shader). Host tests
+/// set a small one.
+#ifndef DUETOS_VK_REPLAY_WORK_PER_SUBMIT
+#define DUETOS_VK_REPLAY_WORK_PER_SUBMIT (1ull << 32)
+#endif
+inline constexpr u64 kReplayWorkPerSubmit = DUETOS_VK_REPLAY_WORK_PER_SUBMIT;
+/// Units between two looks at the submitting task's kill flag.
+inline constexpr u64 kReplayWorkPerKillCheck = 65536;
+/// Fixed cost of assembling one primitive, and of setting up one shader run.
+inline constexpr u64 kReplayPrimitiveWork = 8;
+inline constexpr u64 kReplayShaderRunWork = 32;
+
+/// Work budget of one submit. Lives on the submitting task's stack and is only
+/// touched by that task, so it needs no lock.
+struct ReplayWork
+{
+    u64 left = kReplayWorkPerSubmit;
+    u64 until_kill_check = kReplayWorkPerKillCheck;
+    bool stopped = false;
+};
+
+/// Take `units` from the budget. False when the replay has to end: the budget
+/// is used up or the task is being killed; it then stays false. A null `work`
+/// (a rasterizer called outside a replay) is not metered.
+bool ReplayWorkCharge(ReplayWork* work, u64 units);
+
+/// Look at the submitting task's kill flag now, without waiting for the next
+/// kReplayWorkPerKillCheck units: for the steps that cost little budget each but
+/// come in thousands (tape ops, workgroups), or were charged in one sum (a
+/// blit). True when the replay has to end; it then stays true. A null `work`
+/// only reads the flag.
+bool ReplayCancelled(ReplayWork* work);
+
 /// State the replay walker hands the rasterizer for each Draw /
 /// DrawIndexed dispatch. Carries every bound resource the v1
 /// rasterizer cares about — render target, vertex buffer, index
@@ -986,6 +1030,8 @@ struct RasterState
     vk_depth::StencilOpState stencil_back{};
     bool blend_enable = false;
     vk_depth::ColorBlendState color_blend{};
+    // Budget of the submit being replayed; not owned, null outside a replay.
+    ReplayWork* work = nullptr;
 };
 
 /// Look up the cached SPIR-V Program of a shader handle (returns

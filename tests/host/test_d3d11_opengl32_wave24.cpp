@@ -544,6 +544,17 @@ struct D11Vert
 };
 
 // Typed COM vtable callers for d3d11_host (strict-aliasing & -Wpedantic clean)
+// The IUnknown calls below are type-erased, as in COM: the caller holds only an
+// interface pointer, while d3d11.c declares each QueryInterface / AddRef /
+// Release with its own implementation struct as This. -fsanitize=function
+// rejects that by design, so it is off for these helpers only (a clang-only
+// check; GCC has no such sanitizer). Every other vtable call stays checked.
+#if defined(__clang__)
+#define COM_ERASED_CALL __attribute__((no_sanitize("function")))
+#else
+#define COM_ERASED_CALL
+#endif
+
 namespace d11call
 {
 
@@ -559,6 +570,7 @@ template <typename Fn> static inline Fn vtbl_fn(void* obj, size_t slot)
     return fn;
 }
 
+COM_ERASED_CALL
 static inline ULONG release(void* obj)
 {
     if (!obj)

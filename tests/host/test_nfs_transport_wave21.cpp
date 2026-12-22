@@ -15,10 +15,13 @@
 #include "crypto_host_shims.h"
 #include "net/nfs_transport.h"
 
+#include <chrono>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -111,8 +114,17 @@ struct ScriptedNetBackend
     u32 eagain_every_n = 0u; // if > 0, return -11 every Nth recv call
     u32 recv_counter = 0u;
     u32 send_counter = 0u;
-    u32 connect_counter = 0u;
+    u32 connect_counter = 0u;         // connects the server accepted
+    u32 refused_counter = 0u;         // connects it refused
+    u64 refuse_until = 0u;            // refuse every connect before this tick
+    u64 silent_until = 0u;            // no answer to a connect before this tick: it waits, then fails
+    std::function<void()> on_refused; // runs inside a refused connect
+    bool killed = false;              // the calling task has a pending kill
+    u32 eof_recvs = 0u;               // answer this many TCP receives with EOF
     u32 drop_first_n_sends = 0u;
+    u32 fail_sends = 0u;   // this many sends fail (dead stream)
+    u32 slow_accepts = 0u; // accept this many connects, silent or not, after accept_delay ticks
+    u64 accept_delay = 0u;
     bool silent_mode = false;
     bool flood_wrong_xid = false;
     bool inject_corrupt_tcp_first = false;
@@ -144,7 +156,7 @@ struct ScriptedNetBackend
         return static_cast<i32>(self->socks.size() - 1u);
     }
 
-    static bool ConnectFn(void* ctx, i32 handle, Ipv4Address, u16 peer_port)
+    static bool ConnectFn(void* ctx, i32 handle, Ipv4Address, u16 peer_port, u64 timeout_ticks)
     {
         auto* self = static_cast<ScriptedNetBackend*>(ctx);
         if (handle < 0 || static_cast<usize>(handle) >= self->socks.size())
@@ -154,6 +166,30 @@ struct ScriptedNetBackend
         auto& s = self->socks[static_cast<std::size_t>(handle)];
         if (!s.open)
         {
+            return false;
+        }
+        if (self->slow_accepts > 0u)
+        {
+            --self->slow_accepts;
+            self->ticks += self->accept_delay;
+            s.peer_port = peer_port;
+            ++self->connect_counter;
+            return true;
+        }
+        if (self->ticks < self->silent_until)
+        {
+            // Powered off or unreachable: the connect waits for its whole timeout.
+            ++self->refused_counter;
+            self->ticks += timeout_ticks;
+            return false;
+        }
+        if (self->ticks < self->refuse_until)
+        {
+            ++self->refused_counter;
+            if (self->on_refused)
+            {
+                self->on_refused();
+            }
             return false;
         }
         s.peer_port = peer_port;
@@ -215,6 +251,11 @@ struct ScriptedNetBackend
             return -1;
         }
         ++self->send_counter;
+        if (self->fail_sends > 0u)
+        {
+            --self->fail_sends;
+            return -1;
+        }
 
         if (self->silent_mode)
         {
@@ -329,6 +370,11 @@ struct ScriptedNetBackend
 
         if (s.use_tcp)
         {
+            if (self->eof_recvs > 0u)
+            {
+                --self->eof_recvs;
+                return 0;
+            }
             if (s.tcp_rx_pos >= s.tcp_rx.size())
             {
                 if (self->flood_wrong_xid)
@@ -407,6 +453,8 @@ struct ScriptedNetBackend
         }
     }
 
+    static bool KillPendingFn(void* ctx) { return static_cast<const ScriptedNetBackend*>(ctx)->killed; }
+
     static u64 TicksFn(void* ctx) { return static_cast<const ScriptedNetBackend*>(ctx)->ticks; }
 
     NfsNetOps MakeOps()
@@ -419,6 +467,7 @@ struct ScriptedNetBackend
         ops.poll_readable = &PollFn;
         ops.close = &CloseFn;
         ops.monotonic_ticks = &TicksFn;
+        ops.kill_pending = &KillPendingFn;
         ops.ctx = this;
         return ops;
     }
@@ -1009,6 +1058,280 @@ void TestLoopbackIntegrationMountReadWriteReaddir()
 // 6. Boot Self-Test `NfsTransportSelfTest()` Verification
 // ===========================================================================
 
+// ===========================================================================
+// 6. A TCP mount survives a server restart (lane d-rofs)
+// ===========================================================================
+
+// One call through the adapter `NfsClient` uses. True when a reply came back.
+bool AdapterCall(NfsSocketSession* sess, const u8* req, usize req_len)
+{
+    const NfsTransport tr = MakeNfsSocketTransport(sess);
+    if (tr.write(tr.ctx, req, static_cast<u32>(req_len)) != static_cast<i64>(req_len))
+    {
+        return false;
+    }
+    u8 resp[128] = {};
+    return tr.read(tr.ctx, resp, sizeof(resp)) > 0 && ReadBe32(resp) == ReadBe32(req);
+}
+
+void TestTcpSessionSurvivesServerRestart()
+{
+    const Ipv4Address server_ip{{127u, 0u, 0u, 1u}};
+    u8 req[64] = {};
+    usize req_len = 0u;
+    EXPECT_TRUE(
+        NfsPortmapEncodeGetPort(0x31415926u, kNfsProgram, kNfsVersion3, kPortmapProtoTcp, req, sizeof(req), &req_len));
+    NfsTransportConfig cfg{};
+    cfg.use_tcp = true;
+    cfg.timeout_ticks = 200u;
+    cfg.max_retransmits = 3u;
+
+    // 6a. Down for longer than one call: that call fails, a later one works.
+    {
+        ScriptedNetBackend net{};
+        NfsSocketSession sess{};
+        NfsSocketSessionInit(&sess, net.MakeOps(), cfg);
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len)); // never opened: nothing to connect to
+        EXPECT_EQ(net.connect_counter, 0u);
+        EXPECT_TRUE(NfsSocketSessionOpen(&sess, server_ip, kPortmapDefaultPort));
+        EXPECT_TRUE(AdapterCall(&sess, req, req_len));
+        EXPECT_EQ(net.connect_counter, 1u);
+
+        net.eof_recvs = 1u;
+        net.refuse_until = net.ticks + 100000u;
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+        EXPECT_FALSE(sess.connected);
+
+        // Right after a refused connect the next call fails at once.
+        const u32 refused = net.refused_counter;
+        const u64 before = net.ticks;
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+        EXPECT_EQ(net.refused_counter, refused);
+        EXPECT_EQ(net.ticks, before);
+
+        // Later calls try again, once each while the server is still down.
+        net.ticks += 1000u;
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+        EXPECT_EQ(net.refused_counter, refused + 1u);
+
+        net.ticks = net.refuse_until + 1u;
+        EXPECT_TRUE(AdapterCall(&sess, req, req_len));
+        EXPECT_EQ(net.connect_counter, 2u);
+
+        // The owner closed it: no call may open a new connection.
+        NfsSocketSessionClose(&sess);
+        net.ticks += 1000u;
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+        EXPECT_EQ(net.connect_counter, 2u);
+    }
+
+    // 6b. Back within the timeout window: the same call gets its reply.
+    {
+        ScriptedNetBackend net{};
+        NfsSocketSessionScratch scratch{};
+        NfsSocketSession sess{};
+        NfsSocketSessionInit(&sess, net.MakeOps(), cfg, &scratch);
+        EXPECT_TRUE(NfsSocketSessionOpen(&sess, server_ip, kPortmapDefaultPort));
+        net.eof_recvs = 1u;
+        net.refuse_until = net.ticks + 120u;
+        const u64 before = net.ticks;
+        EXPECT_TRUE(AdapterCall(&sess, req, req_len));
+        EXPECT_EQ(net.connect_counter, 2u);
+        EXPECT_TRUE(net.ticks - before <= cfg.timeout_ticks + 4u);
+        // Caller-owned scratch outlives the close: still no reconnect after it.
+        NfsSocketSessionClose(&sess);
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+        EXPECT_EQ(net.connect_counter, 2u);
+    }
+
+    // 6c. A clock that never advances still ends the wait.
+    {
+        ScriptedNetBackend net{};
+        NfsSocketSession sess{};
+        NfsSocketSessionInit(&sess, net.MakeOps(), cfg);
+        EXPECT_TRUE(NfsSocketSessionOpen(&sess, server_ip, kPortmapDefaultPort));
+        net.freeze_clock = true;
+        net.eof_recvs = 1u;
+        net.refuse_until = net.ticks + 1u;
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+        NfsSocketSessionClose(&sess);
+    }
+}
+
+// 6d. A powered-off or unreachable server does not refuse a connect, it says
+// nothing. One call may cost one timeout window, and callers that keep using the
+// mount must not spend their time inside connects.
+void TestTcpSessionWithASilentServer()
+{
+    const Ipv4Address server_ip{{127u, 0u, 0u, 1u}};
+    u8 req[64] = {};
+    usize req_len = 0u;
+    EXPECT_TRUE(
+        NfsPortmapEncodeGetPort(0x27182818u, kNfsProgram, kNfsVersion3, kPortmapProtoTcp, req, sizeof(req), &req_len));
+    NfsTransportConfig cfg{};
+    cfg.use_tcp = true;
+    cfg.timeout_ticks = 200u;
+    cfg.max_retransmits = 3u;
+
+    ScriptedNetBackend net{};
+    NfsSocketSession sess{};
+    NfsSocketSessionInit(&sess, net.MakeOps(), cfg);
+    EXPECT_TRUE(NfsSocketSessionOpen(&sess, server_ip, kPortmapDefaultPort));
+    EXPECT_TRUE(AdapterCall(&sess, req, req_len));
+
+    net.eof_recvs = 1u;
+    net.silent_until = net.ticks + 1000000u;
+    u64 before = net.ticks;
+    EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+    EXPECT_TRUE(net.ticks - before <= cfg.timeout_ticks + 4u);
+
+    // Calls every 0.1 s for a minute of idle time: each is over within one window,
+    // and together they block for less than a quarter of the time.
+    u64 blocked = 0u;
+    u64 longest = 0u;
+    const u64 start = net.ticks;
+    for (u32 i = 0u; i < 600u; ++i)
+    {
+        net.ticks += 10u;
+        before = net.ticks;
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+        const u64 took = net.ticks - before;
+        blocked += took;
+        longest = (took > longest) ? took : longest;
+    }
+    EXPECT_TRUE(longest <= cfg.timeout_ticks);
+    EXPECT_TRUE(blocked * 4u <= net.ticks - start);
+    EXPECT_TRUE(blocked > 0u); // it did look for the server
+
+    // Back again: the mount recovers within a few seconds.
+    net.silent_until = 0u;
+    net.ticks += 1000u;
+    EXPECT_TRUE(AdapterCall(&sess, req, req_len));
+    NfsSocketSessionClose(&sess);
+}
+
+// 6d2. The window is the call's, not one per place that connects: a server that
+// accepts late and then drops the connection costs no second window, whether the
+// drop shows in the send or in the wait for the reply.
+void TestTcpSessionWithAServerThatAcceptsAndDrops()
+{
+    const Ipv4Address server_ip{{127u, 0u, 0u, 1u}};
+    u8 req[64] = {};
+    usize req_len = 0u;
+    EXPECT_TRUE(
+        NfsPortmapEncodeGetPort(0x14142135u, kNfsProgram, kNfsVersion3, kPortmapProtoTcp, req, sizeof(req), &req_len));
+    NfsTransportConfig cfg{};
+    cfg.use_tcp = true;
+    cfg.timeout_ticks = 200u;
+    cfg.max_retransmits = 3u;
+    for (const bool drop_in_send : {false, true})
+    {
+        ScriptedNetBackend net{};
+        NfsSocketSession sess{};
+        NfsSocketSessionInit(&sess, net.MakeOps(), cfg);
+        EXPECT_TRUE(NfsSocketSessionOpen(&sess, server_ip, kPortmapDefaultPort));
+        net.eof_recvs = 1u;
+        net.refuse_until = net.ticks + 500u;
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len)); // the connection is lost
+        net.ticks += 1000u;                             // past the hold-off
+
+        net.slow_accepts = 1u;
+        net.accept_delay = 150u;
+        net.eof_recvs = drop_in_send ? 0u : 1u;
+        net.fail_sends = drop_in_send ? 1u : 0u;
+        net.silent_until = net.ticks + 1000000u;
+        const u64 before = net.ticks;
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+        EXPECT_EQ(net.connect_counter, 2u);
+        EXPECT_TRUE(net.ticks - before <= cfg.timeout_ticks + 4u);
+
+        // Dropped again, but back at once: the same call gets its reply.
+        net.silent_until = 0u;
+        net.ticks += 1000u;
+        net.slow_accepts = 1u;
+        net.eof_recvs = drop_in_send ? 0u : 1u;
+        net.fail_sends = drop_in_send ? 1u : 0u;
+        EXPECT_TRUE(AdapterCall(&sess, req, req_len));
+        EXPECT_EQ(net.connect_counter, 4u);
+        // A later call has a window of its own.
+        net.ticks += 1000u;
+        net.eof_recvs = 1u;
+        EXPECT_TRUE(AdapterCall(&sess, req, req_len));
+        NfsSocketSessionClose(&sess);
+    }
+}
+
+// 6e. `mount -u` during an outage: the call in flight stops at the connect it is
+// in instead of using up its retries.
+void TestUnregisterEndsTheReconnects()
+{
+    NfsResetMounts();
+    auto srv = std::make_unique<NfsLoopbackServer>();
+    NfsLoopbackInit(srv.get(), "/export", /*use_record_marking=*/true);
+    ScriptedNetBackend net{};
+    net.loopback_srv = srv.get();
+    NfsTransportConfig cfg{};
+    cfg.server_port = 2049u;
+    cfg.mount_port = 20048u;
+    NfsSocketSession sess{};
+    const u32 mh = NfsMountWithSession(&sess, net.MakeOps(), Ipv4Address{{127u, 0u, 0u, 1u}}, "127.0.0.1", "gone",
+                                       "/mnt/gone", "/export", cfg);
+    EXPECT_NE(mh, kNfsInvalidHandle);
+    NfsDirEntry st{};
+    EXPECT_TRUE(NfsStatPath(mh, "/", &st));
+
+    bool unregistered = false;
+    std::thread detacher;
+    net.eof_recvs = 1u;
+    net.refuse_until = net.ticks + 100000u;
+    net.on_refused = [&]
+    {
+        if (!detacher.joinable())
+        {
+            detacher = std::thread([&] { unregistered = NfsUnregisterMount(mh); });
+            for (u32 i = 0u; i < 5000u && !NetfsFlagGet(sess.retries_stopped); ++i)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    };
+    EXPECT_FALSE(NfsStatPath(mh, "/", &st));
+    EXPECT_TRUE(detacher.joinable());
+    if (detacher.joinable())
+    {
+        detacher.join();
+    }
+    EXPECT_TRUE(unregistered);
+    EXPECT_EQ(net.refused_counter, 1u);
+    NfsSocketSessionClose(&sess);
+}
+
+// 6f. The same for a caller that is being killed: no further connect, and no
+// new one for its later calls. Other callers still recover the mount.
+void TestPendingKillEndsTheReconnects()
+{
+    u8 req[64] = {};
+    usize req_len = 0u;
+    EXPECT_TRUE(
+        NfsPortmapEncodeGetPort(0x16180339u, kNfsProgram, kNfsVersion3, kPortmapProtoTcp, req, sizeof(req), &req_len));
+    ScriptedNetBackend net{};
+    NfsSocketSession sess{};
+    NfsSocketSessionInit(&sess, net.MakeOps(), NfsTransportConfig{});
+    EXPECT_TRUE(NfsSocketSessionOpen(&sess, Ipv4Address{{127u, 0u, 0u, 1u}}, kPortmapDefaultPort));
+    net.eof_recvs = 1u;
+    net.refuse_until = net.ticks + 100000u;
+    net.on_refused = [&net] { net.killed = true; };
+    EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+    EXPECT_EQ(net.refused_counter, 1u);
+    net.ticks = net.refuse_until + 1u;
+    EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+    EXPECT_EQ(net.connect_counter, 1u);
+    net.killed = false;
+    EXPECT_TRUE(AdapterCall(&sess, req, req_len));
+    EXPECT_EQ(net.connect_counter, 2u);
+    NfsSocketSessionClose(&sess);
+}
+
 void TestNfsTransportSelfTest()
 {
     g_crypto_serial.clear();
@@ -1028,6 +1351,11 @@ int main()
     TestXidMismatchEagainAndRetransmitRecovery();
     TestTimeoutBoundsAndExhaustion();
     TestLoopbackIntegrationMountReadWriteReaddir();
+    TestTcpSessionSurvivesServerRestart();
+    TestTcpSessionWithASilentServer();
+    TestTcpSessionWithAServerThatAcceptsAndDrops();
+    TestUnregisterEndsTheReconnects();
+    TestPendingKillEndsTheReconnects();
     TestNfsTransportSelfTest();
     return duetos_host_test::finish_main("nfs_transport_wave21");
 }

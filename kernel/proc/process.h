@@ -3,6 +3,7 @@
 #include "fs/fat32.h"
 #include "fs/vfs.h"
 #include "ipc/handle_table.h"
+#include "ipc/kwait_list.h"
 #include "loader/compat_shim.h"
 #include "loader/manifest.h"
 #include "loader/dll_loader.h"
@@ -595,10 +596,7 @@ struct Process
         // for the non-file states; all non-file callers must
         // ignore size/offset/path.
         u8 state;
-        // Per-fd flag bits. CLOEXEC and Canary are descriptor-local.
-        // PendingCreate is copied here as a compatibility mirror, but for a
-        // regular file the shared OFD is authoritative so dup/fork siblings
-        // observe the first successful create together.
+        // Per-fd flag bits, all descriptor-local.
         u8 flags;
         // Open-file-description (OFD) handle: 1-based index into the
         // kernel-wide refcounted OFD pool (see process.cpp), or 0 for
@@ -666,6 +664,8 @@ struct Process
         // object (FAT32 / exFAT / DuetFS in-memory slot / node generation,
         // ext4 i_generation, NTFS sequence number). Like first_cluster these
         // are compatibility mirrors of the shared OFD for regular files.
+        // Directory descriptors (state 11) keep st_ino / st_dev as of open
+        // here, 0 / 0 when unknown: the key of their file locks.
         u64 vfs_object;
         u64 vfs_generation;
     };
@@ -681,7 +681,6 @@ struct Process
     static constexpr u8 kLinuxFdBackingDevPts = 9;
     static constexpr u8 kLinuxFdBackingCgroup = 10;
     static constexpr u32 kLinuxFdGenerationExhausted = static_cast<u32>(-1);
-    static constexpr u8 kLinuxFdFlagPendingCreate = 0x01;
     // Canary flag: set at open / O_CREAT time when the path
     // matched `security::CanaryMatchesPath`. Read on every
     // sys_write (and copy_file_range / sendfile sinks) so an
@@ -706,6 +705,9 @@ struct Process
     // run only after this lock and every handle-table lock are gone.
     sync::SpinLock linux_fd_lock;
     LinuxFd linux_fds[16];
+    // Free slots (fd >= 3) promised to opens in progress (LinuxFdReserve).
+    // Guarded by linux_fd_lock; every other taker leaves that many free.
+    u32 linux_fd_reserved;
 
     // Linux-ABI brk heap. Meaningful only when abi_flavor ==
     // kAbiLinux; untouched otherwise. `linux_brk_base` is the
@@ -879,7 +881,10 @@ struct Process
     // `sxs_dir[0] == '\0'` means the image had no on-disk origin
     // (embedded blob, ramfs) and no side-by-side search happens.
     // See `loader/sxs_dll.h` for the search + gating rules.
+    // `sxs_mount_incarnation` pins the mount in slot `sxs_volume`: another
+    // disk that takes the slot later is not searched.
     u32 sxs_volume;
+    u64 sxs_mount_incarnation;
     char sxs_dir[40];
 
     // Exploit Guard host identity (A-S13): the normalized leaf of the host
@@ -960,6 +965,7 @@ struct Process
         RamVol, // frame-backed writable RAM volume (/run); path-addressed
         Pipe,   // cross-process pipe end (Linux pipe pool slot)
         DevPts, // pseudo-terminal endpoint: /dev/ptmx master or /dev/pts/<N> slave
+        Exfat,  // exFAT volume, read-only; addressed by volume + generation + path
     };
     struct Win32FileHandle
     {
@@ -1037,9 +1043,16 @@ struct Process
         // captured at open time when kind == RamVol. Widened to 256 bytes so
         // nested /tmp paths match Linux PATH_MAX-light.
         static constexpr u64 kRamVolPathCap = 256;
+        // kind == Exfat keeps its volume-relative path here.
         char ramvol_path[kRamVolPathCap];
+        // Path-addressed volume file (kind == Exfat): registry slot, the mount
+        // epoch it was opened under (a remount never matches it) and the size.
+        u32 vfs_volume;
+        u64 vfs_generation;
+        u64 vfs_size_bytes;
         // Pipe-backed handle. `pipe_pool_idx` indexes the kernel
-        // pipe pool (kernel/subsystems/linux/syscall_pipe.cpp);
+        // pipe pool (kernel/ipc/pipe_pool.h), for a named-pipe client
+        // through a token that is good for one session;
         // `pipe_is_write_end` distinguishes the write side from
         // the read side. Both ends of a single CreatePipe call
         // share the same pool index.
@@ -1133,11 +1146,11 @@ struct Process
     // `kobj_handles` (kernel/ipc/) alongside mutexes; the legacy
     // `Win32EventHandle win32_events[]` array was removed at the
     // same time. Its public value carries the unified slot in the low tag
-    // and that slot's generation in the high bits. The cap stays disjoint
-    // from kWin32MutexBase (0x200)
-    // and kWin32ThreadBase (0x400) so CloseHandle / WFMO can
+    // and that slot's generation in the high bits. Event values step by
+    // two (see ipc::kHandleEventTagBase) and stay between kWin32MutexBase
+    // (0x200) and kWin32ThreadBase (0x400), so CloseHandle / WFMO can
     // continue to dispatch by range.
-    static constexpr u64 kWin32EventBase = 0x300;
+    static constexpr u64 kWin32EventBase = ::duetos::ipc::kHandleEventTagBase;
     static constexpr u64 kWin32EventCap = ::duetos::ipc::kHandleTableCapacity;
 
     // Win32 thread table — backs CreateThread. Each slot carries
@@ -1273,14 +1286,14 @@ struct Process
     // semantics: NtTerminateProcess on a still-open handle
     // succeeds, observers can still read the exit-code, etc.
     //
-    // The public handle keeps 0x700..0x707 as its low tag and carries a
+    // The public handle keeps 0x700..0x71F as its low tag and carries a
     // non-zero row generation in bits 12..30. Decoding rejects bit 31 and
     // all upper bits so the value stays positive in PE32 and PE32+.
     //
-    // 8 slots is plenty for v0 — typical malware-style "open
-    // every PID, look for one with a matching name" probes
-    // close handles as soon as they're checked, so the table
-    // turns over fast. Grow when a real workload pins more.
+    // 32 slots: CreateProcess returns one of these per child and
+    // fails when the table is full, so a launcher that keeps its
+    // child handles open needs room. "Open every PID and check the
+    // name" probes close as they go. Grow when a workload pins more.
     enum class Win32ProcessHandleState : u8
     {
         Free = 0,
@@ -1292,7 +1305,11 @@ struct Process
     {
         u32 generation;
         Win32ProcessHandleState state;
-        u8 _pad[3];
+        // Set only for the handle the spawn syscall returns for the caller's
+        // own new child. It lets that caller query and terminate the child
+        // without kCapDebug; handles from SYS_PROCESS_OPEN never carry it.
+        bool creator;
+        u8 _pad[2];
         Process* target; // borrowed pointer; one refcount is owned while Live
     };
 
@@ -1301,7 +1318,7 @@ struct Process
         u32 slot;
         u32 generation;
     };
-    static constexpr u64 kWin32ProcessCap = 8;
+    static constexpr u64 kWin32ProcessCap = 32;
     static constexpr u64 kWin32ProcessBase = 0x700;
     static constexpr u64 kWin32ProcessHandleTagMask = 0xFFF;
     static constexpr u64 kWin32ProcessHandleGenerationShift = 12;
@@ -1327,9 +1344,9 @@ struct Process
     // and DoFileClose can pick the right table by handle
     // value alone.
     //
-    // 8 slots — same sizing rationale as win32_proc_handles:
-    // typical "scan every thread, keep one" patterns close
-    // handles immediately; the table turns over fast.
+    // 32 slots — same sizing rationale as win32_proc_handles:
+    // CreateProcess takes one per child until hThread is
+    // closed, and CREATE_SUSPENDED needs that handle to resume.
     //
     // v0 SCOPE: this table holds FOREIGN thread handles
     // (target Task is in a different Process). LOCAL thread
@@ -1343,10 +1360,13 @@ struct Process
     struct Win32ForeignThreadHandle
     {
         bool in_use;
-        u8 _pad[7];
+        // Primary thread of a child this process spawned: the creator may
+        // resume it (CREATE_SUSPENDED + ResumeThread) without kCapDebug.
+        bool spawned_child;
+        u8 _pad[6];
         u64 tid; // monotonic scheduler identity; never reused
     };
-    static constexpr u64 kWin32ForeignThreadCap = 8;
+    static constexpr u64 kWin32ForeignThreadCap = 32;
     static constexpr u64 kWin32ForeignThreadBase = 0x800;
     Win32ForeignThreadHandle win32_foreign_threads[kWin32ForeignThreadCap];
 
@@ -1761,37 +1781,6 @@ struct Process
     // so raise+claim ABA cannot strand a waiter between its predicate scan and
     // scheduler enqueue. Saturates at UINT64_MAX rather than wrapping.
     u64 linux_signal_event_sequence;
-    // Top-of-frame VA recorded by LinuxSignalDeliver and consumed by
-    // LinuxSignalRestoreFrame (rt_sigreturn). 0 = no delivery in
-    // flight. Per-process (not a global pid-hashed slot table) so a
-    // pid-modular collision can't let one process's signal frame VA
-    // overwrite another's — which on the victim's rt_sigreturn would
-    // restore attacker-controlled registers into its trap frame.
-    // A BOUNDED STACK, not a single slot.
-    //
-    // This was one u64 with the comment "1-deep: no nested signal
-    // delivery in v0". That premise is false: nothing guards delivery
-    // against a handler already running, and LinuxSignalDeliver is
-    // reachable from kill(2), tgkill(2) and pidfd_send_signal(2). A
-    // second signal arriving while the first handler runs OVERWROTE the
-    // saved frame VA, so the outer handler's rt_sigreturn then found an
-    // empty slot — which the restore path treats as "caller invented an
-    // rt_sigreturn" and kills the process.
-    //
-    // That made it a ring-3 denial-of-service: any process permitted to
-    // signal a target could kill it outright simply by signalling twice
-    // while it was mid-handler, and a process can do it to itself by
-    // raising from inside its own handler.
-    //
-    // Depth 8 comfortably covers real nesting (Linux programs rarely go
-    // past 2-3) while staying a fixed, bounded cost per Process. When
-    // the stack is FULL, delivery is REFUSED rather than clobbering an
-    // older frame — losing a signal is recoverable, corrupting a live
-    // handler's return path is not.
-    static constexpr u32 kLinuxSignalFrameDepth = 8;
-    u64 linux_signal_frame_va[kLinuxSignalFrameDepth];
-    u64 linux_signal_frame_tid[kLinuxSignalFrameDepth];
-    u32 linux_signal_frame_depth;
     // Wait queue for signalfd readers. LinuxSignalDeliver wakes
     // every reader after pushing a pending bit so a blocked
     // signalfd read (post-engine) immediately returns.
@@ -1938,6 +1927,10 @@ struct Process
     };
     Process* linux_parent;
     u64 linux_parent_pid;
+    // Link and next report time while the exit waits for an address-space
+    // reference (ProcessDeferExitFromReaper). Reaper only.
+    Process* exit_deferred_next;
+    u64 exit_deferred_report_tick;
     // Linux group exit status, write-once, as ONE atomic word so a reader
     // never sees "published" without the status: bit 31 published, bit 30
     // killed by a signal, bits 8..14 the signal, bits 0..7 the exit code.
@@ -2049,6 +2042,7 @@ struct Process
     // returns 0 in that case, matching real Win32's "no module
     // for the EXE" semantics for non-Win32 callers.
     u64 pe_image_base;
+    u64 pe_image_size; // SizeOfImage of the EXE; runtime DLL placement keeps out of it
 
     // Per-process stdin ring buffer. Producer is the kbd-reader
     // task in core/main.cpp's keyboard dispatch (after login is
@@ -2078,6 +2072,8 @@ struct Process
         sync::SpinLock lock;
         u64 event_sequence;
         sched::WaitQueue waiters;
+        // Multi-object waits that include the console input handle.
+        ipc::KWaitList wait_list;
     };
     StdinRing stdin_ring;
 
@@ -2106,6 +2102,15 @@ struct Process
     };
     static constexpr u32 kApcSlotCap = 16;
     ApcSlot apc_slots[kApcSlotCap];
+
+    // Multi-object waits (ipc/kwait_multi.h) blocked on this process.
+    // `exit_waiters` is signalled when a thread of this process exits and
+    // when the process itself reaches Exited; the waiter may belong to
+    // another process and holds a reference on this one. `alert_waiters`
+    // holds this process's own threads in an alertable wait, and is
+    // signalled when an APC is queued or a thread is alerted.
+    ipc::KWaitList exit_waiters;
+    ipc::KWaitList alert_waiters;
 
     // Win32 priority class — backs SetPriorityClass / GetPriorityClass.
     // Values mirror Microsoft's contract:
@@ -2234,6 +2239,11 @@ bool ProcessHasCap(const Process* process, Cap cap);
 /// (never nested); do not call under win32_handle_lock, the compositor lock,
 /// or the scheduler lock.
 bool ProcessMayDebug(const Process* caller, const Process* target);
+
+/// ProcessMayDebug without the kCapDebug requirement, for the handles the
+/// spawn syscall gave a creator for its own child: allowed while the child's
+/// authority stays a subset of the caller's. Same locking rules.
+bool ProcessMayControlChild(const Process* caller, const Process* target);
 
 /// Atomically spend the process's one-shot foreground grant. True only for
 /// the call that consumed it AND only if no user input arrived since the
@@ -2444,6 +2454,18 @@ bool ProcessRunPublicationGateAtSchedulerPublication(Process* process);
 /// The reaper keeps a strong reference for the entire call and holds no
 /// scheduler or Process runtime-admission lock while invoking it.
 void ProcessCompleteExitFromReaper(Process* process);
+
+/// Reaper only, before ProcessCompleteExitFromReaper. If somebody still holds a
+/// short reference on the address space (a truncate, a debugger read), keep the
+/// process for later and return true: the holder may be suspended, and waiting
+/// for it here would stop every other exit. Takes its own Process reference.
+/// The process stays Exiting with its resources until the retry completes it.
+bool ProcessDeferExitFromReaper(Process* process);
+
+/// Reaper only, once per pass. Complete the deferred exits whose address space
+/// is free by now and signal their exit waiters. Returns true while any is
+/// left; the reaper then polls instead of blocking.
+bool ProcessRetryDeferredExitsFromReaper();
 
 /// Drop a strong identity reference. Exited references retain only the inert
 /// Process header; their last release frees that header without re-running
@@ -2715,13 +2737,16 @@ bool IsWin32ProcessHandle(u64 handle);
 /// process-handle table. On success the table adopts that reference and
 /// returns an opaque handle; on failure returns 0 and ownership remains
 /// with the caller. Slot publication is serialized by win32_handle_lock.
-u64 ProcessInstallWin32ProcessHandle(Process* owner, Process* target);
+/// `creator` is true only for the handle SysProcessSpawnEx returns for the
+/// owner's own new child (see Win32ProcessHandle::creator).
+u64 ProcessInstallWin32ProcessHandle(Process* owner, Process* target, bool creator = false);
 
 /// Resolve an opaque Win32 process handle and take a reference while the
 /// owning slot is still locked. The returned pointer remains alive across
 /// blocking operations and must be paired with ProcessRelease. Returns
-/// nullptr for an invalid, closed, or empty handle.
-Process* ProcessLookupWin32ProcessHandleRetained(Process* owner, u64 handle);
+/// nullptr for an invalid, closed, or empty handle. `creator_out`, when
+/// non-null, receives the row's creator bit (false on failure).
+Process* ProcessLookupWin32ProcessHandleRetained(Process* owner, u64 handle, bool* creator_out = nullptr);
 
 /// Atomically remove a Win32 process-handle slot, then drop its target
 /// reference after releasing win32_handle_lock. Returns false for an
@@ -3106,11 +3131,22 @@ void ProcessHandleLifetimeSelfTest();
 
 /// Drain up to `cap` bytes from `proc`'s stdin ring into `dst_user`
 /// (a ring-3 VA). Blocks via the ring's waitqueue until at least
-/// one byte is available. Returns the number of bytes copied, or
-/// the kernel-side -1 on a bad user pointer. Caller-side ABI
+/// one byte is available. Returns the number of bytes copied,
+/// the kernel-side -1 on a bad user pointer, or kStdinReadInterrupted
+/// when the task was cancelled while it waited (nothing is consumed;
+/// the caller unwinds to its cancellation boundary). Caller-side ABI
 /// matches POSIX read(): a partial copy is fine — never blocks for
 /// "fill the buffer," always returns as soon as any data is ready.
+inline constexpr i64 kStdinReadInterrupted = -4;
 i64 ProcessReadStdinBlocking(Process* proc, void* dst_user, u64 cap);
+
+/// Route console keys to `process` if no process has the focus yet. A
+/// read does this by itself; a wait on console input must do it too, or
+/// the key it waits for would never arrive.
+void ProcessClaimStdinFocus(Process* process);
+
+/// True while unread console input is queued. Does not consume it.
+bool ProcessStdinHasInput(Process* process);
 
 /// Non-blocking probe of `proc`'s stdin ring. Returns the number of
 /// bytes currently buffered (0 when empty) without consuming any of
@@ -3191,6 +3227,9 @@ struct LinuxFdPrepared
     Process::LinuxFd snapshot;
     ipc::KObject* kfile_ref;
     bool owns_ofd_ref;
+    // Non-null: this receipt also owns one linux_fd_reserved count of that
+    // process (LinuxFdReserve). Not a reference: the reserving task runs in it.
+    Process* reserved_in;
 };
 
 struct LinuxFdAcquired
@@ -3240,8 +3279,8 @@ struct LinuxFdIoGuard
     bool held;
 };
 
-/// Retained regular-file OFD commit. Only PendingCreate is a valid flag mask;
-/// CLOEXEC and Canary remain per-slot and are never overwritten. The caller
+/// Retained regular-file OFD commit. The flag bits (CLOEXEC, Canary) are
+/// per-slot and never part of it. The caller
 /// must hold the matching LinuxFdIoGuard so a dup/fork sibling cannot
 /// interleave backing-state changes with the VFS operation. A concurrent
 /// close does not cancel an already-started operation: the authoritative OFD
@@ -3249,8 +3288,6 @@ struct LinuxFdIoGuard
 /// the original generation remains installed.
 struct LinuxFdRegularMetadataCommit
 {
-    u8 flags_mask;
-    u8 flags_value;
     bool update_first_cluster;
     bool update_size;
     u32 first_cluster;
@@ -3268,6 +3305,25 @@ struct LinuxFdRegularMetadataCommit
 bool LinuxFdPrepare(LinuxFdPrepared* prepared, const Process::LinuxFd& payload, ipc::KObject* owned_kfile,
                     u32 status_flags);
 void LinuxFdPreparedRelease(LinuxFdPrepared* prepared);
+
+enum class LinuxFdReserveStatus : u8
+{
+    Ok,
+    NoSlot,        // the process has no free descriptor (EMFILE)
+    NoDescription, // the kernel-wide description pool is full (ENFILE)
+};
+
+/// Claim a descriptor for a regular file that does not exist yet, so an open
+/// that creates or empties a file cannot fail after it did: one free slot at
+/// fd >= 3 stays free for this receipt, whatever sibling threads open, and it
+/// owns a description. Then fill in the file with LinuxFdReservedSetFile and
+/// publish with LinuxFdBindLowest, or give it all back with
+/// LinuxFdPreparedRelease. `backing` and `volume` are final. The slot has no
+/// number and is not visible before the bind.
+LinuxFdReserveStatus LinuxFdReserve(Process* p, LinuxFdPrepared* prepared, u8 backing, u32 volume, u32 status_flags);
+/// Name the file of a reserved receipt, once. False when `payload` has another
+/// backing or volume, or its RamVol node is gone; the receipt stays owned.
+bool LinuxFdReservedSetFile(LinuxFdPrepared* prepared, const Process::LinuxFd& payload);
 
 /// Publish one or two prepared descriptors at the lowest available slots.
 /// Pair publication is all-or-nothing. Success consumes the receipt(s).
@@ -3297,7 +3353,7 @@ bool LinuxFdRefreshAcquired(Process* p, u32 fd, const LinuxFdAcquired* acquired,
 /// guard. The source Process/numeric fd is deliberately not consulted: close
 /// or reuse cannot cancel an operation that already retained the OFD. Starts
 /// from the receipt snapshot and overlays only OFD-authoritative
-/// PendingCreate, first_cluster, size and the backing identity (vfs_object /
+/// first_cluster, size and the backing identity (vfs_object /
 /// vfs_generation); it neither writes a slot mirror nor
 /// refreshes offset/status flags.
 bool LinuxFdRefreshRetainedRegular(const LinuxFdAcquired* acquired, const LinuxFdIoGuard* guard,
@@ -3366,9 +3422,8 @@ bool LinuxFdAttachKFile(Process* p, u32 fd, u8 kind, u32 pool_index, void (*rele
 /// Owner-aware variant of `LinuxFdAttachKFile`. Used by dirfd
 /// (kind=11), whose backing storage is a `Process::win32_dirs[]`
 /// slot — the release callback needs the owning Process to free
-/// the slot. The owner is captured at attach time and pinned via
-/// the no-cross-process rule (pidfd_splice refuses state 11; fork
-/// closes the child's dirfd slots immediately). Rolls back the
+/// the slot. The KFile retains the owner until that callback has
+/// run (see `KFile::owner`). Rolls back the
 /// pool slot via the release callback if HandleTable insertion
 /// fails (mirroring `LinuxFdAttachKFile`'s rollback shape).
 bool LinuxFdAttachKFileOwned(Process* p, u32 fd, u8 kind, u32 pool_index, void (*release)(Process*, u32));

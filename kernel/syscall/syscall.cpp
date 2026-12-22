@@ -70,9 +70,7 @@
 #include "fs/io_uring.h"
 #include "fs/tmpfs.h"
 #include "ipc/handle_table.h"
-#include "ipc/kevent.h"
 #include "ipc/kobject.h"
-#include "ipc/ksemaphore.h"
 #include "loader/apiset_static.h"
 #include "loader/dll_loader.h"
 #include "loader/elf_loader.h"
@@ -81,6 +79,7 @@
 #include "util/random.h"
 #include "mm/kheap.h"
 #include "net/dgram_stage.h"
+#include "net/dns_resolve.h"
 #include "fs/vfs.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
@@ -109,6 +108,7 @@
 #include "subsystems/win32/thread_syscall.h"
 #include "subsystems/win32/mutex_syscall.h"
 #include "subsystems/win32/event_syscall.h"
+#include "subsystems/win32/wait_syscall.h"
 #include "subsystems/win32/waitaddr_syscall.h"
 #include "syscall/syscall_vk.h"
 #include "subsystems/win32/apc_syscall.h"
@@ -144,6 +144,7 @@
 #include "proc/ring3_smoke.h"
 #include "proc/spawn.h"
 #include "syscall/audio_syscall.h"
+#include "syscall/random_user.h"
 #include "syscall/time_syscall.h"
 #include "time/tick.h"
 #include "time/timekeeper.h"
@@ -315,6 +316,24 @@ u64 LookupThreadHandleTid(Process* caller, u64 handle)
     return 0;
 }
 
+// TID behind a foreign-thread handle that the spawn syscall minted for the
+// caller's own child; 0 for any other handle. Reads the row and its flag under
+// one lock hold so a concurrent close/reopen cannot mix the two.
+u64 SpawnedChildThreadTid(Process* caller, u64 handle)
+{
+    if (caller == nullptr || handle < Process::kWin32ForeignThreadBase ||
+        handle >= Process::kWin32ForeignThreadBase + Process::kWin32ForeignThreadCap)
+    {
+        return 0;
+    }
+    const u64 idx = util::MaskedIndex(handle - Process::kWin32ForeignThreadBase, Process::kWin32ForeignThreadCap);
+    const sync::IrqFlags flags = sync::SpinLockAcquire(caller->win32_thread_lock);
+    const auto& row = caller->win32_foreign_threads[idx];
+    const u64 tid = (row.in_use && row.spawned_child) ? row.tid : 0;
+    sync::SpinLockRelease(caller->win32_thread_lock, flags);
+    return tid;
+}
+
 // Result of re-checking debug authority over the Process that owns a TID.
 //   Allowed - owner is the caller, or ProcessMayDebug(caller, owner) holds.
 //   Denied  - owner is live but the subset rule refuses, or the owner is
@@ -340,7 +359,8 @@ enum class ThreadOwnerAccess : u8
 // when the TID has no live user owner so an exited thread behind a valid
 // handle surfaces as STATUS_INVALID_HANDLE / already-dead rather than as an
 // authority denial.
-ThreadOwnerAccess ThreadOwnerMayBeDebugged(Process* caller, u64 tid, Process** out_owner = nullptr)
+ThreadOwnerAccess ThreadOwnerMayBeDebugged(Process* caller, u64 tid, Process** out_owner = nullptr,
+                                           bool own_child = false)
 {
     if (out_owner != nullptr)
         *out_owner = nullptr;
@@ -357,7 +377,8 @@ ThreadOwnerAccess ThreadOwnerMayBeDebugged(Process* caller, u64 tid, Process** o
     ScopedProcessRuntimeAccess owner_runtime(owner);
     if (!owner_runtime)
         return ThreadOwnerAccess::Denied;
-    if (!ProcessMayDebug(caller, owner))
+    // A creator resuming its own child needs the subset rule, not kCapDebug.
+    if (!(own_child ? ProcessMayControlChild(caller, owner) : ProcessMayDebug(caller, owner)))
         return ThreadOwnerAccess::Denied;
     if (out_owner != nullptr)
         *out_owner = owner_ref.Detach();
@@ -504,18 +525,13 @@ i64 DoWrite(u64 fd, const void* user_buf, u64 len)
     // battery is idle. See kernel/proc/ring3_smoke.cpp.
     PeCompatSmokeObserve(reinterpret_cast<const char*>(kbuf), to_copy);
 
-    // Drive COM1 with one SerialWriteN call — the per-port lock is
-    // held for the whole byte run, so no other thread (smoke ticker,
-    // klog sink, etc.) can interleave between bytes. The previous
-    // per-byte SerialWrite loop would release + re-acquire the lock
-    // 256 times for a 256-byte write, and under TCG slowness that
-    // window was wide enough for the smoke-ticker thread to insert
-    // its `[smoke] tick=...` line mid-write — splitting a single
-    // logical user line across two physical lines on the serial
-    // log, which signature-grep CI tests can't reassemble. Cost:
-    // ~2.2ms of IRQs-off at 115200 baud for a max-size 256-byte
-    // write; bounded and acceptable for v0.
-    arch::SerialWriteN(reinterpret_cast<const char*>(kbuf), to_copy);
+    // Drive COM1 with one call, not a per-byte loop: a line of up to 254
+    // characters then stays whole on the wire. With a lock hold per
+    // byte the smoke-ticker thread could insert its `[smoke] tick=...` line
+    // mid-write, splitting a user line that signature-grep CI tests can't
+    // reassemble. A longer write is sliced at newlines, with interrupts on
+    // between slices.
+    arch::SerialWriteFromTask(reinterpret_cast<const char*>(kbuf), to_copy);
     return static_cast<i64>(to_copy);
 }
 
@@ -778,25 +794,6 @@ void SyscallDispatch(arch::TrapFrame* frame)
     {
         const u64 code = frame->rdi;
         LogWithValue(LogLevel::Info, "sys", "exit rc", code);
-        // WoW-climb diagnostic: 0xDEAD0042 is the sentinel the shared 32-bit
-        // unresolved-import stub (win32::kWin32Thunks32UnresolvedVa) passes to
-        // SYS_EXIT when a PE32 calls an import no _32 companion DLL exports.
-        // The stub is bare asm that does not push a frame, so the offending
-        // `call [iat_slot]`'s return address is still on top of the caller's
-        // 32-bit user stack ([esp] == frame->rsp). Logging it lets a climber
-        // map RVA = ret - image_base back to the import call site and name the
-        // missing function. Gated on the sentinel so normal boots stay quiet;
-        // a genuine ExitProcess(0xDEAD0042) collision is vanishingly unlikely
-        // and at worst logs one spurious WARN.
-        if (code == 0xDEAD0042ULL)
-        {
-            u32 ret32 = 0;
-            const void* user_sp = reinterpret_cast<const void*>(frame->rsp & 0xFFFFFFFFULL);
-            if (mm::CopyFromUser(&ret32, user_sp, sizeof(ret32)))
-            {
-                LogWithValue(LogLevel::Warn, "win32-32miss", "ret", ret32);
-            }
-        }
         // The scheduler binds this exact DWORD to the first cancellation
         // reason in one atomic ticket. SchedExit publishes that winner to the
         // Win32 thread row; the last Task also supplies the Process fallback
@@ -1145,7 +1142,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
         const u64 used_frames = (total_frames >= free_frames) ? (total_frames - free_frames) : 0;
         const auto sched_stats = sched::SchedStatsRead();
 
-        SystemPerformanceInfo info{};
+        SystemPerformanceInfoEx ex{};
+        ex.InstalledPages = mm::InstalledFrames();
+        SystemPerformanceInfo& info = ex.base;
         info.cb = static_cast<u32>(sizeof(SystemPerformanceInfo));
         info.CommitTotal = used_frames;
         info.CommitLimit = total_frames;
@@ -1164,7 +1163,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
         info.ProcessCount = static_cast<u32>(ProcessLiveCount());
         info.ThreadCount = static_cast<u32>(sched_stats.tasks_live);
 
-        if (!mm::CopyToUser(reinterpret_cast<void*>(frame->rdi), &info, sizeof(info)))
+        const u64 out_bytes = (frame->rsi >= sizeof(ex)) ? sizeof(ex) : sizeof(info);
+        if (!mm::CopyToUser(reinterpret_cast<void*>(frame->rdi), &ex, out_bytes))
         {
             frame->rax = static_cast<u64>(-1);
             return;
@@ -1654,7 +1654,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
         const u64 handle = frame->rdi;
         const u32 exit_code = static_cast<u32>(frame->rsi);
         constexpr u64 kCurrentProcess = static_cast<u64>(-1);
-        if (handle == kCurrentProcess)
+        // PE32 code passes the pseudo-handle zero-extended.
+        if (handle == kCurrentProcess || (caller->user_is_pe32 && handle == 0xFFFFFFFFULL))
         {
             // Self-terminate. Whole-process semantics: kill every
             // sibling task in this Process before the calling
@@ -1665,18 +1666,43 @@ void SyscallDispatch(arch::TrapFrame* frame)
             // dropped: the outer cancellation boundary exits this task, and
             // any error path through "failed to kill a sibling"
             // would have no caller left to receive it.
+            // Same "exit rc" line as SYS_EXIT: ExitProcess and the CRT exit
+            // calls arrive here, and boot smokes assert on it.
+            LogWithValue(LogLevel::Info, "sys", "exit rc", exit_code);
+            // WoW-climb diagnostic: 0xDEAD0042 is the sentinel the shared 32-bit
+            // unresolved-import stub (win32::kWin32Thunks32UnresolvedVa) passes here
+            // when a PE32 calls an import no _32 companion DLL exports.
+            // The stub is bare asm that does not push a frame, so the offending
+            // `call [iat_slot]`'s return address is still on top of the caller's
+            // 32-bit user stack ([esp] == frame->rsp). Logging it lets a climber
+            // map RVA = ret - image_base back to the import call site and name the
+            // missing function. Gated on the sentinel so normal boots stay quiet;
+            // a genuine ExitProcess(0xDEAD0042) collision is vanishingly unlikely
+            // and at worst logs one spurious WARN.
+            if (exit_code == 0xDEAD0042u)
+            {
+                u32 ret32 = 0;
+                const void* user_sp = reinterpret_cast<const void*>(frame->rsp & 0xFFFFFFFFULL);
+                if (mm::CopyFromUser(&ret32, user_sp, sizeof(ret32)))
+                {
+                    LogWithValue(LogLevel::Warn, "win32-32miss", "ret", ret32);
+                }
+            }
             sched::SchedRequestCurrentExit(sched::KillReason::ExplicitExit, exit_code);
             (void)sched::SchedKillByProcess(caller, exit_code);
             frame->rax = kStatusSuccess;
             return;
         }
-        if (!ProcessHasCap(caller, kCapDebug))
+        // The handle CreateProcess returned for the caller's own child needs no
+        // debug capability; every other handle does.
+        bool creator = false;
+        ScopedProcessRef target_ref(ProcessLookupWin32ProcessHandleRetained(caller, handle, &creator));
+        if (!creator && !ProcessHasCap(caller, kCapDebug))
         {
             RecordSandboxDenial(kCapDebug);
             frame->rax = kStatusAccessDenied;
             return;
         }
-        ScopedProcessRef target_ref(ProcessLookupWin32ProcessHandleRetained(caller, handle));
         Process* target = target_ref.Get();
         if (target == nullptr)
         {
@@ -1684,7 +1710,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
         // Killing a more-privileged process is a privileged effect.
-        if (!ProcessMayDebug(caller, target))
+        if (!(creator ? ProcessMayControlChild(caller, target) : ProcessMayDebug(caller, target)))
         {
             frame->rax = kStatusAccessDenied;
             return;
@@ -1806,28 +1832,40 @@ void SyscallDispatch(arch::TrapFrame* frame)
         const u64 user_retlen = frame->r8;
         constexpr u64 kCurrentProcess = static_cast<u64>(-1);
         constexpr u64 kProcessBasicInformation = 0;
+        constexpr u64 kProcessTimesClass = 4;
         ScopedProcessRef target_ref;
         Process* target = caller;
+        bool expose_peb = true;
         if (handle != kCurrentProcess)
         {
-            if (!ProcessHasCap(caller, kCapDebug))
+            bool creator = false;
+            target_ref.Reset(ProcessLookupWin32ProcessHandleRetained(caller, handle, &creator));
+            target = target_ref.Get();
+            // A creator may always read its child's exit status and times,
+            // like the wait: no kCapDebug and no subset rule, so a child
+            // elevated after spawn still reports how it ended (the PEB address
+            // stays hidden). Every other class and handle keeps the debug gate.
+            const bool creator_class =
+                creator && (info_class == kProcessBasicInformation || info_class == kProcessTimesClass);
+            const bool has_debug = ProcessHasCap(caller, kCapDebug);
+            if (!has_debug && !creator_class)
             {
                 RecordSandboxDenial(kCapDebug);
                 frame->rax = kStatusAccessDenied;
                 return;
             }
-            target_ref.Reset(ProcessLookupWin32ProcessHandleRetained(caller, handle));
-            target = target_ref.Get();
             if (target == nullptr)
             {
                 frame->rax = kStatusInvalidHandle;
                 return;
             }
-            if (!ProcessMayDebug(caller, target))
+            const bool may_debug = has_debug && ProcessMayDebug(caller, target);
+            if (!may_debug && !creator_class)
             {
                 frame->rax = kStatusAccessDenied;
                 return;
             }
+            expose_peb = may_debug;
         }
         // NT ProcessInformationClass constants.
         constexpr u64 kProcessTimes = 4;
@@ -1917,7 +1955,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             };
             ProcessBasicInfo info{};
             info.exit_status = core::ProcessWin32ExitCodeSnapshot(target);
-            info.peb_base = target->user_gs_base;
+            info.peb_base = expose_peb ? target->user_gs_base : 0;
             info.affinity_mask = 1; // single-CPU v0
             info.base_priority = 8; // NORMAL_PRIORITY_CLASS midpoint
             info.unique_pid = target->pid;
@@ -1935,11 +1973,10 @@ void SyscallDispatch(arch::TrapFrame* frame)
             //   return 0 (callers that need STILL_ACTIVE detection use ExitTime).
             // ExitTime: 0 while running; strictly positive 100-ns timestamp once
             //   ProcessLifecycleState::Exited is published.
-            // KernelTime: ticks_used × (10ms / tick) in 100-ns units.
-            //   100 Hz tick → 10ms per tick → 100,000 × 100-ns intervals per tick.
-            //   All CPU time is attributed as kernel time in v0; we don't split
-            //   ring-0 vs ring-3 accounting yet.
-            // UserTime: 0 (sub-GAP; same reason as KernelTime approximation).
+            // KernelTime / UserTime: the per-process split the scheduler charges
+            //   on every CPU, 10 ms per tick. The tick-budget counter is no
+            //   substitute: only the boot CPU charges it, so a process spinning
+            //   on any other CPU looked idle here.
             struct KernelUserTimes
             {
                 i64 create_time;
@@ -1951,8 +1988,10 @@ void SyscallDispatch(arch::TrapFrame* frame)
             KernelUserTimes info{};
             info.create_time = 0;
             info.exit_time = core::ProcessExitTimeSnapshot(target);
-            info.kernel_time = static_cast<i64>(ProcessTicksUsedSnapshot(target) * kHundredNsPerTick);
-            info.user_time = 0;
+            info.kernel_time =
+                static_cast<i64>(__atomic_load_n(&target->linux_cpu_stime_ticks, __ATOMIC_RELAXED) * kHundredNsPerTick);
+            info.user_time =
+                static_cast<i64>(__atomic_load_n(&target->linux_cpu_utime_ticks, __ATOMIC_RELAXED) * kHundredNsPerTick);
             WriteInfo(&info, sizeof(info));
             return;
         }
@@ -3221,7 +3260,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 rv = -97; // -EAFNOSUPPORT
                 break;
             }
-            const i32 idx = ::duetos::net::SocketAlloc(alloc_dom, static_cast<u16>(frame->rdx));
+            const i32 idx = ::duetos::net::SocketAllocForOwner(alloc_dom, static_cast<u16>(frame->rdx), caller_pid);
             if (idx >= 0)
             {
                 // The creation reference becomes this process's native
@@ -3565,49 +3604,23 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 rv = -100;
                 break;
             }
-            // Each query carries a receipt (transaction id + this caller's
-            // PID) and only that receipt's answer is accepted, so a resolver
-            // racing in another process can never hand us its IP. When a
-            // later query supersedes ours, re-query (bounded) instead of
-            // waiting out the timeout for an answer that will never land.
-            constexpr u32 kResolveTickBudget = 300;
-            constexpr u32 kResolveMaxAttempts = 4;
-            ::duetos::net::DnsResult dns{};
-            bool started = false;
-            u32 ticks = 0;
-            for (u32 attempt = 0; attempt < kResolveMaxAttempts && !dns.resolved && ticks < kResolveTickBudget;
-                 ++attempt)
-            {
-                ::duetos::net::DnsQueryReceipt receipt = ::duetos::net::kInvalidDnsQueryReceipt;
-                if (!::duetos::net::NetDnsQueryA(iface_index, config.dns, host, caller_pid, &receipt))
-                {
-                    // Another query is mid-publication; give it a tick.
-                    ::duetos::sched::SchedSleepTicks(1);
-                    ++ticks;
-                    continue;
-                }
-                started = true;
-                while (ticks < kResolveTickBudget)
-                {
-                    ::duetos::sched::SchedSleepTicks(1);
-                    ++ticks;
-                    dns = ::duetos::net::NetDnsResultRead(receipt);
-                    if (dns.resolved || dns.superseded)
-                        break;
-                }
-            }
-            if (!started)
-            {
-                rv = -22;
+            constexpr u64 kResolveTickBudget = 300;
+            ::duetos::net::Ipv4Address ip{};
+            using ::duetos::net::DnsResolveStatus;
+            const DnsResolveStatus resolved =
+                ::duetos::net::NetDnsResolveA(iface_index, config.dns, host, caller_pid, kResolveTickBudget, &ip);
+            if (resolved == DnsResolveStatus::NoSuchName)
+                rv = -2; // -ENOENT
+            else if (resolved == DnsResolveStatus::TryAgain)
+                rv = -11; // -EAGAIN
+            else if (resolved == DnsResolveStatus::TimedOut)
+                rv = -110; // -ETIMEDOUT
+            else
+                rv = -22; // -EINVAL: not sent
+            if (resolved != DnsResolveStatus::Ok)
                 break;
-            }
-            if (!dns.resolved)
-            {
-                rv = -110;
-                break;
-            }
-            const u32 be = (u32(dns.ip.octets[0])) | (u32(dns.ip.octets[1]) << 8) | (u32(dns.ip.octets[2]) << 16) |
-                           (u32(dns.ip.octets[3]) << 24);
+            const u32 be =
+                (u32(ip.octets[0])) | (u32(ip.octets[1]) << 8) | (u32(ip.octets[2]) << 16) | (u32(ip.octets[3]) << 24);
             if (!mm::CopyToUser(reinterpret_cast<void*>(frame->rdx), &be, sizeof(be)))
             {
                 rv = -14;
@@ -3708,6 +3721,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 KeepAlive,
                 ReuseAddr,
                 TcpNodelay,
+                Timeout,
             } which = Opt::None;
             if (level == kWinSolSocket && name == 0x0008)
                 which = Opt::KeepAlive;
@@ -3715,11 +3729,19 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 which = Opt::ReuseAddr;
             else if (level == kWinIpprotoTcp && name == 0x0001)
                 which = Opt::TcpNodelay;
-            // GAP: other options (SO_LINGER, SO_RCVTIMEO, SO_RCVBUF, SIO_KEEPALIVE_VALS, ...) are accepted and
+            else if (level == kWinSolSocket &&
+                     (name == ::duetos::net::kSocketOptSndTimeo || name == ::duetos::net::kSocketOptRcvTimeo))
+                which = Opt::Timeout;
+            // GAP: other options (SO_LINGER, SO_RCVBUF, SIO_KEEPALIVE_VALS, ...) are accepted and
             // ignored; get returns 0.
             rv = 0;
             if (which == Opt::None)
                 break;
+            if (which == Opt::Timeout)
+            {
+                rv = ::duetos::net::SocketTimeoutOption(idx, set, name, static_cast<u32>(frame->r8));
+                break;
+            }
             if (set)
             {
                 if (which == Opt::KeepAlive)
@@ -4316,6 +4338,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 {
                     idx = i;
                     caller->win32_foreign_threads[idx].in_use = true;
+                    caller->win32_foreign_threads[idx].spawned_child = false;
                     caller->win32_foreign_threads[idx].tid = target_tid;
                     break;
                 }
@@ -4343,8 +4366,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // foreign-thread path is the dangerous one, but gating on
         // the local-only path is harmless (a process can already
         // self-DoS by other means).
+        // Exception: resuming the primary thread of a child the caller spawned
+        // (CreateProcess CREATE_SUSPENDED + ResumeThread) needs no kCapDebug.
         Process* caller = CurrentProcess();
-        if (caller == nullptr || !ProcessHasCap(caller, kCapDebug))
+        const u64 child_tid = num == SYS_THREAD_RESUME ? SpawnedChildThreadTid(caller, frame->rdi) : 0;
+        if (caller == nullptr || (child_tid == 0 && !ProcessHasCap(caller, kCapDebug)))
         {
             if (caller != nullptr)
             {
@@ -4353,13 +4379,13 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = static_cast<u64>(-1);
             return;
         }
-        const u64 target_tid = LookupThreadHandleTid(caller, frame->rdi);
+        const u64 target_tid = child_tid != 0 ? child_tid : LookupThreadHandleTid(caller, frame->rdi);
         if (target_tid == 0)
         {
             frame->rax = static_cast<u64>(-1);
             return;
         }
-        if (ThreadOwnerMayBeDebugged(caller, target_tid) != ThreadOwnerAccess::Allowed)
+        if (ThreadOwnerMayBeDebugged(caller, target_tid, nullptr, child_tid != 0) != ThreadOwnerAccess::Allowed)
         {
             frame->rax = static_cast<u64>(-1);
             return;
@@ -4605,13 +4631,13 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
 
         arch::SerialWrite("[odbg] ");
-        arch::SerialWrite(kbuf);
-        // Append newline if the user string didn't end with one — a
-        // Win32 OutputDebugString call is one "event" so the serial
-        // log should show one line per call.
         u64 len = 0;
         while (len < kSyscallDebugPrintMax && kbuf[len] != '\0')
             ++len;
+        arch::SerialWriteFromTask(kbuf, len);
+        // Append newline if the user string didn't end with one — a
+        // Win32 OutputDebugString call is one "event" so the serial
+        // log should show one line per call.
         if (len == 0 || kbuf[len - 1] != '\n')
             arch::SerialWrite("\n");
 
@@ -4783,7 +4809,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         abuf[n] = '\0';
 
         arch::SerialWrite("[odbgw] ");
-        arch::SerialWrite(abuf);
+        arch::SerialWriteFromTask(abuf, n);
         if (n == 0 || abuf[n - 1] != '\n')
             arch::SerialWrite("\n");
 
@@ -4832,179 +4858,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
         return;
 
     case SYS_WAIT_MULTI:
-    {
-        // rdi = count, rsi = user handle array, rdx = wait_all,
-        // r10 = timeout_ms. v0 polls + yields.
-        const u64 count = frame->rdi;
-        const u64 user_handles_va = frame->rsi;
-        const u64 wait_all = frame->rdx;
-        // Win32 WaitForMultipleObjects' timeout is u32 (DWORD); the
-        // sibling SYS_THREAD_WAIT already masks frame->rsi to 32 bits
-        // for the same reason. Without the mask, a caller passing
-        // u64-max would slip past the `== kInfinite` check and the
-        // downstream `(timeout_ms + 9) / 10` would wrap u64 to a tiny
-        // value, producing an immediate timeout instead of an infinite
-        // wait.
-        const u64 timeout_ms = frame->r10 & 0xFFFFFFFFu;
-
-        if (count == 0 || count > kSyscallWaitMultiMax)
-        {
-            frame->rax = static_cast<u64>(-1); // WAIT_FAILED
-            return;
-        }
-
-        Process* proc = CurrentProcess();
-        if (proc == nullptr)
-        {
-            frame->rax = static_cast<u64>(-1);
-            return;
-        }
-        u64 handles[kSyscallWaitMultiMax];
-        for (u64 i = 0; i < kSyscallWaitMultiMax; ++i)
-            handles[i] = 0;
-        const u64 user_handle_width = proc->user_is_pe32 ? sizeof(u32) : sizeof(u64);
-        for (u64 i = 0; i < count; ++i)
-        {
-            const u64 byte_offset = i * user_handle_width;
-            if (user_handles_va > ~0ULL - byte_offset ||
-                ProcessCopyUserAbiWordFrom(proc, reinterpret_cast<const void*>(user_handles_va + byte_offset),
-                                           &handles[i]) != UserAbiWordStatus::Ok)
-            {
-                frame->rax = static_cast<u64>(-1);
-                return;
-            }
-        }
-
-        // Poll-and-yield loop. Budget: kMaxIterations iterations of
-        // SchedYield for infinite waits, or deadline_ticks for timed
-        // waits. 10 ms per tick means a 100-ms wait is ~10 iters.
-        constexpr u64 kInfinite = 0xFFFFFFFFULL;
-        const u64 now_ticks = sched::SchedNowTicks();
-        const u64 deadline = (timeout_ms == kInfinite) ? u64(-1) : now_ticks + ((timeout_ms + 9) / 10); // 10 ms/tick
-
-        for (;;)
-        {
-            // Poll each handle's signaled state. Supported handle
-            // families:
-            //   * Events (0x300..): query Process.win32_events[slot].signaled
-            //   * Mutexes (0x200..): try a non-blocking acquire
-            //   * Threads (0x400..): signaled iff the task is Dead
-            //   * Anything else: never signaled → contributes FALSE
-            u64 signaled_count = 0;
-            u64 first_signaled = u64(-1);
-            for (u64 i = 0; i < count; ++i)
-            {
-                const u64 h = handles[i];
-                bool sig = false;
-                if (proc != nullptr)
-                {
-                    ipc::Handle ipc_h = ipc::kHandleInvalid;
-                    if (ipc::HandleDecodeTagged(h, Process::kWin32EventBase, &ipc_h))
-                    {
-                        // Look up the KEvent through the unified
-                        // handle table and peek at signaled state.
-                        // Auto-reset: clear only when we're ACTUALLY
-                        // going to wake (handled in the consume
-                        // pass below, after the whole wait is known
-                        // to be satisfied).
-                        ipc::KObject* obj = ipc::HandleTableLookupRef(proc->kobj_handles, ipc_h,
-                                                                      ipc::KObjectType::Event, ipc::kHandleRightWait);
-                        if (obj != nullptr)
-                        {
-                            auto* e = reinterpret_cast<ipc::KEvent*>(obj);
-                            if (ipc::KEventIsSignaled(e))
-                                sig = true;
-                            ipc::KObjectRelease(obj);
-                        }
-                    }
-                    else if (h >= Process::kWin32ThreadBase && h < Process::kWin32ThreadBase + Process::kWin32ThreadCap)
-                    {
-                        // Use the durable completion row instead of
-                        // resolving scheduler state during the wait.
-                        // Spectre v1 nospec — see LookupThreadHandleTid.
-                        const u64 slot = util::MaskedIndex(h - Process::kWin32ThreadBase, Process::kWin32ThreadCap);
-                        bool exited = false;
-                        if (ReadLocalThreadState(proc, slot, nullptr, &exited) && exited)
-                            sig = true;
-                    }
-                    else if (ipc::HandleDecodeTagged(h, Process::kWin32SemaphoreBase, &ipc_h))
-                    {
-                        // Semaphores are signaled iff count > 0.
-                        // Wait-all via poll doesn't consume the
-                        // count — a fully race-free multi-wait is
-                        // a future slice. Look up via the unified
-                        // handle table.
-                        ipc::KObject* obj = ipc::HandleTableLookupRef(
-                            proc->kobj_handles, ipc_h, ipc::KObjectType::Semaphore, ipc::kHandleRightWait);
-                        if (obj != nullptr)
-                        {
-                            auto* s = reinterpret_cast<ipc::KSemaphore*>(obj);
-                            if (ipc::KSemaphoreCount(s) > 0)
-                                sig = true;
-                            ipc::KObjectRelease(obj);
-                        }
-                    }
-                    // Mutex handles: v0 doesn't try-acquire here —
-                    // would need to thread the owner through. Skip
-                    // for now; callers wait on events + threads
-                    // (the common pattern).
-                }
-                if (sig)
-                {
-                    ++signaled_count;
-                    if (first_signaled == u64(-1))
-                        first_signaled = i;
-                }
-            }
-
-            const bool satisfied = (wait_all != 0) ? (signaled_count == count) : (signaled_count > 0);
-            if (satisfied)
-            {
-                // Auto-reset events we're waking on: clear the
-                // signal. For wait-any, only the winning handle;
-                // for wait-all, every auto-reset event in the set.
-                // Manual-reset events stay signaled (Win32 contract)
-                // — `KEventClearAutoReset` is a no-op on those.
-                if (proc != nullptr)
-                {
-                    for (u64 i = 0; i < count; ++i)
-                    {
-                        const u64 h = handles[i];
-                        ipc::Handle ipc_h = ipc::kHandleInvalid;
-                        if (!ipc::HandleDecodeTagged(h, Process::kWin32EventBase, &ipc_h))
-                            continue;
-                        if (wait_all == 0 && i != first_signaled)
-                            continue;
-                        ipc::KObject* obj = ipc::HandleTableLookupRef(proc->kobj_handles, ipc_h,
-                                                                      ipc::KObjectType::Event, ipc::kHandleRightWait);
-                        if (obj != nullptr)
-                        {
-                            auto* e = reinterpret_cast<ipc::KEvent*>(obj);
-                            ipc::KEventClearAutoReset(e);
-                            ipc::KObjectRelease(obj);
-                        }
-                    }
-                }
-                frame->rax = (wait_all != 0) ? 0 : first_signaled; // WAIT_OBJECT_0 + i
-                return;
-            }
-
-            // Check deadline.
-            if (timeout_ms != kInfinite && sched::SchedNowTicks() >= deadline)
-            {
-                frame->rax = 0x102; // WAIT_TIMEOUT
-                return;
-            }
-
-            // Give up a slice. SchedYield if no timeout pressure;
-            // SchedSleepTicks(1) for a timed wait so we don't
-            // re-enter the loop faster than the timer tick.
-            if (timeout_ms == kInfinite)
-                sched::SchedYield();
-            else
-                sched::SchedSleepTicks(1);
-        }
-    }
+        subsystems::win32::DoWaitMulti(frame);
+        return;
 
     case SYS_SLEEP_MS:
     {
@@ -5133,7 +4988,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
             }
             else if (vnode.backend == fs::VfsBackend::DuetFs)
             {
-                const auto dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
+                const auto dev = fs::duetfs::DeviceForMountHandleForGeneration(vnode.duetfs_block_handle,
+                                                                               vnode.expected_block_generation);
                 usize got = 0;
                 if (dev.read != nullptr &&
                     fs::duetfs::duetfs_read_file(&dev, vnode.duetfs_node_id, 0, ktmp, static_cast<usize>(to_copy),
@@ -5326,7 +5182,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
                     }
                     else if (vnode.backend == fs::VfsBackend::DuetFs)
                     {
-                        const auto dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
+                        const auto dev = fs::duetfs::DeviceForMountHandleForGeneration(vnode.duetfs_block_handle,
+                                                                                       vnode.expected_block_generation);
                         usize got = 0;
                         loaded =
                             (dev.read != nullptr &&
@@ -5614,17 +5471,14 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = 0;
             return;
         }
-        u8 bounce[256];
-        u64 done = 0;
-        while (done < len)
+        if (!RandomIsSeeded())
         {
-            const u64 step = (len - done < sizeof(bounce)) ? (len - done) : sizeof(bounce);
-            RandomFillBytes(bounce, step);
-            if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf + done), bounce, step))
-                break; // partial fill on a faulting buffer — report the short count
-            done += step;
+            // GAP: a caller cannot tell that no entropy source was credited yet - revisit when every supported
+            // machine has one; failing here would stop programs that abort without random bytes.
+            KLOG_ONCE_WARN("core/random", "SYS_RANDOM_BYTES served from an unseeded pool");
         }
-        frame->rax = done;
+        // A short count means a faulting buffer or a killed task.
+        frame->rax = RandomFillUser(user_buf, len, sched::SchedCurrentTaskKillPending);
         return;
     }
 
@@ -5851,6 +5705,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             {
                 ::duetos::loader::SxsSource exe_src{};
                 exe_src.volume = proc->sxs_volume;
+                exe_src.mount_incarnation = proc->sxs_mount_incarnation;
                 exe_src.valid = true;
                 u64 di = 0;
                 for (; proc->sxs_dir[di] != '\0' && di + 1 < sizeof(exe_src.dir); ++di)
@@ -5883,6 +5738,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 auto* staged = static_cast<DllImage*>(mm::KMalloc(sizeof(DllImage) * Process::kDllImageCap));
                 if (staged == nullptr)
                 {
+                    (void)sched::SetCurrentTaskWin32LastError(8); // ERROR_NOT_ENOUGH_MEMORY
                     frame->rax = 0;
                     return;
                 }
@@ -5900,7 +5756,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
                         staged[i] = proc->dll_images[i];
                 }
                 u64 staged_count = first_new_image;
-                const ::duetos::loader::DllSet set{staged, &staged_count, Process::kDllImageCap};
+                auto failure = ::duetos::loader::SxsLoadFailure::None;
+                const ::duetos::loader::DllSet set{
+                    staged, &staged_count, Process::kDllImageCap, {proc->pe_image_base, proc->pe_image_size}, &failure};
                 const u64 base = (!has_subdir || subdir_in_src)
                                      ? ::duetos::loader::SxsLoadNamed(src, kname, proc->as, set)
                                      : ::duetos::loader::SxsLoadNamed(exe_src, raw_path, proc->as, set);
@@ -5967,6 +5825,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                         arch::SerialWrite("[dll-load] side-by-side import bind FAIL name=\"");
                         arch::SerialWrite(has_subdir ? raw_path : kname);
                         arch::SerialWrite("\"\n");
+                        (void)sched::SetCurrentTaskWin32LastError(127); // ERROR_PROC_NOT_FOUND
                         frame->rax = 0;
                         return;
                     }
@@ -6013,6 +5872,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                                 PeRollbackRuntimeDllTls(proc, bad);
                             (void)DllUnload(proc->as, bad);
                         }
+                        (void)sched::SetCurrentTaskWin32LastError(8); // ERROR_NOT_ENOUGH_MEMORY
                         frame->rax = 0;
                         return;
                     }
@@ -6026,6 +5886,18 @@ void SyscallDispatch(arch::TrapFrame* frame)
                     arch::SerialWriteHex(base);
                     arch::SerialWrite("\n");
                     frame->rax = base;
+                    return;
+                }
+                // Found but not loadable: that is not a miss.
+                if (failure != ::duetos::loader::SxsLoadFailure::None)
+                {
+                    const bool no_base = failure == ::duetos::loader::SxsLoadFailure::NoBase;
+                    arch::SerialWrite(no_base ? "[dll-load] no room in the address space (side-by-side) name=\""
+                                              : "[dll-load] DllLoad FAIL (side-by-side) name=\"");
+                    arch::SerialWrite(has_subdir ? raw_path : kname);
+                    arch::SerialWrite("\"\n");
+                    (void)sched::SetCurrentTaskWin32LastError(::duetos::loader::SxsLoadError(failure));
+                    frame->rax = 0;
                     return;
                 }
             }
@@ -6085,11 +5957,6 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
 
-        // Pick an ASLR delta avoiding overlap with already-loaded
-        // DLLs in the process. Mirrors the same loop in spawn.cpp's
-        // preload path. The check uses `dll_images[]` directly
-        // because ProcessRegisterDllImage just appends to that
-        // array.
         const u8* bytes = n->file_bytes;
         const u64 len = n->file_size;
         // A-S13: the /lib copy is bound by the host's Exploit Guard rule too,
@@ -6108,46 +5975,33 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = 0;
             return;
         }
-        const bool dyn = PeIsDynamicBase(bytes, len);
-        const u64 want_size = PeImageSizeOf(bytes, len);
-        const u64 want_pref = PePreferredBaseOf(bytes, len);
-        u64 aslr_delta = 0;
-        constexpr u32 kMaxRolls = 32;
-        for (u32 attempt = 0; attempt < kMaxRolls; ++attempt)
+        // /lib holds 64-bit DLLs: none of them can run in a PE32 process.
+        if (PeIsPe32(bytes, len) != proc->user_is_pe32)
         {
-            const u64 entropy = RandomU64();
-            const u64 trial = dyn ? (entropy & 0xFF) * 4096ULL : 0ULL;
-            if (want_size == 0 || want_pref == 0)
-            {
-                aslr_delta = trial;
-                break;
-            }
-            const u64 trial_base = want_pref + trial;
-            bool collides = false;
-            for (u64 j = 0; j < proc->dll_image_count; ++j)
-            {
-                const u64 a_start = proc->dll_images[j].base_va;
-                const u64 a_end = a_start + proc->dll_images[j].size;
-                if (a_start < trial_base + want_size && trial_base < a_end)
-                {
-                    collides = true;
-                    break;
-                }
-            }
-            if (collides && dyn && attempt + 1 < kMaxRolls)
-                continue;
-            aslr_delta = trial;
-            break;
+            arch::SerialWrite("[dll-load] wrong bitness path=\"");
+            arch::SerialWrite(kpath);
+            arch::SerialWrite("\"\n");
+            constexpr u32 kErrorBadExeFormat = 193;
+            (void)sched::SetCurrentTaskWin32LastError(kErrorBadExeFormat);
+            frame->rax = 0;
+            return;
         }
-
-        DllLoadResult dl = DllLoad(bytes, len, proc->as, aslr_delta);
+        // dll_images[] is stable here: loads and unloads hold dll_load_lock.
+        DllPlacement placed =
+            DllLoadAtFreeBase(bytes, len, proc->as, proc->dll_images, proc->dll_image_count,
+                              {proc->pe_image_base, proc->pe_image_size}, ::duetos::loader::kDllRollBuiltin);
+        DllLoadResult& dl = placed.load;
         if (dl.status != DllLoadStatus::Ok)
         {
             arch::SerialWrite("[dll-load] DllLoad FAIL status=");
             arch::SerialWrite(DllLoadStatusName(dl.status));
-            arch::SerialWrite(" path=\"");
+            arch::SerialWrite(placed.no_base ? " reason=no free base path=\"" : " path=\"");
             arch::SerialWrite(kpath);
             arch::SerialWrite("\"\n");
+            constexpr u32 kErrorNotEnoughMemory = 8;
+            constexpr u32 kErrorBadExeFormat = 193;
+            (void)sched::SetCurrentTaskWin32LastError(dl.status == DllLoadStatus::MapFailed ? kErrorNotEnoughMemory
+                                                                                            : kErrorBadExeFormat);
             frame->rax = 0;
             return;
         }
@@ -6163,6 +6017,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             arch::SerialWrite("[dll-load] import bind FAIL path=\"");
             arch::SerialWrite(kpath);
             arch::SerialWrite("\"\n");
+            (void)sched::SetCurrentTaskWin32LastError(127); // ERROR_PROC_NOT_FOUND
             frame->rax = 0;
             return;
         }
@@ -6172,6 +6027,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             arch::SerialWrite("[dll-load] static-TLS setup FAIL path=\"");
             arch::SerialWrite(kpath);
             arch::SerialWrite("\"\n");
+            (void)sched::SetCurrentTaskWin32LastError(8); // ERROR_NOT_ENOUGH_MEMORY
             frame->rax = 0;
             return;
         }
@@ -6188,6 +6044,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             arch::SerialWrite("[dll-load] image-table FULL pid=");
             arch::SerialWriteHex(proc->pid);
             arch::SerialWrite("\n");
+            (void)sched::SetCurrentTaskWin32LastError(8); // ERROR_NOT_ENOUGH_MEMORY
             frame->rax = 0;
             return;
         }
@@ -6204,7 +6061,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         arch::SerialWrite(" size=");
         arch::SerialWriteHex(dl.image.size);
         arch::SerialWrite(" aslr_delta=");
-        arch::SerialWriteHex(aslr_delta);
+        arch::SerialWriteHex(placed.delta);
         arch::SerialWrite("\n");
         frame->rax = dl.image.base_va;
         return;

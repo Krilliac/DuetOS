@@ -10,8 +10,8 @@
  * every interface NetStackInit has bound, with index, MAC, IPv4,
  * bound state, per-iface RX/TX counters and firewall drops, plus
  * the most recent DHCP lease (gateway / DNS / lease seconds) and
- * a Wi-Fi scan band. Refresh is driven by the ui-ticker's compose
- * cadence — same pattern as the clock window.
+ * a Wi-Fi scan band. The window asks for a 1 s repaint with
+ * WindowSetRepaintPeriod — same pattern as the clock window.
  *
  * Pass D chrome: AppToolbar with one AppButton (RFRSH) plus two
  * AppLabels (header "NETWORK STATUS", footer hint). The multi-

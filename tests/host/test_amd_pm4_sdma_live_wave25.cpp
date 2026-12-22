@@ -363,6 +363,15 @@ struct MmioWriteEvent
     u32 value = 0u;
 };
 
+// Literal BAR5 byte offsets, (GC seg0 + dword) * 4, the same on GFX9 and GFX10
+// (Linux v6.12 gc_9_0_offset.h, gc_10_1_0_offset.h). Not the driver's constants:
+// a fake keyed on those agrees with any mistake in them.
+constexpr u64 kHwCpRb0Base = 0xC100u;
+constexpr u64 kHwCpRb0Cntl = 0xC104u;
+constexpr u64 kHwCpRb0BaseHi = 0xC2C4u;
+constexpr u64 kHwCpRb0Rptr = 0x8700u;
+constexpr u64 kHwCpRb0Wptr = 0xC150u;
+
 struct RecordingMmioBank
 {
     u32 read_count = 0u;
@@ -380,15 +389,15 @@ struct RecordingMmioBank
         ++self->read_count;
         switch (offset)
         {
-        case kAmdRegCpRb0Base:
+        case kHwCpRb0Base:
             return self->cp_rb0_base;
-        case kAmdRegCpRb0BaseHi:
+        case kHwCpRb0BaseHi:
             return self->cp_rb0_base_hi;
-        case kAmdRegCpRb0Cntl:
+        case kHwCpRb0Cntl:
             return self->cp_rb0_cntl;
-        case kAmdRegCpRb0Rptr:
+        case kHwCpRb0Rptr:
             return self->cp_rb0_rptr;
-        case kAmdRegCpRb0Wptr:
+        case kHwCpRb0Wptr:
             return self->cp_rb0_wptr;
         default:
             return 0u;
@@ -402,19 +411,19 @@ struct RecordingMmioBank
         self->writes.push_back(MmioWriteEvent{offset, value});
         switch (offset)
         {
-        case kAmdRegCpRb0Base:
+        case kHwCpRb0Base:
             self->cp_rb0_base = value;
             break;
-        case kAmdRegCpRb0BaseHi:
+        case kHwCpRb0BaseHi:
             self->cp_rb0_base_hi = value;
             break;
-        case kAmdRegCpRb0Cntl:
+        case kHwCpRb0Cntl:
             self->cp_rb0_cntl = value;
             break;
-        case kAmdRegCpRb0Rptr:
+        case kHwCpRb0Rptr:
             self->cp_rb0_rptr = value;
             break;
-        case kAmdRegCpRb0Wptr:
+        case kHwCpRb0Wptr:
             self->cp_rb0_wptr = value;
             break;
         default:
@@ -597,7 +606,7 @@ void TestGfx9Gfx10Gfx103LivePm4SubmitAndWraparound()
         for (u32 i = 0u; i < 5u; ++i)
             EXPECT_EQ(ring[i], expected_wd.dw[i]);
         EXPECT_EQ(bank.cp_rb0_wptr, 5u);
-        EXPECT_EQ(bank.writes.back().offset, kAmdRegCpRb0Wptr);
+        EXPECT_EQ(bank.writes.back().offset, kHwCpRb0Wptr);
         EXPECT_EQ(bank.writes.back().value, 5u);
         EXPECT_EQ(amd::GetCommandRingState().wptr_shadow, 5u);
 
@@ -612,7 +621,7 @@ void TestGfx9Gfx10Gfx103LivePm4SubmitAndWraparound()
             EXPECT_EQ(ring[5u + i], expected_rel.dw[i]);
         EXPECT_EQ(ring[12], EncodePm4Nop());
         EXPECT_EQ(bank.cp_rb0_wptr, 13u);
-        EXPECT_EQ(bank.writes.back().offset, kAmdRegCpRb0Wptr);
+        EXPECT_EQ(bank.writes.back().offset, kHwCpRb0Wptr);
         EXPECT_EQ(bank.writes.back().value, 13u);
 
         const AmdCommandRingState st1 = amd::GetCommandRingState();
@@ -662,7 +671,7 @@ void TestGfx9Gfx10Gfx103LivePm4SubmitAndWraparound()
             EXPECT_EQ(ring[i], wrap_rel.dw[i]);
         EXPECT_EQ(ring[7], EncodePm4Nop());
         EXPECT_EQ(bank.cp_rb0_wptr, 8u);
-        EXPECT_EQ(bank.writes.back().offset, kAmdRegCpRb0Wptr);
+        EXPECT_EQ(bank.writes.back().offset, kHwCpRb0Wptr);
         EXPECT_EQ(bank.writes.back().value, 8u);
 
         const AmdCommandRingState st_wrap = amd::GetCommandRingState();
@@ -978,7 +987,7 @@ void TestIpDiscoveryRingPlanSummaryAndUcodePostInit()
         constexpr u64 kBar5Size = 512ULL * 1024ULL;
         g_mock.bar5_phys = 0xFCA00000ULL;
         StoreLe32(g_mock.bar5_mem + kAmdRegGrbmStatus, 0x40000000u);
-        StoreLe32(g_mock.bar5_mem + kAmdRegRlcGpmStat, 0x00000001u);
+        StoreLe32(g_mock.bar5_mem + AmdRlcGpmStatOffset(AmdAsicGen::Gfx10_3), 0x00000001u);
 
         const std::vector<SyntheticDieSpec> rx9060_dies = {
             SyntheticDieSpec{0u,
@@ -1058,7 +1067,7 @@ void TestIpDiscoveryRingPlanSummaryAndUcodePostInit()
         constexpr u64 kBar5Size = 1024ULL * 1024ULL;
         g_mock.bar5_phys = 0xFAA00000ULL;
         StoreLe32(g_mock.bar5_mem + kAmdRegGrbmStatus, 0x40000000u);
-        StoreLe32(g_mock.bar5_mem + kAmdRegRlcGpmStat, 0x00000001u);
+        StoreLe32(g_mock.bar5_mem + AmdRlcGpmStatOffset(AmdAsicGen::Gfx10_3), 0x00000001u);
 
         const std::vector<SyntheticDieSpec> navi21_dies = {
             SyntheticDieSpec{0u,

@@ -102,19 +102,30 @@ class SocketOwnershipDnsReceiptContract(unittest.TestCase):
 
     def test_dns_callers_use_their_own_receipt(self) -> None:
         resolve = case_body(self.block, "kSockOpResolveA")
-        self.assertIn("NetDnsQueryA(iface_index, config.dns, host, caller_pid, &receipt)", resolve)
-        self.assertIn("NetDnsResultRead(receipt)", resolve)
-        receiptless_read = re.compile(r"NetDnsResultRead\(\s*\)")
-        receiptless_query = re.compile(r"NetDnsQueryA\([^;()]*(\([^;()]*\)[^;()]*)*\)")
+        self.assertRegex(resolve, r"NetDnsResolveA\(iface_index, config\.dns, host, caller_pid,")
+        blocking = read("net/dns_resolve.cpp")
+        self.assertIn("NetDnsQueryRouted(iface_index, resolver_ip, name, owner, route, &receipt)", blocking)
+        self.assertIn("NetDnsResultWait(receipt, ", blocking)
+        receiptless_read = re.compile(r"NetDnsResult(?:Read|Wait)\(\s*\)")
+        receiptless_query = re.compile(r"NetDnsQuery(?:A|Routed)\([^;()]*(\([^;()]*\)[^;()]*)*\)")
         for rel in (
             "syscall/syscall.cpp",
+            "net/dns_resolve.cpp",
             "shell/shell_network.cpp",
             "shell/shell_wget.cpp",
             "net/net_smoke.cpp",
             "net/tls_revocation_net.cpp",
             "apps/browser.cpp",
+            "shell/shell_resolver.cpp",
         ):
             src = read(rel)
+            # Whoever takes a receipt gives its place in the shared table back, on every way out.
+            receipts = re.findall(r"DnsQueryReceipt (\w+) = [\w:]*kInvalidDnsQueryReceipt;", src)
+            # The system call leaves its lookup to NetDnsResolveA; a direct one there needs a receipt like any other.
+            if receiptless_query.search(src):
+                self.assertTrue(receipts, rel)
+            for name in receipts:
+                self.assertRegex(src, rf"DnsQueryHold \w+\({name}\);", rel)
             self.assertIsNone(receiptless_read.search(src), rel)
             for call in receiptless_query.finditer(src):
                 self.assertIn("&", call.group(0), f"{rel}: receipt-less {call.group(0)}")
@@ -128,7 +139,7 @@ class SocketOwnershipDnsReceiptContract(unittest.TestCase):
             text = path.read_text(encoding="utf-8", errors="replace")
             self.assertIsNone(receiptless_read.search(text), f"{path.relative_to(ROOT)}: NetDnsResultRead()")
         # Every declaration/definition of the pair in the stack takes a receipt.
-        decl_query = re.compile(r"^bool NetDnsQueryA\(([^;{]*)\)\s*[;{]", re.M)
+        decl_query = re.compile(r"^bool NetDnsQuery(?:A|Routed)\(([^;{]*)\)\s*[;{]", re.M)
         decl_read = re.compile(r"^DnsResult NetDnsResultRead\(([^;{()]*)\)\s*[;{]", re.M)
         for rel in ("net/stack.h", "net/stack.cpp"):
             src = read(rel)

@@ -5,15 +5,13 @@ screendumps every meaningful state into EXPLORE_SHOT_DIR for vision
 grading. Never asserts PASS. Invoked: explore-app-driver.py <MON_SOCK> <SERIAL_LOG>.
 
 Launch mechanisms (EXPLORE_LAUNCH):
-  startmenu  (default) keyboard-navigate the built-in Start menu. Works
-             for EVERY registered app — the menu is the launch surface
-             of record. The kernel start menu (kernel/core/boot_tasks.cpp)
-             is a nested submenu structure opened with Ctrl+Esc; arrow
-             keys move the highlight (wrapping, skipping separators /
-             disabled rows), Right opens a submenu, Enter activates. Pure
-             sendkey, no pixel-clicking menu rows -> far more robust than
-             pointer targeting of menu geometry. See LAUNCH_NAV for the
-             per-app root/submenu/row coordinates.
+  startmenu  (default) open the Start menu with Ctrl+Esc, type the app's
+             name into its search field and press Enter. Works for EVERY
+             registered app: the Duet start menu
+             (kernel/drivers/video/duet_start_menu_core.h) searches the
+             Quick Launcher catalog, focuses the field on open and ranks
+             an exact title first. Pure sendkey, no pixel-clicking. See
+             LAUNCH_QUERY for the text typed per app.
   icon       double-click one of the 4 desktop icons registered in the
              2x2 row-major grid (boot_bringup.cpp + desktop_icons.cpp):
                0 Task Manager (62, 66)   1 Kernel Log (158, 66)
@@ -37,61 +35,37 @@ KEYS = os.environ.get("EXPLORE_KEYS", "t,e,s,t")
 
 SCRW, SCRH = 1024, 768
 
-# Start-menu navigation map. Each app -> (root_steps, submenu_steps),
-# both counted in DOWN presses among *activatable* rows (the kernel's
-# MenuMoveHover skips separators + disabled rows, so these are stable
-# regardless of separator placement). Root rows, in order
-# (kernel/core/boot_tasks.cpp StartMenuRebuildAndOpen):
-#   0 APPS  1 UTILITIES  2 SYSTEM  3 USER APPS  (sep)  SCREENSHOT  POWER
-# USER APPS (row 3) is activatable whenever the /APPS scan found at least
-# one shortcut. StartMenuAppsScan plants APPS/SAMPLE.MNF, so in practice
-# USER APPS IS activatable (F-003) and the activatable order is:
-#   0 APPS  1 UTILITIES  2 SYSTEM  3 USER APPS  4 SCREENSHOT  5 POWER
-# Crucially USER APPS sits AFTER SYSTEM, so SYSTEM stays activatable
-# index 2 either way — the SYSTEM root_steps below are correct as-is.
-# (If a future layout moves USER APPS before SYSTEM, bump those to 3.)
-# After Ctrl+Esc the menu auto-hovers row 0; after Right the submenu
-# auto-hovers its row 0. So the sequence is:
-#   ctrl-esc, down*root_steps, right, down*submenu_steps, ret
-# APPS submenu (activatable rows):
-#   0 CALCULATOR 1 NOTEPAD 2 FILES 3 CLOCK 4 CALENDAR 5 BROWSER
-#   6 IMAGE VIEWER 7 GFX DEMO 8 ABOUT 9 HELP
-# UTILITIES submenu:
-#   0 HEX VIEWER 1 CHARACTER MAP 2 TERMINAL
-# SYSTEM submenu (activatable rows; separators skipped):
-#   0 SETTINGS 1 TASK MANAGER 2 SYSTEM MONITOR 3 KERNEL LOG
-#   4 NOTIFICATIONS 5 NETWORK STATUS 6 DEVICE MANAGER 7 FIREWALL
-#   8 DEBUGGER 9 CYCLE WINDOWS 10 SWITCH TO TTY
-LAUNCH_NAV = {
-    # APPS submenu (root_steps=0)
-    "calculator": (0, 0),
-    "notes":      (0, 1),
-    "notepad":    (0, 1),
-    "files":      (0, 2),
-    "clock":      (0, 3),
-    "calendar":   (0, 4),
-    "browser":    (0, 5),
-    "imageview":  (0, 6),
-    "gfxdemo":    (0, 7),
-    "about":      (0, 8),
-    "help":       (0, 9),
-    # UTILITIES submenu (root_steps=1)
-    "hexview":    (1, 0),
-    "charmap":    (1, 1),
-    "terminal":   (1, 2),
-    # SYSTEM submenu (root_steps=2)
-    "settings":   (2, 0),
-    "taskman":    (2, 1),
-    "taskmanager":(2, 1),
-    "sysmon":     (2, 2),
-    "logview":    (2, 3),
-    "notify_center": (2, 4),
-    "notifycenter":  (2, 4),
-    "netstatus":  (2, 5),
-    "devicemgr":  (2, 6),
-    "firewall":   (2, 7),
-    "dbg":        (2, 8),
-    "debugger":   (2, 8),
+# Text typed into the Start menu's search field per EXPLORE_APP value. Each
+# is the app's exact title in kQuickLaunchBuiltInApps
+# (kernel/drivers/video/quick_launcher_index.h), lower-cased: an exact
+# title scores highest, so Enter launches it.
+LAUNCH_QUERY = {
+    "calculator": "calculator",
+    "notes":      "notes",
+    "notepad":    "notes",
+    "files":      "files",
+    "clock":      "clock",
+    "calendar":   "calendar",
+    "browser":    "browser",
+    "imageview":  "image viewer",
+    "gfxdemo":    "gfx demo",
+    "about":      "about duetos",
+    "help":       "help",
+    "hexview":    "hex viewer",
+    "charmap":    "character map",
+    "terminal":   "terminal",
+    "settings":   "settings",
+    "taskman":    "task manager",
+    "taskmanager":"task manager",
+    "sysmon":     "system monitor",
+    "logview":    "kernel log",
+    "notify_center": "notifications",
+    "notifycenter":  "notifications",
+    "netstatus":  "network status",
+    "devicemgr":  "device manager",
+    "firewall":   "firewall",
+    "dbg":        "duetos debugger",
+    "debugger":   "duetos debugger",
 }
 
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -154,19 +128,18 @@ def shot(name):
 def launch_icon():
     double_click(ICON_X, ICON_Y)
 
+def type_text(text):
+    for ch in text:
+        hmp("sendkey spc" if ch == " " else f"sendkey {ch}"); time.sleep(0.09)
+
 def launch_startmenu():
-    nav = LAUNCH_NAV.get(APP)
-    if nav is None:
-        print(f"WARN no start-menu nav entry for {APP}; falling back to icon", flush=True)
+    query = LAUNCH_QUERY.get(APP)
+    if query is None:
+        print(f"WARN no start-menu query for {APP}; falling back to icon", flush=True)
         launch_icon(); return
-    root_steps, sub_steps = nav
-    # Ctrl+Esc toggles the start menu; the kernel auto-hovers root row 0.
+    # Ctrl+Esc opens the start menu with its search field focused.
     key("ctrl-esc"); time.sleep(0.4); shot("menu")
-    if root_steps:
-        key("down", root_steps)
-    key("right"); time.sleep(0.5); shot("submenu")
-    if sub_steps:
-        key("down", sub_steps)
+    type_text(query); time.sleep(0.5); shot("search")
     key("ret")
 
 drain()

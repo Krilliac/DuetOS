@@ -30,8 +30,10 @@
 //   - switch-user on a locked gate ends a local session and re-opens in the
 //     locked gate's own mode; under a COM1 session it is refused, the gate
 //     stays locked to the same user and its status line says why;
-//   - LoginLock and LoginReopenGate (shell `logout`) raise the gate in the
-//     display's mode, not the stored one.
+//   - LoginLock and LoginReopenGate (shell `logout`) raise the GUI gate on
+//     every screen, text mode included (its console holds what the session
+//     typed, and the TTY gate would only append to it), whatever the stored
+//     mode; the TTY gate only without a screen.
 //
 // Reuses the host stubs of test_auth_persist_wave22.cpp; its main() is
 // compiled out by DUETOS_W2G_AUTH_WINDOW_TEST.
@@ -73,6 +75,11 @@ DisplayMode g_gl_display = DisplayMode::Desktop;
 DisplayMode GetDisplayMode()
 {
     return g_gl_display;
+}
+bool g_gl_have_screen = true;
+bool FramebufferAvailable()
+{
+    return g_gl_have_screen;
 }
 
 std::string g_gl_toast;
@@ -238,6 +245,7 @@ void ResetWithAccounts()
     gl_shim::g_login = {}; // no gate shown yet: stored mode is the zero value, Tty
     gl_shim::g_repaints = 0;
     duetos::drivers::video::g_gl_display = duetos::drivers::video::DisplayMode::Desktop;
+    duetos::drivers::video::g_gl_have_screen = true;
     duetos::drivers::video::g_gl_toasts = 0;
     duetos::drivers::video::g_gl_toast.clear();
 }
@@ -396,7 +404,7 @@ void TestNoSessionCheckNeverEndsALateLogin()
 }
 
 // Lock the screen under a session opened on `console` with the display in
-// `display`; the lock goes up in the display's mode.
+// `display`.
 void LockUnder(AuthChannel console, duetos::drivers::video::DisplayMode display)
 {
     using namespace duetos::core;
@@ -410,7 +418,7 @@ void LockUnder(AuthChannel console, duetos::drivers::video::DisplayMode display)
     g_gl_gate_raises = 0;
 }
 
-void TestLockFollowsTheDisplay()
+void TestLockCoversEveryScreen()
 {
     using namespace duetos::core;
     using duetos::drivers::video::DisplayMode;
@@ -419,12 +427,12 @@ void TestLockFollowsTheDisplay()
     LockUnder(AuthChannel::Local, DisplayMode::Desktop);
     EXPECT_TRUE(g_gl_gate_mode == LoginMode::Gui);
     LockUnder(AuthChannel::Local, DisplayMode::Tty);
-    EXPECT_TRUE(g_gl_gate_mode == LoginMode::Tty);
+    EXPECT_TRUE(g_gl_gate_mode == LoginMode::Gui);
 }
 
-// Shell `logout` re-opens through LoginReopenGate: the display's mode, even
-// when the stored mode is the zero value Tty (autologin boot).
-void TestReopenGateFollowsTheDisplay()
+// Shell `logout` re-opens through LoginReopenGate: the same choice, even when
+// the stored mode is the zero value Tty (autologin boot).
+void TestReopenGateCoversEveryScreen()
 {
     using namespace duetos::core;
     using duetos::drivers::video::DisplayMode;
@@ -437,6 +445,13 @@ void TestReopenGateFollowsTheDisplay()
 
     ResetWithAccounts();
     duetos::drivers::video::g_gl_display = DisplayMode::Tty;
+    gl_shim::LoginReopenGate();
+    EXPECT_EQ(g_gl_gate_raises, 1u);
+    EXPECT_TRUE(g_gl_gate_mode == LoginMode::Gui);
+
+    ResetWithAccounts();
+    duetos::drivers::video::g_gl_display = DisplayMode::Tty;
+    duetos::drivers::video::g_gl_have_screen = false;
     gl_shim::g_login.mode = LoginMode::Gui;
     gl_shim::LoginReopenGate();
     EXPECT_EQ(g_gl_gate_raises, 1u);
@@ -539,8 +554,8 @@ int main()
 #if defined(GL_HAVE_DESKTOP_LOGOUT)
     TestSessionOpenedAfterCheckSurvives();
     TestNoSessionCheckNeverEndsALateLogin();
-    TestLockFollowsTheDisplay();
-    TestReopenGateFollowsTheDisplay();
+    TestLockCoversEveryScreen();
+    TestReopenGateCoversEveryScreen();
     TestSwitchUserEndsLocalSessionInTheLockedGatesMode();
     TestSwitchUserRefusedForCom1Session();
     TestSwitchUserIgnoredFromRemoteLine();

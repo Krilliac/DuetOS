@@ -31,14 +31,14 @@ single-volume write-heavy profile warrants it.
 
 ## Capability / Privilege Surface
 
-FAT32 writes are gated by `kCapFsWrite` and reads by `kCapFsRead`.
-The gate is enforced in the **syscall layer**, not in `kernel/fs/`:
-the Linux ABI checks it in
-`kernel/subsystems/linux/syscall_io.cpp`,
-`kernel/subsystems/linux/syscall_fs_mut.cpp`, and
-`kernel/subsystems/linux/syscall_file.cpp`; the Win32 ABI gates it
-centrally through `SyscallGate` (`cap_table.def`). The FS backend
-trusts that the gate already ran. See
+FAT32 access is gated in the **syscall layer**, not in `kernel/fs/`; the
+FS backend trusts that the gate already ran. The Linux ABI checks it in
+`kernel/subsystems/linux/syscall_io.cpp`, `syscall_fs_mut.cpp` and
+`syscall_file.cpp`. For Win32, `SYS_FILE_OPEN` checks `kCapFsRead` and
+`SYS_FILE_UNLINK` checks `kCapFsWrite` in the handler, `SYS_FILE_WRITE`
+checks `kCapFsWrite` in the file router, `SYS_FILE_READ` has no
+capability check (the open handle is the authority), and the other file
+calls are rows in `cap_table.def` checked by `SyscallGate`. See
 [`security/Capabilities.md`](../security/Capabilities.md).
 
 ### System-reserved paths (enforced inside the mutators)
@@ -78,8 +78,8 @@ identity in a reserved root file, `SYSVOL.DAT` (64 bytes: magic, roles
 System / Esp, identity kind, partition GUID, a random install id shared by
 the ESP and system volume of one install, CRC32). The system volume is the
 one writable owned non-RAM volume whose record names its own GPT partition
-GUID. Probe order and removable vs fixed play no part: DuetOS may run from
-USB.
+GUID. Probe order plays no part. Only fixed, non-USB disks present at boot
+can hold the system volume; a volume on USB is treated as foreign.
 
 A selection, from the records or by legacy adoption, is only made at the
 end of a probe-all pass, which sees every registered block device. A single
@@ -117,11 +117,12 @@ selection (`SystemVolumeFreezeSelection`) and becomes the hotplug watcher
 - Every second (`kSystemVolumeHotplugPollTicks`) the watcher compares the
   non-RAM block registry fingerprint (handles plus generations) and, when it
   moved, runs `SystemVolumeLateStoragePass` under the storage-pass mutex: a
-  GPT probe of new whole disks, then `Fat32ProbeNewBlockDevices`. A
-  re-attached NVMe / AHCI disk or a USB stick gets its partition views and
-  FAT32 volumes.
-- GAP: those volumes are not mounted under `/disk/N`; the VFS mount table has
-  no lock, so a background mount would race boot-time readers.
+  GPT probe of new whole disks, then `Fat32ProbeNewBlockDevices`. A disk or
+  stick attached later gets its partition views, but its FAT32 volumes are
+  refused as foreign, even on a re-attached DuetOS disk. Mount them
+  read-only with `mount -t fat32`.
+- GAP: those volumes are not mounted under `/disk/N`; the hot-plug
+  auto-mount policy (including `/disk/N` slot naming) is not wired.
 
 Host tests: `TestFrozenSelectionAfterSettle` in
 `tests/host/test_system_volume_w2r.cpp` and the
@@ -166,7 +167,9 @@ A selection never moves to another volume.
   its own record that is alone at the probe-all pass is selected until the
   real install's disk is probed; then the contradiction revokes it. Like
   the legacy trust window, sealing slice 4 closes this.
-- **Non-GPT media** (whole-device FAT32; there is no MBR partition parser):
+- **MBR partitions** are never candidates: their views are read-only
+  ([GPT](GPT.md), "MBR disks"), and a candidate must be writable.
+- **Media without a partition table** (whole-device FAT32):
   the record's install id is the only distinguishing value. Copying
   `SYSVOL.DAT` to another such stick forges it, and selection then turns
   ambiguous and picks nothing.
@@ -258,8 +261,9 @@ filenames from a corrupted directory.
 ## Cluster Walking
 
 Cluster chains are walked through the FAT (file allocation table) one
-link at a time, through a per-volume single-sector FAT cache
-(`internal::ReadFatLink`, `kernel/fs/fat32.cpp`). A link read has three
+link at a time, through a per-volume cache of one 4 KiB FAT window, 1024
+links (`internal::ReadFatLink`, `kernel/fs/fat32.cpp`; when the window cannot be
+read, the one sector that holds the link is tried alone). A link read has three
 outcomes: `Next` (a data cluster inside the volume), `End` (an
 end-of-chain mark, 0x0FFFFFF8..0x0FFFFFFF) and `Error`. `Error` covers a
 failed FAT sector read, a source cluster that is not a data cluster, and
@@ -298,14 +302,119 @@ each row above (the run-reservation row through create only, not mkdir or
 rename), and for the reserved gate with `/boot` records planted past the
 64th cluster of `/boot` and of the root.
 
+## Cluster size
+
+Clusters from 512 bytes to 64 KiB are supported. `Fat32Format` picks 512
+bytes up to 260 MiB, 4 KiB up to 8 GiB, 8 KiB up to 16 GiB, 16 KiB up to
+32 GiB and 32 KiB above that, like Windows and mkfs.fat.
+
+The per-volume scratch is 4 KiB (`kScratchBytes`): one sector always fits, a
+cluster may not. **Never move cluster contents by `sectors_per_cluster`.**
+Every path that touches them takes `ClusterPiece`s, which cannot be larger
+than the buffer in use by construction (`NextClusterPiece`, `fat32_geometry.h`):
+
+| Path | Helper |
+|---|---|
+| `Fat32ReadFile`, `Fat32ReadAt`, `Fat32ReadFileStream` | `ReadChain` (runs, see below) |
+| `WalkDirChainFrom`, `SystemVolumeLookupRootFile` | `ReadClusterPiece` (reads only the sectors asked for) |
+| create, append, `Fat32WriteInPlace`, `Fat32WriteAtPath` | `StoreRun` / `StoreInChain` (runs, see below) |
+| new directory clusters | `ZeroCluster` |
+| FAT links, directory records, the clean bit | one sector at a time |
+
+Until 2026-12 the mount path refused any cluster over 4 KiB while the
+formatter already chose larger ones, so an install to a disk over about
+8.5 GiB erased the disk and then stopped with `SystemFormatFailed`.
+`Fat32Format` now applies the mount path's own geometry check before its first
+write and refuses a device whose sector size is not 512 bytes (GAP: 4Kn
+disks), so it never destroys a disk it cannot use.
+
+A directory holds at most 65536 records (2 MiB): 512 clusters of 4 KiB, but
+only 64 of 32 KiB or 32 of 64 KiB. `ReserveRunInDir` reports a directory of
+that size full instead of growing it, because every walk of a longer one
+fails and would hide all of its entries. The strict root lookup stops after 64
+clusters of any size.
+
+GAP: `AllocateFreeCluster` looks at the first 1,000,000 clusters only
+(`kFat32AllocScanHardCap`), so a volume with more reports "full" early (about
+3.8 GiB in on an 8 GiB volume with 4 KiB clusters).
+
+Host test: `test_fat32_large_clusters` formats, mounts and uses sparse 4, 16,
+20 and 64 GiB disks (4 to 64 KiB clusters) and checks the result with its own
+reader of the format; its scratch is a 4 KiB heap block, so ASan traps any
+overrun. `test_fat32_geometry` walks `NextClusterPiece` over every sector and
+cluster size. `tools/test/installer-uefi-boot-smoke.sh` installs to a sparse
+20 GiB disk.
+
+## Runs: one command for adjacent clusters
+
+File data goes through a `StagingBuffer` (`fat32_internal.h`): the 4 KiB scratch
+for a transfer that fits, else one heap block of up to 64 KiB (`kRunBytes`) for
+the length of the call. A run is at most `kMaxRunClusters` (16384) clusters, so
+it stays below 4 GiB, which the 32-bit byte count of a piece requires. Caller memory is never handed to a block driver: it may
+be outside the direct map, and an odd address is not a valid DMA address
+everywhere. When the heap is full the scratch is used again: more commands, the
+same result.
+
+**Reads.** `ReadChain` (`fat32_read.cpp`) is the one loop behind the three read
+calls. `ChainRunLength` extends a run while the next link is the adjacent
+cluster; every link is still checked by `ReadFatLink`, so a damaged chain is
+caught at the same cluster as before. A contiguous 1 MiB file is 16 data
+commands plus one per FAT window (4 KiB clusters: 1024 links); it was 256 plus
+one per FAT sector. A small `Fat32ReadAt` still transfers only the sectors that
+hold the bytes. `Fat32ReadFileStream` keeps its callback contract: at most one
+cluster and 4 KiB per call, and the callback may use the volume.
+
+| Read commands for 1 MiB, contiguous | 512 B clusters | 4 KiB | 16 KiB | 64 KiB |
+|---|---|---|---|---|
+| before | 2065 | 259 | 257 | 257 |
+| now | 19 | 17 | 17 | 17 |
+
+(`Fat32ReadAt` with a cold FAT cache; `Fat32ReadFile` adds one for the directory
+record.) Host test: `test_fat32_read_runs` counts the commands and compares
+fragmented, damaged and unreadable files with a model, with and without heap.
+
+**Writes.** `StoreRun` writes one run and reads only the edge sectors that keep
+old bytes. New clusters come from `Fat32BuildChain` (`fat32_write.cpp`), used by
+create, append, write past the end and growing truncate. Per round of up to 32
+free runs it (1) finds them (`FindFreeExtents`), (2) writes the data into the
+clusters while they are still free, and zeros behind it in the last one, and
+(3) marks and links them (`WriteFatExtents`: one read and one write per group of
+adjacent FAT sectors and FAT copy). Until the caller links it, nothing leads to
+the chain.
+
+`AppendAtLoc` finds the end of the file by its size, not by the last cluster: a
+power cut between link and size leaves clusters behind the end, and the next
+append uses them. A growing truncate is one append of zeros. So an append, a
+growing truncate or a create on a full disk changes nothing.
+
+| Commands for 1 MiB, contiguous (reads and writes) | 512 B clusters | 4 KiB | 16 KiB | 64 KiB |
+|---|---|---|---|---|
+| append before | 22537 | 2825 | 1097 | 665 |
+| append now | 43 | 33 | 33 | 33 |
+| create before | 22530 | 2818 | 1090 | 658 |
+| create now | 37 | 27 | 27 | 27 |
+
+Taking a failed create or append back (`FreeClusterChain`) frees whole runs and
+reaches every cluster it took; what a device error leaves allocated is reported
+and keeps the volume dirty.
+
+GAP: `Fat32ReleaseChain` (delete, shrink) still frees one cluster at a time (four
+commands each) and stops after 65536; the rest leaks with a warning and the
+volume stays dirty. Files over 65536 clusters cannot be appended to for that
+reason.
+
+Host test: `test_fat32_batched_append` counts the commands, cuts the power
+after every write of ten kinds of growth, fails every write and flush once, and
+grows the file again after each. With a barrier taken out it fails.
+
 ## Geometry Validation & Foreign-FAT Read-Only Interop Mount
 
 Every FAT32 volume-building and I/O path validates BPB geometry through the
 freestanding `ValidateGeometry` predicate in
 [`kernel/fs/fat32_geometry.h`](../../kernel/fs/fat32_geometry.h):
 
-- `bytes_per_sector` is a power of two `>= 512` and matches the underlying block device's native sector size.
-- `sectors_per_cluster` is a nonzero power of two and `bytes_per_sector * sectors_per_cluster <= sizeof(g_scratch)` (checked in 64-bit arithmetic to prevent 32-bit wraparound).
+- `bytes_per_sector` is a power of two in `[512, 4096]` (`kMaxSectorBytes`) and matches the underlying block device's native sector size.
+- `sectors_per_cluster` is a nonzero power of two and `bytes_per_sector * sectors_per_cluster <= 65536` (`kMaxClusterBytes`, checked in 64-bit arithmetic to prevent 32-bit wraparound). See [Cluster size](#cluster-size).
 - `reserved_sectors >= 1`, `num_fats >= 1`, `fat_size_sectors >= 1`, `root_cluster >= 2`.
 - `reserved_sectors + num_fats * fat_size_sectors` fits in `u32` (`ComputeDataStartSector`) and equals `data_start_sector`.
 - `total_sectors >= data_start_sector` (prevents `u32` underflow in cluster-count math).
@@ -352,13 +461,14 @@ other mount point uses it (`kernel/shell/shell_netfs_mount.cpp`). Both helpers:
 - **In-place + offset-write + append + create + delete + rename write paths
   shipped** — `Fat32WriteInPlace`, `Fat32AppendAtPath`,
   `Fat32WriteAtPath`, `Fat32CreateAtPath`, `Fat32DeleteAtPath`,
-  `Fat32RenameAtPath`, exercised by Notes / Files / Screenshot /
+  `Fat32RenameAtPath` (files), `Fat32RenameDirAtPath` (folders, see
+  [Folder rename](#folder-rename-and-move)), exercised by Notes / Files / Screenshot /
   session restore. `Fat32WriteAtPath` may extend the cluster chain but
   rejects sparse writes (`offset > current size`). Every write computes
   its end with subtraction-first checked arithmetic and rejects anything
   beyond FAT32's 32-bit file-size ceiling before allocating or patching
   metadata.
-- **Identity writes extend under one lock hold** - `Fat32WriteAtSlot` resolves the live size and does the zero-extend (`ExtendWithHole`, cursor writes), the in-file overwrite and the append (`ExtendNoHole`, positional writes) or a clipped overwrite (`InPlaceClip`, mmap writeback) under ONE volume-lock hold, so a truncate by another holder between a caller's size snapshot and the write cannot turn into EIO (`Fat32WriteInPlace` on a stale snapshot still fails with -1). Win32 route writes and Linux mmap writeback use it. GAP: Linux `write(2)`/`pwrite(2)` (`syscall_io.cpp`) still composes these steps in separate holds (ledger FL-65). GAP: clusters leaked by an unknown-status failed write are not reclaimed online (`Fat32LeakUnpublished`, ledger FL-64).
+- **Identity writes extend under one lock hold** - `Fat32WriteAtSlot` resolves the live size and does the zero-extend (`ExtendWithHole`, cursor writes), the in-file overwrite and the append (`ExtendNoHole`, positional writes) or a clipped overwrite (`InPlaceClip`, mmap writeback) under ONE volume-lock hold, so a truncate by another holder between a caller's size snapshot and the write cannot turn into EIO (`Fat32WriteInPlace` on a stale snapshot still fails with -1). A write past the end that fails takes its zero-extension back, and so does a grow that runs out of space, so a failed call leaves the size as it was (unless the disk refuses that write too). Win32 route writes, Linux mmap writeback and `copy_file_range` use it. GAP: Linux `write(2)`/`pwrite(2)` (`syscall_io.cpp`) still composes these steps in separate holds (ledger FL-65). GAP: clusters leaked by an unknown-status failed write are not reclaimed online (`Fat32LeakUnpublished`, ledger FL-64).
 - **Windowed listings re-prove the directory in the same hold** - `Fat32ListDirWindowAtSlot` checks that the directory incarnation (`slot_pos`, `slot_gen`) still resolves to a directory with the expected first cluster (the root: that the volume index still holds the same `block_handle`) and walks the window under ONE volume-lock hold, so an rmdir followed by cluster reuse can never be listed as the directory. `DirSnapshotOpen` windows use it (`wiki/filesystem/VFS.md`). Host test: `test_fat32_dir_chain_bound`.
 - **Stage-first config replacement** — `Fat32ReplaceAtPathPreservingOld`
   creates the new bytes under a distinct staging name, reads them back,
@@ -393,9 +503,8 @@ other mount point uses it (`kernel/shell/shell_netfs_mount.cpp`). Both helpers:
   `test_w3u_bd_fs_metadata` (`TestFatChmodChownQuiet`, `TestQuietIsFatOnly`).
 - **No FAT16 / FAT12 fallback.** FAT32 only.
 - **exFAT lives in [`kernel/fs/exfat.{h,cpp}`](../../kernel/fs/exfat.h)**
-  as a sibling backend — probe + root-directory walk are wired
-  today. See the [exFAT page](exFAT.md) for that backend's scope
-  and limits.
+  as a sibling backend, mounted read-only with subdirectory lookup.
+  See the [exFAT page](exFAT.md) for that backend's scope and limits.
 - **Cross-volume rename rejected** by `Fat32RenameAtPath` and the
   file-route layer — the operation has no atomic primitive within
   one volume's FAT, so cross-volume rename would require copy +
@@ -440,13 +549,20 @@ W = write, F = flush:
 | Operation | Order | A crash leaves |
 |---|---|---|
 | Create | data + FAT marks -> F -> record | nothing (+ leak) or the whole file |
-| Append / extend | (first cluster: F -> record) ; each link from the tail: F (skipped when tail and new cluster share a FAT sector) -> link ; F -> size | old or new file |
+| Append / extend | data, then marks and links of the new chain ; F (skipped when the tail and all new clusters share a FAT sector) -> link from the tail ; F -> size. Empty file: chain ; F -> first cluster and size in one write | old or new file |
 | Delete | W record 0xE5 -> F -> FAT zeros -> F -> discard | intact file, or gone + leak |
 | Truncate to 0 | W record (first 0, size 0) -> F -> zeros -> F -> discard | old, or empty + leak |
 | Shrink | W size -> F -> W FAT[last kept] = EOC -> F -> zeros -> F -> discard | old, new, or new + leak |
 | Rename | W plant dst -> F (skipped when both records share a sector) -> W src 0xE5 -> F | src, both (twin), or dst |
+| Folder rename / move | W new record -> F -> W `..` -> F -> W old record 0xE5 -> F (`..` only for a new parent) | old, both (settled at the next mount), or new |
 | Rename over | delete dst (above) -> rename | as above, never neither |
 | Mkdir / dir growth | zeroed cluster + EOC -> F -> record / link | |
+
+A file delete (`Fat32DeleteAtPath`, `Fat32DeleteAtPathIf`,
+`Fat32DeleteInRoot`) refuses a directory, empty or not; only
+`Fat32RmdirAtPath` removes one, after its empty check under the same guard
+hold. Linux `unlink` then answers `EISDIR` and Win32 `DeleteFile`
+`ERROR_ACCESS_DENIED`.
 
 Measured flushes per operation (host test `TestFlushCountsPerOp`, no discard
 / discard): create 1, append 1, shrink 3/4, truncate-to-0 2/3, rename 2,
@@ -465,16 +581,78 @@ A device with no flush support has no barrier at all: operations proceed in
 issue order with one WARN per mount ("no flush support; crash ordering not
 guaranteed") and frees are not inhibited.
 
-**Dirty flag and mount-time scan.** Before its first metadata write each
+### Folder rename and move
+
+`Fat32RenameDirAtPath` moves one directory record, so a folder of any size
+takes 4 sector writes (host test, 100 to 1,000 files; copy-and-delete took 826
+writes for 100 files and refused 128 or more). First cluster, times and
+attributes stay, files open inside stay open, and `..` follows a new parent.
+
+While both records exist, `..` says which one is current, because it is
+rewritten only after the new record is durable and before the old one goes. No
+state needs `..` repaired. A name that differs in letter case only is rewritten
+inside its own slots in one sector write; when the new spelling needs more or
+fewer slots it is an ordinary rename.
+
+Refused before anything is written: the volume root, an existing destination, a
+destination inside the folder (compared by record, not by name; a folder on the
+destination path that is missing or cannot be read counts as inside), reserved
+paths, a folder in the shared table, and, for a new parent, a folder whose `.`
+or `..` record is damaged. When a write fails the old name is put back. If the
+device fails that as well, both records may stay: the volume then turns
+read-only and stays dirty (`Fat32LatchShared`), because deleting "one of the
+two folders" would empty the other, and the next mount settles it.
+
+`Fat32RenameAtPath` still refuses a folder. It backs the Linux and Win32
+rename calls, which check only the two paths they are given; moving a prepared
+folder would carry entries past the canary and persistence checks. Files goes
+through `trash::DirMove`, which checks every entry first. GAP: Linux and Win32
+folder renames on FAT32 fail until those callers check the whole tree.
+
+Every call that changes the entry at a path takes at most 255 bytes for the
+folder part (`kParentPathCap`); lookups take any length. `trash::DirMove` and
+`DirCopy` therefore refuse a destination where an entry would end up under a
+longer folder path: it would show, but could not be written or deleted.
+
+Host test: `test_fat32_dir_move` (power cut and device error at every write,
+and again during the repair at the next mount).
+
+### Dirty flag and mount-time scan
+
+Before its first metadata write each
 mount clears the FAT[1] clean-shutdown bit (bit 27, both FAT copies) and
 flushes. Only a mount that FOUND the volume clean sets the bit again at
-unmount, and only if nothing leaked, the shared table is empty and frees
-were never inhibited. A volume found dirty stays dirty until an fsck
+unmount or shutdown, and only if nothing leaked, the shared table is empty and
+frees were never inhibited (`Fat32MarkClean`). A volume found dirty stays dirty until an fsck
 (chkdsk / fsck.fat) clears the bit: the scan below repairs torn renames only
 (first clusters - a shared tail is invisible to it) and never certifies the
 volume. A leak after a failed write (`Fat32LeakUnpublished`) or a release
 that stops early also keeps the volume dirty and fires the fsck probe; a
 failed trailing flush latches frees-inhibited (same effect).
+
+**Reboot and power-off.** `Fat32FreezeForShutdown`, the `fat32-clean`
+[shutdown hook](../drivers/Power-Management.md#shutdown-preparation-storage-flush),
+runs after the session and log files are written and before a controller goes
+offline. Per writable volume, under its lock: free the chains of files that
+were unlinked while open, flush (also when only file data was overwritten in
+place, or when the volume has to stay dirty), set the clean bit, flush, turn the
+volume read-only. The read-only step is what keeps the mark true: the 1 Hz log drain
+and running programs do not stop for a shutdown, and `VolumeBlockWrite` refuses
+even a writer that had already passed its own check. A volume whose lock is not
+free within 2 s stays marked dirty. Serial line:
+`[shutdown] fat32-clean clean=N dirty=N busy=N`. A device without flush support
+is marked clean in issue order only (no barrier exists). Until 2026-12 no
+shutdown set the bit, so every volume was permanently dirty after its first
+boot. S3 / S0ix does not run this hook. Host test: `test_fat32_clean_shutdown`
+(real hooks and driver; a power cut after every write leaves the volume marked
+dirty, or marked clean and complete).
+
+A volume stopped this way, or by a folder move that could not be finished, is
+still the mount of its disk (`Volume::mounted_read_only` stays false): another
+probe returns it instead of mounting the disk twice, and the foreign-mount calls
+do not take it for theirs. `Fat32Format` ends a writable mount of its device
+first: the new file system starts out marked clean, and the old mount, which had
+already cleared the bit, would never clear it again.
 
 `Fat32Probe` on a writable volume whose bit is clear WARNs ("not cleanly
 unmounted; repairing torn renames only - run chkdsk/fsck") and runs
@@ -495,8 +673,12 @@ directory reached through two records is walked twice; its records are
 deduplicated by address, so they never look like twins. Exactly two
 distinct regular-file records with equal first cluster, size and
 attributes are a torn rename: the second-encountered record is retired
-without freeing, then a flush. Anything else (3+ owners, mismatched size
-or attributes, a directory) drops nothing: the chain goes into the
+without freeing, then a flush. Exactly two directory records with equal
+attributes are a folder move cut short when one of them lies in the
+directory that the folder's `..` names: the other one is retired
+("interrupted folder move settled"). Anything else (3+ owners, mismatched
+size or attributes, a folder whose `..` names neither place) drops nothing:
+the chain goes into the
 volume's shared table (32 rows) and is never freed, truncated or appended,
 and the mount WARNs "needs fsck" and fires the (reused)
 `kStorageDeviceGone` probe; when the table overflows, frees are inhibited
@@ -508,7 +690,7 @@ data clusters (`GeometryStatus::TooManyClusters`: cluster numbers are
 28-bit), dirent first clusters are masked to 28 bits, and the scan fails
 closed (incomplete) on any first cluster past its 256 windows. Clusters past
 the BPB-declared volume (but possibly still on the device) are never read
-as directory or file data (`ReadCluster`, the scan's walk: incomplete), and
+as directory or file data (`ClusterPieceAt`, the scan's walk: incomplete), and
 a FAT entry past the first FAT copy is never read (a chain walk reports
 it as an I/O error, see [Cluster Walking](#cluster-walking)). A rename whose source and destination share a chain
 but differ is refused. Whether Windows / Linux honour the clean bit is

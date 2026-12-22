@@ -201,6 +201,16 @@ void SetLogThreshold(LogLevel level);
 /// Current runtime threshold. Defaults to the compile-time floor.
 LogLevel GetLogThreshold();
 
+/// Whether the routine raw serial breadcrumbs (`[sched] created task`,
+/// `[as] ...`, `[acpi] step=`, device tables) are printed. They are Debug
+/// detail: on in debug builds, off in release until `loglevel=d` on the
+/// boot command line or `loglevel d` in the shell. Lines a harness waits
+/// for, warnings and errors are not gated by this.
+inline bool SerialTraceEnabled()
+{
+    return GetLogThreshold() <= LogLevel::Debug;
+}
+
 /// Post-emit hook — called once after every klog line is fully
 /// written to serial + tee. Used by the kernel shell to redraw
 /// its prompt + current input buffer on a fresh line so an
@@ -279,8 +289,10 @@ void LogWithValue(LogLevel level, const char* subsystem, const char* message, u6
 /// Variant that takes a labelled NUL-terminated string. Renders as
 ///     [I] subsys : message   <label>="<value>"
 /// Handy for device names, PCI vendors, file paths — anything the
-/// reader wants to see literally, not as hex. `value_str` must
-/// outlive the log call; it's stored by pointer in the ring buffer.
+/// reader wants to see literally, not as hex. The value may be text a
+/// program or a disk chose: every sink gets it as SerialWriteUntrusted
+/// writes it (non-ASCII and control bytes as '?', a double quote as a
+/// single one). The ring buffer keeps the message without the value.
 void LogWithString(LogLevel level, const char* subsystem, const char* message, const char* label, const char* value_str,
                    const char* file = nullptr, u32 line = 0);
 

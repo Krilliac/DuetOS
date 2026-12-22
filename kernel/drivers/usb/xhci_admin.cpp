@@ -23,6 +23,7 @@
 #include "drivers/storage/ahci.h"
 #include "drivers/storage/block.h"
 #include "drivers/storage/nvme.h"
+#include "drivers/usb/usb_class_bind.h"
 #include "drivers/usb/xhci_internal.h"
 
 namespace duetos::drivers::usb::xhci
@@ -111,6 +112,22 @@ u32 XhciEnumerateDeviceTokens(u64* out, u32 max)
     return n;
 }
 
+UsbClassDriver XhciDeviceClassDriver(u64 token)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    const DeviceState* d = pin.Get();
+    return d != nullptr && XhciIsEnumerated(*d)
+               ? static_cast<UsbClassDriver>(__atomic_load_n(&d->class_driver, __ATOMIC_ACQUIRE))
+               : UsbClassDriver::None;
+}
+
+bool XhciDeviceIsEnumerated(u64 token)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    const DeviceState* d = pin.Get();
+    return d != nullptr && XhciIsEnumerated(*d);
+}
+
 u8 XhciSlotSpeed(u8 slot_id)
 {
     DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
@@ -165,6 +182,7 @@ void HotplugRecoverySelfTest()
     ok = ok && (AhciEvaluateHotplugTransition(true, 0xFFFFFFFFu, 0xFFFFFFFFu) == AhciHotplugAction::Detach);
     ok = ok && (AhciEvaluateHotplugTransition(false, 0x00000133u, 0x00000101u) == AhciHotplugAction::Reattach);
     ok = ok && (AhciEvaluateHotplugTransition(false, 0x00000133u, 0xEB140101u) == AhciHotplugAction::None);
+    ok = ok && (AhciEvaluateHotplugTransition(false, 0x00000133u, 0xFFFFFFFFu) == AhciHotplugAction::Reattach);
 
     // 3. NVMe hot-unplug / re-attach transition predicates.
     ok = ok && (NvmeEvaluateHotplugTransition(true, false, kNvmeCstsReady) == NvmeHotplugAction::None);

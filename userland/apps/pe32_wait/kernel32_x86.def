@@ -1,0 +1,25 @@
+; Import names for pe32_wait.exe. The @N suffixes are what a stdcall caller
+; references; build-pe32-wait.sh strips them from the names the loader sees.
+LIBRARY KERNEL32.dll
+EXPORTS
+    CloseHandle@4
+    CreateEventW@16
+    CreateMutexW@12
+    CreateSemaphoreW@16
+    CreateThread@24
+    ExitProcess@4
+    GetExitCodeThread@8
+    GetLastError@0
+    GetModuleHandleA@4
+    GetProcAddress@8
+    GetStdHandle@4
+    GetTickCount@0
+    QueueUserAPC@12
+    ReleaseMutex@4
+    ReleaseSemaphore@12
+    SetEvent@4
+    SetLastError@4
+    Sleep@4
+    WaitForMultipleObjects@16
+    WaitForSingleObject@8
+    WriteConsoleA@20

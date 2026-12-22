@@ -24,15 +24,22 @@
 #else
 namespace duetos::core
 {
-enum Cap : u8;
+enum Cap : u32;
 struct Process;
 } // namespace duetos::core
 #endif
 
+namespace duetos::fs::fat32
+{
+struct Volume;
+struct DirEntry;
+} // namespace duetos::fs::fat32
+
 namespace duetos::core
 {
+class ScopedProcessRef;
 struct SpawnStdioPipeConfig;
-}
+} // namespace duetos::core
 
 namespace duetos::core::shell::internal
 {
@@ -437,6 +444,16 @@ bool ReplaceLineIfWipeGen(const char* text, u64 expected_wipe_gen, bool* line_fr
 i32 ShellLastExit();
 void ShellSetExit(i32 code);
 
+// A command that waits for a peer gives its socket this receive timeout and
+// checks for Ctrl+C after each one: without a timeout SocketRecvStream waits for
+// ever, and nothing can end a wait inside it.
+constexpr u64 kShellRecvPollTicks = 10;  // 100 ms
+constexpr i64 kShellRecvTimedOut = -110; // SocketRecvStream's -ETIMEDOUT
+
+// Check for Ctrl+C in a loop that can run long. True when the command has to
+// end: "^C" is printed and `$?` is 130. (shell_interrupt.cpp)
+bool ShellStopRequested();
+
 // ---------------------------------------------------------------
 // Top-level dispatcher (shell_dispatch.cpp). Splits a submitted
 // line into pipe stages, expands `!` history references and the
@@ -490,6 +507,20 @@ const char* FatLeaf(const char* path);
 // `buf` (cap bytes) and returns `buf`.
 const char* DiskAliasPath(const char* path, char* buf, u32 cap);
 bool ParseU64Str(const char* s, u64* out);
+
+bool ParseU32Str(const char* s, u32* out);
+
+// *v = *v * base + digit. False, with *v unchanged, when that would exceed
+// `max`, so a digit loop can refuse or cap a long number instead of wrapping it.
+inline bool AccumulateDigit(u64* v, u32 base, u64 digit, u64 max)
+{
+    if (digit > max || *v > (max - digit) / base)
+        return false;
+    *v = *v * base + digit;
+    return true;
+}
+// 0 for anything that is not a number in i64. Only for a count where 0 means
+// "use the default"; where 0 is a value, use ParseU32Str and see its result.
 i64 ParseInt(const char* s);
 bool ParseI64(const char* s, i64* out);
 bool ParseU16Decimal(const char* s, u16* out);
@@ -513,6 +544,11 @@ bool ParseHex32(const char* s, u32* out);
 // Returns the number of lines written (capped at `cap`).
 // ---------------------------------------------------------------
 u32 ReadFileToBuf(const char* path, char* buf, u32 cap);
+// fat32::Fat32ReadFileStream for a command: ends at Ctrl+C as well. `*stopped`
+// then says so (ShellStopRequested has printed it and set `$?`) and the result
+// is true; false is a read error, as before.
+bool ShellStreamFat32(const duetos::fs::fat32::Volume* v, const duetos::fs::fat32::DirEntry* e,
+                      bool (*cb)(const u8* data, u64 len, void* ctx), void* ctx, bool* stopped);
 u32 SliceLines(const char* scratch, u32 n, u32* offs, u32* lens, u32 cap);
 
 // ---------------------------------------------------------------
@@ -803,6 +839,13 @@ bool ShellSpawnExternalStage(ShellExternalKind kind, u32 argc, char** argv,
                              const ::duetos::core::SpawnStdioPipeConfig& stdio, u64* out_pid,
                              ::duetos::core::Process** out_retained_proc);
 
+/// Echo what `child` writes to `read_pipe` until its last writer is gone, then
+/// wait for it to exit and return its exit code. The shell interrupt is polled
+/// every tick, also while the child is silent; it kills the child and returns
+/// 130. Consumes the caller's read reference on the pipe. Shell task context;
+/// sleeps (shell_dispatch.cpp).
+i32 ShellDrainAndWaitChild(u32 read_pipe, ::duetos::core::ScopedProcessRef& child, u64 pid);
+
 void CmdLinuxexec(u32 argc, char** argv);
 // Load a Windows PE/.exe from FAT32 and spawn it as a ring-3 Win32
 // process (twin of CmdLinuxexec for the PE path).
@@ -868,6 +911,7 @@ void CmdHexdump(u32 argc, char** argv);
 void CmdStat(u32 argc, char** argv);
 void CmdCal();
 void CmdBeep(u32 argc, char** argv);
+void CmdNarrator(u32 argc, char** argv);
 void CmdSeq(u32 argc, char** argv);
 void CmdDmesg(u32 argc, char** argv);
 void CmdStats();
@@ -908,6 +952,8 @@ void CmdMount();
 // `mount -t ...` / `mount -u ...` (shell_netfs_mount.cpp): foreign FAT32 /
 // exFAT read-only and NFSv3 attach, detach of those mounts only.
 void CmdMountAttach(u32 argc, char** argv);
+// `quota` (shell_fsio.cpp): report, and admin enable / limit of disk quotas.
+void CmdQuota(u32 argc, char** argv);
 void CmdLsblk();
 void CmdLsgpt();
 void CmdLsmod();
@@ -976,6 +1022,12 @@ void StressDriverSpin(u32 secs);
 // stress vs measure. Admin-gated inside the handler.
 // ---------------------------------------------------------------
 void CmdBench(u32 argc, char** argv);
+// `bench tcp` / `bench aesgcm` rows (shell_bench_net.cpp); called by CmdBench behind its admin gate.
+void CmdBenchTcp(u32 argc, char** argv);
+void CmdBenchAesGcm(u32 argc, char** argv);
+/// `bench disk [HANDLE [MIB]]` (shell_bench_disk.cpp): read-only disk
+/// throughput and latency. Called by CmdBench after its admin gate.
+void BenchDisk(u32 argc, char** argv);
 
 // ---------------------------------------------------------------
 // Scripting language v0 (shell_script.cpp).

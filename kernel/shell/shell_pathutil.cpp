@@ -145,9 +145,21 @@ bool ParseU64Str(const char* s, u64* out)
             d = static_cast<u64>(*s - 'A' + 10);
         else
             return false;
-        v = v * base + d;
+        if (!AccumulateDigit(&v, base, d, ~0ull))
+            return false;
     }
     *out = v;
+    return true;
+}
+
+// ParseU64Str for a value the caller keeps in a u32 or narrower. False, with
+// *out unchanged, past 2^32 - 1, so the caller's cast cannot wrap.
+bool ParseU32Str(const char* s, u32* out)
+{
+    u64 v = 0;
+    if (!ParseU64Str(s, &v) || v > 0xFFFFFFFFull)
+        return false;
+    *out = static_cast<u32>(v);
     return true;
 }
 
@@ -168,7 +180,8 @@ i64 ParseInt(const char* s)
 }
 
 // Parse an optionally-signed decimal integer. On success writes
-// into `*out` and returns true. Used by expr for A / B.
+// into `*out` and returns true; a value outside i64 is refused.
+// Used by expr for A / B.
 bool ParseI64(const char* s, i64* out)
 {
     if (s == nullptr || s[0] == '\0')
@@ -186,14 +199,15 @@ bool ParseI64(const char* s, i64* out)
     }
     if (s[i] == '\0')
         return false;
+    // Magnitude first: the negative end of i64 is one further out.
+    const u64 limit = neg ? 0x8000000000000000ull : 0x7FFFFFFFFFFFFFFFull;
     u64 acc = 0;
     for (; s[i] != '\0'; ++i)
     {
-        if (s[i] < '0' || s[i] > '9')
+        if (s[i] < '0' || s[i] > '9' || !AccumulateDigit(&acc, 10, static_cast<u64>(s[i] - '0'), limit))
             return false;
-        acc = acc * 10 + static_cast<u32>(s[i] - '0');
     }
-    *out = neg ? -static_cast<i64>(acc) : static_cast<i64>(acc);
+    *out = static_cast<i64>(neg ? 0 - acc : acc);
     return true;
 }
 

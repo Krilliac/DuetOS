@@ -530,6 +530,22 @@ void InotifyRelease(u32 idx)
     }
 }
 
+u64 InotifyBytesReady(u32 idx)
+{
+    if (idx >= kInotifyPoolCap)
+        return 0;
+    u64 bytes = 0;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_inotify_lock);
+    const InotifyInstance& inst = g_inotify_pool[idx];
+    if (inst.in_use && !inst.closing)
+    {
+        for (u32 i = 0; i < inst.count; ++i)
+            bytes += 16 + inst.ring[(inst.tail + i) % kInotifyRingCap].name_len;
+    }
+    sync::SpinLockRelease(g_inotify_lock, flags);
+    return bytes;
+}
+
 i64 InotifyRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
 {
     if (idx >= kInotifyPoolCap)
@@ -609,6 +625,19 @@ i64 InotifyRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
                 return kEINTR;
         }
     }
+}
+
+bool InotifyPollState(u32 idx, u64* token)
+{
+    *token = 0;
+    if (idx >= kInotifyPoolCap)
+        return false;
+    sync::SpinLockGuard guard(g_inotify_lock);
+    const InotifyInstance& inst = g_inotify_pool[idx];
+    // One read returns at most a staging buffer of records, so the ring tail
+    // is part of the token: a reader that stops early hears of the rest.
+    *token = inst.read_sequence * kInotifyRingCap + inst.tail;
+    return inst.in_use && !inst.closing && inst.count > 0;
 }
 
 // =========================================================

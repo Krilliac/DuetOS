@@ -26,7 +26,9 @@
 #include "debug/probes.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "net/host_once.h"
 #include "net/socket.h"
+#include "net/stream_poll.h"
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
 #include "time/tick.h"
@@ -46,6 +48,14 @@ void* g_cert_verify_ctx = nullptr;
 // Process-wide revocation checker (guarded by g_cert_verify_lock). nullptr ->
 // no revocation checking and no status_request offered (legacy behaviour).
 const TlsRevocationChecker* g_revocation_checker = nullptr;
+// Read-interrupt hook; atomic because every poll of every TLS read loads it.
+TlsInterruptFn g_interrupt_fn = nullptr;
+TlsIdleLimitFn g_idle_limit_fn = nullptr; // likewise atomic
+
+// Hosts already reported at WARN for a revocation soft-fail.
+constinit sync::SpinLock g_soft_fail_lock = {
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
+constinit HostOnceTable g_soft_fail_hosts = {};
 
 // Bounded hostname-keyed TLS 1.3 session resumption ticket cache.
 constexpr u32 kTicketCacheSlots = 8;
@@ -457,8 +467,17 @@ bool RunRevocationDecision(TlsSocketState* s, HandshakeVerifyCtx* vctx)
     }
     if (info.state != TlsRevocationState::Good)
     {
-        KLOG_WARN_S("net/tls-sock", "revocation soft-fail (connection allowed)", "reason",
-                    info.reason != nullptr ? info.reason : TlsRevocationStateName(info.state));
+        // Once per host at WARN: a certificate nobody could check must be
+        // visible at the default log level, without a line per connection.
+        bool first = false;
+        {
+            sync::SpinLockGuard guard(g_soft_fail_lock);
+            first = g_soft_fail_hosts.First(s->hostname);
+        }
+        if (first)
+            KLOG_WARN_S("net/tls-sock", "revocation not checked (connection allowed)", "host", s->hostname);
+        KLOG_DEBUG_S("net/tls-sock", "revocation soft-fail (connection allowed)", "reason",
+                     info.reason != nullptr ? info.reason : TlsRevocationStateName(info.state));
     }
     return true;
 }
@@ -492,21 +511,6 @@ i64 ReadOneRecord(const TlsTransport& t, u8* rec, u32 cap)
         got += static_cast<u32>(n);
     }
     return static_cast<i64>(total);
-}
-
-// Fill `dst[0..n)` from the kernel CSPRNG.
-void FillRandomBytes(u8* dst, u32 n)
-{
-    u32 i = 0;
-    while (i < n)
-    {
-        u64 r = core::RandomU64();
-        for (u32 b = 0; b < 8 && i < n; ++b, ++i)
-        {
-            dst[i] = static_cast<u8>(r & 0xFF);
-            r >>= 8;
-        }
-    }
 }
 
 // Everything one handshake needs, off the stack: the TLS 1.3 client context
@@ -551,6 +555,29 @@ void TlsSocketSetVerifier(CertVerifyFn fn, void* ctx)
     sync::SpinLockGuard guard(g_cert_verify_lock);
     g_cert_verify_fn = fn;
     g_cert_verify_ctx = ctx;
+}
+
+void TlsSocketSetInterruptCheck(TlsInterruptFn fn)
+{
+    __atomic_store_n(&g_interrupt_fn, fn, __ATOMIC_RELEASE);
+}
+
+bool TlsSocketInterrupted()
+{
+    const TlsInterruptFn fn = __atomic_load_n(&g_interrupt_fn, __ATOMIC_ACQUIRE);
+    return fn != nullptr && fn();
+}
+
+void TlsSocketSetIdleLimit(TlsIdleLimitFn fn)
+{
+    __atomic_store_n(&g_idle_limit_fn, fn, __ATOMIC_RELEASE);
+}
+
+u64 TlsSocketIdleTicks()
+{
+    const TlsIdleLimitFn fn = __atomic_load_n(&g_idle_limit_fn, __ATOMIC_ACQUIRE);
+    const u64 ticks = (fn != nullptr) ? fn() : 0;
+    return (ticks != 0) ? ticks : kStreamRecvIdleTicks;
 }
 
 bool TlsSocketSetRevocationChecker(const TlsRevocationChecker* checker)
@@ -613,15 +640,23 @@ bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const 
     u8 x25519_private[kTls13X25519Bytes];
     u8 p256_private[kP256ScalarBytes];
     u8 session_id[kTls13MaxSessionIdBytes];
-    FillRandomBytes(x25519_private, sizeof(x25519_private));
-    FillRandomBytes(session_id, sizeof(session_id));
+    if (!core::RandomFillKeyBytes(x25519_private, sizeof(x25519_private)) ||
+        !core::RandomFillKeyBytes(session_id, sizeof(session_id)))
+    {
+        if (s != nullptr)
+        {
+            s->conn.state = State::Failed;
+            s->conn.err = "no secure random source";
+        }
+        return false;
+    }
     // Rejection-sample the P-256 scalar into [1, n-1] (the rejection probability is about 2^-32 per draw, so the
     // bounded loop never realistically exhausts; if it did, fail closed rather than advertise a group we cannot do).
     bool have_p256 = false;
     for (u32 attempt = 0; attempt < 8 && !have_p256; ++attempt)
     {
-        FillRandomBytes(p256_private, sizeof(p256_private));
-        have_p256 = crypto::P256PrivateIsValid(p256_private);
+        have_p256 =
+            core::RandomFillKeyBytes(p256_private, sizeof(p256_private)) && crypto::P256PrivateIsValid(p256_private);
     }
     const bool ok = have_p256 && TlsSocketHandshakeWithKeysP256(s, transport, hostname, client_random, pms,
                                                                 x25519_private, session_id, p256_private);
@@ -1490,7 +1525,8 @@ namespace
 i64 SocketTransportRead(void* ctx, u8* buf, u32 len)
 {
     const u32 idx = static_cast<u32>(reinterpret_cast<u64>(ctx));
-    return SocketRecvStream(idx, buf, len);
+    return StreamRecvPolled([&] { return SocketRecvStream(idx, buf, len); }, TlsSocketInterrupted,
+                            TlsSocketIdleTicks());
 }
 
 i64 SocketTransportWrite(void* ctx, const u8* buf, u32 len)
@@ -1509,14 +1545,15 @@ i64 SocketTransportWrite(void* ctx, const u8* buf, u32 len)
 
 // Fill 32-byte client_random + 48-byte pms (first two bytes 0x03 0x03)
 // from the kernel CSPRNG. Shared by TlsSocketConnect and the self-test.
-void SeedHandshakeMaterial(u8 client_random[kClientRandomBytes], u8 pms[kPreMasterSecretBytes])
+// False while the random pool is unseeded: the caller must not connect.
+bool SeedHandshakeMaterial(u8 client_random[kClientRandomBytes], u8 pms[kPreMasterSecretBytes])
 {
-    for (u32 i = 0; i < kClientRandomBytes; ++i)
-        client_random[i] = static_cast<u8>(core::RandomU64() & 0xFF);
+    if (!core::RandomFillKeyBytes(client_random, kClientRandomBytes) ||
+        !core::RandomFillKeyBytes(pms, kPreMasterSecretBytes))
+        return false;
     pms[0] = 0x03;
     pms[1] = 0x03;
-    for (u32 i = 2; i < kPreMasterSecretBytes; ++i)
-        pms[i] = static_cast<u8>(core::RandomU64() & 0xFF);
+    return true;
 }
 
 } // namespace
@@ -1525,6 +1562,17 @@ i32 TlsSocketConnect(TlsSocketState* s, const char* host, u32 ip_be, u16 port)
 {
     if (s == nullptr)
         return -1;
+
+    // Before the TCP connect: nothing leaves the machine when there is no key to use.
+    u8 client_random[kClientRandomBytes];
+    u8 pms[kPreMasterSecretBytes];
+    crypto::ScopeWipe wipe_pms{pms, sizeof(pms)};
+    if (!SeedHandshakeMaterial(client_random, pms))
+    {
+        s->conn.state = State::Failed;
+        s->conn.err = "no secure random source";
+        return -1;
+    }
 
     const i32 idx = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
     if (idx < 0)
@@ -1543,6 +1591,8 @@ i32 TlsSocketConnect(TlsSocketState* s, const char* host, u32 ip_be, u16 port)
     if (!SocketConnect(static_cast<u32>(idx), peer, port))
     {
         KLOG_WARN("net/tls-sock", "connect: TCP connect failed");
+        s->conn.state = State::Failed;
+        s->conn.err = "TCP connect failed";
         SocketRelease(static_cast<u32>(idx));
         return -1;
     }
@@ -1550,20 +1600,15 @@ i32 TlsSocketConnect(TlsSocketState* s, const char* host, u32 ip_be, u16 port)
     // Bound every blocking recv on this socket — the handshake below AND
     // later record reads — so an established-but-silent peer (common when
     // reaching a real host through a VM's NAT) can't hang the caller
-    // forever. 30 s at the 100 Hz scheduler tick: generous for a slow
-    // handshake, finite for a black-holed one.
-    constexpr u64 kTlsRecvTimeoutTicks = 30U * 100U;
-    SocketSetRecvTimeout(static_cast<u32>(idx), kTlsRecvTimeoutTicks);
+    // forever: SocketTransportRead gives up after TlsSocketIdleTicks()
+    // (30 s by default) of silence and asks the interrupt hook at every short
+    // wake-up.
+    SocketSetRecvTimeout(static_cast<u32>(idx), kStreamRecvPollTicks);
 
     TlsTransport t{};
     t.read = SocketTransportRead;
     t.write = SocketTransportWrite;
     t.ctx = reinterpret_cast<void*>(static_cast<u64>(static_cast<u32>(idx)));
-
-    u8 client_random[kClientRandomBytes];
-    u8 pms[kPreMasterSecretBytes];
-    crypto::ScopeWipe wipe_pms{pms, sizeof(pms)};
-    SeedHandshakeMaterial(client_random, pms);
 
     if (!TlsSocketHandshake(s, t, host, client_random, pms))
     {
@@ -2791,6 +2836,11 @@ void TlsSocketSelfTest()
     // 0. TLS 1.3 key schedule / record layer / state-machine self-test
     //    ("[net/tls-selftest] PASS (rfc8446 tls13)"). Fast + deterministic.
     Tls13SelfTest();
+    if (!core::RandomIsSeeded())
+    {
+        arch::SerialWrite("[tls-socket-selftest] SKIP (no secure random source)\n");
+        return;
+    }
 
     // 1. In-memory loopback handshake: client driver vs. a server
     //    built from the same tls.h primitives. The ClientHello offers TLS

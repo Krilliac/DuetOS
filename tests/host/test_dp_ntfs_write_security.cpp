@@ -45,6 +45,7 @@ struct HostDisk
     u32 sector_size = 512;
     u64 sector_count = 0;
     bool writable = true;
+    u32 generation = 1;
     bool active = false;
     u64 fail_write_lba = ~u64{0};
     u64 swap_lba = ~u64{0};
@@ -506,6 +507,32 @@ void TestUninitializedClusterDataNotExposed()
     SetupUninitializedTailFile(h, *v, f5, 4096, 100);
     EXPECT_TRUE(static_cast<bool>(NtfsTruncateFile(*v, f5, 2048)));
     AssertRegionZero(*v, f5, 100, 1948);
+
+    // 6f: nothing written yet (initialized_size == 0): the whole file is zeros,
+    // before and after a write inside it and a shrink (DP-17).
+    u64 f6 = 0;
+    EXPECT_TRUE(static_cast<bool>(NtfsCreateFile(*v, "/u6.bin", false, &f6)));
+    SetupUninitializedTailFile(h, *v, f6, 4096, 0);
+    AssertRegionZero(*v, f6, 0, 4096);
+    AssertRegionZero(*v, f6, 700, 2000);
+    EXPECT_TRUE(static_cast<bool>(NtfsTruncateFile(*v, f6, 2048)));
+    AssertRegionZero(*v, f6, 0, 2048);
+    EXPECT_TRUE(static_cast<bool>(NtfsWriteFile(*v, f6, 1000, "HI", 2, &nw)));
+    AssertRegionZero(*v, f6, 0, 1000);
+    AssertRegionZero(*v, f6, 1002, 1046);
+
+    // 6g: a record that claims no data but an initialized size has no data.
+    u64 f7 = 0;
+    EXPECT_TRUE(static_cast<bool>(NtfsCreateFile(*v, "/u7.bin", false, &f7)));
+    SetupUninitializedTailFile(h, *v, f7, 2048, 2048);
+    u8 rec[kMaxMftRecordSize] = {};
+    EXPECT_TRUE(static_cast<bool>(NtfsReadMftRecord(*v, f7, rec)));
+    StoreLe64(rec + FindAttrInRec(rec, v->mft_record_size, kAttrTypeData) + 0x30, 0);
+    StampAndWriteRawMftRec(h, *v, f7, rec);
+    EXPECT_TRUE(static_cast<bool>(NtfsReadMftRecord(*v, f7, rec)));
+    DataLocation dl{};
+    EXPECT_TRUE(static_cast<bool>(NtfsResolveData(*v, rec, &dl)));
+    EXPECT_EQ(dl.size_bytes, 0ull);
 }
 
 } // namespace
@@ -640,6 +667,41 @@ u32 RamBlockDeviceCreate(const char* name, u32 sector_size, u64 sector_count)
     return h;
 }
 void BlockOwnedRegionAdd(u32, u64, u64, const char*) {}
+
+u32 BlockDeviceGeneration(u32 handle)
+{
+    return handle < g_disk_count ? g_disks[handle].generation : 0u;
+}
+
+// As drivers/storage/block.cpp: expected generation 0 is refused, not "any".
+i32 BlockDeviceReadForGeneration(u32 handle, u32 expected, u64 lba, u32 count, void* buf)
+{
+    if (expected == 0u || expected != BlockDeviceGeneration(handle))
+        return -1;
+    return BlockDeviceRead(handle, lba, count, buf);
+}
+
+i32 BlockDeviceWriteForGeneration(u32 handle, u32 expected, u64 lba, u32 count, const void* buf)
+{
+    if (expected == 0u || expected != BlockDeviceGeneration(handle))
+        return -1;
+    return BlockDeviceWrite(handle, lba, count, buf);
+}
+
+i32 BlockDeviceFlushForGeneration(u32 handle, u32 expected)
+{
+    if (expected == 0u || expected != BlockDeviceGeneration(handle))
+        return -1;
+    return BlockDeviceFlush(handle);
+}
+
+bool BlockOwnedRegionAddForGeneration(u32 handle, u32 expected, u64 first_lba, u64 count, const char* tag)
+{
+    if (expected == 0u || expected != BlockDeviceGeneration(handle))
+        return false;
+    BlockOwnedRegionAdd(handle, first_lba, count, tag);
+    return true;
+}
 
 } // namespace duetos::drivers::storage
 

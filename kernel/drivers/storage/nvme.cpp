@@ -54,6 +54,7 @@
 #include "sched/sched.h"
 #include "security/driver_domain.h"
 #include "sync/spinlock.h"
+#include "util/string.h"
 #include "util/wrap_arith.h"
 
 namespace duetos::drivers::storage
@@ -121,6 +122,12 @@ constexpr u32 kIoBufBytes = kIoBufPages * mm::kPageSize;
 // PRP list page entry count — 4 KiB / 8 bytes per entry.
 constexpr u32 kPrpListEntryCount = mm::kPageSize / sizeof(u64);
 static_assert(kIoBufPages <= kPrpListEntryCount + 1, "staging buffer exceeds single-level PRP list reach");
+// Most bytes one command moves straight from / to caller pages (NvmeDoIo). An
+// unaligned buffer touches one page more than its size; PRP1 names the first.
+constexpr u32 kDirectMaxBytes = 1024u * 1024u;
+static_assert(kDirectMaxBytes / mm::kPageSize <= kPrpListEntryCount, "direct transfer exceeds one PRP list page");
+// Poll interval while a controller that will not stop still owns caller pages.
+constexpr u64 kDmaStopPollTicks = 10;
 
 // Fallback pause budget when HPET is unavailable.
 constexpr u64 kFallbackPauseBudget = 500ULL * 1000ULL * 1000ULL;
@@ -242,6 +249,10 @@ struct Controller
     sched::Mutex staging_lock;
     sync::SpinLock cq_irq_lock;
     u64 cq_irq_seq;
+    // Completions found by the wait's timeout with no interrupt taken since the
+    // waiter went to sleep (relaxed atomic). 0 on a healthy interrupt path; every
+    // completion counts when MSI-X had to stay masked (BSP APIC ID above 0xFF).
+    u64 cq_backstop_hits;
     bool io_cq_ready_hint;
     u8 irq_vector;
     pci::MsixRoute msix_route;
@@ -259,6 +270,11 @@ struct Controller
     // staging buffer, PRP list and queue pages; they are leaked, never freed.
     bool faulted;
     bool dma_quiesce_failed;
+    // Requests in NvmeDoIo that keep their caller's buffer because this
+    // controller will not stop its DMA. Raised under staging_lock, atomic
+    // access. NvmeTeardown refuses while it is not 0: the requests still read
+    // `mmio`, `pci_addr` and `faulted`.
+    u32 held_buffers;
     // Wave 23 capabilities, quirks, CMB, and SMART telemetry snapshot.
     NvmeControllerCaps id_caps;
     NvmeCmbInfo cmb;
@@ -974,9 +990,13 @@ CqeWait WaitForCqe(Controller& ctrl, Queue& q, u16 cid, u64 budget_ms, u32* out_
             return CqeWait::TimedOut;
         }
 
-        // FL-04(c): MSI-X interrupt-driven wait synchronized against NvmeIrqHandler
-        // via cq_irq_lock + cq_irq_seq + Cli so no completion wake is lost.
-        // Never hold cq_irq_lock across WaitQueueBlockTimeout or KLOG.
+        // FL-04(c): MSI-X interrupt-driven wait. The handler bumps cq_irq_seq
+        // before it wakes cq_wait, and the sequence is sampled here before the
+        // last look at the CQ, so a completion interrupt taken on another CPU
+        // at any later point either changes the sequence (no sleep) or wakes
+        // this task. The 1-tick timeout is only a backstop for a missed
+        // interrupt and for the CSTS / deadline checks above.
+        // Never hold cq_irq_lock across the block or KLOG.
         if (ctrl.irq_vector != 0u && q.id != 0u && !NvmePanicWriteOnThisCpu())
         {
             u64 observed_seq = 0u;
@@ -995,17 +1015,19 @@ CqeWait WaitForCqe(Controller& ctrl, Queue& q, u16 cid, u64 budget_ms, u32* out_
             {
                 continue;
             }
-            duetos::arch::Cli();
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            const u32 dw3_recheck = q.cq[q.cq_head].cid_phase_status;
-            const bool seq_changed = (__atomic_load_n(&ctrl.cq_irq_seq, __ATOMIC_ACQUIRE) != observed_seq);
-            if (((dw3_recheck >> 16u) & 0x1u) == q.expected_phase || seq_changed)
+            if (duetos::sched::WaitQueueBlockIfSequenceUnchangedTimeout(&ctrl.cq_wait, &ctrl.cq_irq_seq, observed_seq,
+                                                                        /*ticks=*/1) ==
+                    duetos::sched::WaitQueueBlockResult::TimedOut &&
+                __atomic_load_n(&ctrl.cq_irq_seq, __ATOMIC_ACQUIRE) == observed_seq)
             {
-                duetos::arch::Sti();
-                continue;
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                const u32 dw3_after = q.cq[q.cq_head].cid_phase_status;
+                if (((dw3_after >> 16u) & 0x1u) == q.expected_phase)
+                {
+                    // Completed, but no interrupt was taken for it.
+                    __atomic_fetch_add(&ctrl.cq_backstop_hits, 1u, __ATOMIC_RELAXED);
+                }
             }
-            duetos::sched::WaitQueueBlockTimeout(&ctrl.cq_wait, /*ticks=*/1);
-            duetos::arch::Sti();
         }
         else
         {
@@ -1258,14 +1280,16 @@ bool SubmitAndWait(Controller& ctrl, Queue& q, SqEntry entry, u32* out_cmd_speci
 
 // --- PCI discovery + controller enable --------------------------------------
 
+// BAR0 decode only. Bus mastering waits for a confirmed reset (CSTS.RDY=0): it
+// may be off because a hung command still names a buffer that was handed back.
+void EnablePciDecode(pci::DeviceAddress addr)
+{
+    pci::PciConfigWrite32(addr, 0x04, pci::PciConfigRead32(addr, 0x04) | kPciCmdMmio);
+}
+
 void EnablePciBusMaster(pci::DeviceAddress addr)
 {
-    const u32 cmd_status = pci::PciConfigRead32(addr, 0x04);
-    const u16 status = static_cast<u16>(cmd_status >> 16u);
-    u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
-    cmd = static_cast<u16>(cmd | kPciCmdMmio | kPciCmdBusMaster);
-    const u32 updated = static_cast<u32>(cmd) | (static_cast<u32>(status) << 16u);
-    pci::PciConfigWrite32(addr, 0x04, updated);
+    pci::PciConfigWrite32(addr, 0x04, pci::PciConfigRead32(addr, 0x04) | kPciCmdMmio | kPciCmdBusMaster);
 }
 
 // DP-20: claim the controller's DMA identity. Must run before bus mastering is
@@ -1333,6 +1357,7 @@ bool ResetAndEnable(Controller& ctrl)
     {
         return false;
     }
+    EnablePciBusMaster(ctrl.pci_addr);
 
     if (ctrl.admin_queue_entries < 2u)
     {
@@ -1748,28 +1773,46 @@ bool CreateIoQueues(Controller& ctrl)
 
 // --- BlockDevice vtable -----------------------------------------------------
 
-void BuildPrp(Controller& ctrl, u32 byte_count, u64* prp1_out, u64* prp2_out)
+// Describe the physically contiguous range [base, base + byte_count) to the
+// controller (NVMe base spec 2.0 sec 4.1.1). PRP1 may start inside a page
+// (dword aligned); every later entry is a whole page: none, one (PRP2 itself)
+// or ctrl's single PRP list page. Caller holds ctrl.staging_lock, which guards
+// that page, and keeps the range within kDirectMaxBytes.
+void BuildPrp(Controller& ctrl, u64 base, u32 byte_count, u64* prp1_out, u64* prp2_out)
 {
-    const u64 base = ctrl.io_buf_phys;
-    if (byte_count <= mm::kPageSize)
-    {
-        *prp1_out = base;
-        *prp2_out = 0;
-        return;
-    }
-    if (byte_count <= 2u * mm::kPageSize)
-    {
-        *prp1_out = base;
-        *prp2_out = base + mm::kPageSize;
-        return;
-    }
-    const u32 page_count = (byte_count + static_cast<u32>(mm::kPageSize) - 1u) / static_cast<u32>(mm::kPageSize);
+    const u64 in_first_page = mm::kPageSize - (base & (mm::kPageSize - 1u));
     *prp1_out = base;
-    *prp2_out = ctrl.prp_list_phys;
-    for (u32 i = 1u; i < page_count; ++i)
+    *prp2_out = 0;
+    if (byte_count <= in_first_page)
     {
-        ctrl.prp_list_virt[i - 1u] = base + static_cast<u64>(i) * mm::kPageSize;
+        return;
     }
+    const u64 second_page = base + in_first_page;
+    const u64 rest = byte_count - in_first_page;
+    if (rest <= mm::kPageSize)
+    {
+        *prp2_out = second_page;
+        return;
+    }
+    const u64 entries = (rest + mm::kPageSize - 1u) / mm::kPageSize;
+    for (u64 i = 0u; i < entries; ++i)
+    {
+        ctrl.prp_list_virt[i] = second_page + i * mm::kPageSize;
+    }
+    *prp2_out = ctrl.prp_list_phys;
+}
+
+SqEntry MakeRwEntry(const NvmeNamespaceDesc& ns, bool write, u64 lba, u32 count, u64 prp1, u64 prp2)
+{
+    SqEntry e{};
+    e.cdw0 = write ? kIoOpWrite : kIoOpRead;
+    e.nsid = ns.nsid;
+    e.prp1 = prp1;
+    e.prp2 = prp2;
+    e.cdw10 = static_cast<u32>(lba & 0xFFFFFFFFu);
+    e.cdw11 = static_cast<u32>((lba >> 32u) & 0xFFFFFFFFu);
+    e.cdw12 = (count - 1u) & 0xFFFFu;
+    return e;
 }
 
 bool ResolveNsCookie(void* cookie, Controller** out_ctrl, NvmeNamespaceDesc* out_ns)
@@ -1926,42 +1969,175 @@ i32 NvmeDoIoBounded(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u
 
     if (write)
     {
-        for (u64 i = 0; i < user_bytes; ++i)
-            ctrl.io_buf_virt[i] = bytes[i];
-        for (u64 i = user_bytes; i < total_bytes; ++i)
-            ctrl.io_buf_virt[i] = 0;
+        memcpy(ctrl.io_buf_virt, bytes, user_bytes);
+        memset(ctrl.io_buf_virt + user_bytes, 0, total_bytes - user_bytes);
     }
 
     u64 prp1 = 0;
     u64 prp2 = 0;
-    BuildPrp(ctrl, static_cast<u32>(total_bytes), &prp1, &prp2);
-
-    SqEntry e{};
-    e.cdw0 = write ? kIoOpWrite : kIoOpRead;
-    e.nsid = ns.nsid;
-    e.prp1 = prp1;
-    e.prp2 = prp2;
-    e.cdw10 = static_cast<u32>(lba & 0xFFFFFFFFu);
-    e.cdw11 = static_cast<u32>((lba >> 32u) & 0xFFFFFFFFu);
-    e.cdw12 = (count - 1u) & 0xFFFFu;
-
-    if (!SubmitAndWait(ctrl, ctrl.io, e, nullptr, wait))
+    BuildPrp(ctrl, ctrl.io_buf_phys, static_cast<u32>(total_bytes), &prp1, &prp2);
+    if (!SubmitAndWait(ctrl, ctrl.io, MakeRwEntry(ns, write, lba, count, prp1, prp2), nullptr, wait))
     {
         return -1;
     }
 
     if (!write)
     {
-        for (u64 i = 0; i < user_bytes; ++i)
-            bytes[i] = ctrl.io_buf_virt[i];
+        memcpy(bytes, ctrl.io_buf_virt, user_bytes);
     }
     return 0;
 }
 
+// May this controller DMA straight from / to `buf`? Only if the whole range is
+// physically contiguous direct-map memory, dword aligned (PRP1), inside the
+// controller's IOMMU domain, and the function's PCI address is known, so bus
+// mastering can be cut if a command hangs. The block layer's caller owns the
+// buffer until the request returns, so the pages stay put meanwhile; anything
+// that does not qualify goes through the staging buffer.
+bool NvmeDirectPhys(Controller& ctrl, const void* buf, u64 bytes, mm::PhysAddr* out_phys)
+{
+    const uptr virt = reinterpret_cast<uptr>(buf);
+    return ctrl.has_pci_addr && ctrl.dma != nullptr && (virt & 3u) == 0u && BlockBufferIsDmaDirect(buf, bytes) &&
+           mm::TryVirtToPhys(virt, out_phys) && mm::DmaRangeIsMapped(*ctrl.dma, *out_phys, bytes);
+}
+
+// After a failed command: can the controller still move data for it? Not when
+// the controller never faulted, or was re-initialised since (the command
+// completed, was aborted and its CQE consumed, or ended with a confirmed
+// reset), when CSTS.RDY reads 0 (reset done), or when the function is gone or
+// no longer a bus master. `ctrl.faulted` alone proves nothing: another
+// thread's QuiesceController sets it before the reset has taken effect.
+// Registers and atomics only; any task context, no lock needed.
+bool NvmeDmaSeenStopped(Controller& ctrl)
+{
+    if (!__atomic_load_n(&ctrl.faulted, __ATOMIC_ACQUIRE))
+    {
+        return true;
+    }
+    const u32 csts = (ctrl.mmio != nullptr) ? Reg32(ctrl, kRegCsts) : kMmioGone;
+    if (csts != kMmioGone && (csts & kCstsReady) == 0u)
+    {
+        return true;
+    }
+    // The config read also flushes writes the function posted before it.
+    const u32 cmd_status = pci::PciConfigRead32(ctrl.pci_addr, 0x04);
+    return cmd_status == 0xFFFFFFFFu || (cmd_status & kPciCmdBusMaster) == 0u;
+}
+
+enum class NvmeDirectResult : u8
+{
+    Done,
+    Failed,       // the caller's pages are its own again
+    DmaMayFollow, // failed, not stopped yet; ctrl.held_buffers was raised
+};
+
+// One command straight from / to caller memory at `phys` (NvmeDirectPhys).
+// Takes ctrl.staging_lock like the staged path: it guards the PRP list page.
+NvmeDirectResult NvmeDoIoDirect(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u64 lba, u32 count,
+                                mm::PhysAddr phys)
+{
+    QueueSubmitScope staging_guard(ctrl.staging_lock);
+    if (!__atomic_load_n(&ctrl.online, __ATOMIC_ACQUIRE) || ctrl.prp_list_virt == nullptr ||
+        !NvmeReclaimOrphan(ctrl, ctrl.io, NvmeLockWait::Block))
+    {
+        return NvmeDirectResult::Failed;
+    }
+    u64 prp1 = 0;
+    u64 prp2 = 0;
+    BuildPrp(ctrl, phys, count * ns.sector_size, &prp1, &prp2);
+    if (SubmitAndWait(ctrl, ctrl.io, MakeRwEntry(ns, write, lba, count, prp1, prp2)))
+    {
+        return NvmeDirectResult::Done;
+    }
+    if (NvmeDmaSeenStopped(ctrl))
+    {
+        return NvmeDirectResult::Failed;
+    }
+    // Reset not confirmed: cut bus mastering. Whatever turns it back on
+    // (ReattachController, ResetAndEnable) first sees CSTS.RDY=0.
+    const u32 cmd_status = pci::PciConfigRead32(ctrl.pci_addr, 0x04);
+    if (cmd_status != 0xFFFFFFFFu)
+    {
+        const u16 cmd = static_cast<u16>((cmd_status & 0xFFFFu) & ~static_cast<u32>(kPciCmdBusMaster));
+        pci::PciConfigWrite32(ctrl.pci_addr, 0x04, static_cast<u32>(cmd));
+    }
+    if (NvmeDmaSeenStopped(ctrl))
+    {
+        return NvmeDirectResult::Failed;
+    }
+    __atomic_fetch_add(&ctrl.held_buffers, 1u, __ATOMIC_SEQ_CST);
+    return NvmeDirectResult::DmaMayFollow;
+}
+
+// Transfer `count` sectors in as many commands as the limits need: up to 1 MiB
+// each straight from / to `user_buf` when the controller may reach it, else
+// 64 KiB each through the staging buffer; never above MDTS. Stops at the first
+// failed command; a failed write may have written the earlier ones. Never
+// returns while the controller could still access `user_buf`. Task context.
 i32 NvmeDoIo(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u64 lba, u32 count, void* user_buf)
 {
-    return NvmeDoIoBounded(ctrl, ns, write, lba, count, user_buf,
-                           static_cast<u64>(count) * static_cast<u64>(ns.sector_size));
+    // Held to the end, so suspend also waits for a buffer that is still owned.
+    NvmeIoFlightScope flight;
+    if (write && !NvmeWriteMutationAllowed(NvmeNoDiskWriteEnabled()))
+    {
+        return -1;
+    }
+    const u32 ss = ns.sector_size;
+    if (count == 0u || user_buf == nullptr || ss == 0u || ns.nsid == 0u || lba >= ns.sector_count ||
+        count > ns.sector_count - lba)
+    {
+        return -1;
+    }
+    auto* bytes = static_cast<u8*>(user_buf);
+    mm::PhysAddr phys = 0;
+    const bool direct = NvmeDirectPhys(ctrl, user_buf, static_cast<u64>(count) * ss, &phys);
+    u32 per_cmd_bytes = direct ? kDirectMaxBytes : kIoBufBytes;
+    if (ctrl.mdts_max_bytes != 0u && ctrl.mdts_max_bytes < per_cmd_bytes)
+    {
+        per_cmd_bytes = ctrl.mdts_max_bytes;
+    }
+    const u32 per_cmd_sectors = per_cmd_bytes / ss;
+    if (per_cmd_sectors == 0u)
+    {
+        return -1;
+    }
+    for (u32 done = 0u; done < count;)
+    {
+        const u32 chunk = (count - done < per_cmd_sectors) ? (count - done) : per_cmd_sectors;
+        const u64 offset = static_cast<u64>(done) * ss;
+        if (!direct)
+        {
+            if (NvmeDoIoBounded(ctrl, ns, write, lba + done, chunk, bytes + offset, static_cast<u64>(chunk) * ss) != 0)
+            {
+                return -1;
+            }
+        }
+        else
+        {
+            const NvmeDirectResult r = NvmeDoIoDirect(ctrl, ns, write, lba + done, chunk, phys + offset);
+            if (r == NvmeDirectResult::DmaMayFollow)
+            {
+                // Returning would let the caller reuse memory the device can
+                // still write to. Hold on to the buffer, without any lock, until
+                // the reset completes, bus mastering reads back 0, or the
+                // function is gone. The controller is already offline, so new
+                // requests fail at once.
+                core::LogWithValue(core::LogLevel::Error, "drivers/nvme",
+                                   "controller will not stop DMA; holding the caller's buffer, lba", lba + done);
+                while (!NvmeDmaSeenStopped(ctrl))
+                {
+                    duetos::sched::SchedSleepTicks(kDmaStopPollTicks);
+                }
+                __atomic_fetch_sub(&ctrl.held_buffers, 1u, __ATOMIC_SEQ_CST);
+            }
+            if (r != NvmeDirectResult::Done)
+            {
+                return -1;
+            }
+        }
+        done += chunk;
+    }
+    return 0;
 }
 
 i32 NvmeBlockRead(void* cookie, u64 lba, u32 count, void* buf)
@@ -2353,7 +2529,7 @@ bool BringUpControllerBound(const pci::Device& dev, u32 ctrl_idx)
     core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "controller found", "ctrl", ctrl_idx, "pci_bus",
                          dev.addr.bus);
 
-    EnablePciBusMaster(dev.addr);
+    EnablePciDecode(dev.addr);
     ctrl.pci_addr = dev.addr;
     ctrl.has_pci_addr = true;
     ctrl.pci_vendor_id = dev.vendor_id;
@@ -2754,7 +2930,7 @@ bool ReattachController(Controller& ctrl)
         QueueSubmitScope admin_guard(ctrl.admin.lock);
 
         RestoreCachedBar0(ctrl, cached);
-        EnablePciBusMaster(ctrl.pci_addr);
+        EnablePciDecode(ctrl.pci_addr);
 
         const u32 csts_pre = Reg32(ctrl, kRegCsts);
         if (csts_pre == kMmioGone)
@@ -2800,6 +2976,7 @@ bool ReattachController(Controller& ctrl)
         {
             return false;
         }
+        EnablePciBusMaster(ctrl.pci_addr);
         __atomic_store_n(&ctrl.dma_quiesce_failed, false, __ATOMIC_RELEASE);
         __atomic_store_n(&ctrl.faulted, false, __ATOMIC_RELEASE);
 
@@ -2855,9 +3032,10 @@ bool ReattachController(Controller& ctrl)
         if (ctrl.irq_vector != 0u && ctrl.msix_route.table_base != nullptr)
         {
             // xAPIC-format MSI-X carries an 8-bit destination; LapicCurrentId()
-            // is x2APIC-aware and an ID above 0xFF leaves MSI-X masked (WaitForCqe
-            // polls via 1-tick WaitQueueBlockTimeout while ctrl.irq_vector keeps
-            // IDT vector ownership for TeardownController).
+            // is x2APIC-aware and an ID above 0xFF leaves MSI-X masked: WaitForCqe
+            // then finds each completion when its 1-tick block times out (and
+            // counts it in cq_backstop_hits), while ctrl.irq_vector keeps IDT
+            // vector ownership for TeardownController.
             u8 bsp_id = 0;
             if (arch::ApicIdToDestination8(arch::LapicCurrentId(), &bsp_id))
             {
@@ -2966,6 +3144,7 @@ bool ReattachController(Controller& ctrl)
     return true;
 }
 
+// NvmeTeardown has checked that no request holds on to its buffer.
 void TeardownController(Controller& ctrl)
 {
     QueueSubmitScope lifecycle_guard(ctrl.lifecycle_lock);
@@ -3215,6 +3394,16 @@ const NvmeNamespaceDesc* NvmeNamespaceInfo(u32 idx)
 u32 NvmeBlockHandleAt(u32 idx)
 {
     return NvmeControllerBlockHandleAt(0u, idx);
+}
+
+u64 NvmeMissedIrqCompletions()
+{
+    u64 total = 0;
+    for (Controller& ctrl : g_ctrls)
+    {
+        total += __atomic_load_n(&ctrl.cq_backstop_hits, __ATOMIC_RELAXED);
+    }
+    return total;
 }
 
 u32 NvmeControllerCount()
@@ -3504,6 +3693,22 @@ void NvmeTeardown()
 {
     KLOG_TRACE_SCOPE("drivers/nvme", "NvmeTeardown");
     const u32 count = (g_ctrl_count <= kMaxNvmeControllers) ? g_ctrl_count : kMaxNvmeControllers;
+    for (u32 c = 0u; c < count; ++c)
+    {
+        // Wait out a command that is still being recovered: it holds the
+        // staging lock until it has either stopped the DMA or raised the count.
+        QueueSubmitScope staging_guard(g_ctrls[c].staging_lock);
+        if (__atomic_load_n(&g_ctrls[c].held_buffers, __ATOMIC_SEQ_CST) != 0u)
+        {
+            // Nothing is torn down, so the other controllers keep working and
+            // the hotplug poll goes on trying to reset this one.
+            // GAP: a command that starts between this loop and the next one and
+            // then cannot be stopped is not seen -- revisit with a restart that
+            // closes admission first.
+            KLOG_ERROR_V("drivers/nvme", "restart refused: controller will not stop DMA to a held buffer; ctrl", c);
+            return;
+        }
+    }
     for (u32 c = 0u; c < count; ++c)
     {
         TeardownController(g_ctrls[c]);

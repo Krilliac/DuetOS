@@ -30,6 +30,7 @@ typedef unsigned long NTSTATUS; /* 32-bit on MSVC LLP64 */
 typedef unsigned short wchar_t16;
 
 #define NTSTATUS_SUCCESS 0x00000000UL
+#define NTSTATUS_TIMEOUT 0x00000102UL
 #define NTSTATUS_NOT_IMPLEMENTED 0xC00000BBUL
 #define NTSTATUS_PROCESS_NOT_IN_JOB 0x00000123UL
 #define NTSTATUS_PROCESS_IN_JOB 0x00000124UL
@@ -41,6 +42,7 @@ typedef unsigned short wchar_t16;
 #define NTSTATUS_NO_MEMORY 0xC0000017UL
 #define NTSTATUS_INVALID_PARAMETER 0xC000000DUL
 #define NTSTATUS_ACCESS_DENIED 0xC0000022UL
+#define NTSTATUS_INVALID_PARAMETER_MIX 0xC0000030UL
 #define NTSTATUS_INSUFFICIENT_RESOURCES 0xC000009AUL
 #define NTSTATUS_NOT_SUPPORTED 0xC00000BBUL
 
@@ -73,6 +75,17 @@ typedef struct
     unsigned short MaximumLength;
     wchar_t16* Buffer;
 } UNICODE_STRING;
+
+/* Named create for NtCreate{Mutant,Event,Semaphore} (ntdll.c). Returns 0 when
+ * the caller gave no name and has to make an unnamed object, else 1 with the
+ * call's result in *status. kind: 0 mutex, 1 event, 2 semaphore. */
+int ntdll_create_named(unsigned int kind, void* object_attributes, unsigned long long init, HANDLE* out,
+                       NTSTATUS* status);
+
+/* Shared wait plumbing (ntdll.c, ntdll_facades.c). */
+unsigned long long ntdll_timeout_ms(const long long* timeout100ns);
+NTSTATUS ntdll_wait_multi(ULONG count, const HANDLE* handles, int wait_all, int alertable, unsigned long long ms);
+unsigned int ntdll_run_user_apcs(void);
 
 #define NTDLL_NORETURN __attribute__((noreturn))
 #define DUET_USER_TRAP_UNREACHABLE()                                                                                   \

@@ -57,16 +57,6 @@ u32 AtomicLoadAcquireU32(const volatile u32* ptr)
 #endif
 }
 
-void AtomicStoreReleaseU32(volatile u32* ptr, u32 value)
-{
-#if defined(_MSC_VER)
-    std::atomic_thread_fence(std::memory_order_release);
-    __iso_volatile_store32(reinterpret_cast<volatile int*>(ptr), static_cast<int>(value));
-#else
-    __atomic_store_n(ptr, value, __ATOMIC_RELEASE);
-#endif
-}
-
 u32 AtomicExchangeAcquireU32(volatile u32* ptr, u32 value)
 {
 #if defined(_MSC_VER)
@@ -201,6 +191,23 @@ void KeepRingAfterTimedOutConfigure(mm::PhysAddr ring_phys)
 {
     KLOG_WARN_V("drivers/usb/xhci", "Configure Endpoint timed out — transfer ring kept (controller may own it)",
                 static_cast<u64>(ring_phys));
+}
+
+InputContextScope::InputContextScope(DeviceState& dev, const Runtime& rt) : m_dev(nullptr)
+{
+    while (AtomicExchangeAcquireU32(&dev.ctx_in_use, 1u) != 0u)
+    {
+        if (XhciIsDeviceGone(dev) || XhciIsControllerGone(rt))
+            return;
+        duetos::sched::SchedSleepTicks(1);
+    }
+    m_dev = &dev;
+}
+
+InputContextScope::~InputContextScope()
+{
+    if (m_dev != nullptr)
+        AtomicStoreReleaseU32(&m_dev->ctx_in_use, 0u);
 }
 
 DeviceState* DeviceForSlot(u8 slot_id)
@@ -419,6 +426,8 @@ bool ControlInActualForDevice(DeviceState* dev, u8 bmRequestType, u8 bRequest, u
     }
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
         return false;
+    if (!XhciIsEnumerated(*dev)) // enumeration owns EP0 and the scratch page
+        return false;
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "control-in"))
         return false;
@@ -451,7 +460,7 @@ bool ControlInActualForDevice(DeviceState* dev, u8 bmRequestType, u8 bRequest, u
 }
 
 bool ControlOutForDevice(DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, const void* buf,
-                         u16 len)
+                         u16 len, u32* out_code = nullptr)
 {
     if ((bmRequestType & 0x80) != 0 || len > mm::kPageSize)
     {
@@ -469,6 +478,8 @@ bool ControlOutForDevice(DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wV
     }
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
         return false;
+    if (!XhciIsEnumerated(*dev)) // enumeration owns EP0 and the scratch page
+        return false;
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "control-out"))
         return false;
@@ -478,7 +489,7 @@ bool ControlOutForDevice(DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wV
     {
         return false;
     }
-    return ControlOutWithData(rt, dev, bmRequestType, bRequest, wValue, wIndex, buf, len, "user-control-OUT");
+    return ControlOutWithData(rt, dev, bmRequestType, bRequest, wValue, wIndex, buf, len, "user-control-OUT", out_code);
 }
 
 bool ConfigureBulkEndpointForDevice(DeviceState* dev, u8 ep_addr, u16 max_packet)
@@ -487,6 +498,10 @@ bool ConfigureBulkEndpointForDevice(DeviceState* dev, u8 ep_addr, u16 max_packet
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || (ep_addr & 0x0Fu) == 0 || max_packet == 0)
         return false;
     const bool is_in = (ep_addr & 0x80) != 0;
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    InputContextScope ctx(*dev, rt);
+    if (!ctx.Held())
+        return false;
     {
         XhciSpinLockGuard guard(is_in ? dev->bulk_in_lock : dev->bulk_out_lock);
         if (is_in && dev->bulk_in_ready)
@@ -495,7 +510,6 @@ bool ConfigureBulkEndpointForDevice(DeviceState* dev, u8 ep_addr, u16 max_packet
             return ep_addr == dev->bulk_out_ep_addr;
     }
 
-    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "configure-bulk") || XhciIsDeviceGone(*dev) || dev->input_ctx_virt == nullptr)
         return false;
 
@@ -657,6 +671,135 @@ u64 BulkSubmitForDevice(DeviceState* dev, u8 ep_addr, u64 buf_phys, u32 len)
     return trb_phys;
 }
 
+// See XhciBulkSubmitChainByToken (xhci.h).
+u64 BulkSubmitChainForDevice(DeviceState* dev, u8 ep_addr, const XhciBulkSegment* segs, u32 count, u32* out_len)
+{
+    if (out_len == nullptr)
+        return 0;
+    *out_len = 0;
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || segs == nullptr || count == 0)
+        return 0;
+    constexpr u64 kTrbBoundary = 0x10000;
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    for (u32 i = 0; i < count; ++i)
+    {
+        const u64 phys = segs[i].phys;
+        const u32 len = segs[i].len;
+        if (phys == 0 || len == 0 || (phys & (kTrbBoundary - 1)) + len > kTrbBoundary ||
+            !XhciPhysRangeAllowed(phys, len, rt.ac64))
+        {
+            KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "BulkSubmitChain: bad segment, phys", phys);
+            return 0;
+        }
+    }
+    const u8 slot_id = dev->slot_id;
+    if (XhciCheckControllerGone(rt, "bulk-submit") || rt.db_base == nullptr ||
+        (rt.max_slots != 0 && slot_id > rt.max_slots))
+        return 0;
+
+    const bool is_in = (ep_addr & 0x80) != 0;
+    XhciSpinLockGuard guard(is_in ? dev->bulk_in_lock : dev->bulk_out_lock);
+    const bool ready = is_in ? dev->bulk_in_ready : dev->bulk_out_ready;
+    const u8 cfg_ep = is_in ? dev->bulk_in_ep_addr : dev->bulk_out_ep_addr;
+    const u32 mps = is_in ? dev->bulk_in_mps : dev->bulk_out_mps;
+    Trb* const ring = is_in ? dev->bulk_in_ring : dev->bulk_out_ring;
+    const u64 ring_phys = is_in ? dev->bulk_in_ring_phys : dev->bulk_out_ring_phys;
+    const u32 slots = is_in ? dev->bulk_in_ring_slots : dev->bulk_out_ring_slots;
+    u32& idx = is_in ? dev->bulk_in_ring_idx : dev->bulk_out_ring_idx;
+    u32& cycle = is_in ? dev->bulk_in_ring_cycle : dev->bulk_out_ring_cycle;
+    if (!ready || ep_addr != cfg_ep || ring == nullptr || slots < 2 || idx >= slots || mps == 0)
+        return 0;
+
+    // The producer stands on the Link TRB: this transfer starts the next lap.
+    const bool wraps = idx == slots - 1;
+    const u32 first = wraps ? 0u : idx;
+    const u32 lap_cycle = (wraps ? cycle ^ 1u : cycle) & 1u;
+    // Stop short of the Link TRB. A TD may cross it only at a max-burst
+    // boundary (xHCI 4.11.7.1), which page-sized pieces do not guarantee on a
+    // SuperSpeed endpoint; ending the TD there costs one more doorbell per lap.
+    const u32 room = slots - 1 - first;
+    const u32 trbs = count < room ? count : room;
+    u32 total = 0;
+    for (u32 i = 0; i < trbs; ++i)
+    {
+        if (i + 1 < count && segs[i].len % mps != 0)
+            return 0; // a short packet in the middle would end the transfer
+        total += segs[i].len;
+    }
+
+    const u32 packets = (total + mps - 1) / mps;
+    const auto status_of = [&](u32 i, u32 queued_through) -> u32
+    {
+        // TD Size (bits 21:17): packets left after this TRB, 0 on the last.
+        const u32 left = (i + 1 == trbs) ? 0u : packets - queued_through / mps;
+        return segs[i].len | ((left < 31u ? left : 31u) << 17);
+    };
+    const auto flags_of = [&](u32 i) -> u32
+    {
+        // Interrupt on every short IN piece: the event names the piece, so the
+        // byte count is exact. Otherwise only the last one reports.
+        return (is_in ? kTrbCtlIsp : 0u) | (i + 1 == trbs ? kTrbCtlIoc : kTrbCtlChain);
+    };
+    // Reused ring slots: drop orphan completions of earlier transfers.
+    for (u32 i = 0; i < trbs; ++i)
+        (void)TrbEventCacheTake(ring_phys + u64(first + i) * sizeof(Trb), nullptr, nullptr, nullptr);
+    // Everything behind the head first. The controller cannot get past the
+    // head while its cycle bit is stale, so it never sees half a transfer.
+    u32 queued = segs[0].len;
+    for (u32 i = 1; i < trbs; ++i)
+    {
+        queued += segs[i].len;
+        Trb& t = ring[first + i];
+        t.param_lo = u32(segs[i].phys);
+        t.param_hi = u32(segs[i].phys >> 32);
+        t.status = status_of(i, queued);
+        t.control = (kTrbTypeNormal << 10) | flags_of(i) | lap_cycle;
+    }
+    const u64 head_phys = EnqueueRingTrb(ring, ring_phys, slots, idx, cycle, kTrbTypeNormal, u32(segs[0].phys),
+                                         u32(segs[0].phys >> 32), status_of(0, segs[0].len), flags_of(0));
+    if (head_phys == 0)
+        return 0;
+    idx = first + trbs;
+    StoreFence();
+    RingDoorbell(rt, slot_id, is_in ? dev->bulk_in_dci : dev->bulk_out_dci);
+    *out_len = total;
+    return head_phys + u64(trbs - 1) * sizeof(Trb);
+}
+
+// How many TRBs the transfer ending at `last_trb` has: the chained ones right
+// before it on the ring (a TD never spans the Link TRB). Caller holds the
+// endpoint lock. An address outside the ring counts as a single TRB.
+u32 TdTrbCountLocked(const Trb* ring, u64 ring_phys, u32 slots, u64 last_trb)
+{
+    if (ring == nullptr || last_trb < ring_phys || (last_trb - ring_phys) / sizeof(Trb) >= slots)
+        return 1;
+    const u32 last = static_cast<u32>((last_trb - ring_phys) / sizeof(Trb));
+    u32 first = last;
+    while (first > 0 && (ring[first - 1].control & kTrbCtlChain) != 0)
+        --first;
+    return last - first + 1;
+}
+
+// Take the completion of the transfer whose last TRB is `last_trb`. A short
+// packet or an error names the TRB it happened on, and a controller may post
+// the last TRB's event as well. Events are cached in ring order, so once the
+// last one is there every earlier one is too, and the earlier one is the truth.
+bool TakeTdEvent(u64 last_trb, u32 trbs, u64* event_trb, u32* code, u32* residual)
+{
+    const bool last_seen = TrbEventCacheTake(last_trb, code, residual, nullptr);
+    for (u32 back = trbs - 1; back > 0; --back)
+    {
+        const u64 trb = last_trb - u64(back) * sizeof(Trb);
+        if (TrbEventCacheTake(trb, code, residual, nullptr))
+        {
+            *event_trb = trb;
+            return true;
+        }
+    }
+    *event_trb = last_trb;
+    return last_seen;
+}
+
 // Compute bytes transferred from a TRB's programmed transfer length minus the
 // Transfer Event residual. Caller MUST hold the matching endpoint spinlock.
 // Returns 0 whenever the endpoint is not ready, ep_addr mismatches, or trb_phys
@@ -688,6 +831,7 @@ bool BulkPollForDevice(DeviceState* dev, u8 ep_addr, u64 trb_phys, u32* out_byte
     const u32 expected_gen = AtomicLoadAcquireU32(&dev->device_gen);
     const bool is_in = (ep_addr & 0x80u) != 0u;
     XhciSpinLock& ep_lock = is_in ? dev->bulk_in_lock : dev->bulk_out_lock;
+    u32 td_trbs = 1;
     {
         XhciSpinLockGuard guard(ep_lock);
         const bool ready = is_in ? dev->bulk_in_ready : dev->bulk_out_ready;
@@ -699,11 +843,13 @@ bool BulkPollForDevice(DeviceState* dev, u8 ep_addr, u64 trb_phys, u32* out_byte
             KLOG_WARN_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "BulkPoll: endpoint not ready or mismatch");
             return false;
         }
+        td_trbs = TdTrbCountLocked(ring, is_in ? dev->bulk_in_ring_phys : dev->bulk_out_ring_phys, slots, trb_phys);
     }
 
     // Helper to compute bytes-actually-transferred from the
-    // residual byte count + the TRB length we enqueued under ep_lock.
-    auto compute_bytes = [&](u32 residual) -> u32
+    // residual byte count + the TRB length we enqueued under ep_lock,
+    // plus the TRBs of the same transfer before the one the event names.
+    auto compute_bytes = [&](u64 event_trb, u32 residual) -> u32
     {
         XhciSpinLockGuard guard(ep_lock);
         if (AtomicLoadAcquireU32(&dev->device_gen) != expected_gen)
@@ -713,7 +859,11 @@ bool BulkPollForDevice(DeviceState* dev, u8 ep_addr, u64 trb_phys, u32* out_byte
         const Trb* ring = is_in ? dev->bulk_in_ring : dev->bulk_out_ring;
         const u32 slots = is_in ? dev->bulk_in_ring_slots : dev->bulk_out_ring_slots;
         const u64 ring_phys_base = is_in ? dev->bulk_in_ring_phys : dev->bulk_out_ring_phys;
-        return ComputeTransferBytesLocked(ready, cfg_ep, ep_addr, ring, ring_phys_base, slots, trb_phys, residual);
+        u32 bytes = 0;
+        for (u64 trb = trb_phys - u64(td_trbs - 1) * sizeof(Trb); trb < event_trb; trb += sizeof(Trb))
+            bytes += ComputeTransferBytesLocked(ready, cfg_ep, ep_addr, ring, ring_phys_base, slots, trb, 0);
+        return bytes +
+               ComputeTransferBytesLocked(ready, cfg_ep, ep_addr, ring, ring_phys_base, slots, event_trb, residual);
     };
 
     // Runtime event-ring ownership belongs to HidPollEntry; bulk
@@ -728,14 +878,14 @@ bool BulkPollForDevice(DeviceState* dev, u8 ep_addr, u64 trb_phys, u32* out_byte
             return false;
         u32 code = 0;
         u32 residual = 0;
-        u32 len_unused = 0;
-        if (TrbEventCacheTake(trb_phys, &code, &residual, &len_unused))
+        u64 event_trb = 0;
+        if (TakeTdEvent(trb_phys, td_trbs, &event_trb, &code, &residual))
         {
             if (AtomicLoadAcquireU32(&dev->device_gen) != expected_gen)
                 return false;
             if (out_bytes != nullptr)
-                *out_bytes = compute_bytes(residual);
-            core::CleanroomTraceRecord("xhci", "bulk-cache-hit", trb_phys, code, residual);
+                *out_bytes = compute_bytes(event_trb, residual);
+            core::CleanroomTraceRecord("xhci", "bulk-cache-hit", event_trb, code, residual);
             return code == kCompletionCodeSuccess || code == 13 /* Short Packet */;
         }
         if (AtomicLoadAcquireU32(&dev->device_gen) != expected_gen || XhciIsDeviceGone(*dev) ||
@@ -884,7 +1034,7 @@ bool XhciDeviceHasMassStorage(u64 token, bool* already_configured, u8* out_slot_
 {
     DeviceOpScope pin(DeviceOpAcquireByToken(token));
     const DeviceState* dev = pin.Get();
-    if (dev == nullptr || !dev->msc_ready)
+    if (dev == nullptr || !XhciIsEnumerated(*dev) || !dev->msc_ready)
         return false;
     if (already_configured != nullptr)
         *already_configured = dev->config_set;
@@ -897,7 +1047,7 @@ bool XhciSlotHasMassStorage(u8 slot_id, bool* already_configured)
 {
     DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
     const DeviceState* dev = pin.Get();
-    if (dev == nullptr || !dev->msc_ready)
+    if (dev == nullptr || !XhciIsEnumerated(*dev) || !dev->msc_ready)
         return false;
     if (already_configured != nullptr)
         *already_configured = dev->config_set;
@@ -960,6 +1110,12 @@ u64 XhciBulkSubmitByToken(u64 token, u8 ep_addr, u64 buf_phys, u32 len)
     return BulkSubmitForDevice(pin.Get(), ep_addr, buf_phys, len);
 }
 
+u64 XhciBulkSubmitChainByToken(u64 token, u8 ep_addr, const XhciBulkSegment* segs, u32 count, u32* out_len)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    return BulkSubmitChainForDevice(pin.Get(), ep_addr, segs, count, out_len);
+}
+
 bool XhciBulkPollByToken(u64 token, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
 {
     DeviceOpScope pin(DeviceOpAcquireByToken(token));
@@ -989,13 +1145,16 @@ bool ConfigureInterruptInEndpointForDevice(DeviceState* dev, u8 ep_addr, u16 max
                      static_cast<u64>(ep_addr));
         return false;
     }
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    InputContextScope ctx(*dev, rt);
+    if (!ctx.Held())
+        return false;
     {
         XhciSpinLockGuard guard(dev->evt_in_lock);
         if (dev->evt_in_ready)
             return dev->evt_in_ep_addr == ep_addr;
     }
 
-    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "configure-intr-in") || XhciIsDeviceGone(*dev) || dev->input_ctx_virt == nullptr)
         return false;
     const u8 slot_id = dev->slot_id;
@@ -1233,6 +1392,10 @@ bool ConfigureInterruptOutEndpointPinned(DeviceState* dev, u8 ep_addr, u16 max_p
                      static_cast<u64>(ep_addr));
         return false;
     }
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    InputContextScope ctx(*dev, rt);
+    if (!ctx.Held())
+        return false;
     {
         XhciSpinLockGuard guard(dev->int_out_lock);
         if (dev->int_out_ready)
@@ -1240,7 +1403,6 @@ bool ConfigureInterruptOutEndpointPinned(DeviceState* dev, u8 ep_addr, u16 max_p
     }
 
     const u8 slot_id = dev->slot_id;
-    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "configure-intr-out") || XhciIsDeviceGone(*dev) || dev->input_ctx_virt == nullptr)
         return false;
 
@@ -1424,9 +1586,11 @@ bool InterruptOutPollPinned(DeviceState* dev, u8 ep_addr, u64 trb_phys, u32* out
     return false;
 }
 
-bool SendHidOutputReportPinned(DeviceState* dev, u64 device_token, u32 expected_gen, u8 iface_num, u8 int_out_ep,
-                               u8 report_id, const u8* data, u32 len)
+bool SendHidOutputReportPinned(DeviceState* dev, u32 expected_gen, u8 iface_num, u8 int_out_ep, u8 report_id,
+                               const u8* data, u32 len, u32* out_code = nullptr)
 {
+    if (out_code != nullptr)
+        *out_code = 0;
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
         return false;
     if (expected_gen != 0 && AtomicLoadAcquireU32(&dev->device_gen) != expected_gen)
@@ -1508,15 +1672,10 @@ bool SendHidOutputReportPinned(DeviceState* dev, u64 device_token, u32 expected_
         return false;
 
     // No interrupt-OUT endpoint (or latched off): HID class SET_REPORT(Output)
-    // on EP0 via exact device_token so multi-controller equal-slot setups stay
-    // isolated.
-    const bool ok =
-        device_token != 0u
-            ? XhciControlOutByToken(device_token, kHidReqTypeSetReport, kHidReqSetReport,
-                                    u16(u16(u16(kHidReportTypeOutput) << 8) | u16(report_id)), u16(iface_num), data,
-                                    u16(len))
-            : XhciControlOut(dev->slot_id, kHidReqTypeSetReport, kHidReqSetReport,
-                             u16(u16(u16(kHidReportTypeOutput) << 8) | u16(report_id)), u16(iface_num), data, u16(len));
+    // on EP0 of the pinned device.
+    const bool ok = ControlOutForDevice(dev, kHidReqTypeSetReport, kHidReqSetReport,
+                                        u16(u16(u16(kHidReportTypeOutput) << 8) | u16(report_id)), u16(iface_num), data,
+                                        u16(len), out_code);
     if (g_hid_recover_fn != nullptr)
         g_hid_recover_fn(rt);
     return ok;
@@ -1566,8 +1725,10 @@ namespace internal
 {
 
 bool XhciSendHidOutputReportByToken(u64 device_token, u8 iface_num, u8 int_out_ep, u8 report_id, const u8* data,
-                                    u32 len)
+                                    u32 len, u32* out_code)
 {
+    if (out_code != nullptr)
+        *out_code = 0;
     if (device_token == 0u || data == nullptr || len == 0 || len > kXhciMaxHidOutputReportBytes)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "SendHidOutputReportByToken: bad args, len",
@@ -1575,8 +1736,8 @@ bool XhciSendHidOutputReportByToken(u64 device_token, u8 iface_num, u8 int_out_e
         return false;
     }
     DeviceOpScope pin(DeviceOpAcquireByToken(device_token));
-    return SendHidOutputReportPinned(pin.Get(), device_token, static_cast<u32>(device_token & 0xFFFFFFFFu), iface_num,
-                                     int_out_ep, report_id, data, len);
+    return SendHidOutputReportPinned(pin.Get(), static_cast<u32>(device_token & 0xFFFFFFFFu), iface_num, int_out_ep,
+                                     report_id, data, len, out_code);
 }
 
 bool XhciSendHidOutputReportChecked(u8 slot_id, u32 expected_gen, u8 iface_num, u8 int_out_ep, u8 report_id,
@@ -1594,8 +1755,7 @@ bool XhciSendHidOutputReportChecked(u8 slot_id, u32 expected_gen, u8 iface_num, 
     DeviceState* dev = pin.Get();
     if (dev == nullptr)
         return false;
-    const u64 tok = XhciMakeDeviceToken(static_cast<u32>(dev - g_devices), AtomicLoadAcquireU32(&dev->device_gen));
-    return SendHidOutputReportPinned(dev, tok, expected_gen, iface_num, int_out_ep, report_id, data, len);
+    return SendHidOutputReportPinned(dev, expected_gen, iface_num, int_out_ep, report_id, data, len);
 }
 
 } // namespace internal
@@ -1735,9 +1895,26 @@ bool EndpointRecoverForDevice(DeviceState* dev, u8 ep_addr, u64 stuck_trb, XhciE
     }
     // Stop Endpoint posts a Stopped event for the in-flight TD (ahead of its
     // own Command Completion, so it is parked by now), or the TD completed
-    // meanwhile: either event is an orphan.
+    // meanwhile: either event is an orphan, and it may name any of its TRBs.
     if (stuck_trb != 0)
-        (void)TrbEventCacheTake(stuck_trb, nullptr, nullptr, nullptr);
+    {
+        u32 td_trbs = 1;
+        if ((ep_addr & 0x80u) != 0)
+        {
+            XhciSpinLockGuard guard(dev->bulk_in_lock);
+            if (dev->bulk_in_ready && dev->bulk_in_ep_addr == ep_addr)
+                td_trbs =
+                    TdTrbCountLocked(dev->bulk_in_ring, dev->bulk_in_ring_phys, dev->bulk_in_ring_slots, stuck_trb);
+        }
+        else
+        {
+            XhciSpinLockGuard guard(dev->bulk_out_lock);
+            td_trbs =
+                TdTrbCountLocked(dev->bulk_out_ring, dev->bulk_out_ring_phys, dev->bulk_out_ring_slots, stuck_trb);
+        }
+        for (u32 back = 0; back < td_trbs; ++back)
+            (void)TrbEventCacheTake(stuck_trb - u64(back) * sizeof(Trb), nullptr, nullptr, nullptr);
+    }
     // Stop on an idle endpoint posts Stopped-Length-Invalid at the current
     // dequeue == the slot the next submit uses; it must not satisfy that poll.
     (void)TrbEventCacheTake(ctx.dequeue & ~0xFull, nullptr, nullptr, nullptr);
@@ -1766,6 +1943,30 @@ bool EndpointRecoverForDevice(DeviceState* dev, u8 ep_addr, u64 stuck_trb, XhciE
 }
 
 } // namespace
+
+// GAP: a full- or low-speed device behind a high-speed hub also needs
+// CLEAR_TT_BUFFER on that hub after a failed control transfer (USB 2.0
+// 11.24.2.3) - revisit when split transactions get their own recovery.
+bool internal::Ep0Recover(Runtime& rt, DeviceState& dev)
+{
+    dev.ep0_recover_pending = true;
+    if (XhciIsControllerGone(rt) || XhciIsDeviceGone(dev))
+        return false; // the teardown waits for us; no command would be answered
+    EpRecoverCtx ctx{&rt, dev.slot_id, /*dci=*/1,
+                     eprecover::SetTrDequeueParam(dev.ep0_ring_phys, dev.ep0_idx, dev.ep0_cycle)};
+    const eprecover::Outcome outcome = eprecover::Run(IssueEpRecoverCmd, &ctx);
+    dev.ep0_recover_pending = !eprecover::Succeeded(outcome);
+    if (dev.ep0_recover_pending)
+    {
+        KLOG_WARN_S("drivers/usb/xhci", "EP0 recovery failed", "step", eprecover::OutcomeName(outcome));
+        KLOG_DEBUG_V("drivers/usb/xhci", "EP0 recovery failed, slot", dev.slot_id);
+        return false;
+    }
+    // See EndpointRecoverForDevice: Stop on an idle endpoint posts an event at
+    // the address the next transfer starts at.
+    (void)TrbEventCacheTake(ctx.dequeue & ~0xFull, nullptr, nullptr, nullptr);
+    return true;
+}
 
 bool XhciEndpointRecover(u8 slot_id, u8 ep_addr, u64 stuck_trb, XhciEndpointRecoverResult* out)
 {

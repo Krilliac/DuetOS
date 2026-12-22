@@ -69,6 +69,15 @@ inline constexpr u8 kContNone = 0;   // function / program level
 inline constexpr u8 kContLoop = 1;   // innermost breakable is a real loop
 inline constexpr u8 kContSwitch = 2; // innermost breakable is a lowered switch
 
+// A function expression's own name while its body is parsed, innermost first.
+struct SelfName
+{
+    const char* name;
+    u32 len;
+    bool used;
+    SelfName* outer;
+};
+
 struct Parser
 {
     const Token* t;
@@ -86,6 +95,15 @@ struct Parser
     const char* swContName = nullptr; // that switch's hidden continue-flag name
     u32 swContNameLen = 0;
     u32 switchDepth = 0; // lexical switch nesting; uniquifies swContName
+
+    // The expression most recently closed by `)`: `(-2) ** 2` is legal and
+    // `-2 ** 2` is not, but both parse to the same node.
+    const AstNode* parenExpr = nullptr;
+
+    // See AstNode::fnUses. Noted per consumed token, so every form of a
+    // reference counts (`{arguments}`, a default value, a pattern).
+    bool argumentsUsed = false;
+    SelfName* selfNames = nullptr;
 
     u32 tmpCounter = 0; // uniquifies hidden %t<N> temporaries
     bool noIn = false;  // for-statement init: `in` is not a binary operator
@@ -118,7 +136,29 @@ struct Parser
         }
     }
 
-    const Token& Adv() { return t[pos < n ? pos++ : n - 1]; }
+    const Token& Adv()
+    {
+        const Token& tk = t[pos < n ? pos++ : n - 1];
+        if (tk.kind == Tok::Ident)
+            NoteName(tk);
+        return tk;
+    }
+
+    void NoteName(const Token& tk)
+    {
+        const auto is = [&tk](const char* name, u32 len)
+        {
+            if (tk.len != len)
+                return false;
+            for (u32 i = 0; i < len; ++i)
+                if (tk.start[i] != name[i])
+                    return false;
+            return true;
+        };
+        argumentsUsed = argumentsUsed || is("arguments", 9);
+        for (SelfName* s = selfNames; s; s = s->outer)
+            s->used = s->used || is(s->name, s->len);
+    }
 
     bool Accept(Tok k)
     {
@@ -718,44 +758,62 @@ struct BinInfo
     int bp;
 };
 
+constexpr int kPowBp = 12; // `**`, the only right-associative one
+
 BinInfo BinOpOf(Tok k)
 {
     switch (k)
     {
+    case Tok::Nullish:
+        return {Op::Nullish, 1};
     case Tok::OrOr:
         return {Op::Or, 2};
     case Tok::AndAnd:
         return {Op::And, 3};
+    case Tok::Pipe:
+        return {Op::BitOr, 4};
+    case Tok::Caret:
+        return {Op::BitXor, 5};
+    case Tok::Amp:
+        return {Op::BitAnd, 6};
     case Tok::EqEq:
-        return {Op::EqEq, 4};
+        return {Op::EqEq, 7};
     case Tok::NotEq:
-        return {Op::NotEq, 4};
+        return {Op::NotEq, 7};
     case Tok::EqEqEq:
-        return {Op::StrictEq, 4};
+        return {Op::StrictEq, 7};
     case Tok::NotEqEq:
-        return {Op::StrictNotEq, 4};
+        return {Op::StrictNotEq, 7};
     case Tok::Lt:
-        return {Op::Lt, 5};
+        return {Op::Lt, 8};
     case Tok::Gt:
-        return {Op::Gt, 5};
+        return {Op::Gt, 8};
     case Tok::LtEq:
-        return {Op::Le, 5};
+        return {Op::Le, 8};
     case Tok::GtEq:
-        return {Op::Ge, 5};
+        return {Op::Ge, 8};
     case Tok::KwIn:
-        return {Op::In, 5};
+        return {Op::In, 8};
     case Tok::KwInstanceof:
-        return {Op::Instanceof, 5};
+        return {Op::Instanceof, 8};
+    case Tok::Shl:
+        return {Op::Shl, 9};
+    case Tok::Shr:
+        return {Op::Shr, 9};
+    case Tok::UShr:
+        return {Op::UShr, 9};
     case Tok::Plus:
-        return {Op::Add, 6};
+        return {Op::Add, 10};
     case Tok::Minus:
-        return {Op::Sub, 6};
+        return {Op::Sub, 10};
     case Tok::Star:
-        return {Op::Mul, 7};
+        return {Op::Mul, 11};
     case Tok::Slash:
-        return {Op::Div, 7};
+        return {Op::Div, 11};
     case Tok::Percent:
-        return {Op::Mod, 7};
+        return {Op::Mod, 11};
+    case Tok::StarStar:
+        return {Op::Pow, kPowBp};
     default:
         return {Op::None, 0};
     }
@@ -940,6 +998,13 @@ AstNode* ParseObjectPattern(Parser& p)
     return FinishPattern(p, pat, elems, defs) ? pat : nullptr;
 }
 
+// `undefined` is an ordinary name to ECMA-262: `function (window, undefined)`.
+// GAP: reading it always gives the value undefined, whatever was bound.
+bool IsBindingName(Tok k)
+{
+    return k == Tok::Ident || k == Tok::KwUndefined;
+}
+
 AstNode* ParseBindingTarget(Parser& p)
 {
     ParseRecurseGuard recurseGuard(p);
@@ -949,7 +1014,7 @@ AstNode* ParseBindingTarget(Parser& p)
         return ParseArrayPattern(p);
     if (p.Is(Tok::LBrace))
         return ParseObjectPattern(p);
-    if (p.Is(Tok::Ident))
+    if (IsBindingName(p.Kind()))
     {
         AstNode* id = MkIdent(p, p.Cur().start, p.Cur().len);
         p.Adv();
@@ -1155,6 +1220,8 @@ void ParseFunctionTail(Parser& p, AstNode* fn)
         return;
     NodeVec prologue;
     LabelFrame labels(p);
+    const bool outerArguments = p.argumentsUsed; // an arrow shares its parent's, this does not
+    p.argumentsUsed = false;
     ParseParams(p, fn, prologue);
     if (!p.ok)
         return;
@@ -1165,6 +1232,9 @@ void ParseFunctionTail(Parser& p, AstNode* fn)
         NoInScope noIn(p, false);
         fn->a = ParseBlock(p);
     }
+    if (p.argumentsUsed)
+        fn->fnUses |= kFnUsesArguments;
+    p.argumentsUsed = outerArguments;
     ApplyPrologue(p, fn, prologue);
 }
 
@@ -1332,7 +1402,7 @@ AstNode* ParseObjectLit(Parser& p)
 // ES2023 §15.3 enforces `[no LineTerminator here]` before `=>`.
 bool LooksLikeArrow(Parser& p)
 {
-    if (p.Is(Tok::Ident) && p.Peek(1).kind == Tok::Arrow && !p.Peek(1).newlineBefore)
+    if (IsBindingName(p.Kind()) && p.Peek(1).kind == Tok::Arrow && !p.Peek(1).newlineBefore)
         return true;
     if (!p.Is(Tok::LParen))
         return false;
@@ -1365,7 +1435,7 @@ AstNode* ParseArrow(Parser& p)
         return nullptr;
     NodeVec prologue;
     LabelFrame labels(p);
-    if (p.Is(Tok::Ident))
+    if (IsBindingName(p.Kind()))
     {
         // single param without parens
         fn->kids = p.arena.NewArray<AstNode*>(1);
@@ -1420,6 +1490,13 @@ AstNode* ParseFunctionExpr(Parser& p)
         fn->str = p.Cur().start;
         fn->strLen = p.Cur().len;
         p.Adv();
+        SelfName self{fn->str, fn->strLen, false, p.selfNames};
+        p.selfNames = &self;
+        ParseFunctionTail(p, fn);
+        p.selfNames = self.outer;
+        if (self.used)
+            fn->fnUses |= kFnUsesSelfName;
+        return p.ok ? fn : nullptr;
     }
     ParseFunctionTail(p, fn);
     return p.ok ? fn : nullptr;
@@ -1799,8 +1876,8 @@ AstNode* ParsePrimary(Parser& p)
             return nullptr;
         n->str = tk.strData;
         n->strLen = tk.strLen;
-        n->reFlags = tk.reFlags;
-        n->reFlagsLen = tk.reFlagsLen;
+        n->reFlags = RegexFlags(tk);
+        n->reFlagsLen = RegexFlagsLen(tk);
         p.Adv();
         return n;
     }
@@ -1846,6 +1923,7 @@ AstNode* ParsePrimary(Parser& p)
         p.Adv();
         AstNode* e = ParseExpr(p);
         p.Expect(Tok::RParen, "expected ')'");
+        p.parenExpr = e;
         return e;
     }
     case Tok::LBracket:
@@ -1918,6 +1996,8 @@ AstNode* ParseNewExpr(Parser& p)
             callee = idx;
         }
     }
+    if (p.Is(Tok::QuestionDot))
+        p.Fail("an optional chain cannot be constructed with 'new'");
     if (!p.ok)
         return nullptr;
     AstNode* call = p.Node(Ast::Call);
@@ -1982,33 +2062,24 @@ AstNode* ParsePostfix(Parser& p)
     AstNode* e = p.Is(Tok::KwNew) ? ParseNewExpr(p) : (p.Is(Tok::KwSuper) ? ParseSuper(p) : ParsePrimary(p));
     if (!p.ok)
         return nullptr;
+    bool inChain = false; // a `?.` was seen: the rest of the links belong to its chain
     for (;;)
     {
         if (p.Is(Tok::TemplateStr))
         {
+            if (inChain)
+            {
+                p.Fail("a template cannot follow an optional chain");
+                return nullptr;
+            }
             e = ParseTaggedTemplate(p, e);
             if (!p.ok)
                 return nullptr;
             continue;
         }
-        if (p.Is(Tok::Dot))
-        {
-            p.Adv();
-            if (!IsIdentName(p.Kind()))
-            {
-                p.Fail("expected property name after '.'");
-                return nullptr;
-            }
-            AstNode* m = p.Node(Ast::Member);
-            if (!m)
-                return nullptr;
-            m->a = e;
-            m->str = p.Cur().start;
-            m->strLen = p.Cur().len;
-            p.Adv();
-            e = m;
-        }
-        else if (p.Is(Tok::LBracket))
+        const bool optional = p.Accept(Tok::QuestionDot);
+        inChain = inChain || optional;
+        if (p.Is(Tok::LBracket))
         {
             p.Adv();
             AstNode* idx = p.Node(Ast::Index);
@@ -2030,12 +2101,41 @@ AstNode* ParsePostfix(Parser& p)
             p.Expect(Tok::RParen, "expected ')'");
             e = call;
         }
+        else if (optional || p.Accept(Tok::Dot))
+        {
+            if (!IsIdentName(p.Kind()))
+            {
+                p.Fail("expected property name after '.'");
+                return nullptr;
+            }
+            AstNode* m = p.Node(Ast::Member);
+            if (!m)
+                return nullptr;
+            m->a = e;
+            m->str = p.Cur().start;
+            m->strLen = p.Cur().len;
+            p.Adv();
+            e = m;
+        }
         else
         {
             break;
         }
         if (!p.ok)
             return nullptr;
+        if (optional)
+            e->op = Op::Optional;
+    }
+    if (inChain)
+    {
+        // Not an assignment or `++` target: a chain may have no reference at all.
+        // GAP: `(a?.b)()` calls with `this` undefined instead of `a` -- keep the
+        // parentheses in the tree when a page needs it.
+        AstNode* chain = p.Node(Ast::OptChain);
+        if (!chain)
+            return nullptr;
+        chain->a = e;
+        e = chain;
     }
     // Postfix increment/decrement: x++ / x-- — yields the OLD value.
     // ES2023 §13.4 [no LineTerminator here] ++ / --: if a line terminator
@@ -2094,6 +2194,9 @@ AstNode* ParseUnary(Parser& p)
     case Tok::Not:
         op = Op::NotOp;
         break;
+    case Tok::Tilde:
+        op = Op::BitNot;
+        break;
     case Tok::KwTypeof:
         op = Op::Typeof;
         break;
@@ -2110,7 +2213,19 @@ AstNode* ParseUnary(Parser& p)
             return nullptr;
         p.Adv();
         n->a = ParseUnary(p);
-        return p.ok ? n : nullptr;
+        if (!p.ok)
+            return nullptr;
+        if (n->a->kind == Ast::OptChain && !n->a->boolVal)
+        {
+            // Delete the chain's last link, inside the chain: `delete a?.b` is
+            // true without touching anything when `a` is null.
+            AstNode* chain = n->a;
+            n->a = chain->a;
+            chain->a = n;
+            chain->boolVal = true;
+            return chain;
+        }
+        return n;
     }
     default:
         break;
@@ -2131,6 +2246,12 @@ AstNode* ParseUnary(Parser& p)
     return ParsePostfix(p);
 }
 
+// True for an `&&` / `||` expression that was not closed by parentheses.
+static bool IsBareAndOr(const Parser& p, const AstNode* n)
+{
+    return n->kind == Ast::Logical && n->op != Op::Nullish && n != p.parenExpr;
+}
+
 AstNode* ParseBinary(Parser& p, int minBp)
 {
     AstNode* lhs = ParseUnary(p);
@@ -2142,11 +2263,37 @@ AstNode* ParseBinary(Parser& p, int minBp)
         if (bi.op == Op::None || bi.bp < minBp || (bi.op == Op::In && p.noIn))
             break;
         Op op = bi.op;
+        const bool bareUnary =
+            lhs->kind == Ast::Unary || lhs->kind == Ast::Delete || (lhs->kind == Ast::OptChain && lhs->boolVal);
+        if (op == Op::Pow && bareUnary && lhs != p.parenExpr)
+        {
+            p.Fail("a unary operand of '**' needs parentheses");
+            return nullptr;
+        }
+        // ECMA-262 13.13: `??` does not mix with `&&` / `||` without parentheses.
+        // It binds loosest, so only its own operands can be the other kind.
+        const bool badMix = op == Op::Nullish && IsBareAndOr(p, lhs);
         p.Adv();
-        AstNode* rhs = ParseBinary(p, bi.bp + 1);
+        AstNode* rhs = nullptr;
+        if (op == Op::Pow)
+        {
+            ParseRecurseGuard recurseGuard(p); // right-associative: one level per operator
+            if (ParseStackExhausted(p))
+                return nullptr;
+            rhs = ParseBinary(p, kPowBp);
+        }
+        else
+        {
+            rhs = ParseBinary(p, bi.bp + 1);
+        }
         if (!p.ok)
             return nullptr;
-        bool logical = (op == Op::And || op == Op::Or);
+        if (badMix || (op == Op::Nullish && IsBareAndOr(p, rhs)))
+        {
+            p.Fail("mixing '&&' or '||' with the nullish operator needs parentheses");
+            return nullptr;
+        }
+        bool logical = (op == Op::And || op == Op::Or || op == Op::Nullish);
         AstNode* n = p.arena.New<AstNode>();
         if (!n)
         {
@@ -2201,6 +2348,26 @@ Op AssignOpOf(Tok k)
         return Op::AssignDiv;
     case Tok::PercentEq:
         return Op::AssignMod;
+    case Tok::StarStarEq:
+        return Op::AssignPow;
+    case Tok::AmpEq:
+        return Op::AssignBitAnd;
+    case Tok::PipeEq:
+        return Op::AssignBitOr;
+    case Tok::CaretEq:
+        return Op::AssignBitXor;
+    case Tok::ShlEq:
+        return Op::AssignShl;
+    case Tok::ShrEq:
+        return Op::AssignShr;
+    case Tok::UShrEq:
+        return Op::AssignUShr;
+    case Tok::AndAndEq:
+        return Op::AssignAnd;
+    case Tok::OrOrEq:
+        return Op::AssignOr;
+    case Tok::NullishEq:
+        return Op::AssignNullish;
     default:
         return Op::None;
     }
@@ -2836,7 +3003,8 @@ AstNode* ParseFunctionDecl(Parser& p)
         p.Fail("function declaration requires a name");
         return nullptr;
     }
-    return fn; // interp treats a top-level/Block Function with a name as a decl
+    fn->fnUses &= static_cast<u8>(~kFnUsesSelfName); // bound in the enclosing scope instead
+    return fn;                                       // interp treats a top-level/Block Function with a name as a decl
 }
 
 AstNode* ParseStatement(Parser& p)
@@ -3019,6 +3187,43 @@ ParseResult Parse(const TokenStream& toks, Arena& arena)
 
     r.program = prog;
     r.ok = true;
+    return r;
+}
+
+ParseResult ParseScript(const char* src, u32 len, Arena& arena, bool copySource)
+{
+    ParseResult r{};
+    const u64 top = arena.TopMark();
+    const u64 mark = arena.Mark();
+    const u64 saved = arena.ScopeBegin();
+    const char* text = src;
+    if (copySource && len != 0)
+    {
+        char* own = static_cast<char*>(arena.Alloc(len, 1));
+        if (own)
+            memcpy(own, src, len);
+        text = own;
+    }
+    if (text || len == 0)
+    {
+        const TokenStream toks = Lex(text, len, arena);
+        if (toks.ok)
+            r = Parse(toks, arena);
+        else
+        {
+            r.errMsg = toks.errMsg;
+            r.errLine = toks.errLine;
+        }
+    }
+    else
+    {
+        r.errMsg = "out of memory for the script text";
+    }
+    arena.ReleaseTop(top);
+    if (r.ok)
+        arena.ScopeAbandon(saved);
+    else
+        arena.ScopeEnd(mark, saved);
     return r;
 }
 

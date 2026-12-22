@@ -268,6 +268,16 @@ bool ReadUsbPrimarySnapshot(UsbPrimarySnapshot* out)
     return true;
 }
 
+// The DMA position, read with g_mixer_lock held. The cursor table takes a
+// position behind the last one as a full turn of the ring, so two tasks must
+// not read it first and then take the lock in the other order.
+duetos::u32 StreamPosMixerLocked()
+{
+    return g.pcm_handle == drivers::audio::hda::kHdaPcmInvalidHandle
+               ? 0u
+               : drivers::audio::hda::HdaPcmStreamPos(g.pcm_handle);
+}
+
 template <typename Fn> bool WithPlaybackRingLocked(bool sync_for_device, Fn&& fn)
 {
     if (g.pcm_handle != drivers::audio::hda::kHdaPcmInvalidHandle)
@@ -895,88 +905,91 @@ bool GetProducerCursorInfo(duetos::u32 producer_id, AudioProducerCursorInfo* out
     return ok;
 }
 
+namespace
+{
+// Mix into `slot_id` on the active output. Under g_mixer_lock; the USB
+// registry lock and the HDA stream's own lock nest inside it.
+duetos::u32 WriteSlotLocked(duetos::u32 slot_id, const duetos::i16* samples, duetos::u32 frame_count, bool usb_out)
+{
+    if (slot_id >= kMaxAudioProducers || !g_cursor_table.slots[slot_id].active)
+        return 0;
+    AudioProducerSlot& slot = g_cursor_table.slots[slot_id];
+    const duetos::u64 mixer_pid = slot.owner_bound ? slot.owner_pid : static_cast<duetos::u64>(slot.owner_tag);
+    bool muted = false;
+    const duetos::u8 vol =
+        ResolveEffectiveOwnerVolLocked(mixer_pid, AtomicLoadU8(&g_master_volume), AtomicLoadBool(&g_muted), &muted);
+    if (usb_out)
+        return drivers::usb::UsbAudioPrimaryMixPcmS16Stereo(&slot.usb_abs_frame, samples, frame_count, vol, muted);
+
+    const duetos::u32 lpib = StreamPosMixerLocked();
+    duetos::u32 written = 0u;
+    (void)WithPlaybackRingLocked(
+        /*sync_for_device=*/true, [&](duetos::i16* dst)
+        { written = CursorTableWritePcm(&g_cursor_table, dst, slot_id, samples, frame_count, lpib, vol, muted); });
+    return written;
+}
+
+bool UsbIsTheOutput()
+{
+    return AudioGetOutputBackend() == AudioOutputBackend::UsbAudio && drivers::usb::UsbAudioHasActiveOutput();
+}
+} // namespace
+
 duetos::u32 WritePcmProducer(duetos::u32 producer_id, const duetos::i16* samples, duetos::u32 frame_count)
 {
     if (samples == nullptr || frame_count == 0)
         return 0;
-    if (AudioGetOutputBackend() == AudioOutputBackend::UsbAudio && drivers::usb::UsbAudioHasActiveOutput())
-    {
-        bool has_slot = false;
-        duetos::u8 eff_vol = 100u;
-        bool eff_muted = false;
-        {
-            auto flags = sync::SpinLockAcquire(g_mixer_lock);
-            const duetos::u8 vol = AtomicLoadU8(&g_master_volume);
-            const bool master_muted = AtomicLoadBool(&g_muted);
-            has_slot = (producer_id < kMaxAudioProducers && g_cursor_table.slots[producer_id].active);
-            if (has_slot)
-            {
-                const duetos::u64 slot_pid =
-                    g_cursor_table.slots[producer_id].owner_bound
-                        ? g_cursor_table.slots[producer_id].owner_pid
-                        : static_cast<duetos::u64>(g_cursor_table.slots[producer_id].owner_tag);
-                eff_muted = master_muted;
-                eff_vol = ResolveEffectiveOwnerVolLocked(slot_pid, vol, master_muted, &eff_muted);
-            }
-            sync::SpinLockRelease(g_mixer_lock, flags);
-        }
-        if (!has_slot)
-            return 0;
-        return drivers::usb::UsbAudioPrimaryPushPcmS16StereoScaled(samples, frame_count, eff_vol, eff_muted);
-    }
-    const duetos::u32 lpib = StreamPos();
+    const bool usb_out = UsbIsTheOutput();
     auto flags = sync::SpinLockAcquire(g_mixer_lock);
-    if (g_cursor_table.buffer_frames == 0)
-        CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
-    const duetos::u8 vol = AtomicLoadU8(&g_master_volume);
-    const bool master_muted = AtomicLoadBool(&g_muted);
-    const bool has_slot = (producer_id < kMaxAudioProducers && g_cursor_table.slots[producer_id].active);
-    const duetos::u64 slot_pid = has_slot
-                                     ? (g_cursor_table.slots[producer_id].owner_bound
-                                            ? g_cursor_table.slots[producer_id].owner_pid
-                                            : static_cast<duetos::u64>(g_cursor_table.slots[producer_id].owner_tag))
-                                     : 0u;
-    bool eff_muted = master_muted;
-    const duetos::u8 eff_vol = has_slot ? ResolveEffectiveOwnerVolLocked(slot_pid, vol, master_muted, &eff_muted) : vol;
-    duetos::u32 written = 0u;
-    (void)WithPlaybackRingLocked(
-        /*sync_for_device=*/true,
-        [&](duetos::i16* dst) {
-            written =
-                CursorTableWritePcm(&g_cursor_table, dst, producer_id, samples, frame_count, lpib, eff_vol, eff_muted);
-        });
+    const duetos::u32 written = WriteSlotLocked(producer_id, samples, frame_count, usb_out);
     sync::SpinLockRelease(g_mixer_lock, flags);
     return written;
 }
 
-duetos::u32 WritePcmForOwner(duetos::u64 owner_pid, const duetos::i16* samples, duetos::u32 frame_count)
+duetos::u32 WritePcmForOwner(duetos::u64 owner_pid, const duetos::i16* samples, duetos::u32 frame_count,
+                             duetos::u32 stream)
 {
-    if (samples == nullptr || frame_count == 0)
+    if (samples == nullptr || frame_count == 0 || stream >= kMaxStreamsPerOwner)
         return 0;
-    if (AudioGetOutputBackend() == AudioOutputBackend::UsbAudio && drivers::usb::UsbAudioHasActiveOutput())
-    {
-        bool eff_muted = false;
-        const duetos::u8 eff_vol = AudioEffectiveOwnerVolume(owner_pid, &eff_muted);
-        return drivers::usb::UsbAudioPrimaryPushPcmS16StereoScaled(samples, frame_count, eff_vol, eff_muted);
-    }
-    const duetos::u32 lpib = StreamPos();
+    const bool usb_out = UsbIsTheOutput();
     auto flags = sync::SpinLockAcquire(g_mixer_lock);
-    if (g_cursor_table.buffer_frames == 0)
-        CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
-    const duetos::u8 vol = AtomicLoadU8(&g_master_volume);
-    const bool master_muted = AtomicLoadBool(&g_muted);
-    bool eff_muted = master_muted;
-    const duetos::u8 eff_vol = ResolveEffectiveOwnerVolLocked(owner_pid, vol, master_muted, &eff_muted);
-    duetos::u32 written = 0u;
-    (void)WithPlaybackRingLocked(
-        /*sync_for_device=*/true,
-        [&](duetos::i16* dst)
-        {
-            written = CursorTableWriteForOwner(&g_cursor_table, dst, owner_pid, samples, frame_count, lpib, eff_vol,
-                                               eff_muted);
-        });
+    const duetos::u32 slot_id = CursorTableFindOrAcquireOwner(&g_cursor_table, owner_pid, stream);
+    const duetos::u32 written = WriteSlotLocked(slot_id, samples, frame_count, usb_out);
     sync::SpinLockRelease(g_mixer_lock, flags);
     return written;
+}
+
+duetos::u32 QueuedFramesForOwner(duetos::u64 owner_pid, duetos::u32 stream)
+{
+    const bool usb_out = UsbIsTheOutput();
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    duetos::u32 queued = 0u;
+    if (usb_out)
+    {
+        for (const AudioProducerSlot& s : g_cursor_table.slots)
+        {
+            if (s.active && s.owner_bound && s.owner_pid == owner_pid && s.owner_stream == stream)
+                queued = drivers::usb::UsbAudioPrimaryQueuedFrames(s.usb_abs_frame);
+        }
+    }
+    else
+    {
+        CursorTableSyncLpib(&g_cursor_table, StreamPosMixerLocked());
+        queued = CursorTableQueuedForOwner(&g_cursor_table, owner_pid, stream);
+    }
+    sync::SpinLockRelease(g_mixer_lock, flags);
+    return queued;
+}
+
+duetos::u32 UsbQueuedFramesForProducer(duetos::u32 producer_id)
+{
+    if (producer_id >= kMaxAudioProducers || !UsbIsTheOutput())
+        return 0;
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    const AudioProducerSlot& slot = g_cursor_table.slots[producer_id];
+    const duetos::u32 queued = slot.active ? drivers::usb::UsbAudioPrimaryQueuedFrames(slot.usb_abs_frame) : 0u;
+    sync::SpinLockRelease(g_mixer_lock, flags);
+    return queued;
 }
 
 duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid)

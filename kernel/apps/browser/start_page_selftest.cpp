@@ -52,8 +52,23 @@ void StartPageSelfTest()
         fail(5);
         return;
     }
+    // 6: quick-ask chips sit cleanly between PromptRect and TileRect with zero overlap.
+    const Rect qc0 = p.QuickChipRect(0, content);
+    const Rect qc3 = p.QuickChipRect(3, content);
+    if (qc0.w == 0 || qc0.y <= pr.y + pr.h || qc0.y + qc0.h >= p.TileRect(0, content).y || qc3.x <= qc0.x)
+    {
+        fail(6);
+        return;
+    }
+    h = p.HitTest(content, qc0.x + qc0.w / 2, qc0.y + qc0.h / 2);
+    if (h.kind != StartHitKind::QuickAsk || h.index != 0)
+    {
+        fail(7);
+        return;
+    }
 
-    arch::SerialWrite("[startpage-selftest] PASS (5 tiles, centred row, tile+prompt hit-test, prompt width)\n");
+    arch::SerialWrite(
+        "[startpage-selftest] PASS (5 tiles, centred row, tile+prompt+quickask hit-test, prompt width)\n");
 }
 
 } // namespace duetos::apps::browser

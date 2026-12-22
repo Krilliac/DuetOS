@@ -9,10 +9,13 @@
 //   - kernel/apps/browser/dock_surface.{h,cpp}
 
 #include "apps/browser/dock_surface.h"
+#include "apps/browser/omnibox_classify.h"
 #include "apps/browser/start_page.h"
 #include "apps/browser/tab_strip.h"
 #include "apps/browser/tokens.h"
 #include "host_test_helper.h"
+
+#include <cstdio>
 
 namespace
 {
@@ -98,6 +101,28 @@ void TestDarkAndLightPaletteCohesion()
     EXPECT_EQ(TabAccentColor(TabAccent::Native, false, lightDuet), tokens::kLightAccentTeal);
     EXPECT_EQ(TabAccentColor(TabAccent::Doc, false, lightDuet), tokens::kLightAccentAmber);
     EXPECT_EQ(TabAccentColor(TabAccent::Doc, true, lightDuet), tokens::kLightAccentDanger);
+
+    // DuetAero (0x000B1120) and DuetAeroLight (0x00F4F8FD) palette cohesion & contrast.
+    const tokens::BrowserPalette aeroDark = tokens::ResolvePalette(0x000B1120U);
+    const tokens::BrowserPalette aeroLight = tokens::ResolvePalette(0x00F4F8FDU);
+    EXPECT_FALSE(aeroDark.light);
+    EXPECT_TRUE(aeroLight.light);
+    EXPECT_EQ(aeroDark.accent_teal, tokens::kAeroDarkAccentSky);
+    EXPECT_EQ(aeroLight.accent_teal, tokens::kAeroLightAccentSky);
+    EXPECT_TRUE(LumaDiff(aeroDark.ink, aeroDark.panel) >= 180U);
+    EXPECT_TRUE(LumaDiff(aeroDark.ink_bright, aeroDark.panel_hi) >= 200U);
+    EXPECT_TRUE(LumaDiff(aeroLight.ink, aeroLight.panel) >= 190U);
+    EXPECT_TRUE(LumaDiff(aeroLight.ink_mute, aeroLight.panel) >= 130U);
+    EXPECT_TRUE(LumaDiff(aeroLight.accent_teal, aeroLight.panel_hi) >= 100U);
+    EXPECT_EQ(sp.TileAccentForPalette(0, aeroDark), tokens::kAeroDarkAccentSky);
+    EXPECT_EQ(sp.TileAccentForPalette(0, aeroLight), tokens::kAeroLightAccentSky);
+
+    // StartPage default pins point to real reachable destinations (zero dead duetos.dev).
+    EXPECT_STREQ(sp.tiles[0].url, "duet://welcome");
+    EXPECT_STREQ(sp.tiles[1].url, "https://github.com/Krilliac/DuetOS/blob/main/wiki/Home.md");
+    EXPECT_STREQ(sp.tiles[2].url, "https://github.com/Krilliac/DuetOS");
+    EXPECT_STREQ(sp.tiles[3].url, "https://en.wikipedia.org/wiki/Main_Page");
+    EXPECT_STREQ(sp.tiles[4].url, "");
 }
 
 void TestDockHeaderControlsAndToggle()
@@ -298,6 +323,107 @@ void TestDownloadLogAndByteFormatting()
     FormatDownloadBytes(1536U, nullptr, 0U);
 }
 
+void TestAssistantLayoutStartChipsAndOmniboxIntent()
+{
+    const Rect client{0U, 64U, 900U, 540U};
+    DockSurface ask;
+    ask.SummonWithSize(client, kAssistantFloatWidthPct, kAssistantFloatHeightPct, kAssistantFloatMinW,
+                       kAssistantFloatMinH);
+    const Rect surf = ask.SurfaceRect(client);
+    EXPECT_TRUE(surf.w >= kAssistantFloatMinW && surf.h >= kAssistantFloatMinH);
+
+    // 4 quick-action chips sit below the header with zero overlap.
+    Rect prevChip{};
+    for (u32 i = 0U; i < kAssistantChipCount; ++i)
+    {
+        const Rect cr = AssistantChipRect(surf, i);
+        EXPECT_TRUE(cr.w > 0U && cr.h > 0U);
+        if (i > 0U)
+        {
+            EXPECT_TRUE(cr.x >= prevChip.x + prevChip.w);
+        }
+        prevChip = cr;
+        const AssistantHit hit = AssistantHitTest(ask, client, cr.x + cr.w / 2U, cr.y + cr.h / 2U, true);
+        EXPECT_EQ(static_cast<u32>(hit.kind), static_cast<u32>(AssistantHitKind::Chip));
+        EXPECT_EQ(hit.chipIndex, i);
+    }
+    EXPECT_EQ(AssistantChipRect(surf, 99U).w, 0U);
+
+    // Transcript, scrollbar, input pill & send button layout and hit-testing.
+    const Rect tr = AssistantTranscriptRect(surf);
+    const Rect sb = AssistantScrollbarRect(surf, true);
+    const Rect pill = AssistantInputPillRect(surf);
+    const Rect send = AssistantSendBtnRect(surf);
+    EXPECT_TRUE(tr.w > 0U && tr.h >= kAssistantLineH * 4U);
+    EXPECT_TRUE(AssistantVisibleLines(surf) >= 4U);
+    EXPECT_TRUE(AssistantMaxCharsPerLine(surf, false) >= AssistantMaxCharsPerLine(surf, true));
+    EXPECT_TRUE(sb.w == 8U && sb.h == tr.h);
+    EXPECT_EQ(AssistantScrollbarRect(surf, false).w, 0U);
+    EXPECT_TRUE(pill.y >= tr.y + tr.h);
+    EXPECT_TRUE(send.w > 0U && pill.Contains(send.x, send.y));
+
+    EXPECT_EQ(static_cast<u32>(AssistantHitTest(ask, client, send.x + 4U, send.y + 4U, true).kind),
+              static_cast<u32>(AssistantHitKind::SendBtn));
+    EXPECT_EQ(static_cast<u32>(AssistantHitTest(ask, client, pill.x + 8U, pill.y + 8U, true).kind),
+              static_cast<u32>(AssistantHitKind::InputBox));
+    EXPECT_EQ(static_cast<u32>(AssistantHitTest(ask, client, sb.x + 2U, sb.y + 8U, true).kind),
+              static_cast<u32>(AssistantHitKind::Scrollbar));
+    EXPECT_EQ(static_cast<u32>(AssistantHitTest(ask, client, tr.x + 12U, tr.y + 12U, true).kind),
+              static_cast<u32>(AssistantHitKind::Transcript));
+
+    // Degenerate tiny surface never underflows.
+    const Rect tinySurf{4U, 4U, 12U, 12U};
+    EXPECT_EQ(AssistantChipBarRect(tinySurf).w, 0U);
+    EXPECT_EQ(AssistantInputPillRect(tinySurf).w, 0U);
+    EXPECT_EQ(AssistantSendBtnRect(tinySurf).w, 0U);
+    EXPECT_EQ(AssistantTranscriptRect(tinySurf).w, 0U);
+    EXPECT_EQ(AssistantVisibleLines(tinySurf), 0U);
+    EXPECT_EQ(AssistantMaxCharsPerLine(tinySurf, true), 0U);
+
+    // StartPage quick-ask chips sit cleanly between PromptRect and TileRect.
+    StartPage sp;
+    sp.InitDefault();
+    const Rect content{0U, 0U, 800U, 480U};
+    const Rect pr = sp.PromptRect(content);
+    const Rect t0 = sp.TileRect(0U, content);
+    for (u32 i = 0U; i < kStartQuickChipCount; ++i)
+    {
+        const Rect qc = sp.QuickChipRect(i, content);
+        EXPECT_TRUE(qc.w > 0U && qc.y > pr.y + pr.h && qc.y + qc.h < t0.y);
+        const StartHit sh = sp.HitTest(content, qc.x + qc.w / 2U, qc.y + qc.h / 2U);
+        EXPECT_EQ(static_cast<u32>(sh.kind), static_cast<u32>(StartHitKind::QuickAsk));
+        EXPECT_EQ(sh.index, i);
+        EXPECT_TRUE(StartPage::QuickChipLabel(i)[0] != '\0');
+        EXPECT_TRUE(StartPage::QuickChipQuery(i)[0] != '\0');
+    }
+    EXPECT_EQ(sp.QuickChipRect(0U, Rect{0U, 0U, 200U, 200U}).w, 0U);
+
+    // Omnibox intent classifier separates URLs, Assistant invocations, and web searches.
+    EXPECT_EQ(static_cast<u32>(OmniboxClassifyInput("   ")), static_cast<u32>(OmniboxIntentKind::Empty));
+    EXPECT_EQ(static_cast<u32>(OmniboxClassifyInput("example.com")), static_cast<u32>(OmniboxIntentKind::Url));
+    EXPECT_EQ(static_cast<u32>(OmniboxClassifyInput("? summarize")), static_cast<u32>(OmniboxIntentKind::Assistant));
+    EXPECT_EQ(static_cast<u32>(OmniboxClassifyInput("ask duetos shortcuts")),
+              static_cast<u32>(OmniboxIntentKind::Assistant));
+    EXPECT_EQ(static_cast<u32>(OmniboxClassifyInput("0xFF in dec")), static_cast<u32>(OmniboxIntentKind::Assistant));
+    EXPECT_EQ(static_cast<u32>(OmniboxClassifyInput("12*34")), static_cast<u32>(OmniboxIntentKind::Assistant));
+    // Ordinary searches, including ones that look a little like sums.
+    static constexpr const char* kSearches[] = {
+        "weather forecast", "c++ 20",     "f-16",       "b-52",
+        "2026-12-21",       "24/7",       "9/11",       "10-20",
+        "555-1234",         "x86",        "0x80070005", "rtx 4090",
+        "c-130 plane",      "256 KiB",    "1920x1080",  "+1-800-555-1234",
+        "ask reddit",       "what is 5g",
+    };
+    for (const char* typed : kSearches)
+    {
+        if (OmniboxClassifyInput(typed) != OmniboxIntentKind::WebSearch)
+        {
+            std::fprintf(stderr, "FAIL: \"%s\" is not a web search\n", typed);
+            ++::duetos_host_test::failure_count();
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -306,5 +432,6 @@ int main()
     TestDockHeaderControlsAndToggle();
     TestLibraryLayoutAndHitTesting();
     TestDownloadLogAndByteFormatting();
+    TestAssistantLayoutStartChipsAndOmniboxIntent();
     return ::duetos_host_test::finish_main("browser_library_theme");
 }

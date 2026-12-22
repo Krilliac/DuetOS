@@ -15,13 +15,15 @@
  *   IRQ handler is a thin "read scancode, push to ring, EOI";
  *   all decoding (modifier tracking, dead-key handling,
  *   layout) happens in the consumer thread to keep the IRQ
- *   path short. Layout table lives at the top of the file —
- *   v0 is US ANSI; non-US layouts are an additional table
- *   away.
+ *   path short. Layout tables live in keymaps.cpp.
  */
 
 #include "drivers/input/ps2kbd.h"
 
+#include "drivers/input/caps_lock.h"
+#include "drivers/input/held_keys.h"
+#include "drivers/input/keyboard_leds.h"
+#include "drivers/input/keymaps.h"
 #include "drivers/input/ps2_modifiers.h"
 #include "drivers/input/secure_attention_key.h"
 
@@ -34,12 +36,14 @@
 #include "arch/x86_64/traps.h"
 #include "core/init.h"
 #include "core/panic.h"
+#include "cpu/percpu.h"
 #include "drivers/input/ps2mouse.h"
 #include "log/klog.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "security/driver_domain.h"
 #include "security/login.h"
+#include "time/timekeeper.h"
 #include "util/saturating.h"
 
 // Defined in exceptions.S — the stub for vector 0x21 that pushes a zero
@@ -102,20 +106,122 @@ constexpr u64 kPollSpinLimit = 1'000'000;
 constexpr u8 kKbdIsaIrq = 1;
 constexpr u8 kKbdVector = 0x21; // LAPIC vector we route IRQ 1 to
 
+// Scan code set 1. The rest is further down, with the decoder.
+constexpr u8 kScanExtendedPrefix = 0xE0;
+constexpr u8 kScanBreakBit = 0x80;
+constexpr u8 kScanLShift = 0x2A;
+constexpr u8 kScanRShift = 0x36;
+constexpr u8 kScanCapsLock = 0x3A;
+
 // Power-of-two ring buffer; head moves on push (IRQ context), tail on
-// pop (task context). Single producer, single reader — no locking
-// is needed for cursor ownership on x86_64. The blocking consumer still
-// uses Cli() for the check-then-block handoff; the IRQ never writes the
-// task-owned tail, so peer-CPU delivery cannot race a tail update.
+// pop (task context, RingPop). The handler and the consumers usually run on
+// two CPUs: each side alone writes its own cursor, stores it with release
+// after the slot, and loads the other one with acquire. The handler takes no
+// lock; the consumers take g_ring_pop_lock among themselves.
 constexpr u64 kRingSize = 64;
 constexpr u64 kRingMask = kRingSize - 1;
 static_assert((kRingSize & kRingMask) == 0, "ring size must be power of two");
 
 constinit u8 g_ring[kRingSize] = {};
+// Raised by WakeReader: by every producer (IrqHandler, KeyboardInjectEvent)
+// after its event is in a ring, and at the end of a prompt's capture. The
+// reader notes it before it looks at the rings, so an event that comes while
+// it goes to sleep is seen (WaitQueueBlockIfSequenceUnchanged) instead of
+// waiting for the next key.
+constinit u64 g_event_seq = 0;
 constinit u64 g_ring_head = 0; // write cursor (IRQ)
 constinit u64 g_ring_tail = 0; // read cursor (task)
 
+// Two tasks may pop: the keyboard reader, and the image guard's prompt on
+// whatever task loads the image. If both took the last byte, the tail would
+// pass the head and the ring would count as full for good. Leaf lock.
+constinit sync::SpinLock g_ring_pop_lock{};
+constinit bool g_ring_captured = false; // the reader gets nothing (Ps2KeyboardCaptureBegin)
+
+// The keys that are down as far as the reader knows, one bit per scan code
+// (from 0x80 on: after the 0xE0 prefix). Guarded by g_ring_pop_lock.
+constinit u64 g_reader_keys[4] = {};
+constinit bool g_popped_prefix = false;
+
+// Shift / Ctrl / Alt / Meta, one bit per PHYSICAL key (ps2_modifiers.h): a
+// modifier is held while either of its keys is down, so releasing the left key
+// with the right one still held keeps it (B43). Physical state of the keyboard,
+// not of one consumer, and so guarded by g_ring_pop_lock: RingPop alone updates
+// it, in the hold that takes the byte, and the decoders use the copy they get
+// with the byte. A decoder that updated it after its pop could undo what the
+// other consumer popped since.
+constinit Ps2ModifierState g_mods{};
+
+// A reset keyboard never sends the releases of the keys that were down. Every
+// bring-up records in g_reset_at where its bytes start in the scan-code ring.
+// g_keys_reset is RingPop's: the position up to which it has dealt with that
+// in the state above (the reader's own part is g_reset_done).
+constinit u64 g_reset_at = 0;
+constinit u64 g_keys_reset = 0;
+
+// A byte from the ring with what the keyboard's state made of it.
+struct ScanCode
+{
+    u8 byte;
+    bool extended;         // it follows the 0xE0 prefix
+    bool let_go;           // it releases a key that the reader saw go down
+    Ps2ModifierState mods; // the modifiers that are down, this byte included
+    u64 end;               // the ring position after it
+};
+// The one the reader took last. Reader task only.
+constinit ScanCode g_read{};
+
+bool RingPop(ScanCode* out, bool reader)
+{
+    sync::SpinLockGuard guard{g_ring_pop_lock};
+    if (__atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) == g_ring_tail || (reader && g_ring_captured))
+        return false;
+    const u8 byte = g_ring[g_ring_tail & kRingMask];
+    const u64 reset_at = __atomic_load_n(&g_reset_at, __ATOMIC_ACQUIRE);
+    if (reset_at != g_keys_reset && g_ring_tail >= reset_at)
+    {
+        for (u64& keys : g_reader_keys)
+            keys = 0;
+        g_popped_prefix = false;
+        g_mods = {};
+        g_keys_reset = reset_at;
+    }
+    *out = {.byte = byte, .extended = g_popped_prefix, .let_go = false, .mods = {}, .end = g_ring_tail + 1};
+    g_popped_prefix = byte == kScanExtendedPrefix;
+    if (!g_popped_prefix)
+    {
+        const u8 code = static_cast<u8>(byte & ~kScanBreakBit);
+        const u8 key = static_cast<u8>(code | (out->extended ? 0x80 : 0));
+        u64& keys = g_reader_keys[key >> 6];
+        const u64 bit = 1ULL << (key & 63);
+        const bool up = (byte & kScanBreakBit) != 0;
+        out->let_go = up && (keys & bit) != 0;
+        if (up)
+            keys &= ~bit;
+        else if (reader)
+            keys |= bit;
+        g_mods.Track(code, out->extended, !up);
+    }
+    out->mods = g_mods;
+    __atomic_store_n(&g_ring_tail, g_ring_tail + 1, __ATOMIC_RELEASE);
+    return true;
+}
+
+// Whether a scan code waits for the reader; none does while a prompt has the
+// keys.
+bool ReaderHasScanCode()
+{
+    sync::SpinLockGuard guard{g_ring_pop_lock};
+    return !g_ring_captured && __atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) != g_ring_tail;
+}
+
 constinit duetos::sched::WaitQueue g_readers{};
+
+void WakeReader()
+{
+    __atomic_fetch_add(&g_event_seq, 1, __ATOMIC_RELEASE);
+    duetos::sched::WaitQueueWakeOne(&g_readers);
+}
 
 // Lifetime stats — saturating per class BB. Note g_ring_head and
 // g_ring_tail above STAY plain u64: they're indexed with
@@ -124,6 +230,25 @@ constinit duetos::sched::WaitQueue g_readers{};
 constinit util::SatU64 g_irqs_seen = 0;
 constinit util::SatU64 g_bytes_buffered = 0;
 constinit util::SatU64 g_bytes_dropped = 0;
+
+// One command byte to the keyboard while its interrupt is live: KbdCommand
+// (task) raises g_command_waiting, IrqHandler hands it the acknowledgement
+// and keeps every other byte in the ring. 0 = no answer yet.
+constinit bool g_command_waiting = false;
+constinit u8 g_command_reply = 0;
+constexpr u8 kKbdAck = 0xFA;
+constexpr u8 kKbdResend = 0xFE;
+
+// The keyboard, the mouse and the controller answer through one data port, and
+// their start-up polls it: a byte sent to the keyboard meanwhile puts its
+// acknowledgement where the mouse's answer is expected. Held by whoever talks
+// to the controller while the system runs: a restart, shutdown or sleep of the
+// two drivers, and the "kbd-cmd" task for one whole command, so that none is
+// cut off between its two bytes. A sleep holds it from the prepare step to the
+// resume, while later participants (disks, network) take their own lifecycle
+// locks: nobody may ask for this one while holding one of those.
+constinit sched::Mutex g_controller_mutex{
+    .owner = nullptr, .waiters = {}, .class_id = ::duetos::sync::kLockClassUnclassified};
 
 // External key-event injection ring. KeyboardInjectEvent pushes
 // pre-cooked events here; Ps2KeyboardReadEvent serves this ring in
@@ -136,11 +261,26 @@ constexpr u64 kInjectRingMask = kInjectRingSize - 1;
 constinit KeyEvent g_inject_ring[kInjectRingSize] = {};
 constinit u64 g_inject_head = 0;
 constinit u64 g_inject_tail = 0;
+// KeyboardWakeReaderAfter: the scheduler tick at which the reader is due an
+// internal wake; 0 = none. Set and used by the reader task only.
+constinit u64 g_reader_wake_tick = 0;
+// KeyboardUnreadEvent: the event the reader gets next, ahead of both rings.
+// Set and used by the reader task only.
+constinit KeyEvent g_unread_event{};
+constinit bool g_unread_pending = false;
 // Several producers push (HID poll task, Bluetooth HID, one drsh desktop task
 // per session, the broker wake): head/tail and the slot are written under
 // this lock, so a torn slot can never carry a stale `source`. The reader pops
 // under it too. Leaf lock: nothing else is taken while it is held.
 constinit sync::SpinLock g_inject_lock{};
+
+// KeyboardLookAhead: events it took off the two rings for Ps2KeyboardReadEvent
+// to return, oldest first. The last place is kept for a Ctrl+Alt+Del, which is
+// always the last one in (the look ends there). Reader task only.
+constexpr u32 kAheadSize = 128;
+constinit KeyEvent g_ahead[kAheadSize] = {};
+constinit u32 g_ahead_first = 0;
+constinit u32 g_ahead_count = 0;
 
 bool InjectRingEmpty()
 {
@@ -170,8 +310,8 @@ bool InjectRingPop(KeyEvent* out)
 // preserving the existing "lossless raw path" for any consumer that
 // needs un-translated scan codes (debuggers, alt keymap consumers).
 //
-// v0 scope:
-//   - US QWERTY, no alt layouts.
+// Scope:
+//   - Layout tables and the lower / upper / AltGr choice: keymaps.h.
 //   - Tracks LShift / RShift (press + release) and Caps Lock (toggle
 //     on press, ignore release). Letters XOR shift and capslock;
 //     number-row and symbols only respect shift.
@@ -181,201 +321,33 @@ bool InjectRingPop(KeyEvent* out)
 //     nothing (blocks) on pure modifier transitions or releases.
 // ---------------------------------------------------------------------------
 
-constexpr u8 kScanExtendedPrefix = 0xE0;
-constexpr u8 kScanBreakBit = 0x80;
-constexpr u8 kScanLShift = 0x2A;
-constexpr u8 kScanRShift = 0x36;
-constexpr u8 kScanCapsLock = 0x3A;
-constexpr u64 kKeymapSize = 128;
+// Active layout (keymaps.h): one pointer, so a layout switch on another CPU
+// is seen whole. Swappable at runtime via Ps2KeyboardSetLayout.
+constinit const Keymap* g_keymap = &kKeymapDefault;
 
-// NOTE: indexed by scan code (0..127); 0 means "no ASCII mapping —
-// caller re-polls." Only keys in the main alphanumeric block are
-// mapped; specials (Esc, F1..F12, numlock, numpad, arrows) are 0.
-constinit const char kKeymapLowerUS[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '1', '2', '3', '4', '5', '6', '7',  '8', '9', '0',  '-',  '=', '\b', '\t',
-    /* 0x10 */ 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o',  'p', '[', ']',  '\n', 0,   'a',  's',
-    /* 0x20 */ 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0,   '\\', 'z',  'x', 'c',  'v',
-    /* 0x30 */ 'b', 'n', 'm', ',', '.', '/', 0,   '*', 0,    ' ', 0,   0,    0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,
-};
+// By scan code, with bit 7 for the keys after the 0xE0 prefix. Guarded by
+// g_ring_pop_lock: a prompt forgets the keys that go up there (LetGoForReader).
+constinit HeldKeys g_held_keys{};
 
-constinit const char kKeymapUpperUS[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_',  '+', '\b', '\t',
-    /* 0x10 */ 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n', 0,   'A',  'S',
-    /* 0x20 */ 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~', 0,   '|', 'Z',  'X', 'C',  'V',
-    /* 0x30 */ 'B', 'N', 'M', '<', '>', '?', 0,   '*', 0,   ' ', 0,   0,   0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-};
-
-// UK QWERTY — differences from US:
-//   `2` shifted is `"` not `@`
-//   `3` shifted is `£` (no ASCII; we leave as 0)
-//   `'` shifted is `@` not `"`
-//   `\` shifted is `|` (same)
-//   `#` is on the right of `'` (we don't have a separate key; leave US-ish)
-// Lower row deltas from US shown explicitly — most chars match.
-constinit const char kKeymapLowerUK[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '1', '2', '3', '4', '5', '6', '7',  '8', '9', '0', '-',  '=', '\b', '\t',
-    /* 0x10 */ 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o',  'p', '[', ']', '\n', 0,   'a',  's',
-    /* 0x20 */ 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0,   '#', 'z',  'x', 'c',  'v',
-    /* 0x30 */ 'b', 'n', 'm', ',', '.', '/', 0,   '*', 0,    ' ', 0,   0,   0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,   0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,   0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,   0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,   0,    0,   0,    0,
-};
-
-constinit const char kKeymapUpperUK[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '!', '"', 0,   '$', '%', '^', '&', '*', '(', ')', '_',  '+', '\b', '\t',
-    /* 0x10 */ 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n', 0,   'A',  'S',
-    /* 0x20 */ 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '@', '~', 0,   '~', 'Z',  'X', 'C',  'V',
-    /* 0x30 */ 'B', 'N', 'M', '<', '>', '?', 0,   '*', 0,   ' ', 0,   0,   0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-};
-
-// Dvorak — re-orders the alphabetic keys; punctuation stays
-// in the QWERTY positions (Programmer Dvorak diverges further;
-// we ship classic Dvorak Simplified).
-constinit const char kKeymapLowerDvorak[kKeymapSize] = {
-    /* 0x00 */ 0,    0,   '1', '2', '3', '4', '5', '6', '7', '8', '9', '0',  '[',  ']', '\b', '\t',
-    /* 0x10 */ '\'', ',', '.', 'p', 'y', 'f', 'g', 'c', 'r', 'l', '/', '=',  '\n', 0,   'a',  'o',
-    /* 0x20 */ 'e',  'u', 'i', 'd', 'h', 't', 'n', 's', '-', '`', 0,   '\\', ';',  'q', 'j',  'k',
-    /* 0x30 */ 'x',  'b', 'm', 'w', 'v', 'z', 0,   '*', 0,   ' ', 0,   0,    0,    0,   0,    0,
-    /* 0x40 */ 0,    0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,   0,    0,
-    /* 0x50 */ 0,    0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,   0,    0,
-    /* 0x60 */ 0,    0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,   0,    0,
-    /* 0x70 */ 0,    0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,   0,    0,
-};
-
-constinit const char kKeymapUpperDvorak[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '{',  '}', '\b', '\t',
-    /* 0x10 */ '"', '<', '>', 'P', 'Y', 'F', 'G', 'C', 'R', 'L', '?', '+', '\n', 0,   'A',  'O',
-    /* 0x20 */ 'E', 'U', 'I', 'D', 'H', 'T', 'N', 'S', '_', '~', 0,   '|', ':',  'Q', 'J',  'K',
-    /* 0x30 */ 'X', 'B', 'M', 'W', 'V', 'Z', 0,   '*', 0,   ' ', 0,   0,   0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-};
-
-// German QWERTZ — Y/Z swapped vs US, umlauts collapse to base
-// ASCII (no Unicode dead-key support yet). Punctuation cluster
-// reshuffled per the published Microsoft DE layout; ß / ä / ö /
-// ü return 0 (caller re-polls — sees no insert).
-constinit const char kKeymapLowerDE[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', 0,    '\'', '\b', '\t',
-    /* 0x10 */ 'q', 'w', 'e', 'r', 't', 'z', 'u', 'i', 'o', 'p', 0,   '+', '\n', 0,    'a',  's',
-    /* 0x20 */ 'd', 'f', 'g', 'h', 'j', 'k', 'l', 0,   0,   '^', 0,   '#', 'y',  'x',  'c',  'v',
-    /* 0x30 */ 'b', 'n', 'm', ',', '.', '-', 0,   '*', 0,   ' ', 0,   0,   0,    0,    0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,    0,
-};
-
-constinit const char kKeymapUpperDE[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '!', '"', 0,   '$', '%', '&', '/', '(', ')', '=',  '?',  '`', '\b', '\t',
-    /* 0x10 */ 'Q', 'W', 'E', 'R', 'T', 'Z', 'U', 'I', 'O', 'P', 0,   '*',  '\n', 0,   'A',  'S',
-    /* 0x20 */ 'D', 'F', 'G', 'H', 'J', 'K', 'L', 0,   0,   0,   0,   '\'', 'Y',  'X', 'C',  'V',
-    /* 0x30 */ 'B', 'N', 'M', ';', ':', '_', 0,   '*', 0,   ' ', 0,   0,    0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,   0,    0,
-};
-
-// French AZERTY — top row swaps Q/A and W/Z; number row is
-// shifted-letters-by-default. Diacritics return 0; the
-// punctuation cluster matches Microsoft FR layout where
-// ASCII has a counterpart, else 0.
-constinit const char kKeymapLowerFR[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '&', 0,   '"', '\'', '(', '-', 0,   '_', 0,   0,   ')',  '=', '\b', '\t',
-    /* 0x10 */ 'a', 'z', 'e', 'r', 't', 'y',  'u', 'i', 'o', 'p', '^', '$', '\n', 0,   'q',  's',
-    /* 0x20 */ 'd', 'f', 'g', 'h', 'j', 'k',  'l', 'm', 0,   0,   0,   '*', 'w',  'x', 'c',  'v',
-    /* 0x30 */ 'b', 'n', ',', ';', ':', '!',  0,   '*', 0,   ' ', 0,   0,   0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,    0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,    0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,    0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,    0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-};
-
-constinit const char kKeymapUpperFR[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', 0,    '+', '\b', '\t',
-    /* 0x10 */ 'A', 'Z', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', 0,   0,   '\n', 0,   'Q',  'S',
-    /* 0x20 */ 'D', 'F', 'G', 'H', 'J', 'K', 'L', 'M', '%', 0,   0,   '|', 'W',  'X', 'C',  'V',
-    /* 0x30 */ 'B', 'N', '?', '.', '/', 0,   0,   '*', 0,   ' ', 0,   0,   0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-};
-
-// Colemak — modern ergonomic ASCII-only layout. Reorders
-// letters; punctuation matches QWERTY. Same physical-key
-// scancodes as QWERTY (DK / SE / NO Colemak diverge on
-// non-letters).
-constinit const char kKeymapLowerColemak[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '1', '2', '3', '4', '5', '6', '7',  '8', '9', '0',  '-',  '=', '\b', '\t',
-    /* 0x10 */ 'q', 'w', 'f', 'p', 'g', 'j', 'l', 'u', 'y',  ';', '[', ']',  '\n', 0,   'a',  'r',
-    /* 0x20 */ 's', 't', 'd', 'h', 'n', 'e', 'i', 'o', '\'', '`', 0,   '\\', 'z',  'x', 'c',  'v',
-    /* 0x30 */ 'b', 'k', 'm', ',', '.', '/', 0,   '*', 0,    ' ', 0,   0,    0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,
-};
-
-constinit const char kKeymapUpperColemak[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_',  '+', '\b', '\t',
-    /* 0x10 */ 'Q', 'W', 'F', 'P', 'G', 'J', 'L', 'U', 'Y', ':', '{', '}', '\n', 0,   'A',  'R',
-    /* 0x20 */ 'S', 'T', 'D', 'H', 'N', 'E', 'I', 'O', '"', '~', 0,   '|', 'Z',  'X', 'C',  'V',
-    /* 0x30 */ 'B', 'K', 'M', '<', '>', '?', 0,   '*', 0,   ' ', 0,   0,   0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-};
-
-// Active layout pointers — swappable at runtime via
-// Ps2KeyboardSetLayout. Default to US.
-constinit const char* g_keymap_lower = kKeymapLowerUS;
-constinit const char* g_keymap_upper = kKeymapUpperUS;
-constinit u8 g_layout_id = 0; // KeyboardLayout::US
-
-// Translator state is per-driver, not per-reader: any reader that
-// calls Ps2KeyboardReadChar shares the same modifier view. That's
-// the correct model — physical Shift / Caps Lock state is a
-// property of the keyboard, not of any one consumer.
-//
-// Shift / Ctrl / Alt / Meta are tracked one bit per PHYSICAL key
-// (ps2_modifiers.h): a modifier is held while either of its keys is
-// down, so releasing the left key with the right one still held keeps
-// it (B43). The KeyEvent modifier mask still merges left and right
-// (matches Windows and Linux conventions); Meta covers the left +
-// right Windows keys (0xE0 0x5B / 0xE0 0x5C). Written only by the
-// decoders below, which run on the single keyboard-reader task.
-constinit Ps2ModifierState g_mods{};
-constinit bool g_capslock_on = false;
-constinit bool g_extended_pending = false;
+// The reader task still decodes the bytes before g_reset_at, typed before the
+// reset, and releases what is held before the first byte after them.
+// g_reset_done is the reader's: the position it has dealt with. g_scan_again
+// too: the scan code (0 = none) that waits for those releases.
+// GAP: a second bring-up before the reader is past the first one's position
+// replaces it, so keys typed between the two are decoded with the older state
+// - revisit if resets can follow each other that closely.
+constinit u64 g_reset_done = 0;
+constinit u8 g_scan_again = 0;
 
 // Secure Attention Key reservation (secure_attention_key.h): every KeyEvent
 // Ps2KeyboardReadEvent returns that can be a Delete key goes through this
-// filter, whichever device produced it. Same single-reader rule as g_mods.
+// filter, whichever device produced it. Reader task only.
 constinit SakFilter g_sak{};
 
 // Ps2KeyboardReadEvent took its last item from the inject ring. While the
 // PS/2 scan-code ring holds bytes the next item is then a scan-code byte,
 // so a flood of injected events cannot hold off the PS/2 keyboard (and its
-// Ctrl+Alt+Del). Same single-reader rule as g_mods.
+// Ctrl+Alt+Del). Reader task only.
 constinit bool g_inject_served_last = false;
 
 constexpr u8 kScanLCtrl = 0x1D; // RCtrl is 0xE0-prefixed with same byte
@@ -533,6 +505,24 @@ bool KbdSendAndAck(u8 byte)
     return acked;
 }
 
+// The self-test result a keyboard sends after the 0xFF reset. It takes most of
+// a second on real hardware and is instant in QEMU. A time limit, not a poll
+// count: one port read is a microsecond on hardware and ten or more in a VM.
+bool WaitDeviceSelfTest()
+{
+    constexpr u64 kSelfTestLimitNs = 2'000'000'000;
+    const time::SpinDeadline deadline = time::SpinDeadlineAfterNs(kSelfTestLimitNs);
+    while ((Inb(kStatusPort) & kStatusOutputFull) == 0)
+    {
+        if (time::SpinDeadlineExpired(deadline))
+            return false;
+    }
+    const u8 st = Inb(kDataPort);
+    if (st != 0xAA)
+        core::LogWithValue(core::LogLevel::Warn, "drivers/ps2kbd", "device self-test unexpected response", st);
+    return true;
+}
+
 void ControllerInit()
 {
     // Step 1: disable both channels so no IRQ fires mid-configuration.
@@ -589,29 +579,19 @@ void ControllerInit()
     // 0xFA (ACK) immediately followed by 0xAA (self-test pass)
     // after a short delay. Many USB-legacy emulated keyboards
     // don't support this — log and continue on any failure so
-    // the port stays usable.
-    if (!KbdSendAndAck(0xFF))
+    // the port stays usable. No result after the ACK can mean that
+    // the keyboard was waiting for the second byte of a command
+    // that was cut off and took 0xFF for it: ask once more.
+    for (u32 attempt = 0; attempt < 2; ++attempt)
     {
-        KLOG_WARN("drivers/ps2kbd", "device RESET (0xFF) not ACKed — likely USB-legacy emulator; continuing");
-    }
-    else
-    {
-        // Wait for the post-reset self-test byte. ~500 ms on real
-        // hardware, instant in QEMU. Use an extended spin cap and
-        // log anything that isn't 0xAA so firmware bugs show up.
-        for (u64 i = 0; i < kPollSpinLimit * 10; ++i)
+        if (!KbdSendAndAck(0xFF))
         {
-            if ((Inb(kStatusPort) & kStatusOutputFull) != 0)
-            {
-                const u8 st = Inb(kDataPort);
-                if (st != 0xAA)
-                {
-                    core::LogWithValue(core::LogLevel::Warn, "drivers/ps2kbd", "device self-test unexpected response",
-                                       st);
-                }
-                break;
-            }
+            KLOG_WARN("drivers/ps2kbd", "device RESET (0xFF) not ACKed — likely USB-legacy emulator; continuing");
+            break;
         }
+        if (WaitDeviceSelfTest())
+            break;
+        KLOG_WARN_V("drivers/ps2kbd", "no self-test result after device RESET, attempt", attempt + 1);
     }
 
     // Step 8: force scan code set 1 explicitly. Firmware default is
@@ -699,13 +679,21 @@ void IrqHandler()
         }
         const u8 byte = Inb(kDataPort);
 
+        // The answer to a command in flight; without one these values are
+        // the release codes of two rare keys and stay in the ring.
+        if ((byte == kKbdAck || byte == kKbdResend) && __atomic_exchange_n(&g_command_waiting, false, __ATOMIC_ACQ_REL))
+        {
+            __atomic_store_n(&g_command_reply, byte, __ATOMIC_RELEASE);
+            continue;
+        }
+
         // Ring is full iff (head - tail) == size. In that case the
         // Drop the incoming byte rather than advancing tail: the IRQ is
-        // the sole producer and the reader is the sole consumer, so
-        // neither side writes the other's cursor. Advancing tail here
-        // would race a reader on a different CPU even with local IRQs
-        // masked.
-        if (g_ring_head - g_ring_tail >= kRingSize)
+        // the sole producer and writes only the head. The tail belongs to
+        // the consumers (the reader task and the image guard's prompt),
+        // which g_ring_pop_lock serialises; this handler does not take
+        // that lock, so advancing the tail here would race them.
+        if (g_ring_head - __atomic_load_n(&g_ring_tail, __ATOMIC_ACQUIRE) >= kRingSize)
         {
             // Once-warn: dropping scan codes is a real bug (consumer
             // not draining fast enough). Subsequent drops still bump
@@ -716,33 +704,77 @@ void IrqHandler()
             continue;
         }
         g_ring[g_ring_head & kRingMask] = byte;
-        ++g_ring_head;
+        __atomic_store_n(&g_ring_head, g_ring_head + 1, __ATOMIC_RELEASE);
         ++g_bytes_buffered;
     }
 
     // Wake any reader parked on the queue. WaitQueueWakeOne sets
     // need_resched, so the IRQ dispatcher will Schedule() after EOI.
-    duetos::sched::WaitQueueWakeOne(&g_readers);
+    WakeReader();
 }
 
 } // namespace
 
-// Set by Ps2KeyboardInit, cleared only by Ps2KeyboardResume. At
-// namespace scope rather than function-local so the resume path can
-// reset it — see Ps2KeyboardResume below.
+// Set by Ps2KeyboardInit, cleared by Ps2InputResume and
+// Ps2KeyboardShutdown. At namespace scope rather than function-local so
+// both can reset it.
 static constinit bool s_kbd_initialised = false;
 
-void Ps2KeyboardInit();
-
-void Ps2KeyboardResume()
+namespace
 {
-    // Re-entry after ACPI S3. The controller lost power and IoApicInit
-    // has already rebuilt an all-masked redirection table, so the full
-    // bring-up has to run again — this is not the accidental second
-    // init the guard exists to catch.
-    KASSERT(s_kbd_initialised, "drivers/ps2kbd", "Ps2KeyboardResume before Ps2KeyboardInit");
-    s_kbd_initialised = false;
-    Ps2KeyboardInit();
+
+// Keeps the task on this CPU. Ps2KeyboardInit routes IRQ 1 to the CPU it runs
+// on, and Ps2MouseInit holds IRQ 1 off with a local Cli: on two CPUs the
+// keyboard's handler would take the mouse's answers.
+class StayOnThisCpu
+{
+  public:
+    StayOnThisCpu() : m_task(sched::CurrentTask()), m_mask(sched::SchedGetAffinityMask(m_task))
+    {
+        constexpr u64 kRflagsIf = 1ULL << 9;
+        const bool irqs_were_on = (arch::ReadRflags() & kRflagsIf) != 0;
+        arch::Cli(); // no move between reading the CPU and pinning to it
+        (void)sched::SchedSetAffinity(m_task, cpu::CurrentCpuIdOrBsp());
+        if (irqs_were_on)
+            arch::Sti();
+    }
+    ~StayOnThisCpu() { (void)sched::SchedSetAffinityMask(m_task, m_mask); }
+    StayOnThisCpu(const StayOnThisCpu&) = delete;
+    StayOnThisCpu& operator=(const StayOnThisCpu&) = delete;
+
+  private:
+    sched::Task* m_task;
+    u32 m_mask;
+};
+
+} // namespace
+
+void Ps2InputSuspend()
+{
+    sched::MutexLock(&g_controller_mutex);
+}
+
+void Ps2InputResume()
+{
+    const bool running = s_kbd_initialised; // false: the module was stopped
+    if (running)
+    {
+        // Re-entry after a sleep. After S3 the controller lost power and
+        // IoApicInit has already rebuilt an all-masked redirection table, so
+        // the full bring-up has to run again — this is not the accidental
+        // second init the guard exists to catch. After S0ix or a refused
+        // suspend both routes are still live: mask them, or a handler takes
+        // the answers ControllerInit polls for.
+        const StayOnThisCpu pin;
+        (void)Ps2MouseShutdown();
+        arch::IoApicMask(acpi::IsaIrqToGsi(kKbdIsaIrq));
+        s_kbd_initialised = false;
+        Ps2KeyboardInit();
+        Ps2MouseInit();
+    }
+    sched::MutexUnlock(&g_controller_mutex);
+    if (running)
+        KeyboardPs2WasReset();
 }
 
 void Ps2KeyboardInit()
@@ -755,7 +787,7 @@ void Ps2KeyboardInit()
     // An S3 resume is the one legitimate re-entry: the platform reset
     // wiped the 8042 AND the IOAPIC redirection table, so the pin
     // genuinely has to be re-routed. That path goes through
-    // Ps2KeyboardResume, which clears the flag deliberately.
+    // Ps2InputResume, which clears the flag deliberately.
     KASSERT(!s_kbd_initialised, "drivers/ps2kbd", "Ps2KeyboardInit called twice");
     s_kbd_initialised = true;
 
@@ -767,6 +799,10 @@ void Ps2KeyboardInit()
     // path for an interactive console, so silent degradation is
     // worse than halting.
     ControllerInit();
+
+    // IRQ 1 is still masked: what the ring holds was typed before this reset,
+    // what follows the route below comes from the reset keyboard.
+    __atomic_store_n(&g_reset_at, __atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
 
     // Install the handler in BOTH tables: the low-level IDT stub for
     // vector 0x21, and the IRQ dispatcher's per-vector slot. The IDT
@@ -798,29 +834,41 @@ void Ps2KeyboardInit()
 
 u8 Ps2KeyboardRead()
 {
-    arch::Cli();
     // Block until EITHER the scancode ring or the injection ring
     // has something. Scancode set 1 never encodes a make byte of
     // 0, so we can use 0 as a sentinel meaning "woke up for an
     // injected event; no scancode to return" — ReadEvent handles
     // the sentinel by looping back to the inject-ring drain.
-    while (g_ring_head == g_ring_tail && InjectRingEmpty())
+    for (;;)
     {
-        duetos::sched::WaitQueueBlock(&g_readers);
-        // When we come back, interrupts are still disabled (we never
-        // Sti'd), and a byte MAY be available. Could also have been a
-        // spurious wake once we add broadcast-wake primitives, so
-        // re-check the condition.
+        // Before the look at the rings. Masking interrupts here would only
+        // hold off a producer on this CPU, and most of them run on others.
+        const u64 observed_seq = __atomic_load_n(&g_event_seq, __ATOMIC_ACQUIRE);
+        if (RingPop(&g_read, true))
+            return g_read.byte;
+        {
+            sync::SpinLockGuard guard{g_inject_lock};
+            if (!InjectRingEmpty())
+                return 0; // sentinel: injection pending, no scancode
+        }
+        if (g_reader_wake_tick != 0)
+        {
+            const u64 now = duetos::sched::SchedNowTicks();
+            if (now < g_reader_wake_tick)
+            {
+                (void)duetos::sched::WaitQueueBlockIfSequenceUnchangedTimeout(&g_readers, &g_event_seq, observed_seq,
+                                                                              g_reader_wake_tick - now);
+                continue;
+            }
+            g_reader_wake_tick = 0;
+            KeyEvent wake{};
+            wake.code = kKeyNone;
+            wake.source = kKeySourceInternal;
+            KeyboardInjectEvent(wake);
+            continue;
+        }
+        (void)duetos::sched::WaitQueueBlockIfSequenceUnchanged(&g_readers, &g_event_seq, observed_seq);
     }
-    if (g_ring_head == g_ring_tail)
-    {
-        arch::Sti();
-        return 0; // sentinel: injection pending, no scancode
-    }
-    const u8 byte = g_ring[g_ring_tail & kRingMask];
-    ++g_ring_tail;
-    arch::Sti();
-    return byte;
 }
 
 char Ps2KeyboardReadChar()
@@ -834,35 +882,26 @@ char Ps2KeyboardReadChar()
     {
         const u8 sc = Ps2KeyboardRead();
 
-        if (sc == kScanExtendedPrefix)
+        // Extended keys (arrows, right-side modifiers, multimedia)
+        // don't map into the ASCII keymap today. Consume and skip.
+        if (sc == kScanExtendedPrefix || g_read.extended)
         {
-            g_extended_pending = true;
             continue;
         }
 
         const bool released = (sc & kScanBreakBit) != 0;
         const u8 code = static_cast<u8>(sc & ~kScanBreakBit);
 
-        if (g_extended_pending)
-        {
-            // Extended keys (arrows, right-side modifiers, multimedia)
-            // don't map into the ASCII keymap today. Consume and skip.
-            g_extended_pending = false;
-            continue;
-        }
-
-        // Modifier updates happen on BOTH press and release for shift,
-        // but only on press for caps lock (it toggles a latch).
         if (code == kScanLShift || code == kScanRShift)
         {
-            g_mods.Set(code == kScanLShift ? kPs2ModLShift : kPs2ModRShift, !released);
-            continue;
+            continue; // RingPop has recorded it
         }
+        // Only on press for caps lock (it toggles a latch).
         if (code == kScanCapsLock)
         {
             if (!released)
             {
-                g_capslock_on = !g_capslock_on;
+                CapsLockToggle();
             }
             continue;
         }
@@ -876,25 +915,46 @@ char Ps2KeyboardReadChar()
             continue; // outside our mapped range (F1..F12 etc.)
         }
 
-        const char lower = g_keymap_lower[code];
-        if (lower == 0)
+        const char resolved = KeymapGlyph(*g_keymap, code, g_read.mods.Shift(), g_read.mods.RightAlt(), CapsLockOn());
+        if (resolved == 0)
         {
-            continue; // explicitly-unmapped slot
+            continue; // no glyph at this level
         }
-
-        // Letters toggle on (shift XOR capslock); everything else
-        // respects shift alone. Caps Lock on a digit or punctuation
-        // key does NOT shift it — matches standard PC behaviour.
-        const bool is_letter = (lower >= 'a' && lower <= 'z');
-        const bool use_upper = is_letter ? (g_mods.Shift() != g_capslock_on) : g_mods.Shift();
-        const char resolved = use_upper ? g_keymap_upper[code] : lower;
-
-        // Upper half of a letter keymap is always populated when the
-        // lower half is; any 0 here would be a keymap table bug.
-        KASSERT(resolved != 0, "drivers/ps2kbd", "keymap inconsistency");
         return resolved;
     }
 }
+
+namespace
+{
+
+char DecodeAtPrompt(const ScanCode& sc)
+{
+    if (sc.byte == kScanExtendedPrefix || sc.extended)
+    {
+        return 0;
+    }
+    const bool released = (sc.byte & kScanBreakBit) != 0;
+    const u8 code = static_cast<u8>(sc.byte & ~kScanBreakBit);
+    if (code == kScanLCtrl || code == kScanLAlt || code == kScanLShift || code == kScanRShift)
+    {
+        return 0; // RingPop has recorded it, for the reader task too
+    }
+    if (code == kScanCapsLock)
+    {
+        if (!released)
+            CapsLockToggle();
+        return 0;
+    }
+    if (released || code >= kKeymapSize)
+    {
+        return 0;
+    }
+    return KeymapGlyph(*g_keymap, code, sc.mods.Shift(), sc.mods.RightAlt(), CapsLockOn());
+}
+
+void LetGoForReader(const ScanCode& sc);
+
+} // namespace
 
 char Ps2KeyboardTryReadChar()
 {
@@ -904,73 +964,69 @@ char Ps2KeyboardTryReadChar()
     // consume it and still return 0 — the caller's next poll will
     // try the following byte. Only a genuine printable keypress
     // returns a non-zero char.
-    if (g_ring_head == g_ring_tail)
+    ScanCode sc{};
+    if (!RingPop(&sc, false))
     {
         return 0;
     }
-    const u8 sc = g_ring[g_ring_tail & kRingMask];
-    ++g_ring_tail;
-
-    if (sc == kScanExtendedPrefix)
-    {
-        g_extended_pending = true;
-        return 0;
-    }
-    const bool released = (sc & kScanBreakBit) != 0;
-    const u8 code = static_cast<u8>(sc & ~kScanBreakBit);
-    if (g_extended_pending)
-    {
-        g_extended_pending = false;
-        return 0;
-    }
-    if (code == kScanLShift || code == kScanRShift)
-    {
-        g_mods.Set(code == kScanLShift ? kPs2ModLShift : kPs2ModRShift, !released);
-        return 0;
-    }
-    if (code == kScanCapsLock)
-    {
-        if (!released)
-            g_capslock_on = !g_capslock_on;
-        return 0;
-    }
-    if (released || code >= kKeymapSize)
-    {
-        return 0;
-    }
-    const char lower = g_keymap_lower[code];
-    if (lower == 0)
-    {
-        return 0;
-    }
-    const bool is_letter = (lower >= 'a' && lower <= 'z');
-    const bool use_upper = is_letter ? (g_mods.Shift() != g_capslock_on) : g_mods.Shift();
-    const char resolved = use_upper ? g_keymap_upper[code] : lower;
-    return resolved;
+    const char c = DecodeAtPrompt(sc);
+    if (sc.let_go)
+        LetGoForReader(sc);
+    return c;
 }
 
 bool Ps2KeyboardRawPending()
 {
-    return g_ring_head != g_ring_tail;
+    return __atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) != __atomic_load_n(&g_ring_tail, __ATOMIC_ACQUIRE);
+}
+
+void Ps2KeyboardCaptureBegin()
+{
+    sync::SpinLockGuard guard{g_ring_pop_lock};
+    g_ring_captured = true;
+}
+
+void Ps2KeyboardCaptureEnd()
+{
+    // What is left was typed at the prompt: drop it, but not the releases of
+    // the reader's keys nor a Caps Lock.
+    while (Ps2KeyboardRawPending())
+        (void)Ps2KeyboardTryReadChar();
+    {
+        sync::SpinLockGuard guard{g_ring_pop_lock};
+        g_ring_captured = false;
+    }
+    WakeReader(); // a byte may have come in since
 }
 
 namespace
 {
 
-u8 CurrentModifiers()
+// The KeyEvent mask. Left and right are one modifier there, as on Windows and
+// Linux; Meta is either Windows key.
+u8 CurrentModifiers(const Ps2ModifierState& mods)
 {
     u8 m = 0;
-    if (g_mods.Shift())
+    if (mods.Shift())
         m |= kKeyModShift;
-    if (g_mods.Ctrl())
+    if (mods.Ctrl())
         m |= kKeyModCtrl;
-    if (g_mods.Alt())
+    // Right Alt is AltGr on a layout with a third level: it picks a glyph and
+    // is not the Alt modifier, so Alt shortcuts stay on the left key.
+    if (mods.LeftAlt() || (mods.RightAlt() && g_keymap->altgr == nullptr))
         m |= kKeyModAlt;
-    if (g_mods.Meta())
+    if (mods.Meta())
         m |= kKeyModMeta;
-    if (g_capslock_on)
+    if (CapsLockOn())
         m |= kKeyModCapsLock;
     return m;
+}
+
+// Modifiers of a Delete key. Either Alt key completes the Secure Attention
+// chord on every layout, AltGr included.
+u8 DeleteModifiers(const Ps2ModifierState& mods)
+{
+    return static_cast<u8>(CurrentModifiers(mods) | (mods.Alt() ? kKeyModAlt : 0));
 }
 
 u16 TranslateExtendedScan(u8 code)
@@ -1015,9 +1071,88 @@ u16 TranslateFKey(u8 code)
     return kKeyNone;
 }
 
-} // namespace
+// The next scan code, or 0 when none waits.
+u8 TryReadScanCode()
+{
+    return RingPop(&g_read, true) ? g_read.byte : u8(0);
+}
 
-KeyEvent Ps2KeyboardReadEvent()
+// g_held_keys under its lock.
+u16 HeldPress(u8 key, u16 code)
+{
+    Ps2ModifierState mods{};
+    {
+        sync::SpinLockGuard guard{g_ring_pop_lock};
+        // Still down, or let go by a keyboard reset, which releases every key
+        // that is remembered here.
+        if ((g_reader_keys[key >> 6] & (1ULL << (key & 63))) != 0 || g_keys_reset >= g_read.end)
+            return g_held_keys.Press(key, code);
+        mods = g_mods;
+    }
+    // A prompt has taken the release since the pop. It could not know this
+    // code, and no other release follows. Remembering the key now would turn
+    // its next press into that release.
+    KeyEvent up{};
+    up.code = code;
+    up.is_release = true;
+    up.modifiers = CurrentModifiers(mods);
+    KeyboardInjectEvent(up);
+    return kKeyNone;
+}
+
+u16 HeldRelease(u8 key)
+{
+    sync::SpinLockGuard guard{g_ring_pop_lock};
+    return g_held_keys.Release(key);
+}
+
+void HeldTrack(u8 key, u16 code, bool released)
+{
+    sync::SpinLockGuard guard{g_ring_pop_lock};
+    g_held_keys.Track(key, code, released);
+}
+
+u16 HeldReleaseAny()
+{
+    sync::SpinLockGuard guard{g_ring_pop_lock};
+    return g_held_keys.ReleaseAny();
+}
+
+// A key that was down when the prompt took the keyboard went up. The programs
+// saw it go down, so they get the release, as they do from a USB keyboard
+// (HidKeyboardDiffAndInject). What was pressed at the prompt stays there. The
+// code is the one its press sent; a modifier has none, the event then carries
+// the modifiers that are left.
+void LetGoForReader(const ScanCode& sc)
+{
+    const u8 code = static_cast<u8>(sc.byte & ~kScanBreakBit);
+    const bool extended = sc.extended;
+    KeyEvent ev{};
+    ev.is_release = true;
+    ev.modifiers = CurrentModifiers(sc.mods);
+    const u16 pressed = HeldRelease(static_cast<u8>(extended ? code | kScanBreakBit : code));
+    if (pressed != kKeyNone)
+        ev.code = pressed;
+    else if (extended)
+        ev.code = TranslateExtendedScan(code);
+    else if (code == kScanEscape)
+        ev.code = kKeyEsc;
+    else if (code == kScanBackspace)
+        ev.code = kKeyBackspace;
+    else if (code == kScanTab)
+        ev.code = kKeyTab;
+    else if (code == kScanEnter)
+        ev.code = kKeyEnter;
+    else if (const u16 fkey = TranslateFKey(code); fkey != kKeyNone)
+        ev.code = fkey;
+    else
+        ev.code = static_cast<u8>(KeymapGlyph(*g_keymap, code, sc.mods.Shift(), sc.mods.RightAlt(), CapsLockOn()));
+    KeyboardInjectEvent(ev);
+}
+
+// The next event of the two rings. Waits for one, unless `empty` is given:
+// then it is set when nothing (or only the first half of a key) waits.
+KeyEvent ReadKeyRings(bool* empty)
 {
     for (;;)
     {
@@ -1025,15 +1160,11 @@ KeyEvent Ps2KeyboardReadEvent()
         // injectors) and PS/2 scan codes are served in turn: after an
         // injected event, a waiting scan-code byte goes first. Each PS/2
         // byte therefore waits for at most one injected event, however
-        // fast an injector refills its ring. Check under Cli so an
-        // IRQ-time producer doesn't race the head/tail read.
+        // fast an injector refills its ring.
         {
-            arch::Cli();
-            const bool ps2_turn = g_inject_served_last && g_ring_head != g_ring_tail;
+            const bool ps2_turn = g_inject_served_last && ReaderHasScanCode();
             KeyEvent injected{};
-            const bool got = !ps2_turn && InjectRingPop(&injected);
-            arch::Sti();
-            if (got)
+            if (g_scan_again == 0 && !ps2_turn && InjectRingPop(&injected))
             {
                 g_inject_served_last = true;
                 return g_sak.Apply(injected);
@@ -1041,52 +1172,72 @@ KeyEvent Ps2KeyboardReadEvent()
         }
         g_inject_served_last = false;
 
-        const u8 sc = Ps2KeyboardRead();
+        u8 sc = g_scan_again;
+        g_scan_again = 0;
+        if (sc == 0)
+            sc = empty != nullptr ? TryReadScanCode() : Ps2KeyboardRead();
         if (sc == 0)
         {
+            if (empty != nullptr)
+            {
+                *empty = true;
+                return KeyEvent{};
+            }
             // Woke up because an injected event landed after we
             // released the lock above. Loop back to drain it.
             continue;
         }
 
-        if (sc == kScanExtendedPrefix)
+        // This byte is from a reset keyboard: nothing more is decoded until
+        // every held key is released, one per call. Looked at after the read,
+        // because the reset can come while the reader sleeps.
+        const u64 reset_at = __atomic_load_n(&g_reset_at, __ATOMIC_ACQUIRE);
+        if (reset_at != g_reset_done && g_read.end > reset_at)
         {
-            g_extended_pending = true;
-            continue;
+            const u16 held = HeldReleaseAny();
+            if (held != kKeyNone)
+            {
+                g_scan_again = sc;
+                KeyEvent release{};
+                release.code = held;
+                release.is_release = true;
+                release.modifiers = CurrentModifiers({}); // of the keys before the reset none is down
+                return g_sak.Apply(release);
+            }
+            g_reset_done = reset_at;
         }
+
+        if (sc == kScanExtendedPrefix)
+            continue; // RingPop hands the key that follows out as `extended`
 
         const bool released = (sc & kScanBreakBit) != 0;
         const u8 code = static_cast<u8>(sc & ~kScanBreakBit);
+        const Ps2ModifierState mods = g_read.mods; // of this byte, also when it waited in g_scan_again
 
         KeyEvent ev{};
         ev.is_release = released;
 
-        if (g_extended_pending)
+        if (g_read.extended)
         {
-            g_extended_pending = false;
-
             // Extended modifier variants: RCtrl / RAlt / Meta.
             if (code == kScanExtRCtrl)
             {
-                g_mods.Set(kPs2ModRCtrl, !released);
                 ev.code = kKeyNone;
-                ev.modifiers = CurrentModifiers();
+                ev.modifiers = CurrentModifiers(mods);
                 // Through the filter: Ctrl or Alt going up ends a Secure Attention
                 // chord whose Delete release was lost.
                 return g_sak.Apply(ev);
             }
             if (code == kScanExtRAlt)
             {
-                g_mods.Set(kPs2ModRAlt, !released);
                 ev.code = kKeyNone;
-                ev.modifiers = CurrentModifiers();
+                ev.modifiers = CurrentModifiers(mods);
                 return g_sak.Apply(ev);
             }
             if (code == kScanExtMetaLeft || code == kScanExtMetaRight)
             {
-                g_mods.Set(code == kScanExtMetaLeft ? kPs2ModLMeta : kPs2ModRMeta, !released);
                 ev.code = kKeyNone;
-                ev.modifiers = CurrentModifiers();
+                ev.modifiers = CurrentModifiers(mods);
                 return ev;
             }
 
@@ -1095,8 +1246,10 @@ KeyEvent Ps2KeyboardReadEvent()
             {
                 continue; // unmapped extended key — drop
             }
+            // Bit 7, which a key's own code never has, tells it from the keypad key with the same code.
+            HeldTrack(static_cast<u8>(code | kScanBreakBit), extended, released);
             ev.code = extended;
-            ev.modifiers = CurrentModifiers();
+            ev.modifiers = (extended == kKeyDelete) ? DeleteModifiers(mods) : CurrentModifiers(mods);
             // Ctrl+Alt+Del is the Secure Attention Key, never a Delete key.
             return g_sak.Apply(ev);
         }
@@ -1104,97 +1257,86 @@ KeyEvent Ps2KeyboardReadEvent()
         // Non-extended modifiers.
         if (code == kScanLShift || code == kScanRShift)
         {
-            g_mods.Set(code == kScanLShift ? kPs2ModLShift : kPs2ModRShift, !released);
             ev.code = kKeyNone;
-            ev.modifiers = CurrentModifiers();
+            ev.modifiers = CurrentModifiers(mods);
             return ev;
         }
         if (code == kScanLCtrl)
         {
-            g_mods.Set(kPs2ModLCtrl, !released);
             ev.code = kKeyNone;
-            ev.modifiers = CurrentModifiers();
+            ev.modifiers = CurrentModifiers(mods);
             return g_sak.Apply(ev);
         }
         if (code == kScanLAlt)
         {
-            g_mods.Set(kPs2ModLAlt, !released);
             ev.code = kKeyNone;
-            ev.modifiers = CurrentModifiers();
+            ev.modifiers = CurrentModifiers(mods);
             return g_sak.Apply(ev);
         }
         if (code == kScanCapsLock)
         {
             if (!released)
             {
-                g_capslock_on = !g_capslock_on;
+                CapsLockToggle();
             }
             ev.code = kKeyNone;
-            ev.modifiers = CurrentModifiers();
+            ev.modifiers = CurrentModifiers(mods);
             return ev;
         }
 
         // Named non-ASCII keys first so they don't slip past into
         // the printable-ASCII path below.
+        u16 named = TranslateFKey(code);
         if (code == kScanEscape)
+            named = kKeyEsc;
+        else if (code == kScanBackspace)
+            named = kKeyBackspace;
+        else if (code == kScanTab)
+            named = kKeyTab;
+        else if (code == kScanEnter)
+            named = kKeyEnter;
+        if (named != kKeyNone)
         {
-            ev.code = kKeyEsc;
-            ev.modifiers = CurrentModifiers();
-            return ev;
-        }
-        if (code == kScanBackspace)
-        {
-            ev.code = kKeyBackspace;
-            ev.modifiers = CurrentModifiers();
-            return ev;
-        }
-        if (code == kScanTab)
-        {
-            ev.code = kKeyTab;
-            ev.modifiers = CurrentModifiers();
-            return ev;
-        }
-        if (code == kScanEnter)
-        {
-            ev.code = kKeyEnter;
-            ev.modifiers = CurrentModifiers();
-            return ev;
-        }
-
-        const u16 fkey = TranslateFKey(code);
-        if (fkey != kKeyNone)
-        {
-            ev.code = fkey;
-            ev.modifiers = CurrentModifiers();
+            HeldTrack(code, named, released);
+            ev.code = named;
+            ev.modifiers = CurrentModifiers(mods);
             return ev;
         }
 
         // Keypad Del: the Secure Attention chord with Ctrl+Alt held (and the
         // release that ends it); otherwise it stays unmapped and is dropped
         // below.
-        if (code == kScanKeypadDel && (released ? g_sak.SwallowsDeleteRelease() : (g_mods.Ctrl() && g_mods.Alt())))
+        if (code == kScanKeypadDel && (released ? g_sak.SwallowsDeleteRelease() : (mods.Ctrl() && mods.Alt())))
         {
             ev.code = kKeyDelete;
-            ev.modifiers = CurrentModifiers();
+            ev.modifiers = DeleteModifiers(mods);
             return g_sak.Apply(ev);
         }
 
-        // Printable-ASCII fall-through via the existing US QWERTY
-        // keymap. Use the same shift / caps-lock logic as
+        // Printable-ASCII fall-through via the active keymap. Use the same shift / caps-lock logic as
         // Ps2KeyboardReadChar so the two APIs stay consistent
         // when fed the same physical keypresses.
-        if (code < kKeymapSize)
+        const char glyph = KeymapGlyph(*g_keymap, code, mods.Shift(), mods.RightAlt(), CapsLockOn());
+        u16 key = static_cast<u8>(glyph);
+        if (released)
         {
-            const char lower = g_keymap_lower[code];
-            if (lower != 0)
+            const u16 pressed = HeldRelease(code);
+            key = pressed != kKeyNone ? pressed : key;
+        }
+        else if (key != kKeyNone)
+        {
+            const u16 other = HeldPress(code, key);
+            if (other != kKeyNone)
             {
-                const bool is_letter = (lower >= 'a' && lower <= 'z');
-                const bool use_upper = is_letter ? (g_mods.Shift() != g_capslock_on) : g_mods.Shift();
-                const char resolved = use_upper ? g_keymap_upper[code] : lower;
-                ev.code = static_cast<u16>(resolved);
-                ev.modifiers = CurrentModifiers();
-                return ev;
+                key = other;
+                ev.is_release = true;
             }
+        }
+        if (key != kKeyNone)
+        {
+            ev.code = key;
+            ev.modifiers = CurrentModifiers(mods);
+            return ev;
         }
 
         // Unmapped — loop for the next scan code rather than
@@ -1203,6 +1345,55 @@ KeyEvent Ps2KeyboardReadEvent()
         // every edge.
         continue;
     }
+}
+
+} // namespace
+
+KeyEvent Ps2KeyboardReadEvent()
+{
+    // Neither goes through the key filter again: both were read before.
+    if (g_unread_pending)
+    {
+        g_unread_pending = false;
+        return g_unread_event;
+    }
+    if (g_ahead_count != 0)
+    {
+        const KeyEvent ev = g_ahead[g_ahead_first];
+        g_ahead_first = (g_ahead_first + 1) % kAheadSize;
+        --g_ahead_count;
+        return ev;
+    }
+    return ReadKeyRings(nullptr);
+}
+
+bool KeyboardLookAhead(bool (*wanted)(const KeyEvent&))
+{
+    // One a prompt of the same command gave back (KeyboardUnreadEvent).
+    if (g_unread_pending && g_unread_event.code == kKeySecureAttention)
+        return true;
+    if (g_ahead_count != 0 && g_ahead[(g_ahead_first + g_ahead_count - 1) % kAheadSize].code == kKeySecureAttention)
+        return true;
+    // Two full rings at most, so a client that keeps sending keys cannot hold
+    // the caller here.
+    for (u64 i = 0; i < kRingSize + kInjectRingSize; ++i)
+    {
+        bool empty = false;
+        const KeyEvent ev = ReadKeyRings(&empty);
+        if (empty)
+            return false;
+        const bool secure_attention = ev.code == kKeySecureAttention;
+        if (!secure_attention && wanted(ev))
+            return true;
+        if (g_ahead_count < kAheadSize - (secure_attention ? 0u : 1u))
+        {
+            g_ahead[(g_ahead_first + g_ahead_count) % kAheadSize] = ev;
+            ++g_ahead_count;
+        }
+        if (secure_attention)
+            return true;
+    }
+    return false;
 }
 
 Ps2Stats Ps2KeyboardStats()
@@ -1236,117 +1427,103 @@ void KeyboardInjectEvent(const KeyEvent& ev)
     {
         duetos::core::InputActivityStamp();
     }
-    duetos::sched::WaitQueueWakeOne(&g_readers);
+    WakeReader();
+}
+
+void KeyboardUnreadEvent(const KeyEvent& ev)
+{
+    g_unread_event = ev;
+    g_unread_pending = true;
+}
+
+void KeyboardWakeReaderAfter(u64 ticks)
+{
+    g_reader_wake_tick = duetos::sched::SchedNowTicks() + ticks;
 }
 
 bool Ps2KeyboardSetLayout(KeyboardLayout layout)
 {
-    switch (layout)
-    {
-    case KeyboardLayout::US:
-        g_keymap_lower = kKeymapLowerUS;
-        g_keymap_upper = kKeymapUpperUS;
-        g_layout_id = 0;
-        return true;
-    case KeyboardLayout::UK:
-        g_keymap_lower = kKeymapLowerUK;
-        g_keymap_upper = kKeymapUpperUK;
-        g_layout_id = 1;
-        return true;
-    case KeyboardLayout::Dvorak:
-        g_keymap_lower = kKeymapLowerDvorak;
-        g_keymap_upper = kKeymapUpperDvorak;
-        g_layout_id = 2;
-        return true;
-    case KeyboardLayout::DE:
-        g_keymap_lower = kKeymapLowerDE;
-        g_keymap_upper = kKeymapUpperDE;
-        g_layout_id = 3;
-        return true;
-    case KeyboardLayout::FR:
-        g_keymap_lower = kKeymapLowerFR;
-        g_keymap_upper = kKeymapUpperFR;
-        g_layout_id = 4;
-        return true;
-    case KeyboardLayout::Colemak:
-        g_keymap_lower = kKeymapLowerColemak;
-        g_keymap_upper = kKeymapUpperColemak;
-        g_layout_id = 5;
-        return true;
-    default:
+    const Keymap* map = KeymapForLayout(layout);
+    if (map == nullptr)
         return false;
-    }
+    __atomic_store_n(&g_keymap, map, __ATOMIC_RELEASE);
+    return true;
 }
 
-bool Ps2KeyboardLayoutMaps(KeyboardLayout layout, const char** lower_out, const char** upper_out)
+bool Ps2KeyboardLayoutMaps(KeyboardLayout layout, const char** lower_out, const char** upper_out,
+                           const char** altgr_out)
 {
-    const char* lower = nullptr;
-    const char* upper = nullptr;
-    switch (layout)
-    {
-    case KeyboardLayout::US:
-        lower = kKeymapLowerUS;
-        upper = kKeymapUpperUS;
-        break;
-    case KeyboardLayout::UK:
-        lower = kKeymapLowerUK;
-        upper = kKeymapUpperUK;
-        break;
-    case KeyboardLayout::Dvorak:
-        lower = kKeymapLowerDvorak;
-        upper = kKeymapUpperDvorak;
-        break;
-    case KeyboardLayout::DE:
-        lower = kKeymapLowerDE;
-        upper = kKeymapUpperDE;
-        break;
-    case KeyboardLayout::FR:
-        lower = kKeymapLowerFR;
-        upper = kKeymapUpperFR;
-        break;
-    case KeyboardLayout::Colemak:
-        lower = kKeymapLowerColemak;
-        upper = kKeymapUpperColemak;
-        break;
-    default:
+    const Keymap* map = KeymapForLayout(layout);
+    if (map == nullptr)
         return false;
-    }
     if (lower_out != nullptr)
-        *lower_out = lower;
+        *lower_out = map->lower;
     if (upper_out != nullptr)
-        *upper_out = upper;
+        *upper_out = map->upper;
+    if (altgr_out != nullptr)
+        *altgr_out = map->altgr;
     return true;
+}
+
+const Keymap& Ps2KeyboardActiveKeymap()
+{
+    return *__atomic_load_n(&g_keymap, __ATOMIC_ACQUIRE);
 }
 
 const char* Ps2KeyboardActiveLowerMap()
 {
-    return g_keymap_lower;
+    return Ps2KeyboardActiveKeymap().lower;
 }
 
 const char* Ps2KeyboardActiveUpperMap()
 {
-    return g_keymap_upper;
+    return Ps2KeyboardActiveKeymap().upper;
 }
 
 KeyboardLayout Ps2KeyboardLayout()
 {
-    switch (g_layout_id)
-    {
-    case 1:
-        return KeyboardLayout::UK;
-    case 2:
-        return KeyboardLayout::Dvorak;
-    case 3:
-        return KeyboardLayout::DE;
-    case 4:
-        return KeyboardLayout::FR;
-    case 5:
-        return KeyboardLayout::Colemak;
-    case 0:
-    default:
-        return KeyboardLayout::US;
-    }
+    return Ps2KeyboardActiveKeymap().layout;
 }
+
+namespace
+{
+
+// Send one byte to the running keyboard and wait for its answer. The wait
+// sleeps and the interrupt handler sorts the bytes, so keys pressed meanwhile
+// are not lost. A resend request repeats the byte, twice at most. Task context
+// of the "kbd-cmd" task only: one command is in flight at a time. A machine
+// without an 8042 reads 0xFF from the status port and fails the first check.
+bool KbdCommand(u8 byte)
+{
+    constexpr u32 kAttempts = 3;
+    constexpr u32 kWaitTicks = 5; // 100 Hz; the keyboard answers within 20 ms
+    if (!s_kbd_initialised)
+        return false;
+    for (u32 attempt = 0; attempt < kAttempts; ++attempt)
+    {
+        for (u32 tick = 0; (Inb(kStatusPort) & kStatusInputFull) != 0; ++tick)
+        {
+            if (tick == kWaitTicks)
+                return false;
+            duetos::sched::SchedSleepTicks(1);
+        }
+        __atomic_store_n(&g_command_reply, u8(0), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_command_waiting, true, __ATOMIC_RELEASE);
+        Outb(kDataPort, byte);
+        u8 reply = 0;
+        for (u32 tick = 0; tick < kWaitTicks && reply == 0; ++tick)
+        {
+            duetos::sched::SchedSleepTicks(1);
+            reply = __atomic_load_n(&g_command_reply, __ATOMIC_ACQUIRE);
+        }
+        __atomic_store_n(&g_command_waiting, false, __ATOMIC_RELEASE);
+        if (reply != kKbdResend)
+            return reply == kKbdAck;
+    }
+    return false;
+}
+
+} // namespace
 
 bool Ps2KeyboardSetTypematic(u8 rate_idx, u8 delay_idx)
 {
@@ -1357,11 +1534,26 @@ bool Ps2KeyboardSetTypematic(u8 rate_idx, u8 delay_idx)
     if (rate_idx > 31 || delay_idx > 3)
         return false;
     const u8 encoded = static_cast<u8>(((delay_idx & 0x3) << 5) | (rate_idx & 0x1F));
-    if (!KbdSendAndAck(0xF3))
+    if (!s_kbd_initialised)
         return false;
-    if (!KbdSendAndAck(encoded))
-        return false;
+    KeyboardRequestTypematic(encoded);
     return true;
+}
+
+bool Ps2KeyboardSendTypematic(u8 encoded)
+{
+    sched::MutexLock(&g_controller_mutex);
+    const bool sent = KbdCommand(0xF3) && KbdCommand(encoded);
+    sched::MutexUnlock(&g_controller_mutex);
+    return sent;
+}
+
+bool Ps2KeyboardSendLeds(u8 mask)
+{
+    sched::MutexLock(&g_controller_mutex);
+    const bool sent = KbdCommand(0xED) && KbdCommand(mask);
+    sched::MutexUnlock(&g_controller_mutex);
+    return sent;
 }
 
 ::duetos::core::Result<void> Ps2KeyboardShutdown()
@@ -1369,11 +1561,9 @@ bool Ps2KeyboardSetTypematic(u8 rate_idx, u8 delay_idx)
     if (!s_kbd_initialised)
         return {};
     const u32 gsi = acpi::IsaIrqToGsi(kKbdIsaIrq);
+    // The ring stays as it is: the tail belongs to the reader, which may be
+    // about to advance it on another CPU, and what was typed is still read.
     arch::IoApicMask(gsi);
-    arch::Cli();
-    g_ring_head = 0;
-    g_ring_tail = 0;
-    arch::Sti();
     s_kbd_initialised = false;
     return {};
 }
@@ -1387,16 +1577,24 @@ namespace
         "drivers/input",
         []() -> ::duetos::core::Result<void>
         {
-            Ps2KeyboardInit();
-            Ps2MouseInit();
+            sched::MutexLock(&g_controller_mutex);
+            {
+                const StayOnThisCpu pin;
+                Ps2KeyboardInit();
+                Ps2MouseInit();
+            }
+            sched::MutexUnlock(&g_controller_mutex);
+            KeyboardPs2WasReset();
             return {};
         },
         []() -> ::duetos::core::Result<void>
         {
-            auto mouse_res = Ps2MouseShutdown();
-            if (!mouse_res.has_value())
-                return mouse_res;
-            return Ps2KeyboardShutdown();
+            sched::MutexLock(&g_controller_mutex);
+            auto res = Ps2MouseShutdown();
+            if (res.has_value())
+                res = Ps2KeyboardShutdown();
+            sched::MutexUnlock(&g_controller_mutex);
+            return res;
         });
     return {};
 }

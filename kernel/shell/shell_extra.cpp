@@ -22,6 +22,7 @@
  */
 
 #include "shell/shell_internal.h"
+#include "shell/shell_interrupt.h"
 #include "shell/shell_tokenize.h"
 
 #include "shell/shell.h"
@@ -473,7 +474,9 @@ void CmdLoadavg()
             auto* s = static_cast<u32*>(cookie);
             ++s[0];
             const auto st = static_cast<duetos::sched::TaskState>(info.state);
-            if (st == duetos::sched::TaskState::Running || st == duetos::sched::TaskState::Ready)
+            // Each CPU's idle task counts as running; it is not load.
+            const bool idle = info.priority == static_cast<duetos::u8>(duetos::sched::TaskPriority::Idle);
+            if (!idle && (st == duetos::sched::TaskState::Running || st == duetos::sched::TaskState::Ready))
             {
                 ++s[1];
             }
@@ -516,6 +519,8 @@ void CmdPause()
     {
         duetos::sched::SchedSleepTicks(10);
     }
+    // This press resumes; a script goes on after its `pause`.
+    ShellInterruptTaken();
     ConsoleWriteln("^C");
 }
 
@@ -717,7 +722,14 @@ void CmdWatch(u32 argc, char** argv)
             ConsoleWriteln("WATCH: BAD INTERVAL");
             return;
         }
-        secs = secs * 10 + u32(argv[1][i] - '0');
+        u64 wide = secs;
+        if (!AccumulateDigit(&wide, 10, u64(argv[1][i] - '0'), 0xFFFFFFFFull))
+        {
+            ShellSetExit(2);
+            ConsoleWriteln("WATCH: BAD INTERVAL");
+            return;
+        }
+        secs = static_cast<u32>(wide);
     }
     if (secs == 0)
         secs = 1; // 0 would be a hot loop; bash watch defaults to 2
@@ -826,18 +838,19 @@ void CmdExit(u32 argc, char** argv)
             ConsoleWriteln("EXIT: BAD CODE");
             return;
         }
-        i32 v = 0;
+        // Magnitude first: the negative end of i32 is one further out.
+        const u64 limit = neg ? 0x80000000ull : 0x7FFFFFFFull;
+        u64 v = 0;
         for (u32 i = 0; s[i] != '\0'; ++i)
         {
-            if (s[i] < '0' || s[i] > '9')
+            if (s[i] < '0' || s[i] > '9' || !AccumulateDigit(&v, 10, u64(s[i] - '0'), limit))
             {
                 ShellSetExit(2);
                 ConsoleWriteln("EXIT: BAD CODE");
                 return;
             }
-            v = v * 10 + i32(s[i] - '0');
         }
-        code = neg ? -v : v;
+        code = static_cast<i32>(neg ? 0 - v : v);
     }
     ScriptRequestExit(code);
 }

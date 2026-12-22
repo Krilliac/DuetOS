@@ -1,13 +1,16 @@
 #include "core/session_restore.h"
 
 #include "accessibility/a11y_compositor.h"
+#include "accessibility/speech_output.h"
 #include "apps/calculator.h"
 #include "apps/imageview.h"
 #include "apps/settings.h"
+#include "apps/settings_saved_mode.h"
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
 #include "drivers/power/backlight.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/video/cursor.h"
 #include "drivers/video/magnifier.h"
 #include "drivers/video/osk.h"
 #include "drivers/video/sound_cue.h"
@@ -71,6 +74,9 @@ constexpr u64 kPayloadCap = 2048;
 
 constinit char g_last_payload[kPayloadCap] = {};
 constinit u64 g_last_len = 0;
+// 0, or 1 + the Fat32ReplaceStatus the last save failed with: the autosave's
+// streak of equal failures warns once. Under g_session_mutex.
+constinit u8 g_save_failure_said = 0;
 
 // `display.brightness` as read from SESSION.CFG this boot (0..100), or
 // kNoSavedBrightness. BacklightPersistGet only reports a level once one was
@@ -79,6 +85,25 @@ constinit u64 g_last_len = 0;
 // dropping the key. Touched only under g_session_mutex (load + save).
 constexpr u16 kNoSavedBrightness = 0xFFFF;
 constinit u16 g_loaded_brightness = kNoSavedBrightness;
+
+// Window rectangles held back for the kept resolution (session_restore.h,
+// SessionRestoreApplyHeldWindows). ApplyOne fills the table; ApplyPayload
+// arms it when the payload also left a saved resolution pending, and
+// otherwise forgets it. While armed the table is read-only:
+//   - FormatPayload (any saver, under g_session_mutex) writes it instead of
+//     the live rectangles;
+//   - the ui-ticker (under CompositorLock) applies it and disarms.
+// The flag is the only shared word, stored last when arming, so neither
+// reader needs the other's lock. ApplyPayload itself runs on the boot thread
+// before the UI tasks exist, or in a self-test under CompositorLock.
+constexpr u32 kHeldWinRoles = static_cast<u32>(drivers::video::ThemeRole::kCount);
+constinit SessionHeldWinRect g_held_win[kHeldWinRoles] = {};
+constinit u8 g_held_win_armed = 0;
+
+bool HeldWinArmed()
+{
+    return __atomic_load_n(&g_held_win_armed, __ATOMIC_ACQUIRE) != 0;
+}
 
 constinit sched::Mutex g_session_mutex = {
     .owner = nullptr, .waiters = {}, .class_id = duetos::sync::kLockClassUnclassified};
@@ -232,6 +257,8 @@ const char* KeyboardLayoutName(drivers::input::KeyboardLayout l)
         return "fr";
     case KeyboardLayout::Colemak:
         return "colemak";
+    case KeyboardLayout::ES:
+        return "es";
     }
     return "us";
 }
@@ -269,6 +296,11 @@ bool KeyboardLayoutFromName(const char* name, drivers::input::KeyboardLayout* ou
         *out = KeyboardLayout::Colemak;
         return true;
     }
+    if (StrEqual(name, "es"))
+    {
+        *out = KeyboardLayout::ES;
+        return true;
+    }
     return false;
 }
 
@@ -280,6 +312,7 @@ void FormatPayload(char* dst, u64 cap, u64* len_out)
     Append(dst, &pos, cap, v::ThemeIdName(v::ThemeCurrentId()));
     Append(dst, &pos, cap, "\n");
 
+    const bool held = HeldWinArmed();
     for (u32 i = 0; i < static_cast<u32>(v::ThemeRole::kCount); ++i)
     {
         const v::WindowHandle h = v::ThemeRoleWindow(static_cast<v::ThemeRole>(i));
@@ -294,6 +327,19 @@ void FormatPayload(char* dst, u64 cap, u64* len_out)
         if (!v::WindowGetBounds(h, &x, &y, &w, &hgt))
         {
             continue;
+        }
+        if (held)
+        {
+            // Not the live rectangle: it is the boot screen's clamp of this
+            // one, and writing it would lose the layout for good.
+            SessionHeldWinOverlay(g_held_win[i], &x, &y, &w, &hgt);
+        }
+        else
+        {
+            // A resolution on trial has moved the windows for a screen
+            // nobody confirmed (widget.h DesktopLayoutHoldBegin): the place
+            // the window had before it is the one a save records.
+            (void)v::DesktopLayoutHoldBounds(h, &x, &y, &w, &hgt);
         }
         Append(dst, &pos, cap, "win.");
         AppendU32(dst, &pos, cap, i);
@@ -384,6 +430,22 @@ void FormatPayload(char* dst, u64 cap, u64* len_out)
         }
     }
 
+    // Resolution confirmed with Keep in Settings > Display (or loaded from
+    // this file and not replaced since). Omitted until one was kept, so a
+    // machine that never changed resolution follows the boot default.
+    {
+        u32 mode_w = 0;
+        u32 mode_h = 0;
+        if (apps::settings::SettingsDisplaySavedMode(&mode_w, &mode_h))
+        {
+            Append(dst, &pos, cap, "display.mode=");
+            AppendU32(dst, &pos, cap, mode_w);
+            Append(dst, &pos, cap, "x");
+            AppendU32(dst, &pos, cap, mode_h);
+            Append(dst, &pos, cap, "\n");
+        }
+    }
+
     // Timezone offset in minutes (signed; range -720..+840).
     Append(dst, &pos, cap, "tz.minutes=");
     AppendI32(dst, &pos, cap, time::TimezoneOffsetMinutes());
@@ -411,6 +473,12 @@ void FormatPayload(char* dst, u64 cap, u64* len_out)
     // the Settings toggle drives. The compositor's own utterance-queue flag
     // is on by default and is not a user setting.
     AppendU32(dst, &pos, cap, i18n::UiNarratorOutputEnabled() ? 1u : 0u);
+    Append(dst, &pos, cap, "\n");
+    Append(dst, &pos, cap, "a11y.speech_rate=");
+    AppendU32(dst, &pos, cap, accessibility::speech::SpeechRate());
+    Append(dst, &pos, cap, "\n");
+    Append(dst, &pos, cap, "a11y.speech_volume=");
+    AppendU32(dst, &pos, cap, accessibility::speech::SpeechVolume());
     Append(dst, &pos, cap, "\n");
     Append(dst, &pos, cap, "a11y.osk=");
     AppendU32(dst, &pos, cap, v::OskIsVisible() ? 1u : 0u);
@@ -548,6 +616,19 @@ bool ApplyOne(const char* key, const char* val)
         }
         return true;
     }
+    if (StrEqual(key, "display.mode"))
+    {
+        u32 mode_w = 0;
+        u32 mode_h = 0;
+        if (SessionParseDisplayMode(val, &mode_w, &mode_h))
+        {
+            // Not applied here: the switch belongs to the compositor thread.
+            // Settings keeps it and the ui-ticker applies it once the
+            // desktop is up (SettingsDisplayRevertTick).
+            apps::settings::SettingsDisplayLoadSavedMode(mode_w, mode_h);
+        }
+        return true;
+    }
     if (StrEqual(key, "sound.muted"))
     {
         u32 num = 0;
@@ -605,6 +686,25 @@ bool ApplyOne(const char* key, const char* val)
                 accessibility::GlobalA11yCompositor().SetScreenReaderEnabled(true);
             }
             i18n::UiSetNarratorOutputEnabled(num != 0u);
+        }
+        return true;
+    }
+    if (StrEqual(key, "a11y.speech_rate"))
+    {
+        u32 num = 0;
+        if (ParseU32(val, static_cast<u32>(StrLen(val)), &num) && num >= accessibility::speech::kSpeechRateMinPct &&
+            num <= accessibility::speech::kSpeechRateMaxPct)
+        {
+            accessibility::speech::SpeechSetRate(num);
+        }
+        return true;
+    }
+    if (StrEqual(key, "a11y.speech_volume"))
+    {
+        u32 num = 0;
+        if (ParseU32(val, static_cast<u32>(StrLen(val)), &num) && num <= 100u)
+        {
+            accessibility::speech::SpeechSetVolume(num);
         }
         return true;
     }
@@ -680,6 +780,13 @@ bool ApplyOne(const char* key, const char* val)
         {
             return false;
         }
+        // Also remembered, in case this payload turns out to carry a kept
+        // resolution the screen is not at yet (ApplyPayload decides). The
+        // move below then only gives a sane layout for the boot screen.
+        if (!HeldWinArmed())
+        {
+            SessionHeldWinRecord(g_held_win[role], axis, num);
+        }
         const v::WindowHandle h = v::ThemeRoleWindow(static_cast<v::ThemeRole>(role));
         if (h == v::kWindowInvalid)
         {
@@ -718,9 +825,29 @@ bool ApplyOne(const char* key, const char* val)
     return false;
 }
 
+void HeldWinForget()
+{
+    __atomic_store_n(&g_held_win_armed, static_cast<u8>(0), __ATOMIC_RELEASE);
+    for (SessionHeldWinRect& r : g_held_win)
+    {
+        r = SessionHeldWinRect{};
+    }
+}
+
 void ApplyPayload(const char* buf, u64 len)
 {
+    HeldWinForget();
     SessionForEachLine(buf, len, [](const char* key, const char* val) { (void)ApplyOne(key, val); });
+    // `display.mode=` comes after the win.* lines in the file, so only now
+    // is it known whether those rectangles were for another screen size.
+    if (apps::settings::SettingsDisplaySavedModeRestorePending())
+    {
+        __atomic_store_n(&g_held_win_armed, static_cast<u8>(1), __ATOMIC_RELEASE);
+    }
+    else
+    {
+        HeldWinForget();
+    }
 }
 
 bool BytewiseEqual(const char* a, u64 la, const char* b, u64 lb)
@@ -775,6 +902,8 @@ bool I18nA11yKnobSelfCheck()
         const auto saved_ime = ime.GetSessionImeMode(0u);
         const bool saved_sr = i18n::UiNarratorOutputEnabled();
         const bool saved_sr_queue = a11y.IsScreenReaderEnabled();
+        const u32 saved_rate = accessibility::speech::SpeechRate();
+        const u32 saved_volume = accessibility::speech::SpeechVolume();
         const bool saved_osk = v::OskIsVisible();
         const bool saved_mag = v::MagnifierIsActive();
 
@@ -794,6 +923,12 @@ bool I18nA11yKnobSelfCheck()
         // Turning the narrator on also turns the utterance queue on.
         ok = ok && (saved_sr || a11y.IsScreenReaderEnabled());
 
+        // Speech rate and volume: in range is applied, anything else ignored.
+        ok = ok && ApplyOne("a11y.speech_rate", "150") && accessibility::speech::SpeechRate() == 150u;
+        ok = ok && ApplyOne("a11y.speech_rate", "5000") && accessibility::speech::SpeechRate() == 150u;
+        ok = ok && ApplyOne("a11y.speech_volume", "70") && accessibility::speech::SpeechVolume() == 70u;
+        ok = ok && ApplyOne("a11y.speech_volume", "101") && accessibility::speech::SpeechVolume() == 70u;
+
         ok = ok && ApplyOne("a11y.osk", "1") && v::OskIsVisible();
         ok = ok && ApplyOne("a11y.osk", "0") && v::OskIsVisible(); // show only, never hides
         ok = ok && ApplyOne("a11y.magnifier", "1") && v::MagnifierIsActive();
@@ -812,6 +947,8 @@ bool I18nA11yKnobSelfCheck()
         want_line[wl] = '\0';
         ok = ok && PayloadHasLine(buf, len, want_line);
         ok = ok && PayloadHasLine(buf, len, saved_sr ? "a11y.screen_reader=0\n" : "a11y.screen_reader=1\n");
+        ok = ok && PayloadHasLine(buf, len, "a11y.speech_rate=150\n");
+        ok = ok && PayloadHasLine(buf, len, "a11y.speech_volume=70\n");
         ok = ok && PayloadHasLine(buf, len, "a11y.osk=1\n");
         ok = ok && PayloadHasLine(buf, len, "a11y.magnifier=1\n");
 
@@ -825,6 +962,8 @@ bool I18nA11yKnobSelfCheck()
             v::OskHide();
         }
         i18n::UiSetNarratorOutputEnabled(saved_sr);
+        accessibility::speech::SpeechSetRate(saved_rate);
+        accessibility::speech::SpeechSetVolume(saved_volume);
         a11y.SetScreenReaderEnabled(saved_sr_queue);
         (void)i18n::ApplySettingsLocaleSelection(0u, i18n::LocaleTag(saved_loc), false);
         if (!had_override)
@@ -846,9 +985,191 @@ bool I18nA11yKnobSelfCheck()
     return ok;
 }
 
-} // namespace
+// True iff the payload FormatPayload builds right now has a line starting
+// with `line` (include the trailing "\n" to match a whole line).
+bool LivePayloadHasLine(const char* line)
+{
+    char buf[kPayloadCap];
+    u64 len = 0;
+    FormatPayload(buf, kPayloadCap, &len);
+    return PayloadHasLine(buf, len, line);
+}
 
-void SessionRestoreApply()
+// `display.mode=WxH`, through the real FormatPayload / ApplyOne and the real
+// Settings state: no key while nothing was kept; a listed mode is loaded,
+// owed a restore and written back; an unlisted or malformed value changes
+// nothing. Needs no disk. CompositorLock keeps the ui-ticker from applying
+// the synthetic mode, the session mutex keeps the autosave from writing it,
+// and the user's state is put back before either is released.
+bool DisplayModeKeySelfCheck()
+{
+    namespace v = drivers::video;
+    namespace st = apps::settings;
+    const bool have_task = sched::CurrentTask() != nullptr;
+    if (have_task)
+    {
+        v::CompositorLock();
+    }
+    const char* failed = nullptr;
+    {
+        SessionGuard guard;
+        st::SavedDisplayMode orig{};
+        st::SettingsDisplaySavedModeSnapshot(&orig);
+        u32 w = 0;
+        u32 h = 0;
+
+        st::SettingsDisplaySavedModePut(st::SavedDisplayMode{});
+        if (LivePayloadHasLine("display.mode="))
+        {
+            failed = "display.mode written although no resolution was kept";
+        }
+        if (failed == nullptr && (!ApplyOne("display.mode", "1440x900") || !st::SettingsDisplaySavedMode(&w, &h) ||
+                                  w != 1440 || h != 900 || !st::SettingsDisplaySavedModeRestorePending()))
+        {
+            failed = "display.mode=1440x900 was not loaded as the saved resolution";
+        }
+        if (failed == nullptr && !LivePayloadHasLine("display.mode=1440x900\n"))
+        {
+            failed = "the saved resolution is not written as display.mode=WxH";
+        }
+        if (failed == nullptr)
+        {
+            st::SettingsDisplaySavedModePut(st::SavedDisplayMode{});
+            (void)ApplyOne("display.mode", "1280x1024"); // well-formed, not in the mode list
+            (void)ApplyOne("display.mode", "1440x");
+            (void)ApplyOne("display.mode", "");
+            if (st::SettingsDisplaySavedMode(&w, &h) || LivePayloadHasLine("display.mode="))
+            {
+                failed = "an unlisted or malformed display.mode was kept";
+            }
+        }
+        st::SettingsDisplaySavedModePut(orig);
+    }
+    if (have_task)
+    {
+        v::CompositorUnlock();
+    }
+    if (failed != nullptr)
+    {
+        KLOG_WARN("session", "self-test: display.mode sub-check FAILED");
+        KLOG_WARN("session", failed);
+    }
+    return failed == nullptr;
+}
+
+// Window rectangles and a saved resolution that is still to be restored.
+// SESSION.CFG's win.* lines were saved on the kept (larger) screen, but at
+// boot the windows are laid out on the boot screen, clamped to it. Until the
+// kept resolution is live the file's rectangles must stay what gets written:
+// a save in between must not replace them with the clamped ones. Needs no
+// disk; locks and clean-up as DisplayModeKeySelfCheck.
+bool HeldWindowRectsSelfCheck()
+{
+    namespace v = drivers::video;
+    namespace st = apps::settings;
+    const bool have_task = sched::CurrentTask() != nullptr;
+    if (have_task)
+    {
+        v::CompositorLock();
+    }
+    const char* failed = nullptr;
+    {
+        SessionGuard guard;
+        u32 role = 0;
+        v::WindowHandle win = v::kWindowInvalid;
+        u32 ox = 0;
+        u32 oy = 0;
+        for (; role < static_cast<u32>(v::ThemeRole::kCount); ++role)
+        {
+            win = v::ThemeRoleWindow(static_cast<v::ThemeRole>(role));
+            if (win != v::kWindowInvalid && v::WindowGetBounds(win, &ox, &oy, nullptr, nullptr))
+            {
+                break;
+            }
+            win = v::kWindowInvalid;
+        }
+        if (win == v::kWindowInvalid)
+        {
+            failed = "no role window to test with";
+        }
+        else
+        {
+            st::SavedDisplayMode orig{};
+            st::SettingsDisplaySavedModeSnapshot(&orig);
+            st::SettingsDisplaySavedModePut(st::SavedDisplayMode{});
+
+            char x_line[32];
+            char y_line[32];
+            u64 xl = 0;
+            u64 yl = 0;
+            Append(x_line, &xl, sizeof(x_line), "win.");
+            AppendU32(x_line, &xl, sizeof(x_line), role);
+            Append(x_line, &xl, sizeof(x_line), ".x=60\n");
+            x_line[xl] = '\0';
+            Append(y_line, &yl, sizeof(y_line), "win.");
+            AppendU32(y_line, &yl, sizeof(y_line), role);
+            Append(y_line, &yl, sizeof(y_line), ".y=70\n");
+            y_line[yl] = '\0';
+            char synth[96];
+            u64 sl = 0;
+            Append(synth, &sl, sizeof(synth), x_line);
+            Append(synth, &sl, sizeof(synth), y_line);
+            Append(synth, &sl, sizeof(synth), "display.mode=1920x1080\n");
+            ApplyPayload(synth, sl);
+            if (!st::SettingsDisplaySavedModeRestorePending())
+            {
+                failed = "fixture: the saved resolution is not pending";
+            }
+            // What the boot screen does to a rectangle saved for a larger
+            // one: it ends up somewhere else.
+            v::WindowMoveTo(win, 20, 30);
+            if (failed == nullptr && (!LivePayloadHasLine(x_line) || !LivePayloadHasLine(y_line)))
+            {
+                failed = "a save before the kept resolution is live replaced the saved window position";
+            }
+            // Still pending: nothing is applied yet.
+            SessionRestoreApplyHeldWindows();
+            u32 nx = 0;
+            u32 ny = 0;
+            if (failed == nullptr && (!v::WindowGetBounds(win, &nx, &ny, nullptr, nullptr) || nx != 20 || ny != 30))
+            {
+                failed = "held window position applied while the kept resolution was still pending";
+            }
+            // The switch happened (or was given up): the saved position
+            // goes on the screen, and saves follow the live window again.
+            st::SavedDisplayMode settled{};
+            st::SettingsDisplaySavedModeSnapshot(&settled);
+            settled.restore_tries = 0;
+            st::SettingsDisplaySavedModePut(settled);
+            SessionRestoreApplyHeldWindows();
+            if (failed == nullptr && (!v::WindowGetBounds(win, &nx, &ny, nullptr, nullptr) || nx != 60 || ny != 70))
+            {
+                failed = "held window position not applied once the kept resolution settled";
+            }
+            v::WindowMoveTo(win, 20, 30);
+            if (failed == nullptr && (LivePayloadHasLine(x_line) || LivePayloadHasLine(y_line)))
+            {
+                failed = "saves still write the held window position after it was applied";
+            }
+
+            HeldWinForget();
+            st::SettingsDisplaySavedModePut(orig);
+            v::WindowMoveTo(win, ox, oy);
+        }
+    }
+    if (have_task)
+    {
+        v::CompositorUnlock();
+    }
+    if (failed != nullptr)
+    {
+        KLOG_WARN("session", "self-test: held window rectangles sub-check FAILED");
+        KLOG_WARN("session", failed);
+    }
+    return failed == nullptr;
+}
+
+void ApplySavedSession()
 {
     SessionGuard guard;
     namespace fat = fs::fat32;
@@ -919,6 +1240,80 @@ void SessionRestoreApply()
     }
 }
 
+} // namespace
+
+void SessionRestoreApply()
+{
+    namespace v = drivers::video;
+    const v::ThemeId boot_theme = v::ThemeCurrentId();
+    ApplySavedSession();
+    if (v::ThemeCurrentId() == boot_theme)
+    {
+        return;
+    }
+    // ThemeSet only switches the id. The taskbar, menus, window frames and
+    // buttons keep the colours BootBringupDesktop published for the boot theme
+    // until they are published again.
+    // Then one frame, drawn as the shell's ApplyThemeAndRepaint draws it. The
+    // boot theme's desktop is already on screen and the publish repaints only
+    // the pointer, so without the frame the two themes stay mixed until the
+    // ui-ticker's first compose, more than a second later. While the sign-in
+    // gate is up DesktopCompose repaints its card instead of the desktop.
+    // Under CompositorLock because the firewall toast worker and a peexec=
+    // process can already run, and only after ApplySavedSession has dropped
+    // the session mutex: the self-checks above take the two locks in the
+    // opposite order.
+    // Not in ApplyOne: the self-test feeds it a theme and only sets the id back.
+    v::CompositorLock();
+    v::ThemeApplyToAll();
+    if (v::GetDisplayMode() == v::DisplayMode::Tty)
+    {
+        v::DesktopCompose(0x00000000, nullptr);
+    }
+    else
+    {
+        v::CursorHide();
+        v::DesktopCompose(v::ThemeCurrent().desktop_bg, nullptr);
+        v::CursorShow();
+    }
+    v::CompositorUnlock();
+}
+
+void SessionRestoreApplyHeldWindows()
+{
+    namespace v = drivers::video;
+    if (!HeldWinArmed() || apps::settings::SettingsDisplaySavedModeRestorePending())
+    {
+        return;
+    }
+    for (u32 role = 0; role < kHeldWinRoles; ++role)
+    {
+        const SessionHeldWinRect& r = g_held_win[role];
+        const v::WindowHandle h = v::ThemeRoleWindow(static_cast<v::ThemeRole>(role));
+        if (r.have == 0 || h == v::kWindowInvalid)
+        {
+            continue;
+        }
+        // Size first: the move clamps with the size the window then has.
+        // WindowResizeTo reads 0 as "leave this axis".
+        if ((r.have & (kSessionHeldW | kSessionHeldH)) != 0)
+        {
+            v::WindowResizeTo(h, (r.have & kSessionHeldW) != 0 ? r.w : 0u, (r.have & kSessionHeldH) != 0 ? r.h : 0u);
+        }
+        u32 x = 0;
+        u32 y = 0;
+        if ((r.have & (kSessionHeldX | kSessionHeldY)) != 0 && v::WindowGetBounds(h, &x, &y, nullptr, nullptr))
+        {
+            SessionHeldWinOverlay(r, &x, &y, nullptr, nullptr);
+            v::WindowMoveTo(h, x, y);
+        }
+    }
+    // Disarm only: the table is left as it is, because a saver may be in
+    // the middle of reading it. From here on saves write the live rects.
+    __atomic_store_n(&g_held_win_armed, static_cast<u8>(0), __ATOMIC_RELEASE);
+    KLOG_INFO("session", "window layout restored for the kept resolution");
+}
+
 void SessionRestoreSave()
 {
     SessionGuard guard;
@@ -928,20 +1323,47 @@ void SessionRestoreSave()
     {
         return;
     }
+    // A resolution on trial has moved the windows for a screen the user has
+    // not confirmed. The save still happens: it carries the theme and every
+    // setting, and the last one runs at power-off. FormatPayload writes each
+    // window where it was before the trial. It reads the windows and that
+    // hold without the compositor lock, so a trial that begins or ends
+    // meanwhile could leave a payload with both layouts in it: format again.
     char buf[kPayloadCap];
     u64 len = 0;
-    FormatPayload(buf, kPayloadCap, &len);
+    for (u32 attempt = 0; attempt < 3u; ++attempt)
+    {
+        const u32 epoch = drivers::video::DesktopLayoutHoldEpoch();
+        FormatPayload(buf, kPayloadCap, &len);
+        if ((epoch & 1u) == 0 && epoch == drivers::video::DesktopLayoutHoldEpoch())
+        {
+            break;
+        }
+        len = 0; // a mixed payload is never written
+    }
     if (len == 0)
     {
         return;
     }
     if (BytewiseEqual(buf, len, g_last_payload, g_last_len))
     {
-        return; // unchanged; skip the FAT32 write
+        // Unchanged; skip the FAT32 write. Nothing is left to save, so a
+        // streak of refused saves ends here too: the change that failed was
+        // taken back, and the next refusal is a new one.
+        g_save_failure_said = 0;
+        return;
     }
     const fat::Fat32ReplaceStatus replace = fat::Fat32ReplaceAtPathPreservingOld(vol, kCfgPath, kStagingPath, buf, len);
     if (replace != fat::Fat32ReplaceStatus::Committed && replace != fat::Fat32ReplaceStatus::CommittedStagingRetained)
     {
+        // The autosave comes back every second. A save that keeps failing
+        // the same way (Safe Mode refuses every write) says so once.
+        const u8 failure = static_cast<u8>(1u + static_cast<u32>(replace));
+        if (failure == g_save_failure_said)
+        {
+            return;
+        }
+        g_save_failure_said = failure;
         if (replace == fat::Fat32ReplaceStatus::OldPreserved)
             KLOG_WARN("session", "SESSION.CFG save not staged; existing config preserved");
         else if (replace == fat::Fat32ReplaceStatus::RecoveryStaged)
@@ -950,6 +1372,7 @@ void SessionRestoreSave()
             KLOG_WARN("session", "SESSION.CFG replacement rejected");
         return;
     }
+    g_save_failure_said = 0;
     if (replace == fat::Fat32ReplaceStatus::CommittedStagingRetained)
         KLOG_WARN("session", "SESSION.CFG committed; SESSION.TMP cleanup deferred");
     for (u64 i = 0; i < len; ++i)
@@ -975,6 +1398,24 @@ void SessionRestoreSelfTest()
     {
         SerialWrite("[session] a11y/locale self-test FAILED\n");
         KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x08u);
+    }
+    if (DisplayModeKeySelfCheck())
+    {
+        SerialWrite("[session] display.mode self-test OK (absent / load / write / unlisted dropped)\n");
+    }
+    else
+    {
+        SerialWrite("[session] display.mode self-test FAILED\n");
+        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x10u);
+    }
+    if (HeldWindowRectsSelfCheck())
+    {
+        SerialWrite("[session] held window rectangles self-test OK\n");
+    }
+    else
+    {
+        SerialWrite("[session] held window rectangles self-test FAILED\n");
+        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x20u);
     }
     const fat::Volume* vol = fat::Fat32Volume(0);
     if (vol == nullptr)

@@ -7,7 +7,9 @@
 //     loads the task's FS base and its resolved user GS base into the MSRs
 //     of the CPU that runs it (pinned across a preempt + migrate at every
 //     interrupt window), never loads a refused value, and reports a refusal
-//     only after the pin is dropped and both MSRs are written.
+//     only after the pin is dropped and both MSRs are written. For a PE32
+//     process it also loads the 32-bit user data selectors on that CPU, and
+//     does so before FS_BASE, because loading FS clears the base.
 #include "host_test_helper.h"
 
 #include "arch/x86_64/user_gs_base.h"
@@ -22,6 +24,7 @@ namespace core
 struct Process
 {
     u64 user_gs_base;
+    bool user_is_pe32 = false;
 };
 } // namespace core
 
@@ -44,6 +47,7 @@ struct PerCpu
     sched::Task* current_task;
     u64 msr_fs_base;
     u64 msr_kernel_gs_base;
+    bool pe32_segments = false;
 };
 } // namespace cpu
 
@@ -73,6 +77,7 @@ u64 g_reported_value = 0;
 bool g_report_if = false;
 bool g_report_after_msrs = false;
 int g_msr_writes_since_reset = 0;
+int g_segment_loads = 0;
 
 void IrqWindow()
 {
@@ -149,6 +154,14 @@ void WriteMsr(u32 msr, u64 value)
         self.msr_kernel_gs_base = value;
     }
     ++sim::g_msr_writes_since_reset;
+}
+
+void LoadPe32DataSegments()
+{
+    cpu::PerCpu& self = sim::g_cpus[sim::g_running_cpu];
+    self.pe32_segments = true;
+    self.msr_fs_base = 0; // what a selector load does to the hidden base
+    ++sim::g_segment_loads;
 }
 } // namespace arch
 } // namespace duetos
@@ -232,11 +245,12 @@ struct RestoreCase
     bool has_process;
     u64 want_gs;
     bool want_report;
+    bool pe32 = false;
 };
 
 void CheckRestoreCase(const RestoreCase& c)
 {
-    Process self_proc{c.process_gs};
+    Process self_proc{c.process_gs, c.pe32};
     Process other_proc{0x7000};
     Task self{7, c.has_process ? &self_proc : nullptr, 0x1234000, c.override_gs};
     Task other{11, &other_proc, 0x9999000, 0x6000};
@@ -257,6 +271,7 @@ void CheckRestoreCase(const RestoreCase& c)
         sim::g_foreign_msr_writes = 0;
         sim::g_reports = 0;
         sim::g_msr_writes_since_reset = 0;
+        sim::g_segment_loads = 0;
 
         duetos::sched::RestoreResumedUserSegmentBases();
 
@@ -271,9 +286,12 @@ void CheckRestoreCase(const RestoreCase& c)
             {
                 found = true;
                 EXPECT_EQ(cpu.msr_kernel_gs_base, c.want_gs);
+                // The CPU may never have run a PE32 task before this one.
+                EXPECT_EQ(cpu.pe32_segments, c.pe32);
             }
         }
         EXPECT_TRUE(found);
+        EXPECT_EQ(sim::g_segment_loads, c.pe32 ? 1 : 0);
         EXPECT_EQ(sim::g_reports, c.want_report ? 1 : 0);
         if (c.want_report)
         {
@@ -298,6 +316,7 @@ void CheckRestore()
 {
     CheckRestoreCase({"thread override", kThreadTeb, kTeb, true, kThreadTeb, false});
     CheckRestoreCase({"process TEB", 0, kTeb, true, kTeb, false});
+    CheckRestoreCase({"PE32 process", kThreadTeb, kTeb, true, kThreadTeb, false, true});
     CheckRestoreCase({"kernel task", 0, 0, false, 0, false});
     CheckRestoreCase({"refused override", kKernelPerCpu, kTeb, true, 0, true});
     CheckRestoreCase({"refused process base", 0, kNonCanonical, true, 0, true});

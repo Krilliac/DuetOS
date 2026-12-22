@@ -274,6 +274,9 @@ struct AddressSpaceUserReservation
     u64 lo;          // inclusive, page-aligned
     u64 hi;          // exclusive, page-aligned
     u64 token_value; // non-zero and never reused anywhere in this boot
+    // Given back by its owner while a write lease still covered a page: the
+    // token is dead, the pages stay until the last overlapping lease ends.
+    bool closing = false;
 };
 
 struct AddressSpaceWriteLeaseRow
@@ -309,7 +312,7 @@ inline constexpr u32 kFileVmaMayWrite = 1u << 2;
 inline constexpr u16 kMaxFileVmasPerAs = 4096;
 
 static_assert(sizeof(AddressSpaceUserRegion) == 24, "user-region ledger cost changed");
-static_assert(sizeof(AddressSpaceUserReservation) == 24, "user-reservation ledger cost changed");
+static_assert(sizeof(AddressSpaceUserReservation) == 32, "user-reservation ledger cost changed");
 static_assert(sizeof(AddressSpaceWriteLeaseRow) == 24, "write-lease ledger cost changed");
 
 struct AddressSpace
@@ -387,7 +390,13 @@ struct AddressSpace
     // AddressSpaceReleaseWriteLease to complete deferred revocation once the
     // lease ends.
     u8 deferred_truncate_revoke;
-    u8 _pad_acm[3];
+    // Same protocol: set when a reservation release finds a live lease in its
+    // range and leaves the row `closing` for the lease release to finish.
+    u8 deferred_reservation_release;
+    // Set once the last owner has begun the final release
+    // (AddressSpaceBeginLastRelease): AddressSpaceTryRetain refuses from then on.
+    u8 retiring;
+    u8 _pad_acm;
 
     // [task context, thread-safe] Serializes complete VM mutations,
     // including their prepare and retire phases. Slow work is legal
@@ -501,6 +510,11 @@ bool AddressSpaceCommitUserReservationReplacingOwnedRange(AddressSpace* as,
 /// the exact [expected_lo, expected_hi) reservation. Returns false without
 /// mutation for a stale token or range mismatch. The owning Task must already
 /// be unreachable (or still private/current during creation/exec unwind).
+///
+/// True means the caller is done with the range, not always that it is free:
+/// while a write lease of another thread overlaps it, the pages stay mapped,
+/// the range refuses new maps, reservations and leases, and the release
+/// finishes when the last such lease ends. It never waits for a lease.
 bool AddressSpaceReleaseUserReservation(AddressSpace* as, const AddressSpaceReservationToken& token, u64 expected_lo,
                                         u64 expected_hi);
 
@@ -542,7 +556,7 @@ bool AddressSpaceUnmapUserPageIfFrame(AddressSpace* as, u64 virt, PhysAddr expec
 /// overlaps a live user-VA reservation, or page-table preparation runs out
 /// of frames. Panics on the same invariant violations as MapUserPage.
 ///
-/// Pairs with AddressSpaceUnmapBorrowedPage. Callers MUST
+/// Pairs with AddressSpaceUnmapBorrowedRangeExpected. Callers MUST
 /// keep their own ledger of the (virt, frame) pairs they
 /// installed via this API — there is no kernel-side record.
 bool AddressSpaceMapBorrowedPage(AddressSpace* as, u64 virt, PhysAddr frame, u64 flags);
@@ -583,29 +597,17 @@ struct UserPageFutexInfo
 /// leaf PTE is absent / supervisor-only.
 UserPageFutexInfo AddressSpaceLookupUserFutexPage(const AddressSpace* as, u64 user_va);
 
-/// [any thread, bounded/IRQ-safe] True iff `user_va` resolves to a present
-/// user-accessible borrowed mapping (e.g. a shared section view not recorded
-/// in the AS-owned `regions` ledger).
-bool AddressSpaceIsBorrowedVa(const AddressSpace* as, u64 user_va);
-
 /// [any thread, bounded/IRQ-safe] Resolve an arbitrary user VA to its exact
 /// physical byte address `(frame | (user_va & 0xFFF))`, or `kNullFrame` if
 /// unmapped/non-user. Unpinned snapshot — for keying/diagnostics only.
 PhysAddr AddressSpaceWalkUserPhysAddr(const AddressSpace* as, u64 user_va);
 
-/// Reverse of MapBorrowedPage: clear the leaf PTE at `virt`
-/// in `as` without touching the regions table and without
-/// freeing the backing frame. Returns true if a present
-/// PTE was cleared, false if `virt` was already unmapped.
-/// Panics if `virt` is unaligned or outside the canonical user half.
-/// TLB invalidation is broadcast to every CPU currently using `as`
-/// before the caller may release or reuse the borrowed frame.
-bool AddressSpaceUnmapBorrowedPage(AddressSpace* as, u64 virt);
-
-/// Atomically clear `count` consecutive borrowed mappings only when every
-/// present PTE still names the corresponding frame in `expected_frames`.
-/// A mismatch, missing PTE, or invalid count returns false without clearing
-/// any PTE. The function never frees the borrowed frames; after it returns
+/// Reverse of MapBorrowedPage / MapBorrowedRange: atomically clear `count`
+/// consecutive borrowed mappings only when every present PTE still names the
+/// corresponding frame in `expected_frames`. A mismatch, missing PTE, invalid
+/// count, live reservation or write lease in the range returns false without
+/// clearing any PTE: the mapping, and so the frames, must then stay alive.
+/// Panics if `virt` is unaligned or outside the canonical user half. The function never frees the borrowed frames; after it returns
 /// true, the range-wide TLB shootdown has completed and the owner may release
 /// or reuse them.
 bool AddressSpaceUnmapBorrowedRangeExpected(AddressSpace* as, u64 virt, const PhysAddr* expected_frames, u64 count);
@@ -614,8 +616,9 @@ bool AddressSpaceUnmapBorrowedRangeExpected(AddressSpace* as, u64 virt, const Ph
 /// when every present PTE still names the corresponding frame in
 /// `expected_frames` and obeys sticky W^X (refuses granting execute on a
 /// currently or previously writable page). Refuses overlapping reservations or
-/// active write leases without partial mutation. Broadcasts TLB shootdown
-/// before returning true.
+/// active write leases without partial mutation. The pages stay borrowed (the
+/// bits of kPageUserSoftPolicyMask are kept). Broadcasts TLB shootdown before
+/// returning true.
 bool AddressSpaceProtectBorrowedRangeExpected(AddressSpace* as, u64 virt, const PhysAddr* expected_frames, u64 count,
                                               u64 new_flags);
 
@@ -749,6 +752,15 @@ bool AddressSpaceFlipJitPage(AddressSpace* as, u64 virt, bool to_exec);
 /// without losing per-page protection. This is an unpinned snapshot;
 /// it does not preserve the frame or permissions after return.
 u64 AddressSpaceProbePteRaw(const AddressSpace* as, u64 virt);
+
+/// First page in [va, hi) with a present PTE, owned or borrowed, or ~0. Holes
+/// are stepped over a table at a time, so the cost follows what is mapped and
+/// not the length of the range. `va` must be page-aligned. Takes regions_lock
+/// for at most 512 probes at a time; any context that may take a spinlock.
+u64 AddressSpaceNextPresentPage(const AddressSpace* as, u64 va, u64 hi);
+
+/// Pages the address space may still take before its frame budget is used up.
+u64 AddressSpaceFrameBudgetFree(const AddressSpace* as);
 
 /// Duplicate `parent`'s user mappings into a fresh AS. Allocates
 /// a new AS via AddressSpaceCreate(parent->frame_budget) and walks
@@ -906,6 +918,17 @@ bool AddressSpaceReleaseWriteLease(AddressSpaceWriteLease* lease);
 /// the duration of this call; no pointer or frame receipt escapes it.
 bool AddressSpaceTrySnapshotUserRegionSummary(const AddressSpace* as, AddressSpaceUserRegionSummary* out);
 
+/// Longest range `AddressSpaceUserOccupantEnd` can vet (65534 pages).
+inline constexpr u64 kMaxOccupantQueryBytes = kMaxUserVmRegionsPerAs * kPageSize;
+
+/// [task context, thread-safe] Is anything in [lo, hi) of `as` already taken:
+/// an owned page (PROT_NONE included), a borrowed view, a reservation or a
+/// file VMA? Returns 0 if not, else an address above `lo` at or past the end
+/// of the highest obstacle, so a search can skip it. A range that cannot be
+/// vetted (invalid, or longer than `kMaxOccupantQueryBytes`) reads as taken.
+/// The answer can be stale once it returns; mapping still has to check.
+u64 AddressSpaceUserOccupantEnd(AddressSpace* as, u64 lo, u64 hi);
+
 /// Activate `as` by loading its PML4 into CR3 — but only if `as` is
 /// not already the active AS on this CPU. Updates the per-CPU
 /// current-AS tracker. `as == nullptr` selects the kernel AS (the
@@ -944,7 +967,8 @@ void AddressSpaceRetain(AddressSpace* as);
 /// Non-panicking checked retain used by weak observers (such as page-cache
 /// truncate revocation). Atomically increments `as->refcount` iff it is
 /// strictly greater than zero and unsaturated; returns false when teardown has
-/// already started (refcount == 0).
+/// already started (refcount == 0, or the last owner called
+/// AddressSpaceBeginLastRelease).
 bool AddressSpaceTryRetain(AddressSpace* as);
 
 /// Drop a reference. When the last reference goes away, walks the
@@ -955,6 +979,30 @@ bool AddressSpaceTryRetain(AddressSpace* as);
 /// AS is never released). A last-reference release requires task
 /// context because teardown takes mutation_lock and may sleep.
 void AddressSpaceRelease(AddressSpace* as);
+
+/// How long a reference that should last a moment may hold up a process exit
+/// before the log says so, and how often it says so again (100 Hz ticks).
+inline constexpr u64 kAddressSpaceRefStallTicks = 100;
+inline constexpr u64 kAddressSpaceRefStallRepeatTicks = 3000;
+
+/// Ask to give up the owner's reference: AddressSpaceTryRetain hands out no new
+/// ones from here on. Returns true when the owner's is the only one left. No
+/// lasting reference can be added after that; a TryRetain running at the same
+/// moment may raise the count for an instant before it backs out, so
+/// AddressSpaceReleaseAsLastOwner waits one tick at most. False: somebody still
+/// holds a short reference, call again later. Any context, never sleeps. The caller owns a reference and no task may run on `as` any more.
+bool AddressSpaceBeginLastRelease(AddressSpace* as);
+
+/// Drop the owner's reference and return only when `as` is destroyed: no PTE is
+/// left, so frames that were borrowed into it may be freed. Short references of
+/// others (a truncate revoking pages, a debugger read) are waited for, and
+/// AddressSpaceTryRetain gives out no new ones. A holder can take long (it may be
+/// suspended, or a truncate may first revoke pages of other address spaces), so
+/// the reaper calls this only after AddressSpaceBeginLastRelease returned true;
+/// a wait of over a second is logged. Task context, may sleep; the
+/// caller must hold no lock that such a reference holder could need, and no
+/// task may still run on `as`. nullptr is a no-op.
+void AddressSpaceReleaseAsLastOwner(AddressSpace* as);
 
 // ---------------------------------------------------------------------------
 // Copy-on-write fault resolution, shared frames and file-backed mappings.
@@ -1012,6 +1060,14 @@ UserFaultResult UserPageFaultTryResolve(u64 cr2, u64 error_code);
 bool AddressSpaceMapFileRange(AddressSpace* as, u64 lo, u64 hi, PageCacheFile* file, u64 pgoff, u64 pte_flags,
                               bool shared, bool may_write);
 
+/// [process context, may sleep] Unmap every AS-owned page in the page-aligned
+/// range `[lo, hi)` with one pass over the ledger, whatever the range's length.
+/// Borrowed pages, reserved pages and pages under a live write lease stay.
+/// Returns the number of pages unmapped (the caller's cgroup charge) and adds
+/// the JIT pages among them to `*jit_pages`, if given. Each page is flushed on
+/// every CPU before its frame is reused.
+u64 AddressSpaceUnmapOwnedRange(AddressSpace* as, u64 lo, u64 hi, u64* jit_pages);
+
 /// Count currently mapped owned user pages in `[lo, hi)` (excluding reserved
 /// pages, borrowed mappings, and pages inside any file VMA). Used by Linux
 /// `MAP_FIXED` / `MREMAP_FIXED` to compute net cgroup `memory.max` admission
@@ -1057,8 +1113,9 @@ bool AddressSpaceProtectFileRange(AddressSpace* as, u64 lo, u64 hi, u64 new_flag
 /// (private COW copies are discarded). Returns pages dropped.
 u64 AddressSpaceDropFileRangePages(AddressSpace* as, u64 lo, u64 hi);
 
-/// True iff `va` lies inside a file VMA of `as`.
-bool AddressSpaceFileRangeCovers(const AddressSpace* as, u64 va);
+/// End (exclusive) of the file VMA of `as` that `va` lies in, or 0 for none.
+/// Searches all VMAs, so a range walk asks once per VMA, not once per page.
+u64 AddressSpaceFileVmaEnd(const AddressSpace* as, u64 va);
 
 /// Highest page in [lo, hi) covered by a file VMA (present or not yet
 /// faulted in), or ~0 when no file VMA overlaps. mmap address selection

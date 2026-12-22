@@ -11,6 +11,7 @@
 // lookup so the array walks and the binary search see hostile
 // RVAs/counts.
 
+#include "fuzz_input.h"
 #include "loader/pe_exports.h"
 
 #include <cstddef>
@@ -35,6 +36,22 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
             continue;
         duetos::core::PeExport probe{};
         (void)duetos::core::PeExportLookupOrdinal(exp, e.ordinal, probe);
+        // Strings must be terminated inside the file: read them in full.
+        if (e.name != nullptr)
+        {
+            fuzzin::Touch(e.name, std::strlen(e.name) + 1);
+            if (i < 64)
+                (void)duetos::core::PeExportLookupName(exp, e.name, probe);
+        }
+        if (e.is_forwarder)
+        {
+            FUZZ_ASSERT(e.forwarder != nullptr);
+            fuzzin::Touch(e.forwarder, std::strlen(e.forwarder) + 1);
+        }
     }
+    const char* const dll = duetos::core::PeExportsDllName(exp);
+    if (dll != nullptr)
+        fuzzin::Touch(dll, std::strlen(dll) + 1);
+    duetos::core::PeExportsReport(exp);
     return 0;
 }

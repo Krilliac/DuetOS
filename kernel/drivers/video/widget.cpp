@@ -39,6 +39,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
 #include "debug/probes.h"
+#include "drivers/gpu/modeset.h"
 #include "drivers/input/input_source.h"
 #include "drivers/input/ps2mouse.h"
 #include "sched/sched.h"
@@ -51,12 +52,14 @@
 #include "drivers/video/calendar.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/console.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/desktop_gadgets.h"
 #include "drivers/video/desktop_icons.h"
 #include "drivers/video/dialog.h"
 #include "i18n/live_ui_hooks.h"
 #include "drivers/video/dnd.h"
+#include "drivers/video/duet_start_menu.h"
 #include "drivers/video/font8x8.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/gui_send_service.h"
@@ -65,6 +68,7 @@
 #include "drivers/video/netpanel.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/osk.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/quake_shell.h"
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/shadow.h"
@@ -74,14 +78,17 @@
 #include "drivers/video/titlebar_buttons.h"
 #include "drivers/video/top_strip.h"
 #include "drivers/video/tray_flyout.h"
+#include "drivers/video/ui_cadence.h"
 #include "drivers/video/ttf.h"
 #include "drivers/video/ttf_raster.h"
 #include "drivers/video/volume_flyout.h"
 #include "drivers/video/wallpaper.h"
 #include "drivers/video/wallpaper_aurora.h"
+#include "drivers/video/window_refit.h"
 #include "drivers/video/window_tabs.h"
 #include "mm/kheap.h"
-#include "security/guard.h"
+#include "security/broker.h"
+#include "security/guard_prompt_screen.h"
 #include "security/login.h"
 #include "security/secure_attention.h"
 
@@ -158,6 +165,7 @@ bool PointInButton(const ButtonWidget& b, u32 x, u32 y)
 // Buttons want the same "lifted top, settled bottom" gradient
 // look as the rest of the chrome.
 u32 LightenRgb(u32 rgb, u32 amount);
+u32 DarkenRgb(u32 rgb, u32 amount);
 
 // Resolve a window's effective title-bar height: explicit
 // per-window value wins; otherwise sample the active theme's
@@ -192,33 +200,52 @@ void PaintButton(const ButtonWidget& b)
     }
     u32 cur_x = 0;
     u32 cur_y = 0;
-    CursorPosition(&cur_x, &cur_y);
+    OverlayCursorFor(OverlaySurface::Desktop, &cur_x, &cur_y);
     const bool hovered = PointInButton(b, cur_x, cur_y);
     const bool active_control = b.pressed || hovered;
-    if (active_control && b.w > 0 && b.h > 0)
+    const Theme& theme = ThemeCurrent();
+    const bool rounded_modern = (theme.surface_radius > 0U && ThemeTactilityEffective());
+
+    if (active_control && b.w > 0 && b.h > 0 && !rounded_modern)
     {
         WindowPaintFocusGlow(bx, by, b.w, b.h, /*is_pe_window=*/false);
     }
-    const u32 fill = b.pressed ? b.colour_pressed : (hovered ? LightenRgb(b.colour_normal, 18) : b.colour_normal);
-    // Vertical gradient: lifted shade at the top fading to the
-    // registered fill at the bottom. Pressed buttons skip the
-    // gradient (a pressed button looks "settled" without the
-    // lifted highlight band) so the press transition reads
-    // visibly as a state change.
-    if (b.pressed)
+    const bool light_btn = (ChromeRgbLuma(b.colour_normal) > 128U);
+    const u32 hover_fill = light_btn ? DarkenRgb(b.colour_normal, 14) : LightenRgb(b.colour_normal, 18);
+    const u32 fill = b.pressed ? b.colour_pressed : (hovered ? hover_fill : b.colour_normal);
+    // Top of the face: the lifted end of the gradient where one is painted.
+    const u32 fill_top = (rounded_modern || b.pressed) ? fill : LightenRgb(fill, 22);
+
+    if (rounded_modern)
     {
-        FramebufferFillRect(bx, by, b.w, b.h, fill);
+        const u32 shortest = (b.w < b.h) ? b.w : b.h;
+        const u32 radius = (shortest / 3U < 6U) ? (shortest / 3U) : 6U;
+        FramebufferFillRoundRect(bx, by, b.w, b.h, radius, fill);
+        const u32 stroke = active_control ? theme.taskbar_accent : b.colour_border;
+        FramebufferDrawRoundRect(bx, by, b.w, b.h, radius, stroke);
     }
     else
     {
-        FramebufferFillRectGradient(bx, by, b.w, b.h, LightenRgb(fill, 22), fill);
-    }
-    FramebufferDrawRect(bx, by, b.w, b.h, b.colour_border, 2);
-    // 1-px ridge highlight along the inside of the top edge —
-    // matches the window-chrome / taskbar / popup ridge.
-    if (!b.pressed && b.w > 6 && b.h > 4)
-    {
-        FramebufferFillRect(bx + 2, by + 2, b.w - 4, 1, LightenRgb(fill, 50));
+        // Vertical gradient: lifted shade at the top fading to the
+        // registered fill at the bottom. Pressed buttons skip the
+        // gradient (a pressed button looks "settled" without the
+        // lifted highlight band) so the press transition reads
+        // visibly as a state change.
+        if (b.pressed)
+        {
+            FramebufferFillRect(bx, by, b.w, b.h, fill);
+        }
+        else
+        {
+            FramebufferFillRectGradient(bx, by, b.w, b.h, fill_top, fill);
+        }
+        FramebufferDrawRect(bx, by, b.w, b.h, b.colour_border, 2);
+        // 1-px ridge highlight along the inside of the top edge —
+        // matches the window-chrome / taskbar / popup ridge.
+        if (!b.pressed && b.w > 6 && b.h > 4)
+        {
+            FramebufferFillRect(bx + 2, by + 2, b.w - 4, 1, LightenRgb(fill, 50));
+        }
     }
     if (b.label != nullptr)
     {
@@ -226,11 +253,15 @@ void PaintButton(const ButtonWidget& b)
         // from the chrome-text dispatcher so the centring math is
         // correct under both TTF and bitmap themes; the per-role
         // height keeps the vertical anchor stable across themes.
+        // The theme's label colour stays when it reads at 4.5:1 on both
+        // ends of the face as painted. A luma difference let white on
+        // light grey through (85 luma apart, 2.3:1).
+        const u32 ink = PickReadableInk(b.colour_label, fill_top, fill);
         const u32 text_w = ChromeTextMeasure(ChromeTextRole::Body, b.label);
         const u32 text_h = ChromeTextRoleHeight(ChromeTextRole::Body);
         const u32 cx = (text_w < b.w) ? bx + (b.w - text_w) / 2 : bx + 4;
         const u32 cy = (b.h > text_h) ? by + (b.h - text_h) / 2 : by + 2;
-        ChromeTextDraw(ChromeTextRole::Body, cx, cy, b.label, b.colour_label, fill);
+        ChromeTextDraw(ChromeTextRole::Body, cx, cy, b.label, ink, fill);
     }
 }
 
@@ -256,6 +287,20 @@ void WidgetDrawAll()
     }
 }
 
+void WidgetRethemeAll(u32 normal, u32 pressed, u32 border, u32 label)
+{
+    for (u32 i = 0; i < g_widget_count; ++i)
+    {
+        if (g_widgets[i].owner != kWindowInvalid)
+        {
+            g_widgets[i].colour_normal = normal;
+            g_widgets[i].colour_pressed = pressed;
+            g_widgets[i].colour_border = border;
+            g_widgets[i].colour_label = label;
+        }
+    }
+}
+
 bool WidgetCursorOverButton(u32 cx, u32 cy)
 {
     for (u32 i = 0; i < g_widget_count; ++i)
@@ -263,6 +308,10 @@ bool WidgetCursorOverButton(u32 cx, u32 cy)
         const ButtonWidget& b = g_widgets[i];
         u32 bx = 0, by = 0;
         if (!EffectiveButtonPos(b, &bx, &by))
+        {
+            continue;
+        }
+        if (b.owner != kWindowInvalid && WindowTopmostAt(cx, cy) != b.owner)
         {
             continue;
         }
@@ -292,6 +341,38 @@ constinit u64 g_tooltip_arm_tick = 0;
 constinit u32 g_tooltip_cursor_x = 0;
 constinit u32 g_tooltip_cursor_y = 0;
 constexpr u64 kTooltipArmTicks = 100; // ~1 second at 100Hz
+// Tick at which the tooltip needs a compose: the end of the hover delay, or
+// at once when a painted tooltip lost its target. Each render pass renews it.
+constinit u64 g_tooltip_due_tick = kUiNoDeadline;
+constinit bool g_tooltip_painted = false;
+
+// Set when an earlier deadline was armed under the compositor lock (a timer, a
+// tween, a caret, a tooltip). CompositorUnlock turns it into a wake-up of the
+// win-timer thread; see g_cadence_wq.
+constinit bool g_cadence_kick_pending = false;
+
+void CadenceKickLocked()
+{
+    g_cadence_kick_pending = true;
+}
+
+// Plan the tooltip's next compose after its target changed or went away.
+void TooltipSchedule(bool armed)
+{
+    g_tooltip_due_tick = kUiNoDeadline;
+    if (g_tooltip_painted)
+    {
+        g_tooltip_due_tick = 0; // erase the old one now
+    }
+    else if (armed)
+    {
+        g_tooltip_due_tick = g_tooltip_arm_tick + kTooltipArmTicks;
+    }
+    if (g_tooltip_due_tick != kUiNoDeadline)
+    {
+        CadenceKickLocked();
+    }
+}
 
 bool TooltipTextsEqual(const char* a, const char* b)
 {
@@ -383,9 +464,15 @@ u32 PurgeWidgetsForOwner(WindowHandle owner)
 
 } // namespace
 
-void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
+bool WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
 {
-    if (MenuIsOpen() || QuickLauncherIsOpen() || AltTabHudIsOpen())
+    // What this returns once the tooltip on the screen no longer belongs to
+    // what is under the pointer: the caller composes in this packet. (When it
+    // cannot, the schedule below has the win-timer do it.)
+    const bool dropped = g_tooltip_painted;
+    // A widget or a dock control under an overlay is not under the pointer.
+    const OverlaySurface on = OverlaySurfaceAt(cx, cy);
+    if (on != OverlaySurface::Desktop && on != OverlaySurface::Taskbar)
     {
         g_tooltip_widget = kWidgetInvalid;
         g_tooltip_is_taskbar = false;
@@ -393,35 +480,42 @@ void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
         g_tooltip_arm_tick = now_tick;
         g_tooltip_cursor_x = cx;
         g_tooltip_cursor_y = cy;
-        return;
+        TooltipSchedule(false);
+        return dropped;
     }
-    const u32 hit = FindWidgetAt(cx, cy);
+    const u32 hit = (on == OverlaySurface::Desktop) ? FindWidgetAt(cx, cy) : kWidgetInvalid;
     if (hit != kWidgetInvalid)
     {
+        bool changed = false;
         if (g_tooltip_is_taskbar || hit != g_tooltip_widget)
         {
+            changed = dropped;
             g_tooltip_is_taskbar = false;
             g_tooltip_text[0] = '\0';
             g_tooltip_widget = hit;
             g_tooltip_arm_tick = now_tick;
+            TooltipSchedule(true);
         }
         g_tooltip_cursor_x = cx;
         g_tooltip_cursor_y = cy;
-        return;
+        return changed;
     }
-    const char* tb_tip = TaskbarHoverTooltipText(cx, cy);
+    const char* tb_tip = (on == OverlaySurface::Taskbar) ? TaskbarHoverTooltipText(cx, cy) : nullptr;
     if (tb_tip != nullptr && tb_tip[0] != '\0')
     {
+        bool changed = false;
         if (!g_tooltip_is_taskbar || !TooltipTextsEqual(g_tooltip_text, tb_tip))
         {
+            changed = dropped;
             CopyTooltipText(g_tooltip_text, sizeof(g_tooltip_text), tb_tip);
             g_tooltip_is_taskbar = true;
             g_tooltip_widget = kWidgetInvalid;
             g_tooltip_arm_tick = now_tick;
+            TooltipSchedule(true);
         }
         g_tooltip_cursor_x = cx;
         g_tooltip_cursor_y = cy;
-        return;
+        return changed;
     }
     g_tooltip_widget = kWidgetInvalid;
     g_tooltip_is_taskbar = false;
@@ -429,11 +523,17 @@ void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
     g_tooltip_arm_tick = now_tick;
     g_tooltip_cursor_x = cx;
     g_tooltip_cursor_y = cy;
+    TooltipSchedule(false);
+    return dropped;
 }
 
 void WidgetTooltipRender()
 {
-    if (MenuIsOpen() || QuickLauncherIsOpen() || AltTabHudIsOpen())
+    g_tooltip_painted = false;
+    g_tooltip_due_tick = kUiNoDeadline;
+    // Something may have opened over the control since the pointer last moved.
+    if (OverlaySurfaceAt(g_tooltip_cursor_x, g_tooltip_cursor_y) !=
+        (g_tooltip_is_taskbar ? OverlaySurface::Taskbar : OverlaySurface::Desktop))
         return;
     const char* label = nullptr;
     if (g_tooltip_is_taskbar)
@@ -459,10 +559,14 @@ void WidgetTooltipRender()
     // ticker doesn't trip a tooltip.
     const u64 now = duetos::arch::TimerTicks();
     if (now < g_tooltip_arm_tick || now - g_tooltip_arm_tick < kTooltipArmTicks)
+    {
+        g_tooltip_due_tick = g_tooltip_arm_tick + kTooltipArmTicks;
         return;
+    }
     const u32 lw = ChromeTextMeasure(ChromeTextRole::Caption, label);
     if (lw == 0)
         return;
+    g_tooltip_painted = true;
     const u32 pad = 4;
     const u32 lh = ChromeTextRoleHeight(ChromeTextRole::Caption);
     const u32 panel_w = lw + 2 * pad;
@@ -577,6 +681,10 @@ struct RegisteredWindow
     bool maximized; // true while WindowMaximize has been applied without a Restore
     bool snapped;   // true while WindowSnap* has been applied without Restore/Resize
     bool pinned;    // taskbar UI hint — affects active-tab dot size
+    // Periodic repaint requested by the window's owner (0 = none) and the
+    // tick of the last one served; see WindowSetRepaintPeriod.
+    u32 repaint_period_ticks;
+    u64 repaint_last_tick;
     // Per-window opacity. 0xFF = fully opaque (default). Values
     // below dim the window by alpha-blending a black overlay
     // with alpha = (0xFF - opacity) AFTER chrome / content
@@ -1010,6 +1118,13 @@ constinit duetos::u64 g_msg_event_sequence = 1;
 // only after dropping the compositor; repeated posts collapse to one wake.
 constinit bool g_msg_wake_pending = false;
 
+// Wake transport of the win-timer thread, which sleeps until the earliest
+// deadline it knows. When g_cadence_kick_pending is set, CompositorUnlock
+// publishes the sequence and wakes the thread after the lock is dropped, like
+// g_msg_wake_pending.
+constinit duetos::sched::WaitQueue g_cadence_wq{};
+constinit duetos::u64 g_cadence_sequence = 1;
+
 constexpr duetos::u32 kMaxPendingPresentFrees = 64;
 constinit void* g_pending_present_free[kMaxPendingPresentFrees] = {};
 constinit duetos::u32 g_pending_present_free_count = 0;
@@ -1039,15 +1154,20 @@ void PublishWindowMsgEvent()
     }
 }
 
-void WakeWindowMsgWaitersNow()
+void WakeWaitersNow(duetos::sched::WaitQueue* wq)
 {
     const duetos::u64 saved_rflags = duetos::arch::ReadRflags();
     duetos::arch::Cli();
-    (void)duetos::sched::WaitQueueWakeAll(&g_msg_wq);
+    (void)duetos::sched::WaitQueueWakeAll(wq);
     if ((saved_rflags & (1ull << 9)) != 0)
     {
         duetos::arch::Sti();
     }
+}
+
+void WakeWindowMsgWaitersNow()
+{
+    WakeWaitersNow(&g_msg_wq);
 }
 
 // Async keyboard state — 1 bit per VK code. The kbd-reader
@@ -1090,14 +1210,39 @@ constinit WindowHandle g_mouse_capture = kWindowInvalid;
 // raising to top use SetFocus vs SetActiveWindow.
 constinit WindowHandle g_focus_hwnd = kWindowInvalid;
 
-// Caret — a single global blinking rectangle. The compositor
-// paints it at every DesktopCompose using the kernel-configured
-// blink period (`g_caret_blink_ms`, default 500 ms; 0xFFFFFFFF =
-// INFINITE solid caret).
+// Caret — a single global blinking rectangle. DesktopCompose paints it and
+// WindowCaretTick flips it in between, with the configured blink period
+// (`g_caret_blink_ms`, default 500 ms; 0xFFFFFFFF = INFINITE solid caret).
 constinit Caret g_caret = {};
-constinit bool g_caret_on = false; // current blink phase
 constinit u32 g_caret_blink_ms = kCaretBlinkDefaultMs;
 constinit u64 g_caret_phase_start_ms = 0;
+// Last tick the application moved, showed or hid the caret. The application
+// normally repaints right after; WindowCaretTick composes only if it did not.
+constinit u64 g_caret_moved_tick = 0;
+constexpr u64 kCaretSettleTicks = 5;
+constexpr u32 kCaretRgb = 0x00000000;
+
+// The caret as it is on the screen, and the pixels below it. `direct` is false
+// when the caret is too large for the underlay or something covers it.
+struct CaretPaint
+{
+    bool valid;
+    bool direct;
+    bool on;
+    u32 x, y, w, h;
+};
+constexpr u32 kCaretUnderlayMaxPixels = 2048;
+constinit CaretPaint g_caret_paint = {};
+constinit u32 g_caret_underlay[kCaretUnderlayMaxPixels] = {};
+
+// Tick anchors of the tween and quake-slide animations (UiAnimSteps).
+constinit bool g_anim_was_running = false;
+constinit u64 g_anim_last_tick = 0;
+constinit bool g_quake_was_animating = false;
+constinit u64 g_quake_last_tick = 0;
+// The win-timer thread last planned its sleep while the desktop was covered
+// (login gate, prompt, TTY), so it knows no visual deadline.
+constinit bool g_cadence_desktop_hidden = false;
 
 // Text clipboard — CF_TEXT only for v1. Not split per-process:
 // matches Win32 in that the clipboard is a system singleton.
@@ -1126,10 +1271,9 @@ struct ClipboardHistorySlot
 };
 constinit ClipboardHistorySlot g_clipboard_hist[kWindowClipboardHistoryDepth] = {};
 
-// Per-process timer table. `remaining_ticks` counts down each
-// scheduler tick; on zero, a WM_TIMER is posted to `hwnd` with
-// wParam = timer_id, and `remaining_ticks` is reset to
-// `interval_ticks`. 32 slots is enough for many simultaneous
+// Per-process timer table. When the scheduler tick reaches `due_tick`, a
+// WM_TIMER is posted to `hwnd` with wParam = timer_id and the deadline moves
+// on by whole `interval_ticks`. 32 slots is enough for many simultaneous
 // SetTimer callers — upgrade to a dynamic table when needed.
 //
 // A slot whose `hwnd` is kWindowInvalid is a THREAD timer (Win32
@@ -1145,7 +1289,7 @@ struct WindowTimerSlot
     u64 owner_tid; // thread timers only; 0 for window timers
     WindowHandle hwnd;
     u32 interval_ticks;
-    u32 remaining_ticks;
+    u64 due_tick;
 };
 constinit WindowTimerSlot g_timers[kWindowTimersMax] = {};
 // Next id handed out for a thread timer. Win32 lets the system pick
@@ -1329,6 +1473,8 @@ constinit RoundedCornerUnderlay g_window_corner_underlay = {};
 // light up phantom hover washes through translucent glass, unfocused Aurora
 // windows soften their titlebar specular per README §2, and maximized Aurora
 // windows consistently render crisp square corners (`radius = 0`).
+// `blur_body` asks for a frosted glass body on glass themes; without it the
+// body is solid `colour_client` on every theme.
 void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover, bool blur_body, bool maximized)
 {
     if (w.w == 0 || w.h == 0)
@@ -1367,7 +1513,11 @@ void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover,
     {
         const u32 body_y = w.y + tbh_eff;
         const u32 body_h = w.h - tbh_eff;
-        if (body_translucent)
+        // Glass is for a body nothing paints on (`blur_body`). A window with a
+        // content painter gets solid `colour_client`: the painter need not
+        // cover the client area, and a body blended without blur shows the
+        // sharp text of the window behind between its widgets.
+        if (body_translucent && blur_body)
         {
             const u32 argb = (static_cast<u32>(body_alpha) << 24) | (w.colour_client & 0x00FFFFFFU);
             const ThemeId cur_tid = ThemeCurrentId();
@@ -1376,7 +1526,7 @@ void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover,
             const bool preblur =
                 aero && sstyle.glass_refraction == ShellGlassMode::Preblurred && AuroraWallpaperHasPreblurred();
             const AeroGlassTokens aero_tok = AeroGlassTokensForTheme(cur_tid);
-            if (blur_body && preblur)
+            if (preblur)
             {
                 AuroraWallpaperBlitPreblurredGlass(w.x, body_y, w.w, body_h, aero_tok.window_bg_argb,
                                                    aero_tok.glass_alpha);
@@ -1385,22 +1535,12 @@ void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover,
             {
                 FramebufferFillRect(w.x, body_y, w.w, body_h, aero_tok.window_bg_argb & 0x00FFFFFFU);
             }
-            else if (blur_body)
-            {
-                // Window has no opaque content_fn: apply a lightweight 1-pass
-                // integer backdrop frost so the translucent client surface
-                // reads as frosted glass over wallpaper and lower windows.
-                FramebufferApplyBackdropBlur(w.x, body_y, w.w, body_h, 4U, 1U, argb, 0U);
-            }
-            else if (radius > 0 && body_h > radius)
-            {
-                FramebufferBlendFill(w.x, body_y, w.w, body_h - radius, argb);
-                FramebufferBlendFill(w.x + radius, body_y + body_h - radius, (w.w > 2 * radius) ? w.w - 2 * radius : 0,
-                                     radius, argb);
-            }
             else
             {
-                FramebufferBlendFill(w.x, body_y, w.w, body_h, argb);
+                // A lightweight 1-pass integer backdrop frost so the
+                // translucent client surface reads as frosted glass over
+                // wallpaper and lower windows.
+                FramebufferApplyBackdropBlur(w.x, body_y, w.w, body_h, 4U, 1U, argb, 0U);
             }
         }
         else
@@ -1560,7 +1700,7 @@ void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover,
         {
             u32 hover_x = 0;
             u32 hover_y = 0;
-            CursorPosition(&hover_x, &hover_y);
+            OverlayCursorFor(OverlaySurface::Desktop, &hover_x, &hover_y);
             const u8 eff_hover_lift = glass ? ThemeIntensityEffective(theme.hover_lift_alpha) : 0U;
 
             auto paint_ctrl_bg = [&](const TitlebarRect& r, const TitlebarButtonVisual& vis)
@@ -1614,13 +1754,13 @@ void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover,
                     const TitlebarGlyphBox add_g = ComputeTitlebarGlyphBox(aero_btns.tab_add);
                     if (add_g.drawable)
                     {
-                        const u32 add_ink = theme.desktop_bg < 0x00808080U ? 0x00CBE7FFU : 0x001E293BU;
-                        const u32 cx = add_g.x + add_g.w / 2u;
-                        const u32 cy = add_g.y + add_g.h / 2u;
-                        const u32 span = (add_g.glyph_side >= 8u) ? add_g.glyph_side : 8u;
+                        const u32 add_ink = (ChromeRgbLuma(title_rgb) > 128U) ? 0x001E293BU : 0x00CBE7FFU;
+                        const u32 cx = aero_btns.tab_add.x + aero_btns.tab_add.w / 2u;
+                        const u32 cy = aero_btns.tab_add.y + aero_btns.tab_add.h / 2u;
+                        const u32 span = (add_g.w >= 10u) ? 10u : ((add_g.w >= 6u) ? add_g.w : 6u);
                         const u32 hs = span / 2u;
-                        FramebufferFillRect(cx - hs, cy, span, 2u, add_ink);
-                        FramebufferFillRect(cx, cy - hs, 2u, span, add_ink);
+                        FramebufferFillRect(cx - hs, cy, span, 1u, add_ink);
+                        FramebufferFillRect(cx, cy - hs, 1u, span, add_ink);
                     }
                 }
             }
@@ -1679,7 +1819,8 @@ void WindowPaintFocusGlow(u32 x, u32 y, u32 w, u32 h, bool is_pe_window)
     // apps apart from native DuetOS apps at a glance.
     constexpr u32 kAmber = 0x00F5B73AU;
     const u32 colour = is_pe_window ? kAmber : t.focus_glow_colour;
-    RenderSoftShadowWithStroke(static_cast<i32>(x), static_cast<i32>(y), w, h, 4U, 120U, colour, colour);
+    RenderSoftShadowWithRoundStroke(static_cast<i32>(x), static_cast<i32>(y), w, h, 4U, 120U, colour, colour,
+                                    t.window_radius);
 }
 
 namespace
@@ -1754,6 +1895,8 @@ WindowHandle WindowRegister(const WindowChrome& chrome, const char* title)
     g_windows[h].alive = true;
     g_windows[h].visible = true;
     g_windows[h].dirty = false;
+    g_windows[h].repaint_period_ticks = 0;
+    g_windows[h].repaint_last_tick = 0;
     g_windows[h].opacity = 0xFF;       // fully opaque by default
     g_windows[h].requested_cursor = 0; // CursorShape::Arrow sentinel
     g_windows[h].requested_cursor_set = false;
@@ -1823,7 +1966,7 @@ WindowHandle WindowRegister(const WindowChrome& chrome, const char* title)
         SerialWrite("[win] create handle=");
         SerialWriteHex(WindowPublicHandle(h));
         SerialWrite(" title=\"");
-        SerialWrite(title ? title : "");
+        duetos::arch::SerialWriteUntrusted(title ? title : "");
         SerialWrite("\"\n");
     }
     const u32 pub_h = WindowPublicHandle(h);
@@ -1900,7 +2043,7 @@ void WindowRaise(WindowHandle h)
     //   2. the snapshot accurately mirrors the LIVE framebuffer
     //   3. no concurrent direct-FB writer raced the compose pass
     //
-    // Direct-FB writers (cursor restore/draw, guard prompt, login
+    // Direct-FB writers (cursor restore/draw, login
     // repaint, any non-compose paint path) routinely break (2)+(3). When
     // a z-order change lands a window's chrome in a region that the
     // snapshot still believes matches LIVE (because the snapshot was
@@ -2384,6 +2527,7 @@ void WindowAnimate(WindowHandle h, u32 target_x, u32 target_y, u32 target_w, u32
     w.anim_ease = static_cast<u8>(ease);
     w.anim_post_action = 0;
     w.anim_active = true;
+    CadenceKickLocked();
 }
 
 bool WindowAnimateActive(WindowHandle h)
@@ -2484,6 +2628,43 @@ bool WindowAnimateStepAll()
     return any_stepped;
 }
 
+namespace
+{
+
+bool AnyWindowAnimating()
+{
+    for (u32 i = 0; i < g_window_count; ++i)
+    {
+        if (g_windows[i].alive && g_windows[i].anim_active)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool WindowAnimateAdvance(u64 now_ticks)
+{
+    if (!AnyWindowAnimating())
+    {
+        g_anim_was_running = false;
+        return false;
+    }
+    // One step per elapsed tick: a compose that takes three ticks does not
+    // make the tween three times longer. 255 is the longest tween.
+    const u32 steps = UiAnimSteps(g_anim_was_running, now_ticks, g_anim_last_tick, 255);
+    g_anim_last_tick = now_ticks;
+    for (u32 i = 0; i < steps && WindowAnimateStepAll(); ++i)
+    {
+    }
+    // A finished tween resets the anchor, so the next one starts with one step
+    // and not with the idle time in between.
+    g_anim_was_running = AnyWindowAnimating();
+    return true;
+}
+
 void WindowMinimize(WindowHandle h)
 {
     if (!WindowValid(h))
@@ -2577,16 +2758,23 @@ void SnapshotRestorableBoundsIfNormal(RegisteredWindow& w)
     }
 }
 
-SnapRect CurrentWorkAreaRect()
+// The work area a `fb_w` x `fb_h` screen has under the current theme and
+// dock. Takes the size so a mode change can ask about the screen it left.
+SnapRect WorkAreaRectFor(u32 fb_w, u32 fb_h)
 {
-    const auto info = FramebufferGet();
     const u32 top_h = ShellTopStripHeight();
     const bool tb_top = (TaskbarGetDock() == TaskbarDock::Top);
     if (top_h > 0u || (IsDuetAeroTheme(ThemeCurrentId()) && tb_top))
     {
-        return ComputeAeroWorkArea(info.width, info.height, top_h, TaskbarHeight(), tb_top);
+        return ComputeAeroWorkArea(fb_w, fb_h, top_h, TaskbarHeight(), tb_top);
     }
-    return ComputeSnapWorkArea(info.width, info.height, TaskbarHeight());
+    return ComputeSnapWorkArea(fb_w, fb_h, TaskbarHeight());
+}
+
+SnapRect CurrentWorkAreaRect()
+{
+    const auto info = FramebufferGet();
+    return WorkAreaRectFor(info.width, info.height);
 }
 
 void WindowSnapToRect(WindowHandle h, const SnapRect& rect)
@@ -2980,7 +3168,6 @@ void WindowClose(WindowHandle h)
     {
         g_caret = {};
         g_caret.owner = kWindowInvalid;
-        g_caret_on = false;
     }
 
     // Raw parent links are compositor-internal. Clear every child link before
@@ -3078,6 +3265,38 @@ void WindowSetContentDraw(WindowHandle h, WindowContentFn fn, void* cookie)
     }
     g_windows[h].content_fn = fn;
     g_windows[h].content_cookie = cookie;
+}
+
+void WindowSetRepaintPeriod(WindowHandle h, u32 period_ms)
+{
+    if (!WindowValid(h))
+    {
+        return;
+    }
+    g_windows[h].repaint_period_ticks = static_cast<u32>(period_ms / kUiMsPerTick);
+    g_windows[h].repaint_last_tick = 0;
+}
+
+bool WindowRepaintDue(u64 now_ticks)
+{
+    // Half a pass of slack: the ui-ticker asks about once a second, and a pass
+    // a tick early must not skip a whole period.
+    constexpr u64 kSlackTicks = kUiTicksPerSecond / 2;
+    bool due = false;
+    for (u32 i = 0; i < g_window_count; ++i)
+    {
+        auto& w = g_windows[i];
+        if (!w.alive || !w.visible || w.repaint_period_ticks == 0)
+        {
+            continue;
+        }
+        if (now_ticks - w.repaint_last_tick + kSlackTicks > w.repaint_period_ticks)
+        {
+            w.repaint_last_tick = now_ticks;
+            due = true;
+        }
+    }
+    return due;
 }
 
 void WindowSetWheelHandler(WindowHandle h, WindowWheelFn fn)
@@ -3204,50 +3423,9 @@ void WindowDrawAllOrdered()
                 : ((g_windows[h].owner_pid > 0) ? ((th.accent_peer != 0U) ? th.accent_peer : 0x00FFC046U)
                                                 : th.focus_glow_colour);
 
-        const bool only_window = (g_z_order_count == 1);
-        const bool deep_cast = (is_active || only_window);
-        u8 atlas_opacity = 0;
-        if (tactility)
-        {
-            atlas_opacity =
-                ThemeIntensityEffective(deep_cast ? th.shadow_intensity_active : th.shadow_intensity_inactive);
-        }
-        if (atlas_opacity > 0)
-        {
-            if (aero_theme)
-            {
-                const ShadowProfile aero_prof = SelectAeroShadowProfile(is_active, aero_tok.light_surface);
-                RenderShadowProfile(static_cast<i32>(drawn.x), static_cast<i32>(drawn.y), drawn.w, drawn.h, aero_prof,
-                                    ThemeIntensityEffective(255U), 0x000000U);
-            }
-            else
-            {
-                const u32 radius = deep_cast ? 24U : 16U;
-                RenderSoftShadow(static_cast<i32>(drawn.x), static_cast<i32>(drawn.y), drawn.w, drawn.h, radius,
-                                 atlas_opacity, 0x000000U);
-            }
-            // Active Aurora window focus halo (teal for native, amber for Win32 PE).
-            if (is_active && aurora_glass && abi_accent != 0U)
-            {
-                const u8 glow_alpha = ThemeIntensityEffective(64U);
-                if (glow_alpha > 0U)
-                {
-                    RenderSoftShadow(static_cast<i32>(drawn.x), static_cast<i32>(drawn.y), drawn.w, drawn.h, 6U,
-                                     glow_alpha, abi_accent);
-                }
-            }
-        }
-        else
-        {
-            const u32 shadow_depth = deep_cast ? 6U : 2U;
-            const u8 shadow_alpha = deep_cast ? 0x88U : 0x30U;
-            FramebufferDropShadow(drawn.x, drawn.y, drawn.w, drawn.h, shadow_depth, shadow_alpha);
-        }
-
         // Resolve rounded-corner radius (matched to WindowDrawInternal's clamp)
-        // and snapshot the real underlying compose shadow pixels BEFORE chrome
-        // and content paint so lower windows, icons, gadgets, and shadows stay
-        // intact outside rounded corners instead of replaying bare wallpaper.
+        // BEFORE shadow/focus-glow paint so shadows hug rounded corners cleanly
+        // without sharp square corner artefacts.
         u32 raw_corner_r = 0U;
         if (!g_windows[h].maximized)
         {
@@ -3265,6 +3443,51 @@ void WindowDrawAllOrdered()
         const u32 min_dim_cap = ((drawn.w < drawn.h) ? drawn.w : drawn.h) / 4U;
         const u32 r_cap = (min_dim_cap < tbh_cap / 2U) ? min_dim_cap : (tbh_cap / 2U);
         const u32 corner_r = (raw_corner_r < r_cap) ? raw_corner_r : r_cap;
+
+        const bool only_window = (g_z_order_count == 1);
+        const bool deep_cast = (is_active || only_window);
+        u8 atlas_opacity = 0;
+        if (tactility)
+        {
+            atlas_opacity =
+                ThemeIntensityEffective(deep_cast ? th.shadow_intensity_active : th.shadow_intensity_inactive);
+        }
+        if (atlas_opacity > 0)
+        {
+            if (aero_theme)
+            {
+                ShadowProfile aero_prof = SelectAeroShadowProfile(is_active, aero_tok.light_surface);
+                aero_prof.corner_radius = corner_r;
+                RenderShadowProfile(static_cast<i32>(drawn.x), static_cast<i32>(drawn.y), drawn.w, drawn.h, aero_prof,
+                                    ThemeIntensityEffective(255U), 0x000000U);
+            }
+            else
+            {
+                const u32 radius = deep_cast ? 24U : 16U;
+                RenderSoftShadowRounded(static_cast<i32>(drawn.x), static_cast<i32>(drawn.y), drawn.w, drawn.h, radius,
+                                        atlas_opacity, 0x000000U, corner_r);
+            }
+            // Active Aurora window focus halo (teal for native, amber for Win32 PE).
+            if (is_active && aurora_glass && abi_accent != 0U)
+            {
+                const u8 glow_alpha = ThemeIntensityEffective(64U);
+                if (glow_alpha > 0U)
+                {
+                    RenderSoftShadowRounded(static_cast<i32>(drawn.x), static_cast<i32>(drawn.y), drawn.w, drawn.h, 6U,
+                                            glow_alpha, abi_accent, corner_r);
+                }
+            }
+        }
+        else
+        {
+            const u32 shadow_depth = deep_cast ? 6U : 2U;
+            const u8 shadow_alpha = deep_cast ? 0x88U : 0x30U;
+            FramebufferDropShadow(drawn.x, drawn.y, drawn.w, drawn.h, shadow_depth, shadow_alpha);
+        }
+
+        // Snapshot the real underlying compose shadow pixels BEFORE chrome
+        // and content paint so lower windows, icons, gadgets, and shadows stay
+        // intact outside rounded corners instead of replaying bare wallpaper.
         const bool captured_corners = (corner_r > 1U)
                                           ? FramebufferCaptureCornerUnderlay(drawn.x, drawn.y, drawn.w, drawn.h,
                                                                              corner_r, &g_window_corner_underlay)
@@ -3272,7 +3495,7 @@ void WindowDrawAllOrdered()
 
         u32 hover_cur_x = 0;
         u32 hover_cur_y = 0;
-        CursorPosition(&hover_cur_x, &hover_cur_y);
+        OverlayCursorFor(OverlaySurface::Desktop, &hover_cur_x, &hover_cur_y);
         const bool allow_hover = (WindowTopmostAt(hover_cur_x, hover_cur_y) == h);
         const bool blur_body = (g_windows[h].content_fn == nullptr);
         WindowDrawInternal(drawn, is_active, allow_hover, blur_body, g_windows[h].maximized);
@@ -3281,9 +3504,12 @@ void WindowDrawAllOrdered()
         u32 title_pixel_w = 0;
         const u32 ttscale_raw = th.title_text_scale;
         const u32 ttscale = (ttscale_raw == 0) ? 1u : ttscale_raw;
-        const u32 cell_h = 8u * ttscale;
+        const ChromeTextRole title_role = (th.font_kind == Theme::FontKind::Bitmap8x8 && ttscale <= 1u)
+                                              ? ChromeTextRole::Body
+                                              : ChromeTextRole::Title;
+        const u32 title_h_px = ChromeTextRoleHeight(title_role);
         const u32 tbh_eff_for_title = EffectiveTitleHeight(drawn);
-        const u32 title_y = drawn.y + ((tbh_eff_for_title > cell_h) ? (tbh_eff_for_title - cell_h) / 2 : 0);
+        const u32 title_y = drawn.y + ((tbh_eff_for_title > title_h_px) ? (tbh_eff_for_title - title_h_px) / 2u : 0u);
         const bool light_aurora = aurora_glass && (ChromeRgbLuma(LightenRgb(th.desktop_bg, 10)) > 128U);
         const bool tab_grouped = WindowTabsIsGrouped(static_cast<u32>(h));
         if (tab_grouped)
@@ -3294,12 +3520,13 @@ void WindowDrawAllOrdered()
         else if (g_windows[h].title != nullptr)
         {
             const ChromeTextWeight title_weight = is_active ? ChromeTextWeight::Bold : ChromeTextWeight::Regular;
+            const u32 flat_ink = (ChromeRgbLuma(drawn.colour_title) > 150U) ? 0x00101418u : 0x00FFFFFFu;
             const u32 title_ink = aurora_glass ? (light_aurora ? (is_active ? 0x00111A24u : 0x004B5765u)
                                                                : (is_active ? 0x00EEF3F9u : 0x00A7B3C2u))
-                                               : 0x00FFFFFFu;
-            ChromeTextDraw(ChromeTextRole::Title, drawn.x + 8, title_y, g_windows[h].title, title_ink,
-                           drawn.colour_title, title_weight);
-            title_pixel_w = ChromeTextMeasure(ChromeTextRole::Title, g_windows[h].title, title_weight);
+                                               : flat_ink;
+            ChromeTextDraw(title_role, drawn.x + 8, title_y, g_windows[h].title, title_ink, drawn.colour_title,
+                           title_weight);
+            title_pixel_w = ChromeTextMeasure(title_role, g_windows[h].title, title_weight);
         }
         // Subtitle slot (Duet-era "context tag"). Painted in a
         // dimmer ink immediately right of the title with a 12-px
@@ -3314,8 +3541,9 @@ void WindowDrawAllOrdered()
             const u32 sep_w = ChromeTextMeasure(ChromeTextRole::Caption, "  ");
             if (sub_x + sep_w + 32u < close_left)
             {
-                const u32 ink =
-                    aurora_glass ? (light_aurora ? 0x0068737Fu : 0x008A96A6u) : LightenRgb(drawn.colour_title, 96);
+                const u32 dim = LightenRgb(drawn.colour_title, 96);
+                const u32 ink = aurora_glass ? (light_aurora ? 0x0068737Fu : 0x008A96A6u)
+                                             : PickReadableInk(dim, drawn.colour_title, drawn.colour_title);
                 // Greedy fit: extend the clipped buffer one
                 // character at a time and stop the moment the
                 // measured advance would overrun the close-button
@@ -3471,10 +3699,28 @@ void CompositorLock()
     duetos::i18n::UiEnterAudioCueDefer();
 }
 
+bool CompositorTryLock()
+{
+    if (!duetos::sched::MutexTryLock(&g_compositor_mutex))
+    {
+        return false;
+    }
+    duetos::i18n::UiEnterAudioCueDefer();
+    return true;
+}
+
+bool CompositorHeldByCurrentTask()
+{
+    const duetos::sched::Task* current = duetos::sched::CurrentTask();
+    return current != nullptr && __atomic_load_n(&g_compositor_mutex.owner, __ATOMIC_RELAXED) == current;
+}
+
 void CompositorUnlock()
 {
     const bool wake_messages = g_msg_wake_pending;
     g_msg_wake_pending = false;
+    const bool wake_cadence = g_cadence_kick_pending;
+    g_cadence_kick_pending = false;
     void* to_free[kMaxPendingPresentFrees] = {};
     const u32 free_count = g_pending_present_free_count;
     for (u32 i = 0; i < free_count; ++i)
@@ -3492,6 +3738,11 @@ void CompositorUnlock()
     if (wake_messages)
     {
         WakeWindowMsgWaitersNow();
+    }
+    if (wake_cadence)
+    {
+        __atomic_fetch_add(&g_cadence_sequence, 1, __ATOMIC_RELEASE);
+        WakeWaitersNow(&g_cadence_wq);
     }
     if (duetos::i18n::UiHasPendingAudioCue())
     {
@@ -3522,8 +3773,153 @@ u32* WindowSwapPresentBuffer(WindowHandle h, u32* new_pixels, u32 src_w, u32 src
     return old_pixels;
 }
 
+bool DesktopOwnsScreen()
+{
+    if (duetos::core::LoginIsActive() && duetos::core::LoginCurrentMode() == duetos::core::LoginMode::Gui)
+    {
+        return false;
+    }
+    return !duetos::security::GuardPromptOwnsScreen() && !duetos::security::SecureAttentionScreenActive() &&
+           !duetos::security::BrokerPromptActive() && g_display_mode != DisplayMode::Tty;
+}
+
+namespace
+{
+
+// Where the caret is drawn now, clipped to its owner's client rect so an app
+// cannot paint over the taskbar, a dialog or another window. False when no
+// caret is live: the caret is one Win32-owned global, and it belongs to a
+// visible, active window. Without that test a process that died without
+// DestroyCaret would leave a '|' blinking on the desktop.
+bool CaretLiveRect(u32* x, u32* y, u32* w, u32* h)
+{
+    if (!g_caret.visible || !g_caret.shown || g_caret.w == 0 || g_caret.h == 0 || !WindowValid(g_caret.owner) ||
+        !g_windows[g_caret.owner].visible || g_caret.owner != g_active_window)
+    {
+        return false;
+    }
+    u32 cx = 0, cy = 0, cw = 0, ch = 0;
+    return WindowGetClientRect(g_caret.owner, &cx, &cy, &cw, &ch) &&
+           ClipRectToBoundsU32(cx, cy, cw, ch, g_caret.x, g_caret.y, g_caret.w, g_caret.h, x, y, w, h);
+}
+
+// Compose-time caret paint. Saves the pixels below it so that a flip between
+// composes can touch the caret alone.
+void CaretComposePaint()
+{
+    const bool was_valid = g_caret_paint.valid;
+    CaretPaint p{};
+    p.valid = CaretLiveRect(&p.x, &p.y, &p.w, &p.h);
+    if (p.valid)
+    {
+        p.direct = p.w <= kCaretUnderlayMaxPixels && p.h <= kCaretUnderlayMaxPixels / p.w;
+        for (u32 i = 0; p.direct && i < p.w * p.h; ++i)
+        {
+            g_caret_underlay[i] = FramebufferReadComposePixel(p.x + i % p.w, p.y + i / p.w);
+        }
+        p.on = CaretBlinkVisibleAt(sched::SchedNowTicks() * kUiMsPerTick, g_caret_phase_start_ms, g_caret_blink_ms);
+        if (p.on)
+        {
+            FramebufferFillRect(p.x, p.y, p.w, p.h, kCaretRgb);
+        }
+        if (!was_valid)
+        {
+            CadenceKickLocked(); // a caret came alive: schedule its first flip
+        }
+    }
+    g_caret_paint = p;
+}
+
+// Every overlay is painted after the caret. If one of them covers it, a direct
+// flip would draw through it. The pixels alone do not tell: a black panel looks
+// like the caret.
+void CaretComposeCheckCovered()
+{
+    const CaretPaint& p = g_caret_paint;
+    constexpr u32 kStep = 16; // no overlay is smaller
+    for (u32 y = 0; p.valid && p.direct && y < p.h + kStep - 1; y += kStep)
+    {
+        for (u32 x = 0; x < p.w + kStep - 1; x += kStep)
+        {
+            const u32 at_x = p.x + (x < p.w ? x : p.w - 1);
+            const u32 at_y = p.y + (y < p.h ? y : p.h - 1);
+            if (OverlaySurfaceAt(at_x, at_y) != OverlaySurface::Desktop)
+            {
+                g_caret_paint.direct = false;
+            }
+        }
+    }
+    for (u32 i = 0; p.valid && p.direct && i < p.w * p.h; ++i)
+    {
+        const u32 want = p.on ? kCaretRgb : g_caret_underlay[i];
+        if (((FramebufferReadComposePixel(p.x + i % p.w, p.y + i / p.w) ^ want) & 0x00FFFFFFU) != 0)
+        {
+            g_caret_paint.direct = false;
+        }
+    }
+}
+
+// Flip the caret on the live surface without a compose. False when the mouse
+// pointer is over it: its sprite holds a copy of these pixels.
+bool CaretFlipDirect(bool on)
+{
+    CaretPaint& p = g_caret_paint;
+    u32 mx = 0, my = 0;
+    CursorPosition(&mx, &my);
+    constexpr u32 kPointerReach = 24; // sprite 12x20 plus any hotspot inside it
+    if (mx + kPointerReach >= p.x && mx <= p.x + p.w + kPointerReach && my + kPointerReach >= p.y &&
+        my <= p.y + p.h + kPointerReach)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < p.w * p.h; ++i)
+    {
+        FramebufferPutPixel(p.x + i % p.w, p.y + i / p.w, on ? kCaretRgb : g_caret_underlay[i]);
+    }
+    p.on = on;
+    // Direct-to-live write: the next compose must not trust its snapshot here.
+    FramebufferInvalidateSnapshot(p.x, p.y, p.w, p.h);
+    FramebufferPresent();
+    return true;
+}
+
+bool QuakeShellAnimating()
+{
+    const u8 progress = QuakeShellAnimProgress();
+    return QuakeShellIsTargetOpen() ? progress < 255u : progress > 0u;
+}
+
+// The quake console slides one step per elapsed tick, whoever composes.
+void QuakeShellAdvance(u64 now_ticks)
+{
+    const bool animating = QuakeShellAnimating();
+    if (animating)
+    {
+        const u32 steps = UiAnimSteps(g_quake_was_animating, now_ticks, g_quake_last_tick, 255);
+        for (u32 i = 0; i < steps && QuakeShellAnimating(); ++i)
+        {
+            (void)QuakeShellStepAnim();
+        }
+        g_quake_last_tick = now_ticks;
+        if (!g_quake_was_animating)
+        {
+            CadenceKickLocked(); // win-timer composes the rest of the slide
+        }
+    }
+    g_quake_was_animating = animating && QuakeShellAnimating();
+}
+
+} // namespace
+
 void DesktopCompose(u32 desktop_rgb, const char* banner)
 {
+    // The image guard's prompt owns the screen while it is up, and paints
+    // itself here (security/guard_prompt_screen.h).
+    if (duetos::security::GuardPromptComposeGate())
+    {
+        return;
+    }
+
     // Pass B fix — login gate owns the framebuffer in Gui mode.
     // Compose-paths reaching here while the gate is up would paint
     // the desktop chrome (taskbar, windows, banner) over the login
@@ -3538,31 +3934,22 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         return;
     }
 
-    // Security-guard modal owns the framebuffer while up. The
-    // prompt (kernel/security/guard.cpp::PromptUser) paints its
-    // panel directly to the live FB and busy-waits on user input
-    // — it does NOT participate in the shadow / EndCompose diff
-    // pipeline because it runs synchronously on the kboot/loader
-    // thread, not on the ui-ticker thread that owns BeginCompose.
-    // Without this short-circuit, an in-flight ui-ticker compose
-    // races the prompt's paint and the EndCompose shadow->live
-    // diff blits whatever the desktop drew over the prompt's
-    // pixels — observable as terminal / desktop content bleeding
-    // through the guard modal (reported 2026-05-25, amber theme,
-    // ring3-hello-pe PE_NO_IMPORTS prompt). Same pattern as the
-    // LoginIsActive short-circuit above. The cursor and animation
-    // paths drive themselves and survive this no-op.
-    if (duetos::security::GuardPromptActive())
-    {
-        return;
-    }
-
     // Secure Attention screen (Ctrl+Alt+Del) owns the framebuffer while up:
     // no window, taskbar or full-screen surface is composed over it. Repaint
     // it from its owner's state instead (security/secure_attention.h).
     if (duetos::security::SecureAttentionScreenActive())
     {
         duetos::security::SecureAttentionRepaint();
+        return;
+    }
+
+    // The elevation prompt's panel has the screen: nothing is composed over
+    // it, and it is painted again in case the screen moved to a surface that
+    // has no frame yet. Its owner composes the desktop when it is done. (Moved
+    // onto the secure screen, it is repainted above.)
+    if (duetos::security::BrokerPromptActive())
+    {
+        duetos::security::BrokerPromptRepaint();
         return;
     }
 
@@ -3573,8 +3960,12 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         // reads like a Linux VT. The caller is responsible for
         // re-anchoring the console (ConsoleSetOrigin to (0, 0)
         // or similar) before switching modes.
+        // A composed frame, so the next desktop frame knows which
+        // pixels are the console's and paints all of them over.
+        FramebufferBeginCompose();
         FramebufferClear(0x00000000);
         ConsoleRedraw();
+        FramebufferEndCompose();
         // Push the freshly-painted console to the active backend
         // (virtio-gpu flush). Without this the host display stays
         // at whatever the GPU init painted and the user never
@@ -3593,10 +3984,14 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     //      (each inactive window gets a 10% dim overlay)
     //   5. Freestanding widgets (float on top of windows for v0)
     //   6. Banner (desktop-level label)
-    //   7. Taskbar
-    //   8. Menu (popup, on top of everything)
-    // The cursor is not touched here — the mouse reader owns
-    // CursorHide / CursorShow around this call.
+    //   7. The bars, then every overlay, in the order of
+    //      overlay_surfaces.h. That list also decides who gets the
+    //      pointer and the keys: a surface painted here after the
+    //      windows has to be in it, at the same place
+    //      (tools/test/test-overlay-paint-order-contract.py).
+    // The pointer goes on top of all this: CursorOverlayInCompose puts
+    // it into the frame at the end, so callers need no CursorHide /
+    // CursorShow. Hiding it first shows a frame without a pointer.
     //
     // Desktop fill: a subtle vertical gradient from a slightly-
     // lifted shade of the theme's `desktop_bg` at the top to a
@@ -3611,6 +4006,11 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     // black-screen modes (login, TTY-flip) get a 0 punch which
     // is still a sensible "behind the chrome" fallback.
     g_compose_desktop_rgb = desktop_rgb;
+    if (g_cadence_desktop_hidden)
+    {
+        g_cadence_desktop_hidden = false;
+        CadenceKickLocked();
+    }
 
     // Redirect this whole pass into the offscreen shadow surface so
     // alpha-blend primitives composite against the in-progress frame
@@ -3645,7 +4045,7 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     // list, so an open window correctly occludes them.
     DesktopIconsPaint();
     DesktopGadgetsPaint();
-    (void)QuakeShellStepAnim();
+    QuakeShellAdvance(sched::SchedNowTicks());
     TopStripSetActiveWorkspace(g_bsp_mgr.ActiveWorkspace());
     TopStripSetTilingMode(g_bsp_mgr.IsAutoBspEnabled());
     if (g_active_window != kWindowInvalid && WindowValid(g_active_window))
@@ -3657,6 +4057,11 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         TopStripSetActiveWindow("Desktop", static_cast<u8>(ShellAbiKind::Duet));
     }
     WindowDrawAllOrdered();
+    // Caret - part of its window, so painted before the first overlay: a
+    // program chooses its place and size, and over a dialog it could black
+    // out the question or a button's label. Its blink between composes is
+    // WindowCaretTick.
+    CaretComposePaint();
     for (u32 i = 0; i < g_widget_count; ++i)
     {
         if (g_widgets[i].owner == kWindowInvalid)
@@ -3695,6 +4100,7 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     }
     TopStripRedraw();
     TaskbarRedraw();
+    TopStripMenuRedraw();
     if (AeroStartMenuIsOpen())
     {
         AeroStartMenuRedraw();
@@ -3707,7 +4113,15 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     QuakeShellRedraw();
     NotifyRedraw();
     MagnifierRedraw();
-    OskPaint();
+    // The on-screen keyboard is how a desk without a hardware keyboard
+    // answers a modal dialog, and it takes presses while one is up
+    // (overlay_order.h). What can be pressed is not dimmed: with a dialog
+    // up it is painted over the dialog's dim layer and under the box.
+    const bool osk_over_scrim = DialogIsActive();
+    if (!osk_over_scrim)
+    {
+        OskPaint();
+    }
     // DnD ghost — paints just below the cursor during an
     // active drag. Sits under the tooltip + dialogs so a
     // hovered tooltip / open dialog doesn't get visually
@@ -3717,48 +4131,14 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     WidgetTooltipRender();
     // Modal dialog (MessageBox / InputBox) — drawn AFTER every
     // other surface so the panel + dim overlay land on top of
-    // windows, taskbar, menus, notifications. The cursor is
-    // still painted by the mouse reader after this returns.
-    DialogCompose();
-    // Caret — painted last so it overlays everything, including
-    // the taskbar. Blink phase toggles per compose; the ui-
-    // ticker's 1 Hz compose produces the blink cadence.
-    //
-    // The caret is a single Win32-owned global (only the Win32
-    // CreateCaret syscall creates one; native apps draw their own
-    // carets inline). Gate the paint on the owner still being a
-    // live, visible, *active* window. Without this, a Win32 PE that
-    // called CreateCaret/ShowCaret and then exited (or was killed)
-    // without DestroyCaret leaves the global blinking forever at its
-    // last position — a stuck '|' on the bare desktop. Tying it to
-    // the active window also matches Win32 focus semantics: the
-    // caret belongs to whoever currently has focus.
-    const bool caret_owner_live =
-        WindowValid(g_caret.owner) && g_windows[g_caret.owner].visible && g_caret.owner == g_active_window;
-    if (g_caret.visible && g_caret.shown && g_caret.w > 0 && g_caret.h > 0 && caret_owner_live)
+    // windows, taskbar, menus, notifications. Only the IME / narrator
+    // overlays and the pointer come after it.
+    DialogComposeScrim();
+    if (osk_over_scrim)
     {
-        const u64 now_ms = arch::TimerTicks() * 10ULL;
-        g_caret_on = CaretBlinkVisibleAt(now_ms, g_caret_phase_start_ms, g_caret_blink_ms);
-        if (g_caret_on)
-        {
-            // Clip the caret strictly to its owning window's client rect so
-            // an active app cannot black out the taskbar, dialogs, or other
-            // windows via oversized/off-window caret geometry.
-            u32 ccx = 0, ccy = 0, ccw = 0, cch = 0;
-            u32 rx = 0, ry = 0, rw = 0, rh = 0;
-            if (WindowGetClientRect(g_caret.owner, &ccx, &ccy, &ccw, &cch) &&
-                ClipRectToBoundsU32(ccx, ccy, ccw, cch, g_caret.x, g_caret.y, g_caret.w, g_caret.h, &rx, &ry, &rw, &rh))
-            {
-                FramebufferFillRect(rx, ry, rw, rh, 0x00000000);
-            }
-        }
+        OskPaint();
     }
-    else
-    {
-        // Owner gone / not focused: stop the blink phase so the next
-        // full compose's background redraw clears any residual bar.
-        g_caret_on = false;
-    }
+    DialogComposeBox();
     {
         const auto fb = FramebufferGet();
         (void)duetos::i18n::UiRenderCachedImeOverlay(fb.width, fb.height);
@@ -3771,8 +4151,11 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         {
             caption_reserve = fb.height - osk_panel.y;
         }
+        // Before the caption, so that this frame already shows the new one.
+        duetos::i18n::UiNoteActiveWindow(WindowValid(g_active_window) ? WindowPublicHandle(g_active_window) : 0u);
         (void)duetos::i18n::UiRenderNarrationCaption(fb.width, fb.height, caption_reserve);
     }
+    CaretComposeCheckCovered();
     // Overlay the cursor sprite into the offscreen compose buffer
     // BEFORE EndCompose blits. The blit then publishes cursor pixels
     // atomically with the rest of the composed frame. Combined with
@@ -3801,6 +4184,9 @@ DisplayMode GetDisplayMode()
 
 void SetDisplayMode(DisplayMode mode)
 {
+    // Text mode is the console, so it paints there, also when the desktop
+    // keeps it hidden behind the wallpaper (the default).
+    ConsoleSetTextMode(mode == DisplayMode::Tty);
     g_display_mode = mode;
 }
 
@@ -5557,7 +5943,8 @@ bool WindowTimerSet(u64 pid, WindowHandle hwnd, u32 timer_id, u32 interval_ms)
         g_timers[slot].timer_id = timer_id;
     }
     g_timers[slot].interval_ticks = ticks;
-    g_timers[slot].remaining_ticks = ticks;
+    g_timers[slot].due_tick = sched::SchedNowTicks() + ticks;
+    CadenceKickLocked();
     return true;
 }
 
@@ -5576,7 +5963,8 @@ u32 WindowThreadTimerSet(u64 pid, u64 tid, u32 requested_id, u32 interval_ms)
         // Another thread's timer: Win32 re-arms the timer it names, but
         // its WM_TIMER keeps going to the thread that created it.
         g_timers[slot].interval_ticks = ticks;
-        g_timers[slot].remaining_ticks = ticks;
+        g_timers[slot].due_tick = sched::SchedNowTicks() + ticks;
+        CadenceKickLocked();
         return requested_id;
     }
     if (slot == kWindowTimersMax)
@@ -5622,7 +6010,8 @@ u32 WindowThreadTimerSet(u64 pid, u64 tid, u32 requested_id, u32 interval_ms)
         g_timers[slot].timer_id = id;
     }
     g_timers[slot].interval_ticks = ticks;
-    g_timers[slot].remaining_ticks = ticks;
+    g_timers[slot].due_tick = sched::SchedNowTicks() + ticks;
+    CadenceKickLocked();
     return g_timers[slot].timer_id;
 }
 
@@ -5679,55 +6068,52 @@ void WindowTimerReap(u64 pid, WindowHandle hwnd)
     }
 }
 
-void WindowTimerTick()
+void WindowTimerTick(u64 now_ticks)
 {
     constexpr u32 kWmTimer = 0x0113;
+    bool posted_any = false;
     for (u32 i = 0; i < kWindowTimersMax; ++i)
     {
         auto& s = g_timers[i];
         if (!s.in_use)
             continue;
-        if (s.hwnd == kWindowInvalid)
+        u64 pid = s.owner_pid;
+        u64 tid = s.owner_tid;
+        u32 public_hwnd = 0;
+        if (s.hwnd != kWindowInvalid)
         {
-            // Thread timer: post WM_TIMER (hwnd 0) to the creating task's
-            // queue. A queue that is reaped (task gone) drops the timer; a
-            // merely full queue skips this tick, like a window timer.
-            if (s.remaining_ticks > 1)
+            if (!WindowValid(s.hwnd) || g_windows[s.hwnd].owner_pid != s.owner_pid)
             {
-                --s.remaining_ticks;
+                // Target died out from under us — drop the timer.
+                s.in_use = false;
                 continue;
             }
-            s.remaining_ticks = s.interval_ticks;
-            if (!WindowPostThreadMessage(s.owner_pid, s.owner_tid, kWmTimer, s.timer_id, 0))
-            {
-                GuiMessageClaim claim{};
-                GuiMessageProbeToken token{};
-                if (GuiMessageProbeQueue(s.owner_pid, s.owner_tid, 0, &claim, &token) == GuiMessageProbeResult::Gone)
-                {
-                    s.in_use = false;
-                }
-            }
-            continue;
+            pid = g_windows[s.hwnd].owner_pid;
+            tid = g_windows[s.hwnd].owner_tid;
+            public_hwnd = WindowPublicHandle(s.hwnd);
         }
-        if (!WindowValid(s.hwnd) || g_windows[s.hwnd].owner_pid != s.owner_pid)
+        if (now_ticks < s.due_tick)
+            continue;
+        // The next deadline keeps the phase of this one, so a late pass does
+        // not stretch the period, and periods missed in a stall are one tick.
+        s.due_tick = UiNextDeadline(now_ticks, s.due_tick, s.interval_ticks);
+        // At most one WM_TIMER per timer waits in the queue (Win32); a full
+        // queue skips this period.
+        const WindowMsg queued{public_hwnd, kWmTimer, s.timer_id, 0};
+        const GuiTimerPostResult result = GuiMessagePostTimer(pid, tid, queued);
+        if (result == GuiTimerPostResult::Posted)
         {
-            // Target died out from under us — drop the timer.
+            posted_any = true;
+        }
+        else if (result == GuiTimerPostResult::Gone && s.hwnd == kWindowInvalid)
+        {
+            // Thread timer whose task queue was reaped.
             s.in_use = false;
-            continue;
         }
-        if (s.remaining_ticks == 0)
-        {
-            s.remaining_ticks = s.interval_ticks;
-        }
-        else
-        {
-            --s.remaining_ticks;
-            if (s.remaining_ticks == 0)
-            {
-                WindowPostMessage(s.hwnd, kWmTimer, s.timer_id, 0);
-                s.remaining_ticks = s.interval_ticks;
-            }
-        }
+    }
+    if (posted_any)
+    {
+        WindowMsgWakeAll();
     }
 }
 
@@ -5888,6 +6274,21 @@ WindowHandle WindowGetFocus()
 
 // --- Caret --------------------------------------------------------
 
+namespace
+{
+
+void CaretChanged(bool restart_phase)
+{
+    g_caret_moved_tick = sched::SchedNowTicks();
+    if (restart_phase)
+    {
+        g_caret_phase_start_ms = g_caret_moved_tick * kUiMsPerTick;
+    }
+    CadenceKickLocked();
+}
+
+} // namespace
+
 void WindowCaretCreate(WindowHandle owner, u32 w, u32 h)
 {
     g_caret.owner = owner;
@@ -5895,7 +6296,7 @@ void WindowCaretCreate(WindowHandle owner, u32 w, u32 h)
     g_caret.h = (h == 0) ? 12 : h;
     g_caret.visible = true;
     g_caret.shown = false;
-    g_caret_phase_start_ms = arch::TimerTicks() * 10ULL;
+    CaretChanged(true);
 }
 
 void WindowCaretDestroy()
@@ -5903,20 +6304,20 @@ void WindowCaretDestroy()
     g_caret.visible = false;
     g_caret.shown = false;
     g_caret.owner = kWindowInvalid;
+    CaretChanged(false);
 }
 
 void WindowCaretSetPos(u32 x, u32 y)
 {
     g_caret.x = x;
     g_caret.y = y;
-    g_caret_phase_start_ms = arch::TimerTicks() * 10ULL;
+    CaretChanged(true);
 }
 
 void WindowCaretShow(bool shown)
 {
     g_caret.shown = shown;
-    if (shown)
-        g_caret_phase_start_ms = arch::TimerTicks() * 10ULL;
+    CaretChanged(shown);
 }
 
 u32 WindowCaretGetBlinkTime()
@@ -5929,13 +6330,122 @@ bool WindowCaretSetBlinkTime(u32 msec)
     if (!CaretBlinkTimeValid(msec))
         return false;
     g_caret_blink_ms = msec;
-    g_caret_phase_start_ms = arch::TimerTicks() * 10ULL;
+    CaretChanged(true);
     return true;
 }
 
 const Caret& WindowCaretGet()
 {
     return g_caret;
+}
+
+namespace
+{
+
+// Tick of the caret's next visible change, or kUiNoDeadline.
+u64 CaretNextDue(u64 now_ticks)
+{
+    u32 x = 0, y = 0, w = 0, h = 0;
+    const bool live = CaretLiveRect(&x, &y, &w, &h);
+    const CaretPaint& p = g_caret_paint;
+    if (live != p.valid || (live && (x != p.x || y != p.y || w != p.w || h != p.h)))
+    {
+        // Moved, shown or hidden since the last compose.
+        const u64 settled = g_caret_moved_tick + kCaretSettleTicks;
+        return (settled > now_ticks) ? settled : now_ticks;
+    }
+    if (!live)
+    {
+        return kUiNoDeadline;
+    }
+    const u64 now_ms = now_ticks * kUiMsPerTick;
+    if (p.on != CaretBlinkVisibleAt(now_ms, g_caret_phase_start_ms, g_caret_blink_ms))
+    {
+        return now_ticks;
+    }
+    const u32 interval = CaretBlinkCompositorIntervalMs(g_caret_blink_ms);
+    if (interval == 0)
+    {
+        return kUiNoDeadline; // INFINITE: solid
+    }
+    return (UiNextDeadline(now_ms, g_caret_phase_start_ms, interval) + kUiMsPerTick - 1) / kUiMsPerTick;
+}
+
+} // namespace
+
+bool WindowCaretTick(u64 now_ticks)
+{
+    if (CaretNextDue(now_ticks) > now_ticks)
+    {
+        return false;
+    }
+    u32 x = 0, y = 0, w = 0, h = 0;
+    const CaretPaint& p = g_caret_paint;
+    if (!p.valid || !p.direct || !CaretLiveRect(&x, &y, &w, &h) || x != p.x || y != p.y || w != p.w || h != p.h)
+    {
+        return true;
+    }
+    return !CaretFlipDirect(!p.on);
+}
+
+u64 WindowCadenceNextDue(u64 now_ticks, bool desktop_visible)
+{
+    u64 due = kUiNoDeadline;
+    for (u32 i = 0; i < kWindowTimersMax; ++i)
+    {
+        if (g_timers[i].in_use)
+        {
+            due = UiEarlier(due, g_timers[i].due_tick);
+        }
+    }
+    if (AnyWindowAnimating())
+    {
+        due = UiEarlier(due, now_ticks + 1);
+    }
+    // Nothing below can be drawn while another surface owns the screen; the
+    // compose that ends that state kicks this schedule.
+    g_cadence_desktop_hidden = !desktop_visible;
+    if (desktop_visible)
+    {
+        due = UiEarlier(due, CaretNextDue(now_ticks));
+        due = UiEarlier(due, g_tooltip_due_tick);
+        if (QuakeShellAnimating())
+        {
+            due = UiEarlier(due, now_ticks + 1);
+        }
+    }
+    return due;
+}
+
+bool WindowCadenceStep(u64 now_ticks, bool desktop_visible)
+{
+    WindowTimerTick(now_ticks);
+    const bool tween = WindowAnimateAdvance(now_ticks);
+    if (!desktop_visible)
+    {
+        return false;
+    }
+    if (tween || QuakeShellAnimating() || now_ticks >= g_tooltip_due_tick)
+    {
+        return true; // the compose repaints the caret as well
+    }
+    return WindowCaretTick(now_ticks);
+}
+
+void WindowCadenceKick()
+{
+    CadenceKickLocked();
+}
+
+u64 WindowCadenceSequence()
+{
+    return __atomic_load_n(&g_cadence_sequence, __ATOMIC_ACQUIRE);
+}
+
+void WindowCadenceWait(u64 observed_sequence, u64 ticks)
+{
+    (void)sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(&g_cadence_wq, &g_cadence_sequence,
+                                                                     observed_sequence, ticks);
 }
 
 // --- Per-window user-data longs + dirty region --------------------
@@ -6222,6 +6732,502 @@ void DesktopApplyBspTiling()
     }
 }
 
+namespace
+{
+
+// A resolution on trial (widget.h DesktopLayoutHoldBegin): every window as
+// it was before, by window slot, and the geometry that layout belongs to.
+// Written under CompositorLock. A session save reads the flag, the epoch and
+// the `before` rectangles without it (DesktopLayoutHoldBounds).
+constinit WindowTrialHold g_layout_hold[kMaxWindows] = {};
+constinit u32 g_layout_hold_fb_w = 0;
+constinit u32 g_layout_hold_fb_h = 0;
+constinit u8 g_layout_hold_active = 0;
+// Counts like a sequence lock: odd while a hold is beginning or ending, two
+// more once it has (DesktopLayoutHoldEpoch).
+constinit u32 g_layout_hold_epoch = 0;
+// Set by every relayout, taken by the mouse reader (DesktopRelayoutTakeHappened).
+constinit bool g_relayout_happened = false;
+
+WindowLayout WindowLayoutOf(const RegisteredWindow& w)
+{
+    const bool placed = w.maximized || w.snapped;
+    return WindowLayout{
+        w.maximized ? WindowPlacement::Maximized : (w.snapped ? WindowPlacement::Snapped : WindowPlacement::Normal),
+        SnapRect{w.chrome.x, w.chrome.y, w.chrome.w, w.chrome.h},
+        (placed && w.saved_w != 0u && w.saved_h != 0u) ? SnapRect{w.saved_x, w.saved_y, w.saved_w, w.saved_h}
+                                                       : SnapRect{0u, 0u, 0u, 0u}};
+}
+
+// Rectangles only: a layout is given back to a window whose placement
+// (maximized, snapped) did not change meanwhile.
+void WindowLayoutPut(RegisteredWindow& w, const WindowLayout& layout)
+{
+    if (!SnapRectEquals(SnapRect{w.chrome.x, w.chrome.y, w.chrome.w, w.chrome.h}, layout.rect))
+    {
+        w.chrome.x = layout.rect.x;
+        w.chrome.y = layout.rect.y;
+        w.chrome.w = layout.rect.w;
+        w.chrome.h = layout.rect.h;
+        w.dirty = true;
+    }
+    if (layout.restore.w != 0u)
+    {
+        w.saved_x = layout.restore.x;
+        w.saved_y = layout.restore.y;
+        w.saved_w = layout.restore.w;
+        w.saved_h = layout.restore.h;
+    }
+}
+
+// DesktopRelayoutAfterModeChange for a `fb_w` x `fb_h` screen. The size is
+// a parameter so the boot self-test can run the whole relayout on a boot
+// that has no framebuffer (the CI smoke).
+void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
+{
+    // Dock first: it only re-anchors when it is painted, and hit-tests
+    // between now and the next compose must already see the new position.
+    // Gadgets and desktop icons derive their place from the framebuffer
+    // and the taskbar on every paint, so they follow without help.
+    TaskbarReanchor();
+    const SnapRect new_wa = WorkAreaRectFor(fb_w, fb_h);
+    const SnapRect old_wa =
+        (old_fb_w != 0u && old_fb_h != 0u) ? WorkAreaRectFor(old_fb_w, old_fb_h) : SnapRect{0u, 0u, 0u, 0u};
+    // A resolution on trial: on the way back to the screen it began on, the
+    // windows get their old places instead of a second one-way fit.
+    const bool hold_active = DesktopLayoutHoldActive();
+    const bool back_home = hold_active && fb_w == g_layout_hold_fb_w && fb_h == g_layout_hold_fb_h;
+
+    for (u32 h = 0u; h < kMaxWindows; ++h)
+    {
+        RegisteredWindow& w = g_windows[h];
+        if (!w.alive)
+        {
+            continue;
+        }
+        // Land any tween first: its start and target rects were computed
+        // for the old screen. A minimize tween ends hidden, back on its
+        // pre-minimize rect, which is the rect that needs fitting.
+        for (u32 step = 0u; step < 256u && w.anim_active; ++step)
+        {
+            if (!WindowAnimateStepOne(w))
+            {
+                break;
+            }
+        }
+
+        const WindowLayout was = WindowLayoutOf(w);
+        const WindowPlacement placement =
+            w.maximized ? WindowPlacement::Maximized : (w.snapped ? WindowPlacement::Snapped : WindowPlacement::Normal);
+        const SnapRect cur{w.chrome.x, w.chrome.y, w.chrome.w, w.chrome.h};
+        const SnapRect next = ComputeWindowRefit(placement, cur, old_wa, new_wa, fb_w, fb_h);
+        if (!SnapRectEquals(cur, next))
+        {
+            w.chrome.x = next.x;
+            w.chrome.y = next.y;
+            w.chrome.w = next.w;
+            w.chrome.h = next.h;
+            w.dirty = true;
+        }
+        // The rect Restore goes back to has to be on the new screen too.
+        if ((w.maximized || w.snapped) && w.saved_w != 0u && w.saved_h != 0u)
+        {
+            const SnapRect saved =
+                ComputeWindowRefit(WindowPlacement::Normal, SnapRect{w.saved_x, w.saved_y, w.saved_w, w.saved_h},
+                                   old_wa, new_wa, fb_w, fb_h);
+            w.saved_x = saved.x;
+            w.saved_y = saved.y;
+            w.saved_w = saved.w;
+            w.saved_h = saved.h;
+        }
+        if (hold_active)
+        {
+            WindowLayout before{};
+            if (!back_home)
+            {
+                WindowTrialHoldNote(g_layout_hold[h], w.generation, was, WindowLayoutOf(w));
+            }
+            else if (WindowTrialHoldGiveBack(g_layout_hold[h], w.generation, was, &before))
+            {
+                WindowLayoutPut(w, before);
+            }
+        }
+    }
+    if (back_home)
+    {
+        DesktopLayoutHoldDrop();
+    }
+    if (g_bsp_mgr.IsAutoBspEnabled())
+    {
+        DesktopApplyBspTiling();
+    }
+
+    // Transient surfaces anchored at coordinates of the old screen. The
+    // flyouts keep the point they were opened at and never clamp: left
+    // open, one could sit outside a smaller screen and still take Esc.
+    g_snap_popover = {};
+    g_tooltip_widget = kWidgetInvalid;
+    g_tooltip_is_taskbar = false; // the taskbar tooltip has its own state
+    g_tooltip_text[0] = '\0';
+    if (MenuIsOpen())
+    {
+        MenuClose();
+    }
+    // These keep the anchor they were opened at. The tray flyout's close is
+    // the Control Center's too.
+    if (TrayFlyoutIsOpen())
+    {
+        TrayFlyoutClose();
+    }
+    // The dock moved from under the pointer; only a mouse packet over the
+    // chevron lights it again.
+    TaskbarChevronSetHover(false);
+    if (CalendarIsOpen())
+    {
+        CalendarClose();
+    }
+    if (NetPanelCurrentMode() != NetPanelMode::Closed)
+    {
+        NetPanelClose();
+    }
+    if (VolumeFlyoutIsOpen())
+    {
+        VolumeFlyoutClose();
+    }
+    // The on-screen keyboard moved with the screen; the key it had
+    // highlighted is not under the pointer any more.
+    OskClearHover();
+    // A screen that shrank can leave the pointer outside it.
+    CursorMove(0, 0);
+    // Rectangles latched before this point are for the old screen.
+    g_relayout_happened = true;
+}
+
+} // namespace
+
+bool DesktopRelayoutTakeHappened()
+{
+    const bool happened = g_relayout_happened;
+    g_relayout_happened = false;
+    return happened;
+}
+
+void DesktopLayoutHoldBegin()
+{
+    if (DesktopLayoutHoldActive() || !FramebufferAvailable())
+    {
+        return;
+    }
+    const auto info = FramebufferGet();
+    __atomic_fetch_add(&g_layout_hold_epoch, 1u, __ATOMIC_SEQ_CST); // odd: the table is being written
+    g_layout_hold_fb_w = info.width;
+    g_layout_hold_fb_h = info.height;
+    for (u32 h = 0u; h < kMaxWindows; ++h)
+    {
+        RegisteredWindow& w = g_windows[h];
+        g_layout_hold[h] = WindowTrialHold{};
+        if (!w.alive)
+        {
+            continue;
+        }
+        // The relayout lands a running tween before it looks at the window;
+        // the hold must remember the same rectangle.
+        for (u32 step = 0u; step < 256u && w.anim_active; ++step)
+        {
+            if (!WindowAnimateStepOne(w))
+            {
+                break;
+            }
+        }
+        WindowTrialHoldTake(g_layout_hold[h], w.generation, WindowLayoutOf(w));
+    }
+    __atomic_store_n(&g_layout_hold_active, static_cast<u8>(1), __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&g_layout_hold_epoch, 1u, __ATOMIC_SEQ_CST); // even: whole, and in force
+}
+
+void DesktopLayoutHoldDrop()
+{
+    // Only the holder of CompositorLock writes the flag.
+    if (!DesktopLayoutHoldActive())
+    {
+        return;
+    }
+    // Odd before the flag goes: a reader that has one window from the hold
+    // and finds the next one no longer in it sees the epoch moved, however
+    // long this task takes to get to the last line.
+    __atomic_fetch_add(&g_layout_hold_epoch, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_layout_hold_active, static_cast<u8>(0), __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&g_layout_hold_epoch, 1u, __ATOMIC_SEQ_CST);
+}
+
+u32 DesktopLayoutHoldEpoch()
+{
+    return __atomic_load_n(&g_layout_hold_epoch, __ATOMIC_SEQ_CST);
+}
+
+bool DesktopLayoutHoldBounds(WindowHandle h, u32* x_out, u32* y_out, u32* w_out, u32* h_out)
+{
+    if (!DesktopLayoutHoldActive() || h >= kMaxWindows)
+    {
+        return false;
+    }
+    const WindowTrialHold& hold = g_layout_hold[h];
+    const RegisteredWindow& w = g_windows[h];
+    // A window opened during the trial has no earlier place.
+    if (!hold.held || !w.alive || hold.generation != w.generation)
+    {
+        return false;
+    }
+    *x_out = hold.before.rect.x;
+    *y_out = hold.before.rect.y;
+    *w_out = hold.before.rect.w;
+    *h_out = hold.before.rect.h;
+    return true;
+}
+
+bool DesktopLayoutHoldActive()
+{
+    return __atomic_load_n(&g_layout_hold_active, __ATOMIC_ACQUIRE) != 0;
+}
+
+void DesktopRelayoutAfterModeChange(u32 old_fb_w, u32 old_fb_h)
+{
+    if (!FramebufferAvailable())
+    {
+        return;
+    }
+    const auto info = FramebufferGet();
+    RelayoutDesktopForGeometry(info.width, info.height, old_fb_w, old_fb_h);
+}
+
+// Boot self-test: three scratch windows laid out for a screen twice the
+// size (one normal with a tween still running towards the far corner, one
+// maximized, one snapped to the left half), then the relayout for the
+// smaller screen. The pure geometry has its own host test
+// (test_window_refit.cpp); this is the wiring around it: tweens landed,
+// placement flags honoured, restore bounds fitted.
+void DesktopRelayoutSelfTest()
+{
+    using duetos::arch::SerialWrite;
+
+    // The live screen when there is one (so no real window is disturbed:
+    // they already fit it), else a synthetic one.
+    const auto info = FramebufferGet();
+    const bool live = FramebufferAvailable() && info.width >= 640u && info.height >= 480u;
+    const u32 new_w = live ? info.width : 1024u;
+    const u32 new_h = live ? info.height : 768u;
+    const u32 old_w = new_w * 2u;
+    const u32 old_h = new_h * 2u;
+    const SnapRect old_wa = WorkAreaRectFor(old_w, old_h);
+    const SnapRect new_wa = WorkAreaRectFor(new_w, new_h);
+
+    // Every other window gets its rectangles back afterwards: without a
+    // framebuffer the synthetic screen may be smaller than what they were
+    // laid out for.
+    struct KeptRects
+    {
+        u32 x, y, w, h, saved_x, saved_y, saved_w, saved_h;
+    };
+    static KeptRects kept[kMaxWindows];
+    for (u32 h = 0u; h < kMaxWindows; ++h)
+    {
+        const RegisteredWindow& w = g_windows[h];
+        kept[h] = KeptRects{w.chrome.x, w.chrome.y, w.chrome.w, w.chrome.h, w.saved_x, w.saved_y, w.saved_w, w.saved_h};
+    }
+    const WindowHandle saved_active = g_active_window;
+
+    WindowChrome chrome{};
+    chrome.w = 300u;
+    chrome.h = 200u;
+    chrome.title_height = 18u;
+    const WindowHandle normal = WindowRegister(chrome, "relayout-selftest-normal");
+    const WindowHandle maxed = WindowRegister(chrome, "relayout-selftest-max");
+    const WindowHandle snap = WindowRegister(chrome, "relayout-selftest-snap");
+    const bool fixtures = normal != kWindowInvalid && maxed != kWindowInvalid && snap != kWindowInvalid;
+    const char* fail_message = nullptr;
+    u32 fail_code = 0u;
+
+    if (!fixtures)
+    {
+        fail_code = 0x760u;
+        fail_message = "[desktop-relayout-selftest] FAIL could not register scratch windows";
+    }
+    else
+    {
+        const auto place = [](WindowHandle h, const SnapRect& r)
+        {
+            RegisteredWindow& w = g_windows[h];
+            // Keeps the closed scratch slot reusable (a native-raw slot
+            // retires for good, and there are only kMaxWindows of them).
+            w.ring3_generation = true;
+            w.anim_active = false;
+            w.chrome.x = r.x;
+            w.chrome.y = r.y;
+            w.chrome.w = r.w;
+            w.chrome.h = r.h;
+        };
+        // Normal: on the old screen, tweening to its far corner.
+        const SnapRect far_corner{old_wa.x + old_wa.w - 300u, old_wa.y + old_wa.h - 200u, 300u, 200u};
+        place(normal, SnapRect{old_wa.x + 40u, old_wa.y + 40u, 300u, 200u});
+        WindowAnimate(normal, far_corner.x, far_corner.y, far_corner.w, far_corner.h, kWindowAnimDefaultTicks);
+        const bool tween_started = g_windows[normal].anim_active;
+        // Maximized on the old screen; Restore would go to the far corner.
+        place(maxed, old_wa);
+        g_windows[maxed].maximized = true;
+        g_windows[maxed].snapped = false;
+        g_windows[maxed].saved_x = far_corner.x;
+        g_windows[maxed].saved_y = far_corner.y;
+        g_windows[maxed].saved_w = far_corner.w;
+        g_windows[maxed].saved_h = far_corner.h;
+        // Snapped to the left half of the old work area.
+        place(snap, SnapRect{old_wa.x, old_wa.y, old_wa.w / 2u, old_wa.h});
+        g_windows[snap].snapped = true;
+        g_windows[snap].maximized = false;
+        g_windows[snap].saved_x = far_corner.x;
+        g_windows[snap].saved_y = far_corner.y;
+        g_windows[snap].saved_w = far_corner.w;
+        g_windows[snap].saved_h = far_corner.h;
+
+        // A menu somebody waits for (a Win32 TrackPopupMenu call has no
+        // timeout) is open across the change. The relayout closes it, and
+        // the menu must tell the waiter, once.
+        static constinit u32 s_waited_menu_cancels = 0;
+        static const MenuItem kWaitedMenu[] = {{"relayout-selftest", 1u, 0u, nullptr, 0u}};
+        constexpr u32 kWaitedMenuCtx = 0x52454C59u; // 'RELY'
+        s_waited_menu_cancels = 0;
+        MenuOpen(kWaitedMenu, 1u, 8u, 8u, kWaitedMenuCtx);
+        const bool waited_menu_open = MenuIsOpen();
+        MenuSetCancelNotify(
+            [](u32 context)
+            {
+                if (context == kWaitedMenuCtx)
+                {
+                    ++s_waited_menu_cancels;
+                }
+            });
+
+        RelayoutDesktopForGeometry(new_w, new_h, old_w, old_h);
+        const bool waited_menu_told = !waited_menu_open || (s_waited_menu_cancels == 1u && !MenuIsOpen());
+        if (waited_menu_open)
+        {
+            SerialWrite("[desktop-relayout-selftest] waited-menu leg ran\n");
+        }
+
+        const auto inside = [&new_wa](u32 x, u32 y, u32 w, u32 h)
+        {
+            return x >= new_wa.x && y >= new_wa.y && static_cast<u64>(x) + w <= static_cast<u64>(new_wa.x) + new_wa.w &&
+                   static_cast<u64>(y) + h <= static_cast<u64>(new_wa.y) + new_wa.h;
+        };
+        const WindowChrome& n = g_windows[normal].chrome;
+        const WindowChrome& m = g_windows[maxed].chrome;
+        const WindowChrome& sn = g_windows[snap].chrome;
+        if (!tween_started)
+        {
+            fail_code = 0x761u;
+            fail_message = "[desktop-relayout-selftest] FAIL fixture: the tween did not start";
+        }
+        else if (g_windows[normal].anim_active || g_windows[maxed].anim_active || g_windows[snap].anim_active)
+        {
+            fail_code = 0x762u;
+            fail_message = "[desktop-relayout-selftest] FAIL a tween for the old screen is still running";
+        }
+        else if (!inside(n.x, n.y, n.w, n.h) || n.w != 300u || n.h != 200u)
+        {
+            fail_code = 0x763u;
+            fail_message = "[desktop-relayout-selftest] FAIL normal window not moved into the work area at its size";
+        }
+        else if (m.x != new_wa.x || m.y != new_wa.y || m.w != new_wa.w || m.h != new_wa.h ||
+                 !g_windows[maxed].maximized)
+        {
+            fail_code = 0x764u;
+            fail_message = "[desktop-relayout-selftest] FAIL maximized window does not fill the new work area";
+        }
+        else if (!inside(g_windows[maxed].saved_x, g_windows[maxed].saved_y, g_windows[maxed].saved_w,
+                         g_windows[maxed].saved_h) ||
+                 !inside(g_windows[snap].saved_x, g_windows[snap].saved_y, g_windows[snap].saved_w,
+                         g_windows[snap].saved_h))
+        {
+            fail_code = 0x765u;
+            fail_message = "[desktop-relayout-selftest] FAIL restore bounds left outside the new work area";
+        }
+        else if (sn.x != new_wa.x || sn.y != new_wa.y || sn.h != new_wa.h || sn.w + 1u < new_wa.w / 2u ||
+                 sn.w > new_wa.w / 2u + 1u || !g_windows[snap].snapped)
+        {
+            fail_code = 0x766u;
+            fail_message = "[desktop-relayout-selftest] FAIL snapped window lost its half of the work area";
+        }
+        else if (!waited_menu_told)
+        {
+            fail_code = 0x767u;
+            fail_message = "[desktop-relayout-selftest] FAIL the relayout closed a menu and its waiter was not told";
+        }
+    }
+
+    const WindowHandle scratch[] = {normal, maxed, snap};
+    for (const WindowHandle h : scratch)
+    {
+        if (WindowValid(h))
+        {
+            g_windows[h].ring3_generation = true;
+            WindowClose(h);
+        }
+    }
+    for (u32 h = 0u; h < kMaxWindows; ++h)
+    {
+        if (h == normal || h == maxed || h == snap)
+        {
+            continue;
+        }
+        RegisteredWindow& w = g_windows[h];
+        w.chrome.x = kept[h].x;
+        w.chrome.y = kept[h].y;
+        w.chrome.w = kept[h].w;
+        w.chrome.h = kept[h].h;
+        w.saved_x = kept[h].saved_x;
+        w.saved_y = kept[h].saved_y;
+        w.saved_w = kept[h].saved_w;
+        w.saved_h = kept[h].saved_h;
+    }
+    g_active_window = saved_active;
+
+    if (fail_message != nullptr)
+    {
+        SerialWrite(fail_message);
+        SerialWrite("\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, fail_code);
+        return;
+    }
+    SerialWrite(live ? "[desktop-relayout-selftest] PASS (live geometry)\n"
+                     : "[desktop-relayout-selftest] PASS (synthetic 1024x768)\n");
+}
+
+gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_frame_lost)
+{
+    const auto before = FramebufferGet();
+    const gpu::DisplaySetModeResult result = gpu::DisplaySetModeDetailed(width, height);
+    // Compared against the live framebuffer, not derived from `result`: a
+    // failed switch can still end on another geometry than it started on.
+    const auto after = FramebufferGet();
+    const bool changed = after.width != before.width || after.height != before.height;
+    if (changed)
+    {
+        // Black until somebody paints, whoever that is and whenever: a new
+        // virtio-gpu backing holds whatever its frames held, and other
+        // adapters may keep the old picture, now at the wrong pitch. (Bochs
+        // clears its memory with the switch.) The compose buffers are gone,
+        // so this goes to the live surface.
+        FramebufferClear(0x00000000u);
+        FramebufferPresent();
+        DesktopRelayoutAfterModeChange(before.width, before.height);
+    }
+    if (out_frame_lost != nullptr)
+    {
+        *out_frame_lost = changed || result == gpu::DisplaySetModeResult::kRecoveredPrior ||
+                          result == gpu::DisplaySetModeResult::kFailedFrameLost;
+    }
+    return result;
+}
+
 void DesktopSetActiveWorkspace(u32 ws)
 {
     if (ws >= kBspMaxWorkspaces)
@@ -6493,6 +7499,19 @@ void DesktopSnapGridUpdateHover(u32 cx, u32 cy)
                                                     g_snap_popover.btn_h, fb_w, fb_h);
     const SnapGridPopoverLayout lay = ComputeSnapGridCellRects(pop);
     g_snap_popover.hover_cell = HitTestSnapGridPopover(lay, cx, cy);
+}
+
+bool DesktopSnapGridContains(u32 cx, u32 cy)
+{
+    if (!DesktopSnapGridIsOpen())
+    {
+        return false;
+    }
+    const auto info = FramebufferGet();
+    const SnapRect pop = ComputeSnapGridPopoverRect(g_snap_popover.btn_x, g_snap_popover.btn_y, g_snap_popover.btn_w,
+                                                    g_snap_popover.btn_h, info.width ? info.width : 1024u,
+                                                    info.height ? info.height : 768u);
+    return cx >= pop.x && cx < pop.x + pop.w && cy >= pop.y && cy < pop.y + pop.h;
 }
 
 bool DesktopSnapGridHandleClick(u32 cx, u32 cy)

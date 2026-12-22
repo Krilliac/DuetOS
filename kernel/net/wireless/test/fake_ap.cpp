@@ -364,6 +364,7 @@ u32 FakeApBuildAssocResponse(FakeAp* ap, const u8 sta_mac[6], u8* out, u32 cap)
     IncrementReplay(ap->replay_counter);
     CopyBytes(f.replay_counter, ap->replay_counter, 8);
     CopyBytes(f.key_nonce, ap->anonce, 32);
+    CopyBytes(f.key_rsc, ap->gtk_rsc, kEapolRscBytes);
     f.key_data = wrapped_kd;
     f.key_data_len = static_cast<u16>(kd + 8u);
 

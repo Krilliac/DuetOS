@@ -13,6 +13,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <thread>
 
 namespace duetos::net
@@ -402,9 +403,8 @@ int main()
     InsertPeer(dns_server, 53);
     InsertPeer(ntp_server, 123);
 
-    // Two same-generation queries may supersede each other, but their
-    // receipts must never alias. Deliver the responses in the hostile order:
-    // old after new publication, then current.
+    // Two same-generation queries run side by side and their receipts must
+    // never alias. Deliver the responses one by one: each decides only its own.
     DnsQueryReceipt obsolete_dns_receipt = kInvalidDnsQueryReceipt;
     assert(NetDnsQueryA(0, dns_server, "old.smp.example", &obsolete_dns_receipt));
     OutboundDatagram obsolete_dns{};
@@ -414,11 +414,12 @@ int main()
     OutboundDatagram current_dns{};
     assert(PopDatagram(tx_context, current_dns, std::chrono::seconds(10)));
     assert(obsolete_dns_receipt.transaction != current_dns_receipt.transaction);
-    DispatchDnsResponse(obsolete_dns);
-    assert(!NetDnsResultRead(obsolete_dns_receipt).resolved);
-    assert(!NetDnsResultRead(current_dns_receipt).resolved);
+    assert(obsolete_dns.src_port != current_dns.src_port);
     DispatchDnsResponse(current_dns);
     assert(!NetDnsResultRead(obsolete_dns_receipt).resolved);
+    assert(NetDnsResultRead(current_dns_receipt).resolved);
+    DispatchDnsResponse(obsolete_dns);
+    assert(NetDnsResultRead(obsolete_dns_receipt).resolved);
     assert(NetDnsResultRead(current_dns_receipt).resolved);
 
     NtpQueryReceipt obsolete_ntp_receipt = kInvalidNtpQueryReceipt;
@@ -664,7 +665,7 @@ int main()
                 (void)NetDnsResultRead(kInvalidDnsQueryReceipt);
                 (void)NetNtpResultRead();
                 assert(!NetDnsResultRead(stale_dns_receipt).resolved);
-                assert(!NetDnsResultRead(obsolete_dns_receipt).resolved);
+                (void)NetDnsResultRead(obsolete_dns_receipt); // answered; its slot may be reused at any time
                 assert(!NetNtpResultRead(stale_ntp_receipt).synced);
                 assert(!NetNtpResultRead(obsolete_ntp_receipt).synced);
                 (void)firewall::FwDefaultPolicy(firewall::Direction::Ingress);
@@ -682,7 +683,9 @@ int main()
     for (u32 iteration = 0; iteration < 48; ++iteration)
     {
         // Other threads read the old result while this task publishes a new
-        // transaction and the responder commits from the RX side.
+        // transaction and the responder commits from the RX side. The lease
+        // below empties the answer cache, so every round sends its own query
+        // (the response count at the end relies on it).
         DnsQueryReceipt dns_receipt = kInvalidDnsQueryReceipt;
         assert(NetDnsQueryA(0, dns_server, "smp.example", &dns_receipt));
         assert(WaitUntil(
@@ -730,14 +733,58 @@ int main()
     firewall_admin.join();
     firewall_evaluator.join();
     result_reader.join();
+    const u64 counted_dns_responses = g_dns_responses.load(std::memory_order_relaxed);
+
+    // Lookups are started, joined, answered, flushed and given up on several CPUs at once, by two threads of one
+    // process among others. Whoever waits is told something, and at the end no place is still taken.
+    const auto dns_client = [&](u64 owner, u32 seed)
+    {
+        const char* const names[] = {"one.example", "two.example", "three.example"};
+        for (u32 i = 0; i < 400; ++i)
+        {
+            DnsQueryReceipt receipt = kInvalidDnsQueryReceipt;
+            const DnsQueryHold hold(receipt);
+            if (!NetDnsQueryA(0, dns_server, names[(i + seed) % 3], owner, &receipt))
+            {
+                assert(!DnsQueryReceiptIsValid(receipt));
+                std::this_thread::yield();
+                continue;
+            }
+            if (((i * 7 + seed) & 3) != 0)
+                assert(WaitUntil(
+                    [&receipt]
+                    {
+                        const DnsResult result = NetDnsResultRead(receipt);
+                        return result.resolved || result.superseded;
+                    }));
+            if ((i & 7) == 0)
+                NetDnsCacheFlush();
+        }
+    };
+    std::thread dns_clients[] = {std::thread(dns_client, 41, 0), std::thread(dns_client, 41, 1),
+                                 std::thread(dns_client, 42, 2), std::thread(dns_client, kDnsOwnerKernel, 3)};
+    for (std::thread& client : dns_clients)
+        client.join();
 
     responder_stop.store(true, std::memory_order_release);
     tx_context.ready.notify_all();
     responder.join();
 
+    NetDnsCacheFlush();
+    DnsQueryReceipt last_dns[6];
+    for (u32 i = 0; i < 6; ++i)
+    {
+        const std::string name = "last" + std::to_string(i) + ".example";
+        last_dns[i] = kInvalidDnsQueryReceipt;
+        const bool asked = NetDnsQueryA(0, dns_server, name.c_str(), 43 + (i % 2), &last_dns[i]);
+        assert(asked);
+    }
+    for (DnsQueryReceipt& receipt : last_dns)
+        NetDnsQueryCancel(&receipt);
+
     assert(NetUdpBindRx(kStressPort, nullptr));
     assert(g_stress_rx_calls.load(std::memory_order_relaxed) != 0);
-    assert(g_dns_responses.load(std::memory_order_relaxed) == 51);
+    assert(counted_dns_responses == 51);
     assert(g_ntp_responses.load(std::memory_order_relaxed) == 51);
     assert(g_dhcp_offers.load(std::memory_order_relaxed) == 54);
     assert(g_dhcp_acks.load(std::memory_order_relaxed) == 54);

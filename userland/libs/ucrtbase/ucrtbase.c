@@ -24,6 +24,8 @@
 typedef unsigned int UINT;
 typedef unsigned long long size_t;
 
+#include "../kernel32/kernel32_wpath.h"
+
 #define UCRT_NORETURN __attribute__((noreturn))
 #define DUET_USER_TRAP_UNREACHABLE()                                                                                   \
     do                                                                                                                 \
@@ -119,16 +121,25 @@ __declspec(dllexport) void _aligned_free(void* ptr)
  * Terminators (noreturn)
  * ------------------------------------------------------------------ */
 
+#ifndef DUETOS_UCRTBASE_HOST_TEST
+#include "../common/duet_process_exit.h"
+
+/* SYS_PROCESS_TERMINATE on the current process: ends every thread and makes
+ * `code` the process exit code. SYS_EXIT would end only the calling thread. */
+static UCRT_NORETURN void ucrt_sys_process_exit(unsigned int code)
+{
+    duet_process_fatal_exit(code);
+}
+#endif /* !DUETOS_UCRTBASE_HOST_TEST */
+
 __declspec(dllexport) UCRT_NORETURN void exit(int code)
 {
-    __asm__ volatile("int $0x80" : : "a"((long)0) /* SYS_EXIT */, "D"((long)code));
-    DUET_USER_TRAP_UNREACHABLE();
+    ucrt_sys_process_exit((unsigned int)code);
 }
 
 __declspec(dllexport) UCRT_NORETURN void _exit(int code)
 {
-    __asm__ volatile("int $0x80" : : "a"((long)0) /* SYS_EXIT */, "D"((long)code));
-    DUET_USER_TRAP_UNREACHABLE();
+    ucrt_sys_process_exit((unsigned int)code);
 }
 
 /* ------------------------------------------------------------------
@@ -494,23 +505,19 @@ __declspec(dllexport) atoi_ulong strtoul(const char* s, char** endptr, int base)
  * C++ runtime helpers
  *
  * terminate() / _invalid_parameter_noinfo_noreturn() — the
- * C++ runtime's abort paths. Both map to SYS_EXIT with a
+ * C++ runtime's abort paths. Both end the whole process with a
  * distinguishing exit code.
  * ------------------------------------------------------------------ */
 
 __declspec(dllexport) UCRT_NORETURN void terminate(void)
 {
     /* MSVC's convention: exit code 3 after abort-signal. */
-    __asm__ volatile("int $0x80" : : "a"((long long)0) /* SYS_EXIT */, "D"((long long)3));
-    DUET_USER_TRAP_UNREACHABLE();
+    ucrt_sys_process_exit(3u);
 }
 
 __declspec(dllexport) UCRT_NORETURN void _invalid_parameter_noinfo_noreturn(void)
 {
-    __asm__ volatile("int $0x80"
-                     :
-                     : "a"((long long)0) /* SYS_EXIT */, "D"((long long)0xC000000D)); /* STATUS_INVALID_PARAMETER */
-    DUET_USER_TRAP_UNREACHABLE();
+    ucrt_sys_process_exit(0xC000000Du); /* STATUS_INVALID_PARAMETER */
 }
 
 /* ------------------------------------------------------------------
@@ -792,14 +799,14 @@ static int vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, int wide_
             if (width < 0)
             {
                 left = 1;
-                width = -width;
+                width = (int)(0u - (unsigned)width);
             }
             ++fmt;
         }
         else
         {
             while (*fmt >= '0' && *fmt <= '9')
-                width = width * 10 + (*fmt++ - '0');
+                width = width < 100000000 ? width * 10 + (*fmt++ - '0') : (++fmt, width);
         }
         /* Precision (optional '.N' or '.*'). */
         int prec = -1;
@@ -809,13 +816,15 @@ static int vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, int wide_
             if (*fmt == '*')
             {
                 prec = va_arg_ptr(ap, int);
+                if (prec > 100000000)
+                    prec = 100000000; /* more digits than any field holds; the padding below stays in range */
                 ++fmt;
             }
             else
             {
                 prec = 0;
                 while (*fmt >= '0' && *fmt <= '9')
-                    prec = prec * 10 + (*fmt++ - '0');
+                    prec = prec < 100000000 ? prec * 10 + (*fmt++ - '0') : (++fmt, prec);
             }
         }
         /* Length modifier:
@@ -838,6 +847,11 @@ static int vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, int wide_
             {
                 mod = 3;
             }
+        }
+        else if (*fmt == 'w')
+        {
+            mod = 1;
+            ++fmt;
         }
         else if (*fmt == 'l')
         {
@@ -895,12 +909,12 @@ static int vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, int wide_
              *   narrow fmt: %s/%hs = char*, %ls/%S = wchar_t*
              *   wide fmt:   %s/%ls = wchar_t*, %hs/%S = char* */
             int is_wide_arg = 0;
-            if (spec == 'S')
-                is_wide_arg = !wide_fmt;
-            else if (mod == 1)
+            if (mod == 1)
                 is_wide_arg = 1;
             else if (mod == 4)
                 is_wide_arg = 0;
+            else if (spec == 'S')
+                is_wide_arg = !wide_fmt;
             else
                 is_wide_arg = wide_fmt;
 
@@ -922,7 +936,7 @@ static int vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, int wide_
                 else
                 {
                     size_t n = 0;
-                    while (ws[n] && (prec < 0 || (int)n < prec))
+                    while ((prec < 0 || (int)n < prec) && ws[n])
                         ++n;
                     if (!left)
                         emit_pad(buf, cap, &pos, width, (int)n, pad);
@@ -937,7 +951,7 @@ static int vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, int wide_
                 if (!s)
                     s = "(null)";
                 size_t n = 0;
-                while (s[n] && (prec < 0 || (int)n < prec))
+                while ((prec < 0 || (int)n < prec) && s[n])
                     ++n;
                 if (!left)
                     emit_pad(buf, cap, &pos, width, (int)n, pad);
@@ -1244,7 +1258,7 @@ __declspec(dllexport) int puts(const char* s)
     size_t n = 0;
     while (s[n])
         ++n;
-    sys_write_bytes(s, n);
+    sys_write_chunked(s, n);
     sys_write_bytes("\n", 1);
     return (int)n + 1;
 }
@@ -1519,7 +1533,12 @@ static long long ucrt_norm_path(const char* in, char* out, int cap, int* is_rel_
     return (long long)o;
 }
 
-static long long ucrt_open_or_create_path(const char* path, int want_create, int want_trunc, int want_append)
+#define UCRT_OPEN_EXISTS (-2LL)
+
+/* want_excl (_O_CREAT | _O_EXCL) refuses a name that exists already with
+ * UCRT_OPEN_EXISTS; any other failure is -1. */
+static long long ucrt_open_or_create_path(const char* path, int want_create, int want_trunc, int want_append,
+                                          int want_excl)
 {
     char norm[256];
     int rel = 0;
@@ -1541,10 +1560,13 @@ static long long ucrt_open_or_create_path(const char* path, int want_create, int
     long long h = ucrt_sys_open_raw(norm, n);
     if (h < 0 && has_disk_path)
         h = ucrt_sys_open_raw(disk_path, n + 8);
-    if (!want_create)
-        return h;
     if (h >= 0)
     {
+        if (want_excl)
+        {
+            (void)ucrt_sys_close_raw(h);
+            return UCRT_OPEN_EXISTS;
+        }
         if (want_trunc)
         {
             /* Truncate in place on the already-resolved handle without unlinking. */
@@ -1560,6 +1582,8 @@ static long long ucrt_open_or_create_path(const char* path, int want_create, int
             (void)ucrt_sys_seek_raw(h, 0, 2);
         return h;
     }
+    if (!want_create)
+        return -1;
     long long created = ucrt_sys_create_raw(norm, n);
     if (!duetos_is_file_handle(created) && has_disk_path)
         created = ucrt_sys_create_raw(disk_path, n + 8);
@@ -1590,7 +1614,7 @@ __declspec(dllexport) FILE* fopen(const char* path, const char* mode)
             }
         }
     }
-    long long rv = ucrt_open_or_create_path(path, want_create, want_trunc, want_append);
+    long long rv = ucrt_open_or_create_path(path, want_create, want_trunc, want_append, 0);
     if (!duetos_is_file_handle(rv))
     {
         ucrt_set_errno(2 /* ENOENT */, 2u /* ERROR_FILE_NOT_FOUND */);
@@ -1600,6 +1624,18 @@ __declspec(dllexport) FILE* fopen(const char* path, const char* mode)
 }
 
 typedef unsigned short _ucrt_wchar_t;
+
+/* Narrows a wide name with kernel32's rule. A name with no byte form, or one
+ * that does not fit, is refused with ENOENT: a masked or cut name would open,
+ * and with "w" empty, another file. */
+static int ucrt_narrow_path(const _ucrt_wchar_t* path, char* out, int cap)
+{
+    if (Win32WidePathToNarrow(path, out, cap) >= 0)
+        return 1;
+    ucrt_set_errno(2 /* ENOENT */, 123u /* ERROR_INVALID_NAME */);
+    return 0;
+}
+
 __declspec(dllexport) FILE* _wfopen(const _ucrt_wchar_t* path, const _ucrt_wchar_t* mode)
 {
     if (!path)
@@ -1609,13 +1645,8 @@ __declspec(dllexport) FILE* _wfopen(const _ucrt_wchar_t* path, const _ucrt_wchar
     }
     char ascii[512];
     char amode[16];
-    long long n = 0;
-    while (n < 511 && path[n])
-    {
-        ascii[n] = (char)(path[n] & 0xFF);
-        ++n;
-    }
-    ascii[n] = 0;
+    if (!ucrt_narrow_path(path, ascii, (int)sizeof(ascii)))
+        return (FILE*)0;
     int m = 0;
     if (mode)
     {
@@ -1680,7 +1711,7 @@ __declspec(dllexport) size_t fwrite(const void* ptr, size_t sz, size_t nmemb, FI
      * which the kernel sinks at the serial console. */
     if (ucrt_is_std_out(f->handle) || ucrt_is_std_err(f->handle))
     {
-        sys_write_bytes((const char*)ptr, total);
+        sys_write_chunked((const char*)ptr, total);
         return nmemb;
     }
     /* Real opaque file handle — route to
@@ -3062,9 +3093,16 @@ __declspec(dllexport) int _open(const char* path, int oflag, ...)
         return -1;
     }
     int want_create = (oflag & 0x0100) != 0; /* _O_CREAT */
-    int want_trunc = (oflag & 0x0200) != 0;  /* _O_TRUNC */
-    int want_append = (oflag & 0x0008) != 0; /* _O_APPEND */
-    long long h = ucrt_open_or_create_path(path, want_create, want_trunc, want_append);
+    /* _O_TRUNC, only with write access. */
+    int want_trunc = (oflag & 0x0200) != 0 && (oflag & 0x0003) != 0;
+    int want_append = (oflag & 0x0008) != 0;              /* _O_APPEND */
+    int want_excl = want_create && (oflag & 0x0400) != 0; /* _O_EXCL */
+    long long h = ucrt_open_or_create_path(path, want_create, want_trunc, want_append, want_excl);
+    if (h == UCRT_OPEN_EXISTS)
+    {
+        ucrt_set_errno(17 /* EEXIST */, 80u /* ERROR_FILE_EXISTS */);
+        return -1;
+    }
     if (!duetos_is_file_handle(h))
     {
         ucrt_set_errno(2 /* ENOENT */, 2u /* ERROR_FILE_NOT_FOUND */);
@@ -3081,13 +3119,8 @@ __declspec(dllexport) int _wopen(const _ucrt_wchar_t* path, int oflag, ...)
         return -1;
     }
     char ascii[512];
-    int i = 0;
-    while (i < 511 && path[i])
-    {
-        ascii[i] = (char)(path[i] & 0xFF);
-        ++i;
-    }
-    ascii[i] = 0;
+    if (!ucrt_narrow_path(path, ascii, (int)sizeof(ascii)))
+        return -1;
     return _open(ascii, oflag);
 }
 
@@ -3126,7 +3159,7 @@ __declspec(dllexport) int _write(int fd, const void* buf, unsigned int count)
         return -1;
     if (fd == 1 || fd == 2)
     {
-        sys_write_bytes((const char*)buf, count);
+        sys_write_chunked((const char*)buf, count);
         return (int)count;
     }
     long long h = ucrt_fd_to_handle(fd);
@@ -4256,6 +4289,7 @@ __declspec(dllexport) char* _ctime64(const long long* timer)
 }
 
 #include "../common/crt_strftime.h"
+#include "../common/duet_strtod.h"
 
 __declspec(dllexport) size_t strftime(char* str, size_t maxsize, const char* fmt, const struct ucrt_tm* tm)
 {
@@ -4679,13 +4713,8 @@ __declspec(dllexport) int _wstat64i32(const _ucrt_wchar_t* path, struct ucrt_sta
         return -1;
     }
     char ascii[512];
-    int i = 0;
-    while (i < 511 && path[i])
-    {
-        ascii[i] = (char)(path[i] & 0xFFu);
-        ++i;
-    }
-    ascii[i] = 0;
+    if (!ucrt_narrow_path(path, ascii, (int)sizeof(ascii)))
+        return -1;
     return _stat64i32(ascii, st);
 }
 
@@ -5237,8 +5266,7 @@ __declspec(dllexport) float fmaf(float x, float y, float z)
 
 __declspec(dllexport) UCRT_NORETURN void abort(void)
 {
-    __asm__ volatile("int $0x80" : : "a"((long long)0) /* SYS_EXIT */, "D"((long long)3));
-    DUET_USER_TRAP_UNREACHABLE();
+    ucrt_sys_process_exit(3u);
 }
 
 __declspec(dllexport) _ucrt_wchar_t* _wgetenv(const _ucrt_wchar_t* name)
@@ -5478,6 +5506,7 @@ __declspec(dllexport) unsigned long long _strtoui64(const char* s, char** endptr
     return strtoull(s, endptr, base);
 }
 
+/* Correctly rounded conversion lives in common/duet_strtod.h. */
 __declspec(dllexport) double strtod(const char* s, char** endptr)
 {
     if (!s)
@@ -5486,78 +5515,26 @@ __declspec(dllexport) double strtod(const char* s, char** endptr)
             *endptr = (char*)0;
         return 0.0;
     }
-    const char* p = s;
-    while (is_space((unsigned char)*p))
-        ++p;
-    int neg = 0;
-    if (*p == '-')
-    {
-        neg = 1;
-        ++p;
-    }
-    else if (*p == '+')
-        ++p;
-    double val = 0.0;
-    int any = 0;
-    while (*p >= '0' && *p <= '9')
-    {
-        val = val * 10.0 + (double)(*p - '0');
-        ++p;
-        any = 1;
-    }
-    if (*p == '.')
-    {
-        ++p;
-        double frac = 0.1;
-        while (*p >= '0' && *p <= '9')
-        {
-            val += (double)(*p - '0') * frac;
-            frac *= 0.1;
-            ++p;
-            any = 1;
-        }
-    }
-    if (!any)
-    {
-        if (endptr)
-            *endptr = (char*)s;
-        return 0.0;
-    }
-    if (*p == 'e' || *p == 'E')
-    {
-        const char* ep = p + 1;
-        int eneg = 0;
-        if (*ep == '-')
-        {
-            eneg = 1;
-            ++ep;
-        }
-        else if (*ep == '+')
-            ++ep;
-        int eval = 0;
-        int eany = 0;
-        while (*ep >= '0' && *ep <= '9')
-        {
-            if (eval < 400)
-                eval = eval * 10 + (*ep - '0');
-            ++ep;
-            eany = 1;
-        }
-        if (eany)
-        {
-            p = ep;
-            if (eval > 0)
-                val *= duet_m_pow(10.0, eneg ? -(double)eval : (double)eval);
-        }
-    }
-    if (endptr)
-        *endptr = (char*)p;
-    return neg ? -val : val;
+    int range = 0;
+    const double r = duet_strtod(s, endptr, &range);
+    if (range)
+        ucrt_set_errno(34 /* ERANGE */, 0u);
+    return r;
 }
 
 __declspec(dllexport) float strtof(const char* s, char** endptr)
 {
-    return (float)strtod(s, endptr);
+    if (!s)
+    {
+        if (endptr)
+            *endptr = (char*)0;
+        return 0.0f;
+    }
+    int range = 0;
+    const float r = duet_strtof(s, endptr, &range);
+    if (range)
+        ucrt_set_errno(34 /* ERANGE */, 0u);
+    return r;
 }
 
 __declspec(dllexport) double wcstod(const _ucrt_wchar_t* s, _ucrt_wchar_t** endptr)
@@ -5568,18 +5545,10 @@ __declspec(dllexport) double wcstod(const _ucrt_wchar_t* s, _ucrt_wchar_t** endp
             *endptr = (_ucrt_wchar_t*)0;
         return 0.0;
     }
-    char narrow[128];
-    int i = 0;
-    while (s[i] && i + 1 < (int)sizeof(narrow))
-    {
-        narrow[i] = (s[i] < 0x80u) ? (char)s[i] : ' ';
-        ++i;
-    }
-    narrow[i] = 0;
-    char* nend = (char*)0;
-    double r = strtod(narrow, &nend);
-    if (endptr)
-        *endptr = (_ucrt_wchar_t*)(s + (nend ? (size_t)(nend - narrow) : 0));
+    int range = 0;
+    const double r = duet_wcstod((const unsigned short*)s, (unsigned short**)endptr, &range);
+    if (range)
+        ucrt_set_errno(34 /* ERANGE */, 0u);
     return r;
 }
 
@@ -5956,13 +5925,8 @@ __declspec(dllexport) int _wstat64(const _ucrt_wchar_t* path, struct ucrt_stat64
         return -1;
     }
     char ascii[512];
-    int i = 0;
-    while (i < 511 && path[i])
-    {
-        ascii[i] = (char)(path[i] & 0xFFu);
-        ++i;
-    }
-    ascii[i] = 0;
+    if (!ucrt_narrow_path(path, ascii, (int)sizeof(ascii)))
+        return -1;
     return _stat64(ascii, st);
 }
 

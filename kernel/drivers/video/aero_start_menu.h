@@ -18,7 +18,7 @@
  *                 Calculator, Settings, SysMon, Help) + Recent/Open docs list.
  *   - Right rail: ABI filter chips (All / DUET / PE64 / ELF) + All Installed
  *                 Apps scrollable list with color-coded ABI badges.
- *   - Footer    : User badge (`nathan@duet`) + Lock / Restart / S3 Sleep /
+ *   - Footer    : User badge (the signed-in name) + Lock / Restart / S3 Sleep /
  *                 Shutdown power actions.
  *
  * Context: kernel renderer runs under CompositorLock; pure state is lock-free.
@@ -325,10 +325,10 @@ struct AeroStartMenuLayout
     const u32 btn_h = 24u;
     const u32 btn_y = footer_y + (kFooterH - btn_h) / 2u;
     constexpr u32 kBtnGap = 5u;
-    constexpr u32 kShutW = 66u;
-    constexpr u32 kSleepW = 60u;
-    constexpr u32 kRestartW = 58u;
-    constexpr u32 kLockW = 46u;
+    constexpr u32 kShutW = 74u;
+    constexpr u32 kSleepW = 64u;
+    constexpr u32 kRestartW = 62u;
+    constexpr u32 kLockW = 48u;
 
     u32 rx = panel_x + panel_w - kPad;
     if (rx >= kShutW)
@@ -437,33 +437,33 @@ class AeroStartMenuState
         pending_action_ = {};
         if (user_label_[0] == '\0')
         {
-            detail::AeroStartCopyStr(user_label_, kAeroStartLabelCap, "nathan@duet");
+            detail::AeroStartCopyStr(user_label_, kAeroStartLabelCap, "user");
         }
 
         // Built-in DUET native apps (all ThemeRole entries + system utilities).
-        AddInstalledRoleApp("Terminal", "shell console cli prompt", 17u, kAeroStartAbiDuet, true);
-        AddInstalledRoleApp("Files", "explorer duetfs disk ramfs", 4u, kAeroStartAbiDuet, true);
-        AddInstalledRoleApp("Browser", "web http html internet", 11u, kAeroStartAbiDuet, true);
-        AddInstalledRoleApp("Editor", "notes notepad text write", 1u, kAeroStartAbiDuet, true);
-        AddInstalledRoleApp("Calculator", "calc math arithmetic", 0u, kAeroStartAbiDuet, true);
-        AddInstalledRoleApp("Settings", "appearance theme aero style", 7u, kAeroStartAbiDuet, true);
-        AddInstalledRoleApp("SysMon", "system monitor cpu ram", 14u, kAeroStartAbiDuet, true);
-        AddInstalledRoleApp("Help", "manual shortcuts guide", 10u, kAeroStartAbiDuet, true);
-        AddInstalledRoleApp("Task Manager", "processes kill cpu tasks", 2u, kAeroStartAbiDuet, false);
-        AddInstalledRoleApp("Kernel Log", "klog dmesg diagnostics", 3u, kAeroStartAbiDuet, false);
-        AddInstalledRoleApp("Clock", "time stopwatch alarm", 5u, kAeroStartAbiDuet, false);
-        AddInstalledRoleApp("GFX Demo", "vulkan graphics 3d", 6u, kAeroStartAbiDuet, false);
-        AddInstalledRoleApp("Image Viewer", "photo png bmp viewer", 8u, kAeroStartAbiDuet, false);
-        AddInstalledRoleApp("Calendar", "date month schedule", 12u, kAeroStartAbiDuet, false);
-        AddInstalledRoleApp("Hex Viewer", "binary hex inspector", 15u, kAeroStartAbiDuet, false);
-        AddInstalledRoleApp("Character Map", "unicode glyphs font", 16u, kAeroStartAbiDuet, false);
-        AddInstalledMenuApp("Network Status", "net dhcp ethernet wg0", 60u, kAeroStartAbiDuet);
-        AddInstalledMenuApp("Device Manager", "pci usb virtio acpi", 61u, kAeroStartAbiDuet);
-        AddInstalledMenuApp("Firewall", "wireguard security rules", 62u, kAeroStartAbiDuet);
-        AddInstalledMenuApp("Kernel Debugger", "dbg inspect registers", 63u, kAeroStartAbiDuet);
+        AddInstalledRoleApp("Terminal", "shell console cli prompt cmd term bash", 17u, kAeroStartAbiDuet, true);
+        AddInstalledRoleApp("Files", "explorer duetfs disk ramfs file manager folder", 4u, kAeroStartAbiDuet, true);
+        AddInstalledRoleApp("Browser", "web http html internet surf", 11u, kAeroStartAbiDuet, true);
+        AddInstalledRoleApp("Editor", "notes notepad text write memo", 1u, kAeroStartAbiDuet, true);
+        AddInstalledRoleApp("Calculator", "calc math arithmetic numbers", 0u, kAeroStartAbiDuet, true);
+        AddInstalledRoleApp("Settings", "appearance theme aero style prefs config", 7u, kAeroStartAbiDuet, true);
+        AddInstalledRoleApp("SysMon", "system monitor cpu ram perf stats", 14u, kAeroStartAbiDuet, true);
+        AddInstalledRoleApp("Help", "manual shortcuts guide docs keys", 10u, kAeroStartAbiDuet, true);
+        AddInstalledRoleApp("Task Manager", "processes kill cpu tasks taskman", 2u, kAeroStartAbiDuet, false);
+        AddInstalledRoleApp("Kernel Log", "klog dmesg diagnostics log", 3u, kAeroStartAbiDuet, false);
+        AddInstalledRoleApp("Clock", "time stopwatch alarm timer watch", 5u, kAeroStartAbiDuet, false);
+        AddInstalledRoleApp("GFX Demo", "vulkan graphics 3d benchmark", 6u, kAeroStartAbiDuet, false);
+        AddInstalledRoleApp("Image Viewer", "photo png bmp viewer picture", 8u, kAeroStartAbiDuet, false);
+        AddInstalledRoleApp("Calendar", "date month schedule events", 12u, kAeroStartAbiDuet, false);
+        AddInstalledRoleApp("Hex Viewer", "binary hex inspector dump", 15u, kAeroStartAbiDuet, false);
+        AddInstalledRoleApp("Character Map", "unicode glyphs font charmap", 16u, kAeroStartAbiDuet, false);
+        AddInstalledMenuApp("Network Status", "net dhcp ethernet wg0 ip wifi", 60u, kAeroStartAbiDuet);
+        AddInstalledMenuApp("Device Manager", "pci usb virtio acpi hardware", 61u, kAeroStartAbiDuet);
+        AddInstalledMenuApp("Firewall", "wireguard security rules ports", 62u, kAeroStartAbiDuet);
+        AddInstalledMenuApp("Kernel Debugger", "dbg inspect registers memory", 63u, kAeroStartAbiDuet);
         // 51 = core::kMenuActionToggleOsk (menu_dispatch.h); this header is
         // freestanding, so the id is repeated here.
-        AddInstalledMenuApp("On-Screen Keyboard", "osk touch accessibility virtual keys", 51u, kAeroStartAbiDuet);
+        AddInstalledMenuApp("On-Screen Keyboard", "osk touch a11y keyboard virtual keys", 51u, kAeroStartAbiDuet);
 
         // Built-in PE64 & ELF entries in a non-colliding action band (above /APPS 200+slot).
         AddInstalledMenuApp("Win32 PE64 Launcher", "pe64 windows exe d3d11", kAeroStartActionPe64Prompt,
@@ -471,7 +471,7 @@ class AeroStartMenuState
         AddInstalledMenuApp("Linux ELF Shell", "elf linux bash io_uring", kAeroStartActionElfShell, kAeroStartAbiElf);
 
         // Default recent documents / paths.
-        AddRecentDoc("/duetfs/home/nathan", "/duetfs/home/nathan", kAeroStartAbiDuet);
+        AddRecentDoc("/duetfs/home", "/duetfs/home", kAeroStartAbiDuet);
         AddRecentDoc("theme.h", "/duetfs/projects/duetos/theme.h", kAeroStartAbiDuet);
         AddRecentDoc("Studio3D.exe", "APPS/STUDIO3D.EXE", kAeroStartAbiPe64);
         AddRecentDoc("wg0.conf", "/duetfs/etc/wg0.conf", kAeroStartAbiElf);
@@ -578,6 +578,21 @@ class AeroStartMenuState
         {
             pending_action_ = {};
         }
+    }
+
+    /// Forget what one session left here, for the desktop handover: closed,
+    /// no query, no pending action, the signed-in name back to the neutral
+    /// default, and the app / recent lists rebuilt from the built-in set
+    /// (they carried the previous session's window titles).
+    constexpr void ResetForLogout() noexcept
+    {
+        Close(true);
+        for (u32 i = 0u; i < kAeroStartLabelCap; ++i)
+        {
+            user_label_[i] = '\0';
+        }
+        ClearRecentDocs();
+        ResetDefaults();
     }
 
     constexpr void Toggle() noexcept
@@ -1068,6 +1083,10 @@ class AeroStartMenuState
 
 void AeroStartMenuOpen(u32 anchor_x = 10u);
 void AeroStartMenuClose();
+/// Desktop handover (login.cpp kDesktopScrubHooks): the menu passes to
+/// another session closed and empty (AeroStartMenuState::ResetForLogout),
+/// with no input-line mark. Caller holds the compositor lock.
+void AeroStartMenuResetForLogout();
 void AeroStartMenuToggle(u32 anchor_x = 10u);
 bool AeroStartMenuIsOpen();
 void AeroStartMenuRedraw();
@@ -1083,6 +1102,5 @@ AeroStartAction AeroStartMenuTakePendingAction();
 /// with the take, under the compositor lock.
 bool AeroStartMenuNeedsRemoteLine();
 void AeroStartMenuRefreshUserApps();
-void AeroStartMenuSetUserLabel(const char* label);
 
 } // namespace duetos::drivers::video

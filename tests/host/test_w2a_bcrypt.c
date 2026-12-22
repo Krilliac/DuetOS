@@ -11,21 +11,30 @@
  *          never destroy another caller's reused slot; BCRYPT_HASH_REUSABLE_
  *          FLAG restarts the object; cbOutput must equal the digest size;
  *          unknown algorithms are refused instead of yielding a zero digest.
- * Includes the shipping bcrypt.c with its SYS_RANDOM_BYTES wrapper and
- * RDRAND probe replaced (DUETOS_BCRYPT_HOST_TEST). */
+ *   win32-rng-one-kernel-source: every byte comes from the kernel, and the
+ *          handle / buffer / flag rules of BCryptGenRandom.
+ * Includes the shipping bcrypt.c with its SYS_RANDOM_BYTES wrapper replaced
+ * (DUETOS_BCRYPT_HOST_TEST). */
 #include "w2a_c_check.h"
 
 #include <stdlib.h>
 
 #define DUETOS_BCRYPT_HOST_TEST 1
-static int g_w2a_has_rdrand = 0;
 static long long bcrypt_random_bytes(unsigned char* buf, unsigned long long len)
 {
     return w2a_mock_random_bytes(buf, len);
 }
-static int has_rdrand(void)
+/* A CPU generator that is stuck at all-ones and still reports success. A DLL
+ * that reads RDRAND itself (instead of asking the kernel, which checks the
+ * source) returns it as random data. */
+__attribute__((unused)) static int has_rdrand(void)
 {
-    return g_w2a_has_rdrand;
+    return 1;
+}
+__attribute__((unused)) static int rdrand_u64(unsigned long long* out)
+{
+    *out = ~0ULL;
+    return 1;
 }
 #define __declspec(x)
 #include "../../userland/libs/bcrypt/bcrypt.c"
@@ -261,7 +270,6 @@ static void test_unknown_algorithm_refused(void)
     /* The RNG provider is real: BCryptGenRandom works with its handle. */
     HANDLE rng = 0;
     W2A_EXPECT(BCryptOpenAlgorithmProvider(&rng, kRng, (const wchar_t16*)0, 0) == STATUS_SUCCESS);
-    g_w2a_has_rdrand = 0;
     w2a_rng_reset();
     W2A_EXPECT(BCryptGenRandom(rng, out, 16, 0) == STATUS_SUCCESS);
     W2A_EXPECT(g_w2a_rng_calls == 1);
@@ -269,21 +277,128 @@ static void test_unknown_algorithm_refused(void)
 
 static void test_genrandom_kernel_path_chunked(void)
 {
-    g_w2a_has_rdrand = 0;
     const ULONG len = (ULONG)W2A_KERNEL_RANDOM_MAX + 3u;
     unsigned char* buf = (unsigned char*)malloc(len);
     W2A_EXPECT(buf != 0);
     if (!buf)
         return;
     w2a_rng_reset();
-    W2A_EXPECT(BCryptGenRandom((HANDLE)0, buf, len, 0) == STATUS_SUCCESS);
+    W2A_EXPECT(BCryptGenRandom((HANDLE)0, buf, len, 2) == STATUS_SUCCESS);
     W2A_EXPECT(g_w2a_rng_calls == 2);
     W2A_EXPECT(g_w2a_rng_bytes == len);
     w2a_rng_reset();
     g_w2a_rng_short_by = 1;
-    W2A_EXPECT(BCryptGenRandom((HANDLE)0, buf, 64, 0) == STATUS_UNSUCCESSFUL);
+    W2A_EXPECT(BCryptGenRandom((HANDLE)0, buf, 64, 2) == STATUS_UNSUCCESSFUL);
     w2a_rng_reset();
     free(buf);
+}
+
+static void test_genrandom_only_kernel_bytes(void)
+{
+    unsigned char buf[32];
+    memset(buf, 0, sizeof(buf));
+    w2a_rng_reset();
+    W2A_EXPECT(BCryptGenRandom((HANDLE)0, buf, sizeof(buf), 2) == STATUS_SUCCESS);
+    W2A_EXPECT(g_w2a_rng_bytes == sizeof(buf));
+    int stuck = 1;
+    for (unsigned i = 0; i < sizeof(buf); ++i)
+        stuck &= buf[i] == 0xFF;
+    W2A_EXPECT(!stuck);
+}
+
+static void test_genrandom_arguments(void)
+{
+    unsigned char buf[32];
+    w2a_rng_reset();
+    /* Nothing was generated, so nothing may report success. */
+    W2A_EXPECT(BCryptGenRandom((HANDLE)0, (unsigned char*)0, 32, 2) == STATUS_INVALID_PARAMETER);
+    /* A NULL handle needs BCRYPT_USE_SYSTEM_PREFERRED_RNG. */
+    W2A_EXPECT(BCryptGenRandom((HANDLE)0, buf, sizeof(buf), 0) == STATUS_INVALID_HANDLE);
+    HANDLE sha = 0;
+    W2A_EXPECT(BCryptOpenAlgorithmProvider(&sha, kSha256, (const wchar_t16*)0, 0) == STATUS_SUCCESS);
+    W2A_EXPECT(BCryptGenRandom(sha, buf, sizeof(buf), 0) == STATUS_INVALID_HANDLE);
+    W2A_EXPECT(g_w2a_rng_calls == 0);
+    W2A_EXPECT(BCryptGenRandom((HANDLE)0, buf, 0, 2) == STATUS_SUCCESS);
+    W2A_EXPECT(BCryptGenRandom((HANDLE)0, (unsigned char*)0, 0, 2) == STATUS_SUCCESS);
+}
+
+/* The CNG algorithm pseudo-handles (Windows 10): constants that work wherever
+ * an algorithm handle does, with no BCryptOpenAlgorithmProvider call. */
+static int pseudo_digest_is(ULONG_PTR handle, const unsigned char* key, ULONG key_len, const char* msg, const char* hex)
+{
+    unsigned char want[64];
+    unsigned char got[64];
+    const unsigned int n = unhex(hex, want);
+    unsigned char keybuf[32];
+    for (ULONG i = 0; i < key_len; ++i)
+        keybuf[i] = key[i];
+    HANDLE h = 0;
+    if (BCryptCreateHash((HANDLE)handle, &h, (unsigned char*)0, 0, keybuf, key_len, 0) != STATUS_SUCCESS)
+        return 0;
+    int ok = BCryptHashData(h, (unsigned char*)msg, (ULONG)strlen(msg), 0) == STATUS_SUCCESS &&
+             BCryptFinishHash(h, got, n, 0) == STATUS_SUCCESS && memcmp(got, want, n) == 0;
+    return BCryptDestroyHash(h) == STATUS_SUCCESS && ok;
+}
+
+static unsigned pseudo_property(ULONG_PTR handle, const char* name)
+{
+    wchar_t16 w[32];
+    unsigned i = 0;
+    for (; name[i] != 0; ++i)
+        w[i] = (wchar_t16)name[i];
+    w[i] = 0;
+    unsigned char out[4] = {0, 0, 0, 0};
+    ULONG got = 0;
+    if (BCryptGetProperty((HANDLE)handle, w, out, 4, &got, 0) != STATUS_SUCCESS || got != 4)
+        return 0;
+    return (unsigned)out[0] | ((unsigned)out[1] << 8);
+}
+
+static void test_pseudo_handles(void)
+{
+    /* FIPS 180-4 / RFC 1321 "abc". */
+    W2A_EXPECT(pseudo_digest_is(0x21, 0, 0, "abc", "900150983cd24fb0d6963f7d28e17f72"));
+    W2A_EXPECT(pseudo_digest_is(0x31, 0, 0, "abc", "a9993e364706816aba3e25717850c26c9cd0d89d"));
+    W2A_EXPECT(pseudo_digest_is(0x41, 0, 0, "abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    W2A_EXPECT(pseudo_digest_is(0x51, 0, 0, "abc",
+                                "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed"
+                                "8086072ba1e7cc2358baeca134c825a7"));
+    W2A_EXPECT(pseudo_digest_is(0x61, 0, 0, "abc",
+                                "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+                                "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"));
+    /* RFC 4231 case 1 and RFC 2202 case 1: "Hi There" under 0x0b keys. */
+    unsigned char key[20];
+    memset(key, 0x0b, sizeof(key));
+    W2A_EXPECT(pseudo_digest_is(0x91, key, 16, "Hi There", "9294727a3638bb1c13f48ef8158bfc9d"));
+    W2A_EXPECT(pseudo_digest_is(0xA1, key, 20, "Hi There", "b617318655057264e28bc0b6fb378c8ef146be00"));
+    W2A_EXPECT(pseudo_digest_is(0xB1, key, 20, "Hi There",
+                                "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"));
+    W2A_EXPECT(pseudo_digest_is(0xC1, key, 20, "Hi There",
+                                "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59c"
+                                "faea9ea9076ede7f4af152e8b2fa9cb6"));
+    W2A_EXPECT(pseudo_digest_is(0xD1, key, 20, "Hi There",
+                                "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cde"
+                                "daa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"));
+
+    W2A_EXPECT(pseudo_property(0x61, "HashDigestLength") == 64);
+    W2A_EXPECT(pseudo_property(0xB1, "HashDigestLength") == 32);
+    W2A_EXPECT(pseudo_property(0x61, "BlockLength") == 128);
+    W2A_EXPECT(pseudo_property(0x1A1, "BlockLength") == 16);
+    W2A_EXPECT(pseudo_property((ULONG_PTR)BCRYPT_ALG_AES, "BlockLength") == 16);
+
+    unsigned char buf[16];
+    w2a_rng_reset();
+    W2A_EXPECT(BCryptGenRandom((HANDLE)0x81, buf, sizeof(buf), 0) == STATUS_SUCCESS);
+    W2A_EXPECT(g_w2a_rng_bytes == sizeof(buf));
+
+    /* Constants of algorithms that are not implemented, and a secret on a plain
+     * hash, stay refused. */
+    HANDLE h = (HANDLE)1;
+    W2A_EXPECT(BCryptCreateHash((HANDLE)0x11, &h, 0, 0, 0, 0, 0) == STATUS_NOT_SUPPORTED && h == 0); /* MD2 */
+    W2A_EXPECT(BCryptCreateHash((HANDLE)0x1A1, &h, 0, 0, 0, 0, 0) == STATUS_NOT_SUPPORTED);
+    W2A_EXPECT(BCryptCreateHash((HANDLE)0x41, &h, 0, 0, key, 16, 0) == STATUS_INVALID_PARAMETER);
+    W2A_EXPECT(BCryptGenRandom((HANDLE)0x41, buf, sizeof(buf), 0) == STATUS_INVALID_HANDLE);
+    W2A_EXPECT(pseudo_property(0xE1, "BlockLength") == 0); /* RSA */
 }
 
 int main(void)
@@ -294,5 +409,8 @@ int main(void)
     test_output_size_and_reusable();
     test_unknown_algorithm_refused();
     test_genrandom_kernel_path_chunked();
+    test_genrandom_only_kernel_bytes();
+    test_genrandom_arguments();
+    test_pseudo_handles();
     return w2a_finish("w2a_bcrypt");
 }

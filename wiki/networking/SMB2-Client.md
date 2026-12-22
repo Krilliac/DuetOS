@@ -108,8 +108,9 @@ a spinlock. No allocation, every stack frame stays under 4 KiB.
   not -1, so `VfsWriteNode` commits the real size to the quota ledger. -1
   means nothing was transferred.
 - `Smb2ListDirStream` pages QUERY_DIRECTORY until `STATUS_NO_MORE_FILES`.
-  A success reply with no entries, or 65536 pages without an end, returns
-  -1 (incomplete) rather than a truncated count.
+  A success reply with no entries, or a listing the server does not end
+  (limits in [VFS](../filesystem/VFS.md)), returns -1 (incomplete) rather
+  than a truncated count. The directory handle is closed either way.
 
 ## Message signing
 
@@ -224,8 +225,10 @@ the password masking.
 - No Kerberos, no multichannel, no compounding, no credits beyond 1.
 - The direct TCP transport is IPv4 only, and the shell mount takes a dotted
   address (no name resolution, no NetBIOS-over-TCP on port 139).
-- A password containing a space or `|` cannot be typed as one shell word
-  until the shell tokenizer understands quotes.
+- Quote a password that contains a space, tab, `|`, `>` or `;`. Use single
+  quotes if it contains `$` or a double quote. A password with both quote
+  characters is typed as adjacent spans, for example `'a"b'"c'd"` (see
+  [Shell Commands](../reference/Shell-Commands.md)).
 
 ## Related Pages
 

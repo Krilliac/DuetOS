@@ -313,7 +313,7 @@ void SackRecoveryTransmit(Tcb& t)
             // Rule (2): new data, window permitting. The pipe credit
             // (in_flight − pipe) widens DrainSendBuffer's effective
             // window so its in-flight check degrades to pipe < cwnd.
-            const u32 in_flight = t.snd_nxt - t.snd_una;
+            const u32 in_flight = SeqSub(t.snd_nxt, t.snd_una);
             if (t.sndbuf_count > 0 && in_flight >= pipe)
             {
                 const u32 before = t.snd_nxt;

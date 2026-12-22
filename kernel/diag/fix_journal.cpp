@@ -567,6 +567,8 @@ u64 FixJournalSnapshotPanicSafe(FixRecord* out, u64 cap)
     {
         if (g_ring[i].seq == seq)
         {
+            if ((g_ring[i].flags & kFixFlagAudited) == 0)
+                ++g_stats.audit_marks;
             g_ring[i].flags |= kFixFlagAudited;
             return {};
         }
@@ -589,6 +591,7 @@ FixJournalStats FixJournalGetStats()
     out.dedup_hits = __atomic_load_n(&g_stats.dedup_hits, __ATOMIC_RELAXED);
     out.trap_deferred = __atomic_load_n(&g_stats.trap_deferred, __ATOMIC_RELAXED);
     out.trap_dropped = __atomic_load_n(&g_stats.trap_dropped, __ATOMIC_RELAXED);
+    out.audit_marks = __atomic_load_n(&g_stats.audit_marks, __ATOMIC_RELAXED);
     return out;
 }
 

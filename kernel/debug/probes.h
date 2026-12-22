@@ -430,6 +430,12 @@ enum class ProbeId : u8
     // value = (source-id << 48) | faulting page address.
     kIommuDmaFault,
 
+    // A process exit has waited more than a second for a reference on its
+    // address space that should last a moment: a leaked reference or write
+    // lease, or a holder suspended inside the kernel. ArmedLog; value = the
+    // refcount seen.
+    kAsReleaseStalled,
+
     kCount, // sentinel
 };
 

@@ -31,8 +31,8 @@
  *      drop). The doorbell is a single atomic store: producers can run in an
  *      IRQ, on any CPU, or with the scheduler lock held (the scheduler itself
  *      logs under g_sched_lock), so they must not call into the scheduler or
- *      FAT32. A process-context drain worker polls the doorbell on a short
- *      tick cadence and performs the drain.
+ *      FAT32. A timer callback watches the doorbell on a short tick cadence
+ *      and wakes a process-context drain worker, which performs the drain.
  *
  * COALESCING STATE (`ProducerState::coalesce`, one u64, lock-free):
  *   bit 63      valid (0 only before the first line of a boot)
@@ -257,6 +257,12 @@ inline void RequestDrain(ProducerState* state)
     {
         policy_detail::StoreU32Release(&state->drain_doorbell, 1U);
     }
+}
+
+/// Any context: is a drain request pending? Consumes nothing.
+inline bool DrainRequested(ProducerState* state)
+{
+    return policy_detail::LoadU32Relaxed(&state->drain_doorbell) != 0U;
 }
 
 /// Consumer: consume a pending drain request. True iff one was pending.

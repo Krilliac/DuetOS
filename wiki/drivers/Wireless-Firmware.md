@@ -6,6 +6,10 @@
 >
 > **Maturity:** research-backed policy + source-classification table; real hardware upload still pending
 
+**No Wi-Fi adapter works in DuetOS today.** Intel, Realtek, Broadcom and
+MediaTek cards are listed by `wifi info` but not driven. The AR9271/AR7010
+USB driver uploads firmware but cannot connect yet. Use wired Ethernet.
+
 ## Executive summary
 
 Commodity Wi-Fi and modern Intel GPUs are not "driver only" devices. The
@@ -45,11 +49,10 @@ The practical path is:
 
 ## First-boot Wi-Fi provisioning
 
-Normal laptop installs use an offline firmware kit, not a firmware-signature
-bypass. Build the kit with `tools/firmware/prepare-wifi-firmware.py` from a
-local `linux-firmware`-style tree, place it on installer media as
-`wifi-firmware-kit/`, and have the installer stage matching `.duetfw` packages
-before opening the Wi-Fi network picker. See
+Planned, not implemented: an offline firmware kit on the installer media or a
+second USB, staged before the Wi-Fi network picker opens. Only the kit build
+tool (`tools/firmware/prepare-wifi-firmware.py`) exists. Today firmware can
+only be built into the image with `-DDUETOS_FIRMWARE_STAGING_DIR`. See
 [Wi-Fi Onboarding](WiFi-Onboarding.md) for the release artifact layout,
 installer flow, and acceptance checklist.
 
@@ -79,9 +82,10 @@ Add a firmware-loader pipeline with four layers:
    trust-root signature is present) verifies RSA-PKCS1-v1.5 over
    `SHA-256(header || payload)` against a baked-in public key (see
    `kernel/loader/firmware_package_trust.h`). The matching signing tool
-   is `tools/build/fw-sign.py`; production builds set
-   `DUETOS_FW_REQUIRE_SIGNATURE=1` so packages without a valid signature
-   are refused at parse time.
+   is `tools/build/fw-sign.py`. `DUETOS_FW_REQUIRE_SIGNATURE` defaults ON
+   outside Debug, so packages without a valid signature are refused at
+   parse time; without `DUETOS_FW_TRUST_ROOT_HEADER` such a build refuses
+   every package.
 4. **Package lookup** — the VFS firmware loader searches DuetOS/open firmware
    paths before vendor paths, and now unwraps verified DuetOS packages so
    drivers receive the payload bytes rather than the envelope.
@@ -147,10 +151,15 @@ If you intentionally modify firmware for a lab experiment, add
 refuse it unless they set `allow_custom_lab_image` in the request. Do not use
 that path for normal boot or distribution images.
 
+Release images refuse unsigned packages. Sign them with
+`tools/build/fw-sign.py` and build with `DUETOS_FW_TRUST_ROOT_HEADER`, or
+stage the raw vendor blob instead. Do not leave an unsigned `.duetfw` in
+place: a refused package stops the lookup.
+
 ## Installer integration
 
-The installer does not copy firmware into the git tree. Instead it stages
-operator-provided firmware packages into a build-time directory and points CMake
+There is no installer step for firmware yet. Stage operator-provided firmware
+(never committed to git) into a build-time directory and point CMake
 at that directory with `-DDUETOS_FIRMWARE_STAGING_DIR=/path/to/stage`. The build
 generates a trusted-ramfs subtree at `/lib/firmware`, so the existing kernel
 firmware loader can find bytes through VFS during the first boot.
@@ -238,7 +247,7 @@ path). On the serial console / earliest boot output, look for the block:
 
 ```
 === WIRELESS HARDWARE INVENTORY ===
-  [pci 02:00.0] vid=8086 did=A0F0 family=iwlwifi ... fw=missing (closed-redistributable)
+  [pci 02:00.0] vid=8086 did=A0F0 family=iwlwifi driver=off fw=n/a (closed-redistributable)
     firmware basename : iwlwifi-cc-a0-46.ucode
     stage under       : /lib/firmware/intel-iwlwifi/
 === END WIRELESS INVENTORY (...) ===
@@ -258,31 +267,19 @@ Staging firmware uses one of two paths:
   for source-tracking + SHA-256 verification. The loader transparently
   unwraps verified packages alongside the canonical basename.
 
-After staging:
-
-1. Reboot. `wifi info` should now read `fw=ready` for each wired-up adapter.
-2. `wifi scan` to enumerate nearby SSIDs (driver-backed; needs a finished
-   per-vendor PCIe ring / MSI-X path — currently in progress for iwlwifi).
-3. `wifi connect <ssid> [psk]` to associate + DHCP. Open networks omit the
-   PSK; WPA2-PSK uses the second arg.
-
-The expected current outcome on commodity hardware: the inventory block lists
-the adapter correctly, `fw=ready` flips when firmware is staged, but `scan` /
-`connect` fail until each per-vendor driver finishes its TX/RX ring + IRQ
-wiring. The inventory and firmware paths landing first is deliberate — they
-turn "no Wi-Fi" into a series of small, testable steps instead of a single
-blocking question.
+PCI Wi-Fi cards show `fw=n/a` whatever you stage, because their drivers are
+disabled. Only an AR9271/AR7010 USB adapter can reach `fw=ready`, and it
+still cannot scan or connect.
 
 ## Hardware reality check for on-board Wi-Fi
 
 No commodity laptop / desktop chipset ships with open Wi-Fi firmware. The
 open-firmware path (`ath9k_htc`, see below) requires obtaining a small external
 USB dongle (AR9271 or AR7010 based — TP-Link TL-WN722N v1, Alfa AWUS036NHA,
-Netgear WNA1100, Ubiquiti SR71-USB, etc., ~$15-30). If that is not acceptable,
-the on-board Wi-Fi will work only via the redistributable closed-firmware path
-already supported by `iwlwifi` (Intel) / `rtl88xx` (Realtek) / `bcm43xx`
-(Broadcom). For those, the gating work is finishing the per-vendor PCIe ring /
-MSI-X / TFD plumbing — not firmware availability. Identify on-board hardware on
+Netgear WNA1100, Ubiquiti SR71-USB, etc., ~$15-30). That adapter cannot
+connect yet either. On-board Wi-Fi does not work: the `iwlwifi` (Intel),
+`rtl88xx` (Realtek), `bcm43xx` (Broadcom) and `mt76` (MediaTek) drivers are
+disabled, bind no card and load no firmware. Identify on-board hardware on
 a Linux host with `lspci -nn | grep -iE 'network|wireless'`; the vendor:device
 ID drives which existing DuetOS driver scaffold the firmware kit must populate.
 
@@ -296,12 +293,9 @@ ID drives which existing DuetOS driver scaffold the firmware kit must populate.
    USB control-transfer state machine for `FIRMWARE_DOWNLOAD` (0x30) +
    `FIRMWARE_DOWNLOAD_COMP` (0x31). `AthHtcInit()` runs after `XhciInit()` and
    three boot self-tests (parser, upload plan, USB ID table) gate every boot.
-2. Extend the package manifest/header with an optional signer key ID once the
-   project has a firmware signing root.
-3. Teach `IwlUploadDrive()` to consume all `SEC_RT` sections, not just the first
+2. Teach `IwlUploadDrive()` to consume all `SEC_RT` sections, not just the first
    parsed section, then wire PCIe doorbells and per-RBD receive buffers.
-4. Add a shell command that prints retained `FwTraceEntry` records and package
-   source flags for field debugging.
-5. After bootrom hand-off completes on real AR9271 hardware, implement the HTC
+3. Show package source flags in `fwtrace` output.
+4. After bootrom hand-off completes on real AR9271 hardware, implement the HTC
    service negotiation (WMI service IDs, EP1/EP2 bulk mailbox endpoints) so the
    driver can drive scan / auth / assoc through the wdev/MLME layer.

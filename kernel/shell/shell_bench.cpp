@@ -27,8 +27,25 @@
  *                               row is labelled `wakeup-same-cpu` so
  *                               the operator reads the number
  *                               correctly.
- *   bench all     [ITERS]     — runs every benchmark and prints a
- *                               formatted table.
+ *   bench blend   [ITERS]     — compositor row loops over a 256x64 heap
+ *                               surface, scalar reference against the
+ *                               version the compositor uses; ns per 1000
+ *                               pixels and Mpix/s.
+ *   bench rand    [ITERS]     — RandomFillBytes(4096), and
+ *                               RandomFillBytes(32), the longest time a
+ *                               request holds the RNG lock
+ *   bench sched   [SECS]      — scheduler benchmark for SECS-second windows
+ *                               (diag/sched_bench.h).
+ *   bench disk [HANDLE [MIB]] — read-only disk throughput and latency
+ *                               (shell_bench_disk.cpp).
+ *   bench all     [ITERS]     — kmalloc, kmalloc-scan, mutex, syscall,
+ *                               wakeup, rand and blend, as tables. Leaves out
+ *                               sched (loads the machine for seconds), and
+ *                               disk, tcp and aesgcm, which report MiB/s
+ *                               or KiB/s.
+ *   bench tcp IP PORT [PATH]  — HTTP download over one TCP connection
+ *   bench aesgcm [KIB]        — AES-128-GCM throughput; both live in
+ *                               shell_bench_net.cpp
  *
  * Defaults are tuned so each microbench completes in well under one
  * second on a modern CPU. Numbers come from `time::ReadTsc()` deltas
@@ -55,13 +72,16 @@
 #include "arch/x86_64/traps.h"
 #include "core/panic.h"
 #include "cpu/percpu.h"
+#include "drivers/video/blend_bench.h"
 #include "drivers/video/console.h"
 #include "ipc/kevent.h"
+#include "diag/sched_bench.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "sched/sched.h"
 #include "syscall/syscall.h"
 #include "time/timekeeper.h"
+#include "util/random.h"
 #include "util/result.h"
 
 namespace duetos::core::shell::internal
@@ -85,6 +105,11 @@ constexpr u64 kDefaultKmallocScanIters = 50'000;
 constexpr u64 kDefaultMutexIters = 100'000;
 constexpr u64 kDefaultSyscallIters = 100'000;
 constexpr u64 kDefaultWakeupIters = 10'000;
+constexpr u64 kDefaultBlendIters = 1'000;
+constexpr u64 kDefaultRandIters = 2'000;
+// One typed at the desktop holds the keyboard reader until it ends or Ctrl+C stops it.
+constexpr u64 kMaxItersFactor = 20; // times the default
+constexpr u64 kMaxBlendIters = kMaxItersFactor * kDefaultBlendIters;
 constexpr u64 kKmallocSize = 64;
 constexpr u64 kKmallocScanLiveSlots = 128;
 constexpr u64 kKmallocScanSize = 256;
@@ -95,7 +120,17 @@ struct BenchResult
     u64 iters;
     u64 total_cycles;
     u64 ns_per_op;
+    bool stopped = false; // by Ctrl+C: no result
 };
+
+// Asked in every loop: the iteration count is the user's. Seldom enough not to
+// show in the result.
+bool StopLoop(u64 i, BenchResult& r)
+{
+    if (i % 256 == 0 && ShellStopRequested())
+        r.stopped = true;
+    return r.stopped;
+}
 
 // ------------------------------------------------------------------
 // Local formatting helpers. The shell already exposes WriteU64Dec
@@ -190,6 +225,8 @@ BenchResult RunKmalloc(u64 iters)
     const u64 t0 = ::duetos::time::ReadTsc();
     for (u64 i = 0; i < iters; ++i)
     {
+        if (StopLoop(i, r))
+            return r;
         void* p = ::duetos::mm::KMalloc(kKmallocSize);
         g_sink = p;
         ::duetos::mm::KFree(p);
@@ -244,6 +281,8 @@ BenchResult RunKmallocScan(u64 iters)
     const u64 t0 = ::duetos::time::ReadTsc();
     for (; completed < iters; ++completed)
     {
+        if (StopLoop(completed, r))
+            break;
         void* p = ::duetos::mm::KMalloc(kKmallocScanSize);
         if (p == nullptr)
         {
@@ -287,8 +326,34 @@ BenchResult RunMutex(u64 iters)
     const u64 t0 = ::duetos::time::ReadTsc();
     for (u64 i = 0; i < iters; ++i)
     {
+        if (StopLoop(i, r))
+            return r;
         ::duetos::sched::MutexLock(&g_bench_mutex);
         ::duetos::sched::MutexUnlock(&g_bench_mutex);
+    }
+    const u64 t1 = ::duetos::time::ReadTsc();
+    r.total_cycles = t1 - t0;
+    r.ns_per_op = ::duetos::time::TscToNanos(r.total_cycles) / iters;
+    return r;
+}
+
+// ------------------------------------------------------------------
+// rand bench — one request of `bytes` (at most 4096) per operation.
+// ------------------------------------------------------------------
+BenchResult RunRand(const char* name, u64 iters, u64 bytes)
+{
+    BenchResult r{name, iters, 0, 0};
+    static u8 s_buf[4096];
+    if (iters == 0 || bytes > sizeof(s_buf))
+    {
+        return r;
+    }
+    const u64 t0 = ::duetos::time::ReadTsc();
+    for (u64 i = 0; i < iters; ++i)
+    {
+        if (StopLoop(i, r))
+            return r;
+        ::duetos::core::RandomFillBytes(s_buf, bytes);
     }
     const u64 t1 = ::duetos::time::ReadTsc();
     r.total_cycles = t1 - t0;
@@ -318,6 +383,8 @@ BenchResult RunSyscall(u64 iters)
     const u64 t0 = ::duetos::time::ReadTsc();
     for (u64 i = 0; i < iters; ++i)
     {
+        if (StopLoop(i, r))
+            return r;
         frame.rax = ::duetos::core::SYS_GETPID;
         ::duetos::core::SyscallDispatch(&frame);
         // frame.rax now holds CurrentTaskId(); read it through the
@@ -444,14 +511,18 @@ BenchResult RunWakeup(u64 iters)
     const u64 t0 = ::duetos::time::ReadTsc();
     for (u64 i = 0; i < iters; ++i)
     {
+        if (StopLoop(i, r))
+            break;
         ::duetos::ipc::KEventSet(ctx.go);
         KASSERT(::duetos::ipc::KEventWait(ctx.done) == ::duetos::ipc::KEventWaitResult::Signaled, "shell/bench",
                 "wakeup completion wait did not signal");
     }
     const u64 t1 = ::duetos::time::ReadTsc();
-    // Drain the worker. ctx.remaining is already 0; one more Set
-    // tips it past the loop guard, the worker exits and signals
-    // done one last time so we don't block here on a dead worker.
+    // Drain the worker. It waits in KEventWait(go) here; ctx.remaining is
+    // already 0 unless Ctrl+C ended the loop. One more Set tips it past the
+    // loop guard, the worker exits and signals done one last time so we don't
+    // block here on a dead worker.
+    ctx.remaining = 0;
     ::duetos::ipc::KEventSet(ctx.go);
     KASSERT(::duetos::ipc::KEventWait(ctx.done) == ::duetos::ipc::KEventWaitResult::Signaled, "shell/bench",
             "wakeup drain wait did not signal");
@@ -464,6 +535,34 @@ BenchResult RunWakeup(u64 iters)
     ::duetos::ipc::KObjectRelease(&ctx.go->base);
     ::duetos::ipc::KObjectRelease(&ctx.done->base);
     return r;
+}
+
+// ------------------------------------------------------------------
+// blend bench — the compositor's row loops on heap memory (see
+// drivers/video/blend_bench.h). The narrow rows show what entering a
+// vector section costs on a small area.
+// ------------------------------------------------------------------
+void RunBlend(u64 iters)
+{
+    namespace video = ::duetos::drivers::video;
+    video::BlendBenchRow rows[video::kBlendBenchRows] = {};
+    if (!video::BlendBenchRun(iters, rows, &ShellStopRequested))
+    {
+        ConsoleWriteln("BENCH: blend setup failed — heap exhausted");
+        return;
+    }
+    ConsoleWrite("benchmark              pixels     ns/1000px       Mpix/s\n");
+    for (const video::BlendBenchRow& row : rows)
+    {
+        if (row.name == nullptr)
+            break; // Ctrl+C ended the run here
+        WriteNamePadded(row.name, 18);
+        WriteDecPadded(row.pixels, 11);
+        WriteDecPadded(video::BlendBenchNsPer1000Px(row), 14);
+        WriteDecPadded(video::BlendBenchMpixPerSec(row), 13);
+        ConsoleWriteChar('\n');
+        KLOG_INFO_V("shell/bench", row.name, video::BlendBenchMpixPerSec(row));
+    }
 }
 
 // ------------------------------------------------------------------
@@ -485,13 +584,21 @@ void PrintUsage()
     ConsoleWriteln("  bench mutex   [ITERS]       — uncontended sched::Mutex acq/rel");
     ConsoleWriteln("  bench syscall [ITERS]       — SyscallDispatch(SYS_GETPID)");
     ConsoleWriteln("  bench wakeup  [ITERS]       — KEvent set/wait, worker on peer CPU");
-    ConsoleWriteln("  bench all     [ITERS]       — run every benchmark, print table");
+    ConsoleWriteln("  bench sched   [SECS]        — idle switches/s, wake latency, 4-task load");
+    ConsoleWriteln("  bench blend   [ITERS]       — compositor blend + copy, Mpix/s");
+    ConsoleWriteln("  bench rand    [ITERS]       — RandomFillBytes, 4096 and 32 bytes");
+    ConsoleWriteln("  bench all     [ITERS]       — all of the above except sched, as tables");
+    ConsoleWriteln("  bench disk [HANDLE [MIB]]   — read-only disk MiB/s and 4 KiB latency");
+    ConsoleWriteln("  bench tcp IP PORT [PATH]    — HTTP download over one connection, KiB/s");
+    ConsoleWriteln("  bench aesgcm [KIB]          — AES-128-GCM, 16 KiB records, KiB/s");
     ConsoleWrite("  defaults: kmalloc/mutex/syscall=");
     WriteDecPadded(kDefaultKmallocIters, 0);
     ConsoleWrite(", wakeup=");
     WriteDecPadded(kDefaultWakeupIters, 0);
     ConsoleWriteChar('\n');
-    ConsoleWriteln("  reports cycles/op, ns/op, ops/sec; ^C is not honoured (loops are short)");
+    ConsoleWriteln("  reports cycles/op, ns/op, ops/sec; ^C ends a run (not sched)");
+    ConsoleWriteln("  every run ends by itself: ITERS at most 20x the default, sched 60 s,");
+    ConsoleWriteln("  disk 65536 MiB, tcp 30 s or 256 MiB, aesgcm 65536 KiB");
 }
 
 } // namespace
@@ -527,6 +634,13 @@ void CmdBench(u32 argc, char** argv)
             ConsoleWriteln("BENCH: bad ITERS");
             return 0;
         }
+        if (v > fallback * kMaxItersFactor)
+        {
+            ConsoleWrite("BENCH: too many, the most is ");
+            WriteU64Dec(fallback * kMaxItersFactor);
+            ConsoleWriteln("");
+            return 0;
+        }
         return v;
     };
 
@@ -539,6 +653,10 @@ void CmdBench(u32 argc, char** argv)
         }
         PrintHeader();
         const auto r = RunKmalloc(iters);
+        if (r.stopped)
+        {
+            return;
+        }
         PrintRow(r);
         EmitSummary(r);
         return;
@@ -552,6 +670,10 @@ void CmdBench(u32 argc, char** argv)
         }
         PrintHeader();
         const auto r = RunKmallocScan(iters);
+        if (r.stopped)
+        {
+            return;
+        }
         PrintRow(r);
         EmitSummary(r);
         return;
@@ -565,6 +687,10 @@ void CmdBench(u32 argc, char** argv)
         }
         PrintHeader();
         const auto r = RunMutex(iters);
+        if (r.stopped)
+        {
+            return;
+        }
         PrintRow(r);
         EmitSummary(r);
         return;
@@ -578,6 +704,10 @@ void CmdBench(u32 argc, char** argv)
         }
         PrintHeader();
         const auto r = RunSyscall(iters);
+        if (r.stopped)
+        {
+            return;
+        }
         PrintRow(r);
         EmitSummary(r);
         return;
@@ -591,8 +721,71 @@ void CmdBench(u32 argc, char** argv)
         }
         PrintHeader();
         const auto r = RunWakeup(iters);
+        if (r.stopped)
+        {
+            return;
+        }
         PrintRow(r);
         EmitSummary(r);
+        return;
+    }
+    if (StrEq(sub, "sched"))
+    {
+        const u64 secs = resolve_iters(3);
+        if (secs == 0)
+        {
+            return;
+        }
+        const u32 window = (secs > 60) ? 60u : static_cast<u32>(secs);
+        if (!::duetos::core::diag::SchedBenchRun(window, &ConsoleWrite))
+        {
+            ConsoleWriteln("BENCH: sched benchmark did not complete");
+        }
+        return;
+    }
+    if (StrEq(sub, "tcp"))
+    {
+        CmdBenchTcp(argc, argv);
+        return;
+    }
+    if (StrEq(sub, "aesgcm"))
+    {
+        CmdBenchAesGcm(argc, argv);
+        return;
+    }
+    if (StrEq(sub, "blend"))
+    {
+        const u64 iters = resolve_iters(kDefaultBlendIters);
+        if (iters == 0)
+        {
+            return;
+        }
+        RunBlend(iters);
+        return;
+    }
+    if (StrEq(sub, "disk"))
+    {
+        BenchDisk(argc, argv);
+        return;
+    }
+    if (StrEq(sub, "rand"))
+    {
+        const u64 iters = resolve_iters(kDefaultRandIters);
+        if (iters == 0)
+        {
+            return;
+        }
+        PrintHeader();
+        const BenchResult rows[2] = {RunRand("rand-4096", iters, 4096), RunRand("rand-32", iters, 32)};
+        for (const auto& r : rows)
+        {
+            if (r.stopped)
+            {
+                return;
+            }
+            PrintRow(r);
+            EmitSummary(r);
+        }
         return;
     }
     if (StrEq(sub, "all"))
@@ -608,21 +801,58 @@ void CmdBench(u32 argc, char** argv)
         const u64 iters_long = (argc >= 3) ? (iters_short / 10 + 1) : kDefaultWakeupIters;
 
         PrintHeader();
-        BenchResult rows[5];
+        BenchResult rows[7];
         rows[0] = RunKmalloc(iters_short);
+        if (rows[0].stopped)
+        {
+            return;
+        }
         PrintRow(rows[0]);
         rows[1] = RunKmallocScan((argc >= 3) ? (iters_short / 2 + 1) : kDefaultKmallocScanIters);
+        if (rows[1].stopped)
+        {
+            return;
+        }
         PrintRow(rows[1]);
         rows[2] = RunMutex(iters_short);
+        if (rows[2].stopped)
+        {
+            return;
+        }
         PrintRow(rows[2]);
         rows[3] = RunSyscall(iters_short);
+        if (rows[3].stopped)
+        {
+            return;
+        }
         PrintRow(rows[3]);
         rows[4] = RunWakeup(iters_long);
+        if (rows[4].stopped)
+        {
+            return;
+        }
         PrintRow(rows[4]);
+        const u64 iters_rand = (argc >= 3) ? (iters_short / 50 + 1) : kDefaultRandIters;
+        rows[5] = RunRand("rand-4096", iters_rand, 4096);
+        if (rows[5].stopped)
+        {
+            return;
+        }
+        PrintRow(rows[5]);
+        rows[6] = RunRand("rand-32", iters_rand, 32);
+        if (rows[6].stopped)
+        {
+            return;
+        }
+        PrintRow(rows[6]);
         for (const auto& r : rows)
         {
             EmitSummary(r);
         }
+        // Scaled like the defaults: one blend iteration (eight times 16384
+        // pixels) per 100 KMalloc round-trips.
+        const u64 iters_blend = (argc >= 3) ? (iters_short / 100 + 1) : kDefaultBlendIters;
+        RunBlend((iters_blend > kMaxBlendIters) ? kMaxBlendIters : iters_blend);
         KLOG_INFO("shell/bench", "all complete");
         return;
     }

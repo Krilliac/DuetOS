@@ -45,7 +45,9 @@
 namespace duetos::acpi
 {
 
-inline constexpr u32 kMaxAmlNsEntries = 512;
+// Laptop firmware declares several thousand objects, and its touchpad sits far
+// into the table. A full table drops the rest, which reads as "not present".
+inline constexpr u32 kMaxAmlNsEntries = 8192;
 
 enum class AmlObjectKind : u8
 {
@@ -132,6 +134,11 @@ void AmlNamespaceBuild();
 /// `AmlNamespaceBuild` re-walks DSDT/SSDT. Always succeeds — this
 /// subsystem has no external resources to surrender.
 ::duetos::core::Result<void> AmlNamespaceShutdown();
+
+/// True from the end of `AmlNamespaceBuild` to `AmlNamespaceShutdown`, also
+/// when the firmware has no DSDT and the table is empty. False while a build is
+/// still walking the tables. Lock-free, any context.
+bool AmlNamespaceReady();
 
 /// Number of named objects discovered. 0 until AmlNamespaceBuild()
 /// has run.

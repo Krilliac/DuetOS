@@ -187,7 +187,7 @@ PE bytes
 ```text
 PE .text: call [__imp_send]
    -> ws2_32!send (translator DLL)
-   -> Win32 calling convention -> SYS_SOCK_SEND marshal
+   -> Win32 calling convention -> SYS_SOCKET_OP marshal
    -> int 0x80
    -> kernel syscall dispatch
    -> net stack send path
@@ -204,13 +204,13 @@ The same kernel send backend is used by native sockets and Win32 sockets.
 | Domain | Backend owner | Status summary |
 |---|---|---|
 | File I/O (read path) | Kernel VFS + FAT32/ext4 + storage drivers | Working end-to-end |
-| File I/O (write path) | Kernel backend incomplete | Translator returns controlled failures/stubs |
-| Registry-like queries | User-side advapi32 tree | Working for current fixture coverage |
+| File I/O (write path) | Kernel VFS + FAT32/DuetFS | Bounded writes work |
+| Registry | Kernel-owned (`SYS_REGISTRY`), persisted in `REGISTRY.HIV` | Working |
 | Heap/thread primitives | Kernel process/thread + Win32 syscall surface | Working in live fixtures |
 | Windowing/GDI basic path | Kernel window/compositor + GDI object plumbing | Working for basic paint/pump/tests |
 | Network sync sockets | Kernel TCP/UDP/IP + NIC/USB transports | Working for sync path; async Winsock surface partial |
-| 3D graphics API | Vulkan ICD not landed yet | D3D create paths are stubs/fail-fast |
-| COM runtime surface | Not implemented | Returns documented failure paths |
+| 3D graphics API | D3D DLLs + CPU-only Vulkan ICD | D3D9/11/12 draw in software; D3D11/12 run VS/PS DXBC; no GPU acceleration |
+| COM runtime | In-process `CoCreateInstance` for built-in classes | Partial; no cross-process COM |
 | Audio | Minimal backend + select APIs | Partial |
 
 ---
@@ -246,9 +246,9 @@ Security policy is process-centric and capability-driven (not setuid-centric).
 [VFS namespace]
     |
     +--> [ramfs/tmpfs]
-    +--> [FAT32 reader]
-    +--> [ext4 reader]
-    +--> [NTFS/exFAT work-in-progress paths]
+    +--> [FAT32 read + bounded write]
+    +--> [exFAT read-only through the VFS]
+    +--> [NTFS / ext4, foreign volumes read-only]
 
 Block path:
 VFS op -> fs backend -> block layer assumptions -> NVMe/AHCI driver -> hardware
@@ -281,7 +281,7 @@ user32/gdi32 translator calls
    -> framebuffer/virtio-gpu scanout path
 ```
 
-Near-term shape is 2D-first with explicit stubs for not-yet-landed 3D API paths.
+3D paths are CPU-rendered; GPU submission is not implemented.
 
 ---
 

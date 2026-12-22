@@ -5,13 +5,38 @@
  *  - db:s61:01: relative fopen("rel.txt", "w") when "rel.txt" exists must
  *    truncate "rel.txt" and must NOT create/unlink "/disk/0/rel.txt".
  *  - db:s61:02: over-long paths (>260 bytes) must fail closed with 0 syscalls. */
+#define _GNU_SOURCE 1
+#include "dp_win32_int80_trap.h"
+
 #include "w2a_c_check.h"
+
+#define CRTP_EXPECT(cond, format)                                                                                      \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(cond))                                                                                                   \
+        {                                                                                                              \
+            printf("FAIL: %s\n", format);                                                                              \
+            ++g_w2a_failures;                                                                                          \
+        }                                                                                                              \
+    } while (0)
+#include "crt_string_precision_cases.h"
+
+extern int dp_msvcrt_format(char* out, int cap, const char* fmt, ...);
+extern int dp_msvcrt_wformat(unsigned short* out, int cap, const unsigned short* fmt, ...);
 
 #include <stdlib.h>
 
 extern void* dp_msvcrt_fopen(const char* path, const char* mode);
 extern int dp_msvcrt_fclose(void* f);
 extern int dp_msvcrt_remove(const char* path);
+extern int dp_msvcrt_open(const char* path, int oflag);
+extern int dp_msvcrt_wopen(const unsigned short* path, int oflag);
+extern void* dp_msvcrt_wfopen(const unsigned short* path, const unsigned short* mode);
+extern int dp_msvcrt_errno(void);
+extern int dp_msvcrt_write(int fd, const void* buf, unsigned cnt);
+extern int dp_msvcrt_puts(const char* s);
+extern int dp_msvcrt_cputs(const char* s);
+extern unsigned long long dp_msvcrt_fwrite_stdout(const void* p, unsigned long long n);
 
 typedef struct
 {
@@ -36,6 +61,7 @@ static int g_unlink_calls = 0;
 static int g_truncate_calls = 0;
 static int g_fail_create = 0;
 static int g_fail_truncate = 0;
+static int g_seek_end_calls = 0;
 static int g_fail_create_rel = 0;
 
 static void reset_vfs(void)
@@ -122,7 +148,8 @@ long long dp_msvcrt_mock_seek(long long h, long long off, long long whence)
 {
     (void)h;
     (void)off;
-    (void)whence;
+    if (whence == 2)
+        ++g_seek_end_calls;
     return 0;
 }
 
@@ -299,11 +326,121 @@ static void test_remove_relative_and_errors(void)
     W2A_EXPECT(g_unlink_calls == 0);
 }
 
+/* A wide name that has no byte form, or does not fit, names no file: masking
+ * U+0142 to 'B' or cutting the name would act on another one. */
+static void test_wide_names_are_not_substituted(void)
+{
+    static const unsigned short kPlain[] = {'C', ':', '\\', 'B', '.', 't', 'x', 't', 0};
+    static const unsigned short kNoByte[] = {'C', ':', '\\', 0x0142, '.', 't', 'x', 't', 0};
+    reset_vfs();
+    seed_file("/disk/0/B.txt", "precious");
+    const int other = find_file("/disk/0/B.txt", 13);
+    W2A_EXPECT(dp_msvcrt_wopen(kNoByte, 0x0302 /* _O_CREAT | _O_TRUNC | _O_RDWR */) == -1);
+    W2A_EXPECT(g_files[other].len == 8u);
+    W2A_EXPECT(g_open_calls == 0 && g_create_calls == 0);
+
+    /* The buffer's worth of units names another file, the whole name does not. */
+    unsigned short longer[256 + 1];
+    char cut[256];
+    const int skip = 256 - 256;
+    for (int i = 0; i < 256; ++i)
+        longer[i] = i < skip ? ((i & 1) ? '\\' : '.') : 'a';
+    longer[256] = 0;
+    memset(cut, 'a', sizeof(cut) - 1);
+    cut[255] = '\0';
+    seed_file(cut, "precious");
+    const int cut_file = find_file(cut, 255);
+    W2A_EXPECT(dp_msvcrt_wopen(longer, 0x0302) == -1);
+    W2A_EXPECT(cut_file >= 0 && g_files[cut_file].len == 8u);
+
+    W2A_EXPECT(dp_msvcrt_wopen(kPlain, 0) >= 0);
+}
+
+/* _wfopen names the same file as _wopen: U+00E4 is the byte 0xE4, not UTF-8,
+ * and a name with no byte form is refused. */
+static void test_wfopen_uses_the_name_of_wopen(void)
+{
+    static const unsigned short kLatin1[] = {'C', ':', '\\', 0x00E4, '.', 't', 'x', 't', 0};
+    static const unsigned short kNoByte[] = {'C', ':', '\\', 0x0142, '.', 't', 'x', 't', 0};
+    static const unsigned short kRead[] = {'r', 0};
+    static const unsigned short kWrite[] = {'w', 0};
+    reset_vfs();
+    seed_file("/disk/0/\xE4.txt", "precious");
+    W2A_EXPECT(dp_msvcrt_wopen(kLatin1, 0) >= 0);
+    void* f = dp_msvcrt_wfopen(kLatin1, kRead);
+    W2A_EXPECT(f != (void*)0);
+    if (f)
+        W2A_EXPECT(dp_msvcrt_fclose(f) == 0);
+
+    g_open_calls = 0;
+    g_create_calls = 0;
+    W2A_EXPECT(dp_msvcrt_wfopen(kNoByte, kWrite) == (void*)0 && dp_msvcrt_errno() == 2 /* ENOENT */);
+    W2A_EXPECT(g_open_calls == 0 && g_create_calls == 0);
+}
+
+/* _O_EXCL refuses an existing file; _O_TRUNC and _O_APPEND count without
+ * _O_CREAT, and _O_TRUNC only with write access. */
+static void test_open_flags(void)
+{
+    reset_vfs();
+    seed_file("/disk/0/f.txt", "precious");
+    const int f = find_file("/disk/0/f.txt", 13);
+    W2A_EXPECT(dp_msvcrt_open("C:\\f.txt", 0x0702 /* CREAT | TRUNC | EXCL | RDWR */) == -1);
+    W2A_EXPECT(g_files[f].len == 8u && g_handles[0].open == 0);
+    W2A_EXPECT(dp_msvcrt_open("C:\\fresh.txt", 0x0502 /* CREAT | EXCL | RDWR */) >= 0);
+    W2A_EXPECT(dp_msvcrt_open("C:\\f.txt", 0x0200 /* TRUNC | RDONLY */) >= 0);
+    W2A_EXPECT(g_files[f].len == 8u);
+    g_seek_end_calls = 0;
+    W2A_EXPECT(dp_msvcrt_open("C:\\f.txt", 0x000A /* APPEND | RDWR */) >= 0);
+    W2A_EXPECT(g_seek_end_calls == 1);
+    W2A_EXPECT(dp_msvcrt_open("C:\\f.txt", 0x0202 /* TRUNC | RDWR */) >= 0);
+    W2A_EXPECT(g_files[f].len == 0u);
+}
+
+/* SYS_WRITE takes at most 4096 bytes a call. */
+static void test_console_write_is_chunked(void)
+{
+    static char text[10001];
+    memset(text, 'x', sizeof(text) - 1);
+    W2A_EXPECT(dp_int80_trap_install() == 0);
+    W2A_EXPECT(dp_msvcrt_write(1, text, 10000) == 10000);
+    W2A_EXPECT(g_int80_write_bytes == 10000);
+    g_int80_write_bytes = 0;
+    W2A_EXPECT(dp_msvcrt_fwrite_stdout(text, 10000) == 10000);
+    W2A_EXPECT(g_int80_write_bytes == 10000);
+    g_int80_write_bytes = 0;
+    W2A_EXPECT(dp_msvcrt_puts(text) >= 0);
+    W2A_EXPECT(g_int80_write_bytes == 10001);
+    g_int80_write_bytes = 0;
+    W2A_EXPECT(dp_msvcrt_cputs(text) == 0);
+    W2A_EXPECT(g_int80_write_bytes == 10000);
+}
+
+static void test_string_precision(void)
+{
+    crtp_narrow_cases(dp_msvcrt_format, CRTP_STAR | CRTP_NUL_TEXT);
+    crtp_wide_cases(dp_msvcrt_wformat, CRTP_STAR | CRTP_NUL_TEXT);
+
+    /* The precision counts UTF-16 units; a pair is never read beyond it. */
+    static const unsigned short fmt[] = {'%', '.', '*', 's', 0};
+    static const unsigned short face[] = {0xD83D, 0xDE00, 0xD83D, 0xDE00, 0};
+    unsigned short out[16];
+    W2A_EXPECT(dp_msvcrt_wformat(out, 16, fmt, 4, face) == 4 && memcmp(out, face, sizeof(face)) == 0);
+    W2A_EXPECT(dp_msvcrt_wformat(out, 16, fmt, 2, face) == 2 && memcmp(out, face, 4) == 0 && out[2] == 0);
+    W2A_EXPECT(dp_msvcrt_wformat(out, 16, fmt, 1, face) == 1 && out[0] == 0xFFFD && out[1] == 0);
+}
+
 int main(void)
 {
+    setvbuf(stdout, (char*)0, _IONBF, 0);
     test_in_place_truncate_no_unlink();
     test_relative_path_consistency();
     test_overlong_path_rejected();
     test_remove_relative_and_errors();
+    test_wide_names_are_not_substituted();
+    test_wfopen_uses_the_name_of_wopen();
+    test_open_flags();
+    test_console_write_is_chunked();
+    test_string_precision();
     return w2a_finish("dp_win32_msvcrt");
 }

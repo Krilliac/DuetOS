@@ -1,5 +1,6 @@
 #include "apps/charmap.h"
 
+#include "apps/settings.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
@@ -447,14 +448,48 @@ AppLabel& CmFooterLabel()
     return g_charmap.chain.tail.tail.tail.tail.tail.head;
 }
 
+using duetos::apps::settings::AppThemeSurface;
+using duetos::apps::settings::ResolveAppThemeSurface;
+using duetos::drivers::video::ThemeRole;
+
+AppThemeSurface CharmapSurface()
+{
+    const auto& th = ThemeCurrent();
+    const u32 raw_bg = th.role_client[static_cast<u32>(ThemeRole::CharMap)];
+    return ResolveAppThemeSurface(raw_bg, th.desktop_bg, th.console_fg, th.taskbar_accent, th.accent_peer,
+                                  th.taskbar_bg, th.glass_alpha, th.aurora_wallpaper);
+}
+
+void ApplyCharmapPalette(const AppThemeSurface& surf)
+{
+    auto& toolbar = g_charmap.chain.head;
+    toolbar.bg_rgb = surf.toolbar_bg;
+
+    for (u32 i = 0; i < kCmActionBtnCount; ++i)
+    {
+        AppButton* btn = CmActionButton(i);
+        btn->bg_rgb = surf.aurora ? 0U : surf.surface_recess;
+        btn->fg_rgb = surf.aurora ? surf.fg_muted : surf.fg;
+    }
+
+    auto& header = CmHeaderLabel();
+    header.fg_rgb = surf.fg;
+    header.bg_rgb = surf.bg;
+
+    auto& mode = CmModeLabel();
+    mode.fg_rgb = surf.fg_muted;
+    mode.bg_rgb = surf.bg;
+
+    auto& footer = CmFooterLabel();
+    footer.fg_rgb = surf.footer_fg;
+    footer.bg_rgb = surf.footer_bg;
+}
+
 void BindCharmapOnce()
 {
     if (g_charmap_bound)
         return;
     g_charmap_bound = true;
-
-    auto& toolbar = g_charmap.chain.head;
-    toolbar.bg_rgb = 0; // theme.taskbar_bg
 
     static const char* const kCmActionLabels[kCmActionBtnCount] = {"RNGE", "COPY"};
     using ClickFn = void (*)();
@@ -465,38 +500,27 @@ void BindCharmapOnce()
         btn->label = kCmActionLabels[i];
         btn->on_click = kCmActionClicks[i];
         btn->weight = ChromeTextWeight::Regular;
-        btn->bg_rgb = 0; // theme role default
-        btn->fg_rgb = 0x00101828U;
     }
-
-    const auto& th = ThemeCurrent();
-    const u32 bg = 0x00101828;
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
 
     auto& header = CmHeaderLabel();
     header.text = g_header_text;
     header.role = ChromeTextRole::Body;
     header.weight = ChromeTextWeight::Regular;
-    header.fg_rgb = fg;
-    header.bg_rgb = bg;
     header.align_left = true;
 
     auto& mode = CmModeLabel();
     mode.text = g_mode_text;
     mode.role = ChromeTextRole::Caption;
     mode.weight = ChromeTextWeight::Regular;
-    mode.fg_rgb = dim;
-    mode.bg_rgb = bg;
     mode.align_left = true;
 
     auto& footer = CmFooterLabel();
     footer.text = g_footer_text;
     footer.role = ChromeTextRole::Caption;
     footer.weight = ChromeTextWeight::Regular;
-    footer.fg_rgb = dim;
-    footer.bg_rgb = bg;
     footer.align_left = true;
+
+    ApplyCharmapPalette(CharmapSurface());
 }
 
 // Re-anchor the toolbar + buttons + labels to the live client
@@ -595,7 +619,7 @@ void RefreshCharmapMode()
 
 void RefreshCharmapFooter()
 {
-    static const char kHint[] = "ARROWS=MOVE  ENTER/SPC=COPY  TAB=RANGE  HOME/END  PG";
+    static const char kHint[] = "ARROWS:MOVE ENTER/SPC:COPY TAB:RANGE PGUP/DN";
     u32 i = 0;
     for (; kHint[i] != '\0' && i + 1 < sizeof(g_footer_text); ++i)
         g_footer_text[i] = kHint[i];
@@ -641,13 +665,12 @@ void ClickCopy()
 // accent border around the selection is the grid's invariant.
 // AppPanel / AppLabel have no per-cell hit-test or centred-
 // glyph model so the grid stays raw.
-void PaintCellGrid(u32 cx, u32 cy, u32 cw, u32 ch)
+void PaintCellGrid(u32 cx, u32 cy, u32 cw, u32 ch, const AppThemeSurface& surf)
 {
-    const auto& th = ThemeCurrent();
-    const u32 bg = 0x00101828;
-    const u32 grid_bg = 0x00181F2A;
-    const u32 grid_fg = 0x00C0C8D8;
-    const u32 sel_border = th.taskbar_accent;
+    const u32 bg = surf.bg;
+    const u32 grid_bg = surf.surface_recess;
+    const u32 grid_fg = surf.fg;
+    const u32 sel_border = surf.header_fg;
 
     FramebufferFillRect(cx, cy, cw, ch, bg);
 
@@ -698,15 +721,19 @@ void PaintCellGrid(u32 cx, u32 cy, u32 cw, u32 ch)
 
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
-    const u32 bg = 0x00101828;
-    FramebufferFillRect(cx, cy, cw, ch, bg);
+    const AppThemeSurface surf = CharmapSurface();
+    FramebufferFillRect(cx, cy, cw, ch, surf.bg);
+    const u32 footer_band_y = (ch > kCmFooterH + 2U) ? (cy + ch - kCmFooterH - 2U) : cy;
+    FramebufferFillRect(cx, footer_band_y, cw, kCmFooterH + 2U, surf.footer_bg);
+    FramebufferFillRect(cx, footer_band_y, cw, 1U, surf.surface_line);
 
     // Pass D chrome: refresh the header / mode / footer text
     // from live state, re-anchor the toolbar / labels to the
-    // current client rect, and paint the WidgetGroup. The raw
-    // codepoint grid (carve-out) sits in the band between the
-    // mode-line row and the footer label.
+    // current client rect, refresh live theme colours, and paint
+    // the WidgetGroup. The raw codepoint grid (carve-out) sits
+    // in the band between the mode-line row and the footer label.
     BindCharmapOnce();
+    ApplyCharmapPalette(surf);
     RefreshCharmapHeader();
     RefreshCharmapMode();
     RefreshCharmapFooter();
@@ -725,7 +752,7 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     const u32 grid_h = (ch > top_band + bot_band) ? (ch - top_band - bot_band) : 0;
     if (grid_h > 0)
     {
-        PaintCellGrid(grid_x, grid_y, grid_w, grid_h);
+        PaintCellGrid(grid_x, grid_y, grid_w, grid_h, surf);
     }
 }
 

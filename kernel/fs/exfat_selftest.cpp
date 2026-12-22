@@ -94,7 +94,7 @@ bool PutSector(u32 handle, u64 lba, const u8* sector)
 // Returns true on success. After this the device passes ExfatProbe (when
 // `volume_serial == kDuetOsVolumeSerial`) and carries an allocation
 // bitmap that marks clusters 2 (bitmap) and 3 (root) used, everything
-// else free — exactly what the write path's AllocateCluster scan
+// else free — exactly what the write path's AllocateRun scan
 // expects. `volume_serial` lets a caller stamp a FOREIGN serial to
 // exercise the adoption gate's rejection path.
 bool BuildSyntheticVolume(u32 handle, u32 volume_serial = kDuetOsVolumeSerial)

@@ -79,6 +79,16 @@ class KernelLineShape(unittest.TestCase):
         self.assertLess(prefix, reason)
         self.assertLess(reason, name)
 
+    def test_task_names_are_written_sanitized(self) -> None:
+        # A task name is a program's own file name. Written raw it could end
+        # its field or its line and forge the reason token this guard reads.
+        # test_sched_task_name_log shows the behaviour for the exit and health
+        # lines; this covers the scheduler's other diagnostics.
+        code = re.sub(r"//[^\n]*", "", SCHED_CPP)
+        raw = re.findall(r"\bSerialWrite\s*\([^;]*(?:->|\.)\s*name\b[^;]*;", code)
+        self.assertEqual(raw, [], "write task names with SerialWriteTaskName")
+        self.assertIn("SerialWriteTaskName(task)", fn_body(SCHED_CPP, "[[noreturn]] void FinalizeCurrentCancellation(Task* task)"))
+
 
 class KillReasonContract(unittest.TestCase):
     def test_explicit_exit_is_the_normal_exit_reason(self) -> None:

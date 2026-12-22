@@ -8,7 +8,7 @@
  * for during startup.
  *
  * Why an honest failing export beats no export: an import the loader
- * cannot resolve is bound to a stub that SYS_EXITs the process on
+ * cannot resolve is bound to a stub that ends the process on
  * first call. A guest that calls LoadResource and gets NULL takes its
  * own documented error path; a guest that calls an unresolved
  * LoadResource dies. Every STUB below is therefore deliberate — it
@@ -26,6 +26,7 @@
 #elif defined(DUETOS_K32_32_HOST_TEST)
 /* Host test supplies duet_syscall*, SetLastError, VirtualAlloc/Free/Protect,
  * Duet32IsFileHandle, and Duet32FileIoLock/Unlock before including this TU. */
+#include "../common/duet32_process_exit.h"
 #include "kernel32_32_fmtmsg.h"
 #include "kernel32_32_paths.h"
 #else
@@ -998,21 +999,26 @@ typedef struct
     unsigned long long ullAvailExtendedVirtual;
 } DUET32_MEMORYSTATUSEX;
 
+static int k32_32_sys_mem_status(DUET32_MEMORYSTATUSEX* status)
+{
+    return duet_syscall1(47 /* SYS_MEM_STATUS */, (unsigned)(unsigned long)status);
+}
+
+/* The kernel fills the whole struct from its frame counters, or leaves it
+ * alone and fails. Only the address-space figures need fixing up: the kernel
+ * reports the 64-bit user range, a 32-bit program has 2 GiB. */
 __declspec(dllexport) BOOL __stdcall GlobalMemoryStatusEx(DUET32_MEMORYSTATUSEX* lpBuffer)
 {
-    if (!lpBuffer || lpBuffer->dwLength < sizeof(*lpBuffer))
+    const unsigned long long user_bytes = 0x7FFE0000ULL; /* 0x00010000..0x7FFEFFFF, as GetSystemInfo reports */
+    unsigned long long mapped;
+    if (!lpBuffer || lpBuffer->dwLength != sizeof(*lpBuffer) || k32_32_sys_mem_status(lpBuffer) != 0)
     {
         SetLastError(87 /* ERROR_INVALID_PARAMETER */);
         return 0;
     }
-    lpBuffer->dwMemoryLoad = 25u;
-    lpBuffer->ullTotalPhys = 512ULL * 1024ULL * 1024ULL;
-    lpBuffer->ullAvailPhys = 384ULL * 1024ULL * 1024ULL;
-    lpBuffer->ullTotalPageFile = 512ULL * 1024ULL * 1024ULL;
-    lpBuffer->ullAvailPageFile = 384ULL * 1024ULL * 1024ULL;
-    lpBuffer->ullTotalVirtual = 2048ULL * 1024ULL * 1024ULL;
-    lpBuffer->ullAvailVirtual = 1536ULL * 1024ULL * 1024ULL;
-    lpBuffer->ullAvailExtendedVirtual = 0ULL;
+    mapped = lpBuffer->ullTotalVirtual - lpBuffer->ullAvailVirtual;
+    lpBuffer->ullTotalVirtual = user_bytes;
+    lpBuffer->ullAvailVirtual = (mapped < user_bytes) ? user_bytes - mapped : 0ULL;
     return 1;
 }
 
@@ -1149,7 +1155,7 @@ __declspec(dllexport) void __stdcall FatalAppExitA(UINT uAction, const char* lpM
     (void)uAction;
     if (lpMessageText)
         OutputDebugStringA(lpMessageText);
-    (void)duet_syscall1(0 /* SYS_EXIT */, 1u);
+    duet32_process_exit(1u);
 }
 
 __declspec(dllexport) int __stdcall CompareFileTime(const DWORD* ft1, const DWORD* ft2)
@@ -1399,6 +1405,9 @@ __declspec(dllexport) HANDLE __stdcall FindFirstFileA(const char* lpFileName, vo
     return h;
 }
 
+/* `hfile` is a kernel handle of the mapping's own (or the program's value when
+ * that names no file). Its views use the same one, and the last of mapping
+ * handle and views closes it, so the program may close its handle in any way. */
 typedef struct
 {
     int in_use;
@@ -1420,10 +1429,34 @@ typedef struct
 static K32MapSlot32 s_map_slots[16];
 static K32MapView32 s_map_views[32];
 
+/* A mapping handle or a view just went: close the file if it was the last. The
+ * tables are unlocked, like the rest of the mapping code. */
+static void k32_32_release_mapped_file(HANDLE hfile)
+{
+    if (!Duet32IsFileHandle(hfile))
+        return;
+    for (int i = 0; i < 16; ++i)
+    {
+        if (s_map_slots[i].in_use && s_map_slots[i].hfile == hfile)
+            return;
+    }
+    for (int i = 0; i < 32; ++i)
+    {
+        if (s_map_views[i].in_use && s_map_views[i].hfile == hfile)
+            return;
+    }
+    duet_syscall1(22 /* SYS_FILE_CLOSE */, (unsigned)(unsigned long)hfile);
+}
+
 void k32_32_close_mapping(unsigned raw)
 {
-    if (raw >= 0xD04A0001u && raw < 0xD04A0011u)
-        s_map_slots[raw - 0xD04A0001u].in_use = 0;
+    if (raw < 0xD04A0001u || raw >= 0xD04A0011u)
+        return;
+    K32MapSlot32* sl = &s_map_slots[raw - 0xD04A0001u];
+    if (!sl->in_use)
+        return;
+    sl->in_use = 0;
+    k32_32_release_mapped_file(sl->hfile);
 }
 
 __declspec(dllexport) HANDLE __stdcall CreateFileMappingA(HANDLE hFile, void* sec, DWORD protect, DWORD sizeHigh,
@@ -1462,6 +1495,22 @@ __declspec(dllexport) HANDLE __stdcall CreateFileMappingA(HANDLE hFile, void* se
     {
         if (!s_map_slots[i].in_use)
         {
+            if (Duet32IsFileHandle(hFile))
+            {
+                /* GAP: this takes one of the 16 file handles of the process -
+                 * revisit when that table grows. */
+                const unsigned hf = (unsigned)(unsigned long)hFile;
+                const int own = duet_syscall2(240 /* SYS_WIN32_EXT_OP */, 21u /* kWin32ExtFileDuplicate */, hf);
+                if (own <= 0)
+                {
+                    unsigned long long fsz = 0ULL;
+                    const int live =
+                        duet_syscall2(24 /* SYS_FILE_FSTAT */, hf, (k32_32_uarg_t)(unsigned long)&fsz) == 0;
+                    SetLastError(live ? 8u /* ERROR_NOT_ENOUGH_MEMORY */ : 6u /* ERROR_INVALID_HANDLE */);
+                    return (HANDLE)0;
+                }
+                hFile = (HANDLE)(unsigned long)(unsigned)own;
+            }
             s_map_slots[i].in_use = 1;
             s_map_slots[i].hfile = hFile;
             s_map_slots[i].protect = base_prot;
@@ -1614,6 +1663,7 @@ __declspec(dllexport) BOOL __stdcall UnmapViewOfFile(const void* lpBaseAddress)
                     (void)duet_syscall3(23 /* SYS_FILE_SEEK */, hf, (unsigned)saved_pos, 0u /* SEEK_SET */);
                 Duet32FileIoUnlock(hf);
             }
+            k32_32_release_mapped_file(hfile);
             break;
         }
     }
@@ -1624,12 +1674,6 @@ __declspec(dllexport) BOOL __stdcall UnmapViewOfFile(const void* lpBaseAddress)
         return 0;
     }
     return freed;
-}
-
-__declspec(dllexport) BOOL __stdcall FlushFileBuffers(HANDLE hFile)
-{
-    (void)hFile;
-    return 1;
 }
 
 __declspec(dllexport) BOOL __stdcall DuplicateHandle(HANDLE hSrcProc, HANDLE hSrc, HANDLE hDstProc, HANDLE* lpDst,
@@ -2472,16 +2516,26 @@ __declspec(dllexport) BOOL __stdcall GlobalUnlock(HANDLE hMem)
 
 __declspec(dllexport) void __stdcall GlobalMemoryStatus(DWORD* lpBuffer)
 {
+    DUET32_MEMORYSTATUSEX ex;
+    unsigned long long sizes[6];
+    int i;
     if (!lpBuffer)
         return;
-    lpBuffer[0] = 32u;                   /* dwLength */
-    lpBuffer[1] = 20u;                   /* dwMemoryLoad */
-    lpBuffer[2] = 1024u * 1024u * 1024u; /* dwTotalPhys = 1 GiB */
-    lpBuffer[3] = 768u * 1024u * 1024u;  /* dwAvailPhys */
-    lpBuffer[4] = 1024u * 1024u * 1024u; /* dwTotalPageFile */
-    lpBuffer[5] = 768u * 1024u * 1024u;  /* dwAvailPageFile */
-    lpBuffer[6] = 2048u * 1024u * 1024u; /* dwTotalVirtual */
-    lpBuffer[7] = 1536u * 1024u * 1024u; /* dwAvailVirtual */
+    ex.dwLength = sizeof(ex);
+    if (!GlobalMemoryStatusEx(&ex))
+        return;
+    sizes[0] = ex.ullTotalPhys;
+    sizes[1] = ex.ullAvailPhys;
+    sizes[2] = ex.ullTotalPageFile;
+    sizes[3] = ex.ullAvailPageFile;
+    sizes[4] = ex.ullTotalVirtual;
+    sizes[5] = ex.ullAvailVirtual;
+    lpBuffer[0] = 32u; /* dwLength */
+    lpBuffer[1] = ex.dwMemoryLoad;
+    /* The fields hold 32 bits. Windows caps them at 2 GiB - 1 so programs
+     * that treat them as signed keep working; do the same. */
+    for (i = 0; i < 6; ++i)
+        lpBuffer[2 + i] = (sizes[i] > 0x7FFFFFFFULL) ? 0x7FFFFFFFu : (DWORD)sizes[i];
 }
 
 __declspec(dllexport) BOOL __stdcall IsBadCodePtr(const void* lpfn)
@@ -2543,21 +2597,6 @@ __declspec(dllexport) HANDLE __stdcall OpenMutexA(DWORD desired, BOOL inherit, c
     return OpenMutexW(desired, inherit, w);
 }
 
-__declspec(dllexport) BOOL __stdcall PeekNamedPipe(HANDLE hPipe, void* buf, DWORD sz, DWORD* read, DWORD* avail,
-                                                   DWORD* left)
-{
-    (void)hPipe;
-    (void)buf;
-    (void)sz;
-    if (read)
-        *read = 0u;
-    if (avail)
-        *avail = 0u;
-    if (left)
-        *left = 0u;
-    return 1;
-}
-
 __declspec(dllexport) int __stdcall GetThreadPriority(HANDLE hThread)
 {
     (void)hThread;
@@ -2594,15 +2633,6 @@ __declspec(dllexport) BOOL __stdcall TerminateThread(HANDLE hThread, DWORD dwExi
     (void)hThread;
     (void)dwExitCode;
     return 1;
-}
-
-__declspec(dllexport) DWORD __stdcall WaitForMultipleObjects(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
-                                                             DWORD dwMilliseconds)
-{
-    (void)bWaitAll;
-    if (nCount == 0u || !lpHandles)
-        return 0xFFFFFFFFu;
-    return WaitForSingleObject(lpHandles[0], dwMilliseconds);
 }
 
 __declspec(dllexport) BOOL __stdcall SetConsoleCtrlHandler(void* HandlerRoutine, BOOL Add)

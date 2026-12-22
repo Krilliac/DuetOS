@@ -8,7 +8,7 @@
  * are never followed, so a revocation fetch can never trigger a TLS
  * handshake (and with it another revocation check).
  *
- * Threading: runs on the handshake thread; blocks for at most ~3 s of DNS
+ * Threading: runs on the handshake thread; blocks for at most ~4.5 s of DNS
  * polling plus the TCP connect and an overall kFetchDeadlineTicks read
  * deadline. All buffers are heap/stack-local to one call.
  */
@@ -17,9 +17,12 @@
 
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "net/dns_retry.h"
 #include "net/http.h"
 #include "net/socket.h"
 #include "net/stack.h"
+#include "net/stream_poll.h"
+#include "net/tls_socket.h"
 #include "sched/sched.h"
 #include "time/tick.h"
 #include "time/timekeeper.h"
@@ -30,8 +33,7 @@ namespace duetos::net::tls
 namespace
 {
 
-constexpr u64 kDnsPollTicks = 300;        // 3 s at the 100 Hz kernel tick
-constexpr u64 kRecvTimeoutTicks = 500;    // 5 s per blocking read
+constexpr u64 kRecvIdleTicks = 500;       // 5 s without a byte
 constexpr u64 kFetchDeadlineTicks = 1000; // 10 s for the whole response
 
 // Freshness checks run against the RTC but never before the release floor
@@ -77,24 +79,43 @@ bool ResolveIpv4(const char* host, Ipv4Address* out)
 {
     if (ParseDottedQuad(host, out))
         return true;
-    u32 iface = kInvalidNetInterfaceIndex;
-    Ipv4InterfaceConfig cfg{};
-    if (!ActiveIpv4ConfigRead(&iface, &cfg, Ipv4ConfigRequirement::Dns))
-        return false;
     DnsQueryReceipt receipt = kInvalidDnsQueryReceipt;
-    if (!NetDnsQueryA(iface, cfg.dns, host, &receipt))
-        return false;
-    for (u64 i = 0; i < kDnsPollTicks; ++i)
+    const DnsQueryHold hold(receipt); // given back on every way out
+    // Every attempt asks the resolver of that moment: the interface may have
+    // come back on another network since the last one.
+    const auto ask = [&]
     {
-        sched::SchedSleepTicks(1);
-        const DnsResult r = NetDnsResultRead(receipt);
+        u32 iface = kInvalidNetInterfaceIndex;
+        Ipv4InterfaceConfig cfg{};
+        return ActiveIpv4ConfigRead(&iface, &cfg, Ipv4ConfigRequirement::Dns) &&
+               NetDnsQueryA(iface, cfg.dns, host, &receipt);
+    };
+    if (!ask())
+        return false;
+    // A lookup can be pushed out or fail for a moment without the name being
+    // wrong; without a re-send the check would soft-fail.
+    DnsRetryState retry{};
+    for (;;)
+    {
+        if (TlsSocketInterrupted())
+            return false;
+        // Wakes as soon as the lookup is decided, at the latest after one tick.
+        const DnsResult r = NetDnsResultWait(receipt, 1);
         if (r.resolved)
         {
             *out = r.ip;
             return true;
         }
+        if (r.no_such_name)
+            return false; // the resolver answered: asking again cannot help
+        if (r.superseded)
+            sched::SchedSleepTicks(1); // a decided lookup returns at once, but the retry policy counts ticks
+        const DnsRetryStep step = DnsRetryTick(kDnsRetryRevocation, retry, r.superseded);
+        if (step == DnsRetryStep::GiveUp)
+            return false;
+        if (step == DnsRetryStep::Resend && !ask())
+            return false;
     }
-    return false;
 }
 
 struct SockCtx
@@ -106,9 +127,9 @@ struct SockCtx
 i64 SockRead(void* ctx, u8* buf, u32 len)
 {
     SockCtx* sc = static_cast<SockCtx*>(ctx);
-    if (time::TickCount() > sc->deadline)
-        return -1; // overall deadline: a trickling responder cannot stall the handshake
-    return SocketRecvStream(sc->idx, buf, len);
+    // Overall deadline: a trickling responder cannot stall the handshake.
+    return StreamRecvPolled([&] { return SocketRecvStream(sc->idx, buf, len); },
+                            [&] { return time::TickCount() > sc->deadline || TlsSocketInterrupted(); }, kRecvIdleTicks);
 }
 
 i64 SockWrite(void* ctx, const u8* buf, u32 len)
@@ -181,7 +202,7 @@ bool KernelHttpFetch(const char* url, const u8* post_body, u32 post_len, const c
         KLOG_WARN_S("net/tls-rev", "revocation fetch: connect failed", "host", spec->host);
         return false;
     }
-    SocketSetRecvTimeout(static_cast<u32>(sock), kRecvTimeoutTicks);
+    SocketSetRecvTimeout(static_cast<u32>(sock), kStreamRecvPollTicks);
 
     SockCtx sc{static_cast<u32>(sock), time::TickCount() + kFetchDeadlineTicks};
     http::HttpTransport transport{SockRead, SockWrite, &sc};
@@ -201,7 +222,7 @@ bool KernelHttpFetch(const char* url, const u8* post_body, u32 post_len, const c
     http::HttpResult* result = static_cast<http::HttpResult*>(mm::KMalloc(sizeof(http::HttpResult)));
     if (result == nullptr)
         return false;
-    *result = http::HttpResult{};
+    http::HttpResultReset(result);
     struct FreeResult
     {
         http::HttpResult* p;

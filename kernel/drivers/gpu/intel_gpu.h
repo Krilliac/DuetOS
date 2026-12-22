@@ -28,12 +28,10 @@
  *   - `Bringup(GpuInfo&)` — allocate a 4 KiB DMA-coherent ring
  *     buffer for the Render Command Streamer (RCS, MMIO 0x2000),
  *     program the ring head/tail/start, fire a NOOP MI command
- *     into the ring as a sanity check, and stop. The ring is left
- *     armed; the only workload path below is gated behind the
- *     offscreen BLT proof and a kernel-owned surface descriptor.
- *     Bring-up exits early with `Unsupported` until the register
- *     pokes have been validated on real silicon.
- *   - `IntelBltColorFill(...)` â€” after the offscreen BLT probe has
+ *     into the ring as a sanity check, then prove a store, a batch and
+ *     an offscreen 2D fill. The ring stays armed only when the fill is
+ *     verified; otherwise it is stopped and forcewake is released.
+ *   - `IntelBltColorFill(...)` — after the offscreen BLT probe has
  *     verified execution, synchronously fill a validated, kernel-owned
  *     contiguous compose surface. The compositor keeps its CPU path as
  *     the fallback; firmware scanout and unowned BitBlt sources remain
@@ -42,8 +40,8 @@
  * Out of scope (v0):
  *   - Modeset (DDI / display-pipe programming, EDID consumption
  *     beyond what `drivers/gpu/edid.h` already does).
- *   - GTT page-table programming (we'd need a DRM-style virtual
- *     memory manager for guest GPU pointers).
+ *   - Per-process GTT (the driver uses the global table only, see
+ *     intel_ggtt.h).
  *   - Power management (RC6, freq scaling, package C-states).
  *   - Per-engine scheduler classes (RCS, BCS, VCS, VECS), direct
  *     firmware-scanout writes, and source-surface BitBlt submission.
@@ -121,10 +119,11 @@ inline constexpr u64 kIntelRegPwrWellCtl2 = 0x45404;
 // Render Command Streamer ring registers (Gen9+ canonical layout).
 inline constexpr u64 kIntelRcsTail = 0x2030;  // RCS_TAIL
 inline constexpr u64 kIntelRcsHead = 0x2034;  // RCS_HEAD
-inline constexpr u64 kIntelRcsStart = 0x2038; // RCS_START (ring buffer GPA)
+inline constexpr u64 kIntelRcsStart = 0x2038; // RCS_START (GGTT address)
 inline constexpr u64 kIntelRcsCtl = 0x203C;   // RCS_CTL
 inline constexpr u32 kIntelRingEnable = 1u << 0;
 inline constexpr u32 kIntelRingLengthMask = 0x1FF000u;
+inline constexpr u32 kIntelRingHeadAddrMask = 0x001FFFFCu; // RCS_HEAD offset; bits 31:21 count the wraps
 
 // RCS RING_MI_MODE (ring base 0x2000 + 0x9C). STOP_RING (bit 8) parks
 // the command streamer; it must be cleared (un-stopped) before the
@@ -142,15 +141,12 @@ inline constexpr u64 kIntelRingBytes = 4096; // single-page ring
 //   MI_NOOP            — 1 dword, side-effect-free
 //   MI_STORE_DWORD_IMM — 4 dwords on Gen9+ (variant we use):
 //                        opcode | (length=2), address (lo), address (hi), data
-//                        Stores the literal `data` to the GPA at `(hi<<32)|lo`.
-//                        On Gen9+ the canonical encoding stores the high half
-//                        to a Bit 22-set "use_global_gtt" address; we pass a
-//                        physical address with the GGTT-bypass bit clear,
-//                        which the engine treats as a guest-physical store
-//                        through the gtt-bypass aperture (same convention the
-//                        ring buffer itself uses for RCS_START).
+//                        Stores the literal `data` at the address. Bit 22
+//                        makes that a GGTT address; without it the engine uses
+//                        the per-process table, which this driver never sets up.
 inline constexpr u32 kIntelMiNoop = 0x00000000u;
-inline constexpr u32 kIntelMiStoreDwordImm = (0x20u << 23) | (4u - 2u); // opcode 0x20, length=2 dwords
+inline constexpr u32 kIntelMiUseGgtt = 1u << 22;
+inline constexpr u32 kIntelMiStoreDwordImm = (0x20u << 23) | kIntelMiUseGgtt | (4u - 2u); // opcode 0x20, length=2
 
 /// Fire one MI_STORE_DWORD_IMM through the RCS that writes
 /// `value` to a DMA-coherent scratch dword the driver owns, then
@@ -162,8 +158,7 @@ inline constexpr u32 kIntelMiStoreDwordImm = (0x20u << 23) | (4u - 2u); // opcod
 /// failure / scratch unavailable / poll timeout).
 ///
 /// Idempotent — the scratch buffer is allocated on first call
-/// and retained for the boot. Safe to invoke from the boot
-/// self-test, the `gpu` shell command, or a CI smoke harness.
+/// and retained for the boot. Bringup's first verification step.
 u32 IntelRcsStoreImmProbe(u32 value);
 
 /// True iff the operator passed `intel_safe` or `intel_safe=1` on the
@@ -258,12 +253,17 @@ const IntelGucRuntimeState& IntelGetGucRuntimeState();
 void Probe(GpuInfo& g);
 
 /// Bring the Render Command Streamer ring online. Allocates a
-/// 4 KiB DMA-coherent ring buffer in Zone::Dma32, programs
+/// 4 KiB DMA-coherent ring buffer, maps it into the GGTT (without a
+/// mapping it returns `Unsupported` and leaves the ring alone), programs
 /// RCS_HEAD / RCS_TAIL / RCS_START / RCS_CTL, writes a short
 /// stream of `MI_NOOP` instructions, and bounded-polls RCS_HEAD
-/// until it catches up to RCS_TAIL. On success `g_brought_up`
-/// flips to true, the ring buffer is retained for the lifetime
-/// of the boot, and `[gpu/intel/rcs] ring online …` is logged.
+/// until it catches up to RCS_TAIL, then logs
+/// `[gpu/intel/rcs] ring online …`. A live ring is verified on the
+/// spot, in every build: store, batch and offscreen 2D fill. Only a
+/// verified fill keeps it; otherwise the ring is stopped, forcewake
+/// is released and `Unsupported` is returned. A ring given up here or
+/// by a later timeout stays given up for the boot: every later call
+/// returns `Unsupported` without a register write.
 /// On timeout the ring is stopped and quiesced; if MODE_IDLE is not
 /// confirmed, the ring buffer is quarantined for the boot instead of
 /// freed. A `kGpuRingBringupFail` probe fires (carrying the last-seen
@@ -273,22 +273,21 @@ void Probe(GpuInfo& g);
 /// engine again.
 ::duetos::core::Result<void> Bringup(GpuInfo& g);
 
-/// True iff a successful Bringup has run on at least one
-/// Intel display controller this boot. Drivers / self-tests
-/// gate "do we have a real GPU ring to dispatch to?" against
-/// this. Cleared by `GpuShutdown` -> intel-specific reset path
-/// when one is added; for v0 the flag stays set for the boot.
+/// True while a ring that Bringup verified is live. A submission
+/// that times out gives the ring up and clears it. It survives a
+/// drivers/gpu restart, as the ring does.
 bool IsBroughtUp();
 
-/// Boot self-test. Walks the GPU records discovered by
-/// `gpu::GpuInit`; if an Intel display controller is present
-/// and `IsBroughtUp()` returned true, emits the structural
-/// sentinel `[gpu/intel/rcs] selftest PASS (...)` line CI greps
-/// for. If no Intel controller is present (typical QEMU smoke),
-/// emits `[gpu/intel/rcs] no Intel device — skipped`. If an
-/// Intel controller IS present but bring-up did NOT succeed,
-/// emits a WARN + fires `kBootSelftestFail` so a regression
-/// gets caught on the next clean-boot grep. Never panics —
+/// Boot self-test. Reports what Bringup's verification read back; it
+/// submits nothing itself. Walks the GPU records discovered by
+/// `gpu::GpuInit`; if an Intel display controller is present and the
+/// store landed, emits the structural sentinel
+/// `[gpu/intel/rcs] selftest PASS (...)`, then one line each for the
+/// batch and the 2D fill. If no Intel controller is present (typical
+/// QEMU smoke), emits `[gpu/intel/rcs] no Intel device — skipped`. If
+/// an Intel controller IS present but the ring never came online or
+/// dropped the store, emits a FAIL line + fires `kBootSelftestFail` so
+/// a regression gets caught on the next clean-boot grep. Never panics —
 /// hardware that doesn't expose a working RCS today is a
 /// documented limitation, not a kernel bug.
 void IntelRcsRingSelfTest();

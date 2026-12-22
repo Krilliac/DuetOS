@@ -7,6 +7,7 @@
 #include "fs/ext4.h"
 #include "fs/fat32.h"
 #include "fs/ntfs.h"
+#include "fs/quota_policy.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
 #include "log/klog.h"
@@ -180,8 +181,17 @@ MountId MountPinnedImpl(const char* mount_point, FsType fs_type, u32 block_handl
     }
     else if (fs_type == FsType::Exfat)
     {
-        const exfat::Volume* vol = exfat::ExfatVolumeByIndex(block_handle - 1u);
-        if (vol == nullptr || vol->read_only)
+        exfat::VolumeInfo info{};
+        if (exfat::ExfatVolumeInfo(block_handle - 1u, expected_mount_incarnation, &info))
+        {
+            pinned_incarnation = info.epoch;
+            resolved_read_only = resolved_read_only || info.read_only;
+        }
+        else if (expected_mount_incarnation != 0u)
+        {
+            return kInvalidMountId;
+        }
+        else
         {
             resolved_read_only = true;
         }
@@ -204,6 +214,7 @@ MountId MountPinnedImpl(const char* mount_point, FsType fs_type, u32 block_handl
     }
 
     MountId assigned = kInvalidMountId;
+    u32 seq = 0;
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_table_lock);
         // Reject duplicate mount points under the registry lock.
@@ -226,7 +237,8 @@ MountId MountPinnedImpl(const char* mount_point, FsType fs_type, u32 block_handl
                     StrCopyCapped(g_mounts[i].mount_point, sizeof(g_mounts[i].mount_point), mount_point);
                     g_mounts[i].fs_type = fs_type;
                     g_mounts[i].block_handle = block_handle;
-                    g_mounts[i].mount_seq = g_mount_seq++;
+                    seq = g_mount_seq++;
+                    g_mounts[i].mount_seq = seq;
                     if (g_mount_seq == 0u)
                         g_mount_seq = 1u;
                     g_mounts[i].read_only = resolved_read_only;
@@ -244,6 +256,16 @@ MountId MountPinnedImpl(const char* mount_point, FsType fs_type, u32 block_handl
     if (assigned != kInvalidMountId)
     {
         KLOG_INFO_S("fs/mount", "registered", "mount_point", mount_point);
+        // Outside the table lock: the policy reads the RTC, which is slow.
+        quota::QuotaPolicyOnMount(mount_point, fs_type, block_handle, seq);
+        // An unmount since then may have been reported first, when the policy
+        // did not know this mount yet: report it again.
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_table_lock);
+        const bool still_mounted =
+            __atomic_load_n(&g_mounts[assigned].in_use, __ATOMIC_ACQUIRE) && g_mounts[assigned].mount_seq == seq;
+        sync::SpinLockRelease(g_mount_table_lock, flags);
+        if (!still_mounted)
+            quota::QuotaPolicyOnUmount(mount_point, seq);
     }
     return assigned;
 }
@@ -283,11 +305,17 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
     {
         return kInvalidMountId;
     }
+    // A volume of the disk that was on this handle before does not count: the
+    // mount below takes a new slot then, which a failure has to give back.
+    const u32 live_generation = drivers::storage::BlockDeviceGeneration(block_handle);
     bool already_mounted_ro = false;
     for (u32 i = 1; i < fat32::kMaxVolumes; ++i)
     {
         const fat32::Volume* existing = fat32::Fat32Volume(i);
-        if (existing != nullptr && existing->block_handle == block_handle && existing->read_only)
+        if (existing != nullptr &&
+            fat32::Fat32VolumeMatchesIdentity(existing, block_handle, live_generation,
+                                              fat32::Fat32VolumeMountIncarnation(existing)) &&
+            fat32::Fat32VolumeMountedReadOnly(existing)) // the slot the backend adopts
         {
             already_mounted_ro = true;
             break;
@@ -307,8 +335,15 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
         }
         return kInvalidMountId;
     }
-    const MountId id = MountPinnedImpl(mount_point, FsType::Fat32, vol_idx, /*expected_block_gen=*/0u,
-                                       /*expected_mount_incarnation=*/0u, /*force_read_only=*/true);
+    // A probe on another CPU may already have given the slot to another disk.
+    const fat32::Volume* const mounted = fat32::Fat32Volume(vol_idx);
+    const u64 incarnation = fat32::Fat32VolumeMountIncarnation(mounted);
+    if (!fat32::Fat32VolumeMatchesIdentity(mounted, block_handle, /*expected_block_gen=*/0u, incarnation))
+    {
+        return kInvalidMountId;
+    }
+    const MountId id = MountPinnedImpl(mount_point, FsType::Fat32, vol_idx, /*expected_block_gen=*/0u, incarnation,
+                                       /*force_read_only=*/true);
     if (id == kInvalidMountId)
     {
         if (!already_mounted_ro)
@@ -334,11 +369,15 @@ MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, 
     {
         return kInvalidMountId;
     }
+    // A volume of the disk that was on this handle before does not count: the
+    // mount below takes a new slot then, which a failure has to give back.
+    const u32 live_generation = drivers::storage::BlockDeviceGeneration(block_handle);
     bool already_mounted_ro = false;
     for (u32 i = 1u; i < exfat::kMaxVolumes; ++i)
     {
-        const exfat::Volume* existing = exfat::ExfatVolumeByIndex(i);
-        if (existing != nullptr && existing->block_handle == block_handle && existing->read_only)
+        exfat::VolumeInfo existing{};
+        if (exfat::ExfatVolumeInfo(i, 0u, &existing) && existing.block_handle == block_handle &&
+            existing.block_generation == live_generation && existing.read_only)
         {
             already_mounted_ro = true;
             break;
@@ -358,8 +397,14 @@ MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, 
         }
         return kInvalidMountId;
     }
+    // An unmount on another CPU may already have given the slot away again.
+    exfat::VolumeInfo mounted{};
+    if (!exfat::ExfatVolumeInfo(vol_idx, 0u, &mounted) || mounted.block_handle != block_handle)
+    {
+        return kInvalidMountId;
+    }
     const MountId id = MountPinnedImpl(mount_point, FsType::Exfat, vol_idx + 1u, /*expected_block_gen=*/0u,
-                                       /*expected_mount_incarnation=*/0u, /*force_read_only=*/true);
+                                       mounted.epoch, /*force_read_only=*/true);
     if (id == kInvalidMountId)
     {
         if (!already_mounted_ro)
@@ -420,12 +465,14 @@ bool VfsUmount(MountId id)
         return false;
     }
     char mp_copy[sizeof(MountEntry::mount_point)] = {};
+    u32 seq = 0;
     bool removed = false;
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_table_lock);
         if (__atomic_load_n(&g_mounts[id].in_use, __ATOMIC_ACQUIRE))
         {
             StrCopyCapped(mp_copy, sizeof(mp_copy), g_mounts[id].mount_point);
+            seq = g_mounts[id].mount_seq;
             __atomic_store_n(&g_mounts[id].in_use, false, __ATOMIC_RELEASE);
             g_mounts[id] = MountEntry{};
             --g_mount_count;
@@ -436,6 +483,7 @@ bool VfsUmount(MountId id)
     if (removed)
     {
         KLOG_INFO_S("fs/mount", "unregistered", "mount_point", mp_copy);
+        quota::QuotaPolicyOnUmount(mp_copy, seq);
     }
     return removed;
 }
@@ -826,16 +874,18 @@ constinit VfsBackendOps g_fat32_ops = {&Fat32Lookup, &Fat32LookupFromNode};
 // chars, depth up to `kMaxSubdirDepth`) resolve on disk via
 // `exfat::ExfatFindByPath`. The bare mount point resolves to a
 // synthetic root-directory DirEntry, mirroring Fat32LookupPath's
-// synthetic root (fs/fat32_lookup.cpp).
-bool ExfatLookup(u32 block_handle, const char* subpath, void* out_node)
+// synthetic root (fs/fat32_lookup.cpp). `expected_epoch` is the mount's pin
+// (0 = none); the node always carries the epoch it was resolved under, so a
+// later read or listing fails once the slot holds another volume.
+bool ExfatLookupPinned(u32 block_handle, u64 expected_epoch, const char* subpath, void* out_node)
 {
     if (subpath == nullptr || out_node == nullptr || block_handle == 0)
     {
         return false;
     }
     const u32 vol_idx = block_handle - 1;
-    const exfat::Volume* v = exfat::ExfatVolumeByIndex(vol_idx);
-    if (v == nullptr)
+    exfat::VolumeInfo info{};
+    if (!exfat::ExfatVolumeInfo(vol_idx, expected_epoch, &info))
     {
         return false;
     }
@@ -854,7 +904,7 @@ bool ExfatLookup(u32 block_handle, const char* subpath, void* out_node)
         root.name[0] = '\0';
         root.attributes = exfat::kAttrDirectory; // FAT-style DIR bit
         root.no_fat_chain = false;
-        root.first_cluster = v->first_cluster_of_root;
+        root.first_cluster = info.first_cluster_of_root;
         root.valid_data_len = 0;
         root.size_bytes = 0;
         *out = VfsNode{};
@@ -862,12 +912,13 @@ bool ExfatLookup(u32 block_handle, const char* subpath, void* out_node)
         out->ramfs = nullptr;
         out->exfat_volume_idx = vol_idx;
         out->exfat_entry = root;
+        out->expected_mount_incarnation = info.epoch;
         SetBackendPathCanonical(out, "/");
         return true;
     }
 
     exfat::DirEntry entry{};
-    if (!exfat::ExfatFindByPath(v, subpath, &entry))
+    if (!exfat::ExfatFindByPathPinned(vol_idx, info.epoch, subpath, &entry))
     {
         return false;
     }
@@ -876,8 +927,14 @@ bool ExfatLookup(u32 block_handle, const char* subpath, void* out_node)
     out->ramfs = nullptr;
     out->exfat_volume_idx = vol_idx;
     out->exfat_entry = entry;
+    out->expected_mount_incarnation = info.epoch;
     SetBackendPathCanonical(out, subpath);
     return true;
+}
+
+bool ExfatLookup(u32 block_handle, const char* subpath, void* out_node)
+{
+    return ExfatLookupPinned(block_handle, 0u, subpath, out_node);
 }
 
 bool ExfatLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel_path_max, void* out_node)
@@ -895,8 +952,9 @@ bool ExfatLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 re
     {
         return false;
     }
-    const exfat::Volume* v = exfat::ExfatVolumeByIndex(root->exfat_volume_idx);
-    if (v == nullptr)
+    const u64 epoch = root->expected_mount_incarnation;
+    exfat::VolumeInfo info{};
+    if (epoch == 0u || !exfat::ExfatVolumeInfo(root->exfat_volume_idx, epoch, &info))
     {
         return false;
     }
@@ -911,7 +969,7 @@ bool ExfatLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 re
     {
         base = root->backend_path;
     }
-    else if (root->exfat_entry.first_cluster == v->first_cluster_of_root)
+    else if (root->exfat_entry.first_cluster == info.first_cluster_of_root)
     {
         base = "/";
     }
@@ -925,7 +983,7 @@ bool ExfatLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 re
         return false;
     }
     exfat::DirEntry entry{};
-    if (!exfat::ExfatFindByPath(v, joined, &entry))
+    if (!exfat::ExfatFindByPathPinned(root->exfat_volume_idx, epoch, joined, &entry))
     {
         return false;
     }
@@ -933,6 +991,7 @@ bool ExfatLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 re
     out->backend = VfsBackend::Exfat;
     out->exfat_volume_idx = root->exfat_volume_idx;
     out->exfat_entry = entry;
+    out->expected_mount_incarnation = epoch;
     StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
     return true;
 }
@@ -1274,6 +1333,9 @@ bool Ext4LookupFromInode(u32 block_handle, u32 start_inode, const char* base_pat
     {
         return false;
     }
+    // Before the first read: when another disk comes into the slot meanwhile,
+    // the node keeps the old one's generation and its reader refuses it.
+    const u32 generation = v->block_generation;
 
     constexpr u32 kExt4RootInode = 2u;
     const char* eff_base =
@@ -1300,6 +1362,7 @@ bool Ext4LookupFromInode(u32 block_handle, u32 start_inode, const char* base_pat
         out->backend = VfsBackend::Ext4;
         out->ext4_block_handle = block_handle;
         out->ext4_inode = start_inode;
+        out->expected_block_generation = generation;
         out->ext4_size_bytes = 0;
         out->ext4_is_dir = true;
         StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
@@ -1363,6 +1426,7 @@ bool Ext4LookupFromInode(u32 block_handle, u32 start_inode, const char* base_pat
         out->backend = VfsBackend::Ext4;
         out->ext4_block_handle = block_handle;
         out->ext4_inode = start_inode;
+        out->expected_block_generation = generation;
         out->ext4_size_bytes = 0;
         out->ext4_is_dir = true;
         StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
@@ -1384,6 +1448,7 @@ bool Ext4LookupFromInode(u32 block_handle, u32 start_inode, const char* base_pat
     out->backend = VfsBackend::Ext4;
     out->ext4_block_handle = block_handle;
     out->ext4_inode = entry.inode;
+    out->expected_block_generation = generation;
     out->ext4_size_bytes = size;
     out->ext4_is_dir = is_dir;
     StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
@@ -1429,8 +1494,16 @@ bool Ext4LookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel
     {
         return false;
     }
-    return Ext4LookupFromInode(root->ext4_block_handle, root->ext4_inode, root->backend_path, rel_path, rel_path_max,
-                               static_cast<VfsNode*>(out_node));
+    const u32 generation = root->expected_block_generation;
+    auto* out = static_cast<VfsNode*>(out_node);
+    if (!Ext4LookupFromInode(root->ext4_block_handle, root->ext4_inode, root->backend_path, rel_path, rel_path_max,
+                             out))
+    {
+        return false;
+    }
+    // The start inode is one of the root's disk, whatever the slot holds now.
+    out->expected_block_generation = generation;
+    return true;
 }
 
 constinit VfsBackendOps g_ext4_ops = {&Ext4Lookup, &Ext4LookupFromNode};
@@ -1483,6 +1556,7 @@ bool NtfsLookup(u32 block_handle, const char* subpath, void* out_node)
         return false;
     }
     auto* out = static_cast<VfsNode*>(out_node);
+    const u32 generation = v->block_generation; // before the first read, as in Ext4LookupFromInode
 
     ntfs::DirEntry entry{};
     if (!ntfs::NtfsLookupPath(*v, subpath, &entry))
@@ -1498,6 +1572,7 @@ bool NtfsLookup(u32 block_handle, const char* subpath, void* out_node)
     out->ntfs_sequence = entry.sequence;
     out->ntfs_size_bytes = size;
     out->ntfs_is_dir = entry.is_directory;
+    out->expected_block_generation = generation;
     SetBackendPathCanonical(out, subpath);
     return true;
 }
@@ -1583,6 +1658,7 @@ bool NtfsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel
     }
 
     const u64 size = cur_is_dir ? 0 : ResolveNtfsNodeSize(*v, cur_ref);
+    const u32 generation = root->expected_block_generation; // the start record is one of that disk
     *out = VfsNode{};
     out->backend = VfsBackend::Ntfs;
     out->ntfs_block_handle = root->ntfs_block_handle;
@@ -1590,6 +1666,7 @@ bool NtfsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel
     out->ntfs_sequence = cur_seq;
     out->ntfs_size_bytes = size;
     out->ntfs_is_dir = cur_is_dir;
+    out->expected_block_generation = generation;
     StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
     return true;
 }
@@ -1770,6 +1847,10 @@ bool VfsMountLookupEntry(const MountEntry& me, const char* subpath, void* out_no
     if (me.fs_type == FsType::DuetFs)
     {
         return DuetFsLookupPinned(me.block_handle, me.expected_block_generation, subpath, out_node);
+    }
+    if (me.fs_type == FsType::Exfat)
+    {
+        return ExfatLookupPinned(me.block_handle, me.expected_mount_incarnation, subpath, out_node);
     }
     const VfsBackendOps* ops = VfsBackendForFsType(me.fs_type);
     if (ops == nullptr || ops->lookup == nullptr)

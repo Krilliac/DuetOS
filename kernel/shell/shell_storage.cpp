@@ -14,9 +14,11 @@
 #include "shell/shell_internal.h"
 
 #include "diag/minidump.h"
+#include "drivers/storage/ahci.h"
 #include "drivers/storage/block.h"
 #include "drivers/storage/nvme.h"
 #include "drivers/video/console.h"
+#include "drivers/virtio/virtio.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
 #include "fs/fat32.h"
@@ -136,6 +138,15 @@ void CmdLsblk()
         WriteHexCol(storage::BlockDiscardIssuedCount(), 0);
         ConsoleWrite("  sectors=");
         WriteHexCol(storage::BlockDiscardSectorsHinted(), 0);
+        ConsoleWriteln("");
+        // Non-zero means disk interrupts were missed and requests waited for
+        // a timer tick instead.
+        ConsoleWrite("MISSED COMPLETION IRQS: nvme=");
+        WriteHexCol(storage::NvmeMissedIrqCompletions(), 0);
+        ConsoleWrite("  ahci=");
+        WriteHexCol(storage::AhciMissedIrqCompletions(), 0);
+        ConsoleWrite("  virtio=");
+        WriteHexCol(duetos::drivers::virtio::VirtioBlkMissedIrqCompletions(), 0);
         ConsoleWriteln("");
     }
 }
@@ -318,7 +329,10 @@ void CmdMkfs(u32 argc, char** argv)
     ConsoleWrite(" (");
     WriteHexCol(sectors, 0);
     ConsoleWriteln(" sectors) as FAT32...");
-    if (!fat::Fat32Format(handle, sectors))
+    const bool formatted = fat::Fat32Format(handle, sectors);
+    // Even a failed format may have erased a DuetFS volume that was here.
+    (void)duetos::fs::duetfs::duetfs_forget_mounts();
+    if (!formatted)
     {
         ConsoleWriteln("mkfs: Fat32Format failed (see klog)");
         return;

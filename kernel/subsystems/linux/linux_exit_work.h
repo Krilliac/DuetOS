@@ -246,6 +246,13 @@ void LinuxExitToUserMode(::duetos::arch::TrapFrame* frame);
 /// -EINTR. Process context.
 bool LinuxWaitInterrupted(::duetos::core::Process* p);
 
+/// True when the next signal the return path delivers runs a handler installed
+/// with SA_RESTART. The dispatcher then runs an interrupted read or receive
+/// again after the handler instead of returning -EINTR. Another thread may take
+/// the signal first; the call is then restarted without a handler run, which
+/// the program cannot tell from a longer wait. Process context.
+bool LinuxPendingSignalRestarts(::duetos::core::Process* p);
+
 /// Outcome of LinuxInterruptibleWait.
 enum class LinuxWaitResult : u8
 {

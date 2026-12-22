@@ -183,6 +183,8 @@ inline constexpr u8 kAkmApPeerKey = 10;
 inline constexpr u8 kAkmFils = 14;
 inline constexpr u8 kAkmFt8021xSha384 = 13;
 inline constexpr u8 kAkmOwe = 18;
+inline constexpr u8 kAkmSaeExtKey = 24;   // SAE with a group-dependent hash
+inline constexpr u8 kAkmFtSaeExtKey = 25; // the same with fast transition
 
 // Minimum / maximum frame body bytes for a sane beacon. The MAC
 // header alone for a beacon is 24 bytes (no Address 4, no QoS,

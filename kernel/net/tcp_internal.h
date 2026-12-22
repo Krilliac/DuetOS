@@ -6,6 +6,7 @@
 #include "net/tcp_sack.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
+#include "util/compiler.h"
 #include "util/types.h"
 
 /*
@@ -22,6 +23,19 @@ namespace duetos::net::tcp
 
 namespace internal
 {
+
+// Sequence-space arithmetic is modulo 2^32 (RFC 9293 3.4). Every sum or
+// difference of sequence numbers goes through these (or sits in a function
+// marked as a whole), so the integer sanitizer reports only real overflows.
+DUETOS_NO_SANITIZE_WRAP constexpr u32 SeqAdd(u32 seq, u32 len)
+{
+    return seq + len;
+}
+/// The number `len` before `seq`; also the bytes from `len` up to `seq`.
+DUETOS_NO_SANITIZE_WRAP constexpr u32 SeqSub(u32 seq, u32 len)
+{
+    return seq - len;
+}
 
 inline constexpr u8 kFlagFin = 0x01;
 inline constexpr u8 kFlagSyn = 0x02;
@@ -40,7 +54,9 @@ inline constexpr u8 kOptSackPermitted = 4;
 inline constexpr u8 kOptSack = 5;
 inline constexpr u8 kOptTimestamp = 8;
 
-inline constexpr u8 kBucketNone = 0xFF;
+// End of a hash chain. Links are slot numbers, so no slot may have this one.
+inline constexpr u16 kBucketNone = 0xFFFF;
+static_assert(kTcbCap <= kBucketNone);
 
 class StackInterfacePinGuard
 {
@@ -83,22 +99,19 @@ struct SegmentBuf
     u8 data[kSegmentBytes];
 };
 
-// One out-of-order received segment, awaiting in-order delivery.
-struct OoSegment
+// A run of received bytes above rcv_nxt, half-open [left, right).
+struct SeqRange
 {
-    bool in_use;
-    u8 _pad[3];
-    u32 seq;
-    u32 len;
-    u8 data[kSegmentBytes];
+    u32 left;
+    u32 right;
 };
 
 struct Tcb
 {
     bool in_use;
     bool is_listener;
-    u8 generation;
     State state;
+    u64 generation; // +1 on every allocation and every free; the low 48 bits are part of the TcbId
 
     NetInterfaceBinding interface_binding;
     Ipv4Address local_ip;
@@ -135,7 +148,8 @@ struct Tcb
     u32 syn_backlog_count;
     u32 backlog_head;
     u32 backlog_tail;
-    u32 backlog_ring[kListenBacklogMax];
+    TcbId backlog_ring[kListenBacklogMax];
+    u32 backlog_arrivals; // children ever queued: the poll token (PollTokensRead)
     sched::WaitQueue accept_wq;
 
     // Child connections track their parent listener so the state
@@ -262,6 +276,9 @@ struct Tcb
     bool nodelay;
     bool sws_override; // SWS override timeout fired: release one held segment (DrainSendBuffer)
     u32 max_snd_wnd;   // Max(SND.WND) seen; RFC 9293 3.8.6.2.1 Fs test (DrainSendBuffer)
+    // Replies to unacceptable ACKs are counted per round (AnswerUnacceptableAck).
+    u64 ack_reply_round_start;
+    u32 ack_replies;
     bool peer_fin_seen;
     u32 peer_fin_seq;
     bool tx_closed;
@@ -272,16 +289,29 @@ struct Tcb
     sched::WaitQueue read_wq;
     sched::WaitQueue write_wq;
     sched::WaitQueue connect_wq;
+    // Bumped before every wake of the three queues above (SignalTcb), so a waiter can prove that nothing happened
+    // between its last look and its park. Never reset, not even when the slot is reused: a waiter still holding the
+    // previous owner's value must see a change.
+    u64 event_seq;
 
     // Bucket linkage. kBucketNone for chain tail.
-    u8 bucket_next;
-    u8 _pad1[3];
+    u16 bucket_next;
 
     // Heap-backed buffers (allocated by AllocTcbBuffers, freed by
     // FreeTcbBuffers).
     u8* sndbuf; // ring of bytes pushed by the user, awaiting TX.
     u8* rcvbuf; // ring of in-order bytes ready for Recv().
     SegmentBuf* rtx_queue;
+
+    // Capacity of rcvbuf: kRcvBufBytes, or more once GrowRcvBuffer swapped in a bigger ring. 0 without buffers.
+    u32 rcvbuf_cap;
+    // Growth measurement: bytes the reader took since rcv_round_start, judged once per round trip.
+    u64 rcv_round_start;
+    u32 rcv_round_bytes;
+    bool rcv_growing; // one GrowRcvBuffer is allocating for this TCB with the lock dropped
+    // Round trip of the handshake, the receiver's only sample until our own data is acknowledged.
+    u32 handshake_rtt_ticks;
+    u64 handshake_sent_ticks;
 
     u32 sndbuf_head;
     u32 sndbuf_tail;
@@ -291,7 +321,11 @@ struct Tcb
     u32 rcvbuf_count;
     u32 rtx_count;
 
-    OoSegment oo_queue[kReassQueueMax];
+    // Out-of-order runs, sorted by sequence, disjoint and not adjacent, all inside (rcv_nxt, rcv_nxt + rcv_wnd). Their
+    // bytes are already in rcvbuf at rcvbuf_head + (left - rcv_nxt).
+    u32 oo_count;
+    u32 oo_newest; // left edge of the segment that arrived last; its run leads the SACK option (RFC 2018 4)
+    SeqRange oo_ranges[kReassRangesMax];
 };
 
 // These are `extern` declarations; the definitions in tcp.cpp are
@@ -302,7 +336,7 @@ struct Tcb
 // definition from here; suppress with that rationale.
 // NOLINTBEGIN(bugprone-dynamic-static-initializers)
 extern constinit Tcb g_tcbs[kTcbCap];
-extern constinit u8 g_buckets[kTcbBuckets];
+extern constinit u16 g_buckets[kTcbBuckets];
 extern constinit Stats g_stats;
 extern constinit bool g_initialised;
 extern constinit u16 g_ephemeral_cursor;
@@ -312,9 +346,16 @@ extern constinit u16 g_ephemeral_cursor;
 // a deterministic function of the 4-tuple so TIME_WAIT old-duplicate
 // monotonicity is preserved across reincarnated connections.
 extern constinit u64 g_isn_secret;
+// Receive-ring bytes above kRcvBufBytes held by all TCBs (atomic: FreeTcbBuffers also runs without g_tcb_lock).
+extern constinit u32 g_rcv_growth_bytes;
 // Cross-CPU guard for the TCB table. Public entry points and the RX/timer
 // paths share this lock; internal state-machine helpers require it held.
 extern constinit sync::SpinLock g_tcb_lock;
+
+// Put a freshly reset slot in use and make sure the tcp-timer task runs: it
+// parks while no connection exists. Caller holds g_tcb_lock. Every path that
+// creates a connection TCB must come through here.
+void MarkTcbLive(Tcb& t);
 // NOLINTEND(bugprone-dynamic-static-initializers)
 
 // Helpers shared across the TCP TUs. All table/state-machine helpers
@@ -334,7 +375,7 @@ u32 BucketHashV6(NetInterfaceBinding binding, const Ipv6Address& local_ip6, u16 
 // tcp.cpp; called from the active-open and passive-open paths.
 u32 GenIsn(Ipv4Address local_ip, u16 local_port, Ipv4Address peer_ip, u16 peer_port);
 u32 GenIsnV6(const Ipv6Address& local_ip6, u16 local_port, const Ipv6Address& remote_ip6, u16 peer_port);
-TcbId MakeId(u32 idx, u8 generation);
+TcbId MakeId(u32 idx, u64 generation);
 bool DecodeId(TcbId id, u32* out_idx);
 Tcb* TcbFromId(TcbId id);
 void BucketInsert(u32 idx);
@@ -492,10 +533,20 @@ bool EcnOnEce(Tcb& t);
 /// option encoding without going through the wire path.
 u32 BuildOptions(const Tcb& t, u8 flags, u8* opts);
 
-/// Number of in-use slots in the OoO reassembly queue. O(N) walk
-/// over kReassQueueMax — at the v0 cap (8) it's cheaper than a
-/// running counter we'd have to keep in sync.
-u32 OoSegmentCount(const Tcb& t);
+/// Copy into / out of one of a TCB's byte rings. `pos` < cap, len <= cap; at most two memcpy calls.
+void RingWrite(u8* ring, u32 cap, u32 pos, const u8* src, u32 len);
+void RingRead(const u8* ring, u32 cap, u32 pos, u8* dst, u32 len);
+/// (pos + delta) mod cap for pos < cap, delta <= cap.
+inline u32 RingAdvance(u32 pos, u32 delta, u32 cap)
+{
+    const u32 next = pos + delta;
+    return next >= cap ? next - cap : next;
+}
+
+// Publish an event on `t` and wake everything parked on `wq` (one of t's own queues). Caller holds g_tcb_lock. Every
+// wake of read_wq / write_wq / connect_wq goes through here; a bare WaitQueueWakeAll would leave a waiter that has
+// looked but not yet parked asleep.
+void SignalTcb(Tcb& t, sched::WaitQueue& wq);
 
 // Move a TCB into TIME_WAIT (arms the 2*MSL timer).
 void EnterTimeWait(Tcb& t);

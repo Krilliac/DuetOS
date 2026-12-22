@@ -102,10 +102,10 @@ inline constexpr u32 kMlmeAssocComebackMaxCount = 3u;
 
 struct MlmeConnectRequest
 {
-    char ssid[kSsidMaxBytes + 1];
+    char ssid[kSsidMaxBytes + 1]; // `ssid_len` octets of any value, as in the beacon
     u8 ssid_len;
     char passphrase[64];     // PSK / SAE passphrase; empty = open
-    u8 desired_bssid[6];     // all-zero = pick best from scan results
+    u8 desired_bssid[6];     // all-zero = pick best from scan results; else only this access point is considered
     u8 desired_channel;      // 0 = use scan result's channel
     bool require_wpa3;       // true = refuse Open/WPA/WPA2 downgrade
     SaePweMethod sae_method; // HuntingAndPecking (0, default) or HashToElement (1)
@@ -135,15 +135,26 @@ struct MlmeParsedSaeAuth
 /// User-level "connect to this SSID" request. Handles the entire
 /// flow: pick best BSS from scan results, derive PMK from
 /// passphrase, run auth/assoc, then drive 4-way handshake.
+/// Scan entries this station cannot use (802.1X-only, WEP, Open with a
+/// passphrase, ...) are skipped; SAE is preferred over WPA2-PSK. With none
+/// usable the first refusal is returned (NotFound: no entry has the name).
+/// An unusable entry with any WPA3-Personal AKM (SAE, FT-SAE and their
+/// EXT-KEY forms) rules out a WPA2-PSK entry of the same name (Unsupported)
+/// unless `desired_bssid` names that entry. When beacons with one BSSID and name
+/// disagree, the one that leaves no WPA2-PSK join counts (MlmeWpa3RulesOutPsk),
+/// and `desired_bssid` does not change that.
 ::duetos::core::Result<void> MlmeConnect(WirelessDevice* wdev, const MlmeConnectRequest& req);
 
 /// User-level disconnect. Sends Deauthentication and tears down.
 ::duetos::core::Result<void> MlmeDisconnect(WirelessDevice* wdev, u16 reason);
 
-/// Issue a scan and wait until results arrive (or timeout). The
-/// driver's Scan op delivers beacons asynchronously via
-/// `WirelessDeliverBeacon`; this wrapper wraps that with a
-/// deadline in ticks.
+/// Issue a scan and wait until the driver reports it complete
+/// (`WirelessDeliverScanComplete`) or `timeout_ticks` pass; Ok either way,
+/// with what was heard in `wdev->scan_results`. A scan made to join one
+/// network should name it in `req.ssid_filter`: its entries are then kept
+/// when more access points are in range than the table holds. Without it, a
+/// flood of stronger beacons can push out the WPA3 entry that makes MlmeConnect
+/// refuse a WPA2-PSK fake.
 ::duetos::core::Result<void> MlmeScanAndWait(WirelessDevice* wdev, const WirelessScanRequest& req, u32 timeout_ticks);
 
 /// Build a Class-1 Authentication frame body (Auth Algorithm =
@@ -256,6 +267,13 @@ u32 MlmeBuildPskRsnIe(EapolAkmSuite akm, u8* out, u32 cap, bool mfp_capable);
 /// personal AKM). Pure function.
 ::duetos::core::Result<EapolAkmSuite> MlmeSelectRsnAkm(const BeaconParsed& bss, bool driver_verifies_mgmt_protection,
                                                        bool require_wpa3);
+
+/// True if the BSS advertises WPA3-Personal in a way that leaves this station
+/// no WPA2-PSK join: SAE is what it would use, or it cannot join at all (no PSK
+/// AKM, PMF required but not possible, no complete copy of the elements). Such
+/// an element outweighs one that offers PSK for the same network. Pure
+/// function; safe under a spinlock.
+bool MlmeWpa3RulesOutPsk(const BeaconParsed& bss, bool driver_verifies_mgmt_protection);
 
 /// RSN IE for WPA3-SAE with CCMP-128 group/pairwise, AKM 00-0F-AC:8 (kAkmSae),
 /// PMF Required|Capable (MFPR|MFPC), and optional 16-byte PMKID list.

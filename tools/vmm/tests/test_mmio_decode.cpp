@@ -10,6 +10,7 @@
 #include <functional>
 #include <vector>
 
+#include "devices/absent_tpm.h"
 #include "mmio_emulator.h"
 #include "test_main.h"
 
@@ -191,4 +192,26 @@ TEST(mmio_c7_imm32_with_disp8)
                        0xFEC00010, dev, gpr);
     CHECK_EQ(dev.cell, 0xDEADBEEFu);
     CHECK_EQ(n, 7u);
+}
+
+// The kernel's TPM probe on a machine without one: `8B 80 00 0F 00 00` =
+// MOV eax, dword [rax+0xF00] at DID/VID must read all ones, and a write
+// must change nothing.
+TEST(mmio_absent_tpm_reads_all_ones)
+{
+    using duetos::vmm::AbsentTpm;
+    CHECK(AbsentTpm::Handles(0xFED40000));
+    CHECK(AbsentTpm::Handles(0xFED40F00));
+    CHECK(AbsentTpm::Handles(0xFED44FFF));
+    CHECK(!AbsentTpm::Handles(0xFED45000));
+    CHECK(!AbsentTpm::Handles(0xFED3FFFF));
+    CHECK(!AbsentTpm::Handles(0xFEC00000)); // the IOAPIC keeps its window
+
+    AbsentTpm tpm;
+    Regs      gpr;
+    const uint8_t load[16] = {0x8B, 0x80, 0x00, 0x0F, 0x00, 0x00};
+    CHECK_EQ(DecodeAndApplyMmio(load, 16, 0xFED40F00, tpm, gpr.get(), gpr.set()), 6u);
+    CHECK_EQ(gpr.r[0], 0xFFFFFFFFull);
+    tpm.Write32(0xFED40F00, 0);
+    CHECK_EQ(tpm.Read32(0xFED40F00), 0xFFFFFFFFu);
 }

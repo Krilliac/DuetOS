@@ -233,6 +233,10 @@ void TestMultiDeviceVirtioInputAndConsoleRx()
     EXPECT_TRUE(table.slots[tab_slot].ptr_dirty);
     EXPECT_EQ(table.slots[tab_slot].ptr_dx, 25);
     EXPECT_EQ(table.slots[tab_slot].ptr_dy, -10);
+    AccumulateInputAbs(&table.slots[tab_slot], 0x00, -0x7FFFFFFF - 1); // saturates, never wraps
+    AccumulateInputAbs(&table.slots[tab_slot], 0x01, 0x7FFFFFFF);
+    EXPECT_EQ(table.slots[tab_slot].ptr_dx, -0x7FFFFFFF - 1);
+    EXPECT_EQ(table.slots[tab_slot].ptr_dy, 0x7FFFFFFF - 300);
     EXPECT_FALSE(table.slots[kbd_slot].abs_seen_x);
     EXPECT_EQ(table.slots[kbd_slot].ptr_dx, 0);
 

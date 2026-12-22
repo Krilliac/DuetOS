@@ -5,8 +5,8 @@
 > **Execution context:** Kernel — broker runs in the calling task's context,
 > prompts under the compositor lock
 >
-> **Maturity:** v0 — broker + CLI prompt + grace cache shipping; GUI overlay
-> path reserved; Argon2id alongside PBKDF2; persistence pending
+> **Maturity:** v1 — broker, CLI and GUI prompts, grace leases, Argon2id and
+> the sealed RBAC store are in use
 
 ## What problem this solves
 
@@ -61,9 +61,13 @@ This slice adds:
    generation, the account and the Process that was approved. A zero duration
    cannot back ambient authority and fails closed with `NoLease`;
    `kCapFsWrite = 30 min` is the canonical long-grace example.
-3. **CLI trusted path:** reuse `LoginFeedKey`. Add `LoginMode::Elevate`
-   alongside `Tty` / `Gui` — kernel-trusted keystroke routing already
-   exists, no new input path needed.
+3. **CLI trusted path:** the broker prompt (`DefaultPromptCli`) reads
+   `Ps2KeyboardReadEvent` itself on the keyboard-reader task and drops keys
+   not marked Local. In text mode the console is composed before each key is
+   read (`TextConsolePaint`), so the requester line and the question are on
+   the screen before a key can answer them. The text goes past a pipe and past
+   another Terminal tab (`ConsoleWriteScreen`), and a screen that showed the
+   kernel log (Ctrl+Alt+F2) goes back to the shell console.
 4. **GUI trusted path:** small modal drawn under the compositor lock.
    Same discipline as `LoginStart` (compositor lock + framebuffer
    primitives). Ctrl+Alt+Del is the Secure Attention Key: it moves the
@@ -130,7 +134,7 @@ must use an explicit trusted elevation surface first.
 | Grace leases              | REAL — Process deadline authority + metadata-only fixed cache   |
 | Role table + memberships   | REAL — in-memory; `admin`→`root`, `guest`→`sandbox` seeded     |
 | `elevate <cap>`            | REAL — single-cap prompt + grant                               |
-| `elevate role <name>`      | REAL — one prompt, grants every cap in the role bundle         |
+| `elevate role <name>`      | REAL — asks for the password once per cap that is not already held, and stops at the first cancel or wrong password |
 | `elevate off`              | REAL — drops every active grant on the shell pseudo-process    |
 | `roles` / `roles me`       | REAL — list all roles / list the active user's memberships     |
 | `roleadd` / `roledel`      | REAL — admin-gated membership management                       |
@@ -138,8 +142,8 @@ must use an explicit trusted elevation surface first.
 | `RequireAdmin` integration | REAL — explicit admin-role gate, line-bound; never `kCapFsWrite` |
 | `RequireCap(cap, cmd)` per-cap gating | REAL — fine-grained gate at shell sites               |
 | Win32 `NtAdjustPrivilegesToken` routing | REAL — enable-but-not-held routes to broker via deferred prompt |
-| Blake2b primitive                       | REAL — RFC 7693, KAT-verified at boot (foundation for Argon2id) |
-| Argon2id KDF                            | REAL — RFC 9106 §5.3 KAT-verified at boot + hosted CTest; V2 default for new pw |
+| Blake2b primitive                       | REAL — RFC 7693, KAT-verified at boot in self-test builds (foundation for Argon2id) |
+| Argon2id KDF                            | REAL — RFC 9106 §5.3 KAT-verified at boot in self-test builds + hosted CTest; V2 default for new pw |
 | Lazy V1→V2 (PBKDF2→Argon2id) migration  | REAL — fires on AuthVerify success; pinned by boot self-test + `test_auth_argon2_v2` |
 | ChaCha20-Poly1305 AEAD                  | REAL — `security/chacha20_poly1305.{h,cpp}` is a `[[nodiscard]] bool` adapter over `crypto/chacha20_poly1305` (one AEAD core, RFC 8439 §2.8.2 KAT); Encrypt zeroes the tag on invalid arguments and every sealing caller checks it |
 | `DuetSecretsFile` envelope              | REAL — `security/persistence.{h,cpp}`, round-trip + tamper KATs |
@@ -195,7 +199,9 @@ non-discoverable UX trapped users in "denied" loops.
 
 Migrated sites:
   - `firewall` / `fwpolicy` → `kCapNetAdmin`
-  - `guard mode advisory|enforce|off` → `kCapDebug`
+  - `fault-inject` → `kCapDiag`
+  - `cpufreq set` / `cpufreq epb` → `kCapPowerTune`
+  - file-read commands → `kCapFsRead`
   - Everything else still goes through `RequireAdmin` (admin role only).
   Sites can migrate one at a time as their natural cap becomes
   clear.
@@ -223,11 +229,53 @@ The broker resolves this by picking the path at call time:
    consumer), stores the password in the slot, sets `completed`,
    and wakes the waiter.
 
-State is guarded by `arch::Cli/Sti` only (no spinlock), mirroring
-the existing `Process::StdinRing` discipline. Single-flight for v0:
-a second concurrent deferred request returns `false` immediately
-and the caller falls through to the legacy denial branch
-(`NOT_ALL_ASSIGNED` for Win32 callers).
+State is guarded by `g_deferred_lock`. Single-flight: a second concurrent
+deferred request returns `BrokerOutcome::Busy` at once (`NOT_ALL_ASSIGNED`
+for Win32 callers, "another request is waiting" from `elevate`) and arms no
+cooldown. A caller that loses the slot between two tries has raised a prompt
+already, so its cooldown does start.
+
+A request always ends, so no program can hold the only slot:
+
+- The wait is cancellable. Killing the program that asked withdraws the
+  request.
+- After two minutes without an answer the request is withdrawn
+  (`Cancelled`).
+- Every request has an id. A prompt whose request was withdrawn closes by
+  itself, and its answer can never reach a later request.
+- If the user was typing when the request was withdrawn, the prompt says so
+  and keeps the keyboard until Enter or Esc, and uses nothing. Closing at once
+  would send the rest of the password to the focused window, which can be the
+  asking program's. After ten seconds without a key it closes by itself, on a
+  timed wake of the keyboard reader (`KeyboardWakeReaderAfter`) or on a key
+  injected by a remote client, which the prompt ignores; a local key press
+  never closes it. The prompt's opening counts as a key: a prompt that has just
+  appeared stays for ten seconds as well, or the program could end its request
+  just before the first key and get the whole password. What remains: after ten
+  seconds without a key the prompt closes at once when the request ends, and
+  keys typed from that instant on go to the focused window. The program cannot
+  see when the user starts to type.
+
+### The login gate owns the keyboard
+
+While `LoginIsActive()` (signed out or locked) every key is input to the
+gate, so no password prompt may read one. Otherwise a program that asks for
+a right on a locked screen would be answered by the unlock password:
+
+- `RunPrompt` refuses a new request (`GateUp`, for the caller `Cancelled`);
+  nothing is posted.
+- `BrokerKbdReaderPumpDeferred` cancels a request that was posted just
+  before the gate came up and returns `false`, so the event the reader
+  holds still reaches the gate. It does the same when the gate comes up
+  between that check and the one in `RunPrompt` (`PromptResult::GateUp`).
+- An open prompt ends as cancelled at its next key event and hands that
+  event back (`PromptYieldsToGate`, `KeyboardUnreadEvent`). The gate reads it
+  first, ahead of the keys typed after it.
+- Text entered before the gate came up is wiped before `AuthVerify`: it
+  is neither counted as a failed login nor used.
+
+`BrokerConfirmLocalAdminPassword` follows the same rules. Test:
+`tests/host/test_broker_prompt_gate.cpp`.
 
 ## File layout
 
@@ -240,7 +288,7 @@ and the caller falls through to the legacy denial branch
 | `kernel/security/grace.h`         | Metadata lookup / lease publish / metadata expiry |
 | `kernel/security/grace.cpp`       | Fixed-size prompt-suppression metadata table      |
 | `kernel/proc/process.{h,cpp}`      | Locked durable caps, leases, deadlines, ceiling   |
-| `kernel/security/login.{h,cpp}`   | **extended** with `LoginMode::Elevate`            |
+| `kernel/security/login.{h,cpp}`   | Boot login gate (`LoginMode::Tty` / `Gui`); not used by the broker |
 | `kernel/syscall/cap_gate.cpp`     | Effective-snapshot syscall enforcement            |
 | `kernel/security/password_hash.*` | **extended** with Argon2id variant                |
 | `kernel/shell/shell_security.cpp` | **extended** with `elevate` / `roles` commands    |
@@ -249,7 +297,7 @@ and the caller falls through to the legacy denial branch
 
 | Role          | Cap bundle                                                       | Grace override            |
 |---------------|------------------------------------------------------------------|---------------------------|
-| `root`        | every `kCap*` bit                                                | `kCapNetAdmin = 30 sec`   |
+| `root`        | every `kCap*` bit                                                | `kCapNetAdmin = 30 sec`, `kCapPowerTune = 30 sec` |
 | `developer`   | FsRead, FsWrite, SpawnThread, Debug, SerialConsole, Input        | `kCapFsWrite = 30 min`    |
 | `netop`       | Net, NetAdmin, FsRead                                            | `kCapNetAdmin = 30 sec`   |
 | `auditor`     | FsRead, SerialConsole, Input                                     | default 5 min             |
@@ -257,41 +305,37 @@ and the caller falls through to the legacy denial branch
 
 `AudioCapture` (`kCapAudioCapture = 14`, microphone capture) is held only by `root` (and `CapSetTrusted()`); `developer`, `auditor`, `netop`, `sandbox`, and `ServiceManifest v1` do not receive it. Existing v2 `RBAC.DUE` snapshots (14 grace slots) still import under snapshot format v3 with slot 14 defaulted to `RolePolicy::kUseDefault` and no `cap_mask` widening.
 
-The role table is in-memory v0; persistence is a follow-up tied to a
-writable system filesystem (see *Persistence* below). Adding a role
-at runtime: `RoleRegister(name, cap_mask, grace_overrides)` —
-admin-only via shell.
+The role table is saved in `RBAC.DUE` on an installed system (see
+*Persistence* below). Kernel code adds a role with
+`RbacRegisterRole(name, policy)`. No shell command creates a role:
+`roleadd <user> <role>` only gives an existing role to a user.
 
 `kCapNetAdmin` uses a deliberately short positive lease for the
-built-in `root` and `netop` roles. A zero-duration override is reserved
-for policies that intentionally deny ambient elevation; it cannot
-authorize even a momentary capability because the broker fails closed
-rather than publishing an immediately expired lease.
+built-in `root` and `netop` roles, and `kCapPowerTune` does for `root`.
+A zero-duration override is reserved for policies that intentionally
+deny ambient elevation; it cannot authorize even a momentary capability
+because the broker fails closed rather than publishing an immediately
+expired lease.
 
 ## Anti-spoofing — CLI v0
 
-The CLI prompt is safe by construction because the keyboard reader
-demultiplexes keystrokes at the input ring level
-(`kernel/core/main.cpp` kbd-reader loop). When `LoginIsActive()`
-returns true (because the broker called `LoginStartElevate()`), every
-keystroke routes through `LoginFeedKey` directly. No user-mode process
-sees the password — the path is keyboard driver → input ring → reader
-thread → login gate (in-kernel). The same path the boot login uses.
+The prompt runs on the keyboard-reader task and ignores keys not marked
+Local. Only kernel code reads the key ring (this task, the image-guard
+prompt and the boot seal prompt); no user process can.
 
-A malicious PE *could* draw a fake prompt to the framebuffer, but
-nothing it does can read the keystrokes when the gate is active.
-Worst case: the PE prints "Enter your password" and waits forever for
-input that never arrives, because the kernel ate the bytes.
+A malicious PE *could* draw a fake prompt in its own window. Keys typed
+there go to that window like any other key, so check a doubtful prompt with
+Ctrl+Alt+Del (see *Secure Attention Key* below).
 
 ## Anti-spoofing — GUI v1 (this slice)
 
 The GUI elevation modal is drawn by the broker under the compositor
 lock, same discipline as the boot login screen, and the keyboard reader
 task reads its keys straight from `Ps2KeyboardReadEvent`, so no window
-receives them. The modal is a panel painted once per keypress over the
-desktop. There is no overlay z-layer: a later compose can paint over it,
-and a full-screen surface can cover or imitate it. Its last line says
-`CTRL+ALT+DEL: VERIFY THIS PROMPT`.
+receives them. The modal is a panel over the desktop. While it is up
+`DesktopCompose` paints it again instead of the desktop, so no window or
+full-screen surface covers it, but a window can imitate it. Its last line
+says `CTRL+ALT+DEL: VERIFY THIS PROMPT`.
 
 ## Secure Attention Key (Ctrl+Alt+Del)
 
@@ -373,7 +417,11 @@ the live framebuffer is invisible to it and would stay on screen wherever
 the desktop did not change. When the owner hands the framebuffer back (to
 the desktop, the login gate or the menu) it calls
 `SecureScreenForceFullRepaint` first, so the next compose repaints every
-pixel it draws. After the user leaves the secure screen none of it,
+pixel it draws. An image guard prompt that closed while another task had the
+compositor still holds the framebuffer, and every write would be dropped while
+the screen reads keys: `SecureScreenPaintComposed` takes that hold off first
+(`GuardPromptComposeGate`), and the elevation prompt has the desktop composed
+over the old panel before it draws its own. After the user leaves the secure screen none of it,
 including the `DUETOS SECURE SCREEN` title bar, is on the display.
 
 Serial markers: `[sak] secure screen up pending=0|1`,
@@ -406,9 +454,12 @@ Limits:
   the chord held on one keyboard, a key event from a second keyboard that
   shows Ctrl or Alt up re-arms the filter and the held key's next repeat
   is a second SAK (the secure screen repaints).
-- GAP: a login gate raised by another task while a broker GUI prompt is
-  on the keyboard reader (not the SAK menu) still leaves the prompt
-  reading keys under the visible gate until the prompt ends.
+- No elevation prompt runs under the login gate: a request made while the
+  gate is up ends as cancelled. A gate raised by another task while a prompt
+  is open covers it, and the prompt ends as cancelled at the next key event.
+  That key and all later ones go to the gate, and what was typed into the
+  prompt is wiped (see
+  [The login gate owns the keyboard](#the-login-gate-owns-the-keyboard)).
 - "No injector can swallow the key" holds in full for the PS/2 keyboard
   only. `Ps2KeyboardReadEvent` serves the PS/2 scan-code ring in turn with
   the inject ring (after an injected event, a waiting scan-code byte goes
@@ -419,11 +470,13 @@ Limits:
   entry when full. A drsh desktop client that floods key events can push
   such a keyboard's Ctrl+Alt+Del press out before it is read. The press
   is lost, not forged; pressing the chord again raises the key.
-- GAP: the security-guard modal (`kernel/security/guard.cpp`,
-  `PromptUser`) still paints straight to the live framebuffer and does not
-  drop the compositor's snapshot when it ends, so parts of it can stay on
-  screen until the desktop under them changes. It is not a secure screen
-  and is not raised by the key.
+- The security-guard modal (`kernel/security/guard.cpp`, `PromptUser`) is
+  not a secure screen and is not raised by the key. It holds the screen
+  while it is up (`kernel/security/guard_prompt_screen.h`); a broker
+  prompt that falls due meanwhile waits for it to end, and no other modal
+  opens before the broker's. The other way
+  round, while the broker's prompt or the secure screen is up the guard
+  opens no modal and refuses an image that would need one.
 - With the Delete release lost and Ctrl+Alt never released, the next one
   Ctrl+Alt+Del is still swallowed as auto-repeat; its own release re-arms
   the filter.
@@ -471,28 +524,23 @@ and none of either may remain after each dismissal or on the login gate.
   clears live durable/leased bits, `SE_PRIVILEGE_REMOVED` lowers the
   monotonic ceiling, and enable-on-miss calls the broker. PreviousState
   reports the pre-request effective snapshot.
-- `RtlAdjustPrivilege` — same.
+- `RtlAdjustPrivilege` — MISSING (no export).
 - `OpenProcessToken` / `LookupPrivilegeValue` — cosmetic facade, no
   broker call. They return believable handles; the actual gate fires
   at the next privileged NT syscall.
 
 A mapped token-enable request triggers a real broker prompt drawn by
 the broker (not the PE's UI), with the calling account's password. If
-granted, the calling Process receives a temporary lease. Cache eviction
-does not revoke it; the Process deadline does. Child processes inherit
+granted, the calling Process receives a temporary lease. Eviction from the
+grace cache, logout, role removal and expiry end it. Child processes inherit
 durable caps and the ceiling, never lease bits.
 
 ## Persistence
 
-Out of scope for this slice — gated on a writable system filesystem.
-Today the role table and account table both seed from
-`AuthInit()` / `RbacInit()` at boot. A follow-up will add
-`/system/secrets/` (encrypted at rest, TPM-sealed once the TPM driver
-lands) and an installer-driven first-boot flow that replaces the
-hardcoded seeding.
-
-Tracked as a GAP marker in `kernel/security/rbac.cpp` and a row in
-[`wiki/reference/Roadmap.md`](../reference/Roadmap.md).
+On an installed system with a TPM or a boot passphrase, roles and
+memberships are saved in `RBAC.DUE`, encrypted under a subkey of the
+install root key. Otherwise they are kept in RAM and lost at reboot. See
+[Sealed Auth Store](Sealing.md) and [Persistence](Persistence.md).
 
 ## Argon2id rollout
 

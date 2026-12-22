@@ -2,11 +2,14 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/boot_cmdline.h"
+#include "fs/quota_hooks.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
 #include "mm/page.h"
+#include "sched/task_irq_window.h"
 #include "sync/spinlock.h"
+#include "util/string.h"
 
 namespace duetos::fs
 {
@@ -743,11 +746,12 @@ struct RamNode
     char* symlink_target; // KMalloc'd NUL-terminated target (Symlink only)
     u64 id;               // never-reused node id (RamVolNodeIdOf); set at creation, kept across rename
     RamNode* id_next;     // next node in the same g_ram_id_index bucket
-    u32 map_refs;         // page-cache mappings holding the id (RamVolNodeAcquire / Release)
-    bool orphan;          // unlinked while mapped: out of the tree, data kept until the last release
+    u32 map_refs;         // mappings and open descriptions holding the id (RamVolNodeAcquireById / Release)
+    bool orphan;          // unlinked while held: out of the tree, data kept until the last release
     u16 mode;             // permission bits (07777 mask); RamVolChmod / RamVolMode
     u32 child_count;      // immediate children count (Dir only)
     u64 charged_bytes;    // node (+ symlink target) quota bytes charged to g_ram_used_bytes
+    u32 quota_uid;        // disk quota: who the inode was charged to (fs/quota_hooks.h)
 };
 
 static_assert(kRamVolNodeQuotaBytes >= sizeof(RamNode), "kRamVolNodeQuotaBytes must cover RamNode");
@@ -766,6 +770,46 @@ constinit u64 g_ram_next_node_id = 1;
 // I/O never walks the tree with IRQs off. Under g_ram_lock.
 constexpr u32 kRamIdBuckets = 256;
 constinit RamNode* g_ram_id_index[kRamIdBuckets] = {};
+
+// Frames on their way into or out of RamVol files, so that allocating,
+// zeroing and freeing them never happens with g_ram_lock held. The callers are
+// syscalls, which run with interrupts off throughout, so Refill and the
+// destructor also open a TaskIrqWindow for that work. A stack object, declared
+// BEFORE the lock guard: the guard is gone when the destructor frees what is
+// left.
+//
+// Growing is two-step. RamEnsureFrames charges the shortfall to the quota
+// and fails; the caller drops the lock, calls Refill() and tries again.
+// Charging first keeps concurrent callers from holding more memory than
+// the quota between them. Single owner thread; not copyable.
+class RamFramePool
+{
+  public:
+    RamFramePool() = default;
+    ~RamFramePool();
+    RamFramePool(const RamFramePool&) = delete;
+    RamFramePool& operator=(const RamFramePool&) = delete;
+
+    // g_ram_lock NOT held. True when frames were added and the caller should
+    // try again; false when nothing was missing or memory ran out.
+    bool Refill();
+
+    // g_ram_lock held: make `need` zeroed frames available. False when over
+    // quota or when Refill() must run first.
+    bool ReserveLocked(u32 need);
+    // g_ram_lock held: move `n` reserved frames (and their quota charge) out.
+    void TakeLocked(mm::PhysAddr* dst, u32 n);
+    // g_ram_lock held: hand over a frame no file uses any more. It is freed
+    // later; until then its first bytes link the list.
+    void DiscardLocked(mm::PhysAddr frame);
+
+  private:
+    mm::PhysAddr* m_frames = nullptr; // m_count zeroed frames
+    u32 m_count = 0;
+    u32 m_cap = 0;
+    u32 m_charged = 0; // frames charged to the quota: m_count plus those Refill still owes
+    mm::PhysAddr m_dead = mm::kNullFrame;
+};
 
 RamNode*& RamIdBucket(u64 id)
 {
@@ -852,12 +896,24 @@ RamNode* RamAllocNode(RamKind kind, const char* name, u64 name_len, RamNode* par
             return nullptr;
         }
     }
-    auto* n = static_cast<RamNode*>(mm::KMalloc(sizeof(RamNode)));
-    if (n == nullptr)
+    // The boot skeleton (charge_quota false) belongs to nobody.
+    const quota::QuotaHookTarget quota_vol{quota::QuotaHookBackend::RamVol, 0u, nullptr};
+    u32 quota_uid = quota::kQuotaCallerUid;
+    if (charge_quota && !quota::QuotaHookCharge(quota_vol, 1u, 0u, 0u, &quota_uid))
     {
         return nullptr;
     }
+    auto* n = static_cast<RamNode*>(mm::KMalloc(sizeof(RamNode)));
+    if (n == nullptr)
+    {
+        if (charge_quota)
+        {
+            quota::QuotaHookRelease(quota_vol, quota_uid, 1u, 0u, 0u);
+        }
+        return nullptr;
+    }
     n->kind = kind;
+    n->quota_uid = quota_uid;
     n->sealed = false;
     RamCopyName(n->name, name, name_len);
     n->parent = parent;
@@ -948,14 +1004,104 @@ RamNode* RamWalk(const char* path, bool want_parent, const char** leaf, u64* lea
     }
 }
 
-// Ensure the file is backed by at least `need_frames` frames.
-// Charges the quota per newly-allocated frame; returns false if the
-// quota would be exceeded or a frame alloc fails. On failure the file
-// keeps exactly the frames (and quota charge) it had before the call:
-// the frames this call added are freed again, so a failed write or
-// grow never leaves capacity charged to a file whose size did not move.
-// (The frame-pointer array may stay grown; it is heap, not quota.)
-bool RamEnsureFrames(RamNode* f, u32 need_frames)
+RamFramePool::~RamFramePool()
+{
+    if (m_frames == nullptr && m_charged == 0 && m_dead == mm::kNullFrame)
+    {
+        return;
+    }
+    const sched::TaskIrqWindow irqs_on;
+    for (u32 k = 0; k < m_count; ++k)
+    {
+        mm::FreeFrame(m_frames[k]);
+    }
+    if (m_frames != nullptr)
+    {
+        mm::KFree(m_frames);
+    }
+    while (m_dead != mm::kNullFrame)
+    {
+        const mm::PhysAddr frame = m_dead;
+        memcpy(&m_dead, mm::PhysToVirt(frame), sizeof(m_dead));
+        mm::FreeFrame(frame);
+    }
+    if (m_charged != 0)
+    {
+        sync::SpinLockRecursiveGuard g(g_ram_lock);
+        g_ram_used_bytes -= static_cast<u64>(m_charged) * kRamFrameBytes;
+    }
+}
+
+bool RamFramePool::Refill()
+{
+    if (m_count >= m_charged)
+    {
+        return false;
+    }
+    const sched::TaskIrqWindow irqs_on;
+    if (m_charged > m_cap)
+    {
+        auto* grown = static_cast<mm::PhysAddr*>(mm::KMalloc(sizeof(mm::PhysAddr) * m_charged));
+        if (grown == nullptr)
+        {
+            return false;
+        }
+        if (m_frames != nullptr)
+        {
+            memcpy(grown, m_frames, sizeof(mm::PhysAddr) * m_count);
+            mm::KFree(m_frames);
+        }
+        m_frames = grown;
+        m_cap = m_charged;
+    }
+    while (m_count < m_charged)
+    {
+        const mm::PhysAddr p = mm::AllocateFrame().value_or(mm::kNullFrame);
+        if (p == mm::kNullFrame)
+        {
+            return false; // the destructor gives back what was taken
+        }
+        memset(mm::PhysToVirt(p), 0, kRamFrameBytes);
+        m_frames[m_count++] = p;
+    }
+    return true;
+}
+
+bool RamFramePool::ReserveLocked(u32 need)
+{
+    if (need > m_charged)
+    {
+        const u64 extra_bytes = static_cast<u64>(need - m_charged) * kRamFrameBytes;
+        if (g_ram_used_bytes > g_ram_quota_bytes || extra_bytes > g_ram_quota_bytes - g_ram_used_bytes)
+        {
+            return false; // quota
+        }
+        g_ram_used_bytes += extra_bytes;
+        m_charged = need;
+    }
+    return m_count >= need;
+}
+
+void RamFramePool::TakeLocked(mm::PhysAddr* dst, u32 n)
+{
+    m_count -= n;
+    m_charged -= n;
+    memcpy(dst, &m_frames[m_count], sizeof(mm::PhysAddr) * n);
+}
+
+void RamFramePool::DiscardLocked(mm::PhysAddr frame)
+{
+    memcpy(mm::PhysToVirt(frame), &m_dead, sizeof(m_dead));
+    m_dead = frame;
+}
+
+// Ensure the file is backed by at least `need_frames` frames, taking them
+// from `pool` (see RamFramePool: a false return may only mean that the pool
+// needs a Refill). On failure the file keeps exactly the frames it had, so
+// a failed write or grow never leaves capacity charged to a file whose size
+// did not move. (The frame-pointer array may stay grown; it is heap, not
+// quota.)
+bool RamEnsureFrames(RamNode* f, u32 need_frames, RamFramePool& pool)
 {
     if (need_frames <= f->frame_count)
     {
@@ -966,10 +1112,9 @@ bool RamEnsureFrames(RamNode* f, u32 need_frames)
         return false;
     }
     const u32 add = need_frames - f->frame_count;
-    const u64 add_bytes = static_cast<u64>(add) * kRamFrameBytes;
-    if (g_ram_used_bytes > g_ram_quota_bytes || add_bytes > g_ram_quota_bytes - g_ram_used_bytes)
+    if (!pool.ReserveLocked(add))
     {
-        return false; // quota
+        return false; // quota, or frames still to be zeroed
     }
     if (need_frames > f->frame_cap)
     {
@@ -994,39 +1139,38 @@ bool RamEnsureFrames(RamNode* f, u32 need_frames)
         f->frames = na;
         f->frame_cap = new_cap;
     }
-    const u32 frames_before = f->frame_count;
-    for (u32 k = f->frame_count; k < need_frames; ++k)
-    {
-        mm::PhysAddr p = mm::AllocateFrame().value_or(mm::kNullFrame);
-        if (p == mm::kNullFrame)
-        {
-            // OOM: give back what this call took, so the file and the
-            // quota are exactly as before.
-            while (f->frame_count > frames_before)
-            {
-                --f->frame_count;
-                mm::FreeFrame(f->frames[f->frame_count]);
-                g_ram_used_bytes -= kRamFrameBytes;
-            }
-            return false;
-        }
-        auto* v = static_cast<u8*>(mm::PhysToVirt(p));
-        for (u64 b = 0; b < kRamFrameBytes; ++b)
-        {
-            v[b] = 0;
-        }
-        f->frames[k] = p;
-        ++f->frame_count;
-        g_ram_used_bytes += kRamFrameBytes;
-    }
+    pool.TakeLocked(&f->frames[f->frame_count], add); // the quota charge moves with them
+    f->frame_count = need_frames;
     return true;
 }
 
-void RamFreeFrames(RamNode* f)
+// Copy between `buf` and the file's frames, one frame run at a time. The
+// caller has checked that [offset, offset + len) is backed.
+void RamCopyFrames(const RamNode* f, u64 offset, void* out, const void* in, u64 len)
+{
+    for (u64 done = 0; done < len;)
+    {
+        const u64 pos = offset + done;
+        const u64 in_frame = pos % kRamFrameBytes;
+        const u64 run = (kRamFrameBytes - in_frame < len - done) ? kRamFrameBytes - in_frame : len - done;
+        u8* const fv = static_cast<u8*>(mm::PhysToVirt(f->frames[pos / kRamFrameBytes])) + in_frame;
+        if (in != nullptr)
+        {
+            memcpy(fv, static_cast<const u8*>(in) + done, run);
+        }
+        else
+        {
+            memcpy(static_cast<u8*>(out) + done, fv, run);
+        }
+        done += run;
+    }
+}
+
+void RamFreeFrames(RamNode* f, RamFramePool& pool)
 {
     for (u32 k = 0; k < f->frame_count; ++k)
     {
-        mm::FreeFrame(f->frames[k]);
+        pool.DiscardLocked(f->frames[k]);
         g_ram_used_bytes -= kRamFrameBytes;
     }
     if (f->frames != nullptr)
@@ -1113,8 +1257,8 @@ RamNode* RamResolveNode(u64 id)
 }
 
 // Final release of a node already detached from its parent (g_ram_lock
-// held): retire its id, free its frames and the node itself.
-void RamDestroyNodeLocked(RamNode* n)
+// held): retire its id, hand its frames to `pool` and free the node itself.
+void RamDestroyNodeLocked(RamNode* n, RamFramePool& pool)
 {
     for (RamNode** link = &RamIdBucket(n->id); *link != nullptr; link = &(*link)->id_next)
     {
@@ -1124,7 +1268,11 @@ void RamDestroyNodeLocked(RamNode* n)
             break;
         }
     }
-    RamFreeFrames(n);
+    // Refunded to the creator. The boot skeleton has no inode charge, and only
+    // a file's size is charged blocks (a symlink's is its target length).
+    quota::QuotaHookRelease({quota::QuotaHookBackend::RamVol, 0u, nullptr}, n->quota_uid,
+                            (n->charged_bytes != 0u) ? 1u : 0u, (n->kind == RamKind::File) ? n->size : 0u, 0u);
+    RamFreeFrames(n, pool);
     if (n->charged_bytes <= g_ram_used_bytes)
     {
         g_ram_used_bytes -= n->charged_bytes;
@@ -1141,11 +1289,11 @@ void RamDestroyNodeLocked(RamNode* n)
 }
 
 // A node left the namespace (unlink, or replaced by a rename; g_ram_lock
-// held, already detached from its parent). POSIX: while a mapping still
-// holds it, its data stays reachable through that mapping -- keep it as an
+// held, already detached from its parent). POSIX: while a mapping or an open
+// descriptor still holds it, its data stays reachable through it -- keep it as an
 // orphan (frames still charged to the quota) until the last
 // RamVolNodeRelease; otherwise free it now.
-void RamDropNodeLocked(RamNode* n)
+void RamDropNodeLocked(RamNode* n, RamFramePool& pool)
 {
     n->parent = nullptr;
     n->sibling = nullptr;
@@ -1154,25 +1302,25 @@ void RamDropNodeLocked(RamNode* n)
         n->orphan = true;
         return;
     }
-    RamDestroyNodeLocked(n);
+    RamDestroyNodeLocked(n, pool);
 }
 
 // Undo a create (g_ram_lock held): a file this lock hold created and then
 // failed to write leaves the namespace again, so a failed RamVolWrite /
 // RamVolAppend never leaves an empty file behind. Nothing can have mapped
 // it (it never existed outside this hold), so it is freed outright.
-void RamUndoCreateLocked(RamNode* n)
+void RamUndoCreateLocked(RamNode* n, RamFramePool& pool)
 {
     if (n->parent != nullptr)
     {
         RamUnlinkChild(n->parent, n);
     }
-    RamDestroyNodeLocked(n);
+    RamDestroyNodeLocked(n, pool);
 }
 
 // Positioned write into regular file `f` (g_ram_lock held), growing it as
 // needed. Returns bytes written or -1 (sealed / overflow / quota / OOM).
-i64 RamWriteFileLocked(RamNode* f, u64 offset, const void* buf, u64 len)
+i64 RamWriteFileLocked(RamNode* f, u64 offset, const void* buf, u64 len, RamFramePool& pool)
 {
     if (f->sealed || buf == nullptr)
     {
@@ -1188,22 +1336,11 @@ i64 RamWriteFileLocked(RamNode* f, u64 offset, const void* buf, u64 len)
     {
         return -1; // overflow / over-quota
     }
-    if (!RamEnsureFrames(f, need))
+    if (!RamEnsureFrames(f, need, pool))
     {
-        return -1; // quota / OOM
+        return -1; // quota / OOM / the pool needs a Refill
     }
-    const auto* src = static_cast<const u8*>(buf);
-    for (u64 w = 0; w < len; ++w)
-    {
-        const u64 pos = offset + w;
-        const u64 frame_idx = pos / kRamFrameBytes;
-        if (frame_idx >= f->frame_count)
-        {
-            return -1;
-        }
-        auto* fv = static_cast<u8*>(mm::PhysToVirt(f->frames[frame_idx]));
-        fv[pos % kRamFrameBytes] = src[w];
-    }
+    RamCopyFrames(f, offset, nullptr, buf, len);
     if (end > f->size)
     {
         f->size = end;
@@ -1228,18 +1365,11 @@ i64 RamReadFileLocked(const RamNode* f, u64 offset, void* buf, u64 len)
     {
         n = len;
     }
-    auto* dst = static_cast<u8*>(buf);
-    for (u64 r = 0; r < n; ++r)
+    if (offset + n > static_cast<u64>(f->frame_count) * kRamFrameBytes)
     {
-        const u64 pos = offset + r;
-        const u64 frame_idx = pos / kRamFrameBytes;
-        if (frame_idx >= f->frame_count)
-        {
-            return -1;
-        }
-        const auto* fv = static_cast<const u8*>(mm::PhysToVirt(f->frames[frame_idx]));
-        dst[r] = fv[pos % kRamFrameBytes];
+        return -1;
     }
+    RamCopyFrames(f, offset, buf, nullptr, n);
     return static_cast<i64>(n);
 }
 
@@ -1418,7 +1548,9 @@ bool RamVolMode(const char* path, u32* mode_out)
     return true;
 }
 
-i64 RamVolWrite(const char* path, u64 offset, const void* buf, u64 len, u64* node_out)
+namespace
+{
+i64 RamVolWriteOnce(const char* path, u64 offset, const void* buf, u64 len, u64* node_out, RamFramePool& pool)
 {
     sync::SpinLockRecursiveGuard g(g_ram_lock);
     bool created = false;
@@ -1427,16 +1559,28 @@ i64 RamVolWrite(const char* path, u64 offset, const void* buf, u64 len, u64* nod
     {
         return -1;
     }
-    const i64 wrote = RamWriteFileLocked(f, offset, buf, len);
+    const i64 wrote = RamWriteFileLocked(f, offset, buf, len, pool);
     if (wrote < 0 && created)
     {
-        RamUndoCreateLocked(f);
+        RamUndoCreateLocked(f, pool);
         return wrote;
     }
     if (node_out != nullptr && wrote >= 0)
     {
         *node_out = f->id;
     }
+    return wrote;
+}
+} // namespace
+
+i64 RamVolWrite(const char* path, u64 offset, const void* buf, u64 len, u64* node_out)
+{
+    RamFramePool pool;
+    i64 wrote = 0;
+    do
+    {
+        wrote = RamVolWriteOnce(path, offset, buf, len, node_out, pool);
+    } while (wrote < 0 && pool.Refill());
     return wrote;
 }
 
@@ -1447,20 +1591,21 @@ u64 RamVolNodeIdOf(const char* path)
     return (n != nullptr && n->kind == RamKind::File) ? n->id : 0;
 }
 
-u64 RamVolNodeAcquire(const char* path)
+bool RamVolNodeAcquireById(u64 node_id)
 {
     sync::SpinLockRecursiveGuard g(g_ram_lock);
-    RamNode* n = RamWalk(path, false, nullptr, nullptr);
-    if (n == nullptr || n->kind != RamKind::File || n->map_refs == ~u32{0})
+    RamNode* n = RamResolveNode(node_id);
+    if (n == nullptr || n->map_refs == ~u32{0})
     {
-        return 0;
+        return false;
     }
     ++n->map_refs;
-    return n->id;
+    return true;
 }
 
 void RamVolNodeRelease(u64 node_id)
 {
+    RamFramePool pool;
     sync::SpinLockRecursiveGuard g(g_ram_lock);
     RamNode* n = (node_id != 0) ? RamFindNodeById(node_id) : nullptr;
     if (n == nullptr || n->map_refs == 0)
@@ -1470,7 +1615,7 @@ void RamVolNodeRelease(u64 node_id)
     }
     if (--n->map_refs == 0 && n->orphan)
     {
-        RamDestroyNodeLocked(n); // last mapping of an unlinked file: its data goes now
+        RamDestroyNodeLocked(n, pool); // last mapping of an unlinked file: its data goes now
     }
 }
 
@@ -1480,7 +1625,8 @@ i64 RamVolWriteNode(const char* path_hint, u64 node_id, u64 offset, const void* 
     {
         return -1;
     }
-    (void)path_hint; // the id index finds the node wherever it is now
+    (void)path_hint;   // the id index finds the node wherever it is now
+    RamFramePool pool; // stays empty: this never extends the file
     sync::SpinLockRecursiveGuard g(g_ram_lock);
     RamNode* f = RamResolveNode(node_id);
     if (f == nullptr)
@@ -1501,7 +1647,7 @@ i64 RamVolWriteNode(const char* path_hint, u64 node_id, u64 offset, const void* 
     {
         len = f->size - offset;
     }
-    return RamWriteFileLocked(f, offset, buf, len);
+    return RamWriteFileLocked(f, offset, buf, len, pool);
 }
 
 i64 RamVolReadNode(const char* path_hint, u64 node_id, u64 offset, void* buf, u64 len)
@@ -1516,7 +1662,10 @@ i64 RamVolReadNode(const char* path_hint, u64 node_id, u64 offset, void* buf, u6
     return RamReadFileLocked(f, offset, buf, len);
 }
 
-i64 RamVolWriteFileNode(u64 node_id, u64 offset, const void* buf, u64 len, bool append, u64* end_out, u64* old_size_out)
+namespace
+{
+i64 RamVolWriteFileNodeOnce(u64 node_id, u64 offset, const void* buf, u64 len, bool append, u64* end_out,
+                            u64* old_size_out, RamFramePool& pool)
 {
     if (end_out != nullptr)
     {
@@ -1553,17 +1702,30 @@ i64 RamVolWriteFileNode(u64 node_id, u64 offset, const void* buf, u64 len, bool 
         return 0;
     }
     const u64 write_off = append ? f->size : offset;
-    const i64 wrote = RamWriteFileLocked(f, write_off, buf, len);
+    const i64 wrote = RamWriteFileLocked(f, write_off, buf, len, pool);
     if (wrote >= 0 && end_out != nullptr)
     {
         *end_out = write_off + static_cast<u64>(wrote);
     }
     return wrote;
 }
+} // namespace
+
+i64 RamVolWriteFileNode(u64 node_id, u64 offset, const void* buf, u64 len, bool append, u64* end_out, u64* old_size_out)
+{
+    RamFramePool pool;
+    i64 wrote = 0;
+    do
+    {
+        // An append re-reads the end of file under each attempt's own lock.
+        wrote = RamVolWriteFileNodeOnce(node_id, offset, buf, len, append, end_out, old_size_out, pool);
+    } while (wrote < 0 && pool.Refill());
+    return wrote;
+}
 
 namespace
 {
-bool RamTruncateFileLocked(RamNode* f, u64 new_size)
+bool RamTruncateFileLocked(RamNode* f, u64 new_size, RamFramePool& pool)
 {
     u32 need = 0;
     u64 checked_size = 0;
@@ -1575,14 +1737,14 @@ bool RamTruncateFileLocked(RamNode* f, u64 new_size)
     {
         for (u32 k = need; k < f->frame_count; ++k)
         {
-            mm::FreeFrame(f->frames[k]);
+            pool.DiscardLocked(f->frames[k]);
             g_ram_used_bytes -= kRamFrameBytes;
         }
         f->frame_count = need;
     }
     else if (need > f->frame_count)
     {
-        if (!RamEnsureFrames(f, need))
+        if (!RamEnsureFrames(f, need, pool))
         {
             return false;
         }
@@ -1595,19 +1757,15 @@ bool RamTruncateFileLocked(RamNode* f, u64 new_size)
             auto* fv = static_cast<u8*>(mm::PhysToVirt(f->frames[need - 1]));
             if (fv != nullptr)
             {
-                for (u64 b = tail; b < kRamFrameBytes; ++b)
-                {
-                    fv[b] = 0;
-                }
+                memset(fv + tail, 0, kRamFrameBytes - tail);
             }
         }
     }
     f->size = new_size;
     return true;
 }
-} // namespace
 
-bool RamVolTruncateNode(u64 node_id, u64 new_size, i64* err_out, u64* old_size_out)
+bool RamVolTruncateNodeOnce(u64 node_id, u64 new_size, i64* err_out, u64* old_size_out, RamFramePool& pool)
 {
     if (err_out != nullptr)
     {
@@ -1639,7 +1797,7 @@ bool RamVolTruncateNode(u64 node_id, u64 new_size, i64* err_out, u64* old_size_o
     {
         *old_size_out = f->size;
     }
-    if (!RamTruncateFileLocked(f, new_size))
+    if (!RamTruncateFileLocked(f, new_size, pool))
     {
         if (err_out != nullptr)
         {
@@ -1648,6 +1806,18 @@ bool RamVolTruncateNode(u64 node_id, u64 new_size, i64* err_out, u64* old_size_o
         return false;
     }
     return true;
+}
+} // namespace
+
+bool RamVolTruncateNode(u64 node_id, u64 new_size, i64* err_out, u64* old_size_out)
+{
+    RamFramePool pool;
+    bool ok = false;
+    do
+    {
+        ok = RamVolTruncateNodeOnce(node_id, new_size, err_out, old_size_out, pool);
+    } while (!ok && pool.Refill());
+    return ok;
 }
 
 bool RamVolStatNode(u64 node_id, u64* size_out, bool* is_dir_out, bool* sealed_out, u32* mode_out)
@@ -1705,7 +1875,9 @@ bool RamVolChmodNode(u64 node_id, u32 mode, i64* err_out)
     return true;
 }
 
-i64 RamVolAppend(const char* path, const void* buf, u64 len)
+namespace
+{
+i64 RamVolAppendOnce(const char* path, const void* buf, u64 len, RamFramePool& pool)
 {
     sync::SpinLockRecursiveGuard g(g_ram_lock);
     bool created = false;
@@ -1714,11 +1886,23 @@ i64 RamVolAppend(const char* path, const void* buf, u64 len)
     {
         return -1;
     }
-    const i64 wrote = RamWriteFileLocked(f, f->size, buf, len);
+    const i64 wrote = RamWriteFileLocked(f, f->size, buf, len, pool);
     if (wrote < 0 && created)
     {
-        RamUndoCreateLocked(f);
+        RamUndoCreateLocked(f, pool);
     }
+    return wrote;
+}
+} // namespace
+
+i64 RamVolAppend(const char* path, const void* buf, u64 len)
+{
+    RamFramePool pool;
+    i64 wrote = 0;
+    do
+    {
+        wrote = RamVolAppendOnce(path, buf, len, pool);
+    } while (wrote < 0 && pool.Refill());
     return wrote;
 }
 
@@ -1733,7 +1917,9 @@ i64 RamVolRead(const char* path, u64 offset, void* buf, u64 len)
     return RamReadFileLocked(f, offset, buf, len);
 }
 
-bool RamVolTruncate(const char* path, u64 new_size, u64* node_out)
+namespace
+{
+bool RamVolTruncateOnce(const char* path, u64 new_size, u64* node_out, RamFramePool& pool)
 {
     sync::SpinLockRecursiveGuard g(g_ram_lock);
     RamNode* f = RamWalk(path, false, nullptr, nullptr);
@@ -1741,7 +1927,7 @@ bool RamVolTruncate(const char* path, u64 new_size, u64* node_out)
     {
         return false;
     }
-    if (!RamTruncateFileLocked(f, new_size))
+    if (!RamTruncateFileLocked(f, new_size, pool))
     {
         return false;
     }
@@ -1751,6 +1937,18 @@ bool RamVolTruncate(const char* path, u64 new_size, u64* node_out)
     }
     return true;
 }
+} // namespace
+
+bool RamVolTruncate(const char* path, u64 new_size, u64* node_out)
+{
+    RamFramePool pool;
+    bool ok = false;
+    do
+    {
+        ok = RamVolTruncateOnce(path, new_size, node_out, pool);
+    } while (!ok && pool.Refill());
+    return ok;
+}
 
 bool RamVolUnlink(const char* path)
 {
@@ -1758,6 +1956,7 @@ bool RamVolUnlink(const char* path)
     // or at the last mapping's release), and an id is never handed out
     // again: a file created later under the same name never matches the
     // page cache's object for this one, nor receives its writeback.
+    RamFramePool pool;
     sync::SpinLockRecursiveGuard g(g_ram_lock);
     RamNode* f = RamWalk(path, false, nullptr, nullptr);
     if (f == nullptr || (f->kind != RamKind::File && f->kind != RamKind::Symlink) || f->sealed)
@@ -1768,12 +1967,13 @@ bool RamVolUnlink(const char* path)
     {
         RamUnlinkChild(f->parent, f);
     }
-    RamDropNodeLocked(f);
+    RamDropNodeLocked(f, pool);
     return true;
 }
 
 bool RamVolRmdir(const char* path)
 {
+    RamFramePool pool;
     sync::SpinLockRecursiveGuard g(g_ram_lock);
     RamNode* d = RamWalk(path, false, nullptr, nullptr);
     if (d == nullptr || d->kind != RamKind::Dir || d->child != nullptr || d == g_ram_root)
@@ -1784,7 +1984,7 @@ bool RamVolRmdir(const char* path)
     {
         RamUnlinkChild(d->parent, d);
     }
-    RamDestroyNodeLocked(d); // directories are never mapped
+    RamDestroyNodeLocked(d, pool); // directories are never mapped
     return true;
 }
 
@@ -1850,7 +2050,8 @@ bool RamVolRename(const char* src_path, const char* dst_path)
 
 namespace
 {
-RamVolRenameStatus RamVolRenameExLocked(const char* src_path, const char* dst_path, RamVolRenameMode mode);
+RamVolRenameStatus RamVolRenameExLocked(const char* src_path, const char* dst_path, RamVolRenameMode mode,
+                                        RamFramePool& pool);
 } // namespace
 
 RamVolRenameStatus RamVolRenameEx(const char* src_path, const char* dst_path, RamVolRenameMode mode)
@@ -1863,14 +2064,16 @@ RamVolRenameStatus RamVolRenameEx(const char* src_path, const char* dst_path, Ra
     // node (or each exchanged one, or every file under a moved directory)
     // keeps its id and so its cached object, dirty pages included; a
     // replaced destination node is freed and its id retired.
+    RamFramePool pool;
     sync::SpinLockRecursiveGuard g(g_ram_lock);
-    return RamVolRenameExLocked(src_path, dst_path, mode);
+    return RamVolRenameExLocked(src_path, dst_path, mode, pool);
 }
 
 namespace
 {
 // RamVolRenameEx body; g_ram_lock held by the caller.
-RamVolRenameStatus RamVolRenameExLocked(const char* src_path, const char* dst_path, RamVolRenameMode mode)
+RamVolRenameStatus RamVolRenameExLocked(const char* src_path, const char* dst_path, RamVolRenameMode mode,
+                                        RamFramePool& pool)
 {
     RamNode* src = RamWalk(src_path, false, nullptr, nullptr);
     if (src == nullptr)
@@ -1950,7 +2153,7 @@ RamVolRenameStatus RamVolRenameExLocked(const char* src_path, const char* dst_pa
         {
             RamUnlinkChild(dst_existing->parent, dst_existing);
         }
-        RamDropNodeLocked(dst_existing); // orphaned while still mapped
+        RamDropNodeLocked(dst_existing, pool); // orphaned while still mapped
     }
     if (src->parent != nullptr)
     {
@@ -1977,6 +2180,7 @@ bool RamVolSymlink(const char* path, const char* target)
     {
         return false;
     }
+    RamFramePool pool;
     sync::SpinLockRecursiveGuard g(g_ram_lock);
     if (RamWalk(path, false, nullptr, nullptr) != nullptr)
     {
@@ -1997,7 +2201,7 @@ bool RamVolSymlink(const char* path, const char* target)
     auto* copy = static_cast<char*>(mm::KMalloc(tlen + 1));
     if (copy == nullptr)
     {
-        RamUndoCreateLocked(n);
+        RamUndoCreateLocked(n, pool);
         return false;
     }
     for (u64 i = 0; i < tlen; ++i)
@@ -2087,6 +2291,18 @@ bool RamVolStatWithNode(const char* path, u64* size_out, bool* is_dir_out, bool*
     {
         *node_out = (n->kind == RamKind::File) ? n->id : 0;
     }
+    return true;
+}
+
+bool RamVolLstat(const char* path, RamVolNodeInfo* out)
+{
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    const RamNode* n = RamWalk(path, false, nullptr, nullptr);
+    if (n == nullptr)
+    {
+        return false;
+    }
+    *out = {n->id, n->size, n->mode, n->kind == RamKind::Dir, n->kind == RamKind::Symlink};
     return true;
 }
 
@@ -2243,9 +2459,10 @@ void RamVolSelfTest()
     {
         return fail("orphan create");
     }
-    const u64 orphan_id = RamVolNodeAcquire("/run/selftest/o");
-    if (orphan_id == 0 || !RamVolUnlink("/run/selftest/o") || RamVolNodeIdOf("/run/selftest/o") != 0 ||
-        RamVolReadNode(nullptr, orphan_id, 0, node_back, 4) != 4 || node_back[0] != 'e')
+    const u64 orphan_id = RamVolNodeIdOf("/run/selftest/o");
+    if (!RamVolNodeAcquireById(orphan_id) || !RamVolUnlink("/run/selftest/o") ||
+        RamVolNodeIdOf("/run/selftest/o") != 0 || RamVolReadNode(nullptr, orphan_id, 0, node_back, 4) != 4 ||
+        node_back[0] != 'e')
     {
         return fail("orphan not reachable by id");
     }

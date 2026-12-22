@@ -349,16 +349,15 @@ i64 DoSigaltstack(u64 ss, u64 old_ss, u64 current_rsp)
 // caller exactly where it was, with the original syscall's rax
 // preserved.
 //
-// If the slot table doesn't have a recorded delivery for this pid,
-// or the magic header on the user stack is corrupt, treat as a
-// fatal protocol violation and kill the task — better than letting
-// a malicious user program fabricate a bogus frame and inject
-// arbitrary register state.
+// If rsp does not point at a readable frame with the magic header, or
+// the frame names a non-user rip / rsp, treat it as a fatal protocol
+// violation and kill the task. A program can build a frame of its own;
+// it gets no register state from it that it could not load itself.
 i64 DoRtSigreturn(arch::TrapFrame* frame)
 {
     if (!LinuxSignalRestoreFrame(frame))
     {
-        arch::SerialWrite("[linux] rt_sigreturn on task without saved frame — exiting\n");
+        arch::SerialWrite("[linux] rt_sigreturn without a valid frame at rsp — exiting\n");
         sched::SchedRequestCurrentExit(sched::KillReason::ProtocolViolation);
         return 0;
     }

@@ -47,13 +47,8 @@ static inline unsigned long long kernel32_dir_read_u64(const void* base, unsigne
 
 static inline unsigned long long kernel32_unmask_overlapped_event(unsigned long long raw)
 {
-    /* DuetOS 0x300-band KEvent handles encode slot indices directly in bit 0
-     * (slot 1 -> 0x1301, slot 3 -> 0x1303, ...). Preserve bit 0 on genuine
-     * KEvent handles so WaitForSingleObject / SYS_EVENT_SET never corrupt
-     * slot 1 to 0x1300 or cross-signal slot - 1; clear bit 0 on all other
-     * values per Win32 OVERLAPPED IOCP-suppression convention. */
-    if (raw <= 0x7FFFFFFFULL && (raw >> 12) != 0ULL && (raw & 0xFFFULL) > 0x300ULL && (raw & 0xFFFULL) < 0x340ULL)
-        return raw;
+    /* Bit 0 is only ever the Win32 "post no completion packet" tag: the
+     * kernel hands out event handles with that bit clear. */
     return raw & ~1ULL;
 }
 

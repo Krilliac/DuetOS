@@ -18,8 +18,9 @@
  *       and never called the matching `WakeOne`).
  *
  * MECHANISM
- *   `HungTaskTick()` is called from the heartbeat task every
- *   beat (~5 s). It walks the global all-tasks list under the
+ *   `HungTaskTick()` is called every ~5 s from its own task
+ *   (`khungtask`, diag/heartbeat.cpp), which does no I/O, so a
+ *   wedged storage read on the heartbeat cannot silence it. It walks the global all-tasks list under the
  *   sched lock, snapshots every (id, name, block_start_tick)
  *   triple where the task is currently Blocked with a non-zero
  *   block-start anchor, then releases the lock and computes
@@ -83,8 +84,7 @@ inline constexpr u64 kHungTaskThresholdTicks = 3000;
 /// that would otherwise drown a real concurrent hang.
 inline constexpr u64 kHungTaskRewarmSuppressionTicks = 6000;
 
-/// Per-tick walker. Called from the heartbeat task every beat
-/// AFTER `RuntimeCheckerTick()` and BEFORE `FaultReactDrainPending()`.
+/// Per-tick walker. Called from the `khungtask` task every ~5 s.
 /// Cheap when no tasks are hung — one bounded walk of the all-
 /// tasks list under the sched lock, then a stack-buffer scan with
 /// no allocations and no locks.

@@ -5,6 +5,7 @@
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/theme.h"
 #include "net/stack.h"
@@ -268,7 +269,8 @@ void DrawHeader(u32 ax, u32 ay, u32 w, const char* title, const OverlayFrostedPa
     FramebufferFillRect(hx, hy, hw, 22u, g_header_rgb);
     const u32 tx = hx + 6u;
     const u32 ty = hy + (22u - 8u) / 2u;
-    WriteAt(tx, ty, title, g_ink_rgb, g_header_rgb);
+    // On High Contrast the header is the yellow accent: white on it is 1.07:1.
+    WriteAt(tx, ty, title, OverlayContrastInk(g_header_rgb), g_header_rgb);
 }
 
 void DrawPreview()
@@ -606,7 +608,7 @@ void DrawFull()
     {
         u32 cur_x = 0u;
         u32 cur_y = 0u;
-        CursorPosition(&cur_x, &cur_y);
+        OverlayCursorFor(OverlaySurface::NetPanel, &cur_x, &cur_y);
         const bool hov = NetPanelRenewButtonContains(cur_x, cur_y);
         const u32 btn_bg = hov ? BlendOver(pal.accent_rgb, 0x00FFFFFFu, 28u) : pal.accent_rgb;
         const u32 btn_fg = OverlayContrastInk(btn_bg);
@@ -625,7 +627,8 @@ void DrawFull()
         FramebufferFillRect(g_renew_x, g_renew_y, btn_w, btn_h, g_button_rgb);
         FramebufferDrawRect(g_renew_x, g_renew_y, btn_w, btn_h, g_border_rgb, 1);
         const u32 lbl_w = 5 * 8; // "RENEW"
-        WriteAt(g_renew_x + (btn_w - lbl_w) / 2, g_renew_y + (btn_h - 8) / 2, "RENEW", g_ink_rgb, g_button_rgb);
+        WriteAt(g_renew_x + (btn_w - lbl_w) / 2, g_renew_y + (btn_h - 8) / 2, "RENEW", OverlayContrastInk(g_button_rgb),
+                g_button_rgb);
         WriteAt(g_ax + kMargin, g_renew_y + (btn_h - 8) / 2, "click outside to close", kDimRgb, g_body_rgb);
     }
 }

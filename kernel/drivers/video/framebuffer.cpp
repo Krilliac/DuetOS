@@ -1,6 +1,7 @@
 #include "drivers/video/framebuffer.h"
 
 #include "arch/x86_64/msr_safe.h"
+#include "arch/x86_64/pat.h"
 #include "arch/x86_64/serial.h"
 #include "core/boot_safety_policy.h"
 #include "core/panic.h"
@@ -8,8 +9,10 @@
 #include "cpu/percpu.h"
 #include "debug/probes.h"
 #include "drivers/gpu/intel_gpu.h"
+#include "drivers/video/aa_stroke.h"
 #include "drivers/video/backdrop_blur.h"
 #include "drivers/video/blend_math.h"
+#include "drivers/video/blend_rows.h"
 #include "drivers/video/font8x8.h"
 #include "drivers/video/render_stats.h"
 #include "drivers/video/ttf_raster.h"
@@ -18,6 +21,7 @@
 #include "mm/multiboot2.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "time/timekeeper.h"
 
 namespace duetos::drivers::video
 {
@@ -36,11 +40,23 @@ constinit bool g_init_called = false;
 constinit FramebufferInfo g_info{};
 constinit FramebufferColorLayout g_color_layout = FramebufferDefaultBgrxLayout();
 constinit bool g_wc_enabled = false;
-// Multiboot2 info physical address captured by the first call to
-// FramebufferInit. Re-used by FramebufferReinit so a driver fault-
-// domain restart can find the framebuffer tag again without
-// thread-ing the address through every call site.
-constinit uptr g_saved_mb_info = 0;
+// The boot surface as the Multiboot2 tag described it, copied when the
+// first FramebufferInit binds it. FramebufferReinit binds from this copy
+// and never reads the Multiboot2 info again: that block is reachable only
+// through the low identity map, which SMP bring-up locks down
+// (arch::LockDownBootLowIdentityMap). Re-reading it from a runtime
+// "framebuffer" domain restart page-faulted the kernel in FramebufferInit.
+struct BootSurface
+{
+    bool valid;
+    u64 phys;
+    u32 width;
+    u32 height;
+    u32 pitch;
+    u8 bpp;
+    FramebufferColorLayout layout;
+};
+constinit BootSurface g_boot_surface = {false, 0, 0, 0, 0, 0, FramebufferDefaultBgrxLayout()};
 // Forward decl — the storage lives further down the TU next to the
 // hook accessor pair, but FramebufferTeardown needs to clear it.
 extern FramebufferPresentFn g_present_hook;
@@ -55,6 +71,7 @@ extern FramebufferPresentFn g_present_hook;
 constinit void* g_shadow_base = nullptr;
 constinit u32 g_shadow_pitch = 0;
 constinit bool g_compose_active = false;
+constinit u64 g_compose_begin_ns = 0;
 // Contiguous-frame count the shadow + snapshot were each allocated
 // with (they share one geometry). Tracked so `FramebufferDropCompose
 // Buffers` can return the exact run to the allocator after a runtime
@@ -170,6 +187,23 @@ constinit u32 g_damage_rect_count = 0;
 // `CompositorLock()` during `DesktopCompose`.
 constinit u32 g_blur_line_scratch[kBackdropBlurMaxLine] = {};
 constinit RoundedCornerUnderlay g_blur_corner_scratch = {};
+
+// Screen hold (see FramebufferHoldScreen). The flags change with the
+// compositor lock held; they are atomic because the panic screen, the
+// prompt's task and a painter without the lock read them too.
+constinit bool g_screen_held = false;
+constinit bool g_hold_painting = false;
+constinit bool g_hold_painted = false;
+// Counts what ends a showing of the holder: FramebufferPixelsLost, which a
+// driver calls without the compositor lock, a new surface, a released hold.
+// The second one is the value at FramebufferHoldPaintBegin.
+constinit u64 g_pixels_lost = 0;
+constinit u64 g_pixels_lost_at_paint = 0;
+
+inline bool HeldByOther()
+{
+    return __atomic_load_n(&g_screen_held, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_hold_painting, __ATOMIC_RELAXED);
+}
 
 // Single source of truth for "where do pixel writes go". Called by
 // every primitive's inner loop; the cost is one dependent load +
@@ -354,10 +388,6 @@ void FramebufferInit(uptr multiboot_info_phys)
         return; // idempotent
     }
     g_init_called = true;
-    // Stash for FramebufferReinit. Done before any early-return so
-    // a re-init after teardown still has the multiboot pointer
-    // even if the first call ended up disabled (no tag, etc.).
-    g_saved_mb_info = multiboot_info_phys;
 
     if (multiboot_info_phys == 0)
     {
@@ -438,6 +468,7 @@ void FramebufferInit(uptr multiboot_info_phys)
     g_color_layout = layout;
     g_wc_enabled = false;
     g_available = true;
+    g_boot_surface = BootSurface{true, tag->addr, tag->width, tag->height, tag->pitch, tag->bpp, layout};
 
     SerialWrite("[video/fb] online phys=");
     SerialWriteHex(tag->addr);
@@ -472,31 +503,35 @@ void FramebufferTeardown()
     // Mark the surface unavailable first so any draw call racing
     // with the teardown bails out at the !Available() guard.
     g_available = false;
+    FramebufferPixelsLost();
     // Drop every cached parameter. The mapping itself stays (the MMIO
     // arena never reclaims VA): it is a mm::MapMmioShared window, so
     // the next FramebufferInit of the same surface gets it back.
     g_info = FramebufferInfo{};
     g_color_layout = FramebufferDefaultBgrxLayout();
     g_wc_enabled = false;
-    // Compose state — drop the shadow buffer reference. The
-    // backing pages stay allocated (we don't free here either)
-    // but the next BeginCompose/EndCompose pair runs through the
-    // lazy-allocate path and re-creates the shadow at the new
-    // dimensions if Reinit picked a different mode.
+    // Compose state. With no compose in flight (the restart hook holds
+    // CompositorLock) the shadow and the presented snapshot go back to the
+    // frame allocator. A restart used to forget both: 2 x width x height
+    // x 4 bytes of contiguous frames each time. The next BeginCompose
+    // allocates them again for the geometry Reinit binds.
+    if (!g_compose_active)
+    {
+        FramebufferDropComposeBuffers();
+    }
     g_shadow_base = nullptr;
     g_shadow_pitch = 0;
     g_compose_active = false;
-    // Teardown leaks the shadow/snapshot pages (documented "cheap"),
-    // so clear the tracking so a later FramebufferDropComposeBuffers
-    // can't double-free a leaked-then-reused run.
+    // A teardown in the middle of a compose cannot free: the frame in
+    // flight still writes to the shadow. Those runs are forgotten, and
+    // the tracking is cleared so that a later
+    // FramebufferDropComposeBuffers cannot free a reused run.
     g_shadow_frames = 0;
     g_shadow_phys = 0;
     g_presented_phys = 0;
-    // Presented-frame snapshot — drop it too. Its backing pages
-    // leak with the shadow's (same documented "cheap" tradeoff);
-    // the next BeginCompose re-allocates at the new geometry, and
-    // g_presented_valid=false forces a full first present so the
-    // content-diff invariant rebuilds from scratch.
+    // Presented-frame snapshot: gone with the shadow. g_presented_valid
+    // = false forces a full first present so the content-diff invariant
+    // rebuilds from scratch.
     g_presented_base = nullptr;
     g_presented_valid = false;
     // Damage union + banded rect list + pending snapshot invalidations
@@ -548,13 +583,35 @@ void FramebufferDropComposeBuffers()
 
 void FramebufferReinit()
 {
-    // Driver fault-domain init lambdas take no args, so the saved
-    // multiboot info phys (captured on the first FramebufferInit)
-    // gets threaded through here. If the first init never ran
-    // (boot took a path that disabled the framebuffer entirely),
-    // g_saved_mb_info stays 0 and FramebufferInit handles that
-    // case the same way it does at boot — log + leave disabled.
-    FramebufferInit(g_saved_mb_info);
+    // Driver fault-domain init hooks take no arguments, and by the time one
+    // runs the Multiboot2 info may be unreadable (see g_boot_surface), so
+    // the surface comes back from the copy the first FramebufferInit took.
+    if (g_init_called)
+    {
+        return; // idempotent, like FramebufferInit
+    }
+    g_init_called = true;
+    if (!g_boot_surface.valid)
+    {
+        // Boot found no usable framebuffer; a restart cannot conjure one.
+        SerialWrite("[video/fb] reinit: no boot surface recorded -- staying on serial\n");
+        return;
+    }
+    // Shared arena window: this gets the boot mapping back, no new arena.
+    if (!FramebufferRebind(g_boot_surface.phys, g_boot_surface.width, g_boot_surface.height, g_boot_surface.pitch,
+                           g_boot_surface.bpp))
+    {
+        return;
+    }
+    g_color_layout = g_boot_surface.layout;
+    if (core::BootIsSafeMode())
+    {
+        SerialWrite("[video/fb] hw-safe=1 active — keeping framebuffer UC (skipping PAT WC)\n");
+    }
+    else
+    {
+        (void)FramebufferEnableWriteCombining();
+    }
 }
 
 bool FramebufferAvailable()
@@ -595,6 +652,7 @@ bool FramebufferRebind(u64 phys, u32 width, u32 height, u32 pitch, u8 bpp)
     g_color_layout = FramebufferMakeColorLayout(bpp, 16u, 8u, 8u, 8u, 0u, 8u);
     g_wc_enabled = false;
     g_available = true;
+    FramebufferPixelsLost(); // the holder has to paint again, and it is a new showing
     // Match FramebufferRebindExternal: a fresh live FB target moves
     // the snapshot out of sync with reality, so force the next
     // EndCompose to do a full first-frame blit instead of relying
@@ -639,6 +697,7 @@ bool FramebufferRebindExternal(void* virt, u64 phys, u32 width, u32 height, u32 
     g_color_layout = FramebufferDefaultBgrxLayout();
     g_wc_enabled = false;
     g_available = true;
+    FramebufferPixelsLost(); // the holder has to paint again, and it is a new showing
     // The new live buffer (e.g. virtio-gpu's host-side scanout backing
     // populated by the driver's boot-proof test pattern) is OUT OF SYNC
     // with both the prior live FB and the EndCompose snapshot. If we
@@ -679,6 +738,21 @@ constinit FramebufferPresentFn g_present_hook = nullptr;
 void FramebufferSetPresentHook(FramebufferPresentFn fn)
 {
     __atomic_store_n(&g_present_hook, fn, __ATOMIC_RELEASE);
+}
+
+void FramebufferPresentRect(u32 x, u32 y, u32 w, u32 h)
+{
+    const FramebufferPresentFn present_hook = __atomic_load_n(&g_present_hook, __ATOMIC_ACQUIRE);
+    if (present_hook == nullptr || !g_available || g_compose_active || w == 0 || h == 0 || x >= g_info.width ||
+        y >= g_info.height)
+        return;
+    DamageRect rect{};
+    rect.x = x;
+    rect.y = y;
+    rect.w = (w > g_info.width - x) ? (g_info.width - x) : w;
+    rect.h = (h > g_info.height - y) ? (g_info.height - y) : h;
+    rect.valid = true;
+    present_hook(rect);
 }
 
 void FramebufferPresent()
@@ -744,7 +818,7 @@ void FramebufferPresent()
 
 void FramebufferAddDamage(u32 x, u32 y, u32 w, u32 h)
 {
-    if (!g_available || w == 0 || h == 0)
+    if (!g_available || HeldByOther() || w == 0 || h == 0)
         return;
     if (x >= g_info.width || y >= g_info.height)
         return;
@@ -769,9 +843,66 @@ void FramebufferDropSnapshot()
     g_presented_valid = false;
 }
 
+void FramebufferHoldScreen(bool held)
+{
+    // Whoever holds it next, or again, starts a new showing.
+    if (!held)
+        __atomic_fetch_add(&g_pixels_lost, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_hold_painted, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_screen_held, held, __ATOMIC_RELEASE);
+}
+
+bool FramebufferScreenHeld()
+{
+    return __atomic_load_n(&g_screen_held, __ATOMIC_ACQUIRE);
+}
+
+void FramebufferHoldPaintBegin()
+{
+    // The holder paints its own rectangle only. Rectangles queued by earlier
+    // direct writes would copy the shadow around it as well, and the shadow
+    // may never have held a frame. They are also the only record of where the
+    // live surface differs from the snapshot (a caret blink, the pointer), so
+    // the snapshot goes too: every pixel the holder paints is copied.
+    g_invalidation_count = 0;
+    g_presented_valid = false;
+    g_pixels_lost_at_paint = FramebufferPixelsLostCount();
+    __atomic_store_n(&g_hold_painting, true, __ATOMIC_RELAXED);
+}
+
+void FramebufferHoldPaintEnd()
+{
+    __atomic_store_n(&g_hold_painting, false, __ATOMIC_RELAXED);
+    // Pixels lost during the paint were lost after some of them were written.
+    // The loser counts first and clears the flag second, so one of the two
+    // looks here sees it, or its clear comes last.
+    if (FramebufferPixelsLostCount() != g_pixels_lost_at_paint)
+        return;
+    __atomic_store_n(&g_hold_painted, FramebufferScreenHeld() && g_available, __ATOMIC_SEQ_CST);
+    if (FramebufferPixelsLostCount() != g_pixels_lost_at_paint)
+        __atomic_store_n(&g_hold_painted, false, __ATOMIC_SEQ_CST);
+}
+
+bool FramebufferHoldPainted()
+{
+    return __atomic_load_n(&g_hold_painted, __ATOMIC_ACQUIRE);
+}
+
+void FramebufferPixelsLost()
+{
+    g_presented_valid = false;
+    __atomic_fetch_add(&g_pixels_lost, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_hold_painted, false, __ATOMIC_SEQ_CST); // the holder has to paint again
+}
+
+u64 FramebufferPixelsLostCount()
+{
+    return __atomic_load_n(&g_pixels_lost, __ATOMIC_SEQ_CST);
+}
+
 void FramebufferInvalidateSnapshot(u32 x, u32 y, u32 w, u32 h)
 {
-    if (!g_available || w == 0 || h == 0)
+    if (!g_available || HeldByOther() || w == 0 || h == 0)
         return;
     if (x >= g_info.width || y >= g_info.height)
         return;
@@ -819,7 +950,7 @@ void FramebufferInvalidateSnapshot(u32 x, u32 y, u32 w, u32 h)
 
 void FramebufferBeginCompose()
 {
-    if (!g_available || g_compose_active)
+    if (!g_available || HeldByOther() || g_compose_active)
         return;
 
     if (g_shadow_base == nullptr)
@@ -872,11 +1003,19 @@ void FramebufferBeginCompose()
             SerialWrite("\n");
         }
     }
+    g_compose_begin_ns = time::MonotonicNs();
     g_compose_active = true;
 }
 
 namespace
 {
+
+// Reports the length of the compose pass on every way out of
+// `FramebufferEndCompose`.
+struct ComposeTimeReport
+{
+    ~ComposeTimeReport() { RenderStatsOnComposeTime(time::MonotonicNs() - g_compose_begin_ns); }
+};
 
 // Copy the inclusive-exclusive rect [bx, bx_end) x [by, by_end) from
 // the canonical 0x00RRGGBB shadow surface to the live framebuffer,
@@ -888,15 +1027,9 @@ inline void BlitShadowRectToLive(u32 bx, u32 by, u32 bx_end, u32 by_end)
     auto* dst_bytes = reinterpret_cast<u8*>(g_info.virt);
     if (g_color_layout.is_native_bgrx)
     {
-        for (u32 yi = by; yi < by_end; ++yi)
-        {
-            const auto* src_row = reinterpret_cast<const u32*>(src_bytes + static_cast<u64>(yi) * g_shadow_pitch);
-            auto* dst_row = reinterpret_cast<volatile u32*>(dst_bytes + static_cast<u64>(yi) * g_info.pitch);
-            for (u32 xi = bx; xi < bx_end; ++xi)
-            {
-                dst_row[xi] = src_row[xi];
-            }
-        }
+        SurfaceCopyToLive(reinterpret_cast<u32*>(dst_bytes + static_cast<u64>(by) * g_info.pitch) + bx, g_info.pitch,
+                          reinterpret_cast<const u32*>(src_bytes + static_cast<u64>(by) * g_shadow_pitch) + bx,
+                          g_shadow_pitch, bx_end - bx, by_end - by);
         return;
     }
     if (g_info.bpp == 32U)
@@ -932,18 +1065,10 @@ inline void BlitShadowRectToLive(u32 bx, u32 by, u32 bx_end, u32 by_end)
 // snapshot stays a faithful mirror of what is on screen.
 inline void SyncShadowRectToSnapshot(u32 bx, u32 by, u32 bx_end, u32 by_end)
 {
-    const auto* src_bytes = reinterpret_cast<const u8*>(g_shadow_base);
-    auto* snap_bytes = reinterpret_cast<u8*>(g_presented_base);
-    for (u32 yi = by; yi < by_end; ++yi)
-    {
-        const u64 off = static_cast<u64>(yi) * g_shadow_pitch;
-        const auto* src_row = reinterpret_cast<const u32*>(src_bytes + off);
-        auto* snap_row = reinterpret_cast<u32*>(snap_bytes + off);
-        for (u32 xi = bx; xi < bx_end; ++xi)
-        {
-            snap_row[xi] = src_row[xi];
-        }
-    }
+    const u64 off = static_cast<u64>(by) * g_shadow_pitch + static_cast<u64>(bx) * 4ULL;
+    SurfaceCopy(reinterpret_cast<u32*>(reinterpret_cast<u8*>(g_presented_base) + off), g_shadow_pitch,
+                reinterpret_cast<const u32*>(reinterpret_cast<const u8*>(g_shadow_base) + off), g_shadow_pitch,
+                bx_end - bx, by_end - by);
 }
 
 } // namespace
@@ -952,6 +1077,7 @@ void FramebufferEndCompose()
 {
     if (!g_compose_active)
         return;
+    const ComposeTimeReport compose_time;
 
     // Snapshot-invalidation pass: external direct-FB writers (cursor)
     // accumulate rects via FramebufferInvalidateSnapshot. The diff
@@ -1003,6 +1129,16 @@ void FramebufferEndCompose()
         // Drain unconditionally — see kMaxInvalidations.
         g_invalidation_count = 0;
     }
+
+    // Cut the damage to the surface. The primitives clip what they add, so
+    // this changes nothing as long as every painter holds the compositor
+    // lock; it is here because the copies below work on buffers that end at
+    // the last pixel, and a torn rectangle must not turn into a write past them.
+    g_damage.x = (g_damage.x < g_info.width) ? g_damage.x : g_info.width;
+    g_damage.y = (g_damage.y < g_info.height) ? g_damage.y : g_info.height;
+    g_damage.w = (g_damage.w < g_info.width - g_damage.x) ? g_damage.w : (g_info.width - g_damage.x);
+    g_damage.h = (g_damage.h < g_info.height - g_damage.y) ? g_damage.h : (g_info.height - g_damage.y);
+    g_damage.valid = g_damage.valid && g_damage.w != 0 && g_damage.h != 0;
 
     // Nothing was painted at all this pass — leave the screen as-is.
     // `g_damage.valid == false` also makes FramebufferPresent skip
@@ -1223,6 +1359,8 @@ bool FramebufferEnableWriteCombining()
         SerialWrite("[video/fb] IA32_PAT WC unavailable on VM/CPU — staying UC\n");
         return false;
     }
+    // The APs usually start after this, and S3 resets the register.
+    arch::PatPublishFromThisCpu();
 
     const u64 page_off = va & (mm::kPageSize - 1ULL);
     const u64 base_va = va & ~(mm::kPageSize - 1ULL);
@@ -1242,10 +1380,8 @@ u32 FramebufferReadPixel(u32 x, u32 y)
 {
     // Always sample from the LIVE framebuffer, not the compose
     // shadow buffer — callers that need "what was just written this
-    // compose pass" have to issue an EndCompose first. The cursor
-    // backing-store sampler is the primary client and that's the
-    // semantic it has always relied on (it ran a private copy of
-    // this routine before chrome-tactility consolidated the API).
+    // compose pass" use FramebufferReadComposePixel (the cursor's
+    // backing store does) or issue an EndCompose first.
     if (!g_available || x >= g_info.width || y >= g_info.height || g_info.virt == nullptr)
     {
         return 0;
@@ -1302,7 +1438,7 @@ bool FramebufferApplyBackdropBlur(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 pa
 
     const u32 pitch_px = g_shadow_pitch / 4U;
     RoundedCornerUnderlay* corner_buf = (corner_radius > 1U) ? &g_blur_corner_scratch : nullptr;
-    const BackdropBlurRectResult res = BackdropBlurAndTintRect(
+    const BackdropBlurRectResult res = BackdropBlurAndTintRect<SurfaceBlurEngine>(
         reinterpret_cast<u32*>(g_shadow_base), g_info.width, g_info.height, pitch_px, clip_x, clip_y, clip_w, clip_h,
         radius, passes, tint_argb, g_blur_line_scratch, kBackdropBlurMaxLine, corner_radius, corner_buf);
     if (!res.applied)
@@ -1359,7 +1495,7 @@ void FramebufferRestoreCornerUnderlay(const RoundedCornerUnderlay& saved)
 
 void FramebufferPutPixel(u32 x, u32 y, u32 rgb)
 {
-    if (!g_available)
+    if (!g_available || HeldByOther())
     {
         return;
     }
@@ -1382,7 +1518,7 @@ void FramebufferPutPixel(u32 x, u32 y, u32 rgb)
 
 void FramebufferBlendPixel(u32 x, u32 y, u32 argb)
 {
-    if (!g_available)
+    if (!g_available || HeldByOther())
     {
         return;
     }
@@ -1425,7 +1561,7 @@ void FramebufferBlendPixel(u32 x, u32 y, u32 argb)
 
 void FramebufferFillRect(u32 x, u32 y, u32 w, u32 h, u32 rgb)
 {
-    if (!g_available || w == 0 || h == 0)
+    if (!g_available || HeldByOther() || w == 0 || h == 0)
     {
         return;
     }
@@ -1494,7 +1630,7 @@ void FramebufferFillRect(u32 x, u32 y, u32 w, u32 h, u32 rgb)
 void FramebufferBlit(u32 dst_x, u32 dst_y, const u32* src, u32 src_w, u32 src_h, u32 src_pitch_px)
 {
     constexpr u32 kMaxBlitPitchPx = 65536u;
-    if (!g_available || src == nullptr || src_w == 0 || src_h == 0)
+    if (!g_available || HeldByOther() || src == nullptr || src_w == 0 || src_h == 0)
     {
         return;
     }
@@ -1513,7 +1649,13 @@ void FramebufferBlit(u32 dst_x, u32 dst_y, const u32* src, u32 src_w, u32 src_h,
     // pool is not a published physically-contiguous GPU surface), so this
     // slice deliberately keeps the existing CPU copy here. The fill path
     // above is the only operation with a complete ownership descriptor.
-    if (UsingComposeShadow() || g_color_layout.is_native_bgrx)
+    if (UsingComposeShadow())
+    {
+        const WriteTarget wt = GetWriteTarget();
+        SurfaceCopy(reinterpret_cast<u32*>(wt.base + static_cast<u64>(dst_y) * wt.pitch) + dst_x, wt.pitch, src,
+                    static_cast<u64>(src_pitch_px) * 4ULL, x_end - dst_x, y_end - dst_y);
+    }
+    else if (g_color_layout.is_native_bgrx)
     {
         const WriteTarget wt = GetWriteTarget();
         for (u32 yi = dst_y; yi < y_end; ++yi)
@@ -1667,8 +1809,9 @@ namespace
 {
 // Render one 8x8 glyph at (x, y) with each source pixel as a
 // `scale x scale` filled rect. A 0-scale or out-of-range
-// scale collapses to scale=1 to keep the call defensive.
-void DrawCharScaled(u32 x, u32 y, char ch, u32 fg, u32 bg, u32 scale)
+// scale collapses to scale=1 to keep the call defensive. Without
+// a background only the ink is painted.
+void DrawCharScaled(u32 x, u32 y, char ch, u32 fg, const u32* bg, u32 scale)
 {
     if (!g_available || x >= g_info.width || y >= g_info.height)
     {
@@ -1697,13 +1840,15 @@ void DrawCharScaled(u32 x, u32 y, char ch, u32 fg, u32 bg, u32 scale)
                 break;
             }
             const bool on = (bits & (0x80U >> col)) != 0;
-            FramebufferFillRect(x + dx, y + dy, scale, scale, on ? fg : bg);
+            if (on || bg != nullptr)
+            {
+                FramebufferFillRect(x + dx, y + dy, scale, scale, on ? fg : *bg);
+            }
         }
     }
 }
-} // namespace
 
-void FramebufferDrawStringScaled(u32 x, u32 y, const char* text, u32 fg, u32 bg, u32 scale)
+void DrawStringScaled(u32 x, u32 y, const char* text, u32 fg, const u32* bg, u32 scale)
 {
     if (!g_available || text == nullptr)
         return;
@@ -1719,12 +1864,23 @@ void FramebufferDrawStringScaled(u32 x, u32 y, const char* text, u32 fg, u32 bg,
             break;
         u32 cp = 0;
         const char cell_ch = Font8x8NextCell(text, cp);
-        if (!DrawFallbackCell(cx, y, cp, fg, &bg, cell))
+        if (!DrawFallbackCell(cx, y, cp, fg, bg, cell))
         {
             DrawCharScaled(cx, y, cell_ch, fg, bg, scale);
         }
         cx += cell;
     }
+}
+} // namespace
+
+void FramebufferDrawStringScaled(u32 x, u32 y, const char* text, u32 fg, u32 bg, u32 scale)
+{
+    DrawStringScaled(x, y, text, fg, &bg, scale);
+}
+
+void FramebufferDrawStringScaledTransparent(u32 x, u32 y, const char* text, u32 fg, u32 scale)
+{
+    DrawStringScaled(x, y, text, fg, nullptr, scale);
 }
 
 u32 StringPixelWidthScaled(const char* text, u32 scale)
@@ -1769,7 +1925,7 @@ void FramebufferDrawRect(u32 x, u32 y, u32 w, u32 h, u32 rgb, u32 thickness)
 
 void FramebufferBlendFill(u32 x, u32 y, u32 w, u32 h, u32 argb)
 {
-    if (!g_available || w == 0 || h == 0)
+    if (!g_available || HeldByOther() || w == 0 || h == 0)
     {
         return;
     }
@@ -1798,7 +1954,13 @@ void FramebufferBlendFill(u32 x, u32 y, u32 w, u32 h, u32 argb)
     const u32 x_end = (w > g_info.width - x) ? g_info.width : (x + w);
     const u32 y_end = (h > g_info.height - y) ? g_info.height : (y + h);
 
-    if (UsingComposeShadow() || g_color_layout.is_native_bgrx)
+    if (UsingComposeShadow())
+    {
+        const WriteTarget wt = GetWriteTarget();
+        SurfaceBlendFill(reinterpret_cast<u32*>(wt.base + static_cast<u64>(y) * wt.pitch) + x, wt.pitch, x_end - x,
+                         y_end - y, src_rgb, src_a);
+    }
+    else if (g_color_layout.is_native_bgrx)
     {
         const WriteTarget wt = GetWriteTarget();
         for (u32 yi = y; yi < y_end; ++yi)
@@ -1826,7 +1988,7 @@ void FramebufferBlendFill(u32 x, u32 y, u32 w, u32 h, u32 argb)
 
 usize FramebufferBlendRgba(u32 x, u32 y, u32 w, u32 h, const u32* src_rgba, u32 src_pitch_px)
 {
-    if (!g_available || src_rgba == nullptr || w == 0 || h == 0)
+    if (!g_available || HeldByOther() || src_rgba == nullptr || w == 0 || h == 0)
     {
         return 0;
     }
@@ -1844,7 +2006,13 @@ usize FramebufferBlendRgba(u32 x, u32 y, u32 w, u32 h, const u32* src_rgba, u32 
     const u32 x_end = (w > g_info.width - x) ? g_info.width : (x + w);
     const u32 y_end = (h > g_info.height - y) ? g_info.height : (y + h);
     usize dirty = 0;
-    if (UsingComposeShadow() || g_color_layout.is_native_bgrx)
+    if (UsingComposeShadow())
+    {
+        const WriteTarget wt = GetWriteTarget();
+        dirty = SurfaceBlendRgba(reinterpret_cast<u32*>(wt.base + static_cast<u64>(y) * wt.pitch) + x, wt.pitch,
+                                 src_rgba, src_pitch_px, x_end - x, y_end - y);
+    }
+    else if (g_color_layout.is_native_bgrx)
     {
         const WriteTarget wt = GetWriteTarget();
         for (u32 yi = y; yi < y_end; ++yi)
@@ -1908,7 +2076,7 @@ usize FramebufferBlendRgba(u32 x, u32 y, u32 w, u32 h, const u32* src_rgba, u32 
 
 void FramebufferFillRectGradient(u32 x, u32 y, u32 w, u32 h, u32 top_rgb, u32 bot_rgb)
 {
-    if (!g_available || w == 0 || h == 0)
+    if (!g_available || HeldByOther() || w == 0 || h == 0)
     {
         return;
     }
@@ -2014,76 +2182,120 @@ void FramebufferFillRoundRect(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 rgb)
     }
     // Clamp radius to half the shorter side and surface bounds.
     radius = ClampSurfaceRoundRadius(w, h, radius, g_info.width, g_info.height);
-    if (radius == 0)
+    if (radius <= 1U)
     {
         FramebufferFillRect(x, y, w, h, rgb);
         return;
     }
 
-    // Middle band: full width across the rows that aren't in a
-    // corner zone. Note h - 2*radius can be 0 if radius == h/2 and
-    // h is even — FramebufferFillRect short-circuits on h == 0.
+    // Middle band: full width across the rows that aren't in a corner zone.
     const u64 mid_y = static_cast<u64>(y) + static_cast<u64>(radius);
     if (mid_y < static_cast<u64>(g_info.height) && h > 2U * radius)
     {
         FramebufferFillRect(x, static_cast<u32>(mid_y), w, h - 2U * radius, rgb);
     }
 
-    // Per-row "indent" for the corner zones in O(radius) total steps with u64
-    // squared-distance math: smallest dx with (r1 - dx)^2 + (r1 - dy)^2 <= r1^2
-    // where r1 = radius - 1. Matches RoundedCornerRowInset() bit-for-bit.
-    const u64 r1 = static_cast<u64>(radius - 1U);
-    const u64 r1_sq = r1 * r1;
-    u32 dx = radius - 1U;
+    // Top + bottom bands: opaque interior span (matching RoundedCornerRowInset
+    // bit-for-bit) flanked by smooth integer AA fringe pixels at the four corners.
+    const u32 r1 = radius - 1U;
+    const u64 r1_64 = static_cast<u64>(r1);
+    const u64 r1_sq = r1_64 * r1_64;
+    const u32 rgb24 = rgb & 0x00FFFFFFU;
+    const u64 sw = static_cast<u64>(g_info.width);
+    const u64 sh = static_cast<u64>(g_info.height);
+    u32 solid_dx = r1;
     for (u32 dy = 0; dy < radius; ++dy)
     {
-        const u64 vy = r1 - static_cast<u64>(dy);
+        const u64 vy = r1_64 - static_cast<u64>(dy);
         const u64 vy_sq = vy * vy;
-        while (dx > 0U)
+        while (solid_dx > 0U)
         {
-            const u64 next_vx = r1 - static_cast<u64>(dx - 1U);
+            const u64 next_vx = r1_64 - static_cast<u64>(solid_dx - 1U);
             if (next_vx * next_vx + vy_sq <= r1_sq)
             {
-                --dx;
+                --solid_dx;
             }
             else
             {
                 break;
             }
         }
-        const u32 row_w = (static_cast<u64>(dx) * 2ULL >= static_cast<u64>(w)) ? 0U : (w - 2U * dx);
-        if (row_w == 0)
-        {
-            continue;
-        }
-        const u64 row_x = static_cast<u64>(x) + static_cast<u64>(dx);
-        if (row_x >= static_cast<u64>(g_info.width))
-        {
-            continue;
-        }
         const u64 top_y = static_cast<u64>(y) + static_cast<u64>(dy);
-        if (top_y < static_cast<u64>(g_info.height))
-        {
-            FramebufferFillRect(static_cast<u32>(row_x), static_cast<u32>(top_y), row_w, 1U, rgb);
-        }
         const u64 bot_y = static_cast<u64>(y) + static_cast<u64>(h - 1U - dy);
-        if (bot_y < static_cast<u64>(g_info.height))
+        const bool has_bot = (bot_y != top_y) && (bot_y < sh);
+
+        const u32 row_w = (static_cast<u64>(solid_dx) * 2ULL >= static_cast<u64>(w)) ? 0U : (w - 2U * solid_dx);
+        if (row_w > 0U)
         {
-            FramebufferFillRect(static_cast<u32>(row_x), static_cast<u32>(bot_y), row_w, 1U, rgb);
+            const u64 row_x = static_cast<u64>(x) + static_cast<u64>(solid_dx);
+            if (row_x < sw)
+            {
+                if (top_y < sh)
+                {
+                    FramebufferFillRect(static_cast<u32>(row_x), static_cast<u32>(top_y), row_w, 1U, rgb24);
+                }
+                if (has_bot)
+                {
+                    FramebufferFillRect(static_cast<u32>(row_x), static_cast<u32>(bot_y), row_w, 1U, rgb24);
+                }
+            }
+        }
+
+        // Smooth AA fringe just outside the solid interior (`dx < solid_dx`).
+        for (u32 dx = 0U; dx < solid_dx; ++dx)
+        {
+            const u8 cov = AaRoundFillCoverage(dx, dy, r1);
+            if (cov == 0U)
+            {
+                continue;
+            }
+            const u32 argb = (static_cast<u32>(cov) << 24) | rgb24;
+            const u64 lx = static_cast<u64>(x) + static_cast<u64>(dx);
+            const u64 rx = static_cast<u64>(x) + static_cast<u64>(w - 1U - dx);
+            if (top_y < sh)
+            {
+                if (lx < sw)
+                {
+                    FramebufferBlendPixel(static_cast<u32>(lx), static_cast<u32>(top_y), argb);
+                }
+                if (rx != lx && rx < sw)
+                {
+                    FramebufferBlendPixel(static_cast<u32>(rx), static_cast<u32>(top_y), argb);
+                }
+            }
+            if (has_bot)
+            {
+                if (lx < sw)
+                {
+                    FramebufferBlendPixel(static_cast<u32>(lx), static_cast<u32>(bot_y), argb);
+                }
+                if (rx != lx && rx < sw)
+                {
+                    FramebufferBlendPixel(static_cast<u32>(rx), static_cast<u32>(bot_y), argb);
+                }
+            }
         }
     }
 }
 
 void FramebufferBlendRoundRect(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 argb)
 {
-    // Same corner solve as FramebufferFillRoundRect — see the comments
-    // there for why the indent is computed against (radius - 1).
     if (!g_available || w == 0 || h == 0 || x >= g_info.width || y >= g_info.height)
     {
         return;
     }
+    const u32 base_a = (argb >> 24) & 0xFFU;
+    if (base_a == 0U)
+    {
+        return;
+    }
+    if (base_a == 0xFFU)
+    {
+        FramebufferFillRoundRect(x, y, w, h, radius, argb & 0x00FFFFFFU);
+        return;
+    }
     radius = ClampSurfaceRoundRadius(w, h, radius, g_info.width, g_info.height);
-    if (radius == 0)
+    if (radius <= 1U)
     {
         FramebufferBlendFill(x, y, w, h, argb);
         return;
@@ -2095,51 +2307,94 @@ void FramebufferBlendRoundRect(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 argb)
         FramebufferBlendFill(x, static_cast<u32>(mid_y), w, h - 2U * radius, argb);
     }
 
-    const u64 r1 = static_cast<u64>(radius - 1U);
-    const u64 r1_sq = r1 * r1;
-    u32 dx = radius - 1U;
+    const u32 r1 = radius - 1U;
+    const u64 r1_64 = static_cast<u64>(r1);
+    const u64 r1_sq = r1_64 * r1_64;
+    const u32 rgb24 = argb & 0x00FFFFFFU;
+    const u64 sw = static_cast<u64>(g_info.width);
+    const u64 sh = static_cast<u64>(g_info.height);
+    u32 solid_dx = r1;
     for (u32 dy = 0; dy < radius; ++dy)
     {
-        const u64 vy = r1 - static_cast<u64>(dy);
+        const u64 vy = r1_64 - static_cast<u64>(dy);
         const u64 vy_sq = vy * vy;
-        while (dx > 0U)
+        while (solid_dx > 0U)
         {
-            const u64 next_vx = r1 - static_cast<u64>(dx - 1U);
+            const u64 next_vx = r1_64 - static_cast<u64>(solid_dx - 1U);
             if (next_vx * next_vx + vy_sq <= r1_sq)
             {
-                --dx;
+                --solid_dx;
             }
             else
             {
                 break;
             }
         }
-        const u32 row_w = (static_cast<u64>(dx) * 2ULL >= static_cast<u64>(w)) ? 0U : (w - 2U * dx);
-        if (row_w == 0)
-        {
-            continue;
-        }
-        const u64 row_x = static_cast<u64>(x) + static_cast<u64>(dx);
-        if (row_x >= static_cast<u64>(g_info.width))
-        {
-            continue;
-        }
         const u64 top_y = static_cast<u64>(y) + static_cast<u64>(dy);
-        if (top_y < static_cast<u64>(g_info.height))
-        {
-            FramebufferBlendFill(static_cast<u32>(row_x), static_cast<u32>(top_y), row_w, 1U, argb);
-        }
         const u64 bot_y = static_cast<u64>(y) + static_cast<u64>(h - 1U - dy);
-        if (bot_y < static_cast<u64>(g_info.height))
+        const bool has_bot = (bot_y != top_y) && (bot_y < sh);
+
+        const u32 row_w = (static_cast<u64>(solid_dx) * 2ULL >= static_cast<u64>(w)) ? 0U : (w - 2U * solid_dx);
+        if (row_w > 0U)
         {
-            FramebufferBlendFill(static_cast<u32>(row_x), static_cast<u32>(bot_y), row_w, 1U, argb);
+            const u64 row_x = static_cast<u64>(x) + static_cast<u64>(solid_dx);
+            if (row_x < sw)
+            {
+                if (top_y < sh)
+                {
+                    FramebufferBlendFill(static_cast<u32>(row_x), static_cast<u32>(top_y), row_w, 1U, argb);
+                }
+                if (has_bot)
+                {
+                    FramebufferBlendFill(static_cast<u32>(row_x), static_cast<u32>(bot_y), row_w, 1U, argb);
+                }
+            }
+        }
+
+        for (u32 dx = 0U; dx < solid_dx; ++dx)
+        {
+            const u8 cov = AaRoundFillCoverage(dx, dy, r1);
+            if (cov == 0U)
+            {
+                continue;
+            }
+            const u32 eff_a = (base_a * static_cast<u32>(cov) + 127U) / 255U;
+            if (eff_a == 0U)
+            {
+                continue;
+            }
+            const u32 px_argb = (eff_a << 24) | rgb24;
+            const u64 lx = static_cast<u64>(x) + static_cast<u64>(dx);
+            const u64 rx = static_cast<u64>(x) + static_cast<u64>(w - 1U - dx);
+            if (top_y < sh)
+            {
+                if (lx < sw)
+                {
+                    FramebufferBlendPixel(static_cast<u32>(lx), static_cast<u32>(top_y), px_argb);
+                }
+                if (rx != lx && rx < sw)
+                {
+                    FramebufferBlendPixel(static_cast<u32>(rx), static_cast<u32>(top_y), px_argb);
+                }
+            }
+            if (has_bot)
+            {
+                if (lx < sw)
+                {
+                    FramebufferBlendPixel(static_cast<u32>(lx), static_cast<u32>(bot_y), px_argb);
+                }
+                if (rx != lx && rx < sw)
+                {
+                    FramebufferBlendPixel(static_cast<u32>(rx), static_cast<u32>(bot_y), px_argb);
+                }
+            }
         }
     }
 }
 
-// Safety cap on the per-line iteration count so a malicious caller
-// passing absurd endpoints can't spin the compositor. 8K covers any
-// plausible diagonal at 4K resolution; anything larger is a bug.
+// Cap on one axis-aligned run of FramebufferDrawLine (the run is already
+// clipped to the surface; 8K covers a 4K-wide row). Sloped lines go through
+// AaStrokeLine, which walks only the visible part.
 constexpr u32 kFbMaxLinePixels = 8192;
 
 void FramebufferDrawLine(i32 x0, i32 y0, i32 x1, i32 y1, u32 rgb)
@@ -2148,61 +2403,77 @@ void FramebufferDrawLine(i32 x0, i32 y0, i32 x1, i32 y1, u32 rgb)
     {
         return;
     }
-    // Standard Bresenham, all-octant. The signed deltas keep the
-    // four-quadrant logic out of the inner loop.
-    const i32 dx = (x1 >= x0) ? (x1 - x0) : (x0 - x1);
-    const i32 sx = (x1 >= x0) ? 1 : -1;
-    const i32 dy = -((y1 >= y0) ? (y1 - y0) : (y0 - y1));
-    const i32 sy = (y1 >= y0) ? 1 : -1;
-    i32 err = dx + dy;
-    i32 x = x0;
-    i32 y = y0;
-    for (u32 step = 0; step < kFbMaxLinePixels; ++step)
+    const u32 rgb24 = rgb & 0x00FFFFFFU;
+    const i32 sw = static_cast<i32>(g_info.width);
+    const i32 sh = static_cast<i32>(g_info.height);
+
+    // Axis-aligned fast paths stay crisp 1-px opaque fills.
+    if (y0 == y1)
     {
-        if (x >= 0 && y >= 0 && static_cast<u32>(x) < g_info.width && static_cast<u32>(y) < g_info.height)
+        if (y0 < 0 || y0 >= sh)
         {
-            FramebufferPutPixel(static_cast<u32>(x), static_cast<u32>(y), rgb);
+            return;
         }
-        if (x == x1 && y == y1)
+        i32 lx = (x0 < x1) ? x0 : x1;
+        i32 rx = (x0 < x1) ? x1 : x0;
+        if (rx < 0 || lx >= sw)
         {
-            break;
+            return;
         }
-        const i32 e2 = 2 * err;
-        if (e2 >= dy)
+        if (lx < 0)
         {
-            err += dy;
-            x += sx;
+            lx = 0;
         }
-        if (e2 <= dx)
+        if (rx >= sw)
         {
-            err += dx;
-            y += sy;
+            rx = sw - 1;
         }
+        u32 span = static_cast<u32>(rx - lx) + 1U;
+        if (span > kFbMaxLinePixels)
+        {
+            span = kFbMaxLinePixels;
+        }
+        FramebufferFillRect(static_cast<u32>(lx), static_cast<u32>(y0), span, 1U, rgb24);
+        return;
     }
-}
-
-namespace
-{
-
-// Plot the eight symmetric points around `(cx, cy)` for one
-// midpoint-circle iteration step. Each plot is independently
-// surface-clipped — a circle that hangs off the framebuffer
-// only loses the off-screen octants.
-void Plot8(i32 cx, i32 cy, i32 dx, i32 dy, u32 rgb)
-{
-    const i32 pts_x[8] = {cx + dx, cx - dx, cx + dx, cx - dx, cx + dy, cx - dy, cx + dy, cx - dy};
-    const i32 pts_y[8] = {cy + dy, cy + dy, cy - dy, cy - dy, cy + dx, cy + dx, cy - dx, cy - dx};
-    for (u32 k = 0; k < 8; ++k)
+    if (x0 == x1)
     {
-        if (pts_x[k] >= 0 && pts_y[k] >= 0 && static_cast<u32>(pts_x[k]) < g_info.width &&
-            static_cast<u32>(pts_y[k]) < g_info.height)
+        if (x0 < 0 || x0 >= sw)
         {
-            FramebufferPutPixel(static_cast<u32>(pts_x[k]), static_cast<u32>(pts_y[k]), rgb);
+            return;
         }
+        i32 ty = (y0 < y1) ? y0 : y1;
+        i32 by = (y0 < y1) ? y1 : y0;
+        if (by < 0 || ty >= sh)
+        {
+            return;
+        }
+        if (ty < 0)
+        {
+            ty = 0;
+        }
+        if (by >= sh)
+        {
+            by = sh - 1;
+        }
+        u32 span = static_cast<u32>(by - ty) + 1U;
+        if (span > kFbMaxLinePixels)
+        {
+            span = kFbMaxLinePixels;
+        }
+        FramebufferFillRect(static_cast<u32>(x0), static_cast<u32>(ty), 1U, span, rgb24);
+        return;
     }
-}
 
-} // namespace
+    // Any other slope: a one-pixel anti-aliased stroke. Coverage comes from
+    // each pixel's distance to the segment, so an exact diagonal gets the
+    // same soft fringe as every other angle. (A Wu line has no fractional
+    // part to work with at 45 degrees and draws a hard staircase there:
+    // the window close X, the chevrons, the top-strip diamond.)
+    const auto blend = [rgb24](i32 px, i32 py, u8 cov)
+    { FramebufferBlendPixel(static_cast<u32>(px), static_cast<u32>(py), (static_cast<u32>(cov) << 24) | rgb24); };
+    AaStrokeLine(x0, y0, x1, y1, 1U, sw, sh, blend);
+}
 
 void FramebufferDrawCircle(i32 cx, i32 cy, u32 radius, u32 rgb)
 {
@@ -2210,32 +2481,56 @@ void FramebufferDrawCircle(i32 cx, i32 cy, u32 radius, u32 rgb)
     {
         return;
     }
-    if (radius == 0)
+    const u32 rgb24 = rgb & 0x00FFFFFFU;
+    if (radius == 0U)
     {
         if (cx >= 0 && cy >= 0 && static_cast<u32>(cx) < g_info.width && static_cast<u32>(cy) < g_info.height)
         {
-            FramebufferPutPixel(static_cast<u32>(cx), static_cast<u32>(cy), rgb);
+            FramebufferPutPixel(static_cast<u32>(cx), static_cast<u32>(cy), rgb24);
         }
         return;
     }
-    // Midpoint algorithm. Iterate dx from 0 outward; dy starts at
-    // r and walks inward. Decision variable `d` tracks the signed
-    // distance from the true arc.
-    i32 dx = 0;
-    i32 dy = static_cast<i32>(radius);
-    i32 d = 1 - dy;
-    while (dx <= dy)
+    const u32 max_r = (g_info.width > g_info.height) ? g_info.width : g_info.height;
+    if (radius > max_r)
     {
-        Plot8(cx, cy, dx, dy, rgb);
-        ++dx;
-        if (d < 0)
+        radius = max_r;
+    }
+    const i32 sw = static_cast<i32>(g_info.width);
+    const i32 sh = static_cast<i32>(g_info.height);
+    const u32 limit = radius + 1U;
+    auto plot_aa = [&](i32 px, i32 py, u8 cov)
+    {
+        if (px >= 0 && py >= 0 && px < sw && py < sh)
         {
-            d += 2 * dx + 1;
+            FramebufferBlendPixel(static_cast<u32>(px), static_cast<u32>(py), (static_cast<u32>(cov) << 24) | rgb24);
         }
-        else
+    };
+    // Exploit 4-quadrant symmetry so each pixel is blended at most once with
+    // exact integer SDF coverage across `(radius - 1, radius + 1)`.
+    for (u32 dy = 0U; dy <= limit; ++dy)
+    {
+        const i32 idy = static_cast<i32>(dy);
+        for (u32 dx = 0U; dx <= limit; ++dx)
         {
-            --dy;
-            d += 2 * (dx - dy) + 1;
+            const u8 cov = AaCircleStrokeCoverage(dx, dy, radius);
+            if (cov == 0U)
+            {
+                continue;
+            }
+            const i32 idx = static_cast<i32>(dx);
+            plot_aa(cx + idx, cy + idy, cov);
+            if (dx != 0U)
+            {
+                plot_aa(cx - idx, cy + idy, cov);
+            }
+            if (dy != 0U)
+            {
+                plot_aa(cx + idx, cy - idy, cov);
+                if (dx != 0U)
+                {
+                    plot_aa(cx - idx, cy - idy, cov);
+                }
+            }
         }
     }
 }
@@ -2246,52 +2541,81 @@ void FramebufferFillCircle(i32 cx, i32 cy, u32 radius, u32 rgb)
     {
         return;
     }
-    if (radius == 0)
+    const u32 rgb24 = rgb & 0x00FFFFFFU;
+    if (radius == 0U)
     {
         if (cx >= 0 && cy >= 0 && static_cast<u32>(cx) < g_info.width && static_cast<u32>(cy) < g_info.height)
         {
-            FramebufferPutPixel(static_cast<u32>(cx), static_cast<u32>(cy), rgb);
+            FramebufferPutPixel(static_cast<u32>(cx), static_cast<u32>(cy), rgb24);
         }
         return;
     }
-    // Per-row span: for each y in [cy-r, cy+r], the row's half-
-    // width is floor(sqrt(r² - dy²)). Computed via integer test
-    // so we don't pull in libm. Walk an outer pointer right-ward
-    // until the squared distance crosses r² — bounded by r so
-    // the cost is O(r²) total writes, which is exactly the
-    // number of painted pixels.
-    const i32 r = static_cast<i32>(radius);
-    const i64 r2 = static_cast<i64>(r) * r;
-    for (i32 dy = -r; dy <= r; ++dy)
+    const u32 max_r = (g_info.width > g_info.height) ? g_info.width : g_info.height;
+    if (radius > max_r)
     {
-        const i64 dy2 = static_cast<i64>(dy) * dy;
-        // Walk dx outward from 0 until the test fails — gives
-        // the largest dx with dx² + dy² ≤ r².
-        i32 dx = 0;
-        while (dx <= r && static_cast<i64>(dx) * dx + dy2 <= r2)
-        {
-            ++dx;
-        }
-        --dx;
-        if (dx < 0)
-            continue;
+        radius = max_r;
+    }
+    const i32 sw = static_cast<i32>(g_info.width);
+    const i32 sh = static_cast<i32>(g_info.height);
+    const i32 r = static_cast<i32>(radius);
+    const i32 limit = r + 1;
+    for (i32 dy = -limit; dy <= limit; ++dy)
+    {
         const i32 row_y = cy + dy;
-        const i32 row_x = cx - dx;
-        const u32 row_w = static_cast<u32>(2 * dx + 1);
-        if (row_y < 0 || static_cast<u32>(row_y) >= g_info.height)
+        if (row_y < 0 || row_y >= sh)
+        {
             continue;
-        // Clip the span to the surface; FramebufferFillRect is
-        // already coordinate-clipped but skipping the row when
-        // it's entirely off-screen avoids a no-op call.
-        i32 left = row_x;
-        i32 right = row_x + static_cast<i32>(row_w);
-        if (left < 0)
-            left = 0;
-        if (right > static_cast<i32>(g_info.width))
-            right = static_cast<i32>(g_info.width);
-        if (right <= left)
-            continue;
-        FramebufferFillRect(static_cast<u32>(left), static_cast<u32>(row_y), static_cast<u32>(right - left), 1U, rgb);
+        }
+        const u32 abs_dy = static_cast<u32>((dy < 0) ? -dy : dy);
+        // Find inner opaque half-span (cov == 255) and outer AA fringe.
+        i32 solid_half = -1;
+        for (i32 dx = 0; dx <= limit; ++dx)
+        {
+            const u8 cov = AaCircleFillCoverage(static_cast<u32>(dx), abs_dy, radius);
+            if (cov == 255U)
+            {
+                solid_half = dx;
+            }
+            else if (cov > 0U)
+            {
+                const u32 argb = (static_cast<u32>(cov) << 24) | rgb24;
+                const i32 rx = cx + dx;
+                if (rx >= 0 && rx < sw)
+                {
+                    FramebufferBlendPixel(static_cast<u32>(rx), static_cast<u32>(row_y), argb);
+                }
+                if (dx != 0)
+                {
+                    const i32 lx = cx - dx;
+                    if (lx >= 0 && lx < sw)
+                    {
+                        FramebufferBlendPixel(static_cast<u32>(lx), static_cast<u32>(row_y), argb);
+                    }
+                }
+            }
+            else if (solid_half >= 0 || dx > r)
+            {
+                break;
+            }
+        }
+        if (solid_half >= 0)
+        {
+            i32 left = cx - solid_half;
+            i32 right = cx + solid_half + 1;
+            if (left < 0)
+            {
+                left = 0;
+            }
+            if (right > sw)
+            {
+                right = sw;
+            }
+            if (right > left)
+            {
+                FramebufferFillRect(static_cast<u32>(left), static_cast<u32>(row_y), static_cast<u32>(right - left), 1U,
+                                    rgb24);
+            }
+        }
     }
 }
 
@@ -2301,11 +2625,12 @@ void FramebufferDrawRoundRect(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 rgb)
     {
         return;
     }
+    const u32 rgb24 = rgb & 0x00FFFFFFU;
     radius = ClampSurfaceRoundRadius(w, h, radius, g_info.width, g_info.height);
-    if (radius == 0)
+    if (radius <= 1U)
     {
         // Fall through to a 1-pixel rectangular outline.
-        FramebufferDrawRect(x, y, w, h, rgb, 1);
+        FramebufferDrawRect(x, y, w, h, rgb24, 1);
         return;
     }
     // Straight edges between the corner arcs. Top + bottom run
@@ -2316,11 +2641,11 @@ void FramebufferDrawRoundRect(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 rgb)
         const u64 ex = static_cast<u64>(x) + static_cast<u64>(radius);
         if (ex < static_cast<u64>(g_info.width))
         {
-            FramebufferFillRect(static_cast<u32>(ex), y, w - 2U * radius, 1U, rgb); // top edge
+            FramebufferFillRect(static_cast<u32>(ex), y, w - 2U * radius, 1U, rgb24); // top edge
             const u64 by = static_cast<u64>(y) + static_cast<u64>(h - 1U);
             if (by < static_cast<u64>(g_info.height))
             {
-                FramebufferFillRect(static_cast<u32>(ex), static_cast<u32>(by), w - 2U * radius, 1U, rgb); // bottom
+                FramebufferFillRect(static_cast<u32>(ex), static_cast<u32>(by), w - 2U * radius, 1U, rgb24); // bottom
             }
         }
     }
@@ -2329,55 +2654,57 @@ void FramebufferDrawRoundRect(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 rgb)
         const u64 ey = static_cast<u64>(y) + static_cast<u64>(radius);
         if (ey < static_cast<u64>(g_info.height))
         {
-            FramebufferFillRect(x, static_cast<u32>(ey), 1U, h - 2U * radius, rgb); // left edge
+            FramebufferFillRect(x, static_cast<u32>(ey), 1U, h - 2U * radius, rgb24); // left edge
             const u64 rx = static_cast<u64>(x) + static_cast<u64>(w - 1U);
             if (rx < static_cast<u64>(g_info.width))
             {
-                FramebufferFillRect(static_cast<u32>(rx), static_cast<u32>(ey), 1U, h - 2U * radius, rgb); // right
+                FramebufferFillRect(static_cast<u32>(rx), static_cast<u32>(ey), 1U, h - 2U * radius, rgb24); // right
             }
         }
     }
-    // Four corner arcs in O(radius) total steps with u64 bounds checks.
-    const u64 r1 = static_cast<u64>(radius - 1U);
-    const u64 r1_sq = r1 * r1;
-    u32 dx = radius - 1U;
-    for (u32 dy = 0; dy < radius; ++dy)
+    // Four anti-aliased corner arcs centered on radius `r1 = radius - 1`
+    // (seamless join with straight edges at `(0, r1)` and `(r1, 0)` and exact
+    // alignment with `RoundedCornerUnderlay` / `RenderSoftShadowRounded`).
+    const u32 r1 = radius - 1U;
+    const u64 sw = static_cast<u64>(g_info.width);
+    const u64 sh = static_cast<u64>(g_info.height);
+    for (u32 dy = 0U; dy < radius; ++dy)
     {
-        const u64 vy = r1 - static_cast<u64>(dy);
-        const u64 vy_sq = vy * vy;
-        while (dx > 0U)
-        {
-            const u64 next_vx = r1 - static_cast<u64>(dx - 1U);
-            if (next_vx * next_vx + vy_sq <= r1_sq)
-            {
-                --dx;
-            }
-            else
-            {
-                break;
-            }
-        }
-        const u64 lx = static_cast<u64>(x) + static_cast<u64>(dx);
-        const u64 rx = static_cast<u64>(x) + static_cast<u64>(w - 1U - dx);
         const u64 ty = static_cast<u64>(y) + static_cast<u64>(dy);
         const u64 by = static_cast<u64>(y) + static_cast<u64>(h - 1U - dy);
-        const u64 sw = static_cast<u64>(g_info.width);
-        const u64 sh = static_cast<u64>(g_info.height);
-        if (lx < sw && ty < sh)
+        const bool has_bot = (by != ty) && (by < sh);
+        for (u32 dx = 0U; dx < radius; ++dx)
         {
-            FramebufferPutPixel(static_cast<u32>(lx), static_cast<u32>(ty), rgb);
-        }
-        if (rx < sw && ty < sh)
-        {
-            FramebufferPutPixel(static_cast<u32>(rx), static_cast<u32>(ty), rgb);
-        }
-        if (lx < sw && by < sh)
-        {
-            FramebufferPutPixel(static_cast<u32>(lx), static_cast<u32>(by), rgb);
-        }
-        if (rx < sw && by < sh)
-        {
-            FramebufferPutPixel(static_cast<u32>(rx), static_cast<u32>(by), rgb);
+            const u8 cov = AaRoundStrokeCoverage(dx, dy, r1);
+            if (cov == 0U)
+            {
+                continue;
+            }
+            const u32 argb = (static_cast<u32>(cov) << 24) | rgb24;
+            const u64 lx = static_cast<u64>(x) + static_cast<u64>(dx);
+            const u64 rx = static_cast<u64>(x) + static_cast<u64>(w - 1U - dx);
+            if (ty < sh)
+            {
+                if (lx < sw)
+                {
+                    FramebufferBlendPixel(static_cast<u32>(lx), static_cast<u32>(ty), argb);
+                }
+                if (rx != lx && rx < sw)
+                {
+                    FramebufferBlendPixel(static_cast<u32>(rx), static_cast<u32>(ty), argb);
+                }
+            }
+            if (has_bot)
+            {
+                if (lx < sw)
+                {
+                    FramebufferBlendPixel(static_cast<u32>(lx), static_cast<u32>(by), argb);
+                }
+                if (rx != lx && rx < sw)
+                {
+                    FramebufferBlendPixel(static_cast<u32>(rx), static_cast<u32>(by), argb);
+                }
+            }
         }
     }
 }
@@ -2440,221 +2767,32 @@ void FramebufferPunchCorners(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 punch_r
     }
 }
 
-namespace
-{
-
-// Q16.16 sin values for [0°, 90°]. Generated offline from
-// `sin(d * π / 180) * 65536`, rounded to nearest. 91 entries
-// is enough for full-circle work via quadrant mirroring.
-constexpr i32 kSinDegQ16[91] = {
-    0,     1144,  2287,  3430,  4572,  5712,  6850,  7987,  9121,  10252, 11380, 12505, 13626, 14742, 15855, 16962,
-    18064, 19161, 20252, 21336, 22415, 23486, 24550, 25607, 26656, 27697, 28729, 29753, 30767, 31772, 32768, 33754,
-    34729, 35693, 36647, 37590, 38521, 39441, 40348, 41243, 42126, 42995, 43852, 44695, 45525, 46341, 47143, 47930,
-    48703, 49461, 50203, 50931, 51643, 52339, 53020, 53684, 54332, 54963, 55578, 56175, 56756, 57319, 57865, 58393,
-    58903, 59396, 59870, 60326, 60764, 61183, 61584, 61966, 62328, 62672, 62997, 63303, 63589, 63856, 64104, 64332,
-    64540, 64729, 64898, 65048, 65177, 65287, 65376, 65446, 65496, 65526, 65536,
-};
-
-// Reduce `deg` to the canonical range [0, 360).
-i32 NormalizeDeg(i32 deg)
-{
-    deg %= 360;
-    if (deg < 0)
-        deg += 360;
-    return deg;
-}
-
-// Q16.16 sin / cos via quadrant mirroring of the [0, 90°] table.
-// Inputs are integer degrees; results are i32 in Q16.16.
-i32 SinDegQ16(i32 deg)
-{
-    deg = NormalizeDeg(deg);
-    if (deg <= 90)
-        return kSinDegQ16[deg];
-    if (deg <= 180)
-        return kSinDegQ16[180 - deg];
-    if (deg <= 270)
-        return -kSinDegQ16[deg - 180];
-    return -kSinDegQ16[360 - deg];
-}
-
-i32 CosDegQ16(i32 deg)
-{
-    return SinDegQ16(deg + 90);
-}
-
-} // namespace
-
-// Fractional-degree sin/cos using linear interpolation of the existing
-// Q16.16 integer table. Input is any double in degrees; output is a
-// double in [-1, +1]. Error vs true sin/cos < 0.5 LSB of the table
-// (< 0.0015 rad), well below any visible arc-rotation artefact at the
-// ±5° sweep range PaintDuetArcs uses.
-//
-// File-scope static — not in the anonymous namespace so
-// FramebufferStrokeArcFloat (a public function) can call it without an
-// internal-linkage violation. Does not pull in any math library header.
-static double SinDegF(double deg)
-{
-    // Reduce to [0, 360).
-    while (deg < 0.0)
-        deg += 360.0;
-    while (deg >= 360.0)
-        deg -= 360.0;
-    // Lerp between the two nearest integer-degree entries.
-    const i32 d0 = static_cast<i32>(deg);
-    const i32 d1 = (d0 + 1) % 360;
-    const double frac = deg - static_cast<double>(d0);
-    const double s0 = static_cast<double>(SinDegQ16(d0)) / 65536.0;
-    const double s1 = static_cast<double>(SinDegQ16(d1)) / 65536.0;
-    return s0 + frac * (s1 - s0);
-}
-
-static double CosDegF(double deg)
-{
-    return SinDegF(deg + 90.0);
-}
-
 void FramebufferStrokeArc(i32 cx, i32 cy, i32 radius, i32 start_deg, i32 sweep_deg, u32 thickness, u32 rgb)
 {
-    if (!g_available || radius <= 0 || thickness == 0)
+    if (!g_available || radius <= 0 || thickness == 0U)
     {
         return;
     }
-    // Normalize the sweep direction to a positive walk so the
-    // inner loop is monotonic. A negative sweep flips the start
-    // and direction.
-    i32 walk_steps = sweep_deg;
-    i32 step_sign = 1;
-    if (walk_steps < 0)
-    {
-        walk_steps = -walk_steps;
-        step_sign = -1;
-    }
-    // Sweeps > 360° just paint the full circle (idempotent
-    // pixels are no problem); cap so the inner loop is bounded.
-    if (walk_steps > 360)
-    {
-        walk_steps = 360;
-    }
-    // Thickness: walk concentric arcs at radii in
-    // [r - half, r - half + thickness). Half-step asymmetry
-    // gives a 2-px stroke at radii (r, r+1), 3-px at (r-1, r,
-    // r+1), 4-px at (r-1, r, r+1, r+2), etc.
-    const i32 half = static_cast<i32>(thickness / 2);
-    for (i32 d = 0; d <= walk_steps; ++d)
-    {
-        const i32 angle = start_deg + step_sign * d;
-        const i32 c = CosDegQ16(angle);
-        const i32 s = SinDegQ16(angle);
-        for (u32 t = 0; t < thickness; ++t)
-        {
-            const i32 r = radius - half + static_cast<i32>(t);
-            if (r <= 0)
-                continue;
-            // (cx + cos*r, cy + sin*r), rounded.
-            const i32 dx = static_cast<i32>((static_cast<i64>(c) * r) >> 16);
-            const i32 dy = static_cast<i32>((static_cast<i64>(s) * r) >> 16);
-            const i32 px = cx + dx;
-            const i32 py = cy + dy;
-            if (px >= 0 && py >= 0 && static_cast<u32>(px) < g_info.width && static_cast<u32>(py) < g_info.height)
-            {
-                FramebufferPutPixel(static_cast<u32>(px), static_cast<u32>(py), rgb);
-            }
-        }
-    }
-}
-
-void FramebufferStrokeArcFloat(i32 cx, i32 cy, i32 radius, double start_deg, double sweep_deg, u32 thickness, u32 rgb)
-{
-    if (!g_available || radius <= 0 || thickness == 0)
-        return;
-    // Step size: ~1 pixel of arc length at this radius.
-    // `step = 180 / (π * r)` degrees ≈ `57.3 / r`. Clamped to [0.1°, 1.0°]
-    // so tiny radii don't explode the loop and huge radii stay gapless.
-    double step = 57.3 / static_cast<double>(radius);
-    if (step > 1.0)
-        step = 1.0;
-    if (step < 0.1)
-        step = 0.1;
-
-    // Walk the sweep in fractional-degree steps. A negative sweep
-    // walks backward; cap magnitude at 360° so a full revolution is
-    // the maximum.
-    double walk = sweep_deg;
-    double sign = 1.0;
-    if (walk < 0.0)
-    {
-        walk = -walk;
-        sign = -1.0;
-    }
-    if (walk > 360.0)
-        walk = 360.0;
-
-    const i32 half = static_cast<i32>(thickness / 2);
-    double d = 0.0;
-    while (d <= walk)
-    {
-        const double angle = start_deg + sign * d;
-        const double c = CosDegF(angle);
-        const double s = SinDegF(angle);
-        for (u32 t = 0; t < thickness; ++t)
-        {
-            const i32 r = radius - half + static_cast<i32>(t);
-            if (r <= 0)
-                continue;
-            const i32 px = cx + static_cast<i32>(c * static_cast<double>(r) + 0.5);
-            const i32 py = cy + static_cast<i32>(s * static_cast<double>(r) + 0.5);
-            if (px >= 0 && py >= 0 && static_cast<u32>(px) < g_info.width && static_cast<u32>(py) < g_info.height)
-            {
-                FramebufferPutPixel(static_cast<u32>(px), static_cast<u32>(py), rgb);
-            }
-        }
-        d += step;
-    }
+    const u32 rgb24 = rgb & 0x00FFFFFFU;
+    const auto blend = [rgb24](i32 px, i32 py, u8 cov)
+    { FramebufferBlendPixel(static_cast<u32>(px), static_cast<u32>(py), (static_cast<u32>(cov) << 24) | rgb24); };
+    AaStrokeArc(cx, cy, radius, start_deg, sweep_deg, thickness, static_cast<i32>(g_info.width),
+                static_cast<i32>(g_info.height), blend);
 }
 
 namespace
 {
 
-// Stamp a `thickness x thickness` square centred on (x, y).
-// Pixels outside the framebuffer are clipped per-pixel because
-// `FramebufferFillRect` takes unsigned coords; we test before
-// computing top-left.
-void StampThick(i32 x, i32 y, u32 thickness, u32 rgb)
-{
-    if (thickness == 0)
-        return;
-    if (thickness == 1)
-    {
-        if (x >= 0 && y >= 0 && static_cast<u32>(x) < g_info.width && static_cast<u32>(y) < g_info.height)
-        {
-            FramebufferPutPixel(static_cast<u32>(x), static_cast<u32>(y), rgb);
-        }
-        return;
-    }
-    const i32 half = static_cast<i32>(thickness / 2);
-    const i32 left = x - half;
-    const i32 top = y - half;
-    // Clamp to fb bounds without dropping the entire stamp.
-    i32 x0 = (left < 0) ? 0 : left;
-    i32 y0 = (top < 0) ? 0 : top;
-    i32 x1 = left + static_cast<i32>(thickness);
-    i32 y1 = top + static_cast<i32>(thickness);
-    if (x1 > static_cast<i32>(g_info.width))
-        x1 = static_cast<i32>(g_info.width);
-    if (y1 > static_cast<i32>(g_info.height))
-        y1 = static_cast<i32>(g_info.height);
-    if (x0 >= x1 || y0 >= y1)
-        return;
-    FramebufferFillRect(static_cast<u32>(x0), static_cast<u32>(y0), static_cast<u32>(x1 - x0),
-                        static_cast<u32>(y1 - y0), rgb);
-}
-
-// Bresenham line walk with a thickness stamp at each pixel.
-// Adjacent stamps overlap by (thickness - 1) so the visual is a
-// continuous thick line. For thickness 1, falls through to the
-// existing Bresenham primitive.
+// One straight piece of a stroked path.
+//
+// Axis-aligned pieces are a crisp rectangle: `thickness` across and running
+// half a thickness past each end, the footprint a `thickness`-square pen
+// leaves (for an even thickness the extra pixel is on the top / left).
+// Every other slope is an anti-aliased stroke with round caps, so the
+// pieces of a flattened curve join without gaps.
+// GAP: where two anti-aliased pieces meet, the fringe pixels both of them
+// touch are blended twice and come out slightly heavier than the rest of the
+// edge -- revisit with a per-path coverage pass if a stroke shows beading.
 void StrokeThickLine(i32 x0, i32 y0, i32 x1, i32 y1, u32 thickness, u32 rgb)
 {
     if (thickness <= 1)
@@ -2662,32 +2800,47 @@ void StrokeThickLine(i32 x0, i32 y0, i32 x1, i32 y1, u32 thickness, u32 rgb)
         FramebufferDrawLine(x0, y0, x1, y1, rgb);
         return;
     }
-    const i32 dx = (x1 > x0) ? (x1 - x0) : (x0 - x1);
-    const i32 dy = (y1 > y0) ? (y1 - y0) : (y0 - y1);
-    const i32 sx = (x0 < x1) ? 1 : -1;
-    const i32 sy = (y0 < y1) ? 1 : -1;
-    i32 err = (dx > dy ? dx : -dy) / 2;
-    i32 x = x0;
-    i32 y = y0;
-    // Hard cap to mirror DrawLine's `kFbMaxLinePixels` runaway-input guard.
-    constexpr i32 kMaxSteps = 8192;
-    for (i32 step = 0; step <= kMaxSteps; ++step)
+    if (thickness > kAaMaxStrokeThickness)
     {
-        StampThick(x, y, thickness, rgb);
-        if (x == x1 && y == y1)
-            return;
-        const i32 e2 = err;
-        if (e2 > -dx)
-        {
-            err -= dy;
-            x += sx;
-        }
-        if (e2 < dy)
-        {
-            err += dx;
-            y += sy;
-        }
+        thickness = kAaMaxStrokeThickness;
     }
+    const i32 sw = static_cast<i32>(g_info.width);
+    const i32 sh = static_cast<i32>(g_info.height);
+    if (x0 == x1 || y0 == y1)
+    {
+        const i64 half = static_cast<i64>(thickness / 2U);
+        i64 left = static_cast<i64>((x0 < x1) ? x0 : x1) - half;
+        i64 top = static_cast<i64>((y0 < y1) ? y0 : y1) - half;
+        i64 right = static_cast<i64>((x0 < x1) ? x1 : x0) - half + thickness;
+        i64 bottom = static_cast<i64>((y0 < y1) ? y1 : y0) - half + thickness;
+        if (left < 0)
+        {
+            left = 0;
+        }
+        if (top < 0)
+        {
+            top = 0;
+        }
+        if (right > sw)
+        {
+            right = sw;
+        }
+        if (bottom > sh)
+        {
+            bottom = sh;
+        }
+        if (left >= right || top >= bottom)
+        {
+            return;
+        }
+        FramebufferFillRect(static_cast<u32>(left), static_cast<u32>(top), static_cast<u32>(right - left),
+                            static_cast<u32>(bottom - top), rgb);
+        return;
+    }
+    const u32 rgb24 = rgb & 0x00FFFFFFU;
+    const auto blend = [rgb24](i32 px, i32 py, u8 cov)
+    { FramebufferBlendPixel(static_cast<u32>(px), static_cast<u32>(py), (static_cast<u32>(cov) << 24) | rgb24); };
+    AaStrokeLine(x0, y0, x1, y1, thickness, sw, sh, blend);
 }
 
 // Adaptive de Casteljau cubic Bézier flattener. Subdivides at

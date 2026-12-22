@@ -46,7 +46,9 @@ using duetos::drivers::video::RenderFpsSample;
 using duetos::drivers::video::RenderFpsWindow;
 using duetos::drivers::video::RenderStats;
 using duetos::drivers::video::RenderStatsOnComposeEnd;
+using duetos::drivers::video::RenderStatsOnComposeTime;
 using duetos::drivers::video::RenderStatsOnPresent;
+using duetos::drivers::video::RenderStatsOnUiTickerPass;
 using duetos::drivers::video::RenderStatsRead;
 using duetos::drivers::video::RenderStatsReset;
 
@@ -88,6 +90,7 @@ int main()
     // ----- baseline: reset clears every counter ---------------------
     {
         // First seed some non-zero state, then reset.
+        RenderStatsOnComposeTime(700);
         RenderStatsOnComposeEnd();
         RenderStatsOnPresent(MakeRect(0, 0, 100, 100), 10000, 1, kSurfaceW, kSurfaceH);
         RenderStatsReset();
@@ -103,12 +106,27 @@ int main()
         EXPECT_EQ(rs.presents_banded, 0ull);
         EXPECT_EQ(rs.presents_coalesced, 0ull);
         EXPECT_EQ(rs.max_band_count, 0u);
+        EXPECT_EQ(rs.compose_ns_total, 0ull);
+        EXPECT_EQ(rs.compose_ns_last, 0ull);
+        EXPECT_EQ(rs.compose_ns_max, 0ull);
         EXPECT_EQ(rs.last_damage_x, 0u);
         EXPECT_EQ(rs.last_damage_y, 0u);
         EXPECT_EQ(rs.last_damage_w, 0u);
         EXPECT_EQ(rs.last_damage_h, 0u);
         EXPECT_EQ(rs.last_rect_count, 0u);
         EXPECT_FALSE(rs.last_damage_valid);
+    }
+
+    // ----- compose time: sum, newest and slowest ---------------------
+    {
+        RenderStatsReset();
+        RenderStatsOnComposeTime(3000);
+        RenderStatsOnComposeTime(9000);
+        RenderStatsOnComposeTime(5000);
+        const RenderStats rs = RenderStatsRead();
+        EXPECT_EQ(rs.compose_ns_total, 17000ull);
+        EXPECT_EQ(rs.compose_ns_last, 5000ull);
+        EXPECT_EQ(rs.compose_ns_max, 9000ull);
     }
 
     // ----- clean present: only frames_presented + frames_clean tick -
@@ -304,6 +322,19 @@ int main()
         const RenderFps idle = RenderFpsSample(w, 1200, 100);
         EXPECT_EQ(idle.valid, true);
         EXPECT_EQ(idle.fps_x10, 0u);
+    }
+
+    // The ui-ticker pass counter: the only proof the ticker runs on a desktop
+    // where nothing changes, so it must not depend on a compose or a present.
+    {
+        RenderStatsReset();
+        RenderStatsOnUiTickerPass();
+        RenderStatsOnUiTickerPass();
+        const RenderStats rs = RenderStatsRead();
+        EXPECT_EQ(rs.ui_ticker_passes, 2ull);
+        EXPECT_EQ(rs.frames_composed, 0ull);
+        RenderStatsReset();
+        EXPECT_EQ(RenderStatsRead().ui_ticker_passes, 0ull);
     }
 
     return duetos_host_test::finish_main("render_stats");

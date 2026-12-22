@@ -62,7 +62,7 @@ STEP 2 — Reproduce ONE-SHOT.
   Don't `cmake --build` the whole tree — that can take many minutes.
   Instead, target the failing object:
 
-  cmake --build build/x86_64-debug --target kernel/CMakeFiles/duetos-kernel.dir/path/to/file.cpp.obj 2>&1
+  cmake --build build/x86_64-debug --target kernel/CMakeFiles/duetos-kernel-objects.dir/path/to/file.cpp.obj 2>&1
 
   Or the failing custom command's output:
 

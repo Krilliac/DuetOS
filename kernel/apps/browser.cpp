@@ -1,6 +1,7 @@
 #include "apps/browser.h"
 
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/timer.h"
 #include "debug/probes.h"
 #include "log/klog.h"
 #include "drivers/input/ps2kbd.h"
@@ -20,26 +21,39 @@
 #include "fs/system_reserved.h"
 #include "mm/kheap.h"
 #include "net/cookies.h"
+#include "net/dns_retry.h"
 #include "net/http.h"
+#include "net/http_content.h"
 #include "net/http_pool.h"
 #include "net/socket.h"
 #include "net/stack.h"
+#include "net/stream_poll.h"
 #include "net/tls_revocation.h"
 #include "net/tls_socket.h"
 #include "net/x509_verify.h"
 #include "sched/sched.h"
+#include "time/tick.h"
 #include "time/timekeeper.h"
 #include "util/string.h"
 #include "apps/browser/assistant_backend.h"
 #include "apps/browser/dock_surface.h"
 #include "apps/browser/favicon.h"
+#include "apps/browser/fetch_guard.h"
+#include "apps/browser/fetch_policy.h"
+#include "apps/browser/key_route.h"
 #include "apps/browser/omnibox.h"
 #include "apps/browser/omnibox_classify.h"
+#include "apps/browser/page_canvas.h"
+#include "apps/browser/page_source.h"
+#include "apps/browser/press_guard.h"
 #include "apps/browser/priv_exec.h"
 #include "apps/browser/privileged/origin_predicate.h"
 #include "apps/browser/start_page.h"
 #include "apps/browser/tab_strip.h"
+#include "apps/browser/text_fit.h"
 #include "apps/browser/tokens.h"
+#include "apps/browser/url_origin.h"
+#include "apps/text_edit_core.h"
 #include "apps/user_scope.h"
 #include "crypto/asn1.h"
 #include "crypto/sha256.h"
@@ -78,11 +92,10 @@ using duetos::drivers::video::WindowHandle;
 using duetos::drivers::video::WindowSetContentDraw;
 
 constexpr u32 kUrlCap = 256;
-// Body cap covers the post-strip plain text. 64 KiB is the same
-// budget the v0 single-slot TCP RX buffer carried — keep it for
-// pages with large header / inline-CSS prefixes.
+// Fetch budget for downloads and subresources. 64 KiB is the same
+// budget the v0 single-slot TCP RX buffer carried.
 constexpr u32 kHttpResponseCap = 65536;
-constexpr u32 kBodyCap = kHttpResponseCap + 256;
+constexpr u32 kHtmlFetchCap = 384u * 1024u;
 constexpr u32 kStatusCap = 96;
 // Assistant dock (Phase 2b): the editable query line + the last backend reply.
 constexpr u32 kAssistInputCap = 160;
@@ -120,12 +133,6 @@ struct State
     // edit target.
     char url[kUrlCap];
     u32 url_len;
-
-    // Loaded body (HTML-stripped plain text). Wraps lines on
-    // paint; no pre-wrapped layout to keep the painter simple.
-    char body[kBodyCap];
-    u32 body_len;
-    bool truncated; // true when the response filled the TCP buffer
 
     // Last status line (errors / progress / "OK 200").
     char status[kStatusCap];
@@ -173,6 +180,9 @@ struct State
     // re-lays the page out when the live body band no longer matches.
     u32 render_layout_w;
     u32 render_layout_h;
+    // Colour behind the page (0x00RRGGBB): white unless <html> / <body> set
+    // one (apps/browser/page_canvas.h). Set with render_dl by RelayoutFromDoc.
+    u32 render_canvas_rgb;
     volatile bool render_ready;
 
     // True when the most recent fetch ENDED IN FAILURE (bad URL, DNS,
@@ -250,6 +260,17 @@ struct State
 
 constinit State g_state = {};
 
+// The outcome of the last thing the user asked for (Mark, Remove, Save, a
+// download, ...), painted under the page or the list (DrawNotice). Unlike
+// g_state.status, which says how the page's load went, it is not kept per tab:
+// it goes when the tab goes elsewhere or another one is selected.
+constinit char g_notice[kStatusCap] = {};
+
+// What the last presses were on (BrowserMouseInput, BrowserOnDoubleClick).
+constinit PressGuard g_press_guard{};
+constinit u32 g_page_serial = 0;        // counts rendered pages: two of them are two things to press
+constinit u64 g_history_moved_tick = 0; // when the history rows last changed places
+
 // ---------------------------------------------------------------
 // Render pipeline backing storage. All of this is single-page —
 // each RenderPage rebuilds the DOM / styles / display list from the
@@ -309,6 +330,93 @@ constinit ImageCache g_images = {};
 // being written into the next user's browser. Both are CompositorLock-protected.
 constinit u32 g_reset_epoch = 0;
 constinit u32 g_fetch_epoch = 0;
+
+// Overall deadline and cancellation of running fetches (apps/browser/fetch_guard.h).
+// g_fetch_guards is guarded by g_fetch_guard_lock, a leaf lock. The cancel
+// counter is atomic: Stop and logout bump it under CompositorLock while the
+// transport callbacks read it with no lock held.
+duetos::sync::SpinLock g_fetch_guard_lock;
+constinit FetchGuardTable g_fetch_guards = {};
+constinit u32 g_fetch_cancel_seq = 0;
+constinit u32 g_fetch_start_seq = 0; // counter when StartFetch ran; CompositorLock-protected
+constexpr u64 kNavBudgetTicks = 60U * 100U;
+constexpr u64 kSubresourceBudgetTicks = 20U * 100U;
+constexpr u64 kAssistantBudgetTicks = 180U * 100U; // a model may think for a minute or more
+
+u32 FetchCancelSeq()
+{
+    return __atomic_load_n(&g_fetch_cancel_seq, __ATOMIC_ACQUIRE);
+}
+
+// Caller holds CompositorLock. Every fetch running now ends at its next wait.
+void FetchCancelAllLocked()
+{
+    __atomic_add_fetch(&g_fetch_cancel_seq, 1u, __ATOMIC_RELEASE);
+}
+
+// Stop the navigation in flight: its network wait ends at once and the worker
+// discards what it has. Caller holds CompositorLock.
+void RequestStopLocked()
+{
+    g_state.stop_requested = true;
+    FetchCancelAllLocked();
+}
+
+FetchStop FetchStopReason()
+{
+    const u64 task = sched::CurrentTaskId();
+    const u64 now = duetos::time::TickCount();
+    const u32 seq = FetchCancelSeq();
+    duetos::sync::SpinLockGuard guard(g_fetch_guard_lock);
+    return g_fetch_guards.Check(task, now, seq);
+}
+
+// Must the calling task's fetch end now? Also the TLS layer's interrupt hook,
+// so it answers false for tasks that are not fetching for the browser.
+bool BrowserFetchInterrupted()
+{
+    return FetchStopReason() != FetchStop::None;
+}
+
+// The TLS layer's silence-limit hook: 0 unless the task's fetch set its own.
+u64 BrowserFetchIdleTicks()
+{
+    const u64 task = sched::CurrentTaskId();
+    duetos::sync::SpinLockGuard guard(g_fetch_guard_lock);
+    return g_fetch_guards.IdleTicks(task);
+}
+
+// Arms the calling task's guard for its lifetime. Stack-only, single task.
+class FetchGuardScope
+{
+  public:
+    FetchGuardScope(u64 budget_ticks, u32 cancel_seq)
+    {
+        const u64 task = sched::CurrentTaskId();
+        const u64 now = duetos::time::TickCount();
+        duetos::sync::SpinLockGuard guard(g_fetch_guard_lock);
+        m_armed = g_fetch_guards.Enter(task, now, budget_ticks, cancel_seq);
+    }
+    ~FetchGuardScope()
+    {
+        duetos::sync::SpinLockGuard guard(g_fetch_guard_lock);
+        g_fetch_guards.Leave(m_armed);
+    }
+    FetchGuardScope(const FetchGuardScope&) = delete;
+    FetchGuardScope& operator=(const FetchGuardScope&) = delete;
+    bool Armed() const { return m_armed.slot != FetchGuardTable::kNoSlot; }
+    // The server may be silent this long from now on (TLS reads only).
+    void AllowSilence(u64 idle_ticks)
+    {
+        const u64 task = sched::CurrentTaskId();
+        duetos::sync::SpinLockGuard guard(g_fetch_guard_lock);
+        g_fetch_guards.AllowSilence(task, idle_ticks);
+    }
+
+  private:
+    FetchGuardTable::Armed m_armed{};
+};
+
 // Caller holds CompositorLock.
 bool FetchEpochCurrentLocked(u32 epoch)
 {
@@ -355,6 +463,7 @@ constexpr u32 kUrlBarH = kRowH + 4U;
 constexpr u32 kUrlBarPadX = 4U;
 constexpr u32 kStatusRowH = kRowH + 2U;
 constexpr u32 kFooterH = 12U;
+constexpr u32 kListTitleH = 4U + kRowH * 2U; // title band of the History / Bookmarks list
 // Tab strip band above the toolbar (shell redesign Phase 1). The existing
 // toolbar/url/status chrome is anchored kTabStripH lower; the strip is
 // painted in [cy, cy+kTabStripH].
@@ -367,6 +476,22 @@ TabStrip g_tabs;
 // Unified omnibox + the two dockable surfaces (Assistant / Library) + the
 // new-tab start page (shell redesign Phase 1).
 Omnibox g_omni;
+// Address bar editing: caret, selection and scroll over g_state.url
+// (apps/text_edit_core.h). CompositorLock-protected, like g_state.
+constinit duetos::apps::LineEdit g_url_edit{};
+// An address entered while another page was loading: BrowserTick goes there
+// once that load has let go of the fetch token. Empty when nothing waits. It
+// belongs to the active tab: whatever else changes what that tab shows, or
+// which tab is active, drops it (StartFetch, ActivateTab, ShowBlankTab,
+// RenderWelcomePage).
+constinit char g_queued_nav[kUrlCap] = {};
+// Ctrl+T or the tab strip's '+' while a page was loading: that load is being
+// stopped and BrowserTick opens the tab once the fetch token is free
+// (OpenPendingNewTabLocked). The address bar is the new tab's from the
+// request on. CompositorLock-protected.
+constinit bool g_new_tab_pending = false;
+// The address text starts this far into the pill (after the lock / globe).
+constexpr u32 kPillTextInset = 28U;
 DockSurface g_assistant;
 DockSurface g_library;
 StartPage g_startpage;
@@ -383,7 +508,9 @@ DownloadLog g_downloads{};
 constinit LibrarySection g_library_section = LibrarySection::Bookmarks;
 constinit u32 g_library_scroll = 0U;
 LibraryHit g_hover_library{};
-constinit DockHeaderHit g_hover_assistant_hdr = DockHeaderHit::None;
+AssistantSession g_assist_session{};
+AssistantHit g_hover_assistant{};
+StartHit g_hover_start{};
 constinit bool g_cursor_in_library = false;
 // Scroll offset to restore on the next RenderPage after switching back to
 // a previously scrolled tab. Consumed and reset to 0 by RenderPage.
@@ -400,8 +527,8 @@ tokens::BrowserPalette ActiveBrowserPalette()
 // heap needed at boot/selftest); additional tabs lazily allocate bounded
 // 256 KiB DOM + 256 KiB layout arenas via KMalloc and KFree them cleanly on
 // tab close (DestroyTabRuntime).
-constexpr u32 kTabDynDomArenaBytes = 256u * 1024u;
-constexpr u32 kTabDynLayoutArenaBytes = 256u * 1024u;
+constexpr u32 kTabDynDomArenaBytes = 512u * 1024u;
+constexpr u32 kTabDynLayoutArenaBytes = 512u * 1024u;
 
 struct TabRuntime
 {
@@ -432,6 +559,7 @@ struct TabRuntime
     u32 render_viewport_w = 0;
     u32 render_layout_w = 0;
     u32 render_layout_h = 0;
+    u32 render_canvas_rgb = 0x00FFFFFFu;
     bool render_ready = false;
     bool last_fetch_failed = false;
 
@@ -473,6 +601,7 @@ struct TabRuntime
         render_viewport_w = 0;
         render_layout_w = 0;
         render_layout_h = 0;
+        render_canvas_rgb = 0x00FFFFFFu;
         render_ready = false;
         last_fetch_failed = false;
         page_ctx = nullptr;
@@ -486,6 +615,9 @@ struct TabRuntime
 };
 
 TabRuntime g_tab_runtimes[kMaxTabs];
+
+// Committed URL + source per tab (heap, sized to each page).
+PageStore g_pages(mm::KMalloc, mm::KFree);
 
 u32 ActiveTabHandleId()
 {
@@ -560,6 +692,7 @@ TabRuntime* FindOrAllocTabRuntime(u32 tab_id)
 void DestroyTabRuntime(u32 tab_id)
 {
     duetos::web::JsDomContextDestroyForTab(tab_id);
+    g_pages.Drop(tab_id);
     TabRuntime* tr = FindTabRuntime(tab_id);
     if (tr == nullptr)
         return;
@@ -575,12 +708,18 @@ void SaveActiveTabRuntime(u32 tab_id)
     TabRuntime* tr = FindOrAllocTabRuntime(tab_id);
     if (tr == nullptr)
         return;
+    // The tab's own address, never the bar's text (g_state.url): that can be
+    // half typed, or an address that still waits for a load to end.
+    const PageSource* page = g_pages.Find(tab_id);
+    const char* address = (page != nullptr) ? page->url : "";
+    u32 address_len = 0u;
+    for (; address_len + 1u < kUrlCap && address[address_len] != '\0'; ++address_len)
+        tr->url[address_len] = address[address_len];
+    for (u32 i = address_len; i < kUrlCap; ++i)
+        tr->url[i] = '\0';
+    tr->url_len = address_len;
     for (u32 i = 0u; i < kUrlCap; ++i)
-    {
-        tr->url[i] = g_state.url[i];
         tr->page_url[i] = g_images.page_url[i];
-    }
-    tr->url_len = g_state.url_len;
     for (u32 i = 0u; i < kStatusCap; ++i)
         tr->status[i] = g_state.status[i];
     tr->status_code = g_state.status_code;
@@ -597,6 +736,7 @@ void SaveActiveTabRuntime(u32 tab_id)
     tr->render_viewport_w = g_state.render_viewport_w;
     tr->render_layout_w = g_state.render_layout_w;
     tr->render_layout_h = g_state.render_layout_h;
+    tr->render_canvas_rgb = g_state.render_canvas_rgb;
     tr->render_ready = g_state.render_ready;
     tr->last_fetch_failed = g_state.last_fetch_failed;
     tr->page_ctx = g_state.page_ctx;
@@ -637,6 +777,7 @@ bool RestoreTabRuntime(u32 tab_id)
     g_state.render_viewport_w = tr->render_viewport_w;
     g_state.render_layout_w = tr->render_layout_w;
     g_state.render_layout_h = tr->render_layout_h;
+    g_state.render_canvas_rgb = tr->render_canvas_rgb;
     g_state.render_ready = tr->render_ready;
     g_state.last_fetch_failed = tr->last_fetch_failed;
     g_state.page_ctx = tr->page_ctx;
@@ -903,9 +1044,8 @@ void RefreshFooterText()
 // Forward declarations.
 void DoFetch(const char* url);
 void RescanBookmarks();
-void SaveBookmarks();
+bool SaveBookmarks();
 bool TryParseDottedQuad(const char* host, net::Ipv4Address* out);
-void ResolveUrl(const char* base, const char* ref, char* out, u32 cap);
 void BuildLinkRects(const char* page_url);
 void StartFetch(const char* url);
 void StartFetchFromPage(const char* url, const char* initiator_url);
@@ -944,19 +1084,92 @@ void StrCopyCap(char* dst, u32 cap, const char* src)
     dst[i] = '\0';
 }
 
-void StrAppend(char* dst, u32 cap, const char* src)
+// Returns false when `src` had to be cut to fit.
+bool StrAppend(char* dst, u32 cap, const char* src)
 {
     u32 len = StrLen(dst);
-    for (u32 i = 0; src[i] != '\0' && len + 1 < cap; ++i)
+    u32 i = 0;
+    for (; src[i] != '\0' && len + 1 < cap; ++i)
     {
         dst[len++] = src[i];
     }
     dst[len] = '\0';
+    return src[i] == '\0';
 }
 
 void StatusSet(const char* msg)
 {
     StrCopyCap(g_state.status, kStatusCap, msg);
+}
+
+void NoticeSet(const char* msg)
+{
+    StrCopyCap(g_notice, kStatusCap, msg);
+}
+
+// The address bar's edit state, attached to g_state.url. That buffer is the
+// user's text only while the bar has the keyboard (Mode::UrlEdit); otherwise
+// it mirrors the tab's address (ActiveTabAddress, restored by SetMode).
+// Navigation, a tab switch and logout rewrite it directly, so the length is
+// re-read and the caret / selection pulled back inside the text on every use.
+duetos::apps::LineEdit& UrlBar()
+{
+    u32 len = 0;
+    while (len + 1 < kUrlCap && g_state.url[len] != '\0')
+        ++len;
+    g_state.url_len = len;
+    g_url_edit.text = g_state.url;
+    g_url_edit.cap = kUrlCap;
+    g_url_edit.len = len;
+    g_url_edit.Clamp();
+    return g_url_edit;
+}
+
+// Publish an edit: the rest of the browser reads g_state.url_len.
+void UrlBarCommit()
+{
+    g_state.url_len = g_url_edit.len;
+}
+
+// The address of the page the active tab shows or is loading: its PageStore
+// record, which StartFetch and the fetch worker write and the address bar's
+// edit buffer never does. Empty on a blank tab. Borrowed until the next
+// g_pages write; caller holds CompositorLock.
+const char* ActiveTabAddress()
+{
+    const PageSource* page = g_pages.Find(ActiveTabHandleId());
+    return (page != nullptr) ? page->url : "";
+}
+
+// Every change of what the keyboard is attached to goes through here. Leaving
+// the address bar in any way puts the tab's own address back, so outside an
+// edit the bar (g_state.url) names the page on screen and nothing else.
+void SetMode(Mode next)
+{
+    if (g_state.mode == Mode::UrlEdit && next != Mode::UrlEdit)
+    {
+        StrCopyCap(g_state.url, kUrlCap, ActiveTabAddress());
+        g_state.url_len = StrLen(g_state.url);
+    }
+    g_state.mode = next;
+}
+
+// Stop, Esc: forget what was waiting for the load in flight to end, a new tab
+// (Ctrl+T) or an address. The bar had been showing the address, so it goes
+// back to the tab's own.
+void ForgetQueuedNavigation()
+{
+    if (g_state.fetch_in_flight && (g_new_tab_pending || g_queued_nav[0] != '\0'))
+        StatusSet("Stopping the page that was loading..."); // no longer "... to open a new tab"
+    g_new_tab_pending = false;
+    if (g_queued_nav[0] == '\0')
+        return;
+    g_queued_nav[0] = '\0';
+    if (g_state.mode != Mode::UrlEdit)
+    {
+        StrCopyCap(g_state.url, kUrlCap, ActiveTabAddress());
+        g_state.url_len = StrLen(g_state.url);
+    }
 }
 
 // ---------------------------------------------------------------
@@ -979,7 +1192,7 @@ struct ParsedUrl
     bool scheme_https;
     char host[128];
     u16 port;
-    char path[160];
+    char path[kUrlCap];
 };
 
 ParsedUrl ParseUrl(const char* url)
@@ -1017,6 +1230,10 @@ ParsedUrl ParseUrl(const char* url)
         out.host[hi++] = *p++;
     }
     out.host[hi] = '\0';
+    // Refuse a host that does not fit, never cut it: http.cpp connects to the
+    // whole name, and a cut one would count as another site (SameSite).
+    if (*p != '\0' && *p != '/' && *p != '?' && *p != '#')
+        return out;
     // Trim and parse :port. Default depends on scheme: 443 for
     // https, 80 otherwise. An explicit ":port" below overrides.
     out.port = out.scheme_https ? 443 : 80;
@@ -1073,10 +1290,22 @@ ParsedUrl ParseUrl(const char* url)
             out.path[pi++] = *p++;
         }
         out.path[pi] = '\0';
+        if (*p != '\0' && *p != '#')
+            return out; // does not fit: a cut path asks for another resource
     }
 
     out.ok = true;
     return out;
+}
+
+// The lock beside the address: the page on screen came over a verified HTTPS
+// connection and the bar shows its address. Not while a load is under way or
+// after one failed, nor beside text being typed or an address that only waits:
+// no connection stands behind those yet.
+bool BarNamesSecurePage()
+{
+    return g_state.mode != Mode::UrlEdit && !g_state.fetch_in_flight && !g_state.last_fetch_failed &&
+           g_state.render_ready && StrEqI(g_state.url, ActiveTabAddress()) && ParseUrl(g_state.url).scheme_https;
 }
 
 // IPv4 dotted-quad detector. Used to skip DNS when the host is a
@@ -1343,10 +1572,16 @@ void HistoryPush(const char* url)
         --g_state.history_count;
         if (g_state.history_idx > 0)
             --g_state.history_idx;
+        // A page can land under the open History list: stay on the same entry.
+        if (g_state.mode == Mode::History && g_state.list_selection > 0)
+            --g_state.list_selection;
     }
     StrCopyCap(g_state.history[g_state.history_count], kUrlCap, url);
     ++g_state.history_count;
     g_state.history_idx = g_state.history_count;
+    g_history_moved_tick = duetos::arch::TimerTicks();
+    if (g_state.mode == Mode::History && g_state.list_selection >= g_state.history_count)
+        g_state.list_selection = g_state.history_count - 1;
 }
 
 // ---------------------------------------------------------------
@@ -1422,18 +1657,23 @@ void RescanBookmarks()
     mm::KFree(tmp);
 }
 
-void SaveBookmarks()
+// Write the list to this user's bookmark file. False when it is not on disk;
+// the notice under the page then says why.
+bool SaveBookmarks()
 {
     namespace fat = fs::fat32;
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
-        return;
+    {
+        NoticeSet("no disk; bookmarks not saved");
+        return false;
+    }
     // A su / login since the list was bound to the session: it is the
     // previous user's (BrowserResetForLogout drops it), so it is not saved.
     if (core::LoginDesktopFollowSession())
     {
-        StatusSet("session changed; bookmarks not saved");
-        return;
+        NoticeSet("session changed; bookmarks not saved");
+        return false;
     }
     char dst[user_scope::kUserScopePathCap];
     char tmp_path[user_scope::kUserScopePathCap];
@@ -1443,25 +1683,28 @@ void SaveBookmarks()
         !user_scope::UserScopedPath(kBookmarkDir, user, false, dst, sizeof(dst)) ||
         !user_scope::UserScopedPath(kBookmarkDir, user, true, tmp_path, sizeof(tmp_path)))
     {
-        StatusSet("no desktop session; bookmarks not saved");
-        return;
+        NoticeSet("no desktop session; bookmarks not saved");
+        return false;
     }
     if (!user_scope::RecoverFatBackup(dst))
     {
-        StatusSet("bookmarks backup recovery failed; not saved");
-        return;
+        NoticeSet("bookmarks backup recovery failed; not saved");
+        return false;
     }
     if (!user_scope::CheckExistingDocOwner(dst, user))
     {
-        StatusSet("bookmarks owner mismatch; not saved");
-        return;
+        NoticeSet("bookmarks owner mismatch; not saved");
+        return false;
     }
     // 32 * 260 + owner header — heap-allocate so the kernel stack stays small.
     constexpr u64 kBufBytes =
         static_cast<u64>(kBookmarkCap) * (kUrlCap + 4) + user_scope::kOwnerHeaderPrefixLen + core::kAuthNameMax + 4u;
     char* buf = static_cast<char*>(mm::KMalloc(kBufBytes));
     if (buf == nullptr)
-        return;
+    {
+        NoticeSet("out of memory; bookmarks not saved");
+        return false;
+    }
     u32 off = 0;
     for (u32 i = 0; i < user_scope::kOwnerHeaderPrefixLen && off + 1 < kBufBytes; ++i)
         buf[off++] = user_scope::kOwnerHeaderPrefix[i];
@@ -1479,9 +1722,11 @@ void SaveBookmarks()
         if (off + 1 < kBufBytes)
             buf[off++] = '\n';
     }
-    if (!user_scope::EnsureFatDir(kBookmarkDir) || !user_scope::FatWriteAtomic(tmp_path, dst, buf, off))
-        StatusSet("bookmarks not saved (disk error)");
+    const bool saved = user_scope::EnsureFatDir(kBookmarkDir) && user_scope::FatWriteAtomic(tmp_path, dst, buf, off);
+    if (!saved)
+        NoticeSet("bookmarks not saved (disk error)");
     mm::KFree(buf);
+    return saved;
 }
 
 bool BookmarkContains(const char* url)
@@ -1539,19 +1784,20 @@ void SaveDownload()
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
     {
-        StatusSet("save: no FAT32 volume");
+        NoticeSet("save: no FAT32 volume");
         return;
     }
-    if (g_state.body_len == 0)
+    const PageSource* page = g_pages.Find(ActiveTabHandleId());
+    if (page == nullptr || page->len == 0)
     {
-        StatusSet("save: no content to save");
+        NoticeSet("save: no content to save");
         return;
     }
     const u32 idx = NextDownloadIndex(v);
     if (idx == 0)
     {
         KLOG_WARN("apps/browser", "download filename counter exhausted (>9999)");
-        StatusSet("save: counter exhausted (>9999)");
+        NoticeSet("save: counter exhausted (>9999)");
         return;
     }
     char path[16];
@@ -1566,7 +1812,7 @@ void SaveDownload()
     path[8] = 'T';
     path[9] = 'M';
     path[10] = '\0';
-    (void)SaveDownloadAs(reinterpret_cast<const u8*>(g_state.body), g_state.body_len, path, g_state.url);
+    (void)SaveDownloadAs(reinterpret_cast<const u8*>(page->bytes), page->len, path, page->url);
 }
 
 // ---------------------------------------------------------------
@@ -1995,12 +2241,12 @@ bool SaveDownloadAs(const u8* data, u32 len, const char* filename, const char* s
     namespace fat = fs::fat32;
     if (!core::AuthLocalConsoleIsAdmin())
     {
-        StatusSet("download: admin required");
+        NoticeSet("download: admin required");
         return false;
     }
     if (IsReservedDownloadLeaf(filename))
     {
-        StatusSet("download: reserved filename refused");
+        NoticeSet("download: reserved filename refused");
         return false;
     }
     char user[core::kAuthNameMax];
@@ -2008,29 +2254,29 @@ bool SaveDownloadAs(const u8* data, u32 len, const char* filename, const char* s
     if (!user_scope::DesktopSessionUserBound(user, sizeof(user)) ||
         !BuildUserDownloadDir(user, user_dir, sizeof(user_dir)))
     {
-        StatusSet("download: no desktop session");
+        NoticeSet("download: no desktop session");
         return false;
     }
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
     {
-        StatusSet("download: no FAT32 volume");
+        NoticeSet("download: no FAT32 volume");
         return false;
     }
     if (!user_scope::EnsureFatDir(kDownloadDir))
     {
-        StatusSet("download: cannot create DOWNLOAD dir");
+        NoticeSet("download: cannot create DOWNLOAD dir");
         return false;
     }
     char saved_leaf[68] = {};
     if (!SaveDownloadToDir(v, user_dir, data, len, filename, saved_leaf, sizeof(saved_leaf)))
     {
-        StatusSet("download: write failed");
+        NoticeSet("download: write failed");
         return false;
     }
-    g_downloads.Record(saved_leaf, (source_url != nullptr) ? source_url : g_state.url, len, true);
-    StatusSet("Downloaded: ");
-    StrAppend(g_state.status, kStatusCap, saved_leaf);
+    g_downloads.Record(saved_leaf, (source_url != nullptr) ? source_url : ActiveTabAddress(), len, true);
+    NoticeSet("Downloaded: ");
+    StrAppend(g_notice, kStatusCap, saved_leaf);
     return true;
 }
 
@@ -2077,7 +2323,7 @@ void OnDownloadConfirm(duetos::drivers::video::DialogResult r, const char* /*tex
     }
     else if (FetchEpochCurrentLocked(pd.epoch))
     {
-        StatusSet("Download cancelled");
+        NoticeSet("Download cancelled");
     }
     if (pd.data != nullptr)
     {
@@ -2093,17 +2339,17 @@ bool QueueDownloadConfirm(u8* raw, u32 got, const char* filename, u32 epoch, con
 {
     if (!core::AuthLocalConsoleIsAdmin())
     {
-        StatusSet("download refused: admin required");
+        NoticeSet("download refused: admin required");
         return false;
     }
     if (IsReservedDownloadLeaf(filename))
     {
-        StatusSet("download refused: reserved filename");
+        NoticeSet("download refused: reserved filename");
         return false;
     }
     if (g_pending_dl.active)
     {
-        StatusSet("download busy: confirm or cancel existing prompt");
+        NoticeSet("download busy: confirm or cancel existing prompt");
         return false;
     }
     StrCopyCap(g_pending_dl_body, sizeof(g_pending_dl_body), "Save download: ");
@@ -2119,10 +2365,13 @@ bool QueueDownloadConfirm(u8* raw, u32 got, const char* filename, u32 epoch, con
     {
         duetos::crypto::VolatileZero(&g_pending_dl, sizeof(g_pending_dl));
         duetos::crypto::VolatileZero(g_pending_dl_body, sizeof(g_pending_dl_body));
-        StatusSet("download blocked: dialog active");
+        NoticeSet("download blocked: dialog active");
         return false;
     }
-    StatusSet("Download awaiting confirmation...");
+    // The server chose this moment: a click or an Enter that is under way was
+    // meant for something else.
+    duetos::drivers::video::DialogRequirePause();
+    NoticeSet("Download awaiting confirmation...");
     return true;
 }
 
@@ -2141,31 +2390,34 @@ bool ResolveHost(const char* host, net::Ipv4Address* out)
     // Receipt-bearing query (D-S7): the receipt-less pair read whichever DNS
     // query was latest, so a concurrent resolver (a ring-3 kSockOpResolveA,
     // the shell, TLS revocation) could hand this fetch its answer. A
-    // superseded receipt never completes; re-issue it, at most
-    // kMaxDnsAttempts times, inside the same 5-second budget.
-    constexpr u32 kMaxDnsAttempts = 3;
-    constexpr u32 kDnsBudgetTicks = 500;
+    // superseded receipt never completes; net/dns_retry.h decides when to
+    // re-issue it, when to re-send a lost datagram and when to give up.
     net::DnsQueryReceipt receipt = net::kInvalidDnsQueryReceipt;
+    const net::DnsQueryHold hold(receipt); // given back on every way out
     if (!net::NetDnsQueryA(iface_index, config.dns, host, &receipt))
         return false;
-    u32 attempts = 1;
-    for (u32 i = 0; i < kDnsBudgetTicks; ++i)
+    net::DnsRetryState retry{};
+    for (;;)
     {
-        sched::SchedSleepTicks(1);
-        const net::DnsResult r = net::NetDnsResultRead(receipt);
+        if (BrowserFetchInterrupted())
+            return false;
+        // Wakes as soon as the lookup is decided, at the latest after one tick.
+        const net::DnsResult r = net::NetDnsResultWait(receipt, 1);
         if (r.resolved)
         {
             *out = r.ip;
             return true;
         }
+        if (r.no_such_name)
+            return false; // the resolver answered: asking again cannot help
         if (r.superseded)
-        {
-            if (attempts >= kMaxDnsAttempts || !net::NetDnsQueryA(iface_index, config.dns, host, &receipt))
-                return false;
-            ++attempts;
-        }
+            sched::SchedSleepTicks(1); // a decided lookup returns at once, but the retry policy counts ticks
+        const net::DnsRetryStep step = net::DnsRetryTick(net::kDnsRetryBrowser, retry, r.superseded);
+        if (step == net::DnsRetryStep::GiveUp)
+            return false;
+        if (step == net::DnsRetryStep::Resend && !net::NetDnsQueryA(iface_index, config.dns, host, &receipt))
+            return false;
     }
-    return false;
 }
 
 // ---------------------------------------------------------------
@@ -2291,13 +2543,23 @@ bool g_last_verified_spki_valid = false;
 u64 g_last_verified_task = 0;
 char g_last_verified_host[256] = {};
 priv::SpkiPin g_last_verified_spki{};
+u64 g_last_short_key_task = 0; // task whose last refused chain had a too short leaf key; 0 = none
 
 bool BrowserCertVerify(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
                        u32 chain_count, const char* hostname, void* /*ctx*/)
 {
     const u64 now = duetos::time::RealtimeUnixFloored();
     if (!net::x509::Verify(leaf_der, leaf_len, chain_ders, chain_lens, chain_count, hostname, now))
+    {
+        const bool short_key = net::x509::CertificateRsaKeyTooShort(leaf_der, leaf_len);
+        const u64 refused_task = sched::CurrentTaskId();
+        duetos::sync::SpinLockGuard guard(g_tls_verify_lock);
+        if (short_key)
+            g_last_short_key_task = refused_task;
+        else if (g_last_short_key_task == refused_task) // another task's record stays for that task
+            g_last_short_key_task = 0;
         return false;
+    }
     priv::SpkiPin pin{};
     const bool has_pin = ExtractLeafSpkiPin(leaf_der, leaf_len, &pin);
     const u64 task = sched::CurrentTaskId();
@@ -2311,12 +2573,25 @@ bool BrowserCertVerify(const u8* leaf_der, u32 leaf_len, const u8* const* chain_
     return true;
 }
 
+// True once when this task's last chain was refused for its leaf's key length.
+bool TakeShortKeyRefusal()
+{
+    const u64 task = sched::CurrentTaskId();
+    duetos::sync::SpinLockGuard guard(g_tls_verify_lock);
+    if (g_last_short_key_task != task)
+        return false;
+    g_last_short_key_task = 0;
+    return true;
+}
+
 // Forget this task's record before its handshake starts. A record another
 // task wrote is left alone: that task's Take is the only reader of it.
 void ResetVerifiedSpki()
 {
     const u64 task = sched::CurrentTaskId();
     duetos::sync::SpinLockGuard guard(g_tls_verify_lock);
+    if (g_last_short_key_task == task)
+        g_last_short_key_task = 0;
     if (g_last_verified_task != task)
         return;
     g_last_verified_spki_valid = false;
@@ -2342,16 +2617,22 @@ bool TakeVerifiedSpki(const char* host, priv::SpkiPin* out)
     return mine;
 }
 
+// Called before every HTTPS connection, by the page worker and the image worker
+// at once. The flag is set after the setters, so a worker that sees it set has
+// a verifier; two that both see it clear both install the same one, which is
+// harmless (each setter takes its own lock).
 void InstallTlsVerifierOnce()
 {
     static bool installed = false;
-    if (installed)
+    if (__atomic_load_n(&installed, __ATOMIC_ACQUIRE))
         return;
-    installed = true;
     net::tls::TlsSocketSetVerifier(BrowserCertVerify, nullptr);
+    net::tls::TlsSocketSetInterruptCheck(BrowserFetchInterrupted);
+    net::tls::TlsSocketSetIdleLimit(BrowserFetchIdleTicks);
     // Stapled + online OCSP / CRL revocation checks on every full handshake
     // whose chain BrowserCertVerify accepted (net/tls_revocation.h).
     net::tls::TlsRevocationInstallDefault();
+    __atomic_store_n(&installed, true, __ATOMIC_RELEASE);
 }
 
 // Log + surface the revocation verdict of one HTTPS handshake. Called on
@@ -2379,13 +2660,17 @@ void ReportTlsRevocation(const char* host, const net::tls::TlsRevocationInfo& in
         shown = TlsRevocationStatus::Unknown;
         break;
     }
-    if (info.state != TlsRevocationState::NotChecked && info.state != TlsRevocationState::Good)
+    if (info.state == TlsRevocationState::Revoked || info.state == TlsRevocationState::MustStapleViolation)
     {
         const char* const shown_host = (host != nullptr) ? host : "?";
-        KLOG_WARN_S("apps/browser", "TLS revocation check did not pass", "host", shown_host);
-        KLOG_WARN_S("apps/browser", "TLS revocation verdict", "state", net::tls::TlsRevocationStateName(info.state));
+        KLOG_WARN_S("apps/browser", "TLS revocation check failed", "host", shown_host);
         if (info.reason != nullptr)
-            KLOG_WARN_S("apps/browser", "TLS revocation verdict", "reason", info.reason);
+            KLOG_WARN_S("apps/browser", "TLS revocation reason", "reason", info.reason);
+    }
+    else if (info.state != TlsRevocationState::NotChecked && info.state != TlsRevocationState::Good)
+    {
+        const char* const shown_host = (host != nullptr) ? host : "?";
+        KLOG_DEBUG_S("apps/browser", "TLS revocation soft-fail", "host", shown_host);
     }
     BrowserSetTlsRevocationStatus(shown);
 }
@@ -2402,7 +2687,8 @@ void ReportTlsRevocation(const char* host, const net::tls::TlsRevocationInfo& in
 
 i64 PlainTransportRead(void* ctx, u8* buf, u32 len)
 {
-    return net::SocketRecvStream(static_cast<u32>(reinterpret_cast<u64>(ctx)), buf, len);
+    const u32 idx = static_cast<u32>(reinterpret_cast<u64>(ctx));
+    return net::StreamRecvPolled([&] { return net::SocketRecvStream(idx, buf, len); }, BrowserFetchInterrupted);
 }
 
 i64 PlainTransportWrite(void* ctx, const u8* buf, u32 len)
@@ -2451,6 +2737,44 @@ enum class FetchStatus : u8
     Oom,
 };
 
+struct FetchErrorDetail
+{
+    char host[128] = {};
+    char reason[64] = {};
+    net::http::HttpError http_error = net::http::HttpError::None;
+};
+
+const char* HttpErrorReason(net::http::HttpError err)
+{
+    using net::http::HttpError;
+    switch (err)
+    {
+    case HttpError::None:
+        return "none";
+    case HttpError::TransportWrite:
+        return "connection write failed";
+    case HttpError::TransportRead:
+        return "connection reset or timed out";
+    case HttpError::MalformedStatus:
+        return "malformed HTTP response";
+    case HttpError::HeadersTooLarge:
+        return "response headers too large";
+    case HttpError::BadChunk:
+        return "invalid chunked encoding";
+    case HttpError::BodyOverflow:
+        return "page exceeds size limit";
+    case HttpError::TooManyRedirects:
+        return "too many redirects";
+    case HttpError::BadRedirect:
+        return "invalid redirect location";
+    case HttpError::BadUrl:
+        return "invalid URL";
+    case HttpError::TransportConnect:
+        return "connection failed";
+    }
+    return "unknown HTTP error";
+}
+
 // Open a transport to (scheme_https, host, port). On success fills
 // *out, sets *out_sock to the owning socket index (caller releases
 // it) and, for TLS, *out_tls to the heap TlsState (caller frees it).
@@ -2458,12 +2782,14 @@ enum class FetchStatus : u8
 // redirect connect hook.
 FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::http::HttpTransport* out, i32* out_sock,
                           TlsState** out_tls, priv::SpkiPin* out_spki = nullptr, bool* out_has_spki = nullptr,
-                          const net::Ipv4Address* pinned_ip = nullptr)
+                          const net::Ipv4Address* pinned_ip = nullptr, FetchErrorDetail* err_detail = nullptr)
 {
     *out_sock = -1;
     *out_tls = nullptr;
     if (out_has_spki != nullptr)
         *out_has_spki = false;
+    if (BrowserFetchInterrupted())
+        return FetchStatus::ConnectFailed; // no new connection for a fetch that is over
 
     net::Ipv4Address ip{};
     if (pinned_ip != nullptr)
@@ -2472,6 +2798,11 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
     }
     else if (!ResolveHost(host, &ip))
     {
+        if (err_detail != nullptr)
+        {
+            StrCopyCap(err_detail->host, sizeof(err_detail->host), host != nullptr ? host : "");
+            StrCopyCap(err_detail->reason, sizeof(err_detail->reason), "DNS resolve failed");
+        }
         return FetchStatus::DnsFailed;
     }
     const u32 ip_be = static_cast<u32>(ip.octets[0]) | (static_cast<u32>(ip.octets[1]) << 8) |
@@ -2483,7 +2814,11 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
         TlsState* st = static_cast<TlsState*>(mm::KMalloc(sizeof(TlsState)));
         if (st == nullptr)
             return FetchStatus::Oom;
-        *st = TlsState{};
+        // In place: `*st = TlsState{}` builds an 18 KiB temporary on the worker
+        // stack. The assert fails when a field gains a default initializer,
+        // which zeroing would skip.
+        static_assert(__is_trivially_copyable(TlsState) && __is_trivially_constructible(TlsState));
+        memset(static_cast<void*>(st), 0, sizeof(*st));
         ResetVerifiedSpki();
         const i32 sock = net::tls::TlsSocketConnect(&st->tls, host, ip_be, port);
         // st->tls.revocation is valid on both outcomes (a revoked leaf is a
@@ -2491,11 +2826,26 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
         ReportTlsRevocation(host, st->tls.revocation);
         if (sock < 0)
         {
+            const char* tls_err =
+                TakeShortKeyRefusal() ? "the certificate's RSA key is shorter than 2048 bits" : st->tls.conn.err;
+            const auto rev_state = st->tls.revocation.state;
+            if (err_detail != nullptr)
+            {
+                StrCopyCap(err_detail->host, sizeof(err_detail->host), host != nullptr ? host : "");
+                StrCopyCap(err_detail->reason, sizeof(err_detail->reason),
+                           tls_err != nullptr ? tls_err : "TLS handshake failed");
+            }
+            if (tls_err != nullptr)
+            {
+                KLOG_WARN_S("apps/browser", "HTTPS connect failed", "reason", tls_err);
+            }
             mm::KFree(st);
-            // TlsSocketConnect collapses TCP-connect failure, verify
-            // rejection, and handshake failure into -1. The most
-            // actionable message for the test-only trust store is the
-            // cert one, but distinguish a clearly-unreachable host.
+            if (tls_err != nullptr && StrEqI(tls_err, "TCP connect failed"))
+                return FetchStatus::ConnectFailed;
+            if (rev_state == net::tls::TlsRevocationState::Revoked ||
+                rev_state == net::tls::TlsRevocationState::MustStapleViolation ||
+                (tls_err != nullptr && (StrContainsI(tls_err, "cert") || StrContainsI(tls_err, "revocation"))))
+                return FetchStatus::CertUntrusted;
             return FetchStatus::TlsHandshakeFailed;
         }
         priv::SpkiPin spki{};
@@ -2528,6 +2878,11 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
     if (sock < 0)
     {
         KLOG_ONCE_WARN("apps/browser", "socket pool exhausted on TCP open");
+        if (err_detail != nullptr)
+        {
+            StrCopyCap(err_detail->host, sizeof(err_detail->host), host != nullptr ? host : "");
+            StrCopyCap(err_detail->reason, sizeof(err_detail->reason), "socket pool exhausted");
+        }
         return FetchStatus::ConnectFailed;
     }
     // Small request/response flights: Nagle would park each tail behind the peer's delayed ACK (RFC 9293 3.7.4).
@@ -2535,11 +2890,17 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
     if (!net::SocketConnect(static_cast<u32>(sock), ip, port))
     {
         net::SocketRelease(static_cast<u32>(sock));
+        if (err_detail != nullptr)
+        {
+            StrCopyCap(err_detail->host, sizeof(err_detail->host), host != nullptr ? host : "");
+            StrCopyCap(err_detail->reason, sizeof(err_detail->reason), "TCP connect failed");
+        }
         return FetchStatus::ConnectFailed;
     }
     // Bound blocking recv so a silent-but-established peer can't hang the
-    // fetch worker forever (the TLS path sets the same bound internally).
-    net::SocketSetRecvTimeout(static_cast<u32>(sock), 30U * 100U);
+    // fetch worker forever: PlainTransportRead gives up after 30 s of silence
+    // and polls the fetch guard in between (the TLS path does the same).
+    net::SocketSetRecvTimeout(static_cast<u32>(sock), net::kStreamRecvPollTicks);
     out->read = PlainTransportRead;
     out->write = PlainTransportWrite;
     out->ctx = reinterpret_cast<void*>(static_cast<u64>(static_cast<u32>(sock)));
@@ -2637,6 +2998,7 @@ void EnsureBrowserHttpPoolForSession(u64 session_generation)
 struct BrowserPoolConnectCtx
 {
     FetchStatus last_status = FetchStatus::Ok;
+    FetchErrorDetail err_detail{};
 };
 
 bool BrowserPoolConnect(bool scheme_https, const char* host, u16 port, net::http::HttpTransport* out, void* ctx)
@@ -2644,7 +3006,8 @@ bool BrowserPoolConnect(bool scheme_https, const char* host, u16 port, net::http
     BrowserPoolConnectCtx* c = static_cast<BrowserPoolConnectCtx*>(ctx);
     i32 sock = -1;
     TlsState* tls = nullptr;
-    const FetchStatus st = OpenTransport(scheme_https, host, port, out, &sock, &tls);
+    FetchErrorDetail* detail = (c != nullptr) ? &c->err_detail : nullptr;
+    const FetchStatus st = OpenTransport(scheme_https, host, port, out, &sock, &tls, nullptr, nullptr, nullptr, detail);
     if (c != nullptr)
         c->last_status = st;
     return st == FetchStatus::Ok;
@@ -2665,6 +3028,8 @@ struct RedirectTracker
     u32 count;
     priv::SpkiPin last_spki{};
     bool has_last_spki = false;
+    FetchStatus last_status = FetchStatus::Ok;
+    FetchErrorDetail err_detail{};
 };
 
 bool RedirectConnect(bool scheme_https, const char* host, u16 port, net::http::HttpTransport* out, void* ctx)
@@ -2676,7 +3041,10 @@ bool RedirectConnect(bool scheme_https, const char* host, u16 port, net::http::H
     TlsState* tls = nullptr;
     priv::SpkiPin hop_spki{};
     bool hop_has_spki = false;
-    if (OpenTransport(scheme_https, host, port, out, &sock, &tls, &hop_spki, &hop_has_spki) != FetchStatus::Ok)
+    const FetchStatus st =
+        OpenTransport(scheme_https, host, port, out, &sock, &tls, &hop_spki, &hop_has_spki, nullptr, &rt->err_detail);
+    rt->last_status = st;
+    if (st != FetchStatus::Ok)
         return false;
     rt->socks[rt->count] = sock;
     rt->tlss[rt->count] = tls;
@@ -2796,6 +3164,14 @@ bool FetchIsSameSite(const FetchSite& site, const ParsedUrl& target)
     return init.ok && net::CookieIsSameSite(init.scheme_https, init.host, target.scheme_https, target.host);
 }
 
+// May the page take its address from the landed URL? One that does not fit is
+// refused, never cut; so is one whose host is too long for a ParsedUrl, or no
+// link on the page would resolve.
+bool LandedUrlUsable(const char* landed, u32 cap)
+{
+    return StrLen(landed) < cap && ParseUrl(landed).ok;
+}
+
 // ---------------------------------------------------------------
 // FetchUrl — UI-decoupled fetch over an HttpTransport.
 //
@@ -2815,7 +3191,8 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
                      net::http::HttpConnect injected_connect = nullptr, void* injected_connect_ctx = nullptr,
                      char* ct_out = nullptr, u32 ct_cap = 0, char* cd_out = nullptr, u32 cd_cap = 0,
                      bool* redirected_out = nullptr, char* final_url_out = nullptr, u32 final_url_cap = 0,
-                     priv::SpkiPin* leaf_spki_out = nullptr, bool* has_spki_out = nullptr)
+                     priv::SpkiPin* leaf_spki_out = nullptr, bool* has_spki_out = nullptr, char* ce_out = nullptr,
+                     u32 ce_cap = 0, bool allow_truncate = false, FetchErrorDetail* err_out = nullptr)
 {
     *raw_len = 0;
     *status_out = 0;
@@ -2824,16 +3201,26 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
         ct_out[0] = '\0';
     if (cd_out != nullptr && cd_cap > 0)
         cd_out[0] = '\0';
+    if (ce_out != nullptr && ce_cap > 0)
+        ce_out[0] = '\0';
     if (redirected_out != nullptr)
         *redirected_out = false;
     if (final_url_out != nullptr && final_url_cap > 0)
         final_url_out[0] = '\0';
     if (has_spki_out != nullptr)
         *has_spki_out = false;
+    if (err_out != nullptr)
+        *err_out = FetchErrorDetail{};
 
     const auto p = ParseUrl(url);
     if (!p.ok)
         return FetchStatus::BadUrl;
+
+    // One deadline for the whole fetch: DNS, every redirect hop, handshakes and
+    // body. Inside a navigation (DoFetch) its deadline and cancel point hold too.
+    const FetchGuardScope fetch_guard(site.top_level_nav ? kNavBudgetTicks : kSubresourceBudgetTicks, FetchCancelSeq());
+    if (!fetch_guard.Armed())
+        return FetchStatus::Oom;
 
     const i64 now = NowUnix();
     const u64 now_sec = (now > 0) ? static_cast<u64>(now) : 0u;
@@ -2841,6 +3228,32 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
     const u64 jar_epoch = net::CookieJarEpoch();
     if (core::AuthCurrentSession().generation != session_generation)
         return FetchStatus::HttpError;
+
+    // Heap-allocate HttpRequestSpec (~2.3 KiB) and HttpResult (~36 KiB) to
+    // keep them off the 128 KiB kernel thread stack during deep TLS/X.509/OCSP
+    // handshakes (eliminates >=75% kstack pressure warnings).
+    auto* spec = static_cast<net::http::HttpRequestSpec*>(mm::KMalloc(sizeof(net::http::HttpRequestSpec)));
+    auto* result = static_cast<net::http::HttpResult*>(mm::KMalloc(sizeof(net::http::HttpResult)));
+    if (spec == nullptr || result == nullptr)
+    {
+        if (spec != nullptr)
+            mm::KFree(spec);
+        if (result != nullptr)
+            mm::KFree(result);
+        return FetchStatus::Oom;
+    }
+    struct FreeHttpPair
+    {
+        net::http::HttpRequestSpec* s;
+        net::http::HttpResult* r;
+        ~FreeHttpPair()
+        {
+            mm::KFree(s);
+            mm::KFree(r);
+        }
+    } free_http{spec, result};
+    *spec = net::http::HttpRequestSpec{};
+    net::http::HttpResultReset(result);
 
     // The Cookie request header is built from the jar per hop by
     // BuildHopCookies. Secure cookies ride only over TLS; Strict/Lax
@@ -2851,29 +3264,31 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
     cookie_ctx.jar_epoch = jar_epoch;
     RedirectTracker redirects{};
 
-    net::http::HttpRequestSpec spec{};
-    spec.method = net::http::HttpMethod::Get;
-    spec.scheme_https = p.scheme_https;
-    StrCopyCap(spec.host, sizeof(spec.host), p.host);
-    spec.port = p.port;
-    StrCopyCap(spec.path, sizeof(spec.path), p.path);
-    spec.user_agent = "DuetOS-Browser/0.2";
-    spec.accept = "text/html,*/*";
-    spec.cookie_provider = BuildHopCookies;
-    spec.cookie_has_any = HasHopCookies;
+    spec->method = net::http::HttpMethod::Get;
+    spec->scheme_https = p.scheme_https;
+    StrCopyCap(spec->host, sizeof(spec->host), p.host);
+    spec->port = p.port;
+    StrCopyCap(spec->path, sizeof(spec->path), p.path);
+    spec->user_agent = "DuetOS-Browser/0.2";
+    spec->accept = "text/html,*/*";
+    spec->cookie_provider = BuildHopCookies;
+    spec->cookie_has_any = HasHopCookies;
     // The self-test injects a canned redirect harness; production
     // uses the socket-opening RedirectConnect + tracker.
-    spec.on_connect = (injected_connect != nullptr) ? injected_connect : RedirectConnect;
-    spec.connect_ctx = (injected_connect != nullptr) ? injected_connect_ctx : &redirects;
-    spec.body_buf = raw_buf;
-    spec.body_cap = raw_cap;
-    spec.on_set_cookie = OnSetCookie;
+    spec->on_connect = (injected_connect != nullptr) ? injected_connect : RedirectConnect;
+    spec->connect_ctx = (injected_connect != nullptr) ? injected_connect_ctx : &redirects;
+    spec->body_buf = raw_buf;
+    spec->body_cap = raw_cap;
+    // A page longer than the buffer is shown as a "(truncated)" prefix; the
+    // rest is not downloaded.
+    spec->stop_at_cap = allow_truncate;
+    spec->on_set_cookie = OnSetCookie;
     // BuildHopCookies tracks the redirect chain's SameSite context, so the
     // jar may follow an SSO / OAuth bounce to another origin (http.h).
-    spec.cross_origin_cookies = true;
+    spec->cross_origin_cookies = true;
     cookie_ctx.have_hop = false;
-    spec.cookie_ctx = &cookie_ctx;
-    spec.session_generation = session_generation;
+    spec->cookie_ctx = &cookie_ctx;
+    spec->session_generation = session_generation;
 
     // Privileged (pinned) origins never use the response cache, and may reuse
     // a pooled TLS connection only when its recorded leaf SPKI matches one of
@@ -2883,39 +3298,40 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
     if (priv_idx >= 0 && static_cast<u32>(priv_idx) < priv_policy.count)
     {
         const auto& origin = priv_policy.origins[priv_idx];
-        spec.bypass_cache = true;
-        spec.require_spki_pin = true;
+        spec->bypass_cache = true;
+        spec->require_spki_pin = true;
         const u32 n_pins =
             (origin.pins.count <= net::http::kHttpMaxSpkiPins) ? origin.pins.count : net::http::kHttpMaxSpkiPins;
-        spec.required_spki_pin_count = n_pins;
+        spec->required_spki_pin_count = n_pins;
         for (u32 pi = 0; pi < n_pins; ++pi)
         {
             for (u32 b = 0; b < net::http::kHttpSpkiPinBytes; ++b)
-                spec.required_spki_pins[pi][b] = origin.pins.pins[pi].sha256[b];
+                spec->required_spki_pins[pi][b] = origin.pins.pins[pi].sha256[b];
         }
     }
 
-    net::http::HttpResult result{};
     bool ok = false;
     FetchStatus connect_status = FetchStatus::Ok;
+    FetchErrorDetail connect_detail{};
     priv::SpkiPin primary_spki{};
     bool primary_has_spki = false;
     if (injected != nullptr)
     {
         net::http::HttpTransport transport = *injected;
-        ok = net::http::HttpRequest(spec, &transport, &result);
+        ok = net::http::HttpRequest(*spec, &transport, result);
     }
     else
     {
         EnsureBrowserHttpPoolForSession(session_generation);
         BrowserPoolConnectCtx conn_ctx{};
-        ok = net::http::HttpCachedPooledRequest(&g_browser_http_pool, &g_browser_http_cache, spec, BrowserPoolConnect,
-                                                BrowserHttpClose, &conn_ctx, now_sec, &result);
+        ok = net::http::HttpCachedPooledRequest(&g_browser_http_pool, &g_browser_http_cache, *spec, BrowserPoolConnect,
+                                                BrowserHttpClose, &conn_ctx, now_sec, result);
         connect_status = conn_ctx.last_status;
-        if (ok && result.redirect_count == 0u && result.has_leaf_spki)
+        connect_detail = conn_ctx.err_detail;
+        if (ok && result->redirect_count == 0u && result->has_leaf_spki)
         {
             for (u32 b = 0; b < net::http::kHttpSpkiPinBytes; ++b)
-                primary_spki.sha256[b] = result.leaf_spki[b];
+                primary_spki.sha256[b] = result->leaf_spki[b];
             primary_has_spki = true;
         }
         // If an auth-session change landed while this fetch was in flight,
@@ -2931,21 +3347,52 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
 
     if (!ok)
     {
-        if (result.error == net::http::HttpError::TransportConnect && connect_status != FetchStatus::Ok)
-            return connect_status;
+        if (result->error == net::http::HttpError::TransportConnect)
+        {
+            if (redirects.last_status != FetchStatus::Ok)
+            {
+                if (err_out != nullptr)
+                    *err_out = redirects.err_detail;
+                return redirects.last_status;
+            }
+            if (connect_status != FetchStatus::Ok)
+            {
+                if (err_out != nullptr)
+                    *err_out = connect_detail;
+                return connect_status;
+            }
+        }
+        if (err_out != nullptr)
+        {
+            StrCopyCap(err_out->host, sizeof(err_out->host), p.host);
+            StrCopyCap(err_out->reason, sizeof(err_out->reason), HttpErrorReason(result->error));
+            err_out->http_error = result->error;
+        }
+        KLOG_WARN_S("apps/browser", "HTTP request failed", "reason", HttpErrorReason(result->error));
         return FetchStatus::HttpError;
     }
 
-    *status_out = static_cast<u16>(result.status_code);
-    *raw_len = result.body_len;
-    *truncated_out = result.body_truncated || (result.body_len >= raw_cap);
+    // The page takes its origin and SameSite identity from the landed URL.
+    if (final_url_out != nullptr && !LandedUrlUsable(result->final_url, final_url_cap))
+    {
+        if (err_out != nullptr)
+        {
+            StrCopyCap(err_out->host, sizeof(err_out->host), p.host);
+            StrCopyCap(err_out->reason, sizeof(err_out->reason), "redirected to a URL that is too long");
+        }
+        return FetchStatus::HttpError;
+    }
+
+    *status_out = static_cast<u16>(result->status_code);
+    *raw_len = result->body_len;
+    *truncated_out = result->body_truncated;
     if (redirected_out != nullptr)
-        *redirected_out = (result.redirect_count > 0u);
+        *redirected_out = (result->redirect_count > 0u);
     if (final_url_out != nullptr && final_url_cap > 0)
-        StrCopyCap(final_url_out, final_url_cap, result.final_url);
+        StrCopyCap(final_url_out, final_url_cap, result->final_url);
     if (leaf_spki_out != nullptr && has_spki_out != nullptr)
     {
-        if (result.redirect_count == 0u)
+        if (result->redirect_count == 0u)
         {
             *leaf_spki_out = primary_spki;
             *has_spki_out = primary_has_spki;
@@ -2957,20 +3404,26 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
         }
     }
 
-    // Copy the content-classification headers out before `result` (a
-    // stack local) goes out of scope; the caller uses them to decide
-    // render-vs-download and to derive a saved filename.
+    // Copy the content-classification headers out before `result` is freed;
+    // the caller uses them to decide render-vs-download, decompression, and
+    // saved filename derivation.
     if (ct_out != nullptr && ct_cap > 0)
     {
-        const char* ct = result.FindHeader("Content-Type");
+        const char* ct = result->FindHeader("Content-Type");
         if (ct != nullptr)
             StrCopyCap(ct_out, ct_cap, ct);
     }
     if (cd_out != nullptr && cd_cap > 0)
     {
-        const char* cd = result.FindHeader("Content-Disposition");
+        const char* cd = result->FindHeader("Content-Disposition");
         if (cd != nullptr)
             StrCopyCap(cd_out, cd_cap, cd);
+    }
+    if (ce_out != nullptr && ce_cap > 0)
+    {
+        const char* ce = result->FindHeader("Content-Encoding");
+        if (ce != nullptr)
+            StrCopyCap(ce_out, ce_cap, ce);
     }
 
     // Persist any cookies the response set only if the session and cookie jar
@@ -3004,13 +3457,30 @@ void FetchWorker(void* arg_v)
 
 // Append the numeric HTTP status + any truncation banner to a
 // caller buffer. Shared by the OK path.
-void FormatHttpStatus(char* buf, u32 cap, u16 code, bool truncated)
+void FormatHttpStatus(char* buf, u32 cap, u16 code, bool truncated, u32 cap_kib = kHttpResponseCap / 1024u)
 {
     u32 sp = 0;
     auto append = [&](const char* s)
     {
         for (u32 k = 0; s[k] != '\0' && sp + 1 < cap; ++k)
             buf[sp++] = s[k];
+        buf[sp] = '\0';
+    };
+    auto appendU32 = [&](u32 v)
+    {
+        char d[12];
+        u32 dn = 0;
+        if (v == 0u)
+        {
+            d[dn++] = '0';
+        }
+        while (v > 0u && dn < sizeof(d))
+        {
+            d[dn++] = static_cast<char>('0' + v % 10u);
+            v /= 10u;
+        }
+        while (dn > 0u && sp + 1 < cap)
+            buf[sp++] = d[--dn];
         buf[sp] = '\0';
     };
     append("HTTP ");
@@ -3020,20 +3490,14 @@ void FormatHttpStatus(char* buf, u32 cap, u16 code, bool truncated)
     }
     else
     {
-        char d[6];
-        u32 dn = 0;
-        u32 c = code;
-        while (c > 0 && dn < sizeof(d))
-        {
-            d[dn++] = static_cast<char>('0' + c % 10);
-            c /= 10;
-        }
-        while (dn > 0 && sp + 1 < cap)
-            buf[sp++] = d[--dn];
-        buf[sp] = '\0';
+        appendU32(code);
     }
     if (truncated)
-        append(" (truncated to 64 KiB)");
+    {
+        append(" (truncated to ");
+        appendU32(cap_kib);
+        append(" KiB)");
+    }
 }
 
 // ---------------------------------------------------------------
@@ -3062,9 +3526,11 @@ void NormalizeUrlPath(char* path, u32 cap)
         StrCopyCap(query, sizeof(query), path + pathEnd);
     }
 
-    // Parse path segments between '/' delimiters.
-    u32 segStart[32];
-    u32 segLen[32];
+    // Parse path segments between '/' delimiters. A path is shorter than
+    // kUrlCap, so the table holds every segment it can have.
+    constexpr u32 kMaxSegments = kUrlCap / 2;
+    u16 segStart[kMaxSegments];
+    u16 segLen[kMaxSegments];
     u32 segCount = 0;
     const bool trailingSlash = (pathEnd > 1 && path[pathEnd - 1] == '/');
     bool trailingDotDir = false;
@@ -3094,10 +3560,10 @@ void NormalizeUrlPath(char* path, u32 cap)
                 trailingDotDir = true;
             continue;
         }
-        if (segCount < 32)
+        if (segCount < kMaxSegments)
         {
-            segStart[segCount] = s;
-            segLen[segCount] = len;
+            segStart[segCount] = static_cast<u16>(s);
+            segLen[segCount] = static_cast<u16>(len);
             ++segCount;
         }
         trailingDotDir = false;
@@ -3145,23 +3611,39 @@ void AppendOrigin(const ParsedUrl& bp, char* out, u32 cap)
     }
 }
 
-// Resolve a (possibly relative) reference `ref` against `base` into
-// `out`. Handles: absolute http(s)://, scheme-relative (//host/...),
-// root-relative (/path), query-relative (?k=v), and same-directory
-// relative (path, ./path, ../path) with RFC-3986 dot-segment collapsing,
-// non-default port preservation, fragment stripping, and non-HTTP scheme
-// rejection (javascript:, mailto:, data:, tel:).
-void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
+enum class UrlRefStatus : u8
+{
+    Ok,
+    NotNavigable, // empty, a scheme the browser does not fetch, or relative to a base that does not parse
+    TooLong,      // the resolved URL does not fit
+    SamePage,     // "#fragment" only
+};
+
+// Resolve a (possibly relative) reference `ref` against `base` into `out`.
+// Unless the result is Ok, `out` is empty: a URL that does not fit is refused,
+// because a cut one asks the server for something else. Handles: absolute
+// http(s)://, scheme-relative (//host/...), root-relative (/path),
+// query-relative (?k=v), and same-directory relative (path, ./path, ../path)
+// with RFC-3986 dot-segment collapsing, non-default port preservation, fragment
+// stripping, and non-HTTP scheme rejection (javascript:, mailto:, data:, tel:).
+UrlRefStatus ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
 {
     if (out == nullptr || cap == 0)
-        return;
+        return UrlRefStatus::NotNavigable;
     out[0] = '\0';
     if (ref == nullptr)
-        return;
+        return UrlRefStatus::NotNavigable;
     while (*ref == ' ' || *ref == '\t' || *ref == '\r' || *ref == '\n')
         ++ref;
-    if (ref[0] == '\0' || ref[0] == '#')
-        return;
+    if (ref[0] == '\0')
+        return UrlRefStatus::NotNavigable;
+    if (ref[0] == '#')
+        return UrlRefStatus::SamePage;
+    const auto tooLong = [out]
+    {
+        out[0] = '\0';
+        return UrlRefStatus::TooLong;
+    };
 
     // Copy ref with any #fragment stripped and trailing whitespace trimmed.
     char cleanRef[kUrlCap];
@@ -3171,6 +3653,10 @@ void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
         cleanRef[cl] = ref[cl];
         ++cl;
     }
+    u32 rest = cl;
+    while (ref[rest] == ' ' || ref[rest] == '\t' || ref[rest] == '\r' || ref[rest] == '\n')
+        ++rest;
+    const bool refCut = ref[rest] != '\0' && ref[rest] != '#';
     while (cl > 0 && (cleanRef[cl - 1] == ' ' || cleanRef[cl - 1] == '\t' || cleanRef[cl - 1] == '\r' ||
                       cleanRef[cl - 1] == '\n'))
     {
@@ -3178,7 +3664,7 @@ void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
     }
     cleanRef[cl] = '\0';
     if (cl == 0)
-        return;
+        return UrlRefStatus::NotNavigable;
 
     // Check for an explicit scheme prefix `scheme:`.
     u32 colon = 0;
@@ -3209,37 +3695,34 @@ void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
         if (!isHttp && !isHttps)
         {
             // Non-navigable scheme (javascript:, mailto:, data:, tel:, etc.).
-            out[0] = '\0';
-            return;
+            return UrlRefStatus::NotNavigable;
         }
+        if (refCut)
+            return tooLong();
         const auto rp = ParseUrl(cleanRef);
         if (!rp.ok)
-        {
-            StrCopyCap(out, cap, cleanRef);
-            return;
-        }
+            return StrAppend(out, cap, cleanRef) ? UrlRefStatus::Ok : tooLong();
         AppendOrigin(rp, out, cap);
         char normPath[kUrlCap];
         StrCopyCap(normPath, sizeof(normPath), rp.path);
         NormalizeUrlPath(normPath, sizeof(normPath));
-        StrAppend(out, cap, normPath);
-        return;
+        return StrAppend(out, cap, normPath) ? UrlRefStatus::Ok : tooLong();
     }
+    if (refCut)
+        return tooLong();
 
+    // Without a base there is no URL: "img/a.png" alone would name the host "img".
     const auto bp = ParseUrl(base);
     if (!bp.ok)
-    {
-        StrCopyCap(out, cap, cleanRef);
-        return;
-    }
+        return UrlRefStatus::NotNavigable;
     // Scheme-relative: //host/path.
     if (cleanRef[0] == '/' && cleanRef[1] == '/')
     {
         char tmp[kUrlCap];
         StrCopyCap(tmp, sizeof(tmp), bp.scheme_https ? "https:" : "http:");
-        StrAppend(tmp, sizeof(tmp), cleanRef);
-        ResolveUrl(base, tmp, out, cap);
-        return;
+        if (!StrAppend(tmp, sizeof(tmp), cleanRef))
+            return tooLong();
+        return ResolveUrl(base, tmp, out, cap);
     }
 
     AppendOrigin(bp, out, cap);
@@ -3260,7 +3743,8 @@ void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
                 break;
             }
         }
-        StrAppend(combinedPath, sizeof(combinedPath), cleanRef);
+        if (!StrAppend(combinedPath, sizeof(combinedPath), cleanRef))
+            return tooLong();
     }
     else
     {
@@ -3278,10 +3762,11 @@ void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
             combinedPath[0] = '/';
             combinedPath[1] = '\0';
         }
-        StrAppend(combinedPath, sizeof(combinedPath), cleanRef);
+        if (!StrAppend(combinedPath, sizeof(combinedPath), cleanRef))
+            return tooLong();
     }
     NormalizeUrlPath(combinedPath, sizeof(combinedPath));
-    StrAppend(out, cap, combinedPath);
+    return StrAppend(out, cap, combinedPath) ? UrlRefStatus::Ok : tooLong();
 }
 
 // Cached decode for an absolute image URL (nullptr = not cached). A hit may be
@@ -3910,6 +4395,8 @@ bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w, ImagePrewarm images
     }
 
     duetos::web::JsDomContextSetLayout(geo_ctx, dl, &styles, g_state.scroll_y);
+    const duetos::web::Color canvas = PageCanvasColor(doc, styles);
+    g_state.render_canvas_rgb = (static_cast<u32>(canvas.r) << 16) | (static_cast<u32>(canvas.g) << 8) | canvas.b;
     g_state.render_dl = dl;
     g_state.render_total_h = DisplayListHeight(*dl);
     g_state.render_viewport_w = viewport_w;
@@ -3925,6 +4412,7 @@ bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w, ImagePrewarm images
     tr->render_viewport_w = g_state.render_viewport_w;
     tr->render_layout_w = g_state.render_layout_w;
     tr->render_layout_h = g_state.render_layout_h;
+    tr->render_canvas_rgb = g_state.render_canvas_rgb;
     tr->render_ready = true;
     tr->link_count = g_state.link_count;
     for (u32 i = 0u; i < g_state.link_count && i < kLinkRectCap; ++i)
@@ -4016,6 +4504,7 @@ void ExtractHtmlTitle(const duetos::web::Node* doc, char* out, u32 cap)
 void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w,
                 ImagePrewarm images = ImagePrewarm::Sync)
 {
+    ++g_page_serial;
     const i32 restore_scroll = g_pending_restore_scroll_y;
     g_pending_restore_scroll_y = 0;
     g_state.render_ready = false;
@@ -4111,7 +4600,10 @@ void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w,
 
     char html_title[kTabTitleCap];
     ExtractHtmlTitle(doc, html_title, sizeof(html_title));
-    if (g_state.url[0] != '\0' && StrEqI(g_state.url, page_url))
+    // Only the page the tab is on names the tab (the address bar may hold
+    // other text by now; self-tests render documents no tab is on).
+    const char* tab_address = ActiveTabAddress();
+    if (tab_address[0] != '\0' && StrEqI(tab_address, page_url))
     {
         SyncActiveTabFromState(html_title[0] != '\0' ? html_title : nullptr);
     }
@@ -4184,6 +4676,51 @@ bool FetchPublishLanded(u32 epoch, u32 tab_id, const char* effective_url, const 
     return current;
 }
 
+// Fetch worker: publish why a navigation produced no page. A Stop click or the
+// overall deadline is the cause of whatever transport error it surfaced as, so
+// it is named instead. Runs while DoFetch's guard is still armed.
+bool FetchPublishFailure(u32 epoch, u32 tab_id, const char* msg, const char* detail)
+{
+    switch (FetchStopReason())
+    {
+    case FetchStop::Cancelled:
+        return FetchPublishStatus(epoch, tab_id, "Stopped", nullptr);
+    case FetchStop::TimedOut:
+        return FetchPublishStatus(epoch, tab_id, "Timed out: the server is too slow", nullptr);
+    case FetchStop::None:
+        break;
+    }
+    return FetchPublishStatus(epoch, tab_id, msg, detail);
+}
+
+// Undo the response's Content-Encoding. On success *raw / *got are the plain
+// body (the old buffer is freed when it was replaced). Returns false, with the
+// buffer untouched, when the body is still encoded: an unsupported coding, a
+// damaged or cut-off stream, or output over `cap`.
+bool DecodeFetchedBody(const char* content_enc, bool truncated, u32 cap, u8** raw, u32* got)
+{
+    if (*got == 0u || content_enc[0] == '\0' || StrEqI(content_enc, "identity"))
+        return true;
+    if (truncated)
+        return false;
+    u8* inflated = static_cast<u8*>(mm::KMalloc(cap));
+    if (inflated == nullptr)
+    {
+        KLOG_WARN("apps/browser", "no memory to decode a compressed page");
+        return false;
+    }
+    u32 inflated_len = 0u;
+    if (!net::http::DecompressHttpBody(content_enc, *raw, *got, inflated, cap, &inflated_len))
+    {
+        mm::KFree(inflated);
+        return false;
+    }
+    mm::KFree(*raw);
+    *raw = inflated;
+    *got = inflated_len;
+    return true;
+}
+
 void DoFetch(const char* url_arg)
 {
     // First browser use: latch the signed privileged-origin policy (DP-22)
@@ -4202,6 +4739,7 @@ void DoFetch(const char* url_arg)
     char url[kUrlCap];
     duetos::drivers::video::CompositorLock();
     const u32 epoch = g_fetch_epoch;
+    const u32 cancel_seq = g_fetch_start_seq;
     if (!FetchEpochCurrentLocked(epoch))
     {
         duetos::drivers::video::CompositorUnlock();
@@ -4211,9 +4749,6 @@ void DoFetch(const char* url_arg)
     StrCopyCap(url, kUrlCap, url_arg);
     const bool is_history_replay = g_state.history_replay;
     g_state.history_replay = false;
-    g_state.body_len = 0;
-    g_state.body[0] = '\0';
-    g_state.truncated = false;
     g_state.scroll_row = 0;
     g_state.scroll_y = 0;
     g_state.render_ready = false;
@@ -4229,6 +4764,7 @@ void DoFetch(const char* url_arg)
     // a download / error / non-HTML response below may not call RenderPage, and
     // a stale ctx or display list must not survive across a failed navigation.
     const u32 active_tab_id = ActiveTabHandleId();
+    g_pages.SetUrl(active_tab_id, url);
     g_state.page_ctx = nullptr;
     g_state.page_doc = nullptr;
     g_state.page_redirected = false;
@@ -4248,6 +4784,8 @@ void DoFetch(const char* url_arg)
     }
     duetos::drivers::video::CompositorUnlock();
 
+    const FetchGuardScope nav_guard(kNavBudgetTicks, cancel_seq);
+
     const auto p = ParseUrl(url);
     if (!p.ok)
     {
@@ -4255,13 +4793,19 @@ void DoFetch(const char* url_arg)
         return;
     }
 
-    if (!FetchPublishStatus(epoch, active_tab_id, p.scheme_https ? "connecting (TLS) " : "connecting ", p.host))
+    if (!FetchPublishStatus(epoch, active_tab_id, p.scheme_https ? "Connecting (TLS) " : "Connecting ", p.host))
         return;
 
-    u8* raw = static_cast<u8*>(mm::KMalloc(kHttpResponseCap));
+    u32 fetch_cap = kHtmlFetchCap;
+    u8* raw = static_cast<u8*>(mm::KMalloc(fetch_cap));
     if (raw == nullptr)
     {
-        KLOG_ERROR_V("apps/browser", "KMalloc failed for HTTP response buffer (cap)", kHttpResponseCap);
+        fetch_cap = kHttpResponseCap;
+        raw = static_cast<u8*>(mm::KMalloc(fetch_cap));
+    }
+    if (raw == nullptr)
+    {
+        KLOG_ERROR_V("apps/browser", "KMalloc failed for HTTP response buffer (cap)", fetch_cap);
         (void)FetchPublishStatus(epoch, active_tab_id, "OOM (heap exhausted)", nullptr);
         return;
     }
@@ -4271,51 +4815,60 @@ void DoFetch(const char* url_arg)
     bool truncated = false;
     char content_type[128] = {};
     char content_disp[256] = {};
+    char content_enc[64] = {};
     bool redirected = false;
     char final_url[kUrlCap] = {};
     priv::SpkiPin leaf_spki{};
     bool has_spki = false;
-    const FetchStatus st =
-        FetchUrl(url, FetchSite{initiator, /*top_level_nav=*/true}, raw, kHttpResponseCap, &got, &code, &truncated,
-                 /*injected=*/nullptr,
-                 /*injected_connect=*/nullptr, /*injected_connect_ctx=*/nullptr, content_type, sizeof(content_type),
-                 content_disp, sizeof(content_disp), &redirected, final_url, sizeof(final_url), &leaf_spki, &has_spki);
+    FetchErrorDetail err_detail{};
+    const FetchStatus st = FetchUrl(url, FetchSite{initiator, /*top_level_nav=*/true}, raw, fetch_cap, &got, &code,
+                                    &truncated, /*injected=*/nullptr, /*injected_connect=*/nullptr,
+                                    /*injected_connect_ctx=*/nullptr, content_type, sizeof(content_type), content_disp,
+                                    sizeof(content_disp), &redirected, final_url, sizeof(final_url), &leaf_spki,
+                                    &has_spki, content_enc, sizeof(content_enc), /*allow_truncate=*/true, &err_detail);
 
     if (st != FetchStatus::Ok)
     {
-        const char* fail_msg = "no response / HTTP error";
-        const char* fail_detail = nullptr;
+        const char* fail_msg = "HTTP error: ";
+        const char* fail_detail = err_detail.reason[0] != '\0' ? err_detail.reason : "no response";
+        const char* err_host = err_detail.host[0] != '\0' ? err_detail.host : p.host;
         switch (st)
         {
         case FetchStatus::BadUrl:
-            fail_msg = "bad URL";
+            fail_msg = "Bad URL";
+            fail_detail = nullptr;
             break;
         case FetchStatus::DnsFailed:
             fail_msg = "DNS resolve failed: ";
-            fail_detail = p.host;
+            fail_detail = err_host;
             break;
         case FetchStatus::ConnectFailed:
-            fail_msg = "TCP connect failed";
+            fail_msg = "TCP connect failed: ";
+            fail_detail = err_host;
             break;
         case FetchStatus::CertUntrusted:
-            fail_msg = "certificate not trusted (TLS verify failed)";
+            fail_msg = "TLS cert error: ";
+            fail_detail = err_detail.reason[0] != '\0' ? err_detail.reason : "certificate not trusted";
             break;
         case FetchStatus::TlsHandshakeFailed:
-            // The test-only trust store rejects real-internet leaves;
-            // surface that as the most likely cause.
-            fail_msg = "TLS failed / certificate not trusted";
+            fail_msg = "TLS failed: ";
+            fail_detail = err_detail.reason[0] != '\0' ? err_detail.reason : "handshake error";
             break;
         case FetchStatus::Oom:
             fail_msg = "OOM (heap exhausted)";
+            fail_detail = nullptr;
             break;
         case FetchStatus::HttpError:
         default:
             break;
         }
         mm::KFree(raw);
-        (void)FetchPublishStatus(epoch, active_tab_id, fail_msg, fail_detail);
+        (void)FetchPublishFailure(epoch, active_tab_id, fail_msg, fail_detail);
         return;
     }
+
+    // A server may send a compressed body despite Accept-Encoding: identity.
+    const bool decoded = DecodeFetchedBody(content_enc, truncated, fetch_cap, &raw, &got);
 
     // Everything the worker writes from here to the end of the navigation is
     // written under CompositorLock after re-checking the logout epoch (and the
@@ -4338,16 +4891,31 @@ void DoFetch(const char* url_arg)
     }
 
     g_state.status_code = code;
-    g_state.truncated = truncated;
     g_state.page_redirected = redirected;
     g_state.page_has_spki = has_spki;
     g_state.page_leaf_spki = leaf_spki;
 
     const char* effective_url = (final_url[0] != '\0') ? final_url : url;
-    if (redirected && final_url[0] != '\0')
+    g_pages.SetUrl(active_tab_id, effective_url);
+    if (final_url[0] != '\0')
     {
-        StrCopyCap(g_state.url, kUrlCap, effective_url);
-        g_state.url_len = StrLen(g_state.url);
+        // The bar shows the address that answered (a redirect target, or the
+        // same address in the form the server was asked for), all of it
+        // selected again when it has the keyboard, unless the user has typed
+        // something else there since: that text is theirs. The tab takes the
+        // landed address either way.
+        const bool editing = g_state.mode == Mode::UrlEdit;
+        if (!editing || StrEqI(g_state.url, url))
+        {
+            StrCopyCap(g_state.url, kUrlCap, effective_url);
+            g_state.url_len = StrLen(g_state.url);
+            if (editing)
+            {
+                duetos::apps::LineEdit& bar = UrlBar();
+                bar.first = 0;
+                bar.SelectAll();
+            }
+        }
         SyncActiveTabFromState(nullptr);
     }
 
@@ -4370,12 +4938,29 @@ void DoFetch(const char* url_arg)
     // Download path: an attachment-marked or non-text response is
     // SAVED to disk (raw bytes) instead of rendered. GAP: no resume,
     // no progress UI, no body-byte MIME sniffing — the decision is
-    // header-driven only, and the body is capped at kHttpResponseCap.
-    if (ShouldDownload(content_type, content_disp))
+    // header-driven only, and a file over kHtmlFetchCap is refused.
+    const FetchBodyAction action = DecideFetchBody(FetchBodyFacts{
+        ShouldDownload(content_type, content_disp), code >= 200u && code < 300u, truncated, /*undecodable=*/!decoded});
+    if (action != FetchBodyAction::Render)
     {
-        if (!(code >= 200u && code < 300u))
+        if (action == FetchBodyAction::SkipDownloadStatus)
         {
             StatusSet("download skipped (non-2xx response)");
+        }
+        else if (action == FetchBodyAction::RefuseUndecodable)
+        {
+            StatusSet("Unsupported or damaged compressed page");
+        }
+        else if (action == FetchBodyAction::RefuseTruncatedDownload)
+        {
+            StatusSet(fetch_cap == kHtmlFetchCap ? "Download too large (limit 384 KiB)"
+                                                 : "Download too large (limit 64 KiB)");
+        }
+        if (action != FetchBodyAction::Download)
+        {
+            // A refusal is how this load went, so the failure page names it;
+            // without the flag the tab would show an empty start page.
+            g_state.last_fetch_failed = true;
             SaveActiveTabRuntime(active_tab_id);
             duetos::drivers::video::CompositorUnlock();
             mm::KFree(raw);
@@ -4387,6 +4972,12 @@ void DoFetch(const char* url_arg)
         char filename[68]; // room for long filenames (stem 52 + '.' + ext 12 + NUL)
         DeriveDownloadFilename(effective_url, content_type, content_disp, dl_index, filename, sizeof(filename));
         const bool queued = QueueDownloadConfirm(raw, got, filename, epoch, effective_url);
+        if (!queued)
+        {
+            // The failure page says why too: the reason is in the notice band.
+            g_state.last_fetch_failed = true;
+            StatusSet(g_notice);
+        }
         if (!is_history_replay)
             HistoryPush(effective_url);
         SaveActiveTabRuntime(active_tab_id);
@@ -4396,8 +4987,8 @@ void DoFetch(const char* url_arg)
         return;
     }
 
-    // Keep the RAW HTML in g_state.body so Save writes the actual page
-    // source, and render the page through the full pipeline (parse ->
+    // Keep the RAW HTML in the tab's page record so Save and the Assistant
+    // read the actual page source, and render the page through the full pipeline (parse ->
     // style -> script -> layout -> display list) for DrawBody to paint.
     //
     // Publish under CompositorLock: RenderPage rewrites g_state's page fields
@@ -4409,37 +5000,51 @@ void DoFetch(const char* url_arg)
     // are queued for the browser-img worker (ImagePrewarm::Queue).
     // (The lock and epoch / stop checks were taken once above and are still
     // held, so there is no unlocked gap between the checks and this publish.)
+    bool rendered_ok = false;
     {
-        u32 keep = got;
-        if (keep >= kBodyCap)
-            keep = kBodyCap - 1;
-        for (u32 i = 0; i < keep; ++i)
-            g_state.body[i] = static_cast<char>(raw[i]);
-        g_state.body[keep] = '\0';
-        g_state.body_len = keep;
+        // Log lines name the site only (UrlOriginForLog): a path, query or
+        // fragment can carry a session token or a reset code.
+        char log_origin[kUrlCap];
+        UrlOriginForLog(effective_url, log_origin, sizeof(log_origin));
+        if (!g_pages.SetSource(active_tab_id, raw, got, truncated ? fetch_cap / 1024u : 0u))
+            KLOG_WARN_S("apps/browser", "no memory to keep the page source", "site", log_origin);
 
         // Viewport width for layout: the window content width minus the
         // scrollbar gutter; clamped to the canvas width. DrawBody re-lays
         // nothing — it paints this display list at the live scroll offset.
+        // Pass the full heap-fetched HTML buffer (up to 384 KiB) to RenderPage
+        // so large modern pages (GitHub, Wikipedia, Google) parse past their
+        // <head> styles/scripts into <body> without growing static BSS RAM.
         const u32 vw = (g_state.render_viewport_w != 0) ? g_state.render_viewport_w : 640;
-        RenderPage(g_state.body, g_state.body_len, effective_url, vw, ImagePrewarm::Queue);
+        RenderPage(reinterpret_cast<const char*>(raw), got, effective_url, vw, ImagePrewarm::Queue);
         if (!FetchEpochCurrentLocked(epoch))
         {
             duetos::drivers::video::CompositorUnlock();
             mm::KFree(raw);
             return;
         }
+        rendered_ok = g_state.render_ready && g_state.render_dl != nullptr;
+        if (!rendered_ok)
+        {
+            g_state.last_fetch_failed = true;
+            StatusSet("Page too complex or large to render");
+            SaveActiveTabRuntime(active_tab_id);
+            KLOG_WARN_S("apps/browser", "RenderPage produced no display list", "site", log_origin);
+        }
     }
     duetos::drivers::video::CompositorUnlock();
 
     mm::KFree(raw);
+
+    if (!rendered_ok)
+        return;
 
     // Fetch and decode live 16x16 favicon (<link rel="icon"> or fallback
     // /favicon.ico) on the fetch worker thread (never under CompositorLock).
     FetchAndStoreActiveTabFavicon(epoch, effective_url);
 
     char status_buf[kStatusCap];
-    FormatHttpStatus(status_buf, sizeof(status_buf), code, truncated);
+    FormatHttpStatus(status_buf, sizeof(status_buf), code, truncated, fetch_cap / 1024u);
     FetchPublishLanded(epoch, active_tab_id, effective_url, status_buf, is_history_replay);
 }
 
@@ -4455,7 +5060,8 @@ bool FetchFaviconPrepareLocked(u32 epoch, const char* page_url, u32* target_idx,
     *target_idx = g_tabs.active;
     g_tabs.ClearTabFavicon(*target_idx);
     char rel_href[kUrlCap] = {};
-    if (g_state.body_len > 0u && FaviconExtractLinkHref(g_state.body, g_state.body_len, rel_href, sizeof(rel_href)))
+    const PageSource* page = g_pages.Find(ActiveTabHandleId());
+    if (page != nullptr && page->len > 0u && FaviconExtractLinkHref(page->bytes, page->len, rel_href, sizeof(rel_href)))
     {
         ResolveUrl(page_url, rel_href, icon_url, icon_cap);
     }
@@ -4521,6 +5127,49 @@ void FetchAndStoreActiveTabFavicon(u32 epoch, const char* page_url)
 // DrawFn). RefreshUrlBarText composes the URL bar text from
 // g_state.url + the mode-driven '_' caret each frame.
 
+// Chrome text, bounded. The framebuffer has no clip rectangle, so a string
+// longer than its box would run over the window edge onto the desktop: every
+// console-font string the browser draws is cut to its cells first
+// (apps/browser/text_fit.h). `right` / `bottom` are the first pixels the text
+// may not touch.
+constexpr u32 kChromeLineCap = 128U; // cells; wider boxes elide at this
+
+// One line at (x, y), elided with ".." before `right`.
+void DrawTextFit(u32 x, u32 y, const char* s, u32 right, u32 bottom, u32 fg, u32 bg)
+{
+    if (y + duetos::drivers::video::kGlyphHeight > bottom)
+        return;
+    char line[kChromeLineCap];
+    if (FitText(s, CellsBetween(x, right), line, sizeof(line)) > 0)
+        FramebufferDrawString(x, y, line, fg, bg);
+}
+
+// A block at (x, y): wrapped before `right` (a URL breaks mid-run), at most
+// `maxLines` lines `lineH` apart, the last one elided when text is left over.
+// Returns the y below the last line drawn.
+u32 DrawTextWrapped(u32 x, u32 y, const char* s, u32 right, u32 bottom, u32 maxLines, u32 lineH, u32 fg, u32 bg)
+{
+    const u32 cells = CellsBetween(x, right);
+    u32 pos = 0;
+    for (u32 n = 0; n < maxLines && s[pos] != '\0' && y + duetos::drivers::video::kGlyphHeight <= bottom; ++n)
+    {
+        char line[kChromeLineCap];
+        u32 next = pos;
+        if (n + 1 == maxLines)
+            FitText(s + pos, cells, line, sizeof(line));
+        else
+            next = WrapNextLine(s, pos, cells, line, sizeof(line));
+        if (line[0] == '\0')
+            break;
+        FramebufferDrawString(x, y, line, fg, bg);
+        y += lineH;
+        if (next == pos)
+            break;
+        pos = next;
+    }
+    return y;
+}
+
 void DrawBody(u32 cx, u32 cy, u32 cw, u32 ch, u32 fg, u32 bg)
 {
     // DrawBody now receives the reflowed content rect (below tab strip /
@@ -4543,21 +5192,36 @@ void DrawBody(u32 cx, u32 cy, u32 cw, u32 ch, u32 fg, u32 bg)
 
     if (!g_state.render_ready || g_state.render_dl == nullptr)
     {
-        if (g_state.last_fetch_failed)
+        // Text stays inside the body band: 8 px short of its right edge
+        // and above the footer.
+        const u32 text_right = (cw > 16u) ? cx + cw - 8u : cx;
+        const u32 text_bottom = cy + top_reserved + view_h;
+        constexpr u32 kLineH = 14u;
+        if (g_state.fetch_in_flight)
+        {
+            const u32 lx = cx + 8;
+            u32 ly = cy + top_reserved + 8;
+            DrawTextFit(lx, ly, "Loading...", text_right, text_bottom, fg, bg);
+            ly = DrawTextWrapped(lx, ly + 18, ActiveTabAddress(), text_right, text_bottom, 4u, kLineH, fg, bg);
+            DrawTextWrapped(lx, ly + 4, g_state.status, text_right, text_bottom, 3u, kLineH, fg, bg);
+        }
+        else if (g_state.last_fetch_failed)
         {
             // Clear, in-page failure state instead of a blank "(no content)"
             // or a silent revert to the start page. g_state.status already
-            // carries the specific reason (DNS / TCP / TLS-cert / HTTP).
+            // carries the specific reason (DNS / TCP / TLS-cert / HTTP). The
+            // address is wrapped: it can be far longer than the window is wide.
             const u32 ex = cx + 8;
-            const u32 ey = cy + top_reserved + 8;
-            FramebufferDrawString(ex, ey, "Couldn't load this page", fg, bg);
-            FramebufferDrawString(ex, ey + 18, g_state.url, fg, bg);
-            FramebufferDrawString(ex, ey + 36, g_state.status, fg, bg);
-            FramebufferDrawString(ex, ey + 60, "Edit the address bar to try another site.", fg, bg);
+            u32 ey = cy + top_reserved + 8;
+            DrawTextFit(ex, ey, "Couldn't load this page", text_right, text_bottom, fg, bg);
+            ey = DrawTextWrapped(ex, ey + 18, ActiveTabAddress(), text_right, text_bottom, 4u, kLineH, fg, bg);
+            ey = DrawTextWrapped(ex, ey + 4, g_state.status, text_right, text_bottom, 3u, kLineH, fg, bg);
+            DrawTextWrapped(ex, ey + 10, "Press R to retry, or edit the address bar to try another site.", text_right,
+                            text_bottom, 3u, kLineH, fg, bg);
         }
         else
         {
-            FramebufferDrawString(cx + 4, cy + top_reserved + 4, "(no content)", fg, bg);
+            DrawTextFit(cx + 4, cy + top_reserved + 4, "(no content)", text_right, text_bottom, fg, bg);
         }
         duetos::drivers::video::WindowScrollbarSurface s{};
         s.present = false;
@@ -4586,8 +5250,9 @@ void DrawBody(u32 cx, u32 cy, u32 cw, u32 ch, u32 fg, u32 bg)
     pm.glyphH = 16;
     pm.baseFontPx = 16;
 
-    // Background = the browser client tone (0xRRGGBBAA, opaque).
-    const u32 bg_rgba = (bg << 8) | 0xFFu;
+    // Background = the page's own canvas colour (0xRRGGBBAA, opaque), never
+    // the browser's window tone: the engine's default text is black.
+    const u32 bg_rgba = (g_state.render_canvas_rgb << 8) | 0xFFu;
     // Lookup-only provider: DrawBody runs under CompositorLock.
     duetos::web::PaintToWindow(*g_state.render_dl, g_canvas, canvas_w, canvas_h, g_state.scroll_y, pm, ImageLookupFn,
                                nullptr, cx, cy + top_reserved, bg_rgba);
@@ -4658,35 +5323,67 @@ void DrawBody(u32 cx, u32 cy, u32 cw, u32 ch, u32 fg, u32 bg)
     }
 }
 
-void DrawList(u32 cx, u32 cy, u32 cw, u32 ch, const char* title, char list[][kUrlCap], u32 count, u32 fg, u32 dim,
-              u32 bg)
+// The full-pane History / Bookmarks list: how many whole rows fit between its
+// title and the footer of the content pane, and which entry is in the first of
+// them (the selected one stays in view). The painter and the double-click share
+// both, so only a row on screen can be hit.
+u32 ListVisibleRows(const Rect& content)
+{
+    const u32 used = kListTitleH + kFooterH;
+    return (content.h > used) ? (content.h - used) / kRowH : 0;
+}
+
+u32 ListFirstRow(u32 count, u32 visible)
+{
+    if (visible == 0 || count <= visible || g_state.list_selection < visible)
+        return 0;
+    return g_state.list_selection - (visible - 1);
+}
+
+void DrawList(const Rect& content, const char* title, char list[][kUrlCap], u32 count, u32 fg, u32 dim, u32 bg)
 {
     const auto pal = ActiveBrowserPalette();
-    FramebufferDrawString(cx + 4, cy + 4, title, fg, bg);
+    const u32 right = (content.w > 8u) ? content.x + content.w - 4u : content.x;
+    const u32 bottom = content.y + ((content.h > kFooterH) ? content.h - kFooterH : 0);
+    const u32 tx = content.x + 4;
+    DrawTextFit(tx, content.y + 4, title, right, bottom, fg, bg);
+    // A page can load under the open list (F5): what the load is doing goes
+    // into the footer, the list stays, because it still takes the keys.
+    if (g_state.fetch_in_flight)
+        DrawTextFit(tx, bottom + 2, g_state.status, right, content.y + content.h, dim, bg);
+    const u32 top = content.y + kListTitleH;
     if (count == 0)
     {
-        FramebufferDrawString(cx + 4, cy + 4 + kRowH * 2, "(empty)", dim, bg);
+        DrawTextFit(tx, top, "(empty)", right, bottom, dim, bg);
         return;
     }
-    const u32 top = cy + 4 + kRowH * 2;
-    const u32 max_rows = (ch > (top - cy) + kRowH) ? (ch - (top - cy)) / kRowH : 0;
-    u32 first = 0;
-    if (count > max_rows && g_state.list_selection >= max_rows)
-        first = g_state.list_selection - (max_rows - 1);
-    for (u32 i = 0; i < max_rows && first + i < count; ++i)
+    const u32 visible = ListVisibleRows(content);
+    const u32 first = ListFirstRow(count, visible);
+    for (u32 i = 0; i < visible && first + i < count; ++i)
     {
         const u32 idx = first + i;
         const u32 y = top + i * kRowH;
         if (idx == g_state.list_selection)
         {
-            FramebufferFillRect(cx, y, cw, kRowH, pal.row_sel);
-            FramebufferDrawString(cx + 4, y + 1, list[idx], pal.ink_bright, pal.row_sel);
+            FramebufferFillRect(content.x, y, content.w, kRowH, pal.row_sel);
+            DrawTextFit(tx, y + 1, list[idx], right, bottom, pal.ink_bright, pal.row_sel);
         }
         else
         {
-            FramebufferDrawString(cx + 4, y + 1, list[idx], fg, bg);
+            DrawTextFit(tx, y + 1, list[idx], right, bottom, fg, bg);
         }
     }
+}
+
+// The outcome of the user's last action, in the band DrawBody and DrawList
+// keep free at the bottom of the pane (the start page has nothing there).
+void DrawNotice(const Rect& content, u32 fg, u32 bg)
+{
+    if (g_notice[0] == '\0' || content.w < 16u || content.h < kFooterH)
+        return;
+    const u32 y = content.y + content.h - kFooterH;
+    FramebufferFillRect(content.x, y, content.w, kFooterH, bg);
+    DrawTextFit(content.x + 4u, y + 2u, g_notice, content.x + content.w - 4u, content.y + content.h, fg, bg);
 }
 
 // ---------------------------------------------------------------
@@ -4785,7 +5482,10 @@ bool UrlOnArmedOriginLexical(const char* url)
 // The CURRENT live page's privileged-origin status (full predicate).
 bool CurrentUrlIsPrivilegedOrigin()
 {
-    return PageIsPrivilegedOrigin(g_state.url, g_state.page_redirected, g_state.page_has_spki, g_state.page_leaf_spki);
+    // The tab's own address: text typed into the address bar must never make
+    // the page under it count as the privileged origin.
+    return PageIsPrivilegedOrigin(ActiveTabAddress(), g_state.page_redirected, g_state.page_has_spki,
+                                  g_state.page_leaf_spki);
 }
 
 // Chrome predicate: should the chrome render its crimson armed state?
@@ -4839,8 +5539,8 @@ void PrivBindingTeardownCurrent() {}
 void PrivArm()
 {
     duetos::u16 policyCaps = 0;
-    const duetos::i32 match = PageMatchPrivilegedOrigin(g_state.url, g_state.page_redirected, g_state.page_has_spki,
-                                                        g_state.page_leaf_spki, &policyCaps);
+    const duetos::i32 match = PageMatchPrivilegedOrigin(ActiveTabAddress(), g_state.page_redirected,
+                                                        g_state.page_has_spki, g_state.page_leaf_spki, &policyCaps);
     duetos::security::privilege::CapSet scope = duetos::security::privilege::DefaultArmScope();
     scope.bits = static_cast<duetos::u16>(scope.bits & ((match >= 0) ? policyCaps : 0u));
     ++g_priv_epoch;
@@ -5103,30 +5803,9 @@ void DrawGlyphDockToggle(i32 cx, i32 cy, bool docked, u32 rgb, u32 bg)
 // truncated) so text inside tabs and pills never spills past its container.
 void DrawClippedString(u32 x, u32 y, const char* s, u32 max_chars, u32 fg, u32 bg)
 {
-    if (s == nullptr || max_chars == 0)
-        return;
     char buf[96];
-    const u32 cap = (max_chars < sizeof(buf) - 1U) ? max_chars : (sizeof(buf) - 1U);
-    const u32 len = StrLen(s);
-    if (len <= cap)
-    {
-        FramebufferDrawString(x, y, s, fg, bg);
-        return;
-    }
-    const u32 copy = (cap >= 3U) ? (cap - 2U) : cap;
-    for (u32 i = 0; i < copy; ++i)
-        buf[i] = s[i];
-    if (cap >= 3U)
-    {
-        buf[copy] = '.';
-        buf[copy + 1] = '.';
-        buf[copy + 2] = '\0';
-    }
-    else
-    {
-        buf[copy] = '\0';
-    }
-    FramebufferDrawString(x, y, buf, fg, bg);
+    if (FitText(s, max_chars, buf, sizeof(buf)) > 0)
+        FramebufferDrawString(x, y, buf, fg, bg);
 }
 
 // Dedicated Home button carved cleanly from the left edge of Omnibox::PillRect
@@ -5322,7 +6001,9 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
         // Reload is live when there is a page to reload; while a navigation
         // is in flight it is the stop X (ClickReload stops the fetch).
         const bool canReload = g_state.fetch_in_flight || g_state.history_idx != 0;
-        const bool enabled = (i == 0) ? canBack : ((i == 1) ? canFwd : canReload);
+        // A load that failed is not in the history; Reload retries it.
+        const bool canRetry = g_state.last_fetch_failed && ActiveTabAddress()[0] != '\0';
+        const bool enabled = (i == 0) ? canBack : ((i == 1) ? canFwd : (canReload || canRetry));
         const bool hov = enabled && g_hover_omni.kind == OmniHitKind::Nav && g_hover_omni.navIndex == i;
         if (hov)
             duetos::drivers::video::FramebufferFillRoundRect(r.x, pillY, r.w, pillH, tokens::kRadBtn, pal.panel);
@@ -5375,7 +6056,7 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
 
     // Left-hand security/origin indicator inside the omnibox pill.
     const bool hasUrl = (g_state.url[0] != '\0');
-    const bool isHttps = hasUrl && ParseUrl(g_state.url).scheme_https;
+    const bool isHttps = BarNamesSecurePage();
     const i32 iconX = static_cast<i32>(pill.x + 14U);
     if (armed)
         DrawGlyphShieldAlert(iconX, midY, 0x00FFFFFFU, pillBg);
@@ -5384,7 +6065,7 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
     else
         DrawGlyphGlobe(iconX, midY, urlFocused ? pal.accent_teal : pal.ink_dim);
 
-    const u32 textX = pill.x + 28U;
+    const u32 textX = pill.x + kPillTextInset;
     const bool showArm = PrivArmAffordanceVisible();
     const Rect armChip = showArm ? PrivArmChipRect(pill, pillY, pillH) : Rect{0, 0, 0, 0};
     const u32 textRight = showArm ? ((armChip.x > 6U) ? armChip.x - 6U : pill.x + pill.w)
@@ -5396,20 +6077,46 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
 
     if (urlFocused)
     {
-        // Tail-scroll so the caret and most-recently-typed characters stay visible.
-        const u32 ulen = g_state.url_len;
-        const u32 visCap = (maxChars > 1U) ? (maxChars - 1U) : maxChars;
-        const u32 start = (ulen > visCap) ? (ulen - visCap) : 0U;
-        const char* slice = g_state.url + start;
-        const u32 sliceLen = ulen - start;
-        if (sliceLen > 0)
-            FramebufferDrawString(textX, textY, slice, urlFg, pillBg);
-        else if (maxChars > 0)
-            DrawClippedString(textX, textY, "Type a URL or search...", maxChars, pal.ink_dim, pillBg);
-        const u32 caretX = textX + sliceLen * 8U + 1U;
-        if (caretX + 2U <= textRight)
-            FramebufferFillRect(caretX, pillY + 6U, 2U, (pillH > 12U) ? (pillH - 12U) : pillH,
-                                armed ? 0x00FFFFFFU : pal.accent_teal);
+        // The edit view: text from the bar's scroll position, the selection
+        // on a highlight, and the caret at its real place (kept in view).
+        duetos::apps::LineEdit& bar = UrlBar();
+        bar.ScrollToCaret(maxChars);
+        const u32 caretH = (pillH > 12U) ? (pillH - 12U) : pillH;
+        const u32 shown = (bar.len - bar.first < maxChars) ? (bar.len - bar.first) : maxChars;
+        if (bar.len == 0)
+        {
+            if (maxChars > 1U)
+                DrawClippedString(textX + 4U, textY, "Type a URL or search...", maxChars - 1U, pal.ink_dim, pillBg);
+        }
+        else if (shown > 0)
+        {
+            // Three runs: before, inside and after the selection.
+            const u32 end = bar.first + shown;
+            const u32 selA = (bar.SelStart() < bar.first) ? bar.first : ((bar.SelStart() > end) ? end : bar.SelStart());
+            const u32 selB = (bar.SelEnd() < bar.first) ? bar.first : ((bar.SelEnd() > end) ? end : bar.SelEnd());
+            const u32 selBg = armed ? 0x00FFFFFFU : pal.accent_teal;
+            const u32 selFg = armed ? pal.accent_danger : pal.canvas;
+            const u32 edges[4] = {bar.first, selA, selB, end};
+            for (u32 run = 0; run < 3U; ++run)
+            {
+                const u32 from = edges[run];
+                const u32 count = edges[run + 1U] - from;
+                if (count == 0)
+                    continue;
+                char piece[kUrlCap];
+                for (u32 i = 0; i < count; ++i)
+                    piece[i] = bar.text[from + i];
+                piece[count] = '\0';
+                const u32 px = textX + (from - bar.first) * 8U;
+                const bool selected = (run == 1U);
+                if (selected)
+                    FramebufferFillRect(px, pillY + 6U, count * 8U, caretH, selBg);
+                FramebufferDrawString(px, textY, piece, selected ? selFg : urlFg, selected ? selBg : pillBg);
+            }
+        }
+        const u32 caretX = textX + (bar.caret - bar.first) * 8U;
+        if (!bar.HasSelection() && caretX + 2U <= textRight)
+            FramebufferFillRect(caretX, pillY + 6U, 2U, caretH, armed ? 0x00FFFFFFU : pal.accent_teal);
     }
     else
     {
@@ -5484,8 +6191,9 @@ void DrawPrivRibbon(u32 cx, u32 cy, u32 cw)
     char ribbon[160];
     StrCopyCap(ribbon, sizeof(ribbon), "[!] PRIVILEGED SYSTEM ACCESS ARMED - ");
     StrAppend(ribbon, sizeof(ribbon), g_priv_bind.origin);
-    FramebufferDrawString(cx + 10U, cy + kPrivRibbonH / 2U - 4U, ribbon, 0x00FFFFFFU, pal.accent_danger);
     const Rect db = PrivDisarmBtnRect(cx, cy, cw);
+    DrawTextFit(cx + 10U, cy + kPrivRibbonH / 2U - 4U, ribbon, (db.x > 8U) ? db.x - 8U : cx, cy + kPrivRibbonH,
+                0x00FFFFFFU, pal.accent_danger);
     duetos::drivers::video::FramebufferFillRoundRect(db.x, db.y, db.w, db.h, tokens::kRadBtn, 0x00FFFFFFU);
     FramebufferDrawString(db.x + 8U, db.y + db.h / 2U - 4U, "Disarm", pal.accent_danger, 0x00FFFFFFU);
 }
@@ -5524,25 +6232,9 @@ u32 DrawWrappedLines(u32 x, u32 y, const char* text, u32 maxChars, u32 maxLines,
     u32 pos = 0;
     for (u32 n = 0; n < maxLines && text[pos] != '\0'; ++n)
     {
-        u32 len = 0;
-        while (len < maxChars && text[pos + len] != '\0')
-            ++len;
-        if (text[pos + len] != '\0')
-        {
-            u32 brk = len;
-            while (brk > 0U && text[pos + brk] != ' ')
-                --brk;
-            if (brk > 0U)
-                len = brk;
-        }
-        for (u32 i = 0; i < len; ++i)
-            line[i] = text[pos + i];
-        line[len] = '\0';
+        pos = WrapNextLine(text, pos, maxChars, line, sizeof(line));
         FramebufferDrawString(x, y, line, fg, bg);
         y += kLineH;
-        pos += len;
-        while (text[pos] == ' ')
-            ++pos;
     }
     return y;
 }
@@ -5565,8 +6257,8 @@ bool PrivConfirmDescribe(char* origin, u32 originCap, char* words, u32 wordsCap)
 void PrivConfirmOpen()
 {
     duetos::u16 policyBindings = 0;
-    const duetos::i32 match = PageMatchPrivilegedOrigin(g_state.url, g_state.page_redirected, g_state.page_has_spki,
-                                                        g_state.page_leaf_spki, &policyBindings);
+    const duetos::i32 match = PageMatchPrivilegedOrigin(ActiveTabAddress(), g_state.page_redirected,
+                                                        g_state.page_has_spki, g_state.page_leaf_spki, &policyBindings);
     if (match < 0)
         return;
     g_priv_confirm_idx = match;
@@ -5623,34 +6315,15 @@ bool ShowStartPage()
 {
     // A failed navigation is NOT the start-page state — show the in-page
     // error (DrawBody) instead of silently reverting to the search tiles.
-    return (g_state.mode == Mode::View || g_state.mode == Mode::UrlEdit) && !g_state.fetch_in_flight &&
-           !g_state.render_ready && !g_state.last_fetch_failed;
+    return (g_state.mode == Mode::View || g_state.mode == Mode::UrlEdit || g_state.mode == Mode::AssistantEdit) &&
+           !g_state.fetch_in_flight && !g_state.render_ready && !g_state.last_fetch_failed;
 }
 
-// Render the new-tab start page (wordmark + Ask/URL prompt + tile row) into
-// the content rect, dynamically adapting to Aurora Dark and Aurora Light.
+// Render the new-tab start page (wordmark + Ask/URL prompt + quick-ask chips +
+// shortcut tiles) via PaintStartPage with full theme palette cohesion.
 void DrawStartPage(const Rect& content)
 {
-    const auto pal = ActiveBrowserPalette();
-    FramebufferFillRect(content.x, content.y, content.w, content.h, pal.canvas);
-    const Rect wm = g_startpage.WordmarkRect(content);
-    FramebufferDrawString(wm.x + 52U, wm.y + 8U, "DuetOS", pal.ink, pal.canvas);
-    const Rect pr = g_startpage.PromptRect(content);
-    duetos::drivers::video::FramebufferFillRoundRect(pr.x, pr.y, pr.w, pr.h, tokens::kRadPill, pal.prompt_bg);
-    duetos::drivers::video::FramebufferDrawRoundRect(pr.x, pr.y, pr.w, pr.h, tokens::kRadPill, pal.accent_teal);
-    DrawGlyphSpark(static_cast<i32>(pr.x + 18U), static_cast<i32>(pr.y + pr.h / 2U), pal.accent_teal);
-    FramebufferDrawString(pr.x + 30U, pr.y + pr.h / 2U - 4U, "Ask anything, or type a URL", pal.ink_mute,
-                          pal.prompt_bg);
-    for (u32 i = 0; i < g_startpage.tileCount; ++i)
-    {
-        const Rect t = g_startpage.TileRect(i, content);
-        duetos::drivers::video::FramebufferFillRoundRect(t.x, t.y, t.w, t.h, tokens::kRadTile, pal.panel);
-        if (pal.light)
-            duetos::drivers::video::FramebufferDrawRoundRect(t.x, t.y, t.w, t.h, tokens::kRadTile, pal.border);
-        duetos::drivers::video::FramebufferFillRoundRect(t.x + t.w / 2U - 8U, t.y + 12U, 16U, 16U, 4U,
-                                                         g_startpage.TileAccentForPalette(i, pal));
-        FramebufferDrawString(t.x + 6U, t.y + t.h - 12U, g_startpage.tiles[i].label, pal.ink_mute, pal.panel);
-    }
+    PaintStartPage(g_startpage, content, ActiveBrowserPalette(), g_hover_start);
 }
 
 u32 LibraryCurrentItemCount()
@@ -5701,11 +6374,10 @@ void DrawDockFrameHeader(const DockSurface& s, const char* title, const Rect& bo
     FramebufferFillRect(r.x, r.y, r.w, 1U, pal.accent_teal); // top accent
 
     const Rect hdr = s.HeaderRect(body);
-    if (hdr.w == 0U || hdr.h == 0U)
-        return;
-    FramebufferFillRect(hdr.x + 1U, hdr.y, (hdr.w > 2U) ? (hdr.w - 2U) : hdr.w, hdr.h, pal.panel_hi);
-    if (hdr.h >= 2U)
-        FramebufferFillRect(hdr.x + 1U, hdr.y + hdr.h - 1U, (hdr.w > 2U) ? (hdr.w - 2U) : hdr.w, 1U, pal.border);
+    if (hdr.w < 8U || hdr.h < 12U)
+        return; // no room for the title and the buttons
+    FramebufferFillRect(hdr.x + 1U, hdr.y, hdr.w - 2U, hdr.h, pal.panel_hi);
+    FramebufferFillRect(hdr.x + 1U, hdr.y + hdr.h - 1U, hdr.w - 2U, 1U, pal.border);
 
     const Rect toggleBtn = s.DockToggleBtnRect(body);
     const Rect closeBtn = s.CloseBtnRect(body);
@@ -5739,26 +6411,6 @@ void DrawDockFrameHeader(const DockSurface& s, const char* title, const Rect& bo
         DrawGlyphCloseX(static_cast<i32>(closeBtn.x + closeBtn.w / 2U), static_cast<i32>(closeBtn.y + closeBtn.h / 2U),
                         3, hovClose ? 0x00FFFFFFU : pal.ink_mute);
     }
-}
-
-// Render the Assistant dockable surface over the content.
-void DrawDockSurface(const DockSurface& s, const char* title, const Rect& body, const char* bodyText,
-                     const char* inputLine, const tokens::BrowserPalette& pal, DockHeaderHit hover_hdr)
-{
-    if (s.mode == DockMode::Hidden)
-        return;
-    DrawDockSnapGhost(s, body, pal);
-    const Rect r = s.SurfaceRect(body);
-    if (r.w == 0U || r.h == 0U)
-        return;
-    DrawDockFrameHeader(s, title, body, pal, hover_hdr);
-    const u32 hH = kDockHeaderH;
-    const u32 textX = r.x + 8U;
-    const u32 maxChars = (r.w > 16U) ? (r.w - 16U) / 8U : 0U;
-    if (maxChars > 0U && r.h > hH + 18U)
-        DrawClippedString(textX, r.y + hH + 10U, bodyText, maxChars, pal.ink_mute, pal.panel);
-    if (inputLine != nullptr && maxChars > 0U && r.h > hH + 34U)
-        DrawClippedString(textX, r.y + hH + 26U, inputLine, maxChars, pal.accent_teal, pal.panel);
 }
 
 // Render the interactive Library dock surface with clickable Bookmarks, History,
@@ -5891,33 +6543,191 @@ void DrawLibrarySurface(const Rect& body, const tokens::BrowserPalette& pal)
     }
 }
 
-// Route a press to a generic visible dock surface (Assistant): close button
-// dismisses, dock/float button toggles Floating <-> Docked Right, header drag
-// begins edge-snap drag. Returns true if consumed.
-bool HandleDockClick(DockSurface& s, const Rect& body, u32 cx, u32 cy, bool is_assistant)
+void SubmitAssistantAction(const char* promptOrNull);
+
+AssistantPageContext BuildAssistantPageContext(AssistantLinkItem* outLinks, u32 linkCap)
 {
-    const DockHeaderHit hh = s.HitTestSurface(body, cx, cy);
-    if (hh == DockHeaderHit::None)
+    AssistantPageContext ctx{};
+    ctx.onStartPage = ShowStartPage();
+    ctx.fetchInFlight = g_state.fetch_in_flight;
+    ctx.lastFetchFailed = g_state.last_fetch_failed;
+    ctx.renderReady = g_state.render_ready;
+    // The tab's committed page, not the URL bar (which may hold half-typed text).
+    // GAP: the source as fetched, not the script-modified DOM -- revisit if pages that build their text in JS matter.
+    const PageSource* page = g_pages.Find(ActiveTabHandleId());
+    const char* url = (page != nullptr) ? page->url : "";
+    ctx.truncated = page != nullptr && page->truncatedKib > 0u;
+    ctx.truncatedKib = (page != nullptr) ? page->truncatedKib : 0u;
+    ctx.url = url;
+    ctx.title = (g_tabs.active < g_tabs.count) ? g_tabs.tabs[g_tabs.active].title : "";
+    ctx.status = g_state.status;
+    ctx.statusCode = g_state.status_code;
+    ctx.isHttps = url[0] == 'h' && url[1] == 't' && url[2] == 't' && url[3] == 'p' && url[4] == 's' && url[5] == ':';
+    ctx.privArmed = PrivShouldRenderArmed();
+    ctx.remoteConfigured = AssistantRemoteIsConfigured();
+
+    // CONCURRENCY: DoFetch / RenderPage own the page record and g_state.link_rects
+    // while fetch_in_flight is true. Only read them when !fetch_in_flight.
+    if (!g_state.fetch_in_flight)
+    {
+        if (page != nullptr && page->len > 0U)
+        {
+            ctx.html = page->bytes;
+            ctx.htmlLen = page->len;
+        }
+        ctx.linkCount = g_state.link_count;
+        if (outLinks != nullptr && linkCap > 0U)
+        {
+            u32 n = 0U;
+            for (u32 i = 0U; i < g_state.link_count && n < linkCap; ++i)
+            {
+                if (g_state.link_rects[i].href[0] == '\0')
+                    continue;
+                // Deduplicate consecutive identical hrefs from multi-line anchors.
+                if (n > 0U)
+                {
+                    const char* prev = outLinks[n - 1U].href;
+                    const char* cur = g_state.link_rects[i].href;
+                    bool same = true;
+                    for (u32 k = 0U;; ++k)
+                    {
+                        if (prev[k] != cur[k])
+                        {
+                            same = false;
+                            break;
+                        }
+                        if (prev[k] == '\0')
+                            break;
+                    }
+                    if (same)
+                        continue;
+                }
+                outLinks[n].label = nullptr;
+                outLinks[n].href = g_state.link_rects[i].href;
+                ++n;
+            }
+            ctx.links = outLinks;
+            ctx.linkItemsCount = n;
+        }
+    }
+    return ctx;
+}
+
+// What a press at (cx, cy) inside the client area lands on, in the order
+// BrowserMouseInput routes it: the modal dialog takes every press, a panel
+// covers the pane, and a row of a list counts only where one is painted.
+PressSpot PressSpotAt(u32 cx, u32 cy)
+{
+    u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
+    if (!BrowserClientRect(&client_x, &client_y, &client_w, &client_h))
+        return PressSpot{};
+    if (g_priv_confirm)
+        return PressSpot{PressTarget::ArmDialog, 0U};
+    const u32 bars = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH;
+    // Nothing covers the bars, and a press acts on the control that is there
+    // now: pressing a tab's X twice closes two tabs, because the next one slides
+    // under the pointer, as in other browsers.
+    if (cy < client_y + bars)
+        return PressSpot{PressTarget::Bars, 0U};
+    const u32 top_band = bars + PrivRibbonH();
+    if (cy < client_y + top_band)
+        return PressSpot{PressTarget::Ribbon, 0U};
+    const Rect body{client_x, client_y + top_band, client_w, (client_h > top_band) ? client_h - top_band : 0U};
+    if (g_library.SurfaceRect(body).Contains(cx, cy))
+        return PressSpot{PressTarget::Library, 0U};
+    if (g_assistant.SurfaceRect(body).Contains(cx, cy))
+        return PressSpot{PressTarget::Assistant, 0U};
+    if (g_state.mode == Mode::History || g_state.mode == Mode::Bookmarks)
+    {
+        const bool history = g_state.mode == Mode::History;
+        const u32 count = history ? g_state.history_count : g_state.bookmark_count;
+        const Rect content = DockSurface::ReflowContentRect(body, g_assistant, g_library);
+        const u32 visible = ListVisibleRows(content);
+        if (!content.Contains(cx, cy) || cy < content.y + kListTitleH)
+            return PressSpot{PressTarget::List, kNoListRow};
+        const u32 row = (cy - content.y - kListTitleH) / kRowH;
+        const u32 idx = ListFirstRow(count, visible) + row;
+        if (row >= visible || idx >= count)
+            return PressSpot{PressTarget::List, kNoListRow};
+        return PressSpot{PressTarget::List, history ? (idx | kHistoryListRow) : idx};
+    }
+    if (g_state.fetch_in_flight)
+        return PressSpot{PressTarget::Loading, 0U};
+    if (ShowStartPage())
+        return PressSpot{PressTarget::StartPage, 0U};
+    return PressSpot{PressTarget::Page, g_page_serial};
+}
+
+// Records a press. False when it only continues a double-click on something
+// that is no longer under the pointer (press_guard.h): it must do nothing.
+bool PressAdmitted(u32 cx, u32 cy)
+{
+    return g_press_guard.Admit(PressSpotAt(cx, cy), cx, cy, duetos::arch::TimerTicks(),
+                               duetos::drivers::video::WindowDoubleClickTicks());
+}
+
+// Route a press to the interactive Assistant dock surface: close, dock/float
+// toggle, header drag, quick-action chips, send button, scrollbar, or focus.
+bool HandleAssistantClick(const Rect& body, u32 cx, u32 cy)
+{
+    if (g_assistant.mode == DockMode::Hidden)
         return false;
-    if (hh == DockHeaderHit::Close)
+    const bool hasScroll = (g_assist_session.cachedTotalLines > g_assist_session.cachedVisibleLines);
+    const AssistantHit hit = AssistantHitTest(g_assistant, body, cx, cy, hasScroll);
+    if (hit.kind == AssistantHitKind::None)
+        return false;
+
+    switch (hit.kind)
     {
-        s.Dismiss();
-        if (is_assistant && g_state.mode == Mode::AssistantEdit)
-            g_state.mode = Mode::View;
+    case AssistantHitKind::Close:
+        g_assistant.Dismiss();
+        if (g_state.mode == Mode::AssistantEdit)
+            SetMode(Mode::View);
         MaybeReflowForDockChange();
-    }
-    else if (hh == DockHeaderHit::ToggleDock)
-    {
-        s.ToggleDockFloat(body, DockEdge::Right);
+        break;
+    case AssistantHitKind::ToggleDock:
+        g_assistant.ToggleDockFloat(body, DockEdge::Right);
         MaybeReflowForDockChange();
-    }
-    else if (hh == DockHeaderHit::DragBar)
+        break;
+    case AssistantHitKind::DragBar:
+        g_assistant.DragBegin();
+        break;
+    case AssistantHitKind::Chip:
     {
-        s.DragBegin();
+        SetMode(Mode::AssistantEdit);
+        AssistantLinkItem links[kAssistantMaxPageLinks];
+        const AssistantPageContext ctx = BuildAssistantPageContext(links, kAssistantMaxPageLinks);
+        SubmitAssistantAction(AssistantChipQuery(hit.chipIndex, ctx));
+        break;
     }
-    else if (is_assistant && hh == DockHeaderHit::Body)
+    case AssistantHitKind::SendBtn:
+        SetMode(Mode::AssistantEdit);
+        SubmitAssistantAction(nullptr);
+        break;
+    case AssistantHitKind::Scrollbar:
     {
-        g_state.mode = Mode::AssistantEdit;
+        const Rect surf = g_assistant.SurfaceRect(body);
+        const Rect sb = AssistantScrollbarRect(surf, hasScroll);
+        duetos::drivers::video::ScrollbarState sbs{};
+        sbs.total = g_assist_session.cachedTotalLines;
+        sbs.visible = g_assist_session.cachedVisibleLines;
+        sbs.first = g_assist_session.scrollLine;
+        const u32 next = duetos::drivers::video::ScrollbarHitTest(cx, cy, sb.x, sb.y, sb.w, sb.h, sbs);
+        if (next != duetos::drivers::video::kScrollbarNoHit)
+        {
+            g_assist_session.scrollLine = next;
+            g_assist_session.autoScrollBottom =
+                (next + g_assist_session.cachedVisibleLines >= g_assist_session.cachedTotalLines);
+        }
+        SetMode(Mode::AssistantEdit);
+        break;
+    }
+    case AssistantHitKind::InputBox:
+    case AssistantHitKind::Transcript:
+    case AssistantHitKind::Body:
+    default:
+        SetMode(Mode::AssistantEdit);
+        break;
     }
     return true;
 }
@@ -5962,7 +6772,7 @@ bool HandleLibraryClick(const Rect& body, u32 cx, u32 cy)
                 StrCopyCap(tmp, kUrlCap, g_state.bookmarks[hit.rowIndex]);
                 StrCopyCap(g_state.url, kUrlCap, tmp);
                 g_state.url_len = StrLen(g_state.url);
-                g_state.mode = Mode::View;
+                SetMode(Mode::View);
                 if (g_library.mode == DockMode::Floating)
                     g_library.Dismiss();
                 StartFetch(tmp);
@@ -5970,14 +6780,18 @@ bool HandleLibraryClick(const Rect& body, u32 cx, u32 cy)
         }
         else if (g_library_section == LibrarySection::History)
         {
+            // A page that lands adds the top row and moves the others down. A
+            // press that comes at that moment was aimed at the row before it.
+            const bool rows_just_moved =
+                duetos::arch::TimerTicks() - g_history_moved_tick <= duetos::drivers::video::WindowDoubleClickTicks();
             const u32 histIdx = LibraryHistoryItemIndex(hit.rowIndex, g_state.history_count);
-            if (!g_state.fetch_in_flight && histIdx < g_state.history_count)
+            if (!g_state.fetch_in_flight && !rows_just_moved && histIdx < g_state.history_count)
             {
                 char tmp[kUrlCap];
                 StrCopyCap(tmp, kUrlCap, g_state.history[histIdx]);
                 StrCopyCap(g_state.url, kUrlCap, tmp);
                 g_state.url_len = StrLen(g_state.url);
-                g_state.mode = Mode::View;
+                SetMode(Mode::View);
                 if (g_library.mode == DockMode::Floating)
                     g_library.Dismiss();
                 StartFetch(tmp);
@@ -5988,11 +6802,11 @@ bool HandleLibraryClick(const Rect& body, u32 cx, u32 cy)
             const DownloadEntry& dl = g_downloads.entries[hit.rowIndex];
             char sizeStr[20];
             FormatDownloadBytes(dl.bytes, sizeStr, sizeof(sizeStr));
-            StatusSet("Saved: ");
-            StrAppend(g_state.status, kStatusCap, dl.filename);
-            StrAppend(g_state.status, kStatusCap, " (");
-            StrAppend(g_state.status, kStatusCap, sizeStr);
-            StrAppend(g_state.status, kStatusCap, ")");
+            NoticeSet("Saved: ");
+            StrAppend(g_notice, kStatusCap, dl.filename);
+            StrAppend(g_notice, kStatusCap, " (");
+            StrAppend(g_notice, kStatusCap, sizeStr);
+            StrAppend(g_notice, kStatusCap, ")");
         }
         break;
     default:
@@ -6032,19 +6846,25 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     const Rect body{cx, cy + top_band, cw, (ch > top_band) ? ch - top_band : 0U};
     const Rect contentRect = DockSurface::ReflowContentRect(body, g_assistant, g_library);
 
-    if (g_state.fetch_in_flight)
+    // The lists come first: they take keys and clicks while a page loads too
+    // (F5 with a list open), so they must be what the user sees.
+    if (g_state.mode == Mode::History)
     {
-        FramebufferDrawString(contentRect.x + 4, contentRect.y + 4, "Fetching... please wait.", dim, bg);
-    }
-    else if (g_state.mode == Mode::History)
-    {
-        DrawList(contentRect.x, contentRect.y, contentRect.w, (contentRect.h > kFooterH) ? contentRect.h - kFooterH : 0,
-                 "HISTORY (Enter:load Esc:back):", g_state.history, g_state.history_count, fg, dim, bg);
+        DrawList(contentRect, "HISTORY (Enter:load Esc:back):", g_state.history, g_state.history_count, fg, dim, bg);
     }
     else if (g_state.mode == Mode::Bookmarks)
     {
-        DrawList(contentRect.x, contentRect.y, contentRect.w, (contentRect.h > kFooterH) ? contentRect.h - kFooterH : 0,
-                 "BOOKMARKS (Enter:load X:remove Esc:back):", g_state.bookmarks, g_state.bookmark_count, fg, dim, bg);
+        DrawList(contentRect, "BOOKMARKS (Enter:load X:remove Esc:back):", g_state.bookmarks, g_state.bookmark_count,
+                 fg, dim, bg);
+    }
+    else if (g_state.fetch_in_flight)
+    {
+        const u32 text_right = contentRect.x + contentRect.w;
+        const u32 text_bottom = contentRect.y + contentRect.h;
+        DrawTextFit(contentRect.x + 4, contentRect.y + 4, "Fetching... please wait.", text_right, text_bottom, dim, bg);
+        // What the load is doing, or what waits for it to end (Enter or
+        // Ctrl+T during a load).
+        DrawTextFit(contentRect.x + 4, contentRect.y + 22, g_state.status, text_right, text_bottom, dim, bg);
     }
     else if (ShowStartPage())
     {
@@ -6054,31 +6874,17 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     {
         DrawBody(contentRect.x, contentRect.y, contentRect.w, contentRect.h, fg, bg);
     }
+    DrawNotice(contentRect, fg, bg);
 
     // Dockable surfaces overlay/dock within `body`.
-    char assistHelp[kAssistReplyCap];
-    const char* replyLine;
-    if (g_state.assistant_reply[0] != '\0')
+    if (g_assistant.mode != DockMode::Hidden)
     {
-        replyLine = g_state.assistant_reply;
+        DrawDockSnapGhost(g_assistant, body, pal);
+        AssistantLinkItem assistLinks[kAssistantMaxPageLinks];
+        const AssistantPageContext assistCtx = BuildAssistantPageContext(assistLinks, kAssistantMaxPageLinks);
+        PaintAssistantDockSurface(g_assistant, g_assist_session, assistCtx, body, pal,
+                                  g_state.mode == Mode::AssistantEdit, g_hover_assistant);
     }
-    else
-    {
-        AssistantRespond("help", assistHelp, sizeof(assistHelp));
-        replyLine = assistHelp;
-    }
-    char inputLine[kAssistInputCap + 4];
-    {
-        u32 p = 0;
-        inputLine[p++] = '>';
-        inputLine[p++] = ' ';
-        for (u32 i = 0; i < g_state.assistant_input_len && p + 2U < sizeof(inputLine); ++i)
-            inputLine[p++] = g_state.assistant_input[i];
-        if (g_state.mode == Mode::AssistantEdit && p + 1U < sizeof(inputLine))
-            inputLine[p++] = '_'; // caret
-        inputLine[p] = '\0';
-    }
-    DrawDockSurface(g_assistant, "* Assistant", body, replyLine, inputLine, pal, g_hover_assistant_hdr);
     DrawLibrarySurface(body, pal);
 
     // Privileged-Origin armed: a crimson border around the content frame —
@@ -6168,14 +6974,17 @@ void SyncActiveTabFromState(const char* title_override)
 {
     if (g_tabs.count == 0 || g_tabs.active >= g_tabs.count)
         return;
+    // The tab's own address, not the bar: the user may be typing there.
+    char address[kUrlCap];
+    StrCopyCap(address, sizeof(address), ActiveTabAddress());
     char title[kTabTitleCap];
     if (title_override != nullptr && title_override[0] != '\0')
         StrCopyCap(title, sizeof(title), title_override);
-    else if (g_state.url[0] != '\0')
-        DeriveTabTitleFromUrl(g_state.url, title, sizeof(title));
+    else if (address[0] != '\0')
+        DeriveTabTitleFromUrl(address, title, sizeof(title));
     else
         StrCopyCap(title, sizeof(title), "DuetOS - Home");
-    g_tabs.SetTabMeta(g_tabs.active, g_state.url, title, AccentForUrl(g_state.url));
+    g_tabs.SetTabMeta(g_tabs.active, address, title, AccentForUrl(address));
     g_tabs.tabs[g_tabs.active].scrollY = g_state.scroll_y;
     g_tabs.tabs[g_tabs.active].live = true;
 }
@@ -6215,10 +7024,13 @@ void RenderWelcomePage()
         "'JavaScript executed at render time';</script>"
         "</body></html>";
 
+    g_pages.SetUrl(ActiveTabHandleId(), "duet://welcome");
+    g_queued_nav[0] = '\0';
+    g_notice[0] = '\0';
+    SetMode(Mode::View);
     StrCopyCap(g_state.url, sizeof(g_state.url), "duet://welcome");
     g_state.url_len = StrLen(g_state.url);
     g_state.last_fetch_failed = false;
-    g_state.mode = Mode::View;
     StatusSet("Welcome to DuetOS  -  rendered by the in-kernel web engine");
 
     duetos::u32 cx = 0, cy = 0, cw = 0, ch = 0;
@@ -6229,6 +7041,7 @@ void RenderWelcomePage()
         vw = (cw > sbw) ? cw - sbw : cw;
     }
 
+    (void)g_pages.SetSource(ActiveTabHandleId(), kDemoHtml, StrLen(kDemoHtml), 0u);
     RenderPage(kDemoHtml, StrLen(kDemoHtml), "duet://welcome", vw, ImagePrewarm::Queue);
     SyncActiveTabFromState("Welcome to DuetOS");
 }
@@ -6243,9 +7056,11 @@ void ShowBlankTab()
     {
         g_priv.OnNavigation(false);
         PrivBindingTeardownCurrent();
-        g_priv_confirm = false;
     }
-    g_state.mode = Mode::View;
+    g_priv_confirm = false; // it asked about the page that is being left
+    g_queued_nav[0] = '\0';
+    g_notice[0] = '\0';
+    SetMode(Mode::View);
     g_state.last_fetch_failed = false;
     g_state.render_ready = false;
     g_state.render_dl = nullptr;
@@ -6257,8 +7072,7 @@ void ShowBlankTab()
     g_state.page_leaf_spki = priv::SpkiPin{};
     g_state.link_count = 0;
     g_state.focus_link = kNoLink;
-    g_state.body_len = 0;
-    g_state.body[0] = '\0';
+    g_pages.Drop(ActiveTabHandleId());
     g_state.status[0] = '\0';
     g_state.status_code = 0;
     g_state.scroll_y = 0;
@@ -6329,6 +7143,8 @@ void ActivateTab(u32 idx, bool save_outgoing_scroll)
 
     g_tabs.Select(idx);
     EnsureActiveTabVisible();
+    g_queued_nav[0] = '\0'; // it was entered for the tab that is being left
+    g_notice[0] = '\0';
 
     const Tab& target = g_tabs.tabs[g_tabs.active];
     // Fast path: if the target tab already has a retained render + JsDomContext,
@@ -6373,6 +7189,11 @@ void StartFetch(const char* url)
     g_nav_initiator_pending = nullptr;
     if (g_state.fetch_in_flight)
         return;
+    if (StrLen(url) >= kUrlCap)
+    {
+        NoticeSet("URL too long"); // never fetch a cut one
+        return;
+    }
     if (g_logout_teardown_pending)
         CompleteDeferredLogoutTeardownLocked();
     // A shell `su` / `login` since the cookie jar was bound to the session:
@@ -6409,6 +7230,15 @@ void StartFetch(const char* url)
     g_state.page_leaf_spki = priv::SpkiPin{};
     StrCopyCap(g_state.url, kUrlCap, url);
     g_state.url_len = StrLen(g_state.url);
+    // From here on the tab is on `url`: its record says so before the worker
+    // has run, a navigation that starts ends an address-bar edit (Back,
+    // Forward and Reload reach this point with the bar still focused), and it
+    // replaces an address that was waiting for the previous load.
+    g_pages.SetUrl(ActiveTabHandleId(), url);
+    if (g_state.mode == Mode::UrlEdit)
+        SetMode(Mode::View);
+    g_queued_nav[0] = '\0';
+    g_notice[0] = '\0';
     SyncActiveTabFromState(nullptr);
     StrCopyCap(g_state.fetch_url, kUrlCap, url);
     // Callers hold CompositorLock (keyboard / mouse / double-click handlers),
@@ -6418,10 +7248,26 @@ void StartFetch(const char* url)
     ImageFetchCancelLocked();
     g_state.stop_requested = false;
     g_fetch_epoch = g_reset_epoch;
+    g_fetch_start_seq = FetchCancelSeq();
     g_state.fetch_in_flight = true;
     if (!sched::SchedCreate(FetchWorker, g_state.fetch_url, "browser-fetch").created)
     {
+        // No worker will run. The tab is on `url` already and the old page's
+        // source is gone, so the old page must not stay painted (or keep
+        // running scripts) under the new address: this is a failed load of
+        // `url`, which the error page names and Reload retries. The worker
+        // would have cleared history_replay; nothing else will.
         g_state.fetch_in_flight = false;
+        g_state.history_replay = false;
+        g_state.last_fetch_failed = true;
+        g_state.render_ready = false;
+        g_state.render_dl = nullptr;
+        g_state.page_ctx = nullptr;
+        g_state.page_doc = nullptr;
+        g_state.link_count = 0;
+        g_state.focus_link = kNoLink;
+        duetos::web::JsDomContextDestroyForTab(ActiveTabHandleId());
+        SaveActiveTabRuntime(ActiveTabHandleId());
         StatusSet("Fetch failed: could not start worker");
     }
 }
@@ -6453,7 +7299,7 @@ void FollowLink(u32 idx)
     StrCopyCap(tmp, kUrlCap, g_state.link_rects[idx].href);
     StrCopyCap(g_state.url, kUrlCap, tmp);
     g_state.url_len = StrLen(g_state.url);
-    g_state.mode = Mode::View;
+    SetMode(Mode::View);
     StartFetchFromPage(tmp, g_images.page_url);
 }
 
@@ -6470,10 +7316,19 @@ void FollowHref(const char* raw_href)
     char abs[kUrlCap];
     // Resolve against the rendered page's URL (g_images.page_url is the
     // base BuildLinkRects also resolved against).
-    ResolveUrl(g_images.page_url, raw_href, abs, sizeof(abs));
+    const UrlRefStatus resolved = ResolveUrl(g_images.page_url, raw_href, abs, sizeof(abs));
+    // GAP: a link into this page does not scroll to its anchor -- revisit when layout records element ids.
+    if (resolved == UrlRefStatus::SamePage)
+        return;
+    if (resolved != UrlRefStatus::Ok)
+    {
+        NoticeSet(resolved == UrlRefStatus::TooLong ? "Link not opened: URL too long"
+                                                    : "Link not opened: not a web address");
+        return;
+    }
     StrCopyCap(g_state.url, kUrlCap, abs);
     g_state.url_len = StrLen(g_state.url);
-    g_state.mode = Mode::View;
+    SetMode(Mode::View);
     StartFetchFromPage(abs, g_images.page_url);
 }
 
@@ -6654,7 +7509,21 @@ void FocusCycleLink(bool forward)
 
 void Reload()
 {
-    if (g_state.history_idx == 0 || g_state.fetch_in_flight)
+    if (g_state.fetch_in_flight)
+        return;
+    // A load that failed or was stopped never reached the history. Its address
+    // is the tab's own, so R / F5 / the reload button retry that one instead
+    // of the page before it; it joins the history when it lands.
+    const char* address = ActiveTabAddress();
+    const bool in_history = g_state.history_idx != 0 && StrEqI(g_state.history[g_state.history_idx - 1], address);
+    if (g_state.last_fetch_failed && address[0] != '\0' && !in_history)
+    {
+        char retry[kUrlCap];
+        StrCopyCap(retry, kUrlCap, address);
+        StartFetch(retry);
+        return;
+    }
+    if (g_state.history_idx == 0)
         return;
     char tmp[kUrlCap];
     StrCopyCap(tmp, kUrlCap, g_state.history[g_state.history_idx - 1]);
@@ -6670,7 +7539,7 @@ void NavigateBackForward(bool forward)
     {
         if (g_state.history_idx >= g_state.history_count)
         {
-            StatusSet("at end of history");
+            NoticeSet("at end of history");
             return;
         }
         const char* u = g_state.history[g_state.history_idx];
@@ -6686,7 +7555,7 @@ void NavigateBackForward(bool forward)
     {
         if (g_state.history_idx < 2)
         {
-            StatusSet("at start of history");
+            NoticeSet("at start of history");
             return;
         }
         const char* u = g_state.history[g_state.history_idx - 2];
@@ -6702,30 +7571,32 @@ void NavigateBackForward(bool forward)
 
 void BookmarkCurrent()
 {
-    if (g_state.url_len == 0)
-    {
-        StatusSet("no URL to bookmark");
-        return;
-    }
     // The in-RAM list is empty after a handover (BrowserResetForLogout): load
     // this user's saved list before appending, or the save would overwrite
-    // it with the single new entry.
+    // it with the single new entry. The handover drops the page as well, so
+    // the address is read after it.
     (void)core::LoginDesktopFollowSession();
+    const char* address = ActiveTabAddress();
+    if (address[0] == '\0')
+    {
+        NoticeSet("no URL to bookmark");
+        return;
+    }
     RescanBookmarks();
     if (g_state.bookmark_count >= kBookmarkCap)
     {
-        StatusSet("bookmarks full (16)");
+        NoticeSet("bookmarks full (32)");
         return;
     }
-    if (BookmarkContains(g_state.url))
+    if (BookmarkContains(address))
     {
-        StatusSet("already bookmarked");
+        NoticeSet("already bookmarked");
         return;
     }
-    StrCopyCap(g_state.bookmarks[g_state.bookmark_count], kUrlCap, g_state.url);
+    StrCopyCap(g_state.bookmarks[g_state.bookmark_count], kUrlCap, address);
     ++g_state.bookmark_count;
-    SaveBookmarks();
-    StatusSet("bookmarked");
+    if (SaveBookmarks())
+        NoticeSet("bookmarked");
 }
 
 void BookmarkRemoveSelected()
@@ -6740,12 +7611,18 @@ void BookmarkRemoveSelected()
     --g_state.bookmark_count;
     if (g_state.list_selection >= g_state.bookmark_count && g_state.list_selection > 0)
         --g_state.list_selection;
-    SaveBookmarks();
+    if (SaveBookmarks())
+        NoticeSet("bookmark removed");
 }
 
+// Focus the address bar (a click on it, Ctrl+L, Tab / U, a new tab). The whole
+// address is selected, so typing replaces it instead of adding to its end.
 void EnterUrlEdit()
 {
-    g_state.mode = Mode::UrlEdit;
+    SetMode(Mode::UrlEdit);
+    duetos::apps::LineEdit& bar = UrlBar();
+    bar.first = 0;
+    bar.SelectAll();
 }
 
 // ----- Pass D click trampolines --------------------------------
@@ -6768,12 +7645,13 @@ void ClickForward()
 
 void ClickReload()
 {
-    // While a navigation is in flight the button is the stop X: a click asks
-    // the fetch worker to discard the response instead of committing it (it
-    // checks under CompositorLock, which this click handler holds).
+    // While a navigation is in flight the button is the stop X: a click ends
+    // the worker's network wait and asks it to discard the response instead of
+    // committing it (it checks under CompositorLock, which this handler holds).
     if (g_state.fetch_in_flight)
     {
-        g_state.stop_requested = true;
+        RequestStopLocked();
+        ForgetQueuedNavigation();
         return;
     }
     Reload();
@@ -6783,7 +7661,7 @@ void ClickHistory()
 {
     if (g_state.fetch_in_flight)
         return;
-    g_state.mode = Mode::History;
+    SetMode(Mode::History);
     g_state.list_selection = (g_state.history_count > 0) ? g_state.history_count - 1 : 0;
 }
 
@@ -6791,7 +7669,7 @@ void ClickBookmarks()
 {
     if (g_state.fetch_in_flight)
         return;
-    g_state.mode = Mode::Bookmarks;
+    SetMode(Mode::Bookmarks);
     RescanBookmarks();
     g_state.list_selection = 0;
 }
@@ -6810,81 +7688,233 @@ void ClickSave()
     SaveDownload();
 }
 
-void HandleUrlEditChar(char c)
+void SummonAssistantPanel(const Rect& body)
 {
-    const u8 uc = static_cast<u8>(c);
-    if (uc == 0x0A) // Enter
+    g_assist_session.EnsureWelcome();
+    if (g_assistant.mode == DockMode::Hidden)
     {
-        g_state.mode = Mode::View;
-        if (g_state.url_len == 0)
+        g_assistant.SummonWithSize(body, kAssistantFloatWidthPct, kAssistantFloatHeightPct, kAssistantFloatMinW,
+                                   kAssistantFloatMinH);
+    }
+    SetMode(Mode::AssistantEdit);
+}
+
+// Go to an address the user chose: the built-in welcome page or a fetch.
+void NavigateTo(const char* url)
+{
+    if (StrEqI(url, "duet://welcome"))
+        RenderWelcomePage();
+    else
+        StartFetch(url);
+}
+
+// An address picked while another page is still loading (GoToAddress): stop
+// that load and go to `target` once its worker has let go of the fetch token
+// (StartQueuedNavigationLocked, from BrowserTick). One navigation at a time
+// stays the rule; the bar names where the tab is going.
+void QueueNavigation(const char* target)
+{
+    StrCopyCap(g_queued_nav, kUrlCap, target);
+    RequestStopLocked();
+    StrCopyCap(g_state.url, kUrlCap, target);
+    g_state.url_len = StrLen(g_state.url);
+    StatusSet("Stopping the page that was loading...");
+}
+
+// Give the address bar back an edit that a navigation or a new tab ended on
+// its way: the text, caret and selection the user had there, and the keyboard.
+void ResumeUrlEdit(const char* typed, const duetos::apps::LineEdit& was)
+{
+    SetMode(Mode::UrlEdit);
+    StrCopyCap(g_state.url, kUrlCap, typed);
+    duetos::apps::LineEdit& bar = UrlBar();
+    bar.caret = was.caret;
+    bar.anchor = was.anchor;
+    bar.first = was.first;
+    bar.Clamp();
+    UrlBarCommit();
+}
+
+// Caller holds CompositorLock and no navigation owns the fetch token. Starts
+// the address QueueNavigation left, if any; true when it did. Enter left the
+// bar, so a bar that has the keyboard now was focused again since and what is
+// in it is the user's next address: the tab goes to the queued one, the bar
+// keeps its text and the keyboard (the landing leaves typed text alone too).
+bool StartQueuedNavigationLocked()
+{
+    if (g_queued_nav[0] == '\0')
+        return false;
+    char target[kUrlCap];
+    StrCopyCap(target, kUrlCap, g_queued_nav);
+    g_queued_nav[0] = '\0';
+    const bool editing = g_state.mode == Mode::UrlEdit;
+    char typed[kUrlCap];
+    StrCopyCap(typed, kUrlCap, g_state.url);
+    const duetos::apps::LineEdit edit = UrlBar();
+    NavigateTo(target);
+    if (editing)
+        ResumeUrlEdit(typed, edit);
+    return true;
+}
+
+// Caller holds CompositorLock and no navigation owns the fetch token. Opens
+// the tab BrowserNewTab was asked for during a load; true when it did. The
+// bar has been that tab's since the request: text being typed there moves
+// into the new tab with its caret, and an address already entered there (it
+// is queued now) or a question put to the Assistant leaves the bar unfocused.
+bool OpenPendingNewTabLocked()
+{
+    if (!g_new_tab_pending)
+        return false;
+    const Mode mode = g_state.mode;
+    char typed[kUrlCap];
+    StrCopyCap(typed, kUrlCap, g_state.url);
+    const duetos::apps::LineEdit edit = UrlBar();
+    // An address queued since the request was entered in the new tab's bar: it
+    // goes along, where BrowserNewTab drops one that belongs to the old tab.
+    char queued[kUrlCap];
+    StrCopyCap(queued, kUrlCap, g_queued_nav);
+    BrowserNewTab(); // clears g_new_tab_pending; the new tab's bar is empty and focused
+    StrCopyCap(g_queued_nav, kUrlCap, queued);
+    if (mode == Mode::UrlEdit)
+        ResumeUrlEdit(typed, edit);
+    else if (mode == Mode::AssistantEdit || queued[0] != '\0')
+        SetMode(mode);
+    return true;
+}
+
+// Go to an address the user picked, in the bar or in a list: now, or, while a
+// page is loading, as soon as that load has been stopped.
+void GoToAddress(const char* target)
+{
+    if (g_state.fetch_in_flight)
+    {
+        QueueNavigation(target);
+        return;
+    }
+    // A tab asked for during a load that has ended since, before BrowserTick
+    // could open it: this address was typed for that tab.
+    (void)OpenPendingNewTabLocked();
+    NavigateTo(target);
+}
+
+// Enter in the address bar: navigate, search, or ask the Assistant.
+void SubmitUrlBar()
+{
+    char typed[kUrlCap];
+    StrCopyCap(typed, kUrlCap, g_state.url);
+    if (typed[0] == '\0')
+    {
+        SetMode(Mode::View); // nothing to go to: the page's address comes back
+        return;
+    }
+    if (!StrEqI(typed, "duet://welcome") && OmniboxShouldRouteToAssistant(typed))
+    {
+        char askQuery[kAssistantInputMax] = {};
+        StrCopyCap(askQuery, sizeof(askQuery), typed);
+        SetMode(Mode::View); // the bar shows the tab's address again
+        u32 bcx = 0, bcy = 0, bcw = 0, bch = 0;
+        Rect body{0U, 0U, 800U, 500U};
+        if (BrowserClientRect(&bcx, &bcy, &bcw, &bch))
+        {
+            const u32 top_band = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
+            body = Rect{bcx, bcy + top_band, bcw, (bch > top_band) ? (bch - top_band) : 0U};
+        }
+        SummonAssistantPanel(body);
+        SubmitAssistantAction(askQuery);
+        return;
+    }
+    // Omnibox routing: a URL/host (explicit scheme, dotted host,
+    // localhost, IP) navigates as typed; anything else (a bare word
+    // or a multi-word phrase) becomes a search query instead of
+    // being mis-fetched as a hostname -> DNS-fail -> blank page.
+    char target[kUrlCap];
+    if (StrEqI(typed, "duet://welcome"))
+    {
+        StrCopyCap(target, kUrlCap, typed);
+    }
+    else if (OmniboxLooksLikeUrl(typed))
+    {
+        // A typed bare host defaults to HTTPS (no cleartext first hop).
+        // ParseUrl's own http default is left for internal callers
+        // (redirect / relative resolution).
+        if (!OmniboxNormalizeUrl(typed, target, kUrlCap))
+        {
+            NoticeSet("URL too long"); // the text stays in the bar to be shortened
             return;
-        // Omnibox routing: a URL/host (explicit scheme, dotted host,
-        // localhost, IP) navigates as typed; anything else (a bare word
-        // or a multi-word phrase) becomes a search query instead of
-        // being mis-fetched as a hostname -> DNS-fail -> blank page.
-        if (OmniboxLooksLikeUrl(g_state.url))
-        {
-            // A typed bare host defaults to HTTPS (no cleartext first hop).
-            // ParseUrl's own http default is left for internal callers
-            // (redirect / relative resolution).
-            char normalized[kUrlCap];
-            if (!OmniboxNormalizeUrl(g_state.url, normalized, kUrlCap))
-            {
-                StatusSet("URL too long");
-                return;
-            }
-            StartFetch(normalized);
         }
-        else
-        {
-            char search[kUrlCap];
-            OmniboxBuildSearchUrl(g_state.url, search, kUrlCap);
-            StartFetch(search);
-        }
+    }
+    else if (!OmniboxBuildSearchUrl(typed, target, kUrlCap))
+    {
+        NoticeSet("Search text too long");
         return;
     }
-    if (uc == 0x1B) // Esc
-    {
-        g_state.mode = Mode::View;
+    SetMode(Mode::View);
+    GoToAddress(target);
+}
+
+// Esc in the address bar: leave it, which puts the tab's address back
+// (SetMode). A page that is still loading is stopped too (same as the
+// toolbar's X), and an address waiting for that load is forgotten. So is a
+// new tab that was waiting for it: until it opens, this bar is all of it.
+void CancelUrlBar()
+{
+    SetMode(Mode::View);
+    if (g_state.fetch_in_flight)
+        RequestStopLocked();
+    ForgetQueuedNavigation();
+}
+
+// Ctrl+C / Ctrl+X in the address bar. With nothing selected the clipboard is
+// left as it was.
+void UrlBarCopy(bool cut)
+{
+    duetos::apps::LineEdit& bar = UrlBar();
+    char clip[kUrlCap];
+    if (bar.CopySelection(clip, sizeof(clip)) == 0)
         return;
-    }
-    if (uc == 0x08) // Backspace
+    // Not Local (OD-25): the address can come from a link, a redirect, a
+    // remote session's typing or a pasted remote clipboard.
+    duetos::drivers::video::WindowClipboardSetTextUntrusted(clip);
+    if (cut)
     {
-        if (g_state.url_len > 0)
-        {
-            --g_state.url_len;
-            g_state.url[g_state.url_len] = '\0';
-        }
-        return;
+        bar.DeleteSelection();
+        UrlBarCommit();
     }
-    if (uc >= 0x20 && uc <= 0x7E && g_state.url_len + 1 < kUrlCap)
-    {
-        g_state.url[g_state.url_len++] = c;
-        g_state.url[g_state.url_len] = '\0';
-    }
+}
+
+// Ctrl+V in the address bar: the clipboard's printable ASCII, cut to the room
+// left in the bar (LineEdit::InsertText), replaces the selection.
+void UrlBarPaste()
+{
+    char clip[kUrlCap];
+    const u32 n = duetos::drivers::video::WindowClipboardGetText(clip, sizeof(clip));
+    duetos::apps::LineEdit& bar = UrlBar();
+    bar.InsertText(clip, n);
+    UrlBarCommit();
 }
 
 // Off-compositor worker thread for RemoteLlm queries so DNS/TLS never blocks
 // the compositor lock. Remote replies are strictly passive text — they NEVER
 // trigger browser navigation ("navigate:<url>" is local-heuristic-only).
+constexpr u32 kAssistRemotePromptCap = 1024U; // question first, then the opted-in page block
+
 struct AssistantJob
 {
-    char query[kAssistInputCap];
+    char remotePrompt[kAssistRemotePromptCap];
     u32 epoch;
 };
 
 void AssistantWorker(void* arg_v)
 {
     AssistantJob* job = static_cast<AssistantJob*>(arg_v);
-    char reply[kAssistReplyCap] = {};
-    if (!AssistantRemoteQuery(job->query, reply, sizeof(reply)))
-    {
-        AssistantRespond(job->query, reply, sizeof(reply));
-    }
+    char reply[kAssistantMsgTextCap] = {};
+    const bool usedRemote = AssistantRemoteQuery(job->remotePrompt, reply, sizeof(reply));
     duetos::drivers::video::CompositorLock();
     if (FetchEpochCurrentLocked(job->epoch))
     {
-        StrCopyCap(g_state.assistant_reply, kAssistReplyCap, reply);
+        // nullptr: the session shows the on-device answer it prepared at submit.
+        g_assist_session.CommitRemoteReply(usedRemote ? reply : nullptr, usedRemote);
         g_state.assistant_in_flight = false;
     }
     else
@@ -6897,6 +7927,73 @@ void AssistantWorker(void* arg_v)
     sched::SchedExit();
 }
 
+void SubmitAssistantAction(const char* promptOrNull)
+{
+    if (g_state.assistant_in_flight || g_assist_session.inFlight)
+        return;
+
+    AssistantLinkItem links[kAssistantMaxPageLinks];
+    const AssistantPageContext ctx = BuildAssistantPageContext(links, kAssistantMaxPageLinks);
+
+    char navUrl[kUrlCap] = {};
+    char remotePrompt[kAssistRemotePromptCap] = {};
+    const AssistantSubmitKind kind =
+        (promptOrNull != nullptr)
+            ? g_assist_session.SubmitPrompt(promptOrNull, ctx, navUrl, sizeof(navUrl), remotePrompt,
+                                            sizeof(remotePrompt))
+            : g_assist_session.SubmitCurrentInput(ctx, navUrl, sizeof(navUrl), remotePrompt, sizeof(remotePrompt));
+
+    if (kind == AssistantSubmitKind::Navigate)
+    {
+        if (g_state.fetch_in_flight)
+        {
+            g_assist_session.AppendMessage(AssistantMsgRole::AssistantLocal,
+                                           "A page load is already in progress. Wait or click Stop first.");
+            return;
+        }
+        if (StrEqI(navUrl, "duet://welcome"))
+        {
+            if (g_assistant.mode == DockMode::Floating)
+                g_assistant.Dismiss();
+            RenderWelcomePage();
+            return;
+        }
+        char norm[kUrlCap] = {};
+        if (!OmniboxNormalizeUrl(navUrl, norm, sizeof(norm)))
+        {
+            g_assist_session.AppendMessage(AssistantMsgRole::AssistantLocal, "Error: target URL is too long.");
+            return;
+        }
+        StrCopyCap(g_state.url, kUrlCap, norm);
+        g_state.url_len = StrLen(g_state.url);
+        SetMode(Mode::View);
+        if (g_assistant.mode == DockMode::Floating)
+            g_assistant.Dismiss();
+        StartFetch(norm);
+        return;
+    }
+
+    if (kind == AssistantSubmitKind::DispatchRemote)
+    {
+        AssistantJob* job = static_cast<AssistantJob*>(mm::KMalloc(sizeof(AssistantJob)));
+        if (job == nullptr)
+        {
+            g_assist_session.CommitRemoteReply("Error: out of memory starting assistant task.", false);
+            return;
+        }
+        StrCopyCap(job->remotePrompt, sizeof(job->remotePrompt), remotePrompt);
+        job->epoch = g_reset_epoch;
+        g_state.assistant_in_flight = true;
+        if (sched::SchedCreate(AssistantWorker, job, "browser-assist") == nullptr)
+        {
+            g_state.assistant_in_flight = false;
+            duetos::crypto::VolatileZero(job, sizeof(*job));
+            mm::KFree(job);
+            g_assist_session.CommitRemoteReply("Error: failed to start assistant task.", false);
+        }
+    }
+}
+
 // Per-char input for the Assistant dock query line (Phase 2b interactive input).
 // Enter runs either the asynchronous RemoteLlm worker (passive reply only) or
 // the local heuristic backend (where a "navigate:<url>" intent drives the
@@ -6904,90 +8001,113 @@ void AssistantWorker(void* arg_v)
 void HandleAssistantEditChar(char c)
 {
     const u8 uc = static_cast<u8>(c);
-    if (uc == 0x1B) // Esc — close the assistant
+    if (uc == 0x1B) // Esc — unfocus (and close if floating)
     {
-        g_state.mode = Mode::View;
-        g_assistant.Dismiss();
+        SetMode(Mode::View);
+        if (g_assistant.mode == DockMode::Floating)
+            g_assistant.Dismiss();
         return;
     }
-    if (uc == 0x0A) // Enter — dispatch to RemoteLlm worker or LocalHeuristic
+    if (uc == 0x0A) // Enter — submit current input
     {
-        if (g_state.assistant_input_len == 0 || g_state.assistant_in_flight)
-            return;
-        const bool local_intent = StrEqI(g_state.assistant_input, "help") ||
-                                  StrEqI(g_state.assistant_input, "status") ||
-                                  StrEqI(g_state.assistant_input, "arm?") ||
-                                  (g_state.assistant_input_len >= 5u && g_state.assistant_input[0] == 'o' &&
-                                   g_state.assistant_input[1] == 'p' && g_state.assistant_input[2] == 'e' &&
-                                   g_state.assistant_input[3] == 'n' && g_state.assistant_input[4] == ' ');
-        if (!local_intent && AssistantRemoteIsConfigured())
-        {
-            AssistantJob* job = static_cast<AssistantJob*>(mm::KMalloc(sizeof(AssistantJob)));
-            if (job == nullptr)
-            {
-                StrCopyCap(g_state.assistant_reply, kAssistReplyCap, "Error: out of memory starting assistant task.");
-                return;
-            }
-            StrCopyCap(job->query, sizeof(job->query), g_state.assistant_input);
-            job->epoch = g_reset_epoch;
-            g_state.assistant_input[0] = '\0';
-            g_state.assistant_input_len = 0;
-            StrCopyCap(g_state.assistant_reply, kAssistReplyCap, "Thinking...");
-            g_state.assistant_in_flight = true;
-            if (sched::SchedCreate(AssistantWorker, job, "browser-assist") == nullptr)
-            {
-                g_state.assistant_in_flight = false;
-                duetos::crypto::VolatileZero(job, sizeof(*job));
-                mm::KFree(job);
-                StrCopyCap(g_state.assistant_reply, kAssistReplyCap, "Error: failed to start assistant task.");
-            }
-            return;
-        }
-        char reply[kAssistReplyCap] = {};
-        AssistantRespond(g_state.assistant_input, reply, sizeof(reply));
-        // "navigate:<url>" reply is ONLY honoured from the local heuristic backend.
-        const char* nav = "navigate:";
-        bool isNav = true;
-        for (u32 i = 0; nav[i] != '\0'; ++i)
-        {
-            if (reply[i] != nav[i])
-            {
-                isNav = false;
-                break;
-            }
-        }
-        g_state.assistant_input[0] = '\0';
-        g_state.assistant_input_len = 0;
-        if (isNav)
-        {
-            char tmp[kUrlCap];
-            if (!OmniboxNormalizeUrl(reply + 9, tmp, kUrlCap)) // past "navigate:"
-            {
-                StrCopyCap(g_state.assistant_reply, kAssistReplyCap, "Error: URL too long.");
-                return;
-            }
-            g_state.assistant_reply[0] = '\0';
-            g_state.mode = Mode::View;
-            StartFetch(tmp);
-            return;
-        }
-        StrCopyCap(g_state.assistant_reply, kAssistReplyCap, reply);
+        SubmitAssistantAction(nullptr);
         return;
     }
-    if (uc == 0x08) // Backspace
+    (void)g_assist_session.FeedChar(c);
+}
+
+// What the key router (apps/browser/key_route.h) needs to know about the
+// browser right now.
+BrowserKeyState CurrentKeyState()
+{
+    BrowserKeyState s;
+    s.barFocused = g_state.mode == Mode::UrlEdit;
+    s.assistantFocused = g_state.mode == Mode::AssistantEdit;
+    s.listMode = g_state.mode == Mode::History || g_state.mode == Mode::Bookmarks;
+    s.startPage = g_state.mode == Mode::View && ShowStartPage();
+    s.loading = g_state.fetch_in_flight;
+    return s;
+}
+
+// Carry out a routed key. False only for BrowserKeyRoute::Legacy: the caller's
+// older per-mode code handles the key.
+bool RunKeyRoute(BrowserKeyRoute route, u16 keycode, u8 modifiers)
+{
+    using namespace duetos::drivers::input;
+    const bool shift = (modifiers & kKeyModShift) != 0;
+    switch (route)
     {
-        if (g_state.assistant_input_len > 0)
+    case BrowserKeyRoute::Legacy:
+        return false;
+    case BrowserKeyRoute::BarFocusType:
+        EnterUrlEdit();
+        [[fallthrough]];
+    case BrowserKeyRoute::BarEdit:
+    {
+        duetos::apps::LineEdit& bar = UrlBar();
+        if (keycode == kKeyArrowLeft)
+            bar.MoveLeft(shift);
+        else if (keycode == kKeyArrowRight)
+            bar.MoveRight(shift);
+        else if (keycode == kKeyHome)
+            bar.MoveHome(shift);
+        else if (keycode == kKeyEnd)
+            bar.MoveEnd(shift);
+        else if (keycode == kKeyDelete)
+            bar.DeleteForward();
+        else if (keycode == kKeyBackspace)
+            bar.Backspace();
+        else
+            bar.Insert(static_cast<char>(keycode));
+        UrlBarCommit();
+        return true;
+    }
+    case BrowserKeyRoute::BarSubmit:
+        SubmitUrlBar();
+        return true;
+    case BrowserKeyRoute::BarCancel:
+        CancelUrlBar();
+        return true;
+    case BrowserKeyRoute::BarSelectAll:
+        UrlBar().SelectAll();
+        return true;
+    case BrowserKeyRoute::BarCopy:
+        UrlBarCopy(/*cut=*/false);
+        return true;
+    case BrowserKeyRoute::BarCut:
+        UrlBarCopy(/*cut=*/true);
+        return true;
+    case BrowserKeyRoute::BarPaste:
+        UrlBarPaste();
+        return true;
+    case BrowserKeyRoute::CopyPageUrl:
+        // The tab's address, marked like every copy the browser makes (UrlBarCopy).
+        if (ActiveTabAddress()[0] != '\0')
+            duetos::drivers::video::WindowClipboardSetTextUntrusted(ActiveTabAddress());
+        return true;
+    case BrowserKeyRoute::AssistantPaste:
+    {
+        // GAP: the Assistant's question line has no caret or selection, so a
+        // paste appends and Ctrl+A / C / X do nothing there - revisit when it
+        // moves onto apps/text_edit_core.h.
+        char clip[kAssistantInputMax];
+        const u32 n = duetos::drivers::video::WindowClipboardGetText(clip, sizeof(clip));
+        for (u32 i = 0; i < n; ++i)
         {
-            --g_state.assistant_input_len;
-            g_state.assistant_input[g_state.assistant_input_len] = '\0';
+            if (duetos::apps::LineEdit::IsPrintable(clip[i]))
+                (void)g_assist_session.FeedChar(clip[i]);
         }
-        return;
+        return true;
     }
-    if (uc >= 0x20 && uc <= 0x7E && g_state.assistant_input_len + 1 < kAssistInputCap)
-    {
-        g_state.assistant_input[g_state.assistant_input_len++] = c;
-        g_state.assistant_input[g_state.assistant_input_len] = '\0';
+    case BrowserKeyRoute::StopLoad:
+        // Same request as the toolbar's stop X (ClickReload).
+        RequestStopLocked();
+        ForgetQueuedNavigation();
+        return true;
+    case BrowserKeyRoute::Swallow:
+        return true;
     }
+    return false;
 }
 
 // ---------------------------------------------------------------
@@ -7147,6 +8267,10 @@ bool BrowserRemoteLlmTransport(const RemoteLlmRequest& req, char* respBuf, u32 r
     {
         return false; // RemoteLlm strictly requires HTTPS on port 443
     }
+    // Deadline for the whole request; Stop and logout end it too.
+    FetchGuardScope fetch_guard(kAssistantBudgetTicks, FetchCancelSeq());
+    if (!fetch_guard.Armed())
+        return false;
 
     // Resolve once and verify the destination IP is publicly routable before
     // transmitting the sealed API key; pin the resolved IP into OpenTransport
@@ -7186,18 +8310,30 @@ bool BrowserRemoteLlmTransport(const RemoteLlmRequest& req, char* respBuf, u32 r
         sent += static_cast<u32>(w);
     }
 
+    // The server says nothing while the model thinks. Only from here on: a
+    // handshake keeps the usual 30 s limit.
+    fetch_guard.AllowSilence(kAssistantBudgetTicks);
+
     u32 rawGot = 0u;
     char* rawBuf = static_cast<char*>(mm::KMalloc(respCap + 1024u));
     if (ok && rawBuf != nullptr)
     {
-        while (rawGot < respCap + 1024u)
+        // Half a reply is not a reply. A whole one is taken at once: a server
+        // may keep the connection open, or drop it without close_notify.
+        bool whole = false;
+        while (!whole && rawGot < respCap + 1024u)
         {
             const i64 r =
                 transport.read(transport.ctx, reinterpret_cast<u8*>(rawBuf + rawGot), (respCap + 1024u) - rawGot);
             if (r <= 0)
+            {
+                whole = r == 0 && AssistantHttpReplyEnd(rawBuf, rawGot) == AssistantReplyEnd::AtClose;
                 break;
+            }
             rawGot += static_cast<u32>(r);
+            whole = AssistantHttpReplyEnd(rawBuf, rawGot) == AssistantReplyEnd::Complete;
         }
+        ok = whole && !BrowserFetchInterrupted();
     }
     else
     {
@@ -7281,10 +8417,23 @@ bool PrivFetchUnparkLocked(const PrivFetchPark& p)
 bool PrivFetchTransport(const duetos::web::priv::FetchReq& req, bool https, const char* host, u16 port,
                         const char* path, duetos::web::priv::FetchRes* out)
 {
+    // The caller parks the page on fetch_in_flight for this whole call, so a
+    // slow server must not be able to stretch it.
+    const FetchGuardScope fetch_guard(kNavBudgetTicks, FetchCancelSeq());
+    auto* result = static_cast<net::http::HttpResult*>(mm::KMalloc(sizeof(net::http::HttpResult)));
+    if (result == nullptr)
+        return false;
+    net::http::HttpResultReset(result);
+    struct FreeResult
+    {
+        net::http::HttpResult* p;
+        ~FreeResult() { mm::KFree(p); }
+    } free_result{result};
+
     net::http::HttpTransport transport{};
     i32 sock = -1;
     TlsState* tls = nullptr;
-    if (OpenTransport(https, host, port, &transport, &sock, &tls) != FetchStatus::Ok)
+    if (!fetch_guard.Armed() || OpenTransport(https, host, port, &transport, &sock, &tls) != FetchStatus::Ok)
         return false;
 
     RedirectTracker redirects{};
@@ -7308,16 +8457,15 @@ bool PrivFetchTransport(const duetos::web::priv::FetchReq& req, bool https, cons
     spec.body_buf = reinterpret_cast<u8*>(out->body);
     spec.body_cap = out->bodyCap;
 
-    net::http::HttpResult result{};
-    const bool ok = net::http::HttpRequest(spec, &transport, &result);
+    const bool ok = net::http::HttpRequest(spec, &transport, result);
 
     CloseTransport(sock, tls);
     for (u32 i = 0; i < redirects.count; ++i)
         CloseTransport(redirects.socks[i], redirects.tlss[i]);
 
-    out->status = result.status_code;
-    out->bodyLen = result.body_len;
-    out->ok = ok && result.error == net::http::HttpError::None;
+    out->status = result->status_code;
+    out->bodyLen = result->body_len;
+    out->ok = ok && result->error == net::http::HttpError::None;
     return out->ok;
 }
 
@@ -7377,8 +8525,6 @@ void BrowserInit(WindowHandle handle)
     g_state.mode = Mode::View;
     g_state.url[0] = '\0';
     g_state.url_len = 0;
-    g_state.body[0] = '\0';
-    g_state.body_len = 0;
     g_state.status[0] = '\0';
     g_state.status_code = 0;
     g_state.scroll_row = 0;
@@ -7390,6 +8536,7 @@ void BrowserInit(WindowHandle handle)
     g_state.render_viewport_h = 0;
     g_state.render_layout_w = 0;
     g_state.render_layout_h = 0;
+    g_state.render_canvas_rgb = 0x00FFFFFFu;
     g_state.link_count = 0;
     g_state.focus_link = kNoLink;
     g_state.history_count = 0;
@@ -7485,6 +8632,13 @@ void BrowserOnWheel(duetos::i32 dz, duetos::u8 modifiers)
         }
     }
 
+    // Vertical wheel scroll inside the Assistant dock surface when hovered.
+    if (g_hover_assistant.kind != AssistantHitKind::None && g_assistant.mode != DockMode::Hidden)
+    {
+        g_assist_session.ScrollByLines(-clamped * 3);
+        return;
+    }
+
     if (g_state.mode == Mode::View)
     {
         // Smooth pixel scroll: 48 px (3 lines) per wheel notch, 144 px with Shift.
@@ -7534,7 +8688,32 @@ void BrowserNavForward()
 void BrowserNewTab()
 {
     if (g_state.fetch_in_flight)
+    {
+        // One navigation owns the page state at a time, so no tab can open
+        // under a running load. Like Enter in the address bar, stop that load
+        // and let BrowserTick open the tab when its worker has let go
+        // (OpenPendingNewTabLocked). The bar is the new tab's at once, so
+        // nothing typed meanwhile is lost or run as a page shortcut. An
+        // address that was waiting in this tab is dropped, as Stop drops it.
+        if (g_tabs.count >= kMaxTabs)
+        {
+            NoticeSet("tab limit reached (16)");
+            return;
+        }
+        const bool typing_for_it = g_new_tab_pending && g_state.mode == Mode::UrlEdit;
+        g_new_tab_pending = true;
+        RequestStopLocked();
+        g_queued_nav[0] = '\0';
+        if (!typing_for_it)
+        {
+            g_state.url[0] = '\0';
+            g_state.url_len = 0;
+            EnterUrlEdit();
+        }
+        StatusSet("Stopping the page that was loading to open a new tab...");
         return;
+    }
+    g_new_tab_pending = false;
     if (g_logout_teardown_pending)
         CompleteDeferredLogoutTeardownLocked();
     if (g_tabs.count > 0 && g_tabs.active < g_tabs.count)
@@ -7546,17 +8725,22 @@ void BrowserNewTab()
     const u32 idx = g_tabs.AddTab("", "New Tab", TabAccent::Native);
     if (idx >= g_tabs.count || g_tabs.count == prev_count)
     {
-        StatusSet("tab limit reached (16)");
+        NoticeSet("tab limit reached (16)");
         return;
     }
     g_state.history_count = 0;
     g_state.history_idx = 0;
     EnsureActiveTabVisible();
     ShowBlankTab();
+    // A new tab is for going somewhere: the address bar has the keyboard.
+    EnterUrlEdit();
 }
 
 void BrowserCloseTab()
 {
+    // GAP: closing or switching tabs (here, BrowserCycleTab, a tab click) is
+    // refused without a message while a page loads - revisit when each tab
+    // has its own fetch worker.
     if (g_state.fetch_in_flight || g_tabs.count == 0)
         return;
     if (g_logout_teardown_pending)
@@ -7651,6 +8835,15 @@ bool BrowserFeedKey(duetos::u16 keycode, duetos::u8 modifiers)
     const bool alt = (modifiers & kKeyModAlt) != 0;
     const bool shift = (modifiers & kKeyModShift) != 0;
 
+    // The Assistant dock may have been closed while its question line still
+    // had the keyboard (BrowserFeedChar heals the same way).
+    if (g_state.mode == Mode::AssistantEdit && g_assistant.mode == DockMode::Hidden)
+        SetMode(Mode::View);
+
+    // Text fields, the start page and Esc-while-loading are decided first.
+    if (RunKeyRoute(RouteBrowserKey(CurrentKeyState(), keycode, modifiers), keycode, modifiers))
+        return true;
+
     if (ctrl && !alt)
     {
         if (!shift && (keycode == 't' || keycode == 'T'))
@@ -7712,6 +8905,10 @@ bool BrowserFeedKey(duetos::u16 keycode, duetos::u8 modifiers)
         Reload();
         return true;
     }
+    if (!ctrl && !alt && g_state.mode == Mode::AssistantEdit && g_assist_session.FeedKey(keycode))
+    {
+        return true;
+    }
     if (keycode == kKeyArrowUp || keycode == kKeyArrowDown || keycode == kKeyPageUp || keycode == kKeyPageDown ||
         keycode == kKeyHome || keycode == kKeyEnd)
     {
@@ -7726,7 +8923,10 @@ bool BrowserFeedKey(duetos::u16 keycode, duetos::u8 modifiers)
     if (keycode == kKeyTab)
         return BrowserFeedChar('\t');
     if (keycode >= 0x20 && keycode <= 0x7E)
-        return BrowserFeedChar(static_cast<char>(keycode));
+    {
+        // A chord that matched nothing above is dropped, never typed.
+        return ctrl ? true : BrowserFeedChar(static_cast<char>(keycode));
+    }
     return false;
 }
 
@@ -7806,36 +9006,26 @@ bool UrlIsPrivileged(const duetos::web::priv::PrivOriginPolicy& policy, const ch
 }
 } // namespace priv_chrome_test
 
+// The desktop calls this for the second press at the same pixel, before that
+// press reaches BrowserMouseInput. The first one has been there: only when it
+// was on the same bookmark row does the double-click open it.
 bool BrowserOnDoubleClick(duetos::u32 sx, duetos::u32 sy)
 {
-    (void)sx;
-    // Only meaningful in Bookmarks mode — DC follows the hit row.
+    // Only meaningful in Bookmarks mode: a double-click follows the hit row.
     // History mode could mirror this but isn't on the v1 critical
     // path (less common navigation pattern).
-    if (g_state.mode != Mode::Bookmarks || g_state.bookmark_count == 0)
+    if (g_state.mode != Mode::Bookmarks)
         return false;
-    duetos::u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
-    if (!BrowserClientRect(&client_x, &client_y, &client_w, &client_h))
+    const PressSpot spot = PressSpotAt(sx, sy);
+    if (spot.target != PressTarget::List || spot.item >= g_state.bookmark_count ||
+        !g_press_guard.Repeats(spot, sx, sy, duetos::arch::TimerTicks(),
+                               duetos::drivers::video::WindowDoubleClickTicks()))
         return false;
-    const u32 top_band = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
-    const u32 list_y0 = client_y + top_band + 4 + kRowH * 2;
-    if (sy < list_y0)
-        return false;
-    const u32 row = (sy - list_y0) / kRowH;
-    // Re-derive `first` the same way DrawList does so the hit row
-    // matches what's painted.
-    const u32 list_h = (client_h > top_band + kFooterH) ? (client_h - top_band - kFooterH) : 0U;
-    const u32 max_rows_h = (list_h > 4 + kRowH * 2) ? (list_h - (4 + kRowH * 2)) / kRowH : 0U;
-    u32 first = 0;
-    if (g_state.bookmark_count > max_rows_h && g_state.list_selection >= max_rows_h)
-        first = g_state.list_selection - (max_rows_h - 1);
-    const u32 idx = first + row;
-    if (idx >= g_state.bookmark_count)
-        return false;
+    const duetos::u32 idx = spot.item;
     char tmp[kUrlCap];
     StrCopyCap(tmp, kUrlCap, g_state.bookmarks[idx]);
-    g_state.mode = Mode::View;
-    StartFetch(tmp);
+    SetMode(Mode::View);
+    GoToAddress(tmp);
     duetos::arch::SerialWrite("[browser] double-click bookmark idx=");
     duetos::arch::SerialWriteHex(idx);
     duetos::arch::SerialWrite("\n");
@@ -7849,6 +9039,8 @@ WindowHandle BrowserWindow()
 
 bool BrowserFeedArrow(u16 keycode)
 {
+    if (g_state.mode == Mode::AssistantEdit)
+        return g_assist_session.FeedKey(keycode);
     if (g_state.mode == Mode::View)
     {
         // Scroll the rendered page (pixel units): arrows step one line,
@@ -7921,7 +9113,7 @@ bool BrowserFeedChar(char c)
     // Self-heal: if the Assistant dock was closed (e.g. via its 'x' glyph) while
     // we were still in its edit mode, fall back to View so keys route normally.
     if (g_state.mode == Mode::AssistantEdit && g_assistant.mode == DockMode::Hidden)
-        g_state.mode = Mode::View;
+        SetMode(Mode::View);
 
     if (g_state.mode == Mode::AssistantEdit)
     {
@@ -7947,18 +9139,19 @@ bool BrowserFeedChar(char c)
         return true;
     }
 
-    if (g_state.mode == Mode::UrlEdit)
-    {
-        HandleUrlEditChar(c);
+    // Enter, Backspace, Tab and Esc arrive here as the bytes that are also
+    // their key codes; a plain character has no modifiers.
+    if (RunKeyRoute(RouteBrowserKey(CurrentKeyState(), uc, 0), uc, 0))
         return true;
-    }
+    if (g_state.mode == Mode::UrlEdit)
+        return true; // nothing else may act on a key while the bar has focus
 
     if (g_state.mode == Mode::History || g_state.mode == Mode::Bookmarks)
     {
         if (uc == 0x1B || (g_state.mode == Mode::History && (c == 'h' || c == 'H')) ||
             (g_state.mode == Mode::Bookmarks && (c == 'l' || c == 'L')))
         {
-            g_state.mode = Mode::View;
+            SetMode(Mode::View);
             return true;
         }
         if (uc == 0x0A) // Enter
@@ -7970,10 +9163,8 @@ bool BrowserFeedChar(char c)
                                                             : g_state.bookmarks[g_state.list_selection];
             char tmp[kUrlCap];
             StrCopyCap(tmp, kUrlCap, u);
-            StrCopyCap(g_state.url, kUrlCap, tmp);
-            g_state.url_len = StrLen(g_state.url);
-            g_state.mode = Mode::View;
-            StartFetch(tmp);
+            SetMode(Mode::View);
+            GoToAddress(tmp); // a page may be loading under the list (F5)
             return true;
         }
         if (g_state.mode == Mode::Bookmarks && (c == 'x' || c == 'X'))
@@ -8014,13 +9205,13 @@ bool BrowserFeedChar(char c)
     }
     if (c == 'h' || c == 'H')
     {
-        g_state.mode = Mode::History;
+        SetMode(Mode::History);
         g_state.list_selection = (g_state.history_count > 0) ? g_state.history_count - 1 : 0;
         return true;
     }
     if (c == 'l' || c == 'L')
     {
-        g_state.mode = Mode::Bookmarks;
+        SetMode(Mode::Bookmarks);
         RescanBookmarks();
         g_state.list_selection = 0;
         return true;
@@ -8637,8 +9828,6 @@ void BrowserRenderSelfTest()
         g_state.render_ready = false;
         g_state.render_dl = nullptr;
         g_state.render_total_h = 0;
-        g_state.body_len = 0;
-        g_state.body[0] = '\0';
         g_state.page_ctx = nullptr;
         g_state.page_doc = nullptr;
         g_state.link_count = 0;
@@ -8951,8 +10140,6 @@ restore:
     g_state.render_total_h = 0;
     g_state.link_count = 0;
     g_state.focus_link = kNoLink;
-    g_state.body_len = 0;
-    g_state.body[0] = '\0';
     g_state.page_ctx = nullptr;
     g_state.page_doc = nullptr;
     g_images.count = 0;
@@ -9190,8 +10377,6 @@ restore:
     g_state.render_total_h = 0;
     g_state.link_count = 0;
     g_state.focus_link = kNoLink;
-    g_state.body_len = 0;
-    g_state.body[0] = '\0';
     g_state.page_ctx = nullptr;
     g_state.page_doc = nullptr;
     g_images.count = 0;
@@ -9224,7 +10409,10 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     const u32 body_top_all = client_y + kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
     const Rect body_all{client_x, body_top_all, client_w,
                         (client_bottom > body_top_all) ? (client_bottom - body_top_all) : 0U};
-    const bool inside_window = (cx >= client_x && cx < client_right && cy >= client_y && cy < client_bottom);
+    // The desktop hands every app every packet: a press or a hover over a
+    // window that lies in front of this one is not for the browser.
+    const bool inside_window = (cx >= client_x && cx < client_right && cy >= client_y && cy < client_bottom) &&
+                               duetos::drivers::video::WindowTopmostAt(cx, cy) == g_state.handle;
 
     // Track in-flight header drag for either dock surface across mouse motion.
     if (left_down && !press_edge)
@@ -9269,9 +10457,24 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
             g_hover_library = LibraryHit{};
             g_cursor_in_library = false;
         }
-        g_hover_assistant_hdr = (g_assistant.mode != DockMode::Hidden && !g_cursor_in_library)
-                                    ? g_assistant.HitTestSurface(body_all, cx, cy)
-                                    : DockHeaderHit::None;
+        if (g_assistant.mode != DockMode::Hidden && !g_cursor_in_library)
+        {
+            const bool hasScroll = (g_assist_session.cachedTotalLines > g_assist_session.cachedVisibleLines);
+            g_hover_assistant = AssistantHitTest(g_assistant, body_all, cx, cy, hasScroll);
+        }
+        else
+        {
+            g_hover_assistant = AssistantHit{};
+        }
+        if (ShowStartPage() && !g_cursor_in_library && g_hover_assistant.kind == AssistantHitKind::None)
+        {
+            const Rect startContent = DockSurface::ReflowContentRect(body_all, g_assistant, g_library);
+            g_hover_start = g_startpage.HitTest(startContent, cx, cy);
+        }
+        else
+        {
+            g_hover_start = StartHit{};
+        }
     }
     else
     {
@@ -9281,11 +10484,14 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
         g_hover_home = false;
         g_hover_library = LibraryHit{};
         g_cursor_in_library = false;
-        g_hover_assistant_hdr = DockHeaderHit::None;
+        g_hover_assistant = AssistantHit{};
+        g_hover_start = StartHit{};
     }
 
     if (press_edge && inside_window)
     {
+        if (!PressAdmitted(cx, cy))
+            return;
         // Reconfirm dialog is MODAL + chrome-owned: it steals every press
         // while up. Yes => arm; anything else (Cancel or outside) => dismiss.
         // The page never sees these clicks.
@@ -9309,7 +10515,7 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                 char words[kPrivConfirmWordsCap];
                 if (PrivConfirmDescribe(origin, sizeof(origin), words, sizeof(words)) && PrivArmAffordanceVisible() &&
                     !g_state.fetch_in_flight &&
-                    PageMatchPrivilegedOrigin(g_state.url, g_state.page_redirected, g_state.page_has_spki,
+                    PageMatchPrivilegedOrigin(ActiveTabAddress(), g_state.page_redirected, g_state.page_has_spki,
                                               g_state.page_leaf_spki, nullptr) == g_priv_confirm_idx)
                     PrivArm();
             }
@@ -9374,6 +10580,12 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
             const u32 body_top = tb_top + tb_h + PrivRibbonH();
             const Rect body{client_x, body_top, client_w, (client_bottom > body_top) ? client_bottom - body_top : 0U};
 
+            // A press on any control but the address bar itself ends an edit
+            // first, so Back / Forward / Reload / the Assistant act on the
+            // tab's address and not on text typed into the bar.
+            if (g_state.mode == Mode::UrlEdit && g_omni.HitTest(tb, cx, cy).kind != OmniHitKind::Pill)
+                SetMode(Mode::View);
+
             // Home button carved from the left of PillRect.
             const Rect home = HomeBtnRect(tb);
             if (home.w > 0 && home.Contains(cx, cy))
@@ -9416,20 +10628,30 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                     ClickReload();
                 break;
             case OmniHitKind::Pill:
-                EnterUrlEdit();
+                if (g_state.mode != Mode::UrlEdit)
+                {
+                    EnterUrlEdit(); // first click: focus and select the whole address
+                }
+                else
+                {
+                    // Already editing: the click places the caret at the
+                    // nearest character boundary.
+                    const u32 textX = EffectivePillRect(tb).x + kPillTextInset;
+                    duetos::apps::LineEdit& bar = UrlBar();
+                    bar.MoveTo(bar.IndexAtCell((cx + 4U > textX) ? (cx + 4U - textX) / 8U : 0U), /*extend=*/false);
+                }
                 break;
             case OmniHitKind::Ask:
                 // ✦ toggles the Assistant dock surface + focuses its query line.
                 if (g_assistant.mode == DockMode::Hidden)
                 {
-                    g_assistant.Summon(body);
-                    g_state.mode = Mode::AssistantEdit; // focus the input line
+                    SummonAssistantPanel(body);
                 }
                 else
                 {
                     g_assistant.Dismiss();
                     if (g_state.mode == Mode::AssistantEdit)
-                        g_state.mode = Mode::View;
+                        SetMode(Mode::View);
                     MaybeReflowForDockChange();
                 }
                 break;
@@ -9458,7 +10680,7 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
         }
         // Clicking outside the omnibox exits UrlEdit cleanly.
         if (g_state.mode == Mode::UrlEdit)
-            g_state.mode = Mode::View;
+            SetMode(Mode::View);
         // Armed warning ribbon band: the only interactive element is the
         // "[Disarm]" button at its right end. Chrome-owned — the page never
         // sees a press in this band.
@@ -9479,17 +10701,29 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
         {
             const u32 body_top = client_y + kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
             const Rect body{client_x, body_top, client_w, (client_bottom > body_top) ? client_bottom - body_top : 0U};
-            if (HandleLibraryClick(body, cx, cy) || HandleDockClick(g_assistant, body, cx, cy, /*is_assistant=*/true))
+            if (HandleLibraryClick(body, cx, cy) || HandleAssistantClick(body, cx, cy))
                 return;
-            // Start page (blank tab): route tile / prompt clicks inside the reflowed rect.
+            // Start page (blank tab): route tile / quick-ask / prompt clicks inside the reflowed rect.
             if (ShowStartPage())
             {
                 const Rect contentRect = DockSurface::ReflowContentRect(body, g_assistant, g_library);
                 const StartHit sh = g_startpage.HitTest(contentRect, cx, cy);
                 if (sh.kind == StartHitKind::Tile && g_startpage.tiles[sh.index].url[0] != '\0')
-                    StartFetch(g_startpage.tiles[sh.index].url);
+                {
+                    if (StrEqI(g_startpage.tiles[sh.index].url, "duet://welcome"))
+                        RenderWelcomePage();
+                    else
+                        StartFetch(g_startpage.tiles[sh.index].url);
+                }
+                else if (sh.kind == StartHitKind::QuickAsk)
+                {
+                    SummonAssistantPanel(body);
+                    SubmitAssistantAction(StartPage::QuickChipQuery(sh.index));
+                }
                 else if (sh.kind == StartHitKind::Prompt)
+                {
                     EnterUrlEdit();
+                }
                 return; // the start page consumes body presses.
             }
         }
@@ -9650,6 +10884,16 @@ bool BrowserTick(duetos::u64 now_ms)
         Reload();
         return true;
     }
+    // An address entered while the previous page was loading: go there now.
+    // A tab asked for meanwhile opens first; an address entered since then
+    // was typed in its bar and loads in it. All of that belongs to the session
+    // it was typed in: after a shell `su` / `login` the reset drops it here,
+    // before any of it has been copied into the new session.
+    if ((g_new_tab_pending || g_queued_nav[0] != '\0') && core::LoginDesktopFollowSession())
+        return true;
+    const bool opened_tab = OpenPendingNewTabLocked();
+    if (StartQueuedNavigationLocked() || opened_tab)
+        return true;
     // Images the browser-img worker published since the last tick: repaint.
     bool repaint = g_img_arrived;
     g_img_arrived = false;
@@ -9750,15 +10994,23 @@ void CompleteDeferredLogoutTeardownLocked()
     g_state.history_idx = 0;
     ScrubBytes(g_images.page_url, sizeof(g_images.page_url));
     ShowBlankTab();
+    g_pages.Clear();
     ScrubBytes(g_state.url, sizeof(g_state.url));
     g_state.url_len = 0;
-    ScrubBytes(g_state.body, sizeof(g_state.body));
-    g_state.body_len = 0;
+    // The address that was waiting, a tab that was, and the bar's caret are
+    // the previous user's too.
+    ScrubBytes(g_queued_nav, sizeof(g_queued_nav));
+    g_new_tab_pending = false;
+    g_url_edit = duetos::apps::LineEdit{};
     ScrubBytes(g_state.status, sizeof(g_state.status));
+    ScrubBytes(g_notice, sizeof(g_notice)); // can name a downloaded file
     g_state.status_code = 0;
     ScrubBytes(g_state.link_rects, sizeof(g_state.link_rects));
     g_state.link_count = 0;
     g_state.focus_link = kNoLink;
+    g_assist_session.Scrub();
+    g_assistant.Dismiss();
+    g_library.Dismiss();
 }
 
 } // namespace
@@ -9777,8 +11029,12 @@ void BrowserResetForLogout()
     if (g_state.fetch_in_flight)
         g_state.stop_requested = true;
     ++g_reset_epoch;
+    FetchCancelAllLocked();
     ImageFetchCancelLocked();
     CancelPendingDownloadLocked();
+
+    // Drop every tab's page source and address immediately.
+    g_pages.Clear();
 
     // Scrub download history immediately (dual:s02:4+2).
     ScrubBytes(&g_downloads, sizeof(g_downloads));
@@ -9799,7 +11055,13 @@ void BrowserResetForLogout()
     g_state.history_idx = 0;
     ScrubBytes(g_state.url, sizeof(g_state.url));
     g_state.url_len = 0;
+    // The address that was waiting, a tab that was, and the bar's caret are
+    // the previous user's too.
+    ScrubBytes(g_queued_nav, sizeof(g_queued_nav));
+    g_new_tab_pending = false;
+    g_url_edit = duetos::apps::LineEdit{};
     ScrubBytes(g_state.status, sizeof(g_state.status));
+    ScrubBytes(g_notice, sizeof(g_notice)); // can name a downloaded file
     g_state.status_code = 0;
     ScrubBytes(g_state.bookmarks, sizeof(g_state.bookmarks));
     g_state.bookmark_count = 0;
@@ -9811,6 +11073,9 @@ void BrowserResetForLogout()
     ScrubBytes(g_state.assistant_reply, sizeof(g_state.assistant_reply));
     ScrubBytes(g_state.assistant_query_buf, sizeof(g_state.assistant_query_buf));
     g_state.assistant_in_flight = false;
+    g_assist_session.Scrub();
+    g_assistant.Dismiss();
+    g_library.Dismiss();
     ScrubBytes(g_state.fetch_url, sizeof(g_state.fetch_url));
     ScrubBytes(g_state.fetch_initiator, sizeof(g_state.fetch_initiator));
     g_state.list_selection = 0;
@@ -9861,6 +11126,7 @@ void BrowserLogoutSelfTest()
     const u32 worker_epoch = g_reset_epoch;
     StrCopyCap(g_state.url, kUrlCap, kVictimUrl);
     g_state.url_len = StrLen(g_state.url);
+    g_pages.SetUrl(ActiveTabHandleId(), kVictimUrl);
     HistoryPush(kVictimUrl);
     g_downloads.Record("SECRET.PDF", kVictimUrl, 123u, true);
     const u32 tab_id = ActiveTabHandleId();

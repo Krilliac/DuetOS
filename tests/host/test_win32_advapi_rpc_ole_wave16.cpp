@@ -15,6 +15,7 @@
 #include "host_test_helper.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -92,24 +93,39 @@ static unsigned int current_tid(void)
     return 42u;
 }
 
+// Block sizes, so SYS_HEAP_SIZE answers for a heap block and returns 0 for
+// anything else, as the kernel does.
+static std::unordered_map<void*, size_t> g_mock_heap;
+
 static void* ole_sys_heap_alloc(unsigned long long cb)
 {
-    return std::malloc(static_cast<size_t>(cb ? cb : 1ULL));
+    const size_t n = static_cast<size_t>(cb ? cb : 1ULL);
+    void* p = std::malloc(n);
+    if (p != nullptr)
+        g_mock_heap[p] = n;
+    return p;
 }
 
 static void ole_sys_heap_free(void* pv)
 {
+    g_mock_heap.erase(pv);
     std::free(pv);
 }
 
 static void* ole_sys_heap_realloc(void* pv, unsigned long long cb)
 {
-    return std::realloc(pv, static_cast<size_t>(cb ? cb : 1ULL));
+    const size_t n = static_cast<size_t>(cb ? cb : 1ULL);
+    g_mock_heap.erase(pv);
+    void* p = std::realloc(pv, n);
+    if (p != nullptr)
+        g_mock_heap[p] = n;
+    return p;
 }
 
-static unsigned long long ole_sys_heap_size(void*)
+static unsigned long long ole_sys_heap_size(void* pv)
 {
-    return 0ULL;
+    const auto it = g_mock_heap.find(pv);
+    return it == g_mock_heap.end() ? 0ULL : static_cast<unsigned long long>(it->second);
 }
 
 static long long ole_sys_file_create(const char* path)
@@ -194,8 +210,13 @@ static long long ole_sys_file_unlink(const char* path)
     return 0;
 }
 
+// Set to make the next renames fail, as a full or refusing volume would.
+static bool g_mock_rename_fails = false;
+
 static long long ole_sys_file_rename(const char* src, const char* dst)
 {
+    if (g_mock_rename_fails)
+        return -1;
     auto it = g_mock_vfs.find(src);
     if (it == g_mock_vfs.end())
         return -1;
@@ -382,7 +403,7 @@ void TestSddlRoundTripAndAliases()
     EXPECT_EQ(std::memcmp(sd, sd2, sd_size), 0);
 
     // Check additional aliases (AU, IU, CO, LS, NS).
-    const char* alias_sddl = "O:LUG:NSD:(A;;GR;;;AU)(A;;GR;;;IU)(A;;GA;;;CO)(A;;GR;;;LS)(A;;GR;;;NS)";
+    const char* alias_sddl = "O:QQG:NSD:(A;;GR;;;AU)(A;;GR;;;IU)(A;;GA;;;CO)(A;;GR;;;LS)(A;;GR;;;NS)";
     void* bad_sd = nullptr;
     EXPECT_FALSE(duet_sec_sddl_to_sd_a(alias_sddl, DUET_SDDL_REVISION_1, &bad_sd, nullptr, &kHostSecOps, &err));
     EXPECT_EQ(bad_sd, nullptr);
@@ -1178,6 +1199,504 @@ void TestOle32MallocCfbAndMonikers()
     static_cast<IUnknownLike*>(pbc)->lpVtbl->Release(static_cast<IUnknownLike*>(pbc));
 }
 
+// An HGLOBAL is the caller's bytes (a picture or document read from a file).
+// Content that looks like ole32's own buffer header must stay plain content.
+void TestOle32HGlobalContentIsNotAHeader()
+{
+    using namespace host_ole32;
+
+    auto* canary = static_cast<uint8_t*>(ole_sys_heap_alloc(16u));
+    std::memset(canary, 0x5C, 16u);
+    uint8_t canary_before[16];
+    std::memcpy(canary_before, canary, 16u);
+
+    auto* block = static_cast<uint8_t*>(ole_sys_heap_alloc(64u));
+    std::memset(block, 0, 64u);
+    const uint32_t magic = 0x4D454D42u; // "BMEM"
+    const uint32_t refs = 1u;
+    const uint64_t len = 16u;
+    std::memcpy(block, &magic, 4u);
+    std::memcpy(block + 4, &refs, 4u);
+    std::memcpy(block + 8, &canary, sizeof(canary));
+    std::memcpy(block + 16, &len, 8u);
+    std::memcpy(block + 24, &len, 8u);
+    uint8_t block_before[64];
+    std::memcpy(block_before, block, 64u);
+
+    uint8_t fill[16];
+    std::memset(fill, 0xEE, sizeof(fill));
+    ULONG n = 0;
+    uint8_t got[16] = {};
+
+    void* raw = nullptr;
+    EXPECT_EQ(CreateStreamOnHGlobal(block, 0, &raw), S_OK);
+    auto* s = static_cast<OleStreamObj*>(raw);
+    DuetStatStg st = {};
+    EXPECT_EQ(s->lpVtbl->Stat(s, &st, 1u), S_OK);
+    EXPECT_EQ(st.cbSize, 64u);
+    EXPECT_EQ(s->lpVtbl->Read(s, got, 16u, &n), S_OK);
+    EXPECT_EQ(std::memcmp(got, block_before, 16u), 0);
+    EXPECT_EQ(s->lpVtbl->Seek(s, 0, 0u, nullptr), S_OK);
+    EXPECT_EQ(s->lpVtbl->Write(s, fill, 16u, &n), S_OK);
+    EXPECT_EQ(std::memcmp(canary, canary_before, 16u), 0);
+    EXPECT_EQ(std::memcmp(block, fill, 16u), 0);
+    void* hg = nullptr;
+    EXPECT_EQ(GetHGlobalFromStream(s, &hg), S_OK);
+    EXPECT_TRUE(hg == block);
+    s->lpVtbl->Release(s);
+    EXPECT_EQ(ole_sys_heap_size(block), 64u); // fDeleteOnRelease = FALSE
+
+    std::memcpy(block, block_before, 64u);
+    void* lkb_raw = nullptr;
+    EXPECT_EQ(CreateILockBytesOnHGlobal(block, 0, &lkb_raw), S_OK);
+    auto* lkb = static_cast<OleLockBytesObj*>(lkb_raw);
+    std::memset(got, 0, sizeof(got));
+    EXPECT_EQ(lkb->lpVtbl->ReadAt(lkb, 0u, got, 16u, &n), S_OK);
+    EXPECT_EQ(std::memcmp(got, block_before, 16u), 0);
+    EXPECT_EQ(lkb->lpVtbl->WriteAt(lkb, 0u, fill, 16u, &n), S_OK);
+    EXPECT_EQ(std::memcmp(canary, canary_before, 16u), 0);
+    hg = nullptr;
+    EXPECT_EQ(GetHGlobalFromILockBytes(lkb, &hg), S_OK);
+    EXPECT_TRUE(hg == block);
+    lkb->lpVtbl->Release(lkb);
+
+    // GetHGlobalFrom* hands back the stream bytes, also after growth.
+    void* own_raw = nullptr;
+    EXPECT_EQ(CreateStreamOnHGlobal(nullptr, 1, &own_raw), S_OK);
+    auto* own = static_cast<OleStreamObj*>(own_raw);
+    std::vector<uint8_t> big(2000u, 0x41u);
+    EXPECT_EQ(own->lpVtbl->Write(own, "hello", 5u, &n), S_OK);
+    EXPECT_EQ(own->lpVtbl->Write(own, big.data(), 2000u, &n), S_OK);
+    hg = nullptr;
+    EXPECT_EQ(GetHGlobalFromStream(own, &hg), S_OK);
+    EXPECT_EQ(ole_sys_heap_size(hg), 2005u);
+    EXPECT_TRUE(ole_sys_heap_size(hg) >= 5u && std::memcmp(hg, "hello", 5u) == 0);
+    own->lpVtbl->Release(own);
+    EXPECT_EQ(ole_sys_heap_size(hg), 0u); // fDeleteOnRelease = TRUE
+
+    // A caller's block handed over with fDeleteOnRelease is freed, not leaked.
+    auto* given = static_cast<uint8_t*>(ole_sys_heap_alloc(32u));
+    std::memset(given, 0x22, 32u);
+    void* gs_raw = nullptr;
+    EXPECT_EQ(CreateStreamOnHGlobal(given, 1, &gs_raw), S_OK);
+    static_cast<OleStreamObj*>(gs_raw)->lpVtbl->Release(static_cast<OleStreamObj*>(gs_raw));
+    EXPECT_EQ(ole_sys_heap_size(given), 0u);
+
+    // Not a heap block: refused rather than read, resized or freed.
+    uint8_t not_a_block[32] = {};
+    void* bad_raw = nullptr;
+    EXPECT_EQ(CreateStreamOnHGlobal(not_a_block + 16, 1, &bad_raw), E_INVALIDARG);
+
+    ole_sys_heap_free(block);
+    ole_sys_heap_free(canary);
+}
+
+// An existing document is never replaced or changed unless the mode asks for it.
+void TestOle32DocfileModes()
+{
+    using namespace host_ole32;
+    const uint32_t kAccessDenied = 0x80030005u;
+    const uint32_t kFileNotFound = 0x80030002u;
+    const uint32_t kExists = 0x80030050u;
+    const uint32_t kBadName = 0x800300FCu;
+
+    auto path = ToUtf16("/tmp/Abc.ole");
+    auto a = ToUtf16("A");
+    auto b = ToUtf16("B");
+    ULONG n = 0;
+
+    void* raw = nullptr;
+    EXPECT_EQ(StgCreateDocfile(path.data(), 0x12u, 0, &raw), S_OK); // no file yet
+    auto* stg = static_cast<OleStorageObj*>(raw);
+    void* sraw = nullptr;
+    EXPECT_EQ(stg->lpVtbl->CreateStream(stg, a.data(), 0x12u, 0, 0, &sraw), S_OK);
+    auto* sm = static_cast<OleStreamObj*>(sraw);
+    EXPECT_EQ(sm->lpVtbl->Write(sm, "keep me", 8u, &n), S_OK);
+    sm->lpVtbl->Release(sm);
+    stg->lpVtbl->Release(stg); // direct mode saves on the last release
+    const std::vector<uint8_t> original = g_mock_vfs["/tmp/Abc.ole"];
+    EXPECT_TRUE(!original.empty());
+
+    // Default creation mode is STGM_FAILIFTHERE.
+    raw = nullptr;
+    EXPECT_EQ(StgCreateDocfile(path.data(), 0x12u, 0, &raw), kExists);
+    EXPECT_TRUE(raw == nullptr);
+    if (raw)
+        static_cast<OleStorageObj*>(raw)->lpVtbl->Release(static_cast<OleStorageObj*>(raw));
+    EXPECT_TRUE(g_mock_vfs["/tmp/Abc.ole"] == original);
+    g_mock_vfs["/tmp/Abc.ole"] = original;
+
+    // STGM_CONVERT is not implemented: refused, file untouched.
+    raw = nullptr;
+    EXPECT_TRUE(StgCreateDocfile(path.data(), 0x20012u, 0, &raw) != S_OK);
+    EXPECT_TRUE(g_mock_vfs["/tmp/Abc.ole"] == original);
+    g_mock_vfs["/tmp/Abc.ole"] = original;
+
+    // Transacted: released without Commit, nothing is written.
+    raw = nullptr;
+    EXPECT_EQ(StgOpenStorage(path.data(), nullptr, 0x10012u, nullptr, 0, &raw), S_OK);
+    stg = static_cast<OleStorageObj*>(raw);
+    sraw = nullptr;
+    EXPECT_EQ(stg->lpVtbl->CreateStream(stg, b.data(), 0x12u, 0, 0, &sraw), S_OK);
+    static_cast<OleStreamObj*>(sraw)->lpVtbl->Release(static_cast<OleStreamObj*>(sraw));
+    stg->lpVtbl->Release(stg);
+    EXPECT_TRUE(g_mock_vfs["/tmp/Abc.ole"] == original);
+    g_mock_vfs["/tmp/Abc.ole"] = original;
+
+    // Transacted Revert goes back to the committed image.
+    raw = nullptr;
+    EXPECT_EQ(StgOpenStorage(path.data(), nullptr, 0x10012u, nullptr, 0, &raw), S_OK);
+    stg = static_cast<OleStorageObj*>(raw);
+    sraw = nullptr;
+    EXPECT_EQ(stg->lpVtbl->CreateStream(stg, b.data(), 0x12u, 0, 0, &sraw), S_OK);
+    static_cast<OleStreamObj*>(sraw)->lpVtbl->Release(static_cast<OleStreamObj*>(sraw));
+    EXPECT_EQ(stg->lpVtbl->Revert(stg), S_OK);
+    sraw = nullptr;
+    EXPECT_EQ(stg->lpVtbl->OpenStream(stg, b.data(), nullptr, 0x10u, 0, &sraw), kFileNotFound);
+    if (sraw)
+        static_cast<OleStreamObj*>(sraw)->lpVtbl->Release(static_cast<OleStreamObj*>(sraw));
+    sraw = nullptr;
+    EXPECT_EQ(stg->lpVtbl->OpenStream(stg, a.data(), nullptr, 0x10u, 0, &sraw), S_OK);
+    static_cast<OleStreamObj*>(sraw)->lpVtbl->Release(static_cast<OleStreamObj*>(sraw));
+    stg->lpVtbl->Release(stg);
+    EXPECT_TRUE(g_mock_vfs["/tmp/Abc.ole"] == original);
+    g_mock_vfs["/tmp/Abc.ole"] = original;
+
+    // STGM_READ: every modification is refused and nothing is written.
+    raw = nullptr;
+    EXPECT_EQ(StgOpenStorage(path.data(), nullptr, 0x10u, nullptr, 0, &raw), S_OK);
+    stg = static_cast<OleStorageObj*>(raw);
+    sraw = nullptr;
+    EXPECT_EQ(stg->lpVtbl->OpenStream(stg, a.data(), nullptr, 0x10u, 0, &sraw), S_OK);
+    sm = static_cast<OleStreamObj*>(sraw);
+    EXPECT_EQ(sm->lpVtbl->Write(sm, "x", 1u, &n), kAccessDenied);
+    EXPECT_EQ(sm->lpVtbl->SetSize(sm, 0u), kAccessDenied);
+    sm->lpVtbl->Release(sm);
+    const struct Guid clsid = {1u, 2u, 3u, {4, 5, 6, 7, 8, 9, 10, 11}};
+    void* child = nullptr;
+    EXPECT_EQ(stg->lpVtbl->CreateStream(stg, b.data(), 0x12u, 0, 0, &child), kAccessDenied);
+    EXPECT_EQ(stg->lpVtbl->CreateStorage(stg, b.data(), 0x12u, 0, 0, &child), kAccessDenied);
+    EXPECT_EQ(stg->lpVtbl->RenameElement(stg, a.data(), b.data()), kAccessDenied);
+    EXPECT_EQ(stg->lpVtbl->DestroyElement(stg, a.data()), kAccessDenied);
+    EXPECT_EQ(stg->lpVtbl->SetClass(stg, &clsid), kAccessDenied);
+    EXPECT_EQ(stg->lpVtbl->Commit(stg, 0u), kAccessDenied);
+    stg->lpVtbl->Release(stg);
+    EXPECT_TRUE(g_mock_vfs["/tmp/Abc.ole"] == original);
+    g_mock_vfs["/tmp/Abc.ole"] = original;
+
+    // U+0141 masked to 7 bits is 'A': it must not reach that file. Nor may a cut name.
+    auto alias = ToUtf16("/tmp/?bc.ole");
+    alias[5] = 0x0141;
+    raw = nullptr;
+    EXPECT_EQ(StgCreateDocfile(alias.data(), 0x1012u, 0, &raw), kBadName);
+    if (raw)
+        static_cast<OleStorageObj*>(raw)->lpVtbl->Release(static_cast<OleStorageObj*>(raw));
+    EXPECT_TRUE(g_mock_vfs["/tmp/Abc.ole"] == original);
+    raw = nullptr;
+    EXPECT_EQ(StgOpenStorage(alias.data(), nullptr, 0x10u, nullptr, 0, &raw), kBadName);
+    if (raw)
+        static_cast<OleStorageObj*>(raw)->lpVtbl->Release(static_cast<OleStorageObj*>(raw));
+    auto longname = ToUtf16(("/tmp/" + std::string(300u, 'n')).c_str());
+    const size_t files_before = g_mock_vfs.size();
+    raw = nullptr;
+    EXPECT_EQ(StgCreateDocfile(longname.data(), 0x1012u, 0, &raw), kBadName);
+    if (raw)
+        static_cast<OleStorageObj*>(raw)->lpVtbl->Release(static_cast<OleStorageObj*>(raw));
+    EXPECT_EQ(g_mock_vfs.size(), files_before);
+}
+
+// Compound-file helpers for the tests below (all calls stay in the mock VFS).
+namespace docfile
+{
+using namespace host_ole32;
+
+// Create an empty stream called `name` under stg.
+void AddStream(OleStorageObj* stg, const char* name)
+{
+    auto wname = ToUtf16(name);
+    void* raw = nullptr;
+    EXPECT_EQ(stg->lpVtbl->CreateStream(stg, wname.data(), 0x12u, 0, 0, &raw), S_OK);
+    if (raw)
+        static_cast<OleStreamObj*>(raw)->lpVtbl->Release(static_cast<OleStreamObj*>(raw));
+}
+
+bool HasStream(OleStorageObj* stg, const char* name)
+{
+    auto wname = ToUtf16(name);
+    void* raw = nullptr;
+    const bool ok = stg->lpVtbl->OpenStream(stg, wname.data(), nullptr, 0x10u, 0, &raw) == S_OK;
+    if (raw)
+        static_cast<OleStreamObj*>(raw)->lpVtbl->Release(static_cast<OleStreamObj*>(raw));
+    return ok;
+}
+
+void Close(OleStorageObj* stg)
+{
+    if (stg)
+        stg->lpVtbl->Release(stg);
+}
+
+OleStorageObj* Create(const char* path, DWORD mode)
+{
+    auto wpath = ToUtf16(path);
+    void* raw = nullptr;
+    EXPECT_EQ(StgCreateDocfile(wpath.data(), mode, 0, &raw), S_OK);
+    return static_cast<OleStorageObj*>(raw);
+}
+
+OleStorageObj* Open(const char* path, DWORD mode)
+{
+    auto wpath = ToUtf16(path);
+    void* raw = nullptr;
+    EXPECT_EQ(StgOpenStorage(wpath.data(), nullptr, mode, nullptr, 0, &raw), S_OK);
+    return static_cast<OleStorageObj*>(raw);
+}
+} // namespace docfile
+
+// A transacted overwrite happens at root Commit; without one the old contents stay.
+void TestOle32TransactedCreateDefersTheOverwrite()
+{
+    using namespace host_ole32;
+    const DWORD kTransactedCreate = 0x11012u;
+    const char* path = "/tmp/report.ole";
+
+    auto* stg = docfile::Create(path, 0x1012u);
+    docfile::AddStream(stg, "Old");
+    docfile::Close(stg);
+    const std::vector<uint8_t> original = g_mock_vfs[path];
+
+    // Released without Commit.
+    stg = docfile::Create(path, kTransactedCreate);
+    EXPECT_TRUE(g_mock_vfs[path] == original);
+    EXPECT_TRUE(!docfile::HasStream(stg, "Old"));
+    docfile::AddStream(stg, "New");
+    docfile::Close(stg);
+    EXPECT_TRUE(g_mock_vfs[path] == original);
+    g_mock_vfs[path] = original;
+
+    // StgCreateStorageEx follows the same rule.
+    auto wpath = ToUtf16(path);
+    void* raw = nullptr;
+    EXPECT_EQ(StgCreateStorageEx(wpath.data(), kTransactedCreate, 0, 0, nullptr, nullptr, nullptr, &raw), S_OK);
+    docfile::Close(static_cast<OleStorageObj*>(raw));
+    EXPECT_TRUE(g_mock_vfs[path] == original);
+    g_mock_vfs[path] = original;
+
+    // Revert before the first Commit leaves the new, empty storage and the old file.
+    stg = docfile::Create(path, kTransactedCreate);
+    docfile::AddStream(stg, "New");
+    EXPECT_EQ(stg->lpVtbl->Revert(stg), S_OK);
+    EXPECT_TRUE(!docfile::HasStream(stg, "New"));
+    EXPECT_TRUE(!docfile::HasStream(stg, "Old"));
+    EXPECT_TRUE(g_mock_vfs[path] == original);
+    g_mock_vfs[path] = original;
+
+    // Commit replaces the file.
+    docfile::AddStream(stg, "New");
+    EXPECT_EQ(stg->lpVtbl->Commit(stg, 0u), S_OK);
+    docfile::Close(stg);
+    stg = docfile::Open(path, 0x10u);
+    EXPECT_TRUE(docfile::HasStream(stg, "New"));
+    EXPECT_TRUE(!docfile::HasStream(stg, "Old"));
+    docfile::Close(stg);
+
+    // A name with no file yet is created at once, transacted or not.
+    stg = docfile::Create("/tmp/fresh.ole", kTransactedCreate);
+    EXPECT_TRUE(!g_mock_vfs["/tmp/fresh.ole"].empty());
+    docfile::Close(stg);
+
+    // The same over a byte array that already holds a document.
+    void* lkb_raw = nullptr;
+    EXPECT_EQ(CreateILockBytesOnHGlobal(nullptr, 1, &lkb_raw), S_OK);
+    raw = nullptr;
+    EXPECT_EQ(StgCreateDocfileOnILockBytes(lkb_raw, 0x1012u, 0u, &raw), S_OK);
+    stg = static_cast<OleStorageObj*>(raw);
+    docfile::AddStream(stg, "Old");
+    docfile::Close(stg);
+    auto reopen = [lkb_raw]()
+    {
+        void* out = nullptr;
+        EXPECT_EQ(StgOpenStorageOnILockBytes(lkb_raw, nullptr, 0x10u, nullptr, 0, &out), S_OK);
+        return static_cast<OleStorageObj*>(out);
+    };
+
+    raw = nullptr;
+    EXPECT_EQ(StgCreateDocfileOnILockBytes(lkb_raw, kTransactedCreate, 0u, &raw), S_OK);
+    stg = static_cast<OleStorageObj*>(raw);
+    docfile::AddStream(stg, "New");
+    docfile::Close(stg);
+    auto* seen = reopen();
+    EXPECT_TRUE(docfile::HasStream(seen, "Old"));
+    docfile::Close(seen);
+
+    raw = nullptr;
+    EXPECT_EQ(StgCreateDocfileOnILockBytes(lkb_raw, kTransactedCreate, 0u, &raw), S_OK);
+    stg = static_cast<OleStorageObj*>(raw);
+    EXPECT_EQ(stg->lpVtbl->Revert(stg), S_OK);
+    EXPECT_TRUE(!docfile::HasStream(stg, "Old"));
+    docfile::AddStream(stg, "New");
+    EXPECT_EQ(stg->lpVtbl->Commit(stg, 0u), S_OK);
+    seen = reopen();
+    EXPECT_TRUE(docfile::HasStream(seen, "New"));
+    EXPECT_TRUE(!docfile::HasStream(seen, "Old"));
+    docfile::Close(seen);
+    docfile::Close(stg);
+    static_cast<OleLockBytesObj*>(lkb_raw)->lpVtbl->Release(static_cast<OleLockBytesObj*>(lkb_raw));
+}
+
+// CopyTo reports what the destination refused instead of claiming the copy happened.
+void TestOle32CopyToReportsRefusals()
+{
+    using namespace host_ole32;
+    const uint32_t kAccessDenied = 0x80030005u;
+    const uint32_t kExists = 0x80030050u;
+    const uint32_t kReverted = 0x80030102u;
+    auto sname = ToUtf16("S");
+
+    auto addStorage = [](OleStorageObj* stg, const char* name)
+    {
+        auto wname = ToUtf16(name);
+        void* raw = nullptr;
+        EXPECT_EQ(stg->lpVtbl->CreateStorage(stg, wname.data(), 0x12u, 0, 0, &raw), S_OK);
+        return static_cast<OleStorageObj*>(raw);
+    };
+    auto copy = [](OleStorageObj* from, OleStorageObj* to)
+    { return from->lpVtbl->CopyTo(from, 0, nullptr, nullptr, to); };
+
+    // Source: stream "A", and storage "S" holding stream "Inner".
+    auto* src = docfile::Create("/tmp/copy-src.ole", 0x1012u);
+    docfile::AddStream(src, "A");
+    auto* inner = addStorage(src, "S");
+    docfile::AddStream(inner, "Inner");
+    docfile::Close(inner);
+
+    auto* dst = docfile::Create("/tmp/copy-dst.ole", 0x1012u);
+    EXPECT_EQ(copy(src, dst), S_OK);
+    EXPECT_TRUE(docfile::HasStream(dst, "A"));
+    docfile::Close(dst);
+
+    // A read-only destination takes nothing, even from an empty source.
+    auto* ro = docfile::Open("/tmp/copy-dst.ole", 0x10u);
+    EXPECT_EQ(copy(src, ro), kAccessDenied);
+    auto* empty = docfile::Create("/tmp/copy-empty.ole", 0x1012u);
+    EXPECT_EQ(copy(empty, ro), kAccessDenied);
+    docfile::Close(ro);
+
+    // A destroyed destination.
+    dst = docfile::Create("/tmp/copy-dst.ole", 0x1012u);
+    auto* gone = addStorage(dst, "S");
+    EXPECT_EQ(dst->lpVtbl->DestroyElement(dst, sname.data()), S_OK);
+    EXPECT_EQ(copy(empty, gone), kReverted);
+    docfile::Close(gone);
+    docfile::Close(dst);
+    docfile::Close(empty);
+
+    // A stream in the way of a source storage, and a storage in the way of a source stream.
+    dst = docfile::Create("/tmp/copy-dst.ole", 0x1012u);
+    docfile::AddStream(dst, "S");
+    EXPECT_EQ(copy(src, dst), kExists);
+    docfile::Close(dst);
+    dst = docfile::Create("/tmp/copy-dst.ole", 0x1012u);
+    docfile::Close(addStorage(dst, "A"));
+    EXPECT_EQ(copy(src, dst), kExists);
+    docfile::Close(dst);
+
+    // The same one level down.
+    dst = docfile::Create("/tmp/copy-dst.ole", 0x1012u);
+    auto* sub = addStorage(dst, "S");
+    docfile::Close(addStorage(sub, "Inner"));
+    docfile::Close(sub);
+    EXPECT_EQ(copy(src, dst), kExists);
+    docfile::Close(dst);
+    docfile::Close(src);
+}
+
+// A Commit that could not write the file must not become the "committed" state.
+void TestOle32RevertAfterFailedCommit()
+{
+    using namespace host_ole32;
+    const char* path = "/tmp/failed-commit.ole";
+    auto* stg = docfile::Create(path, 0x1012u);
+    docfile::AddStream(stg, "A");
+    docfile::Close(stg);
+    const std::vector<uint8_t> original = g_mock_vfs[path];
+
+    stg = docfile::Open(path, 0x10012u);
+    docfile::AddStream(stg, "B");
+    host_ole32::g_mock_rename_fails = true;
+    EXPECT_TRUE(stg->lpVtbl->Commit(stg, 0u) != S_OK);
+    host_ole32::g_mock_rename_fails = false;
+    EXPECT_TRUE(g_mock_vfs[path] == original);
+    EXPECT_EQ(stg->lpVtbl->Revert(stg), S_OK);
+    EXPECT_TRUE(!docfile::HasStream(stg, "B"));
+    EXPECT_TRUE(docfile::HasStream(stg, "A"));
+    docfile::Close(stg);
+}
+
+// Objects opened on an element stay callable after it is destroyed, and fail.
+void TestOle32DestroyedElementsAreReverted()
+{
+    using namespace host_ole32;
+    const uint32_t kReverted = 0x80030102u;
+    void* lkb_raw = nullptr;
+    EXPECT_EQ(CreateILockBytesOnHGlobal(nullptr, 1, &lkb_raw), S_OK);
+    void* raw = nullptr;
+    EXPECT_EQ(StgCreateDocfileOnILockBytes(lkb_raw, 0x1012u, 0u, &raw), S_OK);
+    auto* root = static_cast<OleStorageObj*>(raw);
+    auto a = ToUtf16("A");
+    auto s = ToUtf16("S");
+    auto d = ToUtf16("Deep");
+    void* sub_raw = nullptr;
+    EXPECT_EQ(root->lpVtbl->CreateStorage(root, a.data(), 0x12u, 0, 0, &sub_raw), S_OK);
+    auto* sub = static_cast<OleStorageObj*>(sub_raw);
+    void* stm_raw = nullptr;
+    EXPECT_EQ(sub->lpVtbl->CreateStream(sub, s.data(), 0x12u, 0, 0, &stm_raw), S_OK);
+    auto* stm = static_cast<OleStreamObj*>(stm_raw);
+    void* deep_raw = nullptr;
+    EXPECT_EQ(sub->lpVtbl->CreateStorage(sub, d.data(), 0x12u, 0, 0, &deep_raw), S_OK);
+    auto* deep = static_cast<OleStorageObj*>(deep_raw);
+    void* enum_raw = nullptr;
+    EXPECT_EQ(sub->lpVtbl->EnumElements(sub, 0, nullptr, 0, &enum_raw), S_OK);
+    auto* en = static_cast<OleEnumStatStgObj*>(enum_raw);
+
+    EXPECT_EQ(root->lpVtbl->DestroyElement(root, a.data()), S_OK);
+
+    DuetStatStg st = {};
+    void* out = nullptr;
+    ULONG n = 0;
+    char byte = 0;
+    EXPECT_EQ(sub->lpVtbl->Stat(sub, &st, 1u), kReverted);
+    EXPECT_EQ(sub->lpVtbl->CreateStream(sub, d.data(), 0x12u, 0, 0, &out), kReverted);
+    EXPECT_EQ(sub->lpVtbl->OpenStream(sub, s.data(), nullptr, 0x12u, 0, &out), kReverted);
+    EXPECT_EQ(sub->lpVtbl->Commit(sub, 0u), kReverted);
+    EXPECT_EQ(deep->lpVtbl->Stat(deep, &st, 1u), kReverted);
+    EXPECT_EQ(deep->lpVtbl->DestroyElement(deep, d.data()), kReverted);
+    EXPECT_EQ(stm->lpVtbl->Write(stm, "x", 1u, &n), kReverted);
+    EXPECT_EQ(stm->lpVtbl->Read(stm, &byte, 1u, &n), kReverted);
+    EXPECT_EQ(stm->lpVtbl->Stat(stm, &st, 1u), kReverted);
+    EXPECT_EQ(stm->lpVtbl->Clone(stm, &out), kReverted);
+    EXPECT_EQ(en->lpVtbl->Next(en, 1u, &st, &n), kReverted);
+
+    deep->lpVtbl->Release(deep);
+    en->lpVtbl->Release(en);
+    stm->lpVtbl->Release(stm);
+    sub->lpVtbl->Release(sub);
+    root->lpVtbl->Release(root);
+
+    // Revert of a transacted root does the same to what it discards.
+    raw = nullptr;
+    EXPECT_EQ(StgOpenStorageOnILockBytes(lkb_raw, nullptr, 0x10012u, nullptr, 0, &raw), S_OK);
+    root = static_cast<OleStorageObj*>(raw);
+    stm_raw = nullptr;
+    EXPECT_EQ(root->lpVtbl->CreateStream(root, s.data(), 0x12u, 0, 0, &stm_raw), S_OK);
+    stm = static_cast<OleStreamObj*>(stm_raw);
+    EXPECT_EQ(root->lpVtbl->Revert(root), S_OK);
+    EXPECT_EQ(stm->lpVtbl->Write(stm, "x", 1u, &n), kReverted);
+    stm->lpVtbl->Release(stm);
+    root->lpVtbl->Release(root);
+    static_cast<OleLockBytesObj*>(lkb_raw)->lpVtbl->Release(static_cast<OleLockBytesObj*>(lkb_raw));
+}
+
 // ============================================================================
 // 4. iphlpapi: MIB tables + Longest-Prefix-Match GetBestRoute
 // ============================================================================
@@ -1207,14 +1726,25 @@ void TestIphlpapiMibAndRoutes()
     void* next_aa = *reinterpret_cast<void**>(aa_buf.data() + 8u);
     EXPECT_TRUE(next_aa != nullptr);
     EXPECT_EQ(iphlp_rd32(static_cast<uint8_t*>(next_aa) + 4u), IPHLP_IF_INDEX_LOOPBACK);
+    // Real x64 IP_ADAPTER_ADDRESSES_LH: FirstWinsServerAddress at 200,
+    // FirstGatewayAddress at 208, Luid at 224.
+    EXPECT_TRUE(*reinterpret_cast<void**>(aa_buf.data() + 192u) == nullptr); // ReceiveLinkSpeed
+    EXPECT_TRUE(*reinterpret_cast<void**>(aa_buf.data() + 200u) == nullptr); // no WINS server
+    EXPECT_TRUE(*reinterpret_cast<void**>(aa_buf.data() + 208u) != nullptr);
+    EXPECT_EQ(iphlp_rd64(aa_buf.data() + 224u), iphlp_make_luid(IPHLP_IF_INDEX_ETH0));
 
     // GetAdaptersInfo
     ULONG ai_len = 0;
     EXPECT_EQ(GetAdaptersInfo(nullptr, &ai_len), ERROR_BUFFER_OVERFLOW);
+    // Real x64 IP_ADAPTER_INFO (iptypes.h): 704 bytes, IpAddressList at 440
+    // (string at +8), GatewayList at 488. Two adapters.
+    EXPECT_EQ(ai_len, 2u * 704u);
     std::vector<uint8_t> ai_buf(ai_len);
     EXPECT_EQ(GetAdaptersInfo(ai_buf.data(), &ai_len), NO_ERROR);
-    EXPECT_STREQ(reinterpret_cast<const char*>(ai_buf.data() + 436u + 8u), "192.168.10.42");
-    EXPECT_STREQ(reinterpret_cast<const char*>(ai_buf.data() + 476u + 8u), "192.168.10.1");
+    EXPECT_STREQ(reinterpret_cast<const char*>(ai_buf.data() + 448u), "192.168.10.42");
+    EXPECT_STREQ(reinterpret_cast<const char*>(ai_buf.data() + 464u), "255.255.255.0");
+    EXPECT_STREQ(reinterpret_cast<const char*>(ai_buf.data() + 496u), "192.168.10.1");
+    EXPECT_TRUE(*reinterpret_cast<uint8_t**>(ai_buf.data()) == ai_buf.data() + 704u);
 
     // GetIfTable & GetIfTable2
     ULONG if_len = 0;
@@ -1335,14 +1865,86 @@ void TestIphlpapiMibAndRoutes()
 
 } // namespace
 
+// Every SID string code with a fixed SID (Microsoft Learn "SID Strings"; RIDs
+// as in winnt.h), plus LA/LG on the local machine SID the token code uses.
+void test_sddl_fixed_sid_aliases()
+{
+    struct Alias
+    {
+        const char* code;
+        const char* sid;
+    };
+    static const Alias kAliases[] = {
+        {"AC", "S-1-15-2-1"},         {"AO", "S-1-5-32-548"},       {"SO", "S-1-5-32-549"},
+        {"PO", "S-1-5-32-550"},       {"BO", "S-1-5-32-551"},       {"RE", "S-1-5-32-552"},
+        {"RU", "S-1-5-32-554"},       {"RD", "S-1-5-32-555"},       {"NO", "S-1-5-32-556"},
+        {"MU", "S-1-5-32-558"},       {"LU", "S-1-5-32-559"},       {"IS", "S-1-5-32-568"},
+        {"CY", "S-1-5-32-569"},       {"ER", "S-1-5-32-573"},       {"CD", "S-1-5-32-574"},
+        {"RA", "S-1-5-32-575"},       {"ES", "S-1-5-32-576"},       {"HA", "S-1-5-32-578"},
+        {"AA", "S-1-5-32-579"},       {"RM", "S-1-5-32-580"},       {"MS", "S-1-5-32-577"},
+        {"SH", "S-1-5-32-585"},       {"HO", "S-1-5-32-584"},       {"ED", "S-1-5-9"},
+        {"WR", "S-1-5-33"},           {"AS", "S-1-18-1"},           {"SS", "S-1-18-2"},
+        {"MP", "S-1-16-8448"},        {"UD", "S-1-5-84-0-0-0-0-0"}, {"LA", "S-1-5-21-1-1-1-500"},
+        {"LG", "S-1-5-21-1-1-1-501"}, {"AG", "S-1-5-32-586"},
+    };
+    uint32_t err = 0;
+    void* ace_sd = nullptr;
+    EXPECT_TRUE(duet_sec_sddl_to_sd_a("D:(A;;GA;;;AC)", DUET_SDDL_REVISION_1, &ace_sd, nullptr, &kHostSecOps, &err));
+    HostSecFree(ace_sd);
+    for (const Alias& a : kAliases)
+    {
+        const std::string by_code = std::string("O:") + a.code;
+        const std::string by_sid = std::string("O:") + a.sid;
+        void* sd_code = nullptr;
+        void* sd_sid = nullptr;
+        uint32_t code_size = 0;
+        uint32_t sid_size = 0;
+        const bool parsed =
+            duet_sec_sddl_to_sd_a(by_code.c_str(), DUET_SDDL_REVISION_1, &sd_code, &code_size, &kHostSecOps, &err) != 0;
+        EXPECT_TRUE(parsed);
+        EXPECT_TRUE(
+            duet_sec_sddl_to_sd_a(by_sid.c_str(), DUET_SDDL_REVISION_1, &sd_sid, &sid_size, &kHostSecOps, &err));
+        if (!parsed)
+        {
+            std::fprintf(stderr, "  alias %s refused\n", a.code);
+            HostSecFree(sd_sid);
+            continue;
+        }
+        EXPECT_EQ(code_size, sid_size);
+        EXPECT_EQ(std::memcmp(sd_code, sd_sid, code_size), 0);
+        char* text = nullptr;
+        uint32_t text_len = 0;
+        EXPECT_TRUE(duet_sec_sd_to_sddl_a(sd_code, DUET_SDDL_REVISION_1, DUET_OWNER_SECURITY_INFORMATION, &text,
+                                          &text_len, &kHostSecOps, &err));
+        EXPECT_TRUE(text != nullptr && by_code == text);
+        HostSecFree(text);
+        HostSecFree(sd_code);
+        HostSecFree(sd_sid);
+    }
+    // Domain-relative codes stay refused: there is no domain to take a SID
+    // from. Windows refuses RS on a machine outside a domain too.
+    for (const char* code : {"O:DA", "O:DU", "O:DG", "O:EA", "O:RS", "O:QQ"})
+    {
+        void* none = nullptr;
+        EXPECT_FALSE(duet_sec_sddl_to_sd_a(code, DUET_SDDL_REVISION_1, &none, nullptr, &kHostSecOps, &err));
+    }
+}
+
 int main()
 {
+    test_sddl_fixed_sid_aliases();
     TestSddlRoundTripAndAliases();
     TestSetEntriesInAclAndAccessCheck();
     TestTokenInformationAndMembership();
     TestEtwRing();
     TestRpcrt4UuidsBindingsAndNdr();
     TestOle32MallocCfbAndMonikers();
+    TestOle32HGlobalContentIsNotAHeader();
+    TestOle32DocfileModes();
+    TestOle32TransactedCreateDefersTheOverwrite();
+    TestOle32CopyToReportsRefusals();
+    TestOle32RevertAfterFailedCommit();
+    TestOle32DestroyedElementsAreReverted();
     TestIphlpapiMibAndRoutes();
     return finish_main("test_win32_advapi_rpc_ole_wave16");
 }

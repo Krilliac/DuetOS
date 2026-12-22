@@ -42,6 +42,7 @@ inline constexpr i64 kENFILE = -23;
 inline constexpr i64 kEMFILE = -24;
 inline constexpr i64 kEAGAIN = -11;
 inline constexpr i64 kEEXIST = -17;
+inline constexpr i64 kEXDEV = -18;
 inline constexpr i64 kEFBIG = -27;
 inline constexpr i64 kENOSPC = -28;
 inline constexpr i64 kENOTEMPTY = -39;
@@ -61,6 +62,10 @@ inline constexpr i64 kEIDRM = -43;
 inline constexpr i64 kENOTSOCK = -88;
 inline constexpr i64 kECONNREFUSED = -111;
 inline constexpr i64 kEINPROGRESS = -115;
+
+// The most one read / write style call moves: Linux MAX_RW_COUNT, INT_MAX
+// rounded down to a page.
+inline constexpr u64 kLinuxMaxRwCount = 0x7FFFF000;
 
 // File-mode creation mask (umask(2)). Every Linux process starts with 022;
 // umask(2) exchanges the per-process value (Process::linux_umask_raw), fork
@@ -759,15 +764,16 @@ i64 DoAdjtimex(u64 user_buf);
 // NowNs() directly.
 i64 LinuxRealtimeOffsetNs();
 
-// Current CLOCK_REALTIME reading in ns since the Unix epoch (RTC plus the
-// settimeofday offset; falls back to NowNs() if the RTC is unreadable).
-// Used by syscall_timer.cpp to convert TIMER_ABSTIME CLOCK_REALTIME
-// deadlines onto the monotonic axis the timer table runs on.
-u64 LinuxRealtimeNowNs();
-
 // CLOCK_REALTIME ns through the same vDSO-coherent source clock_gettime uses.
 // The source of every file timestamp the Linux ABI stamps (linux_stat_times.h).
 u64 LinuxRealtimeVdsoNowNs();
+
+// What clock_gettime reports now for a wall, TAI, monotonic or boot clock.
+// Compare an absolute time from a program with this, never with
+// time::MonotonicNs: the vDSO page has a rate of its own and the two drift
+// apart. Without a TSC it reads the RTC (milliseconds): hold no spinlock.
+enum class LinuxClockAxis : u8; // linux_time_rules.h
+u64 LinuxClockAxisNowNs(LinuxClockAxis axis);
 
 // Scheduler-policy handlers (syscall_sched.cpp). v0 has one real
 // scheduler (round-robin kernel threads) and BSP-only SMP, so
@@ -901,6 +907,10 @@ void LinuxTimerOnThreadExit(::duetos::core::Process* p, u64 tid);
 // re-map every armed TIMER_ABSTIME CLOCK_REALTIME POSIX timer (Linux
 // clock_was_set). Call with no lock held.
 void LinuxTimerClockWasSet();
+// Its timerfd half (syscall_async_io.cpp), called by LinuxTimerClockWasSet.
+void LinuxTimerfdClockWasSet();
+// Call before the step, while the old time can still be read, with no lock held.
+void LinuxTimerfdClockWillBeSet();
 
 // SysV SHM exit-time drain (sysv_ipc.cpp) — called from ProcessRelease.
 // Drops the refcount DoShmat took for every attachment the process still

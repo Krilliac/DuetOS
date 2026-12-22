@@ -15,6 +15,7 @@
 #include "net/wifi.h"
 #include "net/wireless/test/loopback_driver.h"
 #include "sched/sched.h"
+#include "util/random.h"
 #endif
 
 namespace duetos::net::wireless
@@ -216,7 +217,7 @@ MockSaeAp* SaeApFromCtx(WirelessDevice* wdev)
     return ::duetos::core::Result<void>{};
 }
 
-::duetos::core::Result<void> MockSaeOpScan(WirelessDevice* wdev, const WirelessScanRequest& /*req*/)
+::duetos::core::Result<void> MockSaeOpScan(WirelessDevice* wdev, const WirelessScanRequest& req)
 {
     MockSaeAp* ap = SaeApFromCtx(wdev);
     if (ap == nullptr)
@@ -232,7 +233,9 @@ MockSaeAp* SaeApFromCtx(WirelessDevice* wdev)
     rx.frame_len = blen;
     rx.rssi_dbm = -42;
     rx.channel = ap->channel;
-    return WirelessDeliverBeacon(wdev, rx);
+    auto delivered = WirelessDeliverBeacon(wdev, rx);
+    WirelessDeliverScanComplete(wdev, req.scan_id);
+    return delivered;
 }
 
 ::duetos::core::Result<void> MockSaeOpSendMgmtFrame(WirelessDevice* wdev, const u8* frame, u32 frame_len,
@@ -1048,7 +1051,8 @@ void MockIspInit()
 
 void MockIspSelfTest()
 {
-    if (!g_registered)
+    // Without a seeded pool the handshake below is refused by design.
+    if (!g_registered || !::duetos::core::RandomIsSeeded())
         return;
 
     WifiScanResult scan[kWifiMaxScanResults] = {};

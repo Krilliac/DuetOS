@@ -5,7 +5,7 @@
  *
  * Exercises read/write (kernel & user-staged paths), ring wrap-around,
  * exact 4 KiB capacity bounds, EOF, broken-pipe (EPIPE), refcount retain/
- * release symmetry, 16-slot pool cap & reuse, OOM rollback, splice/tee,
+ * release symmetry, the pool cap & slot reuse, OOM rollback, splice/tee,
  * multi-threaded blocking wakeup, cancellable waits (-EINTR), and
  * pin-deferred teardown under ASan/UBSan/TSan.
  */
@@ -43,12 +43,15 @@ void TestBasicKernelAndUserReadWrite()
     const i64 wrote = PipeWriteKernel(slot, reinterpret_cast<const u8*>(msg), sizeof(msg));
     EXPECT_EQ(wrote, static_cast<i64>(sizeof(msg)));
     EXPECT_TRUE(PipeReadReady(slot));
+    EXPECT_EQ(PipeBytesReady(slot), sizeof(msg)); // FIONREAD
+    EXPECT_EQ(PipeBytesReady(kPipePoolCap), 0u);
 
     char out[32] = {};
     const i64 got = PipeReadKernel(slot, reinterpret_cast<u8*>(out), sizeof(out));
     EXPECT_EQ(got, static_cast<i64>(sizeof(msg)));
     EXPECT_STREQ(out, msg);
     EXPECT_FALSE(PipeReadReady(slot));
+    EXPECT_EQ(PipeBytesReady(slot), 0u);
 
     // User-buffer path stages at most 256 bytes per call.
     u8 user_src[400];
@@ -212,7 +215,7 @@ void TestPoolCapBoundsAndOom()
     EXPECT_EQ(PipePoolHostLiveCount(), 0u);
     PipePoolHostSetAllocFail(false);
 
-    // Fill all kPipePoolCap (16) slots.
+    // Fill all kPipePoolCap slots.
     i32 slots[kPipePoolCap];
     bool seen[kPipePoolCap] = {};
     for (u32 i = 0; i < kPipePoolCap; ++i)
@@ -224,7 +227,7 @@ void TestPoolCapBoundsAndOom()
     }
     EXPECT_EQ(PipePoolHostLiveCount(), kPipePoolCap);
 
-    // 17th allocation fails and does not leak its ring buffer.
+    // One more allocation fails and does not leak its ring buffer.
     EXPECT_EQ(PipeAlloc(), -1);
     EXPECT_EQ(PipePoolHostLiveCount(), kPipePoolCap);
 

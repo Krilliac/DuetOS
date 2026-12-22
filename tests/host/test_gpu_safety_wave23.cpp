@@ -552,6 +552,14 @@ struct MmioWriteEvent
     u32 value = 0u;
 };
 
+// Literal BAR5 byte offsets, (GC seg0 + dword) * 4, the same on GFX9 and GFX10
+// (Linux v6.12 gc_9_0_offset.h, gc_10_1_0_offset.h). Not the driver's constants:
+// a fake keyed on those agrees with any mistake in them.
+constexpr u64 kHwCpRb0Base = 0xC100u;
+constexpr u64 kHwCpRb0Cntl = 0xC104u;
+constexpr u64 kHwCpRb0BaseHi = 0xC2C4u;
+constexpr u64 kHwCpRb0Rptr = 0x8700u;
+
 struct RecordingMmioBank
 {
     u32 cp_rb0_base = 0u;
@@ -568,17 +576,17 @@ struct RecordingMmioBank
     {
         auto* self = static_cast<RecordingMmioBank*>(ctx);
         ++self->read_count;
-        if (self->inject_readback_mismatch && offset == kAmdRegCpRb0Base)
+        if (self->inject_readback_mismatch && offset == kHwCpRb0Base)
             return self->cp_rb0_base ^ 0xFFFFu;
         switch (offset)
         {
-        case kAmdRegCpRb0Base:
+        case kHwCpRb0Base:
             return self->cp_rb0_base;
-        case kAmdRegCpRb0BaseHi:
+        case kHwCpRb0BaseHi:
             return self->cp_rb0_base_hi;
-        case kAmdRegCpRb0Cntl:
+        case kHwCpRb0Cntl:
             return self->cp_rb0_cntl;
-        case kAmdRegCpRb0Rptr:
+        case kHwCpRb0Rptr:
             return self->cp_rb0_rptr;
         default:
             return 0u;
@@ -592,16 +600,16 @@ struct RecordingMmioBank
         self->writes.push_back(MmioWriteEvent{offset, value});
         switch (offset)
         {
-        case kAmdRegCpRb0Base:
+        case kHwCpRb0Base:
             self->cp_rb0_base = value;
             break;
-        case kAmdRegCpRb0BaseHi:
+        case kHwCpRb0BaseHi:
             self->cp_rb0_base_hi = value;
             break;
-        case kAmdRegCpRb0Cntl:
+        case kHwCpRb0Cntl:
             self->cp_rb0_cntl = value;
             break;
-        case kAmdRegCpRb0Rptr:
+        case kHwCpRb0Rptr:
             self->cp_rb0_rptr = value;
             break;
         default:
@@ -884,12 +892,12 @@ void TestAmdSafetyGateZeroMmioWrites()
         EXPECT_EQ(g_mock.dma_alloc_calls, 1u);
         EXPECT_EQ(g_mock.dma_free_calls, 0u);
         EXPECT_EQ(bank.write_count, 4u);
-        EXPECT_EQ(bank.writes[0].offset, kAmdRegCpRb0Cntl);
+        EXPECT_EQ(bank.writes[0].offset, kHwCpRb0Cntl);
         EXPECT_EQ(bank.writes[0].value, 0u);
-        EXPECT_EQ(bank.writes[1].offset, kAmdRegCpRb0BaseHi);
-        EXPECT_EQ(bank.writes[2].offset, kAmdRegCpRb0Base);
-        EXPECT_EQ(bank.writes[3].offset, kAmdRegCpRb0Cntl);
-        EXPECT_EQ(bank.writes[3].value, kAmdCpRbCntlSizeFor4KiB | kAmdCpRbCntlBlkszFor16Dw | kAmdCpRbCntlRptrWrEna);
+        EXPECT_EQ(bank.writes[1].offset, kHwCpRb0BaseHi);
+        EXPECT_EQ(bank.writes[2].offset, kHwCpRb0Base);
+        EXPECT_EQ(bank.writes[3].offset, kHwCpRb0Cntl);
+        EXPECT_EQ(bank.writes[3].value, kAmdCpRbCntlSizeFor4KiB | kAmdCpRbCntlBlkszFor16Dw);
 
         // Idempotent second call returns AlreadyExists with no extra MMIO writes.
         const auto res_dup = amd::Bringup(g, &ops);
@@ -916,7 +924,7 @@ void TestAmdSafetyGateZeroMmioWrites()
         EXPECT_EQ(g_mock.dma_alloc_calls, 1u);
         EXPECT_EQ(g_mock.dma_free_calls, 1u);
         EXPECT_EQ(bank.write_count, 5u);
-        EXPECT_EQ(bank.writes[4].offset, kAmdRegCpRb0Cntl);
+        EXPECT_EQ(bank.writes[4].offset, kHwCpRb0Cntl);
         EXPECT_EQ(bank.writes[4].value, 0u);
     }
 
@@ -1073,8 +1081,8 @@ void TestSafeModeAndBar0Guards()
         // Verify BAR5 CP_RB0 register area was untouched (remained all-zero).
         u32 cp_cntl = 1u;
         u32 cp_base = 1u;
-        std::memcpy(&cp_cntl, g_mock.bar5_mem + kAmdRegCpRb0Cntl, sizeof(cp_cntl));
-        std::memcpy(&cp_base, g_mock.bar5_mem + kAmdRegCpRb0Base, sizeof(cp_base));
+        std::memcpy(&cp_cntl, g_mock.bar5_mem + kHwCpRb0Cntl, sizeof(cp_cntl));
+        std::memcpy(&cp_base, g_mock.bar5_mem + kHwCpRb0Base, sizeof(cp_base));
         EXPECT_EQ(cp_cntl, 0u);
         EXPECT_EQ(cp_base, 0u);
 
@@ -1544,9 +1552,9 @@ void TestDualAmdGpuBar5IsolationAndReviewInvariants()
         u32 dgpu_cntl = 1u;
         u32 dgpu_base = 1u;
         u32 dgpu_base_hi = 1u;
-        std::memcpy(&dgpu_cntl, g_mock.bar5_mem + kAmdRegCpRb0Cntl, sizeof(dgpu_cntl));
-        std::memcpy(&dgpu_base, g_mock.bar5_mem + kAmdRegCpRb0Base, sizeof(dgpu_base));
-        std::memcpy(&dgpu_base_hi, g_mock.bar5_mem + kAmdRegCpRb0BaseHi, sizeof(dgpu_base_hi));
+        std::memcpy(&dgpu_cntl, g_mock.bar5_mem + kHwCpRb0Cntl, sizeof(dgpu_cntl));
+        std::memcpy(&dgpu_base, g_mock.bar5_mem + kHwCpRb0Base, sizeof(dgpu_base));
+        std::memcpy(&dgpu_base_hi, g_mock.bar5_mem + kHwCpRb0BaseHi, sizeof(dgpu_base_hi));
         EXPECT_EQ(dgpu_cntl, 0u);
         EXPECT_EQ(dgpu_base, 0u);
         EXPECT_EQ(dgpu_base_hi, 0u);
@@ -1554,9 +1562,9 @@ void TestDualAmdGpuBar5IsolationAndReviewInvariants()
         // Verify Raphael iGPU BAR5 DID receive its own CP_RB0 programming.
         u32 igpu_cntl = 0u;
         u32 igpu_base = 0u;
-        std::memcpy(&igpu_cntl, g_mock.bar5_mem_secondary + kAmdRegCpRb0Cntl, sizeof(igpu_cntl));
-        std::memcpy(&igpu_base, g_mock.bar5_mem_secondary + kAmdRegCpRb0Base, sizeof(igpu_base));
-        EXPECT_EQ(igpu_cntl, kAmdCpRbCntlSizeFor4KiB | kAmdCpRbCntlBlkszFor16Dw | kAmdCpRbCntlRptrWrEna);
+        std::memcpy(&igpu_cntl, g_mock.bar5_mem_secondary + kHwCpRb0Cntl, sizeof(igpu_cntl));
+        std::memcpy(&igpu_base, g_mock.bar5_mem_secondary + kHwCpRb0Base, sizeof(igpu_base));
+        EXPECT_EQ(igpu_cntl, kAmdCpRbCntlSizeFor4KiB | kAmdCpRbCntlBlkszFor16Dw);
         EXPECT_NE(igpu_base, 0u);
 
         // Self-test passes cleanly because Raphael came up.
@@ -1603,7 +1611,7 @@ void TestDualAmdGpuBar5IsolationAndReviewInvariants()
         EXPECT_EQ(res.error(), ErrorCode::NotReady);
         EXPECT_EQ(g_mock.dma_alloc_calls, 0u);
         u32 cntl = 1u;
-        std::memcpy(&cntl, g_mock.bar5_mem + kAmdRegCpRb0Cntl, sizeof(cntl));
+        std::memcpy(&cntl, g_mock.bar5_mem + kHwCpRb0Cntl, sizeof(cntl));
         EXPECT_EQ(cntl, 0u);
     }
 

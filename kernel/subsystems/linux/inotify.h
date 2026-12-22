@@ -52,7 +52,12 @@ void InotifyFsWatchInit();
 
 // Per-LinuxFd surface (state 10).
 i64 InotifyRead(u32 idx, u64 user_dst, u64 len, bool nonblocking);
+// Size of every queued record, header and name (FIONREAD); 0 for a dead slot.
+u64 InotifyBytesReady(u32 idx);
 void InotifyRelease(u32 idx);
+// True while events are queued. `*token` differs from an earlier sample iff
+// events were queued or read in between.
+bool InotifyPollState(u32 idx, u64* token);
 void InotifyRetain(u32 idx);
 
 } // namespace duetos::subsystems::linux::internal

@@ -90,8 +90,10 @@ Dedicated single-axis presets mirror this:
 | `x86_64-debug-redteam` | `DUETOS_ATTACK_SIM=ON` — runs the AttackSim red-team suite at end of `kernel_main`. Escalates the security guard to Enforce and the block write-guard to Deny, which poisons every subsequent image-load / sensitive-LBA write for the session — **not a normal-boot build**. |
 
 Every cache flag a preset sets is compiled by CI: `build-flavor-matrix` in
-`.github/workflows/build.yml` builds `ubsan-trap`, `san` and `release-karl`
-(each also bringup-smoked) plus `redteam` and `conv` (build only), and
+`.github/workflows/build.yml` builds and bringup-smokes `release-asserts`,
+`release-audit`, `release-lto`, `debug-fast`, `debug-ubsan-trap`,
+`debug-san`, `release-karl` and `release-lab`, and builds `debug-redteam`
+and `debug-conv` without a boot, and
 `tools/test/test-ci-preset-coverage-contract.py` fails `build-debug` if a new
 preset adds a flag no CI-built preset compiles. Adding a preset? Add it to the
 matrix in the same commit. CI pins `DUETOS_KARL_SEED` to the run id, so a red
@@ -106,7 +108,9 @@ make the build unbootable or unusable rather than more-checked:
   …) this is *thousands* of false-positive incidents per boot —
   enough to prevent the boot from completing inside the QEMU
   smoke window. Lives in `x86_64-debug-san` for targeted
-  conversion/truncation hunts.
+  conversion/truncation hunts. The host test `ubsan_integer_kat`
+  (clang only) runs the crypto self-tests and a few wrapping
+  kernel functions under the same family with every report fatal.
 - `-Wconversion` / `-Wsign-conversion` as a build-floor gate. Same
   reason as the integer sanitizer above: the kernel narrows
   deliberately and pervasively (network header fields are `u16`,
@@ -128,8 +132,11 @@ make the build unbootable or unusable rather than more-checked:
   smoke never finishes. Verbosity is not a check.
 - `DUETOS_PANIC_DEMO` / `CANARY_DEMO` / `TRAP_DEMO` /
   `GDB_DEMO` — deliberate-crash injectors that panic/halt at end
-  of `kernel_main`; driven per-invocation by their
-  `tools/debug/test-*.sh` scripts, not a preset.
+  of `kernel_main`; set per invocation, not by a preset.
+  `PANIC_DEMO`: `tools/debug/test-panic.sh`. `TRAP_DEMO`:
+  `tools/debug/test-trap.sh`. `GDB_DEMO`:
+  `tools/debug/duetos-gdb-attach.sh --demo`. `CANARY_DEMO` has no script:
+  configure with `-DDUETOS_CANARY_DEMO=ON`.
 - `DUETOS_ATTACK_SIM` — see `x86_64-debug-redteam` above.
 
 The `x86_64-kasan` preset is the heavier forensic variant (KASAN +
@@ -148,7 +155,8 @@ tools/dev/doctor.sh --build
 tools/dev/doctor.sh --live
 
 # Local CI-style gate. Defaults to doctor + wiki checks +
-# clang-format dry-run + CMake configure. Expensive steps are opt-in.
+# clang-format dry-run + Rust fmt/clippy/host tests (skip with --no-rust)
+# + CMake configure. Expensive steps are opt-in.
 tools/dev/check-local.sh
 tools/dev/check-local.sh --build --ctest
 tools/dev/check-local.sh --all
@@ -190,6 +198,49 @@ Output trees:
   configure (or `cmake --build --fresh`) to pick it up.
 - **Rust** via rustup nightly pinned in `rust-toolchain.toml` (see
   [Roadmap > Rust subsystems](../reference/Roadmap.md#rust-subsystems))
+
+### What a build compiles
+
+The kernel is linked twice: stage 1 with an empty symbol table, stage 2 with
+the table read from stage 1. Both links take the same objects.
+
+- `duetos-kernel-objects` (OBJECT library) compiles every kernel source once.
+- `duetos-kernel-config` (INTERFACE library) carries every include directory,
+  definition and option. The object library and both executables use it. Put a
+  new flag there, never on `duetos-kernel` or `duetos-kernel-stage1`: those
+  compile only the two files of their own stage, so the kernel would be built
+  without the flag and without an error. Configuring fails on such a line, and
+  so does `tools/test/test-kernel-compile-once-contract.py`.
+- `util/build_info.cpp` is the only source that sees the git strings, and
+  `duetos-kernel-build-date` (`cmake/DuetOSBuildDate.cmake`) takes the build time
+  when every other input of the link is ready. So a configure without a change
+  leaves the kernel alone, a new commit compiles two small files once CMake
+  configures again, and the build time is never older than the objects.
+  `tools/test/test-build-info-contract.py` checks this; with `--build-dir` it
+  configures and builds a finished tree again and expects no step (CI does that
+  in the debug job). A KARL build is the exception: it draws a new seed whenever
+  CMake configures, unless `DUETOS_KARL_SEED` is set, and every source gets it.
+- On the link line the objects keep the order of the source list (KARL shuffles
+  that list) and the files of a stage come last, which keeps the addresses of
+  stage 1 valid in stage 2.
+
+Each Win32 smoke program is a step of its own (`cmake/DuetOSSmokePes.cmake`).
+CMake reads the `APPS` table with `build-smokes.sh --list` when it configures
+and runs `build-smokes.sh --out-dir DIR --app NAME` for a program whose source
+or included headers (from the compiler's depfile) changed. Any edit of
+`build-smokes.sh`, one row included, configures again and compiles every
+program again (about 150 steps). The programs are linked with a time stamp of
+zero and written only if they differ, so an edit without effect ends there: no
+kernel source is compiled and the kernel is not linked. One exception: the first
+edit in a clean git tree adds the `+` to the commit hash, which links the kernel
+once. A row
+without a source, or an embedded program without a row, stops the configure
+step with its name. A step that a program needs before it compiles belongs in
+`build_app` in the script, for that program only: the steps run side by side.
+
+The Rust/C boundary check (`tools/test/check-rust-ffi.py`) runs when CMake
+configures and again in the Cargo step, right before Cargo. A file that appears
+in a crate configures again. A build without a change runs no step at all.
 
 ### Kernel warning floor
 
@@ -323,7 +374,14 @@ checks rather than compiled tests:
 ```bash
 python tools/test/run-contract-tests.py                # all gates
 python tools/test/run-contract-tests.py --pattern arp  # one subsystem
+python tools/test/run-contract-tests.py --jobs 1       # one after another
 ```
+
+The tests run side by side, one per processor and at most 8. A test that does
+not pass next to others runs again alone, and that verdict counts; a `NOTE`
+line names it, because a test that needs to be alone should be fixed. A test
+selected on its own, or run with `--jobs 1`, gets no second run. In the summary
+`WALL` is the time of the run and `SUM` the time of all tests.
 
 The runner defaults to a 420s per-test timeout on purpose:
 `test-parallel-claim-safety.py` drives real git repositories through
@@ -358,7 +416,7 @@ CI is wired in `.github/workflows/`:
   `tools/test/ccache-equivalence.sh` (run by hand, needs ccache) checks that a
   ccache-cold and a ccache-warm kernel are byte-identical to an uncached one
   (run on Node1, `x86_64-release`: identical sha256 for all three, 2026-12-19;
-  it pins `SOURCE_DATE_EPOCH` because the configure-time build date otherwise
+  it pins `SOURCE_DATE_EPOCH` because the build time in the image otherwise
   differs per build). The action takes `enabled` and `ccache` inputs; a job that
   uses it must apt-install ccache or pass `ccache: 'false'`. Pinned by
   `tools/test/test-ci-build-cache-contract.py`.
@@ -414,13 +472,12 @@ CI is wired in `.github/workflows/`:
   four `duetos_wifi80211` cargo-fuzz targets from a scratch copy (the repo-root
   `build-std` pin cannot be cleared by a nested cargo config), replays the
   checked-in corpus and fuzzes each target for 30 s.
-- `build.yml`'s `tool-smokes` job runs the standalone QEMU/OVMF smokes
-  `removable-media-boot`, `linux-dyn`, `bootslot-early-charge`,
-  `bootslot-grubenv` (builds the `test_w2k_boot_slot_accounting` host binary
-  first), `seal-passphrase`, `env-powerbtn`, `usb-profiles`, `iommu` and
-  `s3-cycle` (`tools/test/<name>-smoke.sh`) against the debug artifact, with QEMU, OVMF, GRUB-EFI, parted, mtools and
+- `build.yml`'s `tool-smokes` job runs the standalone smokes in its
+  `smoke:` matrix (25 scripts in `tools/test/`, see `build.yml`;
+  `bootslot-grubenv` builds the `test_w2k_boot_slot_accounting` host
+  binary first) against the debug artifact, with QEMU, OVMF, GRUB-EFI, parted, mtools and
   musl installed. Each leg runs with `TMPDIR` under the runner temp dir and
-  `DUETOS_KEEP_WORK=1` and uploads its serial logs as `tool-smoke-logs-<n>`. The `installer-uefi-smoke` job
+  `DUETOS_KEEP_WORK=1` and uploads its serial logs and the pictures of a failure as `tool-smoke-logs-<n>`. The `installer-uefi-smoke` job
   builds its own `DUETOS_INSTALLER_KERNEL_EMBED=ON` kernel and runs
   `installer-uefi-boot-smoke.sh`. A skip (exit 2) fails either job; the tool-smokes run step sets `DUETOS_SMOKE_STRICT=1` so `env-powerbtn-smoke.sh` exits 2 on SKIP. Neither
   gates `publish-rolling`.
@@ -457,7 +514,7 @@ See [Architecture Overview > CI topology](../getting-started/Architecture-Overvi
 
 | CMake option | Default | What it does |
 |--------------|---------|--------------|
-| `DUETOS_INSTALLER_KERNEL_EMBED` | `OFF` | Embed the stage-1 `duetos-kernel.elf` bytes into stage 2 via `.incbin` so the disk-installer's `install <handle> INSTALL` writes a real `/system/boot/duetos-kernel.elf` onto the freshly-formatted system partition. **Cost**: roughly doubles the kernel binary size and grows the ISO by the embedded stage-1 ELF payload. **Placement**: `kernel/arch/x86_64/linker.ld` floats `.kernel_elf_blob` at `max(32 MiB, post-.bss)` inside `boot.S`'s 1 GiB higher-half direct map and reserves `[_kernel_blob_start_phys, _kernel_blob_end_phys)` separately from `_kernel_start_phys.._kernel_end_phys` (see [Memory Management](../kernel/Memory-Management.md#memory-zones-and-zonedma-on-x86_64) for measured kernel sizes). **Boot caveat**: booting a `DUETOS_INSTALLER_KERNEL_EMBED=ON` image is unverified; treat the option as build-only / not self-bootable until verified in QEMU (the embedded bytes are correct for an installer that targets another disk).<br>Build with: `cmake -DDUETOS_INSTALLER_KERNEL_EMBED=ON --preset x86_64-debug`. |
+| `DUETOS_INSTALLER_KERNEL_EMBED` | `OFF` | Embed the stage-1 `duetos-kernel.elf` bytes into stage 2 via `.incbin` so the disk-installer's `install <handle> INSTALL` writes a real `/system/boot/duetos-kernel.elf` onto the freshly-formatted system partition. **Cost**: roughly doubles the kernel binary size and grows the ISO by the embedded stage-1 ELF payload. **Placement**: `kernel/arch/x86_64/linker.ld` floats `.kernel_elf_blob` at `max(32 MiB, post-.bss)` inside `boot.S`'s 1 GiB higher-half direct map and reserves `[_kernel_blob_start_phys, _kernel_blob_end_phys)` separately from `_kernel_start_phys.._kernel_end_phys` (see [Memory Management](../kernel/Memory-Management.md#memory-zones-and-zonedma-on-x86_64) for measured kernel sizes). CI job `installer-uefi-smoke` boots this configuration, installs from it and boots the installed disk under OVMF.<br>Build with: `cmake -DDUETOS_INSTALLER_KERNEL_EMBED=ON --preset x86_64-debug`. |
 
 ## Build Optimisations
 

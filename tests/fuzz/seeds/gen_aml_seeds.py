@@ -49,10 +49,13 @@ def nameseg(s: str) -> bytes:
 
 
 def pkg(body: bytes) -> bytes:
-    # 1-byte PkgLength (covers itself + body); valid while < 63.
+    # PkgLength covers itself + body: one byte below 64, two below 4096.
     n = len(body) + 1
-    assert n < 0x40, "seed body too long for 1-byte PkgLength"
-    return bytes([n]) + body
+    if n < 0x40:
+        return bytes([n]) + body
+    n += 1
+    assert n < 0x1000, "seed body too long for a 2-byte PkgLength"
+    return bytes([0x40 | (n & 0x0F), n >> 4]) + body
 
 
 def name_byte(seg: str, value: int) -> bytes:
@@ -101,6 +104,38 @@ def build(body: bytes) -> bytes:
     return bytes(header(total)) + body
 
 
+def eval_tables() -> bytes:
+    # A DSDT whose methods use what the interpreter implements, followed by an
+    # SSDT that adds a method to the same scope (fuzz_aml splits the input at
+    # the DSDT's length field).
+    local0, local1, arg0 = b"\x60", b"\x61", b"\x68"
+    one, zero = b"\x01", b"\x00"
+
+    def block(op: int, body: bytes) -> bytes:
+        return bytes([op]) + pkg(body)
+
+    loop = (b"\x70" + zero + local0                                          # Store(0, Local0)
+            + block(0xA2, b"\x95" + local0 + b"\x0a\x09"                     # While (LLess(Local0, 9))
+                    + b"\x72" + local0 + one + local0                        # Add
+                    + block(0xA0, b"\x93" + local0 + b"\x0a\x05" + b"\xa5")  # If (LEqual) Break
+                    + block(0xA1, b"\x75" + local1))                         # Else Increment
+            + b"\xa4" + local0)                                             # Return
+    bst = b"\xa4\x12" + pkg(b"\x04" + b"\x0a\x01" + b"\x0b\x34\x12" + b"\x0c\x78\x56\x34\x12" + b"\xff")
+    buf = (b"\x70\x11" + pkg(b"\x0a\x08" + b"DUETSEED") + local0               # Buffer(8)
+           + b"\xa4\x87" + local0)                                           # SizeOf
+    call = b"\xa4\x72" + nameseg("LOOP") + b"\x78" + arg0 + b"\x0a\x03" + local1 + local1 + local1
+    ec = (opregion("ECOR", 0x03, 0x00, 0xFF) + field("ECOR", 0x01, nameseg("ECB0") + b"\x08" + nameseg("ECB1") + b"\x04")
+          + method("_LID", 0, b"\x70\x0a\x05" + nameseg("ECB1") + b"\xa4" + nameseg("ECB0")))
+    dev = device("EC0_", ec + method("LOOP", 0, loop) + method("_BST", 0, bst) + method("SIZE", 0, buf)
+                 + method("CALL", 1, call)
+                 + method("NTFY", 0, b"\x86\x5c\x2e" + nameseg("_SB") + nameseg("EC0_") + b"\x0a\x80"
+                          + b"\x5b\x22\x0a\x01"))
+    dsdt = build(scope(bytes([0x5C]) + nameseg("_SB"), dev + name_word("LINK", 0x55AA)))
+    ssdt = bytearray(build(scope(bytes([0x5C]) + nameseg("_SB"), method("_PTS", 1, b"\xa4" + arg0))))
+    ssdt[0:4] = b"SSDT"
+    return dsdt + bytes(ssdt)
+
+
 def main() -> None:
     out = sys.argv[1] if len(sys.argv) > 1 else "corpus/aml"
     os.makedirs(out, exist_ok=True)
@@ -131,6 +166,48 @@ def main() -> None:
     )
     rich = scope(bytes([0x5C]) + nameseg("_SB"), inner) + s5_package()
     seeds["rich_tree.bin"] = build(rich)
+
+    seeds["eval.bin"] = eval_tables()
+
+    # A method behind 20 names. fuzz_aml_eval runs 16 objects per input and
+    # byte 9 (the checksum) picks them: 1 = from the 17th on.
+    late = b"".join(name_byte(f"N{i:03d}", i) for i in range(20))
+    late = bytearray(build(late + method("LATE", 0, b"\xa4\x72\x0a\x05\x0a\x03\x00")))
+    late[9] = 1
+    seeds["late_method.bin"] = bytes(late)
+
+    # The table ends inside CondRefOf: the method body is the last thing in it.
+    seeds["condref_end.bin"] = build(method("LAST", 0, b"\x5b\x12"))
+
+    # Objects the evaluator is asked for: names and methods that need
+    # themselves, and a computed region whose offset is its own field.
+    def hid(body: bytes) -> bytes:
+        return bytes([0x08]) + nameseg("_HID") + body
+
+    def sb(body: bytes) -> bytes:
+        return scope(bytes([0x5C]) + nameseg("_SB"), body)
+
+    def path(dev: str) -> bytes:  # \\_SB_.<dev>._HID
+        return bytes([0x5C, 0x2F, 0x03]) + nameseg("_SB") + nameseg(dev) + nameseg("_HID")
+
+    seeds["hid_int.bin"] = build(sb(device("PCI0", hid(bytes([0x0C, 0x41, 0xD0, 0x0A, 0x03])))))
+    seeds["hid_self.bin"] = build(sb(device("PCI0", hid(nameseg("_HID")))))
+    seeds["hid_pair.bin"] = build(sb(device("DEVA", hid(path("DEVB"))) + device("DEVB", hid(path("DEVA")))))
+    seeds["hid_package.bin"] = build(sb(device("PCI0", hid(bytes([0x12]) + pkg(bytes([0x02]) + nameseg("_HID") * 2)))))
+    seeds["hid_method.bin"] = build(
+        sb(device("PCI0", method("_HID", 0, bytes([0xA4, 0x72]) + nameseg("_HID") * 2 + bytes([0x00]))))
+    )
+    seeds["hid_while.bin"] = build(
+        sb(device("PCI0", method("_HID", 0, bytes([0xA2]) + pkg(bytes([0x01, 0xA2]) + pkg(bytes([0x01, 0x75, 0x60]))))))
+    )
+    region = bytes([0x5B, 0x80]) + nameseg("REGN") + bytes([0x00]) + nameseg("FLDN") + bytes([0x0A, 0x04])
+    seeds["crs_region.bin"] = build(
+        sb(
+            device("PCI0", method("_CRS", 0, bytes([0xA4]) + nameseg("FLDN")))
+            + region
+            + field("REGN", 0x01, nameseg("FLDN") + bytes([0x08]))
+        )
+    )
 
     for name, data in seeds.items():
         open(os.path.join(out, name), "wb").write(data)

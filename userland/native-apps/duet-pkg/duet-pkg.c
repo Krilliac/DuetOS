@@ -1,9 +1,11 @@
 /*
- * DuetOS — on-target package manager (v0.2 pinned verify & local install).
+ * DuetOS — on-target package manager (v0.3 pinned verify & local install).
  *
- * `duet-pkg` runs as a ring-3 native ELF spawned from /bin/duet-pkg.
- * v0.2 adds SHA-256-pinned file verification and atomic local installation
- * on top of the FIPS 180-4 SHA-256 core (`duet_pkg_core.h`):
+ * `duet-pkg` runs as a ring-3 native ELF from /bin/duet-pkg. The ring-3
+ * shell starts it without write authority (hash, verify); `pkg install` in
+ * the kernel shell, for an admin, starts it with console + fs read/write.
+ * Files are streamed through one buffer, so the tool sets no size limit; the
+ * file system does (wiki/tooling/Duet-Pkg.md, "Large files"):
  *
  *   subcommands:
  *     selftest                      — NIST SHA-256 KATs, streaming parity,
@@ -13,10 +15,12 @@
  *     hash <string>                 — print SHA-256 of an argv string.
  *     verify <path> <sha256-hex>    — read a local file and verify its
  *                                     SHA-256 against an exact 64-hex pin.
- *     install <src> <sha256> <dest> — verify <src> against <sha256>, then
- *                                     write <dest>.part and atomically
- *                                     rename it to <dest>. Never touches
- *                                     <dest> on pin or hash failure.
+ *     install <src> <sha256> <dest> — copy <src> to <dest>.<task id>.part while
+ *                                     hashing it, and rename that over
+ *                                     <dest> only when the digest matches
+ *                                     <sha256>. Any failure removes the
+ *                                     .part file and leaves <dest> alone.
+ *                                     Refused when <src> is that .part file.
  *     version | --version | -V
  *     help    | --help | -h
  *
@@ -38,9 +42,10 @@
 
 #include "duet_pkg_core.h"
 
-#define DUETPKG_VERSION "0.2.0-pinned"
-#define DUETPKG_INITIAL_BUF_BYTES (64u * 1024u)
+#define DUETPKG_VERSION "0.3.0-pinned"
+#define DUETPKG_IO_BUF_BYTES (64u * 1024u)
 #define DUETPKG_PATH_BUF_CAP 256u
+#define DUETPKG_PROGRESS_TICKS 500UL /* 5 s of duet_perf_counter() */
 
 /* ----------------------------------------------------------------
  * Helpers.
@@ -71,158 +76,269 @@ static void PrintHex32(const uint8_t d[DUETPKG_SHA256_BYTES])
     puts_str(out);
 }
 
-/* Read an entire file into `dst[0..cap)`.
- * Returns:
- *    0  -> EOF reached within `cap` bytes (`*out_len` set to exact size)
- *   -1  -> open or read error
- *   -2  -> file exceeds `cap` bytes (3-way overflow probe saw >= 1 more byte) */
-static int ReadWholeFile(const char* path, uint8_t* dst, size_t cap, size_t* out_len)
+/* Build "<dest>.<task id>.part" into `out[0..DUETPKG_PATH_BUF_CAP)`. The
+ * number is what getpid() returns here: the id of the calling task, not of
+ * the process. It is unique among running tasks, so the leftover of a killed
+ * install cannot make CREATE fail, and one install never deletes or publishes
+ * another's half-written file.
+ * GAP: a killed install's temp file stays on disk - remove it here once
+ * libc wraps SYS_DIR_OPEN/SYS_DIR_NEXT. */
+static int BuildTempPath(const char* dest_path, char* out)
 {
-    if (path == NULL || out_len == NULL || (dst == NULL && cap > 0u))
-        return -1;
-    const unsigned long h = duet_file_open(path);
-    if (h == 0UL)
-        return -1;
-
-    size_t total = 0u;
-    while (total < cap)
-    {
-        const long n = duet_handle_read(h, dst + total, cap - total);
-        if (n < 0L)
-        {
-            (void)duet_handle_close(h);
-            return -1;
-        }
-        if (n == 0L)
-        {
-            (void)duet_handle_close(h);
-            *out_len = total;
-            return 0;
-        }
-        total += (size_t)n;
-    }
-
-    uint8_t extra = 0u;
-    const long probe = duet_handle_read(h, &extra, 1u);
-    (void)duet_handle_close(h);
-    if (probe > 0L)
-        return -2;
-    if (probe < 0L)
-        return -1;
-    *out_len = total;
-    return 0;
-}
-
-/* Load `path` into a RW VM buffer and verify its SHA-256 against `expected_hex`.
- * Starts with a 64 KiB buffer and grows to `DUETPKG_MAX_PACKAGE_BYTES` (4 MiB)
- * only if the file exceeds 64 KiB.
- * Returns:
- *   0 -> verified OK (caller must free `*out_buf` via `duet_vm_free(*out_buf, *out_alloc_cap)`)
- *   1 -> malformed SHA-256 pin (neither file nor VM buffer touched)
- *   2 -> digest mismatch
- *   3 -> file open/read error
- *   4 -> file exceeds DUETPKG_MAX_PACKAGE_BYTES
- *   5 -> out of memory */
-static int LoadVerified(const char* path, const char* expected_hex, uint8_t** out_buf, size_t* out_len,
-                        size_t* out_alloc_cap, uint8_t out_digest[DUETPKG_SHA256_BYTES])
-{
-    if (path == NULL || expected_hex == NULL || out_buf == NULL || out_len == NULL || out_alloc_cap == NULL)
-        return 1;
-    *out_buf = NULL;
-    *out_len = 0u;
-    *out_alloc_cap = 0u;
-
-    uint8_t parsed_pin[DUETPKG_SHA256_BYTES];
-    if (!DuetPkgParseSha256Hex(expected_hex, parsed_pin))
-        return 1;
-
-    size_t cap = DUETPKG_INITIAL_BUF_BYTES;
-    uint8_t* buf = (uint8_t*)duet_vm_alloc_rw((unsigned long)cap);
-    if (buf == NULL)
-        return 5;
-
-    size_t len = 0u;
-    int rrc = ReadWholeFile(path, buf, cap, &len);
-    if (rrc == -2)
-    {
-        (void)duet_vm_free(buf, (unsigned long)cap);
-        cap = DUETPKG_MAX_PACKAGE_BYTES;
-        buf = (uint8_t*)duet_vm_alloc_rw((unsigned long)cap);
-        if (buf == NULL)
-            return 5;
-        rrc = ReadWholeFile(path, buf, cap, &len);
-        if (rrc == -2)
-        {
-            (void)duet_vm_free(buf, (unsigned long)cap);
-            return 4;
-        }
-    }
-    if (rrc != 0)
-    {
-        (void)duet_vm_free(buf, (unsigned long)cap);
-        return 3;
-    }
-
-    const DuetPkgVerifyStatus vst = DuetPkgVerifyPinned(buf, len, expected_hex, out_digest);
-    if (vst != DUETPKG_VERIFY_OK)
-    {
-        (void)duet_vm_free(buf, (unsigned long)cap);
-        return (vst == DUETPKG_VERIFY_BAD_PIN) ? 1 : 2;
-    }
-
-    *out_buf = buf;
-    *out_len = len;
-    *out_alloc_cap = cap;
-    return 0;
-}
-
-/* Atomically install `data[0..len)` at `dest_path` by creating `<dest>.part`,
- * writing all bytes, closing, and renaming `<dest>.part` -> `<dest>`.
- * Any failure unlinks `<dest>.part` and leaves any existing `<dest>` untouched. */
-static int WriteWholeFileAtomic(const char* dest_path, const uint8_t* data, size_t len)
-{
-    if (dest_path == NULL || (data == NULL && len > 0u))
-        return -1;
     const size_t dest_len = StrLenLocal(dest_path);
+    char digits[10];
+    size_t n_digits = 0u;
+    unsigned int task_id = (unsigned int)getpid();
+    do
+    {
+        digits[n_digits++] = (char)('0' + (task_id % 10u));
+        task_id /= 10u;
+    } while (task_id != 0u);
+
     const char suffix[] = ".part";
-    const size_t suffix_len = 5u;
-    if (dest_len == 0u || dest_len + suffix_len >= DUETPKG_PATH_BUF_CAP)
+    if (dest_len == 0u || dest_len + 1u + n_digits + sizeof(suffix) > DUETPKG_PATH_BUF_CAP)
         return -1;
 
-    char tmp[DUETPKG_PATH_BUF_CAP];
-    for (size_t i = 0u; i < dest_len; ++i)
-        tmp[i] = dest_path[i];
-    for (size_t i = 0u; i <= suffix_len; ++i)
-        tmp[dest_len + i] = suffix[i];
+    size_t o = 0u;
+    for (; o < dest_len; ++o)
+        out[o] = dest_path[o];
+    out[o++] = '.';
+    while (n_digits > 0u)
+        out[o++] = digits[--n_digits];
+    for (size_t i = 0u; i < sizeof(suffix); ++i)
+        out[o + i] = suffix[i];
+    return 0;
+}
 
-    const unsigned long h = duet_file_create(tmp);
-    if (h == 0UL)
-        return -1;
+/* Step `*path` to its next component and return the length, 0 at the end.
+ * Repeated slashes and "." components are skipped, as the file systems do. */
+static size_t NextComponent(const char** path)
+{
+    const char* p = *path;
+    for (;;)
+    {
+        while (*p == '/')
+            ++p;
+        size_t len = 0u;
+        while (p[len] != '\0' && p[len] != '/')
+            ++len;
+        if (len != 1u || p[0] != '.')
+        {
+            *path = p;
+            return len;
+        }
+        ++p;
+    }
+}
 
+static char AsciiUpper(char c)
+{
+    return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+}
+
+/* 1 when both paths can name the same file. FAT32 ignores ASCII case in names,
+ * so it is ignored here for every file system.
+ * GAP: a second way to the same file (another mount of the volume, a symbolic
+ * link) is not seen - compare file identities once libc can ask for one. */
+static int SamePath(const char* a, const char* b)
+{
+    for (;;)
+    {
+        const size_t len = NextComponent(&a);
+        if (NextComponent(&b) != len)
+            return 0;
+        if (len == 0u)
+            return 1;
+        for (size_t i = 0u; i < len; ++i)
+        {
+            if (AsciiUpper(a[i]) != AsciiUpper(b[i]))
+                return 0;
+        }
+        a += len;
+        b += len;
+    }
+}
+
+typedef enum PkgResult
+{
+    PKG_OK = 0,
+    PKG_BAD_PIN = 1,      /* malformed pin: no file was opened */
+    PKG_MISMATCH = 2,     /* digest differs from the pin */
+    PKG_READ_ERROR = 3,   /* the source cannot be opened or read */
+    PKG_NO_MEMORY = 4,    /* no I/O buffer */
+    PKG_CREATE_ERROR = 5, /* the temp file cannot be created */
+    PKG_WRITE_ERROR = 6,  /* the temp file cannot be written */
+    PKG_RENAME_ERROR = 7, /* the finished copy cannot replace <dest> */
+    PKG_SRC_IS_TEMP = 8   /* <src> has the temp file's name: nothing was touched */
+} PkgResult;
+
+static int WriteAll(unsigned long h, const uint8_t* data, size_t len)
+{
     size_t off = 0u;
     while (off < len)
     {
         const long wrote = duet_handle_write(h, data + off, len - off);
         if (wrote <= 0L)
-        {
-            (void)duet_handle_close(h);
-            (void)duet_file_unlink(tmp);
             return -1;
-        }
         off += (size_t)wrote;
     }
-
-    if (duet_handle_close(h) != 0)
-    {
-        (void)duet_file_unlink(tmp);
-        return -1;
-    }
-    if (duet_file_rename(tmp, dest_path) != 0)
-    {
-        (void)duet_file_unlink(tmp);
-        return -1;
-    }
     return 0;
+}
+
+/* One line about a copy that takes long. `out_path` is the temp file, NULL
+ * when nothing is written. */
+static void PrintProgress(uint64_t bytes, const char* out_path)
+{
+    char digits[21];
+    size_t at = sizeof(digits) - 1u;
+    digits[at] = '\0';
+    uint64_t mib = bytes >> 20;
+    do
+    {
+        digits[--at] = (char)('0' + (mib % 10u));
+        mib /= 10u;
+    } while (mib != 0u);
+    puts_str("[duet-pkg] ");
+    puts_str(digits + at);
+    if (out_path == NULL)
+    {
+        println(" MiB read");
+        return;
+    }
+    puts_str(" MiB written to ");
+    println(out_path);
+}
+
+/* Hash `path` and, when `out_h` is a handle, write to it (the file `out_path`)
+ * exactly the bytes that were hashed: a source that changes meanwhile cannot
+ * get unchecked bytes into the copy. `digest` is valid only on PKG_OK. */
+static PkgResult HashAndCopy(const char* path, unsigned long out_h, const char* out_path,
+                             uint8_t digest[DUETPKG_SHA256_BYTES])
+{
+    const unsigned long in_h = duet_file_open(path);
+    if (in_h == 0UL)
+        return PKG_READ_ERROR;
+    uint8_t* buf = (uint8_t*)duet_vm_alloc_rw((unsigned long)DUETPKG_IO_BUF_BYTES);
+    if (buf == NULL)
+    {
+        (void)duet_handle_close(in_h);
+        return PKG_NO_MEMORY;
+    }
+
+    PkgResult result = PKG_OK;
+    DuetPkgSha256Ctx sha;
+    DuetPkgSha256Init(&sha);
+    uint64_t done = 0u;
+    unsigned long reported_at = duet_perf_counter();
+    for (;;)
+    {
+        const long n = duet_handle_read(in_h, buf, DUETPKG_IO_BUF_BYTES);
+        if (n < 0L)
+        {
+            result = PKG_READ_ERROR;
+            break;
+        }
+        if (n == 0L)
+            break;
+        DuetPkgSha256Update(&sha, buf, (size_t)n);
+        if (out_h != 0UL && WriteAll(out_h, buf, (size_t)n) != 0)
+        {
+            result = PKG_WRITE_ERROR;
+            break;
+        }
+        done += (uint64_t)n;
+        const unsigned long now = duet_perf_counter();
+        if (now - reported_at >= DUETPKG_PROGRESS_TICKS)
+        {
+            PrintProgress(done, out_path);
+            reported_at = now;
+        }
+    }
+    (void)duet_vm_free(buf, (unsigned long)DUETPKG_IO_BUF_BYTES);
+    (void)duet_handle_close(in_h);
+    if (result == PKG_OK)
+        DuetPkgSha256Final(&sha, digest);
+    return result;
+}
+
+static PkgResult VerifyFile(const char* path, const char* pin_hex, uint8_t digest[DUETPKG_SHA256_BYTES])
+{
+    uint8_t pin[DUETPKG_SHA256_BYTES];
+    if (!DuetPkgParseSha256Hex(pin_hex, pin))
+        return PKG_BAD_PIN;
+    const PkgResult rc = HashAndCopy(path, 0UL, NULL, digest);
+    if (rc != PKG_OK)
+        return rc;
+    return DuetPkgDigestEqual(digest, pin) ? PKG_OK : PKG_MISMATCH;
+}
+
+/* Copy `src` to a temp file next to `dest`, and rename it over `dest` only
+ * when the digest of the copied bytes matches the pin. Every failure removes
+ * the temp file and leaves an existing `dest` untouched. */
+static PkgResult InstallFile(const char* src, const char* pin_hex, const char* dest,
+                             uint8_t digest[DUETPKG_SHA256_BYTES])
+{
+    uint8_t pin[DUETPKG_SHA256_BYTES];
+    if (!DuetPkgParseSha256Hex(pin_hex, pin))
+        return PKG_BAD_PIN;
+    char tmp[DUETPKG_PATH_BUF_CAP];
+    if (BuildTempPath(dest, tmp) != 0)
+        return PKG_CREATE_ERROR;
+
+    /* The unlink below would delete the only copy of the source. */
+    if (SamePath(src, tmp))
+        return PKG_SRC_IS_TEMP;
+
+    /* Task ids restart after a reboot: a leftover under our own name is dead. */
+    (void)duet_file_unlink(tmp);
+    const unsigned long out_h = duet_file_create(tmp);
+    if (out_h == 0UL)
+        return PKG_CREATE_ERROR;
+    /* Said before the copy: a tool that is killed cannot name what it leaves. */
+    puts_str("[duet-pkg] writing ");
+    println(tmp);
+
+    PkgResult rc = HashAndCopy(src, out_h, tmp, digest);
+    if (duet_handle_close(out_h) != 0 && rc == PKG_OK)
+        rc = PKG_WRITE_ERROR;
+    if (rc == PKG_OK && !DuetPkgDigestEqual(digest, pin))
+        rc = PKG_MISMATCH;
+    if (rc == PKG_OK && duet_file_rename(tmp, dest) != 0)
+        rc = PKG_RENAME_ERROR;
+    if (rc != PKG_OK)
+        (void)duet_file_unlink(tmp);
+    return rc;
+}
+
+/* Print why `verb` failed. Returns the exit code: 2 for a bad argument. */
+static int ReportFailure(const char* verb, PkgResult rc, const char* path, const uint8_t got[DUETPKG_SHA256_BYTES])
+{
+    puts_str("[duet-pkg] ");
+    puts_str(verb);
+    if (rc == PKG_BAD_PIN)
+    {
+        println(" error: invalid 64-hex sha256 pin");
+        return 2;
+    }
+    if (rc == PKG_MISMATCH)
+    {
+        puts_str(" MISMATCH path=\"");
+        puts_str(path);
+        puts_str("\" got=");
+        PrintHex32(got);
+        println("");
+        return 1;
+    }
+    puts_str(rc == PKG_NO_MEMORY      ? " error: out of memory"
+             : rc == PKG_CREATE_ERROR ? " error: cannot create the temporary file beside the destination"
+             : rc == PKG_WRITE_ERROR  ? " error: cannot write the temporary file"
+             : rc == PKG_RENAME_ERROR ? " error: cannot replace the destination"
+             : rc == PKG_SRC_IS_TEMP  ? " error: the source has the name of the temporary file; rename it"
+                                      : " error: cannot read the source");
+    puts_str(" path=\"");
+    puts_str(path);
+    println("\"");
+    return 1;
 }
 
 /* ----------------------------------------------------------------
@@ -232,7 +348,7 @@ static int WriteWholeFileAtomic(const char* dest_path, const uint8_t* data, size
 static int CmdVersion(void)
 {
     println("duet-pkg " DUETPKG_VERSION);
-    println("DuetOS on-target package manager (v0.2 SHA-256-pinned verify + local install).");
+    println("DuetOS on-target package manager (v0.3 SHA-256-pinned verify + local install).");
     return 0;
 }
 
@@ -281,49 +397,16 @@ static int CmdVerify(int argc, char** argv)
     }
     const char* path = argv[2];
     const char* pin = argv[3];
-    uint8_t* buf = NULL;
-    size_t len = 0u;
-    size_t alloc_cap = 0u;
     uint8_t got[DUETPKG_SHA256_BYTES];
-    const int rc = LoadVerified(path, pin, &buf, &len, &alloc_cap, got);
-    if (rc == 0)
-    {
-        (void)duet_vm_free(buf, (unsigned long)alloc_cap);
-        puts_str("[duet-pkg] verify OK path=\"");
-        puts_str(path);
-        puts_str("\" sha256=");
-        PrintHex32(got);
-        println("");
-        return 0;
-    }
-    if (rc == 1)
-    {
-        println("[duet-pkg] verify error: invalid 64-hex sha256 pin");
-        return 2;
-    }
-    if (rc == 2)
-    {
-        puts_str("[duet-pkg] verify MISMATCH path=\"");
-        puts_str(path);
-        puts_str("\" got=");
-        PrintHex32(got);
-        println("");
-        return 1;
-    }
-    if (rc == 4)
-    {
-        println("[duet-pkg] verify error: file exceeds 4 MiB limit");
-        return 1;
-    }
-    if (rc == 5)
-    {
-        println("[duet-pkg] verify error: out of memory");
-        return 1;
-    }
-    puts_str("[duet-pkg] verify error: cannot read path=\"");
+    const PkgResult rc = VerifyFile(path, pin, got);
+    if (rc != PKG_OK)
+        return ReportFailure("verify", rc, path, got);
+    puts_str("[duet-pkg] verify OK path=\"");
     puts_str(path);
-    println("\"");
-    return 1;
+    puts_str("\" sha256=");
+    PrintHex32(got);
+    println("");
+    return 0;
 }
 
 static int CmdInstall(int argc, char** argv)
@@ -336,46 +419,12 @@ static int CmdInstall(int argc, char** argv)
     const char* src = argv[2];
     const char* pin = argv[3];
     const char* dest = argv[4];
-    uint8_t* buf = NULL;
-    size_t len = 0u;
-    size_t alloc_cap = 0u;
     uint8_t got[DUETPKG_SHA256_BYTES];
-    const int rc = LoadVerified(src, pin, &buf, &len, &alloc_cap, got);
-    if (rc != 0)
+    const PkgResult rc = InstallFile(src, pin, dest, got);
+    if (rc != PKG_OK)
     {
-        if (rc == 1)
-        {
-            println("[duet-pkg] install error: invalid 64-hex sha256 pin");
-            return 2;
-        }
-        if (rc == 2)
-        {
-            puts_str("[duet-pkg] install MISMATCH src=\"");
-            puts_str(src);
-            puts_str("\" got=");
-            PrintHex32(got);
-            println("");
-            return 1;
-        }
-        if (rc == 4)
-        {
-            println("[duet-pkg] install error: source exceeds 4 MiB limit");
-            return 1;
-        }
-        puts_str("[duet-pkg] install error: cannot load src=\"");
-        puts_str(src);
-        println("\"");
-        return 1;
-    }
-
-    const int wrc = WriteWholeFileAtomic(dest, buf, len);
-    (void)duet_vm_free(buf, (unsigned long)alloc_cap);
-    if (wrc != 0)
-    {
-        puts_str("[duet-pkg] install error: atomic write failed dest=\"");
-        puts_str(dest);
-        println("\"");
-        return 1;
+        const int dest_failed = rc == PKG_CREATE_ERROR || rc == PKG_WRITE_ERROR || rc == PKG_RENAME_ERROR;
+        return ReportFailure("install", rc, dest_failed ? dest : src, got);
     }
     puts_str("[duet-pkg] installed dest=\"");
     puts_str(dest);
@@ -441,7 +490,6 @@ static int SelftestFileVerify(void)
     const char* fixture = DUETPKG_FIXTURE_PATH;
     const char* pin = DUETPKG_FIXTURE_PIN;
     const char* dst_ok = "/tmp/duet-pkg-selftest.toml";
-    const char* dst_ok_part = "/tmp/duet-pkg-selftest.toml.part";
     const char* dst_bad = "/tmp/duet-pkg-tamper.toml";
 
     char bad_pin[DUETPKG_SHA256_HEX_LEN + 1u];
@@ -450,21 +498,16 @@ static int SelftestFileVerify(void)
     bad_pin[0] = (bad_pin[0] == '0') ? '1' : '0';
 
     /* 1. Verify embedded fixture against its configure-time SHA-256 pin. */
-    uint8_t* buf = NULL;
-    size_t len = 0u;
-    size_t cap = 0u;
     uint8_t digest[DUETPKG_SHA256_BYTES];
-    if (LoadVerified(fixture, pin, &buf, &len, &cap, digest) != 0 || len == 0u)
+    if (VerifyFile(fixture, pin, digest) != PKG_OK)
         return 1;
-    (void)duet_vm_free(buf, (unsigned long)cap);
 
-    /* 2. Tampered pin MUST be rejected before any write. */
-    if (LoadVerified(fixture, bad_pin, &buf, &len, &cap, digest) != 2)
+    /* 2. A tampered pin MUST be rejected. */
+    if (VerifyFile(fixture, bad_pin, digest) != PKG_MISMATCH)
         return 1;
 
     /* 3. Atomic local install to /tmp + re-verify installed copy. */
     (void)duet_file_unlink(dst_ok);
-    (void)duet_file_unlink(dst_ok_part);
     (void)duet_file_unlink(dst_bad);
 
     char sub_install[] = "install";

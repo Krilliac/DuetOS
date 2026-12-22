@@ -31,4 +31,12 @@ void WinTimerTickerTask(void* arg);
 // Scheduler self-test worker (mutex-guarded shared counter).
 void SchedDemoWorkerTask(void* arg);
 
+// Close every transient shell overlay: popup menu (a waiting TrackPopupMenu
+// is completed with "cancel"), Alt+Tab HUD, flyouts, both start menus, the
+// drop-down console, the Quick Launcher, and the modal dialog (cancelled:
+// DialogCancelForSessionChange). The sign-in gate calls it when it comes up (LoginStart),
+// so nothing a user typed or highlighted waits behind the gate for the next
+// person's Enter. Caller holds the compositor lock.
+void ShellOverlaysCloseForGate();
+
 } // namespace duetos::core

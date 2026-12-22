@@ -93,9 +93,13 @@ its own status line), the refusal logs at DEBUG and nothing changes. A
 login landing after the snapshot survives the same way (`log out refused:
 session changed; nothing ended`). With no session open the gate goes up
 (GUI) and nothing is ended. `LoginLock` (quick-launch lock, menu LOCK,
-idle auto-lock) raises the gate in the mode of the display (GUI on the
-desktop, TTY on the full-screen console) for the same reason, and so
-does shell `logout` (`LoginReopenGate`).
+idle auto-lock) and shell `logout` (`LoginReopenGate`) raise the GUI gate
+too, on the desktop for the same reason and in text mode because the
+console there holds what the session typed and read: the TTY form is only
+appended to that console, so the locked session stayed readable
+(`GateModeForDisplay`). The TTY form is the gate of a `boot=tty` boot,
+before anyone has signed in, and of a machine without a framebuffer. It
+is painted when it comes up and after every key.
 
 **Desktop state follows the session (E-S7).** The per-user desktop state
 (Notes document, undo ring and find query; the browser cookie jar)
@@ -190,8 +194,8 @@ are gone:
 
 - **admin** — on a fresh store `AuthInit` installs a random 16-character
   one-time password (32-symbol alphabet, about 80 bits), seals it into
-  the store, and prints it to COM1 only (never klog, never the
-  framebuffer console grid that the Terminal app later renders):
+  the store, and prints this line to COM1 only (never klog); the
+  login screen also shows the password (below):
 
   ```
   [auth] first-boot admin one-time password: <16 chars>
@@ -206,13 +210,16 @@ are gone:
   `login admin <one-time> <new>`. The change retires and wipes the
   one-time password, and the TTY gate clears the console grid and its
   scrollback once the session opens.
-  If the kernel RNG has no hardware backing (no RDRAND/RDSEED), the
-  password is drawn anyway (no other entropy source exists at that
-  point), a `[W]` line says so, and the login screen marks it
+  On a CPU without RDRAND/RDSEED, boot runs the health-tested TSC-jitter
+  collector (`RandomCollectJitter`) just before `AuthInit`. If that run is
+  refused too, the password is drawn anyway (TPM and virtio-rng come up
+  later), a `[W]` line says so, and the login screen marks it
   `WEAK RNG`. The forced change replaces it at first login.
 - **guest** — still exists (RBAC binds it to the `guest` role), but is
-  seeded with a random 48-character password nobody is told, so it is
-  disabled. `guest` with an empty password is refused.
+  seeded disabled: its record has a random salt and a random tag, so no
+  password matches it (`guest` with an empty password is refused). A
+  refusal costs a full derivation like any other; seeding it costs none
+  (`tests/host/test_auth_guest_record.cpp`).
 - **Boot self-test window** — debug builds (`DUETOS_BOOT_SELFTESTS`) seed
   admin with `kAuthBootSelfTestPassword` so the boot self-tests
   (`AuthSelfTest`, `BrokerSelfTest`, `AuthBruteForceProbe`) can log in.
@@ -230,8 +237,8 @@ are gone:
   window, and the self-tests print `SKIP` instead of failing. Release
   builds never install the credential. Pinned by
   `tests/host/test_w2g_auth_window.cpp`.
-- **Restored stores** — a passwordless `guest` from an older build is given
-  a random password on adoption (disabled), with a `[W]` line.
+- **Restored stores** — a passwordless `guest` from an older build is
+  disabled the same way on adoption, with a `[W]` line.
 - **Tooling** — host harnesses (`tools/security/attack_from_gui.py`,
   `tools/test/live-os-ux-and-security-suite.py --run-purple`) read the
   `[auth] first-boot admin one-time password:` line from the serial log.
@@ -253,19 +260,26 @@ Therefore **every interactive input source that can reach the shell
 must, while `LoginIsActive()`, cook its input into a key code and
 route it to `LoginFeedKey()` instead of the `Shell*` API.**
 
-There are exactly two such sources, and both enforce the gate:
+Three sources reach the shell. The first two enforce the gate:
 
-- **PS/2 keyboard reader** (`kernel/core/main.cpp`) — the original
-  gate; `if (LoginIsActive()) { … LoginFeedKey(ev.code); continue; }`.
+- **Keyboard reader** (`KbdReaderTask`, `kernel/core/boot_tasks.cpp`),
+  fed by PS/2, USB HID and the on-screen keyboard:
+  `if (LoginIsActive()) { … LoginFeedKey(ev.code); continue; }`.
 - **Serial-input pump** (`kernel/core/serial_input.cpp`) — mirrors the
   same gate in `HandleByte`. Before this was added, a host on COM1
   (`-serial stdio`, a real UART, or a BMC serial-over-LAN console)
   got a fully interactive kernel shell with the login screen still
   up — a complete pre-authentication bypass that defeated the entire
   login model on the serial path.
+- **drsh remote shell** (`kernel/net/drsh/drsh_shell.cpp`) is the
+  exception. It authenticates the client with its own key, binds each
+  line as `AuthChannel::Remote` and calls `Dispatch()`. It does not look
+  at the login gate, so a holder of the drsh key can run commands while
+  the login screen is up. Its lines have no session until `login`, so
+  only commands with no admin or cap check work before that.
 
-Any future input feeder (a new console transport, a network REPL)
-**must** replicate this gate. The in-kernel terminal app
+Any future local input feeder (a new console transport) **must**
+replicate the gate. The in-kernel terminal app
 (`kernel/apps/terminal.cpp`) is exempt only because it is launched
 from the post-login desktop and is unreachable before authentication
 by construction.
@@ -276,8 +290,8 @@ Two on-disk schemes coexist:
 
 | Version | Algorithm | Iterations / Cost | Use when |
 |---------|-----------|-------------------|----------|
-| V1 | PBKDF2-HMAC-SHA256 | 100,000 (emulator boot) / 600,000 (bare metal) | Legacy accounts, accounts created before V2 landed |
-| V2 | Argon2id (RFC 9106) | per-record params (memory 8–1024 KiB, t ≥ 1, p ≥ 1) | New accounts |
+| V1 | PBKDF2-HMAC-SHA256 | 1,000 (boot-self-test build under a hypervisor) / 600,000 (every other image) | Legacy accounts, accounts created before V2 landed |
+| V2 | Argon2id (RFC 9106) | per-record params: 64 MiB, t=3, p=1 by default; 16 MiB, t=2 in the cheap or low-RAM case | New accounts |
 
 Format on disk (per account record, ASCII for V1, tagged for V2):
 
@@ -295,14 +309,15 @@ re-hash that fell back to PBKDF2 under heap pressure is never installed
 over an Argon2id record. An account is upgraded the first time the user
 logs in after the defaults rise; no operator action required.
 
-The cheap profile (64 KiB / t=2 Argon2id, 1000 PBKDF2 iterations) exists
+The cheap profile (16 MiB / t=2 Argon2id, 1000 PBKDF2 iterations) exists
 because 600 k PBKDF2 iterations at the HPET cadence are slow enough to
 annoy the boot smoke profile on QEMU. It is chosen only when
 `PasswordKdfCheapProfile()` is true: a boot-self-test build
 (`kBootSelfTests`) that is also running under a hypervisor
 (`IsEmulator()`). Every other image, bare metal or VM, creates production
-records; the hypervisor flag alone never lowers the cost. Argon2id
-parameters are stored in the record itself, so older records still
+records; the hypervisor flag alone never lowers the cost. Argon2id also
+drops to 16 MiB / t=2, never lower, when less than 128 MiB of RAM is free.
+Its parameters are stored in the record itself, so older records still
 verify.
 
 ## Account Table
@@ -468,11 +483,16 @@ mouse reader now takes every packet through `AcquireArbitratedPacket`:
   They are fed only through one guarded path with its own record
   (`PointerLineArbiter::apps`), and the cancel packet reaches them even then
   (not at the gate: the cancel then waits until the gate is down);
+- a button that went down while a dialog, a menu, a drag or the gate had the
+  pointer stays up for them until it is pressed again
+  (`PointerLineArbiter::AppsButtons`): moving with that button still held does
+  not press what is behind;
 - if the Remote bind for the cancel packet fails, the Local packet behind it
   is dropped, never delivered against the press.
 
 Tests: `tests/host/test_pointer_line_guard.cpp` (a model of the reader loop
-over the real arbiter and coalescer) and the reader wiring contract.
+over the real arbiter and coalescer), `tests/host/test_pointer_withheld_press.cpp`
+(the reader's own steps) and the reader wiring contract.
 
 **Deferred callbacks keep their line.** Dialog results and drops are run
 after the compositor lock is released, by whichever reader drains them. A
@@ -540,19 +560,26 @@ writer was dispatching the local console's input. A drsh client's copy (Notes,
 Terminal, Character Map, the launcher's calculator result), the Win32
 clipboard syscall (`WindowClipboardSetTextUntrusted`: any ring-3 process) and
 a Ctrl+Shift+V history rotate done from a non-Local line all leave it marked.
+So does every copy made in the Browser (Ctrl+C / Ctrl+X in the address bar,
+Ctrl+C on a page), whoever pressed the keys (OD-25): a link, a redirect, a
+drsh client's typing or a marked clipboard pasted into the bar can all choose
+that text, and a local copy must not wash the mark off.
 The Terminal PASTE menu item (`TerminalPasteClipboard`,
 `core/menu_dispatch.cpp`) feeds marked text on the Remote line, so the shell
 line gets the Remote mark above and a Local Enter runs it bound Remote; when
 the bind fails nothing is pasted. A paste never submits: only printable ASCII
 is fed, so a newline in the clipboard cannot run a command. Side effect: text
 copied in a Win32 program and pasted into the kernel Terminal runs without the
-console's admin authority; type the command instead.
+console's admin authority; type the command instead. The same holds for an
+address copied in the Browser.
 
 Known limits (GAP):
 
 - The clipboard mark is used only by the Terminal PASTE item. Notes pastes
-  the text as plain text, and the Win32 read syscall returns it to any
-  process with the input capability, whoever wrote it.
+  the text as plain text, the Browser pastes it into its address bar or the
+  Assistant's question line (printable ASCII only; a paste never submits,
+  Enter does), and the Win32 read syscall returns it to any process with the
+  input capability, whoever wrote it.
 - The Files copy / cut choice (which file a later PASTE moves) is not tracked
   per line; it is a selection, covered by the next item.
 
@@ -563,7 +590,8 @@ Known limits (GAP):
   selection in Files, Settings, Task Manager and Device Manager.
 - Copying is not tracked back to its source: text a drsh client typed into
   the Terminal or Notes and the local user then copies is stored as a Local
-  clipboard.
+  clipboard. The Browser is the exception: its copies are always marked
+  (above).
 - The top strip's dropdown menus fire only on a click at the clicked row, on
   the clicker's line; who opened the dropdown is not recorded.
 - A dialog opened by a worker task (not by an input event) carries no line,
@@ -687,9 +715,11 @@ after every command, and the drsh remote shell wipes its line, frame and
 captured-output buffers after each line and on every exit from the
 session (`drsh_shell.cpp`).
 
-The persistence envelope's key is derived via Argon2id from a
-device-bound secret — see the Persistence page for the KEK derivation
-recipe.
+The durable store `AUTH.DUE` is encrypted with a key derived by HKDF from
+a random install root key. That root key is sealed to the TPM or, without
+a TPM, wrapped under a boot passphrase (Argon2id). See
+[Sealing](Sealing.md). Without either, accounts stay in RAM under a random
+per-boot key.
 
 ## Role-Based Access Control
 
@@ -698,7 +728,7 @@ to a `kCap*` mask. The built-in bundles:
 
 | Role | Caps |
 |------|------|
-| **root** | all caps; short 30-second sensitive lease on `kCapNetAdmin` |
+| **root** | all caps; short 30-second sensitive lease on `kCapNetAdmin` and `kCapPowerTune` |
 | **developer** | `kCapFsRead`, `kCapFsWrite`, `kCapSpawnThread`, `kCapDebug`, `kCapSerialConsole`, `kCapInput`; 30-minute grace on `kCapFsWrite` |
 | **netop** | `kCapNet`, `kCapNetAdmin`, `kCapFsRead`; short 30-second sensitive lease on `kCapNetAdmin` |
 | **auditor** | `kCapFsRead`, `kCapSerialConsole`, `kCapInput` |
@@ -730,9 +760,10 @@ The broker ([`broker.h`](../../kernel/security/broker.h)) handles
    outcome and later privileged syscalls remain denied.
 
 The grace cache is in-memory metadata only — 64 slots, linear scan,
-evict earliest-deadline on full. Expiry and eviction cannot revoke or
-extend authority; the Process lease deadline is authoritative. Process
-IDs are monotonic, so stale metadata cannot attach to a later process.
+evict earliest-deadline on full. A row that is evicted, or whose session or
+role ends, takes its Process lease with it; the lease deadline ends it in
+any case. Process IDs are monotonic, so stale metadata cannot attach to a
+later process.
 
 Shell command: `elevate <cap>` prompts for elevation up-front (used
 when an operator wants to acquire the cap before running a sequence
@@ -740,37 +771,55 @@ of commands). `elevations` lists currently-active grants.
 
 ## Shell Surface
 
-| Command | Purpose | Cap |
-|---------|---------|-----|
-| `users` | list accounts | open |
-| `useradd <name>` | create new account (prompts for password + role) | `kCapUserAdmin` |
-| `userdel <name>` | delete account | `kCapUserAdmin` |
-| `passwd [<name>]` | change password (self by default) | self: open; other: `kCapUserAdmin` |
-| `logout` | end current session | open |
-| `su <name>` | switch to another account | open (prompts for target's password) |
-| `login` | re-launch login surface (mostly used via lock) | open |
-| `elevate <cap>` | acquire cap for the grace window | broker prompt |
+"Admin line" means the line belongs to an open admin session on the same
+console (`ShellLineIsAdmin` / `RequireAdmin`).
+
+| Command | Purpose | Gate |
+|---------|---------|------|
+| `users` | list accounts | admin line |
+| `useradd <name> <password> [role]` | create an account | admin line |
+| `userdel <name>` | delete an account | admin line |
+| `unlock <name>` | clear a lockout | admin line |
+| `passwd <old> <new>` | change your own password | own session |
+| `passwd <name> <new> --force` | set another account's password | admin line |
+| `logout` | end current session | session owner |
+| `su <user> <pw>` | switch to another account | open (checks the target's password) |
+| `login <user> <pw> [<new>]` | open a session for this line | open (checks the password) |
+| `elevate <cap>` | acquire cap for the grace window | session owner; broker prompt |
 | `elevations` | list current grants | open |
-| `roles`, `roleadd`, `roledel` | role bundle management | `kCapUserAdmin` |
-| `secevents` | dump security event ring (filtered) | `kCapAudit` |
-| `caplog` | dump recent cap denials | `kCapAudit` |
-| `idlelock` | configure / trigger idle lock | self: open; settings: `kCapUserAdmin` |
+| `roles` | list role bundles | open |
+| `roleadd <user> <role>`, `roledel <user> <role>` | assign or remove a role | admin line |
+| `secevents [COUNT] [kind=NAME]` | print the newest security events, all or one kind | admin line |
+| `caplog [count]` | print recent cap denials of every process | open (no check) |
+| `idlelock [show]` | show the idle-lock threshold | open |
+| `idlelock set <seconds>`, `idlelock off` | change the threshold | admin line |
+
+None of these commands prompts for a password; passwords are arguments,
+and the line editor masks them (above). Only `elevate` prompts.
 
 ## Event Ring
 
-Every login / unlock / lock / failure / lockout / password change /
-elevation prompt fires a structured event into the security event ring
+Every login, failure, lockout, unlock, account creation or deletion and
+password change publishes an event into the security event ring
 ([`event_ring.h`](../../kernel/security/event_ring.h)):
+`AuthLoginSuccess`, `AuthLoginFailure`, `AuthAccountLocked`,
+`AuthAccountUnlocked`, `AuthAccountCreated`, `AuthAccountDeleted` and
+`AuthPasswordChanged`. The event tag carries the account name.
 
-- `AuthLoginSuccess` — account, session id
-- `AuthLoginFailure` — account (or "<unknown>"), failed-attempt count
-- `AuthAccountLocked` — account, lockout duration
-- `AuthAccountUnlocked` — account
-- `AuthPasswordChanged` — account
-- `BrokerElevationGranted` — pid, cap, role
-- `BrokerElevationDenied` — pid, cap, reason
+For `AuthLoginFailure` `aux1` is 1 for a locked account and 2 for a name that
+is no account. The tag is then `<unknown>`, never the submitted text: the
+sign-in form starts in the user-name field, so that text can be a password.
 
-`secevents` filters by kind for an operator dashboard.
+Elevations are not recorded in the ring. A granted elevation leaves only a
+`KLOG_WARN` line "elevation granted", without the pid or the cap; a wrong
+password at the prompt shows up as `AuthLoginFailure`.
+
+`secevents kind=AuthLoginFailure` shows one kind. It copies a few events at a
+time under the ring lock and prints them without it, so a slow serial port
+does not hold up a CPU that publishes an event; events overwritten meanwhile
+are reported as `overwritten while printing`. With `kind=` that number is an
+upper limit: it counts lost events of every kind, because the kind of an
+overwritten event is not known any more.
 
 ## Idle Lock
 
@@ -786,7 +835,8 @@ as initial login — only the current account is allowed.
   optimisation is warranted.
 - Password verification is **slow on purpose** (Argon2id memory-hard).
   It runs outside the lock so a parallel login attempt isn't blocked.
-- The event ring is lock-free (single writer per direction).
+- The event ring is guarded by one spinlock, taken on publish and on every
+  read.
 - The grace cache is guarded by a spinlock; lookup is linear over 64
   slots so the lock is held for sub-microsecond windows.
 
@@ -815,13 +865,53 @@ state: the cookie jar and browser HTTP state, then one row per desktop app in
 and scrollback rings, byte-wise), Calculator (display, expression, memory),
 the notification history and toast, the clipboard and its history ring, and the
 Browser (all tabs but one start page, history, in-RAM bookmarks, links,
-image-cache URLs, assistant text, in-flight navigation). The scrubs use
-volatile stores. `LoginDesktopScrubSelfTest` pins the row names so a dropped
-hook fails the boot self-test.
+image-cache URLs, assistant text, in-flight navigation), and the three shell
+overlays that take typed text: the Duet start menu, the Quick Launcher and the
+Aero start menu (closed; query, pending action, recent apps, window titles and
+signed-in name gone). The app scrubs use volatile stores. The `console` row
+(`ConsoleResetForLogout`) clears the kernel console's grid and output ring,
+which text mode and Ctrl+Alt+Shift+C show, whichever console session is
+active. The kernel log console (Ctrl+Alt+F2) belongs to no user and stays.
+`LoginDesktopScrubSelfTest` pins the row names so a dropped hook fails the
+boot self-test.
+
+The gate itself closes every shell overlay when it comes up: `LoginStart`
+calls `ShellOverlaysCloseForGate` (boot_tasks.cpp), so a query or a highlighted
+menu row does not wait behind the sign-in screen for the next person's Enter.
+A same-user unlock finds the overlays closed and nothing else changed. See
+[Start-Menu](../kernel/Start-Menu.md), "A user switch".
+
+A modal dialog (input box, confirm box) belongs to the session that opened
+it. Files opens RENAME, NEW TEXT FILE and NEW FOLDER without an admin check
+and checks only in the callback, against the session current at that time, so
+a box one user filled in could be committed by the next user's Enter with
+that user's rights. `DialogCancelForSessionChange` (dialog.cpp) ends it at
+both points where the session changes: the gate calls it through
+`ShellOverlaysCloseForGate`, and the desktop handover has a `dialog` row in
+`kDesktopScrubHooks` for a change that raises no gate (`su`). The dialog
+closes as Cancel, an answer that was already given but whose callback has not
+run yet becomes Cancel (the readers do not run callbacks while the gate is
+up), and the typed text is wiped from the dialog's buffers. The opener's
+callback still runs, with Cancel, as soon as the gate comes down (the reader
+that admitted the user runs it after it dropped the compositor lock), so its
+own "a dialog of mine is open" state is cleared. A same-user unlock therefore
+finds the dialog gone and has to reopen it; in place of the opener's own
+"cancelled" toast they read one notice, `<Title> was closed when the
+screen locked`, and no error cue plays. The same holds for the account that locked
+from the keyboard (Ctrl+Alt+Del, L logs out, so it returns in a new session):
+`HandDesktopTo` sees the desktop's owner sign in again and tells the dialog
+(`DialogOpenerCameBack`). Another user is shown no notice. Files'
+two-step delete prompt (Del, then `y`) is the same kind of leftover:
+`FilesResetForLogout` disarms it at the handover. For a session change that reaches
+neither point before the answer (a sign-in on the serial console while the
+box is up; the desktop is handed over only at its next use), the dialog
+remembers the session generation it was opened in, and
+`DialogDrainResolved` turns the answer into Cancel when another session has
+the slot. Behaviour test: `tests/host/test_overlay_input_order.cpp`.
 
 Calendar events and browser bookmarks are per user on the FAT volume:
-`CALENDAR/<8 hex>.TXT` and `BOOKMARK/<8 hex>.TXT` (FNV-1a 32 of the account
-name, the Notes scheme; `kernel/apps/user_scope.h`). They are loaded when the
+`CALENDAR/<64 hex>.TXT` and `BOOKMARK/<64 hex>.TXT` (SHA-256 of the account
+name; `kernel/apps/user_scope.h`). They are loaded when the
 desktop is handed to a session and refuse to save without a Local session or
 after the session changed. The pre-per-user root `CALENDAR.TXT` and
 `BOOKMARK.TXT` are never read again (their owner is unknown) and stay on disk;
@@ -843,6 +933,11 @@ is drawn for the next user.
 - **No Kerberos / domain login.** Local accounts only.
 - **Grace cache is global per pid.** Per-thread or per-syscall-class
   granularity not modelled.
+- **A lockout ends at most 60 s after a boot.** The stored deadline is a time
+  on the since-boot clock of the boot that wrote it. It is bounded to 60 s from
+  the load, and a lockout that was over when the store was written is stored as
+  none. The rest of a lockout after a restart is therefore not exact: up to 60 s,
+  less when it was set early in the previous boot.
 - **Lockout duration is fixed.** Adaptive (exponential) backoff is a
   Roadmap entry.
 - **`autologin=1` is a lab-build property.** Release kernels refuse it

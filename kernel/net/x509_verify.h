@@ -131,9 +131,9 @@
  *     duplicate-detection table); a 33rd is refused rather than parsed
  *     with an incomplete duplicate check.
  *   - No network I/O in this module (callers supply DER CRLs / OCSP
- *     responses). Partial-scope CRLs (distributionPoint reasons /
- *     cRLIssuer, indirect CRLs) and delta CRLs are not used; such CRLDP
- *     entries are ignored rather than trusted.
+ *     responses). CRLs sharded by distribution point are supported;
+ *     CRLs partitioned by reason, indirect CRLs, nameRelativeToCRLIssuer
+ *     and delta CRLs are not, and never prove a certificate good.
  *   - NSS trust beyond server-auth delegators (email / code-signing bits are
  *     recorded but not consulted) and NSS name-constraint overlays.
  *     RSA-4096 moduli are supported: ModExp reduces the 8192-bit
@@ -177,6 +177,11 @@ inline constexpr u32 kMaxHandshakeRsaWork = 65536;
 /// VerifyOcspResponseEx call.
 u32 LastVerifySigChecks();
 
+/// True when `der` is a certificate whose RSA modulus is shorter than 2048
+/// bits. Every Verify* call refuses such a leaf, intermediate, responder or
+/// anchor; this lets a caller say why.
+bool CertificateRsaKeyTooShort(const u8* der, u32 der_len);
+
 #if defined(DUETOS_HOST_TEST)
 /// Host-test hook: when non-zero, overrides the `server_distrust_after` cutoff
 /// on embedded trust-store anchors that carry a distrust-after date so host
@@ -191,6 +196,13 @@ void SetHostTestDistrustAfterOverride(u64 cutoff_unix);
 /// still charged. Enabling or disabling clears the memo, so the first check
 /// after enabling is always a real verify. Compiled out of the kernel build.
 void SetHostTestLeafSignatureMemo(bool enable);
+
+/// Host-test hook: the ECDSA signature check that certificates, CRLs and OCSP
+/// answers go through. `point` is an uncompressed P-256 or P-384 point (its
+/// length picks the curve and SHA-256 or SHA-384); `sig` is the DER content of
+/// the signature BIT STRING.
+bool HostTestVerifyEcdsaSignature(const u8* point, u32 point_len, const u8* tbs, u32 tbs_len, const u8* sig,
+                                  u32 sig_len);
 #endif
 
 /// Verify a presented certificate against the embedded trust store.
@@ -363,10 +375,18 @@ RevocationStatus VerifyOcspResponseEx(const u8* cert_der, u32 cert_len, const u8
 
 /// As VerifyCrlForCert, with a clock skew on thisUpdate / nextUpdate and the
 /// CRL's nextUpdate (0 when absent) reported through `out_next_update`
-/// (may be nullptr). Only Good / Revoked / Invalid are returned.
+/// (may be nullptr). Only Good / Revoked / Invalid are returned. `out_reason`
+/// (may be nullptr) receives a static string saying why the answer is Invalid,
+/// else nullptr.
+///
+/// A CRL that covers only part of the issuer's certificates (critical or not,
+/// issuingDistributionPoint) proves Good only when it names a distribution
+/// point of the certificate and its scope fits (RFC 5280 sec. 6.3.3); otherwise,
+/// and for a delta CRL, the answer is Invalid. A listed certificate is Revoked
+/// whatever the scope.
 RevocationStatus VerifyCrlForCertEx(const u8* cert_der, u32 cert_len, const u8* issuer_der, u32 issuer_len,
                                     const u8* crl_der, u32 crl_len, u64 now_unix, u32 clock_skew_sec,
-                                    u64* out_next_update);
+                                    u64* out_next_update, const char** out_reason = nullptr);
 
 /// Bytes in an OCSP cache key.
 inline constexpr u32 kOcspCertIdKeyBytes = 32;

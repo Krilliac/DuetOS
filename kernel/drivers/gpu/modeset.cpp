@@ -1,11 +1,12 @@
 /*
  * DuetOS — runtime display modeset coordinator: implementation.
  *
- * Companion to modeset.h. The only backend wired today is virtio-gpu
- * (the autologin desktop boots `-vga virtio`); a Bochs-VBE direct
- * path could slot in behind the same DisplaySetMode facade later by
- * calling VbeSetMode + FramebufferRebind, but std-vga is not the
- * desktop's boot device so it stays out of scope.
+ * Companion to modeset.h. Supports virtio-gpu (reset-scanout +
+ * FramebufferRebindExternal), VMware SVGA II (svga2.h does the switch and
+ * the rollback) and QEMU Bochs VBE (`0x1234:0x1111`, VbeSetMode +
+ * FramebufferRebind + PAT WC). The Bochs probe, checks, apply sequence and
+ * rollback are in modeset_bochs.h, where the host tests run them; this file
+ * supplies the device backend.
  */
 
 #include "drivers/gpu/modeset.h"
@@ -13,8 +14,16 @@
 #include "arch/x86_64/serial.h"
 #include "drivers/gpu/dpms.h"
 #include "drivers/gpu/gpu_domain.h"
+#include "drivers/gpu/svga2.h"
 #include "drivers/gpu/virtio_gpu.h"
 #include "drivers/video/framebuffer.h"
+
+#ifndef DUETOS_HOST_TEST
+#include "core/boot_safety_policy.h"
+#include "drivers/gpu/bochs_vbe.h"
+#include "drivers/gpu/gpu.h"
+#include "drivers/gpu/modeset_bochs.h"
+#endif
 
 namespace duetos::drivers::gpu
 {
@@ -108,7 +117,7 @@ void SyncVirtualConnectorFromScanout()
     const u32 prev_debounce = mgr.debounce_ms;
     mgr.debounce_ms = 0u;
     const u32 idx = DisplayTopologyRegisterConnector(&mgr, DisplayConnectorKind::Virtual, 0u,
-                                                     sc_ready ? "Virtual-1" : "Firmware-1");
+                                                     (sc_ready || Svga2Ready()) ? "Virtual-1" : "Firmware-1");
     if (idx != kDisplayInvalidConnector)
     {
         (void)DisplayTopologyNotifyHpd(&mgr, idx, true, 0ull);
@@ -118,6 +127,106 @@ void SyncVirtualConnectorFromScanout()
     }
     mgr.debounce_ms = prev_debounce;
 }
+
+// Common tail for the adapters whose framebuffer stays in the same aperture
+// (Bochs VBE, SVGA II): DPMS, the connector topology and the log line.
+// `mode_changed` is false for "already there" and for every refusal.
+DisplaySetModeResult FinishApertureModeset(const char* backend, DisplaySetModeResult res, bool mode_changed, u32 width,
+                                           u32 height)
+{
+    // Programming a mode, the previous one on a rollback included, switches
+    // the output on.
+    if ((mode_changed || res == DisplaySetModeResult::kRecoveredPrior) && !DpmsReapply())
+        arch::SerialWrite("[modeset] DPMS low-power state refused after modeset; bookkeeper reset to On\n");
+    if (res != DisplaySetModeResult::kApplied)
+        return res;
+
+    SyncVirtualConnectorFromScanout();
+    DisplayTopologyManager& mgr = DisplayTopologyGlobal();
+    const u32 primary = DisplayTopologyGetSnapshot(mgr).primary_index;
+    if (primary != kDisplayInvalidConnector)
+    {
+        if (mode_changed)
+            (void)DisplayTopologySetConnectorMode(&mgr, primary, static_cast<u16>(width), static_cast<u16>(height),
+                                                  kDisplayFallbackRefreshMhz);
+        RefreshConnectorSignalPlan(mgr, primary, 0ull, /*update_hpd_ms=*/false);
+    }
+    if (!mode_changed)
+        return DisplaySetModeResult::kApplied; // already there
+
+    arch::SerialWrite("[modeset] ");
+    arch::SerialWrite(backend);
+    arch::SerialWrite(" resolution changed to ");
+    arch::SerialWriteHex(width);
+    arch::SerialWrite("x");
+    arch::SerialWriteHex(height);
+    arch::SerialWrite("\n");
+    return DisplaySetModeResult::kApplied;
+}
+
+#ifndef DUETOS_HOST_TEST
+constinit BochsVbeState g_bochs_vbe{};
+
+// The device side of modeset_bochs.h. Confirms a Bochs PCI display device
+// (0x1234) through GpuSnapshot() before anything touches legacy ports
+// 0x1CE/0x1CF, so non-Bochs hardware never sees them.
+struct KernelBochsBackend
+{
+    static bool ModesetBlocked() { return ::duetos::core::BootIsSafeMode() || ::duetos::core::BootNoModeset(); }
+
+    static BochsPciBar FindPci()
+    {
+        // One attempt, no wait: Settings polls availability every frame
+        // under CompositorLock and must not stall behind a driver-domain
+        // restart. DisplaySetModeDetailed already holds the domain here
+        // (the acquire is recursive).
+        GpuDomainScope domain(0);
+        if (!domain.Held())
+            return BochsPciBar{BochsPciStatus::kBusy, 0ull, 0ull};
+        GpuInfo g{};
+        u64 count = 0;
+        for (u64 i = 0; GpuSnapshot(i, &g, &count); ++i)
+        {
+            if (g.vendor_id == kVendorQemuBochs)
+                return BochsPciBar{BochsPciStatus::kFound, g.mmio_phys, g.mmio_size};
+        }
+        // An empty table is not "no Bochs device": the Settings self-test
+        // asks before GPU discovery has run, and a restart empties the
+        // table while it rebuilds it. Caching that would switch modeset
+        // off for the whole boot.
+        return BochsPciBar{count == 0 ? BochsPciStatus::kBusy : BochsPciStatus::kAbsent, 0ull, 0ull};
+    }
+
+    static VbeCaps QueryCaps() { return VbeQuery(); }
+
+    static BochsFramebuffer Framebuffer()
+    {
+        const auto fb = ::duetos::drivers::video::FramebufferGet();
+        return BochsFramebuffer{fb.phys, fb.width, fb.height, fb.pitch};
+    }
+
+    static bool SetMode(u16 width, u16 height) { return VbeSetMode(width, height, 32u); }
+
+    static bool Rebind(u64 phys, u32 width, u32 height, u32 pitch)
+    {
+        return ::duetos::drivers::video::FramebufferRebind(phys, width, height, pitch, 32u);
+    }
+
+    static void EnableWriteCombining() { (void)::duetos::drivers::video::FramebufferEnableWriteCombining(); }
+    static void DropComposeBuffers() { ::duetos::drivers::video::FramebufferDropComposeBuffers(); }
+    static void Log(const char* line) { arch::SerialWrite(line); }
+};
+
+// Probe QEMU Bochs VBE and cache the answer, so VbeQuery() (which toggles
+// GETCAPS and drops the compositor snapshot) never runs inside per-frame
+// Settings Draw() polls. A busy GPU table is not an answer and is not
+// cached (modeset_bochs.h).
+const BochsVbeState& ProbeBochsVbeOnce()
+{
+    KernelBochsBackend backend;
+    return BochsProbe(backend, g_bochs_vbe);
+}
+#endif
 
 } // namespace
 
@@ -136,22 +245,21 @@ u32 DisplayModeCount()
 u32 DisplayCurrentModeIndex()
 {
     const auto fb = ::duetos::drivers::video::FramebufferGet();
-    for (u32 i = 0; i < kDisplayStandardModeCount; ++i)
-    {
-        if (kDisplayStandardModes[i].width == fb.width && kDisplayStandardModes[i].height == fb.height)
-            return i;
-    }
-    return kDisplayStandardModeCount; // current geometry not in our list (e.g. boot default)
+    return DisplayModeIndexFor(fb.width, fb.height); // count = not in our list (an odd firmware mode)
 }
 
 bool DisplayModesetAvailable()
 {
-    // A live virtio-gpu scanout owns the framebuffer backing, so we
-    // can tear it down + rebuild at a new size. On any other backend
-    // the framebuffer is a fixed firmware / BGA aperture we can't
-    // re-program through this path.
     VirtioScanoutInfo sc{};
-    return VirtioGpuScanoutSnapshot(&sc) && sc.ready;
+    if (VirtioGpuScanoutSnapshot(&sc) && sc.ready)
+        return true;
+    if (Svga2Ready())
+        return true;
+#ifndef DUETOS_HOST_TEST
+    return ProbeBochsVbeOnce().available;
+#else
+    return false;
+#endif
 }
 
 DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
@@ -168,9 +276,32 @@ DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
         arch::SerialWrite("[modeset] refused: GPU driver domain busy (restart in progress)\n");
         return DisplaySetModeResult::kFailed;
     }
-    if (!DisplayModesetAvailable())
+
+    VirtioScanoutInfo sc_check{};
+    const bool virtio_ready = VirtioGpuScanoutSnapshot(&sc_check) && sc_check.ready;
+
+    if (!virtio_ready && Svga2Ready())
     {
-        arch::SerialWrite("[modeset] no re-programmable backend (virtio-gpu scanout not live)\n");
+        bool mode_changed = false;
+        const DisplaySetModeResult res = Svga2ApplyMode(width, height, &mode_changed);
+        return FinishApertureModeset("svga2", res, mode_changed, width, height);
+    }
+
+#ifndef DUETOS_HOST_TEST
+    // Probed with the domain held, so the GPU table read cannot come back
+    // busy here (the acquire inside is recursive).
+    if (!virtio_ready && ProbeBochsVbeOnce().available)
+    {
+        KernelBochsBackend backend;
+        bool mode_changed = false;
+        const DisplaySetModeResult res = BochsApplyMode(backend, g_bochs_vbe, width, height, &mode_changed);
+        return FinishApertureModeset("bochs-vbe", res, mode_changed, width, height);
+    }
+#endif
+
+    if (!virtio_ready)
+    {
+        arch::SerialWrite("[modeset] no re-programmable backend (virtio-gpu / svga2 / bochs-vbe not live)\n");
         return DisplaySetModeResult::kFailed;
     }
 
@@ -212,7 +343,7 @@ DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
         // the compositor's blits stay in memory the driver owns. Surface
         // the failure.
         arch::SerialWrite("[modeset] scanout down after reset (no live mode to bind)\n");
-        return DisplaySetModeResult::kFailed;
+        return DisplaySetModeResult::kFailedFrameLost;
     }
 
     // 2) Rebind the framebuffer to the live backing (new mode on
@@ -224,7 +355,7 @@ DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
                                                              sc.pitch, 32))
     {
         arch::SerialWrite("[modeset] framebuffer rebind failed after scanout reset\n");
-        return DisplaySetModeResult::kFailed;
+        return DisplaySetModeResult::kFailedFrameLost;
     }
 
     // 3) Drop the compose shadow + snapshot — they were sized to the
@@ -249,12 +380,13 @@ DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
         return DisplaySetModeResult::kRecoveredPrior;
     }
 
-    // The window manager reads FramebufferGet() fresh on every
-    // DesktopCompose pass, so the ui-ticker's next frame relays out
-    // the taskbar / wallpaper / window clamps at the new geometry and
-    // repaints in full (snapshot was invalidated). Update topology whenever
-    // the live primary geometry actually changed (including when secondary
-    // mirror rebind hit a transport failure after primary commit).
+    // DesktopCompose reads FramebufferGet() fresh on every pass, so the
+    // next frame lays the taskbar and wallpaper out at the new geometry
+    // and repaints in full (snapshot was invalidated). Windows do not
+    // move by themselves: DesktopSetResolution (the caller) runs the relayout.
+    // Update topology whenever the live primary geometry actually changed
+    // (including when secondary mirror rebind hit a transport failure
+    // after primary commit).
     SyncVirtualConnectorFromScanout();
     DisplayTopologyManager& mgr = DisplayTopologyGlobal();
     const DisplayTopologySnapshot snap = DisplayTopologyGetSnapshot(mgr);
@@ -295,6 +427,21 @@ DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
     }
     arch::SerialWrite("\n");
     return DisplaySetModeResult::kApplied;
+}
+
+bool DisplayResyncFramebufferAfterRestart()
+{
+    VirtioScanoutInfo sc{};
+    if (VirtioGpuScanoutSnapshot(&sc) && sc.ready)
+        return false; // virtio-gpu re-binds its own backing on the drivers/gpu restart
+    if (Svga2Ready())
+        return Svga2ResyncFramebuffer();
+#ifndef DUETOS_HOST_TEST
+    KernelBochsBackend backend;
+    return BochsResyncFramebuffer(backend, g_bochs_vbe);
+#else
+    return false;
+#endif
 }
 
 bool DisplaySetMode(u32 width, u32 height)

@@ -1010,6 +1010,12 @@ void OskToggle()
     }
 }
 
+void OskClearHover()
+{
+    g_osk.has_hover = false;
+    g_osk.hover_close = false;
+}
+
 bool OskIsVisible()
 {
     return g_osk.visible;

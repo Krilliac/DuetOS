@@ -384,11 +384,21 @@ void PaintFirewallContent(u32 cx, u32 cy, u32 cw, u32 ch)
 
     u32 row = 0U;
     u32 drawn = 0U;
+    const u32 max_chars = (cw > 2U * kMargin) ? ((cw - 2U * kMargin) / 8U) : 0U;
     auto emit = [&](const char* txt, u32 col)
     {
-        if (row >= g_fw_scroll_row && drawn < visible_rows)
+        if (row >= g_fw_scroll_row && drawn < visible_rows && max_chars > 0U && txt != nullptr)
         {
-            FramebufferDrawString(cx + kMargin, cy + drawn * kRowH, txt, col, bg);
+            char clipped[128];
+            const u32 cap = (max_chars < sizeof(clipped) - 1U) ? max_chars : (sizeof(clipped) - 1U);
+            u32 len = 0U;
+            while (len < cap && txt[len] != '\0')
+            {
+                clipped[len] = txt[len];
+                ++len;
+            }
+            clipped[len] = '\0';
+            FramebufferDrawString(cx + kMargin, cy + drawn * kRowH, clipped, col, bg);
             ++drawn;
         }
         ++row;

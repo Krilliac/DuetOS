@@ -20,7 +20,7 @@
 # never appears: it is a KLOG_ONCE_WARN (fires at most once, ever), so
 # scanning the whole log is correct — pre-fix it fires during the
 # soak; post-fix it must be absent. A second assertion requires the
-# "[ui] menu open" sentinel so a run that failed to open the menu
+# "[ui] start menu toggle (button)" sentinel so a run that failed to open the menu
 # fails LOUD instead of passing vacuously.
 #
 # Run against x86_64-debug-ubsan — the build operators boot (debug
@@ -128,7 +128,7 @@ def send(cmd):
 # Strategy: park the cursor at the bottom edge (PS/2 deltas clamp at
 # the screen border, so a big overshoot is safe), then sweep a left
 # click across several x offsets along the bottom until the
-# "[ui] menu open" sentinel appears. Returns "open" on success,
+# "[ui] start menu toggle (button)" sentinel appears. Returns "open" on success,
 # "inconclusive" if the menu could not be opened in this rig (a
 # tooling limitation, NOT a fix regression — distinct exit code).
 def open_start_menu():
@@ -142,7 +142,7 @@ def open_start_menu():
         before = len(logtext())
         send("mouse_button 1"); time.sleep(0.08); send("mouse_button 0")
         time.sleep(0.9)
-        if "[ui] menu open" in logtext()[before:]:
+        if "[ui] start menu toggle (button)" in logtext()[before:]:
             return "open"
         send("mouse_move 28 0")  # nudge right, stay on the taskbar row
     return "inconclusive"
@@ -176,12 +176,12 @@ time.sleep(3)
 txt = logtext()
 # KLOG_ONCE_WARN -> at most one occurrence ever; scan the whole log.
 ring_full = "mouse packet ring full" in txt
-menu_open = txt.count("[ui] menu open")
+menu_open = txt.count("[ui] start menu toggle (button)")
 sl = [ln for ln in txt.splitlines() if "diag/soft-lockup : soft-lockup" in ln]
 sat = txt.count('by="cpu-saturation"')
 
 print("soak window: %ds, ~%d mouse_move injected over the open menu" % (soak, i))
-print("'[ui] menu open' sentinels: %d  (>=1 required)" % menu_open)
+print("'[ui] start menu toggle (button)' sentinels: %d  (>=1 required)" % menu_open)
 print("ps2mouse ring-full once-warn present: %s  (expect False)" % ring_full)
 print("runtime soft-lockup warnings: %d  (expect 0)" % len(sl))
 print("cpu-saturation autonomic firings: %d" % sat)

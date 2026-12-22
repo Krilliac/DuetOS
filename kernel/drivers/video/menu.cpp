@@ -3,10 +3,15 @@
 #include "drivers/input/input_source.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/alt_tab_hud.h"
+#include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/chrome_text_layout.h"
+#include "drivers/video/duet_start_menu.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/menu_layout.h"
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/shadow.h"
+#include "drivers/video/taskbar.h"
 #include "drivers/video/theme.h"
 
 namespace duetos::drivers::video
@@ -18,11 +23,9 @@ namespace
 // Alias of the public cap (kept local for the brevity of the
 // hot-path indices below). Changing the cap goes in menu.h.
 constexpr u32 kMaxItems = kMenuMaxItemsPerPanel;
-constexpr u32 kRowHeight = 22;
-constexpr u32 kMenuWidth = 240;
-constexpr u32 kPaddingX = 8;
-constexpr u32 kTextOffsetY = 7;
-constexpr u32 kChevronInset = 14; // distance from right edge for the submenu '>' glyph
+// Row, padding and separator sizes live in menu_layout.h so the hit-test
+// here, the painter below and the host test share one geometry.
+constexpr u32 kMenuWidth = kMenuPanelWidth;
 
 struct Panel
 {
@@ -31,11 +34,14 @@ struct Panel
     u32 anchor_x;
     u32 anchor_y;
     i32 hovered_row; // -1 = none
+    i32 open_row;    // row whose submenu is the next panel on the stack, -1 = none
 };
 
 constinit Panel g_panels[kMenuMaxStack] = {};
 constinit u32 g_panel_depth = 0; // 0 = closed; otherwise number of open panels
 constinit u32 g_context = 0;
+// Who is told when the open menu goes away without a pick (menu.h).
+constinit MenuCancelFn g_cancel_notify = nullptr;
 // Optional generation-tagged public HWND for window action menus. Kept
 // separate from g_context because Files menus encode a row index there and
 // TrackPopupMenu uses a sentinel.
@@ -56,39 +62,9 @@ constinit u32 g_border_rgb = 0x00101828;
 constinit u32 g_ink_rgb = 0x00FFFFFF;
 constinit u32 g_accent_rgb = 0x00406090;
 
-u32 PanelHeightFor(u32 count)
+u32 PanelHeightFor(const Panel& p)
 {
-    return count * kRowHeight + 4; // 2-px border top+bottom
-}
-
-// Lighten an 0x00RRGGBB colour by `amount` per channel, saturating
-// at 0xFF. Inline duplicate of the helper in widget.cpp / taskbar.cpp;
-// each TU keeps its own copy so the menu doesn't pull in a tree
-// of headers.
-u32 LightenRgb(u32 rgb, u32 amount)
-{
-    u32 r = ((rgb >> 16) & 0xFFU) + amount;
-    u32 g = ((rgb >> 8) & 0xFFU) + amount;
-    u32 b = (rgb & 0xFFU) + amount;
-    if (r > 0xFFU)
-        r = 0xFFU;
-    if (g > 0xFFU)
-        g = 0xFFU;
-    if (b > 0xFFU)
-        b = 0xFFU;
-    return (r << 16) | (g << 8) | b;
-}
-
-// Average two channels, used for the "disabled" greyed text colour.
-u32 BlendRgb(u32 a, u32 b)
-{
-    u32 ar = (a >> 16) & 0xFFU;
-    u32 ag = (a >> 8) & 0xFFU;
-    u32 ab = a & 0xFFU;
-    u32 br = (b >> 16) & 0xFFU;
-    u32 bg = (b >> 8) & 0xFFU;
-    u32 bb = b & 0xFFU;
-    return (((ar + br) >> 1) << 16) | (((ag + bg) >> 1) << 8) | ((ab + bb) >> 1);
+    return MenuPanelHeightFor(p.items, p.count);
 }
 
 bool ItemIsActivatable(const MenuItem& m)
@@ -108,7 +84,7 @@ i32 PanelAt(u32 x, u32 y)
     for (i32 i = static_cast<i32>(g_panel_depth) - 1; i >= 0; --i)
     {
         const Panel& p = g_panels[i];
-        const u32 h = PanelHeightFor(p.count);
+        const u32 h = PanelHeightFor(p);
         if (x >= p.anchor_x && x < p.anchor_x + kMenuWidth && y >= p.anchor_y && y < p.anchor_y + h)
             return i;
     }
@@ -117,12 +93,9 @@ i32 PanelAt(u32 x, u32 y)
 
 i32 RowInPanel(const Panel& p, u32 y)
 {
-    if (y < p.anchor_y + 2)
+    if (y < p.anchor_y)
         return -1;
-    const u32 row = (y - (p.anchor_y + 2)) / kRowHeight;
-    if (row >= p.count)
-        return -1;
-    return static_cast<i32>(row);
+    return MenuRowAtOffset(p.items, p.count, y - p.anchor_y);
 }
 
 } // namespace
@@ -137,6 +110,11 @@ void MenuSetColours(u32 body_rgb, u32 border_rgb, u32 ink_rgb, u32 accent_rgb)
 
 void MenuOpen(const MenuItem* items, u32 count, u32 ax, u32 ay, u32 context)
 {
+    // A menu with a waiter that is still up is replaced without a pick.
+    if (g_cancel_notify != nullptr)
+    {
+        MenuClose();
+    }
     g_popup_line.Open(input::CurrentDesktopInputSource());
     g_window_identity = 0;
     if (items == nullptr || count == 0)
@@ -154,9 +132,14 @@ void MenuOpen(const MenuItem* items, u32 count, u32 ax, u32 ay, u32 context)
     const FramebufferInfo fb = FramebufferGet();
     if (fb.width >= kMenuWidth && ax > fb.width - kMenuWidth)
         ax = fb.width - kMenuWidth;
-    const u32 menu_h = PanelHeightFor(count);
-    if (fb.height >= menu_h && ay > fb.height - menu_h)
-        ay = (ay <= fb.height && ay >= menu_h) ? (ay - menu_h) : (fb.height - menu_h);
+    const u32 tb_h = TaskbarHeight();
+    const u32 top_lim = ShellTopStripHeight();
+    const u32 bot_lim = (fb.height > tb_h + 4u) ? (fb.height - tb_h - 4u) : fb.height;
+    const u32 menu_h = PanelHeightFor(root);
+    if (bot_lim >= menu_h && ay > bot_lim - menu_h)
+        ay = (ay <= bot_lim && ay >= menu_h) ? (ay - menu_h) : (bot_lim - menu_h);
+    if (ay < top_lim && bot_lim > top_lim + menu_h)
+        ay = top_lim;
     root.anchor_x = ax;
     root.anchor_y = ay;
     // Hover the first activatable row so a keyboard-opened menu
@@ -166,6 +149,7 @@ void MenuOpen(const MenuItem* items, u32 count, u32 ax, u32 ay, u32 context)
     // next compose, so the initial selection is invisible to mouse
     // users either way.
     root.hovered_row = -1;
+    root.open_row = -1;
     for (u32 i = 0; i < count; ++i)
     {
         if (ItemIsActivatable(root.items[i]))
@@ -207,22 +191,38 @@ void MenuOpenSubmenu(u32 row)
     for (u32 i = 0; i < count; ++i)
         child.items[i] = item.submenu[i];
     child.count = count;
-    // Anchor child to the right edge of the parent row, clamped
-    // to the framebuffer.
+    // Anchor the child beside the parent row, tucked a few pixels under
+    // the parent's edge so the pointer never crosses a gap. No room on the
+    // right: open to the left of the parent instead; neither side fits:
+    // clamp to the framebuffer.
     const FramebufferInfo fb = FramebufferGet();
-    u32 cx = parent.anchor_x + kMenuWidth;
-    if (fb.width >= kMenuWidth && cx + kMenuWidth > fb.width)
-        cx = fb.width - kMenuWidth;
-    u32 cy = parent.anchor_y + 2 + row * kRowHeight;
-    const u32 child_h = PanelHeightFor(count);
-    if (fb.height >= child_h && cy + child_h > fb.height)
-        cy = fb.height - child_h;
+    u32 cx = parent.anchor_x + kMenuWidth - kMenuSubmenuOverlap;
+    if (cx + kMenuWidth > fb.width)
+    {
+        if (parent.anchor_x + kMenuSubmenuOverlap >= kMenuWidth)
+            cx = parent.anchor_x + kMenuSubmenuOverlap - kMenuWidth;
+        else if (fb.width >= kMenuWidth)
+            cx = fb.width - kMenuWidth;
+    }
+    const u32 tb_h = TaskbarHeight();
+    const u32 top_lim = ShellTopStripHeight();
+    const u32 bot_lim = (fb.height > tb_h + 4u) ? (fb.height - tb_h - 4u) : fb.height;
+    // The child's first row lines up with the parent row that opened it.
+    const u32 parent_row_y = parent.anchor_y + MenuRowTop(parent.items, parent.count, row);
+    u32 cy = (parent_row_y >= kMenuPanelPadY) ? parent_row_y - kMenuPanelPadY : 0u;
+    const u32 child_h = PanelHeightFor(child);
+    if (bot_lim >= child_h && cy + child_h > bot_lim)
+        cy = bot_lim - child_h;
+    if (cy < top_lim && bot_lim > top_lim + child_h)
+        cy = top_lim;
     child.anchor_x = cx;
     child.anchor_y = cy;
     // Match MenuOpen: default-select the first activatable row so
     // a keyboard-only flow (Right to enter submenu, Enter to fire)
     // doesn't require a Down between them.
     child.hovered_row = -1;
+    child.open_row = -1;
+    parent.open_row = static_cast<i32>(row);
     for (u32 i = 0; i < count; ++i)
     {
         if (ItemIsActivatable(child.items[i]))
@@ -240,6 +240,7 @@ bool MenuPopSubmenu()
         return false;
     g_popup_line.Feed(input::CurrentDesktopInputSource());
     --g_panel_depth;
+    g_panels[g_panel_depth - 1].open_row = -1;
     return true;
 }
 
@@ -258,8 +259,22 @@ u32 MenuWindowIdentity()
     return g_window_identity;
 }
 
+void MenuSetCancelNotify(MenuCancelFn fn)
+{
+    g_cancel_notify = (g_panel_depth != 0) ? fn : nullptr;
+}
+
+void MenuCloseAfterPick()
+{
+    g_cancel_notify = nullptr;
+    MenuClose();
+}
+
 void MenuClose()
 {
+    const MenuCancelFn cancelled = g_cancel_notify;
+    const u32 cancelled_context = g_context;
+    g_cancel_notify = nullptr;
     g_panel_depth = 0;
     g_context = 0;
     g_window_identity = 0;
@@ -275,6 +290,12 @@ void MenuClose()
     // move over the affected area, but free of the user
     // having to discover that workaround.
     FramebufferDropSnapshot();
+    // Last, with the menu closed: whoever waits for it learns that nothing
+    // was picked.
+    if (cancelled != nullptr)
+    {
+        cancelled(cancelled_context);
+    }
 }
 
 bool MenuNeedsRemoteLine()
@@ -287,122 +308,180 @@ bool MenuIsOpen()
     return g_panel_depth > 0;
 }
 
-bool MenuIsStartMenuOpen()
+namespace
 {
-    if (g_panel_depth == 0 || g_context != 0 || g_window_identity != 0)
-    {
-        return false;
-    }
-    if (g_panels[0].count == 0 || g_panels[0].items[0].label == nullptr)
-    {
-        return false;
-    }
-    const char* l = g_panels[0].items[0].label;
-    return l[0] == 'A' && l[1] == 'P' && l[2] == 'P' && l[3] == 'S' && l[4] == '\0';
+
+// Resolved colours for one paint pass, derived from the four theme colours
+// MenuSetColours stores.
+struct MenuPaint
+{
+    u32 radius;     // panel corner radius (0 on the flat palettes)
+    u32 row_radius; // hover pill corner radius
+    u32 hover_fill; // hovered row
+    u32 hover_edge; // 1 px outline of the hovered row (== hover_fill when flat)
+    u32 hover_ink;  // text on the hovered row
+    u32 open_fill;  // row whose submenu is open while the pointer is elsewhere
+    u32 muted_ink;  // shortcut text
+    u32 disabled_ink;
+    u32 separator;
+};
+
+// Dark ink on a light fill, light ink on a dark one (Rec. 601 luma).
+u32 ContrastInk(u32 fill_rgb)
+{
+    const u32 luma =
+        (299u * ((fill_rgb >> 16) & 0xFFu) + 587u * ((fill_rgb >> 8) & 0xFFu) + 114u * (fill_rgb & 0xFFu)) / 1000u;
+    return (luma > 140u) ? 0x00101418u : 0x00FFFFFFu;
 }
+
+MenuPaint ResolvePaint()
+{
+    MenuPaint mp{};
+    mp.radius = MenuCornerRadius(ThemeCurrent().surface_radius);
+    mp.row_radius = (mp.radius > 6u) ? 6u : mp.radius;
+    const bool flat = (mp.radius == 0u);
+    // Rounded palettes wash the row with the accent and keep the body ink
+    // legible on it; flat palettes keep their solid accent bar.
+    mp.hover_fill = flat ? g_accent_rgb : BlendOver(g_body_rgb, g_accent_rgb, 112u);
+    mp.hover_edge = flat ? mp.hover_fill : BlendOver(g_body_rgb, g_accent_rgb, 208u);
+    mp.hover_ink = ContrastInk(mp.hover_fill);
+    mp.open_fill = BlendOver(g_body_rgb, g_ink_rgb, 30u);
+    mp.muted_ink = BlendOver(g_body_rgb, g_ink_rgb, 150u);
+    mp.disabled_ink = BlendOver(g_body_rgb, g_ink_rgb, 92u);
+    mp.separator = BlendOver(g_body_rgb, g_ink_rgb, 38u);
+    return mp;
+}
+
+// 2 px anti-aliased strokes: a slanted line drawn twice, one pixel apart.
+void DrawStroke2(i32 x0, i32 y0, i32 x1, i32 y1, u32 ink)
+{
+    FramebufferDrawLine(x0, y0, x1, y1, ink);
+    FramebufferDrawLine(x0 + 1, y0, x1 + 1, y1, ink);
+}
+
+void PaintPanel(const Panel& p, const MenuPaint& mp)
+{
+    const u32 h = PanelHeightFor(p);
+    const u32 px = p.anchor_x;
+    const u32 py = p.anchor_y;
+
+    // Shadow first, following the rounding. The strip shadow stays as the
+    // fallback for tactility-off themes (Amber, HighContrast) and the
+    // runtime override.
+    const u8 atlas_opacity =
+        ThemeTactilityEffective() ? ThemeIntensityEffective(ThemeCurrent().shadow_intensity_active) : u8{0};
+    if (atlas_opacity > 0)
+    {
+        RenderSoftShadowRounded(static_cast<i32>(px), static_cast<i32>(py), kMenuWidth, h, 14U, atlas_opacity,
+                                0x00000000U, mp.radius);
+    }
+    else
+    {
+        FramebufferDropShadow(px, py, kMenuWidth, h, 4, 0x60);
+    }
+    FramebufferFillRoundRect(px, py, kMenuWidth, h, mp.radius, g_body_rgb);
+    FramebufferDrawRoundRect(px, py, kMenuWidth, h, mp.radius, g_border_rgb);
+
+    const bool gutter = MenuAnyChecked(p.items, p.count);
+    const u32 label_x = px + kMenuTextPadX + (gutter ? kMenuCheckGutter : 0u);
+    const u32 row_x = px + kMenuRowInsetX;
+    const u32 row_w = kMenuWidth - 2u * kMenuRowInsetX;
+
+    u32 row_y = py + kMenuPanelPadY;
+    for (u32 i = 0; i < p.count; ++i)
+    {
+        const MenuItem& it = p.items[i];
+        const u32 row_h = MenuItemHeight(it);
+        const u32 this_y = row_y;
+        row_y += row_h;
+
+        if (MenuItemIsSeparator(it))
+        {
+            FramebufferFillRect(px + kMenuTextPadX, this_y + row_h / 2u, kMenuWidth - 2u * kMenuTextPadX, 1,
+                                mp.separator);
+            continue;
+        }
+
+        const bool is_disabled = (it.flags & kMenuItemFlagDisabled) != 0;
+        const bool is_checked = (it.flags & kMenuItemFlagChecked) != 0;
+        const bool has_submenu = (it.flags & kMenuItemFlagSubmenu) != 0;
+        const bool is_hovered = !is_disabled && p.hovered_row >= 0 && static_cast<u32>(p.hovered_row) == i;
+        const bool is_open = !is_hovered && p.open_row >= 0 && static_cast<u32>(p.open_row) == i;
+
+        u32 row_bg = g_body_rgb;
+        if (is_hovered)
+        {
+            row_bg = mp.hover_fill;
+            FramebufferFillRoundRect(row_x, this_y + 1u, row_w, row_h - 2u, mp.row_radius, mp.hover_fill);
+            if (mp.hover_edge != mp.hover_fill)
+            {
+                FramebufferDrawRoundRect(row_x, this_y + 1u, row_w, row_h - 2u, mp.row_radius, mp.hover_edge);
+            }
+        }
+        else if (is_open)
+        {
+            row_bg = mp.open_fill;
+            FramebufferFillRoundRect(row_x, this_y + 1u, row_w, row_h - 2u, mp.row_radius, mp.open_fill);
+        }
+
+        const u32 ink = is_disabled ? mp.disabled_ink : (is_hovered ? mp.hover_ink : g_ink_rgb);
+        const u32 text_y = ChromeTextCenterY(ChromeTextRole::Body, this_y, row_h);
+        const i32 mid_y = static_cast<i32>(this_y + row_h / 2u);
+
+        if (is_checked)
+        {
+            const i32 cx = static_cast<i32>(px + kMenuTextPadX);
+            DrawStroke2(cx, mid_y, cx + 3, mid_y + 3, ink);
+            DrawStroke2(cx + 3, mid_y + 3, cx + 9, mid_y - 4, ink);
+        }
+
+        // Right-hand side: a submenu chevron, or the shortcut text.
+        u32 right_edge = px + kMenuWidth - kMenuTextPadX;
+        if (has_submenu)
+        {
+            const i32 chev_x = static_cast<i32>(px + kMenuWidth - kMenuTextPadX) - 5;
+            DrawStroke2(chev_x, mid_y - 4, chev_x + 4, mid_y, ink);
+            DrawStroke2(chev_x + 4, mid_y, chev_x, mid_y + 4, ink);
+            right_edge = px + kMenuWidth - kMenuChevronBox;
+        }
+
+        const MenuLabelSplit split = MenuSplitLabel(it.label);
+        char label[64];
+        (void)MenuCopyLabel(it.label, split.label_len, label, sizeof(label));
+        if (split.shortcut != nullptr && !has_submenu)
+        {
+            // The shortcut is a hint; the label is the row. When both do
+            // not fit (the 8x8 font of the flat themes) the shortcut goes.
+            const u32 sw = ChromeTextMeasure(ChromeTextRole::Body, split.shortcut);
+            const u32 lw = ChromeTextMeasure(ChromeTextRole::Body, label);
+            if (lw + kMenuShortcutGap + sw <= right_edge - label_x)
+            {
+                const u32 shortcut_ink = (is_hovered || is_disabled) ? ink : mp.muted_ink;
+                ChromeTextDraw(ChromeTextRole::Body, right_edge - sw, text_y, split.shortcut, shortcut_ink, row_bg);
+                right_edge -= sw + kMenuShortcutGap;
+            }
+        }
+
+        ChromeTextDrawClipped(ChromeTextRole::Body, label_x, text_y, (right_edge > label_x) ? right_edge - label_x : 0u,
+                              label, ink, row_bg);
+    }
+}
+
+} // namespace
 
 void MenuRedraw()
 {
-    if (g_panel_depth == 0)
+    // The Duet start menu paints on the same layer as the popup panels
+    // (they are never open together); the Alt+Tab HUD and the Quick
+    // Launcher go on top of both.
+    DuetStartMenuRedraw();
+    if (g_panel_depth != 0)
     {
-        AltTabHudRedraw();
-        QuickLauncherRender();
-        return;
-    }
-
-    const u32 disabled_rgb = BlendRgb(g_ink_rgb, g_body_rgb);
-    const u32 separator_rgb = LightenRgb(g_border_rgb, 28);
-    const u32 hover_rgb = g_accent_rgb;
-    const u32 hover_ink_rgb = 0x00FFFFFF;
-
-    // Paint low-to-high so child panels visually overlay their
-    // parents.
-    for (u32 pi = 0; pi < g_panel_depth; ++pi)
-    {
-        const Panel& p = g_panels[pi];
-        const u32 h = PanelHeightFor(p.count);
-
-        // Atlas-based panel shadow when the theme supports tactility;
-        // FramebufferDropShadow remains the strip-based fallback so
-        // tactility=off themes (Amber, HighContrast) + the runtime
-        // override stay bit-for-bit identical. Radius 12 is slightly
-        // smaller than the active window shadow (24) since menu
-        // panels are smaller surfaces — keeps the depth read
-        // proportional.
-        const u8 atlas_opacity =
-            ThemeTactilityEffective() ? ThemeIntensityEffective(ThemeCurrent().shadow_intensity_active) : u8{0};
-        if (atlas_opacity > 0)
+        const MenuPaint mp = ResolvePaint();
+        // Low-to-high so child panels overlay their parents.
+        for (u32 pi = 0; pi < g_panel_depth; ++pi)
         {
-            RenderSoftShadow(static_cast<i32>(p.anchor_x), static_cast<i32>(p.anchor_y), kMenuWidth, h, 12U,
-                             atlas_opacity, 0x00000000U);
-        }
-        else
-        {
-            FramebufferDropShadow(p.anchor_x, p.anchor_y, kMenuWidth, h, 4, 0x60);
-        }
-        FramebufferFillRectGradient(p.anchor_x, p.anchor_y, kMenuWidth, h, LightenRgb(g_body_rgb, 14), g_body_rgb);
-        FramebufferFillRect(p.anchor_x, p.anchor_y, 2, h, g_accent_rgb);
-        if (kMenuWidth > 4)
-        {
-            FramebufferFillRect(p.anchor_x + 2, p.anchor_y + 1, kMenuWidth - 4, 1, LightenRgb(g_body_rgb, 36));
-        }
-        FramebufferDrawRect(p.anchor_x, p.anchor_y, kMenuWidth, h, g_border_rgb, 1);
-
-        for (u32 i = 0; i < p.count; ++i)
-        {
-            const MenuItem& it = p.items[i];
-            const u32 row_y = p.anchor_y + 2 + i * kRowHeight;
-            const bool is_separator = (it.flags & kMenuItemFlagSeparator) != 0;
-            const bool is_disabled = (it.flags & kMenuItemFlagDisabled) != 0;
-            const bool is_checked = (it.flags & kMenuItemFlagChecked) != 0;
-            const bool has_submenu = (it.flags & kMenuItemFlagSubmenu) != 0;
-            const bool is_hovered =
-                !is_separator && !is_disabled && p.hovered_row >= 0 && static_cast<u32>(p.hovered_row) == i;
-
-            if (is_separator)
-            {
-                // Draw a thin centered line; no body, no text.
-                FramebufferFillRect(p.anchor_x + 8, row_y + kRowHeight / 2, kMenuWidth - 16, 1, separator_rgb);
-                continue;
-            }
-
-            // Hover background: paints the row in the accent colour
-            // before the text. Leaves the 2-px left accent stripe.
-            if (is_hovered && kMenuWidth > 4)
-            {
-                FramebufferFillRect(p.anchor_x + 2, row_y, kMenuWidth - 4, kRowHeight, hover_rgb);
-            }
-
-            const u32 ink = is_disabled ? disabled_rgb : (is_hovered ? hover_ink_rgb : g_ink_rgb);
-            const u32 bg = is_hovered ? hover_rgb : g_body_rgb;
-
-            // Checkmark glyph for radio-style checked items —
-            // rendered as a leading '*' so we don't have to ship a
-            // new glyph; visible cue beats dictionary purity.
-            u32 text_x = p.anchor_x + kPaddingX;
-            if (is_checked)
-            {
-                ChromeTextDraw(ChromeTextRole::Body, text_x, row_y + kTextOffsetY, "*", ink, bg);
-                text_x += ChromeTextMeasure(ChromeTextRole::Body, "*");
-            }
-
-            if (it.label != nullptr)
-            {
-                ChromeTextDraw(ChromeTextRole::Body, text_x, row_y + kTextOffsetY, it.label, ink, bg);
-            }
-
-            // Submenu chevron in the row's right gutter.
-            if (has_submenu && kMenuWidth > kChevronInset)
-            {
-                ChromeTextDraw(ChromeTextRole::Body, p.anchor_x + kMenuWidth - kChevronInset, row_y + kTextOffsetY, ">",
-                               ink, bg);
-            }
-
-            // Separator line between rows — half-strength border.
-            if (i + 1 < p.count && !((p.items[i + 1].flags & kMenuItemFlagSeparator) != 0))
-            {
-                FramebufferFillRect(p.anchor_x + 2, row_y + kRowHeight - 1, kMenuWidth - 4, 1, separator_rgb);
-            }
+            PaintPanel(g_panels[pi], mp);
         }
     }
     AltTabHudRedraw();
@@ -599,13 +678,6 @@ u32 MenuFeedKey(u16 key_code)
     default:
         return 0;
     }
-}
-
-u32 MenuPanelHeight()
-{
-    if (g_panel_depth == 0)
-        return 0;
-    return PanelHeightFor(g_panels[g_panel_depth - 1].count);
 }
 
 } // namespace duetos::drivers::video

@@ -13,11 +13,13 @@
  *          (unstarted) buffer, which then played; only a buffer still in its
  *          OnBufferStart may survive a Flush. OnVoiceProcessingPassStart /
  *          End now bracket every processing pass.
- * Includes the shipping xaudio2_8.c with SYS_AUDIO_WRITE replaced by a mock
- * (DUETOS_XAUDIO2_HOST_TEST) and malloc-backed allocators. */
+ * g-win-audio: the queue is played by the engine thread, so the test lets time
+ * pass (run) before it looks; an infinite loop now really repeats.
+ * Includes the shipping xaudio2_8.c on the fake device with malloc-backed
+ * allocators. */
 #include "w2a_c_check.h"
 
-#include <stdlib.h>
+#include "duet_audio_fake_device.h"
 
 #define dx_heap_alloc dxreal_heap_alloc
 #define dx_heap_free dxreal_heap_free
@@ -48,21 +50,20 @@ static void reset_written_frames(void)
 {
     g_written_frame_count = 0;
 }
-static long long xa2_audio_write(const void* pcm, unsigned int byte_len)
+static unsigned int g_taken_frames = 0;
+/* Let `ms` pass and collect what the voices played. */
+static void run(unsigned ms)
 {
-    const unsigned char* p = (const unsigned char*)pcm;
-    for (unsigned int off = 0u; off + 4u <= byte_len && g_written_frame_count < 512u; off += 4u)
+    fad_advance(ms);
+    for (; g_taken_frames < g_fad.rec_frames; ++g_taken_frames)
     {
-        unsigned int frame_val = 0u;
-        memcpy(&frame_val, p + off, 4u);
-        g_written_frames[g_written_frame_count++] = frame_val;
+        if (g_written_frame_count < 512u)
+            memcpy(&g_written_frames[g_written_frame_count++], g_fad.rec + g_taken_frames * 2u, 4u);
+        g_audio_bytes += 4u;
     }
-    g_audio_bytes += byte_len;
-    ++g_audio_writes;
-    return (long long)byte_len;
+    g_audio_writes = (int)g_fad.writes;
 }
 
-#define DUETOS_XAUDIO2_HOST_TEST 1
 #pragma push_macro("__declspec")
 #undef __declspec
 #define __declspec(x)
@@ -73,7 +74,7 @@ static long long xa2_audio_write(const void* pcm, unsigned int byte_len)
 static char g_log[256];
 static int g_pass_start = 0;
 static int g_pass_end = 0;
-static UINT32 g_pass_bytes = 0xFFFFFFFFu;
+static UINT32 g_pass_bytes = 0xFFFFFFFFu; /* of the first pass */
 /* Flush hooks: the callback for this context calls FlushSourceBuffers. */
 static VoiceImpl* g_flush_voice = NULL;
 static void* g_flush_on_start_ctx = NULL;
@@ -95,8 +96,8 @@ static void log_add(char kind, void* ctx)
 static void cb_pass_start(void* self, UINT32 bytes)
 {
     (void)self;
-    ++g_pass_start;
-    g_pass_bytes = bytes;
+    if (g_pass_start++ == 0)
+        g_pass_bytes = bytes;
 }
 static void cb_pass_end(void* self)
 {
@@ -178,6 +179,13 @@ static void get_state(VoiceImpl* v, unsigned* queued, unsigned long long* played
     memcpy(played, st + 12, 8);
 }
 
+static HRESULT start_and_run(VoiceImpl* v)
+{
+    const HRESULT hr = source_Start(v, 0, 0);
+    run(40);
+    return hr;
+}
+
 int main(void)
 {
     static short pcm[64 * 2]; /* 64 frames S16 stereo */
@@ -186,6 +194,13 @@ int main(void)
     VoiceImpl* master = NULL;
     W2A_EXPECT(x2_CreateMasteringVoice(x2, (void**)&master, 2, 48000, 0, NULL, NULL, 0) == DX_S_OK);
     VoiceImpl* src = NULL;
+    {
+        /* An MS ADPCM source voice cannot be decoded, so it must not open. */
+        static const unsigned char kAdpcm[18] = {2, 0, 1, 0, 0x22, 0x56, 0, 0, 0x5C, 0x2B, 0, 0, 0, 1, 4, 0, 0, 0};
+        void* refused = (void*)1;
+        W2A_EXPECT(x2_CreateSourceVoice(x2, &refused, kAdpcm, 0, 1.0f, NULL, NULL, NULL) != DX_S_OK);
+        W2A_EXPECT(refused == NULL);
+    }
     W2A_EXPECT(x2_CreateSourceVoice(x2, (void**)&src, NULL, 0, 1.0f, &g_cb, NULL, NULL) == DX_S_OK);
     if (!src)
         return w2a_finish("w3eg4_xaudio2");
@@ -209,17 +224,19 @@ int main(void)
     W2A_EXPECT(g_log[0] == 0);
 
     /* Start consumes both in order, with callbacks. */
-    W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
+    W2A_EXPECT(start_and_run(src) == DX_S_OK);
     W2A_EXPECT(g_audio_bytes > 0);
     get_state(src, &queued, &played, &ctx);
     W2A_EXPECT(queued == 0 && played == 128 && ctx == NULL);
     W2A_EXPECT(strcmp(g_log, "SaEaSbEbX-") == 0);
-    /* One drain = one voice processing pass, bracketed Start/End. */
-    W2A_EXPECT(g_pass_start == 1 && g_pass_end == 1 && g_pass_bytes == 0u);
+    /* Every processing pass is bracketed Start/End; the first one lacks 480 -
+     * 128 frames of a full 10 ms. */
+    W2A_EXPECT(g_pass_start >= 1 && g_pass_end == g_pass_start && g_pass_bytes == 352u * 4u);
 
     /* Playing voice consumes on submit; stopped again, Flush reports. */
     g_log[0] = 0;
     W2A_EXPECT(source_SubmitSourceBuffer(src, b1, NULL) == DX_S_OK);
+    run(40);
     W2A_EXPECT(strcmp(g_log, "SaEa") == 0);
     W2A_EXPECT(source_Stop(src, 0, 0) == DX_S_OK);
     g_log[0] = 0;
@@ -247,7 +264,7 @@ int main(void)
     unsigned long long played_before = played;
     g_log[0] = 0;
     g_flush_on_end_ctx = (void*)(size_t)'f';
-    W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
+    W2A_EXPECT(start_and_run(src) == DX_S_OK);
     W2A_EXPECT(strcmp(g_log, "SfEfEgEh") == 0);
     get_state(src, &queued, &played, &ctx);
     W2A_EXPECT(queued == 0 && played == played_before + 64);
@@ -260,7 +277,7 @@ int main(void)
     played_before = played;
     g_log[0] = 0;
     g_flush_on_stream_end = 1;
-    W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
+    W2A_EXPECT(start_and_run(src) == DX_S_OK);
     W2A_EXPECT(strcmp(g_log, "SfEfX-Eg") == 0);
     get_state(src, &queued, &played, &ctx);
     W2A_EXPECT(queued == 0 && played == played_before + 64);
@@ -274,7 +291,7 @@ int main(void)
     played_before = played;
     g_log[0] = 0;
     g_flush_on_start_ctx = (void*)(size_t)'f';
-    W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
+    W2A_EXPECT(start_and_run(src) == DX_S_OK);
     W2A_EXPECT(strcmp(g_log, "SfEgEf") == 0);
     get_state(src, &queued, &played, &ctx);
     W2A_EXPECT(queued == 0 && played == played_before + 64);
@@ -389,7 +406,7 @@ int main(void)
         g_loop_end_count = 0;
         g_exit_loop_after = 0;
         W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == DX_S_OK);
-        W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
+        W2A_EXPECT(start_and_run(src) == DX_S_OK);
         get_state(src, &queued, &played, &ctx);
         W2A_EXPECT(queued == 0);
         W2A_EXPECT(played == played_before + 72u);
@@ -433,7 +450,7 @@ int main(void)
         g_loop_end_count = 0;
         g_exit_loop_after = 0;
         W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == DX_S_OK);
-        W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
+        W2A_EXPECT(start_and_run(src) == DX_S_OK);
         get_state(src, &queued, &played, &ctx);
         W2A_EXPECT(queued == 0);
         W2A_EXPECT(played == played_before + 72u);
@@ -455,118 +472,73 @@ int main(void)
         }
         W2A_EXPECT(source_Stop(src, 0, 0) == DX_S_OK);
 
-        /* Infinite loop (LoopCount = 255) on a voice WITH a callback that does
-         * NOT call ExitLoop must NOT hang: synchronous drain bounds each pass to
-         * one loop iteration and leaves the buffer parked at queue_head until
-         * ExitLoop arms completion on the next drain (or inside OnLoopEnd), or
-         * FlushSourceBuffers removes it. */
-        make_buffer(bl, pcm, sizeof(pcm), 0x40, (void*)(size_t)'i');
-        pb = 0u;
-        pl = 64u;
-        lb = 16u;
-        ll = 32u;
-        lc = 255u;
-        memcpy(bl + 16, &pb, 4);
-        memcpy(bl + 20, &pl, 4);
-        memcpy(bl + 24, &lb, 4);
-        memcpy(bl + 28, &ll, 4);
-        memcpy(bl + 32, &lc, 4);
-        get_state(src, &queued, &played, &ctx);
-        played_before = played;
-        reset_written_frames();
-        g_log[0] = 0;
-        g_loop_end_count = 0;
-        g_exit_loop_after = 0; /* callback does NOT call ExitLoop! */
-        g_exit_loop_voice = NULL;
-        W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == DX_S_OK);
-        /* Pass 1: plays [0..48), fires OnBufferStart + OnLoopEnd, returns without hanging! */
-        W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
-        get_state(src, &queued, &played, &ctx);
-        W2A_EXPECT(queued == 1 && ctx == (void*)(size_t)'i');
-        W2A_EXPECT(played == played_before + 48u);
-        W2A_EXPECT(g_loop_end_count == 1);
-        W2A_EXPECT(strcmp(g_log, "SiLi") == 0);
-        W2A_EXPECT(g_written_frame_count == 48u);
-
-        /* Pass 2: another Start advances one more loop pass [16..48) without re-firing OnBufferStart. */
-        W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
-        get_state(src, &queued, &played, &ctx);
-        W2A_EXPECT(queued == 1);
-        W2A_EXPECT(played == played_before + 80u);
-        W2A_EXPECT(g_loop_end_count == 2);
-        W2A_EXPECT(strcmp(g_log, "SiLiLi") == 0);
-        W2A_EXPECT(g_written_frame_count == 80u);
-
-        /* Pass 3: OnLoopEnd calls ExitLoop -> plays [16..48), exits into tail [48..64), pops & fires StreamEnd. */
-        g_exit_loop_after = 3;
-        g_exit_loop_voice = src;
-        W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
-        get_state(src, &queued, &played, &ctx);
-        W2A_EXPECT(queued == 0);
-        W2A_EXPECT(played == played_before + 128u);
-        W2A_EXPECT(g_loop_end_count == 3);
-        W2A_EXPECT(strcmp(g_log, "SiLiLiLiEiX-") == 0);
-        /* Verify exact PCM frame tags across all 3 passes of LOOP_INFINITE:
-         * pass1 [0..48), loop pass2 [16..48), loop pass3 [16..48), tail [48..64). */
-        W2A_EXPECT(g_written_frame_count == 128u);
-        if (g_written_frame_count == 128u)
+        /* Infinite loop (LoopCount = 255): repeats until ExitLoop, then plays
+         * the tail behind the loop region and ends. ExitLoop comes from the
+         * program (0), survives a Stop (1), or comes from OnLoopEnd (2). */
+        for (int how = 0; how < 3; ++how)
         {
-            for (UINT i = 0u; i < 48u; ++i)
-                W2A_EXPECT(g_written_frames[i] == 0x1000u + i);
-            for (UINT i = 0u; i < 32u; ++i)
-                W2A_EXPECT(g_written_frames[48u + i] == 0x1000u + 16u + i);
-            for (UINT i = 0u; i < 32u; ++i)
-                W2A_EXPECT(g_written_frames[80u + i] == 0x1000u + 16u + i);
-            for (UINT i = 0u; i < 16u; ++i)
-                W2A_EXPECT(g_written_frames[112u + i] == 0x1000u + 48u + i);
+            make_buffer(bl, pcm, sizeof(pcm), 0x40, (void*)(size_t)'i');
+            pb = 0u;
+            pl = 64u;
+            lb = 16u;
+            ll = 32u;
+            lc = 255u;
+            memcpy(bl + 16, &pb, 4);
+            memcpy(bl + 20, &pl, 4);
+            memcpy(bl + 24, &lb, 4);
+            memcpy(bl + 28, &ll, 4);
+            memcpy(bl + 32, &lc, 4);
+            get_state(src, &queued, &played, &ctx);
+            played_before = played;
+            reset_written_frames();
+            const unsigned rec_from = g_fad.rec_frames;
+            g_log[0] = 0;
+            g_loop_end_count = 0;
+            g_exit_loop_after = how == 2 ? 3 : 0;
+            g_exit_loop_voice = how == 2 ? src : NULL;
+            W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == DX_S_OK);
+            W2A_EXPECT(start_and_run(src) == DX_S_OK);
+            get_state(src, &queued, &played, &ctx);
+            if (how != 2)
+            {
+                W2A_EXPECT(queued == 1 && ctx == (void*)(size_t)'i');
+                W2A_EXPECT(g_loop_end_count > 100);
+                W2A_EXPECT(strncmp(g_log, "SiLiLi", 6) == 0);
+                g_log[0] = 0;
+                W2A_EXPECT(source_ExitLoop(src, 0) == DX_S_OK);
+                if (how == 1)
+                {
+                    W2A_EXPECT(source_Stop(src, 0, 0) == DX_S_OK);
+                    run(40);
+                    get_state(src, &queued, &played, &ctx);
+                    W2A_EXPECT(queued == 1 && g_log[0] == 0);
+                }
+                W2A_EXPECT(start_and_run(src) == DX_S_OK);
+                W2A_EXPECT(strcmp(g_log, "LiEiX-") == 0);
+            }
+            else
+            {
+                W2A_EXPECT(strcmp(g_log, "SiLiLiLiEiX-") == 0);
+            }
+            get_state(src, &queued, &played, &ctx);
+            W2A_EXPECT(queued == 0);
+            /* [0..48), then [16..48) once per further loop end, then [48..64). */
+            const unsigned total = 64u + 32u * (unsigned)(g_loop_end_count - 1);
+            W2A_EXPECT(played == played_before + total);
+            W2A_EXPECT(g_fad.rec_frames == rec_from + total);
+            int wrong = 0;
+            for (UINT i = 0u; i < total && g_fad.rec_frames == rec_from + total; ++i)
+            {
+                unsigned int got = 0u;
+                memcpy(&got, g_fad.rec + (rec_from + i) * 2u, 4u);
+                const UINT want = i < 48u ? i : (i >= total - 16u ? 64u - (total - i) : 16u + (i - 48u) % 32u);
+                wrong += got != 0x1000u + want;
+            }
+            W2A_EXPECT(wrong == 0);
+            g_exit_loop_after = 0;
+            g_exit_loop_voice = NULL;
+            W2A_EXPECT(source_Stop(src, 0, 0) == DX_S_OK);
         }
-        g_exit_loop_after = 0;
-        g_exit_loop_voice = NULL;
-        W2A_EXPECT(source_Stop(src, 0, 0) == DX_S_OK);
-
-        /* Parked LOOP_INFINITE + app-thread ExitLoop -> Stop -> Start:
-         * ExitLoop arms exit without draining; Stop pauses WITHOUT clearing the
-         * pending ExitLoop; the resuming Start runs one final loop pass
-         * (OnLoopEnd), plays the tail [48..64), and completes (OnBufferEnd +
-         * OnStreamEnd). */
-        make_buffer(bl, pcm, sizeof(pcm), 0x40, (void*)(size_t)'k');
-        pb = 0u;
-        pl = 64u;
-        lb = 16u;
-        ll = 32u;
-        lc = 255u;
-        memcpy(bl + 16, &pb, 4);
-        memcpy(bl + 20, &pl, 4);
-        memcpy(bl + 24, &lb, 4);
-        memcpy(bl + 28, &ll, 4);
-        memcpy(bl + 32, &lc, 4);
-        get_state(src, &queued, &played, &ctx);
-        played_before = played;
-        g_log[0] = 0;
-        g_loop_end_count = 0;
-        W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == DX_S_OK);
-        W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
-        get_state(src, &queued, &played, &ctx);
-        W2A_EXPECT(queued == 1 && ctx == (void*)(size_t)'k');
-        W2A_EXPECT(played == played_before + 48u);
-        W2A_EXPECT(strcmp(g_log, "SkLk") == 0);
-
-        /* App thread arms ExitLoop, then pauses via Stop: buffer stays parked
-         * and ExitLoop remains armed across Stop -> Start. */
-        W2A_EXPECT(source_ExitLoop(src, 0) == DX_S_OK);
-        get_state(src, &queued, &played, &ctx);
-        W2A_EXPECT(queued == 1);
-        W2A_EXPECT(played == played_before + 48u);
-        W2A_EXPECT(source_Stop(src, 0, 0) == DX_S_OK);
-        get_state(src, &queued, &played, &ctx);
-        W2A_EXPECT(queued == 1);
-        W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
-        get_state(src, &queued, &played, &ctx);
-        W2A_EXPECT(queued == 0);
-        W2A_EXPECT(played == played_before + 96u);
-        W2A_EXPECT(g_loop_end_count == 2);
-        W2A_EXPECT(strcmp(g_log, "SkLkLkEkX-") == 0);
-        W2A_EXPECT(source_Stop(src, 0, 0) == DX_S_OK);
 
         /* FlushSourceBuffers with a pending ExitLoop on a busy stopped voice:
          * Flush drops the queued buffer AND clears exit_loop so the next
@@ -598,7 +570,7 @@ int main(void)
         g_log[0] = 0;
         g_loop_end_count = 0;
         W2A_EXPECT(source_SubmitSourceBuffer(src, bl, NULL) == DX_S_OK);
-        W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
+        W2A_EXPECT(start_and_run(src) == DX_S_OK);
         get_state(src, &queued, &played, &ctx);
         W2A_EXPECT(queued == 0);
         W2A_EXPECT(played == played_before + 72u);
@@ -606,8 +578,8 @@ int main(void)
         W2A_EXPECT(strcmp(g_log, "SfLfLfEf") == 0);
         W2A_EXPECT(source_Stop(src, 0, 0) == DX_S_OK);
 
-        /* Infinite loop on a voice with NO callback (callback == NULL): must
-         * park after one pass instead of hanging, and complete on ExitLoop -> Start. */
+        /* Infinite loop on a voice with NO callback (callback == NULL): repeats
+         * until ExitLoop all the same. */
         VoiceImpl* src_nocb = NULL;
         W2A_EXPECT(x2_CreateSourceVoice(x2, (void**)&src_nocb, NULL, 0, 1.0f, NULL, NULL, NULL) == DX_S_OK);
         W2A_EXPECT(src_nocb != NULL);
@@ -623,15 +595,15 @@ int main(void)
         memcpy(bl + 28, &ll, 4);
         memcpy(bl + 32, &lc, 4);
         W2A_EXPECT(source_SubmitSourceBuffer(src_nocb, bl, NULL) == DX_S_OK);
-        W2A_EXPECT(source_Start(src_nocb, 0, 0) == DX_S_OK);
+        W2A_EXPECT(start_and_run(src_nocb) == DX_S_OK);
         get_state(src_nocb, &queued, &played, &ctx);
         W2A_EXPECT(queued == 1 && ctx == (void*)(size_t)'n');
-        W2A_EXPECT(played == 48u);
+        W2A_EXPECT(played > 480u);
         W2A_EXPECT(source_ExitLoop(src_nocb, 0) == DX_S_OK);
-        W2A_EXPECT(source_Start(src_nocb, 0, 0) == DX_S_OK);
+        run(40);
         get_state(src_nocb, &queued, &played, &ctx);
         W2A_EXPECT(queued == 0);
-        W2A_EXPECT(played == 96u);
+        W2A_EXPECT(played % 32u == 0u);
         voice_DestroyVoice(src_nocb);
     }
 

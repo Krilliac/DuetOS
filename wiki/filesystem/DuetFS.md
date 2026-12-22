@@ -34,24 +34,22 @@ first Rust subsystem in the kernel. The on-disk format is at
 - **DuetOS superblock owner GUID** (v9) — `owner_guid: [u8; 16]` stamped with `DUETOS_OWNER_GUID` (matching `gpt::kDuetFsTypeGuid`) by `mkfs` and enforced on every `Fs::open` / `duetfs_probe` / `ProbeBlockHandle`, plus `BlockOwnedRegionAdd` on disk-backed mount
 - **LZ4 compression** primitives (`compress.rs`)
 - mounted at `/duetfs` from boot via `DuetFsBoot`
-- **on-disk auto-mount**: every kernel block-device handle holding a valid superblock is mounted at `/disks/duetfs<N>` (disabled under an emulator — see "Known limits (v8)" below)
+- **on-disk auto-mount**: every kernel block-device handle holding a valid
+  superblock is mounted at `/disks/duetfs<N>`; the probe runs on every boot,
+  QEMU included (partition-view handles and devices smaller than 23 blocks are
+  skipped)
 - routed through the standard VFS (`VfsResolve("/duetfs/...")` returns a `VfsNode` with `backend == VfsBackend::DuetFs`)
 
-**Live-path vs. dormant.** The journal, encryption, compression,
-snapshot, and xattr crates are all present and exercised by
-`DuetFsSelfTest`, but the boot mount and the on-disk auto-mount
-path use plain `duetfs_mkfs` + `duetfs_write_at` — they are **not
-journaled, encrypted, or compressed** on the live volumes today.
-Those features are wired through their FFI entry points
-(`duetfs_journal_apply`, `duetfs_mkfs_encrypted`,
-`duetfs_lz4_compress`, `duetfs_snapshot_create`, `duetfs_xattr_*`)
-but not yet activated by the kernel's live mount path.
+**Live-path vs. dormant.** Every mount, including `/duetfs` and the
+on-disk volumes, writes file data, directories and nodes as journaled
+copy-on-write. Only encryption, LZ4 compression, snapshots and xattrs
+are dormant: they have FFI entry points and self-tests but no live
+caller.
 
-Journaled Copy-on-Write file/directory writes, multi-block CRC tables (up to
-32 blocks / 128 MiB), single-level indirect extent blocks (`DEXT`), and
-multi-block named dirent tables (`DDIR`) have all landed. A B-tree directory
-index remains optional future work if workloads exceed linear multi-block scan
-latency.
+Multi-block CRC tables (up to 32 blocks / 128 MiB), single-level
+indirect extent blocks (`DEXT`) and multi-block named dirent tables
+(`DDIR`) have all landed. A B-tree directory index remains optional
+future work if workloads exceed linear multi-block scan latency.
 
 The lineage is **clean-room from RedoxFS** ([redox-os/redoxfs](https://github.com/redox-os/redoxfs),
 MIT). DuetFS stores named dirent blocks (`DDIR`) across inline and indirect
@@ -73,6 +71,7 @@ path.)
   - `src/ops_dir.rs` — directory + extent helpers (`find_in_dir / dir_add_child / dir_remove_child / grow_file`).
   - `src/path.rs` — path iterator (same shape as `kernel/fs/vfs.h`).
   - `src/mkfs.rs` — formats an empty image with a root dir.
+  - `src/mount_cache.rs` — mount state and a few metadata blocks kept between FFI calls.
   - `src/ffi.rs` — C ABI surface (`duetfs_probe / duetfs_mkfs / duetfs_lookup / duetfs_lookup_follow / duetfs_read_file / duetfs_readdir / duetfs_write_at / duetfs_write_at_no_hole / duetfs_write_in_place / duetfs_node_size / duetfs_create_path / duetfs_unlink_path / duetfs_truncate`).
   - `include/duetfs.h` — hand-written C header (mirrored against `ffi.rs`).
 - `kernel/fs/duetfs.{h,cpp}` — kernel-side adapter, `DuetFsBoot`, `DuetFsSelfTest`.
@@ -86,6 +85,12 @@ path.)
 - `rust-toolchain.toml` — pinned nightly (rust-src + x86_64-unknown-none target).
 
 ## On-disk format (v9)
+
+The CRC table is `C = ceil(total_blocks / 1024)` blocks, 1 to 32, and
+every later region moves with it: node table at block `2 + C`, journal
+at `6 + C` (8 blocks), snapshot slot at `14 + C` (`6 + C` blocks), then
+data at `20 + 2C`. The block numbers and region sizes listed below are
+the layout for images up to 1024 blocks (`C = 1`).
 
 All multi-byte integers are little-endian. Magic = `"DuetFS01"`,
 version = 9. The fixed-region layout has grown a journal (v5), a
@@ -128,14 +133,15 @@ Block 2          Per-block CRC table. 1024 × u32 little-endian
                  entries, indexed by FS block LBA. Updated in
                  lockstep with every block write; verified at
                  fsck time. Entry [CRC_TABLE_LBA] is 0 (sentinel).
-                 Caps the image at 1024 blocks (4 MiB).
+                 One block covers 1024 FS blocks; larger images use
+                 up to 32 blocks (128 MiB).
 
 Block 3..=6      Node table — fixed 256 B entries, 16 nodes/block,
                  64 nodes total.
                  Node {
                    kind            u32  (0=unused, 1=file, 2=dir, 3=symlink)
-                   size_bytes      u32  (file/symlink: byte length; dir: child_count*4)
-                   extent_count    u32  (0..=8)
+                   size_bytes      u32  (file/symlink: byte length; dir: dirent-table size)
+                   extent_count    u32  (inline extents, 0..=8)
                    child_count     u32  (dirs only)
                    name_len        u32
                    parent_id       u32
@@ -144,6 +150,7 @@ Block 3..=6      Node table — fixed 256 B entries, 16 nodes/block,
                    name[64]
                    extents[8]      8 × {block u32, blocks u32}  = 64 B
                    xattr_extent    {block u32, blocks u32}  (v8; blocks==0 = none)
+                   indirect_extent_block u32  (offset 168; `DEXT` block, 0 = none)
                    pad[...]
                  }
 
@@ -151,11 +158,13 @@ Block 7..=14     Journal region (v5) — write-ahead block journal,
                  up to 7 ops per commit; replayed on open.
 Block 15..=21    Snapshot slot (v7) — frozen metadata copy when
                  snapshot_present == YES; pinned by the allocator.
-Block 22..       Data blocks. Files: up to 8 inline extents per
-                 file. Symlinks: target string in the first
-                 extent's first block (NUL-padded). Dirs:
-                 child_count × u32 child node IDs packed at the
-                 head of the dir's first block (cap: 1024 children).
+Block 22..       Data blocks. Files: up to 8 inline extents, then
+                 up to 510 more through the `DEXT` block. Symlinks:
+                 target string in the first extent's first block
+                 (NUL-padded). Dirs: `DDIR` blocks, each a 16-byte
+                 header plus 56 named slots of 72 bytes. A packed
+                 u32 child-ID array is the legacy form, migrated on
+                 the first mutation.
                  Each node may own one xattr block (4 KiB) holding
                  a stream of (name_len:u16, value_len:u16, name,
                  value) records terminated by name_len == 0.
@@ -216,9 +225,11 @@ The superblock carries a CRC32 (zlib / IEEE 802.3 polynomial `0xEDB88320`)
 computed over the SB itself with the `sb_crc32` field zeroed. mkfs and
 fsck-with-repair both write a fresh CRC; `Fs::open` rejects with
 `kStatusCorrupt` on mismatch. CRC matches `kernel/util/crc32.h` so a
-host-side image dumper can verify cross-language.
+host-side image dumper can verify cross-language. `src/crc32.rs` computes it
+eight bytes per step (slicing-by-8): 0.42 ms per MiB on a Ryzen 7 255 at the
+crate's `opt-level = "z"`, against 1.80 ms for the byte-at-a-time loop.
 
-Per-block CRCs live in the single-block CRC table at LBA 2. File,
+Per-block CRCs live in the CRC table that starts at LBA 2. File,
 symlink-target, directory child-list, and xattr reads recompute the block CRC and
 return `kStatusCorrupt` on mismatch before exposing bytes to callers. fsck
 still uses raw block reads so it can report and repair corruption rather than
@@ -303,7 +314,8 @@ boundary stays safe:
   transaction's CRCs or frees, so `Fs::meta_stale` is set and every later
   metadata write (node writes, commits, block allocation and frees, data
   block writes, `sync`) refuses with `kStatusIo` until the next mount.
-  Each FFI call opens a fresh `Fs`, so this lasts one call.
+  A state with `meta_stale` set is never kept between calls (see *Kept mount
+  state* below), so this lasts one call: the next one mounts from the device.
 - **A pending committed transaction blocks new ones.** `journal::apply`
   reads the descriptor first and refuses (`kStatusIo`) while a COMMITTED
   transaction is still pending (an earlier apply failed after its commit
@@ -338,16 +350,26 @@ that no node owns a free or shared block. It also covers the read-only
 cases, the fsck rule above, and the stale-metadata refusal; the boot self-test checks the read-only view
 of an injected committed transaction.
 
-**Known limits (v8):**
+`tests/fuzz/fuzz_duetfs.cpp` fuzzes the C ABI: damaged fields with repaired
+checksums, power cuts after N writes, and a kernel heap that runs dry, on five
+prepared volumes. A volume that was only interrupted, never damaged (including
+in the middle of a snapshot create, a restore or an fsck repair), must open
+with no shared block and no block in use marked free.
 
-- Up to 8 inline extents per file (no indirect blocks). Files that need a 9th extent fail with `kStatusNoSpaceExtents`.
-- Directories cap at 1024 children (one block of child IDs).
-- Maximum image size: **4 MiB** (single-block CRC table — was 128 MiB before per-block CRCs).
-- Maximum node count: 64 per filesystem (4 blocks of node table).
-- Per-block CRCs are verified on file, symlink-target, directory child-list, and xattr reads; node-table / bitmap metadata verification remains fsck-led so repair can still inspect damaged metadata.
-- Hard link `new_path`'s last component must equal the target's existing name (names live on the inode; a separate dirent table lifts this in a future slice).
-- **On-disk auto-mount is disabled under an emulator.** `duetfs.cpp:213` GAP — iterating real block devices through `duetfs_probe` (Rust) has wedged the KVM boot tail right after the `/duetfs` mount, so the loop is skipped when `arch::IsEmulator()` is true. The boot RAM mount at `/duetfs` is still up, but `/disks/duetfs<N>` will **not** appear under QEMU until the wedge is localised.
-- **Journal / encryption / compression / snapshots are present but dormant on the live path.** The crates and their FFI exist and pass self-test, but the boot mount and auto-mount use plain `duetfs_mkfs` + `duetfs_write_at` — live volumes are unjournaled, unencrypted, and uncompressed today. No CoW.
+**Known limits (v9):**
+
+- 518 extents per file (8 inline + 510 through one `DEXT` block). A file that
+  needs more fails with `kStatusNoSpaceExtents`.
+- Maximum image size: 128 MiB.
+- 64 nodes per volume, root included. The format allows 29,008 names in a
+  directory, but with 64 nodes only hard links can go past 63.
+- Per-block CRCs are verified on file, symlink-target, directory, and xattr
+  reads; node-table / bitmap metadata verification remains fsck-led so repair
+  can still inspect damaged metadata.
+- **Encryption / compression / snapshots / xattrs are dormant on the live
+  path.** Their FFI exists and passes self-test, but no mount uses it. File
+  data, directories and nodes are written as journaled copy-on-write; live
+  volumes are unencrypted and uncompressed.
 
 ## Boot integration
 
@@ -355,13 +377,22 @@ of an injected committed transaction.
 
 1. Builds a `Device` over a 256 KiB `.bss` buffer (`g_boot_image`).
 2. Calls `duetfs_mkfs` to format it (kStatusOk required).
-3. Seeds `/etc/version` with `"DuetFS v1 (kernel boot)\n"` so any boot-log checker can confirm DuetFS is alive.
+3. Seeds `/etc`, `/bin`, `/system`, `/tmp`, `/etc/version` =
+   `"DuetFS v9 (kernel boot)\n"` and `/etc/root_mode` = `"duetfs\n"`.
 4. Registers the volume in the VFS mount table at `/duetfs` with `FsType::DuetFs` and `block_handle = 0xFFFFFFFFu` (the boot-handle sentinel).
-5. **On real hardware, walks every kernel block-device handle** (ignoring partition-view handles and devices smaller than `kMinDiskBlocks = 23`). For each handle that holds a valid DuetFS superblock, mounts it at `/disks/duetfs<N>`. Devices that don't probe as DuetFS are left alone — auto-mkfs of a real disk is too destructive to do silently. **Under an emulator this loop is skipped** (`duetfs.cpp:213` GAP — `duetfs_probe` has wedged the KVM boot tail), so `/disks/duetfs<N>` does not appear in QEMU.
+5. **Walks every kernel block-device handle** (partition-view handles and
+   devices smaller than `kMinDiskBlocks = 23` are skipped). Each handle that
+   holds a valid DuetFS superblock is mounted at `/disks/duetfs<N>`. Devices
+   that don't probe as DuetFS are left alone — auto-mkfs of a real disk is too
+   destructive to do silently. The probe runs on every boot, QEMU included.
+
+The `root=duetfs` boot token pivots the global root to a DuetFS volume
+after this step.
 
 After boot, every `VfsResolve("/duetfs/<path>")` call dispatches
 through `mount.cpp`'s `DuetFsLookup`, which builds a fresh `Device`
-from the stored `block_handle` via `DeviceForMountHandle`, calls
+from the stored `block_handle` and the mount's pinned generation via
+`DeviceForMountHandleForGeneration`, calls
 `duetfs_lookup`, and returns a `VfsNode` with `backend ==
 VfsBackend::DuetFs` populated.
 
@@ -373,11 +404,12 @@ side reads `src/ffi.rs`.
 
 | Function | Purpose |
 |---|---|
+| `duetfs_forget_mounts()` | Drop the mount state kept between calls, for every device. For code that wrote something else over a block device. |
 | `duetfs_probe(dev)` | Return 1 if the device holds a valid v9 superblock (`Fs::open` requires `version == VERSION`, valid `sb_crc32`, and `owner_guid == DUETOS_OWNER_GUID`). |
 | `duetfs_mkfs(dev)` | Format the device. Wipes superblock + bitmap + node table; creates the root dir. |
 | `duetfs_lookup(dev, path, path_max, out)` | Resolve a path; fill `LookupResult{kind, node_id, size_bytes, child_count, mode}` (20 bytes; `mode` is `Node::mode()`, 0 on a miss). |
 | `duetfs_read_file(dev, node_id, off, dst, dst_max, out_copied)` | Copy file bytes into `dst`. |
-| `duetfs_readdir(dev, dir_node_id, start_index, out, out_max, out_count)` | Page a directory's children into `DirEntry[]{node_id, kind, size_bytes, name_len, name}`. Advance `start_index` by `out_count` until it returns 0. |
+| `duetfs_readdir(dev, dir_node_id, start_index, out, out_max, out_count)` | Page a directory's children into `DirEntry[]{node_id, kind, size_bytes, name_len, name}`. Advance `start_index` by `out_count` until it returns 0. Two equal names make the directory corrupt; the check (`count_duplicate_dirent_names`) reads each block at most `NAME_MAX / 8` more times, also when many names share a CRC32. |
 | `duetfs_write_at(dev, node_id, off, src, src_max, out_written)` | Write bytes; auto-grow file if needed. |
 | `duetfs_write_at_no_hole(dev, node_id, off, src, src_max, out_written)` | Like `duetfs_write_at`, but checks `off <= node.size_bytes` under the same metadata lock hold and returns `kStatusInvalid` without modifying the file if `off` lies past live EOF (Win32 `SYS_FILE_WRITE_AT` positional write). |
 | `duetfs_write_in_place(dev, node_id, off, src, src_max, out_written)` | Like `duetfs_write_at`, but never extends past live `node.size_bytes` (`*out_written` reports the short count, 0 at/after EOF), checked under the same metadata lock hold (Linux page-cache writeback). |
@@ -397,21 +429,73 @@ side reads `src/ffi.rs`.
 | `duetfs_rename(dev, old, old_max, new, new_max)` | POSIX `rename`: move a name, replacing an existing target under the POSIX type rules. The kernel calls it through `DuetFsRenameTracked`, which retires a replaced node's generation. |
 | `duetfs_rename_noreplace(dev, old, old_max, new, new_max)` | Linux `RENAME_NOREPLACE`: as `duetfs_rename`, but any existing target (even `old` itself) fails with `kStatusNameExists` and nothing changes. Check and move are one call. |
 
-All ops take a `Device` descriptor with `cookie` + `read` + `write`
-callbacks. The crate constructs an internal `Fs` from the
-descriptor on each call, performs the op, and lets the `Fs` drop —
-no state retained across calls. Bitmap mutations auto-flush, so a
-successful return leaves the device consistent.
+All ops take a `Device` descriptor with `cookie` + `read` + `write` +
+`flush` callbacks, an identity (`cache_id`) and optional multi-block
+callbacks (`read_many`, `write_many`). The crate constructs an internal `Fs` from the
+descriptor on each call, performs the op, and lets the `Fs` drop.
+Bitmap mutations auto-flush, so a successful return leaves the device
+consistent.
+
+**Kept mount state.** A mount reads the superblock, the journal
+descriptor, the bitmap and up to 32 CRC-table blocks. That used to happen
+on every call: 100 stats on a 128 MiB volume took 3,875 device reads. The
+state is now kept between calls (`src/mount_cache.rs`) and the same run
+takes 37, all of them in the first call, which still replays the journal
+and verifies everything.
+
+- The key is `Device::cache_id`: `(generation << 32) | block handle` for a
+  block-handle device, 0 for a memory image, which is never kept. Block
+  count and read-only mode must match too. `MakeBlockHandleDevice` pins its
+  transfers to the generation it saw, so a device built for one medium can
+  never read or write its replacement.
+- Kept: superblock, layout, bitmap, CRC table, and up to 16 node-table and
+  data blocks (directories, mostly), written through. Every use of a block
+  still checks its CRC. At most about 200 KiB of kernel heap.
+- A call takes the state out of the slot and returns it only after a clean
+  finish. A device error, a block that fails its CRC (it may have been
+  damaged on the way in only), a failed transaction, a read-only mount that
+  needed the journal overlay, or an early return loses it, and the next
+  call mounts normally.
+- Format, fsck, the snapshot calls and the raw journal and block calls
+  never use it and leave the slot empty.
+- There is one slot for all volumes, under the metadata lock. Two handles
+  naming the same medium therefore cannot hold different states. Work that
+  alternates between two disk volumes mounts on every switch, as before.
+- The first write of a call that runs on kept state re-reads the superblock
+  and fails with `kStatusIo` if it changed.
+
+**Multi-block transfers.** File data moves in runs of up to `kMaxRunBlocks`
+(16 blocks, 64 KiB). Reads go from the device straight into the caller's
+buffer. Writes are first copied into a private staging buffer (`WriteStage`,
+up to 64 KiB, one block when memory is short), and both the checksum and the
+device use that copy: page-cache writeback passes the live page of a shared
+mapping, and a store to it between the checksum and the transfer would leave a
+block that no longer reads. A contiguous 256 KiB read is 4 device calls (it was 64) and a
+256 KiB write 12, journal included (it was 72). Every block of a run is
+still checked against its CRC; if one is bad the call fails with
+`kStatusCorrupt` and that run's part of the buffer is zeroed. When a device
+has no such callback, refuses a run (a controller with a smaller limit) or
+fails somewhere inside one, the crate moves single blocks for the rest of
+the call. Metadata and journal writes stay one block per call in the same
+order as before. The adapter hands 4-byte-aligned buffers to the block layer
+directly and bounces only unaligned ones, a block at a time.
+
+Known limit: code that writes a mounted DuetFS volume through the raw block
+API instead of this one is not noticed by reads until the next write or
+until the state is dropped. Code that puts another filesystem or a partition
+table on a block device therefore calls `duetfs_forget_mounts()` afterwards;
+the shell's `mkfs` and the installer do. Detach and re-registration change
+the generation and are noticed at once.
 
 **Metadata lock.** Every call that takes a `Device` holds one global
 DuetFS metadata lock for the whole call (`src/meta_lock.rs`, backed by a
 sleeping `sched::Mutex` in `kernel/fs/duetfs_block_dev.cpp`). Because each
-call opens its own `Fs` and scans the node table and bitmap privately, two
+call builds its own `Fs` and scans the node table and bitmap privately, two
 unlocked creates used to pick the same free inode and publish over each
 other; only single 4 KiB transfers were serialized. With the lock, each
 call (open, allocate, directory update, journal commit) is atomic with
 respect to every other. Lock order: metadata lock, then the block-I/O
-bounce-buffer mutex. Calls may sleep. Two cases take no lock: early
+bounce-buffer mutex. The kept mount state is only touched under it. Calls may sleep. Two cases take no lock: early
 boot with no scheduler task (single-threaded) and a nested call by the
 lock's owner. A call from inside a critical section, which cannot sleep
 on the mutex, is **refused**: the lock reports `kMetaLockRefused`, the
@@ -471,7 +555,7 @@ router fails the call.
    the table, hands back `(MountEntry{FsType::DuetFs, block_handle},
    subpath="/foo/bar")`.
 2. `VfsResolve` calls `g_duetfs_ops.lookup(block_handle, subpath, &node)`.
-3. `DuetFsLookup` builds a `Device` via `DeviceForMountHandle(block_handle)`, calls `duetfs_lookup`, and stuffs the result into a `VfsNode`.
+3. `DuetFsLookup` builds a `Device` via `DeviceForMountHandleForGeneration(block_handle, generation)`, calls `duetfs_lookup`, and stuffs the result into a `VfsNode`. A reader opens the node the same way, with `expected_block_generation`, so a replaced disk fails the read.
 4. The caller gets a `VfsNode` with `backend == VfsBackend::DuetFs`,
    `duetfs_node_id`, `duetfs_kind`, `duetfs_size_bytes`,
    `duetfs_child_count` populated. `VfsNodeIsDir / VfsNodeIsFile /
@@ -498,13 +582,16 @@ A clean release boot drops the self-test entirely (`if constexpr
 
 ```
 /                       (root dir, node 0, parent_id = 0 self-loop)
-├── etc/                node 1
-│   ├── version         "DuetFS v1 (kernel boot)\n"   (seeded at boot)
+├── etc/                node 1  (seeded at boot)
+│   ├── version         "DuetFS v9 (kernel boot)\n"   (seeded at boot)
+│   ├── root_mode       "duetfs\n"                    (seeded at boot)
 │   ├── hostname        (future)
 │   └── motd            (future)
+├── bin/                (seeded at boot)
+├── system/             (seeded at boot)
+├── tmp/                (seeded at boot)
 ├── home/               (future)
 │   └── <user>/         (future)
-├── tmp/                (future — likely a separate ramfs mount)
 └── apps/               (future — sample PE/ELF executables)
 ```
 
@@ -516,10 +603,11 @@ blocks 7..=21). Compared to NTFS — which packs files into the MFT
 (Master File Table) records, with small files held inline and
 larger ones referencing extents called "data runs" — DuetFS is the
 simplified shape: every node is fixed-size 256 B and every file's
-data is in 1..=8 extents listed inline on the node. The conceptual
+data is in up to 8 extents listed inline on the node, plus up to 510
+in a `DEXT` block. The conceptual
 mapping is:
 
-| DuetFS v8 | NTFS equivalent |
+| DuetFS v9 | NTFS equivalent |
 |---|---|
 | Superblock | `$Boot` |
 | Free-block bitmap | `$Bitmap` |
@@ -530,7 +618,7 @@ mapping is:
 | per-node xattr block | `:stream` / ADS (DuetFS xattrs, v8) |
 | hard links (`link_count`) | hard links |
 | symlink nodes | reparse points / symlinks |
-| dir's child-id-array block | INDX (b-tree directory index — flat in DuetFS) |
+| `DDIR` dirent blocks (linear) | INDX (b-tree directory index) |
 | journal region (v5) | `$LogFile` |
 | (none) | `$Secure` (ACLs — DuetFS has no ACLs yet) |
 
@@ -552,6 +640,5 @@ support and automatic reclamation when shrinking `<= 8` extents).
 Remaining work tracked in [`Roadmap.md`](../reference/Roadmap.md):
 
 - B-tree directory index (when first directory grows past ~1000 entries).
-- **Wire the journal / encryption / compression / snapshot crates into the live mount path** — the FFI exists and self-tests pass, but boot/auto-mount volumes are plain (unjournaled / unencrypted / uncompressed).
-- Re-enable on-disk auto-mount under an emulator (`duetfs.cpp:213` GAP).
-- Userland syscall surface (file open/read/write that route through DuetFS via the existing VFS).
+- A direct GRUB DuetFS reader.
+- Sparse holes (backlog: `fs-storage:duetfs-sparse-write-fills-volume`).

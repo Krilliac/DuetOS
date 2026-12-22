@@ -27,6 +27,23 @@ namespace duetos::fs::ext4
 namespace
 {
 
+// Every transfer of a volume names the device generation it was probed on: a
+// block handle is a slot number, and after a hot swap it names another disk.
+i32 VolRead(const Volume& v, u64 lba, u32 count, void* buf)
+{
+    return drivers::storage::BlockDeviceReadForGeneration(v.block_handle, v.block_generation, lba, count, buf);
+}
+
+i32 VolWrite(const Volume& v, u64 lba, u32 count, const void* buf)
+{
+    return drivers::storage::BlockDeviceWriteForGeneration(v.block_handle, v.block_generation, lba, count, buf);
+}
+
+i32 VolFlush(const Volume& v)
+{
+    return drivers::storage::BlockDeviceFlushForGeneration(v.block_handle, v.block_generation);
+}
+
 using duetos::fs::ext4_rust::DuetosExt4DirEntry;
 using duetos::fs::ext4_rust::DuetosExt4DxEntry;
 using duetos::fs::ext4_rust::DuetosExt4DxNode;
@@ -174,7 +191,7 @@ bool ReadGroupDesc(const Volume& v, u32 sector_size, u32 group, GroupDesc* out)
     if (!BlockToLba(v, gdt_block, sector_size, &gdt_lba))
         return false;
     const u32 count = u32(v.block_size / sector_size);
-    if (count == 0 || drivers::storage::BlockDeviceRead(v.block_handle, gdt_lba, count, g_block_scratch) < 0)
+    if (count == 0 || VolRead(v, gdt_lba, count, g_block_scratch) < 0)
         return false;
 
     DuetosExt4GroupDesc gd{};
@@ -207,14 +224,14 @@ void ByteZero(void* dst, u64 n)
         d[i] = 0;
 }
 
-bool ReadIntoBlockScratch(u32 block_handle, u64 lba, u32 sector_size, u64 bytes)
+bool ReadIntoBlockScratch(const Volume& v, u64 lba, u32 sector_size, u64 bytes)
 {
     if (sector_size == 0 || bytes == 0 || bytes > sizeof(g_block_scratch))
         return false;
     const u32 count = u32(bytes / sector_size);
     if (count == 0 || (bytes % sector_size) != 0)
         return false;
-    return drivers::storage::BlockDeviceRead(block_handle, lba, count, g_block_scratch) >= 0;
+    return VolRead(v, lba, count, g_block_scratch) >= 0;
 }
 
 const char* InodeModeType(u16 mode)
@@ -318,7 +335,7 @@ void ProcessLeafExtents(Volume& v, u32 sector_size, const u8* hdr_buf, u32 hdr_b
                 any_failed = true;
                 break;
             }
-            if (!ReadIntoBlockScratch(v.block_handle, lba, sector_size, v.block_size))
+            if (!ReadIntoBlockScratch(v, lba, sector_size, v.block_size))
             {
                 // Block-layer read of a root-dir data block failed —
                 // klog captures the (extent, block-within-extent)
@@ -404,7 +421,7 @@ void WalkExtentIndexTree(Volume& v, u32 sector_size, const u8* root_buf, u32 roo
             any_failed = true;
             break;
         }
-        if (drivers::storage::BlockDeviceRead(v.block_handle, lba, count_per_block, g_extent_node_scratch) < 0)
+        if (VolRead(v, lba, count_per_block, g_extent_node_scratch) < 0)
         {
             arch::SerialWrite("[ext4]   extent node read failed (block=");
             arch::SerialWriteHex(frame.phys);
@@ -612,11 +629,15 @@ void ReadGroup0AndRootInode(Volume& v)
     // bytes, which is exactly our scratch. Require sector_size to be a
     // power of two that evenly divides sizeof(g_scratch) so sector_count *
     // sector_size never overruns g_scratch.
+    // Sampled first: if the device is swapped before a read below, it fails.
+    const u32 generation = drivers::storage::BlockDeviceGeneration(block_handle);
+    if (generation == 0u)
+        return Err{ErrorCode::NotFound};
     const u32 sector_size = drivers::storage::BlockDeviceSectorSize(block_handle);
     u32 sector_count = 0;
     if (!ValidateExt4ProbeSectorSize(sector_size, static_cast<u32>(sizeof(g_scratch)), &sector_count))
         return Err{ErrorCode::NotFound};
-    const i32 rc = drivers::storage::BlockDeviceRead(block_handle, 0, sector_count, g_scratch);
+    const i32 rc = drivers::storage::BlockDeviceReadForGeneration(block_handle, generation, 0, sector_count, g_scratch);
     if (rc < 0)
         return Err{ErrorCode::IoError};
 
@@ -633,6 +654,7 @@ void ReadGroup0AndRootInode(Volume& v)
     Volume& v = g_volumes[g_volume_count];
     ByteZero(&v, sizeof(v));
     v.block_handle = block_handle;
+    v.block_generation = generation;
     v.block_size = block_size;
     v.block_count = (u64(sb.blocks_count_hi) << 32) | u64(sb.blocks_count_lo);
     v.inode_count = sb.inodes_count;
@@ -698,7 +720,8 @@ void ReadGroup0AndRootInode(Volume& v)
     {
         const u64 total_sectors = drivers::storage::BlockDeviceSectorCount(v.block_handle);
         if (total_sectors != 0)
-            drivers::storage::BlockOwnedRegionAdd(v.block_handle, 0, total_sectors, "ext4-owned");
+            (void)drivers::storage::BlockOwnedRegionAddForGeneration(v.block_handle, v.block_generation, 0,
+                                                                     total_sectors, "ext4-owned");
     }
     return idx;
 }
@@ -872,6 +895,8 @@ MapResult ScanLeafForLogical(const u8* buf, u32 buf_len, u16 entries, u32 logica
 // most 5 levels deep in practice; 16 is a generous bound that defends
 // against a corrupt tree spinning the descend loop.
 constexpr u32 kMaxExtentDepth = 16;
+// Directory blocks a lookup, a listing or an insert reads: 16 MiB at 4 KiB.
+constexpr u32 kMaxDirBlocks = 4096;
 
 // Translate a file-logical block index to its physical FS block by
 // descending the inode's extent tree (depth 0 inline, or depth>0 via
@@ -928,7 +953,7 @@ MapResult MapLogicalBlockExtent(const Volume& v, const InodeInfo& inode, u32 log
         u64 lba = 0;
         if (!BlockToLba(v, child_block, sector_size, &lba))
             return MapResult::Error;
-        if (drivers::storage::BlockDeviceRead(v.block_handle, lba, count_per_block, g_extent_node_scratch) < 0)
+        if (VolRead(v, lba, count_per_block, g_extent_node_scratch) < 0)
         {
             KLOG_DEBUG_V("fs/ext4", "extent node read failed at block", child_block);
             return MapResult::Error;
@@ -967,7 +992,7 @@ MapResult ReadIndirectPointer(const Volume& v, u32 sector_size, u64 ind_block, u
     if (!BlockToLba(v, ind_block, sector_size, &lba))
         return MapResult::Error;
     const u32 count_per_block = v.block_size / sector_size;
-    if (drivers::storage::BlockDeviceRead(v.block_handle, lba, count_per_block, g_extent_node_scratch) < 0)
+    if (VolRead(v, lba, count_per_block, g_extent_node_scratch) < 0)
     {
         KLOG_DEBUG_V("fs/ext4", "indirect block read failed at block", ind_block);
         return MapResult::Error;
@@ -1266,7 +1291,7 @@ bool ComputeExt4DxHash(u8 version, const u32 seed[4], const char* name, u32* out
     if (AddOverflowU64(inode_table_block, block_within_table, &table_block_phys) ||
         !BlockToLba(v, table_block_phys, sector_size, &lba))
         return Err{ErrorCode::InvalidArgument};
-    if (!ReadIntoBlockScratch(v.block_handle, lba, sector_size, v.block_size))
+    if (!ReadIntoBlockScratch(v, lba, sector_size, v.block_size))
         return Err{ErrorCode::IoError};
 
     const u8* ino_ptr = nullptr;
@@ -1288,7 +1313,7 @@ bool ComputeExt4DxHash(u8 version, const u32 seed[4], const char* name, u32* out
         u64 next_lba = 0;
         if (AddOverflowU64(table_block_phys, 1, &next_block) || !BlockToLba(v, next_block, sector_size, &next_lba))
             return Err{ErrorCode::InvalidArgument};
-        if (!ReadIntoBlockScratch(v.block_handle, next_lba, sector_size, v.block_size))
+        if (!ReadIntoBlockScratch(v, next_lba, sector_size, v.block_size))
             return Err{ErrorCode::IoError};
         for (u32 i = 0; i < second_part; ++i)
             g_inode_scratch[first_part + i] = g_block_scratch[i];
@@ -1568,7 +1593,6 @@ static i32 FindInHtreeDir(const Volume& v, const InodeInfo& dir, const char* nam
     // ext4 dir records never straddle a block boundary, and interior
     // dx_node blocks carry a fake inode=0 placeholder that is skipped.
     const u32 bs = v.block_size;
-    constexpr u32 kMaxDirBlocks = 4096; // 4096 * up-to-4 KiB = 16 MiB dir
     u64 off = 0;
     for (u32 blk = 0; blk < kMaxDirBlocks && off < dir.size_bytes; ++blk)
     {
@@ -1603,7 +1627,6 @@ static i32 FindInHtreeDir(const Volume& v, const InodeInfo& dir, const char* nam
     // rec_len covers the index data, and each dx_node block is one fake
     // inode=0 record spanning the block, so both parse as skipped records.
     const u32 bs = v.block_size;
-    constexpr u32 kMaxDirBlocks = 4096; // matches Ext4FindInDir's bound
     u32 produced = 0;
     u64 off = 0;
     u32 blk = 0;
@@ -1704,7 +1727,7 @@ static i32 FindInHtreeDir(const Volume& v, const InodeInfo& dir, const char* nam
         u64 lba = 0;
         if (!BlockToLba(v, phys, sector_size, &lba))
             return Err{ErrorCode::IoError};
-        if (drivers::storage::BlockDeviceRead(v.block_handle, lba, count_per_block, g_block_scratch) < 0)
+        if (VolRead(v, lba, count_per_block, g_block_scratch) < 0)
             return Err{ErrorCode::IoError};
 
         const u32 chunk_max = v.block_size - in_block;
@@ -1786,7 +1809,7 @@ bool ReadBlockInto(const Volume& v, u64 phys_block, u32 sector_size, u8* dst)
     const u32 count = v.block_size / sector_size;
     if (count == 0u)
         return false;
-    return drivers::storage::BlockDeviceRead(v.block_handle, lba, count, dst) >= 0;
+    return VolRead(v, lba, count, dst) >= 0;
 }
 
 bool WriteBlockFrom(const Volume& v, u64 phys_block, u32 sector_size, const u8* src)
@@ -1797,7 +1820,7 @@ bool WriteBlockFrom(const Volume& v, u64 phys_block, u32 sector_size, const u8* 
     const u32 count = v.block_size / sector_size;
     if (count == 0u)
         return false;
-    return drivers::storage::BlockDeviceWrite(v.block_handle, lba, count, src) >= 0;
+    return VolWrite(v, lba, count, src) >= 0;
 }
 
 u32 NumBlockGroups(const Volume& v)
@@ -1879,7 +1902,7 @@ bool UpdateSuperblockFreeCounters(Volume& v, u32 sector_size, i64 block_delta, i
     const u32 io_bytes = sb_sectors * sector_size;
     if (sb_sectors == 0u || io_bytes > sizeof(g_w_sb_scratch))
         return false;
-    if (drivers::storage::BlockDeviceRead(v.block_handle, sb_lba, sb_sectors, g_w_sb_scratch) < 0)
+    if (VolRead(v, sb_lba, sb_sectors, g_w_sb_scratch) < 0)
         return false;
 
     u8* sb = g_w_sb_scratch + sb_off_in_buf;
@@ -1903,7 +1926,7 @@ bool UpdateSuperblockFreeCounters(Volume& v, u32 sector_size, i64 block_delta, i
     StoreLe32(sb + 0x0Cu, static_cast<u32>(next_blocks));
     StoreLe32(sb + 0x10u, static_cast<u32>(next_inodes));
 
-    if (drivers::storage::BlockDeviceWrite(v.block_handle, sb_lba, sb_sectors, g_w_sb_scratch) < 0)
+    if (VolWrite(v, sb_lba, sb_sectors, g_w_sb_scratch) < 0)
         return false;
 
     v.free_blocks_count = static_cast<u32>(next_blocks);
@@ -2455,6 +2478,12 @@ void PutDirentRaw(u8* dst, u32 ino, u16 rec_len, const char* name, u32 name_len,
     if (is_dir && parent_ino.links_count == 0xFFFFu)
         return Err{ErrorCode::Overflow};
 
+    // The lookups read kMaxDirBlocks blocks of a directory. One that claims more
+    // is damaged (or beyond this driver): the insert below would walk every
+    // block of the claimed size and add the name where no lookup sees it.
+    if (parent_ino.size_bytes / bs > kMaxDirBlocks)
+        return Err{ErrorCode::Overflow};
+
     // Duplicate name check.
     Ext4DirEntry existing{};
     auto dup = Ext4FindInDir(v, parent_ino, name, &existing);
@@ -2533,7 +2562,7 @@ void PutDirentRaw(u8* dst, u32 ino, u16 rec_len, const char* name, u32 name_len,
     u64 appended_dir_blk = 0u;
     u64 modified_dir_phys = 0u;
 
-    for (u64 b = 0u; b < parent_blocks && b <= 0xFFFFFFFFull && !inserted; ++b)
+    for (u64 b = 0u; b < parent_blocks && !inserted; ++b)
     {
         u64 phys = 0u;
         const MapResult map = MapLogicalBlockExtent(v, parent_ino, static_cast<u32>(b), sector_size, phys);
@@ -2600,7 +2629,7 @@ void PutDirentRaw(u8* dst, u32 ino, u16 rec_len, const char* name, u32 name_len,
 
     if (!inserted)
     {
-        if (parent_blocks > 0xFFFFFFFFull)
+        if (parent_blocks >= kMaxDirBlocks)
         {
             if (is_dir)
                 (void)FreeBlock(v, sector_size, child_dir_blk);
@@ -2664,7 +2693,7 @@ void PutDirentRaw(u8* dst, u32 ino, u16 rec_len, const char* name, u32 name_len,
         }
     }
 
-    if (drivers::storage::BlockDeviceFlush(v.block_handle) < 0)
+    if (VolFlush(v) < 0)
         return Err{ErrorCode::IoError};
 
     if (parent_dir_ino == kRootInodeNumber)
@@ -2845,7 +2874,7 @@ void PutDirentRaw(u8* dst, u32 ino, u16 rec_len, const char* name, u32 name_len,
         RollbackAllocatedBlocks(v, sector_size, alloc_count);
         return Err{wr_ino.error()};
     }
-    if (drivers::storage::BlockDeviceFlush(v.block_handle) < 0)
+    if (VolFlush(v) < 0)
         return Err{ErrorCode::IoError};
 
     if (out_written != nullptr)
@@ -2911,7 +2940,7 @@ void PutDirentRaw(u8* dst, u32 ino, u16 rec_len, const char* name, u32 name_len,
         }
         ino.size_bytes = new_size;
         RESULT_TRY(WriteInode(v, sector_size, ino_num, ino, false));
-        if (drivers::storage::BlockDeviceFlush(v.block_handle) < 0)
+        if (VolFlush(v) < 0)
             return Err{ErrorCode::IoError};
         return {};
     }
@@ -2998,7 +3027,7 @@ void PutDirentRaw(u8* dst, u32 ino, u16 rec_len, const char* name, u32 name_len,
             RESULT_TRY(FreeBlock(v, sector_size, to_free[r].start_phys + k));
     }
 
-    if (drivers::storage::BlockDeviceFlush(v.block_handle) < 0)
+    if (VolFlush(v) < 0)
         return Err{ErrorCode::IoError};
     return {};
 }

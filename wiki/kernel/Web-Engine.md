@@ -8,7 +8,7 @@
 > state.
 >
 > **Maturity:** v0 — every stage is boot self-tested. Renders a useful
-> subset of real HTML/CSS; the JS engine runs ES5-ish scripts. Many
+> subset of real HTML/CSS; the JS engine runs a bounded ES2015+ subset. Many
 > CSS/HTML/JS features are deliberately out of scope (see **Known
 > limits**).
 
@@ -47,39 +47,58 @@ RGBA canvas, then blits to the window.
 | HTML | `html.cpp`, `entities.cpp`, `dom.{h,cpp}` | Tokeniser + tree builder, void elements, comments, named/numeric entities, `<p>`/`<li>` recovery, raw-text elements (`script`/`style`/`title`/`textarea`) that close only on `</tag` followed by whitespace, `/` or `>` (so `</scripture>` inside a script stays text). Fragment parse (`ParseHtmlFragment`) backs `innerHTML`. |
 | CSS | `css*.cpp` (`parse`, `apply`, `values`, `ua`) | Selector parse, specificity cascade (incl. **`!important` cascade tier**), inheritance, the UA sheet, `display:none`, the common box/text/colour properties (incl. **1/2/3/4-value `margin`/`padding` shorthands**, **`#rgba`/`#rrggbbaa` hex colours**, **`em`/`rem` length units**, **Flexbox properties** — `display:flex`/`inline-flex`, `flex-direction`, `flex-wrap`, `flex-flow`, `justify-content`, `align-items`, `align-self`, `flex-grow`/`flex-shrink`/`flex-basis`, `flex` shorthand, `gap`/`row-gap`/`column-gap` — and **`min-width`/`max-width`/`min-height`/`max-height`**). **Multi-class compound selectors** (`li.item.active`), **structural pseudo-classes** — `:first-child`/`:last-child`/`:nth-child(an+b\|even\|odd)`/`:empty`, the **of-type family** (`:first-of-type`/`:last-of-type`/`:nth-of-type`/`:only-of-type`), the **from-end variants** (`:nth-last-child`/`:nth-last-of-type`), and `:only-child` — **attribute selectors** (`[attr]`, `[attr=]`, `~=`/`^=`/`$=`/`*=`), the **`>`/`+`/`~` combinators**, and **`:not(...)` + `:has(...)` with simple, compound, or complex selector arguments**. |
 | DOM bindings | `js_dom.cpp` | `document`/element host objects: `getElementById`, `getElementsByTagName`/`ClassName`, **`querySelector`/`querySelectorAll`/`matches`/`closest` backed by the full CSS selector engine** (combinators, multi-class, attribute, structural/relational pseudos, and comma selector lists), `classList` (`add`/`remove`/`contains`/`toggle`/`replace`/`item`/`length`), a **live event model** (`addEventListener`/`removeEventListener`/`dispatchEvent`/`click()` with capture + target + bubble phases over an unbounded event path (one interpreter step per node visited); a throwing listener no longer stops the walk or drops `preventDefault()`, the first error is re-raised afterwards; `stopPropagation` lets the same node finish while `stopImmediatePropagation` does not; engine-builtin and bound functions work as listeners and timer callbacks; `capture`/`once`/`passive` options with **`passive: true` `preventDefault()` suppression**, `stopPropagation`/`preventDefault`, `currentTarget`/`bubbles`/`key`/`keyCode`, and `JsDomContextDispatchEvent`/`Key`), tree navigation & mutation (`children`, `firstElementChild`, `lastElementChild`, `nextElementSibling`, `previousElementSibling`, `parentElement`, `lastChild`, `previousSibling`, `insertBefore`, `replaceChild`, `remove`, `cloneNode` (also of a fragment), `contains`), `<template>.content` (inert fragment, read by `innerHTML`, cloned deep), in-place `textContent`/`setAttribute` buffer reuse, and `innerHTML` get **and set**. |
-| JavaScript | `js/*` | Lexer (incl. `\xHH` and `\uXXXX` UTF-8 escapes) → Pratt parser → tree-walking interp. Closures, `for`/`while`, recursion, objects/arrays, **`++`/`--` (prefix + postfix)**, **`try`/`catch`/`finally`/`throw`**, **prototype chain** (`Object.prototype`), **template literals**, object-to-primitive coercion, `JSON.parse`/`stringify`, **a bounded RegExp engine** (`regexp*.cpp` — bytecode + explicit backtrack stack, step-budget-bounded), `new` (native ctors), **`Promise`** (`then`/`catch`/`finally`, `resolve`/`reject`/`all`/`race`, `queueMicrotask`; microtask checkpoints after every timer callback, script and event dispatch; a tab-context reset drops still-queued jobs, see `JsDomContextPendingMicrotasks`; no async/await or `fetch` yet). Built-ins: `Array` (`isArray`, `map`/`filter`/`forEach`/`find`/`findIndex`/`some`/`every`/`reduce`/`slice`/`concat`/`reverse`/`shift`/`unshift`/`includes`/`indexOf`/`join`/…), `String` (incl. function-replacer `replace`/`replaceAll`, regex capture-splicing `split`, UTF-8 NBSP `trim`/`trimStart`/`trimEnd`, `startsWith`/`endsWith`/`includes`/`repeat`/`padStart`/`padEnd`/`substring`/`lastIndexOf`/`fromCharCode`), `Number` (`toFixed`, `toString(radix)` with fractional digits), `Math`, **`Date`** (`new Date(ms\|isoStr\|y,m,...)`, `Date.now`, `Date.parse`, `Date.UTC`, UTC getters + setters, `toISOString`), `Object.keys`/`values`/`entries`/`assign`/`hasOwnProperty` (strict insertion order across multi-chunk objects), `parseInt(radix)`/`parseFloat`/`isNaN`/`isFinite`. |
+| JavaScript | `js/*` | Two-pass lexer (see **Script size**) → Pratt parser → tree-walking interp. Closures, `arguments`, `?.`, `??`, `**`, the bitwise / shift operators and every assignment form incl. `&&=` `\|\|=` `??=`, `for`/`while`, recursion, objects/arrays, **`++`/`--` (prefix + postfix)**, **`try`/`catch`/`finally`/`throw`**, **prototype chain** (`Object.prototype`), **template literals**, object-to-primitive coercion, `JSON.parse`/`stringify`, **a bounded RegExp engine** (`regexp*.cpp` — bytecode + explicit backtrack stack, step-budget-bounded), `new` (native constructors and user functions), **`Promise`** (`then`/`catch`/`finally`, `resolve`/`reject`/`all`/`race`, `queueMicrotask`; microtask checkpoints after every timer callback, script and event dispatch; a tab-context reset drops still-queued jobs, see `JsDomContextPendingMicrotasks`; no async/await or `fetch` yet). Built-ins: `Array` (`isArray`, `map`/`filter`/`forEach`/`find`/`findIndex`/`some`/`every`/`reduce`/`slice`/`concat`/`reverse`/`shift`/`unshift`/`splice`/`includes`/`indexOf`/`join`/…), `String` (incl. function-replacer `replace`/`replaceAll`, regex capture-splicing `split`, UTF-8 NBSP `trim`/`trimStart`/`trimEnd`, `startsWith`/`endsWith`/`includes`/`repeat`/`padStart`/`padEnd`/`substring`/`lastIndexOf`/`fromCharCode`), `Number` (`isInteger`/`isSafeInteger`/`isFinite`/`isNaN`, the safe-integer constants, `toFixed`, `toString(radix)` with fractional digits), `Boolean`, `Math` (incl. `PI` `E` `trunc` `sign` `hypot` `log2` `log10` `cbrt`), `console.log`/`info`/`warn`/`error`/`debug` (one page console), `encodeURI(Component)`/`decodeURI(Component)` with `URIError`, **`Date`** (`new Date(ms\|isoStr\|y,m,...)`, `Date.now`, `Date.parse`, `Date.UTC`, UTC getters + setters, `toISOString`), `Object.keys`/`values`/`entries`/`assign`/`hasOwnProperty` (strict insertion order across multi-chunk objects), `parseInt(radix)`/`parseFloat`/`isNaN`/`isFinite`. |
 | Layout | `layout*.cpp` (`layout`, `layout_inline`, `layout_flex`), `display_list.h` | Block formatting (vertical stacking, margin/border/padding box, width/height + min/max clamping), inline formatting (line boxes, word wrap, text-align), **CSS Flexbox** (`display:flex`/`inline-flex`, all 4 directions, `nowrap`/`wrap`/`wrap-reverse`, all 6 `justify-content` modes, `align-items`/`align-self`, integer fixed-point `flex-grow`/`flex-shrink`/`flex-basis` with CSS §9.7 min/max freeze loop, `gap`/`row-gap`/`column-gap`, nested flex containers, anonymous text flex items), `<img>` boxes, **anonymous-block wrapping**, the **block-in-inline split**, and **vertical margin collapsing** (adjacent-sibling + parent-child + empty-block). |
 | Paint | `paint.cpp` | Fills, glyph runs, borders, image blits, clip rects, scroll offset → framebuffer. |
 | Images | `png.cpp`, `jpeg.cpp` | PNG: greyscale/palette/truecolour ±alpha, bit depths **1/2/4/8/16**, **Adam7 interlacing**, tRNS (full 16-bit compare at depth 16), **APNG**. JPEG: baseline + progressive, 4:2:0 / 4:2:2 / greyscale. Both reject corrupt/truncated input. |
 
 ## Native-stack safety (important)
 
-The JavaScript interpreter recurses on the **C++ kernel stack** — each JS
-call level costs several native frames (measured ~15 KiB per level in the
-debug build, with its no-inline + sanitizer-padded frames). The kernel's
-arena stack is only **128 KiB usable** (32 pages + 1 guard page, see
-[`kernel/mm/kstack.h`](../../kernel/mm/kstack.h) — it was 64 KiB until the
-2026-06-08 bump for the fetch worker's cert-verify tower), so the logical
-`maxCallDepth` cap **cannot** keep recursion from smashing the stack: a
-deep `function rec(){ return rec(); }` would guard-fault long before the
-count cap fires.
+JS-to-JS calls do not recurse on the C++ kernel stack. The interpreter
+([`js/interp.cpp`](../../kernel/web/js/interp.cpp)) runs them on its own
+arena-backed frame stack, up to `kMaxCallDepth` (512) deep; past that it
+raises a catchable `RangeError`. The kernel's arena stack is **128 KiB
+usable** (32 pages + 1 guard page, see
+[`kernel/mm/kstack.h`](../../kernel/mm/kstack.h)).
 
-`CallFunction` ([`js/interp.cpp`](../../kernel/web/js/interp.cpp))
-therefore carries a **native-stack guard**: when the current thread runs
-on a kstack-arena slot, it returns `ErrorCode::Overflow` once the frame
-descends within `kJsStackGuardMargin` of the slot's guard page. This is
-build-independent (it measures bytes consumed via
-`__builtin_frame_address`, not a frame count) and protects the real
-threads that ever run untrusted script — notably the browser's fetch
-worker. Boot-context threads (e.g. the self-test on the kernel's large
-non-arena boot stack) are bounded by the logical `maxDepth` instead.
+A **native-stack guard** still covers the parser and callbacks re-entered
+from native code: when the current thread runs on a kstack-arena slot, it
+returns `ErrorCode::Overflow` once the frame descends within
+`kJsStackGuardMargin` of the slot's guard page. It measures bytes consumed
+via `__builtin_frame_address`, not a frame count.
 
-The practical consequence: **effective JS recursion depth is shallow in
-the debug build (a few levels) and deeper in release** (smaller frames).
-Lifting it would mean a heap-allocated interpreter stack or shrinking the
-per-level native frame.
+The margin must cover everything that runs between one check and the next:
 
-The **parser** recurses on the same native stack (the Pratt expression
+- The regular-expression compiler recurses once per group, so it checks at
+  every `(`. The depth cap (`kReMaxParseDepth`) alone allowed more than the
+  margin.
+- `name` and `length` of a bound function walk the chain of `bind()` calls in
+  a loop, one step of the budget per level.
+- Debug builds compile the engine, the CSS code and the layout with `-O2`
+  (`kernel/CMakeLists.txt`). At `-O0` single engine frames are 16 to 22 KiB
+  and a flex container takes 13 KiB, more than the margins leave.
+
+`tests/host/test_web_js_native_stack.cpp` runs the engine on a real 128 KiB
+stack slot, starting at every depth, and fails when a run passes the end. It
+uses the debug kernel's `-O2 -fstack-protector-all`, but the host compiler's
+frames differ from the kernel's, so its spare bytes are no kernel figure.
+`tools/debug/native-recursion-report.py` lists the call cycles without a check
+and the measured frame sizes of a build.
+
+The step budget also pays for work on text whose size the script chose, one
+step per 64 characters (`Interp::ChargeBulk`; what is left over counts towards
+the next call; the search loops of `indexOf`, `includes`, `split` and `replace`
+count per call instead): searches, comparisons (the bytes compared), the walk to a
+UTF-16 index in non-ASCII text, and parsing (text to number in operators and
+`parseInt`/`parseFloat`, `JSON.parse`, `Date.parse`, `RegExp` patterns,
+`encodeURI`/`decodeURI`), `trim`, `console.log`, `split`, and
+`replace`/`replaceAll` (the replacement once per match, and the result). Plain
+copies are cheaper, one step per 512 bytes: string `+`, and the arena bytes any
+other native or DOM call leaves behind (**The step budget covers work inside a
+call** below). New natives that loop over a string or an array must call
+`Tick()` or `ChargeBulk()` too.
+
+The **parser** recurses on the native kernel stack (the Pratt expression
 chain *and* the statement-brace chain `ParseStatement`→`ParseBlock`,
 whose frame carries a 2 KiB `tmp[256]`). Because per-level byte cost
 differs ~10× between those paths, a single logical-depth cap can't be
@@ -99,7 +118,9 @@ and the layout walk all recursed on the same stack over the same
 page-supplied input. [`web/stack_guard.h`](../../kernel/web/stack_guard.h)
 now exports the shared `WebStackExhausted()` (plus
 `kWebMaxWalkDepth`, the coarse backstop for boot-context threads whose
-stack is not an arena slot) and every one of those walkers uses it:
+stack is not an arena slot) and every one of those walkers uses it. The
+measurement itself is in [`mm/stack_guard.h`](../../kernel/mm/stack_guard.h),
+which the AML interpreter shares:
 
 | Walker | File | Bail |
 |---|---|---|
@@ -154,7 +175,7 @@ Every stage boots a self-test, registered in
   rejection.
 - `[html-dom-selftest]` — nesting, void elements, entities, `<p>`/`<li>`
   recovery, comments, doc text.
-- `[js-selftest]` — 102 snippets: precedence, closures, recursion, loops,
+- `[js-selftest]` — snippets covering precedence, closures, recursion, loops,
   `++`/`--` (prefix + postfix, ident/member/index lvalues),
   `try`/`catch`/`finally`/`throw` (caught/uncaught/re-throw/finally-order,
   plus the guard case proving a runaway loop in `try` is **not** caught),
@@ -196,71 +217,258 @@ live `DrawFn` / mouse routing in
   (`Hidden`/`Floating`/`Docked`) + snap-zone geometry; the toolbar buttons
   toggle them.
 - **`TabStrip`** (`tab_strip.*`) — Chrome-style tabs with shrink-fit
-  layout, dual-accent favicon chips, and new-tab/close hit-testing. One
-  live page at a time (real per-tab render contexts are Phase 3).
-- **`Omnibox`** (`omnibox.*`) — the unified URL/search field + the toolbar
-  control geometry (nav / pill / Ask / Library / menu). A typed URL without a
+  layout, dual-accent favicon chips, and new-tab/close hit-testing. Each
+  tab has its own runtime (up to 16, `kMaxTabs`).
+- **`Omnibox`** (`omnibox.*`) — the toolbar control geometry (nav / pill /
+  Ask / Library / menu) of the unified URL/search field. The text in it is
+  edited through `apps/text_edit_core.h` (see **Address bar and keys** below).
+  A typed URL without a
   scheme is fetched over HTTPS (port 443) via `OmniboxNormalizeUrl`
   (`omnibox_classify.h`); `localhost`, IPv4 literals and an explicit `:80` use
   HTTP; type `http://` for a cleartext site. A TLS failure is reported, never
   silently retried over HTTP. Old bookmarks holding a bare host still replay
   through `ParseUrl`'s http default.
+  A typed line goes to the Assistant instead only when it is `?...`,
+  `@page ...`, `ask <calculation or page command>`, `= ...`, or the whole line
+  is a calculation or unit/base conversion (`OmniboxShouldRouteToAssistant`).
+  Dates, ranges, ratios, phone numbers, model names, bare literals and plain
+  command words are searches. A temperature is a conversion only when the line
+  ends at the target unit (`100 f in c`, `100 c to fahrenheit`); `100 f in
+  california` is a search. Two years with the earlier one first (`2020 - 2024`,
+  spaced any way) are a range and a search; the later one first (`2024 - 1990`)
+  is a sum. Three numbers joined by the same `-` or `/`, spaced any way, are a
+  date and a search when one end is a year and the other two can be a day and a
+  month (`2024 - 12 - 25`, `25 / 12 / 2024`); `100 - 12 - 25` is a sum.
+  `= ...` computes any of them.
 - **`StartPage`** (`start_page.*`) — the new-tab command-center (wordmark,
-  Ask/URL prompt, dual-accent shortcut tiles).
+  Ask/URL prompt, dual-accent shortcut tiles). Home is `duet://welcome`; Docs
+  is the in-tree wiki on GitHub (`kBrowserDocsUrl`).
+- **`PageStore`** (`page_source.h`) — per-tab committed URL and fetched source.
+  The Assistant, Save and the favicon lookup read the active tab's record, so
+  they follow tab switches and ignore half-typed URL-bar text. Closing a tab or
+  logging out wipes the record.
 - **`tokens.h`** — the "DuetOS touch" motif set (corner radii, soft-shadow
   tiers, dual-accent palette).
 
-**GAPs (Phase 1):** ASCII glyph fallbacks (no `✦`/`◁`/`▤` glyphs yet); a
-docked surface overlays the content instead of reflowing it, and the
-drag/snap gesture + ghost preview aren't wired (the `DockSurface` model
-supports both); no real multi-tab engine. The assistant dock now has a
-live v1 backend (see **Assistant dock backend** below); the remaining
-Phase 2 work is the RemoteLlm path + [Privileged-Origin
-Mode](Privileged-Origin.md). Pixel layout is verified by VM screenshot, not
+### Address bar and keys
+
+The address bar is a one-line editor over `g_state.url`:
+[`kernel/apps/text_edit_core.h`](../../kernel/apps/text_edit_core.h)
+(`LineEdit`) holds the caret, the selection and the scroll position; it is
+header-only and has no browser dependency, so other one-line fields can use it.
+It accepts printable ASCII only, so a pasted line break or tab never reaches
+the buffer, and it stops at the buffer's capacity (`kUrlCap`).
+
+**The bar and the tab's address are two things.** The address of the page a
+tab shows or is loading is its `PageStore` record (`ActiveTabAddress()`):
+`StartFetch` writes it when a navigation starts, the fetch worker when a
+response lands on a redirect target. `g_state.url` is the user's text only
+while the bar has the keyboard (`Mode::UrlEdit`). Every focus change goes
+through `SetMode`, and leaving the bar in any way (Esc, a click elsewhere, a
+toolbar button, the Assistant, a list) copies the tab's address back, so
+outside an edit the bar names the page on screen. The one exception is an
+address that waits for a load to be stopped (`g_queued_nav`, below): the bar
+shows where the tab is going. Tab titles, the error page, bookmarks, Ctrl+C,
+the per-tab saved state and the privileged-origin checks read the tab's
+address, never the bar. The lock (`BarNamesSecurePage`) stands only beside the
+address of an HTTPS page that has landed; while a page loads, after a load
+failed, and beside typed or waiting text the bar shows the globe.
+
+- A navigation that starts (Enter, a link, Back / Forward, Reload, a tile, a
+  tab switch) ends an edit and shows its address.
+- A redirect that lands while the bar has focus: untouched text follows it and
+  is selected again; text the user typed meanwhile is left alone. The tab
+  takes the landed address either way, and Esc shows it.
+- Enter while another page loads, in the bar or in the History / Bookmarks list
+  (a double-click on a bookmark too), stops that load and keeps the new address
+  in `g_queued_nav` (`GoToAddress`); `BrowserTick` starts it once the fetch
+  token is free (one navigation at a time stays the rule). Stop or Esc forgets
+  it, and so does anything else that changes the tab or what it shows first (a
+  tab switch, closing the tab, Home, another navigation). If the bar has
+  the keyboard again by then, the tab goes to the queued address and the bar
+  keeps its text, caret, selection and focus (`ResumeUrlEdit`).
+- Ctrl+T or `+` while a page loads stops that load and sets
+  `g_new_tab_pending`: the bar is cleared, focused and the new tab's from that
+  moment, and `BrowserTick` opens the tab with whatever was typed when the
+  fetch token is free (`OpenPendingNewTabLocked`). Enter before the tab could
+  open queues the address for the new tab. Stop, or Esc in that bar or on the
+  page, takes the request back (`ForgetQueuedNavigation`). An address that was
+  waiting in the old tab is dropped, as Stop drops it; the old tab keeps the
+  address it was loading and loads it again when it is selected.
+- An address or a new tab that waits belongs to the session it was typed in:
+  `BrowserTick` follows a shell `su` / `login` (`LoginDesktopFollowSession`)
+  before it starts either, and the reset drops both.
+- A navigation whose worker cannot be started is a failed load of the new
+  address: the old page is dropped, the error page names the new address and
+  Reload retries it.
+- While a page loads the body shows "Fetching... please wait." and under it
+  the status line: what the load is doing, or what is waiting for it to end
+  ("Stopping the page that was loading...").
+- The History / Bookmarks list stays on screen when a load starts under it (F5),
+  because it keeps the keyboard; the load's status line moves into the list's
+  footer. Esc closes the list, a second Esc stops the load. The painter and
+  the double-click share the row geometry (`ListVisibleRows`, `ListFirstRow`),
+  so only a row that is painted can be opened: not one cut off by the window,
+  behind the Library or the Assistant, or under the "Arm access" dialog.
+- What an action of the user did (Mark, Remove, Save, a download, no more
+  history, no more tabs) is a notice (`NoticeSet`), painted in the band at the
+  bottom of the pane (`DrawNotice`) on a page, a list, a load and the start page
+  alike. It goes when the tab goes elsewhere. The status line is only for what a
+  load is doing. Mark says "bookmarked" only when the list is on disk;
+  otherwise the notice keeps the reason `SaveBookmarks` gave.
+- A press that follows another one within the double-click time and 8 pixels
+  counts only for the thing the series started on. For what is in front of the
+  browser (the "Save download" dialog, a menu, another window) the mouse reader
+  sees to that ([Compositor](../subsystems/Compositor.md), Double-Click); for
+  what the browser shows in its own window `PressGuard` does
+  (`apps/browser/press_guard.h`): the second press on a panel's X or on the "Arm
+  access" dialog does not open the row, link or dialog that is there now, and
+  does not click a page that landed in between. The tab strip and the toolbar
+  are one thing here and act on what is there: a double-click on a tab's X
+  closes two tabs, because the next one slides under the pointer, as in other
+  browsers. A double-click opens a list row only when
+  both presses were on that row. A Library history row does not open while a
+  landing has just moved the rows.
+- The "Save download" dialog opens when the server answers, so it takes an
+  answer only after a pause without a press or a key (`DialogRequirePause`,
+  `drivers/video/dialog.h`); Esc cancels at once.
+- The Assistant and the Library, when they float, keep their place in the
+  browser window (`DockSurface::floatRect` counts from the client's corner) and
+  are fitted into it when it moves or shrinks.
+- Reload (R, F5, Ctrl+R, the button) after a failed or stopped load retries the
+  tab's address: such a load never reached the history.
+- Every copy the browser makes is stored with `WindowClipboardSetTextUntrusted`
+  ([Auth and Login](../security/Auth-and-Login.md), clipboard).
+
+| Key | In the address bar |
+|-----|--------------------|
+| Left / Right / Home / End | move the caret; with Shift, extend the selection |
+| Backspace / Delete | remove the selection, else the character before / after the caret |
+| Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V | select all / copy / cut / paste (the desktop clipboard) |
+| Enter | navigate, search, or ask the Assistant; while another page loads, stop it and go to the new address next |
+| Esc | leave the bar, which shows the tab's address again; stops a page that is still loading and forgets an address, or a new tab, waiting for it |
+
+A click on the bar, Ctrl+L, Tab / U, Ctrl+T and the `+` button focus it with the
+whole address selected, so typing replaces the address. A second click places
+the caret. Outside the bar, Ctrl+C copies the page address and Esc stops a
+load.
+
+Every key first goes through `RouteBrowserKey`
+([`key_route.h`](../../kernel/apps/browser/key_route.h)), one pure decision
+taken before the older per-mode code: a focused text field gets the text keys,
+the start page has no one-letter shortcuts (a character typed there starts an
+address), and a Ctrl chord never types its letter. The one-letter shortcuts
+(`b` `f` `r` `h` `l` `m` `s` `t` `w` `j` `k` `n`) work on a loaded page and on
+the error page only. The key loop in `kernel/core/boot_tasks.cpp` hands the
+Browser every Ctrl chord plus Left / Right / Delete through `BrowserFeedKey`.
+
+Chrome text is drawn with the 8 px console font and the framebuffer has no
+clip rectangle, so every string is cut to its box first
+([`text_fit.h`](../../kernel/apps/browser/text_fit.h)): one line is elided
+with `..`, a block (the address on the error and loading pages) is wrapped.
+The start page's tiles get narrower in a narrow window and the last ones are
+left out when they no longer fit (`StartPage::TileRect`; a tile that is not
+shown cannot be clicked). Log lines about a page name the site only
+([`url_origin.h`](../../kernel/apps/browser/url_origin.h): scheme, host and
+port; a path, query or fragment can carry a token).
+
+### Page canvas
+
+A page is painted on its own canvas, not on the browser's window colour: white
+with the engine's black default text, unless the page sets a background on
+`<html>` or, when `<html>` has none, on `<body>`
+([`page_canvas.h`](../../kernel/apps/browser/page_canvas.h)). That colour
+covers the whole canvas, below the end of the content too. `RelayoutFromDoc`
+computes it with the display list and keeps it per tab. The CSS colour function
+`light-dark(a, b)` resolves to `a`: the browser always renders the light
+scheme.
+
+Tests: `test_text_edit_core`, `test_browser_omnibox_keys`,
+`test_browser_address_bar` (the real `SubmitUrlBar`, `CancelUrlBar`,
+`BrowserFeedChar`, `RunKeyRoute`, `Reload`, `NavigateBackForward`, the tab
+switches, `BookmarkCurrent`, `SaveBookmarks`, `DrawList`, `BrowserOnDoubleClick`,
+`DrawFn`'s choice of what fills the body pane, the lock and the address lines of
+`StartFetch` / `DoFetch`, cut out of `browser.cpp`),
+`test_browser_page_canvas`, and check 1 of `OmniboxSelfTest` at boot. Home and
+End reach the bar from a USB keyboard through the HID navigation-key mapping
+([Input](../drivers/Input.md), `test_hid_keyboard_nav_keys`).
+
+**GAPs (Phase 1):** the Assistant's question line has no caret or selection
+(paste appends; Ctrl+A / C / X do nothing there); the address bar has no mouse
+drag selection, word jumps or undo; there is no framebuffer clip rectangle, so
+the privileged-origin dialog (fixed 520 px) can still extend past a narrower
+window, and so can the start page's wordmark below about 100 px of content
+width; typed text is not kept when the bar loses focus; an address entered
+during a load, and a tab asked for during one, start only when that load's
+worker has let go: stopping ends a network wait at once, but a page that is
+already being parsed is finished first; closing a
+tab, switching tabs, opening History or Bookmarks, a click in the Library
+panel, Mark, Save and link clicks are refused without a message while a page
+loads (one fetch worker owns the page
+state; `// GAP:` on `BrowserCloseTab`). ASCII glyph fallbacks (no `✦`/`◁`/`▤` glyphs yet); browsing
+history is in memory (32 entries) and is not saved. Docked surfaces reflow
+the page, and drag-to-snap shows a ghost preview. The assistant dock has a
+live v1 backend (see **Assistant dock backend** below). See also
+[Privileged-Origin Mode](Privileged-Origin.md). Pixel layout is verified by VM screenshot, not
 the headless self-tests.
 
 ## Assistant dock backend
 
-The Assistant dock (`✦`) is no longer a placeholder. The backend
-contract is one method —
-[`AssistantRespond`](../../kernel/apps/browser/assistant_backend.h)
-(`assistant_backend.h:20`), which maps a user message to a reply.
-v1 ships a deterministic **LocalHeuristic**
-([`assistant_heuristic.cpp`](../../kernel/apps/browser/assistant_heuristic.cpp)):
-a small fixed intent set plus a graceful catch-all fallback, with no
-external dependency. A reply that begins `navigate:<url>` is an
-**intent** the dock host acts on (it performs the navigation); all
-other replies are display text. The path is CI-testable —
-`AssistantHeuristicSelfTest` (`assistant_heuristic_selftest.cpp`)
-runs the intent set at boot.
+The dock runs an on-device **LocalHeuristic**
+([`assistant_heuristic.cpp`](../../kernel/apps/browser/assistant_heuristic.cpp),
+contract in
+[`assistant_backend.h`](../../kernel/apps/browser/assistant_backend.h)): page
+summary / links / headings / status / error explanation, DuetOS shortcuts and
+commands, a calculator and unit conversions, and `navigate:<url>` intents the
+dock host acts on.
 
-A `RemoteLlm` direction (POST through the privileged `net.fetch`
-executor) exists in the contract but is **inert in v1** — there is
-no secret-store for an API key yet, so the heuristic is the only
-live path.
+- **Page reading.** One bounded pass over the tab's fetched source. Raw-text
+  elements (`script`, `style`, `textarea`, `title`, ...) and comments end only
+  at their own terminator; text is decoded as UTF-8; links resolve like the
+  page loader's and only `http`, `https` and `duet` are listed.
+- **Calculator.** One typed value (64-bit integer, exact fraction, or error)
+  with checked arithmetic; the output form depends only on the final value.
+- **Remote model** ([`assistant_remote.cpp`](../../kernel/apps/browser/assistant_remote.cpp);
+  off unless configured, and nothing calls `BrowserConfigureRemoteAssistantFromSealed` yet, so the shipped UI has the on-device path only). Only the
+  question is sent. A line starting `@page ` also sends the page's title,
+  address (without userinfo, query or fragment) and an excerpt. The transcript
+  states which was sent. If the request fails, the on-device answer computed
+  from the same page at submit time is shown. Replies are display text only and
+  never navigate.
+
+Tests: `test_browser_assistant_fixes`, `test_apps_browser_wave12`,
+`test_browser_page_store`, `test-browser-assistant-context-contract.py`, and
+`AssistantHeuristicSelfTest` at boot.
+
+Known limits: the summary reads the fetched source, not the script-modified
+DOM. Web engine, seen in a VM on 2026-12-21: a large page opened in a second tab
+painted blank (those tabs get 512 KiB render arenas, the likely cause).
 
 ## Known limits (greppable `// GAP:`)
 
-- **JS:** the prototype chain is read-only — no `__proto__` /
-  `Object.create` / `getPrototypeOf`; `Array`/`String`/`Number` methods
-  dispatch through a special-cased path rather than real
-  `Array.prototype` objects. `toFixed` rounds half-away and carries only
-  binary32 precision. No `Symbol.toPrimitive`. `try`/`catch`/`finally`/
-  `throw` work, including the ES2019 optional catch binding (`catch {}`
-  without `(e)`), and only an explicit `throw` is catchable —
-  engine-raised faults real JS would surface as `TypeError`/`RangeError`
-  (calling a non-callable, a bad assign target) are not catchable, and the
-  step-budget `Timeout` / stack-guard `Overflow` propagate **through**
-  `try`/`catch` by design.
-  Arithmetic (incl. `++`/`--`, `-`/`*`/`/`) does not numeric-parse
-  strings — `'5' - 1` and `'5'++` both yield `NaN` (only `+` coerces, as
-  concatenation); numeric lvalues are unaffected. No
-  automatic-semicolon-insertion before a postfix `++`/`--` (a newline
-  between the operand and the operator does not break the expression).
+- **JS:** `Array`/`String`/`Number` methods dispatch through a
+  special-cased path: there is no `Array.prototype` or `String.prototype`
+  object, so `Array.prototype.slice.call(x)` fails while `[].slice.call(x)`
+  works. `new String(x)` / `new Number(x)` / `new Boolean(x)` give the
+  primitive. `arguments` is not linked to the parameters, and writing past its
+  end raises its `length`. Reading
+  `undefined` always gives the value undefined, even where a parameter has
+  that name. `(a?.b)()` calls with `this` undefined. No generators, `async`
+  functions or `#private` names. `toFixed` rounds half-away and carries only
+  binary32 precision. `**` and `Math.pow` are exact for whole numbers with an
+  exponent under 64 and a result up to 2^53; outside that a negative base gives
+  `NaN` (`(-2)**62`, `(-2.5)**2`) and `0**-1` gives 0. `Math.pow` does not
+  convert string arguments. `TypeError` / `RangeError` raised by the engine are
+  catchable, while the step-budget `Timeout` / stack-guard `Overflow`
+  propagate **through** `try`/`catch` by design.
   The **RegExp** engine is a bounded subset supporting `g`, `i`, `m`,
   `s` (dotAll), `u` (unicode — UTF-8 code-point matching, `\u{H...}`,
   surrogate-pair combining, bounded `ReUnicodeRange` classes, strict
-  identity-escape validation), and `y` (sticky — strict `lastIndex`
+  identity-escape validation; without `u`, `\xHH` / `\uXXXX` match the character
+  too, except surrogate escapes: a pair such as `\ud83d\ude00` matches only with
+  `u`, and a lone half matches in neither mode; a class such as
+  `[\u4e00-\u9fa5]` without `u` still matches single bytes, so `[\xA0]` also
+  matches the second byte of U+00E0), and `y` (sticky — strict `lastIndex`
   anchoring across `exec`/`test`/`String.match`/`replace`/`split`/`search`,
   pinned by `selftest.cpp` 70b–70f and `tests/host/test_js_regexp_uy.cpp`);
   Wave 12 added positive/negative lookahead & lookbehind, numeric backreferences
@@ -276,7 +484,28 @@ live path.
   `Math.random` draws kernel entropy. **`Date`** operates in UTC (supports
   ISO-8601 / RFC-3339 date-string parsing via `new Date("...")` and
   `Date.parse`, `Date.UTC`, and UTC getters/setters, without local-timezone
-  tables); `new` works only for native ctors (e.g. `Date`).
+  tables).
+- **The step budget covers work inside a call (DP-16).** One evaluated node is
+  one step; loops in the engine add 1 step per 64 items
+  (`Interp::ChargeBulk`, remainder carried). `ArenaWorkGuard` at the
+  `CallNative`, `hostGet` and `hostSet` dispatch points charges the arena bytes
+  a call leaves behind, which covers every builtin that copies or serialises.
+  Scans that allocate nothing charge themselves: array search / reverse / shift
+  / sort, for-in and spread, and the work on text listed under the stack checks
+  above. A property lookup (get, set, `in`, `hasOwnProperty`,
+  `delete`, define) is charged by a `PropMeter` for the slots it saw along the
+  whole prototype chain once they pass 256, and for the key bytes it compared
+  or copied from 64 on; variable names are charged for their bytes too.
+  `instanceof`, `isPrototypeOf` and the `__proto__` cycle check count one item
+  per link. `JSON.parse` stops when the budget runs out inside one call. DOM
+  id/tag/class/`textContent` walks charge one step per visited node like
+  `querySelector`. Sibling and ancestor walks, attribute lists and values
+  (`ReadAttr`, `SetAttribute`: class lists, inline style and dataset too) and
+  the listener table use the bulk rate. A full miss on a
+  4096-node page costs 4096 of the 5,000,000 steps, so a script gets about
+  1,200 of them. Host test `tests/host/test_web_js_dom_caps.cpp`.
+  **GAP:** variable lookup in a scope with hundreds of names is still one step,
+  and an id/tag/class walk does not count the attributes of the nodes it visits.
 - **Layout:** CSS Flexbox (`layout_flex.cpp`) implements `display:flex`/`inline-flex`,
   `flex-direction`, `flex-wrap`, `justify-content`, `align-items`/`align-self`
   (including `baseline`), `align-content`, `order`, `margin: auto`,
@@ -371,14 +600,11 @@ live path.
 - **DOM:** `ParseHtmlFragment` seeds the element-specific *initial*
   insertion context (`table`/`tbody`/`thead`/`tfoot`/`tr`/`colgroup`/
   `select`), so `el.innerHTML = '<td>…'` on a `<tr>` parses correctly. It
-  does not implement the full insertion-mode state machine (table
-  foster-parenting, `<template>` content fragments).
+  is not the full HTML5 insertion-mode state machine.
 - **Layout (block/inline):** vertical margin collapsing handles
   adjacent-sibling + parent-child + empty-block, but parent-child re-seating
   is first-level only (a grandchild's larger margin lays out correctly but
-  doesn't hoist the ancestor's border box); the block-in-inline split
-  doesn't re-draw the inline element's own borders/padding; monospace
-  metrics only.
+  doesn't hoist the ancestor's border box); monospace metrics only.
 - **PNG:** APNG (`PngIsApng` / `PngDecodeApng`: acTL/fcTL/fdAT, dispose +
   blend ops) is supported, and a frame's IDAT/fdAT data may follow ancillary
   chunks after its fcTL. 16-bit gray/RGB tRNS compares all 16 bits of a
@@ -406,10 +632,13 @@ live path.
   issuer must prove it is a CA (basicConstraints cA:TRUE + keyUsage
   keyCertSign — see [TLS Roadmap](../networking/TLS-Roadmap.md)), and a
   certificate carrying an unrecognised **critical** extension is rejected
-  outright rather than having that constraint ignored. GAP: no CRL/OCSP
-  revocation, name constraints are not implemented (so a chain that marks
-  them critical fails closed instead of being honoured), and the root set
-  is a curated subset (sites chaining to any other root fail closed).
+  outright rather than having that constraint ignored. `nameConstraints`
+  are enforced. Revocation is checked for the leaf only, by OCSP staple,
+  online OCSP or CRL: a revoked certificate stops the page load; when the
+  check cannot be completed the page loads and the status bar says
+  "certificate revocation status unknown" (see
+  [TLS Roadmap](../networking/TLS-Roadmap.md)). The roots are the NSS
+  server-auth set (sites chaining to any other root fail closed).
 
 Re-derive the live inventory with `git grep -nE "// (STUB|GAP):"
 kernel/web`.
@@ -480,26 +709,44 @@ string returned in a loop is re-allocated once per call (the previous value is
 not reclaimed without a collector). A new direct writer of a JS container that
 bypasses the `object.cpp` primitives must call `Arena::NoteMutation` itself.
 
+## Script size
+
+The lexer scans a script twice. The first pass counts the tokens and allocates
+nothing; the second fills an array of exactly that size at the **top** end of
+the arena (`Arena::AllocTop`), and `ParseScript` gives it back when the tree is
+built. A `Token` is at most 32 bytes. A literal without escapes is a slice of
+the source; one with escapes gets a buffer of its decoded length. What a script
+keeps is therefore its tree plus its source: `JsDomContextRunScript` copies the
+source into the JS arena, because the tree points into it and a page can rewrite
+its own `<script>` text while a callback is still registered.
+
+A script that does not lex or parse leaves nothing in the arena. Its message and
+line go to the page console (`[web] script error, line N: ...`).
+
 ## Threading & Locking Model
 
 Every stage (parse, style, script, layout, paint) runs in the
 **calling thread's context** — the browser app thread or its fetch
 worker — over per-page bump arenas with no global mutable state, so
-two pages on two threads do not contend. The JS interpreter recurses
-on the C++ kernel stack and is bounded by the native-stack guard
-described under **Native-stack safety** above; the relevant threads
-are the fetch worker (kstack-arena, byte-measured guard) and the
-boot-context self-test (large boot stack, logical-depth bound).
+two pages on two threads do not contend. JS calls run on the
+interpreter's own frame stack; the native-stack guard described under
+**Native-stack safety** above covers the parser and native re-entry.
 There is no engine-wide lock.
 
 ## Capability / Privilege Surface
 
 The engine reaches the network only through the kernel HTTP/TLS
-stack (`net/http`, `tls_socket`), which is cap-gated like any other
-guest network access — the engine holds no capability of its own.
-The Assistant's inert `RemoteLlm` direction would route through the
-privileged `net.fetch` executor; elevated-origin behaviour is
-deferred to [Privileged-Origin Mode](Privileged-Origin.md). See
+stack (`net/http`, `tls_socket`). The engine runs in the kernel, so
+these HTTP and TLS calls are **not** capability-gated.
+
+There is no Content-Security-Policy support. Unprivileged page script has
+no network API of its own: there is no `fetch` or `XMLHttpRequest`, and
+`window.duetos.net.fetch` exists only on an armed privileged origin. A
+script can still cause requests through the DOM, for example by adding an
+`<img>`. HTTP redirects check the origin: a cross-origin hop drops the
+caller's `Cookie` and `Authorization` values and never replays a POST
+body. Elevated-origin behaviour is described in
+[Privileged-Origin Mode](Privileged-Origin.md). See
 [Capabilities](../security/Capabilities.md).
 
 **Dense-array index bound.** Integer array indices `>= kMaxArrayIndex`

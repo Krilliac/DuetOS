@@ -80,6 +80,7 @@
 #include "generated_pe32_miss_pe.h"
 #include "generated_pe32_rich_pe.h"
 #include "generated_pe32_window_pe.h"
+#include "generated_pe32_cxxeh_pe.h"
 #include "generated_pe32_seh_pe.h"
 #include "generated_rsrc_pe_pe.h"
 #include "generated_bitmap_smoke_pe.h"
@@ -241,6 +242,8 @@
 #include "generated_paths2_smoke_pe.h"
 #include "generated_reg2_smoke_pe.h"
 #include "generated_thread3_smoke_pe.h"
+#include "generated_wait_smoke_pe.h"
+#include "generated_pe32_wait_pe.h"
 #include "generated_console3_smoke_pe.h"
 #include "generated_console4_smoke_pe.h"
 #include "generated_disp_smoke_pe.h"
@@ -2302,8 +2305,8 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     // PE32 (i386) recognition trio — always on, including under
     // emulator: tiny images, microseconds of CPU, and CI catches any
     // regression in the Layer 1..3 PE32 recognition path.
-    //   pe32_smoke — loader rejects with Pe32ExecutionNotReady by
-    //                design (no verdict line; counts as skipped).
+    //   pe32_smoke - registry / environment / COM / WoW64 checks; prints
+    //                [pe32] lines but no verdict line (counts as skipped).
     //   pe32_rich  — one import per preloaded i386 DLL; runs for real.
     //   pe32_miss  — deliberately exits 0xDEAD0042 through an
     //                unresolved-import thunk (no verdict line).
@@ -2315,6 +2318,7 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     PE_COMPAT("ring3-pe32-miss", kBinPe32MissBytes, Always, false),
     PE_COMPAT("ring3-pe32-window", kBinPe32WindowBytes, Always, true),
     PE_COMPAT("ring3-pe32-seh", kBinPe32SehBytes, Always, true),
+    PE_COMPAT("ring3-pe32-cxxeh", kBinPe32CxxEhBytes, Always, true),
     //   rsrc_pe    — the .rsrc rung: reads strings and binary resources
     //                out of its own windres-built resource section, so
     //                the walker is proven against real toolchain output
@@ -2477,6 +2481,8 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     PE_COMPAT("ring3-advapi-smoke", kBinAdvapiSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-heap3-smoke", kBinHeap3SmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-thread3-smoke", kBinThread3SmokeBytes, BareMetal, true),
+    PE_COMPAT("ring3-wait-smoke", kBinWaitSmokeBytes, BareMetal, true),
+    PE_COMPAT("ring3-pe32-wait", kBinPe32WaitBytes, BareMetal, true),
     PE_COMPAT("ring3-wstr-smoke", kBinWstrSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-intl-smoke", kBinIntlSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-disp-smoke", kBinDispSmokeBytes, BareMetal, true),
@@ -2735,9 +2741,9 @@ void PeCompatDiskTask(void* arg)
     __atomic_store_n(&g_pe_compat_armed, true, __ATOMIC_RELEASE);
     // Least privilege: bytes read off a volume get the user-launch profile,
     // never trusted authority. Budgets are resource limits, not authority.
-    const u64 pid =
-        SpawnPeFile(entry.label, buf, static_cast<u64>(got), CapSetUserLaunch(), fs::RamfsSandboxRoot(),
-                    mm::kFrameBudgetTrusted, kTickBudgetTrusted, CapSetUserLaunch(), found_index, entry.fat_path);
+    const u64 pid = SpawnPeFile(entry.label, buf, static_cast<u64>(got), CapSetUserLaunch(), fs::RamfsSandboxRoot(),
+                                mm::kFrameBudgetTrusted, kTickBudgetTrusted, CapSetUserLaunch(), found_index,
+                                entry.fat_path, found_entry.mount_incarnation);
     mm::KFree(buf); // SpawnPeFile copied the image into the child's AS
     __atomic_store_n(&g_pe_compat_pid[index], pid, __ATOMIC_RELEASE);
     u8 expected = static_cast<u8>(PeCompatState::Pending);
@@ -2949,7 +2955,7 @@ void StartPeElfInteropDirection(bool linux_to_win32, InteropDirectionRecord* out
         cons_pid = SpawnPeFile("interop-pe-consumer", fs::generated::kBinInteropPeConsumerBytes,
                                fs::generated::kBinInteropPeConsumerBytes_len, caps, root, mm::kFrameBudgetTrusted,
                                kTickBudgetTrusted, caps, /*origin_volume=*/0, /*origin_path=*/nullptr,
-                               &InteropPrepareChild, &cons_ctx);
+                               /*origin_incarnation=*/0, &InteropPrepareChild, &cons_ctx);
         prod_pid = SpawnElfLinux("interop-elf-producer", fs::generated::kBinInteropElfProducerBytes,
                                  fs::generated::kBinInteropElfProducerBytes_len, caps, root, mm::kFrameBudgetTrusted,
                                  kTickBudgetTrusted, caps, &InteropPrepareChild, &prod_ctx);
@@ -2962,7 +2968,7 @@ void StartPeElfInteropDirection(bool linux_to_win32, InteropDirectionRecord* out
         prod_pid = SpawnPeFile("interop-pe-producer", fs::generated::kBinInteropPeProducerBytes,
                                fs::generated::kBinInteropPeProducerBytes_len, caps, root, mm::kFrameBudgetTrusted,
                                kTickBudgetTrusted, caps, /*origin_volume=*/0, /*origin_path=*/nullptr,
-                               &InteropPrepareChild, &prod_ctx);
+                               /*origin_incarnation=*/0, &InteropPrepareChild, &prod_ctx);
     }
 
     // Release both parent pipe ends immediately so EOF (write_refs -> 0) and
@@ -3367,6 +3373,18 @@ void StartRing3SmokeTask()
         // real threads. Prints [sync_smoke] RESULT PASS on success.
         SpawnPeFile("ring3-sync-smoke", fs::generated::kBinSyncSmokeBytes, fs::generated::kBinSyncSmokeBytes_len,
                     CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
+        // The battery runs these two on a bare-metal boot without a smoke
+        // profile only; spawn them here on every other boot, not twice there.
+        if (emulator || ::duetos::test::SmokeProfileGet() != ::duetos::test::SmokeProfile::None)
+        {
+            // Anonymous and named pipes must be checked under QEMU too.
+            SpawnPeFile("ring3-pipe-smoke", fs::generated::kBinPipeSmokeBytes, fs::generated::kBinPipeSmokeBytes_len,
+                        CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
+            // So must CreateProcess: the handle a creator gets is waited on, read
+            // and used to end the child, without the debug privilege.
+            SpawnPeFile("ring3-proc3-smoke", fs::generated::kBinProc3SmokeBytes, fs::generated::kBinProc3SmokeBytes_len,
+                        CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
+        }
     }
     // First Win32 PE that gets RESOLVED (not just reported)
     // by the kernel. Imports kernel32.dll!ExitProcess, hits
@@ -3443,6 +3461,12 @@ void StartRing3SmokeTask()
             SpawnPeFile("ring3-thread3-smoke", fs::generated::kBinThread3SmokeBytes,
                         fs::generated::kBinThread3SmokeBytes_len, CapSetTrusted(), fs::RamfsTrustedRoot(),
                         mm::kFrameBudgetTrusted, kTickBudgetTrusted);
+            // WaitForMultipleObjects contract, 64-bit and 32-bit builds of
+            // the same checks.
+            SpawnPeFile("ring3-wait-smoke", fs::generated::kBinWaitSmokeBytes, fs::generated::kBinWaitSmokeBytes_len,
+                        CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
+            SpawnPeFile("ring3-pe32-wait", fs::generated::kBinPe32WaitBytes, fs::generated::kBinPe32WaitBytes_len,
+                        CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
         }
         // Syscall-stress PE: coverage — OutputDebugStringA,
         // ExitThread, GetProcessTimes/GetThreadTimes/GetSystemTimes,
@@ -3533,6 +3557,15 @@ void StartRing3SmokeTask()
             const bool gate_on = PeCompatRowEnabled(entry.gate, disk_sourced, run_ctx);
             if (!gate_on || (!disk_sourced && entry.len == 0))
             {
+                if (gate_on)
+                {
+                    // Structural sentinel: profile-boot-smoke.sh skips a
+                    // fixture's signatures only when this kernel says so.
+                    arch::SerialLineGuard guard;
+                    arch::SerialWrite("[pe-compat-smoke] not built: ");
+                    arch::SerialWrite(entry.label);
+                    arch::SerialWrite("\n");
+                }
                 __atomic_store_n(&g_pe_compat_state[i], static_cast<u8>(PeCompatState::Skipped), __ATOMIC_RELEASE);
                 continue;
             }

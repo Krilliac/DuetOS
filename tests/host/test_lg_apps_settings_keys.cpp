@@ -33,6 +33,12 @@ std::string g_mouse_chars;   // chars the Mouse panel claimed
 std::string g_plain_chars;   // chars the digit-free panels claimed
 } // namespace
 
+namespace
+{
+bool g_trial_pending = false;
+int g_trial_keeps = 0;
+} // namespace
+
 namespace duetos::drivers::input
 {
 bool Ps2KeyboardSetLayout(KeyboardLayout layout)
@@ -55,6 +61,18 @@ void NotifyShow(const char*) {}
 
 namespace duetos::apps::settings
 {
+
+// settings_display.cpp: keeps a resolution that is on trial, if one is.
+bool SettingsDisplayKeepTrial()
+{
+    if (!g_trial_pending)
+    {
+        return false;
+    }
+    g_trial_pending = false;
+    ++g_trial_keeps;
+    return true;
+}
 
 // settings_keyboard.cpp's typematic state and its real panel key handler.
 constinit u8 g_rate_idx = 0xB;
@@ -134,6 +152,8 @@ void ResetAll()
     g_general_chars.clear();
     g_mouse_chars.clear();
     g_plain_chars.clear();
+    g_trial_pending = false;
+    g_trial_keeps = 0;
     SettingsRegisterPanel(Panel::Display, nullptr, PlainKey);
     SettingsRegisterPanel(Panel::Sound, nullptr, PlainKey);
     SettingsRegisterPanel(Panel::Keyboard, nullptr, kbd::Key);
@@ -171,10 +191,10 @@ void TestGeneralDigitsSwitch()
 void TestKeyboardLayoutKeysReachable()
 {
     ResetAll();
-    const KeyboardLayout want[7] = {KeyboardLayout::US,     KeyboardLayout::US, KeyboardLayout::UK,
-                                    KeyboardLayout::Dvorak, KeyboardLayout::DE, KeyboardLayout::FR,
-                                    KeyboardLayout::Colemak};
-    for (char c = '1'; c <= '6'; ++c)
+    const KeyboardLayout want[8] = {KeyboardLayout::US,      KeyboardLayout::US, KeyboardLayout::UK,
+                                    KeyboardLayout::Dvorak,  KeyboardLayout::DE, KeyboardLayout::FR,
+                                    KeyboardLayout::Colemak, KeyboardLayout::ES};
+    for (char c = '1'; c <= '7'; ++c)
     {
         g_active_panel = Panel::Keyboard;
         const int before = g_layout_sets;
@@ -192,7 +212,7 @@ void TestKeyboardLayoutKeysReachable()
     EXPECT_TRUE(SettingsFeedChar('0'));
     EXPECT_TRUE(g_active_panel == Panel::General);
     EXPECT_TRUE(g_general_chars == "0");
-    EXPECT_EQ(g_layout_sets, 6);
+    EXPECT_EQ(g_layout_sets, 7);
 }
 
 // E-B43: on the Mouse panel the shape keys and the '0' reset reach the panel.
@@ -263,6 +283,37 @@ void TestTabCyclesPanels()
     EXPECT_TRUE(g_active_panel == Panel::DateTime);
 }
 
+// m-display r2-5: a resolution on trial says "Press K to keep it" in a toast
+// and goes back by itself after 10 s. The trial does not end when the user
+// steps to another panel, so K must not end up there: after Apply, Tab, K
+// nothing was kept and the screen went back.
+void TestKKeepsATrialFromEveryPanel()
+{
+    for (unsigned index = 0; index < static_cast<unsigned>(Panel::kCount); ++index)
+    {
+        const Panel panel = static_cast<Panel>(index);
+        ResetAll();
+        g_active_panel = panel;
+        g_trial_pending = true;
+        EXPECT_TRUE(SettingsFeedChar(panel == Panel::Mouse ? 'K' : 'k'));
+        EXPECT_EQ(g_trial_keeps, 1);
+        EXPECT_TRUE(g_active_panel == panel);
+        EXPECT_TRUE(g_plain_chars.empty());
+        EXPECT_TRUE(g_general_chars.empty());
+    }
+
+    // Nothing on trial: the key goes where it went before.
+    ResetAll();
+    g_active_panel = Panel::Sound;
+    EXPECT_FALSE(SettingsFeedChar('k'));
+    EXPECT_EQ(g_trial_keeps, 0);
+    // And only K answers a trial.
+    g_trial_pending = true;
+    EXPECT_TRUE(SettingsFeedChar('v'));
+    EXPECT_EQ(g_trial_keeps, 0);
+    EXPECT_TRUE(g_plain_chars == std::string("v"));
+}
+
 } // namespace
 
 int main()
@@ -272,5 +323,6 @@ int main()
     TestMouseDigitKeysReachable();
     TestUnclaimedDigitsStillSwitch();
     TestTabCyclesPanels();
+    TestKKeepsATrialFromEveryPanel();
     return duetos_host_test::finish_main("lg_apps_settings_keys");
 }

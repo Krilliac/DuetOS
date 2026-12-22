@@ -64,19 +64,18 @@ def check_pci_rescan_gate_flake() -> None:
 
 
 def check_named_kobjects() -> None:
-    hdr = strip_comments(read_text("kernel/ipc/named_kobjects.h"))
-    assert "NamedKObjectUnregister(" in hdr, "named_kobjects.h missing NamedKObjectUnregister"
-    assert "NamedKObjectPurgeScope(" in hdr, "named_kobjects.h missing NamedKObjectPurgeScope"
+    # A name lives as long as its object's open handles; nothing is evicted.
+    # tests/host/test_named_kobj_lifetime.cpp pins the behaviour, this pins that
+    # every close in the handle table reports the last one.
+    table = strip_comments(read_text("kernel/ipc/handle_table.cpp"))
+    assert "KObjectReleaseHandle(" not in table, "handle_table.cpp must close handles with KObjectDropHandle"
+    assert table.count("KObjectDropHandle(") >= 6, "handle_table.cpp lost a KObjectDropHandle call"
 
     src = read_text("kernel/ipc/named_kobjects.cpp")
-    reg_fn = extract_function(src, "bool NamedKObjectRegister(")
-    assert "PickOrphanedNonGlobalLruLocked()" in reg_fn, "NamedKObjectRegister must reclaim orphaned non-global slots"
-    orphan_fn = extract_function(src, "u32 PickOrphanedNonGlobalLruLocked()")
-    assert "!e.valid || e.scope.is_global" in orphan_fn, "orphan reclamation must skip Global\\ entries"
-    assert "KObjectRefcount(e.obj) != 1u" in orphan_fn, "orphan reclamation must require refcount == 1"
-
-    st_fn = extract_function(src, "void NamedKObjectSelfTest()")
-    assert "NamedKObjectUnregister(" in st_fn, "NamedKObjectSelfTest must unregister its boot selftest slot"
+    remove_fn = extract_function(src, "void RemoveNameAfterLastClose(")
+    lock_pos = remove_fn.find("SpinLockAcquire(g_table_lock)")
+    recheck_pos = remove_fn.find("KObjectHandleCount(obj) == 0")
+    assert 0 <= lock_pos < recheck_pos, "the last-close removal must check the handle count again under the table lock"
 
 
 def check_vfs_mount_snapshot() -> None:
@@ -125,16 +124,13 @@ def check_lockdep_classes() -> None:
 def check_linux_followups() -> None:
     # 4b: copy_file_range FAT32 writes guarded by VfsQuotaWriteGuard.
     cfr = extract_function(read_text("kernel/subsystems/linux/extra_syscalls.cpp"), "i64 DoCopyFileRange(")
-    lock_pos = cfr.find("q_guard.Lock(fs::VfsBackend::Fat32, 0u)")
+    lock_pos = cfr.find("q_guard.Lock(fs::VfsBackend::Fat32, volume_index)")
     res_pos = cfr.find("q_guard.Reserve(")
-    create_pos = cfr.find("Fat32CreateAtPath(")
-    write_pos = cfr.find("Fat32WriteAtPath(")
+    write_pos = cfr.find("Fat32WriteAtSlot(")
     commit_pos = cfr.find("q_guard.Commit(")
     abort_pos = cfr.find("q_guard.Abort()")
     assert 0 <= lock_pos < res_pos < write_pos < commit_pos, "DoCopyFileRange must lock+reserve quota before writes"
-    assert res_pos < create_pos < commit_pos and abort_pos > write_pos, (
-        "DoCopyFileRange must guard Fat32CreateAtPath and commit/abort quota"
-    )
+    assert abort_pos > write_pos, "DoCopyFileRange must commit or abort the quota reservation after the writes"
 
     # 4c: DoClose uses LinuxFdUnbindAcquired on both fd < 3 and fd >= 3.
     close_fn = extract_function(read_text("kernel/subsystems/linux/syscall_file.cpp"), "i64 DoClose(")

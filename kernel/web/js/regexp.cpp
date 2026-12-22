@@ -1,5 +1,8 @@
 #include "web/js/regexp.h"
 
+#include "web/js/engine.h"
+#include "web/stack_guard.h"
+
 /*
  * DuetOS — kernel/web/js: bounded regex COMPILER (the matcher VM is in
  * regexp_exec.cpp).
@@ -11,8 +14,9 @@
  * fragment can be copied to a new base and rebased trivially (add the new
  * base to every internal target). Quantifiers and alternation wrap an
  * atom fragment in fresh scaffolding without any in-place rewriting —
- * the source of the earlier bug-class. Parser recursion is a host-side
- * compile step bounded by the program-instruction cap (kReMaxProgram).
+ * the source of the earlier bug-class. The parse recurses once per group,
+ * on the caller's kernel stack: bounded by kReMaxParseDepth and by the stack
+ * that is left (kJsStackGuardMargin).
  *
  * Matcher (ReExec): a flat loop over the bytecode with an EXPLICIT
  * arena-allocated backtracking stack and a step budget — never C++
@@ -993,7 +997,9 @@ Frag BuildAtom(ReCompiler& c, bool& isAssertion, bool& isLookbehind)
     {
     case '(':
     {
-        if (c.depth >= kReMaxParseDepth)
+        // A callback may compile a pattern with little stack left, and 64
+        // levels need more than the margin the caller checked for.
+        if (c.depth >= kReMaxParseDepth || duetos::web::WebStackExhausted(kJsStackGuardMargin))
         {
             c.Fail(ErrorCode::Overflow);
             return Frag{nullptr, 0};
@@ -1208,7 +1214,18 @@ Frag BuildAtom(ReCompiler& c, bool& isAssertion, bool& isLookbehind)
         u32 cp = 0;
         if (!ParseEscapeCp(c, e, /*inClass=*/false, cp))
             return Frag{nullptr, 0};
-        return c.unicode ? BuildCodePoint(c, cp) : BuildLiteral(c, static_cast<char>(cp & 0xFFu));
+        // \xHH and \uXXXX name a character in either mode. Any other escaped byte
+        // above 0x7F is the start of a UTF-8 sequence in the pattern itself.
+        // GAP: a class without `u` still matches single bytes, so `[\xE9]` and
+        // `[\u4e00-\u9fa5]` do not match those characters -- needs a code-point
+        // class for non-`u` patterns.
+        // GAP: surrogate escapes do not match without `u`, neither one half nor
+        // a pair such as `\ud83d\ude00` (with `u` a pair does, a lone half does
+        // not) -- needs matching by UTF-16 code unit.
+        const bool namesChar = (e == 'x' || e == 'u') && cp >= 0x80u;
+        if (c.unicode || namesChar)
+            return BuildCodePoint(c, cp);
+        return BuildLiteral(c, static_cast<char>(cp & 0xFFu));
     }
     default:
         if (c.unicode && static_cast<u8>(ch) >= 0x80u)

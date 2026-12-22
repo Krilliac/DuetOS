@@ -198,6 +198,10 @@ void AddressSpaceRelease(AddressSpace*)
 {
     ++g_as_release_calls;
 }
+void AddressSpaceReleaseAsLastOwner(AddressSpace*)
+{
+    ++g_as_release_calls;
+}
 } // namespace duetos::mm
 
 namespace duetos::arch
@@ -245,6 +249,7 @@ void LeakDetectorReportProcessExit(const ::duetos::core::Process&) {}
 namespace duetos::fs
 {
 void IoUringDetachProcess(u64) {}
+void DirSnapshotCloseAll(::duetos::core::Process*) {}
 namespace routing
 {
 u64 CloseForProcess(::duetos::core::Process*, u64)
@@ -385,6 +390,7 @@ void ReleaseProcessResourceDomainOwner(Process*, const char*)
 {
     ++g_teardown_completed_calls;
 }
+void TraceRelease(const char*) {}
 #include "lmf_teardown_runtime_resources.inc"
 } // namespace
 
@@ -506,7 +512,6 @@ bool LinuxSignalInheritForFork(const core::Process*, core::Process*)
 {
     return g_signal_inherit_result;
 }
-void LinuxRegisterClearChildTid(u64, core::Process*, u64) {}
 bool MemfdInheritClaimsForFork(core::Process*, core::Process* child)
 {
     ++g_memfd_inherit_calls;

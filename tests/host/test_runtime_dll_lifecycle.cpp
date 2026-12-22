@@ -627,7 +627,6 @@ void PatchModuleTlsIndex(duetos::mm::AddressSpace*, u64, u64, u64, u32) {}
 
 #include "dlc_ascii_to_lower.inc"
 #include "dlc_dll_name_eq.inc"
-#include "dlc_trim_dll_suffix.inc"
 #include "dlc_tid_matches_owner.inc"
 #include "dlc_is_dll_visible_to_tid.inc"
 #include "dlc_assign_next_module_id.inc"
@@ -864,6 +863,34 @@ void TestCascadeUnloadAndKeepaliveOrder()
     EXPECT_EQ(proc->dll_dep_edge_count, 0u);
     EXPECT_EQ(g_vm.MappedPageCount(&as), 0u);
     EXPECT_EQ(g_vm.LiveFrameCount(), 0u);
+}
+
+// Two loaded DLLs whose names differ only after the 63rd character. LoadLibrary
+// takes names of up to 63 characters, an import table up to 255.
+void TestLongNamesAreCompared()
+{
+    g_vm.Reset();
+    mm::AddressSpace as{};
+    auto proc = MakeTestProcess(&as);
+
+    const std::string stem(63, 'A');
+    const std::string first_name = stem + "1.dll";
+    const std::string second_name = stem + "2.dll";
+    const auto first_pe = BuildSyntheticDll(first_name.c_str(), 0x10060000ULL, 0x1010u, {});
+    const auto second_pe = BuildSyntheticDll(second_name.c_str(), 0x10070000ULL, 0x1010u, {});
+    const auto user_pe = BuildSyntheticDll("user.dll", 0x10080000ULL, 0x1010u, {second_name.c_str()});
+    const DllImage first = LoadPendingIntoProc(*proc, first_pe, 0, 0, 0);
+    const DllImage second = LoadPendingIntoProc(*proc, second_pe, 0, 0, 0);
+    const DllImage user = LoadPendingIntoProc(*proc, user_pe, 0, 0, 0);
+
+    EXPECT_EQ(ProcessFindDllBaseByName(proc.get(), stem.c_str()), 0ULL);
+    EXPECT_EQ(ProcessFindDllBaseByName(proc.get(), first_name.c_str()), first.base_va);
+    EXPECT_EQ(ProcessFindDllBaseByName(proc.get(), (stem + "2").c_str()), second.base_va);
+
+    // The import keeps the DLL it names loaded, not the other one.
+    EXPECT_TRUE(ProcessRecordDllDependencies(proc.get(), user.base_va));
+    EXPECT_EQ(proc->dll_images[0].ref_count, 1u);
+    EXPECT_EQ(proc->dll_images[1].ref_count, 2u);
 }
 
 void TestNestedBatchesAndNestedUnload()
@@ -1501,13 +1528,30 @@ void TestConcurrentTlsSetupVsRuntimeInstallRollback()
     g_tls_desc_hook = nullptr;
 }
 
+// ImageBase is a file field and may be 0. Page 0 is never mapped, whatever
+// delta a caller passes; the same image loads once it is relocated.
+void TestDllLoadRefusesBaseZero()
+{
+    g_vm.Reset();
+    mm::AddressSpace as{};
+    const auto zero_pe = BuildSyntheticDll("zero.dll", 0ULL, 0x1010u, {});
+    const DllLoadResult at_zero = DllLoad(zero_pe.data(), zero_pe.size(), &as, 0ULL);
+    EXPECT_EQ(at_zero.status, DllLoadStatus::MapFailed);
+    EXPECT_EQ(g_vm.MappedPageCount(&as), 0u);
+    const DllLoadResult moved = DllLoad(zero_pe.data(), zero_pe.size(), &as, 0x10000ULL);
+    EXPECT_EQ(moved.status, DllLoadStatus::Ok);
+    EXPECT_EQ(moved.image.base_va, 0x10000ULL);
+}
+
 } // namespace
 
 int main()
 {
+    TestDllLoadRefusesBaseZero();
     TestPendingIsolationAndCommit();
     TestFalseRollbackUnmapsAndRevertsPriorDepRef();
     TestCascadeUnloadAndKeepaliveOrder();
+    TestLongNamesAreCompared();
     TestNestedBatchesAndNestedUnload();
     TestStaticTlsRollbackAndPinning();
     TestRuntimeTlsLiveThreadBackfillFailureRollsBack();

@@ -14,8 +14,9 @@
  *   Filesystem     land in-RAM state on disk (session file, klog ring)
  *   BlockFlush     commit every block device's volatile write cache
  *                  (BlockOps.flush: NVMe, AHCI, virtio-blk, USB MSC, RAID)
- *   ControllerOff  reboot / power-off only: NVMe CC.SHN, ATA STANDBY
- *                  IMMEDIATE, port stop. Storage refuses I/O afterwards.
+ *   ControllerOff  reboot / power-off only: mark FAT32 volumes clean and
+ *                  freeze them, then NVMe CC.SHN, ATA STANDBY IMMEDIATE,
+ *                  port stop. Storage refuses I/O afterwards.
  *
  * Phases run in that order; hooks within a phase run in registration
  * order.

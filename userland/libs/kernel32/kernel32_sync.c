@@ -1,3 +1,4 @@
+#include "../common/duet_handle_bands.h"
 #include "../common/duet_srwlock.h"
 #include "kernel32_internal.h"
 #include "kernel32_wpath.h"
@@ -500,6 +501,24 @@ static long long k32_sync_sys_sem_create(long initial, long maximum)
 }
 #endif /* !DUETOS_K32_SYNC_HOST_TEST */
 
+/* Type flag of syscall 185: bit 31 of the handle marks an object that was
+ * already there. */
+#define WIN32_NAMED_REPORT_EXISTING 0x100u
+
+/* What every successful Create* leaves behind: the handle, and a last error of
+ * ERROR_ALREADY_EXISTS or 0. Programs use it as "am I the first instance", so
+ * an old value must not stay. */
+static HANDLE win32_created_handle(long long rv, DWORD refused)
+{
+    if (rv <= 0)
+    {
+        SetLastError(refused);
+        return (HANDLE)0;
+    }
+    SetLastError((rv & 0x80000000LL) != 0 ? 183u /* ERROR_ALREADY_EXISTS */ : 0u);
+    return (HANDLE)(rv & 0x7FFFFFFFLL);
+}
+
 __declspec(dllexport) HANDLE CreateMutexW(void* sec, BOOL bInitialOwner, const WCHAR_t* name)
 {
     (void)sec;
@@ -511,21 +530,11 @@ __declspec(dllexport) HANDLE CreateMutexW(void* sec, BOOL bInitialOwner, const W
     {
         /* Named — route through the kernel-resident namespace. Never fall back
          * to an unnamed mutex on denial or table exhaustion. */
-        long long rv = win32_named_kobj_call(0 /*mutex*/, a_name, (unsigned long long)bInitialOwner, 0);
-        if (rv <= 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return (HANDLE)0;
-        }
-        return (HANDLE)rv;
+        return win32_created_handle(win32_named_kobj_call(0u /*mutex*/ | WIN32_NAMED_REPORT_EXISTING, a_name,
+                                                          (unsigned long long)bInitialOwner, 0),
+                                    5u /* ERROR_ACCESS_DENIED */);
     }
-    long long rv = k32_sync_sys_mutex_create(bInitialOwner);
-    if (rv <= 0)
-    {
-        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
-    }
-    return (HANDLE)rv;
+    return win32_created_handle(k32_sync_sys_mutex_create(bInitialOwner), 8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 __declspec(dllexport) HANDLE CreateMutexA(void* sec, BOOL bInitialOwner, const char* name)
@@ -533,21 +542,11 @@ __declspec(dllexport) HANDLE CreateMutexA(void* sec, BOOL bInitialOwner, const c
     (void)sec;
     if (name && name[0] != 0)
     {
-        long long rv = win32_named_kobj_call(0 /*mutex*/, name, (unsigned long long)bInitialOwner, 0);
-        if (rv <= 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return (HANDLE)0;
-        }
-        return (HANDLE)rv;
+        return win32_created_handle(win32_named_kobj_call(0u /*mutex*/ | WIN32_NAMED_REPORT_EXISTING, name,
+                                                          (unsigned long long)bInitialOwner, 0),
+                                    5u /* ERROR_ACCESS_DENIED */);
     }
-    long long rv = k32_sync_sys_mutex_create(bInitialOwner);
-    if (rv <= 0)
-    {
-        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
-    }
-    return (HANDLE)rv;
+    return win32_created_handle(k32_sync_sys_mutex_create(bInitialOwner), 8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 /* OpenMutexA/W — query the kernel-resident named-object namespace directly. */
@@ -607,21 +606,11 @@ __declspec(dllexport) HANDLE CreateEventW(void* sec, BOOL bManualReset, BOOL bIn
     if (nlen > 0)
     {
         unsigned long long init = (unsigned long long)((bManualReset ? 1 : 0) | (bInitialState ? 2 : 0));
-        long long rv = win32_named_kobj_call(1 /*event*/, a_name, init, 0);
-        if (rv <= 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return (HANDLE)0;
-        }
-        return (HANDLE)rv;
+        return win32_created_handle(win32_named_kobj_call(1u /*event*/ | WIN32_NAMED_REPORT_EXISTING, a_name, init, 0),
+                                    5u /* ERROR_ACCESS_DENIED */);
     }
-    long long rv = k32_sync_sys_event_create(bManualReset, bInitialState);
-    if (rv <= 0)
-    {
-        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
-    }
-    return (HANDLE)rv;
+    return win32_created_handle(k32_sync_sys_event_create(bManualReset, bInitialState),
+                                8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 __declspec(dllexport) HANDLE CreateEventA(void* sec, BOOL bManualReset, BOOL bInitialState, const char* name)
@@ -630,21 +619,11 @@ __declspec(dllexport) HANDLE CreateEventA(void* sec, BOOL bManualReset, BOOL bIn
     if (name && name[0] != 0)
     {
         unsigned long long init = (unsigned long long)((bManualReset ? 1 : 0) | (bInitialState ? 2 : 0));
-        long long rv = win32_named_kobj_call(1 /*event*/, name, init, 0);
-        if (rv <= 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return (HANDLE)0;
-        }
-        return (HANDLE)rv;
+        return win32_created_handle(win32_named_kobj_call(1u /*event*/ | WIN32_NAMED_REPORT_EXISTING, name, init, 0),
+                                    5u /* ERROR_ACCESS_DENIED */);
     }
-    long long rv = k32_sync_sys_event_create(bManualReset, bInitialState);
-    if (rv <= 0)
-    {
-        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
-    }
-    return (HANDLE)rv;
+    return win32_created_handle(k32_sync_sys_event_create(bManualReset, bInitialState),
+                                8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 __declspec(dllexport) HANDLE OpenEventA(DWORD dwDesiredAccess, BOOL bInheritHandle, const char* name)
@@ -711,21 +690,10 @@ __declspec(dllexport) HANDLE CreateSemaphoreW(void* sec, long initial, long maxi
     {
         unsigned long long init =
             ((unsigned long long)(unsigned long)initial) | (((unsigned long long)(unsigned long)maximum) << 32);
-        long long rv = win32_named_kobj_call(2 /*sem*/, a_name, init, 0);
-        if (rv <= 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return (HANDLE)0;
-        }
-        return (HANDLE)rv;
+        return win32_created_handle(win32_named_kobj_call(2u /*sem*/ | WIN32_NAMED_REPORT_EXISTING, a_name, init, 0),
+                                    5u /* ERROR_ACCESS_DENIED */);
     }
-    long long rv = k32_sync_sys_sem_create(initial, maximum);
-    if (rv <= 0)
-    {
-        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
-    }
-    return (HANDLE)rv;
+    return win32_created_handle(k32_sync_sys_sem_create(initial, maximum), 8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 __declspec(dllexport) HANDLE CreateSemaphoreA(void* sec, long initial, long maximum, const char* name)
@@ -735,21 +703,10 @@ __declspec(dllexport) HANDLE CreateSemaphoreA(void* sec, long initial, long maxi
     {
         unsigned long long init =
             ((unsigned long long)(unsigned long)initial) | (((unsigned long long)(unsigned long)maximum) << 32);
-        long long rv = win32_named_kobj_call(2 /*sem*/, name, init, 0);
-        if (rv <= 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return (HANDLE)0;
-        }
-        return (HANDLE)rv;
+        return win32_created_handle(win32_named_kobj_call(2u /*sem*/ | WIN32_NAMED_REPORT_EXISTING, name, init, 0),
+                                    5u /* ERROR_ACCESS_DENIED */);
     }
-    long long rv = k32_sync_sys_sem_create(initial, maximum);
-    if (rv <= 0)
-    {
-        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
-    }
-    return (HANDLE)rv;
+    return win32_created_handle(k32_sync_sys_sem_create(initial, maximum), 8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 __declspec(dllexport) HANDLE OpenSemaphoreA(DWORD dwDesiredAccess, BOOL bInheritHandle, const char* name)
@@ -819,9 +776,10 @@ __declspec(dllexport) BOOL ReleaseSemaphore(HANDLE h, long releaseCount, long* l
  * WaitForSingleObject — dispatch by opaque handle type tag
  *
  * Mutex low tag (0x201..0x23F)     -> SYS_MUTEX_WAIT (26)
- * Event low tag (0x301..0x33F)     -> SYS_EVENT_WAIT (33)
+ * Event low tag (0x302..0x37E)     -> SYS_EVENT_WAIT (33)
  * Semaphore low tag (0x501..0x53F) -> SYS_SEM_WAIT (53)
  * Thread (0x400..0x43F)   -> SYS_THREAD_WAIT (54)
+ * Process, foreign thread, -1, -2 -> SYS_WAIT_MULTI (48)
  * Anything else            -> WAIT_OBJECT_0 (0) — pseudo-signal
  *                             (matches the flat-stub fallback)
  *
@@ -839,13 +797,54 @@ __declspec(dllexport) BOOL ReleaseSemaphore(HANDLE h, long releaseCount, long* l
 
 static int duet_is_kobject_handle(unsigned long long handle, unsigned tag_base)
 {
+    /* Event handles take two values per slot: bit 0 stays clear for the
+     * OVERLAPPED.hEvent tag (kHandleEventTagBase in the kernel). */
+    const unsigned span = WIN32_HANDLE_CAP_PER_TYPE * (tag_base == 0x300u ? 2u : 1u);
     unsigned low_tag;
     unsigned generation;
     if (handle == 0 || handle > DUET_KOBJECT_POSITIVE_MAX)
         return 0;
     low_tag = (unsigned)handle & DUET_KOBJECT_TAG_MASK;
     generation = (unsigned)handle >> 12;
-    return generation != 0 && low_tag > tag_base && low_tag < tag_base + WIN32_HANDLE_CAP_PER_TYPE;
+    return generation != 0 && low_tag > tag_base && low_tag < tag_base + span;
+}
+
+#define ERROR_INVALID_HANDLE_ 6UL
+#define WAIT_FAILED_ 0xFFFFFFFFu
+#define WAIT_MODE_ALERTABLE_ 0x40000000u /* kWaitModeAlertable in kernel wait_syscall.h */
+
+/* SYS_WAIT_MULTI (48). `mode` is 0 (any), 1 (all) or WAIT_MODE_ALERTABLE_
+ * with bit 0 for all. */
+#ifndef DUETOS_K32_SYNC_HOST_TEST
+static DWORD k32_sys_wait_multi(DWORD count, const HANDLE* handles, unsigned mode, DWORD timeout_ms)
+{
+    long long rv;
+    register long long r10_reg __asm__("r10") = (long long)(unsigned long long)timeout_ms;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)48), "D"((long long)(unsigned long long)count), "S"((long long)(UINT_PTR)handles),
+                       "d"((long long)(unsigned long long)mode), "r"(r10_reg)
+                     : "memory");
+    return (DWORD)rv;
+}
+#endif
+
+/* Process handles (0x700 band, generation-tagged), handles to threads of
+ * other processes (0x800 band) and the GetCurrentProcess / GetCurrentThread
+ * pseudo-handles have no single-object wait syscall. */
+static int duet_is_multi_only_handle(unsigned long long handle)
+{
+    return handle == ~0ULL || handle == ~1ULL || duet_is_process_handle(handle) ||
+           duet_is_foreign_thread_handle(handle);
+}
+
+/* True when WaitForSingleObject really waits on `handle` and does not
+ * report it as signaled without asking the kernel. */
+static int duet_is_waitable_handle(unsigned long long handle)
+{
+    return duet_is_kobject_handle(handle, 0x200u) || duet_is_kobject_handle(handle, 0x300u) ||
+           duet_is_kobject_handle(handle, 0x500u) || (handle >= 0x400 && handle < 0x400 + WIN32_HANDLE_CAP_PER_TYPE) ||
+           duet_is_multi_only_handle(handle);
 }
 
 __declspec(dllexport) DWORD WaitForSingleObject(HANDLE h, DWORD timeout_ms)
@@ -853,6 +852,11 @@ __declspec(dllexport) DWORD WaitForSingleObject(HANDLE h, DWORD timeout_ms)
     unsigned long long handle = (unsigned long long)h;
     long long rv;
     long long syscall_num;
+    if (handle == 0)
+    {
+        SetLastError((DWORD)ERROR_INVALID_HANDLE_);
+        return WAIT_FAILED_;
+    }
     if (duet_is_kobject_handle(handle, 0x200u))
         syscall_num = 26; /* SYS_MUTEX_WAIT */
     else if (duet_is_kobject_handle(handle, 0x300u))
@@ -861,12 +865,24 @@ __declspec(dllexport) DWORD WaitForSingleObject(HANDLE h, DWORD timeout_ms)
         syscall_num = 53; /* SYS_SEM_WAIT */
     else if (handle >= 0x400 && handle < 0x400 + WIN32_HANDLE_CAP_PER_TYPE)
         syscall_num = 54; /* SYS_THREAD_WAIT */
+    else if (duet_is_multi_only_handle(handle))
+    {
+        const DWORD multi_rv = k32_sys_wait_multi(1u, &h, 0u, timeout_ms);
+        if (multi_rv == WAIT_FAILED_)
+            SetLastError((DWORD)ERROR_INVALID_HANDLE_);
+        return multi_rv;
+    }
     else
-        return WAIT_OBJECT_0; /* Unknown handle — pseudo-signal. */
+        /* GAP: file, console, pipe, job and IOCP handles report signaled at
+         * once without asking the kernel — revisit when each gains a wait
+         * object. */
+        return WAIT_OBJECT_0;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"(syscall_num), "D"((long long)h), "S"((long long)timeout_ms)
                      : "memory");
+    if ((DWORD)rv == WAIT_FAILED_)
+        SetLastError((DWORD)ERROR_INVALID_HANDLE_);
     return (DWORD)rv;
 }
 
@@ -891,7 +907,6 @@ __declspec(dllexport) DWORD WaitForSingleObject(HANDLE h, DWORD timeout_ms)
 #define WAIT_IO_COMPLETION 0xC0u
 #define STATUS_USER_APC_ 0x000000C0UL
 #define STATUS_ALERTED_ 0x00000101UL
-#define ERROR_INVALID_HANDLE_ 6UL
 #define WIN32_APC_QUEUE_SLOTS 16
 
 typedef void(__stdcall* PAPCFUNC)(unsigned long long ulData);
@@ -975,6 +990,16 @@ static int win32_apc_overflow_pop(DWORD self_tid, PAPCFUNC* out_pfn, unsigned lo
             break;
         }
     }
+    win32_apc_unlock();
+    return found;
+}
+
+static int win32_apc_overflow_pending(DWORD self_tid)
+{
+    int found = 0;
+    win32_apc_lock();
+    for (int i = 0; i < WIN32_APC_QUEUE_SLOTS && !found; ++i)
+        found = g_apc_queue[i].in_use && g_apc_queue[i].target_tid == self_tid;
     win32_apc_unlock();
     return found;
 }
@@ -1099,8 +1124,6 @@ static unsigned int win32_drain_apc_queue(void)
 /* Cross-TU internal helpers for kernel32.c / alertable wait consolidation. */
 unsigned int kernel32_drain_user_apcs(void);
 NTSTATUS kernel32_test_alert(void);
-extern __declspec(dllexport) DWORD WaitForMultipleObjects(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
-                                                          DWORD dwMilliseconds);
 DWORD kernel32_wait_multiple_objects_ex(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll, DWORD dwMilliseconds,
                                         BOOL bAlertable);
 
@@ -1131,156 +1154,94 @@ NTSTATUS kernel32_test_alert(void)
     return (NTSTATUS)STATUS_SUCCESS;
 }
 
+/* Alertable wait on `count` objects, or a plain alertable sleep when count is
+ * 0. The kernel blocks once and wakes for an object, an APC or the deadline;
+ * there is no slicing. An object that is already signaled wins over a pending
+ * APC, as on NT, and the APC stays queued for the next alertable wait. */
+static DWORD win32_wait_alertable(DWORD count, const HANDLE* handles, int wait_all, DWORD timeout_ms)
+{
+    const unsigned mode = WAIT_MODE_ALERTABLE_ | (wait_all ? 1u : 0u);
+    const DWORD self_tid = (DWORD)syscall_get_tid();
+    const ULONGLONG start = GetTickCount64();
+    DWORD remaining = timeout_ms;
+    for (;;)
+    {
+        /* APCs in this DLL's overflow queue are invisible to the kernel, so
+         * with one pending only test the objects. */
+        const int overflow = win32_apc_overflow_pending(self_tid);
+        const DWORD rv = k32_sys_wait_multi(count, handles, mode, overflow ? 0u : remaining);
+        if (rv == WAIT_IO_COMPLETION || (overflow && rv == WAIT_TIMEOUT))
+        {
+            if (win32_drain_apc_queue() > 0u)
+                return WAIT_IO_COMPLETION;
+        }
+        else if (rv != (DWORD)STATUS_ALERTED_)
+        {
+            return rv;
+        }
+        /* NtAlertThread does not end a Win32 wait: go on with what is left. */
+        if (timeout_ms != 0xFFFFFFFFu)
+        {
+            const ULONGLONG spent = GetTickCount64() - start;
+            remaining = spent >= timeout_ms ? 0u : timeout_ms - (DWORD)spent;
+        }
+    }
+}
+
+/* Why SYS_WAIT_MULTI refused the call. */
+static DWORD win32_wait_multiple_error(DWORD count, const HANDLE* handles, int wait_all)
+{
+    if (count == 0u || count > 64u || handles == (const HANDLE*)0)
+        return (DWORD)ERROR_INVALID_PARAMETER;
+    for (DWORD i = 1; wait_all && i < count; ++i)
+        for (DWORD j = 0; j < i; ++j)
+            if (handles[i] == handles[j])
+                return (DWORD)ERROR_INVALID_PARAMETER;
+    return (DWORD)ERROR_INVALID_HANDLE_;
+}
+
 DWORD kernel32_wait_multiple_objects_ex(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll, DWORD dwMilliseconds,
                                         BOOL bAlertable)
 {
-    if (!bAlertable || nCount == 0u || lpHandles == (const HANDLE*)0)
-        return WaitForMultipleObjects(nCount, lpHandles, bWaitAll, dwMilliseconds);
-    if (win32_drain_apc_queue() > 0u)
-        return WAIT_IO_COMPLETION;
-    if (dwMilliseconds == 0u)
-    {
-        DWORD rv = WaitForMultipleObjects(nCount, lpHandles, bWaitAll, 0u);
-        if (rv != WAIT_TIMEOUT)
-            return rv;
-        if (win32_drain_apc_queue() > 0u)
-            return WAIT_IO_COMPLETION;
-        return WAIT_TIMEOUT;
-    }
-    DWORD remaining = dwMilliseconds;
-    const DWORD kSliceMs = 10u;
-    for (;;)
-    {
-        DWORD chunk = kSliceMs;
-        if (dwMilliseconds != 0xFFFFFFFFu)
-        {
-            if (remaining == 0u)
-                return WAIT_TIMEOUT;
-            if (remaining < kSliceMs)
-                chunk = remaining;
-        }
-        DWORD rv = WaitForMultipleObjects(nCount, lpHandles, bWaitAll, chunk);
-        if (rv != WAIT_TIMEOUT)
-            return rv;
-        if (win32_drain_apc_queue() > 0u)
-            return WAIT_IO_COMPLETION;
-        if (dwMilliseconds != 0xFFFFFFFFu)
-        {
-            if (remaining <= chunk)
-                remaining = 0u;
-            else
-                remaining -= chunk;
-        }
-    }
+    const int wait_all = bWaitAll != 0;
+    DWORD rv = WAIT_FAILED_;
+    if (nCount != 0u && lpHandles != (const HANDLE*)0)
+        rv = bAlertable ? win32_wait_alertable(nCount, lpHandles, wait_all, dwMilliseconds)
+                        : k32_sys_wait_multi(nCount, lpHandles, wait_all ? 1u : 0u, dwMilliseconds);
+    if (rv == WAIT_FAILED_)
+        SetLastError(win32_wait_multiple_error(nCount, lpHandles, wait_all));
+    return rv;
 }
 
 __declspec(dllexport) DWORD WaitForSingleObjectEx(HANDLE h, DWORD timeout_ms, BOOL bAlertable)
 {
-    if (!bAlertable)
+    if (!bAlertable || !duet_is_waitable_handle((unsigned long long)h))
         return WaitForSingleObject(h, timeout_ms);
-    /* Alertable: drain any already-queued user APCs first; for timeout_ms == 0
-     * still poll the target handle once before reporting WAIT_TIMEOUT so a
-     * signaled handle is never missed. Longer/INFINITE waits chunk into 10ms
-     * slices so peer-queued APCs break the wait promptly. */
-    if (win32_drain_apc_queue() > 0u)
-        return WAIT_IO_COMPLETION;
-    if (timeout_ms == 0u)
-    {
-        DWORD rv = WaitForSingleObject(h, 0u);
-        if (rv != WAIT_TIMEOUT)
-            return rv;
-        if (win32_drain_apc_queue() > 0u)
-            return WAIT_IO_COMPLETION;
-        return WAIT_TIMEOUT;
-    }
-    DWORD remaining = timeout_ms;
-    const DWORD kSliceMs = 10u;
-    for (;;)
-    {
-        DWORD chunk = kSliceMs;
-        if (timeout_ms != 0xFFFFFFFFu)
-        {
-            if (remaining == 0u)
-                return WAIT_TIMEOUT;
-            if (remaining < kSliceMs)
-                chunk = remaining;
-        }
-        DWORD rv = WaitForSingleObject(h, chunk);
-        if (rv != WAIT_TIMEOUT)
-            return rv; /* signaled / abandoned / failed */
-        if (win32_drain_apc_queue() > 0u)
-            return WAIT_IO_COMPLETION;
-        if (timeout_ms != 0xFFFFFFFFu)
-        {
-            if (remaining <= chunk)
-                remaining = 0u;
-            else
-                remaining -= chunk;
-        }
-    }
+    const DWORD rv = win32_wait_alertable(1u, &h, 0, timeout_ms);
+    if (rv == WAIT_FAILED_)
+        SetLastError((DWORD)ERROR_INVALID_HANDLE_);
+    return rv;
 }
 
-/* SleepEx(dwMilliseconds, bAlertable) — alertable variant of Sleep.
- * If bAlertable=TRUE and APCs are pending, fire them in FIFO order and return
- * WAIT_IO_COMPLETION (0xC0); otherwise sleep the requested duration.
- *
- * Cross-thread APC delivery: when alertable, the sleep is chunked into 10ms
- * slices so an APC queued from a same-process peer thread via SYS_QUEUE_USER_APC
- * is observed within one slice. SleepEx(0, TRUE) drains pending APCs, yields
- * via SYS_SLEEP_MS(0), and re-drains before returning 0. */
+/* SleepEx(dwMilliseconds, bAlertable) - alertable variant of Sleep. Pending
+ * APCs run in FIFO order and end the sleep with WAIT_IO_COMPLETION (0xC0); an
+ * APC queued by another thread wakes it at once. SleepEx(0, TRUE) drains,
+ * yields via SYS_SLEEP_MS(0), and drains again before returning 0. */
 __declspec(dllexport) DWORD SleepEx(DWORD dwMilliseconds, BOOL bAlertable)
 {
+    if (bAlertable && dwMilliseconds != 0u)
+        return win32_wait_alertable(0u, (const HANDLE*)0, 0, dwMilliseconds) == WAIT_IO_COMPLETION ? WAIT_IO_COMPLETION
+                                                                                                   : 0u;
     if (bAlertable && win32_drain_apc_queue() > 0u)
         return WAIT_IO_COMPLETION;
-    if (!bAlertable)
-    {
-        /* Non-alertable Sleep — single SYS_SLEEP_MS syscall. */
-        long long discard;
-        __asm__ volatile("int $0x80"
-                         : "=a"(discard)
-                         : "a"((long long)19) /* SYS_SLEEP_MS */, "D"((long long)dwMilliseconds)
-                         : "memory");
-        return 0;
-    }
-    if (dwMilliseconds == 0u)
-    {
-        long long discard;
-        __asm__ volatile("int $0x80"
-                         : "=a"(discard)
-                         : "a"((long long)19) /* SYS_SLEEP_MS */, "D"((long long)0)
-                         : "memory");
-        if (win32_drain_apc_queue() > 0u)
-            return WAIT_IO_COMPLETION;
-        return 0;
-    }
-    /* Alertable: chunk into 10ms slices, polling the APC queue
-     * between each. INFINITE (0xFFFFFFFF) loops until an APC fires.
-     * After the last partial slice expires, return 0 (timeout) as
-     * the contract requires. */
-    DWORD remaining = dwMilliseconds;
-    const DWORD kSliceMs = 10u;
-    for (;;)
-    {
-        if (win32_drain_apc_queue() > 0u)
-            return WAIT_IO_COMPLETION;
-        if (remaining == 0u && dwMilliseconds != 0xFFFFFFFFu)
-            return 0;
-        DWORD chunk = kSliceMs;
-        if (dwMilliseconds != 0xFFFFFFFFu && remaining < kSliceMs)
-            chunk = remaining;
-        long long discard;
-        __asm__ volatile("int $0x80"
-                         : "=a"(discard)
-                         : "a"((long long)19) /* SYS_SLEEP_MS */, "D"((long long)chunk)
-                         : "memory");
-        if (dwMilliseconds != 0xFFFFFFFFu)
-        {
-            if (remaining <= chunk)
-                remaining = 0u;
-            else
-                remaining -= chunk;
-        }
-    }
+    long long discard;
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)19) /* SYS_SLEEP_MS */, "D"((long long)dwMilliseconds)
+                     : "memory");
+    if (bAlertable && win32_drain_apc_queue() > 0u)
+        return WAIT_IO_COMPLETION;
+    return 0;
 }
 
 /* ------------------------------------------------------------------
@@ -1763,9 +1724,8 @@ __declspec(dllexport) BOOL InitOnceComplete(void* InitOnce, unsigned long dwFlag
  * SYS_THREAD_EXIT_CODE = 55 (rdi=handle) -> exit code
  * SYS_EXIT = 0 (rdi=code, [[noreturn]])
  *
- * ResumeThread is registered as kOffReturnZero in the flat
- * stubs (we don't pause threads at create time today, so
- * Resume is a no-op). Same here.
+ * CreateThread never creates a suspended thread, so ResumeThread only
+ * reaches the kernel for the 0x800 band (spawned children).
  * ------------------------------------------------------------------ */
 
 typedef DWORD (*ThreadStartFn)(void*);
@@ -1866,12 +1826,36 @@ __declspec(dllexport) HANDLE CreateThread(void* lpThreadAttributes, SIZE_T dwSta
     return (HANDLE)rv;
 }
 
+#ifndef DUETOS_K32_SYNC_HOST_TEST
+static long long k32_sync_sys_thread_resume(unsigned long long handle)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)136), /* SYS_THREAD_RESUME */
+                       "D"((long long)handle)
+                     : "memory");
+    return rv;
+}
+#endif
+
 __declspec(dllexport) DWORD ResumeThread(HANDLE hThread)
 {
-    (void)hThread;
-    /* No suspended-thread state in v0 — every CreateThread runs
-     * immediately. Return 0 (= "thread was not previously
-     * suspended"), matching the flat stub's behaviour. */
+    const unsigned long long handle = (unsigned long long)hThread;
+    /* The 0x800 band holds threads of other processes, including the primary
+     * thread CreateProcess(CREATE_SUSPENDED) returns. */
+    if (duet_is_foreign_thread_handle(handle))
+    {
+        const long long previous = k32_sync_sys_thread_resume(handle);
+        if (previous < 0)
+        {
+            SetLastError(5u /* ERROR_ACCESS_DENIED */);
+            return 0xFFFFFFFFu;
+        }
+        return (DWORD)previous;
+    }
+    /* Local threads are never created suspended in v0, so there is nothing to
+     * resume: report "was not suspended". */
     return 0;
 }
 
@@ -2633,25 +2617,22 @@ __declspec(dllexport) void GetSystemTimePreciseAsFileTime(long long* lpSystemTim
     GetSystemTimeAsFileTime(lpSystemTimeAsFileTime);
 }
 
+static long long k32_sys_mem_status(void* status)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)47) /* SYS_MEM_STATUS */, "D"(status) : "memory");
+    return rv;
+}
+
+/* The kernel fills the whole MEMORYSTATUSEX from its frame counters, or
+ * leaves the buffer alone and fails. */
 __declspec(dllexport) BOOL GlobalMemoryStatusEx(void* lpBuffer)
 {
-    if (!lpBuffer)
-        return 0;
-    unsigned char* b = (unsigned char*)lpBuffer;
-    DWORD sz = *(DWORD*)b;
-    if (sz < 64u)
+    if (!lpBuffer || *(const DWORD*)lpBuffer != 64u /* sizeof(MEMORYSTATUSEX) */ || k32_sys_mem_status(lpBuffer) != 0)
     {
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    *(DWORD*)(b + 4) = 20u;                                     /* dwMemoryLoad */
-    *(ULONGLONG*)(b + 8) = 4ULL * 1024ULL * 1024ULL * 1024ULL;  /* ullTotalPhys = 4 GiB */
-    *(ULONGLONG*)(b + 16) = 3ULL * 1024ULL * 1024ULL * 1024ULL; /* ullAvailPhys = 3 GiB */
-    *(ULONGLONG*)(b + 24) = 4ULL * 1024ULL * 1024ULL * 1024ULL; /* ullTotalPageFile */
-    *(ULONGLONG*)(b + 32) = 3ULL * 1024ULL * 1024ULL * 1024ULL; /* ullAvailPageFile */
-    *(ULONGLONG*)(b + 40) = 128ULL * 1024ULL * 1024ULL * 1024ULL;
-    *(ULONGLONG*)(b + 48) = 127ULL * 1024ULL * 1024ULL * 1024ULL;
-    *(ULONGLONG*)(b + 56) = 0ULL;
     return 1;
 }
 

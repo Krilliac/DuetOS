@@ -171,6 +171,9 @@ struct Interp
     JsValue pendingThrow;
     bool hasPendingThrow = false;
 
+    // Items handled by engine loops since the last whole step (0..63).
+    u32 bulkItems = 0;
+
     Interp(Arena& a, ConsoleBuf& c) : arena(a), console(c), global(nullptr) {}
 
     bool Tick()
@@ -180,6 +183,105 @@ struct Interp
         --stepBudget;
         return true;
     }
+
+    // Charge work an engine loop does on behalf of the page: 1 step per 64
+    // items, remainder carried over, so a script cannot buy a long scan for
+    // the price of one call. Returns false when the budget is spent. The
+    // budget saturates at 0, so a caller whose single pass is short may ignore
+    // the result: the next Tick() raises the Timeout.
+    bool ChargeBulk(u64 items)
+    {
+        const u64 total = items + bulkItems;
+        bulkItems = static_cast<u32>(total & 63u);
+        const u64 steps = total / 64u;
+        stepBudget = steps < stepBudget ? stepBudget - steps : 0;
+        return stepBudget != 0;
+    }
+};
+
+// Bytes of string scan or arena growth that count as one ChargeBulk item.
+inline constexpr u32 kBulkBytesPerItem = 8;
+
+// Property maps are linear chunk chains. Ordinary lookups stay free: one
+// operation is charged for slots once it has looked at more than this many
+// along the whole prototype chain, and for key bytes from kFreeKeyBytes on.
+inline constexpr u32 kFreePropScan = 256;
+inline constexpr u32 kFreeKeyBytes = 64;
+
+// Meters the lookups of one operation and charges them when it goes out of
+// scope. Pass it as the `work` argument; for a single lookup a temporary does
+// (`ObjHas(o, k, n, PropMeter(I))`).
+class PropMeter
+{
+  public:
+    enum Mode : u8
+    {
+        kSlotsAndKeys,
+        kKeysOnly, // the caller charges the slots itself
+    };
+    explicit PropMeter(Interp& interp, Mode mode = kSlotsAndKeys) : I(interp), m_mode(mode) {}
+    ~PropMeter()
+    {
+        if (m_mode == kSlotsAndKeys && m_work.slots > kFreePropScan)
+            I.ChargeBulk(m_work.slots);
+        if (m_work.keyBytes >= kFreeKeyBytes)
+            I.ChargeBulk(m_work.keyBytes / kBulkBytesPerItem);
+    }
+    operator PropWork*() { return &m_work; }
+    PropMeter(const PropMeter&) = delete;
+    PropMeter& operator=(const PropMeter&) = delete;
+
+  private:
+    Interp& I;
+    PropWork m_work{};
+    Mode m_mode;
+};
+
+// The same for a variable lookup. GAP: only the bytes of the name count, not
+// the number of names in scope -- revisit with an index over scope names.
+class ScopeMeter : public PropMeter
+{
+  public:
+    explicit ScopeMeter(Interp& interp) : PropMeter(interp, kKeysOnly) {}
+};
+
+// Charges a walk over all own slots of `o` (keys, copy, freeze). Slots of
+// deleted properties stay in the chain, so propCount would be too low.
+inline void ChargeOwnSlots(Interp& I, const JsObject* o)
+{
+    u64 slots = 0;
+    for (const PropChunk* c = o ? o->head : nullptr; c; c = c->next)
+        slots += PropChunk::kSlots;
+    I.ChargeBulk(slots);
+}
+
+// True when `target` is `from` or on its prototype chain; one item per link.
+inline bool ProtoChainHas(Interp& I, const JsObject* from, const JsObject* target)
+{
+    u64 links = 0;
+    const JsObject* cur = from;
+    for (; cur && cur != target; cur = cur->proto)
+        ++links;
+    I.ChargeBulk(links);
+    return cur != nullptr;
+}
+
+// Charges the JS-arena bytes a native call or a host hook leaves behind. Every
+// builtin that copies, slices, enumerates or serialises allocates its result,
+// so this one guard at the dispatch point meters them all.
+struct ArenaWorkGuard
+{
+    Interp& I;
+    const u64 before;
+    explicit ArenaWorkGuard(Interp& interp) : I(interp), before(interp.arena.Used()) {}
+    ~ArenaWorkGuard()
+    {
+        const u64 after = I.arena.Used();
+        if (after > before)
+            I.ChargeBulk((after - before) / kBulkBytesPerItem);
+    }
+    ArenaWorkGuard(const ArenaWorkGuard&) = delete;
+    ArenaWorkGuard& operator=(const ArenaWorkGuard&) = delete;
 };
 
 // Function.prototype.bind payload (JsFunction::nativeCtx of a kFnBound
@@ -190,6 +292,9 @@ struct JsBoundFn
     JsValue thisVal;
     JsValue* args;
     u32 argc;
+    // ECMA-262 20.2.3.2: max(0, target length - bound arguments), computed
+    // once when bind() runs so that reading it never walks the chain.
+    i64 length;
 };
 
 // ---- iteration protocol (builtins.cpp) ----
@@ -314,9 +419,17 @@ JsString* ToJsString(Interp& I, const JsValue& v);
 u32 ValueToChars(const JsValue& v, char* out, u32 cap);
 // Allocate an arena JsString from raw chars.
 JsString* MakeString(Arena& a, const char* s, u32 n);
+// The same as a String value, or OutOfMemory. Use this wherever the result
+// becomes a JsValue: consumers rely on a String value having a string.
+Result<JsValue> MakeStrVal(Arena& a, const char* s, u32 n);
 
-// Strict (===) and loose (==) equality.
-bool StrictEquals(const JsValue& a, const JsValue& b);
+// Strict (===) and loose (==) equality. Both charge the string bytes they
+// compare, so no caller can compare long strings for free. The form without an
+// Interp charges nothing: `looked` receives how many bytes the caller owes.
+bool StrictEquals(Interp& I, const JsValue& a, const JsValue& b);
+bool StrictEquals(const JsValue& a, const JsValue& b, u32* looked);
+// Ordering as CompareStringsUtf16, charged the same way.
+int CompareStringsCharged(Interp& I, const JsString* a, const JsString* b);
 bool LooseEquals(Interp& I, const JsValue& a, const JsValue& b);
 Result<bool> LooseEqualsResult(Interp& I, const JsValue& a, const JsValue& b);
 

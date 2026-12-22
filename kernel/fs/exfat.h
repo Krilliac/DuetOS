@@ -48,8 +48,8 @@
  *     dirent set across arbitrary sector and cluster boundaries with
  *     exact SetChecksum and NameHash.
  *   - Offset-aware file read (`ExfatReadAt`), mirroring
- *     `fat32::Fat32ReadAt`. This is the read-dispatch entry point the
- *     VFS mount tier (`VfsBackend::Exfat`, fs/vfs.h) drives. Both
+ *     `fat32::Fat32ReadAt`. The VFS mount tier (`VfsBackend::Exfat`,
+ *     fs/vfs.h) reads through its pinned twin `ExfatReadAtPinned`. Both
  *     DuetOS-owned volumes (adopted via `ExfatProbe`) and explicit
  *     opt-in foreign read-only volumes (`ExfatMountForeignReadOnly` /
  *     `VfsMountForeignExfatReadOnly`, marked `read_only = true` with
@@ -91,6 +91,9 @@ inline constexpr u32 kMaxDirentSetSlots = 32;
 /// Hard bound on clusters traversed in any directory cluster stream
 /// (guards against hostile or cyclic FAT tables; strictly <= kMaxChainClusters).
 inline constexpr u32 kMaxDirClusters = 1024;
+/// The format's limit for one directory in bytes (exFAT specification). A
+/// cluster may be 32 MiB, so the cluster limit alone would allow 32 GiB.
+inline constexpr u64 kMaxDirBytes = 256ull << 20;
 /// Backwards-compatible alias for root-directory cluster traversal cap.
 inline constexpr u32 kMaxRootDirClusters = kMaxDirClusters;
 
@@ -521,6 +524,7 @@ struct DirEntry
 struct Volume
 {
     u32 block_handle;
+    u32 block_generation; // BlockDeviceGeneration at mount; every transfer checks it
     u64 partition_offset_bytes;
     u64 volume_length_sectors;
     u32 fat_offset_sectors;
@@ -582,6 +586,22 @@ bool ExfatForgetVolume(u32 block_handle);
 bool ExfatForgetVolumeAt(u32 index);
 u32 ExfatVolumeCount();
 const Volume* ExfatVolumeByIndex(u32 index);
+
+/// What a caller outside the driver may know of a mounted volume.
+struct VolumeInfo
+{
+    u64 epoch; // ExfatVolumeEpoch of this mount, never 0
+    u32 block_handle;
+    u32 block_generation;
+    u32 first_cluster_of_root;
+    bool read_only;
+};
+
+/// Copy the facts of the volume in slot `index` under one ExfatGuard hold.
+/// `expected_epoch` 0 takes whatever is mounted there now. False when the slot
+/// is empty or holds another mount. Use this and the *Pinned calls instead of
+/// the pointer from ExfatVolumeByIndex, which an unmount clears at any time.
+bool ExfatVolumeInfo(u32 index, u64 expected_epoch, VolumeInfo* out);
 
 /// Mount epoch of registry slot `index` (page-cache / fd identity), or 0 if
 /// the slot is empty. A kernel-wide unique value drawn at every mount
@@ -648,6 +668,9 @@ bool ExfatFindByPath(const Volume* v, const char* rel_path, DirEntry* out_entry)
 /// or corrupt/cyclic directory stream.
 i32 ExfatListDir(const Volume* v, const char* rel_path, DirEntry* out_entries, u32 max_entries);
 
+/// Epoch-pinned `ExfatListDir`: -1 also for a retired slot or a stale epoch.
+i32 ExfatListDirPinned(u32 index, u64 expected_epoch, const char* rel_path, DirEntry* out_entries, u32 max_entries);
+
 /// Epoch-pinned lookup by registry slot index under a single `ExfatGuard`
 /// hold. Validates `index < kMaxVolumes && g_volume_used[index] &&
 /// expected_epoch != 0 && g_volume_epoch[index] == expected_epoch` before
@@ -681,16 +704,15 @@ i64 ExfatReadPathPinned(u32 index, u64 expected_epoch, const char* rel_path, u64
 /// return 0 or a partial byte count, which would read to a caller
 /// exactly like a legitimate EOF or short read instead of the
 /// inconsistent on-disk state it actually is. Read-only — does not
-/// require `BlockDeviceIsWritable` and never mutates the volume. This
-/// is the VFS read-dispatch entry point (see `VfsBackend::Exfat` in
-/// fs/vfs.h); it does not gate on ownership itself because only
-/// DuetOS-owned volumes ever reach the registry `ExfatVolumeByIndex`
-/// serves (see `ExfatVolumeIsDuetOsOwned`).
+/// require `BlockDeviceIsWritable` and never mutates the volume. `v` must
+/// stay mounted across the call: a reader of a VFS node uses
+/// `ExfatReadAtPinned` instead.
 i64 ExfatReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 len);
 
 /// Overwrite `len` bytes at byte offset `offset` inside `e`. NO
 /// size change, NO allocation — `offset + len` MUST be <=
-/// `e->size_bytes`. Full clusters inside the span are written
+/// `e->valid_data_len` (bytes past it were never written and read as zeros;
+/// only an append moves that length). Full clusters inside the span are written
 /// directly; head/tail partial clusters are read-modify-written.
 /// Returns bytes written (== len on success) or -1.
 i64 ExfatWriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void* buf, u64 len);

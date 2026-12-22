@@ -105,6 +105,13 @@
 #                     bus, 00.0). Requires `[iommu] alias bdf=.. for bdf=..
 #                     driver=virtio-rng`, no alias refusal, and (as always in
 #                     strict mode) no DMA fault but the probe's.
+#   IOMMU_ROOT_BUS -- "1" (with IOMMU_STRICT=1): add a second PCI root bus
+#                     (pxb-pcie, bus 0x20) with virtio-balloon behind a root
+#                     port of it; with IOMMU_BRIDGE_ALIAS=1 the pcie-pci-bridge
+#                     hangs off that root too. Requires the kernel to read both
+#                     root buses from ACPI (`[pci] ACPI root buses: .. ..20
+#                     complete=1`) and the devices there to get their domains
+#                     at ids on bus 0x20 or above, none refused.
 #
 # What this script proves:
 #   - DmarInit() actually decodes a real DMAR ACPI table (not just
@@ -143,6 +150,7 @@ FAULT_PROBE="${IOMMU_FAULT_PROBE:-0}"
 MODE="${IOMMU_MODE:-strict}"
 VIRTIO_PLATFORM="${IOMMU_VIRTIO_PLATFORM:-1}"
 BRIDGE_ALIAS="${IOMMU_BRIDGE_ALIAS:-0}"
+ROOT_BUS="${IOMMU_ROOT_BUS:-0}"
 EXPECT_DRIVERS="${IOMMU_EXPECT_DRIVERS:-virtio-blk virtio-net virtio-rng virtio-balloon}"
 EXTRA_DEVICES="${IOMMU_EXTRA_DEVICES:-0}"
 
@@ -334,6 +342,19 @@ if [[ "${STRICT}" == "1" ]]; then
     if [[ "${VIRTIO_PLATFORM}" == "1" ]]; then
         VPLAT=",iommu_platform=on,disable-legacy=on"
     fi
+    ALIAS_BRIDGE_BUS="bus=pcie.0,addr=0x1e"
+    BALLOON_ARGS=(-device "virtio-balloon-pci${VPLAT}")
+    ROOT2_ARGS=()
+    if [[ "${ROOT_BUS}" == "1" ]]; then
+        ALIAS_BRIDGE_BUS="bus=root2port1"
+        BALLOON_ARGS=()
+        ROOT2_ARGS=(
+            -device "pxb-pcie,id=root2,bus=pcie.0,bus_nr=32"
+            -device "pcie-root-port,id=root2port0,bus=root2,chassis=40,slot=0,addr=0x0"
+            -device "pcie-root-port,id=root2port1,bus=root2,chassis=41,slot=1,addr=0x1"
+            -device "virtio-balloon-pci,bus=root2port0${VPLAT}"
+        )
+    fi
     QEMU_DMA_ARGS=(
         -drive "file=${DISK_DIR}/ahci.img,if=none,id=ahcidisk,format=raw"
         -device "ide-hd,drive=ahcidisk,bus=ide.0"
@@ -344,7 +365,7 @@ if [[ "${STRICT}" == "1" ]]; then
         -drive "file=${DISK_DIR}/vblk-scratch.img,if=none,id=vblkdisk,format=raw"
         -device "virtio-blk-pci,drive=vblkdisk${VPLAT}"
         -netdev "user,id=net1" -device "virtio-net-pci,netdev=net1${VPLAT}"
-        -device "virtio-balloon-pci${VPLAT}"
+        ${BALLOON_ARGS[@]+"${BALLOON_ARGS[@]}"}
         # An unconverted class (xHCI 0C/03/30): exercises the legacy-identity
         # row + summary gate below with at least one real device.
         -device "qemu-xhci"
@@ -361,13 +382,17 @@ if [[ "${STRICT}" == "1" ]]; then
         )
         EXPECT_DRIVERS="${EXPECT_DRIVERS} intel-wired virtio-console virtio-input"
     fi
+    if [[ "${BRIDGE_ALIAS}" != "1" ]]; then
+        QEMU_DMA_ARGS+=(-device "virtio-rng-pci${VPLAT}")
+    fi
+    # After every device without a bus=: QEMU would put a later one on the
+    # new root bus, which takes bridges only.
+    QEMU_DMA_ARGS+=(${ROOT2_ARGS[@]+"${ROOT2_ARGS[@]}"})
     if [[ "${BRIDGE_ALIAS}" == "1" ]]; then
         QEMU_DMA_ARGS+=(
-            -device "pcie-pci-bridge,id=aliasbr,bus=pcie.0,addr=0x1e"
+            -device "pcie-pci-bridge,id=aliasbr,${ALIAS_BRIDGE_BUS}"
             -device "virtio-rng-pci,bus=aliasbr,addr=0x1${VPLAT}"
         )
-    else
-        QEMU_DMA_ARGS+=(-device "virtio-rng-pci${VPLAT}")
     fi
 fi
 # The exit status is captured, not discarded: with -no-shutdown the guest
@@ -482,6 +507,19 @@ elif [[ "${STRICT}" == "1" ]]; then
             fail_dp20 "no '[iommu] alias bdf=.. for bdf=.. driver=virtio-rng' line (device behind the pcie-pci-bridge)"
         if grep -qE "\[iommu\] (alias REFUSED|alias domain create FAILED|domain REFUSED)" "${LOG}"; then
             fail_dp20 "a bridge alias attach was refused or failed"
+        fi
+    fi
+    if [[ "${ROOT_BUS}" == "1" ]]; then
+        grep -qE "\[pci\] ACPI root buses: 0x0+ 0x0*20 complete=1" "${LOG}" ||
+            fail_dp20 "no '[pci] ACPI root buses: 0 20 complete=1' line (pxb-pcie root bus not read from ACPI)"
+        grep -qE "\[iommu\] domain bdf=[2-9a-f][0-9a-f]:[0-9a-f.:]+ .*driver=virtio-balloon( |$)" "${LOG}" ||
+            fail_dp20 "virtio-balloon has no domain at an id on the second root bus"
+        if [[ "${BRIDGE_ALIAS}" == "1" ]]; then
+            grep -qE "\[iommu\] alias bdf=[2-9a-f][0-9a-f]:00\.0 for bdf=[0-9a-f:.]+ driver=virtio-rng( |$)" "${LOG}" ||
+                fail_dp20 "virtio-rng's alias id is not on the second root bus"
+        fi
+        if grep -qE "\[iommu\] (alias REFUSED|alias domain create FAILED|domain REFUSED)" "${LOG}"; then
+            fail_dp20 "an attach was refused on a machine with two root buses"
         fi
     fi
     # drivers-misc:amdvi-event-irq: an enabled AMD unit gets an event-log MSI;

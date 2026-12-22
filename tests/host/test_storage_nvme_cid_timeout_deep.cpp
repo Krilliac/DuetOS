@@ -59,6 +59,23 @@ namespace duetos::mm
 {
 using PhysAddr = u64;
 constexpr u64 kPageSize = 4096;
+// Direct DMA from caller pages: whether the buffer translates and whether the
+// controller's IOMMU domain covers it are inputs of the tests.
+struct DmaDevice
+{
+    bool maps_caller_pages;
+};
+u64 g_range_checks = 0;
+bool TryVirtToPhys(uptr virt, PhysAddr* out_phys)
+{
+    *out_phys = virt;
+    return true;
+}
+bool DmaRangeIsMapped(const DmaDevice& dev, PhysAddr, u64)
+{
+    ++g_range_checks;
+    return dev.maps_caller_pages;
+}
 } // namespace duetos::mm
 
 namespace
@@ -75,6 +92,7 @@ std::vector<duetos::u64> g_freed_frames;
 std::vector<const duetos::sched::Mutex*> g_held_elsewhere;
 int g_blocked_on_held = 0;
 int g_wait_blocks = 0; // B21: MSI-X completion sleeps (WaitForCqe)
+void OnSleepTick();    // a driver sleep outside WaitForCqe (defined with the direct-DMA tests)
 bool HeldElsewhere(const duetos::sched::Mutex* m)
 {
     return std::find(g_held_elsewhere.begin(), g_held_elsewhere.end(), m) != g_held_elsewhere.end();
@@ -102,10 +120,16 @@ void MutexUnlock(Mutex*)
 {
     --g_mutex_depth;
 }
-bool WaitQueueBlockTimeout(WaitQueue*, u64)
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeout(WaitQueue*, const u64* sequence, u64 observed, u64)
 {
+    if (*sequence != observed)
+        return WaitQueueBlockResult::SequenceChanged;
     ++g_wait_blocks;
-    return false;
+    return WaitQueueBlockResult::TimedOut;
+}
+void SchedSleepTicks(u64)
+{
+    OnSleepTick();
 }
 } // namespace duetos::sched
 
@@ -174,18 +198,25 @@ struct PciCfgWrite
 };
 std::vector<PciCfgWrite> g_pci_writes;
 duetos::u32 g_pci_cmd = 0x0006u; // MMIO + bus master
+bool g_pci_cmd_stuck = false;    // config writes to Command are ignored
+duetos::u8 g_pci_disk_slot = 0;  // the disk's PCI device number; 0 = as Setup leaves pci_addr
 } // namespace
 
 namespace duetos::drivers::pci
 {
-u32 PciConfigRead32(DeviceAddress, u8 offset)
+// Only the disk's own function answers; any other one is not a bus master.
+u32 PciConfigRead32(DeviceAddress addr, u8 offset)
 {
+    if (addr.device != g_pci_disk_slot)
+        return 0u;
     return offset == 0x04 ? g_pci_cmd : 0u;
 }
-void PciConfigWrite32(DeviceAddress, u8 offset, u32 value)
+void PciConfigWrite32(DeviceAddress addr, u8 offset, u32 value)
 {
+    if (addr.device != g_pci_disk_slot)
+        return;
     g_pci_writes.push_back({offset, value});
-    if (offset == 0x04)
+    if (offset == 0x04 && !g_pci_cmd_stuck)
         g_pci_cmd = value;
 }
 void PciMsixSetEntry(volatile void*, u16, u16, u8 apic_id, u8)
@@ -216,7 +247,16 @@ bool NvmeNoDiskWriteEnabled()
 {
     return false;
 }
+bool g_buffer_is_direct = true;
+bool BlockBufferIsDmaDirect(const void*, u64)
+{
+    return g_buffer_is_direct;
+}
 duetos::u32 g_unregistered_handles = 0;
+u32 BlockDeviceReattach(u32, const BlockDesc&)
+{
+    return kBlockHandleInvalid;
+}
 bool BlockDeviceUnregister(u32)
 {
     ++g_unregistered_handles;
@@ -252,6 +292,8 @@ constexpr u8 kIoOpWrite = 0x01;
 constexpr u8 kIoOpRead = 0x02;
 constexpr u32 kIoBufPages = 16;
 constexpr u32 kIoBufBytes = kIoBufPages * mm::kPageSize;
+constexpr u32 kDirectMaxBytes = 1024u * 1024u;
+constexpr u64 kDmaStopPollTicks = 10;
 constexpr u64 kFallbackPauseBudget = 500ULL * 1000ULL * 1000ULL;
 constexpr u32 kMmioGone = 0xFFFFFFFFu;
 
@@ -297,10 +339,32 @@ struct Queue
     sched::Mutex lock;
 };
 
+struct NvmeNsCookie
+{
+    u32 ctrl_idx;
+    u32 slot_idx;
+    u32 nsid;
+};
+
 struct Controller
 {
     u32 index;
     volatile u8* mmio;
+    u64 cap;
+    u32 version;
+    u32 max_queue_entries;
+    u32 mps_min;
+    u32 mps_max;
+    u16 pci_vendor_id;
+    u16 pci_device_id;
+    bool bar0_is_64bit;
+    NvmeNsCookie ns_cookies[kNvmeMaxNamespaces];
+    NvmeControllerCaps id_caps;
+    NvmeCmbInfo cmb;
+    NvmeQuirkMatch quirks;
+    NvmeSmartLog last_smart;
+    bool id_caps_valid;
+    u32 held_buffers;
     u64 cap_to_ms;
     u32 admin_queue_entries;
     u32 io_queue_entries;
@@ -316,6 +380,7 @@ struct Controller
     u8* io_buf_virt;
     mm::PhysAddr prp_list_phys;
     u64* prp_list_virt;
+    mm::DmaDevice* dma;
     u32 block_handle;
     bool online;
     bool has_pci_addr;
@@ -323,6 +388,7 @@ struct Controller
     sched::Mutex staging_lock;
     sync::SpinLock cq_irq_lock;
     u64 cq_irq_seq;
+    u64 cq_backstop_hits;
     bool io_cq_ready_hint;
     u8 irq_vector;
     sched::WaitQueue cq_wait;
@@ -341,6 +407,8 @@ struct Controller
 };
 
 Controller g_ctrls[1];
+u32 g_ctrl_count = 1;
+bool g_nvme_init_done = true;
 constinit bool g_panic_write_active = false;
 constinit bool g_resume_polled_active = false;
 constinit bool g_panic_write_lock_busy = false;
@@ -529,11 +597,18 @@ mm::PhysAddr AllocZeroedPage()
 // ---- ResumeController dependencies ------------------------------------------
 struct CachedNvmeCtrl
 {
-    u32 unused;
+    volatile u8* mmio;
 };
 CachedNvmeCtrl g_cached_ctrls[1];
 void RestoreCachedBar0(Controller&, const CachedNvmeCtrl&) {}
-void EnablePciBusMaster(pci::DeviceAddress) {}
+void EnablePciDecode(pci::DeviceAddress addr)
+{
+    pci::PciConfigWrite32(addr, 0x04, pci::PciConfigRead32(addr, 0x04) | 0x2u);
+}
+void EnablePciBusMaster(pci::DeviceAddress addr)
+{
+    pci::PciConfigWrite32(addr, 0x04, pci::PciConfigRead32(addr, 0x04) | 0x6u);
+}
 void ZeroFrame(mm::PhysAddr phys)
 {
     ModelZeroFrame(phys);
@@ -613,14 +688,57 @@ void NvmeDmaFree(Controller&, mm::PhysAddr phys, u64)
 }
 #include "nvc_dsm_trim.inc"
 #include "nvc_build_prp.inc"
+#include "storage_io_nvme_rw_entry.inc"
 // DP-11: absent before the fix (NvmeDoIoBounded then never calls it).
 #include "nvc_reclaim_orphan.inc"
 #include "nvc_do_io_bounded.inc"
+#include "storage_io_nvme_direct_phys.inc"
+#include "storage_io_nvme_dma_stopped.inc"
+enum class NvmeDirectResult : u8
+{
+    Done,
+    Failed,
+    DmaMayFollow,
+};
+#include "storage_io_nvme_do_io_direct.inc"
 #include "nvc_do_io.inc"
 #include "nvc_panic_write_chunked.inc"
 #include "nvc_resume_controller.inc"
 #include "nvc_handle_detach.inc"
+
+// ReattachController and the teardown. The steps after the reset are not under
+// test: no queue page is allocated and IDENTIFY fails.
+constexpr u64 kRegCap = 0x00;
+constexpr u32 kAdminQueueEntriesCap = 8;
+constexpr u32 kIoQueueEntriesCap = 64;
+constexpr const char* kNvmeNsNames[kMaxNvmeControllers][kNvmeMaxNamespaces] = {};
+constexpr BlockOps kNvmeBlockOps{};
+bool QueueInit(Controller&, Queue&, u32, u32)
+{
+    return false;
+}
+bool IdentifyController(Controller&)
+{
+    return false;
+}
+bool EnumerateNamespaces(Controller&)
+{
+    return false;
+}
+int g_dma_stops = 0;
+void StopControllerDma(Controller&)
+{
+    ++g_dma_stops;
+}
+void FreeControllerDmaResources(Controller&) {}
+void NvmeDmaDetach(Controller& ctrl)
+{
+    ctrl.dma = nullptr;
+}
+#include "storage_io_nvme_reattach.inc"
+#include "storage_io_nvme_teardown_ctrl.inc"
 } // namespace
+#include "storage_io_nvme_teardown.inc"
 
 // ---- fake controller --------------------------------------------------------
 enum class Mode
@@ -679,6 +797,48 @@ void PostCqe(u32 qid, u16 cid, u32 status_full, u32 dw0)
         g_m.phase[qid] ^= 1u;
 }
 
+// NVMe base spec 2.0 sec 4.1.1: PRP1 may start inside a page (dword aligned);
+// every later entry is a whole page. PRP2 is the second page, or a PRP list
+// when more than two pages are touched. Violations are counted, not executed.
+struct PrpSegment
+{
+    u8* host;
+    u64 bytes;
+};
+u32 g_prp_errors = 0;
+std::vector<PrpSegment> WalkPrps(const SqEntry& sqe, u64 bytes)
+{
+    std::vector<PrpSegment> out;
+    const u64 in_first = mm::kPageSize - (sqe.prp1 & (mm::kPageSize - 1u));
+    if (sqe.prp1 == 0u || (sqe.prp1 & 3u) != 0u)
+    {
+        ++g_prp_errors;
+        return out;
+    }
+    out.push_back({reinterpret_cast<u8*>(sqe.prp1), std::min(in_first, bytes)});
+    u64 left = bytes - out[0].bytes;
+    if (left == 0u)
+        return out;
+    const bool has_list = left > mm::kPageSize;
+    if ((sqe.prp2 & (mm::kPageSize - 1u)) != 0u || sqe.prp2 == 0u || (has_list && left > 512u * mm::kPageSize))
+    {
+        ++g_prp_errors;
+        return {};
+    }
+    for (u32 i = 0; left != 0u; ++i)
+    {
+        const u64 page = has_list ? reinterpret_cast<const u64*>(sqe.prp2)[i] : sqe.prp2;
+        if (page == 0u || (page & (mm::kPageSize - 1u)) != 0u)
+        {
+            ++g_prp_errors;
+            return {};
+        }
+        out.push_back({reinterpret_cast<u8*>(page), std::min<u64>(left, mm::kPageSize)});
+        left -= out.back().bytes;
+    }
+    return out;
+}
+
 void Execute(const Pending& p)
 {
     const u8 op = static_cast<u8>(p.sqe.cdw0 & 0xFFu);
@@ -692,12 +852,16 @@ void Execute(const Pending& p)
             PostCqe(1u, p.cid, 0x80u /* LBA out of range */, 0);
             return;
         }
-        // The staging buffer is contiguous; PRP1 is its identity-mapped base.
-        u8* buf = reinterpret_cast<u8*>(p.sqe.prp1);
-        if (op == kIoOpRead)
-            std::memcpy(buf, g_m.media.data() + lba * g_m.ss, bytes);
-        else
-            std::memcpy(g_m.media.data() + lba * g_m.ss, buf, bytes);
+        u64 done = 0;
+        for (const PrpSegment& seg : WalkPrps(p.sqe, bytes))
+        {
+            u8* media = g_m.media.data() + lba * g_m.ss + done;
+            if (op == kIoOpRead)
+                std::memcpy(seg.host, media, seg.bytes);
+            else
+                std::memcpy(media, seg.host, seg.bytes);
+            done += seg.bytes;
+        }
     }
     PostCqe(p.qid, p.cid, 0u, 0u);
 }
@@ -728,6 +892,7 @@ void HandleAbort(const SqEntry& sqe)
 
 namespace duetos::drivers::storage
 {
+bool g_fault_on_sqe = false; // see TestFaultedElsewhereStillStopsDma
 // B21: the panic-writer owner the controller saw while it ran.
 u32 g_owner_seen_by_model = kNoPanicWriteCpu;
 void ModelTick()
@@ -769,6 +934,12 @@ void ModelTick()
             else
             {
                 g_m.io_seen.push_back(sqe);
+                if (g_fault_on_sqe)
+                {
+                    // Another path quiesces the controller at this moment.
+                    __atomic_store_n(&ctrl.faulted, true, __ATOMIC_SEQ_CST);
+                    Reg32(ctrl, kRegCsts) = Reg32(ctrl, kRegCsts) | kCstsCfs;
+                }
                 if (g_m.late_release)
                 {
                     g_m.late_release = false;
@@ -855,6 +1026,8 @@ alignas(4096) u64 g_prp_list[512];
 alignas(4096) u8 g_buf_a[4096];
 alignas(4096) u8 g_buf_b[4096];
 
+mm::DmaDevice g_dma_dev{};
+
 u8 Pattern(u64 lba, u64 i)
 {
     return static_cast<u8>((lba * 31u + i * 7u + 1u) & 0xFFu);
@@ -916,6 +1089,14 @@ void Setup(u32 ss)
     c.io_buf_phys = reinterpret_cast<u64>(g_io_buf);
     c.prp_list_virt = g_prp_list;
     c.prp_list_phys = reinterpret_cast<u64>(g_prp_list);
+    g_dma_dev.maps_caller_pages = true;
+    c.dma = &g_dma_dev;
+    g_buffer_is_direct = true;
+    g_pci_cmd_stuck = false;
+    g_pci_disk_slot = 0;
+    g_ctrl_count = 1;
+    g_nvme_init_done = true;
+    g_prp_errors = 0;
     c.online = true;
     c.has_pci_addr = false;
     c.ns_count = 1;
@@ -1651,8 +1832,281 @@ void TestB21SuspendRefusesWhileAnyCpuWritesDump()
 }
 } // namespace
 
+// ---- transfers longer than one command, and DMA straight from caller pages --
+namespace
+{
+
+constexpr u32 kMiB = 1024u * 1024u;
+alignas(4096) u8 g_big[kMiB + 2u * 4096u];
+alignas(4096) u8 g_big_expect[kMiB];
+
+void SetupBig(u32 ss)
+{
+    Setup(ss);
+    g_m.media.assign(4u * static_cast<size_t>(kMiB), 0);
+    for (size_t i = 0; i < g_m.media.size(); ++i)
+        g_m.media[i] = static_cast<u8>(i * 11u + (i >> 9) + (i >> 17));
+    std::memset(g_big, 0xEE, sizeof(g_big));
+    C().has_pci_addr = true; // bus mastering can be cleared: direct DMA is allowed
+}
+
+bool PrpInside(const SqEntry& e, const u8* buf, u64 bytes)
+{
+    return e.prp1 >= reinterpret_cast<u64>(buf) && e.prp1 < reinterpret_cast<u64>(buf) + bytes;
+}
+
+// A read or write of `bytes` at `offset` into the buffer moves exactly the
+// right bytes and nothing around them.
+void RoundTrip(u32 ss, u32 bytes, u32 offset, u32 max_commands, bool expect_direct)
+{
+    u8* buf = g_big + offset;
+    EXPECT_EQ(TDoIo(false, 3, bytes / ss, buf), 0);
+    EXPECT_EQ(std::memcmp(buf, g_m.media.data() + 3u * ss, bytes), 0);
+    EXPECT_TRUE(offset == 0u || g_big[offset - 1u] == 0xEEu);
+    EXPECT_EQ(g_big[offset + bytes], 0xEEu);
+    EXPECT_FALSE(g_m.io_seen.empty());
+    EXPECT_TRUE(g_m.io_seen.size() <= max_commands);
+    for (const SqEntry& e : g_m.io_seen)
+        EXPECT_EQ(PrpInside(e, buf, bytes), expect_direct);
+
+    for (u32 i = 0; i < bytes; ++i)
+        g_big_expect[i] = buf[i] = static_cast<u8>(i * 5u + (i >> 8) + 1u);
+    g_m.io_seen.clear();
+    EXPECT_EQ(TDoIo(true, 9, bytes / ss, buf), 0);
+    EXPECT_EQ(std::memcmp(g_m.media.data() + 9u * ss, g_big_expect, bytes), 0);
+    EXPECT_TRUE(g_m.io_seen.size() <= max_commands);
+    EXPECT_EQ(g_prp_errors, 0u);
+    EXPECT_EQ(g_mutex_depth, 0);
+    EXPECT_EQ(g_nvme_in_flight, 0u);
+}
+
+// Any length works, also when the buffer has to be staged (64 KiB per command).
+void TestLongTransferIsSplit()
+{
+    SetupBig(512);
+    g_buffer_is_direct = false;
+    RoundTrip(512, 256u * 1024u, 0, 4, false);
+    SetupBig(4096);
+    g_buffer_is_direct = false;
+    RoundTrip(4096, 256u * 1024u, 0, 4, false);
+    SetupBig(512);
+    C().mdts_max_bytes = 8192; // a small MDTS splits further, never fails
+    RoundTrip(512, 65u * 512u, 0, 5, true);
+}
+
+// The PRPs name the caller's pages: aligned, inside a page, one, two and many pages.
+void TestDirectPrps()
+{
+    const u32 sizes[] = {512u, 4096u, 8192u, 12288u, 65536u, 65536u + 512u, kMiB};
+    const u32 offsets[] = {0u, 4u, 512u, 4092u};
+    for (const u32 bytes : sizes)
+    {
+        for (const u32 offset : offsets)
+        {
+            SetupBig(512);
+            RoundTrip(512, bytes, offset, 1, true);
+        }
+    }
+    SetupBig(4096);
+    RoundTrip(4096, kMiB, 0, 1, true);
+}
+
+// Whatever the controller must not or cannot reach is staged instead.
+void TestUnfitBuffersAreStaged()
+{
+    SetupBig(512);
+    g_dma_dev.maps_caller_pages = false; // isolated IOMMU domain
+    RoundTrip(512, 65536u, 0, 1, false);
+    SetupBig(512);
+    RoundTrip(512, 8192u, 2, 1, false); // not dword aligned
+    SetupBig(512);
+    C().has_pci_addr = false; // no way to cut bus mastering if a command hangs
+    RoundTrip(512, 65536u, 0, 1, false);
+}
+
+// The device writes its answer long after the driver gave up.
+bool LateDeviceWrite()
+{
+    if ((g_pci_cmd & 0x4u) == 0u)
+        return false;
+    for (const Pending& p : g_m.pending)
+    {
+        if (p.qid == 1u)
+        {
+            Execute(p);
+            return true;
+        }
+    }
+    return false;
+}
+
+int g_sleeps = 0;
+int g_stop_after_sleeps = 0;
+int g_locks_held_in_sleep = 0;
+u32 g_in_flight_in_sleep = 0;
+
+// After a failed direct transfer the caller owns its pages again: nothing may
+// write to them, whichever way the command was reclaimed.
+void TestNoDmaAfterTimeoutReturns()
+{
+    // Abort works.
+    SetupBig(512);
+    g_m.io_mode = Mode::Hold;
+    EXPECT_EQ(TDoIo(false, 3, 128, g_big), -1);
+    EXPECT_FALSE(LateDeviceWrite());
+    EXPECT_EQ(g_big[0], 0xEEu);
+    EXPECT_TRUE(C().online);
+
+    // Abort refused, the reset works.
+    SetupBig(512);
+    g_m.io_mode = Mode::Hold;
+    g_m.honor_abort = false;
+    EXPECT_EQ(TDoIo(false, 3, 128, g_big), -1);
+    EXPECT_FALSE(LateDeviceWrite());
+    EXPECT_EQ(g_big[0], 0xEEu);
+
+    // Neither works: bus mastering is cut.
+    SetupBig(512);
+    g_m.io_mode = Mode::Hold;
+    g_m.honor_abort = false;
+    g_m.ready_drops = false;
+    EXPECT_EQ(TDoIo(false, 3, 128, g_big), -1);
+    EXPECT_FALSE(LateDeviceWrite());
+    EXPECT_EQ(g_big[0], 0xEEu);
+}
+
+// ...and it stays that way when the hotplug poll tries to bring the disk back:
+// bus mastering returns only after the reset is confirmed.
+void TestReattachWaitsForTheResetBeforeDma()
+{
+    SetupBig(512);
+    Reg32(C(), 0x00) = 63u; // CAP.MQES
+    Reg32(C(), 0x04) = 0u;  // CAP: DSTRD 0, 4 KiB pages
+    g_m.io_mode = Mode::Hold;
+    g_m.honor_abort = false;
+    g_m.ready_drops = false;
+    EXPECT_EQ(TDoIo(false, 3, 128, g_big), -1);
+    EXPECT_FALSE(ReattachController(C()));
+    EXPECT_FALSE(LateDeviceWrite());
+    EXPECT_EQ(g_big[0], 0xEEu);
+    // The reset completes late: now DMA may be on again.
+    g_m.pending.clear();
+    Reg32(C(), kRegCsts) = 0u;
+    EXPECT_FALSE(ReattachController(C())); // no queue pages in this model
+    EXPECT_NE(g_pci_cmd & 0x4u, 0u);
+}
+
+// Another command's fault already marked the controller faulted, but its reset
+// has not taken effect: this transfer must not trust that alone.
+void TestFaultedElsewhereStillStopsDma()
+{
+    SetupBig(512);
+    g_m.io_mode = Mode::Hold;
+    g_m.honor_abort = false;
+    g_m.ready_drops = false;
+    g_fault_on_sqe = true;
+    EXPECT_EQ(TDoIo(false, 3, 128, g_big), -1);
+    g_fault_on_sqe = false;
+    EXPECT_FALSE(LateDeviceWrite());
+    EXPECT_EQ(g_big[0], 0xEEu);
+}
+
+// Not even bus mastering can be cut: the buffer is kept until the controller is
+// seen stopped, with no lock held meanwhile.
+void TestUnstoppableControllerKeepsTheBuffer()
+{
+    SetupBig(512);
+    g_m.io_mode = Mode::Hold;
+    g_m.honor_abort = false;
+    g_m.ready_drops = false;
+    g_pci_cmd_stuck = true;
+    g_sleeps = 0;
+    g_stop_after_sleeps = 3;
+    g_locks_held_in_sleep = 0;
+    EXPECT_EQ(TDoIo(false, 3, 128, g_big), -1);
+    EXPECT_EQ(g_sleeps, 3);
+    EXPECT_EQ(g_locks_held_in_sleep, 0);
+    EXPECT_EQ(g_in_flight_in_sleep, 1u); // suspend still sees the transfer
+    EXPECT_FALSE(LateDeviceWrite());
+    EXPECT_EQ(g_big[0], 0xEEu);
+    EXPECT_EQ(g_nvme_in_flight, 0u);
+}
+
+// The driver is restarted while a request holds on to its buffer: the teardown
+// must leave that controller alone, or the request looks at the wrong device
+// and gives the buffer back.
+bool g_teardown_in_sleep = false;
+void TestTeardownKeepsAHeldBuffer()
+{
+    SetupBig(512);
+    g_pci_disk_slot = 4;
+    C().pci_addr.device = 4;
+    g_m.io_mode = Mode::Hold;
+    g_m.honor_abort = false;
+    g_m.ready_drops = false;
+    g_pci_cmd_stuck = true;
+    g_sleeps = 0;
+    g_stop_after_sleeps = 3;
+    g_dma_stops = 0;
+    g_teardown_in_sleep = true;
+    EXPECT_EQ(TDoIo(false, 3, 128, g_big), -1);
+    g_teardown_in_sleep = false;
+    EXPECT_EQ(g_sleeps, 3); // held until the controller really stopped
+    EXPECT_FALSE(LateDeviceWrite());
+    EXPECT_EQ(g_big[0], 0xEEu);
+    EXPECT_EQ(g_dma_stops, 0);
+    EXPECT_TRUE(g_nvme_init_done);
+    // Nothing is held any more: the teardown goes through.
+    NvmeTeardown();
+    EXPECT_EQ(g_dma_stops, 1);
+    EXPECT_FALSE(g_nvme_init_done);
+    EXPECT_TRUE(C().mmio == nullptr);
+    EXPECT_EQ(g_mutex_depth, 0);
+}
+
+void OnSleepTick()
+{
+    if (g_teardown_in_sleep && g_sleeps == 0)
+        NvmeTeardown();
+    ++g_sleeps;
+    g_locks_held_in_sleep += g_mutex_depth;
+    g_in_flight_in_sleep = g_nvme_in_flight;
+    if (g_sleeps >= g_stop_after_sleeps && C().mmio != nullptr)
+    {
+        Reg32(C(), kRegCsts) = Reg32(C(), kRegCsts) & ~kCstsReady;
+        g_m.pending.clear();
+    }
+}
+
+// The first failed command ends the transfer.
+void TestFailedCommandStopsTransfer()
+{
+    SetupBig(512);
+    g_buffer_is_direct = false;
+    C().namespaces[0].sector_count = 1u << 20;
+    g_m.media.resize(65536u); // the second 64 KiB command runs off the medium
+    EXPECT_EQ(TDoIo(false, 0, 384, g_big), -1);
+    EXPECT_EQ(g_m.io_seen.size(), 2u);
+    EXPECT_EQ(g_big[65536], 0xEEu);
+    // The range check covers the whole request before anything is issued.
+    SetupBig(512);
+    C().namespaces[0].sector_count = 200;
+    EXPECT_EQ(TDoIo(true, 0, 256, g_big), -1);
+    EXPECT_TRUE(g_m.io_seen.empty());
+}
+} // namespace
+
 int main()
 {
+    TestLongTransferIsSplit();
+    TestDirectPrps();
+    TestUnfitBuffersAreStaged();
+    TestNoDmaAfterTimeoutReturns();
+    TestFaultedElsewhereStillStopsDma();
+    TestUnstoppableControllerKeepsTheBuffer();
+    TestReattachWaitsForTheResetBeforeDma();
+    TestTeardownKeepsAHeldBuffer();
+    TestFailedCommandStopsTransfer();
     TestS3ResumeTakesNoQueueMutex();
     TestResumeKeepsSuspendedAndScopesBypass();
     TestResumeMsixX2ApicDestination();

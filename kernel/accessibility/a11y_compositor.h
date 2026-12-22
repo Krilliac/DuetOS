@@ -113,6 +113,8 @@ class A11yCompositorBridge
     bool FocusWindow(u32 window_id);
     bool FocusWidget(u32 window_id, u32 widget_id);
     bool ClearFocus();
+    /// True when the focused node is the window itself or one of its widgets.
+    [[nodiscard]] bool FocusIsInWindow(u32 window_id);
 
     /// Value, state, bounds, and raw-name updates routed to `duetos::accessibility`.
     bool UpdateWidgetValue(u32 window_id, u32 widget_id, const char* value);

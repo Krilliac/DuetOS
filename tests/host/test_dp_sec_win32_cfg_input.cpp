@@ -13,8 +13,10 @@
 #include "arch/x86_64/traps.h"
 #include "arch/x86_64/user_rflags.h"
 #include "security/login.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
+#include "drivers/video/window_held_keys.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
@@ -42,6 +44,7 @@ bool g_login_active = false;
 bool g_sak_active = false;
 bool g_key_down = true;
 u32 g_kmalloc_calls = 0;
+const void* g_signalled_wait_list = nullptr;
 u32 g_bitblt_calls = 0;
 u32 g_track_key_calls = 0;
 u32 g_post_msg_calls = 0;
@@ -68,6 +71,7 @@ void ResetAll()
     g_sak_active = false;
     g_key_down = true;
     g_kmalloc_calls = 0;
+    g_signalled_wait_list = nullptr;
     g_bitblt_calls = 0;
     g_track_key_calls = 0;
     g_post_msg_calls = 0;
@@ -117,6 +121,14 @@ IrqFlags SpinLockAcquire(SpinLock&)
 }
 void SpinLockRelease(SpinLock&, IrqFlags) {}
 } // namespace duetos::sync
+
+namespace duetos::ipc
+{
+void KWaitListSignal(KWaitList* list)
+{
+    g_signalled_wait_list = list;
+}
+} // namespace duetos::ipc
 
 namespace duetos::mm
 {
@@ -208,13 +220,13 @@ u32 AltTabHudCommitSelection()
 }
 void CursorHide() {}
 void CursorShow() {}
-u32 WindowActive()
+OverlaySurface OverlayKeyboardOwner()
 {
-    return 1u;
+    return OverlaySurface::Desktop; // a focused ring-3 PE window
 }
-u64 WindowOwnerPid(u32)
+WindowHandle WindowResolvePublicHandle(u64 hwnd)
 {
-    return 2u; // focused ring-3 PE window
+    return hwnd == 101u ? 1u : kWindowInvalid;
 }
 bool WindowPostMessage(WindowHandle, u32, u64, u64)
 {
@@ -444,6 +456,11 @@ u32 desktop_bg()
     return 0;
 }
 
+// The key the focused window was told is down, if any.
+drivers::video::WindowHeldKeys window_keys{};
+#include "dp_sec_boot_key_up.inc"
+#include "dp_sec_boot_keys_let_go.inc"
+
 void RunBootTasksKbdReleasePath(KeyEvent ev)
 {
     using duetos::arch::SerialWrite;
@@ -536,11 +553,30 @@ void TestGmS0700And01AuthScreenKeyIsolation()
     EXPECT_EQ(g_track_key_calls, 0u);
     EXPECT_EQ(g_post_msg_calls, 0u);
 
-    // Control: normal desktop forwards WM_KEYUP and tracks key state.
+    // Nor afterwards: the key that ends a sign-in comes up on the desktop.
     g_sak_active = false;
     RunBootTasksKbdReleasePath(rel);
     EXPECT_TRUE(g_track_key_calls > 0u);
+    EXPECT_EQ(g_post_msg_calls, 0u);
+
+    // Control: the release of a key the window was told is down, once.
+    (void)window_keys.Press('P', 101u);
+    RunBootTasksKbdReleasePath(rel);
+    RunBootTasksKbdReleasePath(rel);
     EXPECT_EQ(g_post_msg_calls, 1u);
+
+    // Held when the gate comes up: the window hears that key is up, and
+    // nothing of what is typed into the gate, the same key included.
+    g_post_msg_calls = 0;
+    (void)window_keys.Press('P', 101u);
+    g_login_active = true;
+    KeyEvent other = rel;
+    other.code = 'S';
+    RunBootTasksKbdReleasePath(other);
+    RunBootTasksKbdReleasePath(rel);
+    RunBootTasksKbdReleasePath(rel);
+    EXPECT_EQ(g_post_msg_calls, 1u);
+    g_login_active = false;
 }
 
 // gm:s44:01 -- SYS_THREAD_SET_CONTEXT checks CFG against target Process, not caller.
@@ -584,6 +620,7 @@ void TestGmS4402QueueUserApcTargetCfg()
     core::DispatchQueueUserApcSyscall(&tf);
     EXPECT_EQ(tf.rax, static_cast<u64>(-1));
     EXPECT_EQ(g_target.apc_slots[0].in_use, 0u);
+    EXPECT_TRUE(g_signalled_wait_list == nullptr);
 
     // Valid target CFG pfn succeeds (even if caller has DIFFERENT CFG enforcement)!
     g_caller.eg_cfg_enforce = true;
@@ -599,6 +636,8 @@ void TestGmS4402QueueUserApcTargetCfg()
     EXPECT_EQ(tf.rax, 0ULL);
     EXPECT_EQ(g_target.apc_slots[0].in_use, 1u);
     EXPECT_EQ(g_target.apc_slots[0].pfn, kTargetBase + kTargetValidRva);
+    // The target may be parked in an alertable wait.
+    EXPECT_TRUE(g_signalled_wait_list == &g_target.alert_waiters);
 }
 
 } // namespace

@@ -21,7 +21,7 @@
  *
  * Modal painting: the active dialog draws a 50% theme-coloured
  * dim over the desktop and a centred panel on top, both painted
- * by `DialogCompose` from inside `DesktopCompose`. Mouse / kbd
+ * by `DialogComposeBox` from inside `DesktopCompose`. Mouse / kbd
  * routing in `kernel/core/main.cpp` skips its usual targets
  * while a dialog is active.
  *
@@ -72,7 +72,7 @@ struct DialogLayout
     DialogRect cancel_btn;
 };
 
-/// Single-source-of-truth dialog geometry used by both `DialogCompose()` and
+/// Single-source-of-truth dialog geometry used by both `DialogComposeBox()` and
 /// `DialogOnPress()` so painted buttons/input wells and hit targets stay exact.
 constexpr DialogLayout DialogComputeLayout(u32 fb_w, u32 fb_h)
 {
@@ -155,6 +155,18 @@ bool MessageBoxOpen(const char* title, const char* body, DialogResultFn cb, void
 /// extend it. Returns true on registration success.
 bool InputBoxOpen(const char* title, const char* prompt, const char* default_text, DialogResultFn cb, void* user);
 
+/// The shortest pause DialogRequirePause asks for, in timer ticks (10 ms).
+inline constexpr u32 kDialogMinPauseTicks = 50;
+
+/// For a dialog that opens at a moment the user did not choose (a server's
+/// answer landed): call right after a successful Open, under the same
+/// CompositorLock. The dialog then takes an answer only after a pause without a
+/// press or a key, as long as a double-click and at least
+/// kDialogMinPauseTicks. What comes earlier was meant for something else: it is
+/// swallowed and the pause starts again. Esc cancels at any time. Holds for the
+/// open dialog only; no-op when none is open.
+void DialogRequirePause();
+
 /// True iff a dialog is currently active. Mouse / kbd routers
 /// consult this to redirect input.
 bool DialogIsActive();
@@ -183,12 +195,23 @@ bool DialogFeedChar(char c);
 /// Call it after CompositorUnlock on every input path that may
 /// have fed a dialog.
 ///
+/// Session: a dialog answers for the session that opened it. When another
+/// session has the slot by the time the callback would run, it runs with
+/// Cancel (and no text) instead.
+///
 /// Input line: a dialog that a non-Local line (a drsh desktop client)
 /// opened or fed (key, character, click) is drained only by a caller on a
 /// non-Local line; from the Local line this returns false and the dialog
 /// stays pending. The input readers bind the Remote line around the drain
 /// when DialogPendingNeedsRemoteLine() says so, so its callback's authority
 /// checks see Remote, never the local console.
+///
+/// A dialog that a session change ended (DialogCancelForSessionChange, or
+/// the session differs here) plays no error cue, and the toast its callback
+/// raised is replaced: by "<Title> was closed when the screen locked" for the
+/// session that opened it or the same account coming back
+/// (DialogOpenerCameBack), by none for anyone else. Takes the compositor
+/// lock for that, after the callback returned.
 bool DialogDrainResolved();
 
 /// True when a resolved dialog is waiting whose callback must run on the
@@ -201,11 +224,38 @@ bool DialogPendingNeedsRemoteLine();
 /// normal click routing in that case.
 bool DialogOnPress(u32 cx, u32 cy);
 
-/// Render the dialog (dim overlay + panel + buttons + caret)
-/// into the framebuffer. Called by `DesktopCompose` after the
-/// last z-ordered window paints, before the cursor sprite. No-op
-/// if no dialog is active.
-void DialogCompose();
+/// True when a dialog is open and its panel covers (cx, cy). Outside the
+/// panel only the dim layer is drawn (see overlay_order.h for who gets a
+/// press there). Any context the framebuffer query runs in.
+bool DialogContains(u32 cx, u32 cy);
+
+/// Render the dialog into the framebuffer, in two steps so that
+/// `DesktopCompose` can paint the on-screen keyboard between them: the
+/// keyboard is the one surface beside the box that takes presses while a
+/// dialog is up (overlay_order.h), and what can be pressed is not dimmed.
+/// Both are called after the last z-ordered window paints, before the
+/// cursor sprite, under the compositor lock, and are no-ops if no dialog
+/// is active.
+///   DialogComposeScrim  the Move/Size outline and the full-screen dim layer
+///   DialogComposeBox    panel, title, body, input field, buttons, caret
+void DialogComposeScrim();
+void DialogComposeBox();
+
+/// The session that opened the dialog is going away: the sign-in gate came
+/// up, or the desktop is handed to another session. The dialog closes as
+/// Cancel, an answer that was given but has not run yet becomes Cancel, and
+/// the typed text is wiped. The opener's callback still fires with Cancel
+/// from the next DialogDrainResolved, so its own state does not stay stuck
+/// (DialogDismiss fires nothing). No-op when no dialog is up or pending.
+/// Caller holds the compositor lock; never calls a callback itself.
+void DialogCancelForSessionChange();
+
+/// The gate admitted the account that owned the desktop when a dialog was
+/// cancelled by DialogCancelForSessionChange, in a new session (a lock from
+/// the keyboard logs out). The drain then tells that person the box was
+/// closed, as it does for an unlock of the same session. No-op when nothing
+/// cancelled is waiting. Caller holds the compositor lock; takes a spinlock.
+void DialogOpenerCameBack();
 
 /// Dismiss any active dialog without firing the callback.
 /// Used by the boot reaper / fault path to clear a stuck

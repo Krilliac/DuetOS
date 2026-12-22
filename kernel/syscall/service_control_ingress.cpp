@@ -439,6 +439,22 @@ AbiStatus FindCallerService(const RuntimeView& runtime, ProcessKey process, Serv
     return DUET_SERVICE_CONTROL_STATUS_OK;
 }
 
+// True only when the lifecycle table is readable and names no row for this
+// process. Any other state is left to BindRuntime, which reports it exactly.
+bool CallerIsKnownOutsider(const ServiceControlIngressCaller& caller)
+{
+    if (caller.runtime == nullptr)
+        return false;
+    RuntimeView view{};
+    view.authority.lifecycle = &caller.runtime->lifecycle;
+    const ServiceLifecycleBrokerInspectResult described = ServiceLifecycleBrokerDescribe(view.authority.lifecycle);
+    if (described.status != ServiceLifecycleStatus::Ok || described.snapshot.service_count > kServiceLifecycleCapacity)
+        return false;
+    view.broker = described.snapshot;
+    ServiceRowView service{};
+    return FindCallerService(view, caller.process, &service) == DUET_SERVICE_CONTROL_STATUS_ACCESS_DENIED;
+}
+
 void FillServiceResult(const RuntimeView& runtime, const ServiceRowView& service,
                        duet_service_control_result_v1* result)
 {
@@ -655,6 +671,14 @@ ServiceControlIngressStatus ServiceControlIngressExecute(ServiceControlIngressSt
 
     const bool supervisor_operation = OperationRequiresServiceControlCap(request_copy.operation);
     if (supervisor_operation && !CapSetHas(caller->capabilities, kCapServiceControl))
+    {
+        SetStatus(result, DUET_SERVICE_CONTROL_STATUS_ACCESS_DENIED);
+        return ServiceControlIngressStatus::Ok;
+    }
+
+    // Self-service calls need no capability, so any program can make them:
+    // turn a non-service away before the runtime-wide validation below.
+    if (!supervisor_operation && CallerIsKnownOutsider(*caller))
     {
         SetStatus(result, DUET_SERVICE_CONTROL_STATUS_ACCESS_DENIED);
         return ServiceControlIngressStatus::Ok;

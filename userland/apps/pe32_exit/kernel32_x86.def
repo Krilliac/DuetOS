@@ -1,0 +1,6 @@
+; Import names for pe32_exit.exe, see pe32_wait/kernel32_x86.def.
+LIBRARY KERNEL32.dll
+EXPORTS
+    CreateThread@24
+    ExitProcess@4
+    Sleep@4

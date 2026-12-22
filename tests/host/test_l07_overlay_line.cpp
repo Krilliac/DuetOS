@@ -1,7 +1,8 @@
 // L07-user-isolation: an overlay action runs on the line of its least
 // trusted input.
 //
-// The Quick Launcher query and the Aero start menu search are shared state:
+// The Quick Launcher query, the Aero start menu search and the Duet start
+// menu (search field, selection, hovered row) are shared state:
 // a drsh desktop client (Remote line) can type into them and the person at
 // the machine (Local line) can press Enter. Before the fix the action ran on
 // the line of whoever pressed Enter, so a shell command typed by the Remote
@@ -15,6 +16,10 @@
 //   kernel/drivers/video/aero_start_menu.cpp  AeroStartMenuOpen,
 //       AeroStartMenuIsOpen, AeroStartMenuFeedKey, AeroStartMenuFeedChar,
 //       AeroStartMenuTakePendingAction, AeroStartMenuNeedsRemoteLine
+//   kernel/drivers/video/duet_start_menu.cpp  DuetSyncOpen, DuetAfterInput,
+//       DuetStartMenuOpen, DuetStartMenuIsOpen, DuetStartMenuFeedKey,
+//       DuetStartMenuFeedChar, DuetStartMenuHandleMouse, DuetStartMenuWheel,
+//       DuetStartMenuTakePendingAction, DuetStartMenuNeedsRemoteLine
 //   kernel/core/boot_tasks.cpp                ExecuteQuickLaunchActionOnItsLine,
 //       ExecuteAeroStartActionOnItsLine
 //   kernel/drivers/video/menu.cpp             the classic popup menu: MenuOpen,
@@ -22,7 +27,8 @@
 //       MenuItemAt, MenuTrackHoverAt, MenuSetHover, MenuMoveHover,
 //       MenuActivateHover, MenuFeedKey, MenuNeedsRemoteLine and their helpers
 //   kernel/core/boot_tasks.cpp                DispatchBootMenuActionOnItsLine
-// over the real overlay cores (quick_launcher_index.h, aero_start_menu.h) and
+// over the real overlay cores (quick_launcher_index.h, aero_start_menu.h,
+// duet_start_menu_core.h) and
 // the real OverlayLineTaint (drivers/input/input_source.h). The window
 // registry, the framebuffer, the per-task channel ledger, the action
 // executors and the menu dispatcher are stand-ins; they record the line they
@@ -32,11 +38,18 @@
 #include "drivers/input/input_source.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/aero_start_menu.h"
+#include "drivers/video/alt_tab_hud.h"
+#include "drivers/video/drive_index.h"
+#include "drivers/video/duet_start_menu.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/menu.h"
+#include "drivers/video/menu_layout.h"
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/start_menu_apps.h"
+#include "drivers/video/taskbar.h"
+#include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
+#include "security/auth.h"
 #include "security/login.h"
 #include "subsystems/win32/window_syscall.h"
 
@@ -51,6 +64,10 @@ bool g_bind_fails = false;
 // TrackPopupMenu completions the menu dispatch delivered to ring 3.
 duetos::u32 g_track_popup_completes = 0;
 duetos::u32 g_track_popup_result = 0;
+// Shell chrome reserves MenuOpen / MenuOpenSubmenu clamp against. Zero unless
+// a clamp case sets them, so the line-taint cases keep the raw anchors.
+duetos::u32 g_taskbar_height = 0;
+duetos::u32 g_top_strip_height = 0;
 } // namespace
 
 namespace duetos::subsystems::win32
@@ -72,6 +89,12 @@ namespace duetos::core
 AuthChannel DesktopInputChannel()
 {
     return g_bound_remote ? AuthChannel::Remote : AuthChannel::Local;
+}
+
+// The start menu shows the signed-in name; display only.
+const char* AuthCurrentUserName()
+{
+    return "tester";
 }
 
 DesktopInputLine::DesktopInputLine(bool remote) : task_id_(0), bound_(false), ok_(true)
@@ -134,7 +157,32 @@ bool WindowIsVisible(WindowHandle)
     return false;
 }
 void StartMenuAppsAppendTo(MenuItem*, u32*, u32) {}
+// Both search overlays list a hidden window only when it is minimized or a
+// ring-3 program's, and add the main drive's names. No window is registered
+// here and the drive index is empty; test_shell_overlay_handover.cpp covers
+// both.
+u64 WindowOwnerPid(WindowHandle)
+{
+    return 0u;
+}
+bool AltTabHudIsMinimized(u32)
+{
+    return false;
+}
+const DriveIndex& DriveIndexPublished()
+{
+    static const DriveIndex empty{};
+    return empty;
+}
 void FramebufferDropSnapshot() {}
+u32 TaskbarHeight()
+{
+    return g_taskbar_height;
+}
+u32 ShellTopStripHeight() noexcept
+{
+    return g_top_strip_height;
+}
 FramebufferInfo FramebufferGet()
 {
     FramebufferInfo fb{};
@@ -170,10 +218,21 @@ AeroStartMenuLayout CurrentLayout()
     return {};
 }
 
-// menu.cpp state and layout constants.
+// duet_start_menu.cpp state. The layout is the default desktop's: a
+// 1024x768 framebuffer with the island's Start cell at (124, 718).
+DuetStartMenuState g_duet{};
+u8 g_duet_open_atomic = 0u;
+input::OverlayLineTaint g_duet_line{};
+DuetStartLayout DuetLayoutNow()
+{
+    return ComputeDuetStartLayout(1024u, 768u, 124u, 712u, 40u, 0u, g_duet.Searching());
+}
+#include "l07_ds_sync_open.inc"
+#include "l07_ds_after_input.inc"
+
+// menu.cpp state and layout constants (geometry itself is menu_layout.h).
 constexpr u32 kMaxItems = kMenuMaxItemsPerPanel;
-constexpr u32 kRowHeight = 22;
-constexpr u32 kMenuWidth = 240;
+constexpr u32 kMenuWidth = kMenuPanelWidth;
 struct Panel
 {
     MenuItem items[kMaxItems];
@@ -181,11 +240,13 @@ struct Panel
     u32 anchor_x;
     u32 anchor_y;
     i32 hovered_row;
+    i32 open_row;
 };
 Panel g_panels[kMenuMaxStack] = {};
 u32 g_panel_depth = 0;
 u32 g_context = 0;
 u32 g_window_identity = 0;
+MenuCancelFn g_cancel_notify = nullptr;
 input::OverlayLineTaint g_popup_line{};
 #include "l07_menu_panel_height_for.inc"
 #include "l07_menu_item_is_activatable.inc"
@@ -214,6 +275,15 @@ void AeroStartMenuRefreshUserApps()
 #include "l07_as_take_pending.inc"
 #include "l07_as_needs_remote_line.inc"
 
+#include "l07_ds_open.inc"
+#include "l07_ds_is_open.inc"
+#include "l07_ds_handle_mouse.inc"
+#include "l07_ds_wheel.inc"
+#include "l07_ds_feed_key.inc"
+#include "l07_ds_feed_char.inc"
+#include "l07_ds_take_pending.inc"
+#include "l07_ds_needs_remote_line.inc"
+
 #include "l07_menu_open.inc"
 #include "l07_menu_open_window.inc"
 #include "l07_menu_open_submenu.inc"
@@ -221,6 +291,8 @@ void AeroStartMenuRefreshUserApps()
 #include "l07_menu_stack_depth.inc"
 #include "l07_menu_context.inc"
 #include "l07_menu_window_identity.inc"
+#include "l07_menu_set_cancel_notify.inc"
+#include "l07_menu_close_after_pick.inc"
 #include "l07_menu_close.inc"
 #include "l07_menu_needs_remote_line.inc"
 #include "l07_menu_is_open.inc"
@@ -344,6 +416,8 @@ void ResetAll()
     core::g_menu_exec_line = AuthChannel::Local;
     g_track_popup_completes = 0;
     g_track_popup_result = 0;
+    g_taskbar_height = 0;
+    g_top_strip_height = 0;
     video::MenuClose();
 }
 
@@ -561,17 +635,259 @@ void TestStartMenuSearchCarriesItsLine()
 }
 
 // ---------------------------------------------------------------------------
-// The classic popup menu (start menu, context menus).
+// The Duet start menu (every theme but Duet Aero). Its actions are
+// QuickLaunchActions and run through ExecuteQuickLaunchActionOnItsLine.
+// ---------------------------------------------------------------------------
+
+// One key event the kbd reader dispatches to the open Duet start menu
+// (boot_tasks.cpp KbdReaderTask "Duet start menu").
+void DuetKey(bool remote, duetos::u16 code)
+{
+    core::DesktopInputLine line(remote);
+    EXPECT_TRUE(line.ok());
+    bool consumed = video::DuetStartMenuFeedKey(code, 0);
+    if (!consumed && code >= 0x20 && code <= 0x7E)
+    {
+        consumed = video::DuetStartMenuFeedChar(static_cast<char>(code));
+    }
+    (void)consumed;
+    const video::QuickLaunchAction pending = video::DuetStartMenuTakePendingAction();
+    const bool pending_remote = video::DuetStartMenuNeedsRemoteLine();
+    if (pending.IsValid())
+    {
+        core::ExecuteQuickLaunchActionOnItsLine(pending, pending_remote);
+    }
+}
+
+void DuetType(bool remote, const char* text)
+{
+    for (const char* c = text; *c != '\0'; ++c)
+    {
+        DuetKey(remote, static_cast<duetos::u16>(*c));
+    }
+}
+
+// One mouse packet: the hover track every packet gets, then the press
+// branch (boot_tasks.cpp MouseReaderTask).
+void DuetMouse(bool remote, u32 x, u32 y, bool press)
+{
+    core::DesktopInputLine line(remote);
+    EXPECT_TRUE(line.ok());
+    if (!video::DuetStartMenuIsOpen())
+    {
+        return;
+    }
+    (void)video::DuetStartMenuHandleMouse(x, y, false);
+    if (!press)
+    {
+        return;
+    }
+    (void)video::DuetStartMenuHandleMouse(x, y, true);
+    const video::QuickLaunchAction pending = video::DuetStartMenuTakePendingAction();
+    const bool pending_remote = video::DuetStartMenuNeedsRemoteLine();
+    if (pending.IsValid())
+    {
+        core::ExecuteQuickLaunchActionOnItsLine(pending, pending_remote);
+    }
+}
+
+void OpenDuetFrom(bool remote)
+{
+    core::DesktopInputLine line(remote);
+    EXPECT_TRUE(line.ok());
+    video::DuetStartMenuOpen();
+}
+
+video::DuetStartLayout DuetHomeLayout()
+{
+    return video::ComputeDuetStartLayout(1024u, 768u, 124u, 712u, 40u, 0u, false);
+}
+
+// The control: opened, typed and submitted at the machine, it runs Local.
+void TestDuetStartLocalRunsLocal()
+{
+    ResetAll();
+    OpenDuetFrom(false);
+    EXPECT_TRUE(video::DuetStartMenuIsOpen());
+    EXPECT_FALSE(video::DuetStartMenuNeedsRemoteLine());
+    DuetType(false, ">reboot");
+    EXPECT_EQ(core::g_quick_execs, 0u);
+    DuetKey(false, video::kQuickKeyEnter);
+    EXPECT_EQ(core::g_quick_execs, 1u);
+    EXPECT_TRUE(core::g_quick_exec_label == ">reboot");
+    EXPECT_TRUE(core::g_quick_exec_line == AuthChannel::Local);
+    EXPECT_FALSE(video::DuetStartMenuIsOpen());
+    EXPECT_FALSE(g_bound_remote);
+}
+
+// The Remote client types, the console presses Enter: the action must run
+// on the Remote line. One Remote character, one Remote arrow, or a Remote
+// open is enough.
+void TestDuetStartRemoteInputLocalEnterRunsRemote()
+{
+    ResetAll();
+    OpenDuetFrom(false);
+    DuetType(true, ">reboot");
+    EXPECT_TRUE(video::DuetStartMenuNeedsRemoteLine());
+    DuetKey(false, video::kQuickKeyEnter);
+    EXPECT_EQ(core::g_quick_execs, 1u);
+    EXPECT_TRUE(core::g_quick_exec_label == ">reboot");
+    EXPECT_TRUE(core::g_quick_exec_line == AuthChannel::Remote);
+    EXPECT_EQ(core::g_quick_local_execs, 0u);
+    EXPECT_FALSE(g_bound_remote); // the bind ended with the action
+
+    ResetAll();
+    OpenDuetFrom(false);
+    DuetType(false, ">reboo");
+    DuetType(true, "t");
+    DuetKey(false, video::kQuickKeyEnter);
+    EXPECT_EQ(core::g_quick_execs, 1u);
+    EXPECT_EQ(core::g_quick_local_execs, 0u);
+
+    // A Remote arrow moves the selection the Local Enter then fires
+    // (home view: from the pinned grid to another tile).
+    ResetAll();
+    OpenDuetFrom(false);
+    DuetKey(true, video::kAeroStartKeyArrowRight);
+    DuetKey(false, video::kQuickKeyEnter);
+    EXPECT_EQ(core::g_quick_execs, 1u);
+    EXPECT_EQ(core::g_quick_local_execs, 0u);
+
+    // A menu the Remote client opened.
+    ResetAll();
+    OpenDuetFrom(true);
+    DuetType(false, "calc");
+    DuetKey(false, video::kQuickKeyEnter);
+    EXPECT_EQ(core::g_quick_execs, 1u);
+    EXPECT_EQ(core::g_quick_local_execs, 0u);
+
+    // The power section is no exception: Remote walks to Shut down, the
+    // console presses Enter.
+    ResetAll();
+    OpenDuetFrom(false);
+    DuetKey(true, video::kQuickKeyTab);
+    DuetKey(true, video::kQuickKeyTab);
+    for (u32 i = 0; i + 1u < video::kDuetStartPowerCount; ++i)
+    {
+        DuetKey(true, video::kAeroStartKeyArrowRight);
+    }
+    DuetKey(false, video::kQuickKeyEnter);
+    EXPECT_EQ(core::g_quick_execs, 1u);
+    EXPECT_TRUE(core::g_quick_exec_label == "Shut down");
+    EXPECT_TRUE(core::g_quick_exec_line == AuthChannel::Remote);
+    EXPECT_EQ(core::g_quick_local_execs, 0u);
+}
+
+// The pointer stages a target as well: a Remote hover that moves the
+// highlight marks the menu, one that leaves it where it was does not, and
+// a Remote wheel that scrolls the list does.
+void TestDuetStartRemotePointer()
+{
+    const video::DuetStartLayout lay = DuetHomeLayout();
+    const video::DuetStartRect& tile0 = lay.pinned[0];
+    const video::DuetStartRect& tile3 = lay.pinned[3];
+
+    // Local hover puts the highlight on tile 3; a Remote pointer resting on
+    // the same tile changes nothing, so a Local click stays Local.
+    ResetAll();
+    OpenDuetFrom(false);
+    DuetMouse(false, tile3.x + 5u, tile3.y + 5u, false);
+    DuetMouse(true, tile3.x + 9u, tile3.y + 9u, false);
+    EXPECT_FALSE(video::DuetStartMenuNeedsRemoteLine());
+    DuetMouse(false, tile3.x + 5u, tile3.y + 5u, true);
+    EXPECT_EQ(core::g_quick_execs, 1u);
+    EXPECT_TRUE(core::g_quick_exec_line == AuthChannel::Local);
+
+    // Remote moves the highlight to another tile; the console's Enter then
+    // launches what Remote chose: it runs Remote.
+    ResetAll();
+    OpenDuetFrom(false);
+    DuetMouse(true, tile3.x + 5u, tile3.y + 5u, false);
+    EXPECT_TRUE(video::DuetStartMenuNeedsRemoteLine());
+    DuetKey(false, video::kQuickKeyEnter);
+    EXPECT_EQ(core::g_quick_execs, 1u);
+    EXPECT_EQ(core::g_quick_local_execs, 0u);
+
+    // A Remote click runs Remote.
+    ResetAll();
+    OpenDuetFrom(false);
+    DuetMouse(true, tile0.x + 5u, tile0.y + 5u, true);
+    EXPECT_EQ(core::g_quick_execs, 1u);
+    EXPECT_TRUE(core::g_quick_exec_line == AuthChannel::Remote);
+    EXPECT_FALSE(g_bound_remote);
+
+    // A Remote wheel scrolls the app list under the console's pointer.
+    ResetAll();
+    OpenDuetFrom(false);
+    {
+        core::DesktopInputLine line(true);
+        EXPECT_TRUE(video::DuetStartMenuWheel(-1));
+    }
+    EXPECT_TRUE(video::DuetStartMenuNeedsRemoteLine());
+    DuetMouse(false, lay.rows[0].x + 30u, lay.rows[0].y + 5u, true);
+    EXPECT_EQ(core::g_quick_execs, 1u);
+    EXPECT_EQ(core::g_quick_local_execs, 0u);
+}
+
+// No line to run on: the action is dropped. The mark belongs to one
+// opening, and a launch a Remote line touched is not "recently used".
+void TestDuetStartBindFailureNextOpenAndRecents()
+{
+    ResetAll();
+    OpenDuetFrom(false);
+    DuetType(true, ">reboot");
+    g_bind_fails = true;
+    DuetKey(false, video::kQuickKeyEnter);
+    EXPECT_EQ(core::g_quick_execs, 0u);
+    EXPECT_FALSE(g_bound_remote);
+
+    // Remote launches Hex Viewer through the menu; the next Local-only
+    // open is clean and does not list it under Recent.
+    ResetAll();
+    const u32 recents_before = video::g_duet.RecentCount();
+    OpenDuetFrom(true);
+    DuetType(true, "hex viewer");
+    DuetKey(true, video::kQuickKeyEnter);
+    EXPECT_EQ(core::g_quick_execs, 1u);
+    EXPECT_TRUE(core::g_quick_exec_line == AuthChannel::Remote);
+
+    ResetAll();
+    OpenDuetFrom(false);
+    EXPECT_FALSE(video::DuetStartMenuNeedsRemoteLine());
+    EXPECT_EQ(video::g_duet.RecentCount(), recents_before);
+    DuetType(false, "clock");
+    DuetKey(false, video::kQuickKeyEnter);
+    EXPECT_EQ(core::g_quick_execs, 1u);
+    EXPECT_TRUE(core::g_quick_exec_line == AuthChannel::Local);
+    // The console's own launch is remembered.
+    EXPECT_EQ(video::g_duet.RecentCount(), recents_before + 1u);
+}
+
+// ---------------------------------------------------------------------------
+// The classic popup menu (context menus, TrackPopupMenu).
 // ---------------------------------------------------------------------------
 
 constexpr u32 kSentinel = duetos::subsystems::win32::kTrackPopupSentinelCtx;
+
+// window_syscall.cpp TrackPopupMenuCancelled: the menu reports a close that
+// was not a pick, and the waiting TrackPopupMenu returns 0. The kernel's
+// completion counts only once per popup (g_tp_completed); this stand-in
+// counts every call, so the cases below see a double report.
+void PopupMenuCancelled(u32 context)
+{
+    if (context == kSentinel)
+    {
+        duetos::subsystems::win32::TrackPopupCompleteFromKernel(0);
+    }
+}
 constexpr duetos::u16 kDown = duetos::drivers::input::kKeyArrowDown;
 constexpr duetos::u16 kRight = duetos::drivers::input::kKeyArrowRight;
 constexpr duetos::u16 kLeft = duetos::drivers::input::kKeyArrowLeft;
 constexpr duetos::u16 kEnter = duetos::drivers::input::kKeyEnter;
 
-// The shape of the classic Start menu: a plain row, a separator and the
-// POWER submenu with REBOOT (40) and SHUT DOWN (41).
+// A popup with the shape that matters here: a plain row, a separator and a
+// submenu whose rows are the menu dispatcher's reboot (40) and shut down
+// (41) actions.
 const video::MenuItem kPowerItems[] = {
     {"REBOOT", 40u, 0u, nullptr, 0u},
     {"SHUT DOWN", 41u, 0u, nullptr, 0u},
@@ -585,8 +901,9 @@ const video::MenuItem kRowItems[] = {
     {"DELETE", 30u, 0u, nullptr, 0u},
 };
 
-// The root panel sits at (100, 100): row 0 covers y 102..123, row 2 covers
-// y 146..167 (2-px border, 22-px rows, 240 px wide).
+// The root panel sits at (100, 100): row 0 covers y 105..132, the separator
+// 133..141 and row 2 y 142..169 (menu_layout.h: 5 px padding, 28 px rows,
+// a 9 px separator, 240 px wide).
 constexpr u32 kMenuX = 150u;
 constexpr u32 kRow0Y = 110u;
 constexpr u32 kRow0OtherY = 118u;
@@ -597,6 +914,11 @@ void OpenMenuFrom(bool remote, const video::MenuItem* items, u32 count, u32 ctx)
     core::DesktopInputLine line(remote);
     EXPECT_TRUE(line.ok());
     video::MenuOpen(items, count, 100u, 100u, ctx);
+    if (ctx == kSentinel)
+    {
+        // DoWinTrackPopup names itself as the one waiting for this menu.
+        video::MenuSetCancelNotify(&PopupMenuCancelled);
+    }
 }
 
 // One key event the kbd reader dispatches to the open menu (boot_tasks.cpp
@@ -612,7 +934,7 @@ void MenuKey(bool remote, duetos::u16 code)
     const bool still_open = video::MenuIsOpen();
     if (fired != 0)
     {
-        video::MenuClose();
+        video::MenuCloseAfterPick();
         core::DispatchBootMenuActionOnItsLine(fired, ctx_before, window_identity_before, menu_remote);
     }
     else if (!still_open && ctx_before == kSentinel)
@@ -642,7 +964,10 @@ void MenuMouse(bool remote, u32 x, u32 y, bool press)
     {
         return;
     }
-    video::MenuClose();
+    if (action != 0)
+        video::MenuCloseAfterPick();
+    else
+        video::MenuClose();
     if (action != 0)
     {
         core::DispatchBootMenuActionOnItsLine(action, ctx, window_identity, menu_remote);
@@ -678,7 +1003,7 @@ void TestLocalMenuRunsLocal()
     EXPECT_FALSE(g_bound_remote);
 }
 
-// The reported path: the Remote client opens the Start menu and arrows to
+// The reported path: the Remote client opens a menu and arrows to
 // POWER > SHUT DOWN; the next Local Enter fires it. It must run on the Remote
 // line (the admin check refuses), never as the console.
 void TestRemoteStagedMenuLocalEnterRunsRemote()
@@ -889,18 +1214,123 @@ void TestTrackPopupAlwaysCompletes()
     EXPECT_EQ(g_track_popup_completes, 1u);
     EXPECT_EQ(g_track_popup_result, 0u);
     EXPECT_EQ(core::g_menu_execs, 0u);
+
+    // A close that no reader branch stands behind (a resolution change, the
+    // start key on the Aero themes, any future caller of MenuClose) still
+    // answers the popup: the menu reports it.
+    ResetAll();
+    OpenMenuFrom(false, kRowItems, 1u, kSentinel);
+    video::MenuClose();
+    EXPECT_EQ(g_track_popup_completes, 1u);
+    EXPECT_EQ(g_track_popup_result, 0u);
+    video::MenuClose(); // already closed: nothing more to report
+    EXPECT_EQ(g_track_popup_completes, 1u);
+
+    // Another menu opened over the popup replaces it without a pick.
+    ResetAll();
+    OpenMenuFrom(false, kRowItems, 1u, kSentinel);
+    video::MenuOpen(kRowItems, 1u, 300u, 300u, 0u);
+    EXPECT_EQ(g_track_popup_completes, 1u);
+    EXPECT_EQ(g_track_popup_result, 0u);
+    EXPECT_TRUE(video::MenuIsOpen());
+    video::MenuClose(); // the new menu has no waiter
+    EXPECT_EQ(g_track_popup_completes, 1u);
+
+    // A pick is reported once, as the pick, never as a cancel first.
+    ResetAll();
+    OpenMenuFrom(false, kRowItems, 1u, kSentinel);
+    MenuMouse(false, kMenuX, kRow0Y, true);
+    EXPECT_EQ(g_track_popup_completes, 1u);
+    EXPECT_EQ(g_track_popup_result, 30u);
+
+    // A click beside the menu and Esc cancel. The reader branches still
+    // complete the popup themselves after the menu has reported it; the
+    // kernel's completion ignores the second one.
+    ResetAll();
+    OpenMenuFrom(false, kRowItems, 1u, kSentinel);
+    MenuMouse(false, 900u, 700u, true);
+    EXPECT_TRUE(g_track_popup_completes >= 1u);
+    EXPECT_EQ(g_track_popup_result, 0u);
+    EXPECT_FALSE(video::MenuIsOpen());
+}
+
+// Popup menus stay inside the work area: below the top strip and above the
+// taskbar (plus its 4-px gap), not merely inside the framebuffer. 1024x768,
+// 36-px taskbar, 28-px strip: the work area is y 28..728.
+const video::MenuItem kEightItems[] = {
+    {"A", 1u, 0u, nullptr, 0u}, {"B", 2u, 0u, nullptr, 0u}, {"C", 3u, 0u, nullptr, 0u}, {"D", 4u, 0u, nullptr, 0u},
+    {"E", 5u, 0u, nullptr, 0u}, {"F", 6u, 0u, nullptr, 0u}, {"G", 7u, 0u, nullptr, 0u}, {"H", 8u, 0u, nullptr, 0u},
+};
+const video::MenuItem kTallSubRoot[] = {
+    {"X", 9u, 0u, nullptr, 0u},
+    {"MORE", 0u, video::kMenuItemFlagSubmenu, kEightItems, 8u},
+};
+const video::MenuItem kTopSubRoot[] = {
+    {"MORE", 0u, video::kMenuItemFlagSubmenu, kEightItems, 8u},
+};
+constexpr u32 kEightH = 8u * 28u + 2u * 5u; // eight 28-px rows and 5 px above and below: 234
+constexpr u32 kBottomLimit = 768u - 36u - 4u;
+
+u32 OpenedRootY(u32 ay)
+{
+    video::MenuClose();
+    video::MenuOpen(kEightItems, 8u, 100u, ay, 0u);
+    return video::g_panels[0].anchor_y;
+}
+
+void TestMenuClampsToWorkArea()
+{
+    ResetAll();
+    g_taskbar_height = 36u;
+    g_top_strip_height = 28u;
+
+    // Exactly fits above the taskbar: not moved.
+    EXPECT_EQ(OpenedRootY(kBottomLimit - kEightH), kBottomLimit - kEightH);
+    // Would cover the taskbar: flips to open upwards from the anchor.
+    EXPECT_EQ(OpenedRootY(560u), 560u - kEightH);
+    // Anchor inside the taskbar itself: pinned to the work-area bottom.
+    EXPECT_EQ(OpenedRootY(750u), kBottomLimit - kEightH);
+    // Anchor under the top strip: pushed below it; on the edge: not moved.
+    EXPECT_EQ(OpenedRootY(10u), 28u);
+    EXPECT_EQ(OpenedRootY(28u), 28u);
+    // The right edge is still the framebuffer edge.
+    video::MenuClose();
+    video::MenuOpen(kEightItems, 8u, 1000u, 100u, 0u);
+    EXPECT_EQ(video::g_panels[0].anchor_x, 1024u - 240u);
+
+    // A submenu near the bottom is lifted to end at the work-area bottom.
+    video::MenuClose();
+    video::MenuOpen(kTallSubRoot, 2u, 100u, 700u, 0u);
+    video::MenuOpenSubmenu(1u);
+    EXPECT_EQ(video::MenuStackDepth(), 2u);
+    EXPECT_EQ(video::g_panels[1].anchor_y, kBottomLimit - kEightH);
+
+    // A submenu whose parent sits above the strip is pushed below it.
+    g_top_strip_height = 0u;
+    video::MenuClose();
+    video::MenuOpen(kTopSubRoot, 1u, 100u, 5u, 0u);
+    g_top_strip_height = 28u;
+    video::MenuOpenSubmenu(0u);
+    EXPECT_EQ(video::MenuStackDepth(), 2u);
+    EXPECT_EQ(video::g_panels[1].anchor_y, 28u);
+    ResetAll();
 }
 
 } // namespace
 
 int main()
 {
+    TestMenuClampsToWorkArea();
     TestTaintRule();
     TestLocalQueryRunsLocal();
     TestRemoteQueryLocalEnterRunsRemote();
     TestBindFailureDropsAction();
     TestNextLocalOpenIsClean();
     TestStartMenuSearchCarriesItsLine();
+    TestDuetStartLocalRunsLocal();
+    TestDuetStartRemoteInputLocalEnterRunsRemote();
+    TestDuetStartRemotePointer();
+    TestDuetStartBindFailureNextOpenAndRecents();
     TestLocalMenuRunsLocal();
     TestRemoteStagedMenuLocalEnterRunsRemote();
     TestRemoteHoverMarksOnlyWhenItMovesTheHighlight();

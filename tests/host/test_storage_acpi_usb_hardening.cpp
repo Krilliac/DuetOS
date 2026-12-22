@@ -66,7 +66,7 @@ bool DoControlInActual(Runtime&, DeviceState*, u8, u8, u16, u16, u16, const char
 {
     return false;
 }
-bool ControlOutWithData(Runtime&, DeviceState*, u8, u8, u16, u16, const void*, u16, const char*)
+bool ControlOutWithData(Runtime&, DeviceState*, u8, u8, u16, u16, const void*, u16, const char*, u32*)
 {
     return false;
 }
@@ -445,12 +445,12 @@ void TestAcpiAndAmlHardening()
     // A2: Deeply nested If(One){...} blocks must hit kMaxTermDepth cleanly
     // instead of blowing the kernel stack.
     {
-        constexpr u32 kDeep = 48u;
+        constexpr u32 kDeep = 500u; // over kMaxTermDepth (416)
         std::vector<u8> aml;
-        aml.reserve(kDeep * 3u + 3u);
+        aml.reserve(kDeep * 4u + 3u);
         for (u32 lvl = 0; lvl < kDeep; ++lvl)
         {
-            const u32 rem = (kDeep - lvl - 1u) * 3u + 3u;
+            const u32 rem = (kDeep - lvl - 1u) * 4u + 3u;
             // For total block <= 63 bytes we could use 1-byte PkgLength,
             // so build from outside in with 2-byte PkgLength (12 bits).
             const u32 plen = rem + 3u;

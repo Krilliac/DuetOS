@@ -160,8 +160,32 @@ void DockSurfaceSelfTest()
         return;
     }
 
+    // 8: Assistant panel chip bar, transcript, scrollbar, input pill & send button hit-testing.
+    DockSurface ask;
+    ask.SummonWithSize(client, kAssistantFloatWidthPct, kAssistantFloatHeightPct, kAssistantFloatMinW,
+                       kAssistantFloatMinH);
+    const Rect askSurf = ask.SurfaceRect(client);
+    const Rect c0 = AssistantChipRect(askSurf, 0u);
+    const Rect c3 = AssistantChipRect(askSurf, 3u);
+    const Rect tr = AssistantTranscriptRect(askSurf);
+    const Rect pill = AssistantInputPillRect(askSurf);
+    const Rect send = AssistantSendBtnRect(askSurf);
+    if (c0.w == 0u || c3.w == 0u || tr.w == 0u || pill.w == 0u || send.w == 0u || tr.y < c0.y + c0.h ||
+        pill.y < tr.y + tr.h)
+    {
+        fail(20);
+        return;
+    }
+    if (AssistantHitTest(ask, client, c0.x + 4u, c0.y + 4u, true).kind != AssistantHitKind::Chip ||
+        AssistantHitTest(ask, client, send.x + 4u, send.y + 4u, true).kind != AssistantHitKind::SendBtn ||
+        AssistantHitTest(ask, client, pill.x + 8u, pill.y + 8u, true).kind != AssistantHitKind::InputBox)
+    {
+        fail(21);
+        return;
+    }
+
     arch::SerialWrite("[dock-selftest] PASS (gutter hit x4+miss, dock split L/R/B, float overlay, drag-snap+preview+"
-                      "hysteresis, resize+reflow)\n");
+                      "hysteresis, resize+reflow, assistant layout)\n");
 }
 
 } // namespace duetos::apps::browser

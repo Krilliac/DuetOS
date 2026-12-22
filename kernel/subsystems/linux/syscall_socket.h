@@ -41,12 +41,30 @@ i64 DoSocketpair(u64 domain, u64 type, u64 protocol, u64 user_sv);
 i64 SocketFdRead(u32 idx, u64 user_dst, u64 len, bool nonblocking = false);
 i64 SocketFdWrite(u32 idx, u64 user_src, u64 len, bool nonblocking = false);
 
-// Called from syscall_file.cpp's DoClose dispatch arm.
+// True when `fd` is a socket with SO_RCVTIMEO set. A receive on such a socket
+// is never restarted after a signal (signal(7)).
+bool SocketFdHasReceiveTimeout(::duetos::core::Process* p, u64 fd);
+
+// Destroy callback of a socket's KFile: drops what is queued for the socket
+// (SCM_RIGHTS) and its pool reference. May run nested inside itself, when a
+// queued descriptor was the last one of another socket; the nested call only
+// notes the socket and the outermost one releases it, so stack use is bounded.
+// Task context, no spinlock held.
 void SocketFdRelease(u32 idx);
+
+// A reference to the KFile of socket `idx` was dropped and others may remain.
+// When all that remain are queued in sockets nobody can receive from, the
+// destroy callback would never run; this finds and releases them. Costs one
+// load unless `idx` itself is in flight. Task context, no spinlock held.
+void SocketFdHolderDropped(u32 idx);
 
 // Non-blocking readiness probes for poll/select/epoll_wait.
 bool SocketFdReadReady(u32 idx);
 bool SocketFdWriteReady(u32 idx);
 bool SocketFdHangup(u32 idx);
+// Edge-trigger tokens (epoll_trigger.h) and EPOLLRDHUP: the peer has stopped
+// sending, even if its last bytes are still unread.
+void SocketFdPollTokens(u32 idx, u64* in, u64* out);
+bool SocketFdPeerFinished(u32 idx);
 
 } // namespace duetos::subsystems::linux::internal

@@ -19,6 +19,7 @@
 typedef unsigned long long size_t;
 typedef unsigned short wchar_t16; /* Win32 wchar_t is UTF-16, 16 bits */
 
+#include "../kernel32/kernel32_wpath.h"
 #include "msvcrt_exc.h"
 
 /* Clang recognises a subset of the str* builtins but not every
@@ -655,6 +656,8 @@ __declspec(dllexport) int _kbhit(void)
     return 0;
 }
 
+static long long msvcrt_sys_write(int fd, const char* p, long long n);
+
 __declspec(dllexport) int _cputs(const char* s)
 {
     if (s == 0)
@@ -662,12 +665,7 @@ __declspec(dllexport) int _cputs(const char* s)
     int n = 0;
     while (s[n] != 0)
         ++n;
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)2) /* SYS_WRITE */, "D"((long long)1), "S"((long long)s), "d"((long long)n)
-                     : "memory");
-    return rv == n ? 0 : -1;
+    return msvcrt_sys_write(1, s, n) == n ? 0 : -1;
 }
 
 /* signal — store handler in a static slot. Table is sized so the
@@ -840,7 +838,12 @@ static void msvcrt_sys_heap_free_raw(void* p)
 }
 #endif /* !DUETOS_MSVCRT_HOST_TEST */
 
-static long long msvcrt_open_or_create_path(const char* path, int want_create, int want_trunc, int want_append)
+#define MSVCRT_OPEN_EXISTS (-2LL)
+
+/* want_excl (_O_CREAT | _O_EXCL) refuses a name that exists already with
+ * MSVCRT_OPEN_EXISTS; any other failure is -1. */
+static long long msvcrt_open_or_create_path(const char* path, int want_create, int want_trunc, int want_append,
+                                            int want_excl)
 {
     char norm[256];
     int rel = 0;
@@ -862,10 +865,13 @@ static long long msvcrt_open_or_create_path(const char* path, int want_create, i
     long long h = msvcrt_sys_open_raw(norm, n);
     if (h < 0 && has_disk_path)
         h = msvcrt_sys_open_raw(disk_path, n + 8);
-    if (!want_create)
-        return h;
     if (h >= 0)
     {
+        if (want_excl)
+        {
+            (void)msvcrt_sys_close_raw(h);
+            return MSVCRT_OPEN_EXISTS;
+        }
         if (want_trunc)
         {
             /* Truncate in place on the resolved open handle — never unlink+recreate
@@ -883,6 +889,8 @@ static long long msvcrt_open_or_create_path(const char* path, int want_create, i
             (void)msvcrt_sys_seek_raw(h, 0, 2);
         return h;
     }
+    if (!want_create)
+        return -1;
     long long created = msvcrt_sys_create_raw(norm, n);
     if (!msvcrt_is_file_handle(created) && has_disk_path)
         created = msvcrt_sys_create_raw(disk_path, n + 8);
@@ -928,7 +936,7 @@ __declspec(dllexport) DUETOS_FILE* fopen(const char* path, const char* mode)
             }
         }
     }
-    long long h = msvcrt_open_or_create_path(path, want_create, want_trunc, want_append);
+    long long h = msvcrt_open_or_create_path(path, want_create, want_trunc, want_append, 0);
     if (!msvcrt_is_file_handle(h))
         return 0;
     return msvcrt_alloc_file(h);
@@ -1157,14 +1165,24 @@ static int iob_is_std(const void* f)
     return p >= base && p < base + sizeof(_iob);
 }
 
-/* Low-level: write n bytes to fd via SYS_WRITE (syscall 2). */
-static void msvcrt_sys_write(int fd, const char* p, long long n)
+/* Low-level: write n bytes to fd via SYS_WRITE (syscall 2), which takes at
+ * most 4096 bytes a call. Returns the bytes taken. */
+static long long msvcrt_sys_write(int fd, const char* p, long long n)
 {
-    long long discard;
-    __asm__ volatile("int $0x80"
-                     : "=a"(discard)
-                     : "a"((long long)2) /* SYS_WRITE */, "D"((long long)fd), "S"((long long)p), "d"(n)
-                     : "memory");
+    long long done = 0;
+    while (done < n)
+    {
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)2) /* SYS_WRITE */, "D"((long long)fd), "S"((long long)(p + done)),
+                           "d"(n - done)
+                         : "memory");
+        if (rv <= 0)
+            break;
+        done += rv;
+    }
+    return done;
 }
 
 /* fwrite: std streams (1/2) route to SYS_WRITE(fd=1); a heap
@@ -1463,6 +1481,30 @@ static void msvcrt_emit_arg_byte(char* buf, size_t cap, size_t* pos, char c, int
         msvcrt_emit_char(buf, cap, pos, c);
 }
 
+/* An integer from its `n` digits in `rev` (lowest first). The precision is the
+ * least number of digits and switches zero padding off. */
+static void msvcrt_emit_int(char* buf, size_t cap, size_t* pos, int n, const char* rev, int neg, int width, int prec,
+                            int left, char pad)
+{
+    if (prec == 0 && n == 1 && rev[0] == '0')
+        n = 0;
+    const int zeros = prec > n ? prec - n : 0;
+    const int total = n + zeros + (neg ? 1 : 0);
+    const int pad_zero = pad == '0' && !left && prec < 0;
+    if (!left && !pad_zero)
+        msvcrt_emit_pad(buf, cap, pos, width, total, ' ');
+    if (neg)
+        msvcrt_emit_char(buf, cap, pos, '-');
+    if (pad_zero)
+        msvcrt_emit_pad(buf, cap, pos, width, total, '0');
+    for (int i = 0; i < zeros; ++i)
+        msvcrt_emit_char(buf, cap, pos, '0');
+    for (int i = n - 1; i >= 0; --i)
+        msvcrt_emit_char(buf, cap, pos, rev[i]);
+    if (left)
+        msvcrt_emit_pad(buf, cap, pos, width, total, ' ');
+}
+
 /* wide == 0: narrow printf semantics (%s = char*, %ls / %S = wchar_t16*).
  * wide == 1: wide printf semantics for the UTF-8 scratch pass (%s / %ls /
  * %c are UTF-16 arguments, %hs / %S / %C are narrow). */
@@ -1496,14 +1538,14 @@ static int msvcrt_vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, in
             if (width < 0)
             {
                 left = 1;
-                width = -width;
+                width = (int)(0u - (unsigned)width);
             }
             ++fmt;
         }
         else
         {
             while (*fmt >= '0' && *fmt <= '9')
-                width = width * 10 + (*fmt++ - '0');
+                width = width < 100000000 ? width * 10 + (*fmt++ - '0') : (++fmt, width);
         }
         int prec = -1;
         if (*fmt == '.')
@@ -1512,13 +1554,15 @@ static int msvcrt_vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, in
             if (*fmt == '*')
             {
                 prec = va_arg_ptr(ap, int);
+                if (prec > 100000000)
+                    prec = 100000000; /* more digits than any field holds; the padding below stays in range */
                 ++fmt;
             }
             else
             {
                 prec = 0;
                 while (*fmt >= '0' && *fmt <= '9')
-                    prec = prec * 10 + (*fmt++ - '0');
+                    prec = prec < 100000000 ? prec * 10 + (*fmt++ - '0') : (++fmt, prec);
             }
         }
         int mod = 0; /* 0=int, 1=long, 2=long long, 3=size_t */
@@ -1613,32 +1657,30 @@ static int msvcrt_vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, in
                 static const wchar_t16 kNullW[] = {'(', 'n', 'u', 'l', 'l', ')', 0};
                 if (!ws)
                     ws = kNullW;
-                /* Width and precision count characters, not UTF-16 units. */
+                /* Width and precision count UTF-16 units, as on Windows. The
+                 * field need not end with a NUL, so no unit past the
+                 * precision is read, not even to complete a pair. */
                 size_t units = 0;
-                int nch = 0;
-                while (ws[units] && (prec < 0 || nch < prec))
-                {
-                    unsigned cp;
-                    units += (size_t)msvcrt_utf16_next(ws + units, &cp);
-                    ++nch;
-                }
+                while ((prec < 0 || units < (size_t)prec) && ws[units])
+                    ++units;
                 if (!left)
-                    msvcrt_emit_pad(buf, cap, &pos, width, nch, pad);
+                    msvcrt_emit_pad(buf, cap, &pos, width, (int)units, pad);
                 for (size_t u = 0; u < units;)
                 {
+                    const wchar_t16 pair[2] = {ws[u], u + 1u < units ? ws[u + 1u] : (wchar_t16)0};
                     unsigned cp;
-                    u += (size_t)msvcrt_utf16_next(ws + u, &cp);
+                    u += (size_t)msvcrt_utf16_next(pair, &cp);
                     msvcrt_emit_utf8(buf, cap, &pos, cp);
                 }
                 if (left)
-                    msvcrt_emit_pad(buf, cap, &pos, width, nch, ' ');
+                    msvcrt_emit_pad(buf, cap, &pos, width, (int)units, ' ');
                 break;
             }
             const char* s = va_arg_ptr(ap, const char*);
             if (!s)
                 s = "(null)";
             size_t n = 0;
-            while (s[n] && (prec < 0 || (int)n < prec))
+            while ((prec < 0 || (int)n < prec) && s[n])
                 ++n;
             if (!left)
                 msvcrt_emit_pad(buf, cap, &pos, width, (int)n, pad);
@@ -1673,13 +1715,7 @@ static int msvcrt_vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, in
             }
             else
                 u = (unsigned long long)v;
-            int n = msvcrt_fmt_int(tmp, u, 10, 0);
-            int total = n + (neg ? 1 : 0);
-            msvcrt_emit_pad(buf, cap, &pos, width, total, pad);
-            if (neg)
-                msvcrt_emit_char(buf, cap, &pos, '-');
-            for (int i = n - 1; i >= 0; --i)
-                msvcrt_emit_char(buf, cap, &pos, tmp[i]);
+            msvcrt_emit_int(buf, cap, &pos, msvcrt_fmt_int(tmp, u, 10, 0), tmp, neg, width, prec, left, pad);
             break;
         }
         case 'u':
@@ -1701,10 +1737,7 @@ static int msvcrt_vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, in
                 v = (unsigned char)v;
             int base = (spec == 'u') ? 10 : 16;
             int upper = (spec == 'X');
-            int n = msvcrt_fmt_int(tmp, v, base, upper);
-            msvcrt_emit_pad(buf, cap, &pos, width, n, pad);
-            for (int i = n - 1; i >= 0; --i)
-                msvcrt_emit_char(buf, cap, &pos, tmp[i]);
+            msvcrt_emit_int(buf, cap, &pos, msvcrt_fmt_int(tmp, v, base, upper), tmp, 0, width, prec, left, pad);
             break;
         }
         case 'p':
@@ -1741,14 +1774,12 @@ static int msvcrt_vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
  * The formatter counts the full length even when it truncates, so a
  * call formats into the caller's stack scratch first; output that does
  * not fit is formatted again, from a va_copy, into an exact-size
- * SYS_HEAP_ALLOC block. Console output then goes out in
- * MSVCRT_WRITE_CHUNK pieces. Nothing is truncated; only a failed
+ * SYS_HEAP_ALLOC block, and msvcrt_sys_write repeats until the console
+ * has all of it. Nothing is truncated; only a failed
  * allocation (reported as -1, with the stack prefix still written)
  * limits a call. Ownership: the heap block belongs to the MsvcrtText
  * and is freed by msvcrt_text_release.
  * ------------------------------------------------------------------ */
-
-#define MSVCRT_WRITE_CHUNK 4096u
 
 typedef struct
 {
@@ -1857,18 +1888,6 @@ static MsvcrtText msvcrt_wfmt_full(const wchar_t16* wfmt, char* stack, size_t ca
     return t;
 }
 
-/* Console write in bounded pieces. */
-static void msvcrt_write_chunked(const char* p, size_t n)
-{
-    while (n > 0)
-    {
-        const size_t k = n < MSVCRT_WRITE_CHUNK ? n : MSVCRT_WRITE_CHUNK;
-        msvcrt_sys_write(1, p, (long long)k);
-        p += k;
-        n -= k;
-    }
-}
-
 /* Emit formatted text to a stream (fwrite) or the console (f == 0);
  * returns the printf result. */
 static int msvcrt_emit_text(void* f, MsvcrtText* t, size_t stack_cap)
@@ -1878,7 +1897,7 @@ static int msvcrt_emit_text(void* f, MsvcrtText* t, size_t stack_cap)
     if (f)
         fwrite(t->p, 1, len, f);
     else
-        msvcrt_write_chunked(t->p, len);
+        msvcrt_sys_write(1, t->p, (long long)len);
     msvcrt_text_release(t);
     return full;
 }
@@ -2282,29 +2301,38 @@ __declspec(dllexport) long long _open_osfhandle(long long osfhandle, int flags)
     return msvcrt_is_file_handle(osfhandle) ? (long long)(unsigned int)osfhandle : -1LL;
 }
 
+__declspec(dllexport) int* _errno(void);
+
 __declspec(dllexport) int _open(const char* path, int oflag, ...)
 {
     if (!path)
         return -1;
     int want_create = (oflag & 0x0100) != 0;
-    int want_trunc = (oflag & 0x0200) != 0;
+    /* _O_TRUNC, only with write access. */
+    int want_trunc = (oflag & 0x0200) != 0 && (oflag & 0x0003) != 0;
     int want_append = (oflag & 0x0008) != 0;
-    long long h = msvcrt_open_or_create_path(path, want_create, want_trunc, want_append);
-    return msvcrt_is_file_handle(h) ? (int)h : -1;
+    int want_excl = want_create && (oflag & 0x0400) != 0;
+    long long h = msvcrt_open_or_create_path(path, want_create, want_trunc, want_append, want_excl);
+    if (!msvcrt_is_file_handle(h))
+    {
+        *_errno() = h == MSVCRT_OPEN_EXISTS ? 17 /* EEXIST */ : 2 /* ENOENT */;
+        return -1;
+    }
+    return (int)h;
 }
 
 __declspec(dllexport) int _wopen(const wchar_t16* path, int oflag, ...)
 {
     if (!path)
         return -1;
+    /* A name with no byte form, or too long, names no file: a masked or cut
+     * one would open another. */
     char ascii[256];
-    int i = 0;
-    while (i < 255 && path[i])
+    if (Win32WidePathToNarrow(path, ascii, (int)sizeof(ascii)) < 0)
     {
-        ascii[i] = (char)(path[i] & 0xFF);
-        ++i;
+        *_errno() = 2; /* ENOENT */
+        return -1;
     }
-    ascii[i] = 0;
     return _open(ascii, oflag);
 }
 
@@ -3310,9 +3338,14 @@ __declspec(dllexport) DUETOS_FILE* _wfopen(const wchar_t16* wpath, const wchar_t
 {
     if (!wpath)
         return (DUETOS_FILE*)0;
-    char apath[512];
+    /* The name _wopen would open: one byte per unit, never masked or cut. */
+    char apath[256];
     char amode[32];
-    msvcrt_w_to_utf8(wpath, apath, sizeof(apath));
+    if (Win32WidePathToNarrow(wpath, apath, (int)sizeof(apath)) < 0)
+    {
+        *_errno() = 2; /* ENOENT */
+        return (DUETOS_FILE*)0;
+    }
     msvcrt_w_to_utf8(wmode, amode, sizeof(amode));
     return fopen(apath, amode);
 }
@@ -3460,10 +3493,12 @@ __declspec(dllexport) int _getpid(void)
 
 __declspec(dllexport) void _amsg_exit(int rterrnum)
 {
+    /* SYS_PROCESS_TERMINATE on the current process: a runtime error ends
+     * every thread, not only this one. */
     long long discard;
     __asm__ volatile("int $0x80"
                      : "=a"(discard)
-                     : "a"((long long)0) /* SYS_EXIT */, "D"((long long)rterrnum)
+                     : "a"((long long)145), "D"((long long)-1), "S"((long long)rterrnum)
                      : "memory");
     for (;;)
     {

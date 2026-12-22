@@ -225,19 +225,23 @@ static DuetEtwState* adv_get_etw_state(void)
 #define ERROR_REGISTRY_IO_FAILED 1016UL
 #define ERROR_KEY_DELETED 1018UL
 
-static void reg_w_to_a(const wchar_t16* src, char* dst, DWORD cap)
+/* Narrow a registry key or value name. The kernel's names are ASCII, so a unit it
+ * cannot carry, or a name that does not fit, is refused (0): masking or cutting would
+ * name a different key or value. NULL is the empty name. */
+static int reg_w_to_a(const wchar_t16* src, char* dst, DWORD cap)
 {
     DWORD i = 0;
-    if (src)
+    for (; src && src[i]; ++i)
     {
-        while (i + 1 < cap && src[i])
+        if (src[i] >= 0x7Fu || i + 1u >= cap)
         {
-            dst[i] = (char)(src[i] & 0xFF);
-            ++i;
+            dst[0] = 0;
+            return 0;
         }
+        dst[i] = (char)src[i];
     }
-    if (cap > 0)
-        dst[i] = 0;
+    dst[i] = 0;
+    return 1;
 }
 
 static unsigned long long adv_norm_hkey(HANDLE hKey)
@@ -357,7 +361,12 @@ __declspec(dllexport) LSTATUS RegOpenKeyExA(HANDLE hKey, const char* subkey, DWO
 __declspec(dllexport) LSTATUS RegOpenKeyExW(HANDLE hKey, const wchar_t16* subkey, DWORD opts, DWORD access, HANDLE* out)
 {
     char abuf[256];
-    reg_w_to_a(subkey, abuf, sizeof(abuf));
+    if (!reg_w_to_a(subkey, abuf, sizeof(abuf)))
+    {
+        if (out)
+            *out = (HANDLE)0;
+        return ERROR_FILE_NOT_FOUND;
+    }
     return RegOpenKeyExA(hKey, abuf, opts, access, out);
 }
 
@@ -427,7 +436,8 @@ __declspec(dllexport) LSTATUS RegQueryValueExW(HANDLE hKey, const wchar_t16* nam
 {
     (void)reserved;
     char abuf[128];
-    reg_w_to_a(name, abuf, sizeof(abuf));
+    if (!reg_w_to_a(name, abuf, sizeof(abuf)))
+        return ERROR_FILE_NOT_FOUND;
     return reg_query_value_sys(hKey, abuf, type, data, cb);
 }
 
@@ -458,7 +468,12 @@ __declspec(dllexport) LSTATUS RegQueryValueA(HANDLE hKey, const char* subkey, ch
 __declspec(dllexport) LSTATUS RegQueryValueW(HANDLE hKey, const wchar_t16* subkey, wchar_t16* value, LONG* cb)
 {
     char suba[256];
-    reg_w_to_a(subkey, suba, sizeof(suba));
+    if (!reg_w_to_a(subkey, suba, sizeof(suba)))
+    {
+        if (cb)
+            *cb = 0;
+        return ERROR_FILE_NOT_FOUND;
+    }
     HANDLE target = hKey;
     HANDLE opened = (HANDLE)0;
     if (suba[0] != '\0')
@@ -521,7 +536,12 @@ __declspec(dllexport) LSTATUS RegCreateKeyExW(HANDLE hKey, const wchar_t16* subk
 {
     (void)cls;
     char abuf[256];
-    reg_w_to_a(subkey, abuf, sizeof(abuf));
+    if (!reg_w_to_a(subkey, abuf, sizeof(abuf)))
+    {
+        if (out)
+            *out = (HANDLE)0;
+        return ERROR_INVALID_PARAMETER;
+    }
     return RegCreateKeyExA(hKey, abuf, reserved, (const char*)0, opts, access, sec, out, disp);
 }
 
@@ -547,14 +567,8 @@ __declspec(dllexport) LSTATUS RegDeleteKeyW(HANDLE hKey, const wchar_t16* subkey
     if (hKey == (HANDLE)0 || !subkey || subkey[0] == 0)
         return ERROR_INVALID_PARAMETER;
     char abuf[256];
-    unsigned long i = 0;
-    for (; subkey[i] != 0; ++i)
-    {
-        if (i + 1u >= sizeof(abuf) || subkey[i] >= 0x7Fu)
-            return ERROR_INVALID_PARAMETER;
-        abuf[i] = (char)subkey[i];
-    }
-    abuf[i] = '\0';
+    if (!reg_w_to_a(subkey, abuf, sizeof(abuf)))
+        return ERROR_INVALID_PARAMETER;
     return RegDeleteKeyA(hKey, abuf);
 }
 
@@ -570,7 +584,8 @@ __declspec(dllexport) LSTATUS RegDeleteValueA(HANDLE hKey, const char* name)
 __declspec(dllexport) LSTATUS RegDeleteValueW(HANDLE hKey, const wchar_t16* name)
 {
     char abuf[128];
-    reg_w_to_a(name, abuf, sizeof(abuf));
+    if (!reg_w_to_a(name, abuf, sizeof(abuf)))
+        return ERROR_FILE_NOT_FOUND;
     return RegDeleteValueA(hKey, abuf);
 }
 
@@ -812,7 +827,8 @@ __declspec(dllexport) LSTATUS RegSetValueExW(HANDLE hKey, const wchar_t16* name,
 {
     (void)reserved;
     char abuf[64];
-    reg_w_to_a(name, abuf, sizeof(abuf));
+    if (!reg_w_to_a(name, abuf, sizeof(abuf)))
+        return ERROR_INVALID_PARAMETER;
     return reg_set_value_core(hKey, abuf, type, data, cb);
 }
 

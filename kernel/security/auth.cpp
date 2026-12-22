@@ -408,11 +408,11 @@ u64 NowNs()
 
 // Set the (possibly empty) password on an account slot. Empty
 // password => has_password = false and the record is zeroed; the
-// account can be logged into by supplying an empty password (the
-// guest seed relies on this). Non-empty password => a fresh
-// Argon2id record is derived (V2 default; see password_hash.cpp's
-// PasswordHashCreateV2). PBKDF2 fallback fires only when Argon2id
-// can't run (KMalloc exhaustion under heavy heap pressure).
+// account can be logged into by supplying an empty password.
+// Non-empty password => a fresh Argon2id record is derived (V2
+// default; see password_hash.cpp's PasswordHashCreateV2). PBKDF2
+// fallback fires only when Argon2id can't run (KMalloc exhaustion
+// under heavy heap pressure).
 //
 // Must be called OUTSIDE g_auth_lock (PasswordHashCreateV2 allocates
 // Argon2id scratch via KMalloc).
@@ -473,8 +473,8 @@ Account* FindAccountLocked(const char* username)
 //
 // There is no well-known default credential. `admin` is seeded with a
 // random one-time password written to the local console and shown on
-// the local login screen; `guest` is seeded disabled (random password
-// nobody is told). Boot self-test builds seed `admin` with
+// the local login screen; `guest` is seeded disabled (a record no password
+// matches). Boot self-test builds seed `admin` with
 // kAuthBootSelfTestPassword for the in-kernel self-tests and rotate it
 // to a one-time password when AuthEndBootSelfTestWindow runs.
 //
@@ -492,8 +492,6 @@ constexpr u32 kFirstBootPasswordChars = 16;
 // 32 symbols (5 bits each, no 'l'/'1'/'0'/'8' look-alikes): 16 chars = 80 bits.
 constexpr char kFirstBootAlphabet[] = "abcdefghijkmnopqrstuvwxyz2345679";
 static_assert(sizeof(kFirstBootAlphabet) - 1u == 32u, "alphabet must be 32 symbols (5-bit mask)");
-constexpr u32 kDisabledPasswordChars = 48;
-static_assert(kDisabledPasswordChars < kAuthPasswordMax, "disabled password must fit the password cap");
 
 constinit char g_first_boot_pw[kFirstBootPasswordChars + 1] = {};
 constinit bool g_first_boot_pw_active = false;
@@ -502,6 +500,18 @@ constinit bool g_selftest_window_open = false;
 constinit bool g_selftest_window_closed = false;
 constinit bool g_selftest_rotating = false;
 
+// Make `a` a disabled account: it holds a record no password derives to (the
+// decoy's shape: random salt and tag, the same algorithm and cost as a real
+// record). A refused login costs the same as any other, and creating it runs
+// no KDF. It also does not depend on the RNG's quality: a predicted tag
+// still cannot be turned into a password, while a predicted random password
+// could simply be typed. Call OUTSIDE g_auth_lock.
+void SetDisabledAccountRecord(Account* a)
+{
+    duetos::security::PasswordHashCreateDecoyV2(&a->record);
+    a->has_password = true;
+}
+
 // Fill `out[0..n)` with random alphabet symbols and NUL-terminate at out[n].
 // Returns true when the pool is seeded from hardware (core::RandomIsSeeded:
 // >= 32 credited RDSEED/RDRAND/TPM/virtio-rng bytes), the same predicate
@@ -509,15 +519,16 @@ constinit bool g_selftest_rotating = false;
 // CPU RNG that answers the probe but fails while seeding leaves only a
 // TSC seed, which a local attacker can partly model, so the caller marks
 // the credential weak. AuthInit runs before TPM / virtio-rng bring-up, so
-// there is no other entropy source to wait for; we still draw it and the
-// forced change at first login replaces it.
+// the only other source to wait for is the TSC-jitter collector, which the
+// boot runs first (BootBringupDesktop); if that fails too we still draw the
+// password and the forced change at first login replaces it.
 bool RandomPasswordInto(char* out, u32 n)
 {
     const bool hardware = duetos::core::RandomIsSeeded();
-    u8 raw[kDisabledPasswordChars];
-    if (n > kDisabledPasswordChars)
+    u8 raw[kFirstBootPasswordChars];
+    if (n > kFirstBootPasswordChars)
     {
-        n = kDisabledPasswordChars;
+        n = kFirstBootPasswordChars;
     }
     duetos::core::RandomFillBytes(raw, n);
     for (u32 i = 0; i < n; ++i)
@@ -677,8 +688,8 @@ bool AdminHoldsSelfTestCredential()
 }
 
 // A store written by an older build may carry a passwordless guest, which
-// VerifyPasswordOnAccount would accept with an empty password. Give it a
-// random password nobody is told (disabled), like a freshly seeded guest.
+// VerifyPasswordOnAccount would accept with an empty password. Disable it,
+// like a freshly seeded guest.
 void DisablePasswordlessGuest()
 {
     bool passwordless = false;
@@ -696,11 +707,8 @@ void DisablePasswordlessGuest()
     {
         return;
     }
-    char pw[kDisabledPasswordChars + 1];
-    (void)RandomPasswordInto(pw, kDisabledPasswordChars);
     Account fresh{};
-    SetAccountPassword(&fresh, pw);
-    SecureZero(pw, sizeof(pw));
+    SetDisabledAccountRecord(&fresh);
     bool installed = false;
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
@@ -717,7 +725,7 @@ void DisablePasswordlessGuest()
     if (installed)
     {
         (void)AuthSavePersisted();
-        KLOG_WARN("auth", "restored store had a passwordless guest: disabled it (random password)");
+        KLOG_WARN("auth", "restored store had a passwordless guest: disabled it");
     }
 }
 
@@ -1161,11 +1169,6 @@ void AuthInit()
     {
         admin_pw_weak = !RandomPasswordInto(admin_pw, kFirstBootPasswordChars);
     }
-    // Guest is disabled: a random password that is never stored anywhere
-    // else or shown to anyone.
-    char guest_pw[kDisabledPasswordChars + 1];
-    (void)RandomPasswordInto(guest_pw, kDisabledPasswordChars);
-
     // Prepare the built-in admin/guest seeds OUTSIDE g_auth_lock because
     // PasswordHashCreateV2 allocates Argon2id scratch via KMalloc.
     Account default_admin{};
@@ -1182,10 +1185,9 @@ void AuthInit()
     Account default_guest{};
     default_guest.in_use = true;
     default_guest.role = AuthRole::Guest;
-    SetAccountPassword(&default_guest, guest_pw);
+    SetDisabledAccountRecord(&default_guest);
     StrCopy(default_guest.name, "guest", kAuthNameMax);
     default_guest.created_ns = NowNs();
-    SecureZero(guest_pw, sizeof(guest_pw));
 
     // Seed default admin/guest FIRST so the live table always starts from a
     // clean fail-closed baseline before probing persisted sealed storage.
@@ -1441,6 +1443,22 @@ duetos::security::PasswordHashRecordV2 AuthDecoyRecordForTest()
 namespace
 {
 
+// End a lockout whose time is over: the deadline and the failure counter go
+// together, so the next kAuthLockoutThreshold failures lock again. Every path
+// that reads the deadline calls this first; one that does not leaves a stale
+// deadline behind, and CountFailedAttempt then never arms a new one. True when
+// a lockout ended here. Caller holds g_auth_lock.
+bool ExpireLockoutLocked(Account* a, u64 now_ns)
+{
+    if (a->locked_until_ns == 0 || now_ns < a->locked_until_ns)
+    {
+        return false;
+    }
+    a->locked_until_ns = 0;
+    a->failed_attempts = 0;
+    return true;
+}
+
 // Count one failed password check against `name` and lock the account at
 // the threshold. Takes g_auth_lock itself; logs and publishes outside it.
 void CountFailedAttempt(const char* name, u64 now_ns)
@@ -1453,6 +1471,7 @@ void CountFailedAttempt(const char* name, u64 now_ns)
         Account* a = FindAccountLocked(name);
         if (a != nullptr)
         {
+            (void)ExpireLockoutLocked(a, now_ns);
             if (a->failed_attempts < 0xFFFFFFFFu)
             {
                 ++a->failed_attempts;
@@ -1502,20 +1521,9 @@ bool VerifyImpl(const char* username, const char* password, bool one_time_only)
         {
             found = true;
             a->last_attempt_ns = now_ns;
-            if (a->locked_until_ns != 0)
-            {
-                if (now_ns < a->locked_until_ns)
-                {
-                    locked = true;
-                }
-                else
-                {
-                    a->locked_until_ns = 0;
-                    a->failed_attempts = 0;
-                    auto_unlocked = true;
-                    auto_unlock_role = a->role;
-                }
-            }
+            auto_unlocked = ExpireLockoutLocked(a, now_ns);
+            auto_unlock_role = a->role;
+            locked = a->locked_until_ns != 0;
             snap = *a;
             snapshot_gen = a->password_gen;
             StrCopy(name_buf, a->name, kAuthNameMax);
@@ -1534,8 +1542,10 @@ bool VerifyImpl(const char* username, const char* password, bool one_time_only)
         // an unknown user doesn't respond faster than a bad password
         // against a real user.
         (void)sec::PasswordHashVerifyV2(pw, pw_len, decoy_copy);
-        sec::EventRingPublishKind(sec::EventKind::AuthLoginFailure, 0u, 0ULL, 0ULL,
-                                  username != nullptr ? username : "");
+        // Never the submitted text: the sign-in form starts in the user-name
+        // field, so it can be a password. Not a hash either: a short password
+        // can be guessed from one.
+        sec::EventRingPublishKind(sec::EventKind::AuthLoginFailure, 0u, 2ULL /*unknown user*/, 0ULL, "<unknown>");
         return false;
     }
 
@@ -2115,20 +2125,27 @@ bool AuthChangePassword(const char* username, const char* old_password, const ch
     duetos::security::PasswordHashRecordV2 decoy_copy{};
     bool found = false;
     bool locked = false;
+    bool auto_unlocked = false;
     u32 snapshot_gen = 0u;
     char name_buf[kAuthNameMax] = {};
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
         decoy_copy = g_decoy_record;
-        const Account* a = FindAccountLocked(username);
+        Account* a = FindAccountLocked(username);
         if (a != nullptr)
         {
+            auto_unlocked = ExpireLockoutLocked(a, now_ns);
+            locked = a->locked_until_ns != 0;
             snap = *a;
             snapshot_gen = a->password_gen;
             found = true;
-            locked = a->locked_until_ns != 0 && now_ns < a->locked_until_ns;
             StrCopy(name_buf, a->name, kAuthNameMax);
         }
+    }
+    if (auto_unlocked)
+    {
+        duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountUnlocked, 0u, 0ULL,
+                                               static_cast<u64>(snap.role), name_buf);
     }
     if (!found)
     {
@@ -2279,21 +2296,10 @@ bool AuthIsLocked(const char* username)
         {
             return false;
         }
-        if (a->locked_until_ns != 0)
-        {
-            if (now_ns < a->locked_until_ns)
-            {
-                locked = true;
-            }
-            else
-            {
-                a->locked_until_ns = 0;
-                a->failed_attempts = 0;
-                auto_unlocked = true;
-                role = a->role;
-                StrCopy(name_copy, a->name, kAuthNameMax);
-            }
-        }
+        auto_unlocked = ExpireLockoutLocked(a, now_ns);
+        locked = a->locked_until_ns != 0;
+        role = a->role;
+        StrCopy(name_copy, a->name, kAuthNameMax);
     }
 
     if (auto_unlocked)
@@ -2454,7 +2460,7 @@ u32 ComputePayloadBytes(u32 account_count)
     return kAuthSubHeaderBytes + account_count * kAccountSnapshotRecordBytes;
 }
 
-bool EncodeAccount(const Account& a, u8 out[kAccountSnapshotRecordBytes])
+bool EncodeAccount(const Account& a, u64 now_ns, u8 out[kAccountSnapshotRecordBytes])
 {
     for (u32 i = 0; i < kAccountSnapshotRecordBytes; ++i)
     {
@@ -2508,9 +2514,13 @@ bool EncodeAccount(const Account& a, u8 out[kAccountSnapshotRecordBytes])
     off += 8;
     StoreU64LE(out + off, a.last_attempt_ns);
     off += 8;
-    StoreU64LE(out + off, a.locked_until_ns);
+    // The deadline is a time on this boot's clock (ImportPlainPayload
+    // bounds it on the way in). A lockout that is over is stored as none, so it does
+    // not start again on a later boot.
+    const bool lock_over = a.locked_until_ns != 0 && now_ns >= a.locked_until_ns;
+    StoreU64LE(out + off, lock_over ? 0u : a.locked_until_ns);
     off += 8;
-    StoreU32LE(out + off, a.failed_attempts);
+    StoreU32LE(out + off, lock_over ? 0u : a.failed_attempts);
     off += 4;
     StoreU32LE(out + off, a.total_logins);
     off += 4;
@@ -2733,6 +2743,7 @@ bool EncodeSnapshotPlainLocked(u8* plain, u32* payload_out)
     StoreU32LE(plain + off, 0);
     off += 4;
 
+    const u64 now_ns = NowNs();
     bool encode_ok = true;
     for (u32 i = 0; i < kAuthMaxAccounts; ++i)
     {
@@ -2740,7 +2751,7 @@ bool EncodeSnapshotPlainLocked(u8* plain, u32* payload_out)
         {
             continue;
         }
-        if (!EncodeAccount(g_accounts[i], plain + off))
+        if (!EncodeAccount(g_accounts[i], now_ns, plain + off))
         {
             encode_ok = false;
             break;
@@ -2913,6 +2924,12 @@ bool ImportPlainPayload(const u8* plain, u32 record_size)
         return false;
     }
 
+    // A stored lockout deadline is a since-boot time of the boot that saved
+    // it; this boot's clock started again at zero. Taken as it is, it could
+    // refuse the right password for as long as that boot had been up. No
+    // lockout lasts longer than kAuthLockoutDurationNs from now.
+    const u64 latest_deadline = NowNs() + kAuthLockoutDurationNs;
+
     // Atomic commit under g_auth_lock after full authentication & validation.
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
@@ -2921,6 +2938,10 @@ bool ImportPlainPayload(const u8* plain, u32 record_size)
             g_accounts[i] = scratch[i];
             if (g_accounts[i].in_use)
             {
+                if (g_accounts[i].locked_until_ns > latest_deadline)
+                {
+                    g_accounts[i].locked_until_ns = latest_deadline;
+                }
                 g_accounts[i].password_gen = NextPasswordGenLocked();
                 // The table was replaced: a name may now be another account.
                 g_accounts[i].account_id = NextAccountIdLocked();

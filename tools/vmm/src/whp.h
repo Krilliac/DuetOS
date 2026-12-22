@@ -53,10 +53,8 @@ class Partition
     // local-APIC emulation mode required for timer/IRQ delivery. The
     // guest-visible CPU contract advertises CPUID hypervisor presence so
     // the kernel does not execute bare-metal-only telemetry MSRs.
-    // When `debugExits` is set, #DB/#BP raise Exception exits so the
-    // GDB stub can own them — left OFF otherwise so the kernel's own
-    // int3-based probes keep trapping into the kernel, not the VMM.
-    Partition(uint32_t cpuCount, bool debugExits);
+    // #DB/#BP stay with the guest until SetDebugExits(true).
+    explicit Partition(uint32_t cpuCount);
     ~Partition();
 
     Partition(const Partition&) = delete;
@@ -77,6 +75,20 @@ class Partition
     // exit.ExitReason.
     WHV_RUN_VP_EXIT_CONTEXT Run(uint32_t vp);
 
+    // Whether #DB/#BP raise Exception exits, so that a debugger can own
+    // them. Off, the kernel's own int3-based probes trap into the kernel,
+    // not the VMM. Call only on the vCPU thread, between two runs.
+    void SetDebugExits(bool on);
+
+    // Single step: the next instruction raises #DB (RFLAGS.TF).
+    void SetTrapFlag(uint32_t vp, bool on);
+
+    // Give a #BP or #DB exit back to the guest: its own handler runs on the
+    // next run. A #BP handler returns behind the int3 that raised it. `dr6`
+    // is the exit's ExceptionParameter.
+    void DeliverGuestInt3(uint32_t vp, const WHV_VP_EXIT_CONTEXT& exit);
+    void DeliverGuestDebugTrap(uint32_t vp, uint64_t dr6);
+
     // Asks WHP to make a thread-safe out-of-band run cancellation so
     // the host can break a guest that wedged with interrupts off.
     void CancelRun(uint32_t vp);
@@ -94,6 +106,9 @@ class Partition
     uint64_t GetRip(uint32_t vp) const;
     void SetRip(uint32_t vp, uint64_t rip);
 
+    // CR0.PG. boot.S starts with it off.
+    bool PagingOn(uint32_t vp) const;
+
     // Walks the vCPU's active page tables. Returns true and sets
     // `gpa` (page offset preserved) on success; false if the GVA is
     // not mapped — used by the GDB stub's m/M packets.
@@ -102,6 +117,7 @@ class Partition
   private:
     WHV_PARTITION_HANDLE m_handle = nullptr;
     uint32_t m_cpuCount = 0;
+    bool m_debugExits = false;
 };
 
 } // namespace duetos::vmm

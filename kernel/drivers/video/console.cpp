@@ -96,6 +96,8 @@ constinit u32 g_shell_serial_mirror = 0;
 // OFF so the 80x40 region is reclaimed for the desktop. Bytes
 // keep flowing into the buffer + the mirror regardless.
 constinit bool g_paint_enabled = true;
+// Text mode is on: painted whatever the toggle says.
+constinit bool g_text_mode = false;
 
 // Mirror callback for shell-slot writes. Single slot — a future
 // fan-out (if multiple terminals or a log scope want copies) just
@@ -246,6 +248,23 @@ void WriteShellCharImpl(char c)
     WriteToBufferLocked(Shell(), c);
 }
 
+// One character for session 0: COM1 mirror, mirror hook, mux ring, grid.
+void WriteScreenChar(char c)
+{
+    if (__atomic_load_n(&g_shell_serial_mirror, __ATOMIC_ACQUIRE) != 0u)
+    {
+        arch::SerialWriteByte(static_cast<u8>(c));
+    }
+    const ConsoleMirrorFn mirror = __atomic_load_n(&g_mirror, __ATOMIC_ACQUIRE);
+    if (mirror != nullptr)
+    {
+        mirror(c);
+    }
+    ConsoleMuxWriteSessionChar(kConsoleSessionDefault, c);
+    ConsoleLockGuard guard(kConsoleShellIdx);
+    WriteToBufferLocked(Shell(), c);
+}
+
 void RedrawSlot(u32 idx)
 {
     u32 origin_x = 0u;
@@ -336,11 +355,17 @@ void ConsoleInit(u32 x, u32 y, u32 fg, u32 bg)
 void ConsoleClear()
 {
     const ConsoleSessionId sid = ConsoleMuxActiveSession();
-    (void)ConsoleMuxClearOutput(sid);
     if (sid != kConsoleSessionDefault)
     {
+        (void)ConsoleMuxClearOutput(sid);
         return;
     }
+    ConsoleResetForLogout();
+}
+
+void ConsoleResetForLogout()
+{
+    (void)ConsoleMuxClearOutput(kConsoleSessionDefault);
     ConsoleLockGuard guard(kConsoleShellIdx);
     ConsoleState& cs = Shell();
     if (!cs.ready)
@@ -376,6 +401,14 @@ void ConsoleWriteln(const char* s)
     ConsoleWriteChar('\n');
 }
 
+void ConsoleWriteScreen(const char* s)
+{
+    for (; s != nullptr && *s != '\0'; ++s)
+    {
+        WriteScreenChar(*s);
+    }
+}
+
 void ConsoleWriteKlog(const char* s)
 {
     if (s == nullptr)
@@ -395,7 +428,7 @@ void ConsoleWriteKlog(const char* s)
 
 void ConsoleRedraw()
 {
-    if (!__atomic_load_n(&g_paint_enabled, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&g_paint_enabled, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_text_mode, __ATOMIC_ACQUIRE))
     {
         return;
     }
@@ -411,6 +444,11 @@ void ConsoleRedraw()
 void ConsoleSetPaintEnabled(bool enabled)
 {
     __atomic_store_n(&g_paint_enabled, enabled, __ATOMIC_RELEASE);
+}
+
+void ConsoleSetTextMode(bool on)
+{
+    __atomic_store_n(&g_text_mode, on, __ATOMIC_RELEASE);
 }
 
 bool ConsoleIsPaintEnabled()
@@ -494,6 +532,11 @@ void ConsoleEndCapture()
     capture::End();
 }
 
+bool ConsoleCaptureFull()
+{
+    return capture::Full();
+}
+
 void ConsoleEnableSerialMirror(bool on)
 {
     __atomic_store_n(&g_shell_serial_mirror, on ? 1u : 0u, __ATOMIC_RELEASE);
@@ -523,18 +566,7 @@ void ConsoleWriteSessionChar(ConsoleSessionId sid, char c)
     }
     if (sid == kConsoleSessionDefault)
     {
-        if (__atomic_load_n(&g_shell_serial_mirror, __ATOMIC_ACQUIRE) != 0u)
-        {
-            arch::SerialWriteByte(static_cast<u8>(c));
-        }
-        const ConsoleMirrorFn mirror = __atomic_load_n(&g_mirror, __ATOMIC_ACQUIRE);
-        if (mirror != nullptr)
-        {
-            mirror(c);
-        }
-        ConsoleMuxWriteSessionChar(sid, c);
-        ConsoleLockGuard guard(kConsoleShellIdx);
-        WriteToBufferLocked(Shell(), c);
+        WriteScreenChar(c);
         return;
     }
     ConsoleMuxWriteSessionChar(sid, c);

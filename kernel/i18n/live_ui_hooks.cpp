@@ -1,6 +1,7 @@
 #include "i18n/live_ui_hooks.h"
 
 #include "accessibility/screen_reader.h"
+#include "accessibility/speech_output.h"
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
 #include "drivers/video/font8x8.h"
@@ -89,12 +90,16 @@ constexpr u32 kCaptionBorderRgb = 0x00FFD400u;
 constexpr u32 kCaptionFgRgb = 0x00FFFFFFu;
 #endif
 constinit bool g_narrator_output_enabled = false;
+constinit u32 g_noted_active_window = accessibility::kInvalidWindowId;
 // IME narration may quote the composed text only while the focused text
 // target has been declared non-secret (see UiSetImeTextNarrationAllowed).
 constinit bool g_ime_text_narration_allowed = false;
 constinit char g_caption_text[accessibility::kUtteranceTextCap] = {};
 constinit u64 g_caption_deadline = 0u;
 constinit u32 g_caption_seq = 0u;
+// Sequence number of the caption in the last composed frame, 0 for none. It
+// describes the screen, so UiResetLiveHooks leaves it alone.
+constinit u32 g_caption_composed_seq = 0u;
 #if defined(DUETOS_HOST_TEST)
 constinit u64 g_host_narration_clock = 0u;
 #endif
@@ -198,6 +203,13 @@ u32 DrainNarrationsCore(bool emit_audio_cue, bool force_defer)
     u32 drained = 0u;
     bool any_assertive = false;
     bool last_assertive = false;
+    // Speak what the caption shows. A drain without a cue is one whose text
+    // is not news to the user (toggles, self-tests), so it stays silent.
+    bool speak = emit_audio_cue || force_defer;
+    {
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        speak = speak && g_narrator_output_enabled && !g_suppress_hw_audio_cues;
+    }
 
     for (u32 step = 0u; step < accessibility::kMaxUtterances; ++step)
     {
@@ -213,6 +225,11 @@ u32 DrainNarrationsCore(bool emit_audio_cue, bool force_defer)
             AppendStrBounded(joined, accessibility::kUtteranceTextCap, joined_pos, "; ");
         }
         AppendStrBounded(joined, accessibility::kUtteranceTextCap, joined_pos, buf);
+        if (speak)
+        {
+            // Copies into the speech queue; never waits for the audio.
+            accessibility::speech::SpeechSay(buf, is_assertive, drained == 1u);
+        }
 #if !defined(DUETOS_HOST_TEST)
         // Log the size only, never the text: narration carries file names
         // and typed text, and the klog ring is readable by other sessions
@@ -273,6 +290,7 @@ u32 DrainNarrationsCore(bool emit_audio_cue, bool force_defer)
 
 // Static scratch buffer for the boot self-test to keep stack frames < 2 KiB.
 constinit ImeOverlayState g_selftest_overlay{};
+constinit accessibility::speech::SpeechSynth g_selftest_speech{};
 
 void CopyStrBounded(char* dst, u32 cap, const char* src) noexcept
 {
@@ -806,6 +824,33 @@ void UiNotifyWindowFocused(u32 window_id, i32 anchor_x, i32 anchor_y, u32 cursor
     }
 }
 
+void UiNoteActiveWindow(u32 window_id)
+{
+    {
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        if (g_noted_active_window == window_id)
+        {
+            return;
+        }
+        g_noted_active_window = window_id;
+        if (!g_narrator_output_enabled)
+        {
+            return;
+        }
+    }
+    auto& comp = accessibility::GlobalA11yCompositor();
+    if (window_id == accessibility::kInvalidWindowId)
+    {
+        (void)comp.ClearFocus();
+        return;
+    }
+    if (comp.FocusIsInWindow(window_id) || !comp.FocusWindow(window_id))
+    {
+        return;
+    }
+    (void)UiDrainNarrationsDeferred();
+}
+
 void UiNotifyWindowClosed(u32 window_id)
 {
     if (window_id == accessibility::kInvalidWindowId)
@@ -1012,14 +1057,52 @@ bool UiGetCachedImeOverlay(ImeOverlayState* out)
     return out->visible;
 }
 
+namespace
+{
+
+// Where the last compose painted the candidate box and the caption strip;
+// w == 0 while they are not up. Under g_live_hooks_lock.
+struct PaintedBox
+{
+    u32 x = 0u;
+    u32 y = 0u;
+    u32 w = 0u;
+    u32 h = 0u;
+};
+PaintedBox g_ime_overlay_box{};
+PaintedBox g_caption_box{};
+
+void SetPaintedBox(PaintedBox& slot, const PaintedBox& box)
+{
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    slot = box;
+}
+
+bool PaintedBoxContains(const PaintedBox& slot, u32 x, u32 y)
+{
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    return x >= slot.x && x - slot.x < slot.w && y >= slot.y && y - slot.y < slot.h;
+}
+
+} // namespace
+
+bool UiImeOverlayContains(u32 x, u32 y)
+{
+    return PaintedBoxContains(g_ime_overlay_box, x, y);
+}
+
+bool UiNarrationCaptionContains(u32 x, u32 y)
+{
+    return PaintedBoxContains(g_caption_box, x, y);
+}
+
 bool UiRenderCachedImeOverlay(u32 fb_w, u32 fb_h)
 {
     ImeOverlayState snap{};
-    if (!UiGetCachedImeOverlay(&snap))
-    {
-        return false;
-    }
-    return UiRenderImeCandidateOverlay(fb_w, fb_h, snap);
+    const bool cached = UiGetCachedImeOverlay(&snap);
+    const ImeOverlayRect r = cached ? ComputeImeOverlayRect(fb_w, fb_h, snap) : ImeOverlayRect{};
+    SetPaintedBox(g_ime_overlay_box, r.valid ? PaintedBox{r.x, r.y, r.w, r.h} : PaintedBox{});
+    return cached && UiRenderImeCandidateOverlay(fb_w, fb_h, snap);
 }
 
 u32 UiDrainNarrationsToCue(bool emit_audio_cue)
@@ -1034,12 +1117,18 @@ u32 UiDrainNarrationsDeferred()
 
 void UiSetNarratorOutputEnabled(bool enabled)
 {
-    sync::SpinLockGuard guard(g_live_hooks_lock);
-    g_narrator_output_enabled = enabled;
+    {
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        g_narrator_output_enabled = enabled;
+        if (!enabled)
+        {
+            g_caption_text[0] = '\0';
+            g_caption_deadline = 0u;
+        }
+    }
     if (!enabled)
     {
-        g_caption_text[0] = '\0';
-        g_caption_deadline = 0u;
+        accessibility::speech::SpeechStop();
     }
 }
 
@@ -1047,6 +1136,14 @@ bool UiNarratorOutputEnabled()
 {
     sync::SpinLockGuard guard(g_live_hooks_lock);
     return g_narrator_output_enabled;
+}
+
+bool UiNarrationCaptionNeedsCompose()
+{
+    const u64 now_ticks = NarrationNowTicks();
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    const bool live = g_narrator_output_enabled && g_caption_text[0] != '\0' && now_ticks < g_caption_deadline;
+    return (live ? g_caption_seq : 0u) != g_caption_composed_seq;
 }
 
 bool UiGetNarrationCaption(char* out, u32 cap, u32* out_seq)
@@ -1072,9 +1169,12 @@ bool UiGetNarrationCaption(char* out, u32 cap, u32* out_seq)
 
 void UiClearNarrationCaption()
 {
-    sync::SpinLockGuard guard(g_live_hooks_lock);
-    g_caption_text[0] = '\0';
-    g_caption_deadline = 0u;
+    {
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        g_caption_text[0] = '\0';
+        g_caption_deadline = 0u;
+    }
+    accessibility::speech::SpeechStop();
 }
 
 NarrationCaptionRect ComputeNarrationCaptionRect(u32 fb_w, u32 fb_h, u32 bottom_reserve, u32 text_cells) noexcept
@@ -1125,8 +1225,17 @@ u32 UiNarrationCaptionFitBytes(const char* text, u32 max_cells) noexcept
 
 bool UiRenderNarrationCaption(u32 fb_w, u32 fb_h, u32 bottom_reserve)
 {
+    SetPaintedBox(g_caption_box, {});
     char text[accessibility::kUtteranceTextCap] = {};
-    if (!UiGetNarrationCaption(text, accessibility::kUtteranceTextCap))
+    u32 seq = 0u;
+    const bool live = UiGetNarrationCaption(text, accessibility::kUtteranceTextCap, &seq);
+    {
+        // Also for a caption that does not fit below: composing again would
+        // not change that.
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        g_caption_composed_seq = live ? seq : 0u;
+    }
+    if (!live)
     {
         return false;
     }
@@ -1136,6 +1245,7 @@ bool UiRenderNarrationCaption(u32 fb_w, u32 fb_h, u32 bottom_reserve)
     {
         return false;
     }
+    SetPaintedBox(g_caption_box, {r.x, r.y, r.w, r.h});
     // Cut the text to the cells that fit, on a code-point boundary.
     text[UiNarrationCaptionFitBytes(text, r.cells)] = '\0';
 #if !defined(DUETOS_HOST_TEST)
@@ -1313,6 +1423,7 @@ void UiResetLiveHooks(bool reset_bridges, bool screen_reader_enabled)
         g_last_narration[0] = '\0';
         g_last_narration_assertive = false;
         g_narrator_output_enabled = false;
+        g_noted_active_window = accessibility::kInvalidWindowId;
         g_ime_text_narration_allowed = false;
         g_caption_text[0] = '\0';
         g_caption_deadline = 0u;
@@ -1322,6 +1433,7 @@ void UiResetLiveHooks(bool reset_bridges, bool screen_reader_enabled)
         g_pending_audio_cue = false;
         g_pending_audio_cue_assertive = false;
     }
+    accessibility::speech::SpeechStop();
 
     if (reset_bridges)
     {
@@ -1352,6 +1464,10 @@ void ImeA11yLiveHooksSelfTest()
     if (!SelfTestWindowA11yLifecycle())
     {
         failed_stage = "window-a11y-lifecycle";
+    }
+    else if (!accessibility::speech::SpeechSynthSelfTest(&g_selftest_speech))
+    {
+        failed_stage = "speech-synth";
     }
     else if (!SelfTestImeKeyHookAndOverlayLayout())
     {

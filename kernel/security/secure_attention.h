@@ -74,7 +74,9 @@ void SecureAttentionRepaint();
 /// paint made straight onto the live framebuffer is invisible to the
 /// compositor's content diff, and the next DesktopCompose would leave its
 /// pixels on screen wherever the desktop did not change. Every secure-screen
-/// paint goes through here; the broker's v0 panel does too. Caller holds the
+/// paint goes through here; the broker's v0 panel does too. An image guard
+/// prompt that has closed but still holds the screen is taken off first; one
+/// that is open keeps the screen and nothing is painted. Caller holds the
 /// compositor lock; no compose pass may be open.
 void SecureScreenPaintComposed(void (*paint)(void* ctx), void* ctx);
 
@@ -83,6 +85,11 @@ void SecureScreenPaintComposed(void (*paint)(void* ctx), void* ctx);
 /// it draws instead of trusting the content diff, so nothing of the secure
 /// screen can stay on the display. Caller holds the compositor lock.
 void SecureScreenForceFullRepaint();
+
+/// Text mode: show what was written to the shell console. Writing only fills
+/// its grid, and the kernel log may be what is on the screen (Ctrl+Alt+F2).
+/// Task context; takes the compositor lock, which does not nest.
+void TextConsolePaint();
 
 /// Paint the frame every secure screen shares: full-framebuffer background,
 /// title bar, and the line that tells the user why the screen can be trusted.

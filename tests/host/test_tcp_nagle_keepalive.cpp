@@ -478,10 +478,121 @@ int TestKeepAliveReplyRearms()
     return 0;
 }
 
+// -------------------------------------------------------------------
+// Sequence numbers pass 2^32 by design. This target is built with the
+// unsigned-overflow sanitizer, as the x86_64-debug-san kernel is, so an
+// unmarked wrap on these paths aborts the test.
+// -------------------------------------------------------------------
+int TestSequenceSpaceWraps()
+{
+    // Receive side: the peer's sequence passes 2^32 with data unread.
+    Peer p;
+    tcp::TcbId lid = tcp::kInvalidTcbId;
+    const tcp::TcbId child = OpenChild(p, 9310, 51310, 0xFFFFFFF0u, 65535, &lid);
+    ASSERT_TRUE(child != tcp::kInvalidTcbId);
+    const std::vector<u8> a = Pattern(2000, 7);
+    p.Send(p.snd_nxt, p.host_iss + 1, kAck, 65535, a.data(), 100);
+    p.snd_nxt = 100u - 15u; // 0xFFFFFFF1 + 100, mod 2^32
+    tcp::PollTokens tok = tcp::PollTokensRead(child);
+    EXPECT_EQ(u32(tok.in >> 32), p.snd_nxt);
+    EXPECT_EQ(u32(tok.in), 0xFFFFFFF1u);
+
+    // Send side: move the connection to the end of the sequence space.
+    constexpr u32 kBase = 0xFFFFFA00u;
+    ti::Tcb* t = nullptr;
+    for (ti::Tcb& c : ti::g_tcbs)
+    {
+        if (c.state == tcp::State::Established && c.peer_port == p.port)
+            t = &c;
+    }
+    ASSERT_TRUE(t != nullptr);
+    t->snd_una = kBase;
+    t->snd_nxt = kBase;
+    t->snd_wl2 = kBase; // or the next window update looks older than the last
+    p.host_iss = kBase - 1u;
+
+    // A shut window holds the bytes: queued up to lies past 2^32.
+    p.Send(p.snd_nxt, kBase, kAck, 0, nullptr, 0);
+    EXPECT_EQ(tcp::Send(child, a.data(), 2000), 2000);
+    tok = tcp::PollTokensRead(child);
+    EXPECT_EQ(u32(tok.out >> 32), kBase);
+    EXPECT_EQ(u32(tok.out), 2000u - 1536u);
+
+    // The window opens: two segments are cut, the second across the wrap.
+    tcp::SetNoDelay(child, true);
+    t->cc_algo = tcp::CcAlgo::Bbr;
+    const size_t mark = g_frames.size();
+    p.Send(p.snd_nxt, kBase, kAck, 65535, nullptr, 0);
+    EXPECT_EQ(Count(p, mark).data_bytes, 2000u);
+    EXPECT_EQ(t->snd_nxt, 2000u - 1536u);
+    EXPECT_EQ(tcp::Send(child, a.data(), 10), 10); // in flight counted across the wrap
+    // The first segment is acked, short of the wrap; then all of it.
+    p.Send(p.snd_nxt, kBase + 1460u, kAck, 65535, nullptr, 0);
+    EXPECT_EQ(t->snd_una, kBase + 1460u);
+    p.Send(p.snd_nxt, 2010u - 1536u, kAck, 65535, nullptr, 0);
+    EXPECT_EQ(t->snd_una, 2010u - 1536u);
+    EXPECT_EQ(t->rtx_count, 0u);
+
+    // The FIN takes the last number before the wrap.
+    t->snd_una = 0xFFFFFFFFu;
+    t->snd_nxt = 0xFFFFFFFFu;
+    tcp::Close(child);
+    EXPECT_EQ(t->snd_nxt, 0u);
+
+    tcp::Abort(child);
+    tcp::Close(lid);
+    return 0;
+}
+
+// The peer chooses its own numbers: a SYN, a stray segment and a FIN at the
+// last one, then our timers probing from number 0.
+int TestPeerChosenWrapsAndProbes()
+{
+    Peer p;
+    tcp::TcbId lid = tcp::kInvalidTcbId;
+    const tcp::TcbId child = OpenChild(p, 9311, 51311, 0xFFFFFFFFu, 65535, &lid);
+    ASSERT_TRUE(child != tcp::kInvalidTcbId);
+    const std::vector<u8> a = Pattern(100, 9);
+
+    // Nobody listens there: the RST acknowledges 0xFFFFFFFF + 1.
+    InjectTcp(kPeerIp, 51399, 9999, 0xFFFFFFFFu, 0, kSyn, 65535, nullptr, 0, nullptr, 0);
+
+    ti::Tcb* t = nullptr;
+    for (ti::Tcb& c : ti::g_tcbs)
+    {
+        if (c.state == tcp::State::Established && c.peer_port == p.port)
+            t = &c;
+    }
+    ASSERT_TRUE(t != nullptr);
+    t->snd_una = 0;
+    t->snd_nxt = 0;
+    t->snd_wl2 = 0;
+    p.host_iss = 0xFFFFFFFFu;
+
+    // A shut window with data queued: the persist probe is at snd_una - 1.
+    p.Send(p.snd_nxt, 0, kAck, 0, nullptr, 0);
+    EXPECT_EQ(tcp::Send(child, a.data(), 100), 100);
+    for (u32 i = 0; i < 200; ++i)
+        AdvanceTicksAndTick(100);
+
+    // The peer's FIN is the last number before the wrap.
+    t->rcv_nxt = 0xFFFFFFFFu;
+    p.Send(0xFFFFFFFFu, 0, kAck | 0x01, 0, nullptr, 0);
+    EXPECT_EQ(t->rcv_nxt, 0u);
+
+    tcp::Abort(child);
+    tcp::Close(lid);
+    return 0;
+}
+
 } // namespace
 
 int main()
 {
+    if (TestPeerChosenWrapsAndProbes() != 0)
+        return 1;
+    if (TestSequenceSpaceWraps() != 0)
+        return 1;
     if (TestNagleHoldsTailBehindUnackedData() != 0)
         return 1;
     if (TestNoDelayAndSetNoDelayRelease() != 0)

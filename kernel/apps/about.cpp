@@ -563,6 +563,7 @@ void AboutInit(WindowHandle handle)
 {
     g_state.handle = handle;
     WindowSetContentDraw(handle, DrawFn, nullptr);
+    duetos::drivers::video::WindowSetRepaintPeriod(handle, 1000U);
     duetos::drivers::video::WindowSetWheelHandler(handle, OnWheel);
     BindAboutOnce();
 }

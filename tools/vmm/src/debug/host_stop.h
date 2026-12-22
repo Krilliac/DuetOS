@@ -9,13 +9,17 @@
 //   g_hostAttachOwns defaults to false.  The VS Immediate-window user calls
 //   vmm_dbg::Claim() to flip it true, after which every #BP/#DB exception
 //   exit routes here instead of to the GDB stub.  vmm_dbg::Release() flips
-//   it back.  The two paths are mutually exclusive.
+//   it back.  The two paths are mutually exclusive.  Vmm::SyncDebugOwner()
+//   acts on a flip before the vCPU runs again: it turns the exits on or off
+//   and moves the breakpoints of the side that lost control out of the guest.
 //
 // THREAD SAFETY
 //   HandleHostStop() is called on the vCPU run thread.  The VS Immediate
 //   window calls vmm_dbg::Step() / Run() on the host debugger thread.
 //   g_stop_state.stopped is the rendezvous atomic: HandleHostStop() sets
 //   it true and spins until the host clears it; Step()/Run() clear it.
+//   They only leave a request: the vCPU thread does the register and
+//   breakpoint work of resuming.
 //   All other fields of g_stop_state are written BEFORE stopped is set, and
 //   read AFTER it is observed true — so no additional synchronisation is
 //   needed for those fields.
@@ -23,8 +27,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 
 #include "../whp.h"
+#include "debug/breakpoints.h"
 
 // Forward declaration — HandleHostStop needs the full exit context type
 // but only Vmm& is forwarded here to keep include depth low.
@@ -62,9 +68,30 @@ struct GuestStopState
 
     // Rendezvous atomic. The vCPU thread sets stopped=true (release)
     // after writing all fields above; the host thread clears it via
-    // Step() or Run() (after arming TF on the partition's RFLAGS when
-    // stepping) to let the vCPU resume.
+    // Step() or Run() to let the vCPU resume.
     std::atomic<bool> stopped{false};
+
+    // What to do on resume: one instruction (Step) or free-run (Run).
+    // Written by the host thread before it clears `stopped`.
+    bool step = false;
+};
+
+// The bridge's breakpoints and step state; owned by the Vmm.
+struct HostBridge
+{
+    explicit HostBridge(const debug::GuestCode& guest) : bps(guest, /*armed=*/false) {}
+
+    // Bp()/Clr() run on whatever thread the debugger evaluates them on.
+    std::mutex mutex;
+    debug::BreakpointSet bps; // guarded by mutex
+
+    // vCPU thread only.
+    bool runAfterStep = false; // the armed step only gets past a breakpoint
+
+    // Puts the breakpoints into the guest, or takes them out.
+    void SetArmed(bool armed);
+    // Plants breakpoints whose address has become reachable.
+    void PlantPending();
 };
 
 // The single instance; defined in host_stop.cpp.
@@ -77,10 +104,12 @@ extern std::atomic<bool> g_hostAttachOwns;
 // Returns true when the host-attach session has claimed the debug channel.
 bool HostAttachOwnsDebug();
 
-// Called from Vmm::Run's WHvRunVpExitReasonException case.
+// Called from Vmm::Run's WHvRunVpExitReasonException case, on the vCPU thread.
 // Handles #BP (et==3) and #DB (et==1).  For any other exception type returns
 // false so the caller falls through to legacy handling.
-// Returns true (and breaks the caller's case) on success.
+// Stops at a bridge breakpoint, after a Step() and at a guest int3 (which the
+// guest's own handler then gets).  A guest #DB goes straight to the guest; the
+// #DB of a step that had already ended goes nowhere.
 bool HandleHostStop(Vmm& vmm, const WHV_RUN_VP_EXIT_CONTEXT& exit);
 
 } // namespace duetos::vmm

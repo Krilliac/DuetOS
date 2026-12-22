@@ -6,6 +6,7 @@
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/theme.h"
 
@@ -252,7 +253,7 @@ void QuakeShellRedraw()
     {
         u32 cx = 0u;
         u32 cy = 0u;
-        CursorPosition(&cx, &cy);
+        OverlayCursorFor(OverlaySurface::QuakeShell, &cx, &cy);
         const bool hov = lay.close_btn.Contains(cx, cy);
         const u32 cbg = hov ? BlendOver(kHeaderBg, kSky, 80u) : BlendOver(kHeaderBg, kInk, 24u);
         FramebufferFillRoundRect(lay.close_btn.x, lay.close_btn.y, lay.close_btn.w, lay.close_btn.h, 4u, cbg);

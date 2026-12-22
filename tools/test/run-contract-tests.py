@@ -12,6 +12,7 @@ WHY
 
 USAGE
     python tools/test/run-contract-tests.py                 # run all
+    python tools/test/run-contract-tests.py --jobs 1        # one after another
     python tools/test/run-contract-tests.py --timeout 600   # slower box
     python tools/test/run-contract-tests.py --pattern arp    # subset
     python tools/test/run-contract-tests.py --jsonl out.jsonl
@@ -21,6 +22,12 @@ EXIT CODES
     1  at least one test failed or timed out
 
 NOTES
+    Tests run side by side (--jobs, default: one per processor, at most 8). A
+    test that does not pass next to others runs again alone and that verdict
+    counts; a NOTE line names it, because needing to be alone is a finding
+    about the test. A test selected on its own, or run with --jobs 1, gets no
+    second run. WALL is the time the run took, SUM the time of all tests.
+
     The default per-test timeout is deliberately generous:
     test-parallel-claim-safety.py drives real git repos through subprocess
     and legitimately takes ~240s on a loaded 16 GB host. A short timeout
@@ -31,14 +38,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 TEST_DIR = ROOT / "tools" / "test"
 DEFAULT_TIMEOUT_SECONDS = 420
+DEFAULT_JOBS = min(os.cpu_count() or 1, 8)
 
 
 def discover(pattern: str | None) -> list[Path]:
@@ -77,20 +87,42 @@ def run_one(test: Path, timeout: int) -> dict:
     }
 
 
+def run_all(tests: list[Path], timeout: int, jobs: int) -> list[dict]:
+    """Results in the order of `tests`, whatever order they finish in."""
+    if jobs == 1 or len(tests) == 1:  # nothing runs next to a test: its first verdict counts
+        return [run_one(test, timeout) for test in tests]
+    with ThreadPoolExecutor(jobs) as pool:
+        results = list(pool.map(lambda test: run_one(test, timeout), tests))
+    for i, first in enumerate(results):  # nothing else runs any more
+        if first["status"] == "PASS":
+            continue
+        results[i] = run_one(tests[i], timeout)
+        if results[i]["status"] == "PASS":
+            print(f"NOTE: {first['test']} failed next to other tests and passed alone; "
+                  f"{first['status']} rc={first['returncode']}, output:\n{first['tail']}\n")
+    return results
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS,
                         help=f"per-test timeout in seconds (default {DEFAULT_TIMEOUT_SECONDS})")
+    parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS,
+                        help=f"tests to run at the same time (default {DEFAULT_JOBS})")
     parser.add_argument("--pattern", help="only run tests whose filename contains this substring")
     parser.add_argument("--jsonl", type=Path, help="write one JSON result object per line to this file")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be at least 1")
 
     tests = discover(args.pattern)
     if not tests:
         print("no contract tests matched", file=sys.stderr)
         return 1
 
-    results = [run_one(test, args.timeout) for test in tests]
+    started = time.monotonic()
+    results = run_all(tests, args.timeout, args.jobs)
+    wall_seconds = round(time.monotonic() - started, 1)
 
     if args.jsonl:
         with args.jsonl.open("w", encoding="utf-8") as handle:
@@ -102,7 +134,7 @@ def main() -> int:
     print(f"TOTAL={len(results)} PASS={len(results) - len(bad)} "
           f"FAIL={sum(1 for r in bad if r['status'] == 'FAIL')} "
           f"TIMEOUT={sum(1 for r in bad if r['status'] == 'TIMEOUT')} "
-          f"WALL={total_seconds}s")
+          f"WALL={wall_seconds}s SUM={total_seconds}s JOBS={args.jobs}")
 
     for result in bad:
         print(f"\n### {result['status']} rc={result['returncode']} "

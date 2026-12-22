@@ -103,6 +103,15 @@ int tfmt_w(unsigned short* out, int cap, const unsigned short* fmt, ...)
 
 } // namespace
 
+#define CRTP_EXPECT(cond, format)                                                                                      \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(cond))                                                                                                   \
+            std::fprintf(stderr, "FAIL: %s\n", format);                                                                \
+        EXPECT_TRUE(cond);                                                                                             \
+    } while (0)
+#include "crt_string_precision_cases.h"
+
 int main()
 {
     // --- Plain integer, no grouping -------------------------------
@@ -272,6 +281,10 @@ int main()
         EXPECT_EQ(wb[5], (unsigned short)0);
         EXPECT_TRUE(tfmt_w(wb, 3, wfmt, -3, warg) < 0); // bounded W
     }
+
+    // wsprintf and wnsprintf know a precision, but no '*'.
+    crtp_narrow_cases(tfmt_a, CRTP_NUL_TEXT);
+    crtp_wide_cases(tfmt_w, CRTP_NUL_TEXT);
 
     // --- StrToIntEx parse core --------------------------------------
     {

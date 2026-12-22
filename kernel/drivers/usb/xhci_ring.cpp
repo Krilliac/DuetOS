@@ -106,7 +106,7 @@ void RingDoorbell(Runtime& rt, u32 db_index, u32 target, u32 stream_id)
     if (rt.db_base == nullptr)
         return;
     XhciSpinLockGuard guard(rt.db_lock);
-    rt.db_base[db_index] = (stream_id << 16) | (target & 0xFF);
+    AtomicStoreReleaseU32(&rt.db_base[db_index], (stream_id << 16) | (target & 0xFF));
 }
 
 // Enqueue one TRB into a ring and return the physical address of the
@@ -126,7 +126,7 @@ u64 EnqueueRingTrb(Trb* ring, u64 ring_phys, u32 slots, u32& idx, u32& cycle, u3
     // were set at ring init; only bit 0 (cycle) moves here.
     if (idx == slots - 1)
     {
-        ring[slots - 1].control = (ring[slots - 1].control & ~1u) | (cycle & 1u);
+        AtomicStoreReleaseU32(&ring[slots - 1].control, (ring[slots - 1].control & ~1u) | (cycle & 1u));
         idx = 0;
         cycle ^= 1;
     }
@@ -134,7 +134,10 @@ u64 EnqueueRingTrb(Trb* ring, u64 ring_phys, u32 slots, u32& idx, u32& cycle, u3
     slot.param_lo = param_lo;
     slot.param_hi = param_hi;
     slot.status = status;
-    slot.control = (type << 10) | (extra_control & ~1u) | (cycle & 1u);
+    // The cycle bit hands the TRB over, and the controller may be reading
+    // this ring already: everything written before must be visible first.
+    StoreFence();
+    AtomicStoreReleaseU32(&slot.control, (type << 10) | (extra_control & ~1u) | (cycle & 1u));
     const u64 phys = ring_phys + u64(idx) * sizeof(Trb);
     ++idx;
     return phys;

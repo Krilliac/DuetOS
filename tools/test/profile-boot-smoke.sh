@@ -36,7 +36,7 @@
 #                 "pe spawn name=ring3-winkill" + "Windows Kill ".
 #   linux       — spawn the seven Linux ABI smokes.
 #   browser     — spawn the WinInet and raw-WinSock browser PEs.
-#   cancellation-smp — race four cancellation/lifetime boundaries.
+#   cancellation-smp — race five cancellation/lifetime boundaries.
 #   domain-fault - fault inside the extable-bound selftest.inject region
 #                 and require the heartbeat to dump + restart the domain
 #                 (kernel built with -DDUETOS_INJECT_DOMAIN_FAULT=ON; point
@@ -324,6 +324,7 @@ forbidden=(
     # or userland/ emits "] FAILED" / "] FAILURE" to collide with.
     "] FAIL"
     "self-test FAILED"
+    "[synfs] creat FAIL"
     "[synfs] flock FAIL"
     "VFORK-FAIL"
     "MEMBAR-FAIL"
@@ -357,6 +358,26 @@ case "${PROFILE}" in
             "[pe32_seh] hw-pf-de PASS"
             "[pe32_seh] RESULT PASS"
             "[ring3-pe32-seh] PASS"
+            # C++ exceptions in a 32-bit program. Failure lines read
+            # "<case>: FAIL", so the PASS lines are named.
+            "[pe32_cxxeh] int-catch: PASS"
+            "[pe32_cxxeh] same-function: PASS"
+            "[pe32_cxxeh] class-ref-catch: PASS"
+            "[pe32_cxxeh] catch-all: PASS"
+            "[pe32_cxxeh] base-class: PASS"
+            "[pe32_cxxeh] virtual-base: PASS"
+            "[pe32_cxxeh] pointer-catch: PASS"
+            "[pe32_cxxeh] destructor-order: PASS"
+            "[pe32_cxxeh] rethrow: PASS"
+            "[pe32_cxxeh] throw-from-catch: PASS"
+            "[pe32_cxxeh] rethrow-inside-catch: PASS"
+            "[pe32_cxxeh] deep-unwind: PASS"
+            "[pe32_cxxeh] registers: PASS"
+            "[pe32_cxxeh] aligned-frame: PASS"
+            "[pe32_cxxeh] queries: PASS"
+            "[pe32_cxxeh] order omnab+BANMh5kK67H-8O"
+            "[pe32_cxxeh] RESULT PASS"
+            "[ring3-pe32-cxxeh] PASS"
             # PAGE_GUARD / PAGE_NOACCESS (T5-01, L09 C5). guard_smoke's
             # failure lines read "<case>: FAIL", which the forbidden
             # "] FAIL" pattern does not match, so the PASS lines are named.
@@ -431,6 +452,13 @@ case "${PROFILE}" in
             # failure line "[sync_smoke] RESULT FAIL" does not match the "] FAIL"
             # forbidden pattern, so the PASS line must be named here.
             "[sync_smoke] RESULT PASS"
+            # pipe_smoke and proc3_smoke, spawned next to it: the battery skips
+            # them under QEMU.
+            "[ring3-pipe-smoke] PASS"
+            # A 32-bit child that exits with a waveOut stream open (QEMU has a
+            # sound device, so the line for a machine without one is no pass).
+            "[proc3_smoke] 32-bit exit with sound open = PASS"
+            "[ring3-proc3-smoke] PASS"
         )
         ;;
     pe-winapi)
@@ -573,6 +601,12 @@ case "${PROFILE}" in
             "[thread3_smoke] foreign close/reuse      = PASS"
             "[thread3_smoke] exited context quiescent= PASS"
             "[ring3-thread3-smoke] PASS"
+            'pe spawn name="ring3-wait-smoke"'
+            "[wait_smoke] infinite-wait-uses-no-cpu = PASS"
+            "[ring3-wait-smoke] PASS"
+            'pe spawn name="ring3-pe32-wait"'
+            "[pe32_wait] any-second-handle = PASS"
+            "[ring3-pe32-wait] PASS"
             'pe spawn name="ring3-syscall-stress"'
             "[syscall-stress] main: FreeLibraryAndExitThread(childB)"
             "[syscall-stress] main: PASS"
@@ -612,12 +646,25 @@ case "${PROFILE}" in
             "[l11-cgroup-mem-smoke] PASS"
             "[l11-cgroup-io-smoke] PASS"
             "[l11-truncate-sigbus-smoke] PASS"
+            "[synproc] shared-memory PASS"
+            "[synproc] shared-futex PASS"
+            "[synproc] memfd-protect PASS"
+            "[synproc] big-munmap PASS"
+            "[synproc] brk-shrink PASS"
+            "[synproc] siglongjmp PASS"
+            "[synproc] fork-in-handler PASS"
+            "[synproc] sigchld-ignore PASS"
+            "[synproc] recv-flags PASS"
+            "[synproc] recv-signal PASS"
+            "[synproc] scm-rights-cycle PASS"
+            "[synproc] clear-tid PASS"
             # Tier 7 differentiator: bidirectional Linux ELF64 <-> Windows PE64
             # communication over a single DuetOS kernel pipe (KPipe) with clean
             # EOF propagation and zero leaked handles/tasks.
             "[pe-elf-interop] linux-to-win32: PASS"
             "[pe-elf-interop] win32-to-linux: PASS"
             "[pe-elf-interop] RESULT PASS"
+            "[synfs] creat PASS"
             "[synfs] flock PASS"
             "VFORK-OK"
             "MEMBAR-OK"
@@ -640,7 +687,8 @@ case "${PROFILE}" in
             "[cancel-smp] case=kmutex-wake PASS"
             "[cancel-smp] case=iocp-timeout PASS"
             "[cancel-smp] case=message-port-close PASS"
-            "[cancel-smp] PASS cpus=${EXPECTED_CPUS} cases=4"
+            "[cancel-smp] case=stdin-kill PASS"
+            "[cancel-smp] PASS cpus=${EXPECTED_CPUS} cases=5"
         )
         ;;
     domain-fault)
@@ -696,6 +744,27 @@ forbidden+=("[kpti-selftest] FAIL")
 # [virtio-blk-selftest] line and at sector 0 of <build>/vblk-scratch.img.
 if [[ "${KERNEL_PROFILE}" == "bringup" && "${LOCKDEP_BANNER}" == *"+selftests"* ]]; then
     scenario+=(" requests, read-write)")
+fi
+
+# The PE32 fixtures need i686-w64-mingw32-gcc. A kernel built without one
+# says "[pe-compat-smoke] not built: <label>" at boot, and only then is that
+# fixture's output skipped, out loud. CI installs the compiler and never skips,
+# so a CI kernel that lost a fixture fails on the missing lines.
+if [[ "${PROFILE}" == "ring3" && -z "${CI:-}" && -z "${GITHUB_ACTIONS:-}" ]]; then
+    kept=()
+    for sig in "${scenario[@]}"; do
+        case "${sig}" in
+            "[pe32] "*) fixture="ring3-pe32-smoke" ;;
+            "[pe32_seh] "* | "[ring3-pe32-seh] "*) fixture="ring3-pe32-seh" ;;
+            *) fixture="" ;;
+        esac
+        if [[ -n "${fixture}" ]] && grep -aqF -- "[pe-compat-smoke] not built: ${fixture}" "${SERIAL_LOG}"; then
+            echo "SKIP (fixture ${fixture} not built: no i686-w64-mingw32-gcc): ${sig}"
+            continue
+        fi
+        kept+=("${sig}")
+    done
+    scenario=("${kept[@]}")
 fi
 expected=("${common_expected[@]}" "${scenario[@]}")
 

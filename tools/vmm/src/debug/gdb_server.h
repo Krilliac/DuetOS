@@ -26,8 +26,8 @@
 // never sends '#' can't grow it without bound.
 //
 // Thread-safety: all socket I/O on m_conn is serialised by
-// m_socketMtx. The watcher uses try_lock so a long RecvPacket /
-// SendPacket from the main thread never starves it; it goes dormant
+// m_socketMtx. The watcher polls without it and only try_locks it to
+// read, so it never delays a stop reply (debug/gdb_watch.h); it goes dormant
 // (via m_inServeStopped) while ServeStopped owns the protocol,
 // because while we're stopped the existing in-band `\x03` handler in
 // ServeStopped already serves Pause correctly.
@@ -38,12 +38,11 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
 
-#include "guest_memory.h"
+#include "debug/breakpoints.h"
 #include "whp.h"
 
 namespace duetos::vmm
@@ -52,7 +51,7 @@ namespace duetos::vmm
 class GdbServer
 {
 public:
-    GdbServer(Partition& part, GuestMemory& mem, uint16_t port);
+    GdbServer(Partition& part, const debug::GuestCode& code, uint16_t port);
     ~GdbServer();
 
     enum class Resume
@@ -82,18 +81,23 @@ public:
     bool IrqPending() const { return m_irqPending.load(); }
     void ClearIrqPending() { m_irqPending.store(false); }
 
-    // Proactively send an `S<sig>` stop reply. Used by Vmm for an
-    // async-interrupt-induced stop, where gdb is waiting for a stop
-    // reply after a `c` and won't speak first. Standard #BP stops
-    // happen to work without this because cppdbg / MIEngine sends
-    // `?` after the resume — see comment in vmm.cpp's exception
-    // exit handler.
+    // Send the `S<sig>` stop reply that gdb waits for after a `c` or `s`;
+    // it does not speak first. Needed before ServeStopped() for every
+    // stop except the first one, where gdb asks with `?`.
     void SendStopReply(int sig);
 
     // Blocks until a debugger connects (call before the guest runs
-    // so breakpoints can be set at boot). Starts the async-interrupt
-    // watcher thread as a side effect.
-    void WaitForConnection();
+    // so breakpoints can be set at boot) and returns true, or returns
+    // false once `giveUp()` says so (polled about ten times a second).
+    // Starts the async-interrupt watcher thread as a side effect.
+    bool WaitForConnection(const std::function<bool()>& giveUp);
+
+    // The stub's breakpoints are in guest memory only while it gets the
+    // traps; the host bridge takes them over with vmm_dbg::Claim().
+    void SetArmed(bool armed);
+    // Plants breakpoints whose address has become reachable. Call after
+    // every guest exit.
+    void PlantPending();
 
     // Guest is stopped with the given signal (5 = TRAP). Services
     // RSP packets until the client resumes; returns the action.
@@ -101,9 +105,8 @@ public:
     // bytes and execution steps off a planted 0xCC correctly.
     Resume ServeStopped(int sig);
 
-    // Maps a WHP exception exit to a stop signal and fixes up RIP
-    // for a software breakpoint (#BP leaves RIP after the int3).
-    int OnException(uint32_t vp, uint8_t exceptionType);
+    // True when an int3 at `gva` is one the stub planted.
+    bool OwnsBreakpoint(uint64_t gva) const { return m_bps.Owns(gva); }
 
     // Step-off-breakpoint dance: a planted 0xCC at the current RIP
     // must be lifted, single-stepped over, and re-planted before a
@@ -111,7 +114,6 @@ public:
     bool RipAtBreakpoint(uint32_t vp) const;
     void StepOffBegin(uint32_t vp);   // lift the 0xCC at RIP
     void StepOffEnd();                // re-plant it
-    bool stepOffPending() const { return m_haveStepOver; }
 
     bool attached() const { return m_conn != INVALID_SOCKET; }
 
@@ -132,20 +134,15 @@ private:
     std::string ReadMem(uint64_t gva, uint64_t len);
     bool WriteMem(uint64_t gva, const std::string& hexData);
 
-    void InsertBreakpoint(uint64_t gva);
-    void RemoveBreakpoint(uint64_t gva);
-    void ReinsertAll();
-
     Partition&   m_part;
-    GuestMemory& m_mem;
+    const debug::GuestCode& m_code;
     uint16_t     m_port;
     SOCKET       m_listen = INVALID_SOCKET;
     SOCKET       m_conn   = INVALID_SOCKET;
 
     MonitorFn m_monitor;
-    std::map<uint64_t, uint8_t> m_bps;   // gva -> shadowed orig byte
-    uint64_t m_stepOverBp = 0;           // bp lifted for step-off
-    bool     m_haveStepOver = false;
+    debug::BreakpointSet m_bps;
+    bool m_haveStepOver = false; // one breakpoint is lifted for a step
 
     // Async-interrupt state. The watcher reads m_conn while the
     // guest is running; ServeStopped owns m_conn while it doesn't.

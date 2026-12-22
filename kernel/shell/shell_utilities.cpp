@@ -31,6 +31,8 @@
 
 #include "shell/shell_internal.h"
 
+#include "accessibility/a11y_compositor.h"
+#include "accessibility/speech_output.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/cpu_info.h"
 #include "arch/x86_64/rtc.h"
@@ -43,6 +45,7 @@
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
+#include "i18n/live_ui_hooks.h"
 #include "log/klog.h"
 #include "log/klog_persist.h"
 #include "mm/frame_allocator.h"
@@ -159,6 +162,15 @@ void CmdMem()
     ConsoleWrite(" FRAMES (");
     WriteU64Dec(total * kPageKiB);
     ConsoleWriteln(" KIB)");
+    const u64 installed = duetos::mm::InstalledFrames();
+    if (installed > total)
+    {
+        ConsoleWrite("FITTED ");
+        WriteU64Dec(installed);
+        ConsoleWrite(" FRAMES (");
+        WriteU64Dec(installed * kPageKiB);
+        ConsoleWriteln(" KIB), ONLY TOTAL IS USABLE");
+    }
     ConsoleWrite("USED   ");
     WriteU64Dec(used);
     ConsoleWrite(" FRAMES (");
@@ -241,7 +253,13 @@ void CmdSleep(u32 argc, char** argv)
             ConsoleWriteln("SLEEP: BAD NUMBER");
             return;
         }
-        secs = secs * 10 + static_cast<u32>(argv[1][i] - '0');
+        u64 wide = secs;
+        if (!AccumulateDigit(&wide, 10, static_cast<u64>(argv[1][i] - '0'), 0xFFFFFFFFull))
+        {
+            ConsoleWriteln("SLEEP: BAD NUMBER");
+            return;
+        }
+        secs = static_cast<u32>(wide);
     }
     // 100 Hz scheduler tick → 100 ticks per second. Sleep via
     // the scheduler's block-on-tick primitive so the CPU
@@ -359,7 +377,8 @@ void CmdRand(u32 argc, char** argv)
                 ConsoleWriteln("RAND: BAD COUNT");
                 return;
             }
-            bytes = bytes * 10 + u32(argv[2][i] - '0');
+            if (bytes <= 512) // past the cap below already
+                bytes = bytes * 10 + u32(argv[2][i] - '0');
         }
         if (bytes > 512)
             bytes = 512;
@@ -381,7 +400,8 @@ void CmdRand(u32 argc, char** argv)
                 ConsoleWriteln("RAND: BAD COUNT");
                 return;
             }
-            n = n * 10 + static_cast<u32>(argv[1][i] - '0');
+            if (n <= 100) // past the cap below already
+                n = n * 10 + static_cast<u32>(argv[1][i] - '0');
         }
     }
     if (n > 100)
@@ -409,7 +429,8 @@ void CmdUuid(u32 argc, char** argv)
                 ConsoleWriteln("UUID: BAD COUNT");
                 return;
             }
-            n = n * 10 + u32(argv[1][i] - '0');
+            if (n <= 20) // past the cap below already
+                n = n * 10 + u32(argv[1][i] - '0');
         }
     }
     if (n > 20)
@@ -623,16 +644,17 @@ void CmdExpr(u32 argc, char** argv)
         return;
     }
     i64 r = 0;
+    bool overflow = false;
     switch (op[0])
     {
     case '+':
-        r = a + b;
+        overflow = __builtin_add_overflow(a, b, &r);
         break;
     case '-':
-        r = a - b;
+        overflow = __builtin_sub_overflow(a, b, &r);
         break;
     case '*':
-        r = a * b;
+        overflow = __builtin_mul_overflow(a, b, &r);
         break;
     case '/':
         if (b == 0)
@@ -669,6 +691,12 @@ void CmdExpr(u32 argc, char** argv)
     default:
         ShellSetExit(2);
         ConsoleWriteln("EXPR: BAD OPERATOR");
+        return;
+    }
+    if (overflow)
+    {
+        ShellSetExit(2);
+        ConsoleWriteln("EXPR: OVERFLOW");
         return;
     }
     WriteI64Dec(r);
@@ -887,6 +915,70 @@ void CmdBeep(u32 argc, char** argv)
     ConsoleWriteln(" ms");
 }
 
+/// The narrator without the Settings window: on / off, how fast and how loud
+/// it speaks, and a sentence to hear the result.
+void CmdNarrator(u32 argc, char** argv)
+{
+    namespace speech = duetos::accessibility::speech;
+    const char* sub = argc >= 2 ? argv[1] : "";
+    u16 value = 0;
+    bool usage = false;
+    if (StrEq(sub, "on"))
+    {
+        // Same two switches as the Settings toggle: the utterance queue and
+        // the narrator's output.
+        duetos::accessibility::GlobalA11yCompositor().SetScreenReaderEnabled(true);
+        duetos::i18n::UiSetNarratorOutputEnabled(true);
+    }
+    else if (StrEq(sub, "off"))
+    {
+        duetos::i18n::UiSetNarratorOutputEnabled(false);
+    }
+    else if (StrEq(sub, "test"))
+    {
+        if (!duetos::i18n::UiNarratorOutputEnabled())
+        {
+            ConsoleWriteln("NARRATOR: OFF (TURN IT ON WITH: narrator on)");
+            return;
+        }
+        (void)duetos::accessibility::GlobalA11yCompositor().Announce("This is the DuetOS narrator, version 1.",
+                                                                     duetos::accessibility::LivePoliteness::Polite);
+        (void)duetos::i18n::UiDrainNarrationsToCue(true);
+    }
+    else if (StrEq(sub, "rate") && argc >= 3 && ParseU16Decimal(argv[2], &value))
+    {
+        usage = value < speech::kSpeechRateMinPct || value > speech::kSpeechRateMaxPct;
+        if (!usage)
+        {
+            speech::SpeechSetRate(value);
+        }
+    }
+    else if (StrEq(sub, "volume") && argc >= 3 && ParseU16Decimal(argv[2], &value))
+    {
+        usage = value > 100u;
+        if (!usage)
+        {
+            speech::SpeechSetVolume(value);
+        }
+    }
+    else
+    {
+        usage = argc >= 2;
+    }
+    if (usage)
+    {
+        ConsoleWriteln("USAGE: narrator [on|off|test|rate 50..300|volume 0..100]");
+        return;
+    }
+    ConsoleWrite("NARRATOR: ");
+    ConsoleWrite(duetos::i18n::UiNarratorOutputEnabled() ? "ON" : "OFF");
+    ConsoleWrite("  RATE ");
+    WriteU64Dec(speech::SpeechRate());
+    ConsoleWrite("%  VOLUME ");
+    WriteU64Dec(speech::SpeechVolume());
+    ConsoleWriteln("%");
+}
+
 void CmdSeq(u32 argc, char** argv)
 {
     if (argc < 2)
@@ -902,12 +994,18 @@ void CmdSeq(u32 argc, char** argv)
             ConsoleWriteln("SEQ: BAD NUMBER");
             return;
         }
-        n = n * 10 + static_cast<u32>(argv[1][i] - '0');
+        u64 wide = n;
+        if (!AccumulateDigit(&wide, 10, static_cast<u64>(argv[1][i] - '0'), 0xFFFFFFFFull))
+        {
+            ConsoleWriteln("SEQ: BAD NUMBER");
+            return;
+        }
+        n = static_cast<u32>(wide);
     }
     // Uncapped; check the Ctrl+C flag every iteration. The interrupt
     // latch is cleared on consume, so a second command after ^C
     // runs normally.
-    for (u32 i = 1; i <= n; ++i)
+    for (u64 i = 1; i <= n; ++i) // u64: n may be the largest u32
     {
         if (ShellInterruptRequested())
         {
@@ -960,7 +1058,8 @@ void CmdDmesg(u32 argc, char** argv)
                 return;
             }
             ConsoleWriteln("-- KERNEL.LOG (FAT32, general bucket; per-area logs in <AREA>.LOG) --");
-            fat::Fat32ReadFileStream(
+            bool stopped = false;
+            (void)ShellStreamFat32(
                 v, &e,
                 [](const u8* data, u64 len, void*)
                 {
@@ -968,9 +1067,9 @@ void CmdDmesg(u32 argc, char** argv)
                     {
                         ConsoleWriteChar(static_cast<char>(data[i]));
                     }
-                    return true;
+                    return !duetos::drivers::video::ConsoleCaptureFull();
                 },
-                nullptr);
+                nullptr, &stopped);
             return;
         }
         switch (c)

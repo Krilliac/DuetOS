@@ -7,7 +7,7 @@
 >
 > **Maturity:** v0 — RSDP/XSDT/MADT/HPET/MCFG/SRAT parsed; namespace
 > walker + field/region index + v0 tree-walking method interpreter;
-> full ACPICA parity (CreateField, Mutex object semantics, GPIO/
+> full ACPICA parity (Mutex object semantics, GPIO/
 > GenericSerialBus regions) still deferred
 
 ## Overview
@@ -32,16 +32,26 @@ ACPI on DuetOS is two things:
    operands (Arg/Local/constants/Buffer/Package), arithmetic / bitwise
    / logical ops, If/Else/While/Return/Break/Continue, Store /
    Index / SizeOf / DerefOf, nested method invocation, Sleep/Stall,
+   method-local names, Create*Field on buffers, ConcatenateResTemplate,
    and FieldUnit read/write through SystemIO / SystemMemory directly
    or a registered handler for EmbeddedControl / SMBus / PCI_Config.
    Entry points: `AmlEvaluate(path, args, argc, &out)` /
    `AmlEvaluateInteger(...)`. A boot self-test
    (`AmlEvalSelfTest`) drives synthetic bytecode and emits
    `[acpi/aml-eval] selftest PASS`.
+   One evaluation is bounded as a whole, across every method call and Name
+   lookup it makes: 64 nested operands, 12 nested calls, 416 nested blocks (32
+   for each method of the longest call chain; every `ElseIf` and `Case` is one),
+   2 million steps (one loop of 100000 passes, 20 steps each), 10 s of `Stall` +
+   `Sleep`, and the stack: 24 KiB stay free above the guard page of a kernel
+   (kstack) stack, and on the 1 MiB boot stack one evaluation may use 640 KiB.
+   Past a bound the evaluation fails with `Unsupported`,
+   stores and notifies nothing more, and logs one WARN. Fuzzed by
+   `tests/fuzz/fuzz_aml.cpp` (`fuzz_aml_eval`), pinned by `aml_eval_bounds`.
 
-Full ACPICA parity (CreateField/CreateByteField, real Mutex object
-semantics, GPIO / GenericSerialBus / IPMI region spaces, computed
-OperationRegion bounds, >256-byte Buffers) is **not** in scope for v0
+Full ACPICA parity (real Mutex object
+semantics, GPIO / GenericSerialBus / IPMI region spaces,
+>256-byte Buffers) is **not** in scope for v0
 — these are the marked `// GAP:` boundaries in `aml_eval.cpp`. The
 EC driver registers an EmbeddedControl region handler via
 `AmlRegisterRegionHandler` so `_BIF` / `_BST` / `_Qxx` can run.
@@ -63,6 +73,11 @@ Sources:
 - [`kernel/acpi/ec.h`](../../kernel/acpi/ec.h) +
   [`ec.cpp`](../../kernel/acpi/ec.cpp) — Embedded Controller driver +
   EmbeddedControl region handler
+- [`kernel/acpi/pci_roots.h`](../../kernel/acpi/pci_roots.h) +
+  [`pci_roots.cpp`](../../kernel/acpi/pci_roots.cpp) — root bus numbers of
+  the PCI host bridges (`PNP0A03` / `PNP0A08`, segment 0) from `_BBN`, then
+  `_CRS`; used by the
+  [IOMMU alias resolver](../drivers/IOMMU.md)
 - [`kernel/acpi/acpi_sci.h`](../../kernel/acpi/acpi_sci.h) +
   [`acpi_sci.cpp`](../../kernel/acpi/acpi_sci.cpp) — System Control
   Interrupt handler (power button, PM1/GPE status); see
@@ -78,34 +93,73 @@ Sources:
 
 `AcpiInit()` runs in the early boot phase. It:
 
-1. Looks for the RSDP in the EBDA (`0x9FC00..0xA0000`) and BIOS ROM
-   (`0xE0000..0x100000`) using the canonical 8-byte signature `RSD PTR `.
+1. Takes the RSDP from the Multiboot2 ACPI tags (the new tag is preferred
+   over the old one) and panics if neither is present. There is no
+   EBDA / BIOS ROM scan.
 2. Uses the RSDP revision to pick XSDT (v2+) over RSDT (v1).
-3. Walks the SDT pointer array, checksums each table, and dispatches by
-   4-byte signature: `APIC` → MADT, `HPET` → HPET, `MCFG` → MCFG, `SRAT`
-   → SRAT, `DSDT`/`SSDT` cached for `aml.cpp` to walk later.
+3. Walks the SDT pointer array and looks tables up by 4-byte signature:
+   `APIC` (MADT), `FACP` (FADT), `HPET`, `MCFG`, `SRAT`, `ECDT`, and
+   `SSDT` (cached for `aml.cpp` to walk later). The DSDT comes from the FADT.
 
-A table that fails its checksum fires the `kAcpiMcfgTruncated` probe (or
-the per-table equivalent) and is skipped — the kernel keeps booting on
-the tables that did checksum. The FADT-referenced DSDT passes the same
-gate once it is mapped in full (`DsdtTableValid`: `DSDT` signature +
-checksum); a DSDT that fails it is ignored with a WARN, exactly like a
-corrupt SSDT, so the AML namespace is built only from verified bytes.
+What a bad table does depends on the table:
+
+- A bad XSDT or RSDT and a missing or bad MADT panic the boot.
+- A FADT, HPET or MCFG that is too short or has a bad checksum is ignored
+  with a WARN, as if it were missing.
+- DSDT, SSDT, SRAT, SLIT and ECDT are skipped when bad. The FADT-referenced
+  DSDT is checked once it is mapped in full (`DsdtTableValid`: `DSDT`
+  signature + checksum), so the AML namespace is built only from verified
+  bytes.
+- `kAcpiMcfgTruncated` fires only for an MCFG too short to hold one entry.
+
+### Hostile or sloppy tables
+
+Firmware tables are input, not trusted code (host test
+`tests/host/test_acpi_hostile_tables.cpp`):
+
+- An XSDT/RSDT **entry** that is null, unmappable or has a bad length is
+  skipped by every walker (`MatchRootEntry`). The one-time boot walk
+  (`AcpiDiagDumpRoot`) logs a WARN for each such entry, with its signature
+  when the header can be read; a search that wants exactly that table logs
+  another. Only the RSDP, the root table itself and the MADT are required; a
+  defect there still panics. A bad FADT, HPET or MCFG is ignored like a
+  missing one.
+- Skipped is not the same as absent. `AcpiLookupTable` answers `Absent`,
+  `Found`, `Unusable` (listed, but the length is bad or it cannot be mapped)
+  or `Unreadable` (not seen, but some entry's header could not be read). The
+  IOMMU code uses it for DMAR and IVRS, so a `DUETOS_IOMMU_REQUIRE` build
+  refuses to boot on the last two (see [IOMMU](../drivers/IOMMU.md)). The
+  PCIe AER poller uses it for HEST and leaves AER to the firmware on the last
+  two (see [PCIe Enumeration](../drivers/PCIe-Enumeration.md)).
+  `AcpiFindTablePhys` is the short form for tables whose loss only turns a
+  feature off (TPM2, FACP).
+- FADT port blocks (PM1a/b event and control, PM timer, GPE0/1, `SMI_CMD`,
+  an I/O `RESET_REG`) must lie wholly inside the 16-bit port space
+  (`AcpiIoPortSpanValid`), or the block counts as absent. They are never
+  narrowed: `0x10060` would become the keyboard controller's `0x60`.
+- `PM1_EVT_LEN` must be even and at least 4, or PM1 events stay off: the
+  enable register sits at half the length, so a short block would put it on
+  top of the write-1-to-clear status bits.
+- AML `SystemIO` accesses follow the same port rule and are at most 32 bits
+  wide. A zero-length OperationRegion allows no access.
+- A field write narrower than its access unit reads the unit first. If that
+  read fails the write is abandoned, so neighbouring bits are never zeroed.
 
 ## Public Read APIs
 
 ```cpp
 acpi::LocalApicAddress();                  // u64 phys
-acpi::IoApicCount();                       // u32
-acpi::IoApicRecords();                     // span<IoApicRecord>
-acpi::CpuCount();                          // u32, from MADT LAPIC entries
-acpi::IsaIrqToGsi(u8 isa_irq, ...);        // resolves ISA → GSI overrides
-acpi::Pm1aControlPort();                   // u16 I/O port for shutdown
-acpi::Pm1bControlPort();                   // u16
-acpi::HpetAddress();                       // PhysAddr or 0
-acpi::McfgAddress();                       // PhysAddr or 0 (ECAM base)
-acpi::DsdtAddress() / .DsdtLength();       // for AML walker
-acpi::SsdtAddress(i) / .SsdtLength(i);     // per-SSDT
+acpi::IoApicCount();                       // u64
+acpi::IoApic(u64 index);                   // const IoApicRecord&
+acpi::CpuCount();                          // u64, from MADT LAPIC entries
+acpi::IsaIrqToGsi(u8 isa_irq);             // resolves ISA → GSI overrides
+acpi::Pm1aControlPort();                   // u32 I/O port for shutdown
+acpi::Pm1bControlPort();                   // u32
+acpi::HpetAddress();                       // u64 phys, or 0
+acpi::McfgAddress();                       // u64 phys, or 0 (ECAM base)
+acpi::DsdtAddress(); acpi::DsdtLength();   // for AML walker
+acpi::SsdtCount();                         // u64
+acpi::SsdtAddress(i); acpi::SsdtLength(i); // per-SSDT
 acpi::AcpiReset();                         // writes RESET_REG if present
 acpi::AcpiShutdown();                      // S5: _PTS(5)/_GTS(5) then PM1 SLP_TYP
 ```
@@ -119,11 +173,9 @@ The MADT (Multiple APIC Description Table) is the source of truth for:
 - CPU count (one local APIC entry per logical CPU)
 - IOAPIC base + GSI base per IOAPIC
 - ISA → GSI overrides (the classic "IRQ 0 is actually GSI 2" PIT remap)
-- NMI source list
 
-The scheduler reads `CpuCount()` to size its per-CPU array
-([`kernel/cpu/percpu.cpp`](../../kernel/cpu/percpu.cpp)). The interrupt
-router reads `IoApicRecords()` to know which IOAPIC owns which GSI range.
+NMI source entries are accepted but not cached. The interrupt router uses
+`IoApicCount()` / `IoApic(i)` to know which IOAPIC owns which GSI range.
 
 `ParseMadt` checks each entry twice before reading its body: the
 declared length must fit the table (a violation panics as a malformed
@@ -140,16 +192,18 @@ See [CPU Topology](CPU-Topology.md) for the consumer side.
 ## HPET, MCFG, SRAT
 
 - **HPET** — the HPET base address feeds the
-  [time](Time.md#clocksource-selection) clocksource layer. If
-  `HpetAddress()` returns 0 the kernel boots on calibrated TSC; if
-  neither is available the boot panics.
+  [time](Time.md#clocksource-selection) clocksource layer. Without an
+  HPET the TSC is the clocksource, with its rate from CPUID, the
+  hypervisor leaf or the ACPI PM timer. Only if none of these gives a rate
+  is the clocksource deferred to `TimekeeperAdoptLateTscRate`, and
+  `MonotonicNs()` reads 0 until then. The boot does not panic.
 - **MCFG** — the PCI Express Enhanced Configuration Access Mechanism
   base. [`kernel/drivers/pci/pci.cpp`](../../kernel/drivers/pci/pci.cpp)
   uses it to do MMIO config-space reads instead of falling back to
   CF8/CFC port I/O. See [PCIe Enumeration](../drivers/PCIe-Enumeration.md).
 - **SRAT** — System Resource Affinity Table. NUMA memory ranges parsed
-  by [`srat.cpp`](../../kernel/acpi/srat.cpp). Currently advisory; the
-  frame allocator does not yet honour NUMA-local preference.
+  by [`srat.cpp`](../../kernel/acpi/srat.cpp). `AllocateFrame` prefers
+  frames of the calling CPU's SRAT node and falls back to any node.
 
 ## AML Namespace Walker
 
@@ -161,11 +215,11 @@ questions like "does `\_SB.PCI0.BAT0` exist?" or "what bytes follow the
 Public surface:
 
 ```cpp
-bool aml::AmlContainsName(const char* qualified_name);
-size_t aml::AmlNamespaceBuild();   // returns entry count
-size_t aml::AmlNamespaceCount();
+bool acpi::AmlContainsName(const char* name4);
+void aml::AmlNamespaceBuild();
+u32  aml::AmlNamespaceCount();
 const char* aml::AmlObjectKindName(AmlObjectKind k);
-ResultStruct aml::AmlReadS5();     // extracts the SLP_TYPx values from _S5_
+bool aml::AmlReadS5(u8* slp_typa, u8* slp_typb); // SLP_TYPx values from _S5_
 ```
 
 The walker recognises a handful of opcodes (Name, Scope, Method, Device,
@@ -182,14 +236,27 @@ EC region read — that is the job of the AML method interpreter
 `AmlEvaluateInteger`), which runs over the index this walker builds.
 
 The interpreter is hardened against malformed firmware tables (a crafted
-DSDT/SSDT delivered via modified firmware or a hostile VM): `EvalTermArg`
-carries a recursion-depth guard (in addition to the existing per-method
-`InvokeMethod` cap) so deeply nested operand expressions can't overflow the
-kernel stack (ML-04, CWE-674), and `Package` element slots are reserved
+DSDT/SSDT delivered via modified firmware or a hostile VM): every recursion
+(`EvalTermArg`, `ExecTermList`, `InvokeMethod`) checks a depth cap and the
+stack that is left (`StackHasRoom`, limits above). Too deep fails the evaluation
+instead of overflowing the kernel stack (ML-04, CWE-674; host test
+`aml_eval_stack`), and `Package` element slots are reserved
 contiguously before evaluation so a nested-`Package` element no longer
 mis-resolves into a neighbour's arena slot (ML-08, CWE-682). Both are
 covered by the `[acpi/aml-eval]` boot self-test (incl. a nested-package
 case). (Security audit, 2026-06-07.)
+
+An object can also lead back to itself: `Name (_HID, _HID)`, two names that
+name each other, a method that calls itself, a package that holds itself, a
+computed region whose offset is one of its own fields. The limits that end
+this belong to the whole evaluation (`Arena` in `aml_eval.cpp`, numbers
+[above](#overview)); a Name that is needed for its own value ends it at once
+(`LiveName`). Hitting one fails the whole evaluation: no partial value
+comes out, also when the object sat inside a `Package`. On a task's stack the
+stack limit can end a call chain before the 12th call: how many calls fit
+depends on what each method nests around its call. An `Alias` is never
+followed. Covered by `tests/host/test_aml_eval_recursion.cpp` and
+`tests/fuzz/fuzz_aml_eval`.
 
 ## Rust Decoders
 
@@ -243,10 +310,6 @@ gates; see [Capabilities](../security/Capabilities.md).
 
 ## Known Limits / GAPs
 
-- **No computed OperationRegion bounds.** The namespace walker decodes
-  constant region offsets/lengths only; a region whose base or length
-  is a computed expression is not resolved
-  ([`aml.cpp:622`](../../kernel/acpi/aml.cpp)).
 - **64-bit FADT pointers and >1 GiB SystemMemory regions supported.**
   `ResolveFadtPointers` (`acpi_fadt_resolve.h`) prefers `X_FIRMWARE_CTRL`
   and `X_DSDT` when FADT revision >= 2 with cached >=1 GiB mapping
@@ -254,11 +317,16 @@ gates; see [Capabilities](../security/Capabilities.md).
   OpRegions above the 1 GiB direct map through a bounded 16-slot LRU
   `AmlMmioPageCache` (64 KiB max MMIO VA footprint, `MePspGuard`
   enforcement, page-straddle pinning, `tests/host/test_acpi_wave7.cpp`).
-- **No NUMA-aware allocation.** SRAT is parsed but the frame allocator
-  is a single global pool; per-node pools land when SMP scaling
-  demands them.
-- **No ACPICA-style namespace mutation.** Object lookup is read-only;
-  there is no `_INI` walker, no GPE binding.
+- **No ACPICA-style namespace mutation.** Object lookup is read-only.
+  Device `_INI` methods are not run and `_OSI` is not answered.
+  Firmware that picks its resources by an operating-system variable set in
+  `_INI` therefore takes its oldest branch; some laptops then name no I2C
+  touchpad address, and the touchpad is not used.
+- **Conditional definitions are not in the namespace.** The walker steps
+  over If / Else / While at definition level without looking inside, and goes
+  on with what follows them.
+- **Table sizes.** 8192 names, 256 regions, 4096 field units. A full table
+  logs a warning once per boot and drops the rest.
 
 ## Related Pages
 

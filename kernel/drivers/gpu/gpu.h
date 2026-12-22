@@ -92,8 +92,9 @@ void GpuInit();
 /// controlq / scanout state (`VirtioGpuShutdown`); fails with
 /// `Timeout`, keeping every record, when that device does not
 /// complete its reset, and with `Busy` when a flush or modeset held the
-/// drivers/gpu domain lock past the restart budget. Intel / AMD / NVIDIA ring state stays live
-/// for the boot (their Bringup is once per boot). MMIO mappings are
+/// drivers/gpu domain lock past the restart budget. Intel / AMD / NVIDIA ring state stays as
+/// it is (their Bringup is once per boot): a verified Intel ring stays
+/// live, one that was given up stays stopped. MMIO mappings are
 /// retained (same v0 trade-off as drivers/net).
 ::duetos::core::Result<void> GpuShutdown();
 

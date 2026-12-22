@@ -8,6 +8,7 @@
 #include "arch/x86_64/gdt.h"
 #include "arch/x86_64/idt.h"
 #include "arch/x86_64/lapic.h"
+#include "arch/x86_64/pat.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
 #include "arch/x86_64/traps.h"
@@ -29,6 +30,7 @@
 #include "mm/kstack.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "sched/idle.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "util/string.h"
@@ -1014,6 +1016,11 @@ void SmpSendReschedIpi(u32 cpu_id)
     {
         return;
     }
+    // A CPU waiting on its wake line needs a store, not an interrupt.
+    if (sched::IdleWakeByStore(cpu_id))
+    {
+        return;
+    }
     // Fixed delivery, edge-triggered (level=assert), vector encoded
     // in the low 8 bits. No destination-shorthand — we want exactly
     // this CPU's LAPIC ID.
@@ -1162,6 +1169,14 @@ namespace
     return {};
 }
 
+::duetos::core::Result<void> CpuhpStartPat(u32 /*cpu_id*/)
+{
+    // IA32_PAT is per-CPU: without this the AP maps the write-combining
+    // framebuffer uncached.
+    PatApplyToThisCpu();
+    return {};
+}
+
 ::duetos::core::Result<void> CpuhpStartSyscallMsrs(u32 /*cpu_id*/)
 {
     // SYSCALL/SYSRET MSRs (STAR, LSTAR, CSTAR, SFMASK) + EFER.SCE. The BSP
@@ -1236,6 +1251,7 @@ void SmpCpuhpRegister()
     CpuhpInstall(CpuhpState::StartingGsBase, "gs-base", &CpuhpStartGsBase, nullptr);
     CpuhpInstall(CpuhpState::StartingIdt, "idt-load", &CpuhpStartIdt, nullptr);
     CpuhpInstall(CpuhpState::StartingCr4, "cr4-protect", &CpuhpStartCr4, nullptr);
+    CpuhpInstall(CpuhpState::StartingPat, "pat", &CpuhpStartPat, nullptr);
     CpuhpInstall(CpuhpState::StartingSyscallMsrs, "syscall-msrs", &CpuhpStartSyscallMsrs, nullptr);
     CpuhpInstall(CpuhpState::StartingLapic, "lapic-enable", &CpuhpStartLapic, nullptr);
     CpuhpInstall(CpuhpState::StartingTopology, "topology", &CpuhpStartTopology, nullptr);

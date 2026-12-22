@@ -91,6 +91,7 @@ void KObjectInit(KObject* obj, KObjectType type, KObjectDestroyFn destroy)
     obj->refcount = 1;
     obj->handle_count = 0;
     obj->destroy = destroy;
+    obj->last_handle_closed = nullptr;
 }
 
 bool KObjectAcquire(KObject* obj)
