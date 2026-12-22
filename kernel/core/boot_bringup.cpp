@@ -4465,12 +4465,13 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     win_b_chrome.y = 100;
     win_b_chrome.w = 380;
     win_b_chrome.h = 200;
-    // NOTEPAD — native DuetOS notes app. The content-draw
+    // NOTES — native DuetOS notes app, titled as the launcher and the
+    // start menu list it (test-app-window-title-contract.py). The content-draw
     // callback is installed inside NotesInit; the kbd-reader
     // thread below routes keystrokes here when this window
     // is active (focus == keyboard owner).
     const duetos::drivers::video::WindowHandle notes_handle =
-        duetos::drivers::video::WindowRegister(win_b_chrome, "Notepad");
+        duetos::drivers::video::WindowRegister(win_b_chrome, "Notes");
     duetos::drivers::video::ThemeRegisterWindow(Role::Notes, notes_handle);
     duetos::apps::notes::NotesInit(notes_handle);
     duetos::drivers::video::WindowSetVisible(notes_handle, false);
