@@ -109,12 +109,15 @@ nothing inside a cycle may call a public PCI writer.
 BAR sizing disables memory/I/O decode for the probe window, and the
 config lock does not stop a live driver's MMIO on another CPU (reads
 return all-ones, doorbell writes are lost). So only the first
-enumeration that sees a function (keyed by address + vendor/device ID)
-sizes its BARs for the `bar<N>=` log tags and caches the set; a rescan
-logs the cached set without touching the device (`EnumerationBars`;
-valid because this layer never relocates BARs). A function new to the
-boot (hot-added, nothing bound yet) is still sized. The cache holds 128
-functions; past that a new function logs `bars=unsized`.
+enumeration that sees a type-0 function (keyed by address +
+vendor/device ID) sizes its BARs and caches the set, at every log level
+and before any driver binds. A rescan uses the cached set without
+touching the device (`EnumerationBars`; valid because this layer never
+relocates BARs). A function new to the boot (hot-added, nothing bound
+yet) is still sized. The cache has two users: `PciValidateMsixBar`, which
+refuses an MSI-X table inside another device's BAR, and the `bar<N>=`
+tags of the device table. It holds 128 functions; past that a new
+function is not sized, one WARN says so, and its tag is `bars=unsized`.
 
 ## What Gets Recorded
 

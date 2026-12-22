@@ -19420,3 +19420,12 @@ Rejected:
 - `_CRS` before `_BBN` (the Linux order). The v0 interpreter has no `CreateWordField`, so a `_CRS` method that patches its template would report the unpatched range, usually bus 0. `_CRS` is read when `_BBN` is absent, unreadable or 0.
 - Treating a full namespace table as "root buses unknown" on a machine with one host bridge. Real firmware often declares more than 512 objects, and conventional slots on single-root boards would stop working under `iommu=strict`.
 - Root buses from the ECAM sweep (buses no bridge claims). A forged claim removes its victim from exactly that list.
+
+### BARs are recorded at the first enumeration, whatever the log level (2026-12-22, n-pci-bars)
+
+- **Decision:** `PciEnumerate` records the BARs of every type-0 function new to the boot before it decides whether to print the device table. The serial trace (`core::SerialTraceEnabled`) gates the printing only.
+- **Why:** the record is not log detail. `PciValidateMsixBar` compares an MSI-X table with every other device's BARs and accepts everything while the record is empty, and a set that is missing after boot would be sized later, under a bound driver (see "PCI rescans log cached BAR sets", 2026-12-13).
+
+Rejected:
+- Sizing in the print loop and never printing a function that was not sized at boot. That stops the late sizing but leaves the MSI-X check without data on a release boot.
+- Sizing on demand in `PciValidateMsixBar`. The other devices already have drivers by then.
