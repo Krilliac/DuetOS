@@ -20623,7 +20623,7 @@ Rejected:
 
 - A line typed at the machine or on COM1 runs on the task that reads that input. `ShellInterruptRequested` therefore looks at the waiting input itself on such a task (`shell/shell_interrupt.h`). The reader gets every other key afterwards, in order.
 - A waiting Ctrl+Alt+Del ends the command and stays for the reader, which alone runs the secure screen.
-- One press ends the whole line, also a `repeat`, a `watch` or a script around the command. A press from before the line does not count.
+- One press ends the whole line, also a `repeat`, a `watch` or a script around the command, and the commands to the right in a pipe. A press from before the line does not count.
 
 Rejected:
 - Running commands on a task of their own: prompts for a password or an elevation read the keyboard on the reader task, and the line's session, channel and origin are bound to the task. Every command would have to be checked again for running next to the desktop.

@@ -18,8 +18,9 @@
  *
  * Between ShellInterruptLineBegin and ShellInterruptLineEnd (ShellSubmit) one
  * press ends the whole line: every later check of that task answers true, so
- * `repeat 1000 cat FILE` and a script end with the command that saw the key. A
- * press older than the line does not count.
+ * `repeat 1000 cat FILE`, `cat FILE | wc` and a script end with the command
+ * that saw the key. A press older than the line does not count. On any other
+ * task (drsh) one check takes the press, and the rest of the line goes on.
  *
  * Context: task context, no lock needed or taken here. A poll may run under a
  * file system's volume lock (a stream callback), so it must not block and must

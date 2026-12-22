@@ -65,9 +65,11 @@ the dispatcher (`RequireAdmin`).
 - Type the command, press **Enter**.
 - **Up / Down** arrows recall history; **Tab** completes builtin names.
 - **Ctrl+C** ends the running command and the rest of its line (`repeat`,
-  `watch`, a script); `$?` is 130 for `cat`, `bench disk` and the other
-  commands that go through `ShellStopRequested`. A press from before the line
-  does not count. `pause` takes the press for itself and the script goes on.
+  `watch`, a script, the commands to the right in a pipe); `$?` is 130 for
+  `cat`, `bench disk` and the other commands that go through
+  `ShellStopRequested`, and for a pipe that did not get to its last command. A
+  press from before the line does not count. `pause` takes the press for itself
+  and the script goes on.
   - The command looks for the key itself. A line typed at the machine runs on
     the task that reads the keyboard, one typed on COM1 on the task that reads
     COM1, so nobody else reads the key meanwhile
@@ -78,8 +80,9 @@ the dispatcher (`RequireAdmin`).
     the focus. On a locked screen only Ctrl+Alt+Del ends the command.
   - **Ctrl+Alt+Del** ends the command as well, and the secure screen comes up.
   - GAP: `mkfs`, `install`, `fstrim`, `bench sched` (three windows of at most
-    60 s), a TCP connect (10 s) and the bounded waits of `ping`, `ntp`, `dhcp`
-    and `wifi` do not check. A client of drsh cannot send a Ctrl+C.
+    60 s), a TCP connect (10 s), a name lookup (3 s) and the bounded waits of
+    `ping`, `ntp`, `dhcp`, `wifi`, `net up` and `net test` do not check. A
+    client of drsh cannot send a Ctrl+C.
 - `echo TEXT > /tmp/out` and `echo TEXT >> /tmp/out` write to a tmpfs file.
   Only `echo` supports redirection; use `script` to capture another command's
   output.
