@@ -203,6 +203,23 @@ void KeepRingAfterTimedOutConfigure(mm::PhysAddr ring_phys)
                 static_cast<u64>(ring_phys));
 }
 
+InputContextScope::InputContextScope(DeviceState& dev, const Runtime& rt) : m_dev(nullptr)
+{
+    while (AtomicExchangeAcquireU32(&dev.ctx_in_use, 1u) != 0u)
+    {
+        if (XhciIsDeviceGone(dev) || XhciIsControllerGone(rt))
+            return;
+        duetos::sched::SchedSleepTicks(1);
+    }
+    m_dev = &dev;
+}
+
+InputContextScope::~InputContextScope()
+{
+    if (m_dev != nullptr)
+        AtomicStoreReleaseU32(&m_dev->ctx_in_use, 0u);
+}
+
 DeviceState* DeviceForSlot(u8 slot_id)
 {
     for (u32 i = 0; i < kMaxDevicesTotal; ++i)
@@ -491,6 +508,10 @@ bool ConfigureBulkEndpointForDevice(DeviceState* dev, u8 ep_addr, u16 max_packet
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || (ep_addr & 0x0Fu) == 0 || max_packet == 0)
         return false;
     const bool is_in = (ep_addr & 0x80) != 0;
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    InputContextScope ctx(*dev, rt);
+    if (!ctx.Held())
+        return false;
     {
         XhciSpinLockGuard guard(is_in ? dev->bulk_in_lock : dev->bulk_out_lock);
         if (is_in && dev->bulk_in_ready)
@@ -499,7 +520,6 @@ bool ConfigureBulkEndpointForDevice(DeviceState* dev, u8 ep_addr, u16 max_packet
             return ep_addr == dev->bulk_out_ep_addr;
     }
 
-    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "configure-bulk") || XhciIsDeviceGone(*dev) || dev->input_ctx_virt == nullptr)
         return false;
 
@@ -993,13 +1013,16 @@ bool ConfigureInterruptInEndpointForDevice(DeviceState* dev, u8 ep_addr, u16 max
                      static_cast<u64>(ep_addr));
         return false;
     }
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    InputContextScope ctx(*dev, rt);
+    if (!ctx.Held())
+        return false;
     {
         XhciSpinLockGuard guard(dev->evt_in_lock);
         if (dev->evt_in_ready)
             return dev->evt_in_ep_addr == ep_addr;
     }
 
-    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "configure-intr-in") || XhciIsDeviceGone(*dev) || dev->input_ctx_virt == nullptr)
         return false;
     const u8 slot_id = dev->slot_id;
@@ -1237,6 +1260,10 @@ bool ConfigureInterruptOutEndpointPinned(DeviceState* dev, u8 ep_addr, u16 max_p
                      static_cast<u64>(ep_addr));
         return false;
     }
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    InputContextScope ctx(*dev, rt);
+    if (!ctx.Held())
+        return false;
     {
         XhciSpinLockGuard guard(dev->int_out_lock);
         if (dev->int_out_ready)
@@ -1244,7 +1271,6 @@ bool ConfigureInterruptOutEndpointPinned(DeviceState* dev, u8 ep_addr, u16 max_p
     }
 
     const u8 slot_id = dev->slot_id;
-    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "configure-intr-out") || XhciIsDeviceGone(*dev) || dev->input_ctx_virt == nullptr)
         return false;
 

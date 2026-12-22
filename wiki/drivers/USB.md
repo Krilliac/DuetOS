@@ -149,15 +149,16 @@
   escalation. Boot self-test `[xhci-eprecover-selftest]`; host test
   `test_xhci_ep_recover` (real ring / event / xfer / control TUs over a
   fake command and event ring).
-- **Configure-endpoint callers are serialised against teardown.**
-  `XhciConfigureBulkEndpoint` / `InterruptIn` / `InterruptOut` write
-  the input context and store a ring into the record with no EP0 claim
-  and no `gone` re-check after the slot lookup. They are safe only
-  because CDC-ECM, RNDIS and btusb call them under their lifecycle
-  mutex, which their detach callbacks take before `XhciPortDetach`
-  frees the record's pages, and the HID interrupt-OUT path runs on the
-  enumeration / hotplug task itself. A new caller needs the same
-  serialisation (contract in `xhci.h`).
+- **Configuring an endpoint needs the input context
+  (`InputContextScope`, `xhci_xfer.cpp`).** Every device has one input-context
+  page. The bulk, interrupt-IN, interrupt-OUT and isochronous configure calls
+  and `XhciDropIsochEndpoint` hold `DeviceState::ctx_in_use` from before they
+  build the page until the command has completed and the endpoint is recorded,
+  so class drivers in different tasks cannot rebuild it under a queued
+  command. Waiters sleep, and leave with `false` once the device or controller
+  is gone. The device-operation pin keeps the record and its pages alive for
+  the whole call. Enumeration builds the page without the scope: it is the
+  only user until `XhciEnumerationFinished`. Host test: `test_xhci_isoch`.
 - **Device tokens.** `XhciDeviceToken(slot)` names one device
   incarnation: its `g_devices` index + 1 and that entry's monotonic
   `device_gen` (`XhciMakeDeviceToken`). `ResetDeviceState` advances the

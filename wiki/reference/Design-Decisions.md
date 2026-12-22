@@ -19333,3 +19333,14 @@ state. Ruled out: claiming only on success (an unbounded number of attempts
 against a source that keeps failing) and dropping the later call (a machine the
 old, later attempt would have seeded would lose its sealed stores for the whole
 boot). The first-boot password drawn after a refused run stays flagged weak.
+
+### One owner word for a USB device's input context (2026-12-22, s-usb-robust)
+
+Configuring an endpoint holds `DeviceState::ctx_in_use` (`InputContextScope`)
+until the command has completed; waiters sleep and give up when the device is
+gone.
+
+Rejected:
+- A `sched::Mutex` in `DeviceState`: a waiter could not leave when the device goes, so it would hold its device-operation pin past the detach drain deadline and get the record quarantined.
+- One input-context page per class driver: `ctx_entries_high_water` would still need one owner, and each device would cost more pages.
+- Holding `Runtime::cmd_lock` across the command: it is a spinlock shared by every device on the controller.

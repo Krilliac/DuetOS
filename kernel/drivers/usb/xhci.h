@@ -466,17 +466,11 @@ bool XhciControlIn(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wI
 /// failure completion. `len` must be <= mm::kPageSize.
 bool XhciControlOut(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, const void* buf, u16 len);
 
-/// Teardown contract for the three XhciConfigure*Endpoint calls below:
-/// they write the device's input context and store a new ring into its
-/// record with no EP0 claim and no `gone` re-check after the initial
-/// slot lookup. XhciPortDetach frees those pages (TeardownDeviceState)
-/// right after the class-driver detach callbacks return, so a caller
-/// must be serialised against that point: CDC-ECM, RNDIS and btusb call
-/// these only under their lifecycle mutex, which their detach callbacks
-/// take before returning; the HID interrupt-OUT path runs on the
-/// enumeration / hotplug task that also runs XhciPortDetach. A new caller
-/// must hold such a lock (and a detach callback that takes it) or run
-/// on that task.
+/// The XhciConfigure*Endpoint calls below pin the device record for the whole
+/// call and take turns on its one input-context page, so callers in different
+/// tasks need no lock of their own. They sleep while another task configures an
+/// endpoint of the same device, and return false once the device is gone: task
+/// context only, no spinlock held.
 ///
 /// Allocate a transfer ring and submit Configure Endpoint so the
 /// given bulk endpoint becomes active. `ep_addr` is the USB

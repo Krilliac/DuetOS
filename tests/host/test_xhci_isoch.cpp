@@ -457,8 +457,8 @@ void PostEventLive(u32 type, u64 ptr, u32 status, u8 slot_id)
     t.param_lo = static_cast<u32>(ptr);
     t.param_hi = static_cast<u32>(ptr >> 32u);
     t.status = status;
-    std::atomic_ref<u32>(t.control)
-        .store((type << 10u) | (static_cast<u32>(slot_id) << 24u) | 1u, std::memory_order_release);
+    std::atomic_ref<u32>(t.control).store((type << 10u) | (static_cast<u32>(slot_id) << 24u) | 1u,
+                                          std::memory_order_release);
 }
 
 bool CommandQueued(u32 idx)
@@ -542,11 +542,10 @@ void TestInputContextHasOneOwner()
     const ContextOp isoch{"isoch configure",
                           [=] { return XhciConfigureIsochEndpointByToken(token(), 0x04u, 192u, 4u, nullptr); }, 0u,
                           1u | (1u << 8)};
-    const ContextOp bulk_in{"bulk-IN configure",
-                            [=] { return XhciConfigureBulkEndpointByToken(token(), 0x81u, 512u); }, 0u, 1u | (1u << 3)};
-    const ContextOp bulk_out{"bulk-OUT configure",
-                             [=] { return XhciConfigureBulkEndpointByToken(token(), 0x02u, 512u); }, 0u,
-                             1u | (1u << 4)};
+    const ContextOp bulk_in{"bulk-IN configure", [=] { return XhciConfigureBulkEndpointByToken(token(), 0x81u, 512u); },
+                            0u, 1u | (1u << 3)};
+    const ContextOp bulk_out{"bulk-OUT configure", [=]
+                             { return XhciConfigureBulkEndpointByToken(token(), 0x02u, 512u); }, 0u, 1u | (1u << 4)};
     const ContextOp int_in{"interrupt-IN configure",
                            [=] { return XhciConfigureInterruptInEndpointByToken(token(), 0x85u, 16u, 6u); }, 0u,
                            1u | (1u << 11)};

@@ -603,6 +603,9 @@ struct DeviceState
     // ResetDeviceState while it wipes the record. Teardown drains it
     // before any HID ring / buffer page goes back to the allocator.
     volatile u32 hid_busy;
+    // Owner word of the input-context page and ctx_entries_high_water once the
+    // device is enumerated (InputContextScope).
+    volatile u32 ctx_in_use;
     // Generation-checked active device-operation claim (bulk/control/intr/
     // recover). Bit 31 (kDeviceOpClosing) is set by ResetDeviceState before
     // draining bits 0..30 to zero; if undrained, the record and its rings are
@@ -907,6 +910,27 @@ class DeviceOpScope
     DeviceState* Get() const { return m_dev; }
     DeviceOpScope(const DeviceOpScope&) = delete;
     DeviceOpScope& operator=(const DeviceOpScope&) = delete;
+
+  private:
+    DeviceState* m_dev;
+};
+
+// Sole use of a device's input-context page, from before it is built until its
+// Configure Endpoint has completed and ctx_entries_high_water plus the endpoint
+// record are written. Class drivers run in tasks of their own, and
+// DeviceOpScope only keeps the record alive: without this, one driver rebuilds
+// the page before the controller has fetched the other one's command.
+// Sleeps between tries; gives up (Held() == false) once the device or its
+// controller is gone, so a waiter never holds up a detach. The caller holds a
+// DeviceOpScope pin. Take it before any endpoint spinlock, never under one.
+class InputContextScope
+{
+  public:
+    InputContextScope(DeviceState& dev, const Runtime& rt);
+    ~InputContextScope();
+    bool Held() const { return m_dev != nullptr; }
+    InputContextScope(const InputContextScope&) = delete;
+    InputContextScope& operator=(const InputContextScope&) = delete;
 
   private:
     DeviceState* m_dev;
