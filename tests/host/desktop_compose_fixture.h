@@ -90,10 +90,13 @@ namespace
 constinit duetos::sched::WaitQueue g_readers{};
 u64 g_packets_decoded = 0;
 u64 g_bytes_dropped = 0;
+#include "dcf_mouse_capture.inc"
 #include "dcf_mouse_push.inc"
 void WarnRingFullOnce() {}
 } // namespace
 #include "dcf_mouse_inject.inc"
+#include "dcf_mouse_capture_begin.inc"
+#include "dcf_mouse_capture_end.inc"
 #include "dcf_mouse_try_read.inc"
 } // namespace duetos::drivers::input
 

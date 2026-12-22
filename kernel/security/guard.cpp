@@ -55,6 +55,7 @@
 #include "util/types.h"
 #include "drivers/input/hid_console.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/input/ps2mouse.h"
 #include "security/auth.h"
 #include "security/login.h"
 #include "drivers/video/framebuffer.h"
@@ -1093,11 +1094,15 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
         ~PromptActiveGuard()
         {
             GuardPromptScreenClose();
+            duetos::drivers::input::PointerCaptureEnd(); // the desktop is visible again
             if (program_asks && !allowed)
                 g_program_prompts_quiet_until = arch::TimerTicks() + kProgramPromptQuietTicks;
             __atomic_store_n(&g_prompt_active, false, __ATOMIC_RELEASE);
         }
     } prompt_active_guard{program_asks};
+    // The prompt is answered with keys only. The desktop below it cannot be
+    // seen, so the pointer does not work it.
+    duetos::drivers::input::PointerCaptureBegin();
     // Divert the local keyboards to the prompt for its lifetime: the keys reach
     // it through the two TryReadChar calls below and never the shell or a
     // window. The keyboard reader is another task when a program loads the image.

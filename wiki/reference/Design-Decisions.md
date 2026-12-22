@@ -19862,6 +19862,7 @@ Rejected:
 - Holding the compositor lock for the whole prompt: every task that touches a window would stop for up to 10 s.
 - Only skipping `DesktopCompose` while the prompt is up (the old flag): it does not stop a running compose or a direct painter such as the pointer, the caret or a scanout present.
 - Refusing every gate that is entered with interrupts off: each spawn or DLL load from a program is one (system calls enter that way), so no such image could be allowed any more. The prompt turns interrupts on for its wait where that is legal and refuses only where it is not.
+- Swallowing the pointer in the mouse reader, as for the Ctrl+Alt+Del screen: a double click in Files gates the image on the mouse reader's own task, so clicks made at the prompt would wait in the queue and act when it closes. They are dropped where the devices queue them (`PointerCaptureBegin`).
 - Letting the guard's prompt open over the broker's password prompt and restart the password entry afterwards: a program chooses when an image is gated, so it could take the keyboard at any moment. The image is refused instead.
 
 ### A guard prompt costs the program nothing, and a refused program does not get the next one (2026-12-22, n-audit-screen)

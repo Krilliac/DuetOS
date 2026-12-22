@@ -216,7 +216,14 @@ while the prompt is up the HID report handler offers each newly pressed ASCII
 key to `HidConsoleOfferChar` first, and a captured key never reaches the
 shell (`kernel/drivers/input/hid_console.h`). PS/2 scan codes are captured the
 same way (`Ps2KeyboardCaptureBegin`): the keyboard reader task sees none until
-the prompt ends, and what is still queued then is dropped. Only one prompt runs at a time; a
+the prompt ends, and what is still queued then is dropped. The pointer does not
+answer the prompt and does not work the desktop behind it either: from the
+prompt's start until the desktop is painted again, the queue that all pointer
+devices share (PS/2, USB, touch, tablet, virtio, Bluetooth, remote desktop)
+takes no packet (`PointerCaptureBegin` in `kernel/drivers/input/ps2mouse.h`).
+No click, drag or wheel turn is lost to the wrong window later: a button let go
+meanwhile is reported when the prompt ends, one pressed meanwhile counts only
+when it is pressed again. Only one prompt runs at a time; a
 second concurrent gate default-denies, so a key typed for the modal on screen
 cannot answer another image. Input buffered before the prompt (PS/2, COM1 and
 HID) is flushed.

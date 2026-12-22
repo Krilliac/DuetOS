@@ -134,4 +134,15 @@ Ps2MouseStats Ps2MouseStatsRead();
 /// the same Cli-bracketed discipline the IRQ path uses.
 void MouseInjectPacket(const MousePacket& p);
 
+/// While captured no packet of any pointer device (PS/2, USB, virtio,
+/// Bluetooth, remote desktop) reaches the readers, now or later: the image
+/// guard's prompt has the screen, and what lies behind it must not be worked
+/// blind. Dropped at the queue and not in the mouse reader, because the prompt
+/// can run on the mouse reader's own task. A button let go meanwhile is
+/// reported when the capture ends, without motion; one pressed meanwhile
+/// counts only when it is pressed again. One capture at a time (guard.cpp's
+/// g_prompt_active). Task context, any IRQ state.
+void PointerCaptureBegin();
+void PointerCaptureEnd();
+
 } // namespace duetos::drivers::input

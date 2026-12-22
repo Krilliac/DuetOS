@@ -12,9 +12,10 @@
  *   - From its first paint to its end it holds the screen
  *     (FramebufferHoldScreen): nothing else reaches the live surface. The
  *     pointer sprite does not move meanwhile, and it may be missing: a frame
- *     that was due hid it, and nothing can draw it again. If the framebuffer moves to another
- *     surface (mode change, driver restart) or its pixels are lost (the
- *     adapter was off), the prompt is painted again and counts as newly shown.
+ *     that was due hid it, and nothing can draw it again. If the framebuffer
+ *     moves to another surface (mode change, driver restart) or its pixels
+ *     are lost (the adapter was off), the prompt is painted again and counts
+ *     as newly shown.
  *   - GuardPromptScreenShown() says whether the user can see it; a display
  *     that DPMS keeps dark shows nothing. The guard
  *     takes no answer while it is false, and refuses the image if the prompt
