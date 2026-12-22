@@ -318,12 +318,12 @@ fixed-depth: a domain can be in `Crashed` once per beat).
 ## /proc/dumps — userland-visible dump records
 
 The in-kernel recent-dumps ring is mirrored to `/proc/dumps`
-in ramfs, refreshed every heartbeat. A process needs `kCapDiag` to open it. Userland tools can
-`cat /proc/dumps` (or read it through the VFS) to see the same
-serialised records the shell emits via `module dumps`. Updates
-are bounded: at most about 5 s stale (one heartbeat, 500 ticks at
-100 Hz). Buffer is 32 KiB — enough for ~16 records
-of average size; the formatter truncates oversized records.
+in ramfs, refreshed every heartbeat. A process needs `kCapDiag` to
+open it. Userland tools can `cat /proc/dumps` (or read it through the
+VFS) to see the same serialised records the shell emits via
+`module dumps`. Updates are bounded: at most about 5 s stale (one
+heartbeat, 500 ticks at 100 Hz). Buffer is 32 KiB — enough for ~16
+records of average size; the formatter truncates oversized records.
 
 Disk persistence (writing dumps to a partition that survives
 reboot) remains out of scope: the FS module needed to host the

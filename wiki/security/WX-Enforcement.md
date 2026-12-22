@@ -125,9 +125,10 @@ own R-X code page, the other jumps into its NX stack page. Each must end
 in a task kill, not a kernel panic. A boot under a hypervisor (QEMU, CI)
 skips both.
 
-The kernel-side attacks are opt-in. The attack simulation clears CR0.WP, hands the NXE detector a value with EFER.NXE clear, patches
-`.text` and flips a `.rodata` PTE to W+X, and checks that the runtime
-checker notices. See [Attack Simulation](Attack-Simulation.md).
+The kernel-side attacks are opt-in. The attack simulation clears CR0.WP,
+hands the NXE detector a value with EFER.NXE clear, patches `.text` and
+flips a `.rodata` PTE to W+X, and checks that the runtime checker
+notices. See [Attack Simulation](Attack-Simulation.md).
 
 ## Related Defences
 

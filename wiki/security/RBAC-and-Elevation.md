@@ -264,10 +264,11 @@ The role table is saved in `RBAC.DUE` on an installed system (see
 `roleadd <user> <role>` only gives an existing role to a user.
 
 `kCapNetAdmin` uses a deliberately short positive lease for the
-built-in `root` and `netop` roles, and `kCapPowerTune` does for `root`. A zero-duration override is reserved
-for policies that intentionally deny ambient elevation; it cannot
-authorize even a momentary capability because the broker fails closed
-rather than publishing an immediately expired lease.
+built-in `root` and `netop` roles, and `kCapPowerTune` does for `root`.
+A zero-duration override is reserved for policies that intentionally
+deny ambient elevation; it cannot authorize even a momentary capability
+because the broker fails closed rather than publishing an immediately
+expired lease.
 
 ## Anti-spoofing — CLI v0
 
