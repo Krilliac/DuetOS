@@ -979,7 +979,8 @@ void CmdSecEvents(u32 argc, char** argv)
                 any = false;
                 break;
             }
-            parsed = parsed * 10 + static_cast<u64>(*p - '0');
+            if (!AccumulateDigit(&parsed, 10, static_cast<u64>(*p - '0'), ~0ull))
+                parsed = ~0ull; // a count: everything there is
             any = true;
         }
         if (any)
