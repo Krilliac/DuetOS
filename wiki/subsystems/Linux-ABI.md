@@ -241,9 +241,16 @@ portable `IoUringEngine` runs the ring:
   intact) or wholly after (ring already gone); the dispatcher does no
   pre-check of its own. Lock order: `vm_transaction_lock` ->
   `g_io_uring_lock` (dropped before every address-space edit).
+- *Ring frames are freed only after their PTEs are gone.* If the address space
+  refuses to unmap a ring (a kernel write lease covers one of its pages), the
+  mapping, its `map_refs` and the frames stay as they were and `munmap` returns
+  `-EBUSY`, as it does for a memfd mapping. At process exit such a mapping is
+  dropped after the address space is destroyed. `execve` unmaps every ring of the
+  caller together with its memfd mappings.
 
 Host coverage: `tests/host/test_iouring_nodrop_link_w3be.cpp`,
-`test_iouring_b2_wave16.cpp` and `test_linux_munmap_uring_seal_w3s.cpp`
+`test_iouring_b2_wave16.cpp`, `test_iouring_refused_unmap.cpp` (refused unmap,
+exit, execve) and `test_linux_munmap_uring_seal_w3s.cpp`
 (munmap/mseal transaction, with the source contract in
 `tools/test/test-linux-mmap-vm-receipt-contract.py`); boot coverage: `[io-uring-selftest] PASS`
 (deferred link, GETEVENTS `-ETIME`, `-EINTR`, and a wait that outlives the
