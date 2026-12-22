@@ -117,7 +117,8 @@ void TestUseAfterFreeIsStillCaught()
 void TestTrimWhileFourCpusAllocate()
 {
     Boot(512);
-    const u64 before = mm::KernelHeapStatsRead().used_bytes;
+    const mm::KernelHeapStats start = mm::KernelHeapStatsRead();
+    const u64 before = start.used_bytes;
     std::atomic<int> bad{0};
     std::atomic<bool> stop{false};
     std::vector<std::thread> cpus;
@@ -188,6 +189,10 @@ void TestTrimWhileFourCpusAllocate()
     const mm::KernelHeapStats after = mm::KernelHeapStatsRead();
     EXPECT_EQ(after.routed_live_bytes, u64{0});
     EXPECT_TRUE(after.used_bytes <= before + kSpareBudget);
+    // No CPU's count is lost: the boot self-test compares these exactly.
+    constexpr u64 kOps = 4 * 60 * 300;
+    EXPECT_EQ(after.routed_alloc_count - start.routed_alloc_count, kOps);
+    EXPECT_EQ(after.routed_free_count - start.routed_free_count, kOps);
 }
 } // namespace
 
