@@ -21,8 +21,9 @@ general `ServiceBootstrapStageInitializeV1` entry point used by hosted tests.
 `BootBringupDevices` invokes it once after the frame allocator, C++ initializers,
 and managed paging are online. A fixed boot-global owner retains the sealed
 stage and opens `ServiceRuntimeV1` before the compatibility service manager is
-initialized. This is a real live boot anchor, but it deliberately stops before
-process creation, endpoint publication, or readiness.
+initialized. `boot_bringup.cpp` stages the services, and `main.cpp` then
+activates them (`ServiceBootstrapLiveActivateAllV1`): processes are created,
+endpoints are published and readiness is reported.
 
 ```text
 authenticated kernel-image policy
@@ -60,13 +61,13 @@ LoadImageMapInto + private Process/Task construction
 lifecycle commit inside scheduler publication lock
               |
               v
-COMPILED/DORMANT, PUBLICATION-ONLY ACTIVATION SEAM
+LIVE BOOT: ACTIVATION, PROCESS PUBLICATION
               |
               v
 fixed-storage ServiceEndpoint pair + invisible handle reservations
               |
               v
-COMPILED/DORMANT, AUTHENTICATED DIRECTORY-PUBLICATION SEAM
+LIVE BOOT: AUTHENTICATED DIRECTORY PUBLICATION
 ```
 
 ## Ownership and identity
@@ -192,9 +193,8 @@ ownership under the directory lock, then revoke/drain all channels outside it.
 This substrate is deliberately not a send/receive/wait syscall implementation.
 The future ingress adapter must resolve a retained `ServiceEndpoint` handle,
 acquire an endpoint operation, borrow only the role-correct direction for the
-duration of the `KMessagePort` call, and release the operation afterward. No
-live boot path publishes an endpoint today; the live anchor stops after package
-staging and static runtime initialization.
+duration of the `KMessagePort` call, and release the operation afterward.
+The boot activation pass publishes the service endpoints.
 
 `ServiceRuntimeV1` now provides the one fixed-lifetime owner that composes the
 borrowed staged package with an embedded lifecycle broker, exit observer,
@@ -277,7 +277,7 @@ DORMANT reason change are allowed; READY to DORMANT is refused
 already been granted and the directory has no un-ready edge.
 
 `serviced`, `execd`, and `displayd` initialize their engines and then declare
-DORMANT (`ingress-unavailable`): `SYS_SERVICE_ENDPOINT_OP` (243) exists, but
+DORMANT (`ingress-unavailable`): `SYS_SERVICE_ENDPOINT_OP` (227) exists, but
 the domain-specific kernel surfaces they require to serve real requests
 (authenticated `LifecycleBroker` snapshot/event ingress for `serviced`,
 sealed `SourceImage`/`LoadPlan` KObject kinds in `duet_kobject_type` for
@@ -375,7 +375,7 @@ frame hooks. It covers typed distinct identities, exact backing queries,
 cross-slot alias rejection, unsupported kinds, later-service unwind, manifest
 frame-budget enforcement, artifact mutation, corruption detection, and safe
 discard. `test-service-bootstrap-stage-contract.py` keeps the generated wrapper,
-false readiness markers, build dependencies, and no-publication boundary from
+true readiness markers, build dependencies, and publication boundary from
 silently drifting.
 
 `test_service_bootstrap_activation` runs the production stage, manifest,
