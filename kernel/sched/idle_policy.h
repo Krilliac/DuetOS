@@ -240,11 +240,12 @@ struct IdleWakeTestResult
 {
     u64 rounds;
     u64 rounds_wanted;
-    u64 store_wakes; // wakes sent by store and consumed
+    u64 store_wakes; // wakes sent by store and consumed, in the wait under test
     bool consumed;   // no stored wake is left on a line
-    bool mwait;      // the CPUs really waited in MWAIT, not in the poll loop
+    bool mwait;      // MWAIT was under test: every other block of rounds
     bool timed;      // the TSC rate is known, so late wakes were looked for
-    u64 late_wakes;  // see IdleWakeWasLate
+    u64 late_wakes;  // see IdleWakeWasLate, in MWAIT blocks
+    u64 late_polls;  // the same in the blocks between, which poll the line
 };
 
 /// Late wakes a good run may show: a long SMI, or a guest CPU that was not

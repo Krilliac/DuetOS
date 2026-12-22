@@ -323,11 +323,12 @@ void TestSelfTestVerdict()
     // A good run on a CPU that waits in MWAIT.
     IdleWakeTestResult r = {.rounds = 10000,
                             .rounds_wanted = 10000,
-                            .store_wakes = 7425,
+                            .store_wakes = 3712,
                             .consumed = true,
                             .mwait = true,
                             .timed = true,
-                            .late_wakes = 0};
+                            .late_wakes = 0,
+                            .late_polls = 0};
     EXPECT_TRUE(IdleWakeTestPassed(r));
     r.late_wakes = 1; // one long SMI is not a missed store
     EXPECT_TRUE(IdleWakeTestPassed(r));
@@ -337,8 +338,24 @@ void TestSelfTestVerdict()
     r.late_wakes = 10;
     EXPECT_FALSE(IdleWakeTestPassed(r));
 
-    // Nobody looked for late wakes: that is not a pass.
+    // A guest whose CPUs lose their host CPU for a while: polling, which can
+    // miss no store, is late just as often. That is the host, not MONITOR.
+    r.late_wakes = 25;
+    r.late_polls = 21;
+    EXPECT_TRUE(IdleWakeTestPassed(r));
+    r.late_wakes = 600; // missed stores stand out all the same
+    EXPECT_FALSE(IdleWakeTestPassed(r));
+
+    // Half of the rounds run in MWAIT: a tenth of those must go by store.
     r.late_wakes = 0;
+    r.late_polls = 0;
+    r.store_wakes = 500;
+    EXPECT_TRUE(IdleWakeTestPassed(r));
+    r.store_wakes = 499;
+    EXPECT_FALSE(IdleWakeTestPassed(r));
+    r.store_wakes = 3712;
+
+    // Nobody looked for late wakes: that is not a pass.
     r.timed = false;
     EXPECT_FALSE(IdleWakeTestPassed(r));
     r.mwait = false; // the poll loop has no MWAIT to test
