@@ -5,6 +5,9 @@
 // each compose after the first has to come from something that asked for it:
 // what appears or ends by the clock must not wait for an unrelated change.
 
+// svga2.h declares the driver; this file supplies the one call the ticker makes.
+#define DUETOS_HOST_TEST_SVGA2 1
+
 #include "host_test_helper.h"
 
 #include "accessibility/a11y_compositor.h"
@@ -20,6 +23,7 @@
 #include "core/session_restore.h"
 #include "crypto_host_shims.h"
 #include "diag/fix_journal_persist.h"
+#include "drivers/gpu/svga2.h"
 #include "drivers/gpu/virtio_gpu_heads.h"
 #include "drivers/iommu/iommu.h"
 #include "drivers/net/net.h"
@@ -68,6 +72,7 @@ bool g_locked = false;
 u64 g_stall = 0; // the next log flush takes this long
 bool g_net_panel_open = false;
 bool g_display_mode_changes = false; // the next pass changes the resolution
+bool g_svga2_repaint = false;        // a DPMS wake asks for a whole frame, once
 u32 g_fb_w = 1024;
 
 struct Event
@@ -247,6 +252,12 @@ namespace duetos::drivers::gpu
 bool VirtioGpuHeadsPoll(u64)
 {
     return false;
+}
+bool Svga2Poll()
+{
+    const bool due = g_svga2_repaint;
+    g_svga2_repaint = false;
+    return due;
 }
 } // namespace duetos::drivers::gpu
 
@@ -576,6 +587,15 @@ int main()
         Reset();
         const u64 at = g_now + 330;
         RunAfterFirstPass(1050, {{at, [] { g_display_mode_changes = true; }}});
+        EXPECT_TRUE(g_frames.size() == 1 && g_frames[0].at <= at + kPass);
+    }
+
+    // An SVGA II adapter that DPMS switched on again may have lost the desktop:
+    // an idle one is composed once, by the next pass.
+    {
+        Reset();
+        const u64 at = g_now + 330;
+        RunAfterFirstPass(2000, {{at, [] { g_svga2_repaint = true; }}});
         EXPECT_TRUE(g_frames.size() == 1 && g_frames[0].at <= at + kPass);
     }
 

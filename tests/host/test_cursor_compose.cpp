@@ -43,6 +43,7 @@ bool FramebufferComposeActive()
     return g_composing;
 }
 void FramebufferInvalidateSnapshot(u32, u32, u32, u32) {}
+void FramebufferPresentRect(u32, u32, u32, u32) {} // no present hook here: test_cursor_present
 void FramebufferPutPixel(u32 x, u32 y, u32 rgb)
 {
     if (x < kW && y < kH)
