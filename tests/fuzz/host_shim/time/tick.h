@@ -22,7 +22,9 @@ inline u64 g_host_ticks = 0;
 inline u64 g_host_tick_step = 0;
 inline u64 TickCount()
 {
-    g_host_ticks += g_host_tick_step;
+    // The frozen clock is only read: threads under test share it.
+    if (g_host_tick_step != 0)
+        g_host_ticks += g_host_tick_step;
     return g_host_ticks;
 }
 #endif
