@@ -24,7 +24,7 @@ use crate::ffi::{
     duetfs_set_mode_path, duetfs_snapshot_create, duetfs_snapshot_restore, duetfs_truncate, duetfs_unlink_path,
     duetfs_write_at, duetfs_xattr_set, DuetFsDevice, DuetFsFsckReport, DuetFsLookupResult,
 };
-use crate::format::{BLOCK_SIZE, NODE_KIND_DIR, NODE_KIND_FILE, ROOT_NODE_ID, SUPERBLOCK_LBA};
+use crate::format::{BLOCK_SIZE, DIRENT_SLOTS_PER_BLOCK, NODE_KIND_DIR, NODE_KIND_FILE, ROOT_NODE_ID, SUPERBLOCK_LBA};
 use crate::fs::{Fs, FS_OPENS};
 use crate::journal;
 use crate::meta_lock::MetaLockGuard;
@@ -32,6 +32,7 @@ use crate::test_support::VecBlockDev;
 
 pub(crate) const STATUS_OK: u32 = 0;
 const STATUS_NOT_FOUND: u32 = 2;
+const STATUS_NO_SPACE_DATA: u32 = 8;
 
 /// What `Medium::racing_store` stores.
 pub(crate) const RACING_BYTE: u8 = 0xEE;
@@ -454,6 +455,40 @@ fn a_failed_transaction_drops_the_state_at_every_failure_point() {
         }
         assert!(points > 6, "{what}: only {points} failure points");
     }
+}
+
+#[test]
+fn a_change_refused_after_its_first_commit_is_followed_by_a_full_mount() {
+    let _hold = MetaLockGuard::acquire().expect("lock");
+    let m = Medium::formatted(128);
+    let d = m.desc(0x1_0000_0009);
+    // Fill the root directory's block, then all free space but one block.
+    for i in 0..DIRENT_SLOTS_PER_BLOCK {
+        assert_eq!(create(&d, &std::format!("/f{i}"), NODE_KIND_FILE).0, STATUS_OK);
+    }
+    let (_, lr) = stat(&d, "/f0");
+    let mut size = 0u32;
+    while write(&d, lr.node_id, size, &[1; BLOCK_SIZE]) == STATUS_OK {
+        size += BLOCK_SIZE as u32;
+    }
+    assert!(size > 0);
+    let one_less = size - BLOCK_SIZE as u32;
+    assert_eq!(unsafe { duetfs_truncate(&d, lr.node_id, one_less) }, STATUS_OK);
+
+    // A kept state answers without a mount.
+    assert_eq!(stat(&d, "/f1").0, STATUS_OK);
+    let opens = FS_OPENS.with(|n| n.get());
+    assert_eq!(stat(&d, "/f1").0, STATUS_OK);
+    assert_eq!(FS_OPENS.with(|n| n.get()), opens);
+
+    // The new file takes the last block and its node is committed; then its
+    // name needs a second directory block and is refused. No device call fails.
+    let writes = m.writes.get();
+    assert_eq!(create(&d, "/one-more", NODE_KIND_FILE).0, STATUS_NO_SPACE_DATA);
+    assert!(m.writes.get() > writes, "refused before it wrote anything");
+    assert_eq!(FS_OPENS.with(|n| n.get()), opens);
+    assert_eq!(stat(&d, "/one-more").0, STATUS_NOT_FOUND);
+    assert_eq!(FS_OPENS.with(|n| n.get()), opens + 1);
 }
 
 #[test]
