@@ -1127,6 +1127,75 @@ void TestForgetAllowsPairingAgain()
     BtHostDetach(t.Make());
 }
 
+// The user can look for devices and pick one instead of knowing its address.
+void TestDiscoveryListsNearbyDevices()
+{
+    FakeTransport t;
+    const u8 bd[6] = {0x4Cu, 0x42u, 0x43u, 0x44u, 0x45u, 0x46u};
+    const LeAddress mouse{1u, {0x3Cu, 0x32u, 0x33u, 0x34u, 0x35u, 0xF6u}};
+    const LeAddress kbd{0u, {0x3Du, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u}};
+    BtHostNearbyDevice near[kLeMaxScanResults] = {};
+    EXPECT_FALSE(BtHostStartDiscovery()); // not attached
+    EXPECT_EQ(BtHostScanSnapshot(near, kLeMaxScanResults), static_cast<u32>(0u));
+    EXPECT_TRUE(BtHostAttach(t.Make()));
+    t.AckQueuedCommands(bd);
+    PairAndAuthorizeLink(t, 0x0054u, bd, kbd.addr);
+
+    usize mark = CmdMark(t);
+    EXPECT_TRUE(BtHostStartDiscovery());
+    t.AckQueuedCommands(bd);
+    EXPECT_EQ(ScanStarts(t, mark), static_cast<usize>(1u));
+    const auto params = CmdsWithOpcode(t, kOpScanParams, mark);
+    EXPECT_TRUE(!params.empty() && params.back()[3] == kLeScanTypeActive); // names come in scan responses
+
+    // Name "My Mouse" with a control byte in it, mouse appearance (0x03C2).
+    EmitAdvert(t, kLeAdvInd, mouse, {0x03u, 0x19u, 0xC2u, 0x03u});
+    EmitAdvert(t, kLeAdvScanRsp, mouse, {0x09u, 0x09u, 'M', 'y', 0x1Bu, 'M', 'o', 'u', 's', 'e'});
+    EmitAdvert(t, kLeAdvInd, kbd, kHidAd);
+    const u32 n = BtHostScanSnapshot(near, kLeMaxScanResults);
+    EXPECT_EQ(n, static_cast<u32>(2u));
+    EXPECT_STREQ(near[0].name, "My?Mouse");
+    EXPECT_TRUE(near[0].addr.type == 1u && std::memcmp(near[0].addr.addr, mouse.addr, 6u) == 0);
+    EXPECT_TRUE(near[0].input_device && near[0].connectable);
+    EXPECT_FALSE(near[0].bonded || near[0].connected);
+    EXPECT_EQ(near[0].rssi, static_cast<i8>(-50));
+    EXPECT_TRUE(near[1].bonded && near[1].connected);
+    EXPECT_EQ(BtHostScanSnapshot(near, 1u), static_cast<u32>(1u));
+
+    // Bounded: the scan ends by itself, the list stays.
+    mark = CmdMark(t);
+    AdvanceMs(31000u);
+    Nudge(t);
+    t.AckQueuedCommands(bd);
+    const auto stops = CmdsWithOpcode(t, kOpScanEnable, mark);
+    EXPECT_TRUE(!stops.empty() && stops.back()[3] == 0u);
+    EXPECT_EQ(BtHostScanSnapshot(near, kLeMaxScanResults), static_cast<u32>(2u));
+
+    // Bonds, links and the pairing that waits for the user.
+    EmitConnectionComplete(t, 0x00u, 0x0055u, mouse);
+    t.EmitL2cap(0x0055u, kL2capCidSmp,
+                {kSmpPairingResponse, kSmpIoNoInputNoOutput, 0x00u, static_cast<u8>(kSmpAuthBonding | kSmpAuthSc), 16u,
+                 0x00u, 0x00u});
+    BtHostKnownDevice known[kBtHostMaxKnownDevices] = {};
+    EXPECT_EQ(BtHostKnownSnapshot(known, kBtHostMaxKnownDevices), static_cast<u32>(2u));
+    EXPECT_TRUE(known[0].bonded && known[0].connected && known[0].handle == 0x0054u);
+    EXPECT_TRUE(known[0].waiting == BtHostWaiting::Nothing);
+    EXPECT_TRUE(!known[1].bonded && known[1].connected && known[1].handle == 0x0055u);
+    EXPECT_TRUE(known[1].waiting == BtHostWaiting::Approval);
+
+    // Disconnected on purpose: it stays away until the user asks for it again.
+    EXPECT_TRUE(BtHostDisconnect(0x0054u));
+    EmitDisconnection(t, 0x0054u, 0x16u);
+    AdvanceMs(120000u);
+    Nudge(t);
+    mark = CmdMark(t);
+    EmitAdvert(t, kLeAdvInd, kbd, kHidAd);
+    t.AckQueuedCommands(bd);
+    EXPECT_FALSE(ConnectsTo(t, mark, kbd));
+    EXPECT_TRUE(BtHostConnect(kbd));
+    BtHostDetach(t.Make());
+}
+
 } // namespace
 
 int main()
@@ -1139,6 +1208,7 @@ int main()
     TestSignallingFloodStaysOnItsLink();
     TestHeldMouseButtonIsReleased();
     TestForgetAllowsPairingAgain();
+    TestDiscoveryListsNearbyDevices();
     TestConcurrentAttachDetachAndEventsTsan();
     return ::duetos_host_test::finish_main("bt_host_security");
 }
