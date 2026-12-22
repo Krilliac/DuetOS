@@ -494,6 +494,26 @@ void ClickNext()
     g_state.initialised = true;
 }
 
+// The date behind grid cell `cell` (0 = top left) of the month (year, month):
+// the one mapping of the painter and the click. `day` is always the number the
+// cell shows. False for a greyed cell before January 0001 or after December
+// 9999: Step() does not leave the range, so that cell names no date.
+bool CellDate(u32 year, u32 month, u32 cell, u32* cell_year, u32* cell_month, u32* day)
+{
+    const u32 month_days = DaysInMonth(year, month);
+    const i32 ord = i32(cell) - i32(DayOfWeek(year, month, 1));
+    *cell_year = year;
+    *cell_month = month;
+    if (ord >= 0 && ord < i32(month_days))
+    {
+        *day = u32(ord) + 1;
+        return true;
+    }
+    Step(*cell_year, *cell_month, (ord < 0) ? -1 : +1);
+    *day = (ord < 0) ? u32(i32(DaysInMonth(*cell_year, *cell_month)) + ord + 1) : u32(ord - i32(month_days) + 1);
+    return *cell_year != year || *cell_month != month;
+}
+
 // Pull current RTC date into view_year / view_month if the user
 // hasn't navigated yet. Called on every paint so the live month is
 // always shown until a key is pressed.
@@ -613,15 +633,6 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     const u32 today_month = rtc.month;
     const u32 today_day = rtc.day;
 
-    const u32 first_dow = DayOfWeek(g_state.view_year, g_state.view_month, 1);
-    const u32 month_days = DaysInMonth(g_state.view_year, g_state.view_month);
-
-    // Previous month's tail to fill the leading cells.
-    u32 prev_year = g_state.view_year;
-    u32 prev_month = g_state.view_month;
-    Step(prev_year, prev_month, -1);
-    const u32 prev_days = DaysInMonth(prev_year, prev_month);
-
     const u32 grid_origin_y = oy + kHeaderH + kWeekdayH;
     const u32 grid_origin_x = ox + kMargin;
 
@@ -633,33 +644,16 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
             const u32 cell_y = grid_origin_y + r * kCellH;
 
             // Compute the day number this cell shows.
-            const i32 ord = i32(r * kCols + c) - i32(first_dow);
+            u32 cell_year = 0;
+            u32 cell_month = 0;
             u32 day = 0;
-            bool current_month = true;
-            u32 cell_year = g_state.view_year;
-            u32 cell_month = g_state.view_month;
-            if (ord < 0)
-            {
-                day = u32(i32(prev_days) + ord + 1);
-                current_month = false;
-                cell_year = prev_year;
-                cell_month = prev_month;
-            }
-            else if (ord >= i32(month_days))
-            {
-                day = u32(ord - i32(month_days) + 1);
-                current_month = false;
-                cell_year = g_state.view_year;
-                cell_month = g_state.view_month;
-                Step(cell_year, cell_month, +1);
-            }
-            else
-            {
-                day = u32(ord) + 1;
-            }
+            const bool exists = CellDate(g_state.view_year, g_state.view_month, r * kCols + c, &cell_year, &cell_month,
+                                         &day);
+            const bool current_month = exists && cell_month == g_state.view_month;
 
-            const bool is_today = (cell_year == today_year && cell_month == today_month && day == today_day);
-            const bool is_selected = (g_state.sel_year != 0) && (cell_year == g_state.sel_year) &&
+            const bool is_today =
+                exists && (cell_year == today_year && cell_month == today_month && day == today_day);
+            const bool is_selected = exists && (g_state.sel_year != 0) && (cell_year == g_state.sel_year) &&
                                      (cell_month == g_state.sel_month) && (day == g_state.sel_day);
 
             if (is_selected)
@@ -743,35 +737,11 @@ bool CalendarOnClick(duetos::u32 cx, duetos::u32 cy)
         return false;
     const duetos::u32 r = (cy - grid_origin_y) / kCellH;
     const duetos::u32 c = (cx - grid_origin_x) / kCellW;
-    // Re-derive the cell's (year, month, day) using the same
-    // ord arithmetic DrawFn uses.
-    const duetos::u32 first_dow = DayOfWeek(g_state.view_year, g_state.view_month, 1);
-    const duetos::u32 month_days = DaysInMonth(g_state.view_year, g_state.view_month);
-    duetos::u32 prev_year = g_state.view_year;
-    duetos::u32 prev_month = g_state.view_month;
-    Step(prev_year, prev_month, -1);
-    const duetos::u32 prev_days = DaysInMonth(prev_year, prev_month);
-    const duetos::i32 ord = duetos::i32(r * kCols + c) - duetos::i32(first_dow);
+    duetos::u32 cell_year = 0;
+    duetos::u32 cell_month = 0;
     duetos::u32 day = 0;
-    duetos::u32 cell_year = g_state.view_year;
-    duetos::u32 cell_month = g_state.view_month;
-    if (ord < 0)
-    {
-        day = duetos::u32(duetos::i32(prev_days) + ord + 1);
-        cell_year = prev_year;
-        cell_month = prev_month;
-    }
-    else if (ord >= duetos::i32(month_days))
-    {
-        day = duetos::u32(ord - duetos::i32(month_days) + 1);
-        cell_year = g_state.view_year;
-        cell_month = g_state.view_month;
-        Step(cell_year, cell_month, +1);
-    }
-    else
-    {
-        day = duetos::u32(ord) + 1;
-    }
+    if (!CellDate(g_state.view_year, g_state.view_month, r * kCols + c, &cell_year, &cell_month, &day))
+        return true; // on the grid, but no such date: the selection stays
     g_state.sel_year = cell_year;
     g_state.sel_month = cell_month;
     g_state.sel_day = day;
@@ -930,7 +900,7 @@ bool CalendarFeedChar(char c)
 
 // Step the active selection by `days` days. If no selection is
 // set, seeds it from today's RTC date. Wraps month / year on
-// boundaries; the displayed view follows so the cell is always
+// boundaries and stops at 0001-01-01 and 9999-12-31; the displayed view follows so the cell is always
 // visible. Used by the Shift+arrow day-navigation path.
 void StepSelectionByDays(i32 days)
 {
@@ -960,19 +930,20 @@ void StepSelectionByDays(i32 days)
         {
             ++d;
         }
-        else
+        else if (m < 12)
         {
             d = 1;
-            if (m < 12)
-            {
-                ++m;
-            }
-            else
-            {
-                m = 1;
-                if (y < 9999)
-                    ++y;
-            }
+            ++m;
+        }
+        else if (y < 9999)
+        {
+            d = 1;
+            m = 1;
+            ++y;
+        }
+        else
+        {
+            break; // 9999-12-31 is the last day
         }
         --days;
     }
@@ -982,19 +953,20 @@ void StepSelectionByDays(i32 days)
         {
             --d;
         }
+        else if (m > 1)
+        {
+            --m;
+            d = static_cast<u8>(DaysInMonth(y, m));
+        }
+        else if (y > 1)
+        {
+            --y;
+            m = 12;
+            d = 31;
+        }
         else
         {
-            if (m > 1)
-            {
-                --m;
-            }
-            else
-            {
-                m = 12;
-                if (y > 1)
-                    --y;
-            }
-            d = static_cast<u8>(DaysInMonth(y, m));
+            break; // 0001-01-01 is the first day
         }
         ++days;
     }

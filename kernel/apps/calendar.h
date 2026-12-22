@@ -56,7 +56,8 @@ bool CalendarFeedArrow(duetos::u16 keycode, duetos::u8 modifiers = 0);
 /// selection state (visible as an outlined accent fill on the
 /// next compose). Cells from the previous / next month also
 /// land — clicking a leading / trailing greyed cell selects
-/// that day in the adjacent month. Returns true iff the
+/// that day in the adjacent month (before January 0001 and after
+/// December 9999 there is none: the selection stays). Returns true iff the
 /// click landed on the calendar grid.
 bool CalendarOnClick(duetos::u32 cx, duetos::u32 cy);
 
