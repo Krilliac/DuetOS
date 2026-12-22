@@ -161,8 +161,10 @@ void BrokerSetKbdReaderTid(u64 tid);
 /// Run any pending deferred prompt from the kbd-reader thread. No-op
 /// when no request is pending. Called by the kbd-reader loop after
 /// each `Ps2KeyboardReadEvent` returns. Returns true if a prompt
-/// was actually handled (so the caller can skip its usual routing
-/// for the synthetic wake-up event that arrived alongside).
+/// ran (so the caller can skip its usual routing for the event that
+/// arrived alongside). False also for a request that was refused because
+/// the sign-in gate is up: the event the caller holds may be a key the
+/// user typed into the gate, and goes on.
 bool BrokerKbdReaderPumpDeferred();
 
 /// True while the graphical password prompt is up. It owns the screen:

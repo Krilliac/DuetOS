@@ -553,7 +553,8 @@ bool BrokerKbdReaderPumpDeferred()
     // user types into it must not answer a request they cannot see. The
     // request ends as cancelled.
     char pw_local[kPwBufSize] = {};
-    const bool ok = !duetos::core::LoginIsActive() && RunPrompt(reason_local, origin_local, pw_local, sizeof(pw_local));
+    const bool prompted = !duetos::core::LoginIsActive();
+    const bool ok = prompted && RunPrompt(reason_local, origin_local, pw_local, sizeof(pw_local));
 
     // Hand the result back to the waiter.
     {
@@ -569,7 +570,7 @@ bool BrokerKbdReaderPumpDeferred()
     }
     ZeroBuf(pw_local, sizeof(pw_local));
     duetos::sched::WaitQueueWakeOne(&g_deferred_waiters);
-    return true;
+    return prompted;
 }
 
 bool BrokerPendingPromptInfo(char* reason, u32 reason_cap, char* origin, u32 origin_cap)
