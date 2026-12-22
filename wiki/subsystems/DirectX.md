@@ -110,7 +110,7 @@ HLSL subset is small:
 The blob is wrapped in an `ID3DBlob` with the canonical COM
 shape (IUnknown + GetBufferPointer + GetBufferSize).
 `d3d11.dll` and `d3d12.dll` run the bytecode in their shader VM
-(see [Known Limits](#known-limits)). Also:
+(see [Known Limits](#known-limits--gaps--stubs)). Also:
 
 - A second compile of identical source produces a byte-exact
   blob (deterministic hash).
