@@ -329,7 +329,7 @@ A directory holds at most 65536 records (2 MiB): 512 clusters of 4 KiB, but
 only 64 of 32 KiB or 32 of 64 KiB. `ReserveRunInDir` reports a directory of
 that size full instead of growing it, because every walk of a longer one
 fails and would hide all of its entries. The strict root lookup stops after 64
-clusters or 2 MiB, whichever is less.
+clusters of any size.
 
 GAP: `AllocateFreeCluster` looks at the first 1,000,000 clusters only
 (`kFat32AllocScanHardCap`), so a volume with more reports "full" early (about
@@ -390,9 +390,14 @@ growing truncate or a create on a full disk changes nothing.
 | create before | 22530 | 2818 | 1090 | 658 |
 | create now | 37 | 27 | 27 | 27 |
 
-GAP: `Fat32ReleaseChain` and `FreeClusterChain` still free one cluster at a time
-(four commands each). Files over 65536 clusters cannot be appended to, because
-the delete walk stops there.
+Taking a failed create or append back (`FreeClusterChain`) frees whole runs and
+reaches every cluster it took; what a device error leaves allocated is reported
+and keeps the volume dirty.
+
+GAP: `Fat32ReleaseChain` (delete, shrink) still frees one cluster at a time (four
+commands each) and stops after 65536; the rest leaks with a warning and the
+volume stays dirty. Files over 65536 clusters cannot be appended to for that
+reason.
 
 Host test: `test_fat32_batched_append` counts the commands, cuts the power
 after every write of ten kinds of growth, fails every write and flush once, and
@@ -614,8 +619,9 @@ failed trailing flush latches frees-inhibited (same effect).
 [shutdown hook](../drivers/Power-Management.md#shutdown-preparation-storage-flush),
 runs after the session and log files are written and before a controller goes
 offline. Per writable volume, under its lock: free the chains of files that
-were unlinked while open, flush, set the clean bit, flush, turn the volume
-read-only. The read-only step is what keeps the mark true: the 1 Hz log drain
+were unlinked while open, flush (also when only file data was overwritten in
+place, or when the volume has to stay dirty), set the clean bit, flush, turn the
+volume read-only. The read-only step is what keeps the mark true: the 1 Hz log drain
 and running programs do not stop for a shutdown, and `VolumeBlockWrite` refuses
 even a writer that had already passed its own check. A volume whose lock is not
 free within 2 s stays marked dirty. Serial line:
@@ -625,6 +631,13 @@ shutdown set the bit, so every volume was permanently dirty after its first
 boot. S3 / S0ix does not run this hook. Host test: `test_fat32_clean_shutdown`
 (real hooks and driver; a power cut after every write leaves the volume marked
 dirty, or marked clean and complete).
+
+A volume stopped this way, or by a folder move that could not be finished, is
+still the mount of its disk (`Volume::mounted_read_only` stays false): another
+probe returns it instead of mounting the disk twice, and the foreign-mount calls
+do not take it for theirs. `Fat32Format` ends a writable mount of its device
+first: the new file system starts out marked clean, and the old mount, which had
+already cleared the bit, would never clear it again.
 
 `Fat32Probe` on a writable volume whose bit is clear WARNs ("not cleanly
 unmounted; repairing torn renames only - run chkdsk/fsck") and runs

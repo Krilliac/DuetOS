@@ -319,10 +319,10 @@ namespace
 // scratch-sized piece at a time, before the FAT sector for its link is read
 // into the same buffer.
 
-// A conservative cap, never past the 2 MiB a FAT directory may hold and
-// tighter than that for clusters under 32 KiB: a root longer than this is
-// Error, not Absent, even though Fat32LookupPath may still resolve the same
-// name (fails closed here).
+// A conservative cap: 64 clusters of any size (32 KiB of root at 512-byte
+// clusters, 4 MiB at 64 KiB ones). A root longer than this is Error, not
+// Absent, even though Fat32LookupPath may still resolve the same name (fails
+// closed here).
 constexpr u32 kRootChainMaxClusters = 64;
 
 enum class RootLink : u8

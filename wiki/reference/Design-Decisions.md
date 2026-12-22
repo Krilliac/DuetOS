@@ -18963,7 +18963,7 @@ Rejected:
 
 ### FAT32 clusters over 4 KiB are moved in scratch-sized pieces (2026-12-21, a-fat32)
 
-`Fat32Format` chose 8 to 32 KiB clusters above 8 GiB while the mount path refused a cluster larger than its 4 KiB scratch, so the installer erased such a disk and then failed. Volumes with clusters up to 64 KiB now mount. All cluster contents go through `NextClusterPiece` (`fat32_geometry.h`), whose result cannot exceed the 4 KiB scratch; the three hand-written "whole cluster" copies in append, in-place write and offset write became one helper, `StoreInCluster`. `Fat32Format` runs the mount path's geometry check before its first write.
+`Fat32Format` chose 8 to 32 KiB clusters above 8 GiB while the mount path refused a cluster larger than its 4 KiB scratch, so the installer erased such a disk and then failed. Volumes with clusters up to 64 KiB now mount. All cluster contents go through `NextClusterPiece` (`fat32_geometry.h`), whose result cannot exceed the staging buffer in use (the 4 KiB scratch, or a heap block of up to 64 KiB, see below); the three hand-written "whole cluster" copies in append, in-place write and offset write became one pair of helpers, `StoreRun` and `StoreInChain`. `Fat32Format` runs the mount path's geometry check before its first write.
 
 Rejected:
 - A 64 KiB scratch per volume: 1 MiB of static memory for 16 slots, and a one-byte update would read and write 64 KiB. The piece loop touches only the sectors involved.
