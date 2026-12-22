@@ -3723,8 +3723,14 @@ IDispatch interface support, the whole SafeArray API.
 
 ## 9. Major DLLs we don't ship at all
 
-A real Windows app reaches into far more DLLs than the 44 we
-ship. Here's what's *not* shipped — grouped by what would unlock
+A real Windows app reaches into far more DLLs than we ship. The
+shipped set is `kPreloadTable` in `kernel/proc/spawn.cpp` (32-bit:
+`kPreloadTablePe32`). `CanonicalizeDllAlias`
+(`kernel/loader/pe_loader.h`) also maps some other names onto shipped
+DLLs, among them `wsock32` to `ws2_32`, `xinput9_1_0` to
+`xinput1_4`, `sspicli` to `secur32`, `xaudio2_7` / `_9` to
+`xaudio2_8` and `d3dcompiler_43` / `_46` to `d3dcompiler_47`. A
+shipped DLL can still be mostly stubs. Here's what's *not* shipped — grouped by what would unlock
 if we did. PE imports of these names fail at PeLoad today. DLLs we
 **do** ship — including `vulkan-1.dll` and `d3dcompiler.dll` — are
 covered in [§7 (DirectX surface)](#7-directx-surface-peer-of-win32-7000-loc)
@@ -3742,10 +3748,6 @@ above and are deliberately absent from this list.
 - **d3d10.dll** / **d3d10core.dll** / **d3d10_1.dll** —
   Direct3D 10. Mostly subsumed by D3D11 callers but a few
   legacy apps still link these.
-- **d3dcompiler_47.dll** — versioned alias of the shipped
-  `d3dcompiler.dll` (see [§7](#7-directx-surface-peer-of-win32-7000-loc));
-  available by adding `d3dcompiler_47` to the duetos_stub_dll
-  list. Not built today.
 - **d3dx*.dll** (d3dx9_43, d3dx10_43, d3dx11_43) — utility
   helpers (mesh loaders, texture loaders, math helpers).
   Many older games still depend on a specific d3dx version.
@@ -3760,22 +3762,17 @@ above and are deliberately absent from this list.
 
 ### Audio / video runtime
 
-- **mmdevapi.dll** — modern audio device enumeration.
-- **avrt.dll** — AVRT / MMCSS for low-latency audio threads.
 - **api-ms-win-mediafoundation-*.dll** — MF API set.
 - **dxva2.dll** / **dxgi1_2..6** — newer DXGI revisions
   beyond what we wrap.
-- **xinput9_1_0.dll**, **xinput1_2.dll** — older XInput
-  revisions; we ship `xinput1_4.dll` and `xinput1_3.dll` (see §11c).
+- **xinput1_2.dll** — an older XInput revision; we ship
+  `xinput1_4.dll` and `xinput1_3.dll` (see §11c).
 
 ### Networking
 
 - **mswsock.dll** — Winsock SPI provider, completion-port
   primitives (AcceptEx, ConnectEx, TransmitFile).
 - **netapi32.dll** — SMB / NetBIOS / Net API.
-- **dnsapi.dll** — Win32 DNS resolver.
-- **wsock32.dll** — legacy Winsock 1.1.
-- **rpcrt4.dll** — RPC runtime. Without it COM is dead.
 - **fwpuclnt.dll** — Windows Filtering Platform.
 - **iertutil.dll**, **urlmon.dll** — IE / shell URL helpers.
 - **bits.dll** — Background Intelligent Transfer Service.
@@ -3821,7 +3818,7 @@ above and are deliberately absent from this list.
 ### Speech / accessibility / IME
 
 - **sapi.dll** — SAPI5.
-- **oleacc.dll**, **uiautomationcore.dll** — accessibility.
+- **oleacc.dll** — accessibility.
 - **msctf.dll** — Text Services Framework. (`imm32.dll` is now shipped; see §11c.)
 
 ### Storage / removable / device
@@ -3862,11 +3859,10 @@ above and are deliberately absent from this list.
 ### Foundational
 
 - **HLSL / DXC compiler** — `D3DCompile` / `D3DCompile2` are
-  real in `userland/libs/d3dcompiler/`: lex + parse + DXBC-
-  shaped blob emission. `D3DCompileFromFile` and the full DXIL
-  toolchain are still missing, and the d3d11/d3d12 draw path
-  still ignores the bytecode (closest the GPU gets is the
-  pass-through rasterizer in `dx_raster.h`).
+  real in `userland/libs/d3dcompiler/`: lex + parse + DXBC
+  emission for an HLSL subset, which the d3d11/d3d12 software VM
+  executes. `D3DCompileFromFile` and the full DXIL toolchain are
+  still missing.
 - **Real GPU drivers** — DXGK / WDDM, vendor-specific kernel
   miniports (NVIDIA, AMD, Intel). Our "GPU" is a CPU
   rasterizer.
@@ -3888,15 +3884,10 @@ above and are deliberately absent from this list.
 
 ### Graphics specifics
 
-- **Z-buffer** — D3D depth-stencil binding + test.
-- **Texture sampling** — D3D shader resource views,
-  sampler states applied in raster.
 - **Render-target formats beyond BGRA8** — no R8 / R16F /
   RGBA16F / depth formats.
 - **MSAA / anti-aliasing** — every triangle is integer-pixel
   fill.
-- **Blending** — `OMSetBlendState` is a no-op; alpha blending
-  not honoured by the rasterizer.
 - **Compute** — `Dispatch`, UAVs, structured buffers — STUB.
 - **Indirect draws** — `DrawInstancedIndirect` etc. — STUB.
 - **Multi-stream input layouts** — both D3D11 and D3D12 honour
@@ -3907,6 +3898,7 @@ above and are deliberately absent from this list.
   dx\_demo's `test_d3d12_multistream` covers POSITION on slot 0
   + COLOR on slot 3 end-to-end.
 - **Tessellation** — hull / domain / GS shaders not run.
+- **D3D9 shaders** — not executed.
 
 ### Process / threading
 
@@ -3990,8 +3982,9 @@ above and are deliberately absent from this list.
 
 ### Audio / video
 
-- **Real audio output** (HDA mixer) — STUB silent.
-- **Audio capture** — STUB.
+- **Audio output and capture** — PCM reaches the HDA streams
+  (`SYS_AUDIO_WRITE` / `SYS_AUDIO_READ`). GAP: no `waveOut`
+  completion callbacks; `PlaySoundW` is silent.
 - **MIDI** — STUB.
 - **Webcam / WIA / MediaCapture** — STUB.
 - **Hardware video decode** (DXVA2 / D3D11 video) — STUB.
@@ -4001,14 +3994,15 @@ above and are deliberately absent from this list.
 - **CLR runtime** — MISSING entirely. Managed PEs don't load.
 - **WinRT activation** — MISSING. UWP apps don't load.
 - **WinUI / XAML** — MISSING.
-- **API Sets** — partially: ucrtbase exists but the
-  api-ms-win-* forwarders don't.
+- **API Sets** — `api-ms-win-*` names resolve through the
+  loader's static table; a contract missing from it fails to
+  bind.
 
 ### Window manager / desktop
 
 - **Modal dialogs** — x64 user32 invokes the dialog procedure and pumps messages
-  until dismissal. Dialog-unit scaling, tab navigation and child control behavior
-  remain limited (see the user32 section).
+  until dismissal. Child control behavior remains limited (see the user32
+  section).
 - **Menus** — `CreatePopupMenu` / `AppendMenu` /
   `TrackPopupMenu` / `DestroyMenu` and the surrounding
   property/state queries are REAL. `GetMenu` / `SetMenu`
@@ -4016,7 +4010,7 @@ above and are deliberately absent from this list.
   cached standard system menu) are now REAL; `DrawMenuBar`
   triggers a real window redraw but the compositor paints no
   non-client menu band yet (item glyphs unpainted — GAP).
-  `LoadMenu` remains a stub (needs the `.rsrc` loader).
+  `LoadMenuA/W` is REAL on PE64 and MISSING on PE32.
   Submenu marshaling, exclude-rect, and concurrent popups
   across PEs are documented v0 GAPs — see the Menus row in
   the per-method inventory above.
@@ -4025,8 +4019,9 @@ above and are deliberately absent from this list.
 - **Drag and drop** (`DoDragDrop`, IDropTarget) — STUB.
 - **Common controls v6** (ListView, TreeView, Toolbar,
   Rebar, etc.) — STUB.
-- **Real outline fonts / DirectWrite glyph runs** — STUB
-  (we render only the kernel's 8x8 bitmap font).
+- **Real outline fonts / DirectWrite glyph runs** — ASCII uses the
+  8x8 font; other code points use a TTF fallback; selecting an
+  outline face is a GAP.
 - **System tray / shell notification icons** — STUB.
 
 ### Identity / policy
@@ -4060,11 +4055,11 @@ The x64 Win32 runtime has the following memory and scheduling behavior.
 
 - The default heap starts at 64 pages (256 KiB), with 16-byte alignment. A
   cleanly exhausted heap grows by at least 64 pages per expansion, up to
-  `kWin32MaxDefaultHeapPages` (4096 pages, 16 MiB). Corrupt metadata stops
+  `kWin32MaxDefaultHeapPages` (20480 pages, 80 MiB). Corrupt metadata stops
   allocation without growth. Extra heaps keep their fixed mappings.
 - `Win32Vmap` manages the 256 MiB window `[0x40000000, 0x50000000)`. A large
   `MEM_RESERVE` can be populated by incremental sub-range `MEM_COMMIT` calls
-  of up to 16 MiB each. Regions of up to 32 pages retain exact per-page commit
+  of up to 16384 pages (64 MiB) each. Regions of up to 32 pages retain exact per-page commit
   and guard tracking.
 - Win32 threads have private TEBs. Stack growth updates the current TEB’s
   `NT_TIB.StackLimit` to the lowest committed address. The scheduler saves and
@@ -4077,17 +4072,17 @@ see [`wiki/subsystems/Win32-PE-Subsystem.md`](../subsystems/Win32-PE-Subsystem.m
 and the live counter:
 
 ```
-[win32] ntdll bedrock coverage: 50 / 292 (generated table = 50)
+[win32] ntdll bedrock coverage: 63 / 292 (generated table = 63)
 [win32] ntdll full-table entries: 489
 ```
 
 The 489 is "every NT syscall on the target Windows version";
-50 is the count of Nt* calls with real kernel-side routing
+63 is the count of Nt* calls with real kernel-side routing
 through `nt_coverage.cpp`. The rest return
 STATUS_NOT_IMPLEMENTED via `NtReturnNotImpl`.
 
 The split is intentional: every Nt* name resolves at PE load
-(import never fails), but only the 50 reach a real syscall
+(import never fails), but only the 63 reach a real syscall
 handler. Filling out NT coverage is a long-tail track —
 rolling rows from "STATUS_NOT_IMPLEMENTED" to "real" is what
 slowly closes the gap with real Windows.
