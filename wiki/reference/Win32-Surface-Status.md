@@ -1484,7 +1484,7 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
 | `SystemFunction036` | REAL | `kOffPinReturn0` |
 <!-- AUTO:thunks-by-dll END -->
 
-### msvcrt.dll  (~860 LOC, ~150 exports)
+### msvcrt.dll
 
 `_iob` is writable PE data with three 48-byte entries for stdin, stdout and
 stderr. `__iob_func` returns the first entry. The DLL implements `__getmainargs`
@@ -1513,32 +1513,41 @@ Additional names in the msvcrt export script (including compatibility entry poin
 **Real implementations:**
 - Lifecycle: `_initterm`, `_initterm_e`,
   `__C_specific_handler` (forwards to ntdll's real walker),
-  `_amsg_exit`, `_set_app_type`, `__wgetmainargs`,
+  `_amsg_exit`, `__wgetmainargs`,
   `__set_app_type`, `_cexit`, `exit`, `_exit`
 - Heap: `malloc`, `calloc`, `realloc`, `free`,
-  `_msize`, `_aligned_malloc`, `_aligned_free`
+  `_aligned_malloc`, `_aligned_free`
 - String: `strlen`, `strcmp`, `strncmp`, `strcpy`,
   `strncpy`, `strcat`, `strncat`, `strchr`, `strrchr`,
   `strstr`, `strpbrk`, `strspn`, `strcspn`,
   `wcslen`, `wcscmp`, `wcscpy`, `wcsstr`,
   `memcpy`, `memmove`, `memset`, `memcmp`, `memchr`
-- Conversion: `atoi`, `atol`, `atof`, `_atoi64`,
-  `strtol`, `strtoul`, `wcstol`, `wcstoul`,
-  `_itoa`, `_ltoa`, `_ultoa`, `_itow`,
-  `sprintf`, `_snprintf`, `_vsnprintf`, `swprintf`
+- Conversion: `atoi`, `atol`, `atof`,
+  `strtol`, `strtoul`, `wcstol`, `wcstoul`, `_vsnprintf`
 - File: `fopen`, `fclose`, `fread`, `fwrite`,
   `fseek`, `ftell`, `fprintf`, `fputs`, `fgets`
   (delegate to kernel32 file APIs)
-- Time: `time`, `clock`, `_strtime`, `_strdate`
-- Errno: `_errno`, `errno`, `_get_errno`
+- Time: `clock`
+- Errno: `_errno`
 - Math wrappers (forwards to ucrtbase math)
+- `_lock` / `_unlock` — a real lock
+- `std::exception` constructors and `what()`
+
+**MISSING** (no export and no thunk row): `sprintf`, `_snprintf`,
+`swprintf`, `wprintf`, `raise`, `_atoi64`, `_itoa`, `_ltoa`, `_ultoa`,
+`_itow`, `time`, `_strtime`, `_strdate`, `_get_errno`,
+`_set_app_type`, `sin`, `cos`, `exp`, `log`, `floor`, `fabs`, `atan2`.
 
 **STUB / GAP:**
 - Locale: `setlocale`, `localeconv`, the `_l`-suffixed family
   — STUB returning C locale
-- Wide-stdio: `_wfopen`, `wprintf`, `fwprintf` — GAP (UTF-16
+- Wide-stdio: `_wfopen`, `fwprintf` — GAP (UTF-16
   flow only — no MBCS conversion)
-- Signal: `signal`, `raise` — STUB
+- Signal: `signal` — STUB
+- x64 `_msize` — STUB: always 0, so code that grows a buffer by its
+  old size loses the data. The 32-bit CRTs report the real size.
+- x64 `atexit` / `_onexit` — STUB: `atexit` returns success and stores
+  nothing, `_onexit` returns NULL; no handler ever runs.
 - FPU status: `_clearfp`, `_statusfp` (and `_controlfp`) are pinned to
   return 0 (`kOffPinReturn0`), so the sticky INEXACT flag raised by
   `1.0/3.0` is never reported — STUB. The auto-table labels these REAL
@@ -1550,10 +1559,9 @@ Additional names in the msvcrt export script (including compatibility entry poin
   vcruntime140's real implementations (one engine, reachable from
   either import name); `__cxa_*` is still STUB
 
-**Reading the auto-table below.** Its REAL/NOOP classifier only
-flags the four bare generic sinks, so a *named* pin counts as REAL
-even when the contract behind it is deliberately partial. For the
-x64 CRT rows the honest split is:
+**Reading the auto-table below.** A REAL label does not say the
+function works (see [the label legend](#pinned-offset-convention-subsystem-noops-follow-on-2026-05-11)). For the
+x64 CRT rows the split is:
 
 - **Real** — `??3@YAXPEAX@Z` (operator delete → `free`),
   `?terminate@@YAXXZ`, `_purecall` (both abort, as on Windows),
@@ -1568,14 +1576,10 @@ x64 CRT rows the honest split is:
   previously returned `ExceptionContinueSearch` (silently: the
   handler claims "not my frame" and the exception walks past every
   catch block) or terminated.
-- **STUB** — the `exception` constructors leave the object
-  uninitialised and `?what@` always reports `""`. `_lock` /
-  `_unlock` provide no mutual exclusion, so concurrent CRT calls
-  race.
-- **GAP** — `_wcsicmp` / `_wcsnicmp` are ordinal (no case folding,
-  and `_wcsnicmp` ignores its length); `_amsg_exit` exits without
-  the CRT diagnostic; `_ismbblead` always answers "not a lead
-  byte", correct for every single-byte code page we expose.
+- **GAP** — `_wcsicmp` / `_wcsnicmp` fold ASCII case only;
+  `_amsg_exit` exits without the CRT diagnostic; `_ismbblead` always
+  answers "not a lead byte", correct for every single-byte code page
+  we expose.
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
@@ -1654,7 +1658,7 @@ x64 CRT rows the honest split is:
 | `wcslen` | REAL | `kOffWcslen` |
 <!-- AUTO:thunks-by-dll END -->
 
-### vcruntime140.dll  (~330 LOC)
+### vcruntime140.dll
 
 Stack-frame / SEH unwind primitives for MSVC-built code.
 `__CxxFrameHandler3`, `__CxxFrameHandler4`, `_CxxThrowException`,
@@ -1670,22 +1674,14 @@ ordering; `__CxxFrameHandler4` decodes compressed FH4 metadata
 continuation-index `TargetIp`, and `isCatch` `dispFrame`) via
 `fh4_decode.h` bounded against `pe_unwind_bounds.h`, with
 `[cxxeh-dbg]` logging gated off unless `DUETOS_CXXEH_DBG` is defined
-(verified by `tests/host/test_vcruntime_fh4.cpp`). Copy-ctor catch
-objects and ESTypeList remain explicit gaps.
+(verified by `tests/host/test_vcruntime_fh4.cpp`). Copy-constructed
+catch objects, ESTypeList and rethrow (`throw;`, including from a
+nested catch) are handled.
 
-**Rethrow (`throw;`) does not work** — the process dies on the
-unhandled path. The compiler emits it as
-`_CxxThrowException(NULL, NULL)`, leaving the runtime to supply both
-the in-flight object and the resume point. Recording the object is
-straightforward; the blocking half is that the re-raise's frame walk
-arrives back at the *same* function, whose `ControlPc` is still
-inside the inner `try`, so the search re-selects the catch it just
-left. MSVC resolves this from the tryblock the catch funclet belongs
-to, which has to be threaded through the dispatch rather than
-recovered from the PC. Verified 2026-07-28 by building the case:
-the re-raise faults with an `ACCESS_VIOLATION` at an address inside
-`.pdata` — a handler target decoded from a FuncInfo the funclet's
-`ControlPc` does not describe.
+GAP (x64): `__std_exception_copy` and `__std_exception_destroy` are
+empty, so a copied `std::exception` carrying a message, such as
+`std::runtime_error`, loses its `what()` text. The 32-bit
+`vcruntime140.dll` copies and frees it.
 
 The DLLs carrying the engine (`vcruntime140`, `ntdll`, `kernel32`)
 are compiled **with** unwind tables. Without `.pdata` a function
@@ -1697,22 +1693,19 @@ hand-written assembly for the same reason: it establishes `rbp` as a
 described frame register so the unwinder can recover `RSP` across
 its stack realignment.
 
-`/GS` stack-cookie facade (T9-02 v0): `__security_cookie`
-holds the documented MSVC default (`0x00002B992DDFA232`),
-`__security_init_cookie` is a no-op (no entropy source wired
-in), `__security_check_cookie` aborts on mismatch,
-`__report_gsfailure` / `__report_rangefailure` aborts.
-Per-image cookie randomisation needs the PE loader to read
-`IMAGE_LOAD_CONFIG_DIRECTORY.SecurityCookie` and stamp a
-fresh value at load time.
+`/GS` stack cookie: the PE loader stamps a fresh value into the
+program image's load-config `SecurityCookie` at map time (the DLL
+loader does not do this for DLLs). `__security_cookie` in
+`vcruntime140.dll` holds the MSVC default
+(`0x00002B992DDFA232`), `__security_init_cookie` is a no-op,
+`__security_check_cookie` aborts on mismatch and
+`__report_gsfailure` / `__report_rangefailure` abort.
 
-CFG / XFG facade (T9-03): `_guard_check_icall` /
-`_guard_xfg_check_icall` are no-op; `_guard_dispatch_icall`
-/ `_guard_xfg_dispatch_icall` live in
-`userland/libs/vcruntime140/guard_icall.S` — both are `jmpq
-*%rax` (trust-the-target). Bitmap enforcement is GAP — see
-the roadmap note. // GAP: per-image CFG/XFG bitmap walk —
-lands with the image-load-config slice.
+CFG / XFG: `_guard_check_icall` / `_guard_xfg_check_icall` are no-op.
+The dispatch helpers in
+`userland/libs/vcruntime140/guard_icall.S` range-check the target
+before jumping. A CFG bitmap hook exists but no bitmap is populated, so
+valid-target checking is a GAP.
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
@@ -1885,7 +1878,7 @@ Importing `vcruntime140.dll` (`_CxxThrowException`, `__current_exception`),
 | `?widen@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADD@Z` | REAL | `kOffWiden` |
 <!-- AUTO:thunks-by-dll END -->
 
-### ucrtbase.dll  (~1 480 LOC, ~250 exports)
+### ucrtbase.dll
 
 The UCRT startup accessors expose narrow and wide argument and environment
 pointer chains from proc-env. Its `strftime` shares the formatter used by msvcrt.
@@ -1906,8 +1899,7 @@ The additional names in the UCRT export script include
 > **Status:** the modern UCRT split. Heap / stdio / formatting /
 > floating-point math implemented; locale / threading deferred.
 
-**Real:** the entire heap (`_malloc_base`, `_free_base`,
-`_msize_base`, `_calloc_base`, `_realloc_base`),
+**Real:** the heap (`malloc`, `calloc`, `realloc`, `free`),
 the printf/scanf family (vsnprintf with %d %s %x %f basics),
 str* / wcs* mirrors of msvcrt, fopen/fread/fwrite/fclose,
 math (sqrt, pow, exp, log, sin, cos, tan via Taylor series).
@@ -1921,7 +1913,8 @@ bounded fallbacks (STUB, ContinueSearch). Pinned by
 (`[seh_try_ucrt] RESULT PASS` in `smoke=pe-hello`).
 
 **STUB / GAP:**
-- Multi-byte conversion: `mbtowc`, `wctomb` — STUB ASCII passthrough
+- `mbtowc`, `wctomb` — MISSING
+- x64 `_msize` — STUB: always 0. The `_*_base` heap names are MISSING.
 - Locale-aware printf (`_l` family) — STUB returns same as non-_l
 - Threading: `_beginthread`, `_beginthreadex`, `_endthread`,
   `_endthreadex` — REAL via SYS_THREAD_CREATE / SYS_EXIT
@@ -2007,17 +2000,18 @@ bounded fallbacks (STUB, ContinueSearch). Pinned by
 | `wcslen` | REAL | `kOffWcslen` |
 <!-- AUTO:thunks-by-dll END -->
 
-### dbghelp.dll  (~490 LOC, ~30 exports)
+### dbghelp.dll
 
-> **Status:** symbol-table walker for the boot kernel's own
-> symbols. PE-side stack walks return canned data.
+> **Status:** there is no symbol engine.
 
-**Real:** `SymInitialize`, `SymCleanup`, `SymFromAddr`,
-`SymGetLineFromAddr64`, `MiniDumpWriteDump` (writes to
-SYS_MINIDUMP), `SymSetOptions`, `SymGetOptions`.
+**Real:** the `SymSetOptions` / `SymGetOptions` and search-path round
+trips, and the `ImageNtHeader` / `ImageRvaToVa` /
+`ImageDirectoryEntryToData` header helpers. `SymInitialize` and
+`SymCleanup` return TRUE.
 
-**STUB:** `StackWalk64`, `EnumerateLoadedModules64`, the
-WinDbg client API, `SymLoadModuleEx`.
+**STUB:** `SymFromAddr`, `SymGetLineFromAddr64`, `StackWalk64`,
+module enumeration, and `MiniDumpWriteDump` (returns FALSE and writes
+nothing). `SymLoadModuleEx` and the WinDbg client API are MISSING.
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
