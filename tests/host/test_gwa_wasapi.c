@@ -157,6 +157,111 @@ static void check_event_driven_stream(MMDeviceImpl* dev, unsigned rate, unsigned
     W2A_EXPECT(ac_Release(ac) == 0u);
 }
 
+/* Exclusive mode with events: two buffers of the period asked for, and on every
+ * event the client hands over exactly one whole buffer, without looking at the
+ * padding (IAudioClient::Initialize and IAudioRenderClient::GetBuffer in the
+ * Windows SDK). A client written that way takes any GetBuffer error as fatal. */
+static void check_exclusive_events(MMDeviceImpl* dev, unsigned rate, REFERENCE_TIME period, unsigned want_size,
+                                   unsigned work_ms)
+{
+    unsigned char fmt[18];
+    memcpy(fmt, kFmt48, 18);
+    memcpy(fmt + 4, &rate, 4);
+    AudioClientImpl* ac = new_client(dev);
+    AudioRenderClientImpl* rc = NULL;
+    UINT size = 0, pad = 0;
+    BYTE* data = NULL;
+    W2A_EXPECT(ac_IsFormatSupported(ac, 1, fmt, NULL) == DX_S_OK);
+    /* AUDCLNT_E_BUFDURATION_PERIOD_NOT_EQUAL */
+    W2A_EXPECT(ac_Initialize(ac, 1, EVENTCALLBACK, period, period * 2, fmt, NULL) == (HRESULT)0x88890013UL);
+    (void)ac_Release(ac);
+    ac = new_client(dev);
+    W2A_EXPECT(ac_Initialize(ac, 1, EVENTCALLBACK, period, period, fmt, NULL) == DX_S_OK);
+    W2A_EXPECT(ac_SetEventHandle(ac, (void*)0x300) == DX_S_OK);
+    W2A_EXPECT(ac_GetService(ac, &kIID_IAudioRenderClient, (void**)&rc) == DX_S_OK);
+    W2A_EXPECT(ac_GetBufferSize(ac, &size) == DX_S_OK && size == want_size);
+    /* AUDCLNT_E_BUFFER_SIZE_ERROR: a packet is the buffer, no more and no less. */
+    W2A_EXPECT(arc_GetBuffer(rc, size / 2u, &data) == (HRESULT)0x88890016UL);
+    W2A_EXPECT(arc_GetBuffer(rc, size + 1u, &data) == (HRESULT)0x88890016UL);
+
+    static short pcm[(48000 + 9600) * 2];
+    for (unsigned i = 0; i < 48000u + 9600u; ++i)
+        pcm[i * 2] = pcm[i * 2 + 1] = (short)(i * 3u + 1u);
+    /* The first buffer is filled before Start. */
+    W2A_EXPECT(arc_GetBuffer(rc, size, &data) == DX_S_OK && data);
+    if (data)
+        memcpy(data, pcm, size * 4u);
+    W2A_EXPECT(arc_ReleaseBuffer(rc, size, 0) == DX_S_OK);
+    fad_forget();
+    W2A_EXPECT(ac_Start(ac) == DX_S_OK);
+    const unsigned t0 = g_fad.now_ms;
+    unsigned at = size, seen = 0, packets = 1, failed = 0;
+    while (at + size <= rate && g_fad.now_ms - t0 < 1500u)
+    {
+        if (g_fad.events == seen)
+        {
+            fad_advance(1);
+            continue;
+        }
+        seen = g_fad.events; /* an auto-reset event: sets nobody waited for count once */
+        if (packets % 7u == 0u)
+            fad_advance(work_ms); /* now and then the client is late with its packet */
+        W2A_EXPECT(ac_GetCurrentPadding(ac, &pad) == DX_S_OK && pad <= size);
+        data = NULL;
+        if (arc_GetBuffer(rc, size, &data) != DX_S_OK || !data)
+        {
+            ++failed;
+            continue;
+        }
+        memcpy(data, pcm + at * 2u, size * 4u);
+        W2A_EXPECT(arc_ReleaseBuffer(rc, size, 0) == DX_S_OK);
+        at += size;
+        ++packets;
+    }
+    const unsigned took = g_fad.now_ms - t0;
+    fad_advance(200);
+    const unsigned want = (unsigned)((unsigned long long)at * 48000u / rate);
+    printf("exclusive, rate %u, buffer %u: %u packets in %u ms, GetBuffer failed %u times, %u of %u frames arrived\n",
+           rate, size, packets, took, failed, g_fad.rec_frames, want);
+    W2A_EXPECT(failed == 0u);
+    W2A_EXPECT(at + size > rate);              /* one second of sound was handed over ... */
+    W2A_EXPECT(took >= 850u && took <= 1050u); /* ... at the speed of the clock */
+    W2A_EXPECT(g_fad.rec_frames <= want + 1u && g_fad.rec_frames + 2u >= want);
+    if (rate == 48000u)
+        W2A_EXPECT(g_fad.rec_frames == at && memcmp(g_fad.rec, pcm, at * 4u) == 0);
+
+    /* Stopped: both buffers can be filled, a third packet has no place, and no
+     * call waits for a device that does not play. */
+    W2A_EXPECT(ac_Stop(ac) == DX_S_OK && ac_Reset(ac) == DX_S_OK);
+    const unsigned t1 = g_fad.now_ms;
+    for (int i = 0; i < 2; ++i)
+    {
+        W2A_EXPECT(arc_GetBuffer(rc, size, &data) == DX_S_OK);
+        W2A_EXPECT(arc_ReleaseBuffer(rc, size, 2) == DX_S_OK);
+    }
+    W2A_EXPECT(arc_GetBuffer(rc, size, &data) == (HRESULT)0x88890006UL);
+    W2A_EXPECT(g_fad.now_ms == t1);
+    arc_Release(rc);
+    W2A_EXPECT(ac_Release(ac) == 0u);
+    fad_advance(100);
+}
+
+/* Exclusive mode without events works like shared mode: any packet that fits. */
+static void check_exclusive_timer(MMDeviceImpl* dev)
+{
+    AudioClientImpl* ac = new_client(dev);
+    AudioRenderClientImpl* rc = NULL;
+    UINT size = 0;
+    BYTE* data = NULL;
+    W2A_EXPECT(ac_Initialize(ac, 1, 0, 1000000, 100000, kFmt48, NULL) == DX_S_OK);
+    W2A_EXPECT(ac_GetBufferSize(ac, &size) == DX_S_OK && size == 4800u);
+    W2A_EXPECT(ac_GetService(ac, &kIID_IAudioRenderClient, (void**)&rc) == DX_S_OK);
+    W2A_EXPECT(arc_GetBuffer(rc, 100, &data) == DX_S_OK);
+    W2A_EXPECT(arc_ReleaseBuffer(rc, 100, 2) == DX_S_OK);
+    arc_Release(rc);
+    W2A_EXPECT(ac_Release(ac) == 0u);
+}
+
 static void check_states(MMDeviceImpl* dev)
 {
     AudioClientImpl* ac = new_client(dev);
@@ -255,6 +360,11 @@ int main(void)
     check_events(dev);
     check_event_driven_stream(dev, 48000u, 48000u);
     check_event_driven_stream(dev, 44100u, 48000u);
+    check_exclusive_events(dev, 48000u, 100000, 480u, 0u);
+    check_exclusive_events(dev, 48000u, 100000, 480u, 15u);
+    check_exclusive_events(dev, 48000u, 30000, 144u, 0u);
+    check_exclusive_events(dev, 44100u, 200000, 882u, 5u);
+    check_exclusive_timer(dev);
     check_states(dev);
     check_capture_events();
     check_names(dev);
