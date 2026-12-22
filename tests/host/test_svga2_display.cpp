@@ -350,7 +350,7 @@ struct World
     u32 rebinds = 0u;
     u32 fail_rebinds = 0u; // the next N rebinds fail
     u32 drops = 0u;
-    u32 lost = 0; // told that the live pixels are gone
+    u32 lost = 0;                    // told that the live pixels are gone
     std::vector<Update> invalidated; // snapshot rects the next compose must blit
     std::vector<u32> port_ios;       // every port touched
 };

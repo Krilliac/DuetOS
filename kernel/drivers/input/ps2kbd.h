@@ -93,6 +93,14 @@ char Ps2KeyboardTryReadChar();
 /// Ps2KeyboardTryReadChar; the IRQ only ever adds bytes.
 bool Ps2KeyboardRawPending();
 
+/// While captured the scan codes belong to a prompt that polls
+/// Ps2KeyboardTryReadChar: the blocking readers (Ps2KeyboardRead and what is
+/// built on it) see an empty ring and serve injected events only. End drops
+/// what is still queued. One capture at a time (guard.cpp's g_prompt_active);
+/// USB and Bluetooth keyboards: drivers/input/hid_console.h.
+void Ps2KeyboardCaptureBegin();
+void Ps2KeyboardCaptureEnd();
+
 // ---------------------------------------------------------------
 // Higher-level KeyEvent API.
 //

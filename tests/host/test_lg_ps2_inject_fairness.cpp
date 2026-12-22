@@ -70,6 +70,7 @@ namespace
 #include "lg_fair_scan_consts_a.inc"
 #include "lg_fair_scan_consts_b.inc"
 #include "lg_fair_scan_ring.inc"
+#include "lg_fair_ring_pop.inc"
 
 constinit duetos::sched::WaitQueue g_readers{};
 

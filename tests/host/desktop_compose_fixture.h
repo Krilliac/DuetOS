@@ -78,6 +78,8 @@ bool Ps2KeyboardRawPending()
 {
     return false;
 }
+void Ps2KeyboardCaptureBegin() {}
+void Ps2KeyboardCaptureEnd() {}
 void HidConsoleCaptureBegin() {}
 void HidConsoleCaptureEnd() {}
 char HidConsoleTryReadChar()

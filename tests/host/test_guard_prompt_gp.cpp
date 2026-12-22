@@ -83,6 +83,7 @@ std::deque<u8> g_com1;
 std::deque<char> g_ps2;
 duetos::drivers::input::HidCaptureState g_hid{};
 bool g_com1_present = true;
+bool g_ps2_captured = false;
 u64 g_now = 0;
 u32 g_data_reads = 0;         // reads of the COM1 receive register (0x3F8)
 u32 g_foreign_port_reads = 0; // a read outside COM1's eight ports
@@ -261,6 +262,14 @@ bool Ps2KeyboardRawPending()
 {
     return !g_ps2.empty();
 }
+void Ps2KeyboardCaptureBegin()
+{
+    g_ps2_captured = true;
+}
+void Ps2KeyboardCaptureEnd()
+{
+    g_ps2_captured = false;
+}
 void HidConsoleCaptureBegin()
 {
     g_hid.Begin();
@@ -363,7 +372,7 @@ bool GuardPromptScreenPump()
     if (g_screen_open && !g_screen_shown)
     {
         ++g_modal_draws;
-        g_active_during_modal = g_prompt_active;
+        g_active_during_modal = g_prompt_active && g_ps2_captured;
         g_screen_shown = true;
     }
     return g_screen_shown;
@@ -449,6 +458,7 @@ PromptChoice RunPrompt()
     const PromptChoice choice = PromptUser(desc, report, 0);
     EXPECT_FALSE(g_prompt_active);       // RAII guard cleared on every exit
     EXPECT_FALSE(g_screen_open);         // and the screen given back
+    EXPECT_FALSE(g_ps2_captured);        // and the keyboard
     EXPECT_EQ(g_foreign_port_reads, 0u); // only COM1's ports are ever read
     return choice;
 }

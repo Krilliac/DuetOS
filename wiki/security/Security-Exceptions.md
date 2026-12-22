@@ -214,7 +214,9 @@ input is a local session. The owning console is checked again at the
 moment of decision. A USB or Bluetooth HID keyboard answers like the PS/2 one:
 while the prompt is up the HID report handler offers each newly pressed ASCII
 key to `HidConsoleOfferChar` first, and a captured key never reaches the
-shell (`kernel/drivers/input/hid_console.h`). Only one prompt runs at a time; a
+shell (`kernel/drivers/input/hid_console.h`). PS/2 scan codes are captured the
+same way (`Ps2KeyboardCaptureBegin`): the keyboard reader task sees none until
+the prompt ends, and what is still queued then is dropped. Only one prompt runs at a time; a
 second concurrent gate default-denies, so a key typed for the modal on screen
 cannot answer another image. Input buffered before the prompt (PS/2, COM1 and
 HID) is flushed.

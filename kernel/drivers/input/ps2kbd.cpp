@@ -104,10 +104,9 @@ constexpr u8 kKbdIsaIrq = 1;
 constexpr u8 kKbdVector = 0x21; // LAPIC vector we route IRQ 1 to
 
 // Power-of-two ring buffer; head moves on push (IRQ context), tail on
-// pop (task context). Single producer, single reader — no locking
-// is needed for cursor ownership on x86_64. The blocking consumer still
-// uses Cli() for the check-then-block handoff; the IRQ never writes the
-// task-owned tail, so peer-CPU delivery cannot race a tail update.
+// pop (task context, RingPop). The blocking consumer uses Cli() for the
+// check-then-block handoff; the IRQ never writes the task-owned tail, so
+// peer-CPU delivery cannot race a tail update.
 constexpr u64 kRingSize = 64;
 constexpr u64 kRingMask = kRingSize - 1;
 static_assert((kRingSize & kRingMask) == 0, "ring size must be power of two");
@@ -115,6 +114,22 @@ static_assert((kRingSize & kRingMask) == 0, "ring size must be power of two");
 constinit u8 g_ring[kRingSize] = {};
 constinit u64 g_ring_head = 0; // write cursor (IRQ)
 constinit u64 g_ring_tail = 0; // read cursor (task)
+
+// Two tasks may pop: the keyboard reader, and the image guard's prompt on
+// whatever task loads the image. If both took the last byte, the tail would
+// pass the head and the ring would count as full for good. Leaf lock.
+constinit sync::SpinLock g_ring_pop_lock{};
+constinit bool g_ring_captured = false; // the reader gets nothing (Ps2KeyboardCaptureBegin)
+
+bool RingPop(u8* out, bool reader)
+{
+    sync::SpinLockGuard guard{g_ring_pop_lock};
+    if (g_ring_head == g_ring_tail || (reader && g_ring_captured))
+        return false;
+    *out = g_ring[g_ring_tail & kRingMask];
+    ++g_ring_tail;
+    return true;
+}
 
 constinit duetos::sched::WaitQueue g_readers{};
 
@@ -661,21 +676,20 @@ u8 Ps2KeyboardRead()
     // 0, so we can use 0 as a sentinel meaning "woke up for an
     // injected event; no scancode to return" — ReadEvent handles
     // the sentinel by looping back to the inject-ring drain.
-    while (g_ring_head == g_ring_tail && InjectRingEmpty())
+    u8 byte = 0;
+    while (!RingPop(&byte, true))
     {
+        if (!InjectRingEmpty())
+        {
+            arch::Sti();
+            return 0; // sentinel: injection pending, no scancode
+        }
         duetos::sched::WaitQueueBlock(&g_readers);
         // When we come back, interrupts are still disabled (we never
         // Sti'd), and a byte MAY be available. Could also have been a
         // spurious wake once we add broadcast-wake primitives, so
         // re-check the condition.
     }
-    if (g_ring_head == g_ring_tail)
-    {
-        arch::Sti();
-        return 0; // sentinel: injection pending, no scancode
-    }
-    const u8 byte = g_ring[g_ring_tail & kRingMask];
-    ++g_ring_tail;
     arch::Sti();
     return byte;
 }
@@ -750,12 +764,11 @@ char Ps2KeyboardTryReadChar()
     // consume it and still return 0 — the caller's next poll will
     // try the following byte. Only a genuine printable keypress
     // returns a non-zero char.
-    if (g_ring_head == g_ring_tail)
+    u8 sc = 0;
+    if (!RingPop(&sc, false))
     {
         return 0;
     }
-    const u8 sc = g_ring[g_ring_tail & kRingMask];
-    ++g_ring_tail;
 
     if (sc == kScanExtendedPrefix)
     {
@@ -767,6 +780,19 @@ char Ps2KeyboardTryReadChar()
     if (g_extended_pending)
     {
         g_extended_pending = false;
+        // A modifier that goes up at the prompt must not stay down for the
+        // reader task afterwards.
+        if (code == kScanExtRCtrl)
+            g_mods.Set(kPs2ModRCtrl, !released);
+        else if (code == kScanExtRAlt)
+            g_mods.Set(kPs2ModRAlt, !released);
+        else if (code == kScanExtMetaLeft || code == kScanExtMetaRight)
+            g_mods.Set(code == kScanExtMetaLeft ? kPs2ModLMeta : kPs2ModRMeta, !released);
+        return 0;
+    }
+    if (code == kScanLCtrl || code == kScanLAlt)
+    {
+        g_mods.Set(code == kScanLCtrl ? kPs2ModLCtrl : kPs2ModLAlt, !released);
         return 0;
     }
     if (code == kScanLShift || code == kScanRShift)
@@ -790,6 +816,23 @@ char Ps2KeyboardTryReadChar()
 bool Ps2KeyboardRawPending()
 {
     return g_ring_head != g_ring_tail;
+}
+
+void Ps2KeyboardCaptureBegin()
+{
+    sync::SpinLockGuard guard{g_ring_pop_lock};
+    g_ring_captured = true;
+}
+
+void Ps2KeyboardCaptureEnd()
+{
+    // What is left was typed at the prompt; decode it so that no modifier
+    // stays down, and drop it.
+    while (Ps2KeyboardRawPending())
+        (void)Ps2KeyboardTryReadChar();
+    sync::SpinLockGuard guard{g_ring_pop_lock};
+    g_ring_captured = false;
+    duetos::sched::WaitQueueWakeOne(&g_readers); // a byte may have come in since
 }
 
 namespace

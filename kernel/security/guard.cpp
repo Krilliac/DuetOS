@@ -1068,13 +1068,22 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
             __atomic_store_n(&g_prompt_active, false, __ATOMIC_RELEASE);
         }
     } prompt_active_guard;
-    // Divert USB / Bluetooth HID keys to the prompt for its lifetime: they reach
-    // it through HidConsoleTryReadChar below and never the shell.
-    struct HidCaptureGuard
+    // Divert the local keyboards to the prompt for its lifetime: the keys reach
+    // it through the two TryReadChar calls below and never the shell or a
+    // window. The keyboard reader is another task when a program loads the image.
+    struct KeyCaptureGuard
     {
-        HidCaptureGuard() { duetos::drivers::input::HidConsoleCaptureBegin(); }
-        ~HidCaptureGuard() { duetos::drivers::input::HidConsoleCaptureEnd(); }
-    } hid_capture_guard;
+        KeyCaptureGuard()
+        {
+            duetos::drivers::input::Ps2KeyboardCaptureBegin();
+            duetos::drivers::input::HidConsoleCaptureBegin();
+        }
+        ~KeyCaptureGuard()
+        {
+            duetos::drivers::input::HidConsoleCaptureEnd();
+            duetos::drivers::input::Ps2KeyboardCaptureEnd();
+        }
+    } key_capture_guard;
     SerialWrite("\n[guard] ========================================\n");
     SerialWrite("[guard]  SECURITY GUARD PROMPT\n");
     SerialWrite("[guard]    image  : ");

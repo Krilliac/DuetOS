@@ -63,6 +63,13 @@ constexpr u64 kRingMask = 63;
 u8 g_ring[64] = {};
 u64 g_ring_head = 0;
 u64 g_ring_tail = 0;
+bool RingPop(u8* out, bool)
+{
+    if (g_ring_head == g_ring_tail)
+        return false;
+    *out = g_ring[g_ring_tail++ & kRingMask];
+    return true;
+}
 
 std::deque<KeyEvent> g_inject;
 
