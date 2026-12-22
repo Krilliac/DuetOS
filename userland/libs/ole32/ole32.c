@@ -2371,6 +2371,8 @@ struct CfbDoc
     int dirty;
     int read_only;  /* opened STGM_READ: nothing changes, nothing is written */
     int transacted; /* STGM_TRANSACTED: only Commit writes */
+    /* A transacted create over an existing image: lock_bytes still holds the old one. */
+    int replace_pending;
 };
 
 static const wchar_t16* cfb_node_name(const CfbNode* node)
@@ -2904,7 +2906,10 @@ static HRESULT cfb_serialize_doc(CfbDoc* doc)
     CoTaskMemFree(minifat);
     CoTaskMemFree(img);
     if (hr == S_OK)
+    {
         doc->dirty = 0;
+        doc->replace_pending = 0;
+    }
     return hr;
 }
 
@@ -3813,7 +3818,8 @@ static HRESULT cfb_reload_doc(CfbDoc* doc)
     CfbDoc* fresh = cfb_doc_new((OleLockBytesObj*)0);
     if (!fresh)
         return E_OUTOFMEMORY;
-    const HRESULT hr = cfb_load_image(doc->lock_bytes, fresh);
+    /* Before the first Commit of a replacement, the committed state is the empty storage. */
+    const HRESULT hr = doc->replace_pending ? S_OK : cfb_load_image(doc->lock_bytes, fresh);
     if (hr == S_OK)
     {
         CfbNode* old = doc->root->first_child;
@@ -3848,7 +3854,12 @@ __declspec(dllexport) HRESULT StgCreateDocfileOnILockBytes(void* plkbyt, DWORD g
         return E_OUTOFMEMORY;
     cfb_doc_set_mode(doc, grfMode);
     doc->dirty = 1;
-    HRESULT hr = cfb_serialize_doc(doc);
+    DuetStatStg st;
+    st.cbSize = 0;
+    if (doc->transacted && doc->lock_bytes->lpVtbl->Stat(doc->lock_bytes, &st, STATFLAG_NONAME) != S_OK)
+        st.cbSize = 1; /* cannot tell: do not overwrite before Commit */
+    doc->replace_pending = doc->transacted && st.cbSize != 0u;
+    HRESULT hr = doc->replace_pending ? S_OK : cfb_serialize_doc(doc);
     if (hr == S_OK)
         hr = stg_wrap_node(doc, doc->root, ppstg);
     cfb_doc_release(doc);
@@ -3922,11 +3933,18 @@ __declspec(dllexport) HRESULT StgCreateDocfile(const wchar_t16* pwcsName, DWORD 
     const int has_path = pwcsName && pwcsName[0] != 0;
     if (has_path && !ole_narrow_path(pwcsName, path, sizeof(path)))
         return STG_E_INVALIDNAME;
-    const int reserve = has_path && (grfMode & STGM_CREATE) == 0u;
-    if (reserve)
+    /* A transacted overwrite takes place at root Commit, so learn whether there is a file
+     * to overwrite. One that does not exist yet is created at once, in either mode. */
+    int created = 0;   /* this call created the file */
+    int keep_file = 0;  /* leave the existing file alone until Commit */
+    if (has_path && ((grfMode & STGM_CREATE) == 0u || (grfMode & STGM_TRANSACTED) != 0u))
     {
         const HRESULT claim = ole_reserve_new_file(path, grfMode);
-        if (claim != S_OK)
+        if (claim == S_OK)
+            created = 1;
+        else if ((grfMode & STGM_CREATE) != 0u && claim == STG_E_FILEALREADYEXISTS)
+            keep_file = 1;
+        else
             return claim;
     }
     void* lkb = (void*)0;
@@ -3941,20 +3959,20 @@ __declspec(dllexport) HRESULT StgCreateDocfile(const wchar_t16* pwcsName, DWORD 
     if (hr == S_OK)
     {
         if (has_path)
-        {
             (void)ole_narrow_path(pwcsName, doc->file_path, sizeof(doc->file_path));
-            doc->has_file_path = 1;
-        }
         cfb_doc_set_mode(doc, grfMode);
         doc->dirty = 1;
+        /* With keep_file the empty image goes to the private lock bytes only, for Revert. */
+        doc->has_file_path = has_path && !keep_file;
         hr = cfb_serialize_doc(doc);
+        doc->has_file_path = has_path;
         if (hr == S_OK)
             hr = stg_wrap_node(doc, doc->root, ppstg);
         if (hr != S_OK)
             doc->has_file_path = 0; /* the release below must not write it back */
         cfb_doc_release(doc);
     }
-    if (hr != S_OK && reserve)
+    if (hr != S_OK && created)
         (void)ole_sys_file_unlink(path);
     return hr;
 }
