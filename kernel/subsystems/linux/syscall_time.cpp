@@ -408,17 +408,17 @@ i64 LinuxRealtimeOffsetNs()
     return g_realtime_offset_ns;
 }
 
-u64 LinuxRealtimeNowNs()
-{
-    return RealtimeNs();
-}
-
 // CLOCK_REALTIME as clock_gettime / the vDSO report it: file timestamps stamped
 // from this never read later than a following clock_gettime (make's
 // "modification time in the future" check).
 u64 LinuxRealtimeVdsoNowNs()
 {
     return VdsoCoherentNs(/*realtime=*/true);
+}
+
+u64 LinuxClockAxisNowNs(LinuxClockAxis axis)
+{
+    return ClockAxisNowNs(axis);
 }
 
 // Current monotonic nanoseconds: the kernel clocksource (TSC or HPET),

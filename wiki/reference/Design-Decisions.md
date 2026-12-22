@@ -19234,3 +19234,14 @@ Rejected:
   succeeded, and programs already handle `EOPNOTSUPP`.
 - Passing `system.*`, `security.*` and `trusted.*` names through to the disk: nothing here enforces them, but
   another system that mounts the disk would, so a sandboxed program could plant file capabilities or ACLs.
+
+### Absolute Linux timers ask the clock programs read (2026-12-22, g-linux-events)
+
+An absolute time from a program is compared with `LinuxClockAxisNowNs`, the reading `clock_gettime` and the vDSO give.
+An absolute timerfd sleeps to a tick and then reads that clock again before it expires.
+
+Rejected:
+- `time::MonotonicNs()` for `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`: its rate is calibrated apart from the vDSO
+  page's, and boots of one machine were up to 1657 ppm apart, seconds per hour of uptime.
+- One tick more on every absolute timer: it hides the running tick, but not the drift, and makes every timer later.
+- Reading the clock again under `g_async_lock`: without a TSC that is the RTC, milliseconds with interrupts off.

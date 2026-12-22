@@ -1287,19 +1287,21 @@ void TestBoottimeTimerAbstime()
     EXPECT_EQ(boot_now, g_mono_ns + 330ULL * kSec);
     const u64 off = duetos::time::BoottimeOffsetNs();
     // clock_gettime(CLOCK_BOOTTIME) + 1 s, armed absolute: fires in 1 s.
-    EXPECT_EQ(TimerAbsDeadlineToMono(P::kLinuxTimerClockBoottime, boot_now + kSec, 0, off, g_mono_ns),
+    EXPECT_EQ(TimerAbsDeadlineToMono(P::kLinuxTimerClockBoottime, boot_now + kSec, 0, off, g_mono_ns, g_mono_ns),
               g_mono_ns + kSec);
     // A BOOTTIME value already in the past (or below the offset) fires now, never 0.
-    EXPECT_EQ(TimerAbsDeadlineToMono(P::kLinuxTimerClockBoottime, boot_now - kSec, 0, off, g_mono_ns), g_mono_ns);
-    EXPECT_EQ(TimerAbsDeadlineToMono(P::kLinuxTimerClockBoottime, 5, 0, off, 0), 1u);
-    // MONOTONIC values are already on the axis; REALTIME goes through the wall pair.
-    EXPECT_EQ(TimerAbsDeadlineToMono(P::kLinuxTimerClockMonotonic, g_mono_ns + kSec, 0, off, g_mono_ns),
+    EXPECT_EQ(TimerAbsDeadlineToMono(P::kLinuxTimerClockBoottime, boot_now - kSec, 0, off, g_mono_ns, g_mono_ns),
+              g_mono_ns);
+    EXPECT_EQ(TimerAbsDeadlineToMono(P::kLinuxTimerClockBoottime, 5, 0, off, 0, 0), 1u);
+    // MONOTONIC values stay as they are while the vDSO and the kernel clock agree; REALTIME goes through the wall pair.
+    EXPECT_EQ(TimerAbsDeadlineToMono(P::kLinuxTimerClockMonotonic, g_mono_ns + kSec, 0, off, g_mono_ns, g_mono_ns),
               g_mono_ns + kSec);
-    EXPECT_EQ(TimerAbsDeadlineToMono(P::kLinuxTimerClockRealtime, g_wall_ns + 2 * kSec, g_wall_ns, off, g_mono_ns),
-              g_mono_ns + 2 * kSec);
+    EXPECT_EQ(
+        TimerAbsDeadlineToMono(P::kLinuxTimerClockRealtime, g_wall_ns + 2 * kSec, g_wall_ns, off, g_mono_ns, g_mono_ns),
+        g_mono_ns + 2 * kSec);
     // The helper saturates instead of wrapping.
-    EXPECT_EQ(LinuxTimerAbsBoottimeToMono(~0ULL, 0, 10), ~0ULL);
-    EXPECT_EQ(LinuxTimerAbsBoottimeToMono(~0ULL, ~0ULL, 10), 10u);
+    EXPECT_EQ(LinuxTimerAbsBoottimeToMono(~0ULL, 0, 10, 10), ~0ULL);
+    EXPECT_EQ(LinuxTimerAbsBoottimeToMono(~0ULL, ~0ULL, 10, 10), 10u);
     duetos::time::g_boot_offset_ns = 0;
 }
 

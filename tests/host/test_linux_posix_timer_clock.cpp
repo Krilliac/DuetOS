@@ -156,11 +156,6 @@ i64 LinuxSignalDeliverInfo(core::Process*, const core::LinuxSigInfo&, u64, bool,
     return 0;
 }
 void LinuxTimerfdClockWasSet() {}
-// The RTC: whole seconds.
-u64 LinuxRealtimeNowNs()
-{
-    return TakeReading(g_wall_ns - g_wall_ns % kSec);
-}
 // What clock_gettime reports.
 u64 LinuxRealtimeVdsoNowNs()
 {

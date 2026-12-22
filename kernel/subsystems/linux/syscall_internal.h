@@ -759,15 +759,16 @@ i64 DoAdjtimex(u64 user_buf);
 // NowNs() directly.
 i64 LinuxRealtimeOffsetNs();
 
-// Current CLOCK_REALTIME reading in ns since the Unix epoch (RTC plus the
-// settimeofday offset; falls back to NowNs() if the RTC is unreadable).
-// Used by syscall_timer.cpp to convert TIMER_ABSTIME CLOCK_REALTIME
-// deadlines onto the monotonic axis the timer table runs on.
-u64 LinuxRealtimeNowNs();
-
 // CLOCK_REALTIME ns through the same vDSO-coherent source clock_gettime uses.
 // The source of every file timestamp the Linux ABI stamps (linux_stat_times.h).
 u64 LinuxRealtimeVdsoNowNs();
+
+// What clock_gettime reports now for a wall, TAI, monotonic or boot clock.
+// Compare an absolute time from a program with this, never with
+// time::MonotonicNs: the vDSO page has a rate of its own and the two drift
+// apart. Without a TSC it reads the RTC (milliseconds): hold no spinlock.
+enum class LinuxClockAxis : u8; // linux_time_rules.h
+u64 LinuxClockAxisNowNs(LinuxClockAxis axis);
 
 // Scheduler-policy handlers (syscall_sched.cpp). v0 has one real
 // scheduler (round-robin kernel threads) and BSP-only SMP, so

@@ -125,20 +125,6 @@ void SpinLockRelease(SpinLock& lock, IrqFlags)
 }
 } // namespace duetos::sync
 
-namespace duetos::time
-{
-u64 MonotonicNs();
-u64 BoottimeOffsetNs();
-u64 MonotonicNs()
-{
-    return linux_async_rig::g_mono_ns;
-}
-u64 BoottimeOffsetNs()
-{
-    return linux_async_rig::g_boottime_offset_ns;
-}
-} // namespace duetos::time
-
 namespace duetos::sched
 {
 u64 SchedNowTicks()

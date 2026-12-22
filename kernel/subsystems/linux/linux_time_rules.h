@@ -158,7 +158,9 @@ inline bool LinuxTimerfdClockAxis(u64 raw_clockid, LinuxClockAxis* out)
 
 // What an absolute timer has to do at `now_tick`, when its clock reads
 // `now_ns`: the periods that have already passed, and the tick of the next
-// expiry (0 = none left). Periods keep the phase of `abs_ns`.
+// expiry (0 = none left). Periods keep the phase of `abs_ns`. Part of
+// `now_tick` has already passed, so `next_tick` can come up to one tick before
+// the clock gets there: ask the clock again then.
 struct LinuxTimerfdSchedule
 {
     u64 expirations;

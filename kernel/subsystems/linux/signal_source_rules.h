@@ -227,17 +227,35 @@ inline u64 LinuxTimerAbsRealtimeToMono(u64 abs_realtime_ns, u64 realtime_now_ns,
     return delta > max - mono_now_ns ? max : mono_now_ns + delta;
 }
 
-// Map an absolute CLOCK_BOOTTIME deadline onto the monotonic axis.
-// CLOCK_BOOTTIME reads MONOTONIC + `boottime_offset_ns` (the S3 sleep total,
-// time::BoottimeOffsetNs), so the monotonic deadline is the value minus that
-// offset (saturating at 0). A deadline at or before `mono_now_ns` fires at the
-// next check. Never returns 0 (0 means "disarmed" in the timer table).
-inline u64 LinuxTimerAbsBoottimeToMono(u64 abs_boottime_ns, u64 boottime_offset_ns, u64 mono_now_ns)
+// Map an absolute CLOCK_MONOTONIC deadline onto the axis of the timer table.
+// Programs read the vDSO page (`vdso_now_ns`), the table runs on
+// time::MonotonicNs (`mono_now_ns`), and the two drift apart. A deadline in the
+// past keeps its distance, so a periodic timer counts the periods it missed.
+// Never returns 0 (0 means "disarmed" in the timer table).
+inline u64 LinuxTimerAbsMonotonicToMono(u64 abs_ns, u64 vdso_now_ns, u64 mono_now_ns)
 {
-    const u64 mono = abs_boottime_ns > boottime_offset_ns ? abs_boottime_ns - boottime_offset_ns : 0;
-    if (mono <= mono_now_ns)
+    if (vdso_now_ns > mono_now_ns)
+    {
+        const u64 ahead = vdso_now_ns - mono_now_ns;
+        return abs_ns > ahead ? abs_ns - ahead : 1;
+    }
+    const u64 behind = mono_now_ns - vdso_now_ns;
+    const u64 max = ~static_cast<u64>(0);
+    const u64 mono = abs_ns > max - behind ? max : abs_ns + behind;
+    return mono == 0 ? 1 : mono;
+}
+
+// Map an absolute CLOCK_BOOTTIME deadline onto the axis of the timer table.
+// CLOCK_BOOTTIME reads CLOCK_MONOTONIC + `boottime_offset_ns` (the S3 sleep
+// total, time::BoottimeOffsetNs), so the value minus that offset (saturating at
+// 0) is a CLOCK_MONOTONIC time. One that has passed fires at the next check.
+// Never returns 0 (0 means "disarmed" in the timer table).
+inline u64 LinuxTimerAbsBoottimeToMono(u64 abs_boottime_ns, u64 boottime_offset_ns, u64 vdso_now_ns, u64 mono_now_ns)
+{
+    const u64 monotonic = abs_boottime_ns > boottime_offset_ns ? abs_boottime_ns - boottime_offset_ns : 0;
+    if (monotonic <= vdso_now_ns)
         return mono_now_ns == 0 ? 1 : mono_now_ns;
-    return mono;
+    return LinuxTimerAbsMonotonicToMono(monotonic, vdso_now_ns, mono_now_ns);
 }
 
 inline u64 LinuxTimerRealtimeRearm(u64 abs_realtime_ns, u64 new_realtime_now_ns, u64 mono_now_ns)
