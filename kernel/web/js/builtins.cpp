@@ -45,6 +45,7 @@ static constexpr u16 kExtArrFlatMap = 0x8012u;
 static constexpr u16 kExtArrFindLast = 0x8013u;
 static constexpr u16 kExtArrFindLastIndex = 0x8014u;
 static constexpr u16 kExtArrSort = 0x8015u;
+static constexpr u16 kExtArrSplice = 0x8016u;
 static constexpr u16 kExtObjFromEntries = 0x8020u;
 static constexpr u16 kExtObjHasOwn = 0x8021u;
 static constexpr u16 kExtObjIs = 0x8022u;
@@ -84,6 +85,29 @@ static constexpr u16 kExtStrCodePointAt = 0x8062u;
 static constexpr u16 kExtStrSubstr = 0x8063u;
 static constexpr u16 kExtSyntaxErrorCtor = 0x8070u;
 static constexpr u16 kExtFnToString = 0x8071u;
+static constexpr u16 kExtUriErrorCtor = 0x8072u;
+// Core globals, dispatched as one range by CallCoreGlobal. (0x8080 to 0x808F
+// belong to promise.cpp.)
+static constexpr u16 kExtCoreFirst = 0x8090u;
+static constexpr u16 kExtObjectCtor = 0x8090u;
+static constexpr u16 kExtStringCtor = 0x8091u;
+static constexpr u16 kExtNumberCtor = 0x8092u;
+static constexpr u16 kExtBooleanCtor = 0x8093u;
+static constexpr u16 kExtEncodeUri = 0x8094u;
+static constexpr u16 kExtEncodeUriComponent = 0x8095u;
+static constexpr u16 kExtDecodeUri = 0x8096u;
+static constexpr u16 kExtDecodeUriComponent = 0x8097u;
+static constexpr u16 kExtNumIsInteger = 0x8098u;
+static constexpr u16 kExtNumIsSafeInteger = 0x8099u;
+static constexpr u16 kExtNumIsFinite = 0x809Au;
+static constexpr u16 kExtNumIsNaN = 0x809Bu;
+static constexpr u16 kExtMathHypot = 0x809Cu;
+static constexpr u16 kExtMathTrunc = 0x809Du;
+static constexpr u16 kExtMathSign = 0x809Eu;
+static constexpr u16 kExtMathLog2 = 0x809Fu;
+static constexpr u16 kExtMathLog10 = 0x80A0u;
+static constexpr u16 kExtMathCbrt = 0x80A1u;
+static constexpr u16 kExtCoreLast = kExtMathCbrt;
 
 Result<JsValue> MakeStrVal(Arena& a, const char* s, u32 n)
 {
@@ -119,6 +143,16 @@ static void MarkAllNonEnum(JsObject* o)
         for (u32 i = 0; i < PropChunk::kSlots; ++i)
             if (c->slots[i].used)
                 c->slots[i].attrs = static_cast<u8>(c->slots[i].attrs | kPropNonEnum);
+}
+
+// Create a global constructor and return the object holding its statics
+// (nullptr when out of memory).
+static JsObject* DefineCtor(Interp& I, u16 id, const char* name)
+{
+    const JsValue ctor = NativeFnVal(I, id, name);
+    if (ctor.type != JsType::Function || !EnvDefine(I.global, I.arena, name, StrLenU32(name), ctor))
+        return nullptr;
+    return FunctionProps(I, ctor.as.fn);
 }
 
 // Create a plain object carrying Object.prototype as its [[Prototype]].
@@ -320,12 +354,12 @@ Result<void> InstallBuiltins(Interp& I)
     I.nextSymbolId = 16;
     I.flowTarget = nullptr;
 
-    // Object global, with Object.prototype reachable as a property.
-    JsObject* objectCtor = ObjNew(a, false);
-    if (!objectCtor)
+    // Object global; FunctionPrototypeObject knows its `prototype`.
+    JsObject* objectCtor = DefineCtor(I, kExtObjectCtor, "Object");
+    JsValue objectCtorVal{};
+    if (!objectCtor || !EnvGet(g, "Object", 6, objectCtorVal) ||
+        !ObjDefine(objectProto, a, "constructor", 11, objectCtorVal, kPropNonEnum))
         return Err{ErrorCode::OutOfMemory};
-    objectCtor->proto = objectProto;
-    ObjSet(objectCtor, a, "prototype", 9, JsValue::Obj(objectProto));
     ObjSet(objectCtor, a, "keys", 4, NativeFnVal(I, kObjKeys, "keys"));
     ObjSet(objectCtor, a, "values", 6, NativeFnVal(I, kObjValues, "values"));
     ObjSet(objectCtor, a, "entries", 7, NativeFnVal(I, kObjEntries, "entries"));
@@ -348,7 +382,6 @@ Result<void> InstallBuiltins(Interp& I)
     ObjSet(objectCtor, a, "preventExtensions", 17, NativeFnVal(I, kExtObjPreventExt, "preventExtensions"));
     ObjSet(objectCtor, a, "isExtensible", 12, NativeFnVal(I, kExtObjIsExtensible, "isExtensible"));
     MarkAllNonEnum(objectCtor);
-    EnvDefine(g, a, "Object", 6, JsValue::Obj(objectCtor));
 
     // Hidden destructuring helpers (see parser.cpp LowerBinding).
     EnvDefine(g, a, "%iterToArray", 12, NativeFnVal(I, kExtIterToArray, "iterToArray"));
@@ -364,7 +397,11 @@ Result<void> InstallBuiltins(Interp& I)
     EnvDefine(g, a, "Symbol", 6, NativeFnVal(I, kSymbolCtor, "Symbol"));
 
     // Error / TypeError / RangeError constructors.
-    EnvDefine(g, a, "Error", 5, NativeFnVal(I, kErrorCtor, "Error"));
+    const JsValue errorCtor = NativeFnVal(I, kErrorCtor, "Error");
+    if (!ObjDefine(errorProto, a, "constructor", 11, errorCtor, kPropNonEnum))
+        return Err{ErrorCode::OutOfMemory};
+    EnvDefine(g, a, "Error", 5, errorCtor);
+    EnvDefine(g, a, "URIError", 8, NativeFnVal(I, kExtUriErrorCtor, "URIError"));
     EnvDefine(g, a, "TypeError", 9, NativeFnVal(I, kTypeErrorCtor, "TypeError"));
     EnvDefine(g, a, "RangeError", 10, NativeFnVal(I, kRangeErrorCtor, "RangeError"));
 
@@ -372,27 +409,52 @@ Result<void> InstallBuiltins(Interp& I)
     EnvDefine(g, a, "Infinity", 8, JsValue::Float(Sf32Inf()));
     EnvDefine(g, a, "NaN", 3, JsValue::Float(Sf32QNaN()));
 
-    // String global with String.fromCharCode
-    JsObject* stringCtor = MakeNamespace(I);
+    JsObject* stringCtor = DefineCtor(I, kExtStringCtor, "String");
     if (!stringCtor)
         return Err{ErrorCode::OutOfMemory};
     ObjSet(stringCtor, a, "fromCharCode", 12, NativeFnVal(I, kStrFromCharCode, "fromCharCode"));
     ObjSet(stringCtor, a, "fromCodePoint", 13, NativeFnVal(I, kExtStrFromCodePoint, "fromCodePoint"));
     ObjSet(stringCtor, a, "raw", 3, NativeFnVal(I, kExtStrRaw, "raw"));
-    EnvDefine(g, a, "String", 6, JsValue::Obj(stringCtor));
+    MarkAllNonEnum(stringCtor);
 
-    // console = { log: <native> }
+    // console: every level goes to the one page console.
     JsObject* console = MakeNamespace(I);
     if (!console)
         return Err{ErrorCode::OutOfMemory};
     ObjSet(console, a, "log", 3, NativeFnVal(I, kConsoleLog, "log"));
+    ObjSet(console, a, "info", 4, NativeFnVal(I, kConsoleLog, "info"));
+    ObjSet(console, a, "warn", 4, NativeFnVal(I, kConsoleLog, "warn"));
+    ObjSet(console, a, "error", 5, NativeFnVal(I, kConsoleLog, "error"));
+    ObjSet(console, a, "debug", 5, NativeFnVal(I, kConsoleLog, "debug"));
     EnvDefine(g, a, "console", 7, JsValue::Obj(console));
 
     // global free functions
-    EnvDefine(g, a, "parseInt", 8, NativeFnVal(I, kParseInt, "parseInt"));
-    EnvDefine(g, a, "parseFloat", 10, NativeFnVal(I, kParseFloat, "parseFloat"));
+    const JsValue parseIntFn = NativeFnVal(I, kParseInt, "parseInt");
+    const JsValue parseFloatFn = NativeFnVal(I, kParseFloat, "parseFloat");
+    EnvDefine(g, a, "parseInt", 8, parseIntFn);
+    EnvDefine(g, a, "parseFloat", 10, parseFloatFn);
     EnvDefine(g, a, "isNaN", 5, NativeFnVal(I, kIsNaN, "isNaN"));
     EnvDefine(g, a, "isFinite", 8, NativeFnVal(I, kIsFinite, "isFinite"));
+    EnvDefine(g, a, "encodeURI", 9, NativeFnVal(I, kExtEncodeUri, "encodeURI"));
+    EnvDefine(g, a, "encodeURIComponent", 18, NativeFnVal(I, kExtEncodeUriComponent, "encodeURIComponent"));
+    EnvDefine(g, a, "decodeURI", 9, NativeFnVal(I, kExtDecodeUri, "decodeURI"));
+    EnvDefine(g, a, "decodeURIComponent", 18, NativeFnVal(I, kExtDecodeUriComponent, "decodeURIComponent"));
+
+    JsObject* numberCtor = DefineCtor(I, kExtNumberCtor, "Number");
+    if (!numberCtor || !DefineCtor(I, kExtBooleanCtor, "Boolean"))
+        return Err{ErrorCode::OutOfMemory};
+    ObjSet(numberCtor, a, "isInteger", 9, NativeFnVal(I, kExtNumIsInteger, "isInteger"));
+    ObjSet(numberCtor, a, "isSafeInteger", 13, NativeFnVal(I, kExtNumIsSafeInteger, "isSafeInteger"));
+    ObjSet(numberCtor, a, "isFinite", 8, NativeFnVal(I, kExtNumIsFinite, "isFinite"));
+    ObjSet(numberCtor, a, "isNaN", 5, NativeFnVal(I, kExtNumIsNaN, "isNaN"));
+    ObjSet(numberCtor, a, "parseInt", 8, parseIntFn);
+    ObjSet(numberCtor, a, "parseFloat", 10, parseFloatFn);
+    ObjSet(numberCtor, a, "MAX_SAFE_INTEGER", 16, JsValue::Int((1LL << 53) - 1));
+    ObjSet(numberCtor, a, "MIN_SAFE_INTEGER", 16, JsValue::Int(-((1LL << 53) - 1)));
+    ObjSet(numberCtor, a, "POSITIVE_INFINITY", 17, JsValue::Float(Sf32Inf()));
+    ObjSet(numberCtor, a, "NEGATIVE_INFINITY", 17, JsValue::Float(Sf32Neg(Sf32Inf())));
+    ObjSet(numberCtor, a, "NaN", 3, JsValue::Float(Sf32QNaN()));
+    MarkAllNonEnum(numberCtor);
 
     // Math
     JsObject* math = MakeNamespace(I);
@@ -412,6 +474,14 @@ Result<void> InstallBuiltins(Interp& I)
     ObjSet(math, a, "tan", 3, NativeFnVal(I, kMathTan, "tan"));
     ObjSet(math, a, "log", 3, NativeFnVal(I, kMathLog, "log"));
     ObjSet(math, a, "exp", 3, NativeFnVal(I, kMathExp, "exp"));
+    ObjSet(math, a, "trunc", 5, NativeFnVal(I, kExtMathTrunc, "trunc"));
+    ObjSet(math, a, "sign", 4, NativeFnVal(I, kExtMathSign, "sign"));
+    ObjSet(math, a, "hypot", 5, NativeFnVal(I, kExtMathHypot, "hypot"));
+    ObjSet(math, a, "log2", 4, NativeFnVal(I, kExtMathLog2, "log2"));
+    ObjSet(math, a, "log10", 5, NativeFnVal(I, kExtMathLog10, "log10"));
+    ObjSet(math, a, "cbrt", 4, NativeFnVal(I, kExtMathCbrt, "cbrt"));
+    ObjSet(math, a, "PI", 2, JsValue::Float(Sf32{0x40490FDBu}));
+    ObjSet(math, a, "E", 1, JsValue::Float(Sf32{0x402DF854u}));
     EnvDefine(g, a, "Math", 4, JsValue::Obj(math));
 
     // Date — the callable global (new Date() / Date()) is the native ctor
@@ -870,6 +940,8 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
                 return NativeFnVal(I, kExtArrFindLastIndex, "findLastIndex");
             if (NameEq(key, keyLen, "sort"))
                 return NativeFnVal(I, kExtArrSort, "sort");
+            if (NameEq(key, keyLen, "splice"))
+                return NativeFnVal(I, kExtArrSplice, "splice");
             if (NameEq(key, keyLen, "toString"))
                 return NativeFnVal(I, kArrJoin, "toString");
             if (NameEq(key, keyLen, "valueOf"))
@@ -894,6 +966,15 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
             }
             return pr->value;
         };
+        // Arrays, dates and regexes have no prototype object of their own to hold
+        // `constructor`; without this they would all claim to be `Object`.
+        const char* ctorName = o->isArray ? "Array" : (o->isDate ? "Date" : (o->regexp ? "RegExp" : nullptr));
+        if (ctorName && NameEq(key, keyLen, "constructor") && !ObjFindOwn(o, key, keyLen))
+        {
+            JsValue ctor = JsValue::Undefined();
+            EnvGet(I.global, ctorName, StrLenU32(ctorName), ctor);
+            return ctor;
+        }
         for (const JsObject* cur = o; cur; cur = cur->proto)
             if (const Prop* pr = ObjFindOwn(cur, key, keyLen))
                 return readProp(pr);
@@ -5228,8 +5309,10 @@ JsObject* FunctionPrototypeObject(Interp& I, JsFunction* fn)
         return nullptr;
     if (fn->nativeId == kExtPromiseCtor)
         return I.promiseProto;
+    if (fn->nativeId == kExtObjectCtor)
+        return I.objectProto;
     if (fn->nativeId == kErrorCtor || fn->nativeId == kTypeErrorCtor || fn->nativeId == kRangeErrorCtor ||
-        fn->nativeId == kExtSyntaxErrorCtor)
+        fn->nativeId == kExtSyntaxErrorCtor || fn->nativeId == kExtUriErrorCtor)
         return I.errorProto;
     if (fn->nativeId != 0 || !fn->node || fn->node->kind == Ast::Arrow || fn->fnKind == kFnMethod)
         return nullptr;
@@ -5588,22 +5671,6 @@ Result<bool> HasPropertyOp(Interp& I, const JsValue& obj, const JsValue& key)
 
 Result<bool> InstanceOfOp(Interp& I, const JsValue& v, const JsValue& ctor)
 {
-    // The global `Object` is a namespace object here, not a function.
-    if (ctor.type == JsType::Object && ctor.as.obj)
-    {
-        JsValue pv{};
-        if (ObjGet(ctor.as.obj, "prototype", 9, pv) && pv.type == JsType::Object && pv.as.obj == I.objectProto)
-        {
-            if (v.type == JsType::Function)
-                return true;
-            if (v.type != JsType::Object || !v.as.obj)
-                return false;
-            for (const JsObject* cur = v.as.obj; cur; cur = cur->proto)
-                if (cur == I.objectProto || (!cur->proto && !cur->nullProto))
-                    return true;
-            return false;
-        }
-    }
     if (ctor.type != JsType::Function || !ctor.as.fn)
     {
         Result<JsValue> te = ThrowTypeError(I, "Right-hand side of 'instanceof' is not callable");
@@ -5612,9 +5679,22 @@ Result<bool> InstanceOfOp(Interp& I, const JsValue& v, const JsValue& ctor)
     JsFunction* fn = ctor.as.fn;
     for (u32 guard = 0; fn->fnKind == kFnBound && fn->nativeCtx && guard < 16; ++guard)
         fn = static_cast<const JsBoundFn*>(fn->nativeCtx)->target;
+    const bool isObjectCtor = fn->nativeId == kExtObjectCtor;
+    if (v.type == JsType::Function)
+        return isObjectCtor;
     if (v.type != JsType::Object || !v.as.obj)
         return false;
     const JsObject* o = v.as.obj;
+    if (isObjectCtor)
+    {
+        // Built-in objects without a prototype link inherit Object.prototype.
+        for (const JsObject* cur = o; cur; cur = cur->proto)
+            if (cur != o && cur == I.objectProto)
+                return true;
+            else if (!cur->proto && !cur->nullProto && cur != I.objectProto)
+                return true;
+        return false;
+    }
     switch (fn->nativeId)
     {
     case kArrCtor:
@@ -5626,6 +5706,7 @@ Result<bool> InstanceOfOp(Interp& I, const JsValue& v, const JsValue& ctor)
     case kTypeErrorCtor:
     case kRangeErrorCtor:
     case kExtSyntaxErrorCtor:
+    case kExtUriErrorCtor:
     {
         bool inherits = false;
         for (const JsObject* cur = o; cur && !inherits; cur = cur->proto)
@@ -5633,9 +5714,10 @@ Result<bool> InstanceOfOp(Interp& I, const JsValue& v, const JsValue& ctor)
         if (!inherits)
             return false;
         JS_TRY_ASSIGN(JsValue nm, GetMember(I, v, "name", 4));
-        const char* want = fn->nativeId == kTypeErrorCtor    ? "TypeError"
-                           : fn->nativeId == kRangeErrorCtor ? "RangeError"
-                                                             : "SyntaxError";
+        const char* want = fn->nativeId == kTypeErrorCtor     ? "TypeError"
+                           : fn->nativeId == kRangeErrorCtor  ? "RangeError"
+                           : fn->nativeId == kExtUriErrorCtor ? "URIError"
+                                                              : "SyntaxError";
         return nm.type == JsType::String && nm.as.str && NameEq(nm.as.str->data, nm.as.str->len, want);
     }
     default:
@@ -6447,6 +6529,7 @@ static Result<JsValue> Es6Native(Interp& I, u16 id, const JsValue& recv, const J
     case kExtStrRaw:
         return StrRaw(I, args, argc);
     case kExtSyntaxErrorCtor:
+    case kExtUriErrorCtor:
     {
         const char* emsg = "";
         if (argc >= 1 && args[0].type != JsType::Undefined)
@@ -6454,13 +6537,463 @@ static Result<JsValue> Es6Native(Interp& I, u16 id, const JsValue& recv, const J
             JS_TRY_ASSIGN(JsString * ms, ToJsStringResult(I, args[0]));
             emsg = ms->data;
         }
-        JsValue err = MakeErrorObject(I, "SyntaxError", emsg);
+        JsValue err = MakeErrorObject(I, id == kExtUriErrorCtor ? "URIError" : "SyntaxError", emsg);
         if (err.type != JsType::Object)
             return Err{ErrorCode::OutOfMemory};
         return err;
     }
     default:
         return ObjectApi(I, id, recv, args, argc);
+    }
+}
+
+// ----------------------- core globals -----------------------
+
+// `new Number(5)` and friends give the primitive.
+// GAP: no String / Number / Boolean wrapper objects -- revisit when a page
+// needs `typeof new String('') === 'object'`.
+static Result<JsValue> StringCall(Interp& I, const JsValue* args, u32 argc)
+{
+    if (argc == 0)
+        return MakeStrVal(I.arena, "", 0);
+    if (args[0].type != JsType::Symbol || !args[0].as.sym)
+    {
+        JS_TRY_ASSIGN(JsString * s, ToJsStringResult(I, args[0]));
+        return JsValue::Str(s);
+    }
+    // String(symbol) is the one conversion of a symbol that does not throw.
+    const JsSymbol* sym = args[0].as.sym;
+    char* buf = static_cast<char*>(I.arena.Alloc(static_cast<u64>(sym->descLen) + 8u, 1));
+    if (!buf)
+        return Err{ErrorCode::OutOfMemory};
+    u32 n = 0;
+    for (const char* p = "Symbol("; *p; ++p)
+        buf[n++] = *p;
+    for (u32 i = 0; i < sym->descLen; ++i)
+        buf[n++] = sym->desc[i];
+    buf[n++] = ')';
+    return MakeStrVal(I.arena, buf, n);
+}
+
+// The exact integer value of a number, if it has one that fits in 2^53.
+static bool ExactInt(const JsValue& v, i64& out)
+{
+    constexpr i64 kMax = 1LL << 53;
+    if (v.as.num.isInt)
+    {
+        out = v.as.num.ival;
+        return out >= -kMax && out <= kMax;
+    }
+    const Sf32 f = v.as.num.fval;
+    if (Sf32IsZero(f))
+    {
+        out = 0;
+        return true;
+    }
+    const i32 shift = static_cast<i32>((f.bits >> 23) & 0xFFu) - 150; // value = mant * 2^shift
+    const u64 mant = (f.bits & 0x7FFFFFu) | 0x800000u;
+    u64 mag = 0;
+    if (shift >= 0 && shift < 30)
+        mag = mant << shift;
+    else if (shift < 0 && shift > -24 && (mant & ((1ULL << -shift) - 1ULL)) == 0)
+        mag = mant >> -shift;
+    else
+        return false; // a fraction, an infinity, NaN, or too large
+    out = Sf32IsNegative(f) ? -static_cast<i64>(mag) : static_cast<i64>(mag);
+    return true;
+}
+
+static bool IsIntegral(const JsValue& v)
+{
+    if (v.type != JsType::Number)
+        return false;
+    if (v.as.num.isInt)
+        return true;
+    const Sf32 f = v.as.num.fval;
+    return !Sf32IsNaN(f) && !Sf32IsInf(f) && Sf32Equal(f, Sf32Floor(f));
+}
+
+static JsValue MathTrunc(const JsValue& v)
+{
+    if (IsIntegral(v))
+        return v;
+    const Sf32 f = v.as.num.fval;
+    if (Sf32IsNaN(f) || Sf32IsInf(f))
+        return v;
+    const i64 mag = Sf32ToI32(Sf32Floor(Sf32Abs(f))); // a fraction implies |f| < 2^23
+    return JsValue::Int(Sf32IsNegative(f) ? -mag : mag);
+}
+
+// Largest r with r^n <= v (n = 2 or 3).
+static u64 IntRoot(u64 v, u32 n)
+{
+    u64 lo = 0;
+    u64 hi = n == 2 ? 0xFFFFFFFFULL : 2097151ULL; // hi^n fits in 64 bits
+    while (lo < hi)
+    {
+        const u64 mid = lo + (hi - lo + 1) / 2;
+        const u64 p = n == 2 ? mid * mid : mid * mid * mid;
+        if (p <= v)
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    return lo;
+}
+
+static Result<JsValue> MathHypot(Interp& I, const JsValue* args, u32 argc)
+{
+    // Integers first: 3,4 must give exactly 5.
+    u64 sum = 0;
+    bool exact = true;
+    Sf32 largest = Sf32Zero();
+    bool nan = false;
+    for (u32 i = 0; i < argc; ++i)
+    {
+        JS_TRY_ASSIGN(const JsValue v, ToNumber(I, args[i]));
+        i64 n = 0;
+        exact = exact && ExactInt(v, n) && n > -(1LL << 26) && n < (1LL << 26) && sum < (1ULL << 53);
+        if (exact)
+            sum += static_cast<u64>(n * n);
+        const Sf32 mag = Sf32Abs(NumberToSf32(v));
+        if (Sf32IsInf(mag))
+            return JsValue::Float(mag); // even beside a NaN
+        nan = nan || Sf32IsNaN(mag);
+        if (Sf32LessThan(largest, mag))
+            largest = mag;
+    }
+    if (nan)
+        return JsValue::Float(Sf32QNaN());
+    if (exact)
+    {
+        const u64 root = IntRoot(sum, 2);
+        if (root * root == sum)
+            return JsValue::Int(static_cast<i64>(root));
+    }
+    if (Sf32IsZero(largest))
+        return JsValue::Int(0);
+    // Scaled by the largest argument so that no square overflows.
+    Sf32 total = Sf32Zero();
+    for (u32 i = 0; i < argc; ++i)
+    {
+        JS_TRY_ASSIGN(const JsValue v, ToNumber(I, args[i]));
+        const Sf32 q = Sf32Div(NumberToSf32(v), largest);
+        total = Sf32Add(total, Sf32Mul(q, q));
+    }
+    return JsValue::Float(Sf32Mul(largest, Sf32Sqrt(total)));
+}
+
+// log2 / log10 with an exact answer for the exact powers.
+static JsValue MathLogBase(const JsValue& v, u32 base)
+{
+    i64 n = 0;
+    if (ExactInt(v, n) && n > 0)
+    {
+        i64 power = 0;
+        while (n % static_cast<i64>(base) == 0)
+        {
+            n /= static_cast<i64>(base);
+            ++power;
+        }
+        if (n == 1)
+            return JsValue::Int(power);
+    }
+    const Sf32 f = NumberToSf32(v);
+    const u32 biased = (f.bits >> 23) & 0xFFu;
+    if (base == 2 && !Sf32IsNegative(f) && (f.bits & 0x7FFFFFu) == 0 && biased != 0 && biased != 0xFFu)
+        return JsValue::Int(static_cast<i64>(biased) - 127); // 0.5, 0.25, ...
+    return JsValue::Float(Sf32Div(Sf32Log(f), Sf32Log(Sf32FromU32(base))));
+}
+
+static JsValue MathCbrt(const JsValue& v)
+{
+    i64 n = 0;
+    if (ExactInt(v, n))
+    {
+        const u64 mag = static_cast<u64>(n < 0 ? -n : n);
+        const i64 root = static_cast<i64>(IntRoot(mag, 3));
+        if (static_cast<u64>(root * root * root) == mag)
+            return JsValue::Int(n < 0 ? -root : root);
+    }
+    const Sf32 f = NumberToSf32(v);
+    if (Sf32IsNaN(f) || Sf32IsInf(f))
+        return JsValue::Float(f);
+    const Sf32 root = Sf32Pow(Sf32Abs(f), Sf32Div(Sf32One(), Sf32FromU32(3)));
+    return JsValue::Float(Sf32IsNegative(f) ? Sf32Neg(root) : root);
+}
+
+static bool IsOneOf(char c, const char* set)
+{
+    for (; *set; ++set)
+        if (*set == c)
+            return true;
+    return false;
+}
+
+static constexpr char kUriReserved[] = ";/?:@&=+$,#";
+
+static Result<JsValue> UriError(Interp& I)
+{
+    return ThrowError(I, "URIError", "URI malformed");
+}
+
+// A string value over an arena buffer the caller filled.
+static Result<JsValue> OwnedStr(Interp& I, char* buf, u32 len)
+{
+    JsString* s = I.arena.New<JsString>();
+    if (!s)
+        return Err{ErrorCode::OutOfMemory};
+    buf[len] = '\0';
+    s->data = buf;
+    s->len = len;
+    return JsValue::Str(s);
+}
+
+// ECMA-262 19.2.6.5 Encode. `component` also escapes the reserved characters.
+static Result<JsValue> UriEncode(Interp& I, const JsValue& v, bool component)
+{
+    JS_TRY_ASSIGN(const JsString* s, ToJsStringResult(I, v));
+    const auto stays = [component](char c)
+    {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || IsOneOf(c, "-_.!~*'()") ||
+               (!component && IsOneOf(c, kUriReserved));
+    };
+    u64 need = 0;
+    for (u32 i = 0; i < s->len; ++i)
+    {
+        // Strings are WTF-8: ED A0..BF starts a surrogate without its partner.
+        if (static_cast<u8>(s->data[i]) == 0xEDu && i + 1u < s->len && static_cast<u8>(s->data[i + 1u]) >= 0xA0u)
+            return UriError(I);
+        need += stays(s->data[i]) ? 1u : 3u;
+    }
+    if (need >= 0xFFFFFFFFULL)
+        return Err{ErrorCode::OutOfMemory};
+    char* out = static_cast<char*>(I.arena.Alloc(need + 1u, 1));
+    if (!out)
+        return Err{ErrorCode::OutOfMemory};
+    u32 n = 0;
+    for (u32 i = 0; i < s->len; ++i)
+    {
+        const char c = s->data[i];
+        if (stays(c))
+        {
+            out[n++] = c;
+            continue;
+        }
+        constexpr char kHex[] = "0123456789ABCDEF";
+        out[n++] = '%';
+        out[n++] = kHex[static_cast<u8>(c) >> 4];
+        out[n++] = kHex[static_cast<u8>(c) & 15u];
+    }
+    return OwnedStr(I, out, n);
+}
+
+// The byte of a `%XX` at data[at], or -1.
+static i32 PercentByte(const JsString* s, u32 at)
+{
+    if (at + 2u >= s->len || s->data[at] != '%')
+        return -1;
+    i32 v = 0;
+    for (u32 i = 1; i <= 2; ++i)
+    {
+        const char c = s->data[at + i];
+        i32 d = 0;
+        if (c >= '0' && c <= '9')
+            d = c - '0';
+        else if (c >= 'a' && c <= 'f')
+            d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F')
+            d = c - 'A' + 10;
+        else
+            return -1;
+        v = v * 16 + d;
+    }
+    return v;
+}
+
+// ECMA-262 19.2.6.6 Decode. The escaped bytes must be valid UTF-8: no overlong
+// form, no surrogate, nothing above U+10FFFF. decodeURI keeps the escape of a
+// reserved character.
+static Result<JsValue> UriDecode(Interp& I, const JsValue& v, bool component)
+{
+    JS_TRY_ASSIGN(const JsString* s, ToJsStringResult(I, v));
+    char* out = static_cast<char*>(I.arena.Alloc(static_cast<u64>(s->len) + 1u, 1));
+    if (!out)
+        return Err{ErrorCode::OutOfMemory};
+    u32 n = 0;
+    u32 i = 0;
+    while (i < s->len)
+    {
+        if (s->data[i] != '%')
+        {
+            out[n++] = s->data[i++];
+            continue;
+        }
+        const i32 lead = PercentByte(s, i);
+        if (lead < 0)
+            return UriError(I);
+        if (lead < 0x80)
+        {
+            const char c = static_cast<char>(lead);
+            if (!component && IsOneOf(c, kUriReserved))
+            {
+                for (u32 k = 0; k < 3; ++k)
+                    out[n++] = s->data[i + k];
+            }
+            else
+            {
+                out[n++] = c;
+            }
+            i += 3u;
+            continue;
+        }
+        const u32 count = lead >= 0xF0 ? 4u : (lead >= 0xE0 ? 3u : 2u);
+        if (lead < 0xC2 || lead > 0xF4)
+            return UriError(I);
+        for (u32 k = 0; k < count; ++k)
+        {
+            const i32 b = PercentByte(s, i);
+            // The second byte's range rules out overlong forms and surrogates.
+            i32 lo = k == 0 ? lead : 0x80;
+            i32 hi = k == 0 ? lead : 0xBF;
+            if (k == 1 && lead == 0xE0)
+                lo = 0xA0;
+            else if (k == 1 && lead == 0xED)
+                hi = 0x9F;
+            else if (k == 1 && lead == 0xF0)
+                lo = 0x90;
+            else if (k == 1 && lead == 0xF4)
+                hi = 0x8F;
+            if (b < lo || b > hi)
+                return UriError(I);
+            out[n++] = static_cast<char>(b);
+            i += 3u;
+        }
+    }
+    return OwnedStr(I, out, n);
+}
+
+static Result<JsValue> ArrSplice(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
+{
+    bool startHigh = false;
+    bool startLow = false;
+    JS_TRY_ASSIGN(const i64 start, ToIntResult(I, ArgOr(args, argc, 0), startHigh, startLow));
+    bool countHigh = false;
+    bool countLow = false;
+    JS_TRY_ASSIGN(const i64 count, ToIntResult(I, ArgOr(args, argc, 1), countHigh, countLow));
+    // Both conversions can run page code, so the array is read only from here on.
+    JsObject* arr = recv.as.obj;
+    if (arr->frozen)
+        return ThrowTypeError(I, "Cannot modify a frozen array");
+    const i64 len = static_cast<i64>(arr->length);
+    i64 at = start < 0 ? len + start : start;
+    if (startLow || at < 0)
+        at = 0;
+    if (startHigh || at > len)
+        at = len;
+    i64 remove = 0;
+    if (argc == 1 || countHigh || count > len - at)
+        remove = len - at;
+    else if (argc > 1 && !countLow && count > 0)
+        remove = count;
+    if (argc == 0)
+        remove = 0;
+    const i64 insert = argc > 2 ? static_cast<i64>(argc) - 2 : 0;
+
+    JsObject* out = ObjNew(I.arena, true);
+    if (!out)
+        return Err{ErrorCode::OutOfMemory};
+    for (i64 k = 0; k < remove; ++k)
+        if (!ArrPush(out, I.arena, arr->elems[at + k]))
+            return Err{ErrorCode::OutOfMemory};
+    if (remove == 0 && insert == 0)
+        return JsValue::Obj(out);
+
+    for (i64 k = remove; k < insert; ++k)
+        if (!ArrPush(arr, I.arena, JsValue::Undefined()))
+            return Err{ErrorCode::OutOfMemory};
+    I.arena.NoteMutation(arr); // DP-13: stores the caller's values directly
+    if (insert > remove)
+    {
+        for (i64 k = len; k > at + remove; --k)
+            arr->elems[k - 1 + insert - remove] = arr->elems[k - 1];
+    }
+    else if (insert < remove)
+    {
+        for (i64 k = at + remove; k < len; ++k)
+            arr->elems[k + insert - remove] = arr->elems[k];
+        for (i64 k = len + insert - remove; k < len; ++k)
+            arr->elems[k] = JsValue::Undefined();
+        arr->length = static_cast<u32>(len + insert - remove);
+    }
+    for (i64 k = 0; k < insert; ++k)
+        arr->elems[at + k] = args[k + 2];
+    return JsValue::Obj(out);
+}
+
+static Result<JsValue> CallCoreGlobal(Interp& I, u16 id, const JsValue& recv, const JsValue* args, u32 argc)
+{
+    const JsValue a0 = ArgOr(args, argc, 0);
+    switch (id)
+    {
+    case kExtArrSplice:
+        return ArrSplice(I, recv, args, argc);
+    case kExtObjectCtor:
+    {
+        // GAP: a primitive argument comes back unwrapped, see StringCall.
+        if (a0.type != JsType::Undefined && a0.type != JsType::Null)
+            return a0;
+        JsObject* o = NewPlainObject(I);
+        if (!o)
+            return Err{ErrorCode::OutOfMemory};
+        return JsValue::Obj(o);
+    }
+    case kExtStringCtor:
+        return StringCall(I, args, argc);
+    case kExtNumberCtor:
+        return argc == 0 ? Result<JsValue>{JsValue::Int(0)} : ToNumber(I, a0);
+    case kExtBooleanCtor:
+        return JsValue::Bool(ToBoolean(a0));
+    case kExtEncodeUri:
+    case kExtEncodeUriComponent:
+        return UriEncode(I, a0, id == kExtEncodeUriComponent);
+    case kExtDecodeUri:
+    case kExtDecodeUriComponent:
+        return UriDecode(I, a0, id == kExtDecodeUriComponent);
+    // The Number predicates convert nothing: anything but a number is false.
+    case kExtNumIsInteger:
+        return JsValue::Bool(IsIntegral(a0));
+    case kExtNumIsSafeInteger:
+    {
+        i64 n = 0;
+        return JsValue::Bool(IsIntegral(a0) && ExactInt(a0, n) && n > -(1LL << 53) && n < (1LL << 53));
+    }
+    case kExtNumIsFinite:
+        return JsValue::Bool(a0.type == JsType::Number &&
+                             (a0.as.num.isInt || (!Sf32IsNaN(a0.as.num.fval) && !Sf32IsInf(a0.as.num.fval))));
+    case kExtNumIsNaN:
+        return JsValue::Bool(a0.type == JsType::Number && NumIsNaN(a0));
+    case kExtMathHypot:
+        return MathHypot(I, args, argc);
+    default:
+        break;
+    }
+    JS_TRY_ASSIGN(const JsValue num, ToNumber(I, a0));
+    switch (id)
+    {
+    case kExtMathTrunc:
+        return MathTrunc(num);
+    case kExtMathSign:
+    {
+        const int cmp = NumCompare(num, JsValue::Int(0));
+        return cmp == 2 || cmp == 0 ? num : JsValue::Int(cmp > 0 ? 1 : -1); // NaN and -0 stay
+    }
+    case kExtMathLog2:
+        return MathLogBase(num, 2);
+    case kExtMathLog10:
+        return MathLogBase(num, 10);
+    default: // kExtMathCbrt, the last id of the range
+        return MathCbrt(num);
     }
 }
 
@@ -6482,7 +7015,7 @@ static inline bool IsStringReceiverNative(u16 id)
 }
 static inline bool IsArrayReceiverNative(u16 id)
 {
-    return (id >= kArrPush && id <= kArrReduce) || (id >= kExtArrAt && id <= kExtArrSort);
+    return (id >= kArrPush && id <= kArrReduce) || (id >= kExtArrAt && id <= kExtArrSplice);
 }
 
 Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue* args, u32 argc)
@@ -6510,6 +7043,8 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
          id == kExtArrSort) &&
         recv.as.obj->frozen)
         return ThrowTypeError(I, "Cannot modify a frozen array");
+    if (id == kExtArrSplice || (id >= kExtCoreFirst && id <= kExtCoreLast))
+        return CallCoreGlobal(I, id, recv, args, argc);
     switch (id)
     {
     case kConsoleLog:
