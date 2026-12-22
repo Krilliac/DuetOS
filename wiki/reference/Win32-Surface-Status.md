@@ -1364,15 +1364,12 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
 - `SetTokenInformation` — STUB (fail-closed). Returns `FALSE` +
   `ERROR_NOT_SUPPORTED`; process authority is immutable through the
   Win32 facade.
-- `ConvertStringSecurityDescriptorToSecurityDescriptorW` — STUB
-  (fail-closed). Returns `FALSE` + `ERROR_NOT_SUPPORTED` with
-  `*SecurityDescriptor = NULL` (invalid parameters/revision return
-  `ERROR_INVALID_PARAMETER`) instead of allocating an empty NULL-DACL
-  `SECURITY_DESCRIPTOR`.
-- `SetEntriesInAclW` — STUB. Returns `ERROR_NOT_SUPPORTED` and a
-  NULL ACL. Deliberately the loud answer: a caller that checks the
-  return value learns its ACL was not built, rather than attaching
-  an empty ACL it believes carries its entries.
+- `ConvertStringSecurityDescriptorToSecurityDescriptorW` / `A` — REAL.
+  Parses SDDL through `userland/libs/common/duet_security_acl.h`. SID
+  codes with a fixed SID are accepted (`LA` / `LG` on the local machine
+  SID); domain-group codes are refused, as there is no domain.
+- `SetEntriesInAclW` — REAL. Builds the merged ACL through the same
+  header.
 - `RegNotifyChangeKeyValue` — REAL. Wired to `SYS_REGISTRY`
   `kOpNotifyChangeKey` (`12`), supporting both asynchronous `KEvent`
   signalling (`fAsynchronous = TRUE`) and synchronous waiting

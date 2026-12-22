@@ -1360,6 +1360,7 @@ void test_sddl_fixed_sid_aliases()
     uint32_t err = 0;
     void* ace_sd = nullptr;
     EXPECT_TRUE(duet_sec_sddl_to_sd_a("D:(A;;GA;;;AC)", DUET_SDDL_REVISION_1, &ace_sd, nullptr, &kHostSecOps, &err));
+    HostSecFree(ace_sd);
     for (const Alias& a : kAliases)
     {
         const std::string by_code = std::string("O:") + a.code;
@@ -1376,6 +1377,7 @@ void test_sddl_fixed_sid_aliases()
         if (!parsed)
         {
             std::fprintf(stderr, "  alias %s refused\n", a.code);
+            HostSecFree(sd_sid);
             continue;
         }
         EXPECT_EQ(code_size, sid_size);
@@ -1385,6 +1387,9 @@ void test_sddl_fixed_sid_aliases()
         EXPECT_TRUE(duet_sec_sd_to_sddl_a(sd_code, DUET_SDDL_REVISION_1, DUET_OWNER_SECURITY_INFORMATION, &text,
                                           &text_len, &kHostSecOps, &err));
         EXPECT_TRUE(text != nullptr && by_code == text);
+        HostSecFree(text);
+        HostSecFree(sd_code);
+        HostSecFree(sd_sid);
     }
     // Domain groups stay refused: there is no domain to take a SID from.
     for (const char* code : {"O:DA", "O:DU", "O:DG", "O:EA", "O:QQ"})
