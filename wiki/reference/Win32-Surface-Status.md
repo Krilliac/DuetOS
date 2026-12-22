@@ -4093,36 +4093,15 @@ slowly closes the gap with real Windows.
 
 The kernel preloads a parallel set of i386 (PE32, Machine=0x014C,
 OptHdrMagic=0x10B) DLLs into every PE32 process's address space.
-They are companions to the 44 PE32+ (x86_64) DLLs listed in section
-1; the file basenames inside the build tree differ
+They are companions to the PE32+ (x86_64) DLLs; the file basenames inside the build tree differ
 (`<dll>_32.dll` source, `<dll>.dll` output, set via
 `/out:` basename so the Export Directory's Name field matches the
 i386 importer's descriptor). Sources live in
 `userland/libs/<dll>_32/`.
 
-Today's i386 surface (539 exports, 13 DLLs) — counted from the
-`.def` EXPORTS sections, not estimated:
-
-| DLL          | Exports | Source                                |
-|--------------|---------|---------------------------------------|
-| kernel32     | 121     | `userland/libs/kernel32_32/`         |
-| msvcrt       | 80      | `userland/libs/msvcrt_32/`           |
-| user32       | 155     | `userland/libs/user32_32/`           |
-| gdi32        | 47      | `userland/libs/gdi32_32/`            |
-| advapi32     | 71      | `userland/libs/advapi32_32/`         |
-| comctl32     | 5       | `userland/libs/comctl32_32/`         |
-| comdlg32     | 1       | `userland/libs/comdlg32_32/`         |
-| crypt32      | 10      | `userland/libs/crypt32_32/`          |
-| iphlpapi     | 4       | `userland/libs/iphlpapi_32/`         |
-| shell32      | 2       | `userland/libs/shell32_32/`          |
-| shlwapi      | 1       | `userland/libs/shlwapi_32/`          |
-| ws2_32       | 41      | `userland/libs/ws2_32_32/`           |
-| bcrypt       | 1       | `userland/libs/bcrypt_32/`           |
-
-The set was sized to cover NetSurf 3.11's 446-import surface; the
-function-level audit lives in the git log entry for that slice.
-
-Most exports are safe-ignore stubs. The non-trivial real
+The i386 preload table (`kPreloadTablePe32` in
+`kernel/proc/spawn.cpp`) has 24 entries, and the `.def` files under
+`userland/libs/*_32/` list about 1,500 exports. The non-trivial real
 implementations:
 
 - `ws2_32_32` drives the kernel socket pool via SYS_SOCKET_OP
@@ -4139,9 +4118,10 @@ implementations:
   to its CRT): `OutputDebugStringA` (→ debug sink),
   `GetVersionExA` (XP/NT), `Tls{Alloc,Free,GetValue,SetValue}`,
   `GetACP`/`GetOEMCP`/`GetCPInfo`/`IsValidCodePage`,
-  `HeapCreate`/`HeapDestroy` (alias the process heap),
-  `GetEnvironmentVariableA`, `GetModuleFileNameA`,
-  `VirtualQuery` (synthetic MBI), `FlushInstructionCache`.
+  `HeapCreate`/`HeapDestroy` (a growable user-mode heap, with the
+  process heap as fallback), `GetEnvironmentVariableA`,
+  `GetModuleFileNameA`, `VirtualQuery` (reports the real mappings),
+  `FlushInstructionCache`.
   Same slice fixed `GetModuleHandleA`, which had been wired to
   the wrong syscall (79 = SYS_WIN_SET_CURSOR instead of 172 =
   SYS_DLL_BASE_BY_NAME) and returned a garbage base — it now
@@ -4173,7 +4153,9 @@ implementations:
   `SYS_HEAP_ALLOC`/`FREE` pair, because only HEAPEX carries the heap
   handle the static MSVC CRT allocates through. `HeapSize` (was a
   hardcoded 0) and `HeapReAlloc` (allocated fresh and **did not copy**,
-  silently losing data on every CRT realloc) are real now too.
+  silently losing data on every CRT realloc) are real now too. GAP:
+  on the process heap, `HeapReAlloc` with `HEAP_ZERO_MEMORY` does not
+  zero the grown tail.
 
   Guarded by the `win32_syscall_numbers` hosted CTest — see below.
 - `kernel32_32` **file I/O is REAL** (added 2026-07-26, the next
@@ -4187,15 +4169,13 @@ implementations:
   `WriteFile` routes opaque kernel file handles (low tag 0x100..0x10F,
   generation bits 12..30) to
   SYS_FILE_WRITE (43) and `GetFileType` reports FILE_TYPE_DISK for
-  them. `CreateFile*` honours `dwCreationDisposition` against the
-  two primitives the kernel provides, which is more than the 64-bit
-  `CreateFileW` does today (it ignores the disposition and always
-  opens). Same slice fixed `CloseHandle`, which dispatched syscall
+  them. `CreateFile*` honours `dwCreationDisposition`, truncation
+  included. Same slice fixed `CloseHandle`, which dispatched syscall
   4 — SYS_STAT, not SYS_CLOSE (there is no SYS_CLOSE) — so every
   close stat'ed a wild pointer, returned FALSE, and leaked the
   handle slot until process exit; it is SYS_FILE_CLOSE (22) now.
-  Per-entry-point GAPs (truncation, 64-bit offsets, overlapped
-  I/O, UTF-16 transcode) are listed below and marked in-source.
+  Per-entry-point limits (overlapped I/O, UTF-16 paths) are listed
+  below.
 - `user32_32` and `gdi32_32` are **REAL** as of 2026-07-28 — the
   USER32 rung of the PE32 ladder. Before that slice, every export in
   both files returned a constant and **neither file issued a single
@@ -4223,10 +4203,8 @@ implementations:
   `BitBlt`, `StretchBlt`, and `CreateFont*` (wired onto kernel GDI
   syscalls `106..123`, `214`, `215`, `225` and `SYS_VIRTUAL_*`, with
   `user32_32`'s `DestroyIcon` freeing kernel `kGdiTagBitmap` handles
-  via `SYS_GDI_DELETE_OBJECT`). The remaining GDI32 STUBs — `Arc`,
-  `GetPixel`, `SetTextAlign`, `SetMapMode`, `GetObjectA/W`,
-  `CreateRectRgnIndirect`, and custom cursor destruction — are marked
-  in-source.
+  via `SYS_GDI_DELETE_OBJECT`). Custom cursor destruction remains a
+  STUB.
 
   Three i386-specific traps this port had to get right, each a
   silent-corruption bug if missed:
@@ -4278,15 +4256,6 @@ implementations:
   inside `DoSetValue` / `DoDeleteValue`, so a sandboxed PE32 gets
   ERROR_ACCESS_DENIED rather than a silent write.
 
-  Note this deliberately does NOT follow the PE32+
-  `userland/libs/advapi32/advapi32.c`, which carries a private static
-  registry that `kernel/subsystems/win32/registry.cpp` is kept in sync
-  with by hand. CLAUDE.md's "one source of truth per resource" rule
-  and the kernel tree's extra capabilities (mutability, persistence,
-  cap-gating) both argue for the syscall; growing a third copy of the
-  tree would have been the wrong direction. Unifying the 64-bit
-  sibling onto SYS_REGISTRY is the obvious follow-on.
-
   Three limits, all marked in-source:
 
   1. **The kernel stores REG_SZ as NARROW ASCII** (`kRegKeys` spells
@@ -4319,8 +4288,8 @@ implementations:
   `__stdcall` 32-bit COM vtables with a 16-slot in-process class table
   (retaining `AddRef`/`Release` on registered factories) plus
   `HKCR\CLSID\{...}\InprocServer32` fallback over `SYS_REGISTRY (130)`
-  + `DllGetClassObject` (`GAP:` `REGCLS_SINGLEUSE` behaves as
-  `MULTIPLEUSE` and `REGCLS_SUSPENDED` is not honoured). Verified by
+  + `DllGetClassObject`. `REGCLS_SINGLEUSE` and `REGCLS_SUSPENDED`
+  are honoured. Verified by
   `tests/host/test_wow64_parity.cpp` and `pe32_smoke`.
 
   An i386 codegen trap is pinned in the source and is worth knowing
@@ -4342,16 +4311,12 @@ implementations:
   only directions it can move authority are "no change" and "less".
   `LookupPrivilegeValue` is a real name-to-LUID table whose values are
   the same ones `token_syscall.cpp`'s `LuidLowToCap` switches on.
-  (The PE32+ sibling's `AdjustTokenPrivileges` returns TRUE without
-  calling anything, and its `LookupPrivilegeValueW` returns LUID 1 for
-  every name; the 32-bit pair is the more honest of the two.)
 
-  Everything that would REPORT authority answers in the direction that
-  cannot be parlayed into any: `GetTokenInformation` fails closed
-  (`FALSE` + `ERROR_NOT_SUPPORTED`) on `TokenIntegrityLevel` and
-  unimplemented info classes while reporting not-elevated /
-  `TokenElevationTypeDefault` on elevation queries, and
-  `CheckTokenMembership` always reports not a member.
+  Token queries describe a synthetic, non-elevated, medium-integrity
+  token that is not read from the kernel capability set:
+  `GetTokenInformation` answers the classes listed under
+  `advapi32.dll` in §1 (others fail `ERROR_NOT_SUPPORTED`), and
+  `CheckTokenMembership` evaluates membership against that token.
   `OpenProcessToken` / `OpenThreadToken` fail closed with
   `ERROR_NOT_SUPPORTED` for non-self handles and hand back the same
   `0x1000` pseudo-token sentinel the 64-bit sibling uses for self. The SID and ACL builders
@@ -4360,10 +4325,10 @@ implementations:
   exact structure work on caller memory — nothing in DuetOS consumes a
   SID or an ACL to grant authority, so building one is a data
   operation, not a privilege operation. ETW (`EventRegister` /
-  `EventWriteTransfer` / …) succeeds and drops every event; there is
-  no trace sink.
+  `EventWriteTransfer` / …) records events in an in-process ring;
+  there is no system trace sink.
 - `user32_32` grew the **computation + window-query tier** in the same
-  2026-07-28 batch (155 exports, up from 87). Real: the `Char*`
+  2026-07-28 batch. Real: the `Char*`
   family, the whole RECT algebra (`PtInRect`, `IntersectRect`,
   `UnionRect`, …), `GetSysColor` / `GetSysColorBrush`, `IsWindow`,
   `GetWindow` (→ SYS_WIN_GET_RELATED), `FindWindowA/W` (→
@@ -4372,16 +4337,15 @@ implementations:
   `CreateWindowEx` now installs the real parent link instead of
   discarding its `hWndParent`.
 
-  `GetWindowText` / `GetClassName` / `GetDlgItem` are backed by a new
-  per-window record table, because the compositor stores a title but
-  exposes no read-back op and has no class concept at all. The table
+  `GetWindowText` reads the title from the kernel, which stores up to
+  63 bytes. `GetClassName` / `GetDlgItem` are backed by a per-window
+  record table, because the compositor has no class concept. The table
   also records a child's control id — `CreateWindowEx`'s `hMenu`
   argument under WS_CHILD — which makes the **dialog ITEM surface
   real**: `GetDlgItem`, `SetDlgItemText`, `GetDlgItemText`,
   `SendDlgItemMessage`, `CheckDlgButton`, `IsDlgButtonChecked`,
   `CheckRadioButton`, `SetDlgItemInt`, `GetDlgItemInt`,
-  `GetDlgCtrlID`. GAP: the records are per-process, so a title set by
-  another process reads back empty.
+  `GetDlgCtrlID`. GAP: the records are per-process.
 
   The PE32 dialog manager resolves numbered and named dialog templates.
   `DialogBoxParamA/W` run the modal path and `CreateDialogParamA/W` create
@@ -4461,24 +4425,14 @@ implementations:
     the PE32 user stack (validated by `userland/apps/pe32_seh` in `smoke=ring3`
     and `tests/host/test_pe32_seh.cpp`).
 
-  STUB (marked `// STUB:` in-tree, and deliberate — an import the
-  loader cannot bind is wired to a stub that SYS_EXITs on first
-  call, so a defined export that reports failure is what buys the
-  caller its own error branch):
-  - `kernel32_32::LoadResource` returns NULL — no PE
-    resource-directory walker on the i386 path.
-
   GAP (correct on the happy path, documented limit):
   - `QueryPerformanceCounter` reports nanoseconds with a 1 GHz
     frequency, matching the x86_64 sibling, but the i386 syscall
     return path is 32 bits wide: `exceptions.S` hands a compat-mode
     caller back only `eax`, so `SYS_NOW_NS`'s 64-bit counter arrives
     truncated and wraps every ~4.295 s. `kernel32_32_qpc.h` rebuilds
-    the high half in user space; the sequence is always monotonic
-    and exact while the caller polls faster than the wrap period,
-    but a process that lets more than ~4.295 s pass between two QPC
-    calls under-reports by 4.295 s per missed wrap. Host-tested:
-    `tests/host/test_kernel32_32_time.cpp`.
+    the high half in user space and counts missed wraps from a tick
+    hint. Host-tested: `tests/host/test_kernel32_32_time.cpp`.
   - `GetSystemTimeAsFileTime` avoids the same truncation by NOT
     using `SYS_GETTIME_FT` (17), whose whole payload is in `rax`.
     It goes through `SYS_GETTIME_ST` (40) + `SYS_ST_TO_FT` (41),
@@ -4486,26 +4440,13 @@ implementations:
     survive. This is the general rule for the i386 set: **a syscall
     that returns a 64-bit value in `rax` is unusable from PE32; use
     the out-pointer form or the value silently truncates.**
-  - Named semaphores are process-local on i386.
-    `SYS_NAMED_KOBJ_OPEN_OR_CREATE` (185) reads its `init` word as a
-    u64 and the semaphore encoding packs `maximum` in the HIGH half;
-    arg4 arrives zero-extended from `esi`, so a named semaphore
-    created that way would have `max_count == 0` and reject every
-    release. `CreateSemaphore*` therefore takes the unnamed
-    `SYS_SEM_CREATE` (51) path plus a 16-entry process-local name
-    table. Named mutexes and events (32-bit init words) do reach
-    the kernel namespace and are shared across processes correctly.
-  - `_controlfp` tracks the control word so the CRT's read-back is
-    coherent but does not reprogram the x87 / SSE registers;
-    `_XcptFilter` selects the caller's terminate path without
-    running any unhandled-exception reporting; `HeapSetInformation`
-    accepts known compatibility / corruption-termination classes and
-    rejects unknown classes with `ERROR_INVALID_PARAMETER`; `DebugBreak`
-    is a no-op (no
-    `int3` — the trap would be unhandled and kill the guest, which
-    is also what the x86_64 thunk table chose);
-    `_vsnwprintf` consumes
-    but does not render `%f` / `%e` / `%g`.
+  - Named semaphores use the kernel named table (through the
+    split-count form of `SYS_NAMED_KOBJ_OPEN_OR_CREATE`), like named
+    mutexes and events. If the kernel refuses the name, the caller
+    gets an unnamed object.
+  - `HeapSetInformation` accepts known compatibility /
+    corruption-termination classes and rejects unknown classes with
+    `ERROR_INVALID_PARAMETER`.
 
   **i386 struct-layout hazard, stated for the whole `_32` set.**
   Every caller-owned Win32 lock struct is half the size on i386
@@ -4518,10 +4459,10 @@ implementations:
   `kernel32_32_sync.c` is a 32-bit `int`. This is the same class as
   the `MSG` (28 vs 32) and `WNDCLASSEX` offset traps recorded for
   `user32_32` above.
-- `shlwapi_32::PathAppendA` walks the path and appends a
-  separator — the only non-stub in the rest of the surface.
+- `shlwapi_32` exports `PathAppendA` alone; it walks the path and
+  appends with a separator, with no length limit.
 - `advapi32_32::SystemFunction036` and `bcrypt_32::BCryptGenRandom`
-  return LCG entropy so consumers see non-zero bytes.
+  use the kernel CSPRNG through `SYS_RANDOM_BYTES` and fail closed.
 
 Live verification: `userland/apps/pe32_rich/pe32_rich.c` imports
 one or two functions from each i386 DLL and prints a per-DLL
@@ -4577,37 +4518,15 @@ build keep a stale DLL, which is a quieter failure than a link error.
 
 What's still GAP for the i386 set:
 
-- No 32-bit Win32 thunks page. Unresolved PE32 imports point at
-  the 64-bit catch-all VA (kWin32ThunksVa = 0x60000000), which
-  is **unmapped** in PE32 ASs — so the call faults visibly.
-  Adequate as a "loud fail" v0; a real 32-bit thunks page lets
-  PE32s survive their first unresolved import.
-- No 32-bit TEB. PE32 callers that dereference `fs:[0x18]` (TEB
-  self-pointer) / `fs:[0x30]` (PEB) fault — fs base is the
-  hidden GDT descriptor base, currently zero for PE32 user
-  data.
+- An unresolved PE32 import is bound to a stub that exits the
+  process with `0xDEAD0042` when it is called.
+- TEB32 and PEB32 exist but are minimal.
 - 32-bit `_chkstk` / `__chkstk` / `_alloca_probe` are REAL —
   `userland/libs/msvcrt_32/chkstk.S` walks ESP page by page,
   probes each page, then adjusts ESP per MSVC's canonical
   i386 chkstk algorithm.
-- `kernel32_32` file I/O is REAL (above); the remaining known
-  limits, each carrying a `// GAP:` marker in
-  `kernel32_32_fs.c`:
-  - **No truncation primitive.** `CREATE_ALWAYS` and
-    `TRUNCATE_EXISTING` open the existing file instead of zeroing
-    it, so a caller rewriting a shorter payload sees the old
-    tail. Needs a kernel `SYS_FILE_TRUNCATE` (or an O_TRUNC flag
-    on SYS_FILE_OPEN); the 64-bit path has the same hole.
-  - **Offsets limited to 0..INT_MAX.** The i386 `int $0x80`
-    wrapper returns a signed `int`, so a cursor with bit 31 set is
-    indistinguishable from negative errno. The argument registers also
-    cannot carry a 64-bit distance, so
-    `SetFilePointer` rejects a non-zero
-    `lpDistanceToMoveHigh` with ERROR_INVALID_PARAMETER and
-    returns the new position's high dword as 0.
-    `GetFileSize`/`GetFileSizeEx` are unaffected — the size comes
-    back through a caller-supplied u64 slot, not a register.
-    First bites on the multi-GB bundled-data rung.
+- `kernel32_32` file I/O is REAL (above), with 64-bit offsets and
+  truncation; the remaining known limits:
   - **File-backed overlapped I/O & IOCP.** `ReadFile` / `WriteFile` on a
     kernel file handle honour a non-NULL `lpOverlapped` with synchronous
     completion at `OVERLAPPED.Offset` (positional `SYS_FILE_READ_AT`), and a
@@ -4619,9 +4538,7 @@ What's still GAP for the i386 set:
     `GetOverlappedResult`, and `GetOverlappedResultEx` live in
     `kernel32_32_misc.c` / `kernel32_32.def`. GAP: no truly asynchronous
     transfer; completion is always synchronous.
-  - **UTF-16 paths narrow by low byte**, so a `CreateFileW` with
-    non-Latin-1 characters gets a mangled name and an honest
-    miss. Same as the 64-bit `CreateFileW`.
+  - **UTF-16 paths** with a character above 0xFF fail.
   - **`GetFileAttributes*` is FAT32-only**, because the kernel
     routes SYS_FILE_QUERY_ATTRIBUTES through
     `fs::routing::StatPathForProcess`. A ramfs path returns
@@ -4678,9 +4595,6 @@ short list:
    `process_smoke` print real source-line crash dumps.
 2. **`ws2_32!WSARecv` overlapped path** — landed (socket IOCP,
    `kernel/subsystems/win32/sock_iocp.cpp`); no longer a candidate.
-3. **`d2d1!DrawText`** — wire DWrite's monospace metrics
-   into the existing FillRect path so single-line text
-   renders.
 
 Each row is a small slice that flips one STUB / GAP to REAL
 and adds a smoke / dx_demo coverage probe.
@@ -4705,7 +4619,7 @@ The 'no path API' statement in the GDI section above is out of date: the per-DC 
 
 ## L21a: S3 sleep in Win32 tick and performance counters (2026-12-19)
 
-`SYS_PERF_COUNTER` (GetTickCount, GetTickCount64, the 32-bit QPC shim and NtQueryPerformanceCounter) adds the S3 sleep total (`time::BoottimeOffsetNs`, 1 s RTC grain), as Windows does: Microsoft Learn ("Acquiring high-resolution time stamps") says QueryPerformanceCounter counts time in standby, hibernate and connected standby. The KUSD `TickCountQuad` and `InterruptTime` include it too. GAP: 64-bit kernel32 `QueryPerformanceCounter` reads `SYS_NOW_NS` = `MonotonicNs`, which leaves S3 sleep out; see wiki/kernel/Time.md "Known Limits".
+`SYS_PERF_COUNTER` (GetTickCount, GetTickCount64, the 32-bit QPC shim and NtQueryPerformanceCounter) adds the S3 sleep total (`time::BoottimeOffsetNs`, 1 s RTC grain), as Windows does: Microsoft Learn ("Acquiring high-resolution time stamps") says QueryPerformanceCounter counts time in standby, hibernate and connected standby. The KUSD `TickCountQuad` and `InterruptTime` include it too. GAP: the 32-bit `QueryPerformanceCounter` takes its value from `SYS_NOW_NS` and uses `SYS_PERF_COUNTER` only to count 2^32 ns wraps, so it loses a sleep shorter than about 2.1 s (from reading the code, not run). GAP: 64-bit kernel32 `QueryPerformanceCounter` reads `SYS_NOW_NS` = `MonotonicNs`, which leaves S3 sleep out; see wiki/kernel/Time.md "Known Limits".
 
 ## Correction 2026-12-19: userland lib fixes (LG-win32-userland-libs)
 
@@ -4717,7 +4631,7 @@ The 'no path API' statement in the GDI section above is out of date: the per-DC 
 - vcruntime140_32 `_CxxThrowException` delivers the throw to the SEH chain. GAP: `__CxxFrameHandler3` still never matches a C++ `catch` or runs destructors.
 - OPEN: x64 `CreateProcess` returns the raw PID as `hProcess` (needs a kernel spawn change; `SYS_PROCESS_SPAWN_EX` cannot return a process handle and a thread handle together).
 
-- Cycle 2 (LG-win32-userland-libs): wininet `InternetWriteFile` and `HttpSendRequestExA/W` are STUB and now fail with `ERROR_CALL_NOT_IMPLEMENTED` instead of reporting success. PE32 `WriteFile` EOF append and PE32 `CreateFileW` / `LoadImageW` wide narrowing (code unit above 0xFF fails) are fixed in kernel32_32. OPEN: `kernel32_fs.c` `NormalizePathW` / `GetFileAttributesW` / `GetTempFileNameW` still narrow with `& 0xFF` (L23); `NtWriteFile` swaps FILE_WRITE_TO_END_OF_FILE and FILE_USE_FILE_POINTER_POSITION in `ntdll_token.c` (ntdll owner).
+- Cycle 2 (LG-win32-userland-libs): wininet `InternetWriteFile` and `HttpSendRequestExA/W` are STUB and now fail with `ERROR_CALL_NOT_IMPLEMENTED` instead of reporting success. PE32 `WriteFile` EOF append and PE32 `CreateFileW` / `LoadImageW` wide narrowing (code unit above 0xFF fails) are fixed in kernel32_32. `kernel32_fs.c` `NormalizePathW` / `GetFileAttributesW` / `GetTempFileNameW` fail with `ERROR_INVALID_NAME` or `ERROR_FILENAME_EXCED_RANGE` instead of narrowing. OPEN: `NtWriteFile` swaps FILE_WRITE_TO_END_OF_FILE and FILE_USE_FILE_POINTER_POSITION in `ntdll_token.c` (ntdll owner).
 
 ## Foreground lock 2026-12-19: activation rows
 
