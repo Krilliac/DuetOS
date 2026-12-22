@@ -1088,6 +1088,8 @@ void TestHostileCasesAndRollback()
             for (u32 s = 0; s < 16u; ++s)
                 g_disks[lay.handle].bytes[ClusterByteOffset(lay, c) + s * 32u] = 0x83u;
         }
+        // The media changed behind the mounted driver, which caches a FAT sector.
+        ExfatRefreshVolume(probed.value());
 
         const u32 used_before = RawCountUsedBitmapBits(lay);
         DirEntry out[4] = {};

@@ -12,8 +12,9 @@
 
 No. There is no Linux kernel anywhere in this tree. The kernel under
 `kernel/` is written from scratch. Supported images reach it through GRUB's
-Multiboot2 handoff on BIOS or UEFI firmware; the separate direct
-`BOOTX64.EFI` loader is experimental and does not yet hand off to the kernel.
+Multiboot2 handoff on BIOS or UEFI firmware. The separate direct
+`BOOTX64.EFI` loader also jumps to the kernel, but it is experimental: its
+smoke test is not a required CI gate.
 Nothing else runs below it. `kernel/subsystems/linux/` is a
 **guest ABI translator** — the same shape as `kernel/subsystems/win32/`,
 a second entry ABI into our kernel so a Linux ELF binary can call

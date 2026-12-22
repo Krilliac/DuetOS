@@ -135,8 +135,10 @@ USB-attached Ethernet adapters present through xHCI. Both path types
 register a netif identical in interface to the PCnet one — the net
 stack does not know whether packets came from PCIe or USB.
 
-USB network adapters are not bound automatically. Run `usbnet probe` after
-plugging one in; it tries CDC-ECM, then RNDIS.
+USB network adapters bind by themselves, at boot and on hot-plug, but not
+while the sign-in screen is up
+([USB](USB.md#automatic-binding-network-and-bluetooth)). `usbnet probe` tries
+every device by hand, CDC-ECM first, then RNDIS.
 
 See [USB](USB.md) for the class-driver details.
 

@@ -98,6 +98,16 @@ u32 WidgetRouteMouse(u32 cursor_x, u32 cursor_y, u8 button_mask);
 /// the cursor sprite to `Hand` when hovering a clickable.
 bool WidgetCursorOverButton(u32 cx, u32 cy);
 
+/// True while a shell overlay is up: the popup menu, the Quick
+/// Launcher, the Alt+Tab HUD, or the Duet or Aero start menu. Each
+/// covers part of the desktop and owns the pointer, so whatever lies
+/// under it (tooltips, a PE window's mouse messages) stands down.
+/// Ask this instead of naming overlays one by one: a list kept at a
+/// call site is the list the next overlay is missing from.
+/// Context: compositor lock held (the popup and Aero bits are
+/// compositor-lock state).
+bool ShellOverlayIsOpen();
+
 /// Track cursor hover for tooltips. Called from the mouse loop
 /// every packet; the implementation timestamps the first
 /// hover-on-a-widget so a 1-second linger triggers a tooltip

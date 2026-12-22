@@ -294,6 +294,7 @@ function's result counts as implemented.
 | 244 | `SYS_PTY_IOCTL` |
 | 245 | `SYS_FILE_SET_MODE` |
 | 246 | `SYS_WIN32_DPI_AWARENESS` |
+| 247 | `SYS_WIN_SEND_MSG` |
 <!-- /AUTO:syscall_list -->
 
 ## Native Syscall Argument / Return Reference
@@ -562,4 +563,7 @@ function's result counts as implemented.
 | 242 | `SYS_FILE_READ_AT` | `rdi` = opaque Win32 file handle (as SYS_FILE_READ) rsi = user de...; `r8` = file offset bits 32 | the bytes copied (0 at or past EOF) or u64(-1) |
 | 243 | `SYS_FILE_WRITE_AT` | `rsi` = source) Returns the bytes written or u64(-1) | the bytes written or u64(-1) |
 | 244 | `SYS_PTY_IOCTL` | `rdi` = pseudo-terminal file handle (from `SYS_FILE_OPEN` of `/dev/ptmx` or `/dev/pts/<N>`, or inherited stdio); `rsi` = request (TIOCGPTN, TIOCSPTLCK, TIOCGWINSZ, TIOCSWINSZ, TCGETS, TCSETS/W/F, FIONREAD, readiness query 0x80044450); `rdx` = user pointer to the argument; `r10` = exact argument size (4, 8 or 20) | 0, or a negative errno: -EBADF, -ENOTTY, -EINVAL, -EFAULT |
+| 245 | `SYS_FILE_SET_MODE` | `rdi` = user path (NUL-terminated; `rsi` = path length excluding the NUL (1; `rdx` = clear_bits; `r10` = set_bits: the stored mode becomes (mode & ~clear_bits) | ... | an NT status: STATUS_SUCCESS (0), STATUS_INVALID_PARAMETER (0xC000000D), STAT... |
+| 246 | `SYS_WIN32_DPI_AWARENESS` | `rdi` = op (low 32 bits): 0 GET; `rsi` = value for SET (low 32 bits): 0 unaware | the state byte (value | 0x80 once locked by the manifest or the first SET), o... |
+| 247 | `SYS_WIN_SEND_MSG` | `rdi` = op (1=BEGIN; `rsi` = user pointer to 64-byte DuetGuiSendPacket rdx = byte length | non-negative DUET_GUI_SEND_STATUS_* (mirrored in packet |
 <!-- /AUTO:syscall_args -->

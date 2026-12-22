@@ -35,6 +35,7 @@
 #include "net/stack.h"
 #include "net/firewall.h"
 #include "net/ipv4_multicast.h"
+#include "net/removable_iface.h"
 #include "net/socket.h"
 #include "net/static_ipv4_config.h"
 #include "net/tcp.h"
@@ -1357,6 +1358,21 @@ bool Ipv4ConfigForTargetRead(Ipv4Address target, u32* out_iface_index, Ipv4Inter
     *out_iface_index = kInvalidNetInterfaceIndex;
     *out_config = {};
     const u64 count = InterfaceCount();
+    bool built_in_gateway = false;
+    bool built_in_server = false; // `target` is the gateway or DNS server of a built-in NIC
+    for (u32 i = 0; i < count; ++i)
+    {
+        if (!InterfaceIsBound(i) || InterfaceIsRemovable(i, InterfaceGenerationRead(i)))
+            continue;
+        const Ipv4InterfaceConfig built_in = InterfaceIpv4ConfigRead(i);
+        if (built_in.source == Ipv4ConfigSource::None || Ipv4AddressIsZero(built_in.address))
+            continue;
+        const bool has_gateway = !Ipv4AddressIsZero(built_in.gateway);
+        built_in_gateway = built_in_gateway || has_gateway;
+        if ((has_gateway || built_in.prefix_length == 0) &&
+            (Ipv4AddressEqual(target, built_in.gateway) || Ipv4AddressEqual(target, built_in.dns)))
+            built_in_server = true;
+    }
     for (u32 pass = 0; pass < 3; ++pass)
     {
         for (u32 i = 0; i < count; ++i)
@@ -1372,6 +1388,10 @@ bool Ipv4ConfigForTargetRead(Ipv4Address target, u32* out_iface_index, Ipv4Inter
             const bool unknown_prefix = candidate.prefix_length == 0;
             if ((pass == 0 && !on_link) || (pass == 1 && (!has_gateway || on_link)) ||
                 (pass == 2 && (!unknown_prefix || on_link || has_gateway)))
+                continue;
+            // A USB adapter's lease must not pull public addresses or the servers off the built-in network.
+            if ((built_in_server || (built_in_gateway && !(on_link && Ipv4IsPrivateRange(target)))) &&
+                InterfaceIsRemovable(i, InterfaceGenerationRead(i)))
                 continue;
             *out_iface_index = i;
             *out_config = candidate;
@@ -2784,7 +2804,8 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
             if (vl != 4)
                 return;
             const Ipv4Address mask{{v[0], v[1], v[2], v[3]}};
-            if (!Ipv4PrefixLengthFromMask(mask, &lease.prefix_length) || lease.prefix_length == 0)
+            // Wider than /8 would claim much of the internet as neighbours.
+            if (!Ipv4PrefixLengthFromMask(mask, &lease.prefix_length) || lease.prefix_length < 8)
                 return;
         }
         if (DhcpFindOption(opts, opts_len, kDhcpOptRouter, &v, &vl))

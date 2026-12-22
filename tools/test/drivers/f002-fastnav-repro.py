@@ -8,7 +8,7 @@ wrong app opens.
 
 ENV:
   F002_KEY_DELAY  seconds between key presses (default 0.06)
-  F002_TARGET     app id from LAUNCH_NAV (default firewall, a SYSTEM app)
+  F002_TARGET     app id from LAUNCH_QUERY (default firewall)
   EXPLORE_SHOT_DIR  dir for screendumps (default /tmp)
 
 Invoked: f002-fastnav-repro.py <MON_SOCK> <SERIAL_LOG>.
@@ -20,13 +20,16 @@ SHOT_DIR = os.environ.get("EXPLORE_SHOT_DIR", "/tmp")
 DELAY = float(os.environ.get("F002_KEY_DELAY", "0.06"))
 TARGET = os.environ.get("F002_TARGET", "firewall")
 
-# root order (activatable): 0 APPS 1 UTILITIES 2 SYSTEM 3 SCREENSHOT 4 POWER
-# but see F-003: a planted /APPS shortcut can make USER APPS activatable,
-# shifting SYSTEM to root index 3. The repro target chosen below uses the
-# nav table; correctness is judged by the OPENED app, not the index.
-LAUNCH_NAV = {
-    "calculator": (0, 0), "files": (0, 2), "imageview": (0, 6),
-    "settings": (2, 0), "netstatus": (2, 5), "firewall": (2, 7), "dbg": (2, 8),
+# The start menu is type-to-launch now (duet_start_menu_core.h): the fast
+# key stream this repro sends is the app's name, typed at DELAY per key.
+# A dropped key shows as a shorter query and, usually, the wrong app.
+# Correctness is judged by the OPENED app. Names with a doubled letter
+# ("network status" has none; "settings" has "tt") exercise the same-key
+# re-press path F-002 was about.
+LAUNCH_QUERY = {
+    "calculator": "calculator", "files": "files", "imageview": "image viewer",
+    "settings": "settings", "netstatus": "network status", "firewall": "firewall",
+    "dbg": "duetos debugger",
 }
 
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -58,17 +61,13 @@ def shot(name):
 
 drain()
 os.makedirs(SHOT_DIR, exist_ok=True)
-root_steps, sub_steps = LAUNCH_NAV[TARGET]
-print(f"F-002 repro: target={TARGET} root_steps={root_steps} sub_steps={sub_steps} "
-      f"key_delay={DELAY}s", flush=True)
+query = LAUNCH_QUERY[TARGET]
+print(f"F-002 repro: target={TARGET} query={query!r} key_delay={DELAY}s", flush=True)
 shot("desktop")
 key("ctrl-esc"); time.sleep(0.4); shot("menu")
-if root_steps:
-    key("down", root_steps)
-key("right"); time.sleep(0.5); shot("submenu")
-if sub_steps:
-    key("down", sub_steps)
-shot("highlight")  # where the highlight landed BEFORE Enter
+for ch in query:
+    key("spc" if ch == " " else ch)
+shot("highlight")  # the query and the selected result BEFORE Enter
 key("ret"); time.sleep(1.0)
 shot("open")
 print("f002-fastnav-repro done for", TARGET, flush=True)

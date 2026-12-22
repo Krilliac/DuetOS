@@ -15,12 +15,17 @@
 
 [`kernel/fs/boot_slot.{h,cpp}`](../../kernel/fs/boot_slot.h)
 implements the kernel-side primitives behind a two-slot redundant
-kernel layout on the ESP. The installer writes a new kernel image
-into the **inactive** slot, validates the on-disk artifact, then
-atomically flips the active-slot marker. If the next boot fails to
-mark itself healthy within a watchdog window, the bootloader rolls
-back to the other slot — so a botched kernel update never bricks
-the box.
+kernel layout on the ESP. `update apply` stages a new kernel into the
+**inactive** slot; the installer writes both slots on a fresh ESP. Each
+validates the on-disk artifact and then makes the new slot **pending**.
+It becomes active only after a healthy boot.
+
+Rollback is counted in boot attempts, not time. A new slot gets 3
+tries. A kernel that hangs or panics stays stopped until someone resets
+or power-cycles the machine (a key press on the panic screen also
+reboots), and each such boot costs a try. When none are left GRUB boots
+the old slot and that kernel records the rollback. No watchdog resets
+the machine yet.
 
 This is the analogue of ChromeOS's autoupdate slots or Android's
 A/B partition design. It is the only sane way to ship rolling
@@ -31,7 +36,7 @@ atomically.
 
 - Wiring the installer's write side ("land the new kernel on the
   inactive slot, update the state file").
-- Wiring the watchdog hook ("mark the running slot healthy once
+- Wiring the mark-healthy hook ("mark the running slot healthy once
   boot completes").
 - Reviewing a slice that touches the grub.cfg generator or the
   state-file path conventions.
@@ -66,30 +71,33 @@ last_healthy=a
 | `active`          | Slot the next boot tries first.                                                                                      |
 | `pending`         | Slot just installed; if it boots healthy, becomes the new `active`. `invalid` when no install is in flight.          |
 | `tries_remaining` | Attempts left for `pending`. The kernel charges one early in each boot; at 0 GRUB boots `active` and that boot rolls back to `last_healthy`. |
-| `last_healthy`    | Most recent slot that completed a boot and called `BootSlotMarkHealthy`.                                             |
+| `last_healthy`    | Most recent slot confirmed healthy (`UpdaterConfirmBootHealthy`, which applies `boot_slot::MarkHealthy`).            |
+| `epoch`           | Anti-rollback epoch of the installed kernel; omitted when 0.                                                         |
+| `pending_epoch`   | Epoch of the pending install, carried into `epoch` when it is confirmed healthy; omitted when 0.                     |
+
+Keep `epoch` and `pending_epoch` when you edit the file by hand:
+dropping them lowers the ESP-side anti-rollback floor.
 
 ## State Transitions
 
 ```
-                       BeginInstall(target)
-   ┌──────────────────────────────────────────────────────────┐
-   │                                                          │
-   ▼                                                          │
-Default(A)          ──BeginInstall(B)──►         (A active,     │
-(A active, no                                    B pending,     │
- pending)                                        tries=3)       │
-                                                                │
-                                                                │ MarkHealthy(B)
-                                                                │ (B boots OK)
-                                                                ▼
-                                                (B active, last_healthy=B)
-                                                                │
-                                                                │ Rollback
-                                                                │ (tries=0 without
-                                                                │  MarkHealthy)
-                                                                ▼
-                                                (A active again)
+                  BeginInstall(B)                MarkHealthy(B)
+  (A active,     ─────────────────►  (A active,  ───────────────►  (B active,
+   no pending)                        B pending,                    last_healthy=B)
+       ▲                              tries=3)
+       │                                 │
+       └───────── Rollback ──────────────┘
+             (tries=0 without MarkHealthy)
 ```
+
+A promoted update cannot be reverted with `update rollback` or
+`bootslot rollback`, because `Rollback` returns to `last_healthy`, which
+is now the new slot. `update apply` does not take the old bundle back
+either: it refuses a bundle whose epoch is not higher than the floor,
+and the newer update raised the floor. If the other slot still holds the
+superseded kernel, `bootslot install <a|b> <path>` makes that slot
+pending again without copying anything (`<path>` is only printed).
+Otherwise a bundle with a higher epoch is needed.
 
 The transition helpers are pure functions over `State`:
 
@@ -134,7 +142,10 @@ the cmdline is parsed once.
 |---------------------------------------|------------------------------------------------------------------|
 | `slotinfo` shell command              | One-screen status read.                                          |
 | `updater::ResolveCurrentStateForEsp`  | Fallback when the ESP has no state file (fresh / dev volume).    |
-| Installer "safe to flip?" check       | Refuses to start an install while a slot is still `pending`.     |
+
+`update apply` refuses (`InvalidSlotState`) while the ESP record has a
+pending slot. `bootslot install` does not check: it replaces a pending
+install.
 
 ## Boot-Path Accounting
 
@@ -406,15 +417,14 @@ pending entry); see "GRUB-side try counter" above.
 
 ## Installer Integration
 
-`installer::Install` (the shell's `install <handle> INSTALL`)
-stages the embedded kernel ELF (when
-`DUETOS_INSTALLER_KERNEL_EMBED=ON`) into
-`SlotKernelPath(Other(active))` on the fresh ESP, validates it by
-byte-for-byte read-back, then `BeginInstall` + `PersistSlotState`
-— so the first boot of the installed disk tries the staged slot
-with the legacy system-partition kernel as the GRUB fallback
-chain's last resort. A failed stage/validate is non-fatal: the
-state stays `Default()` so GRUB never defaults to an empty slot.
+`installer::Install` (the shell's `install <handle> INSTALL`), with the
+embedded kernel ELF (`DUETOS_INSTALLER_KERNEL_EMBED=ON`), writes it to
+slot A and slot B on the fresh ESP, verifies each by byte-for-byte
+read-back, then makes B the pending slot (`BeginInstall` +
+`PersistSlotState`). If neither slot is written the record stays at the
+default, GRUB's entry 0 has no file, and GRUB falls back to the legacy
+entry on the system partition. With explicit artifacts a failed stage
+fails the install.
 
 **Partition rollback.** `Install` creates the ESP, system and crash-dump
 partition block devices, then probes FAT32 volumes and mounts `/esp` and
@@ -433,7 +443,7 @@ function needs the GPT / auth / scheduler stack.
 the protective MBR and GPT primary header of every whole disk, and the disk
 health checker reads any change there as a bootkit. `installer::Install` does
 not lower the policy: it holds a `BlockInstallGrant`
-(drivers/storage/install_grant.h) across `GptInitDisk` only, bound to the
+(drivers/storage/install_grant.h) across `GptInitDiskForGeneration` only, bound to the
 target block handle and the slot generation the install validated, after
 re-checking that the calling shell line is an admin session on the console
 that owns it (not Remote). While held, only that disk's LBA 0 / 1 writes pass
@@ -462,7 +472,7 @@ selection. `tools/test/bootslot-grubenv-smoke.sh`
 boots that same image under OVMF from an NVMe ESP with the generated
 grub.cfg. `tools/test/installer-uefi-boot-smoke.sh` drives the whole flow
 (install from a GRUB ISO onto a blank NVMe disk, remove the ISO, boot the
-disk); see Known Limits for what still stops it.
+disk).
 
 ## Power-Cut Recovery
 
@@ -519,8 +529,9 @@ DuetOS boot repairs it.
 4. `BeginInstall(A)` re-arms A.
 5. `Rollback` rolls back to `last_healthy`.
 6. Serialise / Parse round-trips every state.
-7. `GrubCfgGenerate` invariants: `set default` follows
-   pending-else-active (including the exhausted-tries shape), both
+7. `GrubCfgGenerate` invariants: the static `set default` is the active
+   slot, and the counter script moves to the pending slot while tries are
+   left (including the exhausted-tries shape), both
    slot entries carry their `slot=` cmdline, invalid states and
    undersized buffers are refused.
 8. `BeginBootAttempt`: three pending boots spend the budget and GRUB
@@ -537,16 +548,6 @@ case to the self-test.
   installed disk boots only under UEFI. A build host without
   `grub-mkimage` + `/usr/lib/grub/x86_64-efi` embeds no loader: the
   install then WARNs that the disk will not boot under UEFI.
-- **A shell install does not complete yet (2026-12-12).** In
-  `installer-uefi-boot-smoke.sh` the installer stages the GRUB image
-  (byte-identical to the build's), but: the Production policy's block
-  write guard refuses the protective-MBR write (the operator must run
-  `policy set lab` first); the runtime checker then flags the installer's
-  own GPT write as a bootkit and re-escalates to Production / Deny
-  mid-install, so the system-partition kernel write fails; and
-  `Fat32Format` sizes the FAT without the FAT32 halving step of the
-  Microsoft derivation, so the FAT covers about half the clusters and
-  mtools rejects the volume.
 - **The ESP is 512 MiB.** Two debug-build slot kernels (~80 MiB each) plus
   GRUB fit with room to grow; the installer refuses disks under
   `kMinInstallSectors` (~550 MiB: ESP + 34 MiB system + 4 MiB crash dump).
@@ -597,9 +598,11 @@ case to the self-test.
   on a local line, the admin password typed again on the hardware keyboard, no
   drsh desktop channel open); it never resets below the floor of an older
   authentic record that was put back.
-- **Single state file.** No redundancy. A corrupted state file
-  forces a manual recovery boot. The bootloader could verify a
-  checksum line, but that's a v1 detail.
+- **Single state file.** A corrupt record does not stop the machine
+  booting, because GRUB uses `grub.cfg`. The kernel first tries the
+  staged `.tmp` copy; if that fails it refuses slot updates until an admin
+  runs `update rollback` or `bootslot rollback`, which re-seeds the record
+  and restarts the ESP epoch.
 
 ## Related Pages
 
@@ -610,5 +613,5 @@ case to the self-test.
   workflow that this subsystem backs.
 - [VFS](VFS.md) — the path-resolution surface the state-file path
   consts (`kSlotStateFilePath`) reach through.
-- [UEFI Loader](../kernel/UEFI-Loader.md) — boot-time hand-off
-  that calls `SetCurrentState`.
+- Boot hand-off: the generated `grub.cfg` passes `slot=a|b`;
+  `kernel/core/boot_bringup.cpp` latches it.

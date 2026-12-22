@@ -120,7 +120,7 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 | `tpm` | 9 | `kernel/drivers/tpm/` |
 | `tty` | 4 | `kernel/drivers/tty/` |
 | `usb` | 32 | `kernel/drivers/usb/` |
-| `video` | 62 | `kernel/drivers/video/` |
+| `video` | 66 | `kernel/drivers/video/` |
 | `virtio` | 11 | `kernel/drivers/virtio/` |
 <!-- /AUTO:driver_list -->
 

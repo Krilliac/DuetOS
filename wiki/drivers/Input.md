@@ -52,7 +52,7 @@ translator over the existing raw byte ring. `Ps2KeyboardReadChar`
 drains scan codes in task context, handles make/break edges, tracks
 LShift/RShift + Caps Lock, consumes 0xE0-prefixed extended scans
 silently, and returns only on a real press resolving to a printable
-US-QWERTY character. Modifier state is kept per physical key
+character of the active layout. Modifier state is kept per physical key
 (`Ps2ModifierState`, `kernel/drivers/input/ps2_modifiers.h`: left and
 right Shift, Ctrl, Alt, Meta each have a bit), so releasing one Shift
 while the other is still held leaves Shift on (B43; host test
@@ -85,6 +85,43 @@ keys: typing "peek" fast came out "PEK", and a multi-press start-menu
 nav landed rows short and opened the wrong app. The fix gates the whole
 suppressor on `arch::HypervisorInfoGet().kind == HypervisorKind::VirtualBox`
 (`vbox_auto_repeat`). Everywhere else, every press is delivered verbatim.
+
+### Layouts, AltGr and the ISO key
+
+`kernel/drivers/input/keymaps.{h,cpp}` holds the tables: US, UK, Dvorak,
+German, French, Colemak and Spanish, picked with `1`..`7` in Settings >
+Keyboard and kept across sessions. `KeymapGlyph` picks the character for PS/2,
+USB and Bluetooth keys alike.
+
+- German, French and Spanish have a third level: right Alt is AltGr there,
+  picks the glyph (`@ \ | { } [ ] ~`) and is not reported as Alt. A key
+  without a third-level character types nothing. On the other layouts right
+  Alt stays Alt. Left Alt is always Alt.
+- For a Delete key either Alt counts, so Ctrl+AltGr+Del is still the Secure
+  Attention Key.
+- Scan code `0x56` (HID usage `0x64`), the key next to left Shift on European
+  keyboards, is mapped on every layout.
+- Characters are ASCII: accented letters and dead keys are not typed yet.
+
+Host test: `test_keyboard_altgr_layouts`.
+
+### Caps Lock and keyboard lights
+
+`caps_lock.h` is the one latch every local keyboard toggles and reads.
+Virtio-input, the on-screen keyboard and remote sessions keep their own.
+`keyboard_leds.{h,cpp}` runs the `kbd-cmd` task, which sends the light to the
+PS/2 keyboard (`0xED` and the mask) and to every USB keyboard (a one-byte
+output report), again when a keyboard is plugged in or the PS/2 controller
+wakes from sleep with Caps Lock on. The Settings repeat rate (`0xF3`) goes
+through the same task.
+
+A PS/2 command waits asleep. While one byte is in flight, `IrqHandler` hands
+`0xFA` / `0xFE` to the task and keeps every other byte in the ring, so keys
+pressed around the acknowledgement are typed. A resend request repeats the
+byte, twice at most; a silent keyboard ends the command after 50 ms.
+
+Host test: `test_keyboard_leds`. Bluetooth keyboards toggle the latch but get
+no light yet.
 
 ## USB HID Boot Keyboard
 
@@ -205,21 +242,21 @@ gamepad ABI split.
   fragmented reassembly, and Report-ID strip, with KeyEvents
   captured (not injected) so the boot input stream stays clean.
 
-USB (`btusb`, started with `bt probe`) and legacy-UART H:4 controllers
-attach to `bt_host`, which does LE scan, connect, SMP pairing and
-HID-over-GATT for keyboard, mouse and gamepad. The HID layer drops input
+USB (`btusb`, [bound automatically](USB.md#automatic-binding-network-and-bluetooth))
+and legacy-UART H:4 controllers attach to `bt_host`, which does LE scan,
+connect, SMP pairing and HID-over-GATT for keyboard, mouse and gamepad. The HID layer drops input
 from any link `bt_host` has not authorised.
 
-Limits: nothing binds a controller automatically at boot, bonds are lost
+Limits: a UART controller is attached only by `bt uart`, bonds are lost
 at reboot, there is no H:5 or high-speed-UART / ACPI serdev support, and
 none of it has been verified with a real radio.
 
 ## Mouse
 
-PS/2 mouse handling is wired alongside the keyboard. USB HID mice work
-through xHCI: a report-descriptor layout path (16-bit X/Y, wheel,
-5 buttons) with a boot-protocol fallback. High-DPI mice are not yet
-verified on real hardware.
+PS/2 mouse handling is wired alongside the keyboard. USB mice and absolute
+pointers feed the same packet ring from `kernel/drivers/usb/xhci_input.cpp`:
+a report-descriptor layout path (16-bit X/Y, wheel, 5 buttons) with a
+boot-protocol fallback. High-DPI mice are not yet verified on real hardware.
 
 The mouse is a **producer/consumer pipeline with bounded
 backpressure**. The IRQ handler (`kernel/drivers/input/ps2mouse.cpp`)
@@ -254,6 +291,18 @@ longer overflows the ring. Regression harness:
 `tools/test/mouse-menu-lag-repro.sh` (asserts the ring once-warn
 never appears under sustained menu-hover motion).
 
+### Absolute pointers
+
+A tablet reports where it points, not how far it moved. Its `MousePacket` has
+`absolute` set and carries the position as 0..65535 across the screen
+(`abs_x`, `abs_y`). The mouse reader turns it into a move against the live
+cursor (`pointer_abs.h`, `ResolvePointerPacket`), so the pointer cannot drift
+at a screen edge, under the sensitivity setting or next to a second mouse;
+sensitivity does not apply to it. Coalescing keeps the last position.
+
+Host test: `test_hid_absolute_pointer`. `tools/test/usb-tablet-smoke.sh`
+measures the cursor on screen against several points (tolerance 2 pixels).
+
 ## Compositor Routing
 
 The compositor's focused window receives keyboard + mouse events
@@ -279,11 +328,11 @@ Chrome Interactions" for the full chrome-press dispatch.
 - **No raw input**: `WM_INPUT` is never sent. `RegisterRawInputDevices`
   currently reports success anyway, so a program that relies on raw input
   gets no input from it.
-- **Bluetooth**: no automatic bind at boot, bonds lost at reboot, and
-  no real-radio verification. See [Bluetooth](Bluetooth.md#known-limits--gaps).
-- **Layouts and IME**: US, UK, Dvorak, DE, FR and Colemak are switchable
-  at runtime for PS/2, USB and Bluetooth keyboards (DE and FR are ASCII
-  subsets: accents collapse to the base letter). An IME exists; CJK
+- **Bluetooth**: bonds are lost at reboot, UART controllers do not bind
+  automatically, and nothing has been verified with a real radio. See
+  [Bluetooth](Bluetooth.md#known-limits--gaps).
+- **Non-Latin input**: every keyboard layout types ASCII only
+  ([Layouts](#layouts-altgr-and-the-iso-key)). An IME exists; CJK
   dictionaries and a ring-3 candidate window are missing. See
   [Roadmap](../reference/Roadmap.md#ime--non-latin-input).
 

@@ -122,12 +122,12 @@ icon_centers = [
     for idx in range(4)
 ]
 
-# Start-menu navigation targets (kernel/core/boot_tasks.cpp):
-#   (3, 0) = USER APPS -> first /APPS PE shortcut (e.g. SAMPLE.MNF -> SpawnPeFile)
-#   (0, 0) = APPS -> CALCULATOR
-#   (0, 1) = APPS -> NOTEPAD
-#   (1, 2) = UTILITIES -> TERMINAL
-menu_targets = [(3, 0), (0, 0), (0, 1), (1, 2)]
+# Start-menu launches: the text typed into the Duet start menu's search
+# field (duet_start_menu_core.h), Enter activates the top result.
+#   "duetos notes" = the /APPS shortcut SAMPLE.MNF plants (a user shortcut
+#                    launch path; a PE shortcut name works the same way)
+#   the rest       = built-in apps
+menu_targets = ["duetos notes", "calculator", "notepad", "terminal"]
 
 rounds = 0
 while time.time() < deadline:
@@ -138,18 +138,15 @@ while time.time() < deadline:
             break
         dblclick_at(ix, iy)
 
-    # --- Phase B: Start-menu keyboard launch (real USER APPS / SpawnPeFile + apps) ---
-    for (root_steps, sub_steps) in menu_targets:
+    # --- Phase B: Start-menu keyboard launch (a /APPS shortcut + built-in apps) ---
+    for query in menu_targets:
         if time.time() >= deadline:
             break
         key("ctrl-esc")
         time.sleep(0.15)
-        if root_steps:
-            key("down", root_steps)
-        key("right")
+        for ch in query:
+            key("spc" if ch == " " else ch)
         time.sleep(0.15)
-        if sub_steps:
-            key("down", sub_steps)
         key("ret")
         time.sleep(0.10)
 

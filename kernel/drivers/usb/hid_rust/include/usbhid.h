@@ -44,7 +44,10 @@ extern "C"
         bool present;
         bool is_signed;
         uint8_t bit_size;
+        bool is_absolute;
         uint32_t bit_offset;
+        int32_t logical_min;
+        int32_t logical_max;
     } DuetosUsbHidMouseField;
 
     typedef struct DuetosUsbHidMouseLayout

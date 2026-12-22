@@ -8,8 +8,8 @@
 > **Maturity:** active — TLS 1.3 (RFC 8446, `TLS_AES_128_GCM_SHA256` + X25519)
 > and TLS 1.2 ECDHE-ECDSA (`0xC02B`) / ECDHE-RSA (`0xC02F`) over X25519 + RSA
 > (`0x009C`) fallback land end-to-end, with uncompressed & compressed P-256 /
-> P-384 / P-521 EC point support; `wget https://` and the browser negotiate TLS 1.3
-> automatically via `TlsSocketConnect`
+> P-384 / P-521 EC point support; the browser and DoH negotiate TLS 1.3 via
+> `TlsSocketConnect`, while `wget https://` uses the TLS 1.2 path only
 
 ## Overview
 
@@ -43,7 +43,7 @@ documents the shipped client and its known limits.
 ```
 [ HTTP client (kernel/net/http.cpp) ]
         |
-[ TLS socket (kernel/net/tls_socket.{h,cpp}) ]   TlsSocketConnect / Handshake / Read / Write
+[ TLS socket (kernel/net/tls_socket.{h,cpp}) ]   TlsSocketConnect / Handshake / Send / Recv
         |
 [ TLS 1.2 state machine (kernel/net/tls.cpp) ]   Connection / ConnectionStart
         |
@@ -55,17 +55,19 @@ documents the shipped client and its known limits.
 
 ## Key APIs and Types
 
-- `net::tls::Connection` + `net::tls::ConnectionStart` (`tls.h:380`) —
-  the handshake state machine. `State` (`tls.h:272`) walks ClientHello →
+- `net::tls::Connection` + `net::tls::ConnectionStart` (`tls.h`) —
+  the TLS 1.2 handshake state machine. `State` walks ClientHello →
   server flight → ClientKeyExchange + ChangeCipherSpec + Finished →
   server CCS + Finished → Established. SNI is emitted from the hostname
   passed to `ConnectionStart`.
-- `net::tls::TlsSocketConnect` / `TlsSocketHandshake` / read / write
+- `net::tls::TlsSocketConnect` / `TlsSocketHandshake` / `TlsSocketSend` /
+  `TlsSocketRecv`
   (`tls_socket.{h,cpp}`) — the socket-backed wrapper most callers use.
   `TlsSocketSetVerifier` installs the chain verifier (see Known Limits).
-- `net::x509_verify::TrustAnchorVerifies` + `IssuerSigns` — RFC 5280
-  chain building with issuer/subject DN equality short-circuiting before
-  a signature verify.
+- `net::x509::Verify` (`x509_verify.h`) — the public chain-verify entry:
+  RFC 5280 chain building with issuer/subject DN equality
+  short-circuiting before a signature verify. `TrustAnchorVerifies` and
+  `IssuerSigns` are its internal helpers.
 - `IsUsableIssuer(cert, certs_below)` — the RFC 5280 §6.1.4(n) /
   §6.1.3(a)(4) issuer gate. Every certificate used to SIGN another
   (the supplied intermediate; the trust anchor) must carry
@@ -156,10 +158,11 @@ documents the shipped client and its known limits.
   (512 bytes for the modulus, 32 for the exponent). Nothing is truncated;
   an over-long exponent used to be clamped to its leading 16 bytes, which
   made this parser accept a different key from the one the CA signed.
-- Embedded root store (`x509_verify.cpp`, the embedded anchor table) — DigiCert, Amazon,
-  GlobalSign, GoDaddy/AffirmTrust, and ISRG (Let's Encrypt, incl. the
-  RSA-4096 ISRG Root X1) roots, plus P-384 ECDSA roots (DigiCert Global
-  Root G3, ISRG Root X2).
+- Embedded root store: Mozilla NSS server-auth roots (113 at this
+  commit), generated into `x509_root_store_generated.h` by
+  `tools/build/gen-root-store.py`. A root's server-distrust-after date is
+  honoured. The GAP comment in `x509_verify.cpp` lists what the store does
+  not cover.
 - `net::ec` (`ec.cpp`) — ECDSA verify over NIST P-256 / P-384 / P-521,
   verify-only / fail-closed.
 
@@ -241,7 +244,7 @@ Each layer pins a known-answer vector at boot (grep the serial transcript):
 ## Known Limits / GAPs
 
 Sourced from live `// GAP:` markers — re-derive with
-`git grep -nE "// GAP:" kernel/net/x509_verify.cpp kernel/net/ec.cpp kernel/net/tls_socket.cpp`.
+`git grep -nE "// GAP" kernel/net/x509_verify.cpp kernel/net/tls.cpp kernel/net/tls13.cpp kernel/net/tls_socket.cpp kernel/net/ec.cpp`.
 
 - **Cert signature algorithms fail closed beyond the expanded baseline.**
   Supports `sha256WithRSAEncryption`, `sha384WithRSAEncryption`,
@@ -309,9 +312,11 @@ Sourced from live `// GAP:` markers — re-derive with
   quadratic-residue and parity verification.
 - **No cert verifier installed by default for non-browser callers**
   (`tls_socket.cpp`, the chain-verify step) — a caller that never calls
-  `TlsSocketSetVerifier` fails closed (refuses the server chain). Browser /
-  `wget` callers install `net::x509::Verify`; loopback self-tests install an
-  explicit test verifier.
+  `TlsSocketSetVerifier` fails closed (refuses the server chain). The browser
+  installs `net::x509::Verify` on its first HTTPS use; loopback self-tests
+  install an explicit test verifier. `wget` does not use `tls_socket`: it
+  runs the TLS 1.2 path with its own certificate callback, so a server that
+  accepts only TLS 1.3 fails there.
 - **TLS 1.3 (incl. HRR, PSK/0-RTT key schedule, mTLS & stapled OCSP) + CRL/OCSP + TLS 1.2 ECDHE/RSA suites.**
   HelloRetryRequest, PSK session resumption, RFC 8446 §7.1 0-RTT early-data
   secret derivation + anti-replay filter, client certificate authentication
@@ -320,6 +325,9 @@ Sourced from live `// GAP:` markers — re-derive with
   and constant-time crypto hygiene (`wipe.h` barriers + branchless `aes_gcm`)
   are implemented and verified in `tls_rust` (101/101 tests), `fuzz_tls`, and
   `tests/host/test_tls13.cpp` + `test_tls12_ecdhe.cpp` + `test_crypto_tls_wave12.cpp`.
+  Client certificates and 0-RTT exist in `tls13.cpp` and are covered by
+  host tests only; `TlsSocketHandshake` never uses them. PSK resumption,
+  HelloRetryRequest and OCSP stapling are live.
 - **Record streaming is independent of TCP segmentation.** TLS 1.2
   `ConnectionFeed` reports a record split across reads as *incomplete*
   rather than malformed (only a length over 2^14 + 2048 is fatal,
@@ -383,8 +391,9 @@ Sourced from live `// GAP:` markers — re-derive with
   often a certificate outside the supported set in Known Limits (SHA-1, Ed448, a curve
   other than P-256 / P-384 / P-521), a chain deeper than `kMaxChainDepth`,
   or an unimplemented critical extension. These fail closed by design.
-- **HTTPS "connects" but trusts anything** — the caller never installed a
-  verifier (`tls_socket.cpp`, "no cert verifier installed"). Call `TlsSocketSetVerifier`.
+- **Handshake refused with "no cert verifier installed"** — a
+  `tls_socket` caller must call `TlsSocketSetVerifier` first. Only the
+  browser installs one today, on its first HTTPS use.
 
 ## Related Pages
 

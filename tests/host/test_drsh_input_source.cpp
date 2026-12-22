@@ -11,7 +11,7 @@ using duetos::drivers::input::MousePacket;
 namespace dw = duetos::net::drsh::desktop_wire;
 
 static_assert(sizeof(KeyEvent) == 6, "KeyEvent layout changed");
-static_assert(sizeof(MousePacket) == 16, "MousePacket layout changed");
+static_assert(sizeof(MousePacket) == 20, "MousePacket layout changed"); // 16 bytes plus the absolute position
 static_assert(static_cast<unsigned>(InputSource::Local) == 0, "Local must be the zero value");
 
 static int g_fail = 0;

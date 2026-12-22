@@ -238,7 +238,7 @@ rows and the dispatcher's branches differ.
 | `date` | Wall time + date from CMOS RTC | `HH:MM:SS YYYY-MM-DD` |
 | `cal` | Current month grid via the RTC | |
 | `whoami` | Active session user | "(no session)" if logged out |
-| `pwd` | Current directory (always `/` in v0) | No per-process cwd yet |
+| `pwd` | Current directory (always `/` in v0) | The shell has no current directory yet |
 | `hostname` | `$HOSTNAME` or default `duetos` | |
 | `windows` | Registered window list + alive flag | |
 | `mode` | Current display mode (TTY vs Desktop) | Toggle: Ctrl+Alt+T |
@@ -416,7 +416,7 @@ All write-side FAT operations are admin-gated.
 | `fstrim` | Issue TRIM / discard across mounted block volumes (admin) |
 | `fbdump [scaled]` | Dump 32-bpp framebuffer as base64 PPM over serial in bounded 1020-px strips (admin; ^C aborts) |
 | `gfx` | Graphics-stack overview (ICD counters + display info + render stats) |
-| `gfx stats` | Read-only frame counters (`frames composed`, `frames presented`, clean/partial/full); ungated, so a COM1 line can read them. Used by `tools/test/gfx-frames-clean-smoke.sh` |
+| `gfx stats` | Frame counters (`frames composed`, `frames presented`, clean/partial/full) and the present rate since the previous reading; ungated, so a COM1 line can read them. Used by `tools/test/gfx-frames-clean-smoke.sh` |
 | `gfx reset` | Reset render-stats counters (frames composed/presented, dirty pixels) |
 | `vbe [W H [32]]` | Query the Bochs VBE controller, or set W x H x 32 the way Settings > Display does (windows re-laid out; not saved) |
 | `dpms [on\|standby\|suspend\|off]` | Query / set VESA monitor power state |
@@ -441,7 +441,7 @@ All write-side FAT operations are admin-gated.
 | `nslookup <name>` | DNS A-record lookup | Resolver 10.0.2.3 |
 | `ntp [ip]` | NTP query (default 216.239.35.0) | |
 | `http <ip> [port [path]]` | TCP connect + GET, prints 16 lines | |
-| `net <up\|status\|test>` | Bring up / status / end-to-end smoke | |
+| `net <up\|status\|test\|ipv6\|nfs\|print>` | Bring up / status / end-to-end smoke / IPv6, NFS and print-spooler views (admin) | |
 | `firewall <sub>` | Rule table / stats / denial log / conntrack / default policy. Whole verb gated on `kCapNetAdmin` | |
 | `firewall except [<seq>\|add <spec>]` | Allow a logged denial (`<seq>` from `firewall log`), or install a spec `<in\|out>:<proto>:<addr>/<mask>:<port>`. See [Security Exceptions](../security/Security-Exceptions.md) | |
 | `usbnet [args...]` | USB-network helpers | |

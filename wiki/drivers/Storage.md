@@ -252,9 +252,12 @@ core in `sdhci.cpp` / `sdhci_blk.cpp`.
 - **FAT32**: read path live. LFN walker validates the per-fragment
   checksum against the trailing SFN (orphaned LFN runs fall back to
   the 8.3 name).
-- **ext4**: read path live; extent trees of any valid depth are
-  walked. Scoped write on DuetOS-owned volumes only.
-- **NTFS**: read-only tier in progress.
+- **ext4**: read path live, including multi-depth extent trees. Write
+  functions are driver-level only.
+- **NTFS**: read path live; ownership-gated write functions exist on
+  DuetOS-owned volumes.
+- Boot scans ext4 and NTFS volumes, but nothing mounts either in
+  production.
 - **ramfs**: in-memory tree used as the boot root and per-process
   jail.
 
@@ -324,17 +327,23 @@ destroy (every user is a boot self-test). Host test:
 - `Fat32Delete*` and `Fat32Truncate*` auto-flush on success — a
   successful return means metadata is on durable media, not just
   in the device's volatile cache.
-- `FreeClusterChain` coalesces freed clusters into the longest
-  physically-contiguous run and discards each run before
-  returning. Non-discard backends pay no overhead.
+- `Fat32ReleaseChain` coalesces the freed clusters of a published
+  chain into physically-contiguous runs and discards them after the
+  zeroed FAT entries are flushed. `FreeClusterChain`, the rollback
+  free, neither flushes nor discards; `fstrim` recovers those
+  clusters. Non-discard backends get no discard calls.
 
 ## Known Limits / GAPs
 
-- **Linux ext4 and foreign NTFS volumes are read-only.** Only volumes DuetOS itself marked as its own can be written: ext4 within the limits in [ext4.md](../filesystem/ext4.md), NTFS by its ownership-gated scoped write (T7-04).
-- **No buffer cache between VFS and block.** Every FS backend
-  re-reads sectors on every metadata walk. Haiku-style
-  transactional `block_cache` is the next slice (see
-  `wiki/reference/Roadmap.md`).
+- **No program reaches ext4 or NTFS writes.** The write functions are
+  driver-level only, ownership-gated to DuetOS-owned volumes, and nothing
+  mounts ext4 or NTFS in production. Foreign volumes are read-only.
+- **No shared buffer cache between VFS and block.** Each file
+  system keeps only small caches of its own: FAT32 a FAT sector and a
+  path cache, exFAT a FAT sector and a chain position, DuetFS its mount
+  metadata. Anything else is read again. File-backed mappings use
+  the page cache (`kernel/mm/page_cache.h`), which file writes keep
+  up to date.
 - **AHCI uses one command slot.** Read/write/flush/discard are
   all serial. NCQ slots 0..3 is the next throughput slice.
 

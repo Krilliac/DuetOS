@@ -3,8 +3,8 @@
 > **Audience:** Net stack hackers, QA
 >
 > **Execution context:** Kernel — verdicts run on the IPv4 and IPv6
-> ingress (IRQ/softirq RX) and egress (TX) paths; edits run in process
-> context
+> ingress (NIC RX polling tasks) and egress (TX) paths; edits run in
+> process context
 >
 > **Maturity:** active — stateful packet filter with conntrack, denial
 > ring, and a `firewall` shell command, wired into the IPv4 and IPv6 hooks
@@ -97,14 +97,11 @@ counters.
   matching / hit-counter increment / toggle / remove.
   Runs at the same point as the other net subsystem
   self-tests.
-- **NAT hook.** `FwRegisterNatHook` installs
-  `nat::NatFirewallHook` at boot (`kernel/net/nat.{h,cpp}`:
-  stateful SNAT/DNAT). The firewall reads the hook pointer
-  under its lock and invokes it strictly outside the lock,
-  so firewall and NAT locks never nest (`FwEvaluatePacket`).
-  A `false` return (NAT explicitly dropped the packet) becomes
-  a Deny verdict: before rule evaluation on ingress, after an
-  Allow verdict on egress.
+- **NAT hook.** The NAT engine (`kernel/net/nat.{h,cpp}`: stateful
+  SNAT/DNAT) and its firewall hook are registered at boot, but no
+  packet passes through them: only `FwEvaluatePacket` calls the hook
+  and nothing calls that function. No traffic is translated or dropped
+  by NAT today; see the [Roadmap](../reference/Roadmap.md).
 - **Boot-time exceptions.** The repeatable `fw-allow=` boot
   token installs exceptions without an operator present
   (grammar in `kernel/net/fw_exception.h`); `firewall except`
@@ -149,22 +146,22 @@ firewall add in tcp 10.0.2.0/24 0.0.0.0/0 any 80 allow
 firewall list
 ```
 
-The kernel shell runs trusted, so its calls satisfy
-`kCapNetAdmin` automatically; a future userland editor
-issuing the same calls through a syscall surface will
-gate on the cap.
+Every `firewall` subcommand, `list`, `stats` and `log` included, needs
+an admin session on the same input line or a live `elevate NetAdmin`
+lease; otherwise the shell prints DENIED. A future userland editor
+issuing the same calls through a syscall surface will gate on the cap.
 
 ## Threading & Locking Model
 
 - **Verdicts** (`FwEvaluate` / `FwEvaluateV6` / `FwEvaluateIcmpv6` from `Ipv4HandleIncoming`,
   `IfaceTx`, `Ipv6SendTcpSegment`, `Ipv6SendUdp` and
-  `Ipv6HandleIncoming`) run on the network RX/TX path — IRQ/softirq
-  context for received frames, the sender's context on TX. They must not
-  sleep.
+  `Ipv6HandleIncoming`) run on the network RX/TX path — the NIC
+  driver's RX polling task for received frames, the sender's context on
+  TX. They must not sleep.
 - **Edits** (`FwAdd` / `FwRemove` / `FwToggle` / `FwSetDefaultPolicy`)
   run in process context. Today they come from the boot path (the ME/PSP
   guard's port blocks, and exceptions seeded from `fw-allow=` boot
-  tokens) and from the trusted kernel shell's `firewall` command. The
+  tokens) and from the kernel shell's admin-gated `firewall` command. The
   boot-time edits happen after the IP stack is up, so rule edits already
   race live traffic today.
 - **Reads** (`FwLogSnapshot`, `Stats`, the conntrack snapshot) back the
@@ -186,10 +183,11 @@ gate on the cap.
   and raises the rate-limited denial toast only after releasing it;
   snapshot readers copy complete bounded arrays under the lock and never
   hand out pointers to live entries.
-- **NAT hook.** The optional NAT hook (`FwRegisterNatHook`, registered at
-  boot with `nat::NatFirewallHook` from `kernel/net/nat.cpp`) is read
-  under `g_firewall_lock` (`FwGetNatHook`) and called strictly outside
-  it. The firewall lock and NAT's own lock therefore never nest.
+- **NAT hook.** The NAT hook (`FwRegisterNatHook`, registered at boot
+  with `nat::NatFirewallHook` from `kernel/net/nat.cpp`) is read under
+  `g_firewall_lock` (`FwGetNatHook`) and would be called strictly
+  outside it, so the firewall lock and NAT's own lock never nest. Its
+  only caller, `FwEvaluatePacket`, is not on any packet path.
 - **Lockdep.** `g_firewall_lock` has no named lockdep class; its
   initializer uses `sync::kLockClassUnclassified`, so lockdep does not
   order it against other locks.

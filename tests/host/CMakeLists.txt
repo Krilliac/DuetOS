@@ -7181,6 +7181,8 @@ host_kernel_function(linux_pipe_try_callsites subsystems/linux/pidfd_splice.cpp 
 # net_loopback_pipe_try links the hosted Rust parser staticlib (defined only off MSVC): Unix/Clang only.
 if(NOT MSVC)
 add_host_test(net_loopback_pipe_try)
+# A lost socket deadline must fail the test, not hang the suite.
+set_tests_properties(net_loopback_pipe_try PROPERTIES TIMEOUT 60)
 target_compile_definitions(test_net_loopback_pipe_try PRIVATE DUETOS_HOST_TEST=1 DUETOS_NET_STUBS_EXTERNAL_PIPES=1)
 target_compile_options(test_net_loopback_pipe_try PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-variable -Wno-unused-parameter)
 target_include_directories(test_net_loopback_pipe_try BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
@@ -7497,6 +7499,8 @@ add_host_test(sched_rt_order_l11)
 target_compile_definitions(test_sched_rt_order_l11 PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_sched_rt_order_l11 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/sched/rt_policy.cpp")
 add_test(NAME sched_rt_order_wiring_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-sched-rt-order-wiring-contract.py")
+# Balance cadence, wake placement and tick decisions (kernel/sched/sched_load_policy.h).
+add_host_test(sched_load_policy)
 # L11 C7 (B22): truncate -> SIGBUS past-EOF page revocation & truncate_seq TOCTOU.
 if(NOT MSVC)
     add_host_test(page_cache_truncate_sigbus_l11)
@@ -8970,8 +8974,9 @@ add_test(NAME l07_desktop_input_wiring_contract COMMAND ${Python3_EXECUTABLE} "$
 # press is never completed by a Local packet; also pins the coalescer's never-fold-across-lines rule.
 add_host_test(pointer_line_guard)
 
-# L07 fix cycle 5: an overlay action (Quick Launcher, Aero start menu) runs on the Remote line when Remote input opened
-# or fed the overlay, even when a Local Enter activates it. Lifts the real wrappers and the reader's line-binding step.
+# L07 fix cycle 5: an overlay action (Quick Launcher, Aero start menu, Duet start menu) runs on the Remote line when
+# Remote input opened or fed the overlay, even when a Local Enter activates it. Lifts the real wrappers and the reader's
+# line-binding step.
 add_host_test(l07_overlay_line)
 target_compile_definitions(test_l07_overlay_line PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(l07_overlay_line drivers/video/quick_launcher.cpp "void SyncLauncherOpenAtomic" l07_ql_sync_open_atomic)
@@ -8987,6 +8992,16 @@ host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "bool Ae
 host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "bool AeroStartMenuFeedChar" l07_as_feed_char)
 host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "AeroStartAction AeroStartMenuTakePendingAction" l07_as_take_pending)
 host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "bool AeroStartMenuNeedsRemoteLine" l07_as_needs_remote_line)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "void DuetSyncOpen" l07_ds_sync_open)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "void DuetAfterInput" l07_ds_after_input)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "void DuetStartMenuOpen" l07_ds_open)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "bool DuetStartMenuIsOpen" l07_ds_is_open)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "bool DuetStartMenuHandleMouse" l07_ds_handle_mouse)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "bool DuetStartMenuWheel" l07_ds_wheel)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "bool DuetStartMenuFeedKey" l07_ds_feed_key)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "bool DuetStartMenuFeedChar" l07_ds_feed_char)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "QuickLaunchAction DuetStartMenuTakePendingAction" l07_ds_take_pending)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "bool DuetStartMenuNeedsRemoteLine" l07_ds_needs_remote_line)
 host_kernel_function(l07_overlay_line core/boot_tasks.cpp "void ExecuteQuickLaunchActionOnItsLine" l07_exec_quick_on_its_line)
 host_kernel_function(l07_overlay_line core/boot_tasks.cpp "void ExecuteAeroStartActionOnItsLine" l07_exec_start_on_its_line)
 host_kernel_function(l07_overlay_line drivers/video/menu.cpp "u32 PanelHeightFor" l07_menu_panel_height_for)
@@ -9507,9 +9522,10 @@ add_host_test(lg_ps2_modifiers)
 if(NOT MSVC)
     target_compile_options(test_lg_ps2_modifiers PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function)
 endif()
-fuvm_extract_span(lg_ps2_modifiers drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u64 kKeymapSize = 128;" lg_ps2_scan_consts_a)
+fuvm_extract_span(lg_ps2_modifiers drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u8 kScanCapsLock = 0x3A;" lg_ps2_scan_consts_a)
 fuvm_extract_span(lg_ps2_modifiers drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" lg_ps2_scan_consts_b)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u8 CurrentModifiers" lg_ps2_current_modifiers)
+host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u8 DeleteModifiers" lg_ps2_delete_modifiers)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" lg_ps2_translate_ext)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u16 TranslateFKey" lg_ps2_translate_fkey)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "char Ps2KeyboardReadChar" lg_ps2_read_char)
@@ -9577,12 +9593,13 @@ add_host_test(lg_ps2_inject_fairness)
 if(NOT MSVC)
     target_compile_options(test_lg_ps2_inject_fairness PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function)
 endif()
-fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u64 kKeymapSize = 128;" lg_fair_scan_consts_a)
+fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u8 kScanCapsLock = 0x3A;" lg_fair_scan_consts_a)
 fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" lg_fair_scan_consts_b)
 fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u64 kRingSize = 64;" "constinit u64 g_ring_tail = 0; // read cursor (task)" lg_fair_scan_ring)
 fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u64 kInjectRingSize = 32;" "    ++g_inject_tail;\n    return true;\n}" lg_fair_inject_ring)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u8 Ps2KeyboardRead" lg_fair_ps2_read)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u8 CurrentModifiers" lg_fair_current_modifiers)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u8 DeleteModifiers" lg_fair_delete_modifiers)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" lg_fair_translate_ext)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 TranslateFKey" lg_fair_translate_fkey)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" lg_fair_read_event)
@@ -10905,7 +10922,7 @@ if(NOT MSVC)
     if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         list(APPEND _dp_win32_c_flags -Wno-builtin-declaration-mismatch)
     endif()
-    foreach(_dpw advapi32 advapi32_32 ntdll_32 winhttp kernel32_32 steam steam_32
+    foreach(_dpw advapi32 advapi32_32 ntdll_32 winhttp wininet kernel32_32 steam steam_32
                  kernel32_sync kernel32_locale kernel32_io kernel32_fs kernel32_core kernel32_mod)
         add_executable(test_dp_win32_${_dpw} test_dp_win32_${_dpw}.c)
         target_compile_options(test_dp_win32_${_dpw} PRIVATE ${_dp_win32_c_flags})
@@ -10932,6 +10949,17 @@ if(NOT MSVC)
     add_executable(test_dp_win32_ucrtbase_32 test_dp_win32_ucrtbase_32.c dp_win32_ucrtbase_32_unit.c)
     target_compile_options(test_dp_win32_ucrtbase_32 PRIVATE ${_dp_win32_c_flags})
     add_test(NAME dp_win32_ucrtbase_32 COMMAND test_dp_win32_ucrtbase_32)
+
+    # DP-02: network byte order, localhost matching and the PE32 Winsock /
+    # IP Helper layouts, on both ws2_32 sources.
+    foreach(_dpn ws2_32_addr ws2_32_32_layout)
+        add_executable(test_dp_${_dpn} test_dp_${_dpn}.c)
+        target_compile_options(test_dp_${_dpn} PRIVATE ${_dp_win32_c_flags})
+        add_test(NAME dp_${_dpn} COMMAND test_dp_${_dpn})
+    endforeach()
+    # DP-03: the handle-allocation cases run threads.
+    target_link_libraries(test_dp_win32_winhttp PRIVATE Threads::Threads)
+    target_link_libraries(test_dp_win32_wininet PRIVATE Threads::Threads)
 endif()
 
 # Wave 9 LG-native-libc (B36/U18 + B39/U16/U17): kernel ProcessExitTimeSnapshot,
@@ -11698,3 +11726,250 @@ host_kernel_function(win32_memory_status ../userland/libs/kernel32/kernel32_sync
 host_kernel_function(win32_memory_status ../userland/libs/kernel32/kernel32_io.c "__declspec(dllexport) BOOL GetPhysicallyInstalledSystemMemory" wms_installed64)
 host_kernel_function(win32_memory_status ../userland/libs/kernel32_32/kernel32_32_misc.c "__declspec(dllexport) BOOL __stdcall GlobalMemoryStatusEx" wms_ex32)
 host_kernel_function(win32_memory_status ../userland/libs/kernel32_32/kernel32_32_misc.c "__declspec(dllexport) void __stdcall GlobalMemoryStatus" wms_legacy32)
+
+# fx-shell: the Duet start menu's pure state machine and layout (open, type to find apps / windows / settings / paths,
+# arrows, Enter, Esc, mouse, power section, paging the app list with the pointer alone, recently used).
+add_host_test(duet_start_menu)
+
+# fx-shell: popup menu geometry and label split, cap-height text centring, the island dock's gloss / shadow geometry,
+# and the memory / uptime readouts that replaced the FPS figure.
+add_host_test(shell_chrome_layout)
+
+# fx-shell review: no hover tooltip arms or paints while a shell overlay (popup menu, Quick Launcher, Alt+Tab HUD, Duet or
+# Aero start menu) is up. Compiles the kernel's own WidgetTooltipTrack / WidgetTooltipRender against recording stand-ins.
+add_host_test(shell_overlay_guard)
+host_kernel_function_optional(shell_overlay_guard drivers/video/widget.cpp "bool ShellOverlayIsOpen" sog_shell_overlay_is_open)
+host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTooltipTrack" sog_tooltip_track)
+host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTooltipRender" sog_tooltip_render)
+
+# fx-shell review: a path chosen in the start menu or the Quick Launcher is split into the folder names Files walks
+# (kernel/apps/files_path.h); anything the breadcrumb cannot hold exactly is refused. The walk is the kernel's own
+# FilesOpenPath and its helpers, run over a fake volume served through duetfs_readdir.
+add_host_test(files_open_path)
+host_kernel_function(files_open_path apps/files.cpp "void RescanDuetFs" fop_rescan_duetfs)
+host_kernel_function(files_open_path apps/files.cpp "void EnterDriveRoot" fop_enter_drive_root)
+host_kernel_function(files_open_path apps/files.cpp "bool DuetFsEnter" fop_duetfs_enter)
+host_kernel_function(files_open_path apps/files.cpp "bool FilesOpenPath" fop_files_open_path)
+
+# fx-shell review 2: the start menus and the Quick Launcher across a user switch (the gate closes them, the desktop
+# handover resets them: a query staged by one user must not run on the next user's Enter), and which hidden windows
+# their catalogs offer as minimized. The kernel's own overlay wrappers, LoginStart and the scrub table run over
+# stand-ins; a function the tree lacks extracts empty and the behaviour fails at run time.
+add_host_test(shell_overlay_handover)
+target_compile_definitions(test_shell_overlay_handover PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "void SyncLauncherOpenAtomic" soh_ql_sync_open_atomic)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "void QuickLauncherOpen" soh_ql_open)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "void QuickLauncherOpenPalette" soh_ql_open_palette)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "void QuickLauncherClose" soh_ql_close)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "bool QuickLauncherIsOpen" soh_ql_is_open)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "bool QuickLauncherFeedKey" soh_ql_feed_key)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "bool QuickLauncherFeedChar" soh_ql_feed_char)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "QuickLaunchAction QuickLauncherTakePendingAction" soh_ql_take_pending)
+host_kernel_function_optional(shell_overlay_handover drivers/video/quick_launcher.cpp "void QuickLauncherResetForLogout" soh_ql_reset_for_logout)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "void AeroStartMenuOpen" soh_as_open)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "void AeroStartMenuClose" soh_as_close)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "bool AeroStartMenuIsOpen" soh_as_is_open)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "bool AeroStartMenuFeedKey" soh_as_feed_key)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "bool AeroStartMenuFeedChar" soh_as_feed_char)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "AeroStartAction AeroStartMenuTakePendingAction" soh_as_take_pending)
+host_kernel_function_optional(shell_overlay_handover drivers/video/aero_start_menu.cpp "void AeroStartMenuResetForLogout" soh_as_reset_for_logout)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetSyncOpen" soh_ds_sync_open)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetAfterInput" soh_ds_after_input)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetStartMenuOpen" soh_ds_open)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetStartMenuClose" soh_ds_close)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "bool DuetStartMenuIsOpen" soh_ds_is_open)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "bool DuetStartMenuFeedKey" soh_ds_feed_key)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "bool DuetStartMenuFeedChar" soh_ds_feed_char)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "QuickLaunchAction DuetStartMenuTakePendingAction" soh_ds_take_pending)
+host_kernel_function_optional(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetStartMenuResetForLogout" soh_ds_reset_for_logout)
+host_kernel_function(shell_overlay_handover core/boot_tasks.cpp "void CloseOverlaysForQuickLauncher" soh_close_overlays)
+host_kernel_function_optional(shell_overlay_handover core/boot_tasks.cpp "void ShellOverlaysCloseForGate" soh_overlays_close_for_gate)
+host_kernel_function(shell_overlay_handover security/login.cpp "void LoginActiveStore" soh_login_active_store)
+host_kernel_function(shell_overlay_handover security/login.cpp "void ClearField" soh_login_clear_field)
+host_kernel_function(shell_overlay_handover security/login.cpp "void LoginStart" soh_login_start)
+fuvm_extract_span(shell_overlay_handover security/login.cpp "struct DesktopScrubHook\n{" "\n};" soh_scrub_hook_struct)
+fuvm_extract_span(shell_overlay_handover security/login.cpp "constexpr DesktopScrubHook kDesktopScrubHooks[] = {" "\n};" soh_scrub_hook_table)
+host_kernel_function(shell_overlay_handover security/login.cpp "void ScrubDesktopAppState" soh_scrub_app_state)
+
+# fx-shell review 2: the main-drive name index behind the start menu / Quick Launcher file search (bounded breadth-first
+# walk, never a cut path, nothing deeper than Files walks), its catalog rows, and which hidden windows a catalog lists.
+add_host_test(drive_index)
+
+# fx-shell: static guard that the kernel still calls the pieces above (start routing and its input line, popup, dock,
+# stats, wallpaper, the shared overlay predicate, FilesOpenPath). Runs without a build.
+add_test(NAME shell_first_impression_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-shell-first-impression-contract.py")
+
+# fx-bar-shadow: no gap between an object and its soft shadow. Real
+# shadow.cpp against the baked atlas (shared with shadow_edge_join), and the
+# taskbar's own shadow call lifted out of taskbar.cpp.
+add_host_test(shadow_no_gap)
+target_sources(test_shadow_no_gap PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/shadow.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
+)
+target_include_directories(test_shadow_no_gap PRIVATE "${_fx_aa_shadow_atlas_dir}")
+host_kernel_function(shadow_no_gap drivers/video/taskbar.cpp "void DrawTaskbarShadow" taskbar_shadow)
+if(NOT MSVC)
+    target_compile_options(test_shadow_no_gap PRIVATE
+        -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
+endif()
+
+# b1-exfat-duetfs: exFAT cluster allocator cost, bounds and reuse. Same real
+# driver + Rust parser as exfat_multisector (target duetos_exfat_host_rust).
+add_host_test(exfat_allocator)
+target_compile_definitions(test_exfat_allocator PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_exfat_allocator
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat.cpp"
+)
+add_dependencies(test_exfat_allocator duetos_exfat_host_rust)
+target_link_libraries(
+    test_exfat_allocator
+    PRIVATE
+        "${DUETOS_EXFAT_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_exfat_allocator
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
+)
+
+# b1-exfat-duetfs: laying another filesystem over a block device makes DuetFS
+# forget the mount state it keeps.
+add_host_test(duetfs_foreign_format)
+target_compile_definitions(
+    test_duetfs_foreign_format
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)
+host_kernel_function(duetfs_foreign_format shell/shell_storage.cpp "void CmdMkfs" b1_cmd_mkfs)
+
+# b1-usb-input-net: USB absolute pointers, AltGr layouts, keyboard LEDs and
+# USB class auto-bind. The real usbhid Rust crate is built once (same rlib +
+# panic=abort staticlib recipe as duetos_exfat above).
+set(DUETOS_USBHID_RLIB "${DUETOS_HOST_RUST_DIR}/libusbhid.rlib")
+set(DUETOS_USBHID_HOST_STATICLIB "${DUETOS_HOST_RUST_DIR}/usbhid_host${CMAKE_STATIC_LIBRARY_SUFFIX}")
+set(DUETOS_USBHID_SOURCE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/hid_rust/src/lib.rs")
+set(DUETOS_USBHID_HOST_SHIM "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/usbhid_fuzz_shim.rs")
+add_custom_command(
+    OUTPUT "${DUETOS_USBHID_RLIB}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${DUETOS_HOST_RUST_DIR}"
+    COMMAND "${DUETOS_HOST_RUSTC_EXECUTABLE}" --edition=2021 -C panic=abort --crate-type=rlib --crate-name usbhid -O
+            "${DUETOS_USBHID_SOURCE}" -o "${DUETOS_USBHID_RLIB}"
+    DEPENDS "${DUETOS_USBHID_SOURCE}"
+    COMMENT "Building hosted usbhid rlib"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${DUETOS_USBHID_HOST_STATICLIB}"
+    COMMAND "${DUETOS_HOST_RUSTC_EXECUTABLE}" --edition=2021 -C panic=abort --crate-type=staticlib
+            --extern "usbhid=${DUETOS_USBHID_RLIB}" "${DUETOS_USBHID_HOST_SHIM}" -o "${DUETOS_USBHID_HOST_STATICLIB}"
+    DEPENDS "${DUETOS_USBHID_HOST_SHIM}" "${DUETOS_USBHID_RLIB}"
+    COMMENT "Building hosted usbhid static library"
+    VERBATIM
+)
+add_custom_target(duetos_usbhid_host_rust DEPENDS "${DUETOS_USBHID_HOST_STATICLIB}")
+
+# hw-usb-abs-pointer: QEMU usb-tablet positions through the real descriptor
+# walk, HidMouseInjectWithLayout and the packet coalescer.
+add_host_test(hid_absolute_pointer)
+target_compile_definitions(test_hid_absolute_pointer PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(
+    test_hid_absolute_pointer PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/hid_rust/include"
+)
+target_sources(
+    test_hid_absolute_pointer
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/hid_descriptor.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_input.cpp"
+)
+add_dependencies(test_hid_absolute_pointer duetos_usbhid_host_rust)
+target_link_libraries(test_hid_absolute_pointer PRIVATE "${DUETOS_USBHID_HOST_STATICLIB}")
+set_property(TARGET test_hid_absolute_pointer APPEND PROPERTY LINK_DEPENDS "${DUETOS_USBHID_HOST_STATICLIB}")
+# The Rust crate's own unit tests (descriptor fields, limits).
+add_test(
+    NAME usbhid_rust_unit
+    COMMAND "${CMAKE_COMMAND}" -E chdir "${DUETOS_HOST_RUST_DIR}" "${CMAKE_COMMAND}"
+            "-DRUSTC=${DUETOS_HOST_RUSTC_EXECUTABLE}" "-DSRC=${DUETOS_USBHID_SOURCE}"
+            -P "${CMAKE_SOURCE_DIR}/run_rust_unit_tests.cmake"
+)
+
+# x-a11y-03-altgr-iso-key: the real layout tables, the PS/2 event decoder and
+# the HID decoder: AltGr level, the key next to left Shift, right Alt as AltGr.
+add_host_test(keyboard_altgr_layouts)
+target_compile_definitions(test_keyboard_altgr_layouts PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(
+        test_keyboard_altgr_layouts PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function
+    )
+endif()
+target_sources(
+    test_keyboard_altgr_layouts
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/keymaps.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
+)
+fuvm_extract_span(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u8 kScanCapsLock = 0x3A;" altgr_scan_consts_a)
+fuvm_extract_span(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" altgr_scan_consts_b)
+host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "u8 CurrentModifiers" altgr_current_modifiers)
+host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "u8 DeleteModifiers" altgr_delete_modifiers)
+host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" altgr_translate_ext)
+host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "u16 TranslateFKey" altgr_translate_fkey)
+host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" altgr_read_event)
+
+# hw-usb-net-bt-autobind: the matcher over configuration descriptors, the bind
+# task's pass, and the route choice between a PCI and a USB NIC.
+add_host_test(usb_class_match)
+target_compile_definitions(test_usb_class_match PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_usb_class_match PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_class_bind.cpp"
+)
+host_kernel_function(usb_class_match net/stack.cpp "bool ActiveIpv4ConfigRead" ucm_active_config)
+host_kernel_function(usb_class_match net/stack.cpp "bool Ipv4ConfigForTargetRead" ucm_target_config)
+host_kernel_function(usb_class_match drivers/usb/xhci_admin.cpp "u32 XhciEnumerateDeviceTokens" ucm_device_tokens)
+host_kernel_function(usb_class_match drivers/usb/xhci_admin.cpp "UsbClassDriver XhciDeviceClassDriver" ucm_device_class_driver)
+host_kernel_function(usb_class_match security/login.cpp "bool LoginActiveLoad" ucm_login_active_load)
+host_kernel_function(usb_class_match security/login.cpp "void LoginActiveStore" ucm_login_active_store)
+host_kernel_function(usb_class_match security/login.cpp "bool LoginIsActive" ucm_login_is_active)
+if(TARGET test_xhci_lifecycle_w3sc2)
+    host_kernel_function(xhci_lifecycle_w3sc2 drivers/usb/xhci_admin.cpp "UsbClassDriver XhciDeviceClassDriver" xlc_device_class_driver)
+endif()
+
+# hw-keyboard-leds: Caps Lock from any keyboard, its light on PS/2 and USB, and
+# scan codes that arrive around the keyboard's acknowledgement.
+add_host_test(keyboard_leds)
+target_compile_definitions(test_keyboard_leds PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(
+        test_keyboard_leds PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function
+    )
+endif()
+target_sources(
+    test_keyboard_leds
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/keymaps.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/keyboard_leds.cpp"
+)
+fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u16 kDataPort = 0x60;" "constexpr u16 kStatusPort = 0x64;" leds_ports)
+fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u8 kStatusOutputFull = 1U << 0;" "constexpr u8 kStatusMouseData = 1U << 5;" leds_status)
+fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u64 kRingSize = 64;" "constinit u64 g_ring_tail = 0; // read cursor (task)" leds_ring)
+fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u8 kScanCapsLock = 0x3A;" leds_scan_consts_a)
+fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" leds_scan_consts_b)
+fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constinit bool g_command_waiting = false;" "constexpr u8 kKbdResend = 0xFE;" leds_command_state)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "void IrqHandler" leds_irq_handler)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "u8 CurrentModifiers" leds_current_modifiers)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "u8 DeleteModifiers" leds_delete_modifiers)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" leds_translate_ext)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "u16 TranslateFKey" leds_translate_fkey)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" leds_read_event)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool KbdCommand" leds_kbd_command)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool Ps2KeyboardSendTypematic" leds_send_typematic)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool Ps2KeyboardSendLeds" leds_send_leds)
+host_kernel_function(keyboard_leds drivers/usb/xhci_input.cpp "bool XhciKeyboardsSetLeds" leds_xhci_set)
+
+# c-pe32-cxx: the PE32 (i386) C++ exception personality (duet_cxx_frame32.h)
+# on hand-built FuncInfo / ThrowInfo tables.
+add_host_test(pe32_cxx_frame)
+target_compile_definitions(test_pe32_cxx_frame PRIVATE DUETOS_HOST_TEST=1)

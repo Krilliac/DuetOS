@@ -15,6 +15,10 @@ static void whttp_set_last_error(unsigned int err)
 {
     g_w2a_last_error = err;
 }
+static unsigned int whttp_get_last_error(void)
+{
+    return g_w2a_last_error;
+}
 static long long winhttp_sock_op(long long op, long long a1, long long a2, long long a3, long long a4, long long a5)
 {
     return w2a_sock_op(op, a1, a2, a3, a4, a5);

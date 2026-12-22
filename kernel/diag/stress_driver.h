@@ -12,6 +12,7 @@
  *
  * Cmdline tokens (consumed by ParseAndArm):
  *   stress=cpu  | stress=mem | stress=mix | stress=spin
+ *   stress=sched        - scheduler benchmark (diag/sched_bench.h)
  *   stress-secs=<N>     — wall-clock window (default 10)
  *   stress-workers=<N>  — CPU worker count for cpu/mix (default 8)
  *   stress-mib=<N>      — MiB to allocate for mem/mix (default 32)

@@ -215,7 +215,18 @@ pointer/length pair.
 End-to-end USB keyboard input on boot. The boot-protocol report layout
 (8-byte fixed-format report) is decoded into key events and routed
 into the input subsystem. Key events feed the kernel shell + the
-compositor's focused window.
+compositor's focused window. Caps Lock toggles the latch all local keyboards
+share, and `XhciKeyboardsSetLeds` sends its light to every USB keyboard
+([Input](Input.md#caps-lock-and-keyboard-lights)).
+
+## USB tablet and other absolute pointers
+
+An Input item without the Relative flag carries a position. `hid_rust` reports
+the flag and the logical range of each axis; `xhci_input.cpp` scales the value
+to 0..65535 and marks the packet absolute
+([Input](Input.md#absolute-pointers)). A report outside the logical range
+(null state) or too short moves nothing. Covers QEMU's `usb-tablet` and
+devices whose top collection is Mouse; digitizer collections are declined.
 
 ## CDC-ECM
 
@@ -227,8 +238,8 @@ adapters. Class requests go to the communication interface named by
 the CDC Union descriptor (fallback `data_iface - 1` with a one-time
 WARN for devices without one).
 
-GAP: probe is manual (`CdcEcmProbe()` from the shell's network
-commands) — no hot-plug auto-probe yet.
+One device at a time; it starts by itself (see
+[Automatic binding](#automatic-binding-network-and-bluetooth)).
 
 ## RNDIS
 
@@ -278,7 +289,65 @@ Both USB NIC drivers (CDC-ECM, RNDIS):
   buffers quarantined. The RX task is spawned once and reused across
   re-probes. `test_usbnet_w3c4` pins all of it.
 
-GAP: probe is manual (`RndisProbe()`) — no hot-plug auto-probe yet.
+## Automatic binding (network and Bluetooth)
+
+`kernel/drivers/usb/usb_class_bind.{h,cpp}`.
+
+A USB network adapter, a tethered phone or a Bluetooth adapter starts by
+itself, at boot and on hot-plug:
+
+- `UsbClassMatchConfig` reads the configuration descriptor enumeration has
+  just fetched and names the one driver that can run the device: CDC-ECM
+  (control interface 02/06, address descriptor, data endpoints on alternate
+  setting 1), RNDIS (02/02/FF, EF/04/01 or E0/01/03) or btusb (E0/01/01 with
+  bulk and event endpoints). NCM, modems, vendor-specific adapters and hubs
+  are not matches. `DeviceState::class_driver` keeps the answer.
+- The `usb-bind` task calls that driver's `*ProbeDevice(token)`; no control
+  transfer goes to any other device. The task is created when the first such
+  device appears and then sleeps until the next one.
+- Enumeration owns a device until `XhciEnumerationFinished` marks it
+  (`DeviceState::enumerated`): at the end of `InitOne`, and at the end of a
+  port re-attach for the device and everything behind it. Before that
+  `XhciDeviceClassDriver`, `XhciDeviceHasMassStorage` and
+  `XhciKeyboardsSetLeds` skip the device and the public control transfers
+  refuse it, because enumeration's own transfers do not take `Ep0Scope`. A new
+  enumeration path must end with that call.
+- **Sign-in screen:** while it is up (also when the PC is locked) no new device
+  starts. It waits without using up an attempt and starts right after the
+  sign-in. A running adapter keeps running, and an image without a sign-in
+  starts devices at once.
+- Devices present at power-on bind when boot has finished: the boot self-tests
+  use fixed interface slots. A failed bring-up
+  is retried after 1, 2, 4 and 8 s and then given up until the device is
+  plugged in again. A second device for a busy driver takes over when the
+  first leaves.
+- `[usb-bind] rndis online` on the serial log and a "USB network adapter ready"
+  notice on the desktop mark success. `usbnet probe` and `bt probe` still try
+  every device by hand.
+- **Default route:** the interface slot is the metric. PCI NICs fill slots
+  from 0, USB NICs from the top, and the lowest slot with a lease carries the
+  default route and DNS. A USB NIC is the way out only while no PCI NIC has a
+  lease.
+- **What a USB lease can and cannot capture:** a neighbour match beats every
+  gateway, and whoever plugs the adapter in runs its DHCP server. While a
+  built-in NIC has a gateway, a USB NIC (with a static address too) is therefore
+  chosen only for targets that are both in its subnet and in a private (10/8,
+  172.16/12, 192.168/16), link-local or carrier-grade NAT range
+  (`net/removable_iface.h`, `Ipv4ConfigForTargetRead`). The built-in NIC's own
+  gateway and DNS server are never among them, so name lookups stay on the
+  built-in network. The DHCP client refuses a lease wider than /8 on every NIC.
+  Limit: any other private address behind the built-in gateway, such as a file
+  server in another office subnet, goes to the USB NIC when its lease covers it.
+
+GAP: a device that also has an audio, HID or storage function is not bound
+automatically, because that function already selected the configuration.
+
+Tests: `test_usb_class_match`; `tools/test/usb-net-hotplug-smoke.sh`
+(`USBNET_COLD=1` for an adapter present from power-on, `USBNET_BOOTS=N`)
+checks the lease and that the e1000e still answers; `USBNET_SIGN_IN=1` checks
+that nothing starts at the sign-in screen. `test_xhci_lifecycle_w3sc2` checks
+that no driver is offered a device enumeration still talks to. Bluetooth is covered by
+the host test only: QEMU has no Bluetooth adapter.
 
 ## Known Limits / GAPs
 

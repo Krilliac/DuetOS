@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/usb/usb_class_bind.h"
 #include "util/types.h"
 
 /*
@@ -57,14 +58,10 @@
  *     bInterval and the slot's speed (xhci::XhciIntervalFromBInterval);
  *     a fixed 8 ms is only the fallback when either is unknown.
  *
- * Wiring: like `CdcEcmProbe`, `BtusbProbe` is deliberately NOT
- * auto-called at boot. Auto-probing every enumerated device runs
- * control transfers + spawns an RX pump that races the shared xHCI
- * event-ring consumer with the HID poll task, which regresses the
- * e1000 DHCP path until the follow-up TRB-dispatch slice lands (see
- * the CdcEcmProbe note in kernel/core/main.cpp). It is invokable on
- * demand via the `bt probe` shell subcommand. The probe logic is
- * boot self-tested (`[btusb] selftest pass`).
+ * Wiring: the "usb-bind" task (usb_class_bind.h) calls
+ * `BtusbProbeDevice` when enumeration finds a Bluetooth interface.
+ * `BtusbProbe` tries every device on demand (`bt probe`). The probe
+ * logic is boot self-tested (`[btusb] selftest pass`).
  *
  * Subsystem isolation: kernel-owned. The ACL pump hands raw HCI
  * ACL packets to `duetos::net::bluetooth::BtHidDeliverAcl`; the
@@ -107,8 +104,12 @@ struct BtusbStats
 /// Probe + bring up a USB Bluetooth controller and start the ACL
 /// RX pump. Returns true if a controller was found and brought up.
 /// Safe to call when none is attached (returns false, no side
-/// effects). Invoked on demand (shell `bt probe`), not at boot.
+/// effects). For the shell's `bt probe`.
 bool BtusbProbe();
+
+/// Bring the driver up on this one device (the "usb-bind" task,
+/// usb_class_bind.h). Task context.
+UsbClassBindResult BtusbProbeDevice(u64 device_token);
 
 /// Snapshot of driver state for the `bt` shell command.
 BtusbStats BtusbStatsRead();

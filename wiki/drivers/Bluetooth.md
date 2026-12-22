@@ -9,11 +9,11 @@
 ## Overview
 
 Bluetooth on DuetOS lives at [`kernel/net/bluetooth/`](../../kernel/net/bluetooth/).
-USB (`btusb`, started with `bt probe`) and legacy-UART H:4 controllers
-attach to `bt_host`, which does LE scan, connect, SMP pairing and
-HID-over-GATT for keyboard, mouse and gamepad.
+USB (`btusb`, [bound automatically](USB.md#automatic-binding-network-and-bluetooth))
+and legacy-UART H:4 controllers attach to `bt_host`, which does LE scan,
+connect, SMP pairing and HID-over-GATT for keyboard, mouse and gamepad.
 
-Limits: nothing binds a controller automatically at boot, bonds are lost
+Limits: a UART controller is attached only by `bt uart`, bonds are lost
 at reboot, there is no H:5 or high-speed-UART / ACPI serdev support, SCO
 is not bridged to audio, and none of it has been verified with a real
 radio.
@@ -166,10 +166,10 @@ path) and interrupt-IN → HCI event processing (diag ring +
 adapter stamping from the Command_Complete answers,
 Disconnection_Complete → `BtHidUnregister`). The interrupt-IN
 xHCI primitive is additive — independent `DeviceState` fields +
-functions — so no bulk/HID/EP0 caller is perturbed. Like
-`CdcEcmProbe` it is not auto-claimed at boot (event-ring race;
-see the CdcEcmProbe note in `kernel/core/boot_bringup.cpp`); invoked on
-demand via the `bt probe` shell command. A successful probe attaches
+functions — so no bulk/HID/EP0 caller is perturbed. An adapter is
+claimed when it is enumerated, at boot or on hot-plug
+([USB](USB.md#automatic-binding-network-and-bluetooth)); `bt probe`
+tries every device by hand. A successful bring-up attaches
 `bt_host`, which scans, connects, pairs over SMP and runs GATT (HOGP)
 discovery.
 
@@ -297,12 +297,13 @@ The HCI codec has no gate (pure arithmetic). `bt connect`, `confirm`,
 `passkey` and `uart` require an administrator shell line
 (`RequireAdmin`); there is no Bluetooth capability. `bt probe` has no
 administrator check today, although it powers the radio and starts an
-active LE scan.
+active LE scan. Automatic binding does the same for any adapter plugged
+in, but not while the sign-in screen is up.
 
 ## Known Limits / GAPs
 
-- **No automatic bind.** A USB adapter needs `bt probe`, a UART
-  controller needs `bt uart`; nothing attaches at boot by default.
+- **No automatic bind for UART controllers.** They need `bt uart`; USB
+  adapters bind by themselves.
 - **Bonds are in memory only** and are lost at reboot.
 - **Never verified with a real radio.** The layers are boot self-tested
   and host-tested.

@@ -5,9 +5,10 @@
 /*
  * Pop-up menu primitive.
  *
- * Vertical stack of text items in a framed panel anchored to a
- * screen point. Drives both the START menu and the right-click
- * desktop / window / system / file context menus.
+ * Vertical stack of text rows in a padded, rounded panel anchored to a
+ * screen point. Drives the right-click desktop / window / system / file
+ * context menus and Win32 TrackPopupMenu. The Start menu is a separate
+ * overlay (duet_start_menu.h, aero_start_menu.h).
  *
  * Capabilities:
  *   - Up to kMenuMaxStack nested panels (root + 3 submenus).
@@ -15,14 +16,19 @@
  *   - Keyboard navigation via MenuFeedKey: Up/Down move highlight,
  *     Right opens a submenu, Left/Esc closes one panel, Enter
  *     activates the hovered item (returns its action_id).
- *   - Per-item flags: disabled (greyed + non-clickable), checked
- *     (radio glyph), separator (1-px line, no row body), submenu
- *     (right-pointing chevron + nested panel on activation).
+ *   - Per-item flags: disabled (dim + non-clickable), checked (check
+ *     mark in a left gutter), separator (short row with a hairline),
+ *     submenu (chevron + nested panel on activation).
+ *   - Shortcut text: a label of the form "Copy\tCtrl+C" draws "Ctrl+C"
+ *     right-aligned in muted ink (the Win32 accelerator convention).
+ *
+ * Geometry (row / separator heights, padding, corner radius, the label
+ * split) lives in menu_layout.h, shared with the host test.
  *
  * Scope limits:
  *   - Single global instance (one menu open at a time).
- *   - Fixed item count + width + row height per panel.
- *   - No icons. No keyboard accelerators / underlined letters.
+ *   - Fixed panel width; a label wider than its row ends in "..".
+ *   - No icons. No underlined mnemonic letters.
  *
  * Context: kernel. Render from DesktopCompose (after taskbar) so
  * the menu always sits on top. Dispatch from the mouse-reader
@@ -50,7 +56,7 @@ constexpr u32 kMenuMaxItemsPerPanel = 12;
 
 struct MenuItem
 {
-    const char* label;       // nullptr OK if separator flag set
+    const char* label;       // "Label" or "Label\tShortcut"; nullptr OK if separator flag set
     u32 action_id;           // 0 = unused; activate returns 0 for a no-op row
     u32 flags;               // bitmask of kMenuItemFlag*
     const MenuItem* submenu; // nullable; only consulted when flags has Submenu bit
@@ -113,13 +119,9 @@ bool MenuIsOpen();
 /// Read it under the compositor lock, in the same hold as the activation.
 bool MenuNeedsRemoteLine();
 
-/// True iff the root panel currently open is the taskbar Start Menu
-/// (context == 0, window_identity == 0, root item 0 is "APPS").
-/// Used by the taskbar to paint the active/open state on the START cell.
-bool MenuIsStartMenuOpen();
-
-/// Paint every open panel, low-to-high, plus the Alt+Tab HUD overlay when
-/// open. Called from DesktopCompose AFTER taskbar so overlays sit on top.
+/// Paint the overlay layer above the taskbar: the Duet start menu when open,
+/// every open popup panel low-to-high, then the Alt+Tab HUD and the Quick
+/// Launcher. Called from DesktopCompose AFTER taskbar so overlays sit on top.
 void MenuRedraw();
 
 /// Hit-test the topmost panel only and return the action_id of
@@ -174,10 +176,5 @@ u32 MenuActivateHover();
 /// Returns the action_id if the key produced an activation (Enter
 /// on a non-submenu, non-disabled, non-separator row), else 0.
 u32 MenuFeedKey(u16 key_code);
-
-/// Height in pixels the topmost panel will paint at. Useful for
-/// callers anchoring the menu to the bottom of a button (popup
-/// grows upward).
-u32 MenuPanelHeight();
 
 } // namespace duetos::drivers::video
