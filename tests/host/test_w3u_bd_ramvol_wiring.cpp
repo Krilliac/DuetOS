@@ -34,6 +34,10 @@
 #include "fs/file_times.h"
 #include "subsystems/linux/linux_stat_times.h"
 #include "subsystems/linux/syscall_internal.h"
+#if __has_include("subsystems/linux/linux_mount_gate.h")
+#include "subsystems/linux/linux_mount_gate.h"
+#define W3UBD_HAS_MOUNT_GATE 1
+#endif
 
 #include <cstring>
 #include <string>
@@ -101,6 +105,18 @@ int g_unexpected_duetfs_calls = 0;
 bool g_duet_dev_ro = false;
 u32 g_duet_trunc_status = fs::duetfs::kStatusOk;
 int g_duet_trunc_calls = 0;
+
+// Lane d-rofs: network shares at /nas (SMB2) and /nfs (NFSv3) and a stale mount
+// at /gone and a FAT32 mount `-o ro` at /fatro, over a visible FAT32 volume 0. Off for the RamVol tests above them.
+bool g_net_mounts = false;
+int g_fat0_calls = 0; // stat / open calls that reached FAT32 volume 0
+
+bool UnderMount(const char* path, const char* point)
+{
+    const std::size_t n = std::strlen(point);
+    return g_net_mounts && path != nullptr && std::strncmp(path, point, n) == 0 &&
+           (path[n] == '/' || path[n] == '\0');
+}
 
 i32 FakeDuetBlockRead(void*, u32, u8*)
 {
@@ -312,6 +328,18 @@ bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBacken
 {
     if (path == nullptr || out == nullptr)
         return false;
+    if (UnderMount(path, "/gone"))
+        return false;
+    if (UnderMount(path, "/nas") || UnderMount(path, "/nfs") || UnderMount(path, "/fatro"))
+    {
+        const std::size_t cut = UnderMount(path, "/fatro") ? 6 : 4;
+        out->backend = UnderMount(path, "/nas")   ? VfsBackend::Smb2
+                       : UnderMount(path, "/nfs") ? VfsBackend::Nfs3
+                                                  : VfsBackend::Fat32;
+        out->read_only = cut == 6;
+        std::strncpy(out->backend_path, path[cut] == '\0' ? "/" : path + cut, sizeof(out->backend_path) - 1);
+        return true;
+    }
     if (std::strncmp(path, "/tmp/", 5) == 0 || std::strcmp(path, "/tmp") == 0)
     {
         out->backend = VfsBackend::RamVol;
@@ -338,6 +366,22 @@ bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBacken
 VfsNode VfsResolveForProcess(const core::Process*, const char* path, u64)
 {
     VfsNode n{};
+    if (UnderMount(path, "/nas") && std::strstr(path, "missing") == nullptr)
+    {
+        n.backend = VfsBackend::Smb2;
+        n.smb2_is_dir = std::strstr(path, ".txt") == nullptr;
+        n.smb2_size_bytes = 5;
+        std::strncpy(n.backend_path, path[4] == '\0' ? "/" : path + 4, sizeof(n.backend_path) - 1);
+        return n;
+    }
+    if (UnderMount(path, "/nfs") && std::strstr(path, "missing") == nullptr)
+    {
+        n.backend = VfsBackend::Nfs3;
+        n.nfs_is_dir = std::strstr(path, ".txt") == nullptr;
+        n.nfs_size_bytes = 5;
+        std::strncpy(n.backend_path, path[4] == '\0' ? "/" : path + 4, sizeof(n.backend_path) - 1);
+        return n;
+    }
     if (path != nullptr && (std::strncmp(path, "/duet/", 6) == 0 || std::strncmp(path, "/duetro/", 8) == 0))
     {
         n.backend = VfsBackend::DuetFs;
@@ -350,17 +394,32 @@ VfsNode VfsResolveForProcess(const core::Process*, const char* path, u64)
     return n;
 }
 
-bool VfsNodeIsValid(const VfsNode&)
+bool VfsNodeIsValid(const VfsNode& n)
+{
+    return n.backend == VfsBackend::Smb2 || n.backend == VfsBackend::Nfs3;
+}
+bool VfsNodeIsDir(const VfsNode& n)
+{
+    return n.smb2_is_dir || n.nfs_is_dir;
+}
+u64 VfsNodeSize(const VfsNode& n)
+{
+    return n.backend == VfsBackend::Smb2 ? n.smb2_size_bytes : n.nfs_size_bytes;
+}
+bool VfsHasGlobalRootOverride()
 {
     return false;
 }
-bool VfsNodeIsDir(const VfsNode&)
+bool VfsMountVisibleFromRoot(const RamfsNode*, const char*)
 {
-    return false;
+    return g_net_mounts;
 }
-u64 VfsNodeSize(const VfsNode&)
+bool VfsMountResolveVisibleCopy(const RamfsNode*, const char* path, u64, MountEntry* out, const char** sub)
 {
-    return 0;
+    *sub = "/";
+    *out = MountEntry{};
+    return UnderMount(path, "/gone") || UnderMount(path, "/nas") || UnderMount(path, "/nfs") ||
+           UnderMount(path, "/fatro");
 }
 bool VfsQuotaLockForWrite(VfsBackend, u32, VfsQuotaWriteState* out_state)
 {
@@ -612,18 +671,22 @@ bool RequireFsRead(const core::Process*)
 {
     return true;
 }
+#ifndef W3UBD_HAS_MOUNT_GATE
 bool LinuxFat32MountVisible(const core::Process*)
 {
-    return false;
+    return g_net_mounts;
 }
+#endif
 i64 StatFat32Path(u8, const char*, u8*)
 {
+    ++g_fat0_calls;
     return kENOENT;
 }
 void FillStatFromEntry(const fs::fat32::DirEntry&, u8*, u32 = 0u) {}
 i64 OpenOnFat32Volume(core::Process*, u8, const char*, const char*, u64)
 {
-    return kENOENT;
+    ++g_fat0_calls;
+    return g_net_mounts ? 5 : kENOENT;
 }
 i64 OpenDirSnapshotFd(core::Process*, const char*, const char*, u64)
 {
@@ -988,10 +1051,75 @@ void TestLinuxOpenDuetFsTruncateReadOnlyErrnos()
     EXPECT_EQ(g_duet_trunc_calls, 1);
 }
 
+u64 StatField(const u8* stat_144, u32 off)
+{
+    u64 v = 0;
+    std::memcpy(&v, stat_144 + off, sizeof(v));
+    return v;
+}
+
+// A path under a mounted share is looked up on the share; nothing on it (or on
+// a mount whose backing is gone) ever comes from, or is created on, the system
+// disk.
+void TestLinuxNetworkMounts()
+{
+    namespace li = duetos::subsystems::linux::internal;
+    constexpr u64 kCreate = 0x40u | 0x1u; // O_CREAT | O_WRONLY
+    constexpr i64 kFakeDirFd = 9;
+    core::Process proc{};
+    ResetFakes();
+    g_net_mounts = true;
+    for (const char* mount : {"/nas", "/nfs"})
+    {
+        const std::string root = mount;
+        g_fat0_calls = 0;
+        u8 st_root[144];
+        u8 st_dir[144];
+        u8 st_file[144];
+        EXPECT_EQ(li::LinuxStatCanonicalPath(&proc, root.c_str(), true, st_root), 0);
+        EXPECT_EQ(li::LinuxStatCanonicalPath(&proc, (root + "/sub").c_str(), true, st_dir), 0);
+        EXPECT_EQ(li::LinuxStatCanonicalPath(&proc, (root + "/a.txt").c_str(), true, st_file), 0);
+        EXPECT_EQ(ReadStatMode(st_root) & 0170000u, 0040000u);
+        EXPECT_EQ(ReadStatMode(st_file) & 0170000u, 0100000u);
+        EXPECT_EQ(StatField(st_file, 48), 5ull);
+        // find and rm take one (st_dev, st_ino) seen twice on the way down for a
+        // directory loop, so a directory and its parent need different numbers.
+        EXPECT_TRUE(StatField(st_root, 8) != StatField(st_dir, 8));
+        EXPECT_EQ(li::LinuxStatCanonicalPath(&proc, (root + "/missing").c_str(), true, st_file), li::kENOENT);
+
+        EXPECT_EQ(li::OpenCanonicalPath(&proc, root.c_str(), 0, true, 0), kFakeDirFd);
+        EXPECT_EQ(li::OpenCanonicalPath(&proc, (root + "/sub").c_str(), 0x10000u, true, 0), kFakeDirFd);
+        EXPECT_EQ(li::OpenCanonicalPath(&proc, (root + "/a.txt").c_str(), 0x10000u, true, 0), li::kENOTDIR);
+        EXPECT_EQ(li::OpenCanonicalPath(&proc, (root + "/a.txt").c_str(), 0, true, 0), li::kEOPNOTSUPP);
+        EXPECT_EQ(li::OpenCanonicalPath(&proc, (root + "/a.txt").c_str(), kCreate | 0x80u, true, 0), li::kEEXIST);
+        EXPECT_EQ(li::OpenCanonicalPath(&proc, (root + "/missing").c_str(), 0, true, 0), li::kENOENT);
+        EXPECT_EQ(li::OpenCanonicalPath(&proc, (root + "/missing").c_str(), kCreate, true, 0), li::kEOPNOTSUPP);
+        EXPECT_EQ(g_fat0_calls, 0);
+    }
+
+    u8 st[144];
+    g_fat0_calls = 0;
+    EXPECT_EQ(li::LinuxStatCanonicalPath(&proc, "/gone/a.txt", true, st), li::kEIO);
+    EXPECT_EQ(li::OpenCanonicalPath(&proc, "/gone/a.txt", kCreate, true, 0), li::kEIO);
+    EXPECT_EQ(g_fat0_calls, 0);
+    // A read-only FAT32 mount opens for reading only.
+    EXPECT_EQ(li::OpenCanonicalPath(&proc, "/fatro/a.txt", 0x1u, true, 0), li::kEROFS);
+    EXPECT_EQ(li::OpenCanonicalPath(&proc, "/fatro/a.txt", 0x200u, true, 0), li::kEROFS);
+    EXPECT_EQ(g_fat0_calls, 0);
+    EXPECT_EQ(li::OpenCanonicalPath(&proc, "/fatro/a.txt", 0, true, 0), 5);
+    // A path no mount covers still reaches volume 0.
+    g_fat0_calls = 0;
+    EXPECT_EQ(li::OpenCanonicalPath(&proc, "/docs/a.txt", kCreate, true, 0), 5);
+    (void)li::LinuxStatCanonicalPath(&proc, "/docs/a.txt", true, st);
+    EXPECT_EQ(g_fat0_calls, 2);
+    g_net_mounts = false;
+}
+
 } // namespace
 
 int main()
 {
+    TestLinuxNetworkMounts();
     TestLinuxStatReportsStoredRamVolMode();
     TestLinuxOpenExclUsesRamVolCreateExclusive();
     TestWin32CreateUsesRamVolCreateExclusive();

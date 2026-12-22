@@ -5997,6 +5997,32 @@ host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64
 host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 DoTruncate" w2j_do_truncate)
 host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_io.cpp "bool LinuxRegularWriteClamp" w2j_regular_write_clamp)
 
+# d-rofs: a Linux path under a mount (SMB2, NFS, exFAT, ext4, NTFS, stale, read-only) never falls through to FAT32 volume 0.
+add_host_test(linux_mount_gate_rofs)
+target_compile_definitions(test_linux_mount_gate_rofs PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "static inline bool RequireFsWrite" lmg_require_fs_write)
+host_kernel_function_optional(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "static inline bool LinuxFat32MountVisible" lmg_fat32_mount_visible)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "u64 MutPathLen" lmg_mut_path_len)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "bool CopyMutPath" lmg_copy_mut_path)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "bool ResolveRamVolForMutation" lmg_resolve_ramvol)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "bool ResolveDuetFsForMutation" lmg_resolve_duetfs)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "u32 Fat32VolumeIndexOf" lmg_fat32_volume_index_of)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "void PublishRamVolEvent" lmg_publish_ramvol)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "void PublishDuetFsEvent" lmg_publish_duetfs)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "void PublishFat32Event" lmg_publish_fat32)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "const fs::fat32::Volume* ResolveFat32ForMutation" lmg_resolve_fat32)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 LinuxTruncateLengthError" lmg_truncate_length_error)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 DuetFsTruncateErrno" lmg_duetfs_truncate_errno)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 UnlinkCanonical" lmg_unlink)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 MkdirCanonical" lmg_mkdir)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 RmdirCanonical" lmg_rmdir)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "bool Fat32NoReplaceAllow" lmg_noreplace_allow)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 RenameFlagsError" lmg_rename_flags_error)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 RenameCanonical" lmg_rename)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 LinuxDuetFsReadOnlyCreateError" lmg_ro_create_error)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 DoTruncate" lmg_do_truncate)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_pathutil.cpp "const char* StripFatPrefix" lmg_strip_fat_prefix)
+
 # w2n (E-B14/B15/B26/B27/B28): the DX/DirectSound userland DLLs compiled
 # verbatim into C host tests that check caller-struct sizes and offsets
 # (guard bytes + exact-size heap buffers under ASan). GNU inline asm in the
