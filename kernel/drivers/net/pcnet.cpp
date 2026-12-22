@@ -6,6 +6,7 @@
 #include "debug/probes.h"
 #include "diag/fma/ereport.h"
 #include "drivers/net/net.h"
+#include "drivers/net/nic_absent.h"
 #include "drivers/net/wireless_watch.h"
 #include "drivers/pci/pci.h"
 #include "log/klog.h"
@@ -620,7 +621,8 @@ void RxPollEntry(void* argument)
             break;
         ::duetos::sched::SchedSleepTicks(1);
     }
-    (void)DriverWorkerLeaseAcknowledge(&ctx->rx_worker, generation);
+    (void)DriverWorkerLeaseFinish(&ctx->rx_worker, generation,
+                                  [] { ::duetos::sched::SchedSleepTicks(kNicGoneSleepTicks); });
 }
 
 bool UnbindStack(PcnetCtx& ctx)
@@ -668,6 +670,16 @@ bool StopHardwareAndDisarm(PcnetCtx& ctx)
 {
     if (!ctx.pci_command_saved)
         return !ctx.dma_armed && !ctx.dma_published;
+
+    // STOP and bus-master-off cannot be read back from an empty slot, and do
+    // not need to be: nothing is left there that could reach our memory.
+    if (PciFunctionAbsent(ctx.pci_address))
+    {
+        PcnetMarkGone(ctx, contract::kIoGone, "stop");
+        ctx.dma_armed = false;
+        ctx.dma_published = false;
+        return true;
+    }
 
     bool stopped = !ctx.dma_published;
     if (ctx.dma_published)

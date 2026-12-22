@@ -58,7 +58,8 @@ The worker is polled and uses the generation-owned `NetInterfaceBinding`,
 with descriptor ownership, frame-length, and ring-address bounds checks.
 Shutdown closes operations, retires and joins the worker, drains the binding,
 disables RX/TX and PCI bus mastering, restores the original safe PCI command,
-then frees DMA; failed proofs quarantine and retain the context. The
+then frees DMA; failed proofs quarantine and retain the context (for a card
+that was pulled see [Vanished cards](#vanished-cards)). The
 implementation intentionally performs no PHY, OCP, or firmware writes. Link
 state is reported only from the primary-sourced `PHYstatus` bit; no carrier
 means no DHCP claim. RTL8125A firmware/link-management behavior
@@ -142,6 +143,23 @@ properties, pinned by `tests/host/test_nic_ids.cpp` and
   lease races, TX reclaim, CSR0 semantics, and teardown ordering. A focused
   QEMU `-device pcnet` restart smoke is still required before claiming runtime
   readiness on the emulator or physical Am79C97x hardware.
+
+## Vanished cards
+
+e1000, PCnet, RTL8125 and the Intel igb/igc scaffold mark a card as gone when
+its registers read as all ones. `NetShutdown` can still finish for such a card:
+
+- The poll worker stops touching the card but stays until it is asked to retire
+  (`DriverWorkerLeaseFinish`), because a lease that nobody retired cannot be
+  acknowledged.
+- "Stopped" and "bus master off" cannot be read back from an empty slot.
+  `PciFunctionAbsent` (`nic_absent.h`) replaces both proofs: the vendor/device id
+  reads as ones four times in a row. Then the rings are freed and `drivers/net`
+  can start again.
+- Dead registers with a live id are not enough: the function may still write to
+  memory, so the driver must show bus mastering off or stays quarantined.
+
+virtio-net does not use this: it keeps its DMA memory after an `0xFF` status.
 
 ## USB Network (CDC-ECM + RNDIS)
 

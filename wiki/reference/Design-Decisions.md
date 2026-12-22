@@ -19113,3 +19113,20 @@ Rejected:
 - W1C of EventOverflow in the drain (the old code): the unit stays stopped and
   nothing records that it needs a restart.
 - Forcing EventLogEn=0 while EventLogRun=1: the spec gives no such step.
+
+## 2026-12-21 - An empty PCI slot proves that a NIC stopped, dead registers do not (d-nic)
+
+The wired NIC drivers free DMA memory only after a proof that the card cannot
+write to it: bus mastering read back as off. A pulled card can never give that
+proof, so its rings stayed quarantined and `drivers/net` could not restart.
+`PciFunctionAbsent` (vendor/device id reads as ones, four times) now counts as
+the proof. No function claims the address, and one that comes back was reset,
+which clears its bus-master enable bit.
+
+Rejected:
+- All ones from the card's registers as proof: MMIO decode can be off, or the
+  link can be down for a moment, while the function still masters the bus.
+- The same rule for virtio-net: its `0xFF` status path keeps DMA on purpose, and
+  the host behind it is not a card in a slot.
+- Letting the worker acknowledge a lease that was not retired: the acknowledge
+  would then no longer mean that the owner asked for the stop.

@@ -34,6 +34,7 @@
 #include "drivers/net/intel_wired.h"
 #include "drivers/net/iwlwifi.h"
 #include "drivers/net/mt76.h"
+#include "drivers/net/nic_absent.h"
 #include "drivers/net/pcnet.h"
 #include "drivers/net/rtl8125.h"
 #include "drivers/net/rtl8125_contract.h"
@@ -830,7 +831,8 @@ void E1000RxPollEntry(void* arg)
         // reusable MSI-X route and exact 82574 IVAR contract exist.
         duetos::sched::SchedSleepTicks(1);
     }
-    (void)DriverWorkerLeaseAcknowledge(&ctx->rx_worker, generation);
+    (void)DriverWorkerLeaseFinish(&ctx->rx_worker, generation,
+                                  [] { duetos::sched::SchedSleepTicks(kNicGoneSleepTicks); });
 }
 
 // Spec-defined broadcast address for the self-test ARP-like blast.
@@ -908,18 +910,30 @@ void E1000FreeDmaStorage(E1000Ctx& ctx)
     ctx.tx_buf_base_virt = nullptr;
 }
 
+// For a card whose registers no longer answer. An empty slot cannot do DMA;
+// a function that still answers in config space has to show bus mastering off.
+bool E1000DisarmGone(E1000Ctx& ctx)
+{
+    if (PciFunctionAbsent(ctx.pci_address))
+    {
+        ctx.dma_armed = false;
+        return true;
+    }
+    return E1000DisableBusMaster(ctx) && E1000RestorePciCommand(ctx);
+}
+
 bool E1000DisableHardware(E1000Ctx& ctx)
 {
     if (!ctx.pci_command_saved)
         return true;
     if (ctx.mmio == nullptr || E1000IsGone(ctx))
-        return E1000DisableBusMaster(ctx) && E1000RestorePciCommand(ctx);
+        return E1000DisarmGone(ctx);
     if (!ctx.dma_armed && !E1000UpdatePciCommand(ctx, kPciCommandMemorySpace, kPciCommandBusMaster))
-        return false;
+        return PciFunctionAbsent(ctx.pci_address);
     if (E1000StatusGone(E1000Read(ctx, kE1000RegStatus)))
     {
         E1000MarkGone(ctx, kNicMmioGone, "quiesce");
-        return E1000DisableBusMaster(ctx) && E1000RestorePciCommand(ctx);
+        return E1000DisarmGone(ctx);
     }
     E1000Write(ctx, kE1000RegImc, 0xFFFFFFFFu);
     (void)E1000Read(ctx, kE1000RegIcr);

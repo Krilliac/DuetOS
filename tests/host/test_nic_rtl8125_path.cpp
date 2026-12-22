@@ -7,15 +7,12 @@
 
 #include "debug/probes.h"
 #include "drivers/net/net.h"
+#include "drivers/net/nic_absent.h"
 #include "drivers/net/rtl8125.h"
 #include "drivers/net/rtl8125_contract.h"
 #include "drivers/net/wireless_watch.h"
 #include "drivers/pci/pci.h"
 #include "nic_path_stubs.h"
-
-#if __has_include("drivers/net/nic_absent.h")
-#include "drivers/net/nic_absent.h"
-#endif
 
 #include <cstring>
 #include <memory>

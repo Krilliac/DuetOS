@@ -8,14 +8,12 @@
 
 #include "core/panic.h"
 #include "drivers/net/net.h"
+#include "drivers/net/nic_absent.h"
 #include "drivers/net/pcnet.h"
 #include "drivers/net/wireless_watch.h"
 #include "drivers/pci/pci.h"
 #include "nic_path_stubs.h"
 
-#if __has_include("drivers/net/nic_absent.h")
-#include "drivers/net/nic_absent.h"
-#endif
 #if __has_include("drivers/irq_poll_gate.h")
 #include "drivers/irq_poll_gate.h"
 #endif
@@ -28,9 +26,9 @@ using duetos::u8;
 
 enum class Slot
 {
-    Answers,         // the function is there and obeys
-    BusMasterStuck,  // it is there and does not let go of bus mastering
-    Absent,          // no function: every read returns ones
+    Answers,        // the function is there and obeys
+    BusMasterStuck, // it is there and does not let go of bus mastering
+    Absent,         // no function: every read returns ones
 };
 Slot g_slot = Slot::Answers;
 u16 g_command = 0;

@@ -2,6 +2,7 @@
 
 #include "debug/probes.h"
 #include "diag/fma/ereport.h"
+#include "drivers/net/nic_absent.h"
 #include "drivers/net/rtl8125_contract.h"
 #include "drivers/net/wireless_watch.h"
 #include "drivers/pci/pci.h"
@@ -325,9 +326,11 @@ void Rtl8125MarkGone(Context& c, u32 reg_word, const char* where)
 
 bool RestorePciCommandSafe(const pci::DeviceAddress& address, u16 original)
 {
+    // An empty slot reads as ones, bus-master bit included.
     return RunPciSafeRestore(
-        original, [&](u16 command) { pci::PciConfigWrite32(address, 0x04, command); },
-        [&]() { return pci::PciConfigRead16(address, 0x04); });
+               original, [&](u16 command) { pci::PciConfigWrite32(address, 0x04, command); },
+               [&]() { return pci::PciConfigRead16(address, 0x04); }) ||
+           PciFunctionAbsent(address);
 }
 
 bool AbortPreactivation(Context& c)
@@ -461,7 +464,7 @@ void Poll(void* opaque)
         else
             sched::SchedSleepTicks(1);
     }
-    (void)DriverWorkerLeaseAcknowledge(&c->worker, generation);
+    (void)DriverWorkerLeaseFinish(&c->worker, generation, [] { sched::SchedSleepTicks(kNicGoneSleepTicks); });
 }
 
 } // namespace
@@ -579,8 +582,12 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
                                                    &g_context, &g_context.binding))
     {
         DisableInterruptsLockedOrIdle(g_context);
-        if (generation != 0)
-            (void)DriverWorkerLeaseRelease(&g_context.worker, generation);
+        // No thread runs for this lease yet, so both sides of the handshake
+        // are ours. A release alone is refused and would block every retry.
+        if (generation != 0 && !(DriverWorkerLeaseRequestRetire(&g_context.worker, generation) &&
+                                 DriverWorkerLeaseAcknowledge(&g_context.worker, generation) &&
+                                 DriverWorkerLeaseRelease(&g_context.worker, generation)))
+            KLOG_ERROR("drivers/net/rtl8125", "worker lease not released after a failed bind");
         (void)AbortPreactivation(g_context);
         return false;
     }
@@ -647,11 +654,6 @@ bool Rtl8125QuiesceAll()
         g_context.quarantined = true;
         return false;
     }
-    if (DriverOperationGatePinCount(&g_context.operations) != 0)
-    {
-        g_context.quarantined = true;
-        return false;
-    }
     const u64 generation = DriverWorkerLeaseActiveGeneration(&g_context.worker);
     if (generation != 0)
     {
@@ -666,15 +668,23 @@ bool Rtl8125QuiesceAll()
             return false;
         }
     }
-    bool worker_joined = generation == 0;
-    for (u32 waited = 0; !worker_joined && waited < 1000; ++waited)
+    // The gate is closed: a send or health poll that is still inside holds its
+    // pin for microseconds. Wait for it and for the worker together.
+    bool worker_joined = false;
+    bool operations_drained = false;
+    for (u32 waited = 0; waited <= 1000; ++waited)
     {
-        worker_joined = DriverWorkerLeaseIsAcknowledged(&g_context.worker, generation);
-        if (!worker_joined)
+        worker_joined = generation == 0 || DriverWorkerLeaseIsAcknowledged(&g_context.worker, generation);
+        operations_drained = DriverOperationGatePinCount(&g_context.operations) == 0;
+        if (worker_joined && operations_drained)
+            break;
+        if (waited != 1000)
             sched::SchedSleepTicks(1);
     }
-    if (!worker_joined || DriverOperationGatePinCount(&g_context.operations) != 0)
+    if (!worker_joined || !operations_drained)
     {
+        KLOG_ERROR_2V("drivers/net/rtl8125", "join timed out; context and DMA retained", "worker-joined",
+                      worker_joined ? 1 : 0, "operation-pins", DriverOperationGatePinCount(&g_context.operations));
         g_context.quarantined = true;
         return false;
     }
@@ -707,15 +717,19 @@ bool Rtl8125QuiesceAll()
             }
             sched::SchedSleepTicks(1);
         }
-        if (!stopped)
-        {
-            g_context.quarantined = true;
-            return false;
-        }
     }
     else
     {
         DisableInterruptsLockedOrIdle(g_context);
+    }
+    // Registers that read as ones prove nothing by themselves; an empty slot
+    // proves both that the card stopped and that it cannot do DMA.
+    const bool absent = !stopped && PciFunctionAbsent(g_context.address);
+    stopped = stopped || absent;
+    if (!stopped)
+    {
+        g_context.quarantined = true;
+        return false;
     }
     bool bus_master_off = true;
     if (g_context.pci_command_saved && !RestorePciCommandSafe(g_context.address, g_context.pci_command_original))
@@ -724,7 +738,7 @@ bool Rtl8125QuiesceAll()
         return false;
     }
     if (g_context.pci_command_saved)
-        bus_master_off = (pci::PciConfigRead16(g_context.address, 0x04) & kPciCommandBusMaster) == 0;
+        bus_master_off = absent || (pci::PciConfigRead16(g_context.address, 0x04) & kPciCommandBusMaster) == 0;
     if (!TeardownProof(!DriverOperationGateIsOpen(&g_context.operations), worker_joined, !g_context.bound, stopped,
                        bus_master_off))
     {
