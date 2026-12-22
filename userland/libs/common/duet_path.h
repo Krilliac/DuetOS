@@ -1,8 +1,8 @@
 /*
  * userland/libs/common/duet_path.h
  *
- * Bounded Win32 path joining for shlwapi.dll (x64 and i386). The PathCombine /
- * PathAppend / PathCanonicalize contract takes a MAX_PATH buffer and no size, so
+ * Bounded Win32 path joining for shlwapi.dll (x64 and i386) and kernel32.dll's
+ * duplicate exports. The PathCombine / PathAppend / PathCanonicalize contract takes a MAX_PATH buffer and no size, so
  * the DLL is the only place the limit can be enforced. Freestanding, no state.
  * Every output buffer here holds DUET_MAX_PATH units and is never written past.
  * Answers follow Windows 11's shlwapi; only '\' separates segments.
@@ -164,4 +164,31 @@ static inline int duet_path_append(duet_wc* path, const duet_wc* more)
         while (more[0] == '\\')
             ++more;
     return duet_path_combine(path, path, more);
+}
+
+/* PathRenameExtension: replace path's extension (or add one) with ext. 0, path
+ * untouched, when the result does not fit. */
+static inline int duet_path_rename_ext(duet_wc* path, const duet_wc* ext)
+{
+    unsigned n = 0;
+    while (path[n])
+        ++n;
+    unsigned trim = n;
+    for (unsigned i = n; i > 0u; --i)
+    {
+        if (path[i - 1u] == '\\' || path[i - 1u] == '/')
+            break;
+        if (path[i - 1u] == '.')
+        {
+            trim = i - 1u;
+            break;
+        }
+    }
+    const unsigned len = duet_path_len(ext, DUET_MAX_PATH);
+    if (trim >= DUET_MAX_PATH || len >= DUET_MAX_PATH - trim)
+        return 0;
+    for (unsigned k = 0; k < len; ++k)
+        path[trim + k] = ext[k];
+    path[trim + len] = 0;
+    return 1;
 }

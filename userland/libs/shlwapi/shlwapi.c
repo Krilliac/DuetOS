@@ -760,32 +760,7 @@ __declspec(dllexport) BOOL PathRenameExtensionW(wchar_t16* path, const wchar_t16
 {
     if (path == (wchar_t16*)0 || new_ext == (const wchar_t16*)0)
         return 0;
-    int n = 0;
-    while (path[n] != 0)
-        ++n;
-    int dot = -1;
-    for (int i = n - 1; i >= 0; --i)
-    {
-        if (path[i] == '.')
-        {
-            dot = i;
-            break;
-        }
-        if (path[i] == '\\' || path[i] == '/')
-            break;
-    }
-    int trim = (dot >= 0) ? dot : n;
-    const int ext_len = (int)duet_path_len(new_ext, DUET_MAX_PATH);
-    if (trim + ext_len >= DUET_MAX_PATH)
-        return 0;
-    int j = 0;
-    while (new_ext[j] != 0)
-    {
-        path[trim + j] = new_ext[j];
-        ++j;
-    }
-    path[trim + j] = 0;
-    return 1;
+    return duet_path_rename_ext(path, new_ext);
 }
 
 /* PathQuoteSpacesW — wrap path in "" if it contains a space. */
