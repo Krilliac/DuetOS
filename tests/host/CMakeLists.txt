@@ -12383,3 +12383,48 @@ add_host_test(aml_namespace_ready)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "void AmlNamespaceBuild" anr_build)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "::duetos::core::Result<void> AmlNamespaceShutdown" anr_shutdown)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "bool AmlNamespaceReady" anr_ready)
+
+# n-ghash-san: the crypto known-answer tests (and two kernel functions that wrap or used to) built the way the
+# x86_64-debug-san kernel is, with every integer report fatal. Clang only; elsewhere the test reports SKIPPED.
+add_host_test(ubsan_integer_kat)
+set_tests_properties(ubsan_integer_kat PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
+    target_compile_definitions(test_ubsan_integer_kat PRIVATE DUETOS_HOST_TEST=1 DUETOS_UBSAN=1)
+    target_compile_options(test_ubsan_integer_kat PRIVATE -fsanitize=integer -fno-sanitize-recover=integer)
+    target_link_options(test_ubsan_integer_kat PRIVATE -fsanitize=integer)
+    foreach(source
+            crypto/aes.cpp crypto/aes_ccm.cpp crypto/aes_cmac.cpp crypto/aes_gcm.cpp crypto/aes_keywrap.cpp
+            crypto/asn1.cpp crypto/bigint.cpp crypto/blake2s.cpp crypto/chacha20_poly1305.cpp crypto/ed25519.cpp
+            crypto/hkdf.cpp crypto/hmac.cpp crypto/pbkdf2.cpp crypto/prf.cpp crypto/rsa.cpp crypto/sha1.cpp
+            crypto/sha256.cpp crypto/sha384.cpp crypto/sha512.cpp crypto/x25519.cpp crypto/x509.cpp
+            net/ec.cpp net/x509_verify.cpp net/wireless/ccmp.cpp net/wireless/gcmp.cpp
+            security/blake2b.cpp security/chacha20_poly1305.cpp util/datetime.cpp)
+        target_sources(test_ubsan_integer_kat PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/${source}")
+    endforeach()
+    # NewestRange with whatever annotation stands before it, on the same line or the one above.
+    set(ubsan_kat_tcp "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ubsan_kat_tcp}")
+    file(READ "${ubsan_kat_tcp}" ubsan_kat_contents)
+    string(REGEX MATCH "\n[A-Z_ \n]*static u32 NewestRange\\(" ubsan_kat_head "${ubsan_kat_contents}")
+    if(ubsan_kat_head STREQUAL "")
+        message(FATAL_ERROR "Cannot find NewestRange in ${ubsan_kat_tcp}")
+    endif()
+    string(FIND "${ubsan_kat_contents}" "${ubsan_kat_head}" ubsan_kat_start)
+    string(SUBSTRING "${ubsan_kat_contents}" ${ubsan_kat_start} -1 ubsan_kat_tail)
+    string(FIND "${ubsan_kat_tail}" "\n}" ubsan_kat_end)
+    math(EXPR ubsan_kat_length "${ubsan_kat_end} + 2")
+    string(SUBSTRING "${ubsan_kat_tail}" 0 ${ubsan_kat_length} ubsan_kat_body)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ubsan_kat_newest_range.inc" CONTENT "${ubsan_kat_body}\n")
+    host_kernel_function(ubsan_integer_kat mm/frame_allocator.cpp "void CheckRunNotFree" ubsan_kat_check_run_not_free)
+    fuvm_extract_span(ubsan_integer_kat mm/frame_allocator.cpp "struct FramePool\n" "};" ubsan_kat_frame_pool)
+    fuvm_extract_span(ubsan_integer_kat mm/frame_allocator.cpp "struct FreeingRun\n" "};" ubsan_kat_freeing_run)
+endif()
+
+# n-ghash-san: no block intermediate of GHASH is left on the stack. -O0 and no ASan / TSan: the test reads the
+# stack it ran on.
+add_host_test(ghash_wipe)
+set_tests_properties(ghash_wipe PROPERTIES SKIP_RETURN_CODE 77)
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    target_compile_options(test_ghash_wipe PRIVATE -O0 -fno-sanitize=address,thread)
+    target_link_options(test_ghash_wipe PRIVATE -fno-sanitize=address,thread)
+endif()
