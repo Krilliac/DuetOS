@@ -18,6 +18,7 @@ typedef void* HANDLE;
 typedef unsigned short wchar_t16;
 
 static int g_deny_named = 0;
+static int g_named_exists = 0;
 static int g_named_calls = 0;
 static int g_unnamed_calls = 0;
 static unsigned g_next_handle = 0x1201u;
@@ -40,6 +41,14 @@ static int fake_syscall(unsigned nr)
         return (int)(g_next_handle += 0x1000u);
     }
     return 0;
+}
+
+/* Type flag 0x100 asks the kernel to mark a handle to an object that was
+ * already there with bit 31. */
+static int fake_named(unsigned nr, unsigned long long type)
+{
+    const int rv = fake_syscall(nr);
+    return nr == 185u && rv > 0 && g_named_exists && (type & 0x100u) != 0u ? (int)((unsigned)rv | 0x80000000u) : rv;
 }
 
 static int duet_syscall0(unsigned nr)
@@ -77,23 +86,21 @@ static int duet_syscall4(unsigned nr, unsigned long long a1, unsigned long long 
 static int duet_syscall5(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3,
                          unsigned long long a4, unsigned long long a5)
 {
-    (void)a1;
     (void)a2;
     (void)a3;
     (void)a4;
     (void)a5;
-    return fake_syscall(nr);
+    return fake_named(nr, a1);
 }
 static int duet_syscall6(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3,
                          unsigned long long a4, unsigned long long a5, unsigned long long a6)
 {
-    (void)a1;
     (void)a2;
     (void)a3;
     (void)a4;
     (void)a5;
     (void)a6;
-    return fake_syscall(nr);
+    return fake_named(nr, a1);
 }
 
 DWORD GetTickCount(void)
@@ -162,10 +169,33 @@ static void test_wide_names_are_not_cut_or_masked(void)
     W2A_EXPECT(g_named_calls == 0);
 }
 
+/* "Am I the first instance": 183 for a name that was there, else 0. */
+static void test_create_reports_existing_object(void)
+{
+    for (int exists = 0; exists <= 1; ++exists)
+    {
+        const unsigned want = exists ? 183u /* ERROR_ALREADY_EXISTS */ : 0u;
+        g_named_exists = exists;
+        g_w2a_last_error = 77u;
+        HANDLE h = CreateMutexW((void*)0, 0, kName);
+        W2A_EXPECT(h == (HANDLE)(unsigned long)g_next_handle && g_w2a_last_error == want);
+        g_w2a_last_error = 77u;
+        h = CreateEventA((void*)0, 0, 0, "App");
+        W2A_EXPECT(h == (HANDLE)(unsigned long)g_next_handle && g_w2a_last_error == want);
+        g_w2a_last_error = 77u;
+        h = CreateSemaphoreA((void*)0, 0, 1, "App");
+        W2A_EXPECT(h == (HANDLE)(unsigned long)g_next_handle && g_w2a_last_error == want);
+    }
+    g_named_exists = 0;
+    g_w2a_last_error = 183u;
+    W2A_EXPECT(CreateMutexA((void*)0, 0, (const char*)0) != (HANDLE)0 && g_w2a_last_error == 0u);
+}
+
 int main(void)
 {
     test_refused_name_is_no_private_object();
     test_every_open_asks_the_kernel();
     test_wide_names_are_not_cut_or_masked();
+    test_create_reports_existing_object();
     return w2a_finish("kernel32_32_named_sync");
 }

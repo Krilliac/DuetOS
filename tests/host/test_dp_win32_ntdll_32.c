@@ -159,6 +159,22 @@ static int mock_sys_registry(int nargs, unsigned long long op, unsigned long lon
     }
 }
 
+/* Named objects (syscall 185): the last kind, the handle to hand out, and
+ * closes. */
+static unsigned long long g_named_kind = 0u;
+static int g_named_rv = 0;
+static int g_named_calls = 0;
+static int g_closes = 0;
+
+static int fake_named(unsigned nr, unsigned long long kind)
+{
+    if (nr != 185u)
+        return 0;
+    ++g_named_calls;
+    g_named_kind = kind;
+    return g_named_rv;
+}
+
 static int duet_syscall0(unsigned nr)
 {
     (void)nr;
@@ -166,8 +182,8 @@ static int duet_syscall0(unsigned nr)
 }
 static int duet_syscall1(unsigned nr, unsigned long long a1)
 {
-    (void)nr;
     (void)a1;
+    g_closes += nr == 22u; /* SYS_FILE_CLOSE */
     return 0;
 }
 static int duet_syscall2(unsigned nr, unsigned long long a1, unsigned long long a2)
@@ -194,14 +210,14 @@ static int duet_syscall5(unsigned nr, unsigned long long a1, unsigned long long 
 {
     if (nr == 130u)
         return mock_sys_registry(5, a1, a2, a3, a4, a5, 0);
-    return 0;
+    return fake_named(nr, a1);
 }
 static int duet_syscall6(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3,
                          unsigned long long a4, unsigned long long a5, unsigned long long a6)
 {
     if (nr == 130u)
         return mock_sys_registry(6, a1, a2, a3, a4, a5, a6);
-    return 0;
+    return fake_named(nr, a1);
 }
 
 #define __declspec(x)
@@ -344,8 +360,53 @@ static void test_ntdll32_registry_abi(void)
     W2A_EXPECT(g_reg_bad_abi == 0);
 }
 
+static NTSTATUS create_object(int kind, HANDLE* out, OBJECT_ATTRIBUTES32* oa)
+{
+    if (kind == 0)
+        return NtCreateMutant(out, 0u, oa, 0);
+    if (kind == 1)
+        return NtCreateEvent(out, 0u, oa, 1u, 0);
+    return NtCreateSemaphore(out, 0u, oa, 1, 2);
+}
+
+/* A name in OBJECT_ATTRIBUTES reaches the kernel's name table. An object that
+ * was there is reported, and refused without OBJ_OPENIF (0x80). */
+static void test_ntdll32_named_objects(void)
+{
+    static WCHAR text[] = {'O', 'n', 'e'};
+    static const unsigned long long kernel_kind[] = {0u, 1u, 3u};
+    UNICODE_STRING32 us = {sizeof(text), sizeof(text), text};
+    OBJECT_ATTRIBUTES32 oa;
+    memset(&oa, 0, sizeof(oa));
+    oa.Length = sizeof(oa);
+    oa.ObjectName = &us;
+    for (int kind = 0; kind < 3; ++kind)
+    {
+        HANDLE h = (HANDLE)0;
+        oa.Attributes = 0x80u;
+        g_named_rv = 0x1201;
+        g_named_kind = 99u;
+        W2A_EXPECT(create_object(kind, &h, &oa) == STATUS_SUCCESS && h == (HANDLE)0x1201);
+        W2A_EXPECT((g_named_kind & 0xFFu) == kernel_kind[kind]);
+        g_named_rv = (int)0x80001201u;
+        W2A_EXPECT(create_object(kind, &h, &oa) == (NTSTATUS)0x40000000 && h == (HANDLE)0x1201);
+
+        oa.Attributes = 0u;
+        h = (HANDLE)0;
+        g_closes = 0;
+        W2A_EXPECT(create_object(kind, &h, &oa) == (NTSTATUS)0xC0000035 && h == (HANDLE)0 && g_closes == 1);
+        g_named_rv = -1;
+        W2A_EXPECT(create_object(kind, &h, &oa) == (NTSTATUS)0xC0000022 && h == (HANDLE)0);
+
+        g_named_calls = 0;
+        (void)create_object(kind, &h, (OBJECT_ATTRIBUTES32*)0);
+        W2A_EXPECT(g_named_calls == 0);
+    }
+}
+
 int main(void)
 {
     test_ntdll32_registry_abi();
+    test_ntdll32_named_objects();
     return w2a_finish("dp_win32_ntdll_32");
 }
