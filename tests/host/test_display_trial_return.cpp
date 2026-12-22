@@ -45,7 +45,9 @@
 #include "subsystems/win32/window_syscall.h"
 
 #include <cstring>
+#include <functional>
 #include <string>
+#include <vector>
 
 // Counted: a warning that repeats once a second is a finding of its own.
 static unsigned g_klog_warns = 0;
@@ -98,6 +100,21 @@ ActionLinePaint g_action_paint;
 struct StopTask
 {
 };
+// The win-timer task sleeps on this clock (RunFor): exactly as long as it
+// asked for, or until somebody's CompositorUnlock woke it. What other tasks
+// do meanwhile is a list of events.
+struct Event
+{
+    u64 at;
+    std::function<void()> run;
+};
+std::vector<Event> g_events;
+u64 g_run_until = 0;
+bool g_cadence_kick_pending = false;
+u64 g_cadence_sequence = 1;
+u32 g_win_timer_passes = 0;
+u32 g_compose_cost = 0;
+std::vector<u64> g_compose_ticks;
 } // namespace
 
 namespace duetos::arch
@@ -444,10 +461,23 @@ void CursorMove(i32, i32) {}
 void CursorHide() {}
 void CursorShow() {}
 void CompositorLock() {}
-void CompositorUnlock() {}
+void CompositorUnlock()
+{
+    if (g_cadence_kick_pending)
+    {
+        g_cadence_kick_pending = false;
+        ++g_cadence_sequence;
+    }
+}
+void WindowCadenceKick()
+{
+    g_cadence_kick_pending = true;
+}
 void DesktopCompose(u32, void*)
 {
     ++g_desktop_composes;
+    g_compose_ticks.push_back(g_now_ticks);
+    g_now_ticks += g_compose_cost;
     g_old_frame_on_screen = false;
 }
 const Theme& ThemeCurrent()
@@ -501,6 +531,7 @@ bool DesktopOwnsScreen()
 }
 bool WindowCadenceStep(u64, bool)
 {
+    ++g_win_timer_passes;
     return false;
 }
 u64 WindowCadenceNextDue(u64, bool)
@@ -509,12 +540,36 @@ u64 WindowCadenceNextDue(u64, bool)
 }
 u64 WindowCadenceSequence()
 {
-    return 1;
+    return g_cadence_sequence;
 }
-// The task never returns; the fixture lets one pass run and stops it here.
-void WindowCadenceWait(u64, u64)
+// The task never returns; the fixture stops it here, after the one pass of
+// WinTimerPass or when the time of RunFor is over.
+void WindowCadenceWait(u64 observed_sequence, u64 ticks)
 {
-    throw StopTask{};
+    if (g_now_ticks >= g_run_until)
+    {
+        throw StopTask{};
+    }
+    const u64 deadline = g_now_ticks + ticks;
+    while (!g_events.empty() && g_events.front().at <= deadline && g_events.front().at < g_run_until)
+    {
+        const Event event = g_events.front();
+        g_events.erase(g_events.begin());
+        g_now_ticks = event.at > g_now_ticks ? event.at : g_now_ticks;
+        CompositorLock();
+        event.run();
+        CompositorUnlock();
+        if (g_cadence_sequence != observed_sequence)
+        {
+            return;
+        }
+    }
+    if (deadline >= g_run_until)
+    {
+        g_now_ticks = g_run_until > g_now_ticks ? g_run_until : g_now_ticks;
+        throw StopTask{};
+    }
+    g_now_ticks = deadline > g_now_ticks ? deadline : g_now_ticks;
 }
 
 // The opener's side of MenuOpen: one root panel with this context. Layout
@@ -986,6 +1041,12 @@ void ResetAll()
     g_last_toast.clear();
     g_toast_expire_tick = 0;
     g_desktop_composes = 0;
+    g_events.clear();
+    g_run_until = 0;
+    g_cadence_kick_pending = false;
+    g_win_timer_passes = 0;
+    g_compose_cost = 0;
+    g_compose_ticks.clear();
     g_login_repaints = 0;
     g_double_click_ticks = 50;
     g_login_gate_up = false;
@@ -1043,6 +1104,14 @@ void WinTimerPass()
     catch (const StopTask&)
     {
     }
+}
+
+// The win-timer task from now for `ticks` ticks, sleeping as it asks to.
+void RunFor(u64 ticks)
+{
+    g_run_until = g_now_ticks + ticks;
+    WinTimerPass();
+    g_run_until = 0;
 }
 
 // Whichever task carries the return, both get their turn.
@@ -1499,8 +1568,7 @@ void TestHoverDoesNotOutliveTheLayout()
 }
 
 // ux-6: the toast of the automatic return is the only thing that says why
-// the screen jumped back. At the default it was gone within 3 compose
-// passes, and the return itself adds passes.
+// the screen jumped back, so it stays longer than the default.
 void TestTheReturnToastStays()
 {
     ResetAll();
@@ -1557,93 +1625,129 @@ void TestBorderResizeEndsWhenTheScreenChanges()
 // the line read "(8 s)" one second before the screen went back. The trial
 // asks for its own frames: one for each whole second, and one when the click
 // guard runs out and the line turns from a statement into the prompt.
+//
+// The task that serves it sleeps until the next deadline it knows, one second
+// at most. The trial's are among them, so each frame and the return come on
+// their tick, and Apply wakes the task out of a sleep it began before.
 void TestTheCountdownAsksForItsFrames()
 {
-    ResetAll();
-    ApplyMode(kMode1024);
-    g_desktop_composes = 0;
-    for (u32 second = 0; second < 10u; ++second)
+    for (const u32 compose_cost : {0u, 3u})
     {
-        const u32 before = g_desktop_composes;
-        for (u32 pass = 0; pass < 20u; ++pass)
-        {
-            WinTimerPass(); // 20 Hz, no input of any kind
-            Advance(5);
-        }
-        EXPECT_EQ(g_desktop_composes - before, 1u);
+        ResetAll();
+        g_compose_cost = compose_cost;
+        const u64 applied = g_now_ticks + 37; // in the middle of an idle sleep
+        g_events = {{applied, [] { ApplyMode(kMode1024); }}};
+        RunFor(1000);
         EXPECT_TRUE(st::TrialPending());
+        RunFor(500);
+        EXPECT_FALSE(st::TrialPending());
+        EXPECT_EQ(g_fb_w, 1280u);
+        // The new surface at once, nine seconds, and the old screen again.
+        EXPECT_EQ(g_compose_ticks.size(), 11u);
+        for (size_t i = 0; i < g_compose_ticks.size(); ++i)
+        {
+            EXPECT_EQ(g_compose_ticks[i], applied + 100u * i);
+        }
+        EXPECT_TRUE(g_win_timer_passes <= 30u); // and it is no poll
     }
-    WinTimerPass();
-    EXPECT_FALSE(st::TrialPending());
-    EXPECT_EQ(g_fb_w, 1280u);
-
-    // Those frames must not use up the toast that names the key: a toast
-    // lives for a number of compose passes, the default is three, and the
-    // toast is the only prompt for a user who is not on the Display panel.
-    ResetAll();
-    ApplyMode(kMode1024);
-    for (u32 pass = 0; pass < 199u; ++pass)
-    {
-        WinTimerPass();
-        Advance(5);
-    }
-    EXPECT_TRUE(st::TrialPending());
-    EXPECT_TRUE(g_last_toast.find("Press K") != std::string::npos);
-    EXPECT_TRUE(g_toast_expire_tick > g_now_ticks);
 
     // A click guard that ends inside a second gets a frame of its own: the
     // line changes there.
     ResetAll();
     g_double_click_ticks = 150;
+    u64 start = g_now_ticks;
     ApplyMode(kMode1024);
-    g_desktop_composes = 0;
-    for (u32 pass = 0; pass < 40u; ++pass)
-    {
-        WinTimerPass();
-        Advance(5);
-    }
-    EXPECT_EQ(g_desktop_composes, 3u); // at 0 s, at 1 s, at 1.5 s
+    RunFor(200);
+    EXPECT_TRUE((g_compose_ticks == std::vector<u64>{start, start + 100u, start + 150u}));
 
     // A double-click time longer than the trial: a click never counts, the
     // seconds still get their frames and the screen still goes back.
     ResetAll();
     g_double_click_ticks = 2000;
+    start = g_now_ticks;
     ApplyMode(kMode1024);
-    g_desktop_composes = 0;
-    for (u32 pass = 0; pass < 200u; ++pass)
-    {
-        WinTimerPass();
-        Advance(5);
-    }
+    RunFor(1000);
     EXPECT_EQ(g_desktop_composes, 10u);
-    WinTimerPass();
+    EXPECT_EQ(g_fb_w, 1024u);
+    RunFor(1);
     EXPECT_EQ(g_fb_w, 1280u);
+    EXPECT_EQ(g_compose_ticks.back(), start + 1000u);
 
-    // Kept: nothing counts down any more.
+    // A second Apply starts the ten seconds again, and only once.
+    ResetAll();
+    start = g_now_ticks;
+    g_events = {{start + 250u, [] { ApplyMode(kMode800); }}};
+    ApplyMode(kMode1024);
+    RunFor(1249);
+    EXPECT_EQ(g_fb_w, 800u);
+    RunFor(2);
+    EXPECT_EQ(g_fb_w, 1280u);
+    EXPECT_EQ(g_compose_ticks.back(), start + 1250u);
+
+    // Kept: nothing counts down any more, and the task goes back to one
+    // wake-up a second.
     ResetAll();
     ApplyMode(kMode1024);
     WinTimerPass(); // the frame Apply owed
     st::KeepByKey();
     g_desktop_composes = 0;
-    for (u32 pass = 0; pass < 40u; ++pass)
-    {
-        WinTimerPass();
-        Advance(5);
-    }
+    g_win_timer_passes = 0;
+    RunFor(1500);
     EXPECT_EQ(g_desktop_composes, 0u);
+    EXPECT_TRUE(g_win_timer_passes <= 17u);
+    EXPECT_EQ(g_fb_w, 1024u);
 
-    // Behind the sign-in screen the desktop is not painted for a countdown.
+    // Behind the sign-in screen the desktop is not painted for a countdown,
+    // and the return repaints the sign-in screen.
     ResetAll();
     ApplyMode(kMode1024);
     g_login_gate_up = true;
     g_desktop_composes = 0;
-    for (u32 pass = 0; pass < 60u; ++pass)
-    {
-        WinTimerPass();
-        Advance(5);
-    }
+    RunFor(1000);
     EXPECT_EQ(g_desktop_composes, 0u);
     EXPECT_EQ(g_login_repaints, 0u);
+    RunFor(1);
+    EXPECT_EQ(g_fb_w, 1280u);
+    EXPECT_EQ(g_desktop_composes, 0u);
+    EXPECT_EQ(g_login_repaints, 1u);
+}
+
+// The toast that names the key is the only prompt for a user who is not on
+// the Display panel. It ends with the trial, not with a number of frames:
+// not for the trial's own, not for the UI ticker's (it composes once a second
+// while a toast is up), not for a moving pointer's.
+void TestTheToastLastsAsLongAsTheTrial()
+{
+    for (const u32 pointer_every : {0u, 2u})
+    {
+        ResetAll();
+        const u64 applied = g_now_ticks;
+        ApplyMode(kMode1024);
+        for (u64 at = 1; at < 1000u; ++at)
+        {
+            if (at % 100u == 50u || (pointer_every != 0u && at % pointer_every == 0u))
+            {
+                g_events.push_back({applied + at, []
+                                    {
+                                        video::DesktopCompose(0, nullptr);
+                                        EXPECT_TRUE(g_last_toast.find("Press K") != std::string::npos);
+                                        EXPECT_TRUE(g_now_ticks < g_toast_expire_tick);
+                                    }});
+            }
+        }
+        RunFor(1000);
+        EXPECT_TRUE(st::TrialPending());
+        EXPECT_TRUE(g_events.empty());
+        EXPECT_TRUE(g_last_toast.find("Press K") != std::string::npos);
+        EXPECT_TRUE(g_now_ticks <= g_toast_expire_tick);
+        RunFor(1);
+        EXPECT_FALSE(st::TrialPending());
+        EXPECT_TRUE(g_last_toast.find("Press K") == std::string::npos);
+    }
+    // The lifetime is the trial's, no guess on top of it.
+    ResetAll();
+    ApplyMode(kMode1024);
+    EXPECT_EQ(g_toast_expire_tick, g_now_ticks + 1000u);
 }
 
 // r2-3: a mode switch keeps the video memory, so until the next compose the
@@ -1788,6 +1892,7 @@ int main()
     TestTheReturnToastStays();
     TestBorderResizeEndsWhenTheScreenChanges();
     TestTheCountdownAsksForItsFrames();
+    TestTheToastLastsAsLongAsTheTrial();
     TestAMouseApplyPaintsAtOnce();
     TestTheKeepLineCanBeRead();
     return duetos_host_test::finish_main("display_trial_return");
