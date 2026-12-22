@@ -5,15 +5,52 @@
 namespace duetos::crypto
 {
 
+#if defined(DUETOS_WIPE_HOST_COUNT)
+/// Host tests only: how many bytes were asked to be wiped, and how many stores
+/// that took.
+inline u64 g_wipeHostBytes = 0;
+inline u64 g_wipeHostStores = 0;
+#define DUETOS_WIPE_COUNT(counter, n) ((counter) += (n))
+#else
+#define DUETOS_WIPE_COUNT(counter, n) ((void)0)
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+/// The wiped buffer is an array of bytes or 32-bit words; may_alias keeps the
+/// 8-byte store into it defined.
+typedef u64 __attribute__((__may_alias__)) WipeWord;
+#else
+typedef u64 WipeWord; // MSVC does no type-based alias analysis
+#endif
+
 /// Wipe `len` bytes of sensitive memory through a volatile pointer so
-/// the compiler cannot dead-store eliminate the zeroing.
+/// the compiler cannot dead-store eliminate the zeroing. The aligned middle is
+/// written eight bytes at a time: a volatile byte loop is never merged by the
+/// compiler, and hashes and curves wipe on their hot paths.
 inline void VolatileZero(void* ptr, u64 len)
 {
     if (ptr == nullptr || len == 0)
         return;
+    DUETOS_WIPE_COUNT(g_wipeHostBytes, len);
     volatile u8* p = static_cast<volatile u8*>(ptr);
-    for (u64 i = 0; i < len; ++i)
-        p[i] = 0;
+    u64 left = len;
+    for (; left != 0 && (reinterpret_cast<uptr>(p) & 7u) != 0; --left)
+    {
+        *p++ = 0;
+        DUETOS_WIPE_COUNT(g_wipeHostStores, 1);
+    }
+    volatile WipeWord* words = reinterpret_cast<volatile WipeWord*>(p);
+    for (; left >= 8; left -= 8)
+    {
+        *words++ = 0;
+        DUETOS_WIPE_COUNT(g_wipeHostStores, 1);
+    }
+    p = reinterpret_cast<volatile u8*>(words);
+    for (; left != 0; --left)
+    {
+        *p++ = 0;
+        DUETOS_WIPE_COUNT(g_wipeHostStores, 1);
+    }
 }
 
 /// Compiler optimization barrier for a single byte. Prevents the optimizer from

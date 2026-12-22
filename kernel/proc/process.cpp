@@ -2351,7 +2351,7 @@ bool ProcessMayDebug(const Process* caller, const Process* target)
         // Exiting, before Exited is published, so an Exiting/Exited target has
         // no authority left to escalate into. Treating it as refused would
         // break a parent reading its own child's exit status after the child
-        // died (duet_process_wait polls SYS_PROCESS_QUERY_INFO). Any other
+        // died (duet_process_wait reads SYS_PROCESS_QUERY_INFO). Any other
         // failed snapshot is unknown authority and stays refused.
         const ProcessLifecycleState lifecycle = ProcessLifecycleLoad(target);
         return lifecycle == ProcessLifecycleState::Exiting || lifecycle == ProcessLifecycleState::Exited;

@@ -45,10 +45,8 @@ DUETOS_NO_SANITIZE_WRAP inline u64 Ror64(u64 x, u32 n)
     return (x >> n) | (x << (64u - n));
 }
 
-DUETOS_NO_SANITIZE_WRAP void Sha512ProcessBlock(Sha512Ctx& ctx, const u8* block)
+DUETOS_NO_SANITIZE_WRAP void Sha512ProcessBlock(Sha512Ctx& ctx, const u8* block, u64 (&w)[80])
 {
-    u64 w[80];
-    ScopeWipe wipe_w{w, sizeof(w)};
     for (u32 i = 0; i < 16; ++i)
     {
         const u8* p = block + i * 8;
@@ -124,6 +122,11 @@ DUETOS_NO_SANITIZE_WRAP void Sha512Update(Sha512Ctx& ctx, const u8* data, u32 le
 {
     if (data == nullptr || length == 0 || ctx.buffered_bytes >= kSha512BlockBytes)
         return;
+    // One message schedule for the whole call, wiped once on the way out. It is
+    // left alone when the call only buffers bytes.
+    u64 w[80];
+    const bool hashes_a_block = static_cast<u64>(ctx.buffered_bytes) + length >= kSha512BlockBytes;
+    ScopeWipe wipe_w{w, hashes_a_block ? sizeof(w) : 0};
 
     const u64 add_bits = static_cast<u64>(length) * 8u;
     const u64 before = ctx.length_low;
@@ -142,13 +145,13 @@ DUETOS_NO_SANITIZE_WRAP void Sha512Update(Sha512Ctx& ctx, const u8* data, u32 le
         i = take;
         if (ctx.buffered_bytes == kSha512BlockBytes)
         {
-            Sha512ProcessBlock(ctx, ctx.block);
+            Sha512ProcessBlock(ctx, ctx.block, w);
             ctx.buffered_bytes = 0;
         }
     }
     while (length - i >= kSha512BlockBytes)
     {
-        Sha512ProcessBlock(ctx, data + i);
+        Sha512ProcessBlock(ctx, data + i, w);
         i += kSha512BlockBytes;
     }
     while (i < length)
@@ -161,6 +164,9 @@ void Sha512Final(Sha512Ctx& ctx, u8 out[kSha512DigestBytes])
     if (out == nullptr || ctx.buffered_bytes >= kSha512BlockBytes)
         return;
 
+    u64 w[80];
+    ScopeWipe wipe_w{w, sizeof(w)};
+
     // SHA-512 uses a 128-bit big-endian bit-length trailer at the end of
     // the final padded 128-byte block.
     ctx.block[ctx.buffered_bytes++] = 0x80;
@@ -168,7 +174,7 @@ void Sha512Final(Sha512Ctx& ctx, u8 out[kSha512DigestBytes])
     {
         while (ctx.buffered_bytes < kSha512BlockBytes)
             ctx.block[ctx.buffered_bytes++] = 0;
-        Sha512ProcessBlock(ctx, ctx.block);
+        Sha512ProcessBlock(ctx, ctx.block, w);
         ctx.buffered_bytes = 0;
     }
     while (ctx.buffered_bytes < kSha512BlockBytes - 16)
@@ -179,7 +185,7 @@ void Sha512Final(Sha512Ctx& ctx, u8 out[kSha512DigestBytes])
         ctx.block[ctx.buffered_bytes++] = static_cast<u8>((ctx.length_high >> ((7u - i) * 8u)) & 0xFFu);
     for (u32 i = 0; i < 8; ++i)
         ctx.block[ctx.buffered_bytes++] = static_cast<u8>((ctx.length_low >> ((7u - i) * 8u)) & 0xFFu);
-    Sha512ProcessBlock(ctx, ctx.block);
+    Sha512ProcessBlock(ctx, ctx.block, w);
 
     // Output all 8 state words (64 bytes) big-endian.
     for (u32 i = 0; i < 8; ++i)

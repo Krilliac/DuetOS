@@ -9439,19 +9439,6 @@ void EmitTask(const Task* t, SchedEnumCb cb, void* cookie, bool is_running)
     cb(info, cookie);
 }
 
-// Walk a singly-linked list threaded by `next`. De-dup against
-// the already-emitted current task so the running thread isn't
-// printed twice when it also sits on a runqueue head.
-void EmitList(Task* head, SchedEnumCb cb, void* cookie, const Task* skip)
-{
-    for (Task* t = head; t != nullptr; t = t->next)
-    {
-        if (t == skip)
-            continue;
-        EmitTask(t, cb, cookie, false);
-    }
-}
-
 } // namespace
 
 const char* KillResultName(KillResult r)
@@ -10021,35 +10008,16 @@ void SchedEnumerate(SchedEnumCb cb, void* cookie)
     {
         EmitTask(running, cb, cookie, true);
     }
-    // Walk every CPU's Normal bands (high→low) then Idle runqueue.
-    // EmitList already skips the running task by pointer comparison, so
-    // iterating every per-CPU queue is safe even though `running` is on
-    // this CPU's currently-active slot, not on a runqueue at all.
+    // g_all_tasks_head, not the run / sleep / zombie lists: a task in a wait
+    // with no timeout (a parked service, a parent waiting for a child) or a
+    // suspended one is on none of them, nor is one running on another CPU.
+    for (const Task* t = g_all_tasks_head; t != nullptr; t = t->all_next)
     {
-        const u32 cpu_limit = arch::SmpCpuIdLimit();
-        for (u32 i = 0; i < cpu_limit; ++i)
+        if (t != running)
         {
-            cpu::PerCpu* p = arch::SmpGetPercpu(i);
-            if (p == nullptr)
-            {
-                continue;
-            }
-            for (u8 band = 0; band < cpu::kSchedBands; ++band)
-            {
-                EmitList(RunqHead(p, band), cb, cookie, running);
-            }
-            EmitList(RunqHeadIdle(p), cb, cookie, running);
+            EmitTask(t, cb, cookie, false);
         }
     }
-    // Sleep queue is threaded by sleep_next, not next — walk
-    // that separately.
-    for (Task* t = g_sleep_head; t != nullptr; t = t->sleep_next)
-    {
-        if (t == running)
-            continue;
-        EmitTask(t, cb, cookie, false);
-    }
-    EmitList(g_zombies, cb, cookie, running);
 }
 
 core::ErrorCode SchedSnapshotTasksStopped(SchedTaskInfo* out, u32 capacity, u32* total_out)
@@ -10180,6 +10148,12 @@ u64 SchedSnapshotBlockedTasks(SchedBlockedTaskInfo* out, u64 cap)
             // for user keystrokes. Scoped strictly to this wait queue so
             // genuine deadlocks in the same process on mutexes, pipes, or
             // filesystem locks remain fully covered by the hung-task detector.
+            continue;
+        }
+        if (t->waiting_on != nullptr && t->waiting_on->idle_wait)
+        {
+            // An endless wait for an exit, or for nothing (a parked
+            // service, a shell behind a long command): see KMultiWait.
             continue;
         }
         out[written].id = t->id;

@@ -299,6 +299,34 @@ void TestSgr()
     EXPECT_EQ(c.Cell(0, 3).bg, 21);  // pure blue
     EXPECT_EQ(c.Cell(0, 4).attr, VT_ATTR_FG_DEFAULT | VT_ATTR_BG_DEFAULT);
 
+    // 24-bit colours take the nearest palette entry, grey ramp included.
+    Term n(4, 40);
+    n.Feed("\x1b[38;2;128;128;128mA\x1b[38;2;8;8;8mB\x1b[38;2;255;255;255mC\x1b[38;2;95;135;175mD");
+    EXPECT_EQ(n.Cell(0, 0).fg, 244);
+    EXPECT_EQ(n.Cell(0, 1).fg, 232);
+    EXPECT_EQ(n.Cell(0, 2).fg, 231);
+    EXPECT_EQ(n.Cell(0, 3).fg, 67); // an exact cube entry
+
+    // ':' introduces sub-parameters of one parameter (ITU-T T.416): the colour
+    // space field may be empty, and nothing in it runs as an SGR code of its own.
+    Term s(4, 40);
+    s.Feed("\x1b[1m\x1b[38:2::255:0:0mA\x1b[38:2:255:128:0mB\x1b[48:2::0:0:255mC\x1b[38:5:46mD");
+    EXPECT_EQ(s.Cell(0, 0).fg, 196);
+    EXPECT_TRUE((s.Cell(0, 0).attr & VT_ATTR_BOLD) != 0);
+    EXPECT_EQ(s.Cell(0, 1).fg, 208);
+    EXPECT_EQ(s.Cell(0, 2).bg, 21);
+    EXPECT_EQ(s.Cell(0, 2).fg, 208);
+    EXPECT_EQ(s.Cell(0, 3).fg, 46);
+    EXPECT_TRUE((s.Cell(0, 3).attr & VT_ATTR_BOLD) != 0);
+
+    // 4:3 is an underline style, 4:0 is underline off; neither is italic or reset.
+    Term k(4, 40);
+    k.Feed("\x1b[1;4mA\x1b[4:0mB\x1b[4:3mC\x1b[58:2::1:2:3mD");
+    EXPECT_EQ(k.Cell(0, 1).attr & (VT_ATTR_BOLD | VT_ATTR_UNDERLINE), VT_ATTR_BOLD);
+    EXPECT_EQ(k.Cell(0, 2).attr & (VT_ATTR_BOLD | VT_ATTR_UNDERLINE | VT_ATTR_ITALIC),
+              VT_ATTR_BOLD | VT_ATTR_UNDERLINE);
+    EXPECT_EQ(k.Cell(0, 3).attr, k.Cell(0, 2).attr);
+
     // A truncated extended colour changes nothing and does not eat the text.
     Term u(4, 40);
     u.Feed("\x1b[32m\x1b[38;5mA\x1b[38mB\x1b[38;2;1;2mC\x1b[38;9;1;1;1mD");

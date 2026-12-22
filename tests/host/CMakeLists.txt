@@ -12712,3 +12712,23 @@ endif()
 add_host_test(linux_xattr_identity)
 target_compile_definitions(test_linux_xattr_identity PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_linux_xattr_identity PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/syscall_xattr.cpp")
+
+# g-native-small: SetEntriesInAcl carries object and callback ACEs over whole.
+add_host_test(acl_set_entries)
+
+# g-native-small: key wiping uses word stores and the SHA family wipes once per call.
+add_host_test(crypto_wipe)
+target_sources(
+    test_crypto_wipe
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+)
+target_compile_definitions(test_crypto_wipe PRIVATE DUETOS_WIPE_HOST_COUNT=1)
+
+# g-native-small: ps and Task Manager list a task in a wait with no timeout.
+add_host_test(sched_enumerate)
+target_compile_definitions(test_sched_enumerate PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(sched_enumerate sched/sched.cpp "void SchedEnumerate" sched_enumerate)
