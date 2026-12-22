@@ -1451,7 +1451,9 @@ format the caller's `struct tm` too (their `mktime` / `localtime` /
 `gmtime` conversions are still fixed-value stubs).
 The wave, DirectSound, WASAPI and XAudio2 open paths take PCM 8/16/24/32
 and 32-bit float only and refuse other formats (no ADPCM, A-law or mu-law
-decoding); `WAVE_FORMAT_QUERY` opens nothing.
+decoding); `WAVE_FORMAT_QUERY` opens nothing and
+`IAudioClient::IsFormatSupported` gives the same answer as `Initialize`,
+with no closest match.
 The `strtod` family of `ucrtbase` (64 and 32 bit) and `msvcrt_32` is the
 correctly rounding parser in `userland/libs/common/duet_strtod.h` (ERANGE on
 overflow and on underflow to zero); hexadecimal floating text is not parsed.
