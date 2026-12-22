@@ -94,6 +94,25 @@ static inline unsigned int duet_fm_uint_to_str(char* tmp, unsigned int v, unsign
     return n;
 }
 
+/* The width or precision at `tmpl[*k]`: digits, or '*' for the next argument
+ * (`*idx`, which moves on). A number too large to matter stops growing, a
+ * missing argument reads as 0. */
+static inline int duet_fm_number(const unsigned short* tmpl, unsigned int* k, const duet_fm_uptr* args,
+                                 unsigned int arg_count, unsigned int* idx)
+{
+    if (tmpl[*k] == (unsigned short)'*')
+    {
+        ++*k;
+        const unsigned int at = (*idx)++;
+        return args != (const duet_fm_uptr*)0 && at < arg_count ? (int)(unsigned int)args[at] : 0;
+    }
+    int v = 0;
+    for (; tmpl[*k] >= (unsigned short)'0' && tmpl[*k] <= (unsigned short)'9'; ++*k)
+        if (v < 100000000)
+            v = v * 10 + (int)(tmpl[*k] - (unsigned short)'0');
+    return v;
+}
+
 /* Core wide formatter: expands `%1..%9` (plus optional `!spec!`) from
  * `tmpl` (UTF-16) using `args` (array of pointer-sized values, 0-based for
  * %1..%9). Returns total character count needed (excluding NUL) and writes
@@ -151,13 +170,14 @@ static inline unsigned int duet_fm_format_w(const unsigned short* tmpl, unsigned
         }
         if (next >= (unsigned short)'1' && next <= (unsigned short)'9')
         {
-            const unsigned int idx = (unsigned int)(next - (unsigned short)'1');
+            unsigned int idx = (unsigned int)(next - (unsigned short)'1');
             i += 1u; /* advance onto digit */
 
-            /* Optional !printf-spec! (e.g. %1!d!, %1!04X!, %1!hs!, %1!ls!) */
+            /* Optional !printf-spec! (e.g. %1!d!, %1!04X!, %1!hs!, %1!ls!, %1!.8s!, %1!*.*s!) */
             char spec = 's';
             int spec_wide = default_wide_str;
             int width = 0;
+            int prec = -1; /* negative, also from '*': none given */
             int zero_pad = 0;
             int left = 0;
             if (tmpl[i + 1u] == (unsigned short)'!')
@@ -176,11 +196,18 @@ static inline unsigned int duet_fm_format_w(const unsigned short* tmpl, unsigned
                             zero_pad = 1;
                         ++k;
                     }
-                    while (k < j && tmpl[k] >= (unsigned short)'0' && tmpl[k] <= (unsigned short)'9')
+                    width = duet_fm_number(tmpl, &k, args, arg_count, &idx);
+                    if (width < 0)
                     {
-                        width = width * 10 + (int)(tmpl[k] - (unsigned short)'0');
-                        ++k;
+                        left = 1;
+                        width = (int)(0u - (unsigned int)width);
                     }
+                    if (tmpl[k] == (unsigned short)'.')
+                    {
+                        ++k;
+                        prec = duet_fm_number(tmpl, &k, args, arg_count, &idx);
+                    }
+                    int sized = 0;
                     while (k < j && (tmpl[k] == (unsigned short)'l' || tmpl[k] == (unsigned short)'h' ||
                                      tmpl[k] == (unsigned short)'w'))
                     {
@@ -188,12 +215,13 @@ static inline unsigned int duet_fm_format_w(const unsigned short* tmpl, unsigned
                             spec_wide = 0;
                         else
                             spec_wide = 1;
+                        sized = 1;
                         ++k;
                     }
                     if (k < j)
                     {
                         spec = (char)(tmpl[k] & 0xFFu);
-                        if (spec == 'S')
+                        if (spec == 'S' && !sized)
                             spec_wide = !default_wide_str;
                     }
                     i = j; /* advance onto closing '!' */
@@ -209,12 +237,12 @@ static inline unsigned int duet_fm_format_w(const unsigned short* tmpl, unsigned
                 if (spec_wide)
                 {
                     const unsigned short* ws = (const unsigned short*)val;
-                    if (ws == (const unsigned short*)0)
-                        ws = (const unsigned short*)0;
                     unsigned int slen = 0;
                     if (ws != (const unsigned short*)0)
                     {
-                        while (ws[slen] != 0u)
+                        /* The precision bounds the reads too: the field
+                         * need not be NUL-terminated. */
+                        while ((prec < 0 || slen < (unsigned int)prec) && ws[slen] != 0u)
                             ++slen;
                     }
                     if (!left)
@@ -236,7 +264,7 @@ static inline unsigned int duet_fm_format_w(const unsigned short* tmpl, unsigned
                     unsigned int slen = 0;
                     if (as != (const char*)0)
                     {
-                        while (as[slen] != '\0')
+                        while ((prec < 0 || slen < (unsigned int)prec) && as[slen] != '\0')
                             ++slen;
                     }
                     if (!left)
@@ -277,9 +305,10 @@ static inline unsigned int duet_fm_format_w(const unsigned short* tmpl, unsigned
                 }
                 const unsigned int base = (spec == 'x' || spec == 'X' || spec == 'p') ? 16u : 10u;
                 const int upper = (spec == 'X' || spec == 'p') ? 1 : 0;
-                const unsigned int n = duet_fm_uint_to_str(tmp, uval, base, upper);
-                const int total = (int)n + (neg ? 1 : 0);
-                const unsigned short pad = (zero_pad && !left) ? (unsigned short)'0' : (unsigned short)' ';
+                const unsigned int n = (prec == 0 && uval == 0u) ? 0u : duet_fm_uint_to_str(tmp, uval, base, upper);
+                const int zeros = prec > (int)n ? prec - (int)n : 0; /* least number of digits */
+                const int total = (int)n + zeros + (neg ? 1 : 0);
+                const unsigned short pad = (zero_pad && !left && prec < 0) ? (unsigned short)'0' : (unsigned short)' ';
                 if (neg && pad == (unsigned short)'0')
                     duet_fm_emit_w(out, cap, &pos, (unsigned short)'-');
                 if (!left)
@@ -289,6 +318,8 @@ static inline unsigned int duet_fm_format_w(const unsigned short* tmpl, unsigned
                 }
                 if (neg && pad != (unsigned short)'0')
                     duet_fm_emit_w(out, cap, &pos, (unsigned short)'-');
+                for (int p = 0; p < zeros; ++p)
+                    duet_fm_emit_w(out, cap, &pos, (unsigned short)'0');
                 for (unsigned int p = n; p > 0u; --p)
                     duet_fm_emit_w(out, cap, &pos, (unsigned short)(unsigned char)tmp[p - 1u]);
                 if (left)

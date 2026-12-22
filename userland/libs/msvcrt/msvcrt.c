@@ -1481,6 +1481,30 @@ static void msvcrt_emit_arg_byte(char* buf, size_t cap, size_t* pos, char c, int
         msvcrt_emit_char(buf, cap, pos, c);
 }
 
+/* An integer from its `n` digits in `rev` (lowest first). The precision is the
+ * least number of digits and switches zero padding off. */
+static void msvcrt_emit_int(char* buf, size_t cap, size_t* pos, int n, const char* rev, int neg, int width, int prec,
+                            int left, char pad)
+{
+    if (prec == 0 && n == 1 && rev[0] == '0')
+        n = 0;
+    const int zeros = prec > n ? prec - n : 0;
+    const int total = n + zeros + (neg ? 1 : 0);
+    const int pad_zero = pad == '0' && !left && prec < 0;
+    if (!left && !pad_zero)
+        msvcrt_emit_pad(buf, cap, pos, width, total, ' ');
+    if (neg)
+        msvcrt_emit_char(buf, cap, pos, '-');
+    if (pad_zero)
+        msvcrt_emit_pad(buf, cap, pos, width, total, '0');
+    for (int i = 0; i < zeros; ++i)
+        msvcrt_emit_char(buf, cap, pos, '0');
+    for (int i = n - 1; i >= 0; --i)
+        msvcrt_emit_char(buf, cap, pos, rev[i]);
+    if (left)
+        msvcrt_emit_pad(buf, cap, pos, width, total, ' ');
+}
+
 /* wide == 0: narrow printf semantics (%s = char*, %ls / %S = wchar_t16*).
  * wide == 1: wide printf semantics for the UTF-8 scratch pass (%s / %ls /
  * %c are UTF-16 arguments, %hs / %S / %C are narrow). */
@@ -1514,14 +1538,14 @@ static int msvcrt_vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, in
             if (width < 0)
             {
                 left = 1;
-                width = -width;
+                width = (int)(0u - (unsigned)width);
             }
             ++fmt;
         }
         else
         {
             while (*fmt >= '0' && *fmt <= '9')
-                width = width * 10 + (*fmt++ - '0');
+                width = width < 100000000 ? width * 10 + (*fmt++ - '0') : (++fmt, width);
         }
         int prec = -1;
         if (*fmt == '.')
@@ -1536,7 +1560,7 @@ static int msvcrt_vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, in
             {
                 prec = 0;
                 while (*fmt >= '0' && *fmt <= '9')
-                    prec = prec * 10 + (*fmt++ - '0');
+                    prec = prec < 100000000 ? prec * 10 + (*fmt++ - '0') : (++fmt, prec);
             }
         }
         int mod = 0; /* 0=int, 1=long, 2=long long, 3=size_t */
@@ -1631,32 +1655,30 @@ static int msvcrt_vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, in
                 static const wchar_t16 kNullW[] = {'(', 'n', 'u', 'l', 'l', ')', 0};
                 if (!ws)
                     ws = kNullW;
-                /* Width and precision count characters, not UTF-16 units. */
+                /* Width and precision count UTF-16 units, as on Windows. The
+                 * field need not end with a NUL, so no unit past the
+                 * precision is read, not even to complete a pair. */
                 size_t units = 0;
-                int nch = 0;
-                while (ws[units] && (prec < 0 || nch < prec))
-                {
-                    unsigned cp;
-                    units += (size_t)msvcrt_utf16_next(ws + units, &cp);
-                    ++nch;
-                }
+                while ((prec < 0 || units < (size_t)prec) && ws[units])
+                    ++units;
                 if (!left)
-                    msvcrt_emit_pad(buf, cap, &pos, width, nch, pad);
+                    msvcrt_emit_pad(buf, cap, &pos, width, (int)units, pad);
                 for (size_t u = 0; u < units;)
                 {
+                    const wchar_t16 pair[2] = {ws[u], u + 1u < units ? ws[u + 1u] : (wchar_t16)0};
                     unsigned cp;
-                    u += (size_t)msvcrt_utf16_next(ws + u, &cp);
+                    u += (size_t)msvcrt_utf16_next(pair, &cp);
                     msvcrt_emit_utf8(buf, cap, &pos, cp);
                 }
                 if (left)
-                    msvcrt_emit_pad(buf, cap, &pos, width, nch, ' ');
+                    msvcrt_emit_pad(buf, cap, &pos, width, (int)units, ' ');
                 break;
             }
             const char* s = va_arg_ptr(ap, const char*);
             if (!s)
                 s = "(null)";
             size_t n = 0;
-            while (s[n] && (prec < 0 || (int)n < prec))
+            while ((prec < 0 || (int)n < prec) && s[n])
                 ++n;
             if (!left)
                 msvcrt_emit_pad(buf, cap, &pos, width, (int)n, pad);
@@ -1691,13 +1713,7 @@ static int msvcrt_vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, in
             }
             else
                 u = (unsigned long long)v;
-            int n = msvcrt_fmt_int(tmp, u, 10, 0);
-            int total = n + (neg ? 1 : 0);
-            msvcrt_emit_pad(buf, cap, &pos, width, total, pad);
-            if (neg)
-                msvcrt_emit_char(buf, cap, &pos, '-');
-            for (int i = n - 1; i >= 0; --i)
-                msvcrt_emit_char(buf, cap, &pos, tmp[i]);
+            msvcrt_emit_int(buf, cap, &pos, msvcrt_fmt_int(tmp, u, 10, 0), tmp, neg, width, prec, left, pad);
             break;
         }
         case 'u':
@@ -1719,10 +1735,7 @@ static int msvcrt_vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, in
                 v = (unsigned char)v;
             int base = (spec == 'u') ? 10 : 16;
             int upper = (spec == 'X');
-            int n = msvcrt_fmt_int(tmp, v, base, upper);
-            msvcrt_emit_pad(buf, cap, &pos, width, n, pad);
-            for (int i = n - 1; i >= 0; --i)
-                msvcrt_emit_char(buf, cap, &pos, tmp[i]);
+            msvcrt_emit_int(buf, cap, &pos, msvcrt_fmt_int(tmp, v, base, upper), tmp, 0, width, prec, left, pad);
             break;
         }
         case 'p':

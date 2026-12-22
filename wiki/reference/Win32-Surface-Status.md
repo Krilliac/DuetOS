@@ -4477,6 +4477,10 @@ implementations:
   console. `_open` honours `_O_TRUNC` (with write access), `_O_EXCL` and
   `_O_APPEND` in all four CRTs (GAP: `_O_APPEND` positions once).
   `msvcrt_32` printf consumes `%lld` / `%I64d` as 64-bit arguments.
+  In every printf of the CRT DLLs, `wsprintf` / `wnsprintf` and the
+  FormatMessage inserts, a string's precision (`%.*s`, `%.8ls`) bounds the
+  bytes read as well as those written; an integer's is its least number of
+  digits.
   Guarded by the `dp_win32_ucrtbase_32` / `dp_win32_msvcrt_32` host
   tests and the `SHORT_FILE_SYSCALL` rule in
   `tools/test/check-syscall-arg-contracts.py`; not exercised by an

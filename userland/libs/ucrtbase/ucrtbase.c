@@ -799,14 +799,14 @@ static int vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, int wide_
             if (width < 0)
             {
                 left = 1;
-                width = -width;
+                width = (int)(0u - (unsigned)width);
             }
             ++fmt;
         }
         else
         {
             while (*fmt >= '0' && *fmt <= '9')
-                width = width * 10 + (*fmt++ - '0');
+                width = width < 100000000 ? width * 10 + (*fmt++ - '0') : (++fmt, width);
         }
         /* Precision (optional '.N' or '.*'). */
         int prec = -1;
@@ -822,7 +822,7 @@ static int vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, int wide_
             {
                 prec = 0;
                 while (*fmt >= '0' && *fmt <= '9')
-                    prec = prec * 10 + (*fmt++ - '0');
+                    prec = prec < 100000000 ? prec * 10 + (*fmt++ - '0') : (++fmt, prec);
             }
         }
         /* Length modifier:
@@ -845,6 +845,11 @@ static int vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, int wide_
             {
                 mod = 3;
             }
+        }
+        else if (*fmt == 'w')
+        {
+            mod = 1;
+            ++fmt;
         }
         else if (*fmt == 'l')
         {
@@ -902,12 +907,12 @@ static int vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, int wide_
              *   narrow fmt: %s/%hs = char*, %ls/%S = wchar_t*
              *   wide fmt:   %s/%ls = wchar_t*, %hs/%S = char* */
             int is_wide_arg = 0;
-            if (spec == 'S')
-                is_wide_arg = !wide_fmt;
-            else if (mod == 1)
+            if (mod == 1)
                 is_wide_arg = 1;
             else if (mod == 4)
                 is_wide_arg = 0;
+            else if (spec == 'S')
+                is_wide_arg = !wide_fmt;
             else
                 is_wide_arg = wide_fmt;
 
@@ -929,7 +934,7 @@ static int vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, int wide_
                 else
                 {
                     size_t n = 0;
-                    while (ws[n] && (prec < 0 || (int)n < prec))
+                    while ((prec < 0 || (int)n < prec) && ws[n])
                         ++n;
                     if (!left)
                         emit_pad(buf, cap, &pos, width, (int)n, pad);
@@ -944,7 +949,7 @@ static int vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, int wide_
                 if (!s)
                     s = "(null)";
                 size_t n = 0;
-                while (s[n] && (prec < 0 || (int)n < prec))
+                while ((prec < 0 || (int)n < prec) && s[n])
                     ++n;
                 if (!left)
                     emit_pad(buf, cap, &pos, width, (int)n, pad);
