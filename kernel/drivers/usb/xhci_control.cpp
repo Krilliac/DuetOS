@@ -12,12 +12,12 @@
  * Each function takes a Runtime + DeviceState* — both internal::
  * types — and a USB Setup Packet's worth of fields, then enqueues
  * the canonical Setup / Data / Status TRB chain on the device's
- * EP0 ring and waits for the transfer to end (RunControlTransfer).
+ * EP0 ring and waits for the transfer to end. A transfer that fails
+ * or is never answered leaves EP0 recovered (Ep0Recover), so it does
+ * not take the device's later transfers with it.
  *
- * A STALL, another error or a timeout leaves EP0 Halted or still busy with
- * the old TRBs. The helper that saw it recovers the endpoint before it
- * returns; when that fails too, the next transfer tries again first.
- * Caller holds the EP0 claim (Ep0Scope, or enumeration).
+ * The caller owns EP0 and the scratch page: enumeration until
+ * DeviceState::enumerated is set, the Ep0Scope holder afterwards.
  */
 
 #include "arch/x86_64/serial.h"
@@ -29,121 +29,67 @@ namespace duetos::drivers::usb::xhci::internal
 namespace
 {
 
-constexpr u64 kControlPolls = 4'000'000;
-
-// The TRBs of one control transfer; data is 0 without a data stage.
-struct ControlTrbs
+// Before anything is queued: is it worth asking this device, and is EP0 ours?
+bool Ep0Ready(Runtime& rt, DeviceState& dev)
 {
-    u64 setup;
-    u64 data;
-    u64 status;
-};
-
-struct ControlEnd
-{
-    u32 code;     // completion code, 0 = no event came
-    u32 residual; // data bytes not transferred
-};
-
-void DropControlEvents(const ControlTrbs& trbs)
-{
-    (void)TrbEventCacheTake(trbs.setup, nullptr, nullptr, nullptr);
-    (void)TrbEventCacheTake(trbs.data, nullptr, nullptr, nullptr); // 0 is never parked
-    (void)TrbEventCacheTake(trbs.status, nullptr, nullptr, nullptr);
-}
-
-// Take a parked event of the data stage. True when it ends the transfer: a
-// short or complete data stage is still followed by the status stage.
-bool TakeDataEvent(const ControlTrbs& trbs, ControlEnd* end)
-{
-    u32 code = 0;
-    u32 residual = 0;
-    if (trbs.data == 0 || !TrbEventCacheTake(trbs.data, &code, &residual, nullptr))
+    if (XhciIsDeviceGone(dev) || Ep0GivenUp(dev))
         return false;
-    if (code == kCompletionCodeSuccess || code == kCompletionCodeShortPacket)
-    {
-        end->residual = residual;
-        return false;
-    }
-    end->code = code;
-    return true;
+    return !dev.ep0_recover_pending || Ep0Recover(rt, dev);
 }
 
-// Wait until the transfer ends: with the event of the Status TRB, or with an
-// error on any of the three, which the controller reports on the TRB it was
-// executing. Gives up early when the device or the controller is gone; the
-// teardown waits for us.
-ControlEnd WaitControlEnd(Runtime& rt, const DeviceState& dev, const ControlTrbs& trbs)
+void DropControlTdEvents(const ControlTd& td)
 {
-    ControlEnd end{};
-    if (XhciIsControllerGone(rt) || rt.evt_ring == nullptr || rt.evt_slots == 0)
-        return end;
-    for (u64 i = 0; i < kControlPolls; ++i)
-    {
-        if (TakeDataEvent(trbs, &end) || TrbEventCacheTake(trbs.setup, &end.code, nullptr, nullptr))
-            return end;
-        u32 code = 0;
-        if (TrbEventCacheTake(trbs.status, &code, nullptr, nullptr))
-        {
-            // The data event is older, so it is parked by now even if another
-            // consumer popped both since the look above.
-            if (!TakeDataEvent(trbs, &end))
-                end.code = code;
-            return end;
-        }
-        // Without a claim every event is parked, ours included.
-        if (EventRingPopRouted(rt, nullptr, nullptr, nullptr) == EventRouteResult::Empty)
-        {
-            if (XhciIsDeviceGone(dev) || XhciCheckControllerGone(rt, "control-wait"))
-                return end;
-            CpuRelax();
-        }
-    }
-    return end;
+    (void)TrbEventCacheTake(td.setup, nullptr, nullptr, nullptr);
+    if (td.data != 0)
+        (void)TrbEventCacheTake(td.data, nullptr, nullptr, nullptr);
+    (void)TrbEventCacheTake(td.status, nullptr, nullptr, nullptr);
 }
 
-// Hand the enqueued TRBs to the controller and see the transfer through.
-bool RunControlTransfer(Runtime& rt, DeviceState* dev, const ControlTrbs& trbs, const char* kind, const char* diag,
-                        ControlEnd* out_end)
+// Ring the doorbell for a queued control TD and see it through. False after a
+// failed, unanswered or aborted transfer; EP0 is then usable again unless the
+// device is gone (or ep0_recover_pending says otherwise).
+bool RunControlTd(Runtime& rt, DeviceState& dev, const ControlTd& td, const char* kind, const char* diag,
+                  ControlTdResult* out)
 {
     // EP0 TRB slots are reused once the ring wraps: drop any orphan
-    // completion an earlier transfer left for these addresses.
-    DropControlEvents(trbs);
-    RingDoorbell(rt, dev->slot_id, 1);
-    const ControlEnd end = WaitControlEnd(rt, *dev, trbs);
-    if (out_end != nullptr)
-        *out_end = end;
-    if (end.code == kCompletionCodeSuccess)
+    // completion an earlier transfer left at these addresses so it can't be
+    // mistaken for this transfer's.
+    DropControlTdEvents(td);
+
+    RingDoorbell(rt, dev.slot_id, 1);
+
+    const ControlWait wait = WaitControlTd(rt, dev, td, 4'000'000, out);
+    if (wait == ControlWait::Completed && out->code == kCompletionCodeSuccess)
         return true;
 
     arch::SerialWrite("[xhci]   ");
     arch::SerialWrite(kind);
+    arch::SerialWrite(" ");
     arch::SerialWrite(diag);
-    if (end.code == 0)
+    if (wait == ControlWait::Completed)
     {
-        arch::SerialWrite(XhciIsDeviceGone(*dev) ? " ended: device gone" : " timed out");
+        arch::SerialWrite(" failed code=");
+        arch::SerialWriteHex(out->code);
+        arch::SerialWrite(" (");
+        arch::SerialWrite(CompletionCodeName(out->code));
+        arch::SerialWrite(")");
     }
     else
     {
-        arch::SerialWrite(" failed code=");
-        arch::SerialWriteHex(end.code);
-        arch::SerialWrite(" (");
-        arch::SerialWrite(CompletionCodeName(end.code));
-        arch::SerialWrite(")");
+        arch::SerialWrite(wait == ControlWait::TimedOut ? " timed out" : " aborted, device gone");
     }
     arch::SerialWrite(" slot=");
-    arch::SerialWriteHex(dev->slot_id);
+    arch::SerialWriteHex(dev.slot_id);
     arch::SerialWrite("\n");
 
-    (void)RecoverControlEndpoint(rt, dev);
-    DropControlEvents(trbs); // Stop Endpoint reports the TRB it interrupted
+    // The detach path disables the slot of a device that is gone.
+    if (wait == ControlWait::Aborted)
+        return false;
+    if (wait == ControlWait::TimedOut)
+        ++dev.ep0_timeouts;
+    (void)Ep0Recover(rt, dev);
+    DropControlTdEvents(td); // Stop Endpoint posts one for the abandoned TD
     return false;
-}
-
-// False when an earlier failure still blocks EP0.
-bool ControlEndpointReady(Runtime& rt, DeviceState* dev)
-{
-    return !dev->ep0_recovery_needed || RecoverControlEndpoint(rt, dev);
 }
 
 } // namespace
@@ -154,7 +100,7 @@ bool ControlEndpointReady(Runtime& rt, DeviceState* dev)
 // The Data Stage TRB carries ISP: when the device answers with fewer
 // than wLength bytes the controller posts a Short Packet Transfer
 // Event for the Data TRB (residual = bytes not transferred) and then
-// still runs the Status Stage.
+// still runs the Status Stage; WaitControlTd collects both.
 //
 // bmRequestType / bRequest / wValue / wIndex / wLength map to the
 // USB 2.0 §9.3 Setup Packet. Direction bit is expected to be IN
@@ -164,7 +110,7 @@ bool DoControlInActual(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequ
 {
     if (out_actual != nullptr)
         *out_actual = 0;
-    if (!ControlEndpointReady(rt, dev))
+    if (!Ep0Ready(rt, *dev))
         return false;
     const u32 setup_lo = u32(bmRequestType) | (u32(bRequest) << 8) | (u32(wValue) << 16);
     const u32 setup_hi = u32(wIndex) | (u32(wLength) << 16);
@@ -180,14 +126,17 @@ bool DoControlInActual(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequ
 
     const u64 status_phys = EnqueueRingTrb(dev->ep0_ring, dev->ep0_ring_phys, dev->ep0_slots, dev->ep0_idx,
                                            dev->ep0_cycle, kTrbTypeStatusStage, 0, 0, 0, kTrbCtlIoc);
-    if (data_phys == 0 || status_phys == 0)
+    if (setup_phys == 0 || data_phys == 0 || status_phys == 0)
         return false;
 
-    ControlEnd end{};
-    if (!RunControlTransfer(rt, dev, {setup_phys, data_phys, status_phys}, "control-IN ", diag, &end))
+    ControlTdResult result{};
+    if (!RunControlTd(rt, *dev, ControlTd{setup_phys, data_phys, status_phys}, "control-IN", diag, &result))
         return false;
+    u16 actual = wLength;
+    if (result.data_event)
+        actual = result.data_residual >= wLength ? u16(0) : u16(wLength - result.data_residual);
     if (out_actual != nullptr)
-        *out_actual = end.residual >= wLength ? u16(0) : u16(wLength - end.residual);
+        *out_actual = actual;
     return true;
 }
 
@@ -206,7 +155,7 @@ bool DoControlIn(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequest, u
 bool DoControlNoData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex,
                      const char* diag)
 {
-    if (!ControlEndpointReady(rt, dev))
+    if (!Ep0Ready(rt, *dev))
         return false;
     const u32 setup_lo = u32(bmRequestType) | (u32(bRequest) << 8) | (u32(wValue) << 16);
     const u32 setup_hi = u32(wIndex); // wLength = 0 for no-data transfer
@@ -219,10 +168,11 @@ bool DoControlNoData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bReques
     // Status Stage IN (direction opposite of implied OUT data), IOC=1.
     const u64 status_phys = EnqueueRingTrb(dev->ep0_ring, dev->ep0_ring_phys, dev->ep0_slots, dev->ep0_idx,
                                            dev->ep0_cycle, kTrbTypeStatusStage, 0, 0, 0, kTrbCtlIoc | kTrbCtlDirIn);
-    if (status_phys == 0)
+    if (setup_phys == 0 || status_phys == 0)
         return false;
 
-    return RunControlTransfer(rt, dev, {setup_phys, 0, status_phys}, "control-NoData ", diag, nullptr);
+    ControlTdResult result{};
+    return RunControlTd(rt, *dev, ControlTd{setup_phys, 0, status_phys}, "control-NoData", diag, &result);
 }
 
 bool ControlOutWithData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex,
@@ -230,7 +180,7 @@ bool ControlOutWithData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bReq
 {
     if (out_code != nullptr)
         *out_code = 0;
-    if (!ControlEndpointReady(rt, dev))
+    if (!Ep0Ready(rt, *dev))
         return false;
     // bmRequestType bit 7 must be 0 (host-to-device).
     const u32 setup_lo = u32(bmRequestType) | (u32(bRequest) << 8) | (u32(wValue) << 16);
@@ -259,12 +209,13 @@ bool ControlOutWithData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bReq
     // Status stage IN (opposite of OUT data), IOC=1.
     const u64 status_phys = EnqueueRingTrb(dev->ep0_ring, dev->ep0_ring_phys, dev->ep0_slots, dev->ep0_idx,
                                            dev->ep0_cycle, kTrbTypeStatusStage, 0, 0, 0, kTrbCtlIoc | kTrbCtlDirIn);
-    if (status_phys == 0)
+    if (setup_phys == 0 || status_phys == 0 || (has_data && data_phys == 0))
         return false;
-    ControlEnd end{};
-    const bool ok = RunControlTransfer(rt, dev, {setup_phys, data_phys, status_phys}, "control-OUT ", diag, &end);
+
+    ControlTdResult result{};
+    const bool ok = RunControlTd(rt, *dev, ControlTd{setup_phys, data_phys, status_phys}, "control-OUT", diag, &result);
     if (out_code != nullptr)
-        *out_code = end.code;
+        *out_code = result.code;
     return ok;
 }
 

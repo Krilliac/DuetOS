@@ -310,6 +310,51 @@ void TestAudioBackendUsesHdaPcm()
 }
 
 // ===========================================================================
+// 1b. A verb wait ends although unsolicited responses keep coming
+// ===========================================================================
+u8* g_unsol_mmio = nullptr;
+u32 g_unsol_rounds = 0u;
+constexpr u32 kUnsolRoundLimit = 1000u;
+
+// One more unsolicited response each time the driver looks. Past the limit a
+// normal response ends a wait that has no deadline, so the test can report it.
+void KeepSendingUnsolicited(void* rirb, u64 bytes)
+{
+    ++g_unsol_rounds;
+    const u32 unsol = g_unsol_rounds < kUnsolRoundLimit ? hda::kHdaRirbExUnsolBit : 0u;
+    auto* words = static_cast<u32*>(rirb);
+    for (u64 i = 0u; i + 1u < bytes / sizeof(u32); i += 2u)
+        words[i + 1u] = unsol;
+    constexpr u32 kRirbwp = 0x58u;
+    g_unsol_mmio[kRirbwp] = static_cast<u8>(g_unsol_mmio[kRirbwp] + 1u);
+}
+
+void TestVerbWaitEndsUnderUnsolicitedTraffic()
+{
+    hda::HdaPcmHostTestReset();
+    hda::HdaHostTestReset();
+    u8 mmio[4096] = {};
+    const auto ctrl = MakeMockHdaCtrl(mmio, sizeof(mmio), /*iss=*/1u, /*oss=*/1u);
+    hda::HdaHostTestEnableMockDma(true);
+    hda::HdaSetVerbTransport(&OkVerbTransport, nullptr);
+    EXPECT_TRUE(hda::BringUp(ctrl).has_value());
+    hda::HdaSetVerbTransport(nullptr, nullptr);
+
+    g_unsol_mmio = mmio;
+    g_unsol_rounds = 0u;
+    mmio[0x58] = static_cast<u8>(mmio[0x58] + 1u);
+    hda::HdaHostTestSetCpuSyncHook(&KeepSendingUnsolicited);
+    EXPECT_EQ(hda::IssueVerbAndPoll(ctrl, 0u, 0u, 0xF00u, 0u), 0u);
+    hda::HdaHostTestSetCpuSyncHook(nullptr);
+    // The test clock moves 1 ms per look and the verb timeout is 20 ms.
+    EXPECT_TRUE(g_unsol_rounds != 0u);
+    EXPECT_TRUE(g_unsol_rounds <= 25u);
+
+    hda::Teardown();
+    hda::HdaHostTestReset();
+}
+
+// ===========================================================================
 // 2. triage-B:U16: AudioSetOutputBackend wired to HDMI hotplug callback
 // ===========================================================================
 void TestHdmiHotplugCallsAudioSetOutputBackend()
@@ -845,6 +890,7 @@ int main(int argc, char** argv)
 
     if (want("hda_pcm_port"))
         TestAudioBackendUsesHdaPcm();
+    TestVerbWaitEndsUnderUnsolicitedTraffic();
     if (want("hdmi_hotplug"))
         TestHdmiHotplugCallsAudioSetOutputBackend();
     if (want("route_timeout"))

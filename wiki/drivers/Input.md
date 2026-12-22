@@ -36,6 +36,14 @@ codes ARE set-1 scancodes). All paths land identical
 press/release/modifier semantics and honour a runtime layout
 switch regardless of which bus carried the key.
 
+USB (boot report and NKRO), Bluetooth and virtio keyboards deliver through one
+step, `HidKeyboardDeliverEvent`: while a kernel-modal prompt captures the
+keyboard, a newly pressed ASCII key goes to the prompt only
+([`hid_console.h`](../../kernel/drivers/input/hid_console.h)); everything else
+goes to `KeyboardInjectEvent`. Remote sessions and the on-screen keyboard inject
+directly and never answer a prompt. Host test: `test_hid_nkro_prompt`; contract:
+`tools/test/test-guard-prompt-hid-wiring.py`.
+
 ## PS/2 Keyboard v0
 
 `kernel/drivers/input/ps2kbd.{h,cpp}` and `ps2mouse.{h,cpp}`.

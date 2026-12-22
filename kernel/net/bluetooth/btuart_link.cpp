@@ -111,6 +111,7 @@ void BtUartHciLink::OnPacket(void* ctx, const H4Packet& pkt)
     if (pkt.type == kH4Evt)
     {
         ++self->m_stats.events_rx;
+        self->m_acl_reasm.OnHciEvent(pkt.payload, pkt.length);
         if (self->m_phase == BtUartLinkPhase::Ready)
         {
             if (self->m_on_event != nullptr)

@@ -11010,6 +11010,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_context.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_isoch.cpp"
 )
+target_link_libraries(test_xhci_isoch PRIVATE Threads::Threads)
 
 # L16 (btusb-fw-not-downloaded): Realtek epatch v1 project/chip selection,
 # multi-record backward extension parser, 0xFC6D Read ROM Version, and 0xFC20
@@ -13064,3 +13065,45 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy_kernel.cpp"
 )
+
+# s-usb-robust: control transfers to a device that refuses, stays silent or goes
+# away. Real xHCI TUs against a controller thread. xhci_enum.cpp uses GCC/Clang
+# __atomic builtins, so skipped under cl.exe.
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    add_host_test(xhci_ep0_robust)
+    target_compile_definitions(test_xhci_ep0_robust PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(
+        test_xhci_ep0_robust
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_complete.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_context.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_control.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_descparse.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_enum.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ep_recover.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ring.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_speed.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp"
+    )
+    target_link_libraries(test_xhci_ep0_robust PRIVATE Threads::Threads)
+endif()
+
+# s-usb-robust: `bt events` while the adapter is unplugged or replaced.
+add_host_test(bt_diag_unplug)
+target_compile_definitions(test_bt_diag_unplug PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_bt_diag_unplug PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/diag.cpp")
+host_kernel_function(bt_diag_unplug shell/shell_bluetooth.cpp "void CmdBt" bdu_cmd_bt)
+
+# s-usb-robust: a prompt that captures the keyboard gets the keys of every USB
+# keyboard, boot report or NKRO.
+add_host_test(hid_nkro_prompt)
+target_compile_definitions(
+    test_hid_nkro_prompt PRIVATE DUETOS_HOST_TEST=1 DUETOS_HOSTED_TEST=1 DUETOS_HOST_HID_CAPTURE=1
+)
+target_sources(
+    test_hid_nkro_prompt
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_console.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
+)
+host_kernel_function(hid_nkro_prompt drivers/usb/xhci_input.cpp "void HidKeyboardReportInject" hnp_report_inject)

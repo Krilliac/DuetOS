@@ -227,7 +227,7 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
 
     if (decoded.modifiers != ep.prev_nkro_mod)
     {
-        KeyboardInjectEvent(HidKeyboardMakeEvent(0u, decoded.modifiers, false));
+        HidKeyboardDeliverEvent(HidKeyboardMakeEvent(0u, decoded.modifiers, false));
     }
 
     for (u8 i = 0u; i < ep.prev_nkro_count; ++i)
@@ -237,7 +237,7 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
             continue;
         const KeyEvent ev = HidKeyboardKeyEvent(&ep.held_keys, usage, decoded.modifiers, true);
         if (ev.code != kKeyNone)
-            KeyboardInjectEvent(ev);
+            HidKeyboardDeliverEvent(ev);
     }
 
     for (u8 i = 0u; i < decoded.usage_count; ++i)
@@ -247,7 +247,7 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
             continue;
         const KeyEvent ev = HidKeyboardKeyEvent(&ep.held_keys, usage, decoded.modifiers, false);
         if (ev.code != kKeyNone)
-            KeyboardInjectEvent(ev);
+            HidKeyboardDeliverEvent(ev);
     }
 
     ep.prev_nkro_mod = decoded.modifiers;

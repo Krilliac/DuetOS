@@ -319,6 +319,18 @@ Both `btusb` and `BtUartHciLink` share
 (`BtAclReassembler`) to reassemble fragmented HCI ACL PB START+CONT packets into
 complete L2CAP B-frames before calling the host ACL sink.
 
+An L2CAP channel is managed only on the signalling channel of its own kind:
+LE credit-based channels on CID 0x0005, all others on CID 0x0001
+(`L2capMux::FindSignaledChannel`). A command on the other one sees no such
+channel, so every close goes through the path that frees the channel's
+reassembly slot. Host test: `test_bt_l2cap_hid_a2dp_wave24`.
+
+A Disconnection Complete ends everything held for its handle: the L2CAP
+channels and ACL buffers of LE and classic links (`bt_host.cpp`) and the partial
+PDU in the transport's reassembler (`BtAclReassembler::OnHciEvent`). Events and
+ACL data arrive on different paths, so `AclIngress` drops data for a handle that
+has no live link instead of answering it. Host test: `test_bt_host_security`.
+
 - **USB (`btusb`):** `bt probe` brings up an attached USB Bluetooth controller
   and attaches `kBtusbHciTransport`.
 - **UART H:4 (`btuart_link` + `bt_uart16550`):** `BtUartHciLink`
@@ -361,7 +373,11 @@ See [Rust Subsystems](../tooling/Rust-Subsystems.md).
 
 - The codec is stateless and reentrant. Any thread can build and parse
   packets concurrently as long as each has its own buffer.
-- The diagnostic layer is guarded by one spinlock.
+- The diagnostic table (adapters and their recent events) is behind one
+  spinlock. An adapter can be unplugged while `bt` prints it, so readers get
+  copies (`BluetoothDiagAdapterCopy`, `BluetoothDiagEventCopy`) and `false`
+  when the adapter or event is no longer there; nothing hands out a
+  reference into the table. Host test: `test_bt_diag_unplug`.
 - `bt_host` serialises every entry point (the transport's RX tasks, the
   250 ms `bt-host-timer` task and the shell) on one sleeping mutex
   (`g_mu`): task context only, never IRQ. It releases HCI commands per

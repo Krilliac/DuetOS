@@ -473,7 +473,10 @@ bool ParseConfigForHidBoot(const u8* buf, u32 len, PortRecord& port)
             const u16 sanitizedMps = XhciSanitizeInterruptMaxPacket(wMaxPacketSize);
             const u8 bInterval = buf[off + 6];
             HidInterfaceRecord& rec = port.hid_ifaces[cur];
-            if ((bmAttributes & kEpAttrTypeMask) == kEpAttrTypeInterrupt && sanitizedMps != 0u)
+            // Endpoint number 0 is the default control endpoint (DCI 1): never an
+            // interrupt endpoint, whatever the descriptor says.
+            if ((bmAttributes & kEpAttrTypeMask) == kEpAttrTypeInterrupt && sanitizedMps != 0u &&
+                (bEndpointAddress & kEpAddrNumberMask) != 0u)
             {
                 if ((bEndpointAddress & kEpAddrDirIn) != 0)
                 {
@@ -485,7 +488,7 @@ bool ParseConfigForHidBoot(const u8* buf, u32 len, PortRecord& port)
                         rec.ep_interval = bInterval;
                     }
                 }
-                else if ((bEndpointAddress & 0x0Fu) != 0 && rec.out_ep_addr == 0)
+                else if (rec.out_ep_addr == 0)
                 {
                     // First interrupt-OUT endpoint carries output
                     // (rumble) reports; absent => SET_REPORT on EP0.
@@ -591,7 +594,7 @@ bool ParseConfigForMscBulk(const u8* buf, u32 len, PortRecord& port)
             const u16 raw_mps = static_cast<u16>(static_cast<u16>(buf[off + 4u]) |
                                                  static_cast<u16>(static_cast<u16>(buf[off + 5u]) << 8));
             const u16 mps = static_cast<u16>(raw_mps & 0x07FFu);
-            if ((ep_attr & kEpAttrTypeMask) == kEpAttrTypeBulk && mps != 0u)
+            if ((ep_attr & kEpAttrTypeMask) == kEpAttrTypeBulk && mps != 0u && (ep_addr & kEpAddrNumberMask) != 0u)
             {
                 if ((ep_addr & kEpAddrDirIn) != 0u)
                 {
@@ -601,13 +604,10 @@ bool ParseConfigForMscBulk(const u8* buf, u32 len, PortRecord& port)
                         bulk_in_mps = mps;
                     }
                 }
-                else if ((ep_addr & 0x0Fu) != 0u)
+                else if (bulk_out_ep == 0u)
                 {
-                    if (bulk_out_ep == 0u)
-                    {
-                        bulk_out_ep = ep_addr;
-                        bulk_out_mps = mps;
-                    }
+                    bulk_out_ep = ep_addr;
+                    bulk_out_mps = mps;
                 }
             }
         }
@@ -670,7 +670,8 @@ bool ParseConfigForHubInterruptIn(const u8* buf, u32 len, u8* out_config_val, u8
                                                  static_cast<u16>(static_cast<u16>(buf[off + 5u]) << 8));
             const u16 mps = XhciSanitizeInterruptMaxPacket(raw_mps);
             const u8 interval = buf[off + 6u];
-            if ((ep_attr & kEpAttrTypeMask) == kEpAttrTypeInterrupt && (ep_addr & kEpAddrDirIn) != 0u && mps != 0u)
+            if ((ep_attr & kEpAttrTypeMask) == kEpAttrTypeInterrupt && (ep_addr & kEpAddrDirIn) != 0u &&
+                (ep_addr & kEpAddrNumberMask) != 0u && mps != 0u)
             {
                 if (out_ep_addr != nullptr)
                     *out_ep_addr = ep_addr;

@@ -19907,3 +19907,24 @@ Rejected:
 - **Decision:** FAT32 refunds blocks where the cluster chain is freed, to the uid recorded in the orphan row at unlink. While the file is open its blocks count against the limit; `/QUOTA.DAT` and the usage kept across an unmount leave them out.
 - **Why:** refunding at unlink leaked every later write for good, and saving the open file's blocks would leak them at each restart, because the orphan row is gone after it.
 - **Rules out:** refunding at unlink and not charging writes to an unlinked file (a program could then fill the disk past its limit); passing a volume pointer to the quota hooks without holding that volume's lock.
+
+### One owner word for a USB device's input context (2026-12-22, s-usb-robust)
+
+Configuring an endpoint holds `DeviceState::ctx_in_use` (`InputContextScope`)
+until the command has completed; waiters sleep and give up when the device is
+gone.
+
+Rejected:
+- A `sched::Mutex` in `DeviceState`: a waiter could not leave when the device goes, so it would hold its device-operation pin past the detach drain deadline and get the record quarantined.
+- One input-context page per class driver: `ctx_entries_high_water` would still need one owner, and each device would cost more pages.
+- Holding `Runtime::cmd_lock` across the command: it is a spinlock shared by every device on the controller.
+
+### EP0 is recovered by the transfer that broke it (2026-12-22, s-usb-robust)
+
+A control transfer that fails or is never answered recovers EP0 before it
+returns, with the command sequence the bulk endpoints already use.
+
+Rejected:
+- Recovery left to the callers (as for bulk): most enumeration requests are optional and ignore the result, so each of them would have to remember it.
+- Reset Endpoint alone after a STALL: one sequence driven by completion codes also covers an unanswered transfer, for one extra command.
+- A shorter wait instead of a limit on unanswered transfers: some devices are slow to answer one request, and the limit bounds the total just as well.

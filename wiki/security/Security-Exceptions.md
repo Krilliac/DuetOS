@@ -211,9 +211,9 @@ cannot approve for a local admin. A drsh (network) admin session gets no
 prompt and a default-deny, since neither console belongs to it. A gate login counts as a COM1 session only if
 every key typed into the gate since it came up came from COM1; mixed
 input is a local session. The owning console is checked again at the
-moment of decision. A USB or Bluetooth HID keyboard answers like the PS/2 one:
-while the prompt is up the HID report handler offers each newly pressed ASCII
-key to `HidConsoleOfferChar` first, and a captured key never reaches the
+moment of decision. A USB (boot report or NKRO), Bluetooth or virtio keyboard
+answers like the PS/2 one: while the prompt is up the shared delivery step
+(`HidKeyboardDeliverEvent`) offers each newly pressed ASCII key to `HidConsoleOfferChar` first, and a captured key never reaches the
 shell (`kernel/drivers/input/hid_console.h`). Only one prompt runs at a time; a
 second concurrent gate default-denies, so a key typed for the modal on screen
 cannot answer another image. Input buffered before the prompt (PS/2, COM1 and

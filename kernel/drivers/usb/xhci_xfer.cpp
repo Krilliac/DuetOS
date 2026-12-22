@@ -203,6 +203,23 @@ void KeepRingAfterTimedOutConfigure(mm::PhysAddr ring_phys)
                 static_cast<u64>(ring_phys));
 }
 
+InputContextScope::InputContextScope(DeviceState& dev, const Runtime& rt) : m_dev(nullptr)
+{
+    while (AtomicExchangeAcquireU32(&dev.ctx_in_use, 1u) != 0u)
+    {
+        if (XhciIsDeviceGone(dev) || XhciIsControllerGone(rt))
+            return;
+        duetos::sched::SchedSleepTicks(1);
+    }
+    m_dev = &dev;
+}
+
+InputContextScope::~InputContextScope()
+{
+    if (m_dev != nullptr)
+        AtomicStoreReleaseU32(&m_dev->ctx_in_use, 0u);
+}
+
 DeviceState* DeviceForSlot(u8 slot_id)
 {
     for (u32 i = 0; i < kMaxDevicesTotal; ++i)
@@ -491,6 +508,10 @@ bool ConfigureBulkEndpointForDevice(DeviceState* dev, u8 ep_addr, u16 max_packet
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || (ep_addr & 0x0Fu) == 0 || max_packet == 0)
         return false;
     const bool is_in = (ep_addr & 0x80) != 0;
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    InputContextScope ctx(*dev, rt);
+    if (!ctx.Held())
+        return false;
     {
         XhciSpinLockGuard guard(is_in ? dev->bulk_in_lock : dev->bulk_out_lock);
         if (is_in && dev->bulk_in_ready)
@@ -499,7 +520,6 @@ bool ConfigureBulkEndpointForDevice(DeviceState* dev, u8 ep_addr, u16 max_packet
             return ep_addr == dev->bulk_out_ep_addr;
     }
 
-    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "configure-bulk") || XhciIsDeviceGone(*dev) || dev->input_ctx_virt == nullptr)
         return false;
 
@@ -1135,13 +1155,16 @@ bool ConfigureInterruptInEndpointForDevice(DeviceState* dev, u8 ep_addr, u16 max
                      static_cast<u64>(ep_addr));
         return false;
     }
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    InputContextScope ctx(*dev, rt);
+    if (!ctx.Held())
+        return false;
     {
         XhciSpinLockGuard guard(dev->evt_in_lock);
         if (dev->evt_in_ready)
             return dev->evt_in_ep_addr == ep_addr;
     }
 
-    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "configure-intr-in") || XhciIsDeviceGone(*dev) || dev->input_ctx_virt == nullptr)
         return false;
     const u8 slot_id = dev->slot_id;
@@ -1379,6 +1402,10 @@ bool ConfigureInterruptOutEndpointPinned(DeviceState* dev, u8 ep_addr, u16 max_p
                      static_cast<u64>(ep_addr));
         return false;
     }
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    InputContextScope ctx(*dev, rt);
+    if (!ctx.Held())
+        return false;
     {
         XhciSpinLockGuard guard(dev->int_out_lock);
         if (dev->int_out_ready)
@@ -1386,7 +1413,6 @@ bool ConfigureInterruptOutEndpointPinned(DeviceState* dev, u8 ep_addr, u16 max_p
     }
 
     const u8 slot_id = dev->slot_id;
-    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "configure-intr-out") || XhciIsDeviceGone(*dev) || dev->input_ctx_virt == nullptr)
         return false;
 
@@ -1794,35 +1820,6 @@ u32 IssueEpRecoverCmd(void* raw, eprecover::Cmd cmd)
     return (status >> 24) & 0xFFu;
 }
 
-} // namespace
-
-namespace internal
-{
-
-bool RecoverControlEndpoint(Runtime& rt, DeviceState* dev)
-{
-    dev->ep0_recovery_needed = true;
-    if (XhciIsControllerGone(rt) || XhciIsDeviceGone(*dev))
-        return false;
-    // The device ends its own side of a refused control transfer with the
-    // next SETUP, so nothing is sent to it (USB 2.0 8.5.3.4).
-    EpRecoverCtx ctx{&rt, dev->slot_id, /*dci=*/1u,
-                     eprecover::SetTrDequeueParam(dev->ep0_ring_phys, dev->ep0_idx, dev->ep0_cycle)};
-    const eprecover::Outcome outcome = eprecover::Run(IssueEpRecoverCmd, &ctx);
-    if (!eprecover::Succeeded(outcome))
-    {
-        KLOG_WARN_S("drivers/usb/xhci", "control endpoint reclaim failed", "step", eprecover::OutcomeName(outcome));
-        return false;
-    }
-    dev->ep0_recovery_needed = false;
-    return true;
-}
-
-} // namespace internal
-
-namespace
-{
-
 // The next TRB the driver will write on the ring carrying `ep_addr`, with
 // the producer cycle bit as DCS: Set TR Dequeue there skips every TD queued
 // before it (the class drivers keep at most one in flight per endpoint).
@@ -1956,6 +1953,30 @@ bool EndpointRecoverForDevice(DeviceState* dev, u8 ep_addr, u64 stuck_trb, XhciE
 }
 
 } // namespace
+
+// GAP: a full- or low-speed device behind a high-speed hub also needs
+// CLEAR_TT_BUFFER on that hub after a failed control transfer (USB 2.0
+// 11.24.2.3) - revisit when split transactions get their own recovery.
+bool internal::Ep0Recover(Runtime& rt, DeviceState& dev)
+{
+    dev.ep0_recover_pending = true;
+    if (XhciIsControllerGone(rt) || XhciIsDeviceGone(dev))
+        return false; // the teardown waits for us; no command would be answered
+    EpRecoverCtx ctx{&rt, dev.slot_id, /*dci=*/1,
+                     eprecover::SetTrDequeueParam(dev.ep0_ring_phys, dev.ep0_idx, dev.ep0_cycle)};
+    const eprecover::Outcome outcome = eprecover::Run(IssueEpRecoverCmd, &ctx);
+    dev.ep0_recover_pending = !eprecover::Succeeded(outcome);
+    if (dev.ep0_recover_pending)
+    {
+        KLOG_WARN_S("drivers/usb/xhci", "EP0 recovery failed", "step", eprecover::OutcomeName(outcome));
+        KLOG_DEBUG_V("drivers/usb/xhci", "EP0 recovery failed, slot", dev.slot_id);
+        return false;
+    }
+    // See EndpointRecoverForDevice: Stop on an idle endpoint posts an event at
+    // the address the next transfer starts at.
+    (void)TrbEventCacheTake(ctx.dequeue & ~0xFull, nullptr, nullptr, nullptr);
+    return true;
+}
 
 bool XhciEndpointRecover(u8 slot_id, u8 ep_addr, u64 stuck_trb, XhciEndpointRecoverResult* out)
 {

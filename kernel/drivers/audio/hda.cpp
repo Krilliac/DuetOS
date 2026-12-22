@@ -103,7 +103,14 @@ inline void FreeDmaCoherent(const DmaBuffer& buf)
     HdaHostTestFreeDma(buf.virt);
 }
 inline void DmaSyncForDevice(const DmaBuffer&, u64, u64) {}
-inline void DmaSyncForCpu(const DmaBuffer&, u64, u64) {}
+// Lets a test change the controller's side right after the driver has seen new
+// data (HdaHostTestSetCpuSyncHook).
+HdaHostTestCpuSyncFn g_cpu_sync_hook = nullptr;
+inline void DmaSyncForCpu(const DmaBuffer& buf, u64 offset, u64 bytes)
+{
+    if (g_cpu_sync_hook != nullptr)
+        g_cpu_sync_hook(static_cast<u8*>(buf.virt) + offset, bytes);
+}
 } // namespace mm
 
 namespace arch
@@ -1106,7 +1113,9 @@ u32 DispatchVerbLocked(const AudioControllerInfo& a, u32 verb, bool* timed_out)
             Mmio8Write(ctrl, kHdaRegRirbsts, static_cast<u8>(kHdaRirbstsRintfl | kHdaRirbstsRirbois));
             if (have_solicited)
                 return solicited;
-            continue; // only unsolicited traffic so far; keep waiting
+            // Only unsolicited responses so far. Keep waiting, but still look at
+            // the deadline: a controller that never stops sending them must not
+            // hold g_verb_mutex for good.
         }
         if (time::SpinDeadlineExpired(deadline))
         {
@@ -2994,6 +3003,11 @@ void HdaHostTestFreeDma(void* virt)
         return;
     std::free(virt);
     g_host_dma_live_allocs.fetch_sub(1u, std::memory_order_acq_rel);
+}
+
+void HdaHostTestSetCpuSyncHook(HdaHostTestCpuSyncFn hook)
+{
+    mm::g_cpu_sync_hook = hook;
 }
 
 void HdaHostTestReset()

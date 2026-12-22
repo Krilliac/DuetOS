@@ -222,11 +222,12 @@ inline constexpr u8 kIfaceClassHub = 0x09;
 
 // Endpoint descriptor bmAttributes bits 0..1 = transfer type
 // (0=control, 1=iso, 2=bulk, 3=interrupt). bEndpointAddress bit 7
-// is direction (1=IN, 0=OUT).
+// is direction (1=IN, 0=OUT), bits 0..3 the endpoint number.
 inline constexpr u8 kEpAttrTypeMask = 0x03;
 inline constexpr u8 kEpAttrTypeBulk = 0x02;
 inline constexpr u8 kEpAttrTypeInterrupt = 0x03;
 inline constexpr u8 kEpAddrDirIn = 0x80;
+inline constexpr u8 kEpAddrNumberMask = 0x0F;
 
 // PORTSC bit layout we care about.
 inline constexpr u32 kPortScCcs = 1u << 0;  // current-connect status (RO)
@@ -605,14 +606,16 @@ struct DeviceState
     // Set by XhciEnumerationFinished. Until then enumeration alone owns EP0, the
     // scratch page and the input context; its transfers do not take Ep0Scope.
     bool enumerated;
-    // EP0 is Halted or still owns old TRBs: RecoverControlEndpoint before the
-    // next transfer. Written under the EP0 claim.
-    bool ep0_recovery_needed;
     // Bitmask indexed by DCI (bits 1..31): set when ResetEndpoint succeeded on
     // a Halted endpoint whose SetTrDequeue or CLEAR_FEATURE(ENDPOINT_HALT)
     // failed, cleared only once CLEAR_FEATURE(ENDPOINT_HALT) succeeds.
     volatile u32 ep_halt_clear_pending_mask;
-    bool gone; // latched true on device/controller unplug
+    // EP0 recovery state, owned by whoever may run a control transfer
+    // (enumeration, later the Ep0Scope holder). `ep0_recover_pending`: a
+    // failed transfer's TD may still sit on the ring, see Ep0Recover.
+    bool ep0_recover_pending;
+    u32 ep0_timeouts; // transfers the device never answered
+    bool gone;        // latched true on device/controller unplug
     // Fields from ep0_in_use onward sit OUTSIDE the ZeroBytes prefix in
     // ResetDeviceState so teardown drains in-flight users and preserves
     // monotonic generations + locks without zeroing them mid-flight.
@@ -623,6 +626,9 @@ struct DeviceState
     // ResetDeviceState while it wipes the record. Teardown drains it
     // before any HID ring / buffer page goes back to the allocator.
     volatile u32 hid_busy;
+    // Owner word of the input-context page and ctx_entries_high_water once the
+    // device is enumerated (InputContextScope).
+    volatile u32 ctx_in_use;
     // Generation-checked active device-operation claim (bulk/control/intr/
     // recover). Bit 31 (kDeviceOpClosing) is set by ResetDeviceState before
     // draining bits 0..30 to zero; if undrained, the record and its rings are
@@ -759,8 +765,42 @@ EventRouteResult EventRingPopRouted(Runtime& rt, EventClaimFn claim, void* ctx, 
 // the matching TRB by value. Returns false on timeout / controller gone.
 bool WaitEvent(Runtime& rt, u64 expect_phys, u32 expect_type, Trb* out, u64 iters);
 
-// One pause of a polling loop.
-void CpuRelax();
+// The TRBs of one control transfer. `data` is 0 without a data stage.
+struct ControlTd
+{
+    u64 setup;
+    u64 data;
+    u64 status;
+};
+
+enum class ControlWait : u8
+{
+    Completed, // see ControlTdResult::code
+    TimedOut,
+    Aborted, // the device or its controller is gone
+};
+
+struct ControlTdResult
+{
+    u32 code;          // completion code that ended the transfer
+    u32 data_residual; // bytes not transferred; valid with data_event
+    bool data_event;   // the data stage posted an event of its own (short packet)
+};
+
+// Wait for a control transfer to end: its Status Stage completed, or an earlier
+// stage failed (the controller then halts EP0, names the failing TRB and never
+// runs the Status Stage). Stops at once when `dev` is gone, because a detach
+// waits for the caller's device pin. The caller owns EP0. Busy-waits; task
+// context.
+ControlWait WaitControlTd(Runtime& rt, const DeviceState& dev, const ControlTd& td, u64 iters, ControlTdResult* out);
+
+// Take EP0 back from the controller after a failed or unanswered control
+// transfer: Stop / Reset Endpoint, then Set TR Dequeue past every queued TRB.
+// Without it a Halted EP0 ignores every later doorbell. A failure stays
+// recorded in ep0_recover_pending and the next transfer tries again first. The
+// device side needs nothing: the next SETUP clears a control-endpoint STALL
+// (USB 2.0 8.5.3.4). The caller owns EP0. Task context.
+bool Ep0Recover(Runtime& rt, DeviceState& dev);
 
 // WaitEvent specialised for command-completion events. 4M iter cap.
 bool WaitCmdCompletion(Runtime& rt, u64 expect_phys, u32* out_status, u8* out_slot_id);
@@ -881,12 +921,6 @@ bool DoControlNoData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bReques
 bool ControlOutWithData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex,
                         const void* buf, u16 len, const char* diag, u32* out_code = nullptr);
 
-// Make EP0 usable after a failed transfer: Stop / Reset Endpoint, then Set TR
-// Dequeue past the TRBs it left. False when that did not work either; EP0
-// then stays marked (ep0_recovery_needed). Caller holds the EP0 claim and has
-// nothing in flight on EP0. Task context (waits for the commands).
-bool RecoverControlEndpoint(Runtime& rt, DeviceState* dev);
-
 // =====================================================================
 // Slot/endpoint accessors (xhci_xfer.cpp + xhci.cpp callers)
 // =====================================================================
@@ -942,6 +976,27 @@ class DeviceOpScope
     DeviceState* m_dev;
 };
 
+// Sole use of a device's input-context page, from before it is built until its
+// Configure Endpoint has completed and ctx_entries_high_water plus the endpoint
+// record are written. Class drivers run in tasks of their own, and
+// DeviceOpScope only keeps the record alive: without this, one driver rebuilds
+// the page before the controller has fetched the other one's command.
+// Sleeps between tries; gives up (Held() == false) once the device or its
+// controller is gone, so a waiter never holds up a detach. The caller holds a
+// DeviceOpScope pin. Take it before any endpoint spinlock, never under one.
+class InputContextScope
+{
+  public:
+    InputContextScope(DeviceState& dev, const Runtime& rt);
+    ~InputContextScope();
+    bool Held() const { return m_dev != nullptr; }
+    InputContextScope(const InputContextScope&) = delete;
+    InputContextScope& operator=(const InputContextScope&) = delete;
+
+  private:
+    DeviceState* m_dev;
+};
+
 // True when a prior ResetDeviceState timed out draining a live consumer on
 // `dev`, so the slot and its DMA pages are permanently quarantined.
 bool IsDeviceDrainQuarantined(const DeviceState& dev);
@@ -988,6 +1043,18 @@ inline bool XhciIsDeviceGone(const DeviceState& dev)
 #else
     return __atomic_load_n(&dev.gone, __ATOMIC_ACQUIRE);
 #endif
+}
+
+inline constexpr u32 kEp0EnumTimeoutLimit = 3;
+
+// Enumeration runs in the hotplug / boot path with the xHCI life lock held, so
+// a device that stops answering may cost it only a few transfer timeouts; a
+// hub, which is asked about each of its ports, just one. Refused (STALLed)
+// requests do not count. After enumeration only the device's own class driver
+// waits, and there is no limit.
+inline bool Ep0GivenUp(const DeviceState& dev)
+{
+    return !dev.enumerated && dev.ep0_timeouts >= (dev.topology.is_hub ? 1u : kEp0EnumTimeoutLimit);
 }
 
 inline bool XhciIsEnumerated(const DeviceState& dev)

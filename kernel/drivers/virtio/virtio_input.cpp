@@ -5,6 +5,7 @@
 #include "arch/x86_64/traps.h"
 #include "core/panic.h"
 #include "drivers/input/held_keys.h"
+#include "drivers/input/hid_keyboard.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/net/wireless_watch.h"
@@ -34,8 +35,8 @@
  * design, so the printable path reuses the SAME active PS/2 keymap
  * the PS/2 and USB-HID keyboard decoders use — one source of truth
  * for layout (CLAUDE.md rule 6). Decoded `KeyEvent`s go through
- * `KeyboardInjectEvent`, the same kernel input queue PS/2 / xHCI
- * HID / Bluetooth HID feed.
+ * `HidKeyboardDeliverEvent`, the same delivery step (prompt capture,
+ * then the kernel input queue) xHCI HID / Bluetooth HID use.
  *
  * Pointer devices (virtio-mouse) are decoded too: EV_REL deltas
  * (REL_X / REL_Y / REL_WHEEL) and the mouse-button EV_KEY codes
@@ -72,7 +73,6 @@ namespace duetos::drivers::virtio
 namespace
 {
 
-using duetos::drivers::input::KeyboardInjectEvent;
 using duetos::drivers::input::KeyEvent;
 using duetos::drivers::input::MouseInjectPacket;
 using duetos::drivers::input::MousePacket;
@@ -209,7 +209,7 @@ void EmitEvent(const KeyEvent& ev)
             g_cap_buf[g_cap_count++] = ev;
         return;
     }
-    KeyboardInjectEvent(ev);
+    ::duetos::drivers::input::HidKeyboardDeliverEvent(ev); // offers the key to an open prompt first
 }
 
 void EmitMouse(const MousePacket& p)
