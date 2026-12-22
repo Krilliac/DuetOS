@@ -142,12 +142,12 @@ static void check_readback(void)
         tx_Release(src);
     }
 
-    /* A half is rounded, not cut: 128 / 255 = 0x3804. */
+    /* A half is rounded, not cut: 127 / 255 = 0x37F8, cut 0x37F7. */
     ID3D11Texture2DImpl* t = texture(1, 1, 10, NULL);
-    clear(t, 128.5f / 255.0f, 0, 0, 0);
+    clear(t, 127.5f / 255.0f, 0, 0, 0);
     RigMapped m;
     W2A_EXPECT(ctx_Map(g_rig_ctx, t, 0, D3D11_MAP_READ, 0, &m) == DX_S_OK);
-    W2A_EXPECT(m.data[0] == 0x04 && m.data[1] == 0x38 && m.data[2] == 0 && m.data[3] == 0);
+    W2A_EXPECT(m.data[0] == 0xF8 && m.data[1] == 0x37 && m.data[2] == 0 && m.data[3] == 0);
     tx_Release(t);
 
     /* No conversion to B5G6R5: say so instead of returning zeros. */
@@ -258,6 +258,199 @@ static void check_four_byte_formats(void)
     }
 }
 
+/* What the fixed 3D path (a vertex constant buffer, no valid shader) draws with
+ * `t` bound: its texel, or white when it does not texture at all. */
+static DWORD drawn_with(ID3D11Texture2DImpl* t)
+{
+    static const struct
+    {
+        const char* name;
+        UINT index, format, slot, offset, slot_class, step;
+    } kElems[2] = {{"POSITION", 0, 2, 0, 0, 0, 0}, {"TEXCOORD", 0, 16, 0, 16, 0, 0}};
+    static const float kQuad[6][6] = {{-1, 1, 0, 1, 0, 0}, {1, 1, 0, 1, 1, 0},  {1, -1, 0, 1, 1, 1},
+                                      {-1, 1, 0, 1, 0, 0}, {1, -1, 0, 1, 1, 1}, {-1, -1, 0, 1, 0, 1}};
+    static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const RigInitData quad = {kQuad, 0, 0}, matrix = {kIdentity, 0, 0};
+    const UINT vb_desc[6] = {sizeof(kQuad), 0, 1, 0, 0, 0}, cb_desc[6] = {sizeof(kIdentity), 0, 4, 0, 0, 0};
+    void *il = NULL, *vb = NULL, *cb = NULL, *srv = NULL, *rtv = NULL;
+    ID3D11Texture2DImpl* target = texture(8, 8, 87, NULL);
+    W2A_EXPECT(dev_CreateInputLayout(g_rig_dev, kElems, 2, NULL, 0, &il) == DX_S_OK);
+    W2A_EXPECT(dev_CreateBuffer(g_rig_dev, vb_desc, &quad, &vb) == DX_S_OK);
+    W2A_EXPECT(dev_CreateBuffer(g_rig_dev, cb_desc, &matrix, &cb) == DX_S_OK);
+    W2A_EXPECT(dev_CreateShaderResourceView(g_rig_dev, t, NULL, &srv) == DX_S_OK);
+    W2A_EXPECT(dev_CreateRenderTargetView(g_rig_dev, target, NULL, &rtv) == DX_S_OK);
+
+    ID3D11BufferImpl* const vbs[1] = {(ID3D11BufferImpl*)vb};
+    ID3D11BufferImpl* const cbs[1] = {(ID3D11BufferImpl*)cb};
+    ID3D11SRVImpl* const srvs[1] = {(ID3D11SRVImpl*)srv};
+    ID3D11RTVImpl* const rtvs[1] = {(ID3D11RTVImpl*)rtv};
+    const UINT stride = sizeof(kQuad[0]), offset = 0;
+    ctx_ClearState(g_rig_ctx);
+    ctx_IASetInputLayout(g_rig_ctx, (ID3D11InputLayoutImpl*)il);
+    ctx_IASetVertexBuffers(g_rig_ctx, 0, 1, vbs, &stride, &offset);
+    ctx_IASetPrimitiveTopology(g_rig_ctx, 4);
+    ctx_VSSetConstantBuffers(g_rig_ctx, 0, 1, cbs);
+    ctx_PSSetShaderResources(g_rig_ctx, 0, 1, srvs);
+    ctx_OMSetRenderTargets(g_rig_ctx, 1, rtvs, NULL);
+    ctx_Draw(g_rig_ctx, 6, 0);
+    ctx_ClearState(g_rig_ctx);
+
+    const DWORD px = rig_pixel(target, 5, 3);
+    rtv_Release((ID3D11RTVImpl*)rtv);
+    srv_Release((ID3D11SRVImpl*)srv);
+    buf_Release((ID3D11BufferImpl*)cb);
+    buf_Release((ID3D11BufferImpl*)vb);
+    il_Release((ID3D11InputLayoutImpl*)il);
+    tx_Release(target);
+    return px;
+}
+
+/* A rendered texture stays a texture for the fixed 3D path when the CPU reads it. */
+static void check_fixed_3d_path(void)
+{
+    static const UINT kFormats[] = {10, 2, 24, 61, 28, 29, 87, 88};
+    BYTE bytes[4 * 4 * 16];
+    memset(bytes, 0x35, sizeof(bytes));
+    for (size_t i = 0; i < sizeof(kFormats) / sizeof(kFormats[0]); ++i)
+    {
+        const UINT f = kFormats[i];
+        const RigInitData init = {bytes, 64, 0};
+        const UINT box[6] = {0, 0, 0, 2, 2, 1};
+        RigMapped m;
+        ID3D11Texture2DImpl* t = texture(4, 4, f, NULL);
+        clear(t, 1, 0, 0, 1);
+        expect_color("3D path, rendered", f, drawn_with(t), 0xFFFF0000u);
+        W2A_EXPECT(ctx_Map(g_rig_ctx, t, 0, D3D11_MAP_READ, 0, &m) == DX_S_OK);
+        expect_color("3D path, after Map", f, drawn_with(t), 0xFFFF0000u);
+
+        ID3D11Texture2DImpl* copy = texture(4, 4, f, NULL);
+        ctx_CopyResource(g_rig_ctx, copy, t);
+        expect_color("3D path, copy after Map", f, drawn_with(copy), 0xFFFF0000u);
+        tx_Release(copy);
+
+        /* A region of it in uploaded bytes: this reads the source's bytes too. */
+        clear(t, 0, 0, 1, 1);
+        copy = texture(4, 4, f, &init);
+        ctx_CopySubresourceRegion(g_rig_ctx, copy, 0, 2, 0, 0, t, 0, box);
+        expect_color("3D path, region source", f, drawn_with(t), 0xFF0000FFu);
+        expect_color("3D path, region", f, drawn_with(copy), 0xFF0000FFu);
+        tx_Release(copy);
+        tx_Release(t);
+
+        /* A 1 x 1 texture is folded into the object colour instead of sampled. */
+        t = texture(1, 1, f, NULL);
+        clear(t, 1, 0, 0, 1);
+        W2A_EXPECT(ctx_Map(g_rig_ctx, t, 0, D3D11_MAP_READ, 0, &m) == DX_S_OK);
+        expect_color("3D path, 1 x 1", f, drawn_with(t), 0xFFFF0000u);
+        tx_Release(t);
+    }
+}
+
+/* A pixel shader that returns the vertex colour: mov o0, v1; ret. */
+static void* color_shader(void)
+{
+    static const UINT kBlob[] = {
+        0x43425844u, 0, 0, 0, 0, 1, 19 * 4, 1, 36, /* "DXBC", one chunk at byte 36 */
+        0x58454853u, 32,                           /* "SHEX" */
+        0x50, 8,     0x05000036u, 0x001020F2u, 0, 0x00101E46u, 1, 0x0100003Eu,
+    };
+    void* ps = NULL;
+    W2A_EXPECT(dev_CreatePixelShader(g_rig_dev, kBlob, sizeof(kBlob), NULL, &ps) == DX_S_OK);
+    W2A_EXPECT(ps && ((ID3D11ShaderImpl*)ps)->prog && ((ID3D11ShaderImpl*)ps)->prog->valid);
+    return ps;
+}
+
+/* Each way to draw turns an uploaded R8G8B8A8 picture round before painting. */
+static void check_draw_over_upload(void)
+{
+    static const char* const kWays[] = {"plain", "blend state", "pixel shader", "constant buffer"};
+    static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const UINT cb_desc[6] = {sizeof(kIdentity), 0, 4, 0, 0, 0};
+    const RigInitData matrix = {kIdentity, 0, 0};
+    UINT blend_desc[10] = {0, 0, 1, 2, 1, 1, 2, 1, 1, 15}; /* on: ONE, ZERO, ADD */
+    BYTE red[8 * 4 * 4];
+    for (size_t p = 0; p < sizeof(red); ++p)
+        red[p] = (BYTE)(p % 4 == 0 || p % 4 == 3 ? 0xFF : 0);
+    const RigInitData init = {red, 32, 0};
+    for (UINT way = 0; way < 4; ++way)
+    {
+        void *bs = NULL, *ps = NULL, *cb = NULL;
+        ctx_ClearState(g_rig_ctx);
+        if (way == 1)
+        {
+            W2A_EXPECT(dev_CreateBlendState(g_rig_dev, blend_desc, &bs) == DX_S_OK);
+            ctx_OMSetBlendState(g_rig_ctx, (ID3D11StateImpl*)bs, NULL, 0xFFFFFFFFu);
+            state_Release((ID3D11StateImpl*)bs);
+        }
+        else if (way == 2)
+        {
+            ps = color_shader();
+            ctx_PSSetShader(g_rig_ctx, (ID3D11ShaderImpl*)ps, NULL, 0);
+            shader_Release((ID3D11ShaderImpl*)ps);
+        }
+        else if (way == 3)
+        {
+            W2A_EXPECT(dev_CreateBuffer(g_rig_dev, cb_desc, &matrix, &cb) == DX_S_OK);
+            ID3D11BufferImpl* const cbs[1] = {(ID3D11BufferImpl*)cb};
+            ctx_VSSetConstantBuffers(g_rig_ctx, 0, 1, cbs);
+            buf_Release((ID3D11BufferImpl*)cb);
+        }
+        ID3D11Texture2DImpl* t = texture(8, 4, 28, &init);
+        draw_columns(t, 0, 4, 0, 0, 1);
+        expect_color(kWays[way], 28, sampled(t, 1, 2), 0xFF0000FFu);
+        expect_color(kWays[way], 28, sampled(t, 6, 2), 0xFFFF0000u);
+        /* R, G, B, A in memory. */
+        expect_color(kWays[way], 28, rig_pixel(t, 1, 2), 0xFFFF0000u);
+        expect_color(kWays[way], 28, rig_pixel(t, 6, 2), 0xFF0000FFu);
+        tx_Release(t);
+    }
+    ctx_ClearState(g_rig_ctx);
+}
+
+/* An upload over a rendered picture of a two-store format: the bytes around it
+ * are the picture's, and samplers do not go on showing what was replaced. */
+static void check_upload_over_render(void)
+{
+    BYTE bytes[4 * 4 * 8];
+    memset(bytes, 0x35, sizeof(bytes));
+    const UINT box[6] = {1, 1, 0, 3, 2, 1};
+    RigMapped m;
+    ID3D11Texture2DImpl* t = texture(4, 4, 10, NULL);
+    ID3D11Texture2DImpl* back = tex_wrap(d3d11_bb_create(NULL, 4, 4), 1);
+
+    clear(t, 1, 1, 1, 1);
+    ctx_UpdateSubresource(g_rig_ctx, t, 0, box, bytes, 16, 0);
+    expect_color("under a partial upload", 10, sampled(t, 1, 1) & 0xFFFFFFu, 0u);
+    expect_color("under a partial upload", 10, sampled(t, 2, 1) & 0xFFFFFFu, 0u);
+    expect_color("left of it", 10, sampled(t, 0, 1), 0xFFFFFFFFu);
+    expect_color("right of it", 10, sampled(t, 3, 1), 0xFFFFFFFFu);
+    expect_color("below it", 10, sampled(t, 1, 2), 0xFFFFFFFFu);
+    W2A_EXPECT(ctx_Map(g_rig_ctx, t, 0, D3D11_MAP_READ, 0, &m) == DX_S_OK);
+    W2A_EXPECT(m.data[0] == 0x00 && m.data[1] == 0x3C);
+    W2A_EXPECT(m.data[m.row_pitch + 7u] == 0x3C && m.data[m.row_pitch + 8u] == 0x35);
+    W2A_EXPECT(m.data[m.row_pitch + 23u] == 0x35 && m.data[m.row_pitch + 25u] == 0x3C);
+    W2A_EXPECT(m.data[3u * m.row_pitch + 31u] == 0x3C);
+
+    for (int settled = 0; settled < 2; ++settled)
+    {
+        clear(t, 1, 0, 0, 1);
+        if (settled)
+            W2A_EXPECT(ctx_Map(g_rig_ctx, t, 0, D3D11_MAP_READ, 0, &m) == DX_S_OK);
+        ctx_UpdateSubresource(g_rig_ctx, t, 0, NULL, bytes, 32, 0);
+        expect_color("whole upload", 10, sampled(t, 3, 3) & 0xFFFFFFu, 0u);
+        ctx_CopyResource(g_rig_ctx, back, t);
+        expect_color("whole upload in the back buffer", 10, rig_pixel(back, 3, 3) & 0xFFFFFFu, 0u);
+
+        clear(t, 1, 0, 0, 1);
+        if (settled)
+            W2A_EXPECT(ctx_Map(g_rig_ctx, t, 0, D3D11_MAP_READ, 0, &m) == DX_S_OK);
+        W2A_EXPECT(ctx_Map(g_rig_ctx, t, 0, D3D11_MAP_WRITE_DISCARD, 0, &m) == DX_S_OK);
+        expect_color("discarded", 10, sampled(t, 0, 0) & 0xFFFFFFu, 0u);
+    }
+    tx_Release(back);
+    tx_Release(t);
+}
+
 int main(void)
 {
     rig_open();
@@ -266,6 +459,9 @@ int main(void)
     check_rgba8_order();
     check_mixed_copies();
     check_four_byte_formats();
+    check_fixed_3d_path();
+    check_draw_over_upload();
+    check_upload_over_render();
     rig_close();
     return w2a_finish("d3d11_rendered_copy");
 }
