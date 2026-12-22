@@ -1,0 +1,155 @@
+// Shell commands that read their own numbers: a number that does not fit is
+// refused (or, for a line count, capped), never wrapped into a small one. The
+// functions are cut from kernel/shell/ by tests/host/CMakeLists.txt.
+
+#include "host_test_helper.h"
+
+#define DUETOS_HOST_TEST 1
+#include "sched/sched.h"
+#include "shell/shell_internal.h"
+
+#include <initializer_list>
+#include <string>
+
+namespace
+{
+std::string g_out;
+duetos::u32 g_kills = 0;
+int g_exit_requests = 0;
+int g_exit_code = 0;
+} // namespace
+
+namespace duetos::drivers::video
+{
+void ConsoleWrite(const char* s)
+{
+    g_out += s;
+}
+void ConsoleWriteln(const char* s)
+{
+    g_out += s;
+    g_out += '\n';
+}
+void ConsoleWriteChar(char c)
+{
+    g_out += c;
+}
+} // namespace duetos::drivers::video
+
+namespace duetos::sched
+{
+KillResult SchedKillByTid(u64, u32)
+{
+    ++g_kills;
+    return KillResult::Signaled;
+}
+} // namespace duetos::sched
+
+namespace duetos::core::shell::internal
+{
+using duetos::drivers::video::ConsoleWrite;
+using duetos::drivers::video::ConsoleWriteChar;
+using duetos::drivers::video::ConsoleWriteln;
+
+void WriteU64Dec(u64 v)
+{
+    g_out += std::to_string(v);
+}
+void ShellSetExit(int) {}
+bool ShellInterruptRequested()
+{
+    return false;
+}
+void ScriptRequestExit(i32 code)
+{
+    ++g_exit_requests;
+    g_exit_code = code;
+}
+
+#include "shnum_cmd_exit.inc"
+#include "shnum_cmd_kill.inc"
+#include "shnum_cmd_seq.inc"
+#include "shnum_line_count.inc"
+#include "shnum_parse_bare_hex.inc"
+#include "shnum_parse_dec_u64.inc"
+#include "shnum_parse_tid.inc"
+#include "shnum_parse_u32.inc"
+#include "shnum_parse_u64_dec.inc"
+} // namespace duetos::core::shell::internal
+
+using namespace duetos;
+namespace sh = duetos::core::shell::internal;
+
+namespace
+{
+
+// Runs one command with a single argument.
+void Run(void (*command)(u32, char**), const char* arg)
+{
+    std::string name = "cmd";
+    std::string value = arg;
+    char* argv[] = {name.data(), value.data()};
+    g_out.clear();
+    command(2, argv);
+}
+
+void ParsersRefuseWhatDoesNotFit()
+{
+    u64 v = 0;
+    u32 w = 0;
+    for (auto* parse : {&sh::ParseTid, &sh::ParseDecU64, &sh::ParseU64Dec})
+    {
+        EXPECT_TRUE(parse("18446744073709551615", &v) && v == ~0ull);
+        EXPECT_FALSE(parse("18446744073709551616", &v));
+        EXPECT_FALSE(parse("18446744073709551617", &v));
+    }
+    EXPECT_TRUE(sh::ParseU32("4294967295", &w) && w == 0xFFFFFFFFu);
+    EXPECT_FALSE(sh::ParseU32("4294967296", &w));
+    EXPECT_TRUE(sh::ParseBareHex64("0xFFFFFFFFFFFFFFFF", &v) && v == ~0ull);
+    EXPECT_FALSE(sh::ParseBareHex64("10000000000000000", &v));
+}
+
+void KillOfAnOverlongTidKillsNothing()
+{
+    Run(sh::CmdKill, "1");
+    EXPECT_EQ(g_kills, 1u);
+    Run(sh::CmdKill, "18446744073709551617"); // 2^64 + 1
+    EXPECT_EQ(g_kills, 1u);
+}
+
+void CountsAreRefusedOrCapped()
+{
+    Run(sh::CmdSeq, "2");
+    EXPECT_TRUE(g_out == "1\n2\n");
+    Run(sh::CmdSeq, "4294967298"); // 2^32 + 2
+    EXPECT_TRUE(g_out == "SEQ: BAD NUMBER\n");
+
+    std::string name = "head", count = "-4294967297", path = "f";
+    char* argv[] = {name.data(), count.data(), path.data()};
+    u32 path_idx = 0;
+    EXPECT_EQ(sh::ParseLineCount(3, argv, 10, &path_idx), 0xFFFFFFFFu);
+    EXPECT_EQ(path_idx, 2u);
+}
+
+void ExitCodeOutsideI32IsRefused()
+{
+    Run(sh::CmdExit, "2147483647");
+    EXPECT_EQ(g_exit_code, 2147483647);
+    Run(sh::CmdExit, "-2147483648");
+    EXPECT_EQ(g_exit_code, -2147483647 - 1);
+    EXPECT_EQ(g_exit_requests, 2);
+    for (const char* bad : {"2147483648", "-2147483649", "4294967297"})
+        Run(sh::CmdExit, bad);
+    EXPECT_EQ(g_exit_requests, 2);
+}
+
+} // namespace
+
+int main()
+{
+    ParsersRefuseWhatDoesNotFit();
+    KillOfAnOverlongTidKillsNothing();
+    CountsAreRefusedOrCapped();
+    ExitCodeOutsideI32IsRefused();
+    return duetos_host_test::finish_main("shell_numbers");
+}

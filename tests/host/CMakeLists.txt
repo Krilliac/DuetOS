@@ -12094,6 +12094,18 @@ host_kernel_function_optional(calendar_dates apps/calendar.cpp "bool CellDate" c
 host_kernel_function(calendar_dates apps/calendar.cpp "bool CalendarOnClick" cal_dates_click)
 host_kernel_function(calendar_dates apps/calendar.cpp "void StepSelectionByDays" cal_dates_step_days)
 
+# Shell commands with their own number parsing: nothing wraps (cut from kernel/shell/).
+add_host_test(shell_numbers)
+host_kernel_function(shell_numbers shell/shell_extra.cpp "void CmdExit" shnum_cmd_exit)
+host_kernel_function(shell_numbers shell/shell_process.cpp "void CmdKill" shnum_cmd_kill)
+host_kernel_function(shell_numbers shell/shell_utilities.cpp "void CmdSeq" shnum_cmd_seq)
+host_kernel_function(shell_numbers shell/shell_filesystem.cpp "u32 ParseLineCount" shnum_line_count)
+host_kernel_function(shell_numbers shell/shell_hardware.cpp "bool ParseBareHex64" shnum_parse_bare_hex)
+host_kernel_function(shell_numbers shell/shell_leakcheck.cpp "bool ParseDecU64" shnum_parse_dec_u64)
+host_kernel_function(shell_numbers shell/shell_process.cpp "bool ParseTid" shnum_parse_tid)
+host_kernel_function(shell_numbers shell/shell_loadtest.cpp "bool ParseU32" shnum_parse_u32)
+host_kernel_function(shell_numbers shell/shell_wget.cpp "bool ParseU64Dec" shnum_parse_u64_dec)
+
 # LG-05: the hung-task detector keeps running while the heartbeat is stuck in
 # block I/O.
 add_host_test(hung_task_watch)
