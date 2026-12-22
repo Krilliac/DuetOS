@@ -9,23 +9,23 @@
 ## Overview
 
 Bluetooth on DuetOS lives at [`kernel/net/bluetooth/`](../../kernel/net/bluetooth/).
-The v0 surface is intentionally narrow: a **pure** HCI packet codec
-(serialise commands, parse events) and a small diagnostic ring. The
-transport (UART, USB, integrated radio over PCI) is not yet wired —
-you can build and link the codec into the kernel today, but no real
-adapter speaks to it.
+USB (`btusb`, started with `bt probe`) and legacy-UART H:4 controllers
+attach to `bt_host`, which does LE scan, connect, SMP pairing and
+HID-over-GATT for keyboard, mouse and gamepad.
 
-That sequencing is deliberate. The HCI codec is the smallest surface
-that's worth verifying end-to-end (against test vectors from the
-spec); once it's stable, adding a transport is a matter of routing
-bytes, not designing a packet format.
+Limits: nothing binds a controller automatically at boot, bonds are lost
+at reboot, there is no H:5 or high-speed-UART / ACPI serdev support, SCO
+is not bridged to audio, and none of it has been verified with a real
+radio.
 
 ```
-   userland radio control       (not yet wired)
+   userland radio control       (not yet wired; `bt` is a kernel shell verb)
               |
+       bt_host            ----  kernel/net/bluetooth/bt_host.{h,cpp}
+              |                 (LE scan / connect, SMP, GATT, HOGP)
        HCI command codec  ----  kernel/net/bluetooth/hci.{h,cpp}
               |
-       (transport TBD)          USB HCI / UART / integrated PCI controller
+       BtHciTransport     ----  btusb (USB) or btuart H:4 (COM2..COM4)
               |
               v
           Bluetooth radio
@@ -42,7 +42,7 @@ bytes, not designing a packet format.
 | [`btuart.h`](../../kernel/net/bluetooth/btuart.h) / `.cpp` | H:4 / H:5 SLIP+CRC framing and Intel / Broadcom / Realtek UART baud-negotiation FSM |
 | [`btuart_link.h`](../../kernel/net/bluetooth/btuart_link.h) / `.cpp` | Pure H:4 UART HCI link (`Reset -> Read_Local_Version -> vendor baud -> Ready`), producing a `BtHciTransport` |
 | [`../../drivers/serial/bt_uart16550.h`](../../kernel/drivers/serial/bt_uart16550.h) / `.cpp` | Legacy 16550 COM2..COM4 glue (`bt-uart-rx` task with RTS/CTS gating, 2 s bring-up deadline, COM2 refused when `DUETOS_GDB_SERVER` is on) |
-| [`diag.h`](../../kernel/net/bluetooth/diag.h) / `.cpp` | Diagnostic ring — every packet in/out gets a one-liner |
+| [`diag.h`](../../kernel/net/bluetooth/diag.h) / `.cpp` | Adapter inventory and a ring of HCI events from the USB transport |
 | [`hid.h`](../../kernel/net/bluetooth/hid.h) / `.cpp` | HID keyboard upper stack — ACL reassembly + L2CAP + ATT-HOGP / HIDP → input queue (adapter-generation-scoped input authorization via `BtHidResetAll`) |
 | [`../../drivers/usb/btusb.h`](../../kernel/drivers/usb/btusb.h) / `.cpp` | USB Bluetooth transport driver — EP0 HCI commands, event/ACL pumps, SCO isoch pump, Realtek epatch download, `BtHostAttach`/`BtHostDetach` |
 | [`../../drivers/usb/btusb_rtl.h`](../../kernel/drivers/usb/btusb_rtl.h) / `.cpp` | Pure Realtek epatch v1 project/ROM selector and `0xFC6D` / `0xFC20` download command framer |
@@ -62,14 +62,13 @@ HCI command/event packet structure (Core Spec Vol 4 Part E).
 - **Event** (`HCI_EVENT_PKT = 0x04`) — controller → host. 2-byte
   header (`event code`, `parameter length`), then parameter bytes.
 - **ACL** (`HCI_ACLDATA_PKT = 0x02`) — bidirectional data. 4-byte
-  header (handle + flags + length). Not parsed in v0.
+  header (handle + flags + length). Reassembled by `acl_ingress.h`.
 - **SCO** (`HCI_SCODATA_PKT = 0x03`) — bidirectional voice. 3-byte
-  header. Not parsed in v0.
+  header. Reassembled and segmented by `sco.{h,cpp}`.
 
 ### v0 command set
 
-Today's codec serialises and parses the minimum set that's worth
-exercising before transport lands:
+The core builders and parsers cover this set:
 
 | Opcode | OGF | OCF | Purpose |
 |--------|-----|-----|---------|
@@ -91,27 +90,27 @@ of a caller-provided byte slice. That makes it directly unit-testable
 in the hosted test harness — see [Testing](../advanced/Testing.md).
 
 ```cpp
-struct HciCommandHeader { u16 opcode; u8 plen; } __attribute__((packed));
-
-// Build
-size_t  HciBuildCommand(span<u8> out, u16 opcode, span<const u8> params);
+// Build: return the byte count written, 0 on failure
+u32 HciBuildCmd(u8* out, u32 out_size, u8 ogf, u16 ocf);
+u32 HciBuildCmdWithParams(u8* out, u32 out_size, u8 ogf, u16 ocf, const u8* params, u8 params_len);
 
 // Parse
-Result<HciEventView> HciParseEvent(span<const u8> bytes);
+bool HciParseEventHeader(const u8* buf, u32 len, HciEventHeader* out);
+bool HciParseCommandComplete(const u8* buf, u32 len, HciCommandComplete* out);
 ```
 
-`HciEventView` is a span-style view back into the input bytes — no
+`HciEventHeader.parameters` points into the caller's buffer — no
 copies. The caller decides whether to copy out fields it wants to
 retain past the input buffer's lifetime.
 
 ## Diagnostic Ring
 
-[`diag.h`](../../kernel/net/bluetooth/diag.h) is a fixed-size ring
-that captures every HCI packet (in or out) with a 32-byte snapshot,
-a direction, and a wall-clock timestamp. The shell command `bt` (when
-wired) reads from this ring. The ring is sized for a few seconds of
-LE scan traffic; expect older entries to be overwritten on a long
-scan.
+[`diag.h`](../../kernel/net/bluetooth/diag.h) keeps a fixed-size ring
+of HCI events from the USB transport: sequence number, event code,
+parameter length, command opcode, LE subevent and status. It holds no
+payload, direction or timestamp; commands and events from a UART
+controller are not recorded. `bt events` shows it. Older entries are
+overwritten on a long scan.
 
 ## HID Keyboard
 
@@ -169,13 +168,10 @@ Disconnection_Complete → `BtHidUnregister`). The interrupt-IN
 xHCI primitive is additive — independent `DeviceState` fields +
 functions — so no bulk/HID/EP0 caller is perturbed. Like
 `CdcEcmProbe` it is not auto-claimed at boot (event-ring race;
-see the CdcEcmProbe note in `kernel/core/main.cpp`); invoked on
-demand via the `bt probe` shell command. **The remaining gap is
-the connection manager** — LE scan/connect, SMP pairing, GATT
-(HOGP) discovery — a deliberate SMP-gated frontier (see
-[Known Limits](#known-limits--gaps)). Once a link is up and a
-keyboard registered, the ACL→keystroke path is fully real and
-self-tested.
+see the CdcEcmProbe note in `kernel/core/boot_bringup.cpp`); invoked on
+demand via the `bt probe` shell command. A successful probe attaches
+`bt_host`, which scans, connects, pairs over SMP and runs GATT (HOGP)
+discovery.
 
 btusb binds to the xHCI device token it brought up through a
 `UsbClassGate` (`usb_class_gate.h`, same model as the USB NIC drivers
@@ -218,8 +214,9 @@ and runs a dedicated `btusb-sco` pump using xHCI isochronous IN/OUT endpoints
 (`BtusbScoRequestAlt` async atomic alt-switch, `BtusbSendSco` segmented via
 `ScoIsochSegment`, RX reassembled via `ScoIsochReassembler` and serialised with
 HCI events under `g_upcall_mutex`, using `XhciIsochRetireCount` so Missed
-Service skips never wedge the ring). GAP: `bt_host.cpp` hookup and an HFP
-audio-pipeline bridge (CVSD/mSBC <-> `audio_backend`) are not yet wired.
+Service skips never wedge the ring). GAP: the SCO data path is not hooked
+up to `bt_host.cpp`, and there is no HFP audio-pipeline bridge
+(CVSD/mSBC <-> `audio_backend`).
 
 ## Transports (`BtHciTransport`: `btusb` and `btuart` H:4)
 
@@ -288,55 +285,35 @@ See [Rust Subsystems](../tooling/Rust-Subsystems.md).
 
 - The codec is stateless and reentrant. Any thread can build and parse
   packets concurrently as long as each has its own buffer.
-- The diagnostic ring uses a single-writer-per-direction pattern: the
-  transport thread is the writer; readers (shell, GDB) are lockless
-  via the ring's tail counter.
-- When transport lands it will own a worker thread for command
-  flow-control (the controller's command-credits model). Expect that
-  worker thread to be the only thread touching the controller MMIO /
-  USB endpoint.
+- The diagnostic layer is guarded by one spinlock.
+- `bt_host` serialises every entry point (transport RX tasks and API
+  callers) on one sleeping mutex: task context only, never IRQ. It
+  releases HCI commands per controller credit, and a `bt-host-timer`
+  task ticks the SMP timeout and the command watchdog.
 
 ## Capability Gates
 
-The HCI codec has no gate (pure arithmetic). Once transport lands,
-admin operations (powering the radio on, scanning, pairing) will be
-gated through a new `kCapBluetooth` (proposed) or fold into
-`kCapNetAdmin` if the policy team prefers a coarser bundle. The
-choice is tracked in
-[Roadmap](../reference/Roadmap.md#bluetooth-cap-gate).
+The HCI codec has no gate (pure arithmetic). `bt connect`, `confirm`,
+`passkey` and `uart` require an administrator shell line
+(`RequireAdmin`); there is no Bluetooth capability.
 
 ## Known Limits / GAPs
 
-- **No connection manager (SMP-gated).** The btusb driver
-  ([`../../drivers/usb/btusb.cpp`](../../kernel/drivers/usb/btusb.cpp))
-  brings the controller up, runs a real bulk-IN ACL RX pump, and
-  drains the HCI **event** interrupt-IN endpoint (diag stamping
-  from the Command_Complete bring-up answers,
-  Disconnection_Complete → `BtHidUnregister`). What is *not* done:
-  LE scan/connect, **SMP pairing/bonding**, and GATT (HOGP)
-  service discovery — so a real BT keyboard cannot associate on
-  its own yet. This is a deliberate frontier gated on the
-  project's standing decision to defer SMP (see
-  [Design-Decisions](../reference/Design-Decisions.md)); it is a
-  multi-slice, security-critical effort unprovable on a host with
-  no radio. No UART/SDIO transport. On a host with no BT hardware
-  the driver no-ops; every layer is boot self-tested.
+- **No automatic bind.** A USB adapter needs `bt probe`, a UART
+  controller needs `bt uart`; nothing attaches at boot by default.
+- **Bonds are in memory only** and are lost at reboot.
+- **Never verified with a real radio.** The layers are boot self-tested
+  and host-tested.
 - **SCO voice transport landed; HFP audio bridge still GAP.** `sco.{h,cpp}`
   and `btusb.{h,cpp}` now carry SCO packets over xHCI interface-1 isochronous
   endpoints (`ScoIsochReassembler`, `ScoIsochSegment`, `ScoManager::SendAudio`,
   `BtusbScoRequestAlt`, `BtusbSendSco`, `BtusbSetScoIngressHook`), host-tested
-  in `test_bt_sco_isoch` and `test_btusb_lifecycle_w3sc2`. Wiring into
-  `bt_host.cpp` and a CVSD/mSBC bridge to `audio_backend` remain open.
-- **L2CAP / GATT: HID slice only.** L2CAP B-frame decode + ATT
-  Handle Value Notification / Indication (BLE HOGP; an Indication
-  is answered with an ATT Handle Value Confirmation through the
-  transport ACL egress sink) + classic HIDP DATA/Input are
-  implemented for keyboards. No L2CAP signalling channel, no
-  GATT service discovery (the report handle is supplied at
-  connection setup), no RFCOMM, no SDP.
-- **No pairing / SMP.** The Security Manager Protocol is not yet
-  modelled — a production keyboard bonds first; the HID path
-  decodes the post-connection report stream and trusts the link.
+  in `test_bt_sco_isoch` and `test_btusb_lifecycle_w3sc2`. The SCO data
+  path into `bt_host.cpp` and a CVSD/mSBC bridge to `audio_backend` remain
+  open.
+- **HID profiles only.** `bt_host` runs L2CAP, SMP and GATT discovery
+  for HID devices. The RFCOMM, SDP and A2DP files have no host-stack
+  caller.
 - **UART transport scope (H:4 legacy 16550 only).** `BtUartHciLink` +
   `BtUart16550Attach` wire H:4 controllers on legacy COM2..COM4 (`bt uart`,
   host-tested in `test_btuart_link` and `test_bt_host_security`, manual QEMU
@@ -356,8 +333,7 @@ choice is tracked in
 - [Wireless Firmware](Wireless-Firmware.md) — for the radio-side
   firmware loading model (Bluetooth radios often share a firmware
   source with Wi-Fi)
-- [WiFi Onboarding](WiFi-Onboarding.md) — the analogous user flow
-  once Bluetooth pairing lands
+- [WiFi Onboarding](WiFi-Onboarding.md) — the analogous Wi-Fi user flow
 - [Rust Subsystems](../tooling/Rust-Subsystems.md) — `hci_rust` crate
-- [Roadmap](../reference/Roadmap.md) — Bluetooth transport + cap gate
+- [Roadmap](../reference/Roadmap.md) — Bluetooth transport gaps
 - [Bluetooth HCI/HID Fuzzer (`fuzz_bt_hci`)](../../tests/fuzz/fuzz_bt_hci.cpp) — ASan/UBSan libFuzzer harness covering `hci.cpp`, `duetos_hci`, `hid.cpp`, and `hid_keyboard.cpp` (seeded by [`gen_bt_hci_seeds.py`](../../tests/fuzz/seeds/gen_bt_hci_seeds.py))
