@@ -221,14 +221,14 @@ it before assuming a named export is real. Page-level limits:
 | `imm32_32` | 20 | `userland/libs/imm32_32/` |
 | `iphlpapi` | 57 | `userland/libs/iphlpapi/` |
 | `iphlpapi_32` | 4 | `userland/libs/iphlpapi_32/` |
-| `kernel32` | 627 | `userland/libs/kernel32/` |
+| `kernel32` | 629 | `userland/libs/kernel32/` |
 | `kernel32_32` | 255 | `userland/libs/kernel32_32/` |
 | `kernelbase` | 0 | `userland/libs/kernelbase/` |
 | `mmdevapi` | 3 | `userland/libs/mmdevapi/` |
 | `mpr` | 17 | `userland/libs/mpr/` |
 | `msimg32` | 5 | `userland/libs/msimg32/` |
 | `msvcp140` | 203 | `userland/libs/msvcp140/` |
-| `msvcrt` | 212 | `userland/libs/msvcrt/` |
+| `msvcrt` | 213 | `userland/libs/msvcrt/` |
 | `msvcrt_32` | 152 | `userland/libs/msvcrt_32/` |
 | `ntdll` | 621 | `userland/libs/ntdll/` |
 | `ntdll_32` | 83 | `userland/libs/ntdll_32/` |
@@ -268,7 +268,7 @@ it before assuming a named export is real. Page-level limits:
 | `winhttp` | 35 | `userland/libs/winhttp/` |
 | `wininet` | 55 | `userland/libs/wininet/` |
 | `wininet_32` | 19 | `userland/libs/wininet_32/` |
-| `winmm` | 32 | `userland/libs/winmm/` |
+| `winmm` | 34 | `userland/libs/winmm/` |
 | `winmm_32` | 20 | `userland/libs/winmm_32/` |
 | `wldap32` | 16 | `userland/libs/wldap32/` |
 | `ws2_32` | 70 | `userland/libs/ws2_32/` |
