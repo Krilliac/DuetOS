@@ -12693,3 +12693,45 @@ target_sources(
 )
 target_link_libraries(test_fat32_batched_append PRIVATE Threads::Threads)
 set_tests_properties(fat32_batched_append PROPERTIES TIMEOUT 300)
+
+# c-i2c-touchpad: AML a touchpad's _CRS / _DSM is written in (names and buffer
+# fields inside a method, joined templates, Switch, UUID comparison).
+add_host_test(aml_method_buffers)
+target_compile_definitions(test_aml_method_buffers PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_aml_method_buffers PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp")
+
+# c-i2c-touchpad: the DesignWare I2C master and the HID-over-I2C touchpad on
+# top of it, against a register-level fake controller and a fake device.
+add_host_test(i2c_hid)
+target_compile_definitions(test_i2c_hid PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_i2c_hid
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/pci/smbus_i2c.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/i2c_hid.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/touchpad.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/touchpad_hid.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/touchpad_pointer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/touchpad_ptp.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
+)
+
+# c-i2c-touchpad: which I2C addresses ACPI may give that driver.
+add_host_test(i2c_hid_acpi)
+target_compile_definitions(test_i2c_hid_acpi PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_i2c_hid_acpi
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/i2c_hid_acpi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/pci/smbus_i2c.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
+)
+
+# c-i2c-touchpad: firmware bytecode decides how deep an AML evaluation nests;
+# the evaluator has to stay inside a kernel stack all the same.
+if(NOT MSVC)
+    add_host_test(aml_eval_stack)
+    target_compile_definitions(test_aml_eval_stack PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(test_aml_eval_stack PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp")
+endif()

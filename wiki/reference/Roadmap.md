@@ -366,6 +366,20 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
   real-device backends, multi-monitor mode-set.
 - **Owner:** `kernel/drivers/gpu/intel_{gpu,ggtt,gpu_cmds,forcewake,display}.{h,cpp}`.
 
+### I2C-HID touchpads — first laptop run and what follows it
+
+The polled driver is in ([Input](../drivers/Input.md#built-in-touchpads-hid-over-i2c)),
+unverified on silicon. Only a laptop can show that the bus timing fits the
+real input clock, that the controller wakes from D3 and LPSS reset, that the
+pad accepts the mode switch, and that pointer speed feels right. Open:
+
+- **ACPI device initialisation:** run `_INI`, answer `_OSI`, and walk
+  conditional definitions. Many laptops choose the touchpad's `_CRS` branch
+  by a variable set there; until then those touchpads are not found.
+- **GPIO interrupt** instead of polling (needs an Intel and an AMD GPIO
+  controller driver).
+- **Shared-bus semaphores** for `AMDI0019` and `80860F41` controllers.
+
 ### Brightness — per-vendor register backlight
 
 - **Residual:** AMD native backlight (GAP in `power/backlight.h`; the DCN
@@ -1228,8 +1242,8 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
 - **Secure Boot chain verification.**
 - **Bluetooth / Touchpad / UVC / Printer / SDHCI / USB4 / Wired NICs / NPU
   (HW bring-up residuals):** freestanding protocol/driver stacks and host
-  tests landed across Waves 19–23; physical radio pairing, I2C/USB PTP
-  hardware binding, live USB isochronous/bulk camera/printer transfers,
+  tests landed across Waves 19–23; physical radio pairing, USB PTP
+  hardware binding, a laptop run of the I2C-HID touchpad driver, live USB isochronous/bulk camera/printer transfers,
   bare-metal NIC/SDHCI/USB4 silicon bring-up, Bluetooth `bt_host` SCO wiring +
   HFP audio bridge, Bluetooth UART ACPI serdev (`BCM2E*`/`OBDA*`/`INT33E*`) +
   LPSS/DesignWare HS-UART + UART vendor patch download + H:5 reliable link
