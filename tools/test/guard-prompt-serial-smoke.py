@@ -3,8 +3,8 @@
 
 The shell runs a COM1 line on the serial-input task, so a guard prompt raised by
 that line waits on the very task that reads COM1. Boots the autologin desktop
-with an image on the disk that the guard refuses by default, logs in as admin
-over COM1 and runs it twice:
+with a small program on the disk that the guard refuses by default (built here,
+so only the kernel is needed), logs in as admin over COM1 and runs it twice:
 
   1. an `n` typed ahead in the same write must neither answer nor reach the
      shell; `y`, Enter must print `admin ALLOWED once`;
@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -49,6 +50,21 @@ menuentry "DuetOS -- guard prompt over COM1" {
 """
 
 
+def flagged_pe() -> bytes:
+    """A valid PE32+ that only exits, naming the two APIs the guard refuses together."""
+    code = b"\x31\xff\x31\xc0\xcd\x80\x0f\x0b"  # xor edi,edi; xor eax,eax (SYS_EXIT); int 0x80; ud2
+    text = (code + b"\0CreateRemoteThread\0WriteProcessMemory\0").ljust(0x200, b"\0")
+    dos = b"MZ".ljust(0x3C, b"\0") + struct.pack("<I", 0x40)
+    # x86-64, one section, 240-byte optional header; relocations stripped, executable, large addresses.
+    coff = struct.pack("<HHIIIHH", 0x8664, 1, 0, 0, 0, 240, 0x23)
+    optional = struct.pack("<HBBIIIII", 0x20B, 14, 0, len(text), 0, 0, 0x1000, 0x1000)
+    optional += struct.pack("<QII6H", 0x400000, 0x1000, 0x200, 6, 0, 0, 0, 6, 0)
+    optional += struct.pack("<IIIIHH", 0, 0x2000, 0x200, 0, 3, 0x100)  # 2 pages, console, NX
+    optional += struct.pack("<QQQQII", 0x100000, 0x1000, 0x100000, 0x1000, 0, 16) + bytes(16 * 8)
+    section = struct.pack("<8sIIIIIIHHI", b".text", len(text), 0x1000, len(text), 0x200, 0, 0, 0, 0, 0x60000020)
+    return (dos + b"PE\0\0" + coff + optional + section).ljust(0x200, b"\0") + text
+
+
 class Console:
     def __init__(self, path: Path, log: Path) -> None:
         self.sock = socket.socket(socket.AF_UNIX)
@@ -71,7 +87,7 @@ class Console:
 
     def since(self, start: int) -> bytes:
         """What arrived since `start`, without the log lines other CPUs write into the shell's output."""
-        return re.sub(rb"\[t=[0-9.]+ms\][^\n]*\n", b"", self.text[start:])
+        return re.sub(rb"\[(?:t=[0-9.]+ms|translate-[a-z-]+)\][^\n]*\n", b"", self.text[start:])
 
     def wait(self, pattern: bytes, seconds: float, start: int = 0) -> bool:
         end = time.monotonic() + seconds
@@ -109,12 +125,8 @@ def prompt_round(con: Console, typed_ahead: bytes, answer: bytes, want: bytes) -
 
 
 def run(work: Path) -> int:
-    exes = sorted(BUILD.rglob("*hello_winapi*.exe"))
-    if not exes:
-        print("guard-prompt-serial: missing hello_winapi.exe in the build tree", file=sys.stderr)
-        return 2
     evil = work / "EVIL.EXE"
-    evil.write_bytes(exes[0].read_bytes() + b"\0CreateRemoteThread\0WriteProcessMemory\0")
+    evil.write_bytes(flagged_pe())
     subprocess.run([sys.executable, ROOT / "tools/qemu/make-gpt-image.py", work / "nvme0.img"], check=True,
                    env=dict(os.environ, DUETOS_STAGE_FILES=f"EVIL.EXE={evil}"), stdout=subprocess.DEVNULL)
     (work / "iso/boot/grub").mkdir(parents=True)
