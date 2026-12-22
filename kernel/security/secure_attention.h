@@ -74,7 +74,9 @@ void SecureAttentionRepaint();
 /// paint made straight onto the live framebuffer is invisible to the
 /// compositor's content diff, and the next DesktopCompose would leave its
 /// pixels on screen wherever the desktop did not change. Every secure-screen
-/// paint goes through here; the broker's v0 panel does too. Caller holds the
+/// paint goes through here; the broker's v0 panel does too. An image guard
+/// prompt that has closed but still holds the screen is taken off first; one
+/// that is open keeps the screen and nothing is painted. Caller holds the
 /// compositor lock; no compose pass may be open.
 void SecureScreenPaintComposed(void (*paint)(void* ctx), void* ctx);
 

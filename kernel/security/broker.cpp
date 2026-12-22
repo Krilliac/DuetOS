@@ -501,6 +501,18 @@ PromptResult RunPrompt(const char* reason, const char* origin, char* out_pw, u32
     GuardPromptHoldOffRaise();
     while (GuardPromptActive())
         duetos::sched::SchedSleepTicks(5);
+    using namespace duetos::drivers::video;
+    // It could not take its panel off if another task had the compositor. That
+    // panel is larger than this prompt's and names other keys: off with it
+    // before this one is drawn.
+    if (FramebufferScreenHeld())
+    {
+        CompositorLock();
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+        CompositorUnlock();
+    }
     // The gate may have come up during that wait.
     if (duetos::core::LoginIsActive())
     {
@@ -508,7 +520,6 @@ PromptResult RunPrompt(const char* reason, const char* origin, char* out_pw, u32
         KLOG_DEBUG("broker", "prompt refused: the login gate is up");
         return PromptResult::GateUp;
     }
-    using namespace duetos::drivers::video;
     bool ok = false;
     if (GetDisplayMode() == DisplayMode::Tty)
     {

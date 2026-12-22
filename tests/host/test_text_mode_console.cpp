@@ -223,6 +223,10 @@ struct
 } g_role_window{};
 } // namespace
 #include "tmc_theme_apply.inc"
+bool FramebufferScreenHeld()
+{
+    return false; // test_broker_prompt_gate.cpp
+}
 void DesktopCompose(u32, const char*)
 {
     g_wrong_lock += g_lock_depth != 1 ? 1 : 0;

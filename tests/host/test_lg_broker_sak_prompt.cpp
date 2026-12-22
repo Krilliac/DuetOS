@@ -257,6 +257,10 @@ void CompositorUnlock()
 }
 void CursorHide() {}
 void CursorShow() {}
+bool FramebufferScreenHeld()
+{
+    return false; // test_broker_prompt_gate.cpp
+}
 // As the kernel's: the secure screen's owner, if there is one, repaints.
 void DesktopCompose(u32, const char*)
 {

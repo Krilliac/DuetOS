@@ -417,7 +417,11 @@ the live framebuffer is invisible to it and would stay on screen wherever
 the desktop did not change. When the owner hands the framebuffer back (to
 the desktop, the login gate or the menu) it calls
 `SecureScreenForceFullRepaint` first, so the next compose repaints every
-pixel it draws. After the user leaves the secure screen none of it,
+pixel it draws. An image guard prompt that closed while another task had the
+compositor still holds the framebuffer, and every write would be dropped while
+the screen reads keys: `SecureScreenPaintComposed` takes that hold off first
+(`GuardPromptComposeGate`), and the elevation prompt has the desktop composed
+over the old panel before it draws its own. After the user leaves the secure screen none of it,
 including the `DUETOS SECURE SCREEN` title bar, is on the display.
 
 Serial markers: `[sak] secure screen up pending=0|1`,

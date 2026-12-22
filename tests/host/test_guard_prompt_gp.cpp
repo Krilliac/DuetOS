@@ -590,6 +590,10 @@ void CompositorUnlock() {}
 void CursorHide() {}
 void CursorShow() {}
 void DesktopCompose(u32, const char*) {}
+bool FramebufferScreenHeld()
+{
+    return false; // test_broker_prompt_gate.cpp
+}
 } // namespace duetos::drivers::video
 namespace duetos::sched
 {
