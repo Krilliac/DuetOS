@@ -626,6 +626,16 @@ void TestSocketIocpAssociationAndTeardown()
 // machine a thread can wait more than half a second for a CPU.
 constexpr std::chrono::seconds kLostWakeupDeadline{30};
 
+// True when the wait was ended by its event. A lost wakeup lets it run into
+// the deadline; by then the value has changed long ago, so the predicate alone
+// would call that a success.
+template <typename Changed>
+bool WokenByEvent(std::condition_variable& cv, std::unique_lock<std::mutex>& lk,
+                  std::chrono::steady_clock::time_point deadline, Changed changed)
+{
+    return cv.wait_until(lk, deadline, changed) && std::chrono::steady_clock::now() < deadline;
+}
+
 struct EventDrivenPollBus
 {
     std::atomic<u64> seq{0};
@@ -655,9 +665,7 @@ struct EventDrivenPollBus
                 return true;
             }
             std::unique_lock<std::mutex> lk(mu);
-            const bool changed =
-                cv.wait_until(lk, deadline, [&]() { return seq.load(std::memory_order_acquire) != observed; });
-            if (!changed && !ready.load(std::memory_order_acquire))
+            if (!WokenByEvent(cv, lk, deadline, [&]() { return seq.load(std::memory_order_acquire) != observed; }))
             {
                 return false;
             }
@@ -823,8 +831,8 @@ void TestCrossProcessWaitAddrKeys()
                 return true;
             }
             std::unique_lock<std::mutex> lk(mu[bucket]);
-            return cv[bucket].wait_for(lk, kLostWakeupDeadline,
-                                       [&]() { return seq[bucket].load(std::memory_order_acquire) != observed; });
+            return WokenByEvent(cv[bucket], lk, std::chrono::steady_clock::now() + kLostWakeupDeadline,
+                                [&]() { return seq[bucket].load(std::memory_order_acquire) != observed; });
         }
 
         void WakeAll(const MockAddressSpace& as, u64 user_va)
