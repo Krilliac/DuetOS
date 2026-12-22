@@ -5,7 +5,8 @@ tests/host/test_vmm_breakpoints.cpp proves the decisions; this runs the tool
 itself. Windows only (WHP), so it is run by hand, not by CI.
 
   stub    gdb connects to --gdb, sets the breakpoint before the guest has run
-          one instruction, and continues.
+          one instruction, and continues. `monitor read` must show the same
+          bytes there as gdb's own `x`.
   bridge  no gdb on the port: a native debugger halts duetos-vmm.exe at --break
           and calls vmm_dbg::Claim() and Bp(), as VS's Immediate window would.
           Then Run(), and a second breakpoint, to show that the guest gets past
@@ -77,7 +78,8 @@ def check_stub(opt: argparse.Namespace) -> bool:
                     break
                 time.sleep(0.5)
             cmds = ["set confirm off", "set pagination off", "set tcp connect-timeout 20", f"target remote localhost:{port}",
-                    r'printf "stop 0: rip=%p\n", $rip', f"break {opt.break_at}", "continue",
+                    r'printf "stop 0: rip=%p\n", $rip', f"x/8xb &{opt.break_at}", f"monitor read {opt.break_at} 8",
+                    f"break {opt.break_at}", "continue",
                     r'printf "stop 1: rip=%p\n", $rip', "info symbol $rip"]
             if opt.then:
                 cmds += [f"break {opt.then}", "continue", r'printf "stop 2: rip=%p\n", $rip', "info symbol $rip"]
@@ -90,7 +92,12 @@ def check_stub(opt: argparse.Namespace) -> bool:
     hits = re.findall(r"^Breakpoint \d+, .*?(\w+) \(", out, re.M)
     want = [opt.break_at] + ([opt.then] if opt.then else [])
     print("    hit:", hits, "wanted:", want)
-    return hits == want
+    # Before the breakpoint is planted, so both show the kernel's own code.
+    by_x = re.search(r"^0x[0-9a-f]+ <[^>]*>:((?:\s+0x[0-9a-f]{2}){8})\s*$", out, re.M)
+    by_monitor = re.search(rf"^{opt.break_at} addr=.*\n(.*)", out, re.M)
+    code = [m[1].replace("0x", "").split() if m else [] for m in (by_x, by_monitor)]
+    print("    code by x:", code[0], "by monitor read:", code[1])
+    return hits == want and len(code[0]) == 8 and code[0] == code[1]
 
 
 def bridge_symbols(vmm: Path) -> dict[str, int]:
