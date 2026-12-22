@@ -97,6 +97,17 @@ state from "recording" to "executable."
 | `vkCmdCopyBuffer`, `vkCmdCopyImage`, `vkCmdCopyBufferToImage` | Real `memcpy` between mapped backing buffers. |
 | `vkCmdPipelineBarrier`, `vkCmdSetViewport`, `vkCmdSetScissor` | No-op (state recorded, not enforced). |
 
+### Freeing mapped device memory
+
+`vkFreeMemory` on memory that is mapped into the program unmaps first and
+releases afterwards. The kernel refuses the unmap while a write lease covers
+the range (a GUI send whose packet lies in the mapping holds one). The record
+then stays `retiring`: the handle is dead, but the slot, the quota charge and
+the frames are kept, because the program can still reach them. The owner's next
+`vkAllocateMemory` or submit tries again, and so does `VkReapByOwner` at process
+exit. Nothing is refunded or freed before the mapping is gone
+(`BeginMemoryTeardownLocked` / `FinishMemoryTeardown`).
+
 ## Software triangle rasterizer (v1)
 
 `graphics_vk_raster.cpp` is a CPU edge-function rasterizer that
@@ -758,10 +769,9 @@ to mint an image whose clears paint the live framebuffer), and
   [`tools/test/vulkan-vk-abi.py`](../../tools/test/vulkan-vk-abi.py) pins all
   53 `VkOp` dispatch slots against the userland call sites in CI.
 - **Per-process cleanup.** Kernel handle pools are global with a
-  fixed capacity and no per-process ledger — a PE that exits
-  without destroying its Vulkan handles leaks the slots until
-  reboot. The D3D11 backend tears down on swap-chain destroy; a
-  killed PE doesn't get the chance.
+  fixed capacity. `VkReapByOwner` releases every slot of an exited
+  or killed process, so a PE that never destroys its handles holds
+  them only while it runs.
 - **Single queue family.** No async compute, no transfer queue
   separation.
 - **No swapchain resize.** Recreating the swapchain is supported;
