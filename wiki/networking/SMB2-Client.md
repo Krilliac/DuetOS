@@ -225,8 +225,9 @@ the password masking.
 - The direct TCP transport is IPv4 only, and the shell mount takes a dotted
   address (no name resolution, no NetBIOS-over-TCP on port 139).
 - Quote a password that contains a space, tab, `|`, `>` or `;`. Use single
-  quotes if it contains `$` or a double quote. There are no escapes, so a
-  password holding both quote characters cannot be typed.
+  quotes if it contains `$` or a double quote. A password with both quote
+  characters is typed as adjacent spans, for example `'a"b'"c'd"` (see
+  [Shell Commands](../reference/Shell-Commands.md)).
 
 ## Related Pages
 
