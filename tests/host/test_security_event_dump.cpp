@@ -232,7 +232,22 @@ void TestPublishDuringTheDump()
     EXPECT_TRUE(CountOf(g_serial, " tag=\"") <= 256);
     EXPECT_TRUE(CountOf(g_serial, " tag=\"ev") < 256);
     EXPECT_TRUE(g_serial.find("overwritten") != std::string::npos);
+    EXPECT_TRUE(g_serial.find("any kind") == std::string::npos);
     EXPECT_EQ(CountOf(g_serial, "late"), std::size_t{0});
+
+    // With a filter the overwritten events may all be of other kinds, and the
+    // line says so.
+    Fill(256);
+    budget = 5000;
+    g_on_write = [&budget]
+    {
+        for (int i = 0; i < 10 && budget > 0; ++i, --budget)
+            EventRingPublishKind(EventKind::ImageWarned, 0, 0, 0, "late");
+    };
+    EventRingDumpRecent(0, EventKind::AuthLoginFailure);
+    g_on_write = nullptr;
+    EXPECT_TRUE(g_serial.find("overwritten") != std::string::npos);
+    EXPECT_TRUE(g_serial.find("any kind") != std::string::npos);
 }
 
 // kind= on the command line.

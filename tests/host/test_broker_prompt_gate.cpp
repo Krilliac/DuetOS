@@ -80,6 +80,8 @@ std::function<WaitQueueBlockResult()> g_on_wait;
 u64 g_last_wait_ticks = 0;
 thread_local u64 g_tid = kGuestTid;
 duetos::core::Process g_proc{};
+u64 g_wake_at_tick = 0;           // KeyboardWakeReaderAfter; 0 = none asked for
+std::function<void()> g_on_verify; // a password is being checked
 
 std::size_t LocalKeysLeft()
 {
@@ -171,7 +173,19 @@ KeyEvent Ps2KeyboardReadEvent()
     }
     std::lock_guard<std::mutex> guard(g_keys_mutex);
     if (g_keys.empty())
-        throw SleepsForever{};
+    {
+        if (g_wake_at_tick == 0)
+            throw SleepsForever{};
+        // Nothing but the wake the prompt asked for: time passes until then.
+        const u64 due_ns = g_wake_at_tick * duetos::time::TickPeriodNs();
+        g_wake_at_tick = 0;
+        if (g_now_ns.load() < due_ns)
+            g_now_ns.store(due_ns);
+        KeyEvent wake{};
+        wake.code = kKeyNone;
+        wake.source = kKeySourceInternal;
+        return wake;
+    }
     const KeyEvent ev = g_keys.front();
     g_keys.pop_front();
     return ev;
@@ -180,6 +194,10 @@ void KeyboardInjectEvent(const KeyEvent& ev)
 {
     std::lock_guard<std::mutex> guard(g_keys_mutex);
     g_keys.push_back(ev);
+}
+void KeyboardWakeReaderAfter(u64 ticks)
+{
+    g_wake_at_tick = duetos::sched::SchedNowTicks() + ticks;
 }
 } // namespace duetos::drivers::input
 
@@ -259,6 +277,8 @@ AuthSessionSnapshot AuthCurrentSessionUser(char* out_user, u32 out_cap)
 bool AuthVerify(const char*, const char* password)
 {
     ++g_verify_calls;
+    if (g_on_verify)
+        g_on_verify();
     return std::strcmp(password, "secret") == 0;
 }
 } // namespace duetos::core
@@ -337,6 +357,8 @@ void Reset()
     g_on_wait = nullptr;
     g_last_wait_ticks = 0;
     g_tid = kGuestTid;
+    g_wake_at_tick = 0;
+    g_on_verify = nullptr;
     g_now_ns.fetch_add(60'000'000'000); // past any cooldown the last case armed
     duetos::security::g_deferred = {};
     duetos::security::BrokerSetKbdReaderTid(kReaderTid);
@@ -734,6 +756,118 @@ void TestAbandonedEntryCloses()
     EXPECT_EQ(g_verify_calls, 0);
 }
 
+// A request whose program is killed once the prompt has read `typed`.
+// `after_kill` runs the next time the reader finds no key after that.
+struct KilledWhilePrompting
+{
+    Signal posted;
+    Signal killed;
+    std::thread asker;
+    bool taken = false;
+    bool slept = false;
+
+    KilledWhilePrompting(const char* typed, const char* typed_before_wake, u64 kill_after_ns,
+                         const std::function<void()>& after_kill)
+    {
+        g_on_wait = [this]
+        {
+            posted.Set();
+            (void)killed.Wait();
+            return WaitQueueBlockResult::Cancelled;
+        };
+        asker = std::thread([] { (void)RequestAsGuest(); });
+        EXPECT_TRUE(posted.Wait());
+        Type(typed);
+        g_on_no_key = [this, typed_before_wake, kill_after_ns, after_kill]
+        {
+            g_now_ns.fetch_add(kill_after_ns);
+            Type(typed_before_wake); // in the ring ahead of the withdrawal's wake
+            killed.Set();
+            asker.join();
+            g_on_no_key = after_kill;
+        };
+        taken = ReaderTurnOrSleep(&slept);
+        if (asker.joinable())
+        {
+            killed.Set();
+            asker.join();
+        }
+    }
+};
+
+// The program is killed a few seconds after the last key, and the user has
+// left: ten seconds after that key the prompt closes without any event.
+void TestQuietAfterTheKillCloses()
+{
+    for (const bool tty : {false, true})
+        for (const u64 kill_after_ns : {1'000'000'000ull, 5'000'000'000ull})
+        {
+            Reset();
+            g_tty = tty;
+            const u64 typed_at = g_now_ns.load();
+            const KilledWhilePrompting run("se", "", kill_after_ns, nullptr);
+            EXPECT_FALSE(run.slept);
+            EXPECT_TRUE(run.taken);
+            const u64 open_for = g_now_ns.load() - typed_at;
+            EXPECT_TRUE(open_for >= 10'000'000'000 && open_for < 11'000'000'000);
+            EXPECT_EQ(g_verify_calls, 0);
+        }
+}
+
+// The user goes on typing 11 s after the last key, before the prompt has been
+// told that the quiet time is over. A key press never closes the prompt: that
+// key would be lost and the rest would go to the focused window.
+void TestKeyAfterTheQuietTimeStays()
+{
+    for (const bool tty : {false, true})
+    {
+        Reset();
+        g_tty = tty;
+        const KilledWhilePrompting run("se", "", 1'000'000'000,
+                                       []
+                                       {
+                                           g_now_ns.fetch_add(11'000'000'000);
+                                           Type("cret\n");
+                                       });
+        EXPECT_FALSE(run.slept);
+        EXPECT_TRUE(run.taken);
+        EXPECT_EQ(LocalKeysLeft(), std::size_t{0});
+        EXPECT_EQ(g_verify_calls, 0);
+    }
+}
+
+// The first key of the password is read after the request ended but before
+// the wake that announces it.
+void TestFirstKeyBeforeTheWakeStays()
+{
+    for (const bool tty : {false, true})
+    {
+        Reset();
+        g_tty = tty;
+        const KilledWhilePrompting run("", "secret\n", 0, nullptr);
+        EXPECT_FALSE(run.slept);
+        EXPECT_TRUE(run.taken);
+        EXPECT_EQ(LocalKeysLeft(), std::size_t{0});
+        EXPECT_EQ(g_verify_calls, 0);
+    }
+}
+
+// A wrong password, and another program files its request before the second
+// try. This caller did raise a prompt, so its cooldown starts.
+void TestBusyOnRetryArmsTheCooldown()
+{
+    Reset();
+    UserAnswersWith("wrong\n");
+    g_on_verify = [] { duetos::security::g_deferred.busy = true; };
+    EXPECT_EQ(std::string(duetos::security::BrokerOutcomeName(RequestAsGuest())), std::string("Busy"));
+    EXPECT_EQ(g_verify_calls, 1);
+
+    duetos::security::g_deferred = {};
+    g_on_verify = nullptr;
+    UserAnswersWith("secret\n");
+    EXPECT_EQ(std::string(duetos::security::BrokerOutcomeName(RequestAsGuest())), std::string("RateLimited"));
+}
+
 } // namespace
 
 int main()
@@ -749,5 +883,9 @@ int main()
     TestPromptClosesWithItsRequest();
     TestWithdrawnWhileTyping();
     TestAbandonedEntryCloses();
+    TestQuietAfterTheKillCloses();
+    TestKeyAfterTheQuietTimeStays();
+    TestFirstKeyBeforeTheWakeStays();
+    TestBusyOnRetryArmsTheCooldown();
     return ::duetos_host_test::finish_main("broker_prompt_gate");
 }

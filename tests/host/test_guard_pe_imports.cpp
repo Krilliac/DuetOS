@@ -19,6 +19,7 @@
 #endif
 #include "util/string.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -89,6 +90,9 @@ struct Spec
     std::vector<Dll> delay_imports;
     std::string text_note; // placed at the start of .text, inside the prefix
     bool only_first_thunk = false;
+    bool names_descending = false; // the first function's name lies last
+    u32 split_names = 0;           // every other name lies this many bytes further on
+    u32 share_first = 0;           // this many more descriptors name the first DLL's table
 };
 
 void Put16(std::vector<u8>& f, u64 off, u32 v)
@@ -122,7 +126,7 @@ std::vector<u8> BuildTable(const Spec& spec, const std::vector<Dll>& dlls, u32 r
 {
     const u32 stride = delay ? 32 : 20;
     const u32 ent = spec.pe32 ? 4 : 8;
-    std::vector<u8> out((dlls.size() + 1) * stride);
+    std::vector<u8> out((dlls.size() + spec.share_first + 1) * stride);
     *dir_size = static_cast<u32>(out.size());
     for (std::size_t d = 0; d < dlls.size(); ++d)
     {
@@ -131,9 +135,18 @@ std::vector<u8> BuildTable(const Spec& spec, const std::vector<Dll>& dlls, u32 r
         out.push_back(0);
         out.resize(AlignUp(static_cast<u32>(out.size()), 8));
         const u32 thunks_at = static_cast<u32>(out.size());
-        out.resize(out.size() + (dlls[d].functions.size() + 1) * ent);
-        for (std::size_t i = 0; i < dlls[d].functions.size(); ++i)
+        const std::size_t count = dlls[d].functions.size();
+        out.resize(out.size() + (count + 1) * ent);
+        std::vector<std::size_t> order; // of the names in the file
+        for (std::size_t i = 0; i < count; ++i)
+            order.push_back(spec.names_descending ? count - 1 - i : i);
+        if (spec.split_names != 0)
+            std::stable_partition(order.begin(), order.end(), [](std::size_t i) { return i % 2 == 0; });
+        for (std::size_t n = 0; n < count; ++n)
         {
+            const std::size_t i = order[n];
+            if (spec.split_names != 0 && n == (count + 1) / 2)
+                out.resize(out.size() + spec.split_names);
             const std::string& fn = dlls[d].functions[i];
             if (fn[0] == '#') // by ordinal
             {
@@ -166,6 +179,8 @@ std::vector<u8> BuildTable(const Spec& spec, const std::vector<Dll>& dlls, u32 r
             Put32(out, at + 16, rva + thunks_at);
         }
     }
+    for (u32 i = 0; i < spec.share_first; ++i)
+        std::memcpy(out.data() + (dlls.size() + i) * stride, out.data(), stride);
     return out;
 }
 
@@ -313,21 +328,76 @@ void TestStreamedInjectionImports()
         }
 }
 
-// The check reads a 150 MiB file's import data, not the file.
+Dll ManyFunctions(const std::string& name, int count, const std::string& prefix)
+{
+    Dll dll{name, {}};
+    for (int i = 0; i < count; ++i)
+        dll.functions.push_back(prefix + std::to_string(i));
+    return dll;
+}
+
+// The check reads a 150 MiB file's import data, not the file, whichever way
+// round the linker laid the names out.
 void TestStreamedReadVolume()
 {
-    Spec s{};
-    s.text_bytes = 8 * 1024 * 1024;
-    for (int d = 0; d < 20; ++d)
+    for (const bool descending : {false, true})
     {
-        Dll dll{"library" + std::to_string(d) + ".dll", {}};
-        for (int i = 0; i < 400; ++i)
-            dll.functions.push_back("SomeExportedFunctionName" + std::to_string(i));
-        s.imports.push_back(dll);
+        Spec s{};
+        s.text_bytes = 8 * 1024 * 1024;
+        s.names_descending = descending;
+        for (int d = 0; d < 20; ++d)
+            s.imports.push_back(ManyFunctions("library" + std::to_string(d) + ".dll", 400, "SomeExportedFunctionName"));
+        u64 bytes_read = 0;
+        EXPECT_TRUE(GateStreamed(Build(s), &bytes_read) == Verdict::Allow);
+        EXPECT_TRUE(bytes_read < 4 * 1024 * 1024);
     }
+}
+
+// Qt programs import more than 2048 functions from one DLL. The verdict is
+// the same whether the file is held whole or streamed.
+void TestManyFunctionsFromOneDll()
+{
+    for (const bool pe32 : {false, true})
+        for (const bool delay : {false, true})
+            for (const int count : {2054, 9000})
+            {
+                Spec s{};
+                s.pe32 = pe32;
+                s.text_bytes = 1024 * 1024;
+                s.imports = kOrdinary;
+                (delay ? s.delay_imports : s.imports).push_back(ManyFunctions("Qt6Widgets.dll", count, "f"));
+                const std::vector<u8> f = Build(s);
+                EXPECT_TRUE(GateWhole(f) == Verdict::Allow);
+                EXPECT_TRUE(GateStreamed(f) == Verdict::Allow);
+            }
+}
+
+// A crafted file cannot buy unbounded work in front of the guard's decision.
+// Every way to do so ends as "cannot be read": Warn, never Allow.
+void TestCraftedTablesAreBounded()
+{
+    // 127 descriptors share one table whose names alternate between two
+    // places, further apart than any read-ahead covers.
+    Spec s{};
+    s.text_bytes = 1024 * 1024;
+    s.imports = {ManyFunctions("a.dll", 2047, "f")};
+    s.split_names = 256 * 1024;
+    s.share_first = 126;
     u64 bytes_read = 0;
-    EXPECT_TRUE(GateStreamed(Build(s), &bytes_read) == Verdict::Allow);
-    EXPECT_TRUE(bytes_read < 4 * 1024 * 1024);
+    EXPECT_TRUE(GateStreamed(Build(s), &bytes_read) == Verdict::Warn);
+    EXPECT_TRUE(bytes_read <= 16 * 1024 * 1024);
+
+    // The same with the names together: little to read, 260000 names to look at.
+    s.split_names = 0;
+    EXPECT_TRUE(GateStreamed(Build(s), &bytes_read) == Verdict::Warn);
+    EXPECT_TRUE(bytes_read <= 16 * 1024 * 1024);
+
+    // 1500 section headers to search for every name.
+    s.share_first = 0;
+    std::vector<u8> f = Build(s);
+    EXPECT_TRUE(GateStreamed(f) == Verdict::Allow);
+    Put16(f, 0x86, 1500);
+    EXPECT_TRUE(GateStreamed(f) == Verdict::Warn);
 }
 
 // Import data that cannot be read is never "nothing suspicious".
@@ -431,6 +501,8 @@ int main()
     TestStreamedOrdinaryProgram();
     TestStreamedInjectionImports();
     TestStreamedReadVolume();
+    TestManyFunctionsFromOneDll();
+    TestCraftedTablesAreBounded();
     TestUnreadableImportData();
     TestWholeImages();
     TestDamagedImages();

@@ -11692,6 +11692,20 @@ host_kernel_function(guard_pe_imports security/guard.cpp "void AppendFinding" gp
 host_kernel_function(guard_pe_imports security/guard.cpp "Verdict CheckPeImports" gpi_check_pe_imports)
 host_kernel_function_optional(guard_pe_imports security/guard.cpp "void GuardSummarizePeImports" gpi_summarize)
 
+# d-security: the loader binds every function of a DLL with thousands of
+# imports, and refuses a file whose descriptors share one long table.
+add_host_test(pe_import_limits)
+if(NOT MSVC)
+    target_compile_options(test_pe_import_limits PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-function -Wno-unused-variable)
+endif()
+host_kernel_function(pe_import_limits loader/pe_loader.cpp "const char* BoundedCString" pil_bounded_cstring)
+host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool DecodeThunkSymbol" pil_decode_thunk)
+host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool DecodeThunkSymbolFromMappedAs" pil_decode_thunk_mapped)
+host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool ResolveImports" pil_resolve_imports)
+host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool ResolveImportsFromMappedAs" pil_resolve_imports_mapped)
+host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool ResolveDelayImports" pil_resolve_delay)
+host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool ResolveDelayImportsFromMappedAs" pil_resolve_delay_mapped)
+
 # d-security: a policy profile is applied against the modes in force, not the
 # ones the last `policy set` left behind.
 add_host_test(policy_live_modes)
