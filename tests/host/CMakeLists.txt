@@ -12221,6 +12221,15 @@ host_kernel_function(display_trial_return core/boot_tasks.cpp "void StartMenuTog
 host_kernel_function(display_trial_return core/boot_tasks.cpp "void WinTimerTickerTask" dtr_win_timer_ticker_task)
 fuvm_extract_span(display_trial_return core/boot_tasks.cpp "        if (resize.active)\n        {\n            resize.window = duetos::drivers::video::WindowResolvePublicHandle(resize.window_identity);" "        if (sb_drag.active)\n" dtr_stale_resize)
 
+# m-display (r3-2 of the looks review): a Bochs mode switch leaves black, DPMS
+# and the capability query keep the picture. The real register sequences over a
+# model of the controller.
+add_host_test(bochs_vbe_clear)
+fuvm_extract_span(bochs_vbe_clear drivers/gpu/bochs_vbe.cpp "constexpr u16 kVbeIndexPort" "    return (id & 0xFFF0) == 0xB0C0;\n}\n" bvc_registers)
+host_kernel_function(bochs_vbe_clear drivers/gpu/bochs_vbe.cpp "VbeCaps VbeQuery" bvc_query)
+host_kernel_function(bochs_vbe_clear drivers/gpu/bochs_vbe.cpp "bool VbeSetMode" bvc_set_mode)
+host_kernel_function(bochs_vbe_clear drivers/gpu/bochs_vbe.cpp "bool VbeSetEnabled" bvc_set_enabled)
+
 # m-display (video-core-4): a `framebuffer` driver-domain restart frees the
 # compose shadow and the presented snapshot instead of forgetting them.
 add_host_test(fb_restart_frames)

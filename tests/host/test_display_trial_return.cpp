@@ -69,6 +69,7 @@ u64 g_now_ticks = 1000;
 u32 g_fb_w = 1280;
 u32 g_fb_h = 800;
 bool g_set_mode_fails = false;
+bool g_set_mode_rolls_back = false; // refused after the device was touched
 u32 g_set_mode_calls = 0;
 std::string g_last_toast;
 bool g_last_toast_is_warning = false;
@@ -192,6 +193,10 @@ DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
     if (g_set_mode_fails)
     {
         return DisplaySetModeResult::kFailed;
+    }
+    if (g_set_mode_rolls_back)
+    {
+        return DisplaySetModeResult::kRecoveredPrior;
     }
     g_old_frame_on_screen = g_old_frame_on_screen || width != g_fb_w || height != g_fb_h;
     g_fb_w = width;
@@ -1038,6 +1043,7 @@ void ResetAll()
     g_fb_w = 1280;
     g_fb_h = 800;
     g_set_mode_fails = false;
+    g_set_mode_rolls_back = false;
     g_set_mode_calls = 0;
     g_last_toast.clear();
     g_toast_expire_tick = 0;
@@ -1806,6 +1812,38 @@ void TestAMouseApplyPaintsAtOnce()
     ApplyMode(kMode1024);
     EXPECT_EQ(g_fb_w, 1280u);
     EXPECT_EQ(g_black_presents, 0u);
+
+    // One the display refused and took back: the size is the old one, but the
+    // device cleared its memory on the way. The picture is painted again now,
+    // by the packet that applied and by the task that tried the return.
+    ResetAll();
+    st::SelectMode(kMode1024);
+    g_set_mode_rolls_back = true;
+    (void)st::ClickAction();
+    EXPECT_EQ(g_fb_w, 1280u);
+    EXPECT_FALSE(st::TrialPending());
+    core::MouseReaderEndOfPacket();
+    EXPECT_EQ(g_desktop_composes, 1u);
+    core::MouseReaderEndOfPacket();
+    EXPECT_EQ(g_desktop_composes, 1u);
+
+    for (const bool gate : {false, true})
+    {
+        ResetAll();
+        ApplyMode(kMode1024);
+        WinTimerPass();
+        g_set_mode_rolls_back = true;
+        g_login_gate_up = gate;
+        g_desktop_composes = 0;
+        Advance(1000);
+        WinTimerPass();
+        EXPECT_EQ(g_fb_w, 1024u);
+        EXPECT_FALSE(st::TrialPending());
+        EXPECT_EQ(g_desktop_composes, gate ? 0u : 1u);
+        EXPECT_EQ(g_login_repaints, gate ? 1u : 0u);
+        WinTimerPass();
+        EXPECT_EQ(g_desktop_composes + g_login_repaints, 1u);
+    }
 }
 
 // r2-4, r2-6, r2-7: the keep line. Its ink was the surface's warning colour

@@ -1,0 +1,157 @@
+// tests/host/test_bochs_vbe_clear.cpp
+//
+// What a register sequence of the Bochs VBE driver does to the video memory.
+// Runs the real VbeSetMode, VbeSetEnabled and VbeQuery (extracted from
+// kernel/drivers/gpu/bochs_vbe.cpp) against a model of the controller: it
+// clears the visible part of the video memory when the ENABLED bit goes from
+// 0 to 1 without NOCLEARMEM, as the Bochs and QEMU devices do.
+//
+// A mode switch must leave black, because the old picture at the new pitch is
+// a screen of sheared stripes until the next compose. Everything else that
+// touches the same register (DPMS off and on, the capability query) must
+// leave the picture alone. Whoever clears the memory also tells the
+// compositor that the frame it presented last is gone.
+
+#include "host_test_helper.h"
+
+#include "drivers/gpu/bochs_vbe.h"
+
+#include <algorithm>
+#include <vector>
+
+using duetos::u16;
+using duetos::u32;
+
+namespace
+{
+
+constexpr u16 kMaxX = 2560;
+constexpr u16 kMaxY = 1600;
+
+struct Controller
+{
+    u16 index = 0;
+    u16 regs[10] = {0xB0C5, 1280, 800, 32, 0x41, 0, 1280, 800, 0, 0};
+    std::vector<u32> vram = std::vector<u32>(static_cast<size_t>(kMaxX) * kMaxY, 0x00ABCDEFu);
+    u32 clears = 0;
+};
+Controller g_dev;
+u32 g_snapshot_drops = 0;
+
+bool VisibleIsBlack()
+{
+    const size_t pixels = static_cast<size_t>(g_dev.regs[1]) * g_dev.regs[2];
+    return std::all_of(g_dev.vram.begin(), g_dev.vram.begin() + static_cast<std::ptrdiff_t>(pixels),
+                       [](u32 px) { return px == 0u; });
+}
+bool PictureIsIntact()
+{
+    return std::all_of(g_dev.vram.begin(), g_dev.vram.end(), [](u32 px) { return px == 0x00ABCDEFu; });
+}
+
+} // namespace
+
+namespace duetos::arch
+{
+void Outw(u16 port, u16 value)
+{
+    if (port == 0x01CE)
+    {
+        g_dev.index = value;
+        return;
+    }
+    EXPECT_EQ(port, 0x01CF);
+    constexpr u16 kEnable = 4;
+    if (g_dev.index == kEnable && (value & 0x01) != 0 && (g_dev.regs[kEnable] & 0x01) == 0 && (value & 0x80) == 0)
+    {
+        const size_t pixels = static_cast<size_t>(g_dev.regs[1]) * g_dev.regs[2];
+        std::fill_n(g_dev.vram.begin(), pixels, 0u);
+        ++g_dev.clears;
+    }
+    if (g_dev.index == 1)
+        value = std::min(value, kMaxX);
+    if (g_dev.index == 2)
+        value = std::min(value, kMaxY);
+    if (g_dev.index != 0 && g_dev.index < 10)
+        g_dev.regs[g_dev.index] = value;
+}
+u16 Inw(u16)
+{
+    const bool caps = (g_dev.regs[4] & 0x02) != 0;
+    if (caps && g_dev.index == 1)
+        return kMaxX;
+    if (caps && g_dev.index == 2)
+        return kMaxY;
+    return g_dev.index < 10 ? g_dev.regs[g_dev.index] : 0;
+}
+void SerialWrite(const char*) {}
+void SerialWriteHex(duetos::u64) {}
+} // namespace duetos::arch
+
+namespace duetos::drivers::video
+{
+void FramebufferDropSnapshot()
+{
+    ++g_snapshot_drops;
+}
+} // namespace duetos::drivers::video
+
+namespace duetos::drivers::gpu
+{
+namespace
+{
+#include "bvc_registers.inc"
+} // namespace
+#include "bvc_query.inc"
+#include "bvc_set_mode.inc"
+#include "bvc_set_enabled.inc"
+} // namespace duetos::drivers::gpu
+
+using namespace duetos::drivers::gpu;
+
+int main()
+{
+    // A switch, smaller and larger, and back.
+    const u16 modes[][2] = {{800, 600}, {1920, 1080}, {1280, 800}, {kMaxX, kMaxY}};
+    for (const auto& mode : modes)
+    {
+        std::fill(g_dev.vram.begin(), g_dev.vram.end(), 0x00ABCDEFu);
+        g_snapshot_drops = 0;
+        EXPECT_TRUE(VbeSetMode(mode[0], mode[1], 32));
+        EXPECT_EQ(g_dev.regs[1], mode[0]);
+        EXPECT_EQ(g_dev.regs[2], mode[1]);
+        EXPECT_EQ(g_dev.regs[4] & 0x41, 0x41); // on, with the linear framebuffer
+        EXPECT_TRUE(VisibleIsBlack());
+        EXPECT_TRUE(g_snapshot_drops >= 1u);
+    }
+
+    // Blank and wake (DPMS), and the capability query, keep the picture.
+    std::fill(g_dev.vram.begin(), g_dev.vram.end(), 0x00ABCDEFu);
+    g_dev.clears = 0;
+    EXPECT_TRUE(VbeSetEnabled(false));
+    EXPECT_TRUE(VbeSetEnabled(true));
+    EXPECT_TRUE(PictureIsIntact());
+    const VbeCaps caps = VbeQuery();
+    EXPECT_TRUE(caps.present && caps.enabled);
+    EXPECT_EQ(caps.max_xres, kMaxX);
+    EXPECT_EQ(caps.cur_xres, kMaxX);
+    EXPECT_TRUE(PictureIsIntact());
+    EXPECT_TRUE(VbeSetEnabled(false));
+    EXPECT_TRUE(VbeSetEnabled(true));
+    EXPECT_TRUE(PictureIsIntact());
+    EXPECT_EQ(g_dev.clears, 0u);
+
+    // A mode the controller clips is refused. The memory was cleared by then,
+    // so the compositor must know (the rollback programs the old mode again).
+    g_snapshot_drops = 0;
+    EXPECT_FALSE(VbeSetMode(kMaxX + 1, 600, 32));
+    EXPECT_TRUE(g_snapshot_drops >= 1u);
+
+    // Another device behind the ports: nothing is written.
+    g_dev.regs[0] = 0xFFFF;
+    std::fill(g_dev.vram.begin(), g_dev.vram.end(), 0x00ABCDEFu);
+    EXPECT_FALSE(VbeSetMode(800, 600, 32));
+    EXPECT_TRUE(PictureIsIntact());
+
+    return duetos_host_test::finish_main("bochs_vbe_clear");
+}
