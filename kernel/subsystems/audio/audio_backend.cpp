@@ -1211,8 +1211,7 @@ duetos::u32 ReadCapturePcmS16Stereo(duetos::u64 owner_pid, duetos::i16* out_samp
     {
         (void)WithCaptureRingLocked(
             /*sync_for_cpu=*/running,
-            [&](duetos::i16* src)
-            {
+            [&](duetos::i16* src) {
                 frames = CaptureReaderRead(&g_cap_readers.slots[reader_id], &g_cap_ring, src, out_samples, max_frames);
             });
     }
