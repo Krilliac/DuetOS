@@ -58,8 +58,8 @@ per-process cwd — every path is root-relative. `..` is rejected
 outright.
 
 The boot-time VFS self-test asserts that a sandbox root cannot
-resolve `/etc/version` (named "JAIL BROKEN" in the panic). Boot halts
-on regression.
+resolve `/etc/version`. On a regression it prints `[fs/vfs-selftest] FAIL ...`
+and boot halts in a panic.
 
 Files: `kernel/fs/{ramfs,vfs}.{h,cpp}`. See
 [VFS](../filesystem/VFS.md).

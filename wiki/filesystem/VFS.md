@@ -39,8 +39,8 @@ whose root is embedded inside a larger tree).
 
 A process with `CapSetEmpty` and a one-file ramfs subtree as its root
 cannot name `/etc/version` even if the global VFS contains it. The
-boot-time VFS self-test asserts this (`"JAIL BROKEN"` in the panic if
-it regresses).
+boot-time VFS self-test asserts this (on a regression it prints
+`[fs/vfs-selftest] FAIL ...` and panics).
 
 Non-ramfs per-process namespace roots and global root pivoting are live
 (`ProcessSetVfsRoot`, `VfsResolveFromNode`, `VfsResolveForProcess`,

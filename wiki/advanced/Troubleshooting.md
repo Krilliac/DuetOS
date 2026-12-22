@@ -43,8 +43,9 @@ for the install line and the rules on when to install.
 ### "no module named X" / Rust toolchain missing
 
 Rust subsystems are gated on `rust-toolchain.toml`. The host needs
-`rustup` with the version pinned in that file. Until a Rust subsystem
-actually ships, this is informational.
+`rustup` with the version pinned in that file. The kernel links Rust crates, so
+the toolchain pinned in `rust-toolchain.toml` (with `rust-src`) is required to
+build.
 
 ## Boot Failures
 
@@ -63,9 +64,9 @@ Kernel heap regression. Typical causes:
   pointer; check the caller, not the allocator.
 - `KFree on chunk with corrupt size` — almost always a double-free.
   `KernelHeapStatsRead()` reports `g_alloc_count` vs `g_free_count`.
-- Heap self-test passes but later subsystem panics inside `KMalloc` —
-  likely an SMP locking issue once that lands. Today the heap is
-  single-CPU only.
+- Heap self-test passes but a later subsystem panics inside `KMalloc` — the
+  heap is SMP-safe (`g_kheap_lock`); look for a use-after-free or a corrupt
+  chunk instead.
 
 ### `[mm] paging self-test FAIL`
 
@@ -82,7 +83,7 @@ Classic EOI-after-Schedule bug in the IRQ dispatcher. The order must
 be: `handler() -> LapicEoi() -> Schedule()`. See
 [Scheduler > EOI-then-Schedule Ordering](../kernel/Scheduler.md#eoi-then-schedule-ordering-critical).
 
-### "JAIL BROKEN" panic
+### `[fs/vfs-selftest] FAIL ...` then panic "VfsSelfTest assertion failed"
 
 The boot-time VFS self-test asserts that a sandbox root cannot
 resolve `/etc/version`. If you see this, a path-walker change broke
@@ -90,18 +91,17 @@ the per-process root jail. See [Sandboxing](../security/Sandboxing.md).
 
 ### Live boot succeeds, but the screenshot is blank / wrong theme
 
-Increase `DUETOS_SETTLE` (default 5s) in
+Increase `DUETOS_SETTLE` (default 6 s) in
 `tools/qemu/screenshot-theme.sh`. The framebuffer may not be flushed
 yet when the snapshot fires.
 
 ## PE / Win32 Failures
 
-### `[ring3] pe reject name="..." reason=ImportsPresent`
+### `[win32-miss]` lines, or a 32-bit program exits with `0xDEAD0042`
 
-Pre-stage-2 loader rejected the PE because it had imports the loader
-couldn't resolve. Stage 2 closed this — if you see it now, the PE is
-importing a DLL that's not in the preload set, or an export the DLL
-doesn't have.
+The PE called an import DuetOS does not export. In a 64-bit PE the call logs
+`[win32-miss]` and returns 0; in a 32-bit PE it ends the process with
+`0xDEAD0042`. A missing data import reads as zero.
 
 Run `inspect arm` in the kernel shell, then spawn the PE; the report
 will list every imported `(dll, func)` pair.
@@ -120,8 +120,8 @@ implement the read-only fallback (for sandboxed binaries).
 - Check the netif came up: `ifconfig` in the kernel shell.
 - Check the DHCP client started: log line `[dhcp] DISCOVER sent`
   should appear within 1s of net stack init.
-- For QEMU, ensure `-netdev user,model=e1000` is in the command line
-  (the smoke harness sets this).
+- For QEMU, ensure `-netdev user,id=net0 -device e1000e,netdev=net0` is in the
+  command line (`tools/qemu/run.sh` sets this).
 
 ## Wiki Tooling Failures
 
