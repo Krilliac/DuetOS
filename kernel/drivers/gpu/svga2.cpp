@@ -19,9 +19,11 @@ namespace duetos::drivers::gpu
 {
 
 #if defined(DUETOS_HOST_TEST)
-// The host test supplies the two ports; the instructions fault in ring 3.
+// The host test supplies the ports; the instructions fault in ring 3.
 u32 Svga2HostIn32(u16 port);
 void Svga2HostOut32(u16 port, u32 value);
+u8 Svga2HostIn8(u16 port);
+void Svga2HostOut8(u16 port, u8 value);
 #endif
 
 namespace
@@ -97,6 +99,8 @@ struct Svga2State
     u32 fifo_next;
     bool host_stalled; // the last drain gave up; do not wait again until there is room
     bool owe_full;     // presents were lost: the next one sends the whole screen
+    bool unsettled;    // the mode registers were written: see SettleAfterModeSet
+    bool probe_queued; // an update went in since, and no SYNC pulled it out
 
     u32 width;
     u32 height;
@@ -143,6 +147,23 @@ void WriteReg(u32 index, u32 value)
     Out32(static_cast<u16>(g_svga.io_base + kValuePort), value);
 }
 
+// Blank or show the adapter's VGA half through the attribute controller's
+// palette-address-source bit. The status read makes the next write to the
+// shared port an index write.
+void SetVgaScreen(bool on)
+{
+    constexpr u16 kVgaStatus1 = 0x3DA;
+    constexpr u16 kVgaAttribute = 0x3C0;
+    const u8 index = on ? 0x20 : 0x00;
+#if defined(DUETOS_HOST_TEST)
+    (void)Svga2HostIn8(kVgaStatus1);
+    Svga2HostOut8(kVgaAttribute, index);
+#else
+    (void)::duetos::arch::Inb(kVgaStatus1);
+    ::duetos::arch::Outb(kVgaAttribute, index);
+#endif
+}
+
 // ---- Command FIFO -----------------------------------------------------
 
 // (Re)start an empty FIFO. "Setting SVGA_REG_CONFIG_DONE to 0 will stop the
@@ -187,6 +208,7 @@ void FifoRing()
 // within kDrainReads.
 bool FifoDrain()
 {
+    g_svga.probe_queued = false; // read because of the SYNC, not by a refresh
     WriteReg(kRegSync, 1);
     for (u32 i = 0; i < kDrainReads; ++i)
     {
@@ -261,8 +283,24 @@ bool QueueUpdate(u32 x, u32 y, u32 w, u32 h)
     FifoPut(w);
     FifoPut(h);
     ++g_svga.updates;
+    g_svga.probe_queued = true;
     FifoRing();
     return true;
+}
+
+// QEMU throws away the updates it has read when it first refreshes its
+// window after a write to a mode register, and keeps the window's old pixels
+// if the size did not change (seen live: a wake from DPMS stayed wrong until
+// something moved). It reads the FIFO on each refresh, so once an update
+// queued after the write is gone, a refresh has happened: send the whole
+// screen again. On a device without the habit that is one extra command.
+void SettleAfterModeSet()
+{
+    u32 pending = 0;
+    if (!g_svga.unsettled || !g_svga.probe_queued || !FifoPending(&pending) || pending != 0)
+        return;
+    g_svga.unsettled = false;
+    g_svga.owe_full = true;
 }
 
 // Present hook: runs once per damage rectangle under CompositorLock.
@@ -280,6 +318,7 @@ void PresentHook(const ::duetos::drivers::video::DamageRect& damage)
     }
     if (damage.x >= g_svga.width || damage.y >= g_svga.height || damage.w == 0 || damage.h == 0)
         return;
+    SettleAfterModeSet();
     const u32 room_w = g_svga.width - damage.x;
     const u32 room_h = g_svga.height - damage.y;
     (void)QueueUpdate(damage.x, damage.y, damage.w < room_w ? damage.w : room_w, damage.h < room_h ? damage.h : room_h);
@@ -307,6 +346,8 @@ bool ProgramMode(u32 width, u32 height)
     WriteReg(kRegHeight, height);
     WriteReg(kRegBitsPerPixel, 32);
     WriteReg(kRegEnable, 1);
+    g_svga.unsettled = true;
+    g_svga.probe_queued = false;
 
     if (ReadReg(kRegWidth) != width || ReadReg(kRegHeight) != height || ReadReg(kRegBitsPerPixel) != 32)
         return false;
@@ -331,14 +372,20 @@ bool ProgramMode(u32 width, u32 height)
     return true;
 }
 
+// Is the CPU framebuffer mapped over exactly the programmed mode?
+bool FramebufferMatchesMode(const ::duetos::drivers::video::FramebufferInfo& fb)
+{
+    return fb.phys == g_svga.bar1_phys + g_svga.fb_offset && fb.width == g_svga.width && fb.height == g_svga.height &&
+           fb.pitch == g_svga.pitch && fb.bpp == 32;
+}
+
 // Point the CPU framebuffer at the programmed mode. Leaves a framebuffer
 // alone that is there already.
 bool BindFramebuffer()
 {
     const u64 phys = g_svga.bar1_phys + g_svga.fb_offset;
     const auto fb = ::duetos::drivers::video::FramebufferGet();
-    if (fb.phys == phys && fb.width == g_svga.width && fb.height == g_svga.height && fb.pitch == g_svga.pitch &&
-        fb.bpp == 32)
+    if (FramebufferMatchesMode(fb))
         return true;
     if (!::duetos::drivers::video::FramebufferRebind(phys, g_svga.width, g_svga.height, g_svga.pitch, 32))
         return false;
@@ -504,6 +551,9 @@ bool Svga2BringUp(pci::DeviceAddress addr)
 void Svga2Shutdown()
 {
     GpuDomainScope domain;
+    // The VGA half is all that is left if the next bring-up fails.
+    if (domain.Held() && Svga2Ready() && !g_svga.enabled)
+        SetVgaScreen(true);
     // Cleared even without the lock: a caller that gave up waiting must not
     // leave the display advertised.
     __atomic_store_n(&g_ready, false, __ATOMIC_RELEASE);
@@ -601,25 +651,48 @@ bool Svga2SetEnabled(bool enable)
         return true;
     if (!enable)
     {
-        // "To disable SVGA, set SVGA_REG_ENABLE to 0." The adapter falls
-        // back to its VGA half, which has nothing of the desktop to show.
+        // "To disable SVGA, set SVGA_REG_ENABLE to 0." That hands the screen
+        // to the VGA half, which would decode the desktop as VGA memory, so
+        // it is blanked first.
+        SetVgaScreen(false);
         WriteReg(kRegEnable, 0);
+        if (ReadReg(kRegEnable) != 0)
+        {
+            SetVgaScreen(true);
+            return false;
+        }
         g_svga.enabled = false;
         g_svga.owe_full = true;
-        return ReadReg(kRegEnable) == 0;
+        return true;
     }
     const u32 pitch = g_svga.pitch;
     const u32 offset = g_svga.fb_offset;
-    if (!ProgramMode(g_svga.width, g_svga.height))
-        return false;
-    if (g_svga.pitch != pitch || g_svga.fb_offset != offset)
+    if (!ProgramMode(g_svga.width, g_svga.height) || g_svga.pitch != pitch || g_svga.fb_offset != offset)
     {
-        // Not CompositorLock context for certain, so no re-bind here.
-        KLOG_WARN("drivers/gpu/svga2", "layout changed across DPMS; run a mode switch to repair the picture");
+        // Stay dark. A new layout needs a re-bind, which needs
+        // CompositorLock; a mode switch does that.
+        KLOG_WARN("drivers/gpu/svga2", "the mode did not come back after DPMS; screen stays off");
+        WriteReg(kRegEnable, 0);
+        g_svga.enabled = false;
+        g_svga.pitch = pitch;
+        g_svga.fb_offset = offset;
         return false;
     }
+    SetVgaScreen(true);
     (void)QueueUpdate(0, 0, g_svga.width, g_svga.height);
     return true;
+}
+
+void Svga2Poll()
+{
+    if (!Svga2Ready())
+        return;
+    GpuDomainScope domain;
+    if (!domain.Held() || !Svga2Ready() || !g_svga.enabled || !g_svga.unsettled)
+        return;
+    SettleAfterModeSet();
+    if (!g_svga.unsettled || !g_svga.probe_queued)
+        (void)QueueUpdate(0, 0, g_svga.width, g_svga.height);
 }
 
 } // namespace duetos::drivers::gpu

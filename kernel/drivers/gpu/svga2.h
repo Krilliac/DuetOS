@@ -87,6 +87,7 @@ inline bool Svga2SetEnabled(bool)
 {
     return false;
 }
+inline void Svga2Poll() {}
 
 #else
 
@@ -119,9 +120,14 @@ DisplaySetModeResult Svga2ApplyMode(u32 width, u32 height, bool* out_changed);
 /// True iff this adapter runs the display. The caller holds CompositorLock.
 bool Svga2ResyncFramebuffer();
 
-/// DPMS: stop (false) or resume (true) scanout. Resuming programs the mode
-/// again and sends the whole screen.
+/// DPMS: blank the screen (false), or program the mode again and send the
+/// whole screen (true). False when the device refused; the screen is then
+/// as it was.
 bool Svga2SetEnabled(bool enable);
+
+/// Finish a mode switch or a wake on a host that dropped the first updates.
+/// The ui-ticker calls it; a flag test when there is nothing to do.
+void Svga2Poll();
 
 #endif
 

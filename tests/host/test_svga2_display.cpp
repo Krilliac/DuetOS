@@ -27,6 +27,7 @@
 #include "drivers/gpu/intel_gpu.h"
 #include "drivers/gpu/modeset.h"
 #include "drivers/gpu/nvidia_gpu.h"
+#include "drivers/gpu/svga2.h"
 #include "drivers/gpu/virtio_gpu.h"
 #include "drivers/pci/pci.h"
 #include "drivers/video/framebuffer.h"
@@ -117,11 +118,41 @@ struct FakeSvga
     bool bad_command = false;
 
     // Video memory, and whether the host's window shows anything but black.
-    // The window follows the updates, not the memory. With ENABLE at 0 the
-    // VGA half decodes the same memory as nonsense (seen live under QEMU).
+    // The window follows the updates, not the memory. With ENABLE at 0 it
+    // shows the VGA half, which decodes the same memory as nonsense unless
+    // the attribute controller blanks it. Both seen live under QEMU.
     std::vector<u32> memory = std::vector<u32>(4u * 1024u * 1024u, 0x00336699u);
     bool window_lit = true;
-    bool Lit() const { return enable == 0u || window_lit; }
+    u32 window_w = 1280u, window_h = 800u;
+    std::vector<Update> read; // since the last refresh
+    bool invalidated = false; // a mode register was written since then
+    bool vga_on = true;
+    bool attribute_index = false; // the next write to 0x3C0 is an index
+    bool refuse_disable = false;
+
+    // One refresh of the host's window.
+    void Refresh()
+    {
+        if (enable == 0u)
+        {
+            window_lit = vga_on;
+            return;
+        }
+        Process();
+        if (window_w != width || window_h != height)
+        {
+            window_w = width;
+            window_h = height;
+            Show(Update{0u, 0u, width, height}); // a new window starts from the memory
+        }
+        else if (!invalidated)
+        {
+            for (const Update& u : read)
+                Show(u);
+        }
+        read.clear();
+        invalidated = false;
+    }
     void Show(const Update& u)
     {
         const u64 pitch_px = (width * 4u + pitch_pad) / 4u;
@@ -173,7 +204,7 @@ struct FakeSvga
             u.w = take();
             u.h = take();
             updates.push_back(u);
-            Show(u);
+            read.push_back(u);
             fifo[3] = stop;
         }
     }
@@ -234,6 +265,7 @@ struct FakeSvga
     void Write(u32 v)
     {
         writes.emplace_back(index, v);
+        invalidated = invalidated || index == kEnable || index == kWidth || index == kHeight;
         switch (index)
         {
         case kId:
@@ -241,7 +273,8 @@ struct FakeSvga
                 id = v;
             break;
         case kEnable:
-            enable = v;
+            if (v != 0u || !refuse_disable)
+                enable = v;
             break;
         case kWidth:
             if (v <= max_w)
@@ -293,7 +326,6 @@ struct World
     u32 rebinds = 0u;
     u32 fail_rebinds = 0u; // the next N rebinds fail
     u32 drops = 0u;
-    u32 snapshot_drops = 0u;   // the next compose repaints everything
     std::vector<u32> port_ios; // every port touched
 };
 
@@ -307,7 +339,6 @@ void Reset()
     gpu::DisplayResetTopology();
     gpu::SetSafeMode(false);
     g_w = World{};
-    g_w.fb.virt = g_w.dev.memory.data();
     g_w.fb.phys = kVramPhys;
     g_w.fb.width = 1280u;
     g_w.fb.height = 800u;
@@ -334,7 +365,12 @@ void Present(u32 x, u32 y, u32 w, u32 h)
 void Boot()
 {
     gpu::GpuInit();
-    g_w.dev.Process();
+    // Two ticks, each followed by a refresh, finish the takeover.
+    for (u32 i = 0u; i < 2u; ++i)
+    {
+        gpu::Svga2Poll();
+        g_w.dev.Refresh();
+    }
     g_w.dev.updates.clear();
     g_w.dev.writes.clear();
     g_w.dev.syncs = 0u;
@@ -639,56 +675,79 @@ void TestSetModeRefusalsAndRollback()
     EXPECT_EQ(g_w.fb.width, 1280u);
 }
 
-// What a compose with a dropped snapshot does: every pixel, then its damage.
-void Compose(u32 x, u32 y, u32 w, u32 h)
-{
-    std::fill(g_w.dev.memory.begin(), g_w.dev.memory.end(), 0x00336699u);
-    Present(x, y, w, h);
-}
-
 void TestDpms()
 {
     Reset();
     Boot();
-    EXPECT_TRUE(g_w.dev.Lit());
+    EXPECT_TRUE(g_w.dev.window_lit);
     EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::Off));
-    g_w.dev.Process();
-    EXPECT_FALSE(g_w.dev.Lit());
-    Compose(0u, 0u, 10u, 10u); // drawn while dark
-    g_w.dev.Process();
-    EXPECT_FALSE(g_w.dev.Lit());
+    g_w.dev.Refresh();
+    EXPECT_FALSE(g_w.dev.window_lit);
+    Present(0u, 0u, 10u, 10u); // drawn while dark
+    gpu::Svga2Poll();
+    g_w.dev.Refresh();
+    EXPECT_FALSE(g_w.dev.window_lit);
 
     // A mode switch in the dark must not light the screen, applied or not.
     EXPECT_TRUE(gpu::DisplaySetModeDetailed(1024u, 768u) == gpu::DisplaySetModeResult::kApplied);
-    g_w.dev.Process();
-    EXPECT_FALSE(g_w.dev.Lit());
+    g_w.dev.Refresh();
+    EXPECT_FALSE(g_w.dev.window_lit);
     g_w.fail_rebinds = 1u;
     EXPECT_TRUE(gpu::DisplaySetModeDetailed(800u, 600u) == gpu::DisplaySetModeResult::kRecoveredPrior);
-    g_w.dev.Process();
-    EXPECT_FALSE(g_w.dev.Lit());
+    g_w.dev.Refresh();
+    EXPECT_FALSE(g_w.dev.window_lit);
     EXPECT_TRUE(gpu::DpmsGet() == gpu::DpmsState::Off);
 
-    // Waking asks for a full repaint, and whatever the first damage is, the
-    // host gets the whole screen.
     g_w.dev.updates.clear();
-    g_w.snapshot_drops = 0u;
     EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::On));
-    EXPECT_EQ(g_w.snapshot_drops, 1u);
+    EXPECT_EQ(g_w.dev.enable, 1u);
     EXPECT_EQ(g_w.dev.width, 1024u);
-    Compose(5u, 5u, 10u, 10u);
-    g_w.dev.Process();
-    EXPECT_TRUE(g_w.dev.Lit());
-    EXPECT_FALSE(g_w.dev.updates.empty());
+    EXPECT_TRUE(g_w.dev.vga_on);
+    g_w.dev.Refresh();
+    EXPECT_FALSE(g_w.dev.updates.empty()); // sent without waiting for damage
     if (!g_w.dev.updates.empty())
         EXPECT_TRUE((g_w.dev.updates.back() == Update{0u, 0u, 1024u, 768u}));
+}
 
-    // A host that does not take the black frame leaves the screen lit, so
-    // the bookkeeper must not say Off.
-    g_w.dev.host_stuck = true;
-    for (u32 i = 0u; i < 8000u; ++i)
-        Present(1u, 1u, 2u, 2u);
+// The window keeps its size across a blank, so the first refresh after the
+// wake loses the update. The picture comes back all the same, idle or not.
+void TestWakeSurvivesTheDroppedUpdate()
+{
+    for (const bool idle : {true, false})
+    {
+        Reset();
+        Boot();
+        EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::Off));
+        g_w.dev.Refresh();
+        EXPECT_FALSE(g_w.dev.window_lit);
+        EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::On));
+        gpu::Svga2Poll(); // before any refresh: the queued update is still there
+        g_w.dev.Refresh();
+        EXPECT_FALSE(g_w.dev.window_lit); // the model does lose it
+        g_w.dev.updates.clear();
+        if (idle)
+            gpu::Svga2Poll();
+        else
+            Present(3u, 3u, 4u, 4u);
+        g_w.dev.Refresh();
+        EXPECT_TRUE(g_w.dev.window_lit);
+        EXPECT_EQ(g_w.dev.updates.size(), std::size_t{1});
+        if (!g_w.dev.updates.empty())
+            EXPECT_TRUE((g_w.dev.updates.back() == Update{0u, 0u, 1280u, 800u}));
+
+        // Settled: from here on only damage is sent.
+        g_w.dev.updates.clear();
+        gpu::Svga2Poll();
+        g_w.dev.Refresh();
+        EXPECT_TRUE(g_w.dev.updates.empty());
+    }
+
+    // A device that will not switch off keeps showing the desktop, and the
+    // bookkeeper says so.
+    g_w.dev.refuse_disable = true;
     EXPECT_FALSE(gpu::DpmsSetState(gpu::DpmsState::Off));
     EXPECT_TRUE(gpu::DpmsGet() == gpu::DpmsState::On);
+    EXPECT_TRUE(g_w.dev.vga_on);
 }
 
 void TestDriverRestarts()
@@ -833,7 +892,6 @@ bool FramebufferRebind(u64 phys, u32 width, u32 height, u32 pitch, u8 bpp)
         --g_w.fail_rebinds;
         return false;
     }
-    g_w.fb.virt = g_w.dev.memory.data() + (phys - kVramPhys) / 4u;
     g_w.fb.phys = phys;
     g_w.fb.width = width;
     g_w.fb.height = height;
@@ -853,10 +911,6 @@ void FramebufferDropComposeBuffers()
 {
     ++g_w.drops;
 }
-void FramebufferDropSnapshot()
-{
-    ++g_w.snapshot_drops;
-}
 void FramebufferSetPresentHook(FramebufferPresentFn fn)
 {
     g_w.hook = fn;
@@ -868,6 +922,21 @@ namespace duetos::drivers::gpu
 // The driver's port I/O seam (svga2.cpp, DUETOS_HOST_TEST).
 u32 Svga2HostIn32(u16 port);
 void Svga2HostOut32(u16 port, u32 value);
+u8 Svga2HostIn8(u16 port);
+void Svga2HostOut8(u16 port, u8 value);
+u8 Svga2HostIn8(u16 port)
+{
+    EXPECT_EQ(static_cast<u32>(port), 0x3DAu);
+    g_w.dev.attribute_index = true;
+    return 0u;
+}
+void Svga2HostOut8(u16 port, u8 value)
+{
+    EXPECT_EQ(static_cast<u32>(port), 0x3C0u);
+    if (g_w.dev.attribute_index)
+        g_w.dev.vga_on = (value & 0x20u) != 0u;
+    g_w.dev.attribute_index = !g_w.dev.attribute_index;
+}
 u32 Svga2HostIn32(u16 port)
 {
     g_w.port_ios.push_back(port);
@@ -995,6 +1064,7 @@ int main()
     TestIoDecodeIsTurnedOn();
     TestSetModeRefusalsAndRollback();
     TestDpms();
+    TestWakeSurvivesTheDroppedUpdate();
     TestDriverRestarts();
     return ::duetos_host_test::finish_main("svga2_display");
 }
