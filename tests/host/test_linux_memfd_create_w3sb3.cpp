@@ -17,10 +17,14 @@
 
 #include "host_test_helper.h"
 
+#include "arch/x86_64/serial.h"
+#include "ipc/kfile.h"
+#include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "proc/process.h"
 #include "subsystems/linux/memfd_seal_rules.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "sync/spinlock.h"
@@ -28,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace
 {
@@ -54,8 +59,55 @@ constexpr duetos::mm::PhysAddr kFakeFrameBase = 0x100000;
 alignas(4096) u8 g_frame_bytes[kFakeFrames][4096];
 bool g_frame_used[kFakeFrames] = {};
 u32 g_reap_calls = 0;
+std::string g_log; // every byte sent to COM1 or to the kernel log
+duetos::core::Process g_proc{};
+duetos::ipc::KFile g_kfile{};
+duetos::u8 g_bound_state = 0;
 
 } // namespace
+
+namespace duetos::arch
+{
+void SerialWrite(const char* s)
+{
+    g_log += s;
+}
+void SerialWriteHex(u64)
+{
+    g_log += "<hex>";
+}
+} // namespace duetos::arch
+
+namespace duetos::core
+{
+Process* CurrentProcess()
+{
+    return &g_proc;
+}
+void LogWith2Values(LogLevel, const char*, const char* message, const char*, u64, const char*, u64)
+{
+    g_log += message;
+}
+bool LinuxFdPrepare(LinuxFdPrepared*, const Process::LinuxFd& payload, ipc::KObject*, u32)
+{
+    g_bound_state = payload.state;
+    return true;
+}
+void LinuxFdPreparedRelease(LinuxFdPrepared*) {}
+i32 LinuxFdBindLowest(Process*, u32 lo, LinuxFdPrepared*, bool, LinuxFdAcquired*)
+{
+    return static_cast<i32>(lo);
+}
+} // namespace duetos::core
+
+namespace duetos::ipc
+{
+core::Result<KFile*> KFileCreate(KFileKind, u32, KFilePoolRelease, void*, u32)
+{
+    return core::Result<KFile*>(&g_kfile);
+}
+void KObjectRelease(KObject*) {}
+} // namespace duetos::ipc
 
 namespace duetos::sync
 {
@@ -149,6 +201,19 @@ void MemfdReapExitedOwners()
 #include "lmc_memfd_copy_user_name.inc"
 #include "lmc_memfd_alloc.inc"
 } // namespace
+void MemfdRelease(u32 idx)
+{
+    g_memfd_pool[idx].in_use = false;
+}
+void MemfdAllowSealing(u32) {}
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsign-conversion" // the hosted build is stricter than the kernel's
+#endif
+#include "lmc_do_memfd_create.inc"
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 } // namespace duetos::subsystems::linux::internal
 
 namespace
@@ -221,6 +286,16 @@ void TestFreshMemfdIsEmpty()
     CHECK(g_reap_calls == 1);
 }
 
+// The name is the caller's bytes. Printed on COM1 it let a program without
+// kCapSerialConsole write its own kernel log lines (LinuxTtySerialWriteAllowed
+// is the rule for every Linux path that sends guest bytes there).
+void TestNameNeverReachesTheLog()
+{
+    CHECK(DoMemfdCreate(reinterpret_cast<u64>("x\n[E] forged"), 0) == 3);
+    CHECK(g_bound_state == 14);
+    CHECK(g_log.find("forged") == std::string::npos);
+}
+
 } // namespace
 
 int main()
@@ -228,6 +303,7 @@ int main()
     TestFlags();
     TestNames();
     TestFreshMemfdIsEmpty();
+    TestNameNeverReachesTheLog();
     if (g_failures != 0)
     {
         std::fprintf(stderr, "test_linux_memfd_create_w3sb3: %d failure(s)\n", g_failures);

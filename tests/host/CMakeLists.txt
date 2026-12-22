@@ -7404,6 +7404,7 @@ target_compile_definitions(test_linux_memfd_create_w3sb3 PRIVATE DUETOS_HOST_TES
 host_kernel_function(linux_memfd_create_w3sb3 subsystems/linux/extra_syscalls.cpp "i64 MemfdCreateFlagsError" lmc_memfd_create_flags_error)
 host_kernel_function(linux_memfd_create_w3sb3 subsystems/linux/extra_syscalls.cpp "i64 MemfdCopyUserName" lmc_memfd_copy_user_name)
 host_kernel_function(linux_memfd_create_w3sb3 subsystems/linux/extra_syscalls.cpp "i32 MemfdAlloc" lmc_memfd_alloc)
+host_kernel_function(linux_memfd_create_w3sb3 subsystems/linux/extra_syscalls.cpp "i64 DoMemfdCreate" lmc_do_memfd_create)
 # w3s-c2: xHCI device lifecycle - XhciPortDetach frees every device DMA page once Disable Slot completes and quarantines them otherwise, a failed Address Device parks the record for the caller's Disable Slot, a HID completion in flight (HidConsumerClaim) holds off the page frees, hub status-change ring paths (S12/S24); class drivers get the exact device token + dma_released before the record resets, btusb detach / token re-check / ACL TX / drain timeout on the real live driver (built without DUETOS_HOST_TEST) (S11). GCC/Clang __atomic builtins, so skipped under cl.exe. usbnet_w3c4 above carries the CDC-ECM / RNDIS side of S11 (its drain-timeout case needs Threads).
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     add_host_test(xhci_lifecycle_w3sc2)
