@@ -325,13 +325,16 @@ class FakeController
         while (!m_stop.load())
         {
             bool worked = StepCommand();
+            // One doorbell, one TD: the driver has one transfer at a time on EP0
+            // and rings after its last TRB. Looking at the ring without a
+            // doorbell could find a SETUP whose other stages are not there yet.
             if (std::atomic_ref<u32>(g_db[kSlot]).exchange(0u) == 1u && m_ep0 != Ep0State::Halted)
             {
                 m_ep0 = Ep0State::Running;
                 worked = true;
+                if (!m_unanswered)
+                    StepControl();
             }
-            while (m_ep0 == Ep0State::Running && !m_unanswered && StepControl())
-                worked = true;
             if (!worked)
                 std::this_thread::yield();
         }
@@ -388,13 +391,12 @@ class FakeController
         return true;
     }
 
-    // Takes one whole control TD off the ring. The driver rings the doorbell
-    // after it has written the last TRB.
-    bool StepControl()
+    // Takes one whole control TD off the ring.
+    void StepControl()
     {
         Trb setup_trb{};
         if (!NextControlTrb(&setup_trb, nullptr))
-            return false;
+            return;
         Setup s{};
         s.type = static_cast<u8>(setup_trb.param_lo);
         s.request = static_cast<u8>(setup_trb.param_lo >> 8);
@@ -409,18 +411,18 @@ class FakeController
         if (answer.kind == Answer::Kind::Silent)
         {
             m_unanswered = true;
-            return true;
+            return;
         }
         Trb stage{};
         u64 stage_phys = 0;
         if (!NextControlTrb(&stage, &stage_phys))
-            return false;
+            return;
         // The first stage after SETUP carries the STALL.
         if (answer.kind == Answer::Kind::Stall)
         {
             m_ep0 = Ep0State::Halted;
             PostEvent(kTrbTypeTransferEvent, stage_phys, kCodeStall << 24);
-            return true;
+            return;
         }
         if (((stage.control >> 10) & 0x3Fu) == kTrbTypeDataStage)
         {
@@ -434,10 +436,9 @@ class FakeController
                     PostEvent(kTrbTypeTransferEvent, stage_phys, (kCompletionCodeShortPacket << 24) | (s.length - n));
             }
             if (!NextControlTrb(&stage, &stage_phys))
-                return false;
+                return;
         }
         PostEvent(kTrbTypeTransferEvent, stage_phys, kCompletionCodeSuccess << 24);
-        return true;
     }
 
     bool NextControlTrb(Trb* out, u64* out_phys)
