@@ -11813,7 +11813,7 @@ endif()
 # g-win-audio: the Win32 audio DLLs (winmm, winmm_32, xaudio2_8, mmdevapi, dsound) against a model of the kernel's
 # playback ring and a fake clock (duet_audio_fake_device.h). Each test compiles the shipping DLL source.
 if(NOT MSVC)
-    foreach(_gwa resampler winmm winmm_32 xaudio2)
+    foreach(_gwa resampler winmm winmm_32 xaudio2 wasapi)
         add_executable(test_gwa_${_gwa} test_gwa_${_gwa}.c)
         target_compile_options(test_gwa_${_gwa} PRIVATE
             -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types

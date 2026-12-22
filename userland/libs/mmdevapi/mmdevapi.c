@@ -16,6 +16,7 @@
 typedef unsigned short wchar_t16;
 typedef long long REFERENCE_TIME;
 
+#ifndef DUETOS_MMDEVAPI_HOST_TEST
 static long long mmdev_audio_info(unsigned long long op)
 {
     long long rv;
@@ -63,6 +64,8 @@ static void mmdev_sleep_ms(unsigned long long ms)
     __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)19 /* SYS_SLEEP_MS */), "D"((long long)ms) : "memory");
     (void)rv;
 }
+
+#endif /* !DUETOS_MMDEVAPI_HOST_TEST */
 
 /* Well-known WASAPI / MMDevice GUIDs */
 static const DxGuid kIID_IClassFactory = {0x00000001, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
