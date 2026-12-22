@@ -349,6 +349,25 @@ extern "C"
         return wfx != (const void*)0;
     }
 
+    /* 1 when the mixer can play this WAVEFORMATEX(TENSIBLE): PCM or IEEE float
+     * with a sample size, channel count and rate it knows. */
+    static inline int duet_audio_format_ok(const void* wfx)
+    {
+        const unsigned char* w = (const unsigned char*)wfx;
+        unsigned int tag = (unsigned int)w[0] | ((unsigned int)w[1] << 8);
+        const unsigned int ch = (unsigned int)w[2] | ((unsigned int)w[3] << 8);
+        const unsigned int rate =
+            (unsigned int)w[4] | ((unsigned int)w[5] << 8) | ((unsigned int)w[6] << 16) | ((unsigned int)w[7] << 24);
+        const unsigned int bits = (unsigned int)w[14] | ((unsigned int)w[15] << 8);
+        if (tag == 0xFFFEu)
+            tag = (unsigned int)w[24] | ((unsigned int)w[25] << 8);
+        if (ch < 1u || ch > DUET_AUDIO_MAX_CHANNELS || rate < 4000u || rate > 192000u)
+            return 0;
+        if (tag == 3u)
+            return bits == 32u;
+        return tag == 1u && (bits == 8u || bits == 16u || bits == 24u || bits == 32u);
+    }
+
     typedef struct DuetAudioMixParams
     {
         unsigned int src_format;

@@ -3,14 +3,16 @@
  *
  * Implements COM activation via DllGetClassObject(CLSID_MMDeviceEnumerator)
  * and ActivateAudioInterfaceAsync, handing out IMMDeviceEnumerator ->
- * IMMDevice -> IAudioClient -> IAudioRenderClient wired directly to the
- * kernel HDA audio backend via SYS_AUDIO_DEVICE_INFO (198) and
- * SYS_AUDIO_WRITE (210).
+ * IMMDevice -> IAudioClient -> IAudioRenderClient. A render client owns an
+ * endpoint buffer in its own format; the engine thread
+ * (common/duet_audio_engine.h) empties the buffers of all started clients
+ * into the kernel's playback ring and signals event-driven clients once per
+ * 10 ms period. Capture reads the kernel's ring on the caller's thread.
  *
  * Build: tools/build/build-stub-dll.sh (base 0x104F0000).
  */
 
-#include "../common/duet_audio_mix.h"
+#include "../common/duet_audio_engine.h"
 #include "../dx_shared.h"
 
 typedef unsigned short wchar_t16;
@@ -23,18 +25,6 @@ static long long mmdev_audio_info(unsigned long long op)
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((long long)198 /* SYS_AUDIO_DEVICE_INFO */), "D"((long long)op)
-                     : "memory");
-    return rv;
-}
-
-static long long mmdev_audio_write(const void* pcm, DWORD byte_len)
-{
-    if (!pcm || byte_len == 0)
-        return 0;
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)210 /* SYS_AUDIO_WRITE */), "D"((long long)pcm), "S"((long long)byte_len)
                      : "memory");
     return rv;
 }
@@ -58,14 +48,25 @@ static unsigned long long mmdev_now_ns(void)
     return (unsigned long long)rv;
 }
 
-static void mmdev_sleep_ms(unsigned long long ms)
+static void mmdev_event_set(void* h)
 {
-    long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)19 /* SYS_SLEEP_MS */), "D"((long long)ms) : "memory");
-    (void)rv;
+    duet_ae_sys_event_set((DuetAePtr)h);
 }
-
 #endif /* !DUETOS_MMDEVAPI_HOST_TEST */
+
+#define AUDCLNT_E_NOT_INITIALIZED ((HRESULT)0x88890001UL)
+#define AUDCLNT_E_ALREADY_INITIALIZED ((HRESULT)0x88890002UL)
+#define AUDCLNT_E_NOT_STOPPED ((HRESULT)0x88890005UL)
+#define AUDCLNT_E_BUFFER_TOO_LARGE ((HRESULT)0x88890006UL)
+#define AUDCLNT_E_OUT_OF_ORDER ((HRESULT)0x88890007UL)
+#define AUDCLNT_E_UNSUPPORTED_FORMAT ((HRESULT)0x88890008UL)
+#define AUDCLNT_E_INVALID_SIZE ((HRESULT)0x88890009UL)
+#define AUDCLNT_E_BUFFER_OPERATION_PENDING ((HRESULT)0x8889000BUL)
+#define AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED ((HRESULT)0x88890011UL)
+#define AUDCLNT_E_EVENTHANDLE_NOT_SET ((HRESULT)0x88890014UL)
+#define AUDCLNT_E_SERVICE_NOT_RUNNING ((HRESULT)0x88890010UL)
+#define AUDCLNT_STREAMFLAGS_EVENTCALLBACK 0x00040000u
+#define AUDCLNT_BUFFERFLAGS_SILENT 0x2u
 
 /* Well-known WASAPI / MMDevice GUIDs */
 static const DxGuid kIID_IClassFactory = {0x00000001, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
@@ -92,9 +93,9 @@ static const DxGuid kIID_IAudioClock = {0xcd63314f, 0x3fba, 0x4a1b, {0x81, 0x2c,
 typedef struct AudioClientImpl AudioClientImpl;
 static ULONG ac_AddRef(AudioClientImpl* self);
 static ULONG ac_Release(AudioClientImpl* self);
-static void ac_advance_clock(AudioClientImpl* ac);
-static void ac_record_submit(AudioClientImpl* ac, UINT num_frames);
-static void ac_pace_after_submit(AudioClientImpl* ac, UINT num_frames);
+static UINT64 ac_position_bytes(AudioClientImpl* ac);
+static HRESULT ac_reserve(AudioClientImpl* ac, UINT num_frames);
+static HRESULT ac_commit(AudioClientImpl* ac, const BYTE* data, UINT num_frames);
 
 typedef struct AudioRenderClientImpl
 {
@@ -102,8 +103,7 @@ typedef struct AudioRenderClientImpl
     ULONG refcount;
     AudioClientImpl* client;
     UINT block_align;
-    UINT buffer_frames;
-    BYTE* staging;
+    BYTE* staging; /* what GetBuffer handed out; copied to the endpoint buffer by ReleaseBuffer */
     UINT staging_bytes;
 } AudioRenderClientImpl;
 
@@ -144,42 +144,31 @@ static HRESULT arc_GetBuffer(AudioRenderClientImpl* self, UINT num_frames, BYTE*
 {
     if (!ppData)
         return DX_E_POINTER;
-    UINT need = num_frames * (self->block_align ? self->block_align : 4u);
-    if (need == 0)
-        need = 4u;
-    if (!self->staging || self->staging_bytes < need)
+    *ppData = NULL;
+    const HRESULT hr = ac_reserve(self->client, num_frames);
+    if (hr != DX_S_OK || num_frames == 0u)
+        return hr;
+    const UINT need = num_frames * self->block_align; /* at most the endpoint buffer's size */
+    if (self->staging_bytes < need)
     {
         if (self->staging)
             dx_heap_free(self->staging);
         self->staging = (BYTE*)dx_heap_alloc(need);
+        self->staging_bytes = self->staging ? need : 0u;
         if (!self->staging)
         {
-            self->staging_bytes = 0;
-            *ppData = NULL;
+            (void)ac_commit(self->client, NULL, 0u);
             return DX_E_OUTOFMEMORY;
         }
-        self->staging_bytes = need;
     }
     dx_memzero(self->staging, need);
     *ppData = self->staging;
     return DX_S_OK;
 }
 
-static void ac_submit_converted(AudioClientImpl* ac, const BYTE* data, UINT num_frames);
-
 static HRESULT arc_ReleaseBuffer(AudioRenderClientImpl* self, UINT num_frames, DWORD flags)
 {
-    ac_record_submit(self->client, num_frames);
-    if ((flags & 2u /* AUDCLNT_BUFFERFLAGS_SILENT */) == 0 && self->staging && num_frames > 0)
-    {
-        UINT align = self->block_align ? self->block_align : 4u;
-        UINT max_frames = self->staging_bytes / align;
-        UINT submit_frames = (num_frames <= max_frames) ? num_frames : max_frames;
-        if (submit_frames > 0u)
-            ac_submit_converted(self->client, self->staging, submit_frames);
-    }
-    ac_pace_after_submit(self->client, num_frames);
-    return DX_S_OK;
+    return ac_commit(self->client, (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0u ? NULL : self->staging, num_frames);
 }
 
 static void* const g_arc_vtbl[5] = {
@@ -442,12 +431,31 @@ struct AudioClientImpl
     UINT buffer_frames;
     float volume;
     int muted;
+    int initialized;
     int started;
-    UINT queued_frames;
+    DWORD stream_flags;
+    void* event;
+    int holds_engine; /* started once: owns one duet_ae_acquire */
+    /* Render: the endpoint buffer, `buffer_frames` frames in the client's
+     * format. fifo_read is the oldest frame, fifo_fill the padding. */
+    BYTE* fifo;
+    UINT fifo_read;
+    UINT fifo_fill;
+    UINT reserved;       /* frames GetBuffer handed out, not released yet */
+    DuetAeU32 signal_ms; /* when the event was set last (or Start was called) */
+    DuetAudioStreamState resample;
+    UINT64 frames_mixed; /* frames the engine took since the last Reset */
+    DuetAeU64 end;       /* engine time at which the last of them has been heard */
+    /* Capture. */
     DWORD last_dma_pos;
     unsigned long long total_dma_bytes;
-    unsigned long long last_ns;
+    struct AudioClientImpl* next; /* g_ac_started */
 };
+
+/* Clients that were started at least once. The list and all stream state from
+ * `started` on are guarded by duet_ae_lock; a client leaves the list, and the
+ * engine's turn ends, before it is freed. */
+static AudioClientImpl* g_ac_started = NULL;
 
 static HRESULT sav_SetMasterVolume(SimpleAudioVolumeImpl* self, float level, REFIID ctx)
 {
@@ -497,129 +505,154 @@ static HRESULT clk_GetPosition(AudioClockImpl* self, UINT64* pos, UINT64* qpc)
 {
     if (!pos)
         return DX_E_POINTER;
-    if (self && self->client)
-    {
-        ac_advance_clock(self->client);
-        *pos = (UINT64)self->client->total_dma_bytes;
-    }
-    else
-    {
-        *pos = 0ULL;
-    }
+    *pos = (self && self->client) ? ac_position_bytes(self->client) : 0ULL;
     if (qpc)
         *qpc = (UINT64)(mmdev_now_ns() / 100ULL);
     return DX_S_OK;
 }
 
-static void ac_submit_converted(AudioClientImpl* ac, const BYTE* data, UINT num_frames)
+static UINT duet_ae_client_mix(short* block, UINT frames, DuetAeU64 start)
 {
-    if (!ac || !data || num_frames == 0u)
-        return;
-    if (ac->muted)
-        return;
-    UINT align = ac->block_align ? ac->block_align : 4u;
-    int vol_q15 = duet_audio_float_to_gain_q15(ac->volume);
-    if (ac->format_code == DUET_AUDIO_FMT_S16 && ac->channels == 2u && ac->sample_rate == 48000u &&
-        vol_q15 == DUET_AUDIO_Q15_UNITY)
+    UINT longest = 0u;
+    duet_ae_lock();
+    for (AudioClientImpl* ac = g_ac_started; ac; ac = ac->next)
     {
-        (void)mmdev_audio_write(data, num_frames * align);
-        return;
+        if (!ac->started || ac->data_flow == 1u || ac->fifo_fill == 0u)
+            continue;
+        DuetAudioMixParams p;
+        duet_audio_params_init_default(&p);
+        p.src_format = ac->format_code;
+        p.src_channels = ac->channels;
+        p.src_sample_rate = ac->sample_rate;
+        p.master_gain_q15 = ac->muted ? 0 : duet_audio_float_to_gain_q15(ac->volume);
+        UINT at = 0u;
+        while (at < frames && ac->fifo_fill != 0u)
+        {
+            UINT run = ac->buffer_frames - ac->fifo_read; /* up to the wrap */
+            if (run > ac->fifo_fill)
+                run = ac->fifo_fill;
+            UINT used = 0u;
+            at += duet_audio_stream_mix(&ac->resample, ac->fifo + (SIZE_T)ac->fifo_read * ac->block_align, run, &used,
+                                        &p, block + at * 2u, frames - at, 1);
+            ac->fifo_read = (ac->fifo_read + used) % ac->buffer_frames;
+            ac->fifo_fill -= used;
+            ac->frames_mixed += used;
+        }
+        if (at != 0u)
+            ac->end = start + at;
+        if (at > longest)
+            longest = at;
     }
-    DuetAudioMixParams p;
-    duet_audio_params_init_default(&p);
-    p.src_format = ac->format_code;
-    p.src_channels = ac->channels ? ac->channels : 2u;
-    p.src_sample_rate = ac->sample_rate ? ac->sample_rate : 48000u;
-    p.dst_sample_rate = 48000u;
-    p.master_gain_q15 = vol_q15;
-
-    UINT step_frames = 128u;
-    if (p.src_sample_rate < 48000u)
-    {
-        step_frames = (128u * p.src_sample_rate) / 48000u;
-        if (step_frames == 0u)
-            step_frames = 1u;
-    }
-    short out_buf[256u * 2u];
-    UINT off = 0u;
-    while (off < num_frames)
-    {
-        UINT chunk = num_frames - off;
-        if (chunk > step_frames)
-            chunk = step_frames;
-        UINT out_frames = duet_audio_mix_to_s16_stereo(data + off * align, chunk, &p, out_buf, 256u, 0);
-        if (out_frames > 0u)
-            (void)mmdev_audio_write(out_buf, out_frames * 4u);
-        off += chunk;
-    }
+    duet_ae_unlock();
+    return longest;
 }
 
-static void ac_advance_clock(AudioClientImpl* ac)
+/* Once per period: tell event-driven clients that there is room (or, for
+ * capture, that the device has recorded more). */
+static int duet_ae_client_service(DuetAeU64 played)
 {
-    if (!ac)
-        return;
-    long long hw_pos = mmdev_audio_info(ac->data_flow == 1u ? 9ULL : 8ULL);
-    if (hw_pos >= 0)
+    (void)played;
+    int started = 0;
+    const DuetAeU32 now = duet_ae_sys_now_ms();
+    duet_ae_lock();
+    for (AudioClientImpl* ac = g_ac_started; ac; ac = ac->next)
     {
-        DWORD cur = (DWORD)hw_pos;
-        DWORD delta = (cur >= ac->last_dma_pos) ? (cur - ac->last_dma_pos) : (16384u - ac->last_dma_pos + cur);
-        if (delta > 0u && delta <= 16384u)
-            ac->total_dma_bytes += (unsigned long long)delta;
-        ac->last_dma_pos = cur;
+        if (!ac->started)
+            continue;
+        started = 1;
+        if (ac->event == NULL || now - ac->signal_ms < DUET_AE_PERIOD_MS)
+            continue;
+        if (ac->data_flow == 1u)
+        {
+            const DWORD pos = (DWORD)mmdev_audio_info(9ULL);
+            if (pos == ac->last_dma_pos)
+                continue;
+            ac->total_dma_bytes += (pos - ac->last_dma_pos) & 16383u; /* 16 KiB capture ring */
+            ac->last_dma_pos = pos;
+        }
+        else if (ac->fifo_fill >= ac->buffer_frames)
+        {
+            continue;
+        }
+        ac->signal_ms = now;
+        mmdev_event_set(ac->event);
     }
-    unsigned long long now = mmdev_now_ns();
-    if (!ac->started || ac->last_ns == 0ULL)
-    {
-        ac->last_ns = now;
-        return;
-    }
-    if (now <= ac->last_ns)
-        return;
-    unsigned long long dt_ns = now - ac->last_ns;
-    UINT sr = ac->sample_rate ? ac->sample_rate : 48000u;
-    if (dt_ns > 2000000000ULL)
-    {
-        ac->queued_frames = 0u;
-        ac->last_ns = now;
-        return;
-    }
-    unsigned long long drained = (dt_ns * (unsigned long long)sr) / 1000000000ULL;
-    if (drained > 0ULL)
-    {
-        unsigned long long consumed_ns = (drained * 1000000000ULL) / (unsigned long long)sr;
-        ac->last_ns += consumed_ns;
-        if (drained >= (unsigned long long)ac->queued_frames)
-            ac->queued_frames = 0u;
-        else
-            ac->queued_frames -= (UINT)drained;
-    }
+    duet_ae_unlock();
+    return started;
 }
 
-static void ac_record_submit(AudioClientImpl* ac, UINT num_frames)
+/* IAudioClock position: bytes of the client's format that have been heard
+ * (for capture: recorded by the device). */
+static UINT64 ac_position_bytes(AudioClientImpl* ac)
 {
-    if (!ac)
-        return;
-    ac_advance_clock(ac);
-    ac->queued_frames += num_frames;
-    if (ac->buffer_frames > 0u && ac->queued_frames > ac->buffer_frames)
-        ac->queued_frames = ac->buffer_frames;
+    UINT64 bytes;
+    duet_ae_lock();
+    if (ac->data_flow == 1u)
+    {
+        const DWORD pos = (DWORD)mmdev_audio_info(9ULL);
+        ac->total_dma_bytes += (pos - ac->last_dma_pos) & 16383u;
+        ac->last_dma_pos = pos;
+        bytes = ac->total_dma_bytes;
+    }
+    else
+    {
+        UINT64 unheard = 0u;
+        if (ac->end > g_duet_ae.played)
+            unheard = (ac->end - g_duet_ae.played) * ac->sample_rate / 48000u;
+        bytes = (ac->frames_mixed > unheard ? ac->frames_mixed - unheard : 0u) * ac->block_align;
+    }
+    duet_ae_unlock();
+    return bytes;
 }
 
-static void ac_pace_after_submit(AudioClientImpl* ac, UINT num_frames)
+/* GetBuffer: claim room for `num_frames`. */
+static HRESULT ac_reserve(AudioClientImpl* ac, UINT num_frames)
 {
-    if (!ac || !ac->started || ac->buffer_frames == 0u)
-        return;
-    if (ac->queued_frames * 4u >= ac->buffer_frames * 3u)
+    HRESULT hr = DX_S_OK;
+    duet_ae_lock();
+    if (ac->reserved != 0u)
+        hr = AUDCLNT_E_OUT_OF_ORDER;
+    else if (num_frames > ac->buffer_frames - ac->fifo_fill)
+        hr = AUDCLNT_E_BUFFER_TOO_LARGE;
+    else
+        ac->reserved = num_frames;
+    duet_ae_unlock();
+    return hr;
+}
+
+/* ReleaseBuffer: append `num_frames` frames, or silence when `data` is NULL. */
+static HRESULT ac_commit(AudioClientImpl* ac, const BYTE* data, UINT num_frames)
+{
+    HRESULT hr = DX_S_OK;
+    duet_ae_lock();
+    if (num_frames != 0u && ac->reserved == 0u)
+        hr = AUDCLNT_E_OUT_OF_ORDER;
+    else if (num_frames > ac->reserved)
+        hr = AUDCLNT_E_INVALID_SIZE;
+    if (hr == DX_S_OK)
     {
-        UINT sr = ac->sample_rate ? ac->sample_rate : 48000u;
-        unsigned long long pace_ms = ((unsigned long long)num_frames * 1000ULL) / (unsigned long long)sr;
-        if (pace_ms < 5ULL)
-            pace_ms = 5ULL;
-        if (pace_ms > 20ULL)
-            pace_ms = 20ULL;
-        mmdev_sleep_ms(pace_ms);
-        ac_advance_clock(ac);
+        const BYTE silence = ac->format_code == DUET_AUDIO_FMT_U8 ? 0x80u : 0u;
+        UINT done = 0u;
+        while (done < num_frames)
+        {
+            const UINT at = (ac->fifo_read + ac->fifo_fill) % ac->buffer_frames;
+            UINT run = ac->buffer_frames - at;
+            if (run > num_frames - done)
+                run = num_frames - done;
+            BYTE* dst = ac->fifo + (SIZE_T)at * ac->block_align;
+            const SIZE_T n = (SIZE_T)run * ac->block_align;
+            if (data)
+                dx_memcpy(dst, data + (SIZE_T)done * ac->block_align, n);
+            else
+                for (SIZE_T i = 0; i < n; ++i)
+                    dst[i] = silence;
+            ac->fifo_fill += run;
+            done += run;
+        }
+        ac->reserved = 0u;
     }
+    duet_ae_unlock();
+    return hr;
 }
 
 static HRESULT ac_QueryInterface(AudioClientImpl* self, REFIID riid, void** out)
@@ -643,27 +676,58 @@ static ULONG ac_AddRef(AudioClientImpl* self)
 
 static ULONG ac_Release(AudioClientImpl* self)
 {
-    if (--self->refcount == 0)
+    if (--self->refcount != 0)
+        return self->refcount;
+    duet_ae_lock();
+    for (AudioClientImpl** link = &g_ac_started; *link; link = &(*link)->next)
     {
-        dx_heap_free(self);
-        return 0;
+        if (*link == self)
+        {
+            *link = self->next;
+            break;
+        }
     }
-    return self->refcount;
+    duet_ae_unlock();
+    duet_ae_quiesce();
+    if (self->holds_engine)
+        duet_ae_release(); /* the last client ends the thread and waits for it */
+    if (self->fifo)
+        dx_heap_free(self->fifo);
+    dx_heap_free(self);
+    return 0;
 }
 
 static HRESULT ac_Initialize(AudioClientImpl* self, DWORD share_mode, DWORD stream_flags, REFERENCE_TIME buf_dur,
                              REFERENCE_TIME periodicity, const void* fmt, REFIID audio_session)
 {
-    (void)share_mode;
-    (void)stream_flags;
-    (void)buf_dur;
+    (void)share_mode; /* exclusive streams are mixed like shared ones */
     (void)periodicity;
     (void)audio_session;
-    if (fmt)
+    if (self->initialized)
+        return AUDCLNT_E_ALREADY_INITIALIZED;
+    if (!fmt)
+        return DX_E_POINTER;
+    if (!duet_audio_format_ok(fmt))
+        return AUDCLNT_E_UNSUPPORTED_FORMAT;
+    duet_audio_parse_waveformat(fmt, &self->format_code, &self->channels, &self->sample_rate, &self->bits,
+                                &self->block_align);
+    /* The buffer asked for, at least two periods and a bit (22 ms, as Windows
+     * gives an event-driven client), at most 2 s. */
+    unsigned long long dur_ms = buf_dur > 0 ? (unsigned long long)buf_dur / 10000ULL : 0ULL;
+    if (dur_ms < 22ULL)
+        dur_ms = 22ULL;
+    if (dur_ms > 2000ULL)
+        dur_ms = 2000ULL;
+    const UINT frames = (UINT)(dur_ms * self->sample_rate / 1000ULL);
+    if (self->data_flow != 1u)
     {
-        duet_audio_parse_waveformat(fmt, &self->format_code, &self->channels, &self->sample_rate, &self->bits,
-                                    &self->block_align);
+        self->fifo = (BYTE*)dx_heap_alloc((SIZE_T)frames * self->block_align);
+        if (!self->fifo)
+            return DX_E_OUTOFMEMORY;
+        self->buffer_frames = frames;
     }
+    self->stream_flags = stream_flags;
+    self->initialized = 1;
     return DX_S_OK;
 }
 
@@ -671,6 +735,8 @@ static HRESULT ac_GetBufferSize(AudioClientImpl* self, UINT* out_frames)
 {
     if (!out_frames)
         return DX_E_POINTER;
+    if (!self->initialized)
+        return AUDCLNT_E_NOT_INITIALIZED;
     *out_frames = self->buffer_frames;
     return DX_S_OK;
 }
@@ -680,7 +746,7 @@ static HRESULT ac_GetStreamLatency(AudioClientImpl* self, REFERENCE_TIME* out_la
     (void)self;
     if (!out_lat)
         return DX_E_POINTER;
-    *out_lat = 100000LL; /* 10 ms */
+    *out_lat = DUET_AE_TARGET_FRAMES / 48LL * 10000LL; /* what the engine keeps queued */
     return DX_S_OK;
 }
 
@@ -688,13 +754,11 @@ static HRESULT ac_GetCurrentPadding(AudioClientImpl* self, UINT* out_pad)
 {
     if (!out_pad)
         return DX_E_POINTER;
-    ac_advance_clock(self);
-    if (self->started && self->buffer_frames > 0u && self->queued_frames * 4u >= self->buffer_frames * 3u)
-    {
-        mmdev_sleep_ms(5ULL);
-        ac_advance_clock(self);
-    }
-    *out_pad = self->queued_frames;
+    if (!self->initialized)
+        return AUDCLNT_E_NOT_INITIALIZED;
+    duet_ae_lock();
+    *out_pad = self->fifo_fill;
+    duet_ae_unlock();
     return DX_S_OK;
 }
 
@@ -702,10 +766,11 @@ static HRESULT ac_IsFormatSupported(AudioClientImpl* self, DWORD share_mode, con
 {
     (void)self;
     (void)share_mode;
-    (void)fmt;
     if (closest)
         *closest = NULL;
-    return DX_S_OK;
+    if (!fmt)
+        return DX_E_POINTER;
+    return duet_audio_format_ok(fmt) ? DX_S_OK : AUDCLNT_E_UNSUPPORTED_FORMAT;
 }
 
 static HRESULT ac_GetMixFormat(AudioClientImpl* self, void** pp_fmt)
@@ -746,30 +811,82 @@ static HRESULT ac_GetDevicePeriod(AudioClientImpl* self, REFERENCE_TIME* def_per
 
 static HRESULT ac_Start(AudioClientImpl* self)
 {
+    if (!self->initialized)
+        return AUDCLNT_E_NOT_INITIALIZED;
+    if ((self->stream_flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) != 0u && self->event == NULL)
+        return AUDCLNT_E_EVENTHANDLE_NOT_SET;
+    if (self->started)
+        return AUDCLNT_E_NOT_STOPPED;
+    if (!self->holds_engine)
+    {
+        if (!duet_ae_acquire())
+            return AUDCLNT_E_SERVICE_NOT_RUNNING; /* no thread to play it */
+        self->holds_engine = 1;
+        duet_ae_lock();
+        self->next = g_ac_started;
+        g_ac_started = self;
+        duet_ae_unlock();
+    }
+    if (self->data_flow == 1u)
+    {
+        /* The first read switches the microphone on; an event-driven client
+         * reads only after its first event. */
+        short frame[2];
+        (void)mmdev_audio_read(frame, sizeof(frame));
+    }
+    duet_ae_lock();
     self->started = 1;
-    self->last_ns = mmdev_now_ns();
+    self->signal_ms = duet_ae_sys_now_ms();
+    duet_ae_unlock();
+    duet_ae_kick();
     return DX_S_OK;
 }
 
 static HRESULT ac_Stop(AudioClientImpl* self)
 {
-    ac_advance_clock(self);
+    if (!self->initialized)
+        return AUDCLNT_E_NOT_INITIALIZED;
+    duet_ae_lock();
+    const int was_started = self->started;
     self->started = 0;
-    return DX_S_OK;
+    duet_ae_unlock();
+    return was_started ? DX_S_OK : (HRESULT)1 /* S_FALSE */;
 }
 
 static HRESULT ac_Reset(AudioClientImpl* self)
 {
-    self->started = 0;
-    self->queued_frames = 0u;
-    self->last_ns = 0ULL;
-    return DX_S_OK;
+    if (!self->initialized)
+        return AUDCLNT_E_NOT_INITIALIZED;
+    HRESULT hr = DX_S_OK;
+    duet_ae_lock();
+    if (self->started)
+        hr = AUDCLNT_E_NOT_STOPPED;
+    else if (self->reserved != 0u)
+        hr = AUDCLNT_E_BUFFER_OPERATION_PENDING;
+    else
+    {
+        self->fifo_read = 0u;
+        self->fifo_fill = 0u;
+        self->frames_mixed = 0u;
+        self->end = 0u;
+        self->total_dma_bytes = 0u;
+        duet_audio_stream_reset(&self->resample);
+    }
+    duet_ae_unlock();
+    return hr;
 }
 
 static HRESULT ac_SetEventHandle(AudioClientImpl* self, void* h)
 {
-    (void)self;
-    (void)h;
+    if (!h)
+        return DX_E_INVALIDARG;
+    if (!self->initialized)
+        return AUDCLNT_E_NOT_INITIALIZED;
+    if ((self->stream_flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) == 0u)
+        return AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED;
+    duet_ae_lock();
+    self->event = h;
+    duet_ae_unlock();
     return DX_S_OK;
 }
 
@@ -777,7 +894,10 @@ static HRESULT ac_GetService(AudioClientImpl* self, REFIID riid, void** ppv)
 {
     if (!ppv)
         return DX_E_POINTER;
-    if (dx_guid_eq(riid, &kIID_IAudioRenderClient))
+    *ppv = NULL;
+    if (!self->initialized)
+        return AUDCLNT_E_NOT_INITIALIZED;
+    if (dx_guid_eq(riid, &kIID_IAudioRenderClient) && self->data_flow != 1u)
     {
         AudioRenderClientImpl* rc = (AudioRenderClientImpl*)dx_heap_alloc(sizeof(*rc));
         if (!rc)
@@ -790,10 +910,7 @@ static HRESULT ac_GetService(AudioClientImpl* self, REFIID riid, void** ppv)
         rc->refcount = 1;
         rc->client = self;
         ac_AddRef(self);
-        rc->block_align = self->block_align
-                              ? self->block_align
-                              : ((self->channels ? self->channels : 2u) * ((self->bits ? self->bits : 16u) / 8u));
-        rc->buffer_frames = self->buffer_frames;
+        rc->block_align = self->block_align;
         *ppv = rc;
         return DX_S_OK;
     }
@@ -948,13 +1065,138 @@ static HRESULT dev_Activate(MMDeviceImpl* self, REFIID iid, DWORD clsctx, void* 
     return DX_E_NOINTERFACE;
 }
 
-static HRESULT dev_OpenPropertyStore(MMDeviceImpl* self, DWORD access, void** ppProps)
+/* IPropertyStore of an endpoint: read-only, holds its names. */
+static const DxGuid kIID_IPropertyStore = {
+    0x886d8eeb, 0x8cf2, 0x4446, {0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99}};
+
+typedef struct MmPropertyKey
+{
+    DxGuid fmtid;
+    DWORD pid;
+} MmPropertyKey;
+
+#define MMDEV_NAME_PROPS 3u
+static const MmPropertyKey kNameKeys[MMDEV_NAME_PROPS] = {
+    /* PKEY_Device_FriendlyName, PKEY_Device_DeviceDesc, PKEY_DeviceInterface_FriendlyName */
+    {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14u},
+    {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 2u},
+    {{0x026e516e, 0xb814, 0x414b, {0x83, 0xcd, 0x85, 0x6d, 0x6f, 0xef, 0x48, 0x22}}, 2u},
+};
+
+typedef struct PropertyStoreImpl
+{
+    void* const* lpVtbl;
+    ULONG refcount;
+    DWORD data_flow;
+} PropertyStoreImpl;
+
+static HRESULT ps_QueryInterface(PropertyStoreImpl* self, REFIID riid, void** out)
+{
+    if (!out)
+        return DX_E_POINTER;
+    if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_IPropertyStore))
+    {
+        self->refcount++;
+        *out = self;
+        return DX_S_OK;
+    }
+    *out = NULL;
+    return DX_E_NOINTERFACE;
+}
+
+static ULONG ps_AddRef(PropertyStoreImpl* self)
+{
+    return ++self->refcount;
+}
+
+static ULONG ps_Release(PropertyStoreImpl* self)
+{
+    if (--self->refcount != 0)
+        return self->refcount;
+    dx_heap_free(self);
+    return 0;
+}
+
+static HRESULT ps_GetCount(PropertyStoreImpl* self, DWORD* count)
 {
     (void)self;
-    (void)access;
-    if (ppProps)
-        *ppProps = NULL;
-    return DX_E_NOINTERFACE;
+    if (!count)
+        return DX_E_POINTER;
+    *count = MMDEV_NAME_PROPS;
+    return DX_S_OK;
+}
+
+static HRESULT ps_GetAt(PropertyStoreImpl* self, DWORD index, MmPropertyKey* key)
+{
+    (void)self;
+    if (!key)
+        return DX_E_POINTER;
+    if (index >= MMDEV_NAME_PROPS)
+        return DX_E_INVALIDARG;
+    dx_memcpy(key, &kNameKeys[index], sizeof(*key));
+    return DX_S_OK;
+}
+
+/* `var` is a PROPVARIANT: a 16-bit type at 0, the value at 8. A property the
+ * store does not have is VT_EMPTY with S_OK, as IPropertyStore documents. */
+static HRESULT ps_GetValue(PropertyStoreImpl* self, const MmPropertyKey* key, void* var)
+{
+    static const wchar_t16 kSpeakers[] = {'D', 'u', 'e', 't', 'O', 'S', ' ', 'S', 'p', 'e', 'a', 'k', 'e', 'r', 's', 0};
+    static const wchar_t16 kMicrophone[] = {'D', 'u', 'e', 't', 'O', 'S', ' ', 'M', 'i',
+                                            'c', 'r', 'o', 'p', 'h', 'o', 'n', 'e', 0};
+    if (!key || !var)
+        return DX_E_POINTER;
+    dx_memzero(var, 24u);
+    UINT i = 0;
+    while (i < MMDEV_NAME_PROPS && !(key->pid == kNameKeys[i].pid && dx_guid_eq(&key->fmtid, &kNameKeys[i].fmtid)))
+        ++i;
+    if (i == MMDEV_NAME_PROPS)
+        return DX_S_OK;
+    const int mic = self->data_flow == 1u;
+    const SIZE_T bytes = mic ? sizeof(kMicrophone) : sizeof(kSpeakers);
+    void* name = dx_heap_alloc(bytes); /* the caller frees it (CoTaskMemFree) */
+    if (!name)
+        return DX_E_OUTOFMEMORY;
+    dx_memcpy(name, mic ? kMicrophone : kSpeakers, bytes);
+    *(WORD*)var = 31u; /* VT_LPWSTR */
+    *(void**)((BYTE*)var + 8) = name;
+    return DX_S_OK;
+}
+
+static HRESULT ps_SetValue(PropertyStoreImpl* self, const MmPropertyKey* key, const void* var)
+{
+    (void)self;
+    (void)key;
+    (void)var;
+    return (HRESULT)0x80030005UL; /* STG_E_ACCESSDENIED */
+}
+
+static HRESULT ps_Commit(PropertyStoreImpl* self)
+{
+    (void)self;
+    return DX_S_OK;
+}
+
+static void* const g_ps_vtbl[8] = {
+    (void*)ps_QueryInterface, (void*)ps_AddRef,   (void*)ps_Release,  (void*)ps_GetCount,
+    (void*)ps_GetAt,          (void*)ps_GetValue, (void*)ps_SetValue, (void*)ps_Commit,
+};
+
+static HRESULT dev_OpenPropertyStore(MMDeviceImpl* self, DWORD access, void** ppProps)
+{
+    if (!ppProps)
+        return DX_E_POINTER;
+    *ppProps = NULL;
+    if (access != 0u) /* STGM_READ */
+        return (HRESULT)0x80070005UL; /* E_ACCESSDENIED */
+    PropertyStoreImpl* ps = (PropertyStoreImpl*)dx_heap_alloc(sizeof(*ps));
+    if (!ps)
+        return DX_E_OUTOFMEMORY;
+    ps->lpVtbl = g_ps_vtbl;
+    ps->refcount = 1;
+    ps->data_flow = self->data_flow;
+    *ppProps = ps;
+    return DX_S_OK;
 }
 
 static HRESULT dev_GetId(MMDeviceImpl* self, wchar_t16** ppstrId)

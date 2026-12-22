@@ -210,22 +210,6 @@ static DuetAeU32 duet_wo_device_count(void)
     return n > 0 ? (DuetAeU32)n : 0u;
 }
 
-/* PCM or IEEE float with a sample size, channel count and rate the mixer takes. */
-static int duet_wo_format_ok(const unsigned char* w)
-{
-    DuetAeU32 tag = (DuetAeU32)w[0] | (DuetAeU32)w[1] << 8;
-    const DuetAeU32 ch = (DuetAeU32)w[2] | (DuetAeU32)w[3] << 8;
-    const DuetAeU32 rate = (DuetAeU32)w[4] | (DuetAeU32)w[5] << 8 | (DuetAeU32)w[6] << 16 | (DuetAeU32)w[7] << 24;
-    const DuetAeU32 bits = (DuetAeU32)w[14] | (DuetAeU32)w[15] << 8;
-    if (tag == 0xFFFEu)
-        tag = (DuetAeU32)w[24] | (DuetAeU32)w[25] << 8;
-    if (ch < 1u || ch > DUET_AUDIO_MAX_CHANNELS || rate < 4000u || rate > 192000u)
-        return 0;
-    if (tag == 3u)
-        return bits == 32u;
-    return tag == 1u && (bits == 8u || bits == 16u || bits == 24u || bits == 32u);
-}
-
 static DuetAeU32 duet_wo_open(DuetAePtr* out, DuetAeU32 device, const void* fmt, DuetAePtr callback, DuetAePtr instance,
                               DuetAeU32 flags)
 {
@@ -239,7 +223,7 @@ static DuetAeU32 duet_wo_open(DuetAePtr* out, DuetAeU32 device, const void* fmt,
         return DUET_MMERR_BADDEVICEID;
     if (fmt == (const void*)0)
         return DUET_MMERR_INVALPARAM;
-    if (!duet_wo_format_ok((const unsigned char*)fmt))
+    if (!duet_audio_format_ok(fmt))
         return DUET_WAVERR_BADFORMAT;
     if ((flags & DUET_WAVE_FORMAT_QUERY) != 0u)
         return DUET_MMERR_OK; /* a question about the format: nothing is opened */
