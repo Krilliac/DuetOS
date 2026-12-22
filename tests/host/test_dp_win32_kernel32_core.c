@@ -92,6 +92,7 @@ long long syscall_get_tid(void)
     return 1LL;
 }
 void syscall_yield(void) {}
+void kernel32_flush_mapped_views(void) {}
 DWORD kernel32_wait_multiple_objects_ex(DWORD n, const HANDLE* h, BOOL a, DWORD ms, BOOL al)
 {
     (void)n;

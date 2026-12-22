@@ -617,7 +617,18 @@ syscall routing shows up immediately.
   and view references. `DuplicateHandle` refcounts intra-process duplicates of
   tracked file handles and file-mapping handles (honouring `DUPLICATE_CLOSE_SOURCE`),
   and `CloseHandle`/`UnmapViewOfFile` release them independently. The backing is
-  freed after both counts reach zero. File changes are not written back.
+  freed after both counts reach zero.
+  A `PAGE_READWRITE` mapping of a file saves its changes: on `FlushViewOfFile`,
+  when the last view is unmapped and in `ExitProcess`. The mapping holds its own
+  reference to the file handle, so the program may close its handle first. The
+  file is extended at create when the mapping is larger. Only pages that differ
+  from what was loaded or last saved are written; a failed write returns FALSE
+  with `ERROR_WRITE_FAULT`. `FILE_MAP_COPY` views have a private copy, and
+  `FILE_MAP_WRITE` on a read-only or copy-on-write mapping is
+  `ERROR_ACCESS_DENIED`.
+  GAP: a view still mapped when the program ends through the CRT (`exit`, return
+  from `main`) or is terminated is not saved, because those paths do not run
+  `ExitProcess`; mappings are private to one process.
 - Synchronous `ReadFile` and `WriteFile` on disk file handles loop over the
   kernel's 4 KiB staging syscall so requests larger than 4 KiB complete in a
   single call until EOF or error.
@@ -885,7 +896,7 @@ syscall routing shows up immediately.
 | `FindVolumeClose` | REAL | `kOffPinReturn1` |
 | `FlushConsoleInputBuffer` | REAL | `kOffPinReturn1` |
 | `FlushFileBuffers` | REAL | `kOffPinReturn1` |
-| `FlushViewOfFile` | REAL | `kOffPinReturn1` |
+| `FlushViewOfFile` | REAL | writes changed pages with `SYS_FILE_WRITE_AT` |
 | `FormatMessageA` | REAL | `kOffFormatMessageA` |
 | `FormatMessageW` | REAL | `kOffPinReturn0` |
 | `FreeEnvironmentStringsA` | REAL | `kOffFreeEnvStringsW` |

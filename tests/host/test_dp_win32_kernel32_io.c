@@ -610,6 +610,54 @@ static void test_mapping_writes_reach_the_file(void)
     W2A_EXPECT(!g_ihandles[0].open);
 }
 
+/* A flush saves at once, writes only what changed, and reports a failure. */
+static void test_flush_view_of_file(void)
+{
+    reset_io_vfs();
+    iseed("/disk/0/two.bin", 8192);
+    memset(g_ifiles[0].data, 'A', 8192u);
+    HANDLE f = open_rw("C:\\two.bin");
+    HANDLE m = CreateFileMappingW(f, (void*)0, 0x04u, 0u, 0u, (const WCHAR_t*)0);
+    char* view = (char*)MapViewOfFile(m, 0x0002u, 0u, 0u, 0u);
+    W2A_EXPECT(view != (char*)0);
+    if (view == (char*)0)
+        return;
+    view[4096] = 'B';
+    /* An ordinary write to the first page, after the mapping was made. */
+    DWORD put = 0;
+    W2A_EXPECT(WriteFile(f, "W", 1u, &put, (void*)0) && put == 1u);
+    W2A_EXPECT(FlushViewOfFile(view, 0u));
+    W2A_EXPECT(g_io_write_at_calls == 1);
+    W2A_EXPECT(g_ifiles[0].data[0] == 'W' && g_ifiles[0].data[4096] == 'B');
+    W2A_EXPECT(FlushViewOfFile(view, 0u));
+    W2A_EXPECT(g_io_write_at_calls == 1);
+
+    /* Two sign flips in neighbouring doubles must not hash to "unchanged". */
+    view[4096 + 15] ^= (char)0x80;
+    view[4096 + 23] ^= (char)0x80;
+    W2A_EXPECT(FlushViewOfFile(view, 0u));
+    W2A_EXPECT(g_ifiles[0].data[4096 + 23] == (unsigned char)('A' ^ 0x80));
+
+    /* A failed write is reported and tried again later. */
+    view[4097] = 'C';
+    g_io_fail_writes = 1;
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(!FlushViewOfFile(view, 0u));
+    W2A_EXPECT(g_w2a_last_error == 29u);
+    g_io_fail_writes = 0;
+    kernel32_flush_mapped_views(); /* what ExitProcess runs */
+    W2A_EXPECT(g_ifiles[0].data[4097] == 'C');
+
+    view[4098] = 'D';
+    g_io_fail_writes = 1;
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(!UnmapViewOfFile(view));
+    W2A_EXPECT(g_w2a_last_error == 29u);
+    CloseHandle(m);
+    CloseHandle(f);
+    W2A_EXPECT(!FlushViewOfFile((const void*)0x1000, 0u) && g_w2a_last_error == 487u);
+}
+
 /* Windows extends the file when the mapping is larger. */
 static void test_mapping_grows_the_file(void)
 {
@@ -666,6 +714,7 @@ static void test_writecopy_mapping_leaves_the_file(void)
 int main(void)
 {
     test_mapping_writes_reach_the_file();
+    test_flush_view_of_file();
     test_mapping_grows_the_file();
     test_writecopy_mapping_leaves_the_file();
 

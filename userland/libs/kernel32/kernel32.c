@@ -114,8 +114,11 @@ __declspec(dllexport) void SetLastError(DWORD err)
  * Noreturn terminators (SYS_EXIT = 0, rdi = exit code)
  * ------------------------------------------------------------------ */
 
+extern void kernel32_flush_mapped_views(void); /* kernel32_io.c */
+
 __declspec(dllexport) WIN32_NORETURN void ExitProcess(UINT uExitCode)
 {
+    kernel32_flush_mapped_views();
     __asm__ volatile("int $0x80" : : "a"((long)0) /* SYS_EXIT */, "D"((long)uExitCode));
     DUET_USER_TRAP_UNREACHABLE();
 }

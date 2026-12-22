@@ -232,11 +232,106 @@ typedef struct
     unsigned long long alloc_size;
     DWORD protect;
     void* base;
+    /* Set only for a PAGE_READWRITE mapping of a file: the handle its changes
+     * are written through (one g_file_meta reference is held on it, so the
+     * program may close its own), and one hash per page of the bytes the file
+     * is known to hold. */
+    HANDLE file;
+    unsigned long long* page_hash;
     char name[260]; /* MAX_PATH, including the NUL */
 } DUETOS_FILEMAPPING;
 
 #define DUETOS_FILEMAPPING_MAX 32
 static DUETOS_FILEMAPPING g_filemappings[DUETOS_FILEMAPPING_MAX];
+
+/* FILE_MAP_COPY views. All other views of a mapping share its one buffer; a
+ * copy view has its own, so its changes stay private. */
+typedef struct
+{
+    int slot; /* mapping index + 1; 0 = free entry */
+    void* base;
+    unsigned long long size;
+} DUETOS_COPY_VIEW;
+
+#define DUETOS_COPY_VIEW_MAX 32
+static DUETOS_COPY_VIEW g_copy_views[DUETOS_COPY_VIEW_MAX];
+
+#define DFM_PAGE_BYTES 4096ULL
+
+static unsigned long long dfm_hash(const unsigned char* p, unsigned long long n)
+{
+    unsigned long long h = n;
+    while (n != 0)
+    {
+        unsigned long long word = 0;
+        const unsigned int take = n < sizeof(word) ? (unsigned int)n : (unsigned int)sizeof(word);
+        for (unsigned int i = 0; i < take; ++i)
+            word |= (unsigned long long)p[i] << (8u * i);
+        /* The shift spreads a change of the top bit; multiplying alone would
+         * let two sign flips in a row cancel out. */
+        h = (h ^ word) * 0x9E3779B97F4A7C15ULL;
+        h ^= h >> 32;
+        p += take;
+        n -= take;
+    }
+    return h;
+}
+
+/* Bytes of page `page` that belong to the file (the last page may be short). */
+static unsigned long long dfm_page_bytes(const DUETOS_FILEMAPPING* m, unsigned long long page)
+{
+    const unsigned long long left = m->size - page * DFM_PAGE_BYTES;
+    return left < DFM_PAGE_BYTES ? left : DFM_PAGE_BYTES;
+}
+
+/* Write the changed pages of [begin, end) back to the file. Unchanged pages
+ * are left alone, so a WriteFile to another part of the file is not undone.
+ * Returns 0 if a page could not be written; that page is tried again by the
+ * next flush. */
+static int dfm_write_back(DUETOS_FILEMAPPING* m, unsigned long long begin, unsigned long long end)
+{
+    if (m->file == (HANDLE)0)
+        return 1;
+    if (end > m->size)
+        end = m->size;
+    int ok = 1;
+    for (unsigned long long page = begin / DFM_PAGE_BYTES; page * DFM_PAGE_BYTES < end; ++page)
+    {
+        const unsigned long long off = page * DFM_PAGE_BYTES;
+        const unsigned long long len = dfm_page_bytes(m, page);
+        const unsigned char* src = (const unsigned char*)m->base + off;
+        /* Hashed before the write: a store that lands in between is seen as a
+         * change by the next flush. */
+        const unsigned long long now = dfm_hash(src, len);
+        if (now == m->page_hash[page])
+            continue;
+        unsigned long long done = 0;
+        while (done < len)
+        {
+            const long long put = win32_file_xfer_at(243 /* SYS_FILE_WRITE_AT */,
+                                                     (unsigned long long)(UINT_PTR)m->file, src + done, len - done,
+                                                     off + done);
+            if (put <= 0)
+                break;
+            done += (unsigned long long)put;
+        }
+        if (done == len)
+            m->page_hash[page] = now;
+        else
+            ok = 0;
+    }
+    return ok;
+}
+
+/* ExitProcess: changes in views that are still mapped reach their files. */
+void kernel32_flush_mapped_views(void)
+{
+    for (int i = 0; i < DUETOS_FILEMAPPING_MAX; ++i)
+    {
+        if (g_filemappings[i].in_use && g_filemappings[i].view_refs > 0)
+            (void)dfm_write_back(&g_filemappings[i], 0, g_filemappings[i].size);
+    }
+}
 
 static int dfm_name_eq(const char* a, const char* b)
 {
@@ -250,6 +345,8 @@ static int dfm_name_eq(const char* a, const char* b)
     return a[i] == 0 && b[i] == 0;
 }
 
+__declspec(dllexport) BOOL CloseHandle(HANDLE h);
+
 static void dfm_maybe_release(int slot)
 {
     if (slot < 0 || slot >= DUETOS_FILEMAPPING_MAX || !g_filemappings[slot].in_use)
@@ -258,6 +355,12 @@ static void dfm_maybe_release(int slot)
     {
         if (g_filemappings[slot].base != (void*)0)
             (void)VirtualFree(g_filemappings[slot].base, 0, 0x8000u /* MEM_RELEASE */);
+        if (g_filemappings[slot].page_hash != (unsigned long long*)0)
+            (void)VirtualFree(g_filemappings[slot].page_hash, 0, 0x8000u /* MEM_RELEASE */);
+        if (g_filemappings[slot].file != (HANDLE)0)
+            (void)CloseHandle(g_filemappings[slot].file);
+        g_filemappings[slot].page_hash = (unsigned long long*)0;
+        g_filemappings[slot].file = (HANDLE)0;
         g_filemappings[slot].base = (void*)0;
         g_filemappings[slot].size = 0;
         g_filemappings[slot].alloc_size = 0;
@@ -372,6 +475,29 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
         return (HANDLE)0;
     }
 
+    const int writes_back = is_file_backed && base_prot == 0x04u /* PAGE_READWRITE */;
+    unsigned long long* page_hash = (unsigned long long*)0;
+    if (writes_back)
+    {
+        const unsigned long long pages = alloc_size / DFM_PAGE_BYTES;
+        page_hash = (unsigned long long*)VirtualAlloc((void*)0, pages * sizeof(*page_hash), 0x3000u, 0x04u);
+        if (page_hash == (unsigned long long*)0)
+        {
+            (void)VirtualFree(mem, 0, 0x8000u /* MEM_RELEASE */);
+            SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+            return (HANDLE)0;
+        }
+        /* The file takes the size of the mapping at once: a positional write
+         * may not start past its end. */
+        if (total > file_bytes && k32_io_sys_file_truncate((long long)fh_raw, (long long)total) != 0)
+        {
+            (void)VirtualFree(page_hash, 0, 0x8000u);
+            (void)VirtualFree(mem, 0, 0x8000u);
+            SetLastError(112 /* ERROR_DISK_FULL */);
+            return (HANDLE)0;
+        }
+    }
+
     if (is_file_backed && file_bytes > 0)
     {
         const long long saved_pos = k32_io_sys_file_seek(fh_raw, 0, 1 /* SEEK_CUR */);
@@ -391,6 +517,15 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
         }
         if (saved_pos >= 0)
             (void)k32_io_sys_file_seek(fh_raw, saved_pos, 0 /* SEEK_SET */);
+        if (writes_back && got < want)
+        {
+            /* Zeros stand where the file could not be read; they must never
+             * be written over it. */
+            (void)VirtualFree(page_hash, 0, 0x8000u);
+            (void)VirtualFree(mem, 0, 0x8000u);
+            SetLastError(30 /* ERROR_READ_FAULT */);
+            return (HANDLE)0;
+        }
     }
 
     if ((protect & 0xFFu) == 0x02u /* PAGE_READONLY */)
@@ -406,6 +541,21 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
     g_filemappings[slot].alloc_size = alloc_size;
     g_filemappings[slot].protect = protect;
     g_filemappings[slot].base = mem;
+    g_filemappings[slot].page_hash = page_hash;
+    g_filemappings[slot].file = (HANDLE)0;
+    if (writes_back)
+    {
+        for (unsigned long long page = 0; page * DFM_PAGE_BYTES < total; ++page)
+            page_hash[page] = dfm_hash((const unsigned char*)mem + page * DFM_PAGE_BYTES,
+                                       dfm_page_bytes(&g_filemappings[slot], page));
+        /* Windows keeps the file open until the mapping is gone. */
+        if (file_meta_find(hFile) < 0)
+            file_meta_record(hFile, 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */);
+        const int midx = file_meta_find(hFile);
+        if (midx >= 0)
+            g_file_meta[midx].refs += 1;
+        g_filemappings[slot].file = hFile;
+    }
     for (int ni = 0; ni < (int)sizeof(nbuf); ++ni)
         g_filemappings[slot].name[ni] = nbuf[ni];
     /* Sentinel handle: 0x6000 + slot. */
@@ -443,8 +593,6 @@ __declspec(dllexport) HANDLE OpenFileMappingW(DWORD desired, BOOL inherit, const
 __declspec(dllexport) void* MapViewOfFile(HANDLE h, DWORD desired, DWORD offHigh, DWORD offLow,
                                           unsigned long long bytes)
 {
-    (void)desired;
-    (void)bytes;
     unsigned long long handle_v = (unsigned long long)h;
     if (handle_v < 0x6000 || handle_v >= 0x6000 + DUETOS_FILEMAPPING_MAX)
         return (void*)0;
@@ -452,30 +600,113 @@ __declspec(dllexport) void* MapViewOfFile(HANDLE h, DWORD desired, DWORD offHigh
     if (!g_filemappings[slot].in_use || g_filemappings[slot].base == (void*)0)
         return (void*)0;
     unsigned long long offset = ((unsigned long long)offHigh << 32) | offLow;
-    if (offset > g_filemappings[slot].alloc_size)
+    if (offset >= g_filemappings[slot].alloc_size)
         return (void*)0;
+    unsigned char* src = (unsigned char*)g_filemappings[slot].base + offset;
+    const int wants_write = (desired & 0x2u /* FILE_MAP_WRITE */) != 0;
+    if (wants_write && (g_filemappings[slot].protect & 0xFFu) != 0x04u /* PAGE_READWRITE */)
+    {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return (void*)0;
+    }
+    if (!wants_write && (desired & 0x1u /* FILE_MAP_COPY */) != 0)
+    {
+        const unsigned long long rest = g_filemappings[slot].alloc_size - offset;
+        const unsigned long long size = bytes != 0 && bytes < rest ? bytes : rest;
+        for (int i = 0; i < DUETOS_COPY_VIEW_MAX; ++i)
+        {
+            if (g_copy_views[i].slot != 0)
+                continue;
+            unsigned char* copy = (unsigned char*)VirtualAlloc((void*)0, size, 0x3000u, 0x04u);
+            if (copy == (unsigned char*)0)
+                break;
+            for (unsigned long long b = 0; b < size; ++b)
+                copy[b] = src[b];
+            g_copy_views[i].slot = slot + 1;
+            g_copy_views[i].base = copy;
+            g_copy_views[i].size = size;
+            g_filemappings[slot].view_refs += 1;
+            return copy;
+        }
+        SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return (void*)0;
+    }
     g_filemappings[slot].view_refs += 1;
-    return (void*)((unsigned char*)g_filemappings[slot].base + offset);
+    return src;
+}
+
+/* Index of the mapping whose shared buffer holds `base`, or -1. */
+static int dfm_slot_of_view(const void* base)
+{
+    const unsigned long long addr = (unsigned long long)(UINT_PTR)base;
+    for (int s = 0; s < DUETOS_FILEMAPPING_MAX; ++s)
+    {
+        if (!g_filemappings[s].in_use || g_filemappings[s].base == (void*)0)
+            continue;
+        const unsigned long long lo = (unsigned long long)(UINT_PTR)g_filemappings[s].base;
+        if (addr >= lo && addr < lo + g_filemappings[s].alloc_size)
+            return s;
+    }
+    return -1;
+}
+
+static int dfm_copy_view_of(const void* base)
+{
+    const unsigned long long addr = (unsigned long long)(UINT_PTR)base;
+    for (int i = 0; i < DUETOS_COPY_VIEW_MAX; ++i)
+    {
+        const unsigned long long lo = (unsigned long long)(UINT_PTR)g_copy_views[i].base;
+        if (g_copy_views[i].slot != 0 && addr >= lo && addr < lo + g_copy_views[i].size)
+            return i;
+    }
+    return -1;
+}
+
+__declspec(dllexport) BOOL FlushViewOfFile(const void* base, SIZE_T bytes)
+{
+    if (dfm_copy_view_of(base) >= 0)
+        return 1; /* private data: nothing goes to the file */
+    const int s = dfm_slot_of_view(base);
+    if (s < 0)
+    {
+        SetLastError(487 /* ERROR_INVALID_ADDRESS */);
+        return 0;
+    }
+    const unsigned long long begin =
+        (unsigned long long)(UINT_PTR)base - (unsigned long long)(UINT_PTR)g_filemappings[s].base;
+    const unsigned long long rest = g_filemappings[s].alloc_size - begin;
+    const unsigned long long len = bytes != 0 && (unsigned long long)bytes < rest ? (unsigned long long)bytes : rest;
+    if (!dfm_write_back(&g_filemappings[s], begin, begin + len))
+    {
+        SetLastError(29 /* ERROR_WRITE_FAULT */);
+        return 0;
+    }
+    return 1;
 }
 
 __declspec(dllexport) BOOL UnmapViewOfFile(const void* base)
 {
     if (base == (const void*)0)
         return 0;
-    unsigned long long addr = (unsigned long long)(UINT_PTR)base;
-    for (int s = 0; s < DUETOS_FILEMAPPING_MAX; ++s)
+    const int copy = dfm_copy_view_of(base);
+    const int s = copy >= 0 ? g_copy_views[copy].slot - 1 : dfm_slot_of_view(base);
+    if (s < 0)
+        return 1;
+    if (copy >= 0)
     {
-        if (!g_filemappings[s].in_use || g_filemappings[s].base == (void*)0)
-            continue;
-        unsigned long long lo = (unsigned long long)(UINT_PTR)g_filemappings[s].base;
-        unsigned long long hi = lo + g_filemappings[s].alloc_size;
-        if (addr >= lo && addr < hi)
-        {
-            if (g_filemappings[s].view_refs > 0)
-                g_filemappings[s].view_refs -= 1;
-            dfm_maybe_release(s);
-            return 1;
-        }
+        (void)VirtualFree(g_copy_views[copy].base, 0, 0x8000u /* MEM_RELEASE */);
+        g_copy_views[copy].slot = 0;
+        g_copy_views[copy].base = (void*)0;
+        g_copy_views[copy].size = 0;
+    }
+    if (g_filemappings[s].view_refs > 0)
+        g_filemappings[s].view_refs -= 1;
+    const int saved = g_filemappings[s].view_refs > 0 || dfm_write_back(&g_filemappings[s], 0, g_filemappings[s].size);
+    dfm_maybe_release(s);
+    if (!saved)
+    {
+        SetLastError(29 /* ERROR_WRITE_FAULT */);
+        return 0;
     }
     return 1;
 }
