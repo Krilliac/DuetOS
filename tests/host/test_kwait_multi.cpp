@@ -57,6 +57,9 @@ std::atomic<u64> g_next_tid{1};
 std::atomic<int> g_live_objects{0};
 std::atomic<int> g_blocks{0}; // how often any task went to sleep
 std::mutex g_kobject;
+/// Set by a task whose MutexUnlock must not return before the flag is true:
+/// an interrupt that lands right after the unlock and lasts that long.
+thread_local const std::atomic<bool>* t_unlock_returns_after = nullptr;
 
 u64 NowTicks()
 {
@@ -260,8 +263,12 @@ void MutexLock(Mutex* m)
 }
 void MutexUnlock(Mutex* m)
 {
-    std::lock_guard<std::mutex> guard(g_sched);
-    UnlockLocked(m);
+    {
+        std::lock_guard<std::mutex> guard(g_sched);
+        UnlockLocked(m);
+    }
+    while (t_unlock_returns_after != nullptr && !t_unlock_returns_after->load())
+        std::this_thread::yield();
 }
 bool MutexTryLockAll(Mutex* const* mutexes, u32 count)
 {
@@ -988,6 +995,87 @@ void StressMutexesAreExclusive()
     Drop(tray);
 }
 
+/// `signal` runs on a task that has only a raw pointer to the object, as the
+/// `bench wakeup` worker has. `wait_and_drop` waits and then gives up the last
+/// reference. The signalling task is held right after its unlock until that
+/// has happened, so whatever it still does to the object is a use after free.
+void SignalThenLoseTheObject(const std::function<void()>& signal, const std::function<void()>& wait_and_drop)
+{
+    std::atomic<bool> dropped{false};
+    Runner signaler(
+        [&]
+        {
+            t_unlock_returns_after = &dropped;
+            signal();
+            t_unlock_returns_after = nullptr;
+        });
+    wait_and_drop();
+    dropped = true;
+    signaler.Join();
+}
+
+void TestSignalIsDoneWithTheObjectAtTheUnlock()
+{
+    for (const bool manual_reset : {false, true})
+    {
+        KEvent* e = Event(manual_reset);
+        SignalThenLoseTheObject([e] { KEventSet(e); },
+                                [e]
+                                {
+                                    EXPECT_TRUE(KEventWait(e) == KEventWaitResult::Signaled);
+                                    Drop(e);
+                                });
+        // The multi-object wait never parks here: it asks until it is ready.
+        e = Event(manual_reset);
+        SignalThenLoseTheObject([e] { KEventSet(e); },
+                                [e]
+                                {
+                                    while (!Is(Wait({Item(e)}, false, 0), KMultiWaitStatus::Signaled))
+                                        std::this_thread::yield();
+                                    Drop(e);
+                                });
+    }
+
+    KSemaphore* s = Semaphore(0, 2);
+    SignalThenLoseTheObject([s] { KSemaphoreRelease(s, 1); },
+                            [s]
+                            {
+                                EXPECT_TRUE(KSemaphoreAcquire(s) == KSemaphoreWaitResult::Acquired);
+                                Drop(s);
+                            });
+    s = Semaphore(0, 2);
+    SignalThenLoseTheObject(
+        [s]
+        {
+            u32 previous = 9;
+            EXPECT_TRUE(KSemaphoreTryRelease(s, 2, &previous) && previous == 0);
+        },
+        [s]
+        {
+            EXPECT_TRUE(KSemaphoreAcquire(s) == KSemaphoreWaitResult::Acquired);
+            Drop(s);
+        });
+
+    // The mutex signals after its unlock and relies on the holder reference.
+    KMutex* m = Mutant();
+    std::atomic<bool> held{false};
+    SignalThenLoseTheObject(
+        [m, &held]
+        {
+            EXPECT_TRUE(KMutexAcquire(m) == KMutexWaitResult::Acquired);
+            held = true;
+            EXPECT_TRUE(KMutexRelease(m));
+        },
+        [m, &held]
+        {
+            while (!held)
+                std::this_thread::yield();
+            EXPECT_TRUE(KMutexAcquire(m) == KMutexWaitResult::Acquired);
+            EXPECT_TRUE(KMutexRelease(m));
+            KObjectRelease(&m->base); // the signalling task still holds one
+        });
+}
+
 /// The last handle goes away while a waiter is parked and signals race the
 /// wake-up, so a waiter that returned too early would leave a dangling block.
 void StressCloseWhileWaiting()
@@ -1050,6 +1138,7 @@ int main(int argc, char** argv)
     StressSemaphorePermitsAreConserved();
     StressMutexesAreExclusive();
     StressCloseWhileWaiting();
+    TestSignalIsDoneWithTheObjectAtTheUnlock();
     EXPECT_TRUE(g_live_objects.load() == 0);
 
     finished = true;
