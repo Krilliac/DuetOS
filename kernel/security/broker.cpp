@@ -26,6 +26,7 @@
 #include "security/broker_cooldown.h"
 #include "security/event_ring.h"
 #include "security/grace.h"
+#include "security/login.h"
 #include "security/rbac.h"
 #include "security/secure_attention.h"
 #include "security/secure_attention_policy.h"
@@ -69,6 +70,23 @@ constexpr u32 kPwBufSize = 64;
 extern u64 g_kbd_reader_tid;
 bool RunPromptDeferred(const char* reason, const char* origin, char* out_pw, u32 buf_size);
 
+// While the login gate is up every key is input to the gate, never to a
+// password prompt: the unlock password must not answer a program's request,
+// nor its user name count as a wrong password. True when an open prompt has
+// to end for that reason; the event it just read goes back to the queue so the
+// gate gets it. Not handed back: Ctrl+Alt+Del (the key filter would neutralise
+// a re-queued one; the prompt repaints the gate instead) and the internal wake
+// events, which are not keys.
+bool PromptYieldsToGate(const duetos::drivers::input::KeyEvent& ev)
+{
+    if (!duetos::core::LoginIsActive())
+        return false;
+    if (ev.code != duetos::drivers::input::kKeySecureAttention &&
+        ev.source != duetos::drivers::input::kKeySourceInternal)
+        duetos::drivers::input::KeyboardInjectEvent(ev);
+    return true;
+}
+
 bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 out_pw_cap)
 {
     using namespace duetos::drivers::video;
@@ -86,6 +104,11 @@ bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 
     for (;;)
     {
         const auto ev = duetos::drivers::input::Ps2KeyboardReadEvent();
+        if (PromptYieldsToGate(ev))
+        {
+            ConsoleWrite("\n[elevate] cancelled: the screen was locked\n");
+            return false;
+        }
         // Record a remote-tagged key first (owner-authority prompts refuse a
         // password any remote key touched), then drop it: the prompt belongs
         // to the local console, so a key the drsh desktop channel (or the
@@ -244,9 +267,15 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
 
     u32 pos = 0;
     bool ok = false;
+    bool gate_took_over = false;
     for (;;)
     {
         const auto ev = duetos::drivers::input::Ps2KeyboardReadEvent();
+        if (PromptYieldsToGate(ev))
+        {
+            gate_took_over = true;
+            break;
+        }
         // Record a remote-tagged key first (owner-authority prompts refuse a
         // password any remote key touched), then drop it: the prompt belongs
         // to the local console, so a key the drsh desktop channel (or the
@@ -331,12 +360,14 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
         }
     }
 
-    if (owns_secure_screen)
+    if (owns_secure_screen || gate_took_over)
     {
         // Hand the framebuffer back: to the secure screen's menu if the
-        // prompt came from it, else to the desktop.
+        // prompt came from it, else to the desktop, or to the login gate when
+        // it came up under the prompt (DesktopCompose paints the gate then).
         CompositorLock();
-        (void)SecureScreenSwapPainter(prev);
+        if (owns_secure_screen)
+            (void)SecureScreenSwapPainter(prev);
         // The next owner repaints every pixel: none of this prompt's secure
         // screen may stay on the display.
         SecureScreenForceFullRepaint();
@@ -355,6 +386,12 @@ bool RunPrompt(const char* reason, const char* origin, char* out_pw, u32 cap)
 {
     if (g_prompt_hook != nullptr)
         return g_prompt_hook(reason, out_pw, cap);
+    // No prompt over the login gate or the lock screen (PromptYieldsToGate).
+    if (duetos::core::LoginIsActive())
+    {
+        KLOG_DEBUG("broker", "prompt refused: the login gate is up");
+        return false;
+    }
     // Path selection — see deferred-prompt state below.
     //   * On the kbd-reader thread: Ps2KeyboardReadEvent is safe;
     //     run the prompt UI inline (TTY or GUI based on display mode).
@@ -497,6 +534,21 @@ bool BrokerKbdReaderPumpDeferred()
 {
     char reason_local[kDeferredReasonMax] = {};
     char origin_local[kDeferredOriginMax] = {};
+    if (duetos::core::LoginIsActive())
+    {
+        // The gate came up after the request was posted. Cancel the request
+        // and return false: the event the reader holds belongs to the gate.
+        {
+            duetos::sync::SpinLockGuard guard(g_deferred_lock);
+            if (!g_deferred.busy || g_deferred.completed)
+                return false;
+            g_deferred.result_ok = false;
+            g_deferred.completed = true;
+            __atomic_store_n(&g_deferred_seq, g_deferred_seq + 1, __ATOMIC_RELEASE);
+        }
+        duetos::sched::WaitQueueWakeOne(&g_deferred_waiters);
+        return false;
+    }
     {
         duetos::sync::SpinLockGuard guard(g_deferred_lock);
         if (!g_deferred.busy || g_deferred.completed)
@@ -639,7 +691,9 @@ BrokerOutcome BrokerRequestElevation(const BrokerRequest& req)
     {
         ZeroBuf(pw, sizeof(pw));
         const bool got = RunPrompt(req.reason != nullptr ? req.reason : CapName(req.cap), req.origin, pw, sizeof(pw));
-        if (!got)
+        // The gate may have come up between Enter and this point: the text is
+        // then neither counted against the account nor used.
+        if (!got || duetos::core::LoginIsActive())
         {
             ZeroBuf(pw, sizeof(pw));
             if (req.rate_limit)
@@ -724,7 +778,7 @@ LocalAdminResult BrokerConfirmLocalAdminPassword(const char* reason)
             KLOG_WARN("broker", "local admin confirmation refused: remote-injected key in the password prompt");
             return LocalAdminResult::RemoteKeystroke;
         }
-        if (!got)
+        if (!got || duetos::core::LoginIsActive()) // see BrokerRequestElevation
         {
             ZeroBuf(pw, sizeof(pw));
             return LocalAdminResult::Cancelled;

@@ -514,7 +514,12 @@ class DesktopInputWiring(unittest.TestCase):
         )
         # The broker's wake is the no-op sentinel, not a key.
         broker = (ROOT / "kernel" / "security" / "broker.cpp").read_text(encoding="utf-8")
-        self.assertEqual(broker.count("KeyboardInjectEvent("), 1)
+        # Its only other inject hands the event an open prompt read back to the
+        # login gate, unchanged (so with the source it came with).
+        self.assertEqual(broker.count("KeyboardInjectEvent("), 2)
+        yields = broker[broker.index("\nbool PromptYieldsToGate(") :]
+        yields = yields[: yields.index("\n}\n")]
+        self.assertIn("duetos::drivers::input::KeyboardInjectEvent(ev);", yields)
         self.assertRegex(
             broker,
             r"wake\.code = duetos::drivers::input::kKeyNone;\s*wake\.is_release = false;\s*"

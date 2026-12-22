@@ -229,6 +229,24 @@ a second concurrent deferred request returns `false` immediately
 and the caller falls through to the legacy denial branch
 (`NOT_ALL_ASSIGNED` for Win32 callers).
 
+### The login gate owns the keyboard
+
+While `LoginIsActive()` (signed out or locked) every key is input to the
+gate, so no password prompt may read one. Otherwise a program that asks for
+a right on a locked screen would be answered by the unlock password:
+
+- `RunPrompt` refuses a new request (`Cancelled`); nothing is posted.
+- `BrokerKbdReaderPumpDeferred` cancels a request that was posted just
+  before the gate came up and returns `false`, so the event the reader
+  holds still reaches the gate.
+- An open prompt ends as cancelled at its next key event and hands that
+  event back to the queue (`PromptYieldsToGate`).
+- Text entered before the gate came up is wiped before `AuthVerify`: it
+  is neither counted as a failed login nor used.
+
+`BrokerConfirmLocalAdminPassword` follows the same rules. Test:
+`tests/host/test_broker_prompt_gate.cpp`.
+
 ## File layout
 
 | File                              | Owns                                              |
@@ -406,9 +424,10 @@ Limits:
   the chord held on one keyboard, a key event from a second keyboard that
   shows Ctrl or Alt up re-arms the filter and the held key's next repeat
   is a second SAK (the secure screen repaints).
-- GAP: a login gate raised by another task while a broker GUI prompt is
-  on the keyboard reader (not the SAK menu) still leaves the prompt
-  reading keys under the visible gate until the prompt ends.
+- A login gate raised by another task while a broker prompt is open ends the
+  prompt at the next key event, not at once: the panel can stay on the gate
+  until a key is pressed. That key and all later ones go to the gate (see
+  [The login gate owns the keyboard](#the-login-gate-owns-the-keyboard)).
 - "No injector can swallow the key" holds in full for the PS/2 keyboard
   only. `Ps2KeyboardReadEvent` serves the PS/2 scan-code ring in turn with
   the inject ring (after an injected event, a waiting scan-code byte goes

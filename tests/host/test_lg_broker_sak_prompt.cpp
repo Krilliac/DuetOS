@@ -22,6 +22,7 @@
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
+#include "security/login.h"
 #include "security/secure_attention.h"
 #include "security/secure_attention_policy.h"
 
@@ -139,7 +140,20 @@ KeyEvent Ps2KeyboardReadEvent()
     g_keys.pop_front();
     return ev;
 }
+void KeyboardInjectEvent(const KeyEvent& ev)
+{
+    g_keys.push_back(ev);
+}
 } // namespace duetos::drivers::input
+
+namespace duetos::core
+{
+// The gate is down here; test_broker_prompt_gate.cpp covers the gate.
+bool LoginIsActive()
+{
+    return false;
+}
+} // namespace duetos::core
 
 namespace duetos::drivers::video
 {
@@ -243,6 +257,7 @@ bool g_prompt_saw_remote = false;
 #include "lg_bsp_gui_prompt_view.inc"
 #include "lg_bsp_paint_gui_prompt.inc"
 #include "lg_bsp_paint_gui_prompt_thunk.inc"
+#include "lg_bsp_prompt_yields_to_gate.inc"
 #include "lg_bsp_default_prompt_gui.inc"
 #include "lg_bsp_default_prompt_cli.inc"
 } // namespace
