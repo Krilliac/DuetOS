@@ -33,6 +33,12 @@ inline u16 g_generation = 1;
 inline u64 g_now_tick = 1000;
 inline u64 g_mono_ns = 0;
 inline u64 g_realtime_ns = 0;
+// Wall-clock readings made while g_async_lock was held, which stops every CPU
+// that needs the lock for as long as a clock reading takes.
+inline u32 g_clock_reads_under_lock = 0;
+// Called once, after a wall-clock reading was taken and before it is returned:
+// what another CPU does in between.
+inline void (*g_after_clock_read)() = nullptr;
 inline u64 g_boottime_offset_ns = 0;
 inline u64 g_poll_sequence = 1;
 inline u64 g_signal_sequence = 1;
@@ -284,9 +290,31 @@ u32 LinuxDevPtsPollMask(const core::Process::LinuxFd&)
 
 namespace duetos::subsystems::linux::internal
 {
+u64 ReadWallClock(u64 step_ns);
+u64 ReadWallClock(u64 step_ns)
+{
+    using namespace linux_async_rig;
+    const u64 now = g_realtime_ns - g_realtime_ns % step_ns;
+    if (g_async_lock.next_ticket != g_async_lock.now_serving)
+    {
+        ++g_clock_reads_under_lock;
+        return now;
+    }
+    void (*const hook)() = g_after_clock_read;
+    g_after_clock_read = nullptr;
+    if (hook != nullptr)
+        hook();
+    return now;
+}
+// The RTC: whole seconds.
 u64 LinuxRealtimeNowNs()
 {
-    return linux_async_rig::g_realtime_ns;
+    return ReadWallClock(1'000'000'000);
+}
+// What clock_gettime reports.
+u64 LinuxRealtimeVdsoNowNs()
+{
+    return ReadWallClock(1);
 }
 void LinuxPollEventWake()
 {
@@ -386,6 +414,8 @@ inline void Reset()
     g_mono_ns = 5'000'000'000ull;
     g_realtime_ns = 1'800'000'000ull * 1'000'000'000ull;
     g_boottime_offset_ns = 0;
+    g_clock_reads_under_lock = 0;
+    g_after_clock_read = nullptr;
     g_signal_pending = 0;
     g_inotify_readable = false;
     g_waits.clear();

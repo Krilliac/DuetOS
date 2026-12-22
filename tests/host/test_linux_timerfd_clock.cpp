@@ -5,6 +5,10 @@
 // CLOCK_REALTIME timer set for "now + 1 s" was due in about 57 years, and a
 // CLOCK_MONOTONIC one was compared with a counter that clock_gettime does not
 // report. Any clock id was accepted.
+//
+// Then the wall clock was read from the RTC with g_async_lock held: every CPU
+// that needed the lock waited for the CMOS, and the reading had whole seconds,
+// so a timer could be a second away from what clock_gettime shows.
 
 #include "linux_async_io_rig.h"
 
@@ -140,6 +144,55 @@ void TestClockSet()
     ClockWasSet();
     EXPECT_EQ(DueTick(wall), due);
 }
+
+void TestTheClockIsReadWithoutTheLock()
+{
+    Reset();
+    const i32 wall = Create(kRealtime);
+    EXPECT_EQ(Arm(wall, kAbstime, kWall + 60, 0, 20'000'000), 0);
+    ClockWasSet();
+    EXPECT_EQ(g_clock_reads_under_lock, 0u);
+}
+
+// 300 ms ahead of clock_gettime is 300 ms away, wherever the second stands.
+void TestFractionsOfASecond()
+{
+    Reset();
+    g_realtime_ns += 600'000'000;
+    const i32 wall = Create(kRealtime);
+    EXPECT_EQ(Arm(wall, kAbstime, kWall, 900'000'000), 0);
+    EXPECT_EQ(DueTick(wall), 1030u);
+    ClockWasSet();
+    EXPECT_EQ(DueTick(wall), 1030u);
+    EXPECT_EQ(Arm(wall, kAbstime, kWall, 500'000'000), 0); // 100 ms ago
+    u64 count = 0;
+    EXPECT_EQ(Read(wall, &count), 8);
+    EXPECT_EQ(count, 1u);
+}
+
+// Another CPU sets the clock while this one is between its reading and the
+// lock: the old reading must not be used.
+void SetForward50Seconds()
+{
+    g_realtime_ns += 50 * static_cast<u64>(kSec);
+    ClockWasSet();
+}
+
+void TestClockSetDuringTheReading()
+{
+    Reset();
+    const i32 wall = Create(kRealtime);
+    g_after_clock_read = SetForward50Seconds;
+    EXPECT_EQ(Arm(wall, kAbstime, kWall + 60, 0), 0);
+    EXPECT_TRUE(g_after_clock_read == nullptr);
+    EXPECT_EQ(DueTick(wall), 2000u);
+    // The same between the reading and the timers of a clock change.
+    g_after_clock_read = SetForward50Seconds;
+    g_realtime_ns -= 50 * static_cast<u64>(kSec);
+    ClockWasSet();
+    EXPECT_TRUE(g_after_clock_read == nullptr);
+    EXPECT_EQ(DueTick(wall), 2000u);
+}
 } // namespace
 
 int main()
@@ -148,5 +201,8 @@ int main()
     TestPastTimesExpireAtOnce();
     TestClockIds();
     TestClockSet();
+    TestTheClockIsReadWithoutTheLock();
+    TestFractionsOfASecond();
+    TestClockSetDuringTheReading();
     return duetos_host_test::finish_main("linux_timerfd_clock");
 }
