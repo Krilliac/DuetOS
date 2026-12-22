@@ -56,8 +56,8 @@ typedef struct
 typedef struct
 {
     unsigned long long remaining; /* bytes left of the entity or of the chunk */
-    unsigned long trailer_len;   /* of the current trailer line */
-    unsigned long framing_bytes; /* since the last data byte or the last chunk's size line */
+    unsigned long trailer_len;    /* of the current trailer line */
+    unsigned long framing_bytes;  /* since the last data byte or the last chunk's size line */
     int mode;
     int done;
     int bad; /* malformed chunk framing */

@@ -3028,8 +3028,8 @@ bool TransferSpan(const Volume& v, const DirEntry& e, u64 offset, u8* rd, const 
         cluster = last;
     }
     if (!e.no_fat_chain && index < kMaxChainClusters)
-        g_chain_pos = ChainPosition{
-            v.block_handle, generation, e.first_cluster, static_cast<u32>(index), cluster, true};
+        g_chain_pos =
+            ChainPosition{v.block_handle, generation, e.first_cluster, static_cast<u32>(index), cluster, true};
     return true;
 }
 

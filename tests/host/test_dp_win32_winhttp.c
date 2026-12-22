@@ -287,7 +287,8 @@ static void query_until_error(void)
         DWORD got = 0;
         g_w2a_last_error = 0;
         failed = !WinHttpQueryDataAvailable(c.request, &avail);
-        if (!failed && (avail == 0 || !WinHttpReadData(c.request, body, avail < sizeof(body) ? avail : sizeof(body), &got)))
+        if (!failed &&
+            (avail == 0 || !WinHttpReadData(c.request, body, avail < sizeof(body) ? avail : sizeof(body), &got)))
             break;
     }
     W2A_EXPECT(failed && g_w2a_last_error == 12152u);

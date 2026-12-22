@@ -10,7 +10,7 @@
 
 #include "w2a_sock_mock.h"
 
-#define CHUNK_LINE_LIMIT 4096u    /* DUET_HTTP_MAX_CHUNK_LINE_BYTES */
+#define CHUNK_LINE_LIMIT 4096u     /* DUET_HTTP_MAX_CHUNK_LINE_BYTES */
 #define CHUNK_TRAILER_LIMIT 65536u /* DUET_HTTP_MAX_HEAD_BYTES */
 #define CHUNK_HEAD "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
 
@@ -46,11 +46,11 @@ static const struct
     unsigned long limit;
     unsigned long fixed; /* framing bytes around the filler that count too */
 } kChunkFraming[] = {
-    {"1;", "a", "\r\nx\r\n0\r\n\r\n", CHUNK_LINE_LIMIT, 4},     /* extension */
-    {"", "0", "1\r\nx\r\n0\r\n\r\n", CHUNK_LINE_LIMIT, 3},      /* leading zeros */
-    {"1", " ", "\r\nx\r\n0\r\n\r\n", CHUNK_LINE_LIMIT, 3},      /* blanks after the size */
-    {"1", "\r", "\nx\r\n0\r\n\r\n", CHUNK_LINE_LIMIT, 2},       /* CRs before the LF */
-    {"1\r\nx", "\r", "\n0\r\n\r\n", CHUNK_LINE_LIMIT, 4},       /* CRs after the data */
+    {"1;", "a", "\r\nx\r\n0\r\n\r\n", CHUNK_LINE_LIMIT, 4},          /* extension */
+    {"", "0", "1\r\nx\r\n0\r\n\r\n", CHUNK_LINE_LIMIT, 3},           /* leading zeros */
+    {"1", " ", "\r\nx\r\n0\r\n\r\n", CHUNK_LINE_LIMIT, 3},           /* blanks after the size */
+    {"1", "\r", "\nx\r\n0\r\n\r\n", CHUNK_LINE_LIMIT, 2},            /* CRs before the LF */
+    {"1\r\nx", "\r", "\n0\r\n\r\n", CHUNK_LINE_LIMIT, 4},            /* CRs after the data */
     {"1\r\nx\r\n0\r\n", "a: b\r\n", "\r\n", CHUNK_TRAILER_LIMIT, 2}, /* trailer lines */
     {"1\r\nx\r\n0\r\n", "a", "\r\n\r\n", CHUNK_TRAILER_LIMIT, 4},    /* one trailer line */
 };

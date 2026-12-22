@@ -1791,8 +1791,7 @@ __declspec(dllexport) INT WSARecv(SOCKET s, void* buffers, DWORD buffer_count, D
     {
         if (bufs[i].len == 0)
             continue;
-        const INT n =
-            ws2_recv_from(s, bufs[i].buf, (INT)bufs[i].len, (void*)0, (INT*)0, overlapped != (void*)0);
+        const INT n = ws2_recv_from(s, bufs[i].buf, (INT)bufs[i].len, (void*)0, (INT*)0, overlapped != (void*)0);
         if (n == SOCKET_ERROR)
         {
             if (total > 0)
@@ -1834,8 +1833,7 @@ __declspec(dllexport) INT WSASend(SOCKET s, void* buffers, DWORD buffer_count, D
     {
         if (bufs[i].len == 0)
             continue;
-        const INT n =
-            ws2_send_to(s, bufs[i].buf, (INT)bufs[i].len, (const void*)0, 0, overlapped != (void*)0);
+        const INT n = ws2_send_to(s, bufs[i].buf, (INT)bufs[i].len, (const void*)0, 0, overlapped != (void*)0);
         if (n == SOCKET_ERROR)
         {
             if (total > 0)
