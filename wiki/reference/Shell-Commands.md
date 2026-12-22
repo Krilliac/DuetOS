@@ -416,7 +416,7 @@ All write-side FAT operations are admin-gated.
 | `fstrim` | Issue TRIM / discard across mounted block volumes (admin) |
 | `fbdump [scaled]` | Dump 32-bpp framebuffer as base64 PPM over serial in bounded 1020-px strips (admin; ^C aborts) |
 | `gfx` | Graphics-stack overview (ICD counters + display info + render stats) |
-| `gfx stats` | Read-only frame counters (`frames composed`, `frames presented`, clean/partial/full); ungated, so a COM1 line can read them. Used by `tools/test/gfx-frames-clean-smoke.sh` |
+| `gfx stats` | Read-only frame counters (`frames composed`, `frames presented`, clean/partial/full, `compose time us` average / last / max); ungated, so a COM1 line can read them. Used by `tools/test/gfx-frames-clean-smoke.sh` |
 | `gfx reset` | Reset render-stats counters (frames composed/presented, dirty pixels) |
 | `vbe [W H [B]]` | Query / set Bochs VBE display mode |
 | `dpms [on\|standby\|suspend\|off]` | Query / set VESA monitor power state |
@@ -493,7 +493,7 @@ All write-side FAT operations are admin-gated.
 | `flushtlb`, `flush-tlb` | Reload CR3 (admin) | |
 | `perf <args>` | Perf-counter shell front-end (`perf dump`; admin) | |
 | `loadtest`, `stress` | Stress CPU and/or kernel heap to test stability under load (admin) | Subcommands: `spin [SECS]`, `cpu [SECS] [N]`, `mem [MIB] [SECS]`, `mix [SECS] [N] [MIB]`, `status`. Defaults SECS=5, N=2, MIB=4; no caps (KMalloc / SchedCreate failure is the ceiling). ^C aborts. One cpu/mix run at a time (shared with the boot stress driver): a second is refused with `$?`=1. Each run's bookkeeping is reference-counted by its workers, so a worker still stopping after the cleanup wait frees it on exit. |
-| `bench` | Microbenchmark kernel hot paths — cycles/op, ns/op, ops/sec (admin) | Subcommands: `kmalloc [ITERS]` (KMalloc(64) round-trip), `mutex [ITERS]` (uncontended `sched::Mutex`), `syscall [ITERS]` (`SyscallDispatch(SYS_GETPID)` — measures dispatcher path minus trap entry/exit), `wakeup [ITERS]` (`KEvent` set/wait, worker pinned to peer CPU on SMP; same-CPU on UP). `bench all [ITERS]` runs every benchmark. ns/op reads 0 if TSC calibration didn't run at boot — header line warns. Complement to `loadtest`: stress vs measure. |
+| `bench` | Microbenchmark kernel hot paths — cycles/op, ns/op, ops/sec (admin) | Subcommands: `kmalloc [ITERS]` (KMalloc(64) round-trip), `mutex [ITERS]` (uncontended `sched::Mutex`), `syscall [ITERS]` (`SyscallDispatch(SYS_GETPID)` — measures dispatcher path minus trap entry/exit), `wakeup [ITERS]` (`KEvent` set/wait, worker pinned to peer CPU on SMP; same-CPU on UP), `blend [ITERS]` (compositor row loops, scalar against vector: ns per 1000 pixels and Mpix/s). `bench all [ITERS]` runs every benchmark. ns/op reads 0 if TSC calibration didn't run at boot — header line warns. Complement to `loadtest`: stress vs measure. |
 
 ## Security & accounts
 
