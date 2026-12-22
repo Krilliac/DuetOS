@@ -486,10 +486,9 @@ void TestLiveCopyNeverUsesAvx2()
         u64 sse2_rows;
         u64 avx2_rows;
     };
-    for (const Case& c : {Case{&SurfaceCopy, SimdHostLevel::Avx2, 0, kH},
-                          Case{&SurfaceCopyToLive, SimdHostLevel::Avx2, kH, 0},
-                          Case{&SurfaceCopy, SimdHostLevel::Sse2, kH, 0},
-                          Case{&SurfaceCopyToLive, SimdHostLevel::Sse2, kH, 0}})
+    for (const Case& c :
+         {Case{&SurfaceCopy, SimdHostLevel::Avx2, 0, kH}, Case{&SurfaceCopyToLive, SimdHostLevel::Avx2, kH, 0},
+          Case{&SurfaceCopy, SimdHostLevel::Sse2, kH, 0}, Case{&SurfaceCopyToLive, SimdHostLevel::Sse2, kH, 0}})
     {
         std::vector<u32> src(static_cast<std::size_t>(kW) * kH);
         for (u32& p : src)
