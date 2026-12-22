@@ -14,6 +14,12 @@
 #include <stdlib.h>
 
 #define DUETOS_DX_HOST_SYSCALLS 1
+/* dx_vk.h leaves these to us; its ABI check (tools/test/vulkan-vk-abi.py) wants
+ * the first mention there to be the real wrapper. */
+static long long vk_syscall2(long long op, long long a1, long long a2);
+static long long vk_syscall3(long long op, long long a1, long long a2, long long a3);
+static long long vk_syscall4(long long op, long long a1, long long a2, long long a3, long long a4);
+static long long vk_syscall5(long long op, long long a1, long long a2, long long a3, long long a4, long long a5);
 #include "../../userland/libs/dx_vk.h" /* and dx_shared.h; before any pragma d3d11.c pushes */
 
 static void* dx_heap_alloc(SIZE_T n)
