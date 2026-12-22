@@ -11069,6 +11069,12 @@ set_property(
 )
 endif()
 
+# d-rofs: the shell's cat reads exFAT, ext4 and NTFS files, VfsCatNode extracted
+# verbatim from kernel/shell/shell_filesystem.cpp.
+add_host_test(shell_cat_foreign_rofs)
+target_compile_definitions(test_shell_cat_foreign_rofs PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(shell_cat_foreign_rofs shell/shell_filesystem.cpp "bool VfsCatNode" scf_vfs_cat_node)
+
 # FIX-dp-fat32-ntfs-route: file_route read-only mount enforcement (gm:s23:00),
 # canary/persistence + DuetFS inode canary tracking (gm:s23:01), and RamVol
 # handle is_canary stamping (gm:s23:02), extracted verbatim from kernel/fs/file_route.cpp.
@@ -11081,6 +11087,13 @@ host_kernel_function(dp_file_route_security fs/file_route.cpp "bool ParseDuetFsP
 host_kernel_function(dp_file_route_security fs/file_route.cpp "bool DuetFsResolvedMatchesPin" dpfr_duetfs_matches_pin)
 host_kernel_function(dp_file_route_security fs/file_route.cpp "bool ParseRamVolPath" dpfr_parse_ramvol_path)
 host_kernel_function(dp_file_route_security fs/file_route.cpp "bool ParseNtfsPath" dpfr_parse_ntfs_path)
+host_kernel_function_optional(dp_file_route_security fs/file_route.cpp "bool ParseExfatPath" dpfr_parse_exfat_path)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "bool IsLiveFileKind" dpfr_is_live_file_kind)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "u64 DeliverRegularRead" dpfr_deliver_regular_read)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "u64 HandleSize" dpfr_handle_size)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "static u64 ReadForProcessImpl" dpfr_read_for_process_impl)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "u64 ReadForProcess" dpfr_read_for_process)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "u64 DuplicateForChild" dpfr_duplicate_for_child)
 host_kernel_function(dp_file_route_security fs/file_route.cpp "bool AllowRenameEndpoints" dpfr_allow_rename_endpoints)
 host_kernel_function(dp_file_route_security fs/file_route.cpp "u64 OpenForProcess" dpfr_open_for_process)
 host_kernel_function(dp_file_route_security fs/file_route.cpp "bool FileWriteKindRequiresFsWriteCap" dpfr_file_write_cap_kind)
