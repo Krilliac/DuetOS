@@ -1,0 +1,274 @@
+/*
+ * What indexing a non-ASCII string costs a page script, and that it is right.
+ *
+ * Strings are stored as WTF-8, so finding UTF-16 unit N of a non-ASCII string
+ * means walking the text. That walk must count against the step budget: a page
+ * timer runs with the compositor waiting for it. A loop over the text in order
+ * must stay as cheap as over ASCII text, or ordinary pages in other scripts
+ * than Latin run out of budget.
+ *
+ * Cost(src) is the smallest step budget under which `src` finishes.
+ */
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include "arch/x86_64/serial.h"
+#include "debug/probes.h"
+#include "host_test_helper.h"
+#include "web/js/engine.h"
+#include "web/js/utf16.h"
+#include "web/js/value.h"
+
+namespace duetos::arch
+{
+void SerialWrite(const char*) {}
+void SerialWriteHex(u64) {}
+} // namespace duetos::arch
+
+namespace duetos::debug
+{
+void ProbeFire(ProbeId, u64, u64) {}
+} // namespace duetos::debug
+
+namespace duetos::core
+{
+[[noreturn]] void BoundsCheckedFailed(const char*, usize, usize)
+{
+    std::abort();
+}
+u64 RandomU64()
+{
+    return 0x123456789ABCDEF0ULL;
+}
+} // namespace duetos::core
+
+namespace duetos::time
+{
+u64 RealtimeFiletime()
+{
+    return 116444736000000000ULL + 17000000000000000ULL;
+}
+} // namespace duetos::time
+
+namespace
+{
+
+using namespace duetos;
+using duetos::core::ErrorCode;
+using duetos::core::Result;
+using namespace duetos::web::js;
+
+constexpr u64 kMaxBudget = 4'000'000;
+
+struct Eval
+{
+    bool ok = false;
+    ErrorCode err = ErrorCode::Ok;
+    std::string text;
+};
+
+Eval Run(const std::string& src, u64 budget)
+{
+    static std::vector<u8> arena(8u << 20);
+    EvalConfig cfg;
+    cfg.stepBudget = budget;
+    JsValue v = JsValue::Undefined();
+    char console[64] = {};
+    Result<void> r = JsEval(src.c_str(), static_cast<u32>(src.size()), &v, console, sizeof(console), cfg, arena.data(),
+                            arena.size());
+    Eval out;
+    out.ok = r.has_value();
+    if (!r)
+        out.err = r.error();
+    else if (v.type == JsType::String && v.as.str)
+        out.text.assign(v.as.str->data, v.as.str->len);
+    else if (v.IsNumber() && v.as.num.isInt)
+        out.text = std::to_string(v.as.num.ival);
+    else if (v.type == JsType::Boolean)
+        out.text = v.as.boolean ? "true" : "false";
+    return out;
+}
+
+i64 Cost(const std::string& expr)
+{
+    // The last walk of a script is on credit; the steps after it pay.
+    const std::string src = expr + " var end=1; end;";
+    const Eval full = Run(src, kMaxBudget);
+    if (!full.ok)
+    {
+        std::fprintf(stderr, "  does not finish (error %u): %s\n", static_cast<unsigned>(full.err), src.c_str());
+        EXPECT_TRUE(full.ok);
+        return 0;
+    }
+    u64 low = 0; // too little
+    u64 high = kMaxBudget;
+    while (high - low > 1)
+    {
+        const u64 mid = low + (high - low) / 2;
+        (Run(src, mid).ok ? high : low) = mid;
+    }
+    return static_cast<i64>(high);
+}
+
+// 30,000 two-byte characters.
+const std::string kLong = "var s='\xC3\xA9'.repeat(30000); ";
+
+void TestFarIndexIsCharged()
+{
+    const struct
+    {
+        const char* near;
+        const char* far;
+    } pairs[] = {
+        {"s.charCodeAt(0);", "s.charCodeAt(29999);"},
+        {"s.charAt(0);", "s.charAt(29999);"},
+        {"s.at(0);", "s.at(29999);"},
+        {"s.codePointAt(0);", "s.codePointAt(29999);"},
+        {"s[0];", "s[29999];"},
+        {"s.slice(0,1);", "s.slice(29998,29999);"},
+        {"s.substring(0,1);", "s.substring(29998,29999);"},
+        {"s.substr(0,1);", "s.substr(29998,1);"},
+        // `y` looks at one place only; the offset of the match still has to
+        // be turned into a unit index.
+        {"var r=/\xC3\xA9/y; r.lastIndex=0; r.exec(s).index;",
+         "var r=/\xC3\xA9/y; r.lastIndex=59998; r.exec(s).index;"},
+    };
+    for (const auto& p : pairs)
+    {
+        const i64 extra = Cost(kLong + p.far) - Cost(kLong + p.near);
+        if (extra < 300)
+            std::fprintf(stderr, "  %s costs only %lld steps more than the start of the text\n", p.far,
+                         static_cast<long long>(extra));
+        EXPECT_TRUE(extra >= 300);
+    }
+    // Going back and forth pays for every walk.
+    EXPECT_TRUE(Run(kLong + "for(var i=0;i<8000;i++){ s.charCodeAt(29999); s.charCodeAt(0); }", 500'000).err ==
+                ErrorCode::Timeout);
+}
+
+void TestSplitIsChargedByLength()
+{
+    for (const char* ch : {"\xC3\xA9", "x"})
+    {
+        const std::string head = std::string("var s='") + ch + "'.repeat(";
+        const i64 small = Cost(head + "500); s.split('');");
+        const i64 large = Cost(head + "4500); s.split('');");
+        if (large - small < 4000)
+            std::fprintf(stderr, "  4,000 more characters cost %lld steps\n", static_cast<long long>(large - small));
+        EXPECT_TRUE(large - small >= 4000);
+        EXPECT_TRUE(large - small < 4 * 4000);
+    }
+}
+
+void TestWalkInOrderStaysCheap()
+{
+    const std::string loop = "'.repeat(4000); var n=0; for(var i=0;i<s.length;i++) n+=s.charCodeAt(i); n;";
+    const i64 ascii = Cost("var s='x" + loop);
+    const i64 other = Cost("var s='\xC3\xA9" + loop);
+    if (other > ascii + ascii / 10)
+        std::fprintf(stderr, "  in-order loop: %lld steps, ASCII %lld\n", static_cast<long long>(other),
+                     static_cast<long long>(ascii));
+    EXPECT_TRUE(other <= ascii + ascii / 10);
+}
+
+// The remembered position must never change an answer: compare with a plain
+// walk for every index, whatever was looked up before.
+void TestAnyOrderGivesTheSameAnswer()
+{
+    const std::string texts[] = {
+        "a\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80z\xF0\x9F\x98\x80\xF0\x9F\x98\x80q\xC3\xA9",
+        "\xF0\x9F\x98\x80",
+        // Broken bytes, a lone surrogate and a cut-off sequence at the end.
+        "\x80\xBFx\xED\xA0\x80\xC3\xE4\xB8y\xF0\x9F\x98",
+    };
+    for (const std::string& t : texts)
+    {
+        std::vector<u32> units;     // by walking
+        std::vector<u32> unitStart; // byte offset of the sequence a unit is in
+        std::vector<bool> low;
+        for (u32 i = 0; i < t.size();)
+        {
+            u32 cp = 0;
+            const u32 n = Wtf8Decode(t.data(), static_cast<u32>(t.size()), i, cp);
+            if (cp >= 0x10000u)
+            {
+                units.push_back(0xD800u | ((cp - 0x10000u) >> 10));
+                units.push_back(0xDC00u | ((cp - 0x10000u) & 0x3FFu));
+                unitStart.insert(unitStart.end(), 2, i);
+                low.insert(low.end(), {false, true});
+            }
+            else
+            {
+                units.push_back(cp);
+                unitStart.push_back(i);
+                low.push_back(false);
+            }
+            i += n;
+        }
+        const JsString s{t.data(), static_cast<u32>(t.size()), 0, 0};
+        const u32 count = static_cast<u32>(units.size());
+        EXPECT_EQ(JsStrUnitLen(&s), count);
+        for (u32 first = 0; first <= count; ++first)
+            for (u32 second = 0; second <= count; ++second)
+                for (const u32 u : {first, second})
+                {
+                    bool mid = false;
+                    const u32 b = JsStrUnitToByte(&s, u, &mid);
+                    EXPECT_EQ(b, u < count ? unitStart[u] : static_cast<u32>(t.size()));
+                    EXPECT_EQ(mid, u < count && low[u]);
+                    if (u < count)
+                        EXPECT_EQ(JsStrUnitAt(&s, u), units[u]);
+                    if (!mid)
+                        EXPECT_EQ(JsStrByteToUnit(&s, b), u);
+                }
+    }
+}
+
+void TestResultsFromScripts()
+{
+    const struct
+    {
+        const char* src;
+        const char* want;
+    } cases[] = {
+        {"var s='a\xC3\xA9\xF0\x9F\x98\x80z'; [s.charCodeAt(4), s.charCodeAt(1), s.charCodeAt(3), "
+         "s.charCodeAt(2)].join();",
+         "122,233,56832,55357"},
+        {"var s='a\xC3\xA9\xF0\x9F\x98\x80z'; s[4] + s[1] + s[0];", "z\xC3\xA9"
+                                                                    "a"},
+        // A slice that starts and ends inside a pair, after a look at the end.
+        {"var s='\xF0\x9F\x98\x80q\xF0\x9F\x98\x80'; s.charAt(4); var t=s.slice(1,4);"
+         " [t.length, t.charCodeAt(0), t.charCodeAt(1), t.charCodeAt(2)].join();",
+         "3,56832,113,55357"},
+        {"'a\xF0\x9F\x98\x80\xC3\xA9'.split('').length;", "4"},
+        {"var p='a\xF0\x9F\x98\x80\xC3\xA9'.split(''); [p[1].charCodeAt(0), p[2].charCodeAt(0), p[3]].join();",
+         "55357,56832,\xC3\xA9"},
+        {"'a\xF0\x9F\x98\x80\xC3\xA9'.split('').join('') === 'a\xF0\x9F\x98\x80\xC3\xA9';", "true"},
+        {"var o=[]; '\xC3\xA9x\xF0\x9F\x98\x80x\xC3\xA9x'.replace(/x/g, function(m, i){ o.push(i); return m; }); "
+         "o.join();",
+         "1,4,6"},
+        {"'\xC3\xA9\xF0\x9F\x98\x80x'.search(/x/);", "3"},
+    };
+    for (const auto& c : cases)
+    {
+        const Eval e = Run(c.src, kMaxBudget);
+        if (!e.ok || e.text != c.want)
+            std::fprintf(stderr, "  %s\n    got \"%s\", want \"%s\"\n", c.src, e.text.c_str(), c.want);
+        EXPECT_TRUE(e.ok && e.text == c.want);
+    }
+}
+
+} // namespace
+
+int main()
+{
+    TestFarIndexIsCharged();
+    TestSplitIsChargedByLength();
+    TestWalkInOrderStaysCheap();
+    TestAnyOrderGivesTheSameAnswer();
+    TestResultsFromScripts();
+    return duetos_host_test::finish_main("test_web_js_string_index");
+}
