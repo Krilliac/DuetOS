@@ -399,9 +399,15 @@ EventRouteResult EventRingPopRouted(Runtime& rt, EventClaimFn claim, void* ctx, 
     XhciSpinLockGuard evt_guard(rt.evt_lock);
     if (rt.evt_ring == nullptr || rt.evt_slots == 0 || rt.evt_idx >= rt.evt_slots)
         return EventRouteResult::Empty;
-    const Trb e = rt.evt_ring[rt.evt_idx];
-    if ((e.control & 1u) != (rt.evt_cycle & 1u))
+    // The controller writes the cycle bit last, so it must be read first. A
+    // plain struct copy loads the pointer before it: caught mid-write, that
+    // pairs last lap's pointer with a fresh cycle bit, the completion goes to
+    // the wrong transfer and its waiter runs into the timeout.
+    const Trb& slot = rt.evt_ring[rt.evt_idx];
+    const u32 control = AtomicLoadU32Acquire(&slot.control);
+    if ((control & 1u) != (rt.evt_cycle & 1u))
         return EventRouteResult::Empty;
+    const Trb e = slot;
     AdvanceEventRing(rt);
     if (claim != nullptr && claim(e, ctx))
     {
