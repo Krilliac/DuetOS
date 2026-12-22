@@ -163,8 +163,11 @@ For trust, two adjacent primitives complement domains:
 - **`guard.h`** — image loading gate. Inspects native ELF and Windows
   PE images for suspicious patterns (W+X sections, name-denylist,
   packer-no-imports). Modes: `Enforce` (default: Warn and Deny verdicts
-  open a prompt that denies on timeout) and `Advisory` (only with
-  `guard=advisory` or the admin command; logs and loads). See
+  open a prompt that denies on timeout), `Advisory` (logs and loads) and
+  `Off`. An operator selects Advisory with `guard=advisory` at boot, the
+  admin commands `guard advisory` or `policy set lab`, or the Control
+  Center toggle in a local admin session. Only the admin command
+  `guard off` selects Off. See
   [Security Exceptions](Security-Exceptions.md).
 - **`canary.h`** — filesystem self-defense walls. Registered canary
   paths + per-boot randomised honeypot file names. Touches fire

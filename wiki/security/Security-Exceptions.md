@@ -10,8 +10,13 @@ default matches. Both offer the same escape hatch: an *exception*.
 
 An image with a Warn or Deny verdict and nobody at the console is
 **denied**: the guard prompt default-denies on timeout, and there is no
-"allow on timeout" switch. The guard can be weakened only by an operator:
-`guard=advisory` at boot, or `guard advisory|off` from an admin line.
+"allow on timeout" switch. Only an operator can weaken the guard:
+
+- `guard=advisory` at boot
+- `guard advisory|off` or `policy set lab` from an admin line (the Lab
+  profile sets the guard to Advisory)
+- the Control Center guard toggle, with a local admin session (it switches
+  between Enforce and Advisory)
 
 The firewall is different. It ships with default **allow** in both
 directions and drops only what a Deny rule matches, until an operator sets
