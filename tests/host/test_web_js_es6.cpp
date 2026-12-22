@@ -454,6 +454,44 @@ void TestUncatchable()
              "outer");
 }
 
+// The length and name of a bound function never recurse per bind() level: a
+// page can build a chain far longer than any native stack (kernel tasks have
+// 128 KiB). The chain needs more room than the shared static arena.
+void ExpectBigJs(const char* src, const char* want, int line)
+{
+    static constexpr u64 kBigArena = 128ULL * 1024 * 1024;
+    u8* scratch = static_cast<u8*>(std::aligned_alloc(16, kBigArena));
+    if (!scratch)
+        std::abort();
+    EvalConfig cfg;
+    cfg.stepBudget = 1'000'000'000ULL;
+    JsValue v = JsValue::Undefined();
+    char conBuf[64] = {};
+    Result<void> r =
+        JsEval(src, static_cast<u32>(core::StrLen(src)), &v, conBuf, sizeof(conBuf), cfg, scratch, kBigArena);
+    char got[128] = {};
+    if (!r.has_value())
+        std::snprintf(got, sizeof(got), "error %u", static_cast<unsigned>(r.error()));
+    else
+        got[ValueToChars(v, got, sizeof(got) - 1)] = '\0';
+    CheckStrEq(got, want, src, line);
+    std::free(scratch);
+}
+
+void TestBoundChain()
+{
+    CHECK_JS("function f(a, b, c) {} let g = f.bind(null, 1).bind(null, 2); g.length + ',' + g.name;",
+             "1,bound bound f");
+    CHECK_JS("function f(a) {} f.bind(null, 1, 2, 3).length;", "0");
+    // length is fixed at bind time (ECMA-262 20.2.3.2).
+    CHECK_JS("function f(a, b) {} let g = f.bind(null); Object.defineProperty(f, 'length', { value: 9 }); g.length;",
+             "2");
+    ExpectBigJs("var f=function(){}; for(var i=0;i<600;i++) f=f.bind(null); f.name.slice(0,12)+f.name.length;",
+                "bound bound 3600", __LINE__);
+    ExpectBigJs("var f=function(a,b){}; for(var i=0;i<200000;i++) f=f.bind(null); f.length;", "2", __LINE__);
+    ExpectBigJs("var f=function(a,b){}; for(var i=0;i<200000;i++) f=f.bind(null); f.name.length;", "1200000", __LINE__);
+}
+
 } // namespace
 
 int main()
@@ -473,6 +511,7 @@ int main()
 
     // Full boot selftest battery: regression guard for the engine edits.
     duetos::web::js::JsSelfTest();
+    TestBoundChain();
 
     if (g_failures != 0)
     {
