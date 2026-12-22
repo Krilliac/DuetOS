@@ -37,10 +37,6 @@ static long long winmm_audio_device_info(long long op)
 {
     return fad_info((unsigned long long)op);
 }
-static long long winmm_audio_write(const void* pcm, unsigned long bytes)
-{
-    return fad_write(pcm, (unsigned)bytes);
-}
 static long long winmm_audio_read(void* dst, unsigned long bytes)
 {
     (void)dst;
@@ -77,8 +73,9 @@ static struct
 static unsigned g_cbs = 0;
 static HANDLE g_refill = NULL; /* the callback writes the finished header again */
 static int g_refills = 0;
-static void wave_cb(HANDLE h, unsigned msg, unsigned long long inst, unsigned long long p1, unsigned long long p2)
+static void wave_cb(size_t hwo, unsigned msg, size_t inst, size_t p1, size_t p2)
 {
+    HANDLE h = (HANDLE)hwo;
     (void)p2;
     if (g_cbs < 256)
     {

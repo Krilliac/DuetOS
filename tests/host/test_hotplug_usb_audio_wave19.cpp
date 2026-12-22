@@ -913,6 +913,7 @@ void TestWave19Cycle1ReviewRegressions()
     const i16 src_pcm[4] = {10000, -8000, 4000, -2000};
     i16 out_pcm[4] = {};
     EXPECT_EQ(UsbAudioPrimaryPushPcmS16StereoScaled(src_pcm, 2u, /*volume_pct=*/25u, /*muted=*/false), 2u);
+    EXPECT_EQ(UsbAudioPrimaryBufferedFrames(), 2u);
     EXPECT_EQ(UsbAudioGetVolume(primary), 80u);
     EXPECT_FALSE(UsbAudioIsMuted(primary));
     EXPECT_EQ(UsbAudioPopPcmS16Stereo(primary, out_pcm, 2u), 2u);

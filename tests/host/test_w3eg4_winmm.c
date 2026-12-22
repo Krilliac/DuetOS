@@ -17,6 +17,8 @@
 
 #include <pthread.h>
 #include <stdlib.h>
+
+#include "duet_audio_fake_device.h"
 #include <unistd.h>
 
 #define __stdcall
@@ -68,12 +70,6 @@ static unsigned int winmm_current_tid(void)
 static long long winmm_audio_device_info(long long op)
 {
     (void)op;
-    return 0;
-}
-static long long winmm_audio_write(const void* pcm, unsigned long bytes)
-{
-    (void)pcm;
-    (void)bytes;
     return 0;
 }
 static long long winmm_audio_read(void* dst, unsigned long bytes)

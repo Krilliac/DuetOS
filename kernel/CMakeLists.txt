@@ -1614,6 +1614,11 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
         list(APPEND _extra_32_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_checked_mul.h")
+    elseif("${name}" STREQUAL "winmm")
+        list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_audio_mix.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_audio_engine.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_waveout.h")
     elseif("${name}" STREQUAL "steam_api")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_appid_parse.h")
     elseif("${name}" STREQUAL "ntdll")
@@ -1848,6 +1853,16 @@ macro(duetos_stub_dll name base_va exports)
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_dxbc_vm.h")
     elseif("${name}" MATCHES "^(dxgi|ddraw|dinput8|dsound|dwrite|mmdevapi|xaudio2_8)$")
         list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h")
+        if("${name}" MATCHES "^(dsound|mmdevapi|xaudio2_8)$")
+            list(APPEND _extra_stub_deps
+                "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_audio_mix.h"
+                "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_audio_engine.h")
+        endif()
+    elseif("${name}" STREQUAL "winmm")
+        list(APPEND _extra_stub_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_audio_mix.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_audio_engine.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_waveout.h")
     elseif("${name}" STREQUAL "user32")
         # user32.c includes its pure cores (dialog focus/font, case map, SPI,
         # keyboard layout, scroll, wsprintf) from the same directory.

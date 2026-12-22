@@ -1232,6 +1232,12 @@ u32 UsbAudioPrimaryPushPcmS16StereoScaled(const i16* samples, u32 frame_count, u
     return UsbAudioPushPcmS16StereoScaled(dev, samples, frame_count, volume_pct, muted);
 }
 
+u32 UsbAudioPrimaryBufferedFrames()
+{
+    UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
+    return UsbAudioAvailableFrames(FindPrimaryDeviceLocked());
+}
+
 void UsbAudioPrimarySetVolume(u8 volume_pct)
 {
     UsbAudioRegistryLockGuard guard(g_usb_audio_lock);

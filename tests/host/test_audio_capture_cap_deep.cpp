@@ -122,6 +122,10 @@ u32 CaptureStreamPos()
 {
     return 0x222;
 }
+u32 QueuedFramesForOwner(u64)
+{
+    return 0;
+}
 bool IsActive()
 {
     return false;

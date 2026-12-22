@@ -202,6 +202,24 @@ void TestProducerSlotCapacityAndRelease()
     EXPECT_EQ(CursorTableAcquire(&table, 555u), 3u);
 }
 
+// SYS_AUDIO_DEVICE_INFO op 10: how much of a process's own sound is still to
+// be heard, across a wrap of the DMA position and after it ran dry.
+void TestQueuedForOwner()
+{
+    AudioCursorTable table{};
+    CursorTableInit(&table, kTestRingFrames, kTestLeadFrames);
+    i16 ring[kTestRingFrames * kChannels] = {};
+    const i16 burst[20 * kChannels] = {};
+    EXPECT_EQ(CursorTableQueuedForOwner(&table, 7u), 0u);
+    EXPECT_EQ(CursorTableWriteForOwner(&table, ring, 7u, burst, 20, 50 * kBytesPerFrame), 20u);
+    EXPECT_EQ(CursorTableQueuedForOwner(&table, 7u), 20u + kTestLeadFrames);
+    EXPECT_EQ(CursorTableQueuedForOwner(&table, 8u), 0u);
+    CursorTableSyncLpib(&table, 2 * kBytesPerFrame); // 16 frames on, past the end of the 64-frame ring
+    EXPECT_EQ(CursorTableQueuedForOwner(&table, 7u), 12u);
+    CursorTableSyncLpib(&table, 30 * kBytesPerFrame);
+    EXPECT_EQ(CursorTableQueuedForOwner(&table, 7u), 0u);
+}
+
 } // namespace
 
 int main()
@@ -211,5 +229,6 @@ int main()
     TestLpibCatchUpAndUnderrunReset();
     TestSaturatingMixClampingAndMasterGain();
     TestProducerSlotCapacityAndRelease();
+    TestQueuedForOwner();
     return ::duetos_host_test::finish_main("audio_cursors");
 }

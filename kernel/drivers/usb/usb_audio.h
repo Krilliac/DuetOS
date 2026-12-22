@@ -466,6 +466,8 @@ UsbAudioDevice* UsbAudioPrimaryDevice();
 /// Convenience wrappers operating on the primary USB Audio output device.
 u32 UsbAudioPrimaryPushPcmS16Stereo(const i16* samples, u32 frame_count);
 u32 UsbAudioPrimaryPushPcmS16StereoScaled(const i16* samples, u32 frame_count, u8 volume_pct, bool muted);
+/// Frames waiting in the primary device's ring; 0 when there is none.
+u32 UsbAudioPrimaryBufferedFrames();
 void UsbAudioPrimarySetVolume(u8 volume_pct);
 void UsbAudioPrimarySetMute(bool muted);
 void UsbAudioPrimaryClearRing();

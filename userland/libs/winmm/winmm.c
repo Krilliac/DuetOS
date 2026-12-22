@@ -1,11 +1,12 @@
 /*
  * userland/libs/winmm/winmm.c — multimedia timer + sound stubs.
  * timeGetTime returns ms since boot; timeSetEvent runs callbacks
- * from a polling service thread (~10 ms cadence); the rest of the
- * surface is pretend-success.
+ * from a polling service thread (~10 ms cadence); waveOut* plays
+ * through common/duet_waveout.h; waveIn* reads the kernel's capture
+ * ring; PlaySound and MCI do nothing.
  */
 
-#include "../common/duet_audio_mix.h"
+#include "../common/duet_waveout.h"
 
 typedef unsigned int UINT;
 typedef unsigned int MMRESULT;
@@ -391,48 +392,10 @@ __declspec(dllexport) MMRESULT mciSendStringA(const char* cmd, char* ret, UINT r
     return 0x110;
 }
 
-/* waveOut*: digital-audio output. T12-03 partial — surfaces the
- * real HDA device count via SYS_AUDIO_DEVICE_INFO (op 0) so a PE
- * that probes "is audio available?" sees `1` when an HDA codec
- * has been brought up, `0` otherwise. waveOutOpen returns a
- * sentinel handle when a device is present so the caller's
- * subsequent waveOutPrepareHeader / waveOutWrite calls can
- * proceed; samples are still dropped because the kernel-side DMA
- * buffer alloc + BDL programming are deferred (see Roadmap
- * §"Audio — HDA codec / stream programming"). The full
- * "samples reach the codec" path lands when the DMA-coherent
- * buffer pool grows the audio backend.
- *
- * WAVEHDR layout that waveOutPrepareHeader / waveOutWrite expect:
- *   +0  LPSTR     lpData
- *   +8  DWORD     dwBufferLength
- *   +12 DWORD     dwBytesRecorded
- *   +16 DWORD_PTR dwUser
- *   +24 DWORD     dwFlags          ← WHDR_PREPARED = 0x2, WHDR_DONE = 0x1
- *   +28 DWORD     dwLoops
- *   +32 LPWAVEHDR lpNext
- *   +40 DWORD_PTR reserved
- * Stamping WHDR_DONE on Write is what real Windows does after
- * the device has played the buffer; mirroring that lets a PE's
- * "did the buffer drain?" loop terminate even though no audio
- * actually played.
- */
 #define WHDR_DONE 0x00000001u
 #define WHDR_PREPARED 0x00000002u
 
-#define MM_AUDIO_HDA_HANDLE_SENTINEL ((HANDLE)0xA1A0001ULL)
 #define MM_AUDIO_HDA_CAPTURE_HANDLE_SENTINEL ((HANDLE)0xA1A0002ULL)
-
-#define TIME_MS 0x0001u
-#define TIME_SAMPLES 0x0002u
-#define TIME_BYTES 0x0004u
-
-static DWORD g_waveout_volume = 0xFFFFFFFFu; /* low 16 = L, high 16 = R */
-static UINT g_waveout_fmt = DUET_AUDIO_FMT_S16;
-static UINT g_waveout_ch = 2u;
-static UINT g_waveout_rate = 48000u;
-static UINT g_waveout_align = 4u;
-static DWORD g_waveout_bytes_written = 0u;
 
 static UINT g_wavein_fmt = DUET_AUDIO_FMT_S16;
 static UINT g_wavein_ch = 2u;
@@ -447,21 +410,6 @@ static long long winmm_audio_device_info(long long op)
                      : "=a"(rv)
                      : "a"((long long)198), /* SYS_AUDIO_DEVICE_INFO */
                        "D"(op)
-                     : "memory");
-    return rv;
-}
-
-/* SYS_AUDIO_WRITE: hand the kernel HDA backend a PCM buffer and let
- * it DMA + RUN the stream. Returns frames accepted (0 if no backend
- * / bad args). The kernel bounded-copies, so passing the app's own
- * buffer pointer is safe. */
-static long long winmm_audio_write(const void* pcm, unsigned long bytes)
-{
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)210), /* SYS_AUDIO_WRITE */
-                       "D"(pcm), "S"((long long)bytes)
                      : "memory");
     return rv;
 }
@@ -481,157 +429,58 @@ static long long winmm_audio_read(void* dst, unsigned long bytes)
 
 #endif /* !DUETOS_WINMM_HOST_TEST */
 
+/* waveOut*: queue, callbacks and position live in common/duet_waveout.h. */
 __declspec(dllexport) UINT waveOutGetNumDevs(void)
 {
-    long long n = winmm_audio_device_info(0);
-    if (n < 0)
-        return 0;
-    return (UINT)n;
+    return duet_wo_device_count();
 }
 
 __declspec(dllexport) MMRESULT waveOutOpen(HANDLE* h, UINT id, const void* fmt, void* cb, unsigned long long user,
                                            DWORD flags)
 {
-    (void)id;
-    (void)cb;
-    (void)user;
-    (void)flags;
-    if (winmm_audio_device_info(0) <= 0)
-    {
-        if (h)
-            *h = (HANDLE)0;
-        return 0x6; /* MMSYSERR_NODRIVER — caller falls back. */
-    }
-    UINT bits = 16u;
-    duet_audio_parse_waveformat(fmt, &g_waveout_fmt, &g_waveout_ch, &g_waveout_rate, &bits, &g_waveout_align);
-    g_waveout_bytes_written = 0u;
-    if (h)
-        *h = MM_AUDIO_HDA_HANDLE_SENTINEL;
-    return MMSYSERR_NOERROR;
+    return duet_wo_open((DuetAePtr*)h, id, fmt, (DuetAePtr)cb, (DuetAePtr)user, flags);
 }
 
 __declspec(dllexport) MMRESULT waveOutClose(HANDLE h)
 {
-    (void)h;
-    return MMSYSERR_NOERROR;
+    return duet_wo_close((DuetAePtr)h);
 }
 
 __declspec(dllexport) MMRESULT waveOutPrepareHeader(HANDLE h, void* hdr, UINT cb)
 {
-    (void)h;
-    (void)cb;
-    /* Stamp WHDR_PREPARED into dwFlags (offset +24 in WAVEHDR). */
-    if (hdr != (void*)0)
-    {
-        unsigned char* p = (unsigned char*)hdr;
-        DWORD f;
-        __builtin_memcpy(&f, p + 24, sizeof(f));
-        f |= WHDR_PREPARED;
-        __builtin_memcpy(p + 24, &f, sizeof(f));
-    }
-    return MMSYSERR_NOERROR;
+    return duet_wo_prepare((DuetAePtr)h, (DuetWaveHdr*)hdr, cb);
 }
 
 __declspec(dllexport) MMRESULT waveOutUnprepareHeader(HANDLE h, void* hdr, UINT cb)
 {
-    (void)h;
-    (void)cb;
-    if (hdr != (void*)0)
-    {
-        unsigned char* p = (unsigned char*)hdr;
-        DWORD f;
-        __builtin_memcpy(&f, p + 24, sizeof(f));
-        f &= ~WHDR_PREPARED;
-        __builtin_memcpy(p + 24, &f, sizeof(f));
-    }
-    return MMSYSERR_NOERROR;
+    return duet_wo_unprepare((DuetAePtr)h, (DuetWaveHdr*)hdr, cb);
 }
 
 __declspec(dllexport) MMRESULT waveOutWrite(HANDLE h, void* hdr, UINT cb)
 {
-    (void)h;
-    (void)cb;
-    /* Convert/resample/scale WAVEHDR PCM to 48 kHz S16LE stereo honoring
-     * waveOutSetVolume, submit to kernel HDA mixer, then stamp WHDR_DONE. */
-    if (hdr != (void*)0)
-    {
-        unsigned char* p = (unsigned char*)hdr;
-        unsigned char* lp_data;
-        DWORD buf_len;
-        DWORD f;
-        __builtin_memcpy(&lp_data, p + 0, sizeof(lp_data));
-        __builtin_memcpy(&buf_len, p + 8, sizeof(buf_len));
-        if (lp_data != (unsigned char*)0 && buf_len != 0u)
-        {
-            UINT align = g_waveout_align ? g_waveout_align : 4u;
-            UINT src_frames = buf_len / align;
-            int vol_l = duet_audio_u16vol_to_q15(g_waveout_volume & 0xFFFFu);
-            int vol_r = duet_audio_u16vol_to_q15((g_waveout_volume >> 16) & 0xFFFFu);
-            if (g_waveout_fmt == DUET_AUDIO_FMT_S16 && g_waveout_ch == 2u && g_waveout_rate == 48000u &&
-                vol_l == DUET_AUDIO_Q15_UNITY && vol_r == DUET_AUDIO_Q15_UNITY)
-            {
-                (void)winmm_audio_write(lp_data, (unsigned long)buf_len);
-            }
-            else if (src_frames > 0u)
-            {
-                DuetAudioMixParams mp;
-                duet_audio_params_init_default(&mp);
-                mp.src_format = g_waveout_fmt;
-                mp.src_channels = g_waveout_ch ? g_waveout_ch : 2u;
-                mp.src_sample_rate = g_waveout_rate ? g_waveout_rate : 48000u;
-                mp.dst_sample_rate = 48000u;
-                mp.use_matrix = 1;
-                if (mp.src_channels == 1u)
-                {
-                    mp.matrix_q15[0] = vol_l;
-                    mp.matrix_q15[1] = vol_r;
-                }
-                else
-                {
-                    mp.matrix_q15[0] = vol_l;
-                    mp.matrix_q15[mp.src_channels + 1u] = vol_r;
-                }
-
-                UINT step = 128u;
-                if (mp.src_sample_rate < 48000u)
-                {
-                    step = (128u * mp.src_sample_rate) / 48000u;
-                    if (step == 0u)
-                        step = 1u;
-                }
-                short out_buf[256u * 2u];
-                UINT off = 0u;
-                while (off < src_frames)
-                {
-                    UINT chunk = src_frames - off;
-                    if (chunk > step)
-                        chunk = step;
-                    UINT got = duet_audio_mix_to_s16_stereo(lp_data + off * align, chunk, &mp, out_buf, 256u, 0);
-                    if (got > 0u)
-                        (void)winmm_audio_write(out_buf, (unsigned long)(got * 4u));
-                    off += chunk;
-                }
-            }
-            g_waveout_bytes_written += buf_len;
-        }
-        __builtin_memcpy(&f, p + 24, sizeof(f));
-        f |= WHDR_DONE;
-        __builtin_memcpy(p + 24, &f, sizeof(f));
-    }
-    return MMSYSERR_NOERROR;
+    return duet_wo_write((DuetAePtr)h, (DuetWaveHdr*)hdr, cb);
 }
 
 __declspec(dllexport) MMRESULT waveOutReset(HANDLE h)
 {
-    (void)h;
-    g_waveout_bytes_written = 0u;
-    return MMSYSERR_NOERROR;
+    return duet_wo_reset((DuetAePtr)h);
 }
 
+__declspec(dllexport) MMRESULT waveOutPause(HANDLE h)
+{
+    return duet_wo_pause((DuetAePtr)h, 1);
+}
+
+__declspec(dllexport) MMRESULT waveOutRestart(HANDLE h)
+{
+    return duet_wo_pause((DuetAePtr)h, 0);
+}
+
+/* One volume for the device, whichever handle or device id is given. */
 __declspec(dllexport) MMRESULT waveOutSetVolume(HANDLE h, DWORD vol)
 {
     (void)h;
-    g_waveout_volume = vol;
+    __atomic_store_n(&g_duet_wo_volume, vol, __ATOMIC_RELAXED);
     return MMSYSERR_NOERROR;
 }
 
@@ -639,7 +488,7 @@ __declspec(dllexport) MMRESULT waveOutGetVolume(HANDLE h, DWORD* vol)
 {
     (void)h;
     if (vol)
-        *vol = g_waveout_volume;
+        *vol = __atomic_load_n(&g_duet_wo_volume, __ATOMIC_RELAXED);
     return MMSYSERR_NOERROR;
 }
 
@@ -684,31 +533,7 @@ __declspec(dllexport) MMRESULT waveOutGetDevCapsW(unsigned long long uDeviceID, 
 
 __declspec(dllexport) MMRESULT waveOutGetPosition(HANDLE hwo, void* pmmt, UINT cbmmt)
 {
-    (void)hwo;
-    if (pmmt && cbmmt >= 8u)
-    {
-        unsigned char* b = (unsigned char*)pmmt;
-        DWORD req_type = 0u;
-        __builtin_memcpy(&req_type, b + 0, sizeof(req_type));
-        long long hw_pos = winmm_audio_device_info(8);
-        DWORD bytes_pos = (hw_pos > 0) ? (DWORD)hw_pos : g_waveout_bytes_written;
-        DWORD out_val = bytes_pos;
-        if (req_type == TIME_SAMPLES)
-        {
-            out_val = bytes_pos / 4u;
-        }
-        else if (req_type == TIME_MS)
-        {
-            out_val = (DWORD)(((unsigned long long)(bytes_pos / 4u) * 1000ULL) / 48000ULL);
-        }
-        else
-        {
-            req_type = TIME_BYTES;
-            __builtin_memcpy(b + 0, &req_type, sizeof(req_type));
-        }
-        __builtin_memcpy(b + 4, &out_val, sizeof(out_val));
-    }
-    return MMSYSERR_NOERROR;
+    return duet_wo_position((DuetAePtr)hwo, (DuetAeU32*)pmmt, cbmmt);
 }
 
 /* waveIn* — backed by HDA capture stream (SYS_AUDIO_DEVICE_INFO(4..7) +

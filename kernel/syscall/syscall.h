@@ -2011,6 +2011,8 @@ enum SyscallNumber : u64
     //         7 = capture bit depth (16 if capture active)
     //         8 = current playback DMA StreamPos() in bytes
     //         9 = current capture DMA CaptureStreamPos() in bytes
+    //        10 = 1 + frames this process has written and not yet heard,
+    //             0 if there is no active playback output
     // Returns the queried value, or 0 on bad op / no device.
     SYS_AUDIO_DEVICE_INFO = 198,
 

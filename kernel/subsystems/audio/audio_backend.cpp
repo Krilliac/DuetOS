@@ -268,6 +268,16 @@ bool ReadUsbPrimarySnapshot(UsbPrimarySnapshot* out)
     return true;
 }
 
+// The DMA position, read with g_mixer_lock held. The cursor table takes a
+// position behind the last one as a full turn of the ring, so two tasks must
+// not read it first and then take the lock in the other order.
+duetos::u32 StreamPosMixerLocked()
+{
+    return g.pcm_handle == drivers::audio::hda::kHdaPcmInvalidHandle
+               ? 0u
+               : drivers::audio::hda::HdaPcmStreamPos(g.pcm_handle);
+}
+
 template <typename Fn> bool WithPlaybackRingLocked(bool sync_for_device, Fn&& fn)
 {
     if (g.pcm_handle != drivers::audio::hda::kHdaPcmInvalidHandle)
@@ -924,8 +934,8 @@ duetos::u32 WritePcmProducer(duetos::u32 producer_id, const duetos::i16* samples
             return 0;
         return drivers::usb::UsbAudioPrimaryPushPcmS16StereoScaled(samples, frame_count, eff_vol, eff_muted);
     }
-    const duetos::u32 lpib = StreamPos();
     auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    const duetos::u32 lpib = StreamPosMixerLocked();
     if (g_cursor_table.buffer_frames == 0)
         CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
     const duetos::u8 vol = AtomicLoadU8(&g_master_volume);
@@ -959,8 +969,8 @@ duetos::u32 WritePcmForOwner(duetos::u64 owner_pid, const duetos::i16* samples, 
         const duetos::u8 eff_vol = AudioEffectiveOwnerVolume(owner_pid, &eff_muted);
         return drivers::usb::UsbAudioPrimaryPushPcmS16StereoScaled(samples, frame_count, eff_vol, eff_muted);
     }
-    const duetos::u32 lpib = StreamPos();
     auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    const duetos::u32 lpib = StreamPosMixerLocked();
     if (g_cursor_table.buffer_frames == 0)
         CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
     const duetos::u8 vol = AtomicLoadU8(&g_master_volume);
@@ -977,6 +987,17 @@ duetos::u32 WritePcmForOwner(duetos::u64 owner_pid, const duetos::i16* samples, 
         });
     sync::SpinLockRelease(g_mixer_lock, flags);
     return written;
+}
+
+duetos::u32 QueuedFramesForOwner(duetos::u64 owner_pid)
+{
+    if (AudioGetOutputBackend() == AudioOutputBackend::UsbAudio && drivers::usb::UsbAudioHasActiveOutput())
+        return drivers::usb::UsbAudioPrimaryBufferedFrames();
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    CursorTableSyncLpib(&g_cursor_table, StreamPosMixerLocked());
+    const duetos::u32 queued = CursorTableQueuedForOwner(&g_cursor_table, owner_pid);
+    sync::SpinLockRelease(g_mixer_lock, flags);
+    return queued;
 }
 
 duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid)

@@ -7386,7 +7386,7 @@
         "mode": "dynamic",
         "capabilities": [],
         "owner": "kernel/syscall/audio_syscall.cpp",
-        "rationale": "Playback ops (0-3, 8) are open. Capture ops (4-7, 9) report capture presence, format and position only to callers holding kCapAudioCapture (the SYS_AUDIO_READ capture gate); other callers see no capture device."
+        "rationale": "Playback ops (0-3, 8, 10) are open; op 10 reports only the caller's own queue. Capture ops (4-7, 9) report capture presence, format and position only to callers holding kCapAudioCapture (the SYS_AUDIO_READ capture gate); other callers see no capture device."
       },
       "object_rights": {
         "mode": "none",

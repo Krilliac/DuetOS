@@ -29,7 +29,8 @@ void DoAudioDeviceInfo(arch::TrapFrame* frame)
     // that returns ENODEV downstream. Ops 0..3 report playback
     // device presence and canonical 48 kHz / stereo / 16-bit
     // format; ops 4..7 report capture presence and format;
-    // ops 8..9 report live playback / capture DMA positions.
+    // ops 8..9 report live playback / capture DMA positions; op 10 how much
+    // of the caller's own sound is still queued.
     u64 hda_count = 0;
     const u64 total = ::duetos::drivers::audio::AudioControllerCount();
     for (u64 i = 0; i < total; ++i)
@@ -76,6 +77,12 @@ void DoAudioDeviceInfo(arch::TrapFrame* frame)
     case 9:
         frame->rax = may_capture ? static_cast<u64>(ab::CaptureStreamPos()) : 0ULL;
         return;
+    case 10:
+    {
+        const Process* proc = CurrentProcess();
+        frame->rax = ab::IsActive() ? 1ULL + ab::QueuedFramesForOwner(proc != nullptr ? proc->pid : 0ULL) : 0ULL;
+        return;
+    }
     default:
         frame->rax = 0;
         return;

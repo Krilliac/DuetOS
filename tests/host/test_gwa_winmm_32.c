@@ -44,15 +44,15 @@ int main(void)
     g_fad.no_device = 0;
     W2A_EXPECT(waveOutGetNumDevs() == 1u);
 
-    WAVEHDR32 hdr;
+    WAVEHDR32 hdr; /* the DLL's own type: WAVEHDR with short field names */
     memset(&hdr, 0, sizeof(hdr));
-    hdr.lpData = (char*)pcm;
-    hdr.dwBufferLength = sizeof(pcm);
+    hdr.data = (char*)pcm;
+    hdr.length = sizeof(pcm);
     W2A_EXPECT(waveOutOpen(&h, 0xFFFFFFFFu, fmt, 0x304, 0, 0x50000u /* CALLBACK_EVENT */) == 0u);
     fad_forget();
     W2A_EXPECT(waveOutPrepareHeader(h, &hdr, sizeof(hdr)) == 0u);
     W2A_EXPECT(waveOutWrite(h, &hdr, sizeof(hdr)) == 0u);
-    W2A_EXPECT((hdr.dwFlags & 1u) == 0u);
+    W2A_EXPECT((hdr.flags & 1u) == 0u);
     fad_advance(400);
     W2A_EXPECT(waveOutPause(h) == 0u);
     fad_advance(100);
@@ -61,9 +61,9 @@ int main(void)
     W2A_EXPECT(g_fad.rec_frames == at_pause && at_pause < 48000u);
     W2A_EXPECT(waveOutRestart(h) == 0u);
     fad_advance(550);
-    W2A_EXPECT((hdr.dwFlags & 1u) == 0u);
+    W2A_EXPECT((hdr.flags & 1u) == 0u);
     fad_advance(150);
-    W2A_EXPECT((hdr.dwFlags & 1u) != 0u);
+    W2A_EXPECT((hdr.flags & 1u) != 0u);
     W2A_EXPECT(g_fad.events == 1u && g_fad.event_h[0] == 0x304u);
     printf("%u of 48000 frames arrived\n", g_fad.rec_frames);
     W2A_EXPECT(g_fad.rec_frames == 48000u && g_fad.rec && memcmp(g_fad.rec, pcm, sizeof(pcm)) == 0);
