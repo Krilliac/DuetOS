@@ -2486,7 +2486,7 @@ void KbdReaderTask(void*)
             if (notes_focused)
             {
                 duetos::apps::notes::NotesCopyToClipboard();
-                duetos::drivers::video::NotifyShow("copied to clipboard");
+                NotifyShowKindSafe("copied to clipboard", duetos::drivers::video::NotifyKind::Info);
                 SerialWrite("[ui] ^C copy notes -> clipboard\n");
                 continue;
             }
@@ -2546,11 +2546,11 @@ void KbdReaderTask(void*)
                     toast[o++] = '.';
                 }
                 toast[o] = '\0';
-                duetos::drivers::video::NotifyShow(toast);
+                NotifyShowKindSafe(toast, duetos::drivers::video::NotifyKind::Info);
             }
             else
             {
-                duetos::drivers::video::NotifyShow("clip history empty");
+                NotifyShowKindSafe("clip history empty", duetos::drivers::video::NotifyKind::Info);
             }
             SerialWrite("[ui] ^+V clipboard rotate\n");
             continue;
@@ -2570,7 +2570,7 @@ void KbdReaderTask(void*)
             {
                 duetos::apps::terminal::TerminalCopyVisibleViewport();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShow("copied viewport to clipboard");
+                NotifyShowKindSafe("copied viewport to clipboard", duetos::drivers::video::NotifyKind::Info);
                 SerialWrite("[ui] ^+C terminal copy viewport\n");
                 continue;
             }
@@ -2590,7 +2590,7 @@ void KbdReaderTask(void*)
                 duetos::drivers::video::CompositorUnlock();
                 if (n > 0)
                 {
-                    duetos::drivers::video::NotifyShow("pasted from clipboard");
+                    NotifyShowKindSafe("pasted from clipboard", duetos::drivers::video::NotifyKind::Info);
                 }
                 SerialWrite("[ui] ^V paste -> notes\n");
                 continue;
@@ -2634,7 +2634,7 @@ void KbdReaderTask(void*)
             {
                 duetos::apps::notes::NotesSelectAll();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShow("notes: selected all");
+                NotifyShowKindSafe("notes: selected all", duetos::drivers::video::NotifyKind::Info);
                 continue;
             }
             duetos::drivers::video::CompositorUnlock();
@@ -2792,7 +2792,7 @@ void KbdReaderTask(void*)
             {
                 const bool ok = duetos::apps::notes::NotesFindNext();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShow(ok ? "find: next match" : "find: no match");
+                NotifyShowKindSafe(ok ? "find: next match" : "find: no match", duetos::drivers::video::NotifyKind::Info);
                 continue;
             }
             duetos::drivers::video::CompositorUnlock();
@@ -2960,7 +2960,7 @@ void KbdReaderTask(void*)
             {
                 const bool ok = duetos::apps::notes::NotesUndo();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShow(ok ? "undo" : "nothing to undo");
+                NotifyShowKindSafe(ok ? "undo" : "nothing to undo", duetos::drivers::video::NotifyKind::Info);
                 SerialWrite(ok ? "[ui] ^Z undo notes\n" : "[ui] ^Z notes undo (empty)\n");
                 continue;
             }
@@ -2989,9 +2989,9 @@ void KbdReaderTask(void*)
             {
                 const bool ok = duetos::apps::calendar::CalendarLoad();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShowKind(ok ? "calendar loaded" : "calendar load failed",
-                                                       ok ? duetos::drivers::video::NotifyKind::Success
-                                                          : duetos::drivers::video::NotifyKind::Error);
+                NotifyShowKindSafe(ok ? "calendar loaded" : "calendar load failed",
+                                   ok ? duetos::drivers::video::NotifyKind::Success
+                                      : duetos::drivers::video::NotifyKind::Error);
                 SerialWrite(ok ? "[ui] ^O calendar loaded\n" : "[ui] ^O calendar load FAILED\n");
                 continue;
             }

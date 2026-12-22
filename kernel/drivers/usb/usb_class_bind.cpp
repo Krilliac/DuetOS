@@ -12,6 +12,7 @@
 #include "drivers/usb/rndis.h"
 #include "drivers/usb/xhci.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/widget.h"
 #include "log/klog.h"
 #include "sched/sched.h"
 #include "security/login.h"
@@ -104,8 +105,10 @@ void Attempt(Pending& p, UsbClassDriver driver, u64 now)
             arch::SerialWrite(DriverName(driver));
             arch::SerialWrite(" online\n");
         }
+        video::CompositorLock();
         video::NotifyShow(driver == UsbClassDriver::Bluetooth ? "Bluetooth adapter ready"
                                                               : "USB network adapter ready");
+        video::CompositorUnlock();
         return;
     }
     case UsbClassBindResult::Busy:
