@@ -12110,6 +12110,44 @@ host_kernel_function(shell_numbers shell/shell_utilities.cpp "void CmdExpr" shnu
 host_kernel_function(shell_numbers shell/shell_pathutil.cpp "bool ParseI64" shnum_parse_i64)
 host_kernel_function(shell_numbers shell/shell_format.cpp "void WriteI64Dec" shnum_write_i64)
 
+# Admin commands that keep a typed number in a u32 or smaller: refused, never
+# zeroed or wrapped. The parsers are the real shell_pathutil.cpp.
+add_host_test(shell_admin_numbers)
+target_sources(test_shell_admin_numbers PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_pathutil.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_state.cpp"
+)
+target_compile_definitions(test_shell_admin_numbers PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_shell_admin_numbers PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+host_kernel_function(shell_admin_numbers shell/shell_debug.cpp "const char* BpErrName" shadm_bp_err_name)
+host_kernel_function(shell_admin_numbers shell/shell_debug.cpp "const char* BpKindName" shadm_bp_kind_name)
+host_kernel_function(shell_admin_numbers shell/shell_debug.cpp "void CmdBp" shadm_cmd_bp)
+host_kernel_function(shell_admin_numbers shell/shell_network.cpp "void CmdCrTrace" shadm_cmd_crtrace)
+host_kernel_function(shell_admin_numbers shell/shell_network.cpp "void CmdFirewall" shadm_cmd_firewall)
+host_kernel_function(shell_admin_numbers shell/shell_network.cpp "void CmdFwTrace" shadm_cmd_fwtrace)
+host_kernel_function(shell_admin_numbers shell/shell_security.cpp "void CmdGuardExcept" shadm_cmd_guard_except)
+host_kernel_function(shell_admin_numbers shell/shell_security.cpp "void CmdIdleLock" shadm_cmd_idlelock)
+host_kernel_function(shell_admin_numbers shell/shell_debug.cpp "void CmdInstr" shadm_cmd_instr)
+host_kernel_function(shell_admin_numbers shell/shell_hardware.cpp "void CmdIo" shadm_cmd_io)
+host_kernel_function(shell_admin_numbers shell/shell_logging.cpp "void CmdKdbg" shadm_cmd_kdbg)
+host_kernel_function(shell_admin_numbers shell/shell_debug.cpp "void CmdMemDump" shadm_cmd_memdump)
+host_kernel_function(shell_admin_numbers shell/shell_hardware.cpp "bool DangerConfirmed" shadm_danger_confirmed)
+host_kernel_function(shell_admin_numbers shell/shell_hardware.cpp "bool ParseBareHex64" shadm_parse_bare_hex)
+host_kernel_function(shell_admin_numbers shell/shell_network.cpp "bool ParseFwAction" shadm_parse_fw_action)
+host_kernel_function(shell_admin_numbers shell/shell_network.cpp "bool ParseFwDirection" shadm_parse_fw_direction)
+host_kernel_function(shell_admin_numbers shell/shell_network.cpp "bool ParseFwPortRange" shadm_parse_fw_port_range)
+host_kernel_function(shell_admin_numbers shell/shell_network.cpp "bool ParseFwPrefix" shadm_parse_fw_prefix)
+host_kernel_function(shell_admin_numbers shell/shell_network.cpp "bool ParseFwProto" shadm_parse_fw_proto)
+host_kernel_function(shell_admin_numbers shell/shell_network.cpp "bool ParseIpv4" shadm_parse_ipv4)
+host_kernel_function(shell_admin_numbers shell/shell_dbg.cpp "duetos::debug::BpKind ParseKind" shadm_parse_kind)
+host_kernel_function(shell_admin_numbers shell/shell_dbg.cpp "bool ParsePidArg" shadm_parse_pid_arg)
+host_kernel_function(shell_admin_numbers shell/shell_debug.cpp "u32 TakeSuspendFlag" shadm_take_suspend_flag)
+host_kernel_function(shell_admin_numbers shell/shell_dbg.cpp "void DoBp" shadm_do_bp)
+host_kernel_function(shell_admin_numbers shell/shell_dbg.cpp "void DoRegs" shadm_do_regs)
+host_kernel_function(shell_admin_numbers shell/shell_dbg.cpp "void DoWatch" shadm_do_watch)
+
 # LG-05: the hung-task detector keeps running while the heartbeat is stuck in
 # block I/O.
 add_host_test(hung_task_watch)
