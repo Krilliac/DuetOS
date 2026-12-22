@@ -7,7 +7,9 @@
  * SystemFileWriteScope, through a temp file and a rename.
  *
  * GAP: usage is saved every few seconds, so a crash or power cut loses the
- * last few seconds of charges - revisit with per-file owners to recount.
+ * last few seconds of charges. After a streak of failed writes it loses more:
+ * everything since the last save that worked, and the next try may be 5 minutes
+ * away - revisit with per-file owners to recount.
  * GAP: no system volume (live media) means the settings last one boot -
  * revisit if the live image gains a settings partition.
  */
@@ -39,8 +41,9 @@ constexpr u64 kFlushRetryMaxTicks = 30000u; // 5 min, the longest pause while wr
 // g_file_lock guards everything below but g_task_started. g_next is the text
 // being written, g_saved the text on disk.
 constinit sched::Mutex g_file_lock{};
-constinit sched::Condvar g_save_done{}; // wakes an idle flush task
+constinit sched::Condvar g_save_done{}; // wakes the flush task
 constinit bool g_unsaved = false;       // the last save failed
+constinit u64 g_pause = kFlushTicks;    // until the flush task's next try
 constinit bool g_write_failing = false; // and was reported: one WARN per streak
 constinit char g_next[kQuotaPolicyTextCap] = {};
 constinit char g_saved[kQuotaPolicyTextCap] = {};
@@ -102,6 +105,14 @@ bool Save(bool only_if_changed)
         ok = WriteLocked(len);
     }
     g_unsaved = !ok;
+    if (ok)
+    {
+        g_pause = kFlushTicks;
+    }
+    else
+    {
+        g_pause = (g_pause < kFlushRetryMaxTicks / 2u) ? g_pause * 2u : kFlushRetryMaxTicks;
+    }
     (void)sched::CondvarBroadcast(&g_save_done);
     sched::MutexUnlock(&g_file_lock);
     return ok;
@@ -117,7 +128,6 @@ bool NothingToKeep()
 void FlushTask(void*)
 {
     sched::SchedExemptCurrentFromHungTask(); // with no quota it may block for good
-    u64 pause = kFlushTicks;
     for (;;)
     {
         sched::MutexLock(&g_file_lock);
@@ -125,15 +135,12 @@ void FlushTask(void*)
         {
             sched::CondvarWait(&g_save_done, &g_file_lock);
         }
+        // Another task's save was a try too and set the pause: wait anew.
+        const bool saved = sched::CondvarWaitTimeout(&g_save_done, &g_file_lock, g_pause);
         sched::MutexUnlock(&g_file_lock);
-        sched::SchedSleepTicks(pause);
-        if (QuotaPolicyFlush())
+        if (!saved)
         {
-            pause = kFlushTicks;
-        }
-        else
-        {
-            pause = (pause < kFlushRetryMaxTicks / 2u) ? pause * 2u : kFlushRetryMaxTicks;
+            (void)QuotaPolicyFlush();
         }
     }
 }

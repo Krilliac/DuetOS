@@ -62,9 +62,8 @@ duetos::sched::TaskEntry g_task = nullptr;
 void (*g_event)() = nullptr;
 dfs::fat32::Volume g_volume{};
 
-// The task waits `ticks`, or until a save signals it when it is `wakeable`.
-// True when it was signalled.
-bool PassTime(u64 ticks, bool wakeable)
+// The task waits `ticks`, or until a save signals it. True when it was signalled.
+bool PassTime(u64 ticks)
 {
     ++g_sleeps;
     const u64 until = g_ticks + ticks;
@@ -76,7 +75,7 @@ bool PassTime(u64 ticks, bool wakeable)
         g_ticks = g_event_at;
         const u32 wakeups = g_wakeups;
         event();
-        woken = wakeable && g_wakeups != wakeups;
+        woken = g_wakeups != wakeups;
     }
     g_ticks = woken ? g_ticks : until;
     if (g_ticks >= g_stop_at)
@@ -94,13 +93,9 @@ namespace duetos::sched
 {
 void MutexLock(Mutex*) {}
 void MutexUnlock(Mutex*) {}
-void SchedSleepTicks(u64 ticks)
-{
-    (void)PassTime(ticks, false);
-}
 bool CondvarWaitTimeout(Condvar*, Mutex*, u64 ticks)
 {
-    return PassTime(ticks, true);
+    return PassTime(ticks);
 }
 void CondvarWait(Condvar*, Mutex*)
 {
