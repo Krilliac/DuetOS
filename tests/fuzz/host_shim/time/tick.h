@@ -16,7 +16,8 @@ inline u64 g_host_ticks = 0;
 inline u64 g_host_tick_step = 0;
 inline u64 TickCount()
 {
-    g_host_ticks += g_host_tick_step;
+    if (g_host_tick_step != 0) // frozen: several threads may read it
+        g_host_ticks += g_host_tick_step;
     return g_host_ticks;
 }
 #endif

@@ -733,6 +733,74 @@ void TestServerFailureEndsTheWait()
     }
 }
 
+// Anything the network can put in a failure reply: every rcode, every length, and records behind the question.
+void TestOddFailureReplies()
+{
+    for (u8 rcode = 0; rcode < 16; ++rcode)
+    {
+        Prepare();
+        const DnsQueryReceipt r = Ask("odd.example", kPidA);
+        const std::vector<Query> q = TakeQueries();
+        REQUIRE(q.size() == 1u);
+        const std::vector<u8> whole = Reply(q[0], {}, rcode);
+        for (size_t len = 0; len < whole.size(); ++len)
+            Deliver(q[0], std::vector<u8>(whole.begin(), whole.begin() + std::ptrdiff_t(len)));
+        std::vector<u8> bad = whole;
+        bad[2] &= 0x7F; // a query, not a response
+        Deliver(q[0], bad);
+        bad = whole;
+        bad[2] |= 0x02; // truncated
+        Deliver(q[0], bad);
+        EXPECT_TRUE(Waiting(r));
+        Deliver(q[0], whole);
+        const DnsResult d = NetDnsResultRead(r);
+        EXPECT_FALSE(d.resolved);
+        EXPECT_EQ(d.superseded, rcode == 0 || rcode == 2 || rcode == 3 || rcode == 5);
+        EXPECT_EQ(d.no_such_name, rcode == 0 || rcode == 3);
+        EXPECT_EQ(d.server_failed, rcode == 2 || rcode == 5);
+    }
+    // A failure that carries an address is still a failure.
+    Prepare();
+    const DnsQueryReceipt r = Ask("odd.example", kPidA);
+    const std::vector<Query> q = TakeQueries();
+    REQUIRE(q.size() == 1u);
+    Deliver(q[0], Reply(q[0], {{{}, 60, {203, 0, 113, 66}}}, 2));
+    EXPECT_TRUE(NetDnsResultRead(r).server_failed);
+    EXPECT_EQ(Resolve("odd.example", 3, 60), 1u);
+}
+
+// Budgets, names and receipts at their limits.
+void TestLimits()
+{
+    Prepare();
+    EXPECT_TRUE(Resolved("zero.example", kPidA, 0).status != DnsResolveStatus::Ok);
+    EXPECT_EQ(TakeQueries().size(), 0u);
+    const Lookup one = Resolved("one.example", kPidA, 1);
+    EXPECT_TRUE(one.status == DnsResolveStatus::TimedOut && one.ticks == 1);
+    EXPECT_EQ(TakeQueries().size(), 1u);
+    g_killed = true;
+    EXPECT_TRUE(Resolved("killed.example", kPidA).status != DnsResolveStatus::Ok);
+    g_killed = false;
+    EXPECT_EQ(TakeQueries().size(), 0u);
+
+    const std::string label(63, 'a');
+    const std::string longest = label + "." + label + "." + label + "." + std::string(61, 'b');
+    REQUIRE(longest.size() == kDnsMaxName);
+    EXPECT_TRUE(Resolved(longest.c_str(), kPidA, 1).status == DnsResolveStatus::TimedOut);
+    EXPECT_TRUE(Resolved((longest + "b").c_str(), kPidA).status == DnsResolveStatus::NotSent);
+    EXPECT_TRUE(Resolved("", kPidA).status == DnsResolveStatus::NotSent);
+
+    NetDnsQueryCancel(nullptr);
+    DnsQueryReceipt none = kInvalidDnsQueryReceipt;
+    NetDnsQueryCancel(&none);
+    // A receipt from before the interface went away ends nothing.
+    DnsQueryReceipt before = Ask("again.example", kPidA);
+    Prepare();
+    const DnsQueryReceipt after = Ask("again.example", kPidA);
+    NetDnsQueryCancel(&before);
+    EXPECT_TRUE(Waiting(after));
+}
+
 void TestNoSuchNameIsNotATimeout()
 {
     Prepare();
@@ -864,6 +932,8 @@ int main()
     TestOneThreadGivesUp();
     TestLastOneOutEndsTheQuery();
     TestServerFailureEndsTheWait();
+    TestOddFailureReplies();
+    TestLimits();
     TestNoSuchNameIsNotATimeout();
     TestFullTableMeansTryAgain();
     TestExpiredLookupsDoNotCount();
