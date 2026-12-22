@@ -2589,10 +2589,11 @@ every other call accepts. `IsThemeActive` returns TRUE.
 
 `Path*`, `Str*`, `PathMatchSpecW` — all REAL for the v0
 inventory above. The joins (`PathCombineW`, `PathAppendW`,
-`PathCanonicalizeW`, `PathAddBackslash*`, `PathRenameExtensionW`, i386
-`PathAppendA`; shared `common/duet_path.h`) never write past `MAX_PATH`
-and fail instead, as do kernel32's duplicate `PathCanonicalizeW` /
-`PathRenameExtensionW` exports. `PathIsDirectoryW` asks the kernel. `SHDeleteKeyW`
+`PathCanonicalizeW`, `PathAddBackslash*`, `PathRenameExtensionW`,
+`PathQuoteSpacesW`, i386 `PathAppendA`; shared `common/duet_path.h`) never
+write past `MAX_PATH` and fail instead, as do kernel32's duplicate `PathCanonicalizeW` /
+`PathRenameExtensionW` exports. Find, rename and remove agree on what an
+extension is: it holds no space and no separator. `PathIsDirectoryW` asks the kernel. `SHDeleteKeyW`
 deletes recursively; GAP: a NULL or empty subkey is refused.
 
 `wnsprintfA/W` — REAL bounded printf; shares the user32

@@ -320,7 +320,7 @@ static void test_quote_stays_inside_max_path(void)
     /* 257 characters, two quotes and the terminator fill the buffer exactly. */
     path[257] = 0;
     arm(&b, path);
-    PathQuoteSpacesW(b.dst);
+    W2A_EXPECT(PathQuoteSpacesW(b.dst) == 1);
     W2A_EXPECT(canary_ok(&b));
     W2A_EXPECT(b.dst[0] == '"' && b.dst[258] == '"' && b.dst[259] == 0);
 
@@ -330,10 +330,13 @@ static void test_quote_stays_inside_max_path(void)
         path[1] = ' ';
         path[len] = 0;
         arm(&b, path);
-        PathQuoteSpacesW(b.dst);
+        W2A_EXPECT(PathQuoteSpacesW(b.dst) == 0);
         W2A_EXPECT(canary_ok(&b));
         W2A_EXPECT(same(b.dst, path));
     }
+    arm(&b, "C:\\none");
+    W2A_EXPECT(PathQuoteSpacesW(b.dst) == 0);
+    W2A_EXPECT(same(b.dst, "C:\\none"));
 }
 
 /* Rename and remove act on the extension PathFindExtension reports. */

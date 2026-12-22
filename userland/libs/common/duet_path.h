@@ -166,6 +166,21 @@ static inline int duet_path_append(duet_wc* path, const duet_wc* more)
     return duet_path_combine(path, path, more);
 }
 
+/* Index of the '.' that starts the extension of the n-unit path s, or n when it
+ * has none. An extension holds no space and no separator. */
+static inline unsigned duet_path_ext_at(const duet_wc* s, unsigned n)
+{
+    unsigned at = n;
+    for (unsigned i = 0; i < n; ++i)
+    {
+        if (s[i] == '.')
+            at = i;
+        else if (s[i] == '\\' || s[i] == '/' || s[i] == ' ')
+            at = n;
+    }
+    return at;
+}
+
 /* PathRenameExtension: replace path's extension (or add one) with ext. 0, path
  * untouched, when the result does not fit. */
 static inline int duet_path_rename_ext(duet_wc* path, const duet_wc* ext)
@@ -173,17 +188,7 @@ static inline int duet_path_rename_ext(duet_wc* path, const duet_wc* ext)
     unsigned n = 0;
     while (path[n])
         ++n;
-    unsigned trim = n;
-    for (unsigned i = n; i > 0u; --i)
-    {
-        if (path[i - 1u] == '\\' || path[i - 1u] == '/')
-            break;
-        if (path[i - 1u] == '.')
-        {
-            trim = i - 1u;
-            break;
-        }
-    }
+    const unsigned trim = duet_path_ext_at(path, n);
     const unsigned len = duet_path_len(ext, DUET_MAX_PATH);
     if (trim >= DUET_MAX_PATH || len >= DUET_MAX_PATH - trim)
         return 0;

@@ -216,16 +216,7 @@ __declspec(dllexport) wchar_t16* PathFindExtensionW(const wchar_t16* p)
 {
     if (!p)
         return (wchar_t16*)0;
-    size_t n = wlen(p);
-    const wchar_t16* dot = (const wchar_t16*)0;
-    for (size_t i = 0; i < n; ++i)
-    {
-        if (p[i] == '.')
-            dot = p + i;
-        else if (p[i] == '\\' || p[i] == '/' || p[i] == ' ')
-            dot = (const wchar_t16*)0;
-    }
-    return (wchar_t16*)(dot ? dot : p + n);
+    return (wchar_t16*)(p + duet_path_ext_at(p, (unsigned)wlen(p)));
 }
 
 __declspec(dllexport) wchar_t16* PathFindFileNameW(const wchar_t16* p)
@@ -624,38 +615,14 @@ __declspec(dllexport) BOOL PathIsRelativeW(const wchar_t16* p)
 
 __declspec(dllexport) void PathRemoveExtensionA(char* p)
 {
-    if (!p)
-        return;
-    size_t n = alen(p);
-    for (size_t i = n; i > 0; --i)
-    {
-        char c = p[i - 1];
-        if (c == '\\' || c == '/')
-            return;
-        if (c == '.')
-        {
-            p[i - 1] = 0;
-            return;
-        }
-    }
+    if (p)
+        *PathFindExtensionA(p) = 0;
 }
 
 __declspec(dllexport) void PathRemoveExtensionW(wchar_t16* p)
 {
-    if (!p)
-        return;
-    size_t n = wlen(p);
-    for (size_t i = n; i > 0; --i)
-    {
-        wchar_t16 c = p[i - 1];
-        if (c == '\\' || c == '/')
-            return;
-        if (c == '.')
-        {
-            p[i - 1] = 0;
-            return;
-        }
-    }
+    if (p)
+        *PathFindExtensionW(p) = 0;
 }
 
 __declspec(dllexport) BOOL PathRemoveBackslashA(char* p)
@@ -763,27 +730,30 @@ __declspec(dllexport) BOOL PathRenameExtensionW(wchar_t16* path, const wchar_t16
     return duet_path_rename_ext(path, new_ext);
 }
 
-/* PathQuoteSpacesW — wrap path in "" if it contains a space. */
-__declspec(dllexport) void PathQuoteSpacesW(wchar_t16* p)
+/* PathQuoteSpacesW — wrap path in "" if it contains a space. FALSE, path
+ * untouched, when it has none or the quotes do not fit MAX_PATH. */
+__declspec(dllexport) BOOL PathQuoteSpacesW(wchar_t16* p)
 {
     if (p == (wchar_t16*)0)
-        return;
+        return 0;
     int has_space = 0;
     int n = 0;
-    while (p[n] != 0)
+    while (n < DUET_MAX_PATH && p[n] != 0)
     {
         if (p[n] == ' ')
             has_space = 1;
         ++n;
     }
-    if (!has_space)
-        return;
+    /* Two quotes and the terminator go behind the n units. */
+    if (!has_space || n + 3 > DUET_MAX_PATH)
+        return 0;
     /* Shift right by 1 to make room for opening quote, then append closing quote. */
     for (int i = n; i >= 0; --i)
         p[i + 1] = p[i];
     p[0] = '"';
     p[n + 1] = '"';
     p[n + 2] = 0;
+    return 1;
 }
 
 /* PathUnquoteSpacesW — strip outer "" if present. */
