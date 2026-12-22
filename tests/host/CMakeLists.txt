@@ -13045,7 +13045,7 @@ target_compile_definitions(test_fat32_remount_callers PRIVATE DUETOS_HOST_TEST=1
 host_kernel_function(fat32_remount_callers proc/spawn.cpp "u64 SpawnPeFromFat32" frc_spawn_pe_from_fat32)
 host_kernel_function(fat32_remount_callers apps/files.cpp "bool EndsWithCi" frc_ends_with_ci)
 host_kernel_function(fat32_remount_callers apps/files.cpp "bool MaybeLaunchFat32Entry" frc_launch_entry)
-host_kernel_function(fat32_remount_callers shell/shell_filesystem.cpp "u32 ListFat32Dir" frc_list_fat32_dir)
+host_kernel_function(fat32_remount_callers shell/shell_filesystem.cpp "bool ListFat32Dir" frc_list_fat32_dir)
 host_kernel_function(fat32_remount_callers shell/shell_filesystem.cpp "void VfsLsDir" frc_vfs_ls_dir)
 host_kernel_function(fat32_remount_callers shell/shell_filesystem.cpp "void FindFat32Dir" frc_find_fat32_dir)
 host_kernel_function(fat32_remount_callers shell/shell_filesystem.cpp "void FindFat32Mount" frc_find_fat32_mount)

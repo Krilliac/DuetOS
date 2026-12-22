@@ -45,12 +45,14 @@ using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
 
 // List the FAT32 directory at `cluster`. A cluster number means nothing on
-// another volume, so a mount other than `incarnation` in the slot lists empty.
-u32 ListFat32Dir(const duetos::fs::fat32::Volume* v, duetos::u64 incarnation, u32 cluster,
-                 duetos::fs::fat32::DirEntry* out, u32 cap)
+// another volume, so a mount other than `incarnation` in the slot is an error.
+// False = error; `*out_count` entries were still read before it.
+bool ListFat32Dir(const duetos::fs::fat32::Volume* v, duetos::u64 incarnation, u32 cluster,
+                  duetos::fs::fat32::DirEntry* out, u32 cap, u32* out_count)
 {
+    *out_count = 0;
     duetos::fs::fat32::Fat32PinnedVolumeGuard pin(v, duetos::drivers::storage::kBlockHandleInvalid, 0u, incarnation);
-    return pin.Valid() ? duetos::fs::fat32::Fat32ListDirByCluster(v, cluster, out, cap) : 0u;
+    return pin.Valid() && duetos::fs::fat32::Fat32ListDirByClusterChecked(v, cluster, out, cap, out_count);
 }
 
 // Parse an optional `-N` line count at argv[1]. Returns the
@@ -403,8 +405,10 @@ void VfsLsDir(const duetos::fs::VfsNode& n)
             return;
         }
         static fat::DirEntry listing[32];
-        const u32 count = ListFat32Dir(v, n.fat32_entry.mount_incarnation, n.fat32_entry.first_cluster, listing, 32);
-        if (count == 0)
+        u32 count = 0;
+        const bool ok =
+            ListFat32Dir(v, n.fat32_entry.mount_incarnation, n.fat32_entry.first_cluster, listing, 32, &count);
+        if (ok && count == 0)
         {
             ConsoleWriteln("(EMPTY DIRECTORY)");
             return;
@@ -424,6 +428,11 @@ void VfsLsDir(const duetos::fs::VfsNode& n)
                 WriteU64Dec(e.size_bytes);
                 ConsoleWriteln(" BYTES");
             }
+        }
+        if (!ok)
+        {
+            ShellSetExit(1);
+            ConsoleWriteln("LS: DISK REPLACED OR READ ERROR");
         }
         return;
     }
@@ -555,7 +564,14 @@ void FindFat32Dir(const duetos::fs::fat32::Volume* v, duetos::u64 incarnation, u
 {
     namespace fat = duetos::fs::fat32;
     static fat::DirEntry listing[kFindFatMaxDepth][fat::kMaxDirEntries];
-    const u32 n = ListFat32Dir(v, incarnation, cluster, listing[depth], fat::kMaxDirEntries);
+    u32 n = 0;
+    if (!ListFat32Dir(v, incarnation, cluster, listing[depth], fat::kMaxDirEntries, &n))
+    {
+        path[path_len] = '\0';
+        ShellSetExit(1);
+        ConsoleWrite("FIND: DISK REPLACED OR READ ERROR: ");
+        ConsoleWriteln(path);
+    }
     for (u32 i = 0; i < n; ++i)
     {
         const fat::DirEntry& e = listing[depth][i];
@@ -599,7 +615,12 @@ void FindFat32Mount(const duetos::fs::fat32::Volume* v, duetos::u64 incarnation,
         ++len;
     }
     path[len] = '\0';
-    FindFat32Dir(v, incarnation, v->root_cluster, path, len, needle, 0);
+    duetos::fs::fat32::DirEntry root{}; // copied under the volume lock; the listing checks its mount
+    if (!duetos::fs::fat32::Fat32LookupPath(v, "/", &root))
+    {
+        return; // unmounted since the caller looked
+    }
+    FindFat32Dir(v, incarnation, root.first_cluster, path, len, needle, 0);
 }
 
 } // namespace

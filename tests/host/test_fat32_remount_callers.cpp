@@ -35,6 +35,7 @@ namespace
 u64 g_mount = 5;                     // of the volume in the slot
 bool g_replace_after_lookup = false; // the next lookup is the last one that sees mount 5
 bool g_read_error = false;
+i32 g_exit = 0; // what the shell command reported
 std::string g_console;
 std::string g_started; // first byte of the image a process was started from
 u64 g_started_mount = 0;
@@ -191,6 +192,10 @@ void WriteU64Dec(u64 v)
 {
     g_console += std::to_string(v);
 }
+void ShellSetExit(i32 code)
+{
+    g_exit = code;
+}
 bool SubstringPresent(const char* hay, u32, const char* needle)
 {
     return std::strstr(hay, needle) != nullptr;
@@ -295,6 +300,7 @@ void ListInShell()
     g_read_error = true;
     EXPECT_STREQ(Ls(n), "LS: DISK REPLACED OR READ ERROR\n");
     EXPECT_STREQ(Find(), "FIND: DISK REPLACED OR READ ERROR: /disk/0\n");
+    EXPECT_EQ(g_exit, 1);
     g_read_error = false;
 }
 } // namespace
