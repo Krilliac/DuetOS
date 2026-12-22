@@ -59,9 +59,11 @@ The table holds `kTcbCap = 256` slots, indexed via a 64-bucket hash
 on `(iface, local_ip, local_port, peer_ip, peer_port)`. Listeners
 are excluded from the hash and live in a separate linear scan.
 
-`TcbId` is a 32-bit handle that packs `(generation << 24) | (idx + 1)`.
+`TcbId` is a 64-bit handle that packs `(generation << 16) | (idx + 1)`.
 The generation bumps on every allocation/free, so stale handles can't
-resurrect a freed slot.
+resurrect a freed slot. A socket may keep the id of a connection that ended
+long ago, and remote peers decide how often a slot is reused, so the
+generation is wide enough (48 bits) not to come round.
 
 ## State table
 

@@ -109,11 +109,13 @@ const char* StateName(State s);
 
 // -------------------------------------------------------------------
 // TcbId — a stable handle into the table. Packs (index | generation)
-// so a stale handle can't accidentally resurrect a freed slot.
+// so a stale handle can't accidentally resurrect a freed slot. A remote
+// peer decides how often a slot is reused, so the generation has 48 bits:
+// it does not come round while the machine runs.
 // 0 is reserved for "no TCB".
 // -------------------------------------------------------------------
 
-using TcbId = u32;
+using TcbId = u64;
 inline constexpr TcbId kInvalidTcbId = 0;
 
 // -------------------------------------------------------------------

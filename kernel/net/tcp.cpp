@@ -151,24 +151,26 @@ DUETOS_NO_SANITIZE_WRAP u32 GenIsnV6(const Ipv6Address& local_ip6, u16 local_por
     return u32(NowTicks() >> 6) + keyed;
 }
 
-TcbId MakeId(u32 idx, u8 generation)
+static_assert(kTcbCap < 0xFFFFu);
+
+TcbId MakeId(u32 idx, u64 generation)
 {
-    // Bits[31:24] = generation, bits[23:0] = idx + 1 (so idx 0 is
+    // Bits[63:16] = generation, bits[15:0] = idx + 1 (so idx 0 is
     // a valid handle and TcbId == 0 still means "invalid").
-    return (u32(generation) << 24) | ((idx + 1) & 0x00FFFFFFu);
+    return (generation << 16) | ((idx + 1) & 0xFFFFu);
 }
 
 bool DecodeId(TcbId id, u32* out_idx)
 {
     if (id == kInvalidTcbId)
         return false;
-    const u32 idx_plus_one = id & 0x00FFFFFFu;
+    const u32 idx_plus_one = u32(id & 0xFFFFu);
     if (idx_plus_one == 0 || idx_plus_one > kTcbCap)
         return false;
     const u32 idx = idx_plus_one - 1;
     if (!g_tcbs[idx].in_use || g_tcbs[idx].initializing)
         return false;
-    if (g_tcbs[idx].generation != u8(id >> 24))
+    if (MakeId(idx, g_tcbs[idx].generation) != id)
         return false;
     *out_idx = idx;
     return true;
@@ -565,7 +567,7 @@ TcbId Listen(u32 iface_index, Ipv4Address local_ip, u16 local_port, u32 backlog)
         return kInvalidTcbId;
     }
     Tcb& t = g_tcbs[idx];
-    const u8 gen = u8(t.generation + 1);
+    const u64 gen = t.generation + 1;
     ResetTcbStorage(t);
     t.generation = gen;
     t.in_use = true;
@@ -702,7 +704,7 @@ TcbId Connect(u32 iface_index, Ipv4Address dst_ip, u16 dst_port, u16 local_port)
         return kInvalidTcbId;
     }
     Tcb& t = g_tcbs[idx];
-    const u8 gen = u8(t.generation + 1);
+    const u64 gen = t.generation + 1;
     ResetTcbStorage(t);
     t.generation = gen;
     t.in_use = true;
@@ -1222,7 +1224,7 @@ TcbId ListenV6(u32 iface_index, const Ipv6Address& local_ip6, u16 local_port, u3
         return kInvalidTcbId;
     }
     Tcb& t = g_tcbs[idx];
-    const u8 gen = u8(t.generation + 1);
+    const u64 gen = t.generation + 1;
     ResetTcbStorage(t);
     t.generation = gen;
     t.in_use = true;
@@ -1341,7 +1343,7 @@ TcbId ConnectV6(u32 iface_index, const Ipv6Address& dst_ip6, u16 dst_port, u16 l
         return kInvalidTcbId;
     }
     Tcb& t = g_tcbs[idx];
-    const u8 gen = u8(t.generation + 1);
+    const u64 gen = t.generation + 1;
     ResetTcbStorage(t);
     t.generation = gen;
     t.in_use = true;

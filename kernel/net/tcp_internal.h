@@ -94,8 +94,8 @@ struct Tcb
 {
     bool in_use;
     bool is_listener;
-    u8 generation;
     State state;
+    u64 generation; // +1 on every allocation and every free; the low 48 bits are part of the TcbId
 
     NetInterfaceBinding interface_binding;
     Ipv4Address local_ip;
@@ -132,7 +132,7 @@ struct Tcb
     u32 syn_backlog_count;
     u32 backlog_head;
     u32 backlog_tail;
-    u32 backlog_ring[kListenBacklogMax];
+    TcbId backlog_ring[kListenBacklogMax];
     sched::WaitQueue accept_wq;
 
     // Child connections track their parent listener so the state
@@ -351,7 +351,7 @@ u32 BucketHashV6(NetInterfaceBinding binding, const Ipv6Address& local_ip6, u16 
 // tcp.cpp; called from the active-open and passive-open paths.
 u32 GenIsn(Ipv4Address local_ip, u16 local_port, Ipv4Address peer_ip, u16 peer_port);
 u32 GenIsnV6(const Ipv6Address& local_ip6, u16 local_port, const Ipv6Address& remote_ip6, u16 peer_port);
-TcbId MakeId(u32 idx, u8 generation);
+TcbId MakeId(u32 idx, u64 generation);
 bool DecodeId(TcbId id, u32* out_idx);
 Tcb* TcbFromId(TcbId id);
 void BucketInsert(u32 idx);

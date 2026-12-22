@@ -1083,7 +1083,7 @@ void DropTcb(u32 idx)
     SignalTcb(t, t.connect_wq);
     sched::WaitQueueWakeAll(&t.accept_wq);
     FreeTcbBuffers(t);
-    const u8 gen = u8(t.generation + 1);
+    const u64 gen = t.generation + 1;
     t.cc_algo = CcAlgo::Cubic;
     t.bbr = BbrState{};
     t.in_use = false;
@@ -2011,7 +2011,7 @@ void HandleListenSyn(u32 listener_idx, const NetInterfaceSnapshot& interface, co
         return;
     }
     Tcb& child = g_tcbs[idx];
-    const u8 gen = u8(child.generation + 1);
+    const u64 gen = child.generation + 1;
     const TcbId parent_id = MakeId(listener_idx, parent.generation);
     ResetTcbStorage(child);
     child.generation = gen;
@@ -2121,7 +2121,7 @@ void HandleListenSynV6(u32 listener_idx, const NetInterfaceSnapshot& interface, 
         return;
     }
     Tcb& child = g_tcbs[idx];
-    const u8 gen = u8(child.generation + 1);
+    const u64 gen = child.generation + 1;
     const TcbId parent_id = MakeId(listener_idx, parent.generation);
     ResetTcbStorage(child);
     child.generation = gen;
