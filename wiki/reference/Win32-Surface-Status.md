@@ -3162,7 +3162,9 @@ callback. `TIME_KILL_SYNCHRONOUS` makes `timeKillEvent` wait for a
 callback already running, one-shot timers included (a callback
 killing its own timer does not wait). Host test: `test_w3eg4_winmm`.
 `PlaySoundW` — STUB silent. `mciSendStringW` — STUB.
-`waveOut*` — STUB (T12-03 — needs HDA backend wiring).
+`waveOut*` / `waveIn*` — PCM moves through `SYS_AUDIO_WRITE` /
+`SYS_AUDIO_READ` to the HDA streams. GAP: `waveOutWrite` stamps
+`WHDR_DONE` at once and no completion callback is delivered.
 
 ### dsound.dll, ddraw.dll, xaudio2_8.dll, xinput1_4.dll
 
@@ -3174,7 +3176,11 @@ Covered under DirectX peripheral DLLs in §7.
 
 > **Status:** real COM-vtable shapes at canonical Win SDK ABI
 > slots; software rasterizer behind D3D9 / D3D11 / D3D12;
-> no real GPU; no shader execution; no Z-buffer.
+> no real GPU. D3D11 and D3D12 execute a DXBC SM4/SM5 subset for
+> vertex and pixel shaders in a software VM
+> (`userland/libs/dx_dxbc_vm.h`), with depth/stencil, blending and
+> texture sampling, within the `DXBC_MAX_*` caps. No geometry, hull,
+> domain or compute shaders; no D3D9 shaders.
 > See [`wiki/subsystems/DirectX.md`](../subsystems/DirectX.md)
 > for the live narrative.
 
@@ -3189,8 +3195,11 @@ GetAdapterIdentifier, 6..13, 15. `Direct3DCreate9Ex` returns
 instead of calling Ex slots past the 17-slot table.
 
 **IDirect3DDevice9** vtable slots (canonical d3d9.h order) —
-REAL: 0..2 IUnknown, 17 Present, 23 CreateTexture (BGRA8 backing
-storage), 26 CreateVertexBuffer, 27 CreateIndexBuffer, 41
+REAL: 0..2 IUnknown, 3 TestCooperativeLevel, 4
+GetAvailableTextureMem, 7 GetDeviceCaps, 8 GetDisplayMode, 9
+GetCreationParameters, 14 GetSwapChain, 15 GetNumberOfSwapChains, 16
+Reset, 17 Present, 18 GetBackBuffer, 19 GetRasterStatus, 20
+SetDialogBoxMode, 23 CreateTexture (BGRA8 backing storage), 26 CreateVertexBuffer, 27 CreateIndexBuffer, 41
 BeginScene, 42 EndScene, 43 Clear, 44 SetTransform, 45
 GetTransform, 47 SetViewport, 57 SetRenderState, 58
 GetRenderState, 65 SetTexture (no-op), 81 DrawPrimitive,
@@ -3202,8 +3211,7 @@ primitive whose vertex or index lies past the bound buffer's end
 `D3DERR_INVALIDCALL`). GAP: streams 1..15 are accepted and ignored.
 Host test: `test_w3eg4_d3d9`.
 
-STUB: every other slot (Reset, GetSwapChain, GetBackBuffer,
-SetMaterial, lighting, clip planes, vertex shaders 91..99,
+STUB: every other slot (SetMaterial, lighting, clip planes, vertex shaders 91..99,
 pixel shaders 106..114, queries 118).
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
@@ -3222,44 +3230,48 @@ pixel shaders 106..114, queries 118).
 ### d3d11.dll — `D3D11CreateDevice`, `D3D11CreateDeviceAndSwapChain`
 
 **ID3D11Device** vtable slots — REAL: 0..2 IUnknown, 3
-CreateBuffer, 5 CreateTexture2D, 9 CreateRenderTargetView,
-11 CreateInputLayout, 12 CreateVertexShader, 15
-CreatePixelShader, 20 CreateBlendState, 21
-CreateDepthStencilState, 22 CreateRasterizerState, 23
-CreateSamplerState, 29 CheckFormatSupport, 30
-CheckMultisampleQualityLevels, 33 CheckFeatureSupport, 37
+CreateBuffer, 4 CreateTexture1D, 5 CreateTexture2D, 6
+CreateTexture3D, 7 CreateShaderResourceView, 9
+CreateRenderTargetView, 10 CreateDepthStencilView (textures), 11
+CreateInputLayout, 12 CreateVertexShader, 15 CreatePixelShader, 20
+CreateBlendState, 21 CreateDepthStencilState, 22
+CreateRasterizerState, 23 CreateSamplerState, 29 CheckFormatSupport,
+30 CheckMultisampleQualityLevels, 33 CheckFeatureSupport, 37
 GetFeatureLevel, 40 GetImmediateContext.
 
-STUB: 4 CreateTexture1D, 6 CreateTexture3D, 7
-CreateShaderResourceView, 8 CreateUnorderedAccessView,
-10 CreateDepthStencilView, 13 CreateGeometryShader,
-14 CreateGeometryShaderWithStreamOutput, 16 CreateHullShader,
-17 CreateDomainShader, 18 CreateComputeShader, 19
-CreateClassLinkage, 24 CreateQuery, 25 CreatePredicate, 26
-CreateCounter, 27 CreateDeferredContext, 28 OpenSharedResource.
+STUB that succeeds with a dummy object: 8 CreateUnorderedAccessView,
+13 CreateGeometryShader, 14
+CreateGeometryShaderWithStreamOutput, 16 CreateHullShader, 17
+CreateDomainShader, 18 CreateComputeShader, 19 CreateClassLinkage,
+24..26 CreateQuery / CreatePredicate / CreateCounter, 27
+CreateDeferredContext, 28 OpenSharedResource. A program sees success,
+and nothing runs the object. The other slots up to 42 return an
+error.
 
 **ID3D11DeviceContext** (canonical d3d11.h order) — REAL: 0..2
-IUnknown, 9 PSSetShader, 11 VSSetShader, 12 DrawIndexed, 13
+IUnknown, 7 VSSetConstantBuffers, 8 PSSetShaderResources, 9
+PSSetShader, 10 PSSetSamplers, 11 VSSetShader, 12 DrawIndexed, 13
 Draw, 14 Map (validates `map_type` ∈ {READ, WRITE, READ\_WRITE,
 WRITE\_DISCARD, WRITE\_NO\_OVERWRITE}; routes WRITE\_NO\_OVERWRITE
 on buffers to the same backing storage; rejects
 WRITE\_NO\_OVERWRITE on textures with `E_INVALIDARG`; records
 the last map\_type per buffer for read-back via
-`DuetOS_D3D11_PeekBufferMapType`), 15 Unmap, 17
-IASetInputLayout, 18
-IASetVertexBuffers, 19 IASetIndexBuffer, 20
-DrawIndexedInstanced, 21 DrawInstanced, 24
-IASetPrimitiveTopology, 33 OMSetRenderTargets, 35
-OMSetBlendState (no-op), 36 OMSetDepthStencilState (no-op),
-43 RSSetState (no-op), 44 RSSetViewports, 45
-RSSetScissorRects (no-op), 48 UpdateSubresource, 50
-ClearRenderTargetView, 110 Flush, 113 GetType.
+`DuetOS_D3D11_PeekBufferMapType`), 15 Unmap, 16
+PSSetConstantBuffers, 17 IASetInputLayout, 18 IASetVertexBuffers, 19
+IASetIndexBuffer, 20 DrawIndexedInstanced, 21 DrawInstanced, 24
+IASetPrimitiveTopology, 29 GetData, 33 OMSetRenderTargets, 35
+OMSetBlendState, 36 OMSetDepthStencilState, 43 RSSetState, 44
+RSSetViewports, 45 RSSetScissorRects, 46 CopySubresourceRegion, 47
+CopyResource, 48 UpdateSubresource, 50 ClearRenderTargetView, 53
+ClearDepthStencilView, the state getters in 72..96, 110 ClearState,
+111 Flush, 112 GetType, 113 GetContextFlags. GAP: scissor rectangles
+are recorded but not applied to draws.
 
-STUB: every other slot (constant buffers, shader resource
-views, samplers, predication, geometry/hull/domain stages,
-async queries, indirect draws, dispatch, copy operations,
-SOSetTargets, OMSetRenderTargetsAndUnorderedAccessViews,
-ClearUnorderedAccessView*, ClearState, ResolveSubresource).
+STUB: the other slots (VSSetShaderResources, VSSetSamplers,
+geometry/hull/domain/compute setters, predication, indirect draws,
+dispatch, SOSetTargets, OMSetRenderTargetsAndUnorderedAccessViews,
+ClearUnorderedAccessView*, GenerateMips, ResolveSubresource, command
+lists).
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
@@ -3285,12 +3297,13 @@ CreateCommandAllocator, 10 CreateGraphicsPipelineState
 CreateComputePipelineState (topology-undef PSO), 12
 CreateCommandList, 13 CheckFeatureSupport, 14
 CreateDescriptorHeap, 15 GetDescriptorHandleIncrementSize,
-16 CreateRootSignature, 20 CreateRenderTargetView, 27
+16 CreateRootSignature, 18 CreateShaderResourceView, 20
+CreateRenderTargetView, 21 CreateDepthStencilView, 27
 CreateCommittedResource (BUFFER + TEXTURE2D dimensions),
 36 CreateFence, 37 GetDeviceRemovedReason.
 
-STUB: 17..19 CreateConstantBufferView / SRV / UAV, 21
-CreateDepthStencilView, 22 CreateSampler, 23..26
+STUB: 17 CreateConstantBufferView, 19
+CreateUnorderedAccessView, 22 CreateSampler, 23..26
 CopyDescriptors{,Simple} / GetResourceAllocationInfo /
 GetCustomHeapProperties, 28..35 CreateHeap /
 CreatePlacedResource / CreateReservedResource /
@@ -3312,23 +3325,26 @@ emitting one `[d3d12] ResourceBarrier StateBefore mismatch:
 recorded=… declared=… after=…` line via SYS_DEBUG_PRINT for
 the first three mismatches; ALIASING / UAV are no-op
 success), 29 SetComputeRootSignature (no-op),
-30 SetGraphicsRootSignature, 43 IASetIndexBuffer, 44
+30 SetGraphicsRootSignature, 32 SetGraphicsRootDescriptorTable,
+38 SetGraphicsRootConstantBufferView, 40
+SetGraphicsRootShaderResourceView, 43 IASetIndexBuffer, 44
 IASetVertexBuffers (walks `n` views from `start_slot`,
 populating each of the 32 IA slots independently so the
 PSO's per-element InputSlot can pick the right VB per
 attribute), 46 OMSetRenderTargets, 47
-ClearDepthStencilView (no-op), 48 ClearRenderTargetView.
+ClearDepthStencilView, 48 ClearRenderTargetView.
 
-STUB: every other slot (all root-table / root-32-bit /
-root-CBV/SRV/UAV setters at slots 31..42, ExecuteBundle,
+STUB: every other slot (the compute root setters, the root
+32-bit-constant and UAV setters, ExecuteBundle,
 SetDescriptorHeaps, every Begin/End-Query and predicate slot,
 ClearUnorderedAccessView*, DiscardResource, SetMarker,
 ExecuteIndirect, OMSetBlendFactor, OMSetStencilRef,
 SOSetTargets, the Dispatch / CopyBufferRegion / CopyResource /
 CopyTiles / ResolveSubresource family).
 
-**ID3D12CommandQueue** — REAL: ExecuteCommandLists, Signal, Wait,
-GetTimestampFrequency. STUB: UpdateTileMappings,
+**ID3D12CommandQueue** — REAL: ExecuteCommandLists, Signal,
+GetTimestampFrequency. `Wait` does nothing: the software queue
+finishes work at once. STUB: UpdateTileMappings,
 CopyTileMappings, GetClockCalibration, GetDesc.
 
 **ID3D12Resource** — REAL: Map, Unmap, GetDesc,
@@ -3410,24 +3426,25 @@ GetFrameStatistics, GetLastPresentCount.
 
 ### d2d1.dll — `D2D1CreateFactory`
 
-**ID2D1Factory** — REAL: CreateHwndRenderTarget. STUB:
-ReloadSystemMetrics, GetDesktopDpi, the rectangle / rounded-
-rectangle / ellipse / geometry / stroke-style factory methods,
+**ID2D1Factory** — REAL: CreateRoundedRectangleGeometry,
+CreateHwndRenderTarget. STUB: ReloadSystemMetrics, GetDesktopDpi,
+the rectangle / ellipse / path geometry / stroke-style factory
+methods,
 CreateDxgiSurfaceRenderTarget, CreateDCRenderTarget.
 
 **ID2D1HwndRenderTarget** — REAL, at the SDK `d2d1.h` slots (8
 CreateSolidColorBrush, 15..23 Draw/Fill primitives and geometry,
 27 DrawText, 30/31 Set/GetTransform, 45/46 axis-aligned clip, 47
 Clear, 48 BeginDraw, 49 EndDraw, 53 GetSize, 58 Resize, 59
-GetHwnd). Every other slot is an inert stub; the old v0 aliases
+GetHwnd). GAP: DrawText draws non-ASCII characters as `?`. Every
+other slot is an inert stub; the old v0 aliases
 at 26/27/28/29/32/38/57 (which ran a different method with a
 different signature) are gone. STUB: DrawTextLayout,
 DrawGlyphRun, DrawBitmap, FillMesh, every gradient brush, every
 bitmap method, layers. Host test: `test_w3eg4_d2d1_slots`.
 
-**ID2D1SolidColorBrush** — REAL: AddRef / Release / vtable
-shape. Brush colour mutate / opacity / transform are STUB
-(callers re-create the brush).
+**ID2D1SolidColorBrush** — REAL: AddRef / Release, SetColor /
+GetColor, SetOpacity / GetOpacity, SetTransform / GetTransform.
 
 ### dwrite.dll — `DWriteCreateFactory`
 
@@ -3442,14 +3459,13 @@ default: DEFAULT / 0 / 0), 20 GetFontFamilyNameLength, 21
 GetFontFamilyName, 25 GetFontSize. The layout inherits the same
 slots. Host test: `test_w3eg4_dwrite_slots`.
 
-**IDWriteTextLayout** — REAL: GetMaxWidth (slot 42),
-GetMaxHeight (slot 43), GetMetrics (slot 60 — monospace
-approximation, fixed cell sizes derived from the requested
-font size), HitTestPoint (slot 64 — single-line monospace,
-returns column = floor(pointX / cell\_w), trailing-half flag,
-inside-bounds flag, and a populated DWRITE\_HIT\_TEST\_METRICS).
-STUB: GetClusterMetrics, HitTestTextPosition,
-HitTestTextRange, every range-property setter.
+**IDWriteTextLayout** — REAL: SetMaxWidth / SetMaxHeight (28, 29),
+GetMaxWidth / GetMaxHeight (42, 43), GetLineMetrics (59), GetMetrics
+(60), GetOverhangMetrics (61), DetermineMinWidth (63), HitTestPoint
+(64), HitTestTextPosition (65). A fixed-cell monospace approximation
+is the fallback when the kernel text measurement is unavailable.
+STUB: GetClusterMetrics, HitTestTextRange, every range-property
+setter.
 
 ### dinput8.dll — `DirectInput8Create`
 
@@ -3492,13 +3508,13 @@ so a caller that blocks on it without a timeout hangs. STUB (`DIERR_UNSUPPORTED`
 
 **Bound to real hardware since 2026-08-05.** Every export issues
 `SYS_GAMEPAD_STATE` (230) with a slot index (0..3) and receives a
-44-byte kernel-owned wire snapshot of the `hid_gamepad` driver's
+kernel-owned wire snapshot (44 bytes, or 48 with battery fields) of the `hid_gamepad` driver's
 slot table. The DLL never hands the kernel report data — the
 kernel is the only writer of gamepad state, and the syscall has no
 write arm. The userland wire twin (`xinput_wire.h`) mirrors the
 kernel twin in `kernel/subsystems/win32/input_syscall.h`; both
-sides `static_assert` the 44-byte size, and the kernel rejects any
-`rdx` that is not exactly that.
+sides `static_assert` the sizes, and the kernel rejects any `rdx`
+that is not exactly 44 or 48.
 
 - `XInputGetState` — REAL. Maps the wire snapshot to
   `XINPUT_STATE`: packet number, button mask, both triggers, both
@@ -3510,17 +3526,16 @@ sides `static_assert` the 44-byte size, and the kernel rejects any
   kernel's 8-bit values to XInput's 16-bit range by `* 257`, so
   `0xFF` maps exactly to `0xFFFF`. The flags filter argument is
   ignored because every DuetOS slot is a gamepad.
-- `XInputSetState` — REAL. Validates `vibration != NULL` and slot bounds
-  (`ERROR_BAD_ARGUMENTS` = 160), queries slot connection
+- `XInputSetState` — REAL. Validates `vibration != NULL`
+  (`ERROR_BAD_ARGUMENTS` = 160), slot bounds and connection
   (`ERROR_DEVICE_NOT_CONNECTED` = 1167), honours the `XInputEnable` mute
   latch (driving `(0, 0)` while muted and restoring on re-enable), and
   dispatches motor speeds through `SYS_GAMEPAD_RUMBLE` (234, `kCapInput`)
   to the bound xHCI Interrupt-OUT / HID `SET_REPORT` sink (`xinput1_4.dll`
   and `xinput1_3.dll`; pinned by `tests/host/test_hid_rumble_ffb.cpp`).
-- `XInputGetBatteryInformation` — GAP: the connection state is
-  real, but every connected pad is reported `BATTERY_TYPE_WIRED` /
-  `BATTERY_LEVEL_FULL`. No battery level is plumbed through the
-  HID driver. Revisit with wireless receivers.
+- `XInputGetBatteryInformation` — REAL: battery type and level come
+  from the 48-byte snapshot, falling back to the 44-byte one. A pad
+  that reports no battery gets defaults.
 - `XInputGetKeystroke` — REAL. Per-slot (`0..3`) digital edge
   detection across all 14 buttons, 2 analog triggers (threshold
   30), and 2x8-way analog thumbsticks into a bounded `VK_PAD_*`
@@ -3587,8 +3602,8 @@ no buffer remains active. Host test: `test_w3eg4_xaudio2`.
 
 **IDirectSound8** vtable — REAL: SetCooperativeLevel,
 CreateSoundBuffer. **IDirectSoundBuffer** — REAL: Lock, Unlock,
-Play, Stop, GetCurrentPosition. STUB: audio actually plays
-(same gating as XAudio2).
+Play, Stop, GetCurrentPosition. PCM is submitted to the kernel mixer
+on Play. GAP: `DSBPLAY_LOOPING` is ignored.
 
 ### ddraw.dll — `DirectDrawCreate{,Ex}`, `DirectDrawEnumerateA/W`
 
@@ -3600,20 +3615,23 @@ STUB: hardware overlay, video memory paging, palette.
 ### d3dcompiler.dll — `D3DCompile`, `D3DCompile2`, `D3DCreateBlob`, `D3DReflect`, `D3DDisassemble`
 
 **Shipped and preloaded.** Front-ends a real in-process HLSL
-compiler. REAL: a recursive-descent lexer/parser over a small HLSL
-subset (struct decls, `cbuffer`, function defs, `+ - * /` /
-unary-`-` / parenthesised / field-access / call / type-constructor
-expressions) and a deterministic DXBC-shaped bytecode emitter
+compiler. REAL: a recursive-descent lexer/parser over an HLSL
+subset (structs, `cbuffer`, `Texture2D`, `SamplerState`, float vector
+and `float4x4` types, arithmetic, comparisons, swizzles, write masks,
+constructors, `mul` / `dot` / `lerp` / `saturate` / `Sample` / `clip`
+/ `discard` / math intrinsics, `if`/`else`) and a deterministic DXBC
+emitter
 (`DXBC` magic + FNV-1a hash + SHEX/ISGN/OSGN/STAT chunks). Blobs
 are wrapped in canonical `ID3DBlob` COM objects; a second compile
-of identical source is byte-exact; `D3DReflect` round-trips the
-blob; `DuetOS_D3DCompiler_PeekBlobMagic` exposes the magic for
+of identical source is byte-exact; `D3DReflect` ignores the
+requested interface and returns an `ID3DBlob` copy with `S_OK`, so a
+caller that asked for `ID3D11ShaderReflection` calls through the wrong
+vtable (STUB); `DuetOS_D3DCompiler_PeekBlobMagic` exposes the magic for
 smoke tests.
 
-GAP: the emitted bytecode is **not executed** by the d3d11/d3d12
-draw path — the rasterizer stays pass-through. STUB: texture /
-sampler grammar, control flow, intrinsic library, optimisation.
-`d3dcompiler_47.dll` (versioned alias) is not built today. See
+The d3d11/d3d12 draw paths execute the emitted vertex and pixel
+shaders (see the §7 status). GAP: HLSL outside the subset above, and
+no optimisation. `d3dcompiler_47.dll` is preloaded too. See
 [`wiki/subsystems/DirectX.md`](../subsystems/DirectX.md) for the
 HLSL-subset narrative.
 
@@ -3621,19 +3639,13 @@ HLSL-subset narrative.
 
 **Shipped and preloaded.** Thin thunks over `SYS_VK_CALL`
 (syscall 211) into the in-kernel Vulkan ICD
-(`kernel/subsystems/graphics/graphics_vk.cpp`). REAL (v0 bind
-set): `vkCreateInstance` / `vkDestroyInstance`,
-`vkEnumeratePhysicalDevices`, `vkCreateDevice` /
-`vkDestroyDevice`, `vkGetDeviceQueue`, `vkDeviceWaitIdle` /
-`vkQueueWaitIdle`, `vkEnumerateInstanceVersion`, and the
-string→fn-ptr `vkGetInstanceProcAddr` / `vkGetDeviceProcAddr`
-lookup.
-
-STUB: buffer/memory/image creation (needs user-mappable shared
-memory), command-buffer record+submit, swapchain / surface / WSI,
-SPIR-V module create. These return `VK_ERROR_INITIALIZATION_FAILED`
-so a caller's `if (result != VK_SUCCESS) return;` early-exit works
-cleanly — many apps then fall back to D3D11.
+(`kernel/subsystems/graphics/graphics_vk.cpp`). REAL: the export
+list in `kernel/CMakeLists.txt` covers instance and device, buffers,
+images, memory allocation and mapping, command-buffer record and
+submit, pipelines and descriptors, shader-module creation, and
+surface / swapchain / present, all over the in-kernel software ICD.
+Which recorded commands move pixels is listed in
+[`Vulkan-ICD.md`](../subsystems/Vulkan-ICD.md).
 
 ---
 
@@ -3667,12 +3679,14 @@ only for now; unknown CLSIDs return `REGDB_E_CLASSNOTREG`.
 `CoRegisterClassObject`, `CoRevokeClassObject` — REAL process-local
 factory table. `RegisterDragDrop`, `RevokeDragDrop`,
 `CoInitializeSecurity`, `CoSetProxyBlanket` — compatibility success
-facades. `CoGetMalloc`, `GetRunningObjectTable`,
-`CreateStreamOnHGlobal`, `GetHGlobalFromStream` — STUB.
+facades. `CoGetMalloc` and `CreateStreamOnHGlobal` are implemented;
+`GetRunningObjectTable` — STUB. `GetHGlobalFromStream` — GAP: the
+handle it returns is not the stream's data block, so `GlobalLock`
+reads internal stream data instead of the bytes written. Compound-file
+storage (`Stg*`) and file and item monikers exist.
 
-**MISSING entirely:** cross-process apartments, RPC marshalling,
-OBJREFs, monikers, structured storage (StgCreateStorageEx, etc.),
-persistent COM, classic OLE embedding, and a functional IFileDialog /
+**MISSING:** DCOM, cross-process apartments, RPC marshalling,
+OBJREFs, persistent COM, classic OLE embedding, and a functional IFileDialog /
 native picker method surface behind the FileOpenDialog/FileSaveDialog
 registrations.
 
@@ -3690,6 +3704,7 @@ The export list in `kernel/CMakeLists.txt` fixes these import ordinals.
 | 8 | `VariantInit` |
 | 9 | `VariantClear` |
 | 10 | `VariantCopy` |
+| 12 | `VariantChangeType` |
 | 149 | `SysStringByteLen` |
 | 150 | `SysAllocStringByteLen` |
 
@@ -3702,7 +3717,7 @@ in `VariantCopy`).
 `SysStringLen`, `SysStringByteLen` — REAL.
 
 **MISSING:** type library API (LoadTypeLib, ITypeInfo),
-IDispatch interface support, safe-array API beyond basics.
+IDispatch interface support, the whole SafeArray API.
 
 ---
 
