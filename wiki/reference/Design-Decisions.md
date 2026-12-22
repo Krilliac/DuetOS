@@ -19420,3 +19420,15 @@ Rejected:
 - `_CRS` before `_BBN` (the Linux order). The v0 interpreter has no `CreateWordField`, so a `_CRS` method that patches its template would report the unpatched range, usually bus 0. `_CRS` is read when `_BBN` is absent, unreadable or 0.
 - Treating a full namespace table as "root buses unknown" on a machine with one host bridge. Real firmware often declares more than 512 objects, and conventional slots on single-root boards would stop working under `iommu=strict`.
 - Root buses from the ECAM sweep (buses no bridge claims). A forged claim removes its victim from exactly that list.
+
+### A name lookup belongs to whoever waits for it (2026-12-22, n-dns-bounds)
+
+- **Decision:** a DNS query holds one of the eight shared places only while a caller waits for it. Receipts are counted per principal, `NetDnsQueryCancel` / `DnsQueryHold` give one back, and SERVFAIL or REFUSED ends the query. A process that finds no place waits for one within its own time budget and then gets "try again".
+- **Why:** a place stayed taken for 10 s although its caller had left after 3, so two programs that looked up dead names made every other program's lookups fail with "host not found".
+- **Revisit when:** programs hold all six process places on purpose. A share that shrinks with the number of processes that wait would then be the next step.
+
+Rejected:
+- A shorter life for every query: a slow resolver that answers after 4 s would never be heard, and dead lookups would still block for that time.
+- Cleaning up by PID at process exit: it does not help while the program lives, and a killed thread already unwinds its system call.
+- Dropping the query as soon as one receipt of a process is given up: all receipts of one process for a query are the same, so another thread would lose its answer.
+- Letting a newer lookup push out another process's: that is the attack the fixed share prevents.
