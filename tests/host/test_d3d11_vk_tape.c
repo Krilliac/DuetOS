@@ -102,6 +102,9 @@ static long long dx_host_vk(long long op, const long long a[4])
         return 1;
     case DxVkOp_MapMemory:
         return (long long)(size_t)g_mem[a[1]];
+    case DxVkOp_BindImageMemory:
+    case DxVkOp_BindBufferMemory:
+        return 1;
     case DxVkOp_BeginCommandBuffer:
         g_ops = 0;
         g_refused = 0;
@@ -121,7 +124,7 @@ static long long dx_host_vk(long long op, const long long a[4])
         fake_replay();
         return 1;
     default:
-        return 0x20; /* a handle, or "ok" for the calls that return none */
+        return 0x20; /* a handle; nobody checks the result of the destroy calls */
     }
 }
 
