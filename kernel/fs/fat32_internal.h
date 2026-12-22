@@ -523,6 +523,12 @@ class StagingBuffer
     u32 bytes_ = kScratchBytes;
 };
 
+// The longest run of adjacent clusters that is moved as one. RunPieceAt
+// counts a run's bytes in 32 bits, so a run stays well below 4 GiB with the
+// largest cluster.
+inline constexpr u32 kMaxRunClusters = 16384u;
+static_assert(u64(kMaxRunClusters) * kMaxClusterBytes <= 0x40000000ull, "a run must stay far below 4 GiB");
+
 // The transfer for the bytes from `offset` on of a run: `clusters` data
 // clusters, adjacent on disk, the first being `first`. At most `want` bytes
 // and at most one buffer of `staging_bytes` (see NextClusterPiece).
@@ -602,14 +608,14 @@ enum class FatLink : u8
 FatLink ReadFatLink(const Volume& v, u32 cluster, u32* out_next);
 
 // Clusters of the chain from `cluster` on that are adjacent on disk, at least
-// 1 and at most `limit`. Every link inside the run was read and checked by
+// 1 and at most `limit` and kMaxRunClusters. Every link inside the run was read and checked by
 // ReadFatLink; an unreadable or invalid one ends the run, and the caller meets
 // it again when it follows the link of the run's last cluster.
 inline u32 ChainRunLength(const Volume& v, u32 cluster, u64 limit)
 {
     u32 n = 1;
     u32 next = 0;
-    while (n < limit && ReadFatLink(v, cluster + n - 1u, &next) == FatLink::Next && next == cluster + n)
+    while (n < limit && n < kMaxRunClusters && ReadFatLink(v, cluster + n - 1u, &next) == FatLink::Next && next == cluster + n)
         ++n;
     return n;
 }

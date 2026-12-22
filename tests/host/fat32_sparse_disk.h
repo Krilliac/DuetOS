@@ -83,10 +83,9 @@ inline Disk g_disk;
 
 inline void StoreSector(Media& m, u64 lba, const u8* data)
 {
-    bool zero = true;
-    for (u32 i = 0; i < kSectorBytes && zero; ++i)
-        zero = data[i] == 0;
-    if (zero)
+    // memcmp, not a byte loop: a test writes gigabytes of zeros, under the sanitizers too.
+    static constexpr Sector kZero{};
+    if (std::memcmp(data, kZero.data(), kSectorBytes) == 0)
     {
         m.erase(lba);
         return;
