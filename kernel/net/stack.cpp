@@ -247,6 +247,7 @@ struct Interface
     MacAddress mac;
     Ipv4Address ip;
     Ipv4ConfigSource ipv4_source;
+    u64 dhcp_transaction; // of the lease `ip` came with, while ipv4_source is Dhcp
     u8 prefix_length;
     Ipv4Address gateway;
     Ipv4Address dns;
@@ -711,7 +712,7 @@ struct DhcpState
     // End of the address on the interface; 0 = none or endless. Outlives the
     // transaction: asking for a new lease must not make the old one eternal.
     u64 expiry_tick;
-    Ipv4Address expiring_ip;
+    u64 lease_transaction; // that brought the address on the interface
 };
 // Per-interface DHCP state. A single global slot used to be shared
 // by every NIC, so the wired NIC (iface 0) and the wireless mock-ISP
@@ -2718,12 +2719,12 @@ void DhcpClearLocked(DhcpState& state, u32 iface_index, u64 generation)
 {
     const bool same_binding = state.binding_generation == generation;
     const u64 expiry_tick = same_binding ? state.expiry_tick : 0;
-    const Ipv4Address expiring_ip = same_binding ? state.expiring_ip : Ipv4Address{};
+    const u64 lease_transaction = same_binding ? state.lease_transaction : 0;
     state = {};
     state.iface_index = iface_index;
     state.binding_generation = generation;
     state.expiry_tick = expiry_tick;
-    state.expiring_ip = expiring_ip;
+    state.lease_transaction = lease_transaction;
 }
 
 // Give the state a new transaction number and xid, so that answers to older
@@ -2770,13 +2771,13 @@ void DhcpNoteSendLocked(DhcpState& state, u64 now, u64 random)
 }
 
 // Take a leased address off the interface. Not when something else configured
-// it in the meantime.
-void DhcpDropAddress(u32 iface_index, u64 generation, Ipv4Address ip, const char* why)
+// it in the meantime: a newer lease counts as that, even with the same address.
+void DhcpDropAddress(u32 iface_index, u64 generation, u64 lease_transaction, const char* why)
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_interface_lock);
     Interface& ifc = g_interfaces[iface_index];
     const bool ours = ifc.bound && InterfaceGenerationRead(iface_index) == generation &&
-                      ifc.ipv4_source == Ipv4ConfigSource::Dhcp && IpEq(ifc.ip, ip);
+                      ifc.ipv4_source == Ipv4ConfigSource::Dhcp && ifc.dhcp_transaction == lease_transaction;
     if (ours)
     {
         ifc.ip = {};
@@ -2925,7 +2926,7 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
         }
         sync::SpinLockRelease(g_dhcp_lock, state_flags);
         if (current_exchange && extends)
-            DhcpDropAddress(iface_index, snapshot.binding_generation, snapshot.lease.ip,
+            DhcpDropAddress(iface_index, snapshot.binding_generation, snapshot.lease_transaction,
                             "server took the lease back; address dropped, iface");
         return;
     }
@@ -3011,20 +3012,20 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
         // count from the REQUEST, so ours never end after the server's.
         u64 renew_ticks = u64{lease.lease_secs} * kDhcpHz / 2;
         u64 rebind_ticks = u64{lease.lease_secs} * kDhcpHz * 7 / 8;
-        const u8* t1 = nullptr;
-        const u8* t2 = nullptr;
-        u8 t1_len = 0;
-        u8 t2_len = 0;
-        if (DhcpFindOption(opts, opts_len, kDhcpOptRenewalTime, &t1, &t1_len) && t1_len == 4 &&
-            DhcpFindOption(opts, opts_len, kDhcpOptRebindingTime, &t2, &t2_len) && t2_len == 4)
+        const auto time_option = [&](u8 code, u64 otherwise)
         {
-            const u32 t1_secs = (u32(t1[0]) << 24) | (u32(t1[1]) << 16) | (u32(t1[2]) << 8) | u32(t1[3]);
-            const u32 t2_secs = (u32(t2[0]) << 24) | (u32(t2[1]) << 16) | (u32(t2[2]) << 8) | u32(t2[3]);
-            if (t1_secs != 0 && t1_secs < t2_secs && t2_secs < lease.lease_secs)
-            {
-                renew_ticks = u64{t1_secs} * kDhcpHz;
-                rebind_ticks = u64{t2_secs} * kDhcpHz;
-            }
+            const u8* o = nullptr;
+            u8 o_len = 0;
+            if (!DhcpFindOption(opts, opts_len, code, &o, &o_len) || o_len != 4)
+                return otherwise;
+            return u64{(u32(o[0]) << 24) | (u32(o[1]) << 16) | (u32(o[2]) << 8) | u32(o[3])} * kDhcpHz;
+        };
+        const u64 t1 = time_option(kDhcpOptRenewalTime, renew_ticks);
+        const u64 t2 = time_option(kDhcpOptRebindingTime, rebind_ticks);
+        if (t1 != 0 && t1 < t2 && t2 < u64{lease.lease_secs} * kDhcpHz)
+        {
+            renew_ticks = t1;
+            rebind_ticks = t2;
         }
 
         state_flags = sync::SpinLockAcquire(g_dhcp_lock);
@@ -3049,6 +3050,7 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
         {
             ifc.ip = yiaddr;
             ifc.ipv4_source = Ipv4ConfigSource::Dhcp;
+            ifc.dhcp_transaction = snapshot.transaction;
             ifc.prefix_length = lease.prefix_length;
             ifc.gateway = lease.router;
             ifc.dns = lease.dns;
@@ -3072,7 +3074,7 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
                 committed.next_action_tick = endless ? kDhcpNever : start + renew_ticks;
                 committed.rebind_tick = endless ? kDhcpNever : start + rebind_ticks;
                 committed.expiry_tick = endless ? 0 : start + u64{lease.lease_secs} * kDhcpHz;
-                committed.expiring_ip = yiaddr;
+                committed.lease_transaction = snapshot.transaction;
             }
             else
             {
@@ -3173,7 +3175,7 @@ void DhcpTickInterface(u32 iface_index, u64 now)
         return;
     }
     const bool drop = expired(state);
-    const Ipv4Address expired_ip = state.expiring_ip;
+    const u64 expired_lease = state.lease_transaction;
     if (drop)
         state.expiry_tick = 0;
     const bool asking = state.stage == Stage::Discovering || state.stage == Stage::Requesting;
@@ -3197,7 +3199,7 @@ void DhcpTickInterface(u32 iface_index, u64 now)
     sync::SpinLockRelease(g_dhcp_lock, flags);
 
     if (drop)
-        DhcpDropAddress(iface_index, seen.binding_generation, expired_ip, "lease ran out; address dropped, iface");
+        DhcpDropAddress(iface_index, seen.binding_generation, expired_lease, "lease ran out; address dropped, iface");
     if (send)
         (void)(snapshot.stage == Stage::Discovering ? DhcpSendDiscover(snapshot) : DhcpSendRequest(snapshot));
 }

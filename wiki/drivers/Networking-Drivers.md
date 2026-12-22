@@ -15,8 +15,8 @@ Several NIC paths feed the same kernel net stack today:
 | Intel e1000 / e1000e (wired) | `kernel/drivers/net/net.cpp` | v0 — packet-I/O profiles enabled only for QEMU identities `8086:100E`, `8086:100F` and `8086:10D3`; restart QEMU proof pending |
 | Realtek RTL8125 / Killer E3000 / RTL8126 (wired) | `kernel/drivers/net/rtl8125.cpp` | v0 — vendor `10EC`, any board-vendor subsystem ID and revision; polled rings; not yet proven on real silicon |
 | Intel I219 / I210 / I350 / I225 / I226 (wired) | `kernel/drivers/net/intel_wired.cpp` | detection, MAC and link status only; no TX/RX, so no networking |
-| AMD PCnet (wired) | `kernel/drivers/net/pcnet.cpp` | v0 — exact `1022:2000` profile with restart-safe polled packet I/O; QEMU runtime proof pending |
-| virtio-net (wired) | `kernel/drivers/virtio/virtio_net.cpp` | v0 — modern `1AF4:1041` capability transport with restart-safe polled packet I/O; transitional `1AF4:1000` is inventory-only; QEMU runtime proof pending |
+| AMD PCnet (wired) | `kernel/drivers/net/pcnet.cpp` | v0 — exact `1022:2000` profile with restart-safe polled packet I/O; restart QEMU proof pending |
+| virtio-net (wired) | `kernel/drivers/virtio/virtio_net.cpp` | v0 — modern `1AF4:1041` capability transport with restart-safe polled packet I/O; transitional `1AF4:1000` is inventory-only; restart QEMU proof pending |
 | USB CDC-ECM | `kernel/drivers/usb/cdc_ecm.cpp` | v0 — control + data plane |
 | USB RNDIS | `kernel/drivers/usb/rndis.cpp` | v0 — control + data plane |
 | Intel / Realtek / Broadcom / MediaTek PCI wireless | `kernel/drivers/net/{iwlwifi,rtl88xx,bcm43xx,mt76}.cpp` | inventory candidates only — all functional/MMIO gates closed |

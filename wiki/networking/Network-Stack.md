@@ -117,8 +117,10 @@ static boot is tested directly instead of being misreported as a DHCP failure.
 - A REQUEST without an answer three times (28 s), or a NAK, starts over with a
   new DISCOVER, so a host that offers an address and then stays silent does not
   block the real server.
-- At half of the lease (or option 58) the client asks its server by unicast to
-  renew. At 7/8 (or option 59) it asks every server. When the lease runs out, or
+- At half of the lease (T1, option 58) the client asks its server by unicast to
+  renew. At 7/8 (T2, option 59) it asks every server. Each option counts by
+  itself; when the two times do not satisfy T1 < T2 < lease, both defaults
+  apply. When the lease runs out, or
   the server refuses the renewal, the address, gateway and DNS server are taken
   off the interface and the search starts again.
 - Time asleep in S3 counts towards all of this: `DhcpNowTicks` is the tick count
