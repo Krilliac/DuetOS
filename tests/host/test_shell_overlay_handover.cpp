@@ -260,6 +260,10 @@ void WindowClipboardClear()
 {
     ++g_other_hooks_run;
 }
+void ConsoleResetForLogout()
+{
+    ++g_other_hooks_run;
+}
 bool MenuIsOpen()
 {
     return g_popup_open;
@@ -432,6 +436,7 @@ void GuiRepaint()
     ++g_gate_paints;
 }
 void TtyPrintBanner() {}
+void LoginRepaint() {}
 #define KLOG_INFO(subsys, msg) ((void)0)
 
 // ---- the kernel's code ---------------------------------------------------
@@ -562,8 +567,8 @@ void TestHandoverResetsTheDuetStartMenu()
     EXPECT_TRUE(std::strcmp(video::g_duet.UserLabel(), "alice") != 0);
     EXPECT_TRUE(WindowEntry(video::g_duet.Search(), "Payroll.txt - Notes") == nullptr);
     EXPECT_FALSE(DuetPress(video::kQuickKeyEnter).IsValid());
-    // The table's other rows still ran: seven apps and the clipboard.
-    EXPECT_EQ(g_other_hooks_run, 8u);
+    // The table's other rows still ran: seven apps, the clipboard, the console.
+    EXPECT_EQ(g_other_hooks_run, 9u);
 
     // The next open is the new user's own: empty field, no recent rows.
     video::DuetStartMenuOpen();

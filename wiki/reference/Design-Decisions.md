@@ -19451,3 +19451,22 @@ Ruled out:
   replace the desktop, so nothing of it may be painted or answer beside them.
 - Counting the callback's history rows and dropping as many afterwards: a push
   into a full ring does not change the count.
+
+### A lock in text mode raises the graphical gate (2026-12-22, m-overlays)
+
+Text mode paints the kernel console since this lane. The idle lock and shell
+`logout` raised the TTY sign-in form there, which appends its prompt to that
+console: the locked session's commands and output stayed on the screen.
+`GateModeForDisplay` now gives the GUI gate wherever there is a framebuffer,
+as Ctrl+Alt+K already did. The console's text is session state and is
+cleared when the desktop goes to another session (`ConsoleResetForLogout`).
+
+- A serial user of a `boot=tty` machine gets no text prompt after `logout`,
+  as on the desktop: the gate takes their keys, and the log says it is up.
+
+Ruled out:
+
+- Clearing the console when the lock comes up: the owner who unlocks the same
+  session would lose what was on it.
+- A third console for the TTY form: a second gate to keep opaque, for a
+  screen that already has one.

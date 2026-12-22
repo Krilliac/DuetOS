@@ -50,6 +50,12 @@ void ConsoleInit(u32 x, u32 y, u32 fg, u32 bg);
 /// DesktopCompose if visible update is wanted.
 void ConsoleClear();
 
+/// Clear the default session's grid and output ring, whichever session is
+/// active: the desktop goes to another login session (login.cpp
+/// kDesktopScrubHooks), and text mode would show it what the last one typed
+/// and read. Does NOT repaint. Task context, takes the console locks only.
+void ConsoleResetForLogout();
+
 /// Append one character at the cursor position and advance.
 /// '\n' moves to the next row + column 0. '\r' moves to column 0
 /// without changing row. Any other non-printable is rendered as

@@ -361,6 +361,9 @@ constexpr DesktopScrubHook kDesktopScrubHooks[] = {
     // A session change that raises no gate (`su` in the Terminal) must not
     // leave the previous user's input box up for the next user's Enter.
     {"dialog", &duetos::drivers::video::DialogCancelForSessionChange},
+    // What the kernel's console shows in text mode: the Terminal's own grid
+    // is a copy of it.
+    {"console", &duetos::drivers::video::ConsoleResetForLogout},
 };
 
 // In-RAM desktop app state of one session. No I/O.
@@ -1138,9 +1141,9 @@ void LoginDesktopScrubSelfTest()
     // Non-destructive: it only checks that the handover scrub table still
     // carries a hook for every desktop app that keeps session state. Each
     // hook's behaviour is covered by its own app test.
-    constexpr const char* kRequired[] = {"notes",      "files",          "calendar",   "browser",
-                                         "terminal",   "calculator",     "notify",     "clipboard",
-                                         "start-menu", "quick-launcher", "aero-start", "dialog"};
+    constexpr const char* kRequired[] = {"notes",      "files",  "calendar",  "browser",    "terminal",
+                                         "calculator", "notify", "clipboard", "start-menu", "quick-launcher",
+                                         "aero-start", "dialog", "console"};
     // One bit per row, from bit 0; the clipboard behaviour check below owns
     // 0x4000 and 0x8000 (the probe value carries 16 bits).
     static_assert(sizeof(kRequired) / sizeof(kRequired[0]) <= 14u, "row bits run into the behaviour bits");
@@ -1315,6 +1318,7 @@ void LoginStart(LoginMode mode)
     else
     {
         TtyPrintBanner();
+        LoginRepaint();
         KLOG_INFO("login", "gate up (tty)");
     }
 }
@@ -1426,25 +1430,24 @@ bool FeedKeyImpl(u16 code)
     using duetos::drivers::input::kKeyBackspace;
     using duetos::drivers::input::kKeyEnter;
     using duetos::drivers::input::kKeyTab;
-    if (code == kKeyEnter)
+    // Tab on the TTY login is a convenience: skip the current
+    // field (submit it as-is) to move focus forward.
+    if (code == kKeyEnter || code == kKeyTab)
     {
-        return TtySubmit();
+        if (!TtySubmit())
+        {
+            return false; // signed in: the caller paints what comes next
+        }
     }
-    if (code == kKeyBackspace)
+    else if (code == kKeyBackspace)
     {
         TtyBackspace();
-        return true;
     }
-    if (code == kKeyTab)
-    {
-        // Tab on the TTY login is a convenience: skip the current
-        // field (submit it as-is) to move focus forward.
-        return TtySubmit();
-    }
-    if (code >= 0x20 && code <= 0x7E)
+    else if (code >= 0x20 && code <= 0x7E)
     {
         TtyFeedChar(static_cast<char>(code));
     }
+    LoginRepaint();
     return true;
 }
 
@@ -1503,8 +1506,11 @@ void LoginRepaint()
     {
         GuiRepaint();
     }
-    // TTY login re-uses the console's own redraw path from
-    // DesktopCompose; no dedicated work needed here.
+    else if (duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty)
+    {
+        // The TTY form is text on the console: writing it paints nothing.
+        duetos::drivers::video::DesktopCompose(0x00000000, nullptr);
+    }
 }
 
 bool LoginHitTestSignInButton(u32 cx, u32 cy)
@@ -1593,22 +1599,24 @@ void ReopenGateIn(LoginMode mode)
     LoginStart(mode);
 }
 
-// The gate mode that matches what is on screen: the GUI gate on the
-// desktop (only it holds back desktop mouse input), the TTY banner on the
-// full-screen console.
+// The gate that goes up over a session: the GUI one wherever there is a
+// screen. It holds back the desktop's mouse input, and it covers text mode,
+// whose console holds what the session typed and read; the TTY form would only
+// be appended to that. Without a screen the TTY form is on the serial line.
 LoginMode GateModeForDisplay()
 {
-    return duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Desktop ? LoginMode::Gui
-                                                                                                    : LoginMode::Tty;
+    const bool has_screen = duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Desktop ||
+                            duetos::drivers::video::FramebufferAvailable();
+    return has_screen ? LoginMode::Gui : LoginMode::Tty;
 }
 
 } // namespace
 
 void LoginReopenGate()
 {
-    // The display's mode, not the stored one (the zero value Tty after an
-    // autologin=1 boot): shell `logout` typed in a desktop terminal must
-    // raise the GUI gate, the one that holds back desktop mouse input.
+    // Never the stored mode (the zero value Tty after an autologin=1 boot):
+    // shell `logout` typed in a desktop terminal must raise the GUI gate, the
+    // one that holds back desktop mouse input.
     ReopenGateIn(GateModeForDisplay());
 }
 
@@ -1716,9 +1724,9 @@ void LoginLock()
     // no session is active when LoginLock fires (programmer
     // error — locking an empty desktop), fall back to a regular
     // login gate without the same-user constraint so the box
-    // doesn't become unreachable. The mode follows the display, not the
-    // stored mode: after an autologin=1 boot that is the zero value Tty, and
-    // a TTY gate on the desktop leaves the windows taking mouse clicks.
+    // doesn't become unreachable. Never the stored mode: after an autologin=1
+    // boot that is the zero value Tty, and a TTY gate on the desktop leaves
+    // the windows taking mouse clicks.
     const LoginMode mode = GateModeForDisplay();
     char active[kUsernameFieldMax] = {};
     (void)AuthCurrentSessionUser(active, sizeof(active));

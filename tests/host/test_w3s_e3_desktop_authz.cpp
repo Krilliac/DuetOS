@@ -110,6 +110,11 @@ void WindowClipboardClear()
 {
     ++g_scrub_hook_calls;
 }
+// Its behaviour: test_login_text_mode_gate.cpp.
+void ConsoleResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
 // The shell overlays' rows (start menus, Quick Launcher); their behaviour is
 // covered by test_shell_overlay_handover.cpp.
 void DuetStartMenuResetForLogout()

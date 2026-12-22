@@ -93,9 +93,13 @@ its own status line), the refusal logs at DEBUG and nothing changes. A
 login landing after the snapshot survives the same way (`log out refused:
 session changed; nothing ended`). With no session open the gate goes up
 (GUI) and nothing is ended. `LoginLock` (quick-launch lock, menu LOCK,
-idle auto-lock) raises the gate in the mode of the display (GUI on the
-desktop, TTY on the full-screen console) for the same reason, and so
-does shell `logout` (`LoginReopenGate`).
+idle auto-lock) and shell `logout` (`LoginReopenGate`) raise the GUI gate
+too, on the desktop for the same reason and in text mode because the
+console there holds what the session typed and read: the TTY form is only
+appended to that console, so the locked session stayed readable
+(`GateModeForDisplay`). The TTY form is the gate of a `boot=tty` boot,
+before anyone has signed in, and of a machine without a framebuffer. It
+is painted when it comes up and after every key.
 
 **Desktop state follows the session (E-S7).** The per-user desktop state
 (Notes document, undo ring and find query; the browser cookie jar)
@@ -841,7 +845,10 @@ Browser (all tabs but one start page, history, in-RAM bookmarks, links,
 image-cache URLs, assistant text, in-flight navigation), and the three shell
 overlays that take typed text: the Duet start menu, the Quick Launcher and the
 Aero start menu (closed; query, pending action, recent apps, window titles and
-signed-in name gone). The app scrubs use volatile stores.
+signed-in name gone). The app scrubs use volatile stores. The `console` row
+(`ConsoleResetForLogout`) clears the kernel console's grid and output ring,
+which text mode and Ctrl+Alt+Shift+C show, whichever console session is
+active. The kernel log console (Ctrl+Alt+F2) belongs to no user and stays.
 `LoginDesktopScrubSelfTest` pins the row names so a dropped hook fails the
 boot self-test.
 

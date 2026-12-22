@@ -336,11 +336,17 @@ void ConsoleInit(u32 x, u32 y, u32 fg, u32 bg)
 void ConsoleClear()
 {
     const ConsoleSessionId sid = ConsoleMuxActiveSession();
-    (void)ConsoleMuxClearOutput(sid);
     if (sid != kConsoleSessionDefault)
     {
+        (void)ConsoleMuxClearOutput(sid);
         return;
     }
+    ConsoleResetForLogout();
+}
+
+void ConsoleResetForLogout()
+{
+    (void)ConsoleMuxClearOutput(kConsoleSessionDefault);
     ConsoleLockGuard guard(kConsoleShellIdx);
     ConsoleState& cs = Shell();
     if (!cs.ready)

@@ -979,6 +979,10 @@ void WindowClipboardClear()
 {
     ++g_other_hooks_run;
 }
+void ConsoleResetForLogout()
+{
+    ++g_other_hooks_run;
+}
 void DuetStartMenuResetForLogout()
 {
     ++g_other_hooks_run;
@@ -1102,6 +1106,7 @@ bool AuthPersistenceBlocked()
 }
 void GuiRepaint() {}
 void TtyPrintBanner() {}
+void LoginRepaint() {}
 #define KLOG_INFO(subsys, msg) ((void)0)
 } // namespace duetos::core
 
