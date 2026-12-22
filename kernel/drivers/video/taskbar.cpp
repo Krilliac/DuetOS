@@ -4,8 +4,6 @@
 #include "arch/x86_64/timer.h"
 #include "drivers/net/net.h"
 #include "drivers/power/power.h"
-#include "mm/frame_allocator.h"
-#include "mm/kheap.h"
 #include "net/stack.h"
 #include "sched/sched.h"
 #include "subsystems/audio/audio_backend.h"
@@ -25,6 +23,7 @@
 #include "drivers/video/taskbar_island.h"
 #include "drivers/video/taskbar_start.h"
 #include "drivers/video/theme.h"
+#include "drivers/video/top_strip.h"
 #include "drivers/video/wallpaper_aurora.h"
 #include "drivers/video/widget.h"
 
@@ -2127,7 +2126,7 @@ void TaskbarRedraw()
     // Compact and recessed (`taskbar_tab_inactive` body, strip-border
     // outline). Both numbers are live and mean the same thing at any
     // repaint rate: CPU busy share from the scheduler's sample ring,
-    // memory in use from the frame allocator. The right half used to
+    // memory in use from the once-a-second telemetry. The right half used to
     // show frames per second; the compositor repaints on change, so an
     // idle desktop honestly read 0.4-7 FPS, which looked like a failing
     // machine rather than an efficient one.
@@ -2150,9 +2149,10 @@ void TaskbarRedraw()
             char cpu_txt[8];
             (void)FormatPercent(cpu_txt, sizeof(cpu_txt), cpu_pct);
 
-            const auto mem = ::duetos::mm::SystemMemoryStatsRead();
+            const TopStripTelemetry tel = TopStripTelemetryRead();
             char mem_txt[8];
-            (void)FormatPercent(mem_txt, sizeof(mem_txt), MemoryUsedPercent(mem.active_used_bytes, mem.total_bytes));
+            const u32 mem_pct = MemoryUsedPercent(u64{tel.ram_used_mb} << 20, u64{tel.ram_total_mb} << 20);
+            (void)FormatPercent(mem_txt, sizeof(mem_txt), mem_pct);
 
             // Widths come from ChromeTextMeasure so the pill tracks the
             // rendered advances under both TTF and bitmap themes. Each

@@ -236,6 +236,11 @@ void TopStripUpdateTelemetry(const TopStripTelemetry& telemetry)
     g_has_explicit_telemetry = true;
 }
 
+TopStripTelemetry TopStripTelemetryRead()
+{
+    return ReadEffectiveTelemetry();
+}
+
 void TopStripSetActiveWindow(const char* title, u8 abi_kind)
 {
     g_active_abi = (abi_kind <= kTopStripAbiElf) ? abi_kind : kTopStripAbiDuet;

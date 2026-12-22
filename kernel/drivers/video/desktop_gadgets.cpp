@@ -10,8 +10,7 @@
 #include "drivers/video/shell_stats_text.h"
 #include "drivers/video/taskbar.h"
 #include "drivers/video/theme.h"
-#include "mm/frame_allocator.h"
-#include "mm/kheap.h"
+#include "drivers/video/top_strip.h"
 #include "sched/sched.h"
 #include "sched/sched_sample_ring.h"
 
@@ -352,12 +351,12 @@ void DesktopGadgetsPaint()
     char up_val[16];
     FormatCpuPct(cpu_val, sizeof(cpu_val), cpu_pct);
     {
-        const auto mem = mm::SystemMemoryStatsRead();
+        const TopStripTelemetry tel = TopStripTelemetryRead();
         u32 rat = 0;
         ram_val[0] = '\0';
-        AppendU64(ram_val, &rat, sizeof(ram_val), mem.active_used_bytes >> 20);
+        AppendU64(ram_val, &rat, sizeof(ram_val), tel.ram_used_mb);
         Append(ram_val, &rat, sizeof(ram_val), "/");
-        AppendU64(ram_val, &rat, sizeof(ram_val), mem.total_bytes >> 20);
+        AppendU64(ram_val, &rat, sizeof(ram_val), tel.ram_total_mb);
         Append(ram_val, &rat, sizeof(ram_val), "M");
     }
     FormatU64(live_val, sizeof(live_val), live);
