@@ -1138,9 +1138,10 @@ void RamDestroyNodeLocked(RamNode* n)
             break;
         }
     }
-    // Refunded to the creator. The boot skeleton has no inode charge.
+    // Refunded to the creator. The boot skeleton has no inode charge, and only
+    // a file's size is charged blocks (a symlink's is its target length).
     quota::QuotaHookRelease({quota::QuotaHookBackend::RamVol, 0u, nullptr}, n->quota_uid,
-                            (n->charged_bytes != 0u) ? 1u : 0u, n->size, 0u);
+                            (n->charged_bytes != 0u) ? 1u : 0u, (n->kind == RamKind::File) ? n->size : 0u, 0u);
     RamFreeFrames(n);
     if (n->charged_bytes <= g_ram_used_bytes)
     {

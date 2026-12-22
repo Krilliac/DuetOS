@@ -271,6 +271,10 @@ Process* CurrentProcess()
 {
     return &g_proc;
 }
+bool ProcessHasCustomVfsRoot(const Process*)
+{
+    return false;
+}
 bool ProcessHasCap(const Process*, Cap)
 {
     return true;
@@ -499,6 +503,10 @@ u64 RamfsFileSize(const RamfsNode*)
 u64 VfsNodeSize(const VfsNode&)
 {
     return 0;
+}
+bool VfsHasGlobalRootOverride()
+{
+    return false;
 }
 bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBackendTarget* out)
 {
