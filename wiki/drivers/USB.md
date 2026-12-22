@@ -29,7 +29,10 @@
   spaces.
 - Allocates command ring + event ring + transfer rings.
 - Address Device + Get Descriptor(Device) on enumeration.
-- Bulk-transfer API shared with class drivers.
+- Bulk-transfer API shared with class drivers. `XhciBulkSubmitChainByToken`
+  queues a list of physical segments as one transfer (chained TRBs, one
+  doorbell, one completion). It never spans the ring's Link TRB: it stops
+  there and reports how many bytes it queued.
 - **Event routing (`xhci_event.cpp`).** Every consumer of interrupter
   0's event ring pops through `EventRingPopRouted`: under `evt_lock` it
   hands the event to the caller if the caller's claim accepts it, and

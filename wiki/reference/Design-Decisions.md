@@ -19549,3 +19549,29 @@ Rejected:
 - Waiting in the reaper: `SchedSuspendByTid` can park a thread inside the kernel while it holds such a reference, and then no process in the system would be reaped.
 - Putting aside only the address-space step: the section, memfd and io_uring releases and the Exited state all depend on it, so the exit would have to be cut in two.
 - Not parking a task that holds a reference: suspension acts at the next schedule, and every holder would need its own marking.
+
+### Storage waits and direct DMA: a buffer goes back only when the device cannot touch it (2026-12-21, a-disk-dma)
+
+- **Completion waits:** NVMe, AHCI and virtio-blk block with `sched::WaitQueueBlockIfSequenceUnchangedTimeout`. The interrupt handler bumps a sequence before it wakes, and the enqueue re-checks it under `g_sched_lock`. The 1-tick (virtio-blk: 2-tick) timeout stays as a counted backstop.
+- **NVMe direct DMA:** the PRPs name caller pages only for dword-aligned direct-map memory inside the controller's IOMMU domain, on a function whose bus mastering can be cut. A failed transfer returns once the command was aborted and its CQE consumed, the reset was confirmed, or bus mastering reads back 0. If the hardware refuses all three, the request never returns: one hung I/O on an offline controller instead of a device writing into memory that has a new owner.
+- **AHCI:** a port whose engine will not halt while its command names a caller's memory costs the whole HBA its bus mastering. Its other ports go offline until the next hotplug poll has reset the HBA. If the command names only driver memory (IDENTIFY, flush, TRIM), that page is kept and the other ports are left alone.
+
+Rejected:
+- Polling before the sleep: the wait no longer loses wake-ups, and no measurement showed a gain that would pay for the CPU time.
+- Trusting `ctrl.faulted` after a failed direct transfer: another thread's `QuiesceController` sets it before the reset has taken effect.
+- Resetting the AHCI HBA from the failing request itself: that needs every port's lock, and a sibling may hold its own for 30 s. The poll only try-locks and comes back.
+- Spinning the ports up (PxCMD.SUD/POD) only right after that HBA reset: S3 clears the same bits, also on ports that were offline or empty when the machine went to sleep. The hotplug poll sets them on every offline port, without waiting for the link.
+- Quarantining the caller's pages when DMA cannot be stopped: the driver does not own them, and the block layer has no way to take them away from the caller.
+
+### xHCI bulk chains end at the Link TRB (2026-12-21, a-disk-dma)
+
+`XhciBulkSubmitChainByToken` queues at most the TRBs left before the ring's Link TRB and returns the byte count; the caller sends the rest as a second transfer. That costs one extra doorbell per 255 TRBs.
+
+Rejected:
+- Chaining across the Link TRB: xHCI 4.11.7.1 allows it only at a max-burst boundary (up to 16 KiB on SuperSpeed), which page-sized pieces do not guarantee.
+- Padding the ring's end with No Op TRBs: an emulated controller may treat them as zero-length packets, and a Bulk-Only device stalls on an unexpected one. Not tested, avoided.
+- One 64 KiB contiguous staging buffer: a stick plugged in late would fail to bind on fragmented memory. Separate frames cost 16 TRBs instead of one.
+
+### No flush elision in the block layer (2026-12-21, a-disk-dma)
+
+Skipping a device flush when nothing was written since the last one was measured first and dropped: in a boot, a login, 30 s idle, ten FAT32 shell operations and a shutdown, 0 of 218 NVMe flushes had no write before them (counted from QEMU's `-trace pci_nvme_io_cmd` log). FAT32's barriers already sit between writes. The bookkeeping would add a way to lose data and save nothing. Fewer barriers per operation (a FAT32 create issues 5 to 9) is where the time is. Revisit only if a workload shows redundant flushes, such as repeated `fsync` with no writes.

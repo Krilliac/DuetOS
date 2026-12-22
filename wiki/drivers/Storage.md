@@ -92,16 +92,38 @@ back) if the controller never reports SHST=10b. Resume needs nothing new:
 - Polling admin queue (used only during bring-up); **MSI-X
   vector for the I/O completion queue** so I/O blocks on a wait
   queue instead of burning CPU. Polling fallback preserved for
-  controllers that don't expose MSI-X. The block is timed
-  (1 tick) — the completion ISR lands on whichever CPU the vector
-  is routed to, so an untimed block could lose the wake on SMP and
-  hang the I/O past its CAP.TO deadline. See
+  controllers that don't expose MSI-X. The waiter samples the
+  interrupt sequence before its last look at the CQ and blocks with
+  `WaitQueueBlockIfSequenceUnchangedTimeout`, so an interrupt taken
+  on another CPU in between is never slept through. The 1-tick
+  timeout is a backstop only (missed interrupt, CSTS and CAP.TO
+  checks); completions it had to find are counted and shown by
+  `lsblk` as `MISSED COMPLETION IRQS` (0 on a healthy path; it rises
+  with every request when NVMe MSI-X had to stay masked because the boot
+  CPU's APIC ID is above 255). AHCI
+  and virtio-blk wait the same way. Host test:
+  `tests/host/test_storage_wait_lost_wake.cpp`. See
   [Scheduler → Blocking Primitives](../kernel/Scheduler.md#blocking-primitives-sister-doc).
 - Identify Controller + Identify Namespace at probe time. MDTS
   honoured; CAP.MPS validated against host page size; CAP.TO is
   the upper bound on every CSTS.RDY transition.
 - 512-byte and 4 KiB sector support (LBA Format 0 from Identify
   Namespace).
+- **Any transfer length, direct DMA.** `NvmeDoIo` splits a request into
+  commands of at most MDTS bytes. When the buffer is physically
+  contiguous direct-map memory, dword aligned and covered by the
+  controller's IOMMU domain (`NvmeDirectPhys`), the PRPs name the
+  caller's pages, up to 1 MiB per command. Anything else, and every
+  panic write, is copied through the 64 KiB staging buffer. One I/O
+  command is outstanding per controller at a time.
+- **When a direct transfer fails** the caller gets its buffer back only
+  after the controller is seen unable to write to it: Abort with the CQE
+  consumed, CSTS.RDY=0, the function gone, or PCI bus mastering reading
+  back 0 (`NvmeDmaSeenStopped`; `ctrl.faulted` alone is not proof). If
+  none holds, the request sleeps with no lock held until one does, and a
+  driver restart (`NvmeTeardown`) is refused meanwhile. Bus mastering is
+  turned on, at bring-up and at a reattach, only after CSTS.RDY=0. Host
+  test: `tests/host/test_storage_nvme_cid_timeout_deep.cpp`.
 - **NVMe Flush (opcode 0x00) wired** — `BlockDeviceFlush`
   routes through `NvmeBlockFlush`, which issues a Flush command
   on the I/O queue and waits for completion. NVMe Base Spec §5.2:
@@ -151,12 +173,49 @@ needed for "files survive a power cut" — that bar is cleared.
   (6-byte LBA + 2-byte count, up to 64 per 512-byte payload
   sector) and issues the command on slot 0. ACS-4 §7.11.
 - **Any transfer length (C-B18).** One READ/WRITE DMA EXT command
-  carries at most 8 sectors (`kMaxSectorsPerXfer`); `AhciBlockRead` /
-  `AhciBlockWrite` split a longer request into 8-sector commands on
-  slot 0 (`AhciTransferChunked`) instead of failing it, so the GPT
-  installer's 32-sector entries writes and RAID member I/O work on SATA.
-  A failed write may have written its earlier chunks. Host test:
+  carries at most 1 MiB (`kAhciMaxXferBytes`; it was 8 sectors), in one
+  PRDT entry; `AhciBlockRead` / `AhciBlockWrite` split a longer request
+  into such commands on slot 0 (`AhciTransferChunked`). A failed write
+  may have written its earlier chunks. A buffer the block layer has to
+  bounce still arrives in 64 KiB pieces. Host test:
   `tests/host/test_storage_ahci_chunked_xfer_w3u_c1.cpp`.
+- **Stuck engine.** The PRDT of a read or write points at the caller's
+  memory, so a command whose engine will not halt (PxCMD.CR stays set
+  after a COMRESET) must not outlive the request. `StopStuckHbaDma`
+  clears PCI bus mastering before `IssueSlot0` returns and takes the
+  HBA's other ports offline. The next hotplug poll (heartbeat, every 5 s)
+  resets the HBA (GHC.HR, `RecoverCutHba`), turns bus mastering back on and
+  spins the ports up. Each drive is reattached by the first poll that sees
+  its link, so a link that still trains after the reset costs one more poll.
+  Requests to all drives of that HBA fail in between. If a sibling's command
+  is still running, the reset waits for it (30 s at most); if the HBA does
+  not finish the reset, DMA stays off and its drives stay offline.
+- **Stuck on driver memory.** IDENTIFY, flush, standby and TRIM name only
+  the port's scratch page, which is kept while the engine is stuck. They
+  cost that one drive, never its siblings, at boot or later. No HBA reset
+  is tried then: the drive stays offline until its engine stops, in
+  practice until a reboot.
+- **Known limit.** A drive that wedges its engine on every read costs its
+  HBA a reset each time; nothing locks it out.
+- **Spin-up after a reset.** GHC.HR and an S3 power loss clear PxCMD.SUD on an
+  HBA with staggered spin-up (CAP.SSS) and PxCMD.POD on a port with cold
+  presence detection (AHCI 1.3.1 sec 10.4.3). The link then stays down until
+  software sets them. The hotplug poll does so for every offline or empty
+  implemented port (`SpinUpOfflinePort`) before it looks at the link. Proven on
+  the model HBA only: QEMU's HBA reports no staggered spin-up.
+- **Signature after a reset.** GHC.HR, a COMRESET and an S3 power loss leave
+  PxSIG at all ones and PxTFD busy until the drive's first register FIS.
+  QEMU's HBA takes that FIS only with PxFB set and PxCMD.FRE on, so
+  `PortStart` sets FRE before it waits for PxTFD, and `StartSataPort` judges
+  the signature after that. The hotplug poll starts an offline port whose
+  signature is missing once per reset or link-up; a drive that stays silent
+  costs one 1 s wait, and later polls only watch PxSIG.
+- The stuck engine itself is proven on a model only: QEMU has no way to wedge
+  it. What follows it ran in QEMU with the cut forced once from the poll:
+  HBA reset, driver restart, COMRESET and suspend/resume (the HBA reset
+  stands in for the power loss) each brought `sata0` back readable. Host tests:
+  `tests/host/test_storage_ahci_stuck_engine.cpp` (the whole driver, three
+  drives) and `tests/host/test_storage_ahci_slot0_recovery_deep.cpp`.
 
 **Shutdown and suspend (L03).** `AhciShutdownPrepare` (a `ControllerOff`
 shutdown hook) takes each online port offline under its port lock (a 2 s

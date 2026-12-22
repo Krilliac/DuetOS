@@ -1562,6 +1562,18 @@ bool WaitQueueBlockIfSequenceUnchanged(WaitQueue* wq, const u64* sequence, u64 o
 /// comparison cannot reinterpret them as already expired.
 bool WaitQueueBlockTimeout(WaitQueue* wq, u64 ticks);
 
+/// Timed form of WaitQueueBlockIfSequenceUnchanged, for kernel waits that keep
+/// a timeout as a backstop (driver command completions). Same contract: the
+/// caller snapshots `*sequence` BEFORE its last look at the predicate, and
+/// every producer publishes the new sequence before it wakes `wq`, so a wake
+/// sent between that look and the enqueue is seen here as SequenceChanged
+/// instead of being lost until the timeout. Returns SequenceChanged (never
+/// blocked), Woken, or TimedOut (`ticks` elapsed; `ticks == 0` yields once).
+/// Not cancellable. Owns interrupt save/restore; callable from task context
+/// outside a critical section. Durations above INT64_MAX are clamped.
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeout(WaitQueue* wq, const u64* sequence, u64 observed_sequence,
+                                                              u64 ticks);
+
 /// Result-bearing counterparts for user-visible operations that can unwind
 /// retained references after cancellation. These APIs own interrupt
 /// save/restore and may be called only from ordinary task context outside a

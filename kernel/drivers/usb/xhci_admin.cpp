@@ -182,6 +182,7 @@ void HotplugRecoverySelfTest()
     ok = ok && (AhciEvaluateHotplugTransition(true, 0xFFFFFFFFu, 0xFFFFFFFFu) == AhciHotplugAction::Detach);
     ok = ok && (AhciEvaluateHotplugTransition(false, 0x00000133u, 0x00000101u) == AhciHotplugAction::Reattach);
     ok = ok && (AhciEvaluateHotplugTransition(false, 0x00000133u, 0xEB140101u) == AhciHotplugAction::None);
+    ok = ok && (AhciEvaluateHotplugTransition(false, 0x00000133u, 0xFFFFFFFFu) == AhciHotplugAction::Reattach);
 
     // 3. NVMe hot-unplug / re-attach transition predicates.
     ok = ok && (NvmeEvaluateHotplugTransition(true, false, kNvmeCstsReady) == NvmeHotplugAction::None);

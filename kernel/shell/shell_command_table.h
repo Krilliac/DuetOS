@@ -360,7 +360,7 @@ inline constexpr ShellCommandInfo kCommandSet[] = {
     {"loadtest", ShellHelpGroup::KDebug, "loadtest [status | spin|cpu|mem ..]", "STRESS CPU/HEAP TO TEST STABILITY (help LISTS FORMS)", nullptr},
     {"stress", ShellHelpGroup::KDebug, "stress [status | spin|cpu|mem ..]", "ALIAS OF LOADTEST", nullptr},
     {"bench", ShellHelpGroup::KDebug, "bench kmalloc|kmalloc-scan|mutex|syscall|wakeup|blend|all [ITERS]", "KERNEL MICRO-BENCHMARKS",
-     "bench sched [SECS] | tcp IP PORT [PATH] | aesgcm [KIB]"},
+     "bench sched [SECS] | disk [HANDLE [MIB]] | tcp IP PORT [PATH] | aesgcm [KIB]"},
     {"dbg", ShellHelpGroup::KDebug, "dbg ps|mem|dis|bp|regs|watch|scan|sysinfo|syms|threads ..", "IN-KERNEL DEBUGGER (ADMIN)", nullptr},
     {"dfix", ShellHelpGroup::KDebug, "dfix list [N] [--all] [--detector=NAME]", "FIX JOURNAL: TAIL THE LAST N RECORDS",
      "dfix show SEQ | stats | mark-done SEQ | flush"},

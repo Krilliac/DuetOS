@@ -180,10 +180,13 @@ fails activation (virtio-net MAC / status).
   (`VirtioBindQueuesMsix` → `pci::PciMsixBindSimple` +
   `VirtioQueueMsixVectorSet`, both before `DRIVER_OK`); the handler
   drains the used ring (`DrainCompletedSlots`), marks slots done and
-  wakes waiters parked on a `WaitQueue`. `WaitForSlot` also sweeps the
-  used ring under `vq_lock` on chunk wakeup (`EvaluateChunkWake`),
-  making IRQ mode self-healing against missed or coalesced MSI-X edges
-  under multi-vCPU KVM load. If MSI-X is unavailable the driver falls
+  wakes only the owner of each finished slot, on that slot's own
+  `WaitQueue`. The wait is sequence-checked, so a completion between the
+  last check and the sleep is not lost. After a wait that timed out,
+  `WaitForSlot` sweeps the used ring under `vq_lock` (`EvaluateChunkWake`)
+  and reads the device-present register, making IRQ mode self-healing
+  against missed MSI-X edges; completions found that way are counted
+  (`lsblk`, `MISSED COMPLETION IRQS`). A normal completion does no MMIO. If MSI-X is unavailable the driver falls
   back to the fully-serialised polling path.
 - **Concurrency**: up to 10 requests genuinely in flight under IRQ
   completion. An IRQ-safe spinlock (`vq_lock`) guards slot

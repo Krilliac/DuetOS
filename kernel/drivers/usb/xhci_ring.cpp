@@ -134,6 +134,9 @@ u64 EnqueueRingTrb(Trb* ring, u64 ring_phys, u32 slots, u32& idx, u32& cycle, u3
     slot.param_lo = param_lo;
     slot.param_hi = param_hi;
     slot.status = status;
+    // The cycle bit hands the TRB over, and the controller may be reading
+    // this ring already: everything written before must be visible first.
+    StoreFence();
     slot.control = (type << 10) | (extra_control & ~1u) | (cycle & 1u);
     const u64 phys = ring_phys + u64(idx) * sizeof(Trb);
     ++idx;

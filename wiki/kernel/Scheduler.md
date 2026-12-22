@@ -480,7 +480,12 @@ invariants:
   /*ticks=*/1)` restores both: a real wake is still immediate, and a
   timeout wake is a free retry through the loop the driver already
   has. The Cli re-check stays, demoted to what it actually is — a
-  fast path that skips the deschedule. A queue woken by a peer
+  fast path that skips the deschedule. A lost wake then still costs
+  the whole tick, so a latency-sensitive driver uses
+  `WaitQueueBlockIfSequenceUnchangedTimeout`: the ISR bumps a
+  sequence before it wakes, the waiter samples it before its last
+  look, and the enqueue re-checks it under `g_sched_lock`. NVMe, AHCI
+  and virtio-blk block that way. A queue woken by a peer
   *task* is out of scope: that waker takes `g_sched_lock`, and
   blocking untimed there is the ordinary condition-variable
   contract. `tools/test/untimed-waitqueue-audit.py` is the static

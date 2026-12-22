@@ -12326,6 +12326,38 @@ bool WaitQueueBlockTimeout(WaitQueue* wq, u64 ticks)
     return !timed_out;
 }
 
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeout(WaitQueue* wq, const u64* sequence, u64 observed_sequence,
+                                                              u64 ticks)
+{
+    KASSERT(wq != nullptr, "sched", "WaitQueueBlockIfSequenceUnchangedTimeout null queue");
+    KASSERT(sequence != nullptr, "sched", "WaitQueueBlockIfSequenceUnchangedTimeout null sequence");
+    KASSERT_WITH_VALUE(cpu::CriticalNesting() == 0, "sched",
+                       "WaitQueueBlockIfSequenceUnchangedTimeout from inside critical section", cpu::CriticalNesting());
+
+    const u64 wait_ticks = ClampRelativeWaitTicks(ticks);
+
+    // Same two exhaustive outcomes as WaitQueueBlockIfSequenceUnchanged: the
+    // producer's sequence bump is visible here, or its wake (which needs
+    // g_sched_lock) finds this task already on the queue.
+    sync::IrqFlags flags = sync::SpinLockAcquire(g_sched_lock);
+    if (__atomic_load_n(sequence, __ATOMIC_ACQUIRE) != observed_sequence)
+    {
+        sync::SpinLockRelease(g_sched_lock, flags);
+        return WaitQueueBlockResult::SequenceChanged;
+    }
+    if (wait_ticks == 0)
+    {
+        sync::SpinLockRelease(g_sched_lock, flags);
+        SchedYield();
+        return WaitQueueBlockResult::TimedOut;
+    }
+    WaitQueueBlockCurrentUntilLocked(wq, RelativeDeadlineFromNow(g_tick_now, wait_ticks));
+    ScheduleLockedHandoff(flags);
+
+    // Written by whichever wake path won, as in WaitQueueBlockTimeout.
+    return Current()->wake_by_timeout ? WaitQueueBlockResult::TimedOut : WaitQueueBlockResult::Woken;
+}
+
 WaitQueueBlockResult WaitQueueBlockCancellable(WaitQueue* wq)
 {
     KASSERT(wq != nullptr, "sched", "WaitQueueBlockCancellable null queue");

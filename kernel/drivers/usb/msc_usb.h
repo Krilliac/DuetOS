@@ -32,7 +32,7 @@ void MscInit();
 
 /// Class-driver detach hook, same contract as CdcEcmDetachDevice: close the
 /// gate of the binding tied to `device_token`, drain in-flight block I/O,
-/// unregister the block device, and free the staging frame when
+/// unregister the block device, and free the staging frames when
 /// `dma_released` and the drain completed (else quarantine it). Runs from
 /// XhciPortDetach / XhciShutdown in task context with no xHCI spinlock held;
 /// it may wait for one in-progress bring-up (which fails fast once the

@@ -7,40 +7,22 @@
 /*
  * DuetOS AHCI storage driver.
  *
- * v0: discovery-only (landed earlier).
- * v1 (this commit): single-port READ DMA EXT + BlockDevice wrapper.
+ *   - Walks every AHCI controller on the PCI bus and every SATA-signatured
+ *     port of each, spins the drive up if needed, reads its geometry with
+ *     IDENTIFY DEVICE and registers it as a block device.
+ *   - READ / WRITE DMA EXT, FLUSH CACHE EXT and TRIM, one command at a time
+ *     per port, on slot 0 with a single PRD. A read or write command carries at
+ *     most 1 MiB (kAhciMaxXferBytes); the driver splits longer requests.
+ *   - DMA goes straight to and from the caller's buffer, which must be direct
+ *     map memory the HBA may reach. The block layer bounces the rest.
+ *   - Completion by single-message MSI when the HBA has it, else by polling
+ *     PxCI. Bring-up commands and the panic writer always poll.
+ *   - Surprise removal and re-attach through AhciHealthPoll and
+ *     AhciHotplugPoll (kernel heartbeat).
+ *   - An engine that will not stop while it holds a caller's address costs the
+ *     HBA its bus mastering until the hotplug poll has reset the HBA.
  *
- * Scope of v1:
- *   - Walks every AHCI controller found on the PCI bus (not just
- *     the first) and every SATA-signatured port within each.
- *   - Brings each ready SATA port online: stops the command
- *     engine, allocates per-port command list (1 KiB, 4 KiB
- *     aligned) + FIS receive area (256 B, 256 B aligned) + a
- *     single command table (256 B — CFIS + PRDT[0]), programs
- *     PxCLB / PxFB, re-enables FRE + ST, waits for the engine
- *     to report running.
- *   - Issues ATA IDENTIFY DEVICE (0xEC) to learn the drive's
- *     LBA count + sector size. Reports via the block layer.
- *   - Implements BlockDeviceRead via READ DMA EXT (ATA 0x25)
- *     on command slot 0 with a single PRD. Caps at 8 sectors
- *     per call (4 KiB at 512 B, 32 KiB at 4 KiB — well under
- *     the AHCI PRD limit, and enough for any current caller;
- *     larger transfers split in the block layer).
- *   - Polling-mode completion. Each I/O spins on PxCI until the
- *     slot's bit clears, or PxIS.TFES indicates a task-file
- *     error. No MSI, no IRQ, no NCQ.
- *
- * Not in scope for v1:
- *   - Write path. ATAPI (CD-ROM). Port multipliers. Multiple
- *     simultaneous in-flight commands. Power management.
- *   - Hotplug *re-attach* (re-enumerating a drive plugged back in).
- *     Surprise-removal *detection* IS handled: a port whose MMIO
- *     decode reads all-ones or whose SATA link drops is latched
- *     offline (fail-fast) by the I/O path + AhciHealthPoll; bringing
- *     a re-plugged drive back online is a future slice.
- *   - Sleeping-controller wake-up sequences.
- *   - MBR fallback — callers reach us through the block layer,
- *     which the GPT parser already consumes.
+ * Not supported: NCQ, ATAPI (CD-ROM), port multipliers.
  *
  * Context: kernel. AhciInit runs once at boot, after
  * PciEnumerate + BlockLayerInit.
@@ -128,12 +110,20 @@ constexpr bool AhciSigIsSata(u32 sig)
     return sig == 0x00000101u;
 }
 
+/// PxSIG after a COMRESET, an HBA reset or a power loss, until the drive's
+/// first register FIS arrived. An emulated HBA (QEMU) takes that FIS only once
+/// PxFB is set and PxCMD.FRE is on, so an idle port shows this value for ever.
+constexpr bool AhciSigPending(u32 sig)
+{
+    return sig == 0xFFFFFFFFu;
+}
+
 /// Pure transition classifier for AHCI hot-unplug / hot-reattach polling.
 constexpr AhciHotplugAction AhciEvaluateHotplugTransition(bool was_online, u32 ssts, u32 sig)
 {
     if (was_online && !AhciSstsLinkUp(ssts))
         return AhciHotplugAction::Detach;
-    if (!was_online && AhciSstsLinkUp(ssts) && AhciSigIsSata(sig))
+    if (!was_online && AhciSstsLinkUp(ssts) && (AhciSigIsSata(sig) || AhciSigPending(sig)))
         return AhciHotplugAction::Reattach;
     return AhciHotplugAction::None;
 }
@@ -145,14 +135,16 @@ constexpr AhciHotplugAction AhciEvaluateHotplugTransition(bool was_online, u32 s
 /// detached.
 bool AhciHandlePortDetach(u32 port_idx);
 
-/// Re-attach SATA port `port_idx`: verify PxSSTS link-up + SATA signature,
-/// reuse or allocate per-port DMA scratch tables, program PxCLB/PxFB,
-/// re-start PxCMD.FRE/ST, re-run ATA IDENTIFY, and re-register a live block
-/// handle via `BlockDeviceReattach`. Safe to call while offline -> online.
+/// Re-attach SATA port `port_idx`: verify PxSSTS link-up, reuse or allocate
+/// per-port DMA scratch tables, program PxCLB/PxFB, re-start PxCMD.FRE/ST,
+/// verify the SATA signature (which may only arrive once FRE is on), re-run
+/// ATA IDENTIFY, and re-register a live block handle via
+/// `BlockDeviceReattach`. Safe to call while offline -> online.
 bool AhciReattachPort(u32 port_idx);
 
 /// Live hotplug poll: detaches vanished ports and re-attaches detached or
-/// newly-plugged SATA ports whose link has come back up. Safe no-op during
+/// newly-plugged SATA ports whose link has come back up. Spins up offline ports
+/// that a reset or a power loss left without PxCMD.SUD/POD. Safe no-op during
 /// S3 suspend or before `AhciInit`.
 void AhciHotplugPoll();
 
@@ -195,6 +187,22 @@ constexpr bool AhciLba48RangeValid(u64 lba, u64 count, u64 sector_count)
     if (lba > sector_count || count > sector_count - lba)
         return false;
     return true;
+}
+
+/// Most bytes one READ/WRITE DMA EXT carries; longer requests are split. One
+/// PRDT entry can describe 4 MiB; 1 MiB already makes the per-command overhead
+/// small and keeps one command far inside the 30 s command budget.
+inline constexpr u32 kAhciMaxXferBytes = 1024u * 1024u;
+
+/// Sectors per command for a drive with `sector_size`-byte logical sectors:
+/// the byte cap, and never more than the 16-bit FIS count field can say
+/// without reaching its "0 means 65536" encoding. 0 for a bad sector size.
+constexpr u32 AhciMaxSectorsPerXfer(u32 sector_size)
+{
+    if (sector_size == 0u)
+        return 0u;
+    const u32 sectors = kAhciMaxXferBytes / sector_size;
+    return (sectors > 0xFFFFu) ? 0xFFFFu : sectors;
 }
 
 // AHCI 1.3.1 sec 3.1: Generic Host Control spans 0x00..0x2B (44 bytes); port
@@ -907,6 +915,11 @@ inline u32 AhciApplyPortLinkEvent(AhciNcqTracker* tracker, const AhciPortLinkEve
 // -------------------------------------------------------------
 
 inline constexpr u64 kAhciDumpReservedSectors = 8192; // 4 MiB at 512B sectors
+
+/// Completions, over all ports since boot, that a waiter found only by its
+/// timeout because no interrupt arrived. Stays 0 on a healthy interrupt path;
+/// each one cost that request up to a timer tick. Shown by `lsblk`.
+u64 AhciMissedIrqCompletions();
 
 /// True iff at least one SATA port is online and registered.
 bool AhciAvailable();

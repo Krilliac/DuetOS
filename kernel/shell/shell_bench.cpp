@@ -33,10 +33,13 @@
  *                               pixels and Mpix/s.
  *   bench sched   [SECS]      — scheduler benchmark for SECS-second windows
  *                               (diag/sched_bench.h).
+ *   bench disk [HANDLE [MIB]] — read-only disk throughput and latency
+ *                               (shell_bench_disk.cpp).
  *   bench all     [ITERS]     — kmalloc, kmalloc-scan, mutex, syscall,
  *                               wakeup and blend, as tables. Leaves out
  *                               sched (loads the machine for seconds), and
- *                               tcp and aesgcm, which report KiB/s.
+ *                               disk, tcp and aesgcm, which report MiB/s
+ *                               or KiB/s.
  *   bench tcp IP PORT [PATH]  — HTTP download over one TCP connection
  *   bench aesgcm [KIB]        — AES-128-GCM throughput; both live in
  *                               shell_bench_net.cpp
@@ -530,6 +533,7 @@ void PrintUsage()
     ConsoleWriteln("  bench sched   [SECS]        — idle switches/s, wake latency, 4-task load");
     ConsoleWriteln("  bench blend   [ITERS]       — compositor blend + copy, Mpix/s");
     ConsoleWriteln("  bench all     [ITERS]       — all of the above except sched, as tables");
+    ConsoleWriteln("  bench disk [HANDLE [MIB]]   — read-only disk MiB/s and 4 KiB latency");
     ConsoleWriteln("  bench tcp IP PORT [PATH]    — HTTP download over one connection, KiB/s");
     ConsoleWriteln("  bench aesgcm [KIB]          — AES-128-GCM, 16 KiB records, KiB/s");
     ConsoleWrite("  defaults: kmalloc/mutex/syscall=");
@@ -678,6 +682,11 @@ void CmdBench(u32 argc, char** argv)
             return;
         }
         RunBlend(iters);
+        return;
+    }
+    if (StrEq(sub, "disk"))
+    {
+        BenchDisk(argc, argv);
         return;
     }
     if (StrEq(sub, "all"))

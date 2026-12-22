@@ -12551,3 +12551,6 @@ if(UNIX AND NOT MSVC)
         eas_reaper_completion
     )
 endif()
+
+# Storage driver throughput and latency (lost wakes, large and direct DMA, USB TRB chains, flush elision).
+include("${CMAKE_CURRENT_SOURCE_DIR}/storage_io.cmake")
