@@ -312,23 +312,46 @@ Off until an administrator enables one on a mount point:
 `quota off MOUNT`, `quota` to report. FAT32 and RamVol (`/run` and `/tmp` are
 one RamVol) are supported; other backends are refused.
 
+**A quota is per uid, not per signed-in account.** Accounts have no uid of
+their own, and a process has one of two:
+
+| UID | Who |
+|-----|-----|
+| 0 | Every trusted program, whichever account started it |
+| 65534 | Sandboxed programs |
+
+A limit on any other uid never applies. Kernel tasks (the desktop's own apps,
+including Notes, Files, the Terminal, and the log and settings writers) are
+never charged or refused.
+
 - `fs/quota_policy` keys settings by mount point. The mount registry reports
   each mount and unmount to it, and it binds the volume in `fs/quota_bridge`.
 - Inodes are charged by the mutator that creates the name, blocks by whoever
   grows the file (`VfsQuotaWriteGuard` on the Linux paths, the hooks of
   `fs/quota_hooks.h` on the Win32 routes and FAT32 `truncate`). Delete and
   replace-rename refund both.
+- Who gets a refund: RamVol records the creator, so the refund goes there
+  whoever deletes (a file the kernel created has no creator to refund). FAT32
+  records nobody, so the refund goes to the deleting process, and a kernel
+  task's delete refunds nobody.
+- A soft limit's 7-day grace is saved as a wall-clock end time, so it runs
+  across reboots.
 - Limits and usage persist in `/QUOTA.DAT` on the system volume, a
-  system-reserved name, saved every 5 s when changed. Without a system volume
-  they last one boot.
+  system-reserved name, saved every 5 s when changed and on an orderly
+  shutdown. Without a system volume they last one boot.
 
 Known limits (`GAP:` in `fs/quota_policy.h`, `quota_hooks.h`,
 `quota_policy_kernel.cpp`):
 
-- FAT32 and RamVol store no owner the system agrees on: a refund goes to the
-  deleter (RamVol: the creator), capped at what that user has charged. Files
-  older than the quota are not counted.
-- In-kernel desktop apps write FAT32 directly and are not charged blocks.
+- Two users cannot be limited separately (see the table above).
+- FAT32 stores no owner. A file a program wrote and Files or Trash deletes
+  stays counted: the admin clears the count with `quota off MOUNT`, `quota on
+  MOUNT` and the limits again. A file the kernel wrote, or one older than the
+  quota, and a program deletes is refunded although it was never charged
+  (capped at what that uid has charged).
+- RamVol: blocks a program writes into another creator's file are refunded to
+  the creator, or to nobody when the kernel created it.
+- A crash or power cut loses the last few seconds of charges.
 - DuetFS has no quota. `chown` needs no transfer: no backend stores an owner,
   so giving a file to another user is refused.
 - Over-quota creates fail with the backend's generic error, not `EDQUOT`.

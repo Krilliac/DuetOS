@@ -334,7 +334,8 @@ void CmdQuota(u32 argc, char** argv)
         ShellSetExit(1);
         return;
     }
-    ConsoleWriteln(quota::QuotaPolicySave() ? "QUOTA: SAVED" : "QUOTA: APPLIED, BUT NOT SAVED (NO SYSTEM VOLUME)");
+    ConsoleWriteln(quota::QuotaPolicySave() ? "QUOTA: SAVED"
+                                            : "QUOTA: APPLIED, BUT NOT SAVED (NO SYSTEM VOLUME, OR THE WRITE FAILED)");
 }
 
 } // namespace duetos::core::shell::internal

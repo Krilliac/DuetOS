@@ -388,7 +388,7 @@ All write-side FAT operations are admin-gated.
 | `lsblk` | Registered block devices |
 | `lsgpt` | Partitions from GPT-probed disks |
 | `lsmod` | Active kernel subsystems |
-| `quota [on\|off <mount>] [set <mount> <uid> <soft-kib> <hard-kib> [<soft-files> <hard-files>]]` | Report disk quotas; changing them needs admin. See [VFS](../filesystem/VFS.md#disk-quotas) |
+| `quota [on\|off <mount>] [set <mount> <uid> <soft-kib> <hard-kib> [<soft-files> <hard-files>]]` | Report disk quotas (per uid: 0 = trusted programs, 65534 = sandboxed; not per account); changing them needs admin. See [VFS](../filesystem/VFS.md#disk-quotas) |
 | `mount` | Filesystem mount table (admin) |
 | `mount -t fat32\|vfat\|exfat [-o ro] <block-handle> <mount-point>` | Mount a foreign FAT32 / exFAT volume, always read-only (admin; handles from `lsblk`) |
 | `mount -t nfs [-o ro\|rw] <a.b.c.d>:<export> <mount-point>` | Mount an NFSv3 export over TCP, read-only unless `-o rw` (admin) |

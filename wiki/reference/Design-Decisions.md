@@ -19002,3 +19002,10 @@ Rejected:
 - **Rules out:** keying limits by block handle; quotas on a backend whose delete path does not refund (usage would only grow); storing the settings where a limited user can write them.
 - **Revisit when:** a filesystem stores file owners (usage can then be recounted at mount instead of saved).
 
+
+## 2026-12-21 - Disk quotas: per uid, kernel tasks outside them (claude/c-quota review)
+
+- **Decision:** a task with no `Process` is never charged, refused or refunded as a deleter. RamVol refunds the recorded creator; FAT32 refunds the deleting process. Soft-limit grace is saved as a wall-clock end time. Quotas stay keyed on the process `fs_uid` and are documented as such.
+- **Why:** blocks are charged by the syscall layer, which kernel writers bypass, so refunding their deletes wore down other users' counts, and holding them to uid 0's limit stopped the session and log writers.
+- **Rules out:** refunding a kernel task's FAT32 delete (nothing says it was ever charged); charging kernel tasks to uid 0; presenting uid quotas as per-account quotas.
+- **Revisit when:** FAT32 charges are recorded per file (persisted), or accounts get their own process uid.
