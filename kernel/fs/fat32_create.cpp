@@ -213,22 +213,27 @@ u8 SfnChecksum(const u8* sfn11)
 // on-disk directory entry whose raw 11-byte SFN equals `sfn11`.
 // Compares raw on-disk SFN bytes rather than LFN-decoded DirEntry::name
 // so sibling LFN entries cannot collide on the same short alias (e.g.
-// two siblings both receiving "MATERI~1"). Returns false on I/O error.
-bool SfnExistsInDir(const Volume& v, u32 dir_cluster, const u8 sfn11[11], bool* out_exists)
+// two siblings both receiving "MATERI~1"). `skip_slot` (a DirEntry::slot_pos,
+// 0 = none) is a record that does not count. Returns false on I/O error.
+bool SfnExistsInDir(const Volume& v, u32 dir_cluster, const u8 sfn11[11], bool* out_exists, u64 skip_slot = 0)
 {
     if (out_exists == nullptr)
         return false;
     struct Ctx
     {
+        const Volume* v;
         const u8* want;
+        u64 skip_slot;
         bool found;
     };
-    Ctx ctx{sfn11, false};
+    Ctx ctx{&v, sfn11, skip_slot, false};
     if (!WalkDirOnDisk(
             v, dir_cluster,
-            [](u64 /*lba*/, u32 /*off*/, const u8* raw, const DirEntry& /*e*/, void* cx) -> bool
+            [](u64 lba, u32 off, const u8* raw, const DirEntry& /*e*/, void* cx) -> bool
             {
                 auto* c = static_cast<Ctx*>(cx);
+                if (c->skip_slot != 0 && Fat32SlotPosition(*c->v, lba, off) == c->skip_slot)
+                    return true;
                 for (u32 i = 0; i < 11; ++i)
                 {
                     if (raw[i] != c->want[i])
@@ -664,7 +669,7 @@ bool SeedDotEntries(const Volume& v, u32 new_dir_cluster, u32 parent_cluster)
 // `move` (optional): the record is the new one of a move, see PlantMove.
 struct PlantMove
 {
-    u64 from_slot;  // in: the old record; its own name does not count as taken
+    u64 from_slot;  // in: the old record; its own names do not count as taken
     const u8* from; // in: that record's 32 bytes: times are copied from it
     u64 lba;        // out: where the new record was written
     u32 off;
@@ -696,7 +701,7 @@ bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first
         if (!name_free(human))
             return false;
         bool sfn_exists = false;
-        if (!SfnExistsInDir(v, dir_cluster, sfn, &sfn_exists) || sfn_exists)
+        if (!SfnExistsInDir(v, dir_cluster, sfn, &sfn_exists, move != nullptr ? move->from_slot : 0) || sfn_exists)
             return false;
     }
     else
