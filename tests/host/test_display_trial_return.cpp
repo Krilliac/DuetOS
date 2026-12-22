@@ -460,6 +460,15 @@ enum class WindowResizeEdge : u8
     None = 0,
     Right = 2,
 };
+void CursorPosition(u32* x, u32* y)
+{
+    *x = g_pointer_x;
+    *y = g_pointer_y;
+}
+WindowHandle WindowTopmostAt(u32, u32)
+{
+    return g_window_under_pointer;
+}
 // Every identity still names its window: only the screen changes here.
 WindowHandle WindowResolvePublicHandle(u64 hwnd)
 {
@@ -753,6 +762,10 @@ SavedDisplayMode g_saved{};
 // The row and the action line the pointer was last seen on.
 [[maybe_unused]] u32 g_hovered_mode = 0xFFFFFFFFU;
 [[maybe_unused]] bool g_hovered_mode_action = false;
+bool g_mode_hover_stale = false;
+constexpr u32 kNoModeRow = 0xFFFFFFFFu;
+constexpr u32 kModeListVirtualY = 12; // four lines above the action line at 60
+constexpr const char* kModeApplyLabel = "Apply selected";
 #include "dtr_keep_click_guard_ticks.inc"
 #include "dtr_revert_seconds_left.inc"
 void AppendStr(char* out, u32 cap, u32* o, const char* s)
@@ -805,6 +818,18 @@ bool ClickActionLine()
 }
 } // namespace
 
+duetos::drivers::video::WindowHandle SettingsWindow()
+{
+    return 0;
+}
+namespace
+{
+using duetos::drivers::video::ChromeTextRole;
+#include "dtr_mode_action_width.inc"
+#include "dtr_hit_mode_list.inc"
+#include "dtr_rehit_mode_hover.inc"
+} // namespace
+
 // The lines of Draw() that paint the action line under the resolution list,
 // on a body `bg` whose ink is `fg` and whose muted ink is `dim`.
 struct SurfaceStandIn
@@ -834,6 +859,7 @@ void DrawActionLine(u32 bg, u32 fg, u32 dim, u32 warn_fg)
     u32 cur_vy = 60;
     char line[96];
     u32 o = 0;
+    RehitModeHover(x, mode_row_w, body_y0, body_y1, scroll_y);
     g_action_paint = ActionLinePaint{};
 #include "dtr_action_line_paint.inc"
     (void)cur_vy;
@@ -841,6 +867,7 @@ void DrawActionLine(u32 bg, u32 fg, u32 dim, u32 warn_fg)
 ActionLinePaint PaintActionLine(u32 bg, u32 fg, u32 dim, u32 warn_fg, bool hovered)
 {
     g_hovered_mode_action = hovered;
+    g_mode_hover_stale = false;
     DrawActionLine(bg, fg, dim, warn_fg);
     return g_action_paint;
 }
@@ -889,6 +916,7 @@ void ResetSettings()
 {
     g_hovered_mode = 0xFFFFFFFFU;
     g_hovered_mode_action = false;
+    g_mode_hover_stale = false;
     g_sel = 0;
     g_pending = false;
     g_revert_deadline_ticks = 0;
@@ -2107,6 +2135,16 @@ void TestTheKeepLineSeesARestingPointer()
         EXPECT_FALSE(paint().band); // the click guard
         Advance(100);
         EXPECT_EQ(paint().band, on_the_line);
+        // What a click there would do is what the highlight says.
+        for (const u32 dy : {0u, 23u, 24u})
+        {
+            u32 row = 0;
+            bool action = false;
+            st::HitModeList(st::kActionLineX, st::kModeRowW, 100, 500, 0, st::kActionLineX + st::kModeRowW - 1u,
+                            st::kActionLineY + dy, &row, &action);
+            EXPECT_EQ(row, st::kNoModeRow);
+            EXPECT_EQ(action, dy < 24u); // the whole row while a trial runs
+        }
         // Another window in front of it: the pointer is not on the line.
         ResetAll();
         g_window_under_pointer = 7u;
@@ -2115,6 +2153,33 @@ void TestTheKeepLineSeesARestingPointer()
         Advance(100);
         EXPECT_FALSE(paint().band);
     }
+
+    // The list without a trial: three rows of 12 px, then a button as wide as
+    // its label. Its edges, one past them, and points left of and above it.
+    ResetAll();
+    const auto hit = [](u32 cx, u32 cy, u32 scroll)
+    {
+        u32 row = 0;
+        bool action = false;
+        st::HitModeList(st::kActionLineX, st::kModeRowW, 100, 500, scroll, cx, cy, &row, &action);
+        return action ? 100u : row;
+    };
+    const u32 left = st::kActionLineX;
+    const u32 rows_top = 100u + 12u + 12u;
+    EXPECT_EQ(hit(left, rows_top - 1u, 0), st::kNoModeRow);
+    EXPECT_EQ(hit(left, rows_top, 0), 0u);
+    EXPECT_EQ(hit(left, rows_top + 11u, 0), 0u);
+    EXPECT_EQ(hit(left, rows_top + 35u, 0), 2u);
+    EXPECT_EQ(hit(left + 319u, rows_top, 0), 0u);
+    EXPECT_EQ(hit(left + 320u, rows_top, 0), st::kNoModeRow);
+    EXPECT_EQ(hit(left - 1u, rows_top, 0), st::kNoModeRow);
+    EXPECT_EQ(hit(left + 135u, rows_top + 36u, 0), 100u);
+    EXPECT_EQ(hit(left + 136u, rows_top + 36u, 0), st::kNoModeRow);
+    EXPECT_EQ(hit(left, rows_top + 60u, 0), st::kNoModeRow);
+    EXPECT_EQ(hit(left, 100u, 24u), 0u);                         // scrolled
+    EXPECT_EQ(hit(left, 99u, 24u), st::kNoModeRow);              // under the header
+    EXPECT_EQ(hit(0xFFFFFFFFu, 0xFFFFFFFFu, 0), st::kNoModeRow); // "nowhere"
+    EXPECT_EQ(hit(left, 499u, 0xFFFFFFFFu), st::kNoModeRow);
 }
 
 } // namespace

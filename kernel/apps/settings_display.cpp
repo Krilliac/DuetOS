@@ -13,7 +13,9 @@
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/chrome_text_layout.h"
 #include "drivers/video/contrast.h"
+#include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/osk.h"
@@ -129,6 +131,16 @@ constexpr u32 kBrightnessCtrlVirtualY = kBrightnessVirtualY + 17U;
 constexpr u32 kBrightnessHintVirtualY = kBrightnessVirtualY + 36U;
 constexpr u32 kBrightnessSectionH = 48U;
 constexpr u32 kModeListVirtualY = kBrightnessVirtualY + kBrightnessSectionH + 8U;
+// The action line under the mode list ("Apply selected", or the line of a
+// trial): its pitch, its shape and its hit rectangle, in Draw and in Mouse.
+// Twice a row's 12 px: it is the one control of the list, and for ten seconds
+// the one that keeps the screen the user sees.
+constexpr u32 kModeActionH = 24U;
+// The line of a trial has a bar in the warning colour on its leading edge.
+// Both lines start their text here, clear of it, so that the text does not
+// jump when a trial begins or ends.
+constexpr u32 kTrialBarW = 3U;
+constexpr u32 kTrialTextInset = 12U;
 
 struct BrightnessControlLayout
 {
@@ -213,8 +225,10 @@ u32 AeroStudioVirtualY()
 {
     using duetos::drivers::gpu::DisplayModeCount;
     using duetos::drivers::gpu::DisplayModesetAvailable;
-    const u32 mode_rows = DisplayModesetAvailable() ? (DisplayModeCount() + 2U) : 1U;
-    return kModeListVirtualY + mode_rows * 12U + 28U + DisplayHeadListHeight();
+    // The list, or the one line that says there is none; then the DPMS line
+    // and a gap.
+    const u32 list_h = DisplayModesetAvailable() ? (1U + DisplayModeCount()) * 12U + kModeActionH : 14U;
+    return kModeListVirtualY + list_h + 14U + 12U + DisplayHeadListHeight();
 }
 
 u32 LangA11yVirtualY()
@@ -319,22 +333,15 @@ void DrawCheckmarkBadge(u32 bx, u32 by, u32 size, u32 badge_rgb, u32 tick_rgb)
 
 constexpr u64 kRevertSeconds = 10;
 
-// The action line under the mode list ("Apply selected", or the line of a
-// trial): its pitch, its hover band and its hit rectangle, in Draw and in
-// Mouse. Two more than the 12 px rows above it, so the band holds the 13 px
-// text with its descenders.
-constexpr u32 kModeActionH = 14U;
-// The line of a trial: a bar in the warning colour on its leading edge, and
-// the text clear of it.
-constexpr u32 kTrialBarW = 3U;
-constexpr u32 kTrialTextInset = 12U;
-
 // Selected list index (0..DisplayModeCount()-1). Initialised lazily
 // to the live mode on first Draw so the highlight starts on "current".
 constinit u32 g_sel = 0;
 constinit bool g_sel_init = false;
 constinit u32 g_hovered_mode = 0xFFFFFFFFU;
 constinit bool g_hovered_mode_action = false;
+// The list moved or changed under a pointer that did not: Draw works the
+// hover out again from where the pointer is (RehitModeHover).
+constinit bool g_mode_hover_stale = false;
 // Set only while the boot self-test clicks the resolution rows. The rows
 // are live only when a modeset backend exists, and the CI smoke boots
 // without a framebuffer, so without this the row click logic would never
@@ -412,8 +419,7 @@ void ApplySelectedResolutionMode()
     duetos::drivers::video::DesktopLayoutHoldBegin();
     // Switches and re-lays the windows out (widget.h).
     bool frame_lost = false;
-    const DisplaySetModeResult mode_res =
-        duetos::drivers::video::DesktopSetResolution(m.width, m.height, &frame_lost);
+    const DisplaySetModeResult mode_res = duetos::drivers::video::DesktopSetResolution(m.width, m.height, &frame_lost);
     // The new surface is black until somebody composes. The key reader does
     // after every key; a mouse packet composes only for what it knows about.
     g_trial_frame_owed = g_trial_frame_owed || frame_lost;
@@ -424,10 +430,10 @@ void ApplySelectedResolutionMode()
     if (applied)
     {
         // The windows moved and the pointer did not: the row it was last
-        // seen on is one of the old layout. The next mouse packet says
-        // where it is now.
+        // seen on is one of the old layout.
         g_hovered_mode = 0xFFFFFFFFU;
         g_hovered_mode_action = false;
+        g_mode_hover_stale = true;
     }
     if (applied && m.width == g_prev_w && m.height == g_prev_h)
     {
@@ -467,6 +473,7 @@ void KeepPendingResolutionMode()
     if (!g_pending)
         return;
     g_pending = false;
+    g_mode_hover_stale = true; // the action line is another one now
     // The layout on screen is the user's now; nothing is given back later.
     duetos::drivers::video::DesktopLayoutHoldDrop();
     g_sel = DisplayCurrentModeIndex();
@@ -1014,6 +1021,51 @@ void DrawBrightnessSection(u32 x, u32 w, u32 body_y0, u32 body_y1, u32 scroll_y,
     }
 }
 
+constexpr const char* kModeApplyLabel = "Apply selected";
+
+// Width of the action line's shape and hit rectangle: a button as wide as its
+// label, or the whole row for the line of a trial.
+u32 ModeActionWidth(u32 row_w)
+{
+    const u32 button_w =
+        duetos::drivers::video::ChromeTextMeasure(ChromeTextRole::Body, kModeApplyLabel) + 2U * kTrialTextInset;
+    return (g_pending || button_w > row_w) ? row_w : button_w;
+}
+
+// What of the resolution list lies under the point: a row (kNoModeRow for
+// none) or the action line. `row_w` is the width of a row from `x`.
+void HitModeList(u32 x, u32 row_w, u32 body_y0, u32 body_y1, u32 scroll_y, u32 cx, u32 cy, u32* mode_out,
+                 bool* action_out)
+{
+    *mode_out = kNoModeRow;
+    *action_out = false;
+    if (cy < body_y0 || cy >= body_y1 || cx < x || cx - x >= row_w)
+        return;
+    const u32 mode_cnt = duetos::drivers::gpu::DisplayModeCount();
+    const i64 vy = static_cast<i64>(cy) - static_cast<i64>(body_y0) + static_cast<i64>(scroll_y) -
+                   static_cast<i64>(kModeListVirtualY + 12U);
+    if (vy < 0)
+        return;
+    if (vy < static_cast<i64>(mode_cnt) * 12)
+        *mode_out = static_cast<u32>(vy / 12);
+    else if (vy < static_cast<i64>(mode_cnt) * 12 + static_cast<i64>(kModeActionH))
+        *action_out = cx - x < ModeActionWidth(row_w);
+}
+
+// The hover of a list that changed under a resting pointer, from where the
+// pointer is now. Without this the line that asks "Keep it?" does not light up
+// under the pointer that applied until the next mouse packet.
+void RehitModeHover(u32 x, u32 row_w, u32 body_y0, u32 body_y1, u32 scroll_y)
+{
+    if (!g_mode_hover_stale)
+        return;
+    g_mode_hover_stale = false;
+    u32 cx = 0U, cy = 0U;
+    duetos::drivers::video::CursorPosition(&cx, &cy);
+    if (duetos::drivers::video::WindowTopmostAt(cx, cy) == SettingsWindow())
+        HitModeList(x, row_w, body_y0, body_y1, scroll_y, cx, cy, &g_hovered_mode, &g_hovered_mode_action);
+}
+
 void Draw(u32 x, u32 y, u32 w, u32 h)
 {
     using duetos::drivers::video::ChromeTextDraw;
@@ -1130,6 +1182,7 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
     if (DisplayModesetAvailable())
     {
         const u32 mode_row_w = (w > kThemeSwatchScrollBarReserve) ? (w - kThemeSwatchScrollBarReserve) : w;
+        RehitModeHover(x, mode_row_w, body_y0, body_y1, scroll_y);
         draw_scrolled_line(cur_vy, ChromeTextRole::Body, x, "RESOLUTION (click or ,/. + M):", surf.header_fg);
         cur_vy += 12U;
         const u32 cur_idx = DisplayCurrentModeIndex();
@@ -1173,6 +1226,12 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
         const i64 act_sy_i = static_cast<i64>(body_y0) + static_cast<i64>(cur_vy) - static_cast<i64>(scroll_y);
         const bool act_vis = (act_sy_i >= static_cast<i64>(body_y0) &&
                               act_sy_i + static_cast<i64>(kModeActionH) <= static_cast<i64>(body_y1));
+        using duetos::drivers::video::ChromeTextCenterY;
+        using duetos::drivers::video::PickReadableInk;
+        // High Contrast tells nothing apart by a tint: the hover there is an
+        // outline in the ink. The bitmap themes have square corners.
+        const bool act_hc = ThemeCurrentId() == ThemeId::HighContrast;
+        const u32 act_sy = act_vis ? static_cast<u32>(act_sy_i) : 0U;
         if (g_pending)
         {
             // Until the click guard has run out a click here does nothing
@@ -1189,44 +1248,64 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
             line[o] = '\0';
             if (act_vis)
             {
-                using duetos::drivers::video::ContrastRatioX1000;
+                using duetos::drivers::video::FaceContrastX1000;
                 using duetos::drivers::video::kContrastTextMinX1000;
-                using duetos::drivers::video::PickReadableInk;
-                const u32 act_sy = static_cast<u32>(act_sy_i);
-                // The band is the ink over the body, not the warning colour.
+                // The rows' hover colour.
+                const u32 band = act_hc ? bg : BlendOver(bg, surf.header_fg, 32U);
                 const bool act_hov = click_live && g_hovered_mode_action;
-                const u32 act_bg = act_hov ? BlendOver(bg, fg, 32U) : bg;
-                if (act_hov && mode_row_w > 4U)
-                    duetos::drivers::video::FramebufferFillRoundRect(x, act_sy, mode_row_w, kModeActionH, 3U, act_bg);
+                const u32 act_bg = act_hov ? band : bg;
+                if (act_hov && surf.aurora)
+                    duetos::drivers::video::FramebufferFillRoundRect(x, act_sy, mode_row_w, kModeActionH, 3U, band);
+                else if (act_hov && act_hc)
+                    duetos::drivers::video::FramebufferDrawRect(x, act_sy, mode_row_w, kModeActionH, fg, 1U);
+                else if (act_hov)
+                    duetos::drivers::video::FramebufferFillRect(x, act_sy, mode_row_w, kModeActionH, band);
                 // A bar in the warning colour marks the line of the trial on
                 // every theme: the text cannot always carry that colour, and
                 // on Amber every line has it.
                 duetos::drivers::video::FramebufferFillRect(x, act_sy, kTrialBarW, kModeActionH, surf.warn_fg);
                 // The warning colour is one constant for light and one for
-                // dark surfaces; the fill is this theme's body, or the hover
-                // band over it. The text takes the colour only where it
-                // reaches 4.5:1 there (3.12:1 on Duet Classic's grey, 3.78:1
-                // on Duet Light's band), otherwise the body ink.
-                const u32 ask_ink = ContrastRatioX1000(surf.warn_fg, act_bg) >= kContrastTextMinX1000
+                // dark surfaces. The text takes it only where it reaches
+                // 4.5:1 on the body and on the hover band (3.12:1 on Duet
+                // Classic's grey, less on Duet Light's band), otherwise the
+                // body ink: hovering never changes the colour of the text.
+                const u32 ask_ink = FaceContrastX1000(surf.warn_fg, bg, band) >= kContrastTextMinX1000
                                         ? surf.warn_fg
-                                        : PickReadableInk(fg, act_bg, act_bg);
-                ChromeTextDraw(ChromeTextRole::Body, x + kTrialTextInset, act_sy, line,
-                               click_live ? ask_ink : PickReadableInk(dim, act_bg, act_bg), act_bg);
+                                        : PickReadableInk(fg, bg, band);
+                ChromeTextDraw(ChromeTextRole::Body, x + kTrialTextInset,
+                               ChromeTextCenterY(ChromeTextRole::Body, act_sy, kModeActionH), line,
+                               click_live ? ask_ink : PickReadableInk(dim, bg, bg), act_bg);
             }
         }
-        else
+        else if (act_vis)
         {
-            if (act_vis)
+            // A button: ink over the body on the glass themes, the theme's
+            // idle tab with its border on the bitmap ones.
+            const u32 act_w = ModeActionWidth(mode_row_w);
+            const u32 rest = surf.aurora ? BlendOver(bg, fg, 24U) : (act_hc ? bg : ThemeCurrent().taskbar_tab_inactive);
+            const u32 lit = act_hc ? bg : BlendOver(rest, surf.header_fg, 32U);
+            const u32 act_bg = g_hovered_mode_action ? lit : rest;
+            if (surf.aurora)
             {
-                const u32 act_sy = static_cast<u32>(act_sy_i);
-                const u32 act_bg = g_hovered_mode_action ? BlendOver(bg, surf.header_fg, 32U) : bg;
-                if (g_hovered_mode_action && mode_row_w > 4U)
-                    duetos::drivers::video::FramebufferFillRoundRect(x, act_sy, mode_row_w, kModeActionH, 3U, act_bg);
-                // K is offered by the line of a trial, where there is
-                // something to keep.
-                ChromeTextDraw(ChromeTextRole::Caption, x, act_sy, "Apply selected  (M: apply)",
-                               g_hovered_mode_action ? fg : dim, act_bg);
+                duetos::drivers::video::FramebufferFillRoundRect(x, act_sy, act_w, kModeActionH, 6U, act_bg);
             }
+            else
+            {
+                duetos::drivers::video::FramebufferFillRect(x, act_sy, act_w, kModeActionH, act_bg);
+                duetos::drivers::video::FramebufferDrawRect(x, act_sy, act_w, kModeActionH,
+                                                            act_hc ? fg : ThemeCurrent().window_border,
+                                                            (act_hc && g_hovered_mode_action) ? 2U : 1U);
+            }
+            ChromeTextDraw(ChromeTextRole::Body, x + kTrialTextInset,
+                           ChromeTextCenterY(ChromeTextRole::Body, act_sy, kModeActionH), kModeApplyLabel,
+                           PickReadableInk(fg, rest, lit), act_bg);
+            // Its key. K is offered by the line of a trial, where there is
+            // something to keep.
+            const u32 key_w = duetos::drivers::video::ChromeTextMeasure(ChromeTextRole::Caption, "M");
+            if (act_w + key_w < mode_row_w)
+                ChromeTextDraw(ChromeTextRole::Caption, x + mode_row_w - key_w,
+                               ChromeTextCenterY(ChromeTextRole::Caption, act_sy, kModeActionH), "M",
+                               PickReadableInk(dim, bg, bg), bg);
         }
         cur_vy += kModeActionH;
     }
@@ -1671,30 +1750,9 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
     // Resolution mode list click & hover handling (F-029).
     u32 hit_mode = 0xFFFFFFFFU;
     bool hit_mode_action = false;
-    if (ModeListShown() && cy >= body_y0 && cy < body_y1 && cx >= x && cx < x + usable_hdr_w)
-    {
-        const u32 mode_cnt = duetos::drivers::gpu::DisplayModeCount();
-        const i64 cyi = static_cast<i64>(cy);
-        for (u32 i = 0U; i < mode_cnt; ++i)
-        {
-            const i64 ry = static_cast<i64>(body_y0) + static_cast<i64>(kModeListVirtualY + 12U + i * 12U) -
-                           static_cast<i64>(scroll_y);
-            if (cyi >= ry && cyi < ry + 12)
-            {
-                hit_mode = i;
-                break;
-            }
-        }
-        if (hit_mode == 0xFFFFFFFFU)
-        {
-            const i64 ay = static_cast<i64>(body_y0) + static_cast<i64>(kModeListVirtualY + (1U + mode_cnt) * 12U) -
-                           static_cast<i64>(scroll_y);
-            if (cyi >= ay && cyi < ay + static_cast<i64>(kModeActionH))
-            {
-                hit_mode_action = true;
-            }
-        }
-    }
+    if (ModeListShown())
+        HitModeList(x, usable_hdr_w, body_y0, body_y1, scroll_y, cx, cy, &hit_mode, &hit_mode_action);
+    g_mode_hover_stale = false;
     if (g_hovered_mode != hit_mode)
     {
         g_hovered_mode = hit_mode;
@@ -2240,7 +2298,7 @@ void SettingsDisplaySelfTest()
             const auto live = duetos::drivers::video::FramebufferGet();
             const bool live_is_800 = (live.width == 800U && live.height == 600U);
             SavedModeKeep(g_saved, live_is_800 ? 1024U : 800U, live_is_800 ? 768U : 600U); // an older choice
-            const u32 action_y = body_y0 + (1U + mode_cnt) * 12U + 7U;
+            const u32 action_y = body_y0 + (1U + mode_cnt) * 12U + kModeActionH / 2U;
             // First as the second half of a double click on Apply: the line
             // already reads "Keep it?", and the click must not keep.
             const u64 saved_keep_from = g_keep_click_from_ticks;
@@ -2341,6 +2399,7 @@ bool SettingsDisplayTrialTick()
         // As in Apply: the windows moved under the pointer.
         g_hovered_mode = 0xFFFFFFFFU;
         g_hovered_mode_action = false;
+        g_mode_hover_stale = true;
         // The only thing that says why the screen jumped back, for someone
         // who looked away: a warning, and for longer than the default.
         duetos::drivers::video::NotifyShowKindFor("Resolution not confirmed. The earlier one is back.",
