@@ -12,7 +12,7 @@ Several NIC paths feed the same kernel net stack today:
 
 | Driver | Path | Maturity |
 |--------|------|----------|
-| Intel e1000 / e1000e (wired) | `kernel/drivers/net/net.cpp` | v0 — packet-I/O profiles enabled only for QEMU identities `8086:100E` and `8086:10D3`; restart QEMU proof pending |
+| Intel e1000 / e1000e (wired) | `kernel/drivers/net/net.cpp` | v0 — packet-I/O profiles enabled only for QEMU identities `8086:100E`, `8086:100F` and `8086:10D3`; restart QEMU proof pending |
 | Realtek RTL8125 (wired) | `kernel/drivers/net/rtl8125.cpp` | v0 — exact Node1 tuple `10EC:8125`, subsystem `10EC:0123`, revision `05`; polled rings; silicon proof pending |
 | AMD PCnet (wired) | `kernel/drivers/net/pcnet.cpp` | v0 — exact `1022:2000` profile with restart-safe polled packet I/O; QEMU runtime proof pending |
 | virtio-net (wired) | `kernel/drivers/virtio/virtio_net.cpp` | v0 — modern `1AF4:1041` capability transport with restart-safe polled packet I/O; transitional `1AF4:1000` is inventory-only; QEMU runtime proof pending |
@@ -23,8 +23,9 @@ Several NIC paths feed the same kernel net stack today:
 
 The e1000 classifier recognizes exact classic/e1000e inventory families, but
 full register bring-up is deliberately narrower: `8086:100E` (QEMU
-`-device e1000`) and `8086:10D3` (QEMU `-device e1000e`) are the only enabled
-functional profiles. Other family members remain inventory-only until their
+`-device e1000`), `8086:100F` (QEMU `-device e1000-82545em`, driven exactly like
+`100E`) and `8086:10D3` (QEMU `-device e1000e`) are the only enabled functional
+profiles. Other family members remain inventory-only until their
 reset, media, PHY, interrupt, and DMA contracts are verified. AMD PCnet's exact
 `1022:2000` profile now uses the same generation-owned stack binding,
 operation gate, worker join, DMA-synchronization, and bus-master shutdown proof
@@ -208,7 +209,7 @@ through a hover-preview popup.
 
 ## Wave 23 Commodity Wired NIC Expansion (`intel_wired`, `rtl8125`)
 
-- **Intel Wired Controllers (`kernel/drivers/net/intel_wired.{h,cpp}`):** Adds controller classification and MMIO bring-up/quiesce/health-poll paths for `I219` (Modern PCH I219-LM/V), `igb` (82575/82576/82580/I350/I210/I211), and `igc` (I220/I221/I225/I226 2.5GbE) distinct from the two QEMU-emulated `e1000` profiles in `net.cpp`, plus expanded PCI ID classification in `nic_ids.h` and `rtl8125.{h,cpp}` depth (`test_nic_hw_wave23`). Real silicon bring-up on physical Intel/Realtek NICs remains unverified pending hardware boot.
+- **Intel Wired Controllers (`kernel/drivers/net/intel_wired.{h,cpp}`):** Adds controller classification and MMIO bring-up/quiesce/health-poll paths for `I219` (Modern PCH I219-LM/V), `igb` (82575/82576/82580/I350/I210/I211), and `igc` (I220/I221/I225/I226 2.5GbE) distinct from the QEMU-emulated `e1000` profiles in `net.cpp`, plus expanded PCI ID classification in `nic_ids.h` and `rtl8125.{h,cpp}` depth (`test_nic_hw_wave23`). Real silicon bring-up on physical Intel/Realtek NICs remains unverified pending hardware boot.
 
 ## Related Pages
 

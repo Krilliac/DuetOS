@@ -71,7 +71,8 @@ header). Required settings:
 `VBoxManage modifyvm <vm> --firmware efi --nic1 nat
 --nictype1 82540EM --storagectl "SATA" --add sata
 --uartmode1 file <path>`; attach the ISO to the SATA controller.
-82540EM/82545EM = the Intel e1000 the driver matches.
+82540EM and 82545EM are the two e1000 choices the driver binds; other Intel
+adapter types are listed but get no packet I/O.
 
 ### Bare metal
 

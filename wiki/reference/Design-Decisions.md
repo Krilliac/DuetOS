@@ -14369,8 +14369,10 @@ _2026-07-30_
   3. an explicit DuetOS safe-probe profile backed by verified register,
      reset, firmware, DMA, interrupt, and shutdown contracts.
 - **Concrete enabled profiles:** Intel wired inventory covers exact upstream
-  e1000/e1000e/igb/igc/ixgbe/i40e sets, but only QEMU-backed `8086:100E` and
-  `8086:10D3` may enter the e1000 register path. Modern virtio-net
+  e1000/e1000e/igb/igc/ixgbe/i40e sets, but only QEMU-backed `8086:100E`,
+  `8086:100F` (added 2026-12-21: QEMU's `e1000-82545em` runs the same device
+  model as `100E`, with the same PHY id) and `8086:10D3` may enter the e1000
+  register path. Modern virtio-net
   `1AF4:1041` may enter the virtio 1.x capability transport; transitional
   `1AF4:1000` remains inventory-only. All PCI wireless safe-probe sets are
   empty.

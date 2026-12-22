@@ -7,7 +7,7 @@
  *   shell-facing inventory behind `ifconfig` / `netscan`.
  *
  * HOW
- *   The enabled 8086:100E and 8086:10D3 e1000 profiles, AMD 1022:2000
+ *   The enabled 8086:100E, 100F and 10D3 e1000 profiles, AMD 1022:2000
  *   PCnet profile, and modern 1AF4:1041 virtio-net profile publish an
  *   exact-generation `NetInterfaceBinding`. Their polling workers inject RX
  *   through that receipt, while stack TX enters through a closable
@@ -238,8 +238,8 @@ void ProbeE1000State(NicInfo& n)
 // ---------------------------------------------------------------
 // Intel e1000 driver — reset, link, legacy RX/TX rings, packet send, and
 // bounded polling worker. Functional admission is intentionally restricted
-// to the two emulator-backed profiles in nic_ids.h: 82540EM (100E) and
-// 82574L/e1000e (10D3). Other exact Intel IDs remain inventory-only until
+// to the emulator-backed profiles in nic_ids.h: 82540EM (100E), 82545EM
+// (100F) and 82574L/e1000e (10D3). Other exact Intel IDs remain inventory-only until
 // their generation-specific PHY, reset, and queue contracts are implemented.
 // ---------------------------------------------------------------
 
@@ -1186,7 +1186,7 @@ bool RunVendorProbe(NicInfo& n, u32 iface_index)
     bool wireless_shell = false;
     if (n.vendor_id == kVendorIntel && nic_ids::IntelE1000BringUpEligible(n.device_id))
     {
-        // Only the explicit 100E and 10D3 emulator-backed profiles reach
+        // Only the explicit emulator-backed profiles (100E, 100F, 10D3) reach
         // MMIO. E1000BringUp enables PCI memory decode before its sole
         // post-reset MAC/status read; every other Intel family is inventory.
         brought_up = E1000BringUp(n, iface_index);
@@ -1987,6 +1987,8 @@ const char* IntelNicTag(u16 device_id)
         return wifi;
     if (device_id == 0x100E)
         return "e1000-82540em";
+    if (device_id == 0x100F)
+        return "e1000-82545em";
     if (device_id == 0x10D3)
         return "e1000e-82574";
     switch (nic_ids::IntelWiredFamilyFromDeviceId(device_id))
