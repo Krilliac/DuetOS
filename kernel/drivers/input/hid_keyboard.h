@@ -50,6 +50,8 @@ inline constexpr u32 kHidKbMaxEventsPerDiff = 16;
 /// layout; specials map to `KeyCode`. `shift` selects the
 /// upper/lower keymap and `altgr` the third level on a layout that has
 /// one. Returns `kKeyNone` for unmapped usages.
+/// The navigation block (Insert, Home, Page Up, Delete, End, Page Down,
+/// arrows: 0x49..0x52) maps to the same codes the PS/2 driver produces.
 /// Delete Forward (0x4C) is `kKeyDelete`; Keypad . / Del (0x63) is
 /// `kKeyKeypadDelete`, which only the Secure Attention filter resolves
 /// (secure_attention_key.h).

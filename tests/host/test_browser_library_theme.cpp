@@ -15,6 +15,8 @@
 #include "apps/browser/tokens.h"
 #include "host_test_helper.h"
 
+#include <cstdio>
+
 namespace
 {
 
@@ -116,8 +118,8 @@ void TestDarkAndLightPaletteCohesion()
     EXPECT_EQ(sp.TileAccentForPalette(0, aeroLight), tokens::kAeroLightAccentSky);
 
     // StartPage default pins point to real reachable destinations (zero dead duetos.dev).
-    EXPECT_STREQ(sp.tiles[0].url, "https://example.com");
-    EXPECT_STREQ(sp.tiles[1].url, "https://lite.duckduckgo.com/lite/");
+    EXPECT_STREQ(sp.tiles[0].url, "duet://welcome");
+    EXPECT_STREQ(sp.tiles[1].url, "https://github.com/Krilliac/DuetOS/blob/main/wiki/Home.md");
     EXPECT_STREQ(sp.tiles[2].url, "https://github.com/Krilliac/DuetOS");
     EXPECT_STREQ(sp.tiles[3].url, "https://en.wikipedia.org/wiki/Main_Page");
     EXPECT_STREQ(sp.tiles[4].url, "");
@@ -404,8 +406,22 @@ void TestAssistantLayoutStartChipsAndOmniboxIntent()
               static_cast<u32>(OmniboxIntentKind::Assistant));
     EXPECT_EQ(static_cast<u32>(OmniboxClassifyInput("0xFF in dec")), static_cast<u32>(OmniboxIntentKind::Assistant));
     EXPECT_EQ(static_cast<u32>(OmniboxClassifyInput("12*34")), static_cast<u32>(OmniboxIntentKind::Assistant));
-    EXPECT_EQ(static_cast<u32>(OmniboxClassifyInput("weather forecast")),
-              static_cast<u32>(OmniboxIntentKind::WebSearch));
+    // Ordinary searches, including ones that look a little like sums.
+    static constexpr const char* kSearches[] = {
+        "weather forecast", "c++ 20",     "f-16",       "b-52",
+        "2026-12-21",       "24/7",       "9/11",       "10-20",
+        "555-1234",         "x86",        "0x80070005", "rtx 4090",
+        "c-130 plane",      "256 KiB",    "1920x1080",  "+1-800-555-1234",
+        "ask reddit",       "what is 5g",
+    };
+    for (const char* typed : kSearches)
+    {
+        if (OmniboxClassifyInput(typed) != OmniboxIntentKind::WebSearch)
+        {
+            std::fprintf(stderr, "FAIL: \"%s\" is not a web search\n", typed);
+            ++::duetos_host_test::failure_count();
+        }
+    }
 }
 
 } // namespace

@@ -20546,3 +20546,58 @@ Rejected:
 - Keeping the build time of the last configure while commit, branch and options are the same: with uncommitted edits the commit does not move, and a kernel with new code would name an old time.
 - A stamp file for the Rust check: Cargo can run again for a reason that is not an input of the stamp (its output was deleted), and would then start unchecked.
 - Leaving a contract test that fails next to others red: the verdict of the run alone is the one the suite always gave. The `NOTE` line keeps the finding visible.
+
+### Browser Assistant: per-tab page source, explicit page sharing, narrow omnibox routing (2026-12-21, fx-browser)
+
+- The browser keeps each tab's committed URL and fetched source (`page_source.h`), sized to the page, instead of one shared body buffer.
+- A remote model receives the question only; the page leaves the machine only for a line starting `@page `.
+- The omnibox sends a line to the Assistant only on an explicit prefix or when the whole line is a calculation or conversion.
+- The Docs destination is `wiki/Home.md` on github.com: the repository's GitHub wiki tab is disabled and there is no Pages site.
+
+Rejected:
+- Keeping only a digest per tab: Save needs the source, and a second copy of the text would have to be kept in step with it.
+- Attaching the page to every non-local prompt (the previous behaviour): page text, title and address left the machine without being asked for.
+- Matching command phrases ("shell commands", "page status") in the omnibox without a prefix: they are also ordinary searches.
+- `raw.githubusercontent.com` for Docs: in a VM the Markdown file loaded and painted nothing.
+
+### Browser address bar: shared edit core, one key router, a canvas per page (2026-12-21, fx-browser)
+
+- The address bar edits `g_state.url` through `kernel/apps/text_edit_core.h` (`LineEdit`: caret, selection, bounded printable-ASCII insert, scroll). It lives in `kernel/apps/`, not `kernel/apps/browser/`, so other one-line fields can adopt it.
+- `RouteBrowserKey` (`apps/browser/key_route.h`) decides every key before the per-mode code: text fields get text keys, the start page has no one-letter shortcuts, a Ctrl chord never types its letter, Esc stops a load.
+- Focusing the bar (click, Ctrl+L, new tab) selects the whole address.
+- The tab's address is its `PageStore` record, written when a navigation starts and when a response lands; `g_state.url` is the user's text only while the bar has the keyboard. Leaving the bar in any way (`SetMode`) copies the tab's address back, so Esc, a click elsewhere and a toolbar button all end with the bar naming the page on screen. Everything that needs "the page's address" (tab title, error page, bookmarks, copy, saved tab state, privileged-origin checks) reads the record (review rework, same day).
+- A navigation that starts ends an edit. A redirect that lands during an edit replaces untouched text (selected again) and leaves typed text alone.
+- Enter during a load stops it and queues the new address; `BrowserTick` starts it when the fetch token is free. Reload after a failed load retries the tab's address.
+- A queued address that starts while the bar has the keyboard again goes to the tab; the bar keeps its text, caret and focus (second review, same day).
+- Ctrl+T / `+` during a load stops it and opens the tab when the token is free. The bar is the new tab's from the request on, so text typed meanwhile moves into it. Esc in that bar takes the request back.
+- A temperature in the omnibox is a conversion only when the line ends at the target unit, and two years in ascending order are a range (a search), not a subtraction. A year with a day and a month, joined by the same `-` or `/`, is a date (a search) with or without spaces; `=` in front computes it.
+- Every address the user picks goes through `GoToAddress`: the History / Bookmarks list queues during a load like the bar does. A queued address belongs to the active tab and to the session it was typed in; a tab switch, Home, another navigation or a session change drops it (third review, 2026-12-22).
+- What takes the keys is what is painted: the History / Bookmarks list stays on screen while a page loads under it, with the load's status in its footer, and the double-click uses the painter's row geometry (fourth review, 2026-12-22).
+- The outcome of a user action has its own line (`NoticeSet`), apart from the load's status line, which is on screen only during a load. The band at the bottom of the pane was already reserved, so nothing moves when a notice comes or goes (fifth review, 2026-12-22).
+- A quick series of presses belongs to what its first press hit (`PressGuard`). A page, a slow load or a panel that closes can change what is under the pointer between two presses; the second one is then dropped, not re-aimed.
+- The same rule for the whole desktop sits in the mouse reader (`PressSeries`, `drivers/input/press_series.h`): a quick second press reaches a window only when the first one went to that window. A press counts as taken in front (dialog, menu, flyout, taskbar, sign-in) unless the reader hands it on, so a new overlay needs no code for it. A press on a title bar ends there. Exception, on purpose: title-bar buttons and browser tabs close in a row at one place, as elsewhere (sixth review, 2026-12-22).
+- A dialog that opens at a moment the user did not choose asks for a pause first (`DialogRequirePause`: the double-click time, at least half a second, restarted by every early press or key). Dialogs the user opened answer at once.
+- The mouse reader hands the apps a button only when it went down with that very packet or they already hold it (`PointerLineArbiter::AppsButtons`). A press that a dialog, a menu or a drag took is no press for the app behind it.
+- The lock beside the address stands for a landed HTTPS page whose address the bar shows, not for the scheme of the bar's text.
+- Every copy the browser makes is marked not Local (OD-25, `WindowClipboardSetTextUntrusted`): a link, a redirect or a remote session can choose that text.
+- A page is painted on its own canvas: white, or the `<html>` / `<body>` background. `light-dark(a, b)` resolves to `a`; the browser renders the light scheme only.
+
+Rejected:
+- Telling only the browser about presses it did not get: Files, Settings and every Windows program behind a menu or a dialog had the same fault.
+- Wiring the orphaned text model in `Omnibox` (`text` / `caret` / `InsertChar`): it had no selection and would have been a second buffer beside `g_state.url`, which the fetch, tab and logout code all write. It is deleted; `Omnibox` is geometry only.
+- Removing the one-letter page shortcuts altogether: they are the documented keyboard navigation on a loaded page. They are off wherever typing is expected instead.
+- Painting pages on the window colour and lightening the default text: a page that sets only a text colour, or only a background, would still be unreadable. Pages are authored against a white canvas.
+- Following the desktop theme for `light-dark()` / `color-scheme`: the engine has no dark user-agent defaults (text, links, form controls), so a dark canvas would pair with black default text.
+- A snapshot of the bar's text taken at focus as the Esc value (the first version): a redirect that landed during the edit left Esc showing the address that was asked for over the page that answered, and text typed before a click-away became the value Esc restored.
+- Keeping typed text in the bar after it loses focus, as desktop browsers do: every reader of `g_state.url` (lock icon, bookmarks, tab state, privileged-origin predicate) would then see text that is no page. Reverting on blur keeps one meaning for the buffer; the cost is that half-typed text is lost on a click elsewhere.
+- Refusing Enter during a load, or starting a second fetch worker beside the first: the first drops the user's input without a word, the second breaks the one-owner rule for the page state (`fetch_in_flight`).
+- Reusing `AppendPublicUrl` for log lines: it drops the query but keeps the path, and reset codes and tokens live in paths too.
+- Holding a queued address back, or forgetting it, once the user types again: the Enter was a decision and a desktop browser loads that page while the next address is typed.
+- Opening a tab under a running load, or refusing Ctrl+T until it ends: the first needs a fetch worker per tab (the worker owns `g_state`'s page fields), the second dropped the tab and ran the text typed after it as page shortcuts.
+- Moving an address that was waiting in the old tab into that tab's record when Ctrl+T arrives: a page that has already landed can still hold the token (favicon fetch), and the record would then name an address over a different page.
+- Leaving the History / Bookmarks list when a load starts under it, instead of painting it: an Enter or X already on its way would be lost or act on the page, and a page's brokered fetch, which takes the same fetch token without any key pressed, would close the list by itself. (Until the fourth review the list kept the keys but was not painted during a load, so "the user is reading it" was not a reason.)
+- Tagging the queued address with its tab and starting it when that tab is selected again: a page the user walked away from would then load minutes later, over whatever the tab shows by then.
+- A toast for what Mark did: it outlives the page it is about and covers other windows; the notice sits with the page.
+- Putting the focus of the download dialog on Cancel instead of a pause: a stray Enter would then throw the download away without a word, and a stray click on Save would still save.
+- A pause for every dialog: delete and overwrite prompts open under the user's own hand, and an Enter that is ignored there reads as a hang.
+- Treating every `a - b` with `a < b` as a range: `5 - 12` is a sum people type. Only two four-digit years (1000 to 2999) are read as a range.

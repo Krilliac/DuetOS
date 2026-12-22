@@ -3,10 +3,10 @@
 // logout replaced the session while the query was on the network.
 //
 // Compiled verbatim from kernel/apps/browser.cpp: AssistantJob and
-// AssistantWorker. The transport, the local backend and the session are
-// stand-ins that record the lock state they were called in. The session
-// stand-in offers CommitRemoteReply only, so a worker that reaches into the
-// reply any other way no longer compiles here.
+// AssistantWorker. The transport and the session are stand-ins that record the
+// lock state they were called in. The session stand-in offers CommitRemoteReply
+// only, so a worker that reaches into the reply any other way no longer compiles
+// here.
 
 #include "host_test_helper.h"
 
@@ -32,12 +32,12 @@ bool g_use_remote = true;
 bool g_logout_during_query = false;
 int g_queries = 0;
 bool g_query_unlocked = false;
-int g_local_answers = 0;
 
 int g_commits = 0;
 bool g_commit_locked = false;
 bool g_commit_after_check = false;
 bool g_commit_from_remote = false;
+bool g_commit_null = false; // no text: the session shows its on-device answer
 std::string g_commit_text;
 
 void* g_job = nullptr;
@@ -102,12 +102,6 @@ bool AssistantRemoteQuery(const char*, char* out, u32 cap)
     std::strncpy(out, "remote reply", cap - 1u);
     return true;
 }
-bool AssistantRespond(const char*, char* out, u32 cap)
-{
-    ++g_local_answers;
-    std::strncpy(out, "local reply", cap - 1u);
-    return true;
-}
 } // namespace duetos::apps::browser
 
 namespace duetos::apps::browser
@@ -128,7 +122,8 @@ struct SessionStandIn
         g_commit_locked = (g_lock_depth == 1);
         g_commit_after_check = g_check_passed && g_checked_in_hold == g_hold;
         g_commit_from_remote = fromRemote;
-        g_commit_text = text;
+        g_commit_null = (text == nullptr);
+        g_commit_text = (text != nullptr) ? text : "";
     }
 };
 SessionStandIn g_assist_session{};
@@ -160,10 +155,10 @@ void Run(bool use_remote, bool logout_during_query)
     g_logout_during_query = logout_during_query;
     g_queries = 0;
     g_query_unlocked = false;
-    g_local_answers = 0;
     g_commits = 0;
     g_commit_locked = false;
     g_commit_after_check = false;
+    g_commit_null = false;
     g_commit_text.clear();
     g_job_frees = 0;
     g_job_scrubbed = false;
@@ -173,7 +168,6 @@ void Run(bool use_remote, bool logout_during_query)
     AssistantJob* job = static_cast<AssistantJob*>(std::malloc(sizeof(AssistantJob)));
     std::memset(job, 'q', sizeof(*job));
     job->remotePrompt[sizeof(job->remotePrompt) - 1] = '\0';
-    job->rawUserMsg[sizeof(job->rawUserMsg) - 1] = '\0';
     job->epoch = 9;
     g_job = job;
     g_job_size = sizeof(*job);
@@ -197,19 +191,20 @@ void TestRemoteReplyCommittedUnderLockAfterEpochCheck()
     EXPECT_TRUE(g_commit_after_check);
     EXPECT_TRUE(g_commit_from_remote);
     EXPECT_TRUE(g_commit_text == "remote reply");
-    EXPECT_EQ(g_local_answers, 0);
     EXPECT_FALSE(g_state.assistant_in_flight);
 }
 
-void TestLocalFallbackTakesTheSamePath()
+// The session prepared its on-device answer when the question was submitted; no
+// text asks it to show that, and nothing may be labelled as a remote reply.
+void TestFailedQueryAsksForTheOnDeviceAnswer()
 {
     Run(false, false);
-    EXPECT_EQ(g_local_answers, 1);
     EXPECT_EQ(g_commits, 1);
     EXPECT_TRUE(g_commit_locked);
     EXPECT_TRUE(g_commit_after_check);
     EXPECT_FALSE(g_commit_from_remote);
-    EXPECT_TRUE(g_commit_text == "local reply");
+    EXPECT_TRUE(g_commit_null);
+    EXPECT_FALSE(g_state.assistant_in_flight);
 }
 
 void TestLogoutDuringQueryDropsTheReply()
@@ -230,7 +225,7 @@ int main()
 {
     using namespace duetos::apps::browser;
     TestRemoteReplyCommittedUnderLockAfterEpochCheck();
-    TestLocalFallbackTakesTheSamePath();
+    TestFailedQueryAsksForTheOnDeviceAnswer();
     TestLogoutDuringQueryDropsTheReply();
     return duetos_host_test::finish_main("browser_assistant_commit");
 }

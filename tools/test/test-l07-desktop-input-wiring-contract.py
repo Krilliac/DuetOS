@@ -123,7 +123,8 @@ class DesktopInputWiring(unittest.TestCase):
         self.assertRegex(
             outside,
             r"if\s*\(!apps_served\s*&&\s*!line_arbiter\.apps\.NeedsCancel\(p\.source\)\)\s*\{\s*"
-            r"route_to_apps\(p\.buttons, buttons_eff\);\s*line_arbiter\.apps\.Deliver\(p\.source, p\.buttons\);",
+            r"route_to_apps\(apps_buttons, effective_buttons\(apps_buttons\)\);\s*"
+            r"line_arbiter\.apps\.Deliver\(p\.source, apps_buttons\);",
         )
         # The cancel is delivered after the gate branch returned.
         gate = outside.index("duetos::core::LoginFocusUsername();")
@@ -383,7 +384,9 @@ class DesktopInputWiring(unittest.TestCase):
         self.assertEqual(paste.count("TerminalFeedChar("), 1)
         # The paste helper is the only place a clipboard read feeds the
         # Terminal or the shell: the other readers are Notes (text only), the
-        # Win32 read syscall, the rotate toast and the login scrub self-test.
+        # Browser (its address bar and the Assistant's question line take
+        # printable ASCII and a paste never submits), the Win32 read syscall,
+        # the rotate toast and the login scrub self-test.
         readers = set()
         feeders = re.compile(r"TerminalFeedChar(?:Direct)?\(|ShellFeedChar\(|ShellSubmit\(")
         for path in sorted((ROOT / "kernel").rglob("*.cpp")):
@@ -398,8 +401,8 @@ class DesktopInputWiring(unittest.TestCase):
                     self.assertIsNone(feeders.search(text), rel)
         self.assertEqual(
             readers,
-            {"kernel/apps/notes.cpp", "kernel/core/boot_tasks.cpp", "kernel/core/menu_dispatch.cpp",
-             "kernel/drivers/video/widget.cpp", "kernel/security/login.cpp",
+            {"kernel/apps/browser.cpp", "kernel/apps/notes.cpp", "kernel/core/boot_tasks.cpp",
+             "kernel/core/menu_dispatch.cpp", "kernel/drivers/video/widget.cpp", "kernel/security/login.cpp",
              "kernel/subsystems/win32/window_syscall.cpp"},
         )
         widget = (ROOT / "kernel" / "drivers" / "video" / "widget.cpp").read_text(encoding="utf-8")

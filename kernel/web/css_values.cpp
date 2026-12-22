@@ -259,6 +259,64 @@ bool ParseColor(const char* s, Color& out)
         return ParseRgbFunc(s + 4, false, out);
     }
 
+    // light-dark(<light>, <dark>): pages are painted on a light canvas (the
+    // browser never asks for a dark scheme), so the first colour applies. Both
+    // arguments must be colours or the declaration is invalid.
+    if (TokEq(s, "light-dark", false) && s[10] == '(')
+    {
+        const char* args = s + 11;
+        char part[2][48];
+        u32 lens[2] = {0, 0};
+        u32 which = 0;
+        u32 depth = 0;
+        bool closed = false;
+        for (u32 i = 0; args[i] != '\0'; ++i)
+        {
+            const char ch = args[i];
+            if (ch == ')' && depth == 0)
+            {
+                closed = true;
+                break;
+            }
+            if (ch == ',' && depth == 0)
+            {
+                if (++which > 1)
+                {
+                    return false;
+                }
+                continue;
+            }
+            depth += (ch == '(') ? 1u : 0u;
+            depth -= (ch == ')') ? 1u : 0u;
+            if (lens[which] + 1 >= sizeof(part[which]))
+            {
+                return false;
+            }
+            part[which][lens[which]++] = ch;
+        }
+        if (!closed || which != 1)
+        {
+            return false;
+        }
+        Color picked[2];
+        for (u32 k = 0; k < 2; ++k)
+        {
+            // Named colours compare to the end of the token: drop the spaces
+            // around the comma.
+            while (lens[k] > 0 && IsSpace(part[k][lens[k] - 1]))
+            {
+                --lens[k];
+            }
+            part[k][lens[k]] = '\0';
+            if (!ParseColor(part[k], picked[k]))
+            {
+                return false;
+            }
+        }
+        out = picked[0];
+        return true;
+    }
+
     // transparent keyword
     if (TokEq(s, "transparent", true))
     {

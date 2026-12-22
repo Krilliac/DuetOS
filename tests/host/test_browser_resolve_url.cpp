@@ -77,7 +77,7 @@ std::string g_status;
 std::string g_started;
 u32 g_starts = 0;
 
-void StatusAlert(const char* msg)
+void NoticeSet(const char* msg)
 {
     g_status = msg;
 }
