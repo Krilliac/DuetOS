@@ -62,3 +62,33 @@ int dp_msvcrt_remove(const char* path)
 {
     return remove(path);
 }
+
+int dp_msvcrt_open(const char* path, int oflag)
+{
+    return _open(path, oflag);
+}
+
+int dp_msvcrt_wopen(const unsigned short* path, int oflag)
+{
+    return _wopen(path, oflag);
+}
+
+int dp_msvcrt_write(int fd, const void* buf, unsigned cnt)
+{
+    return _write(fd, buf, cnt);
+}
+
+int dp_msvcrt_puts(const char* s)
+{
+    return puts(s);
+}
+
+int dp_msvcrt_cputs(const char* s)
+{
+    return _cputs(s);
+}
+
+unsigned long long dp_msvcrt_fwrite_stdout(const void* p, unsigned long long n)
+{
+    return fwrite(p, 1, n, &_iob[1]);
+}

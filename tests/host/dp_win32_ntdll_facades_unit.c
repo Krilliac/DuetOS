@@ -27,3 +27,11 @@ unsigned int dp_ntdll_impersonate_anon(void* thread)
 {
     return (unsigned int)NtImpersonateAnonymousToken((HANDLE)thread);
 }
+
+unsigned int dp_ntdll_create_user_process(void* process_parameters)
+{
+    HANDLE process = (HANDLE)0;
+    HANDLE thread = (HANDLE)0;
+    return (unsigned int)NtCreateUserProcess(&process, &thread, 0, 0, (void*)0, (void*)0, 0, 0, process_parameters,
+                                             (void*)0, (void*)0);
+}

@@ -26,7 +26,7 @@
 
 struct fk_file
 {
-    char path[64];
+    char path[264];
     unsigned char data[FK_CAP];
     int64_t size;
     int read_only;

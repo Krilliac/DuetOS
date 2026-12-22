@@ -14,6 +14,14 @@
 extern void* dp_ucrt_fopen(const char* path, const char* mode);
 extern int dp_ucrt_fclose(void* f);
 extern int dp_ucrt_remove(const char* path);
+extern int dp_ucrt_open(const char* path, int oflag);
+extern int dp_ucrt_errno(void);
+extern void* dp_ucrt_wfopen(const unsigned short* path, const unsigned short* mode);
+extern int dp_ucrt_wopen(const unsigned short* path, int oflag);
+extern int dp_ucrt_wstat64(const unsigned short* path, void* st);
+extern int dp_ucrt_wstat64i32(const unsigned short* path, void* st);
+extern int dp_ucrt_puts(const char* s);
+extern unsigned long long dp_ucrt_fwrite_stdout(const void* p, unsigned long long n);
 
 typedef struct
 {
@@ -36,6 +44,7 @@ static int g_create_calls = 0;
 static int g_unlink_calls = 0;
 static int g_truncate_calls = 0;
 static int g_fail_truncate = 0;
+static int g_seek_end_calls = 0;
 
 static void reset_vfs(void)
 {
@@ -128,7 +137,8 @@ long long dp_ucrt_mock_seek(long long h, long long off, long long whence)
 {
     (void)h;
     (void)off;
-    (void)whence;
+    if (whence == 2)
+        ++g_seek_end_calls;
     return 0;
 }
 
@@ -248,6 +258,64 @@ static void test_ucrt_in_place_truncate_and_relative_paths(void)
     W2A_EXPECT(g_open_calls == 0 && g_create_calls == 0 && g_unlink_calls == 0);
 }
 
+/* A wide name that has no byte form, or does not fit, names no file: masking
+ * U+0142 to 'B' or cutting the name would act on another one. */
+static void test_wide_names_are_not_substituted(void)
+{
+    static const unsigned short kPlain[] = {'C', ':', '\\', 'B', '.', 't', 'x', 't', 0};
+    static const unsigned short kNoByte[] = {'C', ':', '\\', 0x0142, '.', 't', 'x', 't', 0};
+    reset_vfs();
+    seed_file("/disk/0/B.txt", "precious");
+    const int other = find_file("/disk/0/B.txt", 13);
+    W2A_EXPECT(dp_ucrt_wopen(kNoByte, 0x0302 /* _O_CREAT | _O_TRUNC | _O_RDWR */) == -1);
+    static const unsigned short kWrite[] = {'w', 0};
+    unsigned char st[56];
+    W2A_EXPECT(dp_ucrt_wfopen(kNoByte, kWrite) == (void*)0 && dp_ucrt_errno() == 2);
+    W2A_EXPECT(dp_ucrt_wstat64(kNoByte, st) == -1);
+    W2A_EXPECT(dp_ucrt_wstat64i32(kNoByte, st) == -1);
+    W2A_EXPECT(g_files[other].len == 8u);
+    W2A_EXPECT(g_open_calls == 0 && g_create_calls == 0);
+
+    /* The buffer's worth of units names another file, the whole name does not. */
+    unsigned short longer[512 + 1];
+    char cut[256];
+    const int skip = 512 - 256;
+    for (int i = 0; i < 512; ++i)
+        longer[i] = i < skip ? ((i & 1) ? '\\' : '.') : 'a';
+    longer[512] = 0;
+    memset(cut, 'a', sizeof(cut) - 1);
+    cut[255] = '\0';
+    seed_file(cut, "precious");
+    const int cut_file = find_file(cut, 255);
+    W2A_EXPECT(dp_ucrt_wopen(longer, 0x0302) == -1);
+    W2A_EXPECT(dp_ucrt_wfopen(longer, kWrite) == (void*)0);
+    W2A_EXPECT(dp_ucrt_wstat64(longer, st) == -1);
+    W2A_EXPECT(dp_ucrt_wstat64i32(longer, st) == -1);
+    W2A_EXPECT(cut_file >= 0 && g_files[cut_file].len == 8u);
+
+    W2A_EXPECT(dp_ucrt_wopen(kPlain, 0) >= 0);
+}
+
+/* _O_EXCL refuses an existing file; _O_TRUNC and _O_APPEND count without
+ * _O_CREAT, and _O_TRUNC only with write access. */
+static void test_open_flags(void)
+{
+    reset_vfs();
+    seed_file("/disk/0/f.txt", "precious");
+    const int f = find_file("/disk/0/f.txt", 13);
+    W2A_EXPECT(dp_ucrt_open("C:\\f.txt", 0x0702 /* CREAT | TRUNC | EXCL | RDWR */) == -1);
+    W2A_EXPECT(dp_ucrt_errno() == 17 /* EEXIST */);
+    W2A_EXPECT(g_files[f].len == 8u && g_handles[0].open == 0);
+    W2A_EXPECT(dp_ucrt_open("C:\\fresh.txt", 0x0502 /* CREAT | EXCL | RDWR */) >= 0);
+    W2A_EXPECT(dp_ucrt_open("C:\\f.txt", 0x0200 /* TRUNC | RDONLY */) >= 0);
+    W2A_EXPECT(g_files[f].len == 8u);
+    g_seek_end_calls = 0;
+    W2A_EXPECT(dp_ucrt_open("C:\\f.txt", 0x000A /* APPEND | RDWR */) >= 0);
+    W2A_EXPECT(g_seek_end_calls == 1);
+    W2A_EXPECT(dp_ucrt_open("C:\\f.txt", 0x0202 /* TRUNC | RDWR */) >= 0);
+    W2A_EXPECT(g_files[f].len == 0u);
+}
+
 /* exit, _exit, abort and terminate end the process, not just the thread. */
 #include <setjmp.h>
 static jmp_buf g_exit_jmp;
@@ -298,16 +366,25 @@ extern int dp_ucrt_write(int fd, const void* buf, unsigned cnt);
 
 static void test_console_write_is_chunked(void)
 {
-    static char text[10000];
-    memset(text, 'x', sizeof(text));
+    static char text[10001];
+    memset(text, 'x', sizeof(text) - 1);
     g_int80_returned = 0;
-    W2A_EXPECT(dp_ucrt_write(1, text, sizeof(text)) == (int)sizeof(text));
-    W2A_EXPECT(g_int80_returned == 3);
+    g_int80_write_bytes = 0;
+    W2A_EXPECT(dp_ucrt_write(1, text, 10000) == 10000);
+    W2A_EXPECT(g_int80_returned == 3 && g_int80_write_bytes == 10000);
+    g_int80_write_bytes = 0;
+    W2A_EXPECT(dp_ucrt_fwrite_stdout(text, 10000) == 10000);
+    W2A_EXPECT(g_int80_write_bytes == 10000);
+    g_int80_write_bytes = 0;
+    W2A_EXPECT(dp_ucrt_puts(text) >= 0);
+    W2A_EXPECT(g_int80_write_bytes == 10001);
 }
 
 int main(void)
 {
     test_ucrt_in_place_truncate_and_relative_paths();
+    test_wide_names_are_not_substituted();
+    test_open_flags();
     test_crt_exit_ends_the_process();
     test_crt_invalid_parameter_ends_the_process();
     test_console_write_is_chunked();

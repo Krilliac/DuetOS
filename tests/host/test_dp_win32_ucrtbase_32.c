@@ -30,6 +30,10 @@ extern int dp_u32_fclose(void* f);
 extern unsigned dp_u32_fwrite(const void* p, unsigned n, void* f);
 extern unsigned dp_u32_fread(void* p, unsigned n, void* f);
 extern int dp_u32_errno(void);
+extern void* dp_u32_wfopen(const unsigned short* path, const unsigned short* mode);
+extern int dp_u32_wopen(const unsigned short* path, int oflag);
+extern int dp_u32_wstat64(const unsigned short* path, void* st);
+extern int dp_u32_wstat64i32(const unsigned short* path, void* st);
 extern int dp_u32_snprintf_s(char* buf, unsigned cap, unsigned maxc, const char* fmt, ...);
 extern int dp_u32_sprintf_s(char* buf, unsigned cap, const char* fmt, ...);
 extern int dp_u32_swprintf(unsigned short* buf, unsigned cap, const unsigned short* fmt, ...);
@@ -290,6 +294,56 @@ static void test_transfers_larger_than_one_syscall(void)
     g_use_fs = 0;
 }
 
+/* A wide name that has no byte form, or does not fit, names no file: it must
+ * never be opened under a substituted or a cut name. */
+static void test_wide_names_are_not_substituted(void)
+{
+    static const unsigned short kWrite[] = {'w', 0};
+    static const unsigned short kPlain[] = {'C', ':', '\\', 'a', '.', 't', 'x', 't', 0};
+    static const unsigned short kLatin1[] = {'C', ':', '\\', 0x00F6, '.', 't', 'x', 't', 0};
+    static const unsigned short kNoByte[] = {'C', ':', '\\', 0x0142, '.', 't', 'x', 't', 0};
+    unsigned char st[56];
+    fk_reset();
+    g_use_fs = 1;
+    (void)fk_add("/disk/0/a.txt", "abc", 0);
+    const int other = fk_add("/disk/0/?.txt", "precious", 0);
+
+    W2A_EXPECT(dp_u32_wfopen(kNoByte, kWrite) == (void*)0 && dp_u32_errno() == 2);
+    W2A_EXPECT(dp_u32_wopen(kNoByte, 0x0302 /* _O_CREAT | _O_TRUNC | _O_RDWR */) == -1);
+    W2A_EXPECT(dp_u32_wstat64(kNoByte, st) == -1);
+    W2A_EXPECT(dp_u32_wstat64i32(kNoByte, st) == -1);
+    W2A_EXPECT(g_fk_files[other].size == 8);
+
+    /* U+0080..U+00FF pass as their byte, as in kernel32; never as '?'. */
+    W2A_EXPECT(dp_u32_wstat64(kLatin1, st) == -1);
+    void* f = dp_u32_wfopen(kLatin1, kWrite);
+    W2A_EXPECT(f == (void*)0 || dp_u32_fclose(f) == 0);
+    W2A_EXPECT(g_fk_files[other].size == 8);
+    W2A_EXPECT(fk_find("/disk/0/\xF6.txt") >= 0);
+
+    /* 256 units: the first 255 name another file. */
+    char cut[256];
+    unsigned short longer[257];
+    memset(cut, 'a', sizeof(cut) - 1);
+    memcpy(cut, "/disk/0/", 8);
+    cut[255] = '\0';
+    for (int i = 0; i < 255; ++i)
+        longer[i] = (unsigned char)cut[i];
+    longer[255] = 'b';
+    longer[256] = 0;
+    const int cut_file = fk_add(cut, "precious", 0);
+    W2A_EXPECT(dp_u32_wfopen(longer, kWrite) == (void*)0);
+    W2A_EXPECT(dp_u32_wopen(longer, 0x0302) == -1);
+    W2A_EXPECT(dp_u32_wstat64(longer, st) == -1);
+    W2A_EXPECT(dp_u32_wstat64i32(longer, st) == -1);
+    W2A_EXPECT(g_fk_files[cut_file].size == 8);
+
+    W2A_EXPECT(dp_u32_wstat64(kPlain, st) == 0);
+    const int fd = dp_u32_wopen(kPlain, 0);
+    W2A_EXPECT(fd >= 3 && dp_u32_close(fd) == 0);
+    g_use_fs = 0;
+}
+
 static void test_bounded_printf(void)
 {
     char buf[16];
@@ -327,6 +381,7 @@ int main(void)
     test_drive_letters_pick_the_volume();
     test_relative_and_volume_paths();
     test_transfers_larger_than_one_syscall();
+    test_wide_names_are_not_substituted();
     test_bounded_printf();
     return w2a_finish("dp_win32_ucrtbase_32");
 }

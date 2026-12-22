@@ -3,7 +3,8 @@
  * which DuetOS syscall a shipping function really makes without a source hook.
  *
  * SYS_EXIT (0) and SYS_PROCESS_TERMINATE (145) are recorded and longjmp to
- * g_int80_back; any other number returns g_int80_reply to the caller.
+ * g_int80_back; SYS_WRITE (2) takes at most 4096 bytes, as the kernel does;
+ * any other number returns g_int80_reply to the caller.
  * Single-threaded test use only. Needs _GNU_SOURCE before the first include. */
 #ifndef DUETOS_DP_WIN32_INT80_TRAP_H
 #define DUETOS_DP_WIN32_INT80_TRAP_H
@@ -19,6 +20,8 @@
 #include <sys/prctl.h>
 
 #define DP_SYS_EXIT 0
+#define DP_SYS_WRITE 2
+#define DP_SYS_WRITE_MAX 4096
 #define DP_SYS_PROCESS_TERMINATE 145
 
 static sigjmp_buf g_int80_back;
@@ -28,11 +31,22 @@ static volatile long long g_int80_a1 = 0;
 static long long g_int80_reply = 0;
 /* Calls that returned to the caller (not an exit). */
 static volatile long long g_int80_returned = 0;
+/* Bytes SYS_WRITE took. */
+static volatile long long g_int80_write_bytes = 0;
 
 static void dp_int80_handler(int sig, siginfo_t* info, void* raw)
 {
     ucontext_t* uc = (ucontext_t*)raw;
     (void)sig;
+    if (info->si_syscall == DP_SYS_WRITE)
+    {
+        const long long len = uc->uc_mcontext.gregs[REG_RDX];
+        const long long take = len > DP_SYS_WRITE_MAX ? DP_SYS_WRITE_MAX : len;
+        uc->uc_mcontext.gregs[REG_RAX] = take;
+        g_int80_write_bytes += take;
+        ++g_int80_returned;
+        return;
+    }
     if (info->si_syscall != DP_SYS_EXIT && info->si_syscall != DP_SYS_PROCESS_TERMINATE)
     {
         uc->uc_mcontext.gregs[REG_RAX] = g_int80_reply;

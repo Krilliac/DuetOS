@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 extern int dp_m32_open(const char* path, int oflag);
+extern int dp_m32_errno(void);
 extern int dp_m32_close(int fd);
 extern int dp_m32_read(int fd, void* buf, unsigned cnt);
 extern int dp_m32_write(int fd, const void* buf, unsigned cnt);
@@ -103,10 +104,40 @@ static void test_transfers_larger_than_one_syscall(void)
     W2A_EXPECT(g_fk_stdout_bytes == sizeof(out));
 }
 
+/* _O_TRUNC, _O_EXCL and _O_APPEND, for drive-qualified and relative names. */
+static void test_open_flags(void)
+{
+    static const char* const kNames[] = {"C:\\f.txt", "f.txt"};
+    for (int i = 0; i < 2; ++i)
+    {
+        fk_reset();
+        const int f = fk_add("/disk/0/f.txt", "0123456789", 0);
+        W2A_EXPECT(dp_m32_open(kNames[i], 0x0702 /* CREAT | TRUNC | EXCL | RDWR */) == -1);
+        W2A_EXPECT(dp_m32_errno() == 17 /* EEXIST */);
+        W2A_EXPECT(g_fk_files[f].size == 10 && g_fk_handles[0].file < 0);
+
+        /* _O_TRUNC needs write access. */
+        int fd = dp_m32_open(kNames[i], 0x0200);
+        W2A_EXPECT(fd >= 3 && dp_m32_close(fd) == 0);
+        W2A_EXPECT(g_fk_files[f].size == 10);
+
+        fd = dp_m32_open(kNames[i], 0x0009 /* APPEND | WRONLY */);
+        W2A_EXPECT(fd >= 3 && dp_m32_write(fd, "ab", 2) == 2 && dp_m32_close(fd) == 0);
+        W2A_EXPECT(g_fk_files[f].size == 12 && memcmp(g_fk_files[f].data, "0123456789ab", 12) == 0);
+
+        fd = dp_m32_open(kNames[i], 0x0301 /* CREAT | TRUNC | WRONLY */);
+        W2A_EXPECT(fd >= 3 && dp_m32_write(fd, "new", 3) == 3 && dp_m32_close(fd) == 0);
+        W2A_EXPECT(g_fk_files[f].size == 3);
+    }
+    int fd = dp_m32_open("C:\\fresh.txt", 0x0502 /* CREAT | EXCL | RDWR */);
+    W2A_EXPECT(fd >= 3 && dp_m32_close(fd) == 0);
+}
+
 int main(void)
 {
     test_paths_and_seek();
     test_transfers_larger_than_one_syscall();
+    test_open_flags();
     test_printf_width_of_arguments();
     return w2a_finish("dp_win32_msvcrt_32");
 }

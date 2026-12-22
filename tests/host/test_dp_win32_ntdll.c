@@ -5,6 +5,9 @@
  * - gm:s62:01: NtFilterToken, NtImpersonateThread, and
  *   NtImpersonateAnonymousToken must fail closed with STATUS_NOT_IMPLEMENTED
  *   instead of returning STATUS_SUCCESS (and NtFilterToken must clear *out). */
+#define _GNU_SOURCE 1
+#include "dp_win32_int80_trap.h"
+
 #include "w2a_c_check.h"
 
 #define DUETOS_NTDLL_REG_HOST_TEST 1
@@ -32,6 +35,8 @@ extern unsigned int dp_ntdll_filter_token(void* existing, unsigned long flags, v
                                           void* restricted, void** out_tok);
 extern unsigned int dp_ntdll_impersonate_thread(void* server, void* client, void* qos);
 extern unsigned int dp_ntdll_impersonate_anon(void* thread);
+extern unsigned int dp_ntdll_path_call(int which, void* object_attributes);
+extern unsigned int dp_ntdll_create_user_process(void* process_parameters);
 
 static void reset_unlink(void)
 {
@@ -151,10 +156,67 @@ static void test_query_object_covers_every_handle_row(void)
     W2A_EXPECT(!query_type_is(0x820ULL, "Thread"));
 }
 
+static void set_unicode(void* at, const wchar_t16* text)
+{
+    unsigned n = 0;
+    while (text[n])
+        ++n;
+    UNICODE_STRING us;
+    memset(&us, 0, sizeof(us));
+    us.Length = (unsigned short)(n * 2u);
+    us.MaximumLength = us.Length;
+    us.Buffer = (wchar_t16*)text;
+    memcpy(at, &us, sizeof(us));
+}
+
+/* A code unit with no byte form fails the call before any syscall; '?' in its
+ * place would open, create or start another file. */
+static void test_wide_names_are_not_substituted(void)
+{
+    static const wchar_t16 kPlain[] = {'\\', '?', '?', '\\', 'C', ':', '\\', 'a', '.', 'e', 'x', 'e', 0};
+    static const wchar_t16 kNoByte[] = {'\\', '?', '?', '\\', 'C', ':', '\\', 0x0142, '.', 'e', 'x', 'e', 0};
+    UNICODE_STRING us;
+    OBJECT_ATTRIBUTES oa;
+    memset(&oa, 0, sizeof(oa));
+    oa.ObjectName = &us;
+    W2A_EXPECT(dp_int80_trap_install() == 0);
+    for (int which = 0; which < 3; ++which)
+    {
+        set_unicode(&us, kPlain);
+        g_int80_returned = 0;
+        (void)dp_ntdll_path_call(which, &oa);
+        W2A_EXPECT(g_int80_returned > 0);
+        set_unicode(&us, kNoByte);
+        g_int80_returned = 0;
+        W2A_EXPECT(dp_ntdll_path_call(which, &oa) == 0xC000000Du);
+        W2A_EXPECT(g_int80_returned == 0);
+    }
+
+    /* RTL_USER_PROCESS_PARAMETERS: cwd +0x38, image +0x60, command line +0x70. */
+    static const unsigned kField[3] = {0x60u, 0x38u, 0x70u};
+    _Alignas(8) unsigned char params[0x200];
+    memset(params, 0, sizeof(params));
+    set_unicode(params + 0x60, kPlain);
+    g_int80_returned = 0;
+    (void)dp_ntdll_create_user_process(params);
+    W2A_EXPECT(g_int80_returned > 0);
+    for (int i = 0; i < 3; ++i)
+    {
+        memset(params, 0, sizeof(params));
+        set_unicode(params + 0x60, kPlain);
+        set_unicode(params + kField[i], kNoByte);
+        g_int80_returned = 0;
+        W2A_EXPECT(dp_ntdll_create_user_process(params) == 0xC000000Du);
+        W2A_EXPECT(g_int80_returned == 0);
+    }
+}
+
 int main(void)
 {
+    setvbuf(stdout, (char*)0, _IONBF, 0);
     test_query_object_covers_every_handle_row();
     test_nt_delete_file_validation();
     test_token_facades_fail_closed();
+    test_wide_names_are_not_substituted();
     return w2a_finish("dp_win32_ntdll");
 }

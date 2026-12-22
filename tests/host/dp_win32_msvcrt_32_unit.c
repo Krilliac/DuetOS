@@ -149,6 +149,16 @@ void* __iob_func(void)
     return iob;
 }
 
+static int g_m32h_errno = 0;
+int* _errno(void)
+{
+    return &g_m32h_errno;
+}
+int dp_m32_errno(void)
+{
+    return g_m32h_errno;
+}
+
 int dp_m32_open(const char* path, int oflag)
 {
     return _open(path, oflag);

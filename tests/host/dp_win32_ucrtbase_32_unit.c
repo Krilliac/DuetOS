@@ -202,3 +202,23 @@ int dp_u32_snwprintf_s(unsigned short* buf, unsigned cap, unsigned maxc, const u
     va_end(ap);
     return n;
 }
+
+void* dp_u32_wfopen(const unsigned short* path, const unsigned short* mode)
+{
+    return _wfopen(path, mode);
+}
+
+int dp_u32_wopen(const unsigned short* path, int oflag)
+{
+    return _wopen(path, oflag);
+}
+
+int dp_u32_wstat64(const unsigned short* path, void* st)
+{
+    return _wstat64(path, st);
+}
+
+int dp_u32_wstat64i32(const unsigned short* path, void* st)
+{
+    return _wstat64i32(path, st);
+}

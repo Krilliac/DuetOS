@@ -10801,7 +10801,7 @@ if(NOT MSVC)
         list(APPEND _dp_win32_c_flags -Wno-builtin-declaration-mismatch)
     endif()
     foreach(_dpw advapi32 advapi32_32 ntdll_32 winhttp kernel32_32 steam steam_32
-                 kernel32_sync kernel32_locale kernel32_io kernel32_fs kernel32_core kernel32_mod)
+                 kernel32_sync kernel32_locale kernel32_io kernel32_fs kernel32_core kernel32_mod shlwapi)
         add_executable(test_dp_win32_${_dpw} test_dp_win32_${_dpw}.c)
         target_compile_options(test_dp_win32_${_dpw} PRIVATE ${_dp_win32_c_flags})
         add_test(NAME dp_win32_${_dpw} COMMAND test_dp_win32_${_dpw})
@@ -10812,6 +10812,7 @@ if(NOT MSVC)
         test_dp_win32_ntdll.c
         dp_win32_ntdll_info_unit.c
         dp_win32_ntdll_facades_unit.c
+        dp_win32_ntdll_token_unit.c
     )
     target_compile_options(test_dp_win32_ntdll PRIVATE ${_dp_win32_c_flags})
     add_test(NAME dp_win32_ntdll COMMAND test_dp_win32_ntdll)
