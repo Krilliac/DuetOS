@@ -45,24 +45,24 @@ the timer IRQ — it is the scheduler's heartbeat, not a precise time.
 
 | Layer | What it answers | Granularity | Source |
 |-------|-----------------|-------------|--------|
-| `tick.h` — `TickCount()` | "how many scheduler ticks since boot" | scheduler tick (default 1 ms) | timer IRQ tail |
+| `tick.h` — `TickCount()` | "how many scheduler ticks since boot" | scheduler tick (10 ms, 100 Hz) | timer IRQ tail |
 | `clocksource.h` — `Clocksource::Read()` | "monotonic counter, fixed cadence" | ~10 ns (HPET) / ~0.3 ns (TSC) | HPET MMIO / `rdtsc` |
 | `timekeeper.h` — `MonotonicNs()` etc. | "nanoseconds since boot / since epoch" | derived from clocksource | snapshot of above |
 
 The clocksource API is what lets us swap HPET for TSC opportunistically once
-the calibration phase decides TSC is invariant on this CPU.
+the TSC rate is known and CPUID reports it invariant.
 
 ## Clocksource Selection
 
 [`clocksource.h`](../../kernel/time/clocksource.h) ranks available sources at
 boot and picks the best:
 
-1. **HPET** — primary. Required for SMP determinism; one global counter that
-   every CPU sees identically.
-2. **TSC** — calibrated against HPET at boot. Promoted to primary only when
-   CPUID reports invariant TSC (`CPUID.80000007:EDX[8]`) and the calibration
-   delta is within tolerance. See
-   [`timekeeper::TscCalibrated()`](../../kernel/time/timekeeper.h).
+1. **TSC** (rating 300) — an invariant TSC
+   (`CPUID.80000007:EDX[8]`) with a known rate becomes the primary
+   clocksource. There is no calibration-tolerance check, and per-CPU TSC
+   skew is not corrected.
+2. **HPET** (rating 250) — primary when the TSC cannot be used; one global
+   counter that every CPU sees identically.
 3. **No source** — if neither HPET nor a TSC rate is available, no
    clocksource is registered and `MonotonicNs()` returns 0 (logged as a
    WARN). Busy-waits stay bounded through `SpinDeadline`'s TSC backstop.
@@ -165,27 +165,25 @@ after a resume, while monotonic time continues where it stopped.
 ## Timezone
 
 [`timezone.h`](../../kernel/time/timezone.h) keeps a signed UTC offset in
-minutes plus a DST step toggle. It is editable via the settings app
-([`kernel/apps/settings_datetime.cpp`](../../kernel/apps/settings_datetime.cpp))
-and via the shell command `time set tz <offset>`. The kernel logs and
-RTC writes always use UTC; only the user-facing clock app applies the
-offset.
+minutes plus a DST step toggle. It is editable in Settings > Date/Time
+(keys `[` `]` `,` `.` and `Z`;
+[`kernel/apps/settings_datetime.cpp`](../../kernel/apps/settings_datetime.cpp)).
+The kernel logs and RTC writes always use UTC. Only the LOCAL row in
+Settings applies the offset; the clock app, the taskbar clock and the
+calendar show RTC time.
 
-`TimezoneSelfTest()` is wired into the boot self-test and validates a few
-known cities round-trip (UTC ↔ EST ↔ JST). A failure here usually means a
-broken DST step calculation.
+`TimezoneSelfTest()` is wired into the boot self-test and checks offset
+storage and range limits. It does not test DST or city conversion.
 
 ## Tick Subsystem
 
 [`tick.h`](../../kernel/time/tick.h) is a single `u64` counter advanced by
 the timer IRQ. It is intentionally separate from the clocksource layer —
-the scheduler decides what cadence it wants (default 1 ms on QEMU, can
-move to 100 Hz on slow hardware), and the tick counter is whatever the
-scheduler chose.
+the tick is 10 ms (100 Hz), a compile-time constant (`kTickHz`).
 
 Use `TickCount()` for:
 - Scheduler internals (slice expiry, runqueue rotation)
-- Soft-lockup detector (100 ticks ≈ 1 s on default cadence — see
+- Soft-lockup detector (100 ticks ≈ 1 s — see
   [Diagnostics](Diagnostics.md))
 - Coarse-grained `sleep(ms)` where the caller already knows the cadence
 
@@ -194,8 +192,8 @@ Do **not** use `TickCount()` for:
 - Anything that needs sub-millisecond precision
 - Anything where the cadence might change between boots
 
-`TickSelfTest()` validates monotonicity and IRQ-rate sanity (tick rate
-within 10% of programmed HPET cadence).
+`TickSelfTest()` checks tick bookkeeping (round-trip, period and
+monotonicity). It does not measure the IRQ rate.
 
 ## Threading and Locking
 
@@ -230,8 +228,8 @@ within 10% of programmed HPET cadence).
 
 - **No CLOCK_REALTIME drift correction.** `RealtimeFiletime` samples the
   CMOS RTC on every call, so wall time follows the RTC, but the kernel
-  applies no skew or NTP discipline. Acceptable for v0 (no NTP yet);
-  revisit when networking gets a time client.
+  applies no skew or NTP discipline. SNTP sync runs on request; there is
+  no automatic clock discipline and no authentication.
 - **CLOCK_BOOTTIME counts S3 sleep at 1 s grain.** `BoottimeNs()` is
   `MonotonicNs()` plus `BoottimeOffsetNs()`, the S3 sleep total.
   `PowerSuspendToRam` calls `TimekeeperSuspend` (samples the RTC) before the
@@ -278,11 +276,10 @@ within 10% of programmed HPET cadence).
   clocksource (and the watchdog then demoted the HPET to the tick clock)
   or jumped ~584 years ahead on a TSC one. Pinned by `test_timekeeper_s3_resume{,_tsc}_w3u_a5`
   and `test_s3_resume_mmio`; live by `tools/test/s3-cycle-smoke.sh`.
-- **Per-CPU TSC offsets** are not yet read from MSR_TSC_ADJUST. SMP TSC
-  reads are HPET-routed until that calibration slice lands.
-- **TSC promotion is opportunistic.** The default boot uses HPET; TSC
-  takes over only when the CPUID + calibration gate passes. The HPET
-  path stays as a long-term safety net.
+- **Per-CPU TSC offsets** are not read from MSR_TSC_ADJUST, so per-CPU
+  TSC skew is not corrected.
+- **TSC promotion has no tolerance check.** An invariant TSC with a known
+  rate outranks the HPET; the runtime watchdog is the safety net.
 
 ## Related Pages
 
