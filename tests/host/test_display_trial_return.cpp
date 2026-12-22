@@ -16,7 +16,8 @@
 //       popup's menu
 //   kernel/core/boot_tasks.cpp         StartMenuToggleLocked,
 //       WinTimerTickerTask
-//   kernel/core/session_restore.cpp    SessionRestoreSave
+//   kernel/core/session_restore.cpp    SessionRestoreSave, the window lines
+//       of FormatPayload
 // The display, the window registry's storage, the scheduler, the paint and
 // the disk are stand-ins.
 //
@@ -27,7 +28,9 @@
 //     answered with "cancel" (the program waits without a timeout), and so
 //     is one closed by the start key on the Aero themes;
 //   - the windows come back with the resolution, and their trial positions
-//     are not written to the session file meanwhile;
+//     are not written to the session file meanwhile, while everything else a
+//     save carries (theme, settings) still is: the save at power-off must
+//     not be lost to a trial;
 //   - the second half of a double click does not confirm the mode;
 //   - the return does not run on the task that does the disk work.
 
@@ -256,6 +259,7 @@ WindowTrialHold g_layout_hold[kMaxWindows] = {};
 u32 g_layout_hold_fb_w = 0;
 u32 g_layout_hold_fb_h = 0;
 u8 g_layout_hold_active = 0;
+[[maybe_unused]] u32 g_layout_hold_epoch = 0;
 bool g_relayout_happened = false;
 
 bool WindowAnimateStepOne(RegisteredWindow&)
@@ -272,6 +276,37 @@ SnapRect WorkAreaRectFor(u32 fb_w, u32 fb_h)
 
 using WindowHandle = u32;
 inline constexpr u32 kWindowInvalid = 0xFFFFFFFFu;
+// The session file's view of the windows: role i is window slot i.
+inline constexpr u32 kRoleWindows = 2;
+enum class ThemeRole : u32
+{
+    kCount = kRoleWindows,
+};
+WindowHandle ThemeRoleWindow(ThemeRole role)
+{
+    return static_cast<WindowHandle>(role);
+}
+// Runs once, just before the save reads window 1.
+void (*g_before_bounds_of_window_1)() = nullptr;
+bool WindowGetBounds(WindowHandle h, u32* x_out, u32* y_out, u32* w_out, u32* h_out)
+{
+    if (h == 1u && g_before_bounds_of_window_1 != nullptr)
+    {
+        void (*const hook)() = g_before_bounds_of_window_1;
+        g_before_bounds_of_window_1 = nullptr;
+        hook();
+    }
+    if (h >= kMaxWindows || !g_windows[h].alive)
+    {
+        return false;
+    }
+    const WindowChrome& c = g_windows[h].chrome;
+    *x_out = c.x;
+    *y_out = c.y;
+    *w_out = c.w;
+    *h_out = c.h;
+    return true;
+}
 enum class WindowResizeEdge : u8
 {
     None = 0,
@@ -396,6 +431,8 @@ void MenuOpen(const MenuItem* items, u32 count, u32, u32, u32 context)
 
 #include "dtr_layout_hold_active.inc"
 #include "dtr_layout_hold_drop.inc"
+#include "dtr_layout_hold_epoch.inc"
+#include "dtr_layout_hold_bounds.inc"
 namespace
 {
 #include "dtr_window_layout_of.inc"
@@ -596,15 +633,42 @@ constexpr const char* kStagingPath = "SESSION.TMP";
 char g_last_payload[kPayloadCap] = {};
 u64 g_last_len = 0;
 
-// The real one writes theme, settings and every role window's rectangle;
-// window 0's is enough to see what a save would have recorded.
+void Append(char* dst, u64* pos, u64 cap, const char* s)
+{
+    while (*s != '\0' && *pos < cap)
+    {
+        dst[(*pos)++] = *s++;
+    }
+}
+void AppendU32(char* dst, u64* pos, u64 cap, u32 value)
+{
+    Append(dst, pos, cap, std::to_string(value).c_str());
+}
+// No resolution is owed after boot in these cases (session_restore.h).
+struct SessionHeldWinRect
+{
+};
+SessionHeldWinRect g_held_win[duetos::drivers::video::kRoleWindows] = {};
+bool HeldWinArmed()
+{
+    return false;
+}
+void SessionHeldWinOverlay(const SessionHeldWinRect&, u32*, u32*, u32*, u32*) {}
+
+// The real one writes the theme, every role window's rectangle and then the
+// settings. Here: the theme (the setting these cases change) and the window
+// lines, which are the kernel's own.
 void FormatPayload(char* dst, u64 cap, u64* len_out)
 {
-    const auto& c = duetos::drivers::video::g_windows[0].chrome;
-    const std::string text = "win.0.x=" + std::to_string(c.x) + "\nwin.0.w=" + std::to_string(c.w) + "\n";
-    const u64 n = text.size() < cap ? text.size() : cap;
-    std::memcpy(dst, text.data(), static_cast<size_t>(n));
-    *len_out = n;
+    namespace v = drivers::video;
+    u64 pos = 0;
+    Append(dst, &pos, cap, "theme=");
+    Append(dst, &pos, cap, v::ThemeCurrentId() == v::ThemeId::Duet ? "duet" : "other");
+    Append(dst, &pos, cap, "\n");
+
+#include "dtr_session_window_lines.inc"
+
+    *len_out = pos;
 }
 bool BytewiseEqual(const char* a, u64 a_len, const char* b, u64 b_len)
 {
@@ -717,6 +781,7 @@ void ResetAll()
     g_session_writes = 0;
     g_session_written.clear();
     core::g_last_len = 0;
+    video::g_before_bounds_of_window_1 = nullptr;
     video::g_theme = video::ThemeId::Duet;
     for (auto& w : video::g_windows)
     {
@@ -976,7 +1041,7 @@ void TestAutosaveDoesNotRecordTheTrialLayout()
     PutWindow(0, 700, 100, 500, 300);
     core::SessionRestoreSave();
     EXPECT_EQ(g_session_writes, 1u);
-    EXPECT_STREQ(g_session_written.c_str(), "win.0.x=700\nwin.0.w=500\n");
+    EXPECT_STREQ(g_session_written.c_str(), "theme=duet\nwin.0.x=700\nwin.0.y=100\nwin.0.w=500\nwin.0.h=300\n");
 
     ApplyMode(kMode1024);
     EXPECT_EQ(video::g_windows[0].chrome.x, 524u);
@@ -987,14 +1052,67 @@ void TestAutosaveDoesNotRecordTheTrialLayout()
     LetTheTickersRun();
     core::SessionRestoreSave();
     EXPECT_EQ(g_session_writes, 1u); // back where it was: nothing new to write
-    EXPECT_STREQ(g_session_written.c_str(), "win.0.x=700\nwin.0.w=500\n");
+    EXPECT_STREQ(g_session_written.c_str(), "theme=duet\nwin.0.x=700\nwin.0.y=100\nwin.0.w=500\nwin.0.h=300\n");
 
     // After Keep the new layout is the user's and is saved.
     ApplyMode(kMode1024);
     st::KeepByKey();
     core::SessionRestoreSave();
     EXPECT_EQ(g_session_writes, 2u);
-    EXPECT_STREQ(g_session_written.c_str(), "win.0.x=524\nwin.0.w=500\n");
+    EXPECT_STREQ(g_session_written.c_str(), "theme=duet\nwin.0.x=524\nwin.0.y=100\nwin.0.w=500\nwin.0.h=300\n");
+}
+
+// mdr1-1: a save carries more than window rectangles (theme, time zone,
+// sound, mouse, keyboard, locale, ...), and the last one runs at power-off.
+// A trial must not swallow it: what changed is written, with each window
+// where it was before the trial.
+void TestASaveDuringATrialKeepsTheSettings()
+{
+    ResetAll();
+    PutWindow(0, 700, 100, 500, 300);
+    core::SessionRestoreSave();
+    EXPECT_EQ(g_session_writes, 1u);
+
+    ApplyMode(kMode1024);
+    EXPECT_EQ(video::g_windows[0].chrome.x, 524u);
+    video::g_theme = video::ThemeId::DuetAero; // the user changes a setting, then REBOOT
+    core::SessionRestoreSave();
+    EXPECT_EQ(g_session_writes, 2u);
+    EXPECT_STREQ(g_session_written.c_str(), "theme=other\nwin.0.x=700\nwin.0.y=100\nwin.0.w=500\nwin.0.h=300\n");
+
+    // A window opened during the trial has no earlier place: its own is written.
+    PutWindow(1, 60, 80, 300, 200);
+    core::SessionRestoreSave();
+    EXPECT_EQ(g_session_writes, 3u);
+    EXPECT_STREQ(g_session_written.c_str(), "theme=other\nwin.0.x=700\nwin.0.y=100\nwin.0.w=500\nwin.0.h=300\n"
+                                            "win.1.x=60\nwin.1.y=80\nwin.1.w=300\nwin.1.h=200\n");
+
+    // The return puts window 0 where the saves said it was: nothing to write.
+    Advance(1000);
+    LetTheTickersRun();
+    EXPECT_EQ(video::g_windows[0].chrome.x, 700u);
+    core::SessionRestoreSave();
+    EXPECT_EQ(g_session_writes, 3u);
+}
+
+// The format reads the windows without the compositor lock. A trial that
+// ends (or begins) while it runs must not leave a payload with one window
+// from before the trial and the next from during it.
+void TestASaveAcrossTheEndOfATrialIsNotMixed()
+{
+    ResetAll();
+    PutWindow(0, 700, 100, 500, 300);
+    PutWindow(1, 760, 300, 500, 300);
+    ApplyMode(kMode1024);
+    EXPECT_EQ(video::g_windows[0].chrome.x, 524u);
+    EXPECT_EQ(video::g_windows[1].chrome.x, 524u);
+    // Keep lands after the format has read window 0 and before window 1.
+    video::g_before_bounds_of_window_1 = [] { st::KeepByKey(); };
+    core::SessionRestoreSave();
+    EXPECT_TRUE(video::g_before_bounds_of_window_1 == nullptr);
+    EXPECT_EQ(g_session_writes, 1u);
+    EXPECT_STREQ(g_session_written.c_str(), "theme=duet\nwin.0.x=524\nwin.0.y=100\nwin.0.w=500\nwin.0.h=300\n"
+                                            "win.1.x=524\nwin.1.y=300\nwin.1.w=500\nwin.1.h=300\n");
 }
 
 // display-mode-2: "[Apply Selected]" turns into "KEEP THIS MODE? click here"
@@ -1127,6 +1245,8 @@ int main()
     TestPopupIsAnsweredByTheStartKeyOnAero();
     TestWindowsComeBackWithTheResolution();
     TestAutosaveDoesNotRecordTheTrialLayout();
+    TestASaveDuringATrialKeepsTheSettings();
+    TestASaveAcrossTheEndOfATrialIsNotMixed();
     TestDoubleClickDoesNotKeep();
     TestReturnDoesNotWaitForTheDiskTicker();
     TestOldScreenSurfacesAreDismissed();
