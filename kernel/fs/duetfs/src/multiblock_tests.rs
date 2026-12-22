@@ -2,7 +2,8 @@
 // write_blocks) through the FFI, and for the CRC32 implementation:
 //   - a contiguous 256 KiB read or write takes 64 KiB per device call;
 //   - every offset / length / extent shape reads back byte-exact whether the
-//     device offers runs, refuses large ones or offers none;
+//     device offers runs, refuses large ones or offers none, and when there
+//     is no memory to gather a run;
 //   - a bad block inside a run is reported and its bytes are not returned;
 //   - a read-only journal overlay shows through a run;
 //   - a store to the caller's buffer during a write never leaves a block whose
@@ -10,6 +11,7 @@
 
 use alloc::vec::Vec;
 
+use crate::block_dev::STAGE_ONE_BLOCK;
 use crate::crc32::crc32;
 use crate::ffi::{duetfs_read_file, duetfs_truncate, duetfs_write_at, duetfs_write_in_place, DuetFsDevice};
 use crate::format::{BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK, CRC_TABLE_LBA, NODE_KIND_FILE, ROOT_NODE_ID};
@@ -52,10 +54,11 @@ fn contiguous_256_kib_moves_in_64_kib_calls() {
 #[test]
 fn every_run_shape_is_byte_exact() {
     let _hold = MetaLockGuard::acquire().expect("lock");
-    for max_run in [16u32, 7, 0] {
+    for (max_run, one_block_stage) in [(16u32, false), (7, false), (0, false), (16, true)] {
         let m = Medium::formatted(1024);
         m.max_run.set(max_run);
-        let d = m.desc(0x1_0000_0030 + max_run as u64);
+        STAGE_ONE_BLOCK.with(|v| v.set(one_block_stage));
+        let d = m.desc(0x1_0000_0030 + max_run as u64 + ((one_block_stage as u64) << 40));
         // Two files grown in turns, then one overwritten in the middle:
         // several extents, with holes in the free space between them.
         let (_, a) = create(&d, "/a", NODE_KIND_FILE);
@@ -74,6 +77,7 @@ fn every_run_shape_is_byte_exact() {
         }
         assert_eq!(unsafe { duetfs_truncate(&d, a, want.len() as u32 - 10) }, STATUS_OK);
         want.truncate(want.len() - 10);
+        STAGE_ONE_BLOCK.with(|v| v.set(false));
 
         let mut rng = 12345u32;
         let mut next = |bound: usize| {
@@ -142,7 +146,11 @@ fn a_store_to_the_buffer_during_the_write_leaves_the_file_readable() {
         let mut page = data.clone();
         let (start, mut n) = (page.as_mut_ptr(), 0usize);
         m.racing_store.set(Some((start, len)));
-        let write_fn = if in_place { duetfs_write_in_place } else { duetfs_write_at };
+        let write_fn = if in_place {
+            duetfs_write_in_place
+        } else {
+            duetfs_write_at
+        };
         let st = unsafe { write_fn(&d, id, 0, start.cast(), len, &mut n) };
         m.racing_store.set(None);
         assert_eq!((st, n), (STATUS_OK, len), "{what}");

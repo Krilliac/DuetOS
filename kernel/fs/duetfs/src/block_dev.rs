@@ -75,6 +75,72 @@ impl DerefMut for BlockBuf {
     }
 }
 
+/// Private copy of the blocks a file write is about to store. The caller's
+/// buffer can change at any moment (page-cache writeback passes the live page
+/// of a shared mapping), so the checksum and the device must both read this
+/// copy, never the buffer. Consecutive blocks go out in one call.
+pub(crate) struct WriteStage {
+    buf: Vec<u8>,
+    /// The gathered run: first LBA and blocks so far.
+    lba: u32,
+    len: usize,
+}
+
+impl WriteStage {
+    /// Room for a write of `blocks` blocks: at most a full run, and a single
+    /// block when there is no memory for that.
+    pub(crate) fn new(blocks: usize) -> BlockResult<Self> {
+        Self::with_blocks(blocks.clamp(1, MAX_RUN_BLOCKS)).or_else(|_| Self::with_blocks(1))
+    }
+
+    fn with_blocks(blocks: usize) -> BlockResult<Self> {
+        #[cfg(test)]
+        if blocks > 1 && STAGE_ONE_BLOCK.with(|v| v.get()) {
+            return Err(BlockError::NoMemory);
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(blocks * BLOCK_SIZE)
+            .map_err(|_| BlockError::NoMemory)?;
+        buf.resize(blocks * BLOCK_SIZE, 0);
+        Ok(Self { buf, lba: 0, len: 0 })
+    }
+
+    /// The buffer for block `lba`, to be filled whole (it holds old bytes).
+    /// Writes out the run gathered so far first if `lba` does not continue it
+    /// or the stage is full.
+    pub(crate) fn next_block<D: BlockDevice + ?Sized>(
+        &mut self,
+        dev: &mut D,
+        lba: u32,
+    ) -> BlockResult<&mut [u8; BLOCK_SIZE]> {
+        let full = self.len == self.buf.len() / BLOCK_SIZE;
+        if full || self.lba.checked_add(self.len as u32) != Some(lba) {
+            self.finish(dev)?;
+            self.lba = lba;
+        }
+        let at = self.len * BLOCK_SIZE;
+        self.len += 1;
+        (&mut self.buf[at..at + BLOCK_SIZE])
+            .try_into()
+            .map_err(|_| BlockError::Io)
+    }
+
+    /// Write out what is gathered.
+    pub(crate) fn finish<D: BlockDevice + ?Sized>(&mut self, dev: &mut D) -> BlockResult<()> {
+        let len = core::mem::take(&mut self.len);
+        if len == 0 {
+            return Ok(());
+        }
+        dev.write_blocks(self.lba, &self.buf[..len * BLOCK_SIZE])
+    }
+}
+
+// Hosted tests only: this thread's stages get no memory for more than a block.
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static STAGE_ONE_BLOCK: Cell<bool> = const { Cell::new(false) };
+}
+
 pub trait BlockDevice {
     fn block_count(&self) -> u32;
     fn is_read_only(&self) -> bool;
