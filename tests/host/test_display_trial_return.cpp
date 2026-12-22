@@ -273,6 +273,8 @@ bool g_netpanel_open = false;
 bool g_volume_flyout_open = false;
 // The tray flyout and the Control Center behind the same pair of calls.
 bool g_tray_flyout_open = false;
+// The dock chevron's hover highlight (taskbar.cpp), set by the mouse reader.
+bool g_chevron_hover = false;
 
 // widget.cpp's layout hold.
 WindowTrialHold g_layout_hold[kMaxWindows] = {};
@@ -369,6 +371,10 @@ void VolumeFlyoutClose()
 bool TrayFlyoutIsOpen()
 {
     return g_tray_flyout_open;
+}
+void TaskbarChevronSetHover(bool hovered)
+{
+    g_chevron_hover = hovered;
 }
 void TrayFlyoutClose()
 {
@@ -851,6 +857,7 @@ void ResetAll()
     video::g_netpanel_open = false;
     video::g_volume_flyout_open = false;
     video::g_tray_flyout_open = false;
+    video::g_chevron_hover = false;
     core::MouseReaderStaleChecks(); // takes any "the screen changed" note of an earlier case
     core::resize = core::ResizeState{};
 }
@@ -1282,12 +1289,16 @@ void TestOldScreenSurfacesAreDismissed()
     EXPECT_FALSE(video::g_tray_flyout_open);
 
     // The way back is a relayout too (ux-2: the flyout opened during the
-    // trial stayed in the middle of the restored screen).
+    // trial stayed in the middle of the restored screen). The chevron that
+    // opened it moved away from under the pointer with the dock, and kept
+    // its hover highlight until the next mouse packet (seen live).
     video::g_tray_flyout_open = true;
+    video::g_chevron_hover = true;
     Advance(1000);
     LetTheTickersRun();
     EXPECT_EQ(g_fb_w, 1280u);
     EXPECT_FALSE(video::g_tray_flyout_open);
+    EXPECT_FALSE(video::g_chevron_hover);
 }
 
 // ux-3: the Settings window moves with the mode, the pointer does not. The
