@@ -5179,7 +5179,7 @@ void ProcessHandleLifetimeSelfTest()
     Expect(!ProcessReserveMmapRange(owner, mm::kPageSize, &second_mmap_base),
            "native automatic VM cursor cannot cross the PE32-safe arena");
 
-    // Process handles retain the 0x700..0x707 low-tag dispatch band while
+    // Process handles retain the 0x700..0x71F low-tag dispatch band while
     // carrying a non-zero generation in bits 12..30. Legacy slot-only and
     // PE32-negative values are malformed before any table access.
     Process::Win32ProcessHandleIdentity decoded_process{};

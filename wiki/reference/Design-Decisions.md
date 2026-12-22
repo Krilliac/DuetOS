@@ -17870,7 +17870,9 @@ Rejected:
 
 ### Foreign job assignment needs kCapDebug, including the caller's own child (2026-12-19, LG-win32-kernel-syscalls)
 
-`SysJobAssign` treats every process other than the caller as foreign and re-checks `kCapDebug` live, the same policy `SYS_PROCESS_TERMINATE` applies to children. So `CreateProcess(CREATE_SUSPENDED)` followed by `AssignProcessToJobObject(child)` fails for a process without `kCapDebug`. When the spawn `OutThread` copy-out faults, spawn returns -1 although the child already runs (possibly suspended) and the caller holds no handle to resume it; this matches the `OutProcess` branch and gives a sandboxed caller no new capability.
+Superseded in part (2026-12-21, a-win32-crt): `SYS_PROCESS_TERMINATE` now lets a creator terminate its own child without `kCapDebug` (see "Child process handles carry creator rights"). Job assignment keeps the debug gate, so it is deliberately stricter than terminate.
+
+`SysJobAssign` treats every process other than the caller as foreign and re-checks `kCapDebug` live, the same policy `SYS_PROCESS_TERMINATE` applied to children at the time. So `CreateProcess(CREATE_SUSPENDED)` followed by `AssignProcessToJobObject(child)` fails for a process without `kCapDebug`. When the spawn `OutThread` copy-out faults, spawn returns -1 although the child already runs (possibly suspended) and the caller holds no handle to resume it; this matches the `OutProcess` branch and gives a sandboxed caller no new capability.
 
 Rejected:
 - Exempting the caller's own children from the recheck: the job-terminate reach it would give over a child the caller can no longer manage diverges from the process-terminate policy.
@@ -18964,19 +18966,22 @@ Rejected:
 ### Child process handles carry creator rights (2026-12-21, a-win32-crt)
 
 `SYS_PROCESS_SPAWN_EX` returns the thread and process handles together and marks
-both table rows as belonging to the creator. That mark lets the creator wait on,
-query (exit status and times), terminate and resume its own child without
-`kCapDebug`, as long as the child's effective capabilities and ceiling are still
-a subset of the creator's (`ProcessMayControlChild`). Handles from
-`SYS_PROCESS_OPEN` / `SYS_THREAD_OPEN` never carry it, and memory access, thread
-context and job assignment keep the debug gate. Waiting needs no capability: it
-reveals only whether the process has exited.
+both table rows as belonging to the creator. That mark lets the creator terminate
+and resume its own child without `kCapDebug`, as long as the child's effective
+capabilities and ceiling are still a subset of the creator's
+(`ProcessMayControlChild`). Waiting and querying exit status, times and pids
+(information classes 0 and 4) need neither a capability nor the subset rule:
+they reveal only how the child ran, and the PEB address stays hidden. Handles
+from `SYS_PROCESS_OPEN` / `SYS_THREAD_OPEN` never carry the mark, and memory
+access, thread context and job assignment keep the debug gate.
 
 Rejected:
 - Requiring `kCapDebug` to use one's own child handle: ordinary launchers and
   installers do not hold it, so `CreateProcess` + wait + exit code would fail.
-- Letting the creator mark bypass the subset rule: a child elevated through the
-  broker after spawn would stay killable by a weaker parent.
+- Letting the creator mark bypass the subset rule for control: a child elevated
+  through the broker after spawn would stay killable by a weaker parent.
+- Applying the subset rule to exit status too: a launcher whose child was
+  elevated could wait for it but never learn how it ended.
 - Returning success when the handle table is full: the caller would get a
   running process it can never wait on, so the spawn fails before publication.
 - Failing `WaitForSingleObject` for every handle kind without a wait object:

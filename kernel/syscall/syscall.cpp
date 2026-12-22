@@ -1840,8 +1840,10 @@ void SyscallDispatch(arch::TrapFrame* frame)
             bool creator = false;
             target_ref.Reset(ProcessLookupWin32ProcessHandleRetained(caller, handle, &creator));
             target = target_ref.Get();
-            // A creator may read its child's exit status and times without
-            // kCapDebug; every other class and handle keeps the debug gate.
+            // A creator may always read its child's exit status and times,
+            // like the wait: no kCapDebug and no subset rule, so a child
+            // elevated after spawn still reports how it ended (the PEB address
+            // stays hidden). Every other class and handle keeps the debug gate.
             const bool creator_class =
                 creator && (info_class == kProcessBasicInformation || info_class == kProcessTimesClass);
             const bool has_debug = ProcessHasCap(caller, kCapDebug);
