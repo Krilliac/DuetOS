@@ -1,0 +1,665 @@
+#include "fs/quota_policy.h"
+
+#include "fs/quota_bridge.h"
+#include "fs/quota_hooks.h"
+
+#ifndef DUETOS_HOST_TEST
+#include "sched/sched.h"
+#endif
+
+namespace duetos::fs::quota
+{
+
+namespace
+{
+
+constexpr u32 kPolicyVolumeBase = 0x44510000u;
+// The engine wants a volume capacity; the volume's own free space is the real
+// ceiling, so these are only "far more than any volume holds".
+constexpr u64 kPolicyTotalBlocks = 1ull << 40;
+constexpr u64 kPolicyTotalInodes = 1ull << 32;
+
+struct Slot
+{
+    QuotaPolicyMount view;
+    bool mounted;
+    FsType fs_type;
+    u32 handle;
+};
+
+constinit Slot g_slots[kQuotaPolicyMaxMounts] = {};
+
+#ifndef DUETOS_HOST_TEST
+constinit sched::Mutex g_policy_lock{};
+struct PolicyGuard
+{
+    PolicyGuard() { sched::MutexLock(&g_policy_lock); }
+    ~PolicyGuard() { sched::MutexUnlock(&g_policy_lock); }
+    PolicyGuard(const PolicyGuard&) = delete;
+    PolicyGuard& operator=(const PolicyGuard&) = delete;
+};
+#else
+// Host tests drive the policy from one thread.
+struct PolicyGuard
+{
+    PolicyGuard() {}
+};
+#endif
+
+u32 TextLen(const char* s)
+{
+    u32 n = 0;
+    while (s[n] != '\0')
+    {
+        ++n;
+    }
+    return n;
+}
+
+bool SameText(const char* a, const char* b)
+{
+    u32 i = 0;
+    while (a[i] != '\0' && a[i] == b[i])
+    {
+        ++i;
+    }
+    return a[i] == b[i];
+}
+
+// A mount point the settings file can hold: absolute, fits, no whitespace.
+bool ValidPolicyMount(const char* mp)
+{
+    if (mp == nullptr || mp[0] != '/')
+    {
+        return false;
+    }
+    for (u32 i = 0; i < sizeof(QuotaPolicyMount::mount_point); ++i)
+    {
+        if (mp[i] == '\0')
+        {
+            return true;
+        }
+        if (mp[i] == ' ' || mp[i] == '\n' || mp[i] == '\r' || mp[i] == '\t')
+        {
+            return false;
+        }
+    }
+    return false;
+}
+
+Slot* FindSlot(const char* mp)
+{
+    for (Slot& s : g_slots)
+    {
+        if (s.view.mount_point[0] != '\0' && SameText(s.view.mount_point, mp))
+        {
+            return &s;
+        }
+    }
+    return nullptr;
+}
+
+Slot* FindOrAddSlot(const char* mp)
+{
+    if (Slot* s = FindSlot(mp))
+    {
+        return s;
+    }
+    for (Slot& s : g_slots)
+    {
+        if (s.view.mount_point[0] == '\0')
+        {
+            s = Slot{};
+            const u32 n = TextLen(mp);
+            for (u32 i = 0; i <= n; ++i)
+            {
+                s.view.mount_point[i] = mp[i];
+            }
+            return &s;
+        }
+    }
+    return nullptr;
+}
+
+// A slot with neither a mount nor settings holds nothing worth keeping.
+void DropIfIdle(Slot& s)
+{
+    if (!s.mounted && !s.view.configured)
+    {
+        s = Slot{};
+    }
+}
+
+bool Supported(FsType t)
+{
+    return t == FsType::RamVol || t == FsType::Fat32;
+}
+
+u32 VolumeIdOf(const Slot& s)
+{
+    return kPolicyVolumeBase + static_cast<u32>(&s - g_slots);
+}
+
+void SyncUsage(Slot& s)
+{
+    if (!s.view.attached)
+    {
+        return;
+    }
+    for (u32 i = 0; i < s.view.user_count; ++i)
+    {
+        QuotaPolicyUser& u = s.view.users[i];
+        QuotaEntry entry{};
+        if (QuotaQuery(s.view.volume_id, u.uid, &entry) == QuotaStatus::Ok)
+        {
+            u.blocks_used = entry.blocks_used;
+            u.inodes_used = entry.inodes_used;
+        }
+    }
+}
+
+bool ApplyLimit(const Slot& s, const QuotaPolicyUser& u)
+{
+    return QuotaSetLimit(s.view.volume_id, u.uid, u.block_soft, u.block_hard, u.inode_soft, u.inode_hard) ==
+           QuotaStatus::Ok;
+}
+
+QuotaPolicyStatus Attach(Slot& s)
+{
+    if (!s.view.configured || !s.mounted || s.view.attached)
+    {
+        return QuotaPolicyStatus::Ok;
+    }
+    if (!Supported(s.fs_type))
+    {
+        return QuotaPolicyStatus::Unsupported;
+    }
+    const u32 vid = VolumeIdOf(s);
+    if (QuotaInitVolume(vid, kPolicyTotalBlocks, kPolicyTotalInodes, kQuotaPolicyGraceTicks, kQuotaPolicyGraceTicks) !=
+        QuotaStatus::Ok)
+    {
+        return QuotaPolicyStatus::Full;
+    }
+    // A RamVol starts empty every boot and at every mount, so only a disk
+    // volume's saved usage describes files that still exist.
+    if (s.fs_type == FsType::Fat32)
+    {
+        for (u32 i = 0; i < s.view.user_count; ++i)
+        {
+            const QuotaPolicyUser& u = s.view.users[i];
+            // Charged before the limits go on, so a user already over still
+            // gets their usage back.
+            if (QuotaCharge(vid, u.uid, u.blocks_used, u.inodes_used, QuotaPolicyNow()) != QuotaStatus::Ok)
+            {
+                (void)QuotaRemoveVolume(vid);
+                return QuotaPolicyStatus::Full;
+            }
+        }
+    }
+    s.view.volume_id = vid;
+    for (u32 i = 0; i < s.view.user_count; ++i)
+    {
+        (void)ApplyLimit(s, s.view.users[i]);
+    }
+    // Bound last: nothing is charged against a volume without its limits.
+    if (QuotaBridgeRegisterMount(s.fs_type, s.handle, vid, kQuotaDefaultBlockSize, true, s.view.mount_point) !=
+        QuotaStatus::Ok)
+    {
+        (void)QuotaRemoveVolume(vid);
+        return QuotaPolicyStatus::Busy;
+    }
+    s.view.attached = true;
+    return QuotaPolicyStatus::Ok;
+}
+
+void Detach(Slot& s)
+{
+    if (!s.view.attached)
+    {
+        return;
+    }
+    SyncUsage(s);
+    (void)QuotaBridgeUnregisterVolume(s.view.volume_id);
+    (void)QuotaRemoveVolume(s.view.volume_id);
+    s.view.attached = false;
+}
+
+// ----- hooks ---------------------------------------------------------------
+
+// The enforced quota volume behind `target`, or kQuotaInvalidVolumeId.
+u32 HookVolume(const QuotaHookTarget& target, u32* out_block_size)
+{
+    // Kernel system-file writes (including the quota file itself) are never
+    // charged or refused.
+    if (QuotaBridgeMountCount() == 0u || (target.volume != nullptr && QuotaPolicySystemWrite(target.volume)))
+    {
+        return kQuotaInvalidVolumeId;
+    }
+    const FsType fs = (target.backend == QuotaHookBackend::Fat32) ? FsType::Fat32 : FsType::RamVol;
+    const u32 handle = (target.volume != nullptr) ? QuotaPolicyFat32Index(target.volume) : target.handle;
+    bool enforced = false;
+    const u32 vid = QuotaBridgeLookupVolumeId(fs, handle, out_block_size, &enforced);
+    return enforced ? vid : kQuotaInvalidVolumeId;
+}
+
+bool HookCharge(const QuotaHookTarget& target, u32 inodes, u64 old_bytes, u64 new_bytes, u32* out_uid)
+{
+    const u32 uid = QuotaPolicyCallerUid();
+    if (out_uid != nullptr)
+    {
+        *out_uid = uid;
+    }
+    u32 bs = 0u;
+    const u32 vid = HookVolume(target, &bs);
+    if (vid == kQuotaInvalidVolumeId)
+    {
+        return true;
+    }
+    const u64 before = QuotaBytesToBlocks(old_bytes, bs);
+    const u64 after = QuotaBytesToBlocks(new_bytes, bs);
+    const u64 blocks = (after > before) ? after - before : 0ull;
+    if (blocks == 0ull && inodes == 0u)
+    {
+        return true;
+    }
+    return QuotaCharge(vid, uid, blocks, inodes, QuotaPolicyNow()) == QuotaStatus::Ok;
+}
+
+void HookRelease(const QuotaHookTarget& target, u32 uid, u32 inodes, u64 old_bytes, u64 new_bytes)
+{
+    u32 bs = 0u;
+    const u32 vid = HookVolume(target, &bs);
+    if (vid == kQuotaInvalidVolumeId)
+    {
+        return;
+    }
+    if (uid == kQuotaCallerUid)
+    {
+        uid = QuotaPolicyCallerUid();
+    }
+    QuotaEntry entry{};
+    if (QuotaQuery(vid, uid, &entry) != QuotaStatus::Ok)
+    {
+        return;
+    }
+    const u64 before = QuotaBytesToBlocks(old_bytes, bs);
+    const u64 after = QuotaBytesToBlocks(new_bytes, bs);
+    u64 blocks = (before > after) ? before - after : 0ull;
+    // Capped: a file that predates the quota was never charged, and the engine
+    // refuses the whole refund on underflow.
+    blocks = (blocks < entry.blocks_used) ? blocks : entry.blocks_used;
+    const u64 files = (inodes < entry.inodes_used) ? inodes : entry.inodes_used;
+    (void)QuotaRelease(vid, uid, blocks, files);
+}
+
+constexpr QuotaHookTable kHookTable = {&HookCharge, &HookRelease};
+
+// ----- text format ---------------------------------------------------------
+
+struct TextOut
+{
+    char* dst;
+    u32 cap;
+    u32 len;
+    bool overflow;
+
+    void Ch(char c)
+    {
+        if (len < cap)
+        {
+            dst[len++] = c;
+        }
+        else
+        {
+            overflow = true;
+        }
+    }
+    void Str(const char* s)
+    {
+        while (*s != '\0')
+        {
+            Ch(*s++);
+        }
+    }
+    void Num(u64 v)
+    {
+        char digits[20];
+        u32 n = 0;
+        do
+        {
+            digits[n++] = static_cast<char>('0' + static_cast<u32>(v % 10ull));
+            v /= 10ull;
+        } while (v != 0ull);
+        Ch(' ');
+        while (n != 0u)
+        {
+            Ch(digits[--n]);
+        }
+    }
+};
+
+// " <decimal>" at text[*pos]. Refuses a missing digit and u64 overflow.
+bool ReadNum(const char* text, u32 len, u32* pos, u64* out)
+{
+    u32 p = *pos;
+    if (p >= len || text[p] != ' ')
+    {
+        return false;
+    }
+    ++p;
+    u64 v = 0;
+    bool any = false;
+    while (p < len && text[p] >= '0' && text[p] <= '9')
+    {
+        const u64 d = static_cast<u64>(text[p] - '0');
+        if (v > (~0ull - d) / 10ull)
+        {
+            return false;
+        }
+        v = v * 10ull + d;
+        any = true;
+        ++p;
+    }
+    *pos = p;
+    *out = v;
+    return any;
+}
+
+// Walk the settings text; with `apply` false only validate it.
+bool WalkText(const char* text, u32 len, bool apply)
+{
+    static constexpr char kMagic[] = "DQ1\n";
+    constexpr u32 kMagicLen = sizeof(kMagic) - 1u;
+    if (text == nullptr || len < kMagicLen)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < kMagicLen; ++i)
+    {
+        if (text[i] != kMagic[i])
+        {
+            return false;
+        }
+    }
+    u32 pos = kMagicLen;
+    u32 mounts = 0;
+    u32 users = 0;
+    Slot* slot = nullptr;
+    while (pos < len)
+    {
+        const char tag = text[pos++];
+        if (tag == 'v')
+        {
+            char mp[sizeof(QuotaPolicyMount::mount_point)] = {};
+            if (pos >= len || text[pos++] != ' ')
+            {
+                return false;
+            }
+            u32 n = 0;
+            while (pos < len && text[pos] != '\n' && n + 1u < sizeof(mp))
+            {
+                mp[n++] = text[pos++];
+            }
+            if (!ValidPolicyMount(mp) || ++mounts > kQuotaPolicyMaxMounts)
+            {
+                return false;
+            }
+            users = 0;
+            if (apply)
+            {
+                slot = FindOrAddSlot(mp);
+                if (slot != nullptr)
+                {
+                    slot->view.configured = true;
+                    slot->view.user_count = 0;
+                }
+            }
+        }
+        else if (tag == 'u')
+        {
+            u64 f[7] = {};
+            for (u64& v : f)
+            {
+                if (!ReadNum(text, len, &pos, &v))
+                {
+                    return false;
+                }
+            }
+            const bool soft_over_hard = (f[2] != 0 && f[1] > f[2]) || (f[4] != 0 && f[3] > f[4]);
+            if (mounts == 0u || ++users > kQuotaPolicyMaxUsers || f[0] >= kQuotaCallerUid || soft_over_hard)
+            {
+                return false;
+            }
+            if (apply && slot != nullptr)
+            {
+                QuotaPolicyUser& u = slot->view.users[slot->view.user_count++];
+                u = {static_cast<u32>(f[0]), f[1], f[2], f[3], f[4], f[5], f[6]};
+            }
+        }
+        else
+        {
+            return false;
+        }
+        if (pos >= len || text[pos++] != '\n')
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+void QuotaPolicyInit()
+{
+    g_quota_hooks = &kHookTable;
+}
+
+QuotaPolicyStatus QuotaPolicyEnable(const char* mount_point)
+{
+    if (!ValidPolicyMount(mount_point))
+    {
+        return QuotaPolicyStatus::BadArg;
+    }
+    QuotaPolicyInit();
+    PolicyGuard guard;
+    Slot* s = FindOrAddSlot(mount_point);
+    if (s == nullptr)
+    {
+        return QuotaPolicyStatus::Full;
+    }
+    const bool was_configured = s->view.configured;
+    s->view.configured = true;
+    const QuotaPolicyStatus st = Attach(*s);
+    if (st != QuotaPolicyStatus::Ok && !was_configured)
+    {
+        s->view.configured = false;
+        DropIfIdle(*s);
+    }
+    return st;
+}
+
+QuotaPolicyStatus QuotaPolicyDisable(const char* mount_point)
+{
+    PolicyGuard guard;
+    Slot* s = (mount_point != nullptr) ? FindSlot(mount_point) : nullptr;
+    if (s == nullptr || !s->view.configured)
+    {
+        return QuotaPolicyStatus::NotEnabled;
+    }
+    Detach(*s);
+    s->view.configured = false;
+    s->view.user_count = 0;
+    DropIfIdle(*s);
+    return QuotaPolicyStatus::Ok;
+}
+
+QuotaPolicyStatus QuotaPolicySetLimit(const char* mount_point, u32 uid, u64 soft_bytes, u64 hard_bytes, u64 inode_soft,
+                                      u64 inode_hard)
+{
+    const u64 soft = QuotaBytesToBlocks(soft_bytes, kQuotaDefaultBlockSize);
+    const u64 hard = QuotaBytesToBlocks(hard_bytes, kQuotaDefaultBlockSize);
+    if (uid == kQuotaCallerUid || (hard != 0 && soft > hard) || (inode_hard != 0 && inode_soft > inode_hard))
+    {
+        return QuotaPolicyStatus::BadArg;
+    }
+    PolicyGuard guard;
+    Slot* s = (mount_point != nullptr) ? FindSlot(mount_point) : nullptr;
+    if (s == nullptr || !s->view.configured)
+    {
+        return QuotaPolicyStatus::NotEnabled;
+    }
+    QuotaPolicyUser* user = nullptr;
+    for (u32 i = 0; i < s->view.user_count; ++i)
+    {
+        if (s->view.users[i].uid == uid)
+        {
+            user = &s->view.users[i];
+        }
+    }
+    if (user == nullptr)
+    {
+        if (s->view.user_count >= kQuotaPolicyMaxUsers)
+        {
+            return QuotaPolicyStatus::Full;
+        }
+        user = &s->view.users[s->view.user_count++];
+        *user = QuotaPolicyUser{};
+        user->uid = uid;
+    }
+    user->block_soft = soft;
+    user->block_hard = hard;
+    user->inode_soft = inode_soft;
+    user->inode_hard = inode_hard;
+    if (s->view.attached && !ApplyLimit(*s, *user))
+    {
+        return QuotaPolicyStatus::Full;
+    }
+    return QuotaPolicyStatus::Ok;
+}
+
+void QuotaPolicyOnMount(const char* mount_point, FsType fs_type, u32 block_handle)
+{
+    if (!ValidPolicyMount(mount_point))
+    {
+        return;
+    }
+    PolicyGuard guard;
+    Slot* s = FindOrAddSlot(mount_point);
+    if (s == nullptr)
+    {
+        return;
+    }
+    s->mounted = true;
+    s->fs_type = fs_type;
+    s->handle = block_handle;
+    (void)Attach(*s);
+}
+
+void QuotaPolicyOnUmount(const char* mount_point)
+{
+    PolicyGuard guard;
+    Slot* s = (mount_point != nullptr) ? FindSlot(mount_point) : nullptr;
+    if (s == nullptr)
+    {
+        return;
+    }
+    Detach(*s);
+    s->mounted = false;
+    DropIfIdle(*s);
+}
+
+bool QuotaPolicyGet(u32 index, QuotaPolicyMount* out)
+{
+    if (out == nullptr)
+    {
+        return false;
+    }
+    PolicyGuard guard;
+    for (Slot& s : g_slots)
+    {
+        if (s.view.mount_point[0] == '\0' || !s.view.configured)
+        {
+            continue;
+        }
+        if (index == 0u)
+        {
+            SyncUsage(s);
+            *out = s.view;
+            return true;
+        }
+        --index;
+    }
+    return false;
+}
+
+u32 QuotaPolicySerialize(char* out, u32 cap)
+{
+    if (out == nullptr)
+    {
+        return 0;
+    }
+    PolicyGuard guard;
+    TextOut w{out, cap, 0, false};
+    w.Str("DQ1\n");
+    for (Slot& s : g_slots)
+    {
+        if (s.view.mount_point[0] == '\0' || !s.view.configured)
+        {
+            continue;
+        }
+        SyncUsage(s);
+        w.Str("v ");
+        w.Str(s.view.mount_point);
+        w.Ch('\n');
+        for (u32 i = 0; i < s.view.user_count; ++i)
+        {
+            const QuotaPolicyUser& u = s.view.users[i];
+            w.Ch('u');
+            w.Num(u.uid);
+            w.Num(u.block_soft);
+            w.Num(u.block_hard);
+            w.Num(u.inode_soft);
+            w.Num(u.inode_hard);
+            w.Num(u.blocks_used);
+            w.Num(u.inodes_used);
+            w.Ch('\n');
+        }
+    }
+    return w.overflow ? 0u : w.len;
+}
+
+bool QuotaPolicyParse(const char* text, u32 len)
+{
+    QuotaPolicyInit();
+    PolicyGuard guard;
+    if (!WalkText(text, len, false))
+    {
+        return false;
+    }
+    for (Slot& s : g_slots)
+    {
+        Detach(s);
+        s.view.configured = false;
+        s.view.user_count = 0;
+        DropIfIdle(s);
+    }
+    (void)WalkText(text, len, true);
+    for (Slot& s : g_slots)
+    {
+        (void)Attach(s);
+    }
+    return true;
+}
+
+void QuotaPolicyResetAll()
+{
+    PolicyGuard guard;
+    for (Slot& s : g_slots)
+    {
+        Detach(s);
+        s = Slot{};
+    }
+}
+
+} // namespace duetos::fs::quota

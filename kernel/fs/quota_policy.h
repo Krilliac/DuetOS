@@ -1,0 +1,120 @@
+#pragma once
+
+#include "fs/mount.h"
+#include "fs/quota.h"
+#include "util/types.h"
+
+/*
+ * DuetOS - which mounts have disk quotas, and the limits on them.
+ *
+ * The quota engine (`fs/quota.h`) and the mount binding table
+ * (`fs/quota_bridge.h`) live only as long as the boot. This module keeps
+ * the administrator's settings, keyed by mount point (stable across boots,
+ * unlike a block handle), binds them to the volume when that mount point is
+ * mounted, and saves them with each limited user's usage to
+ * `/QUOTA.DAT` on the system volume.
+ *
+ * Default off: a mount has no quota until `QuotaPolicyEnable` names it.
+ *
+ * Supported volumes: RamVol and FAT32. Their mutators refund on delete
+ * (fs/quota_hooks.h); on other backends usage would only ever grow, so
+ * `QuotaPolicyEnable` refuses them.
+ *
+ * GAP: DuetFS volumes cannot have a quota - revisit when its create and
+ * unlink paths call the quota hooks.
+ * GAP: FAT32 and RamVol files carry no owner the whole system agrees on, so a
+ * refund goes to whoever deletes (RamVol: the creator), capped at what that
+ * user has charged. Files written before a quota was enabled are not
+ * counted - revisit with a filesystem that stores owners.
+ * GAP: in-kernel desktop apps write FAT32 directly and are not charged
+ * blocks - revisit when they go through the VFS write path.
+ *
+ * Context: task context only (a sleeping mutex guards the table).
+ */
+
+namespace duetos::fs::quota
+{
+
+inline constexpr u32 kQuotaPolicyMaxMounts = kMaxMounts;
+inline constexpr u32 kQuotaPolicyMaxUsers = 8u;
+inline constexpr u64 kQuotaPolicyGraceTicks = 7ull * 24ull * 3600ull * 100ull; ///< 7 days at 100 Hz
+/// Big enough for `QuotaPolicySerialize` with every slot full.
+inline constexpr u32 kQuotaPolicyTextCap = 16384u;
+
+enum class QuotaPolicyStatus : u8
+{
+    Ok,
+    BadArg,
+    Unsupported, ///< the mounted filesystem cannot account refunds
+    NotEnabled,
+    Full,
+    Busy, ///< the volume already has a quota through another mount point
+};
+
+struct QuotaPolicyUser
+{
+    u32 uid;
+    u64 block_soft;
+    u64 block_hard;
+    u64 inode_soft;
+    u64 inode_hard;
+    u64 blocks_used; ///< as of the last serialize / detach
+    u64 inodes_used;
+};
+
+struct QuotaPolicyMount
+{
+    char mount_point[64];
+    bool configured; ///< the administrator enabled a quota here
+    bool attached;   ///< and it is enforced on a mounted volume now
+    u32 volume_id;   ///< engine id while attached
+    u32 user_count;
+    QuotaPolicyUser users[kQuotaPolicyMaxUsers];
+};
+
+/// Install the hook table (fs/quota_hooks.h). Idempotent.
+void QuotaPolicyInit();
+
+/// Enable a quota on `mount_point`, now if it is mounted and otherwise when it
+/// is next mounted.
+QuotaPolicyStatus QuotaPolicyEnable(const char* mount_point);
+
+/// Stop enforcing and forget the settings for `mount_point`.
+QuotaPolicyStatus QuotaPolicyDisable(const char* mount_point);
+
+/// Set `uid`'s limits in bytes and files on an enabled mount. 0 = no limit.
+QuotaPolicyStatus QuotaPolicySetLimit(const char* mount_point, u32 uid, u64 soft_bytes, u64 hard_bytes, u64 inode_soft,
+                                      u64 inode_hard);
+
+/// The mount registry reports every mount and unmount here.
+void QuotaPolicyOnMount(const char* mount_point, FsType fs_type, u32 block_handle);
+void QuotaPolicyOnUmount(const char* mount_point);
+
+/// Copy the `index`-th configured mount, usage refreshed. False past the end.
+bool QuotaPolicyGet(u32 index, QuotaPolicyMount* out);
+
+/// Write the settings and usage as text. Returns the length, 0 if `cap` is
+/// too small.
+u32 QuotaPolicySerialize(char* out, u32 cap);
+
+/// Replace the settings with `text` and attach to what is mounted. A
+/// malformed file changes nothing and returns false.
+bool QuotaPolicyParse(const char* text, u32 len);
+
+/// Detach and forget everything (test isolation).
+void QuotaPolicyResetAll();
+
+/// Read `/QUOTA.DAT` from the system volume, then keep it up to date.
+void QuotaPolicyLoad();
+
+/// Write `/QUOTA.DAT` now. False when there is no system volume or the write
+/// failed.
+bool QuotaPolicySave();
+
+// Kernel services the policy needs; a host test supplies its own.
+u32 QuotaPolicyCallerUid();
+u64 QuotaPolicyNow();
+u32 QuotaPolicyFat32Index(const void* volume);
+bool QuotaPolicySystemWrite(const void* volume);
+
+} // namespace duetos::fs::quota

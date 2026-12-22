@@ -11561,3 +11561,21 @@ if(NOT MSVC)
             -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
     endforeach()
 endif()
+
+# LG-13: disk quotas applied by the mount registry (fs/quota_policy.cpp), with
+# the mount / unmount bodies sliced from fs/mount.cpp.
+add_host_test(quota_mount_policy)
+target_compile_definitions(test_quota_mount_policy PRIVATE DUETOS_HOST_TEST=1)
+# The sliced mount.cpp narrows StrLen to u32 as the kernel build allows.
+target_compile_options(test_quota_mount_policy PRIVATE $<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wno-shorten-64-to-32>)
+target_sources(
+    test_quota_mount_policy
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy.cpp"
+)
+host_kernel_function(quota_mount_policy fs/mount.cpp "void StrCopyCapped" qmp_str_copy_capped)
+host_kernel_function(quota_mount_policy fs/mount.cpp "bool ValidMountPoint" qmp_valid_mount_point)
+host_kernel_function(quota_mount_policy fs/mount.cpp "MountId MountPinnedImpl" qmp_mount_pinned_impl)
+host_kernel_function(quota_mount_policy fs/mount.cpp "bool VfsUmount" qmp_vfs_umount)
