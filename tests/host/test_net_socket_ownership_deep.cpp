@@ -543,6 +543,12 @@ void TestConnectRefusesAReplacedListener(Loop kind, bool replacement_listens)
     CHECK(LivePipes() == 0);
 }
 
+// Charge 0 is the kernel's, exempt from the cap and the reserve, so a caller
+// has to name the owner of a pair: there is no default.
+template <typename T>
+concept OwnerlessSocketPair = requires(T type, i32* end) { SocketPairUnix(type, end, end); };
+static_assert(!OwnerlessSocketPair<u16>);
+
 // socketpair() obeys the same cap, and a refused pair leaves nothing behind.
 void TestSocketPairIsCharged()
 {
