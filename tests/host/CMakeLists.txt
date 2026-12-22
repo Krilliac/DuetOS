@@ -12061,3 +12061,19 @@ target_compile_definitions(test_pe32_cxx_frame PRIVATE DUETOS_HOST_TEST=1)
 
 # fx-dll-base: the shared DLL base picker (kernel/loader/dll_base_picker.h).
 add_host_test(dll_base_picker)
+
+# s-dirfd-owner: a directory descriptor's KFile works on the process that
+# opened it (dirfd_owner_rig.h). The syscall tests include the whole
+# production file; gc-sections drops the parts of it they do not reach.
+function(add_dirfd_owner_test name)
+    add_host_test(${name})
+    target_sources(test_${name} PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kfile.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kobject.cpp")
+    target_compile_options(test_${name} PRIVATE -ffunction-sections -fdata-sections -Wno-conversion
+        -Wno-sign-conversion)
+    target_link_options(test_${name} PRIVATE "-Wl,--gc-sections")
+endfunction()
+if(NOT MSVC)
+    add_dirfd_owner_test(linux_scm_rights_dirfd)
+endif()
