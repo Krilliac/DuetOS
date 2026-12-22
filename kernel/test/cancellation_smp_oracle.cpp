@@ -718,6 +718,18 @@ void StdinReader(void* argument)
     Store(&race->reader_done, 1);
 }
 
+// The blocked-task snapshot leaves keyboard readers out, so look at the queue.
+bool WaitForStdinReader(core::Process* process)
+{
+    for (u64 waited = 0; waited < kControlWaitTicks; ++waited)
+    {
+        if (__atomic_load_n(&process->stdin_ring.waiters.head, __ATOMIC_ACQUIRE) != nullptr)
+            return true;
+        sched::SchedSleepTicks(1);
+    }
+    return false;
+}
+
 // A process that waits for a key must die when it is killed, without a key.
 bool RunStdinKill(u32 cpu_count)
 {
@@ -730,7 +742,7 @@ bool RunStdinKill(u32 cpu_count)
     bool affinity = false;
     const sched::TaskCreateResult reader =
         CreateUserPinned(&StdinReader, &g_stdin_race, "cancel-stdin-read", process, 1u % cpu_count, &affinity);
-    const bool blocked = reader.created && affinity && WaitForTaskBlocked(reader.tid);
+    const bool blocked = reader.created && affinity && WaitForStdinReader(process);
     const u64 killed = sched::SchedKillByProcess(process);
     const bool woken = WaitForAtLeast(&g_stdin_race.reader_done, 1, kKillTicks);
     if (!blocked || killed != 1)
