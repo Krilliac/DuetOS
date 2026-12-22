@@ -75,7 +75,7 @@ u64 Reverse(u64 x)
 
 // Every value the kernel's Block names for one multiplication, in the order of its Scratch struct.
 constexpr u32 kIntermediates = 14;
-constexpr const char* kNames[kIntermediates] = {"hi",     "lo",      "hi_rev", "lo_rev", "ll", "hh", "mid",
+constexpr const char* kNames[kIntermediates] = {"hi",     "lo",     "hi_rev",  "lo_rev", "ll", "hh", "mid",
                                                 "ll_rev", "hh_rev", "mid_rev", "v0",     "v1", "v2", "v3"};
 struct Product
 {
@@ -128,8 +128,7 @@ int main()
     const u64 hHi = LoadBe64(g_key);
     const u64 hLo = LoadBe64(g_key + 8);
     const Product first = Multiply(LoadBe64(g_data), LoadBe64(g_data + 8), hHi, hLo);
-    const Product block =
-        Multiply(first.yHi ^ LoadBe64(g_data + 16), first.yLo ^ LoadBe64(g_data + 24), hHi, hLo);
+    const Product block = Multiply(first.yHi ^ LoadBe64(g_data + 16), first.yLo ^ LoadBe64(g_data + 24), hHi, hLo);
 
     // The reference must agree with the kernel on the result, or the values searched for mean nothing.
     const Product last = Multiply(block.yHi, block.yLo ^ (sizeof(g_data) * 8), hHi, hLo);
