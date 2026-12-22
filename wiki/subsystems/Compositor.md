@@ -412,7 +412,7 @@ chrome (not type) scales by ≈ 0.53.
 | `taskbar_inset` | 12 | 0 | gap from the screen edge when island |
 | `accent_peer` | `#ffc046` | 0 | second accent — "Win32 PE peer" amber |
 | `aurora_wallpaper` | true | false | six-layer backdrop instead of the flat painter |
-| `glass_alpha` | 148 | 0 | window body / title-bar composite alpha |
+| `glass_alpha` | 148 | 0 | glass alpha of the title bar and of a body without a content painter |
 
 All of them ride `ThemeTactilityEffective()`, so `tactility=off` on the
 cmdline (or `tactility off` at the shell) still yields genuinely flat
@@ -434,11 +434,21 @@ chrome for the debug / screenshot workflow.
 - **Sheen hairline.** 1-px white line on the very top edge, fading to
   nothing at both ends, approximated with 16 constant-alpha segments.
 - **Glass body.** With `glass_alpha` set, the title bar of every window
-  and the body of a window **without** a content painter are frosted:
-  one `FramebufferApplyBackdropBlur` pass tinted with the client colour
-  (or the pre-blurred wallpaper on the Aero themes), so the wallpaper
-  and lower windows read through as a soft glow. The title bar runs
-  denser than the body (`a + (255-a)/3`) so a 13-px title still reads.
+  and the body of a window **without** a content painter are frosted,
+  each in its own way, so the wallpaper and lower windows read through
+  as a soft glow:
+  - body: `FramebufferApplyBackdropBlur` with radius 4 and one pass,
+    tinted with the client colour at `glass_alpha`;
+  - title bar: radius 5 and two passes, tinted with the lightened
+    desktop colour (`LightenRgb(desktop_bg, 10)`, not a per-role hue)
+    at the denser `a + (255-a)/3`, so a 13-px title still reads.
+
+  On the Aero themes the shell's glass mode decides instead:
+  `Preblurred` blits the pre-blurred wallpaper under the Aero tint
+  (window colour for the body, title-bar colour for the bar) when one
+  is cached and falls back to the live blur when not, and
+  `Solid` paints both opaque, the body as a flat fill and the title bar
+  as a gradient.
   A window **with** a content painter (`content_fn`, every kernel app)
   gets a solid `colour_client` body on every theme, rounded by
   `FramebufferFillRoundRect`: a painter need not cover the client area
@@ -693,10 +703,14 @@ Two properties keep it honest:
 - **Relative to the surface.** The framebuffer has no per-pixel alpha
   and `FramebufferDrawString` stamps an opaque cell behind every
   glyph, so a zebra row cannot be a live blend. `AppPaletteFor(body)`
-  resolves every token against the app's own client fill — and, when
-  the theme publishes `glass_alpha`, first flattens that fill over
-  `desktop_bg` so the app's opaque interior seams into its own glass
-  chrome instead of stamping a darker patch inside it. The ink ramp
+  resolves every token against the app's own client fill as it is.
+  The body of an app window is that same solid colour on every theme,
+  so a panel an app fills with `body` (or with
+  `ResolveAppThemeSurface(...).bg`, `apps/settings.h`) meets the window
+  body without a seam; `tests/host/test_app_surface_solid_body.cpp`
+  pins this for every theme and window role. Neither function blends
+  the fill over `desktop_bg` any more: that was right only while the
+  body itself was blended. The ink ramp
   inverts when the surface is light (Notes' cream paper, the whole
   DuetLight family).
 
