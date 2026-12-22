@@ -295,8 +295,13 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
 
 ### Intel iGPU command submission (GGTT batch + 2D BLT)
 
-- **Today (re-derived 2026-12-19):** the RCS ring at MMIO 0x2000 is
-  programmed and the boot self-test verifies `MI_STORE_DWORD_IMM` read-back.
+- **Today (re-derived 2026-12-21):** the RCS ring at MMIO 0x2000 is
+  programmed through the GGTT and the boot self-test verifies
+  `MI_STORE_DWORD_IMM` read-back; the `intel_ring_live` host test runs it all
+  against a fake GT. The fills are queued on the RCS; Linux (v6.12
+  `i915_cmd_parser.c`) accepts 2D commands on the blitter ring only, so on a
+  real part expect the BLT probe to fail and fills to stay on the CPU until
+  they move to the BCS (slice 4).
   Forcewake (`intel_forcewake`), the GGTT manager (`intel_ggtt`, `GgttMap*`),
   batch/PIPE_CONTROL and `XY_COLOR_BLT`/`XY_SRC_COPY_BLT` encoders
   (`intel_gpu_cmds`) and GMBUS EDID (`intel_display`) are in tree, all

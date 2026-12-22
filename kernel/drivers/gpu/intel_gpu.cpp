@@ -168,6 +168,14 @@ void Mmio32Write(const GpuInfo& g, u64 offset, u32 value)
     IntelReg32Write(g, offset, value);
 }
 
+// True when the engine has executed everything up to byte offset `tail`.
+// RING_HEAD counts its wraps above the offset, so the raw values stop matching
+// after the first trip around the ring. All ones is a GPU that is gone.
+bool RingHeadReached(u32 head, u32 tail)
+{
+    return head != 0xFFFFFFFFu && (head & kIntelRingHeadAddrMask) == tail;
+}
+
 // Request STOP_RING via masked RING_MI_MODE, wait for MODE_IDLE, then clear
 // RCS_CTL and confirm readback. Returns true ONLY when the engine explicitly
 // confirmed MODE_IDLE and RCS_CTL.ENABLE == 0 (rejecting 0xFFFFFFFF dead decode).
@@ -340,7 +348,7 @@ bool QueueColorBlt(const GpuInfo& g, u64 dst_va, const BltSurfaceDescriptor& sur
 
     const u32 cur_head = Mmio32(g, kIntelRcsHead);
     const u32 cur_tail = Mmio32(g, kIntelRcsTail);
-    if (cur_head != cur_tail || cur_tail >= kIntelRingBytes || (cur_tail & 3u) != 0)
+    if (!RingHeadReached(cur_head, cur_tail) || cur_tail >= kIntelRingBytes || (cur_tail & 3u) != 0)
         return false;
 
     const IntelBltKind blt_kind = IntelSelectBltKind(g.device_id);
@@ -397,7 +405,7 @@ bool PollColorBlt(const GpuInfo& g, u32 new_tail)
     const u64 start_ns = ::duetos::time::MonotonicNs();
     for (u32 iter = 0; iter < kIterCap; ++iter)
     {
-        if (Mmio32(g, kIntelRcsHead) == new_tail)
+        if (RingHeadReached(Mmio32(g, kIntelRcsHead), new_tail))
             return true;
         CpuPause();
         if (start_ns != 0)
@@ -751,7 +759,7 @@ void Probe(GpuInfo& g)
     for (u32 iter = 0; iter < kIterCap; ++iter)
     {
         head = Mmio32(g, kIntelRcsHead);
-        if (head == kSubmitBytes)
+        if (RingHeadReached(head, kSubmitBytes))
         {
             ring_live = true;
             break;
@@ -858,7 +866,7 @@ u32 IntelRcsStoreImmProbe(u32 value)
     bool engine_advanced = false;
     for (u32 iter = 0; iter < kIterCap; ++iter)
     {
-        if (Mmio32(*g_intel_info, kIntelRcsHead) == new_tail)
+        if (RingHeadReached(Mmio32(*g_intel_info, kIntelRcsHead), new_tail))
         {
             engine_advanced = true;
             break;
@@ -947,7 +955,7 @@ u32 IntelBatchExecProbe(u32 cookie)
     bool advanced = false;
     for (u32 iter = 0; iter < kIterCap; ++iter)
     {
-        if (Mmio32(g, kIntelRcsHead) == new_tail)
+        if (RingHeadReached(Mmio32(g, kIntelRcsHead), new_tail))
         {
             advanced = true;
             break;
@@ -983,7 +991,10 @@ u32 IntelBltColorFillProbe(u32 argb)
     // Escalation rung 4: the first ACCELERATED workload. GGTT-map an
     // OFFSCREEN 32-bpp page, XY_COLOR_BLT a solid colour into it, flush,
     // and read pixel[0] back over the CPU mapping. Never touches the
-    // live framebuffer (the safe pre-scanout proof). 0xFFFFFFFF on
+    // live framebuffer (the safe pre-scanout proof).
+    // GAP: 2D commands belong on the blitter ring; the render ring may refuse
+    // them, and fills then stay on the CPU - revisit with the BCS ring
+    // (Roadmap, Intel iGPU command submission, slice 4). 0xFFFFFFFF on
     // not-ready / failure. Gated; real-HW only.
     if (!g_brought_up || g_intel_info == nullptr || g_rcs_ring.virt == nullptr || !GgttReady())
         return 0xFFFFFFFFu;
@@ -1050,7 +1061,7 @@ u32 IntelBltColorFillProbe(u32 argb)
     bool advanced = false;
     for (u32 iter = 0; iter < kIterCap; ++iter)
     {
-        if (Mmio32(g, kIntelRcsHead) == new_tail)
+        if (RingHeadReached(Mmio32(g, kIntelRcsHead), new_tail))
         {
             advanced = true;
             break;

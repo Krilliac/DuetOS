@@ -125,6 +125,7 @@ inline constexpr u64 kIntelRcsStart = 0x2038; // RCS_START (GGTT address)
 inline constexpr u64 kIntelRcsCtl = 0x203C;   // RCS_CTL
 inline constexpr u32 kIntelRingEnable = 1u << 0;
 inline constexpr u32 kIntelRingLengthMask = 0x1FF000u;
+inline constexpr u32 kIntelRingHeadAddrMask = 0x001FFFFCu; // RCS_HEAD offset; bits 31:21 count the wraps
 
 // RCS RING_MI_MODE (ring base 0x2000 + 0x9C). STOP_RING (bit 8) parks
 // the command streamer; it must be cleared (un-stopped) before the

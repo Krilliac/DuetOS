@@ -366,7 +366,9 @@ Each tier-1 vendor now has a dedicated driver TU under
   probe fires with the last-seen `RCS_HEAD`, the buffer is freed,
   and one `KLOG_WARN` summarises the failure. Every path that gives
   the ring up (this one, a probe timeout, a store that never lands)
-  releases render and GT forcewake, so the GT can enter RC6. The
+  releases render and GT forcewake, so the GT can enter RC6.
+  `RCS_HEAD` carries a wrap count in bits 31:21, so every comparison with
+  `RCS_TAIL` goes through `RingHeadReached`. The
   `intel_ring_live` host test drives all of this against a fake GT;
   no real Intel GPU has run it.
   **`IntelRcsStoreImmProbe`** then appends one `MI_STORE_DWORD_IMM`

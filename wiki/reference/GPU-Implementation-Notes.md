@@ -132,8 +132,9 @@ sequence is unproven on metal.
 The cheapest accelerated workload (far simpler than the 3D pipe):
 move GDI `FillRect`/`BitBlt` and the compositor's solid fills onto the
 **BLT engine**. Present on Gen9–Gen12 (removed only at Xe-HP+/DG2).
-Submit on the **BCS ring (0x22000)** to keep RCS free, or on RCS — the
-parser routes by client (2D client = 0x2).
+Submit on the **BCS ring (0x22000)**. Linux v6.12 `i915_cmd_parser.c` accepts
+the 2D client (0x2) on the blitter ring and calls it abnormal on the render
+ring. The driver still queues its fills on the RCS (Roadmap, slice 4).
 
 - **XY_COLOR_BLT (solid fill):** `DW0 = (2<<29)|(0x50<<22)|writemask|
   (len-2)` (32bpp ARGB writemask = `(3<<20)`); `BR13 = solid(1<<31) |
