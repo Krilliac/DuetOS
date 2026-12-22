@@ -42,6 +42,13 @@ enum class I2cControllerSite : u8
     Mmio = 2, // register block given by _CRS, for the known DesignWare ids
 };
 
+/// The driver maps a memory-mapped controller as one 4 KiB page. On every listed
+/// part the registers start a page, so any other base is a firmware error.
+constexpr bool I2cMmioBaseUsable(u32 base)
+{
+    return (base & 0xFFFu) == 0u;
+}
+
 struct I2cControllerRef
 {
     char path[64] = {};

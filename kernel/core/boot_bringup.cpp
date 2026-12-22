@@ -2870,8 +2870,8 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::drivers::input::touchpad::TouchpadSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::input::touchpad::TouchpadHidSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::input::touchpad::TouchpadPtpSelfTest());
-    // Built-in touchpads on an I2C bus. Touches no I2C controller unless ACPI
-    // names such a device.
+    // Built-in touchpads on an I2C bus. Unless ACPI names such a device, no I2C
+    // transfer is made and no controller register is written.
     duetos::drivers::input::I2cHidTouchpadInit(duetos::core::FindBootCmdline(0));
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::UsbClassDescriptorSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::BtusbSelfTest());

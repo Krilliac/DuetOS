@@ -296,8 +296,13 @@ bool LocateInMemory(const char* controller, I2cControllerRef* out)
         !acpi::AmlParseCrsMemory32Fixed(crs.bytes, crs.len, &out->mmio_base, &out->mmio_size))
         return false;
     // The register block is 256 bytes, and 4 KiB on every listed part.
-    if (out->mmio_size < 0x100u || (out->mmio_base & 0xFFu) != 0u)
+    if (out->mmio_size < 0x100u)
         return false;
+    if (!I2cMmioBaseUsable(out->mmio_base))
+    {
+        KLOG_WARN_V("drivers/i2c-hid", "I2C controller registers do not start on a page", out->mmio_base);
+        return false;
+    }
     out->site = I2cControllerSite::Mmio;
     return true;
 }

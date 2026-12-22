@@ -183,8 +183,7 @@ bool OpenPciController(const I2cControllerRef& ref, Bus* bus)
 
 bool OpenMemoryController(const I2cControllerRef& ref, Bus* bus)
 {
-    // Page-aligned on every listed part; the register block must not straddle.
-    if ((ref.mmio_base & 0xFFFu) != 0u || !MapRegisters(bus, ref.mmio_base))
+    if (!I2cMmioBaseUsable(ref.mmio_base) || !MapRegisters(bus, ref.mmio_base))
         return false;
     if (IsDesignWare(bus))
         return true;
@@ -349,7 +348,7 @@ void I2cHidTouchpadInit(const char* cmdline)
     g_device_count = I2cHidFindAcpiDevices(g_devices, kMaxI2cHidAcpiDevices, &named);
     if (g_device_count == 0u)
     {
-        KLOG_INFO_V("drivers/i2c-hid", "no usable HID-over-I2C device; no I2C bus touched. Named by ACPI", named);
+        KLOG_INFO_V("drivers/i2c-hid", "no usable HID-over-I2C device; no I2C transfer made. Named by ACPI", named);
         return;
     }
     KLOG_INFO_V("drivers/i2c-hid", "HID-over-I2C devices named by ACPI", g_device_count);

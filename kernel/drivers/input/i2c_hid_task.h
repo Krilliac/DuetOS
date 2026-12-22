@@ -4,8 +4,8 @@
  * DuetOS -- built-in laptop touchpads on an I2C bus: the kernel side.
  *
  * `I2cHidTouchpadInit` asks ACPI for HID-over-I2C devices. When there is none
- * it returns without having touched an I2C controller. Otherwise it starts one
- * task that opens the controller the firmware names, brings the touchpad up
+ * it returns without an I2C transfer or a write to a controller register.
+ * Otherwise it starts one task that opens the controller the firmware names, brings the touchpad up
  * (i2c_hid.h) and feeds the mouse packet ring.
  *
  * Off switches on the boot command line: `i2ctouchpad=off`, and `hw-safe=1`.
