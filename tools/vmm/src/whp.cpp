@@ -50,7 +50,7 @@ VpciSupport ProbeVpciSupport()
     return s;
 }
 
-Partition::Partition(uint32_t cpuCount, bool debugExits) : m_cpuCount(cpuCount)
+Partition::Partition(uint32_t cpuCount) : m_cpuCount(cpuCount)
 {
     ThrowIfFailed(WHvCreatePartition(&m_handle), "WHvCreatePartition");
 
@@ -69,17 +69,12 @@ Partition::Partition(uint32_t cpuCount, bool debugExits) : m_cpuCount(cpuCount)
                                           &syntheticFeatures, sizeof(syntheticFeatures)),
                   "SetPartitionProperty(SyntheticProcessorFeaturesBanks)");
 
-    if (debugExits)
-    {
-        WHV_PARTITION_PROPERTY ex = {};
-        ex.ExtendedVmExits.ExceptionExit = 1;
-        ThrowIfFailed(WHvSetPartitionProperty(m_handle, WHvPartitionPropertyCodeExtendedVmExits, &ex, sizeof(ex)),
-                      "SetPartitionProperty(ExtendedVmExits)");
-        WHV_PARTITION_PROPERTY bm = {};
-        bm.ExceptionExitBitmap = (1u << 1) | (1u << 3); // #DB (single-step), #BP (int3)
-        ThrowIfFailed(WHvSetPartitionProperty(m_handle, WHvPartitionPropertyCodeExceptionExitBitmap, &bm, sizeof(bm)),
-                      "SetPartitionProperty(ExceptionExitBitmap)");
-    }
+    // Allowed here, before setup; which vectors exit is the bitmap, which can
+    // change later (SetDebugExits) and starts empty.
+    WHV_PARTITION_PROPERTY ex = {};
+    ex.ExtendedVmExits.ExceptionExit = 1;
+    ThrowIfFailed(WHvSetPartitionProperty(m_handle, WHvPartitionPropertyCodeExtendedVmExits, &ex, sizeof(ex)),
+                  "SetPartitionProperty(ExtendedVmExits)");
 
     // Built-in xAPIC emulation: needed so the guest's LAPIC timer / IPI
     // path works without us emulating the whole APIC by hand. Slice 2
@@ -135,6 +130,57 @@ WHV_RUN_VP_EXIT_CONTEXT Partition::Run(uint32_t vp)
     return exit;
 }
 
+void Partition::SetDebugExits(bool on)
+{
+    if (on == m_debugExits)
+    {
+        return;
+    }
+    WHV_PARTITION_PROPERTY bm = {};
+    bm.ExceptionExitBitmap = on ? (1u << 1) | (1u << 3) : 0; // #DB (single-step), #BP (int3)
+    ThrowIfFailed(WHvSetPartitionProperty(m_handle, WHvPartitionPropertyCodeExceptionExitBitmap, &bm, sizeof(bm)),
+                  "SetPartitionProperty(ExceptionExitBitmap)");
+    m_debugExits = on;
+}
+
+void Partition::SetTrapFlag(uint32_t vp, bool on)
+{
+    constexpr uint64_t kTrapFlag = 1ull << 8;
+    const WHV_REGISTER_NAME n = WHvX64RegisterRflags;
+    WHV_REGISTER_VALUE v = {};
+    GetRegisters(vp, &n, 1, &v);
+    v.Reg64 = on ? (v.Reg64 | kTrapFlag) : (v.Reg64 & ~kTrapFlag);
+    SetRegisters(vp, &n, 1, &v);
+}
+
+void Partition::DeliverGuestInt3(uint32_t vp, const WHV_VP_EXIT_CONTEXT& exit)
+{
+    // The exit leaves RIP at the int3. Delivered as a software interrupt,
+    // the CPU itself pushes the address behind it, as for the instruction.
+    // WHP refuses to run a vCPU with a pending #BP *exception*. The type is
+    // missing in WHV_X64_PENDING_INTERRUPTION_TYPE; the number is the one in
+    // the hypervisor's Top Level Functional Specification.
+    constexpr uint32_t kPendingSoftwareInterrupt = 4;
+    const WHV_REGISTER_NAME n = WHvRegisterPendingInterruption;
+    WHV_REGISTER_VALUE v = {};
+    v.PendingInterruption.InterruptionPending = 1;
+    v.PendingInterruption.InterruptionType = kPendingSoftwareInterrupt;
+    v.PendingInterruption.InstructionLength = exit.InstructionLength;
+    v.PendingInterruption.InterruptionVector = WHvX64ExceptionTypeBreakpointTrap;
+    SetRegisters(vp, &n, 1, &v);
+}
+
+void Partition::DeliverGuestDebugTrap(uint32_t vp, uint64_t dr6)
+{
+    const WHV_REGISTER_NAME n = WHvRegisterPendingEvent;
+    WHV_REGISTER_VALUE v = {};
+    v.ExceptionEvent.EventPending = 1;
+    v.ExceptionEvent.EventType = WHvX64PendingEventException;
+    v.ExceptionEvent.Vector = WHvX64ExceptionTypeDebugTrapOrFault;
+    v.ExceptionEvent.ExceptionParameter = dr6;
+    SetRegisters(vp, &n, 1, &v);
+}
+
 void Partition::CancelRun(uint32_t vp)
 {
     WHvCancelRunVirtualProcessor(m_handle, vp, 0);
@@ -188,6 +234,14 @@ void Partition::SetRip(uint32_t vp, uint64_t rip)
     WHV_REGISTER_VALUE v = {};
     v.Reg64 = rip;
     SetRegisters(vp, &n, 1, &v);
+}
+
+bool Partition::PagingOn(uint32_t vp) const
+{
+    const WHV_REGISTER_NAME n = WHvX64RegisterCr0;
+    WHV_REGISTER_VALUE v = {};
+    GetRegisters(vp, &n, 1, &v);
+    return (v.Reg64 & (1ull << 31)) != 0;
 }
 
 bool Partition::TranslateGva(uint32_t vp, uint64_t gva, uint64_t& gpa) const

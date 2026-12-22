@@ -24,6 +24,26 @@ bool HostAttachOwnsDebug()
     return g_hostAttachOwns.load(std::memory_order_acquire);
 }
 
+void HostBridge::SetArmed(bool armed)
+{
+    std::lock_guard<std::mutex> lk(mutex);
+    stepArmed = false;
+    runAfterStep = false;
+    bps.SetArmed(armed);
+}
+
+void HostBridge::PlantPending()
+{
+    if (stepArmed)
+    {
+        return; // the lifted one must stay lifted until its #DB
+    }
+    std::lock_guard<std::mutex> lk(mutex);
+    bps.Replant([](uint64_t gva, debug::BpState state)
+                { std::fprintf(stderr, "[vmm/host-stop] pending breakpoint at 0x%llx %s\n", (unsigned long long)gva,
+                               state == debug::BpState::Planted ? "is set now" : "cannot be set: no RAM there"); });
+}
+
 // ---------------------------------------------------------------------------
 // HandleHostStop
 // ---------------------------------------------------------------------------
@@ -40,12 +60,36 @@ bool HandleHostStop(Vmm& vmm, const WHV_RUN_VP_EXIT_CONTEXT& exit)
 
     Partition& part = vmm.DbgPartition();
 
-    // #BP: WHP leaves RIP pointing one byte past the int3.  Rewind so
-    // that the next continue re-executes from the breakpoint address
-    // (the byte will have been restored before resume).
-    if (debug::ClassifyDebugTrap(et, true, true) == debug::DebugTrap::OwnBreakpoint)
+    HostBridge& bridge = vmm.DbgHostBridge();
+
+    debug::DebugTrap trap;
     {
-        part.SetRip(0, exit.VpContext.Rip - 1);
+        std::lock_guard<std::mutex> lk(bridge.mutex);
+        trap = debug::ClassifyDebugTrap(et, bridge.bps.Owns(exit.VpContext.Rip), bridge.stepArmed);
+        if (bridge.stepArmed)
+        {
+            bridge.bps.Replant(); // whatever was lifted for the step
+        }
+    }
+    if (trap == debug::DebugTrap::GuestDebug)
+    {
+        part.DeliverGuestDebugTrap(0, exit.VpException.ExceptionParameter);
+        return true;
+    }
+    const bool runOn = bridge.runAfterStep && trap == debug::DebugTrap::OwnStep;
+    if (bridge.stepArmed)
+    {
+        part.SetTrapFlag(0, false);
+        bridge.stepArmed = false;
+        bridge.runAfterStep = false;
+    }
+    if (runOn)
+    {
+        return true; // past the breakpoint that Run() started from
+    }
+    if (trap == debug::DebugTrap::GuestInt3)
+    {
+        part.DeliverGuestInt3(0, exit.VpContext); // when the guest resumes
     }
 
     // Snapshot the full register set into g_stop_state.
@@ -129,6 +173,22 @@ bool HandleHostStop(Vmm& vmm, const WHV_RUN_VP_EXIT_CONTEXT& exit)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 
+    if (!HostAttachOwnsDebug())
+    {
+        return true; // released while stopped: Vmm::SyncDebugOwner() hands over
+    }
+    bool lifted = false;
+    {
+        std::lock_guard<std::mutex> lk(bridge.mutex);
+        bridge.bps.Replant(); // set during this stop
+        lifted = bridge.bps.Lift(part.GetRip(0));
+    }
+    if (g_stop_state.step || lifted)
+    {
+        bridge.stepArmed = true;
+        bridge.runAfterStep = !g_stop_state.step;
+        part.SetTrapFlag(0, true);
+    }
     return true;
 }
 

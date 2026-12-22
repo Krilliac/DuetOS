@@ -14,6 +14,7 @@
 #include "debug/gdb_server.h"
 #include "debug/guest_code.h"
 #include "debug/guest_view.h"
+#include "debug/host_stop.h"
 #include "debug/record.h"
 #include "devices/ioapic.h"
 #include "devices/pit8254.h"
@@ -93,7 +94,7 @@ public:
     void* DbgHostPtr(uint64_t gpa, uint64_t len) const;
     const ElfSymbols::Sym* DbgFindSym(const char* name) const;
     const ElfSymbols& DbgSymbols() const;
-    const debug::GuestCode& DbgGuestCode() const { return *m_code; }
+    HostBridge& DbgHostBridge() { return *m_hostBridge; }
     Partition& DbgPartition() { return m_part; }
 
     // Typed live view of curated guest kernel globals. Populated
@@ -107,10 +108,12 @@ private:
     void SetupVcpu(uint64_t entry, uint64_t mbInfoGpa);
     void HandleIoPort(const WHV_RUN_VP_EXIT_CONTEXT& exit);
     void StartHelperThreads();
-    void SetTrapFlag(bool on);
     // Applies a GDB resume decision (sets/clears TF, handles the
     // step-off-breakpoint dance). Returns false on detach.
     bool ApplyResume(GdbServer::Resume r);
+    // Acts on vmm_dbg::Claim()/Release(), holds the guest for a gdb client
+    // and turns the debug exits on or off.
+    bool SyncDebugOwner();
 
     void RecordExit(const WHV_RUN_VP_EXIT_CONTEXT& exit);
     std::string Monitor(const std::string& cmd);   // gdb `monitor`
@@ -126,6 +129,8 @@ private:
     Partition                      m_part;
     std::unique_ptr<GuestMemory>   m_mem;
     std::unique_ptr<LiveGuestCode> m_code;
+    std::unique_ptr<HostBridge>    m_hostBridge;
+    bool                           m_hostOwnsDebug = false; // vCPU thread
     FbWindow                       m_window;
     Serial16550                    m_com1;
     Pit8254                        m_pit;

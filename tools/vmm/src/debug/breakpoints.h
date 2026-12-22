@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <map>
 
 namespace duetos::vmm::debug
@@ -31,25 +32,29 @@ enum class BpState
 };
 
 // One debugger's breakpoints. Not thread-safe: the owner serialises.
+//
+// An address that has no mapping yet stays in the set and is planted by a
+// later Replant(). A planted one is put back at the guest physical address it
+// was planted at, so a changed page table cannot leave a 0xCC behind or
+// write into another process's page.
 class BreakpointSet
 {
   public:
-    explicit BreakpointSet(const GuestCode& guest) : m_guest(guest) {}
+    explicit BreakpointSet(const GuestCode& guest, bool armed = true) : m_guest(guest), m_armed(armed) {}
 
     BpState Insert(uint64_t gva)
     {
-        if (m_bps.count(gva) != 0)
+        auto it = m_bps.find(gva);
+        if (it == m_bps.end())
         {
-            return BpState::Planted;
+            it = m_bps.emplace(gva, Entry{}).first;
         }
-        uint8_t* p = At(gva);
-        if (p == nullptr)
+        const BpState state = Canonical(gva) ? Plant(gva, it->second) : BpState::Refused;
+        if (state == BpState::Refused)
         {
-            return BpState::Refused;
+            m_bps.erase(it);
         }
-        m_bps[gva] = *p;
-        *p = kInt3;
-        return BpState::Planted;
+        return state;
     }
 
     bool Remove(uint64_t gva)
@@ -59,90 +64,198 @@ class BreakpointSet
         {
             return false;
         }
-        if (uint8_t* p = At(gva))
-        {
-            *p = it->second;
-        }
+        Restore(it->second);
         m_bps.erase(it);
         return true;
     }
 
-    // Writes 0xCC again wherever it was lifted.
-    void Replant()
+    // Plants every breakpoint that is not in guest memory now: one that was
+    // lifted, and a pending one whose address has become reachable. Calls
+    // `changed(gva, state)` for each pending one that was settled; one that
+    // turns out to be Refused leaves the set.
+    template <typename Changed> void Replant(Changed&& changed)
     {
-        for (const auto& [gva, original] : m_bps)
+        for (auto it = m_bps.begin(); it != m_bps.end();)
         {
-            if (uint8_t* p = At(gva))
+            const uint64_t gva = it->first;
+            const bool wasPending = !it->second.resolved;
+            const BpState state = Plant(gva, it->second);
+            it = state == BpState::Refused ? m_bps.erase(it) : std::next(it);
+            if (wasPending && state != BpState::Pending)
             {
-                *p = kInt3;
+                changed(gva, state);
             }
         }
     }
+    void Replant()
+    {
+        Replant([](uint64_t, BpState) {});
+    }
 
     // Puts the original byte back so the instruction can run once; the
-    // breakpoint stays in the set.
+    // breakpoint stays in the set until the next Replant().
     bool Lift(uint64_t gva)
     {
         auto it = m_bps.find(gva);
-        if (it == m_bps.end())
+        if (it == m_bps.end() || !it->second.planted)
         {
             return false;
         }
-        if (uint8_t* p = At(gva))
+        // Not Restore(): a second address of the same byte must not keep it.
+        if (uint8_t* p = m_guest.Byte(it->second.gpa))
         {
-            *p = it->second;
+            *p = it->second.original;
         }
+        it->second.planted = false;
         return true;
     }
 
-    // True when a trap at `gva` is one of ours.
-    bool Owns(uint64_t gva) const { return m_bps.count(gva) != 0; }
+    // A set that is not armed keeps its breakpoints out of guest memory: its
+    // debugger does not get the traps, so the guest would run into them.
+    void SetArmed(bool armed)
+    {
+        m_armed = armed;
+        if (armed)
+        {
+            Replant();
+            return;
+        }
+        for (auto& [gva, entry] : m_bps)
+        {
+            Restore(entry);
+            entry.resolved = false;
+        }
+    }
+
+    // True when a trap at `gva` is one of ours. Not while it is lifted: an
+    // int3 that the guest runs there then is its own.
+    bool Owns(uint64_t gva) const
+    {
+        auto it = m_bps.find(gva);
+        return it != m_bps.end() && it->second.planted;
+    }
 
     // The byte a debugger must see at `gva` instead of our 0xCC.
     uint8_t Original(uint64_t gva, uint8_t current) const
     {
         auto it = m_bps.find(gva);
-        return it != m_bps.end() ? it->second : current;
+        return it != m_bps.end() && it->second.planted ? it->second.original : current;
     }
 
   private:
     static constexpr uint8_t kInt3 = 0xCC;
 
-    uint8_t* At(uint64_t gva) const
+    struct Entry
     {
-        uint64_t gpa = 0;
-        return m_guest.Translate(gva, gpa) ? m_guest.Byte(gpa) : nullptr;
+        uint64_t gpa = 0;     // valid while resolved
+        uint8_t original = 0; // valid while resolved
+        bool resolved = false;
+        bool planted = false; // false while pending or lifted
+    };
+
+    // 48-bit canonical: the kernel runs with 4-level paging.
+    static bool Canonical(uint64_t gva)
+    {
+        const uint64_t top = gva >> 47;
+        return top == 0 || top == 0x1ffff;
+    }
+
+    BpState Plant(uint64_t gva, Entry& entry)
+    {
+        if (entry.planted)
+        {
+            return BpState::Planted;
+        }
+        uint64_t gpa = entry.gpa;
+        if (!entry.resolved && !m_guest.Translate(gva, gpa))
+        {
+            return BpState::Pending;
+        }
+        uint8_t* p = m_guest.Byte(gpa);
+        if (p == nullptr)
+        {
+            return BpState::Refused;
+        }
+        if (!m_armed)
+        {
+            return BpState::Pending;
+        }
+        if (!entry.resolved || *p != kInt3) // *p may be new code after a step
+        {
+            entry.original = *p;
+            for (const auto& [otherGva, other] : m_bps)
+            {
+                if (*p == kInt3 && other.planted && other.gpa == gpa)
+                {
+                    entry.original = other.original; // *p is that one's 0xCC
+                }
+            }
+        }
+        entry.gpa = gpa;
+        entry.resolved = true;
+        entry.planted = true;
+        *p = kInt3;
+        return BpState::Planted;
+    }
+
+    void Restore(Entry& entry)
+    {
+        if (!entry.planted)
+        {
+            return;
+        }
+        entry.planted = false;
+        for (const auto& [gva, other] : m_bps)
+        {
+            if (other.planted && other.gpa == entry.gpa)
+            {
+                return; // a second address of the same byte still needs it
+            }
+        }
+        uint8_t* p = m_guest.Byte(entry.gpa);
+        if (p != nullptr && *p == kInt3) // else the guest put other code there
+        {
+            *p = entry.original;
+        }
     }
 
     const GuestCode& m_guest;
-    std::map<uint64_t, uint8_t> m_bps; // gva -> original byte
+    std::map<uint64_t, Entry> m_bps; // by gva
+    bool m_armed;
 };
 
 // Whether #DB/#BP leave the guest. `gdbStub`: the stub is open.
-// `hostClaimed`: vmm_dbg::Claim() is in effect.
-constexpr bool WantDebugExits(bool gdbStub, bool /*hostClaimed*/)
+// `hostClaimed`: vmm_dbg::Claim() is in effect. With neither, nobody would
+// answer such an exit, so the guest handles its own; that includes --break
+// followed by no Claim().
+constexpr bool WantDebugExits(bool gdbStub, bool hostClaimed)
 {
-    return gdbStub;
+    return gdbStub || hostClaimed;
 }
 
 // Whether the guest is held until a gdb client connects.
-constexpr bool HoldForGdbClient(bool gdbStub, bool /*clientAttached*/, bool /*hostClaimed*/)
+constexpr bool HoldForGdbClient(bool gdbStub, bool clientAttached, bool hostClaimed)
 {
-    return gdbStub;
+    return gdbStub && !clientAttached && !hostClaimed;
 }
 
-// What a #DB/#BP exit was, for the host bridge.
+// What a #DB/#BP exit was. A #BP exits with RIP at the int3, not behind it,
+// so `ownBreakpoint` is Owns(RIP) and there is nothing to rewind.
 enum class DebugTrap
 {
-    OwnBreakpoint, // rewind RIP by one and stop
+    OwnBreakpoint, // stop here
     OwnStep,       // the single step that was armed is done
     GuestInt3,     // the guest's own int3: goes back to the guest
     GuestDebug,    // the guest's own #DB: goes back to the guest
 };
 
-constexpr DebugTrap ClassifyDebugTrap(uint8_t vector, bool /*ownBreakpointBehindRip*/, bool /*stepArmed*/)
+constexpr DebugTrap ClassifyDebugTrap(uint8_t vector, bool ownBreakpoint, bool stepArmed)
 {
-    return vector == 3 ? DebugTrap::OwnBreakpoint : DebugTrap::OwnStep;
+    if (vector == 3)
+    {
+        return ownBreakpoint ? DebugTrap::OwnBreakpoint : DebugTrap::GuestInt3;
+    }
+    return stepArmed ? DebugTrap::OwnStep : DebugTrap::GuestDebug;
 }
 
 // The stub's answer to Z0.

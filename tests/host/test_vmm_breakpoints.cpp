@@ -81,10 +81,10 @@ void BreakpointBeforePagingIsKept()
     EXPECT_EQ(int(g.ram[0x7120]), int(kPushRbp));
 }
 
-// Only our own 0xCC may move RIP back; everything else is the guest's.
+// Everything that is neither our 0xCC nor our step is the guest's.
 void TrapsAreToldApart()
 {
-    EXPECT_TRUE(ClassifyDebugTrap(3, /*ownBreakpointBehindRip=*/true, /*stepArmed=*/false) == DebugTrap::OwnBreakpoint);
+    EXPECT_TRUE(ClassifyDebugTrap(3, /*ownBreakpoint=*/true, /*stepArmed=*/false) == DebugTrap::OwnBreakpoint);
     EXPECT_TRUE(ClassifyDebugTrap(3, false, false) == DebugTrap::GuestInt3);
     EXPECT_TRUE(ClassifyDebugTrap(3, false, true) == DebugTrap::GuestInt3);
     EXPECT_TRUE(ClassifyDebugTrap(1, false, true) == DebugTrap::OwnStep);

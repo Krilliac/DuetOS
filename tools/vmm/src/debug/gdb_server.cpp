@@ -109,12 +109,20 @@ GdbServer::~GdbServer()
     WSACleanup();
 }
 
-void GdbServer::WaitForConnection()
+bool GdbServer::WaitForConnection(const std::function<bool()>& giveUp)
 {
     std::printf("[vmm] gdb: waiting for a client on tcp:%u "
                 "(VS: F5 the attach config)\n",
                 m_port);
     std::fflush(stdout);
+    for (;;)
+    {
+        if (giveUp()) return false;
+        WSAPOLLFD pfd = {};
+        pfd.fd = m_listen;
+        pfd.events = POLLRDNORM;
+        if (WSAPoll(&pfd, 1, 100) != 0) break; // a client, or an error accept() reports
+    }
     m_conn = accept(m_listen, nullptr, nullptr);
     if (m_conn == INVALID_SOCKET)
     {
@@ -131,6 +139,22 @@ void GdbServer::WaitForConnection()
     // keeps it dormant while ServeStopped owns the protocol so it
     // never races the main thread's RecvPacket / SendPacket.
     m_irqThread = std::thread(&GdbServer::IrqWatcherLoop, this);
+    return true;
+}
+
+void GdbServer::SetArmed(bool armed)
+{
+    m_haveStepOver = false;
+    m_bps.SetArmed(armed);
+}
+
+void GdbServer::PlantPending()
+{
+    if (m_haveStepOver) return; // the lifted one must stay lifted until its #DB
+    m_bps.Replant([](uint64_t gva, debug::BpState state)
+                  { std::printf("[vmm] gdb: pending breakpoint at 0x%llx %s\n", (unsigned long long)gva,
+                                state == debug::BpState::Planted ? "is set now" : "cannot be set: no RAM there");
+                    std::fflush(stdout); });
 }
 
 std::string GdbServer::RecvPacket()
@@ -326,42 +350,6 @@ bool GdbServer::WriteMem(uint64_t gva, const std::string& hexData)
         *p = (Unhex(hexData[i]) << 4) | Unhex(hexData[i + 1]);
     }
     return true;
-}
-
-int GdbServer::OnException(uint32_t vp, uint8_t exceptionType)
-{
-    if (exceptionType == 3) // #BP
-    {
-        // Two flavours of #BP exit here, and the rewind is only
-        // correct for one of them:
-        //
-        // (1) Gdb-planted soft breakpoint. We replaced the original
-        //     instruction byte at bp_va with 0xCC. The CPU executed
-        //     0xCC and #BP'd; RIP now points just PAST the 0xCC
-        //     (= bp_va + 1). Gdb (and the step-off-bp dance in
-        //     ApplyResume() → StepOffBegin) both assume the reported
-        //     PC equals bp_va, so we rewind by one.
-        //
-        // (2) Source-hardcoded `int3` not owned by gdb — e.g. the
-        //     kernel's traps self-test in kernel/arch/x86_64/traps.cpp
-        //     ("[traps] self-test" sentinel) or any in-kernel KBP
-        //     probe. The byte at rip-1 IS 0xCC but WE didn't plant
-        //     it; we just want the client to see a one-shot SIGTRAP
-        //     and resume past it. Rewinding instead loops the int3
-        //     forever (each `c` resumes at the same 0xCC, re-traps,
-        //     rewinds again — the previous behaviour halted boot
-        //     permanently at the traps self-test under any attached
-        //     debugger).
-        //
-        // Distinguish by membership in m_bps. If rip-1 is one we
-        // planted, it's ours; otherwise hands off.
-        const uint64_t rip = m_part.GetRip(vp);
-        if (m_bps.Owns(rip - 1))
-        {
-            m_part.SetRip(vp, rip - 1);
-        }
-    }
-    return 5; // SIGTRAP for both #BP and #DB(single-step)
 }
 
 bool GdbServer::RipAtBreakpoint(uint32_t vp) const

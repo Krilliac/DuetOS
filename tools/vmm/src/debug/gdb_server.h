@@ -81,18 +81,23 @@ public:
     bool IrqPending() const { return m_irqPending.load(); }
     void ClearIrqPending() { m_irqPending.store(false); }
 
-    // Proactively send an `S<sig>` stop reply. Used by Vmm for an
-    // async-interrupt-induced stop, where gdb is waiting for a stop
-    // reply after a `c` and won't speak first. Standard #BP stops
-    // happen to work without this because cppdbg / MIEngine sends
-    // `?` after the resume — see comment in vmm.cpp's exception
-    // exit handler.
+    // Send the `S<sig>` stop reply that gdb waits for after a `c` or `s`;
+    // it does not speak first. Needed before ServeStopped() for every
+    // stop except the first one, where gdb asks with `?`.
     void SendStopReply(int sig);
 
     // Blocks until a debugger connects (call before the guest runs
-    // so breakpoints can be set at boot). Starts the async-interrupt
-    // watcher thread as a side effect.
-    void WaitForConnection();
+    // so breakpoints can be set at boot) and returns true, or returns
+    // false once `giveUp()` says so (polled about ten times a second).
+    // Starts the async-interrupt watcher thread as a side effect.
+    bool WaitForConnection(const std::function<bool()>& giveUp);
+
+    // The stub's breakpoints are in guest memory only while it gets the
+    // traps; the host bridge takes them over with vmm_dbg::Claim().
+    void SetArmed(bool armed);
+    // Plants breakpoints whose address has become reachable. Call after
+    // every guest exit.
+    void PlantPending();
 
     // Guest is stopped with the given signal (5 = TRAP). Services
     // RSP packets until the client resumes; returns the action.
@@ -100,9 +105,8 @@ public:
     // bytes and execution steps off a planted 0xCC correctly.
     Resume ServeStopped(int sig);
 
-    // Maps a WHP exception exit to a stop signal and fixes up RIP
-    // for a software breakpoint (#BP leaves RIP after the int3).
-    int OnException(uint32_t vp, uint8_t exceptionType);
+    // True when an int3 at `gva` is one the stub planted.
+    bool OwnsBreakpoint(uint64_t gva) const { return m_bps.Owns(gva); }
 
     // Step-off-breakpoint dance: a planted 0xCC at the current RIP
     // must be lifted, single-stepped over, and re-planted before a
@@ -110,7 +114,6 @@ public:
     bool RipAtBreakpoint(uint32_t vp) const;
     void StepOffBegin(uint32_t vp);   // lift the 0xCC at RIP
     void StepOffEnd();                // re-plant it
-    bool stepOffPending() const { return m_haveStepOver; }
 
     bool attached() const { return m_conn != INVALID_SOCKET; }
 
