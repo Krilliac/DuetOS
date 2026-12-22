@@ -348,6 +348,12 @@ different-kind push of the same text DOES land so an operator
 sees an Info→Warning→Error transition. The history is exposed
 via `NotifyHistoryCount()` + `NotifyHistoryGet(idx, out, cap)`
 + `NotifyHistoryGetKind(idx)` + `NotifyHistoryClear()`.
+`NotifyHistoryDropNewest(count)` takes the newest rows back: the dialog
+drain uses it when a session change ended a dialog, so the opener's own
+"cancelled" line is not left in the next account's history. On the themes
+without the frosted card the toast's text ink is picked against the
+toast's own fill (`OverlayContrastInk`), not taken from the theme, so a
+plain notice reads on High Contrast's yellow accent.
 Consumers:
 
 - `Ctrl+Shift+N` in `kernel/core/boot_tasks.cpp` — dumps the ring to

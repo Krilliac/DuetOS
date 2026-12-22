@@ -2171,6 +2171,9 @@ on both.
   `TPMPARAMS` exclude-rect ignored; concurrent TrackPopupMenu
   from two PE processes serialise on the single-instance kernel
   menu (second caller cancels).
+  While the drop-down kernel console (Win+\`) is open the call is
+  refused and returns 0: a program may not take the console down
+  or collect the keys typed into it.
 - Menus: `GetMenu`/`SetMenu` (per-HWND HMENU store, round-trips),
   `GetSystemMenu` (synthesizes + caches a standard system menu;
   `bRevert` destroys it) — REAL. `DrawMenuBar` triggers a real
