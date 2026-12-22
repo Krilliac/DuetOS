@@ -66,8 +66,8 @@ calls in the `DUETOS_ATTACK_SIM` path.
 
 ## Pentest Suite (Ring 3 Adversarial)
 
-`kernel/security/pentest/` runs ring-3 probes that a malicious user
-process might attempt:
+`kernel/proc/ring3_smoke.cpp` spawns ring-3 probes that try what a
+malicious user process might attempt:
 
 - **`jail`** — attempt to escape the per-process VFS root
 - **`nx`** — attempt to execute on an NX page
@@ -80,7 +80,7 @@ process might attempt:
 
 | Team | Colour | Surface |
 |------|--------|---------|
-| **Red** | Adversarial | `attack_sim/` + `pentest/` probes |
+| **Red** | Adversarial | `kernel/security/attack_sim.cpp` + ring-3 probes (`kernel/proc/ring3_smoke.cpp`) |
 | **Blue** | Detection | 256-entry security event ring (27 EventKinds) |
 | **Yellow** | Builder | Capability-gated syscall surface |
 | **Purple** | Coverage | Scorecard wrapping AttackSimRun with event-ring snapshot brackets |
