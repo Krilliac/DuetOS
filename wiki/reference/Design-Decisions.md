@@ -19137,3 +19137,29 @@ Rejected:
 - A longer list, or dropping rows below the current stack pointer: handlers can
   run on several stacks, so no rule can tell a live frame from a dead one.
 - Copying the list at fork: it repairs one symptom and keeps the limit.
+
+## 2026-12-22 - A futex in a shared page is keyed by its physical address
+
+The kind of page decides the key (`FutexKeyFromPte`): physical address for
+shared and borrowed pages, address space plus virtual address for the rest.
+Frames get reused, so a waiter only matches while its own page table still maps
+the frame.
+
+Rejected:
+- The physical address for every word: a copy-on-write break moves a private
+  page and would strand its waiters.
+- Pinning the frame for the length of the wait: `munmap` and exit would then
+  have to wait for, or hand the frame over to, the futex table.
+- Moving a waiter of another process in `FUTEX_REQUEUE`: its address for the
+  second word is unknown, so its key could not be checked later. It is woken.
+
+## 2026-12-22 - SA_RESTART re-executes the syscall instruction
+
+The dispatcher sets `rip` back to the `syscall` instruction and `rax` to the
+number before the signal frame is built, so the handler returns into the call.
+
+Rejected:
+- A loop around the handler inside the kernel: the handler runs in ring 3 and
+  may leave with `siglongjmp`.
+- Restarting every interrupted call: a call that sleeps for a relative time
+  would start its time again. The list holds reads and receives only.

@@ -23,6 +23,7 @@ enum
     kSysPipe = 22,
     kSysMadvise = 28,
     kSysNanosleep = 35,
+    kSysSetitimer = 38,
     kSysGetpid = 39,
     kSysSendto = 44,
     kSysRecvfrom = 45,
@@ -127,6 +128,35 @@ static int shared_memory_probe(void)
     if (sc4(kSysMadvise, (u64)p, 4096, 4 /*MADV_DONTNEED*/, 0) != 0 || *p != 42)
         return 4;
     return 0;
+}
+
+// futex(2): a wake on a word in shared memory reaches the other process.
+static int shared_futex_probe(void)
+{
+    u32* word = (u32*)sc6(kSysMmap, 0, 4096, kProtRw, kMapShared | kMapAnon, (u64)-1, 0);
+    if ((i64)word < 0)
+        return 1;
+    const i64 pid = sc1(kSysFork, 0);
+    if (pid == 0)
+    {
+        struct
+        {
+            i64 sec, nsec;
+        } limit = {5, 0};
+        die(sc4(kSysFutex, (u64)word, 0 /*FUTEX_WAIT*/, 0, (u64)&limit) == 0 ? 0 : 1);
+    }
+    if (pid < 0)
+        return 2;
+    // The word never changes, so only a wake ends the wait early.
+    i64 woken = 0;
+    for (int tries = 0; tries < 300 && woken == 0; ++tries)
+    {
+        sleep_ms(10);
+        woken = sc4(kSysFutex, (u64)word, 1 /*FUTEX_WAKE*/, 1, 0);
+    }
+    if (woken != 1)
+        return 3;
+    return join_child(pid) == 0 ? 0 : 4;
 }
 
 static int big_munmap_probe(void)
@@ -344,6 +374,59 @@ static int recv_flags_probe(void)
     return msg.flags == 0x20 ? 0 : 9;
 }
 
+static void count_hit(int sig)
+{
+    (void)sig;
+    ++g_hits;
+}
+
+static i64 alarm_in_50_ms(void)
+{
+    struct
+    {
+        i64 interval_sec, interval_usec, sec, usec;
+    } timer = {0, 0, 0, 50000};
+    return sc4(kSysSetitimer, 0 /*ITIMER_REAL*/, (u64)&timer, 0, 0);
+}
+
+// signal(7): a handler ends a sleeping receive, which returns what it has or
+// -EINTR; with SA_RESTART the receive goes on after the handler.
+static int recv_signal_probe(void)
+{
+    enum
+    {
+        kSigAlrm = 14,
+        kSaRestart = 0x10000000,
+    };
+    int sv[2];
+    char got[4] = {0, 0, 0, 0};
+    if (sc4(kSysSocketpair, 1 /*AF_UNIX*/, 1 /*SOCK_STREAM*/, 0, (u64)sv) != 0 ||
+        set_handler(kSigAlrm, count_hit, 0) != 0)
+        return 1;
+    if (alarm_in_50_ms() != 0 || sc4(kSysRecvfrom, (u64)sv[1], (u64)got, 4, 0) != -4 /*EINTR*/)
+        return 2;
+    if (g_hits != 1)
+        return 3;
+    if (sc4(kSysSendto, (u64)sv[0], (u64) "ab", 2, 0) != 2 || alarm_in_50_ms() != 0)
+        return 4;
+    if (sc4(kSysRecvfrom, (u64)sv[1], (u64)got, 4, 0x100 /*MSG_WAITALL*/) != 2 || got[1] != 'b' || g_hits != 2)
+        return 5;
+
+    if (set_handler(kSigAlrm, count_hit, kSaRestart) != 0)
+        return 6;
+    const i64 pid = sc1(kSysFork, 0);
+    if (pid == 0)
+    {
+        sleep_ms(300);
+        die(sc4(kSysSendto, (u64)sv[0], (u64) "c", 1, 0) == 1 ? 0 : 1);
+    }
+    if (pid < 0 || alarm_in_50_ms() != 0)
+        return 7;
+    if (sc4(kSysRecvfrom, (u64)sv[1], (u64)got, 4, 0) != 1 || got[0] != 'c' || g_hits != 3)
+        return 8;
+    return join_child(pid) == 0 ? 0 : 9;
+}
+
 // ---- threads --------------------------------------------------------------
 
 // A thread whose tid word the kernel sets and, at its end, zeroes. `spin`: it
@@ -454,12 +537,14 @@ static void run(const char* name, int (*probe)(void))
 __attribute__((used)) static void synproc_main(void)
 {
     run("shared-memory", shared_memory_probe);
+    run("shared-futex", shared_futex_probe);
     run("big-munmap", big_munmap_probe);
     run("brk-shrink", brk_probe);
     run("siglongjmp", siglongjmp_probe);
     run("fork-in-handler", fork_in_handler_probe);
     run("sigchld-ignore", sigchld_ignore_probe);
     run("recv-flags", recv_flags_probe);
+    run("recv-signal", recv_signal_probe);
     run("scm-rights-cycle", scm_rights_probe);
     run("clear-tid", clear_tid_probe);
     die(0);

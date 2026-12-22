@@ -107,12 +107,14 @@ Host test: `test_linux_scm_rights_lifetime`.
 
 **Receive flags** (`RecvToUser`, `syscall_socket.cpp`; the same for `recvfrom`, `recvmsg` and `recvmmsg`).
 - `MSG_PEEK` copies and leaves the data queued. On a stream it shows everything queued, up to the length asked for.
-- `MSG_WAITALL` on a stream returns early only at end of stream, on an error, a receive timeout or a caught signal, and then with the bytes so far. A signal is noticed between arrivals, not inside a wait.
+- `MSG_WAITALL` on a stream returns early only at end of stream, on an error, a receive timeout or a caught signal, and then with the bytes so far. A caught signal ends a sleeping receive (also `read` on a socket) at once: with the bytes so far, or `-EINTR` when there are none.
+- `SA_RESTART`: the dispatcher runs `read`, `readv`, `recvfrom` and `recvmsg` again after the handler, unless the socket has `SO_RCVTIMEO` (`LinuxPendingSignalRestarts`).
+- `SO_RCVTIMEO` ends a wait with `-EAGAIN`.
 - `MSG_TRUNC` returns the real datagram length. On TCP it discards the bytes instead of storing them, as in `tcp(7)`.
 - `recvmsg` always writes `msg_controllen` and `msg_flags`: `MSG_TRUNC` for a cut datagram, `MSG_CTRUNC` when the control buffer or the fd table had no room for every descriptor. Those that fit are delivered; the rest are closed.
 - `MSG_OOB` gives `-EOPNOTSUPP`. `MSG_ERRQUEUE` gives `-EAGAIN`, because nothing is ever queued there. Other flags are ignored.
 
-Known gaps (`GAP:` markers): `MSG_PEEK | MSG_WAITALL` does not wait for more than what is queued, `SO_RCVTIMEO` bounds each wait of a `MSG_WAITALL` call and not the whole call, and a peek does not show queued `SCM_RIGHTS` descriptors (they arrive with the consuming receive). Host test: `test_linux_recv_flags`. Boot test: `synproc` `recv-flags`.
+Known gaps (`GAP:` markers): `MSG_PEEK | MSG_WAITALL` does not wait for more than what is queued, `SO_RCVTIMEO` bounds each wait of a `MSG_WAITALL` call and not the whole call, a peek does not show queued `SCM_RIGHTS` descriptors (they arrive with the consuming receive), and `SA_RESTART` restarts no other call. Host tests: `test_linux_recv_flags`, `test_linux_signal_frame_from_rsp` (restart decision). Boot tests: `synproc` `recv-flags` and `recv-signal`.
 
 **Path policy.** `readlink` / `readlinkat` narrow `bufsiz` to 32-bit signed `int` (matching Linux `do_readlinkat`), reject `<= 0` with `-EINVAL` before copying the path or resolving `dirfd`, and bound the copy by the narrowed count; reading a real filesystem symlink needs `kCapFsRead` (non-symlinks return `-EINVAL` regardless of caps so glibc `realpath` works capless; a capless caller also gets `-EINVAL` for missing paths without probing the backing store); the process's own virtual links (`/proc/self`, `/proc/self/exe`, `/proc/self/fd/N`, `/dev/std*`) do not need `kCapFsRead`. `chdir` resolves its argument the way `open` does, stats it through the same `kCapFsRead` gate (`-ENOENT` / `-ENOTDIR` / `-EACCES`; `chdir("/")` is ungated), and stores the canonical absolute path. `openat2` checks every field of `struct open_how`:
 - `size < 24` gives `-EINVAL`; `size > 4096`, or any nonzero byte past byte 24, gives `-E2BIG`.
@@ -269,11 +271,14 @@ entry sweep).
   `MAP_FIXED`, a shrinking `mremap` and the search for a free mapping address
   step from one present page to the next (`AddressSpaceNextPresentPage`,
   `mm/sparse_pte_walk.h`: an empty page-table subtree is one step). A
-  `munmap` of any length works; it used to stop at 64 MiB with `-ENOMEM`. An
+  `munmap` of any length works. Owned pages leave in one pass over the page
+  ledger (`AddressSpaceUnmapOwnedRange`). An
   anonymous `mmap` or a growing `mremap` larger than the free part of the
   frame budget is `-ENOMEM` before a page is allocated.
 - *Shared pages belong to every mapping.* Anonymous `MAP_SHARED` pages carry
   `kPageUserShared`, so `fork` shares them instead of copying them.
+  Pages of a memfd, a System V segment or an io_uring ring carry
+  `kPageUserBorrowed`. Both are PTE bits, so asking costs no ledger scan.
   `MADV_DONTNEED` leaves a shared page (anonymous, memfd or System V) as it is,
   `MADV_FREE` on one is `-EINVAL`, and `MADV_REMOVE` clears a writable shared
   page for all mappings (`-EINVAL` on private memory, `-EACCES` when read-only).
@@ -295,6 +300,12 @@ Host tests: `test_linux_vm_range_walks`, `test_linux_shared_pages`,
   (`FinalizeCurrentCancellation`) zeroes the word, wakes one futex waiter and
   drops the thread's `sigaltstack` row (`LinuxOnThreadExitClearTid`), so a
   killed thread can be joined. The last thread of a process writes nothing.
+- *Futex words.* A word in a shared page (`kPageUserShared`, files included, or
+  `kPageUserBorrowed`) is known by its physical address, so a wake reaches every
+  process that maps it, at any address. Any other word, and every word used
+  with `FUTEX_PRIVATE_FLAG`, belongs to one address space. A waiter whose shared
+  page is unmapped or replaced returns 0 like a spurious wake. `FUTEX_REQUEUE`
+  wakes waiters of other processes instead of moving them.
 - *Signal frames.* `rt_sigreturn` finds its frame from the user stack pointer.
   The kernel keeps no list of live frames, so a handler may leave with
   `siglongjmp`, fork, or nest without a limit. The frame must be 16-byte
@@ -305,7 +316,7 @@ Host tests: `test_linux_vm_range_walks`, `test_linux_shared_pages`,
   `wait4` returns `-ECHILD` when none is left, and its CPU time is not added to
   the parent's children totals. A handler with `SA_NOCLDWAIT` still runs.
 
-Host tests: `test_linux_clear_tid_per_task`, `test_linux_signal_frame_from_rsp`,
+Host tests: `test_linux_futex_shared`, `test_linux_clear_tid_per_task`, `test_linux_signal_frame_from_rsp`,
 `test_linux_sigchld_ignore`. Boot test: `synproc` (`linux` smoke profile).
 
 ## vDSO
