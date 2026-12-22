@@ -37,6 +37,7 @@
 #include <array>
 #include <string>
 #include <utility>
+#include <algorithm>
 #include <vector>
 
 using duetos::i32;
@@ -115,6 +116,26 @@ struct FakeSvga
     bool bad_fifo = false;
     bool bad_command = false;
 
+    // Video memory, and whether the host's window shows anything but black.
+    // The window follows the updates, not the memory. With ENABLE at 0 the
+    // VGA half decodes the same memory as nonsense (seen live under QEMU).
+    std::vector<u32> memory = std::vector<u32>(4u * 1024u * 1024u, 0x00336699u);
+    bool window_lit = true;
+    bool Lit() const { return enable == 0u || window_lit; }
+    void Show(const Update& u)
+    {
+        const u64 pitch_px = (width * 4u + pitch_pad) / 4u;
+        bool lit = false;
+        for (u64 y = u.y; y < u64{u.y} + u.h; ++y)
+            for (u64 x = u.x; x < u64{u.x} + u.w; ++x)
+            {
+                const u64 at = fb_offset / 4u + y * pitch_px + x;
+                lit = lit || (at < memory.size() && memory[at] != 0u);
+            }
+        const bool whole = u.x == 0u && u.y == 0u && u.w == width && u.h == height;
+        window_lit = lit || (window_lit && !whole);
+    }
+
     void Process()
     {
         if (host_stuck || enable == 0u || config == 0u)
@@ -152,6 +173,7 @@ struct FakeSvga
             u.w = take();
             u.h = take();
             updates.push_back(u);
+            Show(u);
             fifo[3] = stop;
         }
     }
@@ -271,6 +293,7 @@ struct World
     u32 rebinds = 0u;
     u32 fail_rebinds = 0u; // the next N rebinds fail
     u32 drops = 0u;
+    u32 snapshot_drops = 0u;   // the next compose repaints everything
     std::vector<u32> port_ios; // every port touched
 };
 
@@ -284,6 +307,7 @@ void Reset()
     gpu::DisplayResetTopology();
     gpu::SetSafeMode(false);
     g_w = World{};
+    g_w.fb.virt = g_w.dev.memory.data();
     g_w.fb.phys = kVramPhys;
     g_w.fb.width = 1280u;
     g_w.fb.height = 800u;
@@ -615,30 +639,56 @@ void TestSetModeRefusalsAndRollback()
     EXPECT_EQ(g_w.fb.width, 1280u);
 }
 
+// What a compose with a dropped snapshot does: every pixel, then its damage.
+void Compose(u32 x, u32 y, u32 w, u32 h)
+{
+    std::fill(g_w.dev.memory.begin(), g_w.dev.memory.end(), 0x00336699u);
+    Present(x, y, w, h);
+}
+
 void TestDpms()
 {
     Reset();
     Boot();
+    EXPECT_TRUE(g_w.dev.Lit());
     EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::Off));
-    EXPECT_EQ(g_w.dev.enable, 0u);
-    Present(0u, 0u, 10u, 10u); // drawn while dark
+    g_w.dev.Process();
+    EXPECT_FALSE(g_w.dev.Lit());
+    Compose(0u, 0u, 10u, 10u); // drawn while dark
+    g_w.dev.Process();
+    EXPECT_FALSE(g_w.dev.Lit());
 
     // A mode switch in the dark must not light the screen, applied or not.
     EXPECT_TRUE(gpu::DisplaySetModeDetailed(1024u, 768u) == gpu::DisplaySetModeResult::kApplied);
-    EXPECT_EQ(g_w.dev.enable, 0u);
+    g_w.dev.Process();
+    EXPECT_FALSE(g_w.dev.Lit());
     g_w.fail_rebinds = 1u;
     EXPECT_TRUE(gpu::DisplaySetModeDetailed(800u, 600u) == gpu::DisplaySetModeResult::kRecoveredPrior);
-    EXPECT_EQ(g_w.dev.enable, 0u);
+    g_w.dev.Process();
+    EXPECT_FALSE(g_w.dev.Lit());
     EXPECT_TRUE(gpu::DpmsGet() == gpu::DpmsState::Off);
 
+    // Waking asks for a full repaint, and whatever the first damage is, the
+    // host gets the whole screen.
     g_w.dev.updates.clear();
+    g_w.snapshot_drops = 0u;
     EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::On));
-    EXPECT_EQ(g_w.dev.enable, 1u);
+    EXPECT_EQ(g_w.snapshot_drops, 1u);
     EXPECT_EQ(g_w.dev.width, 1024u);
+    Compose(5u, 5u, 10u, 10u);
     g_w.dev.Process();
-    EXPECT_FALSE(g_w.dev.updates.empty()); // the desktop is back without waiting for damage
+    EXPECT_TRUE(g_w.dev.Lit());
+    EXPECT_FALSE(g_w.dev.updates.empty());
     if (!g_w.dev.updates.empty())
         EXPECT_TRUE((g_w.dev.updates.back() == Update{0u, 0u, 1024u, 768u}));
+
+    // A host that does not take the black frame leaves the screen lit, so
+    // the bookkeeper must not say Off.
+    g_w.dev.host_stuck = true;
+    for (u32 i = 0u; i < 8000u; ++i)
+        Present(1u, 1u, 2u, 2u);
+    EXPECT_FALSE(gpu::DpmsSetState(gpu::DpmsState::Off));
+    EXPECT_TRUE(gpu::DpmsGet() == gpu::DpmsState::On);
 }
 
 void TestDriverRestarts()
@@ -783,6 +833,7 @@ bool FramebufferRebind(u64 phys, u32 width, u32 height, u32 pitch, u8 bpp)
         --g_w.fail_rebinds;
         return false;
     }
+    g_w.fb.virt = g_w.dev.memory.data() + (phys - kVramPhys) / 4u;
     g_w.fb.phys = phys;
     g_w.fb.width = width;
     g_w.fb.height = height;
@@ -801,6 +852,10 @@ bool FramebufferEnableWriteCombining()
 void FramebufferDropComposeBuffers()
 {
     ++g_w.drops;
+}
+void FramebufferDropSnapshot()
+{
+    ++g_w.snapshot_drops;
 }
 void FramebufferSetPresentHook(FramebufferPresentFn fn)
 {
