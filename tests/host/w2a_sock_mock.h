@@ -52,7 +52,8 @@ typedef struct
     /* runs once, inside the next recv: stands for another thread acting while
      * the call is blocked */
     void (*on_recv)(void);
-    int stray_closes; /* close of a socket create never returned */
+    void (*on_close)(void); /* the same, inside the next close */
+    int stray_closes;       /* close of a socket create never returned */
 } W2aSockMock;
 
 static W2aSockMock g_w2a_sock;
@@ -173,6 +174,12 @@ static inline long long w2a_sock_op(long long op, long long a1, long long a2, lo
     case W2A_SOP_CLOSE:
         if (a1 != g_w2a_sock.create_rc)
             ++g_w2a_sock.stray_closes;
+        if (g_w2a_sock.on_close)
+        {
+            void (*hook)(void) = g_w2a_sock.on_close;
+            g_w2a_sock.on_close = 0;
+            hook();
+        }
         return 0;
     default:
         return -1;

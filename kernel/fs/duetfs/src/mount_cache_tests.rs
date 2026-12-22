@@ -530,7 +530,11 @@ fn a_call_inside_another_leaves_no_state() {
 
     let opens = FS_OPENS.with(|n| n.get());
     assert_eq!(stat(&d, "/inner").0, STATUS_OK);
-    assert_eq!(FS_OPENS.with(|n| n.get()) - opens, 1, "the next call mounts from the device");
+    assert_eq!(
+        FS_OPENS.with(|n| n.get()) - opens,
+        1,
+        "the next call mounts from the device"
+    );
     assert_eq!(create(&d, "/after", NODE_KIND_FILE).0, STATUS_OK);
     let names: Vec<String> = view(&m.blocks.borrow()).into_iter().map(|(n, _)| n).collect();
     assert_eq!(names, ["after", "data", "inner"]);

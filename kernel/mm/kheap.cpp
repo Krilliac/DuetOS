@@ -202,8 +202,9 @@ constexpr u32 kInvalidBin = 0xFFFFFFFFu;
 // LAST in init, so a true value implies every cache pointer is valid.
 constinit bool g_route_enabled = false;
 constinit SlabCache* g_route_caches[kSlabRouteClassCount] = {};
-constinit util::SatU64 g_routed_alloc_count = 0;
-constinit util::SatU64 g_routed_free_count = 0;
+// Atomic: the route path runs outside g_kheap_lock, on every CPU at once.
+constinit util::SatAtomicU64 g_routed_alloc_count = 0;
+constinit util::SatAtomicU64 g_routed_free_count = 0;
 
 // Route-cache object layout: [16 B route header | class payload | 16 B
 // trailer canary]. All class payloads are multiples of 16, so the

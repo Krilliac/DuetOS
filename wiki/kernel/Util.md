@@ -34,7 +34,7 @@ the log, it does not belong here.
 | File | Purpose |
 |------|---------|
 | [`types.h`](../../kernel/util/types.h) | Fixed-width integer aliases (`u8..u64`, `i8..i64`, `uptr`, `usize`, `isize`). The kernel-wide naming convention. |
-| [`saturating.h`](../../kernel/util/saturating.h) | Saturating arithmetic — `SatAddU64`, `SatSubU64`, etc. Avoid wrap on counters. |
+| [`saturating.h`](../../kernel/util/saturating.h) | Saturating arithmetic: `SatAdd`, `SatSub`, `SatMul`, and counters that clamp instead of wrapping. `SatU8`..`SatU64` are for a counter that one lock or one CPU owns; `SatAtomicU64` (or `SatAtomicAdd` on a plain word) is for one that several CPUs change without a common lock. |
 | [`debug_assert.h`](../../kernel/util/debug_assert.h) | `DEBUG_ASSERT(cond)` (compile-out in release), `DEBUG_UNREACHABLE()`. |
 | [`build_config.h`](../../kernel/util/build_config.h) | Compile-time feature gates (`DUETOS_KLOG_COMPILE_FLOOR`, etc.). |
 | [`cache.h`](../../kernel/util/cache.h) | Cache-line size, alignment helpers, prefetch wrappers. |

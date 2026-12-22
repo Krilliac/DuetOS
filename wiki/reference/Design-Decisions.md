@@ -19949,3 +19949,12 @@ Rejected:
   big-integer long division for everything else, including every float.
   **Rules out** a table-driven Eisel-Lemire path: more code and data to verify
   for a CRT parser.
+
+### Counters shared by several CPUs are `SatAtomicU64` (2026-12-22, n-tsan)
+
+- **Decision:** a saturating counter that no single lock or CPU owns is declared `util::SatAtomicU64`; its operators are one relaxed compare-exchange each. `SatU64` stays the plain load, add and store, for counters under one lock.
+- **Why:** `++` on a `SatU64` lost counts in `KMalloc` / `KFree`, which count routed objects outside `g_kheap_lock`, and the boot self-test compares those counters exactly. The type at the declaration decides, so no call site can forget it.
+
+Rejected:
+- Making `Saturating<T>` itself atomic. Most of its counters are bumped under a lock, some on every frame allocation, and would pay a locked instruction for nothing.
+- Taking `g_kheap_lock` for the count. The slab route exists to stay out of that lock.
