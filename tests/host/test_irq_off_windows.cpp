@@ -5,9 +5,16 @@
  *   A. arch::SerialWriteN (verbatim from serial.cpp): one console write holds
  *      the serial lock, interrupts off, for at most 256 bytes at a time; a
  *      line of up to 256 bytes is never split.
+ *      Its slices are counted on the wire, where a newline is CR+LF.
  *   B. RamVol growth (tmpfs.cpp verbatim): no page is allocated or cleared
  *      while the RamVol lock is held, and quota, contents and failure
  *      rollback stay exact.
+ *   C. The interrupt flag itself. A syscall handler starts with IF=0 (both
+ *      entry paths mask it), so dropping a lock is not enough: releasing it
+ *      restores IF=0. g_if models the flag; the real SYS_WRITE handler and the
+ *      RamVol calls are entered with IF=0, and IF must be on between console
+ *      slices and while frames are allocated, zeroed and freed, and off again
+ *      on return.
  */
 
 #include "host_test_helper.h"
@@ -17,8 +24,10 @@
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
 #include "mm/page.h"
+#include "proc/process.h"
 #include "sync/spinlock.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -34,6 +43,9 @@ int g_lock_depth = 0;        // spinlock holds of this single-threaded test
 int g_allocs_under_lock = 0; // frames taken with the lock held
 int g_frees_under_lock = 0;  // frames given back with the lock held
 i64 g_frames_until_oom = -1; // -1 = never fail
+bool g_if = true;            // RFLAGS.IF of the one CPU
+int g_frame_work_if_off = 0; // unlocked frame work (allocate, zero, free) with IF off
+int g_frame_work = 0;        // the same, whatever IF was
 std::map<u64, std::unique_ptr<u8[]>> g_frames;
 u64 g_next_frame = 0x100000;
 } // namespace
@@ -43,7 +55,9 @@ namespace duetos::sync
 IrqFlags SpinLockAcquire(SpinLock&)
 {
     ++g_lock_depth;
-    return IrqFlags{0};
+    const IrqFlags was{g_if ? 1ULL << 9 : 0};
+    g_if = false;
+    return was;
 }
 core::Result<IrqFlags> SpinLockTryAcquire(SpinLock& lock)
 {
@@ -51,9 +65,10 @@ core::Result<IrqFlags> SpinLockTryAcquire(SpinLock& lock)
         return core::Err{core::ErrorCode::Deadlock};
     return SpinLockAcquire(lock);
 }
-void SpinLockRelease(SpinLock&, IrqFlags)
+void SpinLockRelease(SpinLock&, IrqFlags flags)
 {
     --g_lock_depth;
+    g_if = (flags.rflags & (1ULL << 9)) != 0;
 }
 } // namespace duetos::sync
 
@@ -69,8 +84,25 @@ void LogWithString(LogLevel, const char*, const char*, const char*, const char*,
 void LogWith2Values(LogLevel, const char*, const char*, const char*, u64, const char*, u64, const char*, u32) {}
 } // namespace duetos::core
 
+namespace
+{
+void NoteFrameWork()
+{
+    if (g_lock_depth != 0)
+        return;
+    ++g_frame_work;
+    if (!g_if)
+        ++g_frame_work_if_off;
+}
+} // namespace
+
 namespace duetos::mm
 {
+bool CopyFromUser(void* dst, const void* user_src, u64 len)
+{
+    std::memcpy(dst, user_src, static_cast<std::size_t>(len));
+    return true;
+}
 void* KMalloc(u64 bytes)
 {
     return std::calloc(1, static_cast<std::size_t>(bytes));
@@ -83,6 +115,7 @@ core::Result<PhysAddr> AllocateFrame()
 {
     if (g_lock_depth != 0)
         ++g_allocs_under_lock;
+    NoteFrameWork();
     if (g_frames_until_oom == 0)
         return core::Err{core::ErrorCode::OutOfMemory};
     if (g_frames_until_oom > 0)
@@ -97,6 +130,7 @@ void FreeFrame(PhysAddr frame)
 {
     if (g_lock_depth != 0)
         ++g_frees_under_lock;
+    NoteFrameWork();
     EXPECT_EQ(g_frames.erase(frame), 1u);
 }
 u64 FreeFramesCount()
@@ -105,6 +139,7 @@ u64 FreeFramesCount()
 }
 void* PhysToVirt(PhysAddr phys)
 {
+    NoteFrameWork();
     auto it = g_frames.find(phys & ~(kPageSize - 1));
     return it == g_frames.end() ? nullptr : it->second.get() + (phys & (kPageSize - 1));
 }
@@ -122,21 +157,32 @@ u32 CurrentCpuIdOrBsp()
 namespace duetos::arch
 {
 void SerialWrite(const char*) {}
+void SerialWriteHex(u64) {}
 
 namespace
 {
 struct SerialLockScope
 {
     bool bypass;
+    bool was_if;
 };
 bool g_bypass = false;
+int g_gaps_if_off = 0;            // slice ends at which IF stayed off
 std::vector<std::string> g_holds; // bytes written per lock hold (or bypass write)
 SerialLockScope EnterSerialCritical()
 {
     g_holds.emplace_back();
-    return {g_bypass};
+    const bool was = g_if;
+    if (!g_bypass)
+        g_if = false;
+    return {g_bypass, was};
 }
-void LeaveSerialCritical(const SerialLockScope&) {}
+void LeaveSerialCritical(const SerialLockScope& s)
+{
+    g_if = s.was_if;
+    if (!g_if)
+        ++g_gaps_if_off;
+}
 enum PanicClaimResult
 {
     kClaimAcquired,
@@ -155,13 +201,61 @@ void WriteBytesRaw(const char* data, u64 len)
 } // namespace
 
 #include "iow_serial_write_n.inc"
+#include "iow_serial_write_from_task.inc"
 } // namespace duetos::arch
+
+// ---- syscall.cpp SYS_WRITE handler ------------------------------------------
+namespace duetos::core
+{
+namespace
+{
+Process g_writer{};
+constexpr i64 kSysErrnoEBADF = -9;
+constexpr i64 kSysErrnoEACCES = -13;
+constexpr i64 kSysErrnoEFAULT = -14;
+constexpr u64 kSyscallWriteMax = 4096;
+void PeCompatSmokeObserve(const char*, u64) {}
+} // namespace
+Process* CurrentProcess()
+{
+    return &g_writer;
+}
+bool ProcessHasCap(const Process*, Cap)
+{
+    return true;
+}
+u64 RecordSandboxDenial(Cap)
+{
+    return 0;
+}
+bool ShouldLogDenial(u64)
+{
+    return false;
+}
+const char* CapName(Cap)
+{
+    return "";
+}
+namespace
+{
+#include "iow_sys_write.inc"
+} // namespace
+} // namespace duetos::core
 
 #include "../../kernel/fs/tmpfs.cpp"
 
 namespace
 {
 constexpr std::size_t kMaxHold = 256;
+
+// Bytes a hold puts on the wire: the UART gets CR+LF for a newline.
+std::size_t WireBytes(const std::string& s)
+{
+    std::size_t n = s.size();
+    for (const char c : s)
+        n += (c == '\n') ? 1u : 0u;
+    return n;
+}
 
 std::string WriteSerial(const std::string& text)
 {
@@ -178,16 +272,21 @@ void TestSerialHoldsAreBounded()
     const std::string solid(4096, 'x');
     EXPECT_TRUE(WriteSerial(solid) == solid);
     for (const std::string& h : arch::g_holds)
-        EXPECT_TRUE(h.size() <= kMaxHold);
+        EXPECT_TRUE(WireBytes(h) <= kMaxHold);
+
+    const std::string newlines(4096, '\n');
+    EXPECT_TRUE(WriteSerial(newlines) == newlines);
+    for (const std::string& h : arch::g_holds)
+        EXPECT_TRUE(WireBytes(h) <= kMaxHold);
 
     // Lines of every length up to the slice size stay whole.
     std::string text;
-    for (std::size_t n = 1; n <= kMaxHold; n += 17)
+    for (std::size_t n = 1; n < kMaxHold; n += 17)
         text += std::string(n - 1, static_cast<char>('a' + n % 26)) + "\n";
     EXPECT_TRUE(WriteSerial(text) == text);
     for (const std::string& h : arch::g_holds)
     {
-        EXPECT_TRUE(h.size() <= kMaxHold);
+        EXPECT_TRUE(WireBytes(h) <= kMaxHold);
         EXPECT_TRUE(!h.empty() && h.back() == '\n');
     }
 
@@ -198,6 +297,56 @@ void TestSerialHoldsAreBounded()
     EXPECT_TRUE(WriteSerial(solid) == solid);
     EXPECT_EQ(arch::g_holds.size(), 1u);
     arch::g_bypass = false;
+}
+
+// What a program does: enter the SYS_WRITE handler with IF=0.
+void TestSysWriteOpensInterruptWindows()
+{
+    const std::string text(4096, 'x');
+    arch::g_holds.clear();
+    arch::g_gaps_if_off = 0;
+    g_if = false;
+    EXPECT_EQ(core::DoWrite(1, text.data(), text.size()), 4096);
+    EXPECT_FALSE(g_if); // the return path needs it off again
+    g_if = true;
+    EXPECT_EQ(arch::g_holds.size(), 16u);
+    EXPECT_EQ(arch::g_gaps_if_off, 0);
+}
+
+// The same for /tmp: grow, fail half-way, shrink and delete with IF=0 at entry.
+void TestRamVolOpensInterruptWindows()
+{
+    constexpr u64 kMiB = 1024 * 1024;
+    fs::g_ram_quota_bytes = fs::g_ram_used_bytes + 8 * kMiB;
+    g_frame_work = 0;
+    g_frame_work_if_off = 0;
+    g_if = false;
+    const auto worked = [](const char* what)
+    {
+        if (g_frame_work == 0 || g_frame_work_if_off != 0 || g_if)
+        {
+            std::fprintf(stderr, "%s: frame work %d, with IF off %d, IF after %d\n", what, g_frame_work,
+                         g_frame_work_if_off, int(g_if));
+            EXPECT_TRUE(false);
+        }
+        g_frame_work = 0;
+        g_frame_work_if_off = 0;
+        g_if = false;
+    };
+    const char byte = 'x';
+    EXPECT_EQ(fs::RamVolWrite("/tmp/w", kMiB, &byte, 1), 1);
+    worked("write past the end");
+    EXPECT_TRUE(fs::RamVolTruncate("/tmp/w", 2 * kMiB));
+    worked("grow");
+    g_frames_until_oom = 40;
+    EXPECT_FALSE(fs::RamVolTruncate("/tmp/w", 3 * kMiB));
+    g_frames_until_oom = -1;
+    worked("failed grow");
+    EXPECT_TRUE(fs::RamVolTruncate("/tmp/w", kMiB));
+    worked("shrink");
+    EXPECT_TRUE(fs::RamVolUnlink("/tmp/w"));
+    worked("delete");
+    g_if = true;
 }
 
 bool AllZero(const char* path, u64 offset, u64 len)
@@ -281,6 +430,8 @@ void TestRamVolGrowsOutsideTheLock()
 int main()
 {
     TestSerialHoldsAreBounded();
+    TestSysWriteOpensInterruptWindows();
     TestRamVolGrowsOutsideTheLock();
+    TestRamVolOpensInterruptWindows();
     return ::duetos_host_test::finish_main("irq_off_windows");
 }

@@ -20,6 +20,7 @@
 #include "web/dom.h"
 #include "web/html.h"
 #include "web/js/engine.h"
+#include "web/js/utf16.h"
 #include "web/js_dom.h"
 #include "web/priv_binding.h"
 
@@ -164,6 +165,43 @@ const Case kChargedJs[] = {
      ""},
 };
 
+// Property lookups with page-made cost: long keys, long prototype chains and
+// slots left behind by deletes. Setup common to all: `s` / `t` are 60,000-byte
+// keys differing in the last byte, `o` holds `s`, `p` ends a 3,000-link chain,
+// `d` had 800 properties and keeps none.
+const char* const kLookupSetup =
+    "var x='x'.repeat(60000); var s=x+'a'; var t=x+'b'; var o={}; o[s]=1; var n=0; var i=0;"
+    "var p={}; for(i=0;i<3000;i++) p=Object.create(p); var q={}; function F(){}"
+    "var d={}; for(i=0;i<800;i++) d['k'+i]=1; for(i=0;i<800;i++) delete d['k'+i];";
+const Case kChargedLookups[] = {
+    {"read of a missing long key", "for(i=0;i<1500;i++) o[t];", ""},
+    {"read of a present long key", "for(i=0;i<1500;i++) o[s];", ""},
+    {"read of a prefix of a long key", "for(i=0;i<1500;i++) o[x];", ""},
+    {"overwrite of a long key", "for(i=0;i<1500;i++) o[s]=2;", ""},
+    {"long key made and dropped", "function f(){ var z={}; z[s]=1; return 1; } for(i=0;i<1500;i++) f();", ""},
+    {"long key in a literal", "function f(){ var z={[s]:1}; return 1; } for(i=0;i<1500;i++) f();", ""},
+    {"in with a long key", "for(i=0;i<1500;i++) t in o;", ""},
+    {"hasOwnProperty with a long key", "for(i=0;i<1500;i++) o.hasOwnProperty(t);", ""},
+    {"propertyIsEnumerable with a long key", "for(i=0;i<1500;i++) o.propertyIsEnumerable(t);", ""},
+    {"Object.hasOwn with a long key", "var h=Object.hasOwn; for(i=0;i<1500;i++) h(o,t);", ""},
+    {"delete of a long key", "for(i=0;i<1500;i++) delete o[t];", ""},
+    {"long key on a function", "F[s]=1; for(i=0;i<1500;i++) F[t];", ""},
+    {"getOwnPropertyDescriptor with a long key",
+     "var g=Object.getOwnPropertyDescriptor; function f(){ g(o,t); return 1; } for(i=0;i<1500;i++) f();", ""},
+    {"read through a long chain", "for(i=0;i<3000;i++) p.zz;", ""},
+    {"write through a long chain", "for(i=0;i<3000;i++) p.zz=1;", ""},
+    {"in through a long chain", "for(i=0;i<3000;i++) 'zz' in p;", ""},
+    {"symbol read through a long chain", "var y=Symbol.iterator; for(i=0;i<3000;i++) p[y];", ""},
+    {"symbol in through a long chain", "var y=Symbol.iterator; for(i=0;i<3000;i++) y in p;", ""},
+    {"instanceof through a long chain", "for(i=0;i<3000;i++) p instanceof F;", ""},
+    {"isPrototypeOf through a long chain", "for(i=0;i<3000;i++) q.isPrototypeOf(p);", ""},
+    {"__proto__ cycle check", "for(i=0;i<3000;i++) q.__proto__=p;", ""},
+    {"setPrototypeOf cycle check", "var g=Object.setPrototypeOf; for(i=0;i<3000;i++) g(q,p);", ""},
+    {"read on an emptied object", "for(i=0;i<8000;i++) d.zz;", ""},
+    {"Object.keys of an emptied object", "var g=Object.keys; function f(){ g(d); return 1; } for(i=0;i<8000;i++) f();",
+     ""},
+};
+
 // DOM snippets run inside a timer callback on a 4,000-element page: the pump's
 // budget is 500,000 steps, small enough to reach before the page's JS arena
 // fills with the function objects each `document.x` read creates.
@@ -227,6 +265,15 @@ void ExpectCharged(const char* label, const duetos::core::Result<void>& status)
     {
         std::fprintf(stderr, "FAIL: %s: want Timeout, got ok=%d err=%d console '%s'\n", label, int(bool(status)),
                      status ? 0 : int(status.error()), g_console);
+        ++g_failures;
+    }
+}
+
+void ExpectOk(const char* label, const duetos::core::Result<void>& status)
+{
+    if (!status)
+    {
+        std::fprintf(stderr, "FAIL: %s: want ok, got err=%d console '%s'\n", label, int(status.error()), g_console);
         ++g_failures;
     }
 }
@@ -342,6 +389,36 @@ void RunChargedCases()
                                           sizeof(g_console), cfg, js.data(), js.size()));
     }
 
+    const auto eval = [&js](const std::string& src, u64 budget)
+    {
+        js::EvalConfig cfg;
+        cfg.stepBudget = budget;
+        g_console[0] = '\0';
+        return js::JsEval(src.c_str(), static_cast<u32>(src.size()), nullptr, g_console, sizeof(g_console), cfg,
+                          js.data(), js.size());
+    };
+    // The setup and the loop on their own must fit the budget, or a Timeout
+    // would prove nothing.
+    constexpr u64 kLookupBudget = 200'000;
+    ExpectOk("lookup setup", eval(std::string(kLookupSetup) + "for(i=0;i<8000;i++) q.a;", kLookupBudget));
+    for (const Case& c : kChargedLookups)
+        ExpectCharged(c.label, eval(std::string(kLookupSetup) + c.script, kLookupBudget));
+    // One parse of many long keys with a common prefix compares each new key
+    // with all earlier ones; it must stop inside the call.
+    ExpectCharged("JSON.parse of many long keys",
+                  eval("var x='x'.repeat(1000); var k=[]; for(var i=0;i<300;i++) k.push('\"'+x+i+'\":1');"
+                       "JSON.parse('{'+k.join(',')+'}');",
+                       50'000));
+    // Variable names are keys too.
+    const std::string name(10000, 'v');
+    ExpectOk("long variable name", eval("var " + name + "a=1; var i=0; " + name + "a;", kSmallBudget));
+    ExpectCharged("read of a long variable name",
+                  eval("var " + name + "a=1; for(var i=0;i<5000;i++) " + name + "a;", kSmallBudget));
+    ExpectCharged("write of a long variable name",
+                  eval("var " + name + "a=1; for(var i=0;i<5000;i++) " + name + "a=2;", kSmallBudget));
+    ExpectCharged("parameter with a long name",
+                  eval("function f(" + name + "a){ return 1; } for(var i=0;i<5000;i++) f(1);", kSmallBudget));
+
     std::string html = "<html><body>";
     for (int i = 0; i < 3999; ++i)
         html += "<i></i>";
@@ -384,6 +461,37 @@ void RunChargedCases()
 }
 } // namespace
 
+// Property-key equality against the UTF-16 definition, over every pair of
+// short strings built from pieces that fuse, split or are malformed.
+void TestKeyEquality()
+{
+    const char* const pieces[] = {"a",    "b",    "\xC3", "\x83",         "\xC3\x83",         "\xED\xA0\x80",
+                                  "\xED", "\xB0", "\x80", "\xED\xB0\x80", "\xF0\x90\x80\x80", "\xF0\x90"};
+    std::vector<std::string> all{""};
+    for (std::size_t from = 0, round = 0; round < 3; ++round)
+    {
+        const std::size_t to = all.size();
+        for (std::size_t i = from; i < to; ++i)
+            for (const char* p : pieces)
+                all.push_back(all[i] + p);
+        from = to;
+    }
+    int wrong = 0;
+    for (const std::string& a : all)
+        for (const std::string& b : all)
+        {
+            const js::JsString ja{a.data(), static_cast<u32>(a.size()), 0, 0};
+            const js::JsString jb{b.data(), static_cast<u32>(b.size()), 0, 0};
+            const bool want = js::CompareStringsUtf16(&ja, &jb) == 0;
+            wrong += js::EqualWtf8Bytes(a.data(), ja.len, b.data(), jb.len) != want;
+        }
+    if (wrong != 0)
+    {
+        std::fprintf(stderr, "FAIL: key equality: %d pairs differ from the UTF-16 definition\n", wrong);
+        ++g_failures;
+    }
+}
+
 int main()
 {
     const char* html = "<html><body><div id='box'></div></body></html>";
@@ -402,6 +510,7 @@ int main()
         }
     }
     RunChargedCases();
+    TestKeyEquality();
     if (g_failures != 0)
     {
         std::fprintf(stderr, "[test_web_js_dom_caps] FAILED (%d)\n", g_failures);
