@@ -214,8 +214,6 @@ void TestPredictor()
     EXPECT_EQ(pred.last_us, u32(0xFFFFFFFF));
 }
 
-// One idle CPU, one waker, no timer tick to paper over a lost wake: a wake
-// that goes missing leaves both sides waiting until the deadline.
 // A queued task ends the wait before it begins, once per wait. A task that has
 // just yielded is queued too, but there the CPU rests: asking for a pass would
 // hand it straight back, and a loop that polls with SchedYield would spin.
@@ -233,6 +231,8 @@ void TestAsksForPass()
     }
 }
 
+// One idle CPU, one waker, no timer tick to paper over a lost wake: a wake
+// that goes missing leaves both sides waiting until the deadline.
 void TestNoLostWake()
 {
     constexpr u32 kRounds = 50000;
