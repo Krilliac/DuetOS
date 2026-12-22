@@ -146,7 +146,9 @@ canonical `core::Spawn*File` API and starts the `svcmon` supervisor task.
 Everything except `usershell` is a test program (the probes and the `netd`
 echo daemon): `core/boot_optins.h` lets only a test build
 (`kBootSelfTests`) start those at boot, so a release boot spawns no probe
-and runs no demo daemon from this manager; `svc start <name>` still starts
+and runs no demo daemon; the authenticated bootstrap activation pass, which
+also carries `netd`, applies the same gate
+(`reason=test-build-only` in its report). `svc start <name>` still starts
 any of them. The supervisor:
 
 - polls liveness via `SchedProcessAlive(pid)` to track each service's

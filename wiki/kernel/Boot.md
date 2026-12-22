@@ -100,7 +100,7 @@ boot brings the machine up and nothing else. The decisions are pure functions in
 | Work | Test build | Release build |
 |------|------------|---------------|
 | Probe programs (`hello_native`, `nat_calc`, `nat_sysinfo`, `duet-pkg`, `netd_probe`, `pty_probe`) | autostart | `svc start <name>` |
-| `netd` echo daemon (127.0.0.1:7777) | autostart | `svc start netd`; the service-manifest launch still runs it |
+| `netd` echo daemon (127.0.0.1:7777) | autostart | `svc start netd`; the service-manifest launch skips it too and reports `reason=test-build-only` |
 | Mock `DuetOS-ISP` Wi-Fi backend | on | `mockisp=1` |
 | Live internet probe (DNS, ping, HTTP GET) | bare metal; `netsmoke=force` under a hypervisor | `netsmoke=force` |
 | NIC test broadcast frame | on | off |
@@ -118,8 +118,20 @@ first when a release boot wedges early.
 
 `tools/test/boot-serial-budget.py <serial.log>` fails when the bytes from
 the kernel's first line to "All subsystems online" exceed the budget
-(50 KB); the `autologin refused on release kernel` CI job runs it on the
+(40 KB); the `autologin refused on release kernel` CI job runs it on the
 shipped kernel's boot log.
+
+### Unexplained warnings
+
+The same job then runs
+`tools/test/boot-log-analyze.sh --strict-warnings <serial.log>`, which also
+fails on any `[W]` line that no regex in
+`tools/test/boot-log-warn-allowlist.txt` explains. Each entry there states
+why a healthy boot of the harness may print it. A state that is merely
+expected (a sensor a VM does not model, a blank disk) is not listed: the
+kernel logs it at Info, and keeps the warning for real hardware. A new
+warning therefore needs a fix, a lower level, or an entry with its reason.
+Use the flag on healthy boots only, not on fault-injection runs.
 
 ## Boot stack high-VMA alias
 

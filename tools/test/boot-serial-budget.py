@@ -15,9 +15,10 @@ import sys
 
 FIRST_KERNEL_LINE = b"[boot] DuetOS kernel reached long mode."
 ONLINE = b"All subsystems online"
-# Raw trace that loglevel=d brings back is off on a release boot; this leaves
-# some room for real hardware and new drivers.
-DEFAULT_BUDGET = 50 * 1024
+# Raw trace that loglevel=d brings back is off on a release boot. The CI release
+# boot writes about 36 KB; the margin covers a few new drivers, not the trace
+# coming back.
+DEFAULT_BUDGET = 40 * 1024
 
 
 def bytes_to_online(data: bytes):

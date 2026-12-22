@@ -7,3 +7,8 @@
 \[W\] seal : no TPM and no boot passphrase: accounts are NOT saved to disk
 # Hypervisor timing jitter; the BSP calibration is used instead.
 \[W\] arch/timer : AP LAPIC re-measurement failed or noisy
+# The CI release gate passes autologin=1 on purpose, to prove the refusal.
+\[W\] core/boot : autologin=1 refused: kernel built without DUETOS_LAB_BUILD
+# The harness boots scratch disks that no installer ever wrote. On a user's
+# machine this line matters, so it stays a warning in the kernel.
+\[W\] fs/sysvol : no install record on any DuetOS volume
