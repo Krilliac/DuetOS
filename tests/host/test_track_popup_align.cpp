@@ -117,7 +117,8 @@ void TestABottomAlignedPopupEndsAtItsAnchor()
     }
     // Separators are short rows: the height is a sum, not rows * height.
     const i64 h = FillRows(8, 2, 5);
-    EXPECT_EQ(h, static_cast<i64>(6u * duetos::drivers::video::kMenuRowHeight + 2u * kMenuSeparatorHeight + 2u * kMenuPanelPadY));
+    EXPECT_EQ(h, static_cast<i64>(6u * duetos::drivers::video::kMenuRowHeight + 2u * kMenuSeparatorHeight +
+                                  2u * kMenuPanelPadY));
     const Origin o = Align({8, 640, 720, kTpFlagBottomAlign});
     EXPECT_EQ(o.y + h, static_cast<i64>(720));
 }

@@ -47,18 +47,12 @@ namespace duetos::drivers::video
 struct QuickLaunchAction
 {
     bool valid = false;
-    bool IsValid() const
-    {
-        return valid;
-    }
+    bool IsValid() const { return valid; }
 };
 struct AeroStartAction
 {
     bool valid = false;
-    bool IsValid() const
-    {
-        return valid;
-    }
+    bool IsValid() const { return valid; }
 };
 enum class NetPanelMode : u8
 {
@@ -81,17 +75,14 @@ using duetos::u8;
 struct Rect
 {
     u32 x, y, w, h;
-    bool Contains(u32 px, u32 py) const
-    {
-        return px >= x && px < x + w && py >= y && py < y + h;
-    }
+    bool Contains(u32 px, u32 py) const { return px >= x && px < x + w && py >= y && py < y + h; }
 };
 
 // 1024x768, Duet theme: the keyboard's panel lies over the lower part of the
 // start menu, the console over its search field.
 constexpr Rect kDuetPanel{104, 240, 500, 458};
 // The search field is at (120, 254), 468x36: a press there keeps the menu open.
-constexpr Rect kDuetPower{520, 650, 60, 36};   // "Shut down": a press activates it and closes the menu
+constexpr Rect kDuetPower{520, 650, 60, 36}; // "Shut down": a press activates it and closes the menu
 constexpr Rect kAeroPanel{8, 300, 520, 420};
 constexpr Rect kAeroRow{20, 600, 240, 30};
 constexpr Rect kOskPanel{142, 472, 740, 220};
@@ -647,18 +638,9 @@ void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
     {
         struct
         {
-            bool Held() const
-            {
-                return g.app_mask != 0;
-            }
-            bool NeedsCancel(int) const
-            {
-                return false;
-            }
-            void Deliver(int, u8 mask)
-            {
-                g.app_mask = mask;
-            }
+            bool Held() const { return g.app_mask != 0; }
+            bool NeedsCancel(int) const { return false; }
+            void Deliver(int, u8 mask) { g.app_mask = mask; }
         } apps;
     } line_arbiter;
     const u8 buttons_eff = buttons;
