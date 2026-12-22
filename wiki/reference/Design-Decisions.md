@@ -19877,3 +19877,12 @@ Rejected:
 - **A STALL on the LED report is an answer, not a failure**: that interface is not asked again until it is plugged in again. A timeout keeps its retries.
 - **One mutex owns the 8042 while the system runs**; a keyboard command waits for a restart or a sleep to finish. Ruled out: a "busy" flag that makes the command give up (a Caps Lock press during a restart would leave the light wrong, and a check before the write still races) and telling keyboard and mouse bytes apart by the status register's aux bit (some emulated controllers do not set it).
 - **The PS/2 keyboard and mouse are one suspend participant.** S0ix and a refused suspend resume in reverse order, and the keyboard's start-up switches the mouse port off.
+
+### A resolved node names its mount, not only the slot (2026-12-22, n-audit-fs)
+
+- **An exFAT node carries the mount epoch** in `expected_mount_incarnation`, the field FAT32 uses, and every reader goes through the `*Pinned` calls. The side-by-side DLL loader and its cache carry the FAT32 mount incarnation. See [Mount Registry](../filesystem/Mount-Registry.md).
+
+Rejected:
+- Taking the epoch from the slot after the resolve: the remount can come in between, and then the pin names the wrong disk.
+- Holding the volume from the resolve to the read: `mount -u` would wait for a program that is being loaded, and a directory node (a jail root) lives as long as its process.
+- Dropping the cached DLLs of a volume at unmount: a process started from the old disk would still load DLLs of the new one.

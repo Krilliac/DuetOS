@@ -123,6 +123,23 @@ Today's wiring:
 registered ops; for those `VfsResolve` falls back to the ramfs root
 instead of returning a misleading "not found."
 
+## When a volume is replaced
+
+A registry slot or block handle in a `VfsNode` can name another disk by the time
+the node is read: `mount -u` frees the slot and the next mount takes it. Each
+backend has to answer that with an error, never with the other disk's data:
+
+| Backend | What ties a node to its mount |
+|---------|-------------------------------|
+| FAT32   | `mount_incarnation`, in the pins and in every `DirEntry` |
+| exFAT   | the mount epoch, in `expected_mount_incarnation`; read through the `*Pinned` calls |
+| DuetFS  | `expected_block_generation`; read through `DeviceForMountHandleForGeneration` |
+| ext4, NTFS | no unmount: a volume keeps its slot from the boot scan on, and its transfers fail by block generation once the disk changed |
+| SMB2, NFSv3 | the handle carries a generation |
+
+A new reader must use the node's pin. Taking the pin from the slot after the
+resolve is too late (`tests/host/test_vfs_remount_read.cpp`).
+
 ## Why no ramfs in the vtable
 
 `VfsResolve` is **always** called with an explicit ramfs root

@@ -40,10 +40,12 @@ array, so the import binder has one code path regardless of origin.
 The last row is **side-by-side loading** — how essentially all real
 software ships. `SpawnPeFile` takes an on-disk origin (volume + path),
 derives the directory once, and records it on the `Process`
-(`sxs_volume` / `sxs_dir`). Both the load-time import binder and the
-runtime `SYS_DLL_LOAD_FROM_PATH` (`LoadLibraryW`) read that one field,
-so there is a single search path per process rather than a bind-time
-and a run-time answer that can disagree.
+(`sxs_volume` / `sxs_mount_incarnation` / `sxs_dir`). Both the load-time
+import binder and the runtime `SYS_DLL_LOAD_FROM_PATH` (`LoadLibraryW`) read
+those fields, so there is a single search path per process rather than a
+bind-time and a run-time answer that can disagree. The search and the file
+cache stay on that one mount: another disk in the same volume slot has no DLLs
+for this process.
 
 Runtime loading is coordinated by `SYS_DLL_LIFECYCLE` (`233`) and
 `SYS_DLL_LOAD_FROM_PATH` (`205`) under userland recursive `g_loader_cs`:
