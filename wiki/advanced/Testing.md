@@ -117,6 +117,18 @@ of boot. See [Attack Simulation](../security/Attack-Simulation.md).
   no `gen_<name>_seeds.py` or a generator writes nothing, and `fuzz-all.sh` fails a
   harness whose generator exits non-zero or leaves an empty corpus.
 
+  A harness must get past the gates a mutated file never passes. The disk targets
+  (`fuzz_fat32`, `fuzz_exfat`, `fuzz_ntfs`, `fuzz_ext4`) take an image plus a short
+  operation script (`host_shim/fuzz_disk.h`) and run it through the write API on a
+  private copy; short `fuzz_ntfs` inputs are a script on a volume the kernel's own
+  formatter made. Mutators repair CRCs, additive checksums and the firmware digest
+  (`host_shim/fuzz_fixup.h`); one input in 16 stays unrepaired so the refusals are
+  tested too. A parser with a registry has to be reset after every input: exFAT and
+  GPT hold eight volumes, and the old harnesses stopped testing after the eighth.
+  `fuzz_webimg` covers the browser's own PNG / APNG / JPEG / ICO decoders,
+  `fuzz_fwtables` the DMAR, IVRS, SMBIOS and Multiboot2 crates, and `fuzz_aml_eval`
+  runs the methods of a mutated DSDT in the AML interpreter.
+
 ## Host-test sanitizers
 
 The ASan+UBSan lane (`DUETOS_HOST_TESTS_SANITIZERS`, on by default) builds with

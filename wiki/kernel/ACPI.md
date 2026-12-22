@@ -38,6 +38,11 @@ ACPI on DuetOS is two things:
    `AmlEvaluateInteger(...)`. A boot self-test
    (`AmlEvalSelfTest`) drives synthetic bytecode and emits
    `[acpi/aml-eval] selftest PASS`.
+   One evaluation is bounded as a whole, across every method call and Name
+   lookup it makes: 64 nested operands, 32 nested blocks, 250000 steps, 10 s of
+   `Stall` + `Sleep`, and 24 KiB kept free above the stack guard page. Past a
+   bound it fails with `Unsupported` and logs one WARN. Fuzzed by
+   `tests/fuzz/fuzz_aml.cpp` (`fuzz_aml_eval`), pinned by `aml_eval_bounds`.
 
 Full ACPICA parity (CreateField/CreateByteField, real Mutex object
 semantics, GPIO / GenericSerialBus / IPMI region spaces, computed
