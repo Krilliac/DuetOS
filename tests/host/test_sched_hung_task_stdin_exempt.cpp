@@ -1,6 +1,7 @@
 // A task parked on its process's console-stdin wait queue (an interactive
 // shell waiting for a keystroke) is not hung, and only that wait is exempt:
-// the same process blocked anywhere else is still reported.
+// the same process blocked anywhere else is still reported. A wait queue
+// marked idle_wait is skipped too.
 //
 // Compiled verbatim from kernel/sched/sched.cpp: SchedSnapshotBlockedTasks,
 // the hung-task detector's source of blocked tasks.
@@ -136,10 +137,29 @@ void TestExemptTaskDoesNotConsumeCapacity()
     EXPECT_EQ(g_lock_depth, 0);
 }
 
+// A queue marked idle_wait (an endless wait for an exit, or for nothing) is
+// not a hang; the same kind of queue without the mark is.
+void TestIdleWaitQueueIsNotReported()
+{
+    sched::WaitQueue parked{};
+    parked.idle_wait = true;
+    sched::WaitQueue unmarked{};
+    sched::Task tasks[2];
+    tasks[0].waiting_on = &parked;
+    tasks[1].waiting_on = &unmarked;
+    Link(tasks, 2u);
+
+    sched::SchedBlockedTaskInfo out[4] = {};
+    EXPECT_EQ(sched::SchedSnapshotBlockedTasks(out, 4u), 1u);
+    EXPECT_EQ(out[0].id, 2u);
+    EXPECT_EQ(g_lock_depth, 0);
+}
+
 } // namespace
 
 int main()
 {
+    TestIdleWaitQueueIsNotReported();
     TestOnlyTheStdinWaitIsExempt();
     TestExemptTaskDoesNotConsumeCapacity();
     return duetos_host_test::finish_main("sched_hung_task_stdin_exempt");
