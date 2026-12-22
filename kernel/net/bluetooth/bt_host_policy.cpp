@@ -11,14 +11,6 @@ namespace
 constexpr u16 kAppearanceHidFirst = 0x03C0u;
 constexpr u16 kAppearanceHidLast = 0x03CFu;
 
-bool SameAddress(const SmpAddress& a, const SmpAddress& b)
-{
-    bool same = a.type == b.type;
-    for (u32 i = 0u; i < 6u; ++i)
-        same = same && a.addr[i] == b.addr[i];
-    return same;
-}
-
 } // namespace
 
 BtAutoConnectPolicy BtDefaultAutoConnectPolicy()
@@ -35,6 +27,14 @@ SmpAddress BtToSmpAddress(const LeAddress& a)
     for (u32 i = 0u; i < 6u; ++i)
         out.addr[i] = a.addr[i];
     return out;
+}
+
+bool BtSameAddress(const SmpAddress& a, const SmpAddress& b)
+{
+    bool same = a.type == b.type;
+    for (u32 i = 0u; i < 6u; ++i)
+        same = same && a.addr[i] == b.addr[i];
+    return same;
 }
 
 bool BtIsHidAdvertiser(const LeScanResult& r)
@@ -69,7 +69,7 @@ const BtReconnectBackoff::Entry* BtReconnectBackoff::Find(const SmpAddress& bond
 {
     for (u32 i = 0u; i < kSmpMaxBonds; ++i)
     {
-        if (entries_[i].live && SameAddress(entries_[i].peer, bond_peer))
+        if (entries_[i].live && BtSameAddress(entries_[i].peer, bond_peer))
             return &entries_[i];
     }
     return nullptr;

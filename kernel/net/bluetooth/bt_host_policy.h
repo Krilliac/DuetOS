@@ -42,6 +42,8 @@ BtAutoConnectPolicy BtDefaultAutoConnectPolicy();
 /// The SMP form of a link address (identity forms 2/3 become public/random).
 SmpAddress BtToSmpAddress(const LeAddress& a);
 
+bool BtSameAddress(const SmpAddress& a, const SmpAddress& b);
+
 /// HID service UUID (0x1812) advertised, or a HID appearance (0x03C0..0x03CF).
 bool BtIsHidAdvertiser(const LeScanResult& r);
 

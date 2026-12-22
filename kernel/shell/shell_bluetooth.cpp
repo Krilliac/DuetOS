@@ -242,7 +242,7 @@ void BtPrintHost()
     ConsoleWriteln("");
 }
 
-// `bt connect|confirm|passkey|host`. Returns true if argv[1] was one of
+// `bt connect|forget|confirm|passkey|host|uart`. Returns true if argv[1] was one of
 // them. Pairing answers and new connections admit an input device that
 // can type into the system, so they need admin.
 bool CmdBtHost(u32 argc, char** argv)
@@ -268,6 +268,30 @@ bool CmdBtHost(u32 argc, char** argv)
         }
         ConsoleWriteln(duetos::net::bluetooth::BtHostConnect(a) ? "BT: connecting (pairing answers: `bt confirm`)"
                                                                 : "BT: connect refused (host not attached / busy)");
+        return true;
+    }
+    if (StrEq(argv[1], "forget"))
+    {
+        if (!RequireAdmin("BT"))
+            return true;
+        duetos::net::bluetooth::LeAddress a{};
+        const bool is_random = argc >= 4 && StrEq(argv[3], "random");
+        const bool is_public = argc >= 4 && StrEq(argv[3], "public");
+        if (argc < 3 || !ParseBdAddrText(argv[2], a.addr) || (argc >= 4 && !is_random && !is_public))
+        {
+            ConsoleWriteln("BT: usage: bt forget <AA:BB:CC:DD:EE:FF> [public|random]");
+            return true;
+        }
+        // Without a type, either one is meant.
+        bool forgotten = false;
+        for (u8 type = 0u; type < 2u; ++type)
+        {
+            a.type = type;
+            if ((type == 0u) ? !is_random : !is_public)
+                forgotten = duetos::net::bluetooth::BtHostForget(a) || forgotten;
+        }
+        ConsoleWriteln(forgotten ? "BT: device forgotten; `bt connect` pairs it again"
+                                 : "BT: no paired device with that address");
         return true;
     }
     if (StrEq(argv[1], "confirm"))
@@ -443,7 +467,7 @@ void CmdBt(u32 argc, char** argv)
         ConsoleWriteln("  (try `bt events` to dump per-adapter event ring, `bt probe` to bring up btusb, "
                        "`bt uart <io-base> <baud> [target]` for COM2-4 H:4)");
         ConsoleWriteln("  (`bt host` stack state; `bt connect <addr>`, `bt confirm <handle> yes|no`, "
-                       "`bt passkey <handle> <n>` to pair)");
+                       "`bt passkey <handle> <n>` to pair; `bt forget <addr>` to unpair)");
     }
 }
 

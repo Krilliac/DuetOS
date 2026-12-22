@@ -177,6 +177,8 @@ class SspManager
     SspStoreResult StoreKey(const u8 addr[6], const u8 key[16], u8 key_type);
     const SspBond* FindBond(const u8 addr[6]) const;
     void RemoveBond(const u8 addr[6]);
+    /// Remove the bond and end the device's link. False if there is no bond.
+    bool Forget(const u8 addr[6]);
     u32 BondCount() const;
     u32 Conflicts() const { return conflicts_; }
 

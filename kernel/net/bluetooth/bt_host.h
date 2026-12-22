@@ -83,6 +83,11 @@ bool BtHostStartScan(bool active);
 bool BtHostStopScan();
 bool BtHostConnect(const LeAddress& peer);
 bool BtHostDisconnect(u16 handle);
+/// Delete the bond with `peer` (its link, identity or current private
+/// address; LE and classic) and end its link, so the device can pair again.
+/// The host never replaces a bond by itself: whoever fails to use the stored
+/// key may be someone else with a copied address. False if there is no bond.
+bool BtHostForget(const LeAddress& peer);
 /// Automatic reconnect of bonded, trusted HID devices (default on): the host
 /// scans passively while one of them has no link. Never enables connecting to
 /// unknown advertisers.

@@ -390,7 +390,8 @@ inline constexpr ShellCommandInfo kCommandSet[] = {
     {"bluetooth", ShellHelpGroup::Devices, "bluetooth [probe|events|host]", "ALIAS OF BT", nullptr},
     {"bt", ShellHelpGroup::Devices, "bt [probe|events|host]", "BLUETOOTH CONTROLLER STATUS & SCAN",
      "bt connect AA:BB:CC:DD:EE:FF [public|random]    bt confirm HANDLE yes|no\n"
-     "bt passkey HANDLE 000000-999999   THE PASSKEY IS MASKED, NOT IN HISTORY"},
+     "bt passkey HANDLE 000000-999999   THE PASSKEY IS MASKED, NOT IN HISTORY\n"
+     "bt forget AA:BB:CC:DD:EE:FF [public|random]   DELETE A PAIRING"},
     {"cpufeatures", ShellHelpGroup::Introspect, "cpufeatures", "ENABLED CPU FEATURE BITS (SMEP/SMAP/UMIP/NX/FSGSBASE/PKU/...)", nullptr},
     {"cpufreq", ShellHelpGroup::Devices, "cpufreq [set VALUE [EPP]]", "P-STATE WINDOW; set NEEDS CAP PowerTune + cpufreq=tune",
      "cpufreq epb 0..15|NAME   SETS IA32_ENERGY_PERF_BIAS (SAME GATES)\n"

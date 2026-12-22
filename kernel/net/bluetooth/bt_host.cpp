@@ -285,6 +285,9 @@ void SmpComplete(void*, u16 handle, u8 status, const SmpBond* bond)
     if (status != 0u)
     {
         KLOG_WARN_V(kSubsys, "LE pairing / encryption failed, reason", status);
+        if (status == kSmpErrLocalEncryptionFailed && BondFor(l->peer) != nullptr)
+            KLOG_WARN(kSubsys, "a bonded device did not accept the stored key; if it was reset or paired elsewhere, "
+                               "run `bt forget <address>`, then `bt connect <address>`");
         l->gatt_started = false;
         (void)BtHidSetLinkAuthorized(handle, false);
         (void)g_le.Disconnect(handle, kHciReasonAuthFailure);
@@ -867,6 +870,38 @@ bool BtHostDisconnect(u16 handle)
     const bool ok = g_host.attached && g_le.Disconnect(handle, kHciReasonRemoteUserTerminated);
     Unlock();
     return ok;
+}
+
+bool BtHostForget(const LeAddress& peer)
+{
+    Lock();
+    bool removed = false;
+    const SmpBond* bond = g_host.attached ? BondFor(peer) : nullptr;
+    if (bond != nullptr)
+    {
+        // Links first: a link under a private address is only known to be this
+        // device while the bond exists.
+        for (u32 i = 0u; i < kLeMaxConnections; ++i)
+        {
+            HostLink& l = g_links[i];
+            if (!l.live || BondFor(l.peer) != bond)
+                continue;
+            l.gatt_started = false;
+            (void)BtHidSetLinkAuthorized(l.handle, false);
+            (void)g_le.Disconnect(l.handle, kHciReasonRemoteUserTerminated);
+        }
+        const SmpAddress stored = bond->peer;
+        if (g_host.auto_attempt && BtSameAddress(g_host.auto_bond, stored))
+            (void)g_le.CancelConnect();
+        g_backoff.Succeeded(stored); // no bond, nothing to hold back
+        removed = g_smp_store.Remove(stored);
+    }
+    if (g_host.attached && peer.type == 0u) // classic addresses are public
+        removed = g_ssp.Forget(peer.addr) || removed;
+    if (g_host.attached)
+        UpdateScan();
+    Unlock();
+    return removed;
 }
 
 void BtHostSetAutoConnectHid(bool on)
