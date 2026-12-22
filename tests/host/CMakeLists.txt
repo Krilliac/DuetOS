@@ -11134,6 +11134,11 @@ if(NOT MSVC)
     target_compile_options(test_kernel32_32_pipe PRIVATE ${_dp_win32_c_flags})
     add_test(NAME kernel32_32_pipe COMMAND test_kernel32_32_pipe)
 
+    # The Windows end of the "Linux ELF | Windows PE" boot smoke, on a mock kernel32.
+    add_executable(test_interop_pe_consumer test_interop_pe_consumer.c)
+    target_compile_options(test_interop_pe_consumer PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME interop_pe_consumer COMMAND test_interop_pe_consumer)
+
     add_executable(
         test_dp_win32_ntdll
         test_dp_win32_ntdll.c
