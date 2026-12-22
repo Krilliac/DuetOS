@@ -467,9 +467,15 @@ There is no engine-wide lock.
 
 The engine reaches the network only through the kernel HTTP/TLS
 stack (`net/http`, `tls_socket`). The engine runs in the kernel, so
-these HTTP and TLS calls are **not** capability-gated. Page script is
-limited by engine and browser policy (same-origin, CSP), not by a
-capability. Elevated-origin behaviour is described in
+these HTTP and TLS calls are **not** capability-gated.
+
+There is no Content-Security-Policy support. Unprivileged page script has
+no network API of its own: there is no `fetch` or `XMLHttpRequest`, and
+`window.duetos.net.fetch` exists only on an armed privileged origin. A
+script can still cause requests through the DOM, for example by adding an
+`<img>`. HTTP redirects check the origin: a cross-origin hop drops the
+caller's `Cookie` and `Authorization` values and never replays a POST
+body. Elevated-origin behaviour is described in
 [Privileged-Origin Mode](Privileged-Origin.md). See
 [Capabilities](../security/Capabilities.md).
 
