@@ -2561,8 +2561,8 @@ u32 VirtioGpuNumScanouts()
 
 bool VirtioGpuConsumeDisplayEvent()
 {
-    // One attempt, no wait: this runs every ui-ticker slice, and a busy
-    // domain (restart, modeset) just means "look again next slice".
+    // One attempt, no wait: this runs in the ui-ticker's 1 Hz pass, and a
+    // busy domain (restart, modeset) just means "look again next second".
     GpuDomainScope domain(0);
     if (!domain.Held() || !g_cq.up || g_last.device_cfg == nullptr ||
         g_device_cfg_length < kDevCfgEventsClear + sizeof(u32))

@@ -6,12 +6,14 @@
 // start menus were not on the list. The old Start menu was a popup menu, so
 // it was covered; the menu that replaced it was not.
 //
-// This compiles the kernel's own WidgetTooltipTrack and WidgetTooltipRender
+// This compiles the kernel's own WidgetTooltipTrack, WidgetTooltipRender and
+// the TooltipSchedule they plan the next compose with
 // (lifted from kernel/drivers/video/widget.cpp by host_kernel_function, with
 // ShellOverlayIsOpen when the kernel has one) against recording stand-ins
 // and drives them with each overlay open in turn.
 #include "host_test_helper.h"
 
+#include "drivers/video/ui_cadence.h"
 #include "util/types.h"
 
 #include <cstdio>
@@ -81,6 +83,9 @@ char g_tooltip_text[64] = {};
 u64 g_tooltip_arm_tick = 0;
 u32 g_tooltip_cursor_x = 0;
 u32 g_tooltip_cursor_y = 0;
+u64 g_tooltip_due_tick = kUiNoDeadline; // the win-timer's next tooltip compose
+bool g_tooltip_painted = false;
+bool g_cadence_kick_pending = false;
 
 // What the pointer is over, set by each case.
 u32 g_widget_under_pointer = kWidgetInvalid;
@@ -185,6 +190,8 @@ template <typename... Args> void ChromeTextDraw(ChromeTextRole, u32, u32, const 
 
 // ---- the kernel's code ---------------------------------------------------
 #include "sog_shell_overlay_is_open.inc"
+#include "sog_cadence_kick.inc"
+#include "sog_tooltip_schedule.inc"
 #include "sog_tooltip_render.inc"
 #include "sog_tooltip_track.inc"
 
@@ -218,6 +225,9 @@ void ResetWorld()
     g_tooltip_arm_tick = 0;
     g_tooltip_cursor_x = 0;
     g_tooltip_cursor_y = 0;
+    g_tooltip_due_tick = kUiNoDeadline;
+    g_tooltip_painted = false;
+    g_cadence_kick_pending = false;
     g_widget_under_pointer = kWidgetInvalid;
     g_taskbar_tip_under_pointer = nullptr;
     g_paint_calls = 0;
@@ -313,6 +323,9 @@ void TestArmedTooltipIsNotPaintedOnceAnOverlayOpens()
             std::printf("  an armed tooltip painted over the %s\n", c.name);
         }
         EXPECT_EQ(g_paint_calls, 0u);
+        // Held back means no compose is due for it either, or the win-timer
+        // would compose on every pass while the overlay is up.
+        EXPECT_TRUE(g_tooltip_due_tick == kUiNoDeadline);
 
         // Closing the overlay gives the tooltip back.
         g_open = {};

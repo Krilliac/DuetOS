@@ -30,9 +30,9 @@
 //   'a'          toggle auto-cycle
 //   'r'          reseed prng + reset particles / fire
 //
-// The demo runs at the ui-ticker's 1 Hz cadence (one draw per
-// second) when the desktop is idle, and on every key/mouse event
-// triggering a recompose.
+// The window asks for a 1 s repaint with WindowSetRepaintPeriod, so
+// the demo draws once a second when the desktop is idle, and on every
+// key/mouse event triggering a recompose.
 
 #include "util/types.h"
 #include "drivers/video/widget.h"

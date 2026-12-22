@@ -1854,6 +1854,11 @@ u8 ThemeEffectiveMotionIntensity()
     return t.motion_intensity;
 }
 
+bool ThemeMotionRequested()
+{
+    return g_motion_override == MotionOverride::kOn && ThemeEffectiveMotionIntensity() != 0;
+}
+
 const ShellStyleConfig& ShellStyleCurrent() noexcept
 {
     return g_shell_style;

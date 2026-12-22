@@ -861,6 +861,7 @@ void SettingsInit(WindowHandle handle)
 {
     g_state.handle = handle;
     duetos::drivers::video::WindowSetContentDraw(handle, DrawFn, nullptr);
+    duetos::drivers::video::WindowSetRepaintPeriod(handle, 1000U);
     duetos::drivers::video::WindowSetWheelHandler(handle, SettingsOnWheel);
 
     // Eleven buttons stacked vertically along the left of the panel.

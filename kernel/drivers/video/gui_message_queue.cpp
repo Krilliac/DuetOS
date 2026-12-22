@@ -193,11 +193,35 @@ bool GuiMessageEnsureQueue(u64 pid, u64 tid)
     return FindOrAllocateQueueLocked(pid, tid) != kGuiTaskQueueCapacity;
 }
 
-bool GuiMessagePost(u64 pid, u64 tid, const WindowMsg& message)
+namespace
+{
+
+// Append under both queue locks. False when the queue is full, retired or out
+// of tickets.
+bool AppendLocked(TaskMessageQueue& queue, const WindowMsg& message)
+{
+    if (queue.epoch == kMaxQueueEpoch)
+    {
+        (void)AdvanceEpochOrRetireLocked(queue);
+        return false;
+    }
+    if (queue.count >= kGuiTaskQueueDepth || queue.next_ticket == 0 || queue.next_ticket == static_cast<u64>(-1) ||
+        !AdvanceEpochOrRetireLocked(queue))
+    {
+        return false;
+    }
+    const u32 tail = (queue.head + queue.count) % kGuiTaskQueueDepth;
+    queue.entries[tail].message = message;
+    queue.entries[tail].ticket = queue.next_ticket++;
+    ++queue.count;
+    return true;
+}
+
+GuiTimerPostResult PostToTask(u64 pid, u64 tid, const WindowMsg& message, bool coalesce)
 {
     if (pid == 0 || tid == 0 || tid == static_cast<u64>(-1))
     {
-        return false;
+        return GuiTimerPostResult::Gone;
     }
 
     const sync::IrqFlags registry_flags = sync::SpinLockAcquire(g_queue_registry_lock);
@@ -208,29 +232,46 @@ bool GuiMessagePost(u64 pid, u64 tid, const WindowMsg& message)
     if (slot == kGuiTaskQueueCapacity)
     {
         sync::SpinLockRelease(g_queue_registry_lock, registry_flags);
-        return false;
+        return GuiTimerPostResult::Gone;
     }
     TaskMessageQueue& queue = g_task_queues[slot];
     const sync::IrqFlags queue_flags = sync::SpinLockAcquire(queue.lock);
 
-    bool posted = false;
-    if (queue.active && queue.owner_pid == pid && queue.owner_tid == tid && queue.epoch == kMaxQueueEpoch)
+    GuiTimerPostResult result = GuiTimerPostResult::Gone;
+    if (queue.active && queue.owner_pid == pid && queue.owner_tid == tid)
     {
-        (void)AdvanceEpochOrRetireLocked(queue);
-    }
-    else if (queue.active && queue.owner_pid == pid && queue.owner_tid == tid && queue.count < kGuiTaskQueueDepth &&
-             queue.next_ticket != 0 && queue.next_ticket != static_cast<u64>(-1) && AdvanceEpochOrRetireLocked(queue))
-    {
-        const u32 tail = (queue.head + queue.count) % kGuiTaskQueueDepth;
-        queue.entries[tail].message = message;
-        queue.entries[tail].ticket = queue.next_ticket++;
-        ++queue.count;
-        posted = true;
+        bool pending = false;
+        for (u32 offset = 0; coalesce && !pending && offset < queue.count; ++offset)
+        {
+            const WindowMsg& queued = queue.entries[(queue.head + offset) % kGuiTaskQueueDepth].message;
+            pending =
+                queued.hwnd == message.hwnd && queued.message == message.message && queued.wparam == message.wparam;
+        }
+        if (pending)
+        {
+            result = GuiTimerPostResult::Pending;
+        }
+        else
+        {
+            result = AppendLocked(queue, message) ? GuiTimerPostResult::Posted : GuiTimerPostResult::Full;
+        }
     }
 
     sync::SpinLockRelease(queue.lock, queue_flags);
     sync::SpinLockRelease(g_queue_registry_lock, registry_flags);
-    return posted;
+    return result;
+}
+
+} // namespace
+
+bool GuiMessagePost(u64 pid, u64 tid, const WindowMsg& message)
+{
+    return PostToTask(pid, tid, message, /*coalesce=*/false) == GuiTimerPostResult::Posted;
+}
+
+GuiTimerPostResult GuiMessagePostTimer(u64 pid, u64 tid, const WindowMsg& message)
+{
+    return PostToTask(pid, tid, message, /*coalesce=*/true);
 }
 
 GuiMessageProbeResult GuiMessageProbeQueue(u64 pid, u64 tid, u32 hwnd_filter, GuiMessageClaim* claim_out,

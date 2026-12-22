@@ -897,24 +897,69 @@ Overlays (phase ticker, login card, desktop chrome) paint on top
 without recomposing the backdrop — the arcs centroid at (512, 384)
 never moves between scenes.
 
-**Ambient motion** (ticked by the desktop pump in `boot_tasks.cpp`, about
-every two seconds): soft pulse glow (breath via smoothstep), topo curves
-drift horizontally (theme-tinted via the new `SvgRender(..., tint_argb)`
-parameter), login clock refreshes on minute roll. `WallpaperTick` returns
-whether the wallpaper on screen shows any of this; the cached Aurora
-backdrop does not, so on the Aurora and Aero themes the pump does not
-recompose the desktop for the tick and no region is marked as damaged.
-The arcs do not move:
-they used to rock by ±5°, which at this tick rate showed as jumps of
-about 11 px at the outer ring, so they are drawn at a fixed angle with
-the anti-aliased integer `FramebufferStrokeArc` (see
+**Ambient motion** is off on the desktop by default: the wallpaper is
+still, because moving it costs a full compose per frame. With
+`motion=on` on the kernel command line the win-timer thread calls
+`WallpaperTick` at 25 FPS: a soft pulse glow (6 s breath via smoothstep)
+and the topo curves, which drift 15 px/s (theme-tinted via the
+`SvgRender(..., tint_argb)` parameter). The phases come from the clock, so
+the speed does not depend on the frame rate. There is no in-between rate:
+motion is smooth or absent.
+
+`WallpaperTick` returns whether the wallpaper on screen shows any of this,
+and win-timer composes only then. The cached Aurora backdrop does not, so on
+the Aurora and Aero themes `motion=on` costs no compose and marks no region
+as damaged. The arcs do not move: they used to rock by ±5°, which showed as
+jumps of about 11 px at the outer ring, so they are drawn at a fixed angle
+with the anti-aliased integer `FramebufferStrokeArc` (see
 [Glyph Cache and Anti-Aliased Strokes](#glyph-cache-and-anti-aliased-strokes)).
-Gated by `Theme::motion_intensity` (new
-field) and the existing `tactility_enabled` master gate — HighContrast
-opts out entirely; Classic runs at 30% intensity; others run full.
-Runtime override via `motion=on|off|auto` cmdline (mirrors Pass A's
-`tactility=` pattern, with `tactility_enabled` as the unbypassable
-master gate).
+
+The boot splash ticks the same phases once per boot stage under
+`motion=auto`, scaled by `Theme::motion_intensity`. `tactility_enabled`
+stays the unbypassable master gate (HighContrast never moves); `motion=off`
+also stills the splash.
+
+### Periodic work: elapsed ticks, not passes
+
+Two kernel threads drive everything on the desktop that changes without
+input. Both sleep a varying number of ticks and can be late by a compose,
+so nothing they call may count calls. Every period is an absolute due
+tick; the arithmetic is in `kernel/drivers/video/ui_cadence.h`.
+
+| Thread | Runs | Drives |
+|---|---|---|
+| `win-timer` | at the earliest deadline of `WindowCadenceNextDue`, at most 1 s apart | `WM_TIMER`, window tweens, quake-console slide, tooltip delay, caret blink, `motion=on` wallpaper |
+| `ui-ticker` | a 1 Hz pass at a fixed phase; 50 ms slices while the Browser is visible | telemetry, log / session flush, health polls, display hot-plug, `BrowserTick`, periodic window repaints, toast expiry, narrator caption |
+
+- **`WM_TIMER`.** `WindowTimerTick(now)` posts when the due tick is
+  reached and moves it on by whole periods: no drift from late passes, one
+  message after a stall. `GuiMessagePostTimer` keeps at most one
+  `WM_TIMER` per timer in the queue, as on Windows.
+- **Toasts and captions.** Both ask whether the frame on screen still
+  shows something that is over (`NotifyNeedsCompose`,
+  `UiNarrationCaptionNeedsCompose`), so a pass that was held up for longer
+  than a toast lives still erases it.
+- **Wake-up.** Arming a timer, tween, tooltip or caret under the
+  compositor lock records a kick; `CompositorUnlock` wakes `win-timer`
+  after dropping the lock. An idle desktop costs one wake-up a second.
+- **Caret.** `DesktopCompose` saves the pixels below the caret;
+  `WindowCaretTick` flips it by writing only those pixels. It falls back to
+  a compose when the caret moved, is covered, or is under the pointer.
+- **Pointer.** `win-timer` composes without `CursorHide`:
+  `CursorOverlayInCompose` puts the pointer into the frame and takes its
+  backing pixels from that frame. Hiding it first publishes a frame without
+  a pointer, which at 25 FPS makes it vanish most of the time.
+- **Live windows.** A window whose content follows the clock calls
+  `WindowSetRepaintPeriod(handle, 1000)` in its init (Clock, Task Manager,
+  System Monitor, Kernel Log, Network, Debugger, Settings, About, Gfx
+  Demo). The ui-ticker composes while such a window is visible; there is no
+  list of app names.
+- **Toasts** end at a tick deadline, whatever composes in between.
+- **Narrator caption.** `UiNarrationCaptionNeedsCompose` compares the
+  caption that is due now with the one in the last frame. The ui-ticker
+  composes when they differ, so a caption appears and goes within a second
+  of its time and costs at most two composes.
+- **Network panel.** The ui-ticker composes each pass while it is open.
 
 **Files:**
 

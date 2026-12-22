@@ -15,7 +15,7 @@
  *   - Theme cycle / direct picker
  *   - Active-window opacity (only meaningful when another window
  *     is active; the Settings window itself stays opaque)
- *   - Wall-clock readout (RTC, refreshed on each compose tick)
+ *   - Wall-clock readout (RTC, repainted once a second)
  *   - About / build banner
  *
  * The Ctrl+Alt chords still work — the Settings window is just a
@@ -36,7 +36,9 @@
  * Right of the buttons, a stacked text readout shows: current
  * theme name, current active-window opacity, the wall clock, and
  * the boot version banner. The clock readout uses RtcRead on
- * every paint, so the 1 Hz compositor tick refreshes it for free.
+ * every paint. Nothing composes the desktop once a second by
+ * itself: SettingsInit asks for a 1 s repaint with
+ * WindowSetRepaintPeriod.
  *
  * Input routes:
  *   - Mouse clicks — `SettingsOnWidgetEvent(id)` is called by the
@@ -117,7 +119,8 @@ enum class Panel : u8
 Panel SettingsActivePanel();
 
 /// Switch sub-panel. The next compose paints the new content;
-/// no immediate redraw — the ui-ticker's recompose handles it.
+/// no immediate redraw — the caller's compose or the window's 1 s
+/// repaint shows it.
 void SettingsSetActivePanel(Panel p);
 
 /// Per-panel draw callback. Receives the sub-panel content

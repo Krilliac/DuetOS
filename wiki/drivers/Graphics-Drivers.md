@@ -138,7 +138,7 @@ topology (`display_connector.cpp`, `modeset.h`) from the device:
   topology's capacity) gets one `Virtual` connector, registered once and
   kept across driver restarts. Head 0 adopts the connector `modeset.cpp`
   synthesises for a live scanout, so that display is never listed twice.
-- Hot-plug: the ui-ticker polls `events_read` every 50 ms slice (one MMIO
+- Hot-plug: the ui-ticker polls `events_read` in its 1 Hz pass (one MMIO
   read) and acks `VIRTIO_GPU_EVENT_DISPLAY` through `events_clear`. On an
   event, or after a driver restart, it re-reads `GET_DISPLAY_INFO`, diffs
   the enabled heads and calls `DisplayHandleHotplugEvent` for each change

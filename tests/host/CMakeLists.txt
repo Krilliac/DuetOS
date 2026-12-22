@@ -11619,6 +11619,103 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
 )
 
+# fx-ticker: clocks driven from the win-timer and ui-ticker threads follow
+# elapsed ticks (WM_TIMER rate, toast, caret, periodic window repaint).
+add_host_test(win_timer_cadence)
+host_kernel_function(win_timer_cadence drivers/video/widget.cpp "u32 FindTimerSlot" wtc_find_timer_slot)
+host_kernel_function(win_timer_cadence drivers/video/widget.cpp "u32 AllocTimerSlot" wtc_alloc_timer_slot)
+host_kernel_function(win_timer_cadence drivers/video/widget.cpp "bool WindowTimerSet" wtc_window_timer_set)
+host_kernel_function(win_timer_cadence drivers/video/widget.cpp "u32 WindowThreadTimerSet" wtc_thread_timer_set)
+host_kernel_function(win_timer_cadence drivers/video/widget.cpp "void WindowTimerTick" wtc_window_timer_tick)
+add_host_test(ui_cadence)
+target_sources(
+    test_ui_cadence
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_label.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_panel.cpp"
+)
+host_kernel_function_optional(ui_cadence drivers/video/widget.cpp "u64 CaretNextDue" uic_caret_next_due)
+host_kernel_function_optional(ui_cadence drivers/video/widget.cpp "bool WindowCaretTick" uic_caret_tick)
+host_kernel_function_optional(ui_cadence drivers/video/widget.cpp "void WindowSetRepaintPeriod" uic_set_repaint_period)
+host_kernel_function_optional(ui_cadence drivers/video/widget.cpp "bool WindowRepaintDue" uic_repaint_due)
+
+# fx-ticker: the whole win-timer loop on a virtual clock (kicks, deadlines and
+# the pointer in each frame), and the pointer across a compose.
+add_host_test(win_timer_loop)
+host_kernel_function(win_timer_loop core/boot_tasks.cpp "void WinTimerTickerTask" wtl_task)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void CadenceKickLocked" wtl_kick)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void TooltipSchedule" wtl_tooltip_schedule)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WidgetTooltipTrack" wtl_tooltip_track)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WidgetTooltipRender" wtl_tooltip_render)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WindowAnimate" wtl_animate)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WindowAnimateStepOne" wtl_animate_step_one)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WindowAnimateStepAll" wtl_animate_step_all)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool AnyWindowAnimating" wtl_any_animating)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WindowAnimateAdvance" wtl_animate_advance)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void CompositorUnlock" wtl_unlock)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool CaretLiveRect" wtl_caret_live_rect)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void CaretComposePaint" wtl_caret_compose_paint)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool CaretFlipDirect" wtl_caret_flip_direct)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool QuakeShellAnimating" wtl_quake_animating)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void QuakeShellAdvance" wtl_quake_advance)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "u32 FindTimerSlot" wtl_find_timer_slot)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "u32 AllocTimerSlot" wtl_alloc_timer_slot)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WindowTimerSet" wtl_timer_set)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "u32 WindowThreadTimerSet" wtl_thread_timer_set)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WindowTimerTick" wtl_timer_tick)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void CaretChanged" wtl_caret_changed)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WindowCaretCreate" wtl_caret_create)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WindowCaretSetPos" wtl_caret_set_pos)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WindowCaretShow" wtl_caret_show)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WindowCaretDestroy" wtl_caret_destroy)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "u64 CaretNextDue" wtl_caret_next_due)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WindowCaretTick" wtl_caret_tick)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "u64 WindowCadenceNextDue" wtl_next_due)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WindowCadenceStep" wtl_step)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "u64 WindowCadenceSequence" wtl_sequence)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WindowCadenceWait" wtl_wait)
+# fx-ticker: what makes the 1 Hz ui-ticker compose, with the real narrator code.
+add_host_test(ui_ticker_loop)
+target_compile_definitions(test_ui_ticker_loop PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(ui_ticker_loop core/boot_tasks.cpp "void UiTickerTask" utl_task)
+target_sources(
+    test_ui_ticker_loop
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/live_ui_hooks.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/locale_table.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/ime_input_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ime.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/screen_reader.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/a11y_compositor.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_label.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_panel.cpp"
+)
+add_host_test(cursor_compose)
+target_compile_definitions(test_cursor_compose PRIVATE DUETOS_HOST_TEST=1)
+add_host_test(gfxdemo_cycle)
+target_sources(
+    test_gfxdemo_cycle
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_label.cpp"
+)
+
+# fx-ticker: shell output outside the compositor lock versus a grid resize.
+add_host_test(terminal_grid_race)
+host_kernel_function(terminal_grid_race apps/terminal.cpp "void RecomputeGridSize" tgr_recompute_grid_size)
+target_compile_definitions(test_terminal_grid_race PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_terminal_grid_race PRIVATE Threads::Threads)
+target_sources(
+    test_terminal_grid_race
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ime.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/devpts.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/pty.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/locale_table.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/screen_reader.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/a11y_compositor.cpp"
+)
+
 # fx-aa-glyph: glyph cache behaviour through the text entry points and the
 # real fonts (review item VAA-1).
 add_host_test(glyph_cache)
@@ -11858,6 +11955,8 @@ add_host_test(shell_chrome_layout)
 # Aero start menu) is up. Compiles the kernel's own WidgetTooltipTrack / WidgetTooltipRender against recording stand-ins.
 add_host_test(shell_overlay_guard)
 host_kernel_function_optional(shell_overlay_guard drivers/video/widget.cpp "bool ShellOverlayIsOpen" sog_shell_overlay_is_open)
+host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void CadenceKickLocked" sog_cadence_kick)
+host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void TooltipSchedule" sog_tooltip_schedule)
 host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTooltipTrack" sog_tooltip_track)
 host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTooltipRender" sog_tooltip_render)
 

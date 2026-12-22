@@ -373,7 +373,7 @@ bool VirtioGpuHeadsPoll(u64 now_ms)
     }
 
     // Do not wait here: the ui-ticker holds CompositorLock, and a restart
-    // or modeset that owns the domain finishes within a few slices. Both
+    // or modeset that owns the domain is over by a later 1 Hz pass. Both
     // g_resync_requested and g_host_event_pending survive until a sync runs.
     GpuDomainScope domain(0);
     if (!domain.Held())

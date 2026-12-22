@@ -76,6 +76,7 @@
 #include "drivers/video/titlebar_buttons.h"
 #include "drivers/video/top_strip.h"
 #include "drivers/video/tray_flyout.h"
+#include "drivers/video/ui_cadence.h"
 #include "drivers/video/ttf.h"
 #include "drivers/video/ttf_raster.h"
 #include "drivers/video/volume_flyout.h"
@@ -339,6 +340,38 @@ constinit u64 g_tooltip_arm_tick = 0;
 constinit u32 g_tooltip_cursor_x = 0;
 constinit u32 g_tooltip_cursor_y = 0;
 constexpr u64 kTooltipArmTicks = 100; // ~1 second at 100Hz
+// Tick at which the tooltip needs a compose: the end of the hover delay, or
+// at once when a painted tooltip lost its target. Each render pass renews it.
+constinit u64 g_tooltip_due_tick = kUiNoDeadline;
+constinit bool g_tooltip_painted = false;
+
+// Set when an earlier deadline was armed under the compositor lock (a timer, a
+// tween, a caret, a tooltip). CompositorUnlock turns it into a wake-up of the
+// win-timer thread; see g_cadence_wq.
+constinit bool g_cadence_kick_pending = false;
+
+void CadenceKickLocked()
+{
+    g_cadence_kick_pending = true;
+}
+
+// Plan the tooltip's next compose after its target changed or went away.
+void TooltipSchedule(bool armed)
+{
+    g_tooltip_due_tick = kUiNoDeadline;
+    if (g_tooltip_painted)
+    {
+        g_tooltip_due_tick = 0; // erase the old one now
+    }
+    else if (armed)
+    {
+        g_tooltip_due_tick = g_tooltip_arm_tick + kTooltipArmTicks;
+    }
+    if (g_tooltip_due_tick != kUiNoDeadline)
+    {
+        CadenceKickLocked();
+    }
+}
 
 bool TooltipTextsEqual(const char* a, const char* b)
 {
@@ -445,6 +478,7 @@ void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
         g_tooltip_arm_tick = now_tick;
         g_tooltip_cursor_x = cx;
         g_tooltip_cursor_y = cy;
+        TooltipSchedule(false);
         return;
     }
     const u32 hit = FindWidgetAt(cx, cy);
@@ -456,6 +490,7 @@ void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
             g_tooltip_text[0] = '\0';
             g_tooltip_widget = hit;
             g_tooltip_arm_tick = now_tick;
+            TooltipSchedule(true);
         }
         g_tooltip_cursor_x = cx;
         g_tooltip_cursor_y = cy;
@@ -470,6 +505,7 @@ void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
             g_tooltip_is_taskbar = true;
             g_tooltip_widget = kWidgetInvalid;
             g_tooltip_arm_tick = now_tick;
+            TooltipSchedule(true);
         }
         g_tooltip_cursor_x = cx;
         g_tooltip_cursor_y = cy;
@@ -481,10 +517,13 @@ void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
     g_tooltip_arm_tick = now_tick;
     g_tooltip_cursor_x = cx;
     g_tooltip_cursor_y = cy;
+    TooltipSchedule(false);
 }
 
 void WidgetTooltipRender()
 {
+    g_tooltip_painted = false;
+    g_tooltip_due_tick = kUiNoDeadline;
     if (ShellOverlayIsOpen())
         return;
     const char* label = nullptr;
@@ -511,10 +550,14 @@ void WidgetTooltipRender()
     // ticker doesn't trip a tooltip.
     const u64 now = duetos::arch::TimerTicks();
     if (now < g_tooltip_arm_tick || now - g_tooltip_arm_tick < kTooltipArmTicks)
+    {
+        g_tooltip_due_tick = g_tooltip_arm_tick + kTooltipArmTicks;
         return;
+    }
     const u32 lw = ChromeTextMeasure(ChromeTextRole::Caption, label);
     if (lw == 0)
         return;
+    g_tooltip_painted = true;
     const u32 pad = 4;
     const u32 lh = ChromeTextRoleHeight(ChromeTextRole::Caption);
     const u32 panel_w = lw + 2 * pad;
@@ -629,6 +672,10 @@ struct RegisteredWindow
     bool maximized; // true while WindowMaximize has been applied without a Restore
     bool snapped;   // true while WindowSnap* has been applied without Restore/Resize
     bool pinned;    // taskbar UI hint — affects active-tab dot size
+    // Periodic repaint requested by the window's owner (0 = none) and the
+    // tick of the last one served; see WindowSetRepaintPeriod.
+    u32 repaint_period_ticks;
+    u64 repaint_last_tick;
     // Per-window opacity. 0xFF = fully opaque (default). Values
     // below dim the window by alpha-blending a black overlay
     // with alpha = (0xFF - opacity) AFTER chrome / content
@@ -1062,6 +1109,13 @@ constinit duetos::u64 g_msg_event_sequence = 1;
 // only after dropping the compositor; repeated posts collapse to one wake.
 constinit bool g_msg_wake_pending = false;
 
+// Wake transport of the win-timer thread, which sleeps until the earliest
+// deadline it knows. When g_cadence_kick_pending is set, CompositorUnlock
+// publishes the sequence and wakes the thread after the lock is dropped, like
+// g_msg_wake_pending.
+constinit duetos::sched::WaitQueue g_cadence_wq{};
+constinit duetos::u64 g_cadence_sequence = 1;
+
 constexpr duetos::u32 kMaxPendingPresentFrees = 64;
 constinit void* g_pending_present_free[kMaxPendingPresentFrees] = {};
 constinit duetos::u32 g_pending_present_free_count = 0;
@@ -1091,15 +1145,20 @@ void PublishWindowMsgEvent()
     }
 }
 
-void WakeWindowMsgWaitersNow()
+void WakeWaitersNow(duetos::sched::WaitQueue* wq)
 {
     const duetos::u64 saved_rflags = duetos::arch::ReadRflags();
     duetos::arch::Cli();
-    (void)duetos::sched::WaitQueueWakeAll(&g_msg_wq);
+    (void)duetos::sched::WaitQueueWakeAll(wq);
     if ((saved_rflags & (1ull << 9)) != 0)
     {
         duetos::arch::Sti();
     }
+}
+
+void WakeWindowMsgWaitersNow()
+{
+    WakeWaitersNow(&g_msg_wq);
 }
 
 // Async keyboard state — 1 bit per VK code. The kbd-reader
@@ -1142,14 +1201,39 @@ constinit WindowHandle g_mouse_capture = kWindowInvalid;
 // raising to top use SetFocus vs SetActiveWindow.
 constinit WindowHandle g_focus_hwnd = kWindowInvalid;
 
-// Caret — a single global blinking rectangle. The compositor
-// paints it at every DesktopCompose using the kernel-configured
-// blink period (`g_caret_blink_ms`, default 500 ms; 0xFFFFFFFF =
-// INFINITE solid caret).
+// Caret — a single global blinking rectangle. DesktopCompose paints it and
+// WindowCaretTick flips it in between, with the configured blink period
+// (`g_caret_blink_ms`, default 500 ms; 0xFFFFFFFF = INFINITE solid caret).
 constinit Caret g_caret = {};
-constinit bool g_caret_on = false; // current blink phase
 constinit u32 g_caret_blink_ms = kCaretBlinkDefaultMs;
 constinit u64 g_caret_phase_start_ms = 0;
+// Last tick the application moved, showed or hid the caret. The application
+// normally repaints right after; WindowCaretTick composes only if it did not.
+constinit u64 g_caret_moved_tick = 0;
+constexpr u64 kCaretSettleTicks = 5;
+constexpr u32 kCaretRgb = 0x00000000;
+
+// The caret as it is on the screen, and the pixels below it. `direct` is false
+// when the caret is too large for the underlay or something covers it.
+struct CaretPaint
+{
+    bool valid;
+    bool direct;
+    bool on;
+    u32 x, y, w, h;
+};
+constexpr u32 kCaretUnderlayMaxPixels = 2048;
+constinit CaretPaint g_caret_paint = {};
+constinit u32 g_caret_underlay[kCaretUnderlayMaxPixels] = {};
+
+// Tick anchors of the tween and quake-slide animations (UiAnimSteps).
+constinit bool g_anim_was_running = false;
+constinit u64 g_anim_last_tick = 0;
+constinit bool g_quake_was_animating = false;
+constinit u64 g_quake_last_tick = 0;
+// The win-timer thread last planned its sleep while the desktop was covered
+// (login gate, prompt, TTY), so it knows no visual deadline.
+constinit bool g_cadence_desktop_hidden = false;
 
 // Text clipboard — CF_TEXT only for v1. Not split per-process:
 // matches Win32 in that the clipboard is a system singleton.
@@ -1178,10 +1262,9 @@ struct ClipboardHistorySlot
 };
 constinit ClipboardHistorySlot g_clipboard_hist[kWindowClipboardHistoryDepth] = {};
 
-// Per-process timer table. `remaining_ticks` counts down each
-// scheduler tick; on zero, a WM_TIMER is posted to `hwnd` with
-// wParam = timer_id, and `remaining_ticks` is reset to
-// `interval_ticks`. 32 slots is enough for many simultaneous
+// Per-process timer table. When the scheduler tick reaches `due_tick`, a
+// WM_TIMER is posted to `hwnd` with wParam = timer_id and the deadline moves
+// on by whole `interval_ticks`. 32 slots is enough for many simultaneous
 // SetTimer callers — upgrade to a dynamic table when needed.
 //
 // A slot whose `hwnd` is kWindowInvalid is a THREAD timer (Win32
@@ -1197,7 +1280,7 @@ struct WindowTimerSlot
     u64 owner_tid; // thread timers only; 0 for window timers
     WindowHandle hwnd;
     u32 interval_ticks;
-    u32 remaining_ticks;
+    u64 due_tick;
 };
 constinit WindowTimerSlot g_timers[kWindowTimersMax] = {};
 // Next id handed out for a thread timer. Win32 lets the system pick
@@ -1807,6 +1890,8 @@ WindowHandle WindowRegister(const WindowChrome& chrome, const char* title)
     g_windows[h].alive = true;
     g_windows[h].visible = true;
     g_windows[h].dirty = false;
+    g_windows[h].repaint_period_ticks = 0;
+    g_windows[h].repaint_last_tick = 0;
     g_windows[h].opacity = 0xFF;       // fully opaque by default
     g_windows[h].requested_cursor = 0; // CursorShape::Arrow sentinel
     g_windows[h].requested_cursor_set = false;
@@ -2437,6 +2522,7 @@ void WindowAnimate(WindowHandle h, u32 target_x, u32 target_y, u32 target_w, u32
     w.anim_ease = static_cast<u8>(ease);
     w.anim_post_action = 0;
     w.anim_active = true;
+    CadenceKickLocked();
 }
 
 bool WindowAnimateActive(WindowHandle h)
@@ -2535,6 +2621,43 @@ bool WindowAnimateStepAll()
             any_stepped = true;
     }
     return any_stepped;
+}
+
+namespace
+{
+
+bool AnyWindowAnimating()
+{
+    for (u32 i = 0; i < g_window_count; ++i)
+    {
+        if (g_windows[i].alive && g_windows[i].anim_active)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool WindowAnimateAdvance(u64 now_ticks)
+{
+    if (!AnyWindowAnimating())
+    {
+        g_anim_was_running = false;
+        return false;
+    }
+    // One step per elapsed tick: a compose that takes three ticks does not
+    // make the tween three times longer. 255 is the longest tween.
+    const u32 steps = UiAnimSteps(g_anim_was_running, now_ticks, g_anim_last_tick, 255);
+    g_anim_last_tick = now_ticks;
+    for (u32 i = 0; i < steps && WindowAnimateStepAll(); ++i)
+    {
+    }
+    // A finished tween resets the anchor, so the next one starts with one step
+    // and not with the idle time in between.
+    g_anim_was_running = AnyWindowAnimating();
+    return true;
 }
 
 void WindowMinimize(WindowHandle h)
@@ -3040,7 +3163,6 @@ void WindowClose(WindowHandle h)
     {
         g_caret = {};
         g_caret.owner = kWindowInvalid;
-        g_caret_on = false;
     }
 
     // Raw parent links are compositor-internal. Clear every child link before
@@ -3138,6 +3260,38 @@ void WindowSetContentDraw(WindowHandle h, WindowContentFn fn, void* cookie)
     }
     g_windows[h].content_fn = fn;
     g_windows[h].content_cookie = cookie;
+}
+
+void WindowSetRepaintPeriod(WindowHandle h, u32 period_ms)
+{
+    if (!WindowValid(h))
+    {
+        return;
+    }
+    g_windows[h].repaint_period_ticks = static_cast<u32>(period_ms / kUiMsPerTick);
+    g_windows[h].repaint_last_tick = 0;
+}
+
+bool WindowRepaintDue(u64 now_ticks)
+{
+    // Half a pass of slack: the ui-ticker asks about once a second, and a pass
+    // a tick early must not skip a whole period.
+    constexpr u64 kSlackTicks = kUiTicksPerSecond / 2;
+    bool due = false;
+    for (u32 i = 0; i < g_window_count; ++i)
+    {
+        auto& w = g_windows[i];
+        if (!w.alive || !w.visible || w.repaint_period_ticks == 0)
+        {
+            continue;
+        }
+        if (now_ticks - w.repaint_last_tick + kSlackTicks > w.repaint_period_ticks)
+        {
+            w.repaint_last_tick = now_ticks;
+            due = true;
+        }
+    }
+    return due;
 }
 
 void WindowSetWheelHandler(WindowHandle h, WindowWheelFn fn)
@@ -3543,6 +3697,8 @@ void CompositorUnlock()
 {
     const bool wake_messages = g_msg_wake_pending;
     g_msg_wake_pending = false;
+    const bool wake_cadence = g_cadence_kick_pending;
+    g_cadence_kick_pending = false;
     void* to_free[kMaxPendingPresentFrees] = {};
     const u32 free_count = g_pending_present_free_count;
     for (u32 i = 0; i < free_count; ++i)
@@ -3560,6 +3716,11 @@ void CompositorUnlock()
     if (wake_messages)
     {
         WakeWindowMsgWaitersNow();
+    }
+    if (wake_cadence)
+    {
+        __atomic_fetch_add(&g_cadence_sequence, 1, __ATOMIC_RELEASE);
+        WakeWaitersNow(&g_cadence_wq);
     }
     if (duetos::i18n::UiHasPendingAudioCue())
     {
@@ -3589,6 +3750,130 @@ u32* WindowSwapPresentBuffer(WindowHandle h, u32* new_pixels, u32 src_w, u32 src
     w.gdi_version = ++g_gdi_version_seq;
     return old_pixels;
 }
+
+bool DesktopOwnsScreen()
+{
+    if (duetos::core::LoginIsActive() && duetos::core::LoginCurrentMode() == duetos::core::LoginMode::Gui)
+    {
+        return false;
+    }
+    return !duetos::security::GuardPromptActive() && !duetos::security::SecureAttentionScreenActive() &&
+           g_display_mode != DisplayMode::Tty;
+}
+
+namespace
+{
+
+// Where the caret is drawn now, clipped to its owner's client rect so an app
+// cannot paint over the taskbar, a dialog or another window. False when no
+// caret is live: the caret is one Win32-owned global, and it belongs to a
+// visible, active window. Without that test a process that died without
+// DestroyCaret would leave a '|' blinking on the desktop.
+bool CaretLiveRect(u32* x, u32* y, u32* w, u32* h)
+{
+    if (!g_caret.visible || !g_caret.shown || g_caret.w == 0 || g_caret.h == 0 || !WindowValid(g_caret.owner) ||
+        !g_windows[g_caret.owner].visible || g_caret.owner != g_active_window)
+    {
+        return false;
+    }
+    u32 cx = 0, cy = 0, cw = 0, ch = 0;
+    return WindowGetClientRect(g_caret.owner, &cx, &cy, &cw, &ch) &&
+           ClipRectToBoundsU32(cx, cy, cw, ch, g_caret.x, g_caret.y, g_caret.w, g_caret.h, x, y, w, h);
+}
+
+// Compose-time caret paint. Saves the pixels below it so that a flip between
+// composes can touch the caret alone.
+void CaretComposePaint()
+{
+    const bool was_valid = g_caret_paint.valid;
+    CaretPaint p{};
+    p.valid = CaretLiveRect(&p.x, &p.y, &p.w, &p.h);
+    if (p.valid)
+    {
+        p.direct = p.w <= kCaretUnderlayMaxPixels && p.h <= kCaretUnderlayMaxPixels / p.w;
+        for (u32 i = 0; p.direct && i < p.w * p.h; ++i)
+        {
+            g_caret_underlay[i] = FramebufferReadComposePixel(p.x + i % p.w, p.y + i / p.w);
+        }
+        p.on = CaretBlinkVisibleAt(sched::SchedNowTicks() * kUiMsPerTick, g_caret_phase_start_ms, g_caret_blink_ms);
+        if (p.on)
+        {
+            FramebufferFillRect(p.x, p.y, p.w, p.h, kCaretRgb);
+        }
+        if (!was_valid)
+        {
+            CadenceKickLocked(); // a caret came alive: schedule its first flip
+        }
+    }
+    g_caret_paint = p;
+}
+
+// The IME bar and the narrator strip are painted after the caret. If one of
+// them covers it, a direct flip would draw through it.
+void CaretComposeCheckCovered()
+{
+    const CaretPaint& p = g_caret_paint;
+    for (u32 i = 0; p.valid && p.direct && i < p.w * p.h; ++i)
+    {
+        const u32 want = p.on ? kCaretRgb : g_caret_underlay[i];
+        if (((FramebufferReadComposePixel(p.x + i % p.w, p.y + i / p.w) ^ want) & 0x00FFFFFFU) != 0)
+        {
+            g_caret_paint.direct = false;
+        }
+    }
+}
+
+// Flip the caret on the live surface without a compose. False when the mouse
+// pointer is over it: its sprite holds a copy of these pixels.
+bool CaretFlipDirect(bool on)
+{
+    CaretPaint& p = g_caret_paint;
+    u32 mx = 0, my = 0;
+    CursorPosition(&mx, &my);
+    constexpr u32 kPointerReach = 24; // sprite 12x20 plus any hotspot inside it
+    if (mx + kPointerReach >= p.x && mx <= p.x + p.w + kPointerReach && my + kPointerReach >= p.y &&
+        my <= p.y + p.h + kPointerReach)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < p.w * p.h; ++i)
+    {
+        FramebufferPutPixel(p.x + i % p.w, p.y + i / p.w, on ? kCaretRgb : g_caret_underlay[i]);
+    }
+    p.on = on;
+    // Direct-to-live write: the next compose must not trust its snapshot here.
+    FramebufferInvalidateSnapshot(p.x, p.y, p.w, p.h);
+    FramebufferPresent();
+    return true;
+}
+
+bool QuakeShellAnimating()
+{
+    const u8 progress = QuakeShellAnimProgress();
+    return QuakeShellIsTargetOpen() ? progress < 255u : progress > 0u;
+}
+
+// The quake console slides one step per elapsed tick, whoever composes.
+void QuakeShellAdvance(u64 now_ticks)
+{
+    const bool animating = QuakeShellAnimating();
+    if (animating)
+    {
+        const u32 steps = UiAnimSteps(g_quake_was_animating, now_ticks, g_quake_last_tick, 255);
+        for (u32 i = 0; i < steps && QuakeShellAnimating(); ++i)
+        {
+            (void)QuakeShellStepAnim();
+        }
+        g_quake_last_tick = now_ticks;
+        if (!g_quake_was_animating)
+        {
+            CadenceKickLocked(); // win-timer composes the rest of the slide
+        }
+    }
+    g_quake_was_animating = animating && QuakeShellAnimating();
+}
+
+} // namespace
 
 void DesktopCompose(u32 desktop_rgb, const char* banner)
 {
@@ -3663,8 +3948,9 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     //   6. Banner (desktop-level label)
     //   7. Taskbar
     //   8. Menu (popup, on top of everything)
-    // The cursor is not touched here — the mouse reader owns
-    // CursorHide / CursorShow around this call.
+    // The pointer goes on top of all this: CursorOverlayInCompose puts
+    // it into the frame at the end, so callers need no CursorHide /
+    // CursorShow. Hiding it first shows a frame without a pointer.
     //
     // Desktop fill: a subtle vertical gradient from a slightly-
     // lifted shade of the theme's `desktop_bg` at the top to a
@@ -3679,6 +3965,11 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     // black-screen modes (login, TTY-flip) get a 0 punch which
     // is still a sensible "behind the chrome" fallback.
     g_compose_desktop_rgb = desktop_rgb;
+    if (g_cadence_desktop_hidden)
+    {
+        g_cadence_desktop_hidden = false;
+        CadenceKickLocked();
+    }
 
     // Redirect this whole pass into the offscreen shadow surface so
     // alpha-blend primitives composite against the in-progress frame
@@ -3713,7 +4004,7 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     // list, so an open window correctly occludes them.
     DesktopIconsPaint();
     DesktopGadgetsPaint();
-    (void)QuakeShellStepAnim();
+    QuakeShellAdvance(sched::SchedNowTicks());
     TopStripSetActiveWorkspace(g_bsp_mgr.ActiveWorkspace());
     TopStripSetTilingMode(g_bsp_mgr.IsAutoBspEnabled());
     if (g_active_window != kWindowInvalid && WindowValid(g_active_window))
@@ -3785,48 +4076,12 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     WidgetTooltipRender();
     // Modal dialog (MessageBox / InputBox) — drawn AFTER every
     // other surface so the panel + dim overlay land on top of
-    // windows, taskbar, menus, notifications. The cursor is
-    // still painted by the mouse reader after this returns.
+    // windows, taskbar, menus, notifications. Only the caret, the
+    // IME / narrator overlays and the pointer come after it.
     DialogCompose();
-    // Caret — painted last so it overlays everything, including
-    // the taskbar. Blink phase toggles per compose; the ui-
-    // ticker's 1 Hz compose produces the blink cadence.
-    //
-    // The caret is a single Win32-owned global (only the Win32
-    // CreateCaret syscall creates one; native apps draw their own
-    // carets inline). Gate the paint on the owner still being a
-    // live, visible, *active* window. Without this, a Win32 PE that
-    // called CreateCaret/ShowCaret and then exited (or was killed)
-    // without DestroyCaret leaves the global blinking forever at its
-    // last position — a stuck '|' on the bare desktop. Tying it to
-    // the active window also matches Win32 focus semantics: the
-    // caret belongs to whoever currently has focus.
-    const bool caret_owner_live =
-        WindowValid(g_caret.owner) && g_windows[g_caret.owner].visible && g_caret.owner == g_active_window;
-    if (g_caret.visible && g_caret.shown && g_caret.w > 0 && g_caret.h > 0 && caret_owner_live)
-    {
-        const u64 now_ms = arch::TimerTicks() * 10ULL;
-        g_caret_on = CaretBlinkVisibleAt(now_ms, g_caret_phase_start_ms, g_caret_blink_ms);
-        if (g_caret_on)
-        {
-            // Clip the caret strictly to its owning window's client rect so
-            // an active app cannot black out the taskbar, dialogs, or other
-            // windows via oversized/off-window caret geometry.
-            u32 ccx = 0, ccy = 0, ccw = 0, cch = 0;
-            u32 rx = 0, ry = 0, rw = 0, rh = 0;
-            if (WindowGetClientRect(g_caret.owner, &ccx, &ccy, &ccw, &cch) &&
-                ClipRectToBoundsU32(ccx, ccy, ccw, cch, g_caret.x, g_caret.y, g_caret.w, g_caret.h, &rx, &ry, &rw, &rh))
-            {
-                FramebufferFillRect(rx, ry, rw, rh, 0x00000000);
-            }
-        }
-    }
-    else
-    {
-        // Owner gone / not focused: stop the blink phase so the next
-        // full compose's background redraw clears any residual bar.
-        g_caret_on = false;
-    }
+    // Caret — painted last so it overlays everything, including the
+    // taskbar. Its blink between composes is WindowCaretTick.
+    CaretComposePaint();
     {
         const auto fb = FramebufferGet();
         (void)duetos::i18n::UiRenderCachedImeOverlay(fb.width, fb.height);
@@ -3841,6 +4096,7 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         }
         (void)duetos::i18n::UiRenderNarrationCaption(fb.width, fb.height, caption_reserve);
     }
+    CaretComposeCheckCovered();
     // Overlay the cursor sprite into the offscreen compose buffer
     // BEFORE EndCompose blits. The blit then publishes cursor pixels
     // atomically with the rest of the composed frame. Combined with
@@ -5625,7 +5881,8 @@ bool WindowTimerSet(u64 pid, WindowHandle hwnd, u32 timer_id, u32 interval_ms)
         g_timers[slot].timer_id = timer_id;
     }
     g_timers[slot].interval_ticks = ticks;
-    g_timers[slot].remaining_ticks = ticks;
+    g_timers[slot].due_tick = sched::SchedNowTicks() + ticks;
+    CadenceKickLocked();
     return true;
 }
 
@@ -5644,7 +5901,8 @@ u32 WindowThreadTimerSet(u64 pid, u64 tid, u32 requested_id, u32 interval_ms)
         // Another thread's timer: Win32 re-arms the timer it names, but
         // its WM_TIMER keeps going to the thread that created it.
         g_timers[slot].interval_ticks = ticks;
-        g_timers[slot].remaining_ticks = ticks;
+        g_timers[slot].due_tick = sched::SchedNowTicks() + ticks;
+        CadenceKickLocked();
         return requested_id;
     }
     if (slot == kWindowTimersMax)
@@ -5690,7 +5948,8 @@ u32 WindowThreadTimerSet(u64 pid, u64 tid, u32 requested_id, u32 interval_ms)
         g_timers[slot].timer_id = id;
     }
     g_timers[slot].interval_ticks = ticks;
-    g_timers[slot].remaining_ticks = ticks;
+    g_timers[slot].due_tick = sched::SchedNowTicks() + ticks;
+    CadenceKickLocked();
     return g_timers[slot].timer_id;
 }
 
@@ -5747,55 +6006,52 @@ void WindowTimerReap(u64 pid, WindowHandle hwnd)
     }
 }
 
-void WindowTimerTick()
+void WindowTimerTick(u64 now_ticks)
 {
     constexpr u32 kWmTimer = 0x0113;
+    bool posted_any = false;
     for (u32 i = 0; i < kWindowTimersMax; ++i)
     {
         auto& s = g_timers[i];
         if (!s.in_use)
             continue;
-        if (s.hwnd == kWindowInvalid)
+        u64 pid = s.owner_pid;
+        u64 tid = s.owner_tid;
+        u32 public_hwnd = 0;
+        if (s.hwnd != kWindowInvalid)
         {
-            // Thread timer: post WM_TIMER (hwnd 0) to the creating task's
-            // queue. A queue that is reaped (task gone) drops the timer; a
-            // merely full queue skips this tick, like a window timer.
-            if (s.remaining_ticks > 1)
+            if (!WindowValid(s.hwnd) || g_windows[s.hwnd].owner_pid != s.owner_pid)
             {
-                --s.remaining_ticks;
+                // Target died out from under us — drop the timer.
+                s.in_use = false;
                 continue;
             }
-            s.remaining_ticks = s.interval_ticks;
-            if (!WindowPostThreadMessage(s.owner_pid, s.owner_tid, kWmTimer, s.timer_id, 0))
-            {
-                GuiMessageClaim claim{};
-                GuiMessageProbeToken token{};
-                if (GuiMessageProbeQueue(s.owner_pid, s.owner_tid, 0, &claim, &token) == GuiMessageProbeResult::Gone)
-                {
-                    s.in_use = false;
-                }
-            }
-            continue;
+            pid = g_windows[s.hwnd].owner_pid;
+            tid = g_windows[s.hwnd].owner_tid;
+            public_hwnd = WindowPublicHandle(s.hwnd);
         }
-        if (!WindowValid(s.hwnd) || g_windows[s.hwnd].owner_pid != s.owner_pid)
+        if (now_ticks < s.due_tick)
+            continue;
+        // The next deadline keeps the phase of this one, so a late pass does
+        // not stretch the period, and periods missed in a stall are one tick.
+        s.due_tick = UiNextDeadline(now_ticks, s.due_tick, s.interval_ticks);
+        // At most one WM_TIMER per timer waits in the queue (Win32); a full
+        // queue skips this period.
+        const WindowMsg queued{public_hwnd, kWmTimer, s.timer_id, 0};
+        const GuiTimerPostResult result = GuiMessagePostTimer(pid, tid, queued);
+        if (result == GuiTimerPostResult::Posted)
         {
-            // Target died out from under us — drop the timer.
+            posted_any = true;
+        }
+        else if (result == GuiTimerPostResult::Gone && s.hwnd == kWindowInvalid)
+        {
+            // Thread timer whose task queue was reaped.
             s.in_use = false;
-            continue;
         }
-        if (s.remaining_ticks == 0)
-        {
-            s.remaining_ticks = s.interval_ticks;
-        }
-        else
-        {
-            --s.remaining_ticks;
-            if (s.remaining_ticks == 0)
-            {
-                WindowPostMessage(s.hwnd, kWmTimer, s.timer_id, 0);
-                s.remaining_ticks = s.interval_ticks;
-            }
-        }
+    }
+    if (posted_any)
+    {
+        WindowMsgWakeAll();
     }
 }
 
@@ -5956,6 +6212,21 @@ WindowHandle WindowGetFocus()
 
 // --- Caret --------------------------------------------------------
 
+namespace
+{
+
+void CaretChanged(bool restart_phase)
+{
+    g_caret_moved_tick = sched::SchedNowTicks();
+    if (restart_phase)
+    {
+        g_caret_phase_start_ms = g_caret_moved_tick * kUiMsPerTick;
+    }
+    CadenceKickLocked();
+}
+
+} // namespace
+
 void WindowCaretCreate(WindowHandle owner, u32 w, u32 h)
 {
     g_caret.owner = owner;
@@ -5963,7 +6234,7 @@ void WindowCaretCreate(WindowHandle owner, u32 w, u32 h)
     g_caret.h = (h == 0) ? 12 : h;
     g_caret.visible = true;
     g_caret.shown = false;
-    g_caret_phase_start_ms = arch::TimerTicks() * 10ULL;
+    CaretChanged(true);
 }
 
 void WindowCaretDestroy()
@@ -5971,20 +6242,20 @@ void WindowCaretDestroy()
     g_caret.visible = false;
     g_caret.shown = false;
     g_caret.owner = kWindowInvalid;
+    CaretChanged(false);
 }
 
 void WindowCaretSetPos(u32 x, u32 y)
 {
     g_caret.x = x;
     g_caret.y = y;
-    g_caret_phase_start_ms = arch::TimerTicks() * 10ULL;
+    CaretChanged(true);
 }
 
 void WindowCaretShow(bool shown)
 {
     g_caret.shown = shown;
-    if (shown)
-        g_caret_phase_start_ms = arch::TimerTicks() * 10ULL;
+    CaretChanged(shown);
 }
 
 u32 WindowCaretGetBlinkTime()
@@ -5997,13 +6268,117 @@ bool WindowCaretSetBlinkTime(u32 msec)
     if (!CaretBlinkTimeValid(msec))
         return false;
     g_caret_blink_ms = msec;
-    g_caret_phase_start_ms = arch::TimerTicks() * 10ULL;
+    CaretChanged(true);
     return true;
 }
 
 const Caret& WindowCaretGet()
 {
     return g_caret;
+}
+
+namespace
+{
+
+// Tick of the caret's next visible change, or kUiNoDeadline.
+u64 CaretNextDue(u64 now_ticks)
+{
+    u32 x = 0, y = 0, w = 0, h = 0;
+    const bool live = CaretLiveRect(&x, &y, &w, &h);
+    const CaretPaint& p = g_caret_paint;
+    if (live != p.valid || (live && (x != p.x || y != p.y || w != p.w || h != p.h)))
+    {
+        // Moved, shown or hidden since the last compose.
+        const u64 settled = g_caret_moved_tick + kCaretSettleTicks;
+        return (settled > now_ticks) ? settled : now_ticks;
+    }
+    if (!live)
+    {
+        return kUiNoDeadline;
+    }
+    const u64 now_ms = now_ticks * kUiMsPerTick;
+    if (p.on != CaretBlinkVisibleAt(now_ms, g_caret_phase_start_ms, g_caret_blink_ms))
+    {
+        return now_ticks;
+    }
+    const u32 interval = CaretBlinkCompositorIntervalMs(g_caret_blink_ms);
+    if (interval == 0)
+    {
+        return kUiNoDeadline; // INFINITE: solid
+    }
+    return (UiNextDeadline(now_ms, g_caret_phase_start_ms, interval) + kUiMsPerTick - 1) / kUiMsPerTick;
+}
+
+} // namespace
+
+bool WindowCaretTick(u64 now_ticks)
+{
+    if (CaretNextDue(now_ticks) > now_ticks)
+    {
+        return false;
+    }
+    u32 x = 0, y = 0, w = 0, h = 0;
+    const CaretPaint& p = g_caret_paint;
+    if (!p.valid || !p.direct || !CaretLiveRect(&x, &y, &w, &h) || x != p.x || y != p.y || w != p.w || h != p.h)
+    {
+        return true;
+    }
+    return !CaretFlipDirect(!p.on);
+}
+
+u64 WindowCadenceNextDue(u64 now_ticks, bool desktop_visible)
+{
+    u64 due = kUiNoDeadline;
+    for (u32 i = 0; i < kWindowTimersMax; ++i)
+    {
+        if (g_timers[i].in_use)
+        {
+            due = UiEarlier(due, g_timers[i].due_tick);
+        }
+    }
+    if (AnyWindowAnimating())
+    {
+        due = UiEarlier(due, now_ticks + 1);
+    }
+    // Nothing below can be drawn while another surface owns the screen; the
+    // compose that ends that state kicks this schedule.
+    g_cadence_desktop_hidden = !desktop_visible;
+    if (desktop_visible)
+    {
+        due = UiEarlier(due, CaretNextDue(now_ticks));
+        due = UiEarlier(due, g_tooltip_due_tick);
+        if (QuakeShellAnimating())
+        {
+            due = UiEarlier(due, now_ticks + 1);
+        }
+    }
+    return due;
+}
+
+bool WindowCadenceStep(u64 now_ticks, bool desktop_visible)
+{
+    WindowTimerTick(now_ticks);
+    const bool tween = WindowAnimateAdvance(now_ticks);
+    if (!desktop_visible)
+    {
+        return false;
+    }
+    if (tween || QuakeShellAnimating() || now_ticks >= g_tooltip_due_tick)
+    {
+        return true; // the compose repaints the caret as well
+    }
+    return WindowCaretTick(now_ticks);
+}
+
+u64 WindowCadenceSequence()
+{
+    return __atomic_load_n(&g_cadence_sequence, __ATOMIC_ACQUIRE);
+}
+
+void WindowCadenceWait(u64 observed_sequence, u64 ticks)
+{
+    (void)sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(&g_cadence_wq, &g_cadence_sequence,
+                                                                     observed_sequence, ticks);
 }
 
 // --- Per-window user-data longs + dirty region --------------------
