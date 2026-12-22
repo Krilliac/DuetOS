@@ -142,9 +142,9 @@ bool NameEq(const StyleDecl& d, const char* name, u32 nameLen)
 
 // Rewrite the style attribute: drop every declaration named `name`, then append
 // "name: val;" unless `val` is empty (which deletes the property).
-bool StyleWrite(DomCtx& ctx, Node* el, const char* name, u32 nameLen, const char* val, u32 valLen)
+bool StyleWrite(Interp& I, DomCtx& ctx, Node* el, const char* name, u32 nameLen, const char* val, u32 valLen)
 {
-    const char* cur = el->GetAttr("style");
+    const char* cur = ReadAttr(I, el, "style");
     // Exact size: every kept declaration is "name: val;" plus one joining space.
     u64 need = 1; // NUL
     if (cur)
@@ -205,13 +205,13 @@ bool StyleWrite(DomCtx& ctx, Node* el, const char* name, u32 nameLen, const char
     if (!ok)
         return false;
     buf[n] = '\0';
-    return SetAttribute(ctx, el, "style", 5, buf, static_cast<u32>(n));
+    return SetAttribute(I, ctx, el, "style", 5, buf, static_cast<u32>(n));
 }
 
 // The declared value of `name` (kebab-case) as a JS string; "" when absent.
 JsValue StyleRead(Interp& I, const Node* el, const char* name, u32 nameLen)
 {
-    const char* cur = el->GetAttr("style");
+    const char* cur = ReadAttr(I, el, "style");
     if (cur)
     {
         const char* p = cur;
@@ -277,7 +277,7 @@ Result<JsValue> MStyleSetProperty(Interp& I, const JsValue& recv, const JsValue*
         return IllegalInvocation(I);
     JS_TRY_ASSIGN(js::JsString * name, ArgStr(I, args, argc, 0));
     JS_TRY_ASSIGN(js::JsString * val, ArgStr(I, args, argc, 1));
-    if (!StyleWrite(*nb->ctx, nb->node, name->data, name->len, val->data, val->len))
+    if (!StyleWrite(I, *nb->ctx, nb->node, name->data, name->len, val->data, val->len))
         return Err{ErrorCode::OutOfMemory};
     return JsValue::Undefined();
 }
@@ -289,7 +289,7 @@ Result<JsValue> MStyleRemoveProperty(Interp& I, const JsValue& recv, const JsVal
         return IllegalInvocation(I);
     JS_TRY_ASSIGN(js::JsString * name, ArgStr(I, args, argc, 0));
     const JsValue old = StyleRead(I, nb->node, name->data, name->len);
-    if (!StyleWrite(*nb->ctx, nb->node, name->data, name->len, "", 0))
+    if (!StyleWrite(I, *nb->ctx, nb->node, name->data, name->len, "", 0))
         return Err{ErrorCode::OutOfMemory};
     return old;
 }
@@ -308,7 +308,7 @@ Result<JsValue> StyleHostGet(Interp& I, JsObject* self, const char* key, u32 key
         return Method(ctx, MStyleRemoveProperty, "removeProperty");
     if (KeyIs(key, keyLen, "cssText"))
     {
-        const char* v = nb->node->GetAttr("style");
+        const char* v = ReadAttr(I, nb->node, "style");
         return JsValue::Str(js::MakeString(I.arena, v ? v : "", Slen(v)));
     }
     if (!IsStylePropKey(key, keyLen))
@@ -329,8 +329,8 @@ Result<bool> StyleHostSet(Interp& I, JsObject* self, const char* key, u32 keyLen
     if (KeyIs(key, keyLen, "cssText"))
     {
         JS_TRY_ASSIGN(js::JsString * str, js::ToJsStringResult(I, v));
-        return SetAttribute(ctx, nb->node, "style", 5, str->data, str->len) ? Result<bool>{true}
-                                                                            : Err{ErrorCode::OutOfMemory};
+        return SetAttribute(I, ctx, nb->node, "style", 5, str->data, str->len) ? Result<bool>{true}
+                                                                               : Err{ErrorCode::OutOfMemory};
     }
     if (!IsStylePropKey(key, keyLen))
         return false;
@@ -339,7 +339,8 @@ Result<bool> StyleHostSet(Interp& I, JsObject* self, const char* key, u32 keyLen
     if (kl == 0)
         return false;
     JS_TRY_ASSIGN(js::JsString * str, js::ToJsStringResult(I, v));
-    return StyleWrite(ctx, nb->node, kebab, kl, str->data, str->len) ? Result<bool>{true} : Err{ErrorCode::OutOfMemory};
+    return StyleWrite(I, ctx, nb->node, kebab, kl, str->data, str->len) ? Result<bool>{true}
+                                                                        : Err{ErrorCode::OutOfMemory};
 }
 
 } // namespace
@@ -371,7 +372,7 @@ Result<JsValue> DatasetHostGet(Interp& I, JsObject* self, const char* key, u32 k
     const u32 kl = CamelToKebab(key, keyLen, attr + 5, sizeof(attr) - 5);
     if (kl == 0)
         return JsValue::Undefined();
-    const char* v = nb->node->GetAttr(attr);
+    const char* v = ReadAttr(I, nb->node, attr);
     if (v == nullptr)
         return JsValue::Undefined();
     return JsValue::Str(js::MakeString(I.arena, v, Slen(v)));
@@ -387,8 +388,8 @@ Result<bool> DatasetHostSet(Interp& I, JsObject* self, const char* key, u32 keyL
     if (kl == 0)
         return false;
     JS_TRY_ASSIGN(js::JsString * str, js::ToJsStringResult(I, v));
-    return SetAttribute(*nb->ctx, nb->node, attr, 5 + kl, str->data, str->len) ? Result<bool>{true}
-                                                                               : Err{ErrorCode::OutOfMemory};
+    return SetAttribute(I, *nb->ctx, nb->node, attr, 5 + kl, str->data, str->len) ? Result<bool>{true}
+                                                                                  : Err{ErrorCode::OutOfMemory};
 }
 
 } // namespace

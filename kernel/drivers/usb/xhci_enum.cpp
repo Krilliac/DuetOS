@@ -1130,9 +1130,10 @@ bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, con
     for (u32 i = 0; i < 8; ++i)
         ep->prev[i] = 0;
     ep->held_keys = {};
+    // Ready before the doorbell: a report that completes at once must find an
+    // endpoint the poll task can claim, or it waits in the side cache.
+    __atomic_store_n(&ep->ready, true, __ATOMIC_RELEASE);
     RingDoorbell(rt, dev->slot_id, ep->ep_xhci_idx);
-
-    ep->ready = true;
     return true;
 }
 

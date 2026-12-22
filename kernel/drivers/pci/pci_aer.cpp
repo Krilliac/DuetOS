@@ -95,9 +95,16 @@ aer::Owner FirmwareOwnership()
     constexpr u32 kHestCap = 64u * 1024u;
     u64 phys = 0;
     u32 len = 0;
-    if (!::duetos::acpi::AcpiFindTablePhys("HEST", &phys, &len))
+    switch (::duetos::acpi::AcpiLookupTable("HEST", &phys, &len))
     {
+    case ::duetos::acpi::AcpiTableLookup::Found:
+        break;
+    case ::duetos::acpi::AcpiTableLookup::Absent:
         return aer::Owner::Os;
+    case ::duetos::acpi::AcpiTableLookup::Unusable:
+    case ::duetos::acpi::AcpiTableLookup::Unreadable:
+        // The firmware may own AER and we cannot tell.
+        return aer::Owner::Unreadable;
     }
     if (len > kHestCap)
     {

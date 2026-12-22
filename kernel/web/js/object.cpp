@@ -15,11 +15,6 @@
 namespace duetos::web::js
 {
 
-static bool KeyEq(const char* a, u32 an, const char* b, u32 bn)
-{
-    return EqualWtf8Bytes(a, an, b, bn);
-}
-
 static const char* DupKey(Arena& a, const char* key, u32 keyLen, u32& outLen)
 {
     char* p = static_cast<char*>(a.Alloc(static_cast<u64>(keyLen) + 1u, 1));
@@ -45,34 +40,47 @@ static void NoteStore(Arena& a, const void* c, const JsValue& v, u64 usedBefore)
 }
 
 // Find a slot in a chunk chain matching string key; or the first free slot.
-static Prop* FindSlot(PropChunk* head, const char* key, u32 keyLen, bool& found)
+static Prop* FindSlot(PropChunk* head, const char* key, u32 keyLen, bool& found, PropWork* work)
 {
     found = false;
-    Prop* firstFree = nullptr;
-    for (PropChunk* c = head; c; c = c->next)
+    Prop* slot = nullptr; // the match, else the first free slot
+    u64 slots = 1;
+    u64 keyBytes = 0;
+    for (PropChunk* c = head; c && !found; c = c->next)
     {
+        slots += PropChunk::kSlots;
         for (u32 i = 0; i < PropChunk::kSlots; ++i)
         {
             Prop& s = c->slots[i];
-            if (s.used && s.symId == 0 && KeyEq(s.key, s.keyLen, key, keyLen))
+            if (s.used && s.symId == 0 && EqualWtf8Bytes(s.key, s.keyLen, key, keyLen, &keyBytes))
             {
                 found = true;
-                return &s;
+                slot = &s;
+                break;
             }
-            if (!s.used && !firstFree)
-                firstFree = &s;
+            if (!s.used && !slot)
+                slot = &s;
         }
     }
-    return firstFree;
+    if (work)
+    {
+        work->slots += slots;
+        work->keyBytes += keyBytes;
+    }
+    return slot;
 }
 
 // Find a slot in a chunk chain matching symbol id; or the first free slot.
-static Prop* FindSymSlot(PropChunk* head, u32 symId, bool& found)
+static Prop* FindSymSlot(PropChunk* head, u32 symId, bool& found, PropWork* work)
 {
     found = false;
     Prop* firstFree = nullptr;
+    if (work)
+        ++work->slots;
     for (PropChunk* c = head; c; c = c->next)
     {
+        if (work)
+            work->slots += PropChunk::kSlots;
         for (u32 i = 0; i < PropChunk::kSlots; ++i)
         {
             Prop& s = c->slots[i];
@@ -89,10 +97,11 @@ static Prop* FindSymSlot(PropChunk* head, u32 symId, bool& found)
 }
 
 // Generic chunk-map set used by both objects and environments.
-static bool ChunkSetImpl(PropChunk** head, u32* count, Arena& a, const char* key, u32 keyLen, const JsValue& v)
+static bool ChunkSetImpl(PropChunk** head, u32* count, Arena& a, const char* key, u32 keyLen, const JsValue& v,
+                         PropWork* work)
 {
     bool found = false;
-    Prop* slot = FindSlot(*head, key, keyLen, found);
+    Prop* slot = FindSlot(*head, key, keyLen, found, work);
     if (!found && !slot)
     {
         // grow: append a new chunk at the tail so chunk iteration
@@ -111,6 +120,8 @@ static bool ChunkSetImpl(PropChunk** head, u32* count, Arena& a, const char* key
     if (!found)
     {
         u32 canonLen = 0;
+        if (work)
+            work->keyBytes += keyLen;
         const char* dk = DupKey(a, key, keyLen, canonLen);
         if (!dk)
             return false;
@@ -136,31 +147,32 @@ static bool ChunkSetImpl(PropChunk** head, u32* count, Arena& a, const char* key
     return true;
 }
 
-static bool ChunkSet(PropChunk** head, u32* count, Arena& a, const char* key, u32 keyLen, const JsValue& v)
+static bool ChunkSet(PropChunk** head, u32* count, Arena& a, const char* key, u32 keyLen, const JsValue& v,
+                     PropWork* work)
 {
     const u64 before = a.Used();
-    const bool ok = ChunkSetImpl(head, count, a, key, keyLen, v);
+    const bool ok = ChunkSetImpl(head, count, a, key, keyLen, v, work);
     NoteStore(a, head, v, before);
     return ok;
 }
 
 // Find-or-create a string-keyed slot without touching its value.
-static Prop* ChunkSlot(PropChunk** head, u32* count, Arena& a, const char* key, u32 keyLen)
+static Prop* ChunkSlot(PropChunk** head, u32* count, Arena& a, const char* key, u32 keyLen, PropWork* work)
 {
     bool found = false;
-    Prop* slot = FindSlot(*head, key, keyLen, found);
+    Prop* slot = FindSlot(*head, key, keyLen, found, work);
     if (found)
         return slot;
-    if (!ChunkSet(head, count, a, key, keyLen, JsValue::Undefined()))
+    if (!ChunkSet(head, count, a, key, keyLen, JsValue::Undefined(), work))
         return nullptr;
-    slot = FindSlot(*head, key, keyLen, found);
+    slot = FindSlot(*head, key, keyLen, found, work);
     return found ? slot : nullptr;
 }
 
-static bool ChunkGet(PropChunk* head, const char* key, u32 keyLen, JsValue& out)
+static bool ChunkGet(PropChunk* head, const char* key, u32 keyLen, JsValue& out, PropWork* work)
 {
     bool found = false;
-    Prop* slot = FindSlot(head, key, keyLen, found);
+    Prop* slot = FindSlot(head, key, keyLen, found, work);
     if (found)
     {
         out = slot->value;
@@ -207,32 +219,32 @@ void* JsValueHostData(const JsValue& v, JsHostKind kind)
     return ObjHostData(v.as.obj, kind);
 }
 
-bool ObjGet(const JsObject* o, const char* key, u32 keyLen, JsValue& out)
+bool ObjGet(const JsObject* o, const char* key, u32 keyLen, JsValue& out, PropWork* work)
 {
     if (!o)
         return false;
-    return ChunkGet(o->head, key, keyLen, out);
+    return ChunkGet(o->head, key, keyLen, out, work);
 }
 
-bool ObjSet(JsObject* o, Arena& a, const char* key, u32 keyLen, const JsValue& v)
+bool ObjSet(JsObject* o, Arena& a, const char* key, u32 keyLen, const JsValue& v, PropWork* work)
 {
     if (!o)
         return false;
-    return ChunkSet(&o->head, &o->propCount, a, key, keyLen, v);
+    return ChunkSet(&o->head, &o->propCount, a, key, keyLen, v, work);
 }
 
-bool ObjHas(const JsObject* o, const char* key, u32 keyLen)
+bool ObjHas(const JsObject* o, const char* key, u32 keyLen, PropWork* work)
 {
     JsValue tmp{};
-    return ObjGet(o, key, keyLen, tmp);
+    return ObjGet(o, key, keyLen, tmp, work);
 }
 
-bool ObjGetSym(const JsObject* o, u32 symId, JsValue& out)
+bool ObjGetSym(const JsObject* o, u32 symId, JsValue& out, PropWork* work)
 {
     if (!o || symId == 0)
         return false;
     bool found = false;
-    Prop* slot = FindSymSlot(o->head, symId, found);
+    Prop* slot = FindSymSlot(o->head, symId, found, work);
     if (found)
     {
         out = slot->value;
@@ -241,13 +253,13 @@ bool ObjGetSym(const JsObject* o, u32 symId, JsValue& out)
     return false;
 }
 
-bool ObjSetSym(JsObject* o, Arena& a, u32 symId, const JsValue& v)
+bool ObjSetSym(JsObject* o, Arena& a, u32 symId, const JsValue& v, PropWork* work)
 {
     if (!o || symId == 0)
         return false;
     a.NoteMutation(&o->head); // DP-13: a symbol slot may add a chunk; kept simple (rare path)
     bool found = false;
-    Prop* slot = FindSymSlot(o->head, symId, found);
+    Prop* slot = FindSymSlot(o->head, symId, found, work);
     if (!found && !slot)
     {
         PropChunk* nc = a.New<PropChunk>();
@@ -281,30 +293,30 @@ bool ObjSetSym(JsObject* o, Arena& a, u32 symId, const JsValue& v)
     return true;
 }
 
-Prop* ObjFindOwn(const JsObject* o, const char* key, u32 keyLen)
+Prop* ObjFindOwn(const JsObject* o, const char* key, u32 keyLen, PropWork* work)
 {
     if (!o)
         return nullptr;
     bool found = false;
-    Prop* slot = FindSlot(o->head, key, keyLen, found);
+    Prop* slot = FindSlot(o->head, key, keyLen, found, work);
     return found ? slot : nullptr;
 }
 
-Prop* ObjFindOwnSym(const JsObject* o, u32 symId)
+Prop* ObjFindOwnSym(const JsObject* o, u32 symId, PropWork* work)
 {
     if (!o || symId == 0)
         return nullptr;
     bool found = false;
-    Prop* slot = FindSymSlot(o->head, symId, found);
+    Prop* slot = FindSymSlot(o->head, symId, found, work);
     return found ? slot : nullptr;
 }
 
-bool ObjDefine(JsObject* o, Arena& a, const char* key, u32 keyLen, const JsValue& v, u8 attrs)
+bool ObjDefine(JsObject* o, Arena& a, const char* key, u32 keyLen, const JsValue& v, u8 attrs, PropWork* work)
 {
     if (!o)
         return false;
     const u64 before = a.Used();
-    Prop* slot = ChunkSlot(&o->head, &o->propCount, a, key, keyLen);
+    Prop* slot = ChunkSlot(&o->head, &o->propCount, a, key, keyLen, work);
     if (!slot)
         return false;
     slot->attrs = static_cast<u8>(attrs & static_cast<u8>(~kPropAccessor));
@@ -316,12 +328,12 @@ bool ObjDefine(JsObject* o, Arena& a, const char* key, u32 keyLen, const JsValue
 }
 
 bool ObjDefineAccessor(JsObject* o, Arena& a, const char* key, u32 keyLen, JsFunction* getter, JsFunction* setter,
-                       u8 attrs)
+                       u8 attrs, PropWork* work)
 {
     if (!o)
         return false;
     a.NoteMutation(&o->head); // getter / setter pointers
-    Prop* slot = ChunkSlot(&o->head, &o->propCount, a, key, keyLen);
+    Prop* slot = ChunkSlot(&o->head, &o->propCount, a, key, keyLen, work);
     if (!slot)
         return false;
     if (!(slot->attrs & kPropAccessor))
@@ -338,9 +350,9 @@ bool ObjDefineAccessor(JsObject* o, Arena& a, const char* key, u32 keyLen, JsFun
     return true;
 }
 
-bool ObjDeleteOwn(JsObject* o, const char* key, u32 keyLen)
+bool ObjDeleteOwn(JsObject* o, const char* key, u32 keyLen, PropWork* work)
 {
-    Prop* slot = ObjFindOwn(o, key, keyLen);
+    Prop* slot = ObjFindOwn(o, key, keyLen, work);
     if (!slot)
         return false;
     slot->used = false;
@@ -355,10 +367,10 @@ bool ObjDeleteOwn(JsObject* o, const char* key, u32 keyLen)
     return true;
 }
 
-bool ObjHasSym(const JsObject* o, u32 symId)
+bool ObjHasSym(const JsObject* o, u32 symId, PropWork* work)
 {
     JsValue tmp{};
-    return ObjGetSym(o, symId, tmp);
+    return ObjGetSym(o, symId, tmp, work);
 }
 
 // ---------------- arrays ----------------
@@ -457,34 +469,34 @@ Env* EnvNew(Arena& a, Env* parent)
     return e;
 }
 
-bool EnvGet(const Env* e, const char* key, u32 keyLen, JsValue& out)
+bool EnvGet(const Env* e, const char* key, u32 keyLen, JsValue& out, PropWork* work)
 {
     for (const Env* s = e; s; s = s->parent)
-        if (ChunkGet(s->head, key, keyLen, out))
+        if (ChunkGet(s->head, key, keyLen, out, work))
             return true;
     return false;
 }
 
-bool EnvHasOwn(const Env* e, const char* key, u32 keyLen)
+bool EnvHasOwn(const Env* e, const char* key, u32 keyLen, PropWork* work)
 {
     if (!e)
         return false;
     bool found = false;
-    (void)FindSlot(e->head, key, keyLen, found);
+    (void)FindSlot(e->head, key, keyLen, found, work);
     return found;
 }
 
-bool EnvDefine(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v)
+bool EnvDefine(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v, PropWork* work)
 {
-    return ChunkSet(&e->head, &e->count, a, key, keyLen, v);
+    return ChunkSet(&e->head, &e->count, a, key, keyLen, v, work);
 }
 
-bool EnvAssign(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v)
+bool EnvAssign(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v, PropWork* work)
 {
     for (Env* s = e; s; s = s->parent)
     {
         bool found = false;
-        Prop* slot = FindSlot(s->head, key, keyLen, found);
+        Prop* slot = FindSlot(s->head, key, keyLen, found, work);
         if (found)
         {
             if (HoldsPointer(v))

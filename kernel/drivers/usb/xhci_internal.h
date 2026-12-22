@@ -25,6 +25,7 @@
 #include "sync/spinlock.h"
 #endif
 #include "drivers/input/held_keys.h"
+#include "drivers/irq_poll_gate.h"
 #include "drivers/usb/hid_descriptor.h"
 #include "drivers/usb/xhci.h"
 #include "drivers/usb/xhci_quirks.h"
@@ -648,8 +649,8 @@ extern constinit DeviceState g_devices[kMaxDevicesTotal];
 extern constinit u32 g_device_count;
 
 // Per-controller poll-task arg + IRQ-routing state. The HID poll
-// task in xhci.cpp blocks on `g_poll_args[i].wait`; the per-controller
-// IRQ stubs in xhci_irq.cpp wake it. Runtime mirrors live in
+// task in xhci_init.cpp sleeps on `g_poll_args[i].gate`; the per-controller
+// IRQ stubs in xhci_irq.cpp signal it. Runtime mirrors live in
 // g_poll_rt[i] so the public xfer surface (XhciControlIn,
 // XhciBulkSubmit, etc.) can reach the controller without going
 // back through ControllerInfo.
@@ -657,7 +658,7 @@ struct PollTaskArg
 {
     Runtime* rt;
     ControllerInfo* info;
-    duetos::sched::WaitQueue wait;
+    duetos::drivers::irq_poll::Gate gate;
     u8 irq_vector; // 0 == MSI-X not bound, polling fallback
     // 1 from InitOne's spawn until HidPollEntry leaves its loop (release
     // store). XhciShutdown waits for 0 before it frees the controller's
@@ -726,6 +727,11 @@ u64 SubmitCmd(Runtime& rt, u32 type, u32 param_lo, u32 param_hi, u32 status, u32
 // dequeue pointer back to ERDP (with the event-handler-busy bit
 // cleared — write-1-to-clear per spec).
 void AdvanceEventRing(Runtime& rt);
+
+// Clear interrupter 0's Event Handler Busy flag without consuming anything, so
+// the next event raises an interrupt again. Takes evt_lock. Returns true when
+// an event is waiting after the clear (it may have raised no interrupt).
+bool XhciRearmEventInterrupt(Runtime& rt);
 
 // =====================================================================
 // Event-ring waiters + side cache (xhci_event.cpp)

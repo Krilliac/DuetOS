@@ -67,6 +67,7 @@ struct FakeAp
     bool ptk_valid;
     u8 gtk[16];
     u8 gtk_index;
+    u8 gtk_rsc[kEapolRscBytes]; // M3 Key RSC: the PN this AP last used with the GTK
     u8 replay_counter[8];
 
     FakeApState state;

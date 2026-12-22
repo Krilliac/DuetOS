@@ -2531,11 +2531,9 @@ extern "C" void TrapDispatch(TrapFrame* frame)
         // Instruction-at-RIP dump. Most user-mode faults are a wild
         // jump into a garbage page or a malformed opcode the loader
         // wrote; having the actual bytes in the log tells you which
-        // without re-running the program under a debugger. The
-        // plausibility check rejects user-space RIPs (< 1 GiB is
-        // plausible, but > 1 GiB user-space RIPs fall outside the
-        // PlausibleKernelAddress range and emit a skipped line).
-        core::DumpInstructionBytes("user-fault-rip", frame->rip, 16);
+        // without re-running the program under a debugger. The RIP is
+        // user-chosen, so only memory ring 3 can read is printed.
+        core::DumpUserInstructionBytes("user-fault-rip", frame->rip, 16);
         // Emit a Windows-format minidump for the faulting PE before
         // we reap the task. Kernel-mode panics already do this at the
         // hard-panic site below; ring-3 faults previously left no
@@ -3073,6 +3071,14 @@ void IrqFreeVector(u8 vector)
     }
     if (!g_irq_vector_pool.Free(vector))
         KLOG_WARN_V("arch/traps", "IrqFreeVector: concurrent double free", vector);
+}
+
+u32 IrqVectorsInUse()
+{
+    u32 used = 0;
+    for (u32 v = kIrqPoolFirst; v <= kIrqPoolLast; ++v)
+        used += g_irq_vector_pool.IsAllocated(static_cast<u8>(v)) ? 1u : 0u;
+    return used;
 }
 
 

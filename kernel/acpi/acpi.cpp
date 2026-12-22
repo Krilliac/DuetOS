@@ -693,22 +693,87 @@ void* AcpiMapPhys(u64 phys, u64 len)
     return v;
 }
 
-const SdtHeader* PhysToHeader(u64 phys)
+// Map the table at `phys`, or return nullptr when the address is null or
+// unmappable or the header length is out of bounds. `out_header` (optional)
+// gets the 36-byte header whenever that much can be read, so a caller can tell
+// what an unusable table was meant to be. Mappings live for the kernel's
+// lifetime. Silent: AcpiDiagDumpRoot logs every bad entry once per boot.
+const SdtHeader* TryPhysToHeader(u64 phys, const SdtHeader** out_header = nullptr)
 {
+    if (out_header != nullptr)
+    {
+        *out_header = nullptr;
+    }
     if (phys == 0)
     {
-        PanicAcpi("ACPI table physical address is null");
+        return nullptr;
     }
     // Read the fixed 36-byte header first to learn the table length,
-    // validate it, then ensure the whole table is mapped. AcpiMapPhys
+    // validate it, then ensure the whole table is mapped. AcpiTryMapPhys
     // picks the direct map or an MMIO fallback depending on where the
     // firmware placed the table.
-    const auto* probe = static_cast<const SdtHeader*>(AcpiMapPhys(phys, sizeof(SdtHeader)));
-    if (!AcpiTableLengthValid(probe->length))
+    const auto* header = static_cast<const SdtHeader*>(AcpiTryMapPhys(phys, sizeof(SdtHeader)));
+    if (out_header != nullptr)
     {
-        PanicAcpi("ACPI table header length out of bounds");
+        *out_header = header;
     }
-    return static_cast<const SdtHeader*>(AcpiMapPhys(phys, probe->length));
+    if (header == nullptr || !AcpiTableLengthValid(header->length))
+    {
+        return nullptr;
+    }
+    return static_cast<const SdtHeader*>(AcpiTryMapPhys(phys, header->length));
+}
+
+// The table signature as printable text: firmware controls these bytes.
+void SignatureText(const SdtHeader& header, char (&out)[5])
+{
+    for (u32 i = 0; i < 4; ++i)
+    {
+        const char c = header.signature[i];
+        out[i] = (c >= ' ' && c <= '~') ? c : '.';
+    }
+    out[4] = '\0';
+}
+
+// Is the root-table entry `phys` a table with signature `sig4`? Every search
+// over the XSDT / RSDT entries uses this: firmware ships null and stale
+// entries, and one odd entry must not stop the boot while the tables we need
+// are fine. The signature is compared before the length is trusted, so a
+// malformed `sig4` table is Unusable, never "some other table". `*out` is set
+// only for Found.
+AcpiTableLookup MatchRootEntry(u64 phys, const char* sig4, const SdtHeader** out)
+{
+    const SdtHeader* header = nullptr;
+    const SdtHeader* table = TryPhysToHeader(phys, &header);
+    if (header == nullptr)
+    {
+        return phys == 0 ? AcpiTableLookup::Absent : AcpiTableLookup::Unreadable;
+    }
+    if (!BytesEqual(header->signature, sig4, 4))
+    {
+        return AcpiTableLookup::Absent;
+    }
+    if (table == nullptr)
+    {
+        char sig[5];
+        SignatureText(*header, sig);
+        KLOG_WARN_S("acpi", "table present but unusable (bad length or unmappable)", "sig", sig);
+        return AcpiTableLookup::Unusable;
+    }
+    *out = table;
+    return AcpiTableLookup::Found;
+}
+
+// Same for the root tables themselves (XSDT / RSDT): nothing can be found
+// without them, so a bad one is fatal.
+const SdtHeader* PhysToHeader(u64 phys)
+{
+    const SdtHeader* header = TryPhysToHeader(phys);
+    if (header == nullptr)
+    {
+        PanicAcpi("ACPI root table address null, unmappable or with a bad length");
+    }
+    return header;
 }
 
 // XSDT entries are 8-byte physical pointers stored right after the
@@ -780,13 +845,8 @@ const SdtHeader* FindTable(const Rsdp& rsdp, const char* sig4)
         const u64 count = (xsdt->length >= sizeof(SdtHeader)) ? (xsdt->length - sizeof(SdtHeader)) / sizeof(u64) : 0;
         for (u64 i = 0; i < count; ++i)
         {
-            const u64 entry = XsdtEntryAt(xsdt, i);
-            if (entry == 0)
-            {
-                continue;
-            }
-            const auto* h = PhysToHeader(entry);
-            if (BytesEqual(h->signature, sig4, 4))
+            const SdtHeader* h = nullptr;
+            if (MatchRootEntry(XsdtEntryAt(xsdt, i), sig4, &h) == AcpiTableLookup::Found)
             {
                 return h;
             }
@@ -815,13 +875,8 @@ const SdtHeader* FindTable(const Rsdp& rsdp, const char* sig4)
     const u64 count = (rsdt->length >= sizeof(SdtHeader)) ? (rsdt->length - sizeof(SdtHeader)) / sizeof(u32) : 0;
     for (u64 i = 0; i < count; ++i)
     {
-        const u32 entry = RsdtEntryAt(rsdt, i);
-        if (entry == 0)
-        {
-            continue;
-        }
-        const auto* h = PhysToHeader(entry);
-        if (BytesEqual(h->signature, sig4, 4))
+        const SdtHeader* h = nullptr;
+        if (MatchRootEntry(RsdtEntryAt(rsdt, i), sig4, &h) == AcpiTableLookup::Found)
         {
             return h;
         }
@@ -843,7 +898,12 @@ void AcpiDiagDumpRoot(const char* tag, u64 root_phys, bool entries_are_64bit)
         KLOG_INFO_S("acpi", "diag root absent", "which", tag);
         return;
     }
-    const auto* root = PhysToHeader(root_phys);
+    const auto* root = TryPhysToHeader(root_phys);
+    if (root == nullptr)
+    {
+        KLOG_WARN_S("acpi", "diag root unreadable", "which", tag);
+        return;
+    }
     char rsig[5] = {root->signature[0], root->signature[1], root->signature[2], root->signature[3], 0};
     KLOG_INFO_S("acpi", "diag root which", "which", tag);
     KLOG_INFO_S("acpi", "diag root signature", "sig", rsig);
@@ -863,8 +923,23 @@ void AcpiDiagDumpRoot(const char* tag, u64 root_phys, bool entries_are_64bit)
         {
             ep = RsdtEntryAt(root, i);
         }
-        const auto* th = PhysToHeader(ep);
-        char s[5] = {th->signature[0], th->signature[1], th->signature[2], th->signature[3], 0};
+        // The searches skip a bad entry silently unless it is the table they
+        // want, so this walk is where each one is reported.
+        const SdtHeader* header = nullptr;
+        const bool usable = TryPhysToHeader(ep, &header) != nullptr;
+        if (header == nullptr)
+        {
+            KLOG_WARN_2V("acpi", "root entry null or unreadable; skipped", "idx", i, "phys", ep);
+            continue;
+        }
+        char s[5];
+        SignatureText(*header, s);
+        if (!usable)
+        {
+            KLOG_WARN_2V("acpi", "root entry unusable; skipped", "phys", ep, "length", header->length);
+            KLOG_WARN_S("acpi", "unusable root entry signature", "sig", s);
+            continue;
+        }
         KLOG_INFO_2V("acpi", "diag entry", "idx", i, "phys", ep);
         KLOG_INFO_S("acpi", "diag entry signature", "sig", s);
     }
@@ -1047,6 +1122,23 @@ void ParseMadt(const Madt& madt)
     }
 }
 
+// A FADT port block as the kernel may use it: `port` when all `bytes` ports
+// exist, else 0 ("absent", which every consumer already handles). The fields
+// are 32 bits wide but ports are 16, and the consumers narrow them.
+u32 FadtPortBlock(u32 port, u32 bytes, const char* which)
+{
+    if (port == 0)
+    {
+        return 0;
+    }
+    if (!AcpiIoPortSpanValid(port, bytes))
+    {
+        KLOG_WARN_S("acpi", "FADT port block outside I/O space; ignored", "block", which);
+        return 0;
+    }
+    return port;
+}
+
 void ParseFadt(const Fadt& fadt)
 {
     // Cross-validate the FADT body via the Rust decoder. The C++
@@ -1066,14 +1158,21 @@ void ParseFadt(const Fadt& fadt)
         }
     }
     g_sci_vector = fadt.sci_int;
-    if ((fadt.flags & kFadtFlagResetRegSup) != 0)
+    const bool reset_reg_ok =
+        fadt.reset_reg.address_space_id != kGenericAddrSpaceIo || AcpiIoPortSpanValid(fadt.reset_reg.address, 1);
+    if (!reset_reg_ok)
+    {
+        KLOG_WARN("acpi", "FADT RESET_REG port outside I/O space; ACPI reset disabled");
+    }
+    if ((fadt.flags & kFadtFlagResetRegSup) != 0 && reset_reg_ok)
     {
         g_reset_supported = true;
         g_reset_reg = fadt.reset_reg;
         g_reset_value = fadt.reset_value;
     }
-    g_pm1a_cnt = fadt.pm1a_cnt_blk;
-    g_pm1b_cnt = fadt.pm1b_cnt_blk;
+    // PM1 control is always accessed as one 16-bit register.
+    g_pm1a_cnt = FadtPortBlock(fadt.pm1a_cnt_blk, 2, "PM1a_CNT");
+    g_pm1b_cnt = FadtPortBlock(fadt.pm1b_cnt_blk, 2, "PM1b_CNT");
     g_pm1_cnt_len = fadt.pm1_cnt_len;
     // Resolve FACS (X_FIRMWARE_CTRL vs FIRMWARE_CTRL) and DSDT
     // (X_DSDT vs DSDT) per ACPI 6.5 §5.2.9 with strict FADT length
@@ -1084,19 +1183,36 @@ void ParseFadt(const Fadt& fadt)
     {
         KLOG_INFO_V("acpi", "FADT resolved 64-bit X_FIRMWARE_CTRL", g_facs_address);
     }
-    g_pm1a_evt = fadt.pm1a_evt_blk;
-    g_pm1b_evt = fadt.pm1b_evt_blk;
+    // The PM1 event block is a 16-bit status register followed, at half the
+    // block length, by the 16-bit enable register (ACPI 6.5 4.8.3.1). A
+    // shorter or odd length would put the enable write on top of the
+    // write-1-to-clear status bits.
+    if (fadt.pm1_evt_len >= 4 && (fadt.pm1_evt_len % 2) == 0)
+    {
+        g_pm1a_evt = FadtPortBlock(fadt.pm1a_evt_blk, fadt.pm1_evt_len, "PM1a_EVT");
+        g_pm1b_evt = FadtPortBlock(fadt.pm1b_evt_blk, fadt.pm1_evt_len, "PM1b_EVT");
+    }
+    else if (fadt.pm1a_evt_blk != 0)
+    {
+        KLOG_WARN_V("acpi", "FADT PM1_EVT_LEN is not an even number >= 4; PM1 events disabled", fadt.pm1_evt_len);
+    }
     g_pm1_evt_len = fadt.pm1_evt_len;
-    g_gpe0_blk = fadt.gpe0_blk;
+    if (fadt.gpe0_blk_len != 0)
+    {
+        g_gpe0_blk = FadtPortBlock(fadt.gpe0_blk, fadt.gpe0_blk_len, "GPE0");
+    }
     g_gpe0_blk_len = fadt.gpe0_blk_len;
-    g_gpe1_blk = fadt.gpe1_blk;
+    if (fadt.gpe1_blk_len != 0)
+    {
+        g_gpe1_blk = FadtPortBlock(fadt.gpe1_blk, fadt.gpe1_blk_len, "GPE1");
+    }
     g_gpe1_blk_len = fadt.gpe1_blk_len;
     g_gpe1_base = fadt.gpe1_base;
-    g_smi_cmd = fadt.smi_cmd;
+    g_smi_cmd = FadtPortBlock(fadt.smi_cmd, 1, "SMI_CMD");
     g_acpi_enable = fadt.acpi_enable;
     if (fadt.pm_tmr_blk != 0 && fadt.pm_tmr_len >= 4)
     {
-        g_pm_tmr_blk = fadt.pm_tmr_blk;
+        g_pm_tmr_blk = FadtPortBlock(fadt.pm_tmr_blk, 4, "PM_TMR");
         g_pm_tmr_32bit = (fadt.flags & kFadtFlagTmrValExt) != 0;
     }
     // Map the DSDT header safely via AcpiTryMapPhys (handles both
@@ -1162,12 +1278,8 @@ void CollectSsdts(const Rsdp& rsdp)
         for (u64 i = 0; i < count; ++i)
         {
             const u64 entry = XsdtEntryAt(xsdt, i);
-            if (entry == 0)
-            {
-                continue;
-            }
-            const auto* h = PhysToHeader(entry);
-            if (BytesEqual(h->signature, "SSDT", 4))
+            const SdtHeader* h = nullptr;
+            if (MatchRootEntry(entry, "SSDT", &h) == AcpiTableLookup::Found)
             {
                 if (!ChecksumOk(h, h->length))
                 {
@@ -1189,12 +1301,8 @@ void CollectSsdts(const Rsdp& rsdp)
     for (u64 i = 0; i < count; ++i)
     {
         const u32 entry = RsdtEntryAt(rsdt, i);
-        if (entry == 0)
-        {
-            continue;
-        }
-        const auto* h = PhysToHeader(entry);
-        if (BytesEqual(h->signature, "SSDT", 4))
+        const SdtHeader* h = nullptr;
+        if (MatchRootEntry(entry, "SSDT", &h) == AcpiTableLookup::Found)
         {
             if (!ChecksumOk(h, h->length))
             {
@@ -1272,13 +1380,10 @@ void AcpiInit(uptr multiboot_info_phys)
     KLOG_TRACE_SCOPE("acpi", "AcpiInit");
     KASSERT(multiboot_info_phys != 0, "acpi", "AcpiInit null multiboot info");
 
-    // Structural step sentinels. Written straight to serial, not
-    // through klog, so they work even in a fault-loop context (klog
-    // could deadlock on the spinlock we already hold, or its
-    // formatting could re-page-fault): the last line printed names
-    // the failing step. They appear only at Debug level or below
-    // (TraceStep). A release boot prints none of them, so to localise
-    // a wedge here boot it with `loglevel=d` first.
+    // Structural step sentinels, printed only with the serial trace on (debug
+    // builds, or loglevel=d in release). TraceStep writes to serial directly,
+    // not through klog, whose lock or formatting could fault again in a fault
+    // loop. There the last line printed names the failing step.
     TraceStep("[acpi] step=enter\n");
 
     TraceStep("[acpi] step=find-rsdp\n");
@@ -1354,7 +1459,7 @@ void AcpiInit(uptr multiboot_info_phys)
         }
         else if (!ChecksumOk(fadt_hdr, fadt_hdr->length))
         {
-            PanicAcpi("FADT checksum failed");
+            KLOG_WARN("acpi", "FADT checksum failed; table ignored");
         }
         else
         {
@@ -1364,21 +1469,21 @@ void AcpiInit(uptr multiboot_info_phys)
     TraceStep("[acpi] step=fadt-done\n");
 
     // HPET is optional — QEMU q35 provides it, older boards may
-    // not. Missing is fine; present-but-malformed panics so we
-    // don't silently drift past a firmware bug.
+    // not. Missing is fine; a malformed one is logged and treated
+    // as missing, like every other optional table: a firmware bug
+    // in a table the kernel can run without must not stop the boot.
     TraceStep("[acpi] step=find-hpet\n");
     const SdtHeader* hpet_hdr = FindTable(*rsdp, "HPET");
     if (hpet_hdr != nullptr)
     {
-        if (hpet_hdr->length < sizeof(HpetTable))
+        if (hpet_hdr->length < sizeof(HpetTable) || !ChecksumOk(hpet_hdr, hpet_hdr->length))
         {
-            PanicAcpi("HPET table shorter than the fields we read");
+            KLOG_WARN("acpi", "HPET table too short or checksum failed; table ignored");
         }
-        if (!ChecksumOk(hpet_hdr, hpet_hdr->length))
+        else
         {
-            PanicAcpi("HPET table checksum failed");
+            ParseHpet(*reinterpret_cast<const HpetTable*>(hpet_hdr));
         }
-        ParseHpet(*reinterpret_cast<const HpetTable*>(hpet_hdr));
     }
     TraceStep("[acpi] step=hpet-done\n");
 
@@ -1399,15 +1504,14 @@ void AcpiInit(uptr multiboot_info_phys)
     const SdtHeader* mcfg_hdr = FindTable(*rsdp, "MCFG");
     if (mcfg_hdr != nullptr)
     {
-        if (mcfg_hdr->length < sizeof(McfgTable))
+        if (mcfg_hdr->length < sizeof(McfgTable) || !ChecksumOk(mcfg_hdr, mcfg_hdr->length))
         {
-            PanicAcpi("MCFG table shorter than the header");
+            KLOG_WARN("acpi", "MCFG table too short or checksum failed; table ignored");
         }
-        if (!ChecksumOk(mcfg_hdr, mcfg_hdr->length))
+        else
         {
-            PanicAcpi("MCFG table checksum failed");
+            ParseMcfg(*reinterpret_cast<const McfgTable*>(mcfg_hdr));
         }
-        ParseMcfg(*reinterpret_cast<const McfgTable*>(mcfg_hdr));
     }
     TraceStep("[acpi] step=mcfg-done\n");
 
@@ -2420,57 +2524,72 @@ void AcpiMadtX2ApicSelfTest()
     arch::SerialWrite("[acpi/madt-x2apic-selftest] PASS (x2apic, short-entry skip)\n");
 }
 
-bool AcpiFindTablePhys(const char* sig4, u64* out_phys, u32* out_len)
+AcpiTableLookup AcpiLookupTable(const char* sig4, u64* out_phys, u32* out_len)
 {
     if (sig4 == nullptr || out_phys == nullptr || out_len == nullptr || g_rsdp == nullptr)
-        return false;
+        return AcpiTableLookup::Absent;
     *out_phys = 0;
     *out_len = 0;
+
+    // A usable table wins; otherwise the worst thing seen is the answer.
+    AcpiTableLookup result = AcpiTableLookup::Absent;
+    const auto visit = [&](u64 phys) -> bool
+    {
+        const SdtHeader* h = nullptr;
+        const AcpiTableLookup match = MatchRootEntry(phys, sig4, &h);
+        if (match == AcpiTableLookup::Found)
+        {
+            *out_phys = phys;
+            *out_len = h->length;
+            result = match;
+            return true;
+        }
+        if (match == AcpiTableLookup::Unusable || result == AcpiTableLookup::Absent)
+            result = match;
+        return false;
+    };
 
     // XSDT entry array carries 64-bit physical pointers — that's
     // what we surface to the caller, who then maps the region
     // itself via AcpiMapTable. Mirror FindTable's XSDT-then-RSDT
     // walk so a firmware that hides DMAR in the legacy RSDT (rare
     // but observed on hybrid pre-2.0 boards) is still discoverable.
+    // A root table that fails its checksum may list anything.
     if (g_rsdp->revision >= 2 && g_rsdp->xsdt_address != 0)
     {
         const auto* xsdt = PhysToHeader(g_rsdp->xsdt_address);
         if (BytesEqual(xsdt->signature, "XSDT", 4) && ChecksumOk(xsdt, xsdt->length))
         {
-            const u64 count =
-                (xsdt->length >= sizeof(SdtHeader)) ? (xsdt->length - sizeof(SdtHeader)) / sizeof(u64) : 0;
+            const u64 count = (xsdt->length - sizeof(SdtHeader)) / sizeof(u64);
             for (u64 i = 0; i < count; ++i)
             {
-                const u64 phys = XsdtEntryAt(xsdt, i);
-                const auto* h = PhysToHeader(phys);
-                if (BytesEqual(h->signature, sig4, 4))
-                {
-                    *out_phys = phys;
-                    *out_len = h->length;
-                    return true;
-                }
+                if (visit(XsdtEntryAt(xsdt, i)))
+                    return result;
             }
+        }
+        else
+        {
+            result = AcpiTableLookup::Unreadable;
         }
     }
 
     if (g_rsdp->rsdt_address == 0)
-        return false;
+        return result;
     const auto* rsdt = PhysToHeader(g_rsdp->rsdt_address);
     if (!BytesEqual(rsdt->signature, "RSDT", 4) || !ChecksumOk(rsdt, rsdt->length))
-        return false;
-    const u64 count = (rsdt->length >= sizeof(SdtHeader)) ? (rsdt->length - sizeof(SdtHeader)) / sizeof(u32) : 0;
+        return result == AcpiTableLookup::Unusable ? result : AcpiTableLookup::Unreadable;
+    const u64 count = (rsdt->length - sizeof(SdtHeader)) / sizeof(u32);
     for (u64 i = 0; i < count; ++i)
     {
-        const u32 phys = RsdtEntryAt(rsdt, i);
-        const auto* h = PhysToHeader(phys);
-        if (BytesEqual(h->signature, sig4, 4))
-        {
-            *out_phys = phys;
-            *out_len = h->length;
-            return true;
-        }
+        if (visit(RsdtEntryAt(rsdt, i)))
+            return result;
     }
-    return false;
+    return result;
+}
+
+bool AcpiFindTablePhys(const char* sig4, u64* out_phys, u32* out_len)
+{
+    return AcpiLookupTable(sig4, out_phys, out_len) == AcpiTableLookup::Found;
 }
 
 } // namespace duetos::acpi

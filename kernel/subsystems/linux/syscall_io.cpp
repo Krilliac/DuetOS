@@ -1067,7 +1067,7 @@ i64 LinuxTtyWriteToSerial(core::Process* p, u64 user_buf, u64 len)
                      "write(stdout/stderr): CopyFromUser failed -> EFAULT; user_buf", user_buf);
         return kEFAULT;
     }
-    arch::SerialWriteN(reinterpret_cast<const char*>(kbuf), to_copy);
+    arch::SerialWriteFromTask(reinterpret_cast<const char*>(kbuf), to_copy);
     return static_cast<i64>(to_copy);
 }
 
@@ -2204,7 +2204,7 @@ i64 SendfileWriteChunk(core::Process* process, u64 fd, const u8* kernel_src, u64
             return kEACCES;
         const u64 to_copy = (len > kLinuxIoMax) ? kLinuxIoMax : len;
         if (to_copy > 0)
-            arch::SerialWriteN(reinterpret_cast<const char*>(kernel_src), to_copy);
+            arch::SerialWriteFromTask(reinterpret_cast<const char*>(kernel_src), to_copy);
         return static_cast<i64>(to_copy);
     }
     if (acquired.snapshot.state == 4)

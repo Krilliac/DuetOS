@@ -2498,15 +2498,9 @@ Result<void> NtfsTruncateFile(Volume& v, u64 mft_ref, u64 new_size)
     if (new_alloc > new_size)
         (void)ZeroRunStreamBytes(v, kept, kept_count, new_size, new_alloc - new_size);
 
-    // Preserve uninitialized tail (never bump initialized_size up to new_size);
-    // if old_init == 0 on a non-empty file, explicitly zero [0..new_size) so
-    // readers treating initialized_size == 0 as full-size cannot expose stale bytes.
-    u64 new_init = (old_init < new_size) ? old_init : new_size;
-    if (new_init == 0 && new_size > 0)
-    {
-        RESULT_TRY(ZeroRunStreamBytes(v, kept, kept_count, 0, new_size));
-        new_init = new_size;
-    }
+    // Preserve the uninitialized tail: never bump initialized_size up to
+    // new_size. 0 stays 0 (the whole file still reads as zeros).
+    const u64 new_init = (old_init < new_size) ? old_init : new_size;
 
     u8 attr_tmp[512];
     auto attr_res = BuildNonResidentAttr(attr_tmp, sizeof(attr_tmp), kAttrTypeData, nullptr, kept, kept_count,

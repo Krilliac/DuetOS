@@ -694,7 +694,8 @@ i64 ExfatReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
 
 /// Overwrite `len` bytes at byte offset `offset` inside `e`. NO
 /// size change, NO allocation — `offset + len` MUST be <=
-/// `e->size_bytes`. Full clusters inside the span are written
+/// `e->valid_data_len` (bytes past it were never written and read as zeros;
+/// only an append moves that length). Full clusters inside the span are written
 /// directly; head/tail partial clusters are read-modify-written.
 /// Returns bytes written (== len on success) or -1.
 i64 ExfatWriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void* buf, u64 len);

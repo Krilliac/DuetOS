@@ -227,12 +227,18 @@ checked again at the moment of decision. All of this is pinned by
 `ls -la`, `today`, `say` and `a` early and late.
 
 COM1 is read through `arch::SerialReadByteNonblocking`, the same read the
-serial-input pump and the sealing console use: a line status of 0xFF
-means no UART decodes 0x3F8 (the floating bus; `SerialLsrRxReady` in
+sealing console uses. It takes from the receive ring the UART interrupt fills.
+While the prompt is up it holds a COM1 capture (`arch::SerialRxCaptureBegin` /
+`End`, the serial twin of the HID capture): the shell's input pump gets nothing,
+whether it runs beside the prompt or is itself the prompting task (an image
+started from a COM1 line), and bytes typed before or at the prompt are
+discarded, so an answer never becomes a shell command.
+`tools/test/guard-prompt-serial-smoke.py` answers prompts over COM1.
+A line status of 0xFF means no UART decodes 0x3F8 (the floating bus;
+`SerialLsrRxReady` in
 `kernel/arch/x86_64/serial.h`), so it reports no byte and the receive
 register is never read. A machine without COM1 therefore never feeds the
-prompt a phantom serial byte, and the pump's drain loop still reaches its
-sleep there. Every pass takes one byte from COM1 and one from the PS/2
+prompt a phantom serial byte, and the pump is not started there. Every pass takes one byte from COM1 and one from the PS/2
 ring, so a busy serial line never starves the keyboard, and the console
 that does not own the session is drained and ignored. The pre-prompt
 flush runs until the PS/2 ring is empty (`Ps2KeyboardRawPending`), so a

@@ -507,6 +507,32 @@ void TestUninitializedClusterDataNotExposed()
     SetupUninitializedTailFile(h, *v, f5, 4096, 100);
     EXPECT_TRUE(static_cast<bool>(NtfsTruncateFile(*v, f5, 2048)));
     AssertRegionZero(*v, f5, 100, 1948);
+
+    // 6f: nothing written yet (initialized_size == 0): the whole file is zeros,
+    // before and after a write inside it and a shrink (DP-17).
+    u64 f6 = 0;
+    EXPECT_TRUE(static_cast<bool>(NtfsCreateFile(*v, "/u6.bin", false, &f6)));
+    SetupUninitializedTailFile(h, *v, f6, 4096, 0);
+    AssertRegionZero(*v, f6, 0, 4096);
+    AssertRegionZero(*v, f6, 700, 2000);
+    EXPECT_TRUE(static_cast<bool>(NtfsTruncateFile(*v, f6, 2048)));
+    AssertRegionZero(*v, f6, 0, 2048);
+    EXPECT_TRUE(static_cast<bool>(NtfsWriteFile(*v, f6, 1000, "HI", 2, &nw)));
+    AssertRegionZero(*v, f6, 0, 1000);
+    AssertRegionZero(*v, f6, 1002, 1046);
+
+    // 6g: a record that claims no data but an initialized size has no data.
+    u64 f7 = 0;
+    EXPECT_TRUE(static_cast<bool>(NtfsCreateFile(*v, "/u7.bin", false, &f7)));
+    SetupUninitializedTailFile(h, *v, f7, 2048, 2048);
+    u8 rec[kMaxMftRecordSize] = {};
+    EXPECT_TRUE(static_cast<bool>(NtfsReadMftRecord(*v, f7, rec)));
+    StoreLe64(rec + FindAttrInRec(rec, v->mft_record_size, kAttrTypeData) + 0x30, 0);
+    StampAndWriteRawMftRec(h, *v, f7, rec);
+    EXPECT_TRUE(static_cast<bool>(NtfsReadMftRecord(*v, f7, rec)));
+    DataLocation dl{};
+    EXPECT_TRUE(static_cast<bool>(NtfsResolveData(*v, rec, &dl)));
+    EXPECT_EQ(dl.size_bytes, 0ull);
 }
 
 } // namespace

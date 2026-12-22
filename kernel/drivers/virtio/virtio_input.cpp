@@ -7,6 +7,7 @@
 #include "drivers/input/held_keys.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
+#include "drivers/irq_poll_gate.h"
 #include "drivers/net/wireless_watch.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
@@ -61,9 +62,9 @@
  * GAP: single device — a second virtio-input function is rejected
  * (matches virtio-console's v0 stance).
  *
- * Context: kernel. Probe runs at boot (no IRQ); a dedicated poll
- * task drains the eventq on the same 10 ms cadence virtio-net's
- * RX task uses. IRQ-driven completion is the next layer.
+ * Context: kernel. Probe runs at boot (no IRQ); a dedicated task per
+ * device drains the eventq when its MSI-X vector fires
+ * (drivers/irq_poll_gate.h), or every tick when no vector was bound.
  */
 
 namespace duetos::drivers::virtio
@@ -165,7 +166,7 @@ struct InputState
     VirtioQueue evtq;
     VirtioQueue stsq;
     sync::SpinLock vq_lock;
-    duetos::sched::WaitQueue poll_wait;
+    irq_poll::Gate poll_gate; // evt worker sleep; signalled by the MSI-X handler
     driver_lifetime::DriverWorkerLease poll_worker;
     mm::PhysAddr evt_buf_phys;
     u8* evt_buf_virt;
@@ -185,7 +186,6 @@ constinit u8 g_shared_led_mask = 0;
 inline constexpr u16 kNumEvtSlots = 16;
 inline constexpr u32 kEvtRecBytes = sizeof(virtio_input_event); // 8
 inline constexpr u32 kStsBufOffset = 256;                       // statusq records live at +256 in the shared 4 KiB page
-inline constexpr u32 kEvtPollSleepTicks = 1;                    // ~10 ms at 100 Hz
 inline constexpr u32 kEvtPollBudget = 32;
 inline constexpr u32 kInputJoinBudgetTicks = 200;
 
@@ -597,7 +597,7 @@ void VirtioInputIrqForSlot(u32 slot)
         }
         sync::SpinLockRelease(dev.vq_lock, flags);
     }
-    duetos::sched::WaitQueueWakeAll(&dev.poll_wait);
+    irq_poll::GateSignalIrq(dev.poll_gate);
 }
 
 void VirtioInputIrqSlot0()
@@ -667,6 +667,7 @@ void VirtioInputPollEntry(void* arg)
     if (generation == 0)
         return;
     const u32 my_gen = VirtioModuleGeneration();
+    irq_poll::GateOpen(dev->poll_gate, dev->irq_vector != 0);
     while (driver_lifetime::DriverWorkerLeaseShouldRun(&dev->poll_worker, generation) &&
            VirtioModuleGeneration() == my_gen)
     {
@@ -679,16 +680,14 @@ void VirtioInputPollEntry(void* arg)
             KLOG_WARN("drivers/virtio/input", "device vanished; stopping poll worker");
             break;
         }
+        irq_poll::GateBeginPass(dev->poll_gate);
         const u32 drained = DrainEvents(*dev, kEvtPollBudget);
         if (drained == kEvtPollBudget)
             continue; // burst — keep draining before we sleep.
         if (!driver_lifetime::DriverWorkerLeaseShouldRun(&dev->poll_worker, generation) ||
             VirtioModuleGeneration() != my_gen)
             break;
-        if (dev->irq_vector != 0)
-            (void)duetos::sched::WaitQueueBlockTimeout(&dev->poll_wait, kEvtPollSleepTicks);
-        else
-            duetos::sched::SchedSleepTicks(kEvtPollSleepTicks);
+        irq_poll::GateSleep(dev->poll_gate, drained != 0, "drivers/virtio/input");
     }
     (void)driver_lifetime::DriverWorkerLeaseAcknowledge(&dev->poll_worker, generation);
 }
@@ -978,12 +977,12 @@ void VirtioInputQuiesceSlot(u32 s)
     if (gen != 0)
     {
         (void)driver_lifetime::DriverWorkerLeaseRequestRetire(&dev.poll_worker, gen);
-        duetos::sched::WaitQueueWakeAll(&dev.poll_wait);
+        irq_poll::GateSignal(dev.poll_gate);
         for (u32 waited = 0; waited < kInputJoinBudgetTicks; ++waited)
         {
             if (driver_lifetime::DriverWorkerLeaseIsAcknowledged(&dev.poll_worker, gen))
                 break;
-            duetos::sched::WaitQueueWakeAll(&dev.poll_wait);
+            irq_poll::GateSignal(dev.poll_gate);
             duetos::sched::SchedSleepTicks(1);
         }
     }

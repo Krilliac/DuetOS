@@ -33,7 +33,6 @@ namespace
 #define EXPECT_EQ(lhs, rhs) EXPECT_TRUE((lhs) == (rhs))
 
 alignas(ServiceRuntimeV1) unsigned char g_runtime_storage[sizeof(ServiceRuntimeV1)]{};
-alignas(ServiceLifecycleBroker) unsigned char g_broker_storage[sizeof(ServiceLifecycleBroker)]{};
 alignas(ServiceDirectory) unsigned char g_directory_storage[sizeof(ServiceDirectory)]{};
 ServiceBootstrapStageRuntimeV1 g_stage{};
 
@@ -42,9 +41,10 @@ ServiceRuntimeV1* Runtime()
     return reinterpret_cast<ServiceRuntimeV1*>(g_runtime_storage);
 }
 
+// The broker is a member of the runtime, as in the kernel.
 ServiceLifecycleBroker* Broker()
 {
-    return reinterpret_cast<ServiceLifecycleBroker*>(g_broker_storage);
+    return &Runtime()->lifecycle;
 }
 
 ServiceDirectory* Directory()
@@ -57,6 +57,7 @@ struct Model
     static constexpr u32 kRows = 3;
     u64 broker_epoch = 0xA11CE;
     ServiceLifecycleSnapshot rows[kRows]{};
+    u32 bind_calls = 0; // each real bind re-hashes every boot service, twice
     u32 mark_ready_calls = 0;
     u32 mark_dormant_calls = 0;
     u32 directory_lookup_calls = 0;
@@ -176,6 +177,10 @@ ServiceRuntimeStatusV1 ServiceRuntimeBindActivationAuthorityV1(ServiceRuntimeV1*
 {
     if (runtime != Runtime() || authority_out == nullptr)
         return ServiceRuntimeStatusV1::NullArgument;
+    {
+        std::lock_guard<std::mutex> model_guard(g_model_lock);
+        ++g_model.bind_calls;
+    }
     *authority_out = {};
     authority_out->stage = &g_stage;
     authority_out->lifecycle = Broker();
@@ -454,6 +459,31 @@ void TestValidationAndAuthorization()
     request = Request(DUET_SERVICE_CONTROL_OP_ACTIVATE);
     BindRequestToRow(&request, 1, kInvalidProcessKey);
     ExpectStructured(state, supervisor, request, DUET_SERVICE_CONTROL_STATUS_NOT_READY);
+}
+
+// DP-10: only a running service may make the kernel re-validate (hash) the
+// boot packages. Any other program is refused from the lifecycle table alone.
+void TestOutsiderNeverReachesTheBind()
+{
+    ResetModel();
+    ServiceControlIngressState state{};
+    EXPECT_EQ(ServiceControlIngressInitialize(&state), ServiceControlIngressStatus::Ok);
+    const ServiceControlIngressCaller self = Caller(ProcessKey{0x10001, 101}, false);
+    const ServiceControlIngressCaller outsider = Caller(ProcessKey{0x99999, 999}, false);
+    const ServiceControlIngressCaller recycled = Caller(ProcessKey{0x99999, 101}, false); // a service's old pid
+
+    for (const ServiceControlIngressCaller& caller : {outsider, recycled})
+    {
+        ExpectStructured(state, caller, Request(DUET_SERVICE_CONTROL_OP_DESCRIBE_SELF),
+                         DUET_SERVICE_CONTROL_STATUS_ACCESS_DENIED);
+        duet_service_control_request_v1 ready = Request(DUET_SERVICE_CONTROL_OP_MARK_READY);
+        BindRequestToRow(&ready, 0, caller.process);
+        ExpectStructured(state, caller, ready, DUET_SERVICE_CONTROL_STATUS_ACCESS_DENIED);
+    }
+    EXPECT_EQ(g_model.bind_calls, 0U);
+
+    ExpectStructured(state, self, Request(DUET_SERVICE_CONTROL_OP_DESCRIBE_SELF), DUET_SERVICE_CONTROL_STATUS_OK);
+    EXPECT_EQ(g_model.bind_calls, 1U);
 }
 
 void TestAliasAndAtomicReady()
@@ -970,6 +1000,7 @@ void TestConcurrentExitDequeueAck()
 int main()
 {
     TestValidationAndAuthorization();
+    TestOutsiderNeverReachesTheBind();
     TestAliasAndAtomicReady();
     TestMarkDormantIsSelfServiceAndNeverReady();
     TestPlatformAndExactMutations();

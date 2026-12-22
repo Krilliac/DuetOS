@@ -262,9 +262,9 @@ still miss a runtime resize — revisit if a hot-resize workload appears.
 - **TX**: live via `VirtioNetTransmit` + the kernel net stack's owned
   interface binding (`NetStackBindInterfaceOwned`). **RX**: live —
   `VirtioNetRestart` binds MSI-X entry 0 for `receiveq` when available
-  so the `virtio-net-rx-poll` worker wakes immediately on `rx_wait`
-  upon packet arrival (with a 1-tick timeout / polling fallback when
-  MSI-X is `Unsupported`), validates each completion via
+  so the `virtio-net-rx-poll` worker wakes on packet arrival and sleeps
+  otherwise ([idle sleep](#idle-sleep-of-the-interrupt-driven-tasks)),
+  validates each completion via
   `InspectRxCompletion`, and injects the Ethernet payload into the
   stack via `NetStackInjectRx`.
 - **Restart-safe lifecycle**: `VirtioNetProbe` stages and fingerprints
@@ -273,8 +273,8 @@ still miss a runtime resize — revisit if a hot-resize workload appears.
   closes admission, joins the worker, unbinds the stack receipt, resets
   the device, verifies BME off, and frees DMA pages. S3 resume
   (`VirtioNetSuspendResume`) re-routes the RX queue's MSI-X entry before
-  `DRIVER_OK`, since the reset dropped it; a refused route leaves RX on the
-  worker's timed poll.
+  `DRIVER_OK`, since the reset dropped it; a refused route is noticed
+  by the worker's safety timeout, which then polls every tick.
 
 GAP: checksum / TSO / GSO offload negotiation; multi-queue queue-pair
 selection.
@@ -376,6 +376,33 @@ matters even when no other device of its class is in use — the
 entropy contribution is non-trivial on hosts that don't expose
 RDRAND to the guest.
 
+### Idle sleep of the interrupt-driven tasks
+
+The virtio-net, virtio-input and virtio-console workers and the xHCI poll
+task share one sleep gate,
+[`irq_poll_gate.h`](../../kernel/drivers/irq_poll_gate.h). The interrupt
+handler bumps a sequence and wakes; the task samples the sequence, drains
+its ring and blocks only if the sequence has not moved, so an event that
+lands between the drain and the sleep is never slept on. The sleep has a 1 s
+safety timeout ([`irq_poll_policy.h`](../../kernel/drivers/irq_poll_policy.h)):
+
+- Work found by the timeout, with no interrupt counted, is a **lost
+  interrupt**. The task logs `interrupt lost - polling every tick` and goes
+  back to a 1-tick poll for that device.
+- After 16 passes in a row that an interrupt did announce, it logs
+  `interrupts work again` and returns to the long sleep.
+- Without MSI-X the task polls every tick, as before.
+
+The console worker also drains the klog mirror. A klog producer may hold any
+lock and must not wake a task, so a timer callback (`KlogMirrorDoorbell`,
+every 2 ticks) wakes the worker when lines are queued.
+
+`tools/test/idle-wakes-smoke.sh` boots with all four devices and fails when a
+task wakes more than 15 times in a 5 s heartbeat (it was about 500). The
+console worker is allowed 40: it wakes about 20 times to mirror the lines the
+heartbeat itself logs.
+`tests/host/test_irq_poll_gate.cpp` covers the policy and the lost-wake window.
+
 ### virtio-input — Keyboard + Pointer
 
 [`virtio_input.cpp`](../../kernel/drivers/virtio/virtio_input.cpp).
@@ -405,8 +432,8 @@ PCI class 18 (Input).
   bind into isolated `InputState` slots with per-slot MSI-X IRQ handler
   thunks (`kInputSlotIrqHandlers`) and per-device `EV_ABS` / `EV_REL`
   accumulators. Each slot's generation-scoped `virtio-input-evt-poll`
-  task sleeps on its `poll_wait` queue woken by the MSI-X ISR (or 1-tick
-  polling fallback when MSI-X is absent). `VirtioInputSetLeds` fans LED
+  task sleeps until the MSI-X ISR signals its `poll_gate`
+  ([idle sleep](#idle-sleep-of-the-interrupt-driven-tasks)). `VirtioInputSetLeds` fans LED
   updates out to every attached slot with an active `statusq`.
 - **Boot sentinel**: each device's `ID_NAME` config string is read
   and logged (`attached (keyboard/pointer, eventq+statusq) name="…"`),

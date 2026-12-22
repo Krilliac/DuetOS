@@ -308,6 +308,27 @@ void ReadAfterSwap(u32 sector_size)
     EXPECT_TRUE(GuardIntact(buf, 0));
 }
 
+// The part of a file that was never written is answered with zeros from memory,
+// without a transfer the block layer could refuse.
+void ReadUnwrittenAfterSwap()
+{
+    MakeDiskWithFile(1);
+    u32 idx = 0;
+    EXPECT_TRUE(ExfatMountForeignReadOnly(0, &idx));
+    const Volume* v = ExfatVolumeByIndex(idx);
+    DirEntry e{};
+    EXPECT_TRUE(ExfatFindByPath(v, "DATA.BIN", &e));
+    e.valid_data_len = 512;
+    std::vector<u8> buf(4096, kGuard);
+    EXPECT_EQ(ExfatReadAt(v, &e, 512, buf.data(), 4096), static_cast<i64>(4096));
+    EXPECT_EQ(buf[0], 0);
+    EXPECT_EQ(buf[4095], 0);
+
+    SwapDisk(512);
+    EXPECT_EQ(ExfatReadAt(v, &e, 512, buf.data(), 4096), static_cast<i64>(-1));
+    EXPECT_EQ(ExfatReadAt(v, &e, 0, buf.data(), 4096), static_cast<i64>(-1));
+}
+
 void ReadAfterRemoval()
 {
     MakeDiskWithFile(1);
@@ -414,6 +435,7 @@ int main()
 {
     ReadAfterSwap(4096);
     ReadAfterSwap(512);
+    ReadUnwrittenAfterSwap();
     ReadAfterRemoval();
     RemountAfterSwap();
     WriteAfterSwap();

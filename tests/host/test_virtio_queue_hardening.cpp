@@ -243,7 +243,7 @@ void TestRepostingDrainsAreBudgeted()
     const std::string scsi = BodyOf(ReadDriver("virtio_scsi.cpp"), "void DrainEventsLocked(");
     EXPECT_TRUE(!scsi.empty());
     EXPECT_TRUE(scsi.find("budget != 0u && VirtioQueueTryPop(") != std::string::npos);
-    const std::string con = BodyOf(ReadDriver("virtio_console.cpp"), "void DrainCtrlRxLocked(");
+    const std::string con = BodyOf(ReadDriver("virtio_console.cpp"), "bool DrainCtrlRxLocked(");
     EXPECT_TRUE(!con.empty());
     EXPECT_TRUE(con.find("budget != 0u && VirtioQueueTryPop(") != std::string::npos);
     const std::string vs = BodyOf(ReadDriver("virtio_vsock.cpp"), "void DrainTxAndEventsLocked(");

@@ -6987,7 +6987,7 @@ endif()
 target_link_libraries(test_auth_snapshot_as PRIVATE Threads::Threads)
 
 # gp (guard prompt): kernel/security/guard.cpp FlushPromptInput + PromptUser and
-# kernel/arch/x86_64/serial.cpp SerialReadByteNonblocking extracted from their TUs and
+# kernel/arch/x86_64/serial.cpp's COM1 receive path extracted from their TUs and
 # compiled over faked port I/O (a generated arch/x86_64/cpu.h declares Inb out of line)
 # and a faked PS/2 scan-code ring: with no UART (LSR reads 0xFF) a local admin answers
 # from the keyboard and COM1's data register is never read; channel attribution, the
@@ -7009,7 +7009,15 @@ if(NOT MSVC)
     host_kernel_function(guard_prompt_gp security/guard.cpp "void WriteImageName" gp_write_image_name)
     host_kernel_function(guard_prompt_gp security/guard.cpp "void FlushPromptInput" gp_flush_prompt_input)
     host_kernel_function(guard_prompt_gp security/guard.cpp "PromptChoice PromptUser" gp_prompt_user)
+    host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "void RxFill" gp_rx_fill)
+    host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "i32 RxNext" gp_rx_next)
+    host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "void RxPump" gp_rx_pump)
+    host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "i32 SerialRxTake" gp_serial_rx_take)
     host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "i32 SerialReadByteNonblocking" gp_serial_read_byte)
+    host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "void SerialRxCaptureBegin" gp_serial_capture_begin)
+    host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "void SerialRxCaptureEnd" gp_serial_capture_end)
+    host_kernel_function(seal_console_sc arch/x86_64/serial.cpp "void RxFill" sc_rx_fill)
+    host_kernel_function(seal_console_sc arch/x86_64/serial.cpp "i32 RxNext" sc_rx_next)
     host_kernel_function(seal_console_sc arch/x86_64/serial.cpp "i32 SerialReadByteNonblocking" sc_serial_read_byte)
     file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/security/guard.cpp" _gp_guard_src)
     foreach(_gp_mirror
@@ -11831,6 +11839,102 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/a11y_compositor.cpp"
 )
 
+# DP-01: a ring-3 program must not panic the kernel through a racing exception
+# table lookup, nor get kernel memory copied into its crash dump or the kill
+# log. Verbatim extable / hexdump / minidump bodies and the traps.cpp ring-3
+# leg. Linux only (fixed low mapping, inline asm).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_host_test(ring3_fault_containment)
+    target_compile_definitions(test_ring3_fault_containment PRIVATE DUETOS_HOST_TEST=1)
+    target_compile_options(test_ring3_fault_containment PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-function)
+    target_link_libraries(test_ring3_fault_containment PRIVATE Threads::Threads)
+    host_kernel_function(ring3_fault_containment debug/extable.cpp "bool KernelExtableRegisterWithDomain" r3fc_ext_register)
+    host_kernel_function(ring3_fault_containment debug/extable.cpp "const ExtableEntry* KernelExtableFindEntry" r3fc_ext_find)
+    host_kernel_function(ring3_fault_containment diag/hexdump.cpp "void WriteHexByte" r3fc_hd_write_hex_byte)
+    host_kernel_function(ring3_fault_containment diag/hexdump.cpp "bool IsKernelPageMapped" r3fc_hd_is_mapped)
+    host_kernel_function(ring3_fault_containment diag/hexdump.cpp "bool PlausibleKernelAddress" r3fc_hd_plausible)
+    host_kernel_function(ring3_fault_containment diag/hexdump.cpp "void DumpInstructionBytes" r3fc_hd_instr)
+    host_kernel_function_optional(ring3_fault_containment diag/hexdump.cpp "void DumpUserInstructionBytes" r3fc_hd_user_instr)
+    fuvm_extract_span(ring3_fault_containment arch/x86_64/traps.cpp "        // Instruction-at-RIP dump." "        // Emit a Windows-format minidump for the faulting PE" r3fc_traps_user_instr)
+    fuvm_extract_span(ring3_fault_containment diag/minidump.cpp "// ---------- Format constants" "\n// Last successfully-built minidump's byte count." r3fc_minidump_span)
+endif()
+
+# DP-14: firmware tables with odd values must not stop the boot or reach the
+# wrong port. Verbatim acpi.cpp walkers / FADT cache / AcpiInit steps and
+# aml_eval.cpp region access. Skipped under cl.exe (packed attribute).
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    add_host_test(acpi_hostile_tables)
+    target_compile_definitions(test_acpi_hostile_tables PRIVATE DUETOS_HOST_TEST=1)
+    target_compile_options(test_acpi_hostile_tables PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-function -Wno-address-of-packed-member)
+    fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "struct [[gnu::packed]] Rsdp\n" "\n};" aht_struct_rsdp)
+    fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "struct [[gnu::packed]] SdtHeader\n" "\n};" aht_struct_sdt)
+    fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "struct [[gnu::packed]] GenericAddress\n" "\n};" aht_struct_gas)
+    fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "struct [[gnu::packed]] Fadt\n" "\n};" aht_struct_fadt)
+    fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "struct [[gnu::packed]] HpetTable\n" "\n};" aht_struct_hpet)
+    fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "struct [[gnu::packed]] McfgTable\n" "\n};" aht_struct_mcfg)
+    fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "constinit u16 g_sci_vector" "constinit bool g_pm_tmr_32bit = false;" aht_fadt_cache)
+    host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "void TraceStep" aht_trace_step)
+    host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "bool BytesEqual" aht_bytes_equal)
+    host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "bool ChecksumOk" aht_checksum_ok)
+    host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "bool DsdtTableValid" aht_dsdt_valid)
+    host_kernel_function_optional(acpi_hostile_tables acpi/acpi.cpp "const SdtHeader* TryPhysToHeader" aht_try_header)
+    host_kernel_function_optional(acpi_hostile_tables acpi/acpi.cpp "void SignatureText" aht_signature_text)
+    host_kernel_function_optional(acpi_hostile_tables acpi/acpi.cpp "AcpiTableLookup MatchRootEntry" aht_match_entry)
+    host_kernel_function_optional(acpi_hostile_tables acpi/acpi.cpp "AcpiTableLookup AcpiLookupTable" aht_lookup_table)
+    host_kernel_function(acpi_hostile_tables drivers/iommu/dmar.cpp "void DmarInit" aht_dmar_init)
+    host_kernel_function(acpi_hostile_tables drivers/iommu/dmar.cpp "bool DmarPresent" aht_dmar_present)
+    host_kernel_function(acpi_hostile_tables drivers/iommu/dmar.cpp "u8 DmarMaxPhysBits" aht_dmar_max_bits)
+    host_kernel_function(acpi_hostile_tables drivers/iommu/dmar.cpp "bool DmarTableRejected" aht_dmar_rejected)
+    host_kernel_function_optional(acpi_hostile_tables drivers/iommu/dmar.cpp "bool DmarTableUnreadable" aht_dmar_unreadable)
+    host_kernel_function(acpi_hostile_tables drivers/iommu/ivrs.cpp "void IvrsInit" aht_ivrs_init)
+    host_kernel_function(acpi_hostile_tables drivers/iommu/ivrs.cpp "bool IvrsPresent" aht_ivrs_present)
+    host_kernel_function(acpi_hostile_tables drivers/iommu/ivrs.cpp "bool IvrsTableRejected" aht_ivrs_rejected)
+    host_kernel_function_optional(acpi_hostile_tables drivers/iommu/ivrs.cpp "bool IvrsTableUnreadable" aht_ivrs_unreadable)
+    host_kernel_function(acpi_hostile_tables drivers/iommu/iommu.cpp "IommuVendor IommuDetectedVendor" aht_detected_vendor)
+    host_kernel_function_optional(acpi_hostile_tables drivers/iommu/iommu.cpp "bool IommuTableMaybeHidden" aht_maybe_hidden)
+    host_kernel_function(acpi_hostile_tables drivers/iommu/iommu.cpp "::duetos::core::Result<void> IommuApplyFirmwareTableVerdict" aht_table_verdict)
+    fuvm_extract_span(acpi_hostile_tables core/boot_bringup.cpp "!duetos::drivers::iommu::IommuApplyFirmwareTableVerdict(" ".has_value())" aht_boot_verdict)
+    host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "const SdtHeader* PhysToHeader" aht_header)
+    host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "inline u64 XsdtEntryAt" aht_xsdt_at)
+    host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "inline u32 RsdtEntryAt" aht_rsdt_at)
+    host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "const SdtHeader* FindTable" aht_find_table)
+    host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "void AcpiDiagDumpRoot" aht_diag_dump)
+    host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "void CacheSsdt" aht_cache_ssdt)
+    host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "void CollectSsdts" aht_collect_ssdts)
+    host_kernel_function_optional(acpi_hostile_tables acpi/acpi.cpp "u32 FadtPortBlock" aht_fadt_port_block)
+    host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "void ParseFadt" aht_parse_fadt)
+    host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "bool AcpiFindTablePhys" aht_find_phys)
+    fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "    TraceStep(\"[acpi] step=find-fadt" "    TraceStep(\"[acpi] step=fadt-done\\n\");" aht_init_fadt)
+    fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "    TraceStep(\"[acpi] step=find-hpet" "    TraceStep(\"[acpi] step=hpet-done\\n\");" aht_init_hpet)
+    fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "    TraceStep(\"[acpi] step=find-mcfg" "    TraceStep(\"[acpi] step=mcfg-done\\n\");" aht_init_mcfg)
+    host_kernel_function(acpi_hostile_tables acpi/aml_eval.cpp "bool DirectRegionAccess" aht_direct_region)
+    host_kernel_function(acpi_hostile_tables acpi/aml_eval.cpp "bool RegionAccess" aht_region_access)
+    host_kernel_function(acpi_hostile_tables acpi/aml_eval.cpp "u32 StrLen" aht_str_len)
+    host_kernel_function(acpi_hostile_tables acpi/aml_eval.cpp "void DeriveParentScope" aht_derive_scope)
+    host_kernel_function(acpi_hostile_tables acpi/aml_eval.cpp "bool ResolveRegionBounds" aht_region_bounds)
+    host_kernel_function(acpi_hostile_tables acpi/aml_eval.cpp "bool FieldRead" aht_field_read)
+    host_kernel_function(acpi_hostile_tables acpi/aml_eval.cpp "bool FieldWrite" aht_field_write)
+endif()
+
+# DP-10: console writes and RAM-file growth keep interrupts off only briefly.
+# Verbatim serial.cpp SerialWriteN and the real tmpfs.cpp (included).
+add_host_test(irq_off_windows)
+target_compile_definitions(test_irq_off_windows PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function_optional(irq_off_windows arch/x86_64/serial.cpp "u64 SerialSliceLength" iow_slice_length)
+host_kernel_function(irq_off_windows arch/x86_64/serial.cpp "void SerialWriteN" iow_serial_write_n)
+host_kernel_function_optional(irq_off_windows arch/x86_64/serial.cpp "void SerialWriteFromTask" iow_serial_write_from_task)
+host_kernel_function(irq_off_windows syscall/syscall.cpp "i64 DoWrite" iow_sys_write)
+fuvm_extract_span(irq_off_windows syscall/syscall.cpp "        arch::SerialWrite(\"[odbg] \");" "        frame->rax = 0;" iow_debug_print)
+fuvm_extract_span(irq_off_windows syscall/syscall.cpp "        arch::SerialWrite(\"[odbgw] \");" "        frame->rax = 0;" iow_debug_printw)
+host_kernel_function(irq_off_windows sched/task_irq_window.cpp "bool TaskMayEnableIrqs" iow_may_enable)
+host_kernel_function(irq_off_windows sched/task_irq_window.cpp "TaskIrqWindow::TaskIrqWindow" iow_window_open)
+host_kernel_function(irq_off_windows sched/task_irq_window.cpp "TaskIrqWindow::~TaskIrqWindow" iow_window_close)
+# The other tests that include tmpfs.cpp do not model IF.
+foreach(ramvol_test ramvol_page_cache_gone_w2h ramvol_vfs_quota_lg shell_tmpfs_w2s w2j_rename_fswatch
+        w3u_bd_fs_metadata)
+    target_sources(test_${ramvol_test} PRIVATE fake_task_irq_window.cpp)
+endforeach()
+
 # fx-aa-glyph: glyph cache behaviour through the text entry points and the
 # real fonts (review item VAA-1).
 add_host_test(glyph_cache)
@@ -12508,6 +12612,11 @@ fuvm_extract_span(pci_aer_poll log/klog.cpp "struct LogEntry\n{" "\n};" aer_log_
 host_kernel_function(pci_aer_poll log/klog.cpp "inline void PushEntry" aer_push_entry)
 host_kernel_function(pci_aer_poll log/klog.cpp "inline const char* LevelTag" aer_level_tag)
 host_kernel_function(pci_aer_poll log/klog.cpp "void DumpLogRingToFiltered" aer_dmesg)
+# The poller decides once per process who owns AER, so each HEST case is a run.
+add_test(NAME pci_aer_poll_hest_unusable COMMAND test_pci_aer_poll hest-unusable)
+add_test(NAME pci_aer_poll_hest_unreadable COMMAND test_pci_aer_poll hest-unreadable)
+add_test(NAME pci_aer_poll_hest_firmware_first COMMAND test_pci_aer_poll hest-firmware-first)
+add_test(NAME pci_aer_poll_hest_os_owned COMMAND test_pci_aer_poll hest-os-owned)
 
 # c-simd: the vector row kernels of the compositor. test_blend runs the
 # kernel's own kernel_simd.S (GNU assembler syntax, SysV calls) against
@@ -12655,6 +12764,7 @@ fuvm_extract_span(
 # The production address_space.cpp on the hosted frame allocator and heap (host_mm_world above).
 function(host_as_world name)
     host_mm_world(${name} frame_allocator.cpp kheap.cpp slab.cpp address_space.cpp)
+    target_sources(test_${name} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/sched/task_irq_window.cpp")
     target_compile_options(test_${name} PRIVATE "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/mm_as_cpu_shim.h")
 endfunction()
 if(UNIX AND NOT MSVC)
@@ -13000,3 +13110,62 @@ fuvm_extract_span(linux_socket_timeout subsystems/linux/syscall_socket.cpp "cons
 if(NOT MSVC)
     target_compile_options(test_linux_socket_timeout PRIVATE -Wno-unused-const-variable -Wno-unused-function)
 endif()
+# a-pollers: per-task wake-up rate table behind the heartbeat's task_wakes_top line (kernel/diag/wake_rate.h).
+add_host_test(wake_rate)
+# a-pollers: sleep gate of the interrupt-driven driver tasks (kernel/drivers/irq_poll_gate.h + irq_poll_policy.h).
+add_host_test(irq_poll_gate)
+# a-pollers: COM1 receive ring between the UART interrupt and the serial-input task.
+add_host_test(serial_rx_ring)
+# a-pollers: tcp-timer parks without connections and still serves a deadline armed while parked. Includes the real tcp_timer.cpp.
+add_host_test(tcp_timer_park)
+target_include_directories(test_tcp_timer_park PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+target_compile_definitions(test_tcp_timer_park PRIVATE DUETOS_HOST_TEST=1)
+
+# g-wifi: scanning for and joining real networks. The real beacon parser (with its Rust frame walker), scan table, MLME
+# and 4-way handshake against software access points.
+if(NOT MSVC)
+    add_host_test(wifi_join_networks)
+    target_compile_definitions(test_wifi_join_networks PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
+    target_compile_options(test_wifi_join_networks PRIVATE -Wno-conversion -Wno-sign-conversion)
+    target_include_directories(test_wifi_join_networks BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+    target_include_directories(
+        test_wifi_join_networks PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/wifi80211_rust/include"
+    )
+    target_sources(
+        test_wifi_join_networks
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/beacon.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/eapol.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/fourway.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/wpa3_sae.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/mlme.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/wdev.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/test/fake_ap.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_keywrap.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/prf.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+    )
+    add_dependencies(test_wifi_join_networks duetos_net_security_host_rust)
+    target_link_libraries(test_wifi_join_networks PRIVATE "${DUETOS_NET_SECURITY_HOST_STATICLIB}")
+    set_property(
+        TARGET test_wifi_join_networks APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_SECURITY_HOST_STATICLIB}"
+    )
+endif()
+
+# g-wifi: PBKDF2 hashes each HMAC key pad once per call. The test compiles sha1.cpp and sha256.cpp itself, behind
+# counters, so they are not listed here.
+add_host_test(pbkdf2_midstates)
+target_compile_definitions(test_pbkdf2_midstates PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_pbkdf2_midstates
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+)

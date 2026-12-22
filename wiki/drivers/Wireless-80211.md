@@ -96,8 +96,21 @@ Per-device state:
   EU / JP — see [Wireless Regulatory](Wireless-Regulatory.md)) but is
   **not yet consumed** by the MLME scan / channel-selection / TX path,
   so per-region frequency and EIRP gating is not enforced here yet.
-- Up to 32 scan results
-- Up to 8 cipher suites + 8 AKM suites per BSS
+- Up to 32 scan results, one per BSSID and name. A beacon that hides the
+  name (empty or all NULs) refreshes the entry of its BSSID; if there is none
+  it gets one, which the first named beacon of that BSSID replaces. A full table
+  gives up its weakest entry (the oldest of equally weak ones) for a stronger
+  one; entries with the SSID named in
+  `WirelessScanRequest::ssid_filter` are kept before all others.
+- An SSID is 0-32 arbitrary octets. `BeaconParsed::ssid` keeps them as sent
+  and is what matching, the PMK, SAE and the association request use;
+  `ssid_display` replaces everything outside printable ASCII with `?` and is
+  for logs and menus only.
+- A scan lasts until the driver calls `WirelessDeliverScanComplete` with the
+  request's `scan_id` or the caller's timeout passes; the first beacon does
+  not end it, nor does the late end of an earlier scan.
+- Up to 4 cipher suites + 4 AKM suites listed per BSS; `BeaconOffersAkm` also
+  knows the AKMs further down a longer list
 - State machine: `Down → Idle → Scanning → Authenticating →
   Associating → Handshaking → Connected | Failed | Disconnecting`
 
@@ -131,7 +144,7 @@ The `WirelessSecurity` enum classifies the BSS:
 | `WEP` | Legacy WEP (Privacy bit only) |
 | `WPA` | WPA-1 vendor IE present |
 | `WPA2` | RSN with PSK AKM |
-| `WPA3` | RSN with SAE AKM |
+| `WPA3` | RSN with an SAE-family AKM (8, 9, 24, 25) or OWE |
 | `Wpa2Ent` | RSN with 802.1X AKM |
 | `Wpa3Ent` | RSN with SAE-EAP AKM |
 
@@ -144,7 +157,26 @@ shows next to each SSID.
 the full sequence:
 
 1. **Pick BSS** — scan results filtered by SSID (and optionally
-   BSSID + channel). Highest RSSI wins.
+   BSSID). Entries this station cannot use (802.1X-only, WEP, Open although a
+   passphrase was given, an RSN element too long to check message 3 against)
+   are skipped; WPA3-SAE is preferred over WPA2-PSK, then the
+   stronger signal. An entry with a WPA3-Personal AKM (SAE, FT-SAE or their
+   EXT-KEY forms; this station does plain SAE only)
+   that cannot be used rules out WPA2-PSK entries of the same name, because
+   such an entry may be a fake that collects handshakes for offline guessing;
+   naming its BSSID overrides that. When beacons with the same BSSID and name
+   disagree, the scan table keeps the element that leaves this station no
+   WPA2-PSK join, whichever came last, so a copied BSSID does not get around the
+   rule and naming the BSSID does not either.
+   Known limit: the rule sees only what the scan table holds. A scan that does
+   not name the network in `ssid_filter` (no in-tree caller does yet) can lose
+   the WPA3 entry to 32 or more stronger forged beacons, and nothing remembers
+   a WPA3 network that was not heard in this scan. A WPA3 network heard only
+   through beacons that hide its name does not count either: a forged WPA2-PSK
+   beacon with its BSSID and the name replaces the entry. On a driver that does
+   SAE, forged entries that offer SAE beside PSK can push the real one out of a
+   directed scan too; the join is then an SAE attempt at a fake, which fails,
+   never a WPA2-PSK handshake.
 2. **Derive PMK** — for WPA2-PSK: PBKDF2-HMAC-SHA1(passphrase, ssid,
    4096, 32) via [`crypto/pbkdf2`](../kernel/Crypto.md). For WPA3-SAE:
    the SAE exchange runs first to produce a PMK.
@@ -268,10 +300,19 @@ exists in the Wi-Fi layer. See
   `tests/host/test_wifi_ccmp.cpp`, and `tests/host/test_wnetif_cipher.cpp` pin
   the data plane. `ccmp.cpp` supports Management, Data, QoS Data, 4-address,
   and `+HTC` header shapes, while `wnetif.cpp` currently builds 3-address
-  non-QoS frames for the software loopback. **No hardware driver registers a
+  non-QoS frames for the software loopback. Group-addressed frames from the AP
+  (ARP requests, broadcast DHCP replies, multicast) are decrypted with the GTK
+  their Key ID names: `WNetifInstallGroupKey` fills one slot per Key ID 1-3,
+  each with its own replay floor starting at the Key RSC of message 3; a GTK
+  installed again under another Key ID moves there with its floor. Group
+  frames under the pairwise key and unicast frames under a GTK are refused, and
+  our own broadcasts relayed back by the AP are not injected. **No hardware driver registers a
   `WirelessDevice` yet** — `ath9k_htc` HTC/WMI service bring-up and hardware
   `wdev` registration are tracked in
   [Roadmap](../reference/Roadmap.md#ath9k_htc--htc-service-negotiation).
+- **No group key handshake.** The GTK comes from message 3 only. When the AP
+  replaces it later (hostapd: once a day by default) the EAPOL-Key frame is
+  refused and broadcast reception stops until the next association.
 - **Live mock-ISP backend is one WPA2-PSK network.** `mock_isp`
   registers `WifiBackendOps` at boot in a test build (boot self-tests on)
   or with `mockisp=1` on the cmdline (`core/boot_optins.h`), never on a

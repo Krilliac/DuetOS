@@ -52,7 +52,9 @@ LoopbackDriver* DriverFromCtx(WirelessDevice* wdev)
     rx.frame_len = beacon_len;
     rx.rssi_dbm = -45;
     rx.channel = drv->ap.channel;
-    return WirelessDeliverBeacon(wdev, rx);
+    auto delivered = WirelessDeliverBeacon(wdev, rx);
+    WirelessDeliverScanComplete(wdev, req.scan_id);
+    return delivered;
 }
 
 ::duetos::core::Result<void> OpAuthenticate(WirelessDevice* wdev, const WirelessAuthRequest& req)
@@ -134,6 +136,7 @@ LoopbackDriver* DriverFromCtx(WirelessDevice* wdev)
         CopyBytes(drv->sta_group_key, req.key, req.key_len);
         drv->sta_group_key_len = req.key_len;
         drv->sta_group_index = req.key_index;
+        CopyBytes(drv->sta_group_rsc, req.rsc, sizeof(drv->sta_group_rsc));
     }
     return ::duetos::core::Result<void>{};
 }
@@ -255,8 +258,12 @@ LoopbackDriver* DriverFromCtx(WirelessDevice* wdev)
     }
     u8* slot = drv->rx_queue[drv->rx_q_tail];
     u32 slot_len = 0;
-    auto er2 = WNetifEncap(tk, drv->ap_cipher, sta, ap, /*from_ds=*/true, ++drv->ap_tx_pn, reply, reply_len, slot,
-                           kWNetifMaxFrame, &slot_len);
+    // The gateway answers DHCP by broadcast, which an AP sends under the GTK.
+    const bool group_reply = (reply[0] & 0x01u) != 0u;
+    auto er2 = group_reply ? WNetifEncapGroup(FakeApInstalledGtk(&drv->ap), drv->ap.gtk_index, drv->ap_cipher, ap,
+                                              ++drv->ap_group_pn, reply, reply_len, slot, kWNetifMaxFrame, &slot_len)
+                           : WNetifEncap(tk, drv->ap_cipher, sta, ap, /*from_ds=*/true, ++drv->ap_tx_pn, reply,
+                                         reply_len, slot, kWNetifMaxFrame, &slot_len);
     if (!er2.has_value())
     {
         ++drv->data_frames_dropped;
@@ -372,6 +379,7 @@ LoopbackDriver* DriverFromCtx(WirelessDevice* wdev)
         return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
 
     drv->ap_tx_pn = 0;
+    drv->ap_group_pn = 0;
     drv->rx_q_head = 0;
     drv->rx_q_tail = 0;
     drv->rx_q_count = 0;
@@ -394,6 +402,14 @@ LoopbackDriver* DriverFromCtx(WirelessDevice* wdev)
         WNetifBind(drv->wdev, iface_index, drv->wdev->mac, drv->ap.mac, drv->sta_pairwise_key, drv->sta_cipher);
     if (ctx == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
+    // FakeAp's RSN element names CCMP-128 as the group cipher too.
+    if (drv->sta_group_key_len == 16)
+    {
+        auto gr = WNetifInstallGroupKey(ctx, drv->sta_group_index, drv->sta_group_key, WNetifCipher::Ccmp128,
+                                        drv->sta_group_rsc);
+        if (!gr.has_value())
+            return gr;
+    }
     drv->netif = ctx;
     diag::RecordOk(diag::Layer::Driver, "loop-netif-bind", iface_index, drv->wdev_id, 0);
     return ::duetos::core::Result<void>{};

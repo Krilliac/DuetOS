@@ -212,9 +212,14 @@ void SchedSleepTicks(u64)
     if (g_on_sleep_tick != nullptr)
         g_on_sleep_tick();
 }
-Task* WaitQueueWakeOne(WaitQueue*)
+u64 WaitQueueWakeAll(WaitQueue*)
 {
-    return nullptr;
+    return 0;
+}
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQueue*, const u64*, u64, u64)
+{
+    std::fprintf(stderr, "unexpected timed sequence wait (no worker runs here)\n");
+    std::abort();
 }
 } // namespace duetos::sched
 

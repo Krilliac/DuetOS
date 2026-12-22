@@ -1193,6 +1193,15 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
 - **Power management (residuals):** SeaBIOS S3 (including NVMe/AHCI/NIC
   quiesce+resume and SMP AP park/resume) is live; UEFI/OVMF S3 resume is
   unproven (OVMF never re-enters the waking vector) and S0ix is untouched.
+- **PCI config space is not restored after S3 (found 2026-12-21, a-pollers):**
+  under SeaBIOS the wake resets the chipset, so the ECAM window is gone and
+  every config read returns 0, vendor IDs included; the BARs are cleared too.
+  The e1000 stays down after the wake (`S3 resume: controller did not come
+  back`), which contradicts "NIC resume is live" above, and NVMe / AHCI
+  config access runs into the same reads. Needs a PCI core save/restore
+  (host bridge PCIEXBAR through 0xCF8, then BARs, command, MSI-X control)
+  before the device participants resume. PROOF: `NIC_AFTER_S3=1 python3
+  tools/test/e1000e-msix-smoke.py` passes (it fails today, in poll mode too).
 - **S3 resume participants for xHCI, HDA, display, virtio-blk, SDHCI,
   USB4, the IOMMU and the TPM:** each now vetoes S3 (`VetoScope::S3Only`,
   `kernel/power/suspend_vetoes.cpp`), so UI Sleep refuses by name on any
@@ -1276,7 +1285,11 @@ disk quotas, and NFSv3 client have all landed — see owning pages under
   on the IPv4 datapath because `FwEvaluatePacket` has no caller — wire NAT
   into `stack.cpp` ingress/egress or call `FwEvaluatePacket` there. No bridge
   code exists in `kernel/net`.)
-- **Wi-Fi depth** — roaming and first real hardware `WirelessDevice` driver
+- **Wi-Fi depth** — roaming, the group key handshake (after an AP rekeys its
+  GTK, broadcast frames are lost), scans that name the network to join in
+  `ssid_filter` and profiles that remember a WPA3 network (until then a flood of
+  32 or more stronger forged beacons can hide the WPA3 entry, and a WPA2-PSK
+  fake of the same name collects a handshake) and first real hardware `WirelessDevice` driver
   (`ath9k_htc` HTC/WMI or `iwlwifi` live rings; software CCMP-128 default +
   GCMP-128 data plane, WPA3-SAE, and iwlwifi firmware load landed).
   (backlog: `ledger-roadmap:tier5-roadmap-claims-landed-features-open`,

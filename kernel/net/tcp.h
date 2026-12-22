@@ -331,8 +331,8 @@ void OnSegmentV6(u32 iface_index, const MacAddress& peer_mac, const Ipv6Address&
                  const u8* tcp, u64 tcp_len, u8 ip_ecn = 0);
 
 // -------------------------------------------------------------------
-// Timer tick. The tcp-timer kernel task calls this every kTimerTickMs
-// ms to walk the TCB table for RTO / TIME_WAIT / delack / keepalive.
+// Timer tick. While a connection exists the tcp-timer kernel task calls
+// this every kTimerTickMs ms to walk the TCB table for RTO / TIME_WAIT / delack / keepalive.
 // Exposed for selftests; production wiring is internal.
 // -------------------------------------------------------------------
 

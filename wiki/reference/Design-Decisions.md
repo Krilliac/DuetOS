@@ -19009,6 +19009,54 @@ Rejected:
   only `NULL` fails now; file, console, pipe, job and IOCP handles keep the old
   immediate success until they gain wait objects.
 
+### Firmware table defects: skip, never guess (2026-12-21, DP-14)
+
+A null or stale XSDT/RSDT entry, a bad optional table (FADT, HPET, MCFG), a port block outside the 16-bit I/O space and a zero-length AML region are each dropped with a WARN; the machine keeps booting without that feature. Only the RSDP, the root table and the MADT stay fatal.
+
+The exception is a table that protects the machine. `AcpiLookupTable` tells "absent" from "listed but unusable" and "an entry could not be read", and a `DUETOS_IOMMU_REQUIRE` build refuses to boot on the last two for DMAR and IVRS. An unreadable entry counts only while neither table was found: with a good DMAR in use, a stale entry elsewhere must not stop the machine. A null entry points at nothing and never counts. The PCIe AER poller asks the same way for HEST, which says whether the firmware owns the error records: on either answer it leaves AER alone.
+
+Rejected:
+- Reporting a malformed table as absent to every caller: the IOMMU code then took "no DMAR" for a successful boot.
+- Panicking on a malformed optional table to make firmware bugs visible: one bad table made the machine unbootable, and the WARN carries the same information.
+- Treating a zero-length OperationRegion as "length unknown": it switched the bounds check off for the whole region.
+- Assuming zero for the untouched bits when the read half of a partial field write fails (meant for write-only registers): it cleared neighbouring control bits. A write covering the whole access unit still needs no read.
+
+### Script budget: charge at the dispatch point, no id index (2026-12-21, DP-16)
+
+Work done inside a builtin or DOM call counts against the script's step budget. Allocating builtins are metered in one place, by the arena bytes they leave behind (`ArenaWorkGuard`); only loops that allocate nothing carry their own charge. Where such a loop has one shared routine, the charge sits there (`StrictEquals`, `ReadAttr`, `SetAttribute`) and the routine takes the `Interp`, so a new caller cannot forget it. Property lookups count their own work (`PropWork`: slots seen along the chain, key bytes compared or copied) and a `PropMeter` charges it; the first 256 slots and 64 bytes of an operation are free, so ordinary objects cost what they did. The budget saturates at zero, so a short single pass may ignore the result and the next evaluated node raises the Timeout.
+
+Rejected:
+- A `Tick()` in every loop of every builtin: dozens of sites, and the next new builtin would miss it.
+- Raising the 5,000,000-step budget: the ordinary-page test and the existing web tests all pass within it.
+- Charging a lookup by `propCount` per object: long keys, long prototype chains and the empty slots that deletes leave behind all went uncounted.
+- A hash per key instead of a charge: an equal key must still be compared in full, and a page can build colliding keys.
+- An id index for `getElementById`: it must follow every attribute and tree mutation, and charging the walk already bounds the cost. Worth its own change if real pages need the speed.
+
+### Short interrupts-off windows for console, /tmp and service calls (2026-12-21, DP-10)
+
+- Both syscall entry paths mask IF and nothing turned it on again, so a handler ran with interrupts off throughout and dropping a lock changed nothing. `sched::TaskIrqWindow` (moved out of `address_space.cpp`, where the TLB shootdown already used it) turns them on around long work when the CPU holds no spinlock, critical section or interrupt frame, and off again after it.
+- `SerialWriteN` holds the serial lock for at most 256 bytes on the wire at a time (a newline is CR+LF), cut at a newline where there is one. `SerialWriteFromTask` adds the window and is what every guest console write uses: native `SYS_WRITE`, the two debug-print syscalls, Linux fd 1/2, `/dev/tty` and `sendfile`. A 4 KiB write used to keep interrupts off for about 355 ms at 115200 baud (calculated); now it is one slice, about 22 ms.
+- RamVol allocates, zeroes and frees frames outside `g_ram_lock` and inside a window (`RamFramePool`). The missing frames are charged to the quota before the lock is dropped.
+- `ServiceObjectPackageGetManifestV1` no longer hashes the package bytes; `ServiceObjectPackageAuditV1` does, at runtime bring-up and before a service is activated or restaged. Self-service control calls from a process that is no service are refused from the lifecycle table alone.
+
+**Owner decision (safe default taken):** corruption of a boot service's package bytes is now noticed when a service starts or restarts, not on the next status query. The bytes are kernel-image memory no program can write, and nothing executes them between those points.
+
+Rejected:
+- Turning interrupts on for every syscall at the entry stub: handlers that rely on IF=0 would all need an audit first. Worth its own change; until then long work opens a window.
+- Opening the window inside `SerialWriteN`: kernel callers that masked interrupts with a bare `Cli()` would get them back in the middle of their own critical region.
+- Zeroing frames outside the lock without charging them first: several callers could then hold far more memory than the `/tmp` quota.
+- Growing a file in chunks under separate lock holds: a grow that fails half-way would be visible to readers.
+- Keeping one lock hold per console write and shortening the syscall's maximum instead: programs would see short writes, and the kernel's own long writes would still block.
+- Dropping the package hash altogether: a service must never start from changed bytes.
+
+### Unwritten file ranges read as zeros on exFAT and NTFS (2026-12-21, DP-17)
+
+exFAT reads stop at ValidDataLength and NTFS reads at the initialized size, also when that is 0; the rest of the file is returned as zeros. An exFAT append zeroes an old unwritten tail on disk before it publishes the new length; growing or shrinking such a file keeps its valid length. `ExfatWriteInPlace` refuses a span past the valid length, because it has no dirent to move that length with. An NTFS record that claims an initialized size but no data size is an empty file.
+
+Rejected:
+- Zeroing the whole unwritten tail when a file grows: a large preallocated file would cost a long write for bytes that already read as zeros.
+- Keeping "0 means unknown" for the NTFS initialized size: the attribute parser always sets it, so the special case only exposed old disk contents.
+
 ### Glyph coverage cache, distance-based anti-aliased strokes, static wallpaper arcs (2026-12-21, fx-aa-glyph)
 
 - **Glyph cache (`glyph_cache.{h,cpp}`):** finished coverage bitmaps are kept in a fixed 1 MiB ring arena with 2048 entry records, keyed by font bytes (address and length), pixel height and glyph index, and evicted first in, first out. `ttf_raster.cpp` owns the one instance; a draw claims it with a single atomic exchange and falls back to the uncached rasteriser when it cannot. The cache is dropped whenever `TtfChromeFontGeneration()` moves. On the idle desktop this takes glyph rasterisations from 261 to 0.12 per compose.
@@ -19877,3 +19925,64 @@ Rejected:
 - **A STALL on the LED report is an answer, not a failure**: that interface is not asked again until it is plugged in again. A timeout keeps its retries.
 - **One mutex owns the 8042 while the system runs**; a keyboard command waits for a restart or a sleep to finish. Ruled out: a "busy" flag that makes the command give up (a Caps Lock press during a restart would leave the light wrong, and a check before the write still races) and telling keyboard and mouse bytes apart by the status register's aux bit (some emulated controllers do not set it).
 - **The PS/2 keyboard and mouse are one suspend participant.** S0ix and a refused suspend resume in reverse order, and the keyboard's start-up switches the mouse port off.
+
+### Interrupt-driven driver tasks sleep on a shared gate with a 1 s safety timeout (2026-12-21, a-pollers)
+
+- **Decision:** xHCI, virtio-net, virtio-input and virtio-console tasks block through `kernel/drivers/irq_poll_gate.h`: the interrupt handler bumps a sequence before it wakes, and the scheduler re-reads that sequence under its own lock before it blocks. The timeout is 1 s; work found by it with no interrupt counted puts that device on a 1-tick poll until 16 announced passes in a row prove the line again.
+- **Why:** the old waits had to time out every tick because a wake could land between the ring check and the enqueue, so every MSI-X device still woke its task 100 times a second.
+
+Rejected:
+- An untimed block once the race is closed: a controller that drops one interrupt would silence USB input or the network for good.
+- Staying on the 1-tick poll for good after one miss: a single late message would cost the idle machine 100 wakes a second until reboot.
+- Letting klog producers wake the virtio-console worker: they run under arbitrary locks, the scheduler's included. A timer callback looks at the queue instead.
+
+### COM1 input, the klog drain and the TCP timer sleep until there is work (2026-12-21, a-pollers)
+
+- **Decision:** COM1 receive uses ISA IRQ 4 with a ring; the serial-input task keeps a 1 s safety look. The klog doorbell is watched by a cyclic timer callback that wakes `klog-drain`. The TCP timer keeps its 50 ms period while any non-listening TCB is in use and parks otherwise.
+- **Why:** they woke an idle machine 50, 50 and 20 times a second. Serial echo latency fell from about 10 ms to 1 ms.
+
+Rejected:
+- Waking `klog-drain` from the producer: `klog` runs under the scheduler lock too.
+- A next-deadline sleep for the TCP timer: every place that arms a deadline would have to wake the task, and one missed place stalls a connection. A wake at connection creation has four call sites, all through `MarkTcbLive`.
+- Dropping the serial safety look: COM1 is the CI control channel.
+- A prompt that reads the UART itself while the interrupt is on: the interrupt takes the answer first and the shell runs it as a command. Every COM1 read goes through the one ring, and the image guard prompt captures it (`SerialRxCaptureBegin` / `End`) for as long as it is up.
+
+### e1000e (82574L) receives through one MSI-X vector and keeps the poll as fallback (2026-12-21, a-pollers)
+
+- **Decision:** `8086:10D3` binds MSI-X entry 0, maps RX queue 0, TX queue 0 and other causes to it and unmasks only RX queue 0. The handler masks the cause and wakes the worker; the worker clears the cause, drains, unmasks and sleeps on the shared gate. The vector is freed after bus mastering is off and taken again on restart. `e1000-msix=0` forces the old 10 ms poll; `8086:100E` has no MSI-X and always polls.
+- **Why:** an idle NIC cost 100 wakes a second and every received frame waited up to 10 ms (ARP round trip 6.6 ms median, 0.4 ms now).
+
+Rejected:
+- One vector each for RX, TX and link: TX completions are reclaimed on send and the link is read by the health poll, so two of them would only add wakes.
+- Keeping the vector across a restart: `IrqFreeVector` waits for a running handler, so returning it is safe and leaks nothing.
+
+### Wi-Fi: choosing between access points of one name (2026-12-21, g-wifi)
+
+- **Decision:** `MlmeConnect` judges every scan entry with the wanted SSID, skips the ones this station cannot use
+  and takes the best of the rest (SAE before WPA2-PSK). An entry with any WPA3-Personal AKM (00-0F-AC:8, 9, 24, 25)
+  that cannot be used blocks WPA2-PSK entries of the same name; `desired_bssid` is the explicit way around it.
+  Among beacons with one BSSID and name, the element that leaves this station no WPA2-PSK join is kept
+  (`MlmeWpa3RulesOutPsk`), in any order of arrival; `desired_bssid` does not override that.
+- **Why:** ending the search at the first unusable entry let any access point with a borrowed name block a join.
+  Skipping an unusable WPA3 entry and joining a WPA2-PSK one instead would let the same attacker obtain a handshake
+  for offline passphrase guessing.
+- **Rules out:** a silent fall-back to WPA2-PSK while the scan table holds a WPA3-only element of that network, also
+  when a forged beacon copies its BSSID; and letting the last beacon of a BSSID decide.
+- **Limit:** a WPA3 access point that was not heard, or that a flood of stronger beacons pushed out of the table in a
+  scan without `ssid_filter`, cannot block anything. Nor can one heard only through beacons that hide its name: a
+  named beacon with the same BSSID replaces that entry, whatever it offers.
+- **Revisit when:** saved network profiles exist; a profile can remember that a network was WPA3.
+
+### Wi-Fi: scan completion and the full scan table (2026-12-21, g-wifi)
+
+- **Decision:** a driver ends its scan with `WirelessDeliverScanComplete`; `MlmeScanAndWait` waits for that or for its
+  timeout. When the 32-entry table is full, a new entry replaces the weakest one if it is stronger; the SSID named in
+  `ssid_filter` outranks all others, and its WPA3 entries outrank its other ones, those that leave no WPA2-PSK join
+  first. An entry is one BSSID with one name. Every scan has a number that the driver returns with its completion; the
+  end of an earlier scan is ignored.
+- **Why:** the first beacon used to end the wait, so networks on later channels were never found, and the first 32
+  beacons kept every later one out.
+- **Rules out:** drivers that never report completion (each scan would take the full timeout), using
+  `scan_completed_tick` as the end-of-scan signal, and telling entries apart by BSSID alone (one forged beacon with
+  another name would remove a network).
+- **Revisit when:** a hardware `WirelessDevice` exists; the wait can then sleep on an event instead of yielding.

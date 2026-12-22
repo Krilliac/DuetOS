@@ -19,6 +19,7 @@
 
 #include "arch/x86_64/traps.h"
 #include "core/panic.h"
+#include "drivers/irq_poll_gate.h"
 #include "drivers/net/wireless_watch.h"
 #include "drivers/pci/pci.h"
 #include "drivers/virtio/virtio_net.h"
@@ -221,7 +222,7 @@ struct NetState
     mm::PhysAddr rx_buffer_phys[contract::kRxSlots];
     u8* rx_buffer_virt[contract::kRxSlots];
     u32 rx_posted_mask;
-    sched::WaitQueue rx_wait;
+    irq_poll::Gate rx_gate;
     u8 irq_vector;
     u64 irq_notifications;
 };

@@ -709,7 +709,7 @@ TcbId Connect(u32 iface_index, Ipv4Address dst_ip, u16 dst_port, u16 local_port)
     const u64 gen = t.generation + 1;
     ResetTcbStorage(t);
     t.generation = gen;
-    t.in_use = true;
+    MarkTcbLive(t);
     t.initializing = true;
     // Pin the chosen local port before releasing g_tcb_lock so a peer CPU
     // running AllocEphemeralPort() cannot hand out the same port while
@@ -1348,7 +1348,7 @@ TcbId ConnectV6(u32 iface_index, const Ipv6Address& dst_ip6, u16 dst_port, u16 l
     const u64 gen = t.generation + 1;
     ResetTcbStorage(t);
     t.generation = gen;
-    t.in_use = true;
+    MarkTcbLive(t);
     t.initializing = true;
     t.local_port = local_port;
     sync::SpinLockRelease(g_tcb_lock, flags);

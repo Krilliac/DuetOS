@@ -191,12 +191,14 @@ Node* NextInSubtree(Node* root, Node* cur)
 
 // Iterative depth-first id search using intrusive firstChild/nextSibling/parent
 // links, bounded by Arena::kMaxNodes so deep JS-constructed trees never
-// consume native C++ stack frames per level.
-Node* FindById(Node* root, const char* id)
+// consume native C++ stack frames per level. `visited` counts the nodes
+// looked at; the caller charges them to the script (ChargeQueryBudget).
+Node* FindById(Node* root, const char* id, u32& visited)
 {
+    visited = 0;
     if (!root || !id)
         return nullptr;
-    u32 guard = 0;
+    u32& guard = visited;
     for (Node* c = NextInSubtree(root, root); c && guard < Arena::kMaxNodes; c = NextInSubtree(root, c), ++guard)
     {
         if (c->kind == NodeKind::Element)
@@ -211,11 +213,12 @@ Node* FindById(Node* root, const char* id)
 
 // Iterative tag walk: calls `visit(node)` for every descendant element of
 // `root` named `tag` ("*" = all), in document order, until `visit` returns
-// false. No result cap (D-S20): the caller decides where hits go.
-template <typename Visit> void ForEachByTag(Node* root, const char* tag, Visit&& visit)
+// false. No result cap (D-S20): the caller decides where hits go. Returns the
+// number of nodes looked at, for ChargeQueryBudget.
+template <typename Visit> u32 ForEachByTag(Node* root, const char* tag, Visit&& visit)
 {
     if (!root || !tag)
-        return;
+        return 0;
     const bool all = (tag[0] == '*' && tag[1] == '\0');
     u32 guard = 0;
     for (Node* c = NextInSubtree(root, root); c && guard < Arena::kMaxNodes; c = NextInSubtree(root, c), ++guard)
@@ -223,9 +226,10 @@ template <typename Visit> void ForEachByTag(Node* root, const char* tag, Visit&&
         if (c->kind == NodeKind::Element && (all || (c->tag && duetos::core::StrEqual(c->tag, tag))))
         {
             if (!visit(c))
-                return;
+                return guard + 1;
         }
     }
+    return guard;
 }
 
 // True if the whitespace-delimited token list `list` (e.g. a `class`
@@ -261,21 +265,25 @@ bool TokenListHas(const char* list, const char* tok, u32 tokLen)
 
 // Iterative class walk: calls `visit(node)` for every descendant element of
 // `root` whose class list holds `cls`, in document order, until `visit`
-// returns false.
-template <typename Visit> void ForEachByClass(Node* root, const char* cls, Visit&& visit)
+// returns false. Returns the work done for ChargeQueryBudget: nodes looked at
+// plus one per 1 KiB of class text scanned.
+template <typename Visit> u32 ForEachByClass(Node* root, const char* cls, Visit&& visit)
 {
     if (!root || !cls)
-        return;
+        return 0;
     u32 ln = Slen(cls);
     u32 guard = 0;
+    u64 text = 0;
     for (Node* c = NextInSubtree(root, root); c && guard < Arena::kMaxNodes; c = NextInSubtree(root, c), ++guard)
     {
-        if (c->kind == NodeKind::Element && TokenListHas(c->GetAttr("class"), cls, ln))
-        {
-            if (!visit(c))
-                return;
-        }
+        if (c->kind != NodeKind::Element)
+            continue;
+        const char* list = c->GetAttr("class");
+        text += Slen(list);
+        if (TokenListHas(list, cls, ln) && !visit(c))
+            break;
     }
+    return guard + 1u + static_cast<u32>(text / 1024u);
 }
 
 // ---------------------------------------------------------------------------
@@ -406,17 +414,37 @@ Result<void> ForEachQueryMatch(Interp& I, Node* root, const char* sel, u32 selLe
 namespace js_dom_detail
 {
 
+const char* ReadAttr(Interp& I, const Node* el, const char* name)
+{
+    u32 passed = 0;
+    const char* value = nullptr;
+    for (const Attr* a = el->attrs; a; a = a->next)
+    {
+        ++passed;
+        if (a->name && duetos::core::StrEqual(a->name, name))
+        {
+            value = a->value;
+            break;
+        }
+    }
+    I.ChargeBulk(passed + Slen(value) / js::kBulkBytesPerItem);
+    return value;
+}
+
 // Set or replace an attribute on an element (DOM-arena strings). Reuses
 // the existing Attr node and overwrites `a->value` in place when the new
 // value fits within the existing allocation, avoiding arena growth across
 // repeated click/event updates.
-bool SetAttribute(DomCtx& ctx, Node* el, const char* name, u32 nameLen, const char* val, u32 valLen)
+bool SetAttribute(Interp& I, DomCtx& ctx, Node* el, const char* name, u32 nameLen, const char* val, u32 valLen)
 {
+    I.ChargeBulk(valLen / js::kBulkBytesPerItem);
     for (Attr* a = el->attrs; a; a = a->next)
     {
+        I.ChargeBulk(1);
         if (a->name && Slen(a->name) == nameLen && KeyIs(a->name, nameLen, name))
         {
             const u32 oldLen = Slen(a->value);
+            I.ChargeBulk(oldLen / js::kBulkBytesPerItem);
             if (a->value && valLen <= oldLen && (oldLen > 0 || valLen == 0))
             {
                 char* dst = const_cast<char*>(a->value);
@@ -461,11 +489,12 @@ namespace
 
 
 // Remove an attribute by name. No-op if absent.
-void RemoveAttribute(Node* el, const char* name)
+void RemoveAttribute(Interp& I, Node* el, const char* name)
 {
     Attr* prev = nullptr;
     for (Attr* a = el->attrs; a; prev = a, a = a->next)
     {
+        I.ChargeBulk(1);
         if (a->name && duetos::core::StrEqual(a->name, name))
         {
             if (prev)
@@ -490,13 +519,14 @@ Node* HostIncludingParent(const Node* n)
 
 // True iff `candidate` is a host-including inclusive ancestor of `node`
 // (failing closed as true if the walk exceeds Arena::kMaxNodes).
-bool IsHostIncludingInclusiveAncestor(const Node* candidate, const Node* node)
+bool IsHostIncludingInclusiveAncestor(Interp& I, const Node* candidate, const Node* node)
 {
     if (!candidate || !node)
         return false;
     u32 hops = 0;
     for (const Node* cur = node; cur != nullptr; cur = HostIncludingParent(cur))
     {
+        I.ChargeBulk(1);
         if (cur == candidate)
             return true;
         if (++hops > Arena::kMaxNodes)
@@ -524,11 +554,12 @@ enum class PreInsertStatus : u8
 // removed so Document's single-element rule ignores it. Validates every
 // fragment child BEFORE any mutation occurs so rejection leaves both trees
 // completely unchanged.
-PreInsertStatus EnsurePreInsertionValidity(Node* parent, Node* node, Node* ref, Node* replacedChild = nullptr)
+PreInsertStatus EnsurePreInsertionValidity(Interp& I, Node* parent, Node* node, Node* ref,
+                                           Node* replacedChild = nullptr)
 {
     if (!CanParentHaveChildren(parent) || node == nullptr)
         return PreInsertStatus::HierarchyRequest;
-    if (IsHostIncludingInclusiveAncestor(node, parent))
+    if (IsHostIncludingInclusiveAncestor(I, node, parent))
         return PreInsertStatus::HierarchyRequest;
     if (ref != nullptr && ref->parent != parent)
         return PreInsertStatus::NotFound;
@@ -559,7 +590,7 @@ PreInsertStatus EnsurePreInsertionValidity(Node* parent, Node* node, Node* ref, 
                     return PreInsertStatus::HierarchyRequest;
                 if (c->kind == NodeKind::Document || c->kind == NodeKind::DocumentFragment || c->kind == NodeKind::Text)
                     return PreInsertStatus::HierarchyRequest;
-                if (IsHostIncludingInclusiveAncestor(c, parent))
+                if (IsHostIncludingInclusiveAncestor(I, c, parent))
                     return PreInsertStatus::HierarchyRequest;
                 if (c->kind == NodeKind::Element)
                 {
@@ -580,7 +611,7 @@ PreInsertStatus EnsurePreInsertionValidity(Node* parent, Node* node, Node* ref, 
                 return PreInsertStatus::HierarchyRequest;
             if (c->kind == NodeKind::Document || c->kind == NodeKind::DocumentFragment)
                 return PreInsertStatus::HierarchyRequest;
-            if (IsHostIncludingInclusiveAncestor(c, parent))
+            if (IsHostIncludingInclusiveAncestor(I, c, parent))
                 return PreInsertStatus::HierarchyRequest;
         }
     }
@@ -595,17 +626,18 @@ Result<JsValue> ThrowPreInsertError(Interp& I, PreInsertStatus st)
                           ErrorCode::BadState);
 }
 
-bool RemoveChild(Node* parent, Node* child);
+bool RemoveChild(Node* parent, Node* child, u32* walked = nullptr);
 
 // Unlink `child` from any current parent and link it under `parent` before
 // `ref` (or at the end when `ref` is null). Caller MUST have already verified
 // EnsurePreInsertionValidity (and `child->kind != DocumentFragment`).
-void InsertSingleUnchecked(Node* parent, Node* child, Node* ref)
+// `walked` (optional) accumulates the siblings stepped over.
+void InsertSingleUnchecked(Node* parent, Node* child, Node* ref, u32* walked = nullptr)
 {
     if (child == ref)
         return;
     if (child->parent)
-        RemoveChild(child->parent, child);
+        RemoveChild(child->parent, child, walked);
     child->parent = parent;
     if (!ref)
     {
@@ -620,6 +652,8 @@ void InsertSingleUnchecked(Node* parent, Node* child, Node* ref)
     Node* prev = nullptr;
     for (Node* c = parent->firstChild; c; prev = c, c = c->nextSibling)
     {
+        if (walked)
+            ++*walked;
         if (c == ref)
         {
             child->nextSibling = ref;
@@ -635,22 +669,25 @@ void InsertSingleUnchecked(Node* parent, Node* child, Node* ref)
 // Append `child` to `parent`, unlinking it from any current parent.
 // Returns false (the DOM's HierarchyRequestError) when the append violates
 // pre-insertion validity (including host-including template cycles).
-bool AppendChild(Node* parent, Node* child)
+bool AppendChild(Interp& I, Node* parent, Node* child)
 {
     if (child == nullptr || child->kind == NodeKind::DocumentFragment)
         return false;
-    if (EnsurePreInsertionValidity(parent, child, nullptr) != PreInsertStatus::Ok)
+    if (EnsurePreInsertionValidity(I, parent, child, nullptr) != PreInsertStatus::Ok)
         return false;
     InsertSingleUnchecked(parent, child, nullptr);
     return true;
 }
 
-// Remove `child` from `parent`. Returns true if it was a child.
-bool RemoveChild(Node* parent, Node* child)
+// Remove `child` from `parent`. Returns true if it was a child. `walked`
+// (optional) accumulates the siblings stepped over.
+bool RemoveChild(Node* parent, Node* child, u32* walked)
 {
     Node* prev = nullptr;
     for (Node* c = parent->firstChild; c; prev = c, c = c->nextSibling)
     {
+        if (walked)
+            ++*walked;
         if (c == child)
         {
             if (prev)
@@ -732,7 +769,7 @@ void ClearChildren(Node* el)
 // Replace all children of `el` with a single Text node carrying `text`
 // (textContent setter). If `el` already has a single Text child, reuses
 // that node (and overwrites `t->text` in place when `len <= Slen(t->text)`).
-bool SetTextContent(DomCtx& ctx, Node* el, const char* text, u32 len)
+bool SetTextContent(Interp& I, DomCtx& ctx, Node* el, const char* text, u32 len)
 {
     if (!el)
         return false;
@@ -761,7 +798,7 @@ bool SetTextContent(DomCtx& ctx, Node* el, const char* text, u32 len)
     if (!t)
         return false;
     ClearChildren(el);
-    if (!AppendChild(el, t))
+    if (!AppendChild(I, el, t))
         return false; // t is freshly made, so only a null `el` gets here
     ctx.domMutated = true;
     return true;
@@ -773,7 +810,7 @@ bool SetTextContent(DomCtx& ctx, Node* el, const char* text, u32 len)
 // Returns false only on a hard arena exhaustion (no container node);
 // a partially-parsed fragment still installs what it built, mirroring
 // the parser's own arena-exhaustion recovery.
-bool SetInnerHtml(DomCtx& ctx, Node* el, const char* html, u32 len)
+bool SetInnerHtml(Interp& I, DomCtx& ctx, Node* el, const char* html, u32 len)
 {
     // Parse in the target element's own fragment context (its lowercased
     // tag), so table-related contexts (tr/tbody/table/...) accept their
@@ -792,7 +829,7 @@ bool SetInnerHtml(DomCtx& ctx, Node* el, const char* html, u32 len)
     // `el`, so this is a can't-happen guard, not an expected path.
     while (Node* child = frag->firstChild)
     {
-        if (!AppendChild(el, child))
+        if (!AppendChild(I, el, child))
             break;
     }
     ctx.domMutated = true;
@@ -1149,7 +1186,7 @@ Result<JsValue> MGetAttribute(Interp& I, const JsValue& recv, const JsValue* arg
     if (!nb)
         return IllegalInvocation(I);
     JS_TRY_ASSIGN(js::JsString * name, ArgStr(I, args, argc, 0));
-    const char* v = nb->node->GetAttr(name->data);
+    const char* v = ReadAttr(I, nb->node, name->data);
     if (!v)
         return JsValue::Null();
     return JsValue::Str(js::MakeString(I.arena, v, Slen(v)));
@@ -1165,7 +1202,7 @@ Result<JsValue> MSetAttribute(Interp& I, const JsValue& recv, const JsValue* arg
     // Name and value are taken at full length (no fixed buffer, D-S20).
     JS_TRY_ASSIGN(js::JsString * name, ArgStr(I, args, argc, 0));
     JS_TRY_ASSIGN(js::JsString * val, ArgStr(I, args, argc, 1));
-    if (!val || !SetAttribute(*nb->ctx, nb->node, name->data, name->len, val->data, val->len))
+    if (!val || !SetAttribute(I, *nb->ctx, nb->node, name->data, name->len, val->data, val->len))
         return Err{ErrorCode::OutOfMemory};
     return JsValue::Undefined();
 }
@@ -1176,7 +1213,7 @@ Result<JsValue> MHasAttribute(Interp& I, const JsValue& recv, const JsValue* arg
     if (!nb)
         return IllegalInvocation(I);
     JS_TRY_ASSIGN(js::JsString * name, ArgStr(I, args, argc, 0));
-    return JsValue::Bool(nb->node->GetAttr(name->data) != nullptr);
+    return JsValue::Bool(ReadAttr(I, nb->node, name->data) != nullptr);
 }
 
 Result<JsValue> MRemoveAttribute(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
@@ -1185,11 +1222,11 @@ Result<JsValue> MRemoveAttribute(Interp& I, const JsValue& recv, const JsValue* 
     if (!nb)
         return IllegalInvocation(I);
     JS_TRY_ASSIGN(js::JsString * name, ArgStr(I, args, argc, 0));
-    RemoveAttribute(nb->node, name->data);
+    RemoveAttribute(I, nb->node, name->data);
     return JsValue::Undefined();
 }
 
-PreInsertStatus InsertNodeOrFragment(Node* parent, Node* child, Node* ref, Node* replacedChild = nullptr);
+PreInsertStatus InsertNodeOrFragment(Interp& I, Node* parent, Node* child, Node* ref, Node* replacedChild = nullptr);
 
 Result<JsValue> MAppendChild(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
@@ -1201,7 +1238,7 @@ Result<JsValue> MAppendChild(Interp& I, const JsValue& recv, const JsValue* args
         return NotANode(I);
     // A refused append is the DOM's HierarchyRequestError — surface it as a
     // catchable JS error (and ErrorCode::BadState if uncaught), matching DOM.
-    const PreInsertStatus st = InsertNodeOrFragment(parent->node, child->node, nullptr);
+    const PreInsertStatus st = InsertNodeOrFragment(I, parent->node, child->node, nullptr);
     if (st != PreInsertStatus::Ok)
         return ThrowPreInsertError(I, st);
     parent->ctx->domMutated = true;
@@ -1216,7 +1253,10 @@ Result<JsValue> MRemoveChild(Interp& I, const JsValue& recv, const JsValue* args
     NodeBind* child = NodeOf(ArgOr(args, argc, 0), nctx);
     if (!child)
         return NotANode(I);
-    if (!RemoveChild(parent->node, child->node))
+    u32 walked = 0;
+    const bool removed = RemoveChild(parent->node, child->node, &walked);
+    I.ChargeBulk(walked);
+    if (!removed)
         return js::ThrowError(I, "NotFoundError", "Node to remove is not a child of this parent", ErrorCode::NotFound);
     parent->ctx->domMutated = true;
     return args[0];
@@ -1226,20 +1266,24 @@ Result<JsValue> MRemoveChild(Interp& I, const JsValue& recv, const JsValue* args
 // when `ref` is null). A DocumentFragment is never linked itself: every child
 // is validated up front (so rejection leaves both trees untouched), then all
 // children move in order and the fragment is left empty (US11).
-PreInsertStatus InsertNodeOrFragment(Node* parent, Node* child, Node* ref, Node* replacedChild)
+// The ancestor and sibling walks are charged to the script.
+PreInsertStatus InsertNodeOrFragment(Interp& I, Node* parent, Node* child, Node* ref, Node* replacedChild)
 {
-    const PreInsertStatus st = EnsurePreInsertionValidity(parent, child, ref, replacedChild);
+    const PreInsertStatus st = EnsurePreInsertionValidity(I, parent, child, ref, replacedChild);
     if (st != PreInsertStatus::Ok)
         return st;
     if (child == ref)
         return PreInsertStatus::Ok;
+    u32 walked = 0;
     if (child->kind != NodeKind::DocumentFragment)
     {
-        InsertSingleUnchecked(parent, child, ref);
+        InsertSingleUnchecked(parent, child, ref, &walked);
+        I.ChargeBulk(walked);
         return PreInsertStatus::Ok;
     }
     while (Node* c = child->firstChild)
-        InsertSingleUnchecked(parent, c, ref);
+        InsertSingleUnchecked(parent, c, ref, &walked);
+    I.ChargeBulk(walked);
     return PreInsertStatus::Ok;
 }
 
@@ -1260,7 +1304,7 @@ Result<JsValue> MInsertBefore(Interp& I, const JsValue& recv, const JsValue* arg
             return NotANode(I);
         refNode = rb->node;
     }
-    const PreInsertStatus st = InsertNodeOrFragment(parent->node, child->node, refNode);
+    const PreInsertStatus st = InsertNodeOrFragment(I, parent->node, child->node, refNode);
     if (st != PreInsertStatus::Ok)
         return ThrowPreInsertError(I, st);
     parent->ctx->domMutated = true;
@@ -1279,15 +1323,17 @@ Result<JsValue> MReplaceChild(Interp& I, const JsValue& recv, const JsValue* arg
     if (newChild->node == oldChild->node)
     {
         const PreInsertStatus pre =
-            EnsurePreInsertionValidity(parent->node, newChild->node, oldChild->node, oldChild->node);
+            EnsurePreInsertionValidity(I, parent->node, newChild->node, oldChild->node, oldChild->node);
         if (pre != PreInsertStatus::Ok)
             return ThrowPreInsertError(I, pre);
         return args[1];
     }
-    const PreInsertStatus ins = InsertNodeOrFragment(parent->node, newChild->node, oldChild->node, oldChild->node);
+    const PreInsertStatus ins = InsertNodeOrFragment(I, parent->node, newChild->node, oldChild->node, oldChild->node);
     if (ins != PreInsertStatus::Ok)
         return ThrowPreInsertError(I, ins);
-    RemoveChild(parent->node, oldChild->node);
+    u32 walked = 0;
+    RemoveChild(parent->node, oldChild->node, &walked);
+    I.ChargeBulk(walked);
     parent->ctx->domMutated = true;
     return args[1];
 }
@@ -1299,12 +1345,14 @@ Result<JsValue> MRemove(Interp& I, const JsValue& recv, const JsValue*, u32, voi
         return IllegalInvocation(I);
     if (!nb->node->parent)
         return JsValue::Undefined();
-    if (RemoveChild(nb->node->parent, nb->node))
+    u32 walked = 0;
+    if (RemoveChild(nb->node->parent, nb->node, &walked))
         nb->ctx->domMutated = true;
+    I.ChargeBulk(walked);
     return JsValue::Undefined();
 }
 
-Node* CloneSingleNode(DomCtx& ctx, const Node* src)
+Node* CloneSingleNode(Interp& I, DomCtx& ctx, const Node* src)
 {
     if (!src)
         return nullptr;
@@ -1335,7 +1383,7 @@ Node* CloneSingleNode(DomCtx& ctx, const Node* src)
         return nullptr;
     for (const Attr* a = src->attrs; a; a = a->next)
     {
-        if (a->name && !SetAttribute(ctx, el, a->name, Slen(a->name), a->value ? a->value : "", Slen(a->value)))
+        if (a->name && !SetAttribute(I, ctx, el, a->name, Slen(a->name), a->value ? a->value : "", Slen(a->value)))
             return nullptr;
     }
     return el;
@@ -1345,7 +1393,7 @@ Node* CloneSingleNode(DomCtx& ctx, const Node* src)
 // from `srcRoot` into `dstRoot`. Uses an explicit worklist (O(1) native stack
 // at any nesting depth) and propagates OOM / hierarchy failures instead of
 // silently returning a truncated clone.
-Result<void> CloneDescendantsInto(DomCtx& ctx, const Node* srcRoot, Node* dstRoot)
+Result<void> CloneDescendantsInto(Interp& I, DomCtx& ctx, const Node* srcRoot, Node* dstRoot)
 {
     struct ClonePair
     {
@@ -1397,10 +1445,10 @@ Result<void> CloneDescendantsInto(DomCtx& ctx, const Node* srcRoot, Node* dstRoo
         {
             if (++childGuard > Arena::kMaxNodes || ++clonedNodes > Arena::kMaxNodes)
                 return Err{ErrorCode::OutOfMemory};
-            Node* dc = CloneSingleNode(ctx, sc);
+            Node* dc = CloneSingleNode(I, ctx, sc);
             if (!dc)
                 return Err{ErrorCode::OutOfMemory};
-            if (!AppendChild(p.dst, dc))
+            if (!AppendChild(I, p.dst, dc))
                 return Err{ErrorCode::BadState};
             if (sc->templateContent && dc->templateContent && sc->templateContent->firstChild)
             {
@@ -1431,11 +1479,11 @@ Result<JsValue> MCloneNode(Interp& I, const JsValue& recv, const JsValue* args, 
         bool prev;
         ~DirtyRestore() { dirty = prev; }
     } restoreDirty{nb->ctx->domMutated, nb->ctx->domMutated};
-    Node* rootClone = CloneSingleNode(*nb->ctx, nb->node);
+    Node* rootClone = CloneSingleNode(I, *nb->ctx, nb->node);
     if (!rootClone)
         return Err{ErrorCode::OutOfMemory};
     if (deep)
-        JS_TRY(CloneDescendantsInto(*nb->ctx, nb->node, rootClone));
+        JS_TRY(CloneDescendantsInto(I, *nb->ctx, nb->node, rootClone));
     JsValue wrapped = WrapNode(*nb->ctx, rootClone);
     if (wrapped.type == JsType::Undefined)
         return Err{ErrorCode::OutOfMemory};
@@ -1454,12 +1502,11 @@ Result<JsValue> MContains(Interp& I, const JsValue& recv, const JsValue* args, u
     if (!ob)
         return NotANode(I);
     u32 hops = 0;
-    for (Node* cur = ob->node; cur && hops <= Arena::kMaxNodes; cur = cur->parent, ++hops)
-    {
-        if (cur == nb->node)
-            return JsValue::Bool(true);
-    }
-    return JsValue::Bool(false);
+    bool found = false;
+    for (Node* cur = ob->node; cur && !found && hops <= Arena::kMaxNodes; cur = cur->parent, ++hops)
+        found = cur == nb->node;
+    I.ChargeBulk(hops);
+    return JsValue::Bool(found);
 }
 
 // ---- element-scoped query methods (subtree rooted at the receiver) ----
@@ -1593,7 +1640,8 @@ Result<JsValue> MGetElementsByTagName(Interp& I, const JsValue& recv, const JsVa
     if (!tag)
         return Err{ErrorCode::OutOfMemory};
     NodeListBuilder list(*nb->ctx);
-    ForEachByTag(nb->node, tag, [&](Node* n) { return list.Add(n); });
+    const u32 visited = ForEachByTag(nb->node, tag, [&](Node* n) { return list.Add(n); });
+    JS_TRY(ChargeQueryBudget(I, 0, 0, visited));
     return list.Finish();
 }
 
@@ -1604,7 +1652,8 @@ Result<JsValue> MGetElementsByClassName(Interp& I, const JsValue& recv, const Js
         return IllegalInvocation(I);
     JS_TRY_ASSIGN(js::JsString * cls, ArgStr(I, args, argc, 0));
     NodeListBuilder list(*nb->ctx);
-    ForEachByClass(nb->node, cls->data, [&](Node* n) { return list.Add(n); });
+    const u32 visited = ForEachByClass(nb->node, cls->data, [&](Node* n) { return list.Add(n); });
+    JS_TRY(ChargeQueryBudget(I, 0, 0, visited));
     return list.Finish();
 }
 
@@ -1617,9 +1666,9 @@ Result<JsValue> MGetElementsByClassName(Interp& I, const JsValue& recv, const Js
 // token added or removed. `add` true => ensure `tok` present; false =>
 // ensure absent. Writes the result back via SetAttribute. Returns false
 // only on arena exhaustion (the caller reports OutOfMemory).
-bool ClassListWrite(DomCtx& ctx, Node* el, const char* tok, u32 tokLen, bool add)
+bool ClassListWrite(Interp& I, DomCtx& ctx, Node* el, const char* tok, u32 tokLen, bool add)
 {
-    const char* cur = el->GetAttr("class");
+    const char* cur = ReadAttr(I, el, "class");
     u32 total = Slen(cur);
     // Output is at most the old list plus a separator and the token (D-S20:
     // no fixed 1 KiB cap; a long list spills from the stack to the JS arena).
@@ -1664,7 +1713,7 @@ bool ClassListWrite(DomCtx& ctx, Node* el, const char* tok, u32 tokLen, bool add
         for (u32 k = 0; k < tokLen && o < cap; ++k)
             buf[o++] = tok[k];
     }
-    if (!SetAttribute(ctx, el, "class", 5, buf, o))
+    if (!SetAttribute(I, ctx, el, "class", 5, buf, o))
         return false;
     return true;
 }
@@ -1679,7 +1728,7 @@ Result<JsValue> MClassListAdd(Interp& I, const JsValue& recv, const JsValue* arg
     JS_TRY_ASSIGN(js::JsString * tokStr, ArgStr(I, args, argc, 0));
     const char* tok = tokStr->data;
     const u32 tl = tokStr->len;
-    if (tl > 0 && !ClassListWrite(*nb->ctx, nb->node, tok, tl, true))
+    if (tl > 0 && !ClassListWrite(I, *nb->ctx, nb->node, tok, tl, true))
         return Err{ErrorCode::OutOfMemory};
     return JsValue::Undefined();
 }
@@ -1694,7 +1743,7 @@ Result<JsValue> MClassListRemove(Interp& I, const JsValue& recv, const JsValue* 
     JS_TRY_ASSIGN(js::JsString * tokStr, ArgStr(I, args, argc, 0));
     const char* tok = tokStr->data;
     const u32 tl = tokStr->len;
-    if (tl > 0 && !ClassListWrite(*nb->ctx, nb->node, tok, tl, false))
+    if (tl > 0 && !ClassListWrite(I, *nb->ctx, nb->node, tok, tl, false))
         return Err{ErrorCode::OutOfMemory};
     return JsValue::Undefined();
 }
@@ -1707,7 +1756,7 @@ Result<JsValue> MClassListContains(Interp& I, const JsValue& recv, const JsValue
     JS_TRY_ASSIGN(js::JsString * tokStr, ArgStr(I, args, argc, 0));
     const char* tok = tokStr->data;
     const u32 tl = tokStr->len;
-    return JsValue::Bool(TokenListHas(nb->node->GetAttr("class"), tok, tl));
+    return JsValue::Bool(TokenListHas(ReadAttr(I, nb->node, "class"), tok, tl));
 }
 
 // toggle(tok[, force]): if force given, behaves like add/remove; else
@@ -1724,9 +1773,9 @@ Result<JsValue> MClassListToggle(Interp& I, const JsValue& recv, const JsValue* 
     const u32 tl = tokStr->len;
     if (tl == 0)
         return JsValue::Bool(false);
-    bool has = TokenListHas(nb->node->GetAttr("class"), tok, tl);
+    bool has = TokenListHas(ReadAttr(I, nb->node, "class"), tok, tl);
     bool add = (argc >= 2) ? js::ToBoolean(args[1]) : !has;
-    if (!ClassListWrite(*nb->ctx, nb->node, tok, tl, add))
+    if (!ClassListWrite(I, *nb->ctx, nb->node, tok, tl, add))
         return Err{ErrorCode::OutOfMemory};
     return JsValue::Bool(add);
 }
@@ -1747,7 +1796,7 @@ Result<JsValue> MClassListReplace(Interp& I, const JsValue& recv, const JsValue*
     if (oldLen == 0 || newLen == 0)
         return JsValue::Bool(false);
 
-    const char* cur = nb->node->GetAttr("class");
+    const char* cur = ReadAttr(I, nb->node, "class");
     if (!TokenListHas(cur, oldTok, oldLen))
         return JsValue::Bool(false);
 
@@ -1800,7 +1849,7 @@ Result<JsValue> MClassListReplace(Interp& I, const JsValue& recv, const JsValue*
                 buf[o++] = cur[s + k];
         }
     }
-    if (!SetAttribute(*nb->ctx, nb->node, "class", 5, buf, o))
+    if (!SetAttribute(I, *nb->ctx, nb->node, "class", 5, buf, o))
         return Err{ErrorCode::OutOfMemory};
     return JsValue::Bool(true);
 }
@@ -1814,7 +1863,7 @@ Result<JsValue> MClassListItem(Interp& I, const JsValue& recv, const JsValue* ar
     if (!js::NumberAsI64(ArgOr(args, argc, 0), idxI) || idxI < 0)
         return JsValue::Null();
     u32 targetIdx = static_cast<u32>(idxI);
-    const char* cur = nb->node->GetAttr("class");
+    const char* cur = ReadAttr(I, nb->node, "class");
     u32 total = Slen(cur);
     u32 i = 0;
     u32 curIdx = 0;
@@ -1866,7 +1915,7 @@ JsValue MakeClassList(DomCtx& ctx, NodeBind* owner)
     return JsValue::Obj(o);
 }
 
-Result<JsValue> ClassListHostGet(Interp&, JsObject* self, const char* key, u32 keyLen)
+Result<JsValue> ClassListHostGet(Interp& I, JsObject* self, const char* key, u32 keyLen)
 {
     auto* nb = static_cast<NodeBind*>(js::ObjHostData(self, js::JsHostKind::DomClassList));
     if (!nb)
@@ -1885,7 +1934,7 @@ Result<JsValue> ClassListHostGet(Interp&, JsObject* self, const char* key, u32 k
     if (KeyIs(key, keyLen, "item"))
         return Method(ctx, MClassListItem, "item");
     if (KeyIs(key, keyLen, "length"))
-        return JsValue::Int(static_cast<i64>(ClassListCount(nb->node->GetAttr("class"))));
+        return JsValue::Int(static_cast<i64>(ClassListCount(ReadAttr(I, nb->node, "class"))));
     return JsValue::Undefined();
 }
 
@@ -2180,6 +2229,7 @@ Result<void> FireNodePhase(Interp& I, DomCtx& ctx, Node* node, const char* type,
         DispatchDepthGuard& operator=(const DispatchDepthGuard&) = delete;
     } depthGuard(ctx);
     u32 snap = ctx.listenerCount;
+    I.ChargeBulk(1u + static_cast<u64>(snap)); // the whole table is scanned for every node on the path
     for (u32 i = 0; i < snap; ++i)
     {
         Listener& l = ctx.listeners[i];
@@ -2623,7 +2673,9 @@ Result<JsValue> DGetElementById(Interp& I, const JsValue& recv, const JsValue* a
     if (!ctx)
         return IllegalInvocation(I);
     JS_TRY_ASSIGN(js::JsString * id, ArgStr(I, args, argc, 0));
-    Node* hit = FindById(ctx->doc, id->data);
+    u32 visited = 0;
+    Node* hit = FindById(ctx->doc, id->data, visited);
+    JS_TRY(ChargeQueryBudget(I, 0, 0, visited));
     return WrapNode(*ctx, hit); // Null when not found
 }
 
@@ -2638,7 +2690,8 @@ Result<JsValue> DGetElementsByTagName(Interp& I, const JsValue& recv, const JsVa
     if (!tag)
         return Err{ErrorCode::OutOfMemory};
     NodeListBuilder list(*ctx);
-    ForEachByTag(ctx->doc, tag, [&](Node* n) { return list.Add(n); });
+    const u32 visited = ForEachByTag(ctx->doc, tag, [&](Node* n) { return list.Add(n); });
+    JS_TRY(ChargeQueryBudget(I, 0, 0, visited));
     return list.Finish();
 }
 
@@ -2649,7 +2702,8 @@ Result<JsValue> DGetElementsByClassName(Interp& I, const JsValue& recv, const Js
         return IllegalInvocation(I);
     JS_TRY_ASSIGN(js::JsString * cls, ArgStr(I, args, argc, 0));
     NodeListBuilder list(*ctx);
-    ForEachByClass(ctx->doc, cls->data, [&](Node* n) { return list.Add(n); });
+    const u32 visited = ForEachByClass(ctx->doc, cls->data, [&](Node* n) { return list.Add(n); });
+    JS_TRY(ChargeQueryBudget(I, 0, 0, visited));
     return list.Finish();
 }
 
@@ -2729,7 +2783,7 @@ Node* DocumentElement(Node* doc)
 }
 
 // document.body: <body> under <html> (or anywhere as a fallback).
-Node* DocumentBody(Node* doc)
+Node* DocumentBody(Interp& I, Node* doc)
 {
     Node* html = DocumentElement(doc);
     if (html)
@@ -2739,66 +2793,79 @@ Node* DocumentBody(Node* doc)
             return body;
     }
     Node* first = nullptr;
-    ForEachByTag(doc, "body",
-                 [&](Node* n)
-                 {
-                     first = n;
-                     return false; // first match only
-                 });
+    I.ChargeBulk(ForEachByTag(doc, "body",
+                              [&](Node* n)
+                              {
+                                  first = n;
+                                  return false; // first match only
+                              }));
     return first;
 }
 
-Node* PrevSibling(Node* node)
+// The sibling walks below are plain pointer chases, charged at the engine's
+// bulk rate (Interp::ChargeBulk).
+Node* PrevSibling(Interp& I, Node* node)
 {
     if (!node || !node->parent)
         return nullptr;
     Node* prev = nullptr;
     for (Node* c = node->parent->firstChild; c; prev = c, c = c->nextSibling)
     {
+        I.ChargeBulk(1);
         if (c == node)
             return prev;
     }
     return nullptr;
 }
 
-Node* FirstElemChild(Node* node)
+Node* FirstElemChild(Interp& I, Node* node)
 {
     if (!node)
         return nullptr;
     for (Node* c = node->firstChild; c; c = c->nextSibling)
+    {
+        I.ChargeBulk(1);
         if (c->kind == NodeKind::Element)
             return c;
+    }
     return nullptr;
 }
 
-Node* LastElemChild(Node* node)
+Node* LastElemChild(Interp& I, Node* node)
 {
     if (!node)
         return nullptr;
     Node* last = nullptr;
     for (Node* c = node->firstChild; c; c = c->nextSibling)
+    {
+        I.ChargeBulk(1);
         if (c->kind == NodeKind::Element)
             last = c;
+    }
     return last;
 }
 
-Node* NextElemSibling(Node* node)
+Node* NextElemSibling(Interp& I, Node* node)
 {
     if (!node)
         return nullptr;
     for (Node* c = node->nextSibling; c; c = c->nextSibling)
+    {
+        I.ChargeBulk(1);
         if (c->kind == NodeKind::Element)
             return c;
+    }
     return nullptr;
 }
 
-Node* PrevElemSibling(Node* node)
+Node* PrevElemSibling(Interp& I, Node* node)
 {
     if (!node || !node->parent)
         return nullptr;
     Node* prevEl = nullptr;
     for (Node* c = node->parent->firstChild; c; c = c->nextSibling)
     {
+        I.ChargeBulk(1);
         if (c == node)
             return prevEl;
         if (c->kind == NodeKind::Element)
@@ -2818,6 +2885,9 @@ Result<JsValue> TextContentOf(Interp& I, Node* node)
     for (Node* c = node; c && guard <= Arena::kMaxNodes; c = NextInSubtree(node, c), ++guard)
         if (c->kind == NodeKind::Text && c->text)
             need += Slen(c->text);
+    // Nodes looked at; the text itself is charged through the arena bytes the
+    // result takes (ArenaWorkGuard at the hostGet call).
+    JS_TRY(ChargeQueryBudget(I, 0, 0, guard));
     if (need >= 0xFFFFFFFFull)
         return Err{ErrorCode::OutOfMemory};
     char* buf = static_cast<char*>(I.arena.Alloc(need + 1, 1));
@@ -2865,7 +2935,7 @@ Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyL
         if (KeyIs(key, keyLen, "createTextNode"))
             return Method(ctx, DCreateTextNode, "createTextNode");
         if (KeyIs(key, keyLen, "body"))
-            return WrapNode(ctx, DocumentBody(node));
+            return WrapNode(ctx, DocumentBody(I, node));
         if (KeyIs(key, keyLen, "documentElement"))
             return WrapNode(ctx, DocumentElement(node));
     }
@@ -2882,15 +2952,15 @@ Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyL
     if (KeyIs(key, keyLen, "nextSibling"))
         return WrapNode(ctx, node->nextSibling);
     if (KeyIs(key, keyLen, "previousSibling"))
-        return WrapNode(ctx, PrevSibling(node));
+        return WrapNode(ctx, PrevSibling(I, node));
     if (KeyIs(key, keyLen, "firstElementChild"))
-        return WrapNode(ctx, FirstElemChild(node));
+        return WrapNode(ctx, FirstElemChild(I, node));
     if (KeyIs(key, keyLen, "lastElementChild"))
-        return WrapNode(ctx, LastElemChild(node));
+        return WrapNode(ctx, LastElemChild(I, node));
     if (KeyIs(key, keyLen, "nextElementSibling"))
-        return WrapNode(ctx, NextElemSibling(node));
+        return WrapNode(ctx, NextElemSibling(I, node));
     if (KeyIs(key, keyLen, "previousElementSibling"))
-        return WrapNode(ctx, PrevElemSibling(node));
+        return WrapNode(ctx, PrevElemSibling(I, node));
     if (KeyIs(key, keyLen, "childNodes"))
     {
         // Snapshot of all child nodes (text + element), uncapped (D-S20).
@@ -2898,6 +2968,7 @@ Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyL
         u32 guard = 0;
         for (Node* k = node->firstChild; k && guard < Arena::kMaxNodes && list.Add(k); k = k->nextSibling)
             ++guard;
+        I.ChargeBulk(guard);
         return list.Finish();
     }
     if (KeyIs(key, keyLen, "textContent"))
@@ -2933,12 +3004,12 @@ Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyL
         }
         if (KeyIs(key, keyLen, "id"))
         {
-            const char* v = node->GetAttr("id");
+            const char* v = ReadAttr(I, node, "id");
             return JsValue::Str(js::MakeString(I.arena, v ? v : "", Slen(v)));
         }
         if (KeyIs(key, keyLen, "className"))
         {
-            const char* v = node->GetAttr("class");
+            const char* v = ReadAttr(I, node, "class");
             return JsValue::Str(js::MakeString(I.arena, v ? v : "", Slen(v)));
         }
         if (KeyIs(key, keyLen, "children"))
@@ -2949,6 +3020,7 @@ Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyL
             for (Node* k = node->firstChild; k && guard < Arena::kMaxNodes; k = k->nextSibling, ++guard)
                 if (k->kind == NodeKind::Element && !list.Add(k))
                     break;
+            I.ChargeBulk(guard);
             return list.Finish();
         }
         if (node->templateContent != nullptr && KeyIs(key, keyLen, "content"))
@@ -3024,11 +3096,11 @@ Result<bool> ElemHostSet(Interp& I, JsObject* self, const char* key, u32 keyLen,
             return Err{ErrorCode::OutOfMemory};
         bool ok = false;
         if (isId)
-            ok = SetAttribute(ctx, node, "id", 2, str->data, str->len);
+            ok = SetAttribute(I, ctx, node, "id", 2, str->data, str->len);
         else if (isClass)
-            ok = SetAttribute(ctx, node, "class", 5, str->data, str->len);
+            ok = SetAttribute(I, ctx, node, "class", 5, str->data, str->len);
         else
-            ok = SetTextContent(ctx, node, str->data, str->len);
+            ok = SetTextContent(I, ctx, node, str->data, str->len);
         return ok ? Result<bool>{true} : Err{ErrorCode::OutOfMemory};
     }
     if (KeyIs(key, keyLen, "innerHTML"))
@@ -3040,7 +3112,7 @@ Result<bool> ElemHostSet(Interp& I, JsObject* self, const char* key, u32 keyLen,
         // (an array, an object with toString) included (D-S20); the only
         // bound is the DOM arena itself.
         JS_TRY_ASSIGN(js::JsString * html, js::ToJsStringResult(I, v));
-        return SetInnerHtml(ctx, node, html->data, html->len) ? Result<bool>{true} : Err{ErrorCode::OutOfMemory};
+        return SetInnerHtml(I, ctx, node, html->data, html->len) ? Result<bool>{true} : Err{ErrorCode::OutOfMemory};
     }
     return false; // not handled → plain property map takes the write
 }
@@ -3121,6 +3193,7 @@ void ResetContextSlot(JsDomContext& c, u8* arenaBuf, u32 arenaBytes)
     c.interp.argArenaStamp = 0;
     c.interp.reScratch = js::ReScratch{};
     c.interp.depth = 0;
+    c.interp.bulkItems = 0;
     c.interp.nativeDepth = 0;
     c.interp.flow = js::Flow::Normal;
     c.interp.returnValue = JsValue::Undefined();

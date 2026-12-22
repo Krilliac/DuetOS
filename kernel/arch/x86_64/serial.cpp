@@ -2,8 +2,17 @@
 
 #include "acpi/acpi.h"
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/idt.h"
+#include "arch/x86_64/ioapic.h"
+#include "arch/x86_64/lapic.h"
+#include "arch/x86_64/serial_rx_ring.h"
+#include "arch/x86_64/traps.h"
 #include "cpu/percpu.h"
+#include "sched/task_irq_window.h"
 #include "sync/spinlock.h"
+
+// IDT stub of vector 0x24 (ISA IRQ 4), arch/x86_64/exceptions.S.
+extern "C" void isr_36();
 
 namespace duetos::arch
 {
@@ -18,6 +27,7 @@ constexpr u16 kRegFifoControl = 2;  // FCR (write-only)
 constexpr u16 kRegLineControl = 3;  // LCR
 constexpr u16 kRegModemControl = 4; // MCR
 constexpr u16 kRegLineStatus = 5;   // LSR
+constexpr u16 kRegScratch = 7;      // SCR, plain storage
 
 constexpr u8 kLsrTransmitEmpty = 1u << 5;
 constexpr u8 kLcrDlab = 1u << 7;
@@ -323,11 +333,76 @@ inline void LeaveSerialCritical(const SerialLockScope& s)
     duetos::sync::SpinLockRelease(g_serial_lock, s.irq);
 }
 
+// --- COM1 receive -------------------------------------------------
+//
+// One path from boot on: UART FIFO -> g_rx_ring -> one reader, all under
+// g_rx_lock, which also makes the LSR + RBR pair atomic. The interrupt handler
+// fills the ring, and so does a reader that finds it empty (no interrupt yet,
+// or a lost one). The reader is the serial-input pump, except while a kernel
+// prompt has captured COM1; then only the prompt gets bytes.
+constexpr u8 kSerialIsaIrq = 4;
+constexpr u8 kSerialVector = 0x24;
+constexpr u8 kIerRxAvailable = 1u << 0;
+// More than a FIFO's worth, so a burst drains in one go; bounded, so a UART
+// stuck at "data ready" cannot hold the interrupt handler.
+constexpr u32 kRxPumpBudget = 64;
+
+duetos::sync::SpinLock g_rx_lock{};
+constinit SerialRxRing g_rx_ring{};
+void (*g_rx_notify)() = nullptr;
+bool g_rx_irq_wanted = false; // atomic; set once, re-armed by SerialInit after S3
+bool g_rx_captured = false;   // under g_rx_lock
+
+// Caller holds g_rx_lock. With no UART the LSR reads 0xFF and nothing is taken,
+// so no reader ever sees phantom 0xFF bytes.
+void RxFill()
+{
+    for (u32 i = 0; i < kRxPumpBudget && SerialLsrRxReady(Inb(kCom1Port + kRegLineStatus)); ++i)
+        SerialRxRingPush(g_rx_ring, Inb(kCom1Port + kRegData));
+}
+
+// Caller holds g_rx_lock. The oldest byte, or -1.
+i32 RxNext()
+{
+    const i32 byte = SerialRxRingPop(g_rx_ring);
+    if (byte >= 0)
+        return byte;
+    RxFill();
+    return SerialRxRingPop(g_rx_ring);
+}
+
+void RxPump()
+{
+    const duetos::sync::IrqFlags flags = duetos::sync::SpinLockAcquire(g_rx_lock);
+    RxFill();
+    duetos::sync::SpinLockRelease(g_rx_lock, flags);
+}
+
+void RxIrqHandler()
+{
+    RxPump();
+    g_rx_notify();
+}
+
+// Route ISA IRQ 4 to the BSP and let the UART raise it. False when the BSP's
+// APIC ID does not fit an IOAPIC destination (the pin then stays masked).
+bool RxIrqArm()
+{
+    u8 bsp_id = 0;
+    if (!ApicIdToDestination8(::duetos::cpu::BspPercpu()->lapic_id, &bsp_id))
+        return false;
+    IdtSetGate(kSerialVector, reinterpret_cast<u64>(&isr_36));
+    IrqInstall(kSerialVector, &RxIrqHandler);
+    IoApicRoute(::duetos::acpi::IsaIrqToGsi(kSerialIsaIrq), kSerialVector, bsp_id, kSerialIsaIrq);
+    Outb(kCom1Port + kRegInterruptEn, kIerRxAvailable);
+    return true;
+}
+
 } // namespace
 
 void SerialInit()
 {
-    // Disable all UART interrupts — we poll.
+    // Interrupts off while the UART is reprogrammed.
     Outb(kCom1Port + kRegInterruptEn, 0x00);
 
     // Enable DLAB so the next two writes set the divisor.
@@ -344,24 +419,77 @@ void SerialInit()
     Outb(kCom1Port + kRegFifoControl, 0xC7);
 
     // Assert RTS and DTR, enable auxiliary output 2 (required for IRQ routing
-    // on real hardware even though we don't use interrupts here).
+    // on real hardware).
     Outb(kCom1Port + kRegModemControl, 0x0B);
+
+    // First boot: too early for interrupts, SerialRxStart turns them on.
+    // S3 resume: the UART and the IOAPIC pin both lost their setup.
+    if (__atomic_load_n(&g_rx_irq_wanted, __ATOMIC_ACQUIRE))
+        (void)RxIrqArm();
+}
+
+bool SerialUartPresent()
+{
+    if (Inb(kCom1Port + kRegLineStatus) != 0xFF)
+        return true;
+    // All ones is a floating bus or, rarely, a UART reporting every line error
+    // at once. Only a real one remembers what is written to its scratch byte.
+    constexpr u8 kPatterns[] = {0x5A, 0xA5};
+    for (const u8 pattern : kPatterns)
+    {
+        Outb(kCom1Port + kRegScratch, pattern);
+        if (Inb(kCom1Port + kRegScratch) != pattern)
+            return false;
+    }
+    return true;
+}
+
+bool SerialRxStart(void (*notify)())
+{
+    g_rx_notify = notify;
+    __atomic_store_n(&g_rx_irq_wanted, true, __ATOMIC_RELEASE);
+    return RxIrqArm();
+}
+
+i32 SerialRxTake()
+{
+    const duetos::sync::IrqFlags flags = duetos::sync::SpinLockAcquire(g_rx_lock);
+    const i32 byte = g_rx_captured ? -1 : RxNext();
+    duetos::sync::SpinLockRelease(g_rx_lock, flags);
+    return byte;
+}
+
+void SerialRxCaptureBegin()
+{
+    const duetos::sync::IrqFlags flags = duetos::sync::SpinLockAcquire(g_rx_lock);
+    RxFill();
+    SerialRxRingClear(g_rx_ring);
+    g_rx_captured = true;
+    duetos::sync::SpinLockRelease(g_rx_lock, flags);
+}
+
+void SerialRxCaptureEnd()
+{
+    // Discard and hand back in one lock hold: the pump never sees a byte that
+    // was typed at the prompt.
+    const duetos::sync::IrqFlags flags = duetos::sync::SpinLockAcquire(g_rx_lock);
+    RxFill();
+    SerialRxRingClear(g_rx_ring);
+    g_rx_captured = false;
+    duetos::sync::SpinLockRelease(g_rx_lock, flags);
+}
+
+u64 SerialRxDropped()
+{
+    return __atomic_load_n(&g_rx_ring.dropped, __ATOMIC_RELAXED);
 }
 
 i32 SerialReadByteNonblocking()
 {
-    // Read-side path — no spinlock. One reader at a time: the
-    // serial-input pump task (kernel/core/serial_input.cpp), or a
-    // boot security prompt polling in kboot before the pump runs,
-    // so nothing races the LSR + RBR sequence. Two INBs total per
-    // byte; one INB per empty poll. With no UART the LSR reads 0xFF
-    // and this returns -1, so the pump's drain loop reaches its sleep
-    // instead of spinning on phantom 0xFF bytes.
-    if (!SerialLsrRxReady(Inb(kCom1Port + kRegLineStatus)))
-    {
-        return -1;
-    }
-    return static_cast<i32>(Inb(kCom1Port + kRegData));
+    const duetos::sync::IrqFlags flags = duetos::sync::SpinLockAcquire(g_rx_lock);
+    const i32 byte = RxNext();
+    duetos::sync::SpinLockRelease(g_rx_lock, flags);
+    return byte;
 }
 
 void SerialEnterPanicMode()
@@ -516,28 +644,68 @@ void SerialWrite(const char* str)
     LeaveSerialCritical(s);
 }
 
+namespace
+{
+// How much of a long write goes out under one lock hold: at most 256 bytes on
+// the wire (22 ms at 115200 baud), where a newline is CR+LF and counts twice.
+// Cut after the last newline that fits, so a line of up to 254 characters
+// stays whole.
+u64 SerialSliceLength(const char* data, u64 len)
+{
+    constexpr u64 kSliceWireBytes = 256;
+    u64 wire = 0;
+    u64 after_newline = 0;
+    for (u64 n = 0; n < len; ++n)
+    {
+        const bool newline = data[n] == '\n';
+        wire += newline ? 2 : 1;
+        if (wire > kSliceWireBytes)
+        {
+            return after_newline != 0 ? after_newline : n;
+        }
+        if (newline)
+        {
+            after_newline = n + 1;
+        }
+    }
+    return len;
+}
+} // namespace
+
 void SerialWriteN(const char* data, u64 len)
 {
-    if (data == nullptr || len == 0)
+    if (data == nullptr)
     {
         return;
     }
 
-    const SerialLockScope s = EnterSerialCritical();
-    if (s.bypass)
+    while (len != 0)
     {
-        const u32 cpuid = ::duetos::cpu::CurrentCpuIdOrBsp();
-        const PanicClaimResult c = PanicEmitTryClaim(cpuid);
-        WriteBytesRaw(data, len);
-        if (c == kClaimAcquired)
+        const SerialLockScope s = EnterSerialCritical();
+        if (s.bypass)
         {
-            PanicEmitRelease(cpuid);
+            const u32 cpuid = ::duetos::cpu::CurrentCpuIdOrBsp();
+            const PanicClaimResult c = PanicEmitTryClaim(cpuid);
+            WriteBytesRaw(data, len);
+            if (c == kClaimAcquired)
+            {
+                PanicEmitRelease(cpuid);
+            }
+            return;
         }
-        return;
-    }
 
-    WriteBytesRaw(data, len);
-    LeaveSerialCritical(s);
+        const u64 slice = SerialSliceLength(data, len);
+        WriteBytesRaw(data, slice);
+        LeaveSerialCritical(s);
+        data += slice;
+        len -= slice;
+    }
+}
+
+void SerialWriteFromTask(const char* data, u64 len)
+{
+    const ::duetos::sched::TaskIrqWindow irqs_on;
+    SerialWriteN(data, len);
 }
 
 void SerialWriteHex(u64 value)
