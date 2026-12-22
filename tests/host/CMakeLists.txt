@@ -947,6 +947,7 @@ target_sources(
     test_net_stack_restart
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -994,6 +995,7 @@ target_sources(
     test_net_protocol_state_smp
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -1266,6 +1268,7 @@ target_sources(
     test_tcp_ecn_acceptability
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -1398,6 +1401,7 @@ target_sources(
     test_net_security_hardening
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -1718,6 +1722,7 @@ target_sources(
     test_net_dns_nic_hardening
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -1759,6 +1764,7 @@ set_property(
 add_library(
     duetos_host_exploit_net STATIC
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -1905,6 +1911,13 @@ foreach(_s IN LISTS _tlsrev_shards)
     list(APPEND _tlsrev_tests tls_revocation_${_s})
 endforeach()
 set_tests_properties(tls_revocation ${_tlsrev_tests} PROPERTIES TIMEOUT 300 COST 100)
+
+# The kernel's fetcher for revocation data: how it looks a host name up.
+add_host_test(tls_revocation_fetch)
+target_compile_definitions(test_tls_revocation_fetch PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(test_tls_revocation_fetch BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+target_sources(test_tls_revocation_fetch PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_revocation_net.cpp")
+
 # Guard: the shard list above must equal k_shards in test_tls_revocation.cpp
 # (binary's `list` argument), so a shard added on one side only fails here
 # instead of being silently unrun or an unknown-case error.
@@ -2190,6 +2203,7 @@ host_kernel_function(fpu_task_area sched/sched.cpp "bool AllocFpuState" alloc_fp
 
 add_host_test(sxs_reloc)
 host_kernel_function(sxs_reloc loader/sxs_dll.cpp "u64 MapAndAppend" sxs_map_and_append)
+target_sources(test_sxs_reloc PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/dll_place.cpp")
 add_host_test(fat32_write_bounds)
 add_host_test(fat32_geometry)
 add_host_test(owned_write_registry)
@@ -4240,6 +4254,7 @@ if(NOT MSVC)
         test_net_ipv6_http_wave23
         PRIVATE
             "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -5669,6 +5684,7 @@ target_sources(
     test_net_socket_ownership_deep
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -5931,6 +5947,7 @@ target_sources(
     test_tcp_w2i_close_mss_accept
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -5954,6 +5971,59 @@ set_property(
     TARGET test_tcp_w2i_close_mss_accept
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
 )
+endif()
+
+# Tests that drive the real TCP / socket / stack TUs through tests/host/tcp_wire_harness.h with a controllable tick
+# clock. Extra arguments are compile definitions.
+if(NOT MSVC)
+function(add_tcp_wire_test name)
+    add_host_test(${name})
+    target_compile_definitions(test_${name} PRIVATE DUETOS_HOST_TEST=1 ${ARGN})
+    target_compile_options(
+        test_${name}
+        PRIVATE
+            -Wno-conversion
+            -Wno-sign-conversion
+            -Wno-unused-variable
+            -Wno-unused-parameter
+    )
+    target_include_directories(
+        test_${name}
+        BEFORE
+        PRIVATE "${CMAKE_SOURCE_DIR}/w2i_tick_shim" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+    )
+    target_include_directories(test_${name} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include")
+    target_sources(
+        test_${name}
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+            "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
+            "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+    )
+    add_dependencies(test_${name} duetos_net_parsers_host_rust)
+    target_link_libraries(test_${name} PRIVATE Threads::Threads "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
+    set_property(TARGET test_${name} APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
+endfunction()
+
+# Blocking connect / send / recv use the TCB's sequence-checked wait, never a tick-long sleep.
+add_tcp_wire_test(tcp_stream_wait DUETOS_NET_STUBS_EXTERNAL_SCHED=1 DUETOS_NET_STUBS_EXTERNAL_WAIT=1)
+
+# Receive window scaling, buffer growth, and reassembly over the whole window.
+add_tcp_wire_test(tcp_rwin_scale)
+
+# DNS answer cache and parallel lookups, over the same wire harness.
+add_tcp_wire_test(net_dns_cache)
+set_tests_properties(net_dns_cache PROPERTIES TIMEOUT 60)
 endif()
 
 # w2h (U7): HPET disable paths zero the period with the MMIO window, and the
@@ -7187,7 +7257,7 @@ target_compile_definitions(test_net_loopback_pipe_try PRIVATE DUETOS_HOST_TEST=1
 target_compile_options(test_net_loopback_pipe_try PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-variable -Wno-unused-parameter)
 target_include_directories(test_net_loopback_pipe_try BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
 target_include_directories(test_net_loopback_pipe_try PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include")
-target_sources(test_net_loopback_pipe_try PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp")
+target_sources(test_net_loopback_pipe_try PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp")
 add_dependencies(test_net_loopback_pipe_try duetos_net_parsers_host_rust)
 target_link_libraries(test_net_loopback_pipe_try PRIVATE Threads::Threads "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
 set_property(TARGET test_net_loopback_pipe_try APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
@@ -7931,7 +8001,7 @@ if(NOT MSVC)
     target_compile_options(test_net_socket_w3u_d2 PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-variable -Wno-unused-parameter)
     target_include_directories(test_net_socket_w3u_d2 BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
     target_include_directories(test_net_socket_w3u_d2 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include")
-    target_sources(test_net_socket_w3u_d2 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6_wire.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp")
+    target_sources(test_net_socket_w3u_d2 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6_wire.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp")
     add_dependencies(test_net_socket_w3u_d2 duetos_net_parsers_host_rust)
     target_link_libraries(test_net_socket_w3u_d2 PRIVATE Threads::Threads "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
     set_property(TARGET test_net_socket_w3u_d2 APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
@@ -8069,6 +8139,7 @@ target_sources(
     test_tcp_nagle_keepalive
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -8804,6 +8875,16 @@ target_sources(test_crypto_kat_ct_lg PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
 )
 
+# GHASH: published AES-GCM vectors, 100k blocks against the former bit-by-bit code, and a 5x speed floor over it.
+# Optimised like the kernel, or the ratio would measure the compiler.
+add_host_test(ghash_ct)
+target_compile_definitions(test_ghash_ct PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(test_ghash_ct PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/O2,-O2>)
+target_sources(test_ghash_ct PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
+)
+
 # LG-iommu-hardening: iommu=off last-token-wins, REQUIRE fail-closed on rejected DMAR/IVRS, VT-d base map honours SLLPS 1 GiB.
 add_host_test(lg_iommu_failclosed)
 target_compile_definitions(test_lg_iommu_failclosed PRIVATE DUETOS_HOST_TEST=1)
@@ -9307,6 +9388,7 @@ target_sources(
     test_net_stack_hooks
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -9358,6 +9440,7 @@ function(duetos_add_wg_rig_test name)
         test_${name}
         PRIVATE
             "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -9423,6 +9506,7 @@ target_sources(
     PRIVATE
         $<TARGET_OBJECTS:tls_revocation_kernel_objs>
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -10543,6 +10627,7 @@ if(NOT MSVC)
         test_dp_net_tls_fw
         PRIVATE
             "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -11973,3 +12058,6 @@ host_kernel_function(keyboard_leds drivers/usb/xhci_input.cpp "bool XhciKeyboard
 # on hand-built FuncInfo / ThrowInfo tables.
 add_host_test(pe32_cxx_frame)
 target_compile_definitions(test_pe32_cxx_frame PRIVATE DUETOS_HOST_TEST=1)
+
+# fx-dll-base: the shared DLL base picker (kernel/loader/dll_base_picker.h).
+add_host_test(dll_base_picker)

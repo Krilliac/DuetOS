@@ -141,8 +141,9 @@ the accounts RAM-only with auth's persistence block set. An admin on the
 local console can then replace the store (`unlock --auth-store`,
 `AuthReplaceUnreadableStore`), which commits `counter + 1` over it.
 
-`counter_bound` is fixed at provisioning and authenticated, and nothing
-rewrites `SEALKEY.DAT` after it is written. If the TPM refuses `NV_DefineSpace`
+`counter_bound` is fixed at provisioning and authenticated. The only later
+rewrite of `SEALKEY.DAT` during unlock is the passphrase re-wrap to a higher
+KDF cost, which keeps it unchanged. If the TPM refuses `NV_DefineSpace`
 (auth failure or NV space exhausted) the install proceeds unbound and
 every boot prints `[seal] WARNING: auth store has NO rollback protection`.
 Other TPM errors (busy, lockout, transport) provision nothing and retry
@@ -366,9 +367,11 @@ boot`.
   host-test fake; the swtpm two-boot QEMU test the design calls for has
   not run (swtpm missing on the dev host) - run it before relying on a
   TPM install.
-- GAP: PCR 10 covers the kernel image, so a kernel update fails the TPM
-  unseal until the update path re-seals (later sealing slice); the boot
-  then runs RAM-only with the store kept.
+- GAP: PCR 10 holds the kernel's own build identity (git hash and branch),
+  reported by the kernel itself. An update to another commit fails the
+  unseal until the update path re-seals; the boot then runs RAM-only with
+  the store kept. It does not hash the kernel file, so a modified kernel
+  that reports the same identity still unseals.
 - The 60 s prompt busy-waits on the boot task; the soft-lockup watchdog
   may WARN while it waits.
 - The unbound-install warning is printed at every boot by the kernel,

@@ -74,9 +74,9 @@ would make. The Linux surface is the same shape for ELF + Linux ABI.
 
 | Action | OK? |
 |--------|-----|
-| A `ws2_32` source file calls `SYS_SOCK_SEND` | Yes |
+| A `ws2_32` source file calls `SYS_SOCKET_OP` (`kSockOpSendto`) | Yes |
 | A `ws2_32` source file peeks at the kernel's TCP control block | **No** — out of reach by construction |
-| A win32 in-kernel TU calls `fs::routing::WriteFile` | Yes |
+| A win32 in-kernel TU calls `fs::routing::WriteForProcess` | Yes |
 | A win32 in-kernel TU writes directly to a kernel file-table entry | **No** — must go through `fs::routing::*` |
 | A win32 in-kernel TU calls into a linux in-kernel TU | **No** — both must go through the kernel API they share (e.g. `duetos::ipc::Pipe*` in `kernel/ipc/pipe_pool.h`, enforced by `tools/test/test-subsystem-isolation-pipe-contract.py`) |
 | Adding a "Windows tcp socket" implementation parallel to the kernel one | **No** — one TCP stack, period |

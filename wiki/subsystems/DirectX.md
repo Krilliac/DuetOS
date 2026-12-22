@@ -92,19 +92,27 @@ The userland `d3dcompiler.dll` (source:
 `D3DReflect` / `D3DDisassemble`. The compiler is real but the
 HLSL subset is small:
 
-- Lexer recognises the `float`/`floatN`/`int`/`uint`/`half`/
-  `Texture2D`/`SamplerState`/`if`/`else`/`discard` keyword set, identifiers, decimal
-  numbers (with optional `f` / `h` suffix), line + block
-  comments, and the punctuation needed for the supported
-  grammar.
-- Parser is recursive-descent over a top-level grammar of
-  struct declarations, `cbuffer` blocks, and function
-  definitions; statements include `return`, local-decl with
-  optional initialiser, expression-statements, `if`/`else` and
-  `discard`; expressions cover arithmetic, comparisons, unary
-  `-`, parenthesisation, swizzles (`.xyzw`), the `mul` / `dot` /
-  `lerp` / `saturate` / `Sample` / `clip` and math intrinsics, and
-  type constructors (`float4(x, y, z, w)`). Loops are not parsed.
+- Lexer recognises the type keywords (`float`/`floatN`,
+  `float4x4`/`matrix`, `int`/`uint`/`half`/`bool`, `Texture2D`,
+  `SamplerState`), identifiers, decimal numbers (with optional `f` /
+  `h` suffix), comments, and the punctuation of the grammar below.
+  There is no preprocessor: `#` lines are skipped, and the `defines`
+  and include handler arguments are ignored.
+- Parser is recursive-descent over struct declarations, `cbuffer`
+  blocks, texture and sampler globals and functions. Statements are
+  blocks, local declarations with an optional initialiser,
+  expression statements, `if`/`else`, `discard` and `return`. There
+  are no loops.
+- Expressions are `+ - * /`, the comparisons `< > <= >= == !=`,
+  assignment (with a write mask), unary `-`, parentheses, field access
+  and swizzles, type constructors, `tex.Sample`, and the intrinsics
+  `mul`, `dot`, `lerp`, `saturate`, `abs`, `clip`, `min`, `max`,
+  `clamp`, `sin`, `cos`, `normalize`, `length`, `sqrt`, `rsqrt`,
+  `frac`, `floor`, `ceil`, `trunc`, `round`, `log2` and `exp2`. No
+  logical operators, `?:` or `%`.
+- GAP: source outside this subset that still looks like a shader
+  compiles with `S_OK` to a placeholder blob with no shader
+  instructions.
 - Bytecode emitter produces a deterministic DXBC-shaped blob:
   `DXBC` magic + 16-byte FNV-1a-derived hash + reserved + total
   size + chunk directory pointing at SHEX (executable opcode
@@ -112,14 +120,15 @@ HLSL subset is small:
   and STAT (node + token totals).
 
 The blob is wrapped in an `ID3DBlob` with the canonical COM
-shape (IUnknown + GetBufferPointer + GetBufferSize). The blob is
-executable SM4/SM5 bytecode that `d3d11.dll` and `d3d12.dll` run at
-draw time. Also:
+shape (IUnknown + GetBufferPointer + GetBufferSize). D3D11 and
+D3D12 run the bytecode in the software VM
+(`userland/libs/dx_dxbc_vm.h`), and:
 
 - A second compile of identical source produces a byte-exact
   blob (deterministic hash).
-- `D3DReflect` round-trips the blob (echoes the source bytes
-  in a refcounted blob the caller can poke directly).
+- STUB: `D3DReflect` ignores the requested interface ID and returns
+  an `ID3DBlob` copy of the input with `S_OK`, so a caller that asked
+  for `ID3D11ShaderReflection` calls through the wrong vtable.
 - `DuetOS_D3DCompiler_PeekBlobMagic(blob)` returns the `DXBC`
   magic for smoke tests.
 
@@ -139,12 +148,19 @@ SM4/SM5 vertex and pixel shaders run on the userland DXBC VM
   depth state. Samplers are fixed (bilinear, wrap).
 - **D3D9:** no programmable shaders, texture sampling or Z-buffer.
 
-## What Returns E_NOTIMPL
+## What Is Not Implemented
 
-- Geometry / hull / domain / compute shaders.
+D3D11 and D3D12 execute a DXBC SM4/SM5 subset for vertex and pixel
+shaders in a software VM, with depth testing, blending and texture
+sampling (D3D11 also stencil), within the `DXBC_MAX_*` caps in
+`dx_dxbc_vm.h`. Without:
+
+- Geometry, hull, domain or compute shaders. On D3D11 their create
+  calls still return `S_OK`, with an object that is never run.
+- D3D9 shader execution.
+- D3D12 on a DXGI swap chain. With D3D11 it works: `GetBuffer` hands out
+  a bridge object that D3D11 accepts as a render target and as a texture.
 - D3D9 multi-stream input (streams 1..15 are accepted and ignored).
-- Cross-DLL DXGI <-> D3D11/12 swap-chain marriage (each DLL's
-  swap chain is self-contained today).
 - Fence-driven GPU sync beyond software-immediate completion.
 - D3D9 depth test (triangles paint in submission order).
 - D3D9 fixed-function lighting / texture stages.
@@ -265,12 +281,12 @@ and [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 
 The DirectX DLLs carry only a few `// STUB:` / `// GAP:` markers in
 source — this page is the fuller limit inventory. See
-[What Returns E_NOTIMPL](#what-returns-e_notimpl) above for the
-per-feature list (no geometry / hull / domain / compute shaders, no
-cross-DLL DXGI marriage, no D3D9 shaders, texture sampling,
-Z-buffer or fixed-function lighting). `d3dcompiler.dll` compiles a
-small HLSL subset. The kernel Vulkan rasterizer behind D3D11 is
-pass-through only: it does not run app shaders.
+[What Is Not Implemented](#what-is-not-implemented) above for the
+per-feature list (no geometry/hull/domain/compute shaders, no D3D9
+shaders, texture sampling or Z-buffer, no D3D12 on a DXGI swap chain, no fixed-function D3D9
+lighting). `d3dcompiler.dll` compiles a small HLSL subset to DXBC,
+which the D3D11/D3D12 software VM runs; the Vulkan path itself is
+fixed-function pass-through.
 
 D3D11 Vulkan back-end limits (v0):
 
@@ -289,8 +305,11 @@ D3D11 Vulkan back-end limits (v0):
   (~2730 triangles) and the kernel's 32-op command tape. Overflow
   submits what's recorded and finishes the draw in software (kept
   ordering-correct by the flush-then-sync step).
-- **No texture sampling on the tape** — textured draws need a bound
-  shader, which takes the userland VM.
+- **Shaders, textures and depth are software only** — a D3D11 draw
+  that needs them flushes the tape and runs on the software
+  rasterizer.
+- **No scissor on the tape** — a draw recorded as a VkOp is not
+  clipped to the `RSSetScissorRects` rectangle.
 - **Pixel sync copy** — the kernel-painted image backing is copied
   into the user-heap back buffer at flush, because
   `SYS_GDI_BITBLT` (correctly) rejects kernel-half pointers. One

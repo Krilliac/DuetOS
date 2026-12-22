@@ -106,10 +106,13 @@ The PE called an import DuetOS does not export. In a 64-bit PE the call logs
 Run `inspect arm` in the kernel shell, then spawn the PE; the report
 will list every imported `(dll, func)` pair.
 
-### `[sys] denied syscall=SYS_FILE_WRITE pid=... cap=FsWrite`
+### `SyscallDispatch: capability gate denied`, or a file write fails with no log line
 
-The PE asked to write a file, but its locked effective Process
-capability snapshot doesn't have `kCapFsWrite`. Either grant durable
+The process lacks a capability. The line from the central gate gives the
+syscall number and the pid; `caplog` in the kernel shell shows the missing
+cap. For a file write that is `kCapFsWrite`: creating a file goes through
+the central gate, but `SYS_FILE_WRITE` checks the cap itself, returns -1
+and prints nothing. Either grant durable
 authority (for trusted binaries), obtain a bounded broker lease, or
 implement the read-only fallback (for sandboxed binaries).
 

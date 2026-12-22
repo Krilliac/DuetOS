@@ -1502,6 +1502,17 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     static_assert(kPreloadSlotCap <= Process::kDllImageCap, "Preload slot cap exceeds Process::kDllImageCap");
     static_assert(kPreloadTableCount <= kPreloadSlotCap, "Preload DLL list exceeds slot cap");
     static_assert(kPreloadTablePe32Count <= kPreloadSlotCap, "PE32 preload list exceeds cap");
+    // The DLL picker's keep-out windows (loader/dll_base_picker.h) are this layout.
+    static_assert(::duetos::loader::kDllBaseLowArenas.base == Process::kCompatAutoVmBase &&
+                      ::duetos::loader::kDllBaseLowArenas.base + ::duetos::loader::kDllBaseLowArenas.size ==
+                          Process::kWin32VmapBase + Process::kWin32VmapCapPages * mm::kPageSize &&
+                      ::duetos::loader::kDllBaseHighArena.base == Process::kWin32VmapHighVa &&
+                      ::duetos::loader::kDllBaseHighArena.size == Process::kWin32VmapHighCapPages * mm::kPageSize,
+                  "DLL placement must keep out of the mapping arenas");
+    static_assert(::duetos::loader::kDllBaseSubsystemBlock.base == ::duetos::win32::kWin32HeapVa &&
+                      ::duetos::loader::kDllBaseSubsystemBlock.base + ::duetos::loader::kDllBaseSubsystemBlock.size >=
+                          kUserStackTopVa,
+                  "DLL placement must keep out of the Win32 subsystem block");
 
     // Pick the bitness-correct list.
     const PreloadEntry* active_set = pe_is_pe32 ? kPreloadTablePe32 : kPreloadTable;
@@ -1544,7 +1555,6 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     {
         if (preloaded_count >= kPreloadSlotCap)
             return 0;
-        const bool dll_dynamic_base = duetos::core::PeIsDynamicBase(entry.data, entry.size);
         if (::duetos::test::SmokeProfileGet() != ::duetos::test::SmokeProfile::None)
         {
             arch::SerialLineGuard line;
@@ -1554,63 +1564,10 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
             SerialWrite(entry.name);
             SerialWrite("\n");
         }
-        u64 dll_aslr_delta = 0;
-        DllLoadResult dll{};
-        dll.status = DllLoadStatus::HeaderParseFailed;
-        constexpr u32 kMaxRollAttempts = 32;
-        for (u32 attempt = 0; attempt < kMaxRollAttempts; ++attempt)
-        {
-            const u64 dll_entropy = duetos::core::RandomU64();
-            const u64 trial_delta = dll_dynamic_base ? (dll_entropy & 0xFF) * 4096ULL : 0ULL;
-            const u64 trial_size = duetos::core::PeImageSizeOf(entry.data, entry.size);
-            const u64 trial_pref = duetos::core::PePreferredBaseOf(entry.data, entry.size);
-            if (trial_size == 0 || trial_pref == 0)
-            {
-                dll_aslr_delta = trial_delta;
-                dll = DllLoad(entry.data, entry.size, as, dll_aslr_delta);
-                break;
-            }
-            const u64 trial_base = trial_pref + trial_delta;
-            auto range_collides = [&](u64 start, u64 size) -> bool
-            {
-                const u64 end = start + size;
-                for (u64 j = 0; j < preloaded_count; ++j)
-                {
-                    const u64 a_start = preloaded_dlls[j].base_va;
-                    const u64 a_end = a_start + preloaded_dlls[j].size;
-                    if (a_start < end && start < a_end)
-                        return true;
-                }
-                if (pe_base_va != 0 && pe_img_size != 0 && pe_base_va < end && start < pe_base_va + pe_img_size)
-                    return true;
-                return false;
-            };
-            bool collides = range_collides(trial_base, trial_size);
-            if (collides && dll_dynamic_base)
-            {
-                if (attempt + 1 < kMaxRollAttempts)
-                    continue;
-                // All random rolls collided (e.g. densely packed preferred bases
-                // around 0x10160000..0x103D0000); scan deterministically above
-                // 0x10400000 in 64 KiB steps so preloads never fail MapFailed.
-                u64 scan = (trial_pref > 0x10400000ULL) ? trial_pref : 0x10400000ULL;
-                for (; scan + trial_size <= 0x3F000000ULL; scan += 0x10000ULL)
-                {
-                    if (!range_collides(scan, trial_size))
-                    {
-                        dll_aslr_delta = scan - trial_pref;
-                        dll = DllLoad(entry.data, entry.size, as, dll_aslr_delta);
-                        collides = false;
-                        break;
-                    }
-                }
-                if (!collides)
-                    break;
-            }
-            dll_aslr_delta = trial_delta;
-            dll = DllLoad(entry.data, entry.size, as, dll_aslr_delta);
-            break;
-        }
+        const duetos::core::DllPlacement placed =
+            duetos::core::DllLoadAtFreeBase(entry.data, entry.size, as, preloaded_dlls, preloaded_count,
+                                            {pe_base_va, pe_img_size}, ::duetos::loader::kDllRollBuiltin);
+        const DllLoadResult& dll = placed.load;
         if (dll.status == DllLoadStatus::Ok)
         {
             preloaded_dlls[preloaded_count] = dll.image;
@@ -1623,7 +1580,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
             SerialWrite(" base=");
             SerialWriteHex(dll.image.base_va);
             SerialWrite(" aslr_delta=");
-            SerialWriteHex(dll_aslr_delta);
+            SerialWriteHex(placed.delta);
             SerialWrite(" (pre-PeLoad — visible to ResolveImports)\n");
             return dll.image.base_va;
         }
@@ -1765,44 +1722,10 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
                 }
                 if (already)
                     continue;
-                // ASLR + collision-roll: same shape as the
-                // curated preload above, but smaller — we
-                // expect /lib/ to hold a handful of v0 DLLs.
-                const bool dyn_base = duetos::core::PeIsDynamicBase(child->file_bytes, child->file_size);
-                u64 lib_aslr_delta = 0;
-                DllLoadResult dyn{};
-                dyn.status = DllLoadStatus::HeaderParseFailed;
-                constexpr u32 kMaxLibRoll = 32;
-                for (u32 attempt = 0; attempt < kMaxLibRoll; ++attempt)
-                {
-                    const u64 trial = dyn_base ? (duetos::core::RandomU64() & 0xFF) * 4096ULL : 0ULL;
-                    const u64 size = duetos::core::PeImageSizeOf(child->file_bytes, child->file_size);
-                    const u64 pref = duetos::core::PePreferredBaseOf(child->file_bytes, child->file_size);
-                    if (size == 0 || pref == 0)
-                    {
-                        lib_aslr_delta = trial;
-                        dyn = DllLoad(child->file_bytes, child->file_size, as, lib_aslr_delta);
-                        break;
-                    }
-                    bool collides = false;
-                    for (u64 j = 0; j < preloaded_count; ++j)
-                    {
-                        const u64 a_start = preloaded_dlls[j].base_va;
-                        const u64 a_end = a_start + preloaded_dlls[j].size;
-                        const u64 b_start = pref + trial;
-                        const u64 b_end = b_start + size;
-                        if (a_start < b_end && b_start < a_end)
-                        {
-                            collides = true;
-                            break;
-                        }
-                    }
-                    if (collides && dyn_base && attempt + 1 < kMaxLibRoll)
-                        continue;
-                    lib_aslr_delta = trial;
-                    dyn = DllLoad(child->file_bytes, child->file_size, as, lib_aslr_delta);
-                    break;
-                }
+                const duetos::core::DllPlacement lib_placed = duetos::core::DllLoadAtFreeBase(
+                    child->file_bytes, child->file_size, as, preloaded_dlls, preloaded_count, {pe_base_va, pe_img_size},
+                    ::duetos::loader::kDllRollBuiltin);
+                const DllLoadResult& dyn = lib_placed.load;
                 if (dyn.status == DllLoadStatus::Ok)
                 {
                     preloaded_dlls[preloaded_count] = dyn.image;
@@ -1853,7 +1776,8 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     // process's authority.
     const u64 pre_sxs_count = preloaded_count;
     {
-        const ::duetos::loader::DllSet dll_set{preloaded_dlls, &preloaded_count, kPreloadSlotCap};
+        const ::duetos::loader::DllSet dll_set{
+            preloaded_dlls, &preloaded_count, kPreloadSlotCap, {pe_base_va, pe_img_size}};
         if (preloaded_count < kPreloadSlotCap)
         {
             (void)::duetos::loader::SxsLoadDirectory(/*volume=*/0, "/LIB", as, dll_set);
@@ -2135,6 +2059,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
      * with an empty / NULL name can return it for
      * GetModuleHandleW(NULL). */
     proc->pe_image_base = r.image_base;
+    proc->pe_image_size = r.image_size;
     // Transfer any catch-all IAT miss (slot_va -> name) entries
     // the loader queued during ResolveImports. This arms the
     // runtime miss-logger: on the first call to an unstubbed

@@ -260,7 +260,7 @@ $(BIN)/libduetos_net_parsers_fuzz.a: host_shim/net_parsers_fuzz_shim.rs \
 	$(RUSTC) --edition $(RUST_EDITION) -C panic=abort --crate-type staticlib \
 		--extern duetos_net_parsers=$(BIN)/libduetos_net_parsers.rlib $< -o $@
 
-$(BIN)/fuzz_net: fuzz_net.cpp $(NET)/stack.cpp $(NET)/firewall.cpp \
+$(BIN)/fuzz_net: fuzz_net.cpp $(NET)/stack.cpp $(NET)/dns_cache.cpp $(NET)/firewall.cpp \
 		$(NET)/socket.cpp $(NET)/tcp.cpp $(NET)/tcp_segment.cpp $(NET)/tcp_timer.cpp \
 		$(NET)/tcp_cubic.cpp $(NET)/tcp_bbr.cpp $(NET)/tcp_sack.cpp $(NET)/ipv6.cpp \
 		host_shim/net_stubs.cpp host_shim/fs_stubs.cpp \

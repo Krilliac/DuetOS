@@ -46,7 +46,8 @@ done
 # Optional: a built tree's ucrtbase.dll must carry the forwarder.
 if [ -n "$build" ] && command -v llvm-readobj >/dev/null 2>&1; then
     dllpath=$(find "$build" -name ucrtbase.dll -path '*ucrtbase/*' 2>/dev/null | head -1)
-    if [ -n "$dllpath" ] && ! llvm-readobj --coff-exports "$dllpath" | grep -q 'ntdll.__C_specific_handler'; then
+    # A string, not a pipe: with pipefail, grep -q leaves early and llvm-readobj's SIGPIPE would look like "missing".
+    if [ -n "$dllpath" ] && ! grep -q 'ntdll.__C_specific_handler' <<<"$(llvm-readobj --coff-exports "$dllpath")"; then
         echo "FAIL: built ucrtbase.dll has no ntdll forwarder for __C_specific_handler"
         fail=1
     fi

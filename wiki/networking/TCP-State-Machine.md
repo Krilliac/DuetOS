@@ -43,16 +43,17 @@ A TCB (transmission control block) holds the per-connection state:
 | `ecn_ok`, `peer_ce_pending`, `sent_cwr`, `ecn_react_seq` | RFC 3168 ECN: negotiation result + CE→ECE echo obligation + one-shot CWR + once-per-window reduction mark. |
 | `srtt_ticks`, `rttvar_ticks`, `rto_ticks`, `retries` | RFC-6298 RTT estimator. |
 | `rtx_deadline`, `timewait_deadline`, `delack_deadline`, `keepalive_deadline` | Timer fields, all in scheduler ticks. |
-| `sndbuf`, `rcvbuf`, `rtx_queue` | Heap-allocated buffers. |
-| `oo_queue` | 8 inline segments of 1460 bytes. |
+| `sndbuf`, `rcvbuf`, `rtx_queue` | Heap-allocated buffers; `rcvbuf_cap` is the size of the receive ring. |
+| `oo_ranges`, `oo_count`, `oo_newest` | Out-of-order runs already stored in `rcvbuf`. |
 | `read_wq`, `write_wq`, `connect_wq`, `accept_wq` | Wait queues for blocking I/O. |
+| `event_seq` | Bumped before every wake of the first three queues; survives reuse of the slot. |
 | `backlog_ring` | Listener-only: queue of accepted children. |
 
-Each TCB slot is more than 11.5 KiB, nearly all of it the inline
-reassembly queue, so the static table is about 3 MiB. The data buffers
-(`sndbuf`, `rcvbuf`, `rtx_queue`) are heap-allocated lazily — a fresh
-TCB without traffic costs nothing beyond its slot. With both buffers
-allocated plus the rtx queue, a full TCB consumes ~88 KiB of heap.
+A TCB slot holds metadata only. The data buffers (`sndbuf`, `rcvbuf`,
+`rtx_queue`) are heap-allocated lazily — a fresh TCB without traffic
+costs nothing beyond its slot. With both buffers at their first size
+plus the rtx queue, a TCB uses about 88 KiB of heap; the receive ring
+can grow to `kRcvBufMaxBytes` (512 KiB).
 
 The table holds `kTcbCap = 256` slots, indexed via a 64-bucket hash
 on `(iface, local_ip, local_port, peer_ip, peer_port)`. Listeners
@@ -87,6 +88,15 @@ SYN_SENT ─SYN+ACK──> ESTABLISHED  <──ACK── ┘
 ```
 
 Simultaneous close: `FIN_WAIT_1` + peer FIN → `CLOSING` → `TIME_WAIT`.
+Simultaneous open: `SYN_SENT` + peer SYN → `SYN_RCVD` → `ESTABLISHED`.
+
+### Handshake acknowledgements
+
+Our SYN is the only thing in flight in `SYN_SENT` and `SYN_RCVD`, so the
+only acceptable acknowledgement is `ack == snd_nxt` (`iss + 1`). Any other
+ACK is answered with `<SEQ=SEG.ACK><CTL=RST>` and the half-open TCB is left
+as it was (RFC 9293 3.10.7.3 and 3.10.7.4). An old duplicate or a blind
+SYN+ACK therefore cannot open the connection.
 
 ### Close, the deferred FIN, and leaving the FIN states
 
@@ -117,6 +127,28 @@ treat `ESTABLISHED` **and** `CLOSE_WAIT` children as acceptable, so a
 peer that sends data and FIN before `accept()` still hands over its
 bytes and then EOF. A queued child found in any other live state is
 reset and dropped when popped, never left holding a slot.
+
+### Blocking connect, send and recv
+
+Blocked callers park on the connection's own wait queue; nothing polls
+per tick. The socket loop takes a `StreamWait` snapshot
+(`RecvWaitSnapshot` / `SendWaitSnapshot`: queue + `event_seq`), makes the
+non-blocking attempt, re-checks its own conditions (socket closed, shut
+down, receive timeout), then calls `StreamWaitPark`. The scheduler
+compares `event_seq` under its lock, so an event that lands between the
+attempt and the park ends the wait at once. `SignalTcb` is the only place
+that wakes these queues: data, FIN, ACK room, reset, TIME_WAIT, slot
+teardown, and (through `WakeStreamWaiters`) a local shutdown or the last
+close of the socket. `event_seq` is never reset, so a reader whose slot was
+freed and handed to another connection wakes, finds its `TcbId` dead and
+returns. One park lasts at most `kStreamParkMaxTicks` (10 s), below the
+hung-task threshold. A killed task gets `Cancelled` and unwinds with
+`-EINTR`. `connect` counts any state from `ESTABLISHED` on as success, so a
+server that answers and closes at once is not reported as a timeout.
+
+Measured with `bench tcp` on an 8 MiB download (QEMU WHPX, user
+networking, release-lab build): 1.7 MiB/s with one-tick sleeps, about
+9 MiB/s with event waits.
 
 ### Loopback listeners and martians
 
@@ -156,15 +188,41 @@ NIC RX ──> NetStackInjectRx ──> Ipv4HandleIncoming
 
 ## Sliding window
 
-The receive window advertised in our ACKs is `kRcvBufBytes -
-rcvbuf_count`, shifted down by `rcv_wscale` (set to 0 in v1 — we
-advertise the full window without scaling). The sender's effective
-window is `min(snd_wnd, cwnd) - in_flight`; `DrainSendBuffer` slices
-data out of `sndbuf` into the rtx queue under this cap.
+The receive window is the free space of the receive ring
+(`rcvbuf_cap - rcvbuf_count`). We offer a shift of 4 on every SYN and
+answer it on a SYN+ACK only to a peer that offered the option; the shift
+applies once both sides have sent it (`rcv_wscale`), and never to the
+window field of a SYN. A peer without the option gets at most 65535
+bytes, unscaled. The right edge never moves back, except for the up to 15
+bytes that the shift rounds away (RFC 7323 2.4); acceptance uses the
+exact window.
 
-Window updates: a ACK that opens room (≥ `mss_send` bytes) past the
-last-advertised window triggers an immediate window-update ACK so
-the peer learns about the open window.
+The ring starts at 32 KiB (`kRcvBufBytes`) and doubles, up to 512 KiB
+(`kRcvBufMaxBytes`; 64 KiB without scaling). Once per round trip
+`RcvGrowthTarget` checks what the reader took: at least half the ring
+means the reader keeps up and the window is the limit. The round trip is
+`srtt_ticks` when our own data gave a sample, else the handshake's. An
+idle or slow reader never grows, so a peer cannot make the ring grow by
+sending alone. All growth together stays under
+`kRcvGrowthBudgetBytes` (8 MiB); beyond it, or when the heap is out, a
+connection keeps the ring it has. The swap copies the bytes in use,
+out-of-order runs included, under `g_tcb_lock` with interrupts off: little
+with a reader that keeps up, 256 KiB at worst on the last doubling, and at
+most four times per connection.
+
+Measured with `bench tcp`, 4 MiB with 50 ms of added delay (QEMU
+`filter-buffer`): 546 to 562 KiB/s with the fixed 32 KiB ring, 1077 to
+1090 KiB/s now. QEMU user networking answers our SYN with an MSS option
+only, so that is the 64 KiB unscaled limit; windows above it are covered
+by the host test `tcp_rwin_scale` alone, not by a live run.
+
+The sender's effective window is `min(snd_wnd, cwnd) - in_flight`;
+`DrainSendBuffer` slices data out of `sndbuf` into the rtx queue under
+this cap.
+
+A read sends a window update when it opened at least one segment and
+either the window the peer knows is below half the ring or the step is at
+least a quarter of it. Smaller steps travel on the next ACK.
 
 ## Retransmit
 
@@ -232,22 +290,27 @@ ECE-echo obligations.
 
 ## Out-of-order reassembly
 
-Each TCB owns an inline `oo_queue[kReassQueueMax = 8]`. When an
-in-order segment arrives at `rcv_nxt`, `DeliverPayload` copies it
-into the rcv ring then loops through `oo_queue` looking for
-segments whose seq has become contiguous, splicing them in. An
-OOO segment past the window or with a duplicate seq is dropped
-silently.
+Out-of-order data goes straight to its final place in the receive ring:
+everything inside the window has a slot there, because the window never
+exceeds the free space. The TCB remembers only the runs, sorted and
+merged, in `oo_ranges[kReassRangesMax = 32]` (8 bytes each), so a peer
+cannot make us allocate by sending gaps. `DeliverPayload` trims a segment
+to the window on both sides, then either records a run or advances
+`rcv_nxt` over the data and every run it reaches. A segment that would
+need a 33rd run is dropped and counted in `reass_drops`.
+
+Out-of-order data, and data that fills a gap, is acknowledged at once
+(RFC 5681 4.2). One lost segment therefore costs one retransmit.
 
 ## Options
 
 | Option | Negotiated on | Honoured by v1? |
 |---|---|---|
 | MSS (RFC 879) | SYN | Yes — caps `mss_send`. Data segments carry at most `mss_send` minus the 12 timestamp bytes when timestamps are on (RFC 6691 / RFC 9293 3.7.1); SACK blocks and the AccECN option shrink to the frame room left, so every frame fits 1514 bytes and a retransmit always fits too. |
-| Window scale (RFC 7323) | SYN | Yes — we advertise wscale=0, accept peer's. |
-| SACK-permitted (RFC 2018) | SYN | Yes — `peer_supports_sack` captured both sides; SACK blocks emitted from the OoO reassembly queue on every ACK that carries OoO state. |
-| SACK (RFC 2018 / RFC 6675) | Any non-SYN ACK | Yes, both directions — RX emits up to 4 blocks per ACK, most-recent-first; TX consumes inbound blocks into the per-segment `sacked` bits + the RFC 6675 hole scoreboard that drives pipe-based fast recovery (see Congestion control below). |
-| Timestamps (RFC 7323) | SYN, every seg | Yes — drives RTT estimation + PAWS. |
+| Window scale (RFC 7323) | SYN | Yes, both directions. We offer shift 4 and use it only when the peer sent the option too (see Sliding window). |
+| SACK-permitted (RFC 2018) | SYN | Yes — `peer_supports_sack` captured both sides; the SYN+ACK carries it only if the SYN did; SACK blocks are emitted from `oo_ranges` on every ACK while a gap exists. |
+| SACK (RFC 2018 / RFC 6675) | Any non-SYN ACK | Yes, both directions — RX emits up to 4 blocks per ACK, the run with the newest segment first; TX consumes inbound blocks into the per-segment `sacked` bits + the RFC 6675 hole scoreboard that drives pipe-based fast recovery (see Congestion control below). |
+| Timestamps (RFC 7323) | SYN, every seg | Yes — drives RTT estimation + PAWS. Settled in the handshake only: the option on a connection that did not negotiate it is ignored, and our SYN+ACK carries it only if the SYN did. `ts_recent` moves only for a segment at or below `rcv_nxt` whose TSval is not older (4.3), so reordered data is not mistaken for an old duplicate. |
 | ECN (RFC 3168) | SYN flag bits + IP TOS | Yes (negotiation **and** data plane) — connector sends SYN with AE+CWR+ECE (AccECN offer); a classic RFC 3168 peer echoes ECE only and the connection falls back to classic ECN; on `ecn_ok` connections data segments leave with ECT(0), an inbound CE mark schedules the ECE echo, and an inbound ECE halves cwnd through the CA hooks + announces CWR. AccECN (RFC 9768) is negotiated and carried too (see the `rfc9768 accecn` self-test). |
 
 The selftest covers the option-encoder/decoder round-trip and
@@ -302,9 +365,11 @@ them one at a time.
   in v1. A follow-up slice adds RFC-4987 SYN cookies.
 - **Persist probes are unbounded for a referenced socket.** RFC 1122
   4.2.2.17 behaviour: only orphaned TCBs are capped (see Close above).
-- **Window-scale advertised as 0.** We accept the peer's shift but
-  advertise 0 ourselves. Bump to 7 once `kRcvBufBytes` grows past
-  64 KiB.
+- **The receive ring never shrinks.** A connection that grew keeps its
+  ring until it is freed; the growth budget bounds the total.
+- **The send buffer is fixed** at `kSndBufBytes` (32 KiB), and at most
+  `kRtxQueueMax` segments are in flight, so uploads stay limited on long
+  paths.
 - **Single global IRQ-save TCB spinlock** (`g_tcb_lock`, lockdep class
   `kLockClassNetTcb`). All public TCP APIs, the segment RX path, the
   periodic timer task, and `tcp::SelfTest()` serialize through this

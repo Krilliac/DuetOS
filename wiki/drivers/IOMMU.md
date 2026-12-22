@@ -69,8 +69,8 @@ report **no** IOMMU — add `-device intel-iommu` to exercise the VT-d path.
 
 ## Build Flags
 
-The enable path is **OFF by default** — a regression in it would brick all
-device DMA at boot. Operators opt in per build:
+The enable path is **ON by default**. `iommu=off` on the kernel command line
+skips it for one boot; `-DDUETOS_IOMMU_ENABLE=OFF` builds without it:
 
 | Flag | Effect | Accessor |
 |------|--------|----------|

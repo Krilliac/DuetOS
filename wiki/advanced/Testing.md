@@ -59,8 +59,9 @@ Examples seen on every healthy boot:
 
 ## Pentest Suite
 
-Adversarial probes that try to break sandbox invariants, run as part
-of boot. See [Attack Simulation](../security/Attack-Simulation.md).
+Adversarial ring-3 probes that try to break sandbox invariants. They run
+on every bare-metal boot and are skipped under a hypervisor, so QEMU and
+CI do not exercise them. See [Attack Simulation](../security/Attack-Simulation.md).
 
 ## Contract & Fuzz Suites
 
@@ -143,8 +144,8 @@ sanitizers; line coverage is a follow-up item.
 - **Pentest probe**: add the probe to `kernel/proc/ring3_smoke.cpp` following
   the existing probe pattern — `jail`, `nx`, `priv`, `badint`,
   `kread`, and `crosspid` are the templates. Each probe runs in
-  ring 3 with `CapSetEmpty`, fires the syscall under test, and
-  records a sandbox-denial event the kernel side asserts on.
+  ring 3 with `CapSetEmpty`. `crosspid` ends in a sandbox-denial kill,
+  the others in a `[task-kill]` line. No test checks that they appear.
 
 ## Related Pages
 

@@ -131,9 +131,9 @@
  *     duplicate-detection table); a 33rd is refused rather than parsed
  *     with an incomplete duplicate check.
  *   - No network I/O in this module (callers supply DER CRLs / OCSP
- *     responses). Partial-scope CRLs (distributionPoint reasons /
- *     cRLIssuer, indirect CRLs) and delta CRLs are not used; such CRLDP
- *     entries are ignored rather than trusted.
+ *     responses). CRLs sharded by distribution point are supported;
+ *     CRLs partitioned by reason, indirect CRLs, nameRelativeToCRLIssuer
+ *     and delta CRLs are not, and never prove a certificate good.
  *   - NSS trust beyond server-auth delegators (email / code-signing bits are
  *     recorded but not consulted) and NSS name-constraint overlays.
  *     RSA-4096 moduli are supported: ModExp reduces the 8192-bit
@@ -363,10 +363,18 @@ RevocationStatus VerifyOcspResponseEx(const u8* cert_der, u32 cert_len, const u8
 
 /// As VerifyCrlForCert, with a clock skew on thisUpdate / nextUpdate and the
 /// CRL's nextUpdate (0 when absent) reported through `out_next_update`
-/// (may be nullptr). Only Good / Revoked / Invalid are returned.
+/// (may be nullptr). Only Good / Revoked / Invalid are returned. `out_reason`
+/// (may be nullptr) receives a static string saying why the answer is Invalid,
+/// else nullptr.
+///
+/// A CRL that covers only part of the issuer's certificates (critical or not,
+/// issuingDistributionPoint) proves Good only when it names a distribution
+/// point of the certificate and its scope fits (RFC 5280 sec. 6.3.3); otherwise,
+/// and for a delta CRL, the answer is Invalid. A listed certificate is Revoked
+/// whatever the scope.
 RevocationStatus VerifyCrlForCertEx(const u8* cert_der, u32 cert_len, const u8* issuer_der, u32 issuer_len,
                                     const u8* crl_der, u32 crl_len, u64 now_unix, u32 clock_skew_sec,
-                                    u64* out_next_update);
+                                    u64* out_next_update, const char** out_reason = nullptr);
 
 /// Bytes in an OCSP cache key.
 inline constexpr u32 kOcspCertIdKeyBytes = 32;

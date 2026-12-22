@@ -2,8 +2,8 @@
 
 > **Audience:** UI / app contributors, theme authors, kernel-app authors
 >
-> **Execution context:** Kernel — compositor runs as a kernel task; widget
-> ops are called from the compositor thread
+> **Execution context:** Kernel — there is no compositor thread; widget
+> ops run under `CompositorLock()`
 >
 > **Maturity:** v0 — windows + buttons + dialogs + taskbar + notify +
 > drag-drop functional; TTF text + accessibility primitives wired
@@ -53,8 +53,8 @@ and the compositor flushes through damage rects.
 
 | File | Purpose |
 |------|---------|
-| [`widget.h`](../../kernel/drivers/video/widget.h) / `.cpp` | Window registry (16 windows max), button registry, Z-order, hit-test, drag handles. `WindowChrome` struct. |
-| `widget.h`/`DesktopCompose()` | The master paint orchestrator — desktop → wallpaper → taskbar → calendar → menus → console → widgets → dialog → tooltips → DnD → cursor. |
+| [`widget.h`](../../kernel/drivers/video/widget.h) / `.cpp` | Window registry (40 windows max), button registry, Z-order, hit-test, drag handles. `WindowChrome` struct. |
+| `widget.h`/`DesktopCompose()` | The master paint orchestrator. The paint order is listed under [Compositor](#compositor-desktopcompose). |
 | [`taskbar.h`](../../kernel/drivers/video/taskbar.h) / `.cpp` | App tabs + clock + tray. |
 | [`tray_flyout.h`](../../kernel/drivers/video/tray_flyout.h) / `.cpp` | System tray expanded panel. |
 | [`netpanel.h`](../../kernel/drivers/video/netpanel.h) / `.cpp` | Tray network indicator. |
@@ -65,7 +65,7 @@ and the compositor flushes through damage rects.
 |------|---------|
 | [`menu.h`](../../kernel/drivers/video/menu.h) / `.cpp` | Context / start menu. |
 | [`dialog.h`](../../kernel/drivers/video/dialog.h) / `.cpp` | Modal dialogs — OK/Cancel, text input. |
-| [`modal_input.h`](../../kernel/drivers/video/modal_input.h) / `.cpp` | Focus + input routing for modal panes. |
+| [`modal_input.h`](../../kernel/drivers/video/modal_input.h) / `.cpp` | Captured-cursor gesture mode for window Move and Size. |
 | [`notify.h`](../../kernel/drivers/video/notify.h) / `.cpp` | Toast notifications with TTL (default 3 sec at 1 Hz compose). |
 | [`scrollbar.h`](../../kernel/drivers/video/scrollbar.h) / `.cpp` | Generic scroll bar widget. |
 | [`dnd.h`](../../kernel/drivers/video/dnd.h) / `.cpp` | Drag-and-drop with per-window drop targets and preview. |
@@ -77,7 +77,7 @@ and the compositor flushes through damage rects.
 
 | File | Purpose |
 |------|---------|
-| [`font8x8.h`](../../kernel/drivers/video/font8x8.h) / `.cpp` | 8×8 bitmap ASCII font (case-folded lowercase → uppercase). |
+| [`font8x8.h`](../../kernel/drivers/video/font8x8.h) / `.cpp` | 8×8 bitmap font: ASCII with real lowercase, plus Latin-1 U+00A0–U+00FF. |
 | [`ttf.h`](../../kernel/drivers/video/ttf.h) / `.cpp` | TrueType parser. |
 | [`ttf_raster.h`](../../kernel/drivers/video/ttf_raster.h) / `.cpp` | TrueType outline rasteriser. |
 | [`chrome_text.h`](../../kernel/drivers/video/chrome_text.h) / `.cpp` | Role- and weight-aware chrome text dispatch. Measurement selects the same regular or bold face as painting so centred labels and title/subtitle anchors use the rendered advance. |
@@ -90,58 +90,65 @@ and the compositor flushes through damage rects.
 
 | File | Purpose |
 |------|---------|
-| [`start_menu_apps.h`](../../kernel/drivers/video/start_menu_apps.h) / `.cpp` | App registry the start menu reads — each entry is `{name, icon, launch_callback}`. |
+| [`start_menu_apps.h`](../../kernel/drivers/video/start_menu_apps.h) / `.cpp` | Scans `/APPS/*.MNF` on the FAT32 root and adds each manifest (name, `target` or `kind` + `path`, `args`) to the Start menu. |
 
 The Start menu itself is documented at
-[Start Menu](../kernel/Start-Menu.md). Kernel apps register themselves
-into this table at init time; the Start menu paints the list.
+[Start Menu](../kernel/Start-Menu.md).
 
 ## Window Chrome
 
-`WindowChrome` is the per-window state:
+`WindowChrome` holds a window's geometry and colours:
 
 ```cpp
 struct WindowChrome {
-    i32       x, y, w, h;
-    u32       border, title_color, client_color, close_btn_color;
-    u8        title_height;
-    bool      visible, active;
-    char      title[64];
-    void*     owner;          // app handle
+    u32 x, y, w, h;
+    u32 colour_border, colour_title, colour_client, colour_close_btn;
+    u32 title_height;
 };
 ```
+
+Visible, active, title and owner state live in the window registry, not
+in `WindowChrome`.
 
 Registry operations:
 
 ```cpp
-WindowHandle WindowRegister(WindowChrome);     // returns opaque ID
-bool         WindowMoveTo(WindowHandle, x, y);
-WindowHandle WindowTopmostAt(x, y);            // hit-test, Z-walk top-down
-void         WindowRaise(WindowHandle);
-WindowResizeEdge WindowPointInResizeEdge(WindowHandle, x, y);  // 8 zones, 4px bands
+WindowHandle WindowRegister(const WindowChrome& chrome, const char* title);
+void         WindowMoveTo(WindowHandle h, u32 x, u32 y);
+WindowHandle WindowTopmostAt(u32 x, u32 y);    // hit-test, Z-walk top-down
+void         WindowRaise(WindowHandle h);
+WindowResizeEdge WindowPointInResizeEdge(WindowHandle h, u32 cx, u32 cy);  // 8 zones
 ```
 
-The 16-window cap is intentional. The desktop is not a tiled window
-manager; it's an everyday workspace. Increase when we have a use case
-for more.
+The registry holds 40 windows (`kMaxWindows`). It was raised from 16
+because the system windows alone overflowed it.
 
 ## Compositor (DesktopCompose)
 
-`DesktopCompose(desktop_rgb, banner)` is the entry point the UI ticker
-calls each tick. Paint order is fixed:
+`DesktopCompose(desktop_rgb, banner)` is the entry point, called under
+`CompositorLock()` whenever a repaint is needed. In desktop mode the
+paint order is:
 
-1. Desktop fill (solid RGB)
-2. Wallpaper (if loaded)
-3. Taskbar (app tabs + tray)
-4. Calendar tray widget (when expanded)
-5. Menu panels (start menu / context menu)
-6. Console (if docked — debug mode)
-7. App windows (Z-order, bottom-up)
-8. Per-window buttons (the widget registry's drawables)
-9. Dialog (modal — drawn over everything else app-side)
-10. Tooltips
-11. Drag-drop preview
-12. Cursor (last — always on top)
+1. Wallpaper
+2. Console
+3. Desktop icons
+4. Desktop gadgets
+5. Windows in Z order
+6. Unowned buttons and banner
+7. Snap preview and popover
+8. Top strip
+9. Taskbar
+10. Start and context menus
+11. Calendar, network, volume and tray flyouts
+12. Quake shell
+13. Notifications
+14. Magnifier
+15. On-screen keyboard
+16. Drag-drop preview
+17. Tooltips
+18. Modal dialog
+19. Caret and caption overlays
+20. Cursor
 
 The order is **fixed**: changing it requires a corresponding update
 to every documented hit-test assumption. The compositor flushes the
@@ -170,26 +177,28 @@ Hit-test precedence: dialog > tooltip > drag-drop preview > cursor >
 widget > taskbar > window. A click that does not hit any chrome is
 delivered to the topmost window as a client-area event.
 
-Keyboard events route through `modal_input.h` — the modal dialog
-gets first-look; if none is showing, the active window's WndProc
-runs.
+The keyboard reader offers a key first to a live modal gesture
+(`modal_input.h`), then to an open dialog, then to the active window.
 
 ## Theming
 
-`theme.h` exposes a small palette per theme:
+`theme.h` defines `struct Theme`, with these fields among others:
 
-- `desktop_rgb` (background)
-- `chrome_border`, `chrome_title_active`, `chrome_title_inactive`,
-  `chrome_client_active`, `chrome_client_inactive`
-- `cursor_primary`, `cursor_secondary`
-- `taskbar_bg`, `taskbar_active_bg`
-- `dialog_bg`, `dialog_button_bg`, `dialog_button_text`
+- `desktop_bg`, `banner_fg`
+- `taskbar_bg`, `taskbar_fg`, `taskbar_accent`, `taskbar_tab_inactive`,
+  `taskbar_border`
+- `window_border`, `window_close`, `role_title[]`, `role_client[]`
+- `console_fg`, `console_bg`
+- `cursor_outline`, `cursor_fill`
+- `title_bar_height`, `taskbar_height`, `title_button_width`,
+  `window_radius`, `font_kind`
 
 A theme change calls back into each window to update its `WindowChrome`
 colours; the next compose pass picks them up.
 
+Themes are compiled in (`theme.cpp`); there is no on-disk theme format.
 See [Duet Theme Spec](../specifications/Duet-Theme-Spec.md) for the
-on-disk theme format (SVG-derived).
+palette and chrome mapping.
 
 ## Text Rendering
 
@@ -198,12 +207,12 @@ Two rasterisers ship side by side:
 - **`font8x8`** — the original bitmap font; one pass through a per-glyph
   bitmap; fastest path; used by the console and the early-boot panel
   before the TTF rasteriser is online.
-- **`ttf_raster`** — TrueType outline rasteriser; used by every chrome
-  caption, menu item, dialog text. Cached glyph atlas per (face, size,
-  style).
+- **`ttf_raster`** — TrueType outline rasteriser; used for chrome
+  captions, menu items and dialog text on the TTF themes. Cached glyph
+  atlas per (face, size, style).
 
-The TTF rasteriser is single-threaded — only the compositor calls it.
-That keeps the cache lock-free.
+The TTF rasteriser has no lock of its own. Chrome text is drawn under
+`CompositorLock()`, which protects the glyph cache.
 
 Small chrome text shares one em-square baseline and one supersample grid
 across the whole run.  Sub-half-pixel round-letter overshoot is snapped to
@@ -216,55 +225,54 @@ and subpixel LCD antialiasing are still outside the current rasteriser.
 `dnd.h` supports per-window drop-target registration:
 
 ```cpp
-DndRegisterDropTarget(WindowHandle, DropAccepts predicate, DropCallback cb);
+void DndRegisterDropTarget(WindowHandle h, DndDropFn cb, u32 accepted_mask);
 
-DndBegin(WindowHandle from, DragItem item);  // starts a drag; preview painted
+// Starts a drag; a preview is painted.
+bool DndBegin(WindowHandle source_hwnd, const DndPayload& payload, u32 grab_x, u32 grab_y);
 ```
 
-The preview is rendered by the compositor after windows, before
-tooltips, so it visually stays "above" everything except the cursor.
+The preview is painted after windows and flyouts, and below tooltips,
+the modal dialog and the cursor.
 
 ## Threading and Locking
 
-- **Compositor runs on a kernel task** that wakes at 60 Hz (configurable).
-- All widget registry mutations happen on that task. Apps never mutate
-  widgets directly — they call into the API which posts a message to
-  the compositor.
-- The framebuffer driver's `FillRect` / `PutPixel` are protected by
-  the compositor's single-thread ownership; there is no internal
-  framebuffer lock.
-- Damage rect accumulation is per-tick; no concurrent writers.
+There is no compositor thread. Whoever changes or paints the UI takes
+`CompositorLock()`: the input readers, `UiTickerTask` (1 Hz
+housekeeping), `WinTimerTickerTask` (every 50 ms, every 10 ms while an
+animation steps) and the `SYS_WIN_*` / `SYS_GDI_*` handlers on the
+calling thread. That lock protects the window registry, framebuffer,
+damage rect and glyph cache. See
+[Compositor, Threading & Locking Model](Compositor.md#threading--locking-model).
 
 ## Capability Gates
 
 The toolkit itself doesn't gate at the API level — it runs in kernel
 context. Userland apps reach it through the Win32 syscall surface
-(`SYS_WINDOW_*`), which carries the user-level cap checks.
+(`SYS_WIN_*`), which carries the user-level cap checks.
 
 ## Known Limits / GAPs
 
-- **16-window cap.** Increase when the workload demands it.
+- **40-window cap** (`kMaxWindows`).
 - **No GPU-accelerated chrome.** Every pixel comes from the CPU
   through framebuffer writes. Once Vulkan ICD ships real submission,
   the compositor will optionally route through `vkCmdClearColorImage`
   + a small textured-quad pipeline.
 - **No multi-monitor.** Single scanout.
-- **No window animation framework.** Window moves are direct, not
-  tweened.
+- **Interactive window drags are not tweened.** Minimise, maximise,
+  restore and snap are (`WindowAnimate`).
 - **TTF rasteriser is grayscale-AA only.** Baseline grid fitting is present,
   but there is no TrueType bytecode interpreter or subpixel LCD AA yet.
-- **Drag-and-drop within-process only.** Cross-process drag via
-  clipboard payloads is on the Roadmap.
+- **Drag-and-drop within-process only.** There is no cross-process drag.
 
 ## Related Pages
 
-- [Start Menu](../kernel/Start-Menu.md) — app registration
+- [Start Menu](../kernel/Start-Menu.md) — app manifests
 - [Kernel Apps](../kernel/Kernel-Apps.md) — consumers
 - [Compositor and Window Manager](Compositor.md) — broader window
   manager story (this page is the toolkit; Compositor is the WM)
 - [DirectX](DirectX.md) / [Vulkan ICD](Vulkan-ICD.md) — for the GPU
   acceleration story
 - [Duet Theme Spec](../specifications/Duet-Theme-Spec.md) — theme
-  on-disk format
+  palette and chrome mapping
 - [Driver Overview](../drivers/Driver-Overview.md) — input + framebuffer
   drivers

@@ -2,24 +2,28 @@
 
 > **Audience:** Kernel hackers, ELF/Linux thunk authors
 >
-> **Execution context:** Userland (Linux ELF) -> `syscall` -> translation -> int 0x80
+> **Execution context:** Userland (Linux ELF) -> `syscall` -> `LinuxSyscallDispatch` -> kernel APIs
 >
-> **Maturity:** active — ~360 effective syscalls; Linux ELF spawn runs every boot
+> **Maturity:** active — ~360 effective syscalls; the Linux ELF self-tests do not run on a default QEMU boot
 
 ## Overview
 
 `kernel/subsystems/linux/` is a **guest ABI translator** — the same
 shape as `kernel/subsystems/win32/`. A second entry ABI into the
 DuetOS kernel so a Linux ELF binary can issue `syscall` and have it
-hit a DuetOS syscall after going through the translation unit at
-`kernel/subsystems/translation/`.
+served by DuetOS kernel APIs. Linux numbers are not remapped to native
+numbers, and no second `int 0x80` is issued.
 
 ```
 [ Linux ELF binary ]
-        |  syscall  (NR in rax, args in rdi/rsi/rdx/r10/r8/r9)
-[ NT-shape translation layer ]    kernel/subsystems/translation/
-        |  args & NR remapped
-[ Native DuetOS syscall ]          int 0x80, kCap-gated
+        |  SYSCALL (NR in rax, args in rdi/rsi/rdx/r10/r8/r9)
+[ syscall_entry.S ]
+        |
+[ LinuxSyscallDispatch ]          switch on the Linux number
+        |
+[ Do<Name> handler ]              capability check in the handler
+        |
+[ mm / sched / fs / net kernel APIs ]
 ```
 
 ## Why a Translator and Not a Linux Kernel
@@ -31,21 +35,23 @@ same registry. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 
 ## Status
 
-The translator is **live and exercised every boot**. The
-auto-generated coverage header
-[`linux_syscall_table_generated.h:8-13`](../../kernel/subsystems/linux/linux_syscall_table_generated.h)
-records 374 x86_64 syscalls in the source CSV, 267 with a `Do<Name>`
-body, 93 dispatched inline — **360 effective (96% effective
+The auto-generated coverage header
+[`linux_syscall_table_generated.h:7-15`](../../kernel/subsystems/linux/linux_syscall_table_generated.h)
+records 374 x86_64 syscalls in the source CSV, 269 with a `Do<Name>`
+body, 91 dispatched inline — **360 effective (96% effective
 coverage)**. Handlers are split across 22 `syscall_*.cpp` TUs.
 
-Linux ELF spawn is not a sketch: `ring3_smoke.cpp` calls
-`SpawnElfLinux` on every boot to launch the `linux-elf-smoke`,
-`synxtest`, `synfs`, `synet`, and `synfull` self-test binaries
-(ring3_smoke.cpp:777, :801, :824, :846, :877). Real signal delivery
-is wired — `LinuxSignalCheckAndDeliver` (signal_deliver.h:51) walks
-the pending set on the way back to user mode and
-`LinuxSignalRestoreFrame` (signal_deliver.h:56) restores the trap
-frame on `rt_sigreturn`. A `SIG_DFL` signal whose default action is fatal terminates the thread group at send time only when the target does not block it (`SIGKILL` always). A blocked one stays pending for `sigwait` / `signalfd`, and the return path applies the default action if it is unblocked while still pending (`LinuxClassifyUnblockedSignal`, `linux_exit_work.h`). The return path, `signalfd` and `rt_sigtimedwait` share one claim primitive (`LinuxClaimSignal`, thread set first).
+Linux ELF spawn is not a sketch: the self-test spawners in
+`kernel/subsystems/linux/ring3_smoke.cpp` (`SpawnSynxTestElf`,
+`SpawnSynfsElf`, `SpawnSynetElf`, `SpawnSynfullElf` and
+`SpawnRing3LinuxElfSmoke`) call `SpawnElfLinux`. `synxtest`, `synfs`,
+`synet` and `synfull` run with `smoke=linux` (for example
+`DUETOS_SMOKE_PROFILE=linux tools/qemu/run.sh`) or on bare metal with no
+smoke profile; `linux-elf-smoke` runs only in the bare-metal case. A
+default QEMU boot starts none of them. Real signal delivery is wired —
+`LinuxSignalCheckAndDeliver` walks the pending set on the way back to
+user mode and `LinuxSignalRestoreFrame` restores the trap frame on
+`rt_sigreturn`. A `SIG_DFL` signal whose default action is fatal terminates the thread group at send time only when the target does not block it (`SIGKILL` always). A blocked one stays pending for `sigwait` / `signalfd`, and the return path applies the default action if it is unblocked while still pending (`LinuxClassifyUnblockedSignal`, `linux_exit_work.h`). The return path, `signalfd` and `rt_sigtimedwait` share one claim primitive (`LinuxClaimSignal`, thread set first).
 
 See
 [Linux Networking Port Opportunities](../advanced/Linux-Networking-Port-Opportunities.md)
@@ -67,9 +73,9 @@ delivering thread, not from an IRQ handler.
 ## Capability / Privilege Surface
 
 The Linux thunks do **not** carry their own privilege model. Every
-effect a Linux binary can have on the system goes through a
-cap-gated native DuetOS syscall — file writes through `kCapFsWrite`,
-thread creation through `kCapSpawnThread`, and so on. Linux
+effect a Linux binary can have on the system goes through the same
+kernel capability checks, made by each handler — file writes against
+`kCapFsWrite`, thread creation against `kCapSpawnThread`, and so on. Linux
 credential calls are honest facades over a single modelled identity
 (uid = gid = 0, no Linux capability bits): `setuid` / `setgid` /
 `setre*id` / `setres*id` succeed only when the request changes nothing
@@ -151,20 +157,15 @@ syscall table:
 | io_uring | [`extra_syscalls.cpp`](../../kernel/subsystems/linux/extra_syscalls.cpp) → [`fs/io_uring.cpp`](../../kernel/fs/io_uring.cpp), engine in [`fs/io_uring_engine.h`](../../kernel/fs/io_uring_engine.h) | `io_uring_setup` / `io_uring_enter` / `io_uring_register` (425-427); contract below. |
 | pidfd / splice | [`pidfd_splice.cpp`](../../kernel/subsystems/linux/pidfd_splice.cpp) | `pidfd_open` / `pidfd_send_signal` / `pidfd_getfd` plus `splice` / `tee` / `vmsplice`. |
 
-**A pidfd is a weak, pid-keyed reference.** The fd carries nothing but
-the target pid; no `ProcessRetain` is taken. A strong Process reference
-held by an fd is an unbreakable cycle, because process teardown is what
-drains the fd table — `ipc::HandleTableDrain` runs *inside*
-`ProcessRelease`'s refcount-zero body, so `pidfd_open(getpid())` would
-pin the caller forever (leaking its whole address space, its bound
-sockets, and its exit status, which hangs the parent's `wait4`). Two
-processes `pidfd_open`ing each other cycle the same way, so refusing
-self-pidfds would not fix it. Weak is unambiguous because pids are
-monotonic and never reused. Consumers re-resolve through
-`sched::SchedFindProcessByPid` and take a *transient* retain around
-each use. `SchedFindProcessByPid` walks the global all-tasks registry,
-so a target parked in a blocking syscall resolves — without that,
-`pidfd_send_signal` returned `-ESRCH` to a live process.
+**A pidfd holds the process, not its number.** The fd's `KFile` owns one
+strong `Process` reference; `dup` and `fork` share that open-file
+description, so the reference is counted once. No pidfd operation looks a
+pid up again, so a reused or ended pid cannot redirect a signal. This makes
+no reference cycle: the fd table is drained by
+`TeardownProcessRuntimeResources` when the last task exits, before and
+independent of the final `Process` reference, so `pidfd_open(getpid())` or
+two processes that open each other release their resources normally. What
+stays until the last pidfd closes is the small exited header.
 
 **`pidfd_getfd` copies fds through `core::LinuxFdCopyAcrossProcesses`**,
 the same helper `fork` inheritance uses — never a raw slot copy.
@@ -254,9 +255,16 @@ Every Linux ELF process gets a one-page vDSO blob mapped at a
 fixed VA (`0x50000000` today) at spawn time, painted from
 `kernel/subsystems/linux/vdso/vdso.S`. Current exports:
 
-| Offset | Symbol | Purpose |
-|-------:|--------|---------|
-| `0x00` | `__kernel_rt_sigreturn` | Trampoline that issues Linux SYS_rt_sigreturn (nr 15). Used by `LinuxSignalCheckAndDeliver` when the caller's `sigaction` omitted `SA_RESTORER` — same fallback path real Linux takes when libc didn't supply its own restorer. |
+- `__kernel_rt_sigreturn` — trampoline that issues Linux
+  SYS_rt_sigreturn (nr 15). Used by `LinuxSignalCheckAndDeliver` when the
+  caller's `sigaction` omitted `SA_RESTORER`, the same fallback real
+  Linux takes when libc didn't supply its own restorer.
+- `__vdso_clock_gettime`
+- `__vdso_gettimeofday`
+- `__vdso_time`
+- `__vdso_getcpu`
+
+The blob is an ELF image; symbol offsets come from generated constants.
 
 `Process::linux_vdso_base` / `linux_vdso_rt_sigreturn_va` hold
 the per-process VA. PE / native processes leave them zero (the
@@ -295,15 +303,16 @@ on every wake and is not affected.
 
 - **No DLL preload set.** Linux ELFs use `glibc` / `musl` statically
   linked, or a small set of `.so`s the loader maps on demand.
-- **`syscall` instruction**, not `int 0x80`. The translation layer
-  uses a SYSCALL/SYSRET entry path; arg ordering is the same SysV
+- **`syscall` instruction**, not `int 0x80`. Linux binaries use a
+  SYSCALL/SYSRET entry path; arg ordering is the same SysV
   convention, but the syscall *numbers* are Linux's, not ours.
-- **Linux number -> DuetOS syscall mapping** is an explicit table
-  in `kernel/subsystems/translation/`.
+- **Linux syscall numbers** are dispatched by the switch in
+  `kernel/subsystems/linux/syscall.cpp`. They are not mapped to native
+  DuetOS syscall numbers.
 
 ## What Will Run
 
-Static-linked simple Linux binaries run today — the per-boot
+Static-linked simple Linux binaries run today — the
 `synfull`-class self-tests are exactly this shape. Dynamic binaries: the
 kernel honours `PT_INTERP` and maps the interpreter (see
 "Dynamic linking" in the limits list below).
@@ -346,9 +355,9 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   (100 ms); a masked GETEVENTS wait reports `-EINTR` before submitting when a
   sibling thread already holds the process's saved-mask slot.
 
-- **Mount-aware file routing** — `syscall_file.cpp:104` carries a
-  `GAP:` marker: regular file opens still default to FAT32 volume 0,
-  while Wave 22 wired `/dev/ptmx` + `/dev/pts/<N>` PTY syscalls
+- **Mount-aware file routing** — `DoOpenat` tries the virtual files,
+  the VFS mounts and ramfs first; FAT32 volume 0 is the last fallback.
+  Wave 22 wired `/dev/ptmx` + `/dev/pts/<N>` PTY syscalls
   (`kernel/subsystems/linux/devpts_linux.{h,cpp}`,
   `[devpts-linux-selftest] PASS`, `tests/host/test_linux_devpts_wave22.cpp`)
   and `/sys/fs/cgroup` v2 pseudo-FS + Linux `SCHED_FIFO`/`SCHED_RR`
@@ -429,11 +438,7 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   (`LinuxVforkRelease` called from exec commit in `syscall.cpp` and
   authoritative exit in `process.cpp`, with `SchedFindProcessByPidRetained` as
   fallback). GAP: the vfork child still uses a COW copy rather than shared
-  memory (glibc `posix_spawn` exec-errno handoff reads 0). Pre-existing `mm`
-  defect found by `lx-vfork`: `mm::CopyToUser` (`kernel/mm/paging.cpp:872`)
-  checks `kPageWritable` without resolving `kPageUserCow`, so a raw syscall
-  writing to an untouched post-fork CoW stack/BSS page returns `-EFAULT` until
-  ring 3 writes that page (outside L10b ownership). `membarrier(2)`
+  memory (glibc `posix_spawn` exec-errno handoff reads 0). `membarrier(2)`
   supports `QUERY` (mask `25`), `GLOBAL`, `REGISTER_PRIVATE_EXPEDITED`, and
   `PRIVATE_EXPEDITED` (`-EPERM` unless registered; registration is inherited
   across `fork` and reset on `exec`); other commands return `-EINVAL`. The
