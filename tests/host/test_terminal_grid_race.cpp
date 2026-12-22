@@ -1,8 +1,9 @@
 // Terminal cell grid versus a concurrent resize. The keyboard thread submits a
 // shell line without the compositor lock, so shell output runs through the
 // session's VT parser while a compose resizes the same grid. Checked with the
-// real terminal.cpp: a resize cannot land inside a feed, and a cell address
-// outside the grid never leaves the array.
+// real terminal.cpp: a resize cannot land inside a feed, neither a console
+// resize nor the one a compose does, and a cell address outside the grid never
+// leaves the array.
 #include "host_test_helper.h"
 
 #include "crypto_host_shims.h"
@@ -70,6 +71,23 @@ template <class Bool> void Paint(SessionState& s, u32 cw, u32 ch, Bool tweening)
         PaintUntold<>(s, cw, ch);
 }
 
+// Calls `resize` while a feed is half way through its buffer. The feed must see
+// one row count from start to end.
+template <class Resize> void ResizeDuringAFeed(SessionState& s, const char* who, Resize resize)
+{
+    g_stage.store(0);
+    g_real_print = s.parser.cb.print;
+    s.parser.cb.print = &PausingPrint;
+    std::thread feeder([] { TerminalFeedBytes(reinterpret_cast<const u8*>("x"), 1); });
+    while (g_stage.load() == 0)
+        std::this_thread::yield();
+    resize();
+    g_stage.store(2);
+    feeder.join();
+    s.parser.cb.print = g_real_print;
+    std::printf("%s: rows seen by one feed: %u then %u\n", who, g_rows_before, g_rows_after);
+}
+
 bool InGrid(const SessionState& s, const Cell& c)
 {
     const auto at = reinterpret_cast<uintptr_t>(&c);
@@ -87,19 +105,18 @@ int main()
     EXPECT_TRUE(TerminalResizeSession(sid, 80, 30, 0, 0));
 
     // A resize that arrives during a feed waits for the feed.
-    g_real_print = s.parser.cb.print;
-    s.parser.cb.print = &PausingPrint;
-    std::thread feeder([] { TerminalFeedBytes(reinterpret_cast<const u8*>("x"), 1); });
-    while (g_stage.load() == 0)
-        std::this_thread::yield();
-    EXPECT_TRUE(TerminalResizeSession(sid, 10, 2, 0, 0));
-    g_stage.store(2);
-    feeder.join();
-    s.parser.cb.print = g_real_print;
-    std::printf("rows seen by one feed: %u then %u\n", g_rows_before, g_rows_after);
+    ResizeDuringAFeed(s, "console resize", [&] { EXPECT_TRUE(TerminalResizeSession(sid, 10, 2, 0, 0)); });
     EXPECT_TRUE(g_rows_before == 30);
     EXPECT_TRUE(g_rows_after == 30);
     EXPECT_TRUE(s.rows == 2);
+
+    // The same for a compose that finds the window too small for one cell,
+    // which empties the grid without going through TerminalResizeSession.
+    EXPECT_TRUE(TerminalResizeSession(sid, 80, 30, 0, 0));
+    ResizeDuringAFeed(s, "compose resize", [&] { Paint(s, 4, 4, false); });
+    EXPECT_TRUE(g_rows_before == 30);
+    EXPECT_TRUE(g_rows_after == 30);
+    EXPECT_TRUE(s.cols == 0 && s.rows == 0);
 
     // The frames of a minimise tween are not resizes: the cursor and the size a
     // program was told stay put, and the next real size counts again.
@@ -151,8 +168,25 @@ int main()
             while (!stop.load())
                 TerminalFeedBytes(reinterpret_cast<const u8*>(text), sizeof(text) - 1);
         });
+    // Console and compose resizes in turn; the last one leaves a 3 x 1 grid.
     for (u32 i = 0; i < 4000; ++i)
-        EXPECT_TRUE(TerminalResizeSession(sid, (i % 2) ? 3 : kMaxCols, (i % 2) ? 1 : kMaxRows, 0, 0));
+    {
+        switch (i % 4)
+        {
+        case 0:
+            Paint(s, 2 * kPad + kMaxCols * kCellW, 2 * kPad + kMaxRows * kCellH, false);
+            break;
+        case 1:
+            Paint(s, 4, 4, false);
+            break;
+        case 2:
+            EXPECT_TRUE(TerminalResizeSession(sid, kMaxCols, kMaxRows, 0, 0));
+            break;
+        default:
+            EXPECT_TRUE(TerminalResizeSession(sid, 3, 1, 0, 0));
+            break;
+        }
+    }
     stop.store(true);
     writer.join();
     EXPECT_TRUE(s.cur_x < s.cols && s.cur_y < s.rows);
