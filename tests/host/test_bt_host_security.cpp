@@ -44,6 +44,7 @@ duetos::drivers::input::MousePacket g_mouse_last{};
 u32 g_mouse_packets = 0u;
 std::atomic<u32> g_bdaddr_sentinel_logs{0u};
 std::string g_bdaddr_sentinel_transport;
+std::string g_pairing_prompt; // the last log line that shows a code
 
 const char* LowerMap()
 {
@@ -94,7 +95,14 @@ void SchedSleepTicks(u64) {}
 
 namespace duetos::core
 {
-void Log(LogLevel, const char*, const char*, const char*, u32) {}
+void Log(LogLevel, const char*, const char* message, const char*, u32)
+{
+    if (message != nullptr && std::strstr(message, "pairing code matches") != nullptr)
+    {
+        std::lock_guard<std::mutex> lk(g_log_mu);
+        g_pairing_prompt = message;
+    }
+}
 void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
 void LogWithString(LogLevel, const char*, const char* message, const char*, const char* value_str, const char*, u32)
 {
@@ -442,7 +450,10 @@ std::vector<std::vector<u8>> ExtractSmpPdus(FakeTransport& t, usize* cursor)
 
 // Complete LE Secure Connections Just Works pairing with user confirmation so
 // `handle` becomes Paired + HID-authorized through the REAL bt_host + SMP code.
-void PairAndAuthorizeLink(FakeTransport& t, u16 handle, const u8 local_bd[6], const u8 peer_bd[6])
+// `compare_codes`: a peer with a display and yes/no keys; stops when both sides
+// show the six digits.
+void PairAndAuthorizeLink(FakeTransport& t, u16 handle, const u8 local_bd[6], const u8 peer_bd[6],
+                          bool compare_codes = false)
 {
     // 1. Deliver LE Connection Complete (role=0 central, peer_type=0 public).
     std::vector<u8> conn = {kEvtLeMetaEvent,
@@ -483,10 +494,16 @@ void PairAndAuthorizeLink(FakeTransport& t, u16 handle, const u8 local_bd[6], co
                   16u,
                   0x00u,
                   0x00u};
+    if (compare_codes)
+    {
+        pres[1] = kSmpIoDisplayYesNo;
+        pres[3] |= kSmpAuthMitm;
+    }
     t.EmitL2cap(handle, kL2capCidSmp, std::vector<u8>(pres, pres + 7u));
 
     // 2.5. User approves Just Works pairing (`bt confirm <handle> yes`) before SMP sends Public Key.
-    EXPECT_TRUE(BtHostConfirm(handle, true));
+    if (!compare_codes)
+        EXPECT_TRUE(BtHostConfirm(handle, true));
 
     // 3. Receive initiator Public Key, reply with responder Public Key + Confirm Cb.
     pdus = ExtractSmpPdus(t, &acl_cursor);
@@ -532,6 +549,8 @@ void PairAndAuthorizeLink(FakeTransport& t, u16 handle, const u8 local_bd[6], co
     nb_pdu[0] = kSmpPairingRandom;
     SmpReverse(nb_pdu.data() + 1u, nb, 16u);
     t.EmitL2cap(handle, kL2capCidSmp, nb_pdu);
+    if (compare_codes)
+        return;
 
     // 5. Receive Ea, reply with Eb.
     pdus = ExtractSmpPdus(t, &acl_cursor);
@@ -1059,9 +1078,10 @@ void TestHeldMouseButtonIsReleased()
                       0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06, 0xC0, 0xC0};
     EXPECT_TRUE(BtHostAttach(t.Make()));
     t.AckQueuedCommands(bd);
-    for (u32 round = 0u; round < 2u; ++round)
+    for (u32 round = 0u; round < 3u; ++round)
     {
-        const bool held = round == 0u;
+        const bool held = round != 1u;
+        const bool forced = round == 2u; // we end the link: released then, not when it is gone
         const u16 h = static_cast<u16>(0x0049u + round);
         const u8 addr[6] = {static_cast<u8>(peer[0] + round), peer[1], peer[2], peer[3], peer[4], peer[5]};
         PairAndAuthorizeLink(t, h, bd, addr);
@@ -1077,6 +1097,11 @@ void TestHeldMouseButtonIsReleased()
         EXPECT_EQ(g_mouse_last.buttons, static_cast<u8>(1u));
         if (!held)
             (void)BtHidDeliverAttSdu(h, release, sizeof(release), false);
+        if (forced)
+        {
+            EXPECT_TRUE(BtHostDisconnect(h));
+            EXPECT_EQ(g_mouse_packets, static_cast<u32>(2u));
+        }
         EmitDisconnection(t, h, 0x08u);                   // supervision timeout
         EXPECT_EQ(g_mouse_packets, static_cast<u32>(2u)); // the release, sent exactly once
         EXPECT_EQ(g_mouse_last.buttons, static_cast<u8>(0u));
@@ -1281,6 +1306,9 @@ void TestConnectionParameterUpdate()
     EXPECT_TRUE(ask({0x12u, 0x01u, 0x08u, 0x00u, 0x0Cu, 0x00u, 0x09u, 0x00u, 0x00u, 0x00u, 0x2Cu, 0x01u}) == refused);
     EXPECT_TRUE(ask({0x12u, 0x01u, 0x08u, 0x00u, 0x05u, 0x00u, 0x09u, 0x00u, 0x00u, 0x00u, 0x2Cu, 0x01u}) == refused);
     EXPECT_TRUE(ask({0x12u, 0x01u, 0x08u, 0x00u, 0x06u, 0x00u, 0x06u, 0x00u, 0xF4u, 0x01u, 0x80u, 0x0Cu}) == refused);
+    // Not eight bytes long: Command Reject, not silence.
+    const std::vector<u8> not_understood = {0x01u, 0x01u, 0x02u, 0x00u, 0x00u, 0x00u};
+    EXPECT_TRUE(ask({0x12u, 0x01u, 0x02u, 0x00u, 0x09u, 0x00u}) == not_understood);
     t.AckQueuedCommands(bd);
     EXPECT_TRUE(CmdsWithOpcode(t, kOpConnUpdate).empty());
 
@@ -1585,6 +1613,194 @@ void TestUnansweredScanIsStopped()
     BtHostDetach(t.Make());
 }
 
+usize Disconnects(FakeTransport& t, usize from, u16 handle)
+{
+    usize n = 0u;
+    for (const auto& c : CmdsWithOpcode(t, HciOpcode(kOgfLinkControl, kOcfDisconnect), from))
+        n += (c.size() >= 6u && (c[3] | (c[4] << 8u)) == handle) ? 1u : 0u;
+    return n;
+}
+
+// A disconnect that did not reach the controller, or whose answer was lost, is
+// sent again until the link is gone.
+void TestFailedDisconnectIsSentAgain()
+{
+    const u8 bd[6] = {0x4Bu, 0x42u, 0x43u, 0x44u, 0x45u, 0x46u};
+    const LeAddress peer{0u, {0x41u, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u}};
+    const u16 h = 0x0070u;
+    constexpr u16 kOpDisconnect = HciOpcode(kOgfLinkControl, kOcfDisconnect);
+    enum class Failure
+    {
+        TransportRefused,
+        AnswerLost,
+        ControllerError,
+    };
+    for (const Failure f : {Failure::TransportRefused, Failure::AnswerLost, Failure::ControllerError})
+    {
+        FakeTransport t;
+        EXPECT_TRUE(BtHostAttach(t.Make()));
+        t.AckQueuedCommands(bd);
+        PairAndAuthorizeLink(t, h, bd, peer.addr);
+        t.AckQueuedCommands(bd);
+        usize mark = CmdMark(t);
+        t.refuse_cmds = f == Failure::TransportRefused;
+        EXPECT_TRUE(BtHostDisconnect(h));
+        t.refuse_cmds = false;
+        EXPECT_EQ(Disconnects(t, mark, h), static_cast<usize>(f == Failure::TransportRefused ? 0u : 1u));
+        if (f == Failure::AnswerLost)
+        {
+            AdvanceMs(2500u); // the command watchdog gives up on it
+            Nudge(t);
+        }
+        else if (f == Failure::ControllerError)
+        {
+            EmitCommandStatus(t, 0x1Fu, kOpDisconnect);
+        }
+        mark = CmdMark(t);
+        for (u32 i = 0u; i < 5u; ++i)
+            Nudge(t);
+        EXPECT_EQ(Disconnects(t, mark, h), static_cast<usize>(0u)); // not on every event
+        AdvanceMs(3000u);
+        Nudge(t);
+        EXPECT_EQ(Disconnects(t, mark, h), static_cast<usize>(1u));
+        EmitCommandStatus(t, 0x00u, kOpDisconnect);
+        AdvanceMs(3000u);
+        Nudge(t);
+        EXPECT_EQ(Disconnects(t, mark, h), static_cast<usize>(1u)); // under way: only its end is missing
+        EmitDisconnection(t, h, 0x16u);
+        AdvanceMs(60000u);
+        Nudge(t);
+        EXPECT_EQ(Disconnects(t, mark, h), static_cast<usize>(1u));
+        EXPECT_EQ(BtHostStatsRead().le_links, static_cast<u32>(0u));
+        EXPECT_TRUE(BtHostConnect(peer));
+        BtHostDetach(t.Make());
+    }
+
+    // A link too many has no entry in any table, and has to go all the same.
+    FakeTransport t;
+    EXPECT_TRUE(BtHostAttach(t.Make()));
+    t.AckQueuedCommands(bd);
+    for (u16 i = 0u; i <= kLeMaxConnections; ++i)
+    {
+        t.refuse_cmds = i == kLeMaxConnections;
+        EmitConnectionComplete(t, 0x00u, static_cast<u16>(0x0080u + i),
+                               LeAddress{0u, {static_cast<u8>(i), 0x32u, 0x33u, 0x34u, 0x35u, 0x36u}});
+    }
+    t.refuse_cmds = false;
+    const u16 extra = static_cast<u16>(0x0080u + kLeMaxConnections);
+    const usize mark = CmdMark(t);
+    AdvanceMs(3000u);
+    Nudge(t);
+    EXPECT_EQ(Disconnects(t, mark, extra), static_cast<usize>(1u));
+    EmitCommandStatus(t, 0x00u, kOpDisconnect);
+    EmitDisconnection(t, extra, 0x16u);
+    AdvanceMs(3000u);
+    Nudge(t);
+    EXPECT_EQ(Disconnects(t, mark, extra), static_cast<usize>(1u));
+    EXPECT_EQ(BtHostStatsRead().le_links, static_cast<u32>(kLeMaxConnections));
+    BtHostDetach(t.Make());
+}
+
+usize ScanStops(FakeTransport& t, usize from)
+{
+    return CmdsWithOpcode(t, kOpScanEnable, from).size() - ScanStarts(t, from);
+}
+
+// A scan stop that failed leaves the controller scanning: stop it again. When
+// the controller says "disallowed", no scan runs.
+void TestFailedScanStopIsSentAgain()
+{
+    const u8 bd[6] = {0x4Cu, 0x42u, 0x43u, 0x44u, 0x45u, 0x46u};
+    enum class Failure
+    {
+        TransportRefused,
+        AnswerLost,
+        Disallowed,
+    };
+    for (const Failure f : {Failure::TransportRefused, Failure::AnswerLost, Failure::Disallowed})
+    {
+        FakeTransport t;
+        EXPECT_TRUE(BtHostAttach(t.Make()));
+        t.AckQueuedCommands(bd);
+        usize mark = CmdMark(t);
+        EXPECT_TRUE(BtHostStartDiscovery());
+        AckFrom(t, mark);
+        EXPECT_EQ(ScanStarts(t, mark), static_cast<usize>(1u));
+
+        mark = CmdMark(t);
+        t.refuse_cmds = f == Failure::TransportRefused;
+        AdvanceMs(kBtHostDiscoveryMs + 1000u);
+        Nudge(t);
+        t.refuse_cmds = false;
+        EXPECT_EQ(ScanStops(t, mark), static_cast<usize>(f == Failure::TransportRefused ? 0u : 1u));
+        if (f == Failure::AnswerLost)
+        {
+            AdvanceMs(2500u); // the command watchdog gives up on it
+            Nudge(t);
+        }
+        else if (f == Failure::Disallowed)
+        {
+            t.EmitEvent({kEvtCommandComplete, 4u, 1u, static_cast<u8>(kOpScanEnable & 0xFFu),
+                         static_cast<u8>(kOpScanEnable >> 8u), 0x0Cu});
+        }
+        mark = CmdMark(t);
+        for (u32 i = 0u; i < 5u; ++i)
+            Nudge(t);
+        EXPECT_EQ(ScanStops(t, mark), static_cast<usize>(0u)); // not on every event
+        for (u32 i = 0u; i < 5u; ++i)
+        {
+            const usize from = CmdMark(t);
+            AdvanceMs(3000u);
+            Nudge(t);
+            AckFrom(t, from);
+        }
+        EXPECT_EQ(ScanStops(t, mark), static_cast<usize>(f == Failure::Disallowed ? 0u : 1u));
+        EXPECT_EQ(ScanStarts(t, mark), static_cast<usize>(0u));
+        BtHostDetach(t.Make());
+    }
+}
+
+// The key-up report of a link we end is not taken any more, so the key goes up
+// when the link loses its trust, not when the link is gone.
+void TestHeldKeyIsReleasedWhenWeDisconnect()
+{
+    const u8 bd[6] = {0x4Du, 0x42u, 0x43u, 0x44u, 0x45u, 0x46u};
+    const LeAddress peer{0u, {0x42u, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u}};
+    const u8 held[11] = {kAttHandleValueNotification, 0x10u, 0x00u, 0x00u, 0x00u, 0x04u};
+    FakeTransport t;
+    EXPECT_TRUE(BtHostAttach(t.Make()));
+    t.AckQueuedCommands(bd);
+    PairAndAuthorizeLink(t, 0x0072u, bd, peer.addr);
+    EXPECT_TRUE(BtHidRegisterLeKeyboard(0x0072u, 0x0010u).has_value());
+    const u32 before = g_kbd_events.load();
+    (void)BtHidDeliverAttSdu(0x0072u, held, sizeof(held), false);
+    EXPECT_EQ(g_kbd_events.load(), before + 1u);
+    EXPECT_TRUE(BtHostDisconnect(0x0072u));
+    EXPECT_EQ(g_kbd_events.load(), before + 2u);
+    (void)BtHidDeliverAttSdu(0x0072u, held, sizeof(held), false);
+    EmitDisconnection(t, 0x0072u, 0x16u);
+    EXPECT_EQ(g_kbd_events.load(), before + 2u);
+    BtHostDetach(t.Make());
+}
+
+// The user compares the logged code with the one on the device.
+void TestPairingPromptIsComplete()
+{
+    const u8 bd[6] = {0x4Eu, 0x42u, 0x43u, 0x44u, 0x45u, 0x46u};
+    const LeAddress peer{0u, {0x43u, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u}};
+    FakeTransport t;
+    EXPECT_TRUE(BtHostAttach(t.Make()));
+    t.AckQueuedCommands(bd);
+    PairAndAuthorizeLink(t, 0x0073u, bd, peer.addr, /*compare_codes=*/true);
+    BtHostKnownDevice d{};
+    EXPECT_EQ(BtHostKnownSnapshot(&d, 1u), static_cast<u32>(1u));
+    EXPECT_TRUE(d.waiting == BtHostWaiting::CompareCode);
+    std::string code = std::to_string(d.code % 1000000u);
+    code.insert(0u, 6u - code.size(), '0');
+    EXPECT_TRUE(g_pairing_prompt == "confirm pairing code matches the device (`bt confirm <handle> yes|no`): " + code);
+    BtHostDetach(t.Make());
+}
+
 } // namespace
 
 int main()
@@ -1606,6 +1822,10 @@ int main()
     TestUserConnectBeatsReconnect();
     TestRefusedConnectEndsAtOnce();
     TestUnansweredScanIsStopped();
+    TestFailedDisconnectIsSentAgain();
+    TestFailedScanStopIsSentAgain();
+    TestHeldKeyIsReleasedWhenWeDisconnect();
+    TestPairingPromptIsComplete();
     TestConcurrentAttachDetachAndEventsTsan();
     return ::duetos_host_test::finish_main("bt_host_security");
 }
