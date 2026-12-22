@@ -387,9 +387,10 @@ inline constexpr ShellCommandInfo kCommandSet[] = {
     {"auto", ShellHelpGroup::Runtime, "auto [mode ..|shields ..|weights reset]", "ALIAS OF AUTONOMIC", nullptr},
     {"autonomic", ShellHelpGroup::Runtime, "autonomic [mode off|shadow|live]", "AUTONOMIC SELF-TUNING CONTROLLER STATUS / MODE",
      "autonomic shields on|off    autonomic weights reset"},
-    {"bluetooth", ShellHelpGroup::Devices, "bluetooth [probe|events|host]", "ALIAS OF BT", nullptr},
-    {"bt", ShellHelpGroup::Devices, "bt [probe|events|host]", "BLUETOOTH CONTROLLER STATUS & SCAN",
-     "bt connect AA:BB:CC:DD:EE:FF [public|random]    bt confirm HANDLE yes|no\n"
+    {"bluetooth", ShellHelpGroup::Devices, "bluetooth [scan|devices|probe|events|host]", "ALIAS OF BT", nullptr},
+    {"bt", ShellHelpGroup::Devices, "bt [scan|devices|probe|events|host]", "BLUETOOTH CONTROLLER, SCAN AND PAIRING",
+     "bt connect NUMBER | AA:BB:CC:DD:EE:FF [public|random]\n"
+     "bt confirm HANDLE yes|no    bt disconnect HANDLE\n"
      "bt passkey HANDLE 000000-999999   THE PASSKEY IS MASKED, NOT IN HISTORY\n"
      "bt forget AA:BB:CC:DD:EE:FF [public|random]   DELETE A PAIRING"},
     {"cpufeatures", ShellHelpGroup::Introspect, "cpufeatures", "ENABLED CPU FEATURE BITS (SMEP/SMAP/UMIP/NX/FSGSBASE/PKU/...)", nullptr},

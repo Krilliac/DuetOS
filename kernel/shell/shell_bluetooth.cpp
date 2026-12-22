@@ -17,6 +17,9 @@
 #include "net/bluetooth/bt_host.h"
 #include "net/bluetooth/diag.h"
 #include "net/bluetooth/hid.h"
+#include "sched/sched.h"
+#include "shell/shell.h"
+#include "sync/spinlock.h"
 
 namespace duetos::core::shell::internal
 {
@@ -242,7 +245,120 @@ void BtPrintHost()
     ConsoleWriteln("");
 }
 
-// `bt connect|forget|confirm|passkey|host|uart`. Returns true if argv[1] was one of
+// The list `bt scan` printed last, so that `bt connect <number>` means the
+// device the user saw there: the host's own table changes with every advert.
+constinit duetos::sync::SpinLock g_bt_list_lock{};
+constinit duetos::net::bluetooth::BtHostNearbyDevice g_bt_list[duetos::net::bluetooth::kLeMaxScanResults] = {};
+constinit u32 g_bt_list_count = 0u;
+
+void BtWriteAddress(const duetos::net::bluetooth::LeAddress& a)
+{
+    WriteBdAddr(a.addr);
+    ConsoleWrite((a.type & 1u) != 0u ? " random" : " public");
+}
+
+void BtScan()
+{
+    namespace bt = duetos::net::bluetooth;
+    if (!bt::BtHostStartDiscovery())
+    {
+        ConsoleWriteln("BT: no controller attached (run `bt probe`)");
+        return;
+    }
+    ConsoleWriteln("BT: looking for nearby devices for 6 seconds (^C shows the list now)");
+    for (u32 i = 0; i < 60u && !ShellInterruptRequested(); ++i)
+        duetos::sched::SchedSleepTicks(10);
+    bt::BtHostNearbyDevice list[bt::kLeMaxScanResults] = {};
+    const u32 n = bt::BtHostScanSnapshot(list, bt::kLeMaxScanResults);
+    {
+        duetos::sync::SpinLockGuard guard(g_bt_list_lock);
+        g_bt_list_count = n;
+        for (u32 i = 0; i < n; ++i)
+            g_bt_list[i] = list[i];
+    }
+    for (u32 i = 0; i < n; ++i)
+    {
+        const auto& d = list[i];
+        ConsoleWrite("  ");
+        WriteU64Dec(i + 1u);
+        ConsoleWrite("  ");
+        BtWriteAddress(d.addr);
+        ConsoleWrite("  ");
+        WriteI64Dec(d.rssi);
+        ConsoleWrite(" dBm");
+        if (d.input_device)
+            ConsoleWrite(" input");
+        if (d.bonded)
+            ConsoleWrite(" paired");
+        if (d.connected)
+            ConsoleWrite(" connected");
+        else if (!d.connectable)
+            ConsoleWrite(" not-connectable");
+        ConsoleWrite("  \"");
+        ConsoleWrite(d.name);
+        ConsoleWriteln("\"");
+    }
+    if (n == 0u)
+        ConsoleWriteln("BT: nothing found; put the device into pairing mode and scan again");
+    else
+        ConsoleWriteln("BT: `bt connect <number>` pairs with one of them (names are what the device claims)");
+}
+
+void BtDevices()
+{
+    namespace bt = duetos::net::bluetooth;
+    bt::BtHostKnownDevice list[bt::kBtHostMaxKnownDevices] = {};
+    const u32 n = bt::BtHostKnownSnapshot(list, bt::kBtHostMaxKnownDevices);
+    if (n == 0u)
+        ConsoleWriteln("BT: no paired or connected device (`bt scan` looks for new ones)");
+    for (u32 i = 0; i < n; ++i)
+    {
+        const auto& d = list[i];
+        ConsoleWrite("  ");
+        BtWriteAddress(d.addr);
+        ConsoleWrite(d.bonded ? "  paired" : "  not paired");
+        if (d.connected)
+        {
+            ConsoleWrite(", connected, handle ");
+            WriteU64Dec(d.handle);
+        }
+        ConsoleWriteln("");
+        if (d.waiting == bt::BtHostWaiting::Nothing)
+            continue;
+        ConsoleWrite("    waiting: ");
+        if (d.waiting != bt::BtHostWaiting::Approval)
+        {
+            u32 divisor = 100000u;
+            ConsoleWrite("code ");
+            for (; divisor != 0u; divisor /= 10u)
+                ConsoleWriteChar(static_cast<char>('0' + (d.code / divisor) % 10u));
+        }
+        if (d.waiting == bt::BtHostWaiting::TypeCode)
+        {
+            ConsoleWriteln(", type it on the device, then Enter");
+            continue;
+        }
+        ConsoleWrite(d.waiting == bt::BtHostWaiting::Approval ? "is this your device? `bt confirm "
+                                                              : ", same on the device? `bt confirm ");
+        WriteU64Dec(d.handle);
+        ConsoleWriteln(" yes|no`");
+    }
+}
+
+// `bt connect <number>`: the address behind a line of the last `bt scan`.
+bool BtListAddress(const char* number, duetos::net::bluetooth::LeAddress* out)
+{
+    u64 v = 0;
+    if (!ParseU64Str(number, &v))
+        return false;
+    duetos::sync::SpinLockGuard guard(g_bt_list_lock);
+    if (v == 0u || v > g_bt_list_count)
+        return false;
+    *out = g_bt_list[v - 1u].addr;
+    return true;
+}
+
+// `bt scan|devices|connect|disconnect|forget|confirm|passkey|host|uart`. Returns true if argv[1] was one of
 // them. Pairing answers and new connections admit an input device that
 // can type into the system, so they need admin.
 bool CmdBtHost(u32 argc, char** argv)
@@ -254,20 +370,51 @@ bool CmdBtHost(u32 argc, char** argv)
         BtPrintHost();
         return true;
     }
+    if (StrEq(argv[1], "scan") || StrEq(argv[1], "devices"))
+    {
+        if (!RequireAdmin("BT"))
+            return true;
+        if (StrEq(argv[1], "scan"))
+            BtScan();
+        else
+            BtDevices();
+        return true;
+    }
+    if (StrEq(argv[1], "disconnect"))
+    {
+        if (!RequireAdmin("BT"))
+            return true;
+        u16 h = 0;
+        if (argc < 3 || !ParseBtHandle(argv[2], &h))
+        {
+            ConsoleWriteln("BT: usage: bt disconnect <handle>   (handles: `bt devices`)");
+            return true;
+        }
+        ConsoleWriteln(duetos::net::bluetooth::BtHostDisconnect(h)
+                           ? "BT: disconnecting; it stays away until the next `bt connect`"
+                           : "BT: no device on that handle");
+        return true;
+    }
     if (StrEq(argv[1], "connect"))
     {
         if (!RequireAdmin("BT"))
             return true;
         duetos::net::bluetooth::LeAddress a{};
-        a.type = (argc >= 4 && StrEq(argv[3], "random")) ? 1u : 0u;
-        if (argc < 3 || !ParseBdAddrText(argv[2], a.addr) ||
-            (argc >= 4 && !StrEq(argv[3], "random") && !StrEq(argv[3], "public")))
+        const bool listed = argc == 3 && BtListAddress(argv[2], &a);
+        if (!listed)
+            a.type = (argc >= 4 && StrEq(argv[3], "random")) ? 1u : 0u;
+        if (!listed && (argc < 3 || !ParseBdAddrText(argv[2], a.addr) ||
+                        (argc >= 4 && !StrEq(argv[3], "random") && !StrEq(argv[3], "public"))))
         {
-            ConsoleWriteln("BT: usage: bt connect <AA:BB:CC:DD:EE:FF> [public|random]");
+            ConsoleWriteln("BT: usage: bt connect <number from `bt scan`> | <AA:BB:CC:DD:EE:FF> [public|random]");
             return true;
         }
-        ConsoleWriteln(duetos::net::bluetooth::BtHostConnect(a) ? "BT: connecting (pairing answers: `bt confirm`)"
-                                                                : "BT: connect refused (host not attached / busy)");
+        ConsoleWrite("BT: ");
+        BtWriteAddress(a);
+        ConsoleWriteln("");
+        ConsoleWriteln(duetos::net::bluetooth::BtHostConnect(a)
+                           ? "BT: connecting; `bt devices` shows what pairing waits for"
+                           : "BT: connect refused (host not attached / busy)");
         return true;
     }
     if (StrEq(argv[1], "forget"))
@@ -466,8 +613,10 @@ void CmdBt(u32 argc, char** argv)
     {
         ConsoleWriteln("  (try `bt events` to dump per-adapter event ring, `bt probe` to bring up btusb, "
                        "`bt uart <io-base> <baud> [target]` for COM2-4 H:4)");
-        ConsoleWriteln("  (`bt host` stack state; `bt connect <addr>`, `bt confirm <handle> yes|no`, "
-                       "`bt passkey <handle> <n>` to pair; `bt forget <addr>` to unpair)");
+        ConsoleWriteln(
+            "  (`bt scan` nearby devices, `bt connect <number|addr>`, `bt devices` paired and connected ones, "
+            "`bt confirm <handle> yes|no`, `bt passkey <handle> <n>`, `bt disconnect <handle>`, "
+            "`bt forget <addr>`; `bt host` stack state)");
     }
 }
 

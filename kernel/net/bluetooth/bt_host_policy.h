@@ -69,6 +69,9 @@ class BtReconnectBackoff
     /// An attempt failed, or the link closed before it was trusted.
     void Failed(const SmpAddress& bond_peer, u64 now_ms);
     void Succeeded(const SmpAddress& bond_peer);
+    /// The user disconnected it: block until Succeeded.
+    void Hold(const SmpAddress& bond_peer);
+    bool Held(const SmpAddress& bond_peer) const;
 
   private:
     struct Entry
@@ -79,6 +82,7 @@ class BtReconnectBackoff
         u64 until_ms;
     };
     const Entry* Find(const SmpAddress& bond_peer) const;
+    Entry& FindOrAdd(const SmpAddress& bond_peer);
 
     Entry entries_[kSmpMaxBonds] = {};
 };

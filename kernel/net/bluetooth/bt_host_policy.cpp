@@ -10,6 +10,7 @@ namespace
 
 constexpr u16 kAppearanceHidFirst = 0x03C0u;
 constexpr u16 kAppearanceHidLast = 0x03CFu;
+constexpr u64 kHeld = ~static_cast<u64>(0u);
 
 } // namespace
 
@@ -81,33 +82,46 @@ bool BtReconnectBackoff::Blocked(const SmpAddress& bond_peer, u64 now_ms) const
     return e != nullptr && now_ms < e->until_ms;
 }
 
+BtReconnectBackoff::Entry& BtReconnectBackoff::FindOrAdd(const SmpAddress& bond_peer)
+{
+    // As many entries as bonds, so a full table holds one of a removed bond:
+    // reuse the entry that ends first.
+    Entry* e = &entries_[0];
+    for (u32 i = 0u; i < kSmpMaxBonds; ++i)
+    {
+        Entry& c = entries_[i];
+        if (c.live && BtSameAddress(c.peer, bond_peer))
+            return c;
+        if (e->live && (!c.live || c.until_ms < e->until_ms))
+            e = &c;
+    }
+    *e = {};
+    e->live = true;
+    e->peer = bond_peer;
+    return *e;
+}
+
 void BtReconnectBackoff::Failed(const SmpAddress& bond_peer, u64 now_ms)
 {
-    Entry* e = const_cast<Entry*>(Find(bond_peer));
-    if (e == nullptr)
-    {
-        // As many entries as bonds, so a full table holds one of a removed
-        // bond: reuse the entry that ends first.
-        e = &entries_[0];
-        for (u32 i = 0u; i < kSmpMaxBonds; ++i)
-        {
-            if (!entries_[i].live)
-            {
-                e = &entries_[i];
-                break;
-            }
-            if (entries_[i].until_ms < e->until_ms)
-                e = &entries_[i];
-        }
-        *e = {};
-        e->live = true;
-        e->peer = bond_peer;
-    }
+    Entry& e = FindOrAdd(bond_peer);
+    if (e.until_ms == kHeld)
+        return;
     u64 delay = kBtReconnectDelayMs;
-    for (u32 i = 0u; i < e->failures && delay < kBtReconnectMaxDelayMs; ++i)
+    for (u32 i = 0u; i < e.failures && delay < kBtReconnectMaxDelayMs; ++i)
         delay *= 2u;
-    ++e->failures;
-    e->until_ms = now_ms + (delay < kBtReconnectMaxDelayMs ? delay : kBtReconnectMaxDelayMs);
+    ++e.failures;
+    e.until_ms = now_ms + (delay < kBtReconnectMaxDelayMs ? delay : kBtReconnectMaxDelayMs);
+}
+
+void BtReconnectBackoff::Hold(const SmpAddress& bond_peer)
+{
+    FindOrAdd(bond_peer).until_ms = kHeld;
+}
+
+bool BtReconnectBackoff::Held(const SmpAddress& bond_peer) const
+{
+    const Entry* e = Find(bond_peer);
+    return e != nullptr && e->until_ms == kHeld;
 }
 
 void BtReconnectBackoff::Succeeded(const SmpAddress& bond_peer)

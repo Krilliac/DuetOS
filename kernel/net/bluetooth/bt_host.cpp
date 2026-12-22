@@ -42,6 +42,7 @@ struct HostLink
     LeAddress peer;
     bool gatt_started;
     u32 gamepad_slot;
+    u32 code;         // pairing code last shown to the user
     u8 mouse_buttons; // last injected mask, released when the link drops
     SmpSession smp;
     GattClientSession gatt;
@@ -51,15 +52,14 @@ enum class ScanMode : u8
 {
     Off = 0,
     Background, // passive, low duty: waits for bonded devices only
-    Explicit,   // asked for through BtHostStartScan
+    Discovery,  // active, for the user's list of nearby devices
 };
 
 struct HostState
 {
     bool attached;
     ScanMode scan_mode;              // valid while the manager is Scanning
-    bool explicit_scan;              // BtHostStartScan .. BtHostStopScan
-    bool explicit_active;            // its scan type
+    u64 discovery_until_ms;          // 0: no discovery
     bool auto_attempt;               // the running connection attempt is automatic,
     SmpAddress auto_bond;            // and is for this bond (SmpBond::peer)
     BtAutoConnectPolicy autoconnect; // bonded-HID reconnect only, never unknown advertisers
@@ -164,6 +164,33 @@ const SmpBond* BondFor(const LeAddress& peer)
     return g_smp_store.Find(BtToSmpAddress(peer));
 }
 
+// The live link of a bonded device, or nullptr.
+HostLink* LinkForBond(const SmpBond* bond)
+{
+    for (u32 i = 0u; i < kLeMaxConnections; ++i)
+    {
+        if (g_links[i].live && BondFor(g_links[i].peer) == bond)
+            return &g_links[i];
+    }
+    return nullptr;
+}
+
+void DescribeLink(const HostLink* l, BtHostKnownDevice* d)
+{
+    if (l == nullptr)
+        return;
+    d->connected = true;
+    d->handle = l->handle;
+    d->code = l->code;
+    const SmpState s = l->smp.State();
+    if (s == SmpState::WaitJustWorksApproval)
+        d->waiting = BtHostWaiting::Approval;
+    else if (s == SmpState::WaitUserConfirm)
+        d->waiting = BtHostWaiting::CompareCode;
+    else if (l->smp.Method() == SmpMethod::PasskeyDisplay && s != SmpState::Paired && s != SmpState::Failed)
+        d->waiting = BtHostWaiting::TypeCode;
+}
+
 // Is there a trusted bond without a link that an advert could bring back?
 bool ReconnectWanted()
 {
@@ -177,7 +204,7 @@ bool ReconnectWanted()
         bool connected = false;
         for (const SmpBond* l : linked)
             connected = connected || l == b;
-        if (!connected && BtBondTrustedForInput(b))
+        if (!connected && BtBondTrustedForInput(b) && !g_backoff.Held(b->peer))
             return true;
     }
     return false;
@@ -185,22 +212,26 @@ bool ReconnectWanted()
 
 // Bring the scan in line with what the host needs now. Connecting stops the
 // scan, so this runs on every tick; a full command queue is retried that way.
-void UpdateScan()
+void UpdateScan(u64 now)
 {
     const LeManagerState state = g_le.State();
     if (state == LeManagerState::Connecting || state == LeManagerState::Cancelling)
         return;
     const ScanMode have = (state == LeManagerState::Scanning) ? g_host.scan_mode : ScanMode::Off;
-    const ScanMode want = g_host.explicit_scan ? ScanMode::Explicit
-                          : ReconnectWanted()  ? ScanMode::Background
-                                               : ScanMode::Off;
+    if (g_host.discovery_until_ms != 0u && now >= g_host.discovery_until_ms)
+        g_host.discovery_until_ms = 0u;
+    ScanMode want = ScanMode::Off;
+    if (g_host.discovery_until_ms != 0u)
+        want = ScanMode::Discovery;
+    else if (ReconnectWanted())
+        want = ScanMode::Background;
     if (want == have)
         return;
     bool started = false;
     if (want == ScanMode::Off)
         (void)g_le.StopScan();
-    else if (want == ScanMode::Explicit)
-        started = g_le.StartScan(g_host.explicit_active, 0x0060u, 0x0030u, /*filter_duplicates=*/true);
+    else if (want == ScanMode::Discovery)
+        started = g_le.StartScan(/*active=*/true, 0x0060u, 0x0030u, /*filter_duplicates=*/true);
     else // every advert counts: one that arrives during a back-off must not hide the next
         started = g_le.StartScan(/*active=*/false, kBackgroundScanInterval, kBackgroundScanWindow,
                                  /*filter_duplicates=*/false);
@@ -247,6 +278,8 @@ void SmpNumericComparison(void*, u16 handle, u32 value)
 {
     LogDecimal6("confirm pairing code matches the device (`bt confirm <handle> yes|no`): ", value);
     KLOG_INFO_V(kSubsys, "pairing code is for handle", handle);
+    if (HostLink* l = LinkFor(handle); l != nullptr)
+        l->code = value;
 }
 
 void SmpApproveJustWorks(void*, u16 handle)
@@ -259,8 +292,10 @@ void SmpApproveJustWorks(void*, u16 handle)
                 handle);
 }
 
-void SmpDisplayPasskey(void*, u16, u32 passkey)
+void SmpDisplayPasskey(void*, u16 handle, u32 passkey)
 {
+    if (HostLink* l = LinkFor(handle); l != nullptr)
+        l->code = passkey;
     LogDecimal6("type this passkey on the keyboard, then Enter: ", passkey);
 }
 
@@ -419,6 +454,7 @@ void OnConnected(void*, const LeConnection& c)
     l->gatt_started = false;
     l->gamepad_slot = kNoGamepadSlot;
     l->mouse_buttons = 0u;
+    l->code = 0u;
     SmpAddress local{};
     local.type = 0u; // public: LE Create Connection uses the public address
     for (u32 i = 0u; i < 6u; ++i)
@@ -631,7 +667,7 @@ void EventHook(void*, const u8* evt, u32 len)
     TrackClassicLink(evt, len);
     (void)g_ssp.HandleEvent(evt, len);
     (void)g_sco.HandleEvent(evt, len);
-    UpdateScan();
+    UpdateScan(now);
     g_cmd.Tick(now);
     Unlock();
 }
@@ -666,7 +702,7 @@ void HostTimerEntry(void*)
         if (g_host.attached)
         {
             TickSessions();
-            UpdateScan();
+            UpdateScan(NowMs());
             g_cmd.Tick(NowMs());
         }
         Unlock();
@@ -826,31 +862,79 @@ void BtHostDetach(const BtHciTransport& transport)
     KLOG_INFO_S(kSubsys, "detached", "transport", transport.name != nullptr ? transport.name : "?");
 }
 
-bool BtHostStartScan(bool active)
+bool BtHostStartDiscovery()
 {
     Lock();
     const bool ok = g_host.attached;
     if (ok)
     {
-        g_host.explicit_scan = true;
-        g_host.explicit_active = active;
-        UpdateScan();
+        const u64 now = NowMs();
+        g_le.ClearScanResults();
+        g_host.scan_mode = ScanMode::Off; // restart a running scan: its duplicate filter hides known devices
+        g_host.discovery_until_ms = now + kBtHostDiscoveryMs;
+        UpdateScan(now);
     }
     Unlock();
     return ok;
 }
 
-bool BtHostStopScan()
+u32 BtHostScanSnapshot(BtHostNearbyDevice* out, u32 cap)
 {
+    if (out == nullptr)
+        return 0u;
     Lock();
-    const bool ok = g_host.attached;
-    if (ok)
+    u32 n = 0u;
+    while (g_host.attached && n < cap)
     {
-        g_host.explicit_scan = false;
-        UpdateScan();
+        const LeScanResult* r = g_le.ScanResultAt(n);
+        if (r == nullptr)
+            break;
+        BtHostNearbyDevice& d = out[n++];
+        d = {};
+        d.addr = r->addr;
+        for (u32 i = 0u; i < r->ad.name_len && i < kLeMaxNameBytes; ++i)
+            d.name[i] = r->ad.name[i];
+        d.rssi = r->rssi;
+        d.input_device = BtIsHidAdvertiser(*r);
+        d.connectable = r->connectable;
+        const SmpBond* bond = BondFor(r->addr);
+        d.bonded = bond != nullptr;
+        d.connected = g_le.FindByPeer(r->addr) != nullptr || (bond != nullptr && LinkForBond(bond) != nullptr);
     }
     Unlock();
-    return ok;
+    return n;
+}
+
+u32 BtHostKnownSnapshot(BtHostKnownDevice* out, u32 cap)
+{
+    if (out == nullptr)
+        return 0u;
+    Lock();
+    u32 n = 0u;
+    for (u32 i = 0u; g_host.attached && n < cap; ++i)
+    {
+        const SmpBond* b = g_smp_store.At(i);
+        if (b == nullptr)
+            break;
+        BtHostKnownDevice& d = out[n++];
+        d = {};
+        d.addr.type = b->peer.type;
+        for (u32 k = 0u; k < 6u; ++k)
+            d.addr.addr[k] = b->peer.addr[k];
+        d.bonded = true;
+        DescribeLink(LinkForBond(b), &d);
+    }
+    for (u32 i = 0u; g_host.attached && i < kLeMaxConnections && n < cap; ++i)
+    {
+        if (!g_links[i].live || BondFor(g_links[i].peer) != nullptr)
+            continue;
+        BtHostKnownDevice& d = out[n++];
+        d = {};
+        d.addr = g_links[i].peer;
+        DescribeLink(&g_links[i], &d);
+    }
+    Unlock();
+    return n;
 }
 
 bool BtHostConnect(const LeAddress& peer)
@@ -859,7 +943,11 @@ bool BtHostConnect(const LeAddress& peer)
     TickSessions(); // the attempt's deadline counts from now
     const bool ok = g_host.attached && g_le.Connect(peer, LeDefaultConnParams());
     if (ok)
+    {
         g_host.auto_attempt = false;
+        if (const SmpBond* bond = BondFor(peer); bond != nullptr)
+            g_backoff.Succeeded(bond->peer); // wanted again after a disconnect
+    }
     Unlock();
     return ok;
 }
@@ -868,6 +956,10 @@ bool BtHostDisconnect(u16 handle)
 {
     Lock();
     const bool ok = g_host.attached && g_le.Disconnect(handle, kHciReasonRemoteUserTerminated);
+    const HostLink* l = ok ? LinkFor(handle) : nullptr;
+    const SmpBond* bond = (l != nullptr) ? BondFor(l->peer) : nullptr;
+    if (bond != nullptr)
+        g_backoff.Hold(bond->peer); // it would be back with its next advert
     Unlock();
     return ok;
 }
@@ -899,7 +991,7 @@ bool BtHostForget(const LeAddress& peer)
     if (g_host.attached && peer.type == 0u) // classic addresses are public
         removed = g_ssp.Forget(peer.addr) || removed;
     if (g_host.attached)
-        UpdateScan();
+        UpdateScan(NowMs());
     Unlock();
     return removed;
 }
@@ -909,7 +1001,7 @@ void BtHostSetAutoConnectHid(bool on)
     Lock();
     g_host.autoconnect.reconnect_bonded_hid = on;
     if (g_host.attached)
-        UpdateScan();
+        UpdateScan(NowMs());
     Unlock();
 }
 
