@@ -15,6 +15,7 @@ itself. Windows only (WHP), so it is run by hand, not by CI.
 Usage:  python tools/test/vmm-live-breakpoints.py --kernel <duetos-kernel.elf>
             [--vmm tools/vmm/build/Debug/duetos-vmm.exe] [--mode stub|bridge|all]
             [--break-at kernel_main] [--then <symbol>] [--secs 180] [--mem 768]
+            (a <symbol> late in the boot, such as TpmSelfTest, needs --secs 540)
             [--gdb-port 0]     (bridge: also open the stub, nobody connects)
             [--step] [--guest-traps]
 Needs a Windows gdb and llvm-pdbutil on PATH; the .pdb next to the .exe.
@@ -50,7 +51,7 @@ def run_gdb(commands: list[str], secs: int, args: list[str]) -> str:
             # /T: the program under a native gdb dies with it.
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
             out, _ = proc.communicate()
-            out += b"\n[check] time limit reached: the guest was still running\n"
+            out += b"\n[check] time limit reached: gdb was still waiting for the guest\n"
         return out.decode("utf-8", "replace")
 
 

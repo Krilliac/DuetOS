@@ -144,7 +144,7 @@ In gdb's prompt (VS exposes this as the Watch window via `-exec` prefix, or use 
 monitor help              # list available subcommands
 monitor sym <hexaddr>     # nearest kernel symbol at this guest address
 monitor lookup <name>     # symbol's address + size by exact mangled name
-monitor read <name> [n]   # hex-dump n bytes of a named symbol
+monitor read <name> [n]   # hex-dump n bytes of a named symbol (guest RAM as it is: a planted breakpoint shows as cc)
 monitor rip               # current vCPU RIP, symbolized
 monitor trace             # last ~256 vmexits with reason/aux/rip
 ```
@@ -166,6 +166,10 @@ These also work without VS — any gdb client (Eclipse, CLion, command-line gdb)
 ## Path B — Native attach + bridge (host VMM + guest data in one window)
 
 This is what you use when you want VS to drive `duetos-vmm.exe` as the debuggee — seeing host VMM C++ (the `Vmm` class, `GuestMemory`, exit handlers) — and ALSO be able to inspect or modify guest kernel state from the same window via the bridge surface.
+
+Guest breakpoints work here without a gdb client: `Claim()` turns the
+guest's debug exits on, and a `Bp` on kernel code set before the guest has
+paging on holds.
 
 ### What you get
 
@@ -373,7 +377,7 @@ See [Windows-VMM.md](Windows-VMM.md) for the full flag list. The debugger-releva
 
 ### "I want to step through `kernel_main` start to finish."
 
-Path A. F5 the *Attach (in-house VMM)* config, set F9 at the first line of `kernel_main` in the kernel source, F5 to continue from the GDB-stub's auto-halt. When it hits, F10/F11.
+Path A. F5 the *Attach (in-house VMM)* config, set F9 at the first line of `kernel_main` in the kernel source, F5 to continue from the GDB-stub's auto-halt. The breakpoint holds, although the guest has paging off at that halt. When it hits, F10/F11.
 
 ### "I want to know what `g_ticks` is right now."
 
@@ -461,7 +465,7 @@ This happens if `Claim()` was called and not `Release()`'d before instance #2 (G
 
 ### An address cannot be read before paging is up
 
-The kernel image is readable from the first stop on, by its link addresses: the VMM knows where it loaded each segment. Any other guest VA (heap, stacks, user memory) resolves through the guest's page tables, so before `boot.S` turns paging on the GDB stub answers `E14` and bridge reads return 0. This is normal.
+The kernel image is readable from the first stop on, by its link addresses: the VMM knows where it loaded each segment. That goes for `x`, `monitor read` and the bridge alike. Any other guest VA (heap, stacks, user memory) resolves through the guest's page tables, so before `boot.S` turns paging on the GDB stub answers `E14` and bridge reads return 0. This is normal.
 
 ### `gdb.exe` not found / can't attach via Path A
 
