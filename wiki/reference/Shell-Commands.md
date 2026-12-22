@@ -257,7 +257,7 @@ Outside the pre-login boot seed window, shell file-reading and directory-listing
 | Command | Synopsis | Notes |
 |---|---|---|
 | `ls [path]` | List directory contents | tmpfs + cross-mount `VfsResolve` (ramfs, FAT32 `/disk/<n>`, DuetFS); `ls /` enumerates every registered mount |
-| `cat <path>` | Print file contents | tmpfs + cross-mount `VfsResolve` (ramfs, FAT32 `/disk/<n>`, DuetFS "main drive") |
+| `cat <path>` | Print file contents | tmpfs + cross-mount `VfsResolve` (ramfs, FAT32 `/disk/<n>`, DuetFS "main drive", exFAT, ext4, NTFS) |
 | `head [-N] <path>` | First N lines (default 5) | |
 | `tail [-N] <path>` | Last N lines (default 5) | |
 | `wc <path>` | Lines / words / bytes | |

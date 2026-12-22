@@ -9,7 +9,7 @@
 > recursive subdirectories up to depth 32: `mkdir` / `create` /
 > `in-place` / `append` / `truncate`). VFS-mounted read-only at
 > `/disk/exfat<N>` with multi-component path resolution for volumes the
-> ownership gate admits.
+> ownership gate admits; Linux and Win32 programs and the shell read files there.
 
 ## Overview
 
@@ -168,6 +168,20 @@ console / GDI surfaces).
 The high bit of the type byte distinguishes "in-use" (1) from
 "deleted" (0). The walker rejects every entry with the high bit
 clear.
+
+## Reading from programs
+
+- **Linux** `open` / `read` keep volume slot, mount epoch and path in the fd.
+- **Win32** `CreateFile` for reading works on `/disk/exfat<N>/...`
+  (`FsBackingKind::Exfat` in `file_route.cpp`). The handle keeps the same three
+  values, so after an unmount or a replaced volume reads fail instead of
+  reaching the new volume. A handle asked for read and write is opened
+  read-only, as on every read-only mount; write-only opens and directories are
+  refused. Child processes can inherit the handle.
+- **Shell** `cat` streams exFAT (also ext4 and NTFS) files of any size.
+
+Host tests: `test_dp_file_route_security` (`exfat_open_and_read`),
+`test_shell_cat_foreign_rofs`.
 
 ## Known Limits / GAPs
 
