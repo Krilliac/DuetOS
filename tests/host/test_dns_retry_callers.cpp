@@ -8,7 +8,8 @@
 //     instead of waiting out its budget and soft-failing;
 //   - both: a decided lookup makes NetDnsResultWait return at once, so the
 //     policy's waits must still take time; a name that does not exist is not
-//     asked for again.
+//     asked for again;
+//   - both: whatever the outcome, no lookup is left behind in the stack.
 
 #include "host_test_helper.h"
 #include "net/dns_retry.h"
@@ -20,6 +21,7 @@
 namespace
 {
 
+using duetos::i64;
 using duetos::u32;
 using duetos::u64;
 
@@ -45,6 +47,7 @@ struct Model
     u64 rival_transaction = 0;
     bool rival_resolved = false;
     bool interrupted = false;
+    i64 claims = 0;            // lookups asked for and not given back yet
     bool no_such_name = false; // the resolver's answer: the name has no address
 };
 Model g;
@@ -91,8 +94,15 @@ bool NetDnsQueryA(u32, Ipv4Address, const char*, DnsQueryReceipt* out)
     if (lost)
         --g.drop_first;
     ++g.sends;
+    // Like the stack: asking again with a receipt gives the older lookup back.
+    g.claims += DnsQueryReceiptIsValid(*out) ? 0 : 1;
     *out = DnsQueryReceipt{NetInterfaceBinding{0, 1}, Send(g.latency, lost), kDnsOwnerKernel};
     return true;
+}
+void NetDnsQueryCancel(DnsQueryReceipt* receipt)
+{
+    g.claims -= DnsQueryReceiptIsValid(*receipt) ? 1 : 0;
+    *receipt = kInvalidDnsQueryReceipt;
 }
 DnsResult NetDnsResultRead(DnsQueryReceipt receipt)
 {
@@ -154,6 +164,7 @@ bool Browser(const Model& m)
     g = m;
     duetos::net::Ipv4Address ip{};
     const bool ok = duetos::apps::browser::ResolveHost("example.test", &ip);
+    EXPECT_EQ(g.claims, 0);
     return ok && ip.octets[3] == 7;
 }
 
@@ -162,6 +173,7 @@ bool Revocation(const Model& m)
     g = m;
     duetos::net::Ipv4Address ip{};
     const bool ok = duetos::net::tls::ResolveIpv4("ocsp.test", &ip);
+    EXPECT_EQ(g.claims, 0);
     return ok && ip.octets[3] == 7;
 }
 

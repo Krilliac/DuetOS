@@ -340,8 +340,26 @@ void TestCacheFollowsPolicyAndSession()
     g_admin = true;
     EXPECT_EQ(Resolver("cache"), 0);
     EXPECT_TRUE(Has("cached.example 192.0.2.8 ttl="));
+    // The next user lists the cache before anything was looked up: the names of the last one are gone.
+    ++g_session_generation;
+    EXPECT_EQ(Resolver("cache"), 0);
+    EXPECT_FALSE(Has("cached.example"));
+    EXPECT_TRUE(Has("RESOLVER CACHE: 0 names"));
+    EXPECT_EQ(packets(), 1u);
     EXPECT_EQ(Resolver("flush"), 0);
     EXPECT_EQ(packets(), 1u);
+}
+
+// `resolver lookup` of names nobody answers: each one gives its place back, so a program still gets one.
+void TestShellLookupHoldsNoPlace()
+{
+    SetShellResolverHostHooks(IsAdmin, Capture, nullptr, &g_exit);
+    for (u32 i = 0; i < 8; ++i)
+        EXPECT_EQ(Resolver("lookup", ("dead" + std::to_string(i) + ".example").c_str()), 1);
+    ClearWire();
+    DnsQueryReceipt mine = kInvalidDnsQueryReceipt;
+    EXPECT_TRUE(NetDnsQueryA(0, kResolverIp, "alive.example", 41, &mine));
+    EXPECT_EQ(SentUdp().size(), 1u);
 }
 
 void TestLocalGoesToMdnsOnly()
@@ -370,6 +388,12 @@ void TestLocalGoesToMdnsOnly()
     WireUdp(kOurMac, responder, kOurIp, 5353, static_cast<u16>(sent[0].sport ^ 1u),
             AnswerFor(sent[0].payload, ip, 0x0001, true));
     EXPECT_FALSE(NetDnsResultRead(g_receipt).resolved);
+
+    // One host of many cannot say that nobody has the name.
+    std::vector<u8> failure = AnswerFor(sent[0].payload, ip, 0x0001, true);
+    failure[3] |= 2;
+    WireUdp(kOurMac, responder, kOurIp, 5353, sent[0].sport, failure);
+    EXPECT_FALSE(NetDnsResultRead(g_receipt).superseded);
 
     // The real reply: from the responder's own address (not the group, not the resolver), with the
     // cache-flush bit set, arriving while the ingress default policy is deny.
@@ -1112,6 +1136,7 @@ int main()
     res::ResolverInit(); // idempotent
     TestPlainNameGoesToUdp53();
     TestCacheFollowsPolicyAndSession();
+    TestShellLookupHoldsNoPlace();
     TestLocalGoesToMdnsOnly();
     TestMdnsOffLinkAnswerDropped();
     TestMdnsRoutingOffUsesDns();
