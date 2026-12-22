@@ -3121,7 +3121,17 @@ callback. `TIME_KILL_SYNCHRONOUS` makes `timeKillEvent` wait for a
 callback already running, one-shot timers included (a callback
 killing its own timer does not wait). Host test: `test_w3eg4_winmm`.
 `PlaySoundW` — STUB silent. `mciSendStringW` — STUB.
-`waveOut*` — STUB (T12-03 — needs HDA backend wiring).
+`waveOut*` — REAL (`userland/libs/common/duet_waveout.h`, shared with
+`winmm_32`): 16 handles, a queue of headers each, any PCM / float format
+at 4 to 192 kHz with up to 8 channels, all callback types (function,
+window, thread, event). `WHDR_DONE` and `WOM_DONE` come when the last
+frame has been heard; `waveOutReset` returns everything queued;
+`waveOutGetPosition` counts the stream's own frames;
+`WAVE_FORMAT_QUERY` opens nothing; without a device
+`waveOutGetNumDevs` is 0 in both DLLs. GAP: a loop that spans several
+headers plays once (one header with `WHDR_BEGINLOOP | WHDR_ENDLOOP`
+loops); up to 50 ms already in the kernel ring still sound after
+`waveOutReset`. Host tests: `test_gwa_winmm`, `test_gwa_winmm_32`.
 
 ### dsound.dll, ddraw.dll, xaudio2_8.dll, xinput1_4.dll
 
@@ -3508,46 +3518,51 @@ it checks are the real connection state.
 **IXAudio2** vtable — REAL: CreateMasteringVoice,
 CreateSourceVoice, StartEngine, StopEngine, RegisterForCallbacks /
 UnregisterForCallbacks (engine callbacks get OnProcessingPassStart
-/ End around each consumption pass). **IXAudio2SourceVoice** —
+/ End around each 10 ms pass). **IXAudio2SourceVoice** —
 REAL: SetVolume, GetVolume, Start, Stop, SubmitSourceBuffer
 (queues up to 64 buffers, PlayBegin/PlayLength honoured, a buffer
 shorter than one frame or a PlayBegin past its end is
-`XAUDIO2_E_INVALID_CALL`; a started
-voice consumes the queue in order through the duet_audio_mix graph
-into `SYS_AUDIO_WRITE`), FlushSourceBuffers, GetState (packed
+`XAUDIO2_E_INVALID_CALL`), FlushSourceBuffers, GetState (packed
 20-byte `XAUDIO2_VOICE_STATE`), DestroyVoice; the voice callback
-gets OnVoiceProcessingPassStart (BytesRequired 0) / End around each
-consumption pass and OnBufferStart / OnBufferEnd / OnStreamEnd per
-buffer. FlushSourceBuffers reports every dropped buffer through
-OnBufferEnd; called from a callback it keeps only a buffer still in
-its OnBufferStart (from OnBufferEnd / OnStreamEnd that buffer is
-already done, so the whole remaining queue is flushed). No engine
-thread: consumption runs synchronously in Start and Submit, so
-**every callback runs on the app thread that called Start or
-SubmitSourceBuffer**. An app that holds a lock across Submit and
-takes the same lock in its voice or engine callback deadlocks here
-(on Windows the callbacks come from the XAudio2 engine thread, so
-that pattern only blocks briefly). A Submit / Start / Stop from
-inside a callback is folded into the running pass, never re-entered.
-`LoopBegin` / `LoopLength` / `LoopCount` (including `LoopBegin < PlayBegin`
-when `LoopBegin + LoopLength > PlayBegin`), `OnLoopEnd`, and `ExitLoop` are
-implemented. GAP: because there is no engine thread, an `XAUDIO2_LOOP_INFINITE`
-buffer plays at most one pass per `Start` / `SubmitSourceBuffer` drain and
-stays parked at `queue_head` so an infinite loop never hangs the app thread.
-`ExitLoop` arms exit so the parked buffer finishes one final pass (`OnLoopEnd`),
-plays any post-loop tail, and completes (`OnBufferEnd` / `OnStreamEnd`) on the
-next `Start` / `SubmitSourceBuffer` drain (or immediately when called from
-inside `OnLoopEnd`). `Stop` pauses the voice without clearing a pending
-`ExitLoop` (`ExitLoop -> Stop -> Start` still completes the loop on resume);
-`FlushSourceBuffers` drops queued buffers and clears a pending `ExitLoop` when
-no buffer remains active. Host test: `test_w3eg4_xaudio2`.
+gets OnVoiceProcessingPassStart (BytesRequired = what the queue lacks for
+the next 10 ms) / End around each pass and OnBufferStart / OnBufferEnd /
+OnStreamEnd per buffer. FlushSourceBuffers reports every dropped buffer
+through OnBufferEnd and keeps the buffer a started voice is playing.
+**Every callback comes from the engine thread**
+(`userland/libs/common/duet_audio_engine.h`) with no lock held, so it may
+submit, start, stop or flush; Start and Submit return at once. All started
+voices are mixed together in 10 ms blocks, source -> submix -> mastering
+voice. `LoopBegin` / `LoopLength` / `LoopCount` (including
+`LoopBegin < PlayBegin` when `LoopBegin + LoopLength > PlayBegin`),
+`OnLoopEnd` and `ExitLoop` are implemented; an `XAUDIO2_LOOP_INFINITE`
+buffer repeats until `ExitLoop`, which survives a Stop. Operation sets are
+ignored: every change applies at once. Host tests: `test_gwa_xaudio2`,
+`test_w3eg4_xaudio2`.
 
 ### dsound.dll  (~370 LOC) — `DirectSoundCreate{,8}`, `DirectSoundEnumerateA/W`, `GetDeviceID`
 
 **IDirectSound8** vtable — REAL: SetCooperativeLevel,
-CreateSoundBuffer. **IDirectSoundBuffer** — REAL: Lock, Unlock,
-Play, Stop, GetCurrentPosition. STUB: audio actually plays
-(same gating as XAudio2).
+CreateSoundBuffer. STUB: DuplicateSoundBuffer (says S_OK, returns no
+buffer), DirectSoundEnumerate (lists nothing). **IDirectSoundBuffer /
+IDirectSoundBuffer8** — REAL: Lock (with the wrapped second region and
+both flags), Unlock, Play (one-shot and looping), Stop, GetStatus (a
+one-shot ends by itself), GetCurrentPosition / SetCurrentPosition in the
+buffer's own format, volume, pan, frequency. Playing buffers are voices of
+the shared audio engine. MISSING: effects (`SetFX` returns
+`DSERR_CONTROLUNAVAIL`), `IDirectSoundNotify`, 3D. Host tests:
+`test_gwa_dsound`, `test_w2n_dsound`.
+
+### mmdevapi.dll — WASAPI (`IMMDeviceEnumerator` -> `IAudioClient`)
+
+REAL: device enumeration with ids and names (`OpenPropertyStore`:
+friendly name, description, interface name; read-only), IAudioClient
+render streams with an endpoint buffer of the size asked for (22 ms to
+2 s), event-driven streams (one event per 10 ms period while there is
+room; for capture when the device has recorded more), real padding,
+IAudioClock counting what has been heard, ISimpleAudioVolume, the
+documented `AUDCLNT_E_*` errors for calls in the wrong state, polled
+capture. Exclusive mode is mixed like shared mode. Host test:
+`test_gwa_wasapi`.
 
 ### ddraw.dll  (~380 LOC) — `DirectDrawCreate{,Ex}`, `DirectDrawEnumerateA/W`
 
@@ -3704,7 +3719,6 @@ above and are deliberately absent from this list.
 
 ### Audio / video runtime
 
-- **mmdevapi.dll** — modern audio device enumeration.
 - **avrt.dll** — AVRT / MMCSS for low-latency audio threads.
 - **api-ms-win-mediafoundation-*.dll** — MF API set.
 - **dxva2.dll** / **dxgi1_2..6** — newer DXGI revisions

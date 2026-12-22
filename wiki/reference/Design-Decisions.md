@@ -19210,3 +19210,21 @@ Rejected:
 - A user-mode poll loop for timeouts: it would leave `ws2_32` callers, which share the kernel socket, unbounded.
 - Infinite WinINet defaults: a silent server would hang every program that sets no timeout.
 - Reading a timeout value as signed: it refused `INFINITE`.
+
+### Win32 audio DLLs play from an engine thread in the process (2026-12-21, lane g-win-audio)
+
+- `userland/libs/common/duet_audio_engine.h` is included by winmm, winmm_32, xaudio2_8, mmdevapi and dsound.
+  One thread per DLL and process mixes 10 ms blocks and keeps 50 ms queued in the kernel ring. This replaces
+  the "synchronous XAudio2" decision of 2026-12-13 (w3e-g4): the ring takes at most 83 ms and does not block,
+  so it never paced anything.
+- Completion (`WHDR_DONE`, DirectSound status, WASAPI clock) follows what has been heard, from
+  `SYS_AUDIO_DEVICE_INFO` op 10. XAudio2 buffer callbacks follow processing, as on Windows.
+- Callbacks run on the engine thread with no lock held. DLLs join the thread on the last release, because
+  FreeLibrary really unmaps the code.
+
+Rejected:
+- A blocking `SYS_AUDIO_WRITE`: the caller's thread would still be the mixer, two voices would still play one
+  after the other, and a refilled XAudio2 voice would still hold `Start`.
+- Reading the raw DMA position (op 8) from the DLLs: it wraps every 85 ms and does not say what is queued.
+- An audio server process: it needs a shared-memory port and a policy for its caps; the per-process engine can
+  move behind one later without a change to the DLLs' front ends.
