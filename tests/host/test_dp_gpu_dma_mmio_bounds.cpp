@@ -134,8 +134,8 @@ u8* DmaBytesAt(u64 phys)
 
 void RunFakeCp(u8* bar)
 {
-    const u64 ring_phys = (static_cast<u64>(LoadLe32(bar + 0xC100u)) << 8u) |
-                          (static_cast<u64>(LoadLe32(bar + 0xC2C4u) & 0xFFu) << 40u);
+    const u64 ring_phys =
+        (static_cast<u64>(LoadLe32(bar + 0xC100u)) << 8u) | (static_cast<u64>(LoadLe32(bar + 0xC2C4u) & 0xFFu) << 40u);
     const u8* ring = DmaBytesAt(ring_phys);
     const u32 wptr = LoadLe32(bar + 0xC150u);
     u32 rptr = LoadLe32(bar + 0x8700u);
