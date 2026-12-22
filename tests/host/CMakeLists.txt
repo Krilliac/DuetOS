@@ -12384,3 +12384,11 @@ add_host_test(aml_namespace_ready)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "void AmlNamespaceBuild" anr_build)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "::duetos::core::Result<void> AmlNamespaceShutdown" anr_shutdown)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "bool AmlNamespaceReady" anr_ready)
+
+# n-dns-bounds: every `bench` run ends by itself, whatever the server or the operator asks for.
+add_host_test(shell_bench_limits)
+target_compile_definitions(test_shell_bench_limits PRIVATE DUETOS_HOST_TEST=1 DUETOS_HOST_TICKS_EXTERNAL=1)
+target_include_directories(test_shell_bench_limits BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+target_sources(test_shell_bench_limits PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_bench_net.cpp")
+fuvm_extract_span(shell_bench_limits shell/shell_bench.cpp "constexpr u64 kDefaultKmallocIters" "constexpr u64 kKmallocSize = 64;" sbl_iters)
+host_kernel_function(shell_bench_limits shell/shell_bench.cpp "void CmdBench" sbl_cmd_bench)

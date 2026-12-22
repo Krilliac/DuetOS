@@ -1181,6 +1181,8 @@ void RecomputeGridSize(SessionState& s, u32 cw, u32 ch, bool tweening)
     }
 }
 
+#endif // !defined(DUETOS_HOST_TEST)
+
 // What the window shows now: live grid, or a mix with scrollback. Copied under
 // the grid lock so that painting (slow, takes other locks) runs without it.
 struct ViewportCopy
@@ -1197,7 +1199,7 @@ struct ViewportCopy
 // both hold. Too large for a kernel stack.
 constinit ViewportCopy g_viewport = {};
 
-const ViewportCopy& CopyViewport(SessionState& s)
+[[maybe_unused]] const ViewportCopy& CopyViewport(SessionState& s)
 {
     ViewportCopy& v = g_viewport;
     const GridGuard guard;
@@ -1221,6 +1223,7 @@ const ViewportCopy& CopyViewport(SessionState& s)
     return v;
 }
 
+#if !defined(DUETOS_HOST_TEST)
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
     SessionState& s = Active();
