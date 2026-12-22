@@ -12165,3 +12165,9 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     target_link_libraries(test_xhci_keyboard_ep0 PRIVATE "${DUETOS_USBHID_HOST_STATICLIB}")
     set_property(TARGET test_xhci_keyboard_ep0 APPEND PROPERTY LINK_DEPENDS "${DUETOS_USBHID_HOST_STATICLIB}")
 endif()
+
+# m-usb-input: an expired SO_RCVTIMEO is EAGAIN for a Linux program.
+add_host_test(linux_socket_timeout)
+target_compile_definitions(test_linux_socket_timeout PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function_optional(linux_socket_timeout subsystems/linux/syscall_socket.cpp "i64 SocketTimeoutToEagain" lst_result)
+host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "i64 SocketFdRead" lst_fd_read)
