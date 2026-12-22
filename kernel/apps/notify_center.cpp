@@ -579,7 +579,10 @@ void NotifyCenterMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_ma
     const bool release_edge = !left_down && g_notify_center_prev_left_down;
     g_notify_center_prev_left_down = left_down;
 
+    // Only while it is the topmost window there (WindowTopmostAt skips hidden
+    // ones): a click on a window that covers this one is not a click here.
     const bool inside_window =
+        duetos::drivers::video::WindowTopmostAt(cx, cy) == g_handle &&
         (cx >= client_x && cx < client_x + client_w && cy >= client_y && cy < client_y + client_h);
     const u32 top_band = kNcToolbarH + kNcHeaderH;
     const u32 bot_band = kNcFooterH + kPad;
