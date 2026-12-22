@@ -21,7 +21,7 @@ state that is at least as deep as a bare `HLT` — and falls back to
 `HLT`, and the monitored cell is a per-idle-task (per-CPU) stack
 byte nothing ever writes, so there is no lost-wakeup window beyond
 the one `sti; hlt` already had. `SchedCreate(entry, arg, name)` spawns a regular kernel
-thread with its own 64 KiB stack on the spawning CPU's runqueue. Sleep
+thread with its own 128 KiB stack on the spawning CPU's runqueue. Sleep
 / wait queues / mutexes layer on top.
 
 Cross-CPU work routing: every Task carries a `last_cpu` field updated
@@ -32,8 +32,8 @@ it's not the current one — wake-to-run latency drops from ~10 ms (next
 tick) to microseconds.
 
 Idle CPUs steal: when `RunqueuePopRunnable` finds the local runqueue
-empty, `StealNormalFromPeer` walks peer CPUs round-robin and lifts one
-Normal-band task. Stolen tasks have their `last_cpu` updated to the
+empty, `StealNormalFromPeer` walks peer CPUs (same cluster first) and
+lifts one Normal-band task. Stolen tasks have their `last_cpu` updated to the
 stealer so the next wake routes here.
 
 ## Task Struct
@@ -41,10 +41,10 @@ stealer so the next wake routes here.
 ```cpp
 struct Task {
     u64         id;
-    TaskState   state;       // Ready | Running | Dead
+    TaskState   state;       // Ready | Running | Sleeping | Blocked | Dead
     u64         rsp;         // saved SP (valid only when NOT running)
     u8*         stack_base;
-    u64         stack_size;  // 64 KiB today
+    u64         stack_size;  // 128 KiB, guard-paged kernel stack arena
     const char* name;
     Task*       next;        // intrusive runqueue link
 };
@@ -209,11 +209,11 @@ Preemption (timer IRQ -> `need_resched`, per-CPU) and cooperative
 yield (`SchedYield()` -> `cli + Schedule + sti`) coexist; both push
 the current task to the tail and pop the head.
 
-**Lock granularity**: today every per-CPU runqueue is still
-covered by the single global `g_sched_lock`. The data structures
-are per-CPU; the lock is not. Splitting the lock per-CPU is a
-follow-up — every Schedule() call on every CPU still serialises
-on `g_sched_lock`.
+**Lock granularity**: each per-CPU runqueue has its own lock
+(`g_runq_locks`), and stealing and balancing try-lock the peer. The
+per-CPU fast path of lock-split step 4 is in place
+(`SchedSetPercpuFastpath`, counters in `SchedPercpuFastpathStats`);
+`g_sched_lock` still covers the remaining paths.
 
 **Lock-passing across `ContextSwitch`**: `Schedule()` holds
 `g_sched_lock` across the stack swap. The source CPU writes the
@@ -237,19 +237,18 @@ enqueue; } Schedule();` shape reopened a gap (lock dropped before
 dispatch a not-yet-descheduled task on a second CPU. The AP boot
 sentinel is created `no_requeue` (never `RunqueueOrSuspendPush`-ed —
 its `rsp`/`stack_base` are placeholders) and per-CPU idle tasks are
-affinity-pinned to their owning CPU. A residual heavy-churn SMP
-double-run remains — see the Roadmap entry "SMP task double-run
-under heavy scheduler churn".
+affinity-pinned to their owning CPU.
 
 **Work-stealing**: when `RunqueuePopRunnable` finds the local
-runqueue empty, `StealNormalFromPeer` walks peer CPUs round-robin
-(starting from `cpu_id+1`) and lifts the head of the first non-empty
-peer Normal-band queue. Stolen tasks have their `last_cpu` updated
-so the next wake routes to the stealer.
+runqueue empty, `StealNormalFromPeer` walks peer CPUs. It scans up to 32
+tasks per band, highest band first, and takes the first task allowed to
+run here. Stolen tasks have their `last_cpu` updated so the next wake
+routes to the stealer.
 
 The walk is **two-pass cluster-aware**: pass 0 visits only peers
 that share `self`'s `cluster_id` (NUMA node, or package on UMA
-boxes); pass 1 covers cross-cluster peers. On a single-cluster
+boxes); pass 1 covers cross-cluster peers, nearest first (ACPI SLIT
+distance). On a single-cluster
 machine pass 0 finds every peer (every `cluster_id == 0`) so the
 behaviour is identical to the pre-clustering scheduler — no
 regression. See [CPU Topology](CPU-Topology.md) for how cluster
@@ -260,15 +259,12 @@ placement nor work-stealing can — two CPUs both busy with
 long-running tasks, neither going idle, no new wake events. Fired
 from `OnTimerTick` every `kBalancePeriodTicks` (8 ticks ≈ 80 ms at
 100 Hz), phase-shifted by `cpu_id` so different CPUs balance on
-different ticks. Migrates one Ready task from the heaviest
-same-cluster peer when `peer.runq_normal_len ≥ self.runq_normal_len
-+ kBalanceMargin` (margin = 4). After one migration the delta drops
-to 2, which equals `kClusterPlacementMargin` — the wake-side floor
-— so the system settles without oscillation.
-
-Cross-cluster active migration is intentionally absent: the cache
-penalty for crossing a NUMA / package boundary dwarfs the imbalance
-cost. Cross-cluster idle peers are handled by work-stealing's pass 1.
+different ticks. Migrates one Ready task from a heavier peer. The
+balancer considers every online CPU: the required imbalance is
+`kBalanceMargin` (4 tasks) locally and grows with SLIT distance for
+remote nodes. After one local migration the delta drops to 2, which
+equals `kClusterPlacementMargin` — the wake-side floor — so the system
+settles without oscillation.
 
 **Hard CPU affinity**: each `Task` carries a `u32 affinity_mask`
 (bit `1u << cpu_id` = allowed). The default is the `kAffinityAll`
@@ -284,9 +280,8 @@ onto a CPU it may not run on; and `RunqueuePopRunnable` has a
 backstop that re-homes a task found on a now-forbidden runqueue
 (covers a runtime mask change). An all-online mask collapses back to
 `kAffinityAll` so "pin to every CPU" keeps the fast path.
-GAP: steal/balance inspect only the peer's queue *head*, so a
-pinned head can shadow a deeper stealable task — acceptable for v0,
-revisit on profile evidence. GAP: a task already *running* when its
+Steal and balance scan past a pinned head (up to 32 tasks per band).
+GAP: a task already *running* when its
 mask narrows migrates at its next reschedule, not instantly (no
 cross-CPU preemption kick in v0). `SchedSetAffinity(t, cpu)` remains
 as a one-CPU convenience wrapper over `SchedSetAffinityMask`.
@@ -295,9 +290,10 @@ as a one-CPU convenience wrapper over `SchedSetAffinityMask`.
 plus `kSmtSiblingPenalty` (2) when an SMT sibling of `p` (a CPU with
 the same `cpu::Topology::core_group`) already has Normal-band work.
 `PickClusterPlacement` and `PickBalanceVictim` compare effective load
-instead of raw length, so under light load runnable threads spread
-across distinct physical cores before two land on the SMT siblings of
-one core. The penalty equals `kClusterPlacementMargin`, so an idle
+instead of raw length. A waking task stays on its preferred CPU until
+that CPU has 2 or more queued Normal tasks; only then does placement
+prefer idle physical cores and P-cores. The penalty equals
+`kClusterPlacementMargin`, so an idle
 logical CPU on a busy core looks exactly as loaded as a logical CPU on
 an idle core that already has 2 queued tasks — the same equilibrium
 that keeps wake placement from oscillating. `StealNormalFromPeer` is
@@ -314,8 +310,8 @@ flat non-SMT boot.
 **Hybrid P/E-core bias**: `EffectiveLoad` adds a second,
 independent penalty (`kHybridEcorePenalty`, also 2) when the CPU is
 an E-core (`cpu::Topology::core_class == kCoreClassEff`) *and* an
-idle P-core still exists. So latency-sensitive Normal-band work
-fills idle P-cores first, but once every P-core is busy the penalty
+idle P-core still exists. So when placement moves work off its
+preferred CPU it picks idle P-cores first, but once every P-core is busy the penalty
 lifts and E-cores are used normally — no E-core starvation. The two
 penalties stack (an E-core whose SMT sibling is also busy is the
 least preferred). On non-hybrid parts every `core_class` is
@@ -326,8 +322,8 @@ SKIPs); the contract is locked by the decision-function test for
 real hardware.
 
 Boot self-tests (Phase::Userland): `sched-loadbalance-selftest`
-verifies the balancer decision function — same-cluster scoping, margin
-threshold, UP short-circuit. `smt-placement-selftest` verifies the
+verifies the balancer decision function — margin threshold (on a
+same-cluster peer), UP short-circuit. `smt-placement-selftest` verifies the
 `EffectiveLoad` sibling penalty, that `PickClusterPlacement` prefers a
 fully-idle physical core over an SMT sibling of a busy core, the
 non-SMT identity, and the one-`smt_primary`-per-`core_group`
@@ -407,13 +403,11 @@ must transition `Ready` and re-enqueue.
 
 ## Known Limits / GAPs
 
-- **`g_sched_lock` still global for the handoff.** Per-CPU runqueue
-  locks (`g_runq_locks`, class `kLockClassSchedRunq`) landed in the
-  bridge phase and bracket every list mutation, but they're held
-  *under* the global lock — dropping the global from the `Schedule()`
-  path is Roadmap **B2-followup** steps 3-4, deferred until a profile
-  shows contention (rewriting the context-switch UAF handshake isn't
-  worth the risk unprofiled). Wave 22 hardened the exit/reap handoff by
+- **`g_sched_lock` is still taken on the remaining paths.** Per-CPU
+  runqueue locks (`g_runq_locks`, class `kLockClassSchedRunq`) bracket
+  every list mutation, and the step-4 per-CPU fast path is in place; the
+  blocking and exit paths still hand off under the global lock.
+  Wave 22 hardened the exit/reap handoff by
   draining `PerCpu::ctxsw_dying_task_to_zombie`, setting
   `Task::zombie_queued`, pushing onto `g_zombies`, and waking
   `g_reaper_wq` atomically inside `SchedFinishTaskSwitch` before
@@ -486,8 +480,8 @@ shell: `autonomic`). See Design-Decisions 2026-05-18.
 
 ## Related Pages
 
-- [Memory Management](Memory-Management.md) — `Task` structs and stacks
-  come from `KMalloc`
+- [Memory Management](Memory-Management.md) — `Task` structs come from
+  `KMalloc`; stacks come from the guard-paged kernel stack arena
 - [Boot Path](Boot.md) — when scheduler comes online
 - [Process Model](Process-Model.md)
 - [SMP AP Bringup Scope](../advanced/SMP-AP-Bringup-Scope.md)
