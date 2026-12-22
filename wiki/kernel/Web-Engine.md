@@ -8,7 +8,7 @@
 > state.
 >
 > **Maturity:** v0 — every stage is boot self-tested. Renders a useful
-> subset of real HTML/CSS; the JS engine runs ES5-ish scripts. Many
+> subset of real HTML/CSS; the JS engine runs a bounded ES2015+ subset. Many
 > CSS/HTML/JS features are deliberately out of scope (see **Known
 > limits**).
 
@@ -47,7 +47,7 @@ RGBA canvas, then blits to the window.
 | HTML | `html.cpp`, `entities.cpp`, `dom.{h,cpp}` | Tokeniser + tree builder, void elements, comments, named/numeric entities, `<p>`/`<li>` recovery, raw-text elements (`script`/`style`/`title`/`textarea`) that close only on `</tag` followed by whitespace, `/` or `>` (so `</scripture>` inside a script stays text). Fragment parse (`ParseHtmlFragment`) backs `innerHTML`. |
 | CSS | `css*.cpp` (`parse`, `apply`, `values`, `ua`) | Selector parse, specificity cascade (incl. **`!important` cascade tier**), inheritance, the UA sheet, `display:none`, the common box/text/colour properties (incl. **1/2/3/4-value `margin`/`padding` shorthands**, **`#rgba`/`#rrggbbaa` hex colours**, **`em`/`rem` length units**, **Flexbox properties** — `display:flex`/`inline-flex`, `flex-direction`, `flex-wrap`, `flex-flow`, `justify-content`, `align-items`, `align-self`, `flex-grow`/`flex-shrink`/`flex-basis`, `flex` shorthand, `gap`/`row-gap`/`column-gap` — and **`min-width`/`max-width`/`min-height`/`max-height`**). **Multi-class compound selectors** (`li.item.active`), **structural pseudo-classes** — `:first-child`/`:last-child`/`:nth-child(an+b\|even\|odd)`/`:empty`, the **of-type family** (`:first-of-type`/`:last-of-type`/`:nth-of-type`/`:only-of-type`), the **from-end variants** (`:nth-last-child`/`:nth-last-of-type`), and `:only-child` — **attribute selectors** (`[attr]`, `[attr=]`, `~=`/`^=`/`$=`/`*=`), the **`>`/`+`/`~` combinators**, and **`:not(...)` + `:has(...)` with simple, compound, or complex selector arguments**. |
 | DOM bindings | `js_dom.cpp` | `document`/element host objects: `getElementById`, `getElementsByTagName`/`ClassName`, **`querySelector`/`querySelectorAll`/`matches`/`closest` backed by the full CSS selector engine** (combinators, multi-class, attribute, structural/relational pseudos, and comma selector lists), `classList` (`add`/`remove`/`contains`/`toggle`/`replace`/`item`/`length`), a **live event model** (`addEventListener`/`removeEventListener`/`dispatchEvent`/`click()` with capture + target + bubble phases over an unbounded event path (one interpreter step per node visited); a throwing listener no longer stops the walk or drops `preventDefault()`, the first error is re-raised afterwards; `stopPropagation` lets the same node finish while `stopImmediatePropagation` does not; engine-builtin and bound functions work as listeners and timer callbacks; `capture`/`once`/`passive` options with **`passive: true` `preventDefault()` suppression**, `stopPropagation`/`preventDefault`, `currentTarget`/`bubbles`/`key`/`keyCode`, and `JsDomContextDispatchEvent`/`Key`), tree navigation & mutation (`children`, `firstElementChild`, `lastElementChild`, `nextElementSibling`, `previousElementSibling`, `parentElement`, `lastChild`, `previousSibling`, `insertBefore`, `replaceChild`, `remove`, `cloneNode` (also of a fragment), `contains`), `<template>.content` (inert fragment, read by `innerHTML`, cloned deep), in-place `textContent`/`setAttribute` buffer reuse, and `innerHTML` get **and set**. |
-| JavaScript | `js/*` | Lexer (incl. `\xHH` and `\uXXXX` UTF-8 escapes) → Pratt parser → tree-walking interp. Closures, `for`/`while`, recursion, objects/arrays, **`++`/`--` (prefix + postfix)**, **`try`/`catch`/`finally`/`throw`**, **prototype chain** (`Object.prototype`), **template literals**, object-to-primitive coercion, `JSON.parse`/`stringify`, **a bounded RegExp engine** (`regexp*.cpp` — bytecode + explicit backtrack stack, step-budget-bounded), `new` (native constructors and user functions), **`Promise`** (`then`/`catch`/`finally`, `resolve`/`reject`/`all`/`race`, `queueMicrotask`; microtask checkpoints after every timer callback, script and event dispatch; a tab-context reset drops still-queued jobs, see `JsDomContextPendingMicrotasks`; no async/await or `fetch` yet). Built-ins: `Array` (`isArray`, `map`/`filter`/`forEach`/`find`/`findIndex`/`some`/`every`/`reduce`/`slice`/`concat`/`reverse`/`shift`/`unshift`/`includes`/`indexOf`/`join`/…), `String` (incl. function-replacer `replace`/`replaceAll`, regex capture-splicing `split`, UTF-8 NBSP `trim`/`trimStart`/`trimEnd`, `startsWith`/`endsWith`/`includes`/`repeat`/`padStart`/`padEnd`/`substring`/`lastIndexOf`/`fromCharCode`), `Number` (`toFixed`, `toString(radix)` with fractional digits), `Math`, **`Date`** (`new Date(ms\|isoStr\|y,m,...)`, `Date.now`, `Date.parse`, `Date.UTC`, UTC getters + setters, `toISOString`), `Object.keys`/`values`/`entries`/`assign`/`hasOwnProperty` (strict insertion order across multi-chunk objects), `parseInt(radix)`/`parseFloat`/`isNaN`/`isFinite`. |
+| JavaScript | `js/*` | Two-pass lexer (see **Script size**) → Pratt parser → tree-walking interp. Closures, `arguments`, `?.`, `??`, `**`, the bitwise / shift operators and every assignment form incl. `&&=` `\|\|=` `??=`, `for`/`while`, recursion, objects/arrays, **`++`/`--` (prefix + postfix)**, **`try`/`catch`/`finally`/`throw`**, **prototype chain** (`Object.prototype`), **template literals**, object-to-primitive coercion, `JSON.parse`/`stringify`, **a bounded RegExp engine** (`regexp*.cpp` — bytecode + explicit backtrack stack, step-budget-bounded), `new` (native constructors and user functions), **`Promise`** (`then`/`catch`/`finally`, `resolve`/`reject`/`all`/`race`, `queueMicrotask`; microtask checkpoints after every timer callback, script and event dispatch; a tab-context reset drops still-queued jobs, see `JsDomContextPendingMicrotasks`; no async/await or `fetch` yet). Built-ins: `Array` (`isArray`, `map`/`filter`/`forEach`/`find`/`findIndex`/`some`/`every`/`reduce`/`slice`/`concat`/`reverse`/`shift`/`unshift`/`splice`/`includes`/`indexOf`/`join`/…), `String` (incl. function-replacer `replace`/`replaceAll`, regex capture-splicing `split`, UTF-8 NBSP `trim`/`trimStart`/`trimEnd`, `startsWith`/`endsWith`/`includes`/`repeat`/`padStart`/`padEnd`/`substring`/`lastIndexOf`/`fromCharCode`), `Number` (`isInteger`/`isSafeInteger`/`isFinite`/`isNaN`, the safe-integer constants, `toFixed`, `toString(radix)` with fractional digits), `Boolean`, `Math` (incl. `PI` `E` `trunc` `sign` `hypot` `log2` `log10` `cbrt`), `console.log`/`info`/`warn`/`error`/`debug` (one page console), `encodeURI(Component)`/`decodeURI(Component)` with `URIError`, **`Date`** (`new Date(ms\|isoStr\|y,m,...)`, `Date.now`, `Date.parse`, `Date.UTC`, UTC getters + setters, `toISOString`), `Object.keys`/`values`/`entries`/`assign`/`hasOwnProperty` (strict insertion order across multi-chunk objects), `parseInt(radix)`/`parseFloat`/`isNaN`/`isFinite`. |
 | Layout | `layout*.cpp` (`layout`, `layout_inline`, `layout_flex`), `display_list.h` | Block formatting (vertical stacking, margin/border/padding box, width/height + min/max clamping), inline formatting (line boxes, word wrap, text-align), **CSS Flexbox** (`display:flex`/`inline-flex`, all 4 directions, `nowrap`/`wrap`/`wrap-reverse`, all 6 `justify-content` modes, `align-items`/`align-self`, integer fixed-point `flex-grow`/`flex-shrink`/`flex-basis` with CSS §9.7 min/max freeze loop, `gap`/`row-gap`/`column-gap`, nested flex containers, anonymous text flex items), `<img>` boxes, **anonymous-block wrapping**, the **block-in-inline split**, and **vertical margin collapsing** (adjacent-sibling + parent-child + empty-block). |
 | Paint | `paint.cpp` | Fills, glyph runs, borders, image blits, clip rects, scroll offset → framebuffer. |
 | Images | `png.cpp`, `jpeg.cpp` | PNG: greyscale/palette/truecolour ±alpha, bit depths **1/2/4/8/16**, **Adam7 interlacing**, tRNS (full 16-bit compare at depth 16), **APNG**. JPEG: baseline + progressive, 4:2:0 / 4:2:2 / greyscale. Both reject corrupt/truncated input. |
@@ -227,16 +227,28 @@ the only live path.
 ## Known limits (greppable `// GAP:`)
 
 - **JS:** `Array`/`String`/`Number` methods dispatch through a
-  special-cased path rather than real `Array.prototype` objects. `toFixed`
-  rounds half-away and carries only binary32 precision.
-  `try`/`catch`/`finally`/`throw` work, including the ES2019 optional catch
-  binding (`catch {}` without `(e)`); `TypeError` / `RangeError` raised by
-  the engine are catchable, while the step-budget `Timeout` / stack-guard
-  `Overflow` propagate **through** `try`/`catch` by design.
+  special-cased path: there is no `Array.prototype` or `String.prototype`
+  object, so `Array.prototype.slice.call(x)` fails while `[].slice.call(x)`
+  works. `new String(x)` / `new Number(x)` / `new Boolean(x)` give the
+  primitive. `arguments` is not linked to the parameters, and writing past its
+  end raises its `length`. Reading
+  `undefined` always gives the value undefined, even where a parameter has
+  that name. `(a?.b)()` calls with `this` undefined. No generators, `async`
+  functions or `#private` names. `toFixed` rounds half-away and carries only
+  binary32 precision. `**` and `Math.pow` are exact for whole numbers with an
+  exponent under 64 and a result up to 2^53; outside that a negative base gives
+  `NaN` (`(-2)**62`, `(-2.5)**2`) and `0**-1` gives 0. `Math.pow` does not
+  convert string arguments. `TypeError` / `RangeError` raised by the engine are
+  catchable, while the step-budget `Timeout` / stack-guard `Overflow`
+  propagate **through** `try`/`catch` by design.
   The **RegExp** engine is a bounded subset supporting `g`, `i`, `m`,
   `s` (dotAll), `u` (unicode — UTF-8 code-point matching, `\u{H...}`,
   surrogate-pair combining, bounded `ReUnicodeRange` classes, strict
-  identity-escape validation), and `y` (sticky — strict `lastIndex`
+  identity-escape validation; without `u`, `\xHH` / `\uXXXX` match the character
+  too, except surrogate escapes: a pair such as `\ud83d\ude00` matches only with
+  `u`, and a lone half matches in neither mode; a class such as
+  `[\u4e00-\u9fa5]` without `u` still matches single bytes, so `[\xA0]` also
+  matches the second byte of U+00E0), and `y` (sticky — strict `lastIndex`
   anchoring across `exec`/`test`/`String.match`/`replace`/`split`/`search`,
   pinned by `selftest.cpp` 70b–70f and `tests/host/test_js_regexp_uy.cpp`);
   Wave 12 added positive/negative lookahead & lookbehind, numeric backreferences
@@ -477,6 +489,20 @@ function that stores a pointer into any older object keeps its whole scope; a
 string returned in a loop is re-allocated once per call (the previous value is
 not reclaimed without a collector). A new direct writer of a JS container that
 bypasses the `object.cpp` primitives must call `Arena::NoteMutation` itself.
+
+## Script size
+
+The lexer scans a script twice. The first pass counts the tokens and allocates
+nothing; the second fills an array of exactly that size at the **top** end of
+the arena (`Arena::AllocTop`), and `ParseScript` gives it back when the tree is
+built. A `Token` is at most 32 bytes. A literal without escapes is a slice of
+the source; one with escapes gets a buffer of its decoded length. What a script
+keeps is therefore its tree plus its source: `JsDomContextRunScript` copies the
+source into the JS arena, because the tree points into it and a page can rewrite
+its own `<script>` text while a callback is still registered.
+
+A script that does not lex or parse leaves nothing in the arena. Its message and
+line go to the page console (`[web] script error, line N: ...`).
 
 ## Threading & Locking Model
 

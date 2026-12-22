@@ -108,8 +108,9 @@ a spinlock. No allocation, every stack frame stays under 4 KiB.
   not -1, so `VfsWriteNode` commits the real size to the quota ledger. -1
   means nothing was transferred.
 - `Smb2ListDirStream` pages QUERY_DIRECTORY until `STATUS_NO_MORE_FILES`.
-  A success reply with no entries, or 65536 pages without an end, returns
-  -1 (incomplete) rather than a truncated count.
+  A success reply with no entries, or a listing the server does not end
+  (limits in [VFS](../filesystem/VFS.md)), returns -1 (incomplete) rather
+  than a truncated count. The directory handle is closed either way.
 
 ## Message signing
 

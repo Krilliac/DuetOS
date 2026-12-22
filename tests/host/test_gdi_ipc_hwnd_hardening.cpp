@@ -708,6 +708,45 @@ int TestNamedPipeDisconnectEndsTheSession()
 
 // One client at a time. A client that came between the end of the last one and
 // the server's disconnect would lose what it wrote with success.
+// What an epoll watch asks (PipePollTokens, PipeWritersGone), through the index
+// a client holds: a token of its session, not a slot number.
+int TestNamedPipePollThroughAClientToken()
+{
+    NamedPipeHostReset();
+    PipePoolHostReset();
+    const NamedKObjectScope scope = MakeDomainNamedScope(6u, 1u);
+    const i32 idx = PipeAllocForOwner(PipeOwner{12u});
+    ASSERT_TRUE(idx >= 0);
+    const u32 server = static_cast<u32>(idx);
+    u32 gen = 0;
+    const i32 slot = NamedPipeRegisterServerScoped(scope, "t", server, /*server_is_writer=*/false, &gen);
+    ASSERT_TRUE(slot >= 0);
+    EXPECT_FALSE(duetos::ipc::PipeWritersGone(server)); // no client yet: the server waits for one
+
+    u32 client = 0;
+    bool server_is_writer = true;
+    ASSERT_TRUE(NamedPipeConnectClientScoped(scope, "t", &client, &server_is_writer));
+    EXPECT_TRUE(client >= duetos::ipc::kPipePoolCap);
+    EXPECT_FALSE(duetos::ipc::PipeWritersGone(client));
+    u64 readable = 0;
+    u64 writable = 0;
+    duetos::ipc::PipePollTokens(client, &readable, &writable);
+
+    EXPECT_TRUE(NamedPipeDisconnect(slot, gen));
+    EXPECT_TRUE(duetos::ipc::PipeWritersGone(client));
+    u64 readable_after = 0;
+    u64 writable_after = 0;
+    duetos::ipc::PipePollTokens(client, &readable_after, &writable_after);
+    EXPECT_TRUE(readable_after != readable);
+    EXPECT_TRUE(writable_after != writable);
+
+    PipeReleaseWrite(client);
+    PipeReleaseRead(server);
+    NamedPipeOnServerClose(slot, gen);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+    return 0;
+}
+
 int TestNamedPipeBusyUntilDisconnect()
 {
     NamedPipeHostReset();
@@ -992,6 +1031,8 @@ int main()
     if (int rc = TestNamedPipePeerClose(); rc != 0)
         return rc;
     if (int rc = TestNamedPipeDisconnectEndsTheSession(); rc != 0)
+        return rc;
+    if (int rc = TestNamedPipePollThroughAClientToken(); rc != 0)
         return rc;
     if (int rc = TestNamedPipeBusyUntilDisconnect(); rc != 0)
         return rc;

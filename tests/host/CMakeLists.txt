@@ -6115,6 +6115,35 @@ host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64
 host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 DoTruncate" w2j_do_truncate)
 host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_io.cpp "bool LinuxRegularWriteClamp" w2j_regular_write_clamp)
 
+# d-rofs: a Linux path under a mount (SMB2, NFS, exFAT, ext4, NTFS, stale, read-only) never falls through to FAT32 volume 0.
+add_host_test(linux_mount_gate_rofs)
+target_compile_definitions(test_linux_mount_gate_rofs PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "static inline bool RequireFsWrite" lmg_require_fs_write)
+host_kernel_function_optional(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "static inline bool LinuxFat32MountVisible" lmg_fat32_mount_visible)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "u64 MutPathLen" lmg_mut_path_len)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "bool CopyMutPath" lmg_copy_mut_path)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "bool ResolveRamVolForMutation" lmg_resolve_ramvol)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "bool ResolveDuetFsForMutation" lmg_resolve_duetfs)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "u32 Fat32VolumeIndexOf" lmg_fat32_volume_index_of)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "void PublishRamVolEvent" lmg_publish_ramvol)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "void PublishDuetFsEvent" lmg_publish_duetfs)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "void PublishFat32Event" lmg_publish_fat32)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "const fs::fat32::Volume* ResolveFat32ForMutation" lmg_resolve_fat32)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 LinuxTruncateLengthError" lmg_truncate_length_error)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 DuetFsTruncateErrno" lmg_duetfs_truncate_errno)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 UnlinkCanonical" lmg_unlink)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 MkdirCanonical" lmg_mkdir)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 RmdirCanonical" lmg_rmdir)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "bool Fat32NoReplaceAllow" lmg_noreplace_allow)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 RenameFlagsError" lmg_rename_flags_error)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 RenameCanonical" lmg_rename)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 LinuxDuetFsReadOnlyCreateError" lmg_ro_create_error)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 DoTruncate" lmg_do_truncate)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 DoSymlinkat" lmg_do_symlinkat)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_pathutil.cpp "const char* StripFatPrefix" lmg_strip_fat_prefix)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/extra_syscalls.cpp "i64 DoNameToHandleAt" lmg_do_name_to_handle_at)
+host_kernel_function_optional(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 RefusalAfterLookup" lmg_refusal_after_lookup)
+
 # w2n (E-B14/B15/B26/B27/B28): the DX/DirectSound userland DLLs compiled
 # verbatim into C host tests that check caller-struct sizes and offsets
 # (guard bytes + exact-size heap buffers under ASan). GNU inline asm in the
@@ -7888,6 +7917,10 @@ if(NOT MSVC)
 add_host_test(storage_raid_destroy_w3u_c1)
 target_compile_definitions(test_storage_raid_destroy_w3u_c1 PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_storage_raid_destroy_w3u_c1 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/raid.cpp")
+# d-rofs: read-only partition views for a disk with an MBR partition table.
+add_host_test(mbr_partition_views_rofs)
+target_compile_definitions(test_mbr_partition_views_rofs PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
+target_sources(test_mbr_partition_views_rofs PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/fs/gpt.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp")
 add_host_test(gpt_reattach_reprobe_w3u_c1)
 target_compile_definitions(test_gpt_reattach_reprobe_w3u_c1 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
 target_sources(test_gpt_reattach_reprobe_w3u_c1 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/fs/gpt.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp")
@@ -7941,7 +7974,6 @@ host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64
 # fu-chmod: FAT32 / exFAT chmod + chown are a silent no-op (vfat quiet). The real backend decision for
 # w3u_bd_fs_metadata: the stat-identity check, the path and fd resolvers, and the legacy /disk/0 helpers.
 host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_pathutil.cpp "const char* StripFatPrefix" fuchmod_strip_fat_prefix)
-host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "static inline bool LinuxFat32MountVisible" fuchmod_fat32_mount_visible)
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "u64 StatU64At" fuchmod_stat_u64_at)
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool StatIsFat32Node" fuchmod_stat_is_fat32_node)
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "bool ResolveModelessFatForMutation" fuchmod_resolve_modeless_fat)
@@ -8000,6 +8032,7 @@ host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 Do
 host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 DoPwritev2" lfio_do_pwritev2)
 host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 DoSendfile" lfio_do_sendfile)
 host_kernel_function(linux_file_io_w3ubc subsystems/linux/syscall_io.cpp "i64 DoSyncFileRange" lfio_do_sync_file_range)
+host_kernel_function(linux_file_io_w3ubc subsystems/linux/extra_syscalls.cpp "i64 DoCopyFileRange" lfio_do_copy_file_range)
 # w3u-d5: triage-D H5 HTTP/cookies - ParseUrl query/fragment split (http + browser), Host: with non-default port, interim 1xx skipped, per-hop Cookie provider across redirects, cookie Path=/dir/ prefix match + query-free path, malformed Max-Age ignored, staged COOKIES.TXT replace + COOKIES.TMP recovery/promotion, no wedge after a retained/recovery staging copy, empty-jar save wipes both names, browser hop cookies follow the auth session (E-S7), If-None-Match not forwarded across redirects, pool POST never replayed on stale EOF, cache skips Vary / honours Age / never stores redirected or bare-304 responses; real http.cpp, http_pool.cpp, cookies.cpp, browser.cpp ParseUrl / OnSetCookie / BuildHopCookies.
 add_host_test(net_http_cookies_w3u_d5)
 target_compile_definitions(test_net_http_cookies_w3u_d5 PRIVATE DUETOS_HOST_TEST=1)
@@ -11307,6 +11340,12 @@ set_property(
 )
 endif()
 
+# d-rofs: the shell's cat reads exFAT, ext4 and NTFS files, VfsCatNode extracted
+# verbatim from kernel/shell/shell_filesystem.cpp.
+add_host_test(shell_cat_foreign_rofs)
+target_compile_definitions(test_shell_cat_foreign_rofs PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(shell_cat_foreign_rofs shell/shell_filesystem.cpp "bool VfsCatNode" scf_vfs_cat_node)
+
 # FIX-dp-fat32-ntfs-route: file_route read-only mount enforcement (gm:s23:00),
 # canary/persistence + DuetFS inode canary tracking (gm:s23:01), and RamVol
 # handle is_canary stamping (gm:s23:02), extracted verbatim from kernel/fs/file_route.cpp.
@@ -11319,6 +11358,13 @@ host_kernel_function(dp_file_route_security fs/file_route.cpp "bool ParseDuetFsP
 host_kernel_function(dp_file_route_security fs/file_route.cpp "bool DuetFsResolvedMatchesPin" dpfr_duetfs_matches_pin)
 host_kernel_function(dp_file_route_security fs/file_route.cpp "bool ParseRamVolPath" dpfr_parse_ramvol_path)
 host_kernel_function(dp_file_route_security fs/file_route.cpp "bool ParseNtfsPath" dpfr_parse_ntfs_path)
+host_kernel_function_optional(dp_file_route_security fs/file_route.cpp "bool ParseExfatPath" dpfr_parse_exfat_path)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "bool IsLiveFileKind" dpfr_is_live_file_kind)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "u64 DeliverRegularRead" dpfr_deliver_regular_read)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "u64 HandleSize" dpfr_handle_size)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "static u64 ReadForProcessImpl" dpfr_read_for_process_impl)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "u64 ReadForProcess" dpfr_read_for_process)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "u64 DuplicateForChild" dpfr_duplicate_for_child)
 host_kernel_function(dp_file_route_security fs/file_route.cpp "bool AllowRenameEndpoints" dpfr_allow_rename_endpoints)
 host_kernel_function(dp_file_route_security fs/file_route.cpp "u64 OpenForProcess" dpfr_open_for_process)
 host_kernel_function(dp_file_route_security fs/file_route.cpp "bool FileWriteKindRequiresFsWriteCap" dpfr_file_write_cap_kind)
@@ -13267,3 +13313,80 @@ add_host_test(security_event_dump)
 target_compile_definitions(test_security_event_dump PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_security_event_dump PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/event_ring.cpp")
 host_kernel_function(security_event_dump shell/shell_security.cpp "void CmdSecEvents" sed_cmd_secevents)
+
+# fx-theme-restore: a theme read back from SESSION.CFG (or named again in the
+# shell) is published to every surface that keeps its own colours. Real
+# theme.cpp; the restore path and the `theme` command are lifted out of their
+# kernel files.
+add_host_test(session_theme_apply)
+target_sources(test_session_theme_apply PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/theme.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
+)
+fuvm_extract_span(session_theme_apply core/session_restore.cpp "constexpr const char kCfgPath[]" "    bool owns_ = false;\n};" sta_session_state)
+host_kernel_function(session_theme_apply core/session_restore.cpp "bool ParseU32" sta_parse_u32)
+host_kernel_function(session_theme_apply core/session_restore.cpp "bool ParseI32" sta_parse_i32)
+host_kernel_function(session_theme_apply core/session_restore.cpp "bool ParseI64" sta_parse_i64)
+host_kernel_function(session_theme_apply core/session_restore.cpp "bool KeyboardLayoutFromName" sta_layout_from_name)
+host_kernel_function(session_theme_apply core/session_restore.cpp "bool ApplyOne" sta_apply_one)
+host_kernel_function(session_theme_apply core/session_restore.cpp "void HeldWinForget" sta_held_win_forget)
+host_kernel_function(session_theme_apply core/session_restore.cpp "void ApplyPayload" sta_apply_payload)
+host_kernel_function_optional(session_theme_apply core/session_restore.cpp "void ApplySavedSession" sta_apply_saved_session)
+host_kernel_function(session_theme_apply core/session_restore.cpp "void SessionRestoreApply" sta_session_restore_apply)
+host_kernel_function(session_theme_apply shell/shell_dispatch.cpp "void ApplyThemeAndRepaint" sta_apply_theme_and_repaint)
+host_kernel_function(session_theme_apply shell/shell_dispatch.cpp "void CmdTheme" sta_cmd_theme)
+if(NOT MSVC)
+    target_compile_options(test_session_theme_apply PRIVATE
+        -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
+endif()
+
+# g-linux-events: the whole syscall_async_io.cpp (epoll, timerfd, signalfd) over the real pipe and eventfd pools,
+# with a fake fd table and clocks (linux_async_io_rig.h).
+function(add_linux_async_io_test name)
+    add_host_test(${name})
+    target_compile_definitions(test_${name} PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(test_${name} PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/pipe_pool.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/syscall_pipe.cpp")
+    target_compile_options(test_${name} PRIVATE -Wno-sign-conversion)
+endfunction()
+if(NOT MSVC)
+    add_linux_async_io_test(linux_epoll_trigger_modes)
+    add_linux_async_io_test(linux_timerfd_clock)
+    host_kernel_function(linux_timerfd_clock subsystems/linux/syscall_time.cpp "void SetRealtimeOffsetNs" ltfd_set_realtime_offset)
+    add_linux_async_io_test(linux_timerfd_poll_latency)
+    host_kernel_function(linux_timerfd_poll_latency subsystems/linux/syscall_misc.cpp "u64 MsToTicksCeil" ltip_ms_to_ticks)
+    host_kernel_function(linux_timerfd_poll_latency subsystems/linux/syscall_misc.cpp "i64 SleepPollTimeoutMs" ltip_sleep)
+    host_kernel_function(linux_timerfd_poll_latency subsystems/linux/syscall_misc.cpp "i64 DoSelectCommon" ltip_select)
+    host_kernel_function(linux_timerfd_poll_latency subsystems/linux/syscall_misc.cpp "i64 DoPoll" ltip_poll)
+endif()
+if(NOT MSVC)
+    add_host_test(linux_posix_timer_clock)
+    target_compile_definitions(test_linux_posix_timer_clock PRIVATE DUETOS_HOST_TEST=1)
+endif()
+add_host_test(linux_xattr_identity)
+target_compile_definitions(test_linux_xattr_identity PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_linux_xattr_identity PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/syscall_xattr.cpp")
+
+# g-native-small: SetEntriesInAcl carries object and callback ACEs over whole.
+add_host_test(acl_set_entries)
+
+# g-native-small: key wiping uses word stores and the SHA family wipes once per call.
+add_host_test(crypto_wipe)
+target_sources(
+    test_crypto_wipe
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+)
+target_compile_definitions(test_crypto_wipe PRIVATE DUETOS_WIPE_HOST_COUNT=1)
+
+# g-native-small: ps and Task Manager list a task in a wait with no timeout.
+add_host_test(sched_enumerate)
+target_compile_definitions(test_sched_enumerate PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(sched_enumerate sched/sched.cpp "void SchedEnumerate" sched_enumerate)
+
+# A JS String value never wraps a failed allocation (kernel/web).
+add_test(NAME js_string_producer_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-js-string-producer-contract.py")

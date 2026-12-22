@@ -168,7 +168,7 @@ struct Socket
     u32 udp_head;
     u32 udp_tail;
     u32 udp_count;
-    u32 _pad2;
+    u32 poll_arrivals;   // datagrams and loopback connections ever queued (SocketPollStateRead)
     SocketDgram* udp_rx; // KMalloc'd kSocketUdpRxQueueCap * sizeof(SocketDgram)
 
     // SOCK_STREAM — a handle into the TCB table (net/tcp.cpp). 0
@@ -350,6 +350,18 @@ bool SocketHasPendingAccept(u32 idx);
 bool SocketStreamReadReady(u32 idx);
 bool SocketStreamWriteReady(u32 idx);
 bool SocketPeerClosed(u32 idx);
+
+/// What an edge-triggered or EPOLLRDHUP poll needs beside the ready probes
+/// above. The tokens behave like tcp::PollTokens / ipc::PipePollTokens;
+/// `peer_finished` is true once a connected stream's peer has stopped sending,
+/// even while its last bytes are still unread. False for an invalid slot.
+struct SocketPollState
+{
+    u64 in;
+    u64 out;
+    bool peer_finished;
+};
+bool SocketPollStateRead(u32 idx, SocketPollState* out);
 i32 SocketUnixPeerOf(u32 idx);
 i32 SocketFindUnixBound(const char* path, u32 path_len, u16 type);
 
@@ -441,7 +453,11 @@ bool SocketUdpDispatchV6(u32 iface_index, const Ipv6Address& src_ip6, const Ipv6
 bool SocketBind(u32 idx, Ipv4Address local_ip, u16 local_port);
 
 /// Set peer endpoint. UDP: just records peer. TCP: kicks off the
-/// active-connect state machine in tcp::Connect.
+/// active-connect state machine in tcp::Connect. Blocks up to
+/// `timeout_ticks` (10 s without it) for the TCP handshake; resolving the
+/// next hop's MAC address first can add up to 0.6 s.
+inline constexpr u64 kSocketConnectTimeoutTicks = 1000u;
+bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port, u64 timeout_ticks);
 bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port);
 
 /// Mark socket as listening (TCP). Allocates a tcp::TcbId via

@@ -572,6 +572,31 @@ void TestIdenticalEventsCoalesce()
     }
 }
 
+// g-linux-events: poll and epoll see queued events, and every new event or
+// read changes the edge-trigger token.
+void TestPollState()
+{
+    core::Process* trusted = &g_procs[0];
+    EXPECT_TRUE(Watch(trusted, "/disk/0/poll", kInCreate) > 0);
+    (void)Drain(trusted);
+    const u32 idx = g_inotify_idx[trusted];
+    const fs::FsWatchVolume vol = Vol(fs::VfsBackend::Fat32, 0);
+    u64 empty = 0;
+    u64 one = 0;
+    u64 two = 0;
+    u64 drained = 0;
+    EXPECT_FALSE(InotifyPollState(idx, &empty));
+    fs::FsWatchPublishOnVolume(vol, "/poll/a", kFsCreate);
+    EXPECT_TRUE(InotifyPollState(idx, &one));
+    EXPECT_NE(one, empty);
+    fs::FsWatchPublishOnVolume(vol, "/poll/b", kFsCreate);
+    EXPECT_TRUE(InotifyPollState(idx, &two));
+    EXPECT_NE(two, one);
+    (void)Drain(trusted);
+    EXPECT_FALSE(InotifyPollState(idx, &drained));
+    EXPECT_NE(drained, two);
+}
+
 void TestDontFollowAndErrors()
 {
     core::Process* trusted = &g_procs[0];
@@ -604,6 +629,7 @@ int main()
     TestDeepJailPrefix();
     TestRenameCookie();
     TestIdenticalEventsCoalesce();
+    TestPollState();
     TestDontFollowAndErrors();
     return duetos_host_test::finish_main("linux_inotify_namespace_deep");
 }

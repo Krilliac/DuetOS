@@ -26,10 +26,8 @@ DUETOS_NO_SANITIZE_WRAP u32 RotR(u32 v, u32 n)
     return (v >> n) | (v << (32u - n));
 }
 
-DUETOS_NO_SANITIZE_WRAP void Sha256ProcessBlock(Sha256Ctx& ctx, const u8* block)
+DUETOS_NO_SANITIZE_WRAP void Sha256ProcessBlock(Sha256Ctx& ctx, const u8* block, u32 (&w)[64])
 {
-    u32 w[64];
-    ScopeWipe wipe_w{w, sizeof(w)};
     for (u32 i = 0; i < 16; ++i)
     {
         w[i] = (static_cast<u32>(block[i * 4]) << 24) | (static_cast<u32>(block[i * 4 + 1]) << 16) |
@@ -100,6 +98,11 @@ void Sha256Update(Sha256Ctx& ctx, const u8* data, u32 length)
 {
     if (data == nullptr || length == 0)
         return;
+    // One message schedule for the whole call, wiped once on the way out. It is
+    // left alone when the call only buffers bytes.
+    u32 w[64];
+    const bool hashes_a_block = static_cast<u64>(ctx.buffered_bytes) + length >= kSha256BlockBytes;
+    ScopeWipe wipe_w{w, hashes_a_block ? sizeof(w) : 0};
     ctx.length_bits += static_cast<u64>(length) * 8u;
 
     u32 i = 0;
@@ -113,13 +116,13 @@ void Sha256Update(Sha256Ctx& ctx, const u8* data, u32 length)
         i = take;
         if (ctx.buffered_bytes == kSha256BlockBytes)
         {
-            Sha256ProcessBlock(ctx, ctx.block);
+            Sha256ProcessBlock(ctx, ctx.block, w);
             ctx.buffered_bytes = 0;
         }
     }
     while (HasFullBlock(i, length, kSha256BlockBytes))
     {
-        Sha256ProcessBlock(ctx, data + i);
+        Sha256ProcessBlock(ctx, data + i, w);
         i += kSha256BlockBytes;
     }
     while (i < length)
@@ -130,19 +133,21 @@ void Sha256Final(Sha256Ctx& ctx, u8 out[kSha256DigestBytes])
 {
     if (out == nullptr || ctx.buffered_bytes >= kSha256BlockBytes)
         return;
+    u32 w[64];
+    ScopeWipe wipe_w{w, sizeof(w)};
     ctx.block[ctx.buffered_bytes++] = 0x80;
     if (ctx.buffered_bytes > kSha256BlockBytes - 8)
     {
         while (ctx.buffered_bytes < kSha256BlockBytes)
             ctx.block[ctx.buffered_bytes++] = 0;
-        Sha256ProcessBlock(ctx, ctx.block);
+        Sha256ProcessBlock(ctx, ctx.block, w);
         ctx.buffered_bytes = 0;
     }
     while (ctx.buffered_bytes < kSha256BlockBytes - 8)
         ctx.block[ctx.buffered_bytes++] = 0;
     for (i32 i = 7; i >= 0; --i)
         ctx.block[ctx.buffered_bytes++] = static_cast<u8>((ctx.length_bits >> (i * 8)) & 0xFFu);
-    Sha256ProcessBlock(ctx, ctx.block);
+    Sha256ProcessBlock(ctx, ctx.block, w);
 
     for (u32 i = 0; i < 8; ++i)
     {

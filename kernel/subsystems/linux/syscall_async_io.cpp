@@ -29,14 +29,18 @@
  *              helpers exposed by the pipe / eventfd / socket /
  *              timerfd surfaces, then parks on a shared publication
  *              sequence. Fd kinds without wake hooks retain the v0
- *              100 ms fallback cadence.
+ *              100 ms fallback cadence. EPOLLET and EPOLLONESHOT
+ *              watches carry an EpollTrigger (epoll_trigger.h).
  *
  * CLOEXEC publication is atomic with fd installation. NONBLOCK is retained
  * in the shared open-file description and snapshotted before a read can park.
  */
 
 #include "subsystems/linux/devpts_linux.h"
+#include "subsystems/linux/epoll_trigger.h"
+#include "subsystems/linux/inotify.h"
 #include "subsystems/linux/linux_exit_work.h"
+#include "subsystems/linux/linux_time_rules.h"
 #include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
@@ -72,14 +76,6 @@ constexpr u32 kLinuxFdCap = 16;
 // 100 Hz scheduler tick → 10 ms per tick → 10_000_000 ns per tick.
 constexpr u64 kTickNs = 10'000'000ull;
 
-// Linux epoll event-bit subset we honour. Real Linux exposes more,
-// but EPOLLIN / EPOLLOUT / EPOLLERR / EPOLLHUP are what every
-// blocking polyfill checks for.
-constexpr u32 kEPOLLIN = 0x001;
-constexpr u32 kEPOLLOUT = 0x004;
-constexpr u32 kEPOLLERR = 0x008;
-constexpr u32 kEPOLLHUP = 0x010;
-
 struct Timerfd
 {
     bool in_use;
@@ -90,8 +86,10 @@ struct Timerfd
     u64 next_expiry_tick; // SchedNowTicks() target; 0 = disarmed
     u64 interval_ticks;   // 0 = one-shot
     u64 expirations;      // accumulated since last read
-    u32 clock_id;
-    u32 _pad2;
+    u64 expired_total;    // accumulated for ever: the edge-trigger token
+    u64 abs_ns;           // absolute arm: time of the next expiry on `clock`; 0 = relative or disarmed
+    LinuxClockAxis clock;
+    u8 _pad2[7];
     u64 generation;
     u64 read_sequence;
     sched::WaitQueue read_wq;
@@ -114,9 +112,10 @@ struct EpollWatch
     bool in_use;
     u8 _pad[3];
     u32 source_fd;
-    u32 events; // EPOLLIN / EPOLLOUT / EPOLLERR / EPOLLHUP
+    u32 events; // epoll_event.events as given, mode flags included
     u32 _pad2;
-    u64 user_data; // epoll_event.data — opaque to us
+    u64 user_data;        // epoll_event.data, opaque to us
+    EpollTrigger trigger; // used by EPOLLET / EPOLLONESHOT watches only
     core::LinuxFdAcquired acquired;
 };
 
@@ -130,6 +129,7 @@ struct Epoll
     u32 watch_count;
     u32 _pad2;
     u64 generation;
+    u64 next_epoch; // source of EpollTrigger::epoch, never reused
     EpollWatch watches[kEpollWatchCap];
 };
 
@@ -327,7 +327,7 @@ struct SignalfdPin
     explicit operator bool() const { return signalfd != nullptr; }
 };
 
-i32 TimerfdAlloc(u32 clock_id)
+i32 TimerfdAlloc(LinuxClockAxis clock)
 {
     sync::SpinLockGuard guard(g_async_lock);
     for (u32 i = 0; i < kTimerfdPoolCap; ++i)
@@ -344,7 +344,8 @@ i32 TimerfdAlloc(u32 clock_id)
             t.next_expiry_tick = 0;
             t.interval_ticks = 0;
             t.expirations = 0;
-            t.clock_id = clock_id;
+            t.abs_ns = 0;
+            t.clock = clock;
             return static_cast<i32>(i);
         }
     }
@@ -394,11 +395,12 @@ i32 EpollAlloc()
     return -1;
 }
 
-// Catch up `expirations` based on the current tick. Caller must hold
-// g_async_lock on entry.
+// Catch up `expirations` of a relative timer. An absolute one goes by its
+// clock: call TimerfdAskClock before taking the lock. Caller must hold
+// g_async_lock.
 void TimerfdAccrueExpirationsLocked(Timerfd& t, u64 now_ticks)
 {
-    if (t.next_expiry_tick == 0)
+    if (t.abs_ns != 0 || t.next_expiry_tick == 0)
         return;
     if (now_ticks < t.next_expiry_tick)
         return;
@@ -406,13 +408,101 @@ void TimerfdAccrueExpirationsLocked(Timerfd& t, u64 now_ticks)
     {
         // One-shot timer — single expiration, then disarm.
         ++t.expirations;
+        ++t.expired_total;
         t.next_expiry_tick = 0;
         return;
     }
     // Periodic — count every period that fits in the elapsed window.
     const u64 missed = (now_ticks - t.next_expiry_tick) / t.interval_ticks + 1;
     t.expirations += missed;
+    t.expired_total += missed;
     t.next_expiry_tick += missed * t.interval_ticks;
+}
+
+// Times the wall clock was set. Guarded by g_async_lock.
+u64 g_wall_clock_sets = 0;
+
+// What a timer's clock and the scheduler tick read at one moment.
+struct TimerfdClockReading
+{
+    u64 wall_clock_sets;
+    u64 now_ns; // on the axis clock_gettime reports
+    u64 now_tick;
+};
+
+// Never call this with g_async_lock held: without a TSC the wall clock comes
+// from the RTC, which takes milliseconds. Check the result with
+// TimerfdReadingIsCurrentLocked before use.
+TimerfdClockReading TimerfdReadClock(LinuxClockAxis clock)
+{
+    TimerfdClockReading reading{};
+    {
+        sync::SpinLockGuard guard(g_async_lock);
+        reading.wall_clock_sets = g_wall_clock_sets;
+    }
+    reading.now_ns = LinuxClockAxisNowNs(clock);
+    reading.now_tick = sched::SchedNowTicks();
+    return reading;
+}
+
+// False if the wall clock was set after the reading. A clock change that is
+// not counted yet re-arms every timer once it is (LinuxTimerfdClockWasSet).
+bool TimerfdReadingIsCurrentLocked(const TimerfdClockReading& reading)
+{
+    return reading.wall_clock_sets == g_wall_clock_sets;
+}
+
+// Take g_async_lock with a reading of `clock` that is still good.
+sync::IrqFlags TimerfdLockWithReading(LinuxClockAxis clock, TimerfdClockReading* reading)
+{
+    for (;;)
+    {
+        *reading = TimerfdReadClock(clock);
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_async_lock);
+        if (TimerfdReadingIsCurrentLocked(*reading))
+            return flags;
+        sync::SpinLockRelease(g_async_lock, flags);
+    }
+}
+
+// Arm for the absolute time `abs_ns` of the timer's clock. Times that have
+// passed count as expirations at once. Caller holds g_async_lock.
+void TimerfdArmAbsoluteLocked(Timerfd& t, u64 abs_ns, const TimerfdClockReading& reading)
+{
+    const LinuxTimerfdSchedule next =
+        LinuxTimerfdScheduleAbs(abs_ns, reading.now_ns, t.interval_ticks, reading.now_tick, kTickNs);
+    t.next_expiry_tick = next.next_tick;
+    t.expirations += next.expirations;
+    t.expired_total += next.expirations;
+    t.abs_ns = next.next_tick != 0 ? LinuxTimerfdAdvanceAbsNs(abs_ns, next.expirations, t.interval_ticks, kTickNs) : 0;
+}
+
+// An absolute timer whose tick has come expires only if its clock has reached
+// the time, so a program never wakes and still reads an earlier time. The tick
+// can be early by the part of a tick that had passed when the timer was armed,
+// and by the drift between ticks and clock. `t` is pinned, no lock is held.
+// GAP: ticks stand still in S3, so a pending CLOCK_BOOTTIME or absolute CLOCK_REALTIME timer is late by the time
+// asleep, and any absolute one by as much as its clock runs ahead of the ticks -- revisit with timers across suspend.
+void TimerfdAskClock(Timerfd& t)
+{
+    // Without a TSC the wall clock has whole seconds. Just short of the time it
+    // seems a second away; look again soon instead.
+    constexpr u64 kLookAgainTicks = 10;
+    {
+        sync::SpinLockGuard guard(g_async_lock);
+        if (t.abs_ns == 0 || sched::SchedNowTicks() < t.next_expiry_tick)
+            return;
+    }
+    TimerfdClockReading reading{};
+    const sync::IrqFlags flags = TimerfdLockWithReading(t.clock, &reading);
+    if (t.abs_ns != 0 && reading.now_tick >= t.next_expiry_tick) // nobody else did it meanwhile
+    {
+        const bool reached = t.abs_ns <= reading.now_ns;
+        TimerfdArmAbsoluteLocked(t, t.abs_ns, reading);
+        if (!reached && t.next_expiry_tick - reading.now_tick > kLookAgainTicks)
+            t.next_expiry_tick = reading.now_tick + kLookAgainTicks;
+    }
+    sync::SpinLockRelease(g_async_lock, flags);
 }
 
 } // namespace
@@ -470,8 +560,9 @@ i64 TimerfdRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
             return 0;
         if (expected_generation == 0)
             expected_generation = pin.generation;
-        auto flags = sync::SpinLockAcquire(g_async_lock);
         Timerfd& t = *pin.timer;
+        TimerfdAskClock(t);
+        auto flags = sync::SpinLockAcquire(g_async_lock);
         if (!t.in_use || t.closing || t.generation != expected_generation)
         {
             sync::SpinLockRelease(g_async_lock, flags);
@@ -526,7 +617,10 @@ i64 DoTimerfdCreate(u64 clockid, u64 flags)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
-    const i32 idx = TimerfdAlloc(static_cast<u32>(clockid));
+    LinuxClockAxis clock = LinuxClockAxis::Invalid;
+    if (!LinuxTimerfdClockAxis(clockid, &clock))
+        return kEINVAL;
+    const i32 idx = TimerfdAlloc(clock);
     if (idx < 0)
         return kENFILE;
 
@@ -595,6 +689,21 @@ void TicksToItimerspec(u64 ticks, i64& sec_out, i64& nsec_out)
     nsec_out = static_cast<i64>(total_ns % 1'000'000'000ull);
 }
 
+// What timerfd_gettime reports. An armed timer never has 0 left, which means
+// "disarmed": periods that passed are counted first, and an absolute timer
+// whose tick came after TimerfdAskClock looked has a tick left. Caller holds
+// g_async_lock.
+Itimerspec TimerfdTimeLeftLocked(Timerfd& t, u64 now_tick)
+{
+    Itimerspec left{};
+    TimerfdAccrueExpirationsLocked(t, now_tick);
+    if (t.next_expiry_tick != 0)
+        TicksToItimerspec(t.next_expiry_tick > now_tick ? t.next_expiry_tick - now_tick : 1, left.it_value_sec,
+                          left.it_value_nsec);
+    TicksToItimerspec(t.interval_ticks, left.it_interval_sec, left.it_interval_nsec);
+    return left;
+}
+
 } // namespace
 
 i64 DoTimerfdSettime(u64 fd, u64 flags, u64 user_new, u64 user_old)
@@ -635,14 +744,18 @@ i64 DoTimerfdSettime(u64 fd, u64 flags, u64 user_new, u64 user_old)
     const u64 first_ticks = ItimerspecToTicks(new_spec.it_value_sec, new_spec.it_value_nsec);
     const u64 interval_ticks = ItimerspecToTicks(new_spec.it_interval_sec, new_spec.it_interval_nsec);
     constexpr u64 kTfdTimerAbstime = 0x1;
+    // GAP: TFD_TIMER_CANCEL_ON_SET (0x2) is -EINVAL -- revisit when a program needs to hear of clock changes.
     if ((flags & ~kTfdTimerAbstime) != 0)
     {
         core::LinuxFdAcquiredRelease(&acquired);
         return kEINVAL;
     }
-    Itimerspec old_spec{};
-    const auto lock_flags = sync::SpinLockAcquire(g_async_lock);
     Timerfd& t = *pin.timer;
+    const bool absolute = first_ticks != 0 && (flags & kTfdTimerAbstime) != 0;
+    TimerfdAskClock(t); // for the old value
+    TimerfdClockReading reading{};
+    // The pin keeps t.clock as it is.
+    auto lock_flags = absolute ? TimerfdLockWithReading(t.clock, &reading) : sync::SpinLockAcquire(g_async_lock);
     if (!t.in_use || t.closing)
     {
         sync::SpinLockRelease(g_async_lock, lock_flags);
@@ -650,9 +763,9 @@ i64 DoTimerfdSettime(u64 fd, u64 flags, u64 user_new, u64 user_old)
         return kEBADF;
     }
     const u64 now = sched::SchedNowTicks();
-    if (t.next_expiry_tick > now)
-        TicksToItimerspec(t.next_expiry_tick - now, old_spec.it_value_sec, old_spec.it_value_nsec);
-    TicksToItimerspec(t.interval_ticks, old_spec.it_interval_sec, old_spec.it_interval_nsec);
+    const Itimerspec old_spec = TimerfdTimeLeftLocked(t, now);
+    t.expirations = 0;
+    t.abs_ns = 0;
     if (first_ticks == 0)
     {
         // Disarm.
@@ -661,13 +774,12 @@ i64 DoTimerfdSettime(u64 fd, u64 flags, u64 user_new, u64 user_old)
     }
     else
     {
-        if ((flags & kTfdTimerAbstime) != 0)
-            t.next_expiry_tick = first_ticks; // absolute tick value (caller-side).
+        t.interval_ticks = interval_ticks;
+        if (absolute)
+            TimerfdArmAbsoluteLocked(t, LinuxTimespecToNs(new_spec.it_value_sec, new_spec.it_value_nsec), reading);
         else
             t.next_expiry_tick = first_ticks > static_cast<u64>(-1) - now ? static_cast<u64>(-1) : now + first_ticks;
-        t.interval_ticks = interval_ticks;
     }
-    t.expirations = 0;
     AdvanceStableSequenceLocked(&t.read_sequence);
     sync::SpinLockRelease(g_async_lock, lock_flags);
     WakeQueuePreservingInterrupts(&t.read_wq);
@@ -679,6 +791,81 @@ i64 DoTimerfdSettime(u64 fd, u64 flags, u64 user_new, u64 user_old)
     }
     core::LinuxFdAcquiredRelease(&acquired);
     return 0;
+}
+
+// The wall clock is about to be set: an absolute CLOCK_REALTIME timer it has
+// reached expires now. Afterwards nobody can tell, since the ticks drift away
+// from the clock. Task context, no lock held.
+void LinuxTimerfdClockWillBeSet()
+{
+    bool expired = false;
+    for (u32 i = 0; i < kTimerfdPoolCap; ++i)
+    {
+        TimerfdPin pin(i);
+        if (!pin)
+            continue;
+        Timerfd& t = *pin.timer;
+        u64 armed_sequence = 0;
+        {
+            sync::SpinLockGuard guard(g_async_lock);
+            if (t.clock != LinuxClockAxis::Wall || t.abs_ns == 0)
+                continue;
+            armed_sequence = t.read_sequence;
+        }
+        TimerfdClockReading reading{};
+        const auto flags = TimerfdLockWithReading(LinuxClockAxis::Wall, &reading);
+        // Armed again after the reading: another CPU may have set the clock in
+        // between, so the reading says nothing about the new time.
+        const bool reached = t.read_sequence == armed_sequence && t.abs_ns != 0 && t.abs_ns <= reading.now_ns;
+        if (reached)
+        {
+            TimerfdArmAbsoluteLocked(t, t.abs_ns, reading);
+            AdvanceStableSequenceLocked(&t.read_sequence);
+        }
+        sync::SpinLockRelease(g_async_lock, flags);
+        if (!reached)
+            continue;
+        WakeQueuePreservingInterrupts(&t.read_wq);
+        expired = true;
+    }
+    if (expired)
+        LinuxPollEventWake();
+}
+
+// The wall clock was set: an absolute CLOCK_REALTIME timer keeps its wall time,
+// so its tick changes and it may be due now. Task context, no lock held.
+void LinuxTimerfdClockWasSet()
+{
+    {
+        sync::SpinLockGuard guard(g_async_lock);
+        ++g_wall_clock_sets;
+    }
+    const TimerfdClockReading reading = TimerfdReadClock(LinuxClockAxis::Wall);
+    bool changed = false;
+    bool current = true;
+    for (u32 i = 0; current && i < kTimerfdPoolCap; ++i)
+    {
+        TimerfdPin pin(i);
+        if (!pin)
+            continue;
+        Timerfd& t = *pin.timer;
+        const auto flags = sync::SpinLockAcquire(g_async_lock);
+        // The clock was set again: that call re-arms every timer.
+        current = TimerfdReadingIsCurrentLocked(reading);
+        const bool tied = current && t.clock == LinuxClockAxis::Wall && t.abs_ns != 0;
+        if (tied)
+        {
+            TimerfdArmAbsoluteLocked(t, t.abs_ns, reading);
+            AdvanceStableSequenceLocked(&t.read_sequence);
+        }
+        sync::SpinLockRelease(g_async_lock, flags);
+        if (!tied)
+            continue;
+        WakeQueuePreservingInterrupts(&t.read_wq);
+        changed = true;
+    }
+    if (changed)
+        LinuxPollEventWake();
 }
 
 i64 DoTimerfdGettime(u64 fd, u64 user_curr)
@@ -703,19 +890,16 @@ i64 DoTimerfdGettime(u64 fd, u64 user_curr)
         core::LinuxFdAcquiredRelease(&acquired);
         return kEBADF;
     }
-    Itimerspec out{};
-    auto lock_flags = sync::SpinLockAcquire(g_async_lock);
     Timerfd& t = *pin.timer;
+    TimerfdAskClock(t);
+    auto lock_flags = sync::SpinLockAcquire(g_async_lock);
     if (!t.in_use || t.closing)
     {
         sync::SpinLockRelease(g_async_lock, lock_flags);
         core::LinuxFdAcquiredRelease(&acquired);
         return kEBADF;
     }
-    const u64 now = sched::SchedNowTicks();
-    if (t.next_expiry_tick > now)
-        TicksToItimerspec(t.next_expiry_tick - now, out.it_value_sec, out.it_value_nsec);
-    TicksToItimerspec(t.interval_ticks, out.it_interval_sec, out.it_interval_nsec);
+    const Itimerspec out = TimerfdTimeLeftLocked(t, sched::SchedNowTicks());
     sync::SpinLockRelease(g_async_lock, lock_flags);
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_curr), &out, sizeof(out)))
     {
@@ -994,69 +1178,88 @@ void EpollRelease(u32 idx)
         LinuxPollEventWake();
 }
 
+u64 LinuxFdPollStepTicks(const core::LinuxFdAcquired& acquired, u32 interest_mask, u64 step)
+{
+    if (acquired.snapshot.state != 7 || (interest_mask & kEpollIn) == 0)
+        return step;
+    TimerfdPin pin(acquired.snapshot.first_cluster);
+    if (!pin)
+        return step;
+    sync::SpinLockGuard guard(g_async_lock);
+    const u64 due = pin.timer->next_expiry_tick;
+    if (due == 0)
+        return step;
+    const u64 now = sched::SchedNowTicks();
+    const u64 left = due > now ? due - now : 1;
+    return left < step ? left : step;
+}
+
 u32 LinuxFdEpollReady(const core::LinuxFdAcquired& acquired, u32 interest_mask, core::Process* signal_owner)
 {
     const auto& slot = acquired.snapshot;
     if (acquired.snapshot.state == 0)
-        return kEPOLLERR | kEPOLLHUP;
+        return kEpollErr | kEpollHup;
     u32 ready = 0;
     switch (acquired.snapshot.state)
     {
     case 1: // tty
-        ready = (interest_mask & kEPOLLOUT);
+        ready = (interest_mask & kEpollOut);
         break;
     case 2: // regular file or virtual state==2 device (DevPts / cgroup / ramvol / vfs)
         if (LinuxDevPtsIsFd(slot))
         {
             const u32 mask = LinuxDevPtsPollMask(slot);
-            ready = (mask & (interest_mask | kEPOLLHUP | kEPOLLERR));
+            ready = (mask & (interest_mask | kEpollHup | kEpollErr));
         }
         else
         {
-            ready = (interest_mask & (kEPOLLIN | kEPOLLOUT));
+            ready = (interest_mask & (kEpollIn | kEpollOut));
         }
         break;
     case 3: // pipe-read
-        if ((interest_mask & kEPOLLIN) && ::duetos::ipc::PipeReadReady(slot.first_cluster))
-            ready |= kEPOLLIN;
+        if ((interest_mask & kEpollIn) && ::duetos::ipc::PipeReadReady(slot.first_cluster))
+            ready |= kEpollIn;
         break;
     case 4: // pipe-write
-        if ((interest_mask & kEPOLLOUT) && ::duetos::ipc::PipeWriteReady(slot.first_cluster))
-            ready |= kEPOLLOUT;
+        if ((interest_mask & kEpollOut) && ::duetos::ipc::PipeWriteReady(slot.first_cluster))
+            ready |= kEpollOut;
         break;
     case 5: // eventfd
-        if ((interest_mask & kEPOLLIN) && EventfdReady(slot.first_cluster))
-            ready |= kEPOLLIN;
-        if (interest_mask & kEPOLLOUT) // eventfd writes never block in v0
-            ready |= kEPOLLOUT;
+        if ((interest_mask & kEpollIn) && EventfdReady(slot.first_cluster))
+            ready |= kEpollIn;
+        if (interest_mask & kEpollOut) // eventfd writes never block in v0
+            ready |= kEpollOut;
         break;
     case 6: // socket
-        if ((interest_mask & kEPOLLIN) && SocketFdReadReady(slot.first_cluster))
-            ready |= kEPOLLIN;
-        if ((interest_mask & kEPOLLOUT) && SocketFdWriteReady(slot.first_cluster))
-            ready |= kEPOLLOUT;
+        if ((interest_mask & kEpollIn) && SocketFdReadReady(slot.first_cluster))
+            ready |= kEpollIn;
+        if ((interest_mask & kEpollOut) && SocketFdWriteReady(slot.first_cluster))
+            ready |= kEpollOut;
+        if ((interest_mask & kEpollRdHup) && SocketFdPeerFinished(slot.first_cluster))
+            ready |= kEpollRdHup;
         if (SocketFdHangup(slot.first_cluster))
-            ready |= kEPOLLHUP;
+            ready |= kEpollHup;
         break;
     case 7: // timerfd
     {
-        if (interest_mask & kEPOLLIN)
+        if (interest_mask & kEpollIn)
         {
             TimerfdPin pin(slot.first_cluster);
             if (pin)
             {
-                sync::SpinLockGuard guard(g_async_lock);
                 Timerfd& t = *pin.timer;
+                TimerfdAskClock(t);
+                sync::SpinLockGuard guard(g_async_lock);
                 TimerfdAccrueExpirationsLocked(t, sched::SchedNowTicks());
                 if (t.expirations > 0)
-                    ready |= kEPOLLIN;
+                    ready |= kEpollIn;
             }
         }
         break;
     }
     case 8: // signalfd
     {
-        if ((interest_mask & kEPOLLIN) != 0 && signal_owner != nullptr)
+        if ((interest_mask & kEpollIn) != 0 && signal_owner != nullptr)
         {
             SignalfdPin pin(slot.first_cluster);
             if (pin)
@@ -1065,15 +1268,22 @@ u32 LinuxFdEpollReady(const core::LinuxFdAcquired& acquired, u32 interest_mask, 
                 const Signalfd& signal = *pin.signalfd;
                 if (signal.in_use && !signal.closing &&
                     (core::ProcessLinuxSignalPendingSnapshot(signal_owner) & signal.mask) != 0)
-                    ready |= kEPOLLIN;
+                    ready |= kEpollIn;
             }
         }
         break;
     }
     case 9: // epoll instance — never readable through epoll
         break;
+    case 10: // inotify: readable while events are queued
+    {
+        u64 token = 0;
+        if ((interest_mask & kEpollIn) != 0 && InotifyPollState(slot.first_cluster, &token))
+            ready |= kEpollIn;
+        break;
+    }
     case 12: // pidfd — readable iff target process has exited
-        if (interest_mask & kEPOLLIN)
+        if (interest_mask & kEpollIn)
         {
             // Resolve the exact KFile-owned identity. A missing/stale/corrupt
             // target is an invalid watched descriptor, not evidence that some
@@ -1083,7 +1293,7 @@ u32 LinuxFdEpollReady(const core::LinuxFdAcquired& acquired, u32 interest_mask, 
                 break;
             core::ScopedProcessRef target(LinuxPidfdAcquireTarget(acquired));
             if (target && core::ProcessLifecycleLoad(target.Get()) == core::ProcessLifecycleState::Exited)
-                ready |= kEPOLLIN;
+                ready |= kEpollIn;
         }
         break;
     default:
@@ -1091,6 +1301,61 @@ u32 LinuxFdEpollReady(const core::LinuxFdAcquired& acquired, u32 interest_mask, 
     }
     return ready;
 }
+
+namespace
+{
+
+// The change tokens of a watched descriptor (epoll_trigger.h). Constant for
+// the kinds whose readiness only ever switches on or never changes: their
+// ready bits say it all.
+EpollTokens LinuxFdPollTokens(const core::LinuxFdAcquired& acquired, core::Process* signal_owner)
+{
+    const auto& slot = acquired.snapshot;
+    EpollTokens tokens{};
+    switch (slot.state)
+    {
+    case 2:
+        // GAP: ptys keep no count of their own, so any poll event in the system lets a ready one report again --
+        // revisit when drivers/tty counts its transfers.
+        if (LinuxDevPtsIsFd(slot))
+            tokens.in = tokens.out = LinuxPollEventSequenceSnapshot();
+        break;
+    case 3:
+    case 4:
+        ::duetos::ipc::PipePollTokens(slot.first_cluster, &tokens.in, &tokens.out);
+        break;
+    case 5:
+        tokens.in = EventfdPollToken(slot.first_cluster);
+        break;
+    case 6:
+        SocketFdPollTokens(slot.first_cluster, &tokens.in, &tokens.out);
+        break;
+    case 7:
+    {
+        TimerfdPin pin(slot.first_cluster);
+        if (pin)
+        {
+            TimerfdAskClock(*pin.timer);
+            sync::SpinLockGuard guard(g_async_lock);
+            TimerfdAccrueExpirationsLocked(*pin.timer, sched::SchedNowTicks());
+            tokens.in = pin.timer->expired_total;
+        }
+        break;
+    }
+    case 8:
+        if (signal_owner != nullptr)
+            tokens.in = core::ProcessLinuxSignalEventSequenceSnapshot(signal_owner);
+        break;
+    case 10:
+        (void)InotifyPollState(slot.first_cluster, &tokens.in);
+        break;
+    default:
+        break;
+    }
+    return tokens;
+}
+
+} // namespace
 
 i64 DoEpollCreate(u64 size)
 {
@@ -1200,6 +1465,13 @@ i64 DoEpollCtl(u64 epfd, u64 op, u64 fd, u64 user_event)
             core::LinuxFdAcquiredRelease(&candidate);
             return kEFAULT;
         }
+        // Waking one of several epoll instances is not implemented; refusing it
+        // makes the program use its plain registration instead of losing events.
+        if ((ev.events & kEpollExclusive) != 0)
+        {
+            core::LinuxFdAcquiredRelease(&candidate);
+            return kEINVAL;
+        }
     }
     // A directory cannot be polled (Linux answers EPERM as well), and its
     // snapshot belongs to this process while the epoll can be shared.
@@ -1246,6 +1518,7 @@ i64 DoEpollCtl(u64 epfd, u64 op, u64 fd, u64 user_event)
                         watch.source_fd = static_cast<u32>(fd);
                         watch.events = ev.events;
                         watch.user_data = ev.data;
+                        watch.trigger = EpollTriggerArmed(++e.next_epoch);
                         watch.acquired = candidate;
                         candidate = {};
                         ++e.watch_count;
@@ -1274,6 +1547,7 @@ i64 DoEpollCtl(u64 epfd, u64 op, u64 fd, u64 user_event)
                     EpollWatch& watch = e.watches[static_cast<u32>(found)];
                     watch.events = ev.events;
                     watch.user_data = ev.data;
+                    watch.trigger = EpollTriggerArmed(++e.next_epoch);
                     result = 0;
                 }
             }
@@ -1286,6 +1560,49 @@ i64 DoEpollCtl(u64 epfd, u64 op, u64 fd, u64 user_event)
         LinuxPollEventWake();
     return result;
 }
+
+namespace
+{
+
+// One EPOLLET / EPOLLONESHOT event taken by a wait, so that it can be put back
+// if the copy to the program fails.
+struct EpollTaken
+{
+    u32 slot;
+    u64 epoch;
+};
+
+// The caller holds the epoll receipt, so instance `idx` cannot be reused.
+// `sampled` is its copy of watch `slot`, taken before the readiness check.
+EpollVerdict EpollTakeEvent(u32 idx, u32 slot, const EpollWatch& sampled, u32 ready, const EpollTokens& tokens,
+                            u64* taken_epoch)
+{
+    sync::SpinLockGuard guard(g_async_lock);
+    Epoll& e = g_epoll_pool[idx];
+    EpollWatch& watch = e.watches[slot];
+    if (!e.in_use || e.closing || !watch.in_use)
+        return EpollVerdict::Lost;
+    const u64 next_epoch = e.next_epoch + 1;
+    const EpollVerdict verdict =
+        EpollTriggerTake(watch.trigger, sampled.trigger.epoch, sampled.events, ready, tokens, next_epoch);
+    if (verdict == EpollVerdict::Report)
+        *taken_epoch = e.next_epoch = next_epoch;
+    return verdict;
+}
+
+void EpollPutBackEvents(u32 idx, const EpollTaken* taken, u32 count)
+{
+    sync::SpinLockGuard guard(g_async_lock);
+    Epoll& e = g_epoll_pool[idx];
+    for (u32 i = 0; i < count; ++i)
+    {
+        EpollWatch& watch = e.watches[taken[i].slot];
+        if (watch.in_use && watch.trigger.epoch == taken[i].epoch)
+            watch.trigger = EpollTriggerArmed(++e.next_epoch);
+    }
+}
+
+} // namespace
 
 i64 DoEpollWait(u64 epfd, u64 user_events, u64 maxevents, u64 timeout_ms)
 {
@@ -1337,6 +1654,10 @@ i64 DoEpollWait(u64 epfd, u64 user_events, u64 maxevents, u64 timeout_ms)
             expected_generation = pin.generation;
 
         u32 hits = 0;
+        EpollTaken taken[kEpollWatchCap];
+        u32 taken_count = 0;
+        bool look_again = false;
+        u64 step = 10; // Preserve the v0 100 ms fallback for fd kinds without hooks.
         bool snapshot_ok = true;
         EpollWatch snap[kEpollWatchCap]{};
         auto lock_flags = sync::SpinLockAcquire(g_async_lock);
@@ -1349,12 +1670,13 @@ i64 DoEpollWait(u64 epfd, u64 user_events, u64 maxevents, u64 timeout_ms)
         for (u32 w = 0; w < kEpollWatchCap; ++w)
         {
             const EpollWatch& watch = e.watches[w];
-            if (!watch.in_use)
+            if (!watch.in_use || watch.trigger.disabled)
                 continue;
             snap[w].in_use = true;
             snap[w].source_fd = watch.source_fd;
             snap[w].events = watch.events;
             snap[w].user_data = watch.user_data;
+            snap[w].trigger = watch.trigger;
             if (!core::LinuxFdAcquiredClone(&watch.acquired, &snap[w].acquired))
             {
                 snapshot_ok = false;
@@ -1375,7 +1697,20 @@ i64 DoEpollWait(u64 epfd, u64 user_events, u64 maxevents, u64 timeout_ms)
                     continue;
                 if (hits < maxevents)
                 {
+                    // Tokens first: a change after them is reported once more.
+                    const bool edge = (snap[w].events & kEpollEdge) != 0;
+                    const EpollTokens tokens = edge ? LinuxFdPollTokens(snap[w].acquired, p) : EpollTokens{};
                     const u32 ready = LinuxFdEpollReady(snap[w].acquired, snap[w].events, p);
+                    step = LinuxFdPollStepTicks(snap[w].acquired, snap[w].events, step);
+                    if (edge || (ready != 0 && (snap[w].events & kEpollOneShot) != 0))
+                    {
+                        u64 epoch = 0;
+                        const EpollVerdict verdict = EpollTakeEvent(idx, w, snap[w], ready, tokens, &epoch);
+                        look_again |= verdict == EpollVerdict::Lost;
+                        if (verdict != EpollVerdict::Report)
+                            continue;
+                        taken[taken_count++] = {w, epoch};
+                    }
                     if (ready != 0)
                     {
                         out_buf[hits].events = ready;
@@ -1394,17 +1729,23 @@ i64 DoEpollWait(u64 epfd, u64 user_events, u64 maxevents, u64 timeout_ms)
         if (hits > 0)
         {
             if (!mm::CopyToUser(reinterpret_cast<void*>(user_events), out_buf, hits * sizeof(EpollEvent)))
+            {
+                EpollPutBackEvents(idx, taken, taken_count);
                 return kEFAULT;
+            }
             return static_cast<i64>(hits);
         }
-        u64 step = 10; // Preserve the v0 100 ms fallback for fd kinds without hooks.
+        // Another waiter or epoll_ctl got in between. Each round needs such a
+        // competitor to have made progress, so this cannot spin on its own.
+        if (look_again)
+            continue;
         if (!infinite)
         {
             const u64 now = sched::SchedNowTicks();
             if (now >= deadline_tick)
                 return 0;
             const u64 remaining = deadline_tick - now;
-            step = remaining < 10 ? remaining : 10;
+            step = remaining < step ? remaining : step;
         }
         // Linux epoll_wait ends with -EINTR when a handled signal is pending
         // (poll / select do the same): raise due timers, and keep the step

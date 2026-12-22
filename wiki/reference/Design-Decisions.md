@@ -20075,3 +20075,129 @@ Rejected:
 - Storing wall-clock time: the clock can be set, and can be wrong at boot.
 - Storing the time left: it is only right if the store is rewritten while the
   lockout runs.
+
+### A restored theme is published by `SessionRestoreApply`, once (2026-12-21, fx-theme-restore)
+
+- **Decision:** `SessionRestoreApply` compares the theme id before and after it applied `SESSION.CFG` and calls `ThemeApplyToAll` once and composes one frame, under `CompositorLock` and after the session mutex is released, when it changed. `theme <name>` in the shell publishes and repaints even when that theme is already current.
+- **Why:** `ThemeSet` switches the id only. The dock, menus, window frames and buttons keep the colours published before the session is read, so every restart with a saved theme other than the boot theme showed two themes mixed.
+
+Rejected:
+- Publishing in the `theme=` branch of `ApplyOne`: the boot self-test feeds that branch a theme and puts only the id back, so its colours would stay on screen; it also runs with the session mutex held, and the session self-checks take the compositor lock first.
+- Publishing inside `ThemeSet`: it is called from self-tests and from callers that do not hold the compositor lock.
+- Publishing without a frame and leaving it to the ui-ticker's first compose: the boot theme's desktop is already on screen and the publish repaints the pointer at once, so the two themes were mixed for 1.4 to 1.7 s at every such boot.
+
+### epoll edges come from per-object change tokens (2026-12-21, g-linux-events)
+
+`EPOLLET` compares two tokens per object (readable side, writable side) that change with every arrival and every
+transfer that leaves the object ready. A watch keeps the tokens of its last report under the epoll table lock.
+
+Rejected:
+- Reporting only a 0 to 1 change of the ready bits: data that arrives before the old data is read, or between a
+  program's draining read and its next `epoll_wait`, would never be reported and the program would hang.
+- Treating every wake of the shared poll queue as an edge: one busy descriptor would make every idle one report.
+- Linux's exact rule (arrivals only): `read` and `write` move at most one staging buffer here, so programs that
+  take a short count for "drained" (tokio, mio) would wait for an event that never comes.
+- Accepting `EPOLLEXCLUSIVE` and ignoring it: a program cannot tell; after `-EINVAL` it registers plainly.
+
+### Linux extended attributes live in the file system or nowhere (2026-12-21, g-linux-events)
+
+The Linux xattr calls store in DuetFS and answer `EOPNOTSUPP` on every other backend.
+
+Rejected:
+- A kernel table with a share per process, keyed by backend, volume, object and generation: every unlink and
+  overwriting rename of six backends would have to drop entries, values would vanish at reboot although the call
+  succeeded, and programs already handle `EOPNOTSUPP`.
+- Passing `system.*`, `security.*` and `trusted.*` names through to the disk: nothing here enforces them, but
+  another system that mounts the disk would, so a sandboxed program could plant file capabilities or ACLs.
+
+### Absolute Linux timers ask the clock programs read (2026-12-22, g-linux-events)
+
+An absolute time from a program is compared with `LinuxClockAxisNowNs`, the reading `clock_gettime` and the vDSO give.
+An absolute timerfd sleeps to a tick and then reads that clock again before it expires.
+The wall clock has one writer (`SetRealtimeOffsetNs`): it lets the timers the old time has reached expire, then steps.
+
+Rejected:
+- `time::MonotonicNs()` for `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`: its rate is calibrated apart from the vDSO
+  page's, and boots of one machine were up to 1657 ppm apart, seconds per hour of uptime.
+- Telling after a clock step by ticks which timers the old time had reached: after an hour of 1000 ppm drift that is
+  wrong by 3.6 s, so a timer expires early or loses an expiry.
+- One tick more on every absolute timer: it hides the running tick, but not the drift, and makes every timer later.
+- Reading the clock again under `g_async_lock`: without a TSC that is the RTC, milliseconds with interrupts off.
+
+## 2026-12-22 - An endless wait on latches only is not a hung task (g-native-small)
+
+`KMultiWait` marks its wait queue `idle_wait` when the wait has no timeout and
+every item is a latch (a process or thread to exit, a key, the current process),
+and the hung-task detector skips such a sleeper. Parked services and a shell
+behind a long command block for as long as that takes.
+
+Rejected:
+- Sleeping in a loop in user mode to stay out of `Blocked`: it brings the timer
+  wake-ups back and leaves every other program's endless wait reported.
+- `SchedExemptCurrentFromHungTask()` in the syscall: it is never cleared, so a
+  later real hang of the same thread would go unreported.
+- Skipping every user-mode wait: an event, semaphore or mutex that nobody
+  signals is the deadlock the detector is there to name.
+
+Such a wait puts the task on no run, sleep or zombie list, so `SchedEnumerate`
+now walks the task registry instead of those lists. Ruled out: listing from the
+lists plus a second pass for untimed waits, which still misses tasks running on
+another CPU and needs another pass for each new list. (This also outdates the
+reason given in the w2r channel-binding entry, "`SchedEnumerate` misses Blocked
+tasks"; its ledger decision stands.)
+
+### A path under a mount never falls back to the system FAT32 volume (2026-12-21, d-rofs)
+
+Linux path calls hand a path to FAT32 volume 0 only when no mount covers it (`kernel/subsystems/linux/linux_mount_gate.h`). A change under a read-only mount answers `EROFS`; one on a writable network share, which has no Linux write path yet, answers `EOPNOTSUPP`.
+
+Rejected:
+- `ENOENT` for every unrouted path: programs then try to create the file, and the real reason is lost.
+- Listing the mount types that may fall back: each new filesystem would start with the bug again.
+
+### A server cannot keep a listing running; unregister waits (2026-12-21, d-rofs)
+
+An SMB2 or NFS listing ends with an error on a third reply without a new name, a repeated NFS cookie, 60 s in total, a pending kill, or an unregister. `NfsUnregisterMount` marks the slot and waits for the call in flight.
+
+Rejected:
+- Returning what was read so far: a caller cannot tell a cut listing from a whole one, and a copy or delete would act on it.
+- Ending on the first reply that holds only `.` and `..`: a server may send them on their own.
+- Refusing to unregister a busy mount: the server could then decide that the mount stays.
+
+### MBR disks get read-only views outside the GPT registry (2026-12-21, d-rofs)
+
+`GptProbe` registers read-only partition views for a disk with an MBR table, all or nothing, and still returns false.
+
+Rejected:
+- Adding MBR disks to `gpt::Disk` with made-up GUIDs: installer, crash dump and system-volume selection trust those records.
+- Writable views: MBR partitions carry no identity that shows DuetOS owns them.
+- Keeping the plausible entries of a bad table: one false entry leaves no reason to trust the others.
+
+### An NFS TCP session reopens only while its owner keeps it (2026-12-21, d-rofs)
+
+A later call restores a lost connection. All reconnects of one call share one timeout window; after a failed one, calls fail at once for 1 s or four times as long as it took. An unregister or a pending kill ends the retries.
+
+Rejected:
+- A background reconnect task: it would need its own lifetime and lock against unmount, for a mount nobody may be using.
+- Hard-mount behaviour (retry until the server is back): a process would hang in a read with no way out while the shell waits for it.
+- A fixed hold-off only: a server that is powered off answers no connect, so each attempt waits for its timeout and callers would spend most of their time in connects.
+
+## 2026-12-21 - The JS lexer scans twice; `arguments` is a flagged array
+
+Tokens cost 72 bytes per source byte of worst case, which let a 6 KB script
+fail in a 256 KiB tab arena. The lexer now counts first and then fills an exact
+array at the top end of the arena, released after parsing.
+
+`arguments` is a `JsObject` with array storage and `isArguments` set. It exists
+only in functions whose text spells the word.
+
+Rejected:
+- Lexing on demand from the parser: arrow detection scans ahead to the matching
+  `)`, and a `/` needs the previous token to tell a regex from a division, so
+  every lookahead would have to save and restore the lexer.
+- Tokens at the bottom of the arena: the tree is allocated after them, so the
+  bump pointer could not rewind past them.
+- Pointing the tree at the DOM's own script text: a page that rewrites its
+  `<script>` would rename the variables of callbacks that are still registered.
+- `arguments` as a plain object with index properties: about 700 bytes per
+  eight entries, and spread, `apply` and `[].slice.call` would each need a
+  second path.

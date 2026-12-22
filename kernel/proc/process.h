@@ -961,6 +961,7 @@ struct Process
         RamVol, // frame-backed writable RAM volume (/run); path-addressed
         Pipe,   // cross-process pipe end (Linux pipe pool slot)
         DevPts, // pseudo-terminal endpoint: /dev/ptmx master or /dev/pts/<N> slave
+        Exfat,  // exFAT volume, read-only; addressed by volume + generation + path
     };
     struct Win32FileHandle
     {
@@ -1038,7 +1039,13 @@ struct Process
         // captured at open time when kind == RamVol. Widened to 256 bytes so
         // nested /tmp paths match Linux PATH_MAX-light.
         static constexpr u64 kRamVolPathCap = 256;
+        // kind == Exfat keeps its volume-relative path here.
         char ramvol_path[kRamVolPathCap];
+        // Path-addressed volume file (kind == Exfat): registry slot, the mount
+        // epoch it was opened under (a remount never matches it) and the size.
+        u32 vfs_volume;
+        u64 vfs_generation;
+        u64 vfs_size_bytes;
         // Pipe-backed handle. `pipe_pool_idx` indexes the kernel
         // pipe pool (kernel/ipc/pipe_pool.h), for a named-pipe client
         // through a token that is good for one session;

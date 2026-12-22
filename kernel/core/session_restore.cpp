@@ -9,6 +9,7 @@
 #include "debug/probes.h"
 #include "drivers/power/backlight.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/video/cursor.h"
 #include "drivers/video/magnifier.h"
 #include "drivers/video/osk.h"
 #include "drivers/video/sound_cue.h"
@@ -1120,9 +1121,7 @@ bool HeldWindowRectsSelfCheck()
     return failed == nullptr;
 }
 
-} // namespace
-
-void SessionRestoreApply()
+void ApplySavedSession()
 {
     SessionGuard guard;
     namespace fat = fs::fat32;
@@ -1191,6 +1190,45 @@ void SessionRestoreApply()
     {
         KLOG_INFO("session", "applied SESSION.CFG");
     }
+}
+
+} // namespace
+
+void SessionRestoreApply()
+{
+    namespace v = drivers::video;
+    const v::ThemeId boot_theme = v::ThemeCurrentId();
+    ApplySavedSession();
+    if (v::ThemeCurrentId() == boot_theme)
+    {
+        return;
+    }
+    // ThemeSet only switches the id. The taskbar, menus, window frames and
+    // buttons keep the colours BootBringupDesktop published for the boot theme
+    // until they are published again.
+    // Then one frame, drawn as the shell's ApplyThemeAndRepaint draws it. The
+    // boot theme's desktop is already on screen and the publish repaints only
+    // the pointer, so without the frame the two themes stay mixed until the
+    // ui-ticker's first compose, more than a second later. While the sign-in
+    // gate is up DesktopCompose repaints its card instead of the desktop.
+    // Under CompositorLock because the firewall toast worker and a peexec=
+    // process can already run, and only after ApplySavedSession has dropped
+    // the session mutex: the self-checks above take the two locks in the
+    // opposite order.
+    // Not in ApplyOne: the self-test feeds it a theme and only sets the id back.
+    v::CompositorLock();
+    v::ThemeApplyToAll();
+    if (v::GetDisplayMode() == v::DisplayMode::Tty)
+    {
+        v::DesktopCompose(0x00000000, nullptr);
+    }
+    else
+    {
+        v::CursorHide();
+        v::DesktopCompose(v::ThemeCurrent().desktop_bg, nullptr);
+        v::CursorShow();
+    }
+    v::CompositorUnlock();
 }
 
 void SessionRestoreApplyHeldWindows()

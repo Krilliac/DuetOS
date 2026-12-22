@@ -20,9 +20,11 @@
  *   - 128 partition entries × 128 bytes (the UEFI spec's canonical
  *     layout — every mkfs / fdisk / parted variant produces this).
  *     Custom entry sizes are rejected.
- *   - No MBR fallback. Non-GPT disks log "not a GPT disk" and
- *     return false; modern SSDs ship GPT, legacy MBR-only disks
- *     are out of scope until a real workload needs one.
+ *   - A disk with an ordinary MBR partition table is not a GPT disk:
+ *     the probe returns false and records no Disk. It does register one
+ *     read-only partition view per primary and logical partition
+ *     (mbr_parse.h), so filesystems on USB sticks, SD cards and older
+ *     disks can be probed and mounted.
  *   - CRC32-IEEE validation on both header and entry array.
  *     Header CRC covers the header with the CRC field zeroed.
  *     Entries CRC covers num_entries * entry_size bytes.
@@ -106,7 +108,9 @@ struct Disk
 /// the index of the newly-registered Disk record and the function
 /// returns true. On any failure — unreadable MBR, missing 0xAA55,
 /// missing "EFI PART" magic, CRC mismatch, out-of-range LBAs — the
-/// function logs a diagnostic and returns false.
+/// function logs a diagnostic and returns false. A disk with an MBR
+/// partition table also returns false, with its read-only partition views
+/// registered (once per block generation; a later GPT retires them).
 ///
 /// Reprobing an already-probed handle validates the new GPT first, then
 /// retires all prior disk records and unregisters their live partition views

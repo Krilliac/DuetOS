@@ -45,7 +45,32 @@ not past both the header (`my_lba`) and the end of the primary entry array, or
 when `last_usable_lba` reaches the backup entry array at the disk tail. Host proof:
 `tests/host/test_lg_gpt_entry_trust.cpp`.
 
+## MBR disks
+
+A disk whose LBA 0 has the `55 AA` signature, no `0xEE` entry and an ordinary
+partition table (USB sticks, SD cards, older disks) is not a GPT disk:
+`GptProbe` returns false and `gpt::Disk` never lists it, so the installer, the
+crash dump and the system-volume selection ignore it. The probe still registers
+one partition view per primary partition (`<parent>p1` .. `p4`) and per logical
+partition (`p5` ..), at most 16, so the filesystem probes and `mount -t` reach
+them. The views are read-only, and nothing writes an MBR.
+
+`kernel/fs/mbr_parse.h` is all or nothing. It refuses the table when a used
+entry has a boot byte other than `00` / `80`, starts at LBA 0, is empty, ends
+past the disk or overlaps another entry; when there are two extended partitions;
+and when an extended boot record points backwards, outside the extended
+partition or into its own logical partition, or the chain is longer than 64
+records. A sector 0 with an exFAT or NTFS name or a plausible FAT parameter
+block is a whole-device filesystem, not a table.
+
+Views are registered once per block generation, so later storage passes add
+nothing and a replaced disk is read again. A GPT written to the disk retires
+them. Host test: `tests/host/test_mbr_partition_views_rofs.cpp`.
+
 ## Known Limits / GAPs
+
+- **MBR disks are read-only**, and logical partitions that are not in
+  ascending order on the disk are refused.
 
 - **No backup header fallback.** Primary header is the source of
   truth.

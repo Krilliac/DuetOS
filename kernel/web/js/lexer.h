@@ -7,8 +7,10 @@
  *
  * Hand-written scanner producing a flat token stream the Pratt parser
  * consumes. Handles:
- *   - numbers: decimal int/float (1, 3.14, .5, 1e3), hex (0xFF)
- *   - strings: single/double quoted with \n \t \r \\ \' \" \0 \xHH
+ *   - numbers: decimal int/float (1, 3.14, .5, 1e3), 0xFF, 0o17, 0b101,
+ *     `_` separators
+ *   - strings: single/double quoted with \n \t \r \v \f \\ \' \" \0 \xHH
+ *     \uXXXX \u{...} and line continuations
  *   - identifiers + keywords
  *   - operators / punctuation (full set the parser needs)
  *   - // line and /-* block comments *-/
@@ -49,7 +51,7 @@ enum class Tok : u8
     Number,
     String,
     Ident,
-    Regex, // /pattern/flags — strData/strLen = pattern, reFlags/reFlagsLen = flags
+    Regex, // /pattern/flags — strData/strLen = pattern; the flags end the source slice
 
     // Template-literal pieces. A `…${…}…` literal lexes to:
     //   TemplateStr (head, cooked) [ TemplateExprStart <expr tokens>
@@ -137,38 +139,72 @@ enum class Tok : u8
     AndAnd, // &&
     OrOr,   // ||
     Not,    // !
+
+    Amp,      // &
+    Pipe,     // |
+    Caret,    // ^
+    Tilde,    // ~
+    Shl,      // <<
+    Shr,      // >>
+    UShr,     // >>>
+    StarStar, // **
+
+    AmpEq,      // &=
+    PipeEq,     // |=
+    CaretEq,    // ^=
+    ShlEq,      // <<=
+    ShrEq,      // >>=
+    UShrEq,     // >>>=
+    StarStarEq, // **=
+
+    Nullish,   // ??
+    NullishEq, // ??=
+    AndAndEq,  // &&=
+    OrOrEq,    // ||=
+
+    QuestionDot, // ?.
 };
 
+// Kept to 32 bytes: a script's whole token array sits in the page's small JS
+// arena next to the syntax tree while it is being parsed.
 struct Token
 {
-    Tok kind;
-    // Source slice [start, start+len) — for idents/strings/numbers the
-    // raw text; strings carry the DECODED value separately below.
+    // Source slice [start, start+len): the raw text of the token. An escaped
+    // identifier points at its decoded arena copy instead.
     const char* start;
+    union
+    {
+        // Number with numIsInt: the value. Fractional numbers are converted by
+        // the parser from the raw slice (soft-float path).
+        i64 numI;
+        // String / TemplateStr: decoded text (a source slice when it has no
+        // escapes, so NOT NUL-terminated). Regex: the raw pattern body.
+        const char* strData;
+    };
     u32 len;
-    u32 line;
-    bool newlineBefore; // for ASI
-
-    // For Number: pre-parsed payload (lexer does the numeric parse).
-    bool numIsInt;
-    i64 numI;
-    // fractional numbers carry the decoded text; the parser converts
-    // through the soft-float path. We keep the raw slice in start/len.
-
-    // For String: decoded (unescaped) text lives in `start`/`len` is
-    // re-pointed to the arena copy; see Lexer.
-    // For Regex: strData/strLen carry the raw pattern body (between the
-    // delimiting slashes), reFlags/reFlagsLen the trailing flag chars.
-    const char* strData;
     u32 strLen;
-
-    const char* reFlags; // Regex: flag characters (g/i/m), arena-owned
-    u32 reFlagsLen;
+    u32 line;
+    Tok kind;
+    bool newlineBefore; // for ASI
+    bool numIsInt;
 };
+static_assert(sizeof(Token) <= 32);
 
-// Tokenize the whole source up-front into an arena-backed array. The
-// parser then walks `tokens[0..count)`. Returns false (and sets an
-// error token) on a lexical error; the parser surfaces it.
+// A Regex token's trailing flags: what follows the closing slash.
+inline const char* RegexFlags(const Token& t)
+{
+    return t.start + t.strLen + 2u;
+}
+inline u32 RegexFlagsLen(const Token& t)
+{
+    return t.len - t.strLen - 2u;
+}
+
+// Tokenize the whole source up-front into an array of the exact size at the
+// TOP end of the arena (Arena::AllocTop): whoever calls Lex releases it when
+// parsing is done (ParseScript in parser.cpp). Token text points into `src`,
+// which must outlive the tokens and the syntax tree built from them. On a
+// lexical error `ok` is false and errMsg / errLine say why.
 class Arena;
 
 struct TokenStream

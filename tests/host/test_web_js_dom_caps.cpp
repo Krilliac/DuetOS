@@ -67,6 +67,7 @@ namespace
 {
 using namespace duetos;
 using namespace duetos::web;
+using duetos::core::Result;
 
 int g_failures = 0;
 alignas(16) u8 g_dom[256 * 1024];
@@ -129,6 +130,12 @@ const Case kChargedJs[] = {
     {"includes over 10,000 items", "a.length=10000; for(var i=0;i<1500;i++) a.includes(1); console.log('ran');", ""},
     {"reverse of 10,000 items", "a.length=10000; for(var i=0;i<1500;i++) a.reverse(); console.log('ran');", ""},
     {"shift of 10,000 items", "a.length=10000; for(var i=0;i<1500;i++) a.shift(); console.log('ran');", ""},
+    {"splice at the front of 10,000 items",
+     "a.length=10000; for(var i=0;i<1500;i++) a.splice(0,1); console.log('ran');", ""},
+    {"encodeURI that fails at the end of a long string",
+     "var s='x'.repeat(60000)+'\\ud800'; var f=0;"
+     "for(var i=0;i<1500;i++){ try{ encodeURI(s); }catch(e){ f++; } } console.log('ran');",
+     ""},
     {"length regrown to 10,000", "for(var i=0;i<1500;i++){ a.length=10000; a.length=0; } console.log('ran');", ""},
     {"sort of 10,000 empty items", "a.length=10000; for(var i=0;i<1500;i++) a.sort(); console.log('ran');", ""},
     {"slice dropped by the call scope",
@@ -184,6 +191,7 @@ const Case kChargedLookups[] = {
     {"hasOwnProperty with a long key", "for(i=0;i<1500;i++) o.hasOwnProperty(t);", ""},
     {"propertyIsEnumerable with a long key", "for(i=0;i<1500;i++) o.propertyIsEnumerable(t);", ""},
     {"Object.hasOwn with a long key", "var h=Object.hasOwn; for(i=0;i<1500;i++) h(o,t);", ""},
+    {"Object.hasOwn on a function with a long key", "F[s]=1; var h=Object.hasOwn; for(i=0;i<1500;i++) h(F,t);", ""},
     {"delete of a long key", "for(i=0;i<1500;i++) delete o[t];", ""},
     {"long key on a function", "F[s]=1; for(i=0;i<1500;i++) F[t];", ""},
     {"getOwnPropertyDescriptor with a long key",
@@ -194,6 +202,7 @@ const Case kChargedLookups[] = {
     {"symbol read through a long chain", "var y=Symbol.iterator; for(i=0;i<3000;i++) p[y];", ""},
     {"symbol in through a long chain", "var y=Symbol.iterator; for(i=0;i<3000;i++) y in p;", ""},
     {"instanceof through a long chain", "for(i=0;i<3000;i++) p instanceof F;", ""},
+    {"instanceof Object through a long chain", "for(i=0;i<3000;i++) p instanceof Object;", ""},
     {"isPrototypeOf through a long chain", "for(i=0;i<3000;i++) q.isPrototypeOf(p);", ""},
     {"__proto__ cycle check", "for(i=0;i<3000;i++) q.__proto__=p;", ""},
     {"setPrototypeOf cycle check", "var g=Object.setPrototypeOf; for(i=0;i<3000;i++) g(q,p);", ""},
@@ -418,6 +427,10 @@ void RunChargedCases()
                   eval("var " + name + "a=1; for(var i=0;i<5000;i++) " + name + "a=2;", kSmallBudget));
     ExpectCharged("parameter with a long name",
                   eval("function f(" + name + "a){ return 1; } for(var i=0;i<5000;i++) f(1);", kSmallBudget));
+    ExpectCharged("function expression that uses its own long name",
+                  eval("function f(){ (function " + name + "a(){ return " + name +
+                           "a; }); return 1; } for(var i=0;i<5000;i++) f();",
+                       kSmallBudget));
 
     std::string html = "<html><body>";
     for (int i = 0; i < 3999; ++i)
@@ -458,6 +471,198 @@ void RunChargedCases()
             ++g_failures;
         }
     }
+}
+
+void Expect(bool ok, const char* label, const char* got = "")
+{
+    if (!ok)
+    {
+        std::fprintf(stderr, "FAIL: %s got '%s'\n", label, got);
+        ++g_failures;
+    }
+}
+
+Result<void> RunText(JsDomContext* ctx, const char* script)
+{
+    return JsDomContextRunScript(ctx, script, static_cast<u32>(duetos::core::StrLen(script)));
+}
+
+JsDomContext* OpenPage(Arena& dom, const char* html, Node*& doc)
+{
+    doc = ParseHtml(html, static_cast<u32>(duetos::core::StrLen(html)), dom);
+    g_console[0] = '\0';
+    JsDomContext* ctx = JsDomContextCreate(doc, dom, g_console, sizeof(g_console));
+    if (ctx == nullptr)
+        std::abort();
+    return ctx;
+}
+
+// A page that fills its script memory gets OutOfMemory from the binding that
+// could not copy a string, never a String value without a string behind it.
+void TestStringOutOfMemory()
+{
+    static char html[61 * 1024];
+    u32 n = 0;
+    for (const char* p = "<div id='box' x='"; *p; ++p)
+        html[n++] = *p;
+    for (u32 i = 0; i < 60000; ++i)
+        html[n++] = '7';
+    for (const char* p = "'></div>"; *p; ++p)
+        html[n++] = *p;
+    html[n] = '\0';
+    const char* const scripts[] = {
+        "var el=document.getElementById('box'); var a=[];"
+        "for(var i=0;i<10;i++){ var v=el.getAttribute('x'); a.push(v); parseInt(v); }",
+        "var el=document.getElementById('box'); var a=[];"
+        "for(var i=0;i<10;i++){ var v=el.getAttribute('x'); a.push(v); parseFloat(v); }",
+        "var el=document.getElementById('box'); var a=[];"
+        "for(var i=0;i<10;i++){ var v=el.dataset.x; a.push(v||el.getAttribute('x')); }",
+    };
+    for (const char* script : scripts)
+    {
+        Arena dom(g_dom, sizeof(g_dom));
+        Node* doc = nullptr;
+        JsDomContext* ctx = OpenPage(dom, html, doc);
+        Expect(static_cast<bool>(RunText(ctx, "console.log(document.getElementById('box').getAttribute('x').length);")),
+               "60 KB attribute is readable once");
+        Expect(duetos::core::StrEqual(g_console, "60000\n"), "attribute length", g_console);
+        const Result<void> r = RunText(ctx, script);
+        Expect(!r && r.error() == duetos::core::ErrorCode::OutOfMemory, "full script memory is reported", script);
+        JsDomContextDestroy(ctx);
+    }
+}
+
+const Node* FindScript(const Node* n)
+{
+    for (const Node* c = n->firstChild; c != nullptr; c = c->nextSibling)
+    {
+        if (c->kind == NodeKind::Element && c->tag != nullptr && duetos::core::StrEqual(c->tag, "script"))
+            return c;
+        if (const Node* hit = FindScript(c))
+            return hit;
+    }
+    return nullptr;
+}
+
+// `count` statements `note('<80 characters>');` after a definition of note().
+const char* CallScript(u32 count, const char* tail)
+{
+    static char text[16 * 1024];
+    u32 n = 0;
+    auto put = [&](const char* s)
+    {
+        for (; *s; ++s)
+            text[n++] = *s;
+    };
+    put("function note(s){ total+=s.length; } var total=0;\n");
+    for (u32 i = 0; i < count; ++i)
+    {
+        put("note('");
+        for (u32 k = 0; k < 80; ++k)
+            text[n++] = static_cast<char>('a' + (i + k) % 26);
+        put("');\n");
+    }
+    put(tail);
+    text[n] = '\0';
+    return text;
+}
+
+void TestScriptSize()
+{
+    const char* html = "<html><body><div id='box'></div></body></html>";
+    {
+        Arena dom(g_dom, sizeof(g_dom));
+        Node* doc = nullptr;
+        JsDomContext* ctx = OpenPage(dom, html, doc);
+        const char* script = CallScript(60, "console.log('done '+total);");
+        Expect(duetos::core::StrLen(script) > 5000, "script is more than 5 KB");
+        Expect(static_cast<bool>(RunText(ctx, script)), "a 6 KB inline script runs");
+        Expect(duetos::core::StrEqual(g_console, "done 4800\n"), "6 KB script output", g_console);
+        JsDomContextDestroy(ctx);
+    }
+    {
+        Arena dom(g_dom, sizeof(g_dom));
+        Node* doc = nullptr;
+        JsDomContext* ctx = OpenPage(dom, html, doc);
+        for (u32 i = 0; i < 5; ++i)
+            Expect(static_cast<bool>(RunText(ctx, CallScript(15, "console.log(total);"))), "1.5 KB script in a row");
+        Expect(duetos::core::StrEqual(g_console, "1200\n1200\n1200\n1200\n1200\n"), "five scripts", g_console);
+        JsDomContextDestroy(ctx);
+    }
+    {
+        // Rejected scripts leave nothing behind, and the page console says why.
+        Arena dom(g_dom, sizeof(g_dom));
+        Node* doc = nullptr;
+        JsDomContext* ctx = OpenPage(dom, html, doc);
+        Expect(!RunText(ctx, "var a=1;\nvar b=;\n"), "a syntax error rejects the script");
+        Expect(duetos::core::StrEqual(g_console, "[web] script error, line 2: unexpected token in expression\n"),
+               "syntax error is in the page console", g_console);
+        Expect(!RunText(ctx, "\n\nvar s='open;\n"), "a lexical error rejects the script");
+        Expect(duetos::core::StrEqual(g_console, "[web] script error, line 2: unexpected token in expression\n"
+                                                 "[web] script error, line 3: newline in string literal\n"),
+               "lexical error is in the page console", g_console);
+        for (u32 i = 0; i < 200; ++i)
+            (void)RunText(ctx, CallScript(15, "var c=;"));
+        Expect(static_cast<bool>(RunText(ctx, CallScript(15, "document.getElementById('box').textContent='ran';"))),
+               "a good script still runs after 200 rejected ones");
+        JsDomContextDestroy(ctx);
+    }
+    {
+        // The syntax tree does not point into the <script> element's text.
+        static const char page[] =
+            "<html><body><script id='me'>var seen=41; setTimeout(function(){ seen=seen+1; "
+            "console.log('seen '+seen); },10); document.getElementById('me').textContent="
+            "'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';</script></body></html>";
+        Arena dom(g_dom, sizeof(g_dom));
+        Node* doc = nullptr;
+        JsDomContext* ctx = OpenPage(dom, page, doc);
+        const Node* script = FindScript(doc);
+        if (script == nullptr || script->firstChild == nullptr)
+            std::abort();
+        JsDomContextSetClock(ctx, 1000);
+        Expect(static_cast<bool>(RunText(ctx, script->firstChild->text)), "script that edits its own element");
+        Expect(script->firstChild->text[0] == 'x', "the element's text changed in place");
+        Expect(JsDomContextRunTimers(ctx, 1010) == 1, "its timer fires");
+        Expect(static_cast<bool>(RunText(ctx, "0;")), "a script run copies the console out");
+        Expect(duetos::core::StrEqual(g_console, "seen 42\n"), "callback keeps its variable names", g_console);
+        JsDomContextDestroy(ctx);
+    }
+}
+
+const Node* FindById(const Node* n, const char* id)
+{
+    for (const Node* c = n->firstChild; c != nullptr; c = c->nextSibling)
+    {
+        const char* v = c->kind == NodeKind::Element ? c->GetAttr("id") : nullptr;
+        if (v != nullptr && duetos::core::StrEqual(v, id))
+            return c;
+        if (const Node* hit = FindById(c, id))
+            return hit;
+    }
+    return nullptr;
+}
+
+void TestRemoveAttributeIsDrawn()
+{
+    Arena dom(g_dom, sizeof(g_dom));
+    Node* doc = nullptr;
+    JsDomContext* ctx = OpenPage(dom, "<div id='box' style='display:none'>Menu</div><p id='btn'>x</p>", doc);
+    Expect(static_cast<bool>(RunText(ctx, "var m=document.getElementById('box');"
+                                          "document.getElementById('btn').addEventListener('click',"
+                                          "function(){ m.removeAttribute('style'); console.log('ran'); });")),
+           "listener registered");
+    Node* btn = const_cast<Node*>(FindById(doc, "btn"));
+    if (btn == nullptr)
+        std::abort();
+    (void)JsDomContextConsumeDirty(ctx);
+    (void)JsDomContextDispatchClick(ctx, btn);
+    Expect(JsDomContextConsumeDirty(ctx), "removing an attribute asks for a layout");
+    Expect(FindById(doc, "box")->GetAttr("style") == nullptr, "the attribute is gone");
+    (void)JsDomContextDispatchClick(ctx, btn);
+    Expect(!JsDomContextConsumeDirty(ctx), "removing an absent attribute does not");
+    Expect(static_cast<bool>(RunText(ctx, "console.log('end');")), "script after the clicks");
+    Expect(duetos::core::StrEqual(g_console, "ran\nran\nend\n"), "listener ran twice", g_console);
+    JsDomContextDestroy(ctx);
 }
 } // namespace
 
@@ -511,6 +716,9 @@ int main()
     }
     RunChargedCases();
     TestKeyEquality();
+    TestStringOutOfMemory();
+    TestScriptSize();
+    TestRemoveAttributeIsDrawn();
     if (g_failures != 0)
     {
         std::fprintf(stderr, "[test_web_js_dom_caps] FAILED (%d)\n", g_failures);

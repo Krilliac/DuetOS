@@ -756,8 +756,11 @@ bool BlockDeviceUnregisterForGeneration(u32 handle, u32 expected_generation);
 /// `expected_parent_generation` (must be non-zero), registers the child
 /// partition view in the same critical section, and optionally writes the
 /// newly assigned child generation to `*out_child_generation` (0 on failure).
+/// `read_only`: the view has no write op even when the parent has one (MBR
+/// disks, which DuetOS only reads).
 u32 PartitionBlockDeviceCreateForGeneration(const char* name, u32 parent_handle, u32 expected_parent_generation,
-                                            u64 first_lba, u64 last_lba, u32* out_child_generation = nullptr);
+                                            u64 first_lba, u64 last_lba, u32* out_child_generation = nullptr,
+                                            bool read_only = false);
 
 #ifdef DUETOS_HOST_TEST
 /// Host-test hook exposing the real partition BlockOps vtable so tests can

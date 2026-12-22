@@ -231,6 +231,12 @@ TaskCreateResult SchedCreate(TaskEntry entry, void* arg, const char*)
                 // SchedExit throws PanicHaltReached to unwind the victim thread cleanly.
             }
         });
+    // The self-test looks for the blocked victim for a bounded number of yields.
+    // On a busy host those pass before the new thread first runs, so wait for it.
+    {
+        std::unique_lock<std::mutex> lk(g_sched_mu);
+        g_sched_cv.wait(lk, []() { return g_victim_blocked; });
+    }
     return TaskCreateResult{true, 42u};
 }
 

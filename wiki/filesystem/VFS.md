@@ -170,9 +170,26 @@ and `kernel/net/nfs.cpp`. Both follow the same rules:
 - NFS writes ask for `FILE_SYNC` and count a chunk only when the reply's
   `committed` is `FILE_SYNC` (RFC 1813 3.3.7 requires it); an `UNSTABLE` or
   `DATA_SYNC` reply ends the write there.
+- A TCP NFS mount recovers by itself (`nfs_transport.cpp`). A call that loses
+  its connection connects again; all its connects and the waits between them
+  share one timeout window (2 s), also when the server does not answer at all
+  (powered off, unreachable). Address resolution of a host that left the local
+  network can add up to 0.6 s. If the server is still away the call fails and a
+  later call connects again. After a failed connect, calls fail at once for 1 s
+  or four times as long as that connect took, whichever is longer, so callers
+  that keep using a dead mount spend at most a fifth of the time blocked and the
+  mount is back within about 10 s of the server. A `mount -u` or a pending kill
+  of the caller ends the retries at the next attempt. A session its owner closed
+  (`mount -u`) is never opened again. Opening a session still waits up to 10 s.
 - Directory streams page until the server's end marker (`STATUS_NO_MORE_FILES`,
-  READDIRPLUS `eof`). A reply that makes no progress, or 65536 pages
-  without an end, returns -1 instead of a truncated listing.
+  READDIRPLUS `eof`). A listing the server does not end returns -1 instead
+  of a truncated listing (`kernel/net/netfs_list_guard.h`): a third reply that
+  holds only `.` / `..`, a READDIRPLUS cookie that comes round again, 60 s in
+  total, 65536 pages, a pending kill of the caller, or an unregister.
+- An unregister (`mount -u`) marks the slot as going away, waits for the call
+  in flight and removes it. New calls fail at once and a running listing stops
+  after its current RPC. GAP: a file read or write in flight finishes all its
+  chunks first.
 - Each mount slot has a sleeping lock held across the whole call. A second
   call on a busy mount waits; it fails only if the mount is gone or is
   read-only for a mutation. Calls on different mounts run in parallel,
@@ -204,7 +221,7 @@ Win32 handle semantics in `file_route.cpp` (deep pass, 2026-12-13):
   the handle: a reader parked at EOF reads bytes another handle (or a
   Linux fd) appended. Reads let each backend clamp to its live end;
   seek-from-end and `GetFileSizeEx` re-read the FAT32 directory record,
-  NTFS MFT record, or DuetFS node (`duetfs_node_size`; RamVol and ramfs are
+  NTFS MFT record, exFAT directory entry, or DuetFS node (`duetfs_node_size`; RamVol and ramfs are
   always live).
 - **Writes past EOF extend without ever shrinking; positional writes past
   live EOF refuse.** Sequential cursor writes after `SetFilePointerEx`

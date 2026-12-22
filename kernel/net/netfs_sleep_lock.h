@@ -60,6 +60,43 @@ inline void NetfsSleepLockRelease(NetfsSleepLock& lock)
 #endif
 }
 
+/// A flag one task sets and another polls without a common lock.
+struct NetfsFlag
+{
+#if defined(DUETOS_HOST_TEST) || defined(DUETOS_HOSTED_TEST)
+    std::atomic<bool> value{false};
+    // Copyable like the kernel's plain bool, so a struct that holds one can be
+    // reset by assignment.
+    NetfsFlag() = default;
+    NetfsFlag(const NetfsFlag& other) : value(other.value.load()) {}
+    NetfsFlag& operator=(const NetfsFlag& other)
+    {
+        value.store(other.value.load());
+        return *this;
+    }
+#else
+    bool value = false;
+#endif
+};
+
+inline bool NetfsFlagGet(const NetfsFlag& flag)
+{
+#if defined(DUETOS_HOST_TEST) || defined(DUETOS_HOSTED_TEST)
+    return flag.value.load(std::memory_order_acquire);
+#else
+    return __atomic_load_n(&flag.value, __ATOMIC_ACQUIRE);
+#endif
+}
+
+inline void NetfsFlagSet(NetfsFlag& flag, bool value)
+{
+#if defined(DUETOS_HOST_TEST) || defined(DUETOS_HOSTED_TEST)
+    flag.value.store(value, std::memory_order_release);
+#else
+    __atomic_store_n(&flag.value, value, __ATOMIC_RELEASE);
+#endif
+}
+
 /// Sleeping lock that the current holder may re-enter with the same tag (an
 /// SMB2 client pointer). Different tags wait. `depth` is touched only by the
 /// holder. Two threads driving the SAME tag at once is a caller bug (a client

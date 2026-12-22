@@ -725,6 +725,24 @@ static bool ParseRadixInt(const char* s, u32 start, u32 end, u32 radix, bool& is
     return true;
 }
 
+// num / den rounded once, to nearest even. `num` must not be 0 and `den` is at
+// most 10^9, so the result is always a normal number.
+static Sf32 DivideRounded(u64 num, u32 den)
+{
+    i32 exp = 0;
+    for (; (num >> 63) == 0; --exp)
+        num <<= 1;
+    u64 q = num / den;
+    u32 sticky = (num % den) != 0 ? 1u : 0u;
+    for (; (q >> 32) != 0; ++exp)
+    {
+        sticky |= static_cast<u32>(q & 1u);
+        q >>= 1;
+    }
+    // q keeps 32 bits; Sf32FromU32 rounds them, and a power of two scales exactly.
+    return Sf32Mul(Sf32FromU32(static_cast<u32>(q) | sticky), Sf32FromBits(static_cast<u32>(127 + exp) << 23));
+}
+
 bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
 {
     if (!s)
@@ -775,8 +793,12 @@ bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
     u64 intPart = 0;
     Sf32 intFloat = Sf32Zero();
     bool fractional = false;
-    Sf32 fracAcc = Sf32Zero();
-    Sf32 fracScale = Sf32One();
+    // Fraction digits as an integer over a power of ten. Nine significant ones
+    // cover binary32 and 10^9 is an exact binary32 value; the leading zeros of a
+    // small number do not count, they move into `fracShift` instead.
+    u32 fracNum = 0;
+    u32 fracDen = 1;
+    i64 fracShift = 0;
     Sf32 ten = Sf32FromI32(10);
 
     int expSign = 1;
@@ -797,12 +819,18 @@ bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
             else if (sawDot)
             {
                 sawMantissaDigit = true;
-                fracScale = Sf32Div(fracScale, ten);
-                if (d != 0)
+                if (fracDen < 1000000000u)
                 {
-                    fracAcc = Sf32Add(fracAcc, Sf32Mul(Sf32FromU32(d), fracScale));
-                    fractional = true;
+                    fracNum = fracNum * 10u + d;
+                    fracDen *= 10u;
                 }
+                else if (intPart == 0 && !intOverflow && fracNum < 100000000u)
+                {
+                    fracNum = fracNum * 10u + d;
+                    --fracShift;
+                }
+                if (d != 0)
+                    fractional = true;
             }
             else
             {
@@ -856,16 +884,26 @@ bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
 
     // Float path
     Sf32 baseInt = intOverflow ? intFloat : NumberToSf32(JsValue::Int(static_cast<i64>(intPart)));
-    Sf32 val = Sf32Add(baseInt, fracAcc);
-    if (sawExp && !Sf32IsZero(val))
+    Sf32 val = baseInt;
+    if (fracNum != 0)
+    {
+        // One division of the whole decimal while it is exact as an integer.
+        if (!intOverflow && intPart <= (kSafeMax - fracNum) / fracDen)
+            val = DivideRounded(intPart * fracDen + fracNum, fracDen);
+        else
+            val = Sf32Add(baseInt, Sf32Div(Sf32FromU32(fracNum), Sf32FromU32(fracDen)));
+    }
+    const i64 exp10 = expSign * expVal + fracShift;
+    if (exp10 != 0 && !Sf32IsZero(val))
     {
         // Scale iteratively rather than computing 10^expVal into a single
         // factor: 10^39 overflows binary32 to +Inf even when the final scaled
         // value (e.g. 1e10 * 1e-40 = 1e-30 or 1e-10 * 1e40 = 1e30) fits.
-        const i64 steps = expVal > 100 ? 100 : expVal;
+        const i64 absExp = exp10 < 0 ? -exp10 : exp10;
+        const i64 steps = absExp > 100 ? 100 : absExp;
         for (i64 q = 0; q < steps; ++q)
         {
-            val = (expSign < 0) ? Sf32Div(val, ten) : Sf32Mul(val, ten);
+            val = (exp10 < 0) ? Sf32Div(val, ten) : Sf32Mul(val, ten);
             if (Sf32IsZero(val) || Sf32IsInf(val))
                 break;
         }

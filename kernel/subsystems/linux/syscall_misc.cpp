@@ -908,6 +908,7 @@ i64 DoSelectCommon(u64 nfds, u64 user_rfds, u64 user_wfds, u64 user_efds, i64 ti
             e_out[i] = 0;
         }
         i64 ready_bits = 0;
+        u64 step = 10;
         for (u64 fd = 0; fd < nfds; ++fd)
         {
             const u64 w = fd / 64;
@@ -931,6 +932,7 @@ i64 DoSelectCommon(u64 nfds, u64 user_rfds, u64 user_wfds, u64 user_efds, i64 ti
             if (want_e)
                 interest |= kPollErr | kPollHup;
             const u32 got = LinuxFdEpollReady(acquired, interest, p);
+            step = LinuxFdPollStepTicks(acquired, interest, step);
             core::LinuxFdAcquiredRelease(&acquired);
             if (want_r && (got & (kPollIn | kPollHup | kPollErr)) != 0)
             {
@@ -960,7 +962,6 @@ i64 DoSelectCommon(u64 nfds, u64 user_rfds, u64 user_wfds, u64 user_efds, i64 ti
             return ready_bits;
         }
 
-        u64 step = 10;
         if (!infinite)
         {
             const u64 now = sched::SchedNowTicks();
@@ -975,7 +976,7 @@ i64 DoSelectCommon(u64 nfds, u64 user_rfds, u64 user_wfds, u64 user_efds, i64 ti
                 return 0;
             }
             const u64 remaining = deadline_tick - now;
-            step = remaining < 10 ? remaining : 10;
+            step = remaining < step ? remaining : step;
         }
         if (core::Process* sp = core::CurrentProcess(); sp != nullptr)
         {
@@ -1035,6 +1036,7 @@ i64 DoPoll(u64 user_fds, u64 nfds, i64 timeout_ms)
     {
         const u64 observed = LinuxPollEventSequenceSnapshot();
         i64 ready = 0;
+        u64 step = 10; // 100 ms fallback chunk matching epoll_wait
         for (u64 i = 0; i < nfds; ++i)
         {
             fds[i].revents = 0;
@@ -1059,6 +1061,7 @@ i64 DoPoll(u64 user_fds, u64 nfds, i64 timeout_ms)
             // POLLHUP match EPOLLIN / EPOLLOUT / EPOLLERR / EPOLLHUP.
             const u32 want = (static_cast<u32>(fds[i].events) & (kPollIn | kPollOut)) | kPollErr | kPollHup;
             const u32 got = LinuxFdEpollReady(acquired, want, p);
+            step = LinuxFdPollStepTicks(acquired, want, step);
             if (got != 0)
             {
                 fds[i].revents = static_cast<i16>(got);
@@ -1074,7 +1077,6 @@ i64 DoPoll(u64 user_fds, u64 nfds, i64 timeout_ms)
             return ready;
         }
 
-        u64 step = 10; // 100 ms fallback chunk matching epoll_wait
         if (!infinite)
         {
             const u64 now = sched::SchedNowTicks();
@@ -1085,7 +1087,7 @@ i64 DoPoll(u64 user_fds, u64 nfds, i64 timeout_ms)
                 return 0;
             }
             const u64 remaining = deadline_tick - now;
-            step = remaining < 10 ? remaining : 10;
+            step = remaining < step ? remaining : step;
         }
 
         // Nothing ready: a handled signal (or an expiring timer's) ends the

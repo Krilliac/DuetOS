@@ -966,8 +966,13 @@ bool ResolveDuetFsForMutation(core::Process*, const char*, u32*, char*, bool*, u
 {
     return false;
 }
-const fs::fat32::Volume* ResolveFat32ForMutation(core::Process*, const char*, char*)
+i64 RefusalAfterLookup(core::Process*, const char*, i64 err, i64, i64)
 {
+    return err;
+}
+const fs::fat32::Volume* ResolveFat32ForMutation(core::Process*, const char*, char*, i64* out_err)
+{
+    *out_err = kENOENT;
     return nullptr;
 }
 i64 RamVolChmodErrno(const char* path, u64 mode)
@@ -1079,6 +1084,18 @@ bool RequireFsRead(const core::Process*)
 bool LinuxFat32MountVisible(const core::Process*)
 {
     return false;
+}
+i64 LinuxFat32FallbackError(const core::Process*, const char*)
+{
+    return kENOENT;
+}
+i64 StatFat32Path(u8, const char*, u8*)
+{
+    return kENOENT;
+}
+i64 LinuxUnroutedMutationError(const fs::VfsBackendTarget&)
+{
+    return 0;
 }
 i64 ChmodCanonical(core::Process*, const char*, u64, bool)
 {

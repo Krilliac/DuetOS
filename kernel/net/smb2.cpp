@@ -5,6 +5,7 @@
 #include "crypto/sha512.h"
 #include "crypto/wipe.h"
 #include "debug/probes.h"
+#include "net/netfs_list_guard.h"
 #include "net/netfs_sleep_lock.h"
 #include "util/compiler.h"
 
@@ -66,6 +67,9 @@ constexpr u32 kSmb2HandleSlotBits = 3u;
 static_assert(kSmb2MaxMounts < (1u << kSmb2HandleSlotBits), "slot + 1 must fit the handle's slot bits");
 u32 g_smb2_mount_handles[kSmb2MaxMounts] = {};
 u32 g_smb2_mount_gens[kSmb2MaxMounts] = {};
+// Set while Smb2UnregisterMount waits for the slot: new calls fail and a running
+// listing stops at its next page. Written under g_smb2_registry_lock.
+constinit duetos::net::NetfsFlag g_smb2_mount_going_away[kSmb2MaxMounts] = {};
 
 /// Slot index named by `handle`'s slot bits (no liveness check).
 inline bool Smb2HandleSlot(u32 handle, u32* idx)
@@ -280,7 +284,8 @@ class Smb2MountLease
         }
         duetos::net::NetfsSleepLockAcquire(g_smb2_mount_locks[idx]);
         Smb2MountInfo* m = &g_smb2_mounts[idx];
-        if (!m->in_use || g_smb2_mount_handles[idx] != handle || (require_writable && m->read_only))
+        if (!m->in_use || g_smb2_mount_handles[idx] != handle || (require_writable && m->read_only) ||
+            duetos::net::NetfsFlagGet(g_smb2_mount_going_away[idx]))
         {
             duetos::net::NetfsSleepLockRelease(g_smb2_mount_locks[idx]);
             return nullptr;
@@ -299,6 +304,9 @@ class Smb2MountLease
         m_active = false;
         duetos::net::NetfsSleepLockRelease(g_smb2_mount_locks[m_idx]);
     }
+
+    /// True once an unregister waits for this slot.
+    bool GoingAway() const { return m_active && duetos::net::NetfsFlagGet(g_smb2_mount_going_away[m_idx]); }
 
     Smb2MountLease(const Smb2MountLease&) = delete;
     Smb2MountLease& operator=(const Smb2MountLease&) = delete;
@@ -2460,8 +2468,12 @@ bool Smb2UnregisterMount(u32 handle)
     {
         return false;
     }
-    // Waits for an in-flight call on the slot before wiping its session.
+    // Waits for an in-flight call on the slot before wiping its session. A
+    // listing stops after its current RPC. The registry lock keeps the slot's
+    // handle as it is between the two checks.
     duetos::net::NetfsSleepLockAcquire(g_smb2_registry_lock);
+    duetos::net::NetfsFlagSet(g_smb2_mount_going_away[idx],
+                              g_smb2_mounts[idx].in_use && g_smb2_mount_handles[idx] == handle);
     duetos::net::NetfsSleepLockAcquire(g_smb2_mount_locks[idx]);
     // A stale handle (an earlier generation of this slot) unregisters nothing.
     const bool was_in_use = g_smb2_mounts[idx].in_use && g_smb2_mount_handles[idx] == handle;
@@ -2475,6 +2487,7 @@ bool Smb2UnregisterMount(u32 handle)
             --g_smb2_mount_count;
         }
     }
+    duetos::net::NetfsFlagSet(g_smb2_mount_going_away[idx], false);
     duetos::net::NetfsSleepLockRelease(g_smb2_mount_locks[idx]);
     duetos::net::NetfsSleepLockRelease(g_smb2_registry_lock);
     return was_in_use;
@@ -2743,9 +2756,10 @@ i32 Smb2ListDirStream(u32 handle, const char* subpath, Smb2DirEntryCallback cb, 
     bool ok = true;
     bool complete = false;
     // Page until STATUS_NO_MORE_FILES (BS27). A success reply with no entries
-    // makes no progress, and a server that never ends within
-    // kSmb2MaxDirPages is cut off; both report an incomplete listing (-1)
-    // instead of a silently truncated success count.
+    // makes no progress, a server that never ends is cut off (NetfsListGuard,
+    // kSmb2MaxDirPages), and an unregister stops the listing; all report an
+    // incomplete listing (-1) instead of a silently truncated success count.
+    duetos::net::NetfsListGuard list_guard(m->client.transport.monotonic_ticks, m->client.transport.ctx);
     for (u32 page = 0; page < kSmb2MaxDirPages && !fctx.stopped; ++page)
     {
         u32 parsed = 0u;
@@ -2759,7 +2773,7 @@ i32 Smb2ListDirStream(u32 handle, const char* subpath, Smb2DirEntryCallback cb, 
             complete = true;
             break;
         }
-        if (parsed == 0u)
+        if (parsed == 0u || !list_guard.MayContinue(fctx.delivered) || lease.GoingAway())
         {
             break;
         }

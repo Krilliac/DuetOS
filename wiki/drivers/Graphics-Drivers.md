@@ -1107,11 +1107,20 @@ and the boot `[gpu-domain-selftest]` DPMS leg on the live scanout.
 
 ## Themes
 
-`kernel/drivers/video/theme.cpp` is a flat token table the window
-registry, taskbar, console, and cursor backing all sample on every
-recompose. 12 themes ship: Classic, Slate10, Amber, Duet, DuetLight,
-DuetBlue, DuetViolet, DuetGreen, DuetClassic, HighContrast, DuetAero
-and DuetAeroLight.
+`kernel/drivers/video/theme.cpp` is a flat token table. Painters that
+call `ThemeCurrent()` while drawing follow a theme switch by themselves;
+the window registry, taskbar, menus, buttons, console, and cursor backing
+keep their own copy of the colours, which only `ThemeApplyToAll()`
+refreshes (see [Compositor > Themes](../subsystems/Compositor.md#themes)).
+Twelve themes ship (`ThemeId` in `theme.h`): Classic, Slate10, Amber,
+Duet, DuetLight, DuetBlue, DuetViolet, DuetGreen, DuetClassic,
+HighContrast, DuetAero and DuetAeroLight. The four oldest:
+
+- **Classic** — teal / slate-blue (the original)
+- **Slate10** — Win10 x Unreal Slate hybrid
+- **Amber** — single-hue retro-CRT tribute
+- **Duet** — slate-charcoal with two accents (teal for native
+  DuetOS, amber for Win32 PE / document apps)
 
 `Ctrl+Alt+Y` cycles themes. See
 [Duet Theme Spec](../specifications/Duet-Theme-Spec.md).

@@ -611,6 +611,19 @@ i64 InotifyRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
     }
 }
 
+bool InotifyPollState(u32 idx, u64* token)
+{
+    *token = 0;
+    if (idx >= kInotifyPoolCap)
+        return false;
+    sync::SpinLockGuard guard(g_inotify_lock);
+    const InotifyInstance& inst = g_inotify_pool[idx];
+    // One read returns at most a staging buffer of records, so the ring tail
+    // is part of the token: a reader that stops early hears of the rest.
+    *token = inst.read_sequence * kInotifyRingCap + inst.tail;
+    return inst.in_use && !inst.closing && inst.count > 0;
+}
+
 // =========================================================
 // Syscall handlers
 // =========================================================

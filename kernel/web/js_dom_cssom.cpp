@@ -209,7 +209,7 @@ bool StyleWrite(Interp& I, DomCtx& ctx, Node* el, const char* name, u32 nameLen,
 }
 
 // The declared value of `name` (kebab-case) as a JS string; "" when absent.
-JsValue StyleRead(Interp& I, const Node* el, const char* name, u32 nameLen)
+Result<JsValue> StyleRead(Interp& I, const Node* el, const char* name, u32 nameLen)
 {
     const char* cur = ReadAttr(I, el, "style");
     if (cur)
@@ -227,9 +227,9 @@ JsValue StyleRead(Interp& I, const Node* el, const char* name, u32 nameLen)
             }
         }
         if (hit)
-            return JsValue::Str(js::MakeString(I.arena, hit, hitLen));
+            return js::MakeStrVal(I.arena, hit, hitLen);
     }
-    return JsValue::Str(js::MakeString(I.arena, "", 0));
+    return js::MakeStrVal(I.arena, "", 0);
 }
 
 // Keys on the style facade that are not CSS properties (fall through to Object.prototype).
@@ -288,7 +288,7 @@ Result<JsValue> MStyleRemoveProperty(Interp& I, const JsValue& recv, const JsVal
     if (!nb)
         return IllegalInvocation(I);
     JS_TRY_ASSIGN(js::JsString * name, ArgStr(I, args, argc, 0));
-    const JsValue old = StyleRead(I, nb->node, name->data, name->len);
+    JS_TRY_ASSIGN(const JsValue old, StyleRead(I, nb->node, name->data, name->len));
     if (!StyleWrite(I, *nb->ctx, nb->node, name->data, name->len, "", 0))
         return Err{ErrorCode::OutOfMemory};
     return old;
@@ -309,7 +309,7 @@ Result<JsValue> StyleHostGet(Interp& I, JsObject* self, const char* key, u32 key
     if (KeyIs(key, keyLen, "cssText"))
     {
         const char* v = ReadAttr(I, nb->node, "style");
-        return JsValue::Str(js::MakeString(I.arena, v ? v : "", Slen(v)));
+        return js::MakeStrVal(I.arena, v ? v : "", Slen(v));
     }
     if (!IsStylePropKey(key, keyLen))
         return JsValue::Undefined();
@@ -375,7 +375,7 @@ Result<JsValue> DatasetHostGet(Interp& I, JsObject* self, const char* key, u32 k
     const char* v = ReadAttr(I, nb->node, attr);
     if (v == nullptr)
         return JsValue::Undefined();
-    return JsValue::Str(js::MakeString(I.arena, v, Slen(v)));
+    return js::MakeStrVal(I.arena, v, Slen(v));
 }
 
 Result<bool> DatasetHostSet(Interp& I, JsObject* self, const char* key, u32 keyLen, const JsValue& v)
@@ -613,7 +613,7 @@ u32 PutDec(char* buf, u32 n, u32 v)
     return n;
 }
 
-JsValue ColorString(Interp& I, const Color& c)
+Result<JsValue> ColorString(Interp& I, const Color& c)
 {
     char buf[40];
     u32 n = 0;
@@ -634,10 +634,10 @@ JsValue ColorString(Interp& I, const Color& c)
         n = PutDec(buf, n, c.a);
     }
     buf[n++] = ')';
-    return JsValue::Str(js::MakeString(I.arena, buf, n));
+    return js::MakeStrVal(I.arena, buf, n);
 }
 
-JsValue PxString(Interp& I, i64 v)
+Result<JsValue> PxString(Interp& I, i64 v)
 {
     char buf[24];
     u32 n = 0;
@@ -649,7 +649,7 @@ JsValue PxString(Interp& I, i64 v)
     n = PutDec(buf, n, static_cast<u32>(v > 0x7FFFFFFF ? 0x7FFFFFFF : v));
     buf[n++] = 'p';
     buf[n++] = 'x';
-    return JsValue::Str(js::MakeString(I.arena, buf, n));
+    return js::MakeStrVal(I.arena, buf, n);
 }
 
 // getComputedStyle(el): a read-only view. GAP: computed values beyond display,
@@ -670,15 +670,15 @@ Result<JsValue> ComputedStyleHostGet(Interp& I, JsObject* self, const char* key,
     {
         JS_TRY_ASSIGN(ElemBox box, ElementBox(I, ctx, nb->node));
         if (!box.any)
-            return JsValue::Str(js::MakeString(I.arena, "", 0));
+            return js::MakeStrVal(I.arena, "", 0);
         return PxString(I, KeyIs(key, keyLen, "width") ? box.x1 - box.x0 : box.y1 - box.y0);
     }
     if (cs != nullptr)
     {
         if (KeyIs(key, keyLen, "display"))
-            return JsValue::Str(js::MakeString(I.arena, DisplayName(cs->display), Slen(DisplayName(cs->display))));
+            return js::MakeStrVal(I.arena, DisplayName(cs->display), Slen(DisplayName(cs->display)));
         if (KeyIs(key, keyLen, "position"))
-            return JsValue::Str(js::MakeString(I.arena, PositionName(cs->position), Slen(PositionName(cs->position))));
+            return js::MakeStrVal(I.arena, PositionName(cs->position), Slen(PositionName(cs->position)));
         if (KeyIs(key, keyLen, "color"))
             return ColorString(I, cs->color);
         if (KeyIs(key, keyLen, "backgroundColor"))
@@ -686,7 +686,7 @@ Result<JsValue> ComputedStyleHostGet(Interp& I, JsObject* self, const char* key,
         if (KeyIs(key, keyLen, "fontSize"))
             return PxString(I, cs->fontSize);
     }
-    return JsValue::Str(js::MakeString(I.arena, "", 0));
+    return js::MakeStrVal(I.arena, "", 0);
 }
 
 Result<bool> ComputedStyleHostSet(Interp&, JsObject*, const char*, u32, const JsValue&)

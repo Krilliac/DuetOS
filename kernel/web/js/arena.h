@@ -69,7 +69,7 @@ namespace duetos::web::js
 class Arena
 {
   public:
-    Arena(u8* buffer, u64 capacity) : m_base(buffer), m_cap(capacity), m_used(0) {}
+    Arena(u8* buffer, u64 capacity) : m_base(buffer), m_cap(capacity), m_end(capacity), m_used(0) {}
 
     /// Allocate `bytes` zero-filled with the given alignment. Returns
     /// nullptr on exhaustion (the caller turns that into OutOfMemory).
@@ -78,7 +78,7 @@ class Arena
     {
         const u64 mask = align - 1;
         const u64 aligned = (m_used + mask) & ~mask;
-        if (aligned > m_cap || bytes > m_cap - aligned)
+        if (aligned > m_end || bytes > m_end - aligned)
         {
             m_oom = true;
             return nullptr;
@@ -106,6 +106,35 @@ class Arena
             return nullptr;
         const u64 al = alignof(T) > 16 ? alignof(T) : 16;
         return static_cast<T*>(Alloc(sizeof(T) * count, al));
+    }
+
+    // ---- temporary block at the top end ----
+    //
+    // Memory that must go away while what was allocated after it stays (the
+    // token array: the parser reads it while it builds the tree). Alloc and
+    // AllocTop grow towards each other. Not zero-filled.
+
+    /// End of the usable range, to hand back to ReleaseTop.
+    u64 TopMark() const { return m_end; }
+
+    /// Take `bytes` from the top end; nullptr on exhaustion.
+    void* AllocTop(u64 bytes, u64 align = 16)
+    {
+        if (bytes > m_end || ((m_end - bytes) & ~(align - 1)) < m_used)
+        {
+            m_oom = true;
+            return nullptr;
+        }
+        m_end = (m_end - bytes) & ~(align - 1);
+        return m_base + m_end;
+    }
+
+    /// Give back everything taken from the top end since `mark`.
+    void ReleaseTop(u64 mark)
+    {
+        if (m_poison && mark > m_end)
+            memset(m_base + m_end, 0xDD, mark - m_end);
+        m_end = mark;
     }
 
     // ---- per-call scopes (see the block comment at the top) ----
@@ -235,6 +264,8 @@ class Arena
     /// High-water mark of Used() over the arena lifetime (tests / debug).
     u64 Peak() const { return m_peak; }
     u64 Capacity() const { return m_cap; }
+    /// Bytes Alloc can still hand out.
+    u64 Available() const { return m_end - m_used; }
     bool OutOfMemory() const { return m_oom; }
     const u8* Base() const { return m_base; }
 
@@ -253,6 +284,7 @@ class Arena
 
     u8* m_base;
     u64 m_cap;
+    u64 m_end; // m_cap, less what AllocTop holds
     u64 m_used;
     u64 m_peak = 0;
     bool m_oom = false;

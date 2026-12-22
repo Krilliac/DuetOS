@@ -205,6 +205,15 @@ bool PipeWriteReady(u32)
 {
     return false;
 }
+void PipePollTokens(u32, u64* readable, u64* writable)
+{
+    *readable = 0;
+    *writable = 0;
+}
+bool PipeWritersGone(u32)
+{
+    return true;
+}
 } // namespace duetos::ipc
 
 namespace duetos::debug

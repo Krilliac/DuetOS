@@ -5,9 +5,13 @@
 /*
  * DuetOS — kernel/web/js: hand-written lexer.
  *
- * Two-pass-free: one forward scan emitting tokens into an arena-backed
- * vector. Numbers and strings are parsed/decoded as they're scanned so
- * the parser sees ready payloads. See lexer.h for the GAP list.
+ * Two passes of the same scan. The first only counts tokens and allocates
+ * nothing; the second fills a token array of that exact size, taken from the
+ * top end of the arena so that the parser's nodes can grow below it and
+ * ParseScript can give it back. A page's scripts share one small arena, so
+ * nothing here may be sized from the source length. Numbers and strings are
+ * decoded as they're scanned so the parser sees ready payloads. See lexer.h
+ * for the GAP list.
  */
 
 namespace duetos::web::js
@@ -26,6 +30,7 @@ struct Scanner
     u32 pos;
     u32 line;
     Arena& arena;
+    bool counting; // first pass: decode nothing, allocate nothing
 
     bool sawNewline; // pending "a newline preceded the next token"
 
@@ -379,12 +384,33 @@ u32 EncodeCp(u32 cp, char* out)
     return 4;
 }
 
+// Where decoded literal text goes. Without a buffer it only measures, so a
+// literal is walked once for its length and once into an exact allocation.
+struct TextSink
+{
+    char* buf;
+    u32 len;
+
+    void Put(char c)
+    {
+        if (buf)
+            buf[len] = c;
+        ++len;
+    }
+    void PutCp(u32 cp)
+    {
+        char enc[4];
+        const u32 n = EncodeCp(cp, enc);
+        for (u32 i = 0; i < n; ++i)
+            Put(enc[i]);
+    }
+};
+
 // Cook the body of a string/template `\u` escape (the backslash and `u`
 // already consumed): `XXXX` or `{X...}`. A high surrogate followed by a
 // `\uXXXX` low surrogate fuses into one astral code point (4-byte UTF-8);
 // a lone half stays a 3-byte WTF-8 sequence (one UTF-16 code unit).
-// Never writes more bytes than the escape's source length.
-bool CookUnicodeEscape(Scanner& sc, char* buf, u32& out)
+bool CookUnicodeEscape(Scanner& sc, TextSink& out)
 {
     u32 cp = 0;
     if (sc.Peek() == '{')
@@ -422,13 +448,81 @@ bool CookUnicodeEscape(Scanner& sc, char* buf, u32& out)
             cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
         }
     }
-    out += EncodeCp(cp, buf + out);
+    out.PutCp(cp);
+    return true;
+}
+
+// Cook one escape of a string or template literal; the backslash is consumed.
+bool CookEscape(Scanner& sc, TextSink& out, const char*& err)
+{
+    const char e = sc.Adv();
+    switch (e)
+    {
+    case 'n':
+        out.Put('\n');
+        break;
+    case 't':
+        out.Put('\t');
+        break;
+    case 'r':
+        out.Put('\r');
+        break;
+    case 'v':
+        out.Put('\v');
+        break;
+    case 'f':
+        out.Put('\f');
+        break;
+    case '0':
+        out.Put('\0');
+        break;
+    case 'x':
+    {
+        if (!IsHex(sc.Peek()) || !IsHex(sc.Peek(1)))
+        {
+            err = "invalid \\x escape";
+            return false;
+        }
+        const int hi = HexVal(sc.Adv());
+        const int lo = HexVal(sc.Adv());
+        out.PutCp(static_cast<u32>((hi << 4) | lo)); // a code unit, not a byte
+        break;
+    }
+    case 'u':
+        if (!CookUnicodeEscape(sc, out))
+        {
+            err = "invalid \\u escape";
+            return false;
+        }
+        break;
+    // A line continuation: backslash and line terminator add nothing.
+    case '\r':
+        if (sc.Peek() == '\n')
+            sc.Adv();
+        sc.line++;
+        break;
+    case '\n':
+        sc.line++;
+        break;
+    default:
+        if (static_cast<u8>(e) == 0xE2u && static_cast<u8>(sc.Peek()) == 0x80u &&
+            (static_cast<u8>(sc.Peek(1)) == 0xA8u || static_cast<u8>(sc.Peek(1)) == 0xA9u)) // U+2028 / U+2029
+        {
+            sc.Adv();
+            sc.Adv();
+            sc.line++;
+            break;
+        }
+        out.Put(e); // quotes, backslash, `$`, unknown escapes: the character itself
+        break;
+    }
     return true;
 }
 
 // Scan an IdentifierName at sc.pos: ASCII letters/digits/_/$, non-ASCII
 // ID characters (IsUnicodeIdChar) and \u escapes. Without escapes the
-// name is the source slice; with escapes it is decoded into the arena.
+// name is the source slice; with escapes it is decoded into the arena
+// (not in the counting pass, where only the token matters).
 bool ScanIdentifier(Scanner& sc, const char*& name, u32& nameLen, bool& escaped, const char*& err)
 {
     const u32 begin = sc.pos;
@@ -477,238 +571,230 @@ bool ScanIdentifier(Scanner& sc, const char*& name, u32& nameLen, bool& escaped,
         err = "unexpected character";
         return false;
     }
-    if (!escaped)
-    {
-        name = sc.s + begin;
-        nameLen = sc.pos - begin;
+    name = sc.s + begin;
+    nameLen = sc.pos - begin;
+    if (!escaped || sc.counting)
         return true;
-    }
-    // Re-walk the slice decoding escapes (decoded text is never longer).
-    const u32 rawLen = sc.pos - begin;
-    char* buf = static_cast<char*>(sc.arena.Alloc(rawLen + 1, 1));
-    if (!buf)
+    // Re-walk the slice decoding escapes: once to measure, once to write.
+    char* buf = nullptr;
+    u32 decoded = 0;
+    for (u32 pass = 0; pass < 2; ++pass)
     {
-        err = "out of memory in identifier";
-        return false;
-    }
-    Scanner sub{sc.s, sc.pos, begin, sc.line, sc.arena, false, {}, 0};
-    u32 out = 0;
-    while (!sub.Eof())
-    {
-        if (sub.Peek() == '\\')
+        TextSink out{buf, 0};
+        Scanner sub{sc.s, sc.pos, begin, sc.line, sc.arena, false, false, {}, 0};
+        while (!sub.Eof())
         {
             u32 cp = 0;
-            ScanUnicodeEscape(sub, cp);
-            out += EncodeCp(cp, buf + out);
+            if (sub.Peek() != '\\')
+                out.Put(sub.Adv());
+            else if (ScanUnicodeEscape(sub, cp))
+                out.PutCp(cp);
         }
-        else
-            buf[out++] = sub.Adv();
+        if (buf)
+            break;
+        decoded = out.len;
+        buf = static_cast<char*>(sc.arena.Alloc(static_cast<u64>(decoded) + 1u, 1));
+        if (!buf)
+        {
+            err = "out of memory in identifier";
+            return false;
+        }
     }
-    buf[out] = '\0';
     name = buf;
-    nameLen = out;
+    nameLen = decoded;
     return true;
 }
 
-// Parse a number starting at sc.pos. Fills the token's numeric fields.
+// Consume a run of digits of `radix`, with single `_` separators between them.
+bool ScanDigits(Scanner& sc, u32 radix, bool& separated, const char*& err)
+{
+    const auto isDigitAt = [&sc, radix](u32 off)
+    { return IsHex(sc.Peek(off)) && static_cast<u32>(HexVal(sc.Peek(off))) < radix; };
+
+    bool afterDigit = false;
+    while (isDigitAt(0) || sc.Peek() == '_')
+    {
+        const bool separator = sc.Peek() == '_';
+        if (separator && (!afterDigit || !isDigitAt(1)))
+        {
+            err = "a numeric separator must stand between two digits";
+            return false;
+        }
+        separated = separated || separator;
+        afterDigit = !separator;
+        sc.Adv();
+    }
+    return true;
+}
+
+// Parse a number starting at sc.pos. Fills the token's numeric fields. An
+// integer below 2^53 is converted here; for anything else the parser hands
+// the token's text to ParseNumberText.
 bool ScanNumber(Scanner& sc, Token& t, const char*& err)
 {
     const u32 start = sc.pos;
-    // hex
-    if (sc.Peek() == '0' && (sc.Peek(1) == 'x' || sc.Peek(1) == 'X'))
-    {
-        sc.Adv();
-        sc.Adv();
-        if (!IsHex(sc.Peek()))
-        {
-            err = "invalid hex literal";
-            return false;
-        }
-        static constexpr u64 kSafeMax = (u64(1) << 53);
-        u64 v = 0;
-        bool overflow = false;
-        while (IsHex(sc.Peek()))
-        {
-            const u32 d = static_cast<u32>(HexVal(sc.Adv()));
-            if (!overflow)
-            {
-                if (v > (kSafeMax - d) / 16u)
-                    overflow = true;
-                else
-                    v = v * 16u + d;
-            }
-        }
-        t.numIsInt = !overflow;
-        t.numI = overflow ? 0 : static_cast<i64>(v);
-        t.start = sc.s + start;
-        t.len = sc.pos - start;
-        return true;
-    }
+    const char prefix = sc.Peek() == '0' ? sc.Peek(1) : '\0';
+    u32 radix = 10;
+    if (prefix == 'x' || prefix == 'X')
+        radix = 16;
+    else if (prefix == 'o' || prefix == 'O')
+        radix = 8;
+    else if (prefix == 'b' || prefix == 'B')
+        radix = 2;
 
+    bool separated = false;
     bool isFloat = false;
-    while (IsDigit(sc.Peek()))
-        sc.Adv();
-    if (sc.Peek() == '.' && IsDigit(sc.Peek(1)))
+    if (radix != 10)
     {
-        isFloat = true;
         sc.Adv();
-        while (IsDigit(sc.Peek()))
-            sc.Adv();
-    }
-    else if (sc.Peek() == '.' && start == sc.pos)
-    {
-        // leading-dot form ".5"
-        isFloat = true;
         sc.Adv();
-        while (IsDigit(sc.Peek()))
-            sc.Adv();
-    }
-    if (sc.Peek() == 'e' || sc.Peek() == 'E')
-    {
-        isFloat = true;
-        sc.Adv();
-        if (sc.Peek() == '+' || sc.Peek() == '-')
-            sc.Adv();
-        if (!IsDigit(sc.Peek()))
+        const u32 digits = sc.pos;
+        if (!ScanDigits(sc, radix, separated, err))
+            return false;
+        if (sc.pos == digits)
         {
-            err = "invalid exponent";
+            err = "a numeric literal has no digits after its prefix";
             return false;
         }
-        while (IsDigit(sc.Peek()))
+    }
+    else
+    {
+        if (!ScanDigits(sc, 10, separated, err))
+            return false;
+        if (sc.Peek() == '.' && (IsDigit(sc.Peek(1)) || sc.pos == start))
+        {
+            isFloat = true;
             sc.Adv();
+            if (!ScanDigits(sc, 10, separated, err))
+                return false;
+        }
+        if (sc.Peek() == 'e' || sc.Peek() == 'E')
+        {
+            isFloat = true;
+            sc.Adv();
+            if (sc.Peek() == '+' || sc.Peek() == '-')
+                sc.Adv();
+            if (!IsDigit(sc.Peek()))
+            {
+                err = "invalid exponent";
+                return false;
+            }
+            if (!ScanDigits(sc, 10, separated, err))
+                return false;
+        }
+    }
+    // ECMA-262 12.9.3: `3in x` and `0b12` are errors, not two tokens.
+    if (IsIdentStart(sc.Peek()) || IsDigit(sc.Peek()) || sc.Peek() == '\\')
+    {
+        err = "an identifier or digit directly after a number";
+        return false;
     }
 
     t.start = sc.s + start;
     t.len = sc.pos - start;
-
-    if (!isFloat)
+    t.numIsInt = false;
+    if (separated && !sc.counting)
     {
-        // decimal integer (bounded to +/-2^53; larger integers route through ParseNumberText)
-        static constexpr u64 kSafeMax = (u64(1) << 53);
-        u64 v = 0;
-        bool overflow = false;
-        for (u32 i = 0; i < t.len; ++i)
+        char* text = static_cast<char*>(sc.arena.Alloc(t.len, 1));
+        if (!text)
         {
-            const u32 d = static_cast<u32>(t.start[i] - '0');
-            if (!overflow)
-            {
-                if (v > (kSafeMax - d) / 10u)
-                    overflow = true;
-                else
-                    v = v * 10u + d;
-            }
+            err = "out of memory in numeric literal";
+            return false;
         }
-        t.numIsInt = !overflow;
-        t.numI = overflow ? 0 : static_cast<i64>(v);
+        u32 len = 0;
+        for (u32 i = 0; i < t.len; ++i)
+            if (t.start[i] != '_')
+                text[len++] = t.start[i];
+        t.start = text;
+        t.len = len;
     }
-    else
+    if (isFloat)
+        return true;
+
+    static constexpr u64 kSafeMax = (u64(1) << 53);
+    u64 v = 0;
+    for (u32 i = radix == 10 ? 0u : 2u; i < t.len; ++i)
     {
-        t.numIsInt = false; // parser converts via ParseNumberText
+        if (t.start[i] == '_') // only in the counting pass
+            continue;
+        const u32 d = static_cast<u32>(HexVal(t.start[i]));
+        if (v > (kSafeMax - d) / radix)
+            return true;
+        v = v * radix + d;
     }
+    t.numIsInt = true;
+    t.numI = static_cast<i64>(v);
     return true;
 }
 
-// Scan a quoted string, decoding escapes into the arena.
-bool ScanString(Scanner& sc, Token& t, const char*& err)
+// The text of a literal whose body is [body, bodyEnd) in the source and
+// `decoded` bytes long once cooked. Every escape is longer than what it stands
+// for, so equal lengths mean there is none and the source itself is the text.
+// Otherwise returns an exact arena buffer to cook into (nullptr: no memory).
+char* LiteralBuffer(Scanner& sc, Token& t, u32 body, u32 bodyEnd, u32 decoded)
 {
-    const char quote = sc.Adv(); // consume opening quote
-    // Decode into a temporary growable arena buffer. We over-allocate
-    // to the remaining source length (decoded is never longer).
-    const u32 maxLen = sc.n - sc.pos;
-    char* buf = static_cast<char*>(sc.arena.Alloc(maxLen + 1, 1));
-    if (!buf)
+    t.strLen = decoded;
+    if (sc.counting || decoded == bodyEnd - body)
     {
-        err = "out of memory in string literal";
-        return false;
+        t.strData = sc.s + body;
+        return nullptr;
     }
-    u32 out = 0;
+    char* buf = static_cast<char*>(sc.arena.Alloc(static_cast<u64>(decoded) + 1u, 1));
+    t.strData = buf;
+    return buf;
+}
+
+// Walk a quoted string from sc.pos past its closing quote.
+bool ScanStringBody(Scanner& sc, char quote, TextSink& out, const char*& err)
+{
     while (!sc.Eof())
     {
-        char c = sc.Peek();
+        const char c = sc.Adv();
         if (c == quote)
-        {
-            sc.Adv();
-            buf[out] = '\0';
-            t.strData = buf;
-            t.strLen = out;
             return true;
-        }
         if (c == '\n')
         {
             err = "newline in string literal";
             return false;
         }
-        if (c == '\\')
+        if (c != '\\')
         {
-            sc.Adv();
-            if (sc.Eof())
-            {
-                err = "unterminated escape in string literal";
-                return false;
-            }
-            char e = sc.Adv();
-            switch (e)
-            {
-            case 'n':
-                buf[out++] = '\n';
-                break;
-            case 't':
-                buf[out++] = '\t';
-                break;
-            case 'r':
-                buf[out++] = '\r';
-                break;
-            case 'v':
-                buf[out++] = '\v';
-                break;
-            case 'f':
-                buf[out++] = '\f';
-                break;
-            case '0':
-                buf[out++] = '\0';
-                break;
-            case '\\':
-                buf[out++] = '\\';
-                break;
-            case '\'':
-                buf[out++] = '\'';
-                break;
-            case '"':
-                buf[out++] = '"';
-                break;
-            case 'x':
-            {
-                if (!IsHex(sc.Peek()) || !IsHex(sc.Peek(1)))
-                {
-                    err = "invalid \\x escape";
-                    return false;
-                }
-                int hi = HexVal(sc.Adv());
-                int lo = HexVal(sc.Adv());
-                buf[out++] = char((hi << 4) | lo);
-                break;
-            }
-            case 'u':
-            {
-                if (!CookUnicodeEscape(sc, buf, out))
-                {
-                    err = "invalid \\u escape";
-                    return false;
-                }
-                break;
-            }
-            default:
-                buf[out++] = e; // unknown escape -> literal char
-                break;
-            }
+            out.Put(c);
+            continue;
         }
-        else
+        if (sc.Eof())
         {
-            buf[out++] = sc.Adv();
+            err = "unterminated escape in string literal";
+            return false;
         }
+        if (!CookEscape(sc, out, err))
+            return false;
     }
     err = "unterminated string literal";
     return false;
+}
+
+// Scan a quoted string; strData/strLen receive its decoded text.
+bool ScanString(Scanner& sc, Token& t, const char*& err)
+{
+    const char quote = sc.Adv(); // consume opening quote
+    const u32 body = sc.pos;
+    const u32 line = sc.line;
+    TextSink measure{nullptr, 0};
+    if (!ScanStringBody(sc, quote, measure, err))
+        return false;
+    char* buf = LiteralBuffer(sc, t, body, sc.pos - 1u, measure.len);
+    if (!t.strData)
+    {
+        err = "out of memory in string literal";
+        return false;
+    }
+    if (!buf)
+        return true;
+    sc.pos = body;
+    sc.line = line;
+    TextSink out{buf, 0};
+    return ScanStringBody(sc, quote, out, err);
 }
 
 // How a template cooked-chunk scan terminated.
@@ -719,125 +805,68 @@ enum class TmplStop : u8
     Error,
 };
 
-// Scan one cooked chunk of a template literal starting at sc.pos (which
-// sits just past the opening ` or the closing } of a prior ${ … }).
-// Decodes the same escapes as a single-/double-quoted string but allows
-// raw newlines (templates are multi-line). On success fills t.strData /
-// t.strLen with the cooked text and reports where it stopped.
-TmplStop ScanTemplateChunk(Scanner& sc, Token& t, const char*& err)
+// Walk one chunk of a template literal from sc.pos past its terminator. The
+// escapes are those of a quoted string, but raw newlines are allowed
+// (templates are multi-line).
+TmplStop ScanTemplateBody(Scanner& sc, TextSink& out, const char*& err)
 {
-    const u32 maxLen = sc.n - sc.pos;
-    char* buf = static_cast<char*>(sc.arena.Alloc(maxLen + 1, 1));
-    if (!buf)
-    {
-        err = "out of memory in template literal";
-        return TmplStop::Error;
-    }
-    u32 out = 0;
     while (!sc.Eof())
     {
-        char c = sc.Peek();
+        const char c = sc.Adv();
         if (c == '`')
-        {
-            sc.Adv();
-            buf[out] = '\0';
-            t.strData = buf;
-            t.strLen = out;
             return TmplStop::Backtick;
-        }
-        if (c == '$' && sc.Peek(1) == '{')
+        if (c == '$' && sc.Peek() == '{')
         {
             sc.Adv();
-            sc.Adv();
-            buf[out] = '\0';
-            t.strData = buf;
-            t.strLen = out;
             return TmplStop::Interp;
         }
         if (c == '\n')
         {
             sc.sawNewline = true;
             sc.line++;
-            buf[out++] = sc.Adv();
+        }
+        if (c != '\\')
+        {
+            out.Put(c);
             continue;
         }
-        if (c == '\\')
+        if (sc.Eof())
         {
-            sc.Adv();
-            if (sc.Eof())
-            {
-                err = "unterminated escape in template literal";
-                return TmplStop::Error;
-            }
-            char e = sc.Adv();
-            switch (e)
-            {
-            case 'n':
-                buf[out++] = '\n';
-                break;
-            case 't':
-                buf[out++] = '\t';
-                break;
-            case 'r':
-                buf[out++] = '\r';
-                break;
-            case 'v':
-                buf[out++] = '\v';
-                break;
-            case 'f':
-                buf[out++] = '\f';
-                break;
-            case '0':
-                buf[out++] = '\0';
-                break;
-            case '\\':
-                buf[out++] = '\\';
-                break;
-            case '`':
-                buf[out++] = '`';
-                break;
-            case '$':
-                buf[out++] = '$';
-                break;
-            case '\'':
-                buf[out++] = '\'';
-                break;
-            case '"':
-                buf[out++] = '"';
-                break;
-            case 'x':
-            {
-                if (!IsHex(sc.Peek()) || !IsHex(sc.Peek(1)))
-                {
-                    err = "invalid \\x escape";
-                    return TmplStop::Error;
-                }
-                int hi = HexVal(sc.Adv());
-                int lo = HexVal(sc.Adv());
-                buf[out++] = char((hi << 4) | lo);
-                break;
-            }
-            case 'u':
-            {
-                if (!CookUnicodeEscape(sc, buf, out))
-                {
-                    err = "invalid \\u escape";
-                    return TmplStop::Error;
-                }
-                break;
-            }
-            default:
-                buf[out++] = e; // unknown escape -> literal char
-                break;
-            }
+            err = "unterminated escape in template literal";
+            return TmplStop::Error;
         }
-        else
-        {
-            buf[out++] = sc.Adv();
-        }
+        if (!CookEscape(sc, out, err))
+            return TmplStop::Error;
     }
     err = "unterminated template literal";
     return TmplStop::Error;
+}
+
+// Scan one cooked chunk of a template literal starting at sc.pos (which
+// sits just past the opening ` or the closing } of a prior ${ … }). On
+// success fills t.strData / t.strLen with the cooked text and reports where
+// it stopped.
+TmplStop ScanTemplateChunk(Scanner& sc, Token& t, const char*& err)
+{
+    const u32 body = sc.pos;
+    const u32 line = sc.line;
+    TextSink measure{nullptr, 0};
+    const TmplStop stop = ScanTemplateBody(sc, measure, err);
+    if (stop == TmplStop::Error)
+        return stop;
+    const u32 bodyEnd = sc.pos - (stop == TmplStop::Backtick ? 1u : 2u);
+    char* buf = LiteralBuffer(sc, t, body, bodyEnd, measure.len);
+    if (!t.strData)
+    {
+        err = "out of memory in template literal";
+        return TmplStop::Error;
+    }
+    if (!buf)
+        return stop;
+    sc.pos = body;
+    sc.line = line;
+    TextSink out{buf, 0};
+    return ScanTemplateBody(sc, out, err);
 }
 
 // A `/` begins a regex literal only where an expression is expected. The
@@ -871,25 +900,18 @@ bool RegexAllowedAfter(Tok prev)
 }
 
 // Scan a regex literal starting at the opening `/` (already at sc.pos).
-// Captures the raw pattern body (between the slashes; escapes left raw —
-// the regex compiler decodes them) into the arena and the trailing flag
-// run. Tracks character classes so a `/` inside `[...]` does not close the
-// literal. Returns false on an unterminated literal / newline inside it.
+// The pattern body stays a raw source slice (the regex compiler decodes its
+// escapes); the flag run follows the closing `/`. Tracks character classes so
+// a `/` inside `[...]` does not close the literal. Returns false on an
+// unterminated literal / newline inside it.
 bool ScanRegex(Scanner& sc, Token& t, const char*& err)
 {
     sc.Adv(); // consume opening '/'
-    const u32 maxLen = sc.n - sc.pos;
-    char* buf = static_cast<char*>(sc.arena.Alloc(maxLen + 1, 1));
-    if (!buf)
-    {
-        err = "out of memory in regex literal";
-        return false;
-    }
-    u32 out = 0;
+    const u32 body = sc.pos;
     bool inClass = false;
     while (!sc.Eof())
     {
-        char c = sc.Peek();
+        const char c = sc.Adv();
         if (c == '\n')
         {
             err = "newline in regex literal";
@@ -897,39 +919,25 @@ bool ScanRegex(Scanner& sc, Token& t, const char*& err)
         }
         if (c == '\\')
         {
-            // Keep the escape verbatim (two chars) for the regex compiler.
-            buf[out++] = sc.Adv();
             if (sc.Eof() || sc.Peek() == '\n')
             {
                 err = "unterminated regex escape";
                 return false;
             }
-            buf[out++] = sc.Adv();
-            continue;
+            sc.Adv();
         }
-        if (c == '[')
+        else if (c == '[')
             inClass = true;
         else if (c == ']')
             inClass = false;
         else if (c == '/' && !inClass)
         {
-            sc.Adv(); // closing '/'
-            buf[out] = '\0';
-            t.strData = buf;
-            t.strLen = out;
-            // Trailing flags: a run of identifier chars.
-            const char* flagStart = sc.s + sc.pos;
-            u32 flagLen = 0;
+            t.strData = sc.s + body;
+            t.strLen = sc.pos - 1u - body;
             while (IsIdentPart(sc.Peek()))
-            {
                 sc.Adv();
-                ++flagLen;
-            }
-            t.reFlags = flagStart;
-            t.reFlagsLen = flagLen;
             return true;
         }
-        buf[out++] = sc.Adv();
     }
     err = "unterminated regex literal";
     return false;
@@ -940,6 +948,14 @@ Tok ScanOperator(Scanner& sc)
 {
     char c = sc.Adv();
     char d = sc.Peek();
+    // Consumes `next` when it follows.
+    const auto eat = [&sc](char next)
+    {
+        if (sc.Peek() != next)
+            return false;
+        sc.Adv();
+        return true;
+    };
     switch (c)
     {
     case '(':
@@ -969,6 +985,13 @@ Tok ScanOperator(Scanner& sc)
         }
         return Tok::Dot;
     case '?':
+        if (eat('?'))
+            return eat('=') ? Tok::NullishEq : Tok::Nullish;
+        if (d == '.' && !(sc.Peek(1) >= '0' && sc.Peek(1) <= '9')) // `c?.5:1` is a conditional
+        {
+            sc.Adv();
+            return Tok::QuestionDot;
+        }
         return Tok::Question;
     case '+':
         if (d == '+')
@@ -995,12 +1018,9 @@ Tok ScanOperator(Scanner& sc)
         }
         return Tok::Minus;
     case '*':
-        if (d == '=')
-        {
-            sc.Adv();
-            return Tok::StarEq;
-        }
-        return Tok::Star;
+        if (eat('*'))
+            return eat('=') ? Tok::StarStarEq : Tok::StarStar;
+        return eat('=') ? Tok::StarEq : Tok::Star;
     case '/':
         if (d == '=')
         {
@@ -1045,62 +1065,44 @@ Tok ScanOperator(Scanner& sc)
         }
         return Tok::Not;
     case '<':
-        if (d == '=')
-        {
-            sc.Adv();
-            return Tok::LtEq;
-        }
-        return Tok::Lt;
+        if (eat('<'))
+            return eat('=') ? Tok::ShlEq : Tok::Shl;
+        return eat('=') ? Tok::LtEq : Tok::Lt;
     case '>':
-        if (d == '=')
+        if (eat('>'))
         {
-            sc.Adv();
-            return Tok::GtEq;
+            if (eat('>'))
+                return eat('=') ? Tok::UShrEq : Tok::UShr;
+            return eat('=') ? Tok::ShrEq : Tok::Shr;
         }
-        return Tok::Gt;
+        return eat('=') ? Tok::GtEq : Tok::Gt;
     case '&':
-        if (d == '&')
-        {
-            sc.Adv();
-            return Tok::AndAnd;
-        }
-        return Tok::Error;
+        if (eat('&'))
+            return eat('=') ? Tok::AndAndEq : Tok::AndAnd;
+        return eat('=') ? Tok::AmpEq : Tok::Amp;
     case '|':
-        if (d == '|')
-        {
-            sc.Adv();
-            return Tok::OrOr;
-        }
-        return Tok::Error;
+        if (eat('|'))
+            return eat('=') ? Tok::OrOrEq : Tok::OrOr;
+        return eat('=') ? Tok::PipeEq : Tok::Pipe;
+    case '^':
+        return eat('=') ? Tok::CaretEq : Tok::Caret;
+    case '~':
+        return Tok::Tilde;
     default:
         return Tok::Error;
     }
 }
 
-} // namespace
-
-TokenStream Lex(const char* src, u32 len, Arena& arena)
+// One scan over the source. With `toks` null this is the counting pass:
+// ts.count is the only result. Otherwise fills toks[0..slots).
+TokenStream ScanTokens(const char* src, u32 len, Arena& arena, Token* toks, u32 slots)
 {
     TokenStream ts{};
-    // Each token consumes at least one source byte; +2 covers the EOF
-    // token and rounding. Sizing from `len` instead of kMaxTokens keeps
-    // the token buffer proportional to the script (a fixed 65536-slot
-    // buffer would be megabytes and exhaust the arena on tiny inputs).
-    u64 slots64 = static_cast<u64>(len) + 2u;
-    if (slots64 > kMaxTokens)
-        slots64 = kMaxTokens;
-    const u32 slots = static_cast<u32>(slots64);
-    Token* toks = arena.NewArray<Token>(slots);
-    if (!toks)
-    {
-        ts.ok = false;
-        ts.errMsg = "out of memory allocating token buffer";
-        return ts;
-    }
-
-    Scanner sc{src, len, 0, 1, arena, false, {}, 0};
+    Scanner sc{src, len, 0, 1, arena, toks == nullptr, false, {}, 0};
     u32 count = 0;
     bool tokOverflow = false;
+    Token discarded{};
+    Tok prevKind = Tok::Eof; // decides whether a `/` starts a regex
 
     // Scan one template literal beginning just past the opening `.
     // Emits TemplateStr chunks and TemplateExprStart markers; for each
@@ -1146,8 +1148,11 @@ TokenStream Lex(const char* src, u32 len, Arena& arena)
             tokOverflow = true;
             return nullptr;
         }
-        Token& t = toks[count++];
+        Token& t = toks ? toks[count] : discarded;
+        ++count;
+        t = Token{};
         t.kind = kind;
+        prevKind = kind;
         t.start = start;
         t.len = tlen;
         t.line = sc.line;
@@ -1238,7 +1243,7 @@ TokenStream Lex(const char* src, u32 len, Arena& arena)
             // An escaped identifier is never a keyword (ES2023 sec. 12.7.2).
             emit(escaped ? Tok::Ident : KeywordKind(name, nameLen), name, nameLen);
         }
-        else if (c == '/' && sc.Peek(1) != '=' && RegexAllowedAfter(count ? toks[count - 1].kind : Tok::Eof))
+        else if (c == '/' && sc.Peek(1) != '=' && RegexAllowedAfter(prevKind))
         {
             // A `/` where an expression is expected starts a regex literal.
             // (`/=` is excluded above so a divide-assign isn't misread.)
@@ -1256,8 +1261,6 @@ TokenStream Lex(const char* src, u32 len, Arena& arena)
                 break;
             tk->strData = tmp.strData;
             tk->strLen = tmp.strLen;
-            tk->reFlags = tmp.reFlags;
-            tk->reFlagsLen = tmp.reFlagsLen;
         }
         else
         {
@@ -1307,6 +1310,23 @@ TokenStream Lex(const char* src, u32 len, Arena& arena)
     ts.count = count;
     ts.ok = true;
     return ts;
+}
+
+} // namespace
+
+TokenStream Lex(const char* src, u32 len, Arena& arena)
+{
+    TokenStream ts = ScanTokens(src, len, arena, nullptr, kMaxTokens);
+    if (!ts.ok)
+        return ts;
+    Token* toks = static_cast<Token*>(arena.AllocTop(sizeof(Token) * ts.count));
+    if (!toks)
+    {
+        ts.ok = false;
+        ts.errMsg = "out of memory allocating token buffer";
+        return ts;
+    }
+    return ScanTokens(src, len, arena, toks, ts.count);
 }
 
 } // namespace duetos::web::js

@@ -101,7 +101,8 @@ cell grid -> BGRA pixel buffer -> one SYS_GDI_BITBLT per changed frame
 - **What the interpreter handles:** UTF-8; C0 controls; cursor movement,
   erase, insert/delete of characters and lines; scroll regions, origin /
   autowrap / insert modes; tab stops; SGR with 16, 256 and (mapped to the
-  256 palette) 24-bit colours; the alternate screen; cursor save/restore;
+  nearest 256-palette entry) 24-bit colours, in the `;` form and the `:`
+  sub-parameter form (`38:2::r:g:b`, `4:0`); the alternate screen; cursor save/restore;
   DEC special graphics (mapped to ASCII); cursor-position and
   device-attribute replies; OSC 0/2 window title; bracketed paste; a
   1000-line scrollback. Unknown sequences are consumed whole.
@@ -217,7 +218,7 @@ Every app links against it via the `duetos_native_app()` helper.
 - `<string.h>` — `strlen`, `strcmp`, `memcpy`, `memmove`, `memset`
 - `<stdio.h>` — `puts_str`, `puts_char`, `println`, `print_int`, `print_hex`, `print_fmt`
 - `<setjmp.h>` — `setjmp`, `longjmp`
-- `<duet/syscall.h>` — raw `int 0x80` numbers, `errno` constants, `duet_vm_alloc_rw` / `duet_vm_free`, and native file/process/pipe/socket wrappers (`duet_file_open`, `duet_file_create`, `duet_file_unlink`, `duet_file_rename`, `duet_handle_*`, `duet_spawn_ex`, `duet_process_wait`, `duet_socket_op`). `duet_process_wait` polls `SYS_PROCESS_QUERY_INFO` `ProcessTimes` (`ExitTime != 0`) before fetching `ProcessBasicInformation.ExitStatus`, so children exiting with `259` (`STILL_ACTIVE`) complete cleanly.
+- `<duet/syscall.h>` — raw `int 0x80` numbers, `errno` constants, `duet_vm_alloc_rw` / `duet_vm_free`, and native file/process/pipe/socket wrappers (`duet_file_open`, `duet_file_create`, `duet_file_unlink`, `duet_file_rename`, `duet_handle_*`, `duet_spawn_ex`, `duet_process_wait`, `duet_wait_handles`, `duet_park_forever`, `duet_socket_op`). `duet_process_wait` reads `SYS_PROCESS_QUERY_INFO` `ProcessTimes` once, blocks in `SYS_WAIT_MULTI` on the process handle while `ExitTime == 0`, then fetches `ProcessBasicInformation.ExitStatus`, so children exiting with `259` (`STILL_ACTIVE`) complete cleanly and nothing polls.
 - `<duet/pty.h>` — pseudo-terminals: `duet_pty_open_master`, `duet_pty_open_slave`, `duet_pty_ioctl`, `duet_pty_poll`, `duet_isatty`, `duet_file_open`, the termios / winsize structs and request codes
 - **Startup ABI (`userland/libc/src/crt0.S`):** `SpawnElfFile` (and `SYS_PROCESS_SPAWN_EX` via `TokenizeCmdlineForElf`, plus native `SYS_EXECVE`) builds a 16-byte-aligned SysV AMD64 initial stack `[argc, argv[0..argc-1], NULL, envp[0..envc-1], NULL, strings]` via `ElfBuildNativeInitialStack`. `_start` loads `argc` (`%rdi`), `argv` (`%rsi`), and `envp` (`%rdx`) and calls `main` with `%rsp % 16 == 8` (compatible with `int main(void)`, `int main(int, char**)`, and `int main(int, char**, char**)`), so `usershell --pts`/`--pty-fd`/`--no-echo`/`DUET_PTS` and `duet-pkg` CLI subcommands (`hash`, `verify`, `install`, `version`, `help`) receive their arguments live on target. Legacy `-8`-biased zeroed stacks synthesize `argc = 0, argv = {NULL}, envp = {NULL}`.
 

@@ -34,6 +34,7 @@
 #include "fs/disk_path_policy.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
+#include "fs/exfat.h"
 #include "fs/fat32.h"
 #include "fs/file_times.h"
 #include "fs/fs_watch.h"
@@ -450,6 +451,21 @@ bool ParseNtfsPath(const ::duetos::core::Process* proc, const char* path, u32* o
     return CopyCStringCap(out_subpath, sizeof(out_subpath), target.backend_path);
 }
 
+// exFAT sibling of ParseNtfsPath. The mount maps the volume's registry slot and
+// is always read-only for processes.
+bool ParseExfatPath(const ::duetos::core::Process* proc, const char* path, u32* out_volume,
+                    char (&out_subpath)[kPathMax])
+{
+    if (proc == nullptr || path == nullptr || out_volume == nullptr)
+        return false;
+    out_subpath[0] = '\0';
+    VfsBackendTarget target{};
+    if (!duetos::fs::VfsMapPathForProcess(proc, path, kPathMax, &target) || target.backend != VfsBackend::Exfat)
+        return false;
+    *out_volume = target.handle;
+    return CopyCStringCap(out_subpath, sizeof(out_subpath), target.backend_path);
+}
+
 class NtfsRecordBuffer final
 {
   public:
@@ -608,7 +624,7 @@ bool IsLiveFileKind(::duetos::core::Process::FsBackingKind kind)
 {
     using Kind = ::duetos::core::Process::FsBackingKind;
     return kind == Kind::Ramfs || kind == Kind::Fat32 || kind == Kind::DuetFs || kind == Kind::Ntfs ||
-           kind == Kind::RamVol || kind == Kind::Pipe || kind == Kind::DevPts;
+           kind == Kind::RamVol || kind == Kind::Pipe || kind == Kind::DevPts || kind == Kind::Exfat;
 }
 
 // Snapshot one live row while it is protected by both the per-slot operation
@@ -759,7 +775,7 @@ class HandleReservation final
 // wherever the backend can say: another handle (or a Linux fd) may have
 // grown or shrunk the file since this handle cached its size. FAT32 re-reads
 // the directory record by identity, NTFS the MFT record (incarnation-
-// checked); the refreshed value is stored into `h` (a snapshot copy). If the
+// checked), exFAT the directory entry (epoch-checked); the refreshed value is stored into `h` (a snapshot copy). If the
 // refresh fails (file gone) the cached value is returned and the I/O paths,
 // which re-check identity themselves, fail closed.
 u64 HandleSize(::duetos::core::Process::Win32FileHandle& h)
@@ -798,6 +814,13 @@ u64 HandleSize(::duetos::core::Process::Win32FileHandle& h)
     {
         u64 sz = 0;
         return duetos::fs::RamVolStat(h.ramvol_path, &sz, nullptr, nullptr) ? sz : 0;
+    }
+    if (h.kind == Process::FsBackingKind::Exfat)
+    {
+        exfat::DirEntry entry{};
+        if (exfat::ExfatFindByPathPinned(h.vfs_volume, h.vfs_generation, h.ramvol_path, &entry))
+            h.vfs_size_bytes = entry.size_bytes;
+        return h.vfs_size_bytes;
     }
     return 0;
 }
@@ -1169,6 +1192,44 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path, u32 granted_
         return handle;
     }
 
+    u32 exfat_volume = 0;
+    if (ParseExfatPath(proc, path, &exfat_volume, h.ramvol_path))
+    {
+        bool ro_denied = false;
+        h.granted_access = ApplyReadOnlyMountAccess(granted_access, &ro_denied);
+        if (ro_denied)
+            return u64(-1);
+        // The epoch is read first and the lookup checks it: the row can only
+        // name the volume whose file was found.
+        h.vfs_volume = exfat_volume;
+        h.vfs_generation = exfat::ExfatVolumeEpoch(exfat_volume);
+        exfat::DirEntry entry{};
+        if (!exfat::ExfatFindByPathPinned(exfat_volume, h.vfs_generation, h.ramvol_path, &entry) ||
+            (entry.attributes & exfat::kAttrDirectory) != 0)
+        {
+            SerialWrite("[fs/route] open: exfat miss or directory path=\"");
+            SerialWrite(path);
+            SerialWrite("\"\n");
+            return u64(-1);
+        }
+        h.kind = Process::FsBackingKind::Exfat;
+        h.vfs_size_bytes = entry.size_bytes;
+        h.is_canary = ::duetos::security::CanaryMatchesPath(h.ramvol_path);
+        const u64 handle = reservation.Publish(h);
+        if (handle == u64(-1))
+            return u64(-1);
+        SerialWrite("[fs/route] open ok pid=");
+        SerialWriteHex(proc->pid);
+        SerialWrite(" path=\"");
+        SerialWrite(path);
+        SerialWrite("\" backing=exfat vol=");
+        SerialWriteHex(exfat_volume);
+        SerialWrite(" size=");
+        SerialWriteHex(entry.size_bytes);
+        SerialWrite("\n");
+        return handle;
+    }
+
     // Ramfs fall-through (process-root-aware).
     const VfsNode vn = VfsResolveForProcess(proc, path, kPathMax);
     const RamfsNode* n = (vn.backend == VfsBackend::Ramfs) ? vn.ramfs : nullptr;
@@ -1341,6 +1402,14 @@ static u64 ReadForProcessImpl(::duetos::core::Process* proc, u64 handle, void* d
         return DeliverRegularRead(operation, h, dst, user_dst, got);
     }
 
+    if (h.kind == Process::FsBackingKind::Exfat)
+    {
+        const i64 got = exfat::ExfatReadPathPinned(h.vfs_volume, h.vfs_generation, h.ramvol_path, h.cursor, dst, len);
+        if (got < 0)
+            return u64(-1); // volume unmounted or replaced since the open, or I/O error
+        return DeliverRegularRead(operation, h, dst, user_dst, static_cast<u64>(got));
+    }
+
     // Fat32 backing — stream through the offset-aware reader so
     // we can resume from any cursor without staging the whole file.
     const fat32::Volume* vol = fat32::Fat32Volume(h.fat32_volume_idx);
@@ -1400,6 +1469,7 @@ bool FileWriteKindRequiresFsWriteCap(::duetos::core::Process::FsBackingKind kind
     case Kind::DuetFs:
     case Kind::Ntfs:
     case Kind::RamVol:
+    case Kind::Exfat:
         return true;
     }
     return true;
@@ -1474,8 +1544,8 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         return u64(-1);
     }
 
-    if (h.kind == Process::FsBackingKind::Ramfs)
-        return u64(-1); // ramfs is .rodata
+    if (h.kind == Process::FsBackingKind::Ramfs || h.kind == Process::FsBackingKind::Exfat)
+        return u64(-1); // ramfs is .rodata, exFAT handles are read-only
 
     if (h.kind == Process::FsBackingKind::RamVol)
     {
@@ -2317,6 +2387,12 @@ bool FileTimesForProcess(::duetos::core::Process* proc, u64 handle, file_times::
         if (!copy_path(h.ramvol_path, Process::Win32FileHandle::kRamVolPathCap))
             return false;
         break;
+    case Process::FsBackingKind::Exfat:
+        key.volume = h.vfs_volume;
+        key.id = h.vfs_generation;
+        if (!copy_path(h.ramvol_path, Process::Win32FileHandle::kRamVolPathCap))
+            return false;
+        break;
     case Process::FsBackingKind::DuetFs:
         key.volume = h.duetfs_block_handle;
         key.id = h.duetfs_node_id;
@@ -2473,7 +2549,8 @@ u64 DuplicateForChild(::duetos::core::Process* parent, u64 parent_handle, ::duet
     bool valid = false;
     if (source.kind == Process::FsBackingKind::Pipe || source.kind == Process::FsBackingKind::Fat32 ||
         source.kind == Process::FsBackingKind::Ramfs || source.kind == Process::FsBackingKind::DuetFs ||
-        source.kind == Process::FsBackingKind::Ntfs || source.kind == Process::FsBackingKind::RamVol)
+        source.kind == Process::FsBackingKind::Ntfs || source.kind == Process::FsBackingKind::RamVol ||
+        source.kind == Process::FsBackingKind::Exfat)
     {
         valid = true;
     }

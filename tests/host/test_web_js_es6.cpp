@@ -23,6 +23,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
@@ -454,6 +455,398 @@ void TestUncatchable()
              "outer");
 }
 
+// The length and name of a bound function never recurse per bind() level: a
+// page can build a chain far longer than any native stack (kernel tasks have
+// 128 KiB). The chain needs more room than the shared static arena.
+void ExpectBigJs(const char* src, const char* want, int line)
+{
+    static constexpr u64 kBigArena = 128ULL * 1024 * 1024;
+    u8* scratch = static_cast<u8*>(std::aligned_alloc(16, kBigArena));
+    if (!scratch)
+        std::abort();
+    EvalConfig cfg;
+    cfg.stepBudget = 1'000'000'000ULL;
+    JsValue v = JsValue::Undefined();
+    char conBuf[64] = {};
+    Result<void> r =
+        JsEval(src, static_cast<u32>(core::StrLen(src)), &v, conBuf, sizeof(conBuf), cfg, scratch, kBigArena);
+    char got[128] = {};
+    if (!r.has_value())
+        std::snprintf(got, sizeof(got), "error %u", static_cast<unsigned>(r.error()));
+    else
+        got[ValueToChars(v, got, sizeof(got) - 1)] = '\0';
+    CheckStrEq(got, want, src, line);
+    std::free(scratch);
+}
+
+void TestBoundChain()
+{
+    CHECK_JS("function f(a, b, c) {} let g = f.bind(null, 1).bind(null, 2); g.length + ',' + g.name;",
+             "1,bound bound f");
+    CHECK_JS("function f(a) {} f.bind(null, 1, 2, 3).length;", "0");
+    // length is fixed at bind time (ECMA-262 20.2.3.2).
+    CHECK_JS("function f(a, b) {} let g = f.bind(null); Object.defineProperty(f, 'length', { value: 9 }); g.length;",
+             "2");
+    ExpectBigJs("var f=function(){}; for(var i=0;i<600;i++) f=f.bind(null); f.name.slice(0,12)+f.name.length;",
+                "bound bound 3600", __LINE__);
+    ExpectBigJs("var f=function(a,b){}; for(var i=0;i<200000;i++) f=f.bind(null); f.length;", "2", __LINE__);
+    ExpectBigJs("var f=function(a,b){}; for(var i=0;i<200000;i++) f=f.bind(null); f.name.length;", "1200000", __LINE__);
+}
+
+void TestNativeArgCount()
+{
+    // Every argument reaches a builtin, however long the list is.
+    CHECK_JS("let s=[]; for(let i=0;i<100;i++) s.push(i); let a=[]; a.push(...s); let b=[]; b.push.apply(b,s); "
+             "a.length+','+b.length+','+Math.max(...s)+','+String.fromCharCode(...s.map(x=>65)).length;",
+             "100,100,99,100");
+    CHECK_JS("let s=[]; for(let i=0;i<64;i++) s.push(i); let a=[]; a.push(...s); a.push(...s, 7); "
+             "a.length+','+a[63]+','+a[128];",
+             "129,63,7");
+    CHECK_JS("let s=[]; for(let i=0;i<1500;i++) s.push(i); let a=[]; a.unshift(...s); a.length+','+a[1499];",
+             "1500,1499");
+    CHECK_JS("let s=[]; for(let i=0;i<100;i++) s.push(i); let g=Math.max.bind(null, 5, ...s); g(3, 200);", "200");
+}
+
+void ExpectParseError(const char* src, int line)
+{
+    ExpectJsErr(src, ErrorCode::InvalidArgument, line);
+}
+
+void TestBitwise()
+{
+    CHECK_JS("(7.9|0)+','+(5&3)+','+(5^3)+','+(~5)+','+(1<<4)+','+(-1>>>28);", "7,1,6,-6,16,15");
+    CHECK_JS("2**3**2;", "512");
+    CHECK_JS("(2**-1)+','+((-2)**2)+','+(2*3**2);", "0.5,4,18");
+    ExpectParseError("-2**2;", __LINE__);
+    CHECK_JS("(-1>>>0)+','+(1<<31)+','+(-9>>1)+','+(1<<33)+','+(~~-7.9);", "4294967295,-2147483648,-5,2,-7");
+    CHECK_JS("((4294967296+5)|0)+','+('12'|0)+','+(NaN|0)+','+(null|0)+','+(undefined>>>0)+','+(Infinity|0);",
+             "5,12,0,0,0,0");
+    // Precedence: | < ^ < & < == < relational < shift < additive.
+    CHECK_JS("(1|2&3^1)+','+(1+2<<1)+','+(5&1==1)+','+(1<2<<1)+','+(1||2|4);", "3,6,1,true,1");
+    CHECK_JS("var a=5; a&=3; a|=8; a^=1; a<<=2; a>>=1; a>>>=0; a**=2; a;", "256");
+    CHECK_JS("var o={n:6}; o.n&=3; o['n']<<=3; o.n;", "16");
+    CHECK_JS("var h=5381; var s='hello'; for(var i=0;i<s.length;i++) h=((h<<5)+h+s.charCodeAt(i))|0; h;", "261238937");
+    CHECK_JS(THROWS("Symbol('x')|0;"), "TypeError");
+    // An exponent of zero gives 1 for every base.
+    CHECK_JS("(NaN**0)+','+(NaN**-0)+','+Math.pow(NaN,0)+','+(Infinity**0)+','+(0**0)+','+(2**NaN);", "1,1,1,1,1,NaN");
+}
+
+void TestNullish()
+{
+    CHECK_JS("(null?\?'a')+','+(undefined?\?'b')+','+(0?\?'c')+','+(''?\?'d')+','+(false?\?1);", "a,b,0,,false");
+    CHECK_JS("var c=0; 1?\?c++; c;", "0");
+    CHECK_JS("((null||0)?\?5)+','+(null?\?(0||7));", "0,7");
+    ExpectParseError("null?\?1||2;", __LINE__);
+    ExpectParseError("1&&2?\?3;", __LINE__);
+    CHECK_JS("var c=0,p={n:1}; p.n ||= ++c; c;", "0");
+    CHECK_JS("var o={n:0}; o.n||=4; o['m']?\?=5; var z=1; z&&=9; var u=null; u?\?=3; o.n+','+o.m+','+z+','+u;",
+             "4,5,9,3");
+    // A skipped assignment does not write (no setter call).
+    CHECK_JS("var w=0,o={get x(){return 1},set x(v){w++}}; o.x||=2; o.x?\?=2; o['x']||=2; o.x&&=2; w;", "1");
+    CHECK_JS("var a=[null,1],i=0; a[i++]?\?=8; a[i]?\?=8; a.join()+i;", "8,11");
+}
+
+void TestOptionalChain()
+{
+    CHECK_JS("var o=null; (o?.a.b.c()) ?\? 'd';", "d");
+    CHECK_JS("var o={a:{b:2}}; o?.a?.b+','+o?.['a'].b+','+o.x?.y.z;", "2,2,undefined");
+    CHECK_JS("var o={f(){return this.v},v:3}; o?.f()+','+o.f?.()+','+o?.f?.()+','+o['f']?.()+','+o.g?.();",
+             "3,3,3,3,undefined");
+    // The skipped part of the chain is not evaluated.
+    CHECK_JS("var c=0,n=null; n?.[c++]; n?.f(c++).g[c++]; n?.a.b(c++); c;", "0");
+    CHECK_JS("true?.5:1;", "0.5");
+    CHECK_JS("var o={a:null}; " THROWS("(o?.a).b;"), "TypeError");
+    CHECK_JS("var o=null; " THROWS("(o?.a).b;"), "TypeError");
+    CHECK_JS("var o={a:1}; " THROWS("o?.a();"), "TypeError");
+    CHECK_JS("var o={a:1},n=null; (delete o?.a)+','+('a' in o)+','+(delete n?.a);", "true,false,true");
+    CHECK_JS("var f=null,g=x=>x*2; f?.(1)+','+g?.(4);", "undefined,8");
+    CHECK_JS("var r=[]; for (const e of [null,{id:7}]) r.push(e?.id ?\? 'none'); r.join();", "none,7");
+    ExpectParseError("var o={}; o?.a=1;", __LINE__);
+    ExpectParseError("var o={}; o?.a++;", __LINE__);
+    ExpectParseError("var o={}; new o?.a();", __LINE__);
+    ExpectParseError("var o={}; o?.a`x`;", __LINE__);
+}
+
+void TestLiteralForms()
+{
+    CHECK_JS("('\\xA9'==='\\u00A9')+','+'\\xA9'.length+','+'\\x41';", "true,1,A");
+    CHECK_JS("(`\\xA9`==='\\u00A9')+','+`\\x41`;", "true,A");
+    // Two escapes whose values form a UTF-8 sequence are still two characters.
+    CHECK_JS("'\\xC3\\xA9'.length+','+`\\xC3\\xA9`.length+','+('\\xC3\\xA9'==='\\u00C3\\u00A9')+','+"
+             "'\\xC3\\xA9'.charCodeAt(1);",
+             "2,2,true,169");
+    CHECK_JS("'ab\\\ncd'+'|'+'e\\\r\nf'+'|'+`g\\\nh`;", "abcd|ef|gh");
+    CHECK_JS("1_000+','+0b101+','+0B11+','+0o17+','+0xFF_FF+','+1_0.5_0+','+0b1111_0000;",
+             "1000,5,3,15,65535,10.5,240");
+    ExpectParseError("1__0;", __LINE__);
+    ExpectParseError("1_;", __LINE__);
+    ExpectParseError("0b12;", __LINE__);
+    ExpectParseError("0o8;", __LINE__);
+    ExpectParseError("3in [];", __LINE__);
+}
+
+// A literal with up to nine fraction digits and no exponent is one correctly
+// rounded division: `.5` used to read back as 0.499999 because a quotient below 1
+// lost its last bit. Each step of an exponent rounds again.
+void TestDecimals()
+{
+    CHECK_JS(".5+','+0.5+','+0.1+','+0.25+','+(1/10)+','+(5/8)+','+1.5e-1;", "0.5,0.5,0.1,0.25,0.1,0.625,0.15");
+    CHECK_JS("(.5===1/2)+','+(0.1===1/10)+','+(2.7===27/10)+','+(0.3===3/10);", "true,true,true,true");
+    // Up to nine fraction digits, also where the digits together need more than
+    // the 24 bits binary32 holds. strtof rounds correctly.
+    u32 literalsWrong = 0;
+    u32 seed = 12345;
+    for (u32 n = 0; n < 20000; ++n)
+    {
+        seed = seed * 1664525u + 1013904223u;
+        const u32 whole = (seed >> 8) % 100u;
+        seed = seed * 1664525u + 1013904223u;
+        const int digits = static_cast<int>(n % 9u) + 1;
+        u32 den = 1;
+        for (int k = 0; k < digits; ++k)
+            den *= 10u;
+        char text[24];
+        const int len = std::snprintf(text, sizeof(text), "%u.%0*u", whole, digits, seed % den);
+        bool isInt = false;
+        i64 iv = 0;
+        core::Sf32 fv{};
+        const bool ok = ParseNumberText(text, static_cast<u32>(len), isInt, iv, fv);
+        const float want = std::strtof(text, nullptr);
+        u32 wantBits = 0;
+        std::memcpy(&wantBits, &want, sizeof(wantBits));
+        if (!ok || (isInt ? static_cast<float>(iv) != want : fv.bits != wantBits))
+            ++literalsWrong;
+    }
+    if (literalsWrong != 0)
+    {
+        std::fprintf(stderr, "FAIL: %u of 20000 decimal literals differ from strtof\n", literalsWrong);
+        ++g_failures;
+    }
+    u32 wrong = 0;
+    for (u32 a = 1; a <= 300; ++a)
+        for (u32 b = 1; b <= 300; ++b)
+        {
+            const float want = static_cast<float>(a) / static_cast<float>(b);
+            u32 wantBits = 0;
+            std::memcpy(&wantBits, &want, sizeof(wantBits));
+            if (core::Sf32Div(core::Sf32FromU32(a), core::Sf32FromU32(b)).bits != wantBits)
+                ++wrong;
+        }
+    if (wrong != 0)
+    {
+        std::fprintf(stderr, "FAIL: %u of 90000 soft-float quotients differ from IEEE-754 division\n", wrong);
+        ++g_failures;
+    }
+}
+
+// Keys that start with '%' are ordinary keys; only the parent link a derived
+// class keeps in its own properties stays hidden.
+void TestPercentKeys()
+{
+    CHECK_JS("var o={}; o['%20']=1; o.hasOwnProperty('%20')+','+Object.hasOwn({'%E3':1},'%E3')+','+"
+             "Object.hasOwn(Object.fromEntries([['%2F',1]]),'%2F')+','+o.hasOwnProperty('%21');",
+             "true,true,true,false");
+    CHECK_JS(
+        "var c={}; function look(s){return c.hasOwnProperty(s) ? 'hit' : (c[s]=1,'miss')} look('%41')+look('%41');",
+        "misshit");
+    CHECK_JS("var o={'%parent':1}; function f(){} f['%a']=1; o.hasOwnProperty('%parent')+','+f.hasOwnProperty('%a');",
+             "true,true");
+    CHECK_JS("var o={'%a':1,b:2}; Object.keys(o).join()+'|'+Object.values(o).join()+'|'+Object.entries(o).join()+'|'+"
+             "Object.getOwnPropertyNames(o).join();",
+             "%a,b|1,2|%a,1,b,2|%a,b");
+    CHECK_JS("JSON.stringify({'%a':1,n:{'%b':[2]}})+JSON.stringify(JSON.parse('{\"%c\":3}'));",
+             "{\"%a\":1,\"n\":{\"%b\":[2]}}{\"%c\":3}");
+    CHECK_JS("var o={'%a':1,b:2}; var s={...o}, {b,...r}=o, t=Object.assign({},o); s['%a']+','+r['%a']+','+t['%a'];",
+             "1,1,1");
+    CHECK_JS("var s=''; for(var k in {'%a':1,b:2}) s+=k; s;", "%ab");
+    CHECK_JS("var o={'%a':1}; o.propertyIsEnumerable('%a')+','+Object.getOwnPropertyDescriptor(o,'%a').value+','+"
+             "Object.defineProperties({},{'%d':{value:4}})['%d'];",
+             "true,1,4");
+    CHECK_JS("Object.isFrozen(Object.preventExtensions({'%a':1}))+','+Object.isFrozen(Object.freeze({'%a':1}));",
+             "false,true");
+    CHECK_JS(
+        "class A{} class B extends A{} var s=''; for(var k in B) s+=k; B.x=1; B.hasOwnProperty('%parent')+','+"
+        "Object.hasOwn(B,'%parent')+','+Object.keys(B).join()+','+Object.getOwnPropertyNames(B).includes('%parent')+"
+        "','+Object.getOwnPropertyDescriptor(B,'%parent')+','+B.propertyIsEnumerable('%parent')+','+s+','+"
+        "JSON.stringify({...B})+','+(Object.getPrototypeOf(B)===A);",
+        "false,false,x,false,undefined,false,,{\"x\":1},true");
+    CHECK_JS("function f(){} f['%parent']=9; (Object.getPrototypeOf(f)===9)+','+f['%parent'];", "false,9");
+}
+
+void TestCoreGlobals()
+{
+    CHECK_JS("String(5)+Number('7')+[0,1,'',2].filter(Boolean).length;", "572");
+    CHECK_JS("typeof String+typeof Object+(({}) instanceof Object);", "functionfunctiontrue");
+    CHECK_JS("console.warn('x'); console.error('y'); console.info('z'); console.debug('w'); 'after';", "after");
+    CHECK_JS("encodeURIComponent('a b&\\u00e9');", "a%20b%26%C3%A9");
+    CHECK_JS("Number.isInteger(3)&&Math.trunc(-2.5)===-2;", "true");
+    CHECK_JS("var a=[1,2,3,4]; var r=a.splice(1,2,9); a.join()+'|'+r.join();", "1,9,4|2,3");
+
+    CHECK_JS("String()+'|'+String(null)+'|'+String([1,2])+'|'+String(Symbol('q'))+'|'+String({});",
+             "|null|1,2|Symbol(q)|[object Object]");
+    CHECK_JS("[1,2].map(String).join('')+['3','4'].map(Number).reduce((a,b)=>a+b,0)+String.fromCharCode(65);", "127A");
+    CHECK_JS("Number()+','+Number('')+','+Number('zz')+','+Number(true)+','+Number('0x10')+','+Number(null);",
+             "0,0,NaN,1,16,0");
+    CHECK_JS("Boolean()+','+Boolean('')+','+Boolean('0')+','+Boolean([]);", "false,false,true,true");
+    CHECK_JS(THROWS("Number(Symbol('x'));"), "TypeError");
+
+    CHECK_JS("var o={a:1}; (Object(o)===o)+','+Object.keys(new Object()).length+','+typeof new Object();",
+             "true,0,object");
+    CHECK_JS("Object.keys({a:1,b:2}).join()+','+Object.prototype.hasOwnProperty.call({x:1},'x')+','+"
+             "(({}).constructor===Object)+','+Object.keys(Object).length;",
+             "a,b,true,true,0");
+    CHECK_JS("([] instanceof Object)+','+(function(){} instanceof Object)+','+(5 instanceof Object)+','+"
+             "(Object.create(null) instanceof Object)+','+(Object.create({}) instanceof Object);",
+             "true,true,false,false,true");
+    CHECK_JS("for (var k in {}) throw k; var n=0; for (var k in Object('')) n++; n;", "0");
+
+    CHECK_JS("Number.isInteger(2.5)+','+Number.isInteger('3')+','+Number.isFinite('3')+','+Number.isNaN('x')+','+"
+             "Number.isNaN(NaN)+','+Number.isSafeInteger(9007199254740991);",
+             "false,false,false,false,true,true");
+    CHECK_JS("Number.MAX_SAFE_INTEGER+','+Number.MIN_SAFE_INTEGER+','+(Number.parseInt==parseInt)+','+"
+             "Number.parseFloat('2.5x')+','+(Number.POSITIVE_INFINITY===Infinity);",
+             "9007199254740991,-9007199254740991,true,2.5,true");
+
+    CHECK_JS("(Math.PI>3.1415&&Math.PI<3.1416)+','+(Math.E>2.718&&Math.E<2.7183)+','+Math.sign(-3)+','+"
+             "Math.sign('0')+','+Math.hypot(3,4)+','+Math.log2(8)+','+Math.log10(1000)+','+Math.cbrt(27)+','+"
+             "Math.cbrt(-8);",
+             "true,true,-1,0,5,3,3,3,-2");
+    CHECK_JS(
+        "Math.trunc('7.8')+','+Math.trunc(-0.5)+','+Math.trunc(1000000000000000)+','+Math.sign('x')+','+Math.hypot();",
+        "7,0,1000000000000000,NaN,0");
+
+    CHECK_JS(
+        "encodeURIComponent(\"-_.!~*'()AZaz09\")+encodeURIComponent('/?:@&=+$,#')+encodeURIComponent('\\u{1F600}');",
+        "-_.!~*'()AZaz09%2F%3F%3A%40%26%3D%2B%24%2C%23%F0%9F%98%80");
+    CHECK_JS("encodeURI('http://h/a b?c=\\u00e9&d#f%');", "http://h/a%20b?c=%C3%A9&d#f%25");
+    CHECK_JS("decodeURIComponent('a%20b%26%C3%A9%F0%9F%98%80')==='a b&\\u00e9\\u{1F600}';", "true");
+    CHECK_JS("decodeURI('%23%41%2f%20')+'|'+decodeURIComponent('%23%41%2f');", "%23A%2f |#A/");
+    CHECK_JS(THROWS("decodeURIComponent('%');"), "URIError");
+    CHECK_JS(THROWS("decodeURIComponent('%E9');"), "URIError");
+    CHECK_JS(THROWS("decodeURIComponent('%C0%80');"), "URIError");
+    CHECK_JS(THROWS("decodeURIComponent('%ED%A0%80');"), "URIError");
+    CHECK_JS(THROWS("encodeURIComponent('\\ud800');"), "URIError");
+    CHECK_JS("var e; try { decodeURI('%zz'); } catch (x) { e=x; } (e instanceof URIError)+','+(e instanceof Error);",
+             "true,true");
+    CHECK_JS("var e=new URIError('m'); e.name+','+e.message+','+(e instanceof URIError)+','+(e instanceof Error);",
+             "URIError,m,true,true");
+    CHECK_JS("var e=URIError('m'); e.name+','+e.message+','+(e instanceof SyntaxError);", "URIError,m,false");
+
+    // A function's own properties: its statics, `name`, `length`, `prototype`.
+    CHECK_JS("Object.hasOwnProperty('keys')+','+Object.hasOwnProperty('assign')+','+String.hasOwnProperty('raw')+','+"
+             "Object.prototype.hasOwnProperty.call(String,'fromCharCode')+','+Object.hasOwn(Object,'assign')+','+"
+             "Object.hasOwn(Number,'isInteger')+','+Object.hasOwnProperty('nope');",
+             "true,true,true,true,true,true,false");
+    CHECK_JS("Array.hasOwnProperty('from')+','+Array.hasOwnProperty('isArray')+','+Date.hasOwnProperty('now')+','+"
+             "Symbol.hasOwnProperty('iterator')+','+Promise.hasOwnProperty('all')+','+Array.hasOwnProperty('now');",
+             "true,true,true,true,true,false");
+    CHECK_JS("function f(a){} f.x=1; var g=()=>1; ['x','name','length','prototype','call','toString','y']"
+             ".map(k=>+f.hasOwnProperty(k)).join('')+','+['name','length','prototype'].map(k=>+Object.hasOwn(g,k))."
+             "join('');",
+             "1111000,110");
+    CHECK_JS("class A{static s(){}} class B extends A{} var y=Symbol('y'); A[y]=1; A.hasOwnProperty('s')+','+"
+             "B.hasOwnProperty('s')+','+A.hasOwnProperty(y)+','+Object.hasOwn(B,y)+','+B.hasOwnProperty('%parent');",
+             "true,false,true,false,false");
+    CHECK_JS("(Object.valueOf()===Object)+','+(function(){}).propertyIsEnumerable('name')+','+"
+             "Object.propertyIsEnumerable('keys')+','+Object.isPrototypeOf({});",
+             "true,false,false,false");
+    CHECK_JS("class A{} class B extends A{} A.isPrototypeOf(B)+','+B.isPrototypeOf(A)+','+"
+             "Object.prototype.isPrototypeOf(A);",
+             "true,false,true");
+    CHECK_JS("[].hasOwnProperty('length')+','+Object.prototype.hasOwnProperty.call('ab','length')+','+"
+             "Object.prototype.hasOwnProperty.call('ab',1)+','+Object.hasOwn('\\u00e9',1)+','+(5).toFixed."
+             "hasOwnProperty('x');",
+             "true,true,true,false,false");
+    CHECK_JS(THROWS("Object.prototype.hasOwnProperty.call(null,'x');"), "TypeError");
+    TestPercentKeys();
+    // Asking for a constructor's static allocates nothing: 1 MiB is enough for any number of queries.
+    // They stand in the loop's condition because what a loop body allocates is released per round; a
+    // string literal there would allocate too.
+    static u8 small[1024 * 1024];
+    char con[8] = {};
+    EvalConfig cfg;
+    cfg.stepBudget = 100ull * 1000 * 1000;
+    const char* loop = "var h=Object.hasOwn,a='isArray',d='now',n=0; while(n<60000&&h(Array,a)&&h(Date,d)) n++; n;";
+    JsValue n = JsValue::Undefined();
+    Result<void> r =
+        JsEval(loop, static_cast<u32>(core::StrLen(loop)), &n, con, sizeof(con), cfg, small, sizeof(small));
+    if (!r.has_value() || !n.IsNumber() || n.as.num.ival != 60000)
+    {
+        std::fprintf(stderr, "FAIL: hasOwn on constructor statics: error=%u count=%d\n",
+                     r.has_value() ? 0u : static_cast<unsigned>(r.error()),
+                     r.has_value() && n.IsNumber() ? static_cast<int>(n.as.num.ival) : -1);
+        ++g_failures;
+    }
+
+    // Each argument is converted once.
+    CHECK_JS("var n=0; var h=Math.hypot({valueOf(){n++; return n*1.5}}, 2); n+','+h;", "1,2.5");
+    CHECK_JS(
+        "var n=0; var v={valueOf(){n++; return NaN}}; Math.hypot(Infinity,v,-Infinity,v)+','+Math.hypot(v,-Infinity)+"
+        "','+n;",
+        "Infinity,Infinity,3");
+    CHECK_JS(THROWS("Math.hypot(Infinity,{valueOf(){throw new RangeError('x')}});"), "RangeError");
+
+    CHECK_JS("var a=[1,2,3,4,5]; var r=a.splice(-2); var q=a.splice(1,0,'x','y'); a.join()+'|'+r.join()+'|'+q.length;",
+             "1,x,y,2,3|4,5|0");
+    CHECK_JS("var a=[1,2,3]; a.splice().length+','+a.length+','+a.splice(0,99).length+','+a.length;", "0,3,3,0");
+    CHECK_JS("var a=[1,2,3]; a.splice(1,undefined).length+','+a.splice(9,1,7).length+','+a.join();", "0,0,1,2,3,7");
+    CHECK_JS(THROWS("Object.freeze([1,2]).splice(0,1);"), "TypeError");
+    CHECK_JS("([].constructor===Array)+','+(new Date(0).constructor===Date)+','+(/x/.constructor===RegExp)+','+"
+             "(new Error('x').constructor===Error)+','+(Promise.resolve(1).constructor===Promise)+','+"
+             "(Object.prototype instanceof Object);",
+             "true,true,true,true,true,false");
+    // Page code run by an argument conversion shortens the array first.
+    CHECK_JS("var a=[1,2,3,4]; var r=a.splice(1,{valueOf(){a.length=2; return 3}}); a.join()+'|'+r.join();", "1|2");
+    // Survives a call scope that releases its temporaries.
+    CHECK_JS("var a=[]; function add(i){ a.splice(0,0,{v:'k'+i}); } for(var i=0;i<20;i++) add(i); a[0].v+a[19].v;",
+             "k19k0");
+}
+
+void TestArgumentsAndSelfName()
+{
+    CHECK_JS("function f(){return arguments.length+':'+arguments[1]} f(4,5,6);", "3:5");
+    CHECK_JS("var f=function g(n){return n?n+g(n-1):0}; f(4);", "10");
+    CHECK_JS("(function(a,undefined){return a===undefined})();", "true");
+
+    CHECK_JS(
+        "function f(){return typeof arguments+','+Array.isArray(arguments)+','+[...arguments].length+','+"
+        "Array.from(arguments).join('')+','+Math.max.apply(null,arguments)+','+[].slice.call(arguments,1).join('')}"
+        "f(1,2,3);",
+        "object,false,3,123,3,23");
+    CHECK_JS("var dl=[]; function gtag(){ dl.push(arguments); } gtag('js',1); gtag('config','G-1',{a:2}); "
+             "dl.length+','+dl[0][0]+','+dl[1].length+','+dl[1][2].a;",
+             "2,js,3,2");
+    CHECK_JS("function f(){var t=0; for(var i=0;i<arguments.length;i++) t+=arguments[i]; return t} f(1,2,3,4);", "10");
+    // An arrow sees the enclosing function's arguments.
+    CHECK_JS("function f(){return (()=>arguments[0])(9)} f(3);", "3");
+    CHECK_JS("function f(a=arguments.length){return a} f()+','+f(5);", "0,5");
+    CHECK_JS("var o={m(){return arguments.length}}; class C{constructor(){this.n=arguments.length}} "
+             "o.m(1,2)+','+new C(1,2,3).n;",
+             "2,3");
+    CHECK_JS("function f(){return {arguments}.arguments.length} f(1,2);", "2");
+    // Not an Array: neither flattened nor written as a JSON array.
+    CHECK_JS("function f(){return [arguments].flat().length+','+[1].flatMap(()=>arguments).length} f(1,2,3);", "1,1");
+    CHECK_JS("function f(){return JSON.stringify(arguments)+JSON.stringify({a:arguments},['a','1'])} f(1,'b');",
+             "{\"0\":1,\"1\":\"b\"}{\"a\":{\"1\":\"b\"}}");
+    CHECK_JS("function f(){return JSON.stringify({a:1,b:2},arguments)} f('a');", "{\"a\":1,\"b\":2}");
+    CHECK_JS("function f(){return arguments.hasOwnProperty('length')+','+arguments.hasOwnProperty(1)+','+"
+             "arguments.hasOwnProperty(2)} f(1,2);",
+             "true,true,false");
+    // Ordinary bindings of the same name win.
+    CHECK_JS("function f(arguments){return arguments} f(7);", "7");
+    CHECK_JS("function f(){var arguments; return arguments.length} f(1,2);", "2");
+    CHECK_JS("function f(){function g(){return arguments.length} return g(1)} f(1,2,3);", "1");
+    CHECK_JS("typeof arguments;", "undefined");
+
+    CHECK_JS("var f=function g(){return typeof g}; typeof g+','+f();", "undefined,function");
+    CHECK_JS("var f=function g(g){return g}; f(2);", "2");
+    CHECK_JS("var f=function g(){var g=4; return g}; f();", "4");
+    CHECK_JS("var f=function g(){g=1; return typeof g}; f();", "function");
+    CHECK_JS("var f=function g(){return (()=>g)()===f}; f();", "true");
+    CHECK_JS("(function(undefined){return typeof undefined})(1);", "undefined");
+    CHECK_JS("(undefined=>1)()+','+((a,undefined)=>a)(6);", "1,6");
+}
+
 } // namespace
 
 int main()
@@ -473,6 +866,15 @@ int main()
 
     // Full boot selftest battery: regression guard for the engine edits.
     duetos::web::js::JsSelfTest();
+    TestBoundChain();
+    TestNativeArgCount();
+    TestBitwise();
+    TestNullish();
+    TestOptionalChain();
+    TestLiteralForms();
+    TestDecimals();
+    TestCoreGlobals();
+    TestArgumentsAndSelfName();
 
     if (g_failures != 0)
     {

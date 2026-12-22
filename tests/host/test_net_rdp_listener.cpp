@@ -136,6 +136,15 @@ bool PipeWriteReady(u32 idx)
     const FakePipe* p = PipeAt(idx);
     return p != nullptr && p->ring.size() < kRingCap;
 }
+void PipePollTokens(u32, u64* readable, u64* writable)
+{
+    *readable = 0;
+    *writable = 0;
+}
+bool PipeWritersGone(u32)
+{
+    return true;
+}
 } // namespace duetos::ipc
 
 namespace

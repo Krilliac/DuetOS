@@ -32,7 +32,7 @@ enum class Ast : u8
     Unary,     // op + operand   (+ - ! typeof)
     Update,    // ++ / -- : a=lvalue operand, op=Add/Sub, boolVal=prefix?
     Binary,    // op + lhs + rhs (arith/compare/equality)
-    Logical,   // && ||  (short-circuit)
+    Logical,   // && || ??  (short-circuit)
     Assign,    // op + target(lhs) + value(rhs)
     Ternary,   // cond ? a : b
     Member,    // obj.prop          (lhs=obj, name=prop)
@@ -78,6 +78,10 @@ enum class Ast : u8
     ArrayPat,    // parser-internal destructuring patterns (lowered before the
     ObjectPat,   //   interpreter sees them; never evaluated)
     Delete,      // delete a  (a = Member / Index / other)
+    // A whole `a?.b.c(d)` chain (a = its last link). A Member / Index / Call
+    // link with op == Optional ends the chain when its object is null or
+    // undefined; the result is then undefined, or true for `delete` (boolVal).
+    OptChain,
 };
 
 // Operator tag shared by Unary/Binary/Logical/Assign.
@@ -119,7 +123,34 @@ enum class Op : u8
     In,         // binary `in`
     Instanceof, // binary `instanceof`
     Void,       // unary `void`
+    BitNot,     // unary `~`
+    Pow,        // `**`
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,  // `>>`, sign-propagating
+    UShr, // `>>>`
+    AssignPow,
+    AssignBitAnd,
+    AssignBitOr,
+    AssignBitXor,
+    AssignShl,
+    AssignShr,
+    AssignUShr,
+    Nullish,   // `??`
+    AssignAnd, // `&&=`, `||=` and `??=` write only when the
+    AssignOr,  // right-hand side is evaluated
+    AssignNullish,
+    Optional, // marks a `?.` link inside an OptChain
 };
+
+// AstNode::fnUses. Set when the name occurs anywhere in the function outside
+// a nested non-arrow function, as a name or a property: a function that never
+// spells it does not pay for the binding.
+inline constexpr u8 kFnUsesArguments = 1;
+// A function expression that spells its own name (here nested functions count).
+inline constexpr u8 kFnUsesSelfName = 2;
 
 struct AstNode
 {
@@ -161,6 +192,9 @@ struct AstNode
     // getter / setter (not constructible). Block: see boolVal.
     u8 declKind;
 
+    // Function: kFnUses* bits.
+    u8 fnUses;
+
     // Loop label (For / While / ForOf / ForIn) for labelled
     // break/continue; Break/Continue carry their target label in str.
     const char* label;
@@ -198,5 +232,11 @@ struct ParseResult
 };
 
 ParseResult Parse(const struct TokenStream& toks, Arena& arena);
+
+// Lex and parse one script. The tokens are released before this returns, and
+// a script that is rejected leaves nothing in the arena. The tree points into
+// the source text; pass `copySource` when that text may change or go away
+// while the tree lives (a page can rewrite its own <script> element).
+ParseResult ParseScript(const char* src, u32 len, Arena& arena, bool copySource);
 
 } // namespace duetos::web::js
