@@ -113,6 +113,17 @@ linearized with spawn are live — see [Process Model](../kernel/Process-Model.m
   - Runtime SMP kill-versus-wake and kill-versus-spawn stress beyond structural
     contracts and object-compilation gates.
 
+### Serial log — names written raw in direct lines (residual)
+
+`KLOG_*_S` values, task names and image names in the Security Guard's lines are
+cleaned (see [Logging and Tracing](../kernel/Logging-And-Tracing.md)).
+
+- **Residual:** direct `SerialWrite` lines elsewhere still print names and paths
+  as they come, for example in `loader/pe_loader.cpp` (DLL and function names),
+  `syscall/syscall.cpp` and `fs/file_route.cpp` (paths) and the file systems'
+  directory listings. Move them to `SerialWriteUntrusted` and add a contract
+  test that names the files it covers.
+
 ### Real KASAN
 
 - **Residual:** kernel-wide shadow-memory virtual mapping and compiler-plugin (`-fsanitize=kernel-address`) instrumentation (not wired: the flag appears only in comments saying clang rejects it for this target). The freestanding shadow-byte contract (`KasanShadowWindow` in `kernel/security/kcfi.{h,cpp}`, `tests/host/test_kcfi_livepatch_wave20.cpp`) and KMalloc→slab routing (`kernel/mm/kmalloc_route.h`) are already in tree.

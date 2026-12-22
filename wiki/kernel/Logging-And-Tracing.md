@@ -24,6 +24,7 @@ panic handlers.
 KLOG_INFO("subsys", "message");
 KLOG_INFO_V("mm", "value", value);
 KLOG_WARN("subsys", "message");
+KLOG_WARN_S("pe", "missing DLL", "name", dll_name);
 KLOG_ERROR("subsys", "message");
 KLOG_TRACE("subsys", "message");
 
@@ -34,6 +35,14 @@ duetos::arch::SerialWrite("[boot] ...");
 There is no `printf`-style formatting. Each line carries the monotonic
 timestamp. The kernel shell changes the runtime filter with `loglevel`
 (severity threshold) and `logarea` (per-area on / off).
+
+Text that a program, a disk or the network chose (a DLL name, a path, a task
+name) must not be able to end its record and start a forged one. The value of
+`KLOG_*_S` is cleaned on every sink: non-ASCII and control bytes print as `?`,
+a double quote as a single one. In a direct serial line, write such text with
+`arch::SerialWriteUntrusted`, which follows the same rule, and never with
+`SerialWrite`. Not every older direct line does so yet (see the
+[Roadmap](../reference/Roadmap.md)).
 
 The ring takes no lock. Concurrent writers on several CPUs can interleave
 or overwrite a line; an SMP-safe ring is future work (`klog.h`).
