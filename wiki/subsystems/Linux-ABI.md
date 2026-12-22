@@ -254,6 +254,20 @@ Host coverage: `tests/host/test_iouring_nodrop_link_w3be.cpp`,
 (deferred link, GETEVENTS `-ETIME`, `-EINTR`, and a wait that outlives the
 entry sweep).
 
+### Memory ranges
+
+- *Range calls cost what is mapped, not what is asked for.* `munmap`,
+  `MAP_FIXED`, a shrinking `mremap` and the search for a free mapping address
+  step from one present page to the next (`AddressSpaceNextPresentPage`,
+  `mm/sparse_pte_walk.h`: an empty page-table subtree is one step). A
+  `munmap` of any length works; it used to stop at 64 MiB with `-ENOMEM`. An
+  anonymous `mmap` or a growing `mremap` larger than the free part of the
+  frame budget is `-ENOMEM` before a page is allocated.
+
+Host tests: `test_linux_vm_range_walks`, `test_linux_shared_pages`,
+`test_linux_brk_shrink` (the whole `syscall_mm.cpp` on a model address space,
+`linux_mm_rig.h`).
+
 ## vDSO
 
 Every Linux ELF process gets a one-page vDSO blob mapped at a

@@ -43,6 +43,7 @@
 #include "mm/page.h"
 #include "mm/page_cache.h"
 #include "mm/page_ref.h"
+#include "mm/sparse_pte_walk.h"
 #include "mm/uaccess_bounds.h"
 #include "util/string.h"
 
@@ -1219,16 +1220,11 @@ bool AddressSpaceReserveUserRange(AddressSpace* as, u64 lo, u64 hi, AddressSpace
     // borrowed views intentionally have no region-ledger row, so checking
     // only `regions` would recreate the exact Section-vs-stack hole this
     // token closes. mutation_lock already excludes every page-table writer
-    // and final teardown, so this bounded read-only walk intentionally keeps
-    // interrupts enabled instead of holding regions_lock for up to 2048 PTE
-    // probes.
-    for (u64 va = lo; va < hi; va += kPageSize)
+    // and final teardown, so the answer cannot go stale before the
+    // reservation is recorded below.
+    if (AddressSpaceNextPresentPage(as, lo, hi) != ~u64{0})
     {
-        u64* pte = WalkToPteIn(as->pml4_virt, va, nullptr);
-        if (pte != nullptr && (*pte & kPagePresent) != 0)
-        {
-            return false;
-        }
+        return false;
     }
 
     if (as->reservation_count == as->reservation_capacity)
@@ -2079,6 +2075,34 @@ u64 AddressSpaceProbePteRaw(const AddressSpace* as, u64 virt)
     if (pte == nullptr || (*pte & kPagePresent) == 0)
         return 0;
     return *pte;
+}
+
+u64 AddressSpaceNextPresentPage(const AddressSpace* as, u64 va, u64 hi)
+{
+    if (as == nullptr)
+        return ~u64{0};
+    if ((va & (kPageSize - 1)) != 0)
+        PanicAs("AddressSpaceNextPresentPage: unaligned va", va);
+    while (va < hi)
+    {
+        // regions_lock keeps the tables alive; dropping it every 512 probes
+        // bounds the time interrupts stay off.
+        sync::SpinLockGuard guard(as->regions_lock);
+        const SparseWalkStep step = NextPresentLeaf(as->pml4_virt, va, hi, 512, [](PhysAddr table)
+                                                    { return static_cast<const u64*>(PhysToVirt(table)); });
+        if (step.found)
+            return step.va;
+        va = step.va;
+    }
+    return ~u64{0};
+}
+
+u64 AddressSpaceFrameBudgetFree(const AddressSpace* as)
+{
+    if (as == nullptr)
+        return 0;
+    sync::SpinLockGuard guard(as->regions_lock);
+    return as->region_count < as->frame_budget ? as->frame_budget - as->region_count : 0;
 }
 
 UserPageFutexInfo AddressSpaceLookupUserFutexPage(const AddressSpace* as, u64 user_va)

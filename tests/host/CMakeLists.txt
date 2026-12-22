@@ -16,7 +16,7 @@
 # As the kernel matures and more TUs grow `#ifdef DUETOS_HOST_TEST`
 # shims around hardware accessors, the coverage here grows.
 #
-# Standalone project â€” NOT included from the root CMakeLists.txt.
+# Standalone project — NOT included from the root CMakeLists.txt.
 # Build via (from the repo root):
 #
 #   cmake -S tests/host -B build/host-tests
@@ -358,7 +358,7 @@ add_test(
 )
 
 # ---------------------------------------------------------------
-# Test helper. Header-only single-file ASSERT framework â€” far
+# Test helper. Header-only single-file ASSERT framework — far
 # lighter than gtest/Catch2, which would be the wrong dep for a
 # fledgling host-test path. A failed ASSERT prints file:line +
 # message and returns non-zero from main; CTest treats that as a
@@ -1945,7 +1945,7 @@ add_host_test(cvt)
 add_host_test(text_hash)
 add_host_test(d3dcompiler)
 # GDI region geometry: freestanding header (userland/libs/gdi32/gdi32_region.h),
-# included by relative path â€” no extra target_sources needed.
+# included by relative path — no extra target_sources needed.
 add_host_test(gdi32_region)
 # Exact region combine ops (intersect/subtract/union/xor) from the same
 # freestanding header.
@@ -2040,12 +2040,12 @@ add_host_test(exception_id)
 # used by kernel/security/guard.cpp.
 add_host_test(image_guard_preauth)
 # Firewall exception spec grammar: freestanding header
-# (kernel/net/fw_exception.h), no kernel TU. Fail-closed parser â€” the
+# (kernel/net/fw_exception.h), no kernel TU. Fail-closed parser — the
 # rejection cases are the load-bearing half.
 add_host_test(fw_exception)
 add_host_test(damage_rect)
 # Banded damage / forced-invalidation fold: freestanding constexpr state
-# on DamageBandSet in kernel/drivers/video/framebuffer.h â€” no kernel TU.
+# on DamageBandSet in kernel/drivers/video/framebuffer.h — no kernel TU.
 add_host_test(damage_bands)
 # Intel 2D BLT surface/rectangle gate and packet encoding are pure; the
 # actual MMIO submitter remains gated to real Intel silicon.
@@ -2055,7 +2055,7 @@ target_sources(test_render_stats PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/render_stats.cpp"
 )
 
-# ECDSA P-256/P-384 verify â€” compiles the real kernel crypto TUs and
+# ECDSA P-256/P-384 verify — compiles the real kernel crypto TUs and
 # runs their EcSelfTest natively (replaces the ~200 s under-TCG boot
 # copy; that stays gated behind `selftests=full`).
 add_host_test(ec)
@@ -2064,7 +2064,7 @@ target_sources(test_ec PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
 )
 
-# X.509 chain verify (HTTPS trust path) â€” the heaviest boot crypto
+# X.509 chain verify (HTTPS trust path) — the heaviest boot crypto
 # self-test (RSA-4096 + ECDSA + 8 real roots). Hosted native, gating
 # every PR; the in-kernel copy stays behind `selftests=full`.
 add_host_test(x509_verify)
@@ -2132,15 +2132,15 @@ if(NOT MSVC)
     target_compile_options(test_ed25519_x509 PRIVATE -Wno-comment)
 endif()
 
-# X25519 (Curve25519 ECDH) â€” the TLS 1.3 key-exchange primitive. RFC 7748
-# Â§5.2 + Â§6.1 vectors. Pure field arithmetic, no kernel deps.
+# X25519 (Curve25519 ECDH) — the TLS 1.3 key-exchange primitive. RFC 7748
+# §5.2 + §6.1 vectors. Pure field arithmetic, no kernel deps.
 add_host_test(x25519)
 target_sources(test_x25519 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp")
 if(NOT MSVC)
     target_compile_options(test_x25519 PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
 
-# RSASSA-PSS / SHA-256 verify â€” the TLS 1.3 RSA CertificateVerify scheme.
+# RSASSA-PSS / SHA-256 verify — the TLS 1.3 RSA CertificateVerify scheme.
 # OpenSSL-generated vector (positive + tamper negatives).
 add_host_test(rsa_pss)
 target_sources(test_rsa_pss PRIVATE
@@ -2229,7 +2229,7 @@ add_host_test(taskbar_start)
 # The header under test is header-only; its authoritative warning gate is
 # the freestanding DLL build (-Wall -Wextra -Wpedantic -Werror, no
 # -Wconversion), so relax the host harness's extra -Wconversion/
-# -Wsign-conversion here â€” they only fire on legitimate char-index math.
+# -Wsign-conversion here — they only fire on legitimate char-index math.
 add_host_test(kernel32_nls)
 if(NOT MSVC)
     target_compile_options(test_kernel32_nls PRIVATE -Wno-conversion -Wno-sign-conversion)
@@ -2238,7 +2238,7 @@ endif()
 # PE `.rsrc` resource-directory walker (userland/libs/common/pe_resources.h):
 # the three-level tree, string-table bundling, and the malformed-input
 # cases that must fail closed. Same header-only warning-gate reasoning as
-# kernel32_nls above â€” the synthetic-image builder is dense index math.
+# kernel32_nls above — the synthetic-image builder is dense index math.
 add_host_test(pe_resources)
 if(NOT MSVC)
     target_compile_options(test_pe_resources PRIVATE -Wno-conversion -Wno-sign-conversion)
@@ -3084,12 +3084,12 @@ target_sources(
 )
 target_link_libraries(test_fs_watch PRIVATE Threads::Threads)
 
-# Wave 3: WoW64 PE32 parity â€” kernel32_32 env table + ole32_32 COM class registry
+# Wave 3: WoW64 PE32 parity — kernel32_32 env table + ole32_32 COM class registry
 # pure-logic headers (userland/libs/kernel32_32/kernel32_32_envtable.h,
 # userland/libs/ole32_32/ole32_32_clsreg.h), no kernel TU.
 add_host_test(wow64_parity)
 
-# Wave 3: MSVC x64 C++ EH active-catch model â€” rethrow / throw-from-catch
+# Wave 3: MSVC x64 C++ EH active-catch model — rethrow / throw-from-catch
 # (userland/libs/vcruntime140/cxx_rethrow.h).
 add_host_test(cxxeh_rethrow)
 
@@ -3105,7 +3105,7 @@ add_host_test(gdi32_path_geom)
 # (userland/libs/msvcrt/msvcrt_exc.h).
 add_host_test(crt_cursor)
 
-# Wave 5: Linux prctl security controls â€” bounding set, securebits lock
+# Wave 5: Linux prctl security controls — bounding set, securebits lock
 # immutability, no_new_privs, ambient capabilities, and DuetOS cap mapping
 # (kernel/subsystems/linux/linux_caps.h).
 add_host_test(linux_prctl_caps)
@@ -3127,13 +3127,13 @@ add_host_test(win32_wave6)
 # ABI parity (`kernel/subsystems/win32/seh_dispatch.h`, `userland/libs/common/duet_seh32.h`).
 add_host_test(pe32_seh)
 
-# Wave 7: Bounded Priority Inheritance on `sched::Mutex` (`kernel/sched/pi_policy.h`) â€”
+# Wave 7: Bounded Priority Inheritance on `sched::Mutex` (`kernel/sched/pi_policy.h`) —
 # effective dispatch band, multi-mutex boost tracking, transitive chain bounds & cycle guard,
 # and MLFQ decay suppression while holding a PI boost.
 add_host_test(sched_pi)
 
 # Wave 7: T7-04 ownership-gated scoped NTFS write engine (`kernel/fs/ntfs.cpp`,
-# `kernel/fs/ntfs_write.cpp`, `kernel/fs/ntfs_rust`) â€” create, resident/non-resident
+# `kernel/fs/ntfs_write.cpp`, `kernel/fs/ntfs_rust`) — create, resident/non-resident
 # promotion, gap zero-fill, truncate/demote, delete, rename, `$I30` spill, `$LogFile`,
 # and foreign volume read-only enforcement under ASan+UBSan.
 if(NOT MSVC)
@@ -6903,7 +6903,7 @@ if(NOT MSVC)
         endif()
     endforeach()
 endif()
-# w3b-j: NT translator â€” NtTerminateThread honours its handle (B47), NtQuerySystemTime / absolute NtDelayExecution use the wall clock (B48), lock-free telemetry counters are atomic (B58). Verbatim translate.cpp bodies against fakes.
+# w3b-j: NT translator — NtTerminateThread honours its handle (B47), NtQuerySystemTime / absolute NtDelayExecution use the wall clock (B48), lock-free telemetry counters are atomic (B58). Verbatim translate.cpp bodies against fakes.
 if(NOT MSVC)
     add_host_test(w3b_nt_translator)
     target_compile_definitions(test_w3b_nt_translator PRIVATE DUETOS_HOST_TEST=1)
@@ -7397,6 +7397,7 @@ add_host_test(linux_munmap_uring_seal_w3s)
 target_compile_definitions(test_linux_munmap_uring_seal_w3s PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(linux_munmap_uring_seal_w3s subsystems/linux/syscall_mm.cpp "u64 PageUp" lmus_page_up)
 host_kernel_function(linux_munmap_uring_seal_w3s subsystems/linux/syscall_mm.cpp "void ReleaseJitPages" lmus_release_jit_pages)
+host_kernel_function(linux_munmap_uring_seal_w3s subsystems/linux/syscall_mm.cpp "u64 UnmapOwnedPages" lmus_unmap_owned_pages)
 host_kernel_function(linux_munmap_uring_seal_w3s subsystems/linux/syscall_mm.cpp "i64 DoMunmap" lmus_do_munmap)
 # w3s-b3: memfd_create rejects unknown MFD_* bits (no longer fed to the OFD as O_* flags), accepts Linux-length names (<= 249), and a fresh memfd is empty; real extra_syscalls.cpp functions.
 add_host_test(linux_memfd_create_w3sb3)
@@ -9890,7 +9891,7 @@ target_compile_definitions(
     PRIVATE "DUETOS_THUNKS_TABLE_INC=\"${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/thunks_table.inc\""
 )
 
-# L09 (C3): one __C_specific_handler â€” every CRT host DLL forwards it to ntdll.
+# L09 (C3): one __C_specific_handler — every CRT host DLL forwards it to ntdll.
 add_test(
     NAME seh_handler_routing
     COMMAND bash "${CMAKE_SOURCE_DIR}/../../tools/test/check-seh-handler-routing.sh" "${CMAKE_SOURCE_DIR}/../.."

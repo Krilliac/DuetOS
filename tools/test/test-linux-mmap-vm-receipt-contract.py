@@ -278,7 +278,7 @@ int visible = 7;
             "LinuxIsRangeSealed(p->pid, addr, aligned_len)",
             "return kEPERM",
             "IoUringUnmapRange(p, addr, aligned_len)",
-            "AddressSpaceUnmapUserPage",
+            "UnmapOwnedPages(p, unmap_begin, unmap_end)",
         )
         self.assertEqual(self.munmap.count("IoUringUnmapRange"), 1)
         dispatch = code_only(DISPATCH_SOURCE)

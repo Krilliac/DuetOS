@@ -750,6 +750,15 @@ bool AddressSpaceFlipJitPage(AddressSpace* as, u64 virt, bool to_exec);
 /// it does not preserve the frame or permissions after return.
 u64 AddressSpaceProbePteRaw(const AddressSpace* as, u64 virt);
 
+/// First page in [va, hi) with a present PTE, owned or borrowed, or ~0. Holes
+/// are stepped over a table at a time, so the cost follows what is mapped and
+/// not the length of the range. `va` must be page-aligned. Takes regions_lock
+/// for at most 512 probes at a time; any context that may take a spinlock.
+u64 AddressSpaceNextPresentPage(const AddressSpace* as, u64 va, u64 hi);
+
+/// Pages the address space may still take before its frame budget is used up.
+u64 AddressSpaceFrameBudgetFree(const AddressSpace* as);
+
 /// Duplicate `parent`'s user mappings into a fresh AS. Allocates
 /// a new AS via AddressSpaceCreate(parent->frame_budget) and walks
 /// parent's regions ledger. Copy-on-write: each private page's frame is
