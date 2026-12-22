@@ -17,7 +17,12 @@
 //   - the hint is whole, plain words, and starts right of the caret,
 //   - the result count is not shown twice and the footer is no key legend,
 //   - a bitmap theme casts no shadow; a glass theme casts one soft shadow
-//     from the panel's own rect and radius.
+//     from the panel's own rect and radius,
+//   - the wash painted on a glass row, blended over the panel, is the fill
+//     its text is given, on the selected row and on a hovered one,
+//   - a TTF theme with tactility off (solid accent row) reads as well,
+//   - the footer says what Enter does to the selected row, and says nothing
+//     when there is no row.
 //
 // Ratios are WCAG 2.x, rounded to two decimals as in DIRECTION.md (white on
 // Slate 10's #0078D7 is 4.499).
@@ -73,13 +78,19 @@ struct IconDraw
 {
     u32 x, y, size, ink;
 };
+struct Blend
+{
+    u32 x, y, w, h, argb;
+};
 
 std::vector<TextDraw> g_text;
 std::vector<Box> g_fills;    // opaque fills
 std::vector<Box> g_outlines; // rect and round-rect outlines
 std::vector<ShadowCall> g_shadows;
 std::vector<IconDraw> g_icons;
-std::vector<u32> g_circles; // colours of circle outlines (the magnifier)
+std::vector<u32> g_circles;   // colours of circle outlines (the magnifier)
+std::vector<Blend> g_blends;  // translucent round-rect washes, alpha in the top byte
+bool g_tactility_off = false; // the user's "reduce effects" override
 
 void ResetRecords()
 {
@@ -89,6 +100,7 @@ void ResetRecords()
     g_shadows.clear();
     g_icons.clear();
     g_circles.clear();
+    g_blends.clear();
 }
 
 } // namespace
@@ -136,9 +148,13 @@ void FramebufferDrawCircle(i32 /*cx*/, i32 /*cy*/, u32 /*radius*/, u32 rgb)
     g_circles.push_back(rgb & 0x00FFFFFFu);
 }
 
-// Translucent washes, lines and the glass backdrop carry no claim here: the
-// caller hands the resolved fill to the text draw, and that is what is read.
-void FramebufferBlendRoundRect(u32 /*x*/, u32 /*y*/, u32 /*w*/, u32 /*h*/, u32 /*radius*/, u32 /*argb*/) {}
+// A translucent wash is recorded with its alpha: the text drawn on it is
+// handed a resolved fill, and the two must be the same colour. Lines and the
+// glass backdrop carry no claim here.
+void FramebufferBlendRoundRect(u32 x, u32 y, u32 w, u32 h, u32 /*radius*/, u32 argb)
+{
+    g_blends.push_back({x, y, w, h, argb});
+}
 void FramebufferDrawLine(i32 /*x0*/, i32 /*y0*/, i32 /*x1*/, i32 /*y1*/, u32 /*rgb*/) {}
 bool FramebufferApplyBackdropBlur(u32 /*x*/, u32 /*y*/, u32 /*w*/, u32 /*h*/, u32 /*radius*/, u32 /*passes*/,
                                   u32 /*tint_argb*/, u32 /*corner_radius*/)
@@ -237,6 +253,7 @@ constinit QuickLauncherCoreState g_launcher{};
 #include "qli_fill_panel.inc"
 #include "qli_draw_outline.inc"
 #include "qli_kind_tag.inc"
+#include "qli_enter_hint.inc"
 
 } // namespace
 
@@ -252,7 +269,7 @@ ThemeId ThemeCurrentId()
 
 bool ThemeTactilityEffective()
 {
-    return ThemeCurrent().tactility_enabled;
+    return !g_tactility_off && ThemeCurrent().tactility_enabled;
 }
 
 u8 ThemeIntensityEffective(u8 raw)
@@ -358,6 +375,82 @@ bool AnyTextContains(const char* needle)
     return false;
 }
 
+// The colour of the bare panel, as the footer's range text is given it.
+u32 PanelColour()
+{
+    for (const TextDraw& t : g_text)
+    {
+        if (t.text.find(" of ") != std::string::npos)
+        {
+            return t.bg;
+        }
+    }
+    EXPECT_TRUE(false);
+    return 0u;
+}
+
+// The wash painted across row `row_y`, blended over the panel: the fill the
+// row's text really stands on. False when no such wash was painted.
+bool RowWash(const QuickLauncherLayout& l, u32 row_y, u32* out_rgb)
+{
+    for (const Blend& b : g_blends)
+    {
+        if (b.w == l.list_w && b.y >= row_y && b.y + b.h <= row_y + l.row_h)
+        {
+            *out_rgb = BlendOver(PanelColour(), b.argb & 0x00FFFFFFu, static_cast<u8>(b.argb >> 24));
+            return true;
+        }
+    }
+    return false;
+}
+
+// The selected row: title and right-hand text in one ink on the fill that is
+// really painted (a solid accent row, or an accent wash on glass), and a
+// marker bar that shows on it.
+void CheckSelectedRow(const QuickLauncherLayout& l, const TextDraw& title, const TextDraw& sub, bool solid)
+{
+    const u32 sel_y = l.list_y + (g_launcher.SelectedIndex() - g_launcher.ScrollOffset()) * l.row_h;
+    Need(sub.fg == title.fg, "selected row: right-hand text is not the row's ink", sub.text.c_str(),
+         Ratio100(sub.fg, sub.bg));
+    EXPECT_EQ(sub.bg, title.bg);
+
+    bool fill_found = false;
+    bool marker_found = false;
+    for (const Box& f : g_fills)
+    {
+        const bool in_row = f.y >= sel_y && f.y + f.h <= sel_y + l.row_h;
+        if (in_row && f.w == l.list_w && f.rgb == title.bg)
+        {
+            fill_found = true;
+        }
+        if (in_row && f.w == 3u)
+        {
+            marker_found = true;
+            const long r = Ratio100(f.rgb, title.bg);
+            Need(r >= 300, "selected row: marker bar under 3:1", "marker", r);
+        }
+    }
+    EXPECT_TRUE(marker_found);
+
+    u32 wash = 0u;
+    const bool wash_found = RowWash(l, sel_y, &wash);
+    if (solid)
+    {
+        EXPECT_TRUE(fill_found);
+        EXPECT_TRUE(!wash_found);
+    }
+    else
+    {
+        EXPECT_TRUE(wash_found);
+        if (wash_found && wash != title.bg)
+        {
+            std::fprintf(stderr, "theme %s: selected row is washed to %06X, its text is drawn for %06X\n", g_theme_name,
+                         wash, title.bg);
+        }
+        EXPECT_TRUE(wash_found && wash == title.bg);
+    }
+}
+
 void CheckTheme(ThemeId id)
 {
     OpenLauncher(id, nullptr);
@@ -381,30 +474,7 @@ void CheckTheme(ThemeId id)
     {
         return;
     }
-    Need(sub->fg == title->fg, "selected row: right-hand text is not the row's ink", sub->text.c_str(),
-         Ratio100(sub->fg, sub->bg));
-    if (bitmap)
-    {
-        // A solid accent row: the fill is really there, and the marker shows on it.
-        bool fill_found = false;
-        bool marker_found = false;
-        for (const Box& f : g_fills)
-        {
-            const bool in_row = f.y >= sel_y && f.y + f.h <= sel_y + l.row_h;
-            if (in_row && f.w == l.list_w && f.rgb == title->bg)
-            {
-                fill_found = true;
-            }
-            if (in_row && f.w == 3u)
-            {
-                marker_found = true;
-                const long r = Ratio100(f.rgb, title->bg);
-                Need(r >= 300, "selected row: marker bar under 3:1", "marker", r);
-            }
-        }
-        EXPECT_TRUE(fill_found);
-        EXPECT_TRUE(marker_found);
-    }
+    CheckSelectedRow(l, *title, *sub, bitmap);
 
     // A row starts with a 16 px icon in the row's ink, never a text tag.
     EXPECT_EQ(static_cast<u32>(g_icons.size()), l.visible_count);
@@ -467,7 +537,7 @@ void CheckTheme(ThemeId id)
     EXPECT_TRUE(!AnyTextContains("match"));
     EXPECT_TRUE(!AnyTextContains("Up/Down"));
     EXPECT_TRUE(AnyTextContains(" of "));
-    const TextDraw* footer = FindText("Enter to open", l.footer_y, kScreenH);
+    const TextDraw* footer = FindText("Enter to switch", l.footer_y, kScreenH); // the top row is a window
     EXPECT_TRUE(footer != nullptr);
     const TextDraw* any_footer = FindText(nullptr, l.footer_y, kScreenH);
     if (any_footer != nullptr)
@@ -504,7 +574,61 @@ void CheckTheme(ThemeId id)
     EXPECT_TRUE(CheckEveryText() >= 3u);
     OpenLauncher(id, "zzzzzz");
     EXPECT_TRUE(g_launcher.MatchCount() == 0u);
-    EXPECT_TRUE(CheckEveryText() >= 2u);
+    EXPECT_TRUE(CheckEveryText() >= 1u);
+    // Enter does nothing here, so the footer does not promise anything.
+    EXPECT_TRUE(AnyTextContains("No matching"));
+    EXPECT_TRUE(!AnyTextContains("Enter"));
+
+    if (bitmap)
+    {
+        return;
+    }
+
+    // A hovered row that is not the selected one: the pointer rests on the
+    // third row, then Home takes the selection back to the top (the arrow
+    // keys drop the hover, Home and End keep it). Its wash is the fill its
+    // text is drawn for, and the right-hand text still reads on it (muted
+    // ink was 4.17:1 there on Duet Aero Light).
+    OpenLauncher(id, nullptr);
+    const u32 hover_y = l.list_y + 2u * l.row_h;
+    (void)g_launcher.FeedMouse(l.list_x + 40u, hover_y + l.row_h / 2u, false, kScreenW, kScreenH, IsDuetAeroTheme(id));
+    (void)g_launcher.FeedKey(kQuickKeyHome);
+    EXPECT_EQ(g_launcher.HoverVisibleRow(), 2);
+    EXPECT_TRUE(g_launcher.SelectedIndex() != g_launcher.ScrollOffset() + 2u);
+    ResetRecords();
+    QuickLauncherRender();
+    EXPECT_TRUE(CheckEveryText() >= l.visible_count + 2u);
+    const QuickLaunchItem* hovered = g_launcher.MatchedItem(g_launcher.ScrollOffset() + 2u);
+    const TextDraw* hovered_title =
+        (hovered != nullptr) ? FindText(hovered->title, hover_y, hover_y + l.row_h) : nullptr;
+    const TextDraw* hovered_sub =
+        (hovered != nullptr) ? FindText(hovered->subtitle, hover_y, hover_y + l.row_h) : nullptr;
+    u32 hover_wash = 0u;
+    EXPECT_TRUE(hovered_title != nullptr && hovered_sub != nullptr && RowWash(l, hover_y, &hover_wash));
+    if (hovered_title != nullptr && hovered_sub != nullptr)
+    {
+        EXPECT_EQ(hovered_title->bg, hover_wash);
+        EXPECT_EQ(hovered_sub->bg, hover_wash);
+    }
+
+    // Tactility off: the glass goes, the selected row is a solid accent
+    // fill, and its text is the ink that reads on that accent (white was
+    // 4.13:1 on Duet Light and 4.23:1 on Duet Violet).
+    g_tactility_off = true;
+    OpenLauncher(id, nullptr);
+    g_tactility_off = false;
+    EXPECT_TRUE(CheckEveryText() >= l.visible_count + 2u);
+    EXPECT_EQ(static_cast<u32>(g_shadows.size()), 0u);
+    EXPECT_EQ(static_cast<u32>(g_blends.size()), 0u);
+    const QuickLaunchItem* flat_sel = g_launcher.MatchedItem(g_launcher.SelectedIndex());
+    const TextDraw* flat_title = (flat_sel != nullptr) ? FindText(flat_sel->title, sel_y, sel_y + l.row_h) : nullptr;
+    const TextDraw* flat_sub = (flat_sel != nullptr) ? FindText(flat_sel->subtitle, sel_y, sel_y + l.row_h) : nullptr;
+    EXPECT_TRUE(flat_title != nullptr && flat_sub != nullptr);
+    if (flat_title != nullptr && flat_sub != nullptr)
+    {
+        EXPECT_EQ(flat_title->bg, theme.taskbar_accent & 0x00FFFFFFu);
+        CheckSelectedRow(l, *flat_title, *flat_sub, true);
+    }
 }
 
 } // namespace
@@ -527,6 +651,80 @@ int main()
         EXPECT_TRUE(first != nullptr && std::strcmp(first->title, "Notes") == 0);
     }
     EXPECT_TRUE(!AnyTextContains("Notepad"));
+
+    // The footer names what Enter does to the selected row.
+    struct
+    {
+        const char* query;
+        const char* hint;
+    } const kEnterHints[] = {
+        {"calc", "Enter to open"},        // an app
+        {"quarterly", "Enter to switch"}, // a window
+        {"screenshot", "Enter to run"},   // an action
+        {">uname", "Enter to run"},       // a shell command
+        {"6*7", "Enter to copy"},         // a calculation
+    };
+    for (const auto& c : kEnterHints)
+    {
+        OpenLauncher(ThemeId::Duet, c.query);
+        EXPECT_TRUE(g_launcher.MatchCount() > 0u);
+        const QuickLauncherLayout fl =
+            ComputeCommandPaletteLayout(kScreenW, kScreenH, g_launcher.VisibleRowCount(), false);
+        const TextDraw* hint = FindText(c.hint, fl.footer_y, kScreenH);
+        if (hint == nullptr)
+        {
+            std::fprintf(stderr, "query '%s': the footer does not say '%s'\n", c.query, c.hint);
+        }
+        EXPECT_TRUE(hint != nullptr);
+    }
+
+    // Right-hand texts are sentence case and whole words: a capital only
+    // starts the text or a proper name (the Files app, Aero Studio, ACPI).
+    OpenLauncher(ThemeId::Duet, nullptr);
+    u32 subtitles_checked = 0;
+    for (u32 i = 0; i < g_launcher.ItemCount(); ++i)
+    {
+        const std::string sub = g_launcher.ItemAt(i).subtitle;
+        ++subtitles_checked;
+        const bool proper_name = (sub == "Aero Studio");
+        bool ok = !sub.empty();
+        for (size_t k = 1; !proper_name && k < sub.size(); ++k)
+        {
+            if (sub[k - 1] == ' ' && sub[k] >= 'A' && sub[k] <= 'Z' && sub.compare(k, 5, "Files") != 0)
+            {
+                ok = false;
+            }
+        }
+        if (!ok)
+        {
+            std::fprintf(stderr, "right-hand text '%s' of '%s' is not sentence case\n", sub.c_str(),
+                         g_launcher.ItemAt(i).title);
+        }
+        EXPECT_TRUE(ok);
+        EXPECT_TRUE(sub.find("Cmd") == std::string::npos && sub.find("Built-in") == std::string::npos);
+    }
+    EXPECT_TRUE(subtitles_checked > 40u);
+    struct
+    {
+        const char* query;
+        const char* subtitle;
+    } const kTypedRows[] = {
+        {"6*7", "Result"},              // was "Inline Math - Enter to Copy"
+        {">frobnicate", "Run command"}, // was "Run Kernel Shell Cmd"
+        {"/duetfs/nowhere", "Open in Files"},
+        {"calc", "App"}, // was "Built-in App"
+    };
+    for (const auto& c : kTypedRows)
+    {
+        OpenLauncher(ThemeId::Duet, c.query);
+        const QuickLaunchItem* top = g_launcher.MatchedItem(0);
+        if (top == nullptr || std::strcmp(top->subtitle, c.subtitle) != 0)
+        {
+            std::fprintf(stderr, "query '%s': right-hand text is '%s', not '%s'\n", c.query,
+                         (top != nullptr) ? top->subtitle : "(no row)", c.subtitle);
+        }
+        EXPECT_TRUE(top != nullptr && std::strcmp(top->subtitle, c.subtitle) == 0);
+    }
 
     // A minimized window says so in one word.
     OpenLauncher(ThemeId::Duet, "quarterly");

@@ -775,7 +775,7 @@ void TestDrivePathsNeverCrowdOutCommands()
     const video::QuickLaunchItem* top = video::g_duet.Search().MatchedItem(0);
     EXPECT_TRUE(top != nullptr && top->kind == video::QuickLaunchKind::ShellCmd);
     EXPECT_TRUE(top != nullptr &&
-                std::strcmp(top->subtitle, "Shell Command") == 0); // the catalog row, not the typed one
+                std::strcmp(top->subtitle, "Shell command") == 0); // the catalog row, not the typed one
     EXPECT_TRUE(PathEntry(video::g_duet.Search(), "/duetfs/file00") != nullptr);
 
     video::QuickLauncherOpen();

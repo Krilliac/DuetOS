@@ -11842,6 +11842,7 @@ host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cp
 host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "void FillPanelShape" qli_fill_panel)
 host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "void DrawPanelOutline" qli_draw_outline)
 host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "const char* KindTagLabel" qli_kind_tag)
+host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "const char* EnterHintFor" qli_enter_hint)
 host_kernel_function(quick_launcher_ink drivers/video/quick_launcher.cpp "void QuickLauncherRender" qli_render)
 if(NOT MSVC)
     target_compile_options(test_quick_launcher_ink PRIVATE
@@ -11865,3 +11866,8 @@ if(NOT MSVC)
     target_compile_options(test_desktop_icon_labels PRIVATE
         -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function -Wno-unused-const-variable)
 endif()
+
+# fx-toolbar-launcher: an app's window is titled as the launcher lists the app
+# (one program, one name). Static scan of the catalog and the WindowRegister
+# calls; runs without a build.
+add_test(NAME app_window_title_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-app-window-title-contract.py")

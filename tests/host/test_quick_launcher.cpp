@@ -220,7 +220,8 @@ void TestOpenWindowsAndCapacityBounds()
     // Empty query places active -> visible -> minimized windows ahead of apps.
     CHECK(s.MatchedItem(0)->kind == QuickLaunchKind::Window && StrEq(s.MatchedItem(0)->title, "Notepad"));
     CHECK(s.MatchedItem(1)->kind == QuickLaunchKind::Window && StrEq(s.MatchedItem(1)->title, "Browser"));
-    CHECK(StrEq(s.MatchedItem(1)->subtitle, "Open Window - Jump"));
+    CHECK(StrEq(s.MatchedItem(0)->subtitle, "Active window"));
+    CHECK(StrEq(s.MatchedItem(1)->subtitle, "Open window"));
     CHECK(s.MatchedItem(2)->kind == QuickLaunchKind::Window && StrEq(s.MatchedItem(2)->title, "Files"));
     CHECK(StrEq(s.MatchedItem(2)->subtitle, "Minimized"));
     CHECK(s.MatchedItem(2)->window_minimized);
