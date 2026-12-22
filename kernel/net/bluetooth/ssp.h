@@ -160,6 +160,8 @@ class SspManager
     /// reported per address.
     void OnClassicConnected(u16 handle, const u8 addr[6]);
     void OnClassicDisconnected(u16 handle);
+    /// True while `handle` is a connected classic ACL link.
+    bool HasLink(u16 handle) const { return FindLink(handle) != nullptr; }
 
     /// Start authentication (and then encryption) on a classic link.
     bool Authenticate(u16 handle);

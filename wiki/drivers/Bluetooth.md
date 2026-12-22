@@ -252,6 +252,12 @@ LE credit-based channels on CID 0x0005, all others on CID 0x0001
 channel, so every close goes through the path that frees the channel's
 reassembly slot. Host test: `test_bt_l2cap_hid_a2dp_wave24`.
 
+A Disconnection Complete ends everything held for its handle: the L2CAP
+channels and ACL buffers of LE and classic links (`bt_host.cpp`) and the partial
+PDU in the transport's reassembler (`BtAclReassembler::OnHciEvent`). Events and
+ACL data arrive on different paths, so `AclIngress` drops data for a handle that
+has no live link instead of answering it. Host test: `test_bt_host_security`.
+
 - **USB (`btusb`):** `bt probe` brings up an attached USB Bluetooth controller
   and attaches `kBtusbHciTransport`.
 - **UART H:4 (`btuart_link` + `bt_uart16550`):** `BtUartHciLink`

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "net/bluetooth/hci.h"
 #include "net/bluetooth/hci_transport.h"
 #include "net/bluetooth/l2cap.h"
 #include "util/types.h"
@@ -52,11 +53,16 @@ struct BtAclReassembler
             slots[i].active = false;
     }
 
-    /// Show every HCI event to the reassembler of the same transport.
+    /// Show every HCI event of the same transport: a successful Disconnection
+    /// Complete drops the handle's partial PDU, so that the next link with this
+    /// handle cannot complete it. Same serialisation as the Feed calls.
     void OnHciEvent(const u8* evt, u32 len)
     {
-        (void)evt;
-        (void)len;
+        if (evt == nullptr || len < 6u || evt[0] != kEvtDisconnectionComplete || evt[1] < 4u || evt[2] != 0u)
+            return;
+        BtAclReasmSlot* r = FindSlot(static_cast<u16>(ReadLe16(evt + 3) & 0x0FFFu), false);
+        if (r != nullptr)
+            r->active = false;
     }
 
     BtAclReasmSlot* FindSlot(u16 handle, bool create)

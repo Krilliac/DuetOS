@@ -584,6 +584,7 @@ void ProcessHciEvent(const u8* buf, u32 len)
     bool host_attached = false;
     ::duetos::sched::MutexLock(&g_upcall_mutex);
     host_attached = g_state.host_attached;
+    g_acl_reasm.OnHciEvent(buf, 2u + hdr.parameter_total_length);
     if (g_state.hci_event_hook != nullptr)
     {
         dispatched_to_event_hook = true;

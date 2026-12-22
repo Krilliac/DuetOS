@@ -457,8 +457,12 @@ void TrackClassicLink(const u8* evt, u32 len)
     if (::duetos::net::hci_rust::duetos_hci_parse_disconnection_complete(evt, len, &dc) && dc.ok != 0 &&
         dc.status == 0u)
     {
-        // Untracked (LE / SCO) handles are ignored by the manager.
-        g_ssp.OnClassicDisconnected(static_cast<u16>(dc.connection_handle & 0x0FFFu));
+        const u16 handle = static_cast<u16>(dc.connection_handle & 0x0FFFu);
+        if (!g_ssp.HasLink(handle))
+            return; // LE: OnDisconnected; SCO: ScoManager
+        g_ssp.OnClassicDisconnected(handle);
+        g_mux.DropAclConnection(handle);
+        g_acl.OnDisconnect(handle); // the controller flushed this handle's packets
     }
 }
 
@@ -551,7 +555,11 @@ void AclIngress(void*, u16 acl_handle, const u8* pdu, u32 len)
         return;
     }
     TickSessions();
-    (void)g_mux.HandleRxPdu(acl_handle, pdu, len);
+    // Events and ACL data reach us on different paths, so data can still arrive
+    // after its Disconnection Complete. Answering it would spend controller
+    // buffers on a handle that never reports them completed.
+    if (LinkFor(acl_handle) != nullptr || g_ssp.HasLink(acl_handle))
+        (void)g_mux.HandleRxPdu(acl_handle, pdu, len);
     g_cmd.Tick(NowMs());
     Unlock();
 }
