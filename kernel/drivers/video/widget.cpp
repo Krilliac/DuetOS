@@ -1956,7 +1956,7 @@ WindowHandle WindowRegister(const WindowChrome& chrome, const char* title)
         SerialWrite("[win] create handle=");
         SerialWriteHex(WindowPublicHandle(h));
         SerialWrite(" title=\"");
-        SerialWrite(title ? title : "");
+        duetos::arch::SerialWriteUntrusted(title ? title : "");
         SerialWrite("\"\n");
     }
     const u32 pub_h = WindowPublicHandle(h);

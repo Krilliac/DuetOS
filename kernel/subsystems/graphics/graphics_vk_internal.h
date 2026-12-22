@@ -939,6 +939,34 @@ void PaintClear(VkImage image, VkClearColorValue color);
 VkResult AppendOp(VkCommandBuffer cb, const CmdRecord& op);
 void ReplayCommandBuffer(VkCommandBuffer cb);
 
+/// Work one VkQueueSubmit may do before its replay stops, in units of about
+/// one pixel, one copied word or one shader step. The default is far above any
+/// real frame (some 18 full-HD passes of a small fragment shader). Host tests
+/// set a small one.
+#ifndef DUETOS_VK_REPLAY_WORK_PER_SUBMIT
+#define DUETOS_VK_REPLAY_WORK_PER_SUBMIT (1ull << 32)
+#endif
+inline constexpr u64 kReplayWorkPerSubmit = DUETOS_VK_REPLAY_WORK_PER_SUBMIT;
+/// Units between two looks at the submitting task's kill flag.
+inline constexpr u64 kReplayWorkPerKillCheck = 65536;
+/// Fixed cost of assembling one primitive, and of setting up one shader run.
+inline constexpr u64 kReplayPrimitiveWork = 8;
+inline constexpr u64 kReplayShaderRunWork = 32;
+
+/// Work budget of one submit. Lives on the submitting task's stack and is only
+/// touched by that task, so it needs no lock.
+struct ReplayWork
+{
+    u64 left = kReplayWorkPerSubmit;
+    u64 until_kill_check = kReplayWorkPerKillCheck;
+    bool stopped = false;
+};
+
+/// Take `units` from the budget. False when the replay has to end: the budget
+/// is used up or the task is being killed; it then stays false. A null `work`
+/// (a rasterizer called outside a replay) is not metered.
+bool ReplayWorkCharge(ReplayWork* work, u64 units);
+
 /// State the replay walker hands the rasterizer for each Draw /
 /// DrawIndexed dispatch. Carries every bound resource the v1
 /// rasterizer cares about — render target, vertex buffer, index
@@ -986,6 +1014,8 @@ struct RasterState
     vk_depth::StencilOpState stencil_back{};
     bool blend_enable = false;
     vk_depth::ColorBlendState color_blend{};
+    // Budget of the submit being replayed; not owned, null outside a replay.
+    ReplayWork* work = nullptr;
 };
 
 /// Look up the cached SPIR-V Program of a shader handle (returns

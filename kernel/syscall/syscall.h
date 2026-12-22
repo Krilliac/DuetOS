@@ -700,9 +700,10 @@ enum SyscallNumber : u64
     // SYS_WIN_MSGBOX — synchronous message-box surrogate. No
     // modal dialog is drawn in v0; the text + caption are
     // emitted to the serial console as a single [msgbox]
-    // record so the call is visible + debuggable, and IDOK is
-    // returned so callers that branch on the result continue
-    // along the "user clicked OK" path.
+    // record so the call is visible + debuggable, if the caller
+    // holds kCapSerialConsole (control bytes show as '?'). IDOK
+    // is returned either way, so callers that branch on the
+    // result continue along the "user clicked OK" path.
     //   rdi = user pointer to NUL-terminated ASCII text
     //         (bounded to kWinMsgBoxTextMax)
     //   rsi = user pointer to NUL-terminated ASCII caption

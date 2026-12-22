@@ -12383,3 +12383,50 @@ add_host_test(aml_namespace_ready)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "void AmlNamespaceBuild" anr_build)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "::duetos::core::Result<void> AmlNamespaceShutdown" anr_shutdown)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "bool AmlNamespaceReady" anr_ready)
+
+# s-draw-scope: a program draws only into its own windows and reads no others.
+# A window DC raster op combines with the window's own display list.
+add_host_test(gdi_window_dc_rop2_scope)
+target_compile_definitions(test_gdi_window_dc_rop2_scope PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_gdi_window_dc_rop2_scope PRIVATE -Wno-unused-function -Wno-unused-const-variable)
+endif()
+fuvm_extract_span(gdi_window_dc_rop2_scope drivers/video/widget.cpp "struct RegisteredWindow\n{" "constinit RegisteredWindow g_windows[kMaxWindows] = {};" rop2_scope_window_struct)
+fuvm_extract_span(gdi_window_dc_rop2_scope drivers/video/widget.cpp "struct GdiShapeRec\n{" "// High-water mark over g_windows." rop2_scope_replay)
+fuvm_extract_span(gdi_window_dc_rop2_scope drivers/video/widget.cpp "/// Reserve `bytes` of payload pool" "void WindowClearDisplayList(WindowHandle h)" rop2_scope_record)
+host_kernel_function(gdi_window_dc_rop2_scope drivers/video/widget.cpp "void WindowClearDisplayList" rop2_scope_clear_list)
+host_kernel_function(gdi_window_dc_rop2_scope drivers/video/widget.cpp "bool WindowGetClientRect" rop2_scope_client_rect)
+host_kernel_function_optional(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "bool ClipRectToClient" rop2_scope_clip)
+host_kernel_function(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "void GdiPaintRectOnBitmapRop" rop2_scope_bitmap_rect)
+host_kernel_function(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "void PaintFilledEllipseOnBitmapRop" rop2_scope_bitmap_fill_ellipse)
+host_kernel_function(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "void PaintEllipseOutlineOnBitmapRop" rop2_scope_bitmap_ellipse)
+host_kernel_function(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "bool PaintWindowDcWithRop2" rop2_scope_paint)
+
+# s-draw-scope: a submitted command buffer draws into its owner's images only
+# and does a bounded amount of work.
+add_host_test(vk_draw_scope)
+target_compile_definitions(
+    test_vk_draw_scope PRIVATE DUETOS_HOST_TEST=1 DUETOS_VK_REPLAY_WORK_PER_SUBMIT=0x400000
+)
+target_sources(
+    test_vk_draw_scope
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_commands.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_depth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_descriptors.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_misc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_raster.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_shaderraster.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_parse.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_exec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_wsi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/vk_depth_rt.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)
+target_link_libraries(test_vk_draw_scope PRIVATE Threads::Threads)
+
+# s-draw-scope: the console line of a message box.
+add_host_test(win_msgbox_console)
+target_compile_definitions(test_win_msgbox_console PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(win_msgbox_console subsystems/win32/window_syscall.cpp "void DoWinMsgBox" win_msgbox_console_handler)

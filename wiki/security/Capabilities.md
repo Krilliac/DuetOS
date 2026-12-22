@@ -161,6 +161,10 @@ syscalls stay **dynamic** rows in `abi/native_syscalls.json` (no
   `-EACCES` and is counted. A redirected fd 1/2 (pipe, file) follows its
   real target and is not gated. See
   [Linux ABI](../subsystems/Linux-ABI.md).
+- **Message box trace -> `kCapSerialConsole`.** `SYS_WIN_MSGBOX` writes its
+  `[msgbox]` console line only for a holder. Without the cap the call still
+  returns IDOK and counts no denial, because the box itself is drawn by
+  `user32`.
 - **Linux socket fd data -> `kCapNet`.** The dispatcher gates every
   socket-family syscall number on `kCapNet`; `read` / `write` on a socket
   fd (and `readv` / `writev` / io_uring `READ` / `WRITE`, which run

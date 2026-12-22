@@ -19420,3 +19420,31 @@ Rejected:
 - `_CRS` before `_BBN` (the Linux order). The v0 interpreter has no `CreateWordField`, so a `_CRS` method that patches its template would report the unpatched range, usually bus 0. `_CRS` is read when `_BBN` is absent, unreadable or 0.
 - Treating a full namespace table as "root buses unknown" on a machine with one host bridge. Real firmware often declares more than 512 objects, and conventional slots on single-root boards would stop working under `iommu=strict`.
 - Root buses from the ECAM sweep (buses no bridge claims). A forged claim removes its victim from exactly that list.
+
+### Raster ops on a window DC live in the display list (2026-12-21, s-draw-scope)
+
+- `PatBlt` and `Ellipse` with an op that keeps the destination are recorded with that op; the replay combines them with the window's own content, in order. GDI code never reads the framebuffer.
+
+Rejected:
+- Sampling the screen under the window: what is visible there can belong to another process or to the sign-in screen, and a covered or moved window would keep those pixels.
+- Replaying the window into a staging buffer and recording the result as a blit: up to 4 MiB per call against a 256 KiB payload pool, so larger areas were silently dropped.
+
+### A Vulkan submit has one work budget (2026-12-21, s-draw-scope)
+
+- Everything a `vkQueueSubmit` replays charges one budget; when it is used up or the task is being killed, the submit ends with `VK_ERROR_DEVICE_LOST` and a signalled fence. See [Vulkan ICD](../subsystems/Vulkan-ICD.md).
+- Only command buffers owned by the kernel draw to the screen. A draw without an image is a screen draw for them and nothing for a program.
+- SPIR-V steps count the length of an instruction, not only the instruction.
+
+Rejected:
+- A cap on each draw or dispatch: a command buffer holds many of them, and each could stay below the cap.
+- A wall-clock limit: the same frame would pass or fail with the load of the machine.
+- Dropping the fence with the rest of the submit: another thread may wait for it without a timeout.
+- A capability that lets a program draw to the screen: windows and the two gated framebuffer calls already cover that need.
+
+### Program text on the kernel console (2026-12-21, s-draw-scope)
+
+- The message box trace needs `kCapSerialConsole`, like `SYS_WRITE` to the console. Text a program chose is written with `arch::SerialWriteUntrusted`, which keeps it printable and inside its quotes.
+
+Rejected:
+- Counting a missing capability as a sandbox denial: the program asked for a message box, not for the console, and 100 denials end a process.
+- Cleaning inside `SerialWrite`: kernel lines, colour codes and the capability-gated `SYS_WRITE` need the raw bytes.

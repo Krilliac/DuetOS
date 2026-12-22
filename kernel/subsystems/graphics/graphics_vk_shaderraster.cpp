@@ -394,8 +394,11 @@ DUET_VK_NOINLINE void PaintTriangleQuad(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, 
 
     const i32 q_minx = minx & ~1;
     const i32 q_miny = miny & ~1;
+    const u64 row_work = (static_cast<u64>(maxx - q_minx) + 1u) * 2u;
     for (i32 qy = q_miny; qy <= maxy; qy += 2)
     {
+        if (!ReplayWorkCharge(st.work, row_work))
+            return;
         for (i32 qx = q_minx; qx <= maxx; qx += 2)
         {
             const i32 lpx[4] = {qx, qx + 1, qx, qx + 1};
@@ -545,7 +548,10 @@ DUET_VK_NOINLINE void PaintTriangleQuad(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, 
                 continue;
 
             spirv::QuadFragmentOutputs quad_out[4]{};
-            if (!spirv::ExecuteFragmentQuad(fs, "main", quad_in, quad_out))
+            const bool ran = spirv::ExecuteFragmentQuad(fs, "main", quad_in, quad_out);
+            if (!ReplayWorkCharge(st.work, kReplayShaderRunWork + fs->last_run_work))
+                return;
+            if (!ran)
                 continue;
 
             for (u32 l = 0; l < 4u; ++l)
@@ -773,8 +779,13 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
         return;
     }
 
+    // After a refused charge the budget stays closed, so leaving the inner loop
+    // ends the outer one at its next row.
+    const u64 row_work = static_cast<u64>(maxx - minx) + 1u;
     for (i32 py = miny; py <= maxy; ++py)
     {
+        if (!ReplayWorkCharge(st.work, row_work))
+            break;
         for (i32 px = minx; px <= maxx; ++px)
         {
             const i64 w0 = edge(bx, by, cx, cy, px, py);
@@ -892,7 +903,10 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
             }
             u32 color_bits[4]{};
             bool killed = false;
-            if (!RunFragmentShader(fs, pixel_xy, interp, varying_n, derivs, color_bits, &killed))
+            const bool ran = RunFragmentShader(fs, pixel_xy, interp, varying_n, derivs, color_bits, &killed);
+            if (!ReplayWorkCharge(st.work, kReplayShaderRunWork + fs->last_run_work))
+                break;
+            if (!ran)
                 continue;
             if (killed)
                 continue;
@@ -925,16 +939,21 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
     }
 }
 
+// The live screen is a target for in-kernel owners only: a program's pixels
+// reach it through its windows, never past the compositor.
 bool ResolveShaderRasterTarget(const RasterState& st, u32* w, u32* h, u8** backing_out, u32* format_out,
                                bool* scanout_out)
 {
+    const u64 caller = CurrentOwnerPid();
     if (st.rt_image != 0)
     {
         ImageRecord img{};
-        if (!SnapshotImageRecord(st.rt_image, CurrentOwnerPid(), &img))
+        if (!SnapshotImageRecord(st.rt_image, caller, &img))
             return false;
         if ((img.flags & kImageScanoutBacked) != 0u)
         {
+            if (caller != 0)
+                return false;
             *w = img.extent.width;
             *h = img.extent.height;
             *backing_out = nullptr;
@@ -951,7 +970,7 @@ bool ResolveShaderRasterTarget(const RasterState& st, u32* w, u32* h, u8** backi
         *scanout_out = false;
         return *w > 0 && *h > 0;
     }
-    if (st.fb_w > 0 && st.fb_h > 0)
+    if (caller == 0 && st.fb_w > 0 && st.fb_h > 0)
     {
         *w = st.fb_w;
         *h = st.fb_h;
@@ -2432,8 +2451,15 @@ bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_cou
         u32 pos[3][4]{};
         for (u32 v = 0; v < 3; ++v)
         {
-            if (!RunVertexShader(vs, vb_base, vb_size, stride, first_vertex + t * 3u + v, pos[v],
-                                 &vary[v * kMaxVaryings], kMaxVaryings, &vary_n[v], pipe_rec, st))
+            const bool ran = RunVertexShader(vs, vb_base, vb_size, stride, first_vertex + t * 3u + v, pos[v],
+                                             &vary[v * kMaxVaryings], kMaxVaryings, &vary_n[v], pipe_rec, st);
+            if (!ReplayWorkCharge(st.work, kReplayShaderRunWork + vs->last_run_work))
+            {
+                // The replay ends here; the fixed-function path must not take over.
+                clear_desc_buffers();
+                return true;
+            }
+            if (!ran)
             {
                 clear_desc_buffers();
                 return false;
@@ -2597,7 +2623,8 @@ bool ShaderDispatchCompute(const RasterState& st, u32 group_count_x, u32 group_c
                     return executed > 0;
                 }
                 const u32 wg[3] = {gx, gy, gz};
-                if (!spirv::ExecuteComputeWorkgroup(cs, entry_name, num_wg, wg, local_size))
+                const bool ran = spirv::ExecuteComputeWorkgroup(cs, entry_name, num_wg, wg, local_size);
+                if (!ReplayWorkCharge(st.work, kReplayShaderRunWork + cs->last_run_work) || !ran)
                 {
                     clear_cs_buffers();
                     return executed > 0;

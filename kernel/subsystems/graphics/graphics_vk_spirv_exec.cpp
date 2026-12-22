@@ -89,7 +89,11 @@ using ::duetos::core::Sf32;
 using ::duetos::core::Sf32FromBits;
 using ::duetos::core::Sf32ToBits;
 
-constexpr u32 kStepBudget = 32768; // max instructions per invocation
+constexpr u32 kStepBudget = 32768; // max steps per invocation
+// An instruction costs one step plus one per this many words, so that work
+// which follows the length of an instruction (up to 65535 words) is counted.
+constexpr u32 kWordsPerExtraStep = 16;
+constexpr u32 kArenaBytesPerWorkUnit = 256;
 constexpr u32 kSsaHeapBytes = 16384;
 constexpr u32 kMultiSsaHeapBytes = 4096;
 // Max native recursion depth of OpFunctionCall. Real shader call
@@ -346,6 +350,7 @@ ExecContext* AllocExecContexts(Program* prog, u32 count, u32 heap_cap, bool need
     void* raw = ::duetos::mm::KMalloc(total_bytes);
     if (raw == nullptr)
         return nullptr;
+    prog->last_run_work = static_cast<u32>(total_bytes / kArenaBytesPerWorkUnit);
     auto* bytes = static_cast<u8*>(raw);
     for (u64 i = 0; i < total_bytes; ++i)
         bytes[i] = 0u;
@@ -1240,6 +1245,10 @@ void DoCompositeExtract(ExecContext& ec, u32 type_id, u32 result_id, u32 composi
 
 void DoCompositeConstruct(ExecContext& ec, u32 type_id, u32 result_id, const u32* operand_ids, u32 operand_count)
 {
+    // Every operand of a valid module fills at least one of the 16 components.
+    // One that names no value fills none and must not keep the loop going.
+    if (operand_count > 16u)
+        operand_count = 16u;
     u32 buf[16]{};
     u32 cursor = 0;
     for (u32 i = 0; i < operand_count && cursor < 16; ++i)
@@ -1574,7 +1583,10 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
     ec.cur_block_label = bb.label_id;
     for (u32 i = start_instr; i < bb.instr_end; ++i)
     {
-        if (++ec.step_count > kStepBudget)
+        const InstructionRecord& ir = p->instructions[i];
+        const u32 wc = ir.word_count;
+        ec.step_count += 1u + wc / kWordsPerExtraStep;
+        if (ec.step_count > kStepBudget)
         {
             ++::duetos::subsystems::graphics::internal::g_spirv_step_budget_exhausted;
             ec.failed = true;
@@ -1582,10 +1594,8 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
             ec.jump_target = 0;
             return;
         }
-        const InstructionRecord& ir = p->instructions[i];
         const u32* w = &p->words[ir.operands_word_offset];
         const u16 op = ir.opcode;
-        const u32 wc = ir.word_count;
         const u32 tid = ir.type_id;
         const u32 rid = ir.result_id;
         switch (op)
@@ -2457,6 +2467,7 @@ bool ExecuteEntryPointReportKill(Program* prog, const char* name, bool* out_kill
     const FunctionRecord* f = FindEntryFunction(prog, name);
     if (f == nullptr)
         return false;
+    prog->last_run_work = 0;
 
     ExecContext* ec_ptr = AllocExecContexts(prog, 1u, kSsaHeapBytes, false, false, false);
     if (ec_ptr == nullptr)
@@ -2470,6 +2481,7 @@ bool ExecuteEntryPointReportKill(Program* prog, const char* name, bool* out_kill
     StepInvocation(ec, *f);
     const bool ok = !ec.failed;
     const bool killed = ec.killed;
+    prog->last_run_work += ec.step_count;
     ::duetos::mm::KFree(ec_ptr);
 
     if (!ok)
@@ -2500,6 +2512,7 @@ bool ExecuteComputeWorkgroup(Program* prog, const char* name, const u32 num_work
     const u32 inv_count = ResolveWorkgroupSize(local_size, dims);
     if (inv_count == 0u)
         return false;
+    prog->last_run_work = 0;
     const u32 lx_dim = dims[0];
     const u32 ly_dim = dims[1];
     const u32 lz_dim = dims[2];
@@ -2598,6 +2611,7 @@ bool ExecuteComputeWorkgroup(Program* prog, const char* name, const u32 num_work
             any_failed = true;
         if (ctxs[i].returned && !ctxs[i].failed)
             ++completed;
+        prog->last_run_work += ctxs[i].step_count;
     }
     ::duetos::mm::KFree(ctxs);
 
@@ -2617,6 +2631,7 @@ bool ExecuteFragmentQuad(Program* prog, const char* name, const QuadFragmentInpu
     const FunctionRecord* f = FindEntryFunction(prog, name);
     if (f == nullptr)
         return false;
+    prog->last_run_work = 0;
 
     ExecContext* lanes = AllocExecContexts(prog, 4u, kMultiSsaHeapBytes,
                                            /*need_input_override=*/true,
@@ -2736,6 +2751,7 @@ bool ExecuteFragmentQuad(Program* prog, const char* name, const QuadFragmentInpu
     {
         ExecContext& ec = lanes[l];
         outputs[l].killed = ec.killed;
+        prog->last_run_work += ec.step_count;
         if (!ec.failed && (ec.returned || ec.killed))
         {
             outputs[l].ok = true;

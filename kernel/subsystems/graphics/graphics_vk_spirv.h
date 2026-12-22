@@ -302,6 +302,11 @@ struct Program
     u32 descriptor_data_size[kMaxDescriptorSets][kMaxBindingsPerSet];
     u32 input_ddx[kMaxInputLocations][4];
     u32 input_ddy[kMaxInputLocations][4];
+
+    // Cost of the last Execute* call: steps of every invocation plus the
+    // clearing of its arena. The replay charges it to the submit's budget.
+    // Written under the shader's execution lock, like the storage above.
+    u32 last_run_work;
 };
 
 // Parse a SPIR-V module into Program form. Returns true if the

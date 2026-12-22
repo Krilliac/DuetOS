@@ -2463,11 +2463,14 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
   destination-independent codes (`R2_BLACK`, `R2_NOTCOPYPEN`,
   `R2_COPYPEN`, `R2_WHITE`) fill flat instead of
   read-modify-writing, and `R2_NOP` short-circuits to no store at
-  all. On window DCs, `PatBlt` reads the framebuffer back and
-  applies all 16 codes, and the kernel fill / stroke ops take a
-  raster op that PE32 gdi32 fills from the DC. GAP: the x64 gdi32
-  only applies a destination-independent colour transform for its
-  line, rectangle, ellipse and pixel calls.
+  all. On a window DC, the kernel's `PatBlt` and `Ellipse` record the
+  raster op in the window's display list, which combines all 16 codes
+  with the window's own content, not with the composed screen
+  (`PaintWindowDcWithRop2`; `tests/host/test_gdi_window_dc_rop2_scope.cpp`).
+  The kernel fill / stroke ops take a raster op too, which PE32 gdi32
+  fills from the DC. GAP: the x64 gdi32 only applies a
+  destination-independent colour transform for its line, rectangle,
+  ellipse and pixel calls.
 - Region API (rect-list): `CreateRectRgn`, `CreateRectRgnIndirect`,
   `CombineRgn`, `SetRectRgn`, `GetRgnBox`, `PtInRegion`,
   `RectInRegion`, `OffsetRgn`, `EqualRgn` — REAL. `CombineRgn` runs
