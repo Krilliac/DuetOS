@@ -106,7 +106,8 @@ before the dependent rows:
   computed `OperationRegion` offset/length evaluation, and `_STA`/`_BIF`/`_BST`/`_PSR`/`_LID`/`_BCL`/`_BQC`/`_BCM`
   all live. Remaining: per-vendor register backlight (AMD PWM, vendor WMI), real-HW validation. (Tier 1.)
 - ~~**Disk installer orchestration**~~ — **LANDED** (Tier 0 row);
-  remaining follow-on is the self-booting install. (Tier 0, Tier 4.)
+  an installed disk boots on UEFI under OVMF (CI job `installer-uefi-smoke`);
+  self-boot on real hardware is not yet proven. (Tier 0, Tier 4.)
 - **Per-CPU `g_sched_lock` split** — per-CPU runq locks LANDED
   (Tier 4 row); the global `g_sched_lock` blocking envelope is kept on
   purpose. Still open: MLFQ/RT priority bands (T8-01-followon,
