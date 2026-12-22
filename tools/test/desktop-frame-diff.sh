@@ -18,13 +18,14 @@
 # the multiboot2 line below.
 #
 # USAGE: tools/test/desktop-frame-diff.sh [out_dir]
-# ENV:   DUETOS_PRESET (x86_64-release) DUETOS_GAP_MS (1500)
+# ENV:   DUETOS_PRESET (x86_64-debug; release kernels refuse autologin=1)
+#        DUETOS_GAP_MS (1500)
 #        DUETOS_BOOT_TIMEOUT (200) DUETOS_SETTLE (12)
 
 set -euo pipefail
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-PRESET="${DUETOS_PRESET:-x86_64-release}"
+PRESET="${DUETOS_PRESET:-x86_64-debug}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 KERNEL_ELF="${BUILD_DIR}/kernel/duetos-kernel.elf"
 OUT_DIR="${1:-${BUILD_DIR}}"
