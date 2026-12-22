@@ -8,11 +8,8 @@
  * An exception nothing handles terminates the process with the exception
  * code, as before.
  *
- * See the GAP marker below: C++ `catch` matching and destructor unwinding are not implemented:
- * __CxxFrameHandler3 reports ExceptionContinueSearch for every frame, so a
- * C++ catch block never runs and a C++ frame's destructors are skipped when
- * an outer SEH handler takes the exception. Implementing the FH3 personality
- * needs MSVC-built PE32 fixtures to verify against.
+ * What catches it in a C++ function is duet_cxx_frame32.h; `throw;` is there
+ * too, because it needs the catch that is running.
  *
  * Thread affinity: operates on the calling thread's own SEH chain (fs:[0]);
  * stack-only state, no globals.
@@ -23,7 +20,6 @@
 
 #include "duet_seh32.h"
 
-// GAP: C++ catch matching and destructor unwinding missing (__CxxFrameHandler3 returns ContinueSearch) - revisit with MSVC-built PE32 fixtures
 #define DUET32_CXX_EXCEPTION_CODE 0xE06D7363u
 #define DUET32_CXX_EH_MAGIC 0x19930520u
 

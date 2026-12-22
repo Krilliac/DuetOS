@@ -186,6 +186,25 @@ static inline void* duet_cxx32_pointer(duet32_u32 value)
     return (void*)value;
 }
 
+/* Run a catch or cleanup funclet with EBP = the function's frame pointer.
+ * A real call to a naked function, not inline asm in the caller: the funclet
+ * may use every register, the callee-saved and SSE ones included. */
+static __attribute__((naked, noinline)) duet32_uintptr duet_cxx32_call_funclet(duet32_uintptr fn, duet32_uintptr ebp)
+{
+    __asm__("pushl %ebp\n\t"
+            "pushl %ebx\n\t"
+            "pushl %esi\n\t"
+            "pushl %edi\n\t"
+            "movl 20(%esp), %eax\n\t"
+            "movl 24(%esp), %ebp\n\t"
+            "call *%eax\n\t"
+            "popl %edi\n\t"
+            "popl %esi\n\t"
+            "popl %ebx\n\t"
+            "popl %ebp\n\t"
+            "ret");
+}
+
 /* Leave the catch: drop the whole throw/dispatch stack and continue in the
  * function that caught. The caller has already put fs:[0] in order. */
 static inline __attribute__((noreturn)) void duet_cxx32_continue_at(duet32_uintptr target,
@@ -245,31 +264,470 @@ static inline void duet_cxx32_continue_at(duet32_uintptr target, DUET32_CXX_REGI
 
 #endif /* DUET32_TARGET_I386 */
 
-/* Not implemented yet: these give the answers vcruntime140_32 has always
- * given. No frame has a handler, no catch is ever running. */
-static inline int duet_cxx32_frame_handler(DUET32_EXCEPTION_RECORD* rec, void* frame, DUET32_CONTEXT* ctx,
-                                           const DUET32_CXX_FUNC_INFO* fi)
+typedef void(DUET32_CXX_THISCALL* DUET32_CXX_DTOR_FN)(void* self);
+typedef void(DUET32_CXX_THISCALL* DUET32_CXX_COPY_FN)(void* self, void* from);
+typedef void(DUET32_CXX_THISCALL* DUET32_CXX_COPY_VB_FN)(void* self, void* from, int most_derived);
+
+/* ------------------------------------------------------------------
+ * fs:[0] nodes of our own
+ * ------------------------------------------------------------------ */
+
+static inline void duet_cxx32_link(DUET32_SEH_REGISTRATION* node, DUET32_SEH_HANDLER handler)
 {
-    (void)rec;
-    (void)frame;
-    (void)ctx;
-    (void)fi;
+    node->Next = duet_seh32_get_chain_head();
+    node->Handler = handler;
+    duet_seh32_set_chain_head(node);
+}
+
+/* The next node from `node` on (inclusive) whose handler is `handler`. */
+static inline DUET32_SEH_REGISTRATION* duet_cxx32_find_node(DUET32_SEH_REGISTRATION* node, DUET32_SEH_HANDLER handler)
+{
+    for (duet32_u32 steps = 0u; steps < DUET32_SEH_MAX_FRAMES && !duet_seh32_is_end_frame(node); ++steps)
+    {
+        if (node->Handler == handler)
+            return node;
+        node = node->Next;
+    }
+    return (DUET32_SEH_REGISTRATION*)0;
+}
+
+/* A destructor or copy constructor the runtime calls must not let a C++
+ * exception out ([except.terminate]). One it handles itself never gets here. */
+static inline int duet_cxx32_refuse_escape(const DUET32_EXCEPTION_RECORD* rec)
+{
+    if ((rec->ExceptionFlags & DUET32_EXCEPTION_UNWIND_MASK) == 0u && rec->ExceptionCode == DUET32_CXX_EXCEPTION_CODE)
+        duet_seh32_terminate(DUET32_CXX_TERMINATE_CODE);
     return DUET32_DISPOSITION_CONTINUE_SEARCH;
 }
 
-static inline void duet_cxx32_rethrow(void)
+/* Linked while a cleanup action of an unwind in progress runs; how many are
+ * linked is std::uncaught_exceptions(). */
+static inline int duet_cxx32_unwind_guard(DUET32_EXCEPTION_RECORD* rec, void* frame, DUET32_CONTEXT* ctx, void* disp)
 {
-    duet_cxx_throw32((const void*)0, (const void*)0);
+    (void)frame;
+    (void)ctx;
+    (void)disp;
+    return duet_cxx32_refuse_escape(rec);
 }
 
+/* Linked while the runtime copies or destroys an exception object. */
+static inline int duet_cxx32_object_guard(DUET32_EXCEPTION_RECORD* rec, void* frame, DUET32_CONTEXT* ctx, void* disp)
+{
+    (void)frame;
+    (void)ctx;
+    (void)disp;
+    return duet_cxx32_refuse_escape(rec);
+}
+
+static inline int duet_cxx32_catch_guard(DUET32_EXCEPTION_RECORD* rec, void* frame, DUET32_CONTEXT* ctx, void* disp);
+
+/* The innermost catch running on this thread, or 0. */
 static inline DUET32_CXX_CATCH_GUARD* duet_cxx32_current_catch(void)
 {
-    return (DUET32_CXX_CATCH_GUARD*)0;
+    return (DUET32_CXX_CATCH_GUARD*)duet_cxx32_find_node(duet_seh32_get_chain_head(), &duet_cxx32_catch_guard);
 }
 
+/* std::uncaught_exceptions(): unwinds in progress on this thread. */
 static inline int duet_cxx32_uncaught_exceptions(void)
 {
-    return 0;
+    int count = 0;
+    DUET32_SEH_REGISTRATION* node = duet_cxx32_find_node(duet_seh32_get_chain_head(), &duet_cxx32_unwind_guard);
+    while (node)
+    {
+        ++count;
+        node = duet_cxx32_find_node(node->Next, &duet_cxx32_unwind_guard);
+    }
+    return count;
+}
+
+/* ------------------------------------------------------------------
+ * Type matching and the catch object
+ * ------------------------------------------------------------------ */
+
+static inline int duet_cxx32_is_cxx(const DUET32_EXCEPTION_RECORD* rec)
+{
+    return rec->ExceptionCode == DUET32_CXX_EXCEPTION_CODE && rec->NumberParameters >= 3u &&
+           rec->ExceptionInformation[0] >= DUET32_CXX_MAGIC_VC6 && rec->ExceptionInformation[0] <= DUET32_CXX_MAGIC_VC8;
+}
+
+static inline int duet_cxx32_is_catch_all(const DUET32_CXX_HANDLER_TYPE* handler)
+{
+    return handler->Type == (const DUET32_CXX_TYPE_DESCRIPTOR*)0 || handler->Type->Name[0] == '\0';
+}
+
+/* May `handler` take an exception thrown with `ti` as `type`? The catchable
+ * types of a throw already list its public bases and pointer conversions. */
+static inline int duet_cxx32_type_matches(const DUET32_CXX_HANDLER_TYPE* handler, const DUET32_CXX_CATCHABLE_TYPE* type,
+                                          const DUET32_CXX_THROW_INFO* ti)
+{
+    if (handler->Type != type->Type)
+    {
+        const char* a = handler->Type->Name;
+        const char* b = type->Type->Name;
+        while (*a != '\0' && *a == *b)
+        {
+            ++a;
+            ++b;
+        }
+        if (*a != *b)
+            return 0;
+    }
+    if ((type->Properties & DUET32_CXX_CT_BY_REF_ONLY) != 0u && (handler->Adjectives & DUET32_CXX_HT_REFERENCE) == 0u)
+        return 0;
+    /* A thrown pointer to const/volatile/unaligned needs a handler that keeps
+     * the qualifier. */
+    const duet32_u32 qualifiers = DUET32_CXX_CONST | DUET32_CXX_VOLATILE | DUET32_CXX_UNALIGNED;
+    return (ti->Attributes & qualifiers & ~handler->Adjectives) == 0u;
+}
+
+/* The catchable type `handler` accepts, or 0. */
+static inline const DUET32_CXX_CATCHABLE_TYPE* duet_cxx32_match(const DUET32_CXX_HANDLER_TYPE* handler,
+                                                                const DUET32_CXX_THROW_INFO* ti)
+{
+    const DUET32_CXX_CATCHABLE_TYPE_ARRAY* types = ti->CatchableTypes;
+    if (!types)
+        return (const DUET32_CXX_CATCHABLE_TYPE*)0;
+    for (duet32_i32 i = 0; i < types->Count; ++i)
+    {
+        if (duet_cxx32_type_matches(handler, types->Types[i], ti))
+            return types->Types[i];
+    }
+    return (const DUET32_CXX_CATCHABLE_TYPE*)0;
+}
+
+/* The sub-object `type` names inside the object at `object`: a base at a
+ * fixed offset, or a virtual base found through the vbtable. */
+static inline void* duet_cxx32_adjust_pointer(void* object, const DUET32_CXX_CATCHABLE_TYPE* type)
+{
+    duet32_u8* base = (duet32_u8*)object;
+    duet32_u8* result = base + type->MDisp;
+    if (type->PDisp >= 0)
+    {
+        const duet32_u8* vbtable = *(const duet32_u8* const*)(const void*)(base + type->PDisp);
+        result += type->PDisp + *(const duet32_i32*)(const void*)(vbtable + type->VDisp);
+    }
+    return result;
+}
+
+/* Initialise the catch variable in the function's frame. */
+static inline void duet_cxx32_build_catch_object(duet32_uintptr ebp, const DUET32_CXX_HANDLER_TYPE* handler,
+                                                 const DUET32_CXX_CATCHABLE_TYPE* type, void* object)
+{
+    if (!type || !object || handler->DispCatchObj == 0)
+        return; /* catch(...), a foreign exception, or an unnamed parameter */
+
+    void* slot = (void*)(ebp + (duet32_uintptr)(duet32_intptr)handler->DispCatchObj);
+    if ((handler->Adjectives & DUET32_CXX_HT_REFERENCE) != 0u)
+    {
+        *(void**)slot = duet_cxx32_adjust_pointer(object, type);
+        return;
+    }
+    if ((type->Properties & DUET32_CXX_CT_SIMPLE) != 0u)
+    {
+        duet_seh32_copy(slot, object, (duet32_uintptr)type->Size);
+        /* A thrown Derived* caught as Base* points at the Base sub-object. */
+        if (type->Size == (duet32_i32)sizeof(void*) && *(void**)slot != (void*)0)
+            *(void**)slot = duet_cxx32_adjust_pointer(*(void**)slot, type);
+        return;
+    }
+    void* from = duet_cxx32_adjust_pointer(object, type);
+    if (type->CopyFunction == 0u)
+    {
+        duet_seh32_copy(slot, from, (duet32_uintptr)type->Size);
+        return;
+    }
+
+    DUET32_SEH_REGISTRATION guard;
+    duet_cxx32_link(&guard, &duet_cxx32_object_guard);
+    if ((type->Properties & DUET32_CXX_CT_VIRTUAL_BASE) != 0u)
+        ((DUET32_CXX_COPY_VB_FN)type->CopyFunction)(slot, from, 1);
+    else
+        ((DUET32_CXX_COPY_FN)type->CopyFunction)(slot, from);
+    duet_seh32_set_chain_head(guard.Next);
+}
+
+/* The catch behind `ended` (already off the chain) is over. The runtime owns
+ * the exception object and destroys it here, unless the exception in flight
+ * still carries it (`throw;`) or an enclosing catch is handling it too. */
+static inline void duet_cxx32_release_object(const DUET32_CXX_CATCH_GUARD* ended,
+                                             const DUET32_EXCEPTION_RECORD* in_flight)
+{
+    if (!ended->Object || !ended->Throw || ended->Throw->Destructor == 0u)
+        return;
+    if (in_flight && duet_cxx32_is_cxx(in_flight))
+    {
+        const duet32_u32 carried = in_flight->ExceptionInformation[1];
+        /* A module with its own C++ runtime raises `throw;` with no object;
+         * which one it means is unknown here, so keep ours alive. */
+        if (carried == 0u || carried == (duet32_u32)(duet32_uintptr)ended->Object)
+            return;
+    }
+    DUET32_SEH_REGISTRATION* node = duet_cxx32_find_node(duet_seh32_get_chain_head(), &duet_cxx32_catch_guard);
+    while (node)
+    {
+        if (((DUET32_CXX_CATCH_GUARD*)node)->Object == ended->Object)
+            return;
+        node = duet_cxx32_find_node(node->Next, &duet_cxx32_catch_guard);
+    }
+
+    DUET32_SEH_REGISTRATION guard;
+    duet_cxx32_link(&guard, &duet_cxx32_object_guard);
+    ((DUET32_CXX_DTOR_FN)ended->Throw->Destructor)(ended->Object);
+    duet_seh32_set_chain_head(guard.Next);
+}
+
+/* ------------------------------------------------------------------
+ * Frame state
+ * ------------------------------------------------------------------ */
+
+/* The compiler's funclet / function EBP. */
+static inline duet32_uintptr duet_cxx32_frame_ebp(const DUET32_CXX_REGISTRATION* frame)
+{
+    return (duet32_uintptr)frame + sizeof(DUET32_CXX_REGISTRATION);
+}
+
+/* The word below the node: esp the function continues with after a catch. */
+static inline duet32_uintptr* duet_cxx32_saved_esp(DUET32_CXX_REGISTRATION* frame)
+{
+    return (duet32_uintptr*)(void*)frame - 1;
+}
+
+/* Functions with at most 128 states store only the low byte of the state. */
+static inline duet32_i32 duet_cxx32_state(const DUET32_CXX_REGISTRATION* frame, const DUET32_CXX_FUNC_INFO* fi)
+{
+    return fi->MaxState <= 128 ? (duet32_i32)(signed char)(frame->State & 0xFF) : frame->State;
+}
+
+/* Run the cleanup actions from the current state down to `target`. */
+static inline void duet_cxx32_unwind_to_state(DUET32_CXX_REGISTRATION* frame, const DUET32_CXX_FUNC_INFO* fi,
+                                              duet32_i32 target)
+{
+    duet32_i32 state = duet_cxx32_state(frame, fi);
+    /* A well-formed map reaches each state at most once; the bound keeps a
+     * looping one from running the same destructor forever. */
+    for (duet32_i32 steps = 0; steps < fi->MaxState && state > target; ++steps)
+    {
+        if (state >= fi->MaxState)
+        {
+            duet_seh32_terminate(DUET32_CXX_TERMINATE_CODE);
+            return;
+        }
+        const DUET32_CXX_UNWIND_ENTRY* entry = &fi->UnwindMap[state];
+        state = entry->ToState;
+        frame->State = state; /* first: an action never runs twice */
+        if (entry->Action != 0u)
+        {
+            DUET32_SEH_REGISTRATION guard;
+            duet_cxx32_link(&guard, &duet_cxx32_unwind_guard);
+            (void)duet_cxx32_call_funclet(entry->Action, duet_cxx32_frame_ebp(frame));
+            duet_seh32_set_chain_head(guard.Next);
+        }
+    }
+}
+
+/* The try blocks an exception at nesting `depth` may use, as [start, end).
+ * Depth 0 is the function itself: only tries around the outermost catch that
+ * is running (all of them when none is). Depth n is the n-th running catch
+ * body: only tries inside it, outside the next one. Without this a throw
+ * from a catch body could select the catch it is leaving. */
+static inline void duet_cxx32_try_range(const DUET32_CXX_FUNC_INFO* fi, duet32_i32 state, duet32_i32 depth,
+                                        duet32_u32* start, duet32_u32* end)
+{
+    duet32_u32 i = fi->TryBlockCount;
+    duet32_u32 next_end = fi->TryBlockCount;
+    *start = 0u;
+    *end = 0u;
+    for (;;)
+    {
+        /* Inner try blocks come first in the map, so walk it backwards. */
+        while (i > 0u && !(fi->TryBlocks[i - 1u].TryHigh < state && state <= fi->TryBlocks[i - 1u].CatchHigh))
+            --i;
+        if (depth == 0)
+        {
+            *start = i;
+            *end = next_end;
+            return;
+        }
+        if (i == 0u)
+            return; /* fewer catches in progress than nodes say: match nothing */
+        --i;
+        next_end = i;
+        --depth;
+    }
+}
+
+/* ------------------------------------------------------------------
+ * Entering and leaving a catch
+ * ------------------------------------------------------------------ */
+
+/* Transfer control to `handler`. Does not return on i386. `marker` is the
+ * guard of the catch body the try block is nested in, 0 for the function's
+ * own frame: the stack above it stays. */
+static inline void duet_cxx32_enter_catch(DUET32_EXCEPTION_RECORD* rec, DUET32_CXX_REGISTRATION* frame,
+                                          DUET32_CONTEXT* ctx, const DUET32_CXX_FUNC_INFO* fi,
+                                          const DUET32_CXX_TRY_BLOCK* try_block, const DUET32_CXX_HANDLER_TYPE* handler,
+                                          const DUET32_CXX_CATCHABLE_TYPE* type, duet32_i32 depth,
+                                          DUET32_CXX_CATCH_GUARD* marker)
+{
+    const int is_cxx = duet_cxx32_is_cxx(rec);
+    void* object = is_cxx ? duet_cxx32_pointer(rec->ExceptionInformation[1]) : (void*)0;
+    const duet32_uintptr ebp = duet_cxx32_frame_ebp(frame);
+    DUET32_SEH_REGISTRATION* target = marker ? &marker->Reg : &frame->Reg;
+
+    duet_cxx32_build_catch_object(ebp, handler, type, object);
+
+    /* Destructors of every function between the throw and here. */
+    duet_seh32_unwind(target, (void*)0, rec, ctx->Eax, ctx);
+    rec->ExceptionFlags &= ~DUET32_EXCEPTION_UNWIND_MASK; /* `throw;` may raise it again */
+    if (duet_seh32_get_chain_head() != target)
+    {
+        duet_seh32_terminate(DUET32_CXX_TERMINATE_CODE); /* damaged chain: nowhere safe to go */
+        return;
+    }
+
+    /* Destructors of this function's try block. */
+    duet_cxx32_unwind_to_state(frame, fi, try_block->TryLow);
+    frame->State = try_block->TryHigh + 1;
+
+    DUET32_CXX_CATCH_GUARD guard;
+    guard.FuncInfo = fi;
+    guard.Frame = frame;
+    guard.Depth = depth + 1;
+    /* A try block inside the catch body overwrites the saved esp. */
+    guard.SavedEsp = *duet_cxx32_saved_esp(frame);
+    guard.Object = object;
+    guard.Throw = is_cxx ? (const DUET32_CXX_THROW_INFO*)duet_cxx32_pointer(rec->ExceptionInformation[2])
+                         : (const DUET32_CXX_THROW_INFO*)0;
+    guard.Record = rec;
+    guard.Context = ctx;
+    duet_cxx32_link(&guard.Reg, &duet_cxx32_catch_guard);
+
+    const duet32_uintptr resume = duet_cxx32_call_funclet(handler->Handler, ebp);
+
+    duet_seh32_set_chain_head(guard.Reg.Next);
+    *duet_cxx32_saved_esp(frame) = guard.SavedEsp;
+    duet_cxx32_release_object(&guard, (const DUET32_EXCEPTION_RECORD*)0);
+    duet_cxx32_continue_at(resume, frame);
+}
+
+/* The personality proper. `depth`/`marker` say on whose behalf it is asked:
+ * 0/0 for the function's own node, otherwise a running catch body. */
+static inline int duet_cxx32_handle(DUET32_EXCEPTION_RECORD* rec, DUET32_CXX_REGISTRATION* frame, DUET32_CONTEXT* ctx,
+                                    const DUET32_CXX_FUNC_INFO* fi, duet32_i32 depth, DUET32_CXX_CATCH_GUARD* marker)
+{
+    if (!rec || !frame || !ctx || !fi)
+        return DUET32_DISPOSITION_CONTINUE_SEARCH;
+    const duet32_u32 magic = fi->Magic & DUET32_CXX_MAGIC_MASK;
+    if (magic < DUET32_CXX_MAGIC_VC6 || magic > DUET32_CXX_MAGIC_VC8)
+        return DUET32_DISPOSITION_CONTINUE_SEARCH;
+    const duet32_u32 eh_flags = magic >= DUET32_CXX_MAGIC_VC8 ? (duet32_u32)fi->EhFlags : 0u;
+
+    /* /EHs code neither catches a foreign exception nor unwinds for one. */
+    if (rec->ExceptionCode != DUET32_CXX_EXCEPTION_CODE && (eh_flags & DUET32_CXX_FI_EHS) != 0u)
+        return DUET32_DISPOSITION_CONTINUE_SEARCH;
+
+    if ((rec->ExceptionFlags & DUET32_EXCEPTION_UNWIND_MASK) != 0u)
+    {
+        /* The state lives in the function's node, so a catch body's own
+         * locals are cleaned up when that node is reached. */
+        if (depth == 0 && fi->MaxState > 0)
+            duet_cxx32_unwind_to_state(frame, fi, DUET32_CXX_STATE_EMPTY);
+        return DUET32_DISPOSITION_CONTINUE_SEARCH;
+    }
+
+    int is_cxx = duet_cxx32_is_cxx(rec);
+    if (is_cxx && rec->ExceptionInformation[2] == 0u)
+    {
+        /* `throw;` raised by another C++ runtime (ours sends the original
+         * parameters): it means the exception being handled right now. */
+        const DUET32_CXX_CATCH_GUARD* current = duet_cxx32_current_catch();
+        if (!current || !current->Record)
+            return DUET32_DISPOSITION_CONTINUE_SEARCH;
+        rec = (DUET32_EXCEPTION_RECORD*)current->Record;
+        ctx = (DUET32_CONTEXT*)current->Context;
+        is_cxx = duet_cxx32_is_cxx(rec);
+        if (!is_cxx && (eh_flags & DUET32_CXX_FI_EHS) != 0u)
+            return DUET32_DISPOSITION_CONTINUE_SEARCH;
+    }
+    const DUET32_CXX_THROW_INFO* ti =
+        is_cxx ? (const DUET32_CXX_THROW_INFO*)duet_cxx32_pointer(rec->ExceptionInformation[2])
+               : (const DUET32_CXX_THROW_INFO*)0;
+
+    const duet32_i32 state = duet_cxx32_state(frame, fi);
+    duet32_u32 first = 0u;
+    duet32_u32 last = 0u;
+    duet_cxx32_try_range(fi, state, depth, &first, &last);
+    for (duet32_u32 t = first; t < last; ++t)
+    {
+        const DUET32_CXX_TRY_BLOCK* try_block = &fi->TryBlocks[t];
+        if (state < try_block->TryLow || state > try_block->TryHigh)
+            continue;
+        for (duet32_i32 c = 0; c < try_block->CatchCount; ++c)
+        {
+            const DUET32_CXX_HANDLER_TYPE* handler = &try_block->Catches[c];
+            const DUET32_CXX_CATCHABLE_TYPE* type = (const DUET32_CXX_CATCHABLE_TYPE*)0;
+            if (!duet_cxx32_is_catch_all(handler))
+            {
+                type = ti ? duet_cxx32_match(handler, ti) : (const DUET32_CXX_CATCHABLE_TYPE*)0;
+                if (!type)
+                    continue;
+            }
+            else if (!is_cxx && ((handler->Adjectives & DUET32_CXX_HT_STD_DOTDOT) != 0u ||
+                                 rec->ExceptionCode == DUET32_CXX_STATUS_BREAKPOINT))
+                continue;
+            duet_cxx32_enter_catch(rec, frame, ctx, fi, try_block, handler, type, depth, marker);
+            return DUET32_DISPOSITION_CONTINUE_EXECUTION; /* host tests only */
+        }
+    }
+
+    if (depth == 0 && is_cxx && (eh_flags & DUET32_CXX_FI_EHNOEXCEPT) != 0u)
+        duet_seh32_terminate(DUET32_CXX_TERMINATE_CODE);
+    return DUET32_DISPOSITION_CONTINUE_SEARCH;
+}
+
+/* Handler of the node in front of a running catch body. */
+static inline int duet_cxx32_catch_guard(DUET32_EXCEPTION_RECORD* rec, void* frame, DUET32_CONTEXT* ctx, void* disp)
+{
+    (void)disp;
+    DUET32_CXX_CATCH_GUARD* guard = (DUET32_CXX_CATCH_GUARD*)frame;
+    if ((rec->ExceptionFlags & DUET32_EXCEPTION_UNWIND_MASK) == 0u)
+        return duet_cxx32_handle(rec, guard->Frame, ctx, guard->FuncInfo, guard->Depth, guard);
+
+    /* The exception leaves the catch body, which ends the catch. */
+    *duet_cxx32_saved_esp(guard->Frame) = guard->SavedEsp;
+    duet_cxx32_release_object(guard, rec);
+    return DUET32_DISPOSITION_CONTINUE_SEARCH;
+}
+
+/* __CxxFrameHandler3 with FuncInfo* as an ordinary argument. */
+static inline int duet_cxx32_frame_handler(DUET32_EXCEPTION_RECORD* rec, void* frame, DUET32_CONTEXT* ctx,
+                                           const DUET32_CXX_FUNC_INFO* fi)
+{
+    return duet_cxx32_handle(rec, (DUET32_CXX_REGISTRATION*)frame, ctx, fi, 0, (DUET32_CXX_CATCH_GUARD*)0);
+}
+
+/* `throw;`: raise the exception the innermost running catch is handling. */
+static inline void duet_cxx32_rethrow(void)
+{
+    const DUET32_CXX_CATCH_GUARD* current = duet_cxx32_current_catch();
+    if (!current || !current->Record)
+    {
+        duet_seh32_terminate(DUET32_CXX_TERMINATE_CODE); /* [except.throw]: nothing to rethrow */
+        return;
+    }
+    if (current->Throw)
+    {
+        duet_cxx_throw32(current->Object, current->Throw);
+        return;
+    }
+    /* catch(...) in /EHa code is handling a foreign exception. */
+    DUET32_EXCEPTION_RECORD rec;
+    DUET32_CONTEXT ctx;
+    duet_seh32_copy(&rec, current->Record, sizeof(rec));
+    duet_seh32_copy(&ctx, current->Context, sizeof(ctx));
+    rec.ExceptionFlags = (rec.ExceptionFlags & ~DUET32_EXCEPTION_UNWIND_MASK) | DUET32_EXCEPTION_NONCONTINUABLE;
+    (void)duet_seh32_dispatch(&rec, &ctx);
+    duet_seh32_terminate(rec.ExceptionCode);
 }
 
 #endif /* DUETOS_COMMON_DUET_CXX_FRAME32_H */
