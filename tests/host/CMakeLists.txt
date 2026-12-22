@@ -11561,3 +11561,29 @@ if(NOT MSVC)
             -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
     endforeach()
 endif()
+
+# c-narrator-speech: the narrator's voice (text to phonemes, phonemes to
+# sound), which line is spoken, and what the live hooks hand to it.
+add_host_test(speech_synth)
+target_compile_definitions(test_speech_synth PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_speech_synth
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_text.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_synth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_output.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/screen_reader.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/a11y_compositor.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/live_ui_hooks.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/locale_table.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/ime_input_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ime.cpp"
+)
+# live_ui_hooks.cpp speaks through the same sources in its own test.
+target_sources(
+    test_ime_a11y_live_hooks_wave22
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_text.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_synth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_output.cpp"
+)
