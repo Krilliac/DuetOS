@@ -213,9 +213,9 @@ nested calls, bypassed only before the scheduler runs.
 ## Capability / Privilege Surface
 
 Write functions are driver-level and used only by self-tests and host
-tests; every ABI sees these volumes read-only. Programs reach them
-through the Linux ABI only (the kernel shell can also read them); a Win32
-`CreateFile` on an exFAT file fails.
+tests; every ABI sees these volumes read-only. Programs can read these
+volumes through the Linux ABI only (gated by `kCapFsRead`); the kernel
+shell can also read them. A Win32 `CreateFile` on an exFAT file fails.
 See [`security/Capabilities.md`](../security/Capabilities.md).
 
 ## Reference

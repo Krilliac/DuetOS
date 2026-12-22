@@ -57,12 +57,13 @@ a stale `MountId` from a previous mount. Consumers that cache a
 the swap.
 
 Despite its historical field name, `block_handle` is not uniformly a raw
-block-layer handle. SMB2 and NFSv3 store their client handle. FAT32 stores its volume-registry index (including valid
-index `0`), exFAT stores `volume_index + 1`, ext4/NTFS store an opaque block
-handle (where handle `0` is valid), and ramfs/ramvol use literal `0`. DuetFS
-normally stores an opaque block handle but deliberately reserves all-ones for
-its memory-backed boot volume. `VfsMount` validates these backend-specific
-rules instead of treating either zero or all-ones as universally absent.
+block-layer handle. SMB2 and NFSv3 store their client handle. FAT32 stores
+its volume-registry index (including valid index `0`), exFAT stores
+`volume_index + 1`, ext4/NTFS store an opaque block handle (where handle `0`
+is valid), and ramfs/ramvol use literal `0`. DuetFS normally stores an
+opaque block handle but deliberately reserves all-ones for its memory-backed
+boot volume. `VfsMount` validates these backend-specific rules instead of
+treating either zero or all-ones as universally absent.
 
 ## API
 

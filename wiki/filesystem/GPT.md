@@ -49,21 +49,20 @@ when `last_usable_lba` reaches the backup entry array at the disk tail. Host pro
 
 - **No backup header fallback.** Primary header is the source of
   truth.
-- **Records are keyed by block generation (C-U11).** Each `Disk`
-  record stores the `BlockDeviceGeneration` of its handle at probe time.
-  A detach (which also unregisters the partition views) or a re-attach
-  bumps the generation, so `GptDisk` hides the stale record and
-  `GptProbeAllBlockDevices` (per-handle attempted generation, not a
-  sticky bit) and the system-volume late storage pass probe the
-  re-attached disk again, which brings its `<parent>pN` views back. A
-  full registry reuses the highest stale slot that no newer live record
-  of the same handle follows ("newest record wins" holds).
-  `GptFindCrashDumpRegion` takes the handle's live generation from a
+- **Records are keyed by block generation (C-U11).** Each `Disk` record stores
+  the `BlockDeviceGeneration` of its handle at probe time. A detach (which
+  also unregisters the partition views) or a re-attach bumps the generation,
+  so `GptDisk` hides the stale record and `GptProbeAllBlockDevices`
+  (per-handle attempted generation, not a sticky bit) and the system-volume
+  late storage pass probe the re-attached disk again, which brings its
+  `<parent>pN` views back. A full registry reuses the highest stale slot that
+  no newer live record of the same handle follows ("newest record wins"
+  holds). `GptFindCrashDumpRegion` takes the handle's live generation from a
   lock-free panic-safe read and accepts only the newest record with that
-  generation; a stale record fails closed. The re-probe only happens while the late storage pass runs (the
-  settle window after the last block-registry change, see
-  `fs/system_volume.h`); a disk re-attached after that window closes
-  shows no partitions until the next probe-all. Host test:
+  generation; a stale record fails closed. The re-probe only happens while the
+  late storage pass runs (the settle window after the last block-registry
+  change, see `fs/system_volume.h`); a disk re-attached after that window
+  closes shows no partitions until the next probe-all. Host test:
   `tests/host/test_gpt_reattach_reprobe_w3u_c1.cpp`.
 - **Installer orchestration shipped** (see
   `kernel/fs/installer.{h,cpp}` +

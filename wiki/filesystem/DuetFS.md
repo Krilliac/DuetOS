@@ -34,7 +34,10 @@ first Rust subsystem in the kernel. The on-disk format is at
 - **DuetOS superblock owner GUID** (v9) — `owner_guid: [u8; 16]` stamped with `DUETOS_OWNER_GUID` (matching `gpt::kDuetFsTypeGuid`) by `mkfs` and enforced on every `Fs::open` / `duetfs_probe` / `ProbeBlockHandle`, plus `BlockOwnedRegionAdd` on disk-backed mount
 - **LZ4 compression** primitives (`compress.rs`)
 - mounted at `/duetfs` from boot via `DuetFsBoot`
-- **on-disk auto-mount**: every kernel block-device handle holding a valid superblock is mounted at `/disks/duetfs<N>`; the probe runs on every boot, QEMU included (partition-view handles and devices smaller than 23 blocks are skipped)
+- **on-disk auto-mount**: every kernel block-device handle holding a valid
+  superblock is mounted at `/disks/duetfs<N>`; the probe runs on every boot,
+  QEMU included (partition-view handles and devices smaller than 23 blocks are
+  skipped)
 - routed through the standard VFS (`VfsResolve("/duetfs/...")` returns a `VfsNode` with `backend == VfsBackend::DuetFs`)
 
 **Live-path vs. dormant.** Every mount, including `/duetfs` and the
@@ -345,11 +348,18 @@ of an injected committed transaction.
 
 **Known limits (v9):**
 
-- 518 extents per file (8 inline + 510 through one `DEXT` block). A file that needs more fails with `kStatusNoSpaceExtents`.
+- 518 extents per file (8 inline + 510 through one `DEXT` block). A file that
+  needs more fails with `kStatusNoSpaceExtents`.
 - Maximum image size: 128 MiB.
-- 64 nodes per volume, root included. The format allows 29,008 names in a directory, but with 64 nodes only hard links can go past 63.
-- Per-block CRCs are verified on file, symlink-target, directory, and xattr reads; node-table / bitmap metadata verification remains fsck-led so repair can still inspect damaged metadata.
-- **Encryption / compression / snapshots / xattrs are dormant on the live path.** Their FFI exists and passes self-test, but no mount uses it. File data, directories and nodes are written as journaled copy-on-write; live volumes are unencrypted and uncompressed.
+- 64 nodes per volume, root included. The format allows 29,008 names in a
+  directory, but with 64 nodes only hard links can go past 63.
+- Per-block CRCs are verified on file, symlink-target, directory, and xattr
+  reads; node-table / bitmap metadata verification remains fsck-led so repair
+  can still inspect damaged metadata.
+- **Encryption / compression / snapshots / xattrs are dormant on the live
+  path.** Their FFI exists and passes self-test, but no mount uses it. File
+  data, directories and nodes are written as journaled copy-on-write; live
+  volumes are unencrypted and uncompressed.
 
 ## Boot integration
 
@@ -357,9 +367,14 @@ of an injected committed transaction.
 
 1. Builds a `Device` over a 256 KiB `.bss` buffer (`g_boot_image`).
 2. Calls `duetfs_mkfs` to format it (kStatusOk required).
-3. Seeds `/etc`, `/bin`, `/system`, `/tmp`, `/etc/version` = `"DuetFS v9 (kernel boot)\n"` and `/etc/root_mode` = `"duetfs\n"`.
+3. Seeds `/etc`, `/bin`, `/system`, `/tmp`, `/etc/version` =
+   `"DuetFS v9 (kernel boot)\n"` and `/etc/root_mode` = `"duetfs\n"`.
 4. Registers the volume in the VFS mount table at `/duetfs` with `FsType::DuetFs` and `block_handle = 0xFFFFFFFFu` (the boot-handle sentinel).
-5. **Walks every kernel block-device handle** (partition-view handles and devices smaller than `kMinDiskBlocks = 23` are skipped). Each handle that holds a valid DuetFS superblock is mounted at `/disks/duetfs<N>`. Devices that don't probe as DuetFS are left alone — auto-mkfs of a real disk is too destructive to do silently. The probe runs on every boot, QEMU included.
+5. **Walks every kernel block-device handle** (partition-view handles and
+   devices smaller than `kMinDiskBlocks = 23` are skipped). Each handle that
+   holds a valid DuetFS superblock is mounted at `/disks/duetfs<N>`. Devices
+   that don't probe as DuetFS are left alone — auto-mkfs of a real disk is too
+   destructive to do silently. The probe runs on every boot, QEMU included.
 
 The `root=duetfs` boot token pivots the global root to a DuetFS volume
 after this step.
@@ -503,13 +518,16 @@ A clean release boot drops the self-test entirely (`if constexpr
 
 ```
 /                       (root dir, node 0, parent_id = 0 self-loop)
-├── etc/                node 1
+├── etc/                node 1  (seeded at boot)
 │   ├── version         "DuetFS v9 (kernel boot)\n"   (seeded at boot)
+│   ├── root_mode       "duetfs\n"                    (seeded at boot)
 │   ├── hostname        (future)
 │   └── motd            (future)
+├── bin/                (seeded at boot)
+├── system/             (seeded at boot)
+├── tmp/                (seeded at boot)
 ├── home/               (future)
 │   └── <user>/         (future)
-├── tmp/                (future — likely a separate ramfs mount)
 └── apps/               (future — sample PE/ELF executables)
 ```
 

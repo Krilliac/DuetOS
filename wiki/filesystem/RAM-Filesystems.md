@@ -249,11 +249,13 @@ Create, write and mode rules:
   bits. Linux `chmod` / `fchmod` / `fchmodat2` on RamVol store through it
   and publish `IN_ATTRIB`. Other backends: FAT32 and exFAT take Linux `chmod` and
   `chown` as a silent no-op (vfat `quiet`, `EROFS` on a read-only volume;
-  see [FAT32](FAT32.md#known-limits--gaps)); DuetFS, ext4, NTFS, the
-  embedded ramfs and the virtual `/dev`, `/proc` and cgroup objects keep no
-  mode either, so there a request for exactly the
-  mode `stat` reports succeeds and anything else is `EPERM` (chown: only
-  uid/gid 0 or -1).
+  see [FAT32](FAT32.md#known-limits--gaps)). DuetFS stores modes, so
+  `chmod` sticks there and `stat` reports it (see
+  [DuetFS](DuetFS.md#posix-permission-bits)). ext4, NTFS, the embedded
+  ramfs and the virtual `/dev`, `/proc` and cgroup objects keep no mode,
+  so there a request for exactly the mode `stat` reports succeeds and
+  anything else is `EPERM`. On all of these, DuetFS included, `chown`
+  takes only uid/gid 0 or -1.
 
 ## Threading & Locking Model
 
