@@ -349,6 +349,14 @@ bool RequireAdmin(const char* cmd)
 #include "w3s_e2_checkpoint_verify.inc"
 } // namespace duetos::core::shell::internal
 
+namespace duetos::drivers::video
+{
+void ConsoleWriteln(const char* s) // shell_interrupt.cpp's "^C"
+{
+    duetos::core::shell::internal::ConsoleWriteln(s);
+}
+} // namespace duetos::drivers::video
+
 // ---------------------------------------------------------------------------
 // The live shell state ShellHistorySecureWipe reaches through LiveSessionView
 // (real g_history*, g_history_lock, and HistoryOrigin* from shell_state.cpp).

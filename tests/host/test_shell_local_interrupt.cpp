@@ -106,7 +106,6 @@ const Keymap* g_keymap = &g_test_keymap;
 bool g_extended_pending = false;
 Ps2ModifierState g_mods{};
 HeldKeys g_held_keys{};
-u64 g_event_seq = 0;
 u64 g_reset_at = 0;
 u64 g_reset_done = 0;
 u8 g_scan_again = 0;
