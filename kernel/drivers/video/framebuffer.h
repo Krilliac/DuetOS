@@ -1295,7 +1295,9 @@ bool FramebufferHoldPainted();
 /// before DPMS reports On. Without the compositor lock it reaches the holder
 /// for sure, but a compose that is running may still finish its snapshot.
 void FramebufferPixelsLost();
-/// How often that happened. Lock-free.
+/// How often that happened, a new or removed surface and a released hold
+/// included: whatever makes FramebufferHoldPainted false counts, so that a
+/// holder which was painted again in the meantime can tell. Lock-free.
 u64 FramebufferPixelsLostCount();
 
 /// Begin an offscreen compose pass. While compose is active every

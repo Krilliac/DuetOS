@@ -194,8 +194,9 @@ constinit RoundedCornerUnderlay g_blur_corner_scratch = {};
 constinit bool g_screen_held = false;
 constinit bool g_hold_painting = false;
 constinit bool g_hold_painted = false;
-// Counts FramebufferPixelsLost, which a driver calls without the compositor
-// lock; the value at FramebufferHoldPaintBegin.
+// Counts what ends a showing of the holder: FramebufferPixelsLost, which a
+// driver calls without the compositor lock, a new surface, a released hold.
+// The second one is the value at FramebufferHoldPaintBegin.
 constinit u64 g_pixels_lost = 0;
 constinit u64 g_pixels_lost_at_paint = 0;
 
@@ -502,7 +503,7 @@ void FramebufferTeardown()
     // Mark the surface unavailable first so any draw call racing
     // with the teardown bails out at the !Available() guard.
     g_available = false;
-    __atomic_store_n(&g_hold_painted, false, __ATOMIC_RELEASE);
+    FramebufferPixelsLost();
     // Drop every cached parameter. The mapping itself stays (the MMIO
     // arena never reclaims VA): it is a mm::MapMmioShared window, so
     // the next FramebufferInit of the same surface gets it back.
@@ -648,7 +649,7 @@ bool FramebufferRebind(u64 phys, u32 width, u32 height, u32 pitch, u8 bpp)
     g_color_layout = FramebufferMakeColorLayout(bpp, 16u, 8u, 8u, 8u, 0u, 8u);
     g_wc_enabled = false;
     g_available = true;
-    __atomic_store_n(&g_hold_painted, false, __ATOMIC_RELEASE); // the holder has to paint again
+    FramebufferPixelsLost(); // the holder has to paint again, and it is a new showing
     // Match FramebufferRebindExternal: a fresh live FB target moves
     // the snapshot out of sync with reality, so force the next
     // EndCompose to do a full first-frame blit instead of relying
@@ -693,7 +694,7 @@ bool FramebufferRebindExternal(void* virt, u64 phys, u32 width, u32 height, u32 
     g_color_layout = FramebufferDefaultBgrxLayout();
     g_wc_enabled = false;
     g_available = true;
-    __atomic_store_n(&g_hold_painted, false, __ATOMIC_RELEASE); // the holder has to paint again
+    FramebufferPixelsLost(); // the holder has to paint again, and it is a new showing
     // The new live buffer (e.g. virtio-gpu's host-side scanout backing
     // populated by the driver's boot-proof test pattern) is OUT OF SYNC
     // with both the prior live FB and the EndCompose snapshot. If we
@@ -841,6 +842,9 @@ void FramebufferDropSnapshot()
 
 void FramebufferHoldScreen(bool held)
 {
+    // Whoever holds it next, or again, starts a new showing.
+    if (!held)
+        __atomic_fetch_add(&g_pixels_lost, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_hold_painted, false, __ATOMIC_RELEASE);
     __atomic_store_n(&g_screen_held, held, __ATOMIC_RELEASE);
 }

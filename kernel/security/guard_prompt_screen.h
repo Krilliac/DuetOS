@@ -11,9 +11,10 @@
  *     lock: the prompt's task, or any task that composes the desktop.
  *   - From its first paint to its end it holds the screen
  *     (FramebufferHoldScreen): nothing else reaches the live surface. The
- *     pointer keeps the place it had. If the framebuffer moves to another
+ *     pointer sprite does not move meanwhile, and it may be missing: a frame
+ *     that was due hid it, and nothing can draw it again. If the framebuffer moves to another
  *     surface (mode change, driver restart) or its pixels are lost (the
- *     adapter was off), the prompt is painted again.
+ *     adapter was off), the prompt is painted again and counts as newly shown.
  *   - GuardPromptScreenShown() says whether the user can see it; a display
  *     that DPMS keeps dark shows nothing. The guard
  *     takes no answer while it is false, and refuses the image if the prompt
@@ -62,8 +63,9 @@ void GuardPromptScreenDecide(const char* what, u32 rgb);
 bool GuardPromptScreenPump();
 /// The prompt as it is now is on a display that is on. Lock-free.
 bool GuardPromptScreenShown();
-/// Changes whenever the display goes off or on and whenever its pixels are
-/// lost: two equal values around a true GuardPromptScreenShown() mean that the
+/// Changes whenever the display goes off or on, its pixels are lost, the
+/// framebuffer moves to another surface or the prompt loses the screen, also
+/// if it was painted again since: two equal values around a true GuardPromptScreenShown() mean that the
 /// prompt was on the screen all the time in between. Lock-free.
 u64 GuardPromptScreenEpoch();
 /// The prompt is open and has the screen: the desktop is not composed. False

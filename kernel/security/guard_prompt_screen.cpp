@@ -141,7 +141,8 @@ bool GuardPromptScreenShown()
 
 u64 GuardPromptScreenEpoch()
 {
-    // Both only grow, so the sum stands still only if both do.
+    // Both only grow, so the sum stands still only if both do. The second one
+    // also counts mode changes and lost holds.
     return duetos::drivers::gpu::DpmsTransitionCount() + duetos::drivers::video::FramebufferPixelsLostCount();
 }
 

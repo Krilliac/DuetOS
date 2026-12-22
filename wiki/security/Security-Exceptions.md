@@ -231,7 +231,9 @@ changes its mode or the adapter lost the pixels (SVGA II after DPMS), the modal
 is painted again, and keys typed in between do not count. Neither do keys typed
 while DPMS keeps the display dark or in the second after it wakes up: an answer
 belongs to one uninterrupted showing (`GuardPromptScreenEpoch` counts the DPMS
-changes and the lost pixels), and each new one starts the quiet second over. If the modal cannot be painted within the 10 s, or a local session has
+changes, the lost pixels, the mode changes and the times the prompt lost the
+screen), and each new one starts the quiet second over, also when the prompt
+was painted again before its task looked. If the modal cannot be painted within the 10 s, or a local session has
 no framebuffer, the image is refused. The task only tries for the compositor
 lock and never blocks on it, because a gate can run on the boot task.
 
