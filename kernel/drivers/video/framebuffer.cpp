@@ -1701,8 +1701,9 @@ namespace
 {
 // Render one 8x8 glyph at (x, y) with each source pixel as a
 // `scale x scale` filled rect. A 0-scale or out-of-range
-// scale collapses to scale=1 to keep the call defensive.
-void DrawCharScaled(u32 x, u32 y, char ch, u32 fg, u32 bg, u32 scale)
+// scale collapses to scale=1 to keep the call defensive. Without
+// a background only the ink is painted.
+void DrawCharScaled(u32 x, u32 y, char ch, u32 fg, const u32* bg, u32 scale)
 {
     if (!g_available || x >= g_info.width || y >= g_info.height)
     {
@@ -1731,13 +1732,15 @@ void DrawCharScaled(u32 x, u32 y, char ch, u32 fg, u32 bg, u32 scale)
                 break;
             }
             const bool on = (bits & (0x80U >> col)) != 0;
-            FramebufferFillRect(x + dx, y + dy, scale, scale, on ? fg : bg);
+            if (on || bg != nullptr)
+            {
+                FramebufferFillRect(x + dx, y + dy, scale, scale, on ? fg : *bg);
+            }
         }
     }
 }
-} // namespace
 
-void FramebufferDrawStringScaled(u32 x, u32 y, const char* text, u32 fg, u32 bg, u32 scale)
+void DrawStringScaled(u32 x, u32 y, const char* text, u32 fg, const u32* bg, u32 scale)
 {
     if (!g_available || text == nullptr)
         return;
@@ -1753,12 +1756,23 @@ void FramebufferDrawStringScaled(u32 x, u32 y, const char* text, u32 fg, u32 bg,
             break;
         u32 cp = 0;
         const char cell_ch = Font8x8NextCell(text, cp);
-        if (!DrawFallbackCell(cx, y, cp, fg, &bg, cell))
+        if (!DrawFallbackCell(cx, y, cp, fg, bg, cell))
         {
             DrawCharScaled(cx, y, cell_ch, fg, bg, scale);
         }
         cx += cell;
     }
+}
+} // namespace
+
+void FramebufferDrawStringScaled(u32 x, u32 y, const char* text, u32 fg, u32 bg, u32 scale)
+{
+    DrawStringScaled(x, y, text, fg, &bg, scale);
+}
+
+void FramebufferDrawStringScaledTransparent(u32 x, u32 y, const char* text, u32 fg, u32 scale)
+{
+    DrawStringScaled(x, y, text, fg, nullptr, scale);
 }
 
 u32 StringPixelWidthScaled(const char* text, u32 scale)

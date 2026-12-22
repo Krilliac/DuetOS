@@ -4515,8 +4515,8 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     win_b_chrome.y = 100;
     win_b_chrome.w = 380;
     win_b_chrome.h = 200;
-    // NOTES — native DuetOS notes app, titled as the launcher and the
-    // start menu list it (test-app-window-title-contract.py). The content-draw
+    // NOTES — native DuetOS notes app, titled as the launcher and the Duet
+    // start menu's app list name it (test-app-window-title-contract.py). The content-draw
     // callback is installed inside NotesInit; the kbd-reader
     // thread below routes keystrokes here when this window
     // is active (focus == keyboard owner).

@@ -174,7 +174,8 @@ static long long ws2_op(long long op, long long a1, long long a2, long long a3, 
  * blocking, so non-blocking semantics are emulated DLL-side: recv / send /
  * accept consult kSockOpPollEvents first and fail fast with WSAEWOULDBLOCK
  * when the matching readiness bit is absent. Socket handles are kernel pool
- * indices (pool cap 8), so one 64-bit mask covers every possible handle. */
+ * indices (pool cap 256); the mask covers the first 64. */
+// GAP: sockets 64 to 255 stay blocking after FIONBIO / WSAAsyncSelect -- widen the mask when a program holds that many.
 static unsigned long long g_ws2_nonblock_mask;
 
 static int ws2_is_nonblocking(SOCKET s)
@@ -203,6 +204,7 @@ static unsigned ws2_close_count(SOCKET s)
     return s < WS2_SOCKET_CAP ? __atomic_load_n(&g_ws2_close_count[s], __ATOMIC_ACQUIRE) : 0u;
 }
 
+// GAP: only WSARecv can stay pending (its worker's queue holds 16); WSASend, WSARecvFrom and a WSARecv that finds the queue full wait in the calling thread -- hand them to the worker when a program posts one on a quiet socket.
 /* One send (op 6) or receive (op 7) of an overlapped operation posted when
  * ws2_close_count(s) was `closes`. SO_SNDTIMEO and SO_RCVTIMEO bound blocking
  * calls only, so a kernel timeout (-ETIMEDOUT) means "still pending": ask

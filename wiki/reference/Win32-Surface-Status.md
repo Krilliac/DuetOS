@@ -2905,12 +2905,14 @@ exports per-process residency telemetry).
 - `setsockopt`, `getsockopt` (REAL for `SO_KEEPALIVE`, `SO_REUSEADDR`, `SO_RCVTIMEO`, `SO_SNDTIMEO`,
   `TCP_NODELAY` via `SYS_SOCKET_OP` `kSockOpSetOpt` / `kSockOpGetOpt`, same set in the PE32 DLL. In the
   PE32+ DLL a `recv` / `recvfrom` or a stream `send` that outlives its timeout fails with `WSAETIMEDOUT`
-  (an overlapped `WSARecv` / `WSARecvFrom` / `WSASend` is not bounded by it and stays pending);
+  (overlapped calls are not bounded by it: a `WSARecv` stays pending, while GAP: `WSARecvFrom`, `WSASend`
+  and a `WSARecv` that finds 16 others queued wait in the calling thread, without a time limit);
   in the PE32 DLL the call returns `SOCKET_ERROR` but `send` / `recv` / `sendto` / `recvfrom` do not set
   `WSAGetLastError`. Every other option is still accepted and ignored - STUB),
   `select`, `__WSAFDIsSet`,
   `ioctlsocket` (`FIONBIO` tracks a real per-socket
-  non-blocking bit, emulated DLL-side via the poll mask),
+  non-blocking bit, emulated DLL-side via the poll mask;
+  GAP: sockets 64 to 255 of a process stay blocking),
   `getsockname`, `getpeername`
 - Async tier: `WSAEventSelect`, `WSAEnumNetworkEvents`,
   `WSAWaitForMultipleEvents` (kernel-direct: `kSockOpBindEvent` /

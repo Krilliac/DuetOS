@@ -118,6 +118,7 @@ struct QuickLaunchItem
     bool window_visible = false;
     bool window_active = false;
     bool window_minimized = false;
+    bool path_is_file = false; // Path rows: known to be a file, not a folder
     char title[kQuickLauncherTitleCap] = {};
     char subtitle[kQuickLauncherSubtitleCap] = {};
     char keywords[kQuickLauncherKeywordsCap] = {};
@@ -982,7 +983,9 @@ struct QuickLauncherLayout
     {
         rows = kQuickLauncherVisibleRows;
     }
-    const u32 chrome_h = kPad + kInputH + kInputToListGap + kFooterH + kPad;
+    // Without a result Enter does nothing, so there is no footer either.
+    const u32 footer_h = (visible_rows > 0U) ? kFooterH : 0U;
+    const u32 chrome_h = kPad + kInputH + kInputToListGap + footer_h + kPad;
     while (rows > 1U && chrome_h + rows * kRowH > avail_h)
     {
         --rows;
@@ -1007,7 +1010,7 @@ struct QuickLauncherLayout
     l.visible_count = rows;
 
     l.footer_y = l.list_y + body_h + 4U;
-    l.footer_h = kFooterH;
+    l.footer_h = footer_h;
     return l;
 }
 
@@ -1156,6 +1159,7 @@ class QuickLauncherCoreState
         it = {};
         it.kind = QuickLaunchKind::Path;
         it.cmd = QuickLaunchCommand::OpenPath;
+        it.path_is_file = !is_dir;
         detail::StrCopy(it.title, kQuickLauncherTitleCap, path);
         detail::StrCopy(it.subtitle, kQuickLauncherSubtitleCap,
                         is_dir ? "Folder on the main drive" : "File on the main drive");

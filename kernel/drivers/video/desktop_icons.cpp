@@ -282,6 +282,26 @@ void DesktopIconsPaint()
         u32 cell_x = 0, cell_y = 0;
         IconCell(i, &cell_x, &cell_y);
 
+        // Labels are truncated to the cell rather than being allowed to
+        // run past it. The proportional TTF caption fits "Task Manager"
+        // inside 84 px; the fixed 8-px bitmap caption the flat palettes
+        // use does not, and an untruncated label ran straight into the
+        // next column's.
+        char label[kMaxLabel];
+        u32 n = 0;
+        while (n + 1u < kMaxLabel && g_icons[i].label[n] != '\0')
+        {
+            label[n] = g_icons[i].label[n];
+            ++n;
+        }
+        label[n] = '\0';
+        while (n > 1u && ChromeTextMeasure(ChromeTextRole::Caption, label, ChromeTextWeight::Bold) > kCellW)
+        {
+            label[--n] = '\0';
+        }
+        const u32 lw = ChromeTextMeasure(ChromeTextRole::Caption, label, ChromeTextWeight::Bold);
+        const u32 lx = cell_x + (kCellW > lw ? (kCellW - lw) / 2u : 0u);
+
         // Hover wash behind the whole cell — adaptive translucent tint under
         // Aurora Light/Dark so light wallpapers never get a harsh dark slab.
         if (static_cast<int>(i) == g_hover)
@@ -296,7 +316,11 @@ void DesktopIconsPaint()
             }
             else
             {
-                FramebufferFillRoundRect(cell_x, cell_y - 2, kCellW, kCellH, 6, light ? 0x00D4DCE6u : 0x002A3442u);
+                // As wide as the name bar below, which has 4 px at each end
+                // of the text and can outgrow the cell.
+                const u32 hover_x = (lx - 4u < cell_x) ? lx - 4u : cell_x;
+                const u32 hover_w = (lw + 8u > kCellW) ? lw + 8u : kCellW;
+                FramebufferFillRoundRect(hover_x, cell_y - 2, hover_w, kCellH, 6, light ? 0x00D4DCE6u : 0x002A3442u);
             }
         }
 
@@ -330,25 +354,6 @@ void DesktopIconsPaint()
             DrawGlyph(g_icons[i].glyph, tile_x, tile_y, tile_side, glyph_fg);
         }
 
-        // Labels are truncated to the cell rather than being allowed to
-        // run past it. The proportional TTF caption fits "Task Manager"
-        // inside 84 px; the fixed 8-px bitmap caption the flat palettes
-        // use does not, and an untruncated label ran straight into the
-        // next column's.
-        char label[kMaxLabel];
-        u32 n = 0;
-        while (n + 1u < kMaxLabel && g_icons[i].label[n] != '\0')
-        {
-            label[n] = g_icons[i].label[n];
-            ++n;
-        }
-        label[n] = '\0';
-        while (n > 1u && ChromeTextMeasure(ChromeTextRole::Caption, label, ChromeTextWeight::Bold) > kCellW)
-        {
-            label[--n] = '\0';
-        }
-        const u32 lw = ChromeTextMeasure(ChromeTextRole::Caption, label, ChromeTextWeight::Bold);
-        const u32 lx = cell_x + (kCellW > lw ? (kCellW - lw) / 2u : 0u);
         const u32 ly = tile_y + tile_side + 6u;
         const u32 label_fg = light ? 0x00111A24u : kWhite;
         if (ChromeTextUsesTtf())

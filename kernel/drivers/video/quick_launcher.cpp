@@ -428,9 +428,11 @@ void QuickLauncherRender()
     const u32 draw_rows = layout.visible_count;
     if (g_launcher.MatchCount() == 0U || draw_rows == 0U)
     {
-        ChromeTextDrawClipped(ChromeTextRole::Body, layout.list_x + 12U, layout.list_y + 16U,
+        const u32 below_field = layout.panel_y + layout.panel_h - layout.list_y;
+        ChromeTextDrawClipped(ChromeTextRole::Body, layout.list_x + 12U,
+                              ChromeTextCenterY(ChromeTextRole::Body, layout.list_y, below_field),
                               (layout.list_w > 24U) ? (layout.list_w - 24U) : layout.list_w,
-                              "No matching apps, windows, or actions", c.muted, c.panel);
+                              "No matching apps, windows, files or settings", c.muted, c.panel);
     }
     else
     {
@@ -511,7 +513,11 @@ void QuickLauncherRender()
 
     // Footer: what Enter does to the selected row on the left, the scroll
     // window on the right. The count is said once, here, and only when the
-    // list overflows. With no row Enter does nothing, so nothing is promised.
+    // list overflows. With no row Enter does nothing, so there is no footer.
+    if (layout.footer_h == 0U)
+    {
+        return;
+    }
     FramebufferFillRect(layout.list_x, layout.footer_y - 3U, layout.list_w, 1U, c.divider);
     const u32 foot_text_y = ChromeTextCenterY(ChromeTextRole::Caption, layout.footer_y, layout.footer_h);
 

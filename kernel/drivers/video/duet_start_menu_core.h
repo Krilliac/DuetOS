@@ -19,7 +19,7 @@
  *   | [Calc] [Sett] [SysM] [Help]                |
  *   | All apps                                   |     recently used first, then
  *   |  o Terminal                      Recent    |     every app, scrollable
- *   |  o Calculator              Built-in App    |
+ *   |  o Calculator                       App    |
  *   |--------------------------------------------|
  *   | (u) user   Lock Log out Sleep Restart Shut |   power section
  *   +--------------------------------------------+
@@ -153,7 +153,8 @@ inline constexpr u32 kDuetStartMenuActionLogOut = 43u;
     case QuickLaunchKind::Window:
         return ShellIconId::Window;
     case QuickLaunchKind::Path:
-        return ShellIconId::Files;
+        // The page glyph of Notes is the set's document icon.
+        return it.path_is_file ? ShellIconId::Notes : ShellIconId::Files;
     case QuickLaunchKind::ShellCmd:
         return ShellIconId::Terminal;
     case QuickLaunchKind::MathResult:

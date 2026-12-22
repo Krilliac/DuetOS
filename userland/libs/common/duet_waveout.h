@@ -133,9 +133,8 @@ static DuetAeU32 duet_ae_client_mix(short* block, DuetAeU32 frames, DuetAeU64 st
         mp.src_format = s->fmt;
         mp.src_channels = s->ch;
         mp.src_sample_rate = s->rate;
-        mp.use_matrix = 1;
-        mp.matrix_q15[0] = duet_audio_u16vol_to_q15(g_duet_wo_volume & 0xFFFFu);
-        mp.matrix_q15[s->ch == 1u ? 1u : s->ch + 1u] = duet_audio_u16vol_to_q15(g_duet_wo_volume >> 16);
+        duet_audio_params_set_lr_gain(&mp, duet_audio_u16vol_to_q15(g_duet_wo_volume & 0xFFFFu),
+                                      duet_audio_u16vol_to_q15(g_duet_wo_volume >> 16));
 
         DuetAeU32 at = 0u;
         while (at < frames && s->cur != (DuetWaveHdr*)0)

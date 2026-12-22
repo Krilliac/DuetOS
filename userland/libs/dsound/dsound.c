@@ -90,9 +90,7 @@ static void ds_fill_params(const DsBufferImpl* b, DuetAudioMixParams* mp)
     mp->src_format = b->format_code;
     mp->src_channels = b->channels;
     mp->src_sample_rate = b->freq;
-    mp->use_matrix = 1;
-    mp->matrix_q15[0] = gain_l;
-    mp->matrix_q15[b->channels == 1u ? 1u : b->channels + 1u] = gain_r;
+    duet_audio_params_set_lr_gain(mp, gain_l, gain_r);
 }
 
 /* Under the lock: put the cursor on `frame`. */

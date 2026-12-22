@@ -396,6 +396,30 @@ extern "C"
             p->matrix_q15[i] = 0;
     }
 
+    /* Share of source channel `c` in the left (0) or right (1) output of the
+     * standard surround downmix: FL/FR + 0.707*FC + 0.5*LFE + RL/RR + SL/SR. */
+    static inline int duet_audio_downmix_q15(unsigned int c, unsigned int right)
+    {
+        if (c == 2u)
+            return 23170; /* ~0.7071 */
+        if (c == 3u)
+            return 16384; /* 0.5 */
+        return (c & 1u) == right ? DUET_AUDIO_Q15_UNITY : 0;
+    }
+
+    /* Give the left and the right output a gain each (waveOut volume,
+     * DirectSound volume and pan). Set src_channels first. */
+    static inline void duet_audio_params_set_lr_gain(DuetAudioMixParams* p, int gain_l, int gain_r)
+    {
+        const unsigned int ch = p->src_channels;
+        p->use_matrix = 1;
+        for (unsigned int c = 0u; c < ch && c < DUET_AUDIO_MAX_CHANNELS; ++c)
+        {
+            p->matrix_q15[c] = ch == 1u ? gain_l : duet_audio_scale_q15_i32(gain_l, duet_audio_downmix_q15(c, 0u));
+            p->matrix_q15[ch + c] = ch == 1u ? gain_r : duet_audio_scale_q15_i32(gain_r, duet_audio_downmix_q15(c, 1u));
+        }
+    }
+
     /* Channel mapping of one frame (source samples with the channel gains
      * already applied) to a stereo pair: 2xN matrix, or the default up/downmix,
      * then the master gain. */
@@ -424,27 +448,10 @@ extern "C"
         }
         else
         {
-            /* Standard surround downmix to stereo: FL/FR + 0.707*FC + 0.5*LFE + RL/RR + SL/SR. */
-            out_l = ch_s[0];
-            out_r = ch_s[1];
-            if (ch >= 3u)
+            for (unsigned int c = 0u; c < ch; ++c)
             {
-                int c_mix = duet_audio_scale_q15_i32(ch_s[2], 23170); /* ~0.7071 */
-                out_l += c_mix;
-                out_r += c_mix;
-            }
-            if (ch >= 4u)
-            {
-                int lfe_mix = duet_audio_scale_q15_i32(ch_s[3], 16384); /* 0.5 */
-                out_l += lfe_mix;
-                out_r += lfe_mix;
-            }
-            for (unsigned int c = 4u; c < ch; ++c)
-            {
-                if ((c & 1u) == 0u)
-                    out_l += ch_s[c];
-                else
-                    out_r += ch_s[c];
+                out_l += duet_audio_scale_q15_i32(ch_s[c], duet_audio_downmix_q15(c, 0u));
+                out_r += duet_audio_scale_q15_i32(ch_s[c], duet_audio_downmix_q15(c, 1u));
             }
         }
 
