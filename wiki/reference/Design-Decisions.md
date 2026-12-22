@@ -18980,3 +18980,7 @@ Rejected:
 - Chaining across the Link TRB: xHCI 4.11.7.1 allows it only at a max-burst boundary (up to 16 KiB on SuperSpeed), which page-sized pieces do not guarantee.
 - Padding the ring's end with No Op TRBs: an emulated controller may treat them as zero-length packets, and a Bulk-Only device stalls on an unexpected one. Not tested, avoided.
 - One 64 KiB contiguous staging buffer: a stick plugged in late would fail to bind on fragmented memory. Separate frames cost 16 TRBs instead of one.
+
+### No flush elision in the block layer (2026-12-21, a-disk-dma)
+
+Skipping a device flush when nothing was written since the last one was measured first and dropped: in a boot, a login, 30 s idle, ten FAT32 shell operations and a shutdown, 0 of 218 NVMe flushes had no write before them (counted from QEMU's `-trace pci_nvme_io_cmd` log). FAT32's barriers already sit between writes. The bookkeeping would add a way to lose data and save nothing. Fewer barriers per operation (a FAT32 create issues 5 to 9) is where the time is. Revisit only if a workload shows redundant flushes, such as repeated `fsync` with no writes.
