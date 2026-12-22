@@ -18,6 +18,8 @@ typedef unsigned long NTSTATUS;
 #define ERROR_FILE_NOT_FOUND 2UL
 #define ERROR_PATH_NOT_FOUND 3UL
 #define ERROR_ACCESS_DENIED 5UL
+#define ERROR_BROKEN_PIPE 109UL
+#define DUET_STATUS_PIPE_BROKEN 0xC000014BUL
 #define ERROR_INVALID_HANDLE 6UL
 #define ERROR_GEN_FAILURE 31UL
 #define ERROR_SHARING_VIOLATION 32UL
@@ -2637,23 +2639,8 @@ __declspec(dllexport) HANDLE OpenProcess(DWORD access, BOOL inherit, DWORD pid)
  * handles dispatch by FsBackingKind through the file-route
  * layer to PipeRead / PipeWrite / PipeReleaseRead / PipeReleaseWrite.
  *
- * The legacy in-process ring (DUETOS_PIPE_RD / DUETOS_PIPE_WR
- * sentinels) is kept as a fallback for callers that hit the
- * kernel-side OOM path — the kernel's pipe pool is fixed at
- * 16 slots, and a workload that allocates 17 pipes still gets
- * a (process-local, non-cross-process) ring rather than a
- * NULL handle. */
-typedef struct
-{
-    unsigned char buf[4096];
-    unsigned int head, tail;
-    int in_use;
-} DUETOS_PIPE_RING;
-static DUETOS_PIPE_RING g_pipe;
-
-#define DUETOS_PIPE_RD ((HANDLE)(unsigned long long)0xA0010001ULL)
-#define DUETOS_PIPE_WR ((HANDLE)(unsigned long long)0xA0010002ULL)
-
+ * When the kernel has no pipe or no handle left, the call fails; a private
+ * ring inside this DLL would lose what a child process writes. */
 __declspec(dllexport) BOOL CreatePipe(HANDLE* rd, HANDLE* wr, void* sa, DWORD sz)
 {
     (void)sa;
@@ -2672,15 +2659,8 @@ __declspec(dllexport) BOOL CreatePipe(HANDLE* rd, HANDLE* wr, void* sa, DWORD sz
         *wr = (HANDLE)(UINT_PTR)write_h;
         return 1;
     }
-    /* Kernel-side allocation failed — fall back to the in-process
-     * ring. Loses cross-process semantics but keeps existing
-     * single-process callers working. */
-    g_pipe.head = 0;
-    g_pipe.tail = 0;
-    g_pipe.in_use = 1;
-    *rd = DUETOS_PIPE_RD;
-    *wr = DUETOS_PIPE_WR;
-    return 1;
+    SetLastError(1450 /* ERROR_NO_SYSTEM_RESOURCES */);
+    return 0;
 }
 
 /* Win32 named-pipe surface — CreateNamedPipeA/W + helpers.
@@ -3533,8 +3513,6 @@ __declspec(dllexport) wchar_t16* lstrcatW(wchar_t16* dst, const wchar_t16* src)
  * shuffle the calling convention.
  *
  * WriteFile dispatches by handle range:
- *   - Pipe sentinel handles (DUETOS_PIPE_WR/_RD) → in-process
- *     anonymous-pipe ring.
  *   - Generation-bearing kernel file handles (low 12-bit tag
  *     0x100..0x10F, planted by CreateFileW via SYS_FILE_OPEN /
  *     SYS_FILE_CREATE) → SYS_FILE_WRITE
@@ -3555,26 +3533,6 @@ typedef void* LPDWORD_t; /* DWORD* via opaque pointer to avoid C-warning chains 
 
 __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWORD* lpWritten, void* lpOverlapped)
 {
-    /* Anonymous pipe: push bytes into the in-process ring instead
-     * of routing to stdout. Drop oldest on overflow to keep the
-     * producer non-blocking; matches the v0 stdin-ring policy on
-     * the kernel side. */
-    if (hFile == DUETOS_PIPE_WR && g_pipe.in_use)
-    {
-        const unsigned char* src = (const unsigned char*)buf;
-        DWORD wrote = 0;
-        while (wrote < n)
-        {
-            if (g_pipe.head - g_pipe.tail >= sizeof(g_pipe.buf))
-                ++g_pipe.tail;
-            g_pipe.buf[g_pipe.head & 0xFFF] = src[wrote++];
-            ++g_pipe.head;
-        }
-        if (lpWritten != (DWORD*)0)
-            *lpWritten = wrote;
-        return 1;
-    }
-
     const unsigned long long h_raw = (unsigned long long)(UINT_PTR)hFile;
 
     /* Kernel file handle (opaque generation plus low 0x100..0x10F tag).
@@ -3613,6 +3571,8 @@ __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWO
         }
         const unsigned char* src_bytes = (const unsigned char*)buf;
         DWORD total_written = 0;
+        unsigned int state[4]; /* {type, flags, ..}, asked for only when a transfer fails */
+        unsigned long ov_error = 0xC0000001UL;
         int ok = 1;
         while (total_written < n)
         {
@@ -3629,8 +3589,22 @@ __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWO
             }
             if (rv < 0 || (unsigned long long)rv == ~0ULL)
             {
+                const int stream = kernel32_pipe_state(hFile, (void*)0, 0u, state) == 0 && state[0] != 1u;
+                if (stream && positional)
+                {
+                    positional = 0; /* a pipe or terminal ignores the offset */
+                    continue;
+                }
                 if (total_written == 0)
+                {
                     ok = 0;
+                    if (stream && state[0] == 3u)
+                    {
+                        const int reader_gone = (state[1] & 3u) == 3u;
+                        ov_error = reader_gone ? DUET_STATUS_PIPE_BROKEN : 0xC0000022UL /* STATUS_ACCESS_DENIED */;
+                        SetLastError(reader_gone ? ERROR_BROKEN_PIPE : ERROR_ACCESS_DENIED);
+                    }
+                }
                 break;
             }
             if (rv == 0)
@@ -3642,7 +3616,7 @@ __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWO
             *lpWritten = bytes;
         if (lpOverlapped != (void*)0)
         {
-            const unsigned long ov_status = ok ? 0UL : 0xC0000001UL;
+            const unsigned long ov_status = ok ? 0UL : ov_error;
             win32_overlapped_complete(lpOverlapped, (unsigned long long)ov_status, (unsigned long long)bytes);
             const int bidx = win32_iocp_lookup_binding(hFile);
             win32_iocp_deliver_file_completion(bidx >= 0 ? g_iocp_bindings[bidx].iocp_handle : (HANDLE)0, bytes,
@@ -4253,26 +4227,6 @@ __declspec(dllexport) HANDLE CreateFile2(const wchar_t16* lpFileName, DWORD dwDe
 
 __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpRead, void* lpOverlapped)
 {
-    /* Anonymous pipe: drain bytes from the in-process ring set up
-     * by CreatePipe rather than dispatching SYS_FILE_READ (which
-     * doesn't know the pipe sentinel handle and would return -1).
-     * Single-process / single-reader / single-writer model is
-     * fine for v0 — pipe_smoke and the typical "captured stdout"
-     * use-case both fit. */
-    if (h == DUETOS_PIPE_RD && g_pipe.in_use)
-    {
-        unsigned char* dst = (unsigned char*)buf;
-        DWORD got = 0;
-        while (got < count && g_pipe.head != g_pipe.tail)
-        {
-            dst[got++] = g_pipe.buf[g_pipe.tail & 0xFFF];
-            ++g_pipe.tail;
-        }
-        if (lpRead != (DWORD*)0)
-            *lpRead = got;
-        return 1;
-    }
-
     const unsigned long long h_raw = (unsigned long long)(UINT_PTR)h;
 
     /* Std handles: STDIN reports immediate EOF (no kbd-read syscall
@@ -4298,13 +4252,17 @@ __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpR
     const unsigned long long ov_off = (kernel32_is_file_handle(h_raw) && lpOverlapped != (void*)0)
                                           ? win32_overlapped_offset(lpOverlapped)
                                           : 0xFFFFFFFFFFFFFFFFULL;
-    const int positional = ov_off != 0xFFFFFFFFFFFFFFFFULL;
+    int positional = ov_off != 0xFFFFFFFFFFFFFFFFULL;
+    unsigned long ov_error = 0xC0000011UL; /* STATUS_END_OF_FILE */
     int ok = 1;
     DWORD bytes = 0;
     if (kernel32_is_file_handle(h_raw))
     {
         unsigned char* dst_bytes = (unsigned char*)buf;
         DWORD total_read = 0;
+        unsigned int state[4] = {0u, 0u, 0u, 0u};
+        int known = 0;
+        int stream = 0;
         while (total_read < count)
         {
             DWORD chunk = count - total_read;
@@ -4318,15 +4276,43 @@ __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpR
             {
                 rv = k32_io_sys_file_read(h_raw, dst_bytes + total_read, chunk);
             }
-            if (rv < 0)
+            if (rv > 0)
             {
-                if (total_read == 0)
-                    ok = 0;
-                break;
+                total_read += (DWORD)rv;
+                if (total_read == count)
+                    break;
             }
-            if (rv == 0)
+            /* A read that got all it asked for never comes here. Otherwise it
+             * matters what the handle is: a file goes on to its end, but a
+             * stream returns what is there, because the next read could wait
+             * for data that never comes. */
+            if (!known)
+            {
+                known = 1;
+                stream = kernel32_pipe_state(h, (void*)0, 0u, state) == 0 && state[0] != 1u;
+            }
+            if (rv < 0 && stream && positional)
+            {
+                positional = 0; /* a pipe or terminal ignores the offset */
+                continue;
+            }
+            if (rv < 0 && total_read == 0)
+            {
+                ok = 0;
+                if (stream && (state[1] & 1u) != 0u) /* the write end of a pipe */
+                {
+                    ov_error = 0xC0000022UL; /* STATUS_ACCESS_DENIED */
+                    SetLastError(ERROR_ACCESS_DENIED);
+                }
+            }
+            if (rv == 0 && stream && state[0] == 3u)
+            {
+                ok = 0;
+                ov_error = DUET_STATUS_PIPE_BROKEN;
+                SetLastError(ERROR_BROKEN_PIPE);
+            }
+            if (rv <= 0 || stream)
                 break;
-            total_read += (DWORD)rv;
         }
         bytes = ok ? total_read : 0;
     }
@@ -4340,7 +4326,7 @@ __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpR
         *lpRead = bytes;
     if (lpOverlapped != (void*)0)
     {
-        const unsigned long ov_status = ok ? 0UL : 0xC0000011UL /* STATUS_END_OF_FILE */;
+        const unsigned long ov_status = ok ? 0UL : ov_error;
         win32_overlapped_complete(lpOverlapped, (unsigned long long)ov_status, (unsigned long long)bytes);
         const int bidx = win32_iocp_lookup_binding(h);
         win32_iocp_deliver_file_completion(bidx >= 0 ? g_iocp_bindings[bidx].iocp_handle : (HANDLE)0, bytes,
@@ -4446,8 +4432,6 @@ __declspec(dllexport) DWORD GetFileType(HANDLE h)
     const unsigned long long h_raw = (unsigned long long)(UINT_PTR)h;
     if (kernel32_is_std_handle_raw(h_raw))
         return 2; /* FILE_TYPE_CHAR */
-    if (h == DUETOS_PIPE_RD || h == DUETOS_PIPE_WR)
-        return 3; /* FILE_TYPE_PIPE */
     unsigned int state[4];
     if (kernel32_is_file_handle(h_raw) && kernel32_pipe_state(h, (void*)0, 0u, state) == 0)
         return state[0];

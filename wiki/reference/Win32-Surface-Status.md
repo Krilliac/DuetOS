@@ -762,6 +762,9 @@ syscall routing shows up immediately.
   `PIPE_TYPE_BYTE` (no message framing — sub-GAP). `PeekNamedPipe` and
   `GetFileType` ask the kernel (`SYS_WIN32_EXT_OP` op 15), in the PE32 DLL as
   well. A pipe whose other side has gone reports `ERROR_BROKEN_PIPE`.
+  `ReadFile` on a pipe returns after the first transfer that brought data and
+  ignores an `OVERLAPPED` offset, and `CreatePipe` fails with
+  `ERROR_NO_SYSTEM_RESOURCES` when the kernel has no pipe left.
   `WaitNamedPipe` looks the name up without connecting, and
   `DisconnectNamedPipe` drops unread data and waits for the next client.
 - Job objects are a bounded v0 implementation. Unnamed
