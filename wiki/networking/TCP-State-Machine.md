@@ -2,13 +2,13 @@
 
 > **Audience:** Net stack hackers, socket-layer authors
 >
-> **Execution context:** Kernel — segment dispatch from softirq /
-> driver RX task; timer task runs every 50 ms
+> **Execution context:** Kernel — segment dispatch from the NIC
+> driver's RX polling task; timer task runs every 50 ms
 >
 > **Maturity:** v1 — full RFC-793 state machine + per-TCB retransmit
 > + sliding window + out-of-order reassembly + full SACK (RFC 2018
-> RX + RFC 6675 sender recovery) + CUBIC (Reno-floored) + classic
-> ECN (RFC 3168 negotiation **and** data plane).
+> RX + RFC 6675 sender recovery) + CUBIC (Reno-floored) + AccECN
+> (RFC 9768) with classic ECN (RFC 3168) fallback.
 
 ## What lives here
 
@@ -43,14 +43,16 @@ A TCB (transmission control block) holds the per-connection state:
 | `ecn_ok`, `peer_ce_pending`, `sent_cwr`, `ecn_react_seq` | RFC 3168 ECN: negotiation result + CE→ECE echo obligation + one-shot CWR + once-per-window reduction mark. |
 | `srtt_ticks`, `rttvar_ticks`, `rto_ticks`, `retries` | RFC-6298 RTT estimator. |
 | `rtx_deadline`, `timewait_deadline`, `delack_deadline`, `keepalive_deadline` | Timer fields, all in scheduler ticks. |
-| `sndbuf`, `rcvbuf`, `rtx_queue`, `oo_queue` | Heap-allocated buffers. |
+| `sndbuf`, `rcvbuf`, `rtx_queue` | Heap-allocated buffers. |
+| `oo_queue` | 8 inline segments of 1460 bytes. |
 | `read_wq`, `write_wq`, `connect_wq`, `accept_wq` | Wait queues for blocking I/O. |
 | `backlog_ring` | Listener-only: queue of accepted children. |
 
-Each TCB is ~2 KiB of metadata. The data buffers (`sndbuf`, `rcvbuf`,
-`rtx_queue`) are heap-allocated lazily — a fresh TCB without traffic
-costs nothing beyond the metadata slot. With both buffers allocated
-plus the rtx queue, a full TCB consumes ~88 KiB of heap.
+Each TCB slot is more than 11.5 KiB, nearly all of it the inline
+reassembly queue, so the static table is about 3 MiB. The data buffers
+(`sndbuf`, `rcvbuf`, `rtx_queue`) are heap-allocated lazily — a fresh
+TCB without traffic costs nothing beyond its slot. With both buffers
+allocated plus the rtx queue, a full TCB consumes ~88 KiB of heap.
 
 The table holds `kTcbCap = 256` slots, indexed via a 64-bucket hash
 on `(iface, local_ip, local_port, peer_ip, peer_port)`. Listeners
@@ -218,8 +220,10 @@ Reno halving) but retransmits nothing; `ecn_react_seq` limits the
 reaction to once per window of data, and the next outbound data
 segment announces CWR. Outbound data segments carry ECT(0) in the IP
 TOS ECN field; an inbound CE mark schedules the ECE echo on every
-ACK until the peer's CWR arrives. AccECN (RFC 9768) is deliberately
-not implemented — classic feedback only. Inbound ECN reactions
+ACK until the peer's CWR arrives. That is the classic path: the SYN
+offers AccECN (AE+CWR+ECE), an AccECN peer gets RFC 9768 feedback, an
+RFC 3168 peer answers ECE only, and a peer that clears the bits gets no
+ECN. Inbound ECN reactions
 (`peer_ce_pending`, CWR retirement, and `EcnOnEce`) are gated behind
 both the RFC 793 §3.9 / RFC 9293 §3.10.7.4 sequence-number
 acceptability check (`SegmentSeqAcceptable`) and `AckInWindow` so
@@ -257,9 +261,10 @@ one-shot CWR, ECT(0)-on-data-only).
 ## Capabilities
 
 TCP doesn't introduce new capability gates — `kCapNet` still gates
-`SYS_SOCK_*` syscalls. The cross-cutting roadmap item to split
+`SYS_SOCK_*` syscalls. The cross-cutting item to split
 `kCapNet` into `kCapNetConnect` / `kCapNetBind` / `kCapNetBindPriv` /
-`kCapNetListen` / `kCapNetRaw` lands in a follow-up slice.
+`kCapNetListen` / `kCapNetRaw` is not done; it is tracked here, not in
+the Roadmap.
 
 ## Self-test
 
@@ -287,12 +292,9 @@ two sentinels above). On any failure: `[net/tcp-selftest] FAIL
 
 ## Known limits / GAPs (v1)
 
-These get explicit roadmap rows; future slices retire them one at
-a time.
+These limits are tracked here, not in the Roadmap; future slices retire
+them one at a time.
 
-- **ECN is IPv4-only.** The IPv6 RX path doesn't thread the
-  traffic-class ECN field (`ip_ce` defaults to false); pairs with
-  the v6 socket-layer work (the v6 TCB demux is itself a GAP).
 - **ECT(0) on retransmits.** RFC 3168 §6.1.5 prefers not-ECT on
   retransmitted segments; `EcnApplyTx` doesn't distinguish them.
   Revisit if ECN blackholing shows up against real middleboxes.
@@ -372,4 +374,4 @@ while data is outstanding: the retransmit timer owns liveness then.
 
 - [Network Stack](Network-Stack.md) — overall stack overview.
 - [DRSH Remote Access](DRSH-Remote-Access.md) — the kernel's remote-shell protocol, now able to host multiple concurrent sessions on top of v1.
-- [Design Decisions](../reference/Design-Decisions.md) — why TCB table over slot scaling, why Reno over CUBIC, etc.
+- [Design Decisions](../reference/Design-Decisions.md) — why a TCB table over slot scaling, why CUBIC replaced Reno, etc.

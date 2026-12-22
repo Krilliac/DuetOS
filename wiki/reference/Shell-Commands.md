@@ -441,7 +441,7 @@ All write-side FAT operations are admin-gated.
 | `nslookup <name>` | DNS A-record lookup | Resolver 10.0.2.3 |
 | `ntp [ip]` | NTP query (default 216.239.35.0) | |
 | `http <ip> [port [path]]` | TCP connect + GET, prints 16 lines | |
-| `net <up\|status\|test>` | Bring up / status / end-to-end smoke | |
+| `net <up\|status\|test\|ipv6\|nfs\|print>` | Bring up / status / end-to-end smoke / IPv6, NFS and print-spooler views (admin) | |
 | `firewall <sub>` | Rule table / stats / denial log / conntrack / default policy. Whole verb gated on `kCapNetAdmin` | |
 | `firewall except [<seq>\|add <spec>]` | Allow a logged denial (`<seq>` from `firewall log`), or install a spec `<in\|out>:<proto>:<addr>/<mask>:<port>`. See [Security Exceptions](../security/Security-Exceptions.md) | |
 | `usbnet [args...]` | USB-network helpers | |

@@ -19139,3 +19139,8 @@ Rejected:
 - No limit: one leaking or hostile caller could take every frame, and programs could no longer start. 128 MiB is what every machine had before, so nothing that fitted then is refused by the limit now.
 - Mapping scattered frames into a separate virtual range: it would avoid the need for contiguous runs, but heap pointers are passed to `VirtToPhys` for DMA, which needs the direct map and physically contiguous blocks.
 - Returning every free segment at once: a load that crosses a segment edge would take and poison 8 MiB on each call. One spare segment is kept until memory pressure.
+
+### CUBIC with a NewReno floor is the default TCP congestion control (2026-12-21, e-docs-fs-net)
+
+CUBIC replaced Reno as the default; each TCB keeps a NewReno floor and a kill switch (`t.cubic.enabled`, `kernel/net/tcp.cpp`). This supersedes the CUBIC and SACK deferrals in the TCP v1 entry: SACK recovery (RFC 6675) is also live.
+

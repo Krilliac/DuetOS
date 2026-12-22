@@ -2,7 +2,7 @@
 
 > **Audience:** Net stack hackers, driver authors
 >
-> **Execution context:** Kernel — IRQ for RX/TX completions, softirq for stack
+> **Execution context:** Kernel — RX in per-NIC polling tasks, TX in the sender's context
 >
 > **Maturity:** v1 TCP (multi-connection, sliding-window, retransmit)
 > + v0 of every other protocol; Winsock async (`WSAEventSelect`,
@@ -42,7 +42,8 @@ RTL8125 target, USB CDC-ECM, and USB RNDIS. See
 ## Protocols Live Today
 
 - **Ethernet** + ARP
-- **IPv4** with proper TTL / fragmentation handling
+- **IPv4** with TTL handling and TX fragmentation; inbound fragments
+  are dropped (no reassembly)
 - **ICMP** (ping)
 - **UDP**
 - **TCP v1** — full RFC-793 state machine, sliding window,
@@ -60,16 +61,15 @@ RTL8125 target, USB CDC-ECM, and USB RNDIS. See
   immediate first retransmit + hole filling while
   `cwnd − pipe ≥ SMSS`, partial-ACK handling to `RecoveryPoint`
   (§5.1), and a full scoreboard flush on RTO (RFC 2018 §8).
-- **TCP ECN (RFC 3168, negotiation + data plane)** — the initial
-  SYN carries ECE+CWR; an ECN-capable peer replies SYN+ACK with
-  ECE=1, CWR=0, and the connection records `ecn_ok = true`. On
-  `ecn_ok` connections the data plane is live: outbound data
-  segments carry ECT(0) in the IP TOS ECN field; an inbound
-  CE-marked segment schedules the ECE echo on every outgoing ACK
-  until the peer's CWR retires it; an inbound ECE halves cwnd
-  through the same CA hooks as loss (once per window of data) and
-  the next data segment announces CWR. IPv4 only; AccECN
-  (RFC 9768) deliberately omitted.
+- **TCP ECN (AccECN + RFC 3168)** — the SYN offers AccECN
+  (AE+CWR+ECE). An AccECN peer gets RFC 9768 feedback; an RFC 3168 peer
+  answers ECE only and the connection uses classic ECN; a peer that
+  clears the bits gets none. On classic-ECN connections outbound data
+  segments carry ECT(0); an inbound CE-marked segment schedules the ECE
+  echo on every outgoing ACK until the peer's CWR retires it; an inbound
+  ECE halves cwnd through the same CA hooks as loss (once per window of
+  data) and the next data segment announces CWR. ECN works over IPv4 and
+  IPv6.
 - **IPv4 configuration** — per-interface DHCP plus strict boot-configured
   static address, prefix, gateway, and DNS state
 - **DNS resolver** — `getaddrinfo`-equivalent
@@ -272,7 +272,8 @@ The kernel shell exposes:
 - `dhcp` — kick the DHCP client
 - `route` — route table
 - `netscan` — local scan
-- `net <addr>` — quick reach test
+- `net <up|status|test|ipv6|nfs|print>` (admin) — `net test` is the
+  end-to-end check; to reach one address use `ping <addr>`
 
 See [Shell Commands](../reference/Shell-Commands.md) for the full list.
 
@@ -285,10 +286,12 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   synchronously before `VirtioInit` or `drivers::net::NetInit` may publish an
   interface, start an RX worker, or begin DHCP. It cannot move ahead of the
   scheduler because `tcp::Init` creates the timer task.
-- **RX** runs from the netif driver's IRQ tail via `NetStackInjectRx`,
-  which copies the frame and hands it to the protocol demux. ARP / IPv4
-  / IPv6 dispatch, TCP reassembly, and UDP delivery all complete in this
-  context, so no sleeping primitive may be taken on the RX path.
+- **RX:** each NIC driver has a kernel task that polls its RX ring and
+  calls `NetStackInjectRx`, which copies the frame and hands it to the
+  protocol demux. ARP / IPv4 / IPv6 dispatch, TCP reassembly, and UDP
+  delivery all run in that task, not in an interrupt. RX code still must
+  not sleep, as a rule, because it takes IRQ-save spinlocks and would
+  stall the ring.
 - **Socket syscalls** (`SYS_SOCKET_OP`) run in the calling process's
   context. Blocking ops (`kSockOpConnect`, `kSockOpAccept`,
   `kSockOpRecvfrom`, `kSockOpResolveA`) park the thread on a wait queue;
@@ -497,21 +500,18 @@ throughput display.
   the `connect` hook with the real error in the high word.
   `WSAAsyncSelect` / `FIONBIO` also put the socket in DLL-emulated
   non-blocking mode: `recv` / `send` / `accept` consult the poll
-  bitmask first and fail fast with `WSAEWOULDBLOCK` (GAP: wire-TCP
-  sockets have no FD_READ producer in `SocketPollEvents`, so a
-  non-blocking *wire* recv over-reports would-block; loopback +
-  UDP are exact). **IOCP overlapped socket readiness/completion
+  bitmask first and fail fast with `WSAEWOULDBLOCK` (readiness is exact
+  for wire TCP, loopback and UDP). **IOCP overlapped socket readiness/completion
   shipped** through `kernel/subsystems/win32/sock_iocp.{h,cpp}`;
   zero-copy `AcceptEx` / `TransmitFile` / RIO remain out of scope.
 - **TCP congestion control: CUBIC (Reno-floored) + full SACK
-  recovery + classic ECN; no BBR.** CUBIC (RFC 9438) is the
-  default CA with a NewReno floor and per-TCB kill switch; RFC 6675
-  SACK fast recovery and the RFC 3168 ECN data plane both route
-  reductions through the same CA hooks. BBR needs a pacer +
-  delivery-rate estimator and is deferred. AccECN (RFC 9768) is
-  deliberately omitted — classic ECN feedback only. See
-  [TCP State Machine](TCP-State-Machine.md#known-limits--gaps-v1)
-  for the full v1 GAP list.
+  recovery + ECN.** CUBIC (RFC 9438) is the default CA with a NewReno
+  floor and per-TCB kill switch; RFC 6675 SACK fast recovery and the ECN
+  data plane both route reductions through the same CA hooks. A BBR v1
+  state machine exists but cannot be selected and has no pacer; every
+  connection uses CUBIC. See the [Roadmap](../reference/Roadmap.md) and
+  [TCP State Machine](TCP-State-Machine.md#known-limits--gaps-v1) for the
+  v1 GAP list.
 - **No TCP Fast Open (RFC 7413).** Middlebox interference (~6%
   of paths drop SYN-data) plus disabled-by-default at major
   CDNs (Cloudflare, Fastly, Google Frontends) means the
@@ -533,10 +533,11 @@ throughput display.
 - **DNS resolves but TCP connect hangs** — confirm a route exists
   (`route`) and that no firewall Deny rule is shadowing the egress;
   `firewall log` lists recent denials with the matched rule index.
-- **HTTPS fails where HTTP works** — a non-browser TLS caller that never
-  installed a cert verifier skips chain validation (`tls_socket.cpp:174`);
-  cert-chain rejects for unsupported algorithms fail closed (see the TLS
-  Client Known Limits).
+- **HTTPS fails where HTTP works** — a handshake refused with "no cert
+  verifier installed" means the `tls_socket` caller did not call
+  `TlsSocketSetVerifier` first; only the browser installs one today, on
+  its first HTTPS use. Cert-chain rejects for unsupported algorithms fail
+  closed (see the TLS Client Known Limits).
 - **A socket reports readable but recv returns 0** — that is a peer FIN /
   `FD_CLOSE`; re-check `kSockOpPollEvents` (op 14) for the `FD_CLOSE` bit.
 
