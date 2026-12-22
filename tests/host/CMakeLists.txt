@@ -12391,3 +12391,4 @@ add_test(NAME guest_log_reading_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_
 add_host_test(login_cursor)
 target_compile_definitions(test_login_cursor PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(login_cursor security/login.cpp "void GuiRepaint" login_cursor_gui_repaint)
+add_test(NAME pointer_pictures_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-pointer-pictures-contract.py")

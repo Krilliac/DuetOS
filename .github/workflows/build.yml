@@ -1373,7 +1373,7 @@ jobs:
     #   usb-net-hotplug-smoke.sh: a usb-net adapter added after boot binds by
     #     itself and gets a lease; the e1000e still answers afterwards.
     #   usb-tablet-smoke.sh: absolute positions put the cursor tip within two
-    #     pixels of each point.
+    #     pixels of each point, and it stays there while the screen repaints.
     #   pcie-aer-smoke.sh: errors injected into an e1000e behind a root port
     #     are logged once per burst with the device and class, then cleared.
     # installer-uefi-boot-smoke.sh needs a kernel built with
@@ -1520,6 +1520,7 @@ jobs:
             build/x86_64-debug/mmio-restart-smoke.log
             ${{ runner.temp }}/smoke-work/**/*.log
             ${{ runner.temp }}/smoke-work/**/*.txt
+            ${{ runner.temp }}/smoke-work/**/*.png
           retention-days: 7
 
   installer-uefi-smoke:

@@ -301,7 +301,16 @@ at a screen edge, under the sensitivity setting or next to a second mouse;
 sensitivity does not apply to it. Coalescing keeps the last position.
 
 Host test: `test_hid_absolute_pointer`. `tools/test/usb-tablet-smoke.sh`
-measures the cursor on screen against several points (tolerance 2 pixels).
+finds the cursor's sprite on screen at several points (tolerance 2 pixels) and
+then checks that it stays there while the screen repaints by itself. On a
+failure it names what the guest did (crashed, stood still, cursor never came,
+never left, not drawn) and keeps two pictures beside its log.
+
+Every pass that composes a whole frame has to put the cursor into it with
+`CursorOverlayInCompose()` before `FramebufferEndCompose()`: `DesktopCompose`,
+the sign-in screen (`GuiRepaint`, host test `test_login_cursor`) and the
+secure screen. A frame without it takes the cursor off the screen until the
+mouse moves again.
 
 ## Compositor Routing
 

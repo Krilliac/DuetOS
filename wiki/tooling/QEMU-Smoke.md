@@ -40,6 +40,14 @@ that shares its line with other output fails as `malformed_completion`
 rather than `missing_completion` (pinned by
 `tools/test/test-serial-sentinel-line-atomicity-contract.py`).
 
+A script that reads the log **while the guest runs** sees lines that are still
+being written: COM1 is slow, and one kernel line is many writes. Waiting for a
+fixed string is safe; taking a value out of a line, or deciding by what a line
+lacks, is not until its newline is there. Shell scripts use `finished_line` and
+`finished_lines` from `tools/test/guest-log.sh`, Python ones match up to the
+`\n` (pinned by `tools/test/test-guest-log-reading-contract.py`, which runs the
+real scripts against a guest that stops inside the line).
+
 The profile jobs boot the hybrid ISO through GRUB + Multiboot2; none
 exercises the experimental direct `BOOTX64.EFI` loader. The separate
 `duetos-uefi-smoke` test boots `BOOTX64.EFI` under OVMF and checks every
