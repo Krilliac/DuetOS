@@ -704,7 +704,7 @@ void SendStandaloneRst(const NetInterfaceSnapshot& interface, const MacAddress& 
     else
     {
         seq = 0;
-        ack = peer_seq + 1;
+        ack = SeqAdd(peer_seq, 1);
         flags = kFlagRst | kFlagAck;
     }
     SendSegment(t, flags, seq, ack, nullptr, 0);
@@ -736,7 +736,7 @@ void SendStandaloneRstV6(const NetInterfaceSnapshot& interface, const MacAddress
     else
     {
         seq = 0;
-        ack = peer_seq + 1;
+        ack = SeqAdd(peer_seq, 1);
         flags = kFlagRst | kFlagAck;
     }
     SendSegment(t, flags, seq, ack, nullptr, 0);
@@ -853,7 +853,7 @@ void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
     {
         // How many bytes are still allowed by the receiver window
         // and the congestion window combined?
-        const u32 in_flight = t.snd_nxt - t.snd_una;
+        const u32 in_flight = SeqSub(t.snd_nxt, t.snd_una);
         const u32 wnd = EffectiveSendWindow(t, extra_cwnd);
         if (in_flight >= wnd)
             break;
@@ -895,7 +895,7 @@ void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
         t.sndbuf_tail = RingAdvance(t.sndbuf_tail, take, kSndBufBytes);
         t.sndbuf_count -= take;
         ++t.rtx_count;
-        t.snd_nxt += take;
+        t.snd_nxt = SeqAdd(t.snd_nxt, take);
         t.sws_override = false; // the override releases one segment; after it the normal test applies again
         if (!SendSegment(t, sb.flags, sb.seq, t.rcv_nxt, sb.data, sb.len))
             KLOG_DEBUG_V("net/tcp", "data segment transmit failed; left to retransmit timer", sb.seq);
@@ -907,10 +907,10 @@ void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
     // it also waits for one byte of peer window: with the window shut the
     // persist timer below probes until the peer reopens it, and with the
     // window full of in-flight data the ACKs for that data re-enter here.
-    if (t.tx_closed && t.sndbuf_count == 0 && (t.snd_nxt - t.snd_una) < t.snd_wnd)
+    if (t.tx_closed && t.sndbuf_count == 0 && SeqSub(t.snd_nxt, t.snd_una) < t.snd_wnd)
     {
         SendSegment(t, kFlagAck | kFlagFin, t.snd_nxt, t.rcv_nxt, nullptr, 0);
-        ++t.snd_nxt; // FIN consumes one
+        t.snd_nxt = SeqAdd(t.snd_nxt, 1); // FIN consumes one
         t.state = (t.state == State::Established) ? State::FinWait1 : State::LastAck;
         t.rtx_deadline = NowTicks() + t.rto_ticks;
     }
@@ -1204,7 +1204,7 @@ u32 ProcessAck(Tcb& t, u32 ack, bool has_timestamp, u32 tsecr, bool grow_cwnd = 
         SegmentBuf& sb = t.rtx_queue[i];
         if (sb.len == 0)
             continue;
-        const u32 end = sb.seq + sb.len;
+        const u32 end = SeqAdd(sb.seq, sb.len);
         if (AckInWindow(end, t.snd_una, ack))
         {
             // Fully acked.
@@ -1281,7 +1281,7 @@ u32 ProcessAck(Tcb& t, u32 ack, bool has_timestamp, u32 tsecr, bool grow_cwnd = 
                 else
                     interval_ticks = 1u;
                 t.bbr.last_delivery_ticks = ack_now;
-                const u32 inflight = t.snd_nxt - t.snd_una;
+                const u32 inflight = SeqSub(t.snd_nxt, t.snd_una);
                 const BbrRateSample rs{acked, interval_ticks, bbr_rtt_ticks, inflight, mss, t.sndbuf_count == 0, false};
                 t.cwnd = BbrOnAck(t.bbr, rs, t.cwnd, ack_now);
             }
@@ -1599,7 +1599,7 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
             t.peer_mac = peer_mac;
             AbsorbPeerSynOptions(t, po);
             t.irs = seq;
-            t.rcv_nxt = seq + 1;
+            t.rcv_nxt = SeqAdd(seq, 1);
             // RFC 9768 §3.1.2 Table 2 + RFC 3168 §6.1.1 fallback:
             //   - AccECN SYN-ACK (010/011/100/110) -> AccECN mode
             //   - Classic ECN SYN-ACK (001: ECE=1, CWR=0, AE=0) -> Classic ECN
@@ -1643,7 +1643,7 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
             t.peer_mac = peer_mac;
             AbsorbPeerSynOptions(t, po);
             t.irs = seq;
-            t.rcv_nxt = seq + 1;
+            t.rcv_nxt = SeqAdd(seq, 1);
             t.state = State::SynRcvd;
             SendSegment(t, kFlagSyn | kFlagAck, t.iss, t.rcv_nxt, nullptr, 0);
         }
@@ -1763,7 +1763,7 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
                 // than the data-phase r_cep counter.
                 if (!handshake_ack)
                 {
-                    const u32 newly_acked_bytes = u32(ack - t.snd_una);
+                    const u32 newly_acked_bytes = SeqSub(ack, t.snd_una);
                     const u32 mss = t.mss_send ? t.mss_send : 1u;
                     const u32 newly_acked_pkts = (newly_acked_bytes > 0u) ? ((newly_acked_bytes + mss - 1u) / mss) : 0u;
                     if (AccEcnOnRxAck(t.accecn, seg_ace, po.has_accecn, po.accecn_opt, newly_acked_pkts))
@@ -1961,12 +1961,12 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
     {
         // Only honour FIN if it's at rcv_nxt (in-order). Real stacks
         // queue out-of-order FINs too; v0 keeps it simple.
-        const u32 fin_seq = seq + payload_len;
+        const u32 fin_seq = SeqAdd(seq, payload_len);
         if (fin_seq == t.rcv_nxt)
         {
             t.peer_fin_seen = true;
             t.peer_fin_seq = fin_seq;
-            t.rcv_nxt = fin_seq + 1;
+            t.rcv_nxt = SeqAdd(fin_seq, 1);
             t.oo_count = 0; // anything held beyond the FIN is not part of the stream
             SignalTcb(t, t.read_wq);
             switch (t.state)
@@ -2106,11 +2106,11 @@ void HandleListenSyn(u32 listener_idx, const NetInterfaceSnapshot& interface, co
     // ML-02 (net-0): RFC 6528 keyed ISN — see GenIsn (tcp.cpp).
     child.iss = GenIsn(child.local_ip, child.local_port, child.peer_ip, child.peer_port);
     child.snd_una = child.iss;
-    child.snd_nxt = child.iss + 1;
+    child.snd_nxt = SeqAdd(child.iss, 1);
     child.snd_wl1 = peer_seq;
     child.snd_wl2 = 0;
     child.irs = peer_seq;
-    child.rcv_nxt = peer_seq + 1;
+    child.rcv_nxt = SeqAdd(peer_seq, 1);
     {
         constexpr u16 kMinPeerMss = 536;
         u16 clamped = (po.mss > 0 && po.mss < kDefaultMss) ? po.mss : kDefaultMss;
@@ -2214,11 +2214,11 @@ void HandleListenSynV6(u32 listener_idx, const NetInterfaceSnapshot& interface, 
     ++parent_after_alloc.syn_backlog_count;
     child.iss = GenIsnV6(child.local_ip6, child.local_port, child.remote_ip6, child.peer_port);
     child.snd_una = child.iss;
-    child.snd_nxt = child.iss + 1;
+    child.snd_nxt = SeqAdd(child.iss, 1);
     child.snd_wl1 = peer_seq;
     child.snd_wl2 = 0;
     child.irs = peer_seq;
-    child.rcv_nxt = peer_seq + 1;
+    child.rcv_nxt = SeqAdd(peer_seq, 1);
     {
         constexpr u16 kMinPeerMss = 536;
         u16 clamped = (po.mss > 0 && po.mss < kDefaultMssV6) ? po.mss : static_cast<u16>(kDefaultMssV6);

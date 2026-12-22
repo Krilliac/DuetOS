@@ -38,7 +38,7 @@ void RetransmitFirstUnacked(Tcb& t)
     {
         if (t.rtx_queue[i].len == 0)
             continue;
-        const u32 off = t.rtx_queue[i].seq - t.snd_una;
+        const u32 off = SeqSub(t.rtx_queue[i].seq, t.snd_una);
         if (off < best)
         {
             best = off;
@@ -66,7 +66,7 @@ void RetransmitFirstUnacked(Tcb& t)
     }
     else
     {
-        t.ssthresh = (t.snd_nxt - t.snd_una) / 2;
+        t.ssthresh = SeqSub(t.snd_nxt, t.snd_una) / 2;
         if (t.ssthresh < 2u * t.mss_send)
             t.ssthresh = 2u * t.mss_send;
     }
@@ -155,7 +155,7 @@ void TimerTick()
             t.rto_ticks = t.rto_ticks * 2;
             if (t.rto_ticks > MsToTicks(kMaxRtoMs))
                 t.rto_ticks = MsToTicks(kMaxRtoMs);
-            SendSegment(t, kFlagAck | kFlagFin, t.snd_nxt - 1, t.rcv_nxt, nullptr, 0);
+            SendSegment(t, kFlagAck | kFlagFin, SeqSub(t.snd_nxt, 1), t.rcv_nxt, nullptr, 0);
             ++g_stats.retrans;
             t.rtx_deadline = now + t.rto_ticks;
         }
@@ -210,7 +210,7 @@ void TimerTick()
         {
             // Empty ACK at the stale sequence snd_una - 1: unacceptable to the peer, which MUST answer with an ACK
             // (RFC 9293 3.10.7.4).
-            SendSegment(t, kFlagAck, t.snd_una - 1, t.rcv_nxt, nullptr, 0);
+            SendSegment(t, kFlagAck, SeqSub(t.snd_una, 1), t.rcv_nxt, nullptr, 0);
             ++g_stats.keepalive_probes;
             ++t.keepalive_unanswered;
             t.keepalive_deadline = now + MsToTicks(kKeepAliveIntervalMs);
@@ -262,7 +262,7 @@ void TimerTick()
                 }
                 ++t.retries;
             }
-            SendSegment(t, kFlagAck, t.snd_una - 1, t.rcv_nxt, nullptr, 0);
+            SendSegment(t, kFlagAck, SeqSub(t.snd_una, 1), t.rcv_nxt, nullptr, 0);
             ++g_stats.persist_probes;
             t.persist_backoff_ticks = t.persist_backoff_ticks ? (t.persist_backoff_ticks * 2) : t.rto_ticks;
             if (t.persist_backoff_ticks > MsToTicks(kMaxRtoMs))

@@ -755,7 +755,7 @@ TcbId Connect(u32 iface_index, Ipv4Address dst_ip, u16 dst_port, u16 local_port)
     // ML-02 (net-0): RFC 6528 keyed ISN — see GenIsn.
     t.iss = GenIsn(t.local_ip, t.local_port, t.peer_ip, t.peer_port);
     t.snd_una = t.iss;
-    t.snd_nxt = t.iss + 1;   // SYN consumes one
+    t.snd_nxt = SeqAdd(t.iss, 1);   // SYN consumes one
     t.ecn_react_seq = t.iss; // ECE reactions armed from the first byte
     t.rcv_wnd = kRcvBufBytes;
     t.mss_send = kDefaultMss;
@@ -1165,8 +1165,8 @@ PollTokens PollTokensRead(TcbId id)
     if (t->is_listener)
         return {t->backlog_arrivals, 0, false};
     // Stream positions: received up to / read up to, and sent up to / queued up to.
-    return {(u64(t->rcv_nxt) << 32) | u32(t->rcv_nxt - t->rcvbuf_count),
-            (u64(t->snd_nxt) << 32) | u32(t->snd_nxt + t->sndbuf_count), t->peer_fin_seen || t->state == State::Closed};
+    return {(u64(t->rcv_nxt) << 32) | SeqSub(t->rcv_nxt, t->rcvbuf_count),
+            (u64(t->snd_nxt) << 32) | SeqAdd(t->snd_nxt, t->sndbuf_count), t->peer_fin_seen || t->state == State::Closed};
 }
 
 bool GetLocalEndpoint(TcbId id, Ipv4Address* out_ip, u16* out_port)
@@ -1409,7 +1409,7 @@ TcbId ConnectV6(u32 iface_index, const Ipv6Address& dst_ip6, u16 dst_port, u16 l
     t.refs = 1;
     t.iss = GenIsnV6(t.local_ip6, t.local_port, t.remote_ip6, t.peer_port);
     t.snd_una = t.iss;
-    t.snd_nxt = t.iss + 1;
+    t.snd_nxt = SeqAdd(t.iss, 1);
     t.ecn_react_seq = t.iss;
     t.rcv_wnd = kRcvBufBytes;
     t.mss_send = kDefaultMssV6;
