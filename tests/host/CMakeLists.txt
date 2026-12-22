@@ -14174,3 +14174,20 @@ target_sources(test_serial_input_interrupt PRIVATE
 add_host_test(shell_bench_disk)
 target_compile_definitions(test_shell_bench_disk PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_shell_bench_disk PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_bench_disk.cpp")
+# n-rv-cat: Ctrl+C on the left of a pipe ends the whole pipe, with builtins and with external programs.
+add_host_test(shell_pipeline_interrupt)
+target_compile_definitions(test_shell_pipeline_interrupt PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_shell_pipeline_interrupt PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_pipe.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_interrupt.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_capture.cpp"
+)
+fuvm_extract_span(shell_pipeline_interrupt shell/shell_dispatch.cpp "constexpr u32 kMaxPipelineStages = 8;" "char capture_buf[duetos::fs::kTmpFsContentMax];\n};" spi_scratch)
+host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "u32 Tokenize" spi_tokenize)
+host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void ExpandStageAlias" spi_expand_alias)
+host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void FormatShellLastExit" spi_format_exit)
+host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "u32 SplitPipelineStages" spi_split)
+host_kernel_function_optional(shell_pipeline_interrupt shell/shell_dispatch.cpp "void KillPipelineChildren" spi_kill_children)
+host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "bool DrainPipeToBufferOrConsole" spi_drain)
+host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void WaitForPipelineChildren" spi_wait)
+host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void ExecuteMultiAbiPipeline" spi_execute)
