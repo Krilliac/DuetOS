@@ -1243,6 +1243,59 @@ void TestAttRequestsAreAnswered()
     BtHostDetach(t.Make());
 }
 
+// The peripheral asks for its power-saving link settings (L2CAP code 0x12).
+void TestConnectionParameterUpdate()
+{
+    FakeTransport t;
+    const u8 bd[6] = {0x47u, 0x42u, 0x43u, 0x44u, 0x45u, 0x46u};
+    const LeAddress peer{0u, {0x37u, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u}};
+    constexpr u16 kOpConnUpdate = HciOpcode(kOgfLeController, 0x0013u);
+    const u16 h = 0x004Cu;
+    EXPECT_TRUE(BtHostAttach(t.Make()));
+    t.AckQueuedCommands(bd);
+    EmitConnectionComplete(t, 0x00u, h, peer);
+    usize cursor = 0u;
+    auto ask = [&](const std::vector<u8>& req)
+    {
+        (void)ExtractPdus(t, &cursor, kL2capCidLeSignaling);
+        t.EmitL2cap(h, kL2capCidLeSignaling, req);
+        const auto got = ExtractPdus(t, &cursor, kL2capCidLeSignaling, h);
+        return got.size() == 1u ? got[0] : std::vector<u8>{};
+    };
+    const std::vector<u8> accepted = {0x13u, 0x01u, 0x02u, 0x00u, 0x00u, 0x00u};
+    const std::vector<u8> refused = {0x13u, 0x01u, 0x02u, 0x00u, 0x01u, 0x00u};
+    // interval 9..12, latency 20, timeout 300
+    const std::vector<u8> good = {0x12u, 0x01u, 0x08u, 0x00u, 0x09u, 0x00u, 0x0Cu, 0x00u, 0x14u, 0x00u, 0x2Cu, 0x01u};
+
+    // 24..40, latency 30, timeout 300: 3000 ms is not above 31 * 50 ms * 2.
+    EXPECT_TRUE(ask({0x12u, 0x01u, 0x08u, 0x00u, 0x18u, 0x00u, 0x28u, 0x00u, 0x1Eu, 0x00u, 0x2Cu, 0x01u}) == refused);
+    // min above max; interval below 7.5 ms; latency above 499.
+    EXPECT_TRUE(ask({0x12u, 0x01u, 0x08u, 0x00u, 0x0Cu, 0x00u, 0x09u, 0x00u, 0x00u, 0x00u, 0x2Cu, 0x01u}) == refused);
+    EXPECT_TRUE(ask({0x12u, 0x01u, 0x08u, 0x00u, 0x05u, 0x00u, 0x09u, 0x00u, 0x00u, 0x00u, 0x2Cu, 0x01u}) == refused);
+    EXPECT_TRUE(ask({0x12u, 0x01u, 0x08u, 0x00u, 0x06u, 0x00u, 0x06u, 0x00u, 0xF4u, 0x01u, 0x80u, 0x0Cu}) == refused);
+    t.AckQueuedCommands(bd);
+    EXPECT_TRUE(CmdsWithOpcode(t, kOpConnUpdate).empty());
+
+    EXPECT_TRUE(ask(good) == accepted);
+    t.AckQueuedCommands(bd);
+    auto upd = CmdsWithOpcode(t, kOpConnUpdate);
+    EXPECT_EQ(upd.size(), static_cast<usize>(1u));
+    const std::vector<u8> want = {0x13u, 0x20u, 0x0Eu, 0x4Cu, 0x00u, 0x09u, 0x00u, 0x0Cu, 0x00u,
+                                  0x14u, 0x00u, 0x2Cu, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u};
+    EXPECT_TRUE(!upd.empty() && upd[0] == want);
+
+    // One update at a time, so a peer cannot fill the command queue.
+    EXPECT_TRUE(ask(good) == refused);
+    t.EmitEvent({kEvtLeMetaEvent, 10u, kLeSubEvtConnectionUpdateComplete, 0x00u, 0x4Cu, 0x00u, 0x0Cu, 0x00u, 0x14u,
+                 0x00u, 0x2Cu, 0x01u});
+    EXPECT_TRUE(ask(good) == accepted);
+    // The controller refuses the command: the next request is not locked out.
+    t.AckQueuedCommands(bd);
+    EmitCommandStatus(t, 0x1Au, kOpConnUpdate);
+    EXPECT_TRUE(ask(good) == accepted);
+    BtHostDetach(t.Make());
+}
+
 } // namespace
 
 int main()
@@ -1257,6 +1310,7 @@ int main()
     TestForgetAllowsPairingAgain();
     TestDiscoveryListsNearbyDevices();
     TestAttRequestsAreAnswered();
+    TestConnectionParameterUpdate();
     TestConcurrentAttachDetachAndEventsTsan();
     return ::duetos_host_test::finish_main("bt_host_security");
 }
