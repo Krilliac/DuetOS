@@ -1200,6 +1200,11 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   `RegEnumKeyExA/W`, `RegEnumValueA/W`, `RegQueryInfoKeyA/W`,
   `RegCreateKeyExA/W`, `RegDeleteKeyW`, `RegDeleteValueW`,
   `RegFlushKey`, `RegSaveKeyW`, `RegLoadKeyW`
+- Wide key and value names (advapi32 and advapi32_32) must be 7-bit
+  and fit the buffer: otherwise open / query / delete-value return
+  `ERROR_FILE_NOT_FOUND` and create / set / delete-key return
+  `ERROR_INVALID_PARAMETER`. Nothing is masked or cut, so a name never
+  reaches a different key or value.
 - `RegGetValueW` — open + query + `RRF_RT_*` type check in one
   call, and it delivers the three guarantees `RegQueryValueExW`
   does not: an empty `lpSubKey` queries the key itself, returned

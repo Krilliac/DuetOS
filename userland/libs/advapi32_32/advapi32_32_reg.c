@@ -437,18 +437,15 @@ static LSTATUS reg_status_to_win32(int raw)
 
 /* Flatten UTF-16 into a bounded ASCII buffer; non-ASCII code units
  * become '?'. Always NUL-terminates. */
-static void reg_w_to_a(const wchar_t16* src, char* dst, unsigned cap)
+/* Class strings only: a class is not a name, so '?' substitution is harmless. Names
+ * go through reg_w_to_a_strict. */
+static void reg_class_to_a(const wchar_t16* src, char* dst, unsigned cap)
 {
     unsigned i = 0;
-    if (cap == 0)
-        return;
-    if (src)
+    for (; i + 1 < cap && src[i] != 0; ++i)
     {
-        for (; i + 1 < cap && src[i] != 0; ++i)
-        {
-            const wchar_t16 c = src[i];
-            dst[i] = (c > 0 && c < 0x7F) ? (char)c : '?';
-        }
+        const wchar_t16 c = src[i];
+        dst[i] = (c > 0 && c < 0x7F) ? (char)c : '?';
     }
     dst[i] = '\0';
 }
@@ -567,7 +564,12 @@ __declspec(dllexport) LONG __stdcall RegOpenKeyExW(HKEY key, const wchar_t16* su
                                                    HKEY* out)
 {
     char path[REG_PATH_MAX];
-    reg_w_to_a(subkey, path, sizeof(path));
+    if (!reg_w_to_a_strict(subkey, path, sizeof(path)))
+    {
+        if (out)
+            *out = (HKEY)0;
+        return (LONG)ERROR_FILE_NOT_FOUND;
+    }
     return RegOpenKeyExA(key, path, opts, access, out);
 }
 
@@ -652,7 +654,8 @@ __declspec(dllexport) LONG __stdcall RegQueryValueExW(HKEY key, const wchar_t16*
 {
     (void)reserved;
     char aname[REG_NAME_MAX];
-    reg_w_to_a(name, aname, sizeof(aname));
+    if (!reg_w_to_a_strict(name, aname, sizeof(aname)))
+        return (LONG)ERROR_FILE_NOT_FOUND;
 
     /* Stage through a narrow buffer: the kernel's payloads are ASCII
      * (see the file header), so a text value has to be widened before
@@ -822,12 +825,17 @@ __declspec(dllexport) LONG __stdcall RegGetValueW(HKEY key, const wchar_t16* sub
     char path[REG_PATH_MAX];
     char aname[REG_NAME_MAX];
     const char* sub_a = (const char*)0;
+    int ok = 1;
     if (subkey && subkey[0])
     {
-        reg_w_to_a(subkey, path, sizeof(path));
+        ok = reg_w_to_a_strict(subkey, path, sizeof(path));
         sub_a = path;
     }
-    reg_w_to_a(value, aname, sizeof(aname));
+    if (!ok || !reg_w_to_a_strict(value, aname, sizeof(aname)))
+    {
+        reg_zero_on_fail(flags, data, cb);
+        return (LONG)ERROR_FILE_NOT_FOUND;
+    }
     return reg_get_value_common(key, sub_a, aname, flags, type, data, cb, 1);
 }
 
@@ -893,7 +901,8 @@ __declspec(dllexport) LONG __stdcall RegDeleteValueA(HKEY key, const char* name)
 __declspec(dllexport) LONG __stdcall RegDeleteValueW(HKEY key, const wchar_t16* name)
 {
     char aname[REG_NAME_MAX];
-    reg_w_to_a(name, aname, sizeof(aname));
+    if (!reg_w_to_a_strict(name, aname, sizeof(aname)))
+        return (LONG)ERROR_FILE_NOT_FOUND;
     return RegDeleteValueA(key, aname);
 }
 
@@ -974,10 +983,15 @@ __declspec(dllexport) LONG __stdcall RegCreateKeyExW(HKEY key, const wchar_t16* 
                                                      DWORD opts, DWORD access, void* sa, HKEY* out, DWORD* disp)
 {
     char path[REG_PATH_MAX];
-    reg_w_to_a(subkey, path, sizeof(path));
+    if (!reg_w_to_a_strict(subkey, path, sizeof(path)))
+    {
+        if (out)
+            *out = (HKEY)0;
+        return (LONG)ERROR_INVALID_PARAMETER;
+    }
     char cls_a[REG_CLASS_MAX];
     if (cls)
-        reg_w_to_a(cls, cls_a, sizeof(cls_a));
+        reg_class_to_a(cls, cls_a, sizeof(cls_a));
     return RegCreateKeyExA(key, path, reserved, cls ? cls_a : 0, opts, access, sa, out, disp);
 }
 
@@ -1009,7 +1023,8 @@ __declspec(dllexport) LONG __stdcall RegDeleteKeyA(HKEY key, const char* subkey)
 __declspec(dllexport) LONG __stdcall RegDeleteKeyW(HKEY key, const wchar_t16* subkey)
 {
     char path[REG_PATH_MAX];
-    reg_w_to_a(subkey, path, sizeof(path));
+    if (!reg_w_to_a_strict(subkey, path, sizeof(path)))
+        return (LONG)ERROR_INVALID_PARAMETER;
     return RegDeleteKeyA(key, path);
 }
 
