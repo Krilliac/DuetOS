@@ -925,16 +925,21 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
     }
 }
 
+// The live screen is a target for in-kernel owners only: a program's pixels
+// reach it through its windows, never past the compositor.
 bool ResolveShaderRasterTarget(const RasterState& st, u32* w, u32* h, u8** backing_out, u32* format_out,
                                bool* scanout_out)
 {
+    const u64 caller = CurrentOwnerPid();
     if (st.rt_image != 0)
     {
         ImageRecord img{};
-        if (!SnapshotImageRecord(st.rt_image, CurrentOwnerPid(), &img))
+        if (!SnapshotImageRecord(st.rt_image, caller, &img))
             return false;
         if ((img.flags & kImageScanoutBacked) != 0u)
         {
+            if (caller != 0)
+                return false;
             *w = img.extent.width;
             *h = img.extent.height;
             *backing_out = nullptr;
@@ -951,7 +956,7 @@ bool ResolveShaderRasterTarget(const RasterState& st, u32* w, u32* h, u8** backi
         *scanout_out = false;
         return *w > 0 && *h > 0;
     }
-    if (st.fb_w > 0 && st.fb_h > 0)
+    if (caller == 0 && st.fb_w > 0 && st.fb_h > 0)
     {
         *w = st.fb_w;
         *h = st.fb_h;

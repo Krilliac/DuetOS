@@ -3660,6 +3660,9 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid)
     RasterState st{};
     st.topology = 3;      // TriangleList
     st.depth_compare = 1; // Less default unless overridden by SetDepthCompareOp
+    // Only an in-kernel owner may draw without a bound image, which means to
+    // the live screen. A program's replay never learns the screen's extent.
+    if (owner_pid == 0)
     {
         const auto di = drivers::video::Query();
         if (di.available)

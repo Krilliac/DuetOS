@@ -663,17 +663,21 @@ bool FetchIndex(const RasterState& st, u32 index_pos, u32& out)
 }
 
 // Resolve the bound render-target image into a RasterTarget.
-// Scanout-backed images paint the live framebuffer. Non-scanout
+// Scanout-backed images paint the live framebuffer and are refused
+// unless the owner is the kernel (pid 0). Non-scanout
 // images paint their host-visible backing in any recognised
 // format (`0..kVkFormatMaxRecognised`) via the canonical
 // pack/unpack helpers.
 bool ResolveRenderTarget(const RasterState& st, RasterTarget& out)
 {
+    const u64 caller = CurrentOwnerPid();
     ImageRecord img{};
-    if (!SnapshotImageRecord(st.rt_image, CurrentOwnerPid(), &img))
+    if (!SnapshotImageRecord(st.rt_image, caller, &img))
         return false;
     if ((img.flags & kImageScanoutBacked) != 0u)
     {
+        if (caller != 0)
+            return false;
         out.scanout = true;
         out.base = nullptr;
         out.w = img.extent.width;
