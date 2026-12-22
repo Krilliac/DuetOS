@@ -106,13 +106,13 @@ void TestControllerNames()
 // An AMD laptop: static resources, integer _CID, a memory-mapped controller.
 void TestAmdTouchpad()
 {
-    const auto build = [](const char* controller_id)
+    const auto build = [](const char* controller_id, u32 base = 0xFEDC5000u)
     {
         g_objects.clear();
         Add("\\_SB_", AmlObjectKind::Scope);
         AddDevice("\\_SB_.I2CD");
         AddName("\\_SB_.I2CD._HID", Str(controller_id));
-        AddName("\\_SB_.I2CD._CRS", Buf(Cat({ExtInterrupt(6), Memory32Fixed(0xFEDC5000u, 0x1000u), EndTag()})));
+        AddName("\\_SB_.I2CD._CRS", Buf(Cat({ExtInterrupt(6), Memory32Fixed(base, 0x1000u), EndTag()})));
         AddDevice("\\_SB_.I2CD.TPDD");
         AddName("\\_SB_.I2CD.TPDD._HID", Str("ELAN0650"));
         AddName("\\_SB_.I2CD.TPDD._CID", Int(kPnp0C50));
@@ -128,6 +128,10 @@ void TestAmdTouchpad()
     EXPECT_TRUE(d[0].controller.site == I2cControllerSite::Mmio);
     EXPECT_EQ(d[0].controller.mmio_base, 0xFEDC5000u);
     EXPECT_EQ(d[0].controller.mmio_size, 0x1000u);
+    // The driver maps whole pages, so a base inside one is refused here, where
+    // the log can name the reason.
+    build("AMDI0010", 0xFEDC5100u);
+    EXPECT_EQ(I2cHidFindAcpiDevices(d, 4), 0u);
     // This one shares its bus with the security processor.
     build("AMDI0019");
     EXPECT_EQ(I2cHidFindAcpiDevices(d, 4), 0u);

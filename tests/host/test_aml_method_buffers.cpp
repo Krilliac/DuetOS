@@ -130,6 +130,50 @@ void TestFieldOnADeviceLevelTemplate()
     EXPECT_EQ(out.bytes[16], 0x2Cu);
 }
 
+// ToString(Source, Length, Result): three operands, and Length limits the copy.
+void TestToString()
+{
+    const Bytes ones{0xFF};
+    const Bytes local0{0x60};
+    const Bytes no_target{0x00};
+    const auto to_string = [](const Bytes& source, const Bytes& length, const Bytes& target)
+    { return Cat({{0x9C}, source, length, target}); };
+    const Bytes text = Buf({'A', 'B', 'C', 'D', 'E', 0x00, 'F'});
+    struct Case
+    {
+        Bytes body;
+        const char* want;
+    };
+    const Case cases[] = {
+        {Return(to_string(text, Int(3), no_target)), "ABC"},
+        {Return(to_string(text, ones, no_target)), "ABCDE"}, // Ones: up to the NUL
+        {Return(to_string(text, Int(0x40), no_target)), "ABCDE"},
+        {Return(to_string(text, Int(0), no_target)), ""},
+        {Return(to_string(Str("PNP0C50"), Int(3), no_target)), "PNP"},
+        {Cat({to_string(text, Int(2), local0), Return(local0)}), "AB"},
+        // Longer than a value holds: cut, and still terminated.
+        {Return(to_string(Buf(Bytes(300, 'x')), ones, no_target)), nullptr},
+    };
+    for (const Case& c : cases)
+    {
+        AddPad();
+        AddMethod("\\_SB_.PCI0.I2C1.TPD0.TSTR", 0, c.body);
+        AmlValue out;
+        EXPECT_TRUE(AmlEvaluate("\\_SB_.PCI0.I2C1.TPD0.TSTR", nullptr, 0, &out).has_value());
+        EXPECT_TRUE(out.type == AmlType::String);
+        if (c.want != nullptr)
+        {
+            EXPECT_EQ(static_cast<usize>(out.len), std::strlen(c.want));
+            EXPECT_STREQ(reinterpret_cast<const char*>(out.bytes), c.want);
+        }
+        else
+        {
+            EXPECT_EQ(out.len, kAmlBufCap - 1u);
+            EXPECT_EQ(out.bytes[kAmlBufCap - 1u], 0u);
+        }
+    }
+}
+
 void TestMalformedShapesFailClosed()
 {
     AddPad();
@@ -172,6 +216,7 @@ int main()
     TestDsmSwitchAndUuidCompare();
     TestCrsBuiltInsideAMethod();
     TestFieldOnADeviceLevelTemplate();
+    TestToString();
     TestMalformedShapesFailClosed();
     return ::duetos_host_test::finish_main("test_aml_method_buffers");
 }
