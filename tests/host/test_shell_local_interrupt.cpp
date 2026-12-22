@@ -111,6 +111,7 @@ u64 g_reset_done = 0;
 u8 g_scan_again = 0;
 SakFilter g_sak{};
 bool g_inject_served_last = false;
+#include "sli_current_modifiers.inc"
 #include "sli_held.inc"
 
 // What IrqHandler does with a byte it read from the 8042.
@@ -129,7 +130,6 @@ void Ps2Irq(std::initializer_list<u8> bytes)
 #include "sli_ps2_read.inc"
 namespace
 {
-#include "sli_current_modifiers.inc"
 #include "sli_delete_modifiers.inc"
 #include "sli_translate_ext.inc"
 #include "sli_translate_fkey.inc"

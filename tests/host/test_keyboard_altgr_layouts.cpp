@@ -64,6 +64,7 @@ bool g_unread_pending = false;
 #include "altgr_ahead.inc"
 #include "altgr_ring.inc"
 #include "altgr_ring_pop.inc"
+#include "altgr_current_modifiers.inc"
 #include "altgr_held.inc"
 
 bool InjectRingPop(KeyEvent*)
@@ -91,7 +92,6 @@ void KeyboardInjectEvent(const KeyEvent&) {}
 
 namespace
 {
-#include "altgr_current_modifiers.inc"
 #include "altgr_delete_modifiers.inc"
 #include "altgr_translate_ext.inc"
 #include "altgr_translate_fkey.inc"

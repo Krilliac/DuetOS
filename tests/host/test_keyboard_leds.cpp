@@ -127,6 +127,7 @@ u64 g_reset_done = 0;
 u8 g_scan_again = 0;
 SakFilter g_sak{};
 bool g_inject_served_last = false;
+#include "leds_current_modifiers.inc"
 #include "leds_held.inc"
 KeyEvent g_unread_event{};
 bool g_unread_pending = false;
@@ -175,7 +176,6 @@ void KeyboardInjectEvent(const KeyEvent& ev)
 
 namespace
 {
-#include "leds_current_modifiers.inc"
 #include "leds_delete_modifiers.inc"
 #include "leds_translate_ext.inc"
 #include "leds_translate_fkey.inc"
