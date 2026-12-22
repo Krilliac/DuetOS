@@ -383,14 +383,19 @@ void FinishPipeFree(u8* buf)
         FreePipeBuf(buf);
 }
 
+PipeMark MarkLocked(const Pipe& p)
+{
+    return {.drops = p.drops, .end = p.taken + p.count};
+}
+
 struct PipePin
 {
     u32 idx;
     u32 session;
-    u64 drops; // the pipe's `drops` when the call started; see CutOff
+    PipeMark start; // when the call started: now, or `since`; see CutOff
     Pipe* pipe;
 
-    explicit PipePin(u32 value) : idx(0), session(0), drops(0), pipe(nullptr)
+    explicit PipePin(u32 value, const PipeMark* since = nullptr) : idx(0), session(0), start(), pipe(nullptr)
     {
         if (!DecodeIndex(value, &idx, &session))
             return;
@@ -399,7 +404,7 @@ struct PipePin
         if (p.in_use && !p.closing && p.pins != ~0U)
         {
             ++p.pins;
-            drops = p.drops;
+            start = since != nullptr ? *since : MarkLocked(p);
             pipe = &p;
         }
     }
@@ -429,7 +434,7 @@ struct PipePin
 // session of its own to compare: only `drops` tells there. Caller holds g_pipe_lock.
 bool CutOff(const Pipe& p, const PipePin& pin)
 {
-    return p.drops != pin.drops || SessionEnded(p, pin.session);
+    return p.drops != pin.start.drops || SessionEnded(p, pin.session);
 }
 
 bool PipeWaitCancellable(WaitQueue* wq, const u64* sequence, u64 observed_sequence)
@@ -888,7 +893,7 @@ void PipeReadFinish(const PipePin& pin, u64 n, bool commit)
 {
     Pipe& p = *pin.pipe;
     auto flags = LockAcquire(g_pipe_lock);
-    if (p.drops != pin.drops)
+    if (p.drops != pin.start.drops)
     {
         LockRelease(g_pipe_lock, flags);
         return;
@@ -905,11 +910,11 @@ void PipeReadFinish(const PipePin& pin, u64 n, bool commit)
     LockRelease(g_pipe_lock, flags);
 }
 
-i64 PipeReadKernelImpl(u32 idx, u8* dst, u64 len, bool nonblocking)
+i64 PipeReadKernelImpl(u32 idx, u8* dst, u64 len, bool nonblocking, const PipeMark* since = nullptr)
 {
     if (len == 0 || dst == nullptr)
         return 0;
-    PipePin pin(idx);
+    PipePin pin(idx, since);
     if (!pin)
         return 0;
     return PipeReadTake(pin, dst, len, nonblocking, PipeReadMode::Consume);
@@ -955,13 +960,13 @@ i64 PipeWritePut(const PipePin& pin, const u8* src, u64 len, bool nonblocking)
     }
 }
 
-i64 PipeWriteKernelImpl(u32 idx, const u8* src, u64 len, bool nonblocking)
+i64 PipeWriteKernelImpl(u32 idx, const u8* src, u64 len, bool nonblocking, const PipeMark* since = nullptr)
 {
     u32 slot = 0;
     u32 session = 0;
     if (!DecodeIndex(idx, &slot, &session) || len == 0 || src == nullptr)
         return 0;
-    PipePin pin(idx);
+    PipePin pin(idx, since);
     if (!pin)
         return kEpipe;
     return PipeWritePut(pin, src, len, nonblocking);
@@ -1033,6 +1038,11 @@ i64 PipeReadKernel(u32 idx, u8* dst, u64 len)
     return PipeReadKernelImpl(idx, dst, len, false);
 }
 
+i64 PipeReadKernel(u32 idx, u8* dst, u64 len, const PipeMark& since)
+{
+    return PipeReadKernelImpl(idx, dst, len, false, &since);
+}
+
 i64 PipeTryReadKernel(u32 idx, u8* dst, u64 len)
 {
     return PipeReadKernelImpl(idx, dst, len, true);
@@ -1078,21 +1088,40 @@ i64 PipeWriteKernel(u32 idx, const u8* src, u64 len)
     return PipeWriteKernelImpl(idx, src, len, false);
 }
 
+i64 PipeWriteKernel(u32 idx, const u8* src, u64 len, const PipeMark& since)
+{
+    return PipeWriteKernelImpl(idx, src, len, false, &since);
+}
+
 i64 PipeTryWriteKernel(u32 idx, const u8* src, u64 len)
 {
     return PipeWriteKernelImpl(idx, src, len, true);
 }
 
-i64 PipeFlush(u32 idx)
+PipeMark PipeMarkNow(u32 idx)
 {
-    PipePin pin(idx);
+    u32 slot = 0;
+    u32 session = 0;
+    if (!DecodeIndex(idx, &slot, &session))
+        return {};
+    PipeLockGuard guard(g_pipe_lock);
+    return MarkLocked(g_pipe_pool[slot]);
+}
+
+namespace
+{
+
+i64 PipeFlushImpl(u32 idx, const PipeMark* since)
+{
+    PipePin pin(idx, since);
     if (!pin)
         return kEpipe;
     Pipe& p = *pin.pipe;
     auto flags = LockAcquire(g_pipe_lock);
-    // What is in the ring now has to go; later writes are not waited for.
-    const u64 target = p.taken + p.count;
-    const u64 drops = p.drops;
+    // What is in the ring now has to go; later writes are not waited for. When
+    // a disconnect came first, only the mark still says what was there.
+    const u64 drops = pin.start.drops;
+    const u64 target = p.drops == drops ? MarkLocked(p).end : pin.start.end;
     // The disconnect threw away what a client had written and not flushed.
     i64 result = SessionEnded(p, pin.session) ? kEpipe : 0;
     while (result == 0)
@@ -1126,6 +1155,18 @@ i64 PipeFlush(u32 idx)
     }
     LockRelease(g_pipe_lock, flags);
     return result;
+}
+
+} // namespace
+
+i64 PipeFlush(u32 idx)
+{
+    return PipeFlushImpl(idx, nullptr);
+}
+
+i64 PipeFlush(u32 idx, const PipeMark& since)
+{
+    return PipeFlushImpl(idx, &since);
 }
 
 bool PipePeek(u32 idx, bool write_end, u8* dst, u32 cap, PipeEndState* out)

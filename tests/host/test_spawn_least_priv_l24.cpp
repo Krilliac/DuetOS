@@ -175,7 +175,7 @@ void TestSysFileWriteDynamicCapPolicy()
 
     // Verify syscall handler and routing implementation wire the dynamic check.
     const std::string file_sys = ReadRepoFile("kernel/subsystems/win32/file_syscall.cpp");
-    EXPECT_TRUE(file_sys.find("fs::routing::WriteForProcessSyscall(proc, handle, stage, cap_bytes)") !=
+    EXPECT_TRUE(file_sys.find("fs::routing::WriteForProcessSyscall(proc, handle, stage, cap_bytes, start)") !=
                 std::string::npos);
     const std::string route = ReadRepoFile("kernel/fs/file_route.cpp");
     EXPECT_TRUE(route.find("FileWriteKindRequiresFsWriteCap(h.kind)") != std::string::npos);

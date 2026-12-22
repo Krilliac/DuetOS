@@ -636,8 +636,10 @@ bool IsLiveFileKind(::duetos::core::Process::FsBackingKind kind)
 class HandleOperation final
 {
   public:
-    HandleOperation(::duetos::core::Process* process, u64 handle)
-        : m_guard(process, handle), m_process(process), m_valid(false), m_pipe_retained(false)
+    // `start` is for a caller that has waited already: PipeCallStart from before.
+    HandleOperation(::duetos::core::Process* process, u64 handle, const ::duetos::ipc::PipeMark* start = nullptr)
+        : m_pipe_start(start != nullptr ? *start : PipeCallStart(process, handle)), m_guard(process, handle),
+          m_process(process), m_valid(false), m_pipe_retained(false)
     {
         if (!m_guard.IsValid())
             return;
@@ -677,6 +679,7 @@ class HandleOperation final
 
     [[nodiscard]] bool IsValid() const { return m_valid; }
     [[nodiscard]] const ::duetos::core::Process::Win32FileHandle& Snapshot() const { return m_snapshot; }
+    [[nodiscard]] const ::duetos::ipc::PipeMark& PipeStart() const { return m_pipe_start; }
 
     // Positional (READ_AT / WRITE_AT) transfer: the I/O runs at a caller
     // offset and CommitMutable must leave the shared cursor alone (it still
@@ -723,6 +726,7 @@ class HandleOperation final
     }
 
   private:
+    ::duetos::ipc::PipeMark m_pipe_start; // before m_guard, whose constructor can wait
     HandleSlotGuard m_guard;
     ::duetos::core::Process* m_process;
     ::duetos::core::Process::Win32FileHandle m_snapshot{};
@@ -1311,7 +1315,8 @@ static u64 ReadForProcessImpl(::duetos::core::Process* proc, u64 handle, void* d
         // wait-queue when the ring is empty AND writers remain.
         if (h.pipe_is_write_end)
             return u64(-1);
-        const i64 got = ::duetos::ipc::PipeReadKernel(h.pipe_pool_idx, static_cast<u8*>(dst), len);
+        const i64 got =
+            ::duetos::ipc::PipeReadKernel(h.pipe_pool_idx, static_cast<u8*>(dst), len, operation.PipeStart());
         if (got < 0)
             return u64(-1);
         if (user_dst != nullptr && got != 0 && !mm::CopyToUser(user_dst, dst, static_cast<u64>(got)))
@@ -1476,12 +1481,12 @@ bool FileWriteKindRequiresFsWriteCap(::duetos::core::Process::FsBackingKind kind
 }
 
 static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const void* src, u64 len, const u64* position,
-                               bool enforce_fs_write_cap = false)
+                               bool enforce_fs_write_cap = false, const ::duetos::ipc::PipeMark* start = nullptr)
 {
     using ::duetos::core::Process;
     if (proc == nullptr || src == nullptr)
         return u64(-1);
-    HandleOperation operation(proc, handle);
+    HandleOperation operation(proc, handle, start);
     if (!operation.IsValid())
         return u64(-1);
     Process::Win32FileHandle h = operation.Snapshot();
@@ -1520,7 +1525,8 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         // every reader has closed.
         if (!h.pipe_is_write_end)
             return u64(-1);
-        const i64 wrote = ::duetos::ipc::PipeWriteKernel(h.pipe_pool_idx, static_cast<const u8*>(src), len);
+        const i64 wrote =
+            ::duetos::ipc::PipeWriteKernel(h.pipe_pool_idx, static_cast<const u8*>(src), len, operation.PipeStart());
         if (wrote < 0)
             return u64(-1);
         return static_cast<u64>(wrote);
@@ -1821,9 +1827,10 @@ u64 WriteForProcess(::duetos::core::Process* proc, u64 handle, const void* src, 
     return WriteForProcessImpl(proc, handle, src, len, nullptr, /*enforce_fs_write_cap=*/false);
 }
 
-u64 WriteForProcessSyscall(::duetos::core::Process* proc, u64 handle, const void* src, u64 len)
+u64 WriteForProcessSyscall(::duetos::core::Process* proc, u64 handle, const void* src, u64 len,
+                           const ::duetos::ipc::PipeMark& start)
 {
-    return WriteForProcessImpl(proc, handle, src, len, nullptr, /*enforce_fs_write_cap=*/true);
+    return WriteForProcessImpl(proc, handle, src, len, nullptr, /*enforce_fs_write_cap=*/true, &start);
 }
 
 u64 WriteAtForProcess(::duetos::core::Process* proc, u64 handle, const void* src, u64 len, u64 position)
@@ -2562,6 +2569,24 @@ bool NamedPipeDisconnectForProcess(::duetos::core::Process* proc, u64 handle)
            ::duetos::ipc::NamedPipeDisconnect(h.named_pipe_registry_slot, h.named_pipe_registry_gen);
 }
 
+::duetos::ipc::PipeMark PipeCallStart(::duetos::core::Process* proc, u64 handle)
+{
+    using ::duetos::core::Process;
+    Process::Win32FileHandleIdentity identity{};
+    if (proc == nullptr || !::duetos::core::DecodeWin32FileHandle(handle, &identity))
+        return {};
+    bool is_pipe = false;
+    u32 pipe = 0;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_file_lock);
+        const Process::Win32FileHandle& row = proc->win32_handles[identity.slot];
+        is_pipe = row.generation == identity.generation && row.kind == Process::FsBackingKind::Pipe;
+        pipe = row.pipe_pool_idx;
+        sync::SpinLockRelease(proc->win32_file_lock, flags);
+    }
+    return is_pipe ? ::duetos::ipc::PipeMarkNow(pipe) : ::duetos::ipc::PipeMark{};
+}
+
 i64 PipeFlushForProcess(::duetos::core::Process* proc, u64 handle)
 {
     using ::duetos::core::Process;
@@ -2571,8 +2596,9 @@ i64 PipeFlushForProcess(::duetos::core::Process* proc, u64 handle)
     if (!operation.IsValid())
         return -1;
     const Process::Win32FileHandle& h = operation.Snapshot();
-    return h.kind == Process::FsBackingKind::Pipe && h.pipe_is_write_end ? ::duetos::ipc::PipeFlush(h.pipe_pool_idx)
-                                                                         : 0;
+    if (h.kind != Process::FsBackingKind::Pipe || !h.pipe_is_write_end)
+        return 0;
+    return ::duetos::ipc::PipeFlush(h.pipe_pool_idx, operation.PipeStart());
 }
 
 u64 DuplicateForChild(::duetos::core::Process* parent, u64 parent_handle, ::duetos::core::Process* child)

@@ -133,9 +133,9 @@ u64 RouteRead(core::Process* proc, u64 handle, void* dst, u64 len)
 }
 
 template <typename... Start>
-u64 RouteWrite(core::Process* proc, u64 handle, const void* src, u64 len, Start... start)
+u64 RouteWrite(core::Process* proc, u64 handle, const void* src, u64 len, const Start&... start)
 {
-    HandleOperation operation(proc, handle, start...);
+    HandleOperation operation(proc, handle, &start...);
     if (!operation.IsValid())
         return u64(-1);
     const core::Process::Win32FileHandle h = operation.Snapshot();
@@ -353,8 +353,13 @@ void TestQueuedFlushKnowsItsBytes()
         bool next_session_has_bytes;
         i64 expected;
     } cases[] = {
-        {5, 0, false, kPipeErrBrokenPipe}, {5, 4, false, kPipeErrBrokenPipe}, {5, 5, false, 0}, {0, 0, false, 0},
-        {5, 4, true, kPipeErrBrokenPipe},  {5, 5, true, 0},                   {0, 0, true, 0},
+        {5, 0, false, kPipeErrBrokenPipe},
+        {5, 4, false, kPipeErrBrokenPipe},
+        {5, 5, false, 0},
+        {0, 0, false, 0},
+        {5, 4, true, kPipeErrBrokenPipe},
+        {5, 5, true, 0},
+        {0, 0, true, 0},
     };
     const u8 text[8] = {'r', 'e', 'p', 'l', 'y'};
     for (const auto& c : cases)

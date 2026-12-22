@@ -55,6 +55,18 @@ bool WaitForWaiters(u32 slot, bool readers, u32 want)
     return true;
 }
 
+bool WaitForFlusher(u32 slot)
+{
+    const auto until = std::chrono::steady_clock::now() + kDeadline;
+    while (PipePoolHostFlushWaiterCount(slot) == 0)
+    {
+        if (std::chrono::steady_clock::now() > until)
+            return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
 // Wait for `done` to reach `want`; on timeout cancel every waiter so the
 // worker threads unwind and the caller can still join them.
 bool WaitForDone(const std::atomic<u32>& done, u32 want)
@@ -906,8 +918,8 @@ void TestFlushKnowsWhichBytesWereRead()
                 result = PipeFlush(slot);
                 done.fetch_add(1, std::memory_order_acq_rel);
             });
-        while (PipePoolHostFlushWaiterCount(slot) == 0)
-            std::this_thread::yield();
+        const bool parked = WaitForFlusher(slot);
+        EXPECT_TRUE(parked);
         u8 got[64];
         if (read_first)
             EXPECT_EQ(PipeReadKernel(first, got, sizeof(got)), 64);
@@ -922,6 +934,8 @@ void TestFlushKnowsWhichBytesWereRead()
         PipeReleaseRead(first);
         PipeReleaseRead(second);
         PipeDisconnect(slot);
+        if (!parked)
+            break; // the other rounds would only wait for the deadline too
     }
     EXPECT_EQ(wrong[0], 0u);
     EXPECT_EQ(wrong[1], 0u);
@@ -1024,6 +1038,30 @@ void TestEveryCallByKindOfIndex()
     PipeUnlisten(out);
     ClosePipe(other);
     EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+
+    // A mark names the pipe, whoever holds it, and is empty for no pipe at all.
+    EXPECT_TRUE(PipeMarkNow(kPipePoolCap).drops == 0 && PipeMarkNow(kPipePoolCap).end == 0);
+    const u32 marked = NewPipe();
+    PipeListen(marked, /*server_is_writer=*/true);
+    const u32 before = ConnectClient(marked);
+    EXPECT_EQ(PipeWriteKernel(marked, text, 4), 4);
+    const PipeMark old_mark = PipeMarkNow(marked);
+    EXPECT_TRUE(old_mark.drops == 0 && old_mark.end == 4 && PipeMarkNow(before).end == 4);
+    PipeDisconnect(marked);
+    const u32 after = ConnectClient(marked);
+    const PipeMark new_mark = PipeMarkNow(after);
+    EXPECT_TRUE(new_mark.drops == 1 && new_mark.end == 0);
+    EXPECT_EQ(PipeWriteKernel(marked, text, 4, old_mark), kPipeErrBrokenPipe);
+    EXPECT_EQ(PipeFlush(marked, old_mark), kPipeErrBrokenPipe);
+    EXPECT_EQ(PipeWriteKernel(marked, text, 4, new_mark), 4);
+    EXPECT_EQ(PipeReadKernel(after, got, sizeof(got), old_mark), 0);
+    EXPECT_EQ(PipeReadKernel(before, got, sizeof(got), new_mark), 0); // the token still counts
+    EXPECT_EQ(PipeReadKernel(after, got, sizeof(got), new_mark), 4);
+    EXPECT_EQ(PipeFlush(marked, new_mark), 0);
+    PipeReleaseRead(before);
+    PipeReleaseRead(after);
+    PipeReleaseWrite(marked);
+    PipeUnlisten(marked);
 
     // Writing clients.
     const u32 in = NewPipe();

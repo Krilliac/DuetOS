@@ -266,11 +266,11 @@ u64 DevPtsNativeWrite(DevPtsHandle, const u8*, u64)
 
 namespace duetos::ipc
 {
-i64 PipeReadKernel(u32, u8*, u64)
+i64 PipeReadKernel(u32, u8*, u64, const PipeMark&)
 {
     return -1;
 }
-i64 PipeWriteKernel(u32, const u8*, u64)
+i64 PipeWriteKernel(u32, const u8*, u64, const PipeMark&)
 {
     return -1;
 }
@@ -976,7 +976,8 @@ class HandleReservation final
 class HandleOperation final
 {
   public:
-    HandleOperation(core::Process*, u64 handle) : m_slot(handle) {}
+    HandleOperation(core::Process*, u64 handle, const ipc::PipeMark* = nullptr) : m_slot(handle) {}
+    ipc::PipeMark PipeStart() const { return {}; }
     bool IsValid() const { return m_slot < 16u && g_mock.table_used[m_slot]; }
     const core::Process::Win32FileHandle& Snapshot() const { return g_mock.table[m_slot]; }
     void KeepCursor() { m_keep = true; }
