@@ -233,7 +233,8 @@ i32 SocketAlloc(u16 domain, u16 type);
 
 /// SocketAlloc charged to process `owner` (0 = the kernel): also refuses with
 /// kSocketAllocOwnerLimit at the per-process cap and with kSocketAllocFailed
-/// when only the kernel reserve is left. The charge is accounting only -- it does not create a native handle (SocketSetOwner does).
+/// when only the kernel reserve is left. The charge is accounting only -- it
+/// does not create a native handle (SocketSetOwner does).
 i32 SocketAllocForOwner(u16 domain, u16 type, u64 owner);
 
 /// Increment refs (dup / fork-inherit). Idempotent on bad idx.
