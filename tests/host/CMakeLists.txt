@@ -11665,3 +11665,10 @@ host_kernel_function(hung_task_watch diag/heartbeat.cpp "[[noreturn]] void HungT
 add_host_test(domain_dump_replay)
 target_sources(test_domain_dump_replay PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/domain_dump.cpp")
 target_include_directories(test_domain_dump_replay PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+
+# d-linux-files: FIONBIO, FIOCLEX and FIONREAD work on every open file.
+add_host_test(linux_ioctl_generic)
+target_compile_definitions(test_linux_ioctl_generic PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_ioctl_generic subsystems/linux/syscall_io.cpp "i64 DoIoctl" lioc_do_ioctl)
+host_kernel_function_optional(linux_ioctl_generic subsystems/linux/syscall_io.cpp "i64 IoctlSetNonblock" lioc_fionbio)
+host_kernel_function_optional(linux_ioctl_generic subsystems/linux/syscall_io.cpp "i64 IoctlBytesReady" lioc_fionread)
