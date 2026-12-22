@@ -11688,3 +11688,9 @@ host_kernel_function(guard_pe_imports security/guard.cpp "bool BytesContain" gpi
 host_kernel_function(guard_pe_imports security/guard.cpp "void AppendFinding" gpi_append_finding)
 host_kernel_function(guard_pe_imports security/guard.cpp "Verdict CheckPeImports" gpi_check_pe_imports)
 host_kernel_function_optional(guard_pe_imports security/guard.cpp "void GuardSummarizePeImports" gpi_summarize)
+
+# d-security: a policy profile is applied against the modes in force, not the
+# ones the last `policy set` left behind.
+add_host_test(policy_live_modes)
+target_compile_definitions(test_policy_live_modes PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_policy_live_modes PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/policy.cpp")
