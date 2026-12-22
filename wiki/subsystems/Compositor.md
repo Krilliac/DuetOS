@@ -433,19 +433,20 @@ chrome for the debug / screenshot workflow.
   fade reads as a generic gradient.
 - **Sheen hairline.** 1-px white line on the very top edge, fading to
   nothing at both ends, approximated with 16 constant-alpha segments.
-- **Glass body.** With `glass_alpha` set, the body and title bar are
-  `FramebufferBlendFill`ed over the compose surface rather than stamped
-  opaque, so the wallpaper's glow reads through the chrome. Windows are
-  already drawn back-to-front, so an overlapping sibling shows through
-  too. The title bar runs denser than the body (`a + (255-a)/2`) so a
-  13-px title still reads. Corners are cut by splitting the blend into
-  a full-width band plus an inset cap — `BlendFill` is square and
-  `FillRoundRect` is opaque, and at radius 8 a single inset is within a
-  pixel of the true arc.
-  **GAP:** no backdrop blur. The design's 36-px blur-behind would need
-  a cached per-window box blur of the compose surface
-  (`IMPLEMENTATION.md` §4 "full version"); the glass tints but does not
-  frost.
+- **Glass body.** With `glass_alpha` set, the title bar of every window
+  and the body of a window **without** a content painter are frosted:
+  one `FramebufferApplyBackdropBlur` pass tinted with the client colour
+  (or the pre-blurred wallpaper on the Aero themes), so the wallpaper
+  and lower windows read through as a soft glow. The title bar runs
+  denser than the body (`a + (255-a)/3`) so a 13-px title still reads.
+  A window **with** a content painter (`content_fn`, every kernel app)
+  gets a solid `colour_client` body on every theme, rounded by
+  `FramebufferFillRoundRect`: a painter need not cover the client area
+  (Settings paints its right half and lets button widgets stand on the
+  body), and a body blended without blur showed the sharp text of the
+  window behind between the widgets. `WindowSetOpacity` still blends the
+  finished window toward the desktop colour once.
+  `tests/host/test_window_solid_body.cpp` pins all three.
 - **Rounded corners are punched, not painted.** The chrome rounds the
   body, then the display list and `content_fn` fill the client rect
   square and square the corners straight back off. After all content

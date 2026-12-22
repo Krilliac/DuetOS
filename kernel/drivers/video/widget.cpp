@@ -1373,6 +1373,8 @@ constinit RoundedCornerUnderlay g_window_corner_underlay = {};
 // light up phantom hover washes through translucent glass, unfocused Aurora
 // windows soften their titlebar specular per README §2, and maximized Aurora
 // windows consistently render crisp square corners (`radius = 0`).
+// `blur_body` asks for a frosted glass body on glass themes; without it the
+// body is solid `colour_client` on every theme.
 void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover, bool blur_body, bool maximized)
 {
     if (w.w == 0 || w.h == 0)
@@ -1411,7 +1413,11 @@ void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover,
     {
         const u32 body_y = w.y + tbh_eff;
         const u32 body_h = w.h - tbh_eff;
-        if (body_translucent)
+        // Glass is for a body nothing paints on (`blur_body`). A window with a
+        // content painter gets solid `colour_client`: the painter need not
+        // cover the client area, and a body blended without blur shows the
+        // sharp text of the window behind between its widgets.
+        if (body_translucent && blur_body)
         {
             const u32 argb = (static_cast<u32>(body_alpha) << 24) | (w.colour_client & 0x00FFFFFFU);
             const ThemeId cur_tid = ThemeCurrentId();
@@ -1420,7 +1426,7 @@ void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover,
             const bool preblur =
                 aero && sstyle.glass_refraction == ShellGlassMode::Preblurred && AuroraWallpaperHasPreblurred();
             const AeroGlassTokens aero_tok = AeroGlassTokensForTheme(cur_tid);
-            if (blur_body && preblur)
+            if (preblur)
             {
                 AuroraWallpaperBlitPreblurredGlass(w.x, body_y, w.w, body_h, aero_tok.window_bg_argb,
                                                    aero_tok.glass_alpha);
@@ -1429,22 +1435,12 @@ void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover,
             {
                 FramebufferFillRect(w.x, body_y, w.w, body_h, aero_tok.window_bg_argb & 0x00FFFFFFU);
             }
-            else if (blur_body)
-            {
-                // Window has no opaque content_fn: apply a lightweight 1-pass
-                // integer backdrop frost so the translucent client surface
-                // reads as frosted glass over wallpaper and lower windows.
-                FramebufferApplyBackdropBlur(w.x, body_y, w.w, body_h, 4U, 1U, argb, 0U);
-            }
-            else if (radius > 0 && body_h > radius)
-            {
-                FramebufferBlendFill(w.x, body_y, w.w, body_h - radius, argb);
-                FramebufferBlendFill(w.x + radius, body_y + body_h - radius, (w.w > 2 * radius) ? w.w - 2 * radius : 0,
-                                     radius, argb);
-            }
             else
             {
-                FramebufferBlendFill(w.x, body_y, w.w, body_h, argb);
+                // A lightweight 1-pass integer backdrop frost so the
+                // translucent client surface reads as frosted glass over
+                // wallpaper and lower windows.
+                FramebufferApplyBackdropBlur(w.x, body_y, w.w, body_h, 4U, 1U, argb, 0U);
             }
         }
         else
