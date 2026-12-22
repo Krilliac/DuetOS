@@ -98,6 +98,12 @@ public:
     HostBridge& DbgHostBridge() { return *m_hostBridge; }
     Partition& DbgPartition() { return m_part; }
 
+    // Single steps of either debugger; vCPU thread only, guest not running.
+    debug::SingleStep& DbgStep() { return *m_step; }
+    debug::DebugExit DbgExitState(const WHV_RUN_VP_EXIT_CONTEXT& exit) const;
+    void BeginStep();                        // the next instruction raises #DB
+    void EndStep(const debug::DebugExit& at); // it did, or something else came first
+
     // Typed live view of curated guest kernel globals. Populated
     // lazily on each guest exit via RefreshGuestView(). Inspect in
     // the VS Watch window as `vmm.kernel.g_ticks` — the pointer
@@ -131,6 +137,7 @@ private:
     std::unique_ptr<GuestMemory>   m_mem;
     std::unique_ptr<LiveGuestCode> m_code;
     std::unique_ptr<HostBridge>    m_hostBridge;
+    std::unique_ptr<debug::SingleStep> m_step;              // vCPU thread
     bool                           m_hostOwnsDebug = false; // vCPU thread
     FbWindow                       m_window;
     Serial16550                    m_com1;

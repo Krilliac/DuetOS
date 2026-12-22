@@ -277,6 +277,16 @@ constexpr bool HoldForGdbClient(bool gdbStub, bool clientAttached, bool hostClai
     return gdbStub && !clientAttached && !hostClaimed;
 }
 
+// A #DB/#BP exit, or where the vCPU stands when a step ends without one.
+struct DebugExit
+{
+    uint8_t vector = 0; // 1 = #DB, 3 = #BP, 0 = neither
+    uint64_t dr6 = 0;   // of a #DB
+    uint64_t rip = 0;
+    uint64_t rsp = 0;
+    bool trapFlag = false; // RFLAGS.TF is set now
+};
+
 // What a #DB/#BP exit was. A #BP exits with RIP at the int3, not behind it,
 // so `ownBreakpoint` is Owns(RIP) and there is nothing to rewind.
 enum class DebugTrap
@@ -295,6 +305,35 @@ constexpr DebugTrap ClassifyDebugTrap(uint8_t vector, bool ownBreakpoint, bool s
     }
     return stepArmed ? DebugTrap::OwnStep : DebugTrap::GuestDebug;
 }
+
+// The single step (RFLAGS.TF) that a debugger has begun; one for both, since
+// there is one vCPU. Not thread-safe: vCPU thread only.
+class SingleStep
+{
+  public:
+    explicit SingleStep(const GuestCode& /*guest*/) {}
+
+    // The caller sets TF; the vCPU stands at `rip`.
+    void Begin(uint64_t /*rip*/, uint64_t /*rsp*/) { m_armed = true; }
+    bool Armed() const { return m_armed; }
+
+    DebugTrap Classify(const DebugExit& at, bool ownBreakpoint) const
+    {
+        return ClassifyDebugTrap(at.vector, ownBreakpoint, m_armed);
+    }
+
+    // Any stop ends the step. True when TF, if it is set now, is the
+    // debugger's: the caller clears it.
+    bool End(const DebugExit& /*at*/)
+    {
+        const bool wasArmed = m_armed;
+        m_armed = false;
+        return wasArmed;
+    }
+
+  private:
+    bool m_armed = false;
+};
 
 // The stub's answer to Z0. A pending breakpoint is OK: the stub keeps it and
 // plants it later. For an error gdb tells the user and does not resume.

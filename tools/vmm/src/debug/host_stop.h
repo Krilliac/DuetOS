@@ -86,8 +86,7 @@ struct HostBridge
     debug::BreakpointSet bps; // guarded by mutex
 
     // vCPU thread only.
-    bool stepArmed = false;    // RFLAGS.TF is ours
-    bool runAfterStep = false; // that step only gets past a breakpoint
+    bool runAfterStep = false; // the armed step only gets past a breakpoint
 
     // Puts the breakpoints into the guest, or takes them out.
     void SetArmed(bool armed);

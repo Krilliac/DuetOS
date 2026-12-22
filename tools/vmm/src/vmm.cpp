@@ -79,6 +79,7 @@ Vmm::Vmm(VmConfig cfg) : m_cfg(std::move(cfg)), m_part(/*cpuCount=*/1)
     LoadedImage img = LoadElf64(m_cfg.kernelPath, *m_mem);
     m_code = std::make_unique<LiveGuestCode>(m_part, *m_mem, img.segments);
     m_hostBridge = std::make_unique<HostBridge>(*m_code);
+    m_step = std::make_unique<debug::SingleStep>(*m_code);
     std::printf("[vmm] kernel: entry=0x%llx load=[0x%llx,0x%llx)\n", (unsigned long long)img.entry,
                 (unsigned long long)img.lowPaddr, (unsigned long long)img.highPaddr);
 
@@ -261,6 +262,41 @@ void Vmm::PumpReplay()
     }
 }
 
+debug::DebugExit Vmm::DbgExitState(const WHV_RUN_VP_EXIT_CONTEXT& exit) const
+{
+    constexpr uint64_t kTrapFlag = 1ull << 8;
+    const WHV_REGISTER_NAME names[] = {WHvX64RegisterRip, WHvX64RegisterRsp, WHvX64RegisterRflags, WHvX64RegisterDr6};
+    WHV_REGISTER_VALUE v[4] = {};
+    m_part.GetRegisters(0, names, 4, v);
+    debug::DebugExit at;
+    if (exit.ExitReason == WHvRunVpExitReasonException)
+    {
+        // Measured on AMD: ExceptionParameter is 0 for a #DB, and DR6 already
+        // names the cause.
+        at.vector = exit.VpException.ExceptionType;
+        at.dr6 = v[3].Reg64 | exit.VpException.ExceptionParameter;
+    }
+    at.rip = v[0].Reg64;
+    at.rsp = v[1].Reg64;
+    at.trapFlag = (v[2].Reg64 & kTrapFlag) != 0;
+    return at;
+}
+
+void Vmm::BeginStep()
+{
+    const debug::DebugExit at = DbgExitState({});
+    m_step->Begin(at.rip, at.rsp);
+    m_part.SetTrapFlag(0, true);
+}
+
+void Vmm::EndStep(const debug::DebugExit& at)
+{
+    if (m_step->End(at))
+    {
+        m_part.SetTrapFlag(0, false);
+    }
+}
+
 bool Vmm::ApplyResume(GdbServer::Resume r)
 {
     switch (r)
@@ -277,7 +313,7 @@ bool Vmm::ApplyResume(GdbServer::Resume r)
         {
             m_gdb->StepOffBegin(0); // lift the 0xCC under RIP
         }
-        m_part.SetTrapFlag(0, true);
+        BeginStep();
         return true;
     case GdbServer::Resume::Continue:
     default:
@@ -286,7 +322,7 @@ bool Vmm::ApplyResume(GdbServer::Resume r)
             // Single-step off the planted 0xCC, then free-run.
             m_gdb->StepOffBegin(0);
             m_continueAfterStepOff = true;
-            m_part.SetTrapFlag(0, true);
+            BeginStep();
         }
         else
         {
@@ -525,8 +561,7 @@ bool Vmm::SyncDebugOwner()
     if (hostOwns != m_hostOwnsDebug)
     {
         m_hostOwnsDebug = hostOwns;
-        // A step that the losing side had begun is over.
-        m_part.SetTrapFlag(0, false);
+        EndStep(DbgExitState({})); // of the losing side
         m_continueAfterStepOff = false;
         if (m_gdb)
         {
@@ -631,7 +666,10 @@ int Vmm::Run()
         RefreshGuestView(kernel, *this);
         if (m_hostOwnsDebug)
         {
-            m_hostBridge->PlantPending();
+            if (!m_step->Armed()) // else the lifted one must stay lifted until its #DB
+            {
+                m_hostBridge->PlantPending();
+            }
         }
         else if (m_gdb)
         {
@@ -720,10 +758,11 @@ int Vmm::Run()
             // handler when the client resumes (continue, step, or detach
             // alike). Asked before StepOffEnd(): an int3 that ran where a
             // breakpoint was lifted for a step is the guest's own.
-            const bool guestInt3 = debug::ClassifyDebugTrap(et, m_gdb->OwnsBreakpoint(exit.VpContext.Rip),
-                                                            /*stepArmed=*/true) == debug::DebugTrap::GuestInt3;
-            m_part.SetTrapFlag(0, false); // the TF single-step has completed
-            m_gdb->StepOffEnd();          // re-plant a lifted 0xCC
+            const debug::DebugExit at = DbgExitState(exit);
+            const bool guestInt3 =
+                m_step->Classify(at, m_gdb->OwnsBreakpoint(at.rip)) == debug::DebugTrap::GuestInt3;
+            EndStep(at);
+            m_gdb->StepOffEnd(); // re-plant a lifted 0xCC
             if (m_continueAfterStepOff)
             {
                 m_continueAfterStepOff = false;

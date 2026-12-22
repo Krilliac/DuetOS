@@ -27,17 +27,12 @@ bool HostAttachOwnsDebug()
 void HostBridge::SetArmed(bool armed)
 {
     std::lock_guard<std::mutex> lk(mutex);
-    stepArmed = false;
     runAfterStep = false;
     bps.SetArmed(armed);
 }
 
 void HostBridge::PlantPending()
 {
-    if (stepArmed)
-    {
-        return; // the lifted one must stay lifted until its #DB
-    }
     std::lock_guard<std::mutex> lk(mutex);
     bps.Replant([](uint64_t gva, debug::BpState state)
                 { std::fprintf(stderr, "[vmm/host-stop] pending breakpoint at 0x%llx %s\n", (unsigned long long)gva,
@@ -62,11 +57,12 @@ bool HandleHostStop(Vmm& vmm, const WHV_RUN_VP_EXIT_CONTEXT& exit)
 
     HostBridge& bridge = vmm.DbgHostBridge();
 
+    const debug::DebugExit at = vmm.DbgExitState(exit);
     debug::DebugTrap trap;
     {
         std::lock_guard<std::mutex> lk(bridge.mutex);
-        trap = debug::ClassifyDebugTrap(et, bridge.bps.Owns(exit.VpContext.Rip), bridge.stepArmed);
-        if (bridge.stepArmed)
+        trap = vmm.DbgStep().Classify(at, bridge.bps.Owns(at.rip));
+        if (vmm.DbgStep().Armed())
         {
             bridge.bps.Replant(); // whatever was lifted for the step
         }
@@ -76,13 +72,9 @@ bool HandleHostStop(Vmm& vmm, const WHV_RUN_VP_EXIT_CONTEXT& exit)
         part.DeliverGuestDebugTrap(0, exit.VpException.ExceptionParameter);
         return true;
     }
+    vmm.EndStep(at);
     const bool runOn = bridge.runAfterStep && trap == debug::DebugTrap::OwnStep;
-    if (bridge.stepArmed)
-    {
-        part.SetTrapFlag(0, false);
-        bridge.stepArmed = false;
-        bridge.runAfterStep = false;
-    }
+    bridge.runAfterStep = false;
     if (runOn)
     {
         return true; // past the breakpoint that Run() started from
@@ -185,9 +177,8 @@ bool HandleHostStop(Vmm& vmm, const WHV_RUN_VP_EXIT_CONTEXT& exit)
     }
     if (g_stop_state.step || lifted)
     {
-        bridge.stepArmed = true;
         bridge.runAfterStep = !g_stop_state.step;
-        part.SetTrapFlag(0, true);
+        vmm.BeginStep();
     }
     return true;
 }
