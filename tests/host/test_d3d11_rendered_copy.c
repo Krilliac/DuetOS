@@ -187,11 +187,12 @@ static void check_rgba8_order(void)
         expect_color("drawn", f, sampled(t, 1, 1), 0xFF0000FFu);
         expect_color("beside the draw", f, sampled(t, 6, 1), 0xFFFF0000u);
 
-        /* An upload over a drawn picture. */
-        const UINT box[6] = {0, 0, 0, 1, 1, 1};
+        /* An upload over a drawn picture. Row 0 is left out: the integer fill
+         * rule in dx_raster.h does not cover it. */
+        const UINT box[6] = {1, 2, 0, 2, 3, 1};
         ctx_UpdateSubresource(g_rig_ctx, t, 0, box, red, 4, 0);
-        expect_color("upload over a draw", f, sampled(t, 0, 0), 0xFFFF0000u);
-        expect_color("beside that upload", f, sampled(t, 1, 0), 0xFF0000FFu);
+        expect_color("upload over a draw", f, sampled(t, 1, 2), 0xFFFF0000u);
+        expect_color("beside that upload", f, sampled(t, 2, 2), 0xFF0000FFu);
 
         /* Memory order is R, G, B, A: a little-endian DWORD reads 0xAABBGGRR. */
         expect_color("mapped upload", f, rig_pixel(t, 6, 1), 0xFF0000FFu);

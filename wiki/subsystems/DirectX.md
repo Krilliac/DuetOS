@@ -246,11 +246,11 @@ and [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 
 ## Known Limits / GAPs / STUBs
 
-The DirectX DLLs carry **zero** `// STUB:` / `// GAP:` markers in
-source — this page is the authoritative limit inventory. See
-[What Returns E_NOTIMPL](#what-returns-e_notimpl) above for the
-per-feature list (no cross-DLL DXGI marriage, no fixed-function D3D9
-lighting).
+The limits below and the per-feature list in
+[What Returns E_NOTIMPL](#what-returns-e_notimpl) (no cross-DLL DXGI
+marriage, no fixed-function D3D9 lighting) are the summary. The DLL
+sources mark single limits where they are, with `STUB:` and `GAP:`
+comments: `git grep -nE "(STUB|GAP):" userland/libs/d3d* userland/libs/dx*`.
 
 SM4/SM5 vertex and pixel shaders run in a CPU register machine
 (`userland/libs/dx_dxbc_vm.h`) that d3d11, d3d12 and the tests of
@@ -270,12 +270,23 @@ on Windows. GAP: d3d12.dll still falls back to a private depth buffer.
 
 D3D11 texture storage: a texture has the width, height (up to 16384),
 format and level count of its descriptor, or `CreateTexture*` fails;
-nothing is clamped. Formats of four bytes per texel live in the BGRA8
-surface the rasteriser uses. Every other format has a second store at
-its own pitch for `Map`, `UpdateSubresource` and the copies, and samples
-as black. GAP: mip levels, array slices and volume slices above the
-first have no storage: `Map` returns a failure and uploads to them are
-dropped.
+nothing is clamped. The rasteriser paints and samples a BGRA8 surface.
+`R8G8B8A8` and `B8G8R8A8`/`X8` textures live in it; an `R8G8B8A8` one
+changes between its own byte order and the rasteriser's when drawing
+follows an upload or `Map` follows drawing. Every other colour format has
+a second store with the program's bytes at its own pitch. The copies carry
+the rendered picture and the bytes, so a copy of a rendered HDR target
+samples like the original (host test `test_d3d11_rendered_copy`). `Map`
+converts a rendered picture to the float, UNORM, `R10G10B10A2` and
+`R11G11B10` formats; values are 8 bits deep and end at 1.0. GAP: `Map` of
+a rendered texture in a typeless, integer, SNORM or packed 16-bit format
+returns `E_NOTIMPL`. GAP: an upload in a format with a second store
+(`R32_FLOAT`, `R10G10B10A2`, `R8`, BC and so on) samples as black, and
+drawing over part of it makes a later `Map` return the picture alone.
+GAP: depth and stencil values stay with the depth view: copies, `Map` and
+samplers do not see them. GAP: mip levels, array slices and volume slices
+above the first have no storage: `Map` returns a failure and uploads to
+them are dropped.
 
 D3D11 Vulkan back-end limits (v0):
 

@@ -3155,7 +3155,7 @@ GetFeatureLevel, 40 GetImmediateContext.
 
 REAL with a GAP (only subresource 0 is stored, see `// GAP:` in
 `d3d11.c`): 4 CreateTexture1D, 5 CreateTexture2D, 6 CreateTexture3D.
-Host test: `test_d3d11_texture_storage`.
+Host tests: `test_d3d11_texture_storage`, `test_d3d11_rendered_copy`.
 
 STUB: 7 CreateShaderResourceView, 8 CreateUnorderedAccessView,
 10 CreateDepthStencilView, 13 CreateGeometryShader,
