@@ -305,11 +305,13 @@ void TestNoSuchNameIsRememberedBriefly()
     REQUIRE(q.size() == 1u);
     Deliver(q[0], Reply(q[0], {}, 3));
     EXPECT_FALSE(NetDnsResultRead(r).resolved);
-    EXPECT_TRUE(NetDnsResultRead(r).superseded); // no answer will come: stop waiting
+    EXPECT_TRUE(NetDnsResultRead(r).superseded);   // no answer will come: stop waiting
+    EXPECT_TRUE(NetDnsResultRead(r).no_such_name); // callers stop retrying on this
     const DnsQueryReceipt cached = Ask("missing.example");
     EXPECT_EQ(TakeQueries().size(), 0u);
     EXPECT_FALSE(NetDnsResultRead(cached).resolved);
     EXPECT_TRUE(NetDnsResultRead(cached).superseded);
+    EXPECT_TRUE(NetDnsResultRead(cached).no_such_name);
     Advance(6 * kSecond);
     EXPECT_EQ(Resolve("missing.example", 3, 60), 1u);
     // A server failure says nothing about the name.
@@ -318,6 +320,7 @@ void TestNoSuchNameIsRememberedBriefly()
     REQUIRE(fq.size() == 1u);
     Deliver(fq[0], Reply(fq[0], {}, 2));
     EXPECT_FALSE(NetDnsResultRead(f).superseded);
+    EXPECT_FALSE(NetDnsResultRead(f).no_such_name);
 }
 
 void TestCacheBelongsToOneNetwork()
@@ -462,6 +465,7 @@ void TestProcessLeavesASharedLookup()
     const std::vector<Query> q5 = TakeQueries();
     REQUIRE(q5.size() == 1u);
     EXPECT_TRUE(NetDnsResultRead(a[0]).superseded);
+    EXPECT_FALSE(NetDnsResultRead(a[0]).no_such_name); // dropped, not answered
     for (u32 i = 0; i < 4; ++i)
     {
         EXPECT_TRUE(i == 0 || Waiting(a[i]));
