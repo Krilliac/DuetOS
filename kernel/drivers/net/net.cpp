@@ -2051,6 +2051,7 @@ void NetRegistryMarkOffline(u32 iface_index)
 void NetRegistrySetLinkState(u32 iface_index, bool link_up)
 {
     bool changed = false;
+    bool online = false; // the driver passes packets, so it owns stack slot `iface_index`
     {
         sync::SpinLockGuard guard(g_nic_registry_lock);
         if (g_nic_registry_state != NicRegistryState::Running || iface_index >= g_nic_count)
@@ -2060,13 +2061,15 @@ void NetRegistrySetLinkState(u32 iface_index, bool link_up)
             g_nics[iface_index].link_up = link_up;
             changed = true;
         }
+        online = g_nics[iface_index].driver_online;
     }
     if (changed)
     {
         KLOG_INFO_2V("drivers/net", link_up ? "NIC link up" : "NIC link down", "iface", iface_index, "link_up",
                      link_up ? 1 : 0);
-        // The cable may lead to another network than before.
-        if (link_up)
+        // The cable may lead to another network than before. Not for a NIC
+        // that only reports its link: a USB adapter may own that slot.
+        if (link_up && online)
             (void)::duetos::net::DhcpStart(iface_index);
     }
 }
