@@ -18994,3 +18994,15 @@ Rejected:
 - **Why:** Win32 defines bit 0 of `OVERLAPPED.hEvent` as "do not post a completion packet". With one value per slot, every event in an odd slot looked tagged: its I/O never reached the completion port, and clearing the tag of an even one hit the wrong event.
 - **Rules out:** guessing in user mode whether bit 0 is a tag or part of the handle, and more than 127 event slots in this band (the thread band starts at 0x400).
 - **Revisit when:** `kHandleTableCapacity` grows past 127.
+
+### Root buses come from ACPI, and an unknown one refuses rewritten ids (2026-12-21, c-dma-alias)
+
+- **Decision:** `DmaAliasResolve` takes the segment's root buses, read once from the ACPI host bridges (`AcpiPciRootBuses`). A bridge whose bus window reaches another root bus is `Untrusted`. When the machine has several host bridges and one bus number is unknown, every id a bridge rewrites is refused; a function that keeps its own id still attaches.
+- **Why:** a type-1 function on root bus 0 that names root bus 0x40 as its secondary is that bus's only claimant and looks like a real bridge in config space, so it received the DMA mappings of every function there.
+- **Revisit when:** the AML namespace table grows past 512 objects or its walker enters `If` blocks; the "one host bridge found" case can then be trusted on large firmware.
+
+Rejected:
+- Dropping the forged claim and letting the victim attach with its own id. The topology is then known to be hostile or misread; every other bad claim is refused as well.
+- `_CRS` before `_BBN` (the Linux order). The v0 interpreter has no `CreateWordField`, so a `_CRS` method that patches its template would report the unpatched range, usually bus 0. `_CRS` is read when `_BBN` is absent, unreadable or 0.
+- Treating a full namespace table as "root buses unknown" on a machine with one host bridge. Real firmware often declares more than 512 objects, and conventional slots on single-root boards would stop working under `iommu=strict`.
+- Root buses from the ECAM sweep (buses no bridge claims). A forged claim removes its victim from exactly that list.

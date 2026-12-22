@@ -63,6 +63,11 @@ Sources:
 - [`kernel/acpi/ec.h`](../../kernel/acpi/ec.h) +
   [`ec.cpp`](../../kernel/acpi/ec.cpp) — Embedded Controller driver +
   EmbeddedControl region handler
+- [`kernel/acpi/pci_roots.h`](../../kernel/acpi/pci_roots.h) +
+  [`pci_roots.cpp`](../../kernel/acpi/pci_roots.cpp) — root bus numbers of
+  the PCI host bridges (`PNP0A03` / `PNP0A08`, segment 0) from `_BBN`, then
+  `_CRS`; used by the
+  [IOMMU alias resolver](../drivers/IOMMU.md)
 - [`kernel/acpi/acpi_sci.h`](../../kernel/acpi/acpi_sci.h) +
   [`acpi_sci.cpp`](../../kernel/acpi/acpi_sci.cpp) — System Control
   Interrupt handler (power button, PM1/GPE status); see

@@ -11561,3 +11561,15 @@ if(NOT MSVC)
             -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
     endforeach()
 endif()
+
+# c-dma-alias (LG-14): the root buses the ACPI host bridges declare, read with
+# the real AML evaluator. The resolver that uses them is test_pci_dma_alias,
+# the plumbing through PciDmaAlias is test_pci_rescan_gate.
+add_host_test(acpi_pci_roots)
+target_compile_definitions(test_acpi_pci_roots PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_acpi_pci_roots
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/acpi/pci_roots.cpp"
+)

@@ -83,9 +83,9 @@ u64 PciDeviceCount()
 }
 bool g_dma_alias_full_table_logged = false;
 // Root buses read from ACPI at the first enumeration.
-[[maybe_unused]] u8 g_root_buses[256] = {};
-[[maybe_unused]] u32 g_root_bus_count = 0;
-[[maybe_unused]] bool g_root_buses_complete = true;
+u8 g_root_buses[256] = {};
+u32 g_root_bus_count = 0;
+bool g_root_buses_complete = true;
 } // namespace duetos::drivers::pci
 
 namespace

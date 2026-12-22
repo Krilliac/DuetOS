@@ -70,6 +70,17 @@ struct DmaAliasBridge
     DmaAliasBridgeKind kind;
 };
 
+/// Root buses of the segment, from firmware (ACPI host bridges,
+/// acpi/pci_roots.h), never from config space: a forged claim of a root bus
+/// looks exactly like a real bridge there. Bus 0 is a root bus whether it is
+/// listed or not, so {nullptr, 0, true} describes a single-root machine.
+struct DmaAliasRootBuses
+{
+    const u8* buses; // not owned, any order
+    u32 count;
+    bool complete; // false: a host bridge exists whose bus number is unknown
+};
+
 enum class DmaAliasStatus : u8
 {
     Resolved,  // *alias_out is the id the IOMMU sees (may be the function's own)
@@ -128,12 +139,29 @@ inline u32 FindClaimant(u8 bus, const DmaAliasBridge* bridges, u32 count)
     return found;
 }
 
+/// A host bridge decodes one contiguous bus range that starts at its root
+/// bus, so the buses below a function reach at most to the next root bus. A
+/// window that holds a root bus, or lies past one, belongs to another host
+/// bridge.
+inline bool WindowCrossesRootBus(u8 own_bus, u8 subordinate_bus, const DmaAliasRootBuses& roots)
+{
+    for (u32 i = 0u; roots.buses != nullptr && i < roots.count; ++i)
+    {
+        if (roots.buses[i] > own_bus && roots.buses[i] <= subordinate_bus)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// A claimant is trusted as a parent only when it is a PCI-to-PCI bridge by
-/// class, its [secondary, subordinate] window lies above its own bus, and
-/// that window nests inside the window of the one bridge that owns its own
-/// bus ((secondary, subordinate] of that bridge). A function on a root bus
-/// (no claimant for its bus) is checked against its own bus only.
-inline bool ParentTrusted(const DmaAliasBridge& b, const DmaAliasBridge* bridges, u32 count)
+/// class, its [secondary, subordinate] window lies above its own bus and
+/// below the next root bus, and that window nests inside the window of the
+/// one bridge that owns its own bus ((secondary, subordinate] of that
+/// bridge).
+inline bool ParentTrusted(const DmaAliasBridge& b, const DmaAliasBridge* bridges, u32 count,
+                          const DmaAliasRootBuses& roots)
 {
     if (b.class_code != kDmaAliasClassBridge || b.subclass != kDmaAliasSubclassPciToPci)
     {
@@ -141,6 +169,10 @@ inline bool ParentTrusted(const DmaAliasBridge& b, const DmaAliasBridge* bridges
     }
     const u8 own_bus = static_cast<u8>(b.bdf >> 8u);
     if (b.secondary_bus <= own_bus || b.subordinate_bus < b.secondary_bus)
+    {
+        return false;
+    }
+    if (WindowCrossesRootBus(own_bus, b.subordinate_bus, roots))
     {
         return false;
     }
@@ -163,21 +195,20 @@ inline bool ParentTrusted(const DmaAliasBridge& b, const DmaAliasBridge* bridges
 } // namespace dma_alias_detail
 
 /// Requester id the IOMMU sees for DMA issued by `bdf`, given every type-1
-/// function in the segment. Resolved with `*alias_out == bdf` when nothing
-/// upstream rewrites it.
+/// function in the segment and the segment's root buses. Resolved with
+/// `*alias_out == bdf` when nothing upstream rewrites it.
 ///
 /// Fail closed (Untrusted, `*alias_out = bdf`, which the caller must not
 /// use): a bus upstream of `bdf` claimed by two type-1 functions, a claimant
 /// that is not class 06h/04h, a claimant whose window is not above its own
-/// bus or does not nest inside its parent's window, or a walk deeper than
-/// kDmaAliasMaxDepth. Any of these lets a device-controlled bus-number
-/// register name a requester id the IOMMU would then map the victim's
-/// buffers at, so the attach must be refused instead.
-///
-/// GAP: a type-1 function on a root bus is checked against its own bus only
-/// (root-bus windows come from ACPI _CRS, which this pure walk does not see)
-/// -- revisit when the PCI layer records host-bridge bus ranges.
-inline DmaAliasStatus DmaAliasResolve(u16 bdf, const DmaAliasBridge* bridges, u32 count, u16* alias_out)
+/// bus, reaches another root bus or does not nest inside its parent's window,
+/// or a walk deeper than kDmaAliasMaxDepth. Any of these lets a
+/// device-controlled bus-number register name a requester id the IOMMU would
+/// then map the victim's buffers at, so the attach must be refused instead.
+/// With `roots.complete` false a rewritten id is refused too: the bridge that
+/// rewrites it may sit on another root bus than the function.
+inline DmaAliasStatus DmaAliasResolve(u16 bdf, const DmaAliasBridge* bridges, u32 count, const DmaAliasRootBuses& roots,
+                                      u16* alias_out)
 {
     using namespace dma_alias_detail;
     if (alias_out == nullptr)
@@ -196,10 +227,15 @@ inline DmaAliasStatus DmaAliasResolve(u16 bdf, const DmaAliasBridge* bridges, u3
         const u32 idx = FindClaimant(bus, bridges, count);
         if (idx == kNoClaimant)
         {
-            *alias_out = alias; // reached a root bus
+            // Reached a root bus.
+            if (alias != bdf && !roots.complete)
+            {
+                return DmaAliasStatus::Untrusted;
+            }
+            *alias_out = alias;
             return DmaAliasStatus::Resolved;
         }
-        if (idx == kSeveralClaimants || !ParentTrusted(bridges[idx], bridges, count))
+        if (idx == kSeveralClaimants || !ParentTrusted(bridges[idx], bridges, count, roots))
         {
             return DmaAliasStatus::Untrusted;
         }
