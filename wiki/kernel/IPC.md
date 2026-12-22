@@ -280,6 +280,9 @@ same kernel object.
   over a disconnect still reaches the pipe; that needs pipe instances.
 - `WaitNamedPipe` asks whether the name is listed and does not connect, so it
   cannot look like a client that came and went.
+- On target: `userland/apps/pipe_smoke` in the `pe-hello` smoke profile checks
+  anonymous and named pipes from a PE (peek, partial read, peer close,
+  disconnect).
 - **Registry ownership is per-handle and non-transferable.** Only
   the `Win32FileHandle` that `CreateNamedPipe` stamped carries a
   `named_pipe_registry_slot`; every other reference to the same

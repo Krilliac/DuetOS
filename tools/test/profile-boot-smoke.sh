@@ -431,6 +431,8 @@ case "${PROFILE}" in
             # failure line "[sync_smoke] RESULT FAIL" does not match the "] FAIL"
             # forbidden pattern, so the PASS line must be named here.
             "[sync_smoke] RESULT PASS"
+            # pipe_smoke, spawned next to it: the battery skips it under QEMU.
+            "[ring3-pipe-smoke] PASS"
         )
         ;;
     pe-winapi)
