@@ -2806,6 +2806,16 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp"
 )
 
+# Work, sleep and recursion bounds of one AML evaluation (found by
+# fuzz_aml_eval): nested loops, call fan-out, self-referring names.
+add_host_test(aml_eval_bounds)
+target_compile_definitions(test_aml_eval_bounds PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_aml_eval_bounds PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp")
+# One run per case as well: a hang or a stack overflow ends the process.
+foreach(case RANGE 1 6)
+    add_test(NAME aml_eval_bounds_case${case} COMMAND test_aml_eval_bounds ${case})
+endforeach()
+
 # Phase 3 desktop/app/GUI hardening: dbg_core SafeReadKernel + WatchRefresh
 # unlocked reads + INT64_MIN, desktop_icons admin RBAC + Aurora Light contrast,
 # DnD Z-order/deferred drain, start_menu_apps manifest/sanitization,

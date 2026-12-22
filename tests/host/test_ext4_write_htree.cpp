@@ -1586,6 +1586,51 @@ void TestExt4ListDir()
     g_disks[h].fail_read_lba = ~u64{0};
 }
 
+// A directory inode whose size claims millions of blocks behind its one real
+// block: an insert must not walk them all as holes (with the volume lock held),
+// nor put the entry at a block that no lookup ever reads.
+void TestOversizedDirectoryRefusesInsert()
+{
+    ResetHostEnv();
+    Ext4ImageSpec spec{};
+    const u32 h = CreateExt4Disk(spec);
+    HostDisk& d = g_disks[h];
+    auto probed = Ext4Probe(h);
+    EXPECT_TRUE(probed.has_value());
+    Volume* v = probed.has_value() ? Ext4VolumeByIndexMutable(probed.value()) : nullptr;
+    EXPECT_TRUE(v != nullptr);
+    if (v == nullptr)
+        return;
+
+    // Fill the root's block, so that the insert has to look further.
+    char nm[101];
+    std::memset(nm, 'n', sizeof(nm));
+    nm[100] = '\0';
+    InodeInfo root{};
+    u32 ino = 0u;
+    for (char c = 'a'; c <= 'z'; ++c)
+    {
+        nm[0] = c;
+        EXPECT_TRUE(Ext4CreateFile(*v, 2u, nm, 0x01A4u, &ino).has_value());
+        EXPECT_TRUE(Ext4ReadInode(*v, 2u, &root).has_value());
+        if (root.size_bytes > spec.block_size)
+            break;
+    }
+    EXPECT_EQ(root.size_bytes, 2ull * spec.block_size);
+
+    u8* const rec = &d.bytes[InodeRecordOffset(spec, 2u)];
+    StoreLe32(rec + 4u, 0xFFFFFC00u);    // i_size: 4194303 blocks
+    StoreLe16(rec + 40u + 2u, 1u);       // one extent ...
+    StoreLe16(rec + 40u + 12u + 4u, 1u); // ... of one block; the rest are holes
+    const std::vector<u8> damaged = d.bytes;
+    nm[0] = '0';
+    const auto made = Ext4CreateFile(*v, 2u, nm, 0x01A4u, &ino);
+    EXPECT_FALSE(made.has_value());
+    EXPECT_TRUE(d.bytes == damaged); // no inode or block leaked
+    EXPECT_FALSE(Ext4Mkdir(*v, 2u, nm, &ino).has_value());
+    EXPECT_TRUE(d.bytes == damaged);
+}
+
 int main()
 {
     const u8 stack_top_anchor = 0u;
@@ -1600,6 +1645,7 @@ int main()
     TestReusedInodeGenerationDoesNotAlias();
     TestUnreadableBlockMapIsIoError();
     TestExt4ListDir();
+    TestOversizedDirectoryRefusesInsert();
 
     EXPECT_FALSE(g_dma_on_stack_detected);
     return duetos_host_test::finish_main("ext4_write_htree");
