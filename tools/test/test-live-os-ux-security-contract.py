@@ -366,6 +366,11 @@ class _MockQmpServer:
         self.serial_log = serial_log
         self.mode = mode
         self.purple_mode = purple_mode
+        # The Duet start menu: what it launched, and its search field / tile cursor.
+        self.launched: list[int] = []
+        self._start_open = False
+        self._start_query = ""
+        self._start_sel = 0
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(4)
@@ -420,6 +425,41 @@ class _MockQmpServer:
         self._frame_cache[(light, seed)] = frame
         filename.write_bytes(frame)
 
+    # Pinned tiles in rows of four (aero_start_menu.h kAeroStartPinnedApps) and the
+    # names the search field resolves, as `100 + role`, the id DispatchBootMenuAction prints.
+    _START_PINNED = (117, 104, 111, 101, 100, 107)
+    _START_SEARCH = {"calculator": 100, "notepad": 101, "task manager": 102, "files": 104, "browser": 111}
+
+    def _start_menu_key(self, keys: tuple[str, ...]) -> bool:
+        """The open Duet start menu takes the key: letters search, Enter opens the top hit
+        (the selected pinned tile when the field is empty), Right and Down move over the tiles."""
+        if keys == ("esc",):
+            self._start_open = False
+        elif keys == ("right",):
+            self._start_sel += 1
+        elif keys == ("down",):
+            self._start_sel += 4
+        elif keys == ("spc",):
+            self._start_query += " "
+        elif len(keys) == 1 and len(keys[0]) == 1 and keys[0].isalnum():
+            self._start_query += keys[0]
+        elif keys == ("ret",):
+            if self._start_query:
+                action = self._START_SEARCH.get(self._start_query)
+                if action is not None and self.mode == "start_search_wrong_app":
+                    action = 104
+            elif self._start_sel < len(self._START_PINNED):
+                action = self._START_PINNED[self._start_sel]
+            else:
+                action = None
+            self._start_open = False
+            if action is not None:
+                self.launched.append(action)
+                self._append_serial(f"[ui] menu fire action=0x{action:016x}")
+        else:
+            return False
+        return True
+
     def _append_serial(self, line: str) -> None:
         with self.serial_log.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
@@ -454,6 +494,11 @@ class _MockQmpServer:
                     self.key_chords.append(keys)
                     if keys == ("ctrl", "esc"):
                         self._append_serial("[ui] ^Esc Start menu toggle")
+                        self._start_open = not self._start_open
+                        self._start_query = ""
+                        self._start_sel = 0
+                    elif self._start_open and self._start_menu_key(keys):
+                        pass
                     elif keys == ("alt", "tab"):
                         self._append_serial("[ui] alt-tab")
                     elif keys == ("ctrl", "alt", "left"):
@@ -572,6 +617,14 @@ class LiveSuiteEndToEndMockQmpTests(unittest.TestCase):
                     "drsh_security_and_purple_scorecard",
                     "serial_health_gate",
                 ],
+            )
+            # Every launch opened the app its stage is about (the start menu's
+            # own ids), and the report names what the serial log confirmed.
+            self.assertEqual(server.launched, [100, 101, 102, 104, 111, 104, 101])
+            by_name = {s["name"]: s for s in summary["stages"]}
+            self.assertEqual(
+                by_name["app_launches_and_alt_tab"]["details"]["apps_launched"],
+                ["calculator", "notepad", "task manager"],
             )
             for required_chord in (
                 ("ctrl", "t"),
@@ -769,6 +822,41 @@ class LiveSuiteEndToEndMockQmpTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertFalse(summary["ok"])
             self.assertIn("browser_tabs_library_and_light_theme", summary["stages_failed"])
+
+    def test_run_suite_rejects_a_launch_that_opened_another_app(self) -> None:
+        # Pixels change whatever opens. A stage whose app did not open must fail.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "wrong_app"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            serial_log = out_dir / "serial.log"
+            serial_log.write_text("[purple] self-test PASS\nboot : metrics bringup-complete\n", encoding="utf-8")
+            server = _MockQmpServer(serial_log, mode="start_search_wrong_app")
+            try:
+                args = suite_mod.parse_args(
+                    [
+                        "--connect-only",
+                        "--qmp-endpoint",
+                        f"tcp:127.0.0.1:{server.port}",
+                        "--serial-log",
+                        str(serial_log),
+                        "--out-dir",
+                        str(out_dir),
+                        "--settle",
+                        "0",
+                        "--step-delay",
+                        "0.0005",
+                    ]
+                )
+                summary, rc = suite_mod.run_suite(args)
+            finally:
+                server.close()
+            self.assertEqual(rc, 1)
+            self.assertEqual(server.launched, [104] * 7)
+            for stage in ("app_launches_and_alt_tab", "browser_tabs_library_and_light_theme", "notes_inline_find"):
+                self.assertIn(stage, summary["stages_failed"])
+            self.assertNotIn("files_live_filter", summary["stages_failed"])
+            by_name = {s["name"]: s for s in summary["stages"]}
+            self.assertEqual(by_name["app_launches_and_alt_tab"]["details"]["apps_launched"], [])
 
     def test_run_suite_rejects_frozen_frames_even_when_serial_markers_fire(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
