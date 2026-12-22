@@ -755,8 +755,9 @@ DnsRoute NetDnsRouteFor(const char* name, u64 owner);
 bool NetDnsQueryRouted(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, const DnsRoute& route,
                        DnsQueryReceipt* out_receipt);
 
-/// Called once per lookup, in the caller's task context, before any packet is built. May
-/// block (a DoH exchange). `owner` is the query's principal (a PID or kDnsOwnerKernel).
+/// Called in the caller's task context, before any packet is built: once per NetDnsResolveA, and on every
+/// NetDnsQueryA, so a caller that repeats that one asks again. May block (a DoH or DoQ exchange). `owner` is the
+/// query's principal (a PID or kDnsOwnerKernel).
 using DnsRouteFn = DnsRoute (*)(const char* name, u64 owner);
 
 /// Install (or clear with nullptr) the route hook. With no hook every lookup is `Udp`.

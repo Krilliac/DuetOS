@@ -127,7 +127,7 @@ translates Winsock onto the same op table. Defined in
 | 9 | `kSockOpClose` | Close the socket |
 | 10 | `kSockOpGetSock` | Read local `sockaddr` |
 | 11 | `kSockOpGetPeer` | Read peer `sockaddr` |
-| 12 | `kSockOpResolveA` | Blocking A-record lookup, 3 s at most. -ENOENT: no such name; -ETIMEDOUT: no answer; -EAGAIN: no free place, or the resolver failed; -EINVAL: not sent |
+| 12 | `kSockOpResolveA` | Blocking A-record lookup. Waits 3 s at most for the DNS answer; with DoH or DoQ on, the wait for the encrypted exchange comes on top. -ENOENT: no such name; -ETIMEDOUT: no answer; -EAGAIN: no free place, or the resolver failed; -EINVAL: not sent |
 | 13 | `kSockOpGetLease` | Snapshot the active IPv4 configuration and source (legacy op name) |
 | 14 | `kSockOpPollEvents` | Non-blocking readiness probe (FD_READ / FD_WRITE / FD_ACCEPT / FD_CLOSE), backs the Winsock event surface (`net::SocketPollEvents`) |
 | 19 | `kSockOpSetOpt` | Set Winsock socket option (`SO_KEEPALIVE`, `SO_REUSEADDR`, `TCP_NODELAY`, `SO_RCVTIMEO`, `SO_SNDTIMEO`; timeouts in DWORD milliseconds, 0 or `0xFFFFFFFF` = none, expiry returns `-ETIMEDOUT`) |
@@ -681,12 +681,21 @@ and transaction id.
   (certificate revocation among them) always get in. When that share is used up, a further process
   lookup gets `Busy` instead of pushing one out. `NetDnsResolveA` (`net/dns_resolve.h`, behind
   `kSockOpResolveA`) then tries again every tick for the rest of its 3 s and returns -EAGAIN after
-  that. What is left: two processes that keep six threads between them asking for names nobody
-  answers can hold all six places and so delay or fail other processes' lookups for as long as they
-  go on, but not the kernel's. One process alone holds at most four;
-  a fifth name pushes out its own oldest lookup, which asks again after 100 ms, 400 ms and 1.6 s.
-  The name-resolution policy (`NetDnsRouteFor`) is asked once per lookup, not per retry, so counters
-  and encrypted exchanges are per lookup; a policy changed meanwhile applies from the next lookup on.
+  that. The 3 s start once the policy has decided: with DoH or DoQ on, up to 5 s for a turn and then
+  the exchange itself come first (DoQ gives up on a silent server after 3 s, DoH on a connected one
+  after 30 s), so a dead encrypted server with `fallback` still leaves the plain query its full
+  wait, and an address found late is still returned. What is left: two processes that keep six
+  threads between them asking for names nobody answers can hold all six places and so delay or fail
+  other processes' lookups for as long as they go on, but not the kernel's. With DoH or DoQ on there
+  is a tighter limit: all lookups that go there take turns on one encrypted exchange, in no order
+  and without a share per process, so one program that keeps asking slow names can delay or fail the
+  lookups of all others, the kernel's included (after 5 s without a turn: plain DNS with `fallback`,
+  else refused). One process alone holds at most four; a fifth name pushes out its own oldest
+  lookup, which asks again after 100 ms, 400 ms and 1.6 s. The name-resolution policy
+  (`NetDnsRouteFor`) is asked once per program lookup, not per retry, so counters and encrypted
+  exchanges are per lookup; a policy changed meanwhile applies from the next lookup on. The browser
+  and the certificate revocation check repeat `NetDnsQueryA` instead, and each repeat asks the
+  policy again.
 - **Ports.** A lookup never draws a port whose UDP binding still exists, also not one that is just
   being given back: it would share that binding and lose it.
 - **A lookup ends with its last waiter.** Receipts are counted per principal. `NetDnsQueryCancel`

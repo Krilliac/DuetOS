@@ -21,8 +21,8 @@ enum class DnsResolveStatus : u8
     NotSent,    ///< refused by the name-resolution policy, malformed name, or no way to the resolver
 };
 
-/// Look `name` up at `resolver_ip` for `owner` (a PID) and wait up to `max_ticks` for the answer. `*out_ip` is written
-/// only with Ok.
+/// Look `name` up at `resolver_ip` for `owner` (a PID) and wait up to `max_ticks` for the answer. The name-resolution
+/// policy decides first, and the time it takes (a DoH or DoQ exchange) comes on top. `*out_ip` is written only with Ok.
 DnsResolveStatus NetDnsResolveA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, u64 max_ticks,
                                 Ipv4Address* out_ip);
 

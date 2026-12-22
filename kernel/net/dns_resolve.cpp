@@ -17,20 +17,22 @@ DnsResolveStatus NetDnsResolveA(u32 iface_index, Ipv4Address resolver_ip, const 
     // Waiting for a free place is not an attempt: that may take the whole budget.
     constexpr u32 kMaxAttempts = 4;
     constexpr u64 kFirstPauseTicks = 10;
+    // Every way out, a kill included, gives the place back.
+    DnsQueryReceipt receipt = kInvalidDnsQueryReceipt;
+    const DnsQueryHold hold(receipt);
+    DnsResolveStatus status = DnsResolveStatus::TryAgain;
+    // Once: it may be a whole encrypted exchange.
+    const DnsRoute route = NetDnsRouteFor(name, owner);
+    if (route.kind == DnsRouteKind::Refused)
+        return DnsResolveStatus::NotSent;
+    // The budget starts only now. A dead encrypted resolver must leave time for the plain query that the policy then
+    // allows, and an address the policy found counts however long it took.
     const u64 start = time::TickCount();
     const auto left = [&]
     {
         const u64 used = time::TickCount() - start;
         return used < max_ticks ? max_ticks - used : 0;
     };
-    // Every way out, a kill included, gives the place back.
-    DnsQueryReceipt receipt = kInvalidDnsQueryReceipt;
-    const DnsQueryHold hold(receipt);
-    DnsResolveStatus status = DnsResolveStatus::TryAgain;
-    // Once, and inside the budget: it may be a whole encrypted exchange.
-    const DnsRoute route = NetDnsRouteFor(name, owner);
-    if (route.kind == DnsRouteKind::Refused)
-        return DnsResolveStatus::NotSent;
     for (u32 attempt = 0; attempt < kMaxAttempts && left() != 0 && !sched::SchedCurrentTaskKillPending();)
     {
         if (!NetDnsQueryRouted(iface_index, resolver_ip, name, owner, route, &receipt))
