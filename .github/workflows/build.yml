@@ -1330,6 +1330,8 @@ jobs:
     #   iommu-bridge-alias-smoke.sh: iommu-smoke.sh under iommu=strict with
     #     virtio-rng behind a pcie-pci-bridge; the alias domain line, no
     #     refusal, no DMA fault, MSI-X re-map self-test with tables > 0.
+    #   iommu-root-bus-smoke.sh: the same with the bridge on a second PCI root
+    #     bus (pxb-pcie); both root buses read from ACPI, nothing refused.
     #   virtio-console-klog-smoke.sh: klog mirrored to a virtconsole host file,
     #     plus a virtcon=off negative control.
     #   sdhci-pci-smoke.sh: sdhci-pci + sd-card bound as sd0; LBA 0 reads the
@@ -1383,6 +1385,7 @@ jobs:
           - usb-profiles-smoke.sh
           - iommu-smoke.sh
           - iommu-bridge-alias-smoke.sh
+          - iommu-root-bus-smoke.sh
           - virtio-console-klog-smoke.sh
           - sdhci-pci-smoke.sh
           - iommu-fault-probe-smoke.sh
@@ -1475,7 +1478,7 @@ jobs:
             # Strict per-device domains + fault probe + the extra devices (igb,
             # virtio-serial, virtio-keyboard) so their domain checks guard CI
             iommu-smoke.sh) export DUETOS_TIMEOUT=180 IOMMU_STRICT=1 IOMMU_FAULT_PROBE=1 IOMMU_EXTRA_DEVICES=1 ;;
-            iommu-bridge-alias-smoke.sh|iommu-fault-probe-smoke.sh) export DUETOS_TIMEOUT=180 ;;
+            iommu-bridge-alias-smoke.sh|iommu-root-bus-smoke.sh|iommu-fault-probe-smoke.sh) export DUETOS_TIMEOUT=180 ;;
             *) export DUETOS_TIMEOUT=600 ;;
           esac
           set +e
