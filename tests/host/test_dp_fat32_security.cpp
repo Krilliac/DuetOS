@@ -20,6 +20,7 @@
 #include "drivers/storage/block.h"
 #include "fs/fat32.h"
 #include "fs/fat32_internal.h"
+#include "fs/fat32_write_internal.h"
 #include "fs/mount.h"
 #include "fs/system_reserved.h"
 #include "host_test_helper.h"
@@ -837,6 +838,34 @@ void TestFailedForeignMountFreesItsSlot()
         EXPECT_TRUE(Fat32Volume(i) == nullptr);
 }
 
+// A writable volume that was stopped later (a failed folder move latches it
+// read-only) is not the read-only volume a foreign mount shares. The backend
+// takes a new slot beside it, which a failed mount has to give back.
+void TestFailedForeignMountBesideALatchedVolumeFreesItsSlot()
+{
+    ResetAll();
+    const u32 h0 = MakeDisk(0u, kBpbSectors);
+    const u32 h = MakeDisk(1u, kBpbSectors);
+    u32 first = 0;
+    u32 writable = 0;
+    EXPECT_TRUE(Fat32Format(h0, kBpbSectors));
+    EXPECT_TRUE(Fat32Format(h, kBpbSectors));
+    EXPECT_TRUE(Fat32Probe(h0, &first));
+    EXPECT_TRUE(Fat32Probe(h, &writable));
+    EXPECT_TRUE(writable >= 1u);
+    if (writable == 0u || writable >= kMaxVolumes)
+        return;
+    internal_write::Fat32LatchShared(*Fat32Volume(writable), Fat32Volume(writable)->root_cluster, "test");
+    EXPECT_TRUE(Fat32VolumeIsReadOnly(Fat32Volume(writable)));
+
+    EXPECT_EQ(duetos::fs::VfsMountForeignFat32ReadOnly("/mnt/x", h), duetos::fs::kInvalidMountId);
+    u32 slots = 0;
+    for (u32 i = 0; i < kMaxVolumes; ++i)
+        slots += Fat32Volume(i) != nullptr && Fat32Volume(i)->block_handle == h ? 1u : 0u;
+    EXPECT_EQ(slots, 1u);
+    EXPECT_TRUE(Fat32Volume(writable) != nullptr);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -860,6 +889,8 @@ int main(int argc, char** argv)
         TestFileOperationsRefuseDirectory();
     if (want("failed_foreign_mount"))
         TestFailedForeignMountFreesItsSlot();
+    if (want("failed_foreign_mount_latched"))
+        TestFailedForeignMountBesideALatchedVolumeFreesItsSlot();
 
     return duetos_host_test::finish_main("dp_fat32_security");
 }
