@@ -12130,3 +12130,38 @@ target_sources(test_selfthink_persist_flush PRIVATE "${CMAKE_SOURCE_DIR}/../../k
 
 # m-usb-input: toasts are raised under the compositor lock, in every kernel file.
 add_test(NAME notify_lock_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-notify-lock-contract.py")
+
+# m-usb-input: keyboards from the port scan to the Caps Lock report on a model
+# xHCI controller whose endpoint 0 halts on a STALL.
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    add_host_test(xhci_keyboard_ep0)
+    target_compile_definitions(test_xhci_keyboard_ep0 PRIVATE DUETOS_HOST_TEST=1)
+    target_include_directories(
+        test_xhci_keyboard_ep0 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/hid_rust/include"
+    )
+    target_sources(
+        test_xhci_keyboard_ep0
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/keymaps.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/hid_descriptor.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_context.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_control.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_descparse.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_enum.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ep_recover.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_input.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_speed.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp"
+    )
+    host_kernel_function(xhci_keyboard_ep0 drivers/usb/xhci_ring.cpp "bool AllocZeroPageForAc64" xke_alloc_ac64)
+    host_kernel_function(xhci_keyboard_ep0 drivers/usb/xhci_ring.cpp "bool AllocZeroPage" xke_alloc)
+    host_kernel_function(xhci_keyboard_ep0 drivers/usb/xhci_ring.cpp "bool PollUntil" xke_poll_until)
+    host_kernel_function(xhci_keyboard_ep0 drivers/usb/xhci_ring.cpp "u64 EnqueueRingTrb" xke_enqueue)
+    host_kernel_function(xhci_keyboard_ep0 drivers/usb/xhci_ring.cpp "u64 SubmitCmd" xke_submit)
+    host_kernel_function(xhci_keyboard_ep0 drivers/usb/xhci_ring.cpp "void AdvanceEventRing" xke_advance)
+    add_dependencies(test_xhci_keyboard_ep0 duetos_usbhid_host_rust)
+    target_link_libraries(test_xhci_keyboard_ep0 PRIVATE "${DUETOS_USBHID_HOST_STATICLIB}")
+    set_property(TARGET test_xhci_keyboard_ep0 APPEND PROPERTY LINK_DEPENDS "${DUETOS_USBHID_HOST_STATICLIB}")
+endif()
