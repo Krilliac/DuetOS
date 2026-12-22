@@ -8,7 +8,8 @@
 //   1. Text mode and the prompt leave nothing behind when the desktop returns.
 //   2. While the prompt is up nothing covers it: not a compose that was already
 //      running when it opened, not a direct painter, not a mode change.
-//   3. An image is allowed only if its prompt was on the screen.
+//   3. An image is allowed only if its prompt was on the screen: not while the
+//      display is dark, and not after a driver lost the pixels.
 #include "desktop_compose_fixture.h"
 
 #include <chrono>
@@ -71,6 +72,8 @@ void ResetInput()
     g_clock_held = false;
     g_on_tick = nullptr;
     g_login_active = false;
+    g_dpms = duetos::drivers::gpu::DpmsState::On;
+    g_top_window = nullptr;
     g_answer_from = ~0ULL;
     g_answer_sent = 0;
 }
@@ -237,6 +240,124 @@ void DirectPaintersDoNotCoverThePrompt(const Picture& clean)
     const u32 covered = DifferInPrompt(clean, g_up);
     std::printf("direct painters: %u px of the prompt are covered\n", covered);
     EXPECT_EQ(covered, 0u);
+}
+
+// A window whose pixels equal the prompt lies below it, and its caret blinked
+// just before the prompt opened: a block written straight to the live surface,
+// known to the compositor only as a queued rectangle (CaretFlipDirect, and
+// the pointer sprite in cursor.cpp).
+void DirectWriteBeforeThePromptIsPaintedOver(const Picture& clean)
+{
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    static const u32* under;
+    under = clean.px.data();
+    g_top_window = [] { FramebufferBlit(0, 0, under, 1024, 768, 1024); };
+    Composes(2);
+    EXPECT_EQ(DifferInPrompt(clean, Shot(s)), 0u);
+    CompositorLock();
+    FramebufferFillRect(308, 300, 64, 32, 0x00FFFFFF); // on the image's name
+    FramebufferInvalidateSnapshot(308, 300, 64, 32);
+    CompositorUnlock();
+    g_surface = &s;
+    g_shot_at = 200;
+    g_on_tick = [](u64 t)
+    {
+        if (t == g_shot_at)
+            g_up = Shot(*g_surface);
+    };
+    g_answer_from = 300;
+    EXPECT_TRUE(RunPrompt("evil.exe", 0) == PromptChoice::AllowOnce);
+    const u32 covered = DifferInPrompt(clean, g_up);
+    std::printf("caret blink before the prompt: %u px of it are covered\n", covered);
+    EXPECT_EQ(covered, 0u);
+    ResetInput();
+}
+
+// VMware SVGA II comes back from DPMS: the VGA half owned the memory, and the
+// ui ticker asks for a full repaint (Svga2Poll, then DesktopCompose).
+void LostPixelsArePaintedAgain(const Picture& clean, u64 answer_from, PromptChoice want)
+{
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    Composes(2);
+    g_surface = &s;
+    g_shot_at = 150;
+    g_on_tick = [](u64 t)
+    {
+        if (t == 100)
+        {
+            std::memset(g_surface->mem, 0, g_surface->bytes);
+            duetos::drivers::gpu::g_svga.repaint = true;
+            duetos::drivers::gpu::g_svga.width = 1024;
+            duetos::drivers::gpu::g_svga.height = 768;
+            CompositorLock();
+            EXPECT_TRUE(duetos::drivers::gpu::Svga2Poll());
+            DesktopCompose(kDesktop, nullptr);
+            CompositorUnlock();
+        }
+        if (t == g_shot_at)
+            g_up = Shot(*g_surface);
+    };
+    g_answer_from = answer_from;
+    EXPECT_TRUE(RunPrompt("evil.exe", 400) == want);
+    const u32 lost = DifferInPrompt(clean, g_up);
+    std::printf("the driver lost the pixels: %u px of the prompt are missing\n", lost);
+    EXPECT_EQ(lost, 0u);
+    ResetInput();
+}
+
+// The display is dark (DPMS) while the answer is typed.
+void DarkDisplayTakesNoAnswer()
+{
+    using duetos::drivers::gpu::DpmsState;
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    Composes(2);
+    g_on_tick = [](u64 t)
+    {
+        if (t == 100)
+            g_dpms = DpmsState::Off;
+    };
+    g_answer_from = 300;
+    EXPECT_TRUE(RunPrompt("evil.exe", 0) == PromptChoice::Deny);
+
+    // It wakes up again: the quiet second starts over, then the answer counts.
+    ResetInput();
+    g_on_tick = [](u64 t)
+    {
+        if (t == 100)
+            g_dpms = DpmsState::Standby;
+        if (t == 200)
+            g_dpms = DpmsState::On;
+    };
+    g_answer_from = 400;
+    EXPECT_TRUE(RunPrompt("evil.exe", 0) == PromptChoice::AllowOnce);
+    ResetInput();
+}
+
+// The task that plans caret blinks and animations asks who owns the screen.
+// The frame that closes the prompt wakes it, so the answer has to be the
+// desktop by then.
+void DesktopOwnsTheScreenAgainWithTheClosingFrame()
+{
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    Composes(2);
+    static int during;
+    static int closing;
+    during = closing = -1;
+    g_on_tick = [](u64 t)
+    {
+        if (t == 150)
+            during = DesktopOwnsScreen();
+    };
+    g_top_window = [] { closing = DesktopOwnsScreen(); };
+    EXPECT_TRUE(RunPrompt("evil.exe", 300) == PromptChoice::Deny);
+    EXPECT_EQ(during, 0);
+    EXPECT_EQ(closing, 1);
+    ResetInput();
+    EXPECT_TRUE(DesktopOwnsScreen());
 }
 
 // The resolution changes under the prompt (a driver restart, a mode switch).
@@ -448,6 +569,11 @@ int main()
     const Picture clean = CleanPrompt(1024, 768, kNative);
     PromptOverARunningCompose(clean);
     DirectPaintersDoNotCoverThePrompt(clean);
+    DirectWriteBeforeThePromptIsPaintedOver(clean);
+    LostPixelsArePaintedAgain(clean, 300, PromptChoice::AllowOnce);
+    LostPixelsArePaintedAgain(clean, 99, PromptChoice::Deny); // 'y' before, Enter after
+    DarkDisplayTakesNoAnswer();
+    DesktopOwnsTheScreenAgainWithTheClosingFrame();
     PromptSurvivesAModeChange();
     LongNameStaysInside();
     NameIsBounded();

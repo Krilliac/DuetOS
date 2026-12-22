@@ -7000,7 +7000,7 @@ if(NOT MSVC)
     file(
         CONFIGURE
         OUTPUT "${_gp_shim}/arch/x86_64/cpu.h"
-        CONTENT "#pragma once\n#include \"util/types.h\"\nnamespace duetos::arch\n{\nu8 Inb(u16 port);\n}\n"
+        CONTENT "#pragma once\n#include \"util/types.h\"\nnamespace duetos::arch\n{\nu8 Inb(u16 port);\nu64 ReadRflags();\nvoid Cli();\nvoid Sti();\n}\n"
         @ONLY
     )
     add_host_test(guard_prompt_gp)
@@ -7010,6 +7010,8 @@ if(NOT MSVC)
     host_kernel_function(guard_prompt_gp security/guard.cpp "void FlushPromptInput" gp_flush_prompt_input)
     host_kernel_function(guard_prompt_gp security/guard.cpp "void ShowPromptDecision" gp_show_prompt_decision)
     host_kernel_function(guard_prompt_gp security/guard.cpp "PromptChoice PromptUser" gp_prompt_user)
+    host_kernel_function(guard_prompt_gp security/guard.cpp "bool GuardPromptActive" gp_prompt_active)
+    host_kernel_function(guard_prompt_gp security/broker.cpp "bool RunPrompt" gp_broker_run_prompt)
     host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "i32 SerialReadByteNonblocking" gp_serial_read_byte)
     host_kernel_function(seal_console_sc arch/x86_64/serial.cpp "i32 SerialReadByteNonblocking" sc_serial_read_byte)
     file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/security/guard.cpp" _gp_guard_src)
@@ -12940,6 +12942,8 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     target_include_directories(test_guard_prompt_race PRIVATE "${CMAKE_CURRENT_BINARY_DIR}") # the .inc files below
     host_kernel_function(desktop_compose_screen drivers/video/widget.cpp "void DesktopCompose" dcf_desktop_compose)
     host_kernel_function(desktop_compose_screen drivers/video/widget.cpp "void SetDisplayMode" dcf_set_display_mode)
+    host_kernel_function(desktop_compose_screen drivers/video/widget.cpp "bool DesktopOwnsScreen" dcf_desktop_owns_screen)
+    host_kernel_function(desktop_compose_screen drivers/gpu/svga2.cpp "bool Svga2Poll" dcf_svga2_poll)
     host_kernel_function(desktop_compose_screen security/guard.cpp "const char* KindName" dcf_kind_name)
     host_kernel_function(desktop_compose_screen security/guard.cpp "const char* VerdictName" dcf_verdict_name)
     host_kernel_function(desktop_compose_screen security/guard.cpp "const char* FindingName" dcf_finding_name)

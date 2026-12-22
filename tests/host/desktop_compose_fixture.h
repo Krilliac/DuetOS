@@ -6,6 +6,7 @@
 #include "framebuffer_surface_fixture.h"
 
 #include "arch/x86_64/timer.h"
+#include "drivers/gpu/dpms.h"
 #include "drivers/input/hid_console.h"
 #include "drivers/input/ps2kbd.h"
 #include "security/auth.h"
@@ -31,6 +32,7 @@ inline std::atomic<u32> g_answer_sent{0};
 inline std::mutex g_compositor;
 inline std::atomic<std::thread::id> g_compositor_owner{};
 inline u32 g_login_paints = 0;
+inline std::atomic<duetos::drivers::gpu::DpmsState> g_dpms{duetos::drivers::gpu::DpmsState::On};
 } // namespace fbtest
 
 namespace duetos::arch
@@ -120,6 +122,36 @@ bool SecureAttentionScreenActive()
 }
 void SecureAttentionRepaint() {}
 } // namespace duetos::security
+namespace duetos::drivers::gpu
+{
+DpmsState DpmsGet()
+{
+    return fbtest::g_dpms;
+}
+// What the ui ticker asks before each frame: VMware SVGA II after DPMS.
+namespace
+{
+struct GpuDomainScope
+{
+    bool Held() const { return true; }
+};
+struct SvgaStub
+{
+    bool enabled = true, unsettled = false, probe_queued = false, repaint = false;
+    u32 width = 0, height = 0;
+} g_svga;
+bool Svga2Ready()
+{
+    return true;
+}
+void SettleAfterModeSet() {}
+bool QueueUpdate(u32, u32, u32, u32)
+{
+    return true;
+}
+} // namespace
+#include "dcf_svga2_poll.inc"
+} // namespace duetos::drivers::gpu
 namespace duetos::sched
 {
 u64 SchedNowTicks()
@@ -310,11 +342,14 @@ void ConsoleRedraw()
         FramebufferDrawString(16, 16, "duetos> _", 0x00FFFFFF, 0);
 }
 void (*g_mid_compose)() = nullptr;
+void (*g_top_window)() = nullptr; // painted over everything else
 void WindowDrawAllOrdered()
 {
     if (g_mid_compose != nullptr)
         g_mid_compose();
     FramebufferFillRect(240, 160, 500, 400, 0x00F0F0F0);
+    if (g_top_window != nullptr)
+        g_top_window();
 }
 void TaskbarRedraw()
 {
@@ -324,6 +359,7 @@ void TaskbarRedraw()
 
 #include "dcf_desktop_compose.inc"
 #include "dcf_set_display_mode.inc"
+#include "dcf_desktop_owns_screen.inc"
 } // namespace duetos::drivers::video
 
 namespace duetos::security
