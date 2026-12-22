@@ -60,6 +60,7 @@ typedef unsigned long long USIZE_T;
 #define WSAEHOSTDOWN 10064
 #define WSAEHOSTUNREACH 10065
 #define WSAHOST_NOT_FOUND 11001
+#define WSATRY_AGAIN 11002
 
 static int g_wsa_last_error = 0;
 
@@ -747,6 +748,13 @@ __declspec(dllexport) const char* inet_ntop(INT af, const void* src, char* dst, 
     return dst;
 }
 
+/* kSockOpResolveA failure: no answer (-ETIMEDOUT) and a busy or failing
+ * resolver (-EAGAIN) say nothing about the name. */
+static int ws2_resolve_error(long long rv)
+{
+    return (rv == -11 || rv == -110) ? WSATRY_AGAIN : WSAHOST_NOT_FOUND;
+}
+
 /* Static hostent storage. Single-threaded callers only — matches the
  * Win32 documented behaviour ("the buffer is allocated by Windows and
  * the calling thread must copy any data it wants to keep before the
@@ -777,7 +785,7 @@ __declspec(dllexport) void* gethostbyname(const char* n)
         ws2_op(12 /* kSockOpResolveA */, (long long)g_gethostbyname_name, (long long)&g_gethostbyname_addr_be, 0, 0, 0);
     if (rv < 0)
     {
-        g_wsa_last_error = WSAHOST_NOT_FOUND;
+        g_wsa_last_error = ws2_resolve_error(rv);
         return (void*)0;
     }
     g_gethostbyname_addr_list[0] = (char*)&g_gethostbyname_addr_be;
@@ -1058,8 +1066,8 @@ __declspec(dllexport) INT getaddrinfo(const char* node, const char* service, con
         long long rv = ws2_op(12 /* kSockOpResolveA */, (long long)name_copy, (long long)&resolved_be, 0, 0, 0);
         if (rv < 0)
         {
-            g_wsa_last_error = WSAHOST_NOT_FOUND;
-            return WSAHOST_NOT_FOUND;
+            g_wsa_last_error = ws2_resolve_error(rv);
+            return g_wsa_last_error;
         }
         addr_be = resolved_be;
         ws2_dns_cache_insert(node, addr_be);
