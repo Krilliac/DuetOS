@@ -1456,6 +1456,9 @@ struct WaitQueue
 {
     Task* head;
     Task* tail;
+    /// Set by a waiter whose wait is as long as what it waits for (a process
+    /// to exit, nothing at all): the hung-task detector skips it.
+    bool idle_wait;
 };
 
 /// Result from a result-bearing cancellable wait-queue operation. The shared
