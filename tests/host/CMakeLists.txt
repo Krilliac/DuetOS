@@ -11681,6 +11681,7 @@ host_kernel_function(ui_ticker_loop core/boot_tasks.cpp "void UiTickerTask" utl_
 target_sources(
     test_ui_ticker_loop
     PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/render_stats.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/i18n/live_ui_hooks.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/i18n/locale_table.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/i18n/ime_input_bridge.cpp"

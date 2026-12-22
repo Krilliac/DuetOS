@@ -30,6 +30,7 @@
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/netpanel.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/render_stats.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/sound_cue.h"
 #include "drivers/video/taskbar.h"
@@ -98,6 +99,11 @@ void SetClock(u64 now)
 }
 
 } // namespace
+
+namespace duetos::util
+{
+void SatLogClamp(const char*, u64, u64, void*) {}
+} // namespace duetos::util
 
 namespace duetos::sync
 {
@@ -440,10 +446,14 @@ void SpeakAgain()
 
 int main()
 {
-    // Nothing happens: no compose.
+    // Nothing happens: no compose, but every pass is counted. `gfx stats` prints
+    // that count, and tools/test/gfx-frames-clean-smoke.sh reads it as the sign
+    // that the ticker still runs.
     Reset();
+    duetos::drivers::video::RenderStatsReset();
     RunAfterFirstPass(2000, {});
     EXPECT_TRUE(g_frames.empty());
+    EXPECT_EQ(duetos::drivers::video::RenderStatsRead().ui_ticker_passes, (2000 - 1) / kPass);
 
     // A caption is painted within one pass of the post and erased within one
     // pass of its deadline. Those are the only two composes it costs.
