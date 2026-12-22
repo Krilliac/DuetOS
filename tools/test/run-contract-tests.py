@@ -25,7 +25,8 @@ NOTES
     Tests run side by side (--jobs, default: one per processor, at most 8). A
     test that does not pass next to others runs again alone and that verdict
     counts; a NOTE line names it, because needing to be alone is a finding
-    about the test. WALL is the time the run took, SUM the time of all tests.
+    about the test. A test selected on its own, or run with --jobs 1, gets no
+    second run. WALL is the time the run took, SUM the time of all tests.
 
     The default per-test timeout is deliberately generous:
     test-parallel-claim-safety.py drives real git repos through subprocess
@@ -88,7 +89,7 @@ def run_one(test: Path, timeout: int) -> dict:
 
 def run_all(tests: list[Path], timeout: int, jobs: int) -> list[dict]:
     """Results in the order of `tests`, whatever order they finish in."""
-    if jobs == 1:
+    if jobs == 1 or len(tests) == 1:  # nothing runs next to a test: its first verdict counts
         return [run_one(test, timeout) for test in tests]
     with ThreadPoolExecutor(jobs) as pool:
         results = list(pool.map(lambda test: run_one(test, timeout), tests))
