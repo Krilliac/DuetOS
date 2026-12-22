@@ -457,10 +457,10 @@ void TestReplacingIsChargedByLength()
         EXPECT_TRUE(extra >= 7 * 400);
     }
     // A `$<` that is never closed looks for its `>` once per match, not once
-    // per `$<`. No step shows that, so this measures processor time: 40 matches
-    // read 1.2 million characters instead of 9 billion.
+    // per `$<`. No step shows that, so this measures processor time: five
+    // matches read 1.2 million characters instead of 72 billion.
     const std::clock_t begin = std::clock();
-    const Eval open = Run("var m='$<'.repeat(15000); 'x'.repeat(40).replace(/(?<n>x)/g,m).length;", kMaxBudget);
+    const Eval open = Run("var m='$<$<'.repeat(60000); 'xxxxx'.replace(/(?<n>x)/g,m).length;", kMaxBudget);
     const double seconds = static_cast<double>(std::clock() - begin) / CLOCKS_PER_SEC;
     if (open.text != "1200000" || seconds >= 2.0)
         std::fprintf(stderr, "  unclosed $<: \"%s\", error %u, %.2f s\n", open.text.c_str(),
