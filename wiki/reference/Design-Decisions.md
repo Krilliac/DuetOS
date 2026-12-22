@@ -19210,3 +19210,12 @@ Rejected:
 - A user-mode poll loop for timeouts: it would leave `ws2_32` callers, which share the kernel socket, unbounded.
 - Infinite WinINet defaults: a silent server would hang every program that sets no timeout.
 - Reading a timeout value as signed: it refused `INFINITE`.
+
+### A restored theme is published by `SessionRestoreApply`, once (2026-12-21, fx-theme-restore)
+
+- **Decision:** `SessionRestoreApply` compares the theme id before and after it applied `SESSION.CFG` and calls `ThemeApplyToAll` once, under `CompositorLock` and after the session mutex is released, when it changed. `theme <name>` in the shell publishes and repaints even when that theme is already current.
+- **Why:** `ThemeSet` switches the id only. The dock, menus, window frames and buttons keep the colours published before the session is read, so every restart with a saved theme other than the boot theme showed two themes mixed.
+
+Rejected:
+- Publishing in the `theme=` branch of `ApplyOne`: the boot self-test feeds that branch a theme and puts only the id back, so its colours would stay on screen; it also runs with the session mutex held, and the session self-checks take the compositor lock first.
+- Publishing inside `ThemeSet`: it is called from self-tests and from callers that do not hold the compositor lock.
