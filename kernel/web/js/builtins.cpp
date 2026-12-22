@@ -1984,6 +1984,7 @@ static Result<JsValue> StrSplit(Interp& I, const JsValue& recv, const JsValue* a
         return Err{ErrorCode::OutOfMemory};
     if (!s)
         return JsValue::Obj(arr);
+    I.Charge(s->len); // the parts add up to the text, however little is searched
     JsValue sep = ArgOr(args, argc, 0);
     // Regex separator: delegate to the regex splitter.
     if (sep.type == JsType::Object && sep.as.obj && sep.as.obj->regexp)
