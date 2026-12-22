@@ -1349,31 +1349,31 @@ u32 BlockDeviceGeneration(u32 handle)
     return handle < g_disk_count ? g_disks[handle].generation : 0u;
 }
 
-// As drivers/storage/block.h: expected generation 0 switches the check off.
+// As drivers/storage/block.cpp: expected generation 0 is refused, not "any".
 i32 BlockDeviceReadForGeneration(u32 handle, u32 expected, u64 lba, u32 count, void* buf)
 {
-    if (expected != 0u && expected != BlockDeviceGeneration(handle))
+    if (expected == 0u || expected != BlockDeviceGeneration(handle))
         return -1;
     return BlockDeviceRead(handle, lba, count, buf);
 }
 
 i32 BlockDeviceWriteForGeneration(u32 handle, u32 expected, u64 lba, u32 count, const void* buf)
 {
-    if (expected != 0u && expected != BlockDeviceGeneration(handle))
+    if (expected == 0u || expected != BlockDeviceGeneration(handle))
         return -1;
     return BlockDeviceWrite(handle, lba, count, buf);
 }
 
 i32 BlockDeviceFlushForGeneration(u32 handle, u32 expected)
 {
-    if (expected != 0u && expected != BlockDeviceGeneration(handle))
+    if (expected == 0u || expected != BlockDeviceGeneration(handle))
         return -1;
     return BlockDeviceFlush(handle);
 }
 
 bool BlockOwnedRegionAddForGeneration(u32 handle, u32 expected, u64 first_lba, u64 count, const char* tag)
 {
-    if (expected != 0u && expected != BlockDeviceGeneration(handle))
+    if (expected == 0u || expected != BlockDeviceGeneration(handle))
         return false;
     BlockOwnedRegionAdd(handle, first_lba, count, tag);
     return true;
