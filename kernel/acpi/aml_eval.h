@@ -110,6 +110,15 @@ bool AmlEvaluateInteger(const char* path, u64* out, const AmlValue* args = nullp
 bool AmlEvaluatePackageInts(const char* path, u64* out, u32 cap, u32* count, const AmlValue* args = nullptr,
                             u32 argc = 0);
 
+// Evaluate a method/name that returns a Package and report whether
+// `match` accepts one of its top-level elements. For lists that may
+// hold strings (`_CID`), which the integer flattener above cannot
+// show. `match` runs while the 26 KiB arena is on the stack and must
+// not evaluate AML itself, which would put a second one there.
+// Returns false also when the path is missing / evaluation failed /
+// the result is not a Package.
+bool AmlPackageAnyElement(const char* path, bool (*match)(const AmlValue& element));
+
 // Run a raw method-body TermList directly (used by the boot
 // self-test to exercise the interpreter on synthetic bytecode
 // without depending on firmware DSDT contents). `aml`/`len`

@@ -19408,3 +19408,15 @@ Rejected:
 - Raising the luma threshold from 64 to about 100: luma distance does not track the ratio. White on 0x999999 is 102 luma apart and reads at 2.85:1, so the next theme would fail the same way.
 - Only dark slate and white as fallback inks: neither reaches 4.5:1 on 0x0078D7, 0x8B5CF6, 0x0F8C80 or 0x0284C7 (white stops at 4.49:1 on the first). Black does, so it is the last resort.
 - Floating point for the ratio: not available in kernel paint paths. A 256-entry linearisation table (512 bytes) and one 64-bit divide per ratio stay within 0.008 of the floating-point value (host test `button_ink_contrast`).
+
+### Root buses come from ACPI, and an unknown one refuses rewritten ids (2026-12-21, c-dma-alias)
+
+- **Decision:** `DmaAliasResolve` takes the segment's root buses, read once from the ACPI host bridges (`AcpiPciRootBuses`). A bridge whose bus window reaches another root bus is `Untrusted`. When the machine has several host bridges and one bus number is unknown, every id a bridge rewrites is refused; a function that keeps its own id still attaches.
+- **Why:** a type-1 function on root bus 0 that names root bus 0x40 as its secondary is that bus's only claimant and looks like a real bridge in config space, so it received the DMA mappings of every function there.
+- **Revisit when:** the AML namespace table grows past 512 objects or its walker enters `If` blocks; the "one host bridge found" case can then be trusted on large firmware.
+
+Rejected:
+- Dropping the forged claim and letting the victim attach with its own id. The topology is then known to be hostile or misread; every other bad claim is refused as well.
+- `_CRS` before `_BBN` (the Linux order). The v0 interpreter has no `CreateWordField`, so a `_CRS` method that patches its template would report the unpatched range, usually bus 0. `_CRS` is read when `_BBN` is absent, unreadable or 0.
+- Treating a full namespace table as "root buses unknown" on a machine with one host bridge. Real firmware often declares more than 512 objects, and conventional slots on single-root boards would stop working under `iommu=strict`.
+- Root buses from the ECAM sweep (buses no bridge claims). A forged claim removes its victim from exactly that list.

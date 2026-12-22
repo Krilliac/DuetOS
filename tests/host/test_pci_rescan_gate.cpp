@@ -15,11 +15,17 @@
 //      instead of a table mixed from two enumerations (which can drop a
 //      second claimant of a bus and turn a refused topology into an alias),
 //      and a full device table is logged once.
+//   5. LoadRootBuses (extracted verbatim) reads the ACPI root buses at the
+//      first cycle that finds the AML namespace built, and only then: boot
+//      runs one PCI cycle before the ACPI tables are parsed.
 // Writer serialisation (the cycle mutex around PciEnumerate / PciTeardown /
 // PciRescan / PciTryRescan) is pinned by tools/test/test-pci-cycle-lock-contract.py.
 
 #include "host_test_helper.h"
 
+#include "acpi/aml.h"
+#include "acpi/pci_roots.h"
+#include "arch/x86_64/serial.h"
 #include "drivers/pci/pci.h"
 #include "drivers/pci/pci_cycle.h"
 
@@ -82,6 +88,11 @@ u64 PciDeviceCount()
     return __atomic_load_n(&g_device_count, __ATOMIC_ACQUIRE);
 }
 bool g_dma_alias_full_table_logged = false;
+// Root buses read from ACPI at the first enumeration.
+u8 g_root_buses[256] = {};
+u32 g_root_bus_count = 0;
+bool g_root_buses_complete = true;
+bool g_root_buses_loaded = false;
 } // namespace duetos::drivers::pci
 
 namespace
@@ -120,6 +131,44 @@ DmaAliasBridge PciDescribeDmaAliasBridge(DeviceAddress bridge)
 }
 
 #include "pcirg_dma_alias.inc"
+} // namespace duetos::drivers::pci
+
+// ---- LoadRootBuses seams (section 5) ----
+namespace
+{
+bool g_namespace_ready = false;
+bool g_scan_complete = true;
+duetos::u32 g_root_scans = 0;
+} // namespace
+
+namespace duetos::arch
+{
+void SerialWrite(const char*) {}
+void SerialWriteHex(u64) {}
+SerialLineGuard::SerialLineGuard() : m_flags(0), m_owned(false) {}
+SerialLineGuard::~SerialLineGuard() = default;
+} // namespace duetos::arch
+
+namespace duetos::acpi
+{
+bool AmlNamespaceReady()
+{
+    return g_namespace_ready;
+}
+bool AcpiPciRootBuses(u8* buses, u32 cap, u32* count)
+{
+    ++g_root_scans;
+    EXPECT_EQ(cap, 256u);
+    buses[0] = 0x00u;
+    buses[1] = 0x20u;
+    *count = 2u;
+    return g_scan_complete;
+}
+} // namespace duetos::acpi
+
+namespace duetos::drivers::pci
+{
+#include "pcirg_load_root_buses.inc"
 } // namespace duetos::drivers::pci
 
 namespace pci = duetos::drivers::pci;
@@ -394,6 +443,8 @@ void ResetAliasFakes()
     g_rescan_fn = nullptr;
     g_klog_warns = 0;
     pci::g_dma_alias_full_table_logged = false;
+    pci::g_root_bus_count = 0u;
+    pci::g_root_buses_complete = true;
 }
 
 pci::DeviceAddress AddrOf(u16 bdf)
@@ -456,6 +507,61 @@ void TestDmaAliasFullTableLoggedOnce()
     EXPECT_EQ(g_klog_warns, 1);
 }
 
+// LG-14: the root buses recorded from ACPI reach the resolver. P1 on root
+// bus 0 is the only claimant of bus 5, where D sits.
+void TestDmaAliasUsesRecordedRootBuses()
+{
+    ResetAliasFakes();
+    const u16 bdfs[] = {kP1, kD};
+    const u8 types[] = {1u, 0u};
+    LoadTable(bdfs, types, 2u);
+    pci::DeviceAddress alias{};
+
+    // One root bus: P1 is a real bridge and D gets its alias.
+    pci::g_root_buses[0] = 0x00u;
+    pci::g_root_bus_count = 1u;
+    EXPECT_TRUE(pci::PciDmaAlias(AddrOf(kD), &alias) == pci::PciDmaAliasResult::Alias);
+
+    // Bus 5 is a second root bus: P1's claim is forged.
+    pci::g_root_buses[1] = 0x05u;
+    pci::g_root_bus_count = 2u;
+    EXPECT_TRUE(pci::PciDmaAlias(AddrOf(kD), &alias) == pci::PciDmaAliasResult::Untrusted);
+}
+
+// ---- 5. LoadRootBuses waits for the namespace, then reads it once ---------
+void TestRootBusesReadOnceNamespaceExists()
+{
+    ResetAliasFakes();
+    pci::g_root_buses_complete = false; // as pci.cpp starts
+    pci::LoadRootBuses();
+    EXPECT_EQ(g_root_scans, 0u);
+    EXPECT_EQ(pci::g_root_bus_count, 0u);
+    EXPECT_FALSE(pci::g_root_buses_complete);
+
+    g_namespace_ready = true;
+    pci::LoadRootBuses();
+    EXPECT_EQ(g_root_scans, 1u);
+    EXPECT_EQ(pci::g_root_bus_count, 2u);
+    EXPECT_EQ(u32{pci::g_root_buses[1]}, 0x20u);
+    EXPECT_TRUE(pci::g_root_buses_complete);
+    EXPECT_EQ(g_klog_warns, 0);
+
+    // A rescan, also one while the namespace is down, keeps the list.
+    pci::LoadRootBuses();
+    g_namespace_ready = false;
+    pci::LoadRootBuses();
+    EXPECT_EQ(g_root_scans, 1u);
+    EXPECT_EQ(pci::g_root_bus_count, 2u);
+
+    // An incomplete list is logged.
+    pci::g_root_buses_loaded = false;
+    g_namespace_ready = true;
+    g_scan_complete = false;
+    pci::LoadRootBuses();
+    EXPECT_FALSE(pci::g_root_buses_complete);
+    EXPECT_EQ(g_klog_warns, 1);
+}
+
 } // namespace
 
 int main()
@@ -466,5 +572,7 @@ int main()
     TestSnapshotCopiesAndRefuses();
     TestDmaAliasOneGeneration();
     TestDmaAliasFullTableLoggedOnce();
+    TestDmaAliasUsesRecordedRootBuses();
+    TestRootBusesReadOnceNamespaceExists();
     return ::duetos_host_test::finish_main("test_pci_rescan_gate");
 }

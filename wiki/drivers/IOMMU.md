@@ -299,8 +299,8 @@ Passthrough and Off are unchanged; with no IOMMU or translation inactive every
   `IOMMU_MODE=passthrough` and `IOMMU_VIRTIO_PLATFORM=0` negative controls.
   CI (`build.yml` `tool-smokes`) runs `iommu-smoke.sh` on Intel with strict,
   the fault probe and extra devices (`IOMMU_STRICT=1 IOMMU_FAULT_PROBE=1
-  IOMMU_EXTRA_DEVICES=1`), plus `iommu-bridge-alias-smoke.sh` and
-  `iommu-fault-probe-smoke.sh`. The intremap, AMD and
+  IOMMU_EXTRA_DEVICES=1`), plus `iommu-bridge-alias-smoke.sh`,
+  `iommu-root-bus-smoke.sh` and `iommu-fault-probe-smoke.sh`. The intremap, AMD and
   negative-control variants are run by hand. GAP: the AMD strict and AMD
   fault-probe legs are not CI legs, because QEMU's amd-iommu enforces
   translation only with `dma-remap=on` (10.2+); add them once the CI
@@ -407,8 +407,12 @@ resolved over the device table by `pci::PciDmaAlias`).
 - The resolver trusts the bus-number registers only when they form one
   well-nested tree: the parent of a bus must be the only type-1 function
   claiming it, be a PCI-to-PCI bridge by class (06h/04h), and have its
-  [secondary, subordinate] window above its own bus and inside its own
-  parent's window. Anything else (a second claimant, an out-of-range claim,
+  [secondary, subordinate] window above its own bus, inside its own
+  parent's window and below the next root bus. The root buses come from the
+  ACPI host bridges (`acpi::AcpiPciRootBuses`, read once at the boot PCI
+  enumeration, `[pci] ACPI root buses: <n>.. complete=0|1`), because a forged
+  claim of another root bus looks like a real bridge in config space.
+  Anything else (a second claimant, an out-of-range claim,
   a non-bridge class) is `Untrusted`: a hot-plugged or compromised function
   could otherwise name its own id as a victim's alias and receive the
   victim's mirrored buffers. `DmaOpsAttach` refuses an `Untrusted` topology
@@ -447,7 +451,11 @@ resolved over the device table by `pci::PciDmaAlias`).
   the claim drops the id by slot state, not by result code),
   and `tools/test/iommu-bridge-alias-smoke.sh` (`IOMMU_STRICT=1
   IOMMU_BRIDGE_ALIAS=1 iommu-smoke.sh`, virtio-rng behind a
-  `pcie-pci-bridge`; a CI tool-smokes leg).
+  `pcie-pci-bridge`; a CI tool-smokes leg), and
+  `tools/test/iommu-root-bus-smoke.sh` (the same bridge on a second root bus,
+  `pxb-pcie`; also a CI leg). The root-bus list has its own host test,
+  `tests/host/test_acpi_pci_roots.cpp`; `test_pci_rescan_gate.cpp` checks
+  that `PciDmaAlias` uses it.
 
 ## Known Limits / GAPs / STUBs
 
@@ -499,16 +507,20 @@ resolved over the device table by `pci::PciDmaAlias`).
   `iommu=strict` no DMA driver then binds, at boot or after a rescan. This
   fails closed; it is logged once as `device table full (kMaxDevices
   functions): requester-id aliases unprovable, ...`.
-- **Root-bus bridges are checked against their own bus only.** A type-1
-  function on a root bus can claim any higher bus number; the host-bridge
-  bus ranges (ACPI `_CRS`) are not recorded, so a lie there is caught only
-  when it collides with a real claimant. On a machine with a second root
-  bus, a hostile class 06h/04h function on one root bus that names the
-  other root bus as its secondary is that bus's only claimant and becomes
-  the alias parent of every function there. Config space alone cannot tell
-  this from a real bridge (a conventional bridge on bus 0 with cards behind
-  it looks the same); closing it needs the host bridges' `_BBN` / `_CRS`
-  bus ranges from the ACPI namespace, which the kernel does not walk yet.
+- **Root buses the kernel cannot name.** The check that a bridge stays below
+  the next root bus is as good as the ACPI host-bridge list
+  (`kernel/acpi/pci_roots.cpp`). The AML namespace table holds 512 objects and
+  its walker skips the rest of a scope at an opcode it does not know, so a
+  second host bridge can be missing from the list. With two or more host
+  bridges found, a full table or an unreadable bus number makes the list
+  incomplete (`[pci] ACPI root buses: ... complete=0`), and strict mode then
+  refuses every function whose id a bridge rewrites. With one host bridge
+  found the machine is treated as single-root even when the table is full (it
+  only logs `AML namespace table full: a PCI host bridge may be missing`), so
+  there a hostile bridge on bus 0 could still claim an unlisted root bus. A
+  host bridge whose `_HID` / `_CID` method the interpreter cannot run is also
+  missing, without a log line; ids given as integers, strings or a list of
+  either are all read.
 - **AMD event-log interrupt: segment 0, compatibility MSI only.** Units on
   a non-zero PCI segment, XT-interrupt-only units and a BSP APIC id above
   0xFF stay heartbeat-polled (`[amdvi] event irq unavailable ...`). The MSI

@@ -12363,3 +12363,16 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
         target_compile_definitions(${_c_simd_target} PRIVATE DUETOS_HOST_SIMD_ROWS=1)
     endforeach()
 endif()
+
+# c-dma-alias (LG-14): the root buses the ACPI host bridges declare, read with
+# the real AML evaluator. The resolver that uses them is test_pci_dma_alias,
+# the plumbing through PciDmaAlias is test_pci_rescan_gate.
+add_host_test(acpi_pci_roots)
+target_compile_definitions(test_acpi_pci_roots PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_acpi_pci_roots
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/acpi/pci_roots.cpp"
+)
+host_kernel_function(pci_rescan_gate drivers/pci/pci.cpp "void LoadRootBuses" pcirg_load_root_buses)

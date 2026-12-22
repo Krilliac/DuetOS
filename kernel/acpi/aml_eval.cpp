@@ -1824,17 +1824,16 @@ bool AmlEvaluateInteger(const char* path, u64* out, const AmlValue* args, u32 ar
     return true;
 }
 
-bool AmlEvaluatePackageInts(const char* path, u64* out, u32 cap, u32* count, const AmlValue* args, u32 argc)
+namespace
 {
-    if (path == nullptr || out == nullptr || count == nullptr)
-        return false;
-    *count = 0;
+
+// Evaluate `path` to a Package whose elements stay in the caller's `arena`.
+bool EvaluatePackage(const char* path, const AmlValue* args, u32 argc, Arena& arena, AmlValue& r)
+{
     const AmlNamespaceEntry* e = AmlNamespaceFind(path);
     if (e == nullptr)
         return false;
 
-    Arena arena;
-    AmlValue r{};
     if (e->kind == AmlObjectKind::Method)
     {
         const u8* body = nullptr;
@@ -1865,7 +1864,19 @@ bool AmlEvaluatePackageInts(const char* path, u64* out, u32 cap, u32* count, con
     {
         return false;
     }
-    if (r.type != AmlType::Package)
+    return r.type == AmlType::Package;
+}
+
+} // namespace
+
+bool AmlEvaluatePackageInts(const char* path, u64* out, u32 cap, u32* count, const AmlValue* args, u32 argc)
+{
+    if (path == nullptr || out == nullptr || count == nullptr)
+        return false;
+    *count = 0;
+    Arena arena;
+    AmlValue r{};
+    if (!EvaluatePackage(path, args, argc, arena, r))
         return false;
     // Arena still alive here — flatten before it dies with this frame.
     const u32 n = r.pkg_count < cap ? r.pkg_count : cap;
@@ -1876,6 +1887,22 @@ bool AmlEvaluatePackageInts(const char* path, u64* out, u32 cap, u32* count, con
     }
     *count = n;
     return true;
+}
+
+bool AmlPackageAnyElement(const char* path, bool (*match)(const AmlValue& element))
+{
+    if (path == nullptr || match == nullptr)
+        return false;
+    Arena arena;
+    AmlValue r{};
+    if (!EvaluatePackage(path, nullptr, 0u, arena, r))
+        return false;
+    for (u32 i = 0; i < r.pkg_count; ++i)
+    {
+        if (match(arena.nodes[r.pkg_first + i]))
+            return true;
+    }
+    return false;
 }
 
 void AmlEvalSelfTest()

@@ -2558,7 +2558,8 @@ AliasLookup ResolveDmaAlias(u16 segment, u8 bus, u8 dev, u8 func, u16* alias_bdf
     if (g_host_alias_bridge_count == 0u)
         return AliasLookup::OwnId;
     u16 alias = bdf;
-    if (pci::DmaAliasResolve(bdf, g_host_alias_bridges, g_host_alias_bridge_count, &alias) !=
+    constexpr pci::DmaAliasRootBuses kSingleRoot{nullptr, 0u, true};
+    if (pci::DmaAliasResolve(bdf, g_host_alias_bridges, g_host_alias_bridge_count, kSingleRoot, &alias) !=
         pci::DmaAliasStatus::Resolved)
         return AliasLookup::Untrusted;
     if (alias == bdf)

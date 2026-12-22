@@ -990,8 +990,9 @@ enum class PciDmaAliasResult : u8
     OwnId,     // DMA reaches the IOMMU with `addr`'s own id
     Alias,     // *alias_out holds the different id it reaches the IOMMU with
     Busy,      // a rescan is rewriting the device table: retry, do not bind
-    Untrusted, // duplicate / out-of-range bus claims upstream, or the device
-               // table is full (a claimant may be missing): do not bind
+    Untrusted, // duplicate / out-of-range bus claims upstream, a claim that
+               // reaches another root bus, or the device table is full (a
+               // claimant may be missing): do not bind
 };
 
 /// Requester id the IOMMU sees for DMA from `addr`, resolved over every

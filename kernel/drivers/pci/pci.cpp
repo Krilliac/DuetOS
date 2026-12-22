@@ -36,6 +36,8 @@
 #include "drivers/pci/pci.h"
 
 #include "acpi/acpi.h"
+#include "acpi/aml.h"
+#include "acpi/pci_roots.h"
 #include "arch/arch_cpu.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/lapic.h"
@@ -97,6 +99,14 @@ constinit detail::PciTableSeq g_pci_table_seq{};
 constexpr u32 kPciSnapshotTries = 64u;
 // PciDmaAlias logs a full device table once per boot.
 constinit bool g_dma_alias_full_table_logged = false;
+// Root buses of segment 0, read from ACPI by the first PCI cycle that finds
+// the namespace built and constant afterwards. Until then the list counts as
+// incomplete. PciDmaAlias reads count and complete inside its table
+// generation, the array after it: a complete list is never written again.
+constinit u8 g_root_buses[::duetos::acpi::kMaxPciRootBuses] = {};
+constinit u32 g_root_bus_count = 0;
+constinit bool g_root_buses_complete = false;
+constinit bool g_root_buses_loaded = false;
 
 struct PciCycleTryOnly
 {
@@ -991,6 +1001,7 @@ PciDmaAliasResult PciDmaAlias(DeviceAddress addr, DeviceAddress* alias_out)
         }
         bridges[count++] = PciDescribeDmaAliasBridge(d.addr);
     }
+    const DmaAliasRootBuses roots{g_root_buses, g_root_bus_count, g_root_buses_complete};
     if (!detail::PciTableReadValid(g_pci_table_seq, table_gen))
     {
         // A cycle started (or completed) during the walk: the table above is
@@ -999,7 +1010,7 @@ PciDmaAliasResult PciDmaAlias(DeviceAddress addr, DeviceAddress* alias_out)
     }
     const u16 own = DmaAliasEncodeBdf(addr.bus, addr.device, addr.function);
     u16 alias = own;
-    if (DmaAliasResolve(own, bridges, count, &alias) != DmaAliasStatus::Resolved)
+    if (DmaAliasResolve(own, bridges, count, roots, &alias) != DmaAliasStatus::Resolved)
     {
         return PciDmaAliasResult::Untrusted;
     }
@@ -1607,6 +1618,38 @@ void MapEcamWindows()
     }
 }
 
+// Read the ACPI host bridges once per boot: the firmware's root buses do not
+// move, and a later "acpi/aml" fault-domain restart must not lose them.
+// A cycle that runs before the namespace is built (the Device Manager
+// self-test rescans that early) leaves the job to the next one, which
+// boot's own PciEnumerate is. Caller owns the PCI cycle.
+void LoadRootBuses()
+{
+    if (g_root_buses_loaded || !::duetos::acpi::AmlNamespaceReady())
+    {
+        return;
+    }
+    g_root_buses_loaded = true;
+    g_root_buses_complete =
+        ::duetos::acpi::AcpiPciRootBuses(g_root_buses, ::duetos::acpi::kMaxPciRootBuses, &g_root_bus_count);
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[pci] ACPI root buses:");
+        for (u32 i = 0u; i < g_root_bus_count; ++i)
+        {
+            arch::SerialWrite(" ");
+            arch::SerialWriteHex(g_root_buses[i]);
+        }
+        arch::SerialWrite(g_root_buses_complete ? " complete=1\n" : " complete=0\n");
+    }
+    if (!g_root_buses_complete)
+    {
+        // The reason was logged by acpi/pci-roots.
+        KLOG_WARN("drivers/pci", "the list of PCI root buses is incomplete: iommu=strict refuses devices "
+                                 "behind bridges that rewrite the requester id");
+    }
+}
+
 // The enumeration walk. Caller owns the PCI cycle (PciCycleGuard).
 void EnumerateHoldingCycle()
 {
@@ -1623,6 +1666,7 @@ void EnumerateHoldingCycle()
     g_pci_enumerated = true;
 
     MapEcamWindows();
+    LoadRootBuses();
 
     // Walk bus 0 first; recursive bridge descent picks up the rest
     // of the tree. When ECAM is online we also sweep every mapped
