@@ -13,6 +13,7 @@
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/osk.h"
@@ -316,6 +317,16 @@ void DrawCheckmarkBadge(u32 bx, u32 by, u32 size, u32 badge_rgb, u32 tick_rgb)
 // to confirm a screen they can't see.
 
 constexpr u64 kRevertSeconds = 10;
+
+// The action line under the mode list ("Apply selected", or the line of a
+// trial): its pitch, its hover band and its hit rectangle, in Draw and in
+// Mouse. Two more than the 12 px rows above it, so the band holds the 13 px
+// text with its descenders.
+constexpr u32 kModeActionH = 14U;
+// The line of a trial: a bar in the warning colour on its leading edge, and
+// the text clear of it.
+constexpr u32 kTrialBarW = 3U;
+constexpr u32 kTrialTextInset = 12U;
 
 // Selected list index (0..DisplayModeCount()-1). Initialised lazily
 // to the live mode on first Draw so the highlight starts on "current".
@@ -1152,46 +1163,64 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
         }
 
         const i64 act_sy_i = static_cast<i64>(body_y0) + static_cast<i64>(cur_vy) - static_cast<i64>(scroll_y);
-        const bool act_vis = (act_sy_i >= static_cast<i64>(body_y0) && act_sy_i + 12 <= static_cast<i64>(body_y1));
+        const bool act_vis = (act_sy_i >= static_cast<i64>(body_y0) &&
+                              act_sy_i + static_cast<i64>(kModeActionH) <= static_cast<i64>(body_y1));
         if (g_pending)
         {
             // Until the click guard has run out a click here does nothing
-            // (g_keep_click_from_ticks): the line then neither offers the
-            // click nor answers the pointer.
+            // (g_keep_click_from_ticks): the line then says what is going on
+            // instead of asking, and does not answer the pointer.
             const bool click_live = ::duetos::arch::TimerTicks() >= g_keep_click_from_ticks;
             o = 0;
             // 37 characters at most: the bitmap-font themes (High Contrast)
-            // draw 8 px a character and the column holds 40.
-            AppendStr(line, sizeof(line), &o, click_live ? "Keep it? Click here or press K (" : "Keep it? (");
+            // draw 8 px a character and the column holds 40, less the inset.
+            AppendStr(line, sizeof(line), &o,
+                      click_live ? "Keep it? Click here or press K (" : "Checking the new resolution (");
             AppendDec(line, sizeof(line), &o, RevertSecondsLeft());
             AppendStr(line, sizeof(line), &o, " s)");
             line[o] = '\0';
             if (act_vis)
             {
-                // The band is the ink over the body, not the warning colour:
-                // the warning text has to stay readable on it.
+                using duetos::drivers::video::ContrastRatioX1000;
+                using duetos::drivers::video::kContrastTextMinX1000;
+                using duetos::drivers::video::PickReadableInk;
+                const u32 act_sy = static_cast<u32>(act_sy_i);
+                // The band is the ink over the body, not the warning colour.
                 const bool act_hov = click_live && g_hovered_mode_action;
                 const u32 act_bg = act_hov ? BlendOver(bg, fg, 32U) : bg;
                 if (act_hov && mode_row_w > 4U)
-                    duetos::drivers::video::FramebufferFillRoundRect(x, static_cast<u32>(act_sy_i), mode_row_w, 12U, 3U,
-                                                                     act_bg);
-                ChromeTextDraw(ChromeTextRole::Body, x, static_cast<u32>(act_sy_i), line,
-                               click_live ? surf.warn_fg : dim, act_bg);
+                    duetos::drivers::video::FramebufferFillRoundRect(x, act_sy, mode_row_w, kModeActionH, 3U, act_bg);
+                // A bar in the warning colour marks the line of the trial on
+                // every theme: the text cannot always carry that colour, and
+                // on Amber every line has it.
+                duetos::drivers::video::FramebufferFillRect(x, act_sy, kTrialBarW, kModeActionH, surf.warn_fg);
+                // The warning colour is one constant for light and one for
+                // dark surfaces; the fill is this theme's body, or the hover
+                // band over it. The text takes the colour only where it
+                // reaches 4.5:1 there (3.12:1 on Duet Classic's grey, 3.78:1
+                // on Duet Light's band), otherwise the body ink.
+                const u32 ask_ink = ContrastRatioX1000(surf.warn_fg, act_bg) >= kContrastTextMinX1000
+                                        ? surf.warn_fg
+                                        : PickReadableInk(fg, act_bg, act_bg);
+                ChromeTextDraw(ChromeTextRole::Body, x + kTrialTextInset, act_sy, line,
+                               click_live ? ask_ink : PickReadableInk(dim, act_bg, act_bg), act_bg);
             }
         }
         else
         {
             if (act_vis)
             {
+                const u32 act_sy = static_cast<u32>(act_sy_i);
                 const u32 act_bg = g_hovered_mode_action ? BlendOver(bg, surf.header_fg, 32U) : bg;
                 if (g_hovered_mode_action && mode_row_w > 4U)
-                    duetos::drivers::video::FramebufferFillRoundRect(x, static_cast<u32>(act_sy_i), mode_row_w, 12U, 3U,
-                                                                     act_bg);
-                ChromeTextDraw(ChromeTextRole::Caption, x, static_cast<u32>(act_sy_i),
-                               "Apply selected  (M: apply, K: keep)", g_hovered_mode_action ? fg : dim, act_bg);
+                    duetos::drivers::video::FramebufferFillRoundRect(x, act_sy, mode_row_w, kModeActionH, 3U, act_bg);
+                // K is offered by the line of a trial, where there is
+                // something to keep.
+                ChromeTextDraw(ChromeTextRole::Caption, x, act_sy, "Apply selected  (M: apply)",
+                               g_hovered_mode_action ? fg : dim, act_bg);
             }
         }
-        cur_vy += 14U;
+        cur_vy += kModeActionH;
     }
     else
     {
@@ -1652,7 +1681,7 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
         {
             const i64 ay = static_cast<i64>(body_y0) + static_cast<i64>(kModeListVirtualY + (1U + mode_cnt) * 12U) -
                            static_cast<i64>(scroll_y);
-            if (cyi >= ay && cyi < ay + 14)
+            if (cyi >= ay && cyi < ay + static_cast<i64>(kModeActionH))
             {
                 hit_mode_action = true;
             }

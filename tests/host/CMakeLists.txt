@@ -11755,7 +11755,7 @@ host_kernel_function(display_trial_return apps/settings_display.cpp "void ApplyS
 host_kernel_function(display_trial_return apps/settings_display.cpp "void KeepPendingResolutionMode" dtr_keep_pending)
 host_kernel_function(display_trial_return apps/settings_display.cpp "u64 KeepClickGuardTicks" dtr_keep_click_guard_ticks)
 host_kernel_function(display_trial_return apps/settings_display.cpp "u64 RevertSecondsLeft" dtr_revert_seconds_left)
-fuvm_extract_span(display_trial_return apps/settings_display.cpp "        const i64 act_sy_i = " "        cur_vy += 14U;\n" dtr_action_line_paint)
+fuvm_extract_span(display_trial_return apps/settings_display.cpp "        const i64 act_sy_i = " "        cur_vy += kModeActionH;\n" dtr_action_line_paint)
 fuvm_extract_span(display_trial_return core/boot_tasks.cpp "        if (!drag.active && !composed_this_iter &&\n" "            composed_this_iter = true;\n        }\n" dtr_mouse_packet_compose)
 host_kernel_function(display_trial_return apps/settings_display.cpp "bool SettingsDisplayRevertTick" dtr_revert_tick)
 host_kernel_function(display_trial_return apps/settings_display.cpp "bool SettingsDisplayTrialTick" dtr_trial_tick)

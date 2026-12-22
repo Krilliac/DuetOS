@@ -598,6 +598,9 @@ namespace
 {
 constexpr u64 kRevertSeconds = 10;
 constexpr u32 kActionLineX = 40; // where the test has Draw() put the line
+constexpr u32 kModeActionH = 14U;
+constexpr u32 kTrialBarW = 3U;
+constexpr u32 kTrialTextInset = 12U;
 u32 g_sel = 0;
 bool g_selftest_mode_rows = false;
 bool g_pending = false;
