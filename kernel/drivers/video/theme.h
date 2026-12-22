@@ -543,13 +543,16 @@ struct Theme
     // False keeps whatever wallpaper.cpp's per-theme painter draws.
     bool aurora_wallpaper;
 
-    // Alpha (0..255) of a window's client-area fill when the body is
-    // composited rather than stamped. 0 (and 255) keep the historical
-    // opaque body; any value in between makes the body a real
-    // Porter-Duff blend over the already-painted backdrop, which is
-    // what lets the wallpaper's aurora glow read through the chrome
-    // (IMPLEMENTATION.md §4). Rides the tactility gate. The design's
-    // `--glass-2` rgba(11,16,22,.58) is 148.
+    // Alpha (0..255) of window glass. 0 (and 255) keep the historical
+    // opaque chrome. Any value in between frosts two things over the
+    // already-painted backdrop, which is what lets the wallpaper's
+    // aurora glow read through the chrome (IMPLEMENTATION.md §4): the
+    // title bar of every window (denser, a + (255 - a) / 3), and the
+    // body of a window WITHOUT a content painter. A window with a
+    // content painter (every kernel app) has a solid `colour_client`
+    // body on every theme; this value does not touch it. Rides the
+    // tactility gate. The design's `--glass-2` rgba(11,16,22,.58) is
+    // 148.
     u8 glass_alpha;
 };
 

@@ -301,10 +301,17 @@ struct AppThemeSurface
     duetos::u32 footer_fg;
 };
 
-constexpr AppThemeSurface ResolveAppThemeSurface(duetos::u32 raw_client_rgb, duetos::u32 desktop_bg,
+/// `raw_client_rgb` is the window's client colour (`Theme::role_client`).
+/// WindowDrawInternal paints the body of an app window in exactly that
+/// colour, solid, on every theme, so it is the surface as it stands: the
+/// tints below are resolved against it and a panel filled with `bg` meets
+/// the body without a seam (tests/host/test_app_surface_solid_body.cpp).
+/// The desktop colour and the glass alpha are not read: they only mattered
+/// while the body was blended over the backdrop.
+constexpr AppThemeSurface ResolveAppThemeSurface(duetos::u32 raw_client_rgb, duetos::u32 /*desktop_bg*/,
                                                  duetos::u32 console_fg, duetos::u32 taskbar_accent,
                                                  duetos::u32 accent_peer, duetos::u32 taskbar_bg,
-                                                 duetos::u8 glass_alpha, bool aurora_wallpaper)
+                                                 duetos::u8 /*glass_alpha*/, bool aurora_wallpaper)
 {
     using duetos::drivers::video::BlendOver;
     using duetos::drivers::video::app_widgets::AppLuma;
@@ -313,10 +320,7 @@ constexpr AppThemeSurface ResolveAppThemeSurface(duetos::u32 raw_client_rgb, due
     using duetos::drivers::video::app_widgets::kAppInkDark;
     using duetos::drivers::video::app_widgets::kAppInkLight;
 
-    const duetos::u32 body = (glass_alpha != 0U && glass_alpha != 255U)
-                                 ? BlendOver(desktop_bg, raw_client_rgb, glass_alpha)
-                                 : (raw_client_rgb & 0x00FFFFFFU);
-    const AppPalette pal = AppPaletteMake(body, taskbar_accent, accent_peer, aurora_wallpaper);
+    const AppPalette pal = AppPaletteMake(raw_client_rgb & 0x00FFFFFFU, taskbar_accent, accent_peer, aurora_wallpaper);
     const bool light = AppLuma(pal.body) > 128U;
 
     AppThemeSurface s{};

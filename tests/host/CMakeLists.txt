@@ -11809,6 +11809,53 @@ if(NOT MSVC)
     endforeach()
 endif()
 
+# fx-solid-body: the real paint bodies of widget.cpp over the real theme
+# table (widget_paint_fixture.h). A window with a content painter has a solid
+# colour_client body on every theme, a window without one keeps its frost and
+# the per-window opacity blends once; a button label reads at 4.5:1 on the
+# face it is painted on, for every theme and state.
+add_host_test(window_solid_body)
+add_host_test(button_ink_contrast)
+fuvm_extract_span(window_solid_body drivers/video/theme.cpp
+    "constexpr Theme kClassic = {" "};\n\n// ---------------------------------------------------------------\n// Live state." wpf_theme_table)
+fuvm_extract_span(window_solid_body drivers/video/theme.cpp "WidgetRethemeAll(t." ";" wpf_theme_retheme_call)
+host_kernel_function(window_solid_body drivers/video/theme.cpp "bool ThemeTactilityEffective" wpf_theme_tactility)
+host_kernel_function(window_solid_body drivers/video/theme.cpp "u8 ThemeIntensityEffective" wpf_theme_intensity)
+fuvm_extract_span(window_solid_body drivers/video/widget.cpp "u32 LightenRgb(u32 rgb, u32 amount)\n{" "\n}" wpf_lighten_rgb)
+fuvm_extract_span(window_solid_body drivers/video/widget.cpp "u32 DarkenRgb(u32 rgb, u32 amount)\n{" "\n}" wpf_darken_rgb)
+host_kernel_function(window_solid_body drivers/video/widget.cpp "bool EffectiveButtonPos" wpf_effective_button_pos)
+host_kernel_function(window_solid_body drivers/video/widget.cpp "bool PointInButton" wpf_point_in_button)
+host_kernel_function(window_solid_body drivers/video/widget.cpp "u32 EffectiveTitleHeight" wpf_effective_title_height)
+host_kernel_function(window_solid_body drivers/video/widget.cpp "TitlebarButtonRects EffectiveTitlebarButtons" wpf_effective_titlebar_buttons)
+host_kernel_function(window_solid_body drivers/video/widget.cpp "void PaintButton" wpf_paint_button)
+host_kernel_function(window_solid_body drivers/video/widget.cpp "void WidgetRethemeAll" wpf_widget_retheme_all)
+host_kernel_function(window_solid_body drivers/video/widget.cpp "void PaintTitleSpecular" wpf_paint_title_specular)
+host_kernel_function(window_solid_body drivers/video/widget.cpp "void PaintSheenHairline" wpf_paint_sheen_hairline)
+host_kernel_function(window_solid_body drivers/video/widget.cpp "void WindowDrawInternal" wpf_window_draw_internal)
+host_kernel_function(window_solid_body drivers/video/widget.cpp "void WindowDrawAllOrdered" wpf_window_draw_all_ordered)
+# The fragments are generated once; the second fixture reads the same files.
+target_include_directories(test_button_ink_contrast PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+if(NOT MSVC)
+    foreach(_fx_sb_target test_window_solid_body test_button_ink_contrast)
+        target_compile_options(${_fx_sb_target} PRIVATE
+            -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
+    endforeach()
+endif()
+
+# fx-solid-body (UX-1): the surface colour an app computes for itself
+# (ResolveAppThemeSurface, the real AppPaletteFor) is the solid body colour
+# WindowDrawInternal paints, for every theme and window role. Same fixture
+# and fragments as window_solid_body.
+add_host_test(app_surface_solid_body)
+target_sources(test_app_surface_solid_body PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_palette.cpp"
+)
+target_include_directories(test_app_surface_solid_body PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+if(NOT MSVC)
+    target_compile_options(test_app_surface_solid_body PRIVATE
+        -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
+endif()
+
 # fx-modeset (M5): the Bochs VBE runtime-modeset logic
 # (kernel/drivers/gpu/modeset_bochs.h) against a fake controller: probe,
 # caps and VRAM refusals, apply, both rollbacks, the framebuffer-in-BAR

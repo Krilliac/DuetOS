@@ -1451,3 +1451,9 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - **Recently used and pinned apps are not persisted or editable.** The recent list (`DuetStartMenuState::NoteLaunched`) lives for one boot; the pinned set is the fixed `kAeroStartPinnedApps`. Persist both in `SESSION.CFG` and add a pin / unpin gesture.
 - **Switch to TTY has no pointer path.** The classic Start menu's SYSTEM submenu carried it; it is Ctrl+Alt+T only now.
 - **Aero start menu still has its own app list and executor** (`AeroStartMenuState`, `ExecuteAeroStartAction`) beside the Quick Launcher catalog the Duet start menu uses; its "Recent & open" section lists hidden boot-time app windows as open and hands their titles to `FilesOpenPath` as if they were paths (refused with a toast). Move it onto `QuickLauncherCoreState` too, so those rows focus their window.
+
+### A theme restored from the session leaves the taskbar and Start menu in the old colours (fx-solid-body)
+
+Seen once in a live boot: the session held `theme=duetlight`, the desktop and windows came up light, the dock and the Start menu stayed dark, and `theme duetlight` answered `THEME ALREADY duetlight` without repainting. `ApplyOne` in `kernel/core/session_restore.cpp` calls `ThemeSet` only; whether a `ThemeApplyToAll` follows the restore was not traced.
+
+- **Scope:** apply the restored theme through `ThemeApplyToAll`, let the `theme` shell command re-apply when the name matches, and add a smoke or host test for a restored non-default theme.

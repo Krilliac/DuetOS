@@ -110,7 +110,7 @@ duetos::drivers::video::app_widgets::AppPalette Pal()
 }
 
 // List-pane ground and muted ink. Under Aurora the list ground IS the
-// window's client fill, so the pane seams into the glass body instead
+// window's client fill, so the pane seams into the window body instead
 // of sitting on it as a second, differently-toned panel.
 u32 ListBg()
 {
