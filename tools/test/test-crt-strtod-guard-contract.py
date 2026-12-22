@@ -35,11 +35,12 @@ def has_exact_path(*flags: str) -> bool:
 class ExactPathGuard(unittest.TestCase):
     def test_used_where_doubles_are_sse2(self) -> None:
         self.assertTrue(has_exact_path("--target=x86_64-pc-windows-msvc"))
-        self.assertTrue(has_exact_path("--target=i686-pc-windows-msvc"))
+        # Spelled out: clang 18's default i686 CPU has no SSE, clang 22's has SSE2.
+        self.assertTrue(has_exact_path("--target=i686-pc-windows-msvc", "-msse2"))
 
     def test_left_out_where_doubles_are_x87(self) -> None:
         self.assertFalse(has_exact_path("--target=i686-pc-windows-msvc", "-mno-sse"))
-        self.assertFalse(has_exact_path("--target=i686-pc-windows-msvc", "-mno-sse2"))
+        self.assertFalse(has_exact_path("--target=i686-pc-windows-msvc", "-msse", "-mno-sse2"))
 
 
 if __name__ == "__main__":
