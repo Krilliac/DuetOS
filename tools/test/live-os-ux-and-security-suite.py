@@ -1245,7 +1245,7 @@ def run_live_admin_purple_stage(
                         details={"transport": transport, "serial_health": health_now},
                         error=f"kernel fault during live purple: {health_now['hard_fault_samples'][0]}",
                     )
-                if "[purple]   coverage:" in ser_now:
+                if PURPLE_COVERAGE_RE.search(ser_now):  # with its %: the line may still be being written
                     break
                 time.sleep(0.05)
             qmp.send_key(["ctrl", "alt", "t"], settle_s=tty_settle)
