@@ -73,6 +73,16 @@ int dp_msvcrt_wopen(const unsigned short* path, int oflag)
     return _wopen(path, oflag);
 }
 
+void* dp_msvcrt_wfopen(const unsigned short* path, const unsigned short* mode)
+{
+    return (void*)_wfopen(path, mode);
+}
+
+int dp_msvcrt_errno(void)
+{
+    return *_errno();
+}
+
 int dp_msvcrt_write(int fd, const void* buf, unsigned cnt)
 {
     return _write(fd, buf, cnt);

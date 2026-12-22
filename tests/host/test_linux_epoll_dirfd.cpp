@@ -72,6 +72,12 @@ void TestDirectoryIsRefused()
         EXPECT_EQ(fx.Watches(), 0u);
         EXPECT_EQ(ipc::KObjectRefcount(dir), 1u);
     }
+    // The event is read first, as on Linux: without one an add or change is
+    // EFAULT, whatever the descriptor is. A delete does not read it.
+    for (const u64 op : {kMod, kAdd})
+        EXPECT_EQ(li::DoEpollCtl(kEpollFd, op, kSourceFd, 0), i64{-14});
+    EXPECT_EQ(li::DoEpollCtl(kEpollFd, kDel, kSourceFd, 0), i64{-1});
+    EXPECT_EQ(ipc::KObjectRefcount(dir), 1u);
 
     // The child ends first; the parent's close is the last one.
     Exit(fx.child);

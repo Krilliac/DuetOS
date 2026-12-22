@@ -17,6 +17,8 @@ extern int dp_msvcrt_fclose(void* f);
 extern int dp_msvcrt_remove(const char* path);
 extern int dp_msvcrt_open(const char* path, int oflag);
 extern int dp_msvcrt_wopen(const unsigned short* path, int oflag);
+extern void* dp_msvcrt_wfopen(const unsigned short* path, const unsigned short* mode);
+extern int dp_msvcrt_errno(void);
 extern int dp_msvcrt_write(int fd, const void* buf, unsigned cnt);
 extern int dp_msvcrt_puts(const char* s);
 extern int dp_msvcrt_cputs(const char* s);
@@ -340,6 +342,28 @@ static void test_wide_names_are_not_substituted(void)
     W2A_EXPECT(dp_msvcrt_wopen(kPlain, 0) >= 0);
 }
 
+/* _wfopen names the same file as _wopen: U+00E4 is the byte 0xE4, not UTF-8,
+ * and a name with no byte form is refused. */
+static void test_wfopen_uses_the_name_of_wopen(void)
+{
+    static const unsigned short kLatin1[] = {'C', ':', '\\', 0x00E4, '.', 't', 'x', 't', 0};
+    static const unsigned short kNoByte[] = {'C', ':', '\\', 0x0142, '.', 't', 'x', 't', 0};
+    static const unsigned short kRead[] = {'r', 0};
+    static const unsigned short kWrite[] = {'w', 0};
+    reset_vfs();
+    seed_file("/disk/0/\xE4.txt", "precious");
+    W2A_EXPECT(dp_msvcrt_wopen(kLatin1, 0) >= 0);
+    void* f = dp_msvcrt_wfopen(kLatin1, kRead);
+    W2A_EXPECT(f != (void*)0);
+    if (f)
+        W2A_EXPECT(dp_msvcrt_fclose(f) == 0);
+
+    g_open_calls = 0;
+    g_create_calls = 0;
+    W2A_EXPECT(dp_msvcrt_wfopen(kNoByte, kWrite) == (void*)0 && dp_msvcrt_errno() == 2 /* ENOENT */);
+    W2A_EXPECT(g_open_calls == 0 && g_create_calls == 0);
+}
+
 /* _O_EXCL refuses an existing file; _O_TRUNC and _O_APPEND count without
  * _O_CREAT, and _O_TRUNC only with write access. */
 static void test_open_flags(void)
@@ -386,6 +410,7 @@ int main(void)
     test_overlong_path_rejected();
     test_remove_relative_and_errors();
     test_wide_names_are_not_substituted();
+    test_wfopen_uses_the_name_of_wopen();
     test_open_flags();
     test_console_write_is_chunked();
     return w2a_finish("dp_win32_msvcrt");
