@@ -373,10 +373,10 @@ void BluetoothDiagRecordEvent(u32, const HciEventHeader&)
 {
     ++g_evt_recorded;
 }
-const BluetoothAdapter& BluetoothDiagAdapter(u32)
+bool BluetoothDiagAdapterCopy(u32, BluetoothAdapter* out)
 {
-    static BluetoothAdapter adapter{};
-    return adapter;
+    *out = BluetoothAdapter{};
+    return true;
 }
 void BtHidInit() {}
 core::Result<void> BtHidRegisterLeKeyboard(u16, u16)

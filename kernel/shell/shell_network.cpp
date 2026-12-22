@@ -2579,8 +2579,8 @@ void CmdBt(u32 argc, char** argv)
 
     for (u32 i = 0; i < duetos::net::bluetooth::kBluetoothMaxAdapters; ++i)
     {
-        const auto& a = duetos::net::bluetooth::BluetoothDiagAdapter(i);
-        if (!a.live)
+        duetos::net::bluetooth::BluetoothAdapter a{};
+        if (!duetos::net::bluetooth::BluetoothDiagAdapterCopy(i, &a))
             continue;
         ConsoleWrite("  [");
         WriteU64Dec(i);
@@ -2624,7 +2624,9 @@ void CmdBt(u32 argc, char** argv)
             ConsoleWriteln("):");
             for (u32 e = 0; e < fill; ++e)
             {
-                const auto& r = duetos::net::bluetooth::BluetoothDiagEventRingAt(i, e);
+                duetos::net::bluetooth::BluetoothEventRecord r{};
+                if (!duetos::net::bluetooth::BluetoothDiagEventCopy(i, e, &r))
+                    break; // unplugged while we print
                 ConsoleWrite("         seq=");
                 WriteU64Dec(r.sequence);
                 ConsoleWrite(" code=");

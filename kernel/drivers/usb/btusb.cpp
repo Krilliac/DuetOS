@@ -2703,7 +2703,8 @@ void BtusbSelfTest()
             e[10] = 0x22;
             e[11] = 0x11;
             ProcessHciEvent(e, sizeof(e));
-            const auto& a = BluetoothDiagAdapter(slot);
+            BluetoothAdapter a{};
+            Expect(BluetoothDiagAdapterCopy(slot, &a), "adapter in diag table");
             Expect(a.bd_addr_valid, "BD_ADDR stamped from event");
             Expect(a.bd_addr[0] == 0x66 && a.bd_addr[5] == 0x11, "BD_ADDR bytes");
             Expect(a.events_seen >= 1, "event recorded in diag ring");
@@ -2721,7 +2722,8 @@ void BtusbSelfTest()
             for (u32 i = 0; i < 9; ++i)
                 e[5 + i] = rp[i];
             ProcessHciEvent(e, sizeof(e));
-            const auto& a = BluetoothDiagAdapter(slot);
+            BluetoothAdapter a{};
+            Expect(BluetoothDiagAdapterCopy(slot, &a), "adapter still in diag table");
             Expect(a.hci_version == 0x0C, "HCI version stamped");
             Expect(a.manufacturer_id == 0x000F, "manufacturer stamped");
         }

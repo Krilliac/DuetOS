@@ -288,9 +288,11 @@ See [Rust Subsystems](../tooling/Rust-Subsystems.md).
 
 - The codec is stateless and reentrant. Any thread can build and parse
   packets concurrently as long as each has its own buffer.
-- The diagnostic ring uses a single-writer-per-direction pattern: the
-  transport thread is the writer; readers (shell, GDB) are lockless
-  via the ring's tail counter.
+- The diagnostic table (adapters and their recent events) is behind one
+  spinlock. An adapter can be unplugged while `bt` prints it, so readers get
+  copies (`BluetoothDiagAdapterCopy`, `BluetoothDiagEventCopy`) and `false`
+  when the adapter or event is no longer there; nothing hands out a
+  reference into the table. Host test: `test_bt_diag_unplug`.
 - When transport lands it will own a worker thread for command
   flow-control (the controller's command-credits model). Expect that
   worker thread to be the only thread touching the controller MMIO /
