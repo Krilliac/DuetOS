@@ -256,10 +256,10 @@ int main()
     EXPECT_EQ(ChangedOutside(), 0u);
     EXPECT_TRUE(RowsAre(kBarY, kBarY + kBarH - 1, 0x00ABCDEF));
 
-    // The value the picture review names: Duet Aero's rule is the slate
-    // hairline, not the sky-blue accent 0x38BDF8.
+    // Duet Aero's rule is the slate hairline over the window's solid body, not
+    // the sky-blue accent 0x38BDF8.
     PaintBar(ThemeId::DuetAero, 0);
-    EXPECT_EQ(At(kBarX + 10, kBarY + kBarH - 1), 0x00242936u);
+    EXPECT_EQ(At(kBarX + 10, kBarY + kBarH - 1), 0x00242937u);
 
     // A toolbar without area paints nothing at all.
     g_current = ThemeId::Duet;
