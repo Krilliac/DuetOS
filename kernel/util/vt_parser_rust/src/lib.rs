@@ -325,7 +325,8 @@ fn dispatch_osc(p: &mut DuetosVtParser) {
     while i < p.osc_len {
         let c = p.osc_buf[i as usize] as u8;
         if c.is_ascii_digit() {
-            cmd = cmd * 10 + u32::from(c - b'0');
+            // Up to MAX_OSC_LEN digits come from the program: more than a u32 holds.
+            cmd = cmd.saturating_mul(10).saturating_add(u32::from(c - b'0'));
             cmd_set = true;
             i += 1;
         } else {
