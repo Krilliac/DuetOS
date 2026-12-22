@@ -454,10 +454,57 @@ void TestUserlandResamplingGainMatrixAndAccumulate()
     EXPECT_EQ(cap_bits, 0x3F000000u); // +0.5f
 }
 
+// A format the mixer cannot read must be refused, not mixed as 16-bit PCM.
+void TestUnsupportedFormatsRefused()
+{
+    struct Case
+    {
+        unsigned tag, channels, rate, bits, subformat;
+    };
+    static const Case kRefused[] = {
+        {2, 1, 22050, 4, 0},       // MS ADPCM
+        {6, 1, 8000, 8, 0},        // A-law
+        {7, 1, 8000, 8, 0},        // mu-law
+        {0xFFFE, 2, 48000, 16, 2}, // extensible, unknown subformat
+        {1, 0, 48000, 16, 0},      // no channels
+        {1, 9, 48000, 16, 0},      // too many channels
+        {1, 2, 1000, 16, 0},       // rate out of range
+        {1, 2, 48000, 12, 0},      // PCM depth that does not exist
+        {3, 2, 48000, 16, 0},      // float is 32-bit here
+    };
+    for (const Case& c : kRefused)
+    {
+        unsigned char wfx[40] = {};
+        const unsigned fields[][3] = {{0, c.tag, 2},  {2, c.channels, 2}, {4, c.rate, 4},
+                                      {14, c.bits, 2}, {16, c.tag == 0xFFFE ? 22u : 0u, 2},
+                                      {24, c.subformat, 4}};
+        for (const auto& f : fields)
+            for (unsigned i = 0; i < f[2]; ++i)
+                wfx[f[0] + i] = static_cast<unsigned char>(f[1] >> (8 * i));
+        unsigned int fmt = 77, ch = 77, rate = 77, bits = 77, align = 77;
+        EXPECT_EQ(duet_audio_parse_waveformat(wfx, &fmt, &ch, &rate, &bits, &align), DUET_AUDIO_PARSE_UNSUPPORTED);
+        EXPECT_TRUE(fmt == 77 && ch == 77 && rate == 77 && bits == 77 && align == 77);
+    }
+    // A PCMWAVEFORMAT is 16 bytes: cbSize must not be read for plain PCM.
+    unsigned char* pcm = new unsigned char[16]();
+    pcm[0] = 1;
+    pcm[2] = 2;
+    pcm[4] = 0x44;
+    pcm[5] = 0xAC; // 44100
+    pcm[14] = 16;
+    unsigned int fmt = 0, ch = 0, rate = 0, bits = 0, align = 0;
+    EXPECT_EQ(duet_audio_parse_waveformat(pcm, &fmt, &ch, &rate, &bits, &align), 1);
+    EXPECT_TRUE(rate == 44100 && align == 4);
+    delete[] pcm;
+    EXPECT_EQ(duet_audio_parse_waveformat(nullptr, &fmt, &ch, &rate, &bits, &align), 0);
+    EXPECT_TRUE(rate == 48000 && ch == 2);
+}
+
 } // namespace
 
 int main()
 {
+    TestUnsupportedFormatsRefused();
     TestHdaPosBufEncodeDecodeAndLpibFallback();
     TestCaptureRingWrapSyncAndOverrun();
     TestMultiProducerOwnerReuseCleanupAndLruEviction();

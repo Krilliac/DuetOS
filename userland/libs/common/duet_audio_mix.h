@@ -277,6 +277,9 @@ extern "C"
         }
     }
 
+    /* The format is one the mixer cannot read; no output was written. */
+#define DUET_AUDIO_PARSE_UNSUPPORTED (-1)
+
     /* Parse a Windows WAVEFORMATEX (18 bytes) or WAVEFORMATEXTENSIBLE (40 bytes).
  * Returns 1 if parsed cleanly, 0 if wfx is NULL (outputs set to 48k/2ch/S16). */
     static inline int duet_audio_parse_waveformat(const void* wfx, unsigned int* out_fmt, unsigned int* out_ch,

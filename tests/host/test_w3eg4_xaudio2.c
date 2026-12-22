@@ -186,6 +186,13 @@ int main(void)
     VoiceImpl* master = NULL;
     W2A_EXPECT(x2_CreateMasteringVoice(x2, (void**)&master, 2, 48000, 0, NULL, NULL, 0) == DX_S_OK);
     VoiceImpl* src = NULL;
+    {
+        /* An MS ADPCM source voice cannot be decoded, so it must not open. */
+        static const unsigned char kAdpcm[18] = {2, 0, 1, 0, 0x22, 0x56, 0, 0, 0x5C, 0x2B, 0, 0, 0, 1, 4, 0, 0, 0};
+        void* refused = (void*)1;
+        W2A_EXPECT(x2_CreateSourceVoice(x2, &refused, kAdpcm, 0, 1.0f, NULL, NULL, NULL) != DX_S_OK);
+        W2A_EXPECT(refused == NULL);
+    }
     W2A_EXPECT(x2_CreateSourceVoice(x2, (void**)&src, NULL, 0, 1.0f, &g_cb, NULL, NULL) == DX_S_OK);
     if (!src)
         return w2a_finish("w3eg4_xaudio2");
