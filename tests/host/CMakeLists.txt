@@ -12075,3 +12075,12 @@ fuvm_extract_span(
     "    mm::AddressSpaceClearUserMappings(caller->as);"
     iru_exec_drop_old_image
 )
+# The production address_space.cpp on the hosted frame allocator and heap (host_mm_world above).
+function(host_as_world name)
+    host_mm_world(${name} frame_allocator.cpp kheap.cpp slab.cpp address_space.cpp)
+    target_compile_options(test_${name} PRIVATE "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/mm_as_cpu_shim.h")
+endfunction()
+if(UNIX AND NOT MSVC)
+    # A reservation given back while a kernel write lease covers part of it.
+    host_as_world(as_reservation_lease)
+endif()
