@@ -9003,7 +9003,8 @@ target_sources(test_crypto_kat_ct_lg PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
 )
 
-# GHASH: published AES-GCM vectors, 100k blocks against the former bit-by-bit code, and a 5x speed floor over it.
+# GHASH: published AES-GCM vectors, 100k blocks against the former bit-by-bit code, and a 5x speed floor over it
+# (the floor is not checked under the thread sanitizer).
 # Optimised like the kernel, or the ratio would measure the compiler.
 add_host_test(ghash_ct)
 target_compile_definitions(test_ghash_ct PRIVATE DUETOS_HOST_TEST=1)

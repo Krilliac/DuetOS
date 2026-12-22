@@ -1,7 +1,7 @@
 // Covers: kernel/crypto/ghash.h through kernel/crypto/aes_gcm.cpp (cpu-ghash-ctmul64):
 //   - the published AES-128-GCM vectors with several blocks, additional data, and partial blocks;
 //   - every block product equals the former bit-by-bit multiplication, kept here as the reference;
-//   - GHASH is at least five times as fast as that reference.
+//   - GHASH is at least five times as fast as that reference (not checked under the thread sanitizer).
 //
 // A GCM call with additional data and no plaintext does nothing but GHASH and two AES blocks, so the public interface
 // is enough to test GHASH alone: S = tag XOR E_K(J0).
@@ -36,6 +36,20 @@ namespace
 
 using namespace duetos;
 using namespace duetos::crypto;
+
+// The thread sanitizer instruments every access to the Ghash object, but not the reference's locals: the ratio then
+// measures the sanitizer (about 5.5 on an idle machine). ASan+UBSan leaves it at about 20.
+#if defined(__SANITIZE_THREAD__)
+constexpr bool kCheckSpeedFloor = false;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+constexpr bool kCheckSpeedFloor = false;
+#else
+constexpr bool kCheckSpeedFloor = true;
+#endif
+#else
+constexpr bool kCheckSpeedFloor = true;
+#endif
 
 // SP 800-38D 6.3, bit by bit: the multiplication the kernel used before.
 void ReferenceMul(u8 z[16], const u8 x[16], const u8 y[16])
@@ -184,17 +198,12 @@ void TestAgainstReference()
     }
 }
 
-template <typename F> double BestSeconds(F&& run)
+template <typename F> void KeepBestSeconds(double& best, F&& run)
 {
-    double best = 1e9;
-    for (u32 i = 0; i < 5; ++i)
-    {
-        const auto start = std::chrono::steady_clock::now();
-        run();
-        const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
-        best = took.count() < best ? took.count() : best;
-    }
-    return best;
+    const auto start = std::chrono::steady_clock::now();
+    run();
+    const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
+    best = took.count() < best ? took.count() : best;
 }
 
 void TestFasterThanReference()
@@ -204,22 +213,34 @@ void TestFasterThanReference()
     const std::vector<u8> data(256 * 1024, 0x5A);
     std::vector<u8> a;
     std::vector<u8> b;
-    const double kernel = BestSeconds([&] { a = KernelGhash(k, data); });
-    const double reference = BestSeconds([&] { b = ReferenceGhash(k.h, data); });
+    // Alternate the two: a kernel run takes about a millisecond, and one busy moment would spoil them all in a row.
+    double kernel = 1e9;
+    double reference = 1e9;
+    for (u32 i = 0; i < 20; ++i)
+    {
+        KeepBestSeconds(kernel, [&] { a = KernelGhash(k, data); });
+        KeepBestSeconds(reference, [&] { b = ReferenceGhash(k.h, data); });
+    }
     EXPECT_TRUE(a == b);
     const double ns = 1e9 / static_cast<double>(data.size());
-    std::printf("GHASH: kernel %.2f ns/byte, bit by bit %.2f ns/byte, ratio %.1f\n", kernel * ns, reference * ns,
-                reference / kernel);
-    EXPECT_TRUE(reference / kernel >= 5.0);
+    std::printf("GHASH: kernel %.2f ns/byte, bit by bit %.2f ns/byte, ratio %.1f (floor 5.0 %s)\n", kernel * ns,
+                reference * ns, reference / kernel, kCheckSpeedFloor ? "checked" : "not checked");
+    if (kCheckSpeedFloor)
+        EXPECT_TRUE(reference / kernel >= 5.0);
 
     std::vector<u8> out(data.size());
     std::vector<u8> tag(16);
     const u8 iv[12] = {};
-    const double gcm = BestSeconds(
-        [&] {
-            (void)AesGcm128Encrypt(k.key, iv, nullptr, 0, data.data(), static_cast<u32>(data.size()), out.data(),
-                                   tag.data());
-        });
+    double gcm = 1e9;
+    for (u32 i = 0; i < 5; ++i)
+    {
+        KeepBestSeconds(gcm,
+                        [&]
+                        {
+                            (void)AesGcm128Encrypt(k.key, iv, nullptr, 0, data.data(), static_cast<u32>(data.size()),
+                                                   out.data(), tag.data());
+                        });
+    }
     std::printf("AES-128-GCM: %.2f ns/byte\n", gcm * ns);
 }
 
