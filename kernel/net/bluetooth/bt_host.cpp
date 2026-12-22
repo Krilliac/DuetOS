@@ -42,6 +42,7 @@ struct HostLink
     LeAddress peer;
     bool gatt_started;
     u32 gamepad_slot;
+    u8 mouse_buttons; // last injected mask, released when the link drops
     SmpSession smp;
     GattClientSession gatt;
 };
@@ -338,7 +339,7 @@ void SmpRx(void*, u16 acl, u16, u16, const u8* sdu, u32 len)
 
 // ---- HID sinks (run under g_mu, HID lock already released) ------------------
 
-void PointerSink(void*, u16, const HidMouseInput& m)
+void PointerSink(void*, u16 acl, const HidMouseInput& m)
 {
     if (m.absolute)
         return; // digitizer-style absolute pointers are not mapped yet
@@ -347,6 +348,8 @@ void PointerSink(void*, u16, const HidMouseInput& m)
     p.dy = m.dy;
     p.dz = m.has_wheel ? m.wheel : 0;
     p.buttons = static_cast<u8>(m.buttons & 0x1Fu);
+    if (HostLink* l = LinkFor(acl); l != nullptr)
+        l->mouse_buttons = p.buttons;
     drivers::input::MouseInjectPacket(p);
 }
 
@@ -412,6 +415,7 @@ void OnConnected(void*, const LeConnection& c)
     l->peer = c.peer;
     l->gatt_started = false;
     l->gamepad_slot = kNoGamepadSlot;
+    l->mouse_buttons = 0u;
     SmpAddress local{};
     local.type = 0u; // public: LE Create Connection uses the public address
     for (u32 i = 0u; i < 6u; ++i)
@@ -441,6 +445,9 @@ void OnDisconnected(void*, u16 handle, u8 reason)
     {
         if (l->gamepad_slot != kNoGamepadSlot)
             drivers::input::GamepadDisconnect(l->gamepad_slot);
+        if (l->mouse_buttons != 0u)
+            drivers::input::MouseInjectPacket(drivers::input::MousePacket{}); // no motion, no buttons
+        l->mouse_buttons = 0u;
         // gatt_started: the link got as far as trusted and stayed so. If not,
         // this may be someone else using a bonded address.
         const SmpBond* bond = l->gatt_started ? nullptr : BondFor(l->peer);

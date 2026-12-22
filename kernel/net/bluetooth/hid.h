@@ -175,7 +175,7 @@ void BtHidInit();
 /// Reset all live HID connections, clear all link input authorizations,
 /// optionally clear the ACL egress sink, and advance the adapter generation
 /// so no authorization from a detached adapter can survive across a reattach
-/// with reused ACL handles (db:s17:00). Preserves the require-authorized
+/// with reused ACL handles (db:s17:00). Held keys are released. Preserves the require-authorized
 /// policy gate. Idempotent.
 void BtHidResetAll(bool clear_acl_sink = true);
 
@@ -196,7 +196,8 @@ u64 BtHidAdapterGeneration();
 ::duetos::core::Result<void> BtHidRegisterClassicKeyboard(u16 acl_handle, u16 interrupt_cid);
 
 /// Drop a connection (call on HCI Disconnection_Complete). Also drops
-/// the link's input authorization. Idempotent.
+/// the link's input authorization, and releases every key it still held,
+/// authorized or not. Idempotent.
 void BtHidUnregister(u16 acl_handle);
 
 /// Input authorization gate. While `require` is true, a link's input
