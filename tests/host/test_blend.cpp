@@ -17,6 +17,8 @@
 #ifdef DUETOS_HOST_SIMD_ROWS
 #include "arch/x86_64/fpu.h"
 #include "arch/x86_64/kernel_simd.h"
+#include "drivers/video/backdrop_blur.h"
+#include "drivers/video/blend_rows.h"
 #include "kernel_simd_host.h"
 
 #include <algorithm>
@@ -307,6 +309,137 @@ void TestPickLevel()
     EXPECT_TRUE(KernelSimdPickLevel(1U << 24, kAvx2Bit, 0x7, 832) == KernelSimdLevel::None);
 }
 
+// The compositor's own entry points. Shapes: too small for a section, one
+// band, several bands, one row longer than a band.
+struct Shape
+{
+    u32 w;
+    u32 h;
+    u64 sections; // 0: scalar
+};
+
+constexpr Shape kShapes[] = {{7, 40, 0},   {63, 1, 0},       {64, 1, 1},       {67, 5, 1},
+                             {333, 98, 1}, {333, 99, 2},     {1000, 131, 5},   {40000, 2, 2}};
+
+void TestSurfaceRows(duetos_host_test::SimdHostLevel level, u64 granted)
+{
+    using namespace duetos::drivers::video;
+    using namespace duetos_host_test;
+    for (const Shape& shape : kShapes)
+    {
+        const u64 pitch_px = shape.w + 3U;
+        const u64 cells = pitch_px * shape.h;
+        std::vector<u32> start(cells);
+        std::vector<u32> src(cells);
+        for (u64 i = 0; i < cells; ++i)
+        {
+            start[i] = Random() & 0x00FFFFFFU;
+            src[i] = (i % 5U == 0U) ? (Random() & 0x00FFFFFFU) : Random();
+        }
+        std::vector<u32> want = start;
+        std::vector<u32> got = start;
+        const bool wide_enough = shape.sections != 0 && level != SimdHostLevel::None;
+        const u64 expect_sections = wide_enough ? std::min(shape.sections, granted) : 0;
+
+        SimdHostStatsReset();
+        SimdHostSetLevel(level, granted);
+        SurfaceBlendFill(got.data(), pitch_px * 4, shape.w, shape.h, 0x00C08040U, 0x61);
+        SurfaceBlendFillScalar(want.data(), pitch_px * 4, shape.w, shape.h, 0x00C08040U, 0x61);
+        EXPECT_TRUE(got == want);
+        EXPECT_EQ(SimdHostStatsRead().begins, expect_sections);
+        EXPECT_EQ(SimdHostStatsRead().ends, expect_sections);
+
+        SimdHostStatsReset();
+        SimdHostSetLevel(level, granted);
+        const u64 dirty = SurfaceBlendRgba(got.data(), pitch_px * 4, src.data(), pitch_px, shape.w, shape.h);
+        const u64 want_dirty =
+            SurfaceBlendRgbaScalar(want.data(), pitch_px * 4, src.data(), pitch_px, shape.w, shape.h);
+        EXPECT_EQ(dirty, want_dirty);
+        EXPECT_TRUE(got == want);
+        EXPECT_EQ(SimdHostStatsRead().begins, expect_sections);
+
+        for (const auto copy : {&SurfaceCopy, &SurfaceCopyToLive})
+        {
+            SimdHostStatsReset();
+            SimdHostSetLevel(level, granted);
+            got = start;
+            want = start;
+            copy(got.data(), pitch_px * 4, src.data(), pitch_px * 4, shape.w, shape.h);
+            SurfaceCopyScalar(want.data(), pitch_px * 4, src.data(), pitch_px * 4, shape.w, shape.h);
+            EXPECT_TRUE(got == want);
+            EXPECT_EQ(SimdHostStatsRead().begins, expect_sections);
+        }
+    }
+
+    // alpha 0 leaves even the unused top byte alone, as BlendOver does.
+    std::vector<u32> keep(256, 0x77123456U);
+    SimdHostSetLevel(level, granted);
+    SurfaceBlendFill(keep.data(), 256 * 4, 256, 1, 0x00FFFFFFU, 0);
+    EXPECT_TRUE(std::all_of(keep.begin(), keep.end(), [](u32 p) { return p == 0x77123456U; }));
+}
+
+void TestSurfaceBlur(duetos_host_test::SimdHostLevel level, u64 granted)
+{
+    using namespace duetos::drivers::video;
+    using namespace duetos_host_test;
+    constexpr u32 kW = 320;
+    constexpr u32 kH = 200;
+    std::vector<u32> scratch(kBackdropBlurMaxLine);
+    RoundedCornerUnderlay corners{};
+    struct Rect
+    {
+        u32 x, y, w, h;
+    };
+    for (const Rect& rect : {Rect{3, 5, 301, 180}, Rect{0, 0, kW, kH}, Rect{310, 190, 64, 64}, Rect{9, 9, 3, 50},
+                             Rect{17, 2, 6, 1}, Rect{40, 40, 75, 33}})
+    {
+        for (const u32 radius : {1U, 4U, 5U, 6U, 16U})
+        {
+            std::vector<u32> want(static_cast<std::size_t>(kW) * kH);
+            for (u32& p : want)
+            {
+                p = Random() & 0x00FFFFFFU;
+            }
+            std::vector<u32> got = want;
+            const u32 passes = 1U + radius % 3U;
+            const u32 tint = (radius == 6U) ? 0U : (radius == 5U) ? 0xFF102030U : 0x90203050U;
+            SimdHostStatsReset();
+            SimdHostSetLevel(level, granted);
+            const auto a = BackdropBlurAndTintRect<SurfaceBlurEngine>(got.data(), kW, kH, kW, rect.x, rect.y, rect.w,
+                                                                      rect.h, radius, passes, tint, scratch.data(),
+                                                                      scratch.size(), 8, &corners);
+            const auto b = BackdropBlurAndTintRect(want.data(), kW, kH, kW, rect.x, rect.y, rect.w, rect.h, radius,
+                                                   passes, tint, scratch.data(), scratch.size(), 8, &corners);
+            EXPECT_TRUE(a.applied && b.applied);
+            EXPECT_TRUE(got == want);
+            EXPECT_EQ(SimdHostStatsRead().begins, SimdHostStatsRead().ends);
+            EXPECT_TRUE(level == SimdHostLevel::None || SimdHostStatsRead().begins > 0);
+        }
+    }
+}
+
+void TestSurfaces()
+{
+    using duetos_host_test::SimdHostLevel;
+    for (const SimdHostLevel level : {SimdHostLevel::None, SimdHostLevel::Sse2, SimdHostLevel::Avx2})
+    {
+        if (level > duetos_host_test::SimdHostBest())
+        {
+            continue;
+        }
+        // Also with a section refused half way, as after a panic.
+        for (const u64 granted : {~0ULL, 0ULL, 1ULL})
+        {
+            TestSurfaceRows(level, granted);
+        }
+        TestSurfaceBlur(level, ~0ULL);
+        if (level != SimdHostLevel::None)
+        {
+            TestSurfaceBlur(level, 1ULL);
+        }
+    }
+}
+
 void TestVectorRows()
 {
     TestPickLevel();
@@ -334,6 +467,7 @@ int main()
 {
 #ifdef DUETOS_HOST_SIMD_ROWS
     TestVectorRows();
+    TestSurfaces();
 #endif
 
     // ----- blend alpha=0 keeps dst -----
