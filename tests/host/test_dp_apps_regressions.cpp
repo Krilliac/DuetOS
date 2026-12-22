@@ -542,6 +542,7 @@ int g_queued_starts_before_tab = -1;
 bool g_pending_tab_result = false;
 bool g_queued_start_result = false;
 char g_queued_nav[kUrlCap] = {};
+char g_notice[128] = {};
 bool g_new_tab_pending = false;
 
 void ResetBrowserHarness()

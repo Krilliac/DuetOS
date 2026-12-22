@@ -1513,7 +1513,8 @@ void TestNewTabRequestEdges()
         (void)g_tabs.AddTab("", "New Tab", TabAccent::Native);
     BeginLoad(kSlowPage);
     BrowserNewTab();
-    EXPECT_STREQ(g_state.status, "tab limit reached (16)");
+    PaintBody();
+    EXPECT_TRUE(OnScreen("tab limit reached (16)"));
     EXPECT_FALSE(g_state.stop_requested);
     EXPECT_TRUE(g_state.mode == Mode::View);
     WorkerFailsOrStops();
@@ -2055,11 +2056,8 @@ void TestAPageAndTheListsShowWhatMarkAndRemoveDid()
     BeginLoad(kPageB);
     PaintBody();
     EXPECT_FALSE(OnScreen("bookmark removed"));
-    // Asked for while a page loads.
-    EXPECT_TRUE(BrowserFeedChar('m'));
-    PaintBody();
-    EXPECT_TRUE(OnScreen("bookmarked"));
     WorkerLands("");
+    EXPECT_TRUE(BrowserFeedChar('m'));
     PaintBody();
     EXPECT_TRUE(OnScreen("bookmarked"));
 
@@ -2082,10 +2080,10 @@ void TestAPageAndTheListsShowWhatMarkAndRemoveDid()
     PaintBody();
     EXPECT_EQ(g_painted.size(), quiet);
 
-    // The start page has no address to mark; a window too low for the band
-    // paints nothing outside itself.
+    // On the start page too (a refused download leaves the tab there); a window
+    // too low for the band paints nothing outside itself.
     ResetBrowser();
-    EXPECT_TRUE(BrowserFeedChar('m'));
+    BookmarkCurrent();
     PaintBody();
     EXPECT_TRUE(OnScreen("no URL to bookmark"));
     for (g_windowH = 0; g_windowH < 90; ++g_windowH)

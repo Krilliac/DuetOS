@@ -67,7 +67,7 @@ constexpr duetos::u32 kDockHeaderBtnH = 18;
 struct DockSurface
 {
     DockMode mode = DockMode::Hidden;
-    DockEdge edge = DockEdge::None;      // valid when mode == Docked
+    DockEdge edge = DockEdge::None; // valid when mode == Docked
     // The floating panel, x / y counted from the client's top-left corner, so
     // it moves with its window. Not clamped here: SurfaceRect fits it into the
     // client it is asked about, so a window that shrinks and grows again gives

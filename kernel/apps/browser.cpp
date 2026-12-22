@@ -1,6 +1,7 @@
 #include "apps/browser.h"
 
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/timer.h"
 #include "debug/probes.h"
 #include "log/klog.h"
 #include "drivers/input/ps2kbd.h"
@@ -39,6 +40,7 @@
 #include "apps/browser/omnibox_classify.h"
 #include "apps/browser/page_canvas.h"
 #include "apps/browser/page_source.h"
+#include "apps/browser/press_guard.h"
 #include "apps/browser/priv_exec.h"
 #include "apps/browser/privileged/origin_predicate.h"
 #include "apps/browser/start_page.h"
@@ -252,6 +254,17 @@ struct State
 };
 
 constinit State g_state = {};
+
+// The outcome of the last thing the user asked for (Mark, Remove, Save, a
+// download, ...), painted under the page or the list (DrawNotice). Unlike
+// g_state.status, which says how the page's load went, it is not kept per tab:
+// it goes when the tab goes elsewhere or another one is selected.
+constinit char g_notice[kStatusCap] = {};
+
+// What the last presses were on (BrowserMouseInput, BrowserOnDoubleClick).
+constinit PressGuard g_press_guard{};
+constinit u32 g_page_serial = 0;        // counts rendered pages: two of them are two things to press
+constinit u64 g_history_moved_tick = 0; // when the history rows last changed places
 
 // ---------------------------------------------------------------
 // Render pipeline backing storage. All of this is single-page —
@@ -995,6 +1008,11 @@ void StatusSet(const char* msg)
     StrCopyCap(g_state.status, kStatusCap, msg);
 }
 
+void NoticeSet(const char* msg)
+{
+    StrCopyCap(g_notice, kStatusCap, msg);
+}
+
 // The address bar's edit state, attached to g_state.url. That buffer is the
 // user's text only while the bar has the keyboard (Mode::UrlEdit); otherwise
 // it mirrors the tab's address (ActiveTabAddress, restored by SetMode).
@@ -1461,6 +1479,7 @@ void HistoryPush(const char* url)
     StrCopyCap(g_state.history[g_state.history_count], kUrlCap, url);
     ++g_state.history_count;
     g_state.history_idx = g_state.history_count;
+    g_history_moved_tick = duetos::arch::TimerTicks();
     if (g_state.mode == Mode::History && g_state.list_selection >= g_state.history_count)
         g_state.list_selection = g_state.history_count - 1;
 }
@@ -1539,21 +1558,21 @@ void RescanBookmarks()
 }
 
 // Write the list to this user's bookmark file. False when it is not on disk;
-// the status line then says why.
+// the notice under the page then says why.
 bool SaveBookmarks()
 {
     namespace fat = fs::fat32;
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
     {
-        StatusSet("no disk; bookmarks not saved");
+        NoticeSet("no disk; bookmarks not saved");
         return false;
     }
     // A su / login since the list was bound to the session: it is the
     // previous user's (BrowserResetForLogout drops it), so it is not saved.
     if (core::LoginDesktopFollowSession())
     {
-        StatusSet("session changed; bookmarks not saved");
+        NoticeSet("session changed; bookmarks not saved");
         return false;
     }
     char dst[user_scope::kUserScopePathCap];
@@ -1564,17 +1583,17 @@ bool SaveBookmarks()
         !user_scope::UserScopedPath(kBookmarkDir, user, false, dst, sizeof(dst)) ||
         !user_scope::UserScopedPath(kBookmarkDir, user, true, tmp_path, sizeof(tmp_path)))
     {
-        StatusSet("no desktop session; bookmarks not saved");
+        NoticeSet("no desktop session; bookmarks not saved");
         return false;
     }
     if (!user_scope::RecoverFatBackup(dst))
     {
-        StatusSet("bookmarks backup recovery failed; not saved");
+        NoticeSet("bookmarks backup recovery failed; not saved");
         return false;
     }
     if (!user_scope::CheckExistingDocOwner(dst, user))
     {
-        StatusSet("bookmarks owner mismatch; not saved");
+        NoticeSet("bookmarks owner mismatch; not saved");
         return false;
     }
     // 32 * 260 + owner header — heap-allocate so the kernel stack stays small.
@@ -1583,7 +1602,7 @@ bool SaveBookmarks()
     char* buf = static_cast<char*>(mm::KMalloc(kBufBytes));
     if (buf == nullptr)
     {
-        StatusSet("out of memory; bookmarks not saved");
+        NoticeSet("out of memory; bookmarks not saved");
         return false;
     }
     u32 off = 0;
@@ -1605,7 +1624,7 @@ bool SaveBookmarks()
     }
     const bool saved = user_scope::EnsureFatDir(kBookmarkDir) && user_scope::FatWriteAtomic(tmp_path, dst, buf, off);
     if (!saved)
-        StatusSet("bookmarks not saved (disk error)");
+        NoticeSet("bookmarks not saved (disk error)");
     mm::KFree(buf);
     return saved;
 }
@@ -1665,20 +1684,20 @@ void SaveDownload()
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
     {
-        StatusSet("save: no FAT32 volume");
+        NoticeSet("save: no FAT32 volume");
         return;
     }
     const PageSource* page = g_pages.Find(ActiveTabHandleId());
     if (page == nullptr || page->len == 0)
     {
-        StatusSet("save: no content to save");
+        NoticeSet("save: no content to save");
         return;
     }
     const u32 idx = NextDownloadIndex(v);
     if (idx == 0)
     {
         KLOG_WARN("apps/browser", "download filename counter exhausted (>9999)");
-        StatusSet("save: counter exhausted (>9999)");
+        NoticeSet("save: counter exhausted (>9999)");
         return;
     }
     char path[16];
@@ -2122,12 +2141,12 @@ bool SaveDownloadAs(const u8* data, u32 len, const char* filename, const char* s
     namespace fat = fs::fat32;
     if (!core::AuthLocalConsoleIsAdmin())
     {
-        StatusSet("download: admin required");
+        NoticeSet("download: admin required");
         return false;
     }
     if (IsReservedDownloadLeaf(filename))
     {
-        StatusSet("download: reserved filename refused");
+        NoticeSet("download: reserved filename refused");
         return false;
     }
     char user[core::kAuthNameMax];
@@ -2135,29 +2154,29 @@ bool SaveDownloadAs(const u8* data, u32 len, const char* filename, const char* s
     if (!user_scope::DesktopSessionUserBound(user, sizeof(user)) ||
         !BuildUserDownloadDir(user, user_dir, sizeof(user_dir)))
     {
-        StatusSet("download: no desktop session");
+        NoticeSet("download: no desktop session");
         return false;
     }
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
     {
-        StatusSet("download: no FAT32 volume");
+        NoticeSet("download: no FAT32 volume");
         return false;
     }
     if (!user_scope::EnsureFatDir(kDownloadDir))
     {
-        StatusSet("download: cannot create DOWNLOAD dir");
+        NoticeSet("download: cannot create DOWNLOAD dir");
         return false;
     }
     char saved_leaf[68] = {};
     if (!SaveDownloadToDir(v, user_dir, data, len, filename, saved_leaf, sizeof(saved_leaf)))
     {
-        StatusSet("download: write failed");
+        NoticeSet("download: write failed");
         return false;
     }
     g_downloads.Record(saved_leaf, (source_url != nullptr) ? source_url : ActiveTabAddress(), len, true);
-    StatusSet("Downloaded: ");
-    StrAppend(g_state.status, kStatusCap, saved_leaf);
+    NoticeSet("Downloaded: ");
+    StrAppend(g_notice, kStatusCap, saved_leaf);
     return true;
 }
 
@@ -2204,7 +2223,7 @@ void OnDownloadConfirm(duetos::drivers::video::DialogResult r, const char* /*tex
     }
     else if (FetchEpochCurrentLocked(pd.epoch))
     {
-        StatusSet("Download cancelled");
+        NoticeSet("Download cancelled");
     }
     if (pd.data != nullptr)
     {
@@ -2220,17 +2239,17 @@ bool QueueDownloadConfirm(u8* raw, u32 got, const char* filename, u32 epoch, con
 {
     if (!core::AuthLocalConsoleIsAdmin())
     {
-        StatusSet("download refused: admin required");
+        NoticeSet("download refused: admin required");
         return false;
     }
     if (IsReservedDownloadLeaf(filename))
     {
-        StatusSet("download refused: reserved filename");
+        NoticeSet("download refused: reserved filename");
         return false;
     }
     if (g_pending_dl.active)
     {
-        StatusSet("download busy: confirm or cancel existing prompt");
+        NoticeSet("download busy: confirm or cancel existing prompt");
         return false;
     }
     StrCopyCap(g_pending_dl_body, sizeof(g_pending_dl_body), "Save download: ");
@@ -2246,10 +2265,10 @@ bool QueueDownloadConfirm(u8* raw, u32 got, const char* filename, u32 epoch, con
     {
         duetos::crypto::VolatileZero(&g_pending_dl, sizeof(g_pending_dl));
         duetos::crypto::VolatileZero(g_pending_dl_body, sizeof(g_pending_dl_body));
-        StatusSet("download blocked: dialog active");
+        NoticeSet("download blocked: dialog active");
         return false;
     }
-    StatusSet("Download awaiting confirmation...");
+    NoticeSet("Download awaiting confirmation...");
     return true;
 }
 
@@ -4413,6 +4432,7 @@ void ExtractHtmlTitle(const duetos::web::Node* doc, char* out, u32 cap)
 void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w,
                 ImagePrewarm images = ImagePrewarm::Sync)
 {
+    ++g_page_serial;
     const i32 restore_scroll = g_pending_restore_scroll_y;
     g_pending_restore_scroll_y = 0;
     g_state.render_ready = false;
@@ -4822,7 +4842,7 @@ void DoFetch(const char* url_arg)
     {
         if (!(code >= 200u && code < 300u))
         {
-            StatusSet("download skipped (non-2xx response)");
+            NoticeSet("download skipped (non-2xx response)");
             SaveActiveTabRuntime(active_tab_id);
             duetos::drivers::video::CompositorUnlock();
             mm::KFree(raw);
@@ -5229,6 +5249,17 @@ void DrawList(const Rect& content, const char* title, char list[][kUrlCap], u32 
             DrawTextFit(tx, y + 1, list[idx], right, bottom, fg, bg);
         }
     }
+}
+
+// The outcome of the user's last action, in the band DrawBody and DrawList
+// keep free at the bottom of the pane (the start page has nothing there).
+void DrawNotice(const Rect& content, u32 fg, u32 bg)
+{
+    if (g_notice[0] == '\0' || content.w < 16u || content.h < kFooterH)
+        return;
+    const u32 y = content.y + content.h - kFooterH;
+    FramebufferFillRect(content.x, y, content.w, kFooterH, bg);
+    DrawTextFit(content.x + 4u, y + 2u, g_notice, content.x + content.w - 4u, content.y + content.h, fg, bg);
 }
 
 // ---------------------------------------------------------------
@@ -6458,6 +6489,56 @@ AssistantPageContext BuildAssistantPageContext(AssistantLinkItem* outLinks, u32 
     return ctx;
 }
 
+// What a press at (cx, cy) inside the client area lands on, in the order
+// BrowserMouseInput routes it: the modal dialog takes every press, a panel
+// covers the pane, and a row of a list counts only where one is painted.
+PressSpot PressSpotAt(u32 cx, u32 cy)
+{
+    u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
+    if (!BrowserClientRect(&client_x, &client_y, &client_w, &client_h))
+        return PressSpot{};
+    if (g_priv_confirm)
+        return PressSpot{PressTarget::ArmDialog, 0U};
+    const u32 bars = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH;
+    if (cy < client_y + bars)
+        return PressSpot{PressTarget::Bars, 0U};
+    const u32 top_band = bars + PrivRibbonH();
+    if (cy < client_y + top_band)
+        return PressSpot{PressTarget::Ribbon, 0U};
+    const Rect body{client_x, client_y + top_band, client_w, (client_h > top_band) ? client_h - top_band : 0U};
+    if (g_library.SurfaceRect(body).Contains(cx, cy))
+        return PressSpot{PressTarget::Library, 0U};
+    if (g_assistant.SurfaceRect(body).Contains(cx, cy))
+        return PressSpot{PressTarget::Assistant, 0U};
+    if (g_state.mode == Mode::History || g_state.mode == Mode::Bookmarks)
+    {
+        const bool history = g_state.mode == Mode::History;
+        const u32 count = history ? g_state.history_count : g_state.bookmark_count;
+        const Rect content = DockSurface::ReflowContentRect(body, g_assistant, g_library);
+        const u32 visible = ListVisibleRows(content);
+        if (!content.Contains(cx, cy) || cy < content.y + kListTitleH)
+            return PressSpot{PressTarget::List, kNoListRow};
+        const u32 row = (cy - content.y - kListTitleH) / kRowH;
+        const u32 idx = ListFirstRow(count, visible) + row;
+        if (row >= visible || idx >= count)
+            return PressSpot{PressTarget::List, kNoListRow};
+        return PressSpot{PressTarget::List, history ? (idx | kHistoryListRow) : idx};
+    }
+    if (g_state.fetch_in_flight)
+        return PressSpot{PressTarget::Loading, 0U};
+    if (ShowStartPage())
+        return PressSpot{PressTarget::StartPage, 0U};
+    return PressSpot{PressTarget::Page, g_page_serial};
+}
+
+// Records a press. False when it only continues a double-click on something
+// that is no longer under the pointer (press_guard.h): it must do nothing.
+bool PressAdmitted(u32 cx, u32 cy)
+{
+    return g_press_guard.Admit(PressSpotAt(cx, cy), cx, cy, duetos::arch::TimerTicks(),
+                               duetos::drivers::video::WindowDoubleClickTicks());
+}
+
 // Route a press to the interactive Assistant dock surface: close, dock/float
 // toggle, header drag, quick-action chips, send button, scrollbar, or focus.
 bool HandleAssistantClick(const Rect& body, u32 cx, u32 cy)
@@ -6572,8 +6653,12 @@ bool HandleLibraryClick(const Rect& body, u32 cx, u32 cy)
         }
         else if (g_library_section == LibrarySection::History)
         {
+            // A page that lands adds the top row and moves the others down. A
+            // press that comes at that moment was aimed at the row before it.
+            const bool rows_just_moved =
+                duetos::arch::TimerTicks() - g_history_moved_tick <= duetos::drivers::video::WindowDoubleClickTicks();
             const u32 histIdx = LibraryHistoryItemIndex(hit.rowIndex, g_state.history_count);
-            if (!g_state.fetch_in_flight && histIdx < g_state.history_count)
+            if (!g_state.fetch_in_flight && !rows_just_moved && histIdx < g_state.history_count)
             {
                 char tmp[kUrlCap];
                 StrCopyCap(tmp, kUrlCap, g_state.history[histIdx]);
@@ -6590,11 +6675,11 @@ bool HandleLibraryClick(const Rect& body, u32 cx, u32 cy)
             const DownloadEntry& dl = g_downloads.entries[hit.rowIndex];
             char sizeStr[20];
             FormatDownloadBytes(dl.bytes, sizeStr, sizeof(sizeStr));
-            StatusSet("Saved: ");
-            StrAppend(g_state.status, kStatusCap, dl.filename);
-            StrAppend(g_state.status, kStatusCap, " (");
-            StrAppend(g_state.status, kStatusCap, sizeStr);
-            StrAppend(g_state.status, kStatusCap, ")");
+            NoticeSet("Saved: ");
+            StrAppend(g_notice, kStatusCap, dl.filename);
+            StrAppend(g_notice, kStatusCap, " (");
+            StrAppend(g_notice, kStatusCap, sizeStr);
+            StrAppend(g_notice, kStatusCap, ")");
         }
         break;
     default:
@@ -6662,6 +6747,7 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     {
         DrawBody(contentRect.x, contentRect.y, contentRect.w, contentRect.h, fg, bg);
     }
+    DrawNotice(contentRect, fg, bg);
 
     // Dockable surfaces overlay/dock within `body`.
     if (g_assistant.mode != DockMode::Hidden)
@@ -6813,6 +6899,7 @@ void RenderWelcomePage()
 
     g_pages.SetUrl(ActiveTabHandleId(), "duet://welcome");
     g_queued_nav[0] = '\0';
+    g_notice[0] = '\0';
     SetMode(Mode::View);
     StrCopyCap(g_state.url, sizeof(g_state.url), "duet://welcome");
     g_state.url_len = StrLen(g_state.url);
@@ -6842,9 +6929,10 @@ void ShowBlankTab()
     {
         g_priv.OnNavigation(false);
         PrivBindingTeardownCurrent();
-        g_priv_confirm = false;
     }
+    g_priv_confirm = false; // it asked about the page that is being left
     g_queued_nav[0] = '\0';
+    g_notice[0] = '\0';
     SetMode(Mode::View);
     g_state.last_fetch_failed = false;
     g_state.render_ready = false;
@@ -6929,6 +7017,7 @@ void ActivateTab(u32 idx, bool save_outgoing_scroll)
     g_tabs.Select(idx);
     EnsureActiveTabVisible();
     g_queued_nav[0] = '\0'; // it was entered for the tab that is being left
+    g_notice[0] = '\0';
 
     const Tab& target = g_tabs.tabs[g_tabs.active];
     // Fast path: if the target tab already has a retained render + JsDomContext,
@@ -7017,6 +7106,7 @@ void StartFetch(const char* url)
     if (g_state.mode == Mode::UrlEdit)
         SetMode(Mode::View);
     g_queued_nav[0] = '\0';
+    g_notice[0] = '\0';
     SyncActiveTabFromState(nullptr);
     StrCopyCap(g_state.fetch_url, kUrlCap, url);
     // Callers hold CompositorLock (keyboard / mouse / double-click handlers),
@@ -7307,7 +7397,7 @@ void NavigateBackForward(bool forward)
     {
         if (g_state.history_idx >= g_state.history_count)
         {
-            StatusSet("at end of history");
+            NoticeSet("at end of history");
             return;
         }
         const char* u = g_state.history[g_state.history_idx];
@@ -7323,7 +7413,7 @@ void NavigateBackForward(bool forward)
     {
         if (g_state.history_idx < 2)
         {
-            StatusSet("at start of history");
+            NoticeSet("at start of history");
             return;
         }
         const char* u = g_state.history[g_state.history_idx - 2];
@@ -7347,24 +7437,24 @@ void BookmarkCurrent()
     const char* address = ActiveTabAddress();
     if (address[0] == '\0')
     {
-        StatusSet("no URL to bookmark");
+        NoticeSet("no URL to bookmark");
         return;
     }
     RescanBookmarks();
     if (g_state.bookmark_count >= kBookmarkCap)
     {
-        StatusSet("bookmarks full (32)");
+        NoticeSet("bookmarks full (32)");
         return;
     }
     if (BookmarkContains(address))
     {
-        StatusSet("already bookmarked");
+        NoticeSet("already bookmarked");
         return;
     }
     StrCopyCap(g_state.bookmarks[g_state.bookmark_count], kUrlCap, address);
     ++g_state.bookmark_count;
     if (SaveBookmarks())
-        StatusSet("bookmarked");
+        NoticeSet("bookmarked");
 }
 
 void BookmarkRemoveSelected()
@@ -7379,7 +7469,8 @@ void BookmarkRemoveSelected()
     --g_state.bookmark_count;
     if (g_state.list_selection >= g_state.bookmark_count && g_state.list_selection > 0)
         --g_state.list_selection;
-    (void)SaveBookmarks(); // a failure is in the status line
+    if (SaveBookmarks())
+        NoticeSet("bookmark removed");
 }
 
 // Focus the address bar (a click on it, Ctrl+L, Tab / U, a new tab). The whole
@@ -7607,7 +7698,7 @@ void SubmitUrlBar()
         // (redirect / relative resolution).
         if (!OmniboxNormalizeUrl(typed, target, kUrlCap))
         {
-            StatusSet("URL too long"); // the text stays in the bar to be shortened
+            NoticeSet("URL too long"); // the text stays in the bar to be shortened
             return;
         }
     }
@@ -8435,7 +8526,7 @@ void BrowserNewTab()
         // address that was waiting in this tab is dropped, as Stop drops it.
         if (g_tabs.count >= kMaxTabs)
         {
-            StatusSet("tab limit reached (16)");
+            NoticeSet("tab limit reached (16)");
             return;
         }
         const bool typing_for_it = g_new_tab_pending && g_state.mode == Mode::UrlEdit;
@@ -8463,7 +8554,7 @@ void BrowserNewTab()
     const u32 idx = g_tabs.AddTab("", "New Tab", TabAccent::Native);
     if (idx >= g_tabs.count || g_tabs.count == prev_count)
     {
-        StatusSet("tab limit reached (16)");
+        NoticeSet("tab limit reached (16)");
         return;
     }
     g_state.history_count = 0;
@@ -8744,30 +8835,22 @@ bool UrlIsPrivileged(const duetos::web::priv::PrivOriginPolicy& policy, const ch
 }
 } // namespace priv_chrome_test
 
+// The desktop calls this for the second press at the same pixel, before that
+// press reaches BrowserMouseInput. The first one has been there: only when it
+// was on the same bookmark row does the double-click open it.
 bool BrowserOnDoubleClick(duetos::u32 sx, duetos::u32 sy)
 {
-    // Only meaningful in Bookmarks mode — DC follows the hit row.
+    // Only meaningful in Bookmarks mode: a double-click follows the hit row.
     // History mode could mirror this but isn't on the v1 critical
     // path (less common navigation pattern).
-    if (g_state.mode != Mode::Bookmarks || g_priv_confirm)
+    if (g_state.mode != Mode::Bookmarks)
         return false;
-    duetos::u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
-    if (!BrowserClientRect(&client_x, &client_y, &client_w, &client_h))
+    const PressSpot spot = PressSpotAt(sx, sy);
+    if (spot.target != PressTarget::List || spot.item >= g_state.bookmark_count ||
+        !g_press_guard.Repeats(spot, sx, sy, duetos::arch::TimerTicks(),
+                               duetos::drivers::video::WindowDoubleClickTicks()))
         return false;
-    // The row under the pointer, if one is painted there: inside the pane the
-    // docked panels leave, not under a floating one, not cut off at the end.
-    const u32 top_band = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
-    const Rect body{client_x, client_y + top_band, client_w, (client_h > top_band) ? client_h - top_band : 0U};
-    if (g_library.SurfaceRect(body).Contains(sx, sy) || g_assistant.SurfaceRect(body).Contains(sx, sy))
-        return false;
-    const Rect content = DockSurface::ReflowContentRect(body, g_assistant, g_library);
-    if (!content.Contains(sx, sy) || sy < content.y + kListTitleH)
-        return false;
-    const u32 visible = ListVisibleRows(content);
-    const u32 row = (sy - content.y - kListTitleH) / kRowH;
-    const u32 idx = ListFirstRow(g_state.bookmark_count, visible) + row;
-    if (row >= visible || idx >= g_state.bookmark_count)
-        return false;
+    const duetos::u32 idx = spot.item;
     char tmp[kUrlCap];
     StrCopyCap(tmp, kUrlCap, g_state.bookmarks[idx]);
     SetMode(Mode::View);
@@ -10155,7 +10238,10 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     const u32 body_top_all = client_y + kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
     const Rect body_all{client_x, body_top_all, client_w,
                         (client_bottom > body_top_all) ? (client_bottom - body_top_all) : 0U};
-    const bool inside_window = (cx >= client_x && cx < client_right && cy >= client_y && cy < client_bottom);
+    // The desktop hands every app every packet: a press or a hover over a
+    // window that lies in front of this one is not for the browser.
+    const bool inside_window = (cx >= client_x && cx < client_right && cy >= client_y && cy < client_bottom) &&
+                               duetos::drivers::video::WindowTopmostAt(cx, cy) == g_state.handle;
 
     // Track in-flight header drag for either dock surface across mouse motion.
     if (left_down && !press_edge)
@@ -10233,6 +10319,8 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
 
     if (press_edge && inside_window)
     {
+        if (!PressAdmitted(cx, cy))
+            return;
         // Reconfirm dialog is MODAL + chrome-owned: it steals every press
         // while up. Yes => arm; anything else (Cancel or outside) => dismiss.
         // The page never sees these clicks.
@@ -10744,6 +10832,7 @@ void CompleteDeferredLogoutTeardownLocked()
     g_new_tab_pending = false;
     g_url_edit = duetos::apps::LineEdit{};
     ScrubBytes(g_state.status, sizeof(g_state.status));
+    ScrubBytes(g_notice, sizeof(g_notice)); // can name a downloaded file
     g_state.status_code = 0;
     ScrubBytes(g_state.link_rects, sizeof(g_state.link_rects));
     g_state.link_count = 0;
@@ -10800,6 +10889,7 @@ void BrowserResetForLogout()
     g_new_tab_pending = false;
     g_url_edit = duetos::apps::LineEdit{};
     ScrubBytes(g_state.status, sizeof(g_state.status));
+    ScrubBytes(g_notice, sizeof(g_notice)); // can name a downloaded file
     g_state.status_code = 0;
     ScrubBytes(g_state.bookmarks, sizeof(g_state.bookmarks));
     g_state.bookmark_count = 0;

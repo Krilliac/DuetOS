@@ -185,6 +185,10 @@ void StatusSet(const char* s)
     ++g_status_writes;
     g_status = s;
 }
+void NoticeSet(const char* s)
+{
+    StatusSet(s); // what the user is told, wherever it is painted
+}
 void SaveActiveTabRuntime(u32)
 {
     ++g_tab_saves;
