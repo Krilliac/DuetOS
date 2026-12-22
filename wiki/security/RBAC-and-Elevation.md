@@ -138,8 +138,8 @@ must use an explicit trusted elevation surface first.
 | `RequireAdmin` integration | REAL — explicit admin-role gate, line-bound; never `kCapFsWrite` |
 | `RequireCap(cap, cmd)` per-cap gating | REAL — fine-grained gate at shell sites               |
 | Win32 `NtAdjustPrivilegesToken` routing | REAL — enable-but-not-held routes to broker via deferred prompt |
-| Blake2b primitive                       | REAL — RFC 7693, KAT-verified at boot (foundation for Argon2id) |
-| Argon2id KDF                            | REAL — RFC 9106 §5.3 KAT-verified at boot + hosted CTest; V2 default for new pw |
+| Blake2b primitive                       | REAL — RFC 7693, KAT-verified at boot in self-test builds (foundation for Argon2id) |
+| Argon2id KDF                            | REAL — RFC 9106 §5.3 KAT-verified at boot in self-test builds + hosted CTest; V2 default for new pw |
 | Lazy V1→V2 (PBKDF2→Argon2id) migration  | REAL — fires on AuthVerify success; pinned by boot self-test + `test_auth_argon2_v2` |
 | ChaCha20-Poly1305 AEAD                  | REAL — `security/chacha20_poly1305.{h,cpp}` is a `[[nodiscard]] bool` adapter over `crypto/chacha20_poly1305` (one AEAD core, RFC 8439 §2.8.2 KAT); Encrypt zeroes the tag on invalid arguments and every sealing caller checks it |
 | `DuetSecretsFile` envelope              | REAL — `security/persistence.{h,cpp}`, round-trip + tamper KATs |

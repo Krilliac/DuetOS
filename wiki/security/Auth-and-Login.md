@@ -277,7 +277,7 @@ Two on-disk schemes coexist:
 | Version | Algorithm | Iterations / Cost | Use when |
 |---------|-----------|-------------------|----------|
 | V1 | PBKDF2-HMAC-SHA256 | 100,000 (emulator boot) / 600,000 (bare metal) | Legacy accounts, accounts created before V2 landed |
-| V2 | Argon2id (RFC 9106) | per-record params (memory 8–1024 KiB, t ≥ 1, p ≥ 1) | New accounts |
+| V2 | Argon2id (RFC 9106) | per-record params (memory 8–65536 KiB, t ≥ 1, p ≥ 1) | New accounts |
 
 Format on disk (per account record, ASCII for V1, tagged for V2):
 
