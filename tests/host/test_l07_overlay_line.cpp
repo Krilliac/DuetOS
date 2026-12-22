@@ -1207,7 +1207,7 @@ const video::MenuItem kTallSubRoot[] = {
 const video::MenuItem kTopSubRoot[] = {
     {"MORE", 0u, video::kMenuItemFlagSubmenu, kEightItems, 8u},
 };
-constexpr u32 kEightH = 8u * 22u + 4u; // 180
+constexpr u32 kEightH = 8u * 28u + 2u * 5u; // eight 28-px rows and 5 px above and below: 234
 constexpr u32 kBottomLimit = 768u - 36u - 4u;
 
 u32 OpenedRootY(u32 ay)
