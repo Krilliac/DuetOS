@@ -55,7 +55,8 @@ inline constexpr u32 kRcvBufUnscaledMaxBytes = 65536; ///< All a peer without wi
 inline constexpr u32 kRcvGrowthBudgetBytes = 8u * 1024u * 1024u;
 inline constexpr u8 kRcvWindowShift = 4; ///< RFC 7323 shift we offer: 65535 << 4 covers kRcvBufMaxBytes.
 static_assert((kRcvBufMaxBytes >> kRcvWindowShift) <= 0xFFFFu);
-/// Bytes one RecvNonblocking call may copy; bounds the time g_tcb_lock is held with interrupts off.
+/// Bytes one RecvNonblocking call may copy to its caller; bounds the time g_tcb_lock is held with interrupts off. Buffer
+/// growth is the exception: at most four times per connection it moves the bytes in use, up to half of kRcvBufMaxBytes.
 inline constexpr u32 kRecvCopyMaxBytes = 64u * 1024u;
 /// Round-trip guess (100 ms) for receive-buffer growth when neither the handshake nor an ACK gave a sample.
 inline constexpr u32 kDefaultRcvRttTicks = 10;
@@ -209,8 +210,8 @@ i32 Send(TcbId id, const u8* data, u32 len);
 
 /// Non-blocking recv. Pops from the per-TCB delivered RX buffer.
 /// Returns bytes copied; 0 means "peer FIN seen and buffer drained"
-/// (orderly EOF); -1 on dead TCB; -2 on temporarily empty (caller
-/// blocks on RecvWaitQueue and retries).
+/// (orderly EOF); -1 on dead TCB; -2 on temporarily empty (to block,
+/// loop with RecvWaitSnapshot before the call and StreamWaitPark after).
 i32 RecvNonblocking(TcbId id, u8* out, u32 cap);
 
 /// Initiate active close. Idempotent. The FIN is queued behind every

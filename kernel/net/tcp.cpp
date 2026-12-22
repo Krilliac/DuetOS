@@ -869,10 +869,17 @@ u32 RcvGrowthTarget(internal::Tcb& t, u32 taken)
     return t.rcvbuf_cap * 2;
 }
 
+// Bytes from the first unread one to the end of the last out-of-order run. Those runs sit behind rcvbuf_count.
+DUETOS_NO_SANITIZE_WRAP u32 RcvBytesInUse(const internal::Tcb& t)
+{
+    const u32 runs = (t.oo_count == 0) ? 0 : t.oo_ranges[t.oo_count - 1].right - t.rcv_nxt;
+    return (runs > t.rcvbuf_cap - t.rcvbuf_count) ? t.rcvbuf_cap : t.rcvbuf_count + runs;
+}
+
 // Swap in a ring of `new_cap` bytes (twice the current one). Task context, no locks held: the allocation happens
 // unlocked with t.rcv_growing set, so at most one grower works on a TCB, and the id is checked again afterwards. Over
-// budget or out of memory the connection keeps its ring. Out-of-order bytes sit behind rcvbuf_count, so the whole old
-// ring is copied, not only the readable part.
+// budget or out of memory the connection keeps its ring. The copy runs under g_tcb_lock with interrupts off. A reader
+// that keeps up leaves little to copy; the worst case is a full ring, 256 KiB on the last of at most four doublings.
 void GrowRcvBuffer(TcbId id, u32 new_cap)
 {
     using namespace internal;
@@ -886,7 +893,7 @@ void GrowRcvBuffer(TcbId id, u32 new_cap)
     {
         if (unused != nullptr && t->rcvbuf != nullptr && t->rcvbuf_cap == new_cap - extra)
         {
-            RingRead(t->rcvbuf, t->rcvbuf_cap, t->rcvbuf_tail, unused, t->rcvbuf_cap);
+            RingRead(t->rcvbuf, t->rcvbuf_cap, t->rcvbuf_tail, unused, RcvBytesInUse(*t));
             u8* const old = t->rcvbuf;
             t->rcvbuf = unused;
             unused = old;

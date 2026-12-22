@@ -204,7 +204,10 @@ means the reader keeps up and the window is the limit. The round trip is
 idle or slow reader never grows, so a peer cannot make the ring grow by
 sending alone. All growth together stays under
 `kRcvGrowthBudgetBytes` (8 MiB); beyond it, or when the heap is out, a
-connection keeps the ring it has.
+connection keeps the ring it has. The swap copies the bytes in use,
+out-of-order runs included, under `g_tcb_lock` with interrupts off: little
+with a reader that keeps up, 256 KiB at worst on the last doubling, and at
+most four times per connection.
 
 Measured with `bench tcp`, 4 MiB with 50 ms of added delay (QEMU
 `filter-buffer`): 546 to 562 KiB/s with the fixed 32 KiB ring, 1077 to
