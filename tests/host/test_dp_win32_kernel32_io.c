@@ -419,6 +419,15 @@ DWORD GetCurrentThreadId(void)
 {
     return 200u;
 }
+static unsigned long long g_now_ms = 0u;
+ULONGLONG GetTickCount64(void)
+{
+    return g_now_ms;
+}
+void Sleep(DWORD ms)
+{
+    g_now_ms += ms;
+}
 HANDLE GetCurrentProcess(void)
 {
     return (HANDLE)(long long)-1;
@@ -871,6 +880,33 @@ static void test_create_pipe_refused(void)
     W2A_EXPECT(rd == (HANDLE)0 && wr == (HANDLE)0);
 }
 
+/* A pipe with a client is busy, not missing, and WaitNamedPipe waits for the
+ * server to be free again. */
+static void test_named_pipe_busy(void)
+{
+    static const char name[] = "\\\\.\\pipe\\x";
+    const HANDLE bad = (HANDLE)(long long)-1;
+    g_np_state = 1;
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(CreateFileA(name, 0x40000000u, 0u, (void*)0, 3u, 0u, (HANDLE)0) == bad);
+    W2A_EXPECT(g_w2a_last_error == 231u /* ERROR_PIPE_BUSY */);
+    g_np_state = -1;
+    W2A_EXPECT(CreateFileA(name, 0x40000000u, 0u, (void*)0, 3u, 0u, (HANDLE)0) == bad);
+    W2A_EXPECT(g_w2a_last_error == 2u /* ERROR_FILE_NOT_FOUND */);
+
+    g_np_polls = 0;
+    W2A_EXPECT(WaitNamedPipeA(name, 1000u) == 0 && g_w2a_last_error == 2u && g_np_polls == 1);
+    g_np_state = 1;
+    g_np_busy_polls = 3;
+    W2A_EXPECT(WaitNamedPipeA(name, 1000u) != 0 && g_np_busy_polls == 0);
+    g_np_state = 1;
+    g_now_ms = 0u;
+    W2A_EXPECT(WaitNamedPipeA(name, 100u) == 0 && g_w2a_last_error == 121u /* ERROR_SEM_TIMEOUT */);
+    W2A_EXPECT(g_now_ms >= 100u && g_now_ms < 200u);
+    g_np_state = 0;
+    W2A_EXPECT(CreateFileA(name, 0x40000000u, 0u, (void*)0, 3u, 0u, (HANDLE)0) == (HANDLE)0x1100);
+}
+
 int main(void)
 {
     test_mapping_writes_reach_the_file();
@@ -886,5 +922,6 @@ int main(void)
     test_file_type_of_a_pipe();
     test_pipe_read_and_write();
     test_create_pipe_refused();
+    test_named_pipe_busy();
     return w2a_finish("dp_win32_kernel32_io");
 }

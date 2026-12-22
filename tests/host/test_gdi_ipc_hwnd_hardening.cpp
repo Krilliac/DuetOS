@@ -667,6 +667,85 @@ int TestNamedPipePeerClose()
     return 0;
 }
 
+// A disconnect ends the session of a client that is still open, and touches
+// neither the server's end nor the next client.
+int TestNamedPipeDisconnectEndsTheSession()
+{
+    NamedPipeHostReset();
+    PipePoolHostReset();
+    const NamedKObjectScope scope = MakeDomainNamedScope(4u, 1u);
+    u8 buf[8] = {};
+    u32 client = 0;
+    u32 next = 0;
+    bool server_is_writer = false;
+
+    const i32 idx = PipeAllocForOwner(PipeOwner{10u});
+    ASSERT_TRUE(idx >= 0);
+    const u32 server = static_cast<u32>(idx);
+    u32 gen = 0;
+    const i32 slot = NamedPipeRegisterServerScoped(scope, "s", server, /*server_is_writer=*/true, &gen);
+    ASSERT_TRUE(slot >= 0);
+    ASSERT_TRUE(NamedPipeConnectClientScoped(scope, "s", &client, &server_is_writer));
+    EXPECT_EQ(PipeTryReadKernel(client, buf, sizeof(buf)), kPipeErrWouldBlock);
+    EXPECT_TRUE(NamedPipeDisconnect(slot, gen));
+    EXPECT_EQ(PipeTryReadKernel(client, buf, sizeof(buf)), 0); // end of file, not a wait for ever
+
+    // The next session: the old client neither sees nor takes its data.
+    ASSERT_TRUE(NamedPipeConnectClientScoped(scope, "s", &next, &server_is_writer));
+    EXPECT_EQ(PipeTryWriteKernel(server, reinterpret_cast<const u8*>("new"), 3), 3);
+    EXPECT_EQ(PipeTryReadKernel(client, buf, sizeof(buf)), 0);
+    EXPECT_TRUE(PipeRetainRead(client)); // a duplicate of the old handle
+    PipeReleaseRead(client);
+    PipeReleaseRead(client);
+    EXPECT_EQ(PipeTryReadKernel(next, buf, sizeof(buf)), 3);
+    PipeReleaseRead(next);
+    EXPECT_EQ(PipeTryWriteKernel(server, reinterpret_cast<const u8*>("abc"), 3), kPipeErrBrokenPipe);
+    PipeReleaseWrite(server);
+    NamedPipeOnServerClose(slot, gen);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+    return 0;
+}
+
+// One client at a time. A client that came between the end of the last one and
+// the server's disconnect would lose what it wrote with success.
+int TestNamedPipeBusyUntilDisconnect()
+{
+    NamedPipeHostReset();
+    PipePoolHostReset();
+    const NamedKObjectScope scope = MakeDomainNamedScope(5u, 1u);
+    u8 buf[8] = {};
+    u32 client = 0;
+    bool server_is_writer = true;
+
+    const i32 idx = PipeAllocForOwner(PipeOwner{10u});
+    ASSERT_TRUE(idx >= 0);
+    const u32 server = static_cast<u32>(idx);
+    u32 gen = 0;
+    const i32 slot = NamedPipeRegisterServerScoped(scope, "q", server, /*server_is_writer=*/false, &gen);
+    ASSERT_TRUE(slot >= 0);
+    ASSERT_TRUE(NamedPipeConnectClientScoped(scope, "q", &client, &server_is_writer));
+    EXPECT_EQ(PipeTryWriteKernel(client, reinterpret_cast<const u8*>("A"), 1), 1);
+    PipeReleaseWrite(client);
+    EXPECT_EQ(PipeTryReadKernel(server, buf, sizeof(buf)), 1);
+    EXPECT_EQ(PipeTryReadKernel(server, buf, sizeof(buf)), 0);
+
+    u32 early = 0;
+    const bool early_in = NamedPipeConnectClientScoped(scope, "q", &early, &server_is_writer);
+    EXPECT_FALSE(early_in);
+    if (early_in)
+        PipeReleaseWrite(early);
+
+    EXPECT_TRUE(NamedPipeDisconnect(slot, gen));
+    ASSERT_TRUE(NamedPipeConnectClientScoped(scope, "q", &client, &server_is_writer));
+    EXPECT_EQ(PipeTryWriteKernel(client, reinterpret_cast<const u8*>("BBB"), 3), 3);
+    EXPECT_EQ(PipeTryReadKernel(server, buf, sizeof(buf)), 3);
+    PipeReleaseWrite(client);
+    PipeReleaseRead(server);
+    NamedPipeOnServerClose(slot, gen);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+    return 0;
+}
+
 void TestH5NamedPipeConcurrentStress()
 {
     NamedPipeHostReset();
@@ -910,6 +989,10 @@ int main()
     if (int rc = TestH5PipePoolQuotaPerSpawnTree(); rc != 0)
         return rc;
     if (int rc = TestNamedPipePeerClose(); rc != 0)
+        return rc;
+    if (int rc = TestNamedPipeDisconnectEndsTheSession(); rc != 0)
+        return rc;
+    if (int rc = TestNamedPipeBusyUntilDisconnect(); rc != 0)
         return rc;
     TestH5NamedPipeConcurrentStress();
     TestCursorHotspotClamp();

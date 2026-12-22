@@ -127,6 +127,16 @@ long long kernel32_pipe_state(HANDLE h, void* buf, DWORD cap, unsigned int out[4
         memcpy(buf, "xyz", cap < out[3] ? cap : out[3]);
     return g_pipe_state_rv;
 }
+/* kWin32ExtPipeFlush: 0 the reader has everything (or no pipe), 1 it left. */
+static long long g_ext_op_rv = 0;
+static unsigned long long g_ext_op = 0;
+long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsigned long long b)
+{
+    (void)a;
+    (void)b;
+    g_ext_op = op;
+    return g_ext_op_rv;
+}
 long long syscall_get_tid(void)
 {
     return 1LL;
@@ -375,8 +385,22 @@ static void test_peek_named_pipe_reports_the_pipe(void)
     W2A_EXPECT(g_w2a_last_error == 6u);
 }
 
+/* The kernel waits until the other side has read everything. */
+static void test_flush_waits_for_the_reader(void)
+{
+    const HANDLE h = (HANDLE)0x1100;
+    g_ext_op_rv = 0;
+    W2A_EXPECT(FlushFileBuffers(h) != 0);
+    W2A_EXPECT(g_ext_op == 18u);
+    g_ext_op_rv = 1;
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(FlushFileBuffers(h) == 0);
+    W2A_EXPECT(g_w2a_last_error == 109u /* ERROR_BROKEN_PIPE */);
+}
+
 int main(void)
 {
+    test_flush_waits_for_the_reader();
     test_overlong_a_paths_fail_closed();
     test_wide_paths_reject_non_latin1_and_overflow();
     test_createprocess_w_and_long_cwd_query();

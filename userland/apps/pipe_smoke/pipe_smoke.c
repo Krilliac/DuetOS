@@ -7,6 +7,8 @@
  *   a read that returns what is there while the writer stays open
  *   broken pipe after the other side has gone, anonymous and named
  *   WaitNamedPipe, which must not count as a client
+ *   WriteFile + FlushFileBuffers + DisconnectNamedPipe, which must not lose the
+ *   reply, and one client at a time
  */
 #include "smoke_common.h"
 
@@ -98,6 +100,54 @@ static void CheckNamedPipePeerClose(void)
     CloseHandle(server);
 }
 
+static DWORD WINAPI ReplyServer(LPVOID arg)
+{
+    HANDLE server = (HANDLE)arg;
+    DWORD put = 0;
+    const BOOL sent = WriteFile(server, "reply", 5, &put, NULL) && put == 5;
+    return sent && FlushFileBuffers(server) && DisconnectNamedPipe(server) ? 0 : 1;
+}
+
+/* The usual end of a request: the server writes the reply, flushes and
+ * disconnects. The client must get all of it, and then an error. Only peeks
+ * decide whether to read, so a lost reply fails here instead of hanging. */
+static void CheckReplySurvivesDisconnect(void)
+{
+    static const char name[] = "\\\\.\\pipe\\pipe_smoke_reply";
+    char buf[8] = {0};
+    DWORD n = 0;
+    DWORD avail = 0;
+    DWORD code = 1;
+    HANDLE server = CreateNamedPipeA(name, PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, NULL);
+    HANDLE client = CreateFileA(name, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    SmokeOut("[pipe_smoke] reply setup        = ");
+    if (!SmokeExpect(server != INVALID_HANDLE_VALUE && client != INVALID_HANDLE_VALUE, "PASS\r\n", "FAIL\r\n"))
+        return;
+
+    SetLastError(0);
+    HANDLE second = CreateFileA(name, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    SmokeOut("[pipe_smoke] second client busy = ");
+    SmokeExpect(second == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY, "PASS\r\n", "FAIL\r\n");
+    if (second != INVALID_HANDLE_VALUE)
+        CloseHandle(second);
+
+    HANDLE thread = CreateThread(NULL, 0, ReplyServer, server, 0, NULL);
+    const DWORD early = WaitForSingleObject(thread, 200); /* time to lose the reply */
+    const BOOL got = PeekNamedPipe(client, NULL, 0, NULL, &avail, NULL) && avail == 5 &&
+                     ReadFile(client, buf, sizeof(buf), &n, NULL) && n == 5 && buf[4] == 'y';
+    SmokeOut("[pipe_smoke] flush, disconnect  = ");
+    SmokeExpect(early == WAIT_TIMEOUT && got, "PASS\r\n", "FAIL\r\n");
+
+    const BOOL ended = WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(thread, &code);
+    SetLastError(0);
+    const BOOL cut = !PeekNamedPipe(client, NULL, 0, NULL, &avail, NULL) && GetLastError() == ERROR_BROKEN_PIPE;
+    SmokeOut("[pipe_smoke] client cut off     = ");
+    SmokeExpect(ended && code == 0 && cut, "PASS\r\n", "FAIL\r\n");
+    CloseHandle(thread);
+    CloseHandle(client);
+    CloseHandle(server);
+}
+
 void __cdecl mainCRTStartup(void)
 {
     SmokeOut("[pipe_smoke] starting\r\n");
@@ -153,6 +203,7 @@ void __cdecl mainCRTStartup(void)
 
     CheckReadReturnsWhatIsThere();
     CheckNamedPipePeerClose();
+    CheckReplySurvivesDisconnect();
 
     SmokeOut("[pipe_smoke] done\r\n");
     SmokeFinish("ring3-pipe-smoke");

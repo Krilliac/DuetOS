@@ -60,6 +60,9 @@ static int duet_syscall2(unsigned nr, unsigned long long a1, unsigned long long 
     (void)a2;
     return -1;
 }
+static int g_flushes = 0;
+static int g_flush_rv = 0;
+BOOL FlushFileBuffers(HANDLE hFile);
 static int duet_syscall3(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3)
 {
     (void)a1;
@@ -78,11 +81,13 @@ static int duet_syscall4(unsigned nr, unsigned long long a1, unsigned long long 
 static int duet_syscall5(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3,
                          unsigned long long a4, unsigned long long a5)
 {
-    (void)a1;
     (void)a2;
     (void)a3;
     (void)a4;
     (void)a5;
+    g_flushes += nr == 240u && a1 == 18u; /* kWin32ExtPipeFlush */
+    if (nr == 240u && a1 == 18u)
+        return g_flush_rv;
     return nr == 240u ? 0 : -1; /* 242: a pipe has no position */
 }
 
@@ -134,5 +139,10 @@ int main(void)
     g_w2a_last_error = 0u;
     W2A_EXPECT(ReadFile(h, low, 4096u, &n, ov) == 0 && ov[0] == 0xC000014Bu && g_w2a_last_error == 109u);
     W2A_EXPECT(g_parked == 0);
+
+    W2A_EXPECT(FlushFileBuffers(h) != 0 && g_flushes == 1);
+    g_flush_rv = 1;
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(FlushFileBuffers(h) == 0 && g_w2a_last_error == 109u);
     return w2a_finish("kernel32_32_pipe");
 }
