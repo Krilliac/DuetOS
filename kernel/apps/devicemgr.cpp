@@ -524,6 +524,7 @@ struct DmColors
     u32 hl_bg;
     u32 hover_bg;
     u32 ok_fg;
+    u32 warn_fg;
 };
 
 DmColors CurrentColors()
@@ -540,10 +541,12 @@ DmColors CurrentColors()
             p.sel,
             duetos::drivers::video::BlendOver(p.body, p.accent, 20U),
             light ? 0x001E7E34U : 0x004CD964U,
+            light ? 0x009A5600U : 0x00F5B73AU, // AppThemeSurface::warn_fg
         };
     }
     return DmColors{
-        kBg, kFg, kFgDim, kSection, 0x001C2838U, duetos::drivers::video::BlendOver(kBg, kFg, 18U), 0x0040C040U,
+        kBg,         kFg,         kFgDim, kSection, 0x001C2838U, duetos::drivers::video::BlendOver(kBg, kFg, 18U),
+        0x0040C040U, 0x00F5B73AU,
     };
 }
 
@@ -880,7 +883,7 @@ void DrawPciLeafRow(u32 cx, u32 cw, u32 y, u32 dev_idx, bool highlighted, bool h
         duetos::drivers::pci::aer::FormatStatus(error_status, errors))
     {
         status = error_status;
-        status_fg = c.section;
+        status_fg = c.warn_fg;
     }
     draw_col(rx + kColStatus, status, status_fg);
 
