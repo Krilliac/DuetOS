@@ -226,11 +226,6 @@ bool TryAll(const KMultiWaitRequest& request, WaitState& state, KMultiWaitResult
     return ready;
 }
 
-} // namespace
-
-namespace
-{
-
 // Nothing but latches (a thread or process to exit, a key, nothing at all):
 // with no timeout such a wait is as long as what it waits for, not a hang.
 // An event, semaphore or mutex that nobody signals stays reportable.

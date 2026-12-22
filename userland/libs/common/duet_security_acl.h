@@ -922,6 +922,8 @@ extern "C"
     {
         const uint8_t type = ace[0];
         uint32_t off = 8u;
+        const int is_plain = type == DUET_ACCESS_ALLOWED_ACE_TYPE || type == DUET_ACCESS_DENIED_ACE_TYPE ||
+                             type == DUET_SYSTEM_AUDIT_ACE_TYPE || type == DUET_SYSTEM_MANDATORY_LABEL_ACE_TYPE;
         if (duet_sec_ace_is_object(type))
         {
             if (size < 12u)
@@ -929,9 +931,9 @@ extern "C"
             const uint32_t object_flags = duet_sec_rd32(ace + 8u);
             off = 12u + ((object_flags & 1u) != 0 ? 16u : 0u) + ((object_flags & 2u) != 0 ? 16u : 0u);
         }
-        else if (type != 9u && type != 10u && type != 13u && type != 14u)
+        else if (!is_plain && type != 9u && type != 10u && type != 13u && type != 14u)
         {
-            return (const uint8_t*)0; /* callback types only; others keep their own layout */
+            return (const uint8_t*)0; /* plain and callback types; others keep their own layout */
         }
         if (off + 8u > size || !duet_sec_sid_is_valid(ace + off))
             return (const uint8_t*)0;
@@ -994,27 +996,16 @@ extern "C"
             duet_sec_zero(&r, sizeof(r));
             r.type = a[0];
             r.flags = a[1];
-            if (r.type == DUET_ACCESS_ALLOWED_ACE_TYPE || r.type == DUET_ACCESS_DENIED_ACE_TYPE ||
-                r.type == DUET_SYSTEM_AUDIT_ACE_TYPE || r.type == DUET_SYSTEM_MANDATORY_LABEL_ACE_TYPE)
+            /* An old ACE is written back as it is, up to its AceSize; the
+             * SID is read only to find the entries of a trustee. */
+            r.raw = a;
+            r.raw_len = duet_sec_rd16(a + 2u);
+            uint32_t old_sid_len = 0;
+            const uint8_t* old_sid = duet_sec_ace_raw_sid(a, r.raw_len, &old_sid_len);
+            if (old_sid && old_sid_len <= DUET_SID_MAX_BYTES)
             {
-                /* duet_sec_acl_is_valid checked the SID of these four. */
-                r.mask = duet_sec_rd32(a + 4u);
-                r.sid_len = duet_sec_sid_length(a + 8u);
-                if (r.sid_len == 0 || r.sid_len > DUET_SID_MAX_BYTES)
-                    continue;
-                duet_sec_copy(r.sid, a + 8u, r.sid_len);
-            }
-            else
-            {
-                r.raw = a;
-                r.raw_len = duet_sec_rd16(a + 2u);
-                uint32_t sid_len = 0;
-                const uint8_t* sid = duet_sec_ace_raw_sid(a, r.raw_len, &sid_len);
-                if (sid && sid_len <= DUET_SID_MAX_BYTES)
-                {
-                    r.sid_len = sid_len;
-                    duet_sec_copy(r.sid, sid, sid_len);
-                }
+                r.sid_len = old_sid_len;
+                duet_sec_copy(r.sid, old_sid, old_sid_len);
             }
             list[list_n++] = r;
         }
