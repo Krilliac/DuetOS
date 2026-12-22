@@ -92,12 +92,24 @@ struct ActionLinePaint
     u32 text_x = 0;
     u32 ink = 0;
     u32 fill = 0;
-    bool band = false;
+    u32 text_y = 0;
+    bool body_role = false;
+    std::string key;    // the right-aligned key hint
+    u32 key_right = 0;  // where it ends
+    bool band = false;  // a filled shape behind the text
+    bool round = false; // with round corners
     u32 band_h = 0;
+    u32 band_w = 0;
+    u32 band_rgb = 0;
+    u32 outline_px = 0; // 0: none
+    u32 outline_rgb = 0;
     bool bar = false;
     u32 bar_rgb = 0;
 };
 ActionLinePaint g_action_paint;
+u32 g_pointer_x = 0;
+u32 g_pointer_y = 0;
+u32 g_window_under_pointer = 0; // 0: the Settings window
 struct StopTask
 {
 };
@@ -243,25 +255,55 @@ enum class ChromeTextRole : u8
     Body,
     Caption,
 };
-void ChromeTextDraw(ChromeTextRole, u32 x, u32, const char* text, u32 fg, u32 bg)
+u32 ChromeTextMeasure(ChromeTextRole, const char* text)
 {
+    return 8u * static_cast<u32>(std::strlen(text));
+}
+// Puts an 8 px cell in the middle.
+u32 ChromeTextCenterY(ChromeTextRole, u32 box_y, u32 box_h)
+{
+    return box_y + (box_h - 8u) / 2u;
+}
+void ChromeTextDraw(ChromeTextRole role, u32 x, u32 y, const char* text, u32 fg, u32 bg)
+{
+    if (!g_action_paint.text.empty())
+    {
+        g_action_paint.key = text;
+        g_action_paint.key_right = x + ChromeTextMeasure(role, text);
+        return;
+    }
     g_action_paint.text = text;
     g_action_paint.text_x = x;
+    g_action_paint.text_y = y;
+    g_action_paint.body_role = role == ChromeTextRole::Body;
     g_action_paint.ink = fg;
     g_action_paint.fill = bg;
 }
-void FramebufferFillRoundRect(u32, u32, u32, u32 h, u32, u32)
+void FramebufferFillRoundRect(u32, u32, u32 w, u32 h, u32, u32 rgb)
 {
     g_action_paint.band = true;
+    g_action_paint.round = true;
+    g_action_paint.band_w = w;
     g_action_paint.band_h = h;
+    g_action_paint.band_rgb = rgb;
 }
-void FramebufferFillRect(u32, u32, u32 w, u32, u32 rgb)
+void FramebufferFillRect(u32, u32, u32 w, u32 h, u32 rgb)
 {
     if (w <= 4u)
     {
         g_action_paint.bar = true;
         g_action_paint.bar_rgb = rgb;
+        return;
     }
+    g_action_paint.band = true;
+    g_action_paint.band_w = w;
+    g_action_paint.band_h = h;
+    g_action_paint.band_rgb = rgb;
+}
+void FramebufferDrawRect(u32, u32, u32, u32, u32 rgb, u32 thickness)
+{
+    g_action_paint.outline_px = thickness;
+    g_action_paint.outline_rgb = rgb;
 }
 inline constexpr u32 kNotifyDefaultTtlTicks = 3; // seconds, as in notify.h
 enum class NotifyKind : u8
@@ -323,10 +365,14 @@ enum class ThemeId : u8
 {
     Duet,
     DuetAero,
+    DuetClassic,
+    HighContrast,
 };
 struct Theme
 {
     u32 desktop_bg;
+    u32 taskbar_tab_inactive;
+    u32 window_border;
 };
 
 namespace
@@ -336,7 +382,7 @@ BspStandIn g_bsp_mgr;
 SnapPopoverOverlayState g_snap_popover;
 u32 g_tooltip_widget = kWidgetInvalid;
 ThemeId g_theme = ThemeId::Duet;
-Theme g_theme_colours{0x00102030u};
+Theme g_theme_colours{0x00102030u, 0x00B0B4B8u, 0x00404448u};
 
 // menu.cpp's state; the real MenuClose / MenuIsOpen / MenuContext run on it.
 u32 g_panel_depth = 0;
@@ -692,9 +738,7 @@ namespace
 {
 constexpr u64 kRevertSeconds = 10;
 constexpr u32 kActionLineX = 40; // where the test has Draw() put the line
-constexpr u32 kModeActionH = 14U;
-constexpr u32 kTrialBarW = 3U;
-constexpr u32 kTrialTextInset = 12U;
+#include "dtr_mode_action_metrics.inc"
 u32 g_sel = 0;
 bool g_selftest_mode_rows = false;
 bool g_pending = false;
@@ -765,30 +809,47 @@ bool ClickActionLine()
 // on a body `bg` whose ink is `fg` and whose muted ink is `dim`.
 struct SurfaceStandIn
 {
+    bool aurora;
     u32 warn_fg;
     u32 header_fg;
 };
-ActionLinePaint PaintActionLine(u32 bg, u32 fg, u32 dim, u32 warn_fg, bool hovered)
+constexpr u32 kAccent = 0x002DD4BFu;
+constexpr u32 kActionLineY = 100u + 60u; // body top + cur_vy
+constexpr u32 kModeRowW = 320;
+void DrawActionLine(u32 bg, u32 fg, u32 dim, u32 warn_fg)
 {
     using duetos::drivers::video::BlendOver;
     using duetos::drivers::video::ChromeTextDraw;
     using duetos::drivers::video::ChromeTextRole;
-    const SurfaceStandIn surf{warn_fg, fg};
+    using duetos::drivers::video::ThemeCurrent;
+    using duetos::drivers::video::ThemeCurrentId;
+    using duetos::drivers::video::ThemeId;
+    const ThemeId theme = ThemeCurrentId();
+    const SurfaceStandIn surf{theme == ThemeId::Duet || theme == ThemeId::DuetAero, warn_fg, kAccent};
     const u32 x = kActionLineX;
-    const u32 mode_row_w = 320;
+    const u32 mode_row_w = kModeRowW;
     const u32 body_y0 = 100;
     const u32 body_y1 = 500;
     const u32 scroll_y = 0;
     u32 cur_vy = 60;
     char line[96];
     u32 o = 0;
-    g_hovered_mode_action = hovered;
     g_action_paint = ActionLinePaint{};
 #include "dtr_action_line_paint.inc"
     (void)cur_vy;
+}
+ActionLinePaint PaintActionLine(u32 bg, u32 fg, u32 dim, u32 warn_fg, bool hovered)
+{
+    g_hovered_mode_action = hovered;
+    DrawActionLine(bg, fg, dim, warn_fg);
     return g_action_paint;
 }
 
+// One Draw() of the panel, with whatever it knows about the pointer.
+void RedrawActionLine()
+{
+    DrawActionLine(0x000E1218u, 0x00EEF3F9u, 0x00A0A8B4u, 0x00F5B73Au);
+}
 bool TrialPending()
 {
     return g_pending;
@@ -1077,6 +1138,9 @@ void ResetAll()
     g_login_repaints = 0;
     g_double_click_ticks = 50;
     g_login_gate_up = false;
+    g_pointer_x = 0;
+    g_pointer_y = 0;
+    g_window_under_pointer = 0;
     g_old_frame_on_screen = false;
     g_black_fill_waits = false;
     g_black_presents = 0;
@@ -1934,6 +1998,7 @@ void TestTheKeepLineCanBeRead()
     EXPECT_TRUE(p.bar);
     EXPECT_EQ(p.bar_rgb, kWarnOnLight);
     EXPECT_TRUE(p.text_x >= st::kActionLineX + 8u); // clear of the bar
+    const u32 text_x = p.text_x;
 
     // Duet Light, hovered: the band is darker than the body.
     p = st::PaintActionLine(0x00EDEFF2u, 0x00111A24u, 0x004B5765u, kWarnOnLight, true);
@@ -1941,7 +2006,13 @@ void TestTheKeepLineCanBeRead()
     EXPECT_TRUE(p.fill != 0x00EDEFF2u);
     EXPECT_TRUE(readable(p));
     EXPECT_TRUE(p.bar);
-    EXPECT_TRUE(p.band_h >= 14u); // the 13 px text with its descenders
+    // One line of text gets 24 px, and stands in the middle of them (r3-3).
+    EXPECT_EQ(p.band_h, 24u);
+    EXPECT_EQ(p.text_y, st::kActionLineY + 8u);
+    // Hover is the accent over the body, as on the rows above, and it does
+    // not change the colour of the text (r3-4).
+    EXPECT_EQ(p.band_rgb, video::BlendOver(0x00EDEFF2u, st::kAccent, 32u));
+    EXPECT_EQ(p.ink, st::PaintActionLine(0x00EDEFF2u, 0x00111A24u, 0x004B5765u, kWarnOnLight, false).ink);
 
     // Where the warning colour reads, the text keeps it.
     p = st::PaintActionLine(0x000E1218u, 0x00EEF3F9u, 0x00A0A8B4u, kWarnOnDark, false);
@@ -1965,9 +2036,85 @@ void TestTheKeepLineCanBeRead()
     // No trial: there is nothing K could keep, so the line does not offer it.
     ResetAll();
     p = st::PaintActionLine(0x00C0C0C0u, 0x00202830u, 0x00485058u, kWarnOnLight, false);
-    EXPECT_TRUE(p.text.find("Apply selected") == 0u);
-    EXPECT_TRUE(p.text.find('K') == std::string::npos);
+    EXPECT_STREQ(p.text.c_str(), "Apply selected");
     EXPECT_FALSE(p.bar);
+    // The text of the line does not jump when a trial begins or ends (r3-7),
+    // the action has the shape of a button as wide as its label plus 2 x 12,
+    // and its key stands alone at the right edge of the column.
+    EXPECT_EQ(p.text_x, text_x);
+    EXPECT_TRUE(p.body_role);
+    EXPECT_TRUE(p.band);
+    EXPECT_EQ(p.band_w, 14u * 8u + 24u);
+    EXPECT_EQ(p.band_h, 24u);
+    EXPECT_STREQ(p.key.c_str(), "M");
+    EXPECT_EQ(p.key_right, st::kActionLineX + st::kModeRowW);
+    EXPECT_TRUE(readable(p));
+    const ActionLinePaint lit = st::PaintActionLine(0x00C0C0C0u, 0x00202830u, 0x00485058u, kWarnOnLight, true);
+    EXPECT_TRUE(lit.band_rgb != p.band_rgb);
+    EXPECT_EQ(lit.ink, p.ink);
+    EXPECT_TRUE(readable(lit));
+}
+
+// r3-6: the bitmap themes have no round corners, and High Contrast tells
+// nothing apart by a tint: the hover there is an outline in the ink.
+void TestTheActionLineOnBitmapThemes()
+{
+    for (const bool trial : {true, false})
+    {
+        ResetAll();
+        if (trial)
+        {
+            ApplyMode(kMode1024);
+            Advance(200);
+        }
+        video::g_theme = video::ThemeId::DuetClassic;
+        ActionLinePaint p = st::PaintActionLine(0x00C0C0C0u, 0x00202830u, 0x00485058u, kWarnOnLight, true);
+        EXPECT_TRUE(p.band);
+        EXPECT_FALSE(p.round);
+        EXPECT_TRUE(video::ContrastRatioX1000(p.ink, p.fill) >= video::kContrastTextMinX1000);
+
+        video::g_theme = video::ThemeId::HighContrast;
+        constexpr u32 kInk = 0x00FFFFFFu;
+        p = st::PaintActionLine(0x00000000u, kInk, 0x00B8B8B8u, kWarnOnDark, true);
+        EXPECT_FALSE(p.round);
+        EXPECT_EQ(p.fill, 0u);
+        EXPECT_TRUE(p.outline_px >= 1u);
+        EXPECT_EQ(p.outline_rgb, kInk);
+        const ActionLinePaint rest = st::PaintActionLine(0x00000000u, kInk, 0x00B8B8B8u, kWarnOnDark, false);
+        EXPECT_TRUE(rest.outline_px < p.outline_px);
+        EXPECT_EQ(rest.outline_px, trial ? 0u : 1u); // a button is one at rest too
+        EXPECT_EQ(rest.ink, p.ink);
+    }
+}
+
+// r3-5: Apply by mouse leaves the pointer on the line that now asks. The
+// window moved under it, so the hover is worked out again from where the
+// pointer is when the line is next drawn, not from the next packet.
+void TestTheKeepLineSeesARestingPointer()
+{
+    const auto paint = []
+    {
+        st::RedrawActionLine();
+        return g_action_paint;
+    };
+    for (const bool on_the_line : {true, false})
+    {
+        ResetAll();
+        g_pointer_x = st::kActionLineX + 30u;
+        g_pointer_y = on_the_line ? st::kActionLineY + 5u : st::kActionLineY + 200u;
+        st::SelectMode(kMode1024);
+        (void)st::ClickAction();
+        EXPECT_FALSE(paint().band); // the click guard
+        Advance(100);
+        EXPECT_EQ(paint().band, on_the_line);
+        // Another window in front of it: the pointer is not on the line.
+        ResetAll();
+        g_window_under_pointer = 7u;
+        st::SelectMode(kMode1024);
+        (void)st::ClickAction();
+        Advance(100);
+        EXPECT_FALSE(paint().band);
+    }
 }
 
 } // namespace
@@ -1995,5 +2142,7 @@ int main()
     TestTheToastLastsAsLongAsTheTrial();
     TestAMouseApplyPaintsAtOnce();
     TestTheKeepLineCanBeRead();
+    TestTheActionLineOnBitmapThemes();
+    TestTheKeepLineSeesARestingPointer();
     return duetos_host_test::finish_main("display_trial_return");
 }
