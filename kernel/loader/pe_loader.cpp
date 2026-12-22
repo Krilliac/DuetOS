@@ -67,6 +67,7 @@
 #include "loader/image_patch.h"
 #include "loader/pe_delay_import.h"
 #include "loader/pe_exports.h"
+#include "loader/pe_import_limits.h"
 #include "loader/pe_reloc_block.h"
 #include "proc/process.h"
 #include "sched/sched.h"
@@ -125,7 +126,7 @@ constexpr u64 kDirEntryLoadConfig = 10;
 constexpr u64 kDirEntryDelayImport = 13;
 constexpr u64 kDirEntryComDescriptor = 14; // IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR (CLR header)
 constexpr u32 kImportDescriptorSize = 20;
-constexpr u32 kMaxImportDescriptors = 128;
+constexpr u32 kMaxImportDescriptors = loader::kPeMaxImportDescriptors;
 
 // IMAGE_LOAD_CONFIG_DIRECTORY64 field offsets used by the
 // /GS cookie-randomisation slice. The LoadConfig struct grows
@@ -2797,7 +2798,7 @@ bool ResolveImports(const u8* file, u64 file_len, const PeHeaders& h, duetos::mm
     }
     KDBG_2V(PeImport, "pe-resolve", "import table mapped", "tbl_off", tbl_off, "size", imp.size);
 
-    constexpr u32 kMaxFnPerDll = 2048;
+    u32 walked = 0; // functions, over all descriptors
     u32 resolved = 0;
 
     for (u32 d = 0; d < kMaxImportDescriptors && d < imp.size / kImportDescriptorSize; ++d)
@@ -2860,7 +2861,7 @@ bool ResolveImports(const u8* file, u64 file_len, const PeHeaders& h, duetos::mm
         // carry the ordinal value when the flag is set.
         const u64 ent_bytes = h.is_pe32 ? u64(4) : u64(8);
         const u64 ordinal_flag = h.is_pe32 ? (u64(1) << 31) : (u64(1) << 63);
-        for (u32 fn_idx = 0; fn_idx < kMaxFnPerDll; ++fn_idx)
+        for (u32 fn_idx = 0; fn_idx < loader::kPeMaxImportsPerDll; ++fn_idx)
         {
             const u64 int_ent_off = int_off + u64(fn_idx) * ent_bytes;
             if (int_ent_off + ent_bytes > file_len)
@@ -2868,6 +2869,11 @@ bool ResolveImports(const u8* file, u64 file_len, const PeHeaders& h, duetos::mm
             const u64 ent = h.is_pe32 ? u64(LeU32(file + int_ent_off)) : LeU64(file + int_ent_off);
             if (ent == 0)
                 break;
+            if (++walked > loader::kPeMaxImportsTotal)
+            {
+                SerialWrite("[pe-resolve] too many imported functions\n");
+                return false;
+            }
 
             // Ordinal vs by-name: the ordinal flag bit gates which
             // shape the low bits carry.
@@ -3054,7 +3060,7 @@ bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, dueto
         return false;
     }
 
-    constexpr u32 kMaxFnPerDll = 2048;
+    u32 walked = 0; // functions, over all descriptors
     const u64 ent_bytes = h.is_pe32 ? u64(4) : u64(8);
     const u64 ordinal_flag = h.is_pe32 ? (u64(1) << 31) : (u64(1) << 63);
     u32 bound = 0;
@@ -3117,7 +3123,7 @@ bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, dueto
         }
 
         u32 dll_bound = 0;
-        for (u32 fn_idx = 0; fn_idx < kMaxFnPerDll; ++fn_idx)
+        for (u32 fn_idx = 0; fn_idx < loader::kPeMaxImportsPerDll; ++fn_idx)
         {
             const u64 int_ent_off = int_off + u64(fn_idx) * ent_bytes;
             if (int_ent_off + ent_bytes > file_len)
@@ -3125,6 +3131,11 @@ bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, dueto
             u64 ent = h.is_pe32 ? u64(LeU32(file + int_ent_off)) : LeU64(file + int_ent_off);
             if (ent == 0)
                 break;
+            if (++walked > loader::kPeMaxImportsTotal)
+            {
+                SerialWrite("[pe-delay] too many imported functions\n");
+                return false;
+            }
             if (is_vc6_abs)
             {
                 u64 norm_ent = 0;
@@ -3713,7 +3724,7 @@ bool ResolveImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders& h, 
         return false;
     }
 
-    constexpr u32 kMaxFnPerDll = 2048;
+    u32 walked = 0; // functions, over all descriptors
     const u64 ent_bytes = h.is_pe32 ? u64(4) : u64(8);
     const u64 ordinal_flag = h.is_pe32 ? (u64(1) << 31) : (u64(1) << 63);
     u32 resolved = 0;
@@ -3742,7 +3753,7 @@ bool ResolveImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders& h, 
         if (int_rva == 0 || first_thunk == 0)
             return false;
 
-        for (u32 fn_idx = 0; fn_idx < kMaxFnPerDll; ++fn_idx)
+        for (u32 fn_idx = 0; fn_idx < loader::kPeMaxImportsPerDll; ++fn_idx)
         {
             const u64 int_slot_rva = u64(int_rva) + u64(fn_idx) * ent_bytes;
             if (!loader::ImageRangeInBounds(int_slot_rva, ent_bytes, h.image_size))
@@ -3753,6 +3764,11 @@ bool ResolveImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders& h, 
             const u64 ent = h.is_pe32 ? u64(LeU32(ent_raw)) : LeU64(ent_raw);
             if (ent == 0)
                 break;
+            if (++walked > loader::kPeMaxImportsTotal)
+            {
+                SerialWrite("[pe-resolve] too many imported functions\n");
+                return false;
+            }
 
             const bool is_ordinal_import = (ent & ordinal_flag) != 0;
             u32 import_ordinal = 0;
@@ -3806,7 +3822,7 @@ bool ResolveDelayImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders
         return false;
     }
 
-    constexpr u32 kMaxFnPerDll = 2048;
+    u32 walked = 0; // functions, over all descriptors
     const u64 ent_bytes = h.is_pe32 ? u64(4) : u64(8);
     const u64 ordinal_flag = h.is_pe32 ? (u64(1) << 31) : (u64(1) << 63);
     u32 bound = 0;
@@ -3866,7 +3882,7 @@ bool ResolveDelayImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders
             return false;
 
         u32 dll_bound = 0;
-        for (u32 fn_idx = 0; fn_idx < kMaxFnPerDll; ++fn_idx)
+        for (u32 fn_idx = 0; fn_idx < loader::kPeMaxImportsPerDll; ++fn_idx)
         {
             const u64 int_slot_rva = u64(desc.int_rva) + u64(fn_idx) * ent_bytes;
             if (!loader::ImageRangeInBounds(int_slot_rva, ent_bytes, h.image_size))
@@ -3877,6 +3893,11 @@ bool ResolveDelayImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders
             u64 ent = h.is_pe32 ? u64(LeU32(ent_raw)) : LeU64(ent_raw);
             if (ent == 0)
                 break;
+            if (++walked > loader::kPeMaxImportsTotal)
+            {
+                SerialWrite("[pe-delay] too many imported functions\n");
+                return false;
+            }
             if (is_vc6_abs)
             {
                 u64 norm_ent = 0;

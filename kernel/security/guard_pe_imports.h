@@ -1,6 +1,7 @@
 #pragma once
 
 #include "loader/pe_delay_import.h"
+#include "loader/pe_import_limits.h"
 #include "util/types.h"
 
 /*
@@ -12,14 +13,17 @@
  * A PE over 16 MiB is loaded with only a 64 KiB header prefix in memory. The
  * import data of a normally linked program lies behind its code, far outside
  * that prefix, so the walk reads through a callback and never judges from the
- * prefix alone. It reads the import tables and names, not the whole file.
+ * prefix alone. It reads the import tables and names in pieces, not the whole
+ * file, and its work has a ceiling (kPeImportMax* below): it runs before the
+ * guard has decided anything, on the task that wants to start the program.
  *
  * The walk follows the loader (pe_loader.cpp ResolveImports and the
- * *FromMappedAs twins): same tables, same choice of name table, same limits.
+ * *FromMappedAs twins): same tables, same choice of name table, same limits
+ * (loader/pe_import_limits.h).
  * Where the two could see different data the summary says `readable = false`,
  * and the guard must not allow on it: an address covered by two sections or by
- * none, a table that runs past its section's file data, set reserved bits, or
- * a table longer than the loader's limit.
+ * none, a table that runs past its section's file data, set reserved bits, a
+ * table longer than the loader's limit, or more work than the ceiling.
  *
  * Context: any the callback allows. Thread-safety: pure.
  */
@@ -53,8 +57,12 @@ struct PeImportSource
 namespace detail
 {
 
-inline constexpr u32 kPeImportMaxDescriptors = 128; // pe_loader.cpp kMaxImportDescriptors
-inline constexpr u32 kPeImportMaxFunctions = 2048;  // pe_loader.cpp kMaxFnPerDll
+// Ceilings for one walk, next to the ones in pe_import_limits.h. Far above
+// what real programs need: of 186 installed ones over 8 MiB the hungriest
+// read 3.1 MiB. The second one is for the search through the section headers,
+// which every table entry and every name needs.
+inline constexpr u64 kPeImportMaxFetchBytes = 16 * 1024 * 1024;
+inline constexpr u32 kPeImportMaxSectionSteps = 4 * 1024 * 1024;
 inline constexpr u32 kPeImportDescriptorBytes = 20;
 inline constexpr u32 kPeImportNameBytes = 64; // longer than every name looked for
 inline constexpr u32 kPeDirImport = 1;
@@ -121,12 +129,20 @@ class PeImportWalker
             u8* buf = m_src.scratch + cap * which;
             if (offset < m_winOff[which] || offset + len > m_winOff[which] + m_winLen[which])
             {
-                const u64 left = m_src.file_len - offset;
+                // Around the offset, not from it on: many linkers lay the
+                // names out so that the walk goes to ever lower offsets.
+                u64 back = cap / 2 < cap - len ? cap / 2 : cap - len;
+                back = back < offset ? back : offset;
+                const u64 start = offset - back;
+                const u64 left = m_src.file_len - start;
                 const u64 fetch = left < cap ? left : cap;
                 m_winLen[which] = 0;
-                if (!m_src.read_at(m_src.ctx, offset, buf, fetch))
+                if (fetch > kPeImportMaxFetchBytes - m_fetched)
                     return false;
-                m_winOff[which] = offset;
+                m_fetched += fetch;
+                if (!m_src.read_at(m_src.ctx, start, buf, fetch))
+                    return false;
+                m_winOff[which] = start;
                 m_winLen[which] = fetch;
             }
             from = buf + (offset - m_winOff[which]);
@@ -190,6 +206,9 @@ class PeImportWalker
     // follow it. False unless exactly one section covers the address.
     bool Locate(u64 rva, u64* offset, u64* available)
     {
+        if (m_sectionCount > kPeImportMaxSectionSteps - m_sectionSteps)
+            return false;
+        m_sectionSteps += m_sectionCount;
         bool found = false;
         for (u32 i = 0; i < m_sectionCount; ++i)
         {
@@ -245,7 +264,7 @@ class PeImportWalker
     bool WalkFunctions(u32 table_rva, bool vc6, u32* mask)
     {
         const u32 entry_bytes = m_pe32 ? 4 : 8;
-        for (u32 i = 0; i < kPeImportMaxFunctions; ++i)
+        for (u32 i = 0; i < loader::kPeMaxImportsPerDll; ++i)
         {
             u8 raw[8] = {};
             if (!ReadAt(static_cast<u64>(table_rva) + static_cast<u64>(i) * entry_bytes, raw, entry_bytes, kTables))
@@ -253,6 +272,8 @@ class PeImportWalker
             u64 entry = (static_cast<u64>(PeImpLe(raw + 4, 4)) << 32) | PeImpLe(raw, 4);
             if (entry == 0)
                 return true;
+            if (++m_functions > loader::kPeMaxImportsTotal)
+                return false;
             if ((entry & (u64{1} << (m_pe32 ? 31 : 63))) != 0)
                 continue; // by ordinal
             if (vc6 && !loader::delayimp::NormalizeVc6DelayThunkEntry(entry, m_pe32, m_imageBase, m_imageSize, entry))
@@ -286,7 +307,7 @@ class PeImportWalker
             return true;
         for (u32 d = 0; d < size / kPeImportDescriptorBytes; ++d)
         {
-            if (d == kPeImportMaxDescriptors)
+            if (d == loader::kPeMaxImportDescriptors)
                 return false;
             u8 desc[kPeImportDescriptorBytes];
             if (!ReadAt(static_cast<u64>(rva) + d * kPeImportDescriptorBytes, desc, sizeof(desc), kTables))
@@ -344,6 +365,9 @@ class PeImportWalker
     u32 m_nameCount;
     u64 m_winOff[kWindows] = {};
     u64 m_winLen[kWindows] = {};
+    u64 m_fetched = 0;      // bytes read_at was asked for
+    u32 m_sectionSteps = 0; // section headers looked at
+    u32 m_functions = 0;    // over all descriptors
     u64 m_opt = 0;
     u64 m_sections = 0;
     u64 m_imageBase = 0;

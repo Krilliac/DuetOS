@@ -188,6 +188,9 @@ layer does not expose yet.
    - **If the export is a forwarder** (`Dll.Func` or `Dll.#N`),
      recurse through the per-process DLL table. Bounded depth.
    - Patch the IAT slot with the absolute VA of the resolved entry.
+   - Limits (`loader/pe_import_limits.h`, shared with the image guard): 128
+     DLLs and 16384 functions from one DLL (the rest stay unbound), and 65536
+     functions in one table (more fails the load).
 8. **Bootstrap heap + main thread**. The main thread's stack is a
    demand-grown reservation sized from the Optional Header — see
    [Ring-3 Stacks](#ring-3-stacks).
