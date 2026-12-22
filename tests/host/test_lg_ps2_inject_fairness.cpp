@@ -103,6 +103,8 @@ const Keymap* g_keymap = &g_test_keymap;
 bool g_extended_pending = false;
 Ps2ModifierState g_mods{};
 HeldKeys g_held_keys{};
+bool g_keyboard_was_reset = false;
+u8 g_scan_again = 0;
 SakFilter g_sak{};
 bool g_inject_served_last = false;
 

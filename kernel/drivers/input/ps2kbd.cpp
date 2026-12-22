@@ -235,6 +235,13 @@ constinit Ps2ModifierState g_mods{};
 constinit bool g_extended_pending = false;
 constinit HeldKeys g_held_keys{}; // reader task only, by scan code
 
+// Raised by every bring-up of the keyboard, taken by the reader task: a reset
+// keyboard never sends the releases of the keys that were down. g_scan_again
+// is the reader's: the scan code (0 = none) that waits until those keys have
+// been released.
+constinit bool g_keyboard_was_reset = false;
+constinit u8 g_scan_again = 0;
+
 // Secure Attention Key reservation (secure_attention_key.h): every KeyEvent
 // Ps2KeyboardReadEvent returns that can be a Delete key goes through this
 // filter, whichever device produced it. Same single-reader rule as g_mods.
@@ -686,6 +693,8 @@ void Ps2KeyboardInit()
     // Ps2InputResume, which clears the flag deliberately.
     KASSERT(!s_kbd_initialised, "drivers/ps2kbd", "Ps2KeyboardInit called twice");
     s_kbd_initialised = true;
+    // Before IRQ 1 is routed: the flag is up when a byte of the reset keyboard arrives.
+    __atomic_store_n(&g_keyboard_was_reset, true, __ATOMIC_RELEASE);
 
     // Full 8042 bring-up: disable both channels, flush stale data,
     // self-test the controller, enable port 1 + its IRQ. Leaves the
@@ -970,7 +979,7 @@ KeyEvent Ps2KeyboardReadEvent()
             arch::Cli();
             const bool ps2_turn = g_inject_served_last && g_ring_head != g_ring_tail;
             KeyEvent injected{};
-            const bool got = !ps2_turn && InjectRingPop(&injected);
+            const bool got = g_scan_again == 0 && !ps2_turn && InjectRingPop(&injected);
             arch::Sti();
             if (got)
             {
@@ -980,12 +989,33 @@ KeyEvent Ps2KeyboardReadEvent()
         }
         g_inject_served_last = false;
 
-        const u8 sc = Ps2KeyboardRead();
+        const u8 sc = g_scan_again != 0 ? g_scan_again : Ps2KeyboardRead();
+        g_scan_again = 0;
         if (sc == 0)
         {
             // Woke up because an injected event landed after we
             // released the lock above. Loop back to drain it.
             continue;
+        }
+
+        // Looked at after the read: the reset can come while the reader
+        // sleeps. Nothing is decoded until every held key is released, one
+        // per call.
+        if (__atomic_load_n(&g_keyboard_was_reset, __ATOMIC_ACQUIRE))
+        {
+            g_mods = {};
+            g_extended_pending = false;
+            const u16 held = g_held_keys.ReleaseAny();
+            if (held != kKeyNone)
+            {
+                g_scan_again = sc;
+                KeyEvent release{};
+                release.code = held;
+                release.is_release = true;
+                release.modifiers = CurrentModifiers();
+                return g_sak.Apply(release);
+            }
+            __atomic_store_n(&g_keyboard_was_reset, false, __ATOMIC_RELAXED);
         }
 
         if (sc == kScanExtendedPrefix)

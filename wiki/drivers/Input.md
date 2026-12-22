@@ -163,10 +163,13 @@ releases the first one before it presses the next.
 A keyboard that is unplugged, or whose controller is reset, with keys down
 cannot report their release. Its driver sends it, once per key: USB in the
 device teardown (`HidKeyboardReleaseAll`, after the last report was taken),
-virtio-input after its worker has stopped, Bluetooth when the link drops.
+virtio-input after its worker has stopped, Bluetooth when the link drops. A PS/2 keyboard
+is reset by every bring-up (boot, driver restart, wake from sleep): the reader
+task then releases what its table holds and forgets the modifiers before it
+decodes the next scan code.
 
 Host tests: `test_keyboard_altgr_layouts`, `test_xhci_keyboard_ep0`,
-`test_virtio_input_unplug`.
+`test_virtio_input_unplug`, `test_ps2_restart`.
 
 ### Caps Lock and keyboard lights
 

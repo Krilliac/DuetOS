@@ -114,6 +114,8 @@ bool s_kbd_initialised = true;
 sched::Mutex g_controller_mutex{};
 Ps2ModifierState g_mods{};
 HeldKeys g_held_keys{};
+bool g_keyboard_was_reset = false;
+u8 g_scan_again = 0;
 SakFilter g_sak{};
 bool g_inject_served_last = false;
 KeyEvent g_unread_event{};
