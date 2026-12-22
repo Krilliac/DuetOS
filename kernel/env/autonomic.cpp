@@ -1,5 +1,6 @@
 #include "env/autonomic.h"
 
+#include "arch/x86_64/cpufreq.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "debug/probes.h"
@@ -67,6 +68,21 @@ AutoAction BiasActionFor(u8 power_policy)
         return AutoAction::SchedPowerSave;
     }
     return AutoAction::SchedBalanced;
+}
+
+// The scheduler bias as the hardware's energy preference (`cpufreq=auto`).
+arch::cpufreq_policy::EnergyPolicy EnergyPolicyFor(sched::PowerBias bias)
+{
+    switch (bias)
+    {
+    case sched::PowerBias::Performance:
+        return arch::cpufreq_policy::EnergyPolicy::Performance;
+    case sched::PowerBias::PowerSave:
+        return arch::cpufreq_policy::EnergyPolicy::PowerSave;
+    case sched::PowerBias::Balanced:
+        break;
+    }
+    return arch::cpufreq_policy::EnergyPolicy::Balanced;
 }
 
 void Eq(u64 actual, u64 expected, const char* what)
@@ -478,6 +494,8 @@ void AutonomicTick()
     {
         AutonomicApply(set, now);
     }
+    // Every tick, not only on a change: S3 resets the registers behind it.
+    arch::CpuFreqAutoPoll(EnergyPolicyFor(sched::SchedPowerBias()));
 
     // Surface any reviewable proposals the learner has accumulated. Only
     // Live mode learns, so Shadow/Off scan empty — gate to avoid the call.

@@ -12495,3 +12495,13 @@ endif()
 # (one program, one name). Static scan of the catalog and the WindowRegister
 # calls; runs without a build.
 add_test(NAME app_window_title_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-app-window-title-contract.py")
+
+# c-cpu-power: MWAIT state selection from recorded CPUID tables and the
+# write-to-wake line (kernel/sched/idle_policy.h), two real threads.
+add_host_test(cpu_idle_policy)
+find_package(Threads REQUIRED)
+target_link_libraries(test_cpu_idle_policy PRIVATE Threads::Threads)
+
+# c-cpu-power: `cpufreq=auto` (kernel/arch/x86_64/cpufreq_policy.h) against
+# recorded CPUID and MSR tables; every register access is logged.
+add_host_test(cpufreq_policy)

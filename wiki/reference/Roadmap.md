@@ -1197,11 +1197,14 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   `power/shutdown_hooks.cpp`. PROOF: a swtpm QEMU boot whose
   `[shutdown] prepare done` is preceded by a successful TPM2_Shutdown
   response.
-- **CPU frequency scaling — idle governors & silicon proof:** reading,
-  P-state selection, clamped EPP, and `IpiCallEach` broadcast are live behind
-  `cpufreq=tune` + `kCapPowerTune`; remaining work: enabling HWP where
-  firmware left it off (`IA32_PM_ENABLE`), idle governors / C-state selection,
-  and real-silicon MSR validation.
+- **CPU power management — silicon proof and defaults:** P-state selection
+  (`cpufreq=tune`), HWP / CPPC with an energy preference (`cpufreq=auto`) and
+  C1 / C1E / C6 idle selection with wake by store are in tree. Remaining: a
+  bare-metal run of each (package watts at idle against `idle=c1`; effective
+  MHz and watts under one load against `cpufreq=auto`), the owner's decision
+  whether `cpufreq=auto` becomes the default, AMD states below C1 (ACPI
+  `_CST`), and stopping the tick on idle CPUs, without which no idle lasts
+  longer than 10 ms.
 - **Full-disk encryption (residual):** block-layer FDE volume integration
   (kernel CRB/AES-256-GCM policy tier landed in `tpm_crb_fde.{h,cpp}`).
 - **Measured boot (residual):** nothing has run against a physical TPM/swtpm,

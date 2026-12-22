@@ -328,6 +328,7 @@
 #include "mm/kstack.h"
 #include "mm/multiboot2.h"
 #include "mm/paging.h"
+#include "sched/idle.h"
 #include "sched/sched.h"
 #include "sched/workpool.h"
 #include "security/attack_sim.h"
@@ -1005,6 +1006,13 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
                                               []()
                                               {
                                                   duetos::sched::IdlePowerSelfTest();
+                                                  return duetos::core::Result<void>{};
+                                              });
+        // Write-to-wake line, 10,000 wakes between two CPUs.
+        duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "idle-wake-selftest",
+                                              []()
+                                              {
+                                                  duetos::sched::IdleWakeSelfTest();
                                                   return duetos::core::Result<void>{};
                                               });
         // APIC-mode consistency test (x2APIC vs xAPIC). PASSes on

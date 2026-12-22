@@ -412,7 +412,7 @@ All write-side FAT operations are admin-gated.
 | `thermal`, `temp` | Re-read the CPU temperature sensor (Intel MSR or AMD SMN); prints `unsupported` where there is none |
 | `hwmon` | Unified sensor view |
 | `brightness [get\|set <n>\|up\|down\|levels\|status\|devices]` | Display backlight. Also `brightness policy [auto\|none\|video\|native\|apple_gmux]`, `brightness acpi [set <raw>]` |
-| `cpufreq` | Show the P-state control window (mechanism, unit, range, current). Read-only, ungated |
+| `cpufreq` | Show the P-state control window (mechanism, unit, range, current), the HWP / CPPC state and preference (`cpufreq=auto`), and the idle policy with entries per state (`idle=c1`). Read-only, ungated |
 | `cpufreq set <n> [epp]` | Select an operating point — bus ratio on Intel, P-state index on AMD. Needs `kCapPowerTune` **and** a `cpufreq=tune` boot; refuses values outside the platform-advertised window. Reports the delivered MHz from a 200 ms APERF/MPERF sample. See [Power-Management](../drivers/Power-Management.md) |
 | `cpufreq epb <0..15\|name>` | Set `IA32_ENERGY_PERF_BIAS` (same gates as `cpufreq set`); names: `performance`, `balance-performance`, `normal`, `balance-power`, `power` |
 | `hw`, `hardware` | Hardware-wide status / activation / serial capture (`status`, `activate`, `capture`) (admin) |

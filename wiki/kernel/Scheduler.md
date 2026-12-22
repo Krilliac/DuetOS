@@ -13,16 +13,11 @@ CPU has its own runqueue (Normal + Idle bands) stored in `cpu::PerCpu`.
 `SchedInit` wraps `kernel_main` as task 0 (the boot task) on the BSP;
 `SchedStartIdle` spawns a per-CPU idle task (`idle-bsp` on the BSP,
 `idle-apN` on each AP) that loops on a low-power idle so each CPU's
-runqueue is never empty. The idle uses `MONITOR`/`MWAIT` (C1 hint)
-when CPUID.1:ECX[3] is set — the core drops into an MWAIT-C1 power
-state that is at least as deep as a bare `HLT` — and falls back to
-`sti; hlt` verbatim otherwise. Wake semantics are unchanged: an IRQ
-(timer tick or reschedule IPI) breaks `MWAIT` exactly as it breaks
-`HLT`, and the monitored cell is a per-idle-task (per-CPU) stack
-byte nothing ever writes, so there is no lost-wakeup window beyond
-the one `sti; hlt` already had. `SchedCreate(entry, arg, name)` spawns a regular kernel
-thread with its own 128 KiB stack on the spawning CPU's runqueue. Sleep
-/ wait queues / mutexes layer on top.
+runqueue is never empty. How it waits (`HLT`, or `MWAIT` in C1, C1E or
+C6) and what wakes it (an interrupt, or a store to the CPU's wake line)
+is under [Idle Wait](#idle-wait). `SchedCreate(entry, arg, name)` spawns
+a regular kernel thread with its own 128 KiB stack on the spawning CPU's
+runqueue. Sleep / wait queues / mutexes layer on top.
 
 Cross-CPU work routing: every Task carries a `last_cpu` field updated
 on every `Schedule()` switch-in. `RunqueuePush(t)` picks a CPU for a
@@ -445,6 +440,62 @@ busy; it SKIPs on non-hybrid guests (every QEMU guest).
 bit vs a fresh CPUID, CpuInfo initialised) and reports the selected
 idle path; it PASSes on every guest (no SKIP). Each emits one
 `[<name>] PASS` (or `SKIP`) line so CI can grep for it.
+
+## Idle Wait
+
+The idle task waits in `kernel/sched/idle.cpp`; the decisions are the pure
+functions of `kernel/sched/idle_policy.h`.
+
+- **Wake by store.** On bare metal whose MWAIT can end on a masked interrupt
+  (`CPUID.05H:ECX[1:0]`), an idle CPU waits with IF=0 on a cache line of its
+  own. `SmpSendReschedIpi` stores to that line instead of sending an
+  interrupt when it finds the CPU waiting. The line is open only between
+  publish and retire, both with IF=0, so no interrupt can switch tasks while
+  a waker still sees "waiting". Other interrupts (tick, TLB shootdown,
+  function calls) end the wait as before.
+- **Depth.** The hint follows the shorter of the last idle and the running
+  average: C1 below 20 us, C1E below 800 us, C6 from there. C1E and C6 need an
+  Intel part with ARAT and an invariant TSC; C6 also a named model from
+  Skylake on. AMD's MWAIT reaches C1 only.
+- **Everything else keeps the plain wait** (`sti; mwait` hint 0, or `sti;
+  hlt`, woken by interrupts): every hypervisor, parts whose MONITOR misses
+  stores (Goldmont, Lunar Lake) or needs a CLFLUSH first, and `idle=c1` on the
+  boot command line.
+- **A queued task comes first, except after a yield.** Before it waits, the
+  idle task asks for one pass if anything is queued on its CPU, so that no
+  task sits there until the next tick. A task that has just called
+  `SchedYield` is queued on purpose, and the CPU rests
+  (`PerCpu::rests_after_yield`, `IdleAsksForPass`). The plain wait does not
+  check and leaves this to the tick.
+- The 100 Hz tick still runs on every idle CPU, so no idle lasts longer than
+  10 ms.
+
+`idle-wake-selftest` plays 10,000 rounds of ping-pong between two pinned
+tasks. It passes when:
+
+- every round finished and every stored wake was consumed (`unconsumed=no`);
+- wakes by store ended the wait under test at least once in ten rounds;
+- with MWAIT, at most `2 + 4 * late_polls` wakes were `late`.
+
+A wake is late when the wait ended more than 0.5 ms after the store: the MWAIT
+missed it and the next interrupt ended the wait. The waker leaves the time of
+its store in the wake line for this, and each side holds the ball for 20 us so
+that the other really is in its MWAIT (`mwait_wakes`). A guest CPU that had
+lost its host CPU looks the same. So every other block of 50 rounds polls the
+line, which cannot miss a store: `late_polls` is that noise, 0 on a quiet
+machine. `slow` (rounds over half a tick) and `stranded` (waits skipped for a
+queued task) are only printed.
+
+Under a hypervisor all rounds poll. That says nothing about MWAIT, so the line
+reads `wait=poll late=unmeasured`. To run the real MWAIT path in a guest, boot
+under KVM with `-overcommit cpu-pm=on` and
+`DUETOS_CPU=host,-hypervisor,+monitor`; the log then says `[idle] wait=mwait
+wake=store`. Such a guest is less strict than bare metal: every host interrupt
+ends the MWAIT too and can hide a missed store, and a busy host raises
+`late_polls`.
+
+`cpufreq` prints the policy, the entries per state and the stored wakes. Host
+test: `tests/host/test_cpu_idle_policy.cpp`.
 
 ## Blocking Primitives (sister doc)
 
