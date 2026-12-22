@@ -292,10 +292,24 @@ static void test_crt_invalid_parameter_ends_the_process(void)
     W2A_EXPECT(g_exit_code == 0xC000000Du);
 }
 
+/* SYS_WRITE takes at most 4096 bytes a call. Runs after the trap above is
+ * installed. */
+extern int dp_ucrt_write(int fd, const void* buf, unsigned cnt);
+
+static void test_console_write_is_chunked(void)
+{
+    static char text[10000];
+    memset(text, 'x', sizeof(text));
+    g_int80_returned = 0;
+    W2A_EXPECT(dp_ucrt_write(1, text, sizeof(text)) == (int)sizeof(text));
+    W2A_EXPECT(g_int80_returned == 3);
+}
+
 int main(void)
 {
     test_ucrt_in_place_truncate_and_relative_paths();
     test_crt_exit_ends_the_process();
     test_crt_invalid_parameter_ends_the_process();
+    test_console_write_is_chunked();
     return w2a_finish("dp_win32_ucrtbase");
 }

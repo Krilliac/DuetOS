@@ -9,6 +9,7 @@
 extern int dp_m32_open(const char* path, int oflag);
 extern int dp_m32_close(int fd);
 extern int dp_m32_read(int fd, void* buf, unsigned cnt);
+extern int dp_m32_write(int fd, const void* buf, unsigned cnt);
 extern long long dp_m32_lseek(int fd, long long off, int origin);
 extern long long dp_m32_lseeki64(int fd, long long off, int origin);
 extern int dp_m32_stat(const char* path, void* st);
@@ -81,9 +82,31 @@ static void test_printf_width_of_arguments(void)
     W2A_EXPECT(strcmp(buf, "1 2 3") == 0);
 }
 
+/* One syscall moves at most 4096 bytes; _read and _write have to ask again. */
+static void test_transfers_larger_than_one_syscall(void)
+{
+    static unsigned char out[10000];
+    static unsigned char in[12000];
+    for (unsigned i = 0; i < sizeof(out); ++i)
+        out[i] = (unsigned char)(i % 251u);
+    fk_reset();
+    (void)fk_add("/disk/0/big.bin", "", 0);
+    int fd = dp_m32_open("C:\\big.bin", 2 /* _O_RDWR */);
+    W2A_EXPECT(fd >= 3);
+    W2A_EXPECT(dp_m32_write(fd, out, sizeof(out)) == (int)sizeof(out));
+    W2A_EXPECT(dp_m32_lseeki64(fd, 0, 0) == 0);
+    W2A_EXPECT(dp_m32_read(fd, in, sizeof(in)) == (int)sizeof(out));
+    W2A_EXPECT(memcmp(in, out, sizeof(out)) == 0);
+    W2A_EXPECT(dp_m32_read(fd, in, sizeof(in)) == 0);
+    W2A_EXPECT(dp_m32_close(fd) == 0);
+    W2A_EXPECT(dp_m32_write(1, out, sizeof(out)) == (int)sizeof(out));
+    W2A_EXPECT(g_fk_stdout_bytes == sizeof(out));
+}
+
 int main(void)
 {
     test_paths_and_seek();
+    test_transfers_larger_than_one_syscall();
     test_printf_width_of_arguments();
     return w2a_finish("dp_win32_msvcrt_32");
 }

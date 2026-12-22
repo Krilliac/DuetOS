@@ -26,6 +26,8 @@ static volatile long long g_int80_nr = -1;
 static volatile long long g_int80_a0 = 0;
 static volatile long long g_int80_a1 = 0;
 static long long g_int80_reply = 0;
+/* Calls that returned to the caller (not an exit). */
+static volatile long long g_int80_returned = 0;
 
 static void dp_int80_handler(int sig, siginfo_t* info, void* raw)
 {
@@ -34,6 +36,7 @@ static void dp_int80_handler(int sig, siginfo_t* info, void* raw)
     if (info->si_syscall != DP_SYS_EXIT && info->si_syscall != DP_SYS_PROCESS_TERMINATE)
     {
         uc->uc_mcontext.gregs[REG_RAX] = g_int80_reply;
+        ++g_int80_returned;
         return;
     }
     g_int80_nr = info->si_syscall;

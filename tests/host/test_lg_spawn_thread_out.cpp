@@ -168,6 +168,23 @@ bool PublishForTest(core::Process* p, u64 tid, u64 user, const u64* process_hand
 {
     return PublishSpawnThreadOut(p, tid, user, process_handle, reserved_row);
 }
+
+// The same call with the reservation in the caller's variable, as
+// SysProcessSpawnEx holds it: its cleanup releases whatever is left there.
+bool PublishOwnedForTest(core::Process* p, u64 tid, u64 user, u64& row)
+{
+    return PublishSpawnThreadOut(p, tid, user, nullptr, row);
+}
+
+u64 ReserveForTest(core::Process* p)
+{
+    return ReserveSpawnThreadRow(p);
+}
+
+void ReleaseForTest(core::Process* p, u64 row)
+{
+    ReleaseSpawnThreadRow(p, row, 0);
+}
 } // namespace duetos::subsystems::win32
 
 int main()
@@ -175,6 +192,9 @@ int main()
     using duetos::subsystems::win32::PreparedThreadRow;
     using duetos::subsystems::win32::PrepareForTest;
     using duetos::subsystems::win32::PublishForTest;
+    using duetos::subsystems::win32::PublishOwnedForTest;
+    using duetos::subsystems::win32::ReleaseForTest;
+    using duetos::subsystems::win32::ReserveForTest;
     static core::Process child{};
 
     // Success: a row is claimed and {handle, tid} reaches the caller.
@@ -263,6 +283,23 @@ int main()
     Reset();
     EXPECT_TRUE(PrepareForTest(&g_proc, &child, true));
     EXPECT_TRUE(!PublishForTest(&g_proc, 701, 0, &proc_handle, PreparedThreadRow()));
+    EXPECT_EQ(UsedRows(), 0u);
+
+    // Publish takes the reservation over. A sibling that reserves the row it
+    // freed keeps it through the failed spawn's cleanup.
+    Reset();
+    EXPECT_TRUE(PrepareForTest(&g_proc, &child, true));
+    u64 row = PreparedThreadRow();
+    EXPECT_TRUE(!PublishOwnedForTest(&g_proc, 702, 0, row));
+    EXPECT_EQ(ReserveForTest(&g_proc), 0u);
+    ReleaseForTest(&g_proc, row);
+    EXPECT_EQ(UsedRows(), 1u);
+
+    // With no thread id there is nothing to fill the row with; it is not kept.
+    Reset();
+    EXPECT_TRUE(PrepareForTest(&g_proc, &child, true));
+    row = PreparedThreadRow();
+    EXPECT_TRUE(!PublishOwnedForTest(&g_proc, 0, 0, row));
     EXPECT_EQ(UsedRows(), 0u);
 
     return ::duetos_host_test::finish_main("lg_spawn_thread_out");

@@ -3,7 +3,8 @@
  * and the SYS_FILE_QUERY_ATTRIBUTES case in kernel/syscall/syscall.cpp):
  * a path needs its length in the second slot and a NUL within it, the
  * attribute query needs a 56-byte output buffer, rename needs both lengths,
- * and SYS_FILE_SEEK sees a 32-bit offset zero-extended.
+ * SYS_FILE_SEEK sees a 32-bit offset zero-extended, and one read or write
+ * moves at most 4096 bytes (kStageBytes; kSyscallWriteMax for SYS_WRITE).
  *
  * Include once, from the test's main TU. Single-threaded. */
 #ifndef DUETOS_DP_WIN32_CRT32_KERNEL_H
@@ -12,9 +13,10 @@
 #include <stdint.h>
 #include <string.h>
 
-#define FK_FILES 8
+#define FK_FILES 16
 #define FK_HANDLES 16
-#define FK_CAP 256
+#define FK_CAP 16384
+#define FK_CHUNK 4096u
 #define FK_HANDLE_BASE 0x1100u
 #define FK_FAIL (-1)
 #define FK_STATUS_INVALID ((int)0xC000000Du)
@@ -38,10 +40,12 @@ struct fk_handle
 
 static struct fk_file g_fk_files[FK_FILES];
 static struct fk_handle g_fk_handles[FK_HANDLES];
+static uint64_t g_fk_stdout_bytes;
 
 static void fk_reset(void)
 {
     memset(g_fk_files, 0, sizeof(g_fk_files));
+    g_fk_stdout_bytes = 0;
     for (int i = 0; i < FK_HANDLES; ++i)
     {
         g_fk_handles[i].file = -1;
@@ -117,6 +121,12 @@ static int fk_syscall(unsigned nr, unsigned long long a1, unsigned long long a2,
     const char* path;
     switch (nr)
     {
+    case 2u: /* SYS_WRITE */
+    {
+        const unsigned long long take = a3 > FK_CHUNK ? FK_CHUNK : a3;
+        g_fk_stdout_bytes += take;
+        return (int)take;
+    }
     case 20u: /* SYS_FILE_OPEN: bits 30/31 of the length are flags. */
     {
         path = fk_path(a1, a2 & 0x3FFFFFFFull);
@@ -142,6 +152,8 @@ static int fk_syscall(unsigned nr, unsigned long long a1, unsigned long long a2,
             return 0;
         if ((uint64_t)n > a3)
             n = (int64_t)a3;
+        if (n > (int64_t)FK_CHUNK)
+            n = (int64_t)FK_CHUNK;
         memcpy((void*)(uintptr_t)a2, f->data + h->pos, (size_t)n);
         h->pos += n;
         return (int)n;
@@ -149,6 +161,8 @@ static int fk_syscall(unsigned nr, unsigned long long a1, unsigned long long a2,
     case 43u: /* SYS_FILE_WRITE */
     {
         h = fk_handle(a1);
+        if (a3 > FK_CHUNK)
+            a3 = FK_CHUNK;
         if (!h || h->pos < 0 || (uint64_t)h->pos + a3 > FK_CAP)
             return FK_FAIL;
         struct fk_file* f = &g_fk_files[h->file];

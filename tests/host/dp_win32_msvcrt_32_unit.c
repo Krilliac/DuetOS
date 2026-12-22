@@ -161,6 +161,10 @@ int dp_m32_read(int fd, void* buf, unsigned cnt)
 {
     return _read(fd, buf, cnt);
 }
+int dp_m32_write(int fd, const void* buf, unsigned cnt)
+{
+    return _write(fd, buf, cnt);
+}
 long long dp_m32_lseek(int fd, long long off, int origin)
 {
     return _lseek(fd, (long)off, origin);

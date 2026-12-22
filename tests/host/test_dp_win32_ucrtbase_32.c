@@ -28,6 +28,7 @@ extern int dp_u32_fstat64i32(int fd, void* st);
 extern void* dp_u32_fopen(const char* path, const char* mode);
 extern int dp_u32_fclose(void* f);
 extern unsigned dp_u32_fwrite(const void* p, unsigned n, void* f);
+extern unsigned dp_u32_fread(void* p, unsigned n, void* f);
 extern int dp_u32_errno(void);
 extern int dp_u32_snprintf_s(char* buf, unsigned cap, unsigned maxc, const char* fmt, ...);
 extern int dp_u32_sprintf_s(char* buf, unsigned cap, const char* fmt, ...);
@@ -194,6 +195,101 @@ static void test_open_stat_rename_remove(void)
     g_use_fs = 0;
 }
 
+/* D: is /disk/1, as in kernel32 and msvcrt: a write or delete on D: must
+ * leave the file of the same name on C: alone. */
+static void test_drive_letters_pick_the_volume(void)
+{
+    fk_reset();
+    g_use_fs = 1;
+    const int c_a = fk_add("/disk/0/a.txt", "ccc", 0);
+    const int d_a = fk_add("/disk/1/a.txt", "dddddd", 0);
+    void* f = dp_u32_fopen("D:\\a.txt", "w");
+    W2A_EXPECT(f != (void*)0);
+    W2A_EXPECT(f == (void*)0 || dp_u32_fclose(f) == 0);
+    W2A_EXPECT(g_fk_files[c_a].size == 3 && g_fk_files[d_a].size == 0);
+
+    (void)fk_add("/disk/0/b.txt", "c", 0);
+    (void)fk_add("/disk/1/b.txt", "d", 0);
+    W2A_EXPECT(dp_u32_remove("d:\\b.txt") == 0);
+    W2A_EXPECT(fk_find("/disk/0/b.txt") >= 0 && fk_find("/disk/1/b.txt") < 0);
+
+    (void)fk_add("/disk/0/e.txt", "c", 0);
+    (void)fk_add("/disk/1/e.txt", "d", 0);
+    W2A_EXPECT(dp_u32_rename("D:\\e.txt", "D:\\f.txt") == 0);
+    W2A_EXPECT(fk_find("/disk/0/e.txt") >= 0 && fk_find("/disk/1/f.txt") >= 0);
+    W2A_EXPECT(fk_find("/disk/0/f.txt") < 0);
+
+    (void)fk_add("/disk/0/s.txt", "c", 0);
+    (void)fk_add("/disk/1/s.txt", "dddd", 0);
+    unsigned char st[56];
+    int64_t size64 = 0;
+    W2A_EXPECT(dp_u32_stat64("D:\\s.txt", st) == 0);
+    memcpy(&size64, st + 24, 8);
+    W2A_EXPECT(size64 == 4);
+    g_use_fs = 0;
+}
+
+/* The kernel routes no relative name to a volume, so it is retried under
+ * /disk/0; a name already on a volume is not prefixed again. */
+static void test_relative_and_volume_paths(void)
+{
+    fk_reset();
+    g_use_fs = 1;
+    (void)fk_add("/disk/0/rel.txt", "relative", 0);
+    static const char* const kSpellings[] = {"rel.txt", ".\\rel.txt", "\\rel.txt", "/disk/0/rel.txt"};
+    for (int i = 0; i < 4; ++i)
+    {
+        const int fd = dp_u32_open(kSpellings[i], 0);
+        W2A_EXPECT(fd >= 3);
+        if (fd >= 3)
+            W2A_EXPECT(dp_u32_close(fd) == 0);
+    }
+    unsigned char st[56];
+    W2A_EXPECT(dp_u32_stat64("rel.txt", st) == 0);
+    W2A_EXPECT(dp_u32_open("missing.txt", 0) == -1 && dp_u32_errno() == 2);
+    W2A_EXPECT(dp_u32_remove("missing.txt") == -1 && dp_u32_errno() == 2);
+
+    void* f = dp_u32_fopen("new.ini", "w");
+    W2A_EXPECT(f != (void*)0);
+    W2A_EXPECT(f == (void*)0 || dp_u32_fclose(f) == 0);
+    W2A_EXPECT(fk_find("/disk/0/new.ini") >= 0);
+    W2A_EXPECT(dp_u32_rename("new.ini", "old.ini") == 0);
+    W2A_EXPECT(fk_find("/disk/0/old.ini") >= 0);
+    W2A_EXPECT(dp_u32_rename("old.ini", "rel.txt") == -1 && dp_u32_errno() == 13);
+    W2A_EXPECT(dp_u32_rename("old.ini", "C:\\moved.ini") == 0);
+    W2A_EXPECT(fk_find("/disk/0/moved.ini") >= 0);
+    W2A_EXPECT(dp_u32_remove("moved.ini") == 0);
+    W2A_EXPECT(fk_find("/disk/0/moved.ini") < 0);
+    g_use_fs = 0;
+}
+
+/* One syscall moves at most 4096 bytes; the CRT has to ask again. */
+static void test_transfers_larger_than_one_syscall(void)
+{
+    static unsigned char out[10000];
+    static unsigned char in[12000];
+    for (unsigned i = 0; i < sizeof(out); ++i)
+        out[i] = (unsigned char)(i % 251u);
+    fk_reset();
+    g_use_fs = 1;
+    void* f = dp_u32_fopen("C:\\big.bin", "w");
+    W2A_EXPECT(f != (void*)0);
+    W2A_EXPECT(dp_u32_fwrite(out, sizeof(out), f) == sizeof(out));
+    W2A_EXPECT(dp_u32_fclose(f) == 0);
+    const int big = fk_find("/disk/0/big.bin");
+    W2A_EXPECT(big >= 0 && g_fk_files[big].size == (int64_t)sizeof(out));
+
+    f = dp_u32_fopen("C:\\big.bin", "r");
+    W2A_EXPECT(f != (void*)0);
+    W2A_EXPECT(dp_u32_fread(in, sizeof(in), f) == sizeof(out));
+    W2A_EXPECT(memcmp(in, out, sizeof(out)) == 0);
+    W2A_EXPECT(dp_u32_fclose(f) == 0);
+
+    W2A_EXPECT(dp_u32_write(1, out, sizeof(out)) == (int)sizeof(out));
+    W2A_EXPECT(g_fk_stdout_bytes == sizeof(out));
+    g_use_fs = 0;
+}
+
 static void test_bounded_printf(void)
 {
     char buf[16];
@@ -228,6 +324,9 @@ int main(void)
     setvbuf(stdout, (char*)0, _IONBF, 0);
     test_64bit_seek_and_chsize_guard();
     test_open_stat_rename_remove();
+    test_drive_letters_pick_the_volume();
+    test_relative_and_volume_paths();
+    test_transfers_larger_than_one_syscall();
     test_bounded_printf();
     return w2a_finish("dp_win32_ucrtbase_32");
 }

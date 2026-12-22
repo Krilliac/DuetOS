@@ -72,6 +72,11 @@ void dp_ucrt_call_exit(int which, int code)
     _invalid_parameter_noinfo_noreturn();
 }
 
+int dp_ucrt_write(int fd, const void* buf, unsigned cnt)
+{
+    return _write(fd, buf, cnt);
+}
+
 void* dp_ucrt_fopen(const char* path, const char* mode)
 {
     return (void*)fopen(path, mode);

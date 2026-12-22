@@ -157,6 +157,11 @@ unsigned dp_u32_fwrite(const void* p, unsigned n, void* f)
     return (unsigned)fwrite(p, 1, n, f);
 }
 
+unsigned dp_u32_fread(void* p, unsigned n, void* f)
+{
+    return (unsigned)fread(p, 1, n, f);
+}
+
 int dp_u32_errno(void)
 {
     return *_errno();
