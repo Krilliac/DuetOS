@@ -18,7 +18,7 @@ DuetOS storage stack today:
         |
 [ Filesystem backend ]                 fs/fat32/, fs/ext4/, fs/ntfs/, fs/ramfs/
         |
-[ Block layer (light) ]                kernel/fs/block.{h,cpp}
+[ Block layer (light) ]                kernel/drivers/storage/block.{h,cpp}
         |
 [ Storage driver ]                     kernel/drivers/storage/{nvme,ahci,sdhci_pci}.cpp
         |
@@ -112,8 +112,9 @@ back) if the controller never reports SHST=10b. Resume needs nothing new:
   with a single 16-byte range descriptor. Required for SSD
   longevity; without it write amplification destroys consumer
   SSDs in weeks of real-world use.
-- Marker self-test at boot writes a known pattern and reads it
-  back to prove the queue path is wired.
+- The boot self-test only reads LBA 0 and checks the 0x55AA
+  signature. It never writes to the disk, so it does not prove the
+  write path.
 
 **Failed bring-up and teardown stop DMA first (C-U2).** Every
 `BringUpControllerBound` failure after bus mastering is enabled goes
@@ -127,7 +128,10 @@ failed after CC.EN=1 (namespace enumeration, I/O queue creation, block
 registration) freed the queues with the controller live, and the vector was
 never returned. Host test: `tests/host/test_storage_nvme_bringup_abort_w3u_c1.cpp`.
 
-Pending: per-CPU queues, ZNS, multi-namespace enumeration. None
+Up to 8 active namespaces per controller are enumerated, each its own
+block device.
+
+Pending: per-CPU queues, ZNS. None
 needed for "files survive a power cut" — that bar is cleared.
 
 ## AHCI
@@ -163,8 +167,11 @@ flushes each port before it stops the engines and refuses the suspend if a
 flush fails. Both honour `no-disk-write`. GAP: STANDBY IMMEDIATE is proven
 only against QEMU's emulated disk.
 
+Disk removal and re-insertion are detected by a heartbeat poll
+(`AhciHotplugPoll`).
+
 Pending: NCQ (slots 0..31 concurrent reads via FPDMA Queued),
-hotplug, port multipliers. None needed for read+write+flush
+port multipliers. None needed for read+write+flush
 correctness.
 
 ## virtio-blk
@@ -245,9 +252,8 @@ core in `sdhci.cpp` / `sdhci_blk.cpp`.
 - **FAT32**: read path live. LFN walker validates the per-fragment
   checksum against the trailing SFN (orphaned LFN runs fall back to
   the 8.3 name).
-- **ext4**: read path live. Root-dir walk iterates every leaf-extent
-  block; depth>0 extent-tree walk still deferred (see
-  [Roadmap](../reference/Roadmap.md#ext4-leaf-extent-depth--0)).
+- **ext4**: read path live; extent trees of any valid depth are
+  walked. Scoped write on DuetOS-owned volumes only.
 - **NTFS**: read-only tier in progress.
 - **ramfs**: in-memory tree used as the boot root and per-process
   jail.
@@ -324,11 +330,7 @@ destroy (every user is a boot self-test). Host test:
 
 ## Known Limits / GAPs
 
-- **ext4 is read-only; foreign NTFS is read-only** (ownership-gated scoped NTFS write on DuetOS-owned volumes landed as T7-04). ext4 write remains a separate future effort.
-- **DuetFS Rust-side flush is not yet exposed.** The C ABI
-  `Device` struct has `read`/`write` only; a `flush` callback is
-  a follow-on (DuetFS already has a journal — the missing piece
-  is the FFI hook).
+- **Linux ext4 and foreign NTFS volumes are read-only.** Only volumes DuetOS itself marked as its own can be written: ext4 within the limits in [ext4.md](../filesystem/ext4.md), NTFS by its ownership-gated scoped write (T7-04).
 - **No buffer cache between VFS and block.** Every FS backend
   re-reads sectors on every metadata walk. Haiku-style
   transactional `block_cache` is the next slice (see
