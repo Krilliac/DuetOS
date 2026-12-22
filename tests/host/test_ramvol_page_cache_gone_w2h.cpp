@@ -961,27 +961,26 @@ void TestMmapMapsTheOpenFileNotItsPath()
     std::strncpy(snap.path, "/tmp/ma", sizeof(snap.path) - 1);
     // The descriptor's own reference on its file.
     EXPECT_EQ(fs::RamVolNodeAcquire("/tmp/ma"), snap.vfs_object);
-    EXPECT_TRUE(fs::RamVolRenameEx("/tmp/mb", "/tmp/ma", fs::RamVolRenameMode::Replace) ==
-                fs::RamVolRenameStatus::Ok);
+    EXPECT_TRUE(fs::RamVolRenameEx("/tmp/mb", "/tmp/ma", fs::RamVolRenameMode::Replace) == fs::RamVolRenameStatus::Ok);
 
     core::Process proc{};
     proc.as = reinterpret_cast<mm::AddressSpace*>(0x1000);
     constexpr u64 kBase = 0x100000;
-    EXPECT_EQ(subsystems::linux::internal::LinuxMmapFilePageCached(&proc, snap, 2, kBase, kPageSize,
-                                                                   mm::kPageWritable, 0, true),
+    EXPECT_EQ(subsystems::linux::internal::LinuxMmapFilePageCached(&proc, snap, 2, kBase, kPageSize, mm::kPageWritable,
+                                                                   0, true),
               static_cast<i64>(kBase));
     EXPECT_EQ(g_mapped_first_byte, static_cast<u8>('A'));
 
     // Also once the path is gone; and ENOENT when the file itself is.
     EXPECT_TRUE(fs::RamVolUnlink("/tmp/ma"));
     g_mapped_first_byte = 0;
-    EXPECT_EQ(subsystems::linux::internal::LinuxMmapFilePageCached(&proc, snap, 2, kBase, kPageSize,
-                                                                   mm::kPageWritable, 0, true),
+    EXPECT_EQ(subsystems::linux::internal::LinuxMmapFilePageCached(&proc, snap, 2, kBase, kPageSize, mm::kPageWritable,
+                                                                   0, true),
               static_cast<i64>(kBase));
     EXPECT_EQ(g_mapped_first_byte, static_cast<u8>('A'));
     fs::RamVolNodeRelease(snap.vfs_object);
-    EXPECT_EQ(subsystems::linux::internal::LinuxMmapFilePageCached(&proc, snap, 2, kBase, kPageSize,
-                                                                   mm::kPageWritable, 0, true),
+    EXPECT_EQ(subsystems::linux::internal::LinuxMmapFilePageCached(&proc, snap, 2, kBase, kPageSize, mm::kPageWritable,
+                                                                   0, true),
               -2);
 }
 

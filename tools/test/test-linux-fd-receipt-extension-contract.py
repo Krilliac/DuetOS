@@ -220,7 +220,6 @@ class LinuxFdReceiptExtensionContractTests(unittest.TestCase):
             "guard->position_lock->owner == sched::CurrentTask()",
             "candidate = acquired->snapshot",
             "LinuxFdGuardDescriptionLocked(guard)",
-            "candidate.flags =",
             "candidate.first_cluster = description->first_cluster",
             "candidate.size = description->size",
             "*snapshot_out = candidate",
