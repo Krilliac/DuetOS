@@ -3191,6 +3191,18 @@ void SetHostTestLeafSignatureMemo(bool enable)
     HostMemoUnlock();
     __atomic_store_n(&g_host_leaf_memo.enabled, enable, __ATOMIC_RELEASE);
 }
+
+bool HostTestVerifyEcdsaSignature(const u8* point, u32 point_len, const u8* tbs, u32 tbs_len, const u8* sig,
+                                  u32 sig_len)
+{
+    const bool p256 = point_len == 65;
+    const duetos::net::ec::CurveId id = p256 ? duetos::net::ec::CurveId::P256 : duetos::net::ec::CurveId::P384;
+    duetos::net::ec::Curve curve{};
+    duetos::net::ec::Point q{};
+    return duetos::net::ec::GetCurve(id, &curve) && duetos::net::ec::ParsePublicKey(curve, point, point_len, &q) &&
+           VerifyRawSigEc(tbs, tbs_len, p256 ? CertSigAlgo::EcdsaWithSha256 : CertSigAlgo::EcdsaWithSha384, sig,
+                          sig_len, id, q);
+}
 #endif
 
 bool Verify(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens, u32 chain_count,

@@ -191,6 +191,13 @@ void SetHostTestDistrustAfterOverride(u64 cutoff_unix);
 /// still charged. Enabling or disabling clears the memo, so the first check
 /// after enabling is always a real verify. Compiled out of the kernel build.
 void SetHostTestLeafSignatureMemo(bool enable);
+
+/// Host-test hook: the ECDSA signature check that certificates, CRLs and OCSP
+/// answers go through. `point` is an uncompressed P-256 or P-384 point (its
+/// length picks the curve and SHA-256 or SHA-384); `sig` is the DER content of
+/// the signature BIT STRING.
+bool HostTestVerifyEcdsaSignature(const u8* point, u32 point_len, const u8* tbs, u32 tbs_len, const u8* sig,
+                                  u32 sig_len);
 #endif
 
 /// Verify a presented certificate against the embedded trust store.
