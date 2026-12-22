@@ -3616,8 +3616,10 @@ is honoured: without `STGM_CREATE` an existing file gives
 `STG_E_FILEALREADYEXISTS`, `STGM_READ` refuses every change, and
 `STGM_TRANSACTED` writes on root `Commit` only. Names must be 7-bit and
 fit 255 characters (`STG_E_INVALIDNAME`). Gaps: `STGM_CONVERT` is
-refused; `Revert` works on a transacted root with no element open;
+refused; `Revert` works on a transacted root only;
 `MoveElementTo` is `E_NOTIMPL`.
+Objects open on a destroyed or reverted element stay valid to call and
+return `STG_E_REVERTED`.
 
 **MISSING entirely:** cross-process apartments, RPC marshalling,
 OBJREFs, persistent COM, classic OLE embedding, and a functional IFileDialog /

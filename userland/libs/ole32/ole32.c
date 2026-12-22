@@ -45,6 +45,7 @@ typedef unsigned short wchar_t16;
 #define STG_E_INVALIDHEADER 0x800300FBu
 #define STG_E_INVALIDNAME 0x800300FCu
 #define STG_E_INVALIDFLAG 0x800300FFu
+#define STG_E_REVERTED 0x80030102u /* the element was destroyed or reverted */
 #define STGM_ACCESS_MASK 0x00000003u /* 0 = STGM_READ */
 #define STGM_CREATE 0x00001000u
 #define STGM_TRANSACTED 0x00010000u
@@ -1937,6 +1938,9 @@ static void cfb_doc_addref(CfbDoc* doc);
 static void cfb_doc_release(CfbDoc* doc);
 static void cfb_doc_mark_dirty(CfbDoc* doc);
 static int cfb_doc_is_read_only(const CfbDoc* doc);
+static void cfb_node_addref(CfbNode* node);
+static void cfb_node_unref(CfbNode* node);
+static int cfb_node_is_destroyed(const CfbNode* node);
 static const wchar_t16* cfb_node_name(const CfbNode* node);
 
 static HRESULT __stdcall stm_qi(OleStreamObj* self, const struct Guid* riid, void** ppv)
@@ -1968,6 +1972,7 @@ static ULONG __stdcall stm_release(OleStreamObj* self)
     ULONG r = self->refs;
     if (r == 0)
     {
+        cfb_node_unref(self->node);
         if (self->doc)
             cfb_doc_release(self->doc);
         ole_membuf_release(self->mb);
@@ -1978,6 +1983,8 @@ static ULONG __stdcall stm_release(OleStreamObj* self)
 
 static HRESULT __stdcall stm_read(OleStreamObj* self, void* pv, ULONG cb, ULONG* pcbRead)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     if (pcbRead)
         *pcbRead = 0;
     if (!pv && cb > 0)
@@ -1998,6 +2005,8 @@ static HRESULT __stdcall stm_read(OleStreamObj* self, void* pv, ULONG cb, ULONG*
 
 static HRESULT __stdcall stm_write(OleStreamObj* self, const void* pv, ULONG cb, ULONG* pcbWritten)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     if (pcbWritten)
         *pcbWritten = 0;
     if (!pv && cb > 0)
@@ -2027,6 +2036,8 @@ static HRESULT __stdcall stm_write(OleStreamObj* self, const void* pv, ULONG cb,
 
 static HRESULT __stdcall stm_seek(OleStreamObj* self, int64_t move, DWORD origin, uint64_t* new_pos)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     const int64_t i64_max = (int64_t)((~(uint64_t)0) >> 1);
     int64_t base = 0;
     if (origin == 0u /* STREAM_SEEK_SET */)
@@ -2058,6 +2069,8 @@ static HRESULT __stdcall stm_seek(OleStreamObj* self, int64_t move, DWORD origin
 
 static HRESULT __stdcall stm_set_size(OleStreamObj* self, uint64_t new_size)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     if (cfb_doc_is_read_only(self->doc))
         return STG_E_ACCESSDENIED;
     if (new_size > (uint64_t)(((size_t)-1) / 2u))
@@ -2075,6 +2088,8 @@ static HRESULT __stdcall stm_set_size(OleStreamObj* self, uint64_t new_size)
 static HRESULT __stdcall stm_copy_to(OleStreamObj* self, void* pstm, uint64_t cb, uint64_t* pcbRead,
                                      uint64_t* pcbWritten)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     if (pcbRead)
         *pcbRead = 0;
     if (pcbWritten)
@@ -2115,6 +2130,8 @@ static HRESULT __stdcall stm_copy_to(OleStreamObj* self, void* pstm, uint64_t cb
 
 static HRESULT __stdcall stm_commit(OleStreamObj* self, DWORD flags)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)self;
     (void)flags;
     return S_OK;
@@ -2122,12 +2139,16 @@ static HRESULT __stdcall stm_commit(OleStreamObj* self, DWORD flags)
 
 static HRESULT __stdcall stm_revert(OleStreamObj* self)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)self;
     return S_OK;
 }
 
 static HRESULT __stdcall stm_lock(OleStreamObj* self, uint64_t off, uint64_t cb, DWORD t)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)self;
     (void)off;
     (void)cb;
@@ -2137,6 +2158,8 @@ static HRESULT __stdcall stm_lock(OleStreamObj* self, uint64_t off, uint64_t cb,
 
 static HRESULT __stdcall stm_stat(OleStreamObj* self, DuetStatStg* st, DWORD flags)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     if (!st)
         return STG_E_INVALIDPOINTER;
     ole_zero(st, sizeof(*st));
@@ -2149,6 +2172,8 @@ static HRESULT __stdcall stm_stat(OleStreamObj* self, DuetStatStg* st, DWORD fla
 
 static HRESULT __stdcall stm_clone(OleStreamObj* self, void** ppstm)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     if (!ppstm)
         return STG_E_INVALIDPOINTER;
     *ppstm = (void*)0;
@@ -2163,6 +2188,7 @@ static HRESULT __stdcall stm_clone(OleStreamObj* self, void** ppstm)
     if (c->doc)
         cfb_doc_addref(c->doc);
     c->node = self->node;
+    cfb_node_addref(c->node);
     c->pos = self->pos;
     *ppstm = (void*)c;
     return S_OK;
@@ -2240,6 +2266,8 @@ struct CfbNode
     OleMemBuf* stream_buf; /* non-NULL for streams */
     uint32_t dir_id;
     uint32_t start_sect;
+    ULONG refs;    /* the tree plus every open storage / stream / enumerator */
+    int destroyed; /* unlinked from the tree: open objects answer STG_E_REVERTED */
 };
 
 struct CfbDoc
@@ -2259,6 +2287,28 @@ static const wchar_t16* cfb_node_name(const CfbNode* node)
     return node ? node->name : (const wchar_t16*)0;
 }
 
+static void cfb_node_addref(CfbNode* node)
+{
+    if (node)
+        ++node->refs;
+}
+
+static void cfb_node_unref(CfbNode* node)
+{
+    if (!node || --node->refs != 0u)
+        return;
+    if (node->stream_buf)
+        ole_membuf_release(node->stream_buf);
+    CoTaskMemFree(node);
+}
+
+static int cfb_node_is_destroyed(const CfbNode* node)
+{
+    return node && node->destroyed;
+}
+
+/* Take a subtree out of the document and drop the tree's references. The memory of
+ * a node goes with its last open object. */
 static void cfb_node_destroy_tree(CfbNode* n)
 {
     if (!n)
@@ -2270,9 +2320,11 @@ static void cfb_node_destroy_tree(CfbNode* n)
         cfb_node_destroy_tree(ch);
         ch = next;
     }
-    if (n->stream_buf)
-        ole_membuf_release(n->stream_buf);
-    CoTaskMemFree(n);
+    n->first_child = (CfbNode*)0;
+    n->next_sibling = (CfbNode*)0;
+    n->parent = (CfbNode*)0;
+    n->destroyed = 1;
+    cfb_node_unref(n);
 }
 
 static CfbNode* cfb_node_create(const wchar_t16* name, uint8_t obj_type, CfbNode* parent)
@@ -2282,6 +2334,7 @@ static CfbNode* cfb_node_create(const wchar_t16* name, uint8_t obj_type, CfbNode
         return (CfbNode*)0;
     ole_zero(n, sizeof(*n));
     n->obj_type = obj_type;
+    n->refs = 1;
     n->parent = parent;
     n->start_sect = CFB_ENDOFCHAIN;
     size_t len = ole_wlen(name);
@@ -3103,6 +3156,7 @@ static ULONG __stdcall enum_release(OleEnumStatStgObj* self)
     ULONG r = self->refs;
     if (r == 0)
     {
+        cfb_node_unref(self->parent);
         cfb_doc_release(self->doc);
         CoTaskMemFree(self);
     }
@@ -3111,6 +3165,8 @@ static ULONG __stdcall enum_release(OleEnumStatStgObj* self)
 
 static HRESULT __stdcall enum_next(OleEnumStatStgObj* self, ULONG celt, DuetStatStg* rgelt, ULONG* fetched)
 {
+    if (cfb_node_is_destroyed(self->parent))
+        return STG_E_REVERTED;
     if (fetched)
         *fetched = 0;
     if (!rgelt && celt > 0)
@@ -3138,18 +3194,24 @@ static HRESULT __stdcall enum_next(OleEnumStatStgObj* self, ULONG celt, DuetStat
 
 static HRESULT __stdcall enum_skip(OleEnumStatStgObj* self, ULONG celt)
 {
+    if (cfb_node_is_destroyed(self->parent))
+        return STG_E_REVERTED;
     self->index += celt;
     return S_OK;
 }
 
 static HRESULT __stdcall enum_reset(OleEnumStatStgObj* self)
 {
+    if (cfb_node_is_destroyed(self->parent))
+        return STG_E_REVERTED;
     self->index = 0;
     return S_OK;
 }
 
 static HRESULT __stdcall enum_clone(OleEnumStatStgObj* self, void** ppenum)
 {
+    if (cfb_node_is_destroyed(self->parent))
+        return STG_E_REVERTED;
     if (!ppenum)
         return E_POINTER;
     OleEnumStatStgObj* c = (OleEnumStatStgObj*)CoTaskMemAlloc(sizeof(OleEnumStatStgObj));
@@ -3160,6 +3222,7 @@ static HRESULT __stdcall enum_clone(OleEnumStatStgObj* self, void** ppenum)
     c->doc = self->doc;
     cfb_doc_addref(c->doc);
     c->parent = self->parent;
+    cfb_node_addref(c->parent);
     c->index = self->index;
     *ppenum = c;
     return S_OK;
@@ -3226,6 +3289,7 @@ static HRESULT stg_wrap_node(CfbDoc* doc, CfbNode* node, void** ppstg)
     obj->doc = doc;
     cfb_doc_addref(doc);
     obj->node = node;
+    cfb_node_addref(node);
     *ppstg = (void*)obj;
     return S_OK;
 }
@@ -3242,6 +3306,7 @@ static HRESULT stg_wrap_stream(CfbDoc* doc, CfbNode* node, void** ppstm)
     obj->doc = doc;
     cfb_doc_addref(doc);
     obj->node = node;
+    cfb_node_addref(node);
     obj->pos = 0;
     *ppstm = (void*)obj;
     return S_OK;
@@ -3273,6 +3338,7 @@ static ULONG __stdcall stg_release(OleStorageObj* self)
     ULONG r = self->refs;
     if (r == 0)
     {
+        cfb_node_unref(self->node);
         cfb_doc_release(self->doc);
         CoTaskMemFree(self);
     }
@@ -3282,6 +3348,8 @@ static ULONG __stdcall stg_release(OleStorageObj* self)
 static HRESULT __stdcall stg_create_stream(OleStorageObj* self, const wchar_t16* name, DWORD mode, DWORD r1, DWORD r2,
                                            void** ppstm)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)r1;
     (void)r2;
     if (!ppstm)
@@ -3312,6 +3380,8 @@ static HRESULT __stdcall stg_create_stream(OleStorageObj* self, const wchar_t16*
 static HRESULT __stdcall stg_open_stream(OleStorageObj* self, const wchar_t16* name, void* r1, DWORD mode, DWORD r2,
                                          void** ppstm)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)r1;
     (void)mode;
     (void)r2;
@@ -3327,6 +3397,8 @@ static HRESULT __stdcall stg_open_stream(OleStorageObj* self, const wchar_t16* n
 static HRESULT __stdcall stg_create_storage(OleStorageObj* self, const wchar_t16* name, DWORD mode, DWORD r1, DWORD r2,
                                             void** ppstg)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)r1;
     (void)r2;
     if (!ppstg)
@@ -3353,6 +3425,8 @@ static HRESULT __stdcall stg_create_storage(OleStorageObj* self, const wchar_t16
 static HRESULT __stdcall stg_open_storage(OleStorageObj* self, const wchar_t16* name, void* pri, DWORD mode, void* snb,
                                           DWORD r2, void** ppstg)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)pri;
     (void)mode;
     (void)snb;
@@ -3368,6 +3442,8 @@ static HRESULT __stdcall stg_open_storage(OleStorageObj* self, const wchar_t16* 
 
 static HRESULT __stdcall stg_copy_to(OleStorageObj* self, DWORD ciid, const void* rgiid, void* snb, void* pstgDest)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)ciid;
     (void)rgiid;
     (void)snb;
@@ -3411,6 +3487,8 @@ static HRESULT __stdcall stg_copy_to(OleStorageObj* self, DWORD ciid, const void
 static HRESULT __stdcall stg_move_element(OleStorageObj* self, const wchar_t16* name, void* dest,
                                           const wchar_t16* new_name, DWORD flags)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)self;
     (void)name;
     (void)dest;
@@ -3423,6 +3501,8 @@ static HRESULT cfb_reload_doc(CfbDoc* doc);
 
 static HRESULT __stdcall stg_commit(OleStorageObj* self, DWORD flags)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)flags;
     if (cfb_doc_is_read_only(self->doc))
         return STG_E_ACCESSDENIED;
@@ -3435,19 +3515,20 @@ static HRESULT __stdcall stg_commit(OleStorageObj* self, DWORD flags)
 
 static HRESULT __stdcall stg_revert(OleStorageObj* self)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     if (!self->doc->transacted)
         return S_OK; /* direct mode: there is nothing uncommitted to discard */
-    // GAP: Revert on a substorage, or while elements are open, is refused - revisit with
-    // per-storage transactions.
+    // GAP: Revert on a substorage is refused - revisit with per-storage transactions.
     if (self->node != self->doc->root)
         return E_NOTIMPL;
-    if (self->doc->refs > 1u)
-        return STG_E_ACCESSDENIED;
     return cfb_reload_doc(self->doc);
 }
 
 static HRESULT __stdcall stg_enum_elements(OleStorageObj* self, DWORD r1, void* r2, DWORD r3, void** ppenum)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)r1;
     (void)r2;
     (void)r3;
@@ -3461,6 +3542,7 @@ static HRESULT __stdcall stg_enum_elements(OleStorageObj* self, DWORD r1, void* 
     e->doc = self->doc;
     cfb_doc_addref(e->doc);
     e->parent = self->node;
+    cfb_node_addref(e->parent);
     e->index = 0;
     *ppenum = (void*)e;
     return S_OK;
@@ -3468,6 +3550,8 @@ static HRESULT __stdcall stg_enum_elements(OleStorageObj* self, DWORD r1, void* 
 
 static HRESULT __stdcall stg_destroy_element(OleStorageObj* self, const wchar_t16* name)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     if (cfb_doc_is_read_only(self->doc))
         return STG_E_ACCESSDENIED;
     if (!name)
@@ -3491,6 +3575,8 @@ static HRESULT __stdcall stg_destroy_element(OleStorageObj* self, const wchar_t1
 
 static HRESULT __stdcall stg_rename_element(OleStorageObj* self, const wchar_t16* old_n, const wchar_t16* new_n)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     if (cfb_doc_is_read_only(self->doc))
         return STG_E_ACCESSDENIED;
     if (!old_n || !new_n || ole_wlen(new_n) > 31u)
@@ -3511,6 +3597,8 @@ static HRESULT __stdcall stg_rename_element(OleStorageObj* self, const wchar_t16
 static HRESULT __stdcall stg_set_times(OleStorageObj* self, const wchar_t16* name, const void* ct, const void* at,
                                        const void* mt)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)self;
     (void)name;
     (void)ct;
@@ -3521,6 +3609,8 @@ static HRESULT __stdcall stg_set_times(OleStorageObj* self, const wchar_t16* nam
 
 static HRESULT __stdcall stg_set_class(OleStorageObj* self, const struct Guid* clsid)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     if (cfb_doc_is_read_only(self->doc))
         return STG_E_ACCESSDENIED;
     if (!clsid)
@@ -3532,6 +3622,8 @@ static HRESULT __stdcall stg_set_class(OleStorageObj* self, const struct Guid* c
 
 static HRESULT __stdcall stg_set_state_bits(OleStorageObj* self, DWORD bits, DWORD mask)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     if (cfb_doc_is_read_only(self->doc))
         return STG_E_ACCESSDENIED;
     self->node->state_bits = (self->node->state_bits & ~mask) | (bits & mask);
@@ -3541,6 +3633,8 @@ static HRESULT __stdcall stg_set_state_bits(OleStorageObj* self, DWORD bits, DWO
 
 static HRESULT __stdcall stg_stat(OleStorageObj* self, DuetStatStg* st, DWORD flags)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     if (!st)
         return STG_E_INVALIDPOINTER;
     ole_zero(st, sizeof(*st));
@@ -3620,7 +3714,7 @@ static HRESULT cfb_load_image(OleLockBytesObj* lkb, CfbDoc* doc)
     return hr;
 }
 
-/* Replace the tree with the last committed image. No element may be open. */
+/* Replace the tree with the last committed image; open elements become reverted. */
 static HRESULT cfb_reload_doc(CfbDoc* doc)
 {
     if (!doc->lock_bytes)
