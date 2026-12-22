@@ -13,16 +13,11 @@ CPU has its own runqueue (Normal + Idle bands) stored in `cpu::PerCpu`.
 `SchedInit` wraps `kernel_main` as task 0 (the boot task) on the BSP;
 `SchedStartIdle` spawns a per-CPU idle task (`idle-bsp` on the BSP,
 `idle-apN` on each AP) that loops on a low-power idle so each CPU's
-runqueue is never empty. The idle uses `MONITOR`/`MWAIT` (C1 hint)
-when CPUID.1:ECX[3] is set — the core drops into an MWAIT-C1 power
-state that is at least as deep as a bare `HLT` — and falls back to
-`sti; hlt` verbatim otherwise. Wake semantics are unchanged: an IRQ
-(timer tick or reschedule IPI) breaks `MWAIT` exactly as it breaks
-`HLT`, and the monitored cell is a per-idle-task (per-CPU) stack
-byte nothing ever writes, so there is no lost-wakeup window beyond
-the one `sti; hlt` already had. `SchedCreate(entry, arg, name)` spawns a regular kernel
-thread with its own 64 KiB stack on the spawning CPU's runqueue. Sleep
-/ wait queues / mutexes layer on top.
+runqueue is never empty. How it waits (`HLT`, or `MWAIT` in C1, C1E or
+C6) and what wakes it (an interrupt, or a store to the CPU's wake line)
+is under [Idle Wait](#idle-wait). `SchedCreate(entry, arg, name)` spawns
+a regular kernel thread with its own 64 KiB stack on the spawning CPU's
+runqueue. Sleep / wait queues / mutexes layer on top.
 
 Cross-CPU work routing: every Task carries a `last_cpu` field updated
 on every `Schedule()` switch-in. `RunqueuePush(t)` enqueues on
@@ -374,9 +369,13 @@ functions of `kernel/sched/idle_policy.h`.
 
 `idle-wake-selftest` plays 10,000 rounds of ping-pong between two pinned tasks.
 It passes when every round finished, at least a tenth as many wakes went by
-store, and every stored wake was consumed. `slow` (rounds over half a tick) and
+store, every stored wake was consumed (`unconsumed=no`), and at most two were
+`late`. A wake is late when the wait ended more than 1 ms after the store: the
+MWAIT missed it and the next tick ended the wait. The waker leaves the time of
+its store in the wake line for this. `slow` (rounds over half a tick) and
 `stranded` (waits skipped for a queued task) are only printed. Under a
-hypervisor the two CPUs poll the line for the length of the test. To run the
+hypervisor the two CPUs poll the line for the length of the test, which says
+nothing about MWAIT: the line then reads `wait=poll late=unmeasured`. To run the
 real MWAIT path in a guest, boot under KVM with `-overcommit cpu-pm=on` and
 `DUETOS_CPU=host,-hypervisor,+monitor`; the log then says `[idle] wait=mwait
 wake=store`.

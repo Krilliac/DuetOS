@@ -390,6 +390,11 @@ Landed 2026-07-29. Until then cpufreq was read-only because
   platform's own `MSR_PSTATE_DEF` table. A lower index is a higher
   frequency. Only indices the platform actually enabled are admitted —
   window membership alone is not enough, since the table can have holes.
+  Offered only while CPPC is off: with it on, the part ignores the index.
+  So `cpufreq=tune` reports no control on a Zen part where firmware or
+  `cpufreq=auto` turned CPPC on (since 2026-12-21; before, it wrote an index
+  that did nothing). To find out, the boot-time probe reads the CPPC
+  registers on such a part whatever the switches say.
 
 **What is never written:** `MSR_PSTATE_DEF` itself (its `CpuVid` field
 would couple a voltage to the ratio — the whole reason AMD control is
@@ -445,7 +450,8 @@ in `cpufreq_ctl.cpp`).
 - **When:** `CpuFreqAutoPoll` runs on the environment monitor's tick. It
   writes on every online CPU at the first tick, on a policy change, when the
   number of online CPUs changes, and when the registers no longer hold the
-  setting (S3 resets them); otherwise it only reads. A successful `cpufreq
+  setting (S3 resets them; an AMD request whose maximum is back at 0 counts,
+  whatever its preference byte says); otherwise it only reads. A successful `cpufreq
   set` stops it for the rest of the boot.
 - **Boot log:** `[cpufreq] auto mechanism=<hwp|cppc|none> result=<...>
   preference=<n> cpus=<n>`. The bare `cpufreq` command shows the same state

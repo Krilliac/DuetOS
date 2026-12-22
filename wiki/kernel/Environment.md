@@ -6,7 +6,7 @@
 > `env-monitor` task and the SCI handler run later (task and IRQ
 > context respectively)
 >
-> **Maturity:** v0, slices 1–3 complete — boot-time aggregation + canonical banner + query API + the `env-monitor` runtime poller + the ACPI SCI power-event path (power button → graceful shutdown, SCI-driven monitor wake). Known limits below: GPE `_Qxx` (lid/AC via EC) is acked but not yet evaluated, and the idle-path C-state reaction stays deferred (no safe lever exists yet). See [Roadmap](../reference/Roadmap.md).
+> **Maturity:** v0, slices 1–3 complete — boot-time aggregation + canonical banner + query API + the `env-monitor` runtime poller + the ACPI SCI power-event path (power button → graceful shutdown, SCI-driven monitor wake). Known limits below: GPE `_Qxx` (lid/AC via EC) is acked but not yet evaluated, and the idle C-state choice does not follow the environment policy. See [Roadmap](../reference/Roadmap.md).
 
 ## What this is
 
@@ -87,9 +87,9 @@ The handler runs in **IRQ context** — no AML, no allocation: it read-/write-1-
 
 **GAP — GPE `_Qxx` not evaluated.** GPE status is acked (so a level-triggered SCI can't stay asserted) and the GPE is masked, but the per-GPE `_Qxx` AML query method is *not* run — that needs the AML interpreter in process context plus an EC `_Qxx` path that does not exist (`ec.h`). Power-button (the event QEMU can exercise) is fully handled; lid/AC via EC `_Qxx` remain a documented limit tracked by the "Battery + ACPI suspend" roadmap entry.
 
-### Idle-path C-state reaction: still deferred (honest status)
+### Idle-path C-state reaction
 
-Slices 1–2 said the idle reaction would land "with slice 3, where a real lever and a consumer arrive together." That framing was optimistic: **slice 3 added the SCI event path, not deep C-states.** There is still no safe non-speculative idle lever — `IdleMain` already uses MWAIT-C1 (equal-or-lower power than HLT, identical wake), and the only deeper knob (MWAIT EAX C-state hint / a cpuidle governor) remains explicitly deferred with "no profile evidence and no consumer yet." Wiring a policy read into the hot idle loop that changes nothing is still a facade. The substantive slice-3 reactivity is **event-driven** (instant power-button shutdown; SCI-driven monitor wake), which fulfils "reactive of its environment" without the facade. The C-state lever lands if/when deep C-states are implemented for their own reasons. See Design-Decisions 2026-05-18 (slice 3 entry).
+The deeper idle states landed on their own (2026-12-21), in `kernel/sched/idle.cpp`: on bare metal an idle CPU picks C1, C1E or C6 from its recent idle lengths. See [Scheduler, Idle Wait](Scheduler.md#idle-wait). The environment policy does not drive that choice, and nothing here reads or writes it. What the environment monitor steers is the scheduler's power bias and, with `cpufreq=auto`, the hardware's energy preference ([Power-Management](../drivers/Power-Management.md)). The slice-3 reactivity stays event-driven: instant power-button shutdown and the SCI-driven monitor wake.
 
 ### Live-test caveat (QEMU)
 

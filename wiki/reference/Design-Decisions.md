@@ -19004,6 +19004,7 @@ Rejected:
 Rejected:
 - Monitoring `need_resched` itself: it shares a line with fields the owner writes all the time, and a remote store to it would race the owner's read-and-clear.
 - C8 and deeper: up to 0.9 ms to wake, and the 10 ms tick keeps idles too short to pay for it.
+- Judging the self-test by slow rounds: boot work on the same CPUs makes rounds slow too. The waker leaves the time of its store in the line instead, so a store the MWAIT missed is found by its age (over 1 ms) although the next tick hides it.
 - A per-model latency table like Linux's intel_idle: one conservative break-even (800 us, the largest among the named models) needs no upkeep and cannot pick a state too early.
 
 ### HWP and CPPC behind their own switch (2026-12-21, c-cpu-power)
