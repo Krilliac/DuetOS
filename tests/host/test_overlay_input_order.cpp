@@ -54,6 +54,11 @@ struct AeroStartAction
     bool valid = false;
     bool IsValid() const { return valid; }
 };
+struct ControlCenterAction
+{
+    bool valid = false;
+    bool IsValid() const { return valid; }
+};
 enum class NetPanelMode : u8
 {
     Closed = 0,
@@ -88,6 +93,14 @@ constexpr Rect kAeroRow{20, 600, 240, 30};
 constexpr Rect kOskPanel{142, 472, 740, 220};
 constexpr Rect kQuakePanel{154, 0, 716, 322};
 constexpr Rect kQuakeClose{840, 4, 24, 24};
+// The Control Center, clamped to the right edge: the keyboard lies over its
+// left part. The slider is above the keyboard, the Guard toggle under it.
+constexpr Rect kCcPanel{700, 380, 316, 340};
+constexpr Rect kCcToggle{720, 560, 60, 40};
+constexpr Rect kCcSlider{720, 420, 200, 14};
+constexpr Rect kHudPanel{200, 300, 600, 240};
+constexpr Rect kHudCard{220, 480, 100, 50};
+constexpr Rect kTaskbar{0, 724, 1024, 44};
 
 struct Fake
 {
@@ -115,6 +128,29 @@ struct Fake
     u32 quake_submits = 0;
     u32 osk_presses = 0;
     u32 osk_releases = 0;
+    bool osk_types = false; // a tapped key goes through the keyboard reader, as the real one's does
+
+    bool cc_open = false;
+    bool cc_dragging = false;
+    bool cc_pending = false;
+    u32 cc_presses = 0;
+    u32 cc_actions = 0;
+    u32 cc_drag_moves = 0;
+    u32 cc_drag_releases = 0;
+    u32 hud_switches = 0;
+    bool snap_open = false;
+    u32 snap_clicks = 0;
+    u32 context_menus = 0;
+
+    // One PE window under the whole desktop, and the messages it was posted.
+    bool pe_window = false;
+    u32 pe_downs = 0;
+    u32 pe_moves = 0;
+    u32 pe_ups = 0;
+    u32 pe_right_downs = 0;
+
+    std::string toast;
+    u32 error_cues = 0;
 
     // What the windows and widgets below were given, and what an app that
     // derives its press from its own previous-button bit made of it.
@@ -126,6 +162,10 @@ struct Fake
 };
 Fake g;
 bool g_prev_left = false;
+bool g_prev_right = false;
+u32 g_last_x = 0;
+u32 g_last_y = 0;
+void (*g_osk_sink)(u16 code) = nullptr;
 
 // The session slot, and what the handover ran besides the dialog.
 duetos::u64 g_generation = 1;
@@ -424,7 +464,16 @@ bool OskHandleMouse(u32 x, u32 y, bool press_edge, bool release_edge)
     }
     g.osk_presses += press_edge ? 1u : 0u;
     g.osk_releases += release_edge ? 1u : 0u;
+    if (press_edge && g.osk_types && g_osk_sink != nullptr)
+    {
+        g_osk_sink('x');
+    }
     return true;
+}
+bool OskToggleWithNotice(bool = true)
+{
+    g.osk_visible = !g.osk_visible;
+    return g.osk_visible;
 }
 
 // ---- the rest of what the closer and the gates ask ------------------------
@@ -456,6 +505,59 @@ void AltTabHudClose()
 {
     g.alttab_open = false;
 }
+bool AltTabHudContains(u32 x, u32 y)
+{
+    return g.alttab_open && kHudPanel.Contains(x, y);
+}
+duetos::i32 AltTabHudHitTest(u32 x, u32 y)
+{
+    return (g.alttab_open && kHudCard.Contains(x, y)) ? 0 : -1;
+}
+void AltTabHudSelectIndex(u32) {}
+u32 AltTabHudCommitSelection()
+{
+    ++g.hud_switches;
+    g.alttab_open = false;
+    return 1;
+}
+bool DesktopSnapGridIsOpen()
+{
+    return g.snap_open;
+}
+bool DesktopSnapGridHandleClick(u32, u32)
+{
+    ++g.snap_clicks;
+    g.snap_open = false;
+    return true;
+}
+bool TaskbarContains(u32 x, u32 y)
+{
+    return kTaskbar.Contains(x, y);
+}
+bool CalendarContains(u32, u32)
+{
+    return false;
+}
+bool NetPanelContains(u32, u32)
+{
+    return false;
+}
+bool VolumeFlyoutContains(u32, u32)
+{
+    return false;
+}
+bool VolumeFlyoutIsDragging()
+{
+    return false;
+}
+bool TrayFlyoutContains(u32 x, u32 y)
+{
+    return g.cc_open && kCcPanel.Contains(x, y);
+}
+void NotifyShow(const char* text)
+{
+    g.toast = (text != nullptr) ? text : "";
+}
 bool ShellOverlayIsOpen()
 {
     return g.popup_open || g.launcher_open || g.alttab_open || g.duet_open || g.aero_open;
@@ -485,9 +587,64 @@ bool TrayFlyoutIsOpen()
 void TrayFlyoutClose() {}
 bool ControlCenterIsOpen()
 {
-    return false;
+    return g.cc_open;
 }
-void ControlCenterClose() {}
+void ControlCenterClose()
+{
+    g.cc_open = false;
+}
+bool ControlCenterContains(u32 x, u32 y)
+{
+    return g.cc_open && kCcPanel.Contains(x, y);
+}
+// tray_flyout.h ControlCenter::FeedMouse: a release ends a slider drag, a
+// held move continues one, and only a press starts anything. A press
+// outside the panel closes it.
+bool ControlCenterFeedMouse(u32 x, u32 y, bool press_edge, bool release_edge, bool left_down)
+{
+    if (!g.cc_open)
+    {
+        return false;
+    }
+    if (release_edge && g.cc_dragging)
+    {
+        g.cc_dragging = false;
+        ++g.cc_drag_releases;
+        return true;
+    }
+    if (g.cc_dragging && left_down && !press_edge)
+    {
+        ++g.cc_drag_moves;
+        return true;
+    }
+    if (!press_edge)
+    {
+        return false;
+    }
+    ++g.cc_presses;
+    if (!kCcPanel.Contains(x, y))
+    {
+        g.cc_open = false;
+        return true;
+    }
+    if (kCcToggle.Contains(x, y))
+    {
+        g.cc_pending = true; // "Guard": enforce -> advisory
+        return true;
+    }
+    if (kCcSlider.Contains(x, y))
+    {
+        g.cc_dragging = true;
+    }
+    return true;
+}
+ControlCenterAction ControlCenterTakePendingAction()
+{
+    ControlCenterAction act{g.cc_pending};
+    g.cc_actions += g.cc_pending ? 1u : 0u;
+    g.cc_pending = false;
+    return act;
+}
 bool TopStripIsMenuOpen()
 {
     return false;
@@ -527,14 +684,25 @@ void AeroStartMenuResetForLogout()
 }
 void FramebufferDropSnapshot() {}
 void SoundCueChime() {}
-void SoundCueError() {}
+void SoundCueError()
+{
+    ++g.error_cues;
+}
 
 // ---- the kernel's dialog ---------------------------------------------------
 namespace
 {
 #include "oio_dialog_state.inc"
 #include "oio_dialog_resolve.inc"
+// dialog.cpp CurrentLayout, on the 1024x768 screen the rectangles above assume:
+// the panel is (312, 310) 400x148, clear of the keyboard.
+DialogLayout CurrentLayout()
+{
+    return DialogComputeLayout(1024u, 768u);
+}
 } // namespace
+#include "oio_dialog_on_press.inc"
+#include "oio_dialog_contains.inc"
 #include "oio_dialog_input_box_open.inc"
 #include "oio_dialog_message_box_open.inc"
 #include "oio_dialog_is_active.inc"
@@ -601,6 +769,11 @@ namespace video = duetos::drivers::video;
 constexpr u16 kKeyEnter = 0x0A;
 constexpr u16 kKeyBackspace = 0x08;
 void SerialWrite(const char*) {}
+void SerialWriteHex(duetos::u64) {}
+bool DrainResolvedDialogOnItsLine()
+{
+    return video::DialogDrainResolved();
+}
 void ExecuteAeroStartActionOnItsLine(const video::AeroStartAction&, bool) {}
 void ExecuteQuickLaunchActionOnItsLine(const video::QuickLaunchAction&, bool) {}
 
@@ -621,10 +794,12 @@ namespace
 
 #ifdef OIO_HAS_OVERLAY_ORDER
 video::ShellPressLatch shell_press;
+video::ShellPressLatch below_press;
 #endif
 
-// One pointer packet through the mouse reader's overlay blocks and its
-// native-app gate. Bit 0 of `buttons` is the left button.
+// One pointer packet through the mouse reader's right-button chain, its
+// overlay blocks, its PE gate and its native-app gate. Bit 0 of `buttons` is
+// the left button, bit 1 the right one.
 void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
 {
     struct
@@ -632,7 +807,17 @@ void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
         int dz;
         int source;
         u8 buttons;
-    } p{wheel, 0, buttons};
+        int dx;
+        int dy;
+    } p{wheel, 0, buttons, static_cast<int>(cx) - static_cast<int>(g_last_x),
+        static_cast<int>(cy) - static_cast<int>(g_last_y)};
+    g_last_x = cx;
+    g_last_y = cy;
+    const struct
+    {
+        bool active;
+    } drag{false};
+    auto desktop_bg = []() -> u32 { return 0u; };
     // pointer_line_guard.h: the last mask the apps were given.
     struct
     {
@@ -648,9 +833,14 @@ void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
     const bool press_edge = left_down && !g_prev_left;
     const bool release_edge = !left_down && g_prev_left;
     g_prev_left = left_down;
+    const bool right_down = (buttons & 2u) != 0;
+    const bool right_press = right_down && !g_prev_right;
+    g_prev_right = right_down;
     bool menu_handled = false;
     bool need_compose = false;
+    bool composed_this_iter = false;
     bool apps_served = false;
+    video::ControlCenterAction cc_mouse_action{};
     video::AeroStartAction aero_start_mouse_action{};
     video::QuickLaunchAction duet_start_mouse_action{};
     bool duet_start_mouse_remote = false;
@@ -663,13 +853,37 @@ void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
         g.app_releases += (!app_left && g.app_prev_left) ? 1u : 0u;
         g.app_prev_left = app_left;
     };
+#include "oio_right_chain.inc"
+        else
+        {
+            // The rest of the chain: a context menu for the window, the
+            // taskbar or the desktop under the pointer.
+            ++g.context_menus;
+            g.popup_open = true;
+        }
+#include "oio_right_console.inc"
+        return; // the reader composes and drops the packet
+    }
 #include "oio_press_chain.inc"
 #include "oio_press_latch.inc"
+#include "oio_below_latch.inc"
+#include "oio_pe_gate.inc"
+    {
+        if (g.pe_window)
+        {
+            g.pe_moves += (p.dx != 0 || p.dy != 0) ? 1u : 0u;
+            g.pe_downs += press_edge ? 1u : 0u;
+            g.pe_ups += release_edge ? 1u : 0u;
+            g.pe_right_downs += right_press ? 1u : 0u;
+        }
+    }
     if (false)
     {
     }
 #include "oio_native_gate.inc"
     (void)need_compose;
+    (void)composed_this_iter;
+    (void)cc_mouse_action;
     (void)left_down;
     (void)buttons_eff;
     (void)aero_start_mouse_remote;
@@ -678,34 +892,48 @@ void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
     (void)duet_start_mouse_action;
 }
 
-// One key through the keyboard reader's start-menu and console blocks and
-// the Win+` hotkey. True when one of them took it.
-bool Key(u16 code, bool meta = false)
+// One key through the keyboard reader's modal-dialog branch, its start-menu
+// and console blocks, the Win+` hotkey and the on-screen keyboard chord.
+// True when one of them took it.
+bool Key(u16 code, bool meta = false, bool ctrl_alt = false)
 {
     const struct
     {
         u16 code;
         u8 modifiers;
-    } ev{code, 0};
-    const bool ctrl = false;
-    const bool alt = false;
+        bool is_release;
+    } ev{code, 0, false};
+    const bool ctrl = ctrl_alt;
+    const bool alt = ctrl_alt;
+    const bool shift = false;
     auto desktop_bg = []() -> u32 { return 0u; };
     bool taken = true;
     for (int once = 0; once < 1; ++once)
     {
+#include "oio_key_dialog.inc"
 #include "oio_key_chain.inc"
 #include "oio_quake_hotkey.inc"
+#include "oio_osk_chord.inc"
         taken = false;
     }
     return taken;
+}
+void OskTypes(u16 code)
+{
+    (void)Key(code);
 }
 
 void Reset()
 {
     g = {};
     g_prev_left = false;
+    g_prev_right = false;
+    g_last_x = 0;
+    g_last_y = 0;
+    g_osk_sink = &OskTypes;
 #ifdef OIO_HAS_OVERLAY_ORDER
     shell_press = {};
+    below_press = {};
 #endif
 }
 
@@ -886,6 +1114,158 @@ void TestNothingBelowAnOverlaySeesThePointer()
     EXPECT_EQ(g.app_masks.size(), static_cast<size_t>(1));
 }
 
+// UX-1: the Control Center is drawn under the on-screen keyboard too. A tap
+// on a visible key fired the toggle hidden under it ("Guard": enforce ->
+// advisory under Bksp at 1280x800), and a tap on any other key closed it.
+void TestAKeyOverTheControlCenterIsTheKeyboards()
+{
+    Reset();
+    g.cc_open = true;
+    g.osk_visible = true;
+    Packet(740, 580, 1); // inside the Guard toggle and inside the keyboard
+    EXPECT_EQ(g.osk_presses, 1u);
+    EXPECT_EQ(g.cc_presses, 0u);
+    EXPECT_EQ(g.cc_actions, 0u);
+    EXPECT_FALSE(g.cc_pending);
+    EXPECT_TRUE(g.cc_open);
+    Packet(740, 580, 0);
+    EXPECT_EQ(g.osk_releases, 1u);
+    EXPECT_TRUE(g.cc_open);
+    // A key away from the panel does not close it either.
+    Packet(400, 600, 1);
+    Packet(400, 600, 0);
+    EXPECT_EQ(g.osk_presses, 2u);
+    EXPECT_TRUE(g.cc_open);
+
+    // A slider drag that began on the panel is the panel's until the button
+    // comes up, over the keyboard as well.
+    Packet(730, 426, 1);
+    EXPECT_TRUE(g.cc_dragging);
+    Packet(730, 500, 1);
+    EXPECT_EQ(g.cc_drag_moves, 1u);
+    Packet(730, 500, 0);
+    EXPECT_EQ(g.cc_drag_releases, 1u);
+    EXPECT_FALSE(g.cc_dragging);
+    EXPECT_EQ(g.osk_presses, 2u);
+
+    // Control: the same toggle, not covered.
+    g.osk_visible = false;
+    Packet(740, 580, 1);
+    EXPECT_EQ(g.cc_actions, 1u);
+    Packet(740, 580, 0);
+    // And a press beside the panel closes it.
+    Packet(100, 100, 1);
+    EXPECT_FALSE(g.cc_open);
+}
+
+// rv-1: the other two blocks the reader asks before the keyboard.
+void TestAKeyOverTheSwitcherOrTheSnapGridIsTheKeyboards()
+{
+    Reset();
+    g.alttab_open = true;
+    g.osk_visible = true;
+    Packet(250, 500, 1); // a card of the Alt+Tab HUD, under a key
+    EXPECT_EQ(g.osk_presses, 1u);
+    EXPECT_EQ(g.hud_switches, 0u);
+    EXPECT_TRUE(g.alttab_open);
+    Packet(250, 500, 0);
+    Packet(900, 600, 1); // a key beside the HUD: it is not dismissed
+    EXPECT_TRUE(g.alttab_open);
+    Packet(900, 600, 0);
+    g.osk_visible = false;
+    Packet(250, 500, 1);
+    EXPECT_EQ(g.hud_switches, 1u);
+    Packet(250, 500, 0);
+
+    Reset();
+    g.snap_open = true;
+    g.osk_visible = true;
+    Packet(400, 600, 1);
+    EXPECT_EQ(g.osk_presses, 1u);
+    EXPECT_EQ(g.snap_clicks, 0u);
+    EXPECT_TRUE(g.snap_open);
+}
+
+// rv-3, sv-2: the right button follows the paint order as well.
+void TestARightPressOnAnOverlayIsNotForWhatLiesUnderIt()
+{
+    // On the keyboard: no context menu for the desktop behind it, and an
+    // open start menu is not dismissed.
+    Reset();
+    g.osk_visible = true;
+    g.duet_open = true;
+    Packet(400, 600, 2);
+    Packet(400, 600, 0);
+    EXPECT_EQ(g.context_menus, 0u);
+    EXPECT_FALSE(g.popup_open);
+    EXPECT_TRUE(g.duet_open);
+
+    // On the console.
+    Reset();
+    g.quake_open = true;
+    Packet(300, 100, 2);
+    Packet(300, 100, 0);
+    EXPECT_EQ(g.context_menus, 0u);
+    EXPECT_TRUE(g.quake_open);
+
+    // On the Control Center.
+    Reset();
+    g.cc_open = true;
+    Packet(900, 600, 2);
+    Packet(900, 600, 0);
+    EXPECT_EQ(g.context_menus, 0u);
+
+    // The Aero start menu is dismissed like the Duet one.
+    Reset();
+    g.aero_open = true;
+    Packet(900, 100, 2);
+    Packet(900, 100, 0);
+    EXPECT_FALSE(g.aero_open);
+    EXPECT_EQ(g.context_menus, 0u);
+
+    // Control: on the bare desktop the menu opens; and the console, which
+    // is never left up with another overlay, closes for it.
+    Reset();
+    g.quake_open = true;
+    Packet(950, 400, 2);
+    Packet(950, 400, 0);
+    EXPECT_EQ(g.context_menus, 1u);
+    EXPECT_FALSE(g.quake_open);
+}
+
+// rv-2: a PE window that got the press keeps the gesture over the keyboard
+// and the console, and above all gets its WM_LBUTTONUP.
+void TestAWindowKeepsItsPressOverAnOverlay()
+{
+    Reset();
+    g.pe_window = true;
+    g.osk_visible = true;
+    Packet(100, 300, 0);
+    Packet(100, 300, 1);
+    Packet(200, 400, 1);
+    Packet(300, 500, 1); // over the keyboard from here on
+    Packet(400, 600, 1);
+    Packet(400, 600, 0);
+    EXPECT_EQ(g.pe_downs, 1u);
+    EXPECT_EQ(g.pe_ups, 1u);
+    EXPECT_EQ(g.pe_moves, 3u);
+    EXPECT_EQ(g.osk_presses, 0u);
+    // The gesture is over: the window is hidden there again.
+    const u32 moves_seen = g.pe_moves;
+    Packet(410, 600, 0);
+    EXPECT_EQ(g.pe_moves, moves_seen);
+    // A press that starts on the keyboard was never the window's.
+    Packet(410, 600, 1);
+    Packet(100, 300, 1);
+    Packet(100, 300, 0);
+    EXPECT_EQ(g.pe_downs, 1u);
+    EXPECT_EQ(g.pe_ups, 1u);
+    // A right press on the keyboard is not posted to the window under it.
+    Packet(400, 600, 2);
+    Packet(400, 600, 0);
+    EXPECT_EQ(g.pe_right_downs, 0u);
+}
+
 // ---- the modal dialog across a change of user ------------------------------
 struct DialogLog
 {
@@ -907,6 +1287,7 @@ void OnRenameResult(video::DialogResult r, const char* text, void*)
     else
     {
         ++g_dialog_log.cancel;
+        video::NotifyShow("rename cancelled"); // files.cpp OnFat32RenameDialogResult
     }
 }
 
@@ -1046,6 +1427,93 @@ void TestAnAnswerRunsOnlyInTheSessionThatOpenedTheDialog()
     EXPECT_FALSE(g_dialog_log.owner_busy);
 }
 
+// UX-2: a desk without a hardware keyboard answers an input box with the
+// on-screen keyboard. The box is drawn over everything, the keyboard next:
+// where the box does not cover it, a tap is the keyboard's.
+void TestTheOnScreenKeyboardTypesIntoAnInputBox()
+{
+    DialogReset();
+    EXPECT_TRUE(video::InputBoxOpen("RENAME", "Enter new name:", "A", &OnRenameResult, nullptr));
+    // Ctrl+Alt+O brings the keyboard up while the box is open ...
+    EXPECT_TRUE(Key('o', false, true));
+    EXPECT_TRUE(g.osk_visible);
+    EXPECT_TRUE(std::string(video::g_state.input_buf) == "A");
+    // ... and a tap on a key types into the box.
+    g.osk_types = true;
+    Packet(400, 600, 1);
+    Packet(400, 600, 0);
+    EXPECT_EQ(g.osk_presses, 1u);
+    EXPECT_EQ(g.osk_releases, 1u);
+    EXPECT_TRUE(std::string(video::g_state.input_buf) == "Ax");
+    EXPECT_TRUE(video::DialogIsActive());
+    // The box is still modal for everything else: a press beside both
+    // reaches nothing, and one on its Cancel button is the box's.
+    g.duet_open = true;
+    Packet(900, 100, 1);
+    Packet(900, 100, 0);
+    EXPECT_TRUE(g.duet_open);
+    EXPECT_EQ(g.app_masks.size(), static_cast<size_t>(0));
+    const video::DialogLayout lay = video::DialogComputeLayout(1024u, 768u);
+    Packet(lay.cancel_btn.x + 4, lay.cancel_btn.y + 4, 1);
+    Packet(lay.cancel_btn.x + 4, lay.cancel_btn.y + 4, 0);
+    EXPECT_FALSE(video::DialogIsActive());
+    EXPECT_EQ(g.osk_presses, 1u);
+}
+
+// UX-3: the user who locked the screen and comes back is told that the box
+// was closed, once; the opener's own "cancelled" toast would read as if they
+// had cancelled it themselves. sv-4: no generation change on this path.
+void TestTheSameUserIsToldTheirBoxWasClosed()
+{
+    DialogReset();
+    AliceFillsInARenameBox();
+    LoginStart(LoginMode::Gui);
+    LoginActiveStore(false); // the same user unlocks: no handover, same session
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.ok, 0u);
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+    EXPECT_FALSE(g_dialog_log.owner_busy);
+    EXPECT_TRUE(g.toast == "RENAME: closed when the screen locked");
+
+    // An OK that was pressed but had not run when the lock came.
+    DialogReset();
+    AliceFillsInARenameBox();
+    DialogKey(kKeyEnter);
+    LoginStart(LoginMode::Gui);
+    LoginActiveStore(false);
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.ok, 0u);
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+    EXPECT_TRUE(g_dialog_log.text.empty());
+
+    // A confirm box: no error cue for a "Cancel" nobody pressed.
+    DialogReset();
+    EXPECT_TRUE(video::MessageBoxOpen("DELETE", "Delete REPORT.TXT?", &OnRenameResult, nullptr, nullptr, nullptr));
+    LoginStart(LoginMode::Gui);
+    LoginActiveStore(false);
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+    EXPECT_EQ(g.error_cues, 0u);
+    EXPECT_TRUE(g.toast == "DELETE: closed when the screen locked");
+
+    // The next user is told nothing about the previous user's box.
+    DialogReset();
+    AliceFillsInARenameBox();
+    LoginStart(LoginMode::Gui);
+    BobSignsIn();
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+    EXPECT_TRUE(g.toast.empty());
+
+    // Control: a Cancel the user pressed keeps the opener's own toast.
+    DialogReset();
+    AliceFillsInARenameBox();
+    DialogKey(0x1B);
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+    EXPECT_TRUE(g.toast == "rename cancelled");
+}
+
 } // namespace
 } // namespace duetos::core
 
@@ -1056,9 +1524,15 @@ int main()
     TestTheConsoleIsAskedBeforeTheStartMenuUnderIt();
     TestTheConsoleAndTheLaunchersCloseEachOther();
     TestNothingBelowAnOverlaySeesThePointer();
+    TestAKeyOverTheControlCenterIsTheKeyboards();
+    TestAKeyOverTheSwitcherOrTheSnapGridIsTheKeyboards();
+    TestARightPressOnAnOverlayIsNotForWhatLiesUnderIt();
+    TestAWindowKeepsItsPressOverAnOverlay();
     TestTheGateEndsAnOpenDialog();
     TestTheGateCancelsAnAnswerThatHasNotRunYet();
     TestTheHandoverEndsAnOpenDialog();
     TestAnAnswerRunsOnlyInTheSessionThatOpenedTheDialog();
+    TestTheOnScreenKeyboardTypesIntoAnInputBox();
+    TestTheSameUserIsToldTheirBoxWasClosed();
     return ::duetos_host_test::finish_main("overlay_input_order");
 }

@@ -7677,6 +7677,9 @@ host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool FilesCopySelectio
 host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool FilesPaste" w3s_e3_files_pub_paste)
 # L05 fix cycle 3: the worker's screen predicates are called through the recording fakes; the logout scrub of the Files clip, Notes undo-past-an-open and the own-temp save refusal run on the real functions.
 host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "void FilesResetForLogout" w3s_e3_files_reset_logout)
+# rv-4: an armed two-step delete is scrubbed with the clip. The real Pending enum and ClearPending.
+fuvm_extract_span(w3s_e3_desktop_authz apps/files.cpp "enum class Pending : u8\n{" "\n};" w3s_e3_files_pending_enum)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "void ClearPending" w3s_e3_files_clear_pending)
 host_kernel_function(w3s_e3_desktop_authz apps/notes.cpp "bool NotesUndo" w3s_e3_notes_undo)
 host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "bool SameVolumePath" w3s_e3_notes_same_volume_path)
 host_kernel_function(w3s_e3_desktop_authz apps/notes.cpp "void PushUndo" w3s_e3_notes_push_undo)
@@ -12147,11 +12150,36 @@ endfunction()
 # toggle and the overlay closer, over stand-in surfaces that record who got what.
 add_host_test(overlay_input_order)
 fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
-    "        if (press_edge && !menu_handled && duetos::drivers::video::AeroStartMenuIsOpen()"
+    "        // Modal-dialog gate: if a MessageBox / InputBox is up,"
     "duetos::drivers::video::OskHandleMouse(cx, cy, press_edge, release_edge))\n        {\n            need_compose = true;\n            menu_handled = true;\n        }"
     oio_press_chain)
 host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
     "        const bool shell_press_withheld =" ";" oio_press_latch)
+host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
+    "        const bool below_keeps_press =" ";" oio_below_latch)
+# The right button's chain up to its last "dismiss what is open" branch, and the PE windows' gate (the fixture
+# supplies what lies under them: a context menu for the desktop, one PE window).
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "        if (right_press)\n        {\n"
+    "                duetos::drivers::video::MenuClose();\n            }"
+    oio_right_chain)
+host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
+    "            if (duetos::drivers::video::MenuIsOpen() && duetos::drivers::video::QuakeShellIsOpen())"
+    "QuakeShellClose();\n            }"
+    oio_right_console)
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "        if (!drag.active && !menu_handled && !shell_press_withheld &&"
+    "!duetos::drivers::video::VolumeFlyoutIsDragging())"
+    oio_pe_gate)
+# The keyboard reader's modal-dialog branch and the on-screen keyboard chord (UX-2).
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "        (void)DrainResolvedDialogOnItsLine();\n        if (duetos::drivers::video::DialogIsActive()"
+    "            continue;\n        }"
+    oio_key_dialog)
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "        if (ctrl && alt && !shift && !meta && (ev.code == 'o' || ev.code == 'O'))"
+    "            continue;\n        }"
+    oio_osk_chord)
 fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
     "        else if (!menu_handled &&"
     "line_arbiter.apps.Deliver(p.source, p.buttons);\n            }\n        }"
@@ -12180,6 +12208,8 @@ host_kernel_function(overlay_input_order drivers/video/dialog.cpp "bool DialogIs
 host_kernel_function(overlay_input_order drivers/video/dialog.cpp "bool DialogDrainResolved" oio_dialog_drain)
 host_kernel_function(overlay_input_order drivers/video/dialog.cpp "bool DialogFeedKey" oio_dialog_feed_key)
 host_kernel_function(overlay_input_order drivers/video/dialog.cpp "bool DialogFeedChar" oio_dialog_feed_char)
+host_kernel_function(overlay_input_order drivers/video/dialog.cpp "bool DialogOnPress" oio_dialog_on_press)
+host_kernel_function_optional(overlay_input_order drivers/video/dialog.cpp "bool DialogContains" oio_dialog_contains)
 host_kernel_function_optional(overlay_input_order drivers/video/dialog.cpp "void DialogCancelForSessionChange" oio_dialog_cancel_for_session_change)
 host_kernel_function(overlay_input_order core/boot_tasks.cpp "void ShellOverlaysCloseForGate" oio_overlays_close_for_gate)
 host_kernel_function(overlay_input_order security/login.cpp "void LoginActiveStore" oio_login_active_store)
