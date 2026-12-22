@@ -379,6 +379,25 @@ void TestSizesThatRunForMinutesAreRefused()
     EXPECT_EQ(g.iters, 2000000u);
     EXPECT_TRUE(g_wakeups <= 200001u);
     EXPECT_TRUE(g_blends <= 20000u && g_blends != 0);
+    // Both ends of each range.
+    struct Edge
+    {
+        const char* kib;
+        u32 records;
+    };
+    for (const Edge& e :
+         {Edge{"0", 0}, Edge{"15", 0}, Edge{"16", 1}, Edge{"17", 1}, Edge{"65536", 4096}, Edge{"65537", 0}})
+    {
+        g.records = 0;
+        Bench("aesgcm", e.kib);
+        EXPECT_EQ(g.records, e.records);
+    }
+    for (const Edge& e : {Edge{"0", 0}, Edge{"1", 1}, Edge{"20000", 20000}, Edge{"20001", 0}})
+    {
+        g_blends = 0;
+        Bench("blend", e.kib);
+        EXPECT_EQ(g_blends, e.records);
+    }
     Bench("sched", "61");
     EXPECT_EQ(duetos::core::diag::g_sched_secs, 0u);
     Bench("sched", "60");
