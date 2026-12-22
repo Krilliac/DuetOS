@@ -1801,6 +1801,8 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
     fd_out = util::MaskedIndex(fd_out, 16);
     i64 explicit_in = 0;
     i64 explicit_out = 0;
+    // Only between two files of FAT32 volume 0; everything else is EXDEV, the
+    // documented answer on which callers fall back to read + write.
     // Bounce through the kernel heap directly via FAT32 primitives.
     // Earlier v0 went through DoRead / DoWrite on the kernel buffer,
     // but those call CopyTo/FromUser which reject kernel VAs as
@@ -1839,12 +1841,6 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
     if (!core::ProcessHasCap(p, core::kCapFsWrite))
     {
         core::RecordSandboxDenial(core::kCapFsWrite);
-        core::LinuxFdAcquiredRelease(&output);
-        core::LinuxFdAcquiredRelease(&input);
-        return kEACCES;
-    }
-    if (!fs::VfsMountVisibleFromRoot(p->root, "/disk/0"))
-    {
         core::LinuxFdAcquiredRelease(&output);
         core::LinuxFdAcquiredRelease(&input);
         return kEACCES;
@@ -1981,6 +1977,30 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
     bool destination_modified = false;
     const i64 operation_result = [&]() -> i64
     {
+        constexpr u32 kAccmodeMask = 0x3;
+        constexpr u32 kReadOnly = 0x0;
+        constexpr u32 kWriteOnly = 0x1;
+        constexpr u32 kAppendFlag = 0x400;
+        u32 in_status = 0;
+        u32 out_status = 0;
+        if (!core::LinuxFdIoGuardGetStatusFlags(in_guard, &in_status) ||
+            !core::LinuxFdIoGuardGetStatusFlags(out_guard, &out_status))
+            return kEBADF;
+        if ((in_status & kAccmodeMask) == kWriteOnly || (out_status & kAccmodeMask) == kReadOnly ||
+            (out_status & kAppendFlag) != 0)
+            return kEBADF;
+        // Everything below names both files by path on FAT32 volume 0. A
+        // descriptor on another backing or volume carries a path of its own
+        // file system: taking it here would touch a same-named file on the
+        // system disk.
+        // GAP: no in-kernel copy on or between other volumes -- revisit with a
+        // generic copy through the sendfile helpers.
+        if (input_snapshot.vfs_backing != core::Process::kLinuxFdBackingFat32 ||
+            output_snapshot.vfs_backing != core::Process::kLinuxFdBackingFat32 || input_snapshot.vfs_volume != 0 ||
+            output_snapshot.vfs_volume != 0)
+            return kEXDEV;
+        if (!fs::VfsMountVisibleFromRoot(p->root, "/disk/0"))
+            return kEACCES;
         if ((output_snapshot.flags & core::Process::kLinuxFdFlagCanary) != 0)
         {
             ::duetos::security::CanaryTrip(output_snapshot.path, "copy_file_range-existing");
@@ -2884,7 +2904,7 @@ i64 DoPkeyMprotect(u64 addr, u64 len, u64 prot, u64 pkey)
 //                        per-file inode generation)
 i64 DoNameToHandleAt(u64 dirfd, u64 user_path, u64 user_handle, u64 user_mount_id, u64 flags)
 {
-    (void)flags;
+    constexpr u64 kAtSymlinkFollow = 0x400;
     if (static_cast<i64>(dirfd) != kAtFdCwd)
         return kEBADF;
     core::Process* p = core::CurrentProcess();
@@ -2897,18 +2917,13 @@ i64 DoNameToHandleAt(u64 dirfd, u64 user_path, u64 user_handle, u64 user_mount_i
     }
     if (!fs::VfsMountVisibleFromRoot(p->root, "/disk/0"))
         return kENOENT;
-    char path[64];
-    const auto copy = mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path));
-    if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
-        return kEFAULT;
-    if (copy.status == mm::UserStringCopyStatus::NoTerminator)
-        return kENAMETOOLONG;
+    char path[256];
+    if (const i64 crc = CopyAndCanonicalizeLinuxPathAt(p, kAtFdCwd, user_path, path, (flags & kAtSymlinkFollow) != 0);
+        crc != 0)
+        return crc;
     // Handles exist for FAT32 volume 0 only; a path under a mount is not on it.
-    if (path[0] == '/')
-    {
-        if (const i64 ferr = LinuxFat32FallbackError(p, path); ferr != 0)
-            return ferr == kEIO ? kEOPNOTSUPP : ferr;
-    }
+    if (const i64 ferr = LinuxFat32FallbackError(p, path); ferr != 0)
+        return ferr == kEIO ? kEOPNOTSUPP : ferr;
     const auto* v = fs::fat32::Fat32Volume(0);
     if (v == nullptr)
         return kENOENT;

@@ -573,7 +573,8 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
     const bool new_rv = ResolveRamVolForMutation(p, new_canon, new_rv_abs, &new_denied);
     if (old_rv || new_rv)
     {
-        if (!old_rv || !new_rv)
+        // /tmp and /run are two mounts on the one RamVol.
+        if (!old_rv || !new_rv || !LinuxPathsOnSameMount(p, old_canon, new_canon))
             return kEXDEV;
         if (old_denied || new_denied)
             return kEACCES;

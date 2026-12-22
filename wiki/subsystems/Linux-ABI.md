@@ -356,8 +356,16 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   `-EROFS`, for `open` with any access mode but `O_RDONLY` too, and for
   `symlink` on DuetFS. `mkdir` of an existing name is `-EEXIST` and `truncate`
   of a missing one `-ENOENT` first; a rename between two different mounts is
-  `-EXDEV`. `write` on a descriptor of a tier without a write arm is `-EROFS`
-  whatever its access mode. GAP: a read-only flag on a RamVol mount is ignored
+  `-EXDEV`, also between `/tmp` and `/run`, which share one RamVol. Two names of
+  one FAT32 or DuetFS volume (`/docs/x` and `/disk/0/docs/x`) are not two mounts
+  in this sense: the rename moves the file. `write` on a descriptor of a tier
+  without a write arm is `-EROFS` whatever its access mode. `copy_file_range`
+  copies only between two files on FAT32 volume 0; with any other backing or
+  volume at either end it is `-EXDEV` (GAP), on which callers copy with `read`
+  and `write`. An input not open for reading, or an output not open for writing
+  or opened with `O_APPEND`, is `-EBADF`. `name_to_handle_at` makes handles for
+  files on FAT32 volume 0; any path that ends on a mount, relative ones
+  included, is `-EOPNOTSUPP`. GAP: a read-only flag on a RamVol mount is ignored
   (no boot or shell path sets one). A mount whose backing went away
   answers `-EIO`. `chmod` / `chown` / `utimensat` on a share are `-EROFS`.
   Shares can be listed and `stat`ed (`st_dev` 11 SMB2, 12 NFS; `st_ino` is a
