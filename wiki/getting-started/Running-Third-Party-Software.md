@@ -25,7 +25,7 @@ Read this before porting a program or when asking "will X run?".
   DLLs under `userland/libs/`; `int 0x80` enters the kernel
   ([Win32 PE Subsystem](../subsystems/Win32-PE-Subsystem.md),
   [PE Loader](../subsystems/PE-Loader.md)).
-- A real 80 KB MSVC binary (`windows-kill.exe`, 52 imports, SEH + TLS) runs on
+- A real 80 KB MSVC binary (`windows-kill.exe`, 100 imports in 12 DLLs, SEH + TLS) runs on
   every boot. An import the loader cannot resolve is bound to a miss-logger
   that names the function when called (`[win32-miss]`), so a failing app tells
   you which export to add.
