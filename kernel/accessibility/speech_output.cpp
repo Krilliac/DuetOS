@@ -306,28 +306,35 @@ void CloseOutput()
     }
 }
 
+enum class SilenceResult : u8
+{
+    Written,
+    Interrupted, // a line came in; old speech may be left in the ring
+    DeviceStuck,
+};
+
 /// HD Audio loops over its ring for ever, so the end of a line has to be
 /// followed by a full ring of silence or it would be heard again and again.
 /// A USB device gets silence by itself once its ring is empty.
-bool WriteSilentRing()
+SilenceResult WriteSilentRing()
 {
     if (UsbOutput())
     {
-        return true;
+        return SilenceResult::Written;
     }
     static constexpr i16 kSilence[kChunkOut * audio::kChannels] = {};
     for (u32 done = 0u; done < audio::kBufferFrames + kAheadFrames; done += kChunkOut)
     {
         if (!WriteOut(kSilence, kChunkOut))
         {
-            return false;
+            return SilenceResult::DeviceStuck;
         }
         if (SpeechPending() != 0u)
         {
-            return true; // speech goes on, which overwrites the ring as well
+            return SilenceResult::Interrupted;
         }
     }
-    return true;
+    return SilenceResult::Written;
 }
 
 [[noreturn]] void SpeechTask(void*)
@@ -367,8 +374,11 @@ bool WriteSilentRing()
         }
         if (ring_dirty)
         {
-            ring_dirty = false;
-            if (WriteSilentRing() && SpeechPending() == 0u)
+            const SilenceResult silence = WriteSilentRing();
+            // The line that came in may make no sound, and then nothing else
+            // would overwrite the rest of the old speech.
+            ring_dirty = silence == SilenceResult::Interrupted;
+            if (silence == SilenceResult::Written && SpeechPending() == 0u)
             {
                 // The next line starts fresh; the pause is not an underrun.
                 (void)audio::ResetProducerCursor(g_producer);

@@ -57,9 +57,10 @@ returns, so it is safe under `CompositorLock()`. The first line creates the
 (`WritePcmProducer`, see [Audio](../drivers/Audio.md)).
 
 HD Audio loops over its ring for ever, so each line is followed by one ring of
-silence. A USB device needs none: it plays silence when its ring is empty. The
-backend takes only what fits into the USB ring, and the task sleeps until there
-is room for the rest.
+silence. A line that comes in meanwhile is played first; the ring counts as
+silent only when all of it was overwritten. A USB device needs none: it plays
+silence when its ring is empty. The backend takes only what fits into the USB
+ring, and the task sleeps until there is room for the rest.
 
 Two seconds after the last line the task releases its slot, stops the HD Audio
 stream if no other producer is left, and sleeps on its wait queue. Until the
@@ -92,8 +93,9 @@ the line is dropped and the captions go on.
   spectrum of each class of sound, cut-offs, which line is spoken, and the
   connection to the live hooks.
 - `tests/host/test_speech_usb_output.cpp`: the worker task itself on the real
-  USB ring with a simulated device: the whole line is heard once and in order, a
-  new line cuts in, a stuck device is given up.
+  USB ring and HD Audio driver with a simulated device: the whole line is heard
+  once and in order, a new line cuts in, a stuck USB device is given up, and the
+  looping HD Audio ring falls silent.
 - `[ime-a11y-hooks-selftest]` renders one phrase in the kernel and compares it
   with the hash the host test pins (`kSpeechSelfTestHash`). A deliberate change
   to the rules or the engine changes the hash; the host test prints the new one.
