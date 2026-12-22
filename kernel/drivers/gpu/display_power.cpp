@@ -166,7 +166,18 @@ void DpmsRegisterBackendHook()
     arch::SerialWrite("[gpu/display-power] DPMS backend hook registered (Bochs VBE + virtio-gpu + SVGA II)\n");
 }
 
-void DisplayLightForPanic() {}
+void DisplayLightForPanic()
+{
+    if (DpmsGet() == DpmsState::On)
+        return;
+    // Not through DpmsSetState: it holds the domain across the backend hook,
+    // and a panic acquire refuses even its own owner, so every backend would
+    // fail. One at a time each takes and drops the lock. If someone else
+    // holds it, that backend stays as it is.
+    (void)ApplyVbe(true);
+    (void)ApplyVirtio(true);
+    (void)ApplySvga2(true);
+}
 
 void DisplayPowerSelfTest()
 {

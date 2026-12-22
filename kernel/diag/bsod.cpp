@@ -5,6 +5,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
 #include "cpu/percpu.h"
+#include "drivers/gpu/display_power.h"
 #include "drivers/video/framebuffer.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
@@ -641,6 +642,10 @@ void BsodRender(const char* subsystem, const char* message, duetos::u64 rip, due
     // of this CPU until reset fires — and reset is a port-out
     // write, not IRQ-driven, so disabling interrupts is safe.
     asm volatile("cli" ::: "memory");
+
+    // DPMS may hold the screen dark. Wake it before drawing: with SVGA II off,
+    // the adapter's VGA half owns the video memory.
+    drivers::gpu::DisplayLightForPanic();
 
     drivers::video::FramebufferInfo fb = drivers::video::FramebufferGet();
     const u32 W = fb.width;

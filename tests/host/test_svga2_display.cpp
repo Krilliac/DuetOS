@@ -1032,13 +1032,15 @@ void TestPanicLightsADarkScreen()
     g_w.dev.Refresh();
     EXPECT_FALSE(g_w.dev.window_lit);
 
-    // Another owner holds the device: give up at once, touch nothing.
+    // Another owner holds the device: give up on it at once.
     constexpr u64 kForeign = 0x5A5Au;
     gpu::GpuDomainTestSetPanic(true);
     EXPECT_TRUE(gpu::GpuDomainLockForTest().TryAcquireNoRecurse(kForeign));
     gpu::DisplayLightForPanic();
     EXPECT_TRUE(gpu::GpuDomainLockForTest().Release(kForeign));
     EXPECT_EQ(g_w.dev.enable, 0u);
+    g_w.vbe_wakes = 0u; // these two stubs do not model the lock
+    g_w.virtio_wakes = 0u;
 
     // The host refreshes while the driver waits for it.
     g_w.dev.refresh_in = 5u;
