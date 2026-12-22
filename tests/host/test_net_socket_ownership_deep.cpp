@@ -11,6 +11,8 @@
 //   D-S7  a DNS answer is readable only through the receipt (transaction +
 //         owner) of the query it answers; a superseded query is told so.
 //   QUOTA one process cannot fill the pool, through any allocating path.
+//   BUSY  a stream socket that is connected or listens refuses connect(), so
+//         no pipe pair is overwritten and lost.
 //
 // The loopback pipes are a small model below (net_stubs.cpp is built with
 // DUETOS_NET_STUBS_EXTERNAL_PIPES): connected stream pairs need real ends.
@@ -543,6 +545,133 @@ void TestConnectRefusesAReplacedListener(Loop kind, bool replacement_listens)
     CHECK(LivePipes() == 0);
 }
 
+// A stream socket holds one pair of pipe ends. A connect() on one that is
+// already connected, or that listens, must fail: committing it would overwrite
+// the ends, and the teardown could then never give the old ones back.
+void TestSecondConnectIsRefused(Loop kind)
+{
+    const u32 before = LivePipes();
+    const i32 listener = SocketAllocForOwner(LoopDomain(kind), kSocketTypeStream, kPidA);
+    const i32 client = SocketAllocForOwner(LoopDomain(kind), kSocketTypeStream, kPidA);
+    CHECK(listener >= 0 && client >= 0);
+    if (listener < 0 || client < 0)
+        return;
+    const u32 lis = static_cast<u32>(listener);
+    const u32 cli = static_cast<u32>(client);
+    CHECK(LoopListen(kind, lis));
+    CHECK(!LoopConnect(kind, lis)); // a listener, here to its own address
+    const i32 self = SocketAcceptNonblocking(lis, nullptr, nullptr);
+    CHECK(self < 0);
+    if (self >= 0)
+        SocketRelease(static_cast<u32>(self));
+
+    CHECK(LoopConnect(kind, cli));
+    CHECK(!LoopConnect(kind, cli)); // first child still waits for accept()
+    const i32 child = SocketAcceptNonblocking(lis, nullptr, nullptr);
+    CHECK(child >= 0);
+    CHECK(LivePipes() == before + 2);
+
+    CHECK(!LoopConnect(kind, cli)); // the listener's pending slot is free again
+    const i32 extra = SocketAcceptNonblocking(lis, nullptr, nullptr);
+    CHECK(extra < 0);
+    CHECK(LivePipes() == before + 2);
+    CHECK(SocketIsConnected(cli)); // the refusal leaves the first connection alone
+    if (kind == Loop::Unix)
+        CHECK(SocketUnixPeerOf(cli) == child);
+    if (extra >= 0)
+        SocketRelease(static_cast<u32>(extra));
+
+    // The peer going away does not make the socket connectable again: its own
+    // pipe ends are still there.
+    if (child >= 0)
+        SocketRelease(static_cast<u32>(child));
+    CHECK(!LoopConnect(kind, cli));
+    const i32 late = SocketAcceptNonblocking(lis, nullptr, nullptr);
+    CHECK(late < 0);
+    if (late >= 0)
+        SocketRelease(static_cast<u32>(late));
+
+    SocketRelease(cli);
+    SocketRelease(lis);
+    CHECK(LivePipes() == before);
+}
+
+// The same with the pool lock dropped inside the connect: another thread
+// connects the same socket, or makes it a listener, before the commit.
+Loop g_rival_kind = Loop::V4;
+u32 g_rival_client = 0;
+u32 g_rival_listener = 0;
+i32 g_rival_child = -1;
+
+void ConnectTheSameSocketFirst()
+{
+    g_pipe_alloc_hook = nullptr; // one shot
+    CHECK(LoopConnect(g_rival_kind, g_rival_client));
+    // Accepted at once, so the listener's pending slot is free at the commit
+    // and only the connector's own state can refuse it.
+    g_rival_child = SocketAcceptNonblocking(g_rival_listener, nullptr, nullptr);
+    CHECK(g_rival_child >= 0);
+}
+
+void ListenOnTheSameSocketFirst()
+{
+    g_pipe_alloc_hook = nullptr; // one shot
+    if (g_rival_kind == Loop::V4)
+        CHECK(SocketBind(g_rival_client, Ipv4Address{{127, 0, 0, 1}}, 40300));
+    else if (g_rival_kind == Loop::V6)
+        CHECK(SocketBindV6(g_rival_client, Ipv6AddressLoopback(), 40301));
+    else
+        CHECK(SocketBindUnix(g_rival_client, "/run/other.sock", 15));
+    CHECK(SocketListen(g_rival_client, 4));
+}
+
+void TestConnectRefusesARivalCommit(Loop kind, void (*rival)())
+{
+    const u32 before = LivePipes();
+    const i32 listener = SocketAllocForOwner(LoopDomain(kind), kSocketTypeStream, kPidA);
+    const i32 client = SocketAllocForOwner(LoopDomain(kind), kSocketTypeStream, kPidA);
+    CHECK(listener >= 0 && client >= 0);
+    if (listener < 0 || client < 0)
+        return;
+    CHECK(LoopListen(kind, static_cast<u32>(listener)));
+    g_rival_kind = kind;
+    g_rival_client = static_cast<u32>(client);
+    g_rival_listener = static_cast<u32>(listener);
+    g_rival_child = -1;
+
+    g_pipe_alloc_hook = rival;
+    CHECK(!LoopConnect(kind, g_rival_client));
+    CHECK(g_pipe_alloc_hook == nullptr); // the rival ran
+    g_pipe_alloc_hook = nullptr;
+
+    const i32 extra = SocketAcceptNonblocking(g_rival_listener, nullptr, nullptr);
+    CHECK(extra < 0);
+    CHECK(LivePipes() == before + (g_rival_child >= 0 ? 2U : 0U));
+    if (extra >= 0)
+        SocketRelease(static_cast<u32>(extra));
+    if (g_rival_child >= 0)
+        SocketRelease(static_cast<u32>(g_rival_child));
+    SocketRelease(g_rival_client);
+    SocketRelease(g_rival_listener);
+    CHECK(LivePipes() == before);
+}
+
+// A datagram connect() only names the default peer; repeating it is legal.
+void TestDatagramReconnectStaysLegal()
+{
+    const i32 target = SocketAllocForOwner(kSocketDomainUnix, kSocketTypeDgram, kPidA);
+    const i32 client = SocketAllocForOwner(kSocketDomainUnix, kSocketTypeDgram, kPidA);
+    CHECK(target >= 0 && client >= 0);
+    if (target < 0 || client < 0)
+        return;
+    CHECK(SocketBindUnix(static_cast<u32>(target), kUnixPath, sizeof(kUnixPath) - 1));
+    CHECK(LoopConnect(Loop::Unix, static_cast<u32>(client)));
+    CHECK(LoopConnect(Loop::Unix, static_cast<u32>(client)));
+    CHECK(SocketUnixPeerOf(static_cast<u32>(client)) == target);
+    SocketRelease(static_cast<u32>(client));
+    SocketRelease(static_cast<u32>(target));
+}
+
 // Charge 0 is the kernel's, exempt from the cap and the reserve, so a caller
 // has to name the owner of a pair: there is no default.
 template <typename T>
@@ -749,7 +878,11 @@ int main()
     {
         TestConnectRefusesAReplacedListener(kind, false);
         TestConnectRefusesAReplacedListener(kind, true);
+        TestSecondConnectIsRefused(kind);
+        TestConnectRefusesARivalCommit(kind, ConnectTheSameSocketFirst);
+        TestConnectRefusesARivalCommit(kind, ListenOnTheSameSocketFirst);
     }
+    TestDatagramReconnectStaysLegal();
     TestRefusalReason();
     TestDnsReceiptIsolation();
     if (g_failures != 0)
