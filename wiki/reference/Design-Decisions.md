@@ -19139,3 +19139,14 @@ Rejected:
 - Reusing the queue after a timeout: a late completion would write into the
   buffers of the next command.
 - A rate limiter inside the driver: the fault domain already has one.
+
+## 2026-12-21 - IA32_PAT: publish the boot CPU's value, load it on every other path
+
+The CPU that programs write-combining publishes its `IA32_PAT`; AP bring-up and
+S3 resume load that value.
+
+Rejected:
+- Enabling write-combining only after the APs are up: the boot screen would be
+  painted uncached, and S3 would still lose it.
+- Each CPU encoding slot 6 on its own: two places could then disagree, which is
+  the failure this prevents.
