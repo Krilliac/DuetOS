@@ -810,6 +810,30 @@ void AReleaseNamesThePressedCode()
     }
     g_keymap = KeymapForLayout(KeyboardLayout::US);
 }
+
+// Shift and Q are down when the keyboard goes away: nobody reports their
+// release any more. `stuck` pins the device, so that its teardown gives up.
+void AnUnpluggedKeyboardLetsGoOfItsKeysOnce(bool bitmap, bool stuck)
+{
+    constexpr u8 kQ = 0x14, kShift = 0x02;
+    EXPECT_TRUE(Plug({bitmap ? Interface{0, 0, 32, Keyboard(0, false)} : kBootKeyboard}));
+    Report(bitmap, kShift, kQ);
+    const u32 gen = g_devices[0].device_gen;
+    g_keys.clear();
+    if (stuck)
+        g_devices[0].op_inflight = 1;
+    (void)XhciPortDetach(0, kPort);
+    (void)XhciPortDetach(0, kPort);
+    u32 releases = 0;
+    for (const KeyEvent& ev : g_keys)
+    {
+        EXPECT_TRUE(ev.code == 0 || (ev.code == u16('Q') && ev.is_release));
+        releases += ev.code == u16('Q') ? 1 : 0;
+    }
+    EXPECT_EQ(releases, 1u);
+    EXPECT_TRUE(!g_keys.empty() && g_keys.back().modifiers == 0);
+    EXPECT_FALSE(HidConsumerClaim(g_devices[0], gen)); // a late report is not taken
+}
 } // namespace
 
 int main()
@@ -824,5 +848,8 @@ int main()
     ATimeoutIsRecovered();
     AnUnpluggedDeviceEndsTheWait();
     AReleaseNamesThePressedCode();
+    AnUnpluggedKeyboardLetsGoOfItsKeysOnce(/*bitmap=*/false, /*stuck=*/false);
+    AnUnpluggedKeyboardLetsGoOfItsKeysOnce(/*bitmap=*/true, /*stuck=*/false);
+    AnUnpluggedKeyboardLetsGoOfItsKeysOnce(/*bitmap=*/false, /*stuck=*/true); // last: the record stays quarantined
     return duetos_host_test::finish_main("xhci_keyboard_ep0");
 }

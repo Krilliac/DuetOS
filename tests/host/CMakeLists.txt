@@ -13107,3 +13107,10 @@ target_sources(
             "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
 )
 host_kernel_function(hid_nkro_prompt drivers/usb/xhci_input.cpp "void HidKeyboardReportInject" hnp_report_inject)
+
+# A virtio keyboard that goes away with keys down.
+add_host_test(virtio_input_unplug)
+target_compile_definitions(test_virtio_input_unplug PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(virtio_input_unplug drivers/virtio/virtio_input.cpp "u8 ModMask" viu_mod_mask)
+host_kernel_function_optional(virtio_input_unplug drivers/virtio/virtio_input.cpp "void ReleaseHeldInput" viu_release_held)
+host_kernel_function(virtio_input_unplug drivers/virtio/virtio_input.cpp "void VirtioInputQuiesceSlot" viu_quiesce_slot)
