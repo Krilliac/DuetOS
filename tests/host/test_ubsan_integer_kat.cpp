@@ -8,10 +8,12 @@
 //     expansion, and the Bluetooth P-256 code, which has no self-test;
 //   - NewestRange and the option writer in kernel/net/tcp_segment.cpp;
 //   - CheckRunNotFree in kernel/mm/frame_allocator.cpp, which every frame free runs;
+//   - the OCSP request and response code of kernel/net/x509_verify.cpp and ConstTimeByteEqMask, which no self-test
+//     reaches;
 //   - kernel/sched/sched_load_policy.h and the bucket hash of kernel/drivers/video/glyph_cache.cpp.
-// Not covered: the self-tests of the protocol code around these primitives (kernel/net/tls_socket.cpp,
-// kernel/net/wireless/{eapol,fourway,wnetif}.cpp, kernel/security/auth.cpp), which need sockets, a driver or the
-// account store.
+// Not covered: the self-tests of the protocol code around these primitives, for example those of
+// kernel/net/{tls_socket,wireguard,smb2}.cpp, kernel/net/wireless/{eapol,fourway,wnetif}.cpp and
+// kernel/security/auth.cpp. For those only the sanitizer boot shows a missing mark.
 // Each check runs in its own child process, so that one report does not hide the next. Clang only.
 
 #include <cstdio>
@@ -20,6 +22,7 @@
 
 #include "crypto_host_shims.h"
 #include "host_test_helper.h"
+#include "tls_revocation_fixtures.h"
 
 #include "core/panic.h"
 #include "crypto/aes.h"
@@ -41,6 +44,7 @@
 #include "crypto/sha256.h"
 #include "crypto/sha384.h"
 #include "crypto/sha512.h"
+#include "crypto/wipe.h"
 #include "crypto/x509.h"
 #include "drivers/tpm/tpm_crb_fde.h"
 #include "drivers/video/glyph_cache.h"
@@ -351,6 +355,42 @@ void TestSmpP256()
           });
 }
 
+// OCSP names the issuer by a SHA-1 that x509_verify.cpp keeps to itself, so no self-test above reaches it.
+void TestOcsp()
+{
+    using namespace tls_revocation_fixtures;
+    constexpr u64 now = kFixtureEpoch + 3600;
+    Check("ocsp request",
+          []
+          {
+              u8 out[sizeof(k_req_ec_leaf_sha1)];
+              const u32 n = net::x509::BuildOcspRequest(k_ec_leaf, sizeof(k_ec_leaf), k_ec_ca, sizeof(k_ec_ca),
+                                                        nullptr, 0, out, sizeof(out));
+              return n == sizeof(out) && std::memcmp(out, k_req_ec_leaf_sha1, n) == 0;
+          });
+    Check("ocsp response",
+          []
+          {
+              return net::x509::VerifyOcspResponse(k_ec_leaf, sizeof(k_ec_leaf), k_ec_ca, sizeof(k_ec_ca),
+                                                   k_resp_good_ca, sizeof(k_resp_good_ca),
+                                                   now) == net::x509::RevocationStatus::Good;
+          });
+}
+
+// The mask for equal bytes is all ones, which is also what a wrapping subtraction would give.
+void TestByteEqMask()
+{
+    Check("const-time byte eq",
+          []
+          {
+              for (u32 a = 0; a < 256; ++a)
+                  for (u32 b = 0; b < 256; ++b)
+                      if (crypto::ConstTimeByteEqMask(static_cast<u8>(a), static_cast<u8>(b)) != (a == b ? 0xFFu : 0u))
+                          return false;
+              return true;
+          });
+}
+
 void TestNewestRange()
 {
     using net::tcp::internal::NewestRange;
@@ -510,6 +550,8 @@ int main()
     TestCryptoSelfTests();
     TestLongInputs();
     TestSmpP256();
+    TestOcsp();
+    TestByteEqMask();
     TestNewestRange();
     TestSackOption();
     TestSackOptionLimits();
