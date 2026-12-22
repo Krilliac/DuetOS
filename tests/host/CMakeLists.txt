@@ -11675,3 +11675,16 @@ if(NOT MSVC)
 endif()
 target_link_libraries(test_broker_prompt_gate PRIVATE Threads::Threads)
 fuvm_extract_span(broker_prompt_gate security/broker.cpp "BrokerPromptHook g_prompt_hook = nullptr;" "return LocalAdminResult::BadPassword;\n}" bpg_broker_requests)
+
+# d-security: the image guard's import check judges the import directory of
+# the whole file, also when only a header prefix is in memory.
+add_host_test(guard_pe_imports)
+target_compile_definitions(test_guard_pe_imports PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_guard_pe_imports PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-function)
+endif()
+fuvm_extract_span(guard_pe_imports security/guard.cpp "constexpr const char* kSuspiciousApis[] = {" "constexpr u32 kSuspiciousApiCount = sizeof(kSuspiciousApis) / sizeof(kSuspiciousApis[0]);" gpi_apis)
+host_kernel_function(guard_pe_imports security/guard.cpp "bool BytesContain" gpi_bytes_contain)
+host_kernel_function(guard_pe_imports security/guard.cpp "void AppendFinding" gpi_append_finding)
+host_kernel_function(guard_pe_imports security/guard.cpp "Verdict CheckPeImports" gpi_check_pe_imports)
+host_kernel_function_optional(guard_pe_imports security/guard.cpp "void GuardSummarizePeImports" gpi_summarize)
