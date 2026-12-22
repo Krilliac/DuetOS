@@ -402,7 +402,7 @@ i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool, u8* st)
 
 namespace
 {
-// Runs first: on the old table the 64 made-up names left no room for anyone.
+// Runs late: on the old table the 64 made-up names left no room for anyone.
 void TestMissingFilesTakeNoSpace()
 {
     Reset();
@@ -525,10 +525,10 @@ void TestFlagsSizesAndErrors()
 
 int main()
 {
-    TestMissingFilesTakeNoSpace();
     TestSandboxesDoNotShare();
     TestOneFileManySpellings();
     TestANewFileStartsClean();
+    TestMissingFilesTakeNoSpace();
     TestFlagsSizesAndErrors();
     return duetos_host_test::finish_main("linux_xattr_identity");
 }
