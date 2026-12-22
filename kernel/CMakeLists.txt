@@ -1761,6 +1761,7 @@ duetos_embed_blob(generated_pe32_cxxeh_pe.h
     EXTRA_DEPS
         "${CMAKE_CURRENT_BINARY_DIR}/generated_kernel32_32_dll.h"
         "${CMAKE_CURRENT_BINARY_DIR}/generated_vcruntime140_32_dll.h"
+        "${CMAKE_SOURCE_DIR}/userland/apps/pe32_cxxeh/msvcrt_x86.def"
     COMMENT "Compiling + embedding pe32_cxxeh.exe (i386 C++ throw/catch)")
 
 duetos_embed_blob(generated_dbghelp_dll.h
