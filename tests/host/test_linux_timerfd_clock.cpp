@@ -298,8 +298,9 @@ void TestPeriodsFollowTheClock()
     }
 }
 
-// timerfd_gettime on a periodic timer that has expired and was not read: the
-// time to the next expiry, not 0, which means "disarmed".
+// timerfd_gettime, and the old value of timerfd_settime, on a periodic timer
+// that has expired and was not read: the time to the next expiry, not 0, which
+// means "disarmed" to a program that puts the old value back later.
 void TestTimeLeftAfterAnExpiry()
 {
     for (const u64 flags : {u64{0}, kAbstime})
@@ -314,7 +315,35 @@ void TestTimeLeftAfterAnExpiry()
         u64 count = 0;
         EXPECT_EQ(Read(fd, &count), 8); // still there to read
         EXPECT_EQ(count, 1u);
+
+        EXPECT_EQ(Arm(fd, flags, flags != 0 ? kMono : 0, flags != 0 ? 60'000'000 : 20'000'000, 50'000'000), 0);
+        PassTicks(4);
+        li::Itimerspec old{};
+        li::Itimerspec next{0, 0, 7, 0};
+        EXPECT_EQ(li::DoTimerfdSettime(static_cast<u64>(fd), 0, User(&next), User(&old)), 0);
+        EXPECT_EQ(old.it_value_sec, 0);
+        EXPECT_EQ(old.it_value_nsec, 30'000'000);
+        EXPECT_EQ(old.it_interval_nsec, 50'000'000);
+        EXPECT_EQ(Read(fd, &count), li::kEAGAIN); // the new time starts afresh
+        EXPECT_EQ(DueTick(fd), g_now_tick + 700);
     }
+}
+
+// The old timer comes due while timerfd_settime reads the clock for the new
+// time: still not 0.
+void TestOldValueWhenTheTickComesMeanwhile()
+{
+    Reset();
+    const i32 fd = Create(kMonotonic);
+    EXPECT_EQ(Arm(fd, kAbstime, kMono, 20'000'000, 50'000'000), 0);
+    PassTicks(1);
+    g_after_clock_read = [] { PassTicks(2); };
+    li::Itimerspec old{};
+    li::Itimerspec next{0, 0, kMono + 7, 0};
+    EXPECT_EQ(li::DoTimerfdSettime(static_cast<u64>(fd), kAbstime, User(&next), User(&old)), 0);
+    EXPECT_TRUE(g_after_clock_read == nullptr);
+    EXPECT_TRUE(old.it_value_nsec > 0);
+    EXPECT_EQ(old.it_interval_nsec, 50'000'000);
 }
 
 // Without a TSC the wall clock has whole seconds. A timer that finds its clock
@@ -333,6 +362,47 @@ void TestWholeSecondClock()
     EXPECT_TRUE(g_realtime_ns < target + 110'000'000);
 }
 
+void StepWallClock(i64 by_ns)
+{
+    g_realtime_ns += static_cast<u64>(by_ns);
+    ClockWasSet();
+}
+
+// Ticks and clock drift apart, nobody looks at the timer, and the clock is set
+// back. Whether the timer was reached is up to the clock, not to the ticks.
+void TestClockSetBackAfterDrift()
+{
+    // 1000 ppm slow: the tick has come, the clock is 3.6 s short of the time.
+    Reset();
+    const i32 slow = Create(kRealtime);
+    const u64 slow_target = Now(kRealtime) + 3600 * static_cast<u64>(kSec);
+    EXPECT_EQ(ArmAt(slow, slow_target), 0);
+    PassTicks(360'005);
+    g_realtime_ns -= 3'600'000'000;
+    StepWallClock(-1'000'000);
+    u64 count = 0;
+    EXPECT_EQ(Read(slow, &count), li::kEAGAIN);
+    PassTicks(300);
+    EXPECT_EQ(Read(slow, &count), li::kEAGAIN);
+    PassTicks(100);
+    EXPECT_TRUE(Now(kRealtime) >= slow_target);
+    EXPECT_EQ(Read(slow, &count), 8);
+    EXPECT_EQ(count, 1u);
+
+    // Fast: the clock passed three periods before the first tick came.
+    Reset();
+    const i32 fast = Create(kRealtime);
+    EXPECT_EQ(ArmAt(fast, Now(kRealtime) + 3600 * static_cast<u64>(kSec), 500'000'000), 0);
+    PassTicks(359'700);
+    g_realtime_ns += 4'100'000'000;
+    const u64 sequence = g_poll_sequence;
+    StepWallClock(-100 * kSec);
+    EXPECT_TRUE(g_poll_sequence != sequence); // it is readable now
+    EXPECT_EQ(Read(fast, &count), 8);
+    EXPECT_EQ(count, 3u);
+    EXPECT_EQ(DueTick(fast), g_now_tick + 10'040);
+}
+
 // The clock is set back just before, and just after, a timer nobody looked at
 // was reached.
 void TestClockSetBackAroundTheTime()
@@ -342,8 +412,7 @@ void TestClockSetBackAroundTheTime()
     const i32 before = Create(kRealtime);
     EXPECT_EQ(ArmAt(before, Now(kRealtime) + 5'000'000), 0);
     PassTicks(1);
-    g_realtime_ns -= 100 * static_cast<u64>(kSec);
-    ClockWasSet();
+    StepWallClock(-100 * kSec);
     u64 count = 0;
     EXPECT_EQ(Read(before, &count), li::kEAGAIN);
     EXPECT_EQ(DueTick(before), 1001u + 10'001u);
@@ -351,8 +420,7 @@ void TestClockSetBackAroundTheTime()
     const i32 after = Create(kRealtime);
     EXPECT_EQ(ArmAt(after, Now(kRealtime) + 5'000'000), 0);
     PassTicks(3);
-    g_realtime_ns -= 100 * static_cast<u64>(kSec);
-    ClockWasSet();
+    StepWallClock(-100 * kSec);
     EXPECT_EQ(Read(after, &count), 8);
     EXPECT_EQ(count, 1u);
     EXPECT_EQ(DueTick(after), 0u);
@@ -372,7 +440,9 @@ int main()
     TestNeverBeforeTheClockGetsThere();
     TestPeriodsFollowTheClock();
     TestTimeLeftAfterAnExpiry();
+    TestOldValueWhenTheTickComesMeanwhile();
     TestWholeSecondClock();
+    TestClockSetBackAfterDrift();
     TestClockSetBackAroundTheTime();
     return duetos_host_test::finish_main("linux_timerfd_clock");
 }
