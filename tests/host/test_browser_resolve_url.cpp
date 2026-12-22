@@ -81,6 +81,10 @@ void NoticeSet(const char* msg)
 {
     g_status = msg;
 }
+void SetMode(Mode next)
+{
+    g_state.mode = next;
+}
 void StartFetchFromPage(const char* url, const char*)
 {
     ++g_starts;

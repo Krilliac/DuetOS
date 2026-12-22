@@ -40,6 +40,14 @@ int BrowserCertVerify()
 {
     return 1;
 }
+int BrowserFetchInterrupted()
+{
+    return 0;
+}
+int BrowserFetchIdleTicks()
+{
+    return 0;
+}
 
 #include "browser_tls_install.inc"
 
