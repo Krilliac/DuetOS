@@ -11809,3 +11809,21 @@ if(NOT MSVC)
     target_compile_options(test_shadow_no_gap PRIVATE
         -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
 endif()
+
+# g-svga2: VMware SVGA II display driver through GpuInit, the modeset
+# coordinator, the present hook and DPMS, against a register + FIFO model.
+if(NOT MSVC)
+    add_host_test(svga2_display)
+    target_compile_definitions(test_svga2_display PRIVATE DUETOS_HOST_TEST=1 DUETOS_HOST_TEST_SVGA2=1)
+    target_sources(
+        test_svga2_display
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/gpu.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/modeset.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_power.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/dpms.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/gpu_domain.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_connector.cpp"
+    )
+    target_link_libraries(test_svga2_display PRIVATE Threads::Threads)
+endif()

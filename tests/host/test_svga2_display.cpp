@@ -1,0 +1,945 @@
+// tests/host/test_svga2_display.cpp
+//
+// VMware SVGA II (PCI 15AD:0405: VMware Workstation / ESXi, VirtualBox with
+// VMSVGA, QEMU -vga vmware) driven through the kernel's public entry points:
+// GpuInit probes it, DisplaySetModeDetailed switches it, the compositor's
+// present hook feeds its command FIFO, DPMS blanks it.
+//
+// The device model below follows VMware's published interface description
+// (SVGA Device Developer Kit: svga_interface.txt, svga_reg.h) and spells the
+// register numbers out itself, so a wrong constant in the driver fails here.
+//
+// Linked production kernel TUs: drivers/gpu/{gpu,modeset,svga2,display_power,
+// dpms,gpu_domain,display_connector}.cpp
+
+#include "host_test_helper.h"
+
+#include "arch/x86_64/hypervisor.h"
+#include "arch/x86_64/serial.h"
+#include "core/init.h"
+#include "crypto_host_shims.h"
+#include "drivers/gpu/amd_gpu.h"
+#include "drivers/gpu/bochs_vbe.h"
+#include "drivers/gpu/display_power.h"
+#include "drivers/gpu/dpms.h"
+#include "drivers/gpu/gpu.h"
+#include "drivers/gpu/gpu_domain.h"
+#include "drivers/gpu/intel_gpu.h"
+#include "drivers/gpu/modeset.h"
+#include "drivers/gpu/nvidia_gpu.h"
+#include "drivers/gpu/virtio_gpu.h"
+#include "drivers/pci/pci.h"
+#include "drivers/video/framebuffer.h"
+#include "loader/firmware_loader.h"
+#include "log/klog.h"
+#include "mm/paging.h"
+
+#include <array>
+#include <string>
+#include <utility>
+#include <vector>
+
+using duetos::i32;
+using duetos::u16;
+using duetos::u32;
+using duetos::u64;
+using duetos::u8;
+namespace gpu = duetos::drivers::gpu;
+namespace video = duetos::drivers::video;
+namespace pci = duetos::drivers::pci;
+
+namespace
+{
+
+constexpr u16 kPortBase = 0xC040;
+constexpr u64 kVramPhys = 0xE8000000ull;
+constexpr u64 kFifoPhys = 0xFE000000ull;
+constexpr u32 kIdMagic = 0x90000000u;
+
+enum Reg : u32
+{
+    kId = 0,
+    kEnable = 1,
+    kWidth = 2,
+    kHeight = 3,
+    kMaxWidth = 4,
+    kMaxHeight = 5,
+    kDepth = 6,
+    kBpp = 7,
+    kRedMask = 9,
+    kGreenMask = 10,
+    kBlueMask = 11,
+    kPitch = 12,
+    kFbOffset = 14,
+    kVramSize = 15,
+    kFbSize = 16,
+    kCaps = 17,
+    kMemSize = 19,
+    kConfigDone = 20,
+    kSync = 21,
+    kBusy = 22,
+    kMemRegs = 30,
+};
+
+struct Update
+{
+    u32 x, y, w, h;
+    bool operator==(const Update&) const = default;
+};
+
+struct FakeSvga
+{
+    // Knobs.
+    bool ports_dead = false; // I/O decode off: every read floats high
+    u32 newest_id = kIdMagic | 2u;
+    u32 max_w = 2368u, max_h = 1770u;
+    u32 vram = 16u * 1024u * 1024u;
+    u32 fifo_bytes = 64u * 1024u;
+    u32 mem_regs = 291u;
+    u32 caps = 0u;
+    u32 pitch_pad = 0u; // extra bytes per scanline
+    u32 fb_offset = 0u;
+    u32 red_mask = 0x00FF0000u;
+    bool host_stuck = false; // SYNC / BUSY process nothing
+    i32 stuck_width = -1;    // the device answers this width whatever was written
+
+    // State.
+    u32 index = 0u;
+    u32 id = kIdMagic; // power-on: version 0, which has no FIFO
+    u32 width = 1280u, height = 800u, bpp = 32u;
+    u32 enable = 0u, config = 0u;
+    std::vector<u32> fifo = std::vector<u32>(16u * 1024u, 0xA5A5A5A5u);
+    std::vector<Update> updates;
+    std::vector<std::pair<u32, u32>> writes;
+    u32 syncs = 0u;
+    bool bad_fifo = false;
+    bool bad_command = false;
+
+    void Process()
+    {
+        if (host_stuck || enable == 0u || config == 0u)
+            return;
+        const u32 min = fifo[0], max = fifo[1], next = fifo[2];
+        if (min < 16u || (min | max | next | fifo[3]) % 4u != 0u || max > fifo_bytes || max < min + 10u * 1024u ||
+            next < min || next >= max || fifo[3] < min || fifo[3] >= max)
+        {
+            bad_fifo = true;
+            return;
+        }
+        u32 stop = fifo[3];
+        const auto pending = [&] { return ((next >= stop) ? next - stop : (max - min) - (stop - next)) / 4u; };
+        const auto take = [&]
+        {
+            const u32 v = fifo[stop / 4u];
+            stop += 4u;
+            if (stop == max)
+                stop = min;
+            return v;
+        };
+        while (pending() != 0u)
+        {
+            if (fifo[stop / 4u] != 1u) // SVGA_CMD_UPDATE is the only command this driver has
+            {
+                bad_command = true;
+                return;
+            }
+            if (pending() < 5u)
+                return; // not complete yet
+            (void)take();
+            Update u{};
+            u.x = take();
+            u.y = take();
+            u.w = take();
+            u.h = take();
+            updates.push_back(u);
+            fifo[3] = stop;
+        }
+    }
+
+    u32 Read()
+    {
+        if (ports_dead)
+            return 0xFFFFFFFFu;
+        const u32 pitch = width * 4u + pitch_pad;
+        switch (index)
+        {
+        case kId:
+            return id;
+        case kEnable:
+            return enable;
+        case kWidth:
+            return stuck_width >= 0 ? static_cast<u32>(stuck_width) : width;
+        case kHeight:
+            return height;
+        case kMaxWidth:
+            return max_w;
+        case kMaxHeight:
+            return max_h;
+        case kDepth:
+            return 24u;
+        case kBpp:
+            return bpp;
+        case kRedMask:
+            return red_mask;
+        case kGreenMask:
+            return 0x0000FF00u;
+        case kBlueMask:
+            return 0x000000FFu;
+        case kPitch:
+            return pitch;
+        case kFbOffset:
+            return fb_offset;
+        case kVramSize:
+            return vram;
+        case kFbSize:
+            return vram;
+        case kCaps:
+            return caps;
+        case kMemSize:
+            return id >= (kIdMagic | 1u) ? fifo_bytes : 0u;
+        case kConfigDone:
+            return config;
+        case kBusy:
+            Process();
+            return host_stuck ? 1u : 0u;
+        case kMemRegs:
+            return mem_regs;
+        default:
+            return 0u;
+        }
+    }
+
+    void Write(u32 v)
+    {
+        writes.emplace_back(index, v);
+        switch (index)
+        {
+        case kId:
+            if (v >= kIdMagic && v <= newest_id)
+                id = v;
+            break;
+        case kEnable:
+            enable = v;
+            break;
+        case kWidth:
+            if (v <= max_w)
+                width = v;
+            break;
+        case kHeight:
+            if (v <= max_h)
+                height = v;
+            break;
+        case kBpp:
+            bpp = v;
+            break;
+        case kConfigDone:
+            config = v;
+            break;
+        case kSync:
+            ++syncs;
+            Process();
+            break;
+        default:
+            break;
+        }
+    }
+
+    // Last value written to `reg` since the log was cleared, or -1.
+    long long Last(u32 reg) const
+    {
+        long long v = -1;
+        for (const auto& w : writes)
+            if (w.first == reg)
+                v = w.second;
+        return v;
+    }
+};
+
+struct World
+{
+    FakeSvga dev;
+    u16 vendor = 0x15ADu;
+    u16 device = 0x0405u;
+    u64 vram_bar = 16ull * 1024ull * 1024ull;
+    u64 fifo_bar = 64ull * 1024ull;
+    bool io_bar0 = true;
+    u16 pci_command = 0x0007u;
+
+    video::FramebufferInfo fb{};
+    bool fb_available = true;
+    video::FramebufferPresentFn hook = nullptr;
+    u32 rebinds = 0u;
+    u32 fail_rebinds = 0u; // the next N rebinds fail
+    u32 drops = 0u;
+    std::vector<u32> port_ios; // every port touched
+};
+
+World g_w;
+
+void Reset()
+{
+    // The previous case's driver state goes through the real shutdown path.
+    EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::On));
+    EXPECT_TRUE(gpu::GpuShutdown().has_value());
+    gpu::DisplayResetTopology();
+    gpu::SetSafeMode(false);
+    g_w = World{};
+    g_w.fb.phys = kVramPhys;
+    g_w.fb.width = 1280u;
+    g_w.fb.height = 800u;
+    g_w.fb.pitch = 1280u * 4u;
+    g_w.fb.bpp = 32u;
+    g_crypto_serial.clear();
+}
+
+void Present(u32 x, u32 y, u32 w, u32 h)
+{
+    EXPECT_TRUE(g_w.hook != nullptr);
+    if (g_w.hook == nullptr)
+        return;
+    video::DamageRect r{};
+    r.x = x;
+    r.y = y;
+    r.w = w;
+    r.h = h;
+    r.valid = true;
+    g_w.hook(r);
+}
+
+// Bring the device up and let the host drain what bring-up queued.
+void Boot()
+{
+    gpu::GpuInit();
+    g_w.dev.Process();
+    g_w.dev.updates.clear();
+    g_w.dev.writes.clear();
+    g_w.dev.syncs = 0u;
+}
+
+void TestProbeNegotiatesAndTakesTheDisplay()
+{
+    Reset();
+    EXPECT_FALSE(gpu::DisplayModesetAvailable());
+    gpu::GpuInit();
+    EXPECT_EQ(g_w.dev.id, kIdMagic | 2u);
+    EXPECT_TRUE(gpu::DisplayModesetAvailable());
+    // The live geometry stays: the compositor's buffers have its size.
+    EXPECT_EQ(g_w.dev.width, 1280u);
+    EXPECT_EQ(g_w.dev.height, 800u);
+    EXPECT_EQ(g_w.dev.bpp, 32u);
+    EXPECT_EQ(g_w.dev.enable, 1u);
+    EXPECT_EQ(g_w.dev.config, 1u);
+    EXPECT_EQ(g_w.fb.width, 1280u);
+    EXPECT_EQ(g_w.fb.height, 800u);
+    EXPECT_TRUE(g_w.hook != nullptr);
+    EXPECT_FALSE(g_w.dev.bad_fifo);
+    // The desktop drawn before the switch is on screen.
+    EXPECT_FALSE(g_w.dev.updates.empty());
+    if (!g_w.dev.updates.empty())
+        EXPECT_TRUE((g_w.dev.updates.back() == Update{0u, 0u, 1280u, 800u}));
+}
+
+void TestSetModeProgramsAndRebinds()
+{
+    Reset();
+    g_w.dev.pitch_pad = 256u;
+    Boot();
+    // Bring-up already follows the pitch the device reports.
+    EXPECT_EQ(g_w.fb.pitch, 1280u * 4u + 256u);
+
+    EXPECT_TRUE(gpu::DisplaySetModeDetailed(1280u, 720u) == gpu::DisplaySetModeResult::kApplied);
+    EXPECT_EQ(g_w.dev.Last(kWidth), 1280);
+    EXPECT_EQ(g_w.dev.Last(kHeight), 720);
+    EXPECT_EQ(g_w.dev.Last(kBpp), 32);
+    EXPECT_EQ(g_w.dev.Last(kEnable), 1);
+    EXPECT_EQ(g_w.fb.phys, kVramPhys);
+    EXPECT_EQ(g_w.fb.width, 1280u);
+    EXPECT_EQ(g_w.fb.height, 720u);
+    EXPECT_EQ(g_w.fb.pitch, 1280u * 4u + 256u);
+    EXPECT_EQ(g_w.fb.bpp, 32u);
+    EXPECT_EQ(g_w.drops, 1u); // compose buffers had the old size
+
+    // The connector the UI lists shows the new mode.
+    gpu::DisplayConnectorTiming active{};
+    EXPECT_TRUE(gpu::DisplayConnectorModeInfo(gpu::DisplayPrimaryConnectorIndex(), &active, nullptr));
+    EXPECT_EQ(static_cast<u32>(active.width), 1280u);
+    EXPECT_EQ(static_cast<u32>(active.height), 720u);
+
+    // Asking for the live mode programs nothing.
+    g_w.dev.writes.clear();
+    EXPECT_TRUE(gpu::DisplaySetModeDetailed(1280u, 720u) == gpu::DisplaySetModeResult::kApplied);
+    EXPECT_EQ(g_w.dev.Last(kWidth), -1);
+}
+
+void TestFramebufferOffsetIsFollowed()
+{
+    Reset();
+    g_w.dev.fb_offset = 4096u;
+    Boot();
+    EXPECT_EQ(g_w.fb.phys, kVramPhys + 4096u);
+}
+
+void TestPresentQueuesOneUpdatePerRect()
+{
+    Reset();
+    Boot();
+    Present(0u, 0u, 100u, 20u);
+    Present(300u, 40u, 8u, 8u);
+    Present(1200u, 780u, 80u, 20u);
+    // A clean frame has no damage and queues nothing.
+    if (g_w.hook != nullptr)
+        g_w.hook(video::DamageRect{});
+    // Read what lies in the FIFO, before the host has taken any of it.
+    EXPECT_TRUE(g_w.dev.updates.empty());
+    g_w.dev.Process();
+    EXPECT_EQ(g_w.dev.updates.size(), size_t(3));
+    if (g_w.dev.updates.size() == 3u)
+    {
+        EXPECT_TRUE((g_w.dev.updates[0] == Update{0u, 0u, 100u, 20u}));
+        EXPECT_TRUE((g_w.dev.updates[1] == Update{300u, 40u, 8u, 8u}));
+        EXPECT_TRUE((g_w.dev.updates[2] == Update{1200u, 780u, 80u, 20u}));
+    }
+    // A host without the extended FIFO polls it; no register access needed.
+    EXPECT_EQ(g_w.dev.syncs, 0u);
+    EXPECT_FALSE(g_w.dev.bad_command);
+
+    // A rect past the edge never reaches the device as such.
+    g_w.dev.updates.clear();
+    Present(1270u, 790u, 50u, 50u);
+    Present(1280u, 0u, 5u, 5u);
+    g_w.dev.Process();
+    EXPECT_EQ(g_w.dev.updates.size(), size_t(1));
+    if (!g_w.dev.updates.empty())
+        EXPECT_TRUE((g_w.dev.updates[0] == Update{1270u, 790u, 10u, 10u}));
+}
+
+// SVGA_CAP_EXTENDED_FIFO: the host sleeps until SYNC, and SVGA_FIFO_BUSY
+// (FIFO register 290) says whether it is awake already.
+void TestExtendedFifoRingsTheHostOnce()
+{
+    Reset();
+    g_w.dev.caps = 0x00008000u;
+    Boot();
+    g_w.dev.host_stuck = true; // awake but slow: takes nothing while we queue
+    g_w.dev.fifo[290] = 0u;
+    Present(0u, 0u, 10u, 10u);
+    EXPECT_EQ(g_w.dev.syncs, 1u);
+    Present(20u, 0u, 10u, 10u);
+    Present(40u, 0u, 10u, 10u);
+    EXPECT_EQ(g_w.dev.syncs, 1u); // still busy: it will see them
+    g_w.dev.fifo[290] = 0u;       // the host went back to sleep
+    Present(60u, 0u, 10u, 10u);
+    EXPECT_EQ(g_w.dev.syncs, 2u);
+}
+
+void TestFifoWrapsAndFillsWithoutLoss()
+{
+    Reset();
+    Boot();
+    // Far more than the FIFO holds, with a host that only works when asked.
+    constexpr u32 kPresents = 20000u;
+    for (u32 i = 0u; i < kPresents; ++i)
+        Present(i % 1280u, i % 800u, 1u, 1u);
+    g_w.dev.Process();
+    EXPECT_FALSE(g_w.dev.bad_fifo);
+    EXPECT_FALSE(g_w.dev.bad_command);
+    EXPECT_EQ(g_w.dev.updates.size(), size_t(kPresents));
+    bool in_order = true;
+    for (u32 i = 0u; i < g_w.dev.updates.size() && i < kPresents; ++i)
+        in_order = in_order && g_w.dev.updates[i] == Update{i % 1280u, i % 800u, 1u, 1u};
+    EXPECT_TRUE(in_order);
+}
+
+// A host that stops reading: presents return, and once it reads again the
+// whole screen is sent, so nothing that was dropped stays stale.
+void TestStuckHostIsBoundedAndRepaired()
+{
+    Reset();
+    Boot();
+    g_w.dev.host_stuck = true;
+    for (u32 i = 0u; i < 5000u; ++i)
+        Present(i % 1000u, 0u, 1u, 1u);
+    g_w.dev.host_stuck = false;
+    g_w.dev.Process();
+    EXPECT_TRUE(g_w.dev.updates.size() < 5000u); // some were dropped
+    g_w.dev.updates.clear();
+    Present(5u, 5u, 1u, 1u);
+    g_w.dev.Process();
+    bool full = false;
+    for (const Update& u : g_w.dev.updates)
+        full = full || u == Update{0u, 0u, 1280u, 800u};
+    EXPECT_TRUE(full);
+    EXPECT_FALSE(g_w.dev.bad_command);
+}
+
+// STOP is written by the device. A value outside the FIFO must not steer
+// where the driver writes.
+void TestCorruptStopIsRepaired()
+{
+    for (const u32 bad : {0u, 3u, 0x00010000u, 0xFFFFFFFCu, 1165u})
+    {
+        Reset();
+        Boot();
+        g_w.dev.fifo[3] = bad;
+        Present(1u, 2u, 3u, 4u);
+        EXPECT_TRUE(g_w.dev.config == 1u);
+        g_w.dev.Process();
+        EXPECT_FALSE(g_w.dev.bad_fifo);
+        EXPECT_FALSE(g_w.dev.updates.empty());
+    }
+}
+
+void TestRefusedDevicesKeepTheFirmwareFramebuffer()
+{
+    const auto refused = [](const char* what)
+    {
+        gpu::GpuInit();
+        const bool ok = !gpu::DisplayModesetAvailable() && g_w.hook == nullptr && g_w.rebinds == 0u &&
+                        g_w.dev.config == 0u && g_w.fb.phys != 0u &&
+                        gpu::DisplaySetModeDetailed(1024u, 768u) == gpu::DisplaySetModeResult::kFailed &&
+                        g_w.fb.width == 1280u;
+        if (!ok)
+            std::fprintf(stderr, "not refused cleanly: %s\n", what);
+        EXPECT_TRUE(ok);
+    };
+
+    Reset();
+    g_w.dev.ports_dead = true;
+    refused("ports read all ones");
+
+    Reset();
+    g_w.dev.newest_id = kIdMagic | 1u;
+    refused("no SVGA_ID_2");
+
+    Reset();
+    g_w.io_bar0 = false;
+    refused("BAR0 is not an I/O BAR");
+    EXPECT_TRUE(g_w.port_ios.empty());
+
+    Reset();
+    g_w.fb.phys = 0xD0000000ull;
+    refused("the framebuffer is on another card");
+    EXPECT_EQ(g_w.dev.enable, 0u);
+
+    Reset();
+    g_w.dev.fifo_bytes = 8u * 1024u;
+    refused("FIFO below the 10 KiB minimum");
+
+    Reset();
+    g_w.fifo_bar = 0u;
+    refused("no FIFO BAR");
+
+    Reset();
+    g_w.dev.fb_offset = 15u * 1024u * 1024u;
+    refused("mode leaves the VRAM BAR");
+    EXPECT_EQ(g_w.dev.enable, 0u); // back to what the firmware had
+
+    Reset();
+    g_w.dev.red_mask = 0x000000FFu;
+    refused("RGB order the framebuffer driver does not have");
+
+    Reset();
+    g_w.dev.stuck_width = 640;
+    refused("width did not take");
+
+    Reset();
+    gpu::SetSafeMode(true);
+    refused("nomodeset");
+    EXPECT_TRUE(g_w.port_ios.empty());
+}
+
+void TestOtherAdaptersNeverSeeThePorts()
+{
+    Reset();
+    g_w.vendor = 0x1234u;
+    g_w.device = 0x1111u;
+    gpu::GpuInit();
+    EXPECT_TRUE(g_w.port_ios.empty());
+    EXPECT_FALSE(gpu::DisplayModesetAvailable());
+
+    Reset();
+    g_w.device = 0x0406u; // SVGA3: no I/O ports
+    gpu::GpuInit();
+    EXPECT_TRUE(g_w.port_ios.empty());
+}
+
+void TestIoDecodeIsTurnedOn()
+{
+    Reset();
+    g_w.pci_command = 0x0002u;
+    Boot();
+    EXPECT_TRUE((g_w.pci_command & 0x0003u) == 0x0003u);
+    EXPECT_TRUE(gpu::DisplayModesetAvailable());
+}
+
+void TestSetModeRefusalsAndRollback()
+{
+    Reset();
+    Boot();
+    // Beyond the limits the device reported: nothing is programmed.
+    EXPECT_TRUE(gpu::DisplaySetModeDetailed(4096u, 768u) == gpu::DisplaySetModeResult::kFailed);
+    EXPECT_TRUE(gpu::DisplaySetModeDetailed(0u, 768u) == gpu::DisplaySetModeResult::kFailed);
+    EXPECT_EQ(g_w.dev.Last(kWidth), -1);
+
+    // The width register does not take the new value.
+    g_w.dev.stuck_width = 1280;
+    EXPECT_TRUE(gpu::DisplaySetModeDetailed(1024u, 768u) == gpu::DisplaySetModeResult::kRecoveredPrior);
+    EXPECT_EQ(g_w.dev.width, 1280u);
+    EXPECT_EQ(g_w.dev.height, 800u);
+    EXPECT_EQ(g_w.fb.width, 1280u);
+    EXPECT_EQ(g_w.fb.height, 800u);
+    g_w.dev.stuck_width = -1;
+
+    // The framebuffer cannot be re-bound: back to the old mode.
+    g_w.fail_rebinds = 1u;
+    EXPECT_TRUE(gpu::DisplaySetModeDetailed(1024u, 768u) == gpu::DisplaySetModeResult::kRecoveredPrior);
+    EXPECT_EQ(g_w.dev.width, 1280u);
+    EXPECT_EQ(g_w.dev.height, 800u);
+    EXPECT_EQ(g_w.fb.width, 1280u);
+
+    // Presents still work afterwards.
+    g_w.dev.updates.clear();
+    Present(1u, 1u, 2u, 2u);
+    g_w.dev.Process();
+    EXPECT_FALSE(g_w.dev.updates.empty());
+
+    // Too large for the memory behind the BAR.
+    Reset();
+    g_w.vram_bar = 8ull * 1024ull * 1024ull;
+    Boot();
+    EXPECT_TRUE(gpu::DisplaySetModeDetailed(1920u, 1080u) == gpu::DisplaySetModeResult::kApplied);
+    Reset();
+    g_w.vram_bar = 8ull * 1000ull * 1000ull;
+    Boot();
+    EXPECT_TRUE(gpu::DisplaySetModeDetailed(1920u, 1080u) == gpu::DisplaySetModeResult::kFailed);
+    EXPECT_EQ(g_w.fb.width, 1280u);
+}
+
+void TestDpms()
+{
+    Reset();
+    Boot();
+    EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::Off));
+    EXPECT_EQ(g_w.dev.enable, 0u);
+    Present(0u, 0u, 10u, 10u); // drawn while dark
+
+    // A mode switch in the dark must not light the screen, applied or not.
+    EXPECT_TRUE(gpu::DisplaySetModeDetailed(1024u, 768u) == gpu::DisplaySetModeResult::kApplied);
+    EXPECT_EQ(g_w.dev.enable, 0u);
+    g_w.fail_rebinds = 1u;
+    EXPECT_TRUE(gpu::DisplaySetModeDetailed(800u, 600u) == gpu::DisplaySetModeResult::kRecoveredPrior);
+    EXPECT_EQ(g_w.dev.enable, 0u);
+    EXPECT_TRUE(gpu::DpmsGet() == gpu::DpmsState::Off);
+
+    g_w.dev.updates.clear();
+    EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::On));
+    EXPECT_EQ(g_w.dev.enable, 1u);
+    EXPECT_EQ(g_w.dev.width, 1024u);
+    g_w.dev.Process();
+    EXPECT_FALSE(g_w.dev.updates.empty()); // the desktop is back without waiting for damage
+    if (!g_w.dev.updates.empty())
+        EXPECT_TRUE((g_w.dev.updates.back() == Update{0u, 0u, 1024u, 768u}));
+}
+
+void TestDriverRestarts()
+{
+    Reset();
+    Boot();
+    EXPECT_TRUE(gpu::DisplaySetModeDetailed(1024u, 768u) == gpu::DisplaySetModeResult::kApplied);
+
+    // drivers/gpu domain: between shutdown and init nothing drives the device.
+    EXPECT_TRUE(gpu::GpuShutdown().has_value());
+    EXPECT_FALSE(gpu::DisplayModesetAvailable());
+    g_w.dev.updates.clear();
+    if (g_w.hook != nullptr)
+        Present(0u, 0u, 4u, 4u);
+    g_w.dev.Process();
+    EXPECT_TRUE(g_w.dev.updates.empty());
+    const u32 rebinds = g_w.rebinds;
+    gpu::GpuInit();
+    EXPECT_TRUE(gpu::DisplayModesetAvailable());
+    EXPECT_EQ(g_w.dev.width, 1024u);
+    EXPECT_EQ(g_w.fb.width, 1024u);
+    EXPECT_EQ(g_w.rebinds, rebinds); // same surface: a live compose is not disturbed
+
+    // framebuffer domain: teardown drops the hook and the boot geometry comes
+    // back, while the device still shows 1024 x 768.
+    g_w.hook = nullptr;
+    g_w.fb.width = 1280u;
+    g_w.fb.height = 800u;
+    g_w.fb.pitch = 1280u * 4u;
+    EXPECT_TRUE(gpu::DisplayResyncFramebufferAfterRestart());
+    EXPECT_EQ(g_w.fb.width, 1024u);
+    EXPECT_EQ(g_w.fb.height, 768u);
+    EXPECT_EQ(g_w.fb.pitch, 1024u * 4u);
+    EXPECT_TRUE(g_w.hook != nullptr);
+}
+
+} // namespace
+
+// ---- Kernel services the linked TUs reference -------------------------------
+
+namespace duetos::arch
+{
+bool IsEmulator()
+{
+    return true;
+}
+SerialLineGuard::SerialLineGuard() : m_flags(0) {}
+SerialLineGuard::~SerialLineGuard() {}
+} // namespace duetos::arch
+
+namespace duetos::core
+{
+void Log(LogLevel, const char*, const char*, const char*, u32) {}
+void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
+void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
+void InitcallAutoRegister(Phase, const char*, InitcallFn) {}
+Result<FwBlob> FwLoad(const FwLoadRequest&)
+{
+    return Err{ErrorCode::NotFound};
+}
+void FwRelease(const FwBlob&) {}
+} // namespace duetos::core
+
+namespace duetos::mm
+{
+void* MapMmioShared(PhysAddr phys, u64 bytes)
+{
+    if (phys == kFifoPhys && bytes <= g_w.dev.fifo.size() * 4u)
+        return g_w.dev.fifo.data();
+    return nullptr;
+}
+} // namespace duetos::mm
+
+namespace duetos::drivers::pci
+{
+u64 PciDeviceCount()
+{
+    return 1u;
+}
+const Device& PciDevice(u64)
+{
+    static Device d{};
+    d = Device{};
+    d.addr.bus = 0;
+    d.addr.device = 2;
+    d.vendor_id = g_w.vendor;
+    d.device_id = g_w.device;
+    d.class_code = 0x03;
+    return d;
+}
+Bar PciReadBar(DeviceAddress, u8 index)
+{
+    Bar b{};
+    if (index == 0u)
+    {
+        b.address = g_w.io_bar0 ? u64{kPortBase} : 0xFD000000ull;
+        b.size = 16u;
+        b.is_io = g_w.io_bar0;
+    }
+    else if (index == 1u)
+    {
+        b.address = kVramPhys;
+        b.size = g_w.vram_bar;
+    }
+    else if (index == 2u && g_w.fifo_bar != 0u)
+    {
+        b.address = kFifoPhys;
+        b.size = g_w.fifo_bar;
+    }
+    return b;
+}
+u16 PciConfigRead16(DeviceAddress, u8 offset)
+{
+    return offset == 0x04u ? g_w.pci_command : u16{0};
+}
+void PciConfigWrite32(DeviceAddress, u8 offset, u32 value)
+{
+    if (offset == 0x04u)
+        g_w.pci_command = static_cast<u16>(value);
+}
+} // namespace duetos::drivers::pci
+
+namespace duetos::drivers::video
+{
+FramebufferInfo FramebufferGet()
+{
+    return g_w.fb;
+}
+bool FramebufferAvailable()
+{
+    return g_w.fb_available;
+}
+bool FramebufferComposeActive()
+{
+    return false;
+}
+bool FramebufferRebind(u64 phys, u32 width, u32 height, u32 pitch, u8 bpp)
+{
+    ++g_w.rebinds;
+    if (g_w.fail_rebinds != 0u)
+    {
+        --g_w.fail_rebinds;
+        return false;
+    }
+    g_w.fb.phys = phys;
+    g_w.fb.width = width;
+    g_w.fb.height = height;
+    g_w.fb.pitch = pitch;
+    g_w.fb.bpp = bpp;
+    return true;
+}
+bool FramebufferRebindExternal(void*, u64, u32, u32, u32, u8)
+{
+    return false;
+}
+bool FramebufferEnableWriteCombining()
+{
+    return true;
+}
+void FramebufferDropComposeBuffers()
+{
+    ++g_w.drops;
+}
+void FramebufferSetPresentHook(FramebufferPresentFn fn)
+{
+    g_w.hook = fn;
+}
+} // namespace duetos::drivers::video
+
+namespace duetos::drivers::gpu
+{
+// The driver's port I/O seam (svga2.cpp, DUETOS_HOST_TEST).
+u32 Svga2HostIn32(u16 port);
+void Svga2HostOut32(u16 port, u32 value);
+u32 Svga2HostIn32(u16 port)
+{
+    g_w.port_ios.push_back(port);
+    return port == kPortBase + 1u ? g_w.dev.Read() : 0xFFFFFFFFu;
+}
+void Svga2HostOut32(u16 port, u32 value)
+{
+    g_w.port_ios.push_back(port);
+    if (port == kPortBase)
+        g_w.dev.index = value;
+    else if (port == kPortBase + 1u)
+        g_w.dev.Write(value);
+}
+
+void VbeSelfTest() {}
+VbeCaps VbeQuery()
+{
+    return VbeCaps{};
+}
+bool VbeSetEnabled(bool)
+{
+    return false;
+}
+
+VirtioGpuLayout VirtioGpuProbe(u8, u8, u8)
+{
+    return VirtioGpuLayout{};
+}
+bool VirtioGpuBringUp()
+{
+    return false;
+}
+const VirtioDisplayInfo& VirtioGpuGetDisplayInfo()
+{
+    static const VirtioDisplayInfo kNone{};
+    return kNone;
+}
+bool VirtioGpuSetupScanout(u32, u32, bool)
+{
+    return false;
+}
+VirtioGpuRestoreResult VirtioGpuRestoreScanout(bool)
+{
+    return VirtioGpuRestoreResult::kNothingPreserved;
+}
+bool VirtioGpuResetScanout(u32, u32)
+{
+    return false;
+}
+const VirtioScanoutInfo& VirtioGpuScanoutInfo()
+{
+    static const VirtioScanoutInfo kNone{};
+    return kNone;
+}
+bool VirtioGpuScanoutSnapshot(VirtioScanoutInfo* out)
+{
+    *out = VirtioScanoutInfo{};
+    return true;
+}
+bool VirtioGpuFlushScanout(u32, u32, u32, u32)
+{
+    return false;
+}
+bool VirtioGpuShutdown()
+{
+    return true;
+}
+u32 VirtioGpuBoundMirrorMask()
+{
+    return 0u;
+}
+bool VirtioGpuScanoutUncertain()
+{
+    return false;
+}
+bool VirtioGpuSetScanoutEnabled(bool)
+{
+    return false;
+}
+bool VirtioGpuScanoutEnabled()
+{
+    return false;
+}
+
+namespace intel
+{
+void Probe(GpuInfo&) {}
+::duetos::core::Result<void> Bringup(GpuInfo&)
+{
+    return {};
+}
+} // namespace intel
+namespace nvidia
+{
+void Probe(GpuInfo&) {}
+::duetos::core::Result<void> Bringup(GpuInfo&)
+{
+    return {};
+}
+} // namespace nvidia
+namespace amd
+{
+void Probe(GpuInfo&) {}
+::duetos::core::Result<void> Bringup(GpuInfo&, const MmioOps*)
+{
+    return {};
+}
+} // namespace amd
+} // namespace duetos::drivers::gpu
+
+int main()
+{
+    gpu::DpmsInit();
+    gpu::DpmsRegisterBackendHook();
+    TestProbeNegotiatesAndTakesTheDisplay();
+    TestSetModeProgramsAndRebinds();
+    TestFramebufferOffsetIsFollowed();
+    TestPresentQueuesOneUpdatePerRect();
+    TestExtendedFifoRingsTheHostOnce();
+    TestFifoWrapsAndFillsWithoutLoss();
+    TestStuckHostIsBoundedAndRepaired();
+    TestCorruptStopIsRepaired();
+    TestRefusedDevicesKeepTheFirmwareFramebuffer();
+    TestOtherAdaptersNeverSeeThePorts();
+    TestIoDecodeIsTurnedOn();
+    TestSetModeRefusalsAndRollback();
+    TestDpms();
+    TestDriverRestarts();
+    return ::duetos_host_test::finish_main("svga2_display");
+}
