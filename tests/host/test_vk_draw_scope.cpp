@@ -938,8 +938,7 @@ void TestSubmitWorkIsBounded()
     {
         small.Upload(zero, sizeof(zero));
         EXPECT_TRUE(SubmitOne(env, 0,
-                              [&](gfx::VkCommandBuffer cb)
-                              {
+                              [&](gfx::VkCommandBuffer cb) {
                                   EXPECT_TRUE(gfx::VkCmdExecuteCommands(cb, 1u, &executed) == gfx::VkResult::Success);
                               }) == gfx::VkResult::Success);
         u32 v = 0;

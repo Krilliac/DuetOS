@@ -1182,8 +1182,8 @@ bool IntelBltColorFillVerified()
 
 bool IntelBltColorFill(const BltSurfaceDescriptor& surface, u32 x, u32 y, u32 width, u32 height, u32 argb)
 {
-    if (!g_blt_color_fill_verified || !FlagIsSet(g_brought_up) || g_intel_info == nullptr || g_rcs_ring.virt == nullptr ||
-        !GgttReady() || !IsBltSurfaceGeometryValid(surface.geometry) ||
+    if (!g_blt_color_fill_verified || !FlagIsSet(g_brought_up) || g_intel_info == nullptr ||
+        g_rcs_ring.virt == nullptr || !GgttReady() || !IsBltSurfaceGeometryValid(surface.geometry) ||
         !IsBltRectValid(surface.geometry, x, y, width, height) || !BltSurfacePhysicalRangeValid(surface))
     {
         return false;

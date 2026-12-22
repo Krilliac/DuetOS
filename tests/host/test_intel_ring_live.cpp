@@ -275,7 +275,7 @@ void TestForcewakeReleasedWhenTheRingIsGivenUp()
     ExpectRingGivenUp();
     // The fill may still land: its page must not go back to the allocator.
     EXPECT_EQ(intel::QuarantinedDmaCountForTest(), 1u);
-    EXPECT_EQ(g_dma.size(), 4u); // ring, GGTT filler page, store target, fill target
+    EXPECT_EQ(g_dma.size(), 4u);   // ring, GGTT filler page, store target, fill target
     intel::IntelRcsRingSelfTest(); // it reports, it does not start the ring again
     ExpectRingGivenUp();
 
