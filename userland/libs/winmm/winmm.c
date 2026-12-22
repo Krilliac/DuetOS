@@ -439,6 +439,7 @@ static UINT g_wavein_ch = 2u;
 static int g_wavein_open = 0;
 static int g_wavein_started = 0;
 
+#ifndef DUETOS_WINMM_HOST_TEST
 static long long winmm_audio_device_info(long long op)
 {
     long long rv;
@@ -449,6 +450,7 @@ static long long winmm_audio_device_info(long long op)
                      : "memory");
     return rv;
 }
+#endif /* !DUETOS_WINMM_HOST_TEST */
 
 /* SYS_AUDIO_WRITE: hand the kernel HDA backend a PCM buffer and let
  * it DMA + RUN the stream. Returns frames accepted (0 if no backend

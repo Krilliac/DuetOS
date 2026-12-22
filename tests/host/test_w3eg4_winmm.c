@@ -64,6 +64,12 @@ static unsigned int winmm_current_tid(void)
     return g_tid;
 }
 
+static long long winmm_audio_device_info(long long op)
+{
+    (void)op;
+    return 1; /* one output device */
+}
+
 #define DUETOS_WINMM_HOST_TEST 1
 #define __declspec(x)
 #include "../../userland/libs/winmm/winmm.c"
@@ -230,8 +236,27 @@ static void check_service_pass(void)
 }
 #endif
 
+/* waveOutOpen refuses a format the mixer cannot read, and a
+ * WAVE_FORMAT_QUERY open leaves the playing stream's format alone. */
+static void check_wave_open_formats(void)
+{
+    /* PCMWAVEFORMAT: tag, channels, rate, byte rate, block align, bits. */
+    static const unsigned char pcm8[16] = {1, 0, 1, 0, 0x40, 0x1F, 0, 0, 0x40, 0x1F, 0, 0, 1, 0, 8, 0};
+    static const unsigned char pcm16[16] = {1, 0, 2, 0, 0x44, 0xAC, 0, 0, 0x10, 0xB1, 2, 0, 4, 0, 16, 0};
+    static const unsigned char adpcm[16] = {2, 0, 1, 0, 0x22, 0x56, 0, 0, 0, 0, 0, 0, 0, 1, 4, 0};
+    HANDLE h = NULL;
+    W2A_EXPECT(waveOutOpen(&h, 0, pcm8, NULL, 0, 0) == MMSYSERR_NOERROR);
+    W2A_EXPECT(h != NULL && g_waveout_rate == 8000u && g_waveout_ch == 1u);
+    W2A_EXPECT(waveOutOpen(NULL, 0, pcm16, NULL, 0, 0x0001u /* WAVE_FORMAT_QUERY */) == MMSYSERR_NOERROR);
+    W2A_EXPECT(g_waveout_rate == 8000u && g_waveout_ch == 1u && g_waveout_fmt == DUET_AUDIO_FMT_U8);
+    W2A_EXPECT(waveOutOpen(NULL, 0, adpcm, NULL, 0, 0x0001u) == 32u /* WAVERR_BADFORMAT */);
+    W2A_EXPECT(waveOutOpen(&h, 0, adpcm, NULL, 0, 0) == 32u);
+    W2A_EXPECT(g_waveout_rate == 8000u);
+}
+
 int main(void)
 {
+    check_wave_open_formats();
     check_thread_start_failure();
     check_id_reuse();
 #ifndef W3EG4_WINMM_RED
