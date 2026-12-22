@@ -171,8 +171,8 @@ struct Program
         loader::SxsSource src{};
         src.valid = true;
         src.dir[0] = '/';
-        const u64 base = loader::SxsLoadNamed(src, name.c_str(), reinterpret_cast<mm::AddressSpace*>(g_volume),
-                                              {images, &count, 8});
+        const u64 base =
+            loader::SxsLoadNamed(src, name.c_str(), reinterpret_cast<mm::AddressSpace*>(g_volume), {images, &count, 8});
         for (u64 i = 0; i < count; ++i)
             if (images[i].base_va == base)
                 return core::PeExportsDllName(images[i].exports);
