@@ -3207,8 +3207,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 rv = -97; // -EAFNOSUPPORT
                 break;
             }
-            const i32 idx =
-                ::duetos::net::SocketAllocForOwner(alloc_dom, static_cast<u16>(frame->rdx), caller_pid);
+            const i32 idx = ::duetos::net::SocketAllocForOwner(alloc_dom, static_cast<u16>(frame->rdx), caller_pid);
             if (idx >= 0)
             {
                 // The creation reference becomes this process's native
@@ -3629,8 +3628,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 break;
             }
             SocketLeaseInfo info{};
-            const auto pack_be = [](const ::duetos::net::Ipv4Address& a) -> u32
-            {
+            const auto pack_be = [](const ::duetos::net::Ipv4Address& a) -> u32 {
                 return (u32(a.octets[0])) | (u32(a.octets[1]) << 8) | (u32(a.octets[2]) << 16) |
                        (u32(a.octets[3]) << 24);
             };
