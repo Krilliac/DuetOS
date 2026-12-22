@@ -22,7 +22,6 @@ namespace duetos::drivers::gpu
 // The host test supplies the ports; the instructions fault in ring 3.
 u32 Svga2HostIn32(u16 port);
 void Svga2HostOut32(u16 port, u32 value);
-u8 Svga2HostIn8(u16 port);
 void Svga2HostOut8(u16 port, u8 value);
 #endif
 
@@ -147,21 +146,21 @@ void WriteReg(u32 index, u32 value)
     Out32(static_cast<u16>(g_svga.io_base + kValuePort), value);
 }
 
-// Blank or show the adapter's VGA half through the attribute controller's
-// palette-address-source bit. The status read makes the next write to the
-// shared port an index write.
-void SetVgaScreen(bool on)
+// Make the adapter's VGA half show black whatever it decodes: all 256
+// palette entries to 0. The attribute controller's blank bit is no use here,
+// because QEMU does not always repaint for it.
+void BlackenVgaPalette()
 {
-    constexpr u16 kVgaStatus1 = 0x3DA;
-    constexpr u16 kVgaAttribute = 0x3C0;
-    const u8 index = on ? 0x20 : 0x00;
+    constexpr u16 kVgaDacWriteIndex = 0x3C8;
+    constexpr u16 kVgaDacData = 0x3C9;
 #if defined(DUETOS_HOST_TEST)
-    (void)Svga2HostIn8(kVgaStatus1);
-    Svga2HostOut8(kVgaAttribute, index);
+    const auto out8 = Svga2HostOut8;
 #else
-    (void)::duetos::arch::Inb(kVgaStatus1);
-    ::duetos::arch::Outb(kVgaAttribute, index);
+    const auto out8 = ::duetos::arch::Outb;
 #endif
+    out8(kVgaDacWriteIndex, 0);
+    for (u32 i = 0; i < 256u * 3u; ++i)
+        out8(kVgaDacData, 0);
 }
 
 // ---- Command FIFO -----------------------------------------------------
@@ -551,9 +550,6 @@ bool Svga2BringUp(pci::DeviceAddress addr)
 void Svga2Shutdown()
 {
     GpuDomainScope domain;
-    // The VGA half is all that is left if the next bring-up fails.
-    if (domain.Held() && Svga2Ready() && !g_svga.enabled)
-        SetVgaScreen(true);
     // Cleared even without the lock: a caller that gave up waiting must not
     // leave the display advertised.
     __atomic_store_n(&g_ready, false, __ATOMIC_RELEASE);
@@ -652,15 +648,13 @@ bool Svga2SetEnabled(bool enable)
     if (!enable)
     {
         // "To disable SVGA, set SVGA_REG_ENABLE to 0." That hands the screen
-        // to the VGA half, which would decode the desktop as VGA memory, so
-        // it is blanked first.
-        SetVgaScreen(false);
+        // to the VGA half, which would decode the desktop as VGA memory. Its
+        // palette stays black: this driver never shows that half again, and
+        // firmware loads its own at the next boot.
+        BlackenVgaPalette();
         WriteReg(kRegEnable, 0);
         if (ReadReg(kRegEnable) != 0)
-        {
-            SetVgaScreen(true);
             return false;
-        }
         g_svga.enabled = false;
         g_svga.owe_full = true;
         return true;
@@ -678,7 +672,6 @@ bool Svga2SetEnabled(bool enable)
         g_svga.fb_offset = offset;
         return false;
     }
-    SetVgaScreen(true);
     (void)QueueUpdate(0, 0, g_svga.width, g_svga.height);
     return true;
 }

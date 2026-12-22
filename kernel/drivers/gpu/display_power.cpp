@@ -36,10 +36,6 @@ enum class BackendResult : u8
 
 BackendResult ApplyVbe(bool enable)
 {
-    // QEMU's SVGA II adapter answers the Bochs ports too, for a VGA half
-    // that is not on screen while the SVGA II driver runs the display.
-    if (Svga2Ready())
-        return BackendResult::Absent;
     // VbeQuery does its own non-destructive presence probe. If the
     // controller isn't a BGA-family device the call returns
     // `present == false` and we skip the toggle.
@@ -90,6 +86,8 @@ bool BackendHook(DpmsState from, DpmsState to, void* ctx)
     // PCI enumeration order.
     const BackendResult vbe = ApplyVbe(enable);
     const BackendResult virtio = ApplyVirtio(enable);
+    // QEMU's SVGA II adapter answers the Bochs ports too, for its VGA half.
+    // Both go off: with the VBE mode left on, that half shows the desktop.
     const BackendResult svga2 = ApplySvga2(enable);
 
     if (vbe == BackendResult::Failed || virtio == BackendResult::Failed || svga2 == BackendResult::Failed)
