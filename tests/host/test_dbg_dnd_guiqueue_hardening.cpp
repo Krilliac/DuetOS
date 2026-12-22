@@ -28,6 +28,7 @@
 #include "diag/hexdump.h"
 #include "drivers/video/app_widgets/app_label.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/chrome_text_layout.h"
 #include "drivers/video/desktop_icons.h"
 #include "drivers/video/dnd.h"
 #include "drivers/video/framebuffer.h"
@@ -472,6 +473,15 @@ u32 ChromeTextRoleHeight(ChromeTextRole)
 {
     return 12u;
 }
+
+// desktop_icons.cpp draws a name through ChromeTextDraw on the TTF path, which
+// is the one this fixture models, and transparently on the 8x8 path.
+bool ChromeTextUsesTtf()
+{
+    return true;
+}
+
+void FramebufferDrawStringTransparent(u32, u32, const char*, u32) {}
 
 void ChromeTextDraw(ChromeTextRole, u32, u32, const char*, u32 fg, u32 bg, ChromeTextWeight)
 {

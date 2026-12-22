@@ -8,7 +8,7 @@
 //    new session. The gate now closes every overlay when it comes up
 //    (LoginStart), and the desktop handover (ScrubDesktopAppState) resets
 //    them: query, pending action, recently used list, the signed-in name.
-// 2. Window list. A hidden window is offered as "Minimized - Restore" only
+// 2. Window list. A hidden window is offered as "Minimized" only
 //    when it really is one: the user minimized it, or a ring-3 program owns
 //    it. The kernel registers its own app windows hidden at boot (Network
 //    Status, Device Manager, Firewall have no ThemeRole); those are apps the
@@ -790,7 +790,7 @@ void TestDrivePathsNeverCrowdOutCommands()
     const video::QuickLaunchItem* top = video::g_duet.Search().MatchedItem(0);
     EXPECT_TRUE(top != nullptr && top->kind == video::QuickLaunchKind::ShellCmd);
     EXPECT_TRUE(top != nullptr &&
-                std::strcmp(top->subtitle, "Shell Command") == 0); // the catalog row, not the typed one
+                std::strcmp(top->subtitle, "Shell command") == 0); // the catalog row, not the typed one
     EXPECT_TRUE(PathEntry(video::g_duet.Search(), "/duetfs/file00") != nullptr);
 
     video::QuickLauncherOpen();

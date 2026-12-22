@@ -558,6 +558,18 @@ proportional TTF caption fits "Task Manager"; the fixed 8-px bitmap
 caption the flat palettes use does not, and an untruncated label ran
 into the next column's.
 
+When the caption is the 8x8 font (`!ChromeTextUsesTtf()`) the name is
+drawn with `FramebufferDrawStringTransparent`: a one-pixel outline of the
+opposite pole on all eight neighbours, then the ink, once. The outline
+makes the name independent of what the wallpaper painted there (white on
+Duet Classic's teal was 3.97:1 with a shadow on two sides only); a second
+ink pass for bold closed the counters of M and n. Nothing opaque is
+painted behind it; `ChromeTextDraw` would stamp a cell behind every
+glyph, and a bar under each name read as four selected icons. Only the
+hovered icon gets a bar: the accent, 12 px high with 4 px at each end,
+and the on-accent ink (`QuickInkOnAccent`). Pinned by
+`tests/host/test_desktop_icon_labels.cpp`.
+
 Aurora tiles are 40 × 40 at radius 10: a translucent accent wash
 (`accent` 30% → 8%) under a white gloss dome (.30 → .06, gone by 52% of
 the tile), an accent border, and the glyph stroked in the accent rather
@@ -757,6 +769,13 @@ collapse without a boot.
 sentinel through the same palette: a `--recess` chip with muted ink
 under Aurora, the historical role-title hue under the flat palettes.
 That is what quiets the app toolbars that never opted in individually.
+
+`AppToolbar` paints inside its own rectangle: the fill, then a 1 px rule
+on its last row. It casts no shadow (a soft shadow paints only outside
+the rect it is given, so it darkened the title bar above the toolbar and
+the app body below it). The rule is the palette's `line` on the Aurora
+themes and `window_border` on the bitmap themes, never the accent.
+Pinned on all twelve palettes by `tests/host/test_app_toolbar_paint.cpp`.
 
 ### Bitmap font lowercase
 

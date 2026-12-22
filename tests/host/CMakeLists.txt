@@ -12383,3 +12383,65 @@ add_host_test(aml_namespace_ready)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "void AmlNamespaceBuild" anr_build)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "::duetos::core::Result<void> AmlNamespaceShutdown" anr_shutdown)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "bool AmlNamespaceReady" anr_ready)
+
+# fx-toolbar-launcher: an app toolbar paints inside its own rectangle and ends
+# in a hairline. Real app_toolbar.cpp, app_palette.cpp and shadow.cpp (baked
+# atlas shared with shadow_edge_join) on a pixel buffer, over the twelve
+# palettes lifted out of theme.cpp.
+add_host_test(app_toolbar_paint)
+target_sources(test_app_toolbar_paint PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_toolbar.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_palette.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/shadow.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
+)
+target_include_directories(test_app_toolbar_paint PRIVATE "${_fx_aa_shadow_atlas_dir}")
+fuvm_extract_span(app_toolbar_paint drivers/video/theme.cpp
+    "constexpr Theme kClassic = {" "constinit ThemeId g_current = ThemeId::Duet;" tb_theme_tables)
+if(NOT MSVC)
+    target_compile_options(test_app_toolbar_paint PRIVATE
+        -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
+endif()
+
+# fx-toolbar-launcher: every piece of the Quick Launcher can be read on all
+# twelve themes. QuickLauncherRender and its file-local helpers lifted out of
+# quick_launcher.cpp, run against a recorder over theme.cpp's own palettes.
+add_host_test(quick_launcher_ink)
+fuvm_extract_span(quick_launcher_ink drivers/video/theme.cpp
+    "constexpr Theme kClassic = {" "constinit ThemeId g_current = ThemeId::Duet;" qli_theme_tables)
+host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "bool IsLightRgb" qli_is_light)
+host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "void FormatUint" qli_format_uint)
+host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "void AppendStr" qli_append_str)
+host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "void DrawClippedText" qli_draw_clipped)
+host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "void FillPanelShape" qli_fill_panel)
+host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "void DrawPanelOutline" qli_draw_outline)
+host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "const char* KindTagLabel" qli_kind_tag)
+host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "const char* EnterHintFor" qli_enter_hint)
+host_kernel_function(quick_launcher_ink drivers/video/quick_launcher.cpp "void QuickLauncherRender" qli_render)
+if(NOT MSVC)
+    target_compile_options(test_quick_launcher_ink PRIVATE
+        -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
+endif()
+
+# fx-toolbar-launcher: desktop icon names stand on the wallpaper, not in bars.
+# DesktopIconsPaint with its icon table and grid lifted out of
+# desktop_icons.cpp, run against a recorder over theme.cpp's own palettes.
+add_host_test(desktop_icon_labels)
+fuvm_extract_span(desktop_icon_labels drivers/video/theme.cpp
+    "constexpr Theme kClassic = {" "constinit ThemeId g_current = ThemeId::Duet;" dil_theme_tables)
+fuvm_extract_span(desktop_icon_labels drivers/video/desktop_icons.cpp
+    "struct Icon\n{" "int g_hover = -1;" dil_icon_table)
+fuvm_extract_span(desktop_icon_labels drivers/video/desktop_icons.cpp
+    "constexpr u32 kTopY = 24;" "constexpr u32 kAuroraRadius = 10;" dil_grid)
+host_kernel_function(desktop_icon_labels drivers/video/desktop_icons.cpp "u32 Rec601Luma" dil_luma)
+host_kernel_function(desktop_icon_labels drivers/video/desktop_icons.cpp "void IconCell" dil_icon_cell)
+host_kernel_function(desktop_icon_labels drivers/video/desktop_icons.cpp "void DesktopIconsPaint" dil_paint)
+if(NOT MSVC)
+    target_compile_options(test_desktop_icon_labels PRIVATE
+        -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function -Wno-unused-const-variable)
+endif()
+
+# fx-toolbar-launcher: an app's window is titled as the launcher lists the app
+# (one program, one name). Static scan of the catalog and the WindowRegister
+# calls; runs without a build.
+add_test(NAME app_window_title_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-app-window-title-contract.py")
