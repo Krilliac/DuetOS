@@ -1446,6 +1446,12 @@ stderr. `__iob_func` returns the first entry. The DLL implements `__getmainargs`
 and `__wgetmainargs` using the narrow and wide proc-env pointer chains.
 Both CRTs implement `strftime` through the freestanding `duet_strftime_format`
 in `userland/libs/common/crt_strftime.h`.
+`strftime` covers the `#` flag and `%g %G %r %U %V %W`; the 32-bit CRTs
+format the caller's `struct tm` too (their `mktime` / `localtime` /
+`gmtime` conversions are still fixed-value stubs).
+The wave, DirectSound, WASAPI and XAudio2 open paths take PCM 8/16/24/32
+and 32-bit float only and refuse other formats (no ADPCM, A-law or mu-law
+decoding); `WAVE_FORMAT_QUERY` opens nothing.
 The `strtod` family of `ucrtbase` (64 and 32 bit) and `msvcrt_32` is the
 correctly rounding parser in `userland/libs/common/duet_strtod.h` (ERANGE on
 overflow and on underflow to zero); hexadecimal floating text is not parsed.

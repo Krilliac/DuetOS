@@ -17,6 +17,7 @@
 #endif
 #include "../common/duet_checked_mul.h"
 #include "../common/duet_math_ieee754.h"
+#include "../common/crt_strftime.h"
 #include "../common/duet_strtod.h"
 
 #ifdef DUETOS_UCRTBASE32_HOST_TEST
@@ -2182,6 +2183,7 @@ __declspec(dllexport) __time64_t _time64(__time64_t* t)
     return now;
 }
 
+/* STUB: fills one fixed date whatever the time_t. */
 __declspec(dllexport) int _gmtime64_s(void* out_tm, const __time64_t* t)
 {
     if (!out_tm || !t)
@@ -2199,6 +2201,7 @@ __declspec(dllexport) int _localtime64_s(void* out_tm, const __time64_t* t)
     return _gmtime64_s(out_tm, t);
 }
 
+/* STUB: _mktime64 does not convert the struct tm. */
 __declspec(dllexport) __time64_t _mktime64(void* tm)
 {
     (void)tm;
@@ -2207,17 +2210,10 @@ __declspec(dllexport) __time64_t _mktime64(void* tm)
 
 __declspec(dllexport) size_t strftime(char* s, size_t maxn, const char* fmt, const void* tm)
 {
-    (void)fmt;
-    (void)tm;
-    if (!s || maxn == 0)
+    if (!tm)
         return 0;
-    const char* d = "2025-01-01 00:00:00";
-    size_t n = strlen(d);
-    if (n >= maxn)
-        n = maxn - 1u;
-    memcpy(s, d, n);
-    s[n] = '\0';
-    return n;
+    const int* t = (const int*)tm; /* struct tm: nine ints */
+    return (size_t)duet_strftime_format(s, maxn, fmt, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
 }
 
 __declspec(dllexport) long clock(void)
