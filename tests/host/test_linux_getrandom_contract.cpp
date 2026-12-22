@@ -39,8 +39,8 @@ u64 g_copies = 0;
 u64 g_fail_copy = 0;       // 1-based CopyToUser call that faults; 0 = none
 u64 g_interrupt_after = 0; // a signal is pending once this many bytes were copied; 0 = never
 bool g_kill = false;
-bool g_if = false;         // RFLAGS.IF of the modelled CPU
-u64 g_masked = 0;          // bytes handled since IF was last 1
+bool g_if = false; // RFLAGS.IF of the modelled CPU
+u64 g_masked = 0;  // bytes handled since IF was last 1
 u64 g_masked_longest = 0;
 
 void Work(u64 len)
