@@ -3933,8 +3933,9 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     //   6. Banner (desktop-level label)
     //   7. Taskbar
     //   8. Menu (popup, on top of everything)
-    // The cursor is not touched here — the mouse reader owns
-    // CursorHide / CursorShow around this call.
+    // The pointer goes on top of all this: CursorOverlayInCompose puts
+    // it into the frame at the end, so callers need no CursorHide /
+    // CursorShow. Hiding it first shows a frame without a pointer.
     //
     // Desktop fill: a subtle vertical gradient from a slightly-
     // lifted shade of the theme's `desktop_bg` at the top to a
@@ -4060,8 +4061,8 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     WidgetTooltipRender();
     // Modal dialog (MessageBox / InputBox) — drawn AFTER every
     // other surface so the panel + dim overlay land on top of
-    // windows, taskbar, menus, notifications. The cursor is
-    // still painted by the mouse reader after this returns.
+    // windows, taskbar, menus, notifications. Only the caret, the
+    // IME / narrator overlays and the pointer come after it.
     DialogCompose();
     // Caret — painted last so it overlays everything, including the
     // taskbar. Its blink between composes is WindowCaretTick.
