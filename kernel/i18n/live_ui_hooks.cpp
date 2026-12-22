@@ -1,6 +1,7 @@
 #include "i18n/live_ui_hooks.h"
 
 #include "accessibility/screen_reader.h"
+#include "accessibility/speech_output.h"
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
 #include "drivers/video/font8x8.h"
@@ -198,6 +199,13 @@ u32 DrainNarrationsCore(bool emit_audio_cue, bool force_defer)
     u32 drained = 0u;
     bool any_assertive = false;
     bool last_assertive = false;
+    // Speak what the caption shows. A drain without a cue is one whose text
+    // is not news to the user (toggles, self-tests), so it stays silent.
+    bool speak = emit_audio_cue || force_defer;
+    {
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        speak = speak && g_narrator_output_enabled && !g_suppress_hw_audio_cues;
+    }
 
     for (u32 step = 0u; step < accessibility::kMaxUtterances; ++step)
     {
@@ -213,6 +221,11 @@ u32 DrainNarrationsCore(bool emit_audio_cue, bool force_defer)
             AppendStrBounded(joined, accessibility::kUtteranceTextCap, joined_pos, "; ");
         }
         AppendStrBounded(joined, accessibility::kUtteranceTextCap, joined_pos, buf);
+        if (speak)
+        {
+            // Copies into the speech queue; never waits for the audio.
+            accessibility::speech::SpeechSay(buf, is_assertive, drained == 1u);
+        }
 #if !defined(DUETOS_HOST_TEST)
         // Log the size only, never the text: narration carries file names
         // and typed text, and the klog ring is readable by other sessions
@@ -273,6 +286,7 @@ u32 DrainNarrationsCore(bool emit_audio_cue, bool force_defer)
 
 // Static scratch buffer for the boot self-test to keep stack frames < 2 KiB.
 constinit ImeOverlayState g_selftest_overlay{};
+constinit accessibility::speech::SpeechSynth g_selftest_speech{};
 
 void CopyStrBounded(char* dst, u32 cap, const char* src) noexcept
 {
@@ -1034,12 +1048,18 @@ u32 UiDrainNarrationsDeferred()
 
 void UiSetNarratorOutputEnabled(bool enabled)
 {
-    sync::SpinLockGuard guard(g_live_hooks_lock);
-    g_narrator_output_enabled = enabled;
+    {
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        g_narrator_output_enabled = enabled;
+        if (!enabled)
+        {
+            g_caption_text[0] = '\0';
+            g_caption_deadline = 0u;
+        }
+    }
     if (!enabled)
     {
-        g_caption_text[0] = '\0';
-        g_caption_deadline = 0u;
+        accessibility::speech::SpeechStop();
     }
 }
 
@@ -1072,9 +1092,12 @@ bool UiGetNarrationCaption(char* out, u32 cap, u32* out_seq)
 
 void UiClearNarrationCaption()
 {
-    sync::SpinLockGuard guard(g_live_hooks_lock);
-    g_caption_text[0] = '\0';
-    g_caption_deadline = 0u;
+    {
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        g_caption_text[0] = '\0';
+        g_caption_deadline = 0u;
+    }
+    accessibility::speech::SpeechStop();
 }
 
 NarrationCaptionRect ComputeNarrationCaptionRect(u32 fb_w, u32 fb_h, u32 bottom_reserve, u32 text_cells) noexcept
@@ -1322,6 +1345,7 @@ void UiResetLiveHooks(bool reset_bridges, bool screen_reader_enabled)
         g_pending_audio_cue = false;
         g_pending_audio_cue_assertive = false;
     }
+    accessibility::speech::SpeechStop();
 
     if (reset_bridges)
     {
@@ -1352,6 +1376,10 @@ void ImeA11yLiveHooksSelfTest()
     if (!SelfTestWindowA11yLifecycle())
     {
         failed_stage = "window-a11y-lifecycle";
+    }
+    else if (!accessibility::speech::SpeechSynthSelfTest(&g_selftest_speech))
+    {
+        failed_stage = "speech-synth";
     }
     else if (!SelfTestImeKeyHookAndOverlayLayout())
     {
