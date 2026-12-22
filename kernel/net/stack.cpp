@@ -1082,7 +1082,8 @@ void NetStackInit(const char* cmdline)
     core::LogWithValue(core::LogLevel::Info, "net/stack", "NICs enumerated (bind deferred to drivers)", n);
     if (n == 0)
     {
-        core::Log(core::LogLevel::Warn, "net/stack", "no NICs to bind — stack is up but silent");
+        // Expected: drivers bind their interfaces after the stack is up.
+        core::Log(core::LogLevel::Info, "net/stack", "no NICs to bind — stack is up but silent");
     }
     else
     {
