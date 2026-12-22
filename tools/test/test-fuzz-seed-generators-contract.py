@@ -55,7 +55,8 @@ def stand_in(root: Path, harnesses: dict[str, str]) -> subprocess.Popen:
     for path, body in scripts.items():
         path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
         path.chmod(0o755)
-    env = dict(os.environ, FUZZ_DIR=str(root), FUZZ_SECONDS="1", FUZZ_JOBS="2",
+    # TMPDIR: fuzz-all.sh keeps the logs of a failed run, and one fails here.
+    env = dict(os.environ, FUZZ_DIR=str(root), FUZZ_SECONDS="1", FUZZ_JOBS="2", TMPDIR=str(root),
                PATH=str(root / "bin") + os.pathsep + os.environ["PATH"])
     return subprocess.Popen(
         ["bash", str(ROOT / "tools" / "test" / "fuzz-all.sh")], env=env,
