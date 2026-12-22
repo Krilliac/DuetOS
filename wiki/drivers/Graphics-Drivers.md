@@ -1032,7 +1032,8 @@ and DuetAeroLight.
   GuC/HuC upload is not implemented (the files are only looked up).
 - **AMD CP execution is firmware-gated and real-hardware-only.** GFX9+
   hardware has `mmCP_RB0_BASE` / `_BASE_HI` / `_CNTL` programmed and
-  read-back verified. For GFX9/GFX10, `amd::Bringup` streams the
+  read-back checked by the driver (never run on a real GPU). For
+  GFX9/GFX10, `amd::Bringup` streams the
   required PFP/CE/ME images through the UCODE_DATA registers and keeps
   `CP_ME_CNTL` halted if any required image is missing. A complete
   direct upload enables the PM4 `WRITE_DATA` cookie probe, which polls

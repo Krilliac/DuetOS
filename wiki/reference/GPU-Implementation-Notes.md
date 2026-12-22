@@ -225,8 +225,8 @@ Primary sources:
 
 ## AMD GFX9+ — CP microcode push for PM4 execution
 
-CP_RB0_BASE / _BASE_HI / _CNTL are programmed and read-back
-verified at BAR5 MMIO. The direct host upload of PFP / ME / CE / RLC
+CP_RB0_BASE / _BASE_HI / _CNTL are programmed at BAR5 MMIO with a
+read-back check; this has never run on a real GPU. The direct host upload of PFP / ME / CE / RLC
 microcode through `mmCP_*_UCODE_ADDR` / `_DATA` register-pair streams
 is now implemented and generation-gated. This works without PSP on
 **GFX9 (Vega 10 / 12 / 20 / Raven / Renoir), GFX10 (Navi 1x), and
