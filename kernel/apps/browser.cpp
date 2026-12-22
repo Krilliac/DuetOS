@@ -6582,8 +6582,13 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 
     if (g_state.fetch_in_flight)
     {
-        DrawTextFit(contentRect.x + 4, contentRect.y + 4, "Fetching... please wait.", contentRect.x + contentRect.w,
-                    contentRect.y + contentRect.h, dim, bg);
+        const u32 text_right = contentRect.x + contentRect.w;
+        const u32 text_bottom = contentRect.y + contentRect.h;
+        DrawTextFit(contentRect.x + 4, contentRect.y + 4, "Fetching... please wait.", text_right, text_bottom, dim, bg);
+        // What the load is doing, or what waits for it to end (Enter or
+        // Ctrl+T during a load): the status line is not painted anywhere else
+        // while a page loads.
+        DrawTextFit(contentRect.x + 4, contentRect.y + 22, g_state.status, text_right, text_bottom, dim, bg);
     }
     else if (g_state.mode == Mode::History)
     {
@@ -7473,6 +7478,13 @@ bool OpenPendingNewTabLocked()
     char typed[kUrlCap];
     StrCopyCap(typed, kUrlCap, g_state.url);
     const duetos::apps::LineEdit edit = UrlBar();
+    if (mode != Mode::UrlEdit)
+    {
+        // The bar may be showing an address entered for the new tab (it is
+        // queued). The tab being left is saved under its own address.
+        StrCopyCap(g_state.url, kUrlCap, ActiveTabAddress());
+        g_state.url_len = StrLen(g_state.url);
+    }
     BrowserNewTab(); // clears g_new_tab_pending; the new tab's bar is empty and focused
     if (mode == Mode::UrlEdit)
         ResumeUrlEdit(typed, edit);

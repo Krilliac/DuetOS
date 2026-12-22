@@ -267,6 +267,9 @@ privileged-origin checks read the tab's address, never the edit buffer.
 - A navigation whose worker cannot be started is a failed load of the new
   address: the old page is dropped, the error page names the new address and
   Reload retries it.
+- While a page loads the body shows "Fetching... please wait." and under it
+  the status line: what the load is doing, or what is waiting for it to end
+  ("Stopping the page that was loading...").
 - Reload (R, F5, Ctrl+R, the button) after a failed or stopped load retries the
   tab's address: such a load never reached the history.
 - Every copy the browser makes is stored with `WindowClipboardSetTextUntrusted`
