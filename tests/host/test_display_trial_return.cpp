@@ -908,10 +908,10 @@ void TestPopupIsAnsweredByTheStartKeyOnAero()
 void TestWindowsComeBackWithTheResolution()
 {
     ResetAll();
-    PutWindow(0, 700, 100, 500, 300);  // right part off the trial screen
-    PutWindow(1, 50, 40, 1100, 700);   // larger than the trial screen
-    PutWindow(2, 100, 100, 300, 200);  // fits both
-    PutWindow(3, 0, 0, 1280, 760);     // maximized
+    PutWindow(0, 700, 100, 500, 300); // right part off the trial screen
+    PutWindow(1, 50, 40, 1100, 700);  // larger than the trial screen
+    PutWindow(2, 100, 100, 300, 200); // fits both
+    PutWindow(3, 0, 0, 1280, 760);    // maximized
     video::g_windows[3].maximized = true;
     video::g_windows[3].saved_x = 600;
     video::g_windows[3].saved_y = 100;

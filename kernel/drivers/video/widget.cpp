@@ -6311,7 +6311,7 @@ WindowLayout WindowLayoutOf(const RegisteredWindow& w)
         w.maximized ? WindowPlacement::Maximized : (w.snapped ? WindowPlacement::Snapped : WindowPlacement::Normal),
         SnapRect{w.chrome.x, w.chrome.y, w.chrome.w, w.chrome.h},
         (placed && w.saved_w != 0u && w.saved_h != 0u) ? SnapRect{w.saved_x, w.saved_y, w.saved_w, w.saved_h}
-                                                        : SnapRect{0u, 0u, 0u, 0u}};
+                                                       : SnapRect{0u, 0u, 0u, 0u}};
 }
 
 // Rectangles only: a layout is given back to a window whose placement
