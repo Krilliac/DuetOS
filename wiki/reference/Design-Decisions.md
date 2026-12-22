@@ -19006,4 +19006,4 @@ Rejected:
 - Dropping `-mgeneral-regs-only` for some files: the compiler may then use vector registers anywhere in them, also outside a section and in code inlined from headers.
 - Saving into the Task instead of a per-CPU buffer: the scheduler writes that area on a switch, and a section must not be visible there.
 - Allowing nesting or interrupt use with a stack of buffers: no caller needs it, and an XSAVE per interrupt would cost more than the short loops there.
-- 32-byte or VEX stores to the live framebuffer: a hypervisor that traps the access has to emulate the instruction, and KVM's emulator does not decode VEX moves.
+- 32-byte or VEX stores to the live framebuffer: a hypervisor that traps the access has to emulate the instruction, and an emulator may not know VEX encodings.

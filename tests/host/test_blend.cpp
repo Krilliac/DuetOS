@@ -62,10 +62,10 @@ struct RowKernels
     u32 column_block;
 };
 
-constexpr RowKernels kSse2 = {"sse2",           KernelSimdBlendFillSse2,    KernelSimdBlendRgbaSse2,
-                              KernelSimdCopySse2, KernelSimdBlurColumnsSse2, 4};
-constexpr RowKernels kAvx2 = {"avx2",           KernelSimdBlendFillAvx2,    KernelSimdBlendRgbaAvx2,
-                              KernelSimdCopyAvx2, KernelSimdBlurColumnsAvx2, 8};
+constexpr RowKernels kSse2 = {
+    "sse2", KernelSimdBlendFillSse2, KernelSimdBlendRgbaSse2, KernelSimdCopySse2, KernelSimdBlurColumnsSse2, 4};
+constexpr RowKernels kAvx2 = {
+    "avx2", KernelSimdBlendFillAvx2, KernelSimdBlendRgbaAvx2, KernelSimdCopyAvx2, KernelSimdBlurColumnsAvx2, 8};
 
 // A row of `width` pixels at any 4-byte alignment between guard pixels.
 struct GuardedRow
@@ -319,9 +319,8 @@ struct Shape
     u64 copy_sections;
 };
 
-constexpr Shape kShapes[] = {{7, 700, 0, 0},   {255, 1, 0, 0},  {256, 1, 1, 0},    {67, 5, 1, 0},  {63, 65, 1, 0},
-                             {64, 64, 1, 1},   {333, 98, 1, 1}, {333, 99, 2, 2},   {1000, 131, 5, 5},
-                             {40000, 2, 2, 2}};
+constexpr Shape kShapes[] = {{7, 700, 0, 0}, {255, 1, 0, 0},  {256, 1, 1, 0},  {67, 5, 1, 0},     {63, 65, 1, 0},
+                             {64, 64, 1, 1}, {333, 98, 1, 1}, {333, 99, 2, 2}, {1000, 131, 5, 5}, {40000, 2, 2, 2}};
 
 void TestSurfaceRows(duetos_host_test::SimdHostLevel level, u64 granted)
 {
@@ -490,8 +489,8 @@ int main()
         const u32 mid = BlendOver(0x000000, 0xFFFFFF, 128);
         // Each channel should be ~128 — accept rounding within ±2
         const u32 r_chan = (mid >> 16) & 0xFF;
-        const u32 g_chan = (mid >>  8) & 0xFF;
-        const u32 b_chan = (mid >>  0) & 0xFF;
+        const u32 g_chan = (mid >> 8) & 0xFF;
+        const u32 b_chan = (mid >> 0) & 0xFF;
 
         EXPECT_TRUE(r_chan >= 126 && r_chan <= 130);
         EXPECT_TRUE(g_chan >= 126 && g_chan <= 130);
@@ -504,8 +503,8 @@ int main()
         const u32 result = BlendOver(/*dst*/ 0xFF0000, /*src*/ 0x0000FF, 128);
 
         const u32 r_chan = (result >> 16) & 0xFF;
-        const u32 g_chan = (result >>  8) & 0xFF;
-        const u32 b_chan = (result >>  0) & 0xFF;
+        const u32 g_chan = (result >> 8) & 0xFF;
+        const u32 b_chan = (result >> 0) & 0xFF;
 
         // Red channel: full (0xFF) blended toward nothing (0x00) at alpha=128
         EXPECT_TRUE(r_chan >= 126 && r_chan <= 130);

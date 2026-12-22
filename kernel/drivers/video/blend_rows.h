@@ -52,7 +52,7 @@ void SurfaceCopy(u32* dst, u64 dst_pitch, const u32* src, u64 src_pitch, u32 w, 
 
 /// `SurfaceCopy` onto the live framebuffer in the native BGRX layout. Never
 /// wider than 16-byte stores: a hypervisor that traps the access has to
-/// decode the instruction, and KVM's decoder refuses VEX-encoded ones.
+/// emulate the instruction, and an emulator may not know VEX encodings.
 void SurfaceCopyToLive(u32* dst, u64 dst_pitch, const u32* src, u64 src_pitch, u32 w, u32 h);
 
 /// Pixel loops for `BackdropBlurAndTintRect` (backdrop_blur.h).
