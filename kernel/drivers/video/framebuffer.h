@@ -1114,6 +1114,9 @@ void FramebufferDrawStringTransparent(u32 x, u32 y, const char* text, u32 fg);
 /// exceed framebuffer width.
 void FramebufferDrawStringScaled(u32 x, u32 y, const char* text, u32 fg, u32 bg, u32 scale);
 
+/// The same without a background: only the ink is painted.
+void FramebufferDrawStringScaledTransparent(u32 x, u32 y, const char* text, u32 fg, u32 scale);
+
 /// Pixel width of `text` rendered at scale (i.e. strlen * 8 *
 /// scale, bounded). NUL-safe.
 u32 StringPixelWidthScaled(const char* text, u32 scale);

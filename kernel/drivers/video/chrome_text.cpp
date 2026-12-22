@@ -150,8 +150,9 @@ void ChromeTextDraw(ChromeTextRole role, u32 x, u32 y, const char* text, u32 fg,
     {
         // Synthesise bold on the bitmap path by double-painting
         // with a 1-px x-offset. Visually thicker stroke without a
-        // second font asset.
-        FramebufferDrawStringScaled(x + 1, y, text, fg, bg, spec.bitmap_scale);
+        // second font asset. Ink only: an opaque second pass would
+        // erase the first.
+        FramebufferDrawStringScaledTransparent(x + 1, y, text, fg, spec.bitmap_scale);
     }
 }
 

@@ -115,6 +115,16 @@ void CpuInfoProbe()
     StoreBit(kCpuFeatSse, (r1.edx >> 25) & 1);
     StoreBit(kCpuFeatSse2, (r1.edx >> 26) & 1);
 
+    if (r0.eax >= 5)
+    {
+        const Cpuid r5 = DoCpuid(5);
+        g_info.cpuid5_ebx = r5.ebx;
+        g_info.cpuid5_ecx = r5.ecx;
+        g_info.cpuid5_edx = r5.edx;
+    }
+    if (r0.eax >= 6)
+        g_info.cpuid6_eax = DoCpuid(6).eax;
+
     // Leaf 7, sub-leaf 0. EBX bits: 3=BMI1, 7=SMEP, 8=BMI2,
     //   5=AVX2, 16=AVX-512F, 18=RDSEED, 20=SMAP.
     //   EDX bit 15 = Hybrid processor (Intel 12th Gen+ P/E cores).

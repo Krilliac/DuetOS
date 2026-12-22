@@ -65,6 +65,10 @@ u32 BlockDeviceSectorSize(u32)
 {
     return kSector;
 }
+u32 BlockDeviceGeneration(u32)
+{
+    return 1;
+}
 u64 BlockDeviceSectorCount(u32)
 {
     return g_disk.size() / kSector;

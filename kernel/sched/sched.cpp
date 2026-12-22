@@ -52,6 +52,7 @@
 #include "diag/kpath.h"
 #include "diag/soft_lockup.h"
 #include "sched/exited_task_cpu_table.h"
+#include "sched/idle.h"
 #include "sched/loadavg.h"
 #include "sched/mlfq_policy.h"
 #include "sched/pi_policy.h"
@@ -5056,6 +5057,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
     {
         ++park_self->sched_counters.entries;
         park_self->ticks_since_sched_pass = 0;
+        park_self->rests_after_yield = false;
     }
     const u32 local_normal_before_pop = (park_self != nullptr) ? park_self->runq_normal_len : 0u;
     const bool is_s3_ap_parking = (park_self != nullptr && park_self->cpu_id != 0 && arch::SmpApShouldParkForS3());
@@ -5349,6 +5351,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
             {
                 prev->state = TaskState::Ready;
                 RunqueuePushOn(park_self, prev, /*preserve_wait_age=*/false, prefer_head_requeue);
+                park_self->rests_after_yield = (next->priority == TaskPriority::Idle);
             }
             else
             {
@@ -11650,7 +11653,10 @@ u32 SchedAbandonOwnedByTask(Task* task)
 namespace
 {
 
-// Low-power idle. MONITOR/MWAIT lets the core drop into an
+// Low-power wait of an AP's boot sentinel, between joining the scheduler
+// and its first tick. The idle task itself waits in idle.cpp.
+//
+// MONITOR/MWAIT lets the core drop into an
 // MWAIT-C1 power state that is at least as deep as a bare HLT
 // (and lower-power on most parts) while keeping identical wake
 // semantics: `Sti()` is issued before this, so a normal unmasked
@@ -11699,8 +11705,7 @@ inline void CpuIdleLowPower(volatile u8* monitor_cell, bool use_mwait)
 
 [[noreturn]] void IdleMain(void*)
 {
-    const bool use_mwait = MwaitUsable();
-    volatile u8 monitor_cell = 0; // per-idle-task (per-CPU) MONITOR line
+    IdleInitThisCpu();
     for (;;)
     {
         if (arch::SmpApShouldParkForS3())
@@ -11720,8 +11725,7 @@ inline void CpuIdleLowPower(volatile u8* monitor_cell, bool use_mwait)
         // own copy of this loop, so reclamation parallelises
         // across the box at zero scheduling cost.
         sync::RcuReclaimLocal();
-        arch::Sti();
-        CpuIdleLowPower(&monitor_cell, use_mwait);
+        IdleEnter();
     }
 }
 

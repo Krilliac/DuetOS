@@ -476,6 +476,7 @@
 #include "mm/page.h"
 #include "mm/paging.h"
 #include "../../boot/uefi/boot_info.h"
+#include "sched/idle.h"
 #include "sched/sched.h"
 #include "sched/workpool.h"
 #include "security/attack_sim.h"
@@ -1658,6 +1659,14 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // window the part itself advertises. Never voltage, never a guest.
     if (CmdlineContains(cmdline, "cpufreq=tune"))
         duetos::arch::CpuFreqTuneEnable();
+    // A switch of its own: let HWP / CPPC pick the frequency and set only the
+    // energy preference. Applied by the environment monitor, on every CPU.
+    if (CmdlineContains(cmdline, "cpufreq=auto"))
+        duetos::arch::CpuFreqAutoEnable();
+
+    // `idle=c1`: every CPU keeps the shallow idle state and interrupt wakes.
+    if (CmdlineContains(cmdline, "idle=c1"))
+        duetos::sched::IdleForceC1();
 
     // Owned-write chokepoint enforcement opt-in. Default Off; an operator
     // can soak the registry coverage (`ownedwrite=advisory`, logs writes
@@ -4506,12 +4515,13 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     win_b_chrome.y = 100;
     win_b_chrome.w = 380;
     win_b_chrome.h = 200;
-    // NOTEPAD — native DuetOS notes app. The content-draw
+    // NOTES — native DuetOS notes app, titled as the launcher and the Duet
+    // start menu's app list name it (test-app-window-title-contract.py). The content-draw
     // callback is installed inside NotesInit; the kbd-reader
     // thread below routes keystrokes here when this window
     // is active (focus == keyboard owner).
     const duetos::drivers::video::WindowHandle notes_handle =
-        duetos::drivers::video::WindowRegister(win_b_chrome, "Notepad");
+        duetos::drivers::video::WindowRegister(win_b_chrome, "Notes");
     duetos::drivers::video::ThemeRegisterWindow(Role::Notes, notes_handle);
     duetos::apps::notes::NotesInit(notes_handle);
     duetos::drivers::video::WindowSetVisible(notes_handle, false);

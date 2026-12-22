@@ -403,6 +403,12 @@ struct CpuInfo
     u16 bus_mhz;      // CPUID 0x16 ECX[15:0]
     u16 amd_pkg_threads;
     u8 amd_apic_id_bits;
+    // MONITOR / MWAIT enumeration and ARAT, raw (sched/idle_policy.h decodes
+    // them). 0 when the leaf does not exist.
+    u32 cpuid5_ebx; // [15:0] largest monitor line, bytes
+    u32 cpuid5_ecx; // [0] extensions enumerated, [1] masked interrupt breaks MWAIT
+    u32 cpuid5_edx; // sub-state counts per MWAIT C-state, 4 bits each
+    u32 cpuid6_eax; // [2] ARAT, [7] HWP, [10] HWP energy preference
 };
 
 /// Run CPUID leaves 0, 1, 7, and 0x80000002-4. Populate the

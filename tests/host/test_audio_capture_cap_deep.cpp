@@ -93,6 +93,10 @@ const AudioControllerInfo& AudioController(u64)
 }
 } // namespace duetos::drivers::audio
 
+bool g_playback_active = false;
+u64 g_write_owner = 0;
+u32 g_write_stream = 0;
+
 namespace duetos::subsystems::audio
 {
 bool CaptureIsActive()
@@ -122,13 +126,19 @@ u32 CaptureStreamPos()
 {
     return 0x222;
 }
+u32 QueuedFramesForOwner(u64 owner_pid, u32 stream)
+{
+    return static_cast<u32>(owner_pid) * 10u + stream;
+}
 bool IsActive()
 {
-    return false;
+    return g_playback_active;
 }
-u32 WritePcmForOwner(u64, const i16*, u32)
+u32 WritePcmForOwner(u64 owner_pid, const i16*, u32 frame_count, u32 stream)
 {
-    return 0;
+    g_write_owner = owner_pid;
+    g_write_stream = stream;
+    return frame_count;
 }
 ::duetos::core::Result<void> Start()
 {
@@ -168,6 +178,46 @@ u64 CallInfo(u64 op)
     frame.rax = 0xFFFFFFFFull;
     core::DoAudioDeviceInfo(&frame);
     return frame.rax;
+}
+
+// Playback: the third argument of SYS_AUDIO_WRITE and the second of op 10 name
+// one of the caller's own streams.
+void TestPlaybackStreams()
+{
+    Reset(core::CapSetUserLaunch());
+    g_proc.pid = 3;
+    g_playback_active = true;
+    alignas(4) unsigned char pcm[64] = {};
+    arch::TrapFrame frame{};
+    frame.rdi = reinterpret_cast<u64>(pcm);
+    frame.rsi = sizeof(pcm);
+    frame.rdx = 4;
+    core::DoAudioWrite(&frame);
+    EXPECT_EQ(frame.rax, 16ull);
+    EXPECT_EQ(g_write_owner, 3ull);
+    EXPECT_EQ(g_write_stream, 4u);
+    frame.rdi = 10;
+    frame.rsi = 4;
+    core::DoAudioDeviceInfo(&frame);
+    EXPECT_EQ(frame.rax, 1ull + 34ull);
+
+    // No such stream: nothing is written, not even to stream 0.
+    constexpr u64 kBad[] = {8, 1ull << 32};
+    for (const u64 bad : kBad)
+    {
+        g_write_stream = 99;
+        frame.rdi = reinterpret_cast<u64>(pcm);
+        frame.rsi = sizeof(pcm);
+        frame.rdx = bad;
+        core::DoAudioWrite(&frame);
+        EXPECT_EQ(frame.rax, 0ull);
+        EXPECT_EQ(g_write_stream, 99u);
+        frame.rdi = 10;
+        frame.rsi = bad;
+        core::DoAudioDeviceInfo(&frame);
+        EXPECT_EQ(frame.rax, 0ull);
+    }
+    g_playback_active = false;
 }
 
 void TestCaplessCallerDenied()
@@ -319,6 +369,7 @@ void TestGeneratedTablesKeepHandlerGate()
 
 int main()
 {
+    TestPlaybackStreams();
     TestCaplessCallerDenied();
     TestCaplessSeesNoCaptureDevice();
     TestCaplessPollLoopIsNotKilled();

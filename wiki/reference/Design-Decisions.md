@@ -19240,6 +19240,8 @@ Rejected:
 - `winhttp.dll` and `wininet.dll` share one response-head parser and body decoder
   (`userland/libs/common/duet_http_framing.h`). A connection that ends before the declared
   `Content-Length` or the last chunk is an error, never a short success.
+  Chunk framing has a limit too (4 KiB between two chunks, 64 KiB of trailer): it yields no body bytes and every
+  packet restarts the receive timeout, so without one a server could keep a single read from ever returning.
 - `SO_RCVTIMEO` / `SO_SNDTIMEO` are socket-layer state (`SocketSetRecvTimeout` / `SocketSetSendTimeout`),
   set through `kSockOpSetOpt` in milliseconds; an expired wait returns `-ETIMEDOUT`. Connect and resolve
   keep their fixed kernel limits.
@@ -19772,3 +19774,71 @@ Rejected:
   two-octet commands would earn a reply each and fill the shared send queue.
 - A writable or per-link GATT server: nothing needs it, and a shared read-only
   table leaves a peer nothing to change.
+
+### Bars inside a window cast no shadow; launcher inks are chosen by contrast (2026-12-21, fx-toolbar-launcher)
+
+- **Decision:** `AppToolbar` paints only inside its bounds and ends in a 1 px hairline (the app palette's `line` on Aurora themes, `window_border` on bitmap themes). The Quick Launcher resolves every colour against the fill it lands on (`quick_launcher_ink.h`): on-accent ink on a solid accent row, muted ink stepped from alpha 166 to 200 where 166 misses 4.5:1, the accent as a field outline only when it has 3:1. A result row starts with an icon, not a text tag. On the 8x8 path a desktop icon's name is drawn transparently inside a one-pixel outline on all eight neighbours; only the hovered icon gets a bar. The on-accent ink is whichever of `#0B0E13` and white has the higher contrast ratio on the accent (`QuickInkOnAccent`, review of 2026-12-22). A role app's window is titled as the launcher catalog lists the app.
+- **Why:** the picture review of 2026-12-21 found a dark band above and below every app toolbar on ten themes, white on a yellow selected row (1.07:1) on High Contrast, tag text at 1.02:1, and icon names in black bars on the five bitmap themes.
+- **Rules out:** a shadow on a control or bar that is flush with its window; a fixed white (or any fixed ink) on an accent fill; a row tag that is text in the tag's own colour; a hard drop shadow as the bitmap themes' stand-in for elevation; an opaque text cell over a wallpaper; a luma threshold for the on-accent ink; a second name for an app in its window title.
+
+Rejected:
+- Keeping the toolbar shadow and clipping it to the client area: it still darkens the body under the bar, and a bar flush with its window has no height to cast from.
+- `OverlayContrastInk` (notify.h) for the selected row: its inks are the toast's, not the design's on-accent pair. The file-local rule here is the one `UiOnAccent` (lane b1-type-chrome) implements and is to be replaced by it once both are on one branch.
+- Floating-point WCAG math in the painter: a 256-entry sRGB table gives the same ratios to within 0.01.
+- The on-accent ink by Rec. 601 luma above 140 (the first version here): with tactility off it wrote white on Duet Light's teal at 4.13:1 and on Duet Violet at 4.23:1, where near-black has 4.68 and 4.56.
+- Choosing an 8x8 icon name's ink by its ratio against `desktop_bg`: the wallpaper paints its own colours over that value (Duet Classic shows #118E8E where the table says #008080), so the name carries its own outline instead.
+
+### Overlapped socket calls ignore the socket timeouts (2026-12-22, m-storage-net)
+
+`SO_RCVTIMEO` and `SO_SNDTIMEO` bound blocking calls only. When the kernel reports a timeout to an overlapped
+`WSARecv` / `WSARecvFrom` / `WSASend`, `ws2_32.dll` asks again in place, and stops when `closesocket` ran for the
+handle since the operation was posted.
+
+Rejected:
+- Putting the operation back into its slot and going on with the next one: a second receive on the same socket would then get the data of the first.
+- Clearing the kernel timeout for the length of the call: a blocking `recv` on another thread would lose its limit.
+
+### Idle CPUs wait on a line of their own, with interrupts masked (2026-12-21, c-cpu-power)
+
+- **Decision:** On bare metal with MWAIT's "masked interrupt ends the wait" extension, the idle task publishes, monitors and retires a per-CPU wake line with IF=0. `SmpSendReschedIpi` stores to an open line instead of sending an interrupt. The MWAIT hint is C1, C1E or C6 from the shorter of the last and the average idle length.
+- **Why IF=0:** with interrupts on, the tick can switch to another task while the line still says "waiting"; the next waker then stores to a CPU that is not looking, and its task waits for the following tick.
+- **Rules out:** wake by store without `CPUID.05H:ECX[1:0]`, and under a hypervisor (QEMU TCG advertises the extension and faults on it). Those keep the plain wait.
+
+Rejected:
+- Monitoring `need_resched` itself: it shares a line with fields the owner writes all the time, and a remote store to it would race the owner's read-and-clear.
+- C8 and deeper: up to 0.9 ms to wake, and the 10 ms tick keeps idles too short to pay for it.
+- Judging the self-test by slow rounds: boot work on the same CPUs makes rounds slow too. The waker leaves the time of its store in the line instead, so a store the MWAIT missed is found by its age (over 0.5 ms) although the next tick hides it.
+- A per-model latency table like Linux's intel_idle: one conservative break-even (800 us, the largest among the named models) needs no upkeep and cannot pick a state too early.
+
+### HWP and CPPC behind their own switch (2026-12-21, c-cpu-power)
+
+- **Decision:** `cpufreq=auto` lets the hardware pick the frequency and sets only its energy preference from the scheduler's power bias. It is separate from `cpufreq=tune` and off by default. It answers the question the 2026-07-29 entry left to "a future EPP / idle-governor slice": HWP may be enabled, but only when the person booting asks for it.
+- **Why not the default:** the enable bits cannot be cleared until reset, and no real part has run this code. Turning it on by default needs the owner's decision after a bare-metal measurement.
+- **Rules out:** writing the preference on a part whose CPUID does not offer the field, enabling CPPC before its capabilities read back as a usable window, and a policy that overwrites an operating point set by hand.
+
+Rejected:
+- Applying it once at boot: APs come up later, the power policy changes with AC and battery, and S3 resets the registers. The environment monitor's tick covers all three.
+- 255 as the power-save preference: the system chooses this step by itself, so it must not make the desktop feel slow.
+
+### Win32 audio DLLs play from an engine thread in the process (2026-12-21, lane g-win-audio)
+
+- `userland/libs/common/duet_audio_engine.h` is included by winmm, winmm_32, xaudio2_8, mmdevapi and dsound.
+  One thread per DLL and process mixes 10 ms blocks and keeps 50 ms queued in the kernel ring. This replaces
+  the "synchronous XAudio2" decision of 2026-12-13 (w3e-g4): the ring takes at most 83 ms and does not block,
+  so it never paced anything.
+- Completion (`WHDR_DONE`, DirectSound status, WASAPI clock) follows what has been heard, from
+  `SYS_AUDIO_DEVICE_INFO` op 10. XAudio2 buffer callbacks follow processing, as on Windows.
+- Callbacks run on the engine thread with no lock held. DLLs join the thread on the last release, because
+  FreeLibrary really unmaps the code.
+- Each DLL is a kernel stream of its own (third argument of `SYS_AUDIO_WRITE`, 0..7), with its own write
+  position and level. With one level per process an engine took the other DLL's sound for its own queue and never
+  mixed. A USB output sums the streams in its ring, as the HDA ring does.
+
+Rejected:
+- A blocking `SYS_AUDIO_WRITE`: the caller's thread would still be the mixer, two voices would still play one
+  after the other, and a refilled XAudio2 voice would still hold `Start`.
+- Counting the outstanding frames in each engine over one write position per process: nobody would starve, but
+  two DLLs would still play one after the other at half speed.
+- Reading the raw DMA position (op 8) from the DLLs: it wraps every 85 ms and does not say what is queued.
+- An audio server process: it needs a shared-memory port and a policy for its caps; the per-process engine can
+  move behind one later without a change to the DLLs' front ends.

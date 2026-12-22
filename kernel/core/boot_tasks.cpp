@@ -1112,9 +1112,16 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
             num_buf[pos++] = rev[--ri];
         }
         num_buf[pos] = '\0';
+        char toast[48] = "Copied ";
+        duetos::u32 out = 7u;
+        for (duetos::u32 i = 0u; num_buf[i] != '\0' && out + 1u < sizeof(toast); ++i)
+        {
+            toast[out++] = num_buf[i];
+        }
+        toast[out] = '\0';
         CompositorLock();
         WindowClipboardSetText(num_buf);
-        NotifyShow(act.label[0] != '\0' ? act.label : num_buf);
+        NotifyShow(toast);
         compose_desktop_locked();
         CompositorUnlock();
         SerialWrite("[ui] palette copy-math\n");

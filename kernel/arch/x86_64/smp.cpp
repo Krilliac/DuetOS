@@ -30,6 +30,7 @@
 #include "mm/kstack.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "sched/idle.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "util/string.h"
@@ -1012,6 +1013,11 @@ void SmpSendReschedIpi(u32 cpu_id)
     }
     cpu::PerCpu* target = SmpGetPercpu(cpu_id);
     if (target == nullptr)
+    {
+        return;
+    }
+    // A CPU waiting on its wake line needs a store, not an interrupt.
+    if (sched::IdleWakeByStore(cpu_id))
     {
         return;
     }

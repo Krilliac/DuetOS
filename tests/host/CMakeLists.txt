@@ -188,6 +188,13 @@ add_test(
             --self-test
 )
 
+# The default time limit of tools/qemu/run-stress.sh must fit every mode.
+add_test(
+    NAME run_stress_timeout
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-run-stress-timeout.py"
+)
+
 add_test(
     NAME capability_access_static
     COMMAND Python3::Interpreter
@@ -2209,6 +2216,16 @@ host_kernel_function(fpu_task_area sched/sched.cpp "bool AllocFpuState" alloc_fp
 add_host_test(sxs_reloc)
 host_kernel_function(sxs_reloc loader/sxs_dll.cpp "u64 MapAndAppend" sxs_map_and_append)
 target_sources(test_sxs_reloc PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/dll_place.cpp")
+# The side-by-side DLL cache gives up unused files before it refuses a DLL for want of memory.
+add_host_test(sxs_cache_memory)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool CacheDetachOneLruUnusedLocked" sxs_cache_detach_one)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool CacheDetachRoomLocked" sxs_cache_detach_room)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "CacheEntry* CacheFindLocked" sxs_cache_find)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool CachePlaceLocked" sxs_cache_place)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "void FreeDetachedBuffers" sxs_cache_free_detached)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool ReadCached" sxs_cache_read_cached)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "u32 SxsCacheEvictUnused" sxs_cache_evict_unused)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "void SxsCacheRelease" sxs_cache_release)
 add_host_test(fat32_write_bounds)
 add_host_test(fat32_geometry)
 add_host_test(owned_write_registry)
@@ -11150,8 +11167,9 @@ if(NOT MSVC)
     endif()
 
     # DP-02: network byte order, localhost matching and the PE32 Winsock /
-    # IP Helper layouts, on both ws2_32 sources.
-    foreach(_dpn ws2_32_addr ws2_32_32_layout)
+    # IP Helper layouts, on both ws2_32 sources. The third runs the overlapped
+    # calls and their worker against a socket with SO_RCVTIMEO / SO_SNDTIMEO.
+    foreach(_dpn ws2_32_addr ws2_32_32_layout ws2_32_overlapped_timeout)
         add_executable(test_dp_${_dpn} test_dp_${_dpn}.c)
         target_compile_options(test_dp_${_dpn} PRIVATE ${_dp_win32_c_flags})
         add_test(NAME dp_${_dpn} COMMAND test_dp_${_dpn})
@@ -12155,6 +12173,10 @@ host_kernel_function(shell_overlay_handover security/login.cpp "void ScrubDeskto
 # fx-shell review 2: the main-drive name index behind the start menu / Quick Launcher file search (bounded breadth-first
 # walk, never a cut path, nothing deeper than Files walks), its catalog rows, and which hidden windows a catalog lists.
 add_host_test(drive_index)
+# The kernel half: the UI ticker walks the drive only after something was written to it.
+add_host_test(drive_index_refresh)
+target_compile_definitions(test_drive_index_refresh PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_drive_index_refresh PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/drive_index.cpp")
 
 # fx-shell: static guard that the kernel still calls the pieces above (start routing and its input line, popup, dock,
 # stats, wallpaper, the shared overlay predicate, FilesOpenPath). Runs without a build.
@@ -12196,6 +12218,34 @@ if(NOT MSVC)
         APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
     )
 endif()
+
+# What the exFAT driver remembers of the FAT ends with the block generation.
+add_host_test(exfat_device_change)
+target_compile_definitions(test_exfat_device_change PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_exfat_device_change
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat.cpp"
+)
+add_dependencies(test_exfat_device_change duetos_exfat_host_rust)
+target_link_libraries(
+    test_exfat_device_change
+    PRIVATE
+        "${DUETOS_EXFAT_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_exfat_device_change
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
+)
+
+# The DuetFS block-handle backend: runs of blocks, their bounds and cache_id.
+add_host_test(duetfs_block_runs)
+target_compile_definitions(test_duetfs_block_runs PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_duetfs_block_runs
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/duetfs_block_dev.cpp"
+)
 
 # b1-exfat-duetfs: laying another filesystem over a block device makes DuetFS
 # forget the mount state it keeps.
@@ -12754,3 +12804,105 @@ endif()
 
 # Lane d-nic: the wired NIC drivers' send and receive paths over fake rings.
 include("${CMAKE_CURRENT_SOURCE_DIR}/nic_driver_paths.cmake")
+
+# fx-toolbar-launcher: an app toolbar paints inside its own rectangle and ends
+# in a hairline. Real app_toolbar.cpp, app_palette.cpp and shadow.cpp (baked
+# atlas shared with shadow_edge_join) on a pixel buffer, over the twelve
+# palettes lifted out of theme.cpp.
+add_host_test(app_toolbar_paint)
+target_sources(test_app_toolbar_paint PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_toolbar.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_palette.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/shadow.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
+)
+target_include_directories(test_app_toolbar_paint PRIVATE "${_fx_aa_shadow_atlas_dir}")
+fuvm_extract_span(app_toolbar_paint drivers/video/theme.cpp
+    "constexpr Theme kClassic = {" "constinit ThemeId g_current = ThemeId::Duet;" tb_theme_tables)
+if(NOT MSVC)
+    target_compile_options(test_app_toolbar_paint PRIVATE
+        -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
+endif()
+
+# fx-toolbar-launcher: every piece of the Quick Launcher can be read on all
+# twelve themes. QuickLauncherRender and its file-local helpers lifted out of
+# quick_launcher.cpp, run against a recorder over theme.cpp's own palettes.
+add_host_test(quick_launcher_ink)
+fuvm_extract_span(quick_launcher_ink drivers/video/theme.cpp
+    "constexpr Theme kClassic = {" "constinit ThemeId g_current = ThemeId::Duet;" qli_theme_tables)
+host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "bool IsLightRgb" qli_is_light)
+host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "void FormatUint" qli_format_uint)
+host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "void AppendStr" qli_append_str)
+host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "void DrawClippedText" qli_draw_clipped)
+host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "void FillPanelShape" qli_fill_panel)
+host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "void DrawPanelOutline" qli_draw_outline)
+host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "const char* KindTagLabel" qli_kind_tag)
+host_kernel_function_optional(quick_launcher_ink drivers/video/quick_launcher.cpp "const char* EnterHintFor" qli_enter_hint)
+host_kernel_function(quick_launcher_ink drivers/video/quick_launcher.cpp "void QuickLauncherRender" qli_render)
+if(NOT MSVC)
+    target_compile_options(test_quick_launcher_ink PRIVATE
+        -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
+endif()
+
+# fx-toolbar-launcher: desktop icon names stand on the wallpaper, not in bars.
+# DesktopIconsPaint with its icon table and grid lifted out of
+# desktop_icons.cpp, run against a recorder over theme.cpp's own palettes.
+add_host_test(desktop_icon_labels)
+fuvm_extract_span(desktop_icon_labels drivers/video/theme.cpp
+    "constexpr Theme kClassic = {" "constinit ThemeId g_current = ThemeId::Duet;" dil_theme_tables)
+fuvm_extract_span(desktop_icon_labels drivers/video/desktop_icons.cpp
+    "struct Icon\n{" "int g_hover = -1;" dil_icon_table)
+fuvm_extract_span(desktop_icon_labels drivers/video/desktop_icons.cpp
+    "constexpr u32 kTopY = 24;" "constexpr u32 kAuroraRadius = 10;" dil_grid)
+host_kernel_function(desktop_icon_labels drivers/video/desktop_icons.cpp "u32 Rec601Luma" dil_luma)
+host_kernel_function(desktop_icon_labels drivers/video/desktop_icons.cpp "void IconCell" dil_icon_cell)
+host_kernel_function(desktop_icon_labels drivers/video/desktop_icons.cpp "void DesktopIconsPaint" dil_paint)
+if(NOT MSVC)
+    target_compile_options(test_desktop_icon_labels PRIVATE
+        -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function -Wno-unused-const-variable)
+endif()
+
+# Bold text on the 8x8 themes: ChromeTextDraw's second pass must not erase the
+# first. The function is lifted out of chrome_text.cpp and paints into a buffer.
+add_host_test(chrome_text_bold)
+host_kernel_function(chrome_text_bold drivers/video/chrome_text.cpp "void ChromeTextDraw" ctb_draw)
+
+# fx-toolbar-launcher: an app's window is titled as the launcher lists the app
+# (one program, one name). Static scan of the catalog and the WindowRegister
+# calls; runs without a build.
+add_test(NAME app_window_title_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-app-window-title-contract.py")
+
+# c-cpu-power: MWAIT state selection from recorded CPUID tables and the
+# write-to-wake line (kernel/sched/idle_policy.h), two real threads.
+add_host_test(cpu_idle_policy)
+find_package(Threads REQUIRED)
+target_link_libraries(test_cpu_idle_policy PRIVATE Threads::Threads)
+
+# c-cpu-power: `cpufreq=auto` (kernel/arch/x86_64/cpufreq_policy.h) against
+# recorded CPUID and MSR tables; every register access is logged.
+add_host_test(cpufreq_policy)
+
+# g-win-audio: the Win32 audio DLLs (winmm, winmm_32, xaudio2_8, mmdevapi, dsound) against a model of the kernel's
+# playback ring and a fake clock (duet_audio_fake_device.h). Each test compiles the shipping DLL source.
+if(NOT MSVC)
+    foreach(_gwa resampler winmm winmm_32 xaudio2 wasapi dsound two_dlls)
+        add_executable(test_gwa_${_gwa} test_gwa_${_gwa}.c)
+        target_compile_options(test_gwa_${_gwa} PRIVATE
+            -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+            -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+            -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type)
+        target_link_libraries(test_gwa_${_gwa} PRIVATE Threads::Threads)
+        add_test(NAME gwa_${_gwa} COMMAND test_gwa_${_gwa})
+        set_tests_properties(gwa_${_gwa} PROPERTIES TIMEOUT 60)
+    endforeach()
+    # Two DLLs in one process: each has its own copy of the engine, so each is a source file of its own.
+    target_sources(test_gwa_two_dlls PRIVATE test_gwa_two_dlls_dsound.c)
+endif()
+add_host_test(gwa_usb_mix)
+target_compile_definitions(test_gwa_usb_mix PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_gwa_usb_mix PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_hdmi.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_pcm.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_audio.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/audio/audio_backend.cpp")

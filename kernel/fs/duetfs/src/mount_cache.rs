@@ -9,7 +9,8 @@
 // The one rule: the kept state equals what a fresh mount would read. So:
 //   - `take` moves the state OUT of the slot for the length of a call and
 //     `put` moves it back only after a clean finish. Every early return,
-//     device error, failed transaction and forgotten path loses the state,
+//     device error, bad block CRC, failed transaction and forgotten path
+//     loses the state,
 //     which costs the next call a normal mount and nothing else.
 //   - One slot, for all volumes. Two handles that name the same medium
 //     therefore never both have state: using one drops the other's.
