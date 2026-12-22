@@ -204,7 +204,7 @@ The same kernel send backend is used by native sockets and Win32 sockets.
 | Domain | Backend owner | Status summary |
 |---|---|---|
 | File I/O (read path) | Kernel VFS + FAT32/ext4 + storage drivers | Working end-to-end |
-| File I/O (write path) | Kernel VFS + FAT32/exFAT/DuetFS | Bounded writes work |
+| File I/O (write path) | Kernel VFS + FAT32/DuetFS | Bounded writes work |
 | Registry | Kernel-owned (`SYS_REGISTRY`), persisted in `REGISTRY.HIV` | Working |
 | Heap/thread primitives | Kernel process/thread + Win32 syscall surface | Working in live fixtures |
 | Windowing/GDI basic path | Kernel window/compositor + GDI object plumbing | Working for basic paint/pump/tests |
@@ -247,7 +247,7 @@ Security policy is process-centric and capability-driven (not setuid-centric).
     |
     +--> [ramfs/tmpfs]
     +--> [FAT32 read + bounded write]
-    +--> [exFAT read + bounded write]
+    +--> [exFAT read-only through the VFS]
     +--> [NTFS / ext4, foreign volumes read-only]
 
 Block path:
