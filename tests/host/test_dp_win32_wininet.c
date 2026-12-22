@@ -507,6 +507,33 @@ static void test_concurrent_close_of_one_handle(void)
     W2A_EXPECT(g_own_handle_lost == 0);
 }
 
+/* One thread sets a session's timeouts while another opens connections from
+ * it: legal, so neither may read half of what the other writes. */
+#define TIMEOUT_ROUNDS 500
+
+static void* set_timeouts_worker(void* session)
+{
+    for (int i = 0; i < TIMEOUT_ROUNDS; ++i)
+        W2A_EXPECT(set_own_timeout((HANDLE)session) == 1);
+    return 0;
+}
+
+static void test_timeouts_set_while_connecting(void)
+{
+    pthread_t thread;
+    HANDLE session = InternetOpenA("dp", 1, (const char*)0, (const char*)0, 0);
+    W2A_EXPECT(session != (HANDLE)0);
+    W2A_EXPECT(pthread_create(&thread, 0, set_timeouts_worker, session) == 0);
+    for (int i = 0; i < TIMEOUT_ROUNDS; ++i)
+    {
+        HANDLE connect = InternetConnectA(session, "example.com", 80, (const char*)0, (const char*)0, 3, 0, 0);
+        W2A_EXPECT(connect != (HANDLE)0);
+        InternetCloseHandle(connect);
+    }
+    pthread_join(thread, 0);
+    InternetCloseHandle(session);
+}
+
 /* Handle values no open returned: kind 0 (what a free slot holds), a slot past
  * the pool, an unknown kind, no magic, more than 16 bits. */
 static void test_made_up_handles(void)
@@ -537,5 +564,6 @@ int main(void)
     test_close_during_close();
     test_late_close_spares_open_url();
     test_concurrent_close_of_one_handle();
+    test_timeouts_set_while_connecting();
     return w2a_finish("dp_win32_wininet");
 }

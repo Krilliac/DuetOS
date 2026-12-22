@@ -11062,6 +11062,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_context.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_isoch.cpp"
 )
+target_link_libraries(test_xhci_isoch PRIVATE Threads::Threads)
 
 # L16 (btusb-fw-not-downloaded): Realtek epatch v1 project/chip selection,
 # multi-record backward extension parser, 0xFC6D Read ROM Version, and 0xFC20
@@ -13458,3 +13459,116 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
     target_compile_options(test_ghash_wipe PRIVATE -O0 -fno-sanitize=address,thread,undefined)
     target_link_options(test_ghash_wipe PRIVATE -fno-sanitize=address,thread,undefined)
 endif()
+
+# LG-13: disk quotas applied by the mount registry (fs/quota_policy.cpp), with
+# the mount / unmount bodies sliced from fs/mount.cpp.
+add_host_test(quota_mount_policy)
+target_compile_definitions(test_quota_mount_policy PRIVATE DUETOS_HOST_TEST=1)
+# The sliced mount.cpp narrows StrLen to u32 as the kernel build allows.
+target_compile_options(test_quota_mount_policy PRIVATE $<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wno-shorten-64-to-32>)
+target_sources(
+    test_quota_mount_policy
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy.cpp"
+)
+host_kernel_function(quota_mount_policy fs/mount.cpp "void StrCopyCapped" qmp_str_copy_capped)
+host_kernel_function(quota_mount_policy fs/mount.cpp "bool ValidMountPoint" qmp_valid_mount_point)
+host_kernel_function(quota_mount_policy fs/mount.cpp "MountId MountPinnedImpl" qmp_mount_pinned_impl)
+host_kernel_function(quota_mount_policy fs/mount.cpp "bool VfsUmount" qmp_vfs_umount)
+
+# c-quota review: the real quota policy under the FAT32 mutators, with the
+# caller's uid sliced from fs/quota_policy_kernel.cpp (CQ-1, CQ-3).
+target_sources(
+    test_fat32_concurrency_wave14
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy.cpp"
+)
+host_kernel_function(fat32_concurrency_wave14 fs/quota_policy_kernel.cpp "u32 QuotaPolicyCallerUid" cq_caller_uid)
+
+# c-quota review: the Win32 routes' charges and refunds under the real quota
+# policy (CQ-7, CQ-10).
+target_sources(
+    test_dp_file_route_security
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy.cpp"
+)
+
+# c-quota review: open(O_TRUNC) on FAT32 refunds the freed blocks (CQ-7).
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "i64 OpenOnFat32VolumeOnce" rvq_open_fat32_once)
+
+# c-quota second review: the volume lookup and the system-write mark under the
+# unlinked-while-open quota cases are the kernel's own.
+host_kernel_function(fat32_concurrency_wave14 fs/quota_policy_kernel.cpp "u32 QuotaPolicyFat32Index" cq_fat32_index)
+host_kernel_function(fat32_concurrency_wave14 fs/quota_policy_kernel.cpp "bool QuotaPolicySystemWrite" cq_system_write)
+host_kernel_function(fat32_concurrency_wave14 fs/quota_policy_kernel.cpp "u64 QuotaPolicyOrphanBlocks" cq_orphan_blocks)
+
+# truncate(2) on FAT32 under the real quota policy.
+target_sources(test_ramvol_vfs_quota_lg PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy.cpp")
+
+# The /QUOTA.DAT flush task: retry back-off, one warning per failure streak, and
+# idle once there is nothing left to keep.
+add_host_test(quota_flush_task)
+target_compile_definitions(test_quota_flush_task PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_quota_flush_task
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy_kernel.cpp"
+)
+
+# s-usb-robust: control transfers to a device that refuses, stays silent or goes
+# away. Real xHCI TUs against a controller thread. xhci_enum.cpp uses GCC/Clang
+# __atomic builtins, so skipped under cl.exe.
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    add_host_test(xhci_ep0_robust)
+    target_compile_definitions(test_xhci_ep0_robust PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(
+        test_xhci_ep0_robust
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_complete.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_context.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_control.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_descparse.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_enum.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ep_recover.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ring.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_speed.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp"
+    )
+    target_link_libraries(test_xhci_ep0_robust PRIVATE Threads::Threads)
+endif()
+
+# s-usb-robust: `bt events` while the adapter is unplugged or replaced.
+add_host_test(bt_diag_unplug)
+target_compile_definitions(test_bt_diag_unplug PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_bt_diag_unplug PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/diag.cpp")
+host_kernel_function(bt_diag_unplug shell/shell_bluetooth.cpp "void CmdBt" bdu_cmd_bt)
+
+# s-usb-robust: a prompt that captures the keyboard gets the keys of every USB
+# keyboard, boot report or NKRO.
+add_host_test(hid_nkro_prompt)
+target_compile_definitions(
+    test_hid_nkro_prompt PRIVATE DUETOS_HOST_TEST=1 DUETOS_HOSTED_TEST=1 DUETOS_HOST_HID_CAPTURE=1
+)
+target_sources(
+    test_hid_nkro_prompt
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_console.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
+)
+host_kernel_function(hid_nkro_prompt drivers/usb/xhci_input.cpp "void HidKeyboardReportInject" hnp_report_inject)
+
+# A virtio keyboard that goes away with keys down.
+add_host_test(virtio_input_unplug)
+target_compile_definitions(test_virtio_input_unplug PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(virtio_input_unplug drivers/virtio/virtio_input.cpp "u8 ModMask" viu_mod_mask)
+host_kernel_function_optional(virtio_input_unplug drivers/virtio/virtio_input.cpp "void ReleaseHeldInput" viu_release_held)
+host_kernel_function(virtio_input_unplug drivers/virtio/virtio_input.cpp "void VirtioInputQuiesceSlot" viu_quiesce_slot)

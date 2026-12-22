@@ -158,19 +158,17 @@ u32 BluetoothDiagAdapterCount()
 {
     return 0u;
 }
-const BluetoothAdapter& BluetoothDiagAdapter(u32)
+bool BluetoothDiagAdapterCopy(u32, BluetoothAdapter*)
 {
-    static const BluetoothAdapter none{};
-    return none;
+    return false;
 }
 u32 BluetoothDiagEventRingFill(u32)
 {
     return 0u;
 }
-const BluetoothEventRecord& BluetoothDiagEventRingAt(u32, u32)
+bool BluetoothDiagEventCopy(u32, u32, BluetoothEventRecord*)
 {
-    static const BluetoothEventRecord none{};
-    return none;
+    return false;
 }
 } // namespace duetos::net::bluetooth
 

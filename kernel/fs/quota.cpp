@@ -461,6 +461,28 @@ QuotaStatus QuotaSetLimit(u32 volume_id, u32 uid, u64 block_soft, u64 block_hard
     return QuotaStatus::Ok;
 }
 
+QuotaStatus QuotaRestoreGrace(u32 volume_id, u32 uid, u64 block_deadline, u64 inode_deadline)
+{
+    QuotaLockGuard guard(g_quota_lock);
+
+    QuotaEntry* entry = (FindVolumeLocked(volume_id) != nullptr) ? FindEntryLocked(volume_id, uid) : nullptr;
+    if (entry == nullptr)
+    {
+        return QuotaStatus::NotTracked;
+    }
+    if (block_deadline != 0ull && QuotaIsOverBlockSoft(*entry))
+    {
+        entry->block_grace_active = true;
+        entry->block_grace_deadline = block_deadline;
+    }
+    if (inode_deadline != 0ull && QuotaIsOverInodeSoft(*entry))
+    {
+        entry->inode_grace_active = true;
+        entry->inode_grace_deadline = inode_deadline;
+    }
+    return QuotaStatus::Ok;
+}
+
 QuotaStatus QuotaQuery(u32 volume_id, u32 uid, QuotaEntry* out)
 {
     if (out == nullptr)

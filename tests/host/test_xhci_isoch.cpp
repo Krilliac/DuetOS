@@ -25,7 +25,11 @@
 #include "sched/sched.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <functional>
+#include <thread>
 
 namespace
 {
@@ -443,6 +447,157 @@ void TestConfigureSubmitPollWrapAndDrop()
     EXPECT_EQ(dev.isoch_in.mps, 64u);
 }
 
+// ---- one input-context page per device, several tasks ----
+
+// PostEvent for a consumer that is already spinning on the ring: the cycle bit
+// becomes visible last.
+void PostEventLive(u32 type, u64 ptr, u32 status, u8 slot_id)
+{
+    Trb& t = g_evt[g_evt_produce++];
+    t.param_lo = static_cast<u32>(ptr);
+    t.param_hi = static_cast<u32>(ptr >> 32u);
+    t.status = status;
+    std::atomic_ref<u32>(t.control).store((type << 10u) | (static_cast<u32>(slot_id) << 24u) | 1u,
+                                          std::memory_order_release);
+}
+
+bool CommandQueued(u32 idx)
+{
+    return (std::atomic_ref<u32>(g_cmd[idx].control).load(std::memory_order_acquire) & 1u) != 0u;
+}
+
+bool WaitCommandQueued(u32 idx, u32 ms)
+{
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (!CommandQueued(idx))
+    {
+        if (std::chrono::steady_clock::now() >= end)
+            return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+struct ContextOp
+{
+    const char* name;
+    std::function<bool()> run;
+    u32 drop_flags; // Input Control Context DW0 while its command is in flight
+    u32 add_flags;  // DW1
+};
+
+// Input Control Context flags, read as the controller would fetch them.
+u32 InputContextFlags(u32 dword)
+{
+    return std::atomic_ref<u32>(reinterpret_cast<u32*>(g_input_ctx.data())[dword]).load(std::memory_order_acquire);
+}
+
+// `first` has queued its Configure Endpoint and the controller has not fetched
+// the page yet. `second`, on another task, must leave the page and the command
+// ring alone until that command has completed; then it runs normally.
+void CheckContextOwnedUntilCompletion(const ContextOp& first, const ContextOp& second)
+{
+    const u32 failures_before = static_cast<u32>(duetos_host_test::failure_count());
+    ResetAll(/*ctx_bytes=*/32u, /*speed=*/3u);
+    DeviceState& dev = g_devices[0];
+    const u64 token = XhciMakeDeviceToken(0u, dev.device_gen);
+    u32 cmd = 0u;
+    if (first.drop_flags != 0u)
+    {
+        PostEvent(kTrbTypeCmdCompletion, PhysOf(&g_cmd[0]), kCompletionCodeSuccess << 24u, dev.slot_id);
+        EXPECT_TRUE(XhciConfigureIsochEndpointByToken(token, 0x03u, 192u, 4u, nullptr));
+        cmd = 1u;
+    }
+
+    std::atomic<int> first_ok{-1};
+    std::atomic<int> second_ok{-1};
+    std::thread a([&] { first_ok.store(first.run() ? 1 : 0); });
+    EXPECT_TRUE(WaitCommandQueued(cmd, 5000u));
+    EXPECT_EQ(InputContextFlags(0u), first.drop_flags);
+    EXPECT_EQ(InputContextFlags(1u), first.add_flags);
+
+    std::thread b([&] { second_ok.store(second.run() ? 1 : 0); });
+    EXPECT_FALSE(WaitCommandQueued(cmd + 1u, 50u));
+    EXPECT_EQ(InputContextFlags(0u), first.drop_flags);
+    EXPECT_EQ(InputContextFlags(1u), first.add_flags);
+    EXPECT_EQ(second_ok.load(), -1);
+
+    PostEventLive(kTrbTypeCmdCompletion, PhysOf(&g_cmd[cmd]), kCompletionCodeSuccess << 24u, dev.slot_id);
+    a.join();
+    EXPECT_EQ(first_ok.load(), 1);
+    EXPECT_TRUE(WaitCommandQueued(cmd + 1u, 5000u));
+    EXPECT_EQ(InputContextFlags(0u), second.drop_flags);
+    EXPECT_EQ(InputContextFlags(1u), second.add_flags);
+    PostEventLive(kTrbTypeCmdCompletion, PhysOf(&g_cmd[cmd + 1u]), kCompletionCodeSuccess << 24u, dev.slot_id);
+    b.join();
+    EXPECT_EQ(second_ok.load(), 1);
+    if (static_cast<u32>(duetos_host_test::failure_count()) != failures_before)
+        std::fprintf(stderr, "  ^ %s, then %s\n", first.name, second.name);
+}
+
+void TestInputContextHasOneOwner()
+{
+    auto token = [] { return XhciMakeDeviceToken(0u, g_devices[0].device_gen); };
+    const ContextOp drop{"isoch drop", [=] { return XhciDropIsochEndpointByToken(token(), 0x03u); }, 1u << 6, 1u};
+    const ContextOp isoch{"isoch configure",
+                          [=] { return XhciConfigureIsochEndpointByToken(token(), 0x04u, 192u, 4u, nullptr); }, 0u,
+                          1u | (1u << 8)};
+    const ContextOp bulk_in{"bulk-IN configure", [=] { return XhciConfigureBulkEndpointByToken(token(), 0x81u, 512u); },
+                            0u, 1u | (1u << 3)};
+    const ContextOp bulk_out{"bulk-OUT configure", [=]
+                             { return XhciConfigureBulkEndpointByToken(token(), 0x02u, 512u); }, 0u, 1u | (1u << 4)};
+    const ContextOp int_in{"interrupt-IN configure",
+                           [=] { return XhciConfigureInterruptInEndpointByToken(token(), 0x85u, 16u, 6u); }, 0u,
+                           1u | (1u << 11)};
+    const ContextOp int_out{"interrupt-OUT configure",
+                            [=] { return XhciConfigureInterruptOutEndpointByToken(token(), 0x06u, 16u, 6u); }, 0u,
+                            1u | (1u << 12)};
+    CheckContextOwnedUntilCompletion(drop, bulk_in);
+    CheckContextOwnedUntilCompletion(bulk_in, int_in);
+    CheckContextOwnedUntilCompletion(int_in, int_out);
+    CheckContextOwnedUntilCompletion(int_out, isoch);
+    CheckContextOwnedUntilCompletion(isoch, bulk_out);
+    // The later command never publishes fewer contexts than the earlier one
+    // configured: the high-water mark is read after the wait, not before it.
+    EXPECT_EQ(g_devices[0].ctx_entries_high_water, 8u);
+
+    // Two tasks asking for the same endpoint: one command, one ring.
+    ResetAll(/*ctx_bytes=*/32u, /*speed=*/3u);
+    std::atomic<u32> granted{0u};
+    std::thread a([&] { granted += bulk_in.run() ? 1u : 0u; });
+    std::thread b([&] { granted += bulk_in.run() ? 1u : 0u; });
+    EXPECT_TRUE(WaitCommandQueued(0u, 5000u));
+    EXPECT_FALSE(WaitCommandQueued(1u, 50u));
+    PostEventLive(kTrbTypeCmdCompletion, PhysOf(&g_cmd[0]), kCompletionCodeSuccess << 24u, 3u);
+    if (WaitCommandQueued(1u, 50u))
+        PostEventLive(kTrbTypeCmdCompletion, PhysOf(&g_cmd[1]), kCompletionCodeSuccess << 24u, 3u);
+    a.join();
+    b.join();
+    EXPECT_EQ(granted.load(), 2u);
+    EXPECT_EQ(g_page_next, 1u);
+    EXPECT_FALSE(CommandQueued(1u));
+}
+
+// A task that waits for the page must not keep a removed device busy.
+void TestInputContextWaiterLeavesWithTheDevice()
+{
+    ResetAll(/*ctx_bytes=*/32u, /*speed=*/3u);
+    DeviceState& dev = g_devices[0];
+    const u64 token = XhciMakeDeviceToken(0u, dev.device_gen);
+    std::thread a([&] { (void)XhciConfigureBulkEndpointByToken(token, 0x81u, 512u); });
+    EXPECT_TRUE(WaitCommandQueued(0u, 5000u));
+    std::atomic<int> waiter{-1};
+    std::thread b([&] { waiter.store(XhciConfigureBulkEndpointByToken(token, 0x02u, 512u) ? 1 : 0); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::atomic_ref<bool>(dev.gone).store(true, std::memory_order_release);
+    b.join();
+    EXPECT_EQ(waiter.load(), 0);
+    EXPECT_FALSE(CommandQueued(1u));
+    PostEventLive(kTrbTypeCmdCompletion, PhysOf(&g_cmd[0]), kCompletionCodeSuccess << 24u, dev.slot_id);
+    a.join();
+    EXPECT_EQ(dev.op_inflight, 0u);
+}
+
 } // namespace
 
 int main()
@@ -451,5 +606,7 @@ int main()
     TestPatchIsochEpContextAndDropContext();
     TestRetireCount();
     TestConfigureSubmitPollWrapAndDrop();
+    TestInputContextHasOneOwner();
+    TestInputContextWaiterLeavesWithTheDevice();
     return duetos_host_test::finish_main("xhci_isoch");
 }

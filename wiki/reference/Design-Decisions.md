@@ -20217,3 +20217,45 @@ Rejected:
 - **Why:** they are functions of the subkey H, and the multiplication before ctmul64 wiped its intermediates. A wipe inside `Block` costs speed on the AEAD path (host, GHASH alone, best of many, ns/byte at 16 KiB: 1.39 without a wipe, 2.19 with `VolatileZero` per block, 1.67 with a word-wise volatile wipe per block, 1.38 with the member). The object is wiped word by word: byte by byte, the larger object cost about 16 % on 64-byte inputs (1.70 against 1.98; word by word 1.75).
 - **Rules out:** a per-block wipe; claiming that nothing of H stays on the stack. Compiler temporaries and the helpers' frames are outside what C++ can wipe, above all under `-O0` with UBSan.
 - **Revisit when:** `Ghash` objects start to live longer than one record, so that the last block's intermediates stay in memory for long.
+
+## 2026-12-21 - Disk quotas: keyed by mount point, charged through a header-only hook table (claude/c-quota)
+
+- **Decision:** quota settings are keyed by mount point and applied by the mount registry; FAT32 and RamVol mutators charge inodes and refund deletes through `fs/quota_hooks.h`; usage persists in the system-reserved `/QUOTA.DAT`.
+- **Why:** a block handle changes across boots; hooking each front end would miss the next one; a header-only table adds no link dependency to the many host tests that compile the mutators.
+- **Rules out:** keying limits by block handle; quotas on a backend whose delete path does not refund (usage would only grow); storing the settings where a limited user can write them.
+- **Revisit when:** a filesystem stores file owners (usage can then be recounted at mount instead of saved).
+
+
+## 2026-12-21 - Disk quotas: per uid, kernel tasks outside them (claude/c-quota review)
+
+- **Decision:** a task with no `Process` is never charged, refused or refunded as a deleter. RamVol refunds the recorded creator; FAT32 refunds the deleting process. Soft-limit grace is saved as a wall-clock end time. Quotas stay keyed on the process `fs_uid` and are documented as such: today that limits uid 0 (system services and what they start), because user-started programs (65534) see no mounted volume.
+- **Why:** blocks are charged by the syscall layer, which kernel writers bypass, so refunding their deletes wore down other users' counts, and holding them to uid 0's limit stopped the session and log writers.
+- **Rules out:** refunding a kernel task's FAT32 delete (nothing says it was ever charged); charging kernel tasks to uid 0; presenting uid quotas as per-account quotas.
+- **Revisit when:** FAT32 charges are recorded per file (persisted), or accounts get their own process uid.
+
+## 2026-12-22 - Disk quotas: a file unlinked while open counts until it closes, but is never saved (claude/c-quota second review)
+
+- **Decision:** FAT32 refunds blocks where the cluster chain is freed, to the uid recorded in the orphan row at unlink. While the file is open its blocks count against the limit; `/QUOTA.DAT` and the usage kept across an unmount leave them out.
+- **Why:** refunding at unlink leaked every later write for good, and saving the open file's blocks would leak them at each restart, because the orphan row is gone after it.
+- **Rules out:** refunding at unlink and not charging writes to an unlinked file (a program could then fill the disk past its limit); passing a volume pointer to the quota hooks without holding that volume's lock.
+
+### One owner word for a USB device's input context (2026-12-22, s-usb-robust)
+
+Configuring an endpoint holds `DeviceState::ctx_in_use` (`InputContextScope`)
+until the command has completed; waiters sleep and give up when the device is
+gone.
+
+Rejected:
+- A `sched::Mutex` in `DeviceState`: a waiter could not leave when the device goes, so it would hold its device-operation pin past the detach drain deadline and get the record quarantined.
+- One input-context page per class driver: `ctx_entries_high_water` would still need one owner, and each device would cost more pages.
+- Holding `Runtime::cmd_lock` across the command: it is a spinlock shared by every device on the controller.
+
+### EP0 is recovered by the transfer that broke it (2026-12-22, s-usb-robust)
+
+A control transfer that fails or is never answered recovers EP0 before it
+returns, with the command sequence the bulk endpoints already use.
+
+Rejected:
+- Recovery left to the callers (as for bulk): most enumeration requests are optional and ignore the result, so each of them would have to remember it.
+- Reset Endpoint alone after a STALL: one sequence driven by completion codes also covers an unanswered transfer, for one extra command.
+- A shorter wait instead of a limit on unanswered transfers: some devices are slow to answer one request, and the limit bounds the total just as well.

@@ -4,7 +4,8 @@
  * One place that wires the storage stack into the shutdown registry, so
  * a reviewer sees the whole pre-reset sequence at once:
  *
- *   Filesystem     session-restore (SESSION.CFG), klog-persist (KERNEL.LOG)
+ *   Filesystem     session-restore (SESSION.CFG), quota-save (QUOTA.DAT),
+ *                  klog-persist (KERNEL.LOG)
  *   BlockFlush     block-flush: BlockDeviceFlush on every live whole device
  *                  (virtio-blk, NVMe, AHCI, USB MSC, RAID, ...)
  *   ControllerOff  fat32-clean (mark FAT32 volumes clean and freeze them),
@@ -25,6 +26,7 @@
 #include "drivers/storage/block.h"
 #include "drivers/storage/nvme.h"
 #include "fs/fat32.h"
+#include "fs/quota_policy.h"
 #include "log/klog.h"
 #include "log/klog_persist.h"
 #include "power/suspend.h"
@@ -39,6 +41,13 @@ namespace
 void SessionRestoreHook(ShutdownKind /*kind*/)
 {
     core::SessionRestoreSave();
+}
+
+void QuotaSaveHook(ShutdownKind /*kind*/)
+{
+    // Usage is otherwise saved every few seconds by the quota flush task.
+    if (!fs::quota::QuotaPolicyFlush())
+        KLOG_WARN("power/shutdown", "disk quota usage not saved");
 }
 
 void KlogPersistHook(ShutdownKind /*kind*/)
@@ -153,6 +162,7 @@ void PowerShutdownInit()
     // Order within a phase is registration order: the session file is
     // written before the klog flush, so its log lines persist too.
     PowerShutdownRegister("session-restore", ShutdownPhase::Filesystem, &SessionRestoreHook);
+    PowerShutdownRegister("quota-save", ShutdownPhase::Filesystem, &QuotaSaveHook);
     PowerShutdownRegister("klog-persist", ShutdownPhase::Filesystem, &KlogPersistHook);
     PowerShutdownRegister("block-flush", ShutdownPhase::BlockFlush, &BlockFlushAllHook);
     // Not a Filesystem-phase hook: that phase also runs before S3 / S0ix, and

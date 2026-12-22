@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/boot_cmdline.h"
+#include "fs/quota_hooks.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
@@ -750,6 +751,7 @@ struct RamNode
     u16 mode;             // permission bits (07777 mask); RamVolChmod / RamVolMode
     u32 child_count;      // immediate children count (Dir only)
     u64 charged_bytes;    // node (+ symlink target) quota bytes charged to g_ram_used_bytes
+    u32 quota_uid;        // disk quota: who the inode was charged to (fs/quota_hooks.h)
 };
 
 static_assert(kRamVolNodeQuotaBytes >= sizeof(RamNode), "kRamVolNodeQuotaBytes must cover RamNode");
@@ -894,12 +896,24 @@ RamNode* RamAllocNode(RamKind kind, const char* name, u64 name_len, RamNode* par
             return nullptr;
         }
     }
-    auto* n = static_cast<RamNode*>(mm::KMalloc(sizeof(RamNode)));
-    if (n == nullptr)
+    // The boot skeleton (charge_quota false) belongs to nobody.
+    const quota::QuotaHookTarget quota_vol{quota::QuotaHookBackend::RamVol, 0u, nullptr};
+    u32 quota_uid = quota::kQuotaCallerUid;
+    if (charge_quota && !quota::QuotaHookCharge(quota_vol, 1u, 0u, 0u, &quota_uid))
     {
         return nullptr;
     }
+    auto* n = static_cast<RamNode*>(mm::KMalloc(sizeof(RamNode)));
+    if (n == nullptr)
+    {
+        if (charge_quota)
+        {
+            quota::QuotaHookRelease(quota_vol, quota_uid, 1u, 0u, 0u);
+        }
+        return nullptr;
+    }
     n->kind = kind;
+    n->quota_uid = quota_uid;
     n->sealed = false;
     RamCopyName(n->name, name, name_len);
     n->parent = parent;
@@ -1254,6 +1268,10 @@ void RamDestroyNodeLocked(RamNode* n, RamFramePool& pool)
             break;
         }
     }
+    // Refunded to the creator. The boot skeleton has no inode charge, and only
+    // a file's size is charged blocks (a symlink's is its target length).
+    quota::QuotaHookRelease({quota::QuotaHookBackend::RamVol, 0u, nullptr}, n->quota_uid,
+                            (n->charged_bytes != 0u) ? 1u : 0u, (n->kind == RamKind::File) ? n->size : 0u, 0u);
     RamFreeFrames(n, pool);
     if (n->charged_bytes <= g_ram_used_bytes)
     {

@@ -2888,6 +2888,11 @@ void Dispatch(char* line)
             CmdMount();
         return;
     }
+    if (StrEq(cmd, "quota"))
+    {
+        CmdQuota(argc, argv);
+        return;
+    }
     if (StrEq(cmd, "lsmod"))
     {
         CmdLsmod();

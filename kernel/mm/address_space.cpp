@@ -78,7 +78,7 @@ constexpr u8 kMaxBorrowedRangePageTables =
     static_cast<u8>((kMaxBorrowedRangePages + kEntriesPerTable - 1) / kEntriesPerTable + 1 + 2 + 2);
 
 // Lifetime counters — maintained inside the public release/create
-// paths. Plain globals because v0 has no AS allocator concurrency.
+// paths.
 // Saturating: class BB (wrap-to-zero defense gap). Reported by
 // inspect / health; never used for modular arithmetic.
 // Atomic: no lock spans two address spaces being created, freed or activated.

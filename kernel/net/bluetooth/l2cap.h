@@ -684,6 +684,10 @@ class L2capMux
     u16 AllocLocalCid(u16 acl_handle) const;
     L2capChannel* AllocChannelSlot();
     L2capChannel* FindChannelMut(u16 acl_handle, u16 local_cid);
+    /// FindChannelMut for a signalling command: a channel is managed only on the
+    /// signalling channel of its own kind (LE credit-based on CID 0x0005, all
+    /// others on 0x0001). Null for a channel of the other kind.
+    L2capChannel* FindSignaledChannel(u16 acl_handle, u16 local_cid, bool le_signaling);
     L2capChannel* FindChannelBySigId(u16 acl_handle, u8 sig_id);
     const PsmEntry* FindPsmHandler(u16 psm) const;
     const FixedEntry* FindFixedHandler(u16 cid) const;
