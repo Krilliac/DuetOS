@@ -616,9 +616,12 @@ void TestJsEngineIntegration()
     CHECK_JS("'ab cd'.replace(/\\b/g, '|');", "|ab| |cd|");
     CHECK_JS("'\xF0\x9F\x98\x80'.replace(/$/gu, '-');", "\xF0\x9F\x98\x80-");
 
-    // Byte-mode vs Unicode-mode \xFF escape semantics in JS.
+    // \xFF is the character U+00FF in a string and in a pattern, with and without `u`.
     CHECK_JS("/\\xFF/.test('\\xFF') + ',' + /\\xFF/u.test('\xC3\xBF') + ',' + /\\xFF/u.test('\\xFF');",
-             "true,true,false");
+             "true,true,true");
+    CHECK_JS("/^\\u00e9+$/.test('\xC3\xA9\xC3\xA9') + ',' + /\\xE9/.test('caf\xC3\xA9') + ',' + "
+             "/^\\\xC3\xA9$/.test('\xC3\xA9') + ',' + /\\xE9/.test('\xC3\xA8');",
+             "true,true,true,false");
 
     // Long alternation chain via RegExp constructor fails cleanly with Overflow (no stack overflow).
     CHECK_JS_ERR("new RegExp('|'.repeat(2000), 'u');", ErrorCode::Overflow);
