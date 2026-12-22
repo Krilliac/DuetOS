@@ -18,16 +18,19 @@
  * Default off: a mount has no quota until `QuotaPolicyEnable` names it.
  *
  * A quota is per uid, not per signed-in account. DuetOS processes have one of
- * two uids: 0 (every trusted program, whichever account started it) and 65534
- * (sandboxed programs). Those are the only limits that bite. Kernel tasks
- * (the desktop's own apps, its log and settings writers) are not limited.
+ * two uids: 0 (the trusted root: system services and what they start) and
+ * 65534 (the sandbox root: what a user starts from Files, the menus or the
+ * Terminal). The sandbox root shows no mounted volume, so today only a limit
+ * on uid 0 has an effect. Kernel tasks (the desktop's own apps and the shell,
+ * the log and settings writers) are not limited.
  *
  * Supported volumes: RamVol and FAT32. Their mutators refund on delete
  * (fs/quota_hooks.h); on other backends usage would only ever grow, so
  * `QuotaPolicyEnable` refuses them.
  *
  * GAP: accounts have no uid of their own, so two users cannot be limited
- * separately - revisit when a signed-in account gets a stable process uid.
+ * separately, and a limit on 65534 waits for sandboxed programs that can
+ * reach a volume - revisit when a signed-in account gets a stable process uid.
  * GAP: DuetFS volumes cannot have a quota - revisit when its create and
  * unlink paths call the quota hooks.
  * GAP: FAT32 stores no owner, so a refund goes to the process that deletes

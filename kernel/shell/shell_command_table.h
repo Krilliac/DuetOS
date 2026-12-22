@@ -162,7 +162,8 @@ inline constexpr ShellCommandInfo kCommandSet[] = {
      "quota on MOUNT        ENABLE ON A FAT32 OR RAMVOL MOUNT\n"
      "quota off MOUNT       DISABLE\n"
      "quota set MOUNT UID SOFT-KIB HARD-KIB [SOFT-FILES HARD-FILES]   (0 = NO LIMIT)\n"
-     "UID 0 = ALL TRUSTED PROGRAMS, 65534 = SANDBOXED ONES; NOT PER ACCOUNT"},
+     "UID 0 = SYSTEM SERVICES, 65534 = USER PROGRAMS (THEY SEE NO MOUNT TODAY)\n"
+     "NOT PER ACCOUNT; DESKTOP APPS AND THE SHELL ARE NOT LIMITED"},
     {"lsmod", ShellHelpGroup::Introspect, "lsmod", "LIST ACTIVE KERNEL SUBSYSTEMS", nullptr},
     {"lsblk", ShellHelpGroup::Storage, "lsblk", "LIST REGISTERED BLOCK DEVICES", nullptr},
     {"lsgpt", ShellHelpGroup::Storage, "lsgpt", "LIST PARTITIONS FROM GPT-PROBED DISKS", nullptr},

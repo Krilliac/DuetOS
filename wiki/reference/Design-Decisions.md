@@ -19005,7 +19005,7 @@ Rejected:
 
 ## 2026-12-21 - Disk quotas: per uid, kernel tasks outside them (claude/c-quota review)
 
-- **Decision:** a task with no `Process` is never charged, refused or refunded as a deleter. RamVol refunds the recorded creator; FAT32 refunds the deleting process. Soft-limit grace is saved as a wall-clock end time. Quotas stay keyed on the process `fs_uid` and are documented as such.
+- **Decision:** a task with no `Process` is never charged, refused or refunded as a deleter. RamVol refunds the recorded creator; FAT32 refunds the deleting process. Soft-limit grace is saved as a wall-clock end time. Quotas stay keyed on the process `fs_uid` and are documented as such: today that limits uid 0 (system services and what they start), because user-started programs (65534) see no mounted volume.
 - **Why:** blocks are charged by the syscall layer, which kernel writers bypass, so refunding their deletes wore down other users' counts, and holding them to uid 0's limit stopped the session and log writers.
 - **Rules out:** refunding a kernel task's FAT32 delete (nothing says it was ever charged); charging kernel tasks to uid 0; presenting uid quotas as per-account quotas.
 - **Revisit when:** FAT32 charges are recorded per file (persisted), or accounts get their own process uid.

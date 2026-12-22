@@ -317,12 +317,14 @@ their own, and a process has one of two:
 
 | UID | Who |
 |-----|-----|
-| 0 | Every trusted program, whichever account started it |
-| 65534 | Sandboxed programs |
+| 0 | Programs on the trusted root: system services and what they start |
+| 65534 | Programs on the sandbox root: what a user starts from Files, the menus or the Terminal, whichever account is signed in |
 
-A limit on any other uid never applies. Kernel tasks (the desktop's own apps,
-including Notes, Files, the Terminal, and the log and settings writers) are
-never charged or refused.
+The sandbox root shows no mounted volume, so **today only a limit on uid 0 has
+an effect**: a sandboxed program cannot reach `/disk/0` or `/tmp` to use up a
+quota there. A limit on any other uid never applies. Kernel tasks (the
+desktop's own apps, including Notes, Files and the Terminal's own commands, and
+the log and settings writers) are never charged or refused.
 
 - `fs/quota_policy` keys settings by mount point. The mount registry reports
   each mount and unmount to it, and it binds the volume in `fs/quota_bridge`.
