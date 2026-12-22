@@ -580,6 +580,21 @@ class AeroStartMenuState
         }
     }
 
+    /// Forget what one session left here, for the desktop handover: closed,
+    /// no query, no pending action, the signed-in name back to the neutral
+    /// default, and the app / recent lists rebuilt from the built-in set
+    /// (they carried the previous session's window titles).
+    constexpr void ResetForLogout() noexcept
+    {
+        Close(true);
+        for (u32 i = 0u; i < kAeroStartLabelCap; ++i)
+        {
+            user_label_[i] = '\0';
+        }
+        ClearRecentDocs();
+        ResetDefaults();
+    }
+
     constexpr void Toggle() noexcept
     {
         if (open_)
@@ -1068,6 +1083,10 @@ class AeroStartMenuState
 
 void AeroStartMenuOpen(u32 anchor_x = 10u);
 void AeroStartMenuClose();
+/// Desktop handover (login.cpp kDesktopScrubHooks): the menu passes to
+/// another session closed and empty (AeroStartMenuState::ResetForLogout),
+/// with no input-line mark. Caller holds the compositor lock.
+void AeroStartMenuResetForLogout();
 void AeroStartMenuToggle(u32 anchor_x = 10u);
 bool AeroStartMenuIsOpen();
 void AeroStartMenuRedraw();

@@ -29,7 +29,7 @@ top), 500 px wide, the same size whether or not a query is typed:
 
 ```
 +--------------------------------------------+
-| (o) Search apps, windows, settings...      |  search field, focused on open
+|(o) Search apps, windows, files and settings|  search field, focused on open
 | Pinned                                     |
 | [Term] [Files] [Brow] [Edit]               |  4 x 2 tiles: icon chip + label
 | [Calc] [Sett] [SysM] [Help]                |
@@ -46,8 +46,21 @@ top), 500 px wide, the same size whether or not a query is typed:
   scoring are the Quick Launcher's (`QuickLauncherCoreState`,
   `quick_launcher_index.h`): the 18 role apps, the bespoke viewers, the six
   Settings panels, the desktop applets, the on-screen keyboard, live windows
-  (jump / restore), `/APPS` shortcuts, the `/duetfs/...` paths, quick
-  actions, a typed `/path`, a typed `>shell command`, and inline arithmetic.
+  (jump / restore), `/APPS` shortcuts, the folders and files of the main
+  drive, quick actions, a typed `/path`, a typed `>shell command`, and
+  inline arithmetic.
+- **Files.** Typing a name finds a folder or file of the main drive
+  (`/duetfs/...`); Enter raises Files in that folder, with a file selected
+  in it (`FilesOpenPath`). The names come from `drive_index.{h,cpp}`: the
+  1 Hz UI ticker walks the boot DuetFS volume with no compositor lock held
+  and publishes a fixed table of up to 32 paths, breadth-first, which the
+  menu and the Quick Launcher copy from when they open. No path is named in
+  the catalog itself, so nothing is offered that the drive does not hold.
+- **Windows.** A visible window is listed. A hidden one is listed as
+  "Minimized - Restore" only when the user minimized it (the Alt+Tab
+  minimized set) or a ring-3 program owns it (`QuickLaunchListsWindow`).
+  The kernel's own app windows are registered hidden at boot, with or
+  without a ThemeRole; they are apps in the list above, not windows.
 - **Keys.** Arrows move (grid, then list, then power section; the list
   scrolls), Tab cycles the three zones, Enter activates, Backspace edits
   (emptying the field returns to the home view), Esc closes. Home / End /
@@ -85,8 +98,36 @@ of the least trusted input that opened or fed the menu since it opened, and
 is dropped if that line cannot be bound
 (`drivers/input/input_source.h`, `tests/host/test_l07_overlay_line.cpp`).
 
+### A user switch
+
+The query, the selection, the recent list and the name in the footer belong
+to the session that produced them. Two things keep them from the next one:
+
+- **The gate closes every overlay when it comes up.** `LoginStart` calls
+  `ShellOverlaysCloseForGate` (`boot_tasks.cpp`): popup menu, Alt+Tab HUD,
+  flyouts, both start menus, the Quick Launcher. Every lock, logout,
+  switch-user and idle-lock path ends in `LoginStart`. A same-user unlock
+  finds the menus closed and the recent list intact.
+- **The desktop handover resets them.** `DuetStartMenuResetForLogout`,
+  `QuickLauncherResetForLogout` and `AeroStartMenuResetForLogout` are rows
+  of `kDesktopScrubHooks` (`login.cpp`, pinned by the boot self-test): no
+  query, no pending action, no recent apps, no window titles in the
+  catalog, no name, no input-line mark. This also covers a session change
+  with no gate (`su` in the desktop Terminal).
+
+Before this a standard account could open the menu, type `>command`, lock
+the screen, and the next account to sign in ran it with one Enter.
+
 ### Tests
 
+- `tests/host/test_shell_overlay_handover.cpp` — the kernel's own
+  `LoginStart`, scrub table and overlay wrappers: a staged query does not
+  survive the gate or the handover and Enter runs nothing; which hidden
+  windows are listed; typing a file name finds it.
+- `tests/host/test_drive_index.cpp` — the bounded walk (shallow first,
+  never a cut path, nothing deeper than Files walks) and its catalog rows.
+- `tests/host/test_files_open_path.cpp` — `FilesOpenPath`: folders, a file
+  selected in its folder, and a toast of its own for each outcome.
 - `tests/host/test_duet_start_menu.cpp` — the state machine and layout:
   search for apps / windows / settings / paths, keys, pointer, paging,
   recently used, layout at 800x600 to 1920x1080, a top-docked bar, a
@@ -114,15 +155,21 @@ power section here. The dispatch handler is `DispatchMenuAction` in
 
 ## Known Limits / GAPs
 
-- **There is no file search.** The search field says "Search apps,
-  windows and settings", which is what it finds. The catalog also holds
-  the fixed `/duetfs/...` folders and accepts a typed `/duetfs/...`
-  path: choosing one raises Files and walks its main-drive view to that
-  folder (`FilesOpenPath`, the launcher's `OpenPath`). A folder that
-  does not exist leaves Files in the deepest one that does and shows
-  "Folder not found on the main drive"; a path outside `/duetfs` is
-  refused the same way. File names and contents are not indexed; that
-  needs an index built off the compositor lock.
+- **File search is names on the main drive only.** The index holds the
+  first 32 folders and files of `/duetfs`, breadth-first, whose path fits
+  a 47-character row and is at most seven levels deep, and is up to one
+  second stale. FAT and ramfs names and file contents are not indexed.
+  A typed `/duetfs/...` path is still accepted as it is: a name that does
+  not exist leaves Files in the deepest folder that does and shows "Not
+  found on the main drive"; text that is not a main-drive path shows
+  "Files cannot open that path" and leaves Files where it was.
+- **The Aero start menu's "Recent & open" rows are window titles** handed
+  to `FilesOpenPath`, which now refuses them out loud instead of showing
+  the title as an opened path. Making those rows focus their window is
+  the Roadmap item that moves the Aero menu onto the shared catalog.
+- **A hidden ring-3 window is listed as minimized** even when its program
+  created it hidden and never showed it; the registry does not record
+  whether a window was ever visible.
 - **Recently used is per boot.** It is not written to `SESSION.CFG`.
 - **Pinned apps are fixed.** No pin / unpin gesture.
 - **No caret movement in the search field.** Left / Right are swallowed
@@ -139,6 +186,8 @@ power section here. The dispatch handler is `DispatchMenuAction` in
   input-line mark.
 - `kernel/drivers/video/quick_launcher_index.h` — the search catalog and
   scoring both launchers share.
+- `kernel/drivers/video/drive_index.{h,cpp}` — the main-drive name index
+  behind the file search.
 - `kernel/drivers/video/shell_icons.{h,cpp}` — app and action glyphs.
 - `kernel/core/menu_dispatch.cpp` — `DispatchMenuAction`, the action ids
   below.

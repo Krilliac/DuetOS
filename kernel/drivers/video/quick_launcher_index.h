@@ -222,17 +222,9 @@ inline constexpr u32 kQuickLaunchSystemActionCount =
 
 // Wave 17 Universal Command Palette catalogs (loaded by OpenCommandPalette /
 // AddCommandPaletteExtras so OpenWithBuiltInCatalog stays exact for legacy tests).
-inline constexpr QuickLauncherCatalogSpec kCommandPalettePaths[] = {
-    {"/duetfs/home", "DuetFS Path", "path home user directory files", QuickLaunchCommand::OpenPath, 0U, 0U},
-    {"/duetfs/etc", "DuetFS Path", "path etc config system settings", QuickLaunchCommand::OpenPath, 1U, 0U},
-    {"/duetfs/apps", "DuetFS Path", "path apps programs binaries", QuickLaunchCommand::OpenPath, 2U, 0U},
-    {"/duetfs/var/log", "DuetFS Path", "path var log logs diagnostics", QuickLaunchCommand::OpenPath, 3U, 0U},
-    {"/duetfs/projects", "DuetFS Path", "path projects source code duetos", QuickLaunchCommand::OpenPath, 4U, 0U},
-    {"/duetfs/snapshots", "DuetFS Path", "path snapshots cow backup", QuickLaunchCommand::OpenPath, 5U, 0U},
-    {"/duetfs/bin", "DuetFS Path", "path bin tools executables", QuickLaunchCommand::OpenPath, 6U, 0U},
-    {"/duetfs/tmp", "DuetFS Path", "path tmp scratch temporary", QuickLaunchCommand::OpenPath, 7U, 0U},
-};
-
+// No folder is named here: paths come from the main drive's own listing
+// (AddDrivePath, fed from drive_index.h), so the search never offers one
+// the volume does not have.
 inline constexpr QuickLauncherCatalogSpec kCommandPaletteShellCmds[] = {
     {">uname", "Shell Command", "shell kernel version arch uname", QuickLaunchCommand::RunShellCommand, 0U, 0U},
     {">ps", "Shell Command", "shell processes tasks pid abi ps", QuickLaunchCommand::RunShellCommand, 1U, 0U},
@@ -264,8 +256,6 @@ inline constexpr QuickLauncherCatalogSpec kCommandPaletteExtraActions[] = {
     {"Sleep (ACPI S3)", "Power Action", "sleep suspend s3 power acpi", QuickLaunchCommand::SleepS3, 0U, 0U},
 };
 
-inline constexpr u32 kCommandPalettePathCount =
-    static_cast<u32>(sizeof(kCommandPalettePaths) / sizeof(kCommandPalettePaths[0]));
 inline constexpr u32 kCommandPaletteShellCmdCount =
     static_cast<u32>(sizeof(kCommandPaletteShellCmds) / sizeof(kCommandPaletteShellCmds[0]));
 inline constexpr u32 kCommandPaletteExtraActionCount =
@@ -1047,6 +1037,17 @@ struct QuickLauncherLayout
     return l;
 }
 
+/// Whether a search catalog offers a window. A visible one always. A hidden
+/// one only when it really is minimized: the user minimized it (the
+/// Alt+Tab minimized set) or a ring-3 program owns it. The kernel registers
+/// its own app windows hidden at boot and hides them again on close; those
+/// are apps the catalog already lists, and offering them as "Minimized -
+/// Restore" put every unopened app in the results twice.
+[[nodiscard]] constexpr bool QuickLaunchListsWindow(bool visible, bool user_minimized, bool ring3_owned) noexcept
+{
+    return visible || user_minimized || ring3_owned;
+}
+
 class QuickLauncherCoreState
 {
   public:
@@ -1140,6 +1141,30 @@ class QuickLauncherCoreState
         return true;
     }
 
+    /// One folder or file of the main drive, by its full "/duetfs/..."
+    /// path (the title is the path: the executor hands it to Files as it
+    /// is). A path that does not fit the title is refused, never cut: a
+    /// cut path would name a different file. Add these last, after
+    /// AddCommandPaletteExtras, so a full catalog drops paths first.
+    constexpr bool AddDrivePath(const char* path, bool is_dir)
+    {
+        if (path == nullptr || path[0] != '/' || detail::StrLen(path) >= kQuickLauncherTitleCap ||
+            item_count_ >= kQuickLauncherMaxEntries)
+        {
+            return false;
+        }
+        QuickLaunchItem& it = items_[item_count_++];
+        it = {};
+        it.kind = QuickLaunchKind::Path;
+        it.cmd = QuickLaunchCommand::OpenPath;
+        detail::StrCopy(it.title, kQuickLauncherTitleCap, path);
+        detail::StrCopy(it.subtitle, kQuickLauncherSubtitleCap,
+                        is_dir ? "Folder on the main drive" : "File on the main drive");
+        detail::StrCopy(it.keywords, kQuickLauncherKeywordsCap,
+                        is_dir ? "path folder directory drive" : "path file document drive");
+        return true;
+    }
+
     constexpr void OpenWithBuiltInCatalog()
     {
         palette_mode_ = false;
@@ -1150,19 +1175,6 @@ class QuickLauncherCoreState
     constexpr void AddCommandPaletteExtras()
     {
         palette_mode_ = true;
-        for (u32 i = 0; i < kCommandPalettePathCount && item_count_ < kQuickLauncherMaxEntries; ++i)
-        {
-            const auto& spec = kCommandPalettePaths[i];
-            QuickLaunchItem& it = items_[item_count_++];
-            it = {};
-            it.kind = QuickLaunchKind::Path;
-            it.cmd = spec.cmd;
-            it.target = spec.target;
-            it.menu_action_id = spec.menu_action_id;
-            detail::StrCopy(it.title, kQuickLauncherTitleCap, spec.title);
-            detail::StrCopy(it.subtitle, kQuickLauncherSubtitleCap, spec.subtitle);
-            detail::StrCopy(it.keywords, kQuickLauncherKeywordsCap, spec.keywords);
-        }
         for (u32 i = 0; i < kCommandPaletteShellCmdCount && item_count_ < kQuickLauncherMaxEntries; ++i)
         {
             const auto& spec = kCommandPaletteShellCmds[i];
@@ -1245,6 +1257,27 @@ class QuickLauncherCoreState
         {
             pending_action_ = {};
         }
+    }
+
+    /// Forget what one session left here, for the desktop handover: the
+    /// query, the pending action, and every catalog row that carried that
+    /// session's text (window titles, a typed command or path). Clears in
+    /// place; the state is too large for a stack temporary.
+    constexpr void ResetForLogout()
+    {
+        Close(true);
+        ResetCatalog();
+        for (u32 i = item_count_; i < kQuickLauncherMaxEntries; ++i)
+        {
+            items_[i] = {};
+        }
+        math_item_ = {};
+        dynamic_shell_item_ = {};
+        dynamic_path_item_ = {};
+        palette_mode_ = false;
+        has_math_result_ = false;
+        math_value_ = 0;
+        match_count_ = 0;
     }
 
     constexpr void RebuildMatches()

@@ -223,11 +223,14 @@ bool FilesPaste();
 void FilesResetForLogout();
 
 /// Show the main-drive view at `path` ("/duetfs" or "/duetfs/a/b"), as
-/// the start menu and the Quick Launcher ask when a path is chosen.
-/// True when every folder of the path was entered. False for a path
-/// outside /duetfs (or one files_path.h refuses), which leaves Files as
-/// it was, and for a folder that does not exist, which leaves the view
-/// in the deepest folder that does.
+/// the start menus and the Quick Launcher ask when a path is chosen.
+/// True when the view shows what the path names: every folder entered,
+/// or, when the last name is a file, its folder open with the file
+/// selected. False for a path outside /duetfs (or one files_path.h
+/// refuses), which leaves Files as it was, and for a name that does not
+/// exist, which leaves the view in the deepest folder that does (the
+/// drive root at worst). Each of the four outcomes shows its own toast,
+/// so no caller reports the path as opened when it was not.
 /// Context: compositor lock held, like every Files input handler. Reads
 /// the boot DuetFS volume (a RAM image) synchronously; no allocation.
 bool FilesOpenPath(const char* path);

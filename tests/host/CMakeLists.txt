@@ -11437,6 +11437,10 @@ fuvm_extract_span(shell_overlay_handover security/login.cpp "struct DesktopScrub
 fuvm_extract_span(shell_overlay_handover security/login.cpp "constexpr DesktopScrubHook kDesktopScrubHooks[] = {" "\n};" soh_scrub_hook_table)
 host_kernel_function(shell_overlay_handover security/login.cpp "void ScrubDesktopAppState" soh_scrub_app_state)
 
+# fx-shell review 2: the main-drive name index behind the start menu / Quick Launcher file search (bounded breadth-first
+# walk, never a cut path, nothing deeper than Files walks), its catalog rows, and which hidden windows a catalog lists.
+add_host_test(drive_index)
+
 # fx-shell: static guard that the kernel still calls the pieces above (start routing and its input line, popup, dock,
 # stats, wallpaper, the shared overlay predicate, FilesOpenPath). Runs without a build.
 add_test(NAME shell_first_impression_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-shell-first-impression-contract.py")

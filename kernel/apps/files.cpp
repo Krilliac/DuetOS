@@ -5210,9 +5210,16 @@ void FilesFocusSearch()
 
 bool FilesOpenPath(const char* path)
 {
+    using duetos::drivers::video::NotifyKind;
+    using duetos::drivers::video::NotifyShow;
+    using duetos::drivers::video::NotifyShowKind;
     fpath::DuetFsFolders folders{};
     if (!fpath::SplitDuetFsPath(path, &folders))
+    {
+        // Not a main-drive path, or one the breadcrumb cannot hold exactly.
+        NotifyShowKind("Files cannot open that path", NotifyKind::Warning);
         return false;
+    }
     EnterDriveRoot();
     for (u32 f = 0; f < folders.count; ++f)
     {
@@ -5224,7 +5231,7 @@ bool FilesOpenPath(const char* path)
         for (u32 i = 0; i < g_state.duet_count && row == kFatMax; ++i)
         {
             const auto& e = g_state.duet_entries[i];
-            if (e.kind != duetos::fs::duetfs::kKindDir || e.name_len != want_len)
+            if (e.name_len != want_len)
                 continue;
             u32 k = 0;
             while (k < want_len && static_cast<char>(e.name[k]) == want[k])
@@ -5232,11 +5239,27 @@ bool FilesOpenPath(const char* path)
             if (k == want_len)
                 row = i;
         }
-        // No such folder (or the stack is full): the view stays in the
-        // deepest folder that exists.
-        if (row == kFatMax || !DuetFsEnter(g_state.duet_entries[row]))
-            return false;
+        if (row != kFatMax && g_state.duet_entries[row].kind == duetos::fs::duetfs::kKindDir)
+        {
+            if (DuetFsEnter(g_state.duet_entries[row]))
+                continue;
+        }
+        else if (row != kFatMax && f + 1 == folders.count &&
+                 g_state.duet_entries[row].kind == duetos::fs::duetfs::kKindFile)
+        {
+            // The path names a file: its folder is open, select the file.
+            // EnterDriveRoot / DuetFsEnter cleared the filter, so the row
+            // of the entry cache is the row of the view.
+            g_state.duet_selection = row;
+            NotifyShow("File selected in its folder");
+            return true;
+        }
+        // No such name, a file in the middle of the path, or a full
+        // stack: the view stays in the deepest folder that exists.
+        NotifyShowKind("Not found on the main drive", NotifyKind::Warning);
+        return false;
     }
+    NotifyShow(path);
     return true;
 }
 

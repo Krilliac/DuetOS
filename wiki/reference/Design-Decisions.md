@@ -18972,7 +18972,7 @@ Rejected:
 - **The Aurora wallpaper does not paint the hex-dump band** (design layer 4). At 1024x768 it sat under the second row of desktop icons, in the 8x8 bitmap font, and the owner read it as a rendering glitch.
 - **The island dock's shadow and gloss follow its rounded outline** (`taskbar_island.h`), and dock / tray / start-menu icons come from one 2-px anti-aliased set (`shell_icons`).
 - **"Is a shell overlay up?" has one answer, `ShellOverlayIsOpen()`** (`widget.h`): popup menu, Quick Launcher, Alt+Tab HUD, Duet and Aero start menu. Tooltips and the PE mouse routing ask it. Both kept their own three-name list, and the Duet start menu was on neither, so a dock tooltip painted over the open menu and pointer motion reached the Win32 window under it.
-- **The search prompt names only what the search finds** ("Search apps, windows and settings"). A chosen `/duetfs/...` path walks Files to that folder (`FilesOpenPath`); there is no file-name index, and the prompt does not say "files" until there is one.
+- **The search prompt names only what the search finds.** A chosen `/duetfs/...` path walks Files to that folder (`FilesOpenPath`). The prompt said "apps, windows and settings" until the file-name index of the next entry existed; the contract test ties the word "files" to that index.
 
 Rejected:
 - Restyling the classic popup into a better Start menu: it has no text input, a 12-row panel cap and no icons, and a nested-submenu tree cannot show search results.
@@ -18982,3 +18982,19 @@ Rejected:
 - Keeping FPS with a caption ("repaints on change") or showing "idle" below a threshold: both keep a number on screen whose normal value looks like a failure.
 - Adding `DuetStartMenuIsOpen()` to each existing overlay list: that is the per-call-site whitelist that missed it in the first place.
 - Offsetting a rounded soft shadow downward for a drop-shadow look: `RenderSoftShadowRounded` paints only outside the rect it is given, so an offset opens an unshaded gap under the surface.
+
+### Shell overlays are session state; file search reads a published index (2026-12-21, fx-shell review 2)
+
+- **An overlay that takes typed text belongs to the session that typed it.** The Duet start menu, the Quick Launcher and the Aero start menu each have a `*ResetForLogout` row in `kDesktopScrubHooks`, and `LoginStart` calls `ShellOverlaysCloseForGate` so every gate (lock, logout, switch user, idle lock, TTY) closes every overlay. Found live: 'user' typed `>whoami` into the start menu and locked; admin signed in to an open menu and one Enter ran it. Two layers because they cover different paths: the gate close also covers a same-user unlock (nothing reset, nothing left open), the scrub also covers a session change with no gate (`su` in the Terminal).
+- **File names come from a table the UI ticker publishes** (`drive_index.{h,cpp}`): a bounded breadth-first walk of the boot DuetFS volume once a second with no compositor lock held, then a short copy under it. The overlays read only the table when they open. The fixed `/duetfs/...` folder list is gone: five of its eight folders do not exist on the boot volume.
+- **A path row is exact or absent.** The row's title is the path the executor hands to Files, so a path that does not fit a row, or lies deeper than `FilesOpenPath` walks, is left out and the index says it is incomplete.
+- **`FilesOpenPath` reports its own outcome.** Folder opened, file selected in its folder, name not found, not a main-drive path: one toast each, shown by Files. Both executors (Quick Launcher / Duet menu, Aero menu) call it and add nothing; the Aero one used to discard the result and show the path as if it had opened.
+- **A hidden window is "minimized" only on evidence** (`QuickLaunchListsWindow`): the Alt+Tab minimized set says the user minimized it, or a ring-3 program owns it. A kernel app window hidden since boot is an app in the catalog. The previous rule (skip hidden windows that have a ThemeRole) missed the three viewers registered without one.
+
+Rejected:
+- Walking the volume when the menu opens: every open path holds the compositor lock, and the walk reads the volume.
+- Refreshing the index on a request flag set at open: the first open after a change would still search the old table.
+- Clearing the overlays only in the lock paths of `boot_tasks.cpp`: the menu dispatcher, Settings, the shell `logout`, the idle lock and switch-user raise the gate too; `LoginStart` is the one place they share.
+- Keeping the fixed folder list and filtering it against the volume: it would still miss every folder the list does not name.
+- Returning an enum from `FilesOpenPath` for each caller to turn into a toast: two callers had already drifted apart on a bool.
+

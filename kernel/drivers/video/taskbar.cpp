@@ -2139,11 +2139,11 @@ void TaskbarRedraw()
             ::duetos::sched::SchedStatsSampleSnapshot sched_samples{};
             ::duetos::sched::SchedStatsSampleSnapshotRead(&sched_samples);
             const u32 cpu_pct = LatestCpuPct(sched_samples);
-            char cpu_txt[4];
-            cpu_txt[0] = static_cast<char>('0' + cpu_pct / 10);
-            cpu_txt[1] = static_cast<char>('0' + cpu_pct % 10);
-            cpu_txt[2] = '%';
-            cpu_txt[3] = '\0';
+            // "7%", like the memory figure and the Kernel gadget beside it.
+            // A leading zero ("07%") read as a placeholder, and two
+            // hand-placed digits could not show 100.
+            char cpu_txt[8];
+            (void)FormatPercent(cpu_txt, sizeof(cpu_txt), cpu_pct);
 
             const auto mem = ::duetos::mm::SystemMemoryStatsRead();
             char mem_txt[8];
@@ -2155,10 +2155,11 @@ void TaskbarRedraw()
             // not twitch as digits change.
             const u32 cpu_label_w = ChromeTextMeasure(ChromeTextRole::Caption, "CPU ");
             const u32 mem_label_w = ChromeTextMeasure(ChromeTextRole::Caption, "MEM ");
-            const u32 cpu_val_w = ChromeTextMeasure(ChromeTextRole::Caption, "00%");
-            const u32 mem_val_floor = ChromeTextMeasure(ChromeTextRole::Caption, "00%");
+            const u32 val_floor = ChromeTextMeasure(ChromeTextRole::Caption, "00%");
+            const u32 cpu_val_meas = ChromeTextMeasure(ChromeTextRole::Caption, cpu_txt);
+            const u32 cpu_val_w = (cpu_val_meas > val_floor) ? cpu_val_meas : val_floor;
             const u32 mem_val_meas = ChromeTextMeasure(ChromeTextRole::Caption, mem_txt);
-            const u32 mem_val_w = (mem_val_meas > mem_val_floor) ? mem_val_meas : mem_val_floor;
+            const u32 mem_val_w = (mem_val_meas > val_floor) ? mem_val_meas : val_floor;
             // Fixed room on each side of the divider hairline. Two caption
             // spaces split in half left "MEM" 2 px from the line under the
             // TTF face.

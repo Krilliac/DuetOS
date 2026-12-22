@@ -2,9 +2,11 @@
 
 #include "drivers/input/input_source.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/video/alt_tab_hud.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/chrome_text_layout.h"
+#include "drivers/video/drive_index.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/shadow.h"
@@ -29,6 +31,7 @@ static_assert(kQuickKeyArrowDown == static_cast<u16>(input::kKeyArrowDown));
 static_assert(kAeroStartKeyArrowLeft == static_cast<u16>(input::kKeyArrowLeft));
 static_assert(kAeroStartKeyArrowRight == static_cast<u16>(input::kKeyArrowRight));
 static_assert(kQuickModShift == static_cast<u8>(input::kKeyModShift));
+static_assert(kDriveIndexPathCap == kQuickLauncherTitleCap, "an indexed path is a search row's title, uncut");
 
 namespace
 {
@@ -319,10 +322,10 @@ void DrawSearchField(const DuetStartRect& r, const Skin& s)
         // The longest prompt that fits: the 8x8 font of the flat themes is
         // far wider than the TTF face.
         const u32 room = (max_w > 5u) ? max_w - 5u : 0u;
-        const char* prompt = "Search apps, windows and settings";
+        const char* prompt = "Search apps, windows, files and settings";
         if (ChromeTextMeasure(ChromeTextRole::Body, prompt) > room)
         {
-            prompt = "Search apps and settings";
+            prompt = "Search apps and files";
         }
         if (ChromeTextMeasure(ChromeTextRole::Body, prompt) > room)
         {
@@ -432,10 +435,12 @@ void DuetStartMenuOpen()
     g_duet.BeginCatalog();
 
     // Open windows, so typing a title jumps to it (ring-3 windows too).
-    // A native app's window exists from boot and is merely hidden until
-    // the app is opened; listing those would put every app in the results
-    // twice ("Calculator" the app and "Calculator - minimized"). A hidden
-    // window with no app role is a real minimized window and is listed.
+    // The kernel's own app windows exist from boot, hidden until the app
+    // is opened, with or without a ThemeRole (Network Status, Device
+    // Manager and Firewall have none); listing those would put every app
+    // in the results twice ("Calculator" the app and "Calculator -
+    // Minimized"). QuickLaunchListsWindow keeps a hidden window only when
+    // it really is minimized.
     const u32 win_count = WindowRegistryCount();
     const WindowHandle active = WindowActive();
     for (u32 h = 0; h < win_count; ++h)
@@ -445,17 +450,14 @@ void DuetStartMenuOpen()
             continue;
         }
         const bool vis = WindowIsVisible(h);
-        ThemeRole role{};
-        if (!vis && ThemeRoleForWindow(h, &role))
+        const char* title = WindowTitle(h);
+        const u32 pub = WindowPublicHandle(h);
+        if (title == nullptr || title[0] == '\0' || pub == 0u ||
+            !QuickLaunchListsWindow(vis, AltTabHudIsMinimized(pub), WindowOwnerPid(h) != 0u))
         {
             continue;
         }
-        const char* title = WindowTitle(h);
-        const u32 pub = WindowPublicHandle(h);
-        if (title != nullptr && title[0] != '\0' && pub != 0u)
-        {
-            (void)g_duet.AddWindow(title, pub, vis, vis && (h == active));
-        }
+        (void)g_duet.AddWindow(title, pub, vis, vis && (h == active));
     }
 
     // /APPS shortcut manifests.
@@ -470,6 +472,15 @@ void DuetStartMenuOpen()
         }
     }
 
+    // Folders and files of the main drive, by name. The table is the UI
+    // ticker's last walk (drive_index.cpp); nothing is read from the volume
+    // here, under the compositor lock.
+    const DriveIndex& drive = DriveIndexPublished();
+    for (u32 i = 0; i < drive.count; ++i)
+    {
+        (void)g_duet.AddDrivePath(drive.entries[i].path, drive.entries[i].is_dir);
+    }
+
     // Display only: the name is copied now and never used for a decision.
     g_duet.SetUserLabel(core::AuthCurrentUserName());
     g_duet.Open();
@@ -481,6 +492,14 @@ void DuetStartMenuClose()
 {
     const bool was_open = g_duet.IsOpen();
     g_duet.Close(true);
+    DuetAfterInput(was_open);
+}
+
+void DuetStartMenuResetForLogout()
+{
+    const bool was_open = g_duet.IsOpen();
+    g_duet.ResetForLogout();
+    g_duet_line = {};
     DuetAfterInput(was_open);
 }
 

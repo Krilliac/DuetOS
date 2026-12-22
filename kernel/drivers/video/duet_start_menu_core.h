@@ -12,7 +12,7 @@
  * two-column menu in aero_start_menu.h). One panel above the Start button:
  *
  *   +--------------------------------------------+
- *   | [o] Search apps, windows, settings...      |   search field, focused on open
+ *   |[o] Search apps, windows, files and settings |   search field, focused on open
  *   |                                            |
  *   | Pinned                                     |   home view (empty query):
  *   | [Term] [Files] [Brow] [Edit]               |     4 x 2 pinned tiles,
@@ -26,8 +26,8 @@
  *
  * Typing replaces the home view with ranked results from the Quick
  * Launcher's search core (QuickLauncherCoreState): apps, open windows,
- * settings panels, paths and actions, the same catalog and scoring the
- * Ctrl+Space launcher uses. Every activation, from either view, comes out
+ * settings panels, the main drive's folders and files (drive_index.h) and
+ * actions, the same catalog and scoring the Ctrl+Space launcher uses. Every activation, from either view, comes out
  * as a QuickLaunchAction, so one executor (and its input-line rule, see
  * drivers/input/input_source.h) serves both overlays.
  *
@@ -374,6 +374,7 @@ class DuetStartMenuState
     {
         search_.ResetCatalog();
         catalog_fresh_ = true;
+        extras_added_ = false;
     }
 
     constexpr bool AddWindow(const char* title, u32 public_hwnd, bool visible, bool active)
@@ -384,6 +385,15 @@ class DuetStartMenuState
     constexpr bool AddUserShortcut(const char* label, u32 menu_action_id)
     {
         return search_.AddUserShortcut(label, menu_action_id);
+    }
+
+    /// One folder or file of the main drive (drive_index.h). Call after the
+    /// windows and shortcuts: paths go in behind the fixed commands, so a
+    /// full catalog drops a path, never a command.
+    constexpr bool AddDrivePath(const char* path, bool is_dir)
+    {
+        AddExtrasOnce();
+        return search_.AddDrivePath(path, is_dir);
     }
 
     constexpr void SetUserLabel(const char* label)
@@ -401,11 +411,10 @@ class DuetStartMenuState
         if (!catalog_fresh_)
         {
             search_.ResetCatalog();
+            extras_added_ = false;
         }
         catalog_fresh_ = false;
-        // Paths, shell commands and the extra actions: what makes a typed
-        // "/duetfs/..." or ">cmd" resolve, as in the command palette.
-        search_.AddCommandPaletteExtras();
+        AddExtrasOnce();
         search_.FinalizeOpen();
         open_ = true;
         focus_ = DuetStartFocus::Pinned;
@@ -430,6 +439,34 @@ class DuetStartMenuState
         if (clear_pending)
         {
             pending_ = {};
+        }
+    }
+
+    /// Forget what one session left here, for the desktop handover: closed,
+    /// no query, no pending action, no recently used apps, no window titles
+    /// in the catalog, no name in the footer. Clears in place; the state is
+    /// too large for a stack temporary.
+    constexpr void ResetForLogout()
+    {
+        Close(true);
+        search_.ResetForLogout();
+        catalog_fresh_ = false;
+        extras_added_ = false;
+        focus_ = DuetStartFocus::Pinned;
+        selected_pinned_ = 0u;
+        selected_row_ = 0u;
+        selected_power_ = 0u;
+        home_scroll_ = 0u;
+        home_count_ = 0u;
+        home_recent_rows_ = 0u;
+        for (u32 i = 0u; i < kDuetStartRecentMax; ++i)
+        {
+            recents_[i] = {};
+        }
+        recent_count_ = 0u;
+        for (u32 i = 0u; i < kDuetStartUserCap; ++i)
+        {
+            user_label_[i] = '\0';
         }
     }
 
@@ -832,6 +869,17 @@ class DuetStartMenuState
                (it.cmd == QuickLaunchCommand::OpenRoleApp || it.cmd == QuickLaunchCommand::DispatchMenuActionId);
     }
 
+    /// Shell commands and the extra actions: what makes a typed ">cmd" or
+    /// "/duetfs/..." resolve, as in the command palette. Once per catalog.
+    constexpr void AddExtrasOnce()
+    {
+        if (!extras_added_)
+        {
+            search_.AddCommandPaletteExtras();
+            extras_added_ = true;
+        }
+    }
+
     constexpr void RebuildHomeRows()
     {
         home_count_ = 0u;
@@ -1140,6 +1188,7 @@ class DuetStartMenuState
 
     bool open_ = false;
     bool catalog_fresh_ = false; // BeginCatalog ran and Open has not consumed it yet
+    bool extras_added_ = false;  // the fixed commands are in this catalog already
     DuetStartFocus focus_ = DuetStartFocus::Pinned;
     u32 selected_pinned_ = 0u;
     u32 selected_row_ = 0u;

@@ -51,6 +51,7 @@
 #include "drivers/video/desktop_icons.h"
 #include "drivers/video/dialog.h"
 #include "drivers/video/dnd.h"
+#include "drivers/video/drive_index.h"
 #include "drivers/video/duet_start_menu.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/magnifier.h"
@@ -316,6 +317,10 @@ void UiTickerTask(void*)
         // the FAT32 write, so a stable session writes once
         // and then idles.
         duetos::core::SessionRestoreSave();
+        // Re-walk the main drive's names for the start menu and Quick
+        // Launcher search. Here, with no compositor lock held: the walk
+        // reads the volume, and the overlays only copy the published table.
+        duetos::drivers::video::DriveIndexRefresh();
         // Sweep idle xHCI host controllers / USB devices and wired NICs
         // for surprise-removal or link-state changes (1 Hz ticker hook).
         duetos::drivers::usb::xhci::XhciHealthPoll();
@@ -1037,19 +1042,12 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
     }
     case QuickLaunchCommand::OpenPath:
     {
-        // Raise Files and take it to the folder. A path it cannot reach
-        // (not on the main drive, or no such folder) says so instead of
-        // leaving the user to find out that Files is somewhere else.
+        // Raise Files and take it to the folder, or to the file in its
+        // folder. FilesOpenPath says what happened in a toast of its own
+        // (opened, file selected, not found, not a main-drive path).
         CompositorLock();
         DispatchBootMenuAction(100u + static_cast<duetos::u32>(ThemeRole::Files), 0u, 0u);
-        if (duetos::apps::files::FilesOpenPath(act.label))
-        {
-            NotifyShow(act.label);
-        }
-        else
-        {
-            NotifyShowKind("Folder not found on the main drive", NotifyKind::Warning);
-        }
+        (void)duetos::apps::files::FilesOpenPath(act.label);
         compose_desktop_locked();
         CompositorUnlock();
         SerialWrite("[ui] palette open-path\n");
@@ -1399,14 +1397,14 @@ void ExecuteAeroStartAction(const duetos::drivers::video::AeroStartAction& act)
     {
         CompositorLock();
         DispatchBootMenuAction(100u + static_cast<duetos::u32>(ThemeRole::Files), 0u, 0u);
-        // A recent item that names a main-drive folder takes Files there
-        // (a file path stops in its folder); anything else leaves Files
-        // where it was, as before.
+        // A recent item that names a main-drive folder takes Files there,
+        // and one that names a file selects it in its folder. A missing
+        // one leaves Files in the deepest folder that exists (the drive
+        // root at worst); a row that is no main-drive path (a window
+        // title, an APPS/ name) leaves Files where it was. FilesOpenPath
+        // shows which of these happened; this used to toast the path as
+        // if it had opened.
         (void)duetos::apps::files::FilesOpenPath(act.path);
-        if (act.path[0] != '\0')
-        {
-            NotifyShow(act.path);
-        }
         CursorHide();
         DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
         CursorShow();
@@ -1662,6 +1660,14 @@ void ExecuteTopStripAction(const duetos::drivers::video::TopStripAction& act)
 
 } // namespace
 
+void ShellOverlaysCloseForGate()
+{
+    // Every transient overlay, the Quick Launcher included. Each close is a
+    // no-op when its overlay is not up, so this is safe from the first gate
+    // at boot, before any reader task exists.
+    CloseOverlaysForQuickLauncher();
+    duetos::drivers::video::QuickLauncherClose();
+}
 
 namespace
 {
@@ -4550,7 +4556,7 @@ void MouseReaderTask(void*)
         bool snap_grid_hover_changed = false;
         if (duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()) &&
             duetos::drivers::video::ShellStyleCurrent().snap_grid_hover_enabled &&
-            !duetos::drivers::video::MenuIsOpen() && !duetos::drivers::video::QuickLauncherIsOpen())
+            !duetos::drivers::video::ShellOverlayIsOpen())
         {
             const auto max_hover_win = cached_topmost_under_cursor;
             if (max_hover_win != duetos::drivers::video::kWindowInvalid &&

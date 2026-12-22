@@ -34,6 +34,13 @@ void DuetStartMenuOpen();
 /// Close without an action. Safe when already closed.
 void DuetStartMenuClose();
 
+/// Desktop handover (login.cpp kDesktopScrubHooks): the menu passes to
+/// another session closed and empty - no query, no pending action, no
+/// recently used apps, no window titles, no signed-in name, no input-line
+/// mark. Without it a query one user typed ran on the next user's Enter.
+/// Caller holds the compositor lock.
+void DuetStartMenuResetForLogout();
+
 /// True while the menu is open. Lock-free.
 bool DuetStartMenuIsOpen();
 

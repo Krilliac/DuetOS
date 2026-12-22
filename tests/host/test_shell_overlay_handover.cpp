@@ -14,6 +14,10 @@
 //    Status, Device Manager, Firewall have no ThemeRole); those are apps the
 //    catalog already lists, not minimized windows.
 //
+// 3. File names. Both overlays offer the folders and files the UI ticker
+//    last found on the main drive (drive_index.h), and nothing else by
+//    path: the fixed "/duetfs/home" list offered folders that do not exist.
+//
 // Compiled verbatim from the kernel sources via host_kernel_function():
 //   kernel/drivers/video/duet_start_menu.cpp  DuetSyncOpen, DuetAfterInput,
 //       DuetStartMenuOpen, DuetStartMenuClose, DuetStartMenuIsOpen,
@@ -43,6 +47,7 @@
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/aero_start_menu.h"
 #include "drivers/video/alt_tab_hud.h"
+#include "drivers/video/drive_index.h"
 #include "drivers/video/duet_start_menu.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/menu.h"
@@ -54,8 +59,11 @@
 #include "security/login.h"
 #include "subsystems/win32/window_syscall.h"
 
+#include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -72,6 +80,9 @@ struct FakeWindow
     bool user_minimized;   // the minimize box / taskbar / Ctrl+Alt+Down marked it
 };
 std::vector<FakeWindow> g_windows;
+
+// What the UI ticker last published of the main drive (drive_index.cpp).
+duetos::drivers::video::DriveIndex g_drive{};
 
 // The signed-in account the start menus show.
 const char* g_session_user = "user";
@@ -210,6 +221,11 @@ bool AltTabHudIsMinimized(u32 public_hwnd)
         }
     }
     return false;
+}
+
+const DriveIndex& DriveIndexPublished()
+{
+    return g_drive;
 }
 
 // ---- everything else the overlays and the gate reach ---------------------
@@ -418,6 +434,7 @@ namespace core = duetos::core;
 void ResetAll()
 {
     g_windows.clear();
+    g_drive = {};
     g_session_user = "alice";
     g_popup_open = false;
     g_popup_closes = 0;
@@ -666,10 +683,117 @@ void TestTheQuickLauncherListsOnlyRealWindows()
     ExpectOnlyRealWindows(video::g_launcher);
 }
 
+// ---- folders and files of the main drive ---------------------------------
+
+void PublishDrive(std::initializer_list<std::pair<const char*, bool>> rows)
+{
+    g_drive = {};
+    for (const auto& [path, is_dir] : rows)
+    {
+        video::DriveIndexEntry& e = g_drive.entries[g_drive.count++];
+        std::strncpy(e.path, path, sizeof(e.path) - 1);
+        e.is_dir = is_dir;
+    }
+}
+
+const video::QuickLaunchItem* PathEntry(const video::QuickLauncherCoreState& core_state, const char* path)
+{
+    for (u32 i = 0; i < core_state.ItemCount(); ++i)
+    {
+        const video::QuickLaunchItem& it = core_state.ItemAt(i);
+        if (it.kind == video::QuickLaunchKind::Path && std::strcmp(it.title, path) == 0)
+        {
+            return &it;
+        }
+    }
+    return nullptr;
+}
+
+// Typing a file name finds the file; Enter hands its exact path to Files.
+// Only what the drive listing holds is offered: no "/duetfs/home" here.
+void TestTypingAFileNameFindsIt()
+{
+    ResetAll();
+    PublishDrive({{"/duetfs/etc", true}, {"/duetfs/bin", true}, {"/duetfs/etc/version", false}});
+
+    video::DuetStartMenuOpen();
+    EXPECT_TRUE(PathEntry(video::g_duet.Search(), "/duetfs/etc") != nullptr);
+    EXPECT_TRUE(PathEntry(video::g_duet.Search(), "/duetfs/etc/version") != nullptr);
+    EXPECT_TRUE(PathEntry(video::g_duet.Search(), "/duetfs/home") == nullptr);
+    DuetType("version");
+    const video::QuickLaunchItem* top = video::g_duet.Search().MatchedItem(0);
+    EXPECT_TRUE(top != nullptr && top->kind == video::QuickLaunchKind::Path);
+    EXPECT_TRUE(top != nullptr && std::strcmp(top->title, "/duetfs/etc/version") == 0);
+    const video::QuickLaunchAction act = DuetPress(video::kQuickKeyEnter);
+    EXPECT_TRUE(act.cmd == video::QuickLaunchCommand::OpenPath);
+    EXPECT_TRUE(std::strcmp(act.label, "/duetfs/etc/version") == 0);
+
+    // A folder the drive does not have is not offered by name.
+    video::DuetStartMenuOpen();
+    DuetType("home");
+    for (u32 i = 0; i < video::g_duet.Search().MatchCount(); ++i)
+    {
+        const video::QuickLaunchItem* it = video::g_duet.Search().MatchedItem(i);
+        EXPECT_TRUE(it != nullptr && it->kind != video::QuickLaunchKind::Path);
+    }
+
+    // The Quick Launcher reads the same index.
+    video::QuickLauncherOpen();
+    EXPECT_TRUE(PathEntry(video::g_launcher, "/duetfs/etc/version") != nullptr);
+    EXPECT_TRUE(PathEntry(video::g_launcher, "/duetfs/home") == nullptr);
+    for (const char* c = "version"; *c != '\0'; ++c)
+    {
+        (void)LauncherPress(static_cast<u16>(*c));
+    }
+    const video::QuickLaunchAction picked = LauncherPress(video::kQuickKeyEnter);
+    EXPECT_TRUE(picked.cmd == video::QuickLaunchCommand::OpenPath);
+    EXPECT_TRUE(std::strcmp(picked.label, "/duetfs/etc/version") == 0);
+}
+
+// A full index does not push a fixed command out of the catalog: paths go
+// in last, and a full catalog drops paths.
+void TestDrivePathsNeverCrowdOutCommands()
+{
+    ResetAll();
+    static char titles[40][16];
+    for (u32 i = 0; i < 40u; ++i)
+    {
+        std::snprintf(titles[i], sizeof(titles[i]), "window %02u", i);
+        g_windows.push_back({titles[i], 300u + i, true, 7u, false, false});
+    }
+    static char paths[32][24];
+    g_drive = {};
+    for (u32 i = 0; i < video::kDriveIndexMaxEntries; ++i)
+    {
+        std::snprintf(paths[i], sizeof(paths[i]), "/duetfs/file%02u", i);
+        std::strncpy(g_drive.entries[i].path, paths[i], sizeof(g_drive.entries[i].path) - 1);
+    }
+    g_drive.count = video::kDriveIndexMaxEntries;
+
+    video::DuetStartMenuOpen();
+    DuetType(">uptime");
+    const video::QuickLaunchItem* top = video::g_duet.Search().MatchedItem(0);
+    EXPECT_TRUE(top != nullptr && top->kind == video::QuickLaunchKind::ShellCmd);
+    EXPECT_TRUE(top != nullptr &&
+                std::strcmp(top->subtitle, "Shell Command") == 0); // the catalog row, not the typed one
+    EXPECT_TRUE(PathEntry(video::g_duet.Search(), "/duetfs/file00") != nullptr);
+
+    video::QuickLauncherOpen();
+    bool has_catalog_command = false;
+    for (u32 i = 0; i < video::g_launcher.ItemCount(); ++i)
+    {
+        has_catalog_command =
+            has_catalog_command || video::g_launcher.ItemAt(i).kind == video::QuickLaunchKind::ShellCmd;
+    }
+    EXPECT_TRUE(has_catalog_command);
+}
+
 } // namespace
 
 int main()
 {
+    TestTypingAFileNameFindsIt();
+    TestDrivePathsNeverCrowdOutCommands();
     TestTheDuetMenuListsOnlyRealWindows();
     TestTheQuickLauncherListsOnlyRealWindows();
     TestHandoverResetsTheDuetStartMenu();

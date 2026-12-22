@@ -205,6 +205,17 @@ void AeroStartMenuClose()
     FramebufferDropSnapshot();
 }
 
+void AeroStartMenuResetForLogout()
+{
+    g_menu_line = {};
+    if (!g_initialized)
+    {
+        return; // never opened: nothing of any session is in it
+    }
+    g_state.ResetForLogout();
+    FramebufferDropSnapshot();
+}
+
 void AeroStartMenuToggle(u32 anchor_x)
 {
     if (AeroStartMenuIsOpen())

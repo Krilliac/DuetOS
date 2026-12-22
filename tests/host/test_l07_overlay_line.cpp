@@ -38,6 +38,8 @@
 #include "drivers/input/input_source.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/aero_start_menu.h"
+#include "drivers/video/alt_tab_hud.h"
+#include "drivers/video/drive_index.h"
 #include "drivers/video/duet_start_menu.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/menu.h"
@@ -150,11 +152,22 @@ bool WindowIsVisible(WindowHandle)
     return false;
 }
 void StartMenuAppsAppendTo(MenuItem*, u32*, u32) {}
-// The Duet start menu skips a hidden window that is a native app's (it
-// lists the app instead). No window is registered here.
-bool ThemeRoleForWindow(WindowHandle, ThemeRole*)
+// Both search overlays list a hidden window only when it is minimized or a
+// ring-3 program's, and add the main drive's names. No window is registered
+// here and the drive index is empty; test_shell_overlay_handover.cpp covers
+// both.
+u64 WindowOwnerPid(WindowHandle)
+{
+    return 0u;
+}
+bool AltTabHudIsMinimized(u32)
 {
     return false;
+}
+const DriveIndex& DriveIndexPublished()
+{
+    static const DriveIndex empty{};
+    return empty;
 }
 void FramebufferDropSnapshot() {}
 // MenuOpen keeps a popup between the top strip and the taskbar reserve.
