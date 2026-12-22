@@ -350,6 +350,19 @@ void TestPositionThenLargestMotion()
     }
 }
 
+// The speed setting doubles at most; the product must not wrap either.
+void TestScaledMotion()
+{
+    using duetos::drivers::input::ScalePointerMotion;
+    constexpr i32 kMax = 0x7FFFFFFF;
+    EXPECT_EQ(ScalePointerMotion(kMax, 255), kMax);
+    EXPECT_EQ(ScalePointerMotion(-kMax - 1, 255), -kMax - 1);
+    EXPECT_EQ(ScalePointerMotion(kMax, 128), kMax);
+    EXPECT_EQ(ScalePointerMotion(-10, 64), -5);
+    EXPECT_EQ(ScalePointerMotion(-1, 64), 0);
+    EXPECT_EQ(ScalePointerMotion(100, 0), 0);
+}
+
 } // namespace
 
 int main()
@@ -362,5 +375,6 @@ int main()
     TestCoalescedPositions();
     TestRelativeMouseUnchanged();
     TestPositionThenLargestMotion();
+    TestScaledMotion();
     return ::duetos_host_test::finish_main("test_hid_absolute_pointer");
 }

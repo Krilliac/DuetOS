@@ -4182,8 +4182,8 @@ void FlushTrailingMotionForCompose(PendingMousePacket& pending, const duetos::dr
     duetos::i32 edy = tail.dy;
     if (sens != 128 && !gesture_active && !tail.absolute)
     {
-        edx = static_cast<duetos::i32>((static_cast<duetos::i64>(edx) * sens) / 128);
-        edy = static_cast<duetos::i32>((static_cast<duetos::i64>(edy) * sens) / 128);
+        edx = duetos::drivers::input::ScalePointerMotion(edx, sens);
+        edy = duetos::drivers::input::ScalePointerMotion(edy, sens);
     }
     duetos::drivers::video::CursorMove(edx, edy);
     duetos::drivers::video::CursorPosition(cx_io, cy_io);
@@ -4507,8 +4507,8 @@ void MouseReaderTask(void*)
         duetos::i32 mdy = p.dy;
         if (sens != 128 && !gesture_active && !p.absolute)
         {
-            mdx = static_cast<duetos::i32>((static_cast<duetos::i64>(mdx) * sens) / 128);
-            mdy = static_cast<duetos::i32>((static_cast<duetos::i64>(mdy) * sens) / 128);
+            mdx = duetos::drivers::input::ScalePointerMotion(mdx, sens);
+            mdy = duetos::drivers::input::ScalePointerMotion(mdy, sens);
         }
         duetos::drivers::video::CursorMove(mdx, mdy);
 

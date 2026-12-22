@@ -5,6 +5,7 @@
 #include "arch/x86_64/traps.h"
 #include "core/panic.h"
 #include "drivers/input/held_keys.h"
+#include "drivers/input/pointer_abs.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/net/wireless_watch.h"
@@ -368,13 +369,13 @@ void HandleRel(InputState& dev, u16 code, i32 delta)
     switch (code)
     {
     case kRelX:
-        dev.ptr_dx += delta;
+        dev.ptr_dx = input::SaturatingAddI32(dev.ptr_dx, delta);
         break;
     case kRelY:
-        dev.ptr_dy += delta;
+        dev.ptr_dy = input::SaturatingAddI32(dev.ptr_dy, delta);
         break;
     case kRelWheel:
-        dev.ptr_dz += delta;
+        dev.ptr_dz = input::SaturatingAddI32(dev.ptr_dz, delta);
         break;
     default:
         return; // unmapped axis — no frame activity
@@ -397,8 +398,7 @@ void HandleAbs(InputState& dev, u16 code, i32 value)
     case kAbsX:
         if (dev.abs_seen_x)
         {
-            const i32 delta = value - dev.last_abs_x;
-            dev.ptr_dx += delta;
+            dev.ptr_dx = input::ClampToI32(static_cast<i64>(dev.ptr_dx) + value - dev.last_abs_x);
             dev.ptr_dirty = true;
         }
         else
@@ -410,8 +410,7 @@ void HandleAbs(InputState& dev, u16 code, i32 value)
     case kAbsY:
         if (dev.abs_seen_y)
         {
-            const i32 delta = value - dev.last_abs_y;
-            dev.ptr_dy += delta;
+            dev.ptr_dy = input::ClampToI32(static_cast<i64>(dev.ptr_dy) + value - dev.last_abs_y);
             dev.ptr_dirty = true;
         }
         else
