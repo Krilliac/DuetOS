@@ -350,9 +350,10 @@ static void check_fixed_3d_path(void)
 static void* color_shader(void)
 {
     static const UINT kBlob[] = {
-        0x43425844u, 0, 0, 0, 0, 1, 19 * 4, 1, 36, /* "DXBC", one chunk at byte 36 */
-        0x58454853u, 32,                           /* "SHEX" */
-        0x50, 8,     0x05000036u, 0x001020F2u, 0, 0x00101E46u, 1, 0x0100003Eu,
+        0x43425844u, 0,  0,           0,           0, 1,           19 * 4, 1,
+        36,              /* "DXBC", one chunk at byte 36 */
+        0x58454853u, 32, /* "SHEX" */
+        0x50,        8,  0x05000036u, 0x001020F2u, 0, 0x00101E46u, 1,      0x0100003Eu,
     };
     void* ps = NULL;
     W2A_EXPECT(dev_CreatePixelShader(g_rig_dev, kBlob, sizeof(kBlob), NULL, &ps) == DX_S_OK);

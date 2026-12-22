@@ -276,13 +276,17 @@ changes between its own byte order and the rasteriser's when drawing
 follows an upload or `Map` follows drawing. Every other colour format has
 a second store with the program's bytes at its own pitch. The copies carry
 the rendered picture and the bytes, so a copy of a rendered HDR target
-samples like the original (host test `test_d3d11_rendered_copy`). `Map`
+samples like the original, and reading a texture with `Map` does not
+change what the next draw shows (host test `test_d3d11_rendered_copy`). `Map`
 converts a rendered picture to the float, UNORM, `R10G10B10A2` and
 `R11G11B10` formats; values are 8 bits deep and end at 1.0. GAP: `Map` of
 a rendered texture in a typeless, integer, SNORM or packed 16-bit format
 returns `E_NOTIMPL`. GAP: an upload in a format with a second store
-(`R32_FLOAT`, `R10G10B10A2`, `R8`, BC and so on) samples as black, and
-drawing over part of it makes a later `Map` return the picture alone.
+(`R32_FLOAT`, `R10G10B10A2`, `R8`, BC and so on) samples as black, also
+where it replaces part or all of a rendered picture. Bytes written through a
+`Map` without `WRITE_DISCARD` leave the old picture for samplers. Any draw
+into a texture with uploaded bytes, even one that hits no pixel, makes a
+later `Map` return the picture alone, black where nothing was drawn.
 GAP: depth and stencil values stay with the depth view: copies, `Map` and
 samplers do not see them. GAP: mip levels, array slices and volume slices
 above the first have no storage: `Map` returns a failure and uploads to

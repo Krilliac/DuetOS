@@ -339,6 +339,9 @@ typedef struct ID3D11Texture2DImpl
      * (d11_tex_settle). With `raw`, those bytes are stale. Without it, an
      * R8G8B8A8 texture has its bytes in the rasteriser's BGRA order. */
     BOOL painted;
+    /* `bb` went on holding a painted or copied picture when `painted` was
+     * cleared: reading the bytes does not change what samplers see. */
+    BOOL kept_picture;
 } ID3D11Texture2DImpl;
 
 /* R8G8B8A8, typeless to SINT. */
@@ -425,9 +428,15 @@ static int d11_tex_holds_rgba(const ID3D11Texture2DImpl* t)
 /* The format a sampler has to assume for `bb` now. */
 static UINT d11_tex_sample_format(const ID3D11Texture2DImpl* t)
 {
-    if (t->painted)
-        return 87u;
-    return d11_format_is_rgba8(t->format) ? 28u : t->format;
+    if (d11_tex_holds_rgba(t))
+        return 28u;
+    return t->painted || t->kept_picture ? 87u : t->format;
+}
+
+/* 1 for the sample formats the fixed 3D path draws with. */
+static int d11_format_textures_3d(UINT format)
+{
+    return format == 28u || format == 87u || format == 91u;
 }
 
 /* Call before anything is drawn into `bb`: the rasteriser blends with and writes
@@ -533,7 +542,27 @@ static D11_COLD int d11_tex_settle(ID3D11Texture2DImpl* t)
     if (!t->raw && d11_format_is_rgba8(t->format))
         d11_copy_pixels(t->bb->pixels, t->bb->pixels, t->bb->buffer_bytes, 1);
     t->painted = 0;
+    t->kept_picture = 1;
     return 1;
+}
+
+/* An upload replaces units [x0, x1) x [y0, y1) of `raw`. `bb` cannot show it, so
+ * it goes black there instead of going on showing the old picture. When that is
+ * all of it, no picture is left and `raw` is the program's to fill. */
+static D11_COLD void d11_tex_drop_picture(ID3D11Texture2DImpl* t, UINT block, UINT x0, UINT y0, UINT x1, UINT y1)
+{
+    if (!t->painted && !t->kept_picture)
+        return;
+    const UINT left = x0 * block;
+    const UINT right = x1 * block < t->bb->width ? x1 * block : t->bb->width;
+    const UINT bottom = y1 * block < t->bb->height ? y1 * block : t->bb->height;
+    for (UINT y = y0 * block; y < bottom; ++y)
+        dx_memzero(t->bb->pixels + (SIZE_T)y * t->bb->pitch_bytes + (SIZE_T)left * 4u, (SIZE_T)(right - left) * 4u);
+    if (x0 == 0u && y0 == 0u && right == t->bb->width && bottom == t->bb->height)
+    {
+        t->painted = 0;
+        t->kept_picture = 0;
+    }
 }
 
 struct ID3D11Texture2DVtbl
@@ -2986,7 +3015,7 @@ static D11_COLD void ctx_prepare_3d(ID3D11ContextImpl* self, ID3D11BufferImpl* v
     ID3D11SRVImpl* srv0 = self->ps_srv[0];
     const UINT fmt0 = srv0 && srv0->tex ? d11_tex_sample_format(srv0->tex) : 0u;
     if (srv0 && srv0->tex && srv0->tex->bb && srv0->tex->bb->pixels && srv0->tex->bb->width > 0 &&
-        srv0->tex->bb->height > 0 && (fmt0 == 28u || fmt0 == 87u || fmt0 == 91u))
+        srv0->tex->bb->height > 0 && d11_format_textures_3d(fmt0))
     {
         if (srv0->tex->bb->width == 1u && srv0->tex->bb->height == 1u)
         {
@@ -4215,7 +4244,7 @@ static D11_COLD HRESULT ctx_Map(ID3D11ContextImpl* self, void* resource, UINT su
     if (vt == (const void*)&g_tx_vtbl && ((ID3D11Texture2DImpl*)resource)->depth > 1u)
         return DX_E_NOTIMPL;
     if (st.tex && st.tex->raw && map_type == D3D11_MAP_WRITE_DISCARD)
-        st.tex->painted = 0;
+        d11_tex_drop_picture(st.tex, st.block, 0, 0, st.cols, st.rows);
     /* GAP: rendered pixels are not converted to typeless, integer, SNORM and the
      * packed 16-bit formats (E_NOTIMPL) -- revisit when a program reads one back. */
     else if (st.tex && !d11_tex_settle(st.tex))
@@ -4267,11 +4296,13 @@ static D11_COLD void ctx_copy_texels(void* dst, UINT dst_sub, UINT dst_x, UINT d
         cw = d.cols - dst_x;
     if (ch > d.rows - dst_y)
         ch = d.rows - dst_y;
+    const int whole = cw == d.cols && ch == d.rows;
+    const int shows = !st.tex || d11_format_textures_3d(d11_tex_sample_format(st.tex));
     if (dst_raw)
     {
         /* Bytes that a later Map converts from the picture need no copy. */
         int copy_bytes = src_raw && !st.tex->painted;
-        if (cw == d.cols && ch == d.rows)
+        if (whole)
             d.tex->painted = !copy_bytes;
         else if (copy_bytes)
             (void)d11_tex_settle(d.tex);
@@ -4284,6 +4315,8 @@ static D11_COLD void ctx_copy_texels(void* dst, UINT dst_sub, UINT dst_x, UINT d
             dx_memcpy(d.bytes + (SIZE_T)(dst_y + y) * d.pitch + (SIZE_T)dst_x * d.unit,
                       st.bytes + (SIZE_T)(y0 + y) * st.pitch + (SIZE_T)x0 * st.unit, (SIZE_T)cw * st.unit);
     }
+    if (d.tex && (whole || shows))
+        d.tex->kept_picture = shows;
     if (d.block != 1u)
         return; /* nothing can render into a block-compressed texture */
     const int swap = (d.tex && d11_tex_holds_rgba(d.tex)) != (st.tex && d11_tex_holds_rgba(st.tex));
@@ -4378,10 +4411,9 @@ static D11_COLD void ctx_UpdateSubresource(ID3D11ContextImpl* self, void* resour
     int swap = 0;
     if (st.tex && st.tex->raw)
     {
-        if (x1 - x0 == st.cols && y1 - y0 == st.rows)
-            st.tex->painted = 0;
-        else
+        if (x1 - x0 != st.cols || y1 - y0 != st.rows)
             (void)d11_tex_settle(st.tex);
+        d11_tex_drop_picture(st.tex, st.block, x0, y0, x1, y1);
     }
     else if (st.tex)
         swap = st.tex->painted && d11_format_is_rgba8(st.tex->format);
@@ -5295,9 +5327,11 @@ static D11_COLD HRESULT dev_CreateSamplerState(ID3D11DeviceImpl* self, const voi
 /* Shared by the three CreateTexture calls. The texture has the size, format and
  * level count of the descriptor, or it is not created.
  * GAP: only R8G8B8A8 and B8G8R8A8/X8 uploads reach the rasteriser. An upload in
- * any other format is kept for Map and the copies but samples as black, and
- * painting over part of it makes a later Map return the picture alone -- revisit
- * with a conversion from `raw` to `bb`. */
+ * any other format is kept for Map and the copies but samples as black, also
+ * where it replaces part of a rendered picture; what is written through a Map
+ * without DISCARD leaves the old picture for samplers. Any draw into such a
+ * texture, even one that hits no pixel, makes a later Map return the picture
+ * alone -- revisit with a conversion from `raw` to `bb`. */
 static D11_COLD HRESULT d11_create_texture(UINT w, UINT h, UINT depth, UINT mips, UINT array_size, UINT format,
                                            const void* init, void** out)
 {
