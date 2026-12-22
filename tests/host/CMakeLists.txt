@@ -11850,3 +11850,5 @@ add_test(NAME run_contract_tests_runner
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-run-contract-tests.py")
 add_test(NAME rust_check_step_contract
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-rust-check-step-contract.py")
+add_test(NAME build_info_contract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-build-info-contract.py")
