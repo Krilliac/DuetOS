@@ -607,6 +607,76 @@ void TestDecimals()
     }
 }
 
+void TestCoreGlobals()
+{
+    CHECK_JS("String(5)+Number('7')+[0,1,'',2].filter(Boolean).length;", "572");
+    CHECK_JS("typeof String+typeof Object+(({}) instanceof Object);", "functionfunctiontrue");
+    CHECK_JS("console.warn('x'); console.error('y'); console.info('z'); console.debug('w'); 'after';", "after");
+    CHECK_JS("encodeURIComponent('a b&\\u00e9');", "a%20b%26%C3%A9");
+    CHECK_JS("Number.isInteger(3)&&Math.trunc(-2.5)===-2;", "true");
+    CHECK_JS("var a=[1,2,3,4]; var r=a.splice(1,2,9); a.join()+'|'+r.join();", "1,9,4|2,3");
+
+    CHECK_JS("String()+'|'+String(null)+'|'+String([1,2])+'|'+String(Symbol('q'))+'|'+String({});",
+             "|null|1,2|Symbol(q)|[object Object]");
+    CHECK_JS("[1,2].map(String).join('')+['3','4'].map(Number).reduce((a,b)=>a+b,0)+String.fromCharCode(65);", "127A");
+    CHECK_JS("Number()+','+Number('')+','+Number('zz')+','+Number(true)+','+Number('0x10')+','+Number(null);",
+             "0,0,NaN,1,16,0");
+    CHECK_JS("Boolean()+','+Boolean('')+','+Boolean('0')+','+Boolean([]);", "false,false,true,true");
+    CHECK_JS(THROWS("Number(Symbol('x'));"), "TypeError");
+
+    CHECK_JS("var o={a:1}; (Object(o)===o)+','+Object.keys(new Object()).length+','+typeof new Object();",
+             "true,0,object");
+    CHECK_JS("Object.keys({a:1,b:2}).join()+','+Object.prototype.hasOwnProperty.call({x:1},'x')+','+"
+             "(({}).constructor===Object)+','+Object.keys(Object).length;",
+             "a,b,true,true,0");
+    CHECK_JS("([] instanceof Object)+','+(function(){} instanceof Object)+','+(5 instanceof Object)+','+"
+             "(Object.create(null) instanceof Object)+','+(Object.create({}) instanceof Object);",
+             "true,true,false,false,true");
+    CHECK_JS("for (var k in {}) throw k; var n=0; for (var k in Object('')) n++; n;", "0");
+
+    CHECK_JS("Number.isInteger(2.5)+','+Number.isInteger('3')+','+Number.isFinite('3')+','+Number.isNaN('x')+','+"
+             "Number.isNaN(NaN)+','+Number.isSafeInteger(9007199254740991);",
+             "false,false,false,false,true,true");
+    CHECK_JS("Number.MAX_SAFE_INTEGER+','+Number.MIN_SAFE_INTEGER+','+(Number.parseInt==parseInt)+','+"
+             "Number.parseFloat('2.5x')+','+(Number.POSITIVE_INFINITY===Infinity);",
+             "9007199254740991,-9007199254740991,true,2.5,true");
+
+    CHECK_JS("(Math.PI>3.1415&&Math.PI<3.1416)+','+(Math.E>2.718&&Math.E<2.7183)+','+Math.sign(-3)+','+"
+             "Math.sign('0')+','+Math.hypot(3,4)+','+Math.log2(8)+','+Math.log10(1000)+','+Math.cbrt(27)+','+"
+             "Math.cbrt(-8);",
+             "true,true,-1,0,5,3,3,3,-2");
+    CHECK_JS("Math.trunc('7.8')+','+Math.trunc(-0.5)+','+Math.trunc(1000000000000000)+','+Math.sign('x')+','+Math.hypot();",
+             "7,0,1000000000000000,NaN,0");
+
+    CHECK_JS("encodeURIComponent(\"-_.!~*'()AZaz09\")+encodeURIComponent('/?:@&=+$,#')+encodeURIComponent('\\u{1F600}');",
+             "-_.!~*'()AZaz09%2F%3F%3A%40%26%3D%2B%24%2C%23%F0%9F%98%80");
+    CHECK_JS("encodeURI('http://h/a b?c=\\u00e9&d#f%');", "http://h/a%20b?c=%C3%A9&d#f%25");
+    CHECK_JS("decodeURIComponent('a%20b%26%C3%A9%F0%9F%98%80')==='a b&\\u00e9\\u{1F600}';", "true");
+    CHECK_JS("decodeURI('%23%41%2f%20')+'|'+decodeURIComponent('%23%41%2f');", "%23A%2f |#A/");
+    CHECK_JS(THROWS("decodeURIComponent('%');") , "URIError");
+    CHECK_JS(THROWS("decodeURIComponent('%E9');"), "URIError");
+    CHECK_JS(THROWS("decodeURIComponent('%C0%80');"), "URIError");
+    CHECK_JS(THROWS("decodeURIComponent('%ED%A0%80');"), "URIError");
+    CHECK_JS(THROWS("encodeURIComponent('\\ud800');"), "URIError");
+    CHECK_JS("var e; try { decodeURI('%zz'); } catch (x) { e=x; } (e instanceof URIError)+','+(e instanceof Error);",
+             "true,true");
+
+    CHECK_JS("var a=[1,2,3,4,5]; var r=a.splice(-2); var q=a.splice(1,0,'x','y'); a.join()+'|'+r.join()+'|'+q.length;",
+             "1,x,y,2,3|4,5|0");
+    CHECK_JS("var a=[1,2,3]; a.splice().length+','+a.length+','+a.splice(0,99).length+','+a.length;", "0,3,3,0");
+    CHECK_JS("var a=[1,2,3]; a.splice(1,undefined).length+','+a.splice(9,1,7).length+','+a.join();", "0,0,1,2,3,7");
+    CHECK_JS(THROWS("Object.freeze([1,2]).splice(0,1);"), "TypeError");
+    CHECK_JS("([].constructor===Array)+','+(new Date(0).constructor===Date)+','+(/x/.constructor===RegExp)+','+"
+             "(new Error('x').constructor===Error)+','+(Promise.resolve(1).constructor===Promise)+','+"
+             "(Object.prototype instanceof Object);",
+             "true,true,true,true,true,false");
+    // Page code run by an argument conversion shortens the array first.
+    CHECK_JS("var a=[1,2,3,4]; var r=a.splice(1,{valueOf(){a.length=2; return 3}}); a.join()+'|'+r.join();", "1|2");
+    // Survives a call scope that releases its temporaries.
+    CHECK_JS("var a=[]; function add(i){ a.splice(0,0,{v:'k'+i}); } for(var i=0;i<20;i++) add(i); a[0].v+a[19].v;",
+             "k19k0");
+}
+
 } // namespace
 
 int main()
@@ -633,6 +703,7 @@ int main()
     TestOptionalChain();
     TestLiteralForms();
     TestDecimals();
+    TestCoreGlobals();
 
     if (g_failures != 0)
     {
