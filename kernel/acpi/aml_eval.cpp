@@ -25,8 +25,8 @@
 #include "core/panic.h"
 #include "log/klog.h"
 #include "mm/page.h"
+#include "mm/stack_guard.h"
 #include "time/timekeeper.h"
-#include "web/stack_guard.h"
 
 #if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/cpu.h"
@@ -678,7 +678,7 @@ bool Arena::Step()
 {
     if (stopped)
         return false;
-    if (++steps > kMaxEvalSteps || web::WebStackExhausted(kEvalStackMargin))
+    if (++steps > kMaxEvalSteps || mm::KernelStackNearGuard(kEvalStackMargin))
     {
         stopped = true;
         KLOG_ONCE_WARN_V("acpi/aml-eval", "evaluation stopped: too much work or too deep, steps", steps);

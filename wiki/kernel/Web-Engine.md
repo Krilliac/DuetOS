@@ -99,7 +99,9 @@ and the layout walk all recursed on the same stack over the same
 page-supplied input. [`web/stack_guard.h`](../../kernel/web/stack_guard.h)
 now exports the shared `WebStackExhausted()` (plus
 `kWebMaxWalkDepth`, the coarse backstop for boot-context threads whose
-stack is not an arena slot) and every one of those walkers uses it:
+stack is not an arena slot) and every one of those walkers uses it. The
+measurement itself is in [`mm/stack_guard.h`](../../kernel/mm/stack_guard.h),
+which the AML interpreter shares:
 
 | Walker | File | Bail |
 |---|---|---|
