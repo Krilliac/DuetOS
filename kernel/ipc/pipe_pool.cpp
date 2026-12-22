@@ -782,14 +782,14 @@ i64 PipeTryReadKernel(u32 idx, u8* dst, u64 len)
     return PipeReadKernelImpl(idx, dst, len, true);
 }
 
-i64 PipePeekKernel(u32 idx, u64 skip, u8* dst, u64 len, bool nonblocking)
+i64 PipeTryPeekKernel(u32 idx, u64 skip, u8* dst, u64 len)
 {
     if (idx >= kPipePoolCap || len == 0 || dst == nullptr)
         return 0;
     PipePin pin(idx);
     if (!pin)
         return 0;
-    return PipeReadTake(*pin.pipe, dst, len, nonblocking, PipeReadMode::Peek, skip);
+    return PipeReadTake(*pin.pipe, dst, len, /*nonblocking=*/true, PipeReadMode::Peek, skip);
 }
 
 i64 PipeWriteKernel(u32 idx, const u8* src, u64 len)

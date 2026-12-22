@@ -109,10 +109,8 @@ i64 PipeTryWriteKernel(u32 idx, const u8* src, u64 len);
 
 /// Copy bytes to a kernel pointer without consuming them, starting `skip`
 /// bytes past the ring head (MSG_PEEK on a loopback stream socket). With no
-/// byte past `skip` it returns 0 at EOF; otherwise it parks, or returns
-/// `kPipeErrWouldBlock` when `nonblocking`. Do not block with a `skip` the
-/// ring may never exceed (it holds a bounded number of bytes).
-i64 PipePeekKernel(u32 idx, u64 skip, u8* dst, u64 len, bool nonblocking);
+/// byte past `skip` it returns 0 at EOF and `kPipeErrWouldBlock` otherwise.
+i64 PipeTryPeekKernel(u32 idx, u64 skip, u8* dst, u64 len);
 
 /// Release one read-end or write-end reference. Wakes opposite-end waiters
 /// when an end count reaches 0, and frees the ring + slot once both end

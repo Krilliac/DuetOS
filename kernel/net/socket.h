@@ -380,7 +380,8 @@ i64 SocketRecvDgramEx(u32 idx, u8* out, u32 cap, u32* out_len, Ipv4Address* out_
 
 /// Non-blocking stream send/recv (returns -11 / -EAGAIN when would block).
 i64 SocketSendStreamNonblocking(u32 idx, const u8* data, u32 len);
-/// `peek_at`: see SocketRecvStream.
+/// MSG_PEEK: `peek_at` >= 0 copies from that many bytes into the queued data
+/// and leaves all of it queued; tcp::kRecvTake consumes.
 i64 SocketRecvStreamNonblocking(u32 idx, u8* out, u32 cap, i32 peek_at = tcp::kRecvTake);
 
 /// Socket option getters/setters.
@@ -505,11 +506,6 @@ i64 SocketSendStream(u32 idx, const u8* data, u32 len);
 /// copied; 0 on orderly EOF (peer FIN + buffer drained); -errno on
 /// error.
 i64 SocketRecvStream(u32 idx, u8* out, u32 cap);
-
-/// The same with MSG_PEEK: `peek_at` >= 0 copies from that many bytes into the
-/// queued data and leaves all of it queued; tcp::kRecvTake consumes. Block only
-/// with `peek_at` 0: a receive buffer may be too small to reach a later byte.
-i64 SocketRecvStream(u32 idx, u8* out, u32 cap, i32 peek_at);
 
 /// Set a receive timeout (SO_RCVTIMEO-style) on a socket, in scheduler
 /// ticks. 0 (the default) blocks forever. A non-zero value bounds how

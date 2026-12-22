@@ -2263,7 +2263,7 @@ i64 SocketSendStream(u32 idx, const u8* data, u32 len)
     return static_cast<i64>(sent_total);
 }
 
-i64 SocketRecvStream(u32 idx, u8* out, u32 cap, i32 peek_at)
+i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
 {
     if (idx >= kSocketPoolCap)
         return -9;
@@ -2295,11 +2295,9 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap, i32 peek_at)
         // Kernel-buffer variant: `out` is the syscall handler's kernel
         // staging buffer (the handler CopyToUser's it afterwards), so the
         // user-pointer PipeRead would CopyToUser it and fail (-EFAULT).
-        const i64 got = (peek_at < 0) ? ::duetos::ipc::PipeReadKernel(recv_pipe.pipe_idx(), out, cap)
-                                      : ::duetos::ipc::PipePeekKernel(recv_pipe.pipe_idx(), static_cast<u64>(peek_at),
-                                                                      out, cap, /*nonblocking=*/false);
+        const i64 got = ::duetos::ipc::PipeReadKernel(recv_pipe.pipe_idx(), out, cap);
         recv_pipe.Release();
-        if (got > 0 && peek_at < 0)
+        if (got > 0)
         {
             {
                 sync::SpinLockGuard guard(g_sock_lock);
@@ -2319,9 +2317,7 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap, i32 peek_at)
     u64 deadline = 0;
     while (true)
     {
-        const i32 n = tcp::RecvNonblocking(state.tcb, out, cap, peek_at);
-        if (n > 0 && peek_at >= 0)
-            return n;
+        const i32 n = tcp::RecvNonblocking(state.tcb, out, cap);
         if (n > 0)
         {
             {
@@ -2359,11 +2355,6 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap, i32 peek_at)
         (void)ReconcileRetiredStreamTcb(pin);
         return -107; // dead TCB
     }
-}
-
-i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
-{
-    return SocketRecvStream(idx, out, cap, tcp::kRecvTake);
 }
 
 void SocketSetRecvTimeout(u32 idx, u64 ticks)
@@ -3198,9 +3189,9 @@ i64 SocketRecvStreamNonblocking(u32 idx, u8* out, u32 cap, i32 peek_at)
         if (!recv_pipe)
             return 0;
         // kPipeErrWouldBlock is -EAGAIN; decided under the pool lock (see send).
-        const i64 got = (peek_at < 0) ? ::duetos::ipc::PipeTryReadKernel(recv_pipe.pipe_idx(), out, cap)
-                                      : ::duetos::ipc::PipePeekKernel(recv_pipe.pipe_idx(), static_cast<u64>(peek_at),
-                                                                      out, cap, /*nonblocking=*/true);
+        const i64 got =
+            (peek_at < 0) ? ::duetos::ipc::PipeTryReadKernel(recv_pipe.pipe_idx(), out, cap)
+                          : ::duetos::ipc::PipeTryPeekKernel(recv_pipe.pipe_idx(), static_cast<u64>(peek_at), out, cap);
         recv_pipe.Release();
         if (got > 0 && peek_at < 0)
         {

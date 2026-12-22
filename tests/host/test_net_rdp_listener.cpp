@@ -87,7 +87,7 @@ i64 PipeTryReadKernel(u32 idx, u8* dst, u64 len)
     p->ring.erase(0, static_cast<size_t>(n));
     return static_cast<i64>(n);
 }
-i64 PipePeekKernel(u32, u64, u8*, u64, bool)
+i64 PipeTryPeekKernel(u32, u64, u8*, u64)
 {
     std::abort(); // nothing here uses MSG_PEEK
 }

@@ -172,7 +172,7 @@ i64 PipeTryReadKernel(u32, u8*, u64)
 {
     return kPipeErrWouldBlock;
 }
-i64 PipePeekKernel(u32, u64, u8*, u64, bool)
+i64 PipeTryPeekKernel(u32, u64, u8*, u64)
 {
     std::abort(); // nothing here uses MSG_PEEK
 }
