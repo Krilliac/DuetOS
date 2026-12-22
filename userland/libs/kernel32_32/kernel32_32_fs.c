@@ -338,7 +338,9 @@ int Duet32HandleIsStream(unsigned h)
 /* On the write end of a pipe this waits until the other side has read it all. */
 __declspec(dllexport) BOOL __stdcall FlushFileBuffers(HANDLE hFile)
 {
-    if (duet_syscall5(240 /* SYS_WIN32_EXT_OP */, 18u /* kWin32ExtPipeFlush */, (unsigned)(unsigned long)hFile, 0u, 0u, 0u) == 1)
+    const int rv = duet_syscall5(240 /* SYS_WIN32_EXT_OP */, 18u /* kWin32ExtPipeFlush */,
+                                 (unsigned)(unsigned long)hFile, 0u, 0u, 0u);
+    if (rv == 1)
     {
         SetLastError(109 /* ERROR_BROKEN_PIPE */);
         return 0;

@@ -2812,8 +2812,8 @@ __declspec(dllexport) BOOL WaitNamedPipeA(const char* lpName, DWORD dwTimeout)
     const ULONGLONG start = GetTickCount64();
     while (name_len > 0)
     {
-        const long long state = kernel32_pipe_ext_op(
-            17 /* kWin32ExtNamedPipeListed */, (unsigned long long)(UINT_PTR)bare, (unsigned long long)name_len);
+        const long long state = kernel32_pipe_ext_op(17 /* kWin32ExtNamedPipeListed */,
+                                                     (unsigned long long)(UINT_PTR)bare, (unsigned long long)name_len);
         if (state == 0)
             return 1;
         if (state != 1)
