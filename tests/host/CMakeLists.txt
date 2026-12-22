@@ -11790,6 +11790,13 @@ host_kernel_function(fb_restart_frames drivers/video/framebuffer.cpp "void Frame
 host_kernel_function(fb_restart_frames drivers/video/framebuffer.cpp "void FramebufferDropComposeBuffers" fbr_drop_compose_buffers)
 fuvm_extract_span(fb_restart_frames core/boot_bringup.cpp "            duetos::drivers::video::CompositorLock();\n            duetos::drivers::video::FramebufferTeardown();" "            duetos::drivers::video::CompositorUnlock();\n" fbr_restart_hook)
 
+# m-display (ux-1): the text of a bitmap-theme toast is readable on its panel
+# (High Contrast drew white on yellow).
+add_host_test(notify_toast_ink)
+target_compile_definitions(test_notify_toast_ink PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(notify_toast_ink drivers/video/notify.cpp "u32 KindPanelRgb" nti_kind_panel_rgb)
+fuvm_extract_span(notify_toast_ink drivers/video/notify.cpp "        const u32 panel_rgb = KindPanelRgb(g_toast.kind, th.taskbar_accent);\n" "\n        Compose compose_ctx{};\n" nti_bitmap_toast_colours)
+
 # LG-02: UI sound cues are raised under the compositor lock, so a caller must
 # never wait out the tone.
 add_host_test(sound_cue)

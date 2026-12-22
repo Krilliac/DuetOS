@@ -64,6 +64,8 @@ u32 g_fb_h = 800;
 bool g_set_mode_fails = false;
 u32 g_set_mode_calls = 0;
 std::string g_last_toast;
+bool g_last_toast_is_warning = false;
+u32 g_last_toast_ttl = 0;
 u32 g_condvar_signals = 0;
 u32 g_desktop_composes = 0;
 u32 g_login_repaints = 0;
@@ -180,9 +182,23 @@ bool FramebufferAvailable()
     return true;
 }
 void FramebufferDropSnapshot() {}
-void NotifyShow(const char* text)
+inline constexpr u32 kNotifyDefaultTtlTicks = 3; // compose passes, as in notify.h
+enum class NotifyKind : u8
+{
+    Info = 0,
+    Success = 1,
+    Warning = 2,
+    Error = 3,
+};
+void NotifyShowKindFor(const char* text, NotifyKind kind, u32 ttl_ticks)
 {
     g_last_toast = text;
+    g_last_toast_is_warning = kind == NotifyKind::Warning;
+    g_last_toast_ttl = ttl_ticks;
+}
+void NotifyShow(const char* text)
+{
+    NotifyShowKindFor(text, NotifyKind::Info, kNotifyDefaultTtlTicks);
 }
 u32 WindowDoubleClickTicks()
 {
@@ -253,6 +269,8 @@ char g_tooltip_text[96] = {};
 bool g_calendar_open = false;
 bool g_netpanel_open = false;
 bool g_volume_flyout_open = false;
+// The tray flyout and the Control Center behind the same pair of calls.
+bool g_tray_flyout_open = false;
 
 // widget.cpp's layout hold.
 WindowTrialHold g_layout_hold[kMaxWindows] = {};
@@ -345,6 +363,14 @@ bool VolumeFlyoutIsOpen()
 void VolumeFlyoutClose()
 {
     g_volume_flyout_open = false;
+}
+bool TrayFlyoutIsOpen()
+{
+    return g_tray_flyout_open;
+}
+void TrayFlyoutClose()
+{
+    g_tray_flyout_open = false;
 }
 
 void TaskbarReanchor() {}
@@ -508,6 +534,9 @@ u32 g_prev_w = 0;
 u32 g_prev_h = 0;
 u64 g_keep_click_from_ticks = 0;
 SavedDisplayMode g_saved{};
+// The row and the action line the pointer was last seen on.
+[[maybe_unused]] u32 g_hovered_mode = 0xFFFFFFFFU;
+[[maybe_unused]] bool g_hovered_mode_action = false;
 #include "dtr_keep_click_guard_ticks.inc"
 } // namespace
 
@@ -571,8 +600,19 @@ bool ClickAction()
 {
     return ClickActionLine();
 }
+void HoverActionLineAndRow(u32 row)
+{
+    g_hovered_mode = row;
+    g_hovered_mode_action = true;
+}
+bool AnythingHovered()
+{
+    return g_hovered_mode != 0xFFFFFFFFU || g_hovered_mode_action;
+}
 void ResetSettings()
 {
+    g_hovered_mode = 0xFFFFFFFFU;
+    g_hovered_mode_action = false;
     g_sel = 0;
     g_pending = false;
     g_revert_deadline_ticks = 0;
@@ -800,6 +840,7 @@ void ResetAll()
     video::g_calendar_open = false;
     video::g_netpanel_open = false;
     video::g_volume_flyout_open = false;
+    video::g_tray_flyout_open = false;
     core::MouseReaderStaleChecks(); // takes any "the screen changed" note of an earlier case
     core::resize = core::ResizeState{};
 }
@@ -1185,8 +1226,8 @@ void TestReturnDoesNotWaitForTheDiskTicker()
 
 // video-core-5: what was anchored at coordinates of the old screen goes
 // away with it: the taskbar tooltip (its own state, not the widget one) and
-// the calendar, network panel and volume flyout, which keep the anchor they
-// were opened at.
+// the calendar, network panel, volume flyout and tray flyout (with the
+// Control Center), which keep the anchor they were opened at.
 void TestOldScreenSurfacesAreDismissed()
 {
     ResetAll();
@@ -1195,12 +1236,62 @@ void TestOldScreenSurfacesAreDismissed()
     video::g_calendar_open = true;
     video::g_netpanel_open = true;
     video::g_volume_flyout_open = true;
+    video::g_tray_flyout_open = true;
     ApplyMode(kMode1024);
     EXPECT_FALSE(video::g_tooltip_is_taskbar);
     EXPECT_EQ(video::g_tooltip_text[0], '\0');
     EXPECT_FALSE(video::g_calendar_open);
     EXPECT_FALSE(video::g_netpanel_open);
     EXPECT_FALSE(video::g_volume_flyout_open);
+    EXPECT_FALSE(video::g_tray_flyout_open);
+
+    // The way back is a relayout too (ux-2: the flyout opened during the
+    // trial stayed in the middle of the restored screen).
+    video::g_tray_flyout_open = true;
+    Advance(1000);
+    LetTheTickersRun();
+    EXPECT_EQ(g_fb_w, 1280u);
+    EXPECT_FALSE(video::g_tray_flyout_open);
+}
+
+// ux-3: the Settings window moves with the mode, the pointer does not. The
+// hover Settings latched belongs to the old layout: the action line kept
+// its highlight with the pointer 85 px away, until the next mouse packet.
+void TestHoverDoesNotOutliveTheLayout()
+{
+    ResetAll();
+    st::HoverActionLineAndRow(kMode1024);
+    ApplyMode(kMode1024);
+    EXPECT_FALSE(st::AnythingHovered());
+
+    st::HoverActionLineAndRow(kMode1024);
+    Advance(1000);
+    LetTheTickersRun();
+    EXPECT_EQ(g_fb_w, 1280u);
+    EXPECT_FALSE(st::AnythingHovered());
+}
+
+// ux-6: the toast of the automatic return is the only thing that says why
+// the screen jumped back. At the default it was gone within 3 compose
+// passes, and the return itself adds passes.
+void TestTheReturnToastStays()
+{
+    ResetAll();
+    ApplyMode(kMode1024);
+    Advance(1000);
+    LetTheTickersRun();
+    EXPECT_EQ(g_fb_w, 1280u);
+    EXPECT_TRUE(g_last_toast_is_warning);
+    EXPECT_TRUE(g_last_toast_ttl >= 2u * video::kNotifyDefaultTtlTicks);
+
+    // So is the one that says the return failed.
+    ApplyMode(kMode1024);
+    g_set_mode_fails = true;
+    Advance(1000);
+    LetTheTickersRun();
+    EXPECT_EQ(g_fb_w, 1024u);
+    EXPECT_TRUE(g_last_toast_is_warning);
+    EXPECT_TRUE(g_last_toast_ttl >= 2u * video::kNotifyDefaultTtlTicks);
 }
 
 // video-core-2: a border resize latches the window's rectangle at the press
@@ -1250,6 +1341,8 @@ int main()
     TestDoubleClickDoesNotKeep();
     TestReturnDoesNotWaitForTheDiskTicker();
     TestOldScreenSurfacesAreDismissed();
+    TestHoverDoesNotOutliveTheLayout();
+    TestTheReturnToastStays();
     TestBorderResizeEndsWhenTheScreenChanges();
     return duetos_host_test::finish_main("display_trial_return");
 }
