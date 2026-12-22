@@ -482,7 +482,7 @@ All write-side FAT operations are admin-gated.
 | `firewall except [<seq>\|add <spec>]` | Allow a logged denial (`<seq>` from `firewall log`), or install a spec `<in\|out>:<proto>:<addr>/<mask>:<port>`. See [Security Exceptions](../security/Security-Exceptions.md) | |
 | `usbnet [args...]` | USB-network helpers | |
 | `bt`, `bluetooth` | Bluetooth controller status, scan, pairing | `probe`, `uart`, `scan`, `connect`, `devices`, `confirm`, `passkey`, `disconnect` and `forget` are admin-gated. See [Bluetooth](../drivers/Bluetooth.md) |
-| `wget <url> [<dest>]`, `wget -O <dest> <url>`, `curl ...` | Fetch HTTP(S) resource via kernel network stack (admin) | |
+| `wget <url> [<dest>]`, `wget -O <dest> <url>`, `curl ...` | Fetch HTTP(S) resource via kernel network stack (admin). A stalled, broken or short transfer saves nothing and sets `$?` to 1 | |
 | `drshd <sub>` | DRSH remote-access service control | `status` shows state / counters / port / lockout; `start [port] [--external]` (without `--external` only loopback peers are admitted), `stop`, `passwd <pw>`, and `unlock` (clear a brute-force lockout) are admin-gated. Listener refuses to start without a pre-shared key set |
 | `svc [list\|start\|stop\|restart <name>]` | Service manager front-end | `list` (default) shows each manifest service's state / policy / pid / restart count (any user); `start`/`stop`/`restart <name>` are admin-gated. `$?`: 1 when denied or the action is refused / names no service, 2 on a usage error |
 | `fwpolicy [args...]` | Firewall policy view / edit | |

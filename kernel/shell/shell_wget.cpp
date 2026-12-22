@@ -49,6 +49,7 @@
 #include "mm/kheap.h"
 #include "net/socket.h"
 #include "net/stack.h"
+#include "net/stream_poll.h"
 #include "net/tls.h"
 #include "net/x509_verify.h"
 #include "sched/sched.h"
@@ -352,6 +353,132 @@ u32 DecodeChunked(const u8* src, u32 src_len, u8* dst, u32 dst_cap)
         in += 2;
     }
     return out;
+}
+
+u32 ParseStatusCode(const u8* buf, u32 len);
+
+// What the headers say about where the response body ends (RFC 9112 6.3).
+struct WgetFraming
+{
+    u32 body_off;
+    bool headers; // the blank line after the headers has arrived
+    bool chunked;
+    bool has_length; // Content-Length, ignored when chunked
+    u64 length;
+};
+
+WgetFraming ParseFraming(const u8* buf, u32 len)
+{
+    WgetFraming f{};
+    f.body_off = FindBodyStart(buf, len);
+    f.headers = f.body_off >= 4 && buf[f.body_off - 4] == '\r' && buf[f.body_off - 3] == '\n' &&
+                buf[f.body_off - 2] == '\r' && buf[f.body_off - 1] == '\n';
+    if (!f.headers)
+        return f;
+    char value[32];
+    if (FindHeader(buf, f.body_off, "Transfer-Encoding", value, sizeof(value)) > 0 && StrCaseEqN(value, "chunked", 7))
+    {
+        f.chunked = true;
+        return f;
+    }
+    const u32 n = FindHeader(buf, f.body_off, "Content-Length", value, sizeof(value));
+    u32 i = 0;
+    for (; i < n && value[i] >= '0' && value[i] <= '9'; ++i)
+    {
+        // Saturate: anything this large is far past the body cap anyway.
+        if (f.length < (u64{1} << 40))
+            f.length = f.length * 10 + u64(value[i] - '0');
+    }
+    f.has_length = i > 0 && (i == n || value[i] == ' ' || value[i] == '\t');
+    return f;
+}
+
+// True once the zero-size chunk that ends a chunked body has arrived.
+bool ChunkedBodyEnded(const u8* src, u32 len)
+{
+    u32 in = 0;
+    while (in < len)
+    {
+        u32 size = 0;
+        u32 digits = 0;
+        for (; in < len && size <= 16u * 1024u * 1024u; ++in, ++digits)
+        {
+            const u8 c = src[in];
+            if (c >= '0' && c <= '9')
+                size = (size << 4) | u32(c - '0');
+            else if (c >= 'a' && c <= 'f')
+                size = (size << 4) | u32(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F')
+                size = (size << 4) | u32(c - 'A' + 10);
+            else
+                break;
+        }
+        while (in < len && src[in] != '\n')
+            ++in;
+        if (digits == 0 || in >= len)
+            return false;
+        ++in;
+        if (size == 0)
+            return true;
+        if (size > len - in || len - in - size < 2)
+            return false;
+        in += size + 2;
+    }
+    return false;
+}
+
+// True when nothing more of this response can be coming, so the receive
+// loop need not wait for a server that keeps the connection open.
+bool ResponseComplete(const u8* buf, u32 len)
+{
+    const WgetFraming f = ParseFraming(buf, len);
+    if (!f.headers)
+        return false;
+    const u32 status = ParseStatusCode(buf, len);
+    if (status == 204 || status == 304) // never carry a body
+        return true;
+    if (f.chunked)
+        return ChunkedBodyEnded(buf + f.body_off, len - f.body_off);
+    return f.has_length && u64(len - f.body_off) >= f.length;
+}
+
+// How a body receive loop stopped.
+enum class WgetRecvEnd
+{
+    Closed,    // orderly end of the stream
+    Truncated, // the stream ended inside a TLS record
+    Stalled,   // the idle limit
+    Broken,    // a receive or record-layer error
+};
+
+// The one verdict for both receive loops. False: the download failed, has
+// been reported and `$?` set, and nothing may be written. True: *body_len is
+// trimmed to Content-Length. `capped` = the kBodyCapBytes limit cut the body.
+// GAP: with neither Content-Length nor chunked coding, a close that cuts the body (also a TCP reset,
+// which the socket reports as a close, or TLS without close_notify) passes as complete - revisit when
+// the socket tells a reset from a FIN.
+bool WgetAcceptResponse(const u8* buf, u32 len, WgetRecvEnd end, bool capped, u32* body_len)
+{
+    const WgetFraming f = ParseFraming(buf, len);
+    if (!capped && !ResponseComplete(buf, len))
+    {
+        const char* why = nullptr;
+        if (end == WgetRecvEnd::Stalled)
+            why = "WGET: TRANSFER STALLED, NOTHING SAVED";
+        else if (end == WgetRecvEnd::Broken)
+            why = "WGET: TRANSFER FAILED, NOTHING SAVED";
+        else if (end == WgetRecvEnd::Truncated || !f.headers || f.chunked || f.has_length)
+            why = "WGET: TRANSFER INCOMPLETE, NOTHING SAVED";
+        if (why != nullptr)
+        {
+            ConsoleWriteln(why);
+            ShellSetExit(1);
+            return false;
+        }
+    }
+    if (f.has_length && u64(*body_len) > f.length)
+        *body_len = static_cast<u32>(f.length);
+    return true;
 }
 
 // Parse the "HTTP/1.x XXX ..." status line; returns the 3-digit
@@ -704,9 +831,9 @@ void DoHttpsFetch(const ParsedUrl& url, const char* dest)
         }
     }
     // Half-close removed in the encrypted path — TLS Alerts
-    // are how a clean close works. We just rely on the
-    // server's "Connection: close" Response + an idle
-    // timeout to terminate the read loop.
+    // are how a clean close works. The read loop ends on
+    // the announced length or final chunk, on close_notify
+    // or a TCP close, or fails at the idle limit.
 
     // Read encrypted records, decrypt, accumulate plaintext.
     auto* enc_in = static_cast<u8*>(duetos::mm::KMalloc(kBodyCapBytes));
@@ -727,6 +854,8 @@ void DoHttpsFetch(const ParsedUrl& url, const char* dest)
     u32 plain_len = 0;
     u32 idle_ticks = 0;
     bool stopped = false;
+    bool capped = false;
+    WgetRecvEnd end = WgetRecvEnd::Closed;
     while (plain_len < kBodyCapBytes && idle_ticks < 300)
     {
         stopped = ShellStopRequested();
@@ -748,25 +877,28 @@ void DoHttpsFetch(const ParsedUrl& url, const char* dest)
                 const u32 record_total = 5u + rv.length;
                 if (off + record_total > enc_in_len)
                     break; // partial; wait for more
-                u32 pt_chunk = 0;
-                if (rv.type == duetos::net::tls::kContentApplicationData)
+                if (rv.type == duetos::net::tls::kContentApplicationData || rv.type == duetos::net::tls::kContentAlert)
                 {
-                    if (duetos::net::tls::ConnectionDecryptApp(c, enc_in + off, record_total, plain + plain_len,
-                                                               kBodyCapBytes - plain_len, &pt_chunk))
+                    // A record of legal size (RFC 5246 6.2.1) that no longer fits is the body cap.
+                    constexpr u32 kGcmOverhead = 8u + 16u; // explicit nonce + tag
+                    const u32 pt_len = rv.length > kGcmOverhead ? rv.length - kGcmOverhead : 0;
+                    if (pt_len <= 16384u && pt_len > kBodyCapBytes - plain_len)
                     {
-                        plain_len += pt_chunk;
-                    }
-                    else
-                    {
-                        ConsoleWriteln("WGET: TLS record decrypt failed");
+                        capped = true;
                         goto done;
                     }
-                }
-                else if (rv.type == duetos::net::tls::kContentAlert)
-                {
-                    // Server-initiated close_notify (level=1)
-                    // or fatal alert. Either way, stop reading.
-                    goto done;
+                    u32 pt_chunk = 0;
+                    bool peer_closed = false; // set only by an authenticated close_notify
+                    if (!duetos::net::tls::ConnectionDecryptApp(c, enc_in + off, record_total, plain + plain_len,
+                                                                kBodyCapBytes - plain_len, &pt_chunk, &peer_closed))
+                    {
+                        ConsoleWriteln("WGET: TLS record decrypt failed");
+                        end = WgetRecvEnd::Broken;
+                        goto done;
+                    }
+                    if (peer_closed)
+                        goto done;
+                    plain_len += pt_chunk;
                 }
                 off += record_total;
             }
@@ -777,12 +909,24 @@ void DoHttpsFetch(const ParsedUrl& url, const char* dest)
                     enc_in[i] = enc_in[i + off];
                 enc_in_len -= off;
             }
+            if (ResponseComplete(plain, plain_len))
+                break;
             continue;
         }
-        if (n == 0)
-            break; // peer closed
+        if (n == 0) // peer closed
+        {
+            if (enc_in_len != 0)
+                end = WgetRecvEnd::Truncated;
+            break;
+        }
+        if (n != duetos::net::kStreamRecvTimedOut)
+        {
+            end = WgetRecvEnd::Broken;
+            break;
+        }
         duetos::sched::SchedSleepTicks(1);
-        ++idle_ticks;
+        if (++idle_ticks >= 300)
+            end = WgetRecvEnd::Stalled;
     }
 done:
     duetos::net::SocketRelease(static_cast<u32>(sock));
@@ -819,12 +963,18 @@ done:
         ConsoleWrite(clen);
     }
     ConsoleWriteln("");
+    if (!WgetAcceptResponse(plain, plain_len, end, capped || plain_len >= kBodyCapBytes, &body_len))
+    {
+        duetos::mm::KFree(plain);
+        return;
+    }
     if (xfer_n > 0 && StrCaseEqN(xfer, "chunked", 7))
     {
         const u32 decoded = DecodeChunked(plain + body_off, body_len, plain + body_off, kBodyCapBytes - body_off);
         if (decoded == 0)
         {
             ConsoleWriteln("WGET: chunked decode failed");
+            ShellSetExit(1);
             duetos::mm::KFree(plain);
             return;
         }
@@ -996,10 +1146,11 @@ void CmdWget(u32 argc, char** argv)
     }
 
     u32 got = 0;
-    // Read until connection close, EOB cap, or 30s idle timeout
-    // (300 ticks × 100 ms = ~30s).
+    // Read until the response is complete, the connection closes, the
+    // body cap, or the idle limit (300 receive timeouts, ~33 s).
     u32 idle_ticks = 0;
     bool stopped = false;
+    WgetRecvEnd end = WgetRecvEnd::Closed;
     while (got < kBodyCapBytes && idle_ticks < 300)
     {
         stopped = ShellStopRequested();
@@ -1010,13 +1161,21 @@ void CmdWget(u32 argc, char** argv)
         {
             got += static_cast<u32>(n);
             idle_ticks = 0;
+            if (ResponseComplete(buf, got))
+                break;
             continue;
         }
         if (n == 0)
             break; // peer closed
-        // n < 0: no bytes ready right now. Sleep and retry.
+        if (n != duetos::net::kStreamRecvTimedOut)
+        {
+            end = WgetRecvEnd::Broken;
+            break;
+        }
+        // No bytes within the receive timeout. Sleep and retry.
         duetos::sched::SchedSleepTicks(1);
-        ++idle_ticks;
+        if (++idle_ticks >= 300)
+            end = WgetRecvEnd::Stalled;
     }
     duetos::net::SocketRelease(static_cast<u32>(sock));
     if (stopped)
@@ -1052,6 +1211,14 @@ void CmdWget(u32 argc, char** argv)
     }
     ConsoleWriteln("");
 
+    // A redirect's body is never used, so only its headers have to be whole.
+    const bool redirect = status >= 300 && status < 400 && ParseFraming(buf, got).headers;
+    if (!redirect && !WgetAcceptResponse(buf, got, end, got >= kBodyCapBytes, &body_len))
+    {
+        duetos::mm::KFree(buf);
+        return;
+    }
+
     // Chunked transfer-encoding: decode the body in place. Most
     // static-file servers reply with Content-Length when given
     // Connection: close (we send that), but some (esp. dynamic
@@ -1062,6 +1229,7 @@ void CmdWget(u32 argc, char** argv)
         if (decoded == 0)
         {
             ConsoleWriteln("WGET: chunked decode failed (malformed Transfer-Encoding)");
+            ShellSetExit(1);
             duetos::mm::KFree(buf);
             return;
         }

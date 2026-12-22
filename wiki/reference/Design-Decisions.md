@@ -20954,3 +20954,15 @@ Ruled out:
   session would lose what was on it.
 - A third console for the TTY form: a second gate to keep opaque, for a
   screen that already has one.
+
+## wget saves nothing when a transfer does not finish (2026-12-22, rv2-wget)
+
+A download that stalls, breaks, or closes before its `Content-Length` or last
+chunk is reported, sets `$?` to 1 and leaves the destination untouched.
+
+Ruled out:
+
+- Saving the partial body with a warning: a truncated program at the install
+  path looks installed, and it would replace a good older copy.
+- Failing every close that lacks TLS `close_notify`: responses framed only by
+  the close download today from servers that never send it.
