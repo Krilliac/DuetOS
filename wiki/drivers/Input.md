@@ -237,6 +237,11 @@ xHCI interrupt-IN poll (`kernel/drivers/usb/xhci_init.cpp`
 - `KeyboardUnreadEvent` puts one event back: one slot, reader task only.
   `Ps2KeyboardReadEvent` returns it ahead of both rings and does not pass it
   through the Secure Attention filter again.
+- `KeyboardLookAhead` lets work that runs on the reader task (a shell command)
+  look at the waiting keys for its Ctrl+C. Every other key is kept, in order,
+  for `Ps2KeyboardReadEvent`. A waiting Ctrl+Alt+Del makes it answer true and
+  stays, so the work ends and the reader runs the secure screen (host test
+  `tests/host/test_shell_local_interrupt.cpp`).
 
 ## USB HID Gamepad
 

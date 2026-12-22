@@ -121,6 +121,7 @@ SakFilter g_sak{};
 bool g_inject_served_last = false;
 KeyEvent g_unread_event{};
 bool g_unread_pending = false;
+#include "leds_ahead.inc"
 std::deque<KeyEvent> g_injected;
 
 bool InjectRingPop(KeyEvent* out)
@@ -170,6 +171,11 @@ namespace
 #include "leds_delete_modifiers.inc"
 #include "leds_translate_ext.inc"
 #include "leds_translate_fkey.inc"
+u8 TryReadScanCode()
+{
+    return 0; // only KeyboardLookAhead asks
+}
+#include "leds_read_key_rings.inc"
 } // namespace
 #include "leds_read_event.inc"
 namespace

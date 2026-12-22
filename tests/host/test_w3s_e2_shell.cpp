@@ -376,8 +376,6 @@ bool g_session_line_remote[kOriginSessions] = {};
 #include "w3s_e2_serial_edit_begin.inc"
 #include "w3s_e2_serial_edit_end.inc"
 #include "w3s_e2_interrupt_line.inc"
-#include "w3s_e2_interrupt.inc"
-#include "w3s_e2_interrupt_requested.inc"
 #include "w3s_e2_backspace.inc"
 #include "w3s_e2_remote_edit_begin.inc"
 #include "w3s_e2_remote_edit_end.inc"

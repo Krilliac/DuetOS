@@ -213,7 +213,10 @@ clear.
   reaching the new volume. A handle asked for read and write is opened
   read-only, as on every read-only mount; write-only opens and directories are
   refused. Child processes can inherit the handle.
-- **Shell** `cat` streams exFAT (also ext4 and NTFS) files of any size.
+- **Shell** `cat` streams exFAT (also ext4 and NTFS) files of any size. The size
+  is the one the metadata claims, so `cat` checks for Ctrl+C before every piece,
+  on every file system, and ends when a pipe or drsh takes no more. When another
+  disk comes into the slot meanwhile, that is a read error.
 
 Host tests: `test_dp_file_route_security` (`exfat_open_and_read`),
 `test_shell_cat_foreign_rofs`.

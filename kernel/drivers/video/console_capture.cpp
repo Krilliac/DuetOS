@@ -131,6 +131,17 @@ bool CaptureChar(char c)
     return true;
 }
 
+bool Full()
+{
+    if (__atomic_load_n(&g_active, __ATOMIC_RELAXED) == 0)
+        return false;
+    const Slot* s = FindOwned(CaptureTaskKey());
+    if (s == nullptr || s->depth == 0)
+        return false;
+    const Frame& f = s->frames[s->depth - 1];
+    return f.buf == nullptr || f.len == nullptr || *f.len + 1 >= f.cap;
+}
+
 u32 ActiveCaptures()
 {
     return __atomic_load_n(&g_active, __ATOMIC_ACQUIRE);

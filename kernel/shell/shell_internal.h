@@ -29,6 +29,12 @@ struct Process;
 } // namespace duetos::core
 #endif
 
+namespace duetos::fs::fat32
+{
+struct Volume;
+struct DirEntry;
+} // namespace duetos::fs::fat32
+
 namespace duetos::core
 {
 class ScopedProcessRef;
@@ -438,6 +444,16 @@ bool ReplaceLineIfWipeGen(const char* text, u64 expected_wipe_gen, bool* line_fr
 i32 ShellLastExit();
 void ShellSetExit(i32 code);
 
+// A command that waits for a peer gives its socket this receive timeout and
+// checks for Ctrl+C after each one: without a timeout SocketRecvStream waits for
+// ever, and nothing can end a wait inside it.
+constexpr u64 kShellRecvPollTicks = 10;  // 100 ms
+constexpr i64 kShellRecvTimedOut = -110; // SocketRecvStream's -ETIMEDOUT
+
+// Check for Ctrl+C in a loop that can run long. True when the command has to
+// end: "^C" is printed and `$?` is 130. (shell_interrupt.cpp)
+bool ShellStopRequested();
+
 // ---------------------------------------------------------------
 // Top-level dispatcher (shell_dispatch.cpp). Splits a submitted
 // line into pipe stages, expands `!` history references and the
@@ -528,6 +544,11 @@ bool ParseHex32(const char* s, u32* out);
 // Returns the number of lines written (capped at `cap`).
 // ---------------------------------------------------------------
 u32 ReadFileToBuf(const char* path, char* buf, u32 cap);
+// fat32::Fat32ReadFileStream for a command: ends at Ctrl+C as well. `*stopped`
+// then says so (ShellStopRequested has printed it and set `$?`) and the result
+// is true; false is a read error, as before.
+bool ShellStreamFat32(const duetos::fs::fat32::Volume* v, const duetos::fs::fat32::DirEntry* e,
+                      bool (*cb)(const u8* data, u64 len, void* ctx), void* ctx, bool* stopped);
 u32 SliceLines(const char* scratch, u32 n, u32* offs, u32* lens, u32 cap);
 
 // ---------------------------------------------------------------

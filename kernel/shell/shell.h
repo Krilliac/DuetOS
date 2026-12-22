@@ -148,8 +148,7 @@ void ShellTabComplete();
 /// ShellInterruptRequested. ShellSubmit drops one that is still
 /// latched, so it never stops a command started after it.
 /// GAP: one flag for all consoles, so an Enter on another console also drops
-/// a Ctrl+C that the running command has not polled yet (`bench tcp` polls
-/// every half second); it then has to be pressed again -- needs a flag per
+/// a Ctrl+C that the running command has not polled yet; it then has to be pressed again -- needs a flag per
 /// running command.
 void ShellInterrupt();
 
@@ -166,9 +165,10 @@ void ShellInterruptLine();
 /// Not intended for external callers outside the shell TU family.
 void ShellRedrawRearm();
 
-/// Consume + reset the interrupt flag. Returns true if Ctrl+C
-/// has been pressed since the last call. Long-running loops
-/// (seq, sort, grep, find) check this to allow user abort.
+/// True if Ctrl+C was pressed: a command that can run long checks this
+/// in its loop. Also looks at the input the calling task itself has not
+/// read yet (shell/shell_interrupt.h). Inside a line submitted there it
+/// stays true until the line ends; for any other task one call takes it.
 bool ShellInterruptRequested();
 
 /// Number of entries currently stored in the active session's command

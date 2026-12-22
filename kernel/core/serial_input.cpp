@@ -21,7 +21,8 @@
  *   - 0x0D CR or 0x0A LF                  -> ShellSubmit
  *   - 0x7F DEL or 0x08 BS                 -> ShellBackspace
  *   - 0x09 HT                             -> ShellTabComplete
- *   - 0x03 ETX (Ctrl-C)                   -> ShellInterrupt
+ *   - 0x03 ETX (Ctrl-C)                   -> ShellInterrupt; while a command
+ *     runs on this task, SerialInterruptPoll finds it
  *   - 0x1B [ A / 0x1B [ B (arrow up/down) -> ShellHistoryPrev / Next
  *   - 0x1B [ C / 0x1B [ D                 -> swallowed (right/left)
  *   - 0x20..0x7E printable ASCII          -> ShellFeedChar
@@ -42,7 +43,8 @@
  * HandleByte.
  *
  * Thread context: kernel task created by `SerialInputStart` from
- * core::main right after the PS/2 kbd reader. Owns no shared state.
+ * core::main right after the PS/2 kbd reader. Owns no shared state;
+ * g_ahead is touched by that task only.
  *
  * Subsystem isolation: this file lives in the kernel proper. Win32
  * and Linux subsystems do not touch the shell line buffer; userland
@@ -61,6 +63,7 @@
 #include "security/auth.h"
 #include "security/login.h"
 #include "shell/shell.h"
+#include "shell/shell_interrupt.h"
 
 namespace duetos::core
 {
@@ -78,6 +81,54 @@ enum class EscState : u8
     AfterEsc = 1,
     AfterCsi = 2,
 };
+
+// Bytes SerialInterruptPoll received while a command ran, for the pump.
+// Twice the receive ring, so that a paste longer than a command loses less
+// than it did when the bytes stayed there.
+constexpr u32 kAheadBytes = 2048;
+constinit u8 g_ahead[kAheadBytes] = {};
+constinit u32 g_ahead_first = 0;
+constinit u32 g_ahead_count = 0;
+constinit u64 g_ahead_dropped = 0;
+
+// The next byte for the pump, or -1.
+i32 NextByte()
+{
+    if (g_ahead_count == 0)
+        return arch::SerialRxTake();
+    const u8 byte = g_ahead[g_ahead_first];
+    g_ahead_first = (g_ahead_first + 1) % kAheadBytes;
+    --g_ahead_count;
+    return byte;
+}
+
+// ShellInterruptPollFn: a command typed on COM1 runs on this task, so nobody
+// else reads the Ctrl+C typed after it. The other bytes are kept in order.
+bool SerialInterruptPoll()
+{
+    // At the login gate 0x03 is no input at all (HandleByte).
+    if (LoginIsActive())
+        return false;
+    // Bounded: a sender that never pauses must not hold the command here.
+    for (u32 i = 0; i < kAheadBytes; ++i)
+    {
+        const i32 byte = arch::SerialRxTake();
+        if (byte < 0)
+            return false;
+        if (byte == 0x03)
+            return true;
+        if (g_ahead_count < kAheadBytes)
+        {
+            g_ahead[(g_ahead_first + g_ahead_count) % kAheadBytes] = static_cast<u8>(byte);
+            ++g_ahead_count;
+        }
+        else
+        {
+            ++g_ahead_dropped;
+        }
+    }
+    return false;
+}
 
 void HandleByte(u8 byte, EscState& esc)
 {
@@ -228,6 +279,8 @@ void SerialInputThread(void*)
 {
     // Asleep for as long as nobody types, which is not a hang.
     sched::SchedExemptCurrentFromHungTask();
+    if (!ShellInterruptRegisterReader(&SerialInterruptPoll))
+        KLOG_WARN("core/serial-input", "no slot for the Ctrl+C check of commands typed on COM1");
     const bool irq_bound = arch::SerialRxStart(&SerialRxNotify);
     irq_poll::GateOpen(g_rx_gate, irq_bound);
     if (irq_bound)
@@ -243,12 +296,12 @@ void SerialInputThread(void*)
         // see the line in one wakeup.
         irq_poll::GateBeginPass(g_rx_gate);
         bool any = false;
-        for (i32 b = arch::SerialRxTake(); b >= 0; b = arch::SerialRxTake())
+        for (i32 b = NextByte(); b >= 0; b = NextByte())
         {
             any = true;
             HandleByte(static_cast<u8>(b), esc);
         }
-        const u64 drops = arch::SerialRxDropped();
+        const u64 drops = arch::SerialRxDropped() + g_ahead_dropped;
         if (drops != reported_drops)
         {
             KLOG_WARN_V("core/serial-input", "COM1 input lost, reader too slow; bytes", drops - reported_drops);

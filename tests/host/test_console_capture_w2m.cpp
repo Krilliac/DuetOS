@@ -136,9 +136,15 @@ void TestCaptureBoundAndExhaustion()
         {
             char small[4] = {};
             u32 len = 0;
+            EXPECT_FALSE(cap::Full()); // no capture: the output is shown
             EXPECT_TRUE(cap::Begin(small, sizeof(small), &len));
-            WriteStr("abcdef", nullptr);
+            EXPECT_FALSE(cap::Full());
+            WriteStr("ab", nullptr);
+            EXPECT_FALSE(cap::Full());
+            std::thread([] { EXPECT_FALSE(cap::Full()); }).join(); // another task's
+            WriteStr("cdef", nullptr);
             EXPECT_EQ(len, 3u); // one byte kept free
+            EXPECT_TRUE(cap::Full());
             // Nesting past kCaptureDepth: refused, End stays balanced.
             char deep[4];
             u32 dl = 0;
@@ -150,6 +156,7 @@ void TestCaptureBoundAndExhaustion()
             EXPECT_TRUE(cap::CaptureChar('z')); // outermost still live
             cap::End();
             EXPECT_FALSE(cap::CaptureChar('z'));
+            EXPECT_FALSE(cap::Full());
         });
     a.join();
 

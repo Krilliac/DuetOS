@@ -149,6 +149,10 @@ void ConsoleWriteChar(char c)
 {
     g_out += c;
 }
+bool ConsoleCaptureFull()
+{
+    return false;
+}
 bool FramebufferAvailable()
 {
     return g_fb_available;
@@ -669,6 +673,16 @@ bool LoadShellElfBytes(const char*, u8** out_buf, u64* out_len)
 
 // --- shell_filesystem.cpp ---
 #include "dp_ks_cmd_cat.inc"
+// shell_interrupt.cpp: test_shell_local_interrupt.
+bool ShellStopRequested()
+{
+    if (!g_shell_interrupt)
+        return false;
+    ConsoleWriteln("^C");
+    ShellSetExit(130);
+    return true;
+}
+#include "dp_ks_stream_fat32.inc"
 #include "dp_ks_cmd_fatcat.inc"
 
 // --- shell_debug.cpp ---
@@ -899,6 +913,14 @@ void TestCatAndFatcatFsReadGate()
     RunCmd(sh::CmdFatcat, {"fatcat", "SEALKEY.DAT"});
     EXPECT_EQ(g_exit, 0);
     EXPECT_EQ(g_fatcat_stream_calls, 1u);
+
+    // Ctrl+C before the first piece: nothing printed, no read error.
+    g_shell_interrupt = true;
+    RunCmd(sh::CmdFatcat, {"fatcat", "SEALKEY.DAT"});
+    EXPECT_EQ(g_exit, 130);
+    EXPECT_TRUE(g_out.find("^C\n") != std::string::npos);
+    EXPECT_TRUE(g_out.find("READ ERROR") == std::string::npos && g_out.find("SECRET") == std::string::npos);
+    g_shell_interrupt = false;
 
     // Boot seed window on Local line allows ShellSelfTest; non-Local line does not.
     g_has_fs_read = false;

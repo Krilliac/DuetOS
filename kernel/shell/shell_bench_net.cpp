@@ -11,9 +11,8 @@
  *
  * Context: shell task (process context, may block). A command typed at the
  * desktop runs in the keyboard reader itself, one typed on COM1 in the reader
- * of COM1: until it returns, that console takes no keys, and no Ctrl+C either.
- * ShellInterruptRequested() only sees one from the other console, so every run
- * needs a limit of its own. Rig: start any HTTP server on the QEMU host and use
+ * of COM1, so that console has no prompt until it returns: a run ends at Ctrl+C
+ * (ShellStopRequested) and has a limit of its own as well. Rig: start any HTTP server on the QEMU host and use
  * 10.0.2.2; adding
  *   -object filter-buffer,id=f0,netdev=net0,queue=rx,interval=25000
  * to QEMU delays delivery to the guest and so models a longer round trip.
@@ -44,8 +43,6 @@ constexpr u32 kTcpReadBytes = 16u * 1024u;
 constexpr u64 kTcpSilenceTicks = 1000; // 10 s of silence ends the run
 constexpr u64 kTcpRunTicks = 3000;     // so do 30 s in all, the connect included
 constexpr u64 kTcpMaxBytes = 256ull * 1024u * 1024u;
-constexpr u64 kTcpPollTicks = 50; // a single wait: how late a Ctrl+C is seen
-constexpr i64 kTimedOut = -110;   // SocketRecvStream after its receive timeout
 constexpr u32 kGcmRecordBytes = 16u * 1024u;
 constexpr u64 kDefaultGcmKib = 16u * 1024u;
 constexpr u64 kMaxGcmKib = 64u * 1024u;
@@ -167,13 +164,13 @@ void CmdBenchTcp(u32 argc, char** argv)
             stopped = "BENCH: stopped at the 30 s limit; the figures cover what arrived";
         else if (bytes >= kTcpMaxBytes)
             stopped = "BENCH: stopped at the 256 MiB limit; the figures cover what arrived";
-        else if (ShellInterruptRequested())
+        else if (ShellStopRequested())
             stopped = "BENCH: interrupted; the figures cover what arrived";
         if (stopped != nullptr)
             break;
-        ::duetos::net::SocketSetRecvTimeout(ref.idx, left < kTcpPollTicks ? left : kTcpPollTicks);
+        ::duetos::net::SocketSetRecvTimeout(ref.idx, left < kShellRecvPollTicks ? left : kShellRecvPollTicks);
         const i64 n = ::duetos::net::SocketRecvStream(ref.idx, buf.p, kTcpReadBytes);
-        if (n == kTimedOut && ::duetos::time::TickCount() - last_data < kTcpSilenceTicks)
+        if (n == kShellRecvTimedOut && ::duetos::time::TickCount() - last_data < kTcpSilenceTicks)
             continue;
         if (n < 0)
             stopped = "BENCH: receive ended with an error; the figures cover what arrived";
@@ -223,7 +220,7 @@ void CmdBenchAesGcm(u32 argc, char** argv)
     const u64 t0 = ::duetos::time::MonotonicNs();
     for (u64 r = 0; r < records; ++r)
     {
-        if (ShellInterruptRequested())
+        if (r % 64 == 0 && ShellStopRequested())
         {
             ConsoleWriteln("BENCH: interrupted; the figures cover what ran");
             records = r;

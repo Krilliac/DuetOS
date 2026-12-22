@@ -44,9 +44,32 @@ using namespace duetos;
 
 constexpr u32 kFileBytes = 1500;
 std::vector<u8> g_disks[2];
-std::function<void()> g_between; // runs once, at the next KMalloc or VfsResolve
-u32 g_duet_generation = 1;       // of the disk behind the DuetFS handle
-bool g_resolve_duet = false;     // VfsResolve finds a DuetFS file, not the exFAT one
+std::function<void()> g_between;                         // runs once, at the next KMalloc or VfsResolve
+u32 g_duet_generation = 1;                               // of the disk behind the DuetFS handle
+bool g_resolve_duet = false;                             // VfsResolve finds a DuetFS file, not the exFAT one
+fs::VfsBackend g_resolve_rofs = fs::VfsBackend::Invalid; // Ext4 / Ntfs: 4-byte files on that disk
+bool g_swap_in_read = false;                             // the next read finds another disk in the slot
+fs::ext4::Volume g_ext4{};
+fs::ntfs::Volume g_ntfs{};
+
+// Another disk is probed into the ext4 / NTFS slot.
+void SwapRofs()
+{
+    ++g_ext4.block_generation;
+    ++g_ntfs.block_generation;
+}
+
+core::Result<void> RofsRead(void* out, u64 len, u64* got)
+{
+    if (g_swap_in_read)
+    {
+        g_swap_in_read = false;
+        SwapRofs();
+    }
+    *got = len < 4 ? len : 4;
+    std::memcpy(out, "text", static_cast<std::size_t>(*got));
+    return {};
+}
 
 void RunBetween()
 {
@@ -259,38 +282,60 @@ namespace ext4
 {
 const Volume* Ext4VolumeByHandle(u32)
 {
-    return nullptr;
+    return g_resolve_rofs == VfsBackend::Ext4 ? &g_ext4 : nullptr;
 }
 bool Ext4IsWritable(const Volume&)
 {
     return false;
 }
-core::Result<void> Ext4ReadInode(const Volume&, u32, InodeInfo*)
+core::Result<void> Ext4ReadInode(const Volume&, u32 inode, InodeInfo* out)
 {
-    return core::Err{core::ErrorCode::IoError};
+    out->mode = inode == 2u ? kInodeModeDir : 0x8000u; // 2 is the root, any other one a file
+    out->size_bytes = 4;
+    return {};
 }
-core::Result<void> Ext4ReadFile(const Volume&, const InodeInfo&, u64, void*, u64, u64*)
+core::Result<void> Ext4FindInDir(const Volume&, const InodeInfo&, const char*, Ext4DirEntry* out)
 {
-    return core::Err{core::ErrorCode::IoError};
+    out->inode = 12;
+    out->file_type = 1;
+    return {};
+}
+core::Result<void> Ext4ReadFile(const Volume&, const InodeInfo&, u64, void* out, u64 len, u64* got)
+{
+    return RofsRead(out, len, got);
 }
 } // namespace ext4
 namespace ntfs
 {
 const Volume* NtfsVolumeByHandle(u32)
 {
-    return nullptr;
+    return g_resolve_rofs == VfsBackend::Ntfs ? &g_ntfs : nullptr;
 }
 core::Result<void> NtfsReadMftRecord(const Volume&, u64, u8*)
 {
-    return core::Err{core::ErrorCode::IoError};
+    return {};
 }
-core::Result<void> NtfsResolveData(const Volume&, const u8*, DataLocation*)
+core::Result<void> NtfsResolveData(const Volume&, const u8*, DataLocation* out)
 {
-    return core::Err{core::ErrorCode::IoError};
+    out->valid = true;
+    out->size_bytes = 4;
+    return {};
 }
-core::Result<void> NtfsReadFile(const Volume&, const u8*, const DataLocation&, u64, void*, u64, u64*)
+core::Result<void> NtfsLookupPath(const Volume&, const char* path, DirEntry* out)
 {
-    return core::Err{core::ErrorCode::IoError};
+    out->mft_reference = path[1] == '\0' ? kMftRecordRoot : 40u;
+    out->is_directory = path[1] == '\0';
+    return {};
+}
+core::Result<void> NtfsFindInDir(const Volume&, u64, const char*, DirEntry* out)
+{
+    out->mft_reference = 40;
+    out->is_directory = false;
+    return {};
+}
+core::Result<void> NtfsReadFile(const Volume&, const u8*, const DataLocation&, u64, void* out, u64 len, u64* got)
+{
+    return RofsRead(out, len, got);
 }
 } // namespace ntfs
 namespace duetfs
@@ -344,6 +389,14 @@ bool ValidMountPoint(const char* p)
 #include "vrr_exfat_lookup.inc"
 #include "vrr_exfat_lookup_from_node.inc"
 constinit VfsBackendOps g_exfat_ops = {&ExfatLookup, &ExfatLookupFromNode};
+#include "vrr_reset_node.inc"
+#include "vrr_copy_bounded.inc"
+#include "vrr_ext4_lookup_from_inode.inc"
+#include "vrr_ext4_lookup.inc"
+#include "vrr_ext4_lookup_from_node.inc"
+#include "vrr_ntfs_node_size.inc"
+#include "vrr_ntfs_lookup.inc"
+#include "vrr_ntfs_lookup_from_node.inc"
 bool Fat32LookupPinned(u32, u32, u64, const char*, void*)
 {
     return false;
@@ -398,6 +451,14 @@ VfsNode VfsResolve(const RamfsNode*, const char* path, u64)
     if (g_resolve_duet)
         return DuetNode();
     VfsNode out{};
+    if (g_resolve_rofs != VfsBackend::Invalid)
+    {
+        const auto lookup = g_resolve_rofs == VfsBackend::Ext4 ? &Ext4Lookup : &NtfsLookup;
+        if (!lookup(1u, path, &out))
+            out.backend = VfsBackend::Invalid;
+        RunBetween();
+        return out;
+    }
     if (!VfsMountLookupEntry(EntryCopy(), path, &out))
         out.backend = VfsBackend::Invalid;
     RunBetween();
@@ -619,6 +680,54 @@ void DuetFsDeviceReplaced()
     g_resolve_duet = false;
 }
 
+// head, grep, wc, cp, hexdump... on ext4 and NTFS: the stick is swapped after
+// the file's metadata was read.
+void RofsReplacedDuringRead()
+{
+    using core::shell::internal::ReadFileToBuf;
+    char text[8] = {};
+    for (const VfsBackend backend : {VfsBackend::Ext4, VfsBackend::Ntfs})
+    {
+        g_resolve_rofs = backend;
+        EXPECT_EQ(ReadFileToBuf("/F", text, sizeof(text)), 4u);
+        g_swap_in_read = true;
+        EXPECT_EQ(ReadFileToBuf("/F", text, sizeof(text)), static_cast<u32>(-1));
+    }
+    g_resolve_rofs = VfsBackend::Invalid;
+}
+
+// The same between the lookup and the read, and with a node that is kept (a
+// process's jail root): the inode or MFT number belongs to the first disk.
+void RofsReplacedAfterLookup()
+{
+    using core::shell::internal::ReadFileToBuf;
+    char text[8] = {};
+    u8* buf = nullptr;
+    u64 len = 0;
+    for (const VfsBackend backend : {VfsBackend::Ext4, VfsBackend::Ntfs})
+    {
+        g_resolve_rofs = backend;
+        g_between = &SwapRofs;
+        EXPECT_EQ(ReadFileToBuf("/F", text, sizeof(text)), static_cast<u32>(-1));
+        EXPECT_FALSE(static_cast<bool>(g_between));
+        EXPECT_EQ(ReadFileToBuf("/F", text, sizeof(text)), 4u); // the file of the disk that is there now
+
+        const VfsNode root = VfsResolve(nullptr, "/", 64);
+        EXPECT_TRUE(VfsNodeIsDir(root));
+        const auto from_node = backend == VfsBackend::Ext4 ? &Ext4LookupFromNode : &NtfsLookupFromNode;
+        VfsNode child{};
+        EXPECT_TRUE(from_node(&root, "F", 64, &child));
+        EXPECT_TRUE(core::ReadResolvedVfsFile(child, &buf, &len, 64));
+        EXPECT_EQ(len, 4u);
+        std::free(buf);
+        g_between = &SwapRofs; // at the program reader's first allocation
+        EXPECT_FALSE(core::ReadResolvedVfsFile(child, &buf, &len, 64));
+        EXPECT_TRUE(!from_node(&root, "F", 64, &child) || !core::ReadResolvedVfsFile(child, &buf, &len, 64));
+    }
+    g_between = nullptr;
+    g_resolve_rofs = VfsBackend::Invalid;
+}
+
 // Lookups on one CPU, unmount and mount on another (ThreadSanitizer).
 void LookupDuringRemount()
 {
@@ -667,6 +776,9 @@ int main()
     DirectoryNode();
     StaleMountEntry();
     DuetFsDeviceReplaced();
+    g_ntfs.mft_record_size = 1024;
+    RofsReplacedDuringRead();
+    RofsReplacedAfterLookup();
     LookupDuringRemount();
     return ::duetos_host_test::finish_main("vfs_remount_read");
 }

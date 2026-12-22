@@ -121,7 +121,8 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
             return static_cast<u32>(-1);
         }
         duetos::u64 got = 0;
-        if (!ext4::Ext4ReadFile(*vol, info, 0, buf, cap, &got))
+        // Another disk in the slot since the lookup: not this file.
+        if (!ext4::Ext4ReadFile(*vol, info, 0, buf, cap, &got) || vol->block_generation != v.expected_block_generation)
         {
             return static_cast<u32>(-1);
         }
@@ -149,7 +150,8 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
             return static_cast<u32>(-1);
         }
         duetos::u64 got = 0;
-        if (!ntfs::NtfsReadFile(*vol, rec, data, 0, buf, cap, &got))
+        if (!ntfs::NtfsReadFile(*vol, rec, data, 0, buf, cap, &got) ||
+            vol->block_generation != v.expected_block_generation)
         {
             return static_cast<u32>(-1);
         }
@@ -192,6 +194,29 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
         used += static_cast<u32>(got);
     }
     return used;
+}
+
+bool ShellStreamFat32(const duetos::fs::fat32::Volume* v, const duetos::fs::fat32::DirEntry* e,
+                      bool (*cb)(const u8* data, u64 len, void* ctx), void* ctx, bool* stopped)
+{
+    struct Stream
+    {
+        bool (*cb)(const u8* data, u64 len, void* ctx);
+        void* ctx;
+        bool stopped;
+    };
+    Stream s{cb, ctx, false};
+    const bool ok = duetos::fs::fat32::Fat32ReadFileStream(
+        v, e,
+        [](const u8* data, u64 len, void* cx) -> bool
+        {
+            auto* st = static_cast<Stream*>(cx);
+            st->stopped = ShellStopRequested();
+            return !st->stopped && st->cb(data, len, st->ctx);
+        },
+        &s);
+    *stopped = s.stopped;
+    return ok || s.stopped;
 }
 
 // Walk `scratch[0..n)` and populate `offs`/`lens` with one

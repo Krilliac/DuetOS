@@ -175,16 +175,12 @@ i64 SocketRecvStream(u32, u8* out, u32 cap)
 }
 } // namespace duetos::net
 
-namespace duetos::core
-{
-bool ShellInterruptRequested()
-{
-    return std::exchange(g.interrupt, false); // a latch: seen once, like the real one
-}
-} // namespace duetos::core
-
 namespace duetos::core::shell::internal
 {
+bool ShellStopRequested()
+{
+    return std::exchange(g.interrupt, false); // seen once: the next line starts without it
+}
 void WriteU64Dec(u64 v)
 {
     g.out += std::to_string(v);

@@ -64,9 +64,25 @@ the dispatcher (`RequireAdmin`).
 
 - Type the command, press **Enter**.
 - **Up / Down** arrows recall history; **Tab** completes builtin names.
-- **Ctrl+C** interrupts long-running commands (the latched flag is
-  polled by `seq`, `sort`, `grep`, `sleep`, `pause`, `yes`, …). **Enter**
-  drops one that is still latched, so it never stops the next command.
+- **Ctrl+C** ends the running command and the rest of its line (`repeat`,
+  `watch`, a script, the commands to the right in a pipe); `$?` is 130 for
+  `cat`, `bench disk` and the other commands that go through
+  `ShellStopRequested`, and for a pipe that did not get to its last command. A
+  press from before the line does not count. `pause` takes the press for itself
+  and the script goes on.
+  - The command looks for the key itself. A line typed at the machine runs on
+    the task that reads the keyboard, one typed on COM1 on the task that reads
+    COM1, so nobody else reads the key meanwhile
+    (`kernel/shell/shell_interrupt.h`, `kernel/core/ctrl_c.h`). Everything else
+    typed then is kept in order for the prompt: 127 key events, 2048 bytes on
+    COM1.
+  - It counts while the Terminal, or no window with its own use for Ctrl+C, has
+    the focus. On a locked screen only Ctrl+Alt+Del ends the command.
+  - **Ctrl+Alt+Del** ends the command as well, and the secure screen comes up.
+  - GAP: `mkfs`, `install`, `fstrim`, `bench sched` (three windows of at most
+    60 s), a TCP connect (10 s), a name lookup (3 s) and the bounded waits of
+    `ping`, `ntp`, `dhcp`, `wifi`, `net up` and `net test` do not check. A
+    client of drsh cannot send a Ctrl+C.
 - `echo TEXT > /tmp/out` and `echo TEXT >> /tmp/out` write to a tmpfs file.
   Only `echo` supports redirection; use `script` to capture another command's
   output.
@@ -514,7 +530,7 @@ All write-side FAT operations are admin-gated.
 | `flushtlb`, `flush-tlb` | Reload CR3 (admin) | |
 | `perf <args>` | Perf-counter shell front-end (`perf dump`; admin) | |
 | `loadtest`, `stress` | Stress CPU and/or kernel heap to test stability under load (admin) | Subcommands: `spin [SECS]`, `cpu [SECS] [N]`, `mem [MIB] [SECS]`, `mix [SECS] [N] [MIB]`, `status`. Defaults SECS=5, N=2, MIB=4; no caps (KMalloc / SchedCreate failure is the ceiling). ^C aborts. One cpu/mix run at a time (shared with the boot stress driver): a second is refused with `$?`=1. Each run's bookkeeping is reference-counted by its workers, so a worker still stopping after the cleanup wait frees it on exit. |
-| `bench` | Microbenchmark kernel hot paths — cycles/op, ns/op, ops/sec (admin) | Subcommands: `kmalloc [ITERS]` (KMalloc(64) round-trip), `kmalloc-scan [ITERS]` (KMalloc(256) behind 64 freelist holes that are too small), `mutex [ITERS]` (uncontended `sched::Mutex`), `syscall [ITERS]` (`SyscallDispatch(SYS_GETPID)` — measures dispatcher path minus trap entry/exit), `wakeup [ITERS]` (`KEvent` set/wait, worker pinned to peer CPU on SMP; same-CPU on UP), `rand [ITERS]` (`RandomFillBytes`, one row for 4096 and one for 32 bytes), `blend [ITERS]` (compositor row loops, scalar against vector: ns per 1000 pixels and Mpix/s). `bench all [ITERS]` runs these seven. Not part of `all`: `bench sched [SECS]` (idle context switches per second, wake latency, a 4-task load; 3 s by default, 60 s at most; `kernel/diag/sched_bench.h`); `bench disk [HANDLE [MIB]]` reads a block device (read-only: sequential MiB/s, then p50 / p99 / max of 2000 random 4 KiB reads and how many took 5 ms or longer; results also go to klog as `shell/bench`; `shell_bench_disk.cpp`); and, in `shell_bench_net.cpp`, `bench tcp IP PORT [PATH]` downloads over one TCP connection and prints KiB/s and the read count, and `bench aesgcm [KIB]` prints AES-128-GCM KiB/s for 16 KiB records. Every run ends by itself, because a command holds the reader of the console it was typed at and Ctrl+C from there is not seen meanwhile (one from the other console, COM1 or the desktop, stops `tcp` and `aesgcm`): ITERS is at most 20 times the row's default, `tcp` stops after 30 s, 256 MiB or 10 s of silence, `aesgcm` takes at most 65536 KiB, `disk` reads at most 65536 MiB. ns/op reads 0 if TSC calibration didn't run at boot — header line warns. Complement to `loadtest`: stress vs measure. |
+| `bench` | Microbenchmark kernel hot paths — cycles/op, ns/op, ops/sec (admin) | Subcommands: `kmalloc [ITERS]` (KMalloc(64) round-trip), `kmalloc-scan [ITERS]` (KMalloc(256) behind 64 freelist holes that are too small), `mutex [ITERS]` (uncontended `sched::Mutex`), `syscall [ITERS]` (`SyscallDispatch(SYS_GETPID)` — measures dispatcher path minus trap entry/exit), `wakeup [ITERS]` (`KEvent` set/wait, worker pinned to peer CPU on SMP; same-CPU on UP), `rand [ITERS]` (`RandomFillBytes`, one row for 4096 and one for 32 bytes), `blend [ITERS]` (compositor row loops, scalar against vector: ns per 1000 pixels and Mpix/s). `bench all [ITERS]` runs these seven. Not part of `all`: `bench sched [SECS]` (idle context switches per second, wake latency, a 4-task load; 3 s by default, 60 s at most; `kernel/diag/sched_bench.h`); `bench disk [HANDLE [MIB]]` reads a block device (read-only: sequential MiB/s, then p50 / p99 / max of 2000 random 4 KiB reads and how many took 5 ms or longer; each pass ends after 10 s with what it has; `$?` is 1 after a failed read, 2 for a wrong argument; results also go to klog as `shell/bench`; `shell_bench_disk.cpp`); and, in `shell_bench_net.cpp`, `bench tcp IP PORT [PATH]` downloads over one TCP connection and prints KiB/s and the read count, and `bench aesgcm [KIB]` prints AES-128-GCM KiB/s for 16 KiB records. Every run also ends by itself: ITERS is at most 20 times the row's default, `tcp` stops after 30 s, 256 MiB or 10 s of silence, `aesgcm` takes at most 65536 KiB, `disk` reads at most 65536 MiB. After Ctrl+C `tcp` and `aesgcm` print the figures for what ran. ns/op reads 0 if TSC calibration didn't run at boot — header line warns. Complement to `loadtest`: stress vs measure. |
 
 ## Security & accounts
 

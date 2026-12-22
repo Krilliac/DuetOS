@@ -20780,3 +20780,15 @@ Rejected:
 - A toast that counts down, for a user on another Settings panel: a toast is one line of fixed text. It stays for the whole trial (its lifetime is time), but a second counter beside the keep line would need the same frame requests. K keeps the trial from every panel instead; the prompt itself is still only on the Display panel.
 - A parameter or variable for `duetos_heap_headroom`: the function is byte-identical in `boot_slot.cpp` for installed disks, which have no recovery entries; a second function in `grub.cfg` leaves that one alone.
 - Moving the return rule into a device-free header, as was done for the saved mode: the bugs were in the wiring (relayout, menu, autosave, the task), not in the rule, so the host test compiles the kernel's own functions instead (`tests/host/test_display_trial_return.cpp`).
+
+### A shell command looks for its own Ctrl+C (2026-12-22, n-rv-cat)
+
+- A line typed at the machine or on COM1 runs on the task that reads that input. `ShellInterruptRequested` therefore looks at the waiting input itself on such a task (`shell/shell_interrupt.h`). The reader gets every other key afterwards, in order.
+- A waiting Ctrl+Alt+Del ends the command and stays for the reader, which alone runs the secure screen.
+- One press ends the whole line, also a `repeat`, a `watch` or a script around the command, and the commands to the right in a pipe. A press from before the line does not count.
+
+Rejected:
+- Running commands on a task of their own: prompts for a password or an elevation read the keyboard on the reader task, and the line's session, channel and origin are bound to the task. Every command would have to be checked again for running next to the desktop.
+- Finding Ctrl+C in the interrupt handler: USB and Bluetooth keys do not pass it, and it knows neither the focus nor the secure key filter.
+- Showing the secure screen from the check: a command can ask while it holds a volume lock.
+- A size limit for `cat`: every limit cuts real files, and one that does not is still minutes of output.

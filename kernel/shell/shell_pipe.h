@@ -44,6 +44,7 @@ enum class PipeStageResult : u8
     CaptureBusy,   // no console capture level free: nothing ran
     PublishFailed, // left half ran, its output could not be stored: right half not run
     TooManyArgs,   // right half's first command already has kMaxArgs tokens: nothing ran
+    Stopped,       // Ctrl+C in the left half: right half not run, "^C" printed, `$?` is 130
 };
 
 /// Tokens in text[0..len) (stops early at a NUL), counted the way the shell
@@ -58,7 +59,8 @@ using ShellRunFn = void (*)(char* line);
 /// output as /tmp/<PipeFileName(chain_index)>, run `right` with that path
 /// appended to its first command, then unlink the file. Refuses (runs
 /// nothing) when the path would not fit the line (LineTooLong) or would be
-/// argument kMaxArgs + 1, which Dispatch would refuse (TooManyArgs).
+/// argument kMaxArgs + 1, which Dispatch would refuse (TooManyArgs). A Ctrl+C
+/// during `left` ends the pipe: its cut-off output reaches no other command.
 PipeStageResult RunBuiltinPipeStage(char* left, const char* right, u32 chain_index, ShellRunFn run);
 
 } // namespace duetos::core::shell::internal

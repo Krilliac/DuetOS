@@ -336,8 +336,10 @@ bool ReadResolvedVfsFile(const fs::VfsNode& v, u8** out_buf, u64* out_len, u64 m
         {
             fs::ext4::InodeInfo info{};
             u64 got = 0;
+            // Another disk in the slot since the lookup: not this file.
             if (fs::ext4::Ext4ReadInode(*vol, v.ext4_inode, &info) &&
-                fs::ext4::Ext4ReadFile(*vol, info, 0, buf, sz, &got) && got == sz)
+                fs::ext4::Ext4ReadFile(*vol, info, 0, buf, sz, &got) && got == sz &&
+                vol->block_generation == v.expected_block_generation)
             {
                 ok = true;
             }
@@ -371,7 +373,8 @@ bool ReadResolvedVfsFile(const fs::VfsNode& v, u8** out_buf, u64* out_len, u64 m
                     fs::ntfs::DataLocation data{};
                     u64 got = 0;
                     if (fs::ntfs::NtfsResolveData(*vol, rec, &data) && data.valid &&
-                        fs::ntfs::NtfsReadFile(*vol, rec, data, 0, buf, sz, &got) && got == sz)
+                        fs::ntfs::NtfsReadFile(*vol, rec, data, 0, buf, sz, &got) && got == sz &&
+                        vol->block_generation == v.expected_block_generation)
                     {
                         ok = true;
                     }

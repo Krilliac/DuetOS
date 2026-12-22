@@ -155,6 +155,8 @@ namespace
 #include "lg_fair_delete_modifiers.inc"
 #include "lg_fair_translate_ext.inc"
 #include "lg_fair_translate_fkey.inc"
+#include "lg_fair_try_read_scan.inc"
+#include "lg_fair_read_key_rings.inc"
 } // namespace
 
 #include "lg_fair_read_event.inc"

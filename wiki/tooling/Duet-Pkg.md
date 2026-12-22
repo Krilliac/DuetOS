@@ -257,11 +257,9 @@ A Ctrl+C from before the command does not count.
 A leftover can be the `SRC` of a later install. If it has the very name that
 run's temp file would get, the tool refuses and touches nothing; the next run has
 another number.
-GAP: Ctrl+C typed at the machine does not stop a command that was typed there.
-`ShellSubmit` runs the command on the task that reads the keyboard, so the key is
-read after the command has ended, and the desktop takes no keys until then. The
-same holds for COM1. A command typed on one of the two can be stopped from the
-other, as long as that one is at its prompt.
+A Ctrl+C typed where the command was typed, at the machine or on COM1, stops it;
+so does one typed on the other, as long as that one is at its prompt. See
+[Shell Commands](../reference/Shell-Commands.md).
 GAP: the interrupt does not say where it came from. Once the desktop is past the
 sign-in screen, a Ctrl+C on COM1 stops an install that an admin runs at the
 machine, also when nobody is signed in on COM1. It can only stop it: `DEST` stays

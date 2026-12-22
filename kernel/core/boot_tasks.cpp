@@ -30,6 +30,7 @@
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
+#include "core/ctrl_c.h"
 #include "core/menu_dispatch.h"
 #include "core/session_restore.h"
 #include "diag/fix_journal_persist.h"
@@ -97,6 +98,7 @@
 #include "security/login.h"
 #include "security/secure_attention.h"
 #include "shell/shell.h"
+#include "shell/shell_interrupt.h"
 #include "subsystems/audio/audio_backend.h"
 #include "time/tick.h"
 #include "time/timekeeper.h"
@@ -1720,6 +1722,9 @@ void KbdReaderTask(void*)
     // through a 60s boot with no input at all). The detector would
     // otherwise correctly report it as "blocked > 30s" every minute.
     duetos::sched::SchedExemptCurrentFromHungTask();
+    // A line submitted here runs here, so the command looks for its own Ctrl+C.
+    if (!duetos::core::ShellInterruptRegisterReader(&duetos::core::KbdReaderInterruptPoll))
+        KLOG_WARN("input/kbd", "no slot for the Ctrl+C check of commands typed here");
     duetos::i18n::UiArmHardwareAudioCues(true);
     // Sample at each compose call so Ctrl+Alt+Y (theme cycle)
     // takes effect on the very next repaint — don't cache.
@@ -2464,7 +2469,9 @@ void KbdReaderTask(void*)
             duetos::drivers::video::CompositorUnlock();
         }
 
-        // Ctrl+C latches the shell interrupt flag. No
+        // Ctrl+C latches the shell interrupt flag, for a command
+        // on another task: one that runs on this task finds its
+        // Ctrl+C itself (KbdReaderInterruptPoll). No
         // DesktopCompose here — the long-running command
         // holding the shell will notice next time it polls.
         // When the terminal is focused and no command is running
@@ -2484,17 +2491,14 @@ void KbdReaderTask(void*)
             // active window — preserves the established
             // ^C-aborts-shell-command behaviour.
             duetos::drivers::video::CompositorLock();
-            const auto active = duetos::drivers::video::WindowActive();
-            const bool notes_focused =
-                (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::notes::NotesWindow());
-            const bool terminal_focused = (active != duetos::drivers::video::kWindowInvalid &&
-                                           active == duetos::apps::terminal::TerminalWindow());
+            const duetos::core::CtrlCTarget target = duetos::core::CtrlCTargetNow();
+            const bool notes_focused = target == duetos::core::CtrlCTarget::Notes;
+            const bool terminal_focused = target == duetos::core::CtrlCTarget::Terminal;
             // A window owned by a ring-3 process gets the chord itself
             // (WM_KEYDOWN 'C' with Ctrl held): a terminal emulator turns
             // it into ETX for its PTY, a Win32 app into "copy". The
             // kernel shell is not what the user is talking to.
-            const bool ring3_focused = (active != duetos::drivers::video::kWindowInvalid &&
-                                        duetos::drivers::video::WindowOwnerPid(active) > 0);
+            const bool ring3_focused = target == duetos::core::CtrlCTarget::Process;
             duetos::drivers::video::CompositorUnlock();
             if (notes_focused)
             {

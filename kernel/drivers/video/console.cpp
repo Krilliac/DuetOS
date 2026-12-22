@@ -494,6 +494,11 @@ void ConsoleEndCapture()
     capture::End();
 }
 
+bool ConsoleCaptureFull()
+{
+    return capture::Full();
+}
+
 void ConsoleEnableSerialMirror(bool on)
 {
     __atomic_store_n(&g_shell_serial_mirror, on ? 1u : 0u, __ATOMIC_RELEASE);

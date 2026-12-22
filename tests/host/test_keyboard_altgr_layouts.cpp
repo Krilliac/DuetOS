@@ -56,6 +56,7 @@ SakFilter g_sak{};
 bool g_inject_served_last = false;
 KeyEvent g_unread_event{};
 bool g_unread_pending = false;
+#include "altgr_ahead.inc"
 u64 g_ring_head = 0;
 u64 g_ring_tail = 0;
 
@@ -90,6 +91,11 @@ namespace
 #include "altgr_delete_modifiers.inc"
 #include "altgr_translate_ext.inc"
 #include "altgr_translate_fkey.inc"
+u8 TryReadScanCode()
+{
+    return 0; // only KeyboardLookAhead asks
+}
+#include "altgr_read_key_rings.inc"
 } // namespace
 
 #include "altgr_read_event.inc"
