@@ -12,6 +12,11 @@
 //     overlapping ECAM, overlapping another PCI device's BAR, overlapping another
 //     BAR of the same device, or mismatched against boot-enumerated BARs.
 //   * PciMsixFind rejects cap offsets < 0x40 or > 0xF4 (preventing u8 wrap).
+// - Runs EnumerateHoldingCycle, TeardownHoldingCycle and EnumerationBars
+//   (extracted verbatim) over a fake bus, so the peer-BAR table is filled by
+//   the enumeration and not by hand: with the serial trace off (every release
+//   boot) the first enumeration sizes each function, a later one never touches
+//   the BARs of a known function, and MapMsixTable still refuses a peer's BAR.
 
 #include "host_test_helper.h"
 
@@ -19,7 +24,9 @@
 #include "drivers/pci/pci.h"
 #include "mm/multiboot2.h"
 
+#include <atomic>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 using duetos::u16;
@@ -36,6 +43,9 @@ using duetos::usize;
         (void)(sub);                                                                                                   \
         (void)(msg);                                                                                                   \
     } while (0)
+#define KLOG_DEBUG(sub, msg) static_cast<void>(0)
+#define KLOG_TRACE_SCOPE(sub, msg) static_cast<void>(0)
+#define KLOG_ONCE_WARN(sub, msg) static_cast<void>(0)
 #define KLOG_WARN_V(sub, msg, val)                                                                                     \
     do                                                                                                                 \
     {                                                                                                                  \
@@ -68,6 +78,22 @@ u32 g_fake_pba_reg = 0x00002001u;
 u32 g_cfg_reads = 0;
 
 duetos::drivers::pci::Bar g_fake_bar{};
+
+// The fake bus behind the enumeration tests. While it is empty, PciReadBar
+// hands out g_fake_bar.
+struct FakeFunction
+{
+    duetos::drivers::pci::DeviceAddress addr;
+    u16 vendor;
+    u16 device;
+    u8 header_type;
+    duetos::drivers::pci::Bar bars[6];
+    u32 bar_reads; // decode-off windows this function went through
+};
+std::vector<FakeFunction> g_fake_bus;
+u32 g_sizing_seen_published = 0; // sized while its own table entry was already visible
+bool g_trace = false;
+u32 g_device_lines = 0;
 
 void PutLe16(u8* p, u16 v)
 {
@@ -127,9 +153,33 @@ void BuildMb2Snapshot(const MmapSpec* entries, usize count)
 
 namespace duetos::arch
 {
-void SerialWrite(const char*) {}
+void SerialWrite(const char* text)
+{
+    if (std::strcmp(text, "  pci ") == 0)
+    {
+        ++g_device_lines;
+    }
+}
 void SerialWriteHex(u64) {}
+void SerialWriteByte(u8) {}
 } // namespace duetos::arch
+
+namespace duetos::core
+{
+enum class LogLevel : u8
+{
+    Info
+};
+void LogWithValue(LogLevel, const char*, const char*, u64) {}
+bool SerialTraceEnabled()
+{
+    return g_trace;
+}
+const char* PciVendorName(u64)
+{
+    return "";
+}
+} // namespace duetos::core
 
 namespace duetos::sync
 {
@@ -197,6 +247,14 @@ constexpr u32 kMaxEnumerationBarSets = static_cast<u32>(kMaxDevices);
 EnumerationBarSet g_enum_bar_sets[kMaxEnumerationBarSets]{};
 u32 g_enum_bar_set_count = 0;
 
+// Enumeration state, as in pci.cpp.
+Device g_devices[kMaxDevices]{};
+u64 g_device_count = 0;
+bool g_pci_enumerated = false;
+bool g_device_table_logged = false;
+u64 g_logged_device_count = 0;
+u32 g_logged_ecam_windows = 0;
+
 struct MsixTableMap
 {
     volatile u8* base;
@@ -224,6 +282,16 @@ void ResetPciGlobals()
     g_ecam_window_count = 0;
     std::memset(g_enum_bar_sets, 0, sizeof(g_enum_bar_sets));
     g_enum_bar_set_count = 0;
+    std::memset(g_devices, 0, sizeof(g_devices));
+    g_device_count = 0;
+    g_pci_enumerated = false;
+    g_device_table_logged = false;
+    g_logged_device_count = 0;
+    g_logged_ecam_windows = 0;
+    g_fake_bus.clear();
+    g_sizing_seen_published = 0;
+    g_trace = false;
+    g_device_lines = 0;
 #ifdef DUETOS_PCI_HAS_E820_RANGE
     std::memset(g_e820_ranges, 0, sizeof(g_e820_ranges));
     g_e820_range_count = 0;
@@ -269,10 +337,70 @@ u32 PciConfigRead32(DeviceAddress, u8 off)
     }
     return g_fake_pba_reg;
 }
-Bar PciReadBar(DeviceAddress, u8)
+Bar PciReadBar(DeviceAddress addr, u8 index)
 {
+    for (FakeFunction& fn : g_fake_bus)
+    {
+        if (fn.addr.bus != addr.bus || fn.addr.device != addr.device || fn.addr.function != addr.function)
+        {
+            continue;
+        }
+        ++fn.bar_reads;
+        const u64 key = (static_cast<u64>(addr.bus) << 48u) | (static_cast<u64>(addr.device) << 40u) |
+                        (static_cast<u64>(addr.function) << 32u) | (static_cast<u64>(fn.vendor) << 16u) |
+                        static_cast<u64>(fn.device);
+        if (g_enum_bar_set_count != 0u && g_enum_bar_sets[g_enum_bar_set_count - 1u].key == key &&
+            g_enum_bar_sets[g_enum_bar_set_count - 1u].bars[index].size == 0ULL)
+        {
+            ++g_sizing_seen_published;
+        }
+        return fn.bars[index];
+    }
     return g_fake_bar;
 }
+
+// ---- Seams of the extracted enumeration ----
+const char* PciClassName(u8)
+{
+    return "";
+}
+const char* PciSubclassDetail(u8, u8, u8)
+{
+    return "";
+}
+bool PciReadPcieLinkInfo(DeviceAddress, PcieLinkInfo*)
+{
+    return false;
+}
+u16 PciFindExtCapability(DeviceAddress, u16)
+{
+    return 0;
+}
+
+namespace
+{
+void MapEcamWindows() {}
+void LoadRootBuses() {}
+bool BusVisited(const u8*, u8)
+{
+    return true;
+}
+void EnumerateBus(u8, u8&, u8*, u32)
+{
+    for (const FakeFunction& fn : g_fake_bus)
+    {
+        Device& d = g_devices[g_device_count++];
+        d.addr = fn.addr;
+        d.vendor_id = fn.vendor;
+        d.device_id = fn.device;
+        d.header_type = fn.header_type;
+    }
+}
+
+#include "dppci_enumeration_bars.inc"
+#include "dppci_enumerate.inc"
+#include "dppci_teardown.inc"
+} // namespace
 
 #include "dppci_ensure_mmap.inc"
 #include "dppci_validate_ecam_range.inc"
@@ -484,6 +612,209 @@ void TestMsixTableRejectsRamPeerBarEcamAndWrap()
     EXPECT_EQ(g_cfg_reads, 0u);
 }
 
+pci::DeviceAddress FakeAddr(u8 device)
+{
+    return pci::DeviceAddress{.bus = 0, .device = device, .function = 0, ._pad = 0};
+}
+
+pci::Bar Mem32(u64 address, u64 size)
+{
+    return pci::Bar{address, size, false, false, false, false};
+}
+
+void AddFakeFunction(u8 device, u16 device_id, const pci::Bar& bar0, const pci::Bar& bar1)
+{
+    FakeFunction fn{};
+    fn.addr = FakeAddr(device);
+    fn.vendor = 0x1AF4u;
+    fn.device = device_id;
+    fn.bars[0] = bar0;
+    fn.bars[1] = bar1;
+    g_fake_bus.push_back(fn);
+}
+
+void Rescan()
+{
+    pci::TeardownHoldingCycle();
+    pci::EnumerateHoldingCycle();
+}
+
+void TestFirstEnumerationSizesWhateverTheLogLevel()
+{
+    pci::ResetPciGlobals();
+    AddFakeFunction(2u, 0x1041u, Mem32(0xFEB00000ULL, 0x4000ULL), pci::Bar{});
+    AddFakeFunction(3u, 0x1042u, Mem32(0xFEB10000ULL, 0x4000ULL), Mem32(0xFEB20000ULL, 0x4000ULL));
+    AddFakeFunction(4u, 0x000Cu, Mem32(0xFEB30000ULL, 0x1000ULL), pci::Bar{});
+    g_fake_bus[2].header_type = 0x01u; // a bridge has no six-slot BAR set
+
+    // The boot enumeration of a release kernel: nothing printed, all sized.
+    pci::EnumerateHoldingCycle();
+    EXPECT_EQ(g_device_lines, 0u);
+    EXPECT_EQ(g_fake_bus[0].bar_reads, 6u);
+    EXPECT_EQ(g_fake_bus[1].bar_reads, 6u);
+    EXPECT_EQ(g_fake_bus[2].bar_reads, 0u);
+    EXPECT_EQ(pci::g_enum_bar_set_count, 2u);
+
+    // Drivers are bound now. The operator turns the trace on, a function is
+    // hot-added, the bus is walked again: only the new function is sized.
+    g_fake_bus[0].bar_reads = 0u;
+    g_fake_bus[1].bar_reads = 0u;
+    g_trace = true;
+    AddFakeFunction(5u, 0x1043u, Mem32(0xFEB40000ULL, 0x4000ULL), pci::Bar{});
+    Rescan();
+    EXPECT_EQ(g_device_lines, 4u);
+    EXPECT_EQ(g_fake_bus[0].bar_reads, 0u);
+    EXPECT_EQ(g_fake_bus[1].bar_reads, 0u);
+    EXPECT_EQ(g_fake_bus[3].bar_reads, 6u);
+
+    // One function swapped for another: the count is unchanged, so nothing is
+    // printed, but the new function is recorded all the same.
+    g_fake_bus[3].device = 0x1044u;
+    g_fake_bus[3].bar_reads = 0u;
+    Rescan();
+    EXPECT_EQ(g_device_lines, 4u);
+    EXPECT_EQ(g_fake_bus[3].bar_reads, 6u);
+    EXPECT_EQ(g_fake_bus[0].bar_reads, 0u);
+    EXPECT_EQ(pci::g_enum_bar_set_count, 4u);
+}
+
+void TestMsixTableInPeerBarRefusedWithTraceOff()
+{
+    const MmapSpec map[] = {
+        {0x0000000000100000ULL, 0x000000001FF00000ULL, mm::kMmapTypeAvailable},
+    };
+    BuildMb2Snapshot(map, 1u);
+    pci::MsixInfo info{};
+    info.cap_offset = 0x50u;
+    info.table_bir = 1u;
+    info.table_offset = 0x1000u;
+    info.table_size = 4u;
+
+    // Function 3's BAR1 holds its MSI-X table and lies in function 2's BAR0.
+    pci::ResetPciGlobals();
+    AddFakeFunction(2u, 0x1041u, Mem32(0xFEB00000ULL, 0x10000ULL), pci::Bar{});
+    AddFakeFunction(3u, 0x1042u, pci::Bar{}, Mem32(0xFEB04000ULL, 0x4000ULL));
+    pci::EnumerateHoldingCycle();
+    EXPECT_FALSE(pci::MapMsixTable(FakeAddr(3u), info).has_value());
+    EXPECT_EQ(g_map_mmio_shared_calls, 0u);
+
+    // The same function with a BAR of its own is accepted.
+    pci::ResetPciGlobals();
+    AddFakeFunction(2u, 0x1041u, Mem32(0xFEB00000ULL, 0x10000ULL), pci::Bar{});
+    AddFakeFunction(3u, 0x1042u, pci::Bar{}, Mem32(0xFEB10000ULL, 0x4000ULL));
+    pci::EnumerateHoldingCycle();
+    EXPECT_TRUE(pci::MapMsixTable(FakeAddr(3u), info).has_value());
+    EXPECT_EQ(g_map_mmio_shared_calls, 1u);
+
+    // A BAR that moved after the enumeration is refused.
+    g_fake_bus[1].bars[1] = Mem32(0xFEB20000ULL, 0x4000ULL);
+    EXPECT_FALSE(pci::MapMsixTable(FakeAddr(3u), info).has_value());
+    EXPECT_EQ(g_map_mmio_shared_calls, 1u);
+}
+
+void TestBarSetPublishedOnlyWhenComplete()
+{
+    // PciValidateMsixBar reads the table without the PCI cycle (a driver
+    // restart during a rescan): an entry it can see must not be half sized.
+    pci::ResetPciGlobals();
+    g_trace = true;
+    AddFakeFunction(2u, 0x1041u, Mem32(0xFEB00000ULL, 0x4000ULL), Mem32(0xFEB10000ULL, 0x4000ULL));
+    pci::EnumerateHoldingCycle();
+    EXPECT_EQ(g_fake_bus[0].bar_reads, 6u);
+    EXPECT_EQ(g_sizing_seen_published, 0u);
+    EXPECT_EQ(pci::g_enum_bar_set_count, 1u);
+}
+
+void TestEnumerationTableEdges()
+{
+    // A 64-bit BAR takes two slots (5 probes), and the multi-function bit in
+    // the header type does not hide an endpoint. A type-2 header has no BARs.
+    pci::ResetPciGlobals();
+    AddFakeFunction(2u, 0x1041u, pci::Bar{0xC000000000ULL, 0x4000ULL, false, true, true, false}, pci::Bar{});
+    AddFakeFunction(3u, 0x1042u, Mem32(0xFEB10000ULL, 0x4000ULL), pci::Bar{});
+    AddFakeFunction(4u, 0x1043u, Mem32(0xFEB20000ULL, 0x4000ULL), pci::Bar{});
+    g_fake_bus[1].header_type = 0x80u;
+    g_fake_bus[2].header_type = 0x02u;
+    pci::EnumerateHoldingCycle();
+    EXPECT_EQ(g_fake_bus[0].bar_reads, 5u);
+    EXPECT_EQ(g_fake_bus[1].bar_reads, 6u);
+    EXPECT_EQ(g_fake_bus[2].bar_reads, 0u);
+
+    // An empty bus records nothing.
+    pci::ResetPciGlobals();
+    pci::EnumerateHoldingCycle();
+    EXPECT_EQ(pci::g_enum_bar_set_count, 0u);
+
+    // Every slot taken, then one function is swapped: there is no room for
+    // the new one, so it is never sized, on any walk, printed or not.
+    pci::ResetPciGlobals();
+    for (u32 i = 0u; i < pci::kMaxDevices; ++i)
+    {
+        AddFakeFunction(static_cast<u8>(i), 0x1041u, Mem32(0xD0000000ULL + i * 0x4000ULL, 0x4000ULL), pci::Bar{});
+    }
+    pci::EnumerateHoldingCycle();
+    EXPECT_EQ(pci::g_enum_bar_set_count, pci::kMaxEnumerationBarSets);
+    g_fake_bus[7].device = 0x1042u;
+    g_fake_bus[7].bar_reads = 0u;
+    Rescan();
+    g_trace = true;
+    pci::g_logged_device_count = 0; // make the next walk print
+    Rescan();
+    EXPECT_EQ(g_device_lines, static_cast<u32>(pci::kMaxDevices));
+    EXPECT_EQ(g_fake_bus[7].bar_reads, 0u);
+    EXPECT_EQ(g_fake_bus[0].bar_reads, 6u);
+    EXPECT_EQ(pci::g_enum_bar_set_count, pci::kMaxEnumerationBarSets);
+}
+
+void TestValidateRacesHotAdd()
+{
+    // One CPU binds MSI-X while another walks the bus and records functions.
+    // The last function's BAR0 covers the table: refused as soon as it shows.
+    constexpr u8 kFunctions = 100u;
+    const MmapSpec map[] = {
+        {0x0000000000100000ULL, 0x000000001FF00000ULL, mm::kMmapTypeAvailable},
+    };
+    BuildMb2Snapshot(map, 1u);
+    pci::ResetPciGlobals();
+    pci::EnsurePhysicalMemoryMapLoaded();
+    const u64 last = 0xD0000000ULL + kFunctions * 0x4000ULL;
+    pci::MsixInfo info{};
+    info.table_bir = 1u;
+    info.table_size = 4u;
+    const pci::DeviceAddress own{.bus = 1, .device = 0, .function = 0, ._pad = 0};
+
+    std::atomic<bool> done{false};
+    bool accepted_after_refusal = false;
+    bool refused = false;
+    std::thread binder(
+        [&]
+        {
+            for (;;)
+            {
+                const bool final_pass = done.load(std::memory_order_acquire);
+                u64 phys = 0;
+                u64 bytes = 0;
+                const bool ok = pci::PciValidateMsixBar(own, info, Mem32(last, 0x4000ULL), &phys, &bytes);
+                accepted_after_refusal = accepted_after_refusal || (ok && refused);
+                refused = refused || !ok;
+                if (final_pass)
+                {
+                    return;
+                }
+            }
+        });
+    for (u8 i = 1u; i <= kFunctions; ++i)
+    {
+        AddFakeFunction(i, 0x1041u, Mem32(0xD0000000ULL + i * 0x4000ULL, 0x4000ULL), pci::Bar{});
+        Rescan();
+    }
+    done.store(true, std::memory_order_release);
+    binder.join();
+    EXPECT_TRUE(refused);
+    EXPECT_FALSE(accepted_after_refusal);
+    EXPECT_EQ(pci::g_enum_bar_set_count, static_cast<u32>(kFunctions));
+}
+
 } // namespace
 
 int main()
@@ -491,5 +822,11 @@ int main()
     TestMcfgOverflowAndAlignmentRejected();
     TestMapMcfgRecordRequiresReservedOutsideRam();
     TestMsixTableRejectsRamPeerBarEcamAndWrap();
+    g_fake_cap_offset = 0x50u;
+    TestFirstEnumerationSizesWhateverTheLogLevel();
+    TestMsixTableInPeerBarRefusedWithTraceOff();
+    TestBarSetPublishedOnlyWhenComplete();
+    TestEnumerationTableEdges();
+    TestValidateRacesHotAdd();
     return ::duetos_host_test::finish_main("test_dp_pci_msix_mcfg_bounds");
 }

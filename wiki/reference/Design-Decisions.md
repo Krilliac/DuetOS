@@ -19842,3 +19842,12 @@ Rejected:
 - Reading the raw DMA position (op 8) from the DLLs: it wraps every 85 ms and does not say what is queued.
 - An audio server process: it needs a shared-memory port and a policy for its caps; the per-process engine can
   move behind one later without a change to the DLLs' front ends.
+
+### BARs are recorded at the first enumeration, whatever the log level (2026-12-22, n-pci-bars)
+
+- **Decision:** `PciEnumerate` records the BARs of every type-0 function new to the boot before it decides whether to print the device table. The serial trace (`core::SerialTraceEnabled`) gates the printing only.
+- **Why:** the record is not log detail. `PciValidateMsixBar` compares an MSI-X table with every other device's BARs and accepts everything while the record is empty, and a set that is missing after boot would be sized later, under a bound driver (see "PCI rescans log cached BAR sets", 2026-12-13).
+
+Rejected:
+- Sizing in the print loop and never printing a function that was not sized at boot. That stops the late sizing but leaves the MSI-X check without data on a release boot.
+- Sizing on demand in `PciValidateMsixBar`. The other devices already have drivers by then.

@@ -200,16 +200,19 @@ constinit bool g_device_table_logged = false;
 constinit u64 g_logged_device_count = 0;
 constinit u32 g_logged_ecam_windows = 0;
 
-// BAR sets the enumeration log has already sized this boot, keyed by
-// function identity (address + vendor/device ID). BAR sizing disables
+// BAR sets the enumeration has sized this boot, keyed by function identity
+// (address + vendor/device ID). PciValidateMsixBar checks an MSI-X table
+// against them, and the device table prints them. BAR sizing disables
 // memory/I/O decode for the probe window; the config lock serialises config
 // cycles but not a live driver's MMIO on another CPU, which would read
 // all-ones or lose doorbell writes mid-probe. So a rescan (Device Manager,
-// "pci" fault-domain restart) logs the cached set of a function it has seen
+// "pci" fault-domain restart) keeps the cached set of a function it has seen
 // before and sizes only functions new to this boot (nothing bound yet).
 // Cached values stay valid because this layer never relocates BARs.
-// Survives PciTeardown by design. 128 * 152 B = 19 KiB of BSS. Same thread
-// affinity as the device table: touched only inside PciEnumerate.
+// Survives PciTeardown by design. 128 * 152 B = 19 KiB of BSS. Written only
+// inside PciEnumerate (one PCI cycle at a time); a set is published by the
+// count's release store and never changes after it, so PciValidateMsixBar
+// reads without the cycle.
 struct EnumerationBarSet
 {
     u64 key;
@@ -784,7 +787,7 @@ bool PciValidateMsixBar(DeviceAddress addr, const MsixInfo& info, const Bar& bar
             return false;
         }
     }
-    const u32 bar_set_count = g_enum_bar_set_count;
+    const u32 bar_set_count = __atomic_load_n(&g_enum_bar_set_count, __ATOMIC_ACQUIRE);
     for (u32 i = 0u; i < bar_set_count && i < kMaxEnumerationBarSets; ++i)
     {
         const EnumerationBarSet& set = g_enum_bar_sets[i];
@@ -1322,12 +1325,10 @@ const char* PciSubclassDetail(u8 class_code, u8 subclass, u8 prog_if)
 namespace
 {
 
-// The six BAR slots of type-0 function `d` for the enumeration log. The first
-// enumeration this boot that sees `d`'s identity sizes them (PciReadBar) and
-// caches the set; later enumerations get the cached set without touching the
-// device, since a driver may own it by then. nullptr when the cache is full
-// and `d` is new: refusing is the safe answer, the BAR log tags are
-// diagnostic and a decode-off window under a live driver is not.
+// The six BAR slots of type-0 function `d`. The first enumeration this boot
+// that sees `d`'s identity sizes them (PciReadBar) and caches the set; later
+// enumerations get the cached set without touching the device, since a driver
+// may own it by then. nullptr when the cache is full and `d` is new.
 const Bar* EnumerationBars(const Device& d)
 {
     const u64 key = (static_cast<u64>(d.addr.bus) << 48u) | (static_cast<u64>(d.addr.device) << 40u) |
@@ -1344,13 +1345,14 @@ const Bar* EnumerationBars(const Device& d)
     {
         return nullptr;
     }
-    EnumerationBarSet& set = g_enum_bar_sets[g_enum_bar_set_count++];
+    EnumerationBarSet& set = g_enum_bar_sets[g_enum_bar_set_count];
     set.key = key;
     for (u8 slot = 0u; slot < 6u;)
     {
         set.bars[slot] = PciReadBar(d.addr, slot);
         slot = static_cast<u8>(slot + (set.bars[slot].is_64bit ? 2u : 1u));
     }
+    __atomic_store_n(&g_enum_bar_set_count, g_enum_bar_set_count + 1u, __ATOMIC_RELEASE);
     return set.bars;
 }
 
@@ -1696,6 +1698,16 @@ void EnumerateHoldingCycle()
     }
 
     core::LogWithValue(core::LogLevel::Info, "drivers/pci", "enumerated devices", g_device_count);
+    // Record the BARs of every function new to this boot now, while no driver
+    // owns it, whatever gets printed below: PciValidateMsixBar needs the table,
+    // and a later walk must not size a function that is in use.
+    for (u64 i = 0; i < g_device_count; ++i)
+    {
+        if ((g_devices[i].header_type & 0x7F) == 0x00 && EnumerationBars(g_devices[i]) == nullptr)
+        {
+            KLOG_ONCE_WARN("drivers/pci", "BAR table full: MSI-X tables are not checked against a new function's BARs");
+        }
+    }
     if (g_device_table_logged && g_device_count == g_logged_device_count &&
         g_ecam_window_count == g_logged_ecam_windows)
     {
@@ -1747,9 +1759,8 @@ void EnumerateHoldingCycle()
         // Type-0 endpoints expose up to 6 BAR slots (64-bit BARs consume two
         // adjacent slots). Inspect every slot so >4 GiB 64-bit GPU/ReBAR/NVMe
         // apertures on BAR1/BAR2+ surface cleanly in the boot log while
-        // preserving the exact `bar0=` tag format. A rescan logs the set
-        // sized by the first enumeration that saw the function instead of
-        // re-sizing BARs under a live driver (EnumerationBars).
+        // preserving the exact `bar0=` tag format. The set was recorded
+        // above; nothing is sized here (EnumerationBars).
         if ((d.header_type & 0x7F) == 0x00)
         {
             const Bar* bars = EnumerationBars(d);

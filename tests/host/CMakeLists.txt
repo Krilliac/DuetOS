@@ -10859,12 +10859,16 @@ host_kernel_function(dp_a64_sched_join_uaf arch/aarch64/hw/sched.cpp "extern \"C
 
 add_host_test(dp_pci_msix_mcfg_bounds)
 target_compile_definitions(test_dp_pci_msix_mcfg_bounds PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_dp_pci_msix_mcfg_bounds PRIVATE Threads::Threads)
 host_kernel_function_optional(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "void EnsurePhysicalMemoryMapLoaded" dppci_ensure_mmap)
 host_kernel_function_optional(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "bool PciValidateEcamRange" dppci_validate_ecam_range)
 host_kernel_function_optional(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "bool PciValidateMsixBar" dppci_validate_msix_bar)
 host_kernel_function(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "bool PciMsixFind" dppci_msix_find)
 host_kernel_function(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "::duetos::core::Result<MsixTableMap> MapMsixTable" dppci_map_msix_table)
 host_kernel_function(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "void MapMcfgRecord" dppci_map_mcfg_record)
+host_kernel_function(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "const Bar* EnumerationBars" dppci_enumeration_bars)
+host_kernel_function(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "void EnumerateHoldingCycle" dppci_enumerate)
+host_kernel_function(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "void TeardownHoldingCycle" dppci_teardown)
 endif()
 
 add_host_test(dp_psp_bme_fence)
