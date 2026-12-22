@@ -183,10 +183,12 @@ EC region read — that is the job of the AML method interpreter
 `AmlEvaluateInteger`), which runs over the index this walker builds.
 
 The interpreter is hardened against malformed firmware tables (a crafted
-DSDT/SSDT delivered via modified firmware or a hostile VM): `EvalTermArg`
-carries a recursion-depth guard (in addition to the existing per-method
-`InvokeMethod` cap) so deeply nested operand expressions can't overflow the
-kernel stack (ML-04, CWE-674), and `Package` element slots are reserved
+DSDT/SSDT delivered via modified firmware or a hostile VM): every recursion
+(`EvalTermArg`, `ExecTermList`, `InvokeMethod`) checks a depth cap and the
+stack that is left (`StackHasRoom`: 24 KiB must remain of a task's stack; on
+the boot stack one evaluation may use 96 KiB). Too deep fails the evaluation
+instead of overflowing the kernel stack (ML-04, CWE-674; host test
+`aml_eval_stack`), and `Package` element slots are reserved
 contiguously before evaluation so a nested-`Package` element no longer
 mis-resolves into a neighbour's arena slot (ML-08, CWE-682). Both are
 covered by the `[acpi/aml-eval]` boot self-test (incl. a nested-package
