@@ -325,7 +325,8 @@ fn dispatch_osc(p: &mut DuetosVtParser) {
     while i < p.osc_len {
         let c = p.osc_buf[i as usize] as u8;
         if c.is_ascii_digit() {
-            cmd = cmd * 10 + u32::from(c - b'0');
+            // Up to MAX_OSC_LEN digits come from the program: more than a u32 holds.
+            cmd = cmd.saturating_mul(10).saturating_add(u32::from(c - b'0'));
             cmd_set = true;
             i += 1;
         } else {
@@ -713,6 +714,29 @@ mod tests {
         let (cmd, ref s) = calls[0];
         assert_eq!(cmd, 2);
         assert_eq!(s, b"world");
+    }
+
+    #[test]
+    fn osc_number_beyond_u32_saturates() {
+        // The kernel builds with overflow checks and panic = "abort", so an
+        // overflow here would stop the machine on a program's output.
+        let long = [b'9'; MAX_OSC_LEN];
+        let cases: [(&[u8], u32); 4] = [
+            (b"4294967295", u32::MAX),
+            (b"4294967296", u32::MAX),
+            (b"99999999990", u32::MAX),
+            (&long, u32::MAX),
+        ];
+        for (digits, want) in cases {
+            let cap = Capture::new();
+            let mut p = new_parser(&cap);
+            feed(&mut p, b"\x1b]");
+            feed(&mut p, digits);
+            feed(&mut p, b";x\x07");
+            let calls = cap.osc_calls.borrow();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, want);
+        }
     }
 
     #[test]
