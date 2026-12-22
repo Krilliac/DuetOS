@@ -10923,6 +10923,10 @@ if(NOT MSVC)
     target_compile_options(test_kernel32_32_named_sync PRIVATE ${_dp_win32_c_flags})
     add_test(NAME kernel32_32_named_sync COMMAND test_kernel32_32_named_sync)
 
+    add_executable(test_kernel32_32_pipe test_kernel32_32_pipe.c)
+    target_compile_options(test_kernel32_32_pipe PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME kernel32_32_pipe COMMAND test_kernel32_32_pipe)
+
     add_executable(
         test_dp_win32_ntdll
         test_dp_win32_ntdll.c
