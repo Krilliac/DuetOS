@@ -10932,6 +10932,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_context.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_isoch.cpp"
 )
+target_link_libraries(test_xhci_isoch PRIVATE Threads::Threads)
 
 # L16 (btusb-fw-not-downloaded): Realtek epatch v1 project/chip selection,
 # multi-record backward extension parser, 0xFC6D Read ROM Version, and 0xFC20
