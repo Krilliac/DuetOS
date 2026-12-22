@@ -19231,9 +19231,12 @@ Rejected:
 - A breakpoint is in guest memory only while its side has control. It is put back at the physical address it was planted at.
 - Kernel addresses resolve through the loaded ELF segments when the page tables do not map them, so a breakpoint set at the first stop holds before paging is on.
 - The guest's own `int3` is given back as a pending software interrupt, which makes the CPU push the address behind it.
+- A step that another stop cuts short leaves `RFLAGS.TF` in a saved interrupt frame. `debug::SingleStep` keeps the address and stack pointer of each such step and recognises its late `#DB` by them; the VMM swallows it. `DR6` comes from the register: on AMD the exit's `ExceptionParameter` is 0 for a `#DB`.
 
 Rejected:
 - Exits always on: a run without a debugger would lose the kernel's own `int3` and `#DB` handling.
 - Only retrying a pending breakpoint after each exit: the first exit after paging comes in `long_mode_entry`, so earlier code would be missed.
 - Debug registers for early breakpoints: there are four, and the kernel uses them itself.
+- Treating every single-step `#DB` after a cut-short step as the debugger's: the kernel steps too, to put its own breakpoints back, and would lose that step.
+- Clearing `TF` in the saved frame at the stop: the frame may belong to a task that is not running, on a stack that only the scheduler knows.
 - Injecting `#BP` as a pending exception: WHP then refuses to run the vCPU (exit reason 5).

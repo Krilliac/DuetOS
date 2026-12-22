@@ -154,7 +154,7 @@ These also work without VS — any gdb client (Eclipse, CLion, command-line gdb)
 ### Caveats
 
 - **Use Windows gdb, not WSL gdb.** WSL2 can't reach the Windows host via `localhost`.
-- **An `int3` of the kernel itself** (an in-kernel KBP probe) stops gdb once, with the PC at the `int3`. When you resume, it goes to the kernel's own `#BP` handler. A `#DB` that the guest raises itself (its debug registers) stops gdb too and does not reach the kernel; the self-tests that need it stand down under `debugstub=1`. The host bridge (Path B) passes a guest `#DB` on.
+- **An `int3` of the kernel itself** (an in-kernel KBP probe) stops gdb once, with the PC at the `int3`. When you resume, it goes to the kernel's own `#BP` handler. A `#DB` that the guest raises itself (its debug registers, or a single step of its own) stops gdb too and does not reach the kernel; the self-tests that need it stand down under `debugstub=1`. The host bridge (Path B) passes a guest `#DB` on.
 - **No hardware watchpoints** in v0 of the stub. Software breakpoints (`Z0`/`z0`) only.
 - **A pending breakpoint can miss its first pass.** It is planted after a guest exit, so code that is mapped and run between two exits gets past it once. Kernel code is not affected.
 - **When the client goes away** (detach, `kill`, a closed window), the stub takes its breakpoints out of the guest and the guest runs on; the VMM prints `[vmm] gdb: client detached`.
@@ -223,7 +223,11 @@ Through the bridge (added by Slices 1–4 of the debugger-bridge work):
 
    Then F5: VS still holds the VMM at its `__debugbreak()`.
 
-`tools/test/vmm-live-breakpoints.py --kernel <elf>` runs this path and Path A by itself, with gdb in the place of VS. Run it after a change to the debugger surfaces.
+   When an interrupt is due, the CPU takes it before the instruction that `Step()` is to run. The step ends after that instruction, unless a breakpoint in the interrupt handler stops the guest first. Then that stop ends the step, and the interrupted code just runs on when the handler returns. The same holds for `stepi` in gdb.
+
+`tools/test/vmm-live-breakpoints.py --kernel <elf>` runs this path and Path A by itself, with gdb in the place of VS. Run it after a change to the debugger surfaces. `--mode late --secs 600` covers steps that a timer interrupt cuts short.
+
+A breakpoint changes a byte of kernel code, and the kernel's health check (`CheckKernelText`) compares a hash of that code with one taken early in the boot. If you set or clear a breakpoint after that, the check reports `kernel .text spot-check hash changed` and the kernel panics with `kernel/health: memory-corruption`. This holds for both paths.
 
 ### Without `--break` (manual entry)
 
@@ -319,6 +323,7 @@ Namespace: `duetos::vmm::vmm_dbg`. All functions are kept alive by the volatile 
 
 - All `vmm_dbg::*` functions are safe to call from the VS Immediate window thread (which is the host process's main thread when VS pauses you).
 - The vCPU thread is blocked in `HandleHostStop`'s spin-wait while the guest is stopped. `Step()` and `Run()` only leave a request; the vCPU thread does the register and breakpoint work.
+- `Vmm::DbgStep()` (`debug::SingleStep`) is the vCPU thread's only record of the debugger's single step, for the bridge and the stub alike. It also remembers a step that something else cut short: its `RFLAGS.TF` is then saved in the guest and comes back with an `iret`. The VMM swallows that `#DB`. `#DB`/`#BP` exits stay on until it has come, also after `Release()` or a gdb detach.
 - `HostBridge::mutex` protects the bridge's breakpoint set, because `Bp()`/`Clr()` may run while the vCPU thread plants pending ones.
 
 ---
@@ -506,7 +511,7 @@ Inherited from the v0 bridge:
 
 - [`tools/vmm/src/debug/vmm_dbg.{h,cpp}`](../../tools/vmm/src/debug/) — `vmm_dbg::` namespace, all Layer B + Layer C functions.
 - [`tools/vmm/src/debug/guest_view.{h,cpp}`](../../tools/vmm/src/debug/) — `GuestKernelView`, `MapSym`, refresh loop.
-- [`tools/vmm/src/debug/breakpoints.h`](../../tools/vmm/src/debug/breakpoints.h) — what both debugger surfaces decide: planted, pending or refused, when exits are on, whose trap it was. No Windows types; proved by `tests/host/test_vmm_breakpoints.cpp`.
+- [`tools/vmm/src/debug/breakpoints.h`](../../tools/vmm/src/debug/breakpoints.h) — what both debugger surfaces decide: planted, pending or refused, when exits are on, whose trap it was, where a cut-short step has left its trap flag. No Windows types; proved by `tests/host/test_vmm_breakpoints.cpp`.
 - [`tools/vmm/src/debug/host_stop.{h,cpp}`](../../tools/vmm/src/debug/) — `g_stop_state`, `HandleHostStop`, the bridge arbiter.
 - [`tools/vmm/src/debug/gdb_server.{h,cpp}`](../../tools/vmm/src/debug/) — the GDB remote-serial-protocol stub (Path A).
 - [`tools/vmm/src/debug/gdb_packet.{h,cpp}`](../../tools/vmm/src/debug/) — pure, length-checked decoders for the stub's packet operands (no WHP dependency, so `vmm-tests` covers them).
