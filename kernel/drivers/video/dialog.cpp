@@ -1,5 +1,6 @@
 #include "drivers/video/dialog.h"
 
+#include "arch/x86_64/timer.h"
 #include "drivers/input/input_source.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/chrome_text.h"
@@ -47,6 +48,9 @@ struct State
     // Local line (DialogDrainResolved): the commit-point checks in the
     // callback (admin, session owner) must see the lower authority.
     bool remote;
+    // DialogRequirePause: no answer counts until the user has paused.
+    bool needs_pause;
+    u64 last_input_tick; // when needs_pause: the last press or key, or the opening
 };
 
 struct PendingDialog
@@ -88,6 +92,8 @@ void ResetState()
     g_state.input_len = 0;
     g_state.focus_cancel = false;
     g_state.remote = false;
+    g_state.needs_pause = false;
+    g_state.last_input_tick = 0;
 }
 
 bool CalledFromRemoteLine()
@@ -100,6 +106,21 @@ void NoteInputLine()
 {
     if (CalledFromRemoteLine())
         g_state.remote = true;
+}
+
+// A press or a key arrives. True when it comes too soon after the dialog opened
+// or after the one before it, and so was not meant as an answer.
+bool TooSoonForAnswer()
+{
+    if (!g_state.needs_pause)
+        return false;
+    const u32 double_click = WindowDoubleClickTicks();
+    const u64 pause = (double_click > kDialogMinPauseTicks) ? double_click : kDialogMinPauseTicks;
+    const u64 now = arch::TimerTicks();
+    const bool too_soon = now - g_state.last_input_tick <= pause;
+    g_state.last_input_tick = now;
+    g_state.needs_pause = too_soon;
+    return too_soon;
 }
 
 bool IsPendingOrFiring()
@@ -207,6 +228,14 @@ bool InputBoxOpen(const char* title, const char* prompt, const char* default_tex
     return true;
 }
 
+void DialogRequirePause()
+{
+    if (LoadKind() == DialogKind::None)
+        return;
+    g_state.last_input_tick = arch::TimerTicks();
+    g_state.needs_pause = true;
+}
+
 bool DialogIsActive()
 {
     return LoadKind() != DialogKind::None;
@@ -257,6 +286,8 @@ bool DialogFeedKey(u16 keycode, bool is_release, u8 /*modifiers*/)
         return kind != DialogKind::None;
     NoteInputLine();
     using namespace duetos::drivers::input;
+    if (keycode != kKeyEsc && TooSoonForAnswer())
+        return true;
     const bool eq_ok = (kind == DialogKind::Message && keycode == '=');
     if (keycode == kKeyEnter || keycode == 0x0A || keycode == 0x0D || eq_ok)
     {
@@ -297,6 +328,8 @@ bool DialogFeedChar(char c)
         return false;
     NoteInputLine();
     const u8 uc = static_cast<u8>(c);
+    if (uc != 0x1B && TooSoonForAnswer())
+        return true;
     if (uc == 0x0A || uc == 0x0D)
     {
         const DialogResult chosen =
@@ -334,6 +367,8 @@ bool DialogOnPress(u32 cx, u32 cy)
     if (LoadKind() == DialogKind::None)
         return false;
     NoteInputLine();
+    if (TooSoonForAnswer())
+        return true;
     const DialogLayout lay = CurrentLayout();
     const u32 hit = DialogHitTestButton(lay, cx, cy);
     if (hit == 1u)

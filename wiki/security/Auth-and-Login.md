@@ -468,11 +468,16 @@ mouse reader now takes every packet through `AcquireArbitratedPacket`:
   They are fed only through one guarded path with its own record
   (`PointerLineArbiter::apps`), and the cancel packet reaches them even then
   (not at the gate: the cancel then waits until the gate is down);
+- a button that went down while a dialog, a menu, a drag or the gate had the
+  pointer stays up for them until it is pressed again
+  (`PointerLineArbiter::AppsButtons`): moving with that button still held does
+  not press what is behind;
 - if the Remote bind for the cancel packet fails, the Local packet behind it
   is dropped, never delivered against the press.
 
 Tests: `tests/host/test_pointer_line_guard.cpp` (a model of the reader loop
-over the real arbiter and coalescer) and the reader wiring contract.
+over the real arbiter and coalescer), `tests/host/test_pointer_withheld_press.cpp`
+(the reader's own steps) and the reader wiring contract.
 
 **Deferred callbacks keep their line.** Dialog results and drops are run
 after the compositor lock is released, by whichever reader drains them. A

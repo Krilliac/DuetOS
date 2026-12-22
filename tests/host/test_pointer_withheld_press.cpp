@@ -74,10 +74,7 @@ struct Reader
 #include "pwp_route.inc"
         }
     }
-    void Local(u8 buttons, bool taken = false)
-    {
-        Feed(buttons, taken, duetos::drivers::input::InputSource::Local);
-    }
+    void Local(u8 buttons, bool taken = false) { Feed(buttons, taken, duetos::drivers::input::InputSource::Local); }
 };
 
 void TestAPressADialogTookDoesNotReachTheApp()

@@ -123,7 +123,8 @@ class DesktopInputWiring(unittest.TestCase):
         self.assertRegex(
             outside,
             r"if\s*\(!apps_served\s*&&\s*!line_arbiter\.apps\.NeedsCancel\(p\.source\)\)\s*\{\s*"
-            r"route_to_apps\(p\.buttons, buttons_eff\);\s*line_arbiter\.apps\.Deliver\(p\.source, p\.buttons\);",
+            r"route_to_apps\(apps_buttons, effective_buttons\(apps_buttons\)\);\s*"
+            r"line_arbiter\.apps\.Deliver\(p\.source, apps_buttons\);",
         )
         # The cancel is delivered after the gate branch returned.
         gate = outside.index("duetos::core::LoginFocusUsername();")

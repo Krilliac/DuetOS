@@ -4738,17 +4738,24 @@ void MouseReaderTask(void*)
         // (left) action and vice versa. Swap is a simple bit
         // exchange of the L and R bits in the buttons byte;
         // all downstream code sees the adjusted mask.
-        u8 buttons_eff = p.buttons;
-        if (duetos::drivers::video::WindowMouseButtonSwap())
+        const auto effective_buttons = [](u8 mask) -> u8
         {
-            const bool phys_left = (buttons_eff & duetos::drivers::input::kMouseButtonLeft) != 0;
-            const bool phys_right = (buttons_eff & duetos::drivers::input::kMouseButtonRight) != 0;
-            buttons_eff &= ~(duetos::drivers::input::kMouseButtonLeft | duetos::drivers::input::kMouseButtonRight);
+            if (!duetos::drivers::video::WindowMouseButtonSwap())
+                return mask;
+            const bool phys_left = (mask & duetos::drivers::input::kMouseButtonLeft) != 0;
+            const bool phys_right = (mask & duetos::drivers::input::kMouseButtonRight) != 0;
+            mask &= ~(duetos::drivers::input::kMouseButtonLeft | duetos::drivers::input::kMouseButtonRight);
             if (phys_left)
-                buttons_eff |= duetos::drivers::input::kMouseButtonRight;
+                mask |= duetos::drivers::input::kMouseButtonRight;
             if (phys_right)
-                buttons_eff |= duetos::drivers::input::kMouseButtonLeft;
-        }
+                mask |= duetos::drivers::input::kMouseButtonLeft;
+            return mask;
+        };
+        const u8 buttons_eff = effective_buttons(p.buttons);
+
+        // What the apps may see of it: not a press that something in front of
+        // them took (a dialog, a menu, a drag) while the button is still down.
+        const u8 apps_buttons = line_arbiter.AppsButtons(p.buttons);
 
         // This packet's button mask now reaches the desktop's edge detection.
         line_arbiter.desktop.Deliver(p.source, p.buttons);
@@ -6290,8 +6297,8 @@ void MouseReaderTask(void*)
             // packet): the packet is withheld and the next one cancels first.
             if (!apps_served && !line_arbiter.apps.NeedsCancel(p.source))
             {
-                route_to_apps(p.buttons, buttons_eff);
-                line_arbiter.apps.Deliver(p.source, p.buttons);
+                route_to_apps(apps_buttons, effective_buttons(apps_buttons));
+                line_arbiter.apps.Deliver(p.source, apps_buttons);
             }
         }
 

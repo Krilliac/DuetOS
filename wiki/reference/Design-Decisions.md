@@ -18987,6 +18987,10 @@ Rejected:
 - A temperature in the omnibox is a conversion only when the line ends at the target unit, and two years in ascending order are a range (a search), not a subtraction. A year with a day and a month, joined by the same `-` or `/`, is a date (a search) with or without spaces; `=` in front computes it.
 - Every address the user picks goes through `GoToAddress`: the History / Bookmarks list queues during a load like the bar does. A queued address belongs to the active tab and to the session it was typed in; a tab switch, Home, another navigation or a session change drops it (third review, 2026-12-22).
 - What takes the keys is what is painted: the History / Bookmarks list stays on screen while a page loads under it, with the load's status in its footer, and the double-click uses the painter's row geometry (fourth review, 2026-12-22).
+- The outcome of a user action has its own line (`NoticeSet`), apart from the load's status line, which is on screen only during a load. The band at the bottom of the pane was already reserved, so nothing moves when a notice comes or goes (fifth review, 2026-12-22).
+- A quick series of presses belongs to what its first press hit (`PressGuard`). A page, a slow load or a panel that closes can change what is under the pointer between two presses; the second one is then dropped, not re-aimed.
+- A dialog that opens at a moment the user did not choose asks for a pause first (`DialogRequirePause`: the double-click time, at least half a second, restarted by every early press or key). Dialogs the user opened answer at once.
+- The mouse reader hands the apps a button only when it went down with that very packet or they already hold it (`PointerLineArbiter::AppsButtons`). A press that a dialog, a menu or a drag took is no press for the app behind it.
 - The lock beside the address stands for a landed HTTPS page whose address the bar shows, not for the scheme of the bar's text.
 - Every copy the browser makes is marked not Local (OD-25, `WindowClipboardSetTextUntrusted`): a link, a redirect or a remote session can choose that text.
 - A page is painted on its own canvas: white, or the `<html>` / `<body>` background. `light-dark(a, b)` resolves to `a`; the browser renders the light scheme only.
@@ -19005,4 +19009,7 @@ Rejected:
 - Moving an address that was waiting in the old tab into that tab's record when Ctrl+T arrives: a page that has already landed can still hold the token (favicon fetch), and the record would then name an address over a different page.
 - Leaving the History / Bookmarks list when a load starts under it, instead of painting it: an Enter or X already on its way would be lost or act on the page, and a page's brokered fetch, which takes the same fetch token without any key pressed, would close the list by itself. (Until the fourth review the list kept the keys but was not painted during a load, so "the user is reading it" was not a reason.)
 - Tagging the queued address with its tab and starting it when that tab is selected again: a page the user walked away from would then load minutes later, over whatever the tab shows by then.
+- A toast for what Mark did: it outlives the page it is about and covers other windows; the notice sits with the page.
+- Putting the focus of the download dialog on Cancel instead of a pause: a stray Enter would then throw the download away without a word, and a stray click on Save would still save.
+- A pause for every dialog: delete and overwrite prompts open under the user's own hand, and an Enter that is ignored there reads as a hang.
 - Treating every `a - b` with `a < b` as a range: `5 - 12` is a sum people type. Only two four-digit years (1000 to 2999) are read as a range.

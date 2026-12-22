@@ -2268,6 +2268,9 @@ bool QueueDownloadConfirm(u8* raw, u32 got, const char* filename, u32 epoch, con
         NoticeSet("download blocked: dialog active");
         return false;
     }
+    // The server chose this moment: a click or an Enter that is under way was
+    // meant for something else.
+    duetos::drivers::video::DialogRequirePause();
     NoticeSet("Download awaiting confirmation...");
     return true;
 }

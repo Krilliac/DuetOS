@@ -87,6 +87,17 @@ struct PointerLineArbiter
     u8 remote_raw = 0;           // latest button mask the Remote line reported
     bool remote_latched = false; // Remote buttons ignored until it reports none
 
+    /// The buttons of a packet that `apps` may see. A consumer takes a button
+    /// it has not seen down for a new press, whenever it is told. So a button
+    /// counts for the apps when it goes down with this very packet or when they
+    /// already hold it. One that went down while a dialog, a menu or a drag had
+    /// the pointer stays up for them until it is pressed again. Ask before
+    /// desktop.Deliver records the packet.
+    constexpr u8 AppsButtons(u8 buttons) const
+    {
+        return static_cast<u8>(buttons & (apps.mask | static_cast<u8>(~desktop.mask)));
+    }
+
     constexpr PointerStep Step(InputSource source, u8 raw_buttons)
     {
         if (source == InputSource::Local)

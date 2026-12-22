@@ -155,6 +155,18 @@ bool MessageBoxOpen(const char* title, const char* body, DialogResultFn cb, void
 /// extend it. Returns true on registration success.
 bool InputBoxOpen(const char* title, const char* prompt, const char* default_text, DialogResultFn cb, void* user);
 
+/// The shortest pause DialogRequirePause asks for, in timer ticks (10 ms).
+inline constexpr u32 kDialogMinPauseTicks = 50;
+
+/// For a dialog that opens at a moment the user did not choose (a server's
+/// answer landed): call right after a successful Open, under the same
+/// CompositorLock. The dialog then takes an answer only after a pause without a
+/// press or a key, as long as a double-click and at least
+/// kDialogMinPauseTicks. What comes earlier was meant for something else: it is
+/// swallowed and the pause starts again. Esc cancels at any time. Holds for the
+/// open dialog only; no-op when none is open.
+void DialogRequirePause();
+
 /// True iff a dialog is currently active. Mouse / kbd routers
 /// consult this to redirect input.
 bool DialogIsActive();

@@ -289,8 +289,25 @@ failed, and beside typed or waiting text the bar shows the globe.
   the double-click share the row geometry (`ListVisibleRows`, `ListFirstRow`),
   so only a row that is painted can be opened: not one cut off by the window,
   behind the Library or the Assistant, or under the "Arm access" dialog.
-- Mark (M) says "bookmarked" only when the list is on disk; otherwise the
-  status line keeps the reason `SaveBookmarks` gave.
+- What an action of the user did (Mark, Remove, Save, a download, no more
+  history, no more tabs) is a notice (`NoticeSet`), painted in the band at the
+  bottom of the pane (`DrawNotice`) on a page, a list, a load and the start page
+  alike. It goes when the tab goes elsewhere. The status line is only for what a
+  load is doing. Mark says "bookmarked" only when the list is on disk;
+  otherwise the notice keeps the reason `SaveBookmarks` gave.
+- A press that follows another one within the double-click time and a few pixels
+  counts only for the thing the series started on (`PressGuard`,
+  `apps/browser/press_guard.h`): the second press on a panel's X or a dialog's
+  button does not open the row, link or dialog that is there now, and does not
+  click a page that landed in between. A double-click opens a list row only when
+  both presses were on that row. A Library history row does not open while a
+  landing has just moved the rows.
+- The "Save download" dialog opens when the server answers, so it takes an
+  answer only after a pause without a press or a key (`DialogRequirePause`,
+  `drivers/video/dialog.h`); Esc cancels at once.
+- The Assistant and the Library, when they float, keep their place in the
+  browser window (`DockSurface::floatRect` counts from the client's corner) and
+  are fitted into it when it moves or shrinks.
 - Reload (R, F5, Ctrl+R, the button) after a failed or stopped load retries the
   tab's address: such a load never reached the history.
 - Every copy the browser makes is stored with `WindowClipboardSetTextUntrusted`

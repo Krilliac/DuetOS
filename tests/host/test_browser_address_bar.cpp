@@ -39,7 +39,7 @@ bool g_clipUntrusted = false;
 
 namespace
 {
-duetos::u64 g_now = 1000;       // timer ticks, 10 ms each
+duetos::u64 g_now = 1000;        // timer ticks, 10 ms each
 duetos::u32 g_topmostWindow = 1; // the window under the pointer; the browser is 1
 } // namespace
 
@@ -801,6 +801,8 @@ void Press(u32 cx, u32 cy)
     const u32 client_bottom = client_y + client_h;
     const bool press_edge = true;
 #include "ab_inside_window_span.inc"
+    // The span opens the block that is closed below.
+    // clang-format off
 #include "ab_press_top_span.inc"
         if (cy < client_y + kTabStripH + kToolbarH)
             return;
@@ -809,6 +811,7 @@ void Press(u32 cx, u32 cy)
             return;
         ++g_pagePresses;
     }
+// clang-format on
 }
 
 // The desktop's native-window click path (boot_tasks.cpp): the second press at
