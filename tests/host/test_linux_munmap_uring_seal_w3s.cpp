@@ -50,6 +50,7 @@ int g_uring_calls_before_seal_check = 0;
 duetos::u64 g_uring_addr = 0;
 duetos::u64 g_uring_len = 0;
 bool g_ring_mapped = true;
+bool g_ring_busy = false;
 int g_memfd_calls = 0;
 int g_page_unmaps = 0;
 
@@ -72,6 +73,7 @@ void Reset()
     g_uring_addr = 0;
     g_uring_len = 0;
     g_ring_mapped = true;
+    g_ring_busy = false;
     g_memfd_calls = 0;
     g_page_unmaps = 0;
 }
@@ -118,7 +120,7 @@ void ScopedProcessRuntimeAccess::Unlock()
 
 namespace duetos::fs
 {
-u64 IoUringUnmapRange(core::Process* p, u64 addr, u64 len)
+i64 IoUringUnmapRange(core::Process* p, u64 addr, u64 len)
 {
     ++g_uring_calls;
     if (!g_vm_locked)
@@ -129,8 +131,10 @@ u64 IoUringUnmapRange(core::Process* p, u64 addr, u64 len)
     g_uring_len = len;
     if (p == g_current && OverlapsRing(addr, len) && g_ring_mapped)
     {
+        if (g_ring_busy)
+            return -16; // a kernel write lease covers a ring page
         g_ring_mapped = false;
-        return kRingLen / 4096ULL;
+        return static_cast<i64>(kRingLen / 4096ULL);
     }
     return 0;
 }
@@ -286,6 +290,19 @@ int main()
         EXPECT_TRUE(!g_vm_locked);
     }
     duetos::subsystems::linux::internal::g_memfd_unmap_rc = 0;
+
+    // 8. A ring the address space refuses to unmap: munmap says -EBUSY and
+    //    leaves the rest of the range alone too.
+    Reset();
+    g_ring_busy = true;
+    {
+        const duetos::i64 rv = DoMunmap(kRingBase, kRingLen);
+        EXPECT_EQ(rv, -16);
+        EXPECT_TRUE(g_ring_mapped);
+        EXPECT_EQ(g_memfd_calls, 0);
+        EXPECT_EQ(g_page_unmaps, 0);
+        EXPECT_TRUE(!g_vm_locked);
+    }
 
     return duetos_host_test::finish_main("linux_munmap_uring_seal_w3s");
 }
