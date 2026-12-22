@@ -18994,3 +18994,17 @@ Rejected:
 - **Why:** Win32 defines bit 0 of `OVERLAPPED.hEvent` as "do not post a completion packet". With one value per slot, every event in an odd slot looked tagged: its I/O never reached the completion port, and clearing the tag of an even one hit the wrong event.
 - **Rules out:** guessing in user mode whether bit 0 is a tag or part of the handle, and more than 127 event slots in this band (the thread band starts at 0x400).
 - **Revisit when:** `kHandleTableCapacity` grows past 127.
+
+### I2C transfers only to addresses ACPI names (2026-12-21, c-i2c-touchpad)
+
+- **Decision:** the kernel's only I2C master refuses every address that its caller did not allow, and the only caller allows one address: the `_CRS` address of a present HID-over-I2C device. The protected SMBus ranges (SPD, PMIC, thermal) cannot be allowed at all, not even by firmware tables.
+- **Why:** one stray write on such a bus can brick a memory module or change a voltage. A wrong or hostile table must cost a touchpad, not the machine.
+- **Unknown input clock:** timing counts come from the firmware (`FMCN` / `SSCN`); without them they are computed for 216 MHz, the fastest clock in use. On a slower clock the bus only runs slower.
+- **Polled:** the device is read every 10 ms in use and every 40 ms when idle. An interrupt needs a GPIO controller driver first.
+- **Revisit when:** a GPIO driver lands, or a second I2C client needs the master.
+
+Rejected:
+- Scanning the bus for a touchpad: a scan is a series of transfers to unknown devices.
+- A table of known laptop models with their addresses: it ages, and it would be a second source of truth beside ACPI.
+- Using `AMDI0019` and `80860F41` controllers without their semaphore: the firmware uses the same bus, and a collision there hits the security processor or the power controller.
+- Assuming a typical clock (133 MHz) when the firmware names none: on a 216 MHz part the bus would run beyond its rated speed.

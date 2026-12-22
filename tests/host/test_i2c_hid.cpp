@@ -338,6 +338,11 @@ void TestTapButtonAndScroll()
     EXPECT_EQ(p.size(), static_cast<usize>(2));
     EXPECT_TRUE(p.size() == 2u && p[0].buttons == drivers::input::kMouseButtonLeft && p[1].buttons == 0u);
 
+    // The same with two fingers is a right click.
+    (void)frame({{true, 7, 1500, 1200}, {true, 8, 2300, 1200}}, false);
+    p = frame({{false, 7, 1500, 1200}, {false, 8, 2300, 1200}}, false);
+    EXPECT_TRUE(p.size() == 2u && p[0].buttons == drivers::input::kMouseButtonRight && p[1].buttons == 0u);
+
     // The pad's button, held while the finger moves: a drag.
     p = frame({{true, 2, 2000, 1200}}, true);
     EXPECT_TRUE(p.size() == 1u && p[0].buttons == drivers::input::kMouseButtonLeft);

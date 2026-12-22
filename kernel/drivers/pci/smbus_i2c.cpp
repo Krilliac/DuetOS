@@ -573,24 +573,208 @@ Result<void> ProbeDwI2cReadOnly(const DwI2cReadOps& ops, DwI2cCaps* out) noexcep
     return {};
 }
 
-DwI2cTiming DwI2cTimingForUnknownClock(DwI2cSpeed) noexcept
+// ---------------------------------------------------------------------------
+// DesignWare I2C master transfers
+// ---------------------------------------------------------------------------
+
+namespace
 {
+
+constexpr u64 kDwBusIdleLimitUs = 25'000u;  // SMBus slave time-out: a held clock ends by then
+constexpr u64 kDwDisableLimitUs = 25'000u;  // the block finishes the current byte first
+constexpr u64 kDwAbortLimitUs = 1'000u;     // STOP goes out within a byte time
+constexpr u64 kDwTransferBaseUs = 100'000u; // room for clock stretching and scheduler ticks
+constexpr u64 kDwTransferByteUs = 250u;     // 9 bits at 36 kHz
+
+} // namespace
+
+DwI2cTiming DwI2cTimingForUnknownClock(DwI2cSpeed speed) noexcept
+{
+    // Cycles at 216 MHz. High and low times are at least the I2C minimums plus
+    // 300 ns for the falling edge (0.6 / 1.3 us fast, 4.0 / 4.7 us standard),
+    // and the period alone is no shorter than 2.5 / 10 us.
+    DwI2cTiming t{};
+    if (speed == DwI2cSpeed::Standard100k)
+    {
+        t.speed = DwI2cSpeed::Standard100k;
+        t.hcnt = 1000u;
+        t.lcnt = 1160u;
+    }
+    else
+    {
+        t.speed = DwI2cSpeed::Fast400k;
+        t.hcnt = 195u;
+        t.lcnt = 346u;
+    }
+    t.sda_hold = 65u; // 300 ns at 216 MHz, 650 ns at 100 MHz; 900 ns is the limit
+    return t;
+}
+
+Result<void> DwI2cMaster::Init(const DwI2cMasterOps& ops, const DwI2cTiming& timing) noexcept
+{
+    m_ready = false;
+    m_target_count = 0u;
+    if (ops.read32 == nullptr || ops.write32 == nullptr || ops.now_us == nullptr || ops.pause == nullptr)
+        return Err{ErrorCode::InvalidArgument};
+    if ((timing.speed != DwI2cSpeed::Standard100k && timing.speed != DwI2cSpeed::Fast400k) || timing.hcnt == 0u ||
+        timing.lcnt == 0u)
+        return Err{ErrorCode::InvalidArgument};
+    if (ops.read32(ops.ctx, dw_i2c_reg::kIcCompType) != dw_i2c_reg::kCompTypeExpected)
+        return Err{ErrorCode::NoDevice};
+
+    // A part built without the encoded parameters still has at least the two
+    // entries the smallest configuration allows.
+    const u32 param = ops.read32(ops.ctx, dw_i2c_reg::kIcCompParam1);
+    const bool encoded = (param & dw_i2c_reg::kCompParamEncodedFlag) != 0u;
+    m_tx_depth = encoded ? ((param >> dw_i2c_reg::kCompParamTxBufShift) & 0xFFu) + 1u : 2u;
+    m_rx_depth = encoded ? ((param >> dw_i2c_reg::kCompParamRxBufShift) & 0xFFu) + 1u : 2u;
+    m_ops = ops;
+    m_timing = timing;
+    m_ready = true;
     return {};
 }
 
-Result<void> DwI2cMaster::Init(const DwI2cMasterOps&, const DwI2cTiming&) noexcept
+Result<void> DwI2cMaster::AllowTarget(u16 addr) noexcept
 {
-    return Err{ErrorCode::Unsupported};
+    if (!m_ready)
+        return Err{ErrorCode::BadState};
+    if (addr > 0x7Fu || ClassifySmbusAddress(static_cast<u8>(addr)) != SmbusAddrClass::Safe)
+        return Err{ErrorCode::PermissionDenied};
+    if (Allowed(addr))
+        return {};
+    if (m_target_count >= kDwI2cMaxTargets)
+        return Err{ErrorCode::Overflow};
+    m_targets[m_target_count++] = static_cast<u8>(addr);
+    return {};
 }
 
-Result<void> DwI2cMaster::AllowTarget(u16) noexcept
+bool DwI2cMaster::Allowed(u16 addr) const noexcept
 {
-    return Err{ErrorCode::Unsupported};
+    for (u32 i = 0u; i < m_target_count; ++i)
+    {
+        if (m_targets[i] == addr)
+            return true;
+    }
+    return false;
 }
 
-Result<void> DwI2cMaster::Transfer(u16, const u8*, u32, u8*, u32) noexcept
+template <typename Done> Result<void> DwI2cMaster::WaitFor(u64 limit_us, Done done) const noexcept
 {
-    return Err{ErrorCode::Unsupported};
+    const u64 start = m_ops.now_us(m_ops.ctx);
+    while (!done())
+    {
+        if (m_ops.now_us(m_ops.ctx) - start > limit_us)
+            return Err{ErrorCode::Timeout};
+        m_ops.pause(m_ops.ctx, false);
+    }
+    return {};
+}
+
+Result<void> DwI2cMaster::Disable() const noexcept
+{
+    Write(dw_i2c_reg::kIcEnable, 0u);
+    return WaitFor(kDwDisableLimitUs,
+                   [this]() { return (Read(dw_i2c_reg::kIcEnableStatus) & dw_i2c_reg::kEnableOn) == 0u; });
+}
+
+// End a transaction that is still on the bus with a STOP, so the target does
+// not hold SDA for whoever uses the bus next.
+void DwI2cMaster::AbortTransfer() const noexcept
+{
+    Write(dw_i2c_reg::kIcEnable, dw_i2c_reg::kEnableOn | dw_i2c_reg::kEnableAbort);
+    (void)WaitFor(kDwAbortLimitUs, [this]() { return (Read(dw_i2c_reg::kIcEnable) & dw_i2c_reg::kEnableAbort) == 0u; });
+}
+
+Result<void> DwI2cMaster::Transfer(u16 addr, const u8* wr, u32 wr_len, u8* rd, u32 rd_len) noexcept
+{
+    if (!m_ready)
+        return Err{ErrorCode::BadState};
+    if (!Allowed(addr))
+        return Err{ErrorCode::PermissionDenied};
+    if (wr_len + rd_len == 0u || wr_len > kDwI2cMaxTransferBytes || rd_len > kDwI2cMaxTransferBytes ||
+        (wr_len != 0u && wr == nullptr) || (rd_len != 0u && rd == nullptr))
+        return Err{ErrorCode::InvalidArgument};
+    if (Read(dw_i2c_reg::kIcCompType) != dw_i2c_reg::kCompTypeExpected)
+        return Err{ErrorCode::NoDevice};
+
+    if (!WaitFor(kDwBusIdleLimitUs,
+                 [this]() { return (Read(dw_i2c_reg::kIcStatus) & dw_i2c_reg::kStatusActivity) == 0u; })
+             .has_value())
+        return Err{ErrorCode::Busy};
+    RESULT_TRY(Disable());
+
+    const bool fast = m_timing.speed == DwI2cSpeed::Fast400k;
+    Write(dw_i2c_reg::kIcIntrMask, 0u); // polled: this driver has no interrupt handler
+    Write(dw_i2c_reg::kIcCon, EncodeDwIcCon(m_timing.speed));
+    Write(fast ? dw_i2c_reg::kIcFsSclHcnt : dw_i2c_reg::kIcSsSclHcnt, m_timing.hcnt);
+    Write(fast ? dw_i2c_reg::kIcFsSclLcnt : dw_i2c_reg::kIcSsSclLcnt, m_timing.lcnt);
+    if (m_timing.sda_hold != 0u)
+        Write(dw_i2c_reg::kIcSdaHold, m_timing.sda_hold);
+    Write(dw_i2c_reg::kIcRxTl, 0u);
+    Write(dw_i2c_reg::kIcTxTl, 0u);
+    u32 tar = 0u;
+    if (!EncodeDwIcTar(addr, false, &tar))
+        return Err{ErrorCode::PermissionDenied};
+    Write(dw_i2c_reg::kIcTar, tar);
+    Write(dw_i2c_reg::kIcEnable, dw_i2c_reg::kEnableOn);
+    (void)Read(dw_i2c_reg::kIcClrIntr);
+
+    const Result<void> done = Run(wr, wr_len, rd, rd_len);
+    const Result<void> off = Disable();
+    if (!done.has_value())
+        return done;
+    return off;
+}
+
+Result<void> DwI2cMaster::Run(const u8* wr, u32 wr_len, u8* rd, u32 rd_len) const noexcept
+{
+    const u32 total = wr_len + rd_len;
+    const u64 limit = kDwTransferBaseUs + static_cast<u64>(total) * kDwTransferByteUs;
+    const u64 start = m_ops.now_us(m_ops.ctx);
+    u32 queued = 0u;
+    u32 received = 0u;
+    for (;;)
+    {
+        const u32 intr = Read(dw_i2c_reg::kIcRawIntrStat);
+        if (intr == 0xFFFFFFFFu)
+            return Err{ErrorCode::NoDevice};
+        if ((intr & dw_i2c_reg::kIntrTxAbrt) != 0u)
+        {
+            const u32 why = Read(dw_i2c_reg::kIcTxAbrtSource);
+            (void)Read(dw_i2c_reg::kIcClrTxAbrt);
+            if ((why & (dw_i2c_reg::kAbrtAddr7Nack | dw_i2c_reg::kAbrtDataNack)) != 0u)
+                return Err{ErrorCode::NotReady};
+            return Err{(why & dw_i2c_reg::kAbrtArbLost) != 0u ? ErrorCode::Busy : ErrorCode::IoError};
+        }
+        if ((intr & dw_i2c_reg::kIntrRxOver) != 0u)
+            return Err{ErrorCode::IoError};
+
+        for (u32 n = Read(dw_i2c_reg::kIcRxflr); n > 0u && received < rd_len; --n)
+            rd[received++] = static_cast<u8>(Read(dw_i2c_reg::kIcDataCmd) & dw_i2c_reg::kDataCmdDataMask);
+
+        for (u32 used = Read(dw_i2c_reg::kIcTxflr); used < m_tx_depth && queued < total; ++used, ++queued)
+        {
+            const bool last = queued + 1u == total;
+            if (queued < wr_len)
+            {
+                Write(dw_i2c_reg::kIcDataCmd, EncodeDwDataCmdWrite(wr[queued], last));
+                continue;
+            }
+            // Never ask for more than the receive FIFO can take.
+            if (queued - wr_len - received >= m_rx_depth)
+                break;
+            Write(dw_i2c_reg::kIcDataCmd, EncodeDwDataCmdRead(last, queued == wr_len && wr_len != 0u));
+        }
+
+        if (queued == total && received == rd_len && (intr & dw_i2c_reg::kIntrStopDet) != 0u)
+            return {};
+        if (m_ops.now_us(m_ops.ctx) - start > limit)
+        {
+            AbortTransfer();
+            return Err{ErrorCode::Timeout};
+        }
+        m_ops.pause(m_ops.ctx, queued == total && total > 1u);
+    }
 }
 
 // ---------------------------------------------------------------------------
