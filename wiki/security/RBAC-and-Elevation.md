@@ -242,7 +242,9 @@ A request always ends, so no program can hold the only slot:
   would send the rest of the password to the focused window, which can be the
   asking program's. After ten seconds without a key it closes by itself, on a
   timed wake of the keyboard reader (`KeyboardWakeReaderAfter`); a key press
-  never closes it.
+  never closes it. The prompt's opening counts as a key: a prompt that has just
+  appeared stays for ten seconds as well, or the program could end its request
+  just before the first key and get the whole password.
 
 ### The login gate owns the keyboard
 
@@ -255,7 +257,8 @@ a right on a locked screen would be answered by the unlock password:
   before the gate came up and returns `false`, so the event the reader
   holds still reaches the gate.
 - An open prompt ends as cancelled at its next key event and hands that
-  event back to the queue (`PromptYieldsToGate`).
+  event back (`PromptYieldsToGate`, `KeyboardUnreadEvent`). The gate reads it
+  first, ahead of the keys typed after it.
 - Text entered before the gate came up is wiped before `AuthVerify`: it
   is neither counted as a failed login nor used.
 

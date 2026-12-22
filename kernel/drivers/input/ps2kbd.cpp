@@ -139,6 +139,10 @@ constinit u64 g_inject_tail = 0;
 // KeyboardWakeReaderAfter: the scheduler tick at which the reader is due an
 // internal wake; 0 = none. Set and used by the reader task only.
 constinit u64 g_reader_wake_tick = 0;
+// KeyboardUnreadEvent: the event the reader gets next, ahead of both rings.
+// Set and used by the reader task only.
+constinit KeyEvent g_unread_event{};
+constinit bool g_unread_pending = false;
 // Several producers push (HID poll task, Bluetooth HID, one drsh desktop task
 // per session, the broker wake): head/tail and the slot are written under
 // this lock, so a torn slot can never carry a stale `source`. The reader pops
@@ -1037,6 +1041,12 @@ u16 TranslateFKey(u8 code)
 
 KeyEvent Ps2KeyboardReadEvent()
 {
+    if (g_unread_pending)
+    {
+        // As it was read before, so not through the key filter again.
+        g_unread_pending = false;
+        return g_unread_event;
+    }
     for (;;)
     {
         // Injected events (USB / Bluetooth HID, virtio-input, remote
@@ -1255,6 +1265,12 @@ void KeyboardInjectEvent(const KeyEvent& ev)
         duetos::core::InputActivityStamp();
     }
     duetos::sched::WaitQueueWakeOne(&g_readers);
+}
+
+void KeyboardUnreadEvent(const KeyEvent& ev)
+{
+    g_unread_event = ev;
+    g_unread_pending = true;
 }
 
 void KeyboardWakeReaderAfter(u64 ticks)

@@ -235,6 +235,13 @@ Ps2Stats Ps2KeyboardStats();
 /// injected event.
 void KeyboardInjectEvent(const KeyEvent& ev);
 
+/// Hand back the event just read: the next Ps2KeyboardReadEvent returns it
+/// unchanged, ahead of everything that is queued. For a prompt that finds the
+/// keyboard now belongs to someone else; KeyboardInjectEvent would put the key
+/// behind the ones typed after it. Holds one event. Call only on the task that
+/// reads the keyboard: the state has no lock.
+void KeyboardUnreadEvent(const KeyEvent& ev);
+
 /// Give the reader one internal wake event (kKeyNone, kKeySourceInternal) once
 /// `ticks` (at least 1) scheduler ticks have passed and it is waiting for
 /// input: whatever is queued is read first. A later call replaces an earlier

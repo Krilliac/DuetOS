@@ -149,9 +149,11 @@ void BrokerSetPromptHook(BrokerPromptHook hook);
 //
 // Single-flight: a second concurrent deferred request returns Busy
 // immediately. A request ends by itself: it is withdrawn when its task is
-// killed and after two minutes without an answer, and its prompt closes with
-// it. The local shell's `elevate` uses the direct-read fast path (no mailbox
-// traversal).
+// killed and after two minutes without an answer. Its prompt closes with it,
+// except within ten seconds of the prompt's opening or of the last key: then
+// it stays, answers nothing, and keeps the keyboard until Enter, Esc or ten
+// seconds without a key (wiki/security/RBAC-and-Elevation.md). The local
+// shell's `elevate` uses the direct-read fast path (no mailbox traversal).
 // --------------------------------------------------------------------
 
 /// Record the kbd-reader task ID so the broker can pick fast-path

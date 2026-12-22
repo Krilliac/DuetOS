@@ -87,10 +87,11 @@ enum class PromptRequest : u8
 };
 
 // A withdrawn request (its program was killed, or nobody answered in time)
-// closes the prompt at once, unless the user typed a moment ago. Closing under
-// their hands would send the rest of the password to the window with the
-// focus, and a program can time that by ending its own request. The prompt
-// then stays until Enter or Esc, or until the typing has stopped this long.
+// closes the prompt at once, unless the user typed a moment ago or the prompt
+// has only just appeared and they are about to. Closing under their hands
+// would send the password, or the rest of it, to the window with the focus,
+// and a program can time that by ending its own request. The prompt then stays
+// until Enter or Esc, or until there was no key for this long.
 constexpr u64 kPromptOrphanQuietNs = 10ull * 1000ull * 1000ull * 1000ull; // 10 s
 
 // `ev` is the event the prompt just read. Only an internal wake closes the
@@ -98,14 +99,15 @@ constexpr u64 kPromptOrphanQuietNs = 10ull * 1000ull * 1000ull * 1000ull; // 10 
 // to the focused window. While the prompt outlives its request it therefore
 // asks for a wake at the end of the quiet time.
 // `request_id` 0: the prompt runs inline for the keyboard reader itself and
-// has no request to lose. `last_key_ns` 0: nothing was typed.
+// has no request to lose. `last_key_ns`: MonotonicNs of the last local key
+// press; the prompt's opening counts as one.
 PromptRequest PromptRequestState(const duetos::drivers::input::KeyEvent& ev, u64 request_id, u64 last_key_ns)
 {
     if (request_id == 0 || DeferredRequestLive(request_id))
         return PromptRequest::Live;
     const u64 now = duetos::time::MonotonicNs();
     const u64 idle = now > last_key_ns ? now - last_key_ns : 0;
-    const bool quiet = last_key_ns == 0 || idle >= kPromptOrphanQuietNs;
+    const bool quiet = idle >= kPromptOrphanQuietNs;
     if (quiet && ev.source == duetos::drivers::input::kKeySourceInternal)
         return PromptRequest::Close;
     const u64 wait_ns = quiet ? 0 : kPromptOrphanQuietNs - idle;
@@ -113,27 +115,20 @@ PromptRequest PromptRequestState(const duetos::drivers::input::KeyEvent& ev, u64
     return PromptRequest::Ended;
 }
 
-// Time of a local key press for PromptRequestState; never 0.
-u64 PromptKeyTime()
-{
-    const u64 now = duetos::time::MonotonicNs();
-    return now != 0 ? now : 1;
-}
-
 // While the login gate is up every key is input to the gate, never to a
 // password prompt: the unlock password must not answer a program's request,
 // nor its user name count as a wrong password. True when an open prompt has
-// to end for that reason; the event it just read goes back to the queue so the
-// gate gets it. Not handed back: Ctrl+Alt+Del (the key filter would neutralise
-// a re-queued one; the prompt repaints the gate instead) and the internal wake
-// events, which are not keys.
+// to end for that reason; the event it just read is handed back so the gate
+// gets it, ahead of the keys behind it. Not handed back: Ctrl+Alt+Del (the
+// prompt repaints the gate itself) and the internal wake events, which are not
+// keys.
 bool PromptYieldsToGate(const duetos::drivers::input::KeyEvent& ev)
 {
     if (!duetos::core::LoginIsActive())
         return false;
     if (ev.code != duetos::drivers::input::kKeySecureAttention &&
         ev.source != duetos::drivers::input::kKeySourceInternal)
-        duetos::drivers::input::KeyboardInjectEvent(ev);
+        duetos::drivers::input::KeyboardUnreadEvent(ev);
     return true;
 }
 
@@ -151,7 +146,7 @@ bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 
     ConsoleWrite(" (esc to cancel): ");
 
     u32 pos = 0;
-    u64 last_key_ns = 0;
+    u64 last_key_ns = duetos::time::MonotonicNs();
     bool told_ended = false;
     for (;;)
     {
@@ -184,7 +179,7 @@ bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 
             continue;
         if (ev.is_release)
             continue;
-        last_key_ns = PromptKeyTime();
+        last_key_ns = duetos::time::MonotonicNs();
         if (ev.code == duetos::drivers::input::kKeySecureAttention)
         {
             // Ctrl+Alt+Del: the console is the kernel's own surface, so there
@@ -336,7 +331,7 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
     // Set when the prompt ends without a key of its own: no input routing
     // follows that would recompose the desktop over the panel.
     bool repaint = false;
-    u64 last_key_ns = 0;
+    u64 last_key_ns = duetos::time::MonotonicNs();
     bool told_ended = false;
     for (;;)
     {
@@ -379,7 +374,7 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
         // `view.secure` is written by this task only.
         if (!SecurePromptActsOnKey(view.secure, ev.source))
             continue;
-        last_key_ns = PromptKeyTime();
+        last_key_ns = duetos::time::MonotonicNs();
         if (ev.code == duetos::drivers::input::kKeySecureAttention)
         {
             // Ctrl+Alt+Del (local keyboards only; no user-mode code can

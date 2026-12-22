@@ -152,9 +152,9 @@ KeyEvent Ps2KeyboardReadEvent()
     g_keys.pop_front();
     return ev;
 }
-void KeyboardInjectEvent(const KeyEvent& ev)
+void KeyboardUnreadEvent(const KeyEvent& ev)
 {
-    g_keys.push_back(ev);
+    g_keys.push_front(ev);
 }
 } // namespace duetos::drivers::input
 
@@ -275,7 +275,6 @@ bool DeferredRequestLive(u64)
     return true;
 }
 #include "lg_bsp_prompt_request.inc"
-#include "lg_bsp_prompt_key_time.inc"
 #include "lg_bsp_prompt_yields_to_gate.inc"
 #include "lg_bsp_default_prompt_gui.inc"
 #include "lg_bsp_default_prompt_cli.inc"

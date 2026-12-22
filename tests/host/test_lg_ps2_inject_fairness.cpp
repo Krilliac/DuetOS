@@ -115,6 +115,7 @@ void ResetAll()
     g_sak = SakFilter{};
     g_inject_served_last = false;
     g_reader_wake_tick = 0;
+    g_unread_pending = false;
 }
 
 // What IrqHandler does with a byte it read from the 8042.
@@ -148,6 +149,7 @@ namespace
 #include "lg_fair_read_event.inc"
 #include "lg_fair_inject_event.inc"
 #include "lg_fair_wake_after.inc"
+#include "lg_fair_unread_event.inc"
 
 namespace
 {
@@ -297,6 +299,39 @@ void TestOrderWithinEachSourceIsKept()
         EXPECT_EQ(Ps2KeyboardReadEvent().code, static_cast<u16>(want));
 }
 
+// KeyboardUnreadEvent: the event comes back next, once, as it was, ahead of
+// what is queued in either ring; nothing else changes its order. A full
+// inject ring loses nothing to it.
+void TestUnreadEventComesNext()
+{
+    ResetAll();
+    g_test_lower[0x02] = '1';
+    g_test_lower[0x03] = '2';
+    KeyEvent usb{};
+    for (u16 c = 'a'; c <= 'c'; ++c)
+    {
+        usb.code = c;
+        KeyboardInjectEvent(usb);
+    }
+    Ps2Irq({0x02, 0x03});
+    const KeyEvent first = Ps2KeyboardReadEvent();
+    EXPECT_EQ(first.code, static_cast<u16>('a'));
+    KeyboardUnreadEvent(first);
+    for (char want : {'a', '1', 'b', '2', 'c'})
+        EXPECT_EQ(Ps2KeyboardReadEvent().code, static_cast<u16>(want));
+
+    ResetAll();
+    FloodFill();
+    KeyEvent held = RemoteKey('h', kKeyModCtrl);
+    held.is_release = true;
+    KeyboardUnreadEvent(held);
+    const KeyEvent back = Ps2KeyboardReadEvent();
+    EXPECT_EQ(back.code, held.code);
+    EXPECT_EQ(back.modifiers, held.modifiers);
+    EXPECT_TRUE(back.is_release && back.source == kKeySourceRemote);
+    EXPECT_EQ(InjectDepth(), kInjectRingSize);
+}
+
 // KeyboardWakeReaderAfter: one internal wake when the time is up, after
 // everything that is queued, and bytes that decode to no event do not lose it.
 void TestTimedWake()
@@ -335,6 +370,7 @@ int main()
     duetos::drivers::input::TestFloodChordReleaseAndNextKey();
     duetos::drivers::input::TestPs2DoesNotHoldOffInjectedEvents();
     duetos::drivers::input::TestOrderWithinEachSourceIsKept();
+    duetos::drivers::input::TestUnreadEventComesNext();
     duetos::drivers::input::TestTimedWake();
     return ::duetos_host_test::finish_main("lg_ps2_inject_fairness");
 }
