@@ -314,7 +314,8 @@ boundary stays safe:
   transaction's CRCs or frees, so `Fs::meta_stale` is set and every later
   metadata write (node writes, commits, block allocation and frees, data
   block writes, `sync`) refuses with `kStatusIo` until the next mount.
-  Each FFI call opens a fresh `Fs`, so this lasts one call.
+  A call that fails does not keep its mount state (see *Kept mount state*
+  below), so the refusal lasts one call.
 - **A pending committed transaction blocks new ones.** `journal::apply`
   reads the descriptor first and refuses (`kStatusIo`) while a COMMITTED
   transaction is still pending (an earlier apply failed after its commit

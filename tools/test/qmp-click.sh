@@ -23,8 +23,9 @@
 # ENV:
 #   DUETOS_PRESET      — build preset (default: x86_64-debug)
 #   DUETOS_QMP_SOCK    — override QMP socket path
-#   DUETOS_FB_WIDTH    — framebuffer width (default: 1024)
-#   DUETOS_FB_HEIGHT   — framebuffer height (default: 768)
+#   DUETOS_FB_WIDTH    — framebuffer width (default: 1280, the first mode
+#                        boot/grub/grub.cfg asks for; set both for another)
+#   DUETOS_FB_HEIGHT   — framebuffer height (default: 800)
 #   DUETOS_ABS_MOUSE   — 1 = use abs mode (requires usb-tablet device)
 
 set -euo pipefail
@@ -40,8 +41,8 @@ fi
 X="$1"
 Y="$2"
 BUTTON="${3:-left}"
-FB_W="${DUETOS_FB_WIDTH:-1024}"
-FB_H="${DUETOS_FB_HEIGHT:-768}"
+FB_W="${DUETOS_FB_WIDTH:-1280}"
+FB_H="${DUETOS_FB_HEIGHT:-800}"
 ABS_MOUSE="${DUETOS_ABS_MOUSE:-0}"
 
 # Validate button name.
