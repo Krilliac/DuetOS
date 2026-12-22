@@ -85,6 +85,13 @@ inline u64 OwnedPages()
     return n;
 }
 
+// A question answered by scanning the owned-page ledger, as the kernel does.
+inline void StepLedgerScan()
+{
+    g_steps += OwnedPages();
+    Step();
+}
+
 inline void Reset()
 {
     std::memset(static_cast<void*>(&g_proc), 0, sizeof(g_proc));
@@ -178,13 +185,13 @@ u64 AddressSpaceDropFileRangePages(AddressSpace*, u64, u64)
 }
 bool AddressSpaceIsBorrowedVa(const AddressSpace*, u64 va)
 {
-    Step();
+    StepLedgerScan();
     const auto it = g_pages.find(va & ~u64{4095});
     return it != g_pages.end() && it->second.borrowed;
 }
 bool AddressSpaceUnmapUserPage(AddressSpace*, u64 va)
 {
-    Step();
+    StepLedgerScan();
     const auto it = g_pages.find(va);
     if (it == g_pages.end() || it->second.borrowed)
         return false;

@@ -23,7 +23,8 @@ void TestMunmapHasNoSizeLimit()
     constexpr u64 kPages = 100 * kMiB / 4096;
     for (u64 i = 0; i < kPages; ++i)
         AddPage(kBase + i * 4096, nullptr, false);
-    EXPECT_EQ(li::DoMunmap(kBase, 100 * kMiB), i64{0});
+    // Nor does each page cost a scan of the ledger.
+    Bounded("munmap 100 MiB", [] { EXPECT_EQ(li::DoMunmap(kBase, 100 * kMiB), i64{0}); });
     EXPECT_EQ(g_pages.size(), size_t{0});
     EXPECT_EQ(g_charged_bytes, -static_cast<i64>(100 * kMiB));
 }

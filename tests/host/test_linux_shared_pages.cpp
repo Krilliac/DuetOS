@@ -95,6 +95,24 @@ void TestLargeDontneed()
     EXPECT_EQ(At(kBase + (kPages - 1) * 4096), u8{0});
 }
 
+// One shared page among many private ones must not make every private page cost
+// a scan of the ledger.
+void TestLargeDontneedWithOneSharedPage()
+{
+    Reset();
+    constexpr u64 kPages = 100 * 256; // 100 MiB
+    const auto data = NewData('A');
+    for (u64 i = 0; i < kPages; ++i)
+        AddPage(kBase + i * 4096, data, false);
+    AddPage(kBase + kPages * 4096, NewData('S'), false, kUserRw | mm::kPageUserShared);
+    AddPage(kBase + (kPages + 1) * 4096, NewData('B'), true);
+    Bounded("madvise over 100 MiB and two shared pages",
+            [] { EXPECT_EQ(li::DoMadvise(kBase, (kPages + 2) * 4096, kDontneed), i64{0}); });
+    EXPECT_EQ(At(kBase), u8{0});
+    EXPECT_EQ(At(kBase + kPages * 4096), u8{'S'});
+    EXPECT_EQ(At(kBase + (kPages + 1) * 4096), u8{'B'});
+}
+
 // Moving the pages by copying them would cut them off from the other sharers.
 void TestMovingRemapRefusesSharedPages()
 {
@@ -112,6 +130,7 @@ int main()
     TestFreeRefusesSharedObjects();
     TestRemoveClearsTheObject();
     TestLargeDontneed();
+    TestLargeDontneedWithOneSharedPage();
     TestMovingRemapRefusesSharedPages();
     return ::duetos_host_test::finish_main("linux_shared_pages");
 }
