@@ -104,7 +104,9 @@ void RunScript(Volume* v, fuzzin::Cursor& ops)
         }
         // Low values: the root or an entry's inode. High ones: any number.
         const u8 sel = ops.U8();
-        const u32 ino = (sel & 0x80u) != 0 ? sel & 0x7Fu : (count != 0 && sel != 0) ? root[sel % count].inode : kRootInode;
+        const u32 ino = (sel & 0x80u) != 0         ? sel & 0x7Fu
+                        : (count != 0 && sel != 0) ? root[sel % count].inode
+                                                   : kRootInode;
         u32 out_ino = 0;
         u64 written = 0;
         switch (op)

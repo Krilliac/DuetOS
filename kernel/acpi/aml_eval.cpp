@@ -629,11 +629,11 @@ struct Arena
     // Bounds of the whole evaluation. They live here, not in EvalState: every
     // method call and every Name lookup starts a new EvalState, so a limit kept
     // there starts again at zero (a Name that names itself recursed for ever).
-    u16 expr_depth = 0;          // TermArg operand recursion (ML-04)
-    u16 term_depth = 0;          // ExecTermList statement-block nesting
-    u32 steps = 0;               // statements and operands evaluated
-    u64 delay_left_ns = 0;       // Stall / Sleep time still allowed
-    bool stopped = false;        // a bound was hit: every level gives up
+    u16 expr_depth = 0;    // TermArg operand recursion (ML-04)
+    u16 term_depth = 0;    // ExecTermList statement-block nesting
+    u32 steps = 0;         // statements and operands evaluated
+    u64 delay_left_ns = 0; // Stall / Sleep time still allowed
+    bool stopped = false;  // a bound was hit: every level gives up
     Arena();
     int Alloc() { return used < kAmlArenaCap ? int(used++) : -1; }
     bool Step();

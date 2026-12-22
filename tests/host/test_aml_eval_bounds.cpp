@@ -204,9 +204,10 @@ void TestOrdinaryMethodsStillRun()
 {
     Reset();
     // Local0 = 0; While (Local0 < 200) { Read; Local0 = Add(Local0, 1) }; Return(Local0)
-    const Bytes loop = Bytes{0x70, 0x00, 0x60} +
-                       Block(0xA2, Bytes{0x95, 0x60, 0x0A, 200, 0x70} + Name("CNTR") + Bytes{0x61, 0x72, 0x60, 0x01, 0x60}) +
-                       Bytes{0xA4, 0x60};
+    const Bytes loop =
+        Bytes{0x70, 0x00, 0x60} +
+        Block(0xA2, Bytes{0x95, 0x60, 0x0A, 200, 0x70} + Name("CNTR") + Bytes{0x61, 0x72, 0x60, 0x01, 0x60}) +
+        Bytes{0xA4, 0x60};
     Define("\\LOOP", AmlObjectKind::Method, loop);
     EXPECT_TRUE(AmlEvaluate("\\LOOP", nullptr, 0, &g_out).has_value());
     EXPECT_EQ(g_out.integer, 200u);
