@@ -449,7 +449,6 @@ constexpr u64 kRenameNoreplace = 0x1;
 constexpr u64 kRenameExchange = 0x2;
 constexpr u64 kRenameWhiteout = 0x4;
 constexpr i64 kRenameEBUSY = -16;
-[[maybe_unused]] constexpr i64 kRenameEXDEV = -18;
 
 #include "lmg_require_fs_write.inc"
 #include "lmg_fat32_mount_visible.inc"

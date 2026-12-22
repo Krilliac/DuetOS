@@ -47,7 +47,6 @@ constexpr u64 kRenameNoreplace = 0x1;
 constexpr u64 kRenameExchange = 0x2;
 constexpr u64 kRenameWhiteout = 0x4;
 constexpr i64 kRenameEBUSY = -16; // EBUSY; syscall_internal.h has no shared constant
-constexpr i64 kRenameEXDEV = -18; // EXDEV, likewise
 
 // open(2) access mode (include/uapi/asm-generic/fcntl.h).
 constexpr u32 kOAccmode = 0x3;
@@ -92,6 +91,9 @@ bool CopyMutPath(char (&dst)[256], const char* src)
     return src[i] == '\0';
 }
 
+// GAP: a read-only flag on a RamVol mount entry is ignored, here and in open:
+// the calls change the volume. No boot or shell path mounts RamVol read-only --
+// revisit when one does.
 bool ResolveRamVolForMutation(const core::Process* p, const char* canon, char (&out_abs)[256], bool* out_private_denied)
 {
     out_abs[0] = '\0';
@@ -572,7 +574,7 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
     if (old_rv || new_rv)
     {
         if (!old_rv || !new_rv)
-            return kEINVAL; // cross-device rename
+            return kEXDEV;
         if (old_denied || new_denied)
             return kEACCES;
         if (::duetos::security::CanaryCheck(old_rv_abs, "rename-src"))
@@ -640,7 +642,7 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
     if (old_duet || new_duet)
     {
         if (!old_duet || !new_duet || old_duet_h != new_duet_h || old_duet_gen != new_duet_gen)
-            return kEINVAL;
+            return kEXDEV;
         if (old_duet_ro || new_duet_ro)
             return kEROFS;
         if (::duetos::security::CanaryCheck(old_duet_sub, "rename-src"))
@@ -697,11 +699,11 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
     {
         // Linux compares the mounts before it asks whether they are writable.
         if (!LinuxPathsOnSameMount(p, old_canon, new_canon))
-            return kRenameEXDEV;
+            return kEXDEV;
         return old_v == nullptr ? old_err : new_err;
     }
     if (old_v != new_v)
-        return kEINVAL;
+        return kEXDEV;
     if (fs::fat32::Fat32VolumeIsReadOnly(old_v))
         return kEROFS;
     if (::duetos::security::CanaryCheck(old_leaf, "rename-src"))
@@ -2060,8 +2062,13 @@ i64 DoSymlinkat(u64 target, i64 newdirfd, u64 linkpath)
     u32 duet_handle = 0;
     u32 duet_block_gen = 0;
     char duet_sub[256];
-    if (ResolveDuetFsForMutation(p, link_canon, &duet_handle, duet_sub, nullptr, &duet_block_gen))
+    bool duet_read_only = false;
+    if (ResolveDuetFsForMutation(p, link_canon, &duet_handle, duet_sub, &duet_read_only, &duet_block_gen))
     {
+        if (const i64 rorc =
+                LinuxDuetFsReadOnlyCreateError(duet_handle, duet_sub, duet_read_only, true, duet_block_gen);
+            rorc != 0)
+            return rorc;
         if (::duetos::security::CanaryCheck(duet_sub, "symlink"))
             return kEACCES;
         if (::duetos::security::PersistenceCheck(duet_sub, "symlink"))

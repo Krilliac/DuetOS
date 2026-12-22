@@ -755,6 +755,11 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         return FinishRegularWrite(process, &guard, acquired, written, static_cast<i64>(written));
     }
 
+    // Only a FAT32 descriptor goes on. On any other backing (ext4, NTFS, exFAT)
+    // the volume index and first cluster belong to another volume, and taking
+    // them for FAT32 ones would write into the system disk.
+    if (snapshot.vfs_backing != core::Process::kLinuxFdBackingFat32)
+        return FinishRegularIo(&guard, acquired, kEROFS);
     const auto* volume = fs::fat32::Fat32Volume(snapshot.vfs_volume);
     if (volume == nullptr)
         return FinishRegularIo(&guard, acquired, kEIO);

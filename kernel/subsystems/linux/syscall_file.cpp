@@ -1873,8 +1873,9 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
             const char* leaf = (mapped.backend_path[0] == '/') ? (mapped.backend_path + 1) : mapped.backend_path;
             if (mapped.read_only)
             {
-                const u64 acc = flags & kO_ACCMODE;
-                if (acc == kO_WRONLY || acc == kO_RDWR || (flags & kO_TRUNC) != 0)
+                // Not "O_WRONLY or O_RDWR": write() refuses only O_RDONLY, so
+                // access mode 3 would give a writable descriptor.
+                if ((flags & kO_ACCMODE) != 0 || (flags & kO_TRUNC) != 0)
                     return kEROFS;
                 // The create half of O_CREAT: an existing name opens.
                 u8 sbuf[144];
@@ -1921,11 +1922,12 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 }
                 if ((flags & kO_DIRECTORY) != 0)
                     return kENOTDIR;
+                // write() goes to the node and never sees the mount's flag.
+                if (mapped.read_only && ((flags & kO_ACCMODE) != 0 || (flags & kO_TRUNC) != 0))
+                    return kEROFS;
                 const bool open_canary = ::duetos::security::CanaryMatchesPath(mapped.backend_path);
                 if ((flags & kO_TRUNC) != 0)
                 {
-                    if (mapped.read_only)
-                        return kEROFS;
                     if (open_canary)
                     {
                         ::duetos::security::CanaryTrip(mapped.backend_path, "open-O_TRUNC");
@@ -2005,8 +2007,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
             }
             if ((flags & kO_DIRECTORY) != 0)
                 return kENOTDIR;
-            const u64 acc = flags & kO_ACCMODE;
-            if (acc == kO_WRONLY || acc == kO_RDWR || (flags & kO_TRUNC) != 0)
+            if ((flags & kO_ACCMODE) != 0 || (flags & kO_TRUNC) != 0)
                 return kEROFS;
             core::Process::LinuxFd payload{};
             payload.state = 2;
@@ -2318,7 +2319,6 @@ constexpr u64 kValidOpenFlags = 0x7FFFC3;
 constexpr u64 kO_TMPFILE_BIT = 0x400000; // __O_TMPFILE
 constexpr u64 kSIallugo = 07777;
 constexpr i64 kE2BIG = -7;
-constexpr i64 kEXDEV = -18;
 constexpr u32 kOpenat2MaxSymlinkHops = 8; // the VFS resolver's own hop bound
 
 // The directory a relative openat2 path starts from: the dirfd's recorded

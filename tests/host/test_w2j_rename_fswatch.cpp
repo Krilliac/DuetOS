@@ -607,7 +607,6 @@ namespace
 [[maybe_unused]] constexpr u64 kRenameExchange = 0x2;
 [[maybe_unused]] constexpr u64 kRenameWhiteout = 0x4;
 [[maybe_unused]] constexpr i64 kRenameEBUSY = -16;
-[[maybe_unused]] constexpr i64 kRenameEXDEV = -18;
 // ...and its open(2) access-mode constants (DoFtruncate).
 [[maybe_unused]] constexpr u32 kOAccmode = 0x3;
 [[maybe_unused]] constexpr u32 kORdonly = 0x0;

@@ -351,15 +351,20 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   fallback only for a path no visible mount covers, which is how `/HELLO.TXT`,
   `/fat/...` and `/lib64/...` reach the system disk. `unlink`, `rmdir`,
   `mkdir`, `rename` and `truncate` on a backend without a Linux write arm
-  answer `-EROFS` (ext4, NTFS, exFAT and every read-only mount) or
-  `-EOPNOTSUPP` (a writable SMB2 / NFS share); `mkdir` of an existing name is
-  `-EEXIST` and `truncate` of a missing one `-ENOENT` first; a rename between
-  such a mount and anywhere else is `-EXDEV`. A mount whose backing went away
+  answer `-EROFS` (ext4, NTFS, exFAT) or `-EOPNOTSUPP` (a writable SMB2 / NFS
+  share); a FAT32, DuetFS or network mount with the read-only flag is
+  `-EROFS`, for `open` with any access mode but `O_RDONLY` too, and for
+  `symlink` on DuetFS. `mkdir` of an existing name is `-EEXIST` and `truncate`
+  of a missing one `-ENOENT` first; a rename between two different mounts is
+  `-EXDEV`. `write` on a descriptor of a tier without a write arm is `-EROFS`
+  whatever its access mode. GAP: a read-only flag on a RamVol mount is ignored
+  (no boot or shell path sets one). A mount whose backing went away
   answers `-EIO`. `chmod` / `chown` / `utimensat` on a share are `-EROFS`.
   Shares can be listed and `stat`ed (`st_dev` 11 SMB2, 12 NFS; `st_ino` is a
   hash of the path). GAP: opening a regular file on a share is `-EOPNOTSUPP`
   until Linux fds get a network backing.
-  Host tests: `test_linux_mount_gate_rofs`, `test_w3u_bd_ramvol_wiring`.
+  Host tests: `test_linux_mount_gate_rofs`, `test_w3u_bd_ramvol_wiring`,
+  `test_linux_file_io_w3ubc`.
 - **cgroup v2 controllers, RT priority ordering & per-thread signal masks (L11)** —
   - `pids.max` counts tasks: a `CLONE_THREAD` thread is admitted like a fork child (`LinuxCgroupReserveThreadCharge` before `SchedCreateUserPrepared`, the tid bound to its ledger row in the private-Task initializer, released by `LinuxSchedOnTaskExit`, rolled back by `LinuxCgroupCancelThreadCharge` when creation fails, refusals counted in `pids.events`). All `g_thread_charges` mutations funnel through `SetThreadChargeRowLocked` maintaining an atomic `g_bound_thread_charges` count so `LinuxCgroupOnTaskExit` returns lock-free when no thread charge is bound. Process detach and `cgroup.procs` migration move the process together with every charged thread (`CgroupPidEntry::extra_tasks`). `getdents64` on a cgroup directory lists `memory.events`, `pids.events` and `io.max` alongside the 12 core control files.
   - `memory.max` / `memory.high` are enforced on `brk`, `mmap`, `mremap`, `munmap`, and `execve` teardown (`syscall_mm.cpp`, `syscall.cpp`): over-limit allocations fail `-ENOMEM` (`memory.events` `max`), `memory.high` sets pressure (`memory.events` `high`), and every operation reconciles against observed `mm::AddressSpaceUserPageCount(p->as)` deltas so unmapping holes or borrowed frames never drains `memory.current`.
