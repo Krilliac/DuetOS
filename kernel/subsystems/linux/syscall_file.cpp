@@ -1745,6 +1745,24 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
             bool is_dir = false;
             bool sealed = false;
             bool exists = fs::RamVolStatWithNode(mapped.backend_path, &sz, &is_dir, &sealed, &ram_node_id);
+            // Hold the file from here until the descriptor has its own
+            // reference (LinuxFdPrepare). Unlinked since the stat: no such file.
+            struct NodeHold
+            {
+                u64 id = 0;
+                bool Take(u64 node)
+                {
+                    id = fs::RamVolNodeAcquireById(node) ? node : 0;
+                    return id != 0;
+                }
+                ~NodeHold()
+                {
+                    if (id != 0)
+                        fs::RamVolNodeRelease(id);
+                }
+            } hold;
+            if (exists && ram_node_id != 0 && !hold.Take(ram_node_id))
+                exists = false;
             if (!exists)
             {
                 if ((flags & kO_CREAT) == 0)
@@ -1781,6 +1799,8 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 sz = 0;
                 is_dir = false;
                 sealed = false;
+                if (!hold.Take(ram_node_id))
+                    return kENOENT; // created, and unlinked by another task already
                 LinuxFileTimesNoteCreate(p, canon, LinuxNowFiletime());
                 fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(mapped.backend), mapped.handle},
                                            mapped.backend_path, fs::FsWatchMask::kCreate);

@@ -6262,14 +6262,26 @@ bool LinuxFdPrepare(LinuxFdPrepared* prepared, const Process::LinuxFd& payload, 
          (owned_kfile->type != ::duetos::ipc::KObjectType::File || ::duetos::ipc::KObjectRefcount(owned_kfile) == 0)))
         return false;
 
+    // An open /tmp file outlives its name: the description holds the node.
+    const u64 ram_node = linux_ofd::RamNodeToHold(payload);
+    if (ram_node != 0 && !fs::RamVolNodeAcquireById(ram_node))
+        return false;
     u16 ofd = 0;
     if (payload.state != 1)
     {
-        sync::SpinLockGuard guard(g_ofd_lock);
-        ofd = OfdAllocLocked(payload.offset, status_flags, payload.flags, payload.first_cluster, payload.size,
-                             payload.vfs_object, payload.vfs_generation, linux_ofd::Fat32VolumeTag(payload));
+        {
+            sync::SpinLockGuard guard(g_ofd_lock);
+            ofd = OfdAllocLocked(payload.offset, status_flags, payload.flags, payload.first_cluster, payload.size,
+                                 payload.vfs_object, payload.vfs_generation, linux_ofd::Fat32VolumeTag(payload));
+            if (ofd != 0)
+                g_ofd_pool[ofd - 1].ram_node_ref = ram_node;
+        }
         if (ofd == 0)
+        {
+            if (ram_node != 0)
+                fs::RamVolNodeRelease(ram_node);
             return false;
+        }
     }
 
     prepared->snapshot = payload;

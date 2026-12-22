@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fs/fat32.h"
+#include "fs/tmpfs.h"
 #include "log/klog.h"
 #include "proc/process.h"
 #include "sched/sched.h"
@@ -24,10 +25,15 @@
  * SCM_RIGHTS transfer, an in-flight I/O receipt outliving its fd -- ends in
  * that funnel.
  *
+ * RamVol holders: a description of a /tmp or /run file owns one reference on
+ * its node (ram_node_ref), taken by LinuxFdPrepare and released by the same
+ * funnel, so an unlinked file lives until its last close.
+ *
  * OWNERSHIP / THREADING: the pool is kernel-wide, serialized by one leaf
  * spinlock (`*Locked` functions require it held). OfdReleaseAndReap takes
  * the lock itself and runs the reap after dropping it; its caller must hold
- * no spinlock (the reap takes the FAT32 volume mutex and may do I/O). No
+ * no spinlock (the reap takes the FAT32 volume mutex and may do I/O; the
+ * RamVol release takes the RamVol lock and may free the file's frames). No
  * allocation anywhere.
  */
 
@@ -59,6 +65,10 @@ struct OpenFileDescription
     // description never changes backing or volume.
     u32 fat32_volume_tag;
     u32 _fat32_pad;
+    // RamVol node this description keeps alive (one RamVolNodeAcquireById
+    // reference, owned by the slot), 0 for every other backing. Set right
+    // after allocation, dropped by the release funnel.
+    u64 ram_node_ref;
     // Sleepable I/O/position serialization. Never acquire while holding
     // g_ofd_lock or a Process fd spinlock. A retained receipt pins this OFD
     // while a caller sleeps on or holds the mutex.
@@ -71,6 +81,12 @@ inline u32 Fat32VolumeTag(const Process::LinuxFd& fd)
     if (fd.state != 2 || fd.vfs_backing != Process::kLinuxFdBackingFat32)
         return 0;
     return fd.vfs_volume + 1U;
+}
+
+/// RamVol node a description opened from descriptor payload `fd` must hold.
+inline u64 RamNodeToHold(const Process::LinuxFd& fd)
+{
+    return (fd.state == 2 && fd.vfs_backing == Process::kLinuxFdBackingRamVol) ? fd.vfs_object : 0;
 }
 
 /// Allocate a fresh description with refcount 1. Returns the 1-based pool
@@ -93,6 +109,7 @@ inline u16 OfdAllocLocked(OpenFileDescription* pool, u32 cap, u64 offset, u32 st
             pool[i].vfs_generation = vfs_generation;
             pool[i].lock_gen = lock_gen;
             pool[i].fat32_volume_tag = fat32_volume_tag;
+            pool[i].ram_node_ref = 0;
             return static_cast<u16>(i + 1);
         }
     }
@@ -114,12 +131,16 @@ inline bool OfdRetainLocked(OpenFileDescription* pool, u32 cap, u16 ofd)
 /// Drop one reference; frees (refcount -> 0) the description on the last
 /// close. `ofd` is 1-based; 0 is a no-op. Returns the freed description's
 /// FAT32 tag (0 when it was not the last reference or not a FAT32 file) and
-/// optionally outputs its `lock_gen` incarnation id for flock(2) release.
-/// Caller holds the pool lock.
-inline u32 OfdReleaseLockedWithLockKey(OpenFileDescription* pool, u32 cap, u16 ofd, u64* out_lock_gen)
+/// optionally outputs its `lock_gen` incarnation id for flock(2) release and
+/// the RamVol node reference it held, which the caller must now release (after
+/// dropping the pool lock). Caller holds the pool lock.
+inline u32 OfdReleaseLockedWithLockKey(OpenFileDescription* pool, u32 cap, u16 ofd, u64* out_lock_gen,
+                                       u64* out_ram_node)
 {
     if (out_lock_gen != nullptr)
         *out_lock_gen = 0;
+    if (out_ram_node != nullptr)
+        *out_ram_node = 0;
     if (ofd == 0 || ofd > cap)
         return 0;
     OpenFileDescription& d = pool[ofd - 1];
@@ -135,6 +156,8 @@ inline u32 OfdReleaseLockedWithLockKey(OpenFileDescription* pool, u32 cap, u16 o
     const u32 tag = d.fat32_volume_tag;
     if (out_lock_gen != nullptr)
         *out_lock_gen = d.lock_gen;
+    if (out_ram_node != nullptr)
+        *out_ram_node = d.ram_node_ref;
     d.offset = 0;
     d.status_flags = 0;
     d.regular_flags = 0;
@@ -144,12 +167,8 @@ inline u32 OfdReleaseLockedWithLockKey(OpenFileDescription* pool, u32 cap, u16 o
     d.vfs_generation = 0;
     d.lock_gen = 0;
     d.fat32_volume_tag = 0;
+    d.ram_node_ref = 0;
     return tag;
-}
-
-inline u32 OfdReleaseLocked(OpenFileDescription* pool, u32 cap, u16 ofd)
-{
-    return OfdReleaseLockedWithLockKey(pool, cap, ofd, nullptr);
 }
 
 /// FAT32 holder probe body: does a live FAT32 description carry the file
@@ -172,8 +191,9 @@ inline bool OfdReferencesFat32IdentityLocked(const OpenFileDescription* pool, u3
 using OfdFinalReleaseFn = void (*)(u64 lock_key);
 
 /// Release funnel: drop one reference under `lock`; if it was the last one,
-/// invoke `on_final_release(lock_gen)` (for advisory flock release) and reap
-/// any FAT32 volume after dropping `lock`. Caller holds no spinlock.
+/// invoke `on_final_release(lock_gen)` (for advisory flock release), reap any
+/// FAT32 volume and release any RamVol node after dropping `lock`. Caller holds
+/// no spinlock.
 inline void OfdReleaseAndReap(OpenFileDescription* pool, u32 cap, sync::SpinLock& lock, u16 ofd,
                               OfdFinalReleaseFn on_final_release = nullptr)
 {
@@ -181,14 +201,17 @@ inline void OfdReleaseAndReap(OpenFileDescription* pool, u32 cap, sync::SpinLock
         return;
     u32 fat32_tag = 0;
     u64 lock_gen = 0;
+    u64 ram_node = 0;
     {
         sync::SpinLockGuard guard(lock);
-        fat32_tag = OfdReleaseLockedWithLockKey(pool, cap, ofd, &lock_gen);
+        fat32_tag = OfdReleaseLockedWithLockKey(pool, cap, ofd, &lock_gen, &ram_node);
     }
     if (lock_gen != 0 && on_final_release != nullptr)
         on_final_release(lock_gen);
     if (fat32_tag != 0)
         fs::fat32::Fat32ReapUnreferenced(fs::fat32::Fat32Volume(fat32_tag - 1U));
+    if (ram_node != 0)
+        fs::RamVolNodeRelease(ram_node);
 }
 
 } // namespace duetos::core::linux_ofd

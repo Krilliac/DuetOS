@@ -345,7 +345,15 @@ u64 RamVolNodeIdOf(const char* path);
 /// page-cache context and drops it in the context's destroy callback.
 u64 RamVolNodeAcquire(const char* path);
 
-/// Drop a RamVolNodeAcquire reference; the last one frees an orphan.
+/// The same reference on the regular file with node id `node_id`, wherever it
+/// is now (renamed, or an orphan something else still holds). False when the
+/// id is retired: no reference is taken. A Linux open file description holds
+/// one for its whole life, so a file unlinked while open keeps its data until
+/// the last close (POSIX), and a mapping of the descriptor maps its file.
+bool RamVolNodeAcquireById(u64 node_id);
+
+/// Drop a RamVolNodeAcquire / RamVolNodeAcquireById reference; the last one
+/// frees an orphan.
 void RamVolNodeRelease(u64 node_id);
 
 /// errno-style results of the node-addressed I/O below.

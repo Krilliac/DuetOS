@@ -240,6 +240,11 @@ namespace duetos::core
 void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
 } // namespace duetos::core
 
+namespace duetos::fs
+{
+void RamVolNodeRelease(u64) {} // no RamVol file here: ram_node_ref stays 0
+} // namespace duetos::fs
+
 namespace duetos::fs::fat32
 {
 const Volume* Fat32Volume(u32)

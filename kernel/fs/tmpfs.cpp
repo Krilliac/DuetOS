@@ -743,8 +743,8 @@ struct RamNode
     char* symlink_target; // KMalloc'd NUL-terminated target (Symlink only)
     u64 id;               // never-reused node id (RamVolNodeIdOf); set at creation, kept across rename
     RamNode* id_next;     // next node in the same g_ram_id_index bucket
-    u32 map_refs;         // page-cache mappings holding the id (RamVolNodeAcquire / Release)
-    bool orphan;          // unlinked while mapped: out of the tree, data kept until the last release
+    u32 map_refs;         // mappings and open descriptions holding the id (RamVolNodeAcquire* / Release)
+    bool orphan;          // unlinked while held: out of the tree, data kept until the last release
     u16 mode;             // permission bits (07777 mask); RamVolChmod / RamVolMode
     u32 child_count;      // immediate children count (Dir only)
     u64 charged_bytes;    // node (+ symlink target) quota bytes charged to g_ram_used_bytes
@@ -1141,8 +1141,8 @@ void RamDestroyNodeLocked(RamNode* n)
 }
 
 // A node left the namespace (unlink, or replaced by a rename; g_ram_lock
-// held, already detached from its parent). POSIX: while a mapping still
-// holds it, its data stays reachable through that mapping -- keep it as an
+// held, already detached from its parent). POSIX: while a mapping or an open
+// descriptor still holds it, its data stays reachable through it -- keep it as an
 // orphan (frames still charged to the quota) until the last
 // RamVolNodeRelease; otherwise free it now.
 void RamDropNodeLocked(RamNode* n)
@@ -1457,6 +1457,18 @@ u64 RamVolNodeAcquire(const char* path)
     }
     ++n->map_refs;
     return n->id;
+}
+
+bool RamVolNodeAcquireById(u64 node_id)
+{
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    RamNode* n = RamResolveNode(node_id);
+    if (n == nullptr || n->map_refs == ~u32{0})
+    {
+        return false;
+    }
+    ++n->map_refs;
+    return true;
 }
 
 void RamVolNodeRelease(u64 node_id)

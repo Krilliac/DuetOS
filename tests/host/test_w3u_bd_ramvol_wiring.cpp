@@ -93,6 +93,7 @@ int g_excl_calls = 0;
 int g_non_excl_create_calls = 0;
 int g_ramvol_stat_calls = 0;
 int g_ramvol_node_id_of_calls = 0;
+int g_ramvol_node_refs = 0; // back to 0 after every open(): no reference leaks
 int g_ramvol_write_calls = 0;
 u64 g_ramvol_write_node_id = 0x4242ull;
 // DuetFS-only paths the extracted functions can reach (LinuxDuetFsOpenCreate,
@@ -255,6 +256,18 @@ u64 RamVolNodeIdOf(const char*)
 bool RamVolUnlink(const char*)
 {
     return true;
+}
+
+// open() holds the node until the descriptor has its own reference.
+bool RamVolNodeAcquireById(u64)
+{
+    ++g_ramvol_node_refs;
+    return true;
+}
+
+void RamVolNodeRelease(u64)
+{
+    --g_ramvol_node_refs;
 }
 
 i64 RamVolWrite(const char*, u64, const void*, u64 len, u64* node_out)
@@ -997,5 +1010,6 @@ int main()
     TestWin32CreateUsesRamVolCreateExclusive();
     TestLinuxOpenDuetFsTruncateReadOnlyErrnos();
     EXPECT_EQ(g_unexpected_duetfs_calls, 0);
+    EXPECT_EQ(g_ramvol_node_refs, 0);
     return duetos_host_test::finish_main("w3u_bd_ramvol_wiring");
 }

@@ -1358,9 +1358,23 @@ void TestB10NodePinnedRamVolFds()
     EXPECT_EQ(sz_a, 8ull);
     EXPECT_EQ(sz_b, 6ull);
 
-    // Unlink + recreate: old fd must fail closed (-ENOENT) without touching THIRD.
+    // Unlink + recreate while open: the fd keeps its file (POSIX) and never
+    // touches THIRD. The reference is the one LinuxFdPrepare takes (faked here;
+    // the real one is under test in linux_open_unlinked_tmp).
+    const u64 node = g_fds[fd].vfs_object;
+    EXPECT_TRUE(fs::RamVolNodeAcquireById(node));
     EXPECT_TRUE(fs::RamVolUnlink("/tmp/b10_b"));
     EXPECT_EQ(fs::RamVolWrite("/tmp/b10_b", 0, "THIRD", 5), 5);
+    EXPECT_EQ(PwriteFd(fd, "Q", 1, 0), 1);
+    EXPECT_EQ(ReadFd(fd, fd_buf, 16, 0), 6);
+    EXPECT_EQ(fd_buf[0], 'Q');
+    EXPECT_EQ(DoFtruncate(fd, 2), 0);
+    EXPECT_TRUE(LinuxFillStatFromSnapshot(&g_proc, g_fds[fd], st));
+    std::memcpy(&st_size, st + 48, 8);
+    EXPECT_EQ(st_size, 2ull);
+
+    // The last reference gone: the id is retired and every call fails closed.
+    fs::RamVolNodeRelease(node);
     EXPECT_EQ(ReadFd(fd, fd_buf, 16, 0), kENOENT);
     EXPECT_EQ(PwriteFd(fd, "ZZ", 2, 0), kENOENT);
     EXPECT_EQ(DoFtruncate(fd, 1), kENOENT);
