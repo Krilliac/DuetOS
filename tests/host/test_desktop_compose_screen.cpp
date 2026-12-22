@@ -8,7 +8,9 @@
 //   1. Text mode and the prompt leave nothing behind when the desktop returns.
 //   2. While the prompt is up nothing covers it: not a compose that was already
 //      running when it opened, not a direct painter, not a mode change.
-//   3. An image is allowed only if its prompt was on the screen: not while the
+//   3. While the prompt is up no pointer device reaches the desktop, also not
+//      later, whichever task the prompt runs on.
+//   4. An image is allowed only if its prompt was on the screen: not while the
 //      display is dark, not in the second after it woke up, and not after a
 //      driver lost the pixels.
 #include "desktop_compose_fixture.h"
@@ -635,6 +637,167 @@ void NameIsBounded()
     EXPECT_EQ(shown(std::string(5000, 'n').c_str()).size(), 61u);
 }
 
+using duetos::drivers::input::InputSource;
+using duetos::drivers::input::MousePacket;
+constexpr u8 kLeft = duetos::drivers::input::kMouseButtonLeft;
+constexpr u8 kRight = duetos::drivers::input::kMouseButtonRight;
+
+void Pointer(u8 buttons, InputSource source = InputSource::Local, int dx = 0, int dz = 0, bool absolute = false)
+{
+    MousePacket p{};
+    p.buttons = buttons;
+    p.source = source;
+    p.dx = dx;
+    p.dz = dz;
+    p.absolute = absolute;
+    p.abs_x = absolute ? 30000 : 0;
+    duetos::drivers::input::MouseInjectPacket(p);
+}
+// What the mouse reader gets.
+std::vector<MousePacket> Read()
+{
+    std::vector<MousePacket> got;
+    MousePacket p{};
+    while (duetos::drivers::input::Ps2MouseTryReadPacket(&p))
+        got.push_back(p);
+    return got;
+}
+bool IsOnlyARelease(const std::vector<MousePacket>& got, InputSource source)
+{
+    return got.size() == 1 && got[0].buttons == 0 && got[0].source == source && got[0].dx == 0 && got[0].dy == 0 &&
+           got[0].dz == 0 && !got[0].absolute;
+}
+
+// A window is dragged when the prompt opens. `reader_runs`: the prompt is on
+// another task than the mouse reader. If not (a double click in Files starts
+// the program), the packets wait in the queue until the prompt is over.
+void PointerDoesNotReachTheDesktop(bool reader_runs)
+{
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    Composes(2);
+    Pointer(kLeft);
+    EXPECT_EQ(Read().size(), size_t(1));
+    static bool running;
+    static size_t seen;
+    running = reader_runs;
+    seen = 0;
+    g_on_tick = [](u64 t)
+    {
+        switch (t)
+        {
+        case 50:
+            Pointer(kLeft, InputSource::Local, 40); // the drag
+            break;
+        case 60:
+            Pointer(0); // let go
+            break;
+        case 70:
+            Pointer(kLeft, InputSource::Local, 5); // a click
+            Pointer(0);
+            break;
+        case 80:
+            Pointer(0, InputSource::Local, 0, 3); // the wheel
+            break;
+        case 90:
+            Pointer(kLeft, InputSource::Local, 0, 0, true); // tablet, touch screen
+            Pointer(0, InputSource::Local, 0, 0, true);
+            break;
+        case 100:
+            Pointer(kRight, InputSource::Remote, 5); // a remote desktop client
+            Pointer(0, InputSource::Remote);
+            break;
+        case 110:
+            // Another image is refused while this prompt is up. It ends nothing.
+            EXPECT_TRUE(RunPrompt("second.exe", 0) == PromptChoice::Deny);
+            Pointer(kRight);
+            Pointer(0);
+            break;
+        default:
+            break;
+        }
+        if (running)
+            seen += Read().size();
+    };
+    (void)RunPrompt("evil.exe", 300);
+    g_on_tick = nullptr;
+    const std::vector<MousePacket> after = Read();
+    std::printf("pointer, reader %s: %zu packets reached the desktop during the prompt, %zu after it\n",
+                reader_runs ? "on another task" : "runs the prompt", seen, after.size());
+    EXPECT_EQ(seen, size_t(0));
+    // The desktop learns that the button is up, or the window sticks to the pointer.
+    EXPECT_TRUE(IsOnlyARelease(after, InputSource::Local));
+    Pointer(kLeft);
+    const std::vector<MousePacket> next = Read();
+    EXPECT_TRUE(next.size() == 1 && next[0].buttons == kLeft);
+    Pointer(0);
+    (void)Read();
+    ResetInput();
+}
+
+void ButtonsHeldAcrossThePrompt()
+{
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    Composes(2);
+    // Pressed on the prompt and still down when it closes: not a press on
+    // what lies below. The next press is.
+    g_on_tick = [](u64 t)
+    {
+        if (t == 200)
+            Pointer(kLeft);
+    };
+    (void)RunPrompt("evil.exe", 300);
+    EXPECT_TRUE(Read().empty());
+    Pointer(kLeft, InputSource::Local, 7);
+    std::vector<MousePacket> got = Read();
+    EXPECT_TRUE(got.size() == 1 && got[0].buttons == 0 && got[0].dx == 7);
+    Pointer(static_cast<u8>(kLeft | kRight));
+    got = Read();
+    EXPECT_TRUE(got.size() == 1 && got[0].buttons == kRight);
+    Pointer(0);
+    Pointer(kLeft);
+    got = Read();
+    EXPECT_TRUE(got.size() == 2 && got[0].buttons == 0 && got[1].buttons == kLeft);
+
+    // Held from before to after: the drag goes on.
+    ResetInput();
+    g_on_tick = [](u64 t)
+    {
+        if (t == 200)
+            Pointer(kLeft, InputSource::Local, 9);
+    };
+    (void)RunPrompt("evil.exe", 300);
+    EXPECT_TRUE(Read().empty());
+    Pointer(kLeft, InputSource::Local, 7);
+    got = Read();
+    EXPECT_TRUE(got.size() == 1 && got[0].buttons == kLeft && got[0].dx == 7);
+
+    // Let go and pressed again on the prompt: that press is the prompt's. The
+    // other line has buttons of its own.
+    ResetInput();
+    Pointer(kRight, InputSource::Remote);
+    (void)Read();
+    g_on_tick = [](u64 t)
+    {
+        if (t == 200)
+        {
+            Pointer(0, InputSource::Remote);
+            Pointer(kRight, InputSource::Remote);
+        }
+    };
+    (void)RunPrompt("evil.exe", 300);
+    EXPECT_TRUE(IsOnlyARelease(Read(), InputSource::Remote));
+    Pointer(kLeft, InputSource::Local, 1);
+    Pointer(kRight, InputSource::Remote, 1);
+    got = Read();
+    EXPECT_TRUE(got.size() == 2 && got[0].buttons == kLeft && got[1].buttons == 0);
+    Pointer(0);
+    Pointer(0, InputSource::Remote);
+    (void)Read();
+    ResetInput();
+}
+
 void AnswerCountsOnlyWhenShown()
 {
     // Shown: 'y', Enter allows.
@@ -810,6 +973,9 @@ int main()
     }
     LongNameStaysInside();
     NameIsBounded();
+    PointerDoesNotReachTheDesktop(true);
+    PointerDoesNotReachTheDesktop(false);
+    ButtonsHeldAcrossThePrompt();
     AnswerCountsOnlyWhenShown();
     LoginGateEndsThePrompt();
     LoginGateRemovesALeftoverPrompt();

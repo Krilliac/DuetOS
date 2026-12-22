@@ -10,12 +10,15 @@
 #include "drivers/gpu/dpms.h"
 #include "drivers/input/hid_console.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/input/ps2mouse.h"
 #include "security/auth.h"
 #include "security/guard.h"
 #include "security/guard_boot_policy.h"
 #include "security/guard_prompt_screen.h"
 #include "security/login.h"
+#include "sync/spinlock.h"
 #include "time/tick.h"
+#include "util/saturating.h"
 
 #include <atomic>
 #include <mutex>
@@ -64,6 +67,35 @@ u64 TimerTicks()
     return t;
 }
 } // namespace duetos::arch
+
+namespace duetos::core
+{
+void InputActivityStamp() {}
+} // namespace duetos::core
+namespace duetos::sched
+{
+struct WaitQueue
+{
+    int unused = 0;
+};
+void WaitQueueWakeOne(WaitQueue*) {}
+} // namespace duetos::sched
+
+// The shipped queue between every pointer device and the mouse reader.
+namespace duetos::drivers::input
+{
+namespace
+{
+#include "dcf_mouse_ring.inc"
+constinit duetos::sched::WaitQueue g_readers{};
+u64 g_packets_decoded = 0;
+u64 g_bytes_dropped = 0;
+#include "dcf_mouse_push.inc"
+void WarnRingFullOnce() {}
+} // namespace
+#include "dcf_mouse_inject.inc"
+#include "dcf_mouse_try_read.inc"
+} // namespace duetos::drivers::input
 
 namespace duetos::drivers::input
 {

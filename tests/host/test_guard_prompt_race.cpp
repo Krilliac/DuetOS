@@ -27,6 +27,13 @@ void Ui()
     for (u32 t = 0; !g_stop; ++t)
     {
         CompositorLock();
+        // A pointer device: its queue is captured and released with each prompt.
+        duetos::drivers::input::MousePacket p{};
+        p.buttons = static_cast<u8>((t >> 3) & 1);
+        duetos::drivers::input::MouseInjectPacket(p);
+        while (duetos::drivers::input::Ps2MouseTryReadPacket(&p))
+        {
+        }
         CursorMove((t & 64) ? -900 : 900, (t & 64) ? -700 : 700); // the mouse reader
         const DamageRect d = FramebufferReadDamage();
         const auto info = FramebufferGet();
