@@ -49,7 +49,6 @@
 #include "sched/sched.h"
 #include "security/driver_domain.h"
 #include "sync/spinlock.h"
-#include "time/tick.h"
 
 namespace duetos::drivers::net
 {
