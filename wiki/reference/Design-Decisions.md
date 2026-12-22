@@ -19186,3 +19186,27 @@ Rejected:
 
 Rejected:
 - Moving the whole ring by the offset and filling only the gap: the ring would then start weaker on the far side and the walk outward from the object would not start at the inner strength on all four sides, which is the property `tests/host/test_shadow_no_gap.cpp` pins.
+
+### HTTP client framing and socket timeouts (2026-12-21, a-win32-net DP-03)
+
+- `winhttp.dll` and `wininet.dll` share one response-head parser and body decoder
+  (`userland/libs/common/duet_http_framing.h`). A connection that ends before the declared
+  `Content-Length` or the last chunk is an error, never a short success.
+- `SO_RCVTIMEO` / `SO_SNDTIMEO` are socket-layer state (`SocketSetRecvTimeout` / `SocketSetSendTimeout`),
+  set through `kSockOpSetOpt` in milliseconds; an expired wait returns `-ETIMEDOUT`. Connect and resolve
+  keep their fixed kernel limits.
+- WinINet starts with 30 s send and receive timeouts, the value WinHTTP documents.
+- A timeout value is a DWORD (`kernel/net/socket_timeout.h`): 0 and `0xFFFFFFFF` mean none, and
+  `getsockopt` reports at most `0xFFFFF000` so a PE32 caller cannot read it as `-errno`.
+- A WinHTTP / WinINet call that finds, on return from `recv`, that another thread closed its handle fails
+  with `ERROR_*_OPERATION_CANCELLED` (a per-slot generation count). The check covers the `recv` return path
+  only, so it narrows the cross-thread close race and does not close it. The kernel has already copied any
+  received bytes into slot memory when the check runs (a reused slot can receive them), a close between
+  the check and the slot writes goes unseen, and failed connects and sends have no check: they close the
+  slot's current socket and store a sticky error in it. These stay open until slots are reference counted.
+
+Rejected:
+- Per-DLL framing code: WinINet's chunk decoder and WinHTTP's single-read header scan had already drifted apart.
+- A user-mode poll loop for timeouts: it would leave `ws2_32` callers, which share the kernel socket, unbounded.
+- Infinite WinINet defaults: a silent server would hang every program that sets no timeout.
+- Reading a timeout value as signed: it refused `INFINITE`.

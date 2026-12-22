@@ -38,6 +38,11 @@ void __cdecl mainCRTStartup(void)
         SmokeOut("[network2_smoke] inet_addr             = ");
         SmokeExpect(ip != INADDR_NONE, "PASS\r\n", "FAIL\r\n");
     }
+    {
+        /* A typed address must go on the wire in network byte order. */
+        SmokeOut("[network2_smoke] inet_addr byte order  = ");
+        SmokeExpect(inet_addr("10.0.2.2") == htonl(0x0A000202U), "PASS\r\n", "FAIL\r\n");
+    }
 
     /* socket + setsockopt + getsockopt. */
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);

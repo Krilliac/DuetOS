@@ -7181,6 +7181,8 @@ host_kernel_function(linux_pipe_try_callsites subsystems/linux/pidfd_splice.cpp 
 # net_loopback_pipe_try links the hosted Rust parser staticlib (defined only off MSVC): Unix/Clang only.
 if(NOT MSVC)
 add_host_test(net_loopback_pipe_try)
+# A lost socket deadline must fail the test, not hang the suite.
+set_tests_properties(net_loopback_pipe_try PROPERTIES TIMEOUT 60)
 target_compile_definitions(test_net_loopback_pipe_try PRIVATE DUETOS_HOST_TEST=1 DUETOS_NET_STUBS_EXTERNAL_PIPES=1)
 target_compile_options(test_net_loopback_pipe_try PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-variable -Wno-unused-parameter)
 target_include_directories(test_net_loopback_pipe_try BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
@@ -10916,7 +10918,7 @@ if(NOT MSVC)
     if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         list(APPEND _dp_win32_c_flags -Wno-builtin-declaration-mismatch)
     endif()
-    foreach(_dpw advapi32 advapi32_32 ntdll_32 winhttp kernel32_32 steam steam_32
+    foreach(_dpw advapi32 advapi32_32 ntdll_32 winhttp wininet kernel32_32 steam steam_32
                  kernel32_sync kernel32_locale kernel32_io kernel32_fs kernel32_core kernel32_mod)
         add_executable(test_dp_win32_${_dpw} test_dp_win32_${_dpw}.c)
         target_compile_options(test_dp_win32_${_dpw} PRIVATE ${_dp_win32_c_flags})
@@ -10943,6 +10945,17 @@ if(NOT MSVC)
     add_executable(test_dp_win32_ucrtbase_32 test_dp_win32_ucrtbase_32.c dp_win32_ucrtbase_32_unit.c)
     target_compile_options(test_dp_win32_ucrtbase_32 PRIVATE ${_dp_win32_c_flags})
     add_test(NAME dp_win32_ucrtbase_32 COMMAND test_dp_win32_ucrtbase_32)
+
+    # DP-02: network byte order, localhost matching and the PE32 Winsock /
+    # IP Helper layouts, on both ws2_32 sources.
+    foreach(_dpn ws2_32_addr ws2_32_32_layout)
+        add_executable(test_dp_${_dpn} test_dp_${_dpn}.c)
+        target_compile_options(test_dp_${_dpn} PRIVATE ${_dp_win32_c_flags})
+        add_test(NAME dp_${_dpn} COMMAND test_dp_${_dpn})
+    endforeach()
+    # DP-03: the handle-allocation cases run threads.
+    target_link_libraries(test_dp_win32_winhttp PRIVATE Threads::Threads)
+    target_link_libraries(test_dp_win32_wininet PRIVATE Threads::Threads)
 endif()
 
 # Wave 9 LG-native-libc (B36/U18 + B39/U16/U17): kernel ProcessExitTimeSnapshot,

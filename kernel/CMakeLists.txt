@@ -1864,6 +1864,9 @@ macro(duetos_stub_dll name base_va exports)
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_capi_hash.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_aes.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h")
+    elseif("${name}" MATCHES "^(winhttp|wininet)$")
+        # HTTP response framing shared by the two clients.
+        list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_http_framing.h")
     elseif("${name}" STREQUAL "bcrypt")
         # MD5 / SHA-1 / SHA-256 cores shared with advapi32.dll; AES shared with the CryptoAPI core.
         list(APPEND _extra_stub_deps

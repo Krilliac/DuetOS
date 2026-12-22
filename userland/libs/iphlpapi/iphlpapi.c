@@ -26,6 +26,12 @@ typedef int BOOL;
 typedef void* HANDLE;
 typedef unsigned short wchar_t16;
 
+#ifdef __cplusplus /* the wave16 host test compiles this TU as C++ */
+#define IPHLP_STATIC_ASSERT static_assert
+#else
+#define IPHLP_STATIC_ASSERT _Static_assert
+#endif
+
 #define NO_ERROR 0u
 #define ERROR_NOT_SUPPORTED 50u
 #define ERROR_INVALID_PARAMETER 87u
@@ -393,25 +399,62 @@ IPHLP_FN void iphlp_sort_routes(DUET_MIB_IPFORWARDROW* rows, uint32_t n)
  * GetAdaptersInfo (IP_ADAPTER_INFO linked list)
  * ------------------------------------------------------------------ */
 
-#define IPHLP_ADAPTER_INFO_SIZE 640u
-
-IPHLP_FN void iphlp_fill_adapter_info(uint8_t* b, const char* name, const char* desc, const uint8_t mac[6],
-                                      uint32_t if_idx, uint32_t if_type, uint32_t dhcp_en, uint32_t ip_be,
-                                      uint32_t mask_be, uint32_t gw_be)
+/* iptypes.h IP_ADDR_STRING / IP_ADAPTER_INFO, x64. */
+typedef struct IPHLP_IP_ADDR_STRING
 {
-    for (size_t i = 0; name[i] && i < 259u; ++i)
-        b[12u + i] = (uint8_t)name[i];
-    for (size_t i = 0; desc[i] && i < 131u; ++i)
-        b[272u + i] = (uint8_t)desc[i];
-    iphlp_wr32(b + 404u, 6u);
-    iphlp_copy(b + 408u, mac, 6u);
-    iphlp_wr32(b + 416u, if_idx);
-    iphlp_wr32(b + 420u, if_type);
-    iphlp_wr32(b + 424u, dhcp_en);
-    iphlp_format_ip(ip_be, (char*)(b + 436u + 8u));
-    iphlp_format_ip(mask_be, (char*)(b + 436u + 8u + 16u));
+    struct IPHLP_IP_ADDR_STRING* Next;
+    char IpAddress[16];
+    char IpMask[16];
+    DWORD Context;
+} IPHLP_IP_ADDR_STRING;
+
+typedef struct IPHLP_ADAPTER_INFO
+{
+    struct IPHLP_ADAPTER_INFO* Next;
+    DWORD ComboIndex;
+    char AdapterName[260];
+    char Description[132];
+    DWORD AddressLength;
+    uint8_t Address[8];
+    DWORD Index;
+    DWORD Type;
+    DWORD DhcpEnabled;
+    IPHLP_IP_ADDR_STRING* CurrentIpAddress;
+    IPHLP_IP_ADDR_STRING IpAddressList;
+    IPHLP_IP_ADDR_STRING GatewayList;
+    IPHLP_IP_ADDR_STRING DhcpServer;
+    BOOL HaveWins;
+    IPHLP_IP_ADDR_STRING PrimaryWinsServer;
+    IPHLP_IP_ADDR_STRING SecondaryWinsServer;
+    int64_t LeaseObtained; /* time_t */
+    int64_t LeaseExpires;
+} IPHLP_ADAPTER_INFO;
+
+IPHLP_STATIC_ASSERT(sizeof(IPHLP_IP_ADDR_STRING) == 48, "x64 IP_ADDR_STRING layout");
+IPHLP_STATIC_ASSERT(offsetof(IPHLP_ADAPTER_INFO, Address) == 408 &&
+                        offsetof(IPHLP_ADAPTER_INFO, IpAddressList) == 440 &&
+                        offsetof(IPHLP_ADAPTER_INFO, GatewayList) == 488 && sizeof(IPHLP_ADAPTER_INFO) == 704,
+                    "x64 IP_ADAPTER_INFO layout");
+
+#define IPHLP_ADAPTER_INFO_SIZE ((ULONG)sizeof(IPHLP_ADAPTER_INFO))
+
+IPHLP_FN void iphlp_fill_adapter_info(IPHLP_ADAPTER_INFO* info, const char* name, const char* desc,
+                                      const uint8_t mac[6], uint32_t if_idx, uint32_t if_type, uint32_t dhcp_en,
+                                      uint32_t ip_be, uint32_t mask_be, uint32_t gw_be)
+{
+    for (size_t i = 0; name[i] && i < sizeof(info->AdapterName) - 1u; ++i)
+        info->AdapterName[i] = name[i];
+    for (size_t i = 0; desc[i] && i < sizeof(info->Description) - 1u; ++i)
+        info->Description[i] = desc[i];
+    info->AddressLength = 6u;
+    iphlp_copy(info->Address, mac, 6u);
+    info->Index = if_idx;
+    info->Type = if_type;
+    info->DhcpEnabled = dhcp_en;
+    iphlp_format_ip(ip_be, info->IpAddressList.IpAddress);
+    iphlp_format_ip(mask_be, info->IpAddressList.IpMask);
     if (gw_be != 0u)
-        iphlp_format_ip(gw_be, (char*)(b + 476u + 8u));
+        iphlp_format_ip(gw_be, info->GatewayList.IpAddress);
 }
 
 __declspec(dllexport) DWORD GetAdaptersInfo(void* adapter_info, ULONG* out_buf_len)
@@ -424,16 +467,16 @@ __declspec(dllexport) DWORD GetAdaptersInfo(void* adapter_info, ULONG* out_buf_l
         *out_buf_len = needed;
         return ERROR_BUFFER_OVERFLOW;
     }
-    uint8_t* base = (uint8_t*)adapter_info;
-    iphlp_zero(base, needed);
+    IPHLP_ADAPTER_INFO* first = (IPHLP_ADAPTER_INFO*)adapter_info;
+    IPHLP_ADAPTER_INFO* second = first + 1;
+    iphlp_zero(first, needed);
     IPHLP_LEASE lease_buf;
     iphlp_read_lease(&lease_buf);
     const IPHLP_LEASE* lease = &lease_buf;
 
-    iphlp_fill_adapter_info(base, "eth0", "DuetOS Ethernet", lease->mac, IPHLP_IF_INDEX_ETH0, IF_TYPE_ETHERNET_CSMACD,
+    iphlp_fill_adapter_info(first, "eth0", "DuetOS Ethernet", lease->mac, IPHLP_IF_INDEX_ETH0, IF_TYPE_ETHERNET_CSMACD,
                             lease->config_source == 2 ? 1u : 0u, lease->ip_be, lease->netmask_be, lease->gateway_be);
-    uint8_t* second = base + IPHLP_ADAPTER_INFO_SIZE;
-    *(void**)base = (void*)second;
+    first->Next = second;
 
     static const uint8_t kLoMac[6] = {0x02u, 0, 0, 0, 0, 0x01u};
     iphlp_fill_adapter_info(second, "Loopback", "DuetOS Loopback", kLoMac, IPHLP_IF_INDEX_LOOPBACK,
@@ -465,11 +508,13 @@ __declspec(dllexport) DWORD GetAdaptersInfo(void* adapter_info, ULONG* out_buf_l
  *   +100 IfType (DWORD)
  *   +104 OperStatus (DWORD)
  *   +108 Ipv6IfIndex (DWORD)
- *   +192 FirstGatewayAddress (ptr)
- *   +200 Luid (uint64_t)
+ *   +208 FirstGatewayAddress (ptr)
+ *   +224 Luid (uint64_t)
  * ------------------------------------------------------------------ */
 
 #define IPHLP_AA_NODE_SIZE 448u
+#define IPHLP_AA_OFF_GATEWAY 208u /* after TransmitLinkSpeed, ReceiveLinkSpeed, FirstWinsServerAddress */
+#define IPHLP_AA_OFF_LUID 224u    /* after Ipv4Metric, Ipv6Metric */
 #define IPHLP_AA_UNICAST_SIZE 64u
 #define IPHLP_AA_ADDR_NODE_SIZE 32u
 #define IPHLP_SOCKADDR_IN_SIZE 16u
@@ -605,7 +650,7 @@ IPHLP_FN void iphlp_build_adapter_addr_chain(IphlpArena* a, ULONG family, const 
             iphlp_wr32(node + 100u, IF_TYPE_ETHERNET_CSMACD);
             iphlp_wr32(node + 104u, lease->valid ? IF_OPER_STATUS_UP : IF_OPER_STATUS_DOWN);
             iphlp_wr32(node + 108u, 0u);
-            iphlp_wr64(node + 200u, iphlp_make_luid(IPHLP_IF_INDEX_ETH0));
+            iphlp_wr64(node + IPHLP_AA_OFF_LUID, iphlp_make_luid(IPHLP_IF_INDEX_ETH0));
         }
         else
         {
@@ -614,7 +659,7 @@ IPHLP_FN void iphlp_build_adapter_addr_chain(IphlpArena* a, ULONG family, const 
             iphlp_wr32(node + 100u, IF_TYPE_SOFTWARE_LOOPBACK);
             iphlp_wr32(node + 104u, IF_OPER_STATUS_UP);
             iphlp_wr32(node + 108u, IPHLP_IF_INDEX_LOOPBACK);
-            iphlp_wr64(node + 200u, iphlp_make_luid(IPHLP_IF_INDEX_LOOPBACK));
+            iphlp_wr64(node + IPHLP_AA_OFF_LUID, iphlp_make_luid(IPHLP_IF_INDEX_LOOPBACK));
         }
 
         /* Unicast list. */
@@ -657,7 +702,7 @@ IPHLP_FN void iphlp_build_adapter_addr_chain(IphlpArena* a, ULONG family, const 
             iphlp_emit_sockaddr_v4(sa_gw, lease->gateway_be);
             *(void**)(gw_n + 16u) = (void*)sa_gw;
             iphlp_wr32(gw_n + 24u, IPHLP_SOCKADDR_IN_SIZE);
-            *(void**)(node + 192u) = (void*)gw_n;
+            *(void**)(node + IPHLP_AA_OFF_GATEWAY) = (void*)gw_n;
         }
     }
 }

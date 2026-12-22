@@ -3697,6 +3697,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 KeepAlive,
                 ReuseAddr,
                 TcpNodelay,
+                Timeout,
             } which = Opt::None;
             if (level == kWinSolSocket && name == 0x0008)
                 which = Opt::KeepAlive;
@@ -3704,11 +3705,19 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 which = Opt::ReuseAddr;
             else if (level == kWinIpprotoTcp && name == 0x0001)
                 which = Opt::TcpNodelay;
-            // GAP: other options (SO_LINGER, SO_RCVTIMEO, SO_RCVBUF, SIO_KEEPALIVE_VALS, ...) are accepted and
+            else if (level == kWinSolSocket &&
+                     (name == ::duetos::net::kSocketOptSndTimeo || name == ::duetos::net::kSocketOptRcvTimeo))
+                which = Opt::Timeout;
+            // GAP: other options (SO_LINGER, SO_RCVBUF, SIO_KEEPALIVE_VALS, ...) are accepted and
             // ignored; get returns 0.
             rv = 0;
             if (which == Opt::None)
                 break;
+            if (which == Opt::Timeout)
+            {
+                rv = ::duetos::net::SocketTimeoutOption(idx, set, name, static_cast<u32>(frame->r8));
+                break;
+            }
             if (set)
             {
                 if (which == Opt::KeepAlive)

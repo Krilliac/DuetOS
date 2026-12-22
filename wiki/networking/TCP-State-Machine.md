@@ -313,9 +313,12 @@ a time.
   `TCP_KEEPCNT` (Linux, accepted and dropped) and Win32
   `SIO_KEEPALIVE_VALS` do not exist; the RFC 1122 defaults below are
   the only values. ws2_32 `setsockopt` / `getsockopt` reach the kernel for
-  `SO_KEEPALIVE`, `SO_REUSEADDR` and `TCP_NODELAY` through `SYS_SOCKET_OP`
-  sub-ops `kSockOpSetOpt` (19) / `kSockOpGetOpt` (20); other options are
-  accepted and ignored.
+  `SO_KEEPALIVE`, `SO_REUSEADDR`, `TCP_NODELAY`, `SO_RCVTIMEO` and
+  `SO_SNDTIMEO` through `SYS_SOCKET_OP` sub-ops `kSockOpSetOpt` (19) /
+  `kSockOpGetOpt` (20); other options are accepted and ignored. The two
+  timeouts are DWORD milliseconds (0 or `0xFFFFFFFF` = none, rounded up to
+  scheduler ticks); a blocking send or recv that outlasts one returns
+  `-ETIMEDOUT`.
 
 ## Sender policy (Nagle + silly-window avoidance)
 
