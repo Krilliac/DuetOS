@@ -502,7 +502,12 @@ static bool StrEq(const JsString* a, const JsString* b, u32& looked)
     }
     if (JsStrIsAscii(a) && JsStrIsAscii(b))
         return false;
-    return CompareStringsUtf16(a, b, &looked) == 0;
+    // The second walk starts over: count the longer of the two.
+    u32 decoded = 0;
+    const bool equal = CompareStringsUtf16(a, b, &decoded) == 0;
+    if (decoded > looked)
+        looked = decoded;
+    return equal;
 }
 
 bool StrictEquals(const JsValue& a, const JsValue& b, u32* looked)

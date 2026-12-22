@@ -331,7 +331,11 @@ inline int CompareStringsUtf16(const JsString* x, const JsString* y, u32* looked
         if (bx >= 0x80u || by >= 0x80u)
             break;
         if (bx != by)
+        {
+            if (looked)
+                *looked = i;
             return bx < by ? -1 : 1;
+        }
         ++i;
     }
     if (looked)
