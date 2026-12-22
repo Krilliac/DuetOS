@@ -414,9 +414,12 @@ void UiTickerTask(void*)
             const bool notify_dirty = notify_active || prev_notify_active;
             prev_notify_active = notify_active;
             // Windows whose content follows the clock ask for their repaint
-            // (WindowSetRepaintPeriod); the tray flyout shows a live uptime.
+            // (WindowSetRepaintPeriod); the tray flyout shows a live uptime,
+            // the network panel link and lease state.
             const bool repaint_due = duetos::drivers::video::WindowRepaintDue(duetos::sched::SchedNowTicks()) ||
-                                     duetos::drivers::video::TrayFlyoutIsOpen();
+                                     duetos::drivers::video::TrayFlyoutIsOpen() ||
+                                     duetos::drivers::video::NetPanelIsOpen() ||
+                                     duetos::i18n::UiNarrationCaptionNeedsCompose();
             if (telemetry_changed || heads_changed || pty_pumped > 0u || repaint_due || notify_dirty)
             {
                 duetos::drivers::video::CursorHide();

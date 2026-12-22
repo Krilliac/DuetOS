@@ -868,7 +868,7 @@ tick; the arithmetic is in `kernel/drivers/video/ui_cadence.h`.
 | Thread | Runs | Drives |
 |---|---|---|
 | `win-timer` | at the earliest deadline of `WindowCadenceNextDue`, at most 1 s apart | `WM_TIMER`, window tweens, quake-console slide, tooltip delay, caret blink, `motion=on` wallpaper |
-| `ui-ticker` | a 1 Hz pass at a fixed phase; 50 ms slices while the Browser is visible | telemetry, log / session flush, health polls, display hot-plug, `BrowserTick`, periodic window repaints, toast expiry |
+| `ui-ticker` | a 1 Hz pass at a fixed phase; 50 ms slices while the Browser is visible | telemetry, log / session flush, health polls, display hot-plug, `BrowserTick`, periodic window repaints, toast expiry, narrator caption |
 
 - **`WM_TIMER`.** `WindowTimerTick(now)` posts when the due tick is
   reached and moves it on by whole periods: no drift from late passes, one
@@ -890,6 +890,11 @@ tick; the arithmetic is in `kernel/drivers/video/ui_cadence.h`.
   Demo). The ui-ticker composes while such a window is visible; there is no
   list of app names.
 - **Toasts** end at a tick deadline, whatever composes in between.
+- **Narrator caption.** `UiNarrationCaptionNeedsCompose` compares the
+  caption that is due now with the one in the last frame. The ui-ticker
+  composes when they differ, so a caption appears and goes within a second
+  of its time and costs at most two composes.
+- **Network panel.** The ui-ticker composes each pass while it is open.
 
 **Files:**
 

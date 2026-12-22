@@ -276,6 +276,12 @@ void UiSetNarratorOutputEnabled(bool enabled);
 /// changes with every post.
 bool UiGetNarrationCaption(char* out, u32 cap, u32* out_seq = nullptr);
 
+/// True iff the last composed frame does not show the caption state of now: a
+/// caption was posted or replaced since, or the one in the frame has ended.
+/// `DesktopCompose` checks the deadline only when it runs, so the ui-ticker
+/// asks this once a second and composes for it.
+[[nodiscard]] bool UiNarrationCaptionNeedsCompose();
+
 /// Drop the current caption now (lock screen, logout: the strip must not
 /// keep showing the previous user's text over the login gate).
 void UiClearNarrationCaption();

@@ -95,6 +95,9 @@ constinit bool g_ime_text_narration_allowed = false;
 constinit char g_caption_text[accessibility::kUtteranceTextCap] = {};
 constinit u64 g_caption_deadline = 0u;
 constinit u32 g_caption_seq = 0u;
+// Sequence number of the caption in the last composed frame, 0 for none. It
+// describes the screen, so UiResetLiveHooks leaves it alone.
+constinit u32 g_caption_composed_seq = 0u;
 #if defined(DUETOS_HOST_TEST)
 constinit u64 g_host_narration_clock = 0u;
 #endif
@@ -1049,6 +1052,14 @@ bool UiNarratorOutputEnabled()
     return g_narrator_output_enabled;
 }
 
+bool UiNarrationCaptionNeedsCompose()
+{
+    const u64 now_ticks = NarrationNowTicks();
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    const bool live = g_narrator_output_enabled && g_caption_text[0] != '\0' && now_ticks < g_caption_deadline;
+    return (live ? g_caption_seq : 0u) != g_caption_composed_seq;
+}
+
 bool UiGetNarrationCaption(char* out, u32 cap, u32* out_seq)
 {
     if (out == nullptr || cap == 0u)
@@ -1126,7 +1137,15 @@ u32 UiNarrationCaptionFitBytes(const char* text, u32 max_cells) noexcept
 bool UiRenderNarrationCaption(u32 fb_w, u32 fb_h, u32 bottom_reserve)
 {
     char text[accessibility::kUtteranceTextCap] = {};
-    if (!UiGetNarrationCaption(text, accessibility::kUtteranceTextCap))
+    u32 seq = 0u;
+    const bool live = UiGetNarrationCaption(text, accessibility::kUtteranceTextCap, &seq);
+    {
+        // Also for a caption that does not fit below: composing again would
+        // not change that.
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        g_caption_composed_seq = live ? seq : 0u;
+    }
+    if (!live)
     {
         return false;
     }
