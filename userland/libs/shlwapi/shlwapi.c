@@ -132,9 +132,11 @@ static long long shlwapi_sys_registry(long long op, long long a1, long long a2, 
 }
 #endif /* !DUETOS_SHLWAPI_HOST_TEST */
 
-/* FILE_ATTRIBUTE_* bits of an existing path, 0 when it names nothing. */
-static DWORD path_attributes(const char* p)
+/* 1 when `p` names something, with its FILE_ATTRIBUTE_* bits in `*attrs`. The
+ * kernel's status decides, not the bits: a file may have none set. */
+static int path_attributes(const char* p, DWORD* attrs)
 {
+    *attrs = 0;
     if (!p)
         return 0;
     char kpath[256];
@@ -152,7 +154,8 @@ static DWORD path_attributes(const char* p)
         info[i] = 0;
     if (shlwapi_sys_query_attributes(kpath, len, info) != 0)
         return 0;
-    return (DWORD)info[48] | ((DWORD)info[49] << 8);
+    *attrs = (DWORD)info[48] | ((DWORD)info[49] << 8);
+    return 1;
 }
 
 /* Narrow a registry key name, which is ASCII in the kernel. Any other unit, or a
@@ -172,7 +175,8 @@ static int narrow_strict(const wchar_t16* src, char* dst, unsigned cap)
 
 __declspec(dllexport) BOOL PathFileExistsA(const char* p)
 {
-    return path_attributes(p) != 0u;
+    DWORD attrs;
+    return path_attributes(p, &attrs);
 }
 
 __declspec(dllexport) char* PathFindExtensionA(const char* p)
@@ -236,9 +240,10 @@ __declspec(dllexport) wchar_t16* PathFindFileNameW(const wchar_t16* p)
 __declspec(dllexport) BOOL PathIsDirectoryW(const wchar_t16* p)
 {
     char ascii[256];
+    DWORD attrs;
     if (!p || Win32WidePathToNarrow(p, ascii, (int)sizeof(ascii)) < 0)
         return 0;
-    return (path_attributes(ascii) & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) != 0u;
+    return path_attributes(ascii, &attrs) && (attrs & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) != 0u;
 }
 
 __declspec(dllexport) BOOL PathRemoveFileSpecW(wchar_t16* p)
