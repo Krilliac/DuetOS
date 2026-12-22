@@ -13997,6 +13997,7 @@ target_sources(test_shell_pkg_tool PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/she
 # g-pkg: Ctrl+C reaches a child that prints nothing.
 add_host_test(shell_child_wait)
 target_compile_definitions(test_shell_child_wait PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "void KillPipelineChildren" shell_kill_children)
 host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "bool DrainPipeToBufferOrConsole" shell_drain_pipe)
 host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "void WaitForPipelineChildren" shell_wait_children)
 host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "i32 ShellDrainAndWaitChild" shell_drain_and_wait)
@@ -14198,7 +14199,7 @@ host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "u32 Toke
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void ExpandStageAlias" spi_expand_alias)
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void FormatShellLastExit" spi_format_exit)
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "u32 SplitPipelineStages" spi_split)
-host_kernel_function_optional(shell_pipeline_interrupt shell/shell_dispatch.cpp "void KillPipelineChildren" spi_kill_children)
+host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void KillPipelineChildren" spi_kill_children)
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "bool DrainPipeToBufferOrConsole" spi_drain)
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void WaitForPipelineChildren" spi_wait)
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void ExecuteMultiAbiPipeline" spi_execute)

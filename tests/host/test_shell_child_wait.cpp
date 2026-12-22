@@ -1,6 +1,6 @@
 // tests/host/test_shell_child_wait.cpp
 //
-// ShellDrainAndWaitChild and the two functions behind it, taken as is from
+// ShellDrainAndWaitChild and the functions behind it, taken as is from
 // kernel/shell/shell_dispatch.cpp, against a scripted child: a Ctrl+C ends a
 // child that prints nothing (a package tool in the middle of a long copy),
 // output arrives in order and without waiting for a clock tick, and the pipe
@@ -159,6 +159,7 @@ namespace duetos::core::shell::internal
 {
 using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
+#include "shell_kill_children.inc"
 #include "shell_drain_pipe.inc"
 #include "shell_wait_children.inc"
 #include "shell_drain_and_wait.inc"

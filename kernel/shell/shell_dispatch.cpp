@@ -948,6 +948,15 @@ bool PipelineHasExternalStage(const char* line)
     }
 }
 
+void KillPipelineChildren(duetos::core::ScopedProcessRef* procs, const u64* pids, u32 proc_count, u32 exit_code)
+{
+    for (u32 i = 0; i < proc_count; ++i)
+    {
+        if (procs[i].Get() != nullptr && pids[i] != 0)
+            (void)duetos::sched::SchedKillByProcess(procs[i].Get(), exit_code);
+    }
+}
+
 bool DrainPipeToBufferOrConsole(u32 pipe_idx, char* dst_buf, u32 dst_cap, u32* out_len, bool echo_console,
                                 duetos::core::ScopedProcessRef* procs, const u64* pids, u32 proc_count,
                                 bool* out_interrupted)
@@ -963,11 +972,7 @@ bool DrainPipeToBufferOrConsole(u32 pipe_idx, char* dst_buf, u32 dst_cap, u32* o
         {
             *out_interrupted = true;
             ConsoleWriteln("^C");
-            for (u32 k = 0; k < proc_count; ++k)
-            {
-                if (procs[k].Get() != nullptr && pids[k] != 0)
-                    (void)duetos::sched::SchedKillByProcess(procs[k].Get(), 130);
-            }
+            KillPipelineChildren(procs, pids, proc_count, 130);
             return false;
         }
 
@@ -1026,24 +1031,14 @@ void WaitForPipelineChildren(duetos::core::ScopedProcessRef* procs, const u64* p
         {
             interrupted = true;
             ConsoleWriteln("^C");
-            for (u32 i = 0; i < proc_count; ++i)
-            {
-                if (procs[i].Get() != nullptr && pids[i] != 0)
-                    (void)duetos::sched::SchedKillByProcess(procs[i].Get(), 130);
-            }
+            KillPipelineChildren(procs, pids, proc_count, 130);
         }
         duetos::sched::SchedSleepTicks(1);
         ++waited;
     }
 
     if (waited >= kMaxWaitTicks)
-    {
-        for (u32 i = 0; i < proc_count; ++i)
-        {
-            if (procs[i].Get() != nullptr && pids[i] != 0)
-                (void)duetos::sched::SchedKillByProcess(procs[i].Get(), 124);
-        }
-    }
+        KillPipelineChildren(procs, pids, proc_count, 124);
 
     if (out_last_exit != nullptr && proc_count > 0)
     {
@@ -1312,6 +1307,16 @@ void ExecuteMultiAbiPipeline(const char* line, u32 chain_index)
                 // Uncaptured, the stage's output would reach the console
                 // (or another capture) and the next stage would get nothing.
                 refuse("SHELL: PIPE CAPTURE BUSY, COMMAND NOT RUN");
+                break;
+            }
+            // As in RunBuiltinPipeStage: Ctrl+C ends the whole pipeline, also
+            // a program further left that still runs.
+            if (ShellStopRequested())
+            {
+                interrupted = true;
+                KillPipelineChildren(stage_procs, stage_pids, spawned_count, 130);
+                ::duetos::ipc::PipeReleaseRead(static_cast<u32>(next_pipe));
+                ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(next_pipe));
                 break;
             }
 
