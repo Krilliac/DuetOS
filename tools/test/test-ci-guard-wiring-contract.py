@@ -93,7 +93,6 @@ MANUAL: dict[str, str] = {
     "native-syscall-dispatch-bijection.py": "run in CI only through test-native-syscall-dispatch-bijection.py (build.yml)",
     "pe-compat-survey.py": "run in CI only through test-pe-compat-survey.py (build.yml)",
     "verify-boot-verdict.py": "called by tools/test/profile-boot-smoke.sh; unit-tested by test-verify-boot-verdict.py (build.yml)",
-    "check-rust-ffi-signatures.py": "library used by check-rust-ffi.py and its test",
     "gen-jpeg-fixtures.py": "fixture generator, output committed",
     "gen-png-fixtures.py": "fixture generator, output committed",
     "gen-rsa4096-vector.py": "vector generator, output committed",
