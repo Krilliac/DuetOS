@@ -2179,8 +2179,8 @@ void KbdReaderTask(void*)
         // answer the box on a desk without a hardware keyboard, and Ctrl+Alt+K
         // locks the screen, which an open box must not prevent (the lock
         // cancels the box).
-        const bool passes_dialog = ctrl && alt && !shift && !meta &&
-                                   (ev.code == 'o' || ev.code == 'O' || ev.code == 'k' || ev.code == 'K');
+        const bool passes_dialog =
+            ctrl && alt && !shift && !meta && (ev.code == 'o' || ev.code == 'O' || ev.code == 'k' || ev.code == 'K');
         if (keys == OverlaySurface::Dialog && (ctrl || alt || meta) && !passes_dialog)
         {
             continue;
