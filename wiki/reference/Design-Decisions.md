@@ -19223,3 +19223,15 @@ Rejected:
 - Checksumming and writing straight from the caller's buffer, which saves one copy: page-cache writeback passes the live page of a shared mapping, so a store between the two would commit a checksum that does not match the block.
 - Caching memory images: they have no generation, their reads are memory copies, and the self-tests edit them directly.
 - A pool of bounce buffers for file data: the metadata lock admits one DuetFS call at a time, so a second buffer would never be used.
+
+### A build does its work once (2026-12-21, h-build-speed)
+
+- The kernel sources belong to one OBJECT library and their flags to one INTERFACE library; the two link stages share the objects. Every source was compiled twice before.
+- Each Win32 smoke program is one build step. The table stays in `build-smokes.sh`; CMake reads it with `--list`. The programs have a link time of zero.
+- The Rust/C boundary check is a command of the Cargo step instead of a target that runs in every build. New files in a crate are found by a glob that configures again.
+
+Rejected:
+- A second flag set for one stage: stage 1 only has valid addresses for stage 2 while both links take the same objects.
+- Moving the table of smoke programs into CMake: the script must also work alone, and two tables would drift apart.
+- A stamp file for the Rust check: Cargo can run again for a reason that is not an input of the stamp (its output was deleted), and would then start unchecked.
+- Leaving a contract test that fails next to others red: the verdict of the run alone is the one the suite always gave. The `NOTE` line keeps the finding visible.

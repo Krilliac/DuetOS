@@ -191,6 +191,36 @@ Output trees:
 - **Rust** via rustup nightly pinned in `rust-toolchain.toml` (see
   [Roadmap > Rust subsystems](../reference/Roadmap.md#rust-subsystems))
 
+### What a build compiles
+
+The kernel is linked twice: stage 1 with an empty symbol table, stage 2 with
+the table read from stage 1. Both links take the same objects.
+
+- `duetos-kernel-objects` (OBJECT library) compiles every kernel source once.
+- `duetos-kernel-config` (INTERFACE library) carries every include directory,
+  definition and option. The object library and both executables use it. Put a
+  new flag there, never on `duetos-kernel` or `duetos-kernel-stage1`: those
+  compile only the two files of their own stage, so the kernel would be built
+  without the flag and without an error. Configuring fails on such a line, and
+  so does `tools/test/test-kernel-compile-once-contract.py`.
+- On the link line the objects keep the order of the source list (KARL shuffles
+  that list) and the files of a stage come last, which keeps the addresses of
+  stage 1 valid in stage 2.
+
+Each Win32 smoke program is a step of its own (`cmake/DuetOSSmokePes.cmake`).
+CMake reads the `APPS` table with `build-smokes.sh --list` when it configures
+and runs `build-smokes.sh --out-dir DIR --app NAME` for a program whose source,
+headers (from the compiler's depfile) or row changed. The programs are linked
+with a time stamp of zero and written only if they differ, so an edit without
+effect does not reach the kernel. A row without a source, or an embedded
+program without a row, stops the configure step with its name. A step that a
+program needs before it compiles belongs in `build_app` in the script, for that
+program only: the steps run side by side.
+
+The Rust/C boundary check (`tools/test/check-rust-ffi.py`) runs when CMake
+configures and again in the Cargo step, right before Cargo. A file that appears
+in a crate configures again. A build without a change runs no step at all.
+
 ### Kernel warning floor
 
 The kernel image builds `-Werror` with a floor that goes well beyond
@@ -323,7 +353,13 @@ checks rather than compiled tests:
 ```bash
 python tools/test/run-contract-tests.py                # all gates
 python tools/test/run-contract-tests.py --pattern arp  # one subsystem
+python tools/test/run-contract-tests.py --jobs 1       # one after another
 ```
+
+The tests run side by side, one per processor and at most 8. A test that does
+not pass next to others runs again alone, and that verdict counts; a `NOTE`
+line names it, because a test that needs to be alone should be fixed. In the
+summary `WALL` is the time of the run and `SUM` the time of all tests.
 
 The runner defaults to a 420s per-test timeout on purpose:
 `test-parallel-claim-safety.py` drives real git repositories through

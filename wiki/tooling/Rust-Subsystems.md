@@ -279,6 +279,8 @@ The repository now has one shared Rust foundation **and actual Rust subsystem co
   `/kernel/rust/CMakeLists.txt` to build the aggregate Rust link unit. Its input
   list is derived from the root workspace by `tools/test/check-rust-ffi.py`; a
   missing aggregate dependency or non-member dependency stops configuration.
+  The same checker runs again in the build step right before Cargo
+  (`CHECK_COMMAND`), so Cargo never starts unchecked.
 
 ## Lint + format policy
 
