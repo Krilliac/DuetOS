@@ -306,7 +306,7 @@ void PingPongSide(void* arg)
     __atomic_fetch_add(&pp.sides_done, 1, __ATOMIC_ACQ_REL);
 }
 
-u64 SumOverCpus(u64 IdleCpu::* counter)
+u64 SumOverCpus(u64 IdleCpu::*counter)
 {
     u64 sum = 0;
     for (const IdleCpu& c : g_idle_cpus)
