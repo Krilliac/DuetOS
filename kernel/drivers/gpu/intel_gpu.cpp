@@ -52,6 +52,8 @@ mm::DmaBuffer g_rcs_ring = {};
 // The probe's success signal is the scratch dword reading back
 // the value the engine was told to store.
 mm::DmaBuffer g_rcs_scratch = {};
+// Where the engine finds that page; 0 until it is mapped.
+u64 g_rcs_scratch_ggtt = 0;
 
 // Driver-owned snapshot of the GpuInfo Bringup ran against, and the
 // pointer the ring consumers dereference. Bringup's argument is a
@@ -214,6 +216,25 @@ void RetireRcsRing(const GpuInfo& g)
     ForcewakePutForRing(g);
     g_brought_up = false;
     g_blt_color_fill_verified = false;
+}
+
+// Allocate the scratch page and map it for the engine, once per boot.
+bool EnsureRcsScratch(const GpuInfo& g)
+{
+    if (g_rcs_scratch_ggtt != 0)
+        return true;
+    auto r = mm::AllocDmaCoherent(0x1000u, mm::Zone::Dma32);
+    if (!r.has_value())
+        return false;
+    const u64 va = GgttMapPage(g, r.value().phys);
+    if (va == 0)
+    {
+        mm::FreeDmaCoherent(r.value());
+        return false;
+    }
+    g_rcs_scratch = r.value();
+    g_rcs_scratch_ggtt = va;
+    return true;
 }
 
 // Map the FUSE_STRAP DISPLAY_FUSE field (bits 0..3) to a coarse
@@ -649,17 +670,22 @@ void Probe(GpuInfo& g)
         return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
     }
 
-    // Allocate the RCS ring backing. Zone::Dma32 so the engine sees
-    // the address inside the 32-bit aperture without GTT
-    // intervention — the Render Command Streamer's RCS_START is a
-    // 32-bit register on Gen9..Gen13 and is interpreted as a guest-
-    // physical address when GTT isn't programmed (i915 calls this
-    // "ggtt unbound" mode; for v0 it's exactly what we want).
+    // Allocate the RCS ring backing and map it into the GGTT. RCS_START is
+    // always a GGTT address: the engine has no physical mode, so a physical
+    // address there makes it fetch commands from whatever page the firmware
+    // mapped at that offset.
     // The frame allocator zeroes the buffer, so the ring already
     // holds 1024 `MI_NOOP` (= 0x00000000) entries on return.
     auto r = mm::AllocDmaCoherent(kIntelRingBytes, mm::Zone::Dma32);
     if (!r.has_value())
         return ::duetos::core::Err{r.error()};
+    const u64 ring_va = (GgttInit(g) != 0) ? GgttMapPage(g, r.value().phys) : 0;
+    if (ring_va == 0)
+    {
+        mm::FreeDmaCoherent(r.value());
+        KLOG_WARN("drivers/gpu/intel", "no GGTT mapping for the RCS ring; ring left alone");
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    }
     g_rcs_ring = r.value();
 
     arch::SerialWrite("[gpu/intel] rcs_ring_phys=");
@@ -673,9 +699,7 @@ void Probe(GpuInfo& g)
     // GuC / context-state bits we don't have:
     //   1) Drain any prior ring state — CTL=0 first.
     //   2) Reset head + tail to the start of the buffer.
-    //   3) Point RCS_START at the buffer's guest-physical base
-    //      (must be 4 KiB aligned; AllocDmaCoherent guarantees
-    //      page alignment).
+    //   3) Point RCS_START at the ring's GGTT address (4 KiB aligned).
     //   4) Re-enable with the length encoded in the high bits:
     //      `length` is (#pages - 1) << 12 — for a 1-page ring
     //      that's 0, AND the enable bit.
@@ -689,15 +713,11 @@ void Probe(GpuInfo& g)
     // reports the failure uniformly, so we don't early-return.
     ForcewakeGetForRing(g);
     IntelRingUnstop(g);
-    // Slice 2: stand up the GGTT high window (the foundation batch-
-    // buffer execution in slice 3 maps its batch + surfaces through).
-    // Consumed there; standing it up here is harmless.
-    (void)GgttInit(g);
 
     Mmio32Write(g, kIntelRcsCtl, 0);
     Mmio32Write(g, kIntelRcsTail, 0);
     Mmio32Write(g, kIntelRcsHead, 0);
-    Mmio32Write(g, kIntelRcsStart, static_cast<u32>(g_rcs_ring.phys));
+    Mmio32Write(g, kIntelRcsStart, static_cast<u32>(ring_va));
     const u32 ctl = (static_cast<u32>(kIntelRingBytes - 0x1000u) & kIntelRingLengthMask) | kIntelRingEnable;
     Mmio32Write(g, kIntelRcsCtl, ctl);
 
@@ -780,8 +800,8 @@ void Probe(GpuInfo& g)
     arch::SerialWriteHex(head);
     arch::SerialWrite(" ctl=");
     arch::SerialWriteHex(ctl);
-    arch::SerialWrite(" phys=");
-    arch::SerialWriteHex(g_rcs_ring.phys);
+    arch::SerialWrite(" ggtt=");
+    arch::SerialWriteHex(ring_va);
     arch::SerialWrite("\n");
     return {};
 }
@@ -791,33 +811,14 @@ u32 IntelRcsStoreImmProbe(u32 value)
     if (!g_brought_up || g_intel_info == nullptr || g_rcs_ring.virt == nullptr)
         return 0xFFFFFFFFu;
 
-    // Lazy-alloc the scratch on first call. One DMA-coherent page;
-    // we only need a dword but page-granularity is the allocator's
-    // minimum and lets the GPU touch the address through a normal
-    // DMA path. Use Zone::Dma32 to match the ring's addressability
-    // constraint (RCS_START is 32-bit).
-    if (g_rcs_scratch.virt == nullptr)
+    if (!EnsureRcsScratch(*g_intel_info))
     {
-        auto r = mm::AllocDmaCoherent(0x1000u, mm::Zone::Dma32);
-        if (!r.has_value())
-        {
-            KLOG_WARN("drivers/gpu/intel", "RCS store-imm: scratch alloc failed");
-            return 0xFFFFFFFFu;
-        }
-        g_rcs_scratch = r.value();
+        KLOG_WARN("drivers/gpu/intel", "RCS store-imm: no scratch page");
+        return 0xFFFFFFFFu;
     }
 
-    // Build the MI_STORE_DWORD_IMM packet (4 dwords on Gen9+).
-    // Layout per Intel's "Render Engine Command Streamer" PRM:
-    //   dw0 = opcode (0x20 << 23) | (length=2)  (length is total
-    //         dwords minus 2 per Intel convention)
-    //   dw1 = address bits 31:0
-    //   dw2 = address bits 63:32  (zero for our 32-bit physical
-    //         scratch — no GGTT translation needed since we cleared
-    //         the use_global_gtt bit)
-    //   dw3 = data to store
-    const u32 phys_lo = static_cast<u32>(g_rcs_scratch.phys & 0xFFFFFFFFu);
-    const u32 phys_hi = static_cast<u32>((g_rcs_scratch.phys >> 32) & 0xFFFFFFFFu);
+    // MI_STORE_DWORD_IMM, 4 dwords: opcode, address bits 31:0, address bits
+    // 63:32, data.
     u32* ring = static_cast<u32*>(g_rcs_ring.virt);
     const u64 ring_dwords = kIntelRingBytes / 4u;
 
@@ -837,8 +838,8 @@ u32 IntelRcsStoreImmProbe(u32 value)
         ofs_dw = 0;
     }
     ring[ofs_dw + 0] = kIntelMiStoreDwordImm;
-    ring[ofs_dw + 1] = phys_lo;
-    ring[ofs_dw + 2] = phys_hi;
+    ring[ofs_dw + 1] = static_cast<u32>(g_rcs_scratch_ggtt & 0xFFFFFFFFu);
+    ring[ofs_dw + 2] = static_cast<u32>(g_rcs_scratch_ggtt >> 32);
     ring[ofs_dw + 3] = value;
     const u32 new_tail = static_cast<u32>(((ofs_dw + 4u) * 4u) % kIntelRingBytes);
 
@@ -889,18 +890,13 @@ u32 IntelBatchExecProbe(u32 cookie)
     // with [MI_STORE_DWORD_IMM(scratch, cookie) ; MI_BATCH_BUFFER_END],
     // and dispatch it from the ring via MI_BATCH_BUFFER_START(GGTT).
     // If the engine fetched the batch through the GGTT and ran it, the
-    // (physical, gtt-bypass) scratch dword reads back `cookie`.
+    // scratch dword reads back `cookie`.
     if (!g_brought_up || g_intel_info == nullptr || g_rcs_ring.virt == nullptr || !GgttReady())
         return 0xFFFFFFFFu;
     const GpuInfo& g = *g_intel_info;
 
-    if (g_rcs_scratch.virt == nullptr)
-    {
-        auto sr = mm::AllocDmaCoherent(0x1000u, mm::Zone::Dma32);
-        if (!sr.has_value())
-            return 0xFFFFFFFFu;
-        g_rcs_scratch = sr.value();
-    }
+    if (!EnsureRcsScratch(g))
+        return 0xFFFFFFFFu;
     auto* scratch = static_cast<volatile u32*>(g_rcs_scratch.virt);
     *scratch = 0xDEADBEEFu;
 
@@ -915,13 +911,11 @@ u32 IntelBatchExecProbe(u32 cookie)
         return 0xFFFFFFFFu;
     }
 
-    // Build the batch: store the cookie to the physical scratch, then
-    // end. The store targets a guest-physical address (GGTT-bypass),
-    // matching IntelRcsStoreImmProbe's convention.
+    // Build the batch: store the cookie to the scratch dword, then end.
     u32* b = static_cast<u32*>(batch.virt);
     b[0] = kIntelMiStoreDwordImm;
-    b[1] = static_cast<u32>(g_rcs_scratch.phys & 0xFFFFFFFFu);
-    b[2] = static_cast<u32>((g_rcs_scratch.phys >> 32) & 0xFFFFFFFFu);
+    b[1] = static_cast<u32>(g_rcs_scratch_ggtt & 0xFFFFFFFFu);
+    b[2] = static_cast<u32>(g_rcs_scratch_ggtt >> 32);
     b[3] = cookie;
     b[4] = kMiBatchBufferEnd;
     mm::DmaSyncForDevice(batch, 0, 0x1000u);
@@ -1241,6 +1235,7 @@ void ResetStateForTest()
     g_blt_color_fill_verified = false;
     g_rcs_ring = {};
     g_rcs_scratch = {};
+    g_rcs_scratch_ggtt = 0;
     g_intel_info_storage = {};
     g_intel_info = nullptr;
     g_blt_surface_mapping = {};

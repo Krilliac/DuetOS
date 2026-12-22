@@ -248,9 +248,11 @@ bool ForcewakeGetForRing(const GpuInfo&)
 void ForcewakePutForRing(const GpuInfo&) {}
 void IntelRingUnstop(const GpuInfo&) {}
 
+// Identity page table: this test is about the GpuInfo record, not translation
+// (test_intel_ring_live.cpp).
 u64 GgttInit(const GpuInfo&)
 {
-    return 0ull;
+    return 1ull;
 }
 
 bool GgttReady()
@@ -258,9 +260,9 @@ bool GgttReady()
     return false;
 }
 
-u64 GgttMapPage(const GpuInfo&, u64)
+u64 GgttMapPage(const GpuInfo&, u64 phys)
 {
-    return 0ull;
+    return phys;
 }
 
 ::duetos::core::Result<void> IntelGscFwParse(const u8*, u32, IntelGscFwParsed*)

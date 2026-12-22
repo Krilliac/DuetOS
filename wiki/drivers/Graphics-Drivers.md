@@ -354,8 +354,9 @@ Each tier-1 vendor now has a dedicated driver TU under
 
 - `intel_gpu.{h,cpp}` — Gen9..Gen13 register map and **live RCS
   bring-up** at MMIO 0x2000. `Bringup` allocates a 4 KiB DMA-
-  coherent ring in Zone::Dma32, programs
-  `RCS_CTL=0 → RCS_TAIL=0 → RCS_HEAD=0 → RCS_START=ring.phys →
+  coherent ring, maps it into the GGTT (no mapping: `Unsupported`, and
+  no ring register is written), programs
+  `RCS_CTL=0 → RCS_TAIL=0 → RCS_HEAD=0 → RCS_START=ring GGTT address →
   RCS_CTL=length|enable`, walks `RCS_TAIL` past 64 `MI_NOOP`
   instructions, then bounded-polls `RCS_HEAD` (100 ms wall-clock
   OR 1 Mi iterations, whichever first) until head catches tail.
@@ -363,9 +364,13 @@ Each tier-1 vendor now has a dedicated driver TU under
   boot and `[gpu/intel/rcs] ring online …` is emitted. On
   timeout the ring is disabled (CTL←0), a `kGpuRingBringupFail`
   probe fires with the last-seen `RCS_HEAD`, the buffer is freed,
-  and one `KLOG_WARN` summarises the failure.
+  and one `KLOG_WARN` summarises the failure. Every path that gives
+  the ring up (this one, a probe timeout, a store that never lands)
+  releases render and GT forcewake, so the GT can enter RC6. The
+  `intel_ring_live` host test drives all of this against a fake GT;
+  no real Intel GPU has run it.
   **`IntelRcsStoreImmProbe`** then appends one `MI_STORE_DWORD_IMM`
-  packet (`opcode=0x20 << 23 | length=2`, address bits 31:0,
+  packet (`opcode=0x20 << 23 | GGTT bit 22 | length=2`, address bits 31:0,
   address bits 63:32, data) to the ring, bumps `RCS_TAIL` past
   it, polls `RCS_HEAD` again, and reads back the 32-bit value
   the engine was told to store into a DMA-coherent scratch

@@ -19150,3 +19150,15 @@ Rejected:
   painted uncached, and S3 would still lose it.
 - Each CPU encoding slot 6 on its own: two places could then disagree, which is
   the failure this prevents.
+
+## 2026-12-21 - Intel render ring: GGTT mapping required, no physical fallback
+
+`intel::Bringup` maps the ring into the GGTT and refuses without a mapping.
+Ring, store target and batch are all GGTT addresses, and every PTE update
+writes `GFX_FLSH_CNTL_GEN6`.
+
+Rejected:
+- A physical `RING_START` when the GGTT is not up (the old code): the engine has
+  no physical mode, so it would fetch commands from a firmware-mapped page.
+- One flush after the last PTE of a surface: mappings are made once and cached,
+  so the extra uncached writes cost nothing that repeats.

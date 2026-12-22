@@ -42,8 +42,8 @@
  * Out of scope (v0):
  *   - Modeset (DDI / display-pipe programming, EDID consumption
  *     beyond what `drivers/gpu/edid.h` already does).
- *   - GTT page-table programming (we'd need a DRM-style virtual
- *     memory manager for guest GPU pointers).
+ *   - Per-process GTT (the driver uses the global table only, see
+ *     intel_ggtt.h).
  *   - Power management (RC6, freq scaling, package C-states).
  *   - Per-engine scheduler classes (RCS, BCS, VCS, VECS), direct
  *     firmware-scanout writes, and source-surface BitBlt submission.
@@ -121,7 +121,7 @@ inline constexpr u64 kIntelRegPwrWellCtl2 = 0x45404;
 // Render Command Streamer ring registers (Gen9+ canonical layout).
 inline constexpr u64 kIntelRcsTail = 0x2030;  // RCS_TAIL
 inline constexpr u64 kIntelRcsHead = 0x2034;  // RCS_HEAD
-inline constexpr u64 kIntelRcsStart = 0x2038; // RCS_START (ring buffer GPA)
+inline constexpr u64 kIntelRcsStart = 0x2038; // RCS_START (GGTT address)
 inline constexpr u64 kIntelRcsCtl = 0x203C;   // RCS_CTL
 inline constexpr u32 kIntelRingEnable = 1u << 0;
 inline constexpr u32 kIntelRingLengthMask = 0x1FF000u;
@@ -142,15 +142,12 @@ inline constexpr u64 kIntelRingBytes = 4096; // single-page ring
 //   MI_NOOP            — 1 dword, side-effect-free
 //   MI_STORE_DWORD_IMM — 4 dwords on Gen9+ (variant we use):
 //                        opcode | (length=2), address (lo), address (hi), data
-//                        Stores the literal `data` to the GPA at `(hi<<32)|lo`.
-//                        On Gen9+ the canonical encoding stores the high half
-//                        to a Bit 22-set "use_global_gtt" address; we pass a
-//                        physical address with the GGTT-bypass bit clear,
-//                        which the engine treats as a guest-physical store
-//                        through the gtt-bypass aperture (same convention the
-//                        ring buffer itself uses for RCS_START).
+//                        Stores the literal `data` at the address. Bit 22
+//                        makes that a GGTT address; without it the engine uses
+//                        the per-process table, which this driver never sets up.
 inline constexpr u32 kIntelMiNoop = 0x00000000u;
-inline constexpr u32 kIntelMiStoreDwordImm = (0x20u << 23) | (4u - 2u); // opcode 0x20, length=2 dwords
+inline constexpr u32 kIntelMiUseGgtt = 1u << 22;
+inline constexpr u32 kIntelMiStoreDwordImm = (0x20u << 23) | kIntelMiUseGgtt | (4u - 2u); // opcode 0x20, length=2
 
 /// Fire one MI_STORE_DWORD_IMM through the RCS that writes
 /// `value` to a DMA-coherent scratch dword the driver owns, then
@@ -258,7 +255,8 @@ const IntelGucRuntimeState& IntelGetGucRuntimeState();
 void Probe(GpuInfo& g);
 
 /// Bring the Render Command Streamer ring online. Allocates a
-/// 4 KiB DMA-coherent ring buffer in Zone::Dma32, programs
+/// 4 KiB DMA-coherent ring buffer, maps it into the GGTT (without a
+/// mapping it returns `Unsupported` and leaves the ring alone), programs
 /// RCS_HEAD / RCS_TAIL / RCS_START / RCS_CTL, writes a short
 /// stream of `MI_NOOP` instructions, and bounded-polls RCS_HEAD
 /// until it catches up to RCS_TAIL. On success `g_brought_up`
