@@ -2174,17 +2174,18 @@ void KbdReaderTask(void*)
         // its callback when the user picks a button. Keeps
         // the modal contract simple: while a dialog is open,
         // nothing else hears keys. A chord is not an answer: Ctrl+Esc does
-        // not cancel, Win+E types no letter.
-        if (keys == OverlaySurface::Dialog && (ctrl || alt || meta) &&
-            !(ctrl && alt && !shift && !meta && (ev.code == 'o' || ev.code == 'O')))
+        // not cancel, Win+E types no letter. Two pass and are handled further
+        // down: Ctrl+Alt+O shows the on-screen keyboard, the only way to
+        // answer the box on a desk without a hardware keyboard, and Ctrl+Alt+K
+        // locks the screen, which an open box must not prevent (the lock
+        // cancels the box).
+        const bool passes_dialog = ctrl && alt && !shift && !meta &&
+                                   (ev.code == 'o' || ev.code == 'O' || ev.code == 'k' || ev.code == 'K');
+        if (keys == OverlaySurface::Dialog && (ctrl || alt || meta) && !passes_dialog)
         {
             continue;
         }
-        if (keys == OverlaySurface::Dialog &&
-            // One chord passes: Ctrl+Alt+O (handled further down) shows the
-            // on-screen keyboard, the only way to answer the box on a desk
-            // without a hardware keyboard.
-            !(ctrl && alt && !shift && !meta && (ev.code == 'o' || ev.code == 'O')))
+        if (keys == OverlaySurface::Dialog && !passes_dialog)
         {
             duetos::drivers::video::CompositorLock();
             duetos::drivers::video::DialogFeedKey(static_cast<duetos::u16>(ev.code), ev.is_release, ev.modifiers);
