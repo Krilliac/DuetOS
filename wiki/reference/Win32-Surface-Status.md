@@ -3240,7 +3240,8 @@ Covered under DirectX peripheral DLLs in §7.
 > vertex and pixel shaders in a software VM
 > (`userland/libs/dx_dxbc_vm.h`), with depth, blending and texture
 > sampling (stencil on D3D11 only), within the `DXBC_MAX_*` caps. No
-> geometry, hull, domain or compute shaders; no D3D9 shaders.
+> geometry, hull, domain or compute shaders; D3D9 has no app shaders,
+> depth test or texture sampling.
 > See [`wiki/subsystems/DirectX.md`](../subsystems/DirectX.md)
 > for the live narrative.
 
@@ -3255,10 +3256,12 @@ GetAdapterIdentifier, 6..13, 15. `Direct3DCreate9Ex` returns
 instead of calling Ex slots past the 17-slot table.
 
 **IDirect3DDevice9** vtable slots (canonical d3d9.h order) —
-REAL: 0..2 IUnknown, 3 TestCooperativeLevel, 4
+REAL: 0..2 IUnknown, 3 TestCooperativeLevel (always `S_OK`), 4
 GetAvailableTextureMem (a fixed 256 MiB), 7 GetDeviceCaps, 9
-GetCreationParameters, 15 GetNumberOfSwapChains, 16
-Reset, 17 Present, 23 CreateTexture (BGRA8 backing storage), 26 CreateVertexBuffer, 27 CreateIndexBuffer, 41
+GetCreationParameters, 15 GetNumberOfSwapChains (always 1), 16
+Reset (recreates the back buffer at the new size), 17 Present, 23
+CreateTexture (BGRA8 backing storage), 26 CreateVertexBuffer, 27
+CreateIndexBuffer, 41
 BeginScene, 42 EndScene, 43 Clear, 44 SetTransform, 45
 GetTransform, 47 SetViewport, 57 SetRenderState, 58
 GetRenderState, 81 DrawPrimitive,
@@ -3282,6 +3285,7 @@ STUB / GAP:
 - 20 SetDialogBoxMode and 65 SetTexture return success and do nothing.
 - Every other slot (SetMaterial, lighting, clip planes, vertex shaders
   91..99, pixel shaders 106..114, queries 118).
+- No depth test; render states are stored, not applied.
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
@@ -3332,15 +3336,21 @@ the last map\_type per buffer for read-back via
 PSSetConstantBuffers, 17 IASetInputLayout, 18 IASetVertexBuffers, 19
 IASetIndexBuffer, 20 DrawIndexedInstanced, 21 DrawInstanced, 24
 IASetPrimitiveTopology, 33 OMSetRenderTargets, 35
-OMSetBlendState, 36 OMSetDepthStencilState, 43 RSSetState, 44
-RSSetViewports, 45 RSSetScissorRects, 46 CopySubresourceRegion, 47
-CopyResource, 48 UpdateSubresource, 50 ClearRenderTargetView, 53
-ClearDepthStencilView, the state getters in 72..96, 110 ClearState,
-111 Flush, 112 GetType, 113 GetContextFlags. RSSetScissorRects clips
-software-rasterized draws when the bound rasterizer state sets
-`ScissorEnable`. GAP: a draw recorded on the Vulkan tape (a swap-chain
-draw with no DXBC shaders, VS constant buffer, depth, blending or
-texture) is not scissored.
+OMSetBlendState, 36 OMSetDepthStencilState, 43 RSSetState (cull mode,
+front-face winding, scissor enable), 44 RSSetViewports, 45
+RSSetScissorRects (first rect; applied when the rasterizer state enables
+scissor), 46 CopySubresourceRegion, 47 CopyResource, 48
+UpdateSubresource, 50 ClearRenderTargetView, 53 ClearDepthStencilView,
+the state getters in 72..109 except 86, 90 and 93 (stages that cannot be
+set read back null), 110 ClearState (keeps viewport and topology), 111
+Flush (nothing to flush), 112 GetType, 113 GetContextFlags, 116
+UpdateSubresource1, 119 VSSetConstantBuffers1, 123
+PSSetConstantBuffers1.
+
+GAP: a draw recorded on the Vulkan tape (a swap-chain draw with no DXBC
+shaders, VS constant buffer, depth, blending or texture) ignores the
+rasterizer state: no culling, no scissor. See
+[DirectX](../subsystems/DirectX.md).
 
 STUB: 29 GetData ignores the query object, zero-fills the caller's
 buffer and returns `S_OK`: an event query never reads TRUE, so a
@@ -3373,7 +3383,8 @@ lists).
 **ID3D12Device** (canonical d3d12.h order) — REAL: 0..2
 IUnknown, 7 GetNodeCount, 8 CreateCommandQueue, 9
 CreateCommandAllocator, 10 CreateGraphicsPipelineState
-(input layout extracted from PSO desc), 11
+(input layout, VS/PS DXBC, depth, blend and cull state taken
+from the PSO desc), 11
 CreateComputePipelineState (topology-undef PSO), 12
 CreateCommandList, 13 CheckFeatureSupport, 14
 CreateDescriptorHeap, 15 GetDescriptorHandleIncrementSize,
@@ -3412,10 +3423,10 @@ IASetVertexBuffers (walks `n` views from `start_slot`,
 populating each of the 32 IA slots independently so the
 PSO's per-element InputSlot can pick the right VB per
 attribute), 46 OMSetRenderTargets, 47
-ClearDepthStencilView, 48 ClearRenderTargetView.
+ClearDepthStencilView (depth only), 48 ClearRenderTargetView.
 
-STUB: every other slot (the compute root setters, the root
-32-bit-constant and UAV setters, ExecuteBundle,
+STUB: every other slot (compute root setters, root 32-bit
+constants and root UAVs at 31, 33..37, 39, 41, 42, ExecuteBundle,
 SetDescriptorHeaps, every Begin/End-Query and predicate slot,
 ClearUnorderedAccessView*, DiscardResource, SetMarker,
 ExecuteIndirect, OMSetBlendFactor, OMSetStencilRef,
@@ -3588,13 +3599,14 @@ so a caller that blocks on it without a timeout hangs. STUB (`DIERR_UNSUPPORTED`
 
 **Bound to real hardware since 2026-08-05.** Every export issues
 `SYS_GAMEPAD_STATE` (230) with a slot index (0..3) and receives a
-kernel-owned wire snapshot (44 bytes, or 48 with battery fields) of the `hid_gamepad` driver's
-slot table. The DLL never hands the kernel report data — the
-kernel is the only writer of gamepad state, and the syscall has no
-write arm. The userland wire twin (`xinput_wire.h`) mirrors the
-kernel twin in `kernel/subsystems/win32/input_syscall.h`; both
-sides `static_assert` the sizes, and the kernel rejects any `rdx`
-that is not exactly 44 or 48.
+kernel-owned wire snapshot of the `hid_gamepad` driver's slot table:
+v1 (44 bytes) or v2 (48 bytes, adds battery type and level). The DLL
+never hands the kernel report data — the kernel is the only writer of
+gamepad state, and the syscall has no write arm. The userland wire
+twin (`xinput_wire.h`) mirrors the kernel twin in
+`kernel/subsystems/win32/input_syscall.h`; both sides
+`static_assert` both sizes, and the kernel rejects any `rdx` that is
+neither.
 
 - `XInputGetState` — REAL. Maps the wire snapshot to
   `XINPUT_STATE`: packet number, button mask, both triggers, both
@@ -3613,9 +3625,11 @@ that is not exactly 44 or 48.
   dispatches motor speeds through `SYS_GAMEPAD_RUMBLE` (234, `kCapInput`)
   to the bound xHCI Interrupt-OUT / HID `SET_REPORT` sink (`xinput1_4.dll`
   and `xinput1_3.dll`; pinned by `tests/host/test_hid_rumble_ffb.cpp`).
-- `XInputGetBatteryInformation` — REAL: battery type and level come
-  from the 48-byte snapshot, falling back to the 44-byte one. A pad
-  that reports no battery gets defaults.
+- `XInputGetBatteryInformation` — REAL. Queries the v2 wire (v1 as
+  fallback) and returns the type and level that the HID driver decodes
+  from the pad's Battery Strength field. A pad without that field
+  reads `BATTERY_TYPE_WIRED` / `BATTERY_LEVEL_FULL`. The device-type
+  argument is ignored.
 - `XInputGetKeystroke` — REAL. Per-slot (`0..3`) digital edge
   detection across all 14 buttons, 2 analog triggers (threshold
   30), and 2x8-way analog thumbsticks into a bounded `VK_PAD_*`
@@ -3943,8 +3957,8 @@ above and are deliberately absent from this list.
 - **HLSL / DXC compiler** — `D3DCompile` / `D3DCompile2` are
   real in `userland/libs/d3dcompiler/`: lex + parse + DXBC
   emission for an HLSL subset, which the d3d11/d3d12 software VM
-  executes. `D3DCompileFromFile` and the full DXIL toolchain are
-  still missing.
+  executes; no shader runs on a GPU. `D3DCompileFromFile` and the
+  full DXIL toolchain are still missing.
 - **Real GPU drivers** — DXGK / WDDM, vendor-specific kernel
   miniports (NVIDIA, AMD, Intel). Our "GPU" is a CPU
   rasterizer.
@@ -3966,10 +3980,16 @@ above and are deliberately absent from this list.
 
 ### Graphics specifics
 
+- **Z-buffer in D3D9** — D3D11 and D3D12 bind depth views and
+  test depth in `dx_raster.h`; D3D9 has no depth buffer.
+- **Texture sampling in D3D9** — D3D11 and D3D12 sample shader
+  resource views; D3D9 `SetTexture` is a no-op.
 - **Render-target formats beyond BGRA8** — no R8 / R16F /
   RGBA16F / depth formats.
 - **MSAA / anti-aliasing** — every triangle is integer-pixel
   fill.
+- **Blending in D3D9** — D3D11 and D3D12 blend in `dx_raster.h`;
+  D3D9 stores render states and does not apply them.
 - **Compute** — `Dispatch`, UAVs, structured buffers — STUB.
 - **Indirect draws** — `DrawInstancedIndirect` etc. — STUB.
 - **Multi-stream input layouts** — both D3D11 and D3D12 honour

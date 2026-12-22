@@ -122,8 +122,10 @@ Per device:
 
 - `(vendor_id, device_id)` for driver matching
 - Class / subclass / prog-IF for class-based matching
-- Up to 6 BARs with type (MMIO / IO), 64-bit aware
-- Capability list (MSI / MSI-X / PCIe extended caps)
+- Subsystem IDs, revision and header type
+
+BARs and capabilities are not stored; drivers read them with
+`PciReadBar` and the capability finders.
 
 The list lives in `kernel/drivers/pci/pci.{h,cpp}`.
 
@@ -149,14 +151,17 @@ example `NvmeInit` matches class `01/08/02`.
   table is static, never freed); new readers use `PciDeviceSnapshot`.
   A generation counter that validates old references is deferred
   until hot-plug removes a device under a bound driver.
-- **The boot log prints the device table only when it changes.** A
-  re-walk that finds the same device count through the same ECAM
-  windows logs only its `enumerated devices` count; the `  pci ...`
+- **The boot log prints the device table only at debug or trace level,
+  and only when it changes.** Without serial tracing
+  (`core::SerialTraceEnabled`, see
+  [Boot](../kernel/Boot.md)) a walk logs just its `enumerated devices`
+  count; `lspci` shows the table at any time. With it, the `  pci ...`
   lines appear again only when the count or the window set differs
   (on a self-test boot: once for the pre-ACPI walk, once for the boot
   walk). The teardown line is debug-level.
-- **MSI/MSI-X**: capability list is parsed; full programming is
-  driver-specific (NVMe and e1000 use MSI-X today).
+- **MSI/MSI-X**: full programming is driver-specific. NVMe, xHCI,
+  virtio, `rtl8125` and the `intel_wired` scaffold bind MSI-X; e1000
+  is polled.
   `PciMsixBindSimple` targets the calling CPU's `LapicCurrentId()`
   (x2APIC-aware) in compatibility format, which carries 8 destination
   bits: an APIC ID above 0xFF is refused with `Unsupported` before a

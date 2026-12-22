@@ -314,7 +314,10 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
 ### Intel iGPU command submission (GGTT batch + 2D BLT)
 
 - **Today (re-derived 2026-12-19):** the RCS ring at MMIO 0x2000 is
-  programmed and the boot self-test verifies `MI_STORE_DWORD_IMM` read-back.
+  programmed and a boot self-test issues `MI_STORE_DWORD_IMM` with a
+  read-back. The Intel and AMD ring paths have never run on a real GPU;
+  under QEMU the tests skip, and real Intel or AMD graphics use the
+  firmware framebuffer with CPU drawing.
   Forcewake (`intel_forcewake`), the GGTT manager (`intel_ggtt`, `GgttMap*`),
   batch/PIPE_CONTROL and `XY_COLOR_BLT`/`XY_SRC_COPY_BLT` encoders
   (`intel_gpu_cmds`) and GMBUS EDID (`intel_display`) are in tree, all
@@ -334,7 +337,9 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
      `RING_MI_MODE`.
   2. **GGTT manager** — encode 64-bit PTEs (`phys | present`, LM=0),
      write through the BAR0 GTTMMADR upper-half alias, scratch-fill
-     all slots, allocate GPU-VA above the GMADR aperture.
+     only the driver's own window (the top 1/8 of the GGTT, never the
+     low slots that hold the firmware framebuffer), allocate GPU-VA
+     from that window.
   3. **Batch submission + breadcrumb** — `MI_BATCH_BUFFER_START`
      (full 48-bit lo/hi addr) from a GGTT batch, `wmb` before the
      `RING_TAIL` doorbell, PIPE_CONTROL post-sync seqno + poll.
@@ -390,13 +395,13 @@ call sites remain in `kernel/`).
 ### IOMMU — AMD-Vi enable + DMAR fault-IRQ handler (residual)
 
 - **Landed 2026-06-06:** Intel VT-d is now **enforcing by default**
-  (`DUETOS_IOMMU_ENABLE` defaults ON). It builds a full identity map
-  (IOVA==phys, 0..512 GiB) + programs GCMD.TE when a DMAR is present;
-  every existing driver's physical-address DMA keeps working while a
-  rogue device is confined. No-ops without a DMAR; `iommu=off` cmdline
-  escape hatch; verified under `DUETOS_IOMMU_DEVICE=1 tools/qemu/run.sh`
-  (translation ENABLED, all device I/O works, 0 faults).
-- **Residual:** (1) **AMD-Vi driver landed (Wave 18, unverified on real AMD silicon):** `kernel/drivers/iommu/amdvi.{h,cpp}` and `amdvi_regs.h` implement MMIO/EFR decode, 256-bit DTEs, 3/4-level identity paging + IVMD ranges, 4 KiB command/event rings, and `AmdViSelfTest` wired into `IommuInit`/`IommuEnableAtBoot` (`iommu.cpp`); bare-metal AMD boot remains pending hardware access. (2) **DMAR fault reporting & MSI IRQ `0x58` landed (Wave 15).** (3) Interrupt remapping is live on both vendors for IOAPIC pins (VT-d through the DRHD-scoped IOAPIC hook, AMD through the IVRS special-device IRT). MSI/MSI-X still go unremapped (PciMsixRouteSimple does not call IommuAllocIntrRemapEntry), so VT-d keeps GCMD.CFI. (4) Per-device domains landed (DP-20) for AHCI, NVMe, e1000, Intel wired (igb/igc/I219), rtl8125, pcnet, HDA and the virtio drivers. The legacy identity domain remains for xHCI (0C/03), GPU/display (03/xx) and Wi-Fi (02/80) until those drivers attach per device (delete each case from `IommuLegacyIdentityCandidate` when its driver converts). Under QEMU < 10.2.0 AMD isolation blocks DMA but no AMD fault event is logged (QEMU limit); iommu-smoke.sh accepts the probe's BLOCKED verdict there with a GAP line and needs PASS again once CI runs QEMU >= 10.2.0. (5) The AMD-Vi event-log interrupt is armed for segment-0 units with a compatibility-format MSI only; other units stay heartbeat-polled and nothing re-arms it after S3. (6) Two functions behind one PCIe-to-PCI bridge share its requester-id alias: the second converted driver to attach is refused (no iommu groups), and IVRS alias entries are not consulted on AMD.
+  (`DUETOS_IOMMU_ENABLE` defaults ON). It programs GCMD.TE when a DMAR
+  is present. Under the default strict policy an unclaimed device gets a
+  unity-only domain and drivers get per-device domains; the 512 GiB
+  identity tree is used only at xHCI's explicit request or with
+  `iommu=passthrough`. No-ops without a DMAR; `iommu=off` cmdline escape
+  hatch; CI boots it under QEMU `intel-iommu` (`iommu-smoke.sh`, strict).
+- **Residual:** (1) **AMD-Vi driver landed (Wave 18, unverified on real AMD silicon):** `kernel/drivers/iommu/amdvi.{h,cpp}` and `amdvi_regs.h` implement MMIO/EFR decode, 256-bit DTEs, 3/4-level identity paging + IVMD ranges, 4 KiB command/event rings, and `AmdViSelfTest` wired into `IommuInit`/`IommuEnableAtBoot` (`iommu.cpp`); bare-metal AMD boot remains pending hardware access. (2) **DMAR fault reporting & MSI IRQ `0x58` landed (Wave 15).** (3) Interrupt remapping is live on both vendors for IOAPIC pins (VT-d through the DRHD-scoped IOAPIC hook, AMD through the IVRS special-device IRT). MSI/MSI-X still go unremapped (PciMsixRouteSimple does not call IommuAllocIntrRemapEntry), so VT-d keeps compatibility-format interrupts allowed. (4) Per-device domains landed (DP-20) for AHCI, NVMe, e1000, Intel wired (igb/igc/I219), rtl8125, pcnet, HDA and the virtio drivers. The legacy identity domain remains for xHCI (0C/03), the only driver that asks for it; GPU/display (03/xx) and Wi-Fi (02/80) are on its allow-list but have no DMA identity until those drivers attach per device (delete each case from `IommuLegacyIdentityCandidate` when its driver converts). Under QEMU < 10.2.0 AMD isolation blocks DMA but no AMD fault event is logged (QEMU limit); iommu-smoke.sh accepts the probe's BLOCKED verdict there with a GAP line and needs PASS again once CI runs QEMU >= 10.2.0. (5) The AMD-Vi event-log interrupt is armed for segment-0 units with a compatibility-format MSI only; other units stay heartbeat-polled and nothing re-arms it after S3. (6) Two functions behind one PCIe-to-PCI bridge share its requester-id alias: the second converted driver to attach is refused (no iommu groups), and IVRS alias entries are not consulted on AMD.
 - **Precondition for every new bus-master driver:** map only
   driver-owned buffers into device address space; validate descriptor
   targets. (Hardware-Safety pre-landing row "DMA without IOMMU".)
@@ -488,13 +493,14 @@ call sites remain in `kernel/`).
 
 - **Still gated:** HLSL bytecode already runs on the userland DXBC SM4/SM5
   register-machine VM (`userland/libs/dx_dxbc_vm.h`, used by d3d11/d3d12/
-  `dx_raster`; on the D3D11 VM path texture sampling and the Z-buffer are live
-  — D3D9/D3D12 not re-checked); remaining is a DXBC->SPIR-V transpiler so
+  `dx_raster`; on the D3D11 and D3D12 VM paths texture sampling and the
+  Z-buffer are live, D3D9 has neither and runs no app shaders); remaining is a
+  DXBC->SPIR-V transpiler so
   draws use the now-live in-kernel SPIR-V interpreter (see
   [Vulkan ICD](../subsystems/Vulkan-ICD.md)) plus coverage of unsupported
   opcodes (backlog: `drivers-gpu-graphics:wait-fences-nonblocking` for the
   related Vulkan fence residual), geometry/hull/domain/compute shaders,
-  multi-stream input, D3D9 fixed-function lighting,
+  D3D9 multi-stream input, D3D9 fixed-function lighting,
   real GPU command-ring submission.
 - **Blocks on:** per-vendor GPU drivers landing real
   command-ring submission; DXBC→SPIR-V transpile for app HLSL.

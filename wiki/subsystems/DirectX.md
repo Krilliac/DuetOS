@@ -4,7 +4,7 @@
 >
 > **Execution context:** Userland (D3D DLLs) -> kernel Vulkan ICD (D3D11) or shared software rasterizer (D3D9/12) -> SYS_GDI_BITBLT -> compositor
 >
-> **Maturity:** v0.2 — `D3D{9,11,12}CreateDevice` -> `Clear` + `Draw*` -> `Present` works on the canonical Win SDK ABI. D3D11 swap chains record Clear/Draw as real VkOps replayed by the kernel ICD; D3D9/D3D12 stay on the userland software rasterizer. No real GPU. D3D11 and D3D12 vertex and pixel shaders run in a software VM; D3D9 shaders do not run.
+> **Maturity:** v0.2 — `D3D{9,11,12}CreateDevice` -> `Clear` + `Draw*` -> `Present` works on the canonical Win SDK ABI. D3D11 swap chains record Clear/Draw as real VkOps replayed by the kernel ICD; D3D9/D3D12 stay on the userland software rasterizer. No real GPU. D3D11 and D3D12 vertex and pixel shaders run in a software VM; D3D9 has no app shaders, depth test or texture sampling.
 
 ## Overview
 
@@ -138,7 +138,7 @@ sampling (D3D11 also stencil), within the `DXBC_MAX_*` caps in
 
 - Geometry, hull, domain or compute shaders. On D3D11 their create
   calls still return `S_OK`, with an object that is never run.
-- D3D9 shader execution.
+- D3D9 app shaders, depth test and texture sampling.
 - D3D12 on a DXGI swap chain. With D3D11 it works: `GetBuffer` hands out
   a bridge object that D3D11 accepts as a render target and as a texture.
 - Fence-driven GPU sync beyond software-immediate completion.
@@ -258,14 +258,22 @@ and [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 
 ## Known Limits / GAPs / STUBs
 
-The DirectX DLLs carry **zero** `// STUB:` / `// GAP:` markers in
-source — this page is the authoritative limit inventory. See
+The D3D and DXGI DLL sources carry only a few `// STUB:` /
+`// GAP:` markers — this page is the fuller limit inventory. See
 [What Is Not Implemented](#what-is-not-implemented) above for the
-per-feature list (no geometry/hull/domain/compute shaders, no D3D9
-shader execution, no D3D12 on a DXGI swap chain, no fixed-function D3D9
-lighting). `d3dcompiler.dll` compiles a small HLSL subset to DXBC,
-which the D3D11/D3D12 software VM runs; the Vulkan path itself is
+per-feature list. `d3dcompiler.dll` compiles a small HLSL subset to
+DXBC, which the D3D11/D3D12 software VM runs; the Vulkan path itself is
 fixed-function pass-through.
+
+D3D9 limits:
+
+- **No depth test** — there is no Z-buffer; `Clear` ignores its `z`
+  and stencil arguments.
+- **No app shaders** — the vertex and pixel shader slots are stubs.
+- **No texture sampling** — `SetTexture` is a no-op.
+- **Render states are stored, not applied** — so no blending.
+- **One vertex stream** — `SetStreamSource` accepts streams 1..15
+  and ignores them; draws read stream 0.
 
 D3D11 Vulkan back-end limits (v0):
 
@@ -281,14 +289,19 @@ D3D11 Vulkan back-end limits (v0):
   other entry points never reach the D3D11 draw path. Instancing
   replays the draw per instance, as the software path does.
 - **Bounded per-frame capacity** — a 64 KiB vertex staging buffer
-  (~2730 triangles) and the kernel's 32-op command tape. Overflow
-  submits what's recorded and finishes the draw in software (kept
-  ordering-correct by the flush-then-sync step).
-- **Shaders, textures and depth are software only** — a D3D11 draw
-  that needs them flushes the tape and runs on the software
-  rasterizer.
-- **No scissor on the tape** — a draw recorded as a VkOp is not
-  clipped to the `RSSetScissorRects` rectangle.
+  (~2730 triangles) and the kernel's command tape, which starts at
+  32 ops and grows to 1024. A full vertex buffer submits what's
+  recorded and finishes the draw in software (kept ordering-correct
+  by the flush-then-sync step). A draw the tape cannot take is
+  dropped with one debug line.
+- **No texture sampling on the Vulkan back end** — a draw with app
+  shaders, a VS constant buffer, a depth view, depth/stencil test,
+  blending or an SRV in PS slot 0 goes to the software rasterizer,
+  which does sample.
+- **No rasterizer state on the Vulkan back end** — a draw that
+  records on the tape is not culled or scissored, whatever
+  `RSSetState` / `RSSetScissorRects` set. A rasterizer state alone
+  does not send a draw to the software rasterizer.
 - **Pixel sync copy** — the kernel-painted image backing is copied
   into the user-heap back buffer at flush, because
   `SYS_GDI_BITBLT` (correctly) rejects kernel-half pointers. One

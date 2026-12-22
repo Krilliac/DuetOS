@@ -6,7 +6,7 @@
 > in the MSI-X IRQ tail with self-healing chunk-wakeup sweeps and
 > automatic polling fallback
 >
-> **Maturity:** v1 — fabric + 7 device classes wired; MSI-X IRQ routing
+> **Maturity:** v1 — fabric + 9 device classes dispatched (gpu handled in `drivers/gpu`); MSI-X IRQ routing
 > with graceful polling fallback across blk/net/rng/console/input/balloon
 
 ## Overview
@@ -27,7 +27,7 @@ VirtioInit() — walks the discovered list, dispatches by class
         +-------+---------+---------+----------+----------+--------+
         v       v         v         v          v          v        v
   net    blk   console   balloon   rng   input    gpu    scsi/socket
-                                                (drivers/gpu/virtio_gpu)  (logged, no probe yet)
+                                                (drivers/gpu/virtio_gpu)
 ```
 
 The fabric does not own driver state — each `virtio_<class>.cpp` keeps
@@ -43,12 +43,12 @@ Firecracker, and a growing list of bare-metal VMMs. It gives DuetOS:
 - A consistent NIC path that doesn't need e1000 emulation
 - A console with a guaranteed shape across hypervisors
 - An entropy source on hosts that don't expose `RDRAND` to the guest
-- An RNG-backed display surface (virtio-gpu) that doesn't need a real GPU
+- A display surface (virtio-gpu) that doesn't need a real GPU
 
-That makes virtio the **default** driver path in QEMU smoke tests; see
-[QEMU Smoke](../tooling/QEMU-Smoke.md). Real hardware drivers
-(NVMe, e1000, iwlwifi, …) are wired for the bare-metal path, but the
-QEMU CI path runs through virtio.
+`tools/qemu/run.sh` boots with NVMe, AHCI, xHCI, e1000e and Intel HDA,
+and adds `virtio-rng`, `virtio-balloon` and a `virtio-blk` scratch disk
+so the virtio code is exercised; see
+[QEMU Smoke](../tooling/QEMU-Smoke.md).
 
 ## Transport: PCI + Queue Layout
 
@@ -67,8 +67,8 @@ config, notify, ISR, device-specific) and exposes:
   for blk, target page count for balloon, …)
 
 The split ring layout (`virtio_queue.cpp`) lays out descriptor / avail /
-used rings, computes notify offsets, and exposes `QueueSubmit()` /
-`QueueDrain()` helpers each device class reuses.
+used rings, computes notify offsets, and exposes `VirtioQueuePublish()` /
+`VirtioQueueTryPop()` helpers each device class reuses.
 
 `VirtioQueueTryPop` treats the used ring as untrusted (S13): it faults the
 queue (`VirtioQueue::faulted`, cleared by `VirtioQueueReprogram`) when
@@ -80,7 +80,7 @@ RX, vsock events) also cap one call at `queue_size` pops. See
 Design-Decisions "virtio: hostile used rings fault the queue".
 
 **DMA isolation (DP-20).** `VirtioPciProbe` gives every virtio function
-except virtio-gpu (still on the legacy display identity) its own IOMMU DMA
+except virtio-gpu (which has no DMA identity yet) its own IOMMU DMA
 identity (`mm::DmaDeviceAttach`, tagged with the class) before Bus Master
 Enable is set; the split rings and each class's buffers (blk bounce, net RX/TX,
 console, input event, rng, balloon PFN, vsock, scsi) are allocated against
@@ -234,14 +234,14 @@ still miss a runtime resize — revisit if a hot-resize workload appears.
 [`virtio_net.cpp`](../../kernel/drivers/virtio/virtio_net.cpp). PCI class
 1 (Network).
 
-- **Queues**: `receiveq` + `transmitq` (multi-queue support negotiated
-  but only the queue 0/1 pair driven in v0).
+- **Queues**: `receiveq` + `transmitq`, one RX/TX queue pair; MQ is not
+  negotiated.
 - **Descriptor chains**:
   - TX: 2 descriptors per packet — 12-byte virtio-net header + frame body.
   - RX: 1 descriptor per slot, 2 KiB buffer (12-byte virtio-net header +
     up to 2036 bytes of Ethernet frame). 32 slots pre-posted at probe.
-- **Features negotiated**: `MAC` (use device-cfg MAC), `STATUS` (read
-  link state), `MQ` (advertised; v0 still uses one queue pair).
+- **Features negotiated**: `VERSION_1`, `MAC` (use device-cfg MAC) and
+  `STATUS` (read link state).
 - **TX**: live via `VirtioNetTransmit` + the kernel net stack's owned
   interface binding (`NetStackBindInterfaceOwned`). **RX**: live —
   `VirtioNetRestart` binds MSI-X entry 0 for `receiveq` when available
@@ -448,7 +448,7 @@ Every device class follows the same dance, factored into the fabric:
 4. The probe registers with the relevant kernel subsystem (block layer,
    network stack, console mirror, entropy pool).
 5. The probe records itself in the virtio fabric's `GetStats()` table
-   so the boot inventory line and the shell `virtio` command can list it.
+   for the boot inventory line.
 
 A probe failure rolls back its own allocations and logs a one-line
 explanation; it does not panic. The fabric keeps probing the next
@@ -524,7 +524,6 @@ gate (`kCapFsRead` on `read()` against a virtio-blk-backed file,
   the network stack
 - [Graphics Drivers](Graphics-Drivers.md) — virtio-gpu (lives in the GPU
   tree, not the virtio tree)
-- [QEMU Smoke](../tooling/QEMU-Smoke.md) — virtio is the default driver
-  path under QEMU
+- [QEMU Smoke](../tooling/QEMU-Smoke.md) — how the QEMU boot is set up
 - [Memory Management](../kernel/Memory-Management.md) — DMA-coherent
   allocator that backs virtio descriptors

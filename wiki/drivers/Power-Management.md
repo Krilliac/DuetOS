@@ -6,43 +6,41 @@
 > **Execution context:** Kernel — boot-time inventory + terminal
 > shutdown/reboot path
 >
-> **Maturity:** v0 — static inventory and shutdown/reboot wired; live
-> battery telemetry deferred until AML runtime lands
+> **Maturity:** v0 — power snapshot, live ACPI battery / AC / lid
+> readings and shutdown/reboot wired; S3 refused on real PCs
 
 ## Overview
 
 DuetOS power management splits across two thin trees:
 
-- [`kernel/drivers/power/`](../../kernel/drivers/power/) — boot-time
-  power snapshot (AC state, battery presence, thermal MSRs, chassis
-  type from SMBIOS).
+- [`kernel/drivers/power/`](../../kernel/drivers/power/) — the
+  power snapshot (AC state, battery, lid, thermal, chassis type from
+  SMBIOS).
 - [`kernel/power/`](../../kernel/power/) — terminal control paths:
   `KernelReboot()` and `KernelHalt()`.
 
-The split is by lifecycle: the driver-side runs once at boot to build
-an inventory, then becomes read-only data the rest of the kernel
-consults. The kernel-side is what's called when the user clicks
-"shutdown" or the IR runbook decides to bring the system down.
+The driver side builds the snapshot at boot and re-samples it on each
+read. The kernel side is what's called when the user chooses
+"shutdown" or presses the power button.
 
-True dynamic power management — battery percentage that updates while
-the system runs, suspend/resume, CPU P-state selection — needs an AML
-runtime to call `_BST`, `_BIF`, `_PSV`, EC region reads. That is the
-gating slice; see [ACPI](../kernel/ACPI.md) for the deferred work.
+Battery percentage, AC and lid state are read live through ACPI
+(`_BST`/`_BIF`/`_PSR`/`_LID` and the EC) where the firmware provides
+them. Suspend-to-RAM has its own limits, below.
 
 ## File Layout
 
 | File | Purpose |
 |------|---------|
-| [`drivers/power/power.h`](../../kernel/drivers/power/power.h) / `.cpp` | Boot snapshot: AC, battery presence, thermal, chassis type |
+| [`drivers/power/power.h`](../../kernel/drivers/power/power.h) / `.cpp` | Power snapshot: AC, battery, lid, thermal, chassis type |
 | [`power/reboot.h`](../../kernel/power/reboot.h) / `reboot.cpp` | `KernelReboot()` + `KernelHalt()` — terminal paths |
 | [`power/shutdown.h`](../../kernel/power/shutdown.h) / `shutdown.cpp` | Phase-ordered shutdown hooks, `PowerShutdownPrepare`, `PowerFlushStorage` |
 | [`power/shutdown_hooks.cpp`](../../kernel/power/shutdown_hooks.cpp) | The platform's hooks: session restore, klog persist, block flush, NVMe CC.SHN, AHCI standby |
 | [`power/suspend_vetoes.cpp`](../../kernel/power/suspend_vetoes.cpp) | S3-only vetoes for controllers with no suspend participant |
 
-## Boot Snapshot
+## Power Snapshot
 
-`PowerInit()` runs once during boot. It composes its snapshot from
-three sources:
+`PowerInit()` runs once during boot. The snapshot comes from three
+sources:
 
 1. **SMBIOS** — [`arch::Smbios*`](../../kernel/arch/x86_64/smbios.cpp)
    provides the chassis type ID. The driver maps it to a
@@ -56,10 +54,8 @@ three sources:
    `PowerSnapshot` carries explicit `cpu_temp_valid` /
    `package_temp_valid` / `tj_max_valid` flags — 0 C is a legal
    reading, so a zero-sentinel could not express "no sensor".
-3. **ACPI namespace lookup** — `acpi::AmlContainsName("BAT0")` and
-   `acpi::AmlContainsName("BAT1")` tell us whether the firmware
-   declares one or two batteries. This is presence-only — actual
-   capacity / charge is `_BST` territory and not yet evaluable.
+3. **ACPI** — `AcpiReadBattery`, `AcpiReadAcOnline` and `AcpiReadLid`
+   fill in battery, AC and lid data at init and on each read.
 
 The `PowerSnapshot` struct is updated dynamically via `PowerSnapshotRead()`
 and `PowerPolicyEvaluate()` under `g_power_lock`. If ACPI power methods
@@ -69,20 +65,12 @@ periodic EC + ACPI re-probe (every 5 seconds or 16 polls) and transitions
 `backend_is_stub` to `false` once live AML answers. Public accessors:
 
 ```cpp
-const PowerSnapshot& power::Snapshot();
-bool                 power::IsLaptop();
-bool                 power::HasBattery();
-int                  power::ThermalThrottleFlag();
+PowerSnapshot    power::PowerSnapshotRead();
+PolicyEvaluation power::PowerPolicyEvaluate();
 ```
 
-Consumers:
-
-- The `about` and `sysmon` apps display the snapshot.
-- The `settings` app uses `IsLaptop()` to choose between "laptop"
-  and "desktop" preset behaviour for sleep / lid actions (currently
-  decorative — the actions themselves aren't wired).
-- The IR runbook reads thermal throttle as one input to a "system is
-  in distress" classifier.
+Consumers: the taskbar, the tray flyout, the environment monitor and
+the shell.
 
 ## Terminal Paths: Reboot and Halt
 
@@ -140,8 +128,9 @@ before the S5 write. Host test: `tests/host/test_power_shutdown.cpp`.
 The reboot path tries four strategies, in order, until one succeeds:
 
 1. **ACPI reset register**. If the FADT's RESET_REG block is populated
-   and the FADT flags say it's usable, write the configured byte to
-   the configured address space (memory / I/O).
+   and the FADT flags say it's usable, write the configured byte, if the
+   register is an I/O port. A memory-mapped RESET_REG is not written; the
+   next method is tried.
 2. **PCH reset port `0xCF9`**. Write `0x06` (full reset / hard reset).
    Works on most Intel chipsets even when ACPI's RESET_REG is absent.
 3. **8042 keyboard controller**. Pulse pin 0xFE (system reset) on the
@@ -158,23 +147,22 @@ choreography.
 
 ### `KernelHalt()`
 
-The halt path aims for ACPI S5 (soft-off) and falls back to "park the
-boot CPU":
+The halt path aims for ACPI S5 (soft-off) and falls back to parking
+the calling CPU:
 
 1. **ACPI S5 via AML**. The `_S5_` package (decoded by
    [`acpi::AmlReadS5`](../../kernel/acpi/aml.h)) gives the `SLP_TYPa`
    and `SLP_TYPb` values; the driver writes them to PM1a/PM1b control
    port with `SLP_EN` set.
 2. **QEMU ports**. If the firmware doesn't expose `_S5_`, fall back to
-   QEMU's `0x604`/`0xB004` legacy shutdown ports — useful in CI.
-3. **HLT-park**. If neither worked, mask all IRQs, raise CPL=0, `cli`,
-   and `hlt` in a loop. Other CPUs, if SMP is online, get an INIT IPI
-   first to stop them from running anything past the halt.
+   QEMU's `0x604`/`0xB004`/`0x4004` shutdown ports — useful in CI.
+3. **HLT-park**. If neither worked, `cli` and `hlt` in a loop. Only the
+   calling CPU parks. GAP: other CPUs keep running with storage already
+   offline, because there is no stop-all IPI on this path.
 
-`KernelHalt()` is also the path the panic handler converges on after
-writing its post-mortem; see
-[Runtime Recovery](../security/Runtime-Recovery.md) for the panic →
-halt flow.
+Panic does not use `KernelHalt()`. It parks with `arch::Halt` and runs
+no shutdown hooks; see
+[Runtime Recovery](../security/Runtime-Recovery.md) for the panic flow.
 
 ## Operator Surface
 
@@ -183,18 +171,15 @@ The shell exposes:
 - `reboot` — calls `KernelReboot()`.
 - `shutdown` — calls `KernelHalt()` (the name aligns with Unix-side
   expectations; the ACPI literature would call this S5).
-- `halt` — runs the shutdown preparation, then parks the boot CPU.
+- `halt` — runs the shutdown preparation, then parks the calling CPU.
 
-Both commands are gated on `kCapPower` (a coarse "may control
-machine power state" capability — see
-[Capabilities](../security/Capabilities.md)). The default user does
-not hold this capability; an operator must elevate first.
+`reboot`, `halt`, `shutdown` and `poweroff` need an administrator
+session. There is no power capability to elevate.
 
 ## Threading and Locking
 
 - `PowerInit()` runs single-threaded during boot.
-- Read accessors are pure reads of immutable snapshot data — no locks
-  needed.
+- Each snapshot read takes `g_power_lock` and re-samples.
 - Reboot / halt are terminal. No teardown ordering races to worry
   about, but the implementations explicitly mask interrupts before
   the final write so an IRQ doesn't trample the reset sequence
@@ -265,8 +250,8 @@ on hardware**. A bare-metal boot on a Zen part would print
 
 ## Thermal Throttle Probe
 
-The thermal throttle flag is sampled at boot and exposed via
-`power::ThermalThrottleFlag()`. The runtime checker
+The thermal throttle state is part of `PowerSnapshot`
+(`thermal_throttle_hit`). The runtime checker
 ([Diagnostics](../kernel/Diagnostics.md)) does **not** currently sample
 it post-boot — adding a periodic thermal poll to the heartbeat is a
 small, well-bounded next step once the operator surface needs it.
@@ -461,16 +446,17 @@ window=<lo>..<hi> tune=<on|off>` on every boot;
 - **No EC region writes / thermtrip overrides.** ACPI `_BST`/`_BIF`/`_PSR`/`_LID`
   and EC reads are live via `acpi_power.cpp` and `ec.cpp`, and periodic
   `PowerSnapshotRead()` evaluates thermal + battery hysteresis bands;
-  legacy comments above referring to static boot-only ACPI absence apply
-  only when no ACPI power AML is present (e.g. QEMU).
+  without ACPI power AML (e.g. QEMU) there are no battery readings.
 - **S3 suspend/resume: core landed, gated.** The wake trampoline, the
   CPU architectural save/restore, the FACS waking-vector handshake and
   the per-driver Suspend/Resume + veto contract are in tree (see
-  "Suspend-to-RAM (S3)" below). It is REFUSED on any machine that has
-  probed NVMe / AHCI / a NIC, on SMP, and under firmware that declines
-  the waking vector. S4 is not modelled at all.
-- **No SCI handler.** Power button, lid, AC-plug events are polled
-  rather than interrupt-driven via `_Qxx`.
+  "Suspend-to-RAM (S3)" below). Every real PC still refuses S3 today,
+  because display, xHCI, HD Audio, SDHCI, USB4, IOMMU and TPM have no
+  restore path and veto it. Storage, supported NICs and SMP no longer
+  block it. S4 is not modelled at all.
+- **ACPI events.** The ACPI SCI wakes the environment monitor: a
+  power-button press shuts the machine down, and EC `_Qxx` events drive
+  lid, AC and battery handling, with a periodic poll as backup.
 - **AMD thermal is unvalidated on hardware.** QEMU emulates no SMN
   aperture, so only the decode math and the "reports unsupported"
   behaviour are proven. See the validation note above.
@@ -491,11 +477,11 @@ window=<lo>..<hi> tune=<on|off>` on every boot;
 - [ACPI](../kernel/ACPI.md) — the parsing layer this driver consumes
 - [Runtime Recovery](../security/Runtime-Recovery.md) — terminal halt
   on panic
-- [Capabilities](../security/Capabilities.md) — `kCapPower` gate
+- [Capabilities](../security/Capabilities.md) — the capability model
 - [Driver Overview](Driver-Overview.md) — how this driver fits the
   family
 - [Diagnostics](../kernel/Diagnostics.md) — thermal as a runtime signal
-- [Roadmap](../reference/Roadmap.md) — battery telemetry, suspend / resume
+- [Roadmap](../reference/Roadmap.md) — suspend / resume
 
 ## Suspend-to-RAM (S3)
 
@@ -541,7 +527,7 @@ Today:
 | serial (16550) | participant — `SerialInit` on resume |
 | PS/2 keyboard, PS/2 mouse | participants — `Ps2KeyboardResume` / `Ps2MouseResume` re-run the 8042 bring-up and re-route the IOAPIC pin |
 | block storage (NVMe / AHCI) | participants — `NvmeSuspendPrepare`/`Resume` (with BAR0 restore if PCI reset cleared it) and `AhciSuspendPrepare`/`Resume`, zero-`MapMmio` re-init with busy-I/O refusal rollback |
-| NIC | participant — `NetSuspendPrepare`/`Resume` zero-`MapMmio` ring/controller re-init |
+| NIC (e1000/e1000e, PCnet, virtio-net) | participant — `NetSuspendPrepare`/`Resume` zero-`MapMmio` ring/controller re-init. Any other online NIC, such as RTL8125, refuses the suspend |
 | xHCI (PCI 0C/03/30) | S3-only veto — no save / re-init of the command, event and transfer rings |
 | HD Audio (PCI 04/03) | S3-only veto — no CORB/RIRB, stream or codec restore |
 | display (PCI 03/xx, incl. virtio-gpu) | S3-only veto — no mode-set or framebuffer restore |

@@ -168,8 +168,8 @@ tasks. That means:
   (F-022) AND per-core CPU% via the public `SchedStatsReadCpu(cpu)`
   accessor (F-023). Admin actions are next-slice.
 - **settings/display** — runtime resolution selector landed (F-029) via
-  virtio-gpu scanout re-setup + a 10s revert-timeout; mode list
-  800×600 / 1024×768 / 1280×720 / 1280×1024. See
+  `DisplaySetMode` (virtio-gpu and Bochs VBE) + a 10s revert-timeout;
+  the mode list is `kDisplayStandardModes` in `kernel/drivers/gpu/modeset.h`. See
   [Graphics-Drivers](../drivers/Graphics-Drivers.md).
 - **settings/sound** — software master-volume gain stage (F-030); level
   + mute persist via `SESSION.CFG`. Gain is write-time (the v0 backend

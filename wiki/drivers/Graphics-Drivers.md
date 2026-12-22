@@ -4,14 +4,12 @@
 >
 > **Execution context:** Kernel — IRQ + process; pixel ops in compositor pass
 >
-> **Maturity:** virtio-gpu v0 scanout; Intel Render Command Streamer
-> ring bring-up wired (MI_NOOP submission proven, MI_STORE_DWORD_IMM
-> read-back verified on the boot self-test — concrete proof the
-> engine executes real opcodes, not just MI_NOOPs); AMD CP_RB0
-> register file programmed + read-back verified (firmware push is
-> the next gate); NVIDIA Turing+ diagnostic probe + GSP firmware
-> probe wired (PFIFO submission is gated on the multi-month GSP
-> RPC slice); Vulkan ICD v1 (CPU-side lifecycle, command tape
+> **Maturity:** virtio-gpu v0 scanout; the Intel and AMD ring paths are
+> written and have boot self-tests, but have never run on a real GPU
+> (under QEMU the tests skip), so real Intel or AMD graphics use the
+> firmware framebuffer with CPU drawing; NVIDIA Turing+ diagnostic probe
+> + GSP firmware staging only (PFIFO submission is gated on GSP boot);
+> Vulkan ICD v1 (CPU-side lifecycle, command tape
 > replay, scanout-backed clears, CPU triangle rasterizer, AND
 > SPIR-V interpreter wired into `vkCmdDraw` via the shader hook).
 
@@ -336,8 +334,8 @@ and the panel falls back to the read-only info it always showed. See
 
 - Identifies Intel iGPU (Gen9+ recognised), AMD Radeon (GFX9+
   recognised), NVIDIA (Turing+ recognised).
-- Maps BARs (deferred MMIO probe).
-- Records the device for future driver bringup.
+- Maps BAR0, reads vendor ID registers and, unless `nomodeset` or
+  `hw-safe=1` is set, attempts vendor bring-up.
 
 ## Discrete GPU driver scaffolds
 
@@ -401,7 +399,7 @@ Each tier-1 vendor now has a dedicated driver TU under
   to a Zone::Dma32 scratch page, polls RPTR with a bounded timeout,
   and verifies the read-back. GFX11+ remains PSP-gated.
   `AmdCpRingSelfTest` hooked to `DUETOS_BOOT_SELFTEST` emits one of seven
-  exact sentinels (`kernel/drivers/gpu/amd_gpu.cpp:1078-1122`):
+  exact sentinels (`AmdCpRingSelfTest` in `kernel/drivers/gpu/amd_gpu.cpp`):
   `[gpu/amd/cp] no AMD device — skipped` (QEMU `-vga std` / `-vga virtio`
   boots), `[gpu/amd/cp] selftest PASS (safe-mode active; CP bringup skipped)`,
   `[gpu/amd/cp] selftest PASS (<family> safety-gated; read-only GOP fallback)`
@@ -416,8 +414,10 @@ Each tier-1 vendor now has a dedicated driver TU under
   SKU / stepping), `PMC_INTR_EN_0` / `PFIFO_INTR` /
   `PBUS_INTR_0` (engine + bus liveness), and `PFB_PRI_RD`
   (memory-subsystem decode), then walks the firmware-loader for
-  the three standard GSP blobs (`gsp_rm.bin` / `gsp_log.bin` /
-  `bootloader.bin` under the open-firmware path policy). Pure
+  the GSP blobs under the open-firmware path policy: the chip's own
+  `gsp_tu10x.bin` / `gsp_ga10x.bin` / `gsp_ad10x.bin` /
+  `gsp_gb20x.bin`, then `gsp_rm.bin` (the fallback), `gsp_log.bin` and
+  `bootloader.bin`. Pure
   observation — not a single register is written, because
   unlike Intel (no firmware needed for `MI_NOOP`) and AMD (a few
   configuration writes are safe without microcode) NVIDIA
@@ -425,8 +425,12 @@ Each tier-1 vendor now has a dedicated driver TU under
   write to a PFIFO / PGRAPH register is safe. `Bringup` stays
   scaffold/`Unsupported` for the same reason — the smallest
   meaningful bring-up step is the GSP firmware push + RPC
-  channel, and that is multi-month work whose RPC schema has no
-  public documentation. `gpu.cpp` calls `Bringup` after `Probe`
+  channel. The boot sequence and RPC schema are published in NVIDIA's
+  `open-gpu-kernel-modules` and nouveau's GSP-RM code. The firmware
+  container parser, WPR layout and message queues exist as software
+  models; FWSEC, Booter, the RISC-V kick, the sequencer and INIT_DONE
+  are not implemented, so GSP never boots (see
+  [GPU Implementation Notes](../reference/GPU-Implementation-Notes.md)). `gpu.cpp` calls `Bringup` after `Probe`
   when the BAR0 decode is live and safe mode is off (the same gate
   as Intel/AMD), so a real NVIDIA boot logs the firmware validation,
   the WPR layout against the probed VRAM/BAR1 and the RPC ring
@@ -450,9 +454,10 @@ Each driver exposes:
     without firmware — see the `intel_gpu` bullet above).
   * **AMD** programs `CP_RB0_BASE` / `_BASE_HI` / `_CNTL` and
     read-back-verifies the writes (see the `amd_gpu` bullet
-    above). The CP itself stays inert until microcode is pushed;
-    submission-style verification needs the MEC/PFP/ME firmware
-    loader, which is the next gate.
+    above). On GFX9/GFX10 it then uploads PFP/CE/ME microcode, which
+    is implemented but unproven on silicon. Open: MEC firmware, and the
+    PSP-gated GFX11/GFX12 (RX 7000 and 9000), which DuetOS leaves on the
+    firmware framebuffer.
   * **NVIDIA** validates the staged GSP firmware, lays out the WPR,
     allocates and frees the RPC rings, and returns `Unsupported`
     without writing a GPU register (`// STUB:` at its phase-4 stop):
@@ -475,8 +480,8 @@ array of 32-byte partition entries — that
 [`intel/igsc`](https://github.com/intel/igsc) consumes when
 pushing firmware updates to the GSC over MEI.
 
-DuetOS does not yet ship an MEI driver, so we cannot push an
-update. The parser is wired into `intel::Probe()` purely as a
+DuetOS's MEI driver (`kernel/drivers/mei/`) is a PCI scaffold with no
+HECI protocol, so we cannot push an update. The parser is wired into `intel::Probe()` purely as a
 diagnostic: if the operator drops a firmware image at
 `/lib/firmware/duetos/open/intel-gsc/gsc.bin` (preferred) or
 `/lib/firmware/intel-gsc/gsc.bin` (vendor namespace), the boot
@@ -497,7 +502,7 @@ firmware-format self-tests. Bad-marker, oversized
 `num_entries`, entry-array-overflow, single-bogus-span, and
 manufacturing-flag-detection cases are all asserted.
 
-When the MEI subsystem lands, this parser becomes the
+When the HECI protocol lands, this parser becomes the
 front-end of the GSC update path: per-partition manifest
 validation (CPD/SHA-256 hash chain) plugs in at the same call
 site, then the updater walks each partition payload over the
@@ -514,10 +519,10 @@ the HECI bus protocol (H2M/M2H handshake, version negotiation,
 per-client multiplexing).
 
 `intel::Probe()` also looks up `guc.bin` and `huc.bin` under the
-firmware loader's open-firmware path policy — every Gen9+ GPU
-needs both blobs to bring up the command rings. The lookups are
-advisory today (no ring submission) and feed the existing
-`fwtrace show` ring.
+firmware loader's open-firmware path policy. The driver submits on
+the bare render ring and needs no firmware for it. `guc.bin` and
+`huc.bin` are only looked up and logged (they feed the existing
+`fwtrace show` ring); GuC upload is not implemented.
 
 ## Compositor Primitives
 
@@ -529,9 +534,9 @@ The compositor exposes:
 - Window-chrome primitives (titlebar gradient, X-glyph close,
   taskbar gradient)
 
-These are the same primitives the DirectX v0 DLLs (`d3d9` / `d3d11` /
-`d3d12` / `dxgi`) call into when an MSVC PE goes
-`D3D11CreateDeviceAndSwapChain -> ClearRenderTargetView -> Present`.
+The DirectX DLLs (`d3d9` / `d3d11` / `d3d12` / `dxgi`) do not call
+these. They are userland DLLs that draw in user mode (or, for D3D11,
+through `SYS_VK_CALL`) and present with `SYS_GDI_BITBLT`.
 
 See [DirectX v0 Path](../subsystems/DirectX.md).
 
@@ -792,8 +797,9 @@ Implemented:
   `vkCmdResetEvent`, `vkCmdWaitEvents`, `vkCmdBeginQuery`,
   `vkCmdEndQuery`, `vkCmdResetQueryPool`,
   `vkCmdWriteTimestamp`, `vkCmdBindDescriptorSets`. Each
-  opcode is appended to the command buffer's tape (32 ops
-  max). `vkResetCommandPool` resets every cb in the pool back
+  opcode is appended to the command buffer's tape, which starts
+  at 32 ops and grows to 1024; past that, recording returns
+  `ErrorOutOfHostMemory`. `vkResetCommandPool` resets every cb in the pool back
   to Initial.
 - `vkQueueSubmit` walks the tape:
   * `vkCmdClearColorImage` and `vkCmdBeginRenderPass` clears
@@ -862,8 +868,10 @@ Implemented:
   reads it back.  Small fixed-size table (16 most recent).
 - Format introspection: `vkGetPhysicalDeviceFormatProperties` /
   `vkGetPhysicalDeviceImageFormatProperties` (recognise
-  `VK_FORMAT_B8G8R8A8_UNORM` only; everything else reports
-  zero features / `ErrorFormatNotSupported`).
+  `B8G8R8A8_UNORM`, `R8G8B8A8_UNORM`, `R8_UNORM`, `R8G8_UNORM`,
+  `R16_UNORM`, `R32G32B32A32_SFLOAT`, `R8G8B8_UNORM`,
+  `B8G8R8_UNORM`, `R8G8B8A8_SRGB` and `R5G6B5_UNORM_PACK16`; anything
+  else reports zero features / `ErrorFormatNotSupported`).
 - Push descriptors: `vkCmdPushDescriptorSetKHR` records each
   write as a tape op for stats.
 - Secondary command buffers: `VkAllocateCommandBuffers2`
@@ -998,13 +1006,9 @@ and the boot `[gpu-domain-selftest]` DPMS leg on the live scanout.
 
 `kernel/drivers/video/theme.cpp` is a flat token table the window
 registry, taskbar, console, and cursor backing all sample on every
-recompose. Four themes ship:
-
-- **Classic** — teal / slate-blue (the original)
-- **Slate10** — Win10 x Unreal Slate hybrid
-- **Amber** — single-hue retro-CRT tribute
-- **Duet** — slate-charcoal with two accents (teal for native
-  DuetOS, amber for Win32 PE / document apps)
+recompose. 12 themes ship: Classic, Slate10, Amber, Duet, DuetLight,
+DuetBlue, DuetViolet, DuetGreen, DuetClassic, HighContrast, DuetAero
+and DuetAeroLight.
 
 `Ctrl+Alt+Y` cycles themes. See
 [Duet Theme Spec](../specifications/Duet-Theme-Spec.md).
@@ -1020,24 +1024,19 @@ recompose. Four themes ship:
   present (serial output is unaffected); the lock is hand-rolled and
   invisible to lockdep; a `domain restart drivers/gpu` issued before
   the boot's own `GpuInit` uses up that init (GpuInit is once per
-  start). Each `GpuInit` also re-maps BAR0 from the MMIO bump arena,
-  which never reclaims virtual ranges.
-- **Intel RCS executes `MI_NOOP` + `MI_STORE_DWORD_IMM`.** The
-  Render Command Streamer ring is programmed, alive (head catches
-  tail after a 64-NOOP batch), AND verified to actually execute
-  by the boot self-test's `MI_STORE_DWORD_IMM` probe (writes a
-  cookie value into a DMA-coherent scratch dword and reads it
-  back). Real workloads still need `MI_BATCH_BUFFER_START` + a
-  populated GTT, plus GuC/HuC firmware push (the firmware files
-  are located via `intel::Probe` but never uploaded — there is no
-  MEI driver to deliver them). On QEMU's emulated `-vga std` /
-  `-vga virtio` the Intel RCS path is correctly inert: those
-  devices report vendor IDs 0x1234 / 0x1AF4 and the
-  `IntelRcsRingSelfTest` emits the structural "no Intel device
-  — skipped" sentinel.
+  start).
+- **Intel ring paths are unproven.** The render ring, the
+  `MI_STORE_DWORD_IMM` probe, forcewake, GGTT, batch dispatch and the
+  blitter colour fill are in tree but have never run on a real GPU.
+  Under QEMU `-vga std` / `-vga virtio` (vendor IDs 0x1234 / 0x1AF4)
+  `IntelRcsRingSelfTest` prints "no Intel device — skipped". The ring
+  and store probe use physical addresses, not GGTT-mapped pages. Open:
+  real-hardware proof, copy blits, GDI wiring and display modeset.
+  GuC/HuC upload is not implemented (the files are only looked up).
 - **AMD CP execution is firmware-gated and real-hardware-only.** GFX9+
   hardware has `mmCP_RB0_BASE` / `_BASE_HI` / `_CNTL` programmed and
-  read-back verified. For GFX9/GFX10, `amd::Bringup` streams the
+  read-back checked by the driver (never run on a real GPU). For
+  GFX9/GFX10, `amd::Bringup` streams the
   required PFP/CE/ME images through the UCODE_DATA registers and keeps
   `CP_ME_CNTL` halted if any required image is missing. A complete
   direct upload enables the PM4 `WRITE_DATA` cookie probe, which polls
@@ -1047,13 +1046,17 @@ recompose. Four themes ship:
 - **NVIDIA Turing+ is observation-only.** The driver now reads
   a wider diagnostic register set (PMC_BOOT_0 / _42 / _8 +
   PMC_INTR_EN_0 + PFIFO_INTR + PBUS_INTR_0 + PFB_PRI_RD) and
-  probes the firmware loader for `gsp_rm.bin` / `gsp_log.bin` /
-  `bootloader.bin`, but writes nothing — every PFIFO-side effect
-  on Turing+ goes through the GSP RPC ring and there is no
-  smaller intermediate gate to land first. GSP firmware push +
-  RPC channel is a multi-month effort whose schema has no public
-  documentation (the only reference is reverse-engineering work
-  in the `nouveau` driver), so it stays the next gate.
+  probes the firmware loader for the per-chip GSP blob, then
+  `gsp_rm.bin` / `gsp_log.bin` / `bootloader.bin`, but writes nothing —
+  every PFIFO-side effect on Turing+ goes through the GSP RPC ring and
+  there is no smaller intermediate gate to land first. GSP firmware
+  push + RPC channel stays the next gate. The boot sequence and RPC
+  schema are published in NVIDIA's `open-gpu-kernel-modules` and
+  nouveau's GSP-RM code. The firmware container parser, WPR layout and
+  message queues exist as software models; FWSEC, Booter, the RISC-V
+  kick, the sequencer and INIT_DONE are not implemented, so GSP never
+  boots (see
+  [GPU Implementation Notes](../reference/GPU-Implementation-Notes.md)).
 - **No GPU command queue exposed to userland.** Submission is
   kernel-side direct register writes (virtio-gpu's tiny command
   set; Intel's NOOP submitter). The Vulkan ICD is still CPU-only

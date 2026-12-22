@@ -34,6 +34,10 @@
 
 ## Practical "build a fully-open DuetOS box" recipe
 
+These recipes are about firmware licensing, not DuetOS driver support.
+DuetOS targets x86_64 (not POWER9), has no TX/RX for the Intel I210 / I225 /
+I226, and its AR9271 driver uploads firmware but cannot connect.
+
 The only credible end-to-end open-firmware combo in 2026 is:
 
 - **CPU + boot:** Raptor Talos II / Blackbird (POWER9, Hostboot + Skiboot + OCC + self-boot engine, fully libre).
@@ -48,6 +52,12 @@ No fully-open x86 mainstream box exists. ThinkPad T480 with Libreboot + deguard 
 
 For "open driver, all closed firmware is redistributable, fits the
 DuetOS installer's blob-staging UX":
+
+This is about firmware licensing, not DuetOS driver support. Today DuetOS has
+no working driver for these Wi-Fi or Intel 2.5G parts, and uses AMD RX
+7000/9000 cards only through the firmware framebuffer. The installer
+blob staging does not exist yet. For wired networking the driver aimed at
+current boards is Realtek RTL8125/RTL8126, itself unproven on real hardware.
 
 - **CPU + boot:** any Coreboot-supported Intel 12-14th gen or AMD Ryzen 7000 / Ryzen AI 300 board (FSP + microcode staged at build time).
 - **GPU:** AMD Radeon RX 7000 / 9000 (RDNA3/4) — open `amdgpu`, redist firmware bundle.
