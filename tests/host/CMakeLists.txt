@@ -5650,7 +5650,7 @@ host_kernel_function(diag_minidump_emit_serialise diag/minidump.cpp "void EmitMi
 # (GNU builtins / inline asm), so like net_stack_restart it is Unix/Clang only.
 if(NOT MSVC)
 add_host_test(net_socket_ownership_deep)
-target_compile_definitions(test_net_socket_ownership_deep PRIVATE DUETOS_HOST_TEST=1)
+target_compile_definitions(test_net_socket_ownership_deep PRIVATE DUETOS_HOST_TEST=1 DUETOS_NET_STUBS_EXTERNAL_PIPES=1)
 target_compile_options(
     test_net_socket_ownership_deep
     PRIVATE

@@ -10,7 +10,12 @@
 //         released never names the socket later published in that slot.
 //   D-S7  a DNS answer is readable only through the receipt (transaction +
 //         owner) of the query it answers; a superseded query is told so.
+//   QUOTA one process cannot fill the pool, through any allocating path.
+//
+// The loopback pipes are a small model below (net_stubs.cpp is built with
+// DUETOS_NET_STUBS_EXTERNAL_PIPES): connected stream pairs need real ends.
 
+#include "ipc/pipe_pool.h"
 #include "mm/kheap.h"
 #include "net/socket.h"
 #include "net/stack.h"
@@ -28,6 +33,87 @@ namespace duetos::net
 {
 void NetUdpDispatch(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len);
 } // namespace duetos::net
+
+namespace
+{
+// As small as the kernel pool (16). A pipe is free once both ends are released.
+constexpr duetos::u32 kModelPipes = 16;
+
+struct ModelPipe
+{
+    bool read_end = false;
+    bool write_end = false;
+};
+
+ModelPipe g_pipes[kModelPipes];
+
+duetos::u32 LivePipes()
+{
+    duetos::u32 n = 0;
+    for (const ModelPipe& p : g_pipes)
+        n += (p.read_end || p.write_end) ? 1U : 0U;
+    return n;
+}
+} // namespace
+
+namespace duetos::ipc
+{
+i32 PipeAlloc()
+{
+    for (u32 i = 0; i < kModelPipes; ++i)
+    {
+        if (!g_pipes[i].read_end && !g_pipes[i].write_end)
+        {
+            g_pipes[i] = ModelPipe{true, true};
+            return static_cast<i32>(i);
+        }
+    }
+    return -1;
+}
+void PipeReleaseRead(u32 idx)
+{
+    if (idx < kModelPipes)
+        g_pipes[idx].read_end = false;
+}
+void PipeReleaseWrite(u32 idx)
+{
+    if (idx < kModelPipes)
+        g_pipes[idx].write_end = false;
+}
+// No test here moves stream bytes.
+i64 PipeRead(u32, u64, u64)
+{
+    return -1;
+}
+i64 PipeWrite(u32, u64, u64)
+{
+    return -1;
+}
+i64 PipeReadKernel(u32, u8*, u64)
+{
+    return -1;
+}
+i64 PipeWriteKernel(u32, const u8*, u64)
+{
+    return -1;
+}
+i64 PipeTryReadKernel(u32, u8*, u64)
+{
+    return kPipeErrWouldBlock;
+}
+i64 PipeTryWriteKernel(u32, const u8*, u64)
+{
+    return kPipeErrWouldBlock;
+}
+bool PipeReadReady(u32)
+{
+    return false;
+}
+bool PipeWriteReady(u32)
+{
+    return false;
+}
+} // namespace duetos::ipc
 
 namespace
 {
@@ -293,6 +379,113 @@ void TestInFlightDatagramIsCounted()
     ReleaseAll(hog, cap - 1);
 }
 
+// Accepted loopback children are charged to the listener's process. A child
+// whose two ends are shut down gives its pipes back but keeps its slot, so
+// the pipe pool does not bound this.
+enum class Loop
+{
+    V4,
+    V6,
+    Unix
+};
+
+constexpr char kUnixPath[] = "/run/quota.sock";
+
+u16 LoopDomain(Loop kind)
+{
+    if (kind == Loop::V4)
+        return kSocketDomainInet;
+    return kind == Loop::V6 ? kSocketDomainInet6 : kSocketDomainUnix;
+}
+
+bool LoopListen(Loop kind, u32 idx)
+{
+    bool bound = false;
+    if (kind == Loop::V4)
+        bound = SocketBind(idx, Ipv4Address{{127, 0, 0, 1}}, 40200);
+    else if (kind == Loop::V6)
+        bound = SocketBindV6(idx, Ipv6AddressLoopback(), 40201);
+    else
+        bound = SocketBindUnix(idx, kUnixPath, sizeof(kUnixPath) - 1);
+    return bound && SocketListen(idx, 4);
+}
+
+bool LoopConnect(Loop kind, u32 idx)
+{
+    if (kind == Loop::V4)
+        return SocketConnect(idx, Ipv4Address{{127, 0, 0, 1}}, 40200);
+    if (kind == Loop::V6)
+        return SocketConnectV6(idx, Ipv6AddressLoopback(), 40201);
+    return SocketConnectUnix(idx, kUnixPath, sizeof(kUnixPath) - 1);
+}
+
+void TestLoopbackChildrenAreCharged(Loop kind)
+{
+    const i32 listener = SocketAllocForOwner(LoopDomain(kind), kSocketTypeStream, kPidA);
+    CHECK(listener >= 0);
+    if (listener < 0)
+        return;
+    CHECK(LoopListen(kind, static_cast<u32>(listener)));
+
+    // Connect, accept, shut both ends down, close the client, keep the child.
+    std::array<i32, kSocketPoolCap> children{};
+    u32 n = 0;
+    while (n < kSocketPoolCap)
+    {
+        const i32 client = SocketAllocForOwner(LoopDomain(kind), kSocketTypeStream, kPidA);
+        if (client < 0)
+            break;
+        i32 child = -1;
+        if (LoopConnect(kind, static_cast<u32>(client)))
+            child = SocketAcceptNonblocking(static_cast<u32>(listener), nullptr, nullptr);
+        if (child >= 0)
+        {
+            CHECK(SocketShutdown(static_cast<u32>(child), 2));
+            children[n++] = child;
+        }
+        CHECK(SocketShutdown(static_cast<u32>(client), 2));
+        SocketRelease(static_cast<u32>(client));
+        if (child < 0)
+            break;
+    }
+
+    CHECK(n > 0);
+    CHECK(n + 1 <= kSocketPerOwnerCap);
+    CHECK(LivePipes() == 0);
+    const i32 kernel = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    CHECK(kernel >= 0);
+    const i32 other = SocketAllocForOwner(kSocketDomainInet, kSocketTypeStream, kPidB);
+    CHECK(other >= 0);
+    if (other >= 0)
+        SocketRelease(static_cast<u32>(other));
+    if (kernel >= 0)
+        SocketRelease(static_cast<u32>(kernel));
+    ReleaseAll(children, n);
+    SocketRelease(static_cast<u32>(listener));
+}
+
+// socketpair() obeys the same cap, and a refused pair leaves nothing behind.
+void TestSocketPairIsCharged()
+{
+    std::array<i32, kSocketPoolCap> hog{};
+    const u32 cap = FillFor(kPidA, hog);
+    CHECK(cap > 1);
+    if (cap <= 1)
+        return;
+    for (const u16 type : {kSocketTypeStream, kSocketTypeDgram})
+    {
+        i32 a = -1;
+        i32 b = -1;
+        CHECK(!SocketPairUnix(type, &a, &b, kPidA)); // at the cap
+        SocketRelease(static_cast<u32>(hog[0]));
+        CHECK(!SocketPairUnix(type, &a, &b, kPidA)); // room for one end only
+        hog[0] = SocketAllocForOwner(kSocketDomainInet, kSocketTypeStream, kPidA);
+        CHECK(hog[0] >= 0); // the first end was given back
+        CHECK(LivePipes() == 0);
+    }
+    ReleaseAll(hog, cap);
+}
+
 // ---------------------------------------------------------------- DNS ---
 
 struct OutboundDatagram
@@ -463,6 +656,10 @@ int main()
     TestOneProcessCannotExhaustThePool();
     TestKernelReserveSurvivesSeveralProcesses();
     TestInFlightDatagramIsCounted();
+    TestLoopbackChildrenAreCharged(Loop::V4);
+    TestLoopbackChildrenAreCharged(Loop::V6);
+    TestLoopbackChildrenAreCharged(Loop::Unix);
+    TestSocketPairIsCharged();
     TestDnsReceiptIsolation();
     if (g_failures != 0)
     {
