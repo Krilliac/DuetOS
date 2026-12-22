@@ -784,6 +784,58 @@ void TestRouteIsDecidedOncePerLookup()
     NetDnsSetRouteHook(nullptr);
 }
 
+u64 g_route_ticks = 0;
+
+// A policy that asks an encrypted resolver first: it takes its time, then has the address or allows plain DNS.
+DnsRoute SlowRoute(const char*, u64)
+{
+    Advance(g_route_ticks);
+    return DnsRoute{.kind = g_route, .answer = {{198, 51, 100, 77}}};
+}
+
+// The budget is for the answer to the query. The time the policy took before it does not count: a dead encrypted
+// resolver must not keep the fallback query from being sent, and an address that came late is still the address.
+void TestPolicyTimeIsNotTheAnswersTime()
+{
+    NetDnsSetRouteHook(SlowRoute);
+    for (const u64 ticks : {0u, 1u, 299u, 300u, 301u, 450u, 1200u})
+    {
+        g_route_ticks = ticks;
+        g_route = DnsRouteKind::Udp;
+        Prepare();
+        Answering(7);
+        const Lookup fallback = Resolved("slow.example", kPidA);
+        EXPECT_TRUE(fallback.status == DnsResolveStatus::Ok);
+        EXPECT_EQ(fallback.last, 7u);
+        EXPECT_TRUE(fallback.ticks < ticks + 5);
+
+        // Nobody answers the query either: it was sent, and waited for as long as without a policy.
+        Prepare();
+        const Lookup silent = Resolved("slow.example", kPidA);
+        EXPECT_TRUE(silent.status == DnsResolveStatus::TimedOut);
+        EXPECT_EQ(TakeQueries().size(), 1u);
+        EXPECT_TRUE(silent.ticks >= ticks + 3 * kSecond && silent.ticks <= ticks + 3 * kSecond + 1);
+
+        g_route = DnsRouteKind::Answered;
+        for (const u64 budget : {u64(1), 3 * kSecond})
+        {
+            Prepare();
+            const Lookup answered = Resolved("slow.example", kPidA, budget);
+            EXPECT_TRUE(answered.status == DnsResolveStatus::Ok);
+            EXPECT_EQ(answered.last, 77u);
+            EXPECT_EQ(answered.ticks, ticks);
+            EXPECT_EQ(TakeQueries().size(), 0u);
+        }
+
+        g_route = DnsRouteKind::Refused;
+        Prepare();
+        EXPECT_TRUE(Resolved("slow.example", kPidA).status == DnsResolveStatus::NotSent);
+        EXPECT_EQ(TakeQueries().size(), 0u);
+    }
+    g_route = DnsRouteKind::Udp;
+    NetDnsSetRouteHook(nullptr);
+}
+
 // The next query draws `port`. The stub generator steps s = s * a + c, and a query draws its id, then its port.
 void NextQueryDraws(u16 port)
 {
@@ -1097,6 +1149,7 @@ int main()
     TestPushedOutByItsOwnProcess();
     TestPushedOutWhileItIsSent();
     TestRouteIsDecidedOncePerLookup();
+    TestPolicyTimeIsNotTheAnswersTime();
     TestPortOfAnEndingLookup();
     TestServerFailureEndsTheWait();
     TestOddFailureReplies();
