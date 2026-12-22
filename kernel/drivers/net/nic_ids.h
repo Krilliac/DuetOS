@@ -489,7 +489,7 @@ constexpr bool IntelIsE1000eId(u16 did)
 }
 
 // Modern PCH I219-LM/V subset of e1000e (2016-2026: SPT through NVL).
-// Distinct from the two QEMU-emulated functional profiles (0x100E / 0x10D3).
+// Distinct from the three QEMU-emulated functional profiles (0x100E / 0x100F / 0x10D3).
 constexpr bool IntelIsI219Id(u16 did)
 {
     switch (did)
