@@ -66,8 +66,20 @@ so `qemu -kernel` does not boot it. Run a profile with its verdict:
 tools/test/profile-boot-smoke.sh <profile> build/x86_64-debug
 ```
 
-where `<profile>` is `pe-hello`, `pe-winapi`, `pe-winkill`, `linux`,
-`browser`, `cancellation-smp` or `bringup`. To boot without the verdict:
+where `<profile>` is one of these (the cmdline token is in the second
+column):
+
+| `<profile>` | cmdline | Spawns |
+|---|---|---|
+| `pe-hello` | `smoke=pe-hello` | `hello_pe.exe` |
+| `pe-winapi` | `smoke=pe-winapi` | `hello_winapi.exe` |
+| `pe-winkill` | `smoke=pe-winkill` | `windows_kill.exe` |
+| `linux` | `smoke=linux` | the Linux smoke |
+| `browser` | `smoke=browser` | `browser_pe.exe` + `mini_browser.exe` |
+| `cancellation-smp` | `smoke=cancellation-smp` | the four SMP cancellation races |
+| `bringup` | `smoke=bringup` | nothing (boots to desktop) |
+
+To boot without the verdict:
 
 ```
 DUETOS_SMOKE_PROFILE=<profile> tools/qemu/run.sh build/x86_64-debug/duetos.iso
