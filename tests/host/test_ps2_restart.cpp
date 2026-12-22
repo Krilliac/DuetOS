@@ -756,6 +756,139 @@ void TwoKeysHeldAndAnInjector()
     ExpectKey('5', true, 0);
 }
 
+// What was typed just before the reset and not read yet is still read, and as
+// what was typed then: the releases come after it, not before.
+void AnUnreadPressAcrossAReset(void (*reset)())
+{
+    CapsLockSet(false);
+    Scan(kScan5);
+    reset();
+    Scan(kScanShift);
+    Scan(kScan5);
+    ExpectKey('5', false, 0);
+    ExpectKey('5', true, 0);
+    ExpectKey(kKeyNone, false, kKeyModShift);
+    ExpectKey('%', false, kKeyModShift);
+    Scan(kScan5 | kScanBreak);
+    ExpectKey('%', true, kKeyModShift);
+    Scan(kScanShift | kScanBreak);
+    ExpectKey(kKeyNone, true, 0);
+}
+
+void AnUnreadShiftAcrossAReset(void (*reset)())
+{
+    CapsLockSet(false);
+    Scan(kScanShift);
+    reset();
+    Scan(kScan5);
+    ExpectKey(kKeyNone, false, kKeyModShift);
+    ExpectKey('5', false, 0);
+    Scan(kScan5 | kScanBreak);
+    ExpectKey('5', true, 0);
+}
+
+// The release did arrive, unread: it is the only one.
+void AnUnreadReleaseAcrossAReset(void (*reset)())
+{
+    CapsLockSet(false);
+    Scan(kScan5);
+    ExpectKey('5', false, 0);
+    Scan(kScan5 | kScanBreak);
+    reset();
+    Scan(kScan5);
+    ExpectKey('5', true, 0);
+    ExpectKey('5', false, 0);
+    Scan(kScan5 | kScanBreak);
+    ExpectKey('5', true, 0);
+}
+
+// The keys without a character: every one of them that is down gets a release.
+void NamedAndExtendedKeysHeldAcrossAReset()
+{
+    struct Named
+    {
+        bool extended;
+        u8 scan;
+        u16 code;
+    };
+    constexpr Named kKeys[] = {
+        {false, 0x01, kKeyEsc},      {false, 0x0E, kKeyBackspace}, {false, 0x0F, kKeyTab},
+        {false, 0x1C, kKeyEnter},    {false, 0x3B, kKeyF1},        {false, 0x3C, kKeyF2},
+        {false, 0x3D, kKeyF3},       {false, 0x3E, kKeyF4},        {false, 0x3F, kKeyF5},
+        {false, 0x40, kKeyF6},       {false, 0x41, kKeyF7},        {false, 0x42, kKeyF8},
+        {false, 0x43, kKeyF9},       {false, 0x44, kKeyF10},       {false, 0x57, kKeyF11},
+        {false, 0x58, kKeyF12},      {true, 0x48, kKeyArrowUp},    {true, 0x50, kKeyArrowDown},
+        {true, 0x4B, kKeyArrowLeft}, {true, 0x4D, kKeyArrowRight}, {true, 0x47, kKeyHome},
+        {true, 0x4F, kKeyEnd},       {true, 0x49, kKeyPageUp},     {true, 0x51, kKeyPageDown},
+        {true, 0x52, kKeyInsert},    {true, 0x53, kKeyDelete},
+    };
+    CapsLockSet(false);
+    const auto send = [](const Named& key, u8 edge)
+    {
+        if (key.extended)
+            Scan(0xE0);
+        Scan(static_cast<u8>(key.scan | edge));
+    };
+    for (const Named& key : kKeys)
+    {
+        send(key, 0);
+        ExpectKey(key.code, false, 0);
+    }
+    RestartTheModule();
+    Scan(kScan5);
+    for (const Named& key : kKeys)
+        ExpectKey(key.code, true, 0);
+    ExpectKey('5', false, 0);
+    Scan(kScan5 | kScanBreak);
+    ExpectKey('5', true, 0);
+
+    // One that did go up is not released again.
+    for (const Named& key : kKeys)
+    {
+        send(key, 0);
+        ExpectKey(key.code, false, 0);
+        send(key, kScanBreak);
+        ExpectKey(key.code, true, 0);
+    }
+    RestartTheModule();
+    Scan(kScan5);
+    ExpectKey('5', false, 0);
+    Scan(kScan5 | kScanBreak);
+    ExpectKey('5', true, 0);
+}
+
+// Ctrl+Alt+Del down at the reset: its Delete never reaches a program, the
+// release neither, and the next chord raises the key again.
+void TheAttentionChordHeldAcrossAReset()
+{
+    const auto chord = []
+    {
+        Scan(0x1D);
+        ExpectKey(kKeyNone, false, 0);
+        Scan(0x38);
+        ExpectKey(kKeyNone, false, 0);
+        Scan(0xE0);
+        Scan(0x53);
+        ExpectKey(kKeySecureAttention, false, 0);
+    };
+    CapsLockSet(false);
+    chord();
+    RestartTheModule();
+    Scan(kScan5);
+    ExpectKey(kKeyNone, false, 0);
+    ExpectKey('5', false, 0);
+    Scan(kScan5 | kScanBreak);
+    ExpectKey('5', true, 0);
+    chord();
+    Scan(0xE0);
+    Scan(0x53 | kScanBreak);
+    ExpectKey(kKeyNone, false, 0);
+    Scan(0x38 | kScanBreak);
+    ExpectKey(kKeyNone, true, 0);
+    Scan(0x1D | kScanBreak);
+    ExpectKey(kKeyNone, true, 0);
+}
+
 void Run(const char* name, void (*test)())
 {
     try
@@ -800,6 +933,17 @@ int main()
     Run("modifier held", AModifierHeldAcrossAReset);
     Run("cut prefix", APrefixCutOffByAReset);
     Run("two keys and an injector", TwoKeysHeldAndAnInjector);
+    Run("unread press, module restart", [] { AnUnreadPressAcrossAReset(RestartTheModule); });
+    Run("unread press, S3", [] { AnUnreadPressAcrossAReset(SleepS3); });
+    Run("unread press, S0ix", [] { AnUnreadPressAcrossAReset(SleepS0ix); });
+    Run("unread shift, module restart", [] { AnUnreadShiftAcrossAReset(RestartTheModule); });
+    Run("unread shift, S3", [] { AnUnreadShiftAcrossAReset(SleepS3); });
+    Run("unread shift, S0ix", [] { AnUnreadShiftAcrossAReset(SleepS0ix); });
+    Run("unread release, module restart", [] { AnUnreadReleaseAcrossAReset(RestartTheModule); });
+    Run("unread release, S3", [] { AnUnreadReleaseAcrossAReset(SleepS3); });
+    Run("unread release, S0ix", [] { AnUnreadReleaseAcrossAReset(SleepS0ix); });
+    Run("named keys held", NamedAndExtendedKeysHeldAcrossAReset);
+    Run("attention chord held", TheAttentionChordHeldAcrossAReset);
     g_stop = true;
     duetos::sched::WaitQueueWakeOne(nullptr);
     command_task.join();
