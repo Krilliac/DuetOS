@@ -110,7 +110,8 @@ constinit duetos::sched::WaitQueue g_readers{};
 // arithmetic that SatU64 would freeze).
 constinit util::SatU64 g_irqs_seen = 0;
 constinit util::SatU64 g_packets_decoded = 0;
-constinit util::SatU64 g_bytes_dropped = 0;
+// Atomic: the IRQ handler counts resync bytes outside g_ring_lock.
+constinit util::SatAtomicU64 g_bytes_dropped = 0;
 
 // "Available" guard. Ps2MouseInit flips this true only after the
 // mouse ACKed its enable-reporting command. If init failed softly,
