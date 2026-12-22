@@ -12127,3 +12127,73 @@ add_host_test(cyclic_selftest_wait)
 add_host_test(selfthink_persist_flush)
 target_compile_definitions(test_selfthink_persist_flush PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_selfthink_persist_flush PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/diag/selfthink_persist.cpp")
+
+# m-overlays: the overlay that is drawn on top gets the keys and the clicks, and nothing below sees the pointer.
+# A span or function the tree does not have yet extracts as an empty fragment, so each fixture builds and the missing
+# behaviour fails at run time.
+function(host_kernel_span_optional target source begin_marker end_marker output)
+    set(path "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/${source}")
+    file(READ "${path}" contents)
+    string(FIND "${contents}" "${begin_marker}" start)
+    if(start LESS 0)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${output}.inc" CONTENT "\n")
+        target_include_directories(test_${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    else()
+        fuvm_extract_span(${target} ${source} "${begin_marker}" "${end_marker}" ${output})
+    endif()
+endfunction()
+# The mouse and keyboard readers' own overlay blocks (verbatim spans of kernel/core/boot_tasks.cpp), the start-menu
+# toggle and the overlay closer, over stand-in surfaces that record who got what.
+add_host_test(overlay_input_order)
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "        if (press_edge && !menu_handled && duetos::drivers::video::AeroStartMenuIsOpen()"
+    "duetos::drivers::video::OskHandleMouse(cx, cy, press_edge, release_edge))\n        {\n            need_compose = true;\n            menu_handled = true;\n        }"
+    oio_press_chain)
+host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
+    "        const bool shell_press_withheld =" ";" oio_press_latch)
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "        else if (!menu_handled &&"
+    "line_arbiter.apps.Deliver(p.source, p.buttons);\n            }\n        }"
+    oio_native_gate)
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "        if (duetos::drivers::video::AeroStartMenuIsOpen() && !ctrl && !alt && !meta"
+    "                if (consumed)\n                {\n                    continue;\n                }\n            }\n        }"
+    oio_key_chain)
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "\n        if (meta && !alt && !ctrl && (ev.code == '`' || ev.code == '~'))"
+    "quake-shell toggle\\n\");\n            continue;\n        }"
+    oio_quake_hotkey)
+host_kernel_function(overlay_input_order core/boot_tasks.cpp "void CloseOverlaysForQuickLauncher" oio_close_overlays)
+host_kernel_function_optional(overlay_input_order core/boot_tasks.cpp "void QuakeShellToggleExclusive" oio_quake_toggle_exclusive)
+host_kernel_function(overlay_input_order core/boot_tasks.cpp "void StartMenuToggleLocked" oio_start_menu_toggle)
+# The modal dialog is the top of that order and belongs to the session that opened it: the gate and the desktop
+# handover end it (rest-1, kernel-core-1). The dialog's own state machine, the gate and the scrub table, verbatim.
+fuvm_extract_span(overlay_input_order drivers/video/dialog.cpp
+    "enum class DialogKind : u8"
+    "    return g_pending.pending || g_pending.firing;\n}"
+    oio_dialog_state)
+host_kernel_function(overlay_input_order drivers/video/dialog.cpp "void Resolve" oio_dialog_resolve)
+host_kernel_function(overlay_input_order drivers/video/dialog.cpp "bool InputBoxOpen" oio_dialog_input_box_open)
+host_kernel_function(overlay_input_order drivers/video/dialog.cpp "bool MessageBoxOpen" oio_dialog_message_box_open)
+host_kernel_function(overlay_input_order drivers/video/dialog.cpp "bool DialogIsActive" oio_dialog_is_active)
+host_kernel_function(overlay_input_order drivers/video/dialog.cpp "bool DialogDrainResolved" oio_dialog_drain)
+host_kernel_function(overlay_input_order drivers/video/dialog.cpp "bool DialogFeedKey" oio_dialog_feed_key)
+host_kernel_function(overlay_input_order drivers/video/dialog.cpp "bool DialogFeedChar" oio_dialog_feed_char)
+host_kernel_function_optional(overlay_input_order drivers/video/dialog.cpp "void DialogCancelForSessionChange" oio_dialog_cancel_for_session_change)
+host_kernel_function(overlay_input_order core/boot_tasks.cpp "void ShellOverlaysCloseForGate" oio_overlays_close_for_gate)
+host_kernel_function(overlay_input_order security/login.cpp "void LoginActiveStore" oio_login_active_store)
+host_kernel_function(overlay_input_order security/login.cpp "void ClearField" oio_login_clear_field)
+host_kernel_function(overlay_input_order security/login.cpp "void LoginStart" oio_login_start)
+fuvm_extract_span(overlay_input_order security/login.cpp "struct DesktopScrubHook\n{" "\n};" oio_scrub_hook_struct)
+fuvm_extract_span(overlay_input_order security/login.cpp "constexpr DesktopScrubHook kDesktopScrubHooks[] = {" "\n};" oio_scrub_hook_table)
+host_kernel_function(overlay_input_order security/login.cpp "void ScrubDesktopAppState" oio_scrub_app_state)
+# video-ui-4: TrackPopupMenu aligns against the popup's real size (menu_layout.h), not a private copy of the old
+# 22 px rows. The syscall's own alignment lines over the real layout helpers.
+add_host_test(track_popup_align)
+fuvm_extract_span(track_popup_align subsystems/win32/window_syscall.cpp
+    "constexpr u32 kTpFlagCenterAlign = 0x0004;" "constexpr u32 kTpFlagBottomAlign = 0x0020;" tpa_flags)
+host_kernel_span_optional(track_popup_align subsystems/win32/window_syscall.cpp
+    "constexpr u32 kMenuWidth = 240;" "constexpr u32 kMenuVPadding = 4;" tpa_private_geometry)
+fuvm_extract_span(track_popup_align subsystems/win32/window_syscall.cpp
+    "    const u32 menu_h =" "        ay -= static_cast<i64>(menu_h);" tpa_align)

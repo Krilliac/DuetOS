@@ -1,0 +1,111 @@
+// TrackPopupMenu alignment against the popup's real geometry.
+//
+// TPM_BOTTOMALIGN / TPM_VCENTERALIGN / TPM_RIGHTALIGN / TPM_CENTERALIGN shift
+// the anchor by the panel's size before the menu opens. The syscall kept a
+// private copy of the old sizes (22 px rows, 4 px padding); rows are 28 px
+// now, separators 9 px and the padding 5 + 5, so a bottom-aligned menu of 8
+// rows ran 54 px past its anchor and covered the pointer.
+//
+// Compiled verbatim from kernel/subsystems/win32/window_syscall.cpp: the
+// TPM_* alignment bits and DoWinTrackPopup's alignment lines, over the real
+// kernel/drivers/video/menu_layout.h. The private size constants are taken
+// too while the tree still has them, so the fixture builds either way.
+#include "host_test_helper.h"
+
+#include "drivers/video/menu_layout.h"
+#include "util/types.h"
+
+#include <initializer_list>
+
+namespace duetos::subsystems::win32
+{
+using namespace duetos::drivers::video;
+
+#include "tpa_flags.inc"
+#include "tpa_private_geometry.inc"
+
+namespace
+{
+
+struct Request
+{
+    u32 root_count;
+    i32 screen_x;
+    i32 screen_y;
+    u32 flags;
+};
+
+MenuItem g_tp_items[16] = {};
+
+struct Origin
+{
+    i64 x;
+    i64 y;
+};
+
+// Top-left corner DoWinTrackPopup hands to MenuOpen (before its screen clamp).
+Origin Align(const Request& req)
+{
+#include "tpa_align.inc"
+    return {ax, ay};
+}
+
+u32 FillRows(u32 count, u32 separator_a, u32 separator_b)
+{
+    for (u32 i = 0; i < count; ++i)
+    {
+        g_tp_items[i] = {};
+        g_tp_items[i].label = "Row";
+        g_tp_items[i].action_id = 100u + i;
+        if (i == separator_a || i == separator_b)
+        {
+            g_tp_items[i].label = nullptr;
+            g_tp_items[i].action_id = 0;
+            g_tp_items[i].flags = kMenuItemFlagSeparator;
+        }
+    }
+    return MenuPanelHeightFor(g_tp_items, count);
+}
+
+void TestABottomAlignedPopupEndsAtItsAnchor()
+{
+    constexpr u32 kNone = 99u;
+    for (const u32 rows : {1u, 4u, 8u, 16u})
+    {
+        const i64 h = FillRows(rows, kNone, kNone);
+        const Origin o = Align({rows, 640, 500, kTpFlagBottomAlign});
+        EXPECT_EQ(o.y + h, static_cast<i64>(500));
+        EXPECT_EQ(o.x, static_cast<i64>(640));
+    }
+    // Separators are short rows: the height is a sum, not rows * height.
+    const i64 h = FillRows(8, 2, 5);
+    EXPECT_EQ(h, static_cast<i64>(6u * duetos::drivers::video::kMenuRowHeight + 2u * kMenuSeparatorHeight + 2u * kMenuPanelPadY));
+    const Origin o = Align({8, 640, 720, kTpFlagBottomAlign});
+    EXPECT_EQ(o.y + h, static_cast<i64>(720));
+}
+
+void TestTheOtherAlignments()
+{
+    constexpr u32 kNone = 99u;
+    const i64 h = FillRows(8, 3, kNone);
+    const Origin centred = Align({8, 640, 500, kTpFlagVCenterAlign | kTpFlagCenterAlign});
+    EXPECT_EQ(centred.y + h / 2, static_cast<i64>(500));
+    EXPECT_EQ(centred.x + static_cast<i64>(kMenuPanelWidth / 2), static_cast<i64>(640));
+    const Origin right = Align({8, 640, 500, kTpFlagRightAlign});
+    EXPECT_EQ(right.x + static_cast<i64>(kMenuPanelWidth), static_cast<i64>(640));
+    EXPECT_EQ(right.y, static_cast<i64>(500));
+    // TPM_LEFTALIGN | TPM_TOPALIGN: the anchor is the top-left corner.
+    const Origin plain = Align({8, 640, 500, 0});
+    EXPECT_EQ(plain.x, static_cast<i64>(640));
+    EXPECT_EQ(plain.y, static_cast<i64>(500));
+}
+
+} // namespace
+} // namespace duetos::subsystems::win32
+
+int main()
+{
+    duetos::subsystems::win32::TestABottomAlignedPopupEndsAtItsAnchor();
+    duetos::subsystems::win32::TestTheOtherAlignments();
+    return ::duetos_host_test::finish_main("track_popup_align");
+}
