@@ -377,7 +377,7 @@ SocketRef SocketFindUnixBoundRef(const char* path, u32 path_len, u16 type);
 
 /// Create a connected AF_UNIX socketpair (SOCK_STREAM or SOCK_DGRAM).
 /// Both ends are charged to `owner` (see SocketAllocForOwner).
-bool SocketPairUnix(u16 type, i32* out_a, i32* out_b, u64 owner = 0, i32* out_error = nullptr);
+bool SocketPairUnix(u16 type, i32* out_a, i32* out_b, u64 owner, i32* out_error = nullptr);
 
 /// Bind / connect / send on AF_UNIX sockets.
 bool SocketBindUnix(u32 idx, const char* path, u32 path_len);

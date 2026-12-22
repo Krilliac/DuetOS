@@ -275,7 +275,7 @@ void TestGenerationTagsNeverAliasRecycledSlot()
     // Unix peer refs carry the peer's incarnation.
     i32 a = -1;
     i32 b = -1;
-    CHECK(SocketPairUnix(kSocketTypeDgram, &a, &b)); // stream pairs need real pipes
+    CHECK(SocketPairUnix(kSocketTypeDgram, &a, &b, 0)); // stream pairs need real pipes
     const SocketRef peer = SocketUnixPeerRef(static_cast<u32>(a));
     CHECK(peer.idx == static_cast<u32>(b));
     CHECK(peer.generation == SocketRefOf(static_cast<u32>(b)).generation);
