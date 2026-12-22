@@ -183,6 +183,9 @@ and `kernel/net/nfs.cpp`. Both follow the same rules:
   `VfsNode`, fails closed after `mount -u` and a new mount reuse the slot: it
   resolves to nothing rather than to the new mount.
 
+Win32 `CreateFile` cannot open a file on an SMB2 or NFSv3 mount: the
+file router has no arm for either backend.
+
 Host tests: `tests/host/test_smb2_vfs_io_lg.cpp`,
 `tests/host/test_nfs_vfs_io_lg.cpp`.
 
