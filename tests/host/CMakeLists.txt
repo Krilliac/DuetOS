@@ -11840,3 +11840,7 @@ target_compile_definitions(
         DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
 )
 host_kernel_function(duetfs_foreign_format shell/shell_storage.cpp "void CmdMkfs" b1_cmd_mkfs)
+
+# g-vmm: which breakpoints duetos-vmm keeps, plants and refuses, and when its
+# debug exits are on (tools/vmm/src/debug/breakpoints.h, no Windows types).
+add_host_test(vmm_breakpoints)
