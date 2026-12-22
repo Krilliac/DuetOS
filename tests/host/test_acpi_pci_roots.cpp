@@ -310,6 +310,34 @@ void TestIdForms()
     EXPECT_TRUE(r.buses == (Buses{0x00, 0x40, 0x60, 0x80}));
 }
 
+// A _CID list may name its ids as strings, as integers, or as both.
+void TestCidListOfStrings()
+{
+    Reset();
+    HostBridge("PCI0");
+    Add(HostBridge("PCI1") + "._BBN", AmlObjectKind::Name, {0x0A, 0x40});
+    const auto with_cid_list = [](const char* name, u8 bus, AmlObjectKind kind, const Bytes& cid)
+    {
+        const std::string dev = std::string("\\_SB.") + name;
+        Add(dev, AmlObjectKind::Device);
+        Add(dev + "._HID", AmlObjectKind::Name, Str("ACPI0016"));
+        Add(dev + "._CID", kind, cid);
+        Add(dev + "._BBN", AmlObjectKind::Name, {0x0A, bus});
+    };
+    with_cid_list("CXL0", 0x80, AmlObjectKind::Name,
+                  Packaged(0x12, Concat({{0x02}, Str("PNP0A08"), Str("PNP0A03")})));
+    with_cid_list("CXL1", 0xA0, AmlObjectKind::Name,
+                  Packaged(0x12, Concat({{0x02}, Int(0x12345678u), Str("PNP0A03")})));
+    with_cid_list("CXL2", 0xC0, AmlObjectKind::Method,
+                  Return(Packaged(0x12, Concat({{0x02}, Str("ABCD0001"), Str("PNP0A08")}))));
+    // Neither id: not a host bridge.
+    with_cid_list("LNKB", 0xE0, AmlObjectKind::Name,
+                  Packaged(0x12, Concat({{0x03}, Str("PNP0A05"), Str("PNP0A08X"), Str("PNP0A0")})));
+    const Roots r = Scan();
+    EXPECT_TRUE(r.complete);
+    EXPECT_TRUE(r.buses == (Buses{0x00, 0x40, 0x80, 0xA0, 0xC0}));
+}
+
 // Empty sockets are declared and absent; another segment has its own numbers.
 void TestAbsentAndOtherSegmentSkipped()
 {
@@ -420,6 +448,7 @@ int main()
     TestQemuTwoRoots();
     TestSingleRootIsBusZero();
     TestIdForms();
+    TestCidListOfStrings();
     TestAbsentAndOtherSegmentSkipped();
     TestCrsWhenBbnIsNoHelp();
     TestUnknownNumberIsIncomplete();
