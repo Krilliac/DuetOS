@@ -148,6 +148,12 @@ typedef struct DxVkVertexV0
 
 #define DX_VK_VB_BYTES (64u * 1024u)
 
+/* Commands one kernel command buffer holds (kCmdTapeCapacity in
+ * kernel/subsystems/graphics/graphics_vk_internal.h). The kernel refuses the
+ * next one and then the whole buffer at End, so the back end counts. */
+#define DX_VK_TAPE_COMMANDS 1024u
+#define DX_VK_COMMANDS_PER_DRAW 2u /* CmdBindVertexBuffer + CmdDraw */
+
 /* ---------------------------------------------------------------- *
  * Backend state + lifecycle                                         *
  * ---------------------------------------------------------------- */
@@ -167,6 +173,7 @@ typedef struct DxVkBackend
     BYTE* pixels;  /* mapped image backing (width * height * 4) */
     BYTE* vb_map;  /* mapped vertex staging (DX_VK_VB_BYTES) */
     UINT vb_cursor;
+    UINT cmd_count; /* commands recorded since Begin */
     UINT width, height;
     int active;  /* full ladder is live */
     int cb_open; /* a frame's command buffer is recording */
@@ -287,30 +294,8 @@ static DX_NO_BUILTIN inline int dx_vk_frame_open(DxVkBackend* be)
         return 0;
     be->cb_open = 1;
     be->vb_cursor = 0;
+    be->cmd_count = 0;
     return 1;
-}
-
-/* Record a full-image clear (opens the frame if needed). */
-static DX_NO_BUILTIN inline int dx_vk_record_clear(DxVkBackend* be, DWORD argb)
-{
-    if (!dx_vk_frame_open(be))
-        return 0;
-    return vk_syscall4(DxVkOp_CmdClearColorImage, 0, (long long)be->cmd_buf, (long long)be->image, (long long)argb) ==
-           1;
-}
-
-/* Record one triangle-list draw covering `vertex_count` records
- * starting at byte `first_offset` of the staging buffer. */
-static DX_NO_BUILTIN inline int dx_vk_record_draw(DxVkBackend* be, UINT first_offset, UINT vertex_count)
-{
-    if (!be->cb_open || vertex_count == 0)
-        return 0;
-    if (vk_syscall5(DxVkOp_CmdBindVertexBuffer, 0, (long long)be->cmd_buf, 0 /*binding*/, (long long)be->vb,
-                    (long long)first_offset) != 1)
-        return 0;
-    /* r10 packs (vertex_count << 32) | first_vertex. first_vertex
-     * stays 0 — the bind offset already addressed the records. */
-    return vk_syscall3(DxVkOp_CmdDraw, 0, (long long)be->cmd_buf, (long long)(((UINT64)vertex_count << 32) | 0u)) == 1;
 }
 
 /* End + submit the open frame so the kernel rasterizer paints
@@ -323,6 +308,41 @@ static DX_NO_BUILTIN inline int dx_vk_flush(DxVkBackend* be)
     if (vk_syscall2(DxVkOp_EndCommandBuffer, 0, (long long)be->cmd_buf) != 1)
         return 0;
     return vk_syscall3(DxVkOp_QueueSubmit, 0, (long long)be->queue, (long long)be->cmd_buf) == 1;
+}
+
+/* Record a full-image clear (opens the frame if needed). On a full tape the
+ * recorded part is submitted first; the clear then covers all of it, so nothing
+ * has to be synced in between. */
+static DX_NO_BUILTIN inline int dx_vk_record_clear(DxVkBackend* be, DWORD argb)
+{
+    if (be->cb_open && be->cmd_count >= DX_VK_TAPE_COMMANDS && !dx_vk_flush(be))
+        return 0;
+    if (!dx_vk_frame_open(be))
+        return 0;
+    ++be->cmd_count;
+    return vk_syscall4(DxVkOp_CmdClearColorImage, 0, (long long)be->cmd_buf, (long long)be->image, (long long)argb) ==
+           1;
+}
+
+/* Does one more draw fit the open command buffer? */
+static inline int dx_vk_draw_fits(const DxVkBackend* be)
+{
+    return be->cmd_count + DX_VK_COMMANDS_PER_DRAW <= DX_VK_TAPE_COMMANDS;
+}
+
+/* Record one triangle-list draw covering `vertex_count` records
+ * starting at byte `first_offset` of the staging buffer. */
+static DX_NO_BUILTIN inline int dx_vk_record_draw(DxVkBackend* be, UINT first_offset, UINT vertex_count)
+{
+    if (!be->cb_open || vertex_count == 0)
+        return 0;
+    be->cmd_count += DX_VK_COMMANDS_PER_DRAW;
+    if (vk_syscall5(DxVkOp_CmdBindVertexBuffer, 0, (long long)be->cmd_buf, 0 /*binding*/, (long long)be->vb,
+                    (long long)first_offset) != 1)
+        return 0;
+    /* r10 packs (vertex_count << 32) | first_vertex. first_vertex
+     * stays 0 — the bind offset already addressed the records. */
+    return vk_syscall3(DxVkOp_CmdDraw, 0, (long long)be->cmd_buf, (long long)(((UINT64)vertex_count << 32) | 0u)) == 1;
 }
 
 #endif /* DUETOS_DX_VK_H */

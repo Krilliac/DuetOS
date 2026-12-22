@@ -274,9 +274,11 @@ D3D11 Vulkan back-end limits (v0):
   other entry points never reach the D3D11 draw path. Instancing
   replays the draw per instance, as the software path does.
 - **Bounded per-frame capacity** — a 64 KiB vertex staging buffer
-  (~2730 triangles) and the kernel's 32-op command tape. Overflow
-  submits what's recorded and finishes the draw in software (kept
-  ordering-correct by the flush-then-sync step).
+  (~2730 triangles) and the kernel's 1024-command tape (a draw takes
+  two). d3d11 counts both and, before one overflows, submits what is
+  recorded and finishes the frame in software (kept ordering-correct
+  by the flush-then-sync step). It must not find out by being refused:
+  the kernel rejects a whole command buffer that lost a command.
 - **No texture sampling / SRVs** on either back end.
 - **Pixel sync copy** — the kernel-painted image backing is copied
   into the user-heap back buffer at flush, because

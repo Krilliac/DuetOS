@@ -134,6 +134,11 @@ static inline int dx_vk_flush(DxVkBackend* be)
     (void)be;
     return 0;
 }
+static inline int dx_vk_draw_fits(const DxVkBackend* be)
+{
+    (void)be;
+    return 0;
+}
 #endif
 
 /* ---------------------------------------------------------------- *
@@ -1818,7 +1823,7 @@ static D11_COLD void ctx_ClearRenderTargetView(ID3D11ContextImpl* self, ID3D11RT
         }
         if (dx_vk_record_clear(&g_d3d11_vk, argb))
             return;
-        /* Record failed (tape full / kernel resource pressure):
+        /* Record failed (kernel resource pressure):
          * land what's recorded so ordering holds, then take the
          * software clear on top. */
         static int g_logged_clear_fallback = 0;
@@ -3303,6 +3308,19 @@ static int d3d11_vk_batch_begin(ID3D11ContextImpl* self, UINT vertex_records, ID
         d3d11_vk_flush_and_sync(g_d3d11_vk_bb);
         return 0;
     }
+    if (!dx_vk_draw_fits(&g_d3d11_vk))
+    {
+        /* Tape full: the same way out. The kernel would refuse this draw and
+         * then the whole command buffer. */
+        static int g_logged_tape_full = 0;
+        if (!g_logged_tape_full)
+        {
+            g_logged_tape_full = 1;
+            dx_dbg("[d3d11] vk command tape full; software path for the rest of this frame");
+        }
+        d3d11_vk_flush_and_sync(g_d3d11_vk_bb);
+        return 0;
+    }
     g_d3d11_vk_batch_on = 1;
     g_d3d11_vk_batch_start = g_d3d11_vk.vb_cursor;
     return 1;
@@ -3341,13 +3359,14 @@ static D11_COLD void d3d11_vk_batch_commit(void)
     }
     if (!dx_vk_record_draw(&g_d3d11_vk, g_d3d11_vk_batch_start, count))
     {
-        /* Tape full / record failure: drop this draw, keep the
-         * frame's earlier ops intact. */
+        /* The kernel ran out of memory for the tape (its length was checked at
+         * batch_begin). It refuses the whole command buffer at End, so this
+         * frame keeps the previous picture. */
         static int g_logged_draw_record = 0;
         if (!g_logged_draw_record)
         {
             g_logged_draw_record = 1;
-            dx_dbg("[d3d11] vk draw record failed; draw dropped");
+            dx_dbg("[d3d11] vk draw record failed; frame dropped");
         }
         g_d3d11_vk.vb_cursor = g_d3d11_vk_batch_start;
     }
