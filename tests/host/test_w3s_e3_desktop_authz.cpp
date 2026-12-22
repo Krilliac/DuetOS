@@ -3372,6 +3372,19 @@ void TestShortKeyReasonIsPerTask()
     net::x509::g_refuse = true;
     EXPECT_TRUE(refused());
     EXPECT_FALSE(TakeShortKeyRefusal());
+
+    // Task 9's refusal for another reason does not take task 7's away.
+    sched::g_current_task = 7;
+    net::x509::g_refuse = false;
+    net::x509::g_leaf_key_short = true;
+    EXPECT_TRUE(refused());
+    net::x509::g_leaf_key_short = false;
+    net::x509::g_refuse = true;
+    sched::g_current_task = 9;
+    EXPECT_TRUE(refused());
+    EXPECT_FALSE(TakeShortKeyRefusal());
+    sched::g_current_task = 7;
+    EXPECT_TRUE(TakeShortKeyRefusal());
     net::x509::g_refuse = false;
     EXPECT_EQ(g_tls_verify_lock.held, 0);
 }
