@@ -8,10 +8,11 @@
 //   - a report line in the ring names the function, and keeps naming it;
 //   - status a PCI rescan left behind is cleared, not counted;
 //   - status discarded by a baseline is still visible at DEBUG;
-//   - a second uncorrectable type inside a burst is announced.
+//   - a second uncorrectable type inside a burst is announced;
+//   - an HEST that is listed but cannot be used leaves AER alone.
 //
 // The poller keeps state for the life of the process, so the steps in main()
-// run in order.
+// run in order, and each HEST case is a process of its own, named by argv[1].
 
 #include "host_test_helper.h"
 
@@ -82,7 +83,9 @@ struct Function
 std::map<u8, Function> g_functions = {{u8{1}, {0x8086, 0x10d3}}, {u8{2}, {0x1b36, 0x000c}}};
 u64 g_generation = 2; // as after the boot enumeration
 u32 g_config_reads = 0;
+u32 g_config_writes = 0;
 bool g_cycle_starts_under_next_read = false;
+duetos::acpi::AcpiTableLookup g_hest = duetos::acpi::AcpiTableLookup::Absent; // no HEST: the OS owns AER
 
 std::vector<u64> g_debug_values; // the values of the DEBUG lines
 std::string g_dmesg;
@@ -209,6 +212,7 @@ u32 PciConfigReadExt32(DeviceAddress addr, u16 offset)
 }
 void PciConfigWriteExt32(DeviceAddress addr, u16 offset, u32 value)
 {
+    ++g_config_writes;
     Function& f = g_functions.at(addr.bus);
     if (offset - kAerAt == 0x04)
     {
@@ -223,9 +227,13 @@ void PciConfigWriteExt32(DeviceAddress addr, u16 offset, u32 value)
 
 namespace duetos::acpi
 {
-bool AcpiFindTablePhys(const char*, u64*, u32*)
+AcpiTableLookup AcpiLookupTable(const char*, u64*, u32*)
 {
-    return false; // no HEST: the OS owns AER
+    return g_hest;
+}
+bool AcpiFindTablePhys(const char* sig4, u64* out_phys, u32* out_len)
+{
+    return AcpiLookupTable(sig4, out_phys, out_len) == AcpiTableLookup::Found;
 }
 const void* AcpiMapTable(u64, u64)
 {
@@ -355,10 +363,43 @@ void TestARescanInFlightIsNotSampled()
     EXPECT_EQ(Dmesg("Unsupported Request"), 0u);
 }
 
+// Firmware may own AER here, and nothing says it does not: its error records
+// must stay in the status registers.
+void TestUnusableHestLeavesAerAlone(duetos::acpi::AcpiTableLookup hest)
+{
+    g_hest = hest;
+    g_functions[1].uncor = kUnsupported;
+    g_functions[2].cor = kBadTlp;
+    Poll();
+    Poll();
+    EXPECT_EQ(g_config_reads, 0u);
+    EXPECT_EQ(g_config_writes, 0u);
+    EXPECT_EQ(g_functions[1].uncor, kUnsupported);
+    EXPECT_EQ(g_functions[2].cor, kBadTlp);
+    EXPECT_EQ(Dmesg("HEST unreadable"), 1u);
+}
+
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc > 1)
+    {
+        const std::string hest = argv[1];
+        if (hest == "hest-unusable")
+        {
+            TestUnusableHestLeavesAerAlone(duetos::acpi::AcpiTableLookup::Unusable);
+        }
+        else if (hest == "hest-unreadable")
+        {
+            TestUnusableHestLeavesAerAlone(duetos::acpi::AcpiTableLookup::Unreadable);
+        }
+        else
+        {
+            EXPECT_EQ(hest, std::string("hest-unusable or hest-unreadable"));
+        }
+        return ::duetos_host_test::finish_main("test_pci_aer_poll (HEST case)");
+    }
     TestBootStatusIsDiscardedButShownAtDebug();
     TestTheRingLineNamesTheFunctionAndKeepsNamingIt();
     TestASecondUncorrectableTypeInABurstIsAnnounced();

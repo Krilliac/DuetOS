@@ -12288,6 +12288,9 @@ fuvm_extract_span(pci_aer_poll log/klog.cpp "struct LogEntry\n{" "\n};" aer_log_
 host_kernel_function(pci_aer_poll log/klog.cpp "inline void PushEntry" aer_push_entry)
 host_kernel_function(pci_aer_poll log/klog.cpp "inline const char* LevelTag" aer_level_tag)
 host_kernel_function(pci_aer_poll log/klog.cpp "void DumpLogRingToFiltered" aer_dmesg)
+# The poller decides once per process who owns AER, so each HEST case is a run.
+add_test(NAME pci_aer_poll_hest_unusable COMMAND test_pci_aer_poll hest-unusable)
+add_test(NAME pci_aer_poll_hest_unreadable COMMAND test_pci_aer_poll hest-unreadable)
 
 # c-simd: the vector row kernels of the compositor. test_blend runs the
 # kernel's own kernel_simd.S (GNU assembler syntax, SysV calls) against
