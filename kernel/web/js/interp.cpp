@@ -43,7 +43,7 @@ constexpr u32 kArgChunkSize = 1u << kArgChunkShift; // 64 args per chunk
 constexpr u32 kMaxArgChunks = 64;                   // up to 4096 live call args
 constexpr u32 kMaxArgSlots = kArgChunkSize * kMaxArgChunks;
 
-constexpr u32 kMaxCallArgs = 64;
+constexpr u32 kStackCallArgs = 64; // builtin arguments copied to the C++ stack; longer lists use the arena
 
 enum class FrameKind : u8
 {
@@ -77,6 +77,7 @@ enum class FrameKind : u8
     SuperCall,
     FieldInit,
     Delete,
+    OptChain,
 };
 
 } // namespace
@@ -319,7 +320,7 @@ JsValue EndCallScope(Interp& I, u64 mark, u64 saved, JsValue ret)
         if (!s || (!a.InReleasable(s, mark) && !a.InReleasable(s->data, mark)))
             break;
         const u64 need = sizeof(JsString) + static_cast<u64>(s->len) + 1;
-        if (!a.CanRelease(mark) || a.Capacity() - a.Used() < need + 16)
+        if (!a.CanRelease(mark) || a.Available() < need + 16)
         {
             a.ScopeAbandon(saved);
             return ret;
@@ -390,6 +391,23 @@ Result<Env*> BindCallEnv(Interp& I, JsFunction* fn, u32 argc, GetArg getArg, con
         return Err{ErrorCode::OutOfMemory};
     callEnv->isVarScope = true;
     const AstNode* fnode = fn->node;
+    if (fnode->fnUses & kFnUsesArguments)
+    {
+        // First, so that a parameter of the same name replaces it.
+        // GAP: not linked to the parameters: writing `arguments[0]` leaves the
+        // first parameter alone, as in strict mode.
+        // GAP: `length` follows the elements as in an Array: writing past the end
+        // of `arguments` raises it.
+        JsObject* list = ObjNew(I.arena, true);
+        if (!list)
+            return Err{ErrorCode::OutOfMemory};
+        list->isArguments = true;
+        for (u32 k = 0; k < argc; ++k)
+            if (!ArrPush(list, I.arena, getArg(k)))
+                return Err{ErrorCode::OutOfMemory};
+        if (!EnvDefine(callEnv, I.arena, "arguments", 9, JsValue::Obj(list)))
+            return Err{ErrorCode::OutOfMemory};
+    }
     for (u32 i = 0; i < fnode->kidCount; ++i)
     {
         const AstNode* p = fnode->kids[i];
@@ -503,6 +521,15 @@ JsFunction* MakeClosure(Interp& I, const AstNode* n, Env* env)
     fn->nativeId = 0;
     fn->name = n->str;
     fn->fnKind = (n->kind == Ast::Function && n->declKind == 3) ? kFnMethod : kFnPlain;
+    if (n->fnUses & kFnUsesSelfName)
+    {
+        // A scope of its own between the closure and the call: parameters and
+        // `var`s of the same name shadow it, the code around it never sees it.
+        Env* self = EnvNew(I.arena, env);
+        if (!self || !EnvDefineReadOnly(self, I.arena, n->str, n->strLen, JsValue::Fn(fn)))
+            return nullptr;
+        fn->closure = self;
+    }
     return fn;
 }
 
@@ -766,6 +793,41 @@ Result<JsValue> EvalBinaryOp(Interp& I, Op op, JsValue a, JsValue b)
         }
     }
 
+    switch (op)
+    {
+    case Op::Pow:
+    case Op::BitAnd:
+    case Op::BitOr:
+    case Op::BitXor:
+    case Op::Shl:
+    case Op::Shr:
+    case Op::UShr:
+    {
+        JS_TRY_ASSIGN(const JsValue na, ToNumber(I, a));
+        JS_TRY_ASSIGN(const JsValue nb, ToNumber(I, b));
+        if (op == Op::Pow)
+            return NumPow(na, nb);
+        const u32 x = NumToU32(na);
+        const u32 y = NumToU32(nb);
+        if (op == Op::UShr)
+            return JsValue::Int(x >> (y & 31u)); // the only one with an unsigned result
+        u32 bits = 0;
+        if (op == Op::BitAnd)
+            bits = x & y;
+        else if (op == Op::BitOr)
+            bits = x | y;
+        else if (op == Op::BitXor)
+            bits = x ^ y;
+        else if (op == Op::Shl)
+            bits = x << (y & 31u);
+        else
+            bits = static_cast<u32>(static_cast<i32>(x) >> (y & 31u));
+        return JsValue::Int(static_cast<i32>(bits));
+    }
+    default:
+        break;
+    }
+
     if (op == Op::Lt || op == Op::Gt || op == Op::Le || op == Op::Ge)
     {
         if (a.type == JsType::Object)
@@ -809,6 +871,30 @@ Result<JsValue> EvalBinaryOp(Interp& I, Op op, JsValue a, JsValue b)
     return Err{ErrorCode::BadState};
 }
 
+static bool IsNullish(const JsValue& v)
+{
+    return v.type == JsType::Undefined || v.type == JsType::Null;
+}
+
+// Does `left` already decide `&&`, `||`, `??` or their assignment form?
+static bool LogicalStops(Op op, const JsValue& left)
+{
+    switch (op)
+    {
+    case Op::And:
+    case Op::AssignAnd:
+        return !ToBoolean(left);
+    case Op::Or:
+    case Op::AssignOr:
+        return ToBoolean(left);
+    case Op::Nullish:
+    case Op::AssignNullish:
+        return !IsNullish(left);
+    default:
+        return false;
+    }
+}
+
 Result<JsValue> EvalCompoundOp(Interp& I, Op assignOp, const JsValue& cur, const JsValue& rhs)
 {
     switch (assignOp)
@@ -823,6 +909,24 @@ Result<JsValue> EvalCompoundOp(Interp& I, Op assignOp, const JsValue& cur, const
         return EvalBinaryOp(I, Op::Div, cur, rhs);
     case Op::AssignMod:
         return EvalBinaryOp(I, Op::Mod, cur, rhs);
+    case Op::AssignPow:
+        return EvalBinaryOp(I, Op::Pow, cur, rhs);
+    case Op::AssignBitAnd:
+        return EvalBinaryOp(I, Op::BitAnd, cur, rhs);
+    case Op::AssignBitOr:
+        return EvalBinaryOp(I, Op::BitOr, cur, rhs);
+    case Op::AssignBitXor:
+        return EvalBinaryOp(I, Op::BitXor, cur, rhs);
+    case Op::AssignShl:
+        return EvalBinaryOp(I, Op::Shl, cur, rhs);
+    case Op::AssignShr:
+        return EvalBinaryOp(I, Op::Shr, cur, rhs);
+    case Op::AssignUShr:
+        return EvalBinaryOp(I, Op::UShr, cur, rhs);
+    case Op::AssignAnd:
+    case Op::AssignOr:
+    case Op::AssignNullish:
+        return rhs; // the short-circuit was decided before `rhs` was evaluated
     default:
         return Err{ErrorCode::BadState};
     }
@@ -1072,20 +1176,30 @@ Result<JsValue> WriteIndex(Interp& I, const JsValue& obj, const JsValue& idx, co
 }
 
 // Keep the small stack-copied native argument array in a separate helper so
-// RunVm's own C++ frame stays minimal.
+// RunVm's own C++ frame stays minimal. A longer list (spread, apply) goes to an
+// exact arena array: builtins need contiguous arguments and must see them all.
 Result<JsValue> InvokeNativeFromArgStack(Interp& I, JsFunction* fn, const JsValue& recv, u32 argBase, u32 argc)
 {
-    JsValue localArgs[kMaxCallArgs];
-    const u32 n = argc < kMaxCallArgs ? argc : kMaxCallArgs;
-    for (u32 i = 0; i < n; ++i)
-        localArgs[i] = ArgAt(I, argBase + i);
+    JsValue localArgs[kStackCallArgs];
+    JsValue* args = localArgs;
+    if (argc > kStackCallArgs)
+    {
+        args = I.arena.NewArray<JsValue>(argc);
+        if (!args)
+        {
+            I.argTop = argBase;
+            return Err{ErrorCode::OutOfMemory};
+        }
+    }
+    for (u32 i = 0; i < argc; ++i)
+        args[i] = ArgAt(I, argBase + i);
     I.argTop = argBase;
     if (fn->nativeId == kNativeCallback && fn->nativeCall)
     {
         I.arena.Poison(); // DP-13: host callback may retain JsValues in C++ state
-        return fn->nativeCall(I, recv, localArgs, n, fn->nativeCtx);
+        return fn->nativeCall(I, recv, args, argc, fn->nativeCtx);
     }
-    return CallNative(I, fn->nativeId, recv, localArgs, n);
+    return CallNative(I, fn->nativeId, recv, args, argc);
 }
 
 // Prepare an Env for a Block/Program, hoisting named function declarations
@@ -1295,6 +1409,15 @@ Result<void> PushExpr(Interp& I, const AstNode* n, Env* env, bool& immediate, Js
     {
         JS_TRY_ASSIGN(EvalFrame * f, AllocFrame(I));
         f->kind = FrameKind::Logical;
+        f->node = n;
+        f->env = env;
+        f->phase = 0;
+        return {};
+    }
+    case Ast::OptChain:
+    {
+        JS_TRY_ASSIGN(EvalFrame * f, AllocFrame(I));
+        f->kind = FrameKind::OptChain;
         f->node = n;
         f->env = env;
         f->phase = 0;
@@ -1847,6 +1970,19 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             hasResult = true;
         };
 
+        // `link` is a `?.` link and its object (or callee) is missing: drop every
+        // frame of the chain and finish the chain itself. Each frame above it is a
+        // link still waiting for its object, so none holds arguments or a scope.
+        auto endsChain = [&](const AstNode* link, const JsValue& object)
+        {
+            if (link->op != Op::Optional || !IsNullish(object))
+                return false;
+            while (TopFrame(I).kind != FrameKind::OptChain)
+                I.frameTop--;
+            completeWith(TopFrame(I).node->boolVal ? JsValue::Bool(true) : JsValue::Undefined());
+            return true;
+        };
+
         auto pushChildExpr = [&](const AstNode* child, Env* cenv)
         {
             bool imm = false;
@@ -2112,6 +2248,15 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 case Op::NotOp:
                     completeWith(JsValue::Bool(!ToBoolean(result)));
                     break;
+                case Op::BitNot:
+                {
+                    Result<JsValue> nr = ToNumber(I, result);
+                    if (!nr)
+                        failWith(nr.error());
+                    else
+                        completeWith(JsValue::Int(static_cast<i32>(~NumToU32(nr.value()))));
+                    break;
+                }
                 case Op::Void:
                     completeWith(JsValue::Undefined());
                     break;
@@ -2152,7 +2297,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             else if (f.phase == 1)
             {
-                if ((n->op == Op::And && !ToBoolean(result)) || (n->op == Op::Or && ToBoolean(result)))
+                if (LogicalStops(n->op, result))
                     completeWith(result);
                 else
                 {
@@ -2183,13 +2328,25 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             break;
 
-        case FrameKind::Member:
+        case FrameKind::OptChain:
             if (f.phase == 0)
             {
                 f.phase = 1;
                 pushChildExpr(n->a, env);
             }
             else
+            {
+                completeWith(result);
+            }
+            break;
+
+        case FrameKind::Member:
+            if (f.phase == 0)
+            {
+                f.phase = 1;
+                pushChildExpr(n->a, env);
+            }
+            else if (!endsChain(n, result))
             {
                 Result<JsValue> mr = GetMember(I, result, n->str, n->strLen);
                 if (!mr)
@@ -2207,6 +2364,8 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             else if (f.phase == 1)
             {
+                if (endsChain(n, result))
+                    break;
                 f.valA = result;
                 f.phase = 2;
                 pushChildExpr(n->b, env);
@@ -2232,6 +2391,11 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     {
                         f.valB = JsValue::Undefined();
                         EnvGet(env, target->str, target->strLen, f.valB);
+                        if (LogicalStops(n->op, f.valB))
+                        {
+                            completeWith(f.valB);
+                            break;
+                        }
                     }
                     f.phase = 10;
                     pushChildExpr(n->b, env);
@@ -2264,6 +2428,11 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                         break;
                     }
                     f.valB = cur.value();
+                    if (LogicalStops(n->op, f.valB))
+                    {
+                        completeWith(f.valB);
+                        break;
+                    }
                 }
                 f.phase = 11;
                 pushChildExpr(n->b, env);
@@ -2315,6 +2484,12 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                         break;
                     }
                     f.valB = cur.value();
+                    if (LogicalStops(n->op, f.valB))
+                    {
+                        I.argTop = f.argBase;
+                        completeWith(f.valB);
+                        break;
+                    }
                 }
                 f.phase = 12;
                 pushChildExpr(n->b, env);
@@ -2501,6 +2676,8 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             else if (f.phase == 1) // Member callee: got obj
             {
+                if (endsChain(ce, result))
+                    break;
                 f.valA = result;
                 Result<JsValue> m = GetMember(I, result, ce->str, ce->strLen);
                 if (!m)
@@ -2521,6 +2698,8 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             else if (f.phase == 2) // Index callee: got obj
             {
+                if (endsChain(ce, result))
+                    break;
                 f.valA = result;
                 f.phase = 3;
                 pushChildExpr(ce->b, env);
@@ -2555,6 +2734,8 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             else if (f.phase == 5) // Evaluate args[idx] or dispatch
             {
+                if (f.idx == 0 && endsChain(n, f.valB))
+                    break;
                 if (f.idx < n->kidCount)
                 {
                     const AstNode* arg = n->kids[f.idx];
@@ -3445,6 +3626,8 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             if (f.phase == 1)
             {
+                if (endsChain(t, result))
+                    break;
                 f.valA = result;
                 if (t->kind == Ast::Index)
                 {
@@ -3593,7 +3776,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     {
                         cprops->proto = FunctionProps(I, f.valB.as.fn);
                         // Object.getPrototypeOf(Derived) === Base (hidden key).
-                        if (!ObjDefine(cprops, I.arena, "%parent", 7, f.valB, kPropNonEnum))
+                        if (!ObjDefine(cprops, I.arena, "%parent", 7, f.valB, kPropNonEnum | kPropInternal))
                         {
                             failWith(ErrorCode::OutOfMemory);
                             break;

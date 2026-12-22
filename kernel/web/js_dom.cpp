@@ -6,10 +6,10 @@
 #include "web/css.h"
 #include "web/display_list.h"
 #include "web/html.h"
+#include "web/js/ast.h"
 #include "web/js/builtins.h"
 #include "web/js/engine.h"
 #include "web/js/interp.h"
-#include "web/js/lexer.h"
 #include "web/js/object.h"
 #include "web/js/promise.h"
 #include "web/priv_binding.h"
@@ -460,8 +460,8 @@ namespace
 {
 
 
-// Remove an attribute by name. No-op if absent.
-void RemoveAttribute(Node* el, const char* name)
+// Remove an attribute by name. Returns whether there was one.
+bool RemoveAttribute(Node* el, const char* name)
 {
     Attr* prev = nullptr;
     for (Attr* a = el->attrs; a; prev = a, a = a->next)
@@ -474,9 +474,10 @@ void RemoveAttribute(Node* el, const char* name)
                 el->attrs = a->next;
             if (el->attrsTail == a)
                 el->attrsTail = prev;
-            return;
+            return true;
         }
     }
+    return false;
 }
 
 // Step up to the parent, or (at a <template>'s inert content fragment root)
@@ -1152,7 +1153,7 @@ Result<JsValue> MGetAttribute(Interp& I, const JsValue& recv, const JsValue* arg
     const char* v = nb->node->GetAttr(name->data);
     if (!v)
         return JsValue::Null();
-    return JsValue::Str(js::MakeString(I.arena, v, Slen(v)));
+    return js::MakeStrVal(I.arena, v, Slen(v));
 }
 
 Result<JsValue> MSetAttribute(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
@@ -1185,7 +1186,8 @@ Result<JsValue> MRemoveAttribute(Interp& I, const JsValue& recv, const JsValue* 
     if (!nb)
         return IllegalInvocation(I);
     JS_TRY_ASSIGN(js::JsString * name, ArgStr(I, args, argc, 0));
-    RemoveAttribute(nb->node, name->data);
+    if (RemoveAttribute(nb->node, name->data))
+        nb->ctx->domMutated = true; // style, class, hidden ... can all change the picture
     return JsValue::Undefined();
 }
 
@@ -1829,7 +1831,7 @@ Result<JsValue> MClassListItem(Interp& I, const JsValue& recv, const JsValue* ar
         if (wl == 0)
             continue;
         if (curIdx == targetIdx)
-            return JsValue::Str(js::MakeString(I.arena, cur + s, wl));
+            return js::MakeStrVal(I.arena, cur + s, wl);
         ++curIdx;
     }
     return JsValue::Null();
@@ -1988,7 +1990,7 @@ Result<JsValue> EventHostGet(Interp& I, JsObject* self, const char* key, u32 key
     if (!ev)
         return JsValue::Undefined();
     if (KeyIs(key, keyLen, "type"))
-        return JsValue::Str(js::MakeString(I.arena, ev->type ? ev->type : "", Slen(ev->type)));
+        return js::MakeStrVal(I.arena, ev->type ? ev->type : "", Slen(ev->type));
     if (KeyIs(key, keyLen, "target"))
         return WrapNode(*ev->ctx, ev->target);
     if (KeyIs(key, keyLen, "currentTarget"))
@@ -1998,7 +2000,7 @@ Result<JsValue> EventHostGet(Interp& I, JsObject* self, const char* key, u32 key
     if (KeyIs(key, keyLen, "bubbles"))
         return JsValue::Bool(ev->bubbles);
     if (KeyIs(key, keyLen, "key"))
-        return JsValue::Str(js::MakeString(I.arena, ev->key ? ev->key : "", Slen(ev->key)));
+        return js::MakeStrVal(I.arena, ev->key ? ev->key : "", Slen(ev->key));
     if (KeyIs(key, keyLen, "keyCode"))
         return JsValue::Int(static_cast<i64>(ev->keyCode));
     if (KeyIs(key, keyLen, "preventDefault"))
@@ -2929,17 +2931,17 @@ Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyL
             const char* up = CaseFoldCopy(ctx, upBuf, sizeof(upBuf), node->tag, tl, true);
             if (!up)
                 return Err{ErrorCode::OutOfMemory};
-            return JsValue::Str(js::MakeString(I.arena, up, tl));
+            return js::MakeStrVal(I.arena, up, tl);
         }
         if (KeyIs(key, keyLen, "id"))
         {
             const char* v = node->GetAttr("id");
-            return JsValue::Str(js::MakeString(I.arena, v ? v : "", Slen(v)));
+            return js::MakeStrVal(I.arena, v ? v : "", Slen(v));
         }
         if (KeyIs(key, keyLen, "className"))
         {
             const char* v = node->GetAttr("class");
-            return JsValue::Str(js::MakeString(I.arena, v ? v : "", Slen(v)));
+            return js::MakeStrVal(I.arena, v ? v : "", Slen(v));
         }
         if (KeyIs(key, keyLen, "children"))
         {
@@ -3140,6 +3142,17 @@ void ResetContextSlot(JsDomContext& c, u8* arenaBuf, u32 arenaBytes)
     c.consoleOutCap = 0;
 }
 
+// Mirror the (cumulative) console output into the caller's buffer.
+void MirrorConsole(JsDomContext& c)
+{
+    if (!c.consoleOut || !c.consoleOutCap)
+        return;
+    const u32 n = c.console.len < c.consoleOutCap ? c.console.len : c.consoleOutCap - 1;
+    for (u32 i = 0; i < n; ++i)
+        c.consoleOut[i] = c.consoleBuf[i];
+    c.consoleOut[n] = '\0';
+}
+
 // Wire a freshly (re)constructed context's interpreter: install the
 // language builtins and the live `document` binding. Returns the status;
 // on failure the context is left not-live.
@@ -3325,17 +3338,30 @@ Result<void> JsDomContextRunScript(JsDomContext* ctx, const char* script, u32 le
 
     Interp& I = ctx->interp;
 
-    // Lex + parse this script's AST into the RETAINED JS arena. (The AST
-    // is reachable only during this eval, but it shares the arena with the
-    // persistent listeners/closures — which is fine: the arena is reset
-    // only by the next Create, and the AST simply becomes dead space until
-    // then. A page runs a bounded number of <script> blocks.)
-    js::TokenStream toks = js::Lex(script, len, ctx->jsArena);
-    if (!toks.ok)
-        return Err{ErrorCode::InvalidArgument};
-    js::ParseResult pr = js::Parse(toks, ctx->jsArena);
+    // Parse this script into the RETAINED JS arena: its closures (listeners,
+    // timers) run the tree later. The source is copied there too, because
+    // `script` is usually the <script> element's own text, which page code can
+    // overwrite in place. The arena is reset only by the next Create.
+    js::ParseResult pr = js::ParseScript(script, len, ctx->jsArena, true);
     if (!pr.ok)
+    {
+        ctx->console.PutZ("[web] script error, line ");
+        char digits[10];
+        u32 nd = 0;
+        u32 line = pr.errLine;
+        do
+        {
+            digits[nd++] = static_cast<char>('0' + line % 10u);
+            line /= 10u;
+        } while (line != 0);
+        while (nd != 0)
+            ctx->console.PutC(digits[--nd]);
+        ctx->console.PutZ(": ");
+        ctx->console.PutZ(pr.errMsg ? pr.errMsg : "syntax error");
+        ctx->console.PutC('\n');
+        MirrorConsole(*ctx);
         return Err{ErrorCode::InvalidArgument};
+    }
 
     // Each RunScript gets a fresh step budget and starts from the normal
     // flow state; the global env + DomCtx (listeners) carry over.
@@ -3362,14 +3388,7 @@ Result<void> JsDomContextRunScript(JsDomContext* ctx, const char* script, u32 le
         }
     }
 
-    // Mirror the (cumulative) console output into the caller's buffer.
-    if (ctx->consoleOut && ctx->consoleOutCap)
-    {
-        u32 n = ctx->console.len < ctx->consoleOutCap ? ctx->console.len : ctx->consoleOutCap - 1;
-        for (u32 i = 0; i < n; ++i)
-            ctx->consoleOut[i] = ctx->consoleBuf[i];
-        ctx->consoleOut[n] = '\0';
-    }
+    MirrorConsole(*ctx);
 
     if (!r)
         return Err{r.error()};

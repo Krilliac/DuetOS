@@ -12778,3 +12778,6 @@ target_compile_definitions(test_crypto_wipe PRIVATE DUETOS_WIPE_HOST_COUNT=1)
 add_host_test(sched_enumerate)
 target_compile_definitions(test_sched_enumerate PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(sched_enumerate sched/sched.cpp "void SchedEnumerate" sched_enumerate)
+
+# A JS String value never wraps a failed allocation (kernel/web).
+add_test(NAME js_string_producer_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-js-string-producer-contract.py")

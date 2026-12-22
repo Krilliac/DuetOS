@@ -1,4 +1,5 @@
 #include "web/js/regexp.h"
+#include "web/js/utf16.h"
 
 /*
  * DuetOS — kernel/web/js: the bounded regex matcher VM.
@@ -288,6 +289,32 @@ bool IsLineTerminatorCp(u32 cp)
     return cp == static_cast<u32>('\n') || cp == static_cast<u32>('\r') || cp == 0x2028u || cp == 0x2029u;
 }
 
+constexpr u32 kNoCp = 0xFFFFFFFFu; // the input is ill-formed here
+
+// Is the byte at `pos` part of a longer character? Without the `u` flag a
+// search also tries the offsets inside one.
+bool IsInsideCharacter(const char* in, u32 len, u32 pos)
+{
+    for (u32 back = 0; back < 4u && back <= pos; ++back)
+    {
+        const u32 n = Wtf8SeqLen(in, len, pos - back);
+        if (n > 1u && n > back)
+            return true;
+    }
+    return false;
+}
+
+// Does a CodePoint instruction match? `cp` is the decoded character and `pos`
+// the byte next to the cursor. Strings keep ill-formed bytes (a page in the
+// wrong encoding), and each counts as one character of its own value; `u`
+// patterns do not match those.
+bool IsCodePoint(const ReProgram* prog, u32 want, u32 cp, const char* in, u32 len, u32 pos)
+{
+    if (cp != kNoCp)
+        return cp == want;
+    return !prog->unicode && static_cast<u8>(in[pos]) == want && !IsInsideCharacter(in, len, pos);
+}
+
 bool IsPrevLineTerminator(const char* in, u32 pos, bool unicode)
 {
     if (pos == 0)
@@ -515,7 +542,8 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                     {
                         u32 cp = 0;
                         u32 step = 0;
-                        if (DecodeUtf8At(input, len, cur.sp, cp, step) && cp == in.n)
+                        const bool valid = DecodeUtf8At(input, len, cur.sp, cp, step);
+                        if (IsCodePoint(prog, in.n, valid ? cp : kNoCp, input, len, cur.sp))
                         {
                             cur.sp += step;
                             cur.pc++;
@@ -532,7 +560,8 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                     {
                         u32 cp = 0;
                         u32 step = 0;
-                        if (DecodeUtf8Before(input, cur.sp, cp, step) && cp == in.n)
+                        const bool valid = DecodeUtf8Before(input, cur.sp, cp, step);
+                        if (IsCodePoint(prog, in.n, valid ? cp : kNoCp, input, len, cur.sp - 1))
                         {
                             cur.sp -= step;
                             cur.pc++;
