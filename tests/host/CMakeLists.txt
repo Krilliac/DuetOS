@@ -11430,6 +11430,8 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ime.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/screen_reader.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/a11y_compositor.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_label.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_panel.cpp"
 )
 add_host_test(cursor_compose)
 target_compile_definitions(test_cursor_compose PRIVATE DUETOS_HOST_TEST=1)

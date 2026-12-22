@@ -1,6 +1,7 @@
 // The ui-ticker's compose decision. Runs the real UiTickerTask from
 // kernel/core/boot_tasks.cpp with the real narrator code from
-// kernel/i18n/live_ui_hooks.cpp on a virtual clock. All telemetry is flat, so
+// kernel/i18n/live_ui_hooks.cpp and the real toast code from
+// kernel/drivers/video/notify.cpp on a virtual clock. All telemetry is flat, so
 // each compose after the first has to come from something that asked for it:
 // what appears or ends by the clock must not wait for an unrelated change.
 
@@ -13,6 +14,8 @@
 #include "apps/sysmon.h"
 #include "apps/terminal.h"
 #include "arch/x86_64/rtc.h"
+#include "arch/x86_64/serial.h"
+#include "arch/x86_64/timer.h"
 #include "core/boot_tasks.h"
 #include "core/session_restore.h"
 #include "crypto_host_shims.h"
@@ -21,9 +24,14 @@
 #include "drivers/iommu/iommu.h"
 #include "drivers/net/net.h"
 #include "drivers/usb/xhci.h"
+#include "drivers/video/chrome_text.h"
 #include "drivers/video/cursor.h"
+#include "drivers/video/framebuffer.h"
 #include "drivers/video/netpanel.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/shadow.h"
+#include "drivers/video/sound_cue.h"
+#include "drivers/video/taskbar.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/top_strip.h"
 #include "drivers/video/tray_flyout.h"
@@ -70,14 +78,16 @@ struct Stop
 {
 };
 
-// One entry per compose: when, and the sequence number of the caption in the
-// frame (0 = no caption).
+// One entry per compose: when, the sequence number of the caption in the frame
+// (0 = no caption), and whether a toast is in it.
 struct Frame
 {
     u64 at;
     u32 caption;
+    bool toast;
 };
 std::vector<Frame> g_frames;
+u32 g_toast_text_draws = 0;
 
 void SetClock(u64 now)
 {
@@ -137,6 +147,10 @@ namespace duetos::arch
 void RtcRead(RtcTime* out)
 {
     *out = {};
+}
+u64 TimerTicks()
+{
+    return g_now;
 }
 } // namespace duetos::arch
 
@@ -249,9 +263,59 @@ bool NetPanelIsOpen()
 {
     return g_net_panel_open;
 }
-bool NotifyIsActive()
+// What notify.cpp paints with. The toast's text is the mark that it was drawn.
+ThemeId ThemeCurrentId()
+{
+    return ThemeId::Classic;
+}
+bool ThemeTactilityEffective()
 {
     return false;
+}
+u8 ThemeIntensityEffective(u8 raw)
+{
+    return raw;
+}
+FramebufferInfo FramebufferGet()
+{
+    FramebufferInfo info{};
+    info.width = g_fb_w;
+    info.height = 768;
+    return info;
+}
+u32 TaskbarHeight()
+{
+    return 40;
+}
+void SoundCueError() {}
+void SoundCueChime() {}
+bool SoundCueIsEnabled()
+{
+    return false;
+}
+void SoundCueSetEnabled(bool) {}
+void FramebufferDropSnapshot() {}
+void FramebufferFillRect(u32, u32, u32, u32, u32) {}
+void FramebufferDrawRect(u32, u32, u32, u32, u32, u32) {}
+void FramebufferBlendFill(u32, u32, u32, u32, u32) {}
+void FramebufferDrawRoundRect(u32, u32, u32, u32, u32, u32) {}
+void FramebufferFillRoundRect(u32, u32, u32, u32, u32, u32) {}
+bool FramebufferApplyBackdropBlur(u32, u32, u32, u32, u32, u32, u32, u32)
+{
+    return false;
+}
+void RenderSoftShadow(i32, i32, u32, u32, u32, u8, u32) {}
+u32 ChromeTextMeasure(ChromeTextRole, const char*, ChromeTextWeight)
+{
+    return 40;
+}
+u32 ChromeTextRoleHeight(ChromeTextRole)
+{
+    return 8;
+}
+void ChromeTextDraw(ChromeTextRole, u32, u32, const char*, u32, u32, ChromeTextWeight)
+{
+    ++g_toast_text_draws;
 }
 void TopStripUpdateTelemetry(const TopStripTelemetry&) {}
 DisplayMode GetDisplayMode()
@@ -272,13 +336,16 @@ void CompositorUnlock()
 }
 void DesktopCompose(u32, const char*)
 {
-    // The caption step of the real one.
+    // The toast and caption steps of the real one.
+    const u32 draws_before = g_toast_text_draws;
+    NotifyRedraw();
+    const bool toast = g_toast_text_draws != draws_before;
     char text[duetos::accessibility::kUtteranceTextCap] = {};
     u32 seq = 0;
     const bool live = duetos::i18n::UiGetNarrationCaption(text, sizeof(text), &seq);
     const bool drawn = duetos::i18n::UiRenderNarrationCaption(g_fb_w, 768, 40);
     EXPECT_TRUE(!drawn || live);
-    g_frames.push_back({g_now, drawn ? seq : 0});
+    g_frames.push_back({g_now, drawn ? seq : 0, toast});
 }
 } // namespace duetos::drivers::video
 
@@ -303,6 +370,8 @@ void LoginRepaint() {}
 
 #include "utl_task.inc"
 } // namespace duetos::core
+
+#include "drivers/video/notify.cpp"
 
 namespace
 {
@@ -343,6 +412,7 @@ void Reset()
     duetos::i18n::UiNotifyWindowOpened(2, "Notes", 0, 0, 300, 200);
     (void)duetos::i18n::UiDrainNarrationsToCue(false);
     duetos::i18n::UiClearNarrationCaption();
+    duetos::drivers::video::NotifyShow(nullptr);
     duetos::drivers::video::DesktopCompose(0, nullptr);
     g_net_panel_open = false;
     g_fb_w = 1024;
@@ -420,6 +490,49 @@ int main()
             EXPECT_TRUE(g_frames[1].caption == 0 && g_frames[1].at >= at + kHold);
             EXPECT_TRUE(g_frames[1].at <= at + (stalled ? 800 : kHold) + kPass);
         }
+    }
+
+    // A toast that the poster's own compose painted is erased once its 3 s are
+    // over, also when a pass is held up for longer than its whole life.
+    for (const bool stalled : {false, true})
+    {
+        Reset();
+        static bool s_stalled;
+        s_stalled = stalled;
+        constexpr u64 kLife = duetos::drivers::video::kNotifyDefaultTtlTicks * duetos::arch::kTickFrequencyHz;
+        const u64 at = g_now + 330;
+        RunAfterFirstPass(3000, {{at, []
+                                  {
+                                      duetos::drivers::video::NotifyShow("saved");
+                                      duetos::drivers::video::DesktopCompose(0, nullptr);
+                                      g_stall = s_stalled ? 800 : 0;
+                                  }}});
+        EXPECT_TRUE(g_frames.size() >= 2);
+        if (g_frames.size() >= 2)
+        {
+            const Frame& last = g_frames.back();
+            EXPECT_TRUE(g_frames[0].at == at && g_frames[0].toast);
+            EXPECT_TRUE(g_frames[g_frames.size() - 2].toast);
+            EXPECT_TRUE(!last.toast && last.at >= at + kLife);
+            EXPECT_TRUE(last.at <= at + (stalled ? 800 : kLife) + kPass);
+        }
+    }
+
+    // A toast taken back without a compose (the scrub when the desktop goes to
+    // another user) goes with the next pass, also when no pass saw it live.
+    {
+        Reset();
+        const u64 at = g_now + 330;
+        RunAfterFirstPass(2000, {{at,
+                                  []
+                                  {
+                                      duetos::drivers::video::NotifyShow("saved");
+                                      duetos::drivers::video::DesktopCompose(0, nullptr);
+                                  }},
+                                 {at + 20, [] { duetos::drivers::video::NotifyScrubAll(); }}});
+        EXPECT_TRUE(g_frames.size() == 2);
+        if (g_frames.size() == 2)
+            EXPECT_TRUE(g_frames[0].toast && !g_frames[1].toast && g_frames[1].at <= at + 20 + kPass);
     }
 
     // Switching the narrator off takes the strip away.
