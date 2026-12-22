@@ -100,6 +100,14 @@ void UiNotifyWindowTitleChanged(u32 window_id, const char* title);
 void UiNotifyWindowFocused(u32 window_id, i32 anchor_x = 0, i32 anchor_y = 0, u32 cursor_h = 16u, u32 session_id = 0u,
                            bool emit_audio_cue_now = true);
 
+/// Tell the narrator which window is active (0 = none). The compositor calls
+/// this once per composed frame, because a window becomes active on many paths
+/// (raise, close, minimise, workspace change). Only a change does any work: the
+/// window is announced, unless the focus is already on something inside it.
+/// Leaves the IME target alone. Takes only leaf spinlocks, so it is safe under
+/// `CompositorLock()`.
+void UiNoteActiveWindow(u32 window_id);
+
 /// Pure routing helper for `KbdReaderTask` deciding whether an IME key result
 /// should claim `app_consumed = true` (stopping fallthrough to usershell /
 /// kernel shell). Ensures non-consuming windows do not swallow ordinary
@@ -236,7 +244,7 @@ bool UiFlushPendingAudioCues();
 /// double-feeding `ImeFeedKey` ahead of `KbdReaderTask`.
 void UiNotifyHidKeyInjected(u32 session_id, u16 keycode, u8 modifiers, bool is_release);
 
-// ---- Narrator output: on-screen caption strip --------------------------
+// ---- Narrator output: speech and the on-screen caption strip ------------
 //
 // The screen reader's user-visible output. With narrator output enabled,
 // every drain publishes the drained utterances as one caption that
@@ -245,8 +253,11 @@ void UiNotifyHidKeyInjected(u32 session_id, u16 keycode, u8 modifiers, bool is_r
 // visually unchanged; Settings > Display (R) and the `a11y.screen_reader`
 // SESSION.CFG key turn it on.
 //
-// GAP: captions are the only output - no speech, no serial / braille sink.
-// Revisit with the Roadmap TTS item (the engine must not be GPL).
+// The same drain hands each utterance to the speech queue
+// (accessibility/speech_output.h), where a task of its own reads it aloud.
+//
+// GAP: no braille or serial output - revisit with a USB braille display
+// driver.
 //
 // Thread affinity: all functions take only this TU's leaf spinlock (never
 // held across a11y, framebuffer or serial calls), so they are safe under
@@ -266,8 +277,8 @@ struct NarrationCaptionRect
     bool valid = false;
 };
 
-/// Turn narrator output (captions) on or off. Turning it off also drops the
-/// current caption.
+/// Turn narrator output (speech and captions) on or off. Turning it off also
+/// stops the speech and drops the current caption.
 void UiSetNarratorOutputEnabled(bool enabled);
 [[nodiscard]] bool UiNarratorOutputEnabled();
 
@@ -284,8 +295,8 @@ bool UiGetNarrationCaption(char* out, u32 cap, u32* out_seq = nullptr);
 /// asks this once a second and composes for it.
 [[nodiscard]] bool UiNarrationCaptionNeedsCompose();
 
-/// Drop the current caption now (lock screen, logout: the strip must not
-/// keep showing the previous user's text over the login gate).
+/// Drop the current caption and stop speaking now (lock screen, logout: the
+/// previous user's text must not be shown or read out over the login gate).
 void UiClearNarrationCaption();
 
 /// Pure layout of the caption strip for a caption of `text_cells` 8-px cells:

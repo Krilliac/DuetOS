@@ -1214,13 +1214,24 @@ UsbAudioDevice* UsbAudioPrimaryDevice()
     return FindPrimaryDeviceLocked();
 }
 
+namespace
+{
+// The part of `frame_count` that fits into the ring. A producer paces itself by
+// what is refused, so frames already accepted must not make room for new ones.
+u32 FramesThatFit(const UsbAudioDevice& dev, u32 frame_count)
+{
+    const u32 room = kUsbAudioRingFrames - dev.buffered_frames;
+    return (frame_count < room) ? frame_count : room;
+}
+} // namespace
+
 u32 UsbAudioPrimaryPushPcmS16Stereo(const i16* samples, u32 frame_count)
 {
     UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
     UsbAudioDevice* dev = FindPrimaryDeviceLocked();
     if (dev == nullptr)
         return 0u;
-    return UsbAudioPushPcmS16Stereo(dev, samples, frame_count);
+    return UsbAudioPushPcmS16Stereo(dev, samples, FramesThatFit(*dev, frame_count));
 }
 
 u32 UsbAudioPrimaryPushPcmS16StereoScaled(const i16* samples, u32 frame_count, u8 volume_pct, bool muted)
@@ -1229,7 +1240,7 @@ u32 UsbAudioPrimaryPushPcmS16StereoScaled(const i16* samples, u32 frame_count, u
     UsbAudioDevice* dev = FindPrimaryDeviceLocked();
     if (dev == nullptr)
         return 0u;
-    return UsbAudioPushPcmS16StereoScaled(dev, samples, frame_count, volume_pct, muted);
+    return UsbAudioPushPcmS16StereoScaled(dev, samples, FramesThatFit(*dev, frame_count), volume_pct, muted);
 }
 
 void UsbAudioPrimarySetVolume(u8 volume_pct)

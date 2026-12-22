@@ -72,6 +72,7 @@
 - [Linux ABI](subsystems/Linux-ABI.md)
 - [ABI Translation Layer](subsystems/Translation-Layer.md)
 - [Compositor and Window Manager](subsystems/Compositor.md)
+- [Narrator Speech](subsystems/Narrator-Speech.md)
 - [App Widgets (Pass D)](subsystems/AppWidgets.md)
 - [UI Toolkit](subsystems/UI-Toolkit.md)
 - [DirectX v0 Path](subsystems/DirectX.md)

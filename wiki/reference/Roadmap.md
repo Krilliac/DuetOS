@@ -843,7 +843,7 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md).)
 ### Accessibility — screen reader + on-screen keyboard
 
 - **Landed:** Magnifier, docked 4-layer On-Screen Keyboard (`kernel/drivers/video/osk.{h,cpp}`, `[osk-selftest] PASS`, Wave 19), AT-SPI-equivalent 64-node accessibility tree + screen-reader narrator queue (`kernel/accessibility/screen_reader.{h,cpp}`, `[i18n-ime-a11y-selftest] PASS`, Wave 20), Wave 21 `A11yCompositorBridge` (`kernel/accessibility/a11y_compositor.{h,cpp}`, `[i18n-a11y-bridge-selftest] PASS`), and Wave 22 live widget/window focus hooks + audio-cue narration draining (`kernel/i18n/live_ui_hooks.{h,cpp}`, `kernel/drivers/video/widget.cpp`, `[ime-a11y-hooks-selftest] PASS`, `tests/host/test_ime_a11y_live_hooks_wave22.cpp`).
-- **Residual:** spoken phoneme/TTS synthesis engine over HDA/USB audio beyond tone cues (the engine must not be GPL); until then narrator output is the on-screen caption strip only, with no serial / braille sink. App reports are per app and still thin: Calculator reports its display, Files the selected row, Notes focus entering the find box, Settings its toggle; other apps and other widgets report nothing yet. The OSK is not painted or clickable while the GUI login gate is up.
+- **Residual:** narrator speech ([Narrator Speech](../subsystems/Narrator-Speech.md)) is English only and has no rate / volume control in Settings (only the `narrator` command); no braille sink. App reports are per app and still thin: Calculator reports its display, Files the selected row, Notes focus entering the find box, Settings its toggle; other apps and other widgets report nothing yet. The OSK is not painted or clickable while the GUI login gate is up.
 
 ---
 

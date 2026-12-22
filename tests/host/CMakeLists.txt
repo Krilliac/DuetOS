@@ -12735,3 +12735,51 @@ if(NOT MSVC)
     target_compile_definitions(test_aml_eval_stack PRIVATE DUETOS_HOST_TEST=1)
     target_sources(test_aml_eval_stack PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp")
 endif()
+
+# c-narrator-speech: the narrator's voice (text to phonemes, phonemes to
+# sound), which line is spoken, and what the live hooks hand to it.
+add_host_test(speech_synth)
+target_compile_definitions(test_speech_synth PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_speech_synth
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_text.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_synth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_output.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/screen_reader.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/a11y_compositor.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/live_ui_hooks.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/locale_table.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/ime_input_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ime.cpp"
+)
+# live_ui_hooks.cpp speaks through the same sources in the other tests that
+# compile it. ui_ticker_loop comes from the lane fx-ticker; a tree without that
+# lane does not have it.
+foreach(_speech_target test_ime_a11y_live_hooks_wave22 test_ui_ticker_loop)
+    if(TARGET ${_speech_target})
+        target_sources(
+            ${_speech_target}
+            PRIVATE
+                "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_text.cpp"
+                "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_synth.cpp"
+                "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_output.cpp"
+        )
+    endif()
+endforeach()
+# The narrator's worker task over the real audio backend, USB ring and HD Audio
+# ring; the test plays the scheduler and the device.
+add_host_test(speech_usb_output)
+target_compile_definitions(test_speech_usb_output PRIVATE DUETOS_HOST_TEST=1 DUETOS_SPEECH_WORKER_HOST_TEST=1)
+target_sources(
+    test_speech_usb_output
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_text.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_synth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_output.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_hdmi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_pcm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_audio.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/audio/audio_backend.cpp"
+)
