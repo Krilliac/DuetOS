@@ -196,6 +196,15 @@ void SecureScreenForceFullRepaint()
     duetos::drivers::video::FramebufferDropSnapshot();
 }
 
+void TextConsolePaint()
+{
+    using namespace duetos::drivers::video;
+    CompositorLock();
+    ConsoleSelectShell();
+    DesktopCompose(0x00000000, nullptr);
+    CompositorUnlock();
+}
+
 void SecureAttentionRepaint()
 {
     const SecureScreenPainter p = g_painter;
@@ -249,20 +258,20 @@ SakResult SecureAttentionRun()
     // take over. Say so, and run a waiting request's prompt right here.
     if (GetDisplayMode() == DisplayMode::Tty)
     {
-        ConsoleWriteln("");
-        ConsoleWriteln("[sak] secure attention: this console is drawn by the kernel.");
+        ConsoleWriteScreen("\n[sak] secure attention: this console is drawn by the kernel.\n");
         if (view.pending)
         {
-            ConsoleWriteln("[sak] an elevation request is waiting; its prompt follows.");
+            ConsoleWriteScreen("[sak] an elevation request is waiting; its prompt follows.\n");
             arch::SerialWrite("[sak] tty notice pending=1\n");
             (void)BrokerKbdReaderPumpDeferred();
         }
         else
         {
-            ConsoleWriteln("[sak] no elevation request is waiting. A password prompt that was on");
-            ConsoleWriteln("[sak] screen before this line was not DuetOS asking.");
+            ConsoleWriteScreen("[sak] no elevation request is waiting. A password prompt that was on\n");
+            ConsoleWriteScreen("[sak] screen before this line was not DuetOS asking.\n");
             arch::SerialWrite("[sak] tty notice pending=0\n");
         }
+        TextConsolePaint();
         return SakResult::Returned;
     }
 

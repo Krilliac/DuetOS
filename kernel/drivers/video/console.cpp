@@ -246,6 +246,23 @@ void WriteShellCharImpl(char c)
     WriteToBufferLocked(Shell(), c);
 }
 
+// One character for session 0: COM1 mirror, mirror hook, mux ring, grid.
+void WriteScreenChar(char c)
+{
+    if (__atomic_load_n(&g_shell_serial_mirror, __ATOMIC_ACQUIRE) != 0u)
+    {
+        arch::SerialWriteByte(static_cast<u8>(c));
+    }
+    const ConsoleMirrorFn mirror = __atomic_load_n(&g_mirror, __ATOMIC_ACQUIRE);
+    if (mirror != nullptr)
+    {
+        mirror(c);
+    }
+    ConsoleMuxWriteSessionChar(kConsoleSessionDefault, c);
+    ConsoleLockGuard guard(kConsoleShellIdx);
+    WriteToBufferLocked(Shell(), c);
+}
+
 void RedrawSlot(u32 idx)
 {
     u32 origin_x = 0u;
@@ -380,6 +397,14 @@ void ConsoleWriteln(const char* s)
 {
     ConsoleWrite(s);
     ConsoleWriteChar('\n');
+}
+
+void ConsoleWriteScreen(const char* s)
+{
+    for (; s != nullptr && *s != '\0'; ++s)
+    {
+        WriteScreenChar(*s);
+    }
 }
 
 void ConsoleWriteKlog(const char* s)
@@ -529,18 +554,7 @@ void ConsoleWriteSessionChar(ConsoleSessionId sid, char c)
     }
     if (sid == kConsoleSessionDefault)
     {
-        if (__atomic_load_n(&g_shell_serial_mirror, __ATOMIC_ACQUIRE) != 0u)
-        {
-            arch::SerialWriteByte(static_cast<u8>(c));
-        }
-        const ConsoleMirrorFn mirror = __atomic_load_n(&g_mirror, __ATOMIC_ACQUIRE);
-        if (mirror != nullptr)
-        {
-            mirror(c);
-        }
-        ConsoleMuxWriteSessionChar(sid, c);
-        ConsoleLockGuard guard(kConsoleShellIdx);
-        WriteToBufferLocked(Shell(), c);
+        WriteScreenChar(c);
         return;
     }
     ConsoleMuxWriteSessionChar(sid, c);

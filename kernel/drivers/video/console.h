@@ -73,6 +73,11 @@ void ConsoleWrite(const char* s);
 /// Stream a string followed by a newline.
 void ConsoleWriteln(const char* s);
 
+/// ConsoleWrite for text the user must see before they answer it (a password
+/// prompt): always into the shell console's grid, also while the calling task
+/// is captured (a pipe) or another session is active (a second Terminal tab).
+void ConsoleWriteScreen(const char* s);
+
 /// Fill the console's bounding rect with the bg colour, then draw
 /// every character in the buffer. Safe to call repeatedly; called
 /// from DesktopCompose so the console survives window-drag redraws.

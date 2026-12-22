@@ -91,17 +91,19 @@ bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 
     using namespace duetos::drivers::video;
     if (origin != nullptr && origin[0] != '\0')
     {
-        ConsoleWrite("[elevate] requested from ");
-        ConsoleWrite(origin);
-        ConsoleWrite("\n");
+        ConsoleWriteScreen("[elevate] requested from ");
+        ConsoleWriteScreen(origin);
+        ConsoleWriteScreen("\n");
     }
-    ConsoleWrite("[elevate] password required for ");
-    ConsoleWrite(reason != nullptr ? reason : "(unknown)");
-    ConsoleWrite(" (esc to cancel): ");
+    ConsoleWriteScreen("[elevate] password required for ");
+    ConsoleWriteScreen(reason != nullptr ? reason : "(unknown)");
+    ConsoleWriteScreen(" (esc to cancel): ");
 
     u32 pos = 0;
     for (;;)
     {
+        // Before every key: the question, then what the last key did to it.
+        TextConsolePaint();
         const auto ev = duetos::drivers::input::Ps2KeyboardReadEvent();
         // Record a remote-tagged key first (owner-authority prompts refuse a
         // password any remote key touched), then drop it: the prompt belongs
@@ -122,21 +124,21 @@ bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 
             // again so nothing typed before the check is used.
             duetos::crypto::VolatileZero(out_pw, out_pw_cap);
             pos = 0;
-            ConsoleWrite("\n[sak] secure attention: this prompt is drawn by the kernel. entry restarted.\n");
-            ConsoleWrite("[elevate] password required for ");
-            ConsoleWrite(reason != nullptr ? reason : "(unknown)");
-            ConsoleWrite(" (esc to cancel): ");
+            ConsoleWriteScreen("\n[sak] secure attention: this prompt is drawn by the kernel. entry restarted.\n");
+            ConsoleWriteScreen("[elevate] password required for ");
+            ConsoleWriteScreen(reason != nullptr ? reason : "(unknown)");
+            ConsoleWriteScreen(" (esc to cancel): ");
             duetos::arch::SerialWrite("[sak] elevation prompt verified (tty)\n");
             continue;
         }
         if (ev.code == duetos::drivers::input::kKeyEsc)
         {
-            ConsoleWrite("\n[elevate] cancelled\n");
+            ConsoleWriteScreen("\n[elevate] cancelled\n");
             return false;
         }
         if (ev.code == duetos::drivers::input::kKeyEnter)
         {
-            ConsoleWrite("\n");
+            ConsoleWriteScreen("\n");
             if (pos < out_pw_cap)
                 out_pw[pos] = '\0';
             else
@@ -146,14 +148,17 @@ bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 
         if (ev.code == duetos::drivers::input::kKeyBackspace)
         {
             if (pos > 0)
+            {
                 --pos;
+                ConsoleWriteScreen("\b");
+            }
             continue;
         }
         if (ev.code >= 0x20 && ev.code <= 0x7E && pos + 1 < out_pw_cap)
         {
             out_pw[pos++] = static_cast<char>(ev.code);
             // Echo a single mask char so the user sees they typed.
-            ConsoleWrite("*");
+            ConsoleWriteScreen("*");
         }
     }
 }
@@ -387,7 +392,11 @@ bool RunPrompt(const char* reason, const char* origin, char* out_pw, u32 cap)
     if (kbd_tid != 0 && duetos::sched::CurrentTaskId() != kbd_tid)
         return RunPromptDeferred(reason, origin, out_pw, cap);
     if (duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty)
-        return DefaultPromptCli(reason, origin, out_pw, cap);
+    {
+        const bool entered = DefaultPromptCli(reason, origin, out_pw, cap);
+        TextConsolePaint(); // how it ended
+        return entered;
+    }
     // The panel is painted straight onto the screen. While it is up the desktop
     // is not composed over it (DesktopCompose asks BrokerPromptActive) and the
     // pointer has nothing under it.

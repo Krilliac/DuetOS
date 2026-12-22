@@ -63,7 +63,11 @@ This slice adds:
    `kCapFsWrite = 30 min` is the canonical long-grace example.
 3. **CLI trusted path:** the broker prompt (`DefaultPromptCli`) reads
    `Ps2KeyboardReadEvent` itself on the keyboard-reader task and drops keys
-   not marked Local.
+   not marked Local. In text mode the console is composed before each key is
+   read (`TextConsolePaint`), so the requester line and the question are on
+   the screen before a key can answer them. The text goes past a pipe and past
+   another Terminal tab (`ConsoleWriteScreen`), and a screen that showed the
+   kernel log (Ctrl+Alt+F2) goes back to the shell console.
 4. **GUI trusted path:** small modal drawn under the compositor lock.
    Same discipline as `LoginStart` (compositor lock + framebuffer
    primitives). Ctrl+Alt+Del is the Secure Attention Key: it moves the
