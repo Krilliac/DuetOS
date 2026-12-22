@@ -7,11 +7,16 @@
  * Quick Launcher colours, resolved once per paint.
  *
  * Every ink the launcher draws is chosen against the fill it really lands
- * on: the panel, the search field, the selected row. The picture review of
- * 2026-12-21 found fixed white on a yellow row (1.07:1 on High Contrast),
- * muted text at 3.61:1 on Amber and a field outline at 1.32:1 on Duet
- * Classic; the rules that replace those constants live here so the painter
- * only draws.
+ * on: the panel, the search field, the selected row, a hovered row. The
+ * picture review of 2026-12-21 found fixed white on a yellow row (1.07:1
+ * on High Contrast), muted text at 3.61:1 on Amber and a field outline at
+ * 1.32:1 on Duet Classic; the rules that replace those constants live here
+ * so the painter only draws. The washes' alphas live here too, so the
+ * painted fill and the fill the text is resolved for cannot drift apart.
+ *
+ * One case is left to the theme table: on Slate 10's and Duet Blue's
+ * #0078D7 neither on-accent ink reaches 4.5:1 (white 4.4996, near-black
+ * 4.30), so a solid selected row there is 4.50 only by rounding.
  *
  * Pure and constexpr (blend_math.h and util/types.h only): no kernel
  * state, no floating point, no allocation. The caller samples the theme
@@ -65,16 +70,24 @@ inline constexpr u16 kQuickInkLinear[256] = {
     return static_cast<u32>((hi * 100ULL + lo / 2ULL) / lo);
 }
 
-/// Ink for text and marks on a solid accent fill: near-black when the
-/// accent's Rec. 601 luma is above 140, else white. The same rule as the
-/// design's on_accent token; never a fixed white.
+/// Ink for text and marks on a solid accent fill: whichever of near-black
+/// and white has the higher contrast ratio on it; never a fixed white.
+/// By ratio, not by luma: a luma threshold picked white on mid-tone
+/// accents where near-black reads better (Duet Light's teal: white
+/// 4.13:1, near-black 4.68:1; Duet Violet: 4.23:1 against 4.56:1).
 [[nodiscard]] constexpr u32 QuickInkOnAccent(u32 accent_rgb) noexcept
 {
-    const u32 r = (accent_rgb >> 16) & 0xFFU;
-    const u32 g = (accent_rgb >> 8) & 0xFFU;
-    const u32 b = accent_rgb & 0xFFU;
-    return (((r * 77U + g * 150U + b * 29U) >> 8U) > 140U) ? 0x000B0E13U : 0x00FFFFFFU;
+    constexpr u32 kNearBlack = 0x000B0E13U;
+    constexpr u32 kWhite = 0x00FFFFFFU;
+    return (QuickInkContrast100(kNearBlack, accent_rgb) > QuickInkContrast100(kWhite, accent_rgb)) ? kNearBlack
+                                                                                                   : kWhite;
 }
+
+/// Alpha of the accent wash on a glass theme's selected row, and of the
+/// ink wash on a hovered one. The painter blends with these and the
+/// resolver computes the fill the row's text sees from the same numbers.
+inline constexpr u8 kQuickSelWashAlpha = 0x38U;
+inline constexpr u8 kQuickHoverWashAlpha = 0x1EU;
 
 /// The theme fields the launcher's colours depend on.
 struct QuickLauncherInkInput
@@ -91,21 +104,25 @@ struct QuickLauncherInkInput
 /// Resolved launcher colours. Every colour is an opaque 0x00RRGGBB.
 struct QuickLauncherInk
 {
-    bool light;     // the panel is a light surface
-    u32 panel_tint; // panel fill; on glass the tint handed to the blur
-    u8 panel_alpha; // alpha of `panel_tint` on glass
-    u32 panel;      // the panel colour text is drawn on
-    u32 ink;        // primary text
-    u32 muted;      // secondary text: 4.5:1 on the panel and in the field
-    u32 border;     // panel outline
-    u32 divider;    // hairlines inside the panel
-    u32 field_fill; // search field fill, blended at `field_alpha` on glass
-    u8 field_alpha; // alpha of `field_fill` on glass
-    u32 field;      // the field colour text is drawn on
-    u32 field_line; // field outline, magnifier and caret: 3:1 on the field
-    u32 sel_fill;   // the selected row's fill as text sees it
-    u32 sel_ink;    // title, right-hand text and icon of the selected row
-    u32 sel_marker; // the 3 px bar on the selected row's leading edge
+    bool light;      // the panel is a light surface
+    u32 panel_tint;  // panel fill; on glass the tint handed to the blur
+    u8 panel_alpha;  // alpha of `panel_tint` on glass
+    u32 panel;       // the panel colour text is drawn on
+    u32 ink;         // primary text
+    u32 muted;       // secondary text: 4.5:1 on the panel and in the field
+    u32 border;      // panel outline
+    u32 divider;     // hairlines inside the panel
+    u32 field_fill;  // search field fill, blended at `field_alpha` on glass
+    u8 field_alpha;  // alpha of `field_fill` on glass
+    u32 field;       // the field colour text is drawn on
+    u32 field_line;  // field outline, magnifier and caret: 3:1 on the field
+    u32 sel_fill;    // the selected row's fill as text sees it
+    u8 sel_alpha;    // glass: alpha of the accent wash that makes it; else 0
+    u32 sel_ink;     // title, right-hand text and icon of the selected row
+    u32 sel_marker;  // the 3 px bar on the selected row's leading edge: 3:1
+    u32 hover_fill;  // a hovered, unselected glass row as text sees it
+    u8 hover_alpha;  // glass: alpha of the ink wash that makes it; else 0
+    u32 hover_muted; // right-hand text of that row: 4.5:1 on `hover_fill`
 };
 
 [[nodiscard]] constexpr QuickLauncherInk QuickLauncherInkResolve(const QuickLauncherInkInput& in) noexcept
@@ -153,19 +170,40 @@ struct QuickLauncherInk
     }
 
     // Selected row. Glass: an accent wash, so the text stays ink and the
-    // right-hand text is promoted from muted to ink. Flat: a solid accent
-    // fill, so text, icon and marker are the on-accent ink.
+    // right-hand text is promoted from muted to ink. The marker bar is the
+    // accent used as a graphic and needs 3:1 on the wash; a light theme's
+    // accent has less (Duet Light 2.84, Aero Light 2.61) and goes halfway
+    // to the ink. Flat: a solid accent fill, so text, icon and marker are
+    // the on-accent ink.
     if (in.glass)
     {
-        c.sel_fill = BlendOver(c.panel, accent, 0x38U);
+        c.sel_alpha = kQuickSelWashAlpha;
+        c.sel_fill = BlendOver(c.panel, accent, c.sel_alpha);
         c.sel_ink = c.ink;
-        c.sel_marker = accent;
+        c.sel_marker = (QuickInkContrast100(accent, c.sel_fill) >= 300U) ? accent : BlendOver(accent, c.ink, 128U);
     }
     else
     {
+        c.sel_alpha = 0U;
         c.sel_fill = accent;
         c.sel_ink = QuickInkOnAccent(accent);
         c.sel_marker = c.sel_ink;
+    }
+
+    // Hovered row that is not the selected one (glass only; a flat theme
+    // paints no hover). The ink wash darkens a light panel, and muted text
+    // that passed on the panel can miss 4.5:1 on it (Aero Light: 4.17), so
+    // it steps toward the ink the way the flat muted does.
+    c.hover_alpha = in.glass ? kQuickHoverWashAlpha : static_cast<u8>(0U);
+    c.hover_fill = BlendOver(c.panel, c.ink, c.hover_alpha);
+    c.hover_muted = c.muted;
+    if (QuickInkContrast100(c.hover_muted, c.hover_fill) < 450U)
+    {
+        c.hover_muted = BlendOver(c.hover_fill, c.ink, 166U);
+    }
+    if (QuickInkContrast100(c.hover_muted, c.hover_fill) < 450U)
+    {
+        c.hover_muted = BlendOver(c.hover_fill, c.ink, 200U);
     }
     return c;
 }

@@ -124,6 +124,28 @@ void DrawPanelOutline(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 border_rgb)
     }
 }
 
+// What Enter does to the selected row, for the footer. The verb follows the
+// kind of result: an app or a path opens, a window is switched to, an action
+// or a shell command runs, a calculation is copied.
+const char* EnterHintFor(QuickLaunchKind kind)
+{
+    switch (kind)
+    {
+    case QuickLaunchKind::Window:
+        return "Enter to switch";
+    case QuickLaunchKind::Action:
+    case QuickLaunchKind::ShellCmd:
+        return "Enter to run";
+    case QuickLaunchKind::MathResult:
+        return "Enter to copy";
+    case QuickLaunchKind::None:
+    case QuickLaunchKind::App:
+    case QuickLaunchKind::Path:
+        break;
+    }
+    return "Enter to open";
+}
+
 } // namespace
 
 void QuickLauncherOpen()
@@ -433,7 +455,7 @@ void QuickLauncherRender()
             {
                 if (aurora)
                 {
-                    const u32 wash = (0x38U << 24) | accent;
+                    const u32 wash = (static_cast<u32>(c.sel_alpha) << 24) | accent;
                     FramebufferBlendRoundRect(layout.list_x, ry + 1U, layout.list_w, layout.row_h - 2U, row_radius,
                                               wash);
                     FramebufferDrawRoundRect(layout.list_x, ry + 1U, layout.list_w, layout.row_h - 2U, row_radius,
@@ -453,10 +475,11 @@ void QuickLauncherRender()
             }
             else if (hovered && aurora)
             {
-                const u32 hover_wash = (0x1EU << 24) | c.ink;
+                const u32 hover_wash = (static_cast<u32>(c.hover_alpha) << 24) | c.ink;
                 FramebufferBlendRoundRect(layout.list_x, ry + 1U, layout.list_w, layout.row_h - 2U, row_radius,
                                           hover_wash);
-                row_bg = BlendOver(c.panel, c.ink, 0x1EU);
+                row_bg = c.hover_fill;
+                row_sub_ink = c.hover_muted;
             }
 
             // What kind of result this is: the shell's 16 px icon in the
@@ -486,8 +509,9 @@ void QuickLauncherRender()
         }
     }
 
-    // Footer: what Enter does on the left, the scroll window on the right.
-    // The count is said once, here, and only when the list overflows.
+    // Footer: what Enter does to the selected row on the left, the scroll
+    // window on the right. The count is said once, here, and only when the
+    // list overflows. With no row Enter does nothing, so nothing is promised.
     FramebufferFillRect(layout.list_x, layout.footer_y - 3U, layout.list_w, 1U, c.divider);
     const u32 foot_text_y = ChromeTextCenterY(ChromeTextRole::Caption, layout.footer_y, layout.footer_h);
 
@@ -513,8 +537,13 @@ void QuickLauncherRender()
             hint_max_w = (rx > layout.list_x + 12U) ? (rx - layout.list_x - 12U) : 24U;
         }
     }
-    ChromeTextDrawClipped(ChromeTextRole::Caption, layout.list_x + 4U, foot_text_y, hint_max_w, "Enter to open",
-                          c.muted, c.panel);
+    const QuickLaunchItem* enter_item =
+        (g_launcher.MatchCount() > 0U && draw_rows > 0U) ? g_launcher.MatchedItem(g_launcher.SelectedIndex()) : nullptr;
+    if (enter_item != nullptr)
+    {
+        ChromeTextDrawClipped(ChromeTextRole::Caption, layout.list_x + 4U, foot_text_y, hint_max_w,
+                              EnterHintFor(enter_item->kind), c.muted, c.panel);
+    }
 }
 
 } // namespace duetos::drivers::video
