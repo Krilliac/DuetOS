@@ -226,6 +226,39 @@ void TestRead()
     EXPECT_EQ(f.reads, u32(0));
 }
 
+// The poll's question: did S3 (or anything else) take the setting away?
+void TestHolds()
+{
+    for (const EnergyPolicy want : {EnergyPolicy::Performance, EnergyPolicy::Balanced, EnergyPolicy::PowerSave})
+    {
+        for (const PolicyCpuid& c : {kIntelHwp, kAmdCppc})
+        {
+            MsrFile f = c.intel ? IntelFile(false) : AmdFile(false, 0);
+            EXPECT_FALSE(PolicyHolds(PolicyRead(f, c), want));
+            EXPECT_TRUE(PolicyApply(f, c, want, true) == Outcome::Applied);
+            EXPECT_TRUE(PolicyHolds(PolicyRead(f, c), want));
+
+            // Back to the reset values, the enable included.
+            f = c.intel ? IntelFile(false) : AmdFile(false, 0);
+            EXPECT_FALSE(PolicyHolds(PolicyRead(f, c), want));
+        }
+
+        // Firmware turned CPPC back on, but the request is still at reset: a
+        // maximum of 0 holds the core at its slowest. Its preference byte, 0,
+        // is also the one for Performance.
+        MsrFile f = AmdFile(true, 0);
+        EXPECT_FALSE(PolicyHolds(PolicyRead(f, kAmdCppc), want));
+        EXPECT_TRUE(PolicyApply(f, kAmdCppc, want, true) == Outcome::Applied);
+        EXPECT_EQ(f.regs[kMsrAmdCppcRequest] & 0xFFFFFF, u64(0x000DC4));
+        EXPECT_TRUE(PolicyHolds(PolicyRead(f, kAmdCppc), want));
+    }
+
+    // Intel's low byte is the minimum: 0 there is no reason to write again.
+    MsrFile f = IntelFile(true);
+    f.regs[kMsrHwpRequest] = 0x0000FF00;
+    EXPECT_TRUE(PolicyHolds(PolicyRead(f, kIntelHwp), EnergyPolicy::Performance));
+}
+
 } // namespace
 
 int main()
@@ -240,5 +273,6 @@ int main()
     TestUnsupported();
     TestFailures();
     TestRead();
+    TestHolds();
     return finish_main("cpufreq_policy");
 }

@@ -106,6 +106,12 @@ constexpr u8 RequestEpp(u64 request)
     return static_cast<u8>((request >> 24) & 0xFFu); // bits 31:24 on both vendors
 }
 
+/// Whether a CPU in this state still holds what PolicyApply set.
+constexpr bool PolicyHolds(const PolicyState& s, EnergyPolicy policy)
+{
+    return s.enabled && s.readable && s.epp == PolicyEpp(policy);
+}
+
 /// Read one CPU's state. Never writes.
 template <typename Msr> PolicyState PolicyRead(Msr& msr, const PolicyCpuid& cpuid)
 {

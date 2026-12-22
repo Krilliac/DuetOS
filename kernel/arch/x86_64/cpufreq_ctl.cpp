@@ -659,8 +659,7 @@ void CpuFreqAutoPoll(policy::EnergyPolicy wanted)
     {
         if (g_auto.outcome != policy::Outcome::Applied)
             return;
-        const policy::PolicyState now = CpuFreqAutoRead();
-        if (now.enabled && now.readable && now.epp == policy::PolicyEpp(wanted))
+        if (policy::PolicyHolds(CpuFreqAutoRead(), wanted))
             return;
     }
 
