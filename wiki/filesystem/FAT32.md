@@ -120,8 +120,8 @@ selection (`SystemVolumeFreezeSelection`) and becomes the hotplug watcher
   GPT probe of new whole disks, then `Fat32ProbeNewBlockDevices`. A
   re-attached NVMe / AHCI disk or a USB stick gets its partition views and
   FAT32 volumes.
-- GAP: those volumes are not mounted under `/disk/N`; the VFS mount table has
-  no lock, so a background mount would race boot-time readers.
+- GAP: those volumes are not mounted under `/disk/N`; the hot-plug
+  auto-mount policy (including `/disk/N` slot naming) is not wired.
 
 Host tests: `TestFrozenSelectionAfterSettle` in
 `tests/host/test_system_volume_w2r.cpp` and the

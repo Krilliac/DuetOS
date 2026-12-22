@@ -24,7 +24,7 @@ serves this path." Once a backend is in the table, every consumer
 ## When to Read This Page
 
 - Wiring a new on-disk filesystem backend into the VFS.
-- Investigating a shell `mount` / `umount` failure or a stale
+- Investigating a shell `mount` / `mount -u` failure or a stale
   registry entry after an installer run.
 - Reviewing a slice that introduces a per-process namespace mask
   (process-visible vs. globally-mounted distinction).
@@ -35,10 +35,13 @@ serves this path." Once a backend is in the table, every consumer
 kMaxMounts = 16    fixed-size flat array, linear scan add / lookup
 struct MountEntry {
     char     mount_point[64];   canonical absolute path
-    FsType   fs_type;           Ramfs | Fat32 | Ext4 | Ntfs | DuetFs | RamVol | Exfat
+    FsType   fs_type;           Ramfs | Fat32 | Ext4 | Ntfs | DuetFs | RamVol | Exfat | Smb2 | Nfs3
     u32      block_handle;      backend key; meaning depends on fs_type
     u32      mount_seq;         monotonic id, ever-incrementing
     bool     in_use;
+    bool     read_only;         read-only view, whatever the volume allows
+    u32      expected_block_generation;    non-zero: pinned generation (FAT32 / DuetFS)
+    u64      expected_mount_incarnation;   non-zero: pinned FAT32 mount incarnation
 };
 ```
 
@@ -54,7 +57,7 @@ a stale `MountId` from a previous mount. Consumers that cache a
 the swap.
 
 Despite its historical field name, `block_handle` is not uniformly a raw
-block-layer handle. FAT32 stores its volume-registry index (including valid
+block-layer handle. SMB2 and NFSv3 store their client handle. FAT32 stores its volume-registry index (including valid
 index `0`), exFAT stores `volume_index + 1`, ext4/NTFS store an opaque block
 handle (where handle `0` is valid), and ramfs/ramvol use literal `0`. DuetFS
 normally stores an opaque block handle but deliberately reserves all-ones for
@@ -67,6 +70,12 @@ rules instead of treating either zero or all-ones as universally absent.
 |-----------------------------------|--------------------------------------------------------------------------------------|
 | `VfsMount(path, fs, handle)`      | Register a new mount. Rejects mounting on top of an existing mount.                  |
 | `VfsMountReadOnly(path, fs, handle)` | As `VfsMount`, with `MountEntry::read_only` set whatever the volume allows (a read-only view of a writable volume). Self-test caller only today (GAP). |
+| `VfsMountPinned(path, fs, handle, gen, incarnation)` | As `VfsMount`, pinned to a block generation and FAT32 mount incarnation; a replaced device fails closed. |
+| `VfsMountForeignFat32ReadOnly(path, handle)` | Probe a foreign FAT32 device and mount it strictly read-only. |
+| `VfsMountForeignExfatReadOnly(path, handle)` | The same for exFAT. |
+| `VfsMountSmb2Share(path, handle, ro)` | Mount a connected SMB2 share. |
+| `VfsMountNfsExport(path, handle, ro)` | Mount an NFSv3 export. |
+| `VfsMountLookupEntry(entry, subpath, node)` | Lookup through a resolved entry, enforcing its pins before the backend runs. |
 | `VfsUmount(id)`                   | Drop a mount by id. Idempotent.                                                      |
 | `VfsMountFind(path)`              | Exact-match lookup. Returns the entry pointer (stable until that mount's umount).    |
 | `VfsMountResolve(path, &sub)`     | **Longest-prefix** lookup. Returns the matched entry plus the in-mount subpath.      |
@@ -83,6 +92,9 @@ The matched-prefix string must end at a path-component boundary.
 ```
 VfsBackendOps {
     VfsBackendLookupFn lookup;   bool(u32 block_handle, const char* subpath, void* out_node)
+    VfsBackendLookupFromNodeFn lookup_from_node;
+                                 bool(const void* root_node, const char* rel_path,
+                                      u64 rel_path_max, void* out_node); stays under root_node
 };
 ```
 
@@ -98,24 +110,17 @@ Today's wiring:
 |---------------|---------------------------------|
 | Ramfs         | **No** — see "Why no ramfs"     |
 | Fat32         | Yes                             |
-| Ext4          | Yes — `g_ext4_ops` → `Ext4Lookup` (runs real resolution; returns false) |
-| Ntfs          | Yes — `g_ntfs_ops` → `NtfsLookup` (runs real resolution; returns false) |
+| Ext4          | Yes — `g_ext4_ops`, returns an Ext4-tagged node |
+| Ntfs          | Yes — `g_ntfs_ops`, returns an Ntfs-tagged node |
 | DuetFs        | Yes                             |
 | RamVol        | Yes                             |
-| Exfat         | Yes — `g_exfat_ops` → `ExfatLookup` (read-only, root dir only; no write arm) |
+| Exfat         | Yes — `g_exfat_ops` → `ExfatLookup` (read-only mount; subdirectory paths resolve) |
+| Smb2          | Yes                             |
+| Nfs3          | Yes                             |
 
 `VfsBackendForFsType` returns nullptr only for types with no
 registered ops; for those `VfsResolve` falls back to the ramfs root
 instead of returning a misleading "not found."
-
-The ext4 and NTFS arms (`mount.cpp:430` `g_ext4_ops`,
-`mount.cpp:480` `g_ntfs_ops`) are registered with **real** lookup
-functions that run the backend's resolution, but they return false
-today because `vfs.h` has no `VfsBackend::Ext4` / `VfsBackend::Ntfs`
-tag to stash the resolved node into — see the two `// STUB:`
-markers at `mount.cpp:387` (`Ext4Lookup`) and `mount.cpp:438`
-(`NtfsLookup`). The gating work is the `VfsBackend` enum + node
-plumbing, not the resolution itself.
 
 ## Why no ramfs in the vtable
 
@@ -133,18 +138,11 @@ registry. Any new in-RAM backend must follow the same rule.
 
 ## Threading & Locking Model
 
-The table is currently **unlocked**. The only mutator paths are:
-
-- Boot init (single-threaded, runs before scheduler online).
-- Kernel shell `mount` / `umount` commands (single shell thread).
-- Installer paths (sequenced after the user-typed `INSTALL`
-  confirmation).
-
-`VfsMountResolve` is read-only and called from every `VfsResolve`,
-so a future SMP scheduler that runs multiple ABI front-ends in
-parallel will need a `SpinLock` around mutators and a `Seqlock` or
-RCU-style scheme around the read side. Today the cost of adding it
-is negligible but premature without a real concurrent caller.
+One IRQ-save spinlock, `g_mount_table_lock` (`mount.cpp`), guards
+every table read and write; the duplicate-mount-point check and the
+insert share one hold. Backend validation, which may block, runs before
+the lock is taken. Mutators include boot init, `mount -t` / `mount -u`,
+`mkfs.duetfs` and the installer.
 
 ## Boot Time Self-Test
 
@@ -163,24 +161,25 @@ kernel at boot.
 ## Shell Surface
 
 ```
-shell$ mount                          # list every active mount
-shell$ mount /dev/sda1 /mnt/disk      # register a FAT32 mount
-shell$ umount /mnt/disk               # drop the mount
+shell$ mount                                             # list every active mount
+shell$ mount -t fat32|vfat|exfat [-o ro] <block-handle> <mount-point>
+shell$ mount -t nfs [-o ro|rw] <a.b.c.d>:<export> <mount-point>
+shell$ mount -t smb2 [-o ro|rw] //[<domain>;]<user>@<a.b.c.d>/<share> <mount-point> <password>
+shell$ mount -u <mount-point>                            # detach
 ```
 
-The shell command lives in `kernel/shell/shell_storage.cpp` and
-walks `VfsMountEnumerate` for the list path.
+Every form needs an admin session. A FAT32 or exFAT volume mounted this
+way is a foreign volume and is always read-only; take the block handle
+from `lsblk`. `mount -u` refuses system and boot mounts.
+
+The list path is `CmdMount` in `kernel/shell/shell_storage.cpp`; attach
+and detach live in `kernel/shell/shell_netfs_mount.cpp`.
 
 ## Known Limits / GAPs
 
-- **No SMP locking.** Documented above — premature until a
-  concurrent mutator exists.
-- **Ext4 / NTFS lookups resolve but can't surface a node.**
-  `g_ext4_ops` / `g_ntfs_ops` are registered with real lookup
-  functions, but they return false because `vfs.h` lacks a
-  `VfsBackend::Ext4` / `VfsBackend::Ntfs` tag — see `mount.cpp:387`
-  and `mount.cpp:438` `// STUB:`. Adding the enum members + node
-  plumbing is the gating work, not the backend resolution.
+- **Ext4 / NTFS are never mounted in normal use.** Nothing outside the
+  boot self-tests mounts `FsType::Ext4` or `FsType::Ntfs`, and `mount -t`
+  accepts neither, so files on those volumes are not reachable by path.
 - **No per-process mount visibility mask.** Every mount is visible
   to every process. Per-process namespaces would extend
   `MountEntry` with an owning-process or visibility set; the
