@@ -334,8 +334,7 @@ void KFileSelfTest()
     g_selftest_owner_release_calls = 0;
     g_selftest_owner_release_index = 0;
     g_selftest_owner_release_owner = nullptr;
-    auto* owner_fixture =
-        static_cast<::duetos::core::Process*>(duetos::mm::KMalloc(sizeof(::duetos::core::Process)));
+    auto* owner_fixture = static_cast<::duetos::core::Process*>(duetos::mm::KMalloc(sizeof(::duetos::core::Process)));
     if (owner_fixture == nullptr)
     {
         core::Panic("ipc/kfile", "self-test: owner fixture allocation failed");
