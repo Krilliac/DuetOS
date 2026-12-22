@@ -29,6 +29,7 @@
  */
 
 #include "kernel32_32_internal.h"
+#include "../kernel32/kernel32_wpath.h"
 
 #define WAIT_OBJECT_0 0u
 #define WAIT_IO_COMPLETION 0xC0u
@@ -86,80 +87,67 @@ static inline unsigned duet32_tid(void)
  * duet_syscall6's sixth slot) = maximum. They live in the same
  * kernel namespace as every other named object, so two processes
  * opening one name share one semaphore, exactly like mutexes and
- * events. The process-local table below is only a by-name cache of
- * handles this process already holds.
+ * events. The DLL keeps no names of its own: every Create and Open
+ * gets a fresh handle, and a name the kernel refuses fails the call.
+ * An unnamed object in its place would be a private lock that two
+ * programs both believe they share.
  * ------------------------------------------------------------------ */
 
-#define DUET32_NAME_LEN 32
-#define DUET32_NAME_SLOTS 16
+#define DUET32_NAME_LEN 64 /* kNamedKObjectMaxNameLen, including the NUL */
 
 #define DUET32_KIND_MUTEX 0
 #define DUET32_KIND_EVENT 1
 #define DUET32_KIND_SEM 2
 
-static char g_name_text[DUET32_NAME_SLOTS][DUET32_NAME_LEN];
-static unsigned g_name_kind[DUET32_NAME_SLOTS];
-static unsigned g_name_handle[DUET32_NAME_SLOTS]; /* 0 = free slot */
-
-/* Narrow a UTF-16 name to ASCII. Empty / NULL input yields "", which
- * every caller treats as "unnamed". */
-static void duet32_name_w_to_a(const wchar_t16* w, char* dst)
+/* Narrow a UTF-16 object name whole or not at all, as the x86_64 sibling does:
+ * a cut or masked name could be another program's. 0 = no name, > 0 = named,
+ * -1 = refused (last error set). */
+static int duet32_name_w_to_a(const wchar_t16* w, char* dst)
 {
-    int i = 0;
-    if (w != (const wchar_t16*)0)
-    {
-        for (; i < DUET32_NAME_LEN - 1 && w[i] != 0; ++i)
-            dst[i] = (char)(w[i] & 0xFF);
-    }
-    dst[i] = 0;
+    dst[0] = 0;
+    if (w == (const wchar_t16*)0 || w[0] == 0)
+        return 0;
+    const int n = Win32WidePathToNarrow(w, dst, DUET32_NAME_LEN);
+    if (n >= 0)
+        return n;
+    dst[0] = 0;
+    SetLastError(n == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */ : 123u /* ERROR_INVALID_NAME */);
+    return -1;
 }
 
-static int duet32_name_eq(const char* a, const char* b)
+/* The handle for a named create or open; NULL with `error` when refused. */
+static HANDLE duet32_named_result(int rv, DWORD error)
 {
-    for (int i = 0; i < DUET32_NAME_LEN; ++i)
-    {
-        if (a[i] != b[i])
-            return 0;
-        if (a[i] == 0)
-            return 1;
-    }
-    return 1;
-}
-
-static HANDLE duet32_name_lookup(unsigned kind, const char* name)
-{
-    for (int i = 0; i < DUET32_NAME_SLOTS; ++i)
-    {
-        if (g_name_handle[i] != 0 && g_name_kind[i] == kind && duet32_name_eq(g_name_text[i], name))
-            return (HANDLE)(unsigned long)g_name_handle[i];
-    }
+    if (rv > 0)
+        return (HANDLE)(unsigned long)(unsigned)rv;
+    SetLastError(error);
     return (HANDLE)0;
 }
 
-static void duet32_name_register(unsigned kind, const char* name, HANDLE h)
+/* Type flag of syscall 185: bit 31 of the handle marks an object that was
+ * already there. */
+#define DUET32_NAMED_REPORT_EXISTING 0x100u
+
+/* A create's handle. Success leaves ERROR_ALREADY_EXISTS or 0 as last error;
+ * programs use it as "am I the first instance". The failure value -1 has bit 31
+ * set as well, but no handle has all the other bits. */
+static HANDLE duet32_created_handle(int rv, DWORD refused)
 {
-    if (h == (HANDLE)0)
-        return;
-    for (int i = 0; i < DUET32_NAME_SLOTS; ++i)
+    if (rv == -1 || rv == 0)
     {
-        if (g_name_handle[i] != 0)
-            continue;
-        int j = 0;
-        for (; j < DUET32_NAME_LEN - 1 && name[j] != 0; ++j)
-            g_name_text[i][j] = name[j];
-        g_name_text[i][j] = 0;
-        g_name_kind[i] = kind;
-        g_name_handle[i] = (unsigned)(unsigned long)h;
-        return;
+        SetLastError(refused);
+        return (HANDLE)0;
     }
-    /* Table full — the object still works, it just cannot be found
-     * again by name from this process. */
+    SetLastError(((unsigned)rv & 0x80000000u) != 0u ? 183u /* ERROR_ALREADY_EXISTS */ : 0u);
+    return (HANDLE)(unsigned long)((unsigned)rv & 0x7FFFFFFFu);
 }
 
 /* Kernel namespace call. `init` is 32 bits wide here by construction;
  * see the ABI note above. */
 static int duet32_named_kobj(unsigned kind, const char* name, unsigned init, int open_only)
 {
+    if (!open_only)
+        kind |= DUET32_NAMED_REPORT_EXISTING;
     return duet_syscall5(185 /* SYS_NAMED_KOBJ_OPEN_OR_CREATE */, kind, (unsigned)(unsigned long)name, DUET32_NAME_LEN,
                          init, (unsigned)open_only);
 }
@@ -172,29 +160,17 @@ __declspec(dllexport) HANDLE __stdcall CreateMutexA(void* sec, BOOL bInitialOwne
 {
     (void)sec;
     if (name != (const char*)0 && name[0] != 0)
-    {
-        const int rv = duet32_named_kobj(DUET32_KIND_MUTEX, name, (unsigned)(bInitialOwner ? 1 : 0), 0);
-        if (rv != -1)
-        {
-            duet32_name_register(DUET32_KIND_MUTEX, name, (HANDLE)(unsigned long)(unsigned)rv);
-            return (HANDLE)(unsigned long)(unsigned)rv;
-        }
-        /* Kernel table full — fall through to an unnamed object so
-         * the caller still gets something usable. */
-    }
-    const int rv = duet_syscall1(25 /* SYS_MUTEX_CREATE */, (unsigned)(bInitialOwner ? 1 : 0));
-    if (rv < 0)
-        return (HANDLE)0;
-    HANDLE h = (HANDLE)(unsigned long)(unsigned)rv;
-    if (name != (const char*)0 && name[0] != 0)
-        duet32_name_register(DUET32_KIND_MUTEX, name, h);
-    return h;
+        return duet32_created_handle(duet32_named_kobj(DUET32_KIND_MUTEX, name, (unsigned)(bInitialOwner ? 1 : 0), 0),
+                                     5u /* ERROR_ACCESS_DENIED */);
+    return duet32_created_handle(duet_syscall1(25 /* SYS_MUTEX_CREATE */, (unsigned)(bInitialOwner ? 1 : 0)),
+                                 8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 __declspec(dllexport) HANDLE __stdcall CreateMutexW(void* sec, BOOL bInitialOwner, const wchar_t16* name)
 {
     char a_name[DUET32_NAME_LEN];
-    duet32_name_w_to_a(name, a_name);
+    if (duet32_name_w_to_a(name, a_name) < 0)
+        return (HANDLE)0;
     return CreateMutexA(sec, bInitialOwner, a_name);
 }
 
@@ -215,17 +191,15 @@ __declspec(dllexport) HANDLE __stdcall OpenMutexW(DWORD dwDesiredAccess, BOOL bI
     (void)dwDesiredAccess;
     (void)bInheritHandle;
     char a_name[DUET32_NAME_LEN];
-    duet32_name_w_to_a(name, a_name);
-    if (a_name[0] == 0)
+    const int n = duet32_name_w_to_a(name, a_name);
+    if (n <= 0)
+    {
+        if (n == 0)
+            SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return (HANDLE)0;
-    HANDLE local = duet32_name_lookup(DUET32_KIND_MUTEX, a_name);
-    if (local != (HANDLE)0)
-        return local;
-    const int rv = duet32_named_kobj(DUET32_KIND_MUTEX, a_name, 0, 1 /* open_only */);
-    if (rv == -1)
-        return (HANDLE)0;
-    duet32_name_register(DUET32_KIND_MUTEX, a_name, (HANDLE)(unsigned long)(unsigned)rv);
-    return (HANDLE)(unsigned long)(unsigned)rv;
+    }
+    return duet32_named_result(duet32_named_kobj(DUET32_KIND_MUTEX, a_name, 0, 1 /* open_only */),
+                               2u /* ERROR_FILE_NOT_FOUND */);
 }
 
 __declspec(dllexport) BOOL __stdcall ReleaseMutex(HANDLE h)
@@ -243,28 +217,19 @@ __declspec(dllexport) HANDLE __stdcall CreateEventA(void* sec, BOOL bManualReset
     if (name != (const char*)0 && name[0] != 0)
     {
         const unsigned init = (unsigned)((bManualReset ? 1 : 0) | (bInitialState ? 2 : 0));
-        const int rv = duet32_named_kobj(DUET32_KIND_EVENT, name, init, 0);
-        if (rv != -1)
-        {
-            duet32_name_register(DUET32_KIND_EVENT, name, (HANDLE)(unsigned long)(unsigned)rv);
-            return (HANDLE)(unsigned long)(unsigned)rv;
-        }
+        return duet32_created_handle(duet32_named_kobj(DUET32_KIND_EVENT, name, init, 0), 5u /* ERROR_ACCESS_DENIED */);
     }
-    const int rv =
-        duet_syscall2(30 /* SYS_EVENT_CREATE */, (unsigned)(bManualReset ? 1 : 0), (unsigned)(bInitialState ? 1 : 0));
-    if (rv < 0)
-        return (HANDLE)0;
-    HANDLE h = (HANDLE)(unsigned long)(unsigned)rv;
-    if (name != (const char*)0 && name[0] != 0)
-        duet32_name_register(DUET32_KIND_EVENT, name, h);
-    return h;
+    return duet32_created_handle(
+        duet_syscall2(30 /* SYS_EVENT_CREATE */, (unsigned)(bManualReset ? 1 : 0), (unsigned)(bInitialState ? 1 : 0)),
+        8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 __declspec(dllexport) HANDLE __stdcall CreateEventW(void* sec, BOOL bManualReset, BOOL bInitialState,
                                                     const wchar_t16* name)
 {
     char a_name[DUET32_NAME_LEN];
-    duet32_name_w_to_a(name, a_name);
+    if (duet32_name_w_to_a(name, a_name) < 0)
+        return (HANDLE)0;
     return CreateEventA(sec, bManualReset, bInitialState, a_name);
 }
 
@@ -289,8 +254,9 @@ static int duet32_named_sem(const char* name, unsigned initial, unsigned maximum
 {
     if (open_only)
         return duet32_named_kobj(DUET32_KIND_SEM, name, 0u, 1);
-    return duet_syscall6(185 /* SYS_NAMED_KOBJ_OPEN_OR_CREATE */, 3u /* split-count semaphore */,
-                         (unsigned)(unsigned long)name, DUET32_NAME_LEN, initial, 0u, maximum);
+    return duet_syscall6(185 /* SYS_NAMED_KOBJ_OPEN_OR_CREATE */,
+                         3u /* split-count semaphore */ | DUET32_NAMED_REPORT_EXISTING, (unsigned)(unsigned long)name,
+                         DUET32_NAME_LEN, initial, 0u, maximum);
 }
 
 __declspec(dllexport) HANDLE __stdcall CreateSemaphoreA(void* sec, long initial, long maximum, const char* name)
@@ -302,32 +268,17 @@ __declspec(dllexport) HANDLE __stdcall CreateSemaphoreA(void* sec, long initial,
         return (HANDLE)0;
     }
     if (name != (const char*)0 && name[0] != 0)
-    {
-        const int rv = duet32_named_sem(name, (unsigned)initial, (unsigned)maximum, 0);
-        if (rv != -1)
-        {
-            HANDLE h = (HANDLE)(unsigned long)(unsigned)rv;
-            if (duet32_name_lookup(DUET32_KIND_SEM, name) == (HANDLE)0)
-                duet32_name_register(DUET32_KIND_SEM, name, h);
-            return h;
-        }
-        /* Kernel namespace full or name refused (e.g. a Global-prefixed name without
-         * the capability): fall through to an unnamed object so the
-         * caller still gets a working semaphore, as for mutexes. */
-    }
-    const int rv = duet_syscall2(51 /* SYS_SEM_CREATE */, (unsigned)initial, (unsigned)maximum);
-    if (rv < 0)
-        return (HANDLE)0;
-    HANDLE h = (HANDLE)(unsigned long)(unsigned)rv;
-    if (name != (const char*)0 && name[0] != 0)
-        duet32_name_register(DUET32_KIND_SEM, name, h);
-    return h;
+        return duet32_created_handle(duet32_named_sem(name, (unsigned)initial, (unsigned)maximum, 0),
+                                     5u /* ERROR_ACCESS_DENIED */);
+    return duet32_created_handle(duet_syscall2(51 /* SYS_SEM_CREATE */, (unsigned)initial, (unsigned)maximum),
+                                 8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 __declspec(dllexport) HANDLE __stdcall CreateSemaphoreW(void* sec, long initial, long maximum, const wchar_t16* name)
 {
     char a_name[DUET32_NAME_LEN];
-    duet32_name_w_to_a(name, a_name);
+    if (duet32_name_w_to_a(name, a_name) < 0)
+        return (HANDLE)0;
     return CreateSemaphoreA(sec, initial, maximum, a_name);
 }
 
@@ -347,17 +298,14 @@ __declspec(dllexport) HANDLE __stdcall OpenSemaphoreW(DWORD dwDesiredAccess, BOO
     (void)dwDesiredAccess;
     (void)bInheritHandle;
     char a_name[DUET32_NAME_LEN];
-    duet32_name_w_to_a(name, a_name);
-    if (a_name[0] == 0)
+    const int n = duet32_name_w_to_a(name, a_name);
+    if (n <= 0)
+    {
+        if (n == 0)
+            SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return (HANDLE)0;
-    HANDLE local = duet32_name_lookup(DUET32_KIND_SEM, a_name);
-    if (local != (HANDLE)0)
-        return local;
-    const int rv = duet32_named_sem(a_name, 0u, 0u, 1 /* open_only */);
-    if (rv == -1)
-        return (HANDLE)0;
-    duet32_name_register(DUET32_KIND_SEM, a_name, (HANDLE)(unsigned long)(unsigned)rv);
-    return (HANDLE)(unsigned long)(unsigned)rv;
+    }
+    return duet32_named_result(duet32_named_sem(a_name, 0u, 0u, 1 /* open_only */), 2u /* ERROR_FILE_NOT_FOUND */);
 }
 
 /* ReleaseSemaphore — SYS_SEM_RELEASE returns the PREVIOUS count on

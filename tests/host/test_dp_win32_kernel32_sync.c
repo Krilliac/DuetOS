@@ -19,17 +19,20 @@ static int g_unnamed_sem_calls = 0;
 static int g_deny_named = 0;
 static int g_fail_unnamed = 0;
 static long long g_next_named_h = 0x1201LL;
+static int g_named_exists = 0;
 
 static long long win32_named_kobj_call(unsigned int type, const char* name, unsigned long long init, int open_only)
 {
-    (void)type;
     (void)name;
     (void)init;
     (void)open_only;
     ++g_named_calls;
     if (g_deny_named)
         return -1;
-    return g_next_named_h++;
+    /* Type flag 0x100 asks the kernel to mark a handle to an object that was
+     * already there with bit 31. */
+    const long long existing = ((type & 0x100u) != 0u && g_named_exists) ? 0x80000000LL : 0LL;
+    return g_next_named_h++ | existing;
 }
 
 static long long k32_sync_sys_mutex_create(int bInitialOwner)
@@ -145,6 +148,7 @@ static void reset_sync_mock(void)
     g_deny_named = 0;
     g_fail_unnamed = 0;
     g_next_named_h = 0x1201LL;
+    g_named_exists = 0;
     g_w2a_last_error = 0u;
 }
 
@@ -198,9 +202,50 @@ static void test_no_local_named_cache_and_strict_wide_names(void)
                g_unnamed_sem_calls == 0);
 }
 
+/* The usual "am I the first instance" check: 183 for a name that was there, 0
+ * for a new object, whatever the last error was before. */
+static void test_create_reports_existing_object(void)
+{
+    static const WCHAR_t kWName[] = {'O', 'n', 'e', 0};
+    for (int exists = 0; exists <= 1; ++exists)
+    {
+        const DWORD want = exists ? 183u /* ERROR_ALREADY_EXISTS */ : 0u;
+        for (int which = 0; which < 6; ++which)
+        {
+            reset_sync_mock();
+            g_named_exists = exists;
+            g_w2a_last_error = exists ? 0u : 183u;
+            HANDLE h = (HANDLE)0;
+            if (which == 0)
+                h = CreateMutexA((void*)0, 0, "One");
+            else if (which == 1)
+                h = CreateMutexW((void*)0, 0, kWName);
+            else if (which == 2)
+                h = CreateEventA((void*)0, 0, 0, "One");
+            else if (which == 3)
+                h = CreateEventW((void*)0, 0, 0, kWName);
+            else if (which == 4)
+                h = CreateSemaphoreA((void*)0, 0, 1, "One");
+            else
+                h = CreateSemaphoreW((void*)0, 0, 1, kWName);
+            W2A_EXPECT(h == (HANDLE)0x1201 && g_w2a_last_error == want);
+        }
+    }
+
+    /* An unnamed create clears it as well. */
+    reset_sync_mock();
+    g_w2a_last_error = 183u;
+    W2A_EXPECT(CreateMutexA((void*)0, 0, (const char*)0) != (HANDLE)0 && g_w2a_last_error == 0u);
+    g_w2a_last_error = 183u;
+    W2A_EXPECT(CreateEventW((void*)0, 0, 0, (const WCHAR_t*)0) != (HANDLE)0 && g_w2a_last_error == 0u);
+    g_w2a_last_error = 183u;
+    W2A_EXPECT(CreateSemaphoreA((void*)0, 0, 1, (const char*)0) != (HANDLE)0 && g_w2a_last_error == 0u);
+}
+
 int main(void)
 {
     test_named_denied_never_falls_back_to_unnamed();
     test_no_local_named_cache_and_strict_wide_names();
+    test_create_reports_existing_object();
     return w2a_finish("dp_win32_kernel32_sync");
 }

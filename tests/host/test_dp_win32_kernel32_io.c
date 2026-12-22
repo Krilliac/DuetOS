@@ -22,6 +22,7 @@ typedef struct
     int used;
     char path[256];
     int size;
+    unsigned char data[8192]; /* contents for the mapping and pipe-free I/O tests */
 } IoFile;
 
 typedef struct
@@ -30,6 +31,8 @@ typedef struct
     int fidx;
     unsigned int access;
     unsigned int share;
+    long long pos;
+    int pipe; /* 0 a file, 1 read end, 2 write end of the one fake pipe */
 } IoHandle;
 
 static IoFile g_ifiles[16];
@@ -40,6 +43,13 @@ static int g_io_truncate_calls = 0;
 static int g_io_open_calls = 0;
 static int g_io_fail_trunc_on_readonly = 0;
 static int g_io_fail_all_trunc = 0;
+static unsigned char g_fake_pipe[8192];
+static int g_fake_pipe_len = 0;
+static int g_fake_pipe_peer_open = 1;
+static int g_fake_pipe_parked = 0; /* reads that would wait for the writer */
+static int g_create_pipe_ok = 0;
+static int g_io_fail_writes = 0;
+static int g_io_write_at_calls = 0;
 static char g_last_open_path[256];
 static unsigned int g_last_open_access = 0;
 static unsigned int g_last_open_share = 0;
@@ -67,6 +77,12 @@ static void reset_io_vfs(void)
     g_thr_open_calls = 0;
     g_proc_open_rv = 0;
     g_thr_open_rv = 0;
+    g_io_fail_writes = 0;
+    g_io_write_at_calls = 0;
+    g_fake_pipe_len = 0;
+    g_fake_pipe_peer_open = 1;
+    g_fake_pipe_parked = 0;
+    g_create_pipe_ok = 0;
     g_w2a_last_error = 0u;
 }
 
@@ -104,6 +120,8 @@ static long long ialloc_h(int fidx, unsigned int acc, unsigned int share)
             g_ihandles[i].fidx = fidx;
             g_ihandles[i].access = acc;
             g_ihandles[i].share = share;
+            g_ihandles[i].pos = 0;
+            g_ihandles[i].pipe = 0;
             return (long long)((1ULL << 12) | (0x100ULL + (unsigned long long)i));
         }
     }
@@ -158,7 +176,12 @@ static long long k32_io_sys_file_truncate(long long h, long long sz)
         return -1;
     if (g_io_fail_trunc_on_readonly && (g_ihandles[s].access & 0x40000000u /* GENERIC_WRITE */) == 0u)
         return -1;
-    g_ifiles[g_ihandles[s].fidx].size = (int)sz;
+    if (sz < 0 || sz > (long long)sizeof(g_ifiles[0].data))
+        return -1;
+    IoFile* file = &g_ifiles[g_ihandles[s].fidx];
+    if (sz > file->size)
+        memset(file->data + file->size, 0, (size_t)(sz - file->size));
+    file->size = (int)sz;
     return 0;
 }
 
@@ -207,6 +230,174 @@ static long long k32_io_sys_thread_open(unsigned int tid)
     return g_thr_open_rv;
 }
 
+static long long kernel32_raw_sys_file_fstat(unsigned long long raw, long long* size_out)
+{
+    int s = ih_slot((long long)raw);
+    if (s < 0)
+        return -1;
+    *size_out = g_ihandles[s].pipe != 0 ? 0 : g_ifiles[g_ihandles[s].fidx].size;
+    return 0;
+}
+
+static long long k32_io_sys_file_seek(unsigned long long h, long long offset, long long whence)
+{
+    int s = ih_slot((long long)h);
+    if (s < 0)
+        return -1;
+    long long base = whence == 0 ? 0 : whence == 1 ? g_ihandles[s].pos : g_ifiles[g_ihandles[s].fidx].size;
+    if (base + offset < 0)
+        return -1;
+    g_ihandles[s].pos = base + offset;
+    return g_ihandles[s].pos;
+}
+
+/* Like the kernel, one call moves at most 4 KiB. */
+static long long io_read_at(int s, void* buf, unsigned long long n, long long pos)
+{
+    const IoFile* file = &g_ifiles[g_ihandles[s].fidx];
+    if (pos >= file->size)
+        return 0;
+    if (n > 4096u)
+        n = 4096u;
+    if (n > (unsigned long long)(file->size - pos))
+        n = (unsigned long long)(file->size - pos);
+    memcpy(buf, file->data + pos, (size_t)n);
+    return (long long)n;
+}
+
+/* A positional write past the end is refused, as SYS_FILE_WRITE_AT does. */
+static long long io_write_at(int s, const void* buf, unsigned long long n, long long pos)
+{
+    IoFile* file = &g_ifiles[g_ihandles[s].fidx];
+    if (g_io_fail_writes || (g_ihandles[s].access & 0x50000002u) == 0u || pos > file->size)
+        return -1;
+    if (n > 4096u)
+        n = 4096u;
+    if (pos + (long long)n > (long long)sizeof(file->data))
+        return -1;
+    memcpy(file->data + pos, buf, (size_t)n);
+    if (pos + (long long)n > file->size)
+        file->size = (int)(pos + (long long)n);
+    return (long long)n;
+}
+
+static long long k32_io_sys_file_read(unsigned long long h, void* buf, unsigned long long n)
+{
+    int s = ih_slot((long long)h);
+    if (s < 0)
+        return -1;
+    if (g_ihandles[s].pipe != 0)
+    {
+        if (g_ihandles[s].pipe != 1)
+            return -1;
+        if (g_fake_pipe_len == 0 && g_fake_pipe_peer_open)
+        {
+            ++g_fake_pipe_parked;
+            return -1;
+        }
+        int got = g_fake_pipe_len < 4096 ? g_fake_pipe_len : 4096;
+        if ((unsigned long long)got > n)
+            got = (int)n;
+        memcpy(buf, g_fake_pipe, (size_t)got);
+        g_fake_pipe_len -= got;
+        memmove(g_fake_pipe, g_fake_pipe + got, (size_t)g_fake_pipe_len);
+        return got;
+    }
+    long long got = io_read_at(s, buf, n, g_ihandles[s].pos);
+    if (got > 0)
+        g_ihandles[s].pos += got;
+    return got;
+}
+
+static long long k32_io_sys_file_write(unsigned long long h, const void* buf, unsigned long long n)
+{
+    int s = ih_slot((long long)h);
+    if (s < 0)
+        return -1;
+    if (g_ihandles[s].pipe != 0)
+    {
+        if (g_ihandles[s].pipe != 2 || !g_fake_pipe_peer_open)
+            return -1;
+        int put = n < 4096u ? (int)n : 4096;
+        if (put > (int)sizeof(g_fake_pipe) - g_fake_pipe_len)
+            put = (int)sizeof(g_fake_pipe) - g_fake_pipe_len;
+        memcpy(g_fake_pipe + g_fake_pipe_len, buf, (size_t)put);
+        g_fake_pipe_len += put;
+        return put;
+    }
+    long long put = io_write_at(s, buf, n, g_ihandles[s].pos);
+    if (put > 0)
+        g_ihandles[s].pos += put;
+    return put;
+}
+
+static long long win32_file_xfer_at(long long nr, unsigned long long h, const void* buf, unsigned long long n,
+                                    unsigned long long off)
+{
+    int s = ih_slot((long long)h);
+    if (s < 0 || g_ihandles[s].pipe != 0) /* a pipe has no position */
+        return -1;
+    if (nr == 242)
+        return io_read_at(s, (void*)(size_t)buf, n, (long long)off);
+    ++g_io_write_at_calls;
+    return io_write_at(s, buf, n, (long long)off);
+}
+
+static long long k32_io_sys_create_pipe(unsigned long long* read_h, unsigned long long* write_h)
+{
+    if (!g_create_pipe_ok)
+        return -1;
+    *read_h = (unsigned long long)ialloc_h(0, 0x80000000u, 0u);
+    *write_h = (unsigned long long)ialloc_h(0, 0x40000000u, 0u);
+    g_ihandles[ih_slot((long long)*read_h)].pipe = 1;
+    g_ihandles[ih_slot((long long)*write_h)].pipe = 2;
+    return 0;
+}
+
+/* The kernel's answer about a handle: {FILE_TYPE_*, flags (1 write end, 2 the
+ * other side has gone), bytes available, bytes copied}. */
+long long kernel32_pipe_state(void* h, void* buf, unsigned int cap, unsigned int out[4]);
+long long kernel32_pipe_state(void* h, void* buf, unsigned int cap, unsigned int out[4])
+{
+    (void)buf;
+    (void)cap;
+    const int s = ih_slot((long long)(size_t)h);
+    if (s < 0)
+        return -1;
+    memset(out, 0, 4u * sizeof(out[0]));
+    out[0] = g_ihandles[s].pipe != 0 ? 3u : 1u;
+    if (g_ihandles[s].pipe != 0)
+    {
+        out[1] = (g_ihandles[s].pipe == 2 ? 1u : 0u) | (g_fake_pipe_peer_open ? 0u : 2u);
+        out[2] = g_ihandles[s].pipe == 1 ? (unsigned int)g_fake_pipe_len : 0u;
+    }
+    return 0;
+}
+
+/* A named pipe as the kernel reports it: 0 a client can connect, 1 another
+ * client is there, -1 no such name. It gets free after g_np_busy_polls. */
+static long long g_np_state = -1;
+static int g_np_busy_polls = 0;
+static int g_np_polls = 0;
+static long long k32_io_sys_named_pipe_open(const char* name, int name_len)
+{
+    (void)name;
+    (void)name_len;
+    return g_np_state == 0 ? 0x1100 : g_np_state == 1 ? -2 : -1;
+}
+long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsigned long long b);
+long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsigned long long b)
+{
+    (void)a;
+    (void)b;
+    if (op != 17u) /* kWin32ExtNamedPipeListed */
+        return -1;
+    ++g_np_polls;
+    if (g_np_state == 1 && g_np_busy_polls > 0 && --g_np_busy_polls == 0)
+        g_np_state = 0;
+    return g_np_state;
+}
+
 #define __declspec(x)
 #define __stdcall
 #define asm __asm__
@@ -227,6 +418,15 @@ DWORD GetCurrentProcessId(void)
 DWORD GetCurrentThreadId(void)
 {
     return 200u;
+}
+static unsigned long long g_now_ms = 0u;
+ULONGLONG GetTickCount64(void)
+{
+    return g_now_ms;
+}
+void Sleep(DWORD ms)
+{
+    g_now_ms += ms;
 }
 HANDLE GetCurrentProcess(void)
 {
@@ -478,11 +678,250 @@ static void test_open_process_and_thread_fail_closed(void)
     W2A_EXPECT(g_thr_open_calls == 1 && g_w2a_last_error == 5u);
 }
 
+static HANDLE open_rw(const char* path)
+{
+    return CreateFileA(path, 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */, 0u, (void*)0, 3u /* OPEN_EXISTING */, 0u,
+                       (HANDLE)0);
+}
+
+/* The view of the first test outlives the file handle, as in most programs
+ * that save through a mapping. */
+static void test_mapping_writes_reach_the_file(void)
+{
+    reset_io_vfs();
+    iseed("/disk/0/map.bin", 4);
+    memcpy(g_ifiles[0].data, "AAAA", 4u);
+    HANDLE f = open_rw("C:\\map.bin");
+    HANDLE m = CreateFileMappingW(f, (void*)0, 0x04u /* PAGE_READWRITE */, 0u, 0u, (const WCHAR_t*)0);
+    char* view = (char*)MapViewOfFile(m, 0x0002u /* FILE_MAP_WRITE */, 0u, 0u, 0u);
+    W2A_EXPECT(view != (char*)0);
+    if (view == (char*)0)
+        return;
+    view[0] = 'B';
+    W2A_EXPECT(CloseHandle(f));
+    W2A_EXPECT(UnmapViewOfFile(view));
+    W2A_EXPECT(memcmp(g_ifiles[0].data, "BAAA", 4u) == 0 && g_ifiles[0].size == 4);
+    W2A_EXPECT(CloseHandle(m));
+    /* The mapping held the last reference to the file handle. */
+    W2A_EXPECT(!g_ihandles[0].open);
+}
+
+/* A flush saves at once, writes only what changed, and reports a failure. */
+static void test_flush_view_of_file(void)
+{
+    reset_io_vfs();
+    iseed("/disk/0/two.bin", 8192);
+    memset(g_ifiles[0].data, 'A', 8192u);
+    HANDLE f = open_rw("C:\\two.bin");
+    HANDLE m = CreateFileMappingW(f, (void*)0, 0x04u, 0u, 0u, (const WCHAR_t*)0);
+    char* view = (char*)MapViewOfFile(m, 0x0002u, 0u, 0u, 0u);
+    W2A_EXPECT(view != (char*)0);
+    if (view == (char*)0)
+        return;
+    view[4096] = 'B';
+    /* An ordinary write to the first page, after the mapping was made. */
+    DWORD put = 0;
+    W2A_EXPECT(WriteFile(f, "W", 1u, &put, (void*)0) && put == 1u);
+    W2A_EXPECT(FlushViewOfFile(view, 0u));
+    W2A_EXPECT(g_io_write_at_calls == 1);
+    W2A_EXPECT(g_ifiles[0].data[0] == 'W' && g_ifiles[0].data[4096] == 'B');
+    W2A_EXPECT(FlushViewOfFile(view, 0u));
+    W2A_EXPECT(g_io_write_at_calls == 1);
+
+    /* Two sign flips in neighbouring doubles must not hash to "unchanged". */
+    view[4096 + 15] ^= (char)0x80;
+    view[4096 + 23] ^= (char)0x80;
+    W2A_EXPECT(FlushViewOfFile(view, 0u));
+    W2A_EXPECT(g_ifiles[0].data[4096 + 23] == (unsigned char)('A' ^ 0x80));
+
+    /* A failed write is reported and tried again later. */
+    view[4097] = 'C';
+    g_io_fail_writes = 1;
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(!FlushViewOfFile(view, 0u));
+    W2A_EXPECT(g_w2a_last_error == 29u);
+    g_io_fail_writes = 0;
+    kernel32_flush_mapped_views(); /* what ExitProcess runs */
+    W2A_EXPECT(g_ifiles[0].data[4097] == 'C');
+
+    view[4098] = 'D';
+    g_io_fail_writes = 1;
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(!UnmapViewOfFile(view));
+    W2A_EXPECT(g_w2a_last_error == 29u);
+    CloseHandle(m);
+    CloseHandle(f);
+    W2A_EXPECT(!FlushViewOfFile((const void*)0x1000, 0u) && g_w2a_last_error == 487u);
+}
+
+/* Windows extends the file when the mapping is larger. */
+static void test_mapping_grows_the_file(void)
+{
+    reset_io_vfs();
+    iseed("/disk/0/new.bin", 0);
+    HANDLE f = open_rw("C:\\new.bin");
+    HANDLE m = CreateFileMappingW(f, (void*)0, 0x04u, 0u, 6000u, (const WCHAR_t*)0);
+    char* view = (char*)MapViewOfFile(m, 0x0002u, 0u, 0u, 0u);
+    W2A_EXPECT(view != (char*)0);
+    if (view == (char*)0)
+        return;
+    W2A_EXPECT(g_ifiles[0].size == 6000);
+    view[5999] = 'Z';
+    W2A_EXPECT(UnmapViewOfFile(view));
+    W2A_EXPECT(g_ifiles[0].data[5999] == 'Z' && g_ifiles[0].size == 6000);
+    CloseHandle(m);
+    CloseHandle(f);
+}
+
+/* Copy-on-write data stays private to the view. */
+static void test_writecopy_mapping_leaves_the_file(void)
+{
+    reset_io_vfs();
+    iseed("/disk/0/cow.bin", 4);
+    memcpy(g_ifiles[0].data, "AAAA", 4u);
+    HANDLE f = open_rw("C:\\cow.bin");
+    HANDLE m = CreateFileMappingW(f, (void*)0, 0x08u /* PAGE_WRITECOPY */, 0u, 0u, (const WCHAR_t*)0);
+    char* view = (char*)MapViewOfFile(m, 0x0001u /* FILE_MAP_COPY */, 0u, 0u, 0u);
+    W2A_EXPECT(view != (char*)0);
+    if (view == (char*)0)
+        return;
+    view[0] = 'B';
+    W2A_EXPECT(UnmapViewOfFile(view));
+    CloseHandle(m);
+    W2A_EXPECT(memcmp(g_ifiles[0].data, "AAAA", 4u) == 0);
+
+    /* Same for a copy view of a shared mapping: its writes reach neither the
+     * file nor the other views. */
+    m = CreateFileMappingW(f, (void*)0, 0x04u, 0u, 0u, (const WCHAR_t*)0);
+    char* shared = (char*)MapViewOfFile(m, 0x0002u, 0u, 0u, 0u);
+    view = (char*)MapViewOfFile(m, 0x0001u, 0u, 0u, 0u);
+    W2A_EXPECT(shared != (char*)0 && view != (char*)0);
+    if (shared == (char*)0 || view == (char*)0)
+        return;
+    view[1] = 'C';
+    W2A_EXPECT(shared[1] == 'A');
+    W2A_EXPECT(UnmapViewOfFile(view));
+    W2A_EXPECT(UnmapViewOfFile(shared));
+    CloseHandle(m);
+    CloseHandle(f);
+    W2A_EXPECT(memcmp(g_ifiles[0].data, "AAAA", 4u) == 0);
+}
+
+static void test_file_type_of_a_pipe(void)
+{
+    HANDLE rd = (HANDLE)0;
+    HANDLE wr = (HANDLE)0;
+    reset_io_vfs();
+    g_create_pipe_ok = 1;
+    W2A_EXPECT(CreatePipe(&rd, &wr, (void*)0, 0u) != 0);
+    W2A_EXPECT(GetFileType(rd) == 3u && GetFileType(wr) == 3u);
+    iseed("/disk/type", 1);
+    HANDLE f = CreateFileA("/disk/type", 0x80000000u, 1u, (void*)0, 3u, 0u, (HANDLE)0);
+    W2A_EXPECT(GetFileType(f) == 1u);
+}
+
+static unsigned long long ov_field(const unsigned char* ov, int off)
+{
+    unsigned long long v;
+    memcpy(&v, ov + off, sizeof(v));
+    return v;
+}
+
+static void test_pipe_read_and_write(void)
+{
+    static unsigned char buf[4096];
+    unsigned char ov[32] = {0};
+    HANDLE rd = (HANDLE)0;
+    HANDLE wr = (HANDLE)0;
+    DWORD n = 0u;
+    reset_io_vfs();
+    g_create_pipe_ok = 1;
+    W2A_EXPECT(CreatePipe(&rd, &wr, (void*)0, 0u) != 0);
+
+    /* A read returns what is there; it does not wait to fill the buffer. */
+    W2A_EXPECT(WriteFile(wr, "abcdef", 6u, &n, (void*)0) != 0 && n == 6u);
+    W2A_EXPECT(ReadFile(rd, buf, sizeof(buf), &n, (void*)0) != 0 && n == 6u && memcmp(buf, "abcdef", 6) == 0);
+    W2A_EXPECT(g_fake_pipe_parked == 0);
+
+    /* OVERLAPPED on a pipe: the offset is ignored, the transfer completes. */
+    W2A_EXPECT(WriteFile(wr, "xyz", 3u, &n, ov) != 0 && n == 3u && ov_field(ov, 0) == 0u && ov_field(ov, 8) == 3u);
+    memset(ov, 0, sizeof(ov));
+    W2A_EXPECT(ReadFile(rd, buf, sizeof(buf), &n, ov) != 0 && n == 3u && ov_field(ov, 0) == 0u &&
+               ov_field(ov, 8) == 3u);
+
+    /* The writer has gone: what is left, then broken pipe, not end of file. */
+    W2A_EXPECT(WriteFile(wr, "q", 1u, &n, (void*)0) != 0);
+    g_fake_pipe_peer_open = 0;
+    W2A_EXPECT(ReadFile(rd, buf, sizeof(buf), &n, (void*)0) != 0 && n == 1u);
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(ReadFile(rd, buf, sizeof(buf), &n, (void*)0) == 0 && n == 0u && g_w2a_last_error == 109u);
+    memset(ov, 0, sizeof(ov));
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(ReadFile(rd, buf, sizeof(buf), &n, ov) == 0 && g_w2a_last_error == 109u);
+    W2A_EXPECT((unsigned int)ov_field(ov, 0) == 0xC000014Bu /* STATUS_PIPE_BROKEN */);
+
+    /* Writing after the reader has gone. */
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(WriteFile(wr, "q", 1u, &n, (void*)0) == 0 && n == 0u && g_w2a_last_error == 109u);
+
+    /* A disk file at its end still reads 0 bytes with success. */
+    iseed("/disk/empty", 0);
+    HANDLE f = CreateFileA("/disk/empty", 0x80000000u, 1u, (void*)0, 3u, 0u, (HANDLE)0);
+    W2A_EXPECT(ReadFile(f, buf, sizeof(buf), &n, (void*)0) != 0 && n == 0u);
+}
+
+static void test_create_pipe_refused(void)
+{
+    HANDLE rd = (HANDLE)0;
+    HANDLE wr = (HANDLE)0;
+    reset_io_vfs();
+    W2A_EXPECT(CreatePipe(&rd, &wr, (void*)0, 0u) == 0);
+    W2A_EXPECT(g_w2a_last_error == 1450u /* ERROR_NO_SYSTEM_RESOURCES */);
+    W2A_EXPECT(rd == (HANDLE)0 && wr == (HANDLE)0);
+}
+
+/* A pipe with a client is busy, not missing, and WaitNamedPipe waits for the
+ * server to be free again. */
+static void test_named_pipe_busy(void)
+{
+    static const char name[] = "\\\\.\\pipe\\x";
+    const HANDLE bad = (HANDLE)(long long)-1;
+    g_np_state = 1;
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(CreateFileA(name, 0x40000000u, 0u, (void*)0, 3u, 0u, (HANDLE)0) == bad);
+    W2A_EXPECT(g_w2a_last_error == 231u /* ERROR_PIPE_BUSY */);
+    g_np_state = -1;
+    W2A_EXPECT(CreateFileA(name, 0x40000000u, 0u, (void*)0, 3u, 0u, (HANDLE)0) == bad);
+    W2A_EXPECT(g_w2a_last_error == 2u /* ERROR_FILE_NOT_FOUND */);
+
+    g_np_polls = 0;
+    W2A_EXPECT(WaitNamedPipeA(name, 1000u) == 0 && g_w2a_last_error == 2u && g_np_polls == 1);
+    g_np_state = 1;
+    g_np_busy_polls = 3;
+    W2A_EXPECT(WaitNamedPipeA(name, 1000u) != 0 && g_np_busy_polls == 0);
+    g_np_state = 1;
+    g_now_ms = 0u;
+    W2A_EXPECT(WaitNamedPipeA(name, 100u) == 0 && g_w2a_last_error == 121u /* ERROR_SEM_TIMEOUT */);
+    W2A_EXPECT(g_now_ms >= 100u && g_now_ms < 200u);
+    g_np_state = 0;
+    W2A_EXPECT(CreateFileA(name, 0x40000000u, 0u, (void*)0, 3u, 0u, (HANDLE)0) == (HANDLE)0x1100);
+}
+
 int main(void)
 {
+    test_mapping_writes_reach_the_file();
+    test_flush_view_of_file();
+    test_mapping_grows_the_file();
+    test_writecopy_mapping_leaves_the_file();
+
     test_expand_env_a_over_768_no_oob();
     test_lcmapstring_sortkey_int_max_guard();
     test_createfile_fallback_no_unlink_access_and_drive_d();
     test_open_process_and_thread_fail_closed();
+
+    test_file_type_of_a_pipe();
+    test_pipe_read_and_write();
+    test_create_pipe_refused();
+    test_named_pipe_busy();
     return w2a_finish("dp_win32_kernel32_io");
 }

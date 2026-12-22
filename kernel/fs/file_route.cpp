@@ -2400,6 +2400,60 @@ i64 DevPtsIoctlForProcess(::duetos::core::Process* proc, u64 handle, u32 request
     return ::duetos::drivers::tty::DevPtsNativeIoctl(DevPtsHandleOf(h), request, arg, static_cast<usize>(arg_len));
 }
 
+bool StreamStateForProcess(::duetos::core::Process* proc, u64 handle, u8* peek, u32 peek_cap, HandleStreamState* out)
+{
+    using ::duetos::core::Process;
+    if (proc == nullptr || out == nullptr)
+        return false;
+    HandleOperation operation(proc, handle);
+    if (!operation.IsValid())
+        return false;
+    const Process::Win32FileHandle& h = operation.Snapshot();
+    *out = {};
+    if (h.kind == Process::FsBackingKind::DevPts)
+        out->kind = HandleStreamState::Kind::Terminal;
+    if (h.kind != Process::FsBackingKind::Pipe)
+        return true;
+
+    ::duetos::ipc::PipeEndState state{};
+    const bool write_end = h.pipe_is_write_end;
+    if (!::duetos::ipc::PipePeek(h.pipe_pool_idx, write_end, write_end ? nullptr : peek, write_end ? 0 : peek_cap,
+                                 &state))
+        return false;
+    out->kind = HandleStreamState::Kind::Pipe;
+    out->pipe_write_end = write_end;
+    out->pipe_other_gone = state.other_gone;
+    out->pipe_available = write_end ? 0 : state.available;
+    out->pipe_copied = state.copied;
+    return true;
+}
+
+bool NamedPipeDisconnectForProcess(::duetos::core::Process* proc, u64 handle)
+{
+    using ::duetos::core::Process;
+    if (proc == nullptr)
+        return false;
+    HandleOperation operation(proc, handle);
+    if (!operation.IsValid())
+        return false;
+    const Process::Win32FileHandle& h = operation.Snapshot();
+    return h.kind == Process::FsBackingKind::Pipe && h.named_pipe_registry_slot >= 0 &&
+           ::duetos::ipc::NamedPipeDisconnect(h.named_pipe_registry_slot, h.named_pipe_registry_gen);
+}
+
+i64 PipeFlushForProcess(::duetos::core::Process* proc, u64 handle)
+{
+    using ::duetos::core::Process;
+    if (proc == nullptr)
+        return -1;
+    HandleOperation operation(proc, handle);
+    if (!operation.IsValid())
+        return -1;
+    const Process::Win32FileHandle& h = operation.Snapshot();
+    return h.kind == Process::FsBackingKind::Pipe && h.pipe_is_write_end ? ::duetos::ipc::PipeFlush(h.pipe_pool_idx)
+                                                                         : 0;
+}
+
 u64 DuplicateForChild(::duetos::core::Process* parent, u64 parent_handle, ::duetos::core::Process* child)
 {
     using ::duetos::core::Process;

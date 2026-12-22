@@ -457,9 +457,207 @@ void TestSpliceEpipePassesSrcWake()
 
 } // namespace
 
+// Named pipe: a server's end waits while no client has come, wakes when the
+// last client goes, and waits again after a disconnect.
+void TestListenerReaderSeesClientGo()
+{
+    PipePoolHostReset();
+    const u32 slot = NewPipe();
+    PipeListen(slot, /*server_is_writer=*/false);
+    EXPECT_TRUE(!PipeReadReady(slot));
+    for (int round = 0; round < 2; ++round)
+    {
+        std::atomic<u32> done{0};
+        i64 got = -999;
+        u8 byte = 0;
+        std::thread reader(
+            [&]()
+            {
+                got = PipeReadKernel(slot, &byte, 1);
+                done.fetch_add(1, std::memory_order_acq_rel);
+            });
+        EXPECT_TRUE(WaitForWaiters(slot, true, 1));
+        u32 client = 0;
+        EXPECT_TRUE(PipeConnect(slot, &client) == PipeConnectResult::Connected);
+        EXPECT_EQ(done.load(), 0u);
+        PipeReleaseWrite(client);
+        EXPECT_TRUE(WaitForDone(done, 1));
+        reader.join();
+        PipePoolHostClearCancel();
+        EXPECT_EQ(got, 0);
+        PipeDisconnect(slot);
+        EXPECT_TRUE(!PipeReadReady(slot));
+    }
+
+    // Unread data of the old client does not reach the next one's session.
+    u32 client = 0;
+    EXPECT_TRUE(PipeConnect(slot, &client) == PipeConnectResult::Connected);
+    EXPECT_EQ(PipeWriteKernel(client, reinterpret_cast<const u8*>("old"), 3), 3);
+    PipeReleaseWrite(client);
+    PipeDisconnect(slot);
+    PipeEndState state{};
+    EXPECT_TRUE(PipePeek(slot, false, nullptr, 0, &state));
+    EXPECT_EQ(state.available, 0u);
+    EXPECT_TRUE(!state.other_gone);
+
+    PipeReleaseRead(slot);
+    EXPECT_TRUE(PipeConnect(slot, &client) == PipeConnectResult::NoServer);
+    PipeUnlisten(slot);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
+// A flush waits for the bytes that are in the ring now, not for later ones, and
+// ends with an error when the reader leaves some of them.
+void TestFlushWaitsForTheReader()
+{
+    PipePoolHostReset();
+    const u32 slot = NewPipe();
+    u8 buf[8] = {};
+    EXPECT_EQ(PipeFlush(slot), 0); // nothing in the ring
+
+    for (const bool reader_leaves : {false, true})
+    {
+        std::atomic<u32> done{0};
+        i64 result = -999;
+        EXPECT_EQ(PipeWriteKernel(slot, reinterpret_cast<const u8*>("reply"), 5), 5);
+        std::thread flusher(
+            [&]()
+            {
+                result = PipeFlush(slot);
+                done.fetch_add(1, std::memory_order_acq_rel);
+            });
+        for (int i = 0; i < 5000 && PipePoolHostFlushWaiterCount(slot) == 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        EXPECT_EQ(PipePoolHostFlushWaiterCount(slot), 1u);
+        EXPECT_EQ(PipeWriteKernel(slot, reinterpret_cast<const u8*>("more"), 4), 4);
+        EXPECT_EQ(PipeReadKernel(slot, buf, 4), 4);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        EXPECT_EQ(done.load(), 0u); // the 'y' is still there
+        if (reader_leaves)
+            PipeReleaseRead(slot);
+        else
+            EXPECT_EQ(PipeReadKernel(slot, buf, 1), 1);
+        EXPECT_TRUE(WaitForDone(done, 1));
+        PipePoolHostCancelWaiters();
+        flusher.join();
+        PipePoolHostClearCancel();
+        EXPECT_EQ(result, reader_leaves ? kPipeErrBrokenPipe : 0);
+        if (!reader_leaves)
+            EXPECT_EQ(PipeReadKernel(slot, buf, sizeof(buf)), 4);
+    }
+    PipeReleaseWrite(slot);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
+// Disconnects race with a client that reads through the user-copy path, which
+// holds a reservation on the ring. No client may see bytes of another session.
+void TestDisconnectRacesWithReader()
+{
+    PipePoolHostReset();
+    const u32 slot = NewPipe();
+    PipeListen(slot, /*server_is_writer=*/true);
+    std::atomic<u32> wrong{0};
+    for (u32 round = 1; round <= 400; ++round)
+    {
+        u32 client = 0;
+        EXPECT_TRUE(PipeConnect(slot, &client) == PipeConnectResult::Connected);
+        u32 second = 0;
+        EXPECT_TRUE(PipeConnect(slot, &second) == PipeConnectResult::Busy);
+        const u8 tag = static_cast<u8>(round);
+        std::thread reader(
+            [&wrong, client, tag]()
+            {
+                u8 got[256];
+                for (;;)
+                {
+                    const i64 n = PipeRead(client, static_cast<u64>(reinterpret_cast<uptr>(got)), sizeof(got));
+                    for (i64 i = 0; i < n; ++i)
+                        wrong.fetch_add(got[i] == tag ? 0u : 1u);
+                    if (n <= 0)
+                        break;
+                }
+                PipeReleaseRead(client);
+            });
+        const std::vector<u8> data(600, tag);
+        EXPECT_EQ(PipeWriteKernel(slot, data.data(), data.size()), 600);
+        if (round % 2 == 0)
+            std::this_thread::yield();
+        PipeDisconnect(slot);
+        PipeEndState state{};
+        EXPECT_TRUE(PipePeek(slot, true, nullptr, 0, &state));
+        EXPECT_EQ(state.available, 0u);
+        if (round % 4 != 0) // else the next session starts while the reader runs
+            reader.join();
+        else
+        {
+            u32 next = 0;
+            EXPECT_TRUE(PipeConnect(slot, &next) == PipeConnectResult::Connected);
+            PipeReleaseRead(next);
+            PipeDisconnect(slot);
+            reader.join();
+        }
+    }
+    EXPECT_EQ(wrong.load(), 0u);
+    PipeReleaseWrite(slot);
+    PipeUnlisten(slot);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
+// The session counter starts over only when no old handle is left.
+void TestSessionCounterWraps()
+{
+    PipePoolHostReset();
+    const u32 slot = NewPipe();
+    PipeListen(slot, /*server_is_writer=*/true);
+    PipePoolHostSetSession(slot, kPipeSessionMax - 1);
+    u32 last = 0;
+    u32 next = 0;
+    EXPECT_TRUE(PipeConnect(slot, &last) == PipeConnectResult::Connected);
+    EXPECT_EQ(PipeSlotOf(last), slot);
+    PipeDisconnect(slot);
+    EXPECT_TRUE(PipeConnect(slot, &next) == PipeConnectResult::Busy);
+    PipeReleaseRead(last);
+    EXPECT_TRUE(PipeConnect(slot, &next) == PipeConnectResult::Connected);
+    EXPECT_TRUE(next != last);
+    PipeReleaseRead(next);
+    PipeReleaseWrite(slot);
+    PipeUnlisten(slot);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
+// A peek copies across the end of the ring and takes nothing out.
+void TestPeekLeavesTheData()
+{
+    PipePoolHostReset();
+    const u32 slot = NewPipe();
+    std::vector<u8> bulk(kPipeBufBytes - 2, 0x11);
+    EXPECT_EQ(PipeWriteKernel(slot, bulk.data(), bulk.size()), static_cast<i64>(bulk.size()));
+    EXPECT_EQ(PipeReadKernel(slot, bulk.data(), bulk.size()), static_cast<i64>(bulk.size()));
+    EXPECT_EQ(PipeWriteKernel(slot, reinterpret_cast<const u8*>("abcd"), 4), 4);
+
+    u8 seen[8] = {};
+    PipeEndState state{};
+    EXPECT_TRUE(PipePeek(slot, false, seen, sizeof(seen), &state));
+    EXPECT_EQ(state.available, 4u);
+    EXPECT_EQ(state.copied, 4u);
+    EXPECT_TRUE(!state.other_gone && std::memcmp(seen, "abcd", 4) == 0);
+    EXPECT_EQ(PipeReadKernel(slot, seen, sizeof(seen)), 4);
+    PipeReleaseWrite(slot);
+    EXPECT_TRUE(PipePeek(slot, false, seen, sizeof(seen), &state));
+    EXPECT_TRUE(state.other_gone && state.available == 0u);
+    PipeReleaseRead(slot);
+    EXPECT_TRUE(!PipePeek(slot, false, seen, sizeof(seen), &state));
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
 int main()
 {
     TestReadersCascade();
+    TestListenerReaderSeesClientGo();
+    TestFlushWaitsForTheReader();
+    TestDisconnectRacesWithReader();
+    TestSessionCounterWraps();
+    TestPeekLeavesTheData();
     TestWritersCascade();
     TestSpliceCascadesToDstReaders();
     TestTryReadWrite();

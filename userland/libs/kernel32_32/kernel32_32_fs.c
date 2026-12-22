@@ -305,6 +305,77 @@ void Duet32OverlappedPostFile(unsigned h, void* ov, unsigned bytes)
                         bytes, 0u /* STATUS_SUCCESS */);
 }
 
+/* What the kernel says about a file handle: SYS_WIN32_EXT_OP op 15, out =
+ * {FILE_TYPE_* (1 disk, 2 terminal, 3 pipe), flags (1 write end, 2 nobody on
+ * the other side), bytes in the pipe, bytes copied to buf}. The copied bytes
+ * stay in the pipe. 0 on success, negative for a dead handle. */
+#ifndef DUETOS_K32_32_FS_HOST_TEST
+int Duet32PipeState(unsigned h, void* buf, unsigned cap, unsigned out[4])
+{
+    return duet_syscall5(240 /* SYS_WIN32_EXT_OP */, 15u, h, (unsigned)(unsigned long)out, (unsigned)(unsigned long)buf,
+                         cap);
+}
+#endif
+
+/* A pipe or terminal: no position, no cursor to protect, and a transfer may
+ * wait for the other side. A handle value names one object for its whole life
+ * (it carries a generation), so a disk file is looked up once per handle. */
+int Duet32HandleIsStream(unsigned h)
+{
+    static unsigned s_disk[16];
+    unsigned* slot = &s_disk[h & 0xFu];
+    unsigned state[4];
+    if (__atomic_load_n(slot, __ATOMIC_RELAXED) == h)
+        return 0;
+    if (Duet32PipeState(h, (void*)0, 0u, state) != 0)
+        return 0; /* a dead handle: the transfer itself reports it */
+    if (state[0] != 1u)
+        return 1;
+    __atomic_store_n(slot, h, __ATOMIC_RELAXED);
+    return 0;
+}
+
+/* On the write end of a pipe this waits until the other side has read it all. */
+__declspec(dllexport) BOOL __stdcall FlushFileBuffers(HANDLE hFile)
+{
+    const int rv = duet_syscall5(240 /* SYS_WIN32_EXT_OP */, 18u /* kWin32ExtPipeFlush */,
+                                 (unsigned)(unsigned long)hFile, 0u, 0u, 0u);
+    if (rv == 1)
+    {
+        SetLastError(109 /* ERROR_BROKEN_PIPE */);
+        return 0;
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall PeekNamedPipe(HANDLE hPipe, void* buf, DWORD sz, DWORD* read, DWORD* avail,
+                                                   DWORD* left)
+{
+    unsigned int state[4] = {0u, 0u, 0u, 0u};
+    if (Duet32PipeState((unsigned)(unsigned long)hPipe, buf, sz, state) != 0 || state[0] != 3u)
+    {
+        SetLastError(6 /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    if ((state[1] & 1u) != 0u)
+    {
+        SetLastError(5 /* ERROR_ACCESS_DENIED: the write end */);
+        return 0;
+    }
+    if (state[2] == 0u && (state[1] & 2u) != 0u)
+    {
+        SetLastError(109 /* ERROR_BROKEN_PIPE */);
+        return 0;
+    }
+    if (read)
+        *read = state[3];
+    if (avail)
+        *avail = state[2];
+    if (left)
+        *left = 0u; /* byte pipes have no messages */
+    return 1;
+}
+
 /*
  * ReadFile — kernel file handles go to SYS_FILE_READ, which advances
  * the per-handle cursor and returns the byte count (0 at EOF).
@@ -349,20 +420,38 @@ __declspec(dllexport) BOOL __stdcall ReadFile(HANDLE hFile, void* lpBuffer, DWOR
         SetLastError(DUET32_ERROR_INVALID_HANDLE);
         return 0;
     }
-    int rv;
+    const int stream = Duet32HandleIsStream(h);
+    int rv = -1;
     if (lpOverlapped != (void*)0)
     {
         unsigned off_lo = 0u;
         unsigned off_hi = 0u;
         (void)Duet32OverlappedBegin(lpOverlapped, &off_lo, &off_hi);
-        rv = duet_syscall5(242 /* SYS_FILE_READ_AT */, h, (unsigned)(unsigned long)lpBuffer, nNumberOfBytesToRead,
-                           off_lo, off_hi);
+        if (!stream)
+            rv = duet_syscall5(242 /* SYS_FILE_READ_AT */, h, (unsigned)(unsigned long)lpBuffer, nNumberOfBytesToRead,
+                               off_lo, off_hi);
     }
-    else
+    else if (!stream)
     {
         Duet32FileIoLock(h);
         rv = duet_syscall3(21 /* SYS_FILE_READ */, h, (unsigned)(unsigned long)lpBuffer, nNumberOfBytesToRead);
         Duet32FileIoUnlock(h);
+    }
+    if (stream)
+    {
+        rv = duet_syscall3(21 /* SYS_FILE_READ */, h, (unsigned)(unsigned long)lpBuffer, nNumberOfBytesToRead);
+        unsigned state[4];
+        if (rv <= 0 && nNumberOfBytesToRead != 0 && Duet32PipeState(h, (void*)0, 0u, state) == 0 && state[0] == 3u)
+        {
+            const int write_end = (state[1] & 1u) != 0u;
+            if (lpOverlapped != (void*)0)
+                Duet32OverlappedComplete(lpOverlapped,
+                                         write_end ? 0xC0000022u /* STATUS_ACCESS_DENIED */
+                                                   : 0xC000014Bu /* STATUS_PIPE_BROKEN */,
+                                         0u);
+            SetLastError(write_end ? 5 /* ERROR_ACCESS_DENIED */ : 109 /* ERROR_BROKEN_PIPE */);
+            return 0;
+        }
     }
     if (rv < 0)
     {

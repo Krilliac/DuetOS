@@ -1,4 +1,5 @@
 #include "ntdll_internal.h"
+#include "../common/duet_nt_object_name.h"
 
 /*
  * userland/libs/ntdll/ntdll.c
@@ -360,24 +361,23 @@ __declspec(dllexport) NTSTATUS NtReleaseMutant(HANDLE h, long* previous_count)
  * NtCreateMutant / NtOpenMutant / NtReleaseMutant — Win32 mutexes.
  *
  * Mutant is the NT-internal name for what Win32 calls a mutex.
- * NtCreateMutant forwards directly to SYS_MUTEX_CREATE (unnamed
- * variant). NtOpenMutant routes through SYS_NAMED_KOBJ_OPEN_OR_CREATE
- * (=185) with open_only=1 so a Create+Open pair on the same name
- * resolves through the kernel-resident named-object table.
+ * Without a name NtCreateMutant forwards to SYS_MUTEX_CREATE. With one,
+ * it and NtOpenMutant go to SYS_NAMED_KOBJ_OPEN_OR_CREATE (185), the
+ * same table that kernel32 CreateMutexW uses.
  * OBJECT_ATTRIBUTES->ObjectName carries the UNICODE_STRING; ASCII
- * subset only (matches kernel32 CreateMutexW path).
+ * subset only (matches kernel32 CreateMutexW path). An absolute path
+ * ("\Sessions\1\BaseNamedObjects\X") names the Win32 object "X".
  * ------------------------------------------------------------------ */
 
-/* Copy the wide ObjectName into an ASCII buffer (low byte) and
- * dispatch SYS_NAMED_KOBJ_OPEN_OR_CREATE with open_only=1.
- *  type: 0=mutex, 1=event, 2=semaphore.
- *  Returns the type-biased handle on success, or 0 (treated as
- *  STATUS_OBJECT_NAME_NOT_FOUND by the caller) on miss / bad input.
+/* The object name as kernel32 would pass it: 1 = copied, 0 = no name, -1 = a
+ * name that is refused, with the reason in *status. *attributes gets the OBJ_*
+ * flags.
  *
  * UNICODE_STRING / OBJECT_ATTRIBUTES layouts are inlined here so
  * this helper can live above the full typedefs further down in the
  * TU; field order matches the Win32 ABI exactly. */
-static long long ntdll_named_kobj_open(unsigned int type, void* object_attributes)
+static int ntdll_object_name(void* object_attributes, char name[DUET_NT_OBJECT_NAME_CAP], unsigned long* attributes,
+                             NTSTATUS* status)
 {
     typedef struct
     {
@@ -396,20 +396,22 @@ static long long ntdll_named_kobj_open(unsigned int type, void* object_attribute
     } _OA_View;
     if (object_attributes == (void*)0)
         return 0;
-    _OA_View* oa = (_OA_View*)object_attributes;
+    const _OA_View* oa = (const _OA_View*)object_attributes;
     if (oa->ObjectName == (_OA_UniStr*)0 || oa->ObjectName->Buffer == (unsigned short*)0 || oa->ObjectName->Length == 0)
         return 0;
-    char name[64] = {0};
-    const unsigned short wchars = (unsigned short)(oa->ObjectName->Length / 2);
-    unsigned short i = 0;
-    for (; i < wchars && i < 63; ++i)
-        name[i] = (char)(unsigned char)(oa->ObjectName->Buffer[i] & 0xFF);
-    name[i] = 0;
-    if (name[0] == 0)
-        return 0;
+    *status = duet_nt_object_name(oa->ObjectName->Buffer, oa->ObjectName->Length / 2u, name);
+    if (*status != NTSTATUS_SUCCESS)
+        return -1;
+    *attributes = oa->Attributes;
+    return 1;
+}
+
+#ifndef DUETOS_NTDLL_HOST_TEST
+static long long ntdll_sys_named_kobj(unsigned int type, const char* name, unsigned long long init, int open_only)
+{
     long long rv;
-    register long long r10 __asm__("r10") = 0;
-    register long long r8 __asm__("r8") = 1; /* open_only */
+    register long long r10 __asm__("r10") = (long long)init;
+    register long long r8 __asm__("r8") = open_only;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((long long)185), "D"((long long)type), "S"((long long)name), "d"((long long)64), "r"(r10),
@@ -417,14 +419,59 @@ static long long ntdll_named_kobj_open(unsigned int type, void* object_attribute
                      : "memory");
     return rv;
 }
+#endif
+
+/* type: 0=mutex, 1=event, 2=semaphore. The handle, or 0 (the caller reports
+ * STATUS_OBJECT_NAME_NOT_FOUND) on a miss or a bad name. */
+static long long ntdll_named_kobj_open(unsigned int type, void* object_attributes)
+{
+    char name[DUET_NT_OBJECT_NAME_CAP];
+    unsigned long attributes = 0;
+    NTSTATUS status;
+    if (ntdll_object_name(object_attributes, name, &attributes, &status) <= 0)
+        return 0;
+    return ntdll_sys_named_kobj(type, name, 0, 1);
+}
+
+int ntdll_create_named(unsigned int kind, void* object_attributes, unsigned long long init, HANDLE* out,
+                       NTSTATUS* status)
+{
+    char name[DUET_NT_OBJECT_NAME_CAP];
+    unsigned long attributes = 0;
+    const int named = ntdll_object_name(object_attributes, name, &attributes, status);
+    if (named == 0)
+        return 0;
+    if (named < 0)
+        return 1;
+    /* 0x100: bit 31 of the handle reports an object that was already there. */
+    const long long rv = ntdll_sys_named_kobj(kind | 0x100u, name, init, 0);
+    if (rv <= 0)
+    {
+        *status = (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED */
+        return 1;
+    }
+    const HANDLE handle = (HANDLE)(rv & 0x7FFFFFFFLL);
+    const int existed = (rv & 0x80000000LL) != 0;
+    if (existed && (attributes & 0x80u /* OBJ_OPENIF */) == 0)
+    {
+        (void)NtClose(handle);
+        *status = (NTSTATUS)0xC0000035; /* STATUS_OBJECT_NAME_COLLISION */
+        return 1;
+    }
+    *out = handle;
+    *status = existed ? (NTSTATUS)0x40000000 /* STATUS_OBJECT_NAME_EXISTS */ : NTSTATUS_SUCCESS;
+    return 1;
+}
 
 __declspec(dllexport) NTSTATUS NtCreateMutant(HANDLE* MutantHandle, ULONG DesiredAccess, void* ObjectAttributes,
                                               BOOL InitialOwner)
 {
     (void)DesiredAccess;
-    (void)ObjectAttributes;
     if (MutantHandle == (HANDLE*)0)
         return NTSTATUS_INVALID_PARAMETER;
+    NTSTATUS status;
+    if (ntdll_create_named(0, ObjectAttributes, InitialOwner ? 1u : 0u, MutantHandle, &status))
+        return status;
     long long handle;
     /* SYS_MUTEX_CREATE = 25. rdi = bInitialOwner. */
     __asm__ volatile("int $0x80" : "=a"(handle) : "a"((long long)25), "D"((long long)InitialOwner) : "memory");
@@ -464,16 +511,18 @@ __declspec(dllexport) NTSTATUS ZwOpenMutant(HANDLE* MutantHandle, ULONG DesiredA
  *             1 = SynchronizationEvent (auto reset).
  *
  * Maps to SYS_EVENT_CREATE which takes (bManualReset,
- * bInitialState). NtOpenEvent stays NotImpl pending named-
- * object plumbing.
+ * bInitialState), or to the named-object table when there is a name.
  * ------------------------------------------------------------------ */
 __declspec(dllexport) NTSTATUS NtCreateEvent(HANDLE* EventHandle, ULONG DesiredAccess, void* ObjectAttributes,
                                              ULONG EventType, BOOL InitialState)
 {
     (void)DesiredAccess;
-    (void)ObjectAttributes;
     if (EventHandle == (HANDLE*)0)
         return NTSTATUS_INVALID_PARAMETER;
+    NTSTATUS status;
+    if (ntdll_create_named(1, ObjectAttributes, (EventType == 0 ? 1u : 0u) | (InitialState ? 2u : 0u), EventHandle,
+                           &status))
+        return status;
     long long handle;
     /* SYS_EVENT_CREATE = 30. rdi = bManualReset, rsi = bInitialState. */
     const long long manual_reset = (EventType == 0) ? 1 : 0;

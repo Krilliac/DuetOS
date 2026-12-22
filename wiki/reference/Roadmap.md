@@ -102,7 +102,7 @@ is live — see [Input](../drivers/Input.md#ps2-keyboard-v0).
 ### Cooperative cancellation of blocked user waits — remaining surfaces
 
 Core cancellable WaitQueue/mutex/condvar detach (KEvent, KSemaphore, KMailbox,
-KWaitable wait-any, GUI message wait) and the process-wide kill tombstone
+KWaitable wait-any, GUI message wait, keyboard read) and the process-wide kill tombstone
 linearized with spawn are live — see [Process Model](../kernel/Process-Model.md).
 
 - **Residual:**

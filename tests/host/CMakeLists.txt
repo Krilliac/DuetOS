@@ -8430,6 +8430,15 @@ add_host_test(named_kobjects_threads)
 target_compile_definitions(test_named_kobjects_threads PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_named_kobjects_threads PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/named_kobjects.cpp")
 target_link_libraries(test_named_kobjects_threads PRIVATE Threads::Threads)
+
+# A named object lives as long as its open handles: the real registry and the
+# real handle table together.
+add_host_test(named_kobj_lifetime)
+target_compile_definitions(test_named_kobj_lifetime PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_named_kobj_lifetime PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/ipc/named_kobjects.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/ipc/handle_table.cpp")
+target_link_libraries(test_named_kobj_lifetime PRIVATE Threads::Threads)
 # Allocation-failure sweep over the virtio probe unwind ladders: the real
 # driver TUs over a ledger-fake transport (each queue setup / DMA page is a
 # numbered allocation, every position is failed in turn, nothing may stay
@@ -11048,6 +11057,14 @@ if(NOT MSVC)
         add_test(NAME dp_win32_${_dpw} COMMAND test_dp_win32_${_dpw})
     endforeach()
 
+    add_executable(test_kernel32_32_named_sync test_kernel32_32_named_sync.c)
+    target_compile_options(test_kernel32_32_named_sync PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME kernel32_32_named_sync COMMAND test_kernel32_32_named_sync)
+
+    add_executable(test_kernel32_32_pipe test_kernel32_32_pipe.c)
+    target_compile_options(test_kernel32_32_pipe PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME kernel32_32_pipe COMMAND test_kernel32_32_pipe)
+
     add_executable(
         test_dp_win32_ntdll
         test_dp_win32_ntdll.c
@@ -11056,6 +11073,10 @@ if(NOT MSVC)
     )
     target_compile_options(test_dp_win32_ntdll PRIVATE ${_dp_win32_c_flags})
     add_test(NAME dp_win32_ntdll COMMAND test_dp_win32_ntdll)
+
+    add_executable(test_ntdll_object_names test_ntdll_object_names.c)
+    target_compile_options(test_ntdll_object_names PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME ntdll_object_names COMMAND test_ntdll_object_names)
 
     add_executable(test_dp_win32_msvcrt test_dp_win32_msvcrt.c dp_win32_msvcrt_unit.c)
     target_compile_options(test_dp_win32_msvcrt PRIVATE ${_dp_win32_c_flags})

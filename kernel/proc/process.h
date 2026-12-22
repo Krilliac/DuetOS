@@ -1040,7 +1040,8 @@ struct Process
         static constexpr u64 kRamVolPathCap = 256;
         char ramvol_path[kRamVolPathCap];
         // Pipe-backed handle. `pipe_pool_idx` indexes the kernel
-        // pipe pool (kernel/subsystems/linux/syscall_pipe.cpp);
+        // pipe pool (kernel/ipc/pipe_pool.h), for a named-pipe client
+        // through a token that is good for one session;
         // `pipe_is_write_end` distinguishes the write side from
         // the read side. Both ends of a single CreatePipe call
         // share the same pool index.
@@ -3119,10 +3120,13 @@ void ProcessHandleLifetimeSelfTest();
 
 /// Drain up to `cap` bytes from `proc`'s stdin ring into `dst_user`
 /// (a ring-3 VA). Blocks via the ring's waitqueue until at least
-/// one byte is available. Returns the number of bytes copied, or
-/// the kernel-side -1 on a bad user pointer. Caller-side ABI
+/// one byte is available. Returns the number of bytes copied,
+/// the kernel-side -1 on a bad user pointer, or kStdinReadInterrupted
+/// when the task was cancelled while it waited (nothing is consumed;
+/// the caller unwinds to its cancellation boundary). Caller-side ABI
 /// matches POSIX read(): a partial copy is fine — never blocks for
 /// "fill the buffer," always returns as soon as any data is ready.
+inline constexpr i64 kStdinReadInterrupted = -4;
 i64 ProcessReadStdinBlocking(Process* proc, void* dst_user, u64 cap);
 
 /// Route console keys to `process` if no process has the focus yet. A

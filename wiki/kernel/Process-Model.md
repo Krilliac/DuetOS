@@ -192,11 +192,8 @@ verifies `kSockOpAcceptFlags` (`[netd-probe] PASS (nonblocking-accept)`:
 unknown flags -> `-EINVAL`, empty listener -> `-EAGAIN`, queued peer ->
 accepted, drained listener -> `-EAGAIN`),
 and then requires netd to close the silent connection by timeout (its
-own PASS line, printed about 30 s later). It cannot check the
-fifth-connection rejection: each loopback connection takes two kernel
-pipes charged to the connecting process, and the per-process pipe quota
-(`kPipePoolPerOwnerCap` = 8) stops one process at four concurrent
-loopback connections. The hosted test `test_netd_serve_policy_w3s_e6`
+own PASS line, printed about 30 s later). It does not check the
+fifth-connection rejection: the hosted test `test_netd_serve_policy_w3s_e6`
 pins the slot cap, the idle timeout, the wire-TCP half-close rule, and
 the blocking/non-blocking accept policy.
 So that a

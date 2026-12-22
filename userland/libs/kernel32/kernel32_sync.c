@@ -500,6 +500,24 @@ static long long k32_sync_sys_sem_create(long initial, long maximum)
 }
 #endif /* !DUETOS_K32_SYNC_HOST_TEST */
 
+/* Type flag of syscall 185: bit 31 of the handle marks an object that was
+ * already there. */
+#define WIN32_NAMED_REPORT_EXISTING 0x100u
+
+/* What every successful Create* leaves behind: the handle, and a last error of
+ * ERROR_ALREADY_EXISTS or 0. Programs use it as "am I the first instance", so
+ * an old value must not stay. */
+static HANDLE win32_created_handle(long long rv, DWORD refused)
+{
+    if (rv <= 0)
+    {
+        SetLastError(refused);
+        return (HANDLE)0;
+    }
+    SetLastError((rv & 0x80000000LL) != 0 ? 183u /* ERROR_ALREADY_EXISTS */ : 0u);
+    return (HANDLE)(rv & 0x7FFFFFFFLL);
+}
+
 __declspec(dllexport) HANDLE CreateMutexW(void* sec, BOOL bInitialOwner, const WCHAR_t* name)
 {
     (void)sec;
@@ -511,21 +529,11 @@ __declspec(dllexport) HANDLE CreateMutexW(void* sec, BOOL bInitialOwner, const W
     {
         /* Named — route through the kernel-resident namespace. Never fall back
          * to an unnamed mutex on denial or table exhaustion. */
-        long long rv = win32_named_kobj_call(0 /*mutex*/, a_name, (unsigned long long)bInitialOwner, 0);
-        if (rv <= 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return (HANDLE)0;
-        }
-        return (HANDLE)rv;
+        return win32_created_handle(win32_named_kobj_call(0u /*mutex*/ | WIN32_NAMED_REPORT_EXISTING, a_name,
+                                                          (unsigned long long)bInitialOwner, 0),
+                                    5u /* ERROR_ACCESS_DENIED */);
     }
-    long long rv = k32_sync_sys_mutex_create(bInitialOwner);
-    if (rv <= 0)
-    {
-        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
-    }
-    return (HANDLE)rv;
+    return win32_created_handle(k32_sync_sys_mutex_create(bInitialOwner), 8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 __declspec(dllexport) HANDLE CreateMutexA(void* sec, BOOL bInitialOwner, const char* name)
@@ -533,21 +541,11 @@ __declspec(dllexport) HANDLE CreateMutexA(void* sec, BOOL bInitialOwner, const c
     (void)sec;
     if (name && name[0] != 0)
     {
-        long long rv = win32_named_kobj_call(0 /*mutex*/, name, (unsigned long long)bInitialOwner, 0);
-        if (rv <= 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return (HANDLE)0;
-        }
-        return (HANDLE)rv;
+        return win32_created_handle(win32_named_kobj_call(0u /*mutex*/ | WIN32_NAMED_REPORT_EXISTING, name,
+                                                          (unsigned long long)bInitialOwner, 0),
+                                    5u /* ERROR_ACCESS_DENIED */);
     }
-    long long rv = k32_sync_sys_mutex_create(bInitialOwner);
-    if (rv <= 0)
-    {
-        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
-    }
-    return (HANDLE)rv;
+    return win32_created_handle(k32_sync_sys_mutex_create(bInitialOwner), 8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 /* OpenMutexA/W — query the kernel-resident named-object namespace directly. */
@@ -607,21 +605,11 @@ __declspec(dllexport) HANDLE CreateEventW(void* sec, BOOL bManualReset, BOOL bIn
     if (nlen > 0)
     {
         unsigned long long init = (unsigned long long)((bManualReset ? 1 : 0) | (bInitialState ? 2 : 0));
-        long long rv = win32_named_kobj_call(1 /*event*/, a_name, init, 0);
-        if (rv <= 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return (HANDLE)0;
-        }
-        return (HANDLE)rv;
+        return win32_created_handle(win32_named_kobj_call(1u /*event*/ | WIN32_NAMED_REPORT_EXISTING, a_name, init, 0),
+                                    5u /* ERROR_ACCESS_DENIED */);
     }
-    long long rv = k32_sync_sys_event_create(bManualReset, bInitialState);
-    if (rv <= 0)
-    {
-        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
-    }
-    return (HANDLE)rv;
+    return win32_created_handle(k32_sync_sys_event_create(bManualReset, bInitialState),
+                                8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 __declspec(dllexport) HANDLE CreateEventA(void* sec, BOOL bManualReset, BOOL bInitialState, const char* name)
@@ -630,21 +618,11 @@ __declspec(dllexport) HANDLE CreateEventA(void* sec, BOOL bManualReset, BOOL bIn
     if (name && name[0] != 0)
     {
         unsigned long long init = (unsigned long long)((bManualReset ? 1 : 0) | (bInitialState ? 2 : 0));
-        long long rv = win32_named_kobj_call(1 /*event*/, name, init, 0);
-        if (rv <= 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return (HANDLE)0;
-        }
-        return (HANDLE)rv;
+        return win32_created_handle(win32_named_kobj_call(1u /*event*/ | WIN32_NAMED_REPORT_EXISTING, name, init, 0),
+                                    5u /* ERROR_ACCESS_DENIED */);
     }
-    long long rv = k32_sync_sys_event_create(bManualReset, bInitialState);
-    if (rv <= 0)
-    {
-        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
-    }
-    return (HANDLE)rv;
+    return win32_created_handle(k32_sync_sys_event_create(bManualReset, bInitialState),
+                                8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 __declspec(dllexport) HANDLE OpenEventA(DWORD dwDesiredAccess, BOOL bInheritHandle, const char* name)
@@ -711,21 +689,10 @@ __declspec(dllexport) HANDLE CreateSemaphoreW(void* sec, long initial, long maxi
     {
         unsigned long long init =
             ((unsigned long long)(unsigned long)initial) | (((unsigned long long)(unsigned long)maximum) << 32);
-        long long rv = win32_named_kobj_call(2 /*sem*/, a_name, init, 0);
-        if (rv <= 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return (HANDLE)0;
-        }
-        return (HANDLE)rv;
+        return win32_created_handle(win32_named_kobj_call(2u /*sem*/ | WIN32_NAMED_REPORT_EXISTING, a_name, init, 0),
+                                    5u /* ERROR_ACCESS_DENIED */);
     }
-    long long rv = k32_sync_sys_sem_create(initial, maximum);
-    if (rv <= 0)
-    {
-        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
-    }
-    return (HANDLE)rv;
+    return win32_created_handle(k32_sync_sys_sem_create(initial, maximum), 8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 __declspec(dllexport) HANDLE CreateSemaphoreA(void* sec, long initial, long maximum, const char* name)
@@ -735,21 +702,10 @@ __declspec(dllexport) HANDLE CreateSemaphoreA(void* sec, long initial, long maxi
     {
         unsigned long long init =
             ((unsigned long long)(unsigned long)initial) | (((unsigned long long)(unsigned long)maximum) << 32);
-        long long rv = win32_named_kobj_call(2 /*sem*/, name, init, 0);
-        if (rv <= 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return (HANDLE)0;
-        }
-        return (HANDLE)rv;
+        return win32_created_handle(win32_named_kobj_call(2u /*sem*/ | WIN32_NAMED_REPORT_EXISTING, name, init, 0),
+                                    5u /* ERROR_ACCESS_DENIED */);
     }
-    long long rv = k32_sync_sys_sem_create(initial, maximum);
-    if (rv <= 0)
-    {
-        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
-    }
-    return (HANDLE)rv;
+    return win32_created_handle(k32_sync_sys_sem_create(initial, maximum), 8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 __declspec(dllexport) HANDLE OpenSemaphoreA(DWORD dwDesiredAccess, BOOL bInheritHandle, const char* name)

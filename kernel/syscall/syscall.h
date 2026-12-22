@@ -1861,6 +1861,8 @@ enum SyscallNumber : u64
     //         (whose r10 high half is always zero): r10 = initial
     //         count, r9 = maximum count (non-zero, >= initial). It
     //         names the same object kind as type 2.
+    //   rdi | 0x100 asks whether the object was already there: then
+    //         bit 31 of the returned handle is set. Strip it.
     // Returns: handle (with kWin32{Mutex,Event,Semaphore}Base
     // bias added) on success, (u64)-1 on bad params / OOM /
     // open-only-miss.
@@ -2081,7 +2083,8 @@ enum SyscallNumber : u64
     //   rdi = const char* user name      // bare pipe name (no
     //                                    //  "\\.\pipe\" prefix; the
     //                                    //  userland thunk strips it)
-    //   rsi = u64 name_len_cap           // bounds the name copy
+    //   rsi = u64 name_len               // without the terminator, which
+    //                                    //  must follow (0 = up to the cap)
     //   rdx = u64 open_mode              // PIPE_ACCESS_INBOUND (1)
     //                                    //  or PIPE_ACCESS_OUTBOUND (2);
     //                                    //  PIPE_ACCESS_DUPLEX (3) is
@@ -2102,11 +2105,12 @@ enum SyscallNumber : u64
     // recognition in `userland/libs/kernel32`.
     //
     //   rdi = const char* user name      // bare pipe name
-    //   rsi = u64 name_len_cap
+    //   rsi = u64 name_len                 // as for SYS_NAMED_PIPE_CREATE
     // Returns an opaque positive Win32 file handle with low tag 0x100 through
     // 0x10F and non-zero generation in bits 12 through 30 for the client end
     // on success, (u64)-1 on miss (name not registered, server end
-    // already closed) or handle-table full. The client's handle
+    // already closed) or handle-table full, (u64)-2 while the server has a
+    // client that it has not disconnected (ERROR_PIPE_BUSY). The client's handle
     // does not touch the registry on close — it's an ordinary
     // pipe-pool handle from that point onward.
     SYS_NAMED_PIPE_OPEN = 203,

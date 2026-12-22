@@ -5666,7 +5666,11 @@ i64 ProcessReadStdinBlocking(Process* proc, void* dst_user, u64 cap)
         // If a producer published after the empty snapshot, the scheduler
         // declines to block. Otherwise it enqueues us and hands off under one
         // continuous scheduler-lock critical section, closing the lost wake.
-        (void)sched::WaitQueueBlockIfSequenceUnchanged(&r.waiters, &r.event_sequence, observed_sequence);
+        // A killed reader leaves here: no key has to come first, and nothing
+        // was taken from the ring.
+        if (sched::WaitQueueBlockIfSequenceUnchangedCancellable(&r.waiters, &r.event_sequence, observed_sequence) ==
+            sched::WaitQueueBlockResult::Cancelled)
+            return kStdinReadInterrupted;
     }
 
     // User access may fault or block and therefore occurs after dropping the

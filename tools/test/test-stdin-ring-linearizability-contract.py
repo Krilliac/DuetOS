@@ -251,7 +251,9 @@ class StdinRingLinearizabilityContractTests(unittest.TestCase):
             self,
             read,
             "__atomic_load_n(&r.event_sequence, __ATOMIC_ACQUIRE)",
-            "WaitQueueBlockIfSequenceUnchanged(&r.waiters, &r.event_sequence, observed_sequence)",
+            "WaitQueueBlockIfSequenceUnchangedCancellable(&r.waiters, &r.event_sequence, observed_sequence)",
+            "sched::WaitQueueBlockResult::Cancelled",
+            "return kStdinReadInterrupted",
             "mm::CopyToUser(dst_user, scratch, to_copy_u32)",
         )
         self.assertNotIn("WaitQueueBlock(&r.waiters)", read)
