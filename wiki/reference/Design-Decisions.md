@@ -20618,3 +20618,14 @@ Rejected:
 - Keeping the build time of the last configure while commit, branch and options are the same: with uncommitted edits the commit does not move, and a kernel with new code would name an old time.
 - A stamp file for the Rust check: Cargo can run again for a reason that is not an input of the stamp (its output was deleted), and would then start unchecked.
 - Leaving a contract test that fails next to others red: the verdict of the run alone is the one the suite always gave. The `NOTE` line keeps the finding visible.
+
+## 2026-12-22: the panic path wakes a dark screen itself
+
+`BsodRender` calls `DisplayLightForPanic()`, which wakes each display backend on its own, then draws. While DPMS
+held a screen dark, the crash screen was drawn and never shown.
+
+Rejected:
+- `DpmsSetState(On)` from the panic path: it holds the drivers/gpu domain across the backend hook, and a panic
+  acquire refuses even its own owner, so every backend call would fail.
+- Switching the output on inside the SVGA II present hook: it covers one of three backends.
+- Forcing the domain lock in a panic: the owner may be a command half built on another, halted CPU.
