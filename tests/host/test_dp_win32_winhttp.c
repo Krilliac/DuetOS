@@ -546,6 +546,23 @@ static void test_concurrent_close_of_one_handle(void)
     W2A_EXPECT(g_own_handle_lost == 0);
 }
 
+/* Handle values no open returned: kind 0 (what a free slot holds), a slot past
+ * the pool, an unknown kind, no magic, more than 16 bits. */
+static void test_made_up_handles(void)
+{
+    static const unsigned long long kBad[] = {0x5000u, 0x5001u, 0x5005u,  0x51ffu, 0x5106u,
+                                              0x5f00u, 0x100u,  0x15100u, ~0ull};
+    w2a_sock_reset();
+    for (unsigned i = 0; i < sizeof(kBad) / sizeof(kBad[0]); ++i)
+    {
+        HANDLE h = (HANDLE)kBad[i];
+        g_w2a_last_error = 0;
+        W2A_EXPECT(WinHttpSetTimeouts(h, 0, 0, 1000, 1000) == 0);
+        W2A_EXPECT(g_w2a_last_error == 6u);
+        W2A_EXPECT(WinHttpReceiveResponse(h, (void*)0) == 0);
+    }
+}
+
 int main(void)
 {
     test_streamed_write_data_and_auto_content_length();
@@ -559,6 +576,7 @@ int main(void)
     test_header_limit();
     test_control_characters_refused();
     test_close_while_blocked();
+    test_made_up_handles();
     test_concurrent_handle_allocation();
     test_close_during_close();
     test_concurrent_close_of_one_handle();
