@@ -12376,3 +12376,10 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/acpi/pci_roots.cpp"
 )
 host_kernel_function(pci_rescan_gate drivers/pci/pci.cpp "void LoadRootBuses" pcirg_load_root_buses)
+
+# c-dma-alias (review SV-2): the namespace counts as ready when its tables have
+# been walked, not when the walk starts.
+add_host_test(aml_namespace_ready)
+host_kernel_function(aml_namespace_ready acpi/aml.cpp "void AmlNamespaceBuild" anr_build)
+host_kernel_function(aml_namespace_ready acpi/aml.cpp "::duetos::core::Result<void> AmlNamespaceShutdown" anr_shutdown)
+host_kernel_function(aml_namespace_ready acpi/aml.cpp "bool AmlNamespaceReady" anr_ready)
