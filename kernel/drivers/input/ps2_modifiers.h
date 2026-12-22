@@ -13,8 +13,8 @@
  * (triage-C B43: LShift down, RShift down, LShift up, 'a' typed 'a').
  *
  * Pure value type: no globals, no allocation, safe from any context.
- * The owner (ps2kbd.cpp) keeps one instance and mutates it from the
- * single keyboard-reader task only.
+ * The owner (ps2kbd.cpp) keeps one instance and updates it under the
+ * lock of its scan-code ring, together with the pop of the byte.
  */
 
 namespace duetos::drivers::input
@@ -40,6 +40,40 @@ struct Ps2ModifierState
     constexpr void Set(Ps2ModKey key, bool down)
     {
         held = down ? static_cast<u8>(held | key) : static_cast<u8>(held & static_cast<u8>(~key));
+    }
+
+    /// The same for the key with scan code `code` (set 1, without the break
+    /// bit; `extended`: it came after the 0xE0 prefix). Any other key changes
+    /// nothing.
+    constexpr void Track(u8 code, bool extended, bool down)
+    {
+        switch (code)
+        {
+        case 0x2A: // after the prefix not a key: the keyboard's own fake Shift
+            if (!extended)
+                Set(kPs2ModLShift, down);
+            break;
+        case 0x36:
+            if (!extended)
+                Set(kPs2ModRShift, down);
+            break;
+        case 0x1D:
+            Set(extended ? kPs2ModRCtrl : kPs2ModLCtrl, down);
+            break;
+        case 0x38:
+            Set(extended ? kPs2ModRAlt : kPs2ModLAlt, down);
+            break;
+        case 0x5B:
+            if (extended)
+                Set(kPs2ModLMeta, down);
+            break;
+        case 0x5C:
+            if (extended)
+                Set(kPs2ModRMeta, down);
+            break;
+        default:
+            break;
+        }
     }
 
     constexpr bool Shift() const { return (held & (kPs2ModLShift | kPs2ModRShift)) != 0; }

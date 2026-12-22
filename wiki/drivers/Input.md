@@ -107,7 +107,11 @@ character of the active layout. Modifier state is kept per physical key
 (`Ps2ModifierState`, `kernel/drivers/input/ps2_modifiers.h`: left and
 right Shift, Ctrl, Alt, Meta each have a bit), so releasing one Shift
 while the other is still held leaves Shift on (B43; host test
-`tests/host/test_lg_ps2_modifiers.cpp`). `Ps2KeyboardReadEvent` reserves
+`tests/host/test_lg_ps2_modifiers.cpp`). Two tasks take bytes from the ring,
+the reader and the image guard's prompt, so the modifiers and the `0xE0` prefix
+change in `RingPop`, in the same `g_ring_pop_lock` hold that takes the byte. The
+decoders get a copy with the byte (`ScanCode`) and never write the shared state
+(host test `tests/host/test_ps2_prompt_capture.cpp`). `Ps2KeyboardReadEvent` reserves
 Ctrl+Alt+Del as the Secure Attention Key for every keyboard that feeds it
 (see [RBAC and Elevation](../security/RBAC-and-Elevation.md#secure-attention-key-ctrlaltdel)). The raw scan-code ring enforces a single-producer /
 single-consumer SMP invariant: the IRQ writes only `g_ring_head`,
@@ -170,8 +174,9 @@ is reset by every bring-up (boot, driver restart, wake from sleep). The bring-up
 notes where the bytes of the reset keyboard start in the scan-code ring. The
 reader task still decodes what was typed before the reset and not read yet;
 before the first scan code after that position it releases what its table holds
-(character keys, arrows, Enter and the other named keys) and forgets the
-modifiers and a pending `0xE0` prefix. Until that scan code arrives, programs
+(character keys, arrows, Enter and the other named keys). The modifiers and a
+pending `0xE0` prefix are forgotten when that scan code leaves the ring, also
+when a prompt takes it. Until that scan code arrives, programs
 still see those keys as down.
 
 Host tests: `test_keyboard_altgr_layouts`, `test_xhci_keyboard_ep0`,

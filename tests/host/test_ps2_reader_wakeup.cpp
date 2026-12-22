@@ -10,6 +10,7 @@
 //   test_ps2_reader_wakeup threads   producers and reader on their own threads
 #include "host_test_helper.h"
 
+#include "drivers/input/ps2_modifiers.h"
 #include "drivers/input/ps2kbd.h"
 #include "log/klog.h"
 #include "sched/sched.h"

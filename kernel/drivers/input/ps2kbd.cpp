@@ -143,18 +143,35 @@ constinit bool g_ring_captured = false; // the reader gets nothing (Ps2KeyboardC
 constinit u64 g_reader_keys[4] = {};
 constinit bool g_popped_prefix = false;
 
+// Shift / Ctrl / Alt / Meta, one bit per PHYSICAL key (ps2_modifiers.h): a
+// modifier is held while either of its keys is down, so releasing the left key
+// with the right one still held keeps it (B43). Physical state of the keyboard,
+// not of one consumer, and so guarded by g_ring_pop_lock: RingPop alone updates
+// it, in the hold that takes the byte, and the decoders use the copy they get
+// with the byte. A decoder that updated it after its pop could undo what the
+// other consumer popped since.
+constinit Ps2ModifierState g_mods{};
+
 // A reset keyboard never sends the releases of the keys that were down. Every
 // bring-up records in g_reset_at where its bytes start in the scan-code ring.
 // g_keys_reset is RingPop's: the position up to which it has dealt with that
-// in g_reader_keys (the reader's own part is g_reset_done).
+// in the state above (the reader's own part is g_reset_done).
 constinit u64 g_reset_at = 0;
 constinit u64 g_keys_reset = 0;
-// One past the scan code that the reader took last. Reader task only:
-// g_ring_tail may be past the prompt's bytes too.
-constinit u64 g_read_end = 0;
 
-// `let_go` tells the prompt that this byte releases such a key.
-bool RingPop(u8* out, bool reader, bool* let_go = nullptr)
+// A byte from the ring with what the keyboard's state made of it.
+struct ScanCode
+{
+    u8 byte;
+    bool extended;         // it follows the 0xE0 prefix
+    bool let_go;           // it releases a key that the reader saw go down
+    Ps2ModifierState mods; // the modifiers that are down, this byte included
+    u64 end;               // the ring position after it
+};
+// The one the reader took last. Reader task only.
+constinit ScanCode g_read{};
+
+bool RingPop(ScanCode* out, bool reader)
 {
     sync::SpinLockGuard guard{g_ring_pop_lock};
     if (__atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) == g_ring_tail || (reader && g_ring_captured))
@@ -166,26 +183,27 @@ bool RingPop(u8* out, bool reader, bool* let_go = nullptr)
         for (u64& keys : g_reader_keys)
             keys = 0;
         g_popped_prefix = false;
+        g_mods = {};
         g_keys_reset = reset_at;
     }
-    const u8 key = static_cast<u8>((byte & ~kScanBreakBit) | (g_popped_prefix ? 0x80 : 0));
+    *out = {.byte = byte, .extended = g_popped_prefix, .let_go = false, .mods = {}, .end = g_ring_tail + 1};
     g_popped_prefix = byte == kScanExtendedPrefix;
     if (!g_popped_prefix)
     {
+        const u8 code = static_cast<u8>(byte & ~kScanBreakBit);
+        const u8 key = static_cast<u8>(code | (out->extended ? 0x80 : 0));
         u64& keys = g_reader_keys[key >> 6];
         const u64 bit = 1ULL << (key & 63);
         const bool up = (byte & kScanBreakBit) != 0;
-        if (let_go != nullptr)
-            *let_go = up && (keys & bit) != 0;
+        out->let_go = up && (keys & bit) != 0;
         if (up)
             keys &= ~bit;
         else if (reader)
             keys |= bit;
+        g_mods.Track(code, out->extended, !up);
     }
-    *out = byte;
+    out->mods = g_mods;
     __atomic_store_n(&g_ring_tail, g_ring_tail + 1, __ATOMIC_RELEASE);
-    if (reader)
-        g_read_end = g_ring_tail;
     return true;
 }
 
@@ -305,20 +323,6 @@ bool InjectRingPop(KeyEvent* out)
 // is seen whole. Swappable at runtime via Ps2KeyboardSetLayout.
 constinit const Keymap* g_keymap = &kKeymapDefault;
 
-// Translator state is per-driver, not per-reader: any reader that
-// calls Ps2KeyboardReadChar shares the same modifier view. That's
-// the correct model — physical Shift / Caps Lock state is a
-// property of the keyboard, not of any one consumer.
-//
-// Shift / Ctrl / Alt / Meta are tracked one bit per PHYSICAL key
-// (ps2_modifiers.h): a modifier is held while either of its keys is
-// down, so releasing the left key with the right one still held keeps
-// it (B43). The KeyEvent modifier mask still merges left and right
-// (matches Windows and Linux conventions); Meta covers the left +
-// right Windows keys (0xE0 0x5B / 0xE0 0x5C). Written only by the
-// decoders below, which run on the single keyboard-reader task.
-constinit Ps2ModifierState g_mods{};
-constinit bool g_extended_pending = false;
 // By scan code, with bit 7 for the keys after the 0xE0 prefix. Guarded by
 // g_ring_pop_lock: a prompt forgets the keys that go up there (LetGoForReader).
 constinit HeldKeys g_held_keys{};
@@ -335,13 +339,13 @@ constinit u8 g_scan_again = 0;
 
 // Secure Attention Key reservation (secure_attention_key.h): every KeyEvent
 // Ps2KeyboardReadEvent returns that can be a Delete key goes through this
-// filter, whichever device produced it. Same single-reader rule as g_mods.
+// filter, whichever device produced it. Reader task only.
 constinit SakFilter g_sak{};
 
 // Ps2KeyboardReadEvent took its last item from the inject ring. While the
 // PS/2 scan-code ring holds bytes the next item is then a scan-code byte,
 // so a flood of injected events cannot hold off the PS/2 keyboard (and its
-// Ctrl+Alt+Del). Same single-reader rule as g_mods.
+// Ctrl+Alt+Del). Reader task only.
 constinit bool g_inject_served_last = false;
 
 constexpr u8 kScanLCtrl = 0x1D; // RCtrl is 0xE0-prefixed with same byte
@@ -838,9 +842,8 @@ u8 Ps2KeyboardRead()
         // Before the look at the rings. Masking interrupts here would only
         // hold off a producer on this CPU, and most of them run on others.
         const u64 observed_seq = __atomic_load_n(&g_event_seq, __ATOMIC_ACQUIRE);
-        u8 byte = 0;
-        if (RingPop(&byte, true))
-            return byte;
+        if (RingPop(&g_read, true))
+            return g_read.byte;
         {
             sync::SpinLockGuard guard{g_inject_lock};
             if (!InjectRingEmpty())
@@ -877,30 +880,21 @@ char Ps2KeyboardReadChar()
     {
         const u8 sc = Ps2KeyboardRead();
 
-        if (sc == kScanExtendedPrefix)
+        // Extended keys (arrows, right-side modifiers, multimedia)
+        // don't map into the ASCII keymap today. Consume and skip.
+        if (sc == kScanExtendedPrefix || g_read.extended)
         {
-            g_extended_pending = true;
             continue;
         }
 
         const bool released = (sc & kScanBreakBit) != 0;
         const u8 code = static_cast<u8>(sc & ~kScanBreakBit);
 
-        if (g_extended_pending)
-        {
-            // Extended keys (arrows, right-side modifiers, multimedia)
-            // don't map into the ASCII keymap today. Consume and skip.
-            g_extended_pending = false;
-            continue;
-        }
-
-        // Modifier updates happen on BOTH press and release for shift,
-        // but only on press for caps lock (it toggles a latch).
         if (code == kScanLShift || code == kScanRShift)
         {
-            g_mods.Set(code == kScanLShift ? kPs2ModLShift : kPs2ModRShift, !released);
-            continue;
+            continue; // RingPop has recorded it
         }
+        // Only on press for caps lock (it toggles a latch).
         if (code == kScanCapsLock)
         {
             if (!released)
@@ -919,7 +913,7 @@ char Ps2KeyboardReadChar()
             continue; // outside our mapped range (F1..F12 etc.)
         }
 
-        const char resolved = KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), CapsLockOn());
+        const char resolved = KeymapGlyph(*g_keymap, code, g_read.mods.Shift(), g_read.mods.RightAlt(), CapsLockOn());
         if (resolved == 0)
         {
             continue; // no glyph at this level
@@ -931,37 +925,17 @@ char Ps2KeyboardReadChar()
 namespace
 {
 
-char DecodeAtPrompt(u8 sc)
+char DecodeAtPrompt(const ScanCode& sc)
 {
-    if (sc == kScanExtendedPrefix)
+    if (sc.byte == kScanExtendedPrefix || sc.extended)
     {
-        g_extended_pending = true;
         return 0;
     }
-    const bool released = (sc & kScanBreakBit) != 0;
-    const u8 code = static_cast<u8>(sc & ~kScanBreakBit);
-    if (g_extended_pending)
+    const bool released = (sc.byte & kScanBreakBit) != 0;
+    const u8 code = static_cast<u8>(sc.byte & ~kScanBreakBit);
+    if (code == kScanLCtrl || code == kScanLAlt || code == kScanLShift || code == kScanRShift)
     {
-        g_extended_pending = false;
-        // A modifier that goes up at the prompt must not stay down for the
-        // reader task afterwards.
-        if (code == kScanExtRCtrl)
-            g_mods.Set(kPs2ModRCtrl, !released);
-        else if (code == kScanExtRAlt)
-            g_mods.Set(kPs2ModRAlt, !released);
-        else if (code == kScanExtMetaLeft || code == kScanExtMetaRight)
-            g_mods.Set(code == kScanExtMetaLeft ? kPs2ModLMeta : kPs2ModRMeta, !released);
-        return 0;
-    }
-    if (code == kScanLCtrl || code == kScanLAlt)
-    {
-        g_mods.Set(code == kScanLCtrl ? kPs2ModLCtrl : kPs2ModLAlt, !released);
-        return 0;
-    }
-    if (code == kScanLShift || code == kScanRShift)
-    {
-        g_mods.Set(code == kScanLShift ? kPs2ModLShift : kPs2ModRShift, !released);
-        return 0;
+        return 0; // RingPop has recorded it, for the reader task too
     }
     if (code == kScanCapsLock)
     {
@@ -973,10 +947,10 @@ char DecodeAtPrompt(u8 sc)
     {
         return 0;
     }
-    return KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), CapsLockOn());
+    return KeymapGlyph(*g_keymap, code, sc.mods.Shift(), sc.mods.RightAlt(), CapsLockOn());
 }
 
-void LetGoForReader(u8 code, bool extended);
+void LetGoForReader(const ScanCode& sc);
 
 } // namespace
 
@@ -988,16 +962,14 @@ char Ps2KeyboardTryReadChar()
     // consume it and still return 0 — the caller's next poll will
     // try the following byte. Only a genuine printable keypress
     // returns a non-zero char.
-    u8 sc = 0;
-    bool let_go = false;
-    if (!RingPop(&sc, false, &let_go))
+    ScanCode sc{};
+    if (!RingPop(&sc, false))
     {
         return 0;
     }
-    const bool extended = g_extended_pending;
     const char c = DecodeAtPrompt(sc);
-    if (let_go)
-        LetGoForReader(static_cast<u8>(sc & ~kScanBreakBit), extended);
+    if (sc.let_go)
+        LetGoForReader(sc);
     return c;
 }
 
@@ -1014,8 +986,8 @@ void Ps2KeyboardCaptureBegin()
 
 void Ps2KeyboardCaptureEnd()
 {
-    // What is left was typed at the prompt; decode it so that no modifier
-    // stays down, and drop it.
+    // What is left was typed at the prompt: drop it, but not the releases of
+    // the reader's keys nor a Caps Lock.
     while (Ps2KeyboardRawPending())
         (void)Ps2KeyboardTryReadChar();
     {
@@ -1028,18 +1000,20 @@ void Ps2KeyboardCaptureEnd()
 namespace
 {
 
-u8 CurrentModifiers()
+// The KeyEvent mask. Left and right are one modifier there, as on Windows and
+// Linux; Meta is either Windows key.
+u8 CurrentModifiers(const Ps2ModifierState& mods)
 {
     u8 m = 0;
-    if (g_mods.Shift())
+    if (mods.Shift())
         m |= kKeyModShift;
-    if (g_mods.Ctrl())
+    if (mods.Ctrl())
         m |= kKeyModCtrl;
     // Right Alt is AltGr on a layout with a third level: it picks a glyph and
     // is not the Alt modifier, so Alt shortcuts stay on the left key.
-    if (g_mods.LeftAlt() || (g_mods.RightAlt() && g_keymap->altgr == nullptr))
+    if (mods.LeftAlt() || (mods.RightAlt() && g_keymap->altgr == nullptr))
         m |= kKeyModAlt;
-    if (g_mods.Meta())
+    if (mods.Meta())
         m |= kKeyModMeta;
     if (CapsLockOn())
         m |= kKeyModCapsLock;
@@ -1048,9 +1022,9 @@ u8 CurrentModifiers()
 
 // Modifiers of a Delete key. Either Alt key completes the Secure Attention
 // chord on every layout, AltGr included.
-u8 DeleteModifiers()
+u8 DeleteModifiers(const Ps2ModifierState& mods)
 {
-    return static_cast<u8>(CurrentModifiers() | (g_mods.Alt() ? kKeyModAlt : 0));
+    return static_cast<u8>(CurrentModifiers(mods) | (mods.Alt() ? kKeyModAlt : 0));
 }
 
 u16 TranslateExtendedScan(u8 code)
@@ -1098,8 +1072,7 @@ u16 TranslateFKey(u8 code)
 // The next scan code, or 0 when none waits.
 u8 TryReadScanCode()
 {
-    u8 byte = 0;
-    return RingPop(&byte, true) ? byte : u8(0);
+    return RingPop(&g_read, true) ? g_read.byte : u8(0);
 }
 
 // g_held_keys under its lock.
@@ -1132,11 +1105,13 @@ u16 HeldReleaseAny()
 // (HidKeyboardDiffAndInject). What was pressed at the prompt stays there. The
 // code is the one its press sent; a modifier has none, the event then carries
 // the modifiers that are left.
-void LetGoForReader(u8 code, bool extended)
+void LetGoForReader(const ScanCode& sc)
 {
+    const u8 code = static_cast<u8>(sc.byte & ~kScanBreakBit);
+    const bool extended = sc.extended;
     KeyEvent ev{};
     ev.is_release = true;
-    ev.modifiers = CurrentModifiers();
+    ev.modifiers = CurrentModifiers(sc.mods);
     const u16 pressed = HeldRelease(static_cast<u8>(extended ? code | kScanBreakBit : code));
     if (pressed != kKeyNone)
         ev.code = pressed;
@@ -1153,7 +1128,7 @@ void LetGoForReader(u8 code, bool extended)
     else if (const u16 fkey = TranslateFKey(code); fkey != kKeyNone)
         ev.code = fkey;
     else
-        ev.code = static_cast<u8>(KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), CapsLockOn()));
+        ev.code = static_cast<u8>(KeymapGlyph(*g_keymap, code, sc.mods.Shift(), sc.mods.RightAlt(), CapsLockOn()));
     KeyboardInjectEvent(ev);
 }
 
@@ -1199,10 +1174,8 @@ KeyEvent ReadKeyRings(bool* empty)
         // every held key is released, one per call. Looked at after the read,
         // because the reset can come while the reader sleeps.
         const u64 reset_at = __atomic_load_n(&g_reset_at, __ATOMIC_ACQUIRE);
-        if (reset_at != g_reset_done && g_read_end > reset_at)
+        if (reset_at != g_reset_done && g_read.end > reset_at)
         {
-            g_mods = {};
-            g_extended_pending = false;
             const u16 held = HeldReleaseAny();
             if (held != kKeyNone)
             {
@@ -1210,50 +1183,43 @@ KeyEvent ReadKeyRings(bool* empty)
                 KeyEvent release{};
                 release.code = held;
                 release.is_release = true;
-                release.modifiers = CurrentModifiers();
+                release.modifiers = CurrentModifiers({}); // of the keys before the reset none is down
                 return g_sak.Apply(release);
             }
             g_reset_done = reset_at;
         }
 
         if (sc == kScanExtendedPrefix)
-        {
-            g_extended_pending = true;
-            continue;
-        }
+            continue; // RingPop hands the key that follows out as `extended`
 
         const bool released = (sc & kScanBreakBit) != 0;
         const u8 code = static_cast<u8>(sc & ~kScanBreakBit);
+        const Ps2ModifierState mods = g_read.mods; // of this byte, also when it waited in g_scan_again
 
         KeyEvent ev{};
         ev.is_release = released;
 
-        if (g_extended_pending)
+        if (g_read.extended)
         {
-            g_extended_pending = false;
-
             // Extended modifier variants: RCtrl / RAlt / Meta.
             if (code == kScanExtRCtrl)
             {
-                g_mods.Set(kPs2ModRCtrl, !released);
                 ev.code = kKeyNone;
-                ev.modifiers = CurrentModifiers();
+                ev.modifiers = CurrentModifiers(mods);
                 // Through the filter: Ctrl or Alt going up ends a Secure Attention
                 // chord whose Delete release was lost.
                 return g_sak.Apply(ev);
             }
             if (code == kScanExtRAlt)
             {
-                g_mods.Set(kPs2ModRAlt, !released);
                 ev.code = kKeyNone;
-                ev.modifiers = CurrentModifiers();
+                ev.modifiers = CurrentModifiers(mods);
                 return g_sak.Apply(ev);
             }
             if (code == kScanExtMetaLeft || code == kScanExtMetaRight)
             {
-                g_mods.Set(code == kScanExtMetaLeft ? kPs2ModLMeta : kPs2ModRMeta, !released);
                 ev.code = kKeyNone;
-                ev.modifiers = CurrentModifiers();
+                ev.modifiers = CurrentModifiers(mods);
                 return ev;
             }
 
@@ -1265,7 +1231,7 @@ KeyEvent ReadKeyRings(bool* empty)
             // Bit 7, which a key's own code never has, tells it from the keypad key with the same code.
             HeldTrack(static_cast<u8>(code | kScanBreakBit), extended, released);
             ev.code = extended;
-            ev.modifiers = (extended == kKeyDelete) ? DeleteModifiers() : CurrentModifiers();
+            ev.modifiers = (extended == kKeyDelete) ? DeleteModifiers(mods) : CurrentModifiers(mods);
             // Ctrl+Alt+Del is the Secure Attention Key, never a Delete key.
             return g_sak.Apply(ev);
         }
@@ -1273,23 +1239,20 @@ KeyEvent ReadKeyRings(bool* empty)
         // Non-extended modifiers.
         if (code == kScanLShift || code == kScanRShift)
         {
-            g_mods.Set(code == kScanLShift ? kPs2ModLShift : kPs2ModRShift, !released);
             ev.code = kKeyNone;
-            ev.modifiers = CurrentModifiers();
+            ev.modifiers = CurrentModifiers(mods);
             return ev;
         }
         if (code == kScanLCtrl)
         {
-            g_mods.Set(kPs2ModLCtrl, !released);
             ev.code = kKeyNone;
-            ev.modifiers = CurrentModifiers();
+            ev.modifiers = CurrentModifiers(mods);
             return g_sak.Apply(ev);
         }
         if (code == kScanLAlt)
         {
-            g_mods.Set(kPs2ModLAlt, !released);
             ev.code = kKeyNone;
-            ev.modifiers = CurrentModifiers();
+            ev.modifiers = CurrentModifiers(mods);
             return g_sak.Apply(ev);
         }
         if (code == kScanCapsLock)
@@ -1299,7 +1262,7 @@ KeyEvent ReadKeyRings(bool* empty)
                 CapsLockToggle();
             }
             ev.code = kKeyNone;
-            ev.modifiers = CurrentModifiers();
+            ev.modifiers = CurrentModifiers(mods);
             return ev;
         }
 
@@ -1318,24 +1281,24 @@ KeyEvent ReadKeyRings(bool* empty)
         {
             HeldTrack(code, named, released);
             ev.code = named;
-            ev.modifiers = CurrentModifiers();
+            ev.modifiers = CurrentModifiers(mods);
             return ev;
         }
 
         // Keypad Del: the Secure Attention chord with Ctrl+Alt held (and the
         // release that ends it); otherwise it stays unmapped and is dropped
         // below.
-        if (code == kScanKeypadDel && (released ? g_sak.SwallowsDeleteRelease() : (g_mods.Ctrl() && g_mods.Alt())))
+        if (code == kScanKeypadDel && (released ? g_sak.SwallowsDeleteRelease() : (mods.Ctrl() && mods.Alt())))
         {
             ev.code = kKeyDelete;
-            ev.modifiers = DeleteModifiers();
+            ev.modifiers = DeleteModifiers(mods);
             return g_sak.Apply(ev);
         }
 
         // Printable-ASCII fall-through via the active keymap. Use the same shift / caps-lock logic as
         // Ps2KeyboardReadChar so the two APIs stay consistent
         // when fed the same physical keypresses.
-        const char glyph = KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), CapsLockOn());
+        const char glyph = KeymapGlyph(*g_keymap, code, mods.Shift(), mods.RightAlt(), CapsLockOn());
         u16 key = static_cast<u8>(glyph);
         if (released)
         {
@@ -1354,7 +1317,7 @@ KeyEvent ReadKeyRings(bool* empty)
         if (key != kKeyNone)
         {
             ev.code = key;
-            ev.modifiers = CurrentModifiers();
+            ev.modifiers = CurrentModifiers(mods);
             return ev;
         }
 

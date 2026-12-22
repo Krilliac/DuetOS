@@ -14811,7 +14811,7 @@ host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "void WakeReade
 fuvm_extract_span(ps2_prompt_capture drivers/input/ps2kbd.cpp "constexpr u64 kInjectRingSize = 32;" "    ++g_inject_tail;\n    return true;\n}" ppc_inject_ring)
 host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "u8 Ps2KeyboardRead" ppc_ps2_read)
 host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "char DecodeAtPrompt" ppc_decode_at_prompt)
-fuvm_extract_span(ps2_prompt_capture drivers/input/ps2kbd.cpp "void LetGoForReader(u8 code, bool extended)\n{" "    KeyboardInjectEvent(ev);\n}" ppc_let_go)
+fuvm_extract_span(ps2_prompt_capture drivers/input/ps2kbd.cpp "void LetGoForReader(const ScanCode& sc)\n{" "    KeyboardInjectEvent(ev);\n}" ppc_let_go)
 host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "char Ps2KeyboardTryReadChar" ppc_try_read_char)
 host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "bool Ps2KeyboardRawPending" ppc_raw_pending)
 host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "void Ps2KeyboardCaptureBegin" ppc_capture_begin)

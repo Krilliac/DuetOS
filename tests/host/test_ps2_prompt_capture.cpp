@@ -123,8 +123,6 @@ char g_test_upper[kKeymapSize] = {};
 Keymap g_test_keymap{KeyboardLayout::US, g_test_lower, g_test_upper, nullptr};
 const Keymap* g_keymap = &g_test_keymap;
 
-bool g_extended_pending = false;
-Ps2ModifierState g_mods{};
 HeldKeys g_held_keys{};
 u64 g_reset_done = 0;
 u8 g_scan_again = 0;
@@ -137,7 +135,7 @@ bool g_inject_served_last = false;
 namespace
 {
 #include "ppc_decode_at_prompt.inc"
-void LetGoForReader(u8 code, bool extended);
+void LetGoForReader(const ScanCode& sc);
 } // namespace
 #include "ppc_try_read_char.inc"
 #include "ppc_raw_pending.inc"
@@ -279,7 +277,7 @@ void TwoCpusPop()
     // These bytes were presses without a release.
     for (u64& keys : g_reader_keys)
         keys = 0;
-    g_extended_pending = false;
+    g_popped_prefix = false;
     g_mods = Ps2ModifierState{};
     CapsLockSet(false);
 }

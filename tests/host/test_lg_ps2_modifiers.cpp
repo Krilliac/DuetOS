@@ -58,15 +58,11 @@ namespace
 #include "lg_ps2_scan_consts_a.inc"
 #include "lg_ps2_scan_consts_b.inc"
 
-std::deque<u8> g_script;
-
 char g_test_lower[kKeymapSize] = {};
 char g_test_upper[kKeymapSize] = {};
 Keymap g_test_keymap{KeyboardLayout::US, g_test_lower, g_test_upper, nullptr};
 const Keymap* g_keymap = &g_test_keymap;
 
-bool g_extended_pending = false;
-Ps2ModifierState g_mods{};
 HeldKeys g_held_keys{};
 u64 g_reset_done = 0;
 u8 g_scan_again = 0;
@@ -93,10 +89,9 @@ bool InjectRingPop(KeyEvent* out)
 
 void ResetDecoder()
 {
-    g_script.clear();
     g_inject.clear();
     CapsLockSet(false);
-    g_extended_pending = false;
+    g_popped_prefix = false;
     g_mods = Ps2ModifierState{};
     g_held_keys = HeldKeys{};
     g_sak = SakFilter{};
@@ -120,14 +115,12 @@ void InitKeymap()
 // forever in the kernel; here it is a test bug.
 u8 Ps2KeyboardRead()
 {
-    if (g_script.empty())
+    if (!RingPop(&g_read, true))
     {
         std::fprintf(stderr, "FAIL: scan-code script ran dry\n");
         std::exit(1);
     }
-    const u8 b = g_script.front();
-    g_script.pop_front();
-    return b;
+    return g_read.byte;
 }
 
 namespace
@@ -142,7 +135,7 @@ namespace
 namespace
 {
 #include "lg_ps2_decode_at_prompt.inc"
-void LetGoForReader(u8, bool) {} // test_ps2_prompt_capture.cpp
+void LetGoForReader(const ScanCode&) {} // test_ps2_prompt_capture.cpp
 } // namespace
 #include "lg_ps2_try_read_char.inc"
 namespace
@@ -158,13 +151,8 @@ u8 TryReadScanCode()
 namespace
 {
 
+// The bytes wait in the shipped ring, for either decoder.
 void Script(std::initializer_list<u8> bytes)
-{
-    for (u8 b : bytes)
-        g_script.push_back(b);
-}
-
-void RawRing(std::initializer_list<u8> bytes)
 {
     for (u8 b : bytes)
         g_ring[g_ring_head++ & kRingMask] = b;
@@ -264,12 +252,12 @@ void TestCharDecodersTrackBothShiftKeys()
     EXPECT_EQ(Ps2KeyboardReadChar(), 'a');
 
     ResetDecoder();
-    RawRing({kMakeRShift, kMakeLShift, static_cast<u8>(kMakeRShift | kBreak), kMakeA});
+    Script({kMakeRShift, kMakeLShift, static_cast<u8>(kMakeRShift | kBreak), kMakeA});
     EXPECT_EQ(Ps2KeyboardTryReadChar(), 0);
     EXPECT_EQ(Ps2KeyboardTryReadChar(), 0);
     EXPECT_EQ(Ps2KeyboardTryReadChar(), 0);
     EXPECT_EQ(Ps2KeyboardTryReadChar(), 'A');
-    RawRing({static_cast<u8>(kMakeLShift | kBreak), kMakeA});
+    Script({static_cast<u8>(kMakeLShift | kBreak), kMakeA});
     EXPECT_EQ(Ps2KeyboardTryReadChar(), 0);
     EXPECT_EQ(Ps2KeyboardTryReadChar(), 'a');
 }
