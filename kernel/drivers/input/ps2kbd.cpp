@@ -1195,6 +1195,9 @@ KeyEvent Ps2KeyboardReadEvent()
 
 bool KeyboardLookAhead(bool (*wanted)(const KeyEvent&))
 {
+    // One a prompt of the same command gave back (KeyboardUnreadEvent).
+    if (g_unread_pending && g_unread_event.code == kKeySecureAttention)
+        return true;
     if (g_ahead_count != 0 && g_ahead[(g_ahead_first + g_ahead_count - 1) % kAheadSize].code == kKeySecureAttention)
         return true;
     // Two full rings at most, so a client that keeps sending keys cannot hold

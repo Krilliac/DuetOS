@@ -21,9 +21,8 @@ namespace duetos::core::shell::internal
 /// An interrupt raised while it runs (ShellInterrupt) kills it, with 130; one
 /// left from before the call is dropped. Shell task context, may sleep; hold
 /// no lock.
-/// GAP: the desktop's Ctrl+C is not raised while the tool runs - the task that
-/// reads the keyboard is the one waiting here; revisit when ShellSubmit runs
-/// commands on a task of their own.
+/// The wait looks for a Ctrl+C typed at the machine itself, because the task that
+/// reads the keyboard is the one that waits here (shell/shell_interrupt.h).
 i32 ShellRunDuetPkg(u32 argc, const char* const* argv, bool writes_files);
 
 } // namespace duetos::core::shell::internal
