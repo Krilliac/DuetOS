@@ -254,7 +254,8 @@ live path.
   The **RegExp** engine is a bounded subset supporting `g`, `i`, `m`,
   `s` (dotAll), `u` (unicode — UTF-8 code-point matching, `\u{H...}`,
   surrogate-pair combining, bounded `ReUnicodeRange` classes, strict
-  identity-escape validation), and `y` (sticky — strict `lastIndex`
+  identity-escape validation; without `u`, `\xHH` / `\uXXXX` match the character
+  too, but a class such as `[\u4e00-\u9fa5]` still matches single bytes), and `y` (sticky — strict `lastIndex`
   anchoring across `exec`/`test`/`String.match`/`replace`/`split`/`search`,
   pinned by `selftest.cpp` 70b–70f and `tests/host/test_js_regexp_uy.cpp`);
   Wave 12 added positive/negative lookahead & lookbehind, numeric backreferences
