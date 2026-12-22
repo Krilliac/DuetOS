@@ -87,7 +87,9 @@ static void check_rate(unsigned rate, unsigned frames, unsigned piece, unsigned 
     const unsigned n_one = convert_once(src, frames, &mp, one);
     const unsigned n_many = convert_pieces(src, frames, &mp, many, piece, room);
     printf("rate %u piece %u: single pass %u, pieces %u\n", rate, piece, n_one, n_many);
-    W2A_EXPECT(n_many + 1u >= want && n_many <= want + 1u);
+    /* A stream cannot know its last frame is the last: the output frames that
+     * lie behind it (at most 48000 / rate) wait for a next piece. */
+    W2A_EXPECT(n_many + 1u + 48000u / rate >= want && n_many <= want + 1u);
     unsigned first_bad = 0xFFFFFFFFu;
     const unsigned cmp = n_one < n_many ? n_one : n_many;
     for (unsigned i = 0u; i < cmp * 2u; ++i)
