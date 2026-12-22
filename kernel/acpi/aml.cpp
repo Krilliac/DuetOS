@@ -347,6 +347,11 @@ void AmlNamespaceBuild()
     return {};
 }
 
+bool AmlNamespaceReady()
+{
+    return g_built;
+}
+
 u32 AmlNamespaceCount()
 {
     return g_entry_count;

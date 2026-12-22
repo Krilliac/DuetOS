@@ -11573,3 +11573,4 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/acpi/pci_roots.cpp"
 )
+host_kernel_function(pci_rescan_gate drivers/pci/pci.cpp "void LoadRootBuses" pcirg_load_root_buses)

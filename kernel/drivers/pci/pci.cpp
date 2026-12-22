@@ -36,6 +36,7 @@
 #include "drivers/pci/pci.h"
 
 #include "acpi/acpi.h"
+#include "acpi/aml.h"
 #include "acpi/pci_roots.h"
 #include "arch/arch_cpu.h"
 #include "arch/x86_64/cpu.h"
@@ -98,8 +99,9 @@ constinit detail::PciTableSeq g_pci_table_seq{};
 constexpr u32 kPciSnapshotTries = 64u;
 // PciDmaAlias logs a full device table once per boot.
 constinit bool g_dma_alias_full_table_logged = false;
-// Root buses of segment 0, read from ACPI by the first PCI cycle and constant
-// afterwards (PciDmaAlias reads them inside its table generation).
+// Root buses of segment 0, read from ACPI by the first PCI cycle that finds
+// the namespace built and constant afterwards (PciDmaAlias reads them inside
+// its table generation). Until then the list counts as incomplete.
 constinit u8 g_root_buses[::duetos::acpi::kMaxPciRootBuses] = {};
 constinit u32 g_root_bus_count = 0;
 constinit bool g_root_buses_complete = false;
@@ -1587,10 +1589,12 @@ void MapEcamWindows()
 
 // Read the ACPI host bridges once per boot: the firmware's root buses do not
 // move, and a later "acpi/aml" fault-domain restart must not lose them.
-// Runs after AmlNamespaceBuild (boot order). Caller owns the PCI cycle.
+// A cycle that runs before the namespace is built (the Device Manager
+// self-test rescans that early) leaves the job to the next one, which
+// boot's own PciEnumerate is. Caller owns the PCI cycle.
 void LoadRootBuses()
 {
-    if (g_root_buses_loaded)
+    if (g_root_buses_loaded || !::duetos::acpi::AmlNamespaceReady())
     {
         return;
     }
