@@ -21,7 +21,7 @@ From current project knowledge entries, the networking path has the following kn
 4. **CDC-ECM v0 gaps:** dependence on paused event consumer and no robust multi-device coexistence model.
 5. ~~**ARP behavior in stack remains minimal:** gateway fallback was fixed, but ARP request-on-miss is still intentionally out-of-scope.~~ ✅ **Updated** — v1 now has active ARP request-on-miss with bounded retry/wait; remaining neighbor lifecycle work is tracked under **N1/N2**.
 6. **TCP stack is single-slot v0**, forcing smoke-test sequencing constraints.
-7. **e1000e MSI-X path is currently gated off** on affected variants; remediation is tracked under **E1**.
+7. ~~**e1000e MSI-X path is currently gated off** on affected variants; remediation is tracked under **E1**.~~ ✅ **Done** — `8086:10D3` programs IVAR and receives by MSI-X, see [Networking Drivers](../drivers/Networking-Drivers.md).
 8. **Firmware loader backend is scaffold-only** (drivers correctly report `firmware_pending=true`); production feed path is tracked under **W1/W2**.
 
 ## 2.1) Issue closure tracker (live)
@@ -47,7 +47,7 @@ All previously “pending” items are now explicitly addressed with a committed
   - **Scope:** introduce explicit state transitions on TX miss, ARP reply, timeout expiry, retry exhaustion.
   - **Acceptance:** state transitions are shell-visible and validated by a miss→resolve and miss→fail smoke path.
   - **Stop condition:** no send path performs ad-hoc ARP probing outside the shared neighbor manager.
-- **Addressed (E1):** e1000e IVAR MSI-X programming path.
+- **Addressed (E1):** e1000e IVAR MSI-X programming path. ✅ **Landed** for `8086:10D3`.
   - **Scope:** program IVAR for RX/TX/Other causes before IMS unmask; gate fallback to polling only on failed bind.
   - **Acceptance:** DHCP + ping flood + DNS burst complete on `e1000e` without lost-wakeup stalls.
   - **Stop condition:** log line “MSI-X gated off (IVAR pending)” is removed from the bring-up path.
@@ -206,11 +206,10 @@ Below are the highest-value Linux patterns inspected and what they imply for Due
 - Couples interrupt moderation and poll/re-enable cadence with NAPI work budget.
 
 **Port insight for DuetOS**
-- Implement missing IVAR programming for e1000e in DuetOS MSI-X path.
+- ~~Implement missing IVAR programming for e1000e in DuetOS MSI-X path.~~ ✅ **Done** for `8086:10D3`: receive maps to MSI-X entry 0 and polling is only the fallback. Behaviour, switch and test: [Networking Drivers](../drivers/Networking-Drivers.md).
 - Introduce a modest poll-budget API for RX loops (even before full NAPI equivalent).
 
 **Expected payoff**
-- Removes current need to hard-gate MSI-X on e1000e variants.
 - Better latency/CPU tradeoff under traffic bursts.
 
 ---
@@ -252,7 +251,7 @@ Below are the highest-value Linux patterns inspected and what they imply for Due
 
 4. **ARP request-on-miss + bounded neighbor pending queue**
    Status: ~~request-on-miss~~ ✅ done; remaining queue/state work is tracked as **N1/N2** with explicit acceptance criteria (§2.1).
-5. **e1000e MSI-X IVAR implementation and verification path**.
+5. ~~**e1000e MSI-X IVAR implementation and verification path**.~~ ✅ done for `8086:10D3` (§F).
 6. **poll-budgeted RX service loop for e1000/e1000e + USB-net RX tasks**.
 
 **Why P1 next:** Improves correctness and removes tactical workarounds currently in the boot/network smoke path.
