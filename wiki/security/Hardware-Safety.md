@@ -82,6 +82,7 @@ tree already follows the contract everywhere except one latent gap
 | **exFAT adoption** | Inert-by-default | `ExfatVolumeIsDuetOsOwned` (`kDuetOsVolumeSerial`) — landed 2026-06-06; foreign exFAT not registered |
 | **Crash-dump persist** | Inert-by-default | `GptFindCrashDumpRegion` + `GptCrashDumpRegionSane` bounds (excludes primary + backup GPT) |
 | **NTFS / ext4** | Read-only foreign / owned-only write | Foreign NTFS and ext4 stay strictly read-only (`PermissionDenied`, zero disk writes); DuetOS-owned volumes require explicit ownership markers + writable block device + `BlockOwnedRegionAdd` |
+| **Partition / GPT writes** (disk installer) | Operator-consented | Only inside `installer::Install`, after an admin-session check and typed confirmation, under a `BlockInstallGrant` bound to one disk and one task (see [Cross-cutting structural gates](#cross-cutting-structural-gates)) |
 | **FAT32 / exFAT write** | Bounded tier | In-place / append / create / delete / rename; FAT32 offset writes may grow a chain only within the 32-bit file-size envelope and reject sparse or overflowing ranges before mutation |
 | **TRIM (`fstrim`)** | Owned-only | Routes through `Fat32Volume(idx)` → only owned volumes; discards free clusters within the partition |
 | **CPU MSRs** | No physical-state writes | No Vcore/`0x150`, no RAPL `PKG_POWER_LIMIT`, no thermal-throttle/PROCHOT disable. SYSCALL/EFER/CET writes panic-on-fault by design |
@@ -102,7 +103,7 @@ tree already follows the contract everywhere except one latent gap
 | **PCI BARs** | Firmware-assigned | Size-probe writes restored; no permanent BAR reprogram |
 | **GPU / display / NIC / audio** | Fail-closed + volatile-only | Wave 23 `amd::Bringup` fails closed (`ErrorCode::Unsupported`, zero `mmCP_RB0_*` writes, zero DMA allocs) on `Gfx11` / `Gfx12` (RDNA 3/4, incl. RX 9060 XT / RX 9070), `PreGfx9`, `Unknown`, and `SafeMode`, preserving read-only GOP fallback; `BootSafetyPolicy` enforces `hw-safe=1`, `nomodeset`/`nomodeset=1`, and `no-disk-write=1` (failing closed across non-RAM `block`, `nvme`, `ahci`, `virtio_blk`, `sdhci_blk`, `fat32`, `duetfs` root-seed, `klog_persist`, `minidump`, and `screenshot`). No clock/voltage/fan/VBIOS/EEPROM/MAC/TX-power writes; SMBus/I2C & Zen/GPU telemetry probes are read-only |
 | **Backlight (Apple gmux MMIO)** | Read-only detect; protocol command writes on read; clamped brightness writes | The probe validates that `_CRS` declares an untranslated, 4-byte-aligned memory resource of at least 16 bytes (`GmuxParseCrs` + `GmuxMmioMapPlan`), maps it, and runs read-only detection (one byte read at `COMMAND_SEND != 0xFF`). Subsequent brightness reads write the protocol's `PORT_SELECT` (`+0x0e`) and `COMMAND_SEND` (`+0x0f`, read command) registers — including the backlight controller's initial brightness query — without writing any brightness value; brightness value writes go through the backlight core's clamp and `min_safe_raw` floor. Enabled by default like the PIO / indexed flavours. Unverified on Apple hardware. GAP: the `_CRS` base is trusted as a device window (no "is this RAM" check before the mapping). |
-| **IOMMU** | **VT-d enforcing by default** (`iommu=off\|passthrough\|strict`) | `DUETOS_IOMMU_ENABLE` defaults ON; VT-d programs a full identity map (IOVA==phys) + GCMD.TE when a DMAR is present, with Wave 23 `IommuRegisterCriticalUnityRegion` protecting the UEFI GOP framebuffer and runtime `iommu=off\|passthrough\|strict` selection (`BootSafetyPolicy`). AMD-Vi + fault-IRQ (`0x58`) implemented, unverified on real AMD silicon |
+| **IOMMU** | **VT-d enforcing by default** (`iommu=off\|passthrough\|strict`) | `DUETOS_IOMMU_ENABLE` defaults ON and the default policy is Strict: a unity-only default domain, per-device domains for converted drivers, and a legacy identity domain for unconverted ones (xHCI, USB4, some GPUs and Wi-Fi). `iommu=passthrough` gives the full identity map (IOVA==phys); `hw-safe=1` turns translation off unless an `iommu=` token is given. VT-d sets GCMD.TE when a DMAR is present, with Wave 23 `IommuRegisterCriticalUnityRegion` protecting the UEFI GOP framebuffer and runtime `iommu=off\|passthrough\|strict` selection (`BootSafetyPolicy`). AMD-Vi + fault-IRQ (`0x58`) implemented, unverified on real AMD silicon |
 | **Storage surprise-removal** | **Fail-fast detect (landed 2026-06-06)** | A SATA/NVMe device unplugged at runtime is detected (all-ones MMIO decode / SATA-link DET loss / NVMe CFS) and latched offline so I/O fails fast instead of hanging the full per-command timeout. See [Runtime hardware faults](#runtime-hardware-faults--device-disappears-or-misbehaves-at-runtime) below |
 | **xHCI / wired NIC surprise-removal** | **Fail-fast detect** | An xHCI controller/USB device (`USBSTS` all-ones / `HSE` / `HCE` / `PORTSC.CCS==0`) or wired NIC (`e1000` / `pcnet` / `rtl8125` all-ones BAR/I/O decode) unplugged at runtime latches offline and fails fast; `XhciHealthPoll` / `NetHealthPoll` sweep idle devices at 1 Hz |
 
@@ -138,22 +139,23 @@ Severity: **BRICK** (permanent, no software recovery) > **PHYS-DMG**
 | **ATA Secure-Erase / NVMe Sanitize / Format-NVM** | DATA-LOSS | Wipes the *entire* drive, unrecoverably | Never in a default/boot path; explicit operator command; select the device **by serial, not enumeration index** |
 | **TRIM on a new range / non-owned volume** | DATA-LOSS | Discarded blocks are unrecoverable | Never auto-TRIM outside an owned partition (today's `fstrim` already satisfies this — keep it owned-only) |
 | **DMA without IOMMU** (any new bus-master driver) | DATA-LOSS | A bad descriptor scribbles firmware / other-OS memory | Enable + enforce the IOMMU before bus-master DMA; map only driver-owned buffers; validate descriptor targets (the NVMe/AHCI staging-buffer pattern) |
-| **Partition / GPT writes** (installer, partitioner) | DATA-LOSS | Clobbering primary/backup GPT or a foreign partition destroys another OS | Partition-relative LBA with hardcoded bounds; never touch protective MBR / primary GPT / **backup GPT at the last LBA** except in an explicit, consented partition op; validate primary↔backup agreement first |
-| **New foreign-FS write tier** (NTFS write, ext4 write, foreign-FAT RW) | DATA-LOSS | Corrupts another OS's data + journal | Enforce the documented read-only/bounded tiers at the VFS boundary; a write into a read-only backend must hard-fail, not fall through; require an ownership signature + explicit consent for RW |
+| **Interactive partitioner** (GPT writes outside the installer) | DATA-LOSS | Clobbering primary/backup GPT or a foreign partition destroys another OS | Partition-relative LBA with hardcoded bounds; never touch protective MBR / primary GPT / **backup GPT at the last LBA** except in an explicit, consented partition op; validate primary↔backup agreement first |
+| **Write tier for foreign volumes** (NTFS, ext4 or FAT volumes DuetOS does not own) | DATA-LOSS | Corrupts another OS's data + journal | Enforce the documented read-only/bounded tiers at the VFS boundary; a write into a read-only backend must hard-fail, not fall through; require an ownership signature + explicit consent for RW |
 
 ## Cross-cutting structural gates
 
 Three structural moves convert "remember to check at each call site" (the
 class-of-bug that caused the incident) into enforced properties:
 
-1. **One ownership predicate, one chokepoint.** A single
-   `DiskRegionIsOwned(lba, len)` / `VolumeIsOwnedByDuetOS(vol)` that
-   *every* persistent-write primitive routes through — no write primitive
-   callable without it. The block layer's optional `BlockWriteGuard`
-   (Off / Advisory / Deny) is a good defense-in-depth start; promoting an
-   ownership predicate to a *mandatory* gate on the write primitive itself
-   is the durable fix. (This is the [Roadmap](../reference/Roadmap.md)
-   "ownership write-chokepoint" item.) Matches the
+1. **One ownership predicate, one chokepoint.**
+   `DiskRegionIsOwned(handle, lba, count)` is checked in the block write
+   and discard path (`kernel/drivers/storage/block.cpp`) against a registry
+   of owned regions, and all legitimate writers register there. The check
+   is Off by default, so an unowned write is not refused unless
+   `ownedwrite=deny` is on the command line or the Production or Forensic
+   policy is applied (`ownedwrite=advisory` only logs). The open work is
+   changing the default; see the [Roadmap](../reference/Roadmap.md)
+   "ownership write-chokepoint" item. Matches the
    [CLAUDE.md](../../CLAUDE.md) "whitelist incompleteness" class-of-bug
    guidance — convert per-call-site allow-lists into a property test.
    The one scoped exception to the boot-sector rules is the disk
@@ -307,7 +309,7 @@ External damage taxonomy and mitigations behind the pre-landing table:
 ## See also
 
 - [Subsystem Isolation](../kernel/Subsystem-Isolation.md) — why a guest can never flip a physical-state capability
-- [IOMMU (VT-d + AMD-Vi)](../drivers/IOMMU.md) — DMA-remapping driver (present, off by default)
+- [IOMMU (VT-d + AMD-Vi)](../drivers/IOMMU.md) — DMA-remapping driver (on by default)
 - [ME / PSP Mitigation](ME-PSP-Mitigation.md) — the coprocessor config-write fence
 - [Wireless-Regulatory](../drivers/Wireless-Regulatory.md) — TX-power clamp domain
 - [Roadmap → Hardware safety](../reference/Roadmap.md) — the open work items this page anchors
