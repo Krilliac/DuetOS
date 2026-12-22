@@ -263,6 +263,20 @@ constinit FramePool g_frame_pools[acpi::kMaxCpus] = {};
 constinit util::SatU64 g_pool_alloc_hits = 0;
 constinit util::SatU64 g_pool_free_hits = 0;
 
+// Runs whose free is half done: checked, but the lock is dropped for the poison
+// fill. A second free that overlaps one is a double free, and must stop before
+// it gives the frames to a new owner. Used only under g_frame_lock. Slots belong
+// to frees, not CPUs, because a free can be preempted or interrupted in the
+// middle. When all are taken, a free keeps the lock for its fill instead.
+struct FreeingRun
+{
+    u64 first;
+    u64 count; // 0 = slot not in use
+};
+inline constexpr u32 kFreeingRunSlots = 32;
+constinit FreeingRun g_freeing_runs[kFreeingRunSlots] = {};
+constinit u32 g_freeing_run_count = 0; // slots in use; mostly 0, so checks skip the table
+
 // Local alias keeps call sites tidy; delegates to the central core::Panic
 // so the output format matches every other subsystem.
 [[noreturn]] void PanicFrame(const char* message)
@@ -1516,12 +1530,25 @@ namespace
 {
 
 // Panic if any frame of the run is already free, in the bitmap or parked in a
-// CPU's pool. Marking such a frame free again would hand it to two owners. All
+// CPU's pool, or is being freed right now by someone whose poison fill is still
+// running. Marking such a frame free again would hand it to two owners. All
 // pools are searched, not just this CPU's: the frame may have been freed on
 // another CPU. Frames past the bitmap read as used and are not checked.
 // Caller holds g_frame_lock.
 void CheckRunNotFree(u64 first, u64 count)
 {
+    if (g_freeing_run_count != 0)
+    {
+        for (const FreeingRun& r : g_freeing_runs)
+        {
+            if (first < r.first + r.count && r.first < first + count)
+            {
+                core::PanicWithValue("mm/frame_allocator",
+                                     "FreeFrame on frame another free is releasing (double-free?)",
+                                     r.first << kPageSizeLog2);
+            }
+        }
+    }
     for (const FramePool& p : g_frame_pools)
     {
         for (u32 j = 0; j < p.count; ++j)
@@ -1580,30 +1607,37 @@ void CheckRunNotReserved(PhysAddr base, u64 count)
     }
 }
 
-// First half of every free: check the whole run under the lock, then stamp the
-// freed-page poison over it with the lock dropped. The run still belongs to
-// the caller until the second half gives it back, so nobody else can be using
-// it, and a page is only written once it is known to be a legitimate free. A
-// use-after-free reader then sees 0xDE instead of plausible stale data.
-void CheckAndPoisonRun(PhysAddr base, u64 count)
+// Note a checked run as being freed. Returns nullptr if every slot is taken.
+// Caller holds g_frame_lock.
+FreeingRun* ClaimRunForFree(u64 first, u64 count)
 {
-    // Masking the low bits would silently free an unrelated frame.
-    if ((base & (kPageSize - 1)) != 0)
+    if (g_freeing_run_count == kFreeingRunSlots)
     {
-        core::PanicWithValue("mm/frame_allocator", "FreeFrame called with non-page-aligned address", base);
+        return nullptr;
     }
+    for (FreeingRun& r : g_freeing_runs)
     {
-        sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
-        CheckRunNotReserved(base, count);
-        CheckRunNotFree(base >> kPageSizeLog2, count);
+        if (r.count == 0)
+        {
+            r = FreeingRun{first, count};
+            ++g_freeing_run_count;
+            return &r;
+        }
     }
+    return nullptr;
+}
+
+// Stamp the freed-page poison over a run that has passed the checks, so that a
+// use-after-free reader sees 0xDE instead of plausible stale data.
+void PoisonRun(PhysAddr base, u64 count)
+{
     const bool bad_ram = PoisonedFrameCount() != 0;
     for (u64 i = 0; i < count; ++i)
     {
         const PhysAddr phys = base + (i << kPageSizeLog2);
         // A frame the machine-check path tagged as failing stays out of the
-        // pool (see the second half). Do not write to it either: that could
-        // fault, or damage its neighbours through a shared ECC line.
+        // pool (see the *Unaccounted bodies). Do not write to it either: that
+        // could fault, or damage its neighbours through a shared ECC line.
         if (bad_ram && IsFramePoisoned(phys))
         {
             KLOG_WARN_V("mm/frame_allocator", "FreeFrame dropping poisoned frame (kept out of pool) phys", phys);
@@ -1615,14 +1649,11 @@ void CheckAndPoisonRun(PhysAddr base, u64 count)
 
 } // namespace
 
-// Second half of FreeFrame. Caller (the public wrapper below) holds
-// g_frame_lock and has run CheckAndPoisonRun.
+// Gives a frame back. Caller (GiveBackRun) holds g_frame_lock; the frame has
+// been checked and poisoned.
 static void FreeFrameUnaccounted(PhysAddr frame)
 {
     const u64 index = frame >> kPageSizeLog2;
-    // The lock was dropped for the poison fill; two racing frees of the same
-    // frame both got past the first check, and the slower one stops here.
-    CheckRunNotFree(index, 1);
     if (IsFramePoisoned(frame))
     {
         return; // failing RAM: stays "used" for the rest of the boot
@@ -1733,7 +1764,6 @@ static core::Result<PhysAddr> AllocateContiguousFramesUnaccounted(u64 count)
             return run_start << kPageSizeLog2;
         }
     }
-    KLOG_WARN_V("mm/frame", "no contiguous run available; requested frames", count);
     return core::Err{core::ErrorCode::OutOfMemory};
 }
 
@@ -1790,11 +1820,10 @@ static core::Result<PhysAddr> AllocateContiguousFramesInRangeUnaccounted(u64 cou
     return core::Err{core::ErrorCode::OutOfMemory};
 }
 
-// Second half of FreeContiguousFrames; same contract as FreeFrameUnaccounted.
+// Same contract as FreeFrameUnaccounted, for a run.
 static void FreeContiguousFramesUnaccounted(PhysAddr base, u64 count)
 {
     const u64 first = base >> kPageSizeLog2;
-    CheckRunNotFree(first, count);
     const bool bad_ram = PoisonedFrameCount() != 0;
     for (u64 index = first; index < first + count; ++index)
     {
@@ -1824,7 +1853,8 @@ static void FreeContiguousFramesUnaccounted(PhysAddr base, u64 count)
 //
 // The 4 KiB fills run outside that critical section. A single frame is zeroed
 // after it; AllocateContiguousFrames does not zero runs, only the count == 1
-// case that is really an AllocateFrame. A free checks and poisons before it.
+// case that is really an AllocateFrame. A free poisons before it; both frees
+// share FreeRun, which holds the lock a first time to check and claim the run.
 
 core::Result<PhysAddr> AllocateFrameInRange(PhysAddr max_phys)
 {
@@ -1880,19 +1910,63 @@ core::Result<PhysAddr> AllocateFrame()
     return r;
 }
 
+// Give a checked and poisoned run back and charge it. Caller holds g_frame_lock.
+static void GiveBackRun(PhysAddr base, u64 count, bool single)
+{
+    if (single)
+    {
+        FreeFrameUnaccounted(base);
+    }
+    else
+    {
+        FreeContiguousFramesUnaccounted(base, count);
+    }
+    AccountFrames(count, /*allocated=*/false);
+}
+
+// Body of both frees. The run is checked before a byte is written, so a bad
+// free cannot damage someone else's page. It is then claimed, which makes any
+// other free of it panic while the lock is dropped for the poison fill; the
+// claim ends in the critical section that gives the run back.
+static void FreeRun(PhysAddr base, u64 count, bool single)
+{
+    // Masking the low bits would silently free an unrelated frame.
+    if ((base & (kPageSize - 1)) != 0)
+    {
+        core::PanicWithValue("mm/frame_allocator", "FreeFrame called with non-page-aligned address", base);
+    }
+    const u64 first = base >> kPageSizeLog2;
+    FreeingRun* claim = nullptr;
+    {
+        sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+        CheckRunNotReserved(base, count);
+        CheckRunNotFree(first, count);
+        claim = ClaimRunForFree(first, count);
+        if (claim == nullptr)
+        {
+            // Too many frees in progress to note this one: do it in one go.
+            PoisonRun(base, count);
+            GiveBackRun(base, count, single);
+            return;
+        }
+    }
+    PoisonRun(base, count);
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+    *claim = FreeingRun{};
+    --g_freeing_run_count;
+    GiveBackRun(base, count, single);
+}
+
 void FreeFrame(PhysAddr frame)
 {
     if (frame == kNullFrame)
     {
         return; // Freeing a null pointer is a no-op, matches convention.
     }
-    CheckAndPoisonRun(frame, 1);
-    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
-    FreeFrameUnaccounted(frame);
-    AccountFrames(1, /*allocated=*/false);
+    FreeRun(frame, 1, /*single=*/true);
 }
 
-core::Result<PhysAddr> AllocateContiguousFrames(u64 count)
+core::Result<PhysAddr> TryAllocateContiguousFrames(u64 count)
 {
     core::Result<PhysAddr> r = core::Err{core::ErrorCode::OutOfMemory};
     {
@@ -1906,6 +1980,16 @@ core::Result<PhysAddr> AllocateContiguousFrames(u64 count)
     if (r && count == 1)
     {
         ZeroFrame(r.value());
+    }
+    return r;
+}
+
+core::Result<PhysAddr> AllocateContiguousFrames(u64 count)
+{
+    const core::Result<PhysAddr> r = TryAllocateContiguousFrames(count);
+    if (!r && count > 1) // a single frame that cannot be had is reported by AllocateFrame's body
+    {
+        KLOG_WARN_V("mm/frame", "no contiguous run available; requested frames", count);
     }
     return r;
 }
@@ -1927,10 +2011,7 @@ void FreeContiguousFrames(PhysAddr base, u64 count)
     {
         return;
     }
-    CheckAndPoisonRun(base, count);
-    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
-    FreeContiguousFramesUnaccounted(base, count);
-    AccountFrames(count, /*allocated=*/false);
+    FreeRun(base, count, /*single=*/false);
 }
 
 bool FrameAllocatorTaskAccountingBegin()

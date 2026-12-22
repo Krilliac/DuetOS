@@ -554,7 +554,9 @@ HeapSegment* NewSegment(u64 bytes, u64 needed)
     const u64 exact = SegmentBytesFor(needed);
     for (;;)
     {
-        if (auto phys = AllocateContiguousFrames(bytes / kPageSize); phys)
+        // Only the last, smallest size is worth a warning if it fails.
+        const u64 frames = bytes / kPageSize;
+        if (auto phys = (bytes == exact) ? AllocateContiguousFrames(frames) : TryAllocateContiguousFrames(frames); phys)
         {
             auto* seg = static_cast<HeapSegment*>(PhysToVirt(phys.value()));
             *seg = HeapSegment{nullptr, phys.value(), bytes, 0};

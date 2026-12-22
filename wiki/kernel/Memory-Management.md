@@ -78,9 +78,12 @@ is freed. Neither 4 KiB fill runs under `g_frame_lock`:
 - **Allocate:** take the frame and charge it under the lock, drop the lock,
   zero it. The frame is already marked used, so nobody else can reach it.
 - **Free:** check the whole run under the lock (reserved ranges, live page
-  tables, already free, parked in any CPU's pool), drop the lock, poison it,
-  take the lock again, re-check that nobody freed it meanwhile, and give it
-  back. A refused free panics before a byte is written.
+  tables, already free, parked in any CPU's pool, being freed by someone else),
+  note it in `g_freeing_runs`, drop the lock, poison it, then take the lock
+  again, remove the note and give the run back. A refused free panics before a
+  byte is written. The note is what catches a second free that arrives during
+  the fill: by the time the fill ends the frame could otherwise have a new
+  owner. With all 32 notes in use, a free does its fill under the lock.
 
 Frames the machine-check path tagged as failing (`IsFramePoisoned`) are neither
 written to nor returned, for single frames and for runs. Contiguous runs are

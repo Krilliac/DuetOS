@@ -168,12 +168,17 @@ class AllocatorAccounting(unittest.TestCase):
         ("core::Result<PhysAddr> AllocateFrameInRange(PhysAddr max_phys)\n{", "AllocateFrameInRangeUnaccounted"),
         ("core::Result<PhysAddr> AllocateFrameNode(u8 node)\n{", "AllocateFrameNodeUnaccounted"),
         ("core::Result<PhysAddr> AllocateFrame()\n{", "AllocateFrameUnaccounted"),
-        ("void FreeFrame(PhysAddr frame)\n{", "FreeFrameUnaccounted"),
-        ("core::Result<PhysAddr> AllocateContiguousFrames(u64 count)\n{", "AllocateContiguousFramesUnaccounted"),
+        ("core::Result<PhysAddr> TryAllocateContiguousFrames(u64 count)\n{", "AllocateContiguousFramesUnaccounted"),
         ("core::Result<PhysAddr> AllocateContiguousFramesInRange(u64 count, PhysAddr max_phys)\n{",
          "AllocateContiguousFramesInRangeUnaccounted"),
+    )
+    # Both frees go through FreeRun, which gives the run back and charges it in
+    # GiveBackRun, at the end of whichever critical section finishes the free.
+    FREES = (
+        ("void FreeFrame(PhysAddr frame)\n{", "FreeFrameUnaccounted"),
         ("void FreeContiguousFrames(PhysAddr base, u64 count)\n{", "FreeContiguousFramesUnaccounted"),
     )
+    GUARD = "sync::SpinLockRecursiveGuard g_lock(g_frame_lock);"
 
     def test_api_is_declared(self) -> None:
         for name in ("struct FrameTaskAccounting", "bool FrameAllocatorTaskAccountingBegin();",
@@ -203,10 +208,39 @@ class AllocatorAccounting(unittest.TestCase):
                 self.assertGreaterEqual(depth, 0, signature + " drops g_frame_lock before the charge")
             self.assertNotIn("SpinLockRelease", body, signature)
 
+    def test_the_warning_allocator_only_delegates(self) -> None:
+        body = function_body(ALLOC, "\ncore::Result<PhysAddr> AllocateContiguousFrames(u64 count)\n{")
+        self.assertEqual(body.count("TryAllocateContiguousFrames(count)"), 1)
+        for direct in ("Unaccounted(", "AccountFrames(", "g_frame_lock"):
+            self.assertNotIn(direct, body)
+
+    def test_frees_give_back_and_charge_in_one_critical_section(self) -> None:
+        for signature, impl in self.FREES:
+            body = function_body(ALLOC, "\n" + signature)
+            self.assertEqual(body.count("FreeRun("), 1, signature)
+            for direct in (impl + "(", "AccountFrames(", "GiveBackRun("):
+                self.assertNotIn(direct, body, signature)
+        give_back = function_body(ALLOC, "\nstatic void GiveBackRun(PhysAddr base, u64 count, bool single)\n{")
+        self.assertEqual(give_back.count("AccountFrames("), 1)
+        for _, impl in self.FREES:
+            self.assertEqual(give_back.count(impl + "("), 1)
+            self.assertLess(give_back.index(impl + "("), give_back.index("AccountFrames("))
+        self.assertNotIn("SpinLock", give_back, "GiveBackRun must stay inside its caller's lock hold")
+
+        run = function_body(ALLOC, "\nstatic void FreeRun(PhysAddr base, u64 count, bool single)\n{")
+        self.assertNotIn("SpinLockRelease", run)
+        gives = [m.start() for m in re.finditer(r"GiveBackRun\(", run)]
+        self.assertEqual(len(gives), 2)
+        for at in gives:
+            depth = 0
+            for ch in run[run.rindex(self.GUARD, 0, at) : at]:
+                depth += {"{": 1, "}": -1}.get(ch, 0)
+                self.assertGreaterEqual(depth, 0, "FreeRun gives a run back without g_frame_lock")
+
     def test_page_fills_run_outside_the_allocator_lock(self) -> None:
         # Zeroing or poisoning 4 KiB while holding the one global lock stalls
         # every other CPU's allocations (MEM-10).
-        for signature, impl in self.PUBLIC:
+        for signature, impl in self.PUBLIC + self.FREES:
             sig = re.search(r"\nstatic [^\n]*\b" + impl + r"\([^\n]*\)\n\{", ALLOC)
             body = function_body(ALLOC, sig.group(0))
             for fill in ("memset(", "ZeroFrame(", "PoisonFreedPage("):
@@ -231,8 +265,9 @@ class AllocatorAccounting(unittest.TestCase):
         # A body calling the public (charging) name would double count.
         public_names = ("AllocateFrameInRange(", "AllocateFrameNode(", "AllocateFrame(", "FreeFrame(",
                         "AllocateContiguousFrames(", "AllocateContiguousFramesInRange(",
+                        "TryAllocateContiguousFrames(",
                         "FreeContiguousFrames(")
-        for _, impl in self.PUBLIC:
+        for _, impl in self.PUBLIC + self.FREES:
             sig = re.search(r"\nstatic [^\n]*\b" + impl + r"\([^\n]*\)\n\{", ALLOC)
             self.assertIsNotNone(sig, impl)
             body = function_body(ALLOC, sig.group(0))

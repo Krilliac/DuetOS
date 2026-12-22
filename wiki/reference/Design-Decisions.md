@@ -18971,9 +18971,11 @@ Rejected:
 
 ### Page zeroing and freed-page poison run outside the frame lock (2026-12-21, a-memory)
 
-Each allocation zeroed 4 KiB, and each free poisoned 4 KiB, with the one global frame lock held and interrupts off. Both fills now run with the lock dropped, through `memset` (`rep stosb`). A free takes the lock twice: once to validate the run before anything is written, once to give it back after a second already-free check.
+Each allocation zeroed 4 KiB, and each free poisoned 4 KiB, with the one global frame lock held and interrupts off. Both fills now run with the lock dropped, through `memset` (`rep stosb`). A free takes the lock twice: once to validate the run before anything is written and to record it in a small table of runs being freed, once to remove that record and give the run back. Any free that overlaps a recorded run panics as a double free. If the table is full, the free is done in one critical section.
 
 Rejected:
+- Checking "not free" again after the fill instead of recording the run: a second free can finish in between and the frame can go to a new owner. The first free then poisons that owner's page, finds it "in use", and hands it out a second time.
+- One record per CPU: a free can be preempted between its two lock holds, and the next free on that CPU would need the same record.
 - A per-CPU pool of frames zeroed ahead of time by the idle task: a free frame would then hold zeros instead of the `0xDE` poison, and a use-after-free read would look like valid empty data.
 - Poisoning before the ownership checks to save a lock round trip: a bad free would overwrite a live page table or another owner's page before the panic.
 - Skipping the zero fill for callers that overwrite the page: one wrong caller leaks another process's memory.

@@ -114,6 +114,10 @@ core::Result<PhysAddr> AllocateFrameInRange(PhysAddr max_phys);
 /// contiguous DMA buffer.
 core::Result<PhysAddr> AllocateContiguousFrames(u64 count);
 
+/// `AllocateContiguousFrames` without the warning on a miss, for a caller that
+/// goes on to try a smaller run.
+core::Result<PhysAddr> TryAllocateContiguousFrames(u64 count);
+
 /// Allocate `count` physically-contiguous 4 KiB frames whose entire run
 /// sits strictly below `max_phys`. The contiguous-run sibling of
 /// `AllocateFrameInRange`, used by `mm::AllocDmaCoherent` to honour the
