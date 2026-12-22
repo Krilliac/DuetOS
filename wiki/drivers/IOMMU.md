@@ -38,10 +38,10 @@ silicon (QEMU `intel-iommu` / `amd-iommu` only).
 
 ## When to Use / When to Read
 
-- You are adding per-device DMA isolation (the next step beyond identity
-  passthrough) and need to know where contexts and page tables are built.
-- You are bringing up the AMD-Vi enable path (slices mirroring the VT-d
-  sequence) and need the vendor-neutral seam.
+- You are working on per-device DMA isolation and need to know where
+  contexts and page tables are built.
+- You are working on the AMD-Vi enable path and need the vendor-neutral
+  seam.
 - You are debugging a boot that panics in `boot/iommu`, or a device whose DMA
   stopped working after `DUETOS_IOMMU_ENABLE` was turned on.
 - You are threat-modelling device DMA and need to know what protection is
@@ -58,6 +58,7 @@ DmarInit();        DmarSelfTest();        // Intel: parse DMAR
 VtdInit();         VtdSelfTest();         // Intel: decode capability registers
 VtdPagingInit();   VtdPagingSelfTest();   // Intel: build identity page tables
 IvrsInit();        IvrsSelfTest();        // AMD: parse IVRS
+// (IommuInit() also runs AmdViInit() / AmdViPagingInit() for AMD)
 // then, only if IommuEnableEffective():
 IommuEnableAtBoot();                      // flip translation on
 ```
@@ -69,13 +70,14 @@ report **no** IOMMU — add `-device intel-iommu` to exercise the VT-d path.
 
 ## Build Flags
 
-The enable path is **OFF by default** — a regression in it would brick all
-device DMA at boot. Operators opt in per build:
+Translation is **ON by default** with the strict policy. Boot with
+`iommu=off` to disable it; `hw-safe=1` also disables it unless an `iommu=`
+policy is given.
 
 | Flag | Effect | Accessor |
 |------|--------|----------|
 | `DUETOS_IOMMU_ENABLE` | Allows `IommuEnableAtBoot` to flip translation on (still requires a discovered IOMMU) | `VtdEnableRequested()` / `IommuEnableEffective()` |
-| `DUETOS_IOMMU_REQUIRE` | A failed `IommuEnableAtBoot` **panics** instead of silently leaving translation off — the deployment-safety gate release builds set so the kernel refuses to run without IOMMU protection. A Strict boot that refuses strict isolation (default domain not unity-only) counts as a failed enable. A DMAR/IVRS table that is present but was refused by the parser (malformed, truncated, overflowed; `DmarTableRejected()` / `IvrsTableRejected()`) also panics at the boot site (`IommuApplyFirmwareTableVerdict`): without a usable table there is no remapping unit to enable. | `IommuRequireEffective()` |
+| `DUETOS_IOMMU_REQUIRE` | A failed `IommuEnableAtBoot` **panics**. OFF by default; no shipped preset sets it. Build with `-DDUETOS_IOMMU_REQUIRE=ON` to make a failed IOMMU enable stop the boot; otherwise the system runs on without DMA protection. A Strict boot that refuses strict isolation (default domain not unity-only) counts as a failed enable. A DMAR/IVRS table that is present but was refused by the parser (malformed, truncated, overflowed; `DmarTableRejected()` / `IvrsTableRejected()`) also panics at the boot site (`IommuApplyFirmwareTableVerdict`): without a usable table there is no remapping unit to enable. | `IommuRequireEffective()` |
 
 `IommuEnableEffective()` = `VtdEnableRequested() && IommuDetectedVendor() != None`.
 `iommu=off` is decided by the resolved boot policy only (`BootIommuEnableSkipped`): the last `iommu=` token wins, so `iommu=off iommu=strict` boots Strict.
@@ -94,10 +96,11 @@ rejects `IommuEnableEffective()` in `boot_tasks.cpp`.
 
 ### Vendor-neutral dispatcher — `kernel/drivers/iommu/iommu.h`
 
-- `void IommuInit()` — runs the full Intel decode/paging chain + the AMD parse (`BootBringupKernelServices` calls it unconditionally outside `DUETOS_BOOT_SELFTEST` before `IommuEnableAtBoot`, so Release/`DUETOS_BOOT_SELFTESTS=OFF` builds still run `VtdPagingInit` when `VtdAvailable()` is true).
+- `void IommuInit()` — prepares both vendors (Intel and AMD parse, decode and page tables) (`BootBringupKernelServices` calls it unconditionally outside `DUETOS_BOOT_SELFTEST` before `IommuEnableAtBoot`, so Release/`DUETOS_BOOT_SELFTESTS=OFF` builds still run `VtdPagingInit` when `VtdAvailable()` is true).
 - `IommuVendor IommuDetectedVendor()` — `None` / `Intel` / `Amd` / `Both`.
-- `Result<void> IommuEnableAtBoot()` — picks the vendor path; `Ok` when nothing
-  to enable, `Unsupported` on AMD, otherwise the VT-d enable result.
+- `Result<void> IommuEnableAtBoot()` — programs VT-d or AMD-Vi (both if both
+  are present); `Ok` when there is nothing to enable. Neither is validated on
+  bare metal.
 
 ### Intel DMAR parser — `kernel/drivers/iommu/dmar.h`
 
@@ -126,8 +129,8 @@ IOMMU on without breaking existing DMA: drivers keep handing devices physical
 addresses and the IOMMU translates them to themselves. `VtdWalk(bus, dev, func,
 iova)` is a software walk that simulates the hardware translation for tests.
 
-- AGAW: 3-level (39-bit) only in v0 — the only AGAW QEMU's `intel-iommu`
-  advertises. 4-level (48-bit) is a future slice.
+- AGAW: 3-level (39-bit) by default, 4-level (48-bit) when a firmware region
+  lies above 512 GiB or the unit lacks 39-bit support.
 - Memory cost: **12 KiB per IOMMU** (root + shared context + shared PDPT of
   512×1 GiB identity leaves). All 256 root entries share one context table.
   The 1 GiB (level-3 PS) leaves need SLLPS 1 GiB support on every unit
@@ -190,8 +193,8 @@ via DMA. See [Driver and Fault Domains](../security/Driver-Domains.md).
   per DRHD, and three 4 KiB frame allocations per IOMMU.
 - With translation enabled, the hardware IOTLB caches translations; identity
   passthrough with 1 GiB super-pages keeps the page-walk depth at one level, so
-  the steady-state DMA overhead is negligible. Per-device contexts (a later
-  slice) trade some of that for isolation.
+  the steady-state DMA overhead is negligible. The per-device
+  domains below trade some of that for isolation.
 
 ## DP-20: per-device DMA domains in Strict
 
@@ -204,20 +207,18 @@ With policy `Strict` and translation active there are three domain kinds:
    when a driver binds; maps the device's scoped unity regions plus exactly the
    buffers it registered (`AllocDmaCoherent(dev, ...)`, `DmaMapRange`). One
    `[iommu] domain bdf=.. driver=.. id=..` line per attach.
-3. **Legacy identity (DID 2): transition only.** The old 512 GiB identity tree,
-   assigned at boot to functions an unconverted DuetOS driver can bind
-   (`IommuLegacyIdentityCandidate`: xHCI 0C/03/30 and USB4 0C/03/40; display
-   03/xx from Intel, AMD, NVIDIA, VMware SVGA, virtio-gpu; Wi-Fi 02/80 from
-   Intel, Realtek, MediaTek, Broadcom), each with an
-   `[iommu] legacy-identity bdf=.. class=..` WARN line, followed by one
-   `[iommu] legacy-identity devices=<n>` summary (printed after the rows, so no
-   row is glued onto it; `iommu-smoke.sh` strict requires the summary on its own
-   line and `<n>` equal to the row count, with a `qemu-xhci` in the device set
-   so at least one row is checked). Driverless functions
-   of those classes (UHCI/OHCI/EHCI, unknown vendors) stay unity-only. DP-20
-   closes when that table is empty (xHCI and the GPU/display drivers remain).
-   The decision still rests on the IDs the device reports, not on a driver
-   having bound it (GAP in `iommu.h`).
+3. **Legacy identity (DID 2): transition only.** The old 512 GiB identity
+   tree. It is granted only when a driver asks for it with
+   `IommuRequestLegacyIdentity`; today only xHCI does. The boot scan grants
+   nothing (`[iommu] legacy-identity devices=0`). GPU drivers and virtio-gpu
+   do not ask, so under the default strict policy they stay in the unity-only
+   domain. A request is checked against the driver-tag / ID allow-list
+   (`IommuLegacyIdentityDriverAllowed`; GAP in `iommu.h`: keyed on the IDs the
+   device itself reports), then prints an `[iommu] legacy-identity bdf=..`
+   WARN line and an updated `devices=<n>` summary (`iommu-smoke.sh` strict
+   requires `<n>` to equal the row count, with a `qemu-xhci` in the device
+   set). On a bridge-aliased function the same call also gives the alias
+   requester id identity (see [Requester-id aliasing](#requester-id-aliasing)).
 
 Passthrough and Off are unchanged; with no IOMMU or translation inactive every
 `mm/dma` per-device call is pure bookkeeping.
@@ -257,8 +258,8 @@ Passthrough and Off are unchanged; with no IOMMU or translation inactive every
 - **Converted network drivers.** e1000 / e1000e, `intel_wired` (I219 / igb /
   igc), `rtl8125`, `pcnet` and virtio-net attach at bind, allocate their rings
   and packet buffers in their own domain, refuse the bind on a failed attach,
-  and detach only after every buffer is freed. Wi-Fi (02/80) stays on the
-  legacy identity list. Details: [Networking Drivers](Networking-Drivers.md).
+  and detach only after every buffer is freed. Wi-Fi (02/80) has no DMA
+  identity yet. Details: [Networking Drivers](Networking-Drivers.md).
 - **Domain ids.** Round robin below the CAP.ND limit (VT-d) / 16-bit space
   (AMD), 64 isolated domains per vendor, and an id whose destroy flush failed
   is quarantined (never reused).
@@ -267,7 +268,9 @@ Passthrough and Off are unchanged; with no IOMMU or translation inactive every
   those devices' isolated domains; an unscoped / incomplete / sub-hierarchy
   RMRR stays segment-wide. The IOAPIC source-id for VT-d IRTEs comes from the
   DRHD IOAPIC scope.
-- **Interrupt remapping of IOAPIC pins.** Both vendors install an
+- **Interrupt remapping of IOAPIC pins.** Off by default. Boot with
+  `iommu=intremap` to enable it; it then covers IOAPIC pins only. Both vendors
+  install an
   `arch::IoApicSetRteRemapHook`: VT-d programs one IRTE per routed pin with the
   IOAPIC's DRHD source-id (`[vtd] intremap ioapic id=N sid=..`); AMD routes
   through the IVRS special-device IRT.
@@ -288,10 +291,10 @@ Passthrough and Off are unchanged; with no IOMMU or translation inactive every
 - **Smoke:** `IOMMU_STRICT=1 [IOMMU_INTREMAP=1] [IOMMU_FAULT_PROBE=1]
   IOMMU_VENDOR=intel|amd|none tools/test/iommu-smoke.sh`, plus the
   `IOMMU_MODE=passthrough` and `IOMMU_VIRTIO_PLATFORM=0` negative controls.
-  CI runs the default (`IOMMU_VENDOR=intel`, no strict/intremap) as a
-  `build.yml` `tool-smokes` leg, plus two strict Intel legs:
-  `iommu-bridge-alias-smoke.sh` and `iommu-fault-probe-smoke.sh`
-  (`IOMMU_STRICT=1 IOMMU_FAULT_PROBE=1`). The intremap, AMD and
+  CI (`build.yml` `tool-smokes`) runs `iommu-smoke.sh` on Intel with strict,
+  the fault probe and extra devices (`IOMMU_STRICT=1 IOMMU_FAULT_PROBE=1
+  IOMMU_EXTRA_DEVICES=1`), plus `iommu-bridge-alias-smoke.sh` and
+  `iommu-fault-probe-smoke.sh`. The intremap, AMD and
   negative-control variants are run by hand. GAP: the AMD strict and AMD
   fault-probe legs are not CI legs, because QEMU's amd-iommu enforces
   translation only with `dma-remap=on` (10.2+); add them once the CI
@@ -410,11 +413,10 @@ resolved over the device table by `pci::PciDmaAlias`).
   have been dropped. The walk reads one table generation: if a rescan starts
   or completes during it, the answer is `Busy`, never a table mixed from two
   enumerations.
-- The legacy-identity walk first collects every type-1 function of the
-  segment, then gives each unconverted function's alias identity too
-  (`[iommu] legacy-identity alias=.. for bdf=..`) and reserves both ids. On
-  an `Untrusted` topology the function keeps its own identity and its alias
-  gets none (`[iommu] legacy-identity alias REFUSED (untrusted bridge topology)`).
+- `IommuRequestLegacyIdentity` resolves the caller's alias, gives that id
+  identity too (`[iommu] legacy-identity alias=.. for bdf=..`) and reserves
+  both ids. On an `Untrusted` topology it refuses the whole request
+  (`[iommu] legacy-identity alias REFUSED (untrusted bridge topology)`).
 - A detach that fails keeps the claim (ids reserved, re-attach `Busy`), so
   a retried detach finds it and releases it once both domains are gone (a
   domain already destroyed counts as gone). When the own domain was
@@ -553,16 +555,16 @@ resolved over the device table by `pci::PciDmaAlias`).
   `IommuAllocIntrRemapEntry` yet). "Interrupt remapping live" therefore covers
   IOAPIC pins only: a device can still inject an arbitrary interrupt with a
   compatibility-format MSI write.
-- **Legacy identity rows remain** for unconverted drivers (e.g. xHCI, which
-  now opts in explicitly after hardware validation via
-  `IommuRequestLegacyIdentity`, and GPU/display/Wi-Fi drivers owned by other
-  work); see DP-20 in the deep-pass ledger.
+- **One legacy-identity user remains**: xHCI, which opts in via
+  `IommuRequestLegacyIdentity`. GPU drivers and virtio-gpu have no DMA
+  identity beyond the unity-only domain, and Wi-Fi drivers have none yet
+  (they bind nothing today); see DP-20 in the deep-pass ledger.
 - **No bare-metal validation** of either vendor's enable path.
 
 ## Wave 24 Per-Device DMA Isolation Domains & Interrupt Remapping (`intremap`)
 
 - **Unified per-device isolation domains (`iommu.{h,cpp}`, `vtd_paging.{h,cpp}`, `amdvi.{h,cpp}`):** Adds `IommuCreateDeviceDomain`, `IommuMapDeviceRange`, `IommuUnmapDeviceRange`, `IommuDestroyDeviceDomain`, and `IommuGetDeviceDomainInfo` enforcing `IommuPolicyMode::{Strict,Passthrough,Off}`, pinning critical unity/RMRR/IVMD regions before context/DTE switch, refusing unity-region unmaps/overwrites (`PermissionDenied`), and flushing context/DTE + domain IOTLB before freeing page-table frames.
-- **VT-d & AMD-Vi `intremap` managers (`vtd.{h,cpp}`, `amdvi.{h,cpp}`, `iommu.{h,cpp}`):** Adds `VtdIntrRemapTable`, remappable MSI/IOAPIC/QI-IEC encoders, `AmdViIntrRemapTable` (4B legacy & 16B GA/x2APIC), DTE IR field codecs, `INVALIDATE_INTERRUPT_TABLE` command encoding, and read-only `IommuProbeIntrRemap()` boot summary (`test_iommu_intremap_domains_wave24`). Live `IRTA`/`GCMD.IRE` activation and physical AMD-Vi/VT-d silicon validation remain `[HW-GATED]`.
+- **VT-d & AMD-Vi `intremap` managers (`vtd.{h,cpp}`, `amdvi.{h,cpp}`, `iommu.{h,cpp}`):** Adds `VtdIntrRemapTable`, remappable MSI/IOAPIC/QI-IEC encoders, `AmdViIntrRemapTable` (4B legacy & 16B GA/x2APIC), DTE IR field codecs, `INVALIDATE_INTERRUPT_TABLE` command encoding, and read-only `IommuProbeIntrRemap()` boot summary (`test_iommu_intremap_domains_wave24`). Live activation is off unless `iommu=intremap` is on the command line; it is implemented, not validated on bare metal.
 
 ## Troubleshooting
 
