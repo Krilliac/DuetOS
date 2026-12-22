@@ -291,7 +291,8 @@ inline constexpr u8 kPatTypeWp = 0x05U;
 inline constexpr u8 kPatTypeWb = 0x06U;
 inline constexpr u8 kPatTypeUcMinus = 0x07U;
 // PA6 (PAT=1, PCD=1, PWT=0) resets to UC- (0x07) architecturally, so any CPU
-// that has not yet loaded the WC entry falls back safely to UC- rather than WB.
+// without the WC entry falls back safely to UC- rather than WB. APs load it
+// during bring-up (arch/x86_64/pat.h).
 inline constexpr u8 kPatWcSlotIndex = 6U;
 
 constexpr u64 PatEncodeSlot(u64 pat_msr, u8 slot, u8 mem_type)

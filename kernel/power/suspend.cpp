@@ -25,6 +25,7 @@ u64 TssCurrentRsp0();
 #include "arch/x86_64/serial.h"
 #if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/fpu.h"
+#include "arch/x86_64/pat.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/timer.h"
 #include "cpu/percpu.h"
@@ -192,6 +193,8 @@ void ResumePlatform()
     // S3 resets XCR0 to x87-only while AcpiWakeResume64 restores CR4.OSXSAVE;
     // re-enable XCR0 before any preemptive timer switch invokes XRSTOR.
     arch::FpuInitAp();
+    // S3 resets IA32_PAT. The APs get theirs back from their bring-up steps.
+    arch::PatApplyToThisCpu();
 #endif
     arch::LapicResume();
     arch::IoApicResume();

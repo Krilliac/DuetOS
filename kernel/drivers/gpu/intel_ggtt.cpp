@@ -49,6 +49,16 @@ u64 g_va_hi_idx = 0;  // one past the last slot
 u64 g_next_idx = 0;   // next free slot
 mm::DmaBuffer g_scratch = {};
 
+// The GPU caches translations. This write drops them, and because it is
+// uncached it also pushes the PTE writes before it out to the device.
+void InvalidateGgtt(const GpuInfo& g)
+{
+    constexpr u64 kGfxFlshCntlGen6 = 0x101008; // Linux v6.12 intel_gt_regs.h
+    constexpr u32 kGfxFlshCntlEn = 1u << 0;
+    IntelReg32Write(g, kGfxFlshCntlGen6, kGfxFlshCntlEn);
+    (void)IntelReg32(g, kGfxFlshCntlGen6);
+}
+
 } // namespace
 
 u64 GgttInit(const GpuInfo& g)
@@ -101,6 +111,7 @@ u64 GgttInit(const GpuInfo& g)
     for (u64 i = g_va_lo_idx; i < g_va_hi_idx; ++i)
         IntelReg64Write(g, g_gtt_offset + i * 8, scratch_pte);
     (void)IntelReg64(g, g_gtt_offset + g_va_lo_idx * 8); // posting read flushes the WC writes
+    InvalidateGgtt(g);
 
     g_ready = true;
     arch::SerialWrite("[gpu/intel/ggtt] init pte_table_off=");
@@ -138,6 +149,7 @@ u64 GgttMapPage(const GpuInfo& g, u64 host_phys)
     IntelReg64Write(g, g_gtt_offset + idx * 8u,
                     EncodeGgttPteForGen(host_phys, g_gen, /*pat_index=*/0u, /*local_mem=*/false));
     (void)IntelReg64(g, g_gtt_offset + idx * 8u); // posting read
+    InvalidateGgtt(g);
     return idx * 0x1000ull;
 }
 

@@ -219,7 +219,10 @@ void BindVirtioGpuDisplay()
         KLOG_WARN("drivers/gpu", "virtio-gpu: scanout restore failed; CPU framebuffer stays on its backing");
         return;
     }
-    const bool fresh = (restore == VirtioGpuRestoreResult::kNothingPreserved);
+    // A scanout that is already live shows the desktop: setup is then a no-op
+    // that reports success, and only a created one is painted.
+    const bool already_live = VirtioGpuScanoutInfo().ready;
+    const bool fresh = (restore == VirtioGpuRestoreResult::kNothingPreserved) && !already_live;
     if (fresh && (!have_geometry || !VirtioGpuSetupScanout(w, h, want_enabled)))
         return;
 
@@ -412,12 +415,14 @@ void RunVendorProbe(GpuInfo& g)
     }
     if (g.vendor_id == kVendorRedHatVirt && g.device_id == 0x1050)
     {
-        VirtioGpuProbe(g.bus, g.device, g.function);
+        const VirtioGpuLayout layout = VirtioGpuProbe(g.bus, g.device, g.function);
         // v1: complete the ACK→DRIVER→FEATURES_OK→DRIVER_OK
         // handshake and set up controlq; v2: bind the CPU framebuffer
         // to a scanout (BindVirtioGpuDisplay). A failure in bring-up
-        // leaves us with the probe data still visible.
-        if (VirtioGpuBringUp())
+        // leaves us with the probe data still visible. A second function
+        // the driver leaves unused gets neither: both calls would act on
+        // the first one, whose scanout already shows the live desktop.
+        if (!layout.left_unused && VirtioGpuBringUp())
             BindVirtioGpuDisplay();
 #if !defined(DUETOS_HOST_TEST)
         // Heads (connectors, EDID, mirrors) are reconciled by the ui-ticker,
@@ -631,10 +636,11 @@ void GpuInit()
     // connectors from the topology instead of advertising dead outputs.
     VirtioGpuHeadsRequestResync();
 #endif
-    // GAP: Intel RCS ring, GGTT window and forcewake (intel::Bringup) and
-    // the AMD / NVIDIA backends stay live across a restart; their Bringup
+    // GAP: a verified Intel RCS ring with its GGTT window and forcewake, and
+    // the AMD / NVIDIA backends, stay live across a restart; their Bringup
     // is once per boot (AlreadyExists / BDF guard) and the next GpuInit
-    // reuses that state, so nothing dangles. BAR0 stays mapped: the next
+    // reuses that state, so nothing dangles. An Intel ring that was given up
+    // stays given up (Unsupported). BAR0 stays mapped: the next
     // GpuInit gets the same window back from mm::MapMmioShared, so a
     // restart costs no MMIO arena. Revisit when a backend gains a
     // teardown path.

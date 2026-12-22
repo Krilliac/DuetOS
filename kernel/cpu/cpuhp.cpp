@@ -192,6 +192,8 @@ const char* CpuhpStateName(CpuhpState state)
         return "StartingIdt";
     case CpuhpState::StartingCr4:
         return "StartingCr4";
+    case CpuhpState::StartingPat:
+        return "StartingPat";
     case CpuhpState::StartingSyscallMsrs:
         return "StartingSyscallMsrs";
     case CpuhpState::StartingLapic:

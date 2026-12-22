@@ -1,6 +1,7 @@
 #include "drivers/video/framebuffer.h"
 
 #include "arch/x86_64/msr_safe.h"
+#include "arch/x86_64/pat.h"
 #include "arch/x86_64/serial.h"
 #include "core/boot_safety_policy.h"
 #include "core/panic.h"
@@ -1253,6 +1254,8 @@ bool FramebufferEnableWriteCombining()
         SerialWrite("[video/fb] IA32_PAT WC unavailable on VM/CPU — staying UC\n");
         return false;
     }
+    // The APs usually start after this, and S3 resets the register.
+    arch::PatPublishFromThisCpu();
 
     const u64 page_off = va & (mm::kPageSize - 1ULL);
     const u64 base_va = va & ~(mm::kPageSize - 1ULL);
