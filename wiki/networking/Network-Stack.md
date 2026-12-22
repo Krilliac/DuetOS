@@ -304,8 +304,10 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   process). One process may hold at most `kSocketPerOwnerCap` (128) of the
   256 slots, and the last `kSocketKernelReserve` (32) go only to kernel
   callers, so a program with `kCapNet` cannot stop drsh, RDP or DoQ from
-  opening a socket. Known limit: several cooperating processes can still
-  fill the non-reserved share between them.
+  opening a socket. A Linux `socket()` / `socketpair()` refused at the
+  per-process cap returns `EMFILE`, one refused by the shared pool
+  `ENFILE`. Known limit: several cooperating processes can still fill the
+  non-reserved share between them.
 - The protocol-global **ARP cache**, **IPv4 / ICMP / IPv6 counters and ping
   transaction**, kernel **UDP binding table + stats**, **DHCP / DNS / NTP
   transaction records**, and **firewall state** use separate IRQ-save ticket

@@ -827,12 +827,13 @@ u32 FindFreeSocketSlotLocked()
     return kSocketPoolCap;
 }
 
-// Caller holds g_sock_lock. Counted by scan so there is no counter to get out
-// of step with the teardown paths. Reservations in flight count.
-bool SocketOwnerAtLimitLocked(u64 owner)
+// Caller holds g_sock_lock. Why `owner` may not take another slot, or 0 if it
+// may. Counted by scan so there is no counter to get out of step with the
+// teardown paths. Reservations in flight count.
+i32 SocketOwnerRefusalLocked(u64 owner)
 {
     if (owner == 0)
-        return false;
+        return 0;
     u32 total = 0;
     u32 mine = 0;
     for (u32 i = 0; i < kSocketPoolCap; ++i)
@@ -843,7 +844,9 @@ bool SocketOwnerAtLimitLocked(u64 owner)
         if (g_slot_charge[i] == owner)
             ++mine;
     }
-    return mine >= kSocketPerOwnerCap || total >= kSocketPoolCap - kSocketKernelReserve;
+    if (mine >= kSocketPerOwnerCap)
+        return kSocketAllocOwnerLimit;
+    return total >= kSocketPoolCap - kSocketKernelReserve ? kSocketAllocFailed : 0;
 }
 
 // Caller holds g_sock_lock and owns either the free stream slot or the
@@ -1007,10 +1010,11 @@ i32 SocketAllocForOwner(u16 domain, u16 type, u64 owner)
 
     auto flags = sync::SpinLockAcquire(g_sock_lock);
     const u32 slot = FindFreeSocketSlotLocked();
-    if (slot == kSocketPoolCap || SocketOwnerAtLimitLocked(owner))
+    const i32 refusal = SocketOwnerRefusalLocked(owner);
+    if (slot == kSocketPoolCap || refusal != 0)
     {
         sync::SpinLockRelease(g_sock_lock, flags);
-        return -1;
+        return refusal != 0 ? refusal : kSocketAllocFailed;
     }
     g_slot_charge[slot] = owner;
 
@@ -2783,7 +2787,8 @@ SocketRef SocketFindUnixBoundRef(const char* path, u32 path_len, u16 type)
 
 bool SocketPairUnix(u16 type, i32* out_a, i32* out_b, u64 owner, i32* out_error)
 {
-    (void)out_error;
+    if (out_error != nullptr)
+        *out_error = kSocketAllocFailed;
     if (out_a == nullptr || out_b == nullptr)
         return false;
     if (type != kSocketTypeStream && type != kSocketTypeDgram)
@@ -2791,10 +2796,16 @@ bool SocketPairUnix(u16 type, i32* out_a, i32* out_b, u64 owner, i32* out_error)
 
     const i32 a = SocketAllocForOwner(kSocketDomainUnix, type, owner);
     if (a < 0)
+    {
+        if (out_error != nullptr)
+            *out_error = a;
         return false;
+    }
     const i32 b = SocketAllocForOwner(kSocketDomainUnix, type, owner);
     if (b < 0)
     {
+        if (out_error != nullptr)
+            *out_error = b;
         SocketRelease(static_cast<u32>(a));
         return false;
     }

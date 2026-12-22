@@ -74,8 +74,8 @@ inline constexpr u32 kSocketPoolCap = 256;
 inline constexpr u32 kSocketPerOwnerCap = 128;
 inline constexpr u32 kSocketKernelReserve = 32;
 // Failure values of SocketAllocForOwner (EMFILE / ENFILE in the Linux ABI).
-inline constexpr i32 kSocketAllocFailed = -1;     // pool or reserve exhausted, bad arguments, OOM
-inline constexpr i32 kSocketAllocOwnerLimit = -2; // the owner holds kSocketPerOwnerCap slots
+inline constexpr i32 kSocketAllocFailed = -1;       // pool or reserve exhausted, bad arguments, OOM
+inline constexpr i32 kSocketAllocOwnerLimit = -2;   // the owner holds kSocketPerOwnerCap slots
 inline constexpr u32 kSocketUdpRxQueueCap = 8;      // per-socket RX queue depth
 inline constexpr u32 kSocketDgramPayloadCap = 1500; // standard MTU
 
@@ -231,9 +231,9 @@ struct Socket
 /// pool full / OOM.
 i32 SocketAlloc(u16 domain, u16 type);
 
-/// SocketAlloc charged to process `owner` (0 = the kernel): also returns -1 at
-/// the per-process cap or when only the kernel reserve is left. The charge is
-/// accounting only -- it does not create a native handle (SocketSetOwner does).
+/// SocketAlloc charged to process `owner` (0 = the kernel): also refuses with
+/// kSocketAllocOwnerLimit at the per-process cap and with kSocketAllocFailed
+/// when only the kernel reserve is left. The charge is accounting only -- it does not create a native handle (SocketSetOwner does).
 i32 SocketAllocForOwner(u16 domain, u16 type, u64 owner);
 
 /// Increment refs (dup / fork-inherit). Idempotent on bad idx.

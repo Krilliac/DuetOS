@@ -403,7 +403,7 @@ i64 DoSocket(u64 domain, u64 type, u64 protocol)
         return kEPERM;
     const i32 sock = ::duetos::net::SocketAllocForOwner(static_cast<u16>(domain), static_cast<u16>(base_type), p->pid);
     if (sock < 0)
-        return kENFILE;
+        return sock == ::duetos::net::kSocketAllocOwnerLimit ? kEMFILE : kENFILE;
     // No SocketSetOwner: the creation reference belongs to the KFile that
     // BindSocket wraps it in, and is released only when the last fd holder
     // (including a fork-inherited child's) closes it — never by a process
@@ -1290,8 +1290,9 @@ i64 DoSocketpair(u64 domain, u64 type, u64 protocol, u64 user_sv)
 
     i32 sock_a = -1;
     i32 sock_b = -1;
-    if (!::duetos::net::SocketPairUnix(static_cast<u16>(base_type), &sock_a, &sock_b, p->pid))
-        return kENFILE;
+    i32 why = ::duetos::net::kSocketAllocFailed;
+    if (!::duetos::net::SocketPairUnix(static_cast<u16>(base_type), &sock_a, &sock_b, p->pid, &why))
+        return why == ::duetos::net::kSocketAllocOwnerLimit ? kEMFILE : kENFILE;
     // Both ends are held by their KFiles (see DoSocket); no native owner.
 
     auto kf_a = ::duetos::ipc::KFileCreate(::duetos::ipc::KFileKind::Socket, static_cast<u32>(sock_a), &SocketFdRelease,
