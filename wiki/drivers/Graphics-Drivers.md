@@ -325,10 +325,12 @@ relayout.
 mouse, click a row to select it, click the selected row (or the action
 line) to apply. A mandatory **revert-timeout** auto-reverts an applied
 mode after 10 s unless confirmed. The return runs from
-`SettingsDisplayTrialTick()` on the win-timer task (20 Hz, compositor
-lock only), outside the compose pass (rebinding the FB mid-compose would
+`SettingsDisplayTrialTick()` on the win-timer task (compositor lock
+only; it sleeps until `SettingsDisplayTrialNextDue()` or an earlier
+deadline of its own, and Apply wakes it), outside the compose pass (rebinding the FB mid-compose would
 corrupt the frame), and that task repaints whatever owns the screen
-(desktop, login panel or console) on the pass the geometry changed. The
+(desktop, login panel or console) on the pass the screen lost its
+picture. The
 1 Hz `UiTickerTask` calls the same check after its disk work (log flush,
 session save, drive walk) and is no longer the only caller: a stalled
 disk must not keep an unreadable mode on screen.
@@ -340,7 +342,9 @@ disk must not keep an unreadable mode on screen.
   writes the theme and every setting (the last save runs at power-off),
   but each window where it was before the trial
   (`DesktopLayoutHoldBounds`), so the trial layout never reaches
-  `SESSION.CFG`. A second Apply during the 10 s keeps the first mode as
+  `SESSION.CFG`. The save runs without the compositor lock;
+  `DesktopLayoutHoldEpoch` is odd while a hold begins or ends, and a save
+  that saw an odd or a changed epoch is thrown away. A second Apply during the 10 s keeps the first mode as
   the one to return to.
 - **A double click does not confirm.** The action line turns into
   "Keep it?" under the pointer; a click there counts only
@@ -354,14 +358,18 @@ disk must not keep an unreadable mode on screen.
 - **The trial asks for its frames.** The keep line shows the seconds
   left, and nothing composes while the pointer rests.
   `SettingsDisplayTrialFrameDue` says when the line would read
-  differently (a whole second less, or the click guard ran out); the
-  win-timer task asks at 20 Hz and composes the desktop when the desktop
-  owns the screen. At most eleven frames a trial. The toast that names
-  the key lives for twelve compose passes, not the default three, so
-  those frames do not use it up.
-- **A switch leaves a black surface.** The mode set keeps the video
-  memory, so the old frame stood at the new pitch until the next
-  compose. `DesktopSetResolution` fills and presents black before it
+  differently (a whole second less, or the click guard ran out), and
+  `SettingsDisplayTrialNextDue` when that is next; the win-timer task
+  sleeps until then and composes the desktop when the desktop owns the
+  screen. At most eleven frames a trial. The toast that names the key
+  lives as long as the trial (10 s, by time), on every Settings panel.
+  A pointer that goes to another row, or onto or off the action line,
+  asks through the same call, so the highlight appears with its packet.
+- **A switch leaves a black surface.** The Bochs mode set lets the
+  adapter clear the video memory (`NOCLEARMEM` is left out of that one
+  enable write; DPMS and the capability query keep it), so the old frame
+  never stands at the new pitch. Other backends have no such clear:
+  `DesktopSetResolution` fills and presents black before it
   returns; Settings notes that it owes a frame, and the mouse reader asks
   for it at the end of the packet that applied (a mouse packet composes
   only for changes it knows of).
@@ -369,7 +377,15 @@ disk must not keep an unreadable mode on screen.
   warning colour only where that reaches 4.5:1 on the fill it is drawn
   on (the body, or the hover band), otherwise the body ink; a 3 px bar in
   the warning colour on the leading edge marks it everywhere
-  (`contrast.h`). Band, pitch and hit rectangle share `kModeActionH`.
+  (`contrast.h`). The hover band changes the fill and never the ink.
+- **The action line is one 24 px control.** Without a trial it is a
+  button as wide as its label and its key (`ModeActionWidth`); during one
+  it is the whole row. Shape and hit rectangle are the same
+  (`HitModeList`), with a 4 px gap above and below. High Contrast has no
+  fills: a 1 px outline, 2 px under the pointer. A pointer that rests on
+  the line while the layout or the scroll offset moves is hit-tested
+  again (`RehitModeHover`), so the highlight never claims a click that
+  would land elsewhere.
 - **The return says why.** The toast of the automatic return is a
   warning and stays three times the default; on the bitmap-font themes a
   toast keeps the theme's ink only where it reaches 4.5:1 on its panel

@@ -395,9 +395,10 @@ void UiTickerTask(void*)
         // under the compositor lock, so the framebuffer rebind +
         // compose-shadow drop they perform can't race a live compose.
         // No-op unless a change is past its 10 s Keep deadline or the
-        // saved resolution is still to be restored after boot. When it
-        // changed the geometry the new surface holds no frame yet, so
-        // whichever branch below owns the screen must paint this tick.
+        // saved resolution is still to be restored after boot. True
+        // when the screen lost its picture (a switch, or a refused one
+        // that put the old mode back), so whichever
+        // branch below owns the screen must paint this tick.
         const bool display_mode_changed = duetos::apps::settings::SettingsDisplayRevertTick();
         // Window rectangles saved for the kept resolution go on screen once
         // that resolution is live (one atomic load when none are held).

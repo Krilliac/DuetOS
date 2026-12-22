@@ -80,8 +80,9 @@ u32 g_desktop_composes = 0;
 u32 g_login_repaints = 0;
 u32 g_double_click_ticks = 50; // 500 ms, the kernel's default
 bool g_login_gate_up = false;
-// A mode switch keeps the video memory: until something paints, the new
-// surface shows the old frame at the new pitch.
+// A backend may keep the video memory across a mode switch (Bochs clears it,
+// test_bochs_vbe_clear.cpp): until something paints, the new surface shows the
+// old frame at the new pitch.
 bool g_old_frame_on_screen = false;
 bool g_black_fill_waits = false;
 u32 g_black_presents = 0;
@@ -1919,7 +1920,7 @@ void TestTheToastLastsAsLongAsTheTrial()
     EXPECT_EQ(g_toast_expire_tick, g_now_ticks + 1000u);
 }
 
-// r2-3: a mode switch keeps the video memory, so until the next compose the
+// r2-3: a mode switch kept the video memory, so until the next compose the
 // screen showed the old frame at the new pitch; after Apply by mouse that
 // was up to 0.9 s, because the mouse reader composes only for what it knows
 // changed. The switch leaves a black surface, and the packet that applied

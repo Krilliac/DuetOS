@@ -980,7 +980,7 @@ tick; the arithmetic is in `kernel/drivers/video/ui_cadence.h`.
 
 | Thread | Runs | Drives |
 |---|---|---|
-| `win-timer` | at the earliest deadline of `WindowCadenceNextDue`, at most 1 s apart | `WM_TIMER`, window tweens, quake-console slide, tooltip delay, caret blink, `motion=on` wallpaper |
+| `win-timer` | at the earliest deadline of `WindowCadenceNextDue`, at most 1 s apart | `WM_TIMER`, window tweens, quake-console slide, tooltip delay, caret blink, `motion=on` wallpaper, the countdown and return of a resolution on trial (`SettingsDisplayTrialNextDue`) |
 | `ui-ticker` | a 1 Hz pass at a fixed phase; 50 ms slices while the Browser is visible | telemetry, log / session flush, health polls, display hot-plug, `BrowserTick`, periodic window repaints, toast expiry, narrator caption |
 
 - **`WM_TIMER`.** `WindowTimerTick(now)` posts when the due tick is
@@ -992,7 +992,8 @@ tick; the arithmetic is in `kernel/drivers/video/ui_cadence.h`.
   `UiNarrationCaptionNeedsCompose`), so a pass that was held up for longer
   than a toast lives still erases it.
 - **Wake-up.** Arming a timer, tween, tooltip or caret under the
-  compositor lock records a kick; `CompositorUnlock` wakes `win-timer`
+  compositor lock records a kick (code outside `widget.cpp` that adds a
+  deadline calls `WindowCadenceKick`); `CompositorUnlock` wakes `win-timer`
   after dropping the lock. An idle desktop costs one wake-up a second.
 - **Caret.** `DesktopCompose` saves the pixels below the caret;
   `WindowCaretTick` flips it by writing only those pixels. It falls back to
