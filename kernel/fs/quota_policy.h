@@ -2,6 +2,7 @@
 
 #include "fs/mount.h"
 #include "fs/quota.h"
+#include "fs/quota_hooks.h"
 #include "util/types.h"
 
 /*
@@ -16,18 +17,25 @@
  *
  * Default off: a mount has no quota until `QuotaPolicyEnable` names it.
  *
+ * A quota is per uid, not per signed-in account. DuetOS processes have one of
+ * two uids: 0 (every trusted program, whichever account started it) and 65534
+ * (sandboxed programs). Those are the only limits that bite. Kernel tasks
+ * (the desktop's own apps, its log and settings writers) are not limited.
+ *
  * Supported volumes: RamVol and FAT32. Their mutators refund on delete
  * (fs/quota_hooks.h); on other backends usage would only ever grow, so
  * `QuotaPolicyEnable` refuses them.
  *
+ * GAP: accounts have no uid of their own, so two users cannot be limited
+ * separately - revisit when a signed-in account gets a stable process uid.
  * GAP: DuetFS volumes cannot have a quota - revisit when its create and
  * unlink paths call the quota hooks.
- * GAP: FAT32 and RamVol files carry no owner the whole system agrees on, so a
- * refund goes to whoever deletes (RamVol: the creator), capped at what that
- * user has charged. Files written before a quota was enabled are not
- * counted - revisit with a filesystem that stores owners.
- * GAP: in-kernel desktop apps write FAT32 directly and are not charged
- * blocks - revisit when they go through the VFS write path.
+ * GAP: FAT32 stores no owner, so a refund goes to the process that deletes
+ * (RamVol: the recorded creator), capped at what that user has charged. A
+ * file a program wrote and the desktop (Files, Trash) deletes stays counted
+ * until `quota off` then `on`; a file the kernel wrote, or one older than the
+ * quota, and a program deletes is refunded though never charged - revisit
+ * with a filesystem that stores owners.
  *
  * Context: boot and task context, never IRQ (a spinlock guards the table;
  * the /QUOTA.DAT calls sleep on their own mutex and need the scheduler).
@@ -38,10 +46,10 @@ namespace duetos::fs::quota
 
 inline constexpr u32 kQuotaPolicyMaxMounts = kMaxMounts;
 inline constexpr u32 kQuotaPolicyMaxUsers = 8u;
-inline constexpr u64 kQuotaPolicyMaxUid = 0xFFFFFFFFull; ///< exclusive; the last value means "the caller"
+inline constexpr u64 kQuotaPolicyMaxUid = 0xFFFFFFFEull; ///< exclusive; "nobody" and "the caller" follow
 inline constexpr u64 kQuotaPolicyGraceTicks = 7ull * 24ull * 3600ull * 100ull; ///< 7 days at 100 Hz
 /// Big enough for `QuotaPolicySerialize` with every slot full.
-inline constexpr u32 kQuotaPolicyTextCap = 16384u;
+inline constexpr u32 kQuotaPolicyTextCap = 32768u;
 
 enum class QuotaPolicyStatus : u8
 {
@@ -62,6 +70,10 @@ struct QuotaPolicyUser
     u64 inode_hard;
     u64 blocks_used; ///< as of the last serialize / detach
     u64 inodes_used;
+    u64 block_grace_until; ///< wall-clock second the soft-limit grace ends, 0 = not running
+    u64 inode_grace_until;
+    u64 block_grace_tick; ///< the engine deadline `*_until` belongs to; not saved
+    u64 inode_grace_tick;
 };
 
 struct QuotaPolicyMount
@@ -113,9 +125,14 @@ void QuotaPolicyLoad();
 /// failed.
 bool QuotaPolicySave();
 
+/// Write `/QUOTA.DAT` if it is out of date: for the flush task and the
+/// shutdown hook. Does nothing while no quota was ever configured.
+bool QuotaPolicyFlush();
+
 // Kernel services the policy needs; a host test supplies its own.
-u32 QuotaPolicyCallerUid();
+u32 QuotaPolicyCallerUid(); ///< `kQuotaNoUid` for a task with no Process
 u64 QuotaPolicyNow();
+u64 QuotaPolicyWallSeconds(); ///< seconds that keep counting across boots
 u32 QuotaPolicyFat32Index(const void* volume);
 bool QuotaPolicySystemWrite(const void* volume);
 

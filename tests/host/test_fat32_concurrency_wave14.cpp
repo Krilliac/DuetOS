@@ -283,6 +283,10 @@ u64 QuotaPolicyNow()
 {
     return 100u;
 }
+u64 QuotaPolicyWallSeconds()
+{
+    return 1800000000u;
+}
 u32 QuotaPolicyFat32Index(const void* volume)
 {
     for (u32 i = 0; i < fat32::Fat32VolumeCount(); ++i)

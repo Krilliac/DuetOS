@@ -22,6 +22,7 @@
 #include "proc/process.h"
 #include "sched/sched.h"
 #include "time/tick.h"
+#include "time/timekeeper.h"
 
 namespace duetos::fs::quota
 {
@@ -98,12 +99,7 @@ void FlushTask(void*)
     for (;;)
     {
         sched::SchedSleepTicks(kFlushTicks);
-        QuotaPolicyMount first{};
-        // Nothing configured and nothing saved: leave the disk alone.
-        if (QuotaPolicyGet(0u, &first) || g_saved_len != 0u)
-        {
-            (void)Save(true);
-        }
+        (void)QuotaPolicyFlush();
     }
 }
 
@@ -120,8 +116,12 @@ void StartFlushTask()
 u32 QuotaPolicyCallerUid()
 {
     const core::Process* proc = core::CurrentProcess();
+    if (proc == nullptr)
+    {
+        return kQuotaNoUid; // a kernel task
+    }
     core::CredentialSnapshot cred{};
-    if (proc == nullptr || !core::CredentialInspectExact(proc->credentials, &cred))
+    if (!core::CredentialInspectExact(proc->credentials, &cred))
     {
         return 0u;
     }
@@ -131,6 +131,11 @@ u32 QuotaPolicyCallerUid()
 u64 QuotaPolicyNow()
 {
     return time::TickCount();
+}
+
+u64 QuotaPolicyWallSeconds()
+{
+    return time::RealtimeUnixFloored();
 }
 
 u32 QuotaPolicyFat32Index(const void* volume)
@@ -155,6 +160,17 @@ bool QuotaPolicySave()
 {
     StartFlushTask();
     return Save(false);
+}
+
+bool QuotaPolicyFlush()
+{
+    QuotaPolicyMount first{};
+    // Nothing configured and nothing saved: leave the disk alone.
+    if (!QuotaPolicyGet(0u, &first) && g_saved_len == 0u)
+    {
+        return true;
+    }
+    return Save(true);
 }
 
 void QuotaPolicyLoad()

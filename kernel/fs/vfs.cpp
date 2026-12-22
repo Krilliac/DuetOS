@@ -1107,16 +1107,17 @@ i64 VfsQuotaReserveLocked(const core::Process* proc, u64 old_size_bytes, u64 new
     {
         return 0;
     }
+    if (proc == nullptr)
+    {
+        return 0; // a kernel task is never charged (fs/quota_hooks.h)
+    }
     // GAP: RamVol and FAT32 carry no per-file owner UID, so quota charges and
     // releases bill the calling process's fs_uid (uid 0 when unavailable).
     u32 uid = 0u;
-    if (proc != nullptr)
+    core::CredentialSnapshot cred{};
+    if (core::CredentialInspectExact(proc->credentials, &cred))
     {
-        core::CredentialSnapshot cred{};
-        if (core::CredentialInspectExact(proc->credentials, &cred))
-        {
-            uid = cred.security.fs_uid;
-        }
+        uid = cred.security.fs_uid;
     }
     const u64 now_tick = time::TickCount();
     quota::QuotaReservation q_res{};

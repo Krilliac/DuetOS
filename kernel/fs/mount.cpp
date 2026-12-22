@@ -245,7 +245,7 @@ MountId MountPinnedImpl(const char* mount_point, FsType fs_type, u32 block_handl
     if (assigned != kInvalidMountId)
     {
         KLOG_INFO_S("fs/mount", "registered", "mount_point", mount_point);
-        // Outside the table lock: the policy takes a sleeping mutex.
+        // Outside the table lock: the policy reads the RTC, which is slow.
         quota::QuotaPolicyOnMount(mount_point, fs_type, block_handle);
     }
     return assigned;

@@ -278,7 +278,7 @@ void TestSurvivesReboot()
     const u32 len = QuotaPolicySerialize(text, sizeof(text));
     EXPECT_TRUE(len != 0u);
     const std::string saved(text, len);
-    EXPECT_STREQ(saved.c_str(), "DQ1\nv /disk/0\nu 1000 1 2 3 5 1 0\n");
+    EXPECT_STREQ(saved.c_str(), "DQ1\nv /disk/0\nu 1000 1 2 3 5 1 0 0 0\n");
 
     Reboot();
     EXPECT_TRUE(QuotaPolicyParse(text, len));
@@ -289,7 +289,7 @@ void TestSurvivesReboot()
 
     // A RamVol's files do not survive a reboot, so neither does its usage.
     Reboot();
-    const char ram[] = "DQ1\nv /run\nu 1000 0 2 0 0 2 1\n";
+    const char ram[] = "DQ1\nv /run\nu 1000 0 2 0 0 2 1 0 0\n";
     EXPECT_TRUE(QuotaPolicyParse(ram, sizeof(ram) - 1));
     EXPECT_TRUE(Mount("/run", dfs::FsType::RamVol, 0u) != dfs::kInvalidMountId);
     EXPECT_EQ(BlocksUsed(1000u), 0u);
@@ -340,12 +340,13 @@ void TestMalformedFileRefused()
     const char* bad[] = {
         "",
         "DQ2\n",
-        "DQ1\nu 1 0 0 0 0 0 0\n",                // user before any volume
-        "DQ1\nv relative\n",                     // not a mount point
-        "DQ1\nv /a\nu 1 0 0 0 0 0\n",            // short row
-        "DQ1\nv /a\nu 1 9 2 0 0 0 0\n",          // soft above hard
-        "DQ1\nv /a\nu 4294967295 0 0 0 0 0 0\n", // reserved uid
-        "DQ1\nv /a\nu 1 99999999999999999999 0 0 0 0 0\n",
+        "DQ1\nu 1 0 0 0 0 0 0 0 0\n",                // user before any volume
+        "DQ1\nv relative\n",                         // not a mount point
+        "DQ1\nv /a\nu 1 0 0 0 0 0 0 0\n",            // short row
+        "DQ1\nv /a\nu 1 9 2 0 0 0 0 0 0\n",          // soft above hard
+        "DQ1\nv /a\nu 4294967295 0 0 0 0 0 0 0 0\n", // reserved uids
+        "DQ1\nv /a\nu 4294967294 0 0 0 0 0 0 0 0\n",
+        "DQ1\nv /a\nu 1 99999999999999999999 0 0 0 0 0 0 0\n",
         "DQ1\nv /a",
     };
     for (const char* text : bad)
@@ -355,6 +356,9 @@ void TestMalformedFileRefused()
     QuotaPolicyMount m{};
     EXPECT_TRUE(QuotaPolicyGet(0u, &m));
     EXPECT_STREQ(m.mount_point, "/disk/0");
+    // The same row without a fault is accepted.
+    const char good[] = "DQ1\nv /a\nu 1 2 9 0 0 0 0 0 0\n";
+    EXPECT_TRUE(QuotaPolicyParse(good, sizeof(good) - 1));
 }
 
 void TestCreateChargeAndRefund()

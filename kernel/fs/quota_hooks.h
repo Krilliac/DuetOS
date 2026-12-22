@@ -15,7 +15,11 @@
  *     create / mkdir entry points);
  *   - blocks: by whoever grows the file (the Linux paths through
  *     VfsQuotaWriteGuard, the Win32 routes through QuotaHookCharge);
- *   - both are refunded where the name is removed.
+ *   - both are refunded where the name is removed, to the recorded owner
+ *     (RamVol keeps the creator) and otherwise to the deleting process;
+ *   - a kernel task (no Process) is never charged, refused or refunded as a
+ *     deleter, so desktop apps and the log writer neither use up nor wear
+ *     down a user's limit.
  *
  * Context: any task context; the installed functions take only the quota
  * spinlocks, so a caller may hold a filesystem lock. The table pointer is
@@ -27,6 +31,9 @@ namespace duetos::fs::quota
 
 /// "Whoever is calling": the hook resolves the current process's fs_uid.
 inline constexpr u32 kQuotaCallerUid = 0xFFFFFFFFu;
+/// Nobody: a kernel task. A charge against it is a no-op that allows the
+/// operation, and so is a release.
+inline constexpr u32 kQuotaNoUid = 0xFFFFFFFEu;
 
 enum class QuotaHookBackend : u8
 {
