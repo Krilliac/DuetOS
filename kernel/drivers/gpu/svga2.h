@@ -87,7 +87,10 @@ inline bool Svga2SetEnabled(bool)
 {
     return false;
 }
-inline void Svga2Poll() {}
+inline bool Svga2Poll()
+{
+    return false;
+}
 
 #else
 
@@ -126,8 +129,10 @@ bool Svga2ResyncFramebuffer();
 bool Svga2SetEnabled(bool enable);
 
 /// Finish a mode switch or a wake on a host that dropped the first updates.
-/// The ui-ticker calls it; a flag test when there is nothing to do.
-void Svga2Poll();
+/// True when the caller must compose now: the video memory may have lost the
+/// desktop. The ui-ticker calls it with CompositorLock held, outside a
+/// compose; a flag test when there is nothing to do.
+bool Svga2Poll();
 
 #endif
 

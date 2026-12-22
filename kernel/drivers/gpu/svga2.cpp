@@ -676,16 +676,17 @@ bool Svga2SetEnabled(bool enable)
     return true;
 }
 
-void Svga2Poll()
+bool Svga2Poll()
 {
     if (!Svga2Ready())
-        return;
+        return false;
     GpuDomainScope domain;
     if (!domain.Held() || !Svga2Ready() || !g_svga.enabled || !g_svga.unsettled)
-        return;
+        return false;
     SettleAfterModeSet();
     if (!g_svga.unsettled || !g_svga.probe_queued)
         (void)QueueUpdate(0, 0, g_svga.width, g_svga.height);
+    return false;
 }
 
 } // namespace duetos::drivers::gpu

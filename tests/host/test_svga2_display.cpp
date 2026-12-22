@@ -134,6 +134,7 @@ struct FakeSvga
     std::vector<u8> dac = std::vector<u8>(768u, 0x3Fu);
     u32 dac_at = 0u;
     bool refuse_disable = false;
+    bool forgets_on_enable = false; // the VGA half keeps the memory it was given
 
     // One refresh of the host's window.
     void Refresh()
@@ -282,6 +283,8 @@ struct FakeSvga
                 id = v;
             break;
         case kEnable:
+            if (forgets_on_enable && enable == 0u && v != 0u)
+                std::fill(memory.begin(), memory.end(), 0u);
             if (v != 0u || !refuse_disable)
                 enable = v;
             break;
@@ -335,6 +338,7 @@ struct World
     u32 rebinds = 0u;
     u32 fail_rebinds = 0u; // the next N rebinds fail
     u32 drops = 0u;
+    std::vector<Update> invalidated; // snapshot rects the next compose must blit
     std::vector<u32> port_ios; // every port touched
 };
 
@@ -770,6 +774,42 @@ void TestWakeSurvivesTheDroppedUpdate()
     EXPECT_TRUE(gpu::DpmsGet() == gpu::DpmsState::On);
 }
 
+// The VGA half owns the video memory while the screen is dark, and the
+// desktop need not be in it after the wake. The compositor blits only what
+// changed, so an idle desktop would stay black: it must be told.
+void TestWakeRepaintsLostMemory()
+{
+    Reset();
+    g_w.dev.forgets_on_enable = true;
+    Boot();
+    (void)gpu::Svga2Poll();
+    g_w.invalidated.clear();
+    EXPECT_FALSE(gpu::Svga2Poll()); // nothing to repaint while it stays on
+
+    EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::Off));
+    g_w.dev.Refresh();
+    EXPECT_FALSE(gpu::Svga2Poll()); // no compose for a dark screen
+    EXPECT_TRUE(g_w.invalidated.empty());
+    EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::On));
+    EXPECT_TRUE(g_w.invalidated.empty()); // the list needs CompositorLock, which only the poll has
+
+    // The ui-ticker composes when the poll says so, and that compose blits
+    // the invalidated rectangles whatever the content diff says.
+    EXPECT_TRUE(gpu::Svga2Poll());
+    EXPECT_EQ(g_w.invalidated.size(), std::size_t{1});
+    for (const Update& u : g_w.invalidated)
+    {
+        EXPECT_TRUE((u == Update{0u, 0u, 1280u, 800u}));
+        std::fill(g_w.dev.memory.begin(), g_w.dev.memory.end(), 0x00336699u);
+        Present(u.x, u.y, u.w, u.h);
+    }
+    g_w.dev.Refresh();
+    EXPECT_FALSE(gpu::Svga2Poll()); // once per wake
+    g_w.dev.Refresh();
+    EXPECT_TRUE(g_w.dev.window_lit);
+    EXPECT_EQ(g_w.invalidated.size(), std::size_t{1});
+}
+
 void TestDriverRestarts()
 {
     Reset();
@@ -930,6 +970,10 @@ bool FramebufferEnableWriteCombining()
 void FramebufferDropComposeBuffers()
 {
     ++g_w.drops;
+}
+void FramebufferInvalidateSnapshot(u32 x, u32 y, u32 w, u32 h)
+{
+    g_w.invalidated.push_back(Update{x, y, w, h});
 }
 void FramebufferSetPresentHook(FramebufferPresentFn fn)
 {
@@ -1097,6 +1141,7 @@ int main()
     TestSetModeRefusalsAndRollback();
     TestDpms();
     TestWakeSurvivesTheDroppedUpdate();
+    TestWakeRepaintsLostMemory();
     TestDriverRestarts();
     return ::duetos_host_test::finish_main("svga2_display");
 }
