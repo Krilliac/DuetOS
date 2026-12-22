@@ -169,6 +169,102 @@ void TestStringOutOfMemory()
         JsDomContextDestroy(ctx);
     }
 }
+
+const Node* FindScript(const Node* n)
+{
+    for (const Node* c = n->firstChild; c != nullptr; c = c->nextSibling)
+    {
+        if (c->kind == NodeKind::Element && c->tag != nullptr && duetos::core::StrEqual(c->tag, "script"))
+            return c;
+        if (const Node* hit = FindScript(c))
+            return hit;
+    }
+    return nullptr;
+}
+
+// `count` statements `note('<80 characters>');` after a definition of note().
+const char* CallScript(u32 count, const char* tail)
+{
+    static char text[16 * 1024];
+    u32 n = 0;
+    auto put = [&](const char* s)
+    {
+        for (; *s; ++s)
+            text[n++] = *s;
+    };
+    put("function note(s){ total+=s.length; } var total=0;\n");
+    for (u32 i = 0; i < count; ++i)
+    {
+        put("note('");
+        for (u32 k = 0; k < 80; ++k)
+            text[n++] = static_cast<char>('a' + (i + k) % 26);
+        put("');\n");
+    }
+    put(tail);
+    text[n] = '\0';
+    return text;
+}
+
+void TestScriptSize()
+{
+    const char* html = "<html><body><div id='box'></div></body></html>";
+    {
+        Arena dom(g_dom, sizeof(g_dom));
+        Node* doc = nullptr;
+        JsDomContext* ctx = OpenPage(dom, html, doc);
+        const char* script = CallScript(60, "console.log('done '+total);");
+        Expect(duetos::core::StrLen(script) > 5000, "script is more than 5 KB");
+        Expect(static_cast<bool>(RunText(ctx, script)), "a 6 KB inline script runs");
+        Expect(duetos::core::StrEqual(g_console, "done 4800\n"), "6 KB script output", g_console);
+        JsDomContextDestroy(ctx);
+    }
+    {
+        Arena dom(g_dom, sizeof(g_dom));
+        Node* doc = nullptr;
+        JsDomContext* ctx = OpenPage(dom, html, doc);
+        for (u32 i = 0; i < 5; ++i)
+            Expect(static_cast<bool>(RunText(ctx, CallScript(15, "console.log(total);"))), "1.5 KB script in a row");
+        Expect(duetos::core::StrEqual(g_console, "1200\n1200\n1200\n1200\n1200\n"), "five scripts", g_console);
+        JsDomContextDestroy(ctx);
+    }
+    {
+        // Rejected scripts leave nothing behind, and the page console says why.
+        Arena dom(g_dom, sizeof(g_dom));
+        Node* doc = nullptr;
+        JsDomContext* ctx = OpenPage(dom, html, doc);
+        Expect(!RunText(ctx, "var a=1;\nvar b=;\n"), "a syntax error rejects the script");
+        Expect(duetos::core::StrEqual(g_console, "[web] script error, line 2: unexpected token in expression\n"),
+               "syntax error is in the page console", g_console);
+        Expect(!RunText(ctx, "\n\nvar s='open;\n"), "a lexical error rejects the script");
+        Expect(duetos::core::StrEqual(g_console, "[web] script error, line 2: unexpected token in expression\n"
+                                                 "[web] script error, line 3: newline in string literal\n"),
+               "lexical error is in the page console", g_console);
+        for (u32 i = 0; i < 200; ++i)
+            (void)RunText(ctx, CallScript(15, "var c=;"));
+        Expect(static_cast<bool>(RunText(ctx, CallScript(15, "document.getElementById('box').textContent='ran';"))),
+               "a good script still runs after 200 rejected ones");
+        JsDomContextDestroy(ctx);
+    }
+    {
+        // The syntax tree does not point into the <script> element's text.
+        static const char page[] =
+            "<html><body><script id='me'>var seen=41; setTimeout(function(){ seen=seen+1; "
+            "console.log('seen '+seen); },10); document.getElementById('me').textContent="
+            "'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';</script></body></html>";
+        Arena dom(g_dom, sizeof(g_dom));
+        Node* doc = nullptr;
+        JsDomContext* ctx = OpenPage(dom, page, doc);
+        const Node* script = FindScript(doc);
+        if (script == nullptr || script->firstChild == nullptr)
+            std::abort();
+        JsDomContextSetClock(ctx, 1000);
+        Expect(static_cast<bool>(RunText(ctx, script->firstChild->text)), "script that edits its own element");
+        Expect(script->firstChild->text[0] == 'x', "the element's text changed in place");
+        Expect(JsDomContextRunTimers(ctx, 1010) == 1, "its timer fires");
+        Expect(duetos::core::StrEqual(g_console, "seen 42\n"), "callback keeps its variable names", g_console);
+        JsDomContextDestroy(ctx);
+    }
+}
 } // namespace
 
 int main()
@@ -189,6 +285,7 @@ int main()
         }
     }
     TestStringOutOfMemory();
+    TestScriptSize();
     if (g_failures != 0)
     {
         std::fprintf(stderr, "[test_web_js_dom_caps] FAILED (%d)\n", g_failures);
