@@ -1112,28 +1112,31 @@ bool E1000BringUp(NicInfo& n, u32 iface_index)
     n.wireless_fw_state = NicInfo::WirelessFwState::NotApplicable;
     duetos::net::DhcpStart(iface_index);
 
-    arch::SerialLineGuard line;
-    arch::SerialWrite("[e1000] online iface=");
-    arch::SerialWriteHex(iface_index);
-    arch::SerialWrite(" pci=");
-    arch::SerialWriteHex(n.bus);
-    arch::SerialWrite(":");
-    arch::SerialWriteHex(n.device);
-    arch::SerialWrite(".");
-    arch::SerialWriteHex(n.function);
-    arch::SerialWrite(" mac=");
-    for (u64 i = 0; i < 6; ++i)
+    // The guard closes with the line: what follows takes driver locks and does MMIO.
     {
-        if (i != 0)
-            arch::SerialWrite(":");
-        arch::SerialWriteHex(n.mac[i]);
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[e1000] online iface=");
+        arch::SerialWriteHex(iface_index);
+        arch::SerialWrite(" pci=");
+        arch::SerialWriteHex(n.bus);
+        arch::SerialWrite(":");
+        arch::SerialWriteHex(n.device);
+        arch::SerialWrite(".");
+        arch::SerialWriteHex(n.function);
+        arch::SerialWrite(" mac=");
+        for (u64 i = 0; i < 6; ++i)
+        {
+            if (i != 0)
+                arch::SerialWrite(":");
+            arch::SerialWriteHex(n.mac[i]);
+        }
+        arch::SerialWrite(n.link_up ? " link=up" : " link=down");
+        arch::SerialWrite(" rx_ring=");
+        arch::SerialWriteHex(ctx->rx_ring_dma.phys);
+        arch::SerialWrite(" tx_ring=");
+        arch::SerialWriteHex(ctx->tx_ring_dma.phys);
+        arch::SerialWrite(" mode=poll\n");
     }
-    arch::SerialWrite(n.link_up ? " link=up" : " link=down");
-    arch::SerialWrite(" rx_ring=");
-    arch::SerialWriteHex(ctx->rx_ring_dma.phys);
-    arch::SerialWrite(" tx_ring=");
-    arch::SerialWriteHex(ctx->tx_ring_dma.phys);
-    arch::SerialWrite(" mode=poll\n");
     core::CleanroomTraceRecord("e1000", "poll-worker-online", n.device_id, iface_index, worker_generation);
 
     // A broadcast onto the user's LAN: test builds only.
