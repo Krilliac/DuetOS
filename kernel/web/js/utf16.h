@@ -18,8 +18,11 @@
  * Pure-ASCII strings (the common case) are detected once and cached on
  * the JsString, after which units == bytes and every map is O(1).
  *
- * Cost: non-ASCII index maps are O(n) scans (no index table); callers
- * that walk a whole string should iterate bytes directly.
+ * Cost: a non-ASCII index map walks from the character looked up last, or
+ * from the start when the target lies before it (no index table). Ask
+ * JsStrSeekUnits / JsStrSeekBytes for that distance BEFORE the map and charge
+ * it to the script (ChargeUnitSeek in builtins.cpp); callers that walk a
+ * whole string should iterate with Utf16Cursor.
  *
  * Context: any; no allocation, no globals. Thread affinity follows the
  * owning Interp (the JsString cache fields are written lazily).
@@ -143,6 +146,24 @@ inline u32 JsStrUnitLen(const JsString* s)
     return s->unitLen;
 }
 
+// How many units JsStrUnitToByte(s, u) is about to walk over.
+inline u32 JsStrSeekUnits(const JsString* s, u32 u)
+{
+    if (JsStrIsAscii(s))
+        return 0;
+    const u32 end = u < s->unitLen ? u : s->unitLen;
+    return end >= s->seekUnit ? end - s->seekUnit : end;
+}
+
+// How many bytes JsStrByteToUnit(s, b) is about to walk over.
+inline u32 JsStrSeekBytes(const JsString* s, u32 b)
+{
+    if (JsStrIsAscii(s))
+        return 0;
+    const u32 end = b < s->len ? b : s->len;
+    return end >= s->seekByte ? end - s->seekByte : end;
+}
+
 // Byte offset of unit index `u` (clamped to the end). When `u` falls on
 // the LOW half of a surrogate pair, *mid is set and the offset of the
 // 4-byte sequence is returned.
@@ -154,23 +175,25 @@ inline u32 JsStrUnitToByte(const JsString* s, u32 u, bool* mid = nullptr)
         return 0;
     if (JsStrIsAscii(s))
         return u < s->len ? u : s->len;
-    u32 units = 0;
-    for (u32 i = 0; i < s->len;)
+    const bool ahead = u >= s->seekUnit;
+    u32 units = ahead ? s->seekUnit : 0u;
+    u32 i = ahead ? s->seekByte : 0u;
+    while (i < s->len)
     {
-        if (units == u)
-            return i;
         const u32 n = Wtf8SeqLen(s->data, s->len, i);
         const u32 w = (n == 4) ? 2u : 1u;
         if (units + w > u)
         {
             if (mid)
-                *mid = true;
-            return i;
+                *mid = units != u;
+            break;
         }
         units += w;
         i += n;
     }
-    return s->len;
+    s->seekUnit = units;
+    s->seekByte = i;
+    return i;
 }
 
 // Unit index of byte offset `b` (b on a sequence boundary).
@@ -180,13 +203,17 @@ inline u32 JsStrByteToUnit(const JsString* s, u32 b)
         return 0;
     if (JsStrIsAscii(s))
         return b < s->len ? b : s->len;
-    u32 units = 0;
-    for (u32 i = 0; i < s->len && i < b;)
+    const bool ahead = b >= s->seekByte;
+    u32 units = ahead ? s->seekUnit : 0u;
+    u32 i = ahead ? s->seekByte : 0u;
+    while (i < s->len && i < b)
     {
         const u32 n = Wtf8SeqLen(s->data, s->len, i);
         units += (n == 4) ? 2u : 1u;
         i += n;
     }
+    s->seekUnit = units;
+    s->seekByte = i;
     return units;
 }
 

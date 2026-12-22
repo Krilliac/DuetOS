@@ -1153,6 +1153,27 @@ static Result<JsValue> UnitString(Interp& I, u32 u)
     return MakeStrVal(I.arena, buf, n);
 }
 
+static void ChargeSeek(Interp& I, u32 distance)
+{
+    const u64 steps = distance / 64u;
+    I.stepBudget = steps < I.stepBudget ? I.stepBudget - steps : 0;
+}
+
+// A unit index into a non-ASCII string is found by walking: charge that walk,
+// before it is made. The budget stops at 0 and the next Tick() raises the
+// Timeout, so one walk is the most a script gets on credit.
+static void ChargeUnitSeek(Interp& I, const JsString* s, u32 unit)
+{
+    ChargeSeek(I, JsStrSeekUnits(s, unit));
+}
+
+// Unit index of the regular expression match at byte `b`, charged the same way.
+static JsValue MatchIndex(Interp& I, const JsString* s, u32 b)
+{
+    ChargeSeek(I, JsStrSeekBytes(s, b));
+    return JsValue::Int(static_cast<i64>(JsStrByteToUnit(s, b)));
+}
+
 // Substring by code-unit range [us, ue) (clamped by the caller).
 Result<JsValue> JsStrSliceUnits(Interp& I, const JsString* s, u32 us, u32 ue)
 {
@@ -1160,27 +1181,25 @@ Result<JsValue> JsStrSliceUnits(Interp& I, const JsString* s, u32 us, u32 ue)
         return MakeStrVal(I.arena, "", 0);
     if (JsStrIsAscii(s))
         return MakeStrVal(I.arena, s->data + us, ue - us);
+    // Head: a low surrogate when `us` splits a pair; tail: a high one. Each is
+    // read right after its own seek, while that is where the string stands.
     bool midS = false;
     bool midE = false;
-    const u32 bs = JsStrUnitToByte(s, us, &midS);
-    const u32 be = JsStrUnitToByte(s, ue, &midE);
-    // Head: a low surrogate when `us` splits a pair; tail: a high one.
     char head[4];
     char tail[4];
     u32 headLen = 0;
     u32 tailLen = 0;
-    u32 coreS = bs;
-    u32 coreE = be;
+    ChargeUnitSeek(I, s, us);
+    u32 coreS = JsStrUnitToByte(s, us, &midS);
     if (midS)
     {
         headLen = Wtf8Encode(JsStrUnitAt(s, us), head);
-        coreS = bs + 4u;
+        coreS += 4u;
     }
+    ChargeUnitSeek(I, s, ue);
+    u32 coreE = JsStrUnitToByte(s, ue, &midE);
     if (midE)
-    {
         tailLen = Wtf8Encode(JsStrUnitAt(s, ue - 1u), tail);
-        coreE = be;
-    }
     if (coreE < coreS)
         coreE = coreS;
     const u32 total = headLen + (coreE - coreS) + tailLen;
@@ -1351,6 +1370,7 @@ static Result<JsValue> StrAt(Interp& I, const JsValue& recv, const JsValue* args
         idx += len;
     if (idx < 0 || idx >= len)
         return JsValue::Undefined();
+    ChargeUnitSeek(I, s, static_cast<u32>(idx));
     return UnitString(I, JsStrUnitAt(s, static_cast<u32>(idx)));
 }
 
@@ -1360,6 +1380,7 @@ static Result<JsValue> StrCharAt(Interp& I, const JsValue& recv, const JsValue* 
     i64 idx = ToInt(ArgOr(args, argc, 0));
     if (!s || idx < 0 || idx >= static_cast<i64>(JsStrUnitLen(s)))
         return MakeStrVal(I.arena, "", 0);
+    ChargeUnitSeek(I, s, static_cast<u32>(idx));
     return UnitString(I, JsStrUnitAt(s, static_cast<u32>(idx)));
 }
 
@@ -1806,12 +1827,12 @@ static Result<JsValue> StrFromCodePoint(Interp& I, const JsValue* args, u32 argc
 // high surrogate followed by a low one combines), else the unit itself.
 static Result<JsValue> StrCodePointAt(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
-    (void)I;
     const JsString* s = recv.as.str;
     const i64 idx = ToInt(ArgOr(args, argc, 0));
     const u32 len = JsStrUnitLen(s);
     if (!s || idx < 0 || idx >= static_cast<i64>(len))
         return JsValue::Undefined();
+    ChargeUnitSeek(I, s, static_cast<u32>(idx));
     const u32 u = JsStrUnitAt(s, static_cast<u32>(idx));
     if (u >= 0xD800u && u <= 0xDBFFu && static_cast<u32>(idx) + 1u < len)
     {
@@ -1967,24 +1988,17 @@ static Result<JsValue> StrSplit(Interp& I, const JsValue& recv, const JsValue* a
         // split("") -> each char; split(undefined) -> whole string
         if (sep.type == JsType::String && sep.as.str && sep.as.str->len == 0)
         {
-            const bool ascii = JsStrIsAscii(s);
-            const u32 units = JsStrUnitLen(s);
-            for (u32 i = 0; i < units; ++i)
+            // One pass over the text; every element is a new string, which is
+            // worth a step.
+            Utf16Cursor cur;
+            for (i32 unit = NextUtf16Unit(s, cur); unit >= 0; unit = NextUtf16Unit(s, cur))
             {
-                if ((i & 63u) == 0u && !I.Tick())
+                if (!I.Tick())
                 {
                     I.hasPendingThrow = false;
                     return Err{ErrorCode::Timeout};
                 }
-                JsValue ch{};
-                if (ascii)
-                {
-                    JS_TRY_ASSIGN(ch, MakeStrVal(I.arena, s->data + i, 1));
-                }
-                else
-                {
-                    JS_TRY_ASSIGN(ch, UnitString(I, JsStrUnitAt(s, i)));
-                }
+                JS_TRY_ASSIGN(JsValue ch, UnitString(I, static_cast<u32>(unit)));
                 if (!ArrPush(arr, I.arena, ch))
                     return Err{ErrorCode::OutOfMemory};
             }
@@ -2071,12 +2085,13 @@ static Result<JsValue> StrSplit(Interp& I, const JsValue& recv, const JsValue* a
     return JsValue::Obj(arr);
 }
 
-static Result<JsValue> StrCharCodeAt(Interp&, const JsValue& recv, const JsValue* args, u32 argc)
+static Result<JsValue> StrCharCodeAt(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
     const JsString* s = recv.as.str;
     i64 idx = ToInt(ArgOr(args, argc, 0));
     if (!s || idx < 0 || idx >= static_cast<i64>(JsStrUnitLen(s)))
         return JsValue::Float(Sf32QNaN());
+    ChargeUnitSeek(I, s, static_cast<u32>(idx));
     return JsValue::Int(static_cast<i64>(JsStrUnitAt(s, static_cast<u32>(idx))));
 }
 
@@ -4364,7 +4379,7 @@ static Result<JsValue> ReBuildMatchArray(Interp& I, const JsString* s, const ReP
                 return Err{ErrorCode::OutOfMemory};
         }
     }
-    ObjSet(arr, I.arena, "index", 5, JsValue::Int(static_cast<i64>(JsStrByteToUnit(s, m.start))));
+    ObjSet(arr, I.arena, "index", 5, MatchIndex(I, s, m.start));
     JS_TRY_ASSIGN(JsValue groups, ReBuildGroups(I, prog, arr));
     if (!ObjSet(arr, I.arena, "groups", 6, groups))
         return Err{ErrorCode::OutOfMemory};
@@ -4467,7 +4482,7 @@ static Result<JsValue> ReReplace(Interp& I, const JsString* s, JsObject* reObj, 
                 else
                     cbArgs[cbArgc++] = JsValue::Undefined();
             }
-            cbArgs[cbArgc++] = JsValue::Int(static_cast<i64>(JsStrByteToUnit(s, m.start)));
+            cbArgs[cbArgc++] = MatchIndex(I, s, m.start);
             JS_TRY_ASSIGN(JsValue wholeStr, MakeStrVal(I.arena, s->data, s->len));
             cbArgs[cbArgc++] = wholeStr;
             if (prog->groupNames)
@@ -6887,7 +6902,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
             return JsValue::Int(-1);
         JS_TRY_ASSIGN(JsObject * reObj, AsRegExp(I, ArgOr(args, argc, 0)));
         JS_TRY_ASSIGN(ReMatch m, RunRe(I, reObj->regexp->prog, s->data, s->len, 0));
-        return JsValue::Int(m.matched ? static_cast<i64>(JsStrByteToUnit(s, m.start)) : -1);
+        return m.matched ? MatchIndex(I, s, m.start) : JsValue::Int(-1);
     }
 
     case kReTest:
