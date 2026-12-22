@@ -426,8 +426,11 @@ Each tier-1 vendor now has a dedicated driver TU under
   scaffold/`Unsupported` for the same reason — the smallest
   meaningful bring-up step is the GSP firmware push + RPC
   channel. The boot sequence and RPC schema are published in NVIDIA's
-  `open-gpu-kernel-modules` and nouveau's GSP-RM code; the work is not
-  started (see [GPU Implementation Notes](../reference/GPU-Implementation-Notes.md)). `gpu.cpp` calls `Bringup` after `Probe`
+  `open-gpu-kernel-modules` and nouveau's GSP-RM code. The firmware
+  container parser, WPR layout and message queues exist as software
+  models; FWSEC, Booter, the RISC-V kick, the sequencer and INIT_DONE
+  are not implemented, so GSP never boots (see
+  [GPU Implementation Notes](../reference/GPU-Implementation-Notes.md)). `gpu.cpp` calls `Bringup` after `Probe`
   when the BAR0 decode is live and safe mode is off (the same gate
   as Intel/AMD), so a real NVIDIA boot logs the firmware validation,
   the WPR layout against the probed VRAM/BAR1 and the RPC ring
@@ -1049,7 +1052,10 @@ and DuetAeroLight.
   there is no smaller intermediate gate to land first. GSP firmware
   push + RPC channel stays the next gate. The boot sequence and RPC
   schema are published in NVIDIA's `open-gpu-kernel-modules` and
-  nouveau's GSP-RM code; the work is not started (see
+  nouveau's GSP-RM code. The firmware container parser, WPR layout and
+  message queues exist as software models; FWSEC, Booter, the RISC-V
+  kick, the sequencer and INIT_DONE are not implemented, so GSP never
+  boots (see
   [GPU Implementation Notes](../reference/GPU-Implementation-Notes.md)).
 - **No GPU command queue exposed to userland.** Submission is
   kernel-side direct register writes (virtio-gpu's tiny command
