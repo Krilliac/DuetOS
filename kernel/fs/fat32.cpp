@@ -1055,7 +1055,10 @@ bool ProbeImpl(u32 block_handle, u32* out_index, bool run_selection, bool requir
                     ForgetUsedSlotLocked(i, /*allow_disk_reap=*/false);
                     continue;
                 }
-                if (g_volumes[i].read_only == want_read_only)
+                // Compare the mode it was mounted in: a writable volume that
+                // was stopped later (Fat32LatchShared, the shutdown freeze) is
+                // still this device's mount, never to be doubled.
+                if (g_volumes[i].mounted_read_only == want_read_only)
                 {
                     adopted_slot = i;
                     adopted_incarnation = g_volumes[i].mount_incarnation;
@@ -1093,6 +1096,7 @@ bool ProbeImpl(u32 block_handle, u32* out_index, bool run_selection, bool requir
                     else
                     {
                         v.read_only = want_read_only;
+                        v.mounted_read_only = want_read_only;
                         v.mount_incarnation = AtomicBumpNonZeroGen(&g_next_mount_incarnation);
                         g_volume_locks[slot].alloc_rover = 2;
                         Fat32InvalidateFatCache(&v);
@@ -1550,7 +1554,7 @@ bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index)
                 ForgetUsedSlotLocked(i, /*allow_disk_reap=*/false);
                 continue;
             }
-            if (i >= 1u && g_volumes[i].read_only)
+            if (i >= 1u && g_volumes[i].mounted_read_only)
             {
                 mounted_slot = i;
                 outcome = Outcome::AlreadyMounted;
@@ -1582,6 +1586,7 @@ bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index)
                 else
                 {
                     v.read_only = true;
+                    v.mounted_read_only = true;
                     v.mount_incarnation = AtomicBumpNonZeroGen(&g_next_mount_incarnation);
                     g_volume_locks[slot].alloc_rover = 2;
                     Fat32InvalidateFatCache(&v);
@@ -2008,6 +2013,16 @@ void ForgetUsedSlotLocked(u32 i, bool allow_disk_reap)
 
 } // namespace
 
+void internal::Fat32RetireForFormatLocked(u32 block_handle)
+{
+    for (u32 i = 0; i < kMaxVolumes; ++i)
+    {
+        if (AtomicLoadRelaxed(&g_volume_used[i]) && g_volumes[i].block_handle == block_handle &&
+            !g_volumes[i].mounted_read_only)
+            ForgetUsedSlotLocked(i, /*allow_disk_reap=*/false);
+    }
+}
+
 bool Fat32ForgetVolume(u32 block_handle)
 {
     Fat32MountGuard guard;
@@ -2044,7 +2059,7 @@ bool Fat32ForgetVolumeAt(u32 index)
     if (index == 0 || index >= kMaxVolumes)
         return false;
     Fat32MountGuard guard;
-    if (!AtomicLoadRelaxed(&g_volume_used[index]) || !g_volumes[index].read_only)
+    if (!AtomicLoadRelaxed(&g_volume_used[index]) || !g_volumes[index].mounted_read_only)
         return false;
     ForgetUsedSlotLocked(index);
     return true;

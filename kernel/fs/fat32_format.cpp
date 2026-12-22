@@ -232,6 +232,7 @@ bool Fat32FormatImpl(u32 block_handle, bool check_gen, u32 expected_generation, 
     const char* err_msg = nullptr;
     {
         internal::Fat32MountGuard guard;
+        internal::Fat32RetireForFormatLocked(block_handle);
         internal::Fat32InvalidatePathCache(nullptr); // every prior path resolution is now void
         internal::Fat32InvalidateFatCache(nullptr);
 

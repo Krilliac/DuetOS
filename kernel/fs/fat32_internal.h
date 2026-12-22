@@ -626,6 +626,12 @@ void Fat32InvalidateClusterCursorCache(const Volume* v = nullptr);
 // invalidates every volume slot.
 void Fat32InvalidatePathCache(const Volume* v = nullptr);
 
+// The device behind `block_handle` is about to be formatted: end its writable
+// mount without touching the disk (a foreign read-only mount stays). That mount
+// believes the clean-shutdown bit is already cleared, while the new file system
+// starts out marked clean. Caller holds Fat32MountGuard.
+void Fat32RetireForFormatLocked(u32 block_handle);
+
 // System-volume selection (fs/system_volume.cpp decides; fat32.cpp holds
 // the state). States, per registry generation (Fat32Shutdown resets):
 //   Unresolved  nothing selected yet (no owned volume, ambiguous, no match,

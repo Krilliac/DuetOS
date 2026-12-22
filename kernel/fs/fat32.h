@@ -108,7 +108,8 @@ struct Volume
     u32 data_start_sector; // LBA (within the partition) of cluster 2
     u32 volume_id;         // BS_VolID serial (BPB offset 67)
     char volume_label[12]; // BS_VolLab (BPB offset 71, 11 bytes), NUL-terminated
-    bool read_only;        // true for opt-in foreign interop mounts (writes refused)
+    bool read_only;        // writes refused: a read-only mount, or a writable one that was stopped later
+    bool mounted_read_only; // read_only as it was at mount time (device write-protected, or a foreign mount)
     u32 root_entry_count;  // filled count of root_entries below
     DirEntry root_entries[kMaxDirEntries];
 };
@@ -843,7 +844,7 @@ bool Fat32ForgetVolume(u32 block_handle);
 bool Fat32ForgetVolumeForGeneration(u32 block_handle, u32 expected_generation);
 
 /// Drop the foreign read-only volume at registry slot `index`. Refuses slot 0
-/// and any slot that is not `read_only`, returning false, so a foreign-mount
+/// and any slot that was mounted writable, returning false, so a foreign-mount
 /// teardown can never retract the RW system volume that shares its block
 /// handle (Fat32ForgetVolume matches the first slot with that handle).
 bool Fat32ForgetVolumeAt(u32 index);
