@@ -4713,6 +4713,10 @@ void MouseReaderTask(void*)
             {
                 duetos::drivers::video::CursorSetShape(duetos::drivers::video::CursorShape::Arrow);
             }
+            // The pointer is not on the dock or an icon any more: neither is
+            // labelled or lit when the desktop comes back.
+            (void)duetos::drivers::video::WidgetTooltipTrack(cx, cy, duetos::arch::TimerTicks());
+            (void)duetos::drivers::video::DesktopIconSetHover(-1);
             const bool sign_in_press = pointer.left.PressedOn(OverlaySurface::SignInGate);
             if (sign_in_press)
             {
