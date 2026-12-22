@@ -481,13 +481,23 @@ namespace
 {
 using namespace duetos::drivers::input;
 
+// A look at the model from the test's side; the command task may be writing.
+template <typename T> T Now(T Controller::*field)
+{
+    std::lock_guard<std::recursive_mutex> hold(g_c.lock);
+    return g_c.*field;
+}
 bool LightIsOn()
 {
-    return g_c.kbd_leds == 0x04;
+    return Now(&Controller::kbd_leds) == 0x04;
 }
 bool LightIsOff()
 {
-    return g_c.kbd_leds == 0x00;
+    return Now(&Controller::kbd_leds) == 0x00;
+}
+bool RateIsSet()
+{
+    return Now(&Controller::kbd_rate) == 0x2B;
 }
 
 void ToggleDuringMouseTest()
@@ -565,7 +575,10 @@ void AHalfSentCommandDoesNotHoldTheRestart()
 {
     CapsLockSet(false);
     NewRun(nullptr);
-    g_c.kbd_argument_of = 0xED;
+    {
+        std::lock_guard<std::recursive_mutex> hold(g_c.lock);
+        g_c.kbd_argument_of = 0xED;
+    }
     Restart();
     BothDevicesWork(1);
 }
@@ -573,12 +586,12 @@ void AHalfSentCommandDoesNotHoldTheRestart()
 void TheRepeatRateSurvivesARestart()
 {
     EXPECT_TRUE(Ps2KeyboardSetTypematic(0x0B, 1));
-    WaitUntil([] { return g_c.kbd_rate == 0x2B; });
-    EXPECT_EQ(g_c.kbd_rate, 0x2B);
+    WaitUntil(RateIsSet);
+    EXPECT_TRUE(RateIsSet());
     NewRun(nullptr);
     Restart();
-    WaitUntil([] { return g_c.kbd_rate == 0x2B; });
-    EXPECT_EQ(g_c.kbd_rate, 0x2B);
+    WaitUntil(RateIsSet);
+    EXPECT_TRUE(RateIsSet());
 }
 
 void Prepare()
@@ -601,7 +614,7 @@ void SleepAndWake(bool reverse)
     for (size_t i = 0; i < count; ++i)
         g_participants[reverse ? count - 1 - i : i].resume();
     BothDevicesWork(1);
-    EXPECT_FALSE(g_c.pins_were_live);
+    EXPECT_FALSE(Now(&Controller::pins_were_live));
     WaitUntil(LightIsOn);
     EXPECT_TRUE(LightIsOn());
 }
@@ -614,7 +627,7 @@ void AStoppedModuleStaysStoppedAcrossSleep()
     Prepare();
     for (const Participant& p : g_participants)
         p.resume();
-    EXPECT_EQ(g_c.kbd_resets, 0u);
+    EXPECT_EQ(Now(&Controller::kbd_resets), 0u);
     EXPECT_FALSE(g_pin1_live);
     EXPECT_TRUE(g_domain_init().has_value()); // module start
     BothDevicesWork(1);
