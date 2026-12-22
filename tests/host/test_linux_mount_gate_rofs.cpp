@@ -426,6 +426,7 @@ constexpr i64 kRenameEBUSY = -16;
 #include "lmg_publish_duetfs.inc"
 #include "lmg_publish_fat32.inc"
 #include "lmg_resolve_fat32.inc"
+#include "lmg_refusal_after_lookup.inc"
 #include "lmg_truncate_length_error.inc"
 #include "lmg_duetfs_truncate_errno.inc"
 #include "lmg_unlink.inc"

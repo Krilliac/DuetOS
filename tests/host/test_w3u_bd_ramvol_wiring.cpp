@@ -173,6 +173,10 @@ u64 RecordSandboxDenial(Cap)
     return 0;
 }
 void RecordFsWrite(Process*, u64) {}
+bool ProcessHasCustomVfsRoot(const Process*)
+{
+    return false;
+}
 bool LinuxFdAcquire(Process*, u32, u8, LinuxFdAcquired*)
 {
     return false;

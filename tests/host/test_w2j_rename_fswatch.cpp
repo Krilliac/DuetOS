@@ -607,6 +607,7 @@ namespace
 [[maybe_unused]] constexpr u64 kRenameExchange = 0x2;
 [[maybe_unused]] constexpr u64 kRenameWhiteout = 0x4;
 [[maybe_unused]] constexpr i64 kRenameEBUSY = -16;
+[[maybe_unused]] constexpr i64 kRenameEXDEV = -18;
 // ...and its open(2) access-mode constants (DoFtruncate).
 [[maybe_unused]] constexpr u32 kOAccmode = 0x3;
 [[maybe_unused]] constexpr u32 kORdonly = 0x0;
@@ -655,12 +656,24 @@ bool ResolveDuetFsForMutation(const core::Process*, const char* canon, u32* out_
     return true;
 }
 
-const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process*, const char* canon, char (&out_leaf)[256])
+const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process*, const char* canon, char (&out_leaf)[256],
+                                                 i64* out_err)
 {
+    *out_err = kENOENT;
     if (!HasPrefix(canon, "/fa/") && !HasPrefix(canon, "/fb/"))
         return nullptr;
     CopyOut(out_leaf, canon + 4); // "rest", no leading '/'
     return &g_fat_volumes[(canon[2] == 'a') ? 0 : 1];
+}
+
+// Mount-gate fakes (the real rules: test_linux_mount_gate_rofs).
+bool LinuxPathsOnSameMount(const core::Process*, const char*, const char*)
+{
+    return true;
+}
+i64 RefusalAfterLookup(core::Process*, const char*, i64 err, i64, i64)
+{
+    return err;
 }
 
 #include "w2j_require_fs_write.inc"

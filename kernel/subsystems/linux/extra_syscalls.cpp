@@ -37,6 +37,7 @@
 #include "subsystems/linux/io_uring_enter_args.h"
 #include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/linux_file_locks.h"
+#include "subsystems/linux/linux_mount_gate.h"
 #include "subsystems/linux/memfd_seal_rules.h"
 #include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_async_io.h"
@@ -2902,6 +2903,12 @@ i64 DoNameToHandleAt(u64 dirfd, u64 user_path, u64 user_handle, u64 user_mount_i
         return kEFAULT;
     if (copy.status == mm::UserStringCopyStatus::NoTerminator)
         return kENAMETOOLONG;
+    // Handles exist for FAT32 volume 0 only; a path under a mount is not on it.
+    if (path[0] == '/')
+    {
+        if (const i64 ferr = LinuxFat32FallbackError(p, path); ferr != 0)
+            return ferr == kEIO ? kEOPNOTSUPP : ferr;
+    }
     const auto* v = fs::fat32::Fat32Volume(0);
     if (v == nullptr)
         return kENOENT;
