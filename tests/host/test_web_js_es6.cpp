@@ -492,6 +492,20 @@ void TestBoundChain()
     ExpectBigJs("var f=function(a,b){}; for(var i=0;i<200000;i++) f=f.bind(null); f.name.length;", "1200000", __LINE__);
 }
 
+void TestNativeArgCount()
+{
+    // Every argument reaches a builtin, however long the list is.
+    CHECK_JS("let s=[]; for(let i=0;i<100;i++) s.push(i); let a=[]; a.push(...s); let b=[]; b.push.apply(b,s); "
+             "a.length+','+b.length+','+Math.max(...s)+','+String.fromCharCode(...s.map(x=>65)).length;",
+             "100,100,99,100");
+    CHECK_JS("let s=[]; for(let i=0;i<64;i++) s.push(i); let a=[]; a.push(...s); a.push(...s, 7); "
+             "a.length+','+a[63]+','+a[128];",
+             "129,63,7");
+    CHECK_JS("let s=[]; for(let i=0;i<1500;i++) s.push(i); let a=[]; a.unshift(...s); a.length+','+a[1499];",
+             "1500,1499");
+    CHECK_JS("let s=[]; for(let i=0;i<100;i++) s.push(i); let g=Math.max.bind(null, 5, ...s); g(3, 200);", "200");
+}
+
 } // namespace
 
 int main()
@@ -512,6 +526,7 @@ int main()
     // Full boot selftest battery: regression guard for the engine edits.
     duetos::web::js::JsSelfTest();
     TestBoundChain();
+    TestNativeArgCount();
 
     if (g_failures != 0)
     {
