@@ -750,9 +750,10 @@ struct DnsRoute
 /// The two halves of NetDnsQueryA, for a caller that may ask more than once for one lookup (NetDnsResolveA): the route
 /// is decided once, so a retry neither counts nor starts an encrypted exchange again. May block, see DnsRouteFn.
 DnsRoute NetDnsRouteFor(const char* name, u64 owner);
-/// `route` must come from NetDnsRouteFor for the same name and lookup, never from the caller itself.
-bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, const DnsRoute& route,
-                  DnsQueryReceipt* out_receipt);
+/// `route` must come from NetDnsRouteFor for the same name and lookup: a made-up one would bypass the policy, so only
+/// NetDnsResolveA may call this (tools/test/check-resolver-wiring.sh).
+bool NetDnsQueryRouted(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, const DnsRoute& route,
+                       DnsQueryReceipt* out_receipt);
 
 /// Called once per lookup, in the caller's task context, before any packet is built. May
 /// block (a DoH exchange). `owner` is the query's principal (a PID or kDnsOwnerKernel).

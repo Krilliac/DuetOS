@@ -104,10 +104,10 @@ class SocketOwnershipDnsReceiptContract(unittest.TestCase):
         resolve = case_body(self.block, "kSockOpResolveA")
         self.assertRegex(resolve, r"NetDnsResolveA\(iface_index, config\.dns, host, caller_pid,")
         blocking = read("net/dns_resolve.cpp")
-        self.assertIn("NetDnsQueryA(iface_index, resolver_ip, name, owner, route, &receipt)", blocking)
+        self.assertIn("NetDnsQueryRouted(iface_index, resolver_ip, name, owner, route, &receipt)", blocking)
         self.assertIn("NetDnsResultWait(receipt, ", blocking)
         receiptless_read = re.compile(r"NetDnsResult(?:Read|Wait)\(\s*\)")
-        receiptless_query = re.compile(r"NetDnsQueryA\([^;()]*(\([^;()]*\)[^;()]*)*\)")
+        receiptless_query = re.compile(r"NetDnsQuery(?:A|Routed)\([^;()]*(\([^;()]*\)[^;()]*)*\)")
         for rel in (
             "syscall/syscall.cpp",
             "net/dns_resolve.cpp",
@@ -139,7 +139,7 @@ class SocketOwnershipDnsReceiptContract(unittest.TestCase):
             text = path.read_text(encoding="utf-8", errors="replace")
             self.assertIsNone(receiptless_read.search(text), f"{path.relative_to(ROOT)}: NetDnsResultRead()")
         # Every declaration/definition of the pair in the stack takes a receipt.
-        decl_query = re.compile(r"^bool NetDnsQueryA\(([^;{]*)\)\s*[;{]", re.M)
+        decl_query = re.compile(r"^bool NetDnsQuery(?:A|Routed)\(([^;{]*)\)\s*[;{]", re.M)
         decl_read = re.compile(r"^DnsResult NetDnsResultRead\(([^;{()]*)\)\s*[;{]", re.M)
         for rel in ("net/stack.h", "net/stack.cpp"):
             src = read(rel)

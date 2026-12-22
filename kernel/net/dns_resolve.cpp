@@ -33,7 +33,7 @@ DnsResolveStatus NetDnsResolveA(u32 iface_index, Ipv4Address resolver_ip, const 
         return DnsResolveStatus::NotSent;
     for (u32 attempt = 0; attempt < kMaxAttempts && left() != 0 && !sched::SchedCurrentTaskKillPending();)
     {
-        if (!NetDnsQueryA(iface_index, resolver_ip, name, owner, route, &receipt))
+        if (!NetDnsQueryRouted(iface_index, resolver_ip, name, owner, route, &receipt))
         {
             const bool busy = receipt.kind == DnsReceiptKind::Busy;
             status = busy ? DnsResolveStatus::TryAgain : DnsResolveStatus::NotSent;

@@ -3692,8 +3692,8 @@ DnsRoute NetDnsRouteFor(const char* name, u64 owner)
     return route_hook != nullptr ? route_hook(name, owner) : DnsRoute{};
 }
 
-bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, const DnsRoute& route,
-                  DnsQueryReceipt* out_receipt)
+bool NetDnsQueryRouted(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, const DnsRoute& route,
+                       DnsQueryReceipt* out_receipt)
 {
     if (out_receipt == nullptr)
         return false;
@@ -3920,7 +3920,7 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
     // System name-resolution policy (net/name_resolver): every A lookup in the kernel asks it first, here or in
     // NetDnsResolveA, so this is where a name is kept off plaintext UDP/53. The hook may block (a DoH exchange), so
     // it runs before the interface is pinned.
-    return NetDnsQueryA(iface_index, resolver_ip, name, owner, NetDnsRouteFor(name, owner), out_receipt);
+    return NetDnsQueryRouted(iface_index, resolver_ip, name, owner, NetDnsRouteFor(name, owner), out_receipt);
 }
 
 bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, DnsQueryReceipt* out_receipt)
