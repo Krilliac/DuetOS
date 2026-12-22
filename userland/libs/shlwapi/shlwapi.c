@@ -146,7 +146,9 @@ static DWORD path_attributes(const char* p)
     if (len == 0)
         return 0;
     /* FILE_NETWORK_OPEN_INFORMATION (56 bytes): FileAttributes at +48. */
-    unsigned char info[56] = {0};
+    unsigned char info[56];
+    for (unsigned long i = 0; i < sizeof(info); ++i)
+        info[i] = 0;
     if (shlwapi_sys_query_attributes(kpath, len, info) != 0)
         return 0;
     return (DWORD)info[48] | ((DWORD)info[49] << 8);

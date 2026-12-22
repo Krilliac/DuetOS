@@ -48,7 +48,9 @@ __declspec(dllexport) wchar_t16** CommandLineToArgvW(const wchar_t16* cmd, int* 
     *argc = 0;
     if (cmd == (const wchar_t16*)0)
         return (wchar_t16**)0;
-    wchar_t16 module[260] = {0};
+    /* Only the terminator: a zero-filled array would call memset, which this DLL lacks. */
+    wchar_t16 module[260];
+    module[0] = 0;
     if (cmd[0] == 0)
         (void)shell32_exe_path(module, 260u);
     const duet_cmd_size need = duet_cmdline_split(cmd, module, (duet_cmd_wc**)0, (duet_cmd_wc*)0);

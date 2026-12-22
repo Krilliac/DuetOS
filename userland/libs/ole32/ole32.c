@@ -3916,7 +3916,8 @@ __declspec(dllexport) HRESULT StgCreateDocfile(const wchar_t16* pwcsName, DWORD 
     *ppstg = (void*)0;
     if ((grfMode & STGM_CREATE) && (grfMode & STGM_CONVERT))
         return STG_E_INVALIDFLAG;
-    char path[256] = {0};
+    char path[256];
+    path[0] = 0; /* no "= {0}": that calls memset, which this DLL lacks */
     const int has_path = pwcsName && pwcsName[0] != 0;
     if (has_path && !ole_narrow_path(pwcsName, path, sizeof(path)))
         return STG_E_INVALIDNAME;
@@ -3940,7 +3941,7 @@ __declspec(dllexport) HRESULT StgCreateDocfile(const wchar_t16* pwcsName, DWORD 
     {
         if (has_path)
         {
-            ole_copy(doc->file_path, path, sizeof(path));
+            (void)ole_narrow_path(pwcsName, doc->file_path, sizeof(doc->file_path));
             doc->has_file_path = 1;
         }
         cfb_doc_set_mode(doc, grfMode);
@@ -3966,7 +3967,7 @@ __declspec(dllexport) HRESULT StgOpenStorage(const wchar_t16* pwcsName, void* ps
     if (!pwcsName || !ppstg)
         return STG_E_INVALIDPOINTER;
     *ppstg = (void*)0;
-    char path[256] = {0};
+    char path[256];
     if (!ole_narrow_path(pwcsName, path, sizeof(path)))
         return STG_E_INVALIDNAME;
     long long fd = ole_sys_file_open(path);
@@ -3999,7 +4000,7 @@ __declspec(dllexport) HRESULT StgOpenStorage(const wchar_t16* pwcsName, void* ps
     if (hr == S_OK && *ppstg)
     {
         OleStorageObj* stg = (OleStorageObj*)(*ppstg);
-        ole_copy(stg->doc->file_path, path, sizeof(path));
+        (void)ole_narrow_path(pwcsName, stg->doc->file_path, sizeof(stg->doc->file_path));
         stg->doc->has_file_path = 1;
     }
     return hr;

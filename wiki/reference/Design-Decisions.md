@@ -19111,3 +19111,26 @@ Rejected:
 - W1C of EventOverflow in the drain (the old code): the unit stays stopped and
   nothing records that it needs a restart.
 - Forcing EventLogEn=0 while EventLogRun=1: the spec gives no such step.
+
+## 2026-12-21 - A program's bytes are never read as a DLL's own structure
+
+ole32's `CreateStreamOnHGlobal` / `CreateILockBytesOnHGlobal` treat the block as
+content only: `GlobalSize` bytes, grown to exactly the needed size, freed only
+with `fDeleteOnRelease`. Buffer headers are private and reached only through
+ole32's own objects.
+
+Rejected:
+- Recognising an earlier buffer by a magic value at offset 0 (the old code): a
+  file chose the data pointer and size.
+- A table that shares one buffer between wrappers of the same HGLOBAL: not done.
+  A second wrapper is plain bytes; with fixed handles, growth through one leaves
+  the other stale (GAP until handles are movable).
+- Geometric growth of an HGLOBAL: `GetHGlobalFrom*` + `GlobalSize` is how a
+  program learns the length.
+
+## 2026-12-21 - Win32 names that cannot be carried are refused, not mapped
+
+Registry names (advapi32, advapi32_32), compound-file paths, shlwapi file
+queries and `SHDeleteKeyW` refuse a unit >= 0x7F or an over-long name. Rejected:
+masking to 8 / 7 bits, `?` substitution and truncation, which all name a
+different object.
