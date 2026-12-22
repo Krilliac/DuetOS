@@ -2531,11 +2531,9 @@ extern "C" void TrapDispatch(TrapFrame* frame)
         // Instruction-at-RIP dump. Most user-mode faults are a wild
         // jump into a garbage page or a malformed opcode the loader
         // wrote; having the actual bytes in the log tells you which
-        // without re-running the program under a debugger. The
-        // plausibility check rejects user-space RIPs (< 1 GiB is
-        // plausible, but > 1 GiB user-space RIPs fall outside the
-        // PlausibleKernelAddress range and emit a skipped line).
-        core::DumpInstructionBytes("user-fault-rip", frame->rip, 16);
+        // without re-running the program under a debugger. The RIP is
+        // user-chosen, so only memory ring 3 can read is printed.
+        core::DumpUserInstructionBytes("user-fault-rip", frame->rip, 16);
         // Emit a Windows-format minidump for the faulting PE before
         // we reap the task. Kernel-mode panics already do this at the
         // hard-panic site below; ring-3 faults previously left no

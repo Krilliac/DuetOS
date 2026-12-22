@@ -615,11 +615,24 @@ ServiceObjectPackageResult ServiceObjectPackageGetManifestV1(const ServiceObject
     ZeroBytes(manifest_out, sizeof(*manifest_out));
     if (package->initialized != 1)
         return Result(ServiceObjectPackageStatus::NotInitialized);
-    if (!PackageMetadataIsCanonical(*package) || !AllBorrowedHashesMatch(*package))
+    if (!PackageMetadataIsCanonical(*package))
         return Result(ServiceObjectPackageStatus::CorruptPackage);
 
     manifest_out->plan = &package->manifest_plan;
     manifest_out->authority = &package->manifest_authority;
+    return Result(ServiceObjectPackageStatus::Ok);
+}
+
+ServiceObjectPackageResult ServiceObjectPackageAuditV1(const ServiceObjectPackageV1* package)
+{
+    if (package == nullptr)
+        return Result(ServiceObjectPackageStatus::NullArgument);
+    if (!RangeIsValid(package, sizeof(*package)))
+        return Result(ServiceObjectPackageStatus::InvalidPointerRange);
+    if (package->initialized != 1)
+        return Result(ServiceObjectPackageStatus::NotInitialized);
+    if (!PackageMetadataIsCanonical(*package) || !AllBorrowedHashesMatch(*package))
+        return Result(ServiceObjectPackageStatus::CorruptPackage);
     return Result(ServiceObjectPackageStatus::Ok);
 }
 

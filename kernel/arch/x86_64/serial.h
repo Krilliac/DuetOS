@@ -91,10 +91,19 @@ void SerialWriteByte(u8 byte);
 /// no other writer interleaves between this call's bytes.
 void SerialWrite(const char* str);
 
-/// Write exactly `len` bytes to COM1 from `data`. Atomic at the function
-/// level. Mirrors SerialWrite's LF->CRLF behavior and ignores embedded
-/// NUL bytes.
+/// Write exactly `len` bytes to COM1 from `data`. Up to 256 bytes on the wire
+/// go out under one lock hold; a longer write is sent in slices of at most
+/// that much, cut at a newline where there is one, and other writers may get
+/// in between slices. Between slices the caller's own IF is back in force, so
+/// a caller with interrupts off keeps them off for the whole write.
+/// Mirrors SerialWrite's LF->CRLF behavior and ignores embedded NUL bytes.
 void SerialWriteN(const char* data, u64 len);
+
+/// SerialWriteN for bytes a program asked to print. A syscall handler runs
+/// with IF=0; this turns interrupts on between slices (sched::TaskIrqWindow),
+/// so they are off for one slice at most (22 ms at 115200 baud), not for the
+/// whole write (355 ms for 4 KiB). Task context only.
+void SerialWriteFromTask(const char* data, u64 len);
 
 /// Write a 64-bit value as "0x" + 16 hex digits, no newline. Atomic at
 /// the function level.

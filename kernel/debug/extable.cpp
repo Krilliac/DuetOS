@@ -10,15 +10,14 @@ namespace duetos::debug
 namespace
 {
 
+// Append-only: a row is filled in first and then published by a release
+// store of g_entry_count, so a lookup (acquire load) on any CPU sees whole
+// rows and needs no lock and no "lookup in progress" flag. A global flag here
+// once made two CPUs whose user copies faulted at the same moment see each
+// other's lookup as recursion, and the second one panicked the kernel. The
+// walk itself only reads this array, so it cannot fault or recurse.
 constinit ExtableEntry g_entries[kMaxExtableEntries] = {};
 constinit u32 g_entry_count = 0;
-
-// Single bit that the trap handler checks to avoid re-entering
-// the lookup during a double-fault or IST trap. If a trap lands
-// while we're walking the table (really should never happen at
-// v0 scale, but defense-in-depth), the handler bails to the
-// default Panic path instead of risking infinite recursion.
-constinit bool g_in_lookup = false;
 
 } // namespace
 
@@ -26,19 +25,21 @@ bool KernelExtableRegisterWithDomain(u64 rip_start, u64 rip_end, u64 fixup_rip, 
 {
     if (rip_start >= rip_end || fixup_rip == 0)
         return false;
-    if (g_entry_count >= kMaxExtableEntries)
+    const u32 slot = __atomic_load_n(&g_entry_count, __ATOMIC_RELAXED);
+    if (slot >= kMaxExtableEntries)
     {
         arch::SerialWrite("[extable] registry full; refused entry tag=");
         arch::SerialWrite(tag ? tag : "?");
         arch::SerialWrite("\n");
         return false;
     }
-    ExtableEntry& e = g_entries[g_entry_count++];
+    ExtableEntry& e = g_entries[slot];
     e.rip_start = rip_start;
     e.rip_end = rip_end;
     e.fixup_rip = fixup_rip;
     e.tag = (tag != nullptr) ? tag : "?";
     e.domain_id = domain_id;
+    __atomic_store_n(&g_entry_count, slot + 1, __ATOMIC_RELEASE);
     arch::SerialWrite("[extable] register tag=");
     arch::SerialWrite(e.tag);
     arch::SerialWrite(" rip=[");
@@ -69,21 +70,16 @@ u64 KernelExtableFindFixup(u64 rip)
 
 const ExtableEntry* KernelExtableFindEntry(u64 rip)
 {
-    if (g_in_lookup)
-        return nullptr; // double-fault guard
-    g_in_lookup = true;
-    const ExtableEntry* hit = nullptr;
-    for (u32 i = 0; i < g_entry_count; ++i)
+    const u32 count = __atomic_load_n(&g_entry_count, __ATOMIC_ACQUIRE);
+    for (u32 i = 0; i < count; ++i)
     {
         const ExtableEntry& e = g_entries[i];
         if (rip >= e.rip_start && rip < e.rip_end)
         {
-            hit = &e;
-            break;
+            return &e;
         }
     }
-    g_in_lookup = false;
-    return hit;
+    return nullptr;
 }
 
 u32 KernelExtableEntryCount()

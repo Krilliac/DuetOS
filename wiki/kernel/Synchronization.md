@@ -182,6 +182,18 @@ id at DEBUG; the panic itself fires `kPanicEnter`. The host test
 against a two-CPU model and fires the migration at every interrupt window of a
 Lock/Unlock pair.
 
+**Long work in a syscall (`sched::TaskIrqWindow`).** Both syscall entry paths
+mask IF, and `SpinLockRelease` restores the caller's IF, so a handler runs with
+interrupts off until it returns or sleeps, whatever locks it drops. Work whose
+length a program chooses goes inside a `TaskIrqWindow`
+(`kernel/sched/task_irq_window.h`): it turns interrupts on when a task is
+current and the CPU holds no spinlock, critical section, hardware-IRQ or IST
+frame, and off again at scope exit. Otherwise it does nothing. Users: the TLB
+shootdown barriers in `address_space.cpp`, `arch::SerialWriteFromTask` (console
+bytes a program prints) and `/tmp` frame work (`RamFramePool`). Never open one
+inside a bare `arch::Cli()` region: it looks the same as a syscall. Host test:
+`test_irq_off_windows`.
+
 **Per-CPU access rule (`cpu::CurrentCpuPinned`).** The same two-step shape
 (resolve the per-CPU block, then load or store one of its fields) is unsafe
 anywhere it runs with IF=1. `cpu::CurrentCpuPinned` (`kernel/cpu/percpu.h`) is

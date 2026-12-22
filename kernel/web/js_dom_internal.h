@@ -159,7 +159,11 @@ u32 Slen(const char* s);
 bool KeyIs(const char* key, u32 keyLen, const char* lit);
 const char* JsCopyStr(js::Arena& a, const char* s, u32 n);
 char* ScratchChars(DomCtx& ctx, char* stackBuf, u32 stackCap, u32 need);
-bool SetAttribute(DomCtx& ctx, Node* el, const char* name, u32 nameLen, const char* val, u32 valLen);
+// Attribute access on behalf of a script: both charge the attributes stepped
+// over and the value bytes (Interp::ChargeBulk), so a caller may scan or copy
+// the value once without a charge of its own.
+const char* ReadAttr(js::Interp& I, const Node* el, const char* name);
+bool SetAttribute(js::Interp& I, DomCtx& ctx, Node* el, const char* name, u32 nameLen, const char* val, u32 valLen);
 js::JsValue Method(DomCtx& ctx, js::JsNativeCall cb, const char* name);
 js::JsValue ArgOr(const js::JsValue* a, u32 c, u32 i);
 Result<js::JsString*> ArgStr(js::Interp& I, const js::JsValue* args, u32 argc, u32 i);

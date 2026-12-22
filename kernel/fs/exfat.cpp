@@ -19,6 +19,7 @@
 #include "log/klog.h"
 
 #include "sched/sched.h"
+#include "util/string.h"
 #include "util/unicode.h"
 
 namespace duetos::fs::exfat
@@ -1695,14 +1696,16 @@ bool ResolveParentDir(const Volume& v, const char* rel_path, DirTarget* out_pare
 
 // Slot-granular multi-sector / multi-cluster RMW for a located dirent set:
 // loads all `loc.total_slots` entries contiguously into `g_set_scratch`,
-// patches Stream-Extension (ValidDataLength, FirstCluster, DataLength, flags),
+// patches Stream-Extension (ValidDataLength = `valid`, FirstCluster,
+// DataLength = `size`, flags),
 // recomputes SetChecksum over the entire contiguous set per exFAT spec §6.3.3,
 // and writes back the modified File + StreamExt slots across any sector or
 // cluster boundary.
 // `write_issued` (optional) reports whether a failing call got as far as
 // issuing the slot write: a failed write may still reach the media (a
 // timeout), so the caller must then treat the new size as published.
-bool PatchStreamSize(const Volume& v, const SlotLoc& loc, u32 first_cluster, u64 size, bool* write_issued = nullptr)
+bool PatchStreamSize(const Volume& v, const SlotLoc& loc, u32 first_cluster, u64 size, u64 valid,
+                     bool* write_issued = nullptr)
 {
     if (write_issued != nullptr)
         *write_issued = false;
@@ -1719,7 +1722,7 @@ bool PatchStreamSize(const Volume& v, const SlotLoc& loc, u32 first_cluster, u64
     if (entry_count != loc.total_slots)
         return false;
 
-    StoreLe64(stream + 0x08, size);
+    StoreLe64(stream + 0x08, valid);
     StoreLe32(stream + 0x14, size == 0 ? 0u : first_cluster);
     StoreLe64(stream + 0x18, size);
     // Keep AllocPossible set, clear NoFatChain (we always FAT-chain).
@@ -1731,6 +1734,10 @@ bool PatchStreamSize(const Volume& v, const SlotLoc& loc, u32 first_cluster, u64
         *write_issued = true;
     return WriteDirentSlots(v, loc.slots, g_set_scratch, 2u);
 }
+
+// Write a span inside the file's allocated clusters; `buf` == nullptr writes
+// zeros. No flush and no ValidDataLength check: callers publish the length.
+i64 WriteSpanLocked(const Volume* v, const DirEntry* e, u64 offset, const void* buf, u64 len);
 
 // Refresh the cached root snapshot after a mutation so a follow-up
 // read sees the new state.
@@ -1875,7 +1882,7 @@ bool FindFreeSlotsInDir(const Volume& v, const BitmapInfo& bm, DirTarget* dir, u
 
         const u64 new_dir_size = (old_clusters64 + grow64) * cb;
         bool patch_issued = false;
-        if (!PatchStreamSize(v, dir->parent_loc, dir->spec.first_cluster, new_dir_size, &patch_issued))
+        if (!PatchStreamSize(v, dir->parent_loc, dir->spec.first_cluster, new_dir_size, new_dir_size, &patch_issued))
         {
             // Unissued: the stream still says NoFatChain, nothing names the
             // new clusters. Issued: it may say otherwise - leak everything.
@@ -1915,7 +1922,8 @@ bool FindFreeSlotsInDir(const Volume& v, const BitmapInfo& bm, DirTarget* dir, u
             }
             const u64 new_dir_size = (static_cast<u64>(cur.clusters_visited) + grow64) * cb;
             bool patch_issued = false;
-            if (!PatchStreamSize(v, dir->parent_loc, dir->spec.first_cluster, new_dir_size, &patch_issued))
+            if (!PatchStreamSize(v, dir->parent_loc, dir->spec.first_cluster, new_dir_size, new_dir_size,
+                                 &patch_issued))
             {
                 // The link was durable (GrowChain): cut it durably before
                 // the new clusters become free again; else (or when the size
@@ -2102,7 +2110,7 @@ i64 CreateFileInDir(Volume* v, DirTarget* parent, const char* name, const void* 
         DirEntry tmp{};
         tmp.first_cluster = first_cluster;
         tmp.size_bytes = len;
-        const i64 w = ExfatWriteInPlace(v, &tmp, 0, buf, len);
+        const i64 w = WriteSpanLocked(v, &tmp, 0, buf, len);
         if (w < 0 || static_cast<u64>(w) != len)
         {
             (void)FreeChain(*v, bm, first_cluster);
@@ -2153,15 +2161,22 @@ void UndoUnpublishedGrowth(const Volume& v, const BitmapInfo& bm, u32 last, u32 
         ClearFatRange(v, materialized_first, materialized_clusters);
 }
 
+// How much of the file was ever written. The bytes from here to size_bytes
+// read as zeros; the clusters under them hold old disk contents.
+u64 ValidLength(const SlotLoc& loc)
+{
+    return loc.valid_data_len < loc.size_bytes ? loc.valid_data_len : loc.size_bytes;
+}
+
 // Publish a grown file: everything [old_size, new_size) exposes is already
 // written; make it (and every chain change) durable, then patch the stream
 // entry. Unpublished failures roll the growth back; a failed stream write
 // that may have landed leaks instead. Returns false on any failure.
 bool PublishGrowth(Volume* v, const BitmapInfo& bm, const SlotLoc& loc, bool parent_is_root, bool data_ok, u32 first,
-                   u64 new_size, u32 last, u32 first_added, u32 materialized_clusters)
+                   u64 new_size, u64 valid, u32 last, u32 first_added, u32 materialized_clusters)
 {
     bool patch_issued = false;
-    if (data_ok && FlushOk(*v) && PatchStreamSize(*v, loc, first, new_size, &patch_issued))
+    if (data_ok && FlushOk(*v) && PatchStreamSize(*v, loc, first, new_size, valid, &patch_issued))
         return true;
     if (patch_issued)
         MarkVolumeDirty(*v, "growth: stream entry write failed; new clusters leaked");
@@ -2230,18 +2245,20 @@ i64 AppendToLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, const void* 
         first = new_first;
     }
 
-    // Durable order: write the appended bytes through the chain (the
-    // in-place writer is bounded by this local entry's new size, not the
-    // on-disk one), flush, and only then publish the new size - a crash
+    // Durable order: write the appended bytes through the chain (the span
+    // writer is bounded by this local entry's new size, not the on-disk
+    // one), flush, and only then publish the new size - a crash
     // shows the old file or the whole new one, never stale bytes in
     // [old_size, new_size). A materialized chain is covered by that flush
-    // too, before the stream entry drops NoFatChain.
+    // too, before the stream entry drops NoFatChain. The new valid length
+    // covers an old unwritten tail as well, so that is zeroed on disk first.
     DirEntry tmp{};
     tmp.first_cluster = first;
     tmp.size_bytes = new_size;
-    const i64 w = ExfatWriteInPlace(v, &tmp, old_size, buf, len);
-    const bool data_ok = w >= 0 && static_cast<u64>(w) == len;
-    if (!PublishGrowth(v, bm, loc, parent_is_root, data_ok, first, new_size, last, first_added,
+    const u64 gap = old_size - ValidLength(loc);
+    const bool data_ok = WriteSpanLocked(v, &tmp, old_size - gap, nullptr, gap) == static_cast<i64>(gap) &&
+                         WriteSpanLocked(v, &tmp, old_size, buf, len) == static_cast<i64>(len);
+    if (!PublishGrowth(v, bm, loc, parent_is_root, data_ok, first, new_size, new_size, last, first_added,
                        materialized ? materialized_clusters : 0u))
         return -1;
     TrailingFlush(*v);
@@ -2311,9 +2328,12 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
         }
         // Zero the old last cluster's slack that the new size exposes
         // (added clusters were zeroed by GrowChain) BEFORE publishing the
-        // size, so a crash never shows stale bytes past the old end.
+        // size, so a crash never shows stale bytes past the old end. A file
+        // with an unwritten tail keeps its valid length instead: everything
+        // past it already reads as zeros.
+        const bool fully_written = ValidLength(loc) == cur;
         bool zero_ok = true;
-        if (cur > 0 && first >= 2u)
+        if (fully_written && cur > 0 && first >= 2u)
         {
             DirEntry tmp{};
             tmp.first_cluster = first;
@@ -2321,15 +2341,10 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
             const u64 tail_slack = (cb - (cur % cb)) % cb;
             const u64 growth = new_size - cur;
             const u64 gap = tail_slack < growth ? tail_slack : growth;
-            for (u64 done = 0; done < gap && zero_ok;)
-            {
-                u8 zeros[64] = {};
-                const u64 chunk = (gap - done) < sizeof(zeros) ? (gap - done) : sizeof(zeros);
-                zero_ok = ExfatWriteInPlace(v, &tmp, cur + done, zeros, chunk) == static_cast<i64>(chunk);
-                done += chunk;
-            }
+            zero_ok = WriteSpanLocked(v, &tmp, cur, nullptr, gap) == static_cast<i64>(gap);
         }
-        if (!PublishGrowth(v, bm, loc, parent_is_root, zero_ok, first, new_size, last, first_added,
+        if (!PublishGrowth(v, bm, loc, parent_is_root, zero_ok, first, new_size,
+                           fully_written ? new_size : ValidLength(loc), last, first_added,
                            materialized ? materialized_clusters : 0u))
             return -1;
         TrailingFlush(*v);
@@ -2378,7 +2393,8 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
     // the stream entry drops NoFatChain: it must be durable first.
     const bool flushed_chain = !materialized || FlushOk(*v);
     bool patch_issued = false;
-    if (!flushed_chain || !PatchStreamSize(*v, loc, new_first, new_size, &patch_issued))
+    const u64 new_valid = ValidLength(loc) < new_size ? ValidLength(loc) : new_size;
+    if (!flushed_chain || !PatchStreamSize(*v, loc, new_first, new_size, new_valid, &patch_issued))
     {
         // Nothing released yet. Unissued: a materialized chain is
         // unreferenced again (the stream still says NoFatChain), so drop it.
@@ -2901,10 +2917,11 @@ bool SeekDataCluster(const Volume& v, const DirEntry& e, u64 skip, u32* out)
 
 // Move `bytes` bytes between one contiguous run of sectors, starting `in_sec`
 // bytes into sector `lba`, and the caller's buffer: into `rd`, or from `wr`
-// (exactly one is non-null). Whole sectors go straight to or from that buffer
-// (the block layer bounces what a backend cannot DMA); a partial first or last
-// sector goes through g_write_scratch, read-modify-write for a write. So does
-// everything when the buffer is not 4-byte aligned, which AHCI cannot address.
+// (at most one is non-null; with neither, write zeros). Whole sectors go
+// straight to or from that buffer (the block layer bounces what a backend
+// cannot DMA); a partial first or last sector goes through g_write_scratch,
+// read-modify-write for a write. So does everything when there is no buffer or
+// it is not 4-byte aligned, which AHCI cannot address.
 //
 // Sectors move in ascending order. A failed command is retried in smaller
 // steps (4 KiB, then one sector) and the first single sector that fails ends
@@ -2925,9 +2942,12 @@ bool TransferRun(const Volume& v, u64 lba, u32 in_sec, u8* rd, const u8* wr, u64
             const u64 chunk = (bps - in_sec) < left ? (bps - in_sec) : left;
             if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, g_write_scratch) != 0)
                 return false;
-            if (wr != nullptr)
+            if (rd == nullptr)
             {
-                __builtin_memcpy(g_write_scratch + in_sec, wr + done, chunk);
+                if (wr != nullptr)
+                    __builtin_memcpy(g_write_scratch + in_sec, wr + done, chunk);
+                else
+                    memset(g_write_scratch + in_sec, 0, chunk);
                 if (drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, g_write_scratch) != 0)
                     return false;
             }
@@ -2941,15 +2961,17 @@ bool TransferRun(const Volume& v, u64 lba, u32 in_sec, u8* rd, const u8* wr, u64
             continue;
         }
 
-        const uptr addr = reinterpret_cast<uptr>(wr != nullptr ? wr + done : rd + done);
-        const bool direct = (addr & 3u) == 0;
+        const u8* const user = rd != nullptr ? rd : wr;
+        const bool direct = user != nullptr && (reinterpret_cast<uptr>(user + done) & 3u) == 0;
         const u32 cap = (direct || step < small_step) ? step : small_step;
         const u32 count = (left / bps) < cap ? static_cast<u32>(left / bps) : cap;
         const u64 chunk = static_cast<u64>(count) * bps;
         i32 rc = 0;
-        if (wr != nullptr)
+        if (rd == nullptr)
         {
-            if (!direct)
+            if (wr == nullptr)
+                memset(g_write_scratch, 0, chunk);
+            else if (!direct)
                 __builtin_memcpy(g_write_scratch, wr + done, chunk);
             rc = drivers::storage::BlockDeviceWrite(v.block_handle, lba, count, direct ? wr + done : g_write_scratch);
         }
@@ -3022,7 +3044,8 @@ bool TransferSpan(const Volume& v, const DirEntry& e, u64 offset, u8* rd, const 
     return true;
 }
 
-// Caller holds ExfatGuard.
+// Caller holds ExfatGuard. Disk is read only up to ValidDataLength; the rest
+// of the file was never written and is returned as zeros.
 i64 ExfatReadAtLocked(const Volume& v, const DirEntry* e, u64 offset, void* out, u64 len)
 {
     if ((e->attributes & kAttrDirectory) != 0)
@@ -3034,11 +3057,20 @@ i64 ExfatReadAtLocked(const Volume& v, const DirEntry* e, u64 offset, void* out,
         len = avail;
     if (!IsValidCluster(v, e->first_cluster))
         return -1;
+    const u64 total = len;
+    const u64 written = (offset < e->valid_data_len) ? e->valid_data_len - offset : 0;
+    if (len > written)
+    {
+        len = written;
+        memset(static_cast<u8*>(out) + written, 0, total - written);
+        if (len == 0)
+            return static_cast<i64>(total);
+    }
 
     const u32 bps = BytesPerSector(v);
     if (bps == 0 || bps > sizeof(g_write_scratch) || ClusterBytes(v) == 0)
         return -1;
-    return TransferSpan(v, *e, offset, static_cast<u8*>(out), nullptr, len) ? static_cast<i64>(len) : -1;
+    return TransferSpan(v, *e, offset, static_cast<u8*>(out), nullptr, len) ? static_cast<i64>(total) : -1;
 }
 
 } // namespace
@@ -3099,6 +3131,21 @@ i64 ExfatWriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
     if (v == nullptr || e == nullptr || buf == nullptr)
         return -1;
     ExfatGuard guard;
+    // Past ValidDataLength the bytes would read back as zeros, and this call
+    // has no dirent to move that length with.
+    if (!ExfatCheckedInPlaceSpan(offset, len, e->valid_data_len))
+        return -1;
+    const i64 written = WriteSpanLocked(v, e, offset, buf, len);
+    if (written > 0)
+        TrailingFlush(*v);
+    return written;
+}
+
+namespace
+{
+
+i64 WriteSpanLocked(const Volume* v, const DirEntry* e, u64 offset, const void* buf, u64 len)
+{
     if ((e->attributes & kAttrDirectory) != 0)
         return -1;
     if (ExfatVolumeIsReadOnly(v) || !ExfatVolumeIsDuetOsOwned(v))
@@ -3117,9 +3164,10 @@ i64 ExfatWriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
         return -1;
     if (!TransferSpan(*v, *e, offset, nullptr, static_cast<const u8*>(buf), len))
         return -1;
-    TrailingFlush(*v);
     return static_cast<i64>(len);
 }
+
+} // namespace
 
 i64 ExfatAppendInRoot(Volume* v, const char* name, const void* buf, u64 len)
 {

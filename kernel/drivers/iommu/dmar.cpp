@@ -16,7 +16,8 @@ namespace
 
 constinit dmar::DuetosDmar g_dmar{};
 constinit bool g_initialized = false;
-constinit bool g_table_rejected = false; // table present but the parser refused it
+constinit bool g_table_rejected = false;   // table present but unusable or refused by the parser
+constinit bool g_table_unreadable = false; // table not seen, but a root entry could not be read
 
 #if !defined(DUETOS_HOST_TEST)
 void SerialWriteHex64(u64 v)
@@ -65,8 +66,19 @@ void DmarInit()
 
     u64 phys = 0;
     u32 len = 0;
-    if (!acpi::AcpiFindTablePhys("DMAR", &phys, &len))
+    switch (acpi::AcpiLookupTable("DMAR", &phys, &len))
     {
+    case acpi::AcpiTableLookup::Found:
+        break;
+    case acpi::AcpiTableLookup::Unusable:
+        g_table_rejected = true;
+        arch::SerialWrite("[dmar] present=no (table listed but unusable)\n");
+        return;
+    case acpi::AcpiTableLookup::Unreadable:
+        g_table_unreadable = true;
+        arch::SerialWrite("[dmar] present=no (not seen; an ACPI root entry is unreadable)\n");
+        return;
+    case acpi::AcpiTableLookup::Absent:
         arch::SerialWrite("[dmar] present=no (table absent)\n");
         return;
     }
@@ -135,6 +147,11 @@ void DmarInit()
 bool DmarTableRejected()
 {
     return g_table_rejected;
+}
+
+bool DmarTableUnreadable()
+{
+    return g_table_unreadable;
 }
 
 bool DmarPresent()
@@ -410,6 +427,7 @@ void DmarResetForHostTest()
     g_dmar = dmar::DuetosDmar{};
     g_initialized = false;
     g_table_rejected = false;
+    g_table_unreadable = false;
     g_bridge_secondary_bus = nullptr;
 }
 

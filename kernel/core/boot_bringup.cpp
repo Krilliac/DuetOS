@@ -1844,12 +1844,12 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     {
         SerialWrite("[boot] IOMMU enable skipped — iommu=off on cmdline\n");
     }
-    else if (!duetos::drivers::iommu::IommuApplyFirmwareTableVerdict(duetos::drivers::iommu::IommuRequireEffective(),
-                                                                     duetos::drivers::iommu::DmarTableRejected(),
-                                                                     duetos::drivers::iommu::IvrsTableRejected())
+    else if (!duetos::drivers::iommu::IommuApplyFirmwareTableVerdict(
+                  duetos::drivers::iommu::IommuRequireEffective(), duetos::drivers::iommu::DmarTableRejected(),
+                  duetos::drivers::iommu::IvrsTableRejected(), duetos::drivers::iommu::IommuTableMaybeHidden())
                   .has_value())
     {
-        duetos::core::Panic("boot/iommu", "DUETOS_IOMMU_REQUIRE set but the DMAR/IVRS table was rejected");
+        duetos::core::Panic("boot/iommu", "DUETOS_IOMMU_REQUIRE set but the DMAR/IVRS table is unusable or unreadable");
     }
     else if (duetos::drivers::iommu::IommuEnableEffective())
     {

@@ -21,7 +21,8 @@ constinit ivrs::DuetosIvrs g_ivrs{};
 constinit IvrsSpecialDevice g_special_devices[kIvrsMaxSpecialDevices]{};
 constinit u32 g_special_device_count = 0u;
 constinit bool g_initialized = false;
-constinit bool g_table_rejected = false; // table present but the parser refused it
+constinit bool g_table_rejected = false;   // table present but unusable or refused by the parser
+constinit bool g_table_unreadable = false; // table not seen, but a root entry could not be read
 
 inline u16 ReadLe16(const u8* buf, usize off)
 {
@@ -207,8 +208,19 @@ void IvrsInit()
 
     u64 phys = 0;
     u32 len = 0;
-    if (!acpi::AcpiFindTablePhys("IVRS", &phys, &len))
+    switch (acpi::AcpiLookupTable("IVRS", &phys, &len))
     {
+    case acpi::AcpiTableLookup::Found:
+        break;
+    case acpi::AcpiTableLookup::Unusable:
+        g_table_rejected = true;
+        arch::SerialWrite("[ivrs] present=no (table listed but unusable)\n");
+        return;
+    case acpi::AcpiTableLookup::Unreadable:
+        g_table_unreadable = true;
+        arch::SerialWrite("[ivrs] present=no (not seen; an ACPI root entry is unreadable)\n");
+        return;
+    case acpi::AcpiTableLookup::Absent:
         arch::SerialWrite("[ivrs] present=no (table absent)\n");
         return;
     }
@@ -271,6 +283,11 @@ void IvrsInit()
 bool IvrsTableRejected()
 {
     return g_table_rejected;
+}
+
+bool IvrsTableUnreadable()
+{
+    return g_table_unreadable;
 }
 
 bool IvrsPresent()
@@ -487,6 +504,7 @@ void IvrsResetForHostTest()
     g_special_device_count = 0u;
     g_initialized = false;
     g_table_rejected = false;
+    g_table_unreadable = false;
 }
 #endif
 

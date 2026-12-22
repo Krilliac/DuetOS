@@ -3,6 +3,7 @@
 #include "acpi/acpi.h"
 #include "arch/x86_64/cpu.h"
 #include "cpu/percpu.h"
+#include "sched/task_irq_window.h"
 #include "sync/spinlock.h"
 
 namespace duetos::arch
@@ -516,28 +517,68 @@ void SerialWrite(const char* str)
     LeaveSerialCritical(s);
 }
 
+namespace
+{
+// How much of a long write goes out under one lock hold: at most 256 bytes on
+// the wire (22 ms at 115200 baud), where a newline is CR+LF and counts twice.
+// Cut after the last newline that fits, so a line of up to 254 characters
+// stays whole.
+u64 SerialSliceLength(const char* data, u64 len)
+{
+    constexpr u64 kSliceWireBytes = 256;
+    u64 wire = 0;
+    u64 after_newline = 0;
+    for (u64 n = 0; n < len; ++n)
+    {
+        const bool newline = data[n] == '\n';
+        wire += newline ? 2 : 1;
+        if (wire > kSliceWireBytes)
+        {
+            return after_newline != 0 ? after_newline : n;
+        }
+        if (newline)
+        {
+            after_newline = n + 1;
+        }
+    }
+    return len;
+}
+} // namespace
+
 void SerialWriteN(const char* data, u64 len)
 {
-    if (data == nullptr || len == 0)
+    if (data == nullptr)
     {
         return;
     }
 
-    const SerialLockScope s = EnterSerialCritical();
-    if (s.bypass)
+    while (len != 0)
     {
-        const u32 cpuid = ::duetos::cpu::CurrentCpuIdOrBsp();
-        const PanicClaimResult c = PanicEmitTryClaim(cpuid);
-        WriteBytesRaw(data, len);
-        if (c == kClaimAcquired)
+        const SerialLockScope s = EnterSerialCritical();
+        if (s.bypass)
         {
-            PanicEmitRelease(cpuid);
+            const u32 cpuid = ::duetos::cpu::CurrentCpuIdOrBsp();
+            const PanicClaimResult c = PanicEmitTryClaim(cpuid);
+            WriteBytesRaw(data, len);
+            if (c == kClaimAcquired)
+            {
+                PanicEmitRelease(cpuid);
+            }
+            return;
         }
-        return;
-    }
 
-    WriteBytesRaw(data, len);
-    LeaveSerialCritical(s);
+        const u64 slice = SerialSliceLength(data, len);
+        WriteBytesRaw(data, slice);
+        LeaveSerialCritical(s);
+        data += slice;
+        len -= slice;
+    }
+}
+
+void SerialWriteFromTask(const char* data, u64 len)
+{
+    const ::duetos::sched::TaskIrqWindow irqs_on;
+    SerialWriteN(data, len);
 }
 
 void SerialWriteHex(u64 value)

@@ -1194,7 +1194,7 @@ i64 LinuxWriteVirtualFile(core::Process* p, const core::Process::LinuxFd& snap, 
         if (!LinuxTtySerialWriteAllowed(p))
             return kEACCES;
         if (len > 0 && kernel_src != nullptr)
-            arch::SerialWriteN(static_cast<const char*>(kernel_src), len);
+            arch::SerialWriteFromTask(static_cast<const char*>(kernel_src), len);
         return static_cast<i64>(len);
     default:
         return kEACCES;

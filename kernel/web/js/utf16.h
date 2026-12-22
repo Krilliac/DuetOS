@@ -335,24 +335,36 @@ inline u32 CanonicalizeWtf8Copy(const char* src, u32 len, char* dst)
 // True iff two WTF-8 byte spans represent identical UTF-16 code-unit sequences
 // (matches JS `===` on strings, keeping object/env property-key identity in
 // sync with `StrEq` even across unfused vs canonical surrogate pairs).
-inline bool EqualWtf8Bytes(const char* a, u32 an, const char* b, u32 bn)
+// `scanned`, when given, grows by the bytes this call looked at.
+inline bool EqualWtf8Bytes(const char* a, u32 an, const char* b, u32 bn, u64* scanned = nullptr)
 {
-    if (an == bn)
+    const u32 shorter = an < bn ? an : bn;
+    u32 i = 0;
+    while (i < shorter && a[i] == b[i])
+        ++i;
+    if (scanned)
+        *scanned += i;
+    if (i == an && i == bn)
+        return true;
+    // Where both go on with ASCII or end, a sequence cannot straddle `i`, so
+    // the code units before it are the same and the next ones differ.
+    if ((i == an || static_cast<u8>(a[i]) < 0x80u) && (i == bn || static_cast<u8>(b[i]) < 0x80u))
+        return false;
+    // Otherwise compare as UTF-16 from the start of the sequence around `i`
+    // (its lead byte is at most 3 back), not from the start of the strings.
+    u32 from = i;
+    for (u32 back = 1; back <= 3 && back <= i; ++back)
     {
-        bool same = true;
-        for (u32 i = 0; i < an; ++i)
-        {
-            if (a[i] != b[i])
-            {
-                same = false;
-                break;
-            }
-        }
-        if (same)
-            return true;
+        const u8 c = static_cast<u8>(a[i - back]);
+        if (c >= 0xC0u)
+            from = i - back;
+        if (c < 0x80u || c >= 0xC0u)
+            break;
     }
-    JsString sa{a, an, 0, 0};
-    JsString sb{b, bn, 0, 0};
+    if (scanned)
+        *scanned += shorter - from;
+    JsString sa{a + from, an - from, 0, 0};
+    JsString sb{b + from, bn - from, 0, 0};
     return CompareStringsUtf16(&sa, &sb) == 0;
 }
 

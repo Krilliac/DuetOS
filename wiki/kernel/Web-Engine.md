@@ -253,6 +253,28 @@ the only live path.
   ISO-8601 / RFC-3339 date-string parsing via `new Date("...")` and
   `Date.parse`, `Date.UTC`, and UTC getters/setters, without local-timezone
   tables).
+- **The step budget covers work inside a call (DP-16).** One evaluated node is
+  one step; loops in the engine add 1 step per 64 items
+  (`Interp::ChargeBulk`, remainder carried). `ArenaWorkGuard` at the
+  `CallNative`, `hostGet` and `hostSet` dispatch points charges the arena bytes
+  a call leaves behind, which covers every builtin that copies or serialises.
+  Scans that allocate nothing charge themselves: array search / reverse / shift
+  / sort, string compare (`===`, `==`, `<`, `Object.is`, `startsWith`,
+  `endsWith`), index into non-ASCII text, trim and number parsing,
+  for-in and spread. A property lookup (get, set, `in`, `hasOwnProperty`,
+  `delete`, define) is charged by a `PropMeter` for the slots it saw along the
+  whole prototype chain once they pass 256, and for the key bytes it compared
+  or copied from 64 on; variable names are charged for their bytes too.
+  `instanceof`, `isPrototypeOf` and the `__proto__` cycle check count one item
+  per link. `JSON.parse` stops when the budget runs out inside one call. DOM
+  id/tag/class/`textContent` walks charge one step per visited node like
+  `querySelector`. Sibling and ancestor walks, attribute lists and values
+  (`ReadAttr`, `SetAttribute`: class lists, inline style and dataset too) and
+  the listener table use the bulk rate. A full miss on a
+  4096-node page costs 4096 of the 5,000,000 steps, so a script gets about
+  1,200 of them. Host test `tests/host/test_web_js_dom_caps.cpp`.
+  **GAP:** variable lookup in a scope with hundreds of names is still one step,
+  and an id/tag/class walk does not count the attributes of the nodes it visits.
 - **Layout:** CSS Flexbox (`layout_flex.cpp`) implements `display:flex`/`inline-flex`,
   `flex-direction`, `flex-wrap`, `justify-content`, `align-items`/`align-self`
   (including `baseline`), `align-content`, `order`, `margin: auto`,

@@ -15,7 +15,8 @@
  *
  * Ownership: firmware that handles AER itself says so with FIRMWARE_FIRST
  * in an HEST AER entry; then nothing here is read or written. A HEST that
- * cannot be walked counts the same way.
+ * cannot be walked counts the same way, and so does one that is listed but
+ * unusable or may sit behind an unreadable ACPI root entry.
  * GAP: _OSC is never evaluated (the AML interpreter has no CreateDWordField),
  * so control of AER is not formally requested -- revisit with hot-plug or
  * AER interrupts.

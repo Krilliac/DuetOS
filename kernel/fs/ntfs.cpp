@@ -1229,8 +1229,7 @@ bool FindVisitor(void* p, const DirEntry& e)
         return Err{ErrorCode::InvalidArgument};
     const u64 data_size = LoadLe64(rec + off + 0x30);
     const u64 init_size = LoadLe64(rec + off + 0x38);
-    const u64 real_size = (data_size != 0) ? data_size : init_size;
-    const u64 effective_init = (data_size != 0 && init_size < data_size) ? init_size : real_size;
+    const u64 effective_init = (init_size < data_size) ? init_size : data_size;
 
     u32 run_count = 0;
     u64 total_run_bytes = 0;
@@ -1239,7 +1238,7 @@ bool FindVisitor(void* p, const DirEntry& e)
 
     out->valid = true;
     out->resident = false;
-    out->size_bytes = real_size;
+    out->size_bytes = data_size;
     out->initialized_size = effective_init;
     out->run_count = run_count;
     out->first_lcn = (out->runs[0].lcn == kSparseLcn) ? 0 : out->runs[0].lcn;
@@ -1434,9 +1433,8 @@ bool FindVisitor(void* p, const DirEntry& e)
     if (run_count == 0)
         return Err{ErrorCode::Corrupt};
 
-    const u64 init_limit = (data.initialized_size != 0 && data.initialized_size < data.size_bytes)
-                               ? data.initialized_size
-                               : data.size_bytes;
+    // 0 is a real value here: a preallocated file nothing was written to.
+    const u64 init_limit = (data.initialized_size < data.size_bytes) ? data.initialized_size : data.size_bytes;
 
     u64 read_from_runs = 0;
     if (offset < init_limit)

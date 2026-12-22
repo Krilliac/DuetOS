@@ -39,7 +39,8 @@ using duetos::u64;
 using duetos::u8;
 
 std::string g_serial;
-std::string g_pipe; // bytes that reached the fake pipe
+u32 g_serial_without_window = 0; // guest writes that keep interrupts off throughout
+std::string g_pipe;              // bytes that reached the fake pipe
 duetos::core::CapSet g_caps{};
 u64 g_denials = 0;
 duetos::core::Cap g_last_denied = duetos::core::kCapNone;
@@ -70,6 +71,13 @@ void SerialWriteHex(u64 value)
     g_serial += "<hex>";
 }
 void SerialWriteN(const char* data, u64 len)
+{
+    ++g_serial_without_window;
+    g_serial.append(data, static_cast<std::size_t>(len));
+}
+// The entry that opens an interrupt window between slices (a Linux syscall
+// runs with IF=0); every guest write must use it.
+void SerialWriteFromTask(const char* data, u64 len)
 {
     g_serial.append(data, static_cast<std::size_t>(len));
 }
@@ -534,5 +542,6 @@ int main()
     TestNullProcessDenied();
     TestNonblockingPipeWriteNeverParks();
     TestSocketFdWriteNeedsNetCap();
+    EXPECT_EQ(g_serial_without_window, 0u);
     return duetos_host_test::finish_main("linux_tty_serial_cap_deep");
 }

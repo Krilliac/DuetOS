@@ -502,18 +502,13 @@ i64 DoWrite(u64 fd, const void* user_buf, u64 len)
     // battery is idle. See kernel/proc/ring3_smoke.cpp.
     PeCompatSmokeObserve(reinterpret_cast<const char*>(kbuf), to_copy);
 
-    // Drive COM1 with one SerialWriteN call — the per-port lock is
-    // held for the whole byte run, so no other thread (smoke ticker,
-    // klog sink, etc.) can interleave between bytes. The previous
-    // per-byte SerialWrite loop would release + re-acquire the lock
-    // 256 times for a 256-byte write, and under TCG slowness that
-    // window was wide enough for the smoke-ticker thread to insert
-    // its `[smoke] tick=...` line mid-write — splitting a single
-    // logical user line across two physical lines on the serial
-    // log, which signature-grep CI tests can't reassemble. Cost:
-    // ~2.2ms of IRQs-off at 115200 baud for a max-size 256-byte
-    // write; bounded and acceptable for v0.
-    arch::SerialWriteN(reinterpret_cast<const char*>(kbuf), to_copy);
+    // Drive COM1 with one call, not a per-byte loop: a line of up to 254
+    // characters then stays whole on the wire. With a lock hold per
+    // byte the smoke-ticker thread could insert its `[smoke] tick=...` line
+    // mid-write, splitting a user line that signature-grep CI tests can't
+    // reassemble. A longer write is sliced at newlines, with interrupts on
+    // between slices.
+    arch::SerialWriteFromTask(reinterpret_cast<const char*>(kbuf), to_copy);
     return static_cast<i64>(to_copy);
 }
 
@@ -4602,13 +4597,13 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
 
         arch::SerialWrite("[odbg] ");
-        arch::SerialWrite(kbuf);
-        // Append newline if the user string didn't end with one — a
-        // Win32 OutputDebugString call is one "event" so the serial
-        // log should show one line per call.
         u64 len = 0;
         while (len < kSyscallDebugPrintMax && kbuf[len] != '\0')
             ++len;
+        arch::SerialWriteFromTask(kbuf, len);
+        // Append newline if the user string didn't end with one — a
+        // Win32 OutputDebugString call is one "event" so the serial
+        // log should show one line per call.
         if (len == 0 || kbuf[len - 1] != '\n')
             arch::SerialWrite("\n");
 
@@ -4780,7 +4775,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         abuf[n] = '\0';
 
         arch::SerialWrite("[odbgw] ");
-        arch::SerialWrite(abuf);
+        arch::SerialWriteFromTask(abuf, n);
         if (n == 0 || abuf[n - 1] != '\n')
             arch::SerialWrite("\n");
 

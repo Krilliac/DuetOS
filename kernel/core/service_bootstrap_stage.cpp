@@ -1513,7 +1513,8 @@ ServiceBootstrapStageResultV1 ServiceBootstrapStageRestageV1(ServiceBootstrapSta
         return StageResult(ServiceBootstrapStageStatus::InvalidPointerRange);
     if (RangesOverlap(runtime, sizeof(*runtime), replacement, sizeof(*replacement)))
         return StageResult(ServiceBootstrapStageStatus::AliasedStorage);
-    if (!RuntimeStructureIsCanonical(*runtime, false))
+    if (!RuntimeStructureIsCanonical(*runtime, false) ||
+        ServiceObjectPackageAuditV1(&runtime->package).status != ServiceObjectPackageStatus::Ok)
     {
         return StageResult(runtime->state == ServiceBootstrapStageState::Ready
                                ? ServiceBootstrapStageStatus::CorruptRuntime
