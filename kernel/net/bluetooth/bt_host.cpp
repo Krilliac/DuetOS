@@ -30,6 +30,10 @@ constexpr const char* kSubsys = "net/bluetooth/host";
 // timeout is 30 s and the command timeout 2 s, so 250 ms is ample.
 constexpr u64 kHostTimerPeriodMs = 250u;
 constexpr u32 kNoGamepadSlot = 0xFFFFFFFFu;
+// Background scan: 30 ms of every 320 ms. A returning keyboard sends directed
+// adverts for 1.28 s, so it meets several windows.
+constexpr u16 kBackgroundScanInterval = 0x0200u;
+constexpr u16 kBackgroundScanWindow = 0x0030u;
 
 struct HostLink
 {
@@ -42,9 +46,21 @@ struct HostLink
     GattClientSession gatt;
 };
 
+enum class ScanMode : u8
+{
+    Off = 0,
+    Background, // passive, low duty: waits for bonded devices only
+    Explicit,   // asked for through BtHostStartScan
+};
+
 struct HostState
 {
     bool attached;
+    ScanMode scan_mode;              // valid while the manager is Scanning
+    bool explicit_scan;              // BtHostStartScan .. BtHostStopScan
+    bool explicit_active;            // its scan type
+    bool auto_attempt;               // the running connection attempt is automatic,
+    SmpAddress auto_bond;            // and is for this bond (SmpBond::peer)
     BtAutoConnectPolicy autoconnect; // bonded-HID reconnect only, never unknown advertisers
     bool have_local_addr;
     u8 local_addr[6];
@@ -62,6 +78,7 @@ constinit L2capMux g_mux{};
 constinit SmpBondStore g_smp_store{};
 constinit SspManager g_ssp{};
 constinit ScoManager g_sco{};
+constinit BtReconnectBackoff g_backoff{};
 constinit HostLink g_links[kLeMaxConnections] = {};
 constinit SmpHost g_smp_host{};
 
@@ -137,6 +154,57 @@ HostLink* LinkFor(u16 handle)
             return &g_links[i];
     }
     return nullptr;
+}
+
+// ---- Scanning and automatic reconnect ----------------------------------------
+
+const SmpBond* BondFor(const LeAddress& peer)
+{
+    return g_smp_store.Find(BtToSmpAddress(peer));
+}
+
+// Is there a trusted bond without a link that an advert could bring back?
+bool ReconnectWanted()
+{
+    if (!g_host.autoconnect.reconnect_bonded_hid || g_le.ConnectionCount() >= kLeMaxConnections)
+        return false;
+    const SmpBond* linked[kLeMaxConnections] = {};
+    for (u32 i = 0u; i < kLeMaxConnections; ++i)
+        linked[i] = g_links[i].live ? BondFor(g_links[i].peer) : nullptr;
+    for (u32 n = 0u; const SmpBond* b = g_smp_store.At(n); ++n)
+    {
+        bool connected = false;
+        for (const SmpBond* l : linked)
+            connected = connected || l == b;
+        if (!connected && BtBondTrustedForInput(b))
+            return true;
+    }
+    return false;
+}
+
+// Bring the scan in line with what the host needs now. Connecting stops the
+// scan, so this runs on every tick; a full command queue is retried that way.
+void UpdateScan()
+{
+    const LeManagerState state = g_le.State();
+    if (state == LeManagerState::Connecting || state == LeManagerState::Cancelling)
+        return;
+    const ScanMode have = (state == LeManagerState::Scanning) ? g_host.scan_mode : ScanMode::Off;
+    const ScanMode want = g_host.explicit_scan ? ScanMode::Explicit
+                          : ReconnectWanted()  ? ScanMode::Background
+                                               : ScanMode::Off;
+    if (want == have)
+        return;
+    bool started = false;
+    if (want == ScanMode::Off)
+        (void)g_le.StopScan();
+    else if (want == ScanMode::Explicit)
+        started = g_le.StartScan(g_host.explicit_active, 0x0060u, 0x0030u, /*filter_duplicates=*/true);
+    else // every advert counts: one that arrives during a back-off must not hide the next
+        started = g_le.StartScan(/*active=*/false, kBackgroundScanInterval, kBackgroundScanWindow,
+                                 /*filter_duplicates=*/false);
+    if (started)
+        g_host.scan_mode = want;
 }
 
 // ---- Logging helpers ---------------------------------------------------------
@@ -238,6 +306,8 @@ void SmpComplete(void*, u16 handle, u8 status, const SmpBond* bond)
         return;
     }
     KLOG_INFO_V(kSubsys, "LE link encrypted and trusted, handle", handle);
+    if (const SmpBond* stored = BondFor(l->peer); stored != nullptr)
+        g_backoff.Succeeded(stored->peer);
     if (l->gatt_started)
         return;
     l->gatt_started = true;
@@ -309,12 +379,20 @@ void OnAdv(void*, const LeScanResult& r)
         return;
     if (g_le.FindByPeer(r.addr) != nullptr || g_le.ConnectionCount() >= kLeMaxConnections)
         return;
+    const SmpBond* bond = BondFor(r.addr);
+    if (bond == nullptr || g_backoff.Blocked(bond->peer, NowMs()))
+        return;
     if (g_le.Connect(r.addr, LeDefaultConnParams(), kLeAutoConnectTimeoutMs))
+    {
+        g_host.auto_attempt = true;
+        g_host.auto_bond = bond->peer;
         KLOG_INFO(kSubsys, "connecting to HID advertiser");
+    }
 }
 
 void OnConnected(void*, const LeConnection& c)
 {
+    g_host.auto_attempt = false;
     HostLink* l = nullptr;
     for (u32 i = 0u; i < kLeMaxConnections; ++i)
     {
@@ -338,11 +416,7 @@ void OnConnected(void*, const LeConnection& c)
     local.type = 0u; // public: LE Create Connection uses the public address
     for (u32 i = 0u; i < 6u; ++i)
         local.addr[i] = g_host.local_addr[i];
-    SmpAddress peer{};
-    peer.type = static_cast<u8>(c.peer.type & 0x01u); // identity forms 2/3 -> public/random
-    for (u32 i = 0u; i < 6u; ++i)
-        peer.addr[i] = c.peer.addr[i];
-    l->smp.Init(c.handle, local, peer, SmpDefaultPolicy(), &g_smp_host, &g_smp_store);
+    l->smp.Init(c.handle, local, BtToSmpAddress(c.peer), SmpDefaultPolicy(), &g_smp_host, &g_smp_store);
     l->smp.Tick(NowMs()); // start the session's clock before its first PDU
     KLOG_INFO_V(kSubsys, "LE connected, handle", c.handle);
     if (!g_host.have_local_addr || !l->smp.StartSecurity())
@@ -355,6 +429,9 @@ void OnConnected(void*, const LeConnection& c)
 void OnConnectFailed(void*, u8 status)
 {
     KLOG_INFO_V(kSubsys, "LE connect failed, status", status);
+    if (g_host.auto_attempt)
+        g_backoff.Failed(g_host.auto_bond, NowMs());
+    g_host.auto_attempt = false;
 }
 
 void OnDisconnected(void*, u16 handle, u8 reason)
@@ -364,6 +441,11 @@ void OnDisconnected(void*, u16 handle, u8 reason)
     {
         if (l->gamepad_slot != kNoGamepadSlot)
             drivers::input::GamepadDisconnect(l->gamepad_slot);
+        // gatt_started: the link got as far as trusted and stayed so. If not,
+        // this may be someone else using a bonded address.
+        const SmpBond* bond = l->gatt_started ? nullptr : BondFor(l->peer);
+        if (bond != nullptr)
+            g_backoff.Failed(bond->peer, NowMs());
         l->live = false;
         l->gatt_started = false;
         l->gamepad_slot = kNoGamepadSlot;
@@ -539,6 +621,7 @@ void EventHook(void*, const u8* evt, u32 len)
     TrackClassicLink(evt, len);
     (void)g_ssp.HandleEvent(evt, len);
     (void)g_sco.HandleEvent(evt, len);
+    UpdateScan();
     g_cmd.Tick(now);
     Unlock();
 }
@@ -569,6 +652,7 @@ void HostTimerEntry(void*)
         if (g_host.attached)
         {
             TickSessions();
+            UpdateScan();
             g_cmd.Tick(NowMs());
         }
         Unlock();
@@ -601,6 +685,7 @@ bool BtHostAttach(const BtHciTransport& transport)
     g_cmd.Init(CmdTransportSend, CmdFailed, nullptr, kHciCmdTimeoutMs);
     g_acl.Init(AclTransportSend, nullptr);
     g_smp_store.Clear();
+    g_backoff.Clear();
     for (u32 i = 0u; i < kLeMaxConnections; ++i)
     {
         g_links[i].live = false;
@@ -685,13 +770,13 @@ bool BtHostAttach(const BtHciTransport& transport)
     ok = QueueCommand(nullptr, cmd, n) && ok;
     ok = g_le.ConfigureController() && ok;
     ok = g_ssp.ConfigureController() && ok;
-    ok = g_le.StartScan(/*active=*/true, 0x0060u, 0x0030u, /*filter_duplicates=*/true) && ok;
+    // No scan yet: the bond store is empty, so no advert could connect anything.
     const bool start_timer = !g_timer_started;
     g_timer_started = true;
     Unlock();
     if (start_timer && sched::SchedCreate(HostTimerEntry, nullptr, "bt-host-timer") == nullptr)
         KLOG_WARN(kSubsys, "timer task not started: SMP / HCI timeouts only advance on HCI traffic");
-    KLOG_INFO(kSubsys, ok ? "attached, scanning for HID devices" : "attached with command errors");
+    KLOG_INFO(kSubsys, ok ? "attached, waiting for `bt connect`" : "attached with command errors");
     return ok;
 }
 
@@ -730,7 +815,13 @@ void BtHostDetach(const BtHciTransport& transport)
 bool BtHostStartScan(bool active)
 {
     Lock();
-    const bool ok = g_host.attached && g_le.StartScan(active, 0x0060u, 0x0030u, true);
+    const bool ok = g_host.attached;
+    if (ok)
+    {
+        g_host.explicit_scan = true;
+        g_host.explicit_active = active;
+        UpdateScan();
+    }
     Unlock();
     return ok;
 }
@@ -738,7 +829,12 @@ bool BtHostStartScan(bool active)
 bool BtHostStopScan()
 {
     Lock();
-    const bool ok = g_host.attached && g_le.StopScan();
+    const bool ok = g_host.attached;
+    if (ok)
+    {
+        g_host.explicit_scan = false;
+        UpdateScan();
+    }
     Unlock();
     return ok;
 }
@@ -748,6 +844,8 @@ bool BtHostConnect(const LeAddress& peer)
     Lock();
     TickSessions(); // the attempt's deadline counts from now
     const bool ok = g_host.attached && g_le.Connect(peer, LeDefaultConnParams());
+    if (ok)
+        g_host.auto_attempt = false;
     Unlock();
     return ok;
 }
@@ -764,6 +862,8 @@ void BtHostSetAutoConnectHid(bool on)
 {
     Lock();
     g_host.autoconnect.reconnect_bonded_hid = on;
+    if (g_host.attached)
+        UpdateScan();
     Unlock();
 }
 

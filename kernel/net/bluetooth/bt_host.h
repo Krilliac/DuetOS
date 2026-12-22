@@ -70,8 +70,8 @@ struct BtHostStats
 };
 
 /// Attach `transport` (installs the RX sinks through it), configure the
-/// controller (event masks, SSP, SC host support, BD_ADDR read) and start
-/// active scanning. Idempotent for the same transport; a second, different
+/// controller (event masks, SSP, SC host support, BD_ADDR read). Scanning
+/// starts by itself once a trusted bond has no link. Idempotent for the same transport; a second, different
 /// transport is refused (false) while one is attached.
 bool BtHostAttach(const BtHciTransport& transport);
 /// Detach `transport` if it is the attached one: drop every link, reset
@@ -83,8 +83,9 @@ bool BtHostStartScan(bool active);
 bool BtHostStopScan();
 bool BtHostConnect(const LeAddress& peer);
 bool BtHostDisconnect(u16 handle);
-/// Automatic reconnect of bonded, trusted HID devices (default on). Never
-/// enables connecting to unknown advertisers.
+/// Automatic reconnect of bonded, trusted HID devices (default on): the host
+/// scans passively while one of them has no link. Never enables connecting to
+/// unknown advertisers.
 void BtHostSetAutoConnectHid(bool on);
 /// Numeric Comparison answer, or Just Works approval, for an LE link; for a
 /// classic ACL handle, the classic SSP Just Works approval.
