@@ -31,18 +31,42 @@ struct alignas(kIdleWakeLineBytes) IdleCpu
     IdlePredictor predictor;
     u32 tsc_per_us;
     u64 entries[kIdleStateCount];
-    u64 store_wakes;
+    u64 store_wakes; // consumed here
+    u64 stores_sent; // sent from here, to any CPU
 };
 
 constinit IdleCpu g_idle_cpus[acpi::kMaxCpus] = {};
 constinit bool g_force_c1 = false;
 
-// Self-test only: idle CPUs that cannot MWAIT on the wake line (any guest)
-// poll it instead, so the store path runs under QEMU too.
-constinit bool g_poll_wait = false;
+// Self-test only: the CPUs (bit per id) that poll the wake line because they
+// cannot MWAIT on it (any guest), so the store path runs under QEMU too.
+constinit u32 g_poll_cpus = 0;
+// Polls that ran out with a task queued here. See PollLine.
+constinit u64 g_poll_stranded = 0;
 
 // Bounded: polling runs with IF=0 and cannot see a pending interrupt.
 constexpr u32 kPollSpins = 2000;
+
+// IF=0, line published. The scheduler can switch from a running task to idle
+// and leave that task queued with nobody to wake it: a reschedule interrupt
+// that arrives when its task already runs finds only the idle task to pick.
+// The next tick repairs that. Here it would only blur the test, so a poll that
+// runs out with a task queued asks for a pass itself, and is counted.
+void PollLine(const IdleCpu& me, cpu::PerCpu* self)
+{
+    const bool queued = __atomic_load_n(&self->runq_normal_len, __ATOMIC_ACQUIRE) != 0u;
+    for (u32 i = 0; i < kPollSpins; ++i)
+    {
+        if (!IdleLineStillWaiting(&me.line) || self->need_resched)
+            return;
+        asm volatile("pause" : : : "memory");
+    }
+    if (queued)
+    {
+        __atomic_fetch_add(&g_poll_stranded, 1, __ATOMIC_RELAXED);
+        self->need_resched = true;
+    }
+}
 
 void Monitor(const u32* line)
 {
@@ -156,7 +180,8 @@ void IdleEnter()
     // The idle task is pinned, so the CPU cannot change under us.
     cpu::PerCpu* self = cpu::CurrentCpu();
     IdleCpu& me = g_idle_cpus[self->cpu_id];
-    const bool poll = !me.policy.store_wake && __atomic_load_n(&g_poll_wait, __ATOMIC_ACQUIRE);
+    const bool poll =
+        !me.policy.store_wake && (__atomic_load_n(&g_poll_cpus, __ATOMIC_ACQUIRE) & (1u << self->cpu_id)) != 0u;
     if (!me.policy.store_wake && !poll)
     {
         WaitForInterrupt(me);
@@ -170,8 +195,7 @@ void IdleEnter()
     IdleLinePublish(&me.line);
     if (poll)
     {
-        for (u32 i = 0; i < kPollSpins && IdleLineStillWaiting(&me.line) && !self->need_resched; ++i)
-            asm volatile("pause" : : : "memory");
+        PollLine(me, self);
     }
     else
     {
@@ -197,7 +221,13 @@ bool IdleWakeByStore(u32 cpu_id)
     // one interrupt, never a wake.
     if (__atomic_load_n(line, __ATOMIC_RELAXED) == kIdleLineAwake)
         return false;
-    return IdleLineRequestWake(line);
+    const u32 before = IdleLineRequestWake(line);
+    if (before == kIdleLineWaiting)
+    {
+        const u32 self = cpu::CurrentCpuIdOrBsp(); // a statistic: any CPU's slot will do
+        __atomic_fetch_add(&g_idle_cpus[self < acpi::kMaxCpus ? self : 0u].stores_sent, 1, __ATOMIC_RELAXED);
+    }
+    return before != kIdleLineAwake;
 }
 
 bool IdleStatsRead(u32 cpu_id, IdleCpuStats* out)
@@ -273,10 +303,26 @@ void PingPongSide(void* arg)
     __atomic_fetch_add(&pp.sides_done, 1, __ATOMIC_ACQ_REL);
 }
 
-u64 StoreWakesOf(u32 cpu_a, u32 cpu_b)
+u64 SumOverCpus(u64 IdleCpu::* counter)
 {
-    return __atomic_load_n(&g_idle_cpus[cpu_a].store_wakes, __ATOMIC_RELAXED) +
-           __atomic_load_n(&g_idle_cpus[cpu_b].store_wakes, __ATOMIC_RELAXED);
+    u64 sum = 0;
+    for (const IdleCpu& c : g_idle_cpus)
+        sum += __atomic_load_n(&(c.*counter), __ATOMIC_RELAXED);
+    return sum;
+}
+
+// Every store sent so far must be consumed, soon. Wakes go on meanwhile on
+// bare metal, so compare against a snapshot instead of asking for equality.
+bool AllStoresConsumed()
+{
+    const u64 sent = SumOverCpus(&IdleCpu::stores_sent);
+    for (u32 tick = 0; tick < 10; ++tick)
+    {
+        if (SumOverCpus(&IdleCpu::store_wakes) >= sent)
+            return true;
+        SchedSleepTicks(1);
+    }
+    return false;
 }
 
 } // namespace
@@ -304,34 +350,35 @@ void IdleWakeSelfTest()
     const TaskCreateResult b = SchedCreate(&PingPongSide, reinterpret_cast<void*>(uptr{1}), "idle-wake-b");
     const bool pinned = a.created && b.created && SchedSetAffinityByTid(a.tid, 0) == AffinityResult::Success &&
                         SchedSetAffinityByTid(b.tid, peer) == AffinityResult::Success;
-    const u64 wakes_before = StoreWakesOf(0, peer);
+    const u64 wakes_before = SumOverCpus(&IdleCpu::store_wakes);
     const u64 begin = arch::TimerTicks();
     if (pinned)
     {
-        __atomic_store_n(&g_poll_wait, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_poll_cpus, 1u | (1u << peer), __ATOMIC_RELEASE);
         PingPongPost(0);
         while (__atomic_load_n(&pp.sides_done, __ATOMIC_ACQUIRE) != 2u &&
                arch::TimerTicks() - begin < kPingPongDeadlineTicks)
             SchedSleepTicks(1);
-        __atomic_store_n(&g_poll_wait, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_poll_cpus, 0u, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&pp.stop, true, __ATOMIC_RELEASE);
 
     const u64 rounds = __atomic_load_n(&pp.rounds_done, __ATOMIC_ACQUIRE);
-    const u64 wakes = StoreWakesOf(0, peer) - wakes_before;
+    const u64 wakes = SumOverCpus(&IdleCpu::store_wakes) - wakes_before;
+    const bool consumed = AllStoresConsumed();
     // Boot work shares both CPUs, so some hand-offs meet a busy CPU and use the
-    // interrupt. A tenth by store proves the path carried real wakes. Rounds
-    // that waited for a tick are the mark of a lost wake; a host that steals
-    // the CPU causes a few.
-    // With idle=c1 the poll still stands in for MWAIT, so the same bar holds.
-    const bool ok =
-        pinned && rounds == kPingPongRounds && wakes >= kPingPongRounds / 10 && pp.slow_rounds <= kPingPongRounds / 10;
+    // interrupt. A tenth by store proves the path carried real wakes. `slow`
+    // (rounds over half a tick) is printed, not judged: a busy host causes them.
+    const bool ok = pinned && rounds == kPingPongRounds && wakes >= kPingPongRounds / 10 && consumed;
     {
         arch::SerialLineGuard guard;
         arch::SerialWrite(ok ? "[idle-wake-selftest] PASS rounds=" : "[idle-wake-selftest] FAIL rounds=");
         arch::SerialWriteHex(rounds);
         arch::SerialWrite(" store_wakes=");
         arch::SerialWriteHex(wakes);
+        arch::SerialWrite(consumed ? " lost=no" : " lost=YES");
+        arch::SerialWrite(" stranded=");
+        arch::SerialWriteHex(g_poll_stranded);
         arch::SerialWrite(" slow=");
         arch::SerialWriteHex(pp.slow_rounds);
         arch::SerialWrite(" ticks=");

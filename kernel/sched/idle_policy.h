@@ -186,16 +186,17 @@ inline bool IdleLineRetire(u32* line)
     return __atomic_exchange_n(line, kIdleLineAwake, __ATOMIC_SEQ_CST) == kIdleLineWakeRequested;
 }
 
-/// Waker, any CPU, after its work is visible under the scheduler lock. True
-/// when the target will notice without an interrupt: it is waiting and this
-/// store ends the MWAIT, or an earlier waker's store has not been consumed yet
-/// (the scheduler pass that follows takes the lock and sees this work too).
-inline bool IdleLineRequestWake(u32* line)
+/// Waker, any CPU, after its work is visible under the scheduler lock. Returns
+/// what the line said before; anything but kIdleLineAwake (0) means the target
+/// will notice without an interrupt. kIdleLineWaiting: this store ends its
+/// MWAIT. kIdleLineWakeRequested: an earlier store has not been consumed yet,
+/// and the scheduler pass that follows it takes the lock and sees this work too.
+inline u32 IdleLineRequestWake(u32* line)
 {
     u32 expected = kIdleLineWaiting;
-    return __atomic_compare_exchange_n(line, &expected, kIdleLineWakeRequested, false, __ATOMIC_SEQ_CST,
-                                       __ATOMIC_SEQ_CST) ||
-           expected == kIdleLineWakeRequested;
+    (void)__atomic_compare_exchange_n(line, &expected, kIdleLineWakeRequested, false, __ATOMIC_SEQ_CST,
+                                      __ATOMIC_SEQ_CST);
+    return expected;
 }
 
 } // namespace duetos::sched

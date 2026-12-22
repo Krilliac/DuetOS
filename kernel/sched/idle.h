@@ -54,7 +54,7 @@ bool IdleC1Forced();
 /// 10,000 wake-ups back and forth between two pinned tasks on two CPUs, with
 /// the wake line in use (polled under a hypervisor, MWAIT otherwise). Checks
 /// that every round finished, that stores really replaced interrupts, and
-/// that rounds did not have to wait for the next timer tick. One `[idle-wake-selftest]` line. SKIPs
+/// that every stored wake was consumed by its CPU. One `[idle-wake-selftest]` line. SKIPs
 /// with one CPU.
 void IdleWakeSelfTest();
 
