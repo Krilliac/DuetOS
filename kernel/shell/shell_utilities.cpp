@@ -31,6 +31,8 @@
 
 #include "shell/shell_internal.h"
 
+#include "accessibility/a11y_compositor.h"
+#include "accessibility/speech_output.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/cpu_info.h"
 #include "arch/x86_64/rtc.h"
@@ -43,6 +45,7 @@
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
+#include "i18n/live_ui_hooks.h"
 #include "log/klog.h"
 #include "log/klog_persist.h"
 #include "mm/frame_allocator.h"
@@ -885,6 +888,70 @@ void CmdBeep(u32 argc, char** argv)
     ConsoleWrite(" Hz for ");
     WriteU64Dec(ms);
     ConsoleWriteln(" ms");
+}
+
+/// The narrator without the Settings window: on / off, how fast and how loud
+/// it speaks, and a sentence to hear the result.
+void CmdNarrator(u32 argc, char** argv)
+{
+    namespace speech = duetos::accessibility::speech;
+    const char* sub = argc >= 2 ? argv[1] : "";
+    u16 value = 0;
+    bool usage = false;
+    if (StrEq(sub, "on"))
+    {
+        // Same two switches as the Settings toggle: the utterance queue and
+        // the narrator's output.
+        duetos::accessibility::GlobalA11yCompositor().SetScreenReaderEnabled(true);
+        duetos::i18n::UiSetNarratorOutputEnabled(true);
+    }
+    else if (StrEq(sub, "off"))
+    {
+        duetos::i18n::UiSetNarratorOutputEnabled(false);
+    }
+    else if (StrEq(sub, "test"))
+    {
+        if (!duetos::i18n::UiNarratorOutputEnabled())
+        {
+            ConsoleWriteln("NARRATOR: OFF (TURN IT ON WITH: narrator on)");
+            return;
+        }
+        (void)duetos::accessibility::GlobalA11yCompositor().Announce("This is the DuetOS narrator, version 1.",
+                                                                     duetos::accessibility::LivePoliteness::Polite);
+        (void)duetos::i18n::UiDrainNarrationsToCue(true);
+    }
+    else if (StrEq(sub, "rate") && argc >= 3 && ParseU16Decimal(argv[2], &value))
+    {
+        usage = value < speech::kSpeechRateMinPct || value > speech::kSpeechRateMaxPct;
+        if (!usage)
+        {
+            speech::SpeechSetRate(value);
+        }
+    }
+    else if (StrEq(sub, "volume") && argc >= 3 && ParseU16Decimal(argv[2], &value))
+    {
+        usage = value > 100u;
+        if (!usage)
+        {
+            speech::SpeechSetVolume(value);
+        }
+    }
+    else
+    {
+        usage = argc >= 2;
+    }
+    if (usage)
+    {
+        ConsoleWriteln("USAGE: narrator [on|off|test|rate 50..300|volume 0..100]");
+        return;
+    }
+    ConsoleWrite("NARRATOR: ");
+    ConsoleWrite(duetos::i18n::UiNarratorOutputEnabled() ? "ON" : "OFF");
+    ConsoleWrite("  RATE ");
+    WriteU64Dec(speech::SpeechRate());
+    ConsoleWrite("%  VOLUME ");
+    WriteU64Dec(speech::SpeechVolume());
+    ConsoleWriteln("%");
 }
 
 void CmdSeq(u32 argc, char** argv)

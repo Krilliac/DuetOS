@@ -1,6 +1,7 @@
 #include "core/session_restore.h"
 
 #include "accessibility/a11y_compositor.h"
+#include "accessibility/speech_output.h"
 #include "apps/calculator.h"
 #include "apps/imageview.h"
 #include "apps/settings.h"
@@ -412,6 +413,12 @@ void FormatPayload(char* dst, u64 cap, u64* len_out)
     // is on by default and is not a user setting.
     AppendU32(dst, &pos, cap, i18n::UiNarratorOutputEnabled() ? 1u : 0u);
     Append(dst, &pos, cap, "\n");
+    Append(dst, &pos, cap, "a11y.speech_rate=");
+    AppendU32(dst, &pos, cap, accessibility::speech::SpeechRate());
+    Append(dst, &pos, cap, "\n");
+    Append(dst, &pos, cap, "a11y.speech_volume=");
+    AppendU32(dst, &pos, cap, accessibility::speech::SpeechVolume());
+    Append(dst, &pos, cap, "\n");
     Append(dst, &pos, cap, "a11y.osk=");
     AppendU32(dst, &pos, cap, v::OskIsVisible() ? 1u : 0u);
     Append(dst, &pos, cap, "\n");
@@ -608,6 +615,25 @@ bool ApplyOne(const char* key, const char* val)
         }
         return true;
     }
+    if (StrEqual(key, "a11y.speech_rate"))
+    {
+        u32 num = 0;
+        if (ParseU32(val, static_cast<u32>(StrLen(val)), &num) && num >= accessibility::speech::kSpeechRateMinPct &&
+            num <= accessibility::speech::kSpeechRateMaxPct)
+        {
+            accessibility::speech::SpeechSetRate(num);
+        }
+        return true;
+    }
+    if (StrEqual(key, "a11y.speech_volume"))
+    {
+        u32 num = 0;
+        if (ParseU32(val, static_cast<u32>(StrLen(val)), &num) && num <= 100u)
+        {
+            accessibility::speech::SpeechSetVolume(num);
+        }
+        return true;
+    }
     if (StrEqual(key, "a11y.osk"))
     {
         // Show only. Hidden is the boot default, and OskHide drops a
@@ -775,6 +801,8 @@ bool I18nA11yKnobSelfCheck()
         const auto saved_ime = ime.GetSessionImeMode(0u);
         const bool saved_sr = i18n::UiNarratorOutputEnabled();
         const bool saved_sr_queue = a11y.IsScreenReaderEnabled();
+        const u32 saved_rate = accessibility::speech::SpeechRate();
+        const u32 saved_volume = accessibility::speech::SpeechVolume();
         const bool saved_osk = v::OskIsVisible();
         const bool saved_mag = v::MagnifierIsActive();
 
@@ -794,6 +822,12 @@ bool I18nA11yKnobSelfCheck()
         // Turning the narrator on also turns the utterance queue on.
         ok = ok && (saved_sr || a11y.IsScreenReaderEnabled());
 
+        // Speech rate and volume: in range is applied, anything else ignored.
+        ok = ok && ApplyOne("a11y.speech_rate", "150") && accessibility::speech::SpeechRate() == 150u;
+        ok = ok && ApplyOne("a11y.speech_rate", "5000") && accessibility::speech::SpeechRate() == 150u;
+        ok = ok && ApplyOne("a11y.speech_volume", "70") && accessibility::speech::SpeechVolume() == 70u;
+        ok = ok && ApplyOne("a11y.speech_volume", "101") && accessibility::speech::SpeechVolume() == 70u;
+
         ok = ok && ApplyOne("a11y.osk", "1") && v::OskIsVisible();
         ok = ok && ApplyOne("a11y.osk", "0") && v::OskIsVisible(); // show only, never hides
         ok = ok && ApplyOne("a11y.magnifier", "1") && v::MagnifierIsActive();
@@ -812,6 +846,8 @@ bool I18nA11yKnobSelfCheck()
         want_line[wl] = '\0';
         ok = ok && PayloadHasLine(buf, len, want_line);
         ok = ok && PayloadHasLine(buf, len, saved_sr ? "a11y.screen_reader=0\n" : "a11y.screen_reader=1\n");
+        ok = ok && PayloadHasLine(buf, len, "a11y.speech_rate=150\n");
+        ok = ok && PayloadHasLine(buf, len, "a11y.speech_volume=70\n");
         ok = ok && PayloadHasLine(buf, len, "a11y.osk=1\n");
         ok = ok && PayloadHasLine(buf, len, "a11y.magnifier=1\n");
 
@@ -825,6 +861,8 @@ bool I18nA11yKnobSelfCheck()
             v::OskHide();
         }
         i18n::UiSetNarratorOutputEnabled(saved_sr);
+        accessibility::speech::SpeechSetRate(saved_rate);
+        accessibility::speech::SpeechSetVolume(saved_volume);
         a11y.SetScreenReaderEnabled(saved_sr_queue);
         (void)i18n::ApplySettingsLocaleSelection(0u, i18n::LocaleTag(saved_loc), false);
         if (!had_override)

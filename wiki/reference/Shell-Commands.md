@@ -531,6 +531,7 @@ All write-side FAT operations are admin-gated.
 | `slotinfo` | Print A/B boot-slot state (active, pending, tries) | Read-only, no gate |
 | `bootslot <sub>` | Administer the A/B kernel layout | `install <a\|b> <kernel-path>` stages a kernel into a slot and sets it pending; `rollback` restores the previous active slot; `force-fail` (test-only) zeroes the pending slot's tries and reboots to exercise rollback. State persists to `/boot/duetos-slot.cfg` (FAT32). State-changing subcommands gate on admin; bare `bootslot` prints usage |
 | `beep [hz [ms]]` | PC speaker tone | Default 1000 Hz, 200 ms |
+| `narrator [on\|off\|test\|rate N\|volume N]` | Screen reader speech and captions | Bare command prints the state. `rate` 50..300 percent, `volume` 0..100 (0 = captions only); both are saved with the session. `test` speaks a fixed sentence |
 | `sync` | Flush filesystem buffers | No-op in v0 (sync writes) |
 | `true` / `false` | No-op success / failure placeholders | |
 | `seq <N>` | Print 1..N (cap 200) | ^C aborts |

@@ -310,6 +310,8 @@ inline constexpr ShellCommandInfo kCommandSet[] = {
     {"shutdown", ShellHelpGroup::Runtime, "shutdown", "ACPI SOFT-OFF VIA _S5; HALT ON FALLBACK (ADMIN)", nullptr},
     {"poweroff", ShellHelpGroup::Runtime, "poweroff", "ALIAS OF SHUTDOWN", nullptr},
     {"beep", ShellHelpGroup::Devices, "beep [HZ [MS]]", "PC SPEAKER TONE (DEFAULT 1000 HZ, 200 MS)", nullptr},
+    {"narrator", ShellHelpGroup::Devices, "narrator [on|off|test|rate N|volume N]", "SCREEN READER SPEECH AND CAPTIONS",
+     "rate 50..300 (PERCENT)    volume 0..100 (0 = CAPTIONS ONLY)"},
     {"inspect", ShellHelpGroup::KDebug, "inspect syscalls|opcodes|arm ..", "RE / TRIAGE UMBRELLA -> SERIAL (ADMIN)",
      "inspect syscalls KERNEL|CAPS|PATH    inspect opcodes PATH\n"
      "inspect arm ON|OFF|STATUS\n"
