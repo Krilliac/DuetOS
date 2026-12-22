@@ -527,6 +527,8 @@ void TestBitwise()
     CHECK_JS("var o={n:6}; o.n&=3; o['n']<<=3; o.n;", "16");
     CHECK_JS("var h=5381; var s='hello'; for(var i=0;i<s.length;i++) h=((h<<5)+h+s.charCodeAt(i))|0; h;", "261238937");
     CHECK_JS(THROWS("Symbol('x')|0;"), "TypeError");
+    // An exponent of zero gives 1 for every base.
+    CHECK_JS("(NaN**0)+','+(NaN**-0)+','+Math.pow(NaN,0)+','+(Infinity**0)+','+(0**0)+','+(2**NaN);", "1,1,1,1,1,NaN");
 }
 
 void TestNullish()
@@ -589,6 +591,36 @@ void TestDecimals()
 {
     CHECK_JS(".5+','+0.5+','+0.1+','+0.25+','+(1/10)+','+(5/8)+','+1.5e-1;", "0.5,0.5,0.1,0.25,0.1,0.625,0.15");
     CHECK_JS("(.5===1/2)+','+(0.1===1/10)+','+(2.7===27/10)+','+(0.3===3/10);", "true,true,true,true");
+    // Up to nine fraction digits, also where the digits together need more than
+    // the 24 bits binary32 holds. strtof rounds correctly.
+    u32 literalsWrong = 0;
+    u32 seed = 12345;
+    for (u32 n = 0; n < 20000; ++n)
+    {
+        seed = seed * 1664525u + 1013904223u;
+        const u32 whole = (seed >> 8) % 100u;
+        seed = seed * 1664525u + 1013904223u;
+        const int digits = static_cast<int>(n % 9u) + 1;
+        u32 den = 1;
+        for (int k = 0; k < digits; ++k)
+            den *= 10u;
+        char text[24];
+        const int len = std::snprintf(text, sizeof(text), "%u.%0*u", whole, digits, seed % den);
+        bool isInt = false;
+        i64 iv = 0;
+        core::Sf32 fv{};
+        const bool ok = ParseNumberText(text, static_cast<u32>(len), isInt, iv, fv);
+        const float want = std::strtof(text, nullptr);
+        u32 wantBits = 0;
+        std::memcpy(&wantBits, &want, sizeof(wantBits));
+        if (!ok || (isInt ? static_cast<float>(iv) != want : fv.bits != wantBits))
+            ++literalsWrong;
+    }
+    if (literalsWrong != 0)
+    {
+        std::fprintf(stderr, "FAIL: %u of 20000 decimal literals differ from strtof\n", literalsWrong);
+        ++g_failures;
+    }
     u32 wrong = 0;
     for (u32 a = 1; a <= 300; ++a)
         for (u32 b = 1; b <= 300; ++b)
@@ -661,6 +693,39 @@ void TestCoreGlobals()
     CHECK_JS(THROWS("encodeURIComponent('\\ud800');"), "URIError");
     CHECK_JS("var e; try { decodeURI('%zz'); } catch (x) { e=x; } (e instanceof URIError)+','+(e instanceof Error);",
              "true,true");
+    CHECK_JS("var e=new URIError('m'); e.name+','+e.message+','+(e instanceof URIError)+','+(e instanceof Error);",
+             "URIError,m,true,true");
+    CHECK_JS("var e=URIError('m'); e.name+','+e.message+','+(e instanceof SyntaxError);", "URIError,m,false");
+
+    // A function's own properties: its statics, `name`, `length`, `prototype`.
+    CHECK_JS("Object.hasOwnProperty('keys')+','+Object.hasOwnProperty('assign')+','+String.hasOwnProperty('raw')+','+"
+             "Object.prototype.hasOwnProperty.call(String,'fromCharCode')+','+Object.hasOwn(Object,'assign')+','+"
+             "Object.hasOwn(Number,'isInteger')+','+Object.hasOwnProperty('nope');",
+             "true,true,true,true,true,true,false");
+    CHECK_JS("Array.hasOwnProperty('from')+','+Array.hasOwnProperty('isArray')+','+Date.hasOwnProperty('now')+','+"
+             "Symbol.hasOwnProperty('iterator')+','+Promise.hasOwnProperty('all')+','+Array.hasOwnProperty('now');",
+             "true,true,true,true,true,false");
+    CHECK_JS("function f(a){} f.x=1; var g=()=>1; ['x','name','length','prototype','call','toString','y']"
+             ".map(k=>+f.hasOwnProperty(k)).join('')+','+['name','length','prototype'].map(k=>+Object.hasOwn(g,k))."
+             "join('');",
+             "1111000,110");
+    CHECK_JS("class A{static s(){}} class B extends A{} var y=Symbol('y'); A[y]=1; A.hasOwnProperty('s')+','+"
+             "B.hasOwnProperty('s')+','+A.hasOwnProperty(y)+','+Object.hasOwn(B,y)+','+B.hasOwnProperty('%parent');",
+             "true,false,true,false,false");
+    CHECK_JS("(Object.valueOf()===Object)+','+(function(){}).propertyIsEnumerable('name')+','+"
+             "Object.propertyIsEnumerable('keys')+','+Object.isPrototypeOf({});",
+             "true,false,false,false");
+    CHECK_JS("class A{} class B extends A{} A.isPrototypeOf(B)+','+B.isPrototypeOf(A)+','+"
+             "Object.prototype.isPrototypeOf(A);",
+             "true,false,true");
+    CHECK_JS("[].hasOwnProperty('length')+','+Object.prototype.hasOwnProperty.call('ab','length')+','+"
+             "Object.prototype.hasOwnProperty.call('ab',1)+','+Object.hasOwn('\\u00e9',1)+','+(5).toFixed."
+             "hasOwnProperty('x');",
+             "true,true,true,false,false");
+    CHECK_JS(THROWS("Object.prototype.hasOwnProperty.call(null,'x');"), "TypeError");
+
+    // Each argument is converted once.
+    CHECK_JS("var n=0; var h=Math.hypot({valueOf(){n++; return n*1.5}}, 2); n+','+h;", "1,2.5");
 
     CHECK_JS("var a=[1,2,3,4,5]; var r=a.splice(-2); var q=a.splice(1,0,'x','y'); a.join()+'|'+r.join()+'|'+q.length;",
              "1,x,y,2,3|4,5|0");
@@ -700,6 +765,14 @@ void TestArgumentsAndSelfName()
              "o.m(1,2)+','+new C(1,2,3).n;",
              "2,3");
     CHECK_JS("function f(){return {arguments}.arguments.length} f(1,2);", "2");
+    // Not an Array: neither flattened nor written as a JSON array.
+    CHECK_JS("function f(){return [arguments].flat().length+','+[1].flatMap(()=>arguments).length} f(1,2,3);", "1,1");
+    CHECK_JS("function f(){return JSON.stringify(arguments)+JSON.stringify({a:arguments},['a','1'])} f(1,'b');",
+             "{\"0\":1,\"1\":\"b\"}{\"a\":{\"1\":\"b\"}}");
+    CHECK_JS("function f(){return JSON.stringify({a:1,b:2},arguments)} f('a');", "{\"a\":1,\"b\":2}");
+    CHECK_JS("function f(){return arguments.hasOwnProperty('length')+','+arguments.hasOwnProperty(1)+','+"
+             "arguments.hasOwnProperty(2)} f(1,2);",
+             "true,true,false");
     // Ordinary bindings of the same name win.
     CHECK_JS("function f(arguments){return arguments} f(7);", "7");
     CHECK_JS("function f(){var arguments; return arguments.length} f(1,2);", "2");
