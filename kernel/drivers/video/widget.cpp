@@ -6301,6 +6301,8 @@ constinit WindowTrialHold g_layout_hold[kMaxWindows] = {};
 constinit u32 g_layout_hold_fb_w = 0;
 constinit u32 g_layout_hold_fb_h = 0;
 constinit u8 g_layout_hold_active = 0;
+// Set by every relayout, taken by the mouse reader (DesktopRelayoutTakeHappened).
+constinit bool g_relayout_happened = false;
 
 WindowLayout WindowLayoutOf(const RegisteredWindow& w)
 {
@@ -6424,9 +6426,18 @@ void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
     }
     // A screen that shrank can leave the pointer outside it.
     CursorMove(0, 0);
+    // Rectangles latched before this point are for the old screen.
+    g_relayout_happened = true;
 }
 
 } // namespace
+
+bool DesktopRelayoutTakeHappened()
+{
+    const bool happened = g_relayout_happened;
+    g_relayout_happened = false;
+    return happened;
+}
 
 void DesktopLayoutHoldBegin()
 {

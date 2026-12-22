@@ -4491,6 +4491,18 @@ void MouseReaderTask(void*)
                 SerialWrite("[ui] stale resize cancelled\n");
             }
         }
+        // A resolution change laid the windows out again (the return of an
+        // unconfirmed mode can land in the middle of a drag). The rectangle
+        // a border resize latched at its press is for the old screen, and
+        // re-applying it put the window back off screen. Asked on every
+        // packet, so a resize that begins later is not ended by it.
+        if (duetos::drivers::video::DesktopRelayoutTakeHappened() && resize.active)
+        {
+            resize.active = false;
+            resize.window_identity = 0;
+            resize.edge = duetos::drivers::video::WindowResizeEdge::None;
+            SerialWrite("[ui] resize cancelled: the screen changed\n");
+        }
         if (sb_drag.active)
         {
             sb_drag.hwnd = duetos::drivers::video::WindowResolvePublicHandle(sb_drag.window_identity);

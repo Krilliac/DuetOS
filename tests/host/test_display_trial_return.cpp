@@ -256,6 +256,7 @@ WindowTrialHold g_layout_hold[kMaxWindows] = {};
 u32 g_layout_hold_fb_w = 0;
 u32 g_layout_hold_fb_h = 0;
 u8 g_layout_hold_active = 0;
+bool g_relayout_happened = false;
 
 bool WindowAnimateStepOne(RegisteredWindow&)
 {
@@ -402,6 +403,7 @@ namespace
 #include "dtr_relayout_for_geometry.inc"
 } // namespace
 #include "dtr_layout_hold_begin.inc"
+#include "dtr_relayout_take_happened.inc"
 #include "dtr_relayout_after_mode_change.inc"
 #include "dtr_desktop_set_resolution.inc"
 } // namespace duetos::drivers::video

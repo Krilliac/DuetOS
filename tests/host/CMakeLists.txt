@@ -11763,6 +11763,7 @@ host_kernel_function(display_trial_return drivers/video/widget.cpp "void WindowL
 host_kernel_function(display_trial_return drivers/video/widget.cpp "void DesktopLayoutHoldBegin" dtr_layout_hold_begin)
 host_kernel_function(display_trial_return drivers/video/widget.cpp "void DesktopLayoutHoldDrop" dtr_layout_hold_drop)
 host_kernel_function(display_trial_return drivers/video/widget.cpp "bool DesktopLayoutHoldActive" dtr_layout_hold_active)
+host_kernel_function(display_trial_return drivers/video/widget.cpp "bool DesktopRelayoutTakeHappened" dtr_relayout_take_happened)
 host_kernel_function(display_trial_return drivers/video/widget.cpp "void DesktopRelayoutAfterModeChange" dtr_relayout_after_mode_change)
 host_kernel_function(display_trial_return drivers/video/widget.cpp "gpu::DisplaySetModeResult DesktopSetResolution" dtr_desktop_set_resolution)
 host_kernel_function(display_trial_return drivers/video/menu.cpp "void MenuClose" dtr_menu_close)

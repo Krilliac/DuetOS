@@ -1476,6 +1476,12 @@ gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_
 /// outside a compose pass. No allocation.
 void DesktopRelayoutAfterModeChange(u32 old_fb_w, u32 old_fb_h);
 
+/// True once after each relayout (and clears the note). The mouse reader asks
+/// on every packet: a border resize re-applies the rectangle it latched at
+/// its press, and after a relayout that rectangle belongs to the old screen,
+/// so the resize ends. Caller holds CompositorLock.
+bool DesktopRelayoutTakeHappened();
+
 /// A resolution is about to go on trial (Settings > Display: 10 s to confirm,
 /// then the old mode comes back). Remembers every window's rectangle and
 /// restore bounds for the live geometry. While the hold is active:
