@@ -44,6 +44,7 @@
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
 
+#include "drivers/storage/block.h"
 #include "fs/fat32.h"
 #include "fs/io_uring.h"
 #include "fs/page_cache_identity.h"
@@ -3024,8 +3025,13 @@ i64 DoOpenByHandleAt(u64 mount_fd, u64 user_handle, u64 flags)
     {
         const HandleWalkDir cur = queue[q_head++];
         u32 n = 0;
-        if (!fs::fat32::Fat32ListDirByClusterChecked(v, cur.cluster, entries, 32, &n))
-            return kEIO;
+        {
+            // A cluster number means nothing on a disk that took the slot since.
+            const fs::fat32::Fat32PinnedVolumeGuard pin(v, ::duetos::drivers::storage::kBlockHandleInvalid, 0u,
+                                                        root.mount_incarnation);
+            if (!pin.Valid() || !fs::fat32::Fat32ListDirByClusterChecked(v, cur.cluster, entries, 32, &n))
+                return kEIO;
+        }
         for (u32 i = 0; i < n; ++i)
         {
             char full[256];

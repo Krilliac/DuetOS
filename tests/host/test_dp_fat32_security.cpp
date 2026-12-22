@@ -320,8 +320,10 @@ bool ValidMountPoint(const char* p)
 {
     return p != nullptr && p[0] == '/';
 }
-MountId MountPinnedImpl(const char*, FsType, u32, u32, u64, bool)
+u64 g_mount_asked_for = 0; // incarnation the last mount was tied to
+MountId MountPinnedImpl(const char*, FsType, u32, u32, u64 expected_mount_incarnation, bool)
 {
+    g_mount_asked_for = expected_mount_incarnation;
     return kInvalidMountId;
 }
 } // namespace
@@ -825,6 +827,8 @@ void TestFailedForeignMountFreesItsSlot()
     EXPECT_TRUE(Fat32MountForeignReadOnly(h, &idx));
     EXPECT_EQ(duetos::fs::VfsMountForeignFat32ReadOnly("/mnt/x", h), duetos::fs::kInvalidMountId);
     EXPECT_TRUE(Fat32Volume(idx) != nullptr); // same disk: the volume was not this call's
+    EXPECT_TRUE(duetos::fs::g_mount_asked_for != 0u);
+    EXPECT_EQ(duetos::fs::g_mount_asked_for, Fat32VolumeMountIncarnation(Fat32Volume(idx)));
 
     // Another disk on the same handle. Its volume belongs to the failed call.
     g_disks[h].generation += 2u;

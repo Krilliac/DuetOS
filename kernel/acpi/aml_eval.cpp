@@ -1998,6 +1998,8 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
             }
             u64 d = 0;
             ReadIntArg(p, len, pos, st, d);
+            if (st.arena.stopped)
+                return false; // `d` may come from an operand that was never evaluated
             const u64 max_d = (ext == 0x21) ? (~0ULL / 1000ULL) : (~0ULL / 1000000ULL);
             const u64 ns = (d > max_d) ? ~0ULL : (ext == 0x21 ? d * 1000ULL : d * 1000000ULL);
             const u64 capped_ns = ns > 5'000'000'000ULL ? 5'000'000'000ULL : ns;
@@ -2269,8 +2271,8 @@ bool EvalComputedRegionBoundsCore(const u8* expr_bytes, u32 expr_len, const char
     if (!EvalTermArg(expr_bytes, expr_len, pos, st, off_v))
         return false;
     AmlValue len_v{};
-    if (!EvalTermArg(expr_bytes, expr_len, pos, st, len_v))
-        return false;
+    if (!EvalTermArg(expr_bytes, expr_len, pos, st, len_v) || arena.stopped)
+        return false; // stopped: a bound may come from an operand that was never evaluated
     if ((off_v.type != AmlType::Integer && off_v.type != AmlType::Buffer) ||
         (len_v.type != AmlType::Integer && len_v.type != AmlType::Buffer))
         return false;

@@ -302,6 +302,17 @@ void ListInShell()
     EXPECT_STREQ(Find(), "FIND: DISK REPLACED OR READ ERROR: /disk/0\n");
     EXPECT_EQ(g_exit, 1);
     g_read_error = false;
+
+    // The volume left its slot and nothing took it.
+    g_exit = 0;
+    n.fat32_volume_idx = 1;
+    EXPECT_STREQ(Ls(n), "LS: FAT32 NOT MOUNTED\n");
+    EXPECT_EQ(g_exit, 1);
+    g_exit = 0;
+    g_console.clear();
+    core::shell::internal::FindFat32Mount(nullptr, 5, "/disk/0", "X");
+    EXPECT_STREQ(g_console.c_str(), "FIND: FAT32 NOT MOUNTED: /disk/0\n");
+    EXPECT_EQ(g_exit, 1);
 }
 } // namespace
 

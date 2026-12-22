@@ -487,6 +487,7 @@ void VfsLsDir(const duetos::fs::VfsNode& n)
         const fat::Volume* v = fat::Fat32Volume(n.fat32_volume_idx);
         if (v == nullptr)
         {
+            ShellSetExit(1);
             ConsoleWriteln("LS: FAT32 NOT MOUNTED");
             return;
         }
@@ -702,9 +703,12 @@ void FindFat32Mount(const duetos::fs::fat32::Volume* v, duetos::u64 incarnation,
     }
     path[len] = '\0';
     duetos::fs::fat32::DirEntry root{}; // copied under the volume lock; the listing checks its mount
-    if (!duetos::fs::fat32::Fat32LookupPath(v, "/", &root))
+    if (v == nullptr || !duetos::fs::fat32::Fat32LookupPath(v, "/", &root))
     {
-        return; // unmounted since the caller looked
+        ShellSetExit(1);
+        ConsoleWrite("FIND: FAT32 NOT MOUNTED: ");
+        ConsoleWriteln(path);
+        return;
     }
     FindFat32Dir(v, incarnation, root.first_cluster, path, len, needle, 0);
 }
@@ -1095,14 +1099,10 @@ void CmdFind(u32 argc, char** argv)
             if (e.fs_type == duetos::fs::FsType::Fat32)
             {
                 const auto* v = duetos::fs::fat32::Fat32Volume(e.block_handle);
-                if (v != nullptr)
-                {
-                    FindFat32Mount(v,
-                                   e.expected_mount_incarnation != 0u
-                                       ? e.expected_mount_incarnation
-                                       : duetos::fs::fat32::Fat32VolumeMountIncarnation(v),
-                                   e.mount_point, nd);
-                }
+                FindFat32Mount(v,
+                               e.expected_mount_incarnation != 0u ? e.expected_mount_incarnation
+                                                                  : duetos::fs::fat32::Fat32VolumeMountIncarnation(v),
+                               e.mount_point, nd);
             }
             else if (e.fs_type == duetos::fs::FsType::DuetFs)
             {

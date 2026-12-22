@@ -42,6 +42,7 @@ std::map<std::string, Object> g_objects;
 u64 g_counter_reads = 0;
 u64 g_counter_writes = 0;
 constexpr u64 kRunawayReads = 3'000'000;
+Bytes g_region_bounds; // offset and length of the region behind \\CMPF
 
 void Define(const char* path, AmlObjectKind kind, Bytes body)
 {
@@ -130,6 +131,15 @@ const AmlRegionInfo* AmlRegionFind(const char* path)
         r.length = 256;
         return r;
     }();
+    static AmlRegionInfo computed = []
+    {
+        AmlRegionInfo r = region;
+        std::snprintf(r.path, sizeof(r.path), "\\COMP");
+        r.computed = 1; // its bounds are g_region_bounds
+        return r;
+    }();
+    if (std::strcmp(path, computed.path) == 0)
+        return &computed;
     return std::strcmp(path, region.path) == 0 ? &region : nullptr;
 }
 const AmlFieldInfo* AmlFieldFind(const char* path)
@@ -143,6 +153,15 @@ const AmlFieldInfo* AmlFieldFind(const char* path)
         f.access_bytes = 1;
         return f;
     }();
+    static AmlFieldInfo in_computed = []
+    {
+        AmlFieldInfo f = field;
+        std::snprintf(f.path, sizeof(f.path), "\\CMPF");
+        std::snprintf(f.region, sizeof(f.region), "\\COMP");
+        return f;
+    }();
+    if (std::strcmp(path, in_computed.path) == 0)
+        return &in_computed;
     return std::strcmp(path, field.path) == 0 ? &field : nullptr;
 }
 bool AmlMethodBody(const AmlNamespaceEntry* e, const u8** body, u32* len, u8* argc)
@@ -435,6 +454,25 @@ void TestStoppedOperandHasNoEffect()
     EXPECT_EQ(g_acpi_notify_ring.enqueued, 0u);
     EXPECT_TRUE(AmlEvaluate("\\KEEP", nullptr, 0, &g_out).has_value());
     EXPECT_EQ(g_out.integer, 7u);
+
+    // Nor a region whose length comes from such an operand: length 0x10 + Release(\\SPIN).
+    g_region_bounds = Bytes{0x0A, 0x10, 0x72, 0x0A, 0x10} + release + Bytes{0x00};
+    AmlSetHostRegionExprHook(
+        [](void*, const AmlRegionInfo*, const u8** expr, u32* len)
+        {
+            *expr = g_region_bounds.data();
+            *len = static_cast<u32>(g_region_bounds.size());
+            return true;
+        },
+        nullptr);
+    const u64 reads = g_counter_reads;
+    for (const Bytes& program : {Bytes{0x70, 0x01} + Name("CMPF"), Bytes{0x70} + Name("CMPF") + Bytes{0x60}})
+    {
+        Define("\\LAST", AmlObjectKind::Method, program);
+        EXPECT_FALSE(AmlEvaluate("\\LAST", nullptr, 0, &g_out).has_value());
+    }
+    EXPECT_EQ(g_counter_writes, 0u);
+    EXPECT_EQ(g_counter_reads, reads);
 
     // The same three do have an effect when nothing stopped the evaluation.
     Define("\\SPIN", AmlObjectKind::Method, {0xA4, 0x01});

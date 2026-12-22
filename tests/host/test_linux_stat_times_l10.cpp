@@ -27,6 +27,7 @@
 
 #include "host_test_helper.h"
 
+#include "drivers/storage/block.h"
 #include "fs/fat32.h"
 #include "fs/file_times.h"
 #include "fs/vfs.h"
@@ -173,9 +174,19 @@ bool Fat32LookupPath(const Volume* v, const char* path, DirEntry* out)
         *out = {};
         out->attributes = 0x10;
         out->first_cluster = 2;
+        out->mount_incarnation = 1;
         return true;
     }
     return false;
+}
+Fat32PinnedVolumeGuard::Fat32PinnedVolumeGuard(const Volume* v, u32, u32, u64 expected_incarnation)
+    : m_slot(0), m_owns(false), m_valid(v == &g_fat_vol && expected_incarnation == 1u)
+{
+}
+Fat32PinnedVolumeGuard::~Fat32PinnedVolumeGuard()
+{
+    (void)m_slot;
+    (void)m_owns;
 }
 bool Fat32ListDirByClusterChecked(const Volume* v, u32 cluster, DirEntry* out, u32 cap, u32* count_out)
 {

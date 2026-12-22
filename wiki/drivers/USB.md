@@ -175,7 +175,8 @@
   enumerated `Ep0GivenUp` stops asking it after 3 unanswered transfers, or 1 for
   a hub, because every one costs a full busy-wait with the xHCI life lock held;
   refused requests do not count, and a hub that answers its hub descriptor
-  starts from zero. GAP: no `CLEAR_TT_BUFFER` for a full- or low-speed device behind a high-speed hub. Host tests: `test_xhci_ep0_robust`,
+  starts from zero. GAP: no `CLEAR_TT_BUFFER` for a full- or low-speed device
+  behind a high-speed hub. Host tests: `test_xhci_ep0_robust`,
   `test_xhci_keyboard_ep0`.
 - **Configuring an endpoint needs the input context
   (`InputContextScope`, `xhci_xfer.cpp`).** Every device has one input-context

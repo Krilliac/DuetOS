@@ -312,8 +312,10 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
     for (u32 i = 1; i < fat32::kMaxVolumes; ++i)
     {
         const fat32::Volume* existing = fat32::Fat32Volume(i);
-        if (existing != nullptr && existing->block_handle == block_handle &&
-            existing->block_generation == live_generation && existing->read_only)
+        if (existing != nullptr &&
+            fat32::Fat32VolumeMatchesIdentity(existing, block_handle, live_generation,
+                                              fat32::Fat32VolumeMountIncarnation(existing)) &&
+            fat32::Fat32VolumeIsReadOnly(existing))
         {
             already_mounted_ro = true;
             break;
@@ -333,8 +335,15 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
         }
         return kInvalidMountId;
     }
-    const MountId id = MountPinnedImpl(mount_point, FsType::Fat32, vol_idx, /*expected_block_gen=*/0u,
-                                       /*expected_mount_incarnation=*/0u, /*force_read_only=*/true);
+    // A probe on another CPU may already have given the slot to another disk.
+    const fat32::Volume* const mounted = fat32::Fat32Volume(vol_idx);
+    const u64 incarnation = fat32::Fat32VolumeMountIncarnation(mounted);
+    if (!fat32::Fat32VolumeMatchesIdentity(mounted, block_handle, /*expected_block_gen=*/0u, incarnation))
+    {
+        return kInvalidMountId;
+    }
+    const MountId id = MountPinnedImpl(mount_point, FsType::Fat32, vol_idx, /*expected_block_gen=*/0u, incarnation,
+                                       /*force_read_only=*/true);
     if (id == kInvalidMountId)
     {
         if (!already_mounted_ro)

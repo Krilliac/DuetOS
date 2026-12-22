@@ -2290,6 +2290,7 @@ duetos_add_build_date(duetos-kernel-build-date
         "${DUETOS_KERNEL_LINKER_SCRIPT}"
         "${DUETOS_KERNEL_BLOB_GEN}"
         "${CMAKE_SOURCE_DIR}/tools/build/gen-symbols.sh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/util/symbols_stub.cpp"
 )
 target_link_libraries(duetos-kernel-build-date PRIVATE duetos-kernel-config)
 add_dependencies(duetos-kernel-build-date ${DUETOS_KERNEL_RUST_TARGET})
