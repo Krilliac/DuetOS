@@ -42,6 +42,12 @@ def main() -> int:
     require(sxs_load_pos < sxs_recurse_pos < sxs_rebind_pos, "side-by-side dependencies must load then cross-bind")
     require("proc->dll_image_count = first_new_image" in body, "failed side-by-side bind must hide tentative rows")
 
+    require(
+        re.search(r"staged == nullptr\)\s*\{[^}]*SetCurrentTaskWin32LastError", body) is not None,
+        "a failed side-by-side staging allocation must set a last error",
+    )
+    require("SxsLoadError(failure)" in body, "a found but unloadable side-by-side DLL must report why")
+
     base_start = syscall.index("case SYS_DLL_BASE_BY_NAME:")
     base_end = syscall.index("case SYS_MODULE_BASE_BY_VA:", base_start)
     module_end = syscall.index("case SYS_WAIT_ON_ADDRESS:", base_end)

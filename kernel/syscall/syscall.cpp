@@ -3628,7 +3628,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 break;
             }
             SocketLeaseInfo info{};
-            const auto pack_be = [](const ::duetos::net::Ipv4Address& a) -> u32 {
+            const auto pack_be = [](const ::duetos::net::Ipv4Address& a) -> u32
+            {
                 return (u32(a.octets[0])) | (u32(a.octets[1]) << 8) | (u32(a.octets[2]) << 16) |
                        (u32(a.octets[3]) << 24);
             };
@@ -5886,12 +5887,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
                         staged[i] = proc->dll_images[i];
                 }
                 u64 staged_count = first_new_image;
-                bool map_failed = false;
-                const ::duetos::loader::DllSet set{staged,
-                                                   &staged_count,
-                                                   Process::kDllImageCap,
-                                                   {proc->pe_image_base, proc->pe_image_size},
-                                                   &map_failed};
+                auto failure = ::duetos::loader::SxsLoadFailure::None;
+                const ::duetos::loader::DllSet set{
+                    staged, &staged_count, Process::kDllImageCap, {proc->pe_image_base, proc->pe_image_size}, &failure};
                 const u64 base = (!has_subdir || subdir_in_src)
                                      ? ::duetos::loader::SxsLoadNamed(src, kname, proc->as, set)
                                      : ::duetos::loader::SxsLoadNamed(exe_src, raw_path, proc->as, set);
@@ -6021,7 +6019,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                     frame->rax = base;
                     return;
                 }
-                if (map_failed)
+                if (failure == ::duetos::loader::SxsLoadFailure::NoBase)
                 {
                     arch::SerialWrite("[dll-load] no room in the address space (side-by-side) name=\"");
                     arch::SerialWrite(has_subdir ? raw_path : kname);

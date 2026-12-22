@@ -84,6 +84,23 @@ struct SxsSource
     const u8* host_sha256 = nullptr;
 };
 
+/// Why a DLL that was found and read could not be loaded.
+enum class SxsLoadFailure : u8
+{
+    None,      // nothing of the kind: a miss or a refusal reads as this too
+    NoBase,    // no free range could hold the image
+    MapFailed, // a page could not be reserved or mapped
+    BadImage,  // not a DLL this process can load
+};
+
+/// The Win32 last error for a LoadLibrary that has no DLL to return.
+constexpr u32 SxsLoadError(SxsLoadFailure failure)
+{
+    constexpr u32 kErrorNotEnoughMemory = 8;
+    constexpr u32 kErrorModNotFound = 126;
+    return failure == SxsLoadFailure::NoBase ? kErrorNotEnoughMemory : kErrorModNotFound;
+}
+
 /// The mutable DLL-resolution set `SpawnPeFile` builds before
 /// `PeLoad` and hands to the import binder. `count` is a pointer
 /// because this module appends to the caller's stack-local array.
@@ -92,8 +109,8 @@ struct DllSet
     core::DllImage* images;
     u64* count;
     u64 cap;
-    DllBaseRange exe{};         // the EXE image, which no DLL may overlap; empty if unknown
-    bool* map_failed = nullptr; // set when a DLL was read but could not be mapped
+    DllBaseRange exe{};                // the EXE image, which no DLL may overlap; empty if unknown
+    SxsLoadFailure* failure = nullptr; // written when a DLL was read but not loaded
 };
 
 /// How deep a side-by-side dependency chain may go: the .exe is

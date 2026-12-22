@@ -332,8 +332,8 @@ u64 MapAndAppend(const char* label, const u8* bytes, u64 len, duetos::mm::Addres
     const core::DllPlacement placed =
         core::DllLoadAtFreeBase(bytes, len, as, set.images, *set.count, set.exe, kDllRollSxs);
     const core::DllLoadResult& loaded = placed.load;
-    if (set.map_failed != nullptr && loaded.status == core::DllLoadStatus::MapFailed)
-        *set.map_failed = true;
+    if (set.failure != nullptr && loaded.status == core::DllLoadStatus::MapFailed)
+        *set.failure = SxsLoadFailure::NoBase;
     if (loaded.status != core::DllLoadStatus::Ok)
     {
         SerialLineGuard guard;
@@ -433,7 +433,7 @@ bool CandidateEatMatchesName(const u8* bytes, u64 len, const char* want_name)
     const char* have = core::PeExportsDllName(exp);
     if (have == nullptr || have[0] == '\0')
         return true;
-    auto strip_dll = [](const char* src, char(&dst)[64])
+    auto strip_dll = [](const char* src, char (&dst)[64])
     {
         u32 n = 0;
         while (src[n] != '\0' && n < sizeof(dst) - 1)
