@@ -2,9 +2,9 @@
 
 > **Audience:** Kernel hackers, driver authors
 >
-> **Execution context:** Kernel — single CPU at boot, SMP-aware once spinlocks land
+> **Execution context:** Kernel — single CPU at boot, all CPUs after `SmpStartAps`
 >
-> **Maturity:** v0 stable; allocators SMP-safe (frame/kheap reentrant spinlock, slab per-cache mutex). Per-CPU lock-free fast-path scaling deferred (B2-followup).
+> **Maturity:** v0 stable; allocators SMP-safe (frame/kheap reentrant spinlock, slab per-cache mutex or irqsave spinlock). Slab caches have per-CPU magazines; the per-CPU frame pool still runs under `g_frame_lock`.
 
 ## Overview
 
@@ -169,9 +169,9 @@ restarts each BAR-owning driver domain and prints
 `[mmio-restart-probe] domain=<name> restart=ok grown=<hex> first=<hex> leak=no` per
 domain; growth on two restarts in a row is a leak and fails the smoke.
 
-Splitting 2 MiB PS pages into 4 KiB PTEs is **not** supported in v0 —
-the boot direct map never wants 4 KiB granularity, and there are no
-other PS users.
+`MapPage` and `UnmapPage` do not split 2 MiB PS pages.
+`ProtectKernelImage` and the boot-stack guard do split the direct-map
+pages they need.
 
 ## Kernel Heap
 
@@ -214,9 +214,10 @@ Chunks:
   empty freelist is therefore not an exhausted heap: only `bytes == 0`
   or an uninitialised heap (`g_limit_bytes == 0`) bail early (deep-pass
   A-B24; host test `test_mm_kheap_bins_w3ua2`).
-- `KFree` panics on pointer outside the pool, or chunk header with size
-  below minimum / above pool — catches double-free and wild-pointer
-  corruption immediately.
+- `KFree` checks for a pointer outside the pool and for a chunk header
+  with size below minimum / above pool, which catches double-free and
+  wild pointers. An outside-pool pointer panics in debug builds; release
+  builds log it and ignore the free.
 
 KMalloc/KFree are **IRQ-safe** (T5-04, 2026-05-10): every entry
 brackets the freelist + bin mutations with a `KheapIrqOff` RAII
@@ -230,12 +231,10 @@ the freelist. The guard is irqsave (subsumes the old
 `FramePoolIrqOff`/`KheapIrqOff`) and reentrant (the public
 entries legitimately call one another, e.g.
 `AllocateContiguousFrames`→`AllocateFrame`, without splitting
-each into a `*Locked` worker). Slab was already SMP-safe via its
-per-cache `sched::Mutex`. **Deferred (B2-followup):** restoring
-the per-CPU lock-free fast paths (frame warm-pool / slab
-magazine) for *scalability* — correctness is now in place; the
-single global lock per allocator is the contention trade until a
-profile demands the per-CPU split.
+each into a `*Locked` worker). Slab is SMP-safe through its per-cache
+lock. Slab caches have per-CPU magazines. The per-CPU frame pool exists
+but still runs under `g_frame_lock`, so it does not reduce lock
+contention yet.
 
 ### Allocator family — context contract
 
@@ -243,14 +242,15 @@ profile demands the per-CPU split.
 |-----------|----------|----------|----------|--------|
 | Frame allocator | `AllocateFrame` / `FreeFrame` | yes (irqsave guard) | yes (`g_frame_lock`, reentrant) | no |
 | Kernel heap | `KMalloc` / `KFree` | yes (irqsave guard; ≤512 B routes to irq-safe slabs) | yes (`g_kheap_lock`, reentrant) | no |
-| Slab cache | `SlabAlloc` / `SlabFree` | yes (`IrqOff`; irq-safe mode for slow path) | yes (per-cache `sched::Mutex` or irqsave spinlock) | no |
-| Kernel stacks | `KStackAlloc` | no — caller must be in process context | no | no |
+| Slab cache, irq-safe (`SlabCacheCreateIrqSafe`) | `SlabAlloc` / `SlabFree` | yes | yes (irqsave spinlock) | no |
+| Slab cache, default | `SlabAlloc` / `SlabFree` | no — process context only | yes (per-cache `sched::Mutex`) | may sleep on the cache mutex |
+| Kernel stacks | `AllocateKernelStack` / `FreeKernelStack` | no — caller must be in process context | yes (`g_kstack_lock`) | no |
 
-Allocators that do NOT sleep are safe to call from any kernel
-context: timer IRQ, IPI handler, panic path, syscall fast path.
-The frame allocator + kheap + slab all qualify. The kernel-stack
-allocator allocates 4 frames + page-table walk and is documented
-as process-context only.
+The frame allocator, `KMalloc` and irq-safe slab caches are safe to call
+from timer IRQ, IPI handler, panic path and syscall fast path. Default
+slab caches are not. A kernel stack is 32 pages (128 KiB); its page
+mapping runs outside `g_kstack_lock`, and the allocator is documented as
+process-context only.
 
 **Zero-init pattern**: every kernel struct that embeds sync primitives
 (`SpinLock`, `Mutex`, etc.) must be `memset(0)` before first use. The
@@ -262,8 +262,8 @@ storage to be unlocked. See [`Coding-Standards`](../tooling/Coding-Standards.md)
 `mm::AllocDmaCoherent(bytes, zone)` returns zone-clamped contiguous
 frames with a cached direct-map alias on x86_64. PCIe is HW-coherent so
 no UC remap or cache flush is needed; `DmaSync*` are mfence/lfence on
-x86. ARM64 will require `dsb ishst` + per-line `dc cvac` (tracked as a
-`// GAP:` in `kernel/mm/dma.cpp`). Boot self-test asserts MMIO reject,
+x86. On AArch64 the sync calls do per-line cache maintenance plus a
+barrier (`dma.cpp`). Boot self-test asserts MMIO reject,
 zero-byte reject, per-zone alloc, ceiling, write/read round-trip, and
 reuse-after-free. First consumer: iwlwifi TFD/RBD rings (4 × 32 KiB TX
 + 1 × 2 KiB RX in `kZoneDma32`).
@@ -276,15 +276,15 @@ task's address space differs from the current one. Userland mappings
 live in the low half; kernel mappings live in the high half and stay
 identical across every address space.
 
-`SYS_VM_ALLOCATE` (the self-path needs no capability) **probes each
-target page with `AddressSpaceProbePte` before mapping** and returns
-`kStatusConflictingAddresses` if any is already present — a guest can no
-longer drive `AddressSpaceMapUserPage`'s present-PTE `PanicAs` into a
-full kernel halt by allocating at an already-mapped hint address. On a
-mid-loop allocation failure it also **unwinds the pages already mapped**
-(mirroring the Linux `DoMmap` path) so a partial OOM neither leaks
-frames nor leaves the cursor poised to re-panic. (Security audit
-SEC-003, CWE-617/459, 2026-06-07.)
+`SYS_VM_ALLOCATE` on the caller's own address space needs no capability
+for data pages; an executable protection needs `kCapJitCode`, and a
+foreign process needs `kCapDebug`. It reserves the whole range
+(`AddressSpaceReserveUserRange`) before mapping and returns
+`kStatusConflictingAddresses` if the range overlaps something already
+there, so a guest cannot drive a present-PTE `PanicAs` by allocating at a
+mapped hint address. On a mid-loop failure it releases the reservation,
+which unwinds the pages already mapped. (Security audit SEC-003,
+CWE-617/459, 2026-06-07.)
 
 ## File Page Cache
 
@@ -367,8 +367,8 @@ Each slot owns its own `core::UserStackRange` attached to the scheduler
   `ProcessPublishWin32ThreadExit` marks the slot `Reclaimable`, and
   `UserStackArena` probes `AddressSpaceReserveUserRange` before reuse so
   asynchronous `ReaperMain` teardowns are never collided with or leaked.
-- **PE32 fail-closed guard:** `DoThreadCreate` rejects `user_is_pe32`
-  processes until a 32-bit `CS=0x3B` thread trampoline exists.
+- **PE32 threads** enter through the compat (`CS=0x3B`) thread path with
+  their own TEB32 and guarded stack.
 
 ## User Pointer Bounds Validation (PE32 vs 64-bit)
 
@@ -428,7 +428,7 @@ true, preserving `PagingSelfTest` before BSP per-CPU init):
 - **PE32 compat processes (`CS=0x3B`):** Strict 32-bit limit
   `0x00000000FFFFFFFF` (`mm::kPe32UserMax`) with overflow-safe
   `addr + (len - 1)` checking.
-- **Syscall boundary checks:** `SYS_VM_QUERY`, `SYS_VM_ALLOCATE`,
+- **Syscall boundary checks:** `SYS_PROCESS_VM_QUERY`, `SYS_VM_ALLOCATE`,
   `SYS_VM_FREE`, `SYS_VM_PROTECT`, and `SYS_SECTION_MAP` enforce
   `UserMaxAddressForMode(target->user_is_pe32)`. Compat
   `SYS_THREAD_SET_CONTEXT` preserves `CS=0x3B`/`SS=0x43`, validates
@@ -510,10 +510,10 @@ operator-facing surface with two trigger points:
   [Shell Commands](../reference/Shell-Commands.md) reference for the
   full subcommand grid.
 - **Process-exit attribution.** `LeakDetectorReportProcessExit()` is
-  invoked from `ProcessRelease()` after `HandleTableDrain()`. If any
-  per-process resource (kobject handles, Win32 handle slots, ticks
-  over budget, future GPU residue) is still live when the process's
-  refcount hits zero, the detector emits one `KLOG_WARN` line and
+invoked from `TeardownProcessRuntimeResources()` when the last task of
+  the process exits. If any per-process resource (kobject handles, Win32
+  handle slots, ticks over budget, future GPU residue) is still live
+  then, the detector emits one `KLOG_WARN` line and
   fires the `kLeakAttributable` probe (`diag.leak_attributable`,
   `ProbeArm::ArmedLog` by default) so an attached GDB can break at
   the moment the leak is first observed. Clean exits stay silent.
@@ -540,10 +540,8 @@ slices land.
 - **IRQ-safe `KMalloc` / `KFree` shipped** — every allocator-
   family mutation runs under `KheapIrqOff` / `FramePoolIrqOff` /
   the slab cache's `IrqOff`, which save and restore the local
-  CPU's IFLAGS. The allocators are still single-lock — moving
-  to per-CPU runqueue-style fan-out is the next layer once a
-  profile demands it (see B2-followup in
-  [Roadmap](../reference/Roadmap.md)).
+CPU's IFLAGS. The frame allocator and kheap are still single-lock;
+  a per-CPU split is the next layer once a profile demands it.
 - **No 2 MiB / 1 GiB PS support for new mappings** — straightforward
   add when the framebuffer driver demands it.
 - **Slab allocator landed** — `kernel/mm/slab.{h,cpp}`. Each
@@ -563,7 +561,8 @@ slices land.
   looks for empty slabs. Host test: `test_mm_slab_trim`.
 - **Automatic KMalloc→slab routing landed (2026-06-10)** —
   `KMalloc` calls ≤512 B route through eight `kmalloc-N` irq-safe
-  caches (32…512, ×16 steps) ahead of the kheap freelist; >512 B
+  caches (32, 64, 96, 128, 192, 256, 384 and 512 bytes) ahead of the
+  kheap freelist; >512 B
   and slab-OOM fall through to the classic path. Discrimination
   on free is a 16 B route header vs the kheap `ChunkHeader::next
   == nullptr` live-chunk invariant (now static_assert-pinned) —
