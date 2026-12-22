@@ -11443,3 +11443,24 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
 )
 target_link_libraries(test_fat32_read_runs PRIVATE Threads::Threads)
+
+# a-fat32: growing a file reserves its clusters in one pass (command counts,
+# power cut and device error at every write, full volume, full heap).
+add_host_test(fat32_batched_append)
+target_compile_definitions(test_fat32_batched_append PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_fat32_batched_append
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_reserved.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_volume.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)
+target_link_libraries(test_fat32_batched_append PRIVATE Threads::Threads)
+set_tests_properties(fat32_batched_append PROPERTIES TIMEOUT 300)
