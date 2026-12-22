@@ -89,9 +89,14 @@ dropping them lowers the ESP-side anti-rollback floor.
              (tries=0 without MarkHealthy)
 ```
 
-A promoted update cannot be reverted with `update rollback`, because
-`Rollback` returns to `last_healthy`, which is now the new slot. Install
-the older kernel into the other slot instead.
+A promoted update cannot be reverted with `update rollback` or
+`bootslot rollback`, because `Rollback` returns to `last_healthy`, which
+is now the new slot. `update apply` does not take the old bundle back
+either: it refuses a bundle whose epoch is not higher than the floor,
+and the newer update raised the floor. If the other slot still holds the
+superseded kernel, `bootslot install <a|b> <path>` makes that slot
+pending again without copying anything (`<path>` is only printed).
+Otherwise a bundle with a higher epoch is needed.
 
 The transition helpers are pure functions over `State`:
 

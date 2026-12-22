@@ -318,9 +318,11 @@ destroy (every user is a boot self-test). Host test:
 - `Fat32Delete*` and `Fat32Truncate*` auto-flush on success — a
   successful return means metadata is on durable media, not just
   in the device's volatile cache.
-- `FreeClusterChain` coalesces freed clusters into the longest
-  physically-contiguous run and discards each run before
-  returning. Non-discard backends pay no overhead.
+- `Fat32ReleaseChain` coalesces the freed clusters of a published
+  chain into physically-contiguous runs and discards them after the
+  zeroed FAT entries are flushed. `FreeClusterChain`, the rollback
+  free, neither flushes nor discards; `fstrim` recovers those
+  clusters. Non-discard backends get no discard calls.
 
 ## Known Limits / GAPs
 
@@ -330,9 +332,9 @@ destroy (every user is a boot self-test). Host test:
   a follow-on (DuetFS already has a journal — the missing piece
   is the FFI hook).
 - **No buffer cache between VFS and block.** Every FS backend
-  re-reads sectors on every metadata walk. Haiku-style
-  transactional `block_cache` is the next slice (see
-  `wiki/reference/Roadmap.md`).
+  re-reads sectors on every metadata walk. File-backed mappings use
+  the page cache (`kernel/mm/page_cache.h`), which file writes keep
+  up to date.
 - **AHCI uses one command slot.** Read/write/flush/discard are
   all serial. NCQ slots 0..3 is the next throughput slice.
 
