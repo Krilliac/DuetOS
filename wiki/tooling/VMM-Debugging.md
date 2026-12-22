@@ -225,7 +225,7 @@ Through the bridge (added by Slices 1–4 of the debugger-bridge work):
 
    When an interrupt is due, the CPU takes it before the instruction that `Step()` is to run. The step ends after that instruction, unless a breakpoint in the interrupt handler stops the guest first. Then that stop ends the step, and the interrupted code just runs on when the handler returns. The same holds for `stepi` in gdb.
 
-`tools/test/vmm-live-breakpoints.py --kernel <elf>` runs this path and Path A by itself, with gdb in the place of VS. Run it after a change to the debugger surfaces. `--mode late --secs 600` covers steps that a timer interrupt cuts short.
+`tools/test/vmm-live-breakpoints.py --kernel <elf>` runs this path and Path A by itself, with gdb in the place of VS. Run it after a change to the debugger surfaces. `--mode late` covers steps that a timer interrupt cuts short; it takes about 8 minutes.
 
 A breakpoint changes a byte of kernel code, and the kernel's health check (`CheckKernelText`) compares a hash of that code with one taken early in the boot. If you set or clear a breakpoint after that, the check reports `kernel .text spot-check hash changed` and the kernel panics with `kernel/health: memory-corruption`. This holds for both paths.
 

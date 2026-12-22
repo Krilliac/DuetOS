@@ -26,8 +26,8 @@
 // never sends '#' can't grow it without bound.
 //
 // Thread-safety: all socket I/O on m_conn is serialised by
-// m_socketMtx. The watcher uses try_lock so a long RecvPacket /
-// SendPacket from the main thread never starves it; it goes dormant
+// m_socketMtx. The watcher polls without it and only try_locks it to
+// read, so it never delays a stop reply (debug/gdb_watch.h); it goes dormant
 // (via m_inServeStopped) while ServeStopped owns the protocol,
 // because while we're stopped the existing in-band `\x03` handler in
 // ServeStopped already serves Pause correctly.

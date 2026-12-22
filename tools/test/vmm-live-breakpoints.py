@@ -18,7 +18,7 @@ itself. Windows only (WHP), so it is run by hand, not by CI.
 
 Usage:  python tools/test/vmm-live-breakpoints.py --kernel <duetos-kernel.elf>
             [--vmm tools/vmm/build/Debug/duetos-vmm.exe] [--mode stub|bridge|late|all]
-            [--break-at kernel_main] [--then <symbol>] [--secs 180] [--mem 768]
+            [--break-at kernel_main] [--then <symbol>] [--secs 0] [--mem 768]
             (a <symbol> late in the boot, such as TpmSelfTest, needs --secs 540)
             [--gdb-port 0]     (bridge: also open the stub, nobody connects)
             [--step] [--guest-traps]
@@ -234,8 +234,8 @@ def main() -> int:
     ap.add_argument("--step", action="store_true", help="bridge: Step() once between the two breakpoints")
     ap.add_argument("--guest-traps", action="store_true",
                     help="bridge, needs --then TrapsSelfTest: the kernel's own int3 and #DB self-tests must still pass")
-    ap.add_argument("--secs", type=int, default=180,
-                    help="limit per mode; starting gdb and the VMM alone can take 45 s on a busy PC, and `late` needs 600")
+    ap.add_argument("--secs", type=int, default=0,
+                    help="limit per mode (180, late: 900); starting gdb and the VMM alone can take 45 s on a busy PC")
     ap.add_argument("--mem", type=int, default=768)
     ap.add_argument("--gdb-port", type=int, default=0)
     ap.add_argument("--raw", action="store_true", help="bridge: print everything")
@@ -244,7 +244,8 @@ def main() -> int:
     for mode, check in (("stub", check_stub), ("bridge", check_bridge), ("late", check_late)):
         if opt.mode in (mode, "all"):
             print(f"[{mode}]")
-            good = check(opt)
+            limit = opt.secs or (900 if mode == "late" else 180)
+            good = check(argparse.Namespace(**{**vars(opt), "secs": limit}))
             print(f"[{mode}] {'PASS' if good else 'FAIL'}")
             ok = ok and good
     return 0 if ok else 1
