@@ -69,7 +69,7 @@ Three scheduler paths consume `cluster_id`:
    situation. On non-hybrid CPUs without SMT or a decoded topology,
    `EffectiveLoad` adds no penalty.
 
-Each runqueue has its own lock; stealing and balancing try-lock the peer (`SpinLockTryGuard`). `g_sched_lock` still covers the blocking paths. `cluster_id` is a `u16` field on `cpu::PerCpu`, appended past the syscall-stub-relevant offsets (`kPerCpuKernelRsp = 32`, `kPerCpuUserRspScratch = 40` are guarded by `static_assert`s in `kernel/cpu/percpu.h`).
+Each runqueue has its own lock; stealing and balancing try-lock the peer (`SpinLockTryGuard`). The runqueue locks nest under the global `g_sched_lock`, which every switch still takes (see [Scheduler](Scheduler.md)). `cluster_id` is a `u16` field on `cpu::PerCpu`, appended past the syscall-stub-relevant offsets (`kPerCpuKernelRsp = 32`, `kPerCpuUserRspScratch = 40` are guarded by `static_assert`s in `kernel/cpu/percpu.h`).
 
 ## Init order
 

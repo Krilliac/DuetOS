@@ -339,8 +339,10 @@ PCI class 5 (Balloon).
 - **Sink**: `core::RandomMix` — every batch is hashed into the kernel
   DRBG key and credited ([`kernel/util/random.h`](../../kernel/util/random.h));
   the first 64-byte pull seeds the pool (`RandomIsSeeded`) on a CPU
-  without RDRAND. That pull happens in `BootBringupDevices`, after the
-  boot-time auth/rbac seals were already refused; boot registers a
+  without RDRAND when the early TSC-jitter run was refused (a credited run
+  has seeded it before `AuthInit`). That pull happens in
+  `BootBringupDevices`, after such a boot's auth/rbac seals were already
+  refused; boot registers a
   deferred-seal handler (`PersistenceSetDeferredSealHandler`) and both
   `VirtioInit` call sites (`BootBringupDevices` and the `drivers/virtio`
   fault-domain restart callback in `kernel/drivers/virtio/virtio.cpp`)
