@@ -28,11 +28,40 @@
 
 #include "crypto_host_shims.h"
 #include "net/x509_verify.h"
+#include "x509_weak_rsa_vectors.h"
 
 #include <string>
 
+namespace
+{
+using duetos::u32;
+using duetos::u8;
+
+// rsa-minimum-modulus: a 512-bit key is factored in hours, so a certificate
+// that carries one proves nothing, however good the signatures are.
+void TestRsaMinimumModulus()
+{
+    using namespace weak_rsa;
+    constexpr duetos::u64 kNow = 1798761600; // 2027-01-01
+    const auto ok = [&](const u8* leaf, u32 leaf_len, bool with_inter)
+    {
+        const u8* chain[] = {kInter512Der};
+        const u32 lens[] = {static_cast<u32>(sizeof(kInter512Der))};
+        return duetos::net::x509::VerifyWithAnchor(leaf, leaf_len, with_inter ? chain : nullptr,
+                                                   with_inter ? lens : nullptr, with_inter ? 1 : 0, "weak.duetos.test",
+                                                   kNow, kRootDer, static_cast<u32>(sizeof(kRootDer)));
+    };
+    EXPECT_FALSE(ok(kLeaf512Der, sizeof(kLeaf512Der), true));
+    EXPECT_FALSE(ok(kLeaf2048Via512Der, sizeof(kLeaf2048Via512Der), true)); // strong leaf, weak issuer
+    EXPECT_FALSE(ok(kLeaf1024Der, sizeof(kLeaf1024Der), false));
+    EXPECT_FALSE(ok(kLeaf2047Der, sizeof(kLeaf2047Der), false));
+    EXPECT_TRUE(ok(kLeaf2048Der, sizeof(kLeaf2048Der), false));
+}
+} // namespace
+
 int main()
 {
+    TestRsaMinimumModulus();
     g_crypto_serial.clear();
     duetos::net::x509::X509VerifySelfTest();
 
@@ -68,5 +97,5 @@ int main()
     // RSASSA-PSS-SHA256, and >16 SAN entries.
     EXPECT_TRUE(g_crypto_serial.find("sha384WithRSA + rsa-pss-sha256") != std::string::npos);
     EXPECT_TRUE(g_crypto_serial.find("chain<=4, SAN>16") != std::string::npos);
-    return duetos_host_test::failure_count() == 0 ? 0 : 1;
+    return duetos_host_test::finish_main("x509_verify");
 }

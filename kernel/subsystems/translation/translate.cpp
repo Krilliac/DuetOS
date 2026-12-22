@@ -33,6 +33,7 @@
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/timer.h"
 #include "arch/x86_64/traps.h"
+#include "crypto/wipe.h"
 #include "log/klog.h"
 #include "proc/process.h"
 #include "util/random.h"
@@ -396,6 +397,7 @@ i64 NativeGetRandom(arch::TrapFrame* f)
     // this caller's buffer — cross-process leakage of key/ASLR
     // seed material.
     u8 tmp[4096];
+    crypto::ScopeWipe wipe_tmp{tmp, sizeof(tmp)};
     core::RandomFillBytes(tmp, count);
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), tmp, count))
         return -14; // -EFAULT

@@ -160,6 +160,10 @@ sampling (D3D11 also stencil), within the `DXBC_MAX_*` caps in
 - D3D9 app shaders and texture sampling.
 - D3D12 on a DXGI swap chain. With D3D11 it works: `GetBuffer` hands out
   a bridge object that D3D11 accepts as a render target and as a texture.
+- Shader instructions the VM has no case for (`ld`, `gather4`,
+  `switch`, comparison samples, doubles, UAV access): skipped, with
+  one debug line when the shader is created.
+- Texture sampling below the top mip level.
 - D3D9 multi-stream input (streams 1..15 are accepted and ignored).
 - Fence-driven GPU sync beyond software-immediate completion.
 - D3D9 depth test (triangles paint in submission order).
@@ -279,14 +283,50 @@ and [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 
 ## Known Limits / GAPs / STUBs
 
-The D3D and DXGI DLL sources carry only a few `// STUB:` /
-`// GAP:` markers — this page is the fuller limit inventory. See
-[What Is Not Implemented](#what-is-not-implemented) above for the
-per-feature list (no geometry/hull/domain/compute shaders, no D3D9
-shaders, texture sampling or Z-buffer, no D3D12 on a DXGI swap chain, no fixed-function D3D9
-lighting). `d3dcompiler.dll` compiles a small HLSL subset to DXBC,
-which the D3D11/D3D12 software VM runs; the Vulkan path itself is
-fixed-function pass-through.
+The limits below and the per-feature list in
+[What Is Not Implemented](#what-is-not-implemented) are the summary. The
+DLL sources mark single limits where they are, with `STUB:` and `GAP:`
+comments: `git grep -nE "(STUB|GAP):" userland/libs/d3d* userland/libs/dx*`.
+
+SM4/SM5 vertex and pixel shaders run in a CPU register machine
+(`userland/libs/dx_dxbc_vm.h`) that d3d11, d3d12 and the tests of
+`d3dcompiler.dll` share. A D3D11 draw with a valid shader bound uses the
+software rasteriser even when the Vulkan back end is live. The VM reads
+the published opcode numbers, pinned by static asserts, because shaders
+from a real compiler must run: `d3dcompiler.dll` uses the same macros, so
+a wrong number would still round-trip. It executes float, integer,
+bitwise, conversion and structured control-flow instructions and 2D
+samples. GAP: derivatives are 0, and an immediate constant buffer reads
+as 0.
+
+D3D11 depth and stencil tests run on the software rasteriser against
+the bound depth-stencil view. Without a view, or with one whose size
+differs from the render target (one debug line), both tests are off, as
+on Windows. GAP: d3d12.dll still falls back to a private depth buffer.
+
+D3D11 texture storage: a texture has the width, height (up to 16384),
+format and level count of its descriptor, or `CreateTexture*` fails;
+nothing is clamped. The rasteriser paints and samples a BGRA8 surface.
+`R8G8B8A8` and `B8G8R8A8`/`X8` textures live in it; an `R8G8B8A8` one
+changes between its own byte order and the rasteriser's when drawing
+follows an upload or `Map` follows drawing. Every other colour format has
+a second store with the program's bytes at its own pitch. The copies carry
+the rendered picture and the bytes, so a copy of a rendered HDR target
+samples like the original, and reading a texture with `Map` does not
+change what the next draw shows (host test `test_d3d11_rendered_copy`). `Map`
+converts a rendered picture to the float, UNORM, `R10G10B10A2` and
+`R11G11B10` formats; values are 8 bits deep and end at 1.0. GAP: `Map` of
+a rendered texture in a typeless, integer, SNORM or packed 16-bit format
+returns `E_NOTIMPL`. GAP: an upload in a format with a second store
+(`R32_FLOAT`, `R10G10B10A2`, `R8`, BC and so on) samples as black, also
+where it replaces part or all of a rendered picture. Bytes written through a
+`Map` without `WRITE_DISCARD` leave the old picture for samplers. Any draw
+into a texture with uploaded bytes, even one that hits no pixel, makes a
+later `Map` return the picture alone, black where nothing was drawn.
+GAP: depth and stencil values stay with the depth view: copies, `Map` and
+samplers do not see them. GAP: mip levels, array slices and volume slices
+above the first have no storage: `Map` returns a failure and uploads to
+them are dropped.
 
 D3D9 limits:
 
@@ -312,15 +352,15 @@ D3D11 Vulkan back-end limits (v0):
   other entry points never reach the D3D11 draw path. Instancing
   replays the draw per instance, as the software path does.
 - **Bounded per-frame capacity** — a 64 KiB vertex staging buffer
-  (~2730 triangles) and the kernel's command tape, which starts at
-  32 ops and grows to 1024. A full vertex buffer submits what's
-  recorded and finishes the draw in software (kept ordering-correct
-  by the flush-then-sync step). A draw the tape cannot take is
-  dropped with one debug line.
-- **No texture sampling on the Vulkan back end** — a draw with app
+  (~2730 triangles) and the kernel's 1024-command tape (a draw takes
+  two). d3d11 counts both and, before one overflows, submits what is
+  recorded and finishes the frame in software (kept ordering-correct
+  by the flush-then-sync step). It must not find out by being refused:
+  the kernel rejects a whole command buffer that lost a command.
+- **No shaders, textures, blending or depth on the tape** — a draw with app
   shaders, a VS constant buffer, a depth view, depth/stencil test,
-  blending or an SRV in PS slot 0 goes to the software rasterizer,
-  which does sample.
+  blending or an SRV in PS slot 0 submits what is recorded and runs on
+  the software rasterizer.
 - **No rasterizer state on the Vulkan back end** — a draw that
   records on the tape is not culled or scissored, whatever
   `RSSetState` / `RSSetScissorRects` set. A rasterizer state alone
@@ -329,6 +369,9 @@ D3D11 Vulkan back-end limits (v0):
   into the user-heap back buffer at flush, because
   `SYS_GDI_BITBLT` (correctly) rejects kernel-half pointers. One
   w*h*4 copy per present.
+- **Window smaller than the back buffer** — the picture is cropped,
+  not scaled. `SYS_GDI_BITBLT` has no stride argument, so the DLL
+  always sends full-width rows and the compositor clips them.
 - **D3D12 next** — d3d12.dll still paints in userland; the DXGI
   factory's own swap chains are also unchanged.
 

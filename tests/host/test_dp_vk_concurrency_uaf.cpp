@@ -37,6 +37,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 using namespace duetos_host_test;
@@ -73,6 +74,16 @@ u64 g_next_contig_phys = 0x20000000ULL;
 u64 g_next_user_va = 0x10000000ULL;
 
 std::atomic<u32> g_unmap_calls{0u};
+// While set, every borrowed-range unmap is refused, as the kernel does while a
+// write lease (a GUI send packet) covers the range.
+std::atomic<bool> g_refuse_unmap{false};
+// SchedCurrentTaskKillPending reports a pending kill from this call on (0 = never).
+std::atomic<u32> g_kill_from_call{0u};
+std::atomic<u32> g_kill_polls{0u};
+// Live kernel-heap bytes, so a test can bound what one process pins.
+std::mutex g_kmalloc_size_mutex;
+std::unordered_map<void*, std::size_t> g_kmalloc_sizes;
+u64 g_live_kmalloc_bytes = 0u;
 std::atomic<u32> g_unmap_without_owner_tx{0u};
 duetos::mm::AddressSpace* g_last_unmap_as = nullptr;
 
@@ -86,7 +97,12 @@ void* KMalloc(u64 size)
     const std::size_t n = (size == 0u) ? 1u : static_cast<std::size_t>(size);
     void* p = std::malloc(n);
     if (p != nullptr)
+    {
         g_live_kmallocs.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(g_kmalloc_size_mutex);
+        g_kmalloc_sizes[p] = n;
+        g_live_kmalloc_bytes += n;
+    }
     return p;
 }
 
@@ -95,6 +111,15 @@ void KFree(void* ptr)
     if (ptr != nullptr)
     {
         g_live_kmallocs.fetch_sub(1, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(g_kmalloc_size_mutex);
+            const auto it = g_kmalloc_sizes.find(ptr);
+            if (it != g_kmalloc_sizes.end())
+            {
+                g_live_kmalloc_bytes -= it->second;
+                g_kmalloc_sizes.erase(it);
+            }
+        }
         std::free(ptr);
     }
 }
@@ -155,6 +180,8 @@ bool AddressSpaceUnmapBorrowedRangeExpected(AddressSpace* as, u64 va, const Phys
     g_last_unmap_as = as;
     if (g_host_vm_tx_process == nullptr || g_host_vm_tx_process->as != as)
         g_unmap_without_owner_tx.fetch_add(1u, std::memory_order_relaxed);
+    if (g_refuse_unmap.load(std::memory_order_relaxed))
+        return false;
     return as != nullptr && va != 0u && frames != nullptr && page_count > 0u;
 }
 
@@ -227,14 +254,16 @@ u64 MonotonicNs()
 namespace duetos::sched
 {
 
-bool SchedCurrentTaskKillPending()
-{
-    return false;
-}
-
 void SchedYield()
 {
     std::this_thread::yield();
+}
+
+bool SchedCurrentTaskKillPending()
+{
+    const u32 from = g_kill_from_call.load(std::memory_order_relaxed);
+    const u32 call = g_kill_polls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    return from != 0u && call >= from;
 }
 
 } // namespace duetos::sched
@@ -781,6 +810,233 @@ void TestVkCrossProcessRetiringMemoryIsolation()
     EXPECT_TRUE(gfx::internal::LeakCheckHandlePools());
 }
 
+struct HostProcess
+{
+    std::unique_ptr<duetos::mm::AddressSpace> as = std::make_unique<duetos::mm::AddressSpace>();
+    std::unique_ptr<duetos::core::Process> proc = std::make_unique<duetos::core::Process>();
+
+    explicit HostProcess(u64 pid)
+    {
+        proc->pid = pid;
+        proc->as = as.get();
+        g_host_current_process = proc.get();
+    }
+    ~HostProcess() { g_host_current_process = nullptr; }
+    HostProcess(const HostProcess&) = delete;
+    HostProcess& operator=(const HostProcess&) = delete;
+};
+
+u64 LiveContigPages()
+{
+    std::lock_guard<std::mutex> lk(g_contig_mutex);
+    u64 pages = 0u;
+    for (const ContigAlloc& a : g_contig_allocs)
+        pages += a.freed ? 0u : a.pages;
+    return pages;
+}
+
+// vk-free-lease-race-leaks-frames: a write lease over the mapping makes the
+// kernel refuse the unmap. The record, its charge and its frames must survive
+// the refusal and be released by the owner's next allocation or by the reap.
+void TestVkFreeWithRefusedUnmapIsRetried()
+{
+    constexpr u64 kMem = 16ull * 1024 * 1024; // largest user allocation; four fill the process quota
+    const u64 pages_before = LiveContigPages();
+
+    // 1. Reap retries what the free could not unmap.
+    {
+        HostProcess p(303u);
+        VkFixture fx{};
+        fx.Init();
+        gfx::VkDeviceMemory leased = 0;
+        u64 va = 0u;
+        EXPECT_EQ(gfx::VkAllocateMemory(fx.dev, kMem, 1u, &leased), gfx::VkResult::Success);
+        EXPECT_EQ(gfx::VkMapMemoryUser(fx.dev, leased, &va), gfx::VkResult::Success);
+
+        g_refuse_unmap.store(true, std::memory_order_relaxed);
+        gfx::VkFreeMemory(fx.dev, leased);
+        EXPECT_EQ(LiveContigPages() - pages_before, kMem / duetos::mm::kPageSize);
+        EXPECT_TRUE(gfx::VkHasBorrowedUserMappings(p.proc.get()));
+
+        // Still charged: three more fit into the 64 MiB, the fourth does not.
+        gfx::VkDeviceMemory more[4]{};
+        for (u32 i = 0u; i < 3u; ++i)
+            EXPECT_EQ(gfx::VkAllocateMemory(fx.dev, kMem, 1u, &more[i]), gfx::VkResult::Success);
+        EXPECT_NE(gfx::VkAllocateMemory(fx.dev, kMem, 1u, &more[3]), gfx::VkResult::Success);
+
+        g_refuse_unmap.store(false, std::memory_order_relaxed);
+        (void)gfx::VkReapByOwner(p.proc->pid);
+        EXPECT_EQ(LiveContigPages(), pages_before);
+        EXPECT_FALSE(gfx::VkHasBorrowedUserMappings(p.proc.get()));
+        EXPECT_TRUE(gfx::internal::LeakCheckHandlePools());
+    }
+
+    // 2. The owner's next allocation retries, so a running program gets its quota back.
+    {
+        HostProcess p(304u);
+        VkFixture fx{};
+        fx.Init();
+        gfx::VkDeviceMemory mem[4]{};
+        u64 va = 0u;
+        for (gfx::VkDeviceMemory& m : mem)
+        {
+            EXPECT_EQ(gfx::VkAllocateMemory(fx.dev, kMem, 1u, &m), gfx::VkResult::Success);
+            EXPECT_EQ(gfx::VkMapMemoryUser(fx.dev, m, &va), gfx::VkResult::Success);
+        }
+        g_refuse_unmap.store(true, std::memory_order_relaxed);
+        for (const gfx::VkDeviceMemory m : mem)
+            gfx::VkFreeMemory(fx.dev, m);
+        g_refuse_unmap.store(false, std::memory_order_relaxed);
+
+        gfx::VkDeviceMemory next = 0;
+        EXPECT_EQ(gfx::VkAllocateMemory(fx.dev, kMem, 1u, &next), gfx::VkResult::Success);
+        EXPECT_EQ(LiveContigPages() - pages_before, kMem / duetos::mm::kPageSize);
+        gfx::VkFreeMemory(fx.dev, next);
+        EXPECT_EQ(LiveContigPages(), pages_before);
+        fx.Teardown();
+    }
+}
+
+// vk-submit-unbounded-unkillable: a submit replays on the calling thread inside
+// the syscall, so it has to notice that its task is being killed.
+void TestVkSubmitStopsForPendingKill()
+{
+    VkFixture fx{};
+    fx.Init();
+
+    gfx::VkCommandBuffer cb = 0;
+    EXPECT_EQ(gfx::VkAllocateCommandBuffers(fx.dev, fx.cpool, 1u, &cb), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkBeginCommandBuffer(cb), gfx::VkResult::Success);
+    for (u32 i = 0u; i < 1024u; ++i)
+        EXPECT_EQ(gfx::VkCmdDraw(cb, 3u, 1u, 0u, 0u), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkEndCommandBuffer(cb), gfx::VkResult::Success);
+
+    const u32 replayed_before = gfx::internal::CommandReplayedCount();
+    g_kill_polls.store(0u, std::memory_order_relaxed);
+    g_kill_from_call.store(3u, std::memory_order_relaxed);
+    EXPECT_NE(gfx::VkQueueSubmit(fx.queue, 1u, &cb, 0u), gfx::VkResult::Success);
+    g_kill_from_call.store(0u, std::memory_order_relaxed);
+    EXPECT_TRUE(g_kill_polls.load(std::memory_order_relaxed) >= 3u);
+    EXPECT_TRUE(gfx::internal::CommandReplayedCount() - replayed_before < 10u);
+
+    // Not killed: the same buffer still replays in full.
+    const u32 replayed_full = gfx::internal::CommandReplayedCount();
+    EXPECT_EQ(gfx::VkQueueSubmit(fx.queue, 1u, &cb, 0u), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::internal::CommandReplayedCount() - replayed_full, 1024u);
+
+    // A dispatch is one tape op with up to 65536 invocations: polled per workgroup.
+    const std::vector<u32> cs_words = BuildSsboWriteComputeShader();
+    gfx::VkShaderModule cs = 0;
+    gfx::VkPipeline cpipe = 0;
+    EXPECT_EQ(gfx::VkCreateShaderModule(fx.dev, cs_words.data(), cs_words.size() * 4u, &cs), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkCreateComputePipeline(fx.dev, fx.layout, cs, &cpipe), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkBeginCommandBuffer(cb), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkCmdBindPipeline(cb, gfx::VkPipelineBindPoint::Compute, cpipe), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkCmdDispatch(cb, 1024u, 1u, 1u), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkEndCommandBuffer(cb), gfx::VkResult::Success);
+    g_kill_polls.store(0u, std::memory_order_relaxed);
+    g_kill_from_call.store(20u, std::memory_order_relaxed);
+    EXPECT_NE(gfx::VkQueueSubmit(fx.queue, 1u, &cb, 0u), gfx::VkResult::Success);
+    g_kill_from_call.store(0u, std::memory_order_relaxed);
+    EXPECT_TRUE(g_kill_polls.load(std::memory_order_relaxed) >= 20u);
+    EXPECT_TRUE(g_kill_polls.load(std::memory_order_relaxed) < 40u);
+
+    // A secondary may not execute command buffers: one that names itself would
+    // recurse in the replay until the kernel stack runs out.
+    gfx::VkCommandBuffer sec = 0;
+    EXPECT_EQ(gfx::VkAllocateCommandBuffers2(fx.dev, fx.cpool, gfx::VkCommandBufferLevel::Secondary, 1u, &sec),
+              gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkBeginCommandBuffer(sec), gfx::VkResult::Success);
+    EXPECT_NE(gfx::VkCmdExecuteCommands(sec, 1u, &sec), gfx::VkResult::Success);
+
+    // The aborted submits released every pin: teardown leaves nothing behind.
+    const gfx::VkCommandBuffer both[2] = {cb, sec};
+    EXPECT_EQ(gfx::VkFreeCommandBuffers(fx.dev, fx.cpool, 2u, both), gfx::VkResult::Success);
+    gfx::VkDestroyPipeline(fx.dev, cpipe);
+    gfx::VkDestroyShaderModule(fx.dev, cs);
+    fx.Teardown();
+}
+
+// vk-command-tape-charge-and-error (a): command tapes are kernel heap that one
+// process can pin, so they carry a per-process bound that is refunded on free.
+void TestVkCommandTapesAreCharged()
+{
+    HostProcess p(404u);
+    VkFixture fx{};
+    fx.Init();
+    constexpr u32 kBuffers = 256u;
+    constexpr u64 kProcessCap = 16ull * 1024 * 1024;
+
+    std::vector<gfx::VkCommandBuffer> cbs(kBuffers, 0);
+    const auto record_until_refused = [&]() -> u32
+    {
+        EXPECT_EQ(gfx::VkAllocateCommandBuffers(fx.dev, fx.cpool, kBuffers, cbs.data()), gfx::VkResult::Success);
+        u32 recorded = 0u;
+        for (const gfx::VkCommandBuffer cb : cbs)
+        {
+            EXPECT_EQ(gfx::VkBeginCommandBuffer(cb), gfx::VkResult::Success);
+            for (u32 i = 0u; i < 1024u; ++i)
+            {
+                const gfx::VkResult r = gfx::VkCmdDraw(cb, 3u, 1u, 0u, 0u);
+                if (r != gfx::VkResult::Success)
+                {
+                    EXPECT_EQ(r, gfx::VkResult::ErrorOutOfHostMemory);
+                    return recorded;
+                }
+                ++recorded;
+            }
+        }
+        return recorded;
+    };
+
+    const u64 bytes_before = g_live_kmalloc_bytes;
+    const u32 first = record_until_refused();
+    EXPECT_TRUE(first < kBuffers * 1024u);
+    EXPECT_TRUE(first >= 1024u);
+    EXPECT_TRUE(g_live_kmalloc_bytes - bytes_before <= kProcessCap);
+
+    // Freeing refunds the charge: the same amount fits again.
+    EXPECT_EQ(gfx::VkFreeCommandBuffers(fx.dev, fx.cpool, kBuffers, cbs.data()), gfx::VkResult::Success);
+    EXPECT_EQ(g_live_kmalloc_bytes, bytes_before);
+    EXPECT_EQ(record_until_refused(), first);
+
+    // So does the reap of an exited process.
+    (void)gfx::VkReapByOwner(p.proc->pid);
+    EXPECT_EQ(g_live_kmalloc_bytes, bytes_before);
+    fx = VkFixture{};
+    fx.Init();
+    EXPECT_EQ(record_until_refused(), first);
+    (void)gfx::VkReapByOwner(p.proc->pid);
+    EXPECT_TRUE(gfx::internal::LeakCheckHandlePools());
+}
+
+// vk-command-tape-charge-and-error (b): vkCmd* returns void to the program, so a
+// refused command has to surface in vkEndCommandBuffer.
+void TestVkEndReportsRefusedCommand()
+{
+    VkFixture fx{};
+    fx.Init();
+    gfx::VkCommandBuffer cb = 0;
+    EXPECT_EQ(gfx::VkAllocateCommandBuffers(fx.dev, fx.cpool, 1u, &cb), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkBeginCommandBuffer(cb), gfx::VkResult::Success);
+    for (u32 i = 0u; i < 1024u; ++i)
+        EXPECT_EQ(gfx::VkCmdDraw(cb, 3u, 1u, 0u, 0u), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkCmdDraw(cb, 3u, 1u, 0u, 0u), gfx::VkResult::ErrorOutOfHostMemory);
+    EXPECT_EQ(gfx::VkEndCommandBuffer(cb), gfx::VkResult::ErrorOutOfHostMemory);
+
+    // An incomplete buffer is not executable.
+    const u32 replayed = gfx::internal::CommandReplayedCount();
+    (void)gfx::VkQueueSubmit(fx.queue, 1u, &cb, 0u);
+    EXPECT_EQ(gfx::internal::CommandReplayedCount(), replayed);
+
+    // Begin and Reset both forget the error.
+    EXPECT_EQ(gfx::VkBeginCommandBuffer(cb), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkCmdDraw(cb, 3u, 1u, 0u, 0u), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkEndCommandBuffer(cb), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkFreeCommandBuffers(fx.dev, fx.cpool, 1u, &cb), gfx::VkResult::Success);
+    fx.Teardown();
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -796,6 +1052,14 @@ int main(int argc, char** argv)
         TestVkConcurrentShaderDescriptorSerialization();
     if (want("cross_proc_retire"))
         TestVkCrossProcessRetiringMemoryIsolation();
+    if (want("free_refused_unmap"))
+        TestVkFreeWithRefusedUnmapIsRetried();
+    if (want("submit_kill"))
+        TestVkSubmitStopsForPendingKill();
+    if (want("tape_charge"))
+        TestVkCommandTapesAreCharged();
+    if (want("end_error"))
+        TestVkEndReportsRefusedCommand();
 
     return duetos_host_test::finish_main("dp_vk_concurrency_uaf");
 }

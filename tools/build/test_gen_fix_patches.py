@@ -108,5 +108,42 @@ class RetiredImportManifestTests(unittest.TestCase):
                 GEN.load_retired_imports(Path(tmp))
 
 
+class ThunkRowStubTests(unittest.TestCase):
+    """A generated row wins over the loader's miss stub, so it must return the same thing."""
+
+    def row(self, dll: str, fn: str) -> str:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / GEN._THUNKS_TABLE_PATH
+            path.parent.mkdir(parents=True)
+            path.write_text('    {"user32.dll", "Foo", kOffReturnZero},\n', encoding="utf-8")
+            diff = GEN.synth_thunk_patch(dll, fn, 1, Path(tmp))
+        self.assertIsNotNone(diff)
+        return next(line for line in diff.splitlines() if line.startswith("+ "))
+
+    def test_import_whose_zero_means_success_gets_the_failing_stub(self) -> None:
+        for dll, fn in (
+            ("bcrypt.dll", "BCryptVerifySignature"),
+            ("NCRYPT.dll", "NCryptVerifySignature"),
+            ("wintrust.dll", "WinVerifyTrust"),
+            ("wintrust.dll", "WinVerifyTrustEx"),
+            ("wintrust.dll", "WTHelperCertCheckValidSignature"),
+            ("crypt32.dll", "CertVerifyTimeValidity"),
+            ("Crypt32.dll", "CertVerifyCRLTimeValidity"),
+        ):
+            self.assertIn(", kOffMissLoggerStatus}", self.row(dll, fn), f"{dll}!{fn}")
+
+    def test_a_pin_without_the_dll_suffix_gets_the_same_stub(self) -> None:
+        for pin in ("bcrypt!BCryptVerifySignature", "ncrypt!NCryptSignHash", "wintrust!WinVerifyTrust"):
+            self.assertIn(", kOffMissLoggerStatus}", self.row(*GEN.parse_thunk_pin(pin)), pin)
+
+    def test_other_imports_keep_the_zero_stub(self) -> None:
+        for dll, fn in (
+            ("user32.dll", "Bar"),
+            ("wintrust.dll", "WTHelperProvDataFromStateData"),
+            ("ncrypt.dll", "NCryptIsKeyHandle"),
+        ):
+            self.assertIn(", kOffMissLogger}", self.row(dll, fn), f"{dll}!{fn}")
+
+
 if __name__ == "__main__":
     unittest.main()

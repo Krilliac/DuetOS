@@ -38,6 +38,7 @@
 #include "mm/kheap.h"
 #include "proc/process.h"
 #include "sched/sched.h"
+#include "subsystems/linux/linux_exit_work.h"
 #include "security/canary.h"
 #include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/devpts_linux.h"
@@ -367,6 +368,11 @@ void KFree(void* ptr)
 
 namespace duetos::sched
 {
+bool SchedCurrentTaskKillPending()
+{
+    return false;
+}
+void SchedYield() {}
 void MutexLock(Mutex* m)
 {
     if (m == &subsystems::linux::internal::g_linux_append_mutex)
@@ -467,6 +473,10 @@ i64 VfsQuotaFinishWrite(VfsQuotaWriteState*, bool, u64, u64)
 {
     return 0;
 }
+bool VfsFormatDiskMountPoint(u32 idx, char* dst, u64 dst_cap)
+{
+    return std::snprintf(dst, static_cast<std::size_t>(dst_cap), "/disk/%u", idx) > 0;
+}
 bool VfsMountVisibleFromRoot(const RamfsNode*, const char*)
 {
     return g_disk0_visible;
@@ -541,10 +551,19 @@ bool Fat32LookupPath(const Volume*, const char*, DirEntry* out)
     out->size_bytes = 8;
     return true;
 }
+bool Fat32SameFileAtSlots(const Volume*, u64, u64, u64, u64)
+{
+    return false;
+}
 i64 Fat32ReadAt(const Volume*, const DirEntry*, u64, void* out, u64 len)
 {
     std::memset(out, 0x5A, static_cast<std::size_t>(len));
     return static_cast<i64>(len);
+}
+i64 Fat32WriteAtSlot(const Volume*, u64, u64, u64, const void*, u64, Fat32SlotWriteMode, u64*, DirEntry*)
+{
+    ++g_fat_writes; // the descriptors here have no slot, so they are written by path
+    return -1;
 }
 i64 Fat32WriteAtPath(const Volume*, const char* path, u64, const void*, u64 len)
 {
@@ -677,7 +696,6 @@ bool LinuxTtySerialWriteAllowed(const core::Process*)
     return true;
 }
 void LinuxPageCacheNoteWrite(const core::Process::LinuxFd&, u64, const void*, u64) {}
-void LinuxFileLocksRekeyFat32(u32, const char*, u64, u64) {}
 i64 LinuxWriteVirtualFile(core::Process*, const core::Process::LinuxFd&, const void*, u64 len)
 {
     return static_cast<i64>(len);
@@ -850,6 +868,10 @@ namespace
 } // namespace
 #include "lfio_do_preadv2.inc"
 #include "lfio_do_pwritev2.inc"
+bool LinuxWaitInterrupted(core::Process*)
+{
+    return false;
+}
 #include "lfio_do_sendfile.inc"
 #include "lfio_do_sync_file_range.inc"
 #include "lfio_do_copy_file_range.inc"
@@ -994,8 +1016,8 @@ i64 CopyRange(const CopyEnd& in, const CopyEnd& out)
     return DoCopyFileRange(3, 0, 4, 0, 4, 0);
 }
 
-// Lane d-rofs: copy_file_range works on FAT32 volume 0 by path, so only two
-// descriptors on that volume may reach it. It took every regular descriptor: an
+// Lane d-rofs: copy_file_range works on one FAT32 volume, so only two
+// descriptors on the same volume may reach it. It took every regular descriptor: an
 // O_RDONLY one on an exFAT mount had the same-named file on the system disk
 // written, and the call reported success.
 void TestCopyFileRangeStaysOnItsVolume()
@@ -1020,10 +1042,6 @@ void TestCopyFileRangeStaysOnItsVolume()
         {"to DuetFS", fat_in, {P::kLinuxFdBackingDuetFs, 3, kWr}, kExdev},
         {"to RamVol", fat_in, {P::kLinuxFdBackingRamVol, 0, kWr}, kExdev},
         {"to FAT32 volume 1", fat_in, {P::kLinuxFdBackingFat32, 1, kWr}, kExdev},
-        {"to a new file on FAT32 volume 1",
-         fat_in,
-         {P::kLinuxFdBackingFat32, 1, kWr, P::kLinuxFdFlagPendingCreate},
-         kExdev},
         {"from exFAT", {P::kLinuxFdBackingExfat, 0, kRd}, fat_out, kExdev},
         {"from DuetFS", {P::kLinuxFdBackingDuetFs, 3, kRd}, fat_out, kExdev},
         {"from FAT32 volume 1", {P::kLinuxFdBackingFat32, 1, kRd}, fat_out, kExdev},
@@ -1041,11 +1059,11 @@ void TestCopyFileRangeStaysOnItsVolume()
         EXPECT_EQ(g_fat_writes, 0);
     }
 
-    // Two files of volume 0 are copied, an existing output and a new one.
+    // Two files of one volume are copied, on the system disk and on another.
     EXPECT_EQ(CopyRange(fat_in, fat_out), 4);
     EXPECT_EQ(g_fat_writes, 1);
     EXPECT_STREQ(g_fat_write_path.c_str(), "docs/a.txt");
-    EXPECT_EQ(CopyRange(fat_in, {P::kLinuxFdBackingFat32, 0, kWr, P::kLinuxFdFlagPendingCreate}), 4);
+    EXPECT_EQ(CopyRange({P::kLinuxFdBackingFat32, 1, kRd}, {P::kLinuxFdBackingFat32, 1, kWr}), 4);
     EXPECT_EQ(g_fat_writes, 1);
 
     // Without /disk/0 there is no copy on it; files elsewhere still say EXDEV,

@@ -217,7 +217,14 @@ def main() -> int:
     )
 
     # --- persistence ----------------------------------------------------
-    for key in ("i18n.locale", "a11y.screen_reader", "a11y.osk", "a11y.magnifier"):
+    for key in (
+        "i18n.locale",
+        "a11y.screen_reader",
+        "a11y.speech_rate",
+        "a11y.speech_volume",
+        "a11y.osk",
+        "a11y.magnifier",
+    ):
         need(f'"{key}="' in session, f"session_restore.cpp: `{key}` is not emitted")
         need(f'StrEqual(key, "{key}")' in session, f"session_restore.cpp: `{key}` is not applied")
     need(
@@ -277,6 +284,9 @@ def main() -> int:
         "kernel/i18n/live_ui_hooks.cpp",
         "kernel/accessibility/screen_reader.cpp",
         "kernel/accessibility/a11y_compositor.cpp",
+        "kernel/accessibility/speech_output.cpp",
+        "kernel/accessibility/speech_synth.cpp",
+        "kernel/accessibility/speech_text.cpp",
     ):
         src = code(rel)
         # Every KLOG_* macro that takes a string value carries an S in its

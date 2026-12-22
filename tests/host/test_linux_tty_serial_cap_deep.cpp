@@ -23,6 +23,8 @@
 #include "ipc/pipe_pool.h"
 #include "log/klog.h"
 #include "proc/process.h"
+#include "sched/sched.h"
+#include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/linux_tty_gate.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/linux/syscall_pipe.h"
@@ -56,7 +58,34 @@ bool g_competitor = false;  // a competing writer fills the ring on the next pro
 u32 g_blocking_parks = 0;   // blocking PipeWrite* calls that hit a full ring
 // w3s-b4 (triage B-S8): socket fd writes need kCapNet.
 u32 g_socket_writes = 0; // SocketFdWrite calls that reached the socket layer
+// d-linux-files: an input that never ends (/dev/zero). The reader gives up
+// after g_endless_cap chunks so that a loop without a bound fails, not hangs.
+bool g_endless = false;
+u32 g_endless_cap = 0;
+u32 g_kill_after = 0;   // reads after which the task is being killed (0 = never)
+u32 g_signal_after = 0; // reads after which a signal is deliverable (0 = never)
+u32 g_yields = 0;
 } // namespace
+
+namespace duetos::sched
+{
+bool SchedCurrentTaskKillPending()
+{
+    return g_kill_after != 0 && g_sendfile_reads >= g_kill_after;
+}
+void SchedYield()
+{
+    ++g_yields;
+}
+} // namespace duetos::sched
+
+namespace duetos::subsystems::linux::internal
+{
+bool LinuxWaitInterrupted(core::Process*)
+{
+    return g_signal_after != 0 && g_sendfile_reads >= g_signal_after;
+}
+} // namespace duetos::subsystems::linux::internal
 
 namespace duetos::arch
 {
@@ -251,6 +280,8 @@ i64 WriteRegularAcquired(core::Process*, u32, core::LinuxFdAcquired* acquired, u
 i64 SendfileReadRegular(core::Process*, u64 fd, u8* kernel_dst, u64 len, bool, u64)
 {
     ++g_sendfile_reads;
+    if (g_endless)
+        return (g_sendfile_reads > g_endless_cap) ? 0 : static_cast<i64>(len);
     if (fd != 5 || g_sendfile_reads > 1)
         return 0;
     const u64 n = (len < 3) ? len : 3;
@@ -300,6 +331,11 @@ void Reset(core::CapSet caps)
     g_competitor = false;
     g_blocking_parks = 0;
     g_socket_writes = 0;
+    g_endless = false;
+    g_endless_cap = 0;
+    g_kill_after = 0;
+    g_signal_after = 0;
+    g_yields = 0;
 }
 
 core::CapSet SerialOnly()
@@ -522,6 +558,39 @@ void TestSocketFdWriteNeedsNetCap()
     EXPECT_EQ(g_denials, 0ull);
 }
 
+// sendfile(/dev/null, /dev/zero, NULL, 2^63 - 1) by a program without any cap
+// used to hold the CPU for ever: no bound, no look at a kill, no yield.
+void TestSendfileIsBoundedAndInterruptible()
+{
+    constexpr u64 kHuge = 0x7FFFFFFFFFFFFFFFull;
+    // Killed while the third chunk is copied: the call ends there.
+    Reset(core::CapSetEmpty());
+    g_fd_state[6] = 2;
+    g_endless = true;
+    g_endless_cap = 1000;
+    g_kill_after = 3;
+    EXPECT_EQ(DoSendfile(6, 5, 0, kHuge), 3 * 4096);
+    EXPECT_EQ(g_sendfile_reads, 3u);
+
+    // The same for a deliverable signal: the partial count is returned.
+    Reset(core::CapSetEmpty());
+    g_fd_state[6] = 2;
+    g_endless = true;
+    g_endless_cap = 1000;
+    g_signal_after = 5;
+    EXPECT_EQ(DoSendfile(6, 5, 0, kHuge), 5 * 4096);
+    EXPECT_EQ(g_sendfile_reads, 5u);
+
+    // Nobody interferes: one call moves at most MAX_RW_COUNT bytes and lets
+    // other tasks run on the way.
+    Reset(core::CapSetEmpty());
+    g_fd_state[6] = 2;
+    g_endless = true;
+    g_endless_cap = 600000;
+    EXPECT_EQ(DoSendfile(6, 5, 0, kHuge), 0x7FFFF000);
+    EXPECT_TRUE(g_yields >= 0x7FFFF000u / 4096u / 16u);
+}
+
 void TestNullProcessDenied()
 {
     Reset(core::CapSetTrusted());
@@ -543,5 +612,6 @@ int main()
     TestNonblockingPipeWriteNeverParks();
     TestSocketFdWriteNeedsNetCap();
     EXPECT_EQ(g_serial_without_window, 0u);
+    TestSendfileIsBoundedAndInterruptible();
     return duetos_host_test::finish_main("linux_tty_serial_cap_deep");
 }

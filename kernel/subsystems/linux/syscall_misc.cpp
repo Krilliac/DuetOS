@@ -23,7 +23,9 @@
 #include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/linux_file_locks.h"
 
+#include "log/klog.h"
 #include "proc/process.h"
+#include "syscall/random_user.h"
 #include "util/nospec.h"
 #include "util/random.h"
 #include "fs/fat32.h"
@@ -697,25 +699,40 @@ i64 DoFutex(u64 uaddr, u64 op, u64 val, u64 timeout, u64 uaddr2, u64 val3)
     return kENOSYS;
 }
 
-// Linux: getrandom(buf, count, flags). Routes through the shared
-// kernel entropy pool (RDSEED → RDRAND → splitmix).
+// Linux: getrandom(buf, count, flags), from the kernel random pool. The flag
+// rules and their order are those of v6.12 drivers/char/random.c. A request
+// above 256 bytes ends early, with the count so far, at a deliverable signal,
+// a kill or an unwritable page. RandomFillUser keeps interrupts on for the bulk
+// of the work, so the length a program asks for does not hold up the CPU.
 i64 DoGetRandom(u64 user_buf, u64 count, u64 flags)
 {
-    (void)flags;
+    constexpr u32 kGrndNonblock = 1;
+    constexpr u32 kGrndRandom = 2;
+    constexpr u32 kGrndInsecure = 4;
+    constexpr u64 kMaxBytes = (u64{32} << 20) - 1; // getrandom(2)
+
+    const u32 f = static_cast<u32>(flags); // `unsigned int` in the Linux ABI
+    if ((f & ~(kGrndNonblock | kGrndRandom | kGrndInsecure)) != 0)
+        return kEINVAL;
+    if ((f & kGrndRandom) != 0 && (f & kGrndInsecure) != 0)
+        return kEINVAL;
+    if (!core::RandomIsSeeded() && (f & kGrndInsecure) == 0)
+    {
+        if ((f & kGrndNonblock) != 0)
+            return kEAGAIN;
+        // GAP: Linux waits here until the pool is seeded - revisit when every supported machine has an entropy
+        // source; today one without any would wait for ever.
+        KLOG_ONCE_WARN("linux/random", "getrandom served from an unseeded pool");
+    }
+    if (count > kMaxBytes)
+        count = kMaxBytes;
+
     if (count == 0)
         return 0;
-    if (count > 4096)
-        count = 4096;
-    // Per-call on the kernel stack, NOT process-shared static: a
-    // timer preemption between RandomFillBytes and CopyToUser would
-    // otherwise let another process's getrandom output overwrite
-    // this caller's buffer — cross-process leakage of key/ASLR
-    // seed material.
-    u8 tmp[4096];
-    core::RandomFillBytes(tmp, count);
-    if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), tmp, count))
-        return kEFAULT;
-    return static_cast<i64>(count);
+    const u64 done = core::RandomFillUser(
+        user_buf, count,
+        [] { return sched::SchedCurrentTaskKillPending() || LinuxWaitInterrupted(core::CurrentProcess()); });
+    return done != 0 ? static_cast<i64>(done) : kEFAULT;
 }
 
 // Linux: sysinfo(info). Fills the kernel's current memory + uptime

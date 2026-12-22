@@ -113,8 +113,44 @@ PtpParseStatus ParsePtpReportDescriptor(const u8* desc, usize len, PtpDescriptor
 /// Dynamically decode a bit-packed HID Precision Touchpad input report using a
 /// parsed `PtpDescriptorLayout`, normalizing raw logical X/Y/Width/Height into
 /// `cfg` bounds (`[0, max_x]` x `[0, max_y]`) and validating the resulting frame.
+/// The report must hold a whole frame: a device's report stream goes through
+/// `PtpFrameAssembler` instead.
 DecodeStatus DecodeHidPtpReport(const PtpDescriptorLayout& layout, const u8* report, usize len, TouchpadFrame* out,
                                 const TouchpadConfig& cfg = TouchpadConfig{}) noexcept;
+
+/// Turns a device's report stream into whole frames. A touchpad whose report has
+/// fewer finger slots than fingers on the pad sends a frame as several reports
+/// ("hybrid" or "serial" reporting) with one Scan Time: Contact Count is the
+/// frame's total in the first one and 0 in the rest. Taken one by one, such a
+/// rest looks like "no fingers", that is, like a lift.
+///
+/// One instance belongs to one device and to whoever feeds it. No locks.
+class PtpFrameAssembler
+{
+  public:
+    constexpr PtpFrameAssembler() noexcept = default;
+
+    void Reset() noexcept { m_state = State::Idle; }
+
+    /// Take one report. `Ok`: `*out` is a complete, validated frame.
+    /// `FramePartial`: feed the next report. Anything else: this report gives
+    /// no frame. `*out` is written only with `Ok`. A frame that stays
+    /// incomplete is dropped when the next one starts.
+    DecodeStatus Ingest(const PtpDescriptorLayout& layout, const u8* report, usize len, const TouchpadConfig& cfg,
+                        TouchpadFrame* out) noexcept;
+
+  private:
+    enum class State : u8
+    {
+        Idle = 0u,
+        Collecting, // m_frame waits for more contacts
+        Skipping,   // m_frame was refused; its other reports may still come
+    };
+
+    State m_state = State::Idle;
+    u8 m_have = 0u;          // contacts collected so far
+    TouchpadFrame m_frame{}; // contact_count = the announced total
+};
 
 /// Decode a bit-packed HID PTP report via `DecodeHidPtpReport` using
 /// `tracker.Config()` and feed the decoded frame into `tracker.ProcessFrame`.
@@ -355,6 +391,7 @@ class TouchpadHidManager
         PtpDescriptorLayout layout{};
         TrackerStorage tracker_storage{};
         CompositorGestureTranslator translator{};
+        PtpFrameAssembler assembler{};
         u64 reports_ingested = 0u;
         u64 reports_rejected = 0u;
     };

@@ -2726,7 +2726,7 @@ enum VkOp : u64
     kVkOpDestroyCommandPool = 27,    // rdx=device, r10=pool
     kVkOpAllocateCommandBuffer = 28, // rdx=device, r10=pool; rax = VkCommandBuffer
     kVkOpBeginCommandBuffer = 29,    // rdx=cb; rax = 1
-    kVkOpEndCommandBuffer = 30,      // rdx=cb
+    kVkOpEndCommandBuffer = 30,      // rdx=cb -> 1 ok, 0 failed, 2 a command was refused for lack of memory
     kVkOpCmdClearColorImage = 31,    // rdx=cb, r10=image, r8=packed argb
     kVkOpQueueSubmit = 32,           // rdx=queue, r10=cb
     // Pipeline + render pass + draw — the rest of the v0 graphics

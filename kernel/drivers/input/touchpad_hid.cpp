@@ -1162,13 +1162,22 @@ PtpParseStatus ParsePtpReportDescriptor(const u8* desc, usize len, PtpDescriptor
 // Dynamic Bit-Packed HID Input Report Decoder
 // ---------------------------------------------------------------------------
 
-DecodeStatus DecodeHidPtpReport(const PtpDescriptorLayout& layout, const u8* report, usize len, TouchpadFrame* out,
-                                const TouchpadConfig& cfg) noexcept
+namespace
 {
-    if (report == nullptr || out == nullptr)
-    {
-        return DecodeStatus::InvalidArg;
-    }
+
+// The parts of a report that describe its frame, and where the contacts are.
+struct PtpReportHeader
+{
+    const u8* payload = nullptr; // past the report id
+    usize payload_len = 0u;
+    i64 contact_count = 0ll; // as announced, not checked
+    u32 scan_time = 0u;
+    bool button_down = false;
+};
+
+DecodeStatus DecodeReportHeader(const PtpDescriptorLayout& layout, const u8* report, usize len,
+                                const TouchpadConfig& cfg, PtpReportHeader* out) noexcept
+{
     if (!ValidateConfig(cfg))
     {
         return DecodeStatus::InvalidConfig;
@@ -1209,27 +1218,30 @@ DecodeStatus DecodeHidPtpReport(const PtpDescriptorLayout& layout, const u8* rep
         return DecodeStatus::InvalidArg;
     }
 
-    const i64 raw_count = ExtractFieldValue(payload, payload_len, layout.contact_count);
-    if (raw_count < 0ll || raw_count > static_cast<i64>(kMaxTouchpadContacts) ||
-        raw_count > static_cast<i64>(layout.contact_slot_count))
-    {
-        return DecodeStatus::ContactCountOob;
-    }
-
-    TouchpadFrame parsed{};
-    parsed.contact_count = static_cast<u8>(raw_count);
-
+    out->payload = payload;
+    out->payload_len = payload_len;
+    out->contact_count = ExtractFieldValue(payload, payload_len, layout.contact_count);
     if (layout.scan_time.present)
     {
         const i64 raw_scan = ExtractFieldValue(payload, payload_len, layout.scan_time);
-        parsed.scan_time = (raw_scan >= 0ll) ? static_cast<u32>(raw_scan & 0xFFFFFFFFll) : 0u;
+        out->scan_time = (raw_scan >= 0ll) ? static_cast<u32>(raw_scan & 0xFFFFFFFFll) : 0u;
     }
     if (layout.button.present)
     {
-        parsed.button_down = (ExtractFieldValue(payload, payload_len, layout.button) != 0ll);
+        out->button_down = (ExtractFieldValue(payload, payload_len, layout.button) != 0ll);
     }
+    return DecodeStatus::Ok;
+}
 
-    for (u8 i = 0u; i < parsed.contact_count; ++i)
+// Decode the report's first `count` finger slots into frame->contacts[first..].
+// The caller keeps count within the report's slots and first + count within
+// kMaxTouchpadContacts.
+DecodeStatus DecodeReportContacts(const PtpDescriptorLayout& layout, const PtpReportHeader& header, u8 count,
+                                  const TouchpadConfig& cfg, u8 first, TouchpadFrame* frame) noexcept
+{
+    const u8* const payload = header.payload;
+    const usize payload_len = header.payload_len;
+    for (u8 i = 0u; i < count; ++i)
     {
         const PtpContactLayout& spec = layout.contacts[i];
         if (!spec.tip_switch.present || !spec.x.present || !spec.y.present)
@@ -1244,7 +1256,7 @@ DecodeStatus DecodeHidPtpReport(const PtpDescriptorLayout& layout, const u8* rep
             return DecodeStatus::InvalidArg;
         }
 
-        TouchpadContact& dst = parsed.contacts[i];
+        TouchpadContact& dst = frame->contacts[first + i];
         dst.tip_switch = (ExtractFieldValue(payload, payload_len, spec.tip_switch) != 0ll);
         dst.confidence =
             spec.confidence.present ? (ExtractFieldValue(payload, payload_len, spec.confidence) != 0ll) : true;
@@ -1260,7 +1272,7 @@ DecodeStatus DecodeHidPtpReport(const PtpDescriptorLayout& layout, const u8* rep
         }
         else
         {
-            dst.contact_id = i;
+            dst.contact_id = static_cast<u8>(first + i);
         }
 
         const i64 raw_x = ExtractFieldValue(payload, payload_len, spec.x);
@@ -1288,15 +1300,122 @@ DecodeStatus DecodeHidPtpReport(const PtpDescriptorLayout& layout, const u8* rep
             }
         }
     }
+    return DecodeStatus::Ok;
+}
 
-    const DecodeStatus status = ValidateFrame(parsed, cfg);
+bool AnyFingerDown(const PtpDescriptorLayout& layout, const PtpReportHeader& header) noexcept
+{
+    for (u8 i = 0u; i < layout.contact_slot_count; ++i)
+    {
+        const PtpFieldSpec& tip = layout.contacts[i].tip_switch;
+        if (tip.present && ValidateFieldBounds(tip, header.payload_len) &&
+            ExtractFieldValue(header.payload, header.payload_len, tip) != 0ll)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+DecodeStatus DecodeHidPtpReport(const PtpDescriptorLayout& layout, const u8* report, usize len, TouchpadFrame* out,
+                                const TouchpadConfig& cfg) noexcept
+{
+    if (report == nullptr || out == nullptr)
+    {
+        return DecodeStatus::InvalidArg;
+    }
+    PtpReportHeader header{};
+    DecodeStatus status = DecodeReportHeader(layout, report, len, cfg, &header);
     if (status != DecodeStatus::Ok)
     {
         return status;
     }
+    if (header.contact_count < 0ll || header.contact_count > static_cast<i64>(layout.contact_slot_count))
+    {
+        return DecodeStatus::ContactCountOob;
+    }
 
-    *out = parsed;
-    return DecodeStatus::Ok;
+    TouchpadFrame parsed{};
+    parsed.contact_count = static_cast<u8>(header.contact_count);
+    parsed.scan_time = header.scan_time;
+    parsed.button_down = header.button_down;
+    status = DecodeReportContacts(layout, header, parsed.contact_count, cfg, 0u, &parsed);
+    if (status == DecodeStatus::Ok)
+    {
+        status = ValidateFrame(parsed, cfg);
+    }
+    if (status == DecodeStatus::Ok)
+    {
+        *out = parsed;
+    }
+    return status;
+}
+
+DecodeStatus PtpFrameAssembler::Ingest(const PtpDescriptorLayout& layout, const u8* report, usize len,
+                                       const TouchpadConfig& cfg, TouchpadFrame* out) noexcept
+{
+    if (report == nullptr || out == nullptr)
+    {
+        return DecodeStatus::InvalidArg;
+    }
+    PtpReportHeader header{};
+    DecodeStatus status = DecodeReportHeader(layout, report, len, cfg, &header);
+    if (status != DecodeStatus::Ok)
+    {
+        return status; // another report id, or damaged: says nothing about the frame in progress
+    }
+
+    const bool same_frame = m_state != State::Idle && header.contact_count == 0ll &&
+                            (!layout.scan_time.present || header.scan_time == m_frame.scan_time);
+    if (same_frame && m_state == State::Skipping)
+    {
+        return DecodeStatus::FrameHeadMissing;
+    }
+    if (!same_frame)
+    {
+        m_state = State::Idle; // a new frame starts; an unfinished one is dropped
+        // A device reports a lift with the finger's tip switch off. A count of 0
+        // beside a finger that is down is the rest of a frame whose start was lost.
+        if (header.contact_count == 0ll && AnyFingerDown(layout, header))
+        {
+            return DecodeStatus::FrameHeadMissing;
+        }
+        m_frame = TouchpadFrame{};
+        m_frame.scan_time = header.scan_time;
+        if (header.contact_count < 0ll || header.contact_count > static_cast<i64>(kMaxTouchpadContacts))
+        {
+            m_state = layout.scan_time.present ? State::Skipping : State::Idle;
+            return DecodeStatus::ContactCountOob;
+        }
+        m_frame.contact_count = static_cast<u8>(header.contact_count);
+        m_frame.button_down = header.button_down; // the first report speaks for the frame
+        m_have = 0u;
+    }
+
+    const u8 missing = static_cast<u8>(m_frame.contact_count - m_have);
+    const u8 take = missing < layout.contact_slot_count ? missing : layout.contact_slot_count;
+    status = DecodeReportContacts(layout, header, take, cfg, m_have, &m_frame);
+    if (status != DecodeStatus::Ok)
+    {
+        // Without a scan time the rest of this frame cannot be told from a lift.
+        m_state = take < missing && layout.scan_time.present ? State::Skipping : State::Idle;
+        return status;
+    }
+    m_have = static_cast<u8>(m_have + take);
+    if (m_have < m_frame.contact_count)
+    {
+        m_state = State::Collecting;
+        return DecodeStatus::FramePartial;
+    }
+    m_state = State::Idle;
+    status = ValidateFrame(m_frame, cfg);
+    if (status == DecodeStatus::Ok)
+    {
+        *out = m_frame;
+    }
+    return status;
 }
 
 DecodeStatus ProcessHidPtpReport(const PtpDescriptorLayout& layout, const u8* report, usize len,
@@ -1589,6 +1708,7 @@ PtpParseStatus TouchpadHidManager::RegisterDevice(const u8* desc, usize desc_len
             slot.layout = parsed_layout;
             slot.tracker_storage.tracker = TouchpadTracker(cfg);
             slot.translator.Configure(gesture_cfg);
+            slot.assembler.Reset();
             slot.reports_ingested = 0u;
             slot.reports_rejected = 0u;
             ++m_active_count;
@@ -1657,7 +1777,12 @@ DecodeStatus TouchpadHidManager::IngestReport(u32 device_id, const u8* report, u
         {
             TouchpadFrame frame{};
             const DecodeStatus status =
-                DecodeHidPtpReport(slot.layout, report, report_len, &frame, slot.tracker_storage.tracker.Config());
+                slot.assembler.Ingest(slot.layout, report, report_len, slot.tracker_storage.tracker.Config(), &frame);
+            if (status == DecodeStatus::FramePartial)
+            {
+                ++slot.reports_ingested;
+                return status;
+            }
             if (status != DecodeStatus::Ok)
             {
                 ++slot.reports_rejected;

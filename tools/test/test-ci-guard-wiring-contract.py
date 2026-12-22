@@ -98,6 +98,7 @@ MANUAL: dict[str, str] = {
     "gen-png-fixtures.py": "fixture generator, output committed",
     "gen-rsa4096-vector.py": "vector generator, output committed",
     "pointer_pictures.py": "library used by tools/test/usb-tablet-smoke.sh and test-pointer-pictures-contract.py",
+    "gen-wycheproof-header.py": "vector generator, output committed",
     "gen-x509-ext-vectors.py": "vector generator, output committed",
     "x509-embedded-extensions.py": "inventory helper used by gen-x509-ext-vectors.py",
     "hda-wav-analyze.py": "called by tools/test/qemu-hda-audible-smoke.sh",

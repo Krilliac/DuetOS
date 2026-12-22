@@ -97,8 +97,9 @@ constexpr u64 kMaxShaderBytesGlobal = 48ull * 1024 * 1024;     // 48 MiB, all us
 struct MemoryTeardownPayload
 {
     bool active;
+    bool needs_unmap; // still mapped into a process: the slot stays live until the unmap succeeded
     bool contiguous_frames_backed;
-    bool skip_free_on_unmap_fail;
+    u32 slot;
     void* host_ptr;
     mm::PhysAddr base_phys;
     u64 page_count;
@@ -326,13 +327,11 @@ MemoryTeardownPayload ExtractMemoryTeardownLocked(u32 slot)
     MemoryTeardownPayload td{};
     td.active = true;
     td.contiguous_frames_backed = rec.contiguous_frames_backed;
-    td.skip_free_on_unmap_fail = true;
+    td.slot = slot;
     td.host_ptr = rec.host_ptr;
     td.base_phys = rec.base_phys;
     td.page_count = rec.page_count;
     td.frame_list = rec.frame_list;
-    td.mapped_as = rec.mapped_as;
-    td.user_mapped_va = rec.user_mapped_va;
     if (rec.owner_pid != 0 && rec.charged_bytes > 0)
     {
         if (g_user_vk_bytes_used >= rec.charged_bytes)
@@ -345,18 +344,72 @@ MemoryTeardownPayload ExtractMemoryTeardownLocked(u32 slot)
     return td;
 }
 
-void FinalizeMemoryTeardown(const MemoryTeardownPayload& td)
+// Start releasing a record that passed MemoryCanFinalizeLocked. The handle dies
+// at once. A record without a mapping leaves the pool here; a mapped one keeps
+// its slot, its charge and its frame list until FinishMemoryTeardown has
+// removed the mapping, because the kernel refuses the unmap while a write lease
+// (a GUI send packet inside the mapping, say) covers it.
+MemoryTeardownPayload BeginMemoryTeardownLocked(u32 slot)
+{
+    auto& rec = g_memory_data[slot];
+    rec.retiring = true;
+    g_memory_pool.owner_pid[slot] = 0;
+    if (rec.mapped_as == nullptr || rec.user_mapped_va == 0 || rec.frame_list == nullptr || rec.page_count == 0)
+        return ExtractMemoryTeardownLocked(slot);
+    rec.unmap_in_flight = true; // keeps every other path away from the slot and the frame list
+    MemoryTeardownPayload td{};
+    td.active = true;
+    td.needs_unmap = true;
+    td.slot = slot;
+    td.page_count = rec.page_count;
+    td.frame_list = rec.frame_list;
+    td.mapped_as = rec.mapped_as;
+    td.user_mapped_va = rec.user_mapped_va;
+    return td;
+}
+
+// Second half, outside g_vk_lock. Returns false when the unmap was refused: the
+// record is then still retiring and charged, and the owner's next allocation or
+// submit, or VkReapByOwner, tries again.
+bool FinishMemoryTeardown(MemoryTeardownPayload td)
 {
     if (!td.active)
-        return;
-    bool unmapped_ok = true;
-    if (td.mapped_as != nullptr && td.user_mapped_va != 0 && td.frame_list != nullptr && td.page_count > 0)
+        return true;
+    if (td.needs_unmap)
     {
-        unmapped_ok =
-            mm::AddressSpaceUnmapBorrowedRangeExpected(td.mapped_as, td.user_mapped_va, td.frame_list, td.page_count);
+        bool unmapped = false;
+        core::Process* cur = core::CurrentProcess();
+        if (cur != nullptr && cur->as == td.mapped_as)
+        {
+            core::ScopedProcessVmTransaction vm_tx(cur);
+            unmapped = mm::AddressSpaceUnmapBorrowedRangeExpected(td.mapped_as, td.user_mapped_va, td.frame_list,
+                                                                  td.page_count);
+        }
+        else
+        {
+            unmapped = mm::AddressSpaceUnmapBorrowedRangeExpected(td.mapped_as, td.user_mapped_va, td.frame_list,
+                                                                  td.page_count);
+        }
+        const u32 slot = td.slot;
+        td = MemoryTeardownPayload{};
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+            auto& rec = g_memory_data[slot];
+            rec.unmap_in_flight = false;
+            if (unmapped)
+            {
+                rec.mapped_as = nullptr;
+                rec.user_mapped_va = 0;
+                rec.map_count = 0;
+                // A submit that started meanwhile drains the slot when it ends.
+                if (MemoryCanFinalizeLocked(rec))
+                    td = ExtractMemoryTeardownLocked(slot);
+            }
+            sync::SpinLockRelease(g_vk_lock, flags);
+        }
+        if (!td.active)
+            return unmapped;
     }
-    if (!unmapped_ok && td.skip_free_on_unmap_fail)
-        return;
     if (td.contiguous_frames_backed)
     {
         if (td.base_phys != mm::kNullFrame && td.page_count > 0)
@@ -367,6 +420,28 @@ void FinalizeMemoryTeardown(const MemoryTeardownPayload& td)
     else if (td.host_ptr != nullptr)
     {
         mm::KFree(td.host_ptr);
+    }
+    return true;
+}
+
+// Finish frees whose unmap was refused earlier.
+void RetryRetiringMemory(u64 owner_pid)
+{
+    for (u32 s = 0; s < kPoolCapacity;)
+    {
+        MemoryTeardownPayload td{};
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+            for (; s < kPoolCapacity && !td.active; ++s)
+            {
+                const auto& rec = g_memory_data[s];
+                if (PoolIsLive(g_memory_pool, s) && rec.owner_pid == owner_pid && rec.retiring &&
+                    MemoryCanFinalizeLocked(rec))
+                    td = BeginMemoryTeardownLocked(s);
+            }
+            sync::SpinLockRelease(g_vk_lock, flags);
+        }
+        (void)FinishMemoryTeardown(td);
     }
 }
 
@@ -1418,6 +1493,7 @@ VkResult VkAllocateMemory(VkDevice dev, u64 size, u32 memory_type_index, VkDevic
     {
         if (size > kMaxUserDeviceMemoryBytes)
             return VkResult::ErrorOutOfDeviceMemory;
+        RetryRetiringMemory(caller);
         if (host_visible)
         {
             page_count = (size + mm::kPageSize - 1u) / mm::kPageSize;
@@ -1544,21 +1620,11 @@ void VkFreeMemory(VkDevice dev, VkDeviceMemory mem)
         }
         else
         {
-            td = ExtractMemoryTeardownLocked(slot);
+            td = BeginMemoryTeardownLocked(slot);
         }
         sync::SpinLockRelease(g_vk_lock, flags);
     }
-    if (!td.active)
-        return;
-
-    core::Process* cur = core::CurrentProcess();
-    if (td.mapped_as != nullptr && td.user_mapped_va != 0 && cur != nullptr && cur->as == td.mapped_as)
-    {
-        core::ScopedProcessVmTransaction vm_tx(cur);
-        FinalizeMemoryTeardown(td);
-        return;
-    }
-    FinalizeMemoryTeardown(td);
+    (void)FinishMemoryTeardown(td);
 }
 
 VkResult VkMapMemory(VkDevice dev, VkDeviceMemory mem, u64 offset, u64 size, void** out_ptr)
@@ -1684,17 +1750,13 @@ VkResult VkMapMemoryUser(VkDevice dev, VkDeviceMemory mem, u64* out_user_va)
             if (PoolIsLive(g_memory_pool, mslot) && rec.generation == map_gen && rec.retiring &&
                 MemoryCanFinalizeLocked(rec))
             {
-                retired_td = ExtractMemoryTeardownLocked(mslot);
+                retired_td = BeginMemoryTeardownLocked(mslot);
             }
         }
         sync::SpinLockRelease(g_vk_lock, flags);
     }
 
-    if (retired_td.active)
-    {
-        core::ScopedProcessVmTransaction vm_tx(caller);
-        FinalizeMemoryTeardown(retired_td);
-    }
+    (void)FinishMemoryTeardown(retired_td);
     if (!ok)
         return VkResult::ErrorMemoryMapFailed;
     *out_user_va = base_va;
@@ -1765,12 +1827,11 @@ void VkUnmapMemory(VkDevice dev, VkDeviceMemory mem)
                 rec.user_mapped_va = 0;
             }
             if (rec.retiring && MemoryCanFinalizeLocked(rec) && unmapped)
-                retired_td = ExtractMemoryTeardownLocked(slot);
+                retired_td = BeginMemoryTeardownLocked(slot);
         }
         sync::SpinLockRelease(g_vk_lock, flags);
     }
-    if (retired_td.active)
-        FinalizeMemoryTeardown(retired_td);
+    (void)FinishMemoryTeardown(retired_td);
 }
 
 VkResult VkFlushMappedMemoryRanges(VkDevice dev, u32 count, const VkDeviceMemory* mems)
@@ -2917,8 +2978,10 @@ VkResult VkCmdExecuteCommands(VkCommandBuffer cb, u32 count, const VkCommandBuff
     const u64 caller = CurrentOwnerPid();
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-        // Only a primary executes others. The replay enforces the one level
-        // again (`nested`), since is_secondary can change after this check.
+        // Only a primary executes others: a secondary that could would be able to
+        // name itself, and the replay recurses on the kernel stack. The replay
+        // enforces the one level again (`nested`), since is_secondary can change
+        // after this check.
         if (!HandleInRange(cb, kCmdBufBase) || !PoolIsLiveForCaller(g_cmdbuf_pool, SlotOf(cb, kCmdBufBase), caller) ||
             g_cmdbuf_data[SlotOf(cb, kCmdBufBase)].is_secondary)
         {
@@ -3296,7 +3359,7 @@ void ReplayCopyImageToBuffer(const CmdRecord& op, u64 owner_pid)
     }
 }
 
-void ReplayBlitImage(const CmdRecord& op, u64 owner_pid)
+void ReplayBlitImage(const CmdRecord& op, u64 owner_pid, ReplayWork* work)
 {
     using ::duetos::core::Sf32;
     using ::duetos::core::Sf32Div;
@@ -3345,6 +3408,8 @@ void ReplayBlitImage(const CmdRecord& op, u64 owner_pid)
 
     for (u32 dy = 0; dy < dh; ++dy)
     {
+        if (ReplayCancelled(work)) // the whole blit is charged up front
+            return;
         for (u32 dx = 0; dx < dw; ++dx)
         {
             u32 rgba[4]{};
@@ -3640,6 +3705,17 @@ static VkImage ResolveFramebufferImage(VkFramebuffer fb_handle, u64 owner_pid)
     return img;
 }
 
+bool ReplayCancelled(ReplayWork* work)
+{
+    if (work != nullptr && work->stopped)
+        return true;
+    if (!sched::SchedCurrentTaskKillPending())
+        return false;
+    if (work != nullptr)
+        work->stopped = true;
+    return true;
+}
+
 bool ReplayWorkCharge(ReplayWork* work, u64 units)
 {
     if (work == nullptr)
@@ -3658,8 +3734,7 @@ bool ReplayWorkCharge(ReplayWork* work, u64 units)
         return true;
     }
     work->until_kill_check = kReplayWorkPerKillCheck;
-    work->stopped = sched::SchedCurrentTaskKillPending();
-    return !work->stopped;
+    return !ReplayCancelled(work);
 }
 
 // Upper bound of what an op that works on whole images or buffers costs. Draws
@@ -3761,6 +3836,11 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid, Re
 
     for (u32 i = 0; i < op_count; ++i)
     {
+        // The replay runs on the submitting thread, inside its syscall, and
+        // cancellation is cooperative: without this look a killed program
+        // would keep its core until the whole tape is through.
+        if (ReplayCancelled(work))
+            return;
         CmdRecord op{};
         {
             const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
@@ -3859,7 +3939,7 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid, Re
             ReplayCopyImage(op, owner_pid);
             break;
         case CmdOp::BlitImage:
-            ReplayBlitImage(op, owner_pid);
+            ReplayBlitImage(op, owner_pid, st.work);
             break;
         case CmdOp::CopyImageToBuffer:
             ReplayCopyImageToBuffer(op, owner_pid);
@@ -4065,8 +4145,9 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
     }
 
     // One budget for all command buffers of this submit. When it runs out, or
-    // the task is being killed, the rest is dropped; the fence is signalled all
-    // the same so that no waiter is left behind.
+    // the task is being killed, the rest is dropped. A replay cut short unwinds
+    // like a finished one (pins, deferred frees, and the fence below, so that no
+    // waiter is left behind), but does not claim success.
     ReplayWork work{};
     for (u32 i = 0; i < cb_count && !work.stopped; ++i)
         ReplayCommandBufferWithOwner(cbs[i], caller, &work, /*nested=*/false);
@@ -4075,7 +4156,6 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
     // shader objects allocated and freed mid-submit while this submit was
     // active) iteratively so the 16 KiB kernel stack never holds
     // kPoolCapacity-sized arrays.
-    core::Process* cur = core::CurrentProcess();
     bool submit_left = false;
     bool overflow_cleared = false;
     for (u32 s = 0; s < kPoolCapacity;)
@@ -4107,7 +4187,7 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
                     const bool foreign_unmapped_drain = (overflow_cleared && rec.mapped_as == nullptr);
                     if (rec.retiring && MemoryCanFinalizeLocked(rec) && (owner_matches || foreign_unmapped_drain))
                     {
-                        mem_td = ExtractMemoryTeardownLocked(s);
+                        mem_td = BeginMemoryTeardownLocked(s);
                         has_mem_td = true;
                     }
                 }
@@ -4141,18 +4221,7 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
                 mm::KFree(sh_td.code_copy);
         }
         if (has_mem_td)
-        {
-            if (mem_td.mapped_as != nullptr && mem_td.user_mapped_va != 0 && cur != nullptr &&
-                cur->as == mem_td.mapped_as)
-            {
-                core::ScopedProcessVmTransaction vm_tx(cur);
-                FinalizeMemoryTeardown(mem_td);
-            }
-            else
-            {
-                FinalizeMemoryTeardown(mem_td);
-            }
-        }
+            (void)FinishMemoryTeardown(mem_td);
     }
     return work.stopped ? VkResult::ErrorDeviceLost : VkResult::Success;
 }
@@ -4621,14 +4690,7 @@ u32 VkReapByOwner(u64 pid)
             {
                 if (PoolIsLive(g_cmdbuf_pool, s) && g_cmdbuf_pool.owner_pid[s] == pid)
                 {
-                    auto& rec = g_cmdbuf_data[s];
-                    ops_to_free = rec.ops;
-                    rec.state = CbState::Initial;
-                    rec.is_secondary = false;
-                    rec.op_count = 0;
-                    rec.op_capacity = 0;
-                    rec.ops = nullptr;
-                    ++rec.generation;
+                    ops_to_free = DetachCmdBufferLocked(s);
                     (void)PoolFree(g_cmdbuf_pool, s);
                     ++reaped;
                     if (ops_to_free != nullptr)
@@ -4703,7 +4765,7 @@ u32 VkReapByOwner(u64 pid)
                     }
                     else
                     {
-                        mem_td = ExtractMemoryTeardownLocked(s);
+                        mem_td = BeginMemoryTeardownLocked(s);
                         has_mem_td = true;
                         ++s;
                         break;
@@ -4712,8 +4774,12 @@ u32 VkReapByOwner(u64 pid)
             }
             sync::SpinLockRelease(g_vk_lock, flags);
         }
-        if (has_mem_td)
-            FinalizeMemoryTeardown(mem_td);
+        // The process has no task left, so nothing should hold a lease any
+        // more. If the unmap is refused all the same, keeping the frames is the
+        // only safe answer: they are still mapped.
+        if (has_mem_td && !FinishMemoryTeardown(mem_td))
+            KLOG_WARN_V("subsystems/graphics", "vk reap: device memory still mapped, bytes kept",
+                        mem_td.page_count * mm::kPageSize);
     }
 
     return reaped;

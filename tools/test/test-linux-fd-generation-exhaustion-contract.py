@@ -96,6 +96,8 @@ class LinuxFdGenerationExhaustionContractTests(unittest.TestCase):
         cls.code = code_only(SOURCE)
         cls.next_generation = function_body(SOURCE, "LinuxFdNextGeneration")
         cls.clear_slot = function_body(SOURCE, "LinuxFdClearSlotLocked")
+        cls.slot_free = function_body(SOURCE, "LinuxFdSlotFreeLocked")
+        cls.slot_unpromised = function_body(SOURCE, "LinuxFdSlotUnpromisedLocked")
         cls.find_lowest = function_body(SOURCE, "LinuxFdFindLowestLocked")
         cls.publish = function_body(SOURCE, "LinuxFdPublishLocked")
         cls.import_exact = function_body(SOURCE, "LinuxFdImportExact")
@@ -148,7 +150,10 @@ int visible = 9;
             self.clear_slot,
             r"slot\.generation\s*=[^;]*Process::kLinuxFdGenerationExhausted",
         )
-        self.assertIn("generation != Process::kLinuxFdGenerationExhausted", self.find_lowest)
+        self.assertIn("generation != Process::kLinuxFdGenerationExhausted", self.slot_free)
+        # Both the search and the count behind a reservation ask that one test.
+        self.assertIn("LinuxFdSlotFreeLocked(p, fd)", self.find_lowest)
+        self.assertIn("LinuxFdSlotFreeLocked(p, i)", self.slot_unpromised)
 
     def test_publish_checks_epoch_before_overwriting_destination(self) -> None:
         ordered(

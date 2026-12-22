@@ -210,7 +210,7 @@ class LinuxSchedSyncSecurityContract(unittest.TestCase):
             "CanaryTrip(",
             "CanaryCheck(",
             "PersistenceCheck(",
-            "Fat32CreateAtPath(",
+            "Fat32WriteAtSlot(",
         )
 
         name_to_handle = function_body(self.extra_syscalls, r"i64\s+DoNameToHandleAt")

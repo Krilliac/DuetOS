@@ -256,7 +256,7 @@ inline constexpr ShellCommandInfo kCommandSet[] = {
     {"print", ShellHelpGroup::Network, "print status|jobs", "IPP / USB PRINT SPOOLER QUEUE", nullptr},
     {"spooler", ShellHelpGroup::Network, "spooler status|jobs", "ALIAS OF PRINT", nullptr},
     {"pkg", ShellHelpGroup::Programs, "pkg list | info|verify|pin|unpin NAME", "PACKAGE STORE (CHANGES NEED ADMIN + CAP PkgInstall)",
-     "pkg remove NAME [--cascade]    pkg demo-seed"},
+     "pkg remove NAME [--cascade]    pkg demo-seed\npkg install SRC SHA256 DEST | verify-file PATH SHA256"},
     {"wg", ShellHelpGroup::Network, "wg status | new PORT | up IF | down | del IF", "WIREGUARD TUNNEL (CHANGES NEED ADMIN; OFF UNTIL `wg up`)",
      "wg peer IF PUBKEY64HEX IPV4 PORT CIDR | wg unblock"},
     {"resolver", ShellHelpGroup::Network, "resolver status | lookup NAME | cache | flush | mdns on|off",
@@ -321,6 +321,8 @@ inline constexpr ShellCommandInfo kCommandSet[] = {
     {"shutdown", ShellHelpGroup::Runtime, "shutdown", "ACPI SOFT-OFF VIA _S5; HALT ON FALLBACK (ADMIN)", nullptr},
     {"poweroff", ShellHelpGroup::Runtime, "poweroff", "ALIAS OF SHUTDOWN", nullptr},
     {"beep", ShellHelpGroup::Devices, "beep [HZ [MS]]", "PC SPEAKER TONE (DEFAULT 1000 HZ, 200 MS)", nullptr},
+    {"narrator", ShellHelpGroup::Devices, "narrator [on|off|test|rate N|volume N]", "SCREEN READER SPEECH AND CAPTIONS",
+     "rate 50..300 (PERCENT)    volume 0..100 (0 = CAPTIONS ONLY)"},
     {"inspect", ShellHelpGroup::KDebug, "inspect syscalls|opcodes|arm ..", "RE / TRIAGE UMBRELLA -> SERIAL (ADMIN)",
      "inspect syscalls KERNEL|CAPS|PATH    inspect opcodes PATH\n"
      "inspect arm ON|OFF|STATUS\n"
@@ -367,7 +369,7 @@ inline constexpr ShellCommandInfo kCommandSet[] = {
     {"lastdump", ShellHelpGroup::KDebug, "lastdump", "STATUS OF THE LAST-BUILT MINIDUMP", nullptr},
     {"loadtest", ShellHelpGroup::KDebug, "loadtest [status | spin|cpu|mem ..]", "STRESS CPU/HEAP TO TEST STABILITY (help LISTS FORMS)", nullptr},
     {"stress", ShellHelpGroup::KDebug, "stress [status | spin|cpu|mem ..]", "ALIAS OF LOADTEST", nullptr},
-    {"bench", ShellHelpGroup::KDebug, "bench kmalloc|kmalloc-scan|mutex|syscall|wakeup|blend|all [ITERS]", "KERNEL MICRO-BENCHMARKS",
+    {"bench", ShellHelpGroup::KDebug, "bench kmalloc|kmalloc-scan|mutex|syscall|wakeup|rand|blend|all [ITERS]", "KERNEL MICRO-BENCHMARKS",
      "bench sched [SECS] | tcp IP PORT [PATH] | aesgcm [KIB]\nbench disk [HANDLE [MIB]]"},
     {"dbg", ShellHelpGroup::KDebug, "dbg ps|mem|dis|bp|regs|watch|scan|sysinfo|syms|threads ..", "IN-KERNEL DEBUGGER (ADMIN)", nullptr},
     {"dfix", ShellHelpGroup::KDebug, "dfix list [N] [--all] [--detector=NAME]", "FIX JOURNAL: TAIL THE LAST N RECORDS",

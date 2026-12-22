@@ -181,12 +181,16 @@ rules are what file mmaps and the page cache depend on:
   `RamVolTruncate` reached under the same lock hold (`node_out`). Looking
   the path up again after the call could already name a different file
   (unlink + create in between). A RamVol note without an id is dropped.
-- **Unlinked while mapped (POSIX).** A Linux mmap takes a node reference
-  (`RamVolNodeAcquire`), and the page-cache context's destroy callback drops
-  it (`RamVolNodeRelease`). An unlink, or a rename that replaces the node,
+- **Unlinked while open or mapped (POSIX).** A Linux open file description
+  takes a node reference when it is created (`LinuxFdPrepare`,
+  `RamVolNodeAcquireById`) and drops it in the release funnel on the last
+  close (`OfdReleaseAndReap` in `proc/linux_ofd_pool.h`). A Linux mmap takes
+  its own, by the descriptor's node id and never by its path, and the
+  page-cache context's destroy callback drops it (`RamVolNodeRelease`). An unlink, or a rename that replaces the node,
   removes the name. A referenced node stays alive as an orphan: out of the
   tree, still in the id index, frames still charged to the quota. Unfaulted
-  or evicted pages of the mapping still read the file's data. The last
+  or evicted pages of the mapping, and every call on the descriptor, still
+  reach the file's data. The last
   release frees it and retires its id. A fill that finds no node is an I/O
   error (SIGBUS), never a zero fill.
 - **Retention.** Dirty pages a writeback could not deliver are retained,
@@ -216,11 +220,9 @@ Create, write and mode rules:
   `RamVolReadNode`, `RamVolWriteFileNode`, `RamVolStatNode`,
   `RamVolChmodNode`, and `RamVolTruncateNode` (leaving `RamVolWriteNode`
   in-place-only for mmap writeback). A rename or recreate under the old path
-  never redirects an open fd. `GAP:` unlinked-while-open retention still
-  requires `RamVolNodeAcquire`/`RamVolNodeRelease` hooks in
-  `kernel/proc/linux_ofd_pool.h`, Win32 `Win32FileHandle` (`file_route.cpp`)
-  stays path-based without a node-id field, and `linux_file_mmap.cpp` still
-  calls `RamVolNodeAcquire(ctx->snap.path)`.
+  never redirects an open fd. `GAP:` a Win32 `Win32FileHandle`
+  (`file_route.cpp`) stays path-based without a node-id field, so it holds
+  no reference.
 - **Metadata quota and caps.** Every post-init RamVol node charges
   `kRamVolNodeQuotaBytes` (256 B, plus `target_len + 1` for symlinks) to
   `g_ram_used_bytes` and refunds it in `RamDestroyNodeLocked`. `RamVolInit`'s

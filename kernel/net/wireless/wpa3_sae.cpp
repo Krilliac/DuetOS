@@ -580,7 +580,8 @@ bool GenerateRandomScalarInRange(const Curve& curve, BigInt* out, u8 out_be[kSae
 {
     u8 rnd[40];
     duetos::crypto::ScopeWipe wipe_rnd{rnd, sizeof(rnd)};
-    duetos::core::RandomFillBytes(rnd, sizeof(rnd));
+    if (!duetos::core::RandomFillKeyBytes(rnd, sizeof(rnd)))
+        return false;
 
     BigInt wide{}, r_minus_1{}, one{}, rem{};
     BigIntSetSmall(&one, 1u);

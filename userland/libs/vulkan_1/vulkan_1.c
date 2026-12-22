@@ -823,8 +823,12 @@ VkResult vkBeginCommandBuffer(VkCommandBuffer cb, const void* pBeginInfo)
 
 VkResult vkEndCommandBuffer(VkCommandBuffer cb)
 {
-    const long long ok = vk_syscall2(VkOp_EndCommandBuffer, 0, (long long)cb);
-    return (ok == 1) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+    /* 2 = a vkCmd* call since Begin was refused for lack of memory (kernel
+     * OpEndCommandBuffer). The buffer is not executable. */
+    const long long rv = vk_syscall2(VkOp_EndCommandBuffer, 0, (long long)cb);
+    if (rv == 2)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    return (rv == 1) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 }
 
 static UINT32 dv_pack_clear_argb(const float* color)

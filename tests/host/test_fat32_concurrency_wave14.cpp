@@ -1081,10 +1081,20 @@ void TestQuotaHooks()
     EXPECT_TRUE(Fat32RmdirAtPath(v0, "D"));
     EXPECT_EQ(g_tally.files, 0);
     EXPECT_EQ(g_tally.freed_bytes, 140);
+    // open(O_CREAT) charges the file it creates, and nothing when the name is
+    // taken.
+    DirEntry made{};
+    EXPECT_TRUE(Fat32CreateEmptyAtPath(v0, "G.TXT", &made) == Fat32CreateStatus::Created);
+    EXPECT_EQ(g_tally.files, 1);
+    EXPECT_TRUE(Fat32CreateEmptyAtPath(v0, "G.TXT", &made) == Fat32CreateStatus::Exists);
+    EXPECT_EQ(g_tally.files, 1);
+    EXPECT_TRUE(Fat32DeleteAtPath(v0, "G.TXT"));
+    EXPECT_EQ(g_tally.files, 0);
     // Over quota: nothing is created.
     g_tally.refuse = true;
     EXPECT_TRUE(Fat32CreateAtPath(v0, "E.TXT", body, 1u) < 0);
     EXPECT_FALSE(Fat32MkdirAtPath(v0, "F"));
+    EXPECT_TRUE(Fat32CreateEmptyAtPath(v0, "E.TXT", &made) == Fat32CreateStatus::OverQuota);
     DirEntry entry{};
     EXPECT_FALSE(Fat32LookupPath(v0, "E.TXT", &entry));
     EXPECT_FALSE(Fat32LookupPath(v0, "F", &entry));

@@ -576,6 +576,32 @@ void HostOutShim(const char* text, void* ctx)
     }
 }
 
+// The run of /bin/duet-pkg that `pkg install` / `pkg verify-file` asked for.
+struct ToolRun
+{
+    std::vector<std::string> argv;
+    bool writes_files = false;
+};
+std::vector<ToolRun> g_tool_runs;
+i32 g_tool_exit = 0;
+} // namespace
+
+namespace duetos::core::shell::internal
+{
+#include "wave22_tmp_leaf.inc"
+#include "wave22_fat_leaf.inc"
+#include "wave22_disk_alias_path.inc"
+
+i32 ShellRunDuetPkg(u32 argc, const char* const* argv, bool writes_files)
+{
+    g_tool_runs.push_back({std::vector<std::string>(argv, argv + argc), writes_files});
+    return g_tool_exit;
+}
+} // namespace duetos::core::shell::internal
+
+namespace
+{
+
 void TestShellCmdPkgAndRdpOps()
 {
     using namespace duetos::core::shell::internal;
@@ -598,6 +624,18 @@ void TestShellCmdPkgAndRdpOps()
     EXPECT_EQ(cap.last_exit, 1);
     EXPECT_NE(cap.output.find("DENIED"), std::string::npos);
     EXPECT_EQ(GlobalPkgCount(), 0u);
+
+    // Installing a file and reading one for its digest are refused the same way.
+    const std::string pin(64u, 'a');
+    cap.output.clear();
+    CmdPkg(("install /tmp/src " + pin + " /tmp/dst").c_str());
+    EXPECT_EQ(cap.last_exit, 1);
+    EXPECT_NE(cap.output.find("PKG INSTALL: DENIED (admin role required)"), std::string::npos);
+    cap.output.clear();
+    CmdPkg(("verify-file /tmp/src " + pin).c_str());
+    EXPECT_EQ(cap.last_exit, 1);
+    EXPECT_NE(cap.output.find("PKG VERIFY-FILE: DENIED (admin role required)"), std::string::npos);
+    EXPECT_EQ(g_tool_runs.size(), 0u);
 
     cap.output.clear();
     CmdPkg("list");
@@ -631,6 +669,16 @@ void TestShellCmdPkgAndRdpOps()
     EXPECT_EQ(cap.last_exit, 1);
     EXPECT_NE(cap.output.find("DENIED"), std::string::npos);
 
+    // An admin line is not enough: the session must hold kCapPkgInstall.
+    cap.output.clear();
+    CmdPkg(("install /tmp/src " + pin + " /tmp/dst").c_str());
+    EXPECT_EQ(cap.last_exit, 1);
+    CmdPkg(("verify-file /tmp/src " + pin).c_str());
+    EXPECT_EQ(cap.last_exit, 1);
+    EXPECT_NE(cap.output.find("PKG INSTALL: DENIED (active unlocked session"), std::string::npos);
+    EXPECT_NE(cap.output.find("PKG VERIFY-FILE: DENIED (active unlocked session"), std::string::npos);
+    EXPECT_EQ(g_tool_runs.size(), 0u);
+
     // Even after direct init, `rdp bind <sid_limited>` fails closed with CapDenied!
     EXPECT_EQ(GlobalRdpInit(1280u, 720u), RdpServerStatus::Ok);
     cap.output.clear();
@@ -641,6 +689,77 @@ void TestShellCmdPkgAndRdpOps()
 
     // --- Part C: Switch back to admin session (sid=1) with full caps ---
     EXPECT_EQ(GlobalOpsSwitchSession(1u, true), SessionStatus::Ok);
+
+    // `pkg install`: write authority, the words as typed (a quoted path may
+    // hold a space), and the tool's exit code as the command's.
+    {
+        char a0[] = "pkg";
+        char a1[] = "install";
+        char a2[] = "/disk/0/my package.bin";
+        std::string a3 = pin;
+        char a4[] = "/disk/0/out.bin";
+        char* argv[] = {a0, a1, a2, a3.data(), a4};
+        g_tool_exit = 1;
+        CmdPkg(5u, argv);
+        EXPECT_EQ(cap.last_exit, 1);
+        g_tool_exit = 0;
+        CmdPkg(5u, argv);
+        EXPECT_EQ(cap.last_exit, 0);
+        EXPECT_EQ(g_tool_runs.size(), 2u);
+        const std::vector<std::string> want = {"duet-pkg", "install", a2, pin, a4};
+        EXPECT_TRUE(!g_tool_runs.empty() && g_tool_runs.back().argv == want && g_tool_runs.back().writes_files);
+
+        // A missing destination is a usage error, not a run.
+        CmdPkg(4u, argv);
+        EXPECT_EQ(cap.last_exit, 2);
+        EXPECT_EQ(g_tool_runs.size(), 2u);
+    }
+    // `pkg verify-file`: no write authority.
+    {
+        CmdPkg(("verify-file /disk/0/src " + pin).c_str());
+        EXPECT_EQ(cap.last_exit, 0);
+        const std::vector<std::string> want = {"duet-pkg", "verify", "/disk/0/src", pin};
+        EXPECT_EQ(g_tool_runs.size(), 3u);
+        EXPECT_TRUE(!g_tool_runs.empty() && g_tool_runs.back().argv == want && !g_tool_runs.back().writes_files);
+    }
+    // The tool knows only the mount, /disk/0; /fat is a name of this shell.
+    // The longest name still arrives whole.
+    {
+        const std::string leaf(200, 'n');
+        CmdPkg(("install /fat/F.TOML " + pin + " /fat/OUT.BIN").c_str());
+        const std::vector<std::string> install = {"duet-pkg", "install", "/disk/0/F.TOML", pin, "/disk/0/OUT.BIN"};
+        EXPECT_TRUE(g_tool_runs.back().argv == install);
+        std::string verb = "verify-file";
+        std::string path = "/fat/" + leaf;
+        std::string hex = pin;
+        char a0[] = "pkg";
+        char* argv[] = {a0, verb.data(), path.data(), hex.data()};
+        CmdPkg(4u, argv);
+        const std::vector<std::string> verify = {"duet-pkg", "verify", "/disk/0/" + leaf, pin};
+        EXPECT_TRUE(g_tool_runs.back().argv == verify);
+    }
+    // The shell's /tmp and the programs' /tmp are two stores: the tool would
+    // check or write a file that this shell's ls, cat and rm cannot see.
+    {
+        const size_t runs = g_tool_runs.size();
+        const std::string refused[] = {
+            "install /tmp/src " + pin + " /disk/0/out",
+            "install /disk/0/src " + pin + " /tmp/out",
+            "verify-file /tmp/src " + pin,
+            "verify-file /tmp " + pin,
+        };
+        for (const std::string& line : refused)
+        {
+            cap.output.clear();
+            cap.last_exit = 0;
+            CmdPkg(line.c_str());
+            EXPECT_EQ(cap.last_exit, 1);
+            EXPECT_NE(cap.output.find("/tmp IS NOT THE SHELL'S /tmp"), std::string::npos);
+        }
+        EXPECT_EQ(g_tool_runs.size(), runs);
+        CmdPkg(("verify-file /tmpfile " + pin).c_str());
+        EXPECT_EQ(g_tool_runs.size(), runs + 1u);
+    }
 
     cap.output.clear();
     CmdPkg("demo-seed");

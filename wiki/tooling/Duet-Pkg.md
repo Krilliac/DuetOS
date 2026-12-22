@@ -75,13 +75,17 @@ symlink + register pipeline as the remote install — minus the
 signature step (the operator passing a path is the trust gate;
 a loud stderr warning surfaces the choice). The recipe
 `Builder` in `src/build/builder.{hpp,cpp}` parses
-`recipe.toml`, downloads the source tarball (verified only when the
-recipe sets `source_sha256`; without it the download is not checked and
-no warning is printed), runs
+`recipe.toml`, downloads the source tarball and checks it
+against the recipe's `source_sha256`, runs
 the build system (`cmake | make | script`) into a staging
 prefix, packages staging into a `.tar.gz`, and hands the
 result to `InstallLocal`. The CLI's `install-local` and
-`build` subcommands wire both.
+`build` subcommands wire both. A recipe without `source_sha256`
+is refused before anything is downloaded;
+`--allow-unverified-source` builds it anyway and prints a
+warning. `--insecure` (no TLS checks) does not waive the hash.
+An unknown key in a recipe is an error that names the key, so
+a misspelled `source_sha256` is not read as "no hash".
 
 Phase 7 added the search surface + the maintainer-side
 packaging tool + the validating CI workflow. The
@@ -211,7 +215,7 @@ set. Exit codes: 0 on success, 2 for argument / shape errors,
 
 ## On-target binary (`/bin/duet-pkg`)
 
-A ring-3 native ELF named `duet-pkg` (v0.2.0-pinned) ships in the DuetOS
+A ring-3 native ELF named `duet-pkg` (v0.3.0-pinned) ships in the DuetOS
 ramfs at `/bin/duet-pkg` (built from
 `userland/native-apps/duet-pkg/duet-pkg.c` + header-only
 `duet_pkg_core.h` via `duetos_native_app()`). An embedded fixture at
@@ -220,14 +224,66 @@ ramfs at `/bin/duet-pkg` (built from
 SHA-256 pin lets the boot selftest verify real file I/O, tamper
 rejection, and atomic local installation on every boot.
 
+How to start it, and what it may do then:
+
+| Where | Command | Authority of the tool |
+|-------|---------|-----------------------|
+| Ring-3 shell (`svc start duet-term`) | `duet-pkg hash TEXT`, `duet-pkg version`, ... | The shell's least-privilege set and the sandbox root: no file write, no mounted volumes. `install` fails, and `verify` sees only the sandbox's own files. |
+| Kernel shell, admin | `pkg verify-file PATH SHA256` | Console and file read, trusted root. |
+| Kernel shell, admin | `pkg install SRC SHA256 DEST` | Console, file read and file write, trusted root. |
+| Service manager, at boot | (row `duet-pkg` in `kernel/core/service.cpp`) | The full trusted set and the trusted root; no arguments, so it runs `selftest` only. |
+| Kernel shell, admin | `live-update reload /bin/duet-pkg` | As for every `/bin` program: the full trusted set and the trusted root; no arguments, so `selftest` only. |
+
+The two kernel-shell verbs pass the same gate as `pkg remove` (an admin on the
+calling line and an unlocked session with `kCapPkgInstall`); anyone else gets
+`DENIED` and nothing is started. `kernel/shell/shell_pkg_tool.cpp` runs the copy
+embedded in the kernel image, never a file from a disk, copies its output to the
+console and returns its exit code. `SRC` and `DEST` are full paths as programs
+see them (`/disk/0/...`, `/bin/...`); the shell's `/fat/...` alias works too. A
+file installed this way is not a package: it does not appear in `pkg list`.
+GAP: `/tmp` paths are refused. Programs see the RAM volume there, the kernel
+shell its own small tmpfs, so the shell's `ls`, `cat` and `rm` would not find
+what the tool wrote. This can go once the shell's `/tmp` goes through the VFS.
+
+**Stopping it.** The shell polls its interrupt flag every 10 ms while the tool
+runs, also while the tool prints nothing. An interrupt kills the tool, the exit
+code is 130 and `DEST` is untouched, but the temp file stays. Only an interrupt
+in the tool's last moments, after the rename, gives 130 for an install that is
+complete: `pkg verify-file DEST SHA256` tells. The tool names the temp file
+before it copies the first byte (`[duet-pkg] writing /disk/0/big.out.49.part`),
+and `fatrm` removes it when it is on the first FAT32 volume (`/disk/0`, `/fat`).
+GAP: the kernel shell has no command that removes a file from another volume.
+A Ctrl+C from before the command does not count.
+A leftover can be the `SRC` of a later install. If it has the very name that
+run's temp file would get, the tool refuses and touches nothing; the next run has
+another number.
+GAP: Ctrl+C typed at the machine does not stop a command that was typed there.
+`ShellSubmit` runs the command on the task that reads the keyboard, so the key is
+read after the command has ended, and the desktop takes no keys until then. The
+same holds for COM1. A command typed on one of the two can be stopped from the
+other, as long as that one is at its prompt.
+GAP: the interrupt does not say where it came from. Once the desktop is past the
+sign-in screen, a Ctrl+C on COM1 stops an install that an admin runs at the
+machine, also when nobody is signed in on COM1. It can only stop it: `DEST` stays
+as it was, unless the install had already finished.
+
+**Large files.** The tool has no size limit, the file system has. FAT32
+(`AppendAtLoc`, `kernel/fs/fat32_write.cpp`) refuses to append to a file of more
+than 65536 clusters (256 MiB with 4 KiB clusters, 32 MiB with 512-byte ones):
+`cannot write the temporary file`. Every append also walks the file's cluster
+chain from the start, so a copy gets slower as it grows. Two runs in QEMU
+with 4 KiB clusters took about 360 s and 465 s for 60 MiB; in the faster one the
+first 14 MiB took 40 s and the last 14 MiB 105 s. While a copy runs the tool
+prints a line every 5 s: `[duet-pkg] 12 MiB written to /disk/0/big.out.49.part`.
+
 Subcommands today:
 
 | Subcommand | Behaviour |
 |------------|-----------|
 | `selftest` | Runs FIPS 180-4 SHA-256 NIST KATs, streaming-update parity, 64-hex pin verify/tamper rejection, live `/bin/duet-pkg-fixture.toml` verification, and atomic local install to `/tmp/duet-pkg-selftest.toml`. Emits `[duet-pkg-selftest] PASS (sha256 vectors + streaming parity + pin verify + tamper reject + file verify + local install)` on success. Run automatically when spawned with no argv. |
 | `hash <string>` | Prints SHA-256 of an argv string. |
-| `verify <path> <sha256-hex>` | Reads a local file (up to 4 MiB, 3-way overflow probe) and verifies its SHA-256 in constant time against an exact 64-hex pin. |
-| `install <src> <sha256-hex> <dest>` | Verifies `<src>` against `<sha256-hex>` before touching `<dest>`, then writes `<dest>.<pid>.part` and atomically renames it over `<dest>` (unlinking the temp on error). A killed install leaves its temp behind; it does not block later installs. |
+| `verify <path> <sha256-hex>` | Streams a local file through a 64 KiB buffer and compares its SHA-256 in constant time with an exact 64-hex pin. |
+| `install <src> <sha256-hex> <dest>` | Copies `<src>` to `<dest>.<task id>.part`, hashing the bytes it writes, and renames that over `<dest>` only when the digest matches. Refused, with nothing deleted, when `<src>` has that temp name (compared without ASCII case). On a mismatch or any error the temp is unlinked and `<dest>` is untouched. A killed install leaves its temp behind; it does not block later installs. |
 | `version` / `--version` / `-V` | Prints version + tagline. |
 | `help` / `--help` / `-h` | Lists subcommands. |
 

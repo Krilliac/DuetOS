@@ -981,6 +981,17 @@ duetos::u32 QueuedFramesForOwner(duetos::u64 owner_pid, duetos::u32 stream)
     return queued;
 }
 
+duetos::u32 UsbQueuedFramesForProducer(duetos::u32 producer_id)
+{
+    if (producer_id >= kMaxAudioProducers || !UsbIsTheOutput())
+        return 0;
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    const AudioProducerSlot& slot = g_cursor_table.slots[producer_id];
+    const duetos::u32 queued = slot.active ? drivers::usb::UsbAudioPrimaryQueuedFrames(slot.usb_abs_frame) : 0u;
+    sync::SpinLockRelease(g_mixer_lock, flags);
+    return queued;
+}
+
 duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid)
 {
     auto flags = sync::SpinLockAcquire(g_mixer_lock);

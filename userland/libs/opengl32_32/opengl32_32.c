@@ -22,6 +22,8 @@ int _fltused = 0;
 #define GL32_NOINLINE
 #endif
 
+#include "../common/duet_gl_pixels.h"
+
 typedef unsigned char GLboolean;
 typedef unsigned char GLubyte;
 typedef unsigned short GLushort;
@@ -102,6 +104,8 @@ typedef struct _GL32Context
     float* depthbuf;
     GLsizei fb_w;
     GLsizei fb_h;
+    int pack_align; /* GL_PACK_ALIGNMENT / GL_UNPACK_ALIGNMENT: 1, 2, 4 or 8 */
+    int unpack_align;
 
     /* Heap-allocated 2D texture table (GL32_MAX_TEX entries) */
     Gl32Tex* textures;
@@ -791,6 +795,8 @@ __declspec(dllexport) HGLRC __stdcall wglCreateContext(HDC hdc)
             c->color_mask = 1;
             c->cull_mode = 0x0405u;  /* GL_BACK */
             c->front_face = 0x0901u; /* GL_CCW */
+            c->pack_align = 4;
+            c->unpack_align = 4;
             gl32_mat_ident(c->mv_stack[0]);
             gl32_mat_ident(c->proj_stack[0]);
             c->cur_r = 1.0f;
@@ -1316,58 +1322,53 @@ __declspec(dllexport) void __stdcall glDrawElements(GLenum mode, GLsizei count, 
 
 /* --- 2D Textures --- */
 
-static DWORD gl32_convert_texel(const unsigned char* src, GLenum format, GLenum type, unsigned* out_step)
+/* Layout of client pixels, or raise the GL error and return 0: the caller must
+ * not touch the client buffer then. */
+static int gl32_pixel_layout(GLenum format, GLenum type, DuetGlLayout* out)
 {
-    if (type == 0x1406u /* GL_FLOAT */)
+    const GLenum err = DuetGlPixelLayout(format, type, out);
+    if (err != DUET_GL_NO_ERROR)
+        g_cur_ctx->last_error = err;
+    return err == DUET_GL_NO_ERROR;
+}
+
+/* The same for texture data. GAP: depth texels cannot be uploaded, textures are
+ * 8-bit colour -- revisit with depth textures. */
+static int gl32_upload_layout(GLenum format, GLenum type, DuetGlLayout* out)
+{
+    if (!gl32_pixel_layout(format, type, out))
+        return 0;
+    if (out->chan[0] != DUET_GL_CH_DEPTH)
+        return 1;
+    g_cur_ctx->last_error = DUET_GL_INVALID_OPERATION;
+    return 0;
+}
+
+/* Bytes from one client row to the next. align is 1, 2, 4 or 8. */
+static unsigned gl32_row_stride(GLsizei width, const DuetGlLayout* layout, int align)
+{
+    const unsigned a = (unsigned)align;
+    return ((unsigned)width * layout->texel_size + a - 1u) & ~(a - 1u);
+}
+
+static void gl32_upload_rows(Gl32Tex* t, GLint xoff, GLint yoff, GLsizei w, GLsizei h, const DuetGlLayout* layout,
+                             const void* pixels)
+{
+    const unsigned row_bytes = gl32_row_stride(w, layout, g_cur_ctx->unpack_align);
+    for (GLsizei y = 0; y < h; ++y)
     {
-        const float* fp = (const float*)src;
-        if (format == 0x1908u /* GL_RGBA */)
+        const unsigned char* src = (const unsigned char*)pixels + (unsigned)y * row_bytes;
+        const GLint dy = yoff + y;
+        if (dy < 0 || dy >= t->h)
+            continue;
+        for (GLsizei x = 0; x < w; ++x)
         {
-            *out_step = 16u;
-            return gl32_pack_rgba(fp[0], fp[1], fp[2], fp[3]);
+            const GLint dx = xoff + x;
+            if (dx >= 0 && dx < t->w)
+                t->bgra[(unsigned)dy * (unsigned)t->w + (unsigned)dx] =
+                    DuetGlLoadTexel(src + (unsigned)x * layout->texel_size, layout);
         }
-        if (format == 0x1907u /* GL_RGB */)
-        {
-            *out_step = 12u;
-            return gl32_pack_rgba(fp[0], fp[1], fp[2], 1.0f);
-        }
-        *out_step = 4u;
-        return gl32_pack_rgba(fp[0], fp[0], fp[0], 1.0f);
     }
-    /* GL_UNSIGNED_BYTE */
-    if (format == 0x1908u /* GL_RGBA */)
-    {
-        *out_step = 4u;
-        return ((DWORD)src[3] << 24) | ((DWORD)src[0] << 16) | ((DWORD)src[1] << 8) | (DWORD)src[2];
-    }
-    if (format == 0x80E1u /* GL_BGRA */)
-    {
-        *out_step = 4u;
-        return ((DWORD)src[3] << 24) | ((DWORD)src[2] << 16) | ((DWORD)src[1] << 8) | (DWORD)src[0];
-    }
-    if (format == 0x1907u /* GL_RGB */)
-    {
-        *out_step = 3u;
-        return 0xFF000000u | ((DWORD)src[0] << 16) | ((DWORD)src[1] << 8) | (DWORD)src[2];
-    }
-    if (format == 0x80E0u /* GL_BGR */)
-    {
-        *out_step = 3u;
-        return 0xFF000000u | ((DWORD)src[2] << 16) | ((DWORD)src[1] << 8) | (DWORD)src[0];
-    }
-    if (format == 0x190Au /* GL_LUMINANCE_ALPHA */)
-    {
-        *out_step = 2u;
-        return ((DWORD)src[1] << 24) | ((DWORD)src[0] << 16) | ((DWORD)src[0] << 8) | (DWORD)src[0];
-    }
-    if (format == 0x1906u /* GL_ALPHA */)
-    {
-        *out_step = 1u;
-        return ((DWORD)src[0] << 24) | 0x00FFFFFFu;
-    }
-    /* GL_LUMINANCE / single channel */
-    *out_step = 1u;
-    return 0xFF000000u | ((DWORD)src[0] << 16) | ((DWORD)src[0] << 8) | (DWORD)src[0];
 }
 
 __declspec(dllexport) void __stdcall glGenTextures(GLsizei n, GLuint* textures)
@@ -1423,6 +1424,10 @@ __declspec(dllexport) void __stdcall glTexImage2D(GLenum target, GLint level, GL
         return;
     if (g_cur_ctx->bound_tex == 0u)
         return;
+    /* Without data the pair describes nothing we store, so any is accepted. */
+    DuetGlLayout layout;
+    if (pixels && !gl32_upload_layout(format, type, &layout))
+        return;
     Gl32Tex* t = gl32_find_tex(g_cur_ctx, g_cur_ctx->bound_tex, 1);
     if (!t)
         return;
@@ -1447,13 +1452,7 @@ __declspec(dllexport) void __stdcall glTexImage2D(GLenum target, GLint level, GL
             t->bgra[i] = 0xFFFFFFFFu;
         return;
     }
-    const unsigned char* src = (const unsigned char*)pixels;
-    for (unsigned i = 0u; i < count; ++i)
-    {
-        unsigned step = 4u;
-        t->bgra[i] = gl32_convert_texel(src, format, type, &step);
-        src += step;
-    }
+    gl32_upload_rows(t, 0, 0, w, h, &layout, pixels);
 }
 
 __declspec(dllexport) void __stdcall glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
@@ -1466,20 +1465,10 @@ __declspec(dllexport) void __stdcall glTexSubImage2D(GLenum target, GLint level,
     Gl32Tex* t = gl32_find_tex(g_cur_ctx, g_cur_ctx->bound_tex, 0);
     if (!t || !t->bgra)
         return;
-    const unsigned char* src = (const unsigned char*)pixels;
-    for (GLsizei y = 0; y < height; ++y)
-    {
-        for (GLsizei x = 0; x < width; ++x)
-        {
-            unsigned step = 4u;
-            DWORD px = gl32_convert_texel(src, format, type, &step);
-            src += step;
-            GLint dx = xoffset + x;
-            GLint dy = yoffset + y;
-            if (dx >= 0 && dx < t->w && dy >= 0 && dy < t->h)
-                t->bgra[(unsigned)dy * (unsigned)t->w + (unsigned)dx] = px;
-        }
-    }
+    DuetGlLayout layout;
+    if (!gl32_upload_layout(format, type, &layout))
+        return;
+    gl32_upload_rows(t, xoffset, yoffset, width, height, &layout, pixels);
 }
 
 __declspec(dllexport) void __stdcall glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat, GLint x,
@@ -1565,6 +1554,12 @@ __declspec(dllexport) void __stdcall glGetIntegerv(GLenum pname, GLint* params)
         params[1] = g_cur_ctx ? g_cur_ctx->vp_y : 0;
         params[2] = g_cur_ctx ? g_cur_ctx->vp_w : 800;
         params[3] = g_cur_ctx ? g_cur_ctx->vp_h : 600;
+        break;
+    case 0x0D05u: /* GL_PACK_ALIGNMENT */
+        *params = g_cur_ctx ? g_cur_ctx->pack_align : 4;
+        break;
+    case 0x0CF5u: /* GL_UNPACK_ALIGNMENT */
+        *params = g_cur_ctx ? g_cur_ctx->unpack_align : 4;
         break;
     case 0x0D33u:
         *params = 1024;
@@ -1815,52 +1810,48 @@ __declspec(dllexport) void __stdcall glFrontFace(GLenum mode)
         g_cur_ctx->front_face = mode;
 }
 
+/* GAP: GL_*_ROW_LENGTH and GL_*_SKIP_* are accepted and ignored -- revisit with
+ * a program that uploads part of a larger image. */
 __declspec(dllexport) void __stdcall glPixelStorei(GLenum pname, GLint param)
 {
-    (void)pname;
-    (void)param;
+    const int pack = pname == 0x0D05u /* GL_PACK_ALIGNMENT */;
+    if (!g_cur_ctx || (!pack && pname != 0x0CF5u /* GL_UNPACK_ALIGNMENT */))
+        return;
+    if (param != 1 && param != 2 && param != 4 && param != 8)
+        g_cur_ctx->last_error = 0x0501u; /* GL_INVALID_VALUE */
+    else if (pack)
+        g_cur_ctx->pack_align = param;
+    else
+        g_cur_ctx->unpack_align = param;
 }
 
 __declspec(dllexport) void __stdcall glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type,
                                                   void* data)
 {
-    (void)type;
-    if (!data || w <= 0 || h <= 0)
+    const GL32Context* c = g_cur_ctx;
+    if (!c || !data || w <= 0 || h <= 0)
         return;
-    unsigned char* out = (unsigned char*)data;
-    GL32Context* c = g_cur_ctx;
+    DuetGlLayout layout;
+    if (!gl32_pixel_layout(format, type, &layout))
+        return;
+    const unsigned row_bytes = gl32_row_stride(w, &layout, c->pack_align);
     for (GLsizei row = 0; row < h; ++row)
     {
+        unsigned char* out = (unsigned char*)data + (unsigned)row * row_bytes;
         for (GLsizei col = 0; col < w; ++col)
         {
+            const GLint fx = x + col;
+            const GLint fy = c->fb_h - 1 - (y + row);
             DWORD bgra = 0xFF000000u;
-            if (c && c->backbuf)
+            float depth = 1.0f;
+            if (c->backbuf && fx >= 0 && fx < c->fb_w && fy >= 0 && fy < c->fb_h)
             {
-                GLint fx = x + col;
-                GLint fy = c->fb_h - 1 - (y + row);
-                if (fx >= 0 && fx < c->fb_w && fy >= 0 && fy < c->fb_h)
-                    bgra = c->backbuf[(unsigned)fy * (unsigned)c->fb_w + (unsigned)fx];
+                const unsigned at = (unsigned)fy * (unsigned)c->fb_w + (unsigned)fx;
+                bgra = c->backbuf[at];
+                if (c->depthbuf)
+                    depth = c->depthbuf[at];
             }
-            unsigned char b = (unsigned char)(bgra & 0xFFu);
-            unsigned char g = (unsigned char)((bgra >> 8) & 0xFFu);
-            unsigned char r = (unsigned char)((bgra >> 16) & 0xFFu);
-            unsigned char a = (unsigned char)((bgra >> 24) & 0xFFu);
-            unsigned off = ((unsigned)row * (unsigned)w + (unsigned)col) * 4u;
-            if (format == 0x80E1u /* GL_BGRA */)
-            {
-                out[off + 0u] = b;
-                out[off + 1u] = g;
-                out[off + 2u] = r;
-                out[off + 3u] = a;
-            }
-            else
-            {
-                /* GL_RGBA default */
-                out[off + 0u] = r;
-                out[off + 1u] = g;
-                out[off + 2u] = b;
-                out[off + 3u] = a;
-            }
+            DuetGlStoreTexel(out + (unsigned)col * layout.texel_size, &layout, bgra, depth);
         }
     }
 }

@@ -9,7 +9,13 @@
  * Synopsys DesignWare APB I2C (Intel LPSS / AMD FCH) controller discovery,
  * register framing, and read-only capability diagnostics.
  *
- * HARDWARE-SAFETY CONTRACT (strictly non-destructive):
+ * HARDWARE-SAFETY CONTRACT:
+ *   - Transfers exist only on DesignWare controllers, through `DwI2cMaster`,
+ *     and only to addresses its caller put on the allow-list with
+ *     `AllowTarget`. That list refuses every reserved, SPD and PMIC address,
+ *     and a transfer to an address that is not on it touches no register.
+ *     The one caller (drivers/input/i2c_hid_task.cpp) takes its addresses
+ *     from ACPI PNP0C50 devices. There is no SMBus transfer path.
  *   - Discovery and capability probes ONLY read PCI config headers, BAR
  *     descriptors, and read-only controller status/parameter registers
  *     (`HST_STS`, `IC_CON`, `IC_STATUS`, `IC_COMP_PARAM_1`, `IC_COMP_VERSION`,
@@ -133,6 +139,20 @@ inline constexpr u32 kCon10BitSlave = 1u << 3u;
 inline constexpr u32 kCon10BitMaster = 1u << 4u;
 inline constexpr u32 kConRestartEn = 1u << 5u;
 inline constexpr u32 kConSlaveDisable = 1u << 6u;
+
+// IC_ENABLE / IC_ENABLE_STATUS bits
+inline constexpr u32 kEnableOn = 1u << 0u;
+inline constexpr u32 kEnableAbort = 1u << 1u; // reads back 0 when the abort is done
+
+// IC_RAW_INTR_STAT bits
+inline constexpr u32 kIntrRxOver = 1u << 1u;
+inline constexpr u32 kIntrTxAbrt = 1u << 6u;
+inline constexpr u32 kIntrStopDet = 1u << 9u;
+
+// IC_TX_ABRT_SOURCE bits
+inline constexpr u32 kAbrtAddr7Nack = 1u << 0u;
+inline constexpr u32 kAbrtDataNack = 1u << 3u;
+inline constexpr u32 kAbrtArbLost = 1u << 12u;
 
 // IC_TAR bits
 inline constexpr u32 kTarAddr7Mask = 0x7Fu;
@@ -360,6 +380,88 @@ DwI2cCaps DecodeDwCapabilities(u32 comp_type, u32 comp_version, u32 comp_param1,
 /// `Unsupported` if `IC_COMP_TYPE` does not match DesignWare I2C, or `Ok` with
 /// decoded capabilities populated in `*out`.
 ::duetos::core::Result<void> ProbeDwI2cReadOnly(const DwI2cReadOps& ops, DwI2cCaps* out) noexcept;
+
+// ---------------------------------------------------------------------------
+// DesignWare I2C master transfers (polled, allow-listed targets only)
+// ---------------------------------------------------------------------------
+
+inline constexpr u32 kDwI2cMaxTargets = 4u;
+inline constexpr u32 kDwI2cMaxTransferBytes = 8192u; // write + read, one direction each
+
+/// Register and time access for `DwI2cMaster`. All four callbacks are needed.
+struct DwI2cMasterOps
+{
+    void* ctx = nullptr;
+    u32 (*read32)(void* ctx, u32 offset) = nullptr;
+    void (*write32)(void* ctx, u32 offset, u32 value) = nullptr;
+    u64 (*now_us)(void* ctx) = nullptr;
+    /// Called once per polling pass. `quiet_us` is about how long the bus still
+    /// needs without anything from this side: a caller may give up the CPU for
+    /// that time, or longer if it does not mind the delay. 0: the wait must be
+    /// a few microseconds.
+    void (*pause)(void* ctx, u32 quiet_us) = nullptr;
+};
+
+/// Bus speed and SCL counts (in controller clock cycles).
+struct DwI2cTiming
+{
+    DwI2cSpeed speed = DwI2cSpeed::Fast400k; // Standard100k or Fast400k
+    u16 hcnt = 0u;
+    u16 lcnt = 0u;
+    u32 sda_hold = 0u; // 0 = keep what the firmware set
+};
+
+/// Counts for a controller whose clock is not known. They are right for the
+/// fastest clock these blocks are fed (216 MHz, Intel Cannon Lake and later);
+/// a slower clock only makes the bus slower, never faster than the standard.
+DwI2cTiming DwI2cTimingForUnknownClock(DwI2cSpeed speed) noexcept;
+
+/// Polled master on one DesignWare controller.
+///
+/// Ownership: holds copies of the ops and no memory. Thread affinity: one task;
+/// there is no lock. No allocation. Every wait is bounded by `now_us`.
+/// Errors: PermissionDenied (address not allowed; no register was touched),
+/// InvalidArgument, BadState (not initialised), NoDevice (not a DesignWare
+/// block, or it stopped decoding), Busy (another master holds the bus, or
+/// arbitration was lost), NotReady (the target did not acknowledge),
+/// Timeout, IoError (any other controller abort).
+class DwI2cMaster
+{
+  public:
+    DwI2cMaster() = default;
+    DwI2cMaster(const DwI2cMaster&) = delete;
+    DwI2cMaster& operator=(const DwI2cMaster&) = delete;
+
+    /// Check that the block is a DesignWare I2C controller (reads only) and
+    /// take over its FIFO sizes. Clears the allow-list.
+    ::duetos::core::Result<void> Init(const DwI2cMasterOps& ops, const DwI2cTiming& timing) noexcept;
+
+    /// Permit transfers to one 7-bit address. Refuses reserved, SPD and PMIC
+    /// addresses, whatever the caller's source for the address was.
+    ::duetos::core::Result<void> AllowTarget(u16 addr) noexcept;
+
+    /// One bus transaction: `wr_len` bytes out, then (repeated start) `rd_len`
+    /// bytes in, then STOP. Either length may be 0, not both. The controller
+    /// is disabled again on every return.
+    ::duetos::core::Result<void> Transfer(u16 addr, const u8* wr, u32 wr_len, u8* rd, u32 rd_len) noexcept;
+
+  private:
+    bool Allowed(u16 addr) const noexcept;
+    u32 Read(u32 offset) const noexcept { return m_ops.read32(m_ops.ctx, offset); }
+    void Write(u32 offset, u32 value) const noexcept { m_ops.write32(m_ops.ctx, offset, value); }
+    template <typename Done>::duetos::core::Result<void> WaitFor(u64 limit_us, Done done) const noexcept;
+    ::duetos::core::Result<void> Disable() const noexcept;
+    void AbortTransfer() const noexcept;
+    ::duetos::core::Result<void> Run(const u8* wr, u32 wr_len, u8* rd, u32 rd_len) const noexcept;
+
+    DwI2cMasterOps m_ops{};
+    DwI2cTiming m_timing{};
+    u32 m_tx_depth = 0u;
+    u32 m_rx_depth = 0u;
+    u8 m_targets[kDwI2cMaxTargets] = {};
+    u32 m_target_count = 0u;
+    bool m_ready = false;
+};
 
 // ---------------------------------------------------------------------------
 // Kernel PCI discovery, inventory & boot self-test

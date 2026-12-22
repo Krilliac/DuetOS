@@ -37,17 +37,19 @@
 #include "subsystems/linux/io_uring_enter_args.h"
 #include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/linux_file_locks.h"
+#include "subsystems/linux/linux_file_mmap.h"
 #include "subsystems/linux/linux_mount_gate.h"
 #include "subsystems/linux/memfd_seal_rules.h"
 #include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
 
-#include "arch/x86_64/serial.h"
 #include "fs/fat32.h"
 #include "fs/io_uring.h"
+#include "fs/page_cache_identity.h"
 #include "fs/vfs.h"
 #include "ipc/kfile.h"
+#include "log/klog.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
@@ -1596,13 +1598,9 @@ i64 DoMemfdCreate(u64 user_name, u64 flags)
         core::LinuxFdPreparedRelease(&prepared);
         return kEMFILE;
     }
-    arch::SerialWrite("[linux/memfd] create fd=");
-    arch::SerialWriteHex(fd);
-    arch::SerialWrite(" idx=");
-    arch::SerialWriteHex(static_cast<u64>(idx));
-    arch::SerialWrite(" name=\"");
-    arch::SerialWriteUntrusted(name);
-    arch::SerialWrite("\"\n");
+    // Never the name: it is the caller's bytes, and COM1 takes those only from
+    // a holder of kCapSerialConsole (LinuxTtySerialWriteAllowed).
+    KLOG_DEBUG_V("linux/memfd", "create; fd", static_cast<u64>(fd));
     return static_cast<i64>(fd);
 }
 
@@ -1802,15 +1800,9 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
     fd_out = util::MaskedIndex(fd_out, 16);
     i64 explicit_in = 0;
     i64 explicit_out = 0;
-    // Only between two files of FAT32 volume 0; everything else is EXDEV, the
-    // documented answer on which callers fall back to read + write.
-    // Bounce through the kernel heap directly via FAT32 primitives.
-    // Earlier v0 went through DoRead / DoWrite on the kernel buffer,
-    // but those call CopyTo/FromUser which reject kernel VAs as
-    // -EFAULT — synfs caught it as `copy_file_range rc=-14` even
-    // though both fds were valid. Using Fat32ReadFile + (WriteAtPath /
-    // Create)AtPath is a single bounce in kernel-space, no user-VA
-    // checks involved.
+    // One bounce through a kernel buffer with the FAT32 primitives, for two
+    // files of one FAT32 volume. Everything else is EXDEV, the documented
+    // answer on which callers fall back to read + write.
     core::LinuxFdAcquired input{};
     if (!core::LinuxFdAcquire(p, static_cast<u32>(fd_in), 0, &input))
         return kEBADF;
@@ -1990,17 +1982,19 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
         if ((in_status & kAccmodeMask) == kWriteOnly || (out_status & kAccmodeMask) == kReadOnly ||
             (out_status & kAppendFlag) != 0)
             return kEBADF;
-        // Everything below names both files by path on FAT32 volume 0. A
-        // descriptor on another backing or volume carries a path of its own
-        // file system: taking it here would touch a same-named file on the
-        // system disk.
-        // GAP: no in-kernel copy on or between other volumes -- revisit with a
-        // generic copy through the sendfile helpers.
+        // Everything below names both files on one FAT32 volume. A descriptor
+        // on another backing or volume carries a path of its own file system:
+        // taking it here would touch a same-named file on the wrong disk.
+        // GAP: no in-kernel copy on or between other file systems -- revisit
+        // with a generic copy through the sendfile helpers.
         if (input_snapshot.vfs_backing != core::Process::kLinuxFdBackingFat32 ||
-            output_snapshot.vfs_backing != core::Process::kLinuxFdBackingFat32 || input_snapshot.vfs_volume != 0 ||
-            output_snapshot.vfs_volume != 0)
+            output_snapshot.vfs_backing != core::Process::kLinuxFdBackingFat32 ||
+            input_snapshot.vfs_volume != output_snapshot.vfs_volume)
             return kEXDEV;
-        if (!fs::VfsMountVisibleFromRoot(p->root, "/disk/0"))
+        // The namespace gate is on the volume the files are on.
+        char mount_point[16];
+        if (!fs::VfsFormatDiskMountPoint(output_snapshot.vfs_volume, mount_point, sizeof(mount_point)) ||
+            !fs::VfsMountVisibleFromRoot(p->root, mount_point))
             return kEACCES;
         if ((output_snapshot.flags & core::Process::kLinuxFdFlagCanary) != 0)
         {
@@ -2015,63 +2009,59 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
         auto* stage = static_cast<u8*>(mm::KMalloc(kStageCap));
         if (stage == nullptr)
             return kENOMEM;
-        const auto* vol = fs::fat32::Fat32Volume(0);
+        const u32 volume_index = output_snapshot.vfs_volume;
+        const auto* vol = fs::fat32::Fat32Volume(volume_index);
         if (vol == nullptr)
         {
             mm::KFree(stage);
             return kEIO;
         }
-        fs::fat32::DirEntry src_e;
-        if (!fs::fat32::Fat32LookupPath(vol, input_snapshot.path, &src_e) ||
-            (input_snapshot.vfs_object != 0 &&
-             (src_e.slot_pos != input_snapshot.vfs_object || src_e.slot_gen != input_snapshot.vfs_generation)))
+        if (fs::fat32::Fat32VolumeIsReadOnly(vol))
         {
-            // Missing, or the path names another file than the input fd's
-            // (slot freed / reused): never read it.
+            mm::KFree(stage);
+            return kEROFS;
+        }
+        // Both files by slot identity, as read(2) and write(2) name them: a
+        // rename does not redirect the copy, a file that is gone is an error.
+        auto live_entry = [&](const core::Process::LinuxFd& snap, fs::fat32::DirEntry* out)
+        {
+            return snap.vfs_object != 0
+                       ? fs::Fat32LiveEntryFor(vol, snap.path, snap.vfs_object, snap.vfs_generation, out)
+                       : fs::fat32::Fat32LookupPath(vol, snap.path, out);
+        };
+        fs::fat32::DirEntry src_e{};
+        fs::fat32::DirEntry dst_e{};
+        if (!live_entry(input_snapshot, &src_e) || !live_entry(output_snapshot, &dst_e))
+        {
             mm::KFree(stage);
             return kEIO;
         }
-        if (output_snapshot.vfs_object != 0)
+        // No holes on FAT32: the rule write(2) has.
+        if (dst_off > dst_e.size_bytes)
         {
-            fs::fat32::DirEntry dst_e;
-            if (!fs::fat32::Fat32LookupPath(vol, output_snapshot.path, &dst_e) ||
-                dst_e.slot_pos != output_snapshot.vfs_object || dst_e.slot_gen != output_snapshot.vfs_generation)
-            {
-                mm::KFree(stage);
-                return kEIO; // the output path names another file now
-            }
+            mm::KFree(stage);
+            return kEINVAL;
         }
         const u64 src_size = src_e.size_bytes;
-        u8 output_flags = output_snapshot.flags;
         u32 output_first_cluster = output_snapshot.first_cluster;
-        u32 output_size = output_snapshot.size;
+        u32 output_size = dst_e.size_bytes;
         bool output_metadata_dirty = false;
         bool output_cluster_dirty = false;
-        bool output_identity_dirty = false;
-        u64 output_object = output_snapshot.vfs_object;
-        u64 output_generation = output_snapshot.vfs_generation;
         if (src_off > src_size)
         {
             mm::KFree(stage);
             return 0;
         }
 
-        auto paths_equal = [](const char* a, const char* b) -> bool
-        {
-            for (u64 i = 0; i < sizeof(input_snapshot.path); ++i)
-            {
-                if (a[i] != b[i])
-                    return false;
-                if (a[i] == '\0')
-                    return true;
-            }
-            return true;
-        };
-        const bool same_file = same_ofd || paths_equal(input_snapshot.path, output_snapshot.path);
+        // By where the file is now: opened on either side of a rename, one file
+        // has two identities.
+        const bool same_file = same_ofd || fs::fat32::Fat32SameFileAtSlots(vol, src_e.slot_pos, src_e.slot_gen,
+                                                                           dst_e.slot_pos, dst_e.slot_gen);
         const u64 src_base = src_off;
         const u64 dst_base = dst_off;
         const u64 avail_total = src_size - src_base;
-        const u64 to_copy = (len < avail_total) ? len : avail_total;
+        const u64 bounded_len = (len < kLinuxMaxRwCount) ? len : kLinuxMaxRwCount;
+        const u64 to_copy = (bounded_len < avail_total) ? bounded_len : avail_total;
         // When copying within the same backing file and destination overlaps
         // ahead of source (`dst_base > src_base && dst_base < src_base + to_copy`),
         // copy chunks tail-to-head (memmove direction) so earlier writes never
@@ -2082,32 +2072,16 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
         i64 transfer_error = 0;
         fs::VfsQuotaWriteGuard q_guard{};
         u64 q_old = output_size;
-        if (to_copy > 0 && q_guard.Lock(fs::VfsBackend::Fat32, 0u))
+        if (to_copy > 0 && q_guard.Lock(fs::VfsBackend::Fat32, volume_index))
         {
-            if ((output_flags & core::Process::kLinuxFdFlagPendingCreate) != 0)
+            // Re-read under the quota lock: the reservation is a delta.
+            if (!live_entry(output_snapshot, &dst_e))
             {
-                q_old = 0u;
+                mm::KFree(stage);
+                return kEIO;
             }
-            else
-            {
-                fs::fat32::DirEntry live_dst{};
-                bool dst_ok = false;
-                if (output_snapshot.vfs_object != 0)
-                {
-                    dst_ok = fs::fat32::Fat32EntryAtSlot(vol, output_snapshot.vfs_object,
-                                                         output_snapshot.vfs_generation, &live_dst);
-                }
-                else
-                {
-                    dst_ok = fs::fat32::Fat32LookupPath(vol, output_snapshot.path, &live_dst);
-                }
-                if (!dst_ok)
-                {
-                    mm::KFree(stage);
-                    return kEIO;
-                }
-                q_old = live_dst.size_bytes;
-            }
+            output_size = dst_e.size_bytes;
+            q_old = output_size;
             u64 q_want_end = q_old;
             if (dst_base <= 0xFFFFFFFFull)
             {
@@ -2122,6 +2096,30 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
                 return q_err;
             }
         }
+        // Write one chunk to the output file, growing it as needed.
+        auto write_chunk = [&](u64 dst, u64 want, fs::fat32::Fat32SlotWriteMode mode) -> i64
+        {
+            fs::fat32::DirEntry after{};
+            const bool by_slot = output_snapshot.vfs_object != 0;
+            const i64 wr =
+                by_slot ? fs::fat32::Fat32WriteAtSlot(vol, output_snapshot.vfs_object, output_snapshot.vfs_generation,
+                                                      dst, stage, want, mode, nullptr, &after)
+                        : fs::fat32::Fat32WriteAtPath(vol, output_snapshot.path, dst, stage, want);
+            if (wr < 0)
+                return wr;
+            const u32 end = static_cast<u32>(dst + static_cast<u64>(wr));
+            if (end > output_size)
+                output_size = end;
+            if (by_slot && after.first_cluster != output_first_cluster)
+            {
+                output_first_cluster = after.first_cluster;
+                output_cluster_dirty = true;
+            }
+            output_metadata_dirty = true;
+            // Mappings of the output see the new bytes, as after write(2).
+            LinuxPageCacheNoteWrite(output_snapshot, dst, stage, static_cast<u64>(wr));
+            return wr;
+        };
         if (copy_backward)
         {
             u64 remaining = to_copy;
@@ -2141,18 +2139,22 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
                     transfer_error = kEIO;
                     break;
                 }
-                const i64 wr = fs::fat32::Fat32WriteAtPath(vol, output_snapshot.path, chunk_dst, stage, want);
+                // The tail goes first, so a copy past the end starts with a
+                // gap that the next chunks fill. When that chunk fails the
+                // driver takes the gap back: there is no growth to charge.
+                const i64 wr = write_chunk(chunk_dst, want, fs::fat32::Fat32SlotWriteMode::ExtendWithHole);
                 if (wr < 0 || static_cast<u64>(wr) < want)
                 {
                     transfer_error = kEIO;
                     break;
                 }
-                const u32 end = static_cast<u32>(chunk_dst + static_cast<u64>(wr));
-                if (end > output_size)
-                    output_size = end;
-                output_metadata_dirty = true;
                 total += static_cast<u64>(wr);
                 remaining -= want;
+                if (remaining > 0 && sched::SchedCurrentTaskKillPending())
+                {
+                    transfer_error = kEINTR;
+                    break;
+                }
             }
         }
         else
@@ -2181,45 +2183,7 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
                     break;
                 }
                 // Write at the destination OFD's exact serialized offset.
-                i64 wr = -1;
-                if ((output_flags & core::Process::kLinuxFdFlagPendingCreate) != 0)
-                {
-                    if (cur_dst != 0)
-                    {
-                        transfer_error = kEINVAL;
-                        break;
-                    }
-                    wr = fs::fat32::Fat32CreateAtPath(vol, output_snapshot.path, stage, to_write);
-                    if (wr >= 0)
-                    {
-                        output_flags = static_cast<u8>(output_flags & ~core::Process::kLinuxFdFlagPendingCreate);
-                        fs::fat32::DirEntry de;
-                        if (fs::fat32::Fat32LookupPath(vol, output_snapshot.path, &de))
-                        {
-                            output_first_cluster = de.first_cluster;
-                            output_size = de.size_bytes;
-                            output_cluster_dirty = true;
-                            // The output file exists now: adopt its slot
-                            // identity and migrate any PendingCreate locks.
-                            output_object = de.slot_pos;
-                            output_generation = de.slot_gen;
-                            output_identity_dirty = true;
-                            LinuxFileLocksRekeyFat32(0u, output_snapshot.path, de.slot_pos, de.slot_gen);
-                        }
-                        output_metadata_dirty = true;
-                    }
-                }
-                else
-                {
-                    wr = fs::fat32::Fat32WriteAtPath(vol, output_snapshot.path, cur_dst, stage, to_write);
-                    if (wr >= 0)
-                    {
-                        const u32 end = static_cast<u32>(cur_dst + static_cast<u64>(wr));
-                        if (end > output_size)
-                            output_size = end;
-                        output_metadata_dirty = true;
-                    }
-                }
+                const i64 wr = write_chunk(cur_dst, to_write, fs::fat32::Fat32SlotWriteMode::ExtendNoHole);
                 if (wr < 0)
                 {
                     transfer_error = kEIO;
@@ -2227,6 +2191,8 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
                 }
                 total += static_cast<u64>(wr);
                 if (static_cast<u64>(wr) < to_write)
+                    break;
+                if (sched::SchedCurrentTaskKillPending() || LinuxWaitInterrupted(p))
                     break;
             }
         }
@@ -2247,8 +2213,13 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
                 (void)q_guard.Abort();
             }
         }
-        src_off = src_base + total;
-        dst_off = dst_base + total;
+        // A tail-first copy that stopped early left the head uncopied: that is
+        // not "the first `total` bytes", so it moves no offset and reports the
+        // error instead of a count.
+        const bool head_missing = copy_backward && total < to_copy;
+        const u64 advanced = head_missing ? 0 : total;
+        src_off = src_base + advanced;
+        dst_off = dst_base + advanced;
         mm::KFree(stage);
         ::duetos::core::RecordFsWrite(p, total);
         destination_modified = total > 0;
@@ -2274,15 +2245,10 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
         if (output_metadata_dirty)
         {
             core::LinuxFdRegularMetadataCommit commit{};
-            commit.flags_mask = core::Process::kLinuxFdFlagPendingCreate;
-            commit.flags_value = static_cast<u8>(output_flags & core::Process::kLinuxFdFlagPendingCreate);
             commit.update_first_cluster = output_cluster_dirty;
             commit.update_size = true;
             commit.first_cluster = output_first_cluster;
             commit.size = output_size;
-            commit.update_identity = output_identity_dirty;
-            commit.vfs_object = output_object;
-            commit.vfs_generation = output_generation;
             if (!core::LinuxFdCommitRegularMetadataAcquired(p, static_cast<u32>(fd_out), &output, out_guard, &commit))
             {
                 return total > 0 ? static_cast<i64>(total) : kEBADF;
@@ -2310,7 +2276,7 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
             if (!mm::CopyToUser(reinterpret_cast<void*>(user_off_out), &final_out, sizeof(final_out)))
                 return kEFAULT;
         }
-        return total > 0 || transfer_error == 0 ? static_cast<i64>(total) : transfer_error;
+        return advanced > 0 || transfer_error == 0 ? static_cast<i64>(advanced) : transfer_error;
     }();
 
     exit_guards();

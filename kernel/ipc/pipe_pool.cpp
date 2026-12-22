@@ -125,6 +125,31 @@ WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedCancellable(WaitQueue* wq,
                                                          : WaitQueueBlockResult::Woken;
 }
 
+// A host tick is one millisecond.
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQueue* wq, const u64* sequence,
+                                                                         u64 observed_sequence, u64 ticks)
+{
+    std::unique_lock<std::mutex> guard(wq->mu);
+    wq->waiters.fetch_add(1, std::memory_order_acq_rel);
+    const bool ended =
+        wq->cv.wait_for(guard, std::chrono::milliseconds(ticks),
+                        [&]()
+                        {
+#if defined(_MSC_VER)
+                            return g_host_cancel.load(std::memory_order_acquire) ||
+                                   std::atomic_ref<u64>(*const_cast<u64*>(sequence)).load(std::memory_order_acquire) !=
+                                       observed_sequence;
+#else
+                            return g_host_cancel.load(std::memory_order_acquire) ||
+                                   __atomic_load_n(sequence, __ATOMIC_ACQUIRE) != observed_sequence;
+#endif
+                        });
+    wq->waiters.fetch_sub(1, std::memory_order_acq_rel);
+    if (g_host_cancel.load(std::memory_order_acquire))
+        return WaitQueueBlockResult::Cancelled;
+    return ended ? WaitQueueBlockResult::Woken : WaitQueueBlockResult::TimedOut;
+}
+
 WaitQueueBlockResult WaitQueueBlockTimeoutCancellable(WaitQueue* wq, u64 ticks)
 {
     std::unique_lock<std::mutex> guard(wq->mu);
@@ -168,6 +193,7 @@ bool CopyPipeFromUser(void* dst, u64 user_src, u64 len)
 
 using sched::WaitQueue;
 using sched::WaitQueueBlockIfSequenceUnchangedCancellable;
+using sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable;
 using sched::WaitQueueBlockResult;
 using sched::WaitQueueBlockTimeoutCancellable;
 using sched::WaitQueueWakeAll;
@@ -964,6 +990,31 @@ i64 PipeTryReadKernel(u32 idx, u8* dst, u64 len)
     return PipeReadKernelImpl(idx, dst, len, true);
 }
 
+i64 PipeReadKernelTimeout(u32 idx, u8* dst, u64 len, u64 ticks)
+{
+    if (len == 0 || dst == nullptr)
+        return 0;
+    PipePin pin(idx);
+    if (!pin)
+        return 0;
+    Pipe& p = *pin.pipe;
+    // The epoch is read before the ring is looked at, so bytes or an EOF that
+    // arrive after the look change it and the wait does not start.
+    u64 observed_sequence = 0;
+    {
+        PipeLockGuard guard(g_pipe_lock);
+        observed_sequence = WaitSequenceSnapshotLocked(&p.read_sequence);
+    }
+    const i64 rc = PipeReadTake(p, pin.session, dst, len, /*nonblocking=*/true, /*reserve=*/false, nullptr);
+    if (rc != kEAGAIN)
+        return rc;
+    if (WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(&p.read_wq, &p.read_sequence, observed_sequence, ticks) ==
+        WaitQueueBlockResult::Cancelled)
+        return kEINTR;
+    // Look again after a timeout too: a wake may have come at the same moment.
+    return PipeReadTake(p, pin.session, dst, len, /*nonblocking=*/true, /*reserve=*/false, nullptr);
+}
+
 i64 PipeWriteKernel(u32 idx, const u8* src, u64 len)
 {
     return PipeWriteKernelImpl(idx, src, len, false);
@@ -1075,6 +1126,17 @@ bool PipeWritersGone(u32 idx)
     PipeLockGuard guard(g_pipe_lock);
     const Pipe& p = g_pipe_pool[slot];
     return !p.in_use || SessionEnded(p, session) || WritersGone(p);
+}
+
+u64 PipeBytesReady(u32 idx)
+{
+    u32 slot = 0;
+    u32 session = 0;
+    if (!DecodeIndex(idx, &slot, &session))
+        return 0;
+    PipeLockGuard guard(g_pipe_lock);
+    const Pipe& p = g_pipe_pool[slot];
+    return (p.in_use && !p.closing && !SessionEnded(p, session)) ? p.count : 0;
 }
 
 namespace

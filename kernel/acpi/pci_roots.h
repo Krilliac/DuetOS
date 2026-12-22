@@ -13,15 +13,15 @@
  *
  * Bus number: _BBN when it is present, readable and not 0; else the first bus
  * range in _CRS (firmware that leaves _BBN at 0 on every root still describes
- * the ranges there); else 0. _BBN goes first because the v0 interpreter has no
- * CreateWordField, so a _CRS method that patches its template would hand back
- * the unpatched range.
+ * the ranges there); else 0. _BBN goes first: it is one integer, while _CRS is
+ * often a method that patches a template and needs far more of the interpreter.
  *
- * GAP: the namespace table holds kMaxAmlNsEntries objects and the walker stops
- * a TermList at an opcode it does not know (If at table level). A host bridge
- * in a part that was not indexed is missing here (a full table is logged). So is
- * one whose _HID / _CID method the interpreter cannot run: it is not known to
- * be a host bridge -- revisit when the namespace table grows.
+ * GAP: the namespace table holds kMaxAmlNsEntries objects, and the walker skips
+ * the bodies of If / Else / While and stops a TermList at an opcode it does not
+ * know. A host bridge in a part that was not indexed is missing here (a full
+ * table is logged). So is one whose _HID / _CID method the interpreter cannot
+ * run: it is not known to be a host bridge -- revisit when the walk can evaluate
+ * conditions.
  *
  * Context: process context, after AmlNamespaceBuild (evaluates AML).
  */

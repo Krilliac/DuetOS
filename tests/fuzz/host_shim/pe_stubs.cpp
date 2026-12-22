@@ -335,9 +335,9 @@ void Win32ThunksPopulate(u8*)
 {
     Trap("Win32ThunksPopulate");
 }
-bool Win32ThunksLookupCatchAll(u64*)
+bool Win32ThunksLookupMiss(const char*, const char*, u64*)
 {
-    Trap("Win32ThunksLookupCatchAll");
+    Trap("Win32ThunksLookupMiss");
 }
 bool Win32ThunksLookupDataCatchAll(u64*)
 {

@@ -108,6 +108,8 @@ enum class DecodeStatus : u8
     CoordinateOob = 6u,
     InvalidDimension = 7u,
     DuplicateContactId = 8u,
+    FramePartial = 9u,      // Report taken; its frame needs more reports
+    FrameHeadMissing = 10u, // Rest of a frame whose first report was lost or refused
 };
 
 enum class PalmReason : u8

@@ -46,6 +46,12 @@ typedef unsigned short wchar_t16;
 #define STG_E_INVALIDPARAMETER 0x80030057u
 #define STG_E_INVALIDHEADER 0x800300FBu
 #define STG_E_INVALIDNAME 0x800300FCu
+#define STG_E_INVALIDFLAG 0x800300FFu
+#define STG_E_REVERTED 0x80030102u   /* the element was destroyed or reverted */
+#define STGM_ACCESS_MASK 0x00000003u /* 0 = STGM_READ */
+#define STGM_CREATE 0x00001000u
+#define STGM_TRANSACTED 0x00010000u
+#define STGM_CONVERT 0x00020000u
 #define MK_E_SYNTAX 0x800401E4u
 #define MK_E_NOOBJECT 0x800401E5u
 #define MK_E_NOTBINDABLE 0x800401E8u
@@ -189,9 +195,12 @@ static long long ole_sys_file_create(const char* path)
     while (path[len])
         ++len;
     long long rv;
+    /* rdx / r10 are the initial contents and must be zero, or the kernel reads leftovers. */
+    register long long r10_init __asm__("r10") = 0;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)44) /* SYS_FILE_CREATE */, "D"((long long)path), "S"((long long)len)
+                     : "a"((long long)44) /* SYS_FILE_CREATE */, "D"((long long)path), "S"((long long)len),
+                       "d"((long long)0), "r"(r10_init)
                      : "memory");
     return rv;
 }
@@ -297,11 +306,36 @@ typedef struct RegisteredFactory
     void* factory;
     DWORD context;
     DWORD flags;
+    DWORD users; /* activations calling into the factory right now */
+    int revoked; /* revoked while in use: the last user releases it */
 } RegisteredFactory;
 
 static ComThreadState g_com_threads[COM_THREAD_SLOTS];
 static RegisteredFactory g_factories[COM_FACTORY_SLOTS];
 static DWORD g_next_cookie = 0xC0DE0001u;
+
+/* Guards g_factories and g_next_cookie only. Never held across a call into a
+ * factory, which may register or revoke from there. */
+#ifndef DUETOS_OLE32_HOST_TEST
+static int g_factories_lock;
+
+static void factories_lock(void)
+{
+    while (__atomic_exchange_n(&g_factories_lock, 1, __ATOMIC_ACQUIRE) != 0)
+    {
+        long long discard;
+        __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)3) /* SYS_YIELD */ : "memory");
+    }
+}
+
+static void factories_unlock(void)
+{
+    __atomic_store_n(&g_factories_lock, 0, __ATOMIC_RELEASE);
+}
+#else
+static void factories_lock(void) {}
+static void factories_unlock(void) {}
+#endif
 
 static ComThreadState* current_com_state(int create)
 {
@@ -846,17 +880,60 @@ static void* find_builtin_factory(const struct Guid* clsid)
     return (void*)0;
 }
 
-static void* find_registered_factory(const struct Guid* clsid, DWORD context)
+static void factory_addref(void* factory)
 {
+    IClassFactoryLike* cf = (IClassFactoryLike*)factory;
+    (void)cf->lpVtbl->AddRef(cf);
+}
+
+static void factory_release(void* factory)
+{
+    IClassFactoryLike* cf = (IClassFactoryLike*)factory;
+    (void)cf->lpVtbl->Release(cf);
+}
+
+/* Find a live registration and pin it: the table's reference on the returned factory
+ * stays until unpin_factory, even if it is revoked meanwhile. */
+static void* pin_registered_factory(const struct Guid* clsid, DWORD context, int* slot)
+{
+    void* factory = (void*)0;
     if (!clsid)
-        return (void*)0;
+        return factory;
+    factories_lock();
     for (int i = 0; i < COM_FACTORY_SLOTS; ++i)
     {
-        if (g_factories[i].cookie != 0 && guid_equal(&g_factories[i].clsid, clsid) &&
+        if (g_factories[i].cookie != 0 && !g_factories[i].revoked && guid_equal(&g_factories[i].clsid, clsid) &&
             (context == 0 || (g_factories[i].context & context) != 0))
-            return g_factories[i].factory;
+        {
+            ++g_factories[i].users;
+            factory = g_factories[i].factory;
+            *slot = i;
+            break;
+        }
     }
-    return (void*)0;
+    factories_unlock();
+    return factory;
+}
+
+/* Empty a slot (lock held) and hand back the factory whose reference must go. */
+static void* factory_slot_take(RegisteredFactory* f)
+{
+    void* factory = f->factory;
+    f->factory = (void*)0;
+    f->cookie = 0;
+    f->revoked = 0;
+    return factory;
+}
+
+static void unpin_factory(int slot)
+{
+    void* gone = (void*)0;
+    factories_lock();
+    if (--g_factories[slot].users == 0 && g_factories[slot].revoked)
+        gone = factory_slot_take(&g_factories[slot]);
+    factories_unlock();
+    if (gone)
+        factory_release(gone);
 }
 
 /*
@@ -955,12 +1032,18 @@ __declspec(dllexport) HRESULT CoGetClassObject(const void* rclsid, DWORD dwClsCt
     if (!rclsid || !riid)
         return E_INVALIDARG;
     /* 1. Process-local registered factories (CoRegisterClassObject). */
-    void* factory = find_registered_factory((const struct Guid*)rclsid, dwClsCtx ? dwClsCtx : CLSCTX_INPROC_SERVER);
-    if (!factory)
+    int slot = -1;
+    void* factory =
+        pin_registered_factory((const struct Guid*)rclsid, dwClsCtx ? dwClsCtx : CLSCTX_INPROC_SERVER, &slot);
+    if (factory)
     {
-        /* 2. Built-in static factories (FileOpenDialog, etc). */
-        factory = find_builtin_factory((const struct Guid*)rclsid);
+        IClassFactoryLike* cf = (IClassFactoryLike*)factory;
+        const HRESULT hr = cf->lpVtbl->QueryInterface(cf, (const struct Guid*)riid, ppv);
+        unpin_factory(slot);
+        return hr;
     }
+    /* 2. Built-in static factories (FileOpenDialog, etc). */
+    factory = find_builtin_factory((const struct Guid*)rclsid);
     if (factory)
     {
         IClassFactoryLike* cf = (IClassFactoryLike*)factory;
@@ -1354,14 +1437,18 @@ __declspec(dllexport) HRESULT CoGetMalloc(DWORD context, void** ppMalloc)
     return S_OK;
 }
 
-/* CoRegisterClassObject / CoRevokeClassObject — process-local
- * class-factory table. The caller owns the factory lifetime; we keep
- * the raw pointer and hand it back via CoGetClassObject. */
+/* CoRegisterClassObject / CoRevokeClassObject — process-local class-factory table.
+ * The two form an AddRef / Release pair, so the registrant may release its own
+ * reference right after registering. */
 __declspec(dllexport) HRESULT CoRegisterClassObject(const void* rclsid, void* unk, DWORD context, DWORD flags,
                                                     DWORD* cookie)
 {
     if (!rclsid || !unk || !cookie)
         return E_INVALIDARG;
+    /* Before publishing, so a racing revoke cannot release an unheld reference. */
+    factory_addref(unk);
+    HRESULT hr = E_OUTOFMEMORY;
+    factories_lock();
     for (int i = 0; i < COM_FACTORY_SLOTS; ++i)
     {
         if (g_factories[i].cookie == 0)
@@ -1375,26 +1462,39 @@ __declspec(dllexport) HRESULT CoRegisterClassObject(const void* rclsid, void* un
             g_factories[i].flags = flags ? flags : REGCLS_MULTIPLEUSE;
             g_factories[i].cookie = g_next_cookie++;
             *cookie = g_factories[i].cookie;
-            return S_OK;
+            hr = S_OK;
+            break;
         }
     }
-    return E_OUTOFMEMORY;
+    factories_unlock();
+    if (hr != S_OK)
+        factory_release(unk);
+    return hr;
 }
 
 __declspec(dllexport) HRESULT CoRevokeClassObject(DWORD cookie)
 {
     if (cookie == 0)
         return E_INVALIDARG;
+    HRESULT hr = REGDB_E_CLASSNOTREG;
+    void* gone = (void*)0;
+    factories_lock();
     for (int i = 0; i < COM_FACTORY_SLOTS; ++i)
     {
-        if (g_factories[i].cookie == cookie)
+        if (g_factories[i].cookie == cookie && !g_factories[i].revoked)
         {
-            g_factories[i].cookie = 0;
-            g_factories[i].factory = (void*)0;
-            return S_OK;
+            if (g_factories[i].users != 0)
+                g_factories[i].revoked = 1;
+            else
+                gone = factory_slot_take(&g_factories[i]);
+            hr = S_OK;
+            break;
         }
     }
-    return REGDB_E_CLASSNOTREG;
+    factories_unlock();
+    if (gone)
+        factory_release(gone);
+    return hr;
 }
 
 __declspec(dllexport) HRESULT CoResumeClassObjects(void)
@@ -1591,17 +1691,17 @@ typedef struct DuetStatStg
 #define STGTY_LOCKBYTES 3u
 #define STATFLAG_NONAME 1u
 
-/* Shared growable byte buffer (backing HGlobal streams & ILockBytes). */
-#define OLE_MEMBUF_MAGIC 0x4D454D42u
-
+/* Shared growable byte buffer (backing HGlobal streams, ILockBytes and compound-file
+ * streams). The header is private to ole32 and is only reached through our own objects:
+ * an HGLOBAL a program hands in is its content, never a header. */
 typedef struct OleMemBuf
 {
-    uint32_t magic;
     ULONG refs;
     uint8_t* data;
     size_t size;
     size_t cap;
     BOOL delete_on_release;
+    int is_hglobal; /* data is a raw SYS_HEAP_ALLOC block: the HGLOBAL itself */
 } OleMemBuf;
 
 static int ole_membuf_ensure(OleMemBuf* mb, size_t need)
@@ -1611,14 +1711,31 @@ static int ole_membuf_ensure(OleMemBuf* mb, size_t need)
     const size_t max_cap = ((size_t)-1) / 2u;
     if (need > max_cap)
         return 0;
-    size_t ncap = (mb->cap > 0u && mb->cap <= max_cap / 2u) ? mb->cap * 2u : 512u;
-    if (ncap < mb->cap)
-        ncap = max_cap;
-    while (ncap < need)
-        ncap = (ncap <= max_cap / 2u) ? (ncap * 2u) : max_cap;
-    uint8_t* n = (uint8_t*)CoTaskMemRealloc(mb->data, ncap);
-    if (!n)
-        return 0;
+    uint8_t* n = (uint8_t*)0;
+    size_t ncap = need;
+    if (mb->is_hglobal)
+    {
+        /* Exact, not doubled: GlobalSize of the handle is how a program learns the length. */
+        // GAP: HGLOBALs are fixed pointers, so growth can move the block; a holder of the old
+        // handle (or a second wrapper over it) goes stale - revisit with movable handles.
+        n = (uint8_t*)ole_sys_heap_realloc(mb->data, need);
+        if (!n)
+            return 0;
+        const size_t got = (size_t)ole_sys_heap_size(n);
+        if (got > ncap)
+            ncap = got;
+    }
+    else
+    {
+        ncap = (mb->cap > 0u && mb->cap <= max_cap / 2u) ? mb->cap * 2u : 512u;
+        if (ncap < mb->cap)
+            ncap = max_cap;
+        while (ncap < need)
+            ncap = (ncap <= max_cap / 2u) ? (ncap * 2u) : max_cap;
+        n = (uint8_t*)CoTaskMemRealloc(mb->data, ncap);
+        if (!n)
+            return 0;
+    }
     ole_zero(n + mb->cap, ncap - mb->cap);
     mb->data = n;
     mb->cap = ncap;
@@ -1634,10 +1751,53 @@ static void ole_membuf_release(OleMemBuf* mb)
     if (mb->refs == 0)
     {
         if (mb->delete_on_release)
-            CoTaskMemFree(mb->data);
-        mb->magic = 0;
+        {
+            if (mb->is_hglobal)
+                ole_sys_heap_free(mb->data);
+            else
+                CoTaskMemFree(mb->data);
+        }
         CoTaskMemFree(mb);
     }
+}
+
+/* Wrap a caller's HGLOBAL (its current GlobalSize bytes are the content), or a fresh
+ * empty block when hglobal is NULL. */
+static HRESULT ole_membuf_for_hglobal(void* hglobal, BOOL delete_on_release, OleMemBuf** out)
+{
+    size_t len = 0;
+    if (hglobal)
+    {
+        len = (size_t)ole_sys_heap_size(hglobal);
+        if (len == 0u)
+            return E_INVALIDARG; /* not a heap block: never resize or free it */
+    }
+    OleMemBuf* mb = (OleMemBuf*)CoTaskMemAlloc(sizeof(OleMemBuf));
+    if (!mb)
+        return E_OUTOFMEMORY;
+    ole_zero(mb, sizeof(*mb));
+    mb->refs = 1;
+    mb->delete_on_release = delete_on_release;
+    mb->is_hglobal = 1;
+    if (hglobal)
+    {
+        mb->data = (uint8_t*)hglobal;
+        mb->size = len;
+        mb->cap = len;
+    }
+    else
+    {
+        mb->data = (uint8_t*)ole_sys_heap_alloc(1u);
+        if (!mb->data)
+        {
+            CoTaskMemFree(mb);
+            return E_OUTOFMEMORY;
+        }
+        mb->cap = (size_t)ole_sys_heap_size(mb->data);
+        ole_zero(mb->data, mb->cap);
+    }
+    *out = mb;
+    return S_OK;
 }
 
 /* ---- ILockBytes on HGlobal ---- */
@@ -1727,6 +1887,8 @@ static HRESULT __stdcall lkb_write_at(OleLockBytesObj* self, uint64_t off, const
     const size_t end = (size_t)off + (size_t)cb;
     if (!ole_membuf_ensure(self->mb, end))
         return STG_E_INSUFFICIENTMEMORY;
+    if (cb > 0 && (size_t)off > self->mb->size)
+        ole_zero(self->mb->data + self->mb->size, (size_t)off - self->mb->size);
     if (cb > 0)
         ole_copy(self->mb->data + (size_t)off, pv, cb);
     if (end > self->mb->size)
@@ -1777,36 +1939,9 @@ static HRESULT __stdcall lkb_stat(OleLockBytesObj* self, DuetStatStg* st, DWORD 
 static const OleLockBytesVtbl g_lockbytes_vtbl = {lkb_qi,    lkb_addref,   lkb_release, lkb_read_at, lkb_write_at,
                                                   lkb_flush, lkb_set_size, lkb_lock,    lkb_lock,    lkb_stat};
 
-__declspec(dllexport) HRESULT CreateILockBytesOnHGlobal(void* hglobal, BOOL delete_on_release, void** pplkbyt)
+/* Takes over one reference on mb, also on failure. */
+static HRESULT ole_lockbytes_wrap(OleMemBuf* mb, void** pplkbyt)
 {
-    if (!pplkbyt)
-        return E_INVALIDARG;
-    *pplkbyt = (void*)0;
-    OleMemBuf* mb = (OleMemBuf*)0;
-    if (hglobal && ((OleMemBuf*)hglobal)->magic == OLE_MEMBUF_MAGIC)
-    {
-        mb = (OleMemBuf*)hglobal;
-        ++mb->refs;
-    }
-    else
-    {
-        mb = (OleMemBuf*)CoTaskMemAlloc(sizeof(OleMemBuf));
-        if (!mb)
-            return E_OUTOFMEMORY;
-        ole_zero(mb, sizeof(*mb));
-        mb->magic = OLE_MEMBUF_MAGIC;
-        mb->refs = 1;
-        mb->delete_on_release = delete_on_release;
-        if (hglobal)
-        {
-            const SIZE_T sz = imalloc_get_size(&g_imalloc, hglobal);
-            if (sz != (SIZE_T)-1 && sz > 0 && ole_membuf_ensure(mb, (size_t)sz))
-            {
-                ole_copy(mb->data, hglobal, (size_t)sz);
-                mb->size = (size_t)sz;
-            }
-        }
-    }
     OleLockBytesObj* obj = (OleLockBytesObj*)CoTaskMemAlloc(sizeof(OleLockBytesObj));
     if (!obj)
     {
@@ -1820,14 +1955,40 @@ __declspec(dllexport) HRESULT CreateILockBytesOnHGlobal(void* hglobal, BOOL dele
     return S_OK;
 }
 
+/* Scratch image for a file-backed compound document: no program ever sees its handle,
+ * so it can grow geometrically. */
+static HRESULT ole_lockbytes_private(void** pplkbyt)
+{
+    *pplkbyt = (void*)0;
+    OleMemBuf* mb = (OleMemBuf*)CoTaskMemAlloc(sizeof(OleMemBuf));
+    if (!mb)
+        return E_OUTOFMEMORY;
+    ole_zero(mb, sizeof(*mb));
+    mb->refs = 1;
+    mb->delete_on_release = 1;
+    return ole_lockbytes_wrap(mb, pplkbyt);
+}
+
+__declspec(dllexport) HRESULT CreateILockBytesOnHGlobal(void* hglobal, BOOL delete_on_release, void** pplkbyt)
+{
+    if (!pplkbyt)
+        return E_INVALIDARG;
+    *pplkbyt = (void*)0;
+    OleMemBuf* mb = (OleMemBuf*)0;
+    const HRESULT hr = ole_membuf_for_hglobal(hglobal, delete_on_release, &mb);
+    if (hr != S_OK)
+        return hr;
+    return ole_lockbytes_wrap(mb, pplkbyt);
+}
+
 __declspec(dllexport) HRESULT GetHGlobalFromILockBytes(void* plkbyt, void** phglobal)
 {
     if (!plkbyt || !phglobal)
         return E_INVALIDARG;
     OleLockBytesObj* obj = (OleLockBytesObj*)plkbyt;
-    if (obj->lpVtbl != &g_lockbytes_vtbl)
+    if (obj->lpVtbl != &g_lockbytes_vtbl || !obj->mb->is_hglobal)
         return E_INVALIDARG;
-    *phglobal = (void*)obj->mb;
+    *phglobal = (void*)obj->mb->data;
     return S_OK;
 }
 
@@ -1869,6 +2030,10 @@ static const OleStreamVtbl* ole_get_stream_vtbl(void);
 static void cfb_doc_addref(CfbDoc* doc);
 static void cfb_doc_release(CfbDoc* doc);
 static void cfb_doc_mark_dirty(CfbDoc* doc);
+static int cfb_doc_is_read_only(const CfbDoc* doc);
+static void cfb_node_addref(CfbNode* node);
+static void cfb_node_unref(CfbNode* node);
+static int cfb_node_is_destroyed(const CfbNode* node);
 static const wchar_t16* cfb_node_name(const CfbNode* node);
 
 static HRESULT __stdcall stm_qi(OleStreamObj* self, const struct Guid* riid, void** ppv)
@@ -1900,6 +2065,7 @@ static ULONG __stdcall stm_release(OleStreamObj* self)
     ULONG r = self->refs;
     if (r == 0)
     {
+        cfb_node_unref(self->node);
         if (self->doc)
             cfb_doc_release(self->doc);
         ole_membuf_release(self->mb);
@@ -1910,6 +2076,8 @@ static ULONG __stdcall stm_release(OleStreamObj* self)
 
 static HRESULT __stdcall stm_read(OleStreamObj* self, void* pv, ULONG cb, ULONG* pcbRead)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     if (pcbRead)
         *pcbRead = 0;
     if (!pv && cb > 0)
@@ -1930,10 +2098,14 @@ static HRESULT __stdcall stm_read(OleStreamObj* self, void* pv, ULONG cb, ULONG*
 
 static HRESULT __stdcall stm_write(OleStreamObj* self, const void* pv, ULONG cb, ULONG* pcbWritten)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     if (pcbWritten)
         *pcbWritten = 0;
     if (!pv && cb > 0)
         return STG_E_INVALIDPOINTER;
+    if (cfb_doc_is_read_only(self->doc))
+        return STG_E_ACCESSDENIED;
     if (self->pos > ((size_t)-1) - (size_t)cb)
         return STG_E_INSUFFICIENTMEMORY;
     const size_t end = self->pos + (size_t)cb;
@@ -1941,6 +2113,8 @@ static HRESULT __stdcall stm_write(OleStreamObj* self, const void* pv, ULONG cb,
         return STG_E_INSUFFICIENTMEMORY;
     if (cb > 0)
     {
+        if (self->pos > self->mb->size)
+            ole_zero(self->mb->data + self->mb->size, self->pos - self->mb->size);
         ole_copy(self->mb->data + self->pos, pv, cb);
         self->pos = end;
         if (end > self->mb->size)
@@ -1955,6 +2129,8 @@ static HRESULT __stdcall stm_write(OleStreamObj* self, const void* pv, ULONG cb,
 
 static HRESULT __stdcall stm_seek(OleStreamObj* self, int64_t move, DWORD origin, uint64_t* new_pos)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     const int64_t i64_max = (int64_t)((~(uint64_t)0) >> 1);
     int64_t base = 0;
     if (origin == 0u /* STREAM_SEEK_SET */)
@@ -1986,6 +2162,10 @@ static HRESULT __stdcall stm_seek(OleStreamObj* self, int64_t move, DWORD origin
 
 static HRESULT __stdcall stm_set_size(OleStreamObj* self, uint64_t new_size)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
+    if (cfb_doc_is_read_only(self->doc))
+        return STG_E_ACCESSDENIED;
     if (new_size > (uint64_t)(((size_t)-1) / 2u))
         return STG_E_INSUFFICIENTMEMORY;
     if (new_size > self->mb->cap && !ole_membuf_ensure(self->mb, (size_t)new_size))
@@ -2001,6 +2181,8 @@ static HRESULT __stdcall stm_set_size(OleStreamObj* self, uint64_t new_size)
 static HRESULT __stdcall stm_copy_to(OleStreamObj* self, void* pstm, uint64_t cb, uint64_t* pcbRead,
                                      uint64_t* pcbWritten)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     if (pcbRead)
         *pcbRead = 0;
     if (pcbWritten)
@@ -2041,6 +2223,8 @@ static HRESULT __stdcall stm_copy_to(OleStreamObj* self, void* pstm, uint64_t cb
 
 static HRESULT __stdcall stm_commit(OleStreamObj* self, DWORD flags)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)self;
     (void)flags;
     return S_OK;
@@ -2048,12 +2232,16 @@ static HRESULT __stdcall stm_commit(OleStreamObj* self, DWORD flags)
 
 static HRESULT __stdcall stm_revert(OleStreamObj* self)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)self;
     return S_OK;
 }
 
 static HRESULT __stdcall stm_lock(OleStreamObj* self, uint64_t off, uint64_t cb, DWORD t)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)self;
     (void)off;
     (void)cb;
@@ -2063,6 +2251,8 @@ static HRESULT __stdcall stm_lock(OleStreamObj* self, uint64_t off, uint64_t cb,
 
 static HRESULT __stdcall stm_stat(OleStreamObj* self, DuetStatStg* st, DWORD flags)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     if (!st)
         return STG_E_INVALIDPOINTER;
     ole_zero(st, sizeof(*st));
@@ -2075,6 +2265,8 @@ static HRESULT __stdcall stm_stat(OleStreamObj* self, DuetStatStg* st, DWORD fla
 
 static HRESULT __stdcall stm_clone(OleStreamObj* self, void** ppstm)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     if (!ppstm)
         return STG_E_INVALIDPOINTER;
     *ppstm = (void*)0;
@@ -2089,6 +2281,7 @@ static HRESULT __stdcall stm_clone(OleStreamObj* self, void** ppstm)
     if (c->doc)
         cfb_doc_addref(c->doc);
     c->node = self->node;
+    cfb_node_addref(c->node);
     c->pos = self->pos;
     *ppstm = (void*)c;
     return S_OK;
@@ -2109,30 +2302,9 @@ __declspec(dllexport) HRESULT CreateStreamOnHGlobal(void* hglobal, BOOL delete_o
         return E_INVALIDARG;
     *stream = (void*)0;
     OleMemBuf* mb = (OleMemBuf*)0;
-    if (hglobal && ((OleMemBuf*)hglobal)->magic == OLE_MEMBUF_MAGIC)
-    {
-        mb = (OleMemBuf*)hglobal;
-        ++mb->refs;
-    }
-    else
-    {
-        mb = (OleMemBuf*)CoTaskMemAlloc(sizeof(OleMemBuf));
-        if (!mb)
-            return E_OUTOFMEMORY;
-        ole_zero(mb, sizeof(*mb));
-        mb->magic = OLE_MEMBUF_MAGIC;
-        mb->refs = 1;
-        mb->delete_on_release = delete_on_release;
-        if (hglobal)
-        {
-            const SIZE_T sz = imalloc_get_size(&g_imalloc, hglobal);
-            if (sz != (SIZE_T)-1 && sz > 0 && ole_membuf_ensure(mb, (size_t)sz))
-            {
-                ole_copy(mb->data, hglobal, (size_t)sz);
-                mb->size = (size_t)sz;
-            }
-        }
-    }
+    const HRESULT hr = ole_membuf_for_hglobal(hglobal, delete_on_release, &mb);
+    if (hr != S_OK)
+        return hr;
     OleStreamObj* obj = (OleStreamObj*)CoTaskMemAlloc(sizeof(OleStreamObj));
     if (!obj)
     {
@@ -2154,9 +2326,9 @@ __declspec(dllexport) HRESULT GetHGlobalFromStream(void* stream, void** hglobal)
     if (!stream || !hglobal)
         return E_INVALIDARG;
     OleStreamObj* obj = (OleStreamObj*)stream;
-    if (obj->lpVtbl != &g_stream_vtbl)
+    if (obj->lpVtbl != &g_stream_vtbl || !obj->mb->is_hglobal)
         return E_INVALIDARG;
-    *hglobal = (void*)obj->mb;
+    *hglobal = (void*)obj->mb->data;
     return S_OK;
 }
 
@@ -2187,6 +2359,8 @@ struct CfbNode
     OleMemBuf* stream_buf; /* non-NULL for streams */
     uint32_t dir_id;
     uint32_t start_sect;
+    ULONG refs;    /* the tree plus every open storage / stream / enumerator */
+    int destroyed; /* unlinked from the tree: open objects answer STG_E_REVERTED */
 };
 
 struct CfbDoc
@@ -2197,6 +2371,10 @@ struct CfbDoc
     char file_path[256];
     int has_file_path;
     int dirty;
+    int read_only;  /* opened STGM_READ: nothing changes, nothing is written */
+    int transacted; /* STGM_TRANSACTED: only Commit writes */
+    /* A transacted create over an existing image: lock_bytes still holds the old one. */
+    int replace_pending;
 };
 
 static const wchar_t16* cfb_node_name(const CfbNode* node)
@@ -2204,6 +2382,28 @@ static const wchar_t16* cfb_node_name(const CfbNode* node)
     return node ? node->name : (const wchar_t16*)0;
 }
 
+static void cfb_node_addref(CfbNode* node)
+{
+    if (node)
+        ++node->refs;
+}
+
+static void cfb_node_unref(CfbNode* node)
+{
+    if (!node || --node->refs != 0u)
+        return;
+    if (node->stream_buf)
+        ole_membuf_release(node->stream_buf);
+    CoTaskMemFree(node);
+}
+
+static int cfb_node_is_destroyed(const CfbNode* node)
+{
+    return node && node->destroyed;
+}
+
+/* Take a subtree out of the document and drop the tree's references. The memory of
+ * a node goes with its last open object. */
 static void cfb_node_destroy_tree(CfbNode* n)
 {
     if (!n)
@@ -2215,9 +2415,11 @@ static void cfb_node_destroy_tree(CfbNode* n)
         cfb_node_destroy_tree(ch);
         ch = next;
     }
-    if (n->stream_buf)
-        ole_membuf_release(n->stream_buf);
-    CoTaskMemFree(n);
+    n->first_child = (CfbNode*)0;
+    n->next_sibling = (CfbNode*)0;
+    n->parent = (CfbNode*)0;
+    n->destroyed = 1;
+    cfb_node_unref(n);
 }
 
 static CfbNode* cfb_node_create(const wchar_t16* name, uint8_t obj_type, CfbNode* parent)
@@ -2227,6 +2429,7 @@ static CfbNode* cfb_node_create(const wchar_t16* name, uint8_t obj_type, CfbNode
         return (CfbNode*)0;
     ole_zero(n, sizeof(*n));
     n->obj_type = obj_type;
+    n->refs = 1;
     n->parent = parent;
     n->start_sect = CFB_ENDOFCHAIN;
     size_t len = ole_wlen(name);
@@ -2244,7 +2447,6 @@ static CfbNode* cfb_node_create(const wchar_t16* name, uint8_t obj_type, CfbNode
             return (CfbNode*)0;
         }
         ole_zero(n->stream_buf, sizeof(OleMemBuf));
-        n->stream_buf->magic = OLE_MEMBUF_MAGIC;
         n->stream_buf->refs = 1;
         n->stream_buf->delete_on_release = 1;
     }
@@ -2280,6 +2482,17 @@ static void cfb_doc_mark_dirty(CfbDoc* doc)
         doc->dirty = 1;
 }
 
+static int cfb_doc_is_read_only(const CfbDoc* doc)
+{
+    return doc && doc->read_only;
+}
+
+static void cfb_doc_set_mode(CfbDoc* doc, DWORD mode)
+{
+    doc->read_only = (mode & STGM_ACCESS_MASK) == 0u;
+    doc->transacted = (mode & STGM_TRANSACTED) != 0u;
+}
+
 static HRESULT cfb_serialize_doc(CfbDoc* doc);
 
 static void cfb_doc_release(CfbDoc* doc)
@@ -2290,7 +2503,8 @@ static void cfb_doc_release(CfbDoc* doc)
         --doc->refs;
     if (doc->refs == 0)
     {
-        if (doc->dirty && (doc->lock_bytes || doc->has_file_path))
+        /* Transacted changes that were never committed are dropped here. */
+        if (doc->dirty && !doc->read_only && !doc->transacted && (doc->lock_bytes || doc->has_file_path))
             (void)cfb_serialize_doc(doc);
         if (doc->lock_bytes)
             doc->lock_bytes->lpVtbl->Release(doc->lock_bytes);
@@ -2349,8 +2563,9 @@ static HRESULT ole_persist_file_atomic(const char* file_path, const uint8_t* img
     if (plen == 0u)
         return STG_E_INVALIDNAME;
 
-    /* Stage to a sibling temporary file and atomically replace via SYS_FILE_RENAME
-     * so an existing file is preserved intact if creation or writing fails. */
+    /* Stage to a sibling temporary file, then SYS_FILE_RENAME over the target (the rename
+     * replaces an existing file), so the old file survives a failed create or write. Callers
+     * decide whether replacing is allowed. */
     if (plen + 16u < 256u)
     {
         static const char kHex[] = "0123456789abcdef";
@@ -2672,7 +2887,16 @@ static HRESULT cfb_serialize_doc(CfbDoc* doc)
         ole_wr32(img + 76u + (size_t)i * 4u, (i < fat_sectors) ? (fat_start + i) : CFB_FREESECT);
 
     HRESULT hr = S_OK;
-    if (doc->lock_bytes)
+    if (doc->has_file_path)
+    {
+        /* lock_bytes is then our private copy of the committed file, which Revert reloads:
+         * it changes only once the file did. Growing it first means the copy cannot fail. */
+        if (doc->lock_bytes && !ole_membuf_ensure(doc->lock_bytes->mb, total_bytes))
+            hr = STG_E_INSUFFICIENTMEMORY;
+        if (hr == S_OK)
+            hr = ole_persist_file_atomic(doc->file_path, img, total_bytes);
+    }
+    if (hr == S_OK && doc->lock_bytes)
     {
         ULONG written = 0;
         hr = doc->lock_bytes->lpVtbl->SetSize(doc->lock_bytes, (uint64_t)total_bytes);
@@ -2680,10 +2904,6 @@ static HRESULT cfb_serialize_doc(CfbDoc* doc)
             hr = doc->lock_bytes->lpVtbl->WriteAt(doc->lock_bytes, 0u, img, (ULONG)total_bytes, &written);
         if (hr == S_OK)
             hr = doc->lock_bytes->lpVtbl->Flush(doc->lock_bytes);
-    }
-    if (hr == S_OK && doc->has_file_path)
-    {
-        hr = ole_persist_file_atomic(doc->file_path, img, total_bytes);
     }
 
     CoTaskMemFree(nodes);
@@ -2693,7 +2913,10 @@ static HRESULT cfb_serialize_doc(CfbDoc* doc)
     CoTaskMemFree(minifat);
     CoTaskMemFree(img);
     if (hr == S_OK)
+    {
         doc->dirty = 0;
+        doc->replace_pending = 0;
+    }
     return hr;
 }
 
@@ -3036,6 +3259,7 @@ static ULONG __stdcall enum_release(OleEnumStatStgObj* self)
     ULONG r = self->refs;
     if (r == 0)
     {
+        cfb_node_unref(self->parent);
         cfb_doc_release(self->doc);
         CoTaskMemFree(self);
     }
@@ -3044,6 +3268,8 @@ static ULONG __stdcall enum_release(OleEnumStatStgObj* self)
 
 static HRESULT __stdcall enum_next(OleEnumStatStgObj* self, ULONG celt, DuetStatStg* rgelt, ULONG* fetched)
 {
+    if (cfb_node_is_destroyed(self->parent))
+        return STG_E_REVERTED;
     if (fetched)
         *fetched = 0;
     if (!rgelt && celt > 0)
@@ -3071,18 +3297,24 @@ static HRESULT __stdcall enum_next(OleEnumStatStgObj* self, ULONG celt, DuetStat
 
 static HRESULT __stdcall enum_skip(OleEnumStatStgObj* self, ULONG celt)
 {
+    if (cfb_node_is_destroyed(self->parent))
+        return STG_E_REVERTED;
     self->index += celt;
     return S_OK;
 }
 
 static HRESULT __stdcall enum_reset(OleEnumStatStgObj* self)
 {
+    if (cfb_node_is_destroyed(self->parent))
+        return STG_E_REVERTED;
     self->index = 0;
     return S_OK;
 }
 
 static HRESULT __stdcall enum_clone(OleEnumStatStgObj* self, void** ppenum)
 {
+    if (cfb_node_is_destroyed(self->parent))
+        return STG_E_REVERTED;
     if (!ppenum)
         return E_POINTER;
     OleEnumStatStgObj* c = (OleEnumStatStgObj*)CoTaskMemAlloc(sizeof(OleEnumStatStgObj));
@@ -3093,6 +3325,7 @@ static HRESULT __stdcall enum_clone(OleEnumStatStgObj* self, void** ppenum)
     c->doc = self->doc;
     cfb_doc_addref(c->doc);
     c->parent = self->parent;
+    cfb_node_addref(c->parent);
     c->index = self->index;
     *ppenum = c;
     return S_OK;
@@ -3159,6 +3392,7 @@ static HRESULT stg_wrap_node(CfbDoc* doc, CfbNode* node, void** ppstg)
     obj->doc = doc;
     cfb_doc_addref(doc);
     obj->node = node;
+    cfb_node_addref(node);
     *ppstg = (void*)obj;
     return S_OK;
 }
@@ -3175,6 +3409,7 @@ static HRESULT stg_wrap_stream(CfbDoc* doc, CfbNode* node, void** ppstm)
     obj->doc = doc;
     cfb_doc_addref(doc);
     obj->node = node;
+    cfb_node_addref(node);
     obj->pos = 0;
     *ppstm = (void*)obj;
     return S_OK;
@@ -3206,6 +3441,7 @@ static ULONG __stdcall stg_release(OleStorageObj* self)
     ULONG r = self->refs;
     if (r == 0)
     {
+        cfb_node_unref(self->node);
         cfb_doc_release(self->doc);
         CoTaskMemFree(self);
     }
@@ -3215,11 +3451,15 @@ static ULONG __stdcall stg_release(OleStorageObj* self)
 static HRESULT __stdcall stg_create_stream(OleStorageObj* self, const wchar_t16* name, DWORD mode, DWORD r1, DWORD r2,
                                            void** ppstm)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)r1;
     (void)r2;
     if (!ppstm)
         return STG_E_INVALIDPOINTER;
     *ppstm = (void*)0;
+    if (cfb_doc_is_read_only(self->doc))
+        return STG_E_ACCESSDENIED;
     if (!name || name[0] == 0 || ole_wlen(name) > 31u)
         return STG_E_INVALIDNAME;
     CfbNode* existing = cfb_find_child(self->node, name);
@@ -3243,6 +3483,8 @@ static HRESULT __stdcall stg_create_stream(OleStorageObj* self, const wchar_t16*
 static HRESULT __stdcall stg_open_stream(OleStorageObj* self, const wchar_t16* name, void* r1, DWORD mode, DWORD r2,
                                          void** ppstm)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)r1;
     (void)mode;
     (void)r2;
@@ -3258,17 +3500,22 @@ static HRESULT __stdcall stg_open_stream(OleStorageObj* self, const wchar_t16* n
 static HRESULT __stdcall stg_create_storage(OleStorageObj* self, const wchar_t16* name, DWORD mode, DWORD r1, DWORD r2,
                                             void** ppstg)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)r1;
     (void)r2;
     if (!ppstg)
         return STG_E_INVALIDPOINTER;
     *ppstg = (void*)0;
+    if (cfb_doc_is_read_only(self->doc))
+        return STG_E_ACCESSDENIED;
     if (!name || name[0] == 0 || ole_wlen(name) > 31u)
         return STG_E_INVALIDNAME;
     CfbNode* existing = cfb_find_child(self->node, name);
     if (existing)
     {
-        if ((mode & 0x00001000u /* STGM_CREATE */) == 0u)
+        /* A stream of that name is not a storage: children added to it are never saved. */
+        if ((mode & 0x00001000u /* STGM_CREATE */) == 0u || existing->obj_type != 1u)
             return STG_E_FILEALREADYEXISTS;
         return stg_wrap_node(self->doc, existing, ppstg);
     }
@@ -3282,6 +3529,8 @@ static HRESULT __stdcall stg_create_storage(OleStorageObj* self, const wchar_t16
 static HRESULT __stdcall stg_open_storage(OleStorageObj* self, const wchar_t16* name, void* pri, DWORD mode, void* snb,
                                           DWORD r2, void** ppstg)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)pri;
     (void)mode;
     (void)snb;
@@ -3297,49 +3546,64 @@ static HRESULT __stdcall stg_open_storage(OleStorageObj* self, const wchar_t16* 
 
 static HRESULT __stdcall stg_copy_to(OleStorageObj* self, DWORD ciid, const void* rgiid, void* snb, void* pstgDest)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)ciid;
     (void)rgiid;
     (void)snb;
     if (!pstgDest)
         return STG_E_INVALIDPOINTER;
     OleStorageObj* dst = (OleStorageObj*)pstgDest;
-    for (CfbNode* ch = self->node->first_child; ch; ch = ch->next_sibling)
+    /* Our own storages say up front that they take nothing, which also covers an empty
+     * source. A program's IStorage answers through the calls below. */
+    if (dst->lpVtbl == ole_get_storage_vtbl())
+    {
+        if (cfb_node_is_destroyed(dst->node))
+            return STG_E_REVERTED;
+        if (cfb_doc_is_read_only(dst->doc))
+            return STG_E_ACCESSDENIED;
+    }
+    HRESULT hr = S_OK;
+    for (CfbNode* ch = self->node->first_child; ch && hr == S_OK; ch = ch->next_sibling)
     {
         if (ch->obj_type == 2u && ch->stream_buf)
         {
             void* d = (void*)0;
-            HRESULT hr = dst->lpVtbl->CreateStream(dst, ch->name, 0x1012u, 0, 0, &d);
+            hr = dst->lpVtbl->CreateStream(dst, ch->name, 0x1012u, 0, 0, &d);
             if (hr == S_OK && d)
             {
                 OleStreamObj* ds = (OleStreamObj*)d;
                 ULONG wr = 0;
                 if (ch->stream_buf->size > 0)
-                    ds->lpVtbl->Write(ds, ch->stream_buf->data, (ULONG)ch->stream_buf->size, &wr);
+                    hr = ds->lpVtbl->Write(ds, ch->stream_buf->data, (ULONG)ch->stream_buf->size, &wr);
                 ds->lpVtbl->Release(ds);
             }
         }
         else if (ch->obj_type == 1u)
         {
             void* sub_d = (void*)0;
-            HRESULT hr = dst->lpVtbl->CreateStorage(dst, ch->name, 0x1012u, 0, 0, &sub_d);
+            hr = dst->lpVtbl->CreateStorage(dst, ch->name, 0x1012u, 0, 0, &sub_d);
             if (hr == S_OK && sub_d)
             {
                 void* sub_s = (void*)0;
-                if (stg_wrap_node(self->doc, ch, &sub_s) == S_OK)
+                hr = stg_wrap_node(self->doc, ch, &sub_s);
+                if (hr == S_OK)
                 {
-                    stg_copy_to((OleStorageObj*)sub_s, 0, (const void*)0, (void*)0, sub_d);
+                    hr = stg_copy_to((OleStorageObj*)sub_s, 0, (const void*)0, (void*)0, sub_d);
                     ((OleStorageObj*)sub_s)->lpVtbl->Release((OleStorageObj*)sub_s);
                 }
                 ((OleStorageObj*)sub_d)->lpVtbl->Release((OleStorageObj*)sub_d);
             }
         }
     }
-    return S_OK;
+    return hr;
 }
 
 static HRESULT __stdcall stg_move_element(OleStorageObj* self, const wchar_t16* name, void* dest,
                                           const wchar_t16* new_name, DWORD flags)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)self;
     (void)name;
     (void)dest;
@@ -3348,20 +3612,38 @@ static HRESULT __stdcall stg_move_element(OleStorageObj* self, const wchar_t16* 
     return E_NOTIMPL;
 }
 
+static HRESULT cfb_reload_doc(CfbDoc* doc);
+
 static HRESULT __stdcall stg_commit(OleStorageObj* self, DWORD flags)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)flags;
+    if (cfb_doc_is_read_only(self->doc))
+        return STG_E_ACCESSDENIED;
+    /* A substorage of a transacted root publishes into its parent, which the shared
+     * tree already does; only the root Commit writes. */
+    if (self->doc->transacted && self->node != self->doc->root)
+        return S_OK;
     return cfb_serialize_doc(self->doc);
 }
 
 static HRESULT __stdcall stg_revert(OleStorageObj* self)
 {
-    (void)self;
-    return S_OK;
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
+    if (!self->doc->transacted)
+        return S_OK; /* direct mode: there is nothing uncommitted to discard */
+    // GAP: Revert on a substorage is refused - revisit with per-storage transactions.
+    if (self->node != self->doc->root)
+        return E_NOTIMPL;
+    return cfb_reload_doc(self->doc);
 }
 
 static HRESULT __stdcall stg_enum_elements(OleStorageObj* self, DWORD r1, void* r2, DWORD r3, void** ppenum)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)r1;
     (void)r2;
     (void)r3;
@@ -3375,6 +3657,7 @@ static HRESULT __stdcall stg_enum_elements(OleStorageObj* self, DWORD r1, void* 
     e->doc = self->doc;
     cfb_doc_addref(e->doc);
     e->parent = self->node;
+    cfb_node_addref(e->parent);
     e->index = 0;
     *ppenum = (void*)e;
     return S_OK;
@@ -3382,6 +3665,10 @@ static HRESULT __stdcall stg_enum_elements(OleStorageObj* self, DWORD r1, void* 
 
 static HRESULT __stdcall stg_destroy_element(OleStorageObj* self, const wchar_t16* name)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
+    if (cfb_doc_is_read_only(self->doc))
+        return STG_E_ACCESSDENIED;
     if (!name)
         return STG_E_INVALIDNAME;
     CfbNode** pp = &self->node->first_child;
@@ -3403,6 +3690,10 @@ static HRESULT __stdcall stg_destroy_element(OleStorageObj* self, const wchar_t1
 
 static HRESULT __stdcall stg_rename_element(OleStorageObj* self, const wchar_t16* old_n, const wchar_t16* new_n)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
+    if (cfb_doc_is_read_only(self->doc))
+        return STG_E_ACCESSDENIED;
     if (!old_n || !new_n || ole_wlen(new_n) > 31u)
         return STG_E_INVALIDNAME;
     CfbNode* n = cfb_find_child(self->node, old_n);
@@ -3421,6 +3712,8 @@ static HRESULT __stdcall stg_rename_element(OleStorageObj* self, const wchar_t16
 static HRESULT __stdcall stg_set_times(OleStorageObj* self, const wchar_t16* name, const void* ct, const void* at,
                                        const void* mt)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     (void)self;
     (void)name;
     (void)ct;
@@ -3431,6 +3724,10 @@ static HRESULT __stdcall stg_set_times(OleStorageObj* self, const wchar_t16* nam
 
 static HRESULT __stdcall stg_set_class(OleStorageObj* self, const struct Guid* clsid)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
+    if (cfb_doc_is_read_only(self->doc))
+        return STG_E_ACCESSDENIED;
     if (!clsid)
         return STG_E_INVALIDPOINTER;
     self->node->clsid = *clsid;
@@ -3440,6 +3737,10 @@ static HRESULT __stdcall stg_set_class(OleStorageObj* self, const struct Guid* c
 
 static HRESULT __stdcall stg_set_state_bits(OleStorageObj* self, DWORD bits, DWORD mask)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
+    if (cfb_doc_is_read_only(self->doc))
+        return STG_E_ACCESSDENIED;
     self->node->state_bits = (self->node->state_bits & ~mask) | (bits & mask);
     cfb_doc_mark_dirty(self->doc);
     return S_OK;
@@ -3447,6 +3748,8 @@ static HRESULT __stdcall stg_set_state_bits(OleStorageObj* self, DWORD bits, DWO
 
 static HRESULT __stdcall stg_stat(OleStorageObj* self, DuetStatStg* st, DWORD flags)
 {
+    if (cfb_node_is_destroyed(self->node))
+        return STG_E_REVERTED;
     if (!st)
         return STG_E_INVALIDPOINTER;
     ole_zero(st, sizeof(*st));
@@ -3482,6 +3785,8 @@ static const OleStorageVtbl* ole_get_storage_vtbl(void)
     return &g_storage_vtbl;
 }
 
+__declspec(dllexport) HRESULT StgIsStorageILockBytes(void* plkbyt);
+
 static CfbDoc* cfb_doc_new(OleLockBytesObj* lkb)
 {
     static const wchar_t16 kRootName[] = {'R', 'o', 'o', 't', ' ', 'E', 'n', 't', 'r', 'y', 0};
@@ -3502,35 +3807,9 @@ static CfbDoc* cfb_doc_new(OleLockBytesObj* lkb)
     return doc;
 }
 
-__declspec(dllexport) HRESULT StgCreateDocfileOnILockBytes(void* plkbyt, DWORD grfMode, DWORD reserved, void** ppstg)
+/* Parse the compound image held by lkb into doc's (empty) tree. */
+static HRESULT cfb_load_image(OleLockBytesObj* lkb, CfbDoc* doc)
 {
-    (void)grfMode;
-    (void)reserved;
-    if (!plkbyt || !ppstg)
-        return STG_E_INVALIDPOINTER;
-    *ppstg = (void*)0;
-    CfbDoc* doc = cfb_doc_new((OleLockBytesObj*)plkbyt);
-    if (!doc)
-        return E_OUTOFMEMORY;
-    doc->dirty = 1;
-    HRESULT hr = cfb_serialize_doc(doc);
-    if (hr == S_OK)
-        hr = stg_wrap_node(doc, doc->root, ppstg);
-    cfb_doc_release(doc);
-    return hr;
-}
-
-__declspec(dllexport) HRESULT StgOpenStorageOnILockBytes(void* plkbyt, void* pstgPriority, DWORD grfMode,
-                                                         void* snbExclude, DWORD reserved, void** ppstg)
-{
-    (void)pstgPriority;
-    (void)grfMode;
-    (void)snbExclude;
-    (void)reserved;
-    if (!plkbyt || !ppstg)
-        return STG_E_INVALIDPOINTER;
-    *ppstg = (void*)0;
-    OleLockBytesObj* lkb = (OleLockBytesObj*)plkbyt;
     DuetStatStg st;
     HRESULT hr = lkb->lpVtbl->Stat(lkb, &st, STATFLAG_NONAME);
     if (hr != S_OK || st.cbSize < CFB_SECTOR_SIZE)
@@ -3545,55 +3824,167 @@ __declspec(dllexport) HRESULT StgOpenStorageOnILockBytes(void* plkbyt, void* pst
         CoTaskMemFree(raw);
         return STG_E_INVALIDHEADER;
     }
-    CfbDoc* doc = cfb_doc_new(lkb);
-    if (!doc)
-    {
-        CoTaskMemFree(raw);
-        return E_OUTOFMEMORY;
-    }
     hr = cfb_deserialize_bytes(raw, got, doc);
     CoTaskMemFree(raw);
+    return hr;
+}
+
+/* Replace the tree with the last committed image; open elements become reverted. */
+static HRESULT cfb_reload_doc(CfbDoc* doc)
+{
+    if (!doc->lock_bytes)
+        return E_NOTIMPL;
+    CfbDoc* fresh = cfb_doc_new((OleLockBytesObj*)0);
+    if (!fresh)
+        return E_OUTOFMEMORY;
+    /* Before the first Commit of a replacement, the committed state is the empty storage. */
+    const HRESULT hr = doc->replace_pending ? S_OK : cfb_load_image(doc->lock_bytes, fresh);
+    if (hr == S_OK)
+    {
+        CfbNode* old = doc->root->first_child;
+        while (old)
+        {
+            CfbNode* next = old->next_sibling;
+            cfb_node_destroy_tree(old);
+            old = next;
+        }
+        doc->root->first_child = fresh->root->first_child;
+        fresh->root->first_child = (CfbNode*)0;
+        for (CfbNode* ch = doc->root->first_child; ch; ch = ch->next_sibling)
+            ch->parent = doc->root;
+        doc->root->clsid = fresh->root->clsid;
+        doc->root->state_bits = fresh->root->state_bits;
+        doc->dirty = 0;
+    }
+    cfb_doc_release(fresh);
+    return hr;
+}
+
+__declspec(dllexport) HRESULT StgCreateDocfileOnILockBytes(void* plkbyt, DWORD grfMode, DWORD reserved, void** ppstg)
+{
+    (void)reserved;
+    if (!plkbyt || !ppstg)
+        return STG_E_INVALIDPOINTER;
+    *ppstg = (void*)0;
+    if ((grfMode & STGM_CREATE) == 0u && StgIsStorageILockBytes(plkbyt) == S_OK)
+        return STG_E_FILEALREADYEXISTS;
+    CfbDoc* doc = cfb_doc_new((OleLockBytesObj*)plkbyt);
+    if (!doc)
+        return E_OUTOFMEMORY;
+    cfb_doc_set_mode(doc, grfMode);
+    doc->dirty = 1;
+    DuetStatStg st;
+    st.cbSize = 0;
+    if (doc->transacted && doc->lock_bytes->lpVtbl->Stat(doc->lock_bytes, &st, STATFLAG_NONAME) != S_OK)
+        st.cbSize = 1; /* cannot tell: do not overwrite before Commit */
+    doc->replace_pending = doc->transacted && st.cbSize != 0u;
+    HRESULT hr = doc->replace_pending ? S_OK : cfb_serialize_doc(doc);
     if (hr == S_OK)
         hr = stg_wrap_node(doc, doc->root, ppstg);
     cfb_doc_release(doc);
     return hr;
 }
 
+__declspec(dllexport) HRESULT StgOpenStorageOnILockBytes(void* plkbyt, void* pstgPriority, DWORD grfMode,
+                                                         void* snbExclude, DWORD reserved, void** ppstg)
+{
+    (void)pstgPriority;
+    (void)snbExclude;
+    (void)reserved;
+    if (!plkbyt || !ppstg)
+        return STG_E_INVALIDPOINTER;
+    *ppstg = (void*)0;
+    OleLockBytesObj* lkb = (OleLockBytesObj*)plkbyt;
+    CfbDoc* doc = cfb_doc_new(lkb);
+    if (!doc)
+        return E_OUTOFMEMORY;
+    cfb_doc_set_mode(doc, grfMode);
+    HRESULT hr = cfb_load_image(lkb, doc);
+    if (hr == S_OK)
+        hr = stg_wrap_node(doc, doc->root, ppstg);
+    cfb_doc_release(doc);
+    return hr;
+}
+
+/* STGM_FAILIFTHERE (the default mode): claim the name with a create-new. */
+static HRESULT ole_reserve_new_file(const char* path, DWORD grfMode)
+{
+    long long fd = ole_sys_file_create(path);
+    if (fd >= 0)
+    {
+        ole_sys_file_close(fd);
+        return S_OK;
+    }
+    fd = ole_sys_file_open(path);
+    if (fd < 0)
+        return STG_E_WRITEFAULT;
+    ole_sys_file_close(fd);
+    // GAP: STGM_CONVERT (wrap the old bytes in a "CONTENTS" stream) is refused rather than
+    // destroying the file - revisit when a caller needs it.
+    return (grfMode & STGM_CONVERT) ? STG_E_INVALIDFLAG : STG_E_FILEALREADYEXISTS;
+}
+
 __declspec(dllexport) HRESULT StgCreateDocfile(const wchar_t16* pwcsName, DWORD grfMode, DWORD reserved, void** ppstg)
 {
-    (void)grfMode;
     (void)reserved;
     if (!ppstg)
         return STG_E_INVALIDPOINTER;
     *ppstg = (void*)0;
+    if ((grfMode & STGM_CREATE) && (grfMode & STGM_CONVERT))
+        return STG_E_INVALIDFLAG;
+    char path[256];
+    path[0] = 0; /* no "= {0}": that calls memset, which this DLL lacks */
+    const int has_path = pwcsName && pwcsName[0] != 0;
     /* A commit renames a new file over this name, so a masked or cut name
      * would replace another file. */
-    char path[256];
     int path_len = 0;
-    if (pwcsName)
+    if (has_path)
     {
         path_len = Win32WidePathToNarrow(pwcsName, path, (int)sizeof(path));
         if (path_len < 0)
             return STG_E_INVALIDNAME;
     }
-    void* lkb = (void*)0;
-    HRESULT hr = CreateILockBytesOnHGlobal((void*)0, 1, &lkb);
-    if (hr != S_OK)
-        return hr;
-    CfbDoc* doc = cfb_doc_new((OleLockBytesObj*)lkb);
-    ((OleLockBytesObj*)lkb)->lpVtbl->Release((OleLockBytesObj*)lkb);
-    if (!doc)
-        return E_OUTOFMEMORY;
-    if (path_len > 0)
+    /* A transacted overwrite takes place at root Commit, so learn whether there is a file
+     * to overwrite. One that does not exist yet is created at once, in either mode. */
+    int created = 0;   /* this call created the file */
+    int keep_file = 0; /* leave the existing file alone until Commit */
+    if (has_path && ((grfMode & STGM_CREATE) == 0u || (grfMode & STGM_TRANSACTED) != 0u))
     {
-        ole_copy(doc->file_path, path, (size_t)path_len + 1u);
-        doc->has_file_path = 1;
+        const HRESULT claim = ole_reserve_new_file(path, grfMode);
+        if (claim == S_OK)
+            created = 1;
+        else if ((grfMode & STGM_CREATE) != 0u && claim == STG_E_FILEALREADYEXISTS)
+            keep_file = 1;
+        else
+            return claim;
     }
-    doc->dirty = 1;
-    hr = cfb_serialize_doc(doc);
+    void* lkb = (void*)0;
+    CfbDoc* doc = (CfbDoc*)0;
+    HRESULT hr = ole_lockbytes_private(&lkb);
     if (hr == S_OK)
-        hr = stg_wrap_node(doc, doc->root, ppstg);
-    cfb_doc_release(doc);
+    {
+        doc = cfb_doc_new((OleLockBytesObj*)lkb);
+        ((OleLockBytesObj*)lkb)->lpVtbl->Release((OleLockBytesObj*)lkb);
+        hr = doc ? S_OK : E_OUTOFMEMORY;
+    }
+    if (hr == S_OK)
+    {
+        if (has_path)
+            ole_copy(doc->file_path, path, (size_t)path_len + 1u);
+        cfb_doc_set_mode(doc, grfMode);
+        doc->dirty = 1;
+        /* With keep_file the empty image goes to the private lock bytes only, for Revert. */
+        doc->has_file_path = has_path && !keep_file;
+        hr = cfb_serialize_doc(doc);
+        doc->has_file_path = has_path;
+        if (hr == S_OK)
+            hr = stg_wrap_node(doc, doc->root, ppstg);
+        if (hr != S_OK)
+            doc->has_file_path = 0; /* the release below must not write it back */
+        cfb_doc_release(doc);
+    }
+    if (hr != S_OK && created)
+        (void)ole_sys_file_unlink(path);
     return hr;
 }
 
@@ -3601,7 +3992,6 @@ __declspec(dllexport) HRESULT StgOpenStorage(const wchar_t16* pwcsName, void* ps
                                              void* snbExclude, DWORD reserved, void** ppstg)
 {
     (void)pstgPriority;
-    (void)grfMode;
     (void)snbExclude;
     (void)reserved;
     if (!pwcsName || !ppstg)
@@ -3615,7 +4005,7 @@ __declspec(dllexport) HRESULT StgOpenStorage(const wchar_t16* pwcsName, void* ps
     if (fd < 0)
         return STG_E_FILENOTFOUND;
     void* lkb = (void*)0;
-    HRESULT hr = CreateILockBytesOnHGlobal((void*)0, 1, &lkb);
+    HRESULT hr = ole_lockbytes_private(&lkb);
     if (hr != S_OK)
     {
         ole_sys_file_close(fd);
@@ -3629,11 +4019,14 @@ __declspec(dllexport) HRESULT StgOpenStorage(const wchar_t16* pwcsName, void* ps
         if (got <= 0)
             break;
         ULONG wr = 0;
-        ((OleLockBytesObj*)lkb)->lpVtbl->WriteAt((OleLockBytesObj*)lkb, off, chunk, (ULONG)got, &wr);
+        hr = ((OleLockBytesObj*)lkb)->lpVtbl->WriteAt((OleLockBytesObj*)lkb, off, chunk, (ULONG)got, &wr);
+        if (hr != S_OK)
+            break; /* a cut image must not be opened and later written back */
         off += (uint64_t)got;
     }
     ole_sys_file_close(fd);
-    hr = StgOpenStorageOnILockBytes(lkb, (void*)0, grfMode, (void*)0, 0, ppstg);
+    if (hr == S_OK)
+        hr = StgOpenStorageOnILockBytes(lkb, (void*)0, grfMode, (void*)0, 0, ppstg);
     ((OleLockBytesObj*)lkb)->lpVtbl->Release((OleLockBytesObj*)lkb);
     if (hr == S_OK && *ppstg)
     {

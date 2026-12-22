@@ -20,6 +20,7 @@ typedef unsigned long long size_t;
 #include "../kernel32/kernel32_wpath.h"
 #include "../user32/user32_wsprintf_core.h"
 #include "shlwapi_parse.h"
+#include "../common/duet_path.h"
 
 #define NO_BUILTIN_LOOPS __attribute__((no_builtin("strlen", "strcmp", "strstr")))
 
@@ -105,8 +106,37 @@ static void path_xlat_full(const char* in, char* out, unsigned long out_cap)
     out[ci] = 0;
 }
 
-__declspec(dllexport) BOOL PathFileExistsA(const char* p)
+#ifndef DUETOS_SHLWAPI_HOST_TEST
+static long long shlwapi_sys_query_attributes(const char* kpath, int len, unsigned char* info56)
 {
+    long long status;
+    register long long r10 __asm__("r10") = 56;
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)151) /* SYS_FILE_QUERY_ATTRIBUTES */, "D"((long long)kpath), "S"((long long)len),
+                       "d"((long long)info56), "r"(r10)
+                     : "memory");
+    return status;
+}
+
+static long long shlwapi_sys_registry(long long op, long long a1, long long a2, long long a3, long long a4)
+{
+    long long status;
+    register long long r10 __asm__("r10") = a3;
+    register long long r8 __asm__("r8") = a4;
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)130) /* SYS_REGISTRY */, "D"(op), "S"(a1), "d"(a2), "r"(r10), "r"(r8)
+                     : "memory");
+    return status;
+}
+#endif /* !DUETOS_SHLWAPI_HOST_TEST */
+
+/* 1 when `p` names something, with its FILE_ATTRIBUTE_* bits in `*attrs`. The
+ * kernel's status decides, not the bits: a file may have none set. */
+static int path_attributes(const char* p, DWORD* attrs)
+{
+    *attrs = 0;
     if (!p)
         return 0;
     char kpath[256];
@@ -118,18 +148,35 @@ __declspec(dllexport) BOOL PathFileExistsA(const char* p)
         ++len;
     if (len == 0)
         return 0;
-    /* SYS_FILE_QUERY_ATTRIBUTES = 151. Out-buffer = 56-byte
-     * FILE_NETWORK_OPEN_INFORMATION blob; we ignore the contents
-     * and just check the NTSTATUS return. */
+    /* FILE_NETWORK_OPEN_INFORMATION (56 bytes): FileAttributes at +48. */
     unsigned char info[56];
-    long long status;
-    register long long r10 __asm__("r10") = (long long)sizeof(info);
-    __asm__ volatile("int $0x80"
-                     : "=a"(status)
-                     : "a"((long long)151) /* SYS_FILE_QUERY_ATTRIBUTES */, "D"((long long)kpath), "S"((long long)len),
-                       "d"((long long)info), "r"(r10)
-                     : "memory");
-    return status == 0 ? 1 : 0;
+    for (unsigned long i = 0; i < sizeof(info); ++i)
+        info[i] = 0;
+    if (shlwapi_sys_query_attributes(kpath, len, info) != 0)
+        return 0;
+    *attrs = (DWORD)info[48] | ((DWORD)info[49] << 8);
+    return 1;
+}
+
+/* Narrow a registry key name, which is ASCII in the kernel. Any other unit, or a
+ * name that does not fit, is refused (0): masking would name something else. */
+static int narrow_strict(const wchar_t16* src, char* dst, unsigned cap)
+{
+    unsigned i = 0;
+    for (; src[i]; ++i)
+    {
+        if (src[i] >= 0x7Fu || i + 1u >= cap)
+            return 0;
+        dst[i] = (char)src[i];
+    }
+    dst[i] = 0;
+    return 1;
+}
+
+__declspec(dllexport) BOOL PathFileExistsA(const char* p)
+{
+    DWORD attrs;
+    return path_attributes(p, &attrs);
 }
 
 __declspec(dllexport) char* PathFindExtensionA(const char* p)
@@ -139,8 +186,12 @@ __declspec(dllexport) char* PathFindExtensionA(const char* p)
     size_t n = alen(p);
     const char* dot = (const char*)0;
     for (size_t i = 0; i < n; ++i)
+    {
         if (p[i] == '.')
             dot = p + i;
+        else if (p[i] == '\\' || p[i] == '/' || p[i] == ' ')
+            dot = (const char*)0;
+    }
     return (char*)(dot ? dot : p + n);
 }
 
@@ -160,11 +211,9 @@ __declspec(dllexport) char* PathFindFileNameA(const char* p)
 
 __declspec(dllexport) BOOL PathFileExistsW(const wchar_t16* p)
 {
-    if (!p)
-        return 0;
-    /* A name with no byte form, or too long, is no file the kernel can hold. */
     char ascii[256];
-    if (Win32WidePathToNarrow(p, ascii, (int)sizeof(ascii)) < 0)
+    /* A name with no byte form, or too long, is no file the kernel can hold. */
+    if (!p || Win32WidePathToNarrow(p, ascii, (int)sizeof(ascii)) < 0)
         return 0;
     return PathFileExistsA(ascii);
 }
@@ -173,12 +222,7 @@ __declspec(dllexport) wchar_t16* PathFindExtensionW(const wchar_t16* p)
 {
     if (!p)
         return (wchar_t16*)0;
-    size_t n = wlen(p);
-    const wchar_t16* dot = (const wchar_t16*)0;
-    for (size_t i = 0; i < n; ++i)
-        if (p[i] == '.')
-            dot = p + i;
-    return (wchar_t16*)(dot ? dot : p + n);
+    return (wchar_t16*)(p + duet_path_ext_at(p, (unsigned)wlen(p)));
 }
 
 __declspec(dllexport) wchar_t16* PathFindFileNameW(const wchar_t16* p)
@@ -195,22 +239,33 @@ __declspec(dllexport) wchar_t16* PathFindFileNameW(const wchar_t16* p)
 
 __declspec(dllexport) BOOL PathIsDirectoryW(const wchar_t16* p)
 {
-    (void)p;
-    return 0; /* Nothing is a directory since nothing exists. */
+    char ascii[256];
+    DWORD attrs;
+    if (!p || Win32WidePathToNarrow(p, ascii, (int)sizeof(ascii)) < 0)
+        return 0;
+    return path_attributes(ascii, &attrs) && (attrs & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) != 0u;
 }
 
 __declspec(dllexport) BOOL PathRemoveFileSpecW(wchar_t16* p)
 {
     if (!p)
         return 0;
-    size_t n = wlen(p);
-    size_t last_sep = (size_t)-1;
-    for (size_t i = 0; i < n; ++i)
-        if (p[i] == '\\' || p[i] == '/')
-            last_sep = i;
-    if (last_sep == (size_t)-1)
+    /* The root ("C:\", "C:", "\\", "\") stays. */
+    size_t root = 0;
+    if (duet_path_has_drive(p))
+        root = p[2] == '\\' ? 3 : 2;
+    else if (duet_path_is_unc(p))
+        root = 2;
+    else if (p[0] == '\\' || p[0] == '/')
+        root = 1;
+    const size_t n = wlen(p);
+    if (n <= root)
         return 0;
-    p[last_sep] = 0;
+    size_t cut = root;
+    for (size_t i = root; i < n; ++i)
+        if (p[i] == '\\' || p[i] == '/')
+            cut = i;
+    p[cut] = 0;
     return 1;
 }
 
@@ -234,52 +289,40 @@ __declspec(dllexport) void PathStripPathW(wchar_t16* p)
         p[j++] = p[i];
 }
 
-__declspec(dllexport) BOOL PathAddBackslashW(wchar_t16* p)
+__declspec(dllexport) wchar_t16* PathAddBackslashW(wchar_t16* p)
 {
     if (!p)
-        return 0;
-    size_t n = wlen(p);
-    if (n > 0 && (p[n - 1] == '\\' || p[n - 1] == '/'))
-        return 1;
-    p[n] = '\\';
-    p[n + 1] = 0;
-    return 1;
+        return (wchar_t16*)0;
+    size_t n = duet_path_len(p, DUET_MAX_PATH);
+    if (n >= DUET_MAX_PATH)
+        return (wchar_t16*)0;
+    if (n > 0 && p[n - 1] != '\\' && p[n - 1] != '/')
+    {
+        if (n + 2 > DUET_MAX_PATH)
+            return (wchar_t16*)0;
+        p[n++] = '\\';
+        p[n] = 0;
+    }
+    return p + n;
 }
 
 __declspec(dllexport) BOOL PathAppendW(wchar_t16* dst, const wchar_t16* more)
 {
     if (!dst || !more)
         return 0;
-    PathAddBackslashW(dst);
-    size_t j = wlen(dst);
-    for (size_t i = 0; more[i]; ++i)
-        dst[j + i] = more[i];
-    dst[j + wlen(more)] = 0;
-    return 1;
+    return duet_path_append(dst, more);
 }
 
 __declspec(dllexport) wchar_t16* PathCombineW(wchar_t16* dst, const wchar_t16* base, const wchar_t16* tail)
 {
     if (!dst)
         return (wchar_t16*)0;
-    if (base)
+    if (!base && !tail)
     {
-        size_t i;
-        for (i = 0; base[i]; ++i)
-            dst[i] = base[i];
-        dst[i] = 0;
-    }
-    else
         dst[0] = 0;
-    if (tail)
-    {
-        PathAddBackslashW(dst);
-        size_t j = wlen(dst);
-        for (size_t i = 0; tail[i]; ++i)
-            dst[j + i] = tail[i];
-        dst[j + wlen(tail)] = 0;
+        return (wchar_t16*)0;
     }
-    return dst;
+    return duet_path_combine(dst, base, tail) ? dst : (wchar_t16*)0;
 }
 
 /* Str* */
@@ -579,38 +622,14 @@ __declspec(dllexport) BOOL PathIsRelativeW(const wchar_t16* p)
 
 __declspec(dllexport) void PathRemoveExtensionA(char* p)
 {
-    if (!p)
-        return;
-    size_t n = alen(p);
-    for (size_t i = n; i > 0; --i)
-    {
-        char c = p[i - 1];
-        if (c == '\\' || c == '/')
-            return;
-        if (c == '.')
-        {
-            p[i - 1] = 0;
-            return;
-        }
-    }
+    if (p)
+        *PathFindExtensionA(p) = 0;
 }
 
 __declspec(dllexport) void PathRemoveExtensionW(wchar_t16* p)
 {
-    if (!p)
-        return;
-    size_t n = wlen(p);
-    for (size_t i = n; i > 0; --i)
-    {
-        wchar_t16 c = p[i - 1];
-        if (c == '\\' || c == '/')
-            return;
-        if (c == '.')
-        {
-            p[i - 1] = 0;
-            return;
-        }
-    }
+    if (p)
+        *PathFindExtensionW(p) = 0;
 }
 
 __declspec(dllexport) BOOL PathRemoveBackslashA(char* p)
@@ -639,16 +658,23 @@ __declspec(dllexport) BOOL PathRemoveBackslashW(wchar_t16* p)
     return 0;
 }
 
-__declspec(dllexport) BOOL PathAddBackslashA(char* p)
+__declspec(dllexport) char* PathAddBackslashA(char* p)
 {
     if (!p)
-        return 0;
-    size_t n = alen(p);
-    if (n > 0 && (p[n - 1] == '\\' || p[n - 1] == '/'))
-        return 1;
-    p[n] = '\\';
-    p[n + 1] = 0;
-    return 1;
+        return (char*)0;
+    size_t n = 0;
+    while (n < DUET_MAX_PATH && p[n])
+        ++n;
+    if (n >= DUET_MAX_PATH)
+        return (char*)0;
+    if (n > 0 && p[n - 1] != '\\' && p[n - 1] != '/')
+    {
+        if (n + 2 > DUET_MAX_PATH)
+            return (char*)0;
+        p[n++] = '\\';
+        p[n] = 0;
+    }
+    return p + n;
 }
 
 /* PathMatchSpec: case-insensitive glob matching of '*' and '?'. */
@@ -694,37 +720,13 @@ __declspec(dllexport) BOOL PathMatchSpecW(const wchar_t16* s, const wchar_t16* p
     return match_spec_w(s, pat);
 }
 
-/* PathCanonicalizeW — collapse "..". */
+/* PathCanonicalizeW — collapse "." and "..". */
 __declspec(dllexport) BOOL PathCanonicalizeW(wchar_t16* dst, const wchar_t16* src)
 {
     if (dst == (wchar_t16*)0 || src == (const wchar_t16*)0)
         return 0;
-    int j = 0;
-    int i = 0;
-    while (src[i] != 0)
-        dst[j++] = src[i++];
-    dst[j] = 0;
-    int k = 0;
-    while (k + 3 < j)
-    {
-        if (dst[k] == '\\' && dst[k + 1] == '.' && dst[k + 2] == '.' && dst[k + 3] == '\\')
-        {
-            int back = k;
-            while (back > 0 && dst[back - 1] != '\\')
-                --back;
-            if (back > 0)
-                --back;
-            int shift = (k + 3) - back;
-            for (int m = back; m + shift <= j; ++m)
-                dst[m] = dst[m + shift];
-            j -= shift;
-            k = back > 0 ? back - 1 : 0;
-        }
-        else
-            ++k;
-    }
-    dst[j] = 0;
-    return 1;
+    /* Through combine: it bounds the input and allows dst == src. */
+    return duet_path_combine(dst, src, (const wchar_t16*)0);
 }
 
 /* PathRenameExtensionW. */
@@ -732,52 +734,33 @@ __declspec(dllexport) BOOL PathRenameExtensionW(wchar_t16* path, const wchar_t16
 {
     if (path == (wchar_t16*)0 || new_ext == (const wchar_t16*)0)
         return 0;
-    int n = 0;
-    while (path[n] != 0)
-        ++n;
-    int dot = -1;
-    for (int i = n - 1; i >= 0; --i)
-    {
-        if (path[i] == '.')
-        {
-            dot = i;
-            break;
-        }
-        if (path[i] == '\\' || path[i] == '/')
-            break;
-    }
-    int trim = (dot >= 0) ? dot : n;
-    int j = 0;
-    while (new_ext[j] != 0)
-    {
-        path[trim + j] = new_ext[j];
-        ++j;
-    }
-    path[trim + j] = 0;
-    return 1;
+    return duet_path_rename_ext(path, new_ext);
 }
 
-/* PathQuoteSpacesW — wrap path in "" if it contains a space. */
-__declspec(dllexport) void PathQuoteSpacesW(wchar_t16* p)
+/* PathQuoteSpacesW — wrap path in "" if it contains a space. FALSE, path
+ * untouched, when it has none or the quotes do not fit MAX_PATH. */
+__declspec(dllexport) BOOL PathQuoteSpacesW(wchar_t16* p)
 {
     if (p == (wchar_t16*)0)
-        return;
+        return 0;
     int has_space = 0;
     int n = 0;
-    while (p[n] != 0)
+    while (n < DUET_MAX_PATH && p[n] != 0)
     {
         if (p[n] == ' ')
             has_space = 1;
         ++n;
     }
-    if (!has_space)
-        return;
+    /* Two quotes and the terminator go behind the n units. */
+    if (!has_space || n + 3 > DUET_MAX_PATH)
+        return 0;
     /* Shift right by 1 to make room for opening quote, then append closing quote. */
     for (int i = n; i >= 0; --i)
         p[i + 1] = p[i];
     p[0] = '"';
     p[n + 1] = '"';
     p[n + 2] = 0;
+    return 1;
 }
 
 /* PathUnquoteSpacesW — strip outer "" if present. */
@@ -832,11 +815,73 @@ __declspec(dllexport) BOOL StrToIntExW(const wchar_t16* s, DWORD flags, int* out
     return str_to_int_ex_core_w(s, flags, out);
 }
 
+/* Registry statuses SHDeleteKeyW can meet, as Win32 errors. */
+static long sh_reg_error(long long status)
+{
+    const unsigned int st = (unsigned int)status;
+    if (st == 0u)
+        return 0L;
+    if (st == 0xC0000022u || st == 0xC0000121u)
+        return 5L; /* ERROR_ACCESS_DENIED: not permitted, or a built-in descendant */
+    if (st == 0xC0000008u)
+        return 6L; /* ERROR_INVALID_HANDLE */
+    if (st == 0xC000000Du)
+        return 87L; /* ERROR_INVALID_PARAMETER */
+    if (st == 0xC000017Cu)
+        return 1018L; /* ERROR_KEY_DELETED */
+    if (st == 0xC000014Du)
+        return 1016L; /* ERROR_REGISTRY_IO_FAILED */
+    return 2L;        /* ERROR_FILE_NOT_FOUND */
+}
+
+/* Delete `name` under `parent` with everything below it, children first. The
+ * kernel's 128-byte key path bounds the recursion. */
+static long sh_delete_tree(unsigned long long parent, const char* name)
+{
+    long long key = 0;
+    long rc = sh_reg_error(shlwapi_sys_registry(1 /* open */, (long long)parent, (long long)name, (long long)&key, 0));
+    if (rc != 0L)
+        return rc;
+    for (;;)
+    {
+        /* u64-aligned: the kernel writes a 32-byte header, then the name. */
+        unsigned long long stage[24];
+        const long long st = shlwapi_sys_registry(9 /* enum key */, key, 0, (long long)stage, (long long)sizeof(stage));
+        if ((unsigned int)st == 0x8000001Au /* no more entries */)
+            break;
+        rc = sh_reg_error(st);
+        if (rc != 0L)
+            break;
+        const unsigned char* raw = (const unsigned char*)stage;
+        char child[161];
+        unsigned int len = *(const unsigned int*)(raw + 16);
+        if (len >= sizeof(child))
+            len = sizeof(child) - 1u;
+        for (unsigned int i = 0; i < len; ++i)
+            child[i] = (char)raw[32u + i];
+        child[len] = 0;
+        rc = sh_delete_tree((unsigned long long)key, child);
+        if (rc != 0L)
+            break;
+    }
+    (void)shlwapi_sys_registry(2 /* close */, key, 0, 0, 0);
+    if (rc != 0L)
+        return rc;
+    return sh_reg_error(shlwapi_sys_registry(11 /* delete key */, (long long)parent, (long long)name, 0, 0));
+}
+
 __declspec(dllexport) long SHDeleteKeyW(void* hkey, const wchar_t16* pszSubKey)
 {
-    (void)hkey;
-    (void)pszSubKey;
-    return 0L; /* ERROR_SUCCESS */
+    // GAP: a NULL or empty subkey (empty hkey itself) is refused - revisit when a caller needs it.
+    if (!hkey || !pszSubKey || !pszSubKey[0])
+        return 87L;
+    char path[256];
+    if (!narrow_strict(pszSubKey, path, sizeof(path)))
+        return 2L;
+    unsigned long long root = (unsigned long long)hkey;
+    if ((root >> 32) == 0xFFFFFFFFull)
+        root &= 0xFFFFFFFFull; /* sign-extended predefined HKEY */
+    return sh_delete_tree(root, path);
 }
 
 __declspec(dllexport) int StrCmpLogicalW(const wchar_t16* psz1, const wchar_t16* psz2)

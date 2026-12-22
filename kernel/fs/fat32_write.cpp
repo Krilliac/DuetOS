@@ -2803,6 +2803,43 @@ bool Fat32EntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out
     return true;
 }
 
+bool Fat32CurrentEntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out)
+{
+    if (v == nullptr || out == nullptr || slot_pos == 0)
+        return false;
+    // One hold for the entry and its place: a rename between two would pair
+    // the entry with a slot that is already another file's.
+    Fat32VolumeGuard guard(v);
+    RecordLoc loc{0, 0, kNoOrphan};
+    DirEntry e{};
+    if (!Fat32EntryAtSlot(v, slot_pos, slot_gen, &e) || !Fat32TrackResolve(*v, slot_pos, slot_gen, &loc))
+        return false;
+    if (loc.orphan != kNoOrphan)
+    {
+        const TrackOrphan& o = TrackFor(*v).orphan[loc.orphan % kTrackOrphanCap];
+        e.slot_pos = o.pos;
+        e.slot_gen = o.gen;
+    }
+    else
+    {
+        e.slot_pos = loc.lba * v->bytes_per_sector + loc.off;
+        e.slot_gen = Fat32SlotGeneration(*v, e.slot_pos);
+    }
+    *out = e;
+    return true;
+}
+
+bool Fat32SameFileAtSlots(const Volume* v, u64 a_pos, u64 a_gen, u64 b_pos, u64 b_gen)
+{
+    if (v == nullptr)
+        return false;
+    Fat32VolumeGuard guard(v);
+    RecordLoc a{0, 0, kNoOrphan};
+    RecordLoc b{0, 0, kNoOrphan};
+    return VolumeIsLiveLocked(v) && Fat32TrackResolve(*v, a_pos, a_gen, &a) &&
+           Fat32TrackResolve(*v, b_pos, b_gen, &b) && a.lba == b.lba && a.off == b.off && a.orphan == b.orphan;
+}
+
 i64 Fat32ListDirWindowAtSlot(const Volume* v, u32 first_cluster, u64 dir_slot_pos, u64 dir_gen, u64 start_slot,
                              DirEntry* out, u32 cap, u64* out_next_slot, bool* out_end)
 {
@@ -2930,7 +2967,13 @@ i64 Fat32WriteAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 offset, co
     {
         const i64 a = Fat32AppendAtSlot(v, slot_pos, slot_gen, static_cast<const u8*>(buf) + done, len - done);
         if (a < 0 && done == 0)
+        {
+            // The gap fitted and the data did not. -1 means nothing changed,
+            // so the caller has no longer file to account for.
+            if (size != live.size_bytes)
+                (void)Fat32TruncateAtSlot(v, slot_pos, slot_gen, live.size_bytes);
             return -1;
+        }
         if (a > 0)
             done += static_cast<u64>(a);
     }

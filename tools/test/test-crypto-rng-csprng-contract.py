@@ -34,6 +34,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LIBS = ROOT / "userland/libs"
+# The one fill helper of the PE32 facades.
+PE32_FILL = LIBS / "common/duet32_random.h"
 
 RNG_EXPORTS = ("SystemFunction036", "CryptGenRandom", "BCryptGenRandom", "RtlGenRandom")
 # An ASSIGNMENT using the LCG constant — comments mentioning it are fine.
@@ -71,22 +73,25 @@ class RoutesThroughTheKernelCsprng(unittest.TestCase):
     def test_pe32_facades_call_sys_random_bytes(self) -> None:
         for name in ("advapi32_32/advapi32_32.c", "bcrypt_32/bcrypt_32.c"):
             t = (LIBS / name).read_text(encoding="utf-8")
-            self.assertIn("SYS_RANDOM_BYTES", t, f"{name} must use the kernel CSPRNG")
-            self.assertIn("duet_syscall2", t, f"{name} must issue the syscall")
+            self.assertIn('#include "../common/duet32_random.h"', t, f"{name} must use the kernel CSPRNG")
+            self.assertRegex(t, r"\bduet32_random_fill\(buf, len\)", f"{name} must fill from it")
+        helper = PE32_FILL.read_text(encoding="utf-8")
+        self.assertRegex(helper, r"duet_syscall2\(SYS_RANDOM_BYTES,", "the shared fill must issue the syscall")
 
     def test_short_fill_is_reported_as_failure(self) -> None:
         # A partial fill must never be reported as success — the tail of the
         # buffer would be uninitialised or stale.
+        # The fill helper itself is tested by the host test bcrypt32_genrandom.
         adv = (LIBS / "advapi32_32/advapi32_32.c").read_text(encoding="utf-8")
         helper = adv[adv.index("static BOOL duet32_csprng_fill("):]
         helper = helper[: helper.index("\n}") + 2]
-        self.assertRegex(helper, r"==\s*len",
-                         "must require a full-length fill before returning success")
+        self.assertIn("return duet32_random_fill(buf, len);", helper,
+                      "the verdict of the fill must reach the caller")
 
         bc = (LIBS / "bcrypt_32/bcrypt_32.c").read_text(encoding="utf-8")
         fn = bc[bc.index("__stdcall BCryptGenRandom("):]
         fn = fn[: fn.index("\n}") + 2]
-        self.assertIn("!=", fn)
+        self.assertIn("if (!duet32_random_fill(buf, len))", fn)
         self.assertIn("0xC0000001", fn, "must return STATUS_UNSUCCESSFUL, not success")
 
     def test_syscall_number_matches_the_kernel(self) -> None:
@@ -94,8 +99,9 @@ class RoutesThroughTheKernelCsprng(unittest.TestCase):
         m = re.search(r"SYS_RANDOM_BYTES\s*=\s*(\d+)", hdr)
         self.assertIsNotNone(m, "kernel must still define SYS_RANDOM_BYTES")
         kernel_nr = int(m.group(1))
-        for name in ("advapi32_32/advapi32_32.c", "bcrypt_32/bcrypt_32.c"):
-            t = (LIBS / name).read_text(encoding="utf-8")
+        for path in (PE32_FILL, LIBS / "bcrypt/bcrypt.c", LIBS / "bcryptprimitives/bcryptprimitives.c"):
+            name = path.name
+            t = path.read_text(encoding="utf-8")
             d = re.search(r"#define\s+SYS_RANDOM_BYTES\s+(\d+)", t)
             self.assertIsNotNone(d, f"{name} must define the syscall number")
             self.assertEqual(int(d.group(1)), kernel_nr,

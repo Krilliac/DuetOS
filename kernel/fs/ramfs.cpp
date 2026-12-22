@@ -672,6 +672,14 @@ constinit RamfsNode k_trusted_bin_nat_sysinfo = {
     .file_size = generated::kBinNatSysinfoBytes_len,
 };
 
+constinit RamfsNode k_trusted_bin_duet_pkg = {
+    .name = "duet-pkg",
+    .type = RamfsNodeType::kFile,
+    .children = nullptr,
+    .file_bytes = generated::kBinDuetPkgBytes,
+    .file_size = generated::kBinDuetPkgBytes_len,
+};
+
 constinit RamfsNode k_trusted_bin_duet_pkg_fixture = {
     .name = "duet-pkg-fixture.toml",
     .type = RamfsNodeType::kFile,
@@ -726,6 +734,7 @@ constinit const RamfsNode* const k_trusted_bin_children[] = {
     &k_trusted_bin_hello_native,
     &k_trusted_bin_nat_calc,
     &k_trusted_bin_nat_sysinfo,
+    &k_trusted_bin_duet_pkg,
     &k_trusted_bin_duet_pkg_fixture,
     &k_trusted_bin_interop_elf_producer,
     &k_trusted_bin_interop_pe_consumer,

@@ -2397,13 +2397,23 @@ bool g_last_verified_spki_valid = false;
 u64 g_last_verified_task = 0;
 char g_last_verified_host[256] = {};
 priv::SpkiPin g_last_verified_spki{};
+u64 g_last_short_key_task = 0; // task whose last refused chain had a too short leaf key; 0 = none
 
 bool BrowserCertVerify(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
                        u32 chain_count, const char* hostname, void* /*ctx*/)
 {
     const u64 now = duetos::time::RealtimeUnixFloored();
     if (!net::x509::Verify(leaf_der, leaf_len, chain_ders, chain_lens, chain_count, hostname, now))
+    {
+        const bool short_key = net::x509::CertificateRsaKeyTooShort(leaf_der, leaf_len);
+        const u64 refused_task = sched::CurrentTaskId();
+        duetos::sync::SpinLockGuard guard(g_tls_verify_lock);
+        if (short_key)
+            g_last_short_key_task = refused_task;
+        else if (g_last_short_key_task == refused_task) // another task's record stays for that task
+            g_last_short_key_task = 0;
         return false;
+    }
     priv::SpkiPin pin{};
     const bool has_pin = ExtractLeafSpkiPin(leaf_der, leaf_len, &pin);
     const u64 task = sched::CurrentTaskId();
@@ -2417,12 +2427,25 @@ bool BrowserCertVerify(const u8* leaf_der, u32 leaf_len, const u8* const* chain_
     return true;
 }
 
+// True once when this task's last chain was refused for its leaf's key length.
+bool TakeShortKeyRefusal()
+{
+    const u64 task = sched::CurrentTaskId();
+    duetos::sync::SpinLockGuard guard(g_tls_verify_lock);
+    if (g_last_short_key_task != task)
+        return false;
+    g_last_short_key_task = 0;
+    return true;
+}
+
 // Forget this task's record before its handshake starts. A record another
 // task wrote is left alone: that task's Take is the only reader of it.
 void ResetVerifiedSpki()
 {
     const u64 task = sched::CurrentTaskId();
     duetos::sync::SpinLockGuard guard(g_tls_verify_lock);
+    if (g_last_short_key_task == task)
+        g_last_short_key_task = 0;
     if (g_last_verified_task != task)
         return;
     g_last_verified_spki_valid = false;
@@ -2653,7 +2676,8 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
         ReportTlsRevocation(host, st->tls.revocation);
         if (sock < 0)
         {
-            const char* tls_err = st->tls.conn.err;
+            const char* tls_err =
+                TakeShortKeyRefusal() ? "the certificate's RSA key is shorter than 2048 bits" : st->tls.conn.err;
             const auto rev_state = st->tls.revocation.state;
             if (err_detail != nullptr)
             {
