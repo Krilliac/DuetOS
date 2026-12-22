@@ -21,6 +21,9 @@
  *     linear aperture at the new geometry (modeset_bochs.h). Refused when
  *     the live framebuffer is not inside that device's BAR0, in safe mode
  *     and under `nomodeset`.
+ *   - VMware SVGA II (VMware, VirtualBox VMSVGA, QEMU `-vga vmware`; PCI
+ *     15AD:0405): program the mode through the register ports and rebind
+ *     the framebuffer at the pitch the device reports (svga2.h).
  * Either way the (old-sized) compose shadow is dropped so the compositor
  * re-allocates at the new geometry.
  *
@@ -67,15 +70,15 @@ u32 DisplayCurrentModeIndex();
 
 /// True iff a runtime resolution change is possible on this boot: a live
 /// virtio-gpu scanout owns the framebuffer, or the framebuffer is the
-/// linear aperture of a Bochs VBE device. Cheap enough to poll per frame;
+/// linear aperture of a VMware SVGA II or Bochs VBE device. Cheap enough to poll per frame;
 /// false (not cached) while the GPU driver domain is restarting.
 bool DisplayModesetAvailable();
 
 /// Call once after the "framebuffer" driver domain re-initialised, with
 /// CompositorLock held. The restart replays the boot-time geometry, but a
-/// Bochs controller stays in the mode it was last programmed to; this
-/// reads that mode back from the controller and binds the framebuffer to
-/// it, so both agree and the user's resolution survives the restart. True
+/// Bochs or SVGA II controller stays in the mode it was last programmed
+/// to; this binds the framebuffer to that mode (Bochs: as read back from
+/// the controller), so both agree and the user's resolution survives the restart. True
 /// iff the framebuffer was re-bound. No-op while the controller still
 /// shows the boot mode.
 bool DisplayResyncFramebufferAfterRestart();

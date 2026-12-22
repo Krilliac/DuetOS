@@ -11819,6 +11819,7 @@ if(NOT MSVC)
         test_svga2_display
         PRIVATE
             "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/gpu.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/svga2.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/modeset.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_power.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/dpms.cpp"

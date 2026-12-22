@@ -10,6 +10,7 @@
 #include "drivers/video/display_info.h"
 
 #include "drivers/gpu/gpu.h"
+#include "drivers/gpu/svga2.h"
 #include "drivers/gpu/virtio_gpu.h"
 #include "drivers/video/framebuffer.h"
 
@@ -68,6 +69,10 @@ DisplayInfo Query()
     {
         info.backend = PresentBackend::VirtioGpu;
     }
+    else if (::duetos::drivers::gpu::Svga2Ready())
+    {
+        info.backend = PresentBackend::Svga2;
+    }
     else if (info.available)
     {
         info.backend = PresentBackend::Direct;
@@ -91,6 +96,8 @@ const char* PresentBackendName(PresentBackend b)
         return "direct";
     case PresentBackend::VirtioGpu:
         return "virtio-gpu";
+    case PresentBackend::Svga2:
+        return "svga2";
     case PresentBackend::Unknown:
         return "unknown";
     }

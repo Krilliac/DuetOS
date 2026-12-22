@@ -38,6 +38,7 @@
 #include "drivers/gpu/edid.h"
 #include "drivers/gpu/gpu.h"
 #include "drivers/gpu/modeset.h"
+#include "drivers/gpu/svga2.h"
 #include "drivers/gpu/virtio_gpu.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
@@ -221,6 +222,27 @@ void CmdGpu()
             WriteU64Dec(sc.backing_bytes);
             ConsoleWriteln(" B");
         }
+    }
+
+    duetos::drivers::gpu::Svga2Info sv{};
+    if (duetos::drivers::gpu::Svga2Snapshot(&sv) && sv.ready)
+    {
+        ConsoleWrite("svga2: ");
+        WriteU64Dec(sv.width);
+        ConsoleWrite("x");
+        WriteU64Dec(sv.height);
+        ConsoleWrite(sv.enabled ? " on" : " off");
+        ConsoleWrite("  max ");
+        WriteU64Dec(sv.max_width);
+        ConsoleWrite("x");
+        WriteU64Dec(sv.max_height);
+        ConsoleWrite("  updates=");
+        WriteU64Dec(sv.updates);
+        ConsoleWrite(" lost=");
+        WriteU64Dec(sv.dropped);
+        ConsoleWrite(" fifo-pending=");
+        WriteU64Dec(sv.fifo_pending);
+        ConsoleWriteln(" B");
     }
 }
 
