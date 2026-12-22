@@ -401,6 +401,32 @@ void DamagedFileSurvivesSaves()
     EXPECT_EQ(CopiesOf(damaged), 1u);
 }
 
+// A file edited after the load (from Files or Notes) still parses whole, but
+// holds something the table does not.
+void FileChangedOnDiskSurvivesSaves()
+{
+    const std::string added = std::string(kOld) + "2026-07-01\tadded in notes\n";
+    ResetVolume();
+    NewSession();
+    Seed(UserFile(false), kOld);
+    EXPECT_TRUE(CalendarLoad());
+    Seed(UserFile(false), added);
+    CtrlSOnCalendar();
+    EXPECT_EQ(CopiesOf(added), 1u);
+    EXPECT_TRUE(ToastSays(".BD0"));
+
+    // The same after a save, with an edit that keeps the length.
+    std::string edited = Contents(UserFile(false));
+    edited[edited.find("dentist")] = 'D';
+    Seed(UserFile(false), edited);
+    CtrlSOnCalendar();
+    EXPECT_EQ(CopiesOf(edited), 1u);
+    EXPECT_TRUE(ToastSays(".BD1"));
+
+    CtrlSOnCalendar(); // untouched since our own save: nothing to keep
+    EXPECT_FALSE(ToastSays(".BD"));
+}
+
 // A readable file that appeared after the (failed) load is not the table's.
 void UnloadedFileSurvivesSaves()
 {
@@ -447,10 +473,24 @@ void MissingDocumentNamesTheKeptFile()
     EXPECT_FALSE(CalendarLoad()); // a user with no calendar at all
     EXPECT_FALSE(FooterSays(".BD"));
 
-    Seed(Sibling("BD0"), "older");
-    Seed(Sibling("BD1"), kOld);
+    Seed(Sibling("BD4"), kOld);
     EXPECT_FALSE(CalendarLoad());
-    EXPECT_TRUE(FooterSays("KEPT AS .BD1")); // the newest one
+    EXPECT_TRUE(FooterSays("EARLIER FILE KEPT AS .BD4"));
+
+    // A save takes the first free name, so once the user has deleted one the
+    // digits say nothing about age: every kept file has to be listed.
+    Seed(Sibling("BD7"), "older");
+    EXPECT_FALSE(CalendarLoad());
+    EXPECT_TRUE(FooterSays("KEPT AS .BD4,7"));
+    for (char n = '1'; n <= '9'; ++n)
+        Seed(Sibling((std::string("BD") + n).c_str()), "older");
+    Seed(UserFile(false), "garbage\n"); // set aside into the freed .BD0
+    (void)CalendarLoad();
+    AddOne();
+    EXPECT_TRUE(CalendarSave());
+    g_files.erase(Upper(UserFile(false).c_str()));
+    EXPECT_FALSE(CalendarLoad());
+    EXPECT_TRUE(FooterSays("KEPT AS .BD0,1,2,3,4,5,6,7,8,9"));
 
     duetos::apps::calendar::CalendarResetForLogout(); // not the next user's news
     EXPECT_FALSE(FooterSays(".BD"));
@@ -495,6 +535,7 @@ int main()
     UnreadableFileSurvivesSaves();
     DamagedFileSurvivesSaves();
     UnloadedFileSurvivesSaves();
+    FileChangedOnDiskSurvivesSaves();
     NoFreeAsideNameRefusesTheSave();
     CtrlSTellsTheUserWhereTheOldFileWent();
     MissingDocumentNamesTheKeptFile();
