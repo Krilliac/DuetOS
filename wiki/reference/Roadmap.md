@@ -1377,8 +1377,8 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - `AppendAtLoc` (`fat32_write.cpp`) finds the tail by walking the chain from the
   first cluster on every call, one FAT sector read per 128 links, and a native
   `SYS_FILE_WRITE` appends 4 KiB at a time. With 4 KiB clusters each append to a
-  48 MiB file reads 96 FAT sectors first; `pkg install` of 60 MiB took about
-  465 s in QEMU (first 39 MiB: 260 s; near 48 MiB: 1.6 MiB in 30 s). Remember
+  48 MiB file reads 96 FAT sectors first; `pkg install` of 60 MiB took 360 s and
+  465 s in two QEMU runs (first 14 MiB 40 s, last 14 MiB 105 s). Remember
   the tail (cluster number and index) with the open file or the slot identity,
   dropped by truncate, delete, rename and remount.
 - The same walk gives up after 65536 clusters, so a file with 512-byte clusters

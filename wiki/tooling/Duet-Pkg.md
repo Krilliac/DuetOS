@@ -258,10 +258,10 @@ other, as long as that one is at its prompt.
 (`AppendAtLoc`, `kernel/fs/fat32_write.cpp`) refuses to append to a file of more
 than 65536 clusters (256 MiB with 4 KiB clusters, 32 MiB with 512-byte ones):
 `cannot write the temporary file`. Every append also walks the file's cluster
-chain from the start, so a copy gets slower as it grows. Measured in QEMU with 4
-KiB clusters: 60 MiB took about 465 s, the first 39 MiB 260 s, and near 48 MiB
-the rate was about 3 MiB per minute. While it takes long the tool prints a line
-every 5 s: `[duet-pkg] 12 MiB written to /disk/0/big.out.49.part`.
+chain from the start, so a copy gets slower as it grows. Two runs in QEMU
+with 4 KiB clusters took about 360 s and 465 s for 60 MiB; in the faster one the
+first 14 MiB took 40 s and the last 14 MiB 105 s. While a copy runs the tool
+prints a line every 5 s: `[duet-pkg] 12 MiB written to /disk/0/big.out.49.part`.
 
 Subcommands today:
 
