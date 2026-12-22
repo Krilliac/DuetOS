@@ -13767,8 +13767,9 @@ target_sources(
 if(NOT MSVC)
     add_host_test(aml_eval_stack)
     # The host stack is no kernel stack; let the evaluator think it is small.
+    # The thread sanitizer's frames need the most room past the last check.
     target_compile_definitions(test_aml_eval_stack PRIVATE DUETOS_HOST_TEST=1
-        "DUETOS_AML_UNKNOWN_STACK_BUDGET=(96u*1024u)")
+        "DUETOS_AML_UNKNOWN_STACK_BUDGET=(88u*1024u)")
     target_sources(test_aml_eval_stack PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp")
 endif()
 
