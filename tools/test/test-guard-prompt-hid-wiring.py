@@ -7,6 +7,9 @@ Pins the call sites a host test cannot reach:
   - guard.cpp arms the capture for the prompt's lifetime (HidConsoleCaptureBegin/End),
     drains it in FlushPromptInput, and reads it in the key poll after PS/2;
   - the prompt claims g_prompt_active with an atomic exchange (one prompt at a time);
+  - every image name guard.cpp writes to the serial log goes through WriteImageName, so
+    a program's file name cannot forge a guard line (test_guard_prompt_gp shows the
+    behaviour for the prompt; this also covers LogReport and GateWithOptions);
   - the old 'PS/2 only' GAP marker is gone.
 """
 import pathlib
@@ -34,6 +37,11 @@ need(guard.count("HidConsoleTryReadChar()") >= 2, "guard.cpp must read AND flush
 need("HidConsolePending()" in guard, "FlushPromptInput must drain pending HID keys")
 need("__atomic_exchange_n(&g_prompt_active" in guard, "prompt must be exclusive (atomic claim of g_prompt_active)")
 need("reads the raw PS/2 ring only" not in guard, "stale 'PS/2 only' GAP marker still present")
+code = re.sub(r"//[^\n]*", "", guard)
+raw = re.findall(r"\bSerialWrite(?:N|Untrusted)?\s*\([^;]*\bdesc\s*(?:\.|->)\s*name\b[^;]*;", code)
+need(len(raw) == 1 and raw[0].startswith("SerialWriteUntrusted("),
+     f"write image names with WriteImageName only, found: {raw}")
+need(code.count("WriteImageName(desc)") >= 5, "a guard line that names the image no longer uses WriteImageName")
 if fail:
     for f in fail:
         print("FAIL:", f)

@@ -96,19 +96,27 @@ void SerialWrite(const char* str);
 /// NUL bytes.
 void SerialWriteN(const char* data, u64 len);
 
+/// How a byte of text that a program chose appears in a kernel log line: bytes
+/// outside printable ASCII become '?' and a double quote becomes a single one.
+constexpr char SerialUntrustedChar(char c)
+{
+    if (c == '"')
+        return '\'';
+    return (c >= 0x20 && c <= 0x7E) ? c : '?';
+}
+
 /// Write text a program chose (a title, a path, an object name) into a quoted
-/// field of a kernel log line. Bytes outside printable ASCII become '?' and a
-/// double quote becomes a single one, so the text can neither end its line or
-/// its field nor carry a terminal escape. Takes a kernel copy, never a user
-/// pointer. Hold a SerialLineGuard when the whole line has to stay together.
+/// field of a kernel log line. Every byte goes through SerialUntrustedChar, so
+/// the text can neither end its line or its field nor carry a terminal escape.
+/// Takes a kernel copy, never a user pointer. Hold a SerialLineGuard when the
+/// whole line has to stay together.
 inline void SerialWriteUntrusted(const char* text)
 {
     char chunk[64];
     u32 used = 0;
     for (; *text != '\0'; ++text)
     {
-        const char c = *text;
-        chunk[used++] = (c == '"') ? '\'' : ((c >= 0x20 && c <= 0x7E) ? c : '?');
+        chunk[used++] = SerialUntrustedChar(*text);
         if (used == sizeof(chunk) - 1u)
         {
             chunk[used] = '\0';

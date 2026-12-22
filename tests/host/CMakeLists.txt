@@ -12540,9 +12540,9 @@ if(UNIX AND NOT MSVC)
         "TraceRelease(\"[proc] release: post-AS\\n\");"
         eas_teardown_as_step
     )
-    host_kernel_function_optional(
+    host_kernel_function(
         exit_as_shared_ref proc/process.cpp "bool ProcessDeferExitFromReaper" eas_defer_exit)
-    host_kernel_function_optional(
+    host_kernel_function(
         exit_as_shared_ref proc/process.cpp "bool ProcessRetryDeferredExitsFromReaper" eas_retry_exits)
     fuvm_extract_span(
         exit_as_shared_ref
