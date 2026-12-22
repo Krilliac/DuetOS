@@ -61,6 +61,7 @@ inline u32 OfdsInUse()
 }
 
 inline u32 g_ofd_status[65];
+inline bool g_signal_pending; // a caught signal waits for the calling thread
 } // namespace linux_socket_rig
 
 namespace duetos::subsystems::linux
@@ -254,6 +255,10 @@ bool LinuxFdIoGuardGetStatusFlags(const LinuxFdIoGuard* guard, u32* flags_out)
 namespace duetos::subsystems::linux::internal
 {
 void LinuxPollEventWake() {}
+bool LinuxWaitInterrupted(::duetos::core::Process*)
+{
+    return linux_socket_rig::g_signal_pending;
+}
 void PosixMqClearNotifyForFd(u64, u32, u32) {}
 } // namespace duetos::subsystems::linux::internal
 

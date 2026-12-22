@@ -172,6 +172,26 @@ void TestWaitallEndsAtEof()
     Close(sv[1]);
 }
 
+// A caught signal ends the call with the bytes so far; the rest stay queued.
+void TestSignalEndsWaitall()
+{
+    i32 sv[2];
+    EXPECT_TRUE(Pair(kStream, sv));
+    const std::vector<u8> sent = Pattern(3000);
+    for (u32 at = 0; at < 3000; at += 1000)
+        EXPECT_EQ(Send(sv[0], sent.data() + at, 1000), i64{1000});
+    std::vector<u8> got(8000);
+    g_signal_pending = true;
+    const i64 first = Recv(sv[1], got.data(), got.size(), kWaitall);
+    g_signal_pending = false;
+    EXPECT_TRUE(first > 0 && first < 3000);
+    const i64 rest = Recv(sv[1], got.data() + first, got.size() - static_cast<u64>(first), kWaitall | kDontwait);
+    EXPECT_EQ(rest, 3000 - first);
+    EXPECT_EQ(std::memcmp(got.data(), sent.data(), sent.size()), 0);
+    Close(sv[0]);
+    Close(sv[1]);
+}
+
 void TestTruncReturnsTheRealLength()
 {
     i32 sv[2];
@@ -477,6 +497,7 @@ int main()
     TestPeekSeesMoreThanOneStage();
     TestWaitallBlocksUntilFull();
     TestWaitallEndsAtEof();
+    TestSignalEndsWaitall();
     TestTruncReturnsTheRealLength();
     TestRecvmsgReportsTruncation();
     TestRecvmsgDescriptors();

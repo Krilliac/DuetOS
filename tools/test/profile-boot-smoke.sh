@@ -624,6 +624,7 @@ case "${PROFILE}" in
             "[synproc] siglongjmp PASS"
             "[synproc] fork-in-handler PASS"
             "[synproc] sigchld-ignore PASS"
+            "[synproc] recv-flags PASS"
             "[synproc] scm-rights-cycle PASS"
             "[synproc] clear-tid PASS"
             # Tier 7 differentiator: bidirectional Linux ELF64 <-> Windows PE64

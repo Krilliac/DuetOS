@@ -197,7 +197,12 @@ i32 Send(TcbId id, const u8* data, u32 len);
 /// Returns bytes copied; 0 means "peer FIN seen and buffer drained"
 /// (orderly EOF); -1 on dead TCB; -2 on temporarily empty (caller
 /// blocks on RecvWaitQueue and retries).
-i32 RecvNonblocking(TcbId id, u8* out, u32 cap);
+///
+/// `peek_at` >= 0 (MSG_PEEK) copies from that many bytes past the read
+/// position and consumes nothing: no window update, and -2 / 0 as above when
+/// no byte lies past it.
+inline constexpr i32 kRecvTake = -1;
+i32 RecvNonblocking(TcbId id, u8* out, u32 cap, i32 peek_at = kRecvTake);
 
 /// Initiate active close. Idempotent. The FIN is queued behind every
 /// byte already accepted by Send (RFC 9293 3.10.4): it goes out once the

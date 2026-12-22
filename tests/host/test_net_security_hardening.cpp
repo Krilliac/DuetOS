@@ -42,6 +42,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 // -----------------------------------------------------------------
@@ -170,6 +171,10 @@ i64 PipeWriteKernel(u32, const u8*, u64)
 i64 PipeTryReadKernel(u32, u8*, u64)
 {
     return kPipeErrWouldBlock;
+}
+i64 PipePeekKernel(u32, u64, u8*, u64, bool)
+{
+    std::abort(); // nothing here uses MSG_PEEK
 }
 i64 PipeTryWriteKernel(u32, const u8*, u64)
 {

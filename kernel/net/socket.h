@@ -374,12 +374,14 @@ void SocketGetUnixLocal(u32 idx, char* out, u32 cap, u32* out_len);
 void SocketGetUnixPeer(u32 idx, char* out, u32 cap, u32* out_len);
 
 /// Extended DGRAM recv (optional nonblocking and AF_UNIX source path).
+/// `peek` (MSG_PEEK) leaves the datagram at the head of the queue.
 i64 SocketRecvDgramEx(u32 idx, u8* out, u32 cap, u32* out_len, Ipv4Address* out_src_ip, u16* out_src_port,
-                      char* out_unix_path, u32* out_unix_path_len, bool nonblocking);
+                      char* out_unix_path, u32* out_unix_path_len, bool nonblocking, bool peek = false);
 
 /// Non-blocking stream send/recv (returns -11 / -EAGAIN when would block).
 i64 SocketSendStreamNonblocking(u32 idx, const u8* data, u32 len);
-i64 SocketRecvStreamNonblocking(u32 idx, u8* out, u32 cap);
+/// `peek_at`: see SocketRecvStream.
+i64 SocketRecvStreamNonblocking(u32 idx, u8* out, u32 cap, i32 peek_at = tcp::kRecvTake);
 
 /// Socket option getters/setters.
 void SocketSetReuseAddr(u32 idx, bool enable);
@@ -424,8 +426,9 @@ i64 SocketSendtoV6(u32 idx, const Ipv6Address& dst_ip6, u16 dst_port, const u8* 
 
 /// SOCK_DGRAM recv on an AF_INET6 socket. Populates `*out_src_ip6` (mapping
 /// IPv4 senders to `::ffff:a.b.c.d` on dual-stack sockets) and `*out_src_port`.
+/// `peek` leaves the datagram queued.
 i64 SocketRecvDgramExV6(u32 idx, u8* out, u32 cap, u32* out_len, Ipv6Address* out_src_ip6, u16* out_src_port,
-                        bool nonblocking);
+                        bool nonblocking, bool peek = false);
 
 /// Get local / peer IPv6 endpoints for an AF_INET6 (or dual-stack) socket.
 void SocketGetSockNameV6(u32 idx, Ipv6Address* out_ip6, u16* out_port);
@@ -502,6 +505,11 @@ i64 SocketSendStream(u32 idx, const u8* data, u32 len);
 /// copied; 0 on orderly EOF (peer FIN + buffer drained); -errno on
 /// error.
 i64 SocketRecvStream(u32 idx, u8* out, u32 cap);
+
+/// The same with MSG_PEEK: `peek_at` >= 0 copies from that many bytes into the
+/// queued data and leaves all of it queued; tcp::kRecvTake consumes. Block only
+/// with `peek_at` 0: a receive buffer may be too small to reach a later byte.
+i64 SocketRecvStream(u32 idx, u8* out, u32 cap, i32 peek_at);
 
 /// Set a receive timeout (SO_RCVTIMEO-style) on a socket, in scheduler
 /// ticks. 0 (the default) blocks forever. A non-zero value bounds how

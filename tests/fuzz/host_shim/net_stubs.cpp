@@ -94,6 +94,10 @@ i64 PipeTryReadKernel(u32, u8*, u64)
 {
     return kPipeErrWouldBlock;
 }
+i64 PipePeekKernel(u32, u64, u8*, u64, bool)
+{
+    return kPipeErrWouldBlock;
+}
 i64 PipeTryWriteKernel(u32, const u8*, u64)
 {
     return kPipeErrWouldBlock;

@@ -2104,7 +2104,7 @@ i64 SocketSendDgram(u32 idx, Ipv4Address dst_ip, u16 dst_port, const u8* data, u
 }
 
 i64 SocketRecvDgramEx(u32 idx, u8* out, u32 cap, u32* out_len, Ipv4Address* out_src_ip, u16* out_src_port,
-                      char* out_unix_path, u32* out_unix_path_len, bool nonblocking)
+                      char* out_unix_path, u32* out_unix_path_len, bool nonblocking, bool peek)
 {
     if (idx >= kSocketPoolCap)
         return -9;
@@ -2142,8 +2142,6 @@ i64 SocketRecvDgramEx(u32 idx, u8* out, u32 cap, u32* out_len, Ipv4Address* out_
         return -9;
     }
     SocketDgram& d = s.udp_rx[s.udp_tail];
-    s.udp_tail = (s.udp_tail + 1) % kSocketUdpRxQueueCap;
-    --s.udp_count;
     const u32 to_copy = (d.len < cap) ? d.len : cap;
     for (u32 i = 0; i < to_copy; ++i)
         out[i] = d.payload[i];
@@ -2160,7 +2158,17 @@ i64 SocketRecvDgramEx(u32 idx, u8* out, u32 cap, u32* out_len, Ipv4Address* out_
             out_unix_path[i] = d.src_unix_path[i];
         *out_unix_path_len = ulen;
     }
-    ++g_stats.dgram_rx;
+    if (peek)
+    {
+        // The arrival that woke this task woke no other reader.
+        sched::WaitQueueWakeOne(&s.read_wq);
+    }
+    else
+    {
+        s.udp_tail = (s.udp_tail + 1) % kSocketUdpRxQueueCap;
+        --s.udp_count;
+        ++g_stats.dgram_rx;
+    }
     sync::SpinLockRelease(g_sock_lock, flags);
     return static_cast<i64>(to_copy);
 }
@@ -2255,7 +2263,7 @@ i64 SocketSendStream(u32 idx, const u8* data, u32 len)
     return static_cast<i64>(sent_total);
 }
 
-i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
+i64 SocketRecvStream(u32 idx, u8* out, u32 cap, i32 peek_at)
 {
     if (idx >= kSocketPoolCap)
         return -9;
@@ -2287,9 +2295,11 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
         // Kernel-buffer variant: `out` is the syscall handler's kernel
         // staging buffer (the handler CopyToUser's it afterwards), so the
         // user-pointer PipeRead would CopyToUser it and fail (-EFAULT).
-        const i64 got = ::duetos::ipc::PipeReadKernel(recv_pipe.pipe_idx(), out, cap);
+        const i64 got = (peek_at < 0) ? ::duetos::ipc::PipeReadKernel(recv_pipe.pipe_idx(), out, cap)
+                                      : ::duetos::ipc::PipePeekKernel(recv_pipe.pipe_idx(), static_cast<u64>(peek_at),
+                                                                      out, cap, /*nonblocking=*/false);
         recv_pipe.Release();
-        if (got > 0)
+        if (got > 0 && peek_at < 0)
         {
             {
                 sync::SpinLockGuard guard(g_sock_lock);
@@ -2309,7 +2319,9 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
     u64 deadline = 0;
     while (true)
     {
-        const i32 n = tcp::RecvNonblocking(state.tcb, out, cap);
+        const i32 n = tcp::RecvNonblocking(state.tcb, out, cap, peek_at);
+        if (n > 0 && peek_at >= 0)
+            return n;
         if (n > 0)
         {
             {
@@ -2347,6 +2359,11 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
         (void)ReconcileRetiredStreamTcb(pin);
         return -107; // dead TCB
     }
+}
+
+i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
+{
+    return SocketRecvStream(idx, out, cap, tcp::kRecvTake);
 }
 
 void SocketSetRecvTimeout(u32 idx, u64 ticks)
@@ -3140,7 +3157,7 @@ i64 SocketSendStreamNonblocking(u32 idx, const u8* data, u32 len)
     return static_cast<i64>(n);
 }
 
-i64 SocketRecvStreamNonblocking(u32 idx, u8* out, u32 cap)
+i64 SocketRecvStreamNonblocking(u32 idx, u8* out, u32 cap, i32 peek_at)
 {
     if (idx >= kSocketPoolCap)
         return -9;
@@ -3170,9 +3187,11 @@ i64 SocketRecvStreamNonblocking(u32 idx, u8* out, u32 cap)
         if (!recv_pipe)
             return 0;
         // kPipeErrWouldBlock is -EAGAIN; decided under the pool lock (see send).
-        const i64 got = ::duetos::ipc::PipeTryReadKernel(recv_pipe.pipe_idx(), out, cap);
+        const i64 got = (peek_at < 0) ? ::duetos::ipc::PipeTryReadKernel(recv_pipe.pipe_idx(), out, cap)
+                                      : ::duetos::ipc::PipePeekKernel(recv_pipe.pipe_idx(), static_cast<u64>(peek_at),
+                                                                      out, cap, /*nonblocking=*/true);
         recv_pipe.Release();
-        if (got > 0)
+        if (got > 0 && peek_at < 0)
         {
             {
                 sync::SpinLockGuard guard(g_sock_lock);
@@ -3184,7 +3203,9 @@ i64 SocketRecvStreamNonblocking(u32 idx, u8* out, u32 cap)
     }
     if (state.tcb == tcp::kInvalidTcbId)
         return -107;
-    const i32 n = tcp::RecvNonblocking(state.tcb, out, cap);
+    const i32 n = tcp::RecvNonblocking(state.tcb, out, cap, peek_at);
+    if (n > 0 && peek_at >= 0)
+        return n;
     if (n > 0)
     {
         {
@@ -3754,7 +3775,7 @@ i64 SocketSendtoV6(u32 idx, const Ipv6Address& dst_ip6, u16 dst_port, const u8* 
 }
 
 i64 SocketRecvDgramExV6(u32 idx, u8* out, u32 cap, u32* out_len, Ipv6Address* out_src_ip6, u16* out_src_port,
-                        bool nonblocking)
+                        bool nonblocking, bool peek)
 {
     if (idx >= kSocketPoolCap)
         return -9;
@@ -3792,8 +3813,6 @@ i64 SocketRecvDgramExV6(u32 idx, u8* out, u32 cap, u32* out_len, Ipv6Address* ou
         return -9;
     }
     SocketDgram& d = s.udp_rx[s.udp_tail];
-    s.udp_tail = (s.udp_tail + 1) % kSocketUdpRxQueueCap;
-    --s.udp_count;
     const u32 to_copy = (d.len < cap) ? d.len : cap;
     for (u32 i = 0; i < to_copy; ++i)
         out[i] = d.payload[i];
@@ -3803,7 +3822,17 @@ i64 SocketRecvDgramExV6(u32 idx, u8* out, u32 cap, u32* out_len, Ipv6Address* ou
         *out_src_ip6 = d.is_ipv6 ? d.src_ip6 : Ipv6AddressFromV4Mapped(d.src_ip);
     if (out_src_port != nullptr)
         *out_src_port = d.src_port;
-    ++g_stats.dgram_rx;
+    if (peek)
+    {
+        // The arrival that woke this task woke no other reader.
+        sched::WaitQueueWakeOne(&s.read_wq);
+    }
+    else
+    {
+        s.udp_tail = (s.udp_tail + 1) % kSocketUdpRxQueueCap;
+        --s.udp_count;
+        ++g_stats.dgram_rx;
+    }
     sync::SpinLockRelease(g_sock_lock, flags);
     return static_cast<i64>(to_copy);
 }

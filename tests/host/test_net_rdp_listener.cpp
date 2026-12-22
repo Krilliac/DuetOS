@@ -26,6 +26,7 @@
 #include "net/rdp_server.h"
 #include "security/session_switch.h"
 
+#include <cstdlib>
 #include <string>
 
 using namespace duetos;
@@ -85,6 +86,10 @@ i64 PipeTryReadKernel(u32 idx, u8* dst, u64 len)
     std::memcpy(dst, p->ring.data(), static_cast<size_t>(n));
     p->ring.erase(0, static_cast<size_t>(n));
     return static_cast<i64>(n);
+}
+i64 PipePeekKernel(u32, u64, u8*, u64, bool)
+{
+    std::abort(); // nothing here uses MSG_PEEK
 }
 i64 PipeTryWriteKernel(u32 idx, const u8* src, u64 len)
 {

@@ -24,7 +24,10 @@ enum
     kSysMadvise = 28,
     kSysNanosleep = 35,
     kSysGetpid = 39,
+    kSysSendto = 44,
+    kSysRecvfrom = 45,
     kSysSendmsg = 46,
+    kSysRecvmsg = 47,
     kSysSocketpair = 53,
     kSysFork = 57,
     kSysExit = 60,
@@ -302,6 +305,45 @@ static int scm_rights_probe(void)
     return sc1(kSysPipe, (u64)fds) == 0 ? 0 : 3;
 }
 
+// recv(2): a peek leaves the data, MSG_WAITALL waits for the second half that
+// a child sends later, and recvmsg() says when a datagram was cut.
+static int recv_flags_probe(void)
+{
+    int sv[2];
+    if (sc4(kSysSocketpair, 1 /*AF_UNIX*/, 1 /*SOCK_STREAM*/, 0, (u64)sv) != 0)
+        return 1;
+    if (sc4(kSysSendto, (u64)sv[0], (u64) "ab", 2, 0) != 2)
+        return 2;
+    char got[4] = {0, 0, 0, 0};
+    if (sc4(kSysRecvfrom, (u64)sv[1], (u64)got, 1, 2 /*MSG_PEEK*/) != 1 || got[0] != 'a')
+        return 3;
+    const i64 pid = sc1(kSysFork, 0);
+    if (pid == 0)
+    {
+        sleep_ms(50);
+        die(sc4(kSysSendto, (u64)sv[0], (u64) "cd", 2, 0) == 2 ? 0 : 1);
+    }
+    if (pid < 0)
+        return 4;
+    if (sc4(kSysRecvfrom, (u64)sv[1], (u64)got, 4, 0x100 /*MSG_WAITALL*/) != 4 || got[0] != 'a' || got[3] != 'd')
+        return 5;
+    if (join_child(pid) != 0)
+        return 6;
+
+    if (sc4(kSysSocketpair, 1, 2 /*SOCK_DGRAM*/, 0, (u64)sv) != 0 ||
+        sc4(kSysSendto, (u64)sv[0], (u64) "0123456789", 10, 0) != 10)
+        return 7;
+    struct
+    {
+        void* base;
+        u64 len;
+    } iov = {got, 4};
+    struct kmsghdr msg = {0, 0, 0, &iov, 1, 0, 0, 0x7fff, 0};
+    if (sc4(kSysRecvmsg, (u64)sv[1], (u64)&msg, 0x20 /*MSG_TRUNC*/, 0) != 10)
+        return 8;
+    return msg.flags == 0x20 ? 0 : 9;
+}
+
 // ---- threads --------------------------------------------------------------
 
 // A thread whose tid word the kernel sets and, at its end, zeroes. `spin`: it
@@ -417,6 +459,7 @@ __attribute__((used)) static void synproc_main(void)
     run("siglongjmp", siglongjmp_probe);
     run("fork-in-handler", fork_in_handler_probe);
     run("sigchld-ignore", sigchld_ignore_probe);
+    run("recv-flags", recv_flags_probe);
     run("scm-rights-cycle", scm_rights_probe);
     run("clear-tid", clear_tid_probe);
     die(0);

@@ -105,6 +105,15 @@ the `/dev/tty` path with and without it.
 - Sending a socket with more than 4 levels of sockets queued below it fails with `-ETOOMANYREFS`, as in Linux. The payload is not sent.
 Host test: `test_linux_scm_rights_lifetime`.
 
+**Receive flags** (`RecvToUser`, `syscall_socket.cpp`; the same for `recvfrom`, `recvmsg` and `recvmmsg`).
+- `MSG_PEEK` copies and leaves the data queued. On a stream it shows everything queued, up to the length asked for.
+- `MSG_WAITALL` on a stream returns early only at end of stream, on an error, a receive timeout or a caught signal, and then with the bytes so far. A signal is noticed between arrivals, not inside a wait.
+- `MSG_TRUNC` returns the real datagram length. On TCP it discards the bytes instead of storing them, as in `tcp(7)`.
+- `recvmsg` always writes `msg_controllen` and `msg_flags`: `MSG_TRUNC` for a cut datagram, `MSG_CTRUNC` when the control buffer or the fd table had no room for every descriptor. Those that fit are delivered; the rest are closed.
+- `MSG_OOB` gives `-EOPNOTSUPP`. `MSG_ERRQUEUE` gives `-EAGAIN`, because nothing is ever queued there. Other flags are ignored.
+
+Known gaps (`GAP:` markers): `MSG_PEEK | MSG_WAITALL` does not wait for more than what is queued, `SO_RCVTIMEO` bounds each wait of a `MSG_WAITALL` call and not the whole call, and a peek does not show queued `SCM_RIGHTS` descriptors (they arrive with the consuming receive). Host test: `test_linux_recv_flags`. Boot test: `synproc` `recv-flags`.
+
 **Path policy.** `readlink` / `readlinkat` narrow `bufsiz` to 32-bit signed `int` (matching Linux `do_readlinkat`), reject `<= 0` with `-EINVAL` before copying the path or resolving `dirfd`, and bound the copy by the narrowed count; reading a real filesystem symlink needs `kCapFsRead` (non-symlinks return `-EINVAL` regardless of caps so glibc `realpath` works capless; a capless caller also gets `-EINVAL` for missing paths without probing the backing store); the process's own virtual links (`/proc/self`, `/proc/self/exe`, `/proc/self/fd/N`, `/dev/std*`) do not need `kCapFsRead`. `chdir` resolves its argument the way `open` does, stats it through the same `kCapFsRead` gate (`-ENOENT` / `-ENOTDIR` / `-EACCES`; `chdir("/")` is ungated), and stores the canonical absolute path. `openat2` checks every field of `struct open_how`:
 - `size < 24` gives `-EINVAL`; `size > 4096`, or any nonzero byte past byte 24, gives `-E2BIG`.
 - Unknown `O_*` bits, unknown `RESOLVE_*` bits, `BENEATH|IN_ROOT` together, or a `mode` without `O_CREAT` / `O_TMPFILE` give `-EINVAL`.
