@@ -1364,7 +1364,8 @@ jobs:
     #     XhciRestart returns every controller-wide DMA frame and re-enumerates.
     #   idle-wakes-smoke.sh: interrupt-capable driver tasks sleep on an idle
     #     desktop (wakes per 5 s beat); its leg also runs serial-paste-smoke.py
-    #     (COM1 paste + echo latency) and e1000e-msix-smoke.py (ARP latency,
+    #     (COM1 paste + echo latency), guard-prompt-serial-smoke.py (a COM1
+    #     admin answers the image guard) and e1000e-msix-smoke.py (ARP latency,
     #     two NIC restarts, the polling switch).
     # installer-uefi-boot-smoke.sh needs a kernel built with
     # DUETOS_INSTALLER_KERNEL_EMBED=ON, so it has its own job below.
@@ -1490,13 +1491,14 @@ jobs:
             echo "::error::${{ matrix.smoke }} exited $rc (2 = environment skip; this job provisions everything, so a skip is a failure)"
           fi
           exit "$rc"
-      - name: Serial and NIC receive latency
+      - name: Serial and NIC receive paths
         if: matrix.smoke == 'idle-wakes-smoke.sh'
         env:
           DUETOS_PRESET: x86_64-debug
           DUETOS_TIMEOUT: '600'
         run: |
           python3 tools/test/serial-paste-smoke.py
+          python3 tools/test/guard-prompt-serial-smoke.py
           NIC_RESTART=1 python3 tools/test/e1000e-msix-smoke.py
           NIC_MODE=poll python3 tools/test/e1000e-msix-smoke.py
       - name: Upload smoke logs
@@ -1515,6 +1517,7 @@ jobs:
             build/x86_64-debug/mmio-restart-smoke.log
             build/x86_64-debug/idle-wakes-smoke.log
             build/x86_64-debug/serial-paste-smoke.log
+            build/x86_64-debug/guard-prompt-serial-smoke.log
             build/x86_64-debug/e1000e-msix-smoke.log
             ${{ runner.temp }}/smoke-work/**/*.log
             ${{ runner.temp }}/smoke-work/**/*.txt
