@@ -101,7 +101,8 @@ Bytes Cat(std::initializer_list<Bytes> parts)
 Bytes Packaged(u8 op, const Bytes& body)
 {
     const u32 len = static_cast<u32>(body.size()) + 3u;
-    return Cat({{op, static_cast<u8>(0x80u | (len & 0x0Fu)), static_cast<u8>(len >> 4), static_cast<u8>(len >> 12)}, body});
+    return Cat(
+        {{op, static_cast<u8>(0x80u | (len & 0x0Fu)), static_cast<u8>(len >> 4), static_cast<u8>(len >> 12)}, body});
 }
 Bytes Return(const Bytes& value)
 {
@@ -265,13 +266,6 @@ void LogAWith2Values(LogLevel, LogArea, const char*, const char*, const char*, u
 }
 } // namespace duetos::core
 
-// The evaluator has no stack floor of its own yet; an exact overload declared
-// by aml_eval.h wins over this one.
-namespace duetos::acpi
-{
-template <typename T> void AmlSetHostStackFloor(T) {}
-} // namespace duetos::acpi
-
 namespace
 {
 
@@ -361,7 +355,8 @@ void NameChain()
 {
     for (u32 i = 0; i < 100u; ++i)
     {
-        Add(("\\_SB." + Link(i)).c_str(), AmlObjectKind::Name, i == 99u ? Bytes{0x0A, 0x2A} : Seg(Link(i + 1u).c_str()));
+        Add(("\\_SB." + Link(i)).c_str(), AmlObjectKind::Name,
+            i == 99u ? Bytes{0x0A, 0x2A} : Seg(Link(i + 1u).c_str()));
     }
     EXPECT_EQ(IntegerAt("\\_SB.LK99"), 0x2Au);
     EXPECT_EQ(IntegerAt("\\_SB.LK95"), 0x2Au);
@@ -447,13 +442,14 @@ bool RunOnOwnStack(const Case& c)
 {
     constexpr size_t kStack = duetos::mm::kKernelStackUsableBytes * 32u;
     constexpr size_t kGuard = 1u << 20;
+    constexpr size_t kMargin = kStack / 4u; // what the kernel keeps free, about
     void* mem = mmap(nullptr, kGuard + kStack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED || mprotect(mem, kGuard, PROT_NONE) != 0)
     {
         return false;
     }
     u8* const stack = static_cast<u8*>(mem) + kGuard;
-    AmlSetHostStackFloor(static_cast<u64>(reinterpret_cast<duetos::uptr>(stack)));
+    AmlSetHostStackFloor(static_cast<u64>(reinterpret_cast<duetos::uptr>(stack + kMargin)));
     AmlSetHostRegionExprHook(&RegionExpr, nullptr);
     pthread_attr_t at;
     pthread_t t;

@@ -34,6 +34,11 @@
  *     evaluated via AmlEvaluateComputedRegionBounds on FieldRead /
  *     FieldWrite with recursion + overflow + length bounds checks.
  *
+ * Limits: tables are firmware input, so an evaluation that would need itself
+ * (a Name whose value leads back to the Name), nests deeper than its stack
+ * allows, or runs more than a million terms is refused as a whole: every
+ * entry point then reports failure, never a partial value.
+ *
  * Context: kernel, process context only (Stall/Sleep busy-wait on
  * the monotonic clock; never call from IRQ context).
  */
@@ -159,6 +164,9 @@ struct AmlHostMmioCacheStats
     u32 live_slots;
 };
 
+// The lowest frame address at which an evaluation may still recurse, in place
+// of the one taken from the kernel stack arena. 0 = the evaluator's own rule.
+void AmlSetHostStackFloor(u64 lowest_frame);
 void AmlSetHostMmioHooks(AmlHostMapPageFn map_fn, AmlHostRemapPageFn remap_fn, void* ctx);
 void AmlSetHostRegionExprHook(AmlHostRegionExprFn fn, void* ctx);
 void AmlResetHostMmioCache();

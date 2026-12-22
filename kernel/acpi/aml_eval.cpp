@@ -24,8 +24,10 @@
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "log/klog.h"
+#include "mm/kstack.h"
 #include "mm/page.h"
 #include "time/timekeeper.h"
+#include "web/stack_guard.h"
 
 #if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/cpu.h"
@@ -618,21 +620,100 @@ void AmlRegisterRegionHandler(AmlRegionSpace space, AmlRegionHandler handler, vo
 namespace
 {
 
-// Per-evaluation node arena for Package elements (so nested packages
-// don't churn the kernel heap). Lives on the stack of the outermost
-// AmlEvaluate frame and is threaded through every recursive call.
+// Objects (methods, names, region expressions) being evaluated at the same
+// time: the outermost one and 12 below it.
+constexpr u8 kMaxLiveObjects = 13;
+// Terms and statements one evaluation may run. A single While loop may turn
+// 100000 times; nested loops and names that fan out multiply instead.
+constexpr u32 kMaxSteps = 1'000'000;
+// Stack left free below the last frame that may still recurse. It has to hold
+// the largest step between two checks (a method call with its EvalState), a
+// region access down to the mapping code or the EC driver, and an interrupt.
+constexpr u64 kStackMargin = 24u * 1024u;
+// On a stack that is no kstack slot (the 1 MiB boot stack) the evaluator may
+// use this much below the frame it started in.
+constexpr u64 kStackBudget = 256u * 1024u;
+
+#if defined(DUETOS_HOST_TEST)
+constinit u64 g_host_stack_floor = 0;
+#endif
+
+// Lowest frame address at which the evaluation starting here may still recurse.
+u64 StackFloor()
+{
+#if defined(DUETOS_HOST_TEST)
+    if (g_host_stack_floor != 0)
+        return g_host_stack_floor;
+#endif
+    const u64 here = web::CurrentStackFrameAddr();
+    u64 lowest = 0;
+    if (mm::KernelStackUsableRangeOf(here, &lowest, nullptr))
+        return lowest + kStackMargin;
+    return here > kStackBudget ? here - kStackBudget : 0;
+}
+
+// State of one evaluation: the nodes of its Packages (so nested packages
+// don't churn the kernel heap) and the limits on how deep and how long
+// firmware may drive it. Lives on the stack of the outermost frame and is
+// threaded through every recursive call.
 struct Arena
 {
     AmlValue nodes[kAmlArenaCap];
     u16 used = 0;
+    u8 live = 0;          // objects being evaluated right now
+    bool refused = false; // a limit was hit: everything unwinds, the caller gets no value
+    u32 steps = 0;
+    const u64 stack_floor = StackFloor();
+    const AmlNamespaceEntry* names[kMaxLiveObjects] = {}; // the live objects that are Names
+
     int Alloc() { return used < kAmlArenaCap ? int(used++) : -1; }
+
+    // Asked before every term and statement.
+    bool Proceed()
+    {
+        if (++steps > kMaxSteps || web::CurrentStackFrameAddr() < stack_floor)
+            refused = true;
+        return !refused;
+    }
 };
 
-constexpr u8 kMaxCallDepth = 12;
+// Counts one object as live while its value is worked out. `name` is the
+// entry of a Name and nullptr for anything else: a method may call itself, a
+// Name that needs its own value has none.
+class LiveObject
+{
+  public:
+    LiveObject(Arena& arena, const AmlNamespaceEntry* name) : m_arena(arena), m_entered(Enter(name)) {}
+    ~LiveObject()
+    {
+        if (m_entered)
+            --m_arena.live;
+    }
+    LiveObject(const LiveObject&) = delete;
+    LiveObject& operator=(const LiveObject&) = delete;
+    bool Entered() const { return m_entered; }
+
+  private:
+    bool Enter(const AmlNamespaceEntry* name)
+    {
+        bool ok = m_arena.live < kMaxLiveObjects;
+        for (u8 i = 0; ok && name != nullptr && i < m_arena.live; ++i)
+            ok = m_arena.names[i] != name;
+        if (ok)
+            m_arena.names[m_arena.live++] = name;
+        else
+            m_arena.refused = true;
+        return ok;
+    }
+
+    Arena& m_arena;
+    const bool m_entered;
+};
+
 // ML-04: bound TermArg operand recursion (e.g. nested Add(Add(...))).
 // The operand path (binop -> ReadIntArg -> EvalTermArg) consumes no arena
-// and is otherwise limited only by table length, so a crafted DSDT/SSDT
-// can recurse ~300+ bytes/frame and overrun the 64 KiB kernel stack.
+// and is otherwise limited only by table length. These two count within one
+// method body; Arena::Proceed bounds what all bodies use together.
 constexpr u16 kMaxExprDepth = 64;
 constexpr u16 kMaxTermDepth = 32;
 constexpr u8 kMaxRegionEvalDepth = 4u;
@@ -650,7 +731,6 @@ struct EvalState
     bool cont = false;
     u16 expr_depth = 0;        // TermArg operand recursion depth (ML-04 guard)
     u16 term_depth = 0;        // ExecTermList statement-block nesting depth guard
-    u8 depth = 0;              // method-call recursion depth
     u8 region_eval_depth = 0u; // per-evaluation computed OperationRegion depth guard
 
     EvalState(Arena& a, const char* s, const AmlValue* in_args, u32 in_argc) : arena(a), scope(s)
@@ -663,6 +743,27 @@ struct EvalState
         }
     }
 };
+
+// `out = AmlValue::Int(v)` and `out = AmlValue{}` without the 272-byte
+// temporary, of which the debug build gives every use its own stack slot:
+// EvalTermArg alone took 15 KiB per level.
+void SetUninit(AmlValue& out)
+{
+    out.type = AmlType::Uninit;
+    out.pkg_count = 0;
+    out.pkg_first = 0;
+    out.len = 0;
+    out.integer = 0;
+    for (u8& b : out.bytes)
+        b = 0;
+}
+
+void SetInt(AmlValue& out, u64 v)
+{
+    SetUninit(out);
+    out.type = AmlType::Integer;
+    out.integer = v;
+}
 
 u64 AsInteger(const AmlValue& v)
 {
@@ -685,6 +786,7 @@ u64 AsInteger(const AmlValue& v)
 
 // Forward decls — the evaluator is mutually recursive.
 bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out);
+bool EvalOperator(u8 op, const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out);
 bool ExecTermList(const u8* p, u32 len, u32 begin, u32 end, EvalState& st);
 bool InvokeMethod(const char* abs_path, const AmlNamespaceEntry* m, EvalState& st, const u8* caller, u32 caller_len,
                   u32& pos, AmlValue& out);
@@ -893,6 +995,31 @@ void StoreToTarget(const Target& tgt, const AmlValue& v, EvalState& st)
     }
 }
 
+// The initializer of a Name: a one-shot evaluation of the DataRefObject at
+// the recorded aml_offset. Uninit for an object that has none (a Device, an
+// Alias). Kept out of line: ResolveNameValue is also on the path of every
+// method call, which must not pay for this EvalState.
+#if !defined(_MSC_VER)
+[[gnu::noinline]]
+#endif
+bool EvalNameInitializer(const char* abs_path, const AmlNamespaceEntry* e, EvalState& st, AmlValue& out)
+{
+    const u8* body = nullptr;
+    u32 blen = 0;
+    if (!AmlNameValue(e, &body, &blen))
+    {
+        SetUninit(out);
+        return true;
+    }
+    const LiveObject live(st.arena, e);
+    if (!live.Entered())
+        return false;
+    u32 sp = 0;
+    EvalState sub{st.arena, abs_path, st.args, st.argc};
+    sub.region_eval_depth = st.region_eval_depth;
+    return EvalTermArg(body, blen, sp, sub, out);
+}
+
 // Resolve a NameString operand to a value: Method → invoke; Field →
 // read; Name → decode its DataRefObject; otherwise Uninit.
 bool ResolveNameValue(const NameRef& nr, EvalState& st, const u8* p, u32 len, u32& pos, AmlValue& out)
@@ -908,40 +1035,25 @@ bool ResolveNameValue(const NameRef& nr, EvalState& st, const u8* p, u32 len, u3
             const bool ok = FieldRead(fi, &v, &st.arena, st.region_eval_depth);
             if (!ok && st.region_eval_depth > 0u)
                 return false;
-            out = AmlValue::Int(ok ? v : ~0ULL);
+            SetInt(out, ok ? v : ~0ULL);
             return true;
         }
         if (const AmlNamespaceEntry* e = AmlNamespaceFind(abs))
         {
             if (e->kind == AmlObjectKind::Method)
                 return InvokeMethod(abs, e, st, p, len, pos, out);
-            // Name: decode its value via a one-shot mini-eval of the
-            // DataRefObject sitting at the recorded aml_offset.
             u64 overlaid = 0;
             if (NameOverlayGet(abs, overlaid))
             {
-                out = AmlValue::Int(overlaid);
+                SetInt(out, overlaid);
                 return true;
             }
-            const u8* body = nullptr;
-            u32 blen = 0;
-            u8 dummy = 0;
-            (void)dummy;
-            if (AmlNameValue(e, &body, &blen))
-            {
-                u32 sp = 0;
-                EvalState sub{st.arena, abs, st.args, st.argc};
-                sub.depth = st.depth;
-                sub.region_eval_depth = st.region_eval_depth;
-                return EvalTermArg(body, blen, sp, sub, out);
-            }
-            out = AmlValue{};
-            return true;
+            return EvalNameInitializer(abs, e, st, out);
         }
         if (nr.root || nr.caret || StrLen(abs) <= 1)
             break;
     }
-    out = AmlValue{}; // unresolved → Uninit (caller decides)
+    SetUninit(out); // unresolved → Uninit (caller decides)
     return true;
 }
 
@@ -1004,7 +1116,7 @@ struct TermDepthGuard
 bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
 {
     ExprDepthGuard guard(st);
-    if (!guard.ok)
+    if (!guard.ok || !st.arena.Proceed())
         return false;
     if (pos >= len)
         return false;
@@ -1013,31 +1125,31 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
     // Constants.
     if (op == 0x00)
     {
-        out = AmlValue::Int(0);
+        SetInt(out, 0);
         return true;
     }
     if (op == 0x01)
     {
-        out = AmlValue::Int(1);
+        SetInt(out, 1);
         return true;
     }
     if (op == 0xFF)
     {
-        out = AmlValue::Int(~0ULL);
+        SetInt(out, ~0ULL);
         return true;
     }
     if (op == 0x0A)
     {
         if (pos >= len)
             return false;
-        out = AmlValue::Int(p[pos++]);
+        SetInt(out, p[pos++]);
         return true;
     }
     if (op == 0x0B)
     {
         if (pos + 2 > len)
             return false;
-        out = AmlValue::Int(u64(p[pos]) | u64(p[pos + 1]) << 8);
+        SetInt(out, u64(p[pos]) | u64(p[pos + 1]) << 8);
         pos += 2;
         return true;
     }
@@ -1049,7 +1161,7 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
         for (u32 i = 0; i < 4; ++i)
             v |= u64(p[pos + i]) << (i * 8);
         pos += 4;
-        out = AmlValue::Int(v);
+        SetInt(out, v);
         return true;
     }
     if (op == 0x0E)
@@ -1060,12 +1172,12 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
         for (u32 i = 0; i < 8; ++i)
             v |= u64(p[pos + i]) << (i * 8);
         pos += 8;
-        out = AmlValue::Int(v);
+        SetInt(out, v);
         return true;
     }
     if (op == 0x0D) // String
     {
-        out = AmlValue{};
+        SetUninit(out);
         out.type = AmlType::String;
         u32 i = 0;
         while (pos < len && p[pos] != 0 && i + 1 < kAmlBufCap)
@@ -1104,7 +1216,7 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
         u64 bufsz = 0;
         if (!ReadIntArg(p, len, pos, st, bufsz))
             return false;
-        out = AmlValue{};
+        SetUninit(out);
         out.type = AmlType::Buffer;
         out.len = u16(bufsz > kAmlBufCap ? kAmlBufCap : bufsz);
         u32 i = 0;
@@ -1133,7 +1245,7 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
         }
         else if (!ReadIntArg(p, len, pos, st, nelem))
             return false;
-        out = AmlValue{};
+        SetUninit(out);
         out.type = AmlType::Package;
         out.pkg_count = 0;
         out.pkg_first = st.arena.used;
@@ -1151,10 +1263,9 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
         }
         for (u32 e = 0; e < out.pkg_count && pos < pkg_end; ++e)
         {
-            AmlValue ev;
-            if (!EvalTermArg(p, pkg_end, pos, st, ev))
-                ev = AmlValue{};
-            st.arena.nodes[first + e] = ev;
+            AmlValue& node = st.arena.nodes[first + e];
+            if (!EvalTermArg(p, pkg_end, pos, st, node))
+                SetUninit(node);
         }
         pos = pkg_end;
         return true;
@@ -1169,7 +1280,7 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
         Target t;
         if (!ReadTarget(p, len, pos, st, t))
             return false;
-        out = AmlValue::Int(f(a, b));
+        SetInt(out, f(a, b));
         StoreToTarget(t, out, st);
         return true;
     };
@@ -1201,6 +1312,31 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
         break;
     }
 
+    // NameString → Name / Method / Field.
+    if (IsNameStart(op))
+    {
+        --pos;
+        NameRef nr;
+        u32 c = 0;
+        if (!ReadNameRef(p + pos, len - pos, &nr, &c))
+            return false;
+        pos += c;
+        return ResolveNameValue(nr, st, p, len, pos, out);
+    }
+
+    return EvalOperator(op, p, len, pos, st, out);
+}
+
+// The operators EvalTermArg does not handle itself; `op` is the opcode at
+// p[pos - 1]. Kept out of line: calls and sums nest deepest in real tables,
+// and each level pays for its whole frame.
+#if !defined(_MSC_VER)
+[[gnu::noinline]]
+#endif
+bool EvalOperator(u8 op, const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
+{
+    AmlValue v; // the operand of every arm that takes a whole value
+
     // Divide: Divide Dividend Divisor Remainder Quotient.
     if (op == 0x78)
     {
@@ -1212,9 +1348,10 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
             return false;
         const u64 q = b ? a / b : 0;
         const u64 r = b ? a % b : 0;
-        StoreToTarget(rem, AmlValue::Int(r), st);
-        StoreToTarget(quo, AmlValue::Int(q), st);
-        out = AmlValue::Int(q);
+        SetInt(out, r);
+        StoreToTarget(rem, out, st);
+        SetInt(out, q);
+        StoreToTarget(quo, out, st);
         return true;
     }
 
@@ -1248,7 +1385,7 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
                     break;
                 }
         }
-        out = AmlValue::Int(r);
+        SetInt(out, r);
         StoreToTarget(t, out, st);
         return true;
     }
@@ -1257,15 +1394,14 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
     if (op == 0x75 || op == 0x76)
     {
         const u32 save = pos;
-        AmlValue cur;
-        if (!EvalTermArg(p, len, pos, st, cur))
+        if (!EvalTermArg(p, len, pos, st, v))
             return false;
-        const u64 nv = op == 0x75 ? AsInteger(cur) + 1 : AsInteger(cur) - 1;
+        const u64 nv = op == 0x75 ? AsInteger(v) + 1 : AsInteger(v) - 1;
         pos = save;
         Target t;
         if (!ReadTarget(p, len, pos, st, t))
             return false;
-        out = AmlValue::Int(nv);
+        SetInt(out, nv);
         StoreToTarget(t, out, st);
         return true;
     }
@@ -1277,7 +1413,7 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
         u64 a = 0, b = 0;
         if (!ReadIntArg(p, len, pos, st, a) || !ReadIntArg(p, len, pos, st, b))
             return false;
-        out = AmlValue::Int((op == 0x90 ? (a && b) : (a || b)) ? ~0ULL : 0);
+        SetInt(out, (op == 0x90 ? (a && b) : (a || b)) ? ~0ULL : 0);
         return true;
     }
     if (op == 0x92)
@@ -1289,13 +1425,13 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
             if (!ReadIntArg(p, len, pos, st, a) || !ReadIntArg(p, len, pos, st, b))
                 return false;
             bool r = sub == 0x93 ? (a != b) : sub == 0x94 ? (a <= b) : (a >= b);
-            out = AmlValue::Int(r ? ~0ULL : 0);
+            SetInt(out, r ? ~0ULL : 0);
             return true;
         }
         u64 a = 0;
         if (!ReadIntArg(p, len, pos, st, a))
             return false;
-        out = AmlValue::Int(a ? 0 : ~0ULL);
+        SetInt(out, a ? 0 : ~0ULL);
         return true;
     }
     if (op == 0x93 || op == 0x94 || op == 0x95)
@@ -1304,14 +1440,13 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
         if (!ReadIntArg(p, len, pos, st, a) || !ReadIntArg(p, len, pos, st, b))
             return false;
         bool r = op == 0x93 ? (a == b) : op == 0x94 ? (a > b) : (a < b);
-        out = AmlValue::Int(r ? ~0ULL : 0);
+        SetInt(out, r ? ~0ULL : 0);
         return true;
     }
 
     // Store(Source, Target) → value of Source.
     if (op == 0x70)
     {
-        AmlValue v;
         if (!EvalTermArg(p, len, pos, st, v))
             return false;
         Target t;
@@ -1326,23 +1461,21 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
     // ToString / DerefOf — single-operand, best-effort coercions.
     if (op == 0x87) // SizeOf
     {
-        AmlValue v;
         if (!EvalTermArg(p, len, pos, st, v))
             return false;
         u64 s = v.type == AmlType::Package                                 ? v.pkg_count
                 : (v.type == AmlType::Buffer || v.type == AmlType::String) ? v.len
                                                                            : 8;
-        out = AmlValue::Int(s);
+        SetInt(out, s);
         return true;
     }
     if (op == 0x99 || op == 0x83) // ToInteger / DerefOf
     {
-        AmlValue v;
         if (!EvalTermArg(p, len, pos, st, v))
             return false;
         if (op == 0x99)
         {
-            out = AmlValue::Int(AsInteger(v));
+            SetInt(out, AsInteger(v));
             // ToInteger has an optional Target in ASL but the encoded
             // form here is the 1-arg expression; no Target byte.
         }
@@ -1352,7 +1485,6 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
     }
     if (op == 0x96 || op == 0x98 || op == 0x97 || op == 0x9C) // To{Buffer,Hex,Dec,String}
     {
-        AmlValue v;
         if (!EvalTermArg(p, len, pos, st, v))
             return false;
         Target t;
@@ -1366,8 +1498,7 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
     // Index(Source, Index, Target) — element of Buffer/Package.
     if (op == 0x88)
     {
-        AmlValue src;
-        if (!EvalTermArg(p, len, pos, st, src))
+        if (!EvalTermArg(p, len, pos, st, v))
             return false;
         u64 idx = 0;
         if (!ReadIntArg(p, len, pos, st, idx))
@@ -1375,12 +1506,12 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
         Target t;
         if (!ReadTarget(p, len, pos, st, t))
             return false;
-        if (src.type == AmlType::Package && idx < src.pkg_count)
-            out = st.arena.nodes[src.pkg_first + idx];
-        else if ((src.type == AmlType::Buffer || src.type == AmlType::String) && idx < src.len)
-            out = AmlValue::Int(src.bytes[idx]);
+        if (v.type == AmlType::Package && idx < v.pkg_count)
+            out = st.arena.nodes[v.pkg_first + idx];
+        else if ((v.type == AmlType::Buffer || v.type == AmlType::String) && idx < v.len)
+            SetInt(out, v.bytes[idx]);
         else
-            out = AmlValue{};
+            SetUninit(out);
         StoreToTarget(t, out, st);
         return true;
     }
@@ -1388,7 +1519,6 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
     // ObjectType(SuperName).
     if (op == 0x8E)
     {
-        AmlValue v;
         if (!EvalTermArg(p, len, pos, st, v))
             return false;
         u64 ty = v.type == AmlType::Integer   ? 1
@@ -1396,7 +1526,7 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
                  : v.type == AmlType::Buffer  ? 3
                  : v.type == AmlType::Package ? 4
                                               : 0;
-        out = AmlValue::Int(ty);
+        SetInt(out, ty);
         return true;
     }
 
@@ -1408,6 +1538,8 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
         const u8 ext = p[pos++];
         if (ext == 0x12) // CondRefOf(Source, Target) → bool
         {
+            if (pos >= len)
+                return false;
             NameRef nr;
             u32 c = 0;
             bool exists = false;
@@ -1429,7 +1561,7 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
             Target t;
             if (!ReadTarget(p, len, pos, st, t))
                 return false;
-            out = AmlValue::Int(exists ? ~0ULL : 0);
+            SetInt(out, exists ? ~0ULL : 0);
             return true;
         }
         if (ext == 0x23 || ext == 0x27 || ext == 0x21 || ext == 0x22) // Acquire/Release/Stall/Sleep
@@ -1438,18 +1570,16 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
             // Stall(us); Sleep(ms) — operands are TermArgs/SuperName.
             if (ext == 0x23)
             {
-                AmlValue m;
-                EvalTermArg(p, len, pos, st, m);
+                EvalTermArg(p, len, pos, st, v);
                 if (pos + 2 <= len)
-                    pos += 2;           // WordData timeout
-                out = AmlValue::Int(0); // acquired
+                    pos += 2;   // WordData timeout
+                SetInt(out, 0); // acquired
                 return true;
             }
-            AmlValue a;
             if (ext == 0x27)
             {
-                EvalTermArg(p, len, pos, st, a);
-                out = AmlValue::Int(0);
+                EvalTermArg(p, len, pos, st, v);
+                SetInt(out, 0);
                 return true;
             }
             u64 d = 0;
@@ -1468,22 +1598,10 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
 #else
             (void)capped_ns;
 #endif
-            out = AmlValue::Int(0);
+            SetInt(out, 0);
             return true;
         }
         return false; // other ext opcodes not used as TermArgs in v0
-    }
-
-    // NameString → Name / Method / Field.
-    if (IsNameStart(op))
-    {
-        --pos;
-        NameRef nr;
-        u32 c = 0;
-        if (!ReadNameRef(p + pos, len - pos, &nr, &c))
-            return false;
-        pos += c;
-        return ResolveNameValue(nr, st, p, len, pos, out);
     }
 
     return false; // unknown TermArg opcode → fail (caller falls back)
@@ -1496,19 +1614,20 @@ bool ExecTermList(const u8* p, u32 len, u32 begin, u32 end, EvalState& st)
     if (!term_guard.ok)
         return false;
     u32 pos = begin;
+    AmlValue unused; // the value of an expression statement
     while (pos < end && pos < len)
     {
         if (st.returned || st.brk || st.cont)
             return true;
+        if (!st.arena.Proceed())
+            return false;
         const u8 op = p[pos];
 
         if (op == 0xA4) // Return(TermArg)
         {
             ++pos;
-            AmlValue v;
-            if (!EvalTermArg(p, len, pos, st, v))
+            if (!EvalTermArg(p, len, pos, st, st.retval))
                 return false;
-            st.retval = v;
             st.returned = true;
             return true;
         }
@@ -1631,8 +1750,7 @@ bool ExecTermList(const u8* p, u32 len, u32 begin, u32 end, EvalState& st)
             }
             else
             {
-                AmlValue o;
-                if (!EvalTermArg(p, len, pos, st, o))
+                if (!EvalTermArg(p, len, pos, st, unused))
                     return false;
             }
             u64 value = 0;
@@ -1647,8 +1765,7 @@ bool ExecTermList(const u8* p, u32 len, u32 begin, u32 end, EvalState& st)
 
         // Otherwise it's an expression-statement (Store, method call,
         // Acquire, arithmetic-with-Target, …). Evaluate + discard.
-        AmlValue tmp;
-        if (!EvalTermArg(p, len, pos, st, tmp))
+        if (!EvalTermArg(p, len, pos, st, unused))
             return false;
     }
     return true;
@@ -1657,25 +1774,22 @@ bool ExecTermList(const u8* p, u32 len, u32 begin, u32 end, EvalState& st)
 bool InvokeMethod(const char* abs_path, const AmlNamespaceEntry* m, EvalState& st, const u8* caller, u32 caller_len,
                   u32& cpos, AmlValue& out)
 {
-    if (st.depth >= kMaxCallDepth)
-        return false;
     const u8* body = nullptr;
     u32 blen = 0;
     u8 margc = 0;
     if (!AmlMethodBody(m, &body, &blen, &margc))
         return false;
-    AmlValue callee_args[7] = {};
-    for (u8 i = 0; i < margc && i < 7; ++i)
+    EvalState sub{st.arena, abs_path, nullptr, 0};
+    sub.region_eval_depth = st.region_eval_depth;
+    for (; sub.argc < margc && sub.argc < 7; ++sub.argc)
     {
-        if (!EvalTermArg(caller, caller_len, cpos, st, callee_args[i]))
+        if (!EvalTermArg(caller, caller_len, cpos, st, sub.args[sub.argc]))
             return false;
     }
-    EvalState sub{st.arena, abs_path, callee_args, margc};
-    sub.depth = st.depth + 1;
-    sub.region_eval_depth = st.region_eval_depth;
-    if (!ExecTermList(body, blen, 0, blen, sub))
+    const LiveObject live(st.arena, nullptr);
+    if (!live.Entered() || !ExecTermList(body, blen, 0, blen, sub))
         return false;
-    out = sub.returned ? sub.retval : AmlValue{};
+    out = sub.retval; // Uninit when nothing was returned
     return true;
 }
 
@@ -1687,6 +1801,9 @@ bool EvalComputedRegionBoundsCore(const u8* expr_bytes, u32 expr_len, const char
     if (depth >= kMaxRegionEvalDepth)
         return false;
 
+    const LiveObject live(arena, nullptr);
+    if (!live.Entered())
+        return false;
     EvalState st{arena, scope != nullptr ? scope : "\\", nullptr, 0};
     st.region_eval_depth = static_cast<u8>(depth + 1u);
     u32 pos = 0;
@@ -1718,7 +1835,8 @@ bool EvalComputedRegionBoundsTopLevel(const u8* expr_bytes, u32 expr_len, const 
                                       u64* out_length)
 {
     Arena top_arena;
-    return EvalComputedRegionBoundsCore(expr_bytes, expr_len, scope, top_arena, 0u, out_base, out_length);
+    return EvalComputedRegionBoundsCore(expr_bytes, expr_len, scope, top_arena, 0u, out_base, out_length) &&
+           !top_arena.refused;
 }
 
 // Reuses the caller's Arena when invoked from an active evaluation so nested
@@ -1748,11 +1866,56 @@ bool AmlEvaluateComputedRegionBounds(const u8* expr_bytes, u32 expr_len, const c
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     Arena arena;
     EvalState st{arena, "\\", args, argc};
-    if (!ExecTermList(aml, len, 0, len, st))
+    if (!ExecTermList(aml, len, 0, len, st) || arena.refused)
         return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
     *out = st.returned ? st.retval : AmlValue{};
     return {};
 }
+
+namespace
+{
+
+// Evaluate the Method or Name `e`; the value's Package elements stay in
+// `arena`. False when that fails, when a limit of the evaluation was hit, and
+// for every other kind of object. `out` stays as it is when a method returns
+// nothing.
+#if !defined(_MSC_VER)
+[[gnu::noinline]]
+#endif
+bool EvalObject(const char* path, const AmlNamespaceEntry* e, const AmlValue* args, u32 argc, Arena& arena,
+                AmlValue& out)
+{
+    const bool is_name = e->kind == AmlObjectKind::Name;
+    const LiveObject live(arena, is_name ? e : nullptr);
+    EvalState st{arena, path, args, argc};
+    const u8* aml = nullptr;
+    u32 len = 0;
+    bool ok = false;
+    if (is_name)
+    {
+        u32 pos = 0;
+        ok = AmlNameValue(e, &aml, &len) && EvalTermArg(aml, len, pos, st, out);
+    }
+    else if (u8 margc = 0; e->kind == AmlObjectKind::Method && AmlMethodBody(e, &aml, &len, &margc))
+    {
+        // The method sees as many arguments as it declares; missing ones are Uninit.
+        for (u8 i = margc; i < st.argc; ++i)
+            SetUninit(st.args[i]);
+        st.argc = margc > 7 ? 7 : margc;
+        ok = ExecTermList(aml, len, 0, len, st);
+        if (ok && st.returned)
+            out = st.retval;
+    }
+    if (arena.refused)
+    {
+        KLOG_ONCE_WARN("acpi/aml", "AML evaluation refused: the object needs itself, nests too deep or runs too long");
+        KLOG_DEBUG_S("acpi/aml", "AML evaluation refused", "object", path);
+        return false;
+    }
+    return ok;
+}
+
+} // namespace
 
 ::duetos::core::Result<void> AmlEvaluate(const char* path, const AmlValue* args, u32 argc, AmlValue* out)
 {
@@ -1772,43 +1935,15 @@ bool AmlEvaluateComputedRegionBounds(const u8* expr_bytes, u32 expr_len, const c
     const AmlNamespaceEntry* e = AmlNamespaceFind(path);
     if (e == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
-
+    if (u64 overlaid = 0; e->kind == AmlObjectKind::Name && NameOverlayGet(path, overlaid))
+    {
+        *out = AmlValue::Int(overlaid);
+        return {};
+    }
     Arena arena;
-    if (e->kind == AmlObjectKind::Method)
-    {
-        const u8* body = nullptr;
-        u32 blen = 0;
-        u8 margc = 0;
-        if (!AmlMethodBody(e, &body, &blen, &margc))
-            return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
-        AmlValue ca[7] = {};
-        for (u8 i = 0; i < margc && i < 7; ++i)
-            ca[i] = (i < argc && args) ? args[i] : AmlValue{};
-        EvalState st{arena, path, ca, margc};
-        if (!ExecTermList(body, blen, 0, blen, st))
-            return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
-        *out = st.returned ? st.retval : AmlValue{};
-        return {};
-    }
-    if (e->kind == AmlObjectKind::Name)
-    {
-        u64 overlaid = 0;
-        if (NameOverlayGet(path, overlaid))
-        {
-            *out = AmlValue::Int(overlaid);
-            return {};
-        }
-        const u8* data = nullptr;
-        u32 dlen = 0;
-        if (!AmlNameValue(e, &data, &dlen))
-            return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
-        EvalState st{arena, path, args, u8(argc > 7 ? 7 : argc)};
-        u32 sp = 0;
-        if (!EvalTermArg(data, dlen, sp, st, *out))
-            return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
-        return {};
-    }
-    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    if (!EvalObject(path, e, args, argc, arena, *out))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    return {};
 }
 
 bool AmlEvaluateInteger(const char* path, u64* out, const AmlValue* args, u32 argc)
@@ -1831,40 +1966,7 @@ namespace
 bool EvaluatePackage(const char* path, const AmlValue* args, u32 argc, Arena& arena, AmlValue& r)
 {
     const AmlNamespaceEntry* e = AmlNamespaceFind(path);
-    if (e == nullptr)
-        return false;
-
-    if (e->kind == AmlObjectKind::Method)
-    {
-        const u8* body = nullptr;
-        u32 blen = 0;
-        u8 margc = 0;
-        if (!AmlMethodBody(e, &body, &blen, &margc))
-            return false;
-        AmlValue ca[7] = {};
-        for (u8 i = 0; i < margc && i < 7; ++i)
-            ca[i] = (i < argc && args) ? args[i] : AmlValue{};
-        EvalState st{arena, path, ca, margc};
-        if (!ExecTermList(body, blen, 0, blen, st) || !st.returned)
-            return false;
-        r = st.retval;
-    }
-    else if (e->kind == AmlObjectKind::Name)
-    {
-        const u8* data = nullptr;
-        u32 dlen = 0;
-        if (!AmlNameValue(e, &data, &dlen))
-            return false;
-        EvalState st{arena, path, args, u8(argc > 7 ? 7 : argc)};
-        u32 sp = 0;
-        if (!EvalTermArg(data, dlen, sp, st, r))
-            return false;
-    }
-    else
-    {
-        return false;
-    }
-    return r.type == AmlType::Package;
+    return e != nullptr && EvalObject(path, e, args, argc, arena, r) && r.type == AmlType::Package;
 }
 
 } // namespace
@@ -2028,6 +2130,11 @@ void AmlRegionSelfTest()
 }
 
 #if defined(DUETOS_HOST_TEST)
+void AmlSetHostStackFloor(u64 lowest_frame)
+{
+    g_host_stack_floor = lowest_frame;
+}
+
 void AmlSetHostMmioHooks(AmlHostMapPageFn map_fn, AmlHostRemapPageFn remap_fn, void* ctx)
 {
     g_host_map_fn = map_fn;
