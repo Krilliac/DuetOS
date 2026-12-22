@@ -19127,3 +19127,16 @@ Rejected:
   would then read it as TRUE or use it as a pointer.
 - A list of function names per DLL: the next unlisted name would be success
   again. Only wintrust.dll needs names, because its helpers return pointers.
+
+## 2026-12-21 - User-mode DLLs never read RDRAND themselves
+
+`BCryptGenRandom` and `ProcessPrng` take every byte from `SYS_RANDOM_BYTES`.
+The kernel checks the CPU generator and mixes it in; a DLL that executes the
+instruction sees only the carry flag, and a generator stuck at one value sets
+it.
+
+Rejected:
+- Keeping RDRAND as a fast path: the saved syscall is not worth keys from a
+  source that the kernel already refuses.
+- Repeating the kernel's health checks in each DLL: a second copy that can
+  drift, and it still sees less history than the kernel.

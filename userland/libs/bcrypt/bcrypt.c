@@ -35,6 +35,8 @@ typedef unsigned short wchar_t16;
 
 /* BCryptOpenAlgorithmProvider dwFlags (bcrypt.h). */
 #define BCRYPT_ALG_HANDLE_HMAC_FLAG 0x00000008UL
+/* BCryptGenRandom dwFlags (bcrypt.h). */
+#define BCRYPT_USE_SYSTEM_PREFERRED_RNG 0x00000002UL
 /* BCryptCreateHash dwFlags (bcrypt.h): the object restarts after Finish. */
 #define BCRYPT_HASH_REUSABLE_FLAG 0x00000020UL
 
@@ -1121,14 +1123,12 @@ __declspec(dllexport) NTSTATUS BCryptGetProperty(HANDLE h, const wchar_t16* prop
     return STATUS_NOT_FOUND;
 }
 
-/* BCryptGenRandom — RDRAND-backed when the host CPU supports it;
- * otherwise drawn from the kernel CSPRNG via SYS_RANDOM_BYTES (212).
- * GS-01 (CWE-338): the previous RDRAND-absent fallback was a
- * non-cryptographic in-DLL SPLITMIX64/LCG; it is replaced by the
- * kernel's RDSEED/RDRAND-seeded generator so the output is
- * cryptographically strong on every CPU. If the kernel can't fill the
- * buffer the call now FAILS (STATUS_UNSUCCESSFUL) rather than silently
- * degrading to a deterministic counter. */
+/* BCryptGenRandom draws every byte from the kernel CSPRNG through
+ * SYS_RANDOM_BYTES (212). It never executes RDRAND itself: the kernel mixes
+ * that source in while its health checks pass, and a CPU generator that is
+ * stuck at one value with the carry flag set looks healthy from here. If the
+ * kernel cannot fill the buffer the call FAILS (STATUS_UNSUCCESSFUL); there
+ * is no fallback generator. */
 #define SYS_RANDOM_BYTES 212
 /* The kernel caps one SYS_RANDOM_BYTES call at 1 MiB (kRandomBytesMax). */
 #define BCRYPT_RANDOM_CHUNK_MAX (1ULL << 20)
@@ -1136,7 +1136,7 @@ __declspec(dllexport) NTSTATUS BCryptGetProperty(HANDLE h, const wchar_t16* prop
 #ifndef DUETOS_BCRYPT_HOST_TEST
 /* Returns the byte count written; a short count means the kernel refused
  * the buffer or faulted part-way. Host tests supply their own definitions
- * of this and the RDRAND steps (DUETOS_BCRYPT_HOST_TEST). */
+ * (DUETOS_BCRYPT_HOST_TEST). */
 static long long bcrypt_random_bytes(unsigned char* buf, unsigned long long len)
 {
     long long got;
@@ -1146,66 +1146,19 @@ static long long bcrypt_random_bytes(unsigned char* buf, unsigned long long len)
                      : "memory");
     return got;
 }
-
-static int has_rdrand(void)
-{
-    static int probed = 0;
-    static int cached = 0;
-    if (probed)
-        return cached;
-    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1));
-    cached = (ecx & (1u << 30)) != 0;
-    probed = 1;
-    return cached;
-}
-
-static int rdrand_u64(unsigned long long* out)
-{
-    unsigned char ok = 0;
-    unsigned long long val = 0;
-    /* Up to 10 retries — Intel guidance for RDRAND under contention. */
-    for (int i = 0; i < 10; ++i)
-    {
-        __asm__ volatile("rdrand %0; setc %1" : "=r"(val), "=qm"(ok));
-        if (ok)
-        {
-            *out = val;
-            return 1;
-        }
-    }
-    return 0;
-}
 #endif /* DUETOS_BCRYPT_HOST_TEST */
 
 __declspec(dllexport) NTSTATUS BCryptGenRandom(HANDLE alg, unsigned char* buf, ULONG len, ULONG flags)
 {
-    (void)alg;
-    (void)flags;
-    if (!buf || len == 0)
+    /* A NULL handle asks for the system generator and needs the flag. */
+    if (alg == (HANDLE)0 ? (flags & BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 : alg != BCRYPT_ALG_RNG)
+        return STATUS_INVALID_HANDLE;
+    if (len == 0)
         return STATUS_SUCCESS;
+    if (!buf)
+        return STATUS_INVALID_PARAMETER;
 
     ULONG i = 0;
-    if (has_rdrand())
-    {
-        while (i < len)
-        {
-            unsigned long long bits = 0;
-            if (!rdrand_u64(&bits))
-                break; /* RDRAND stalled — finish the remainder from the kernel */
-            const ULONG room = len - i;
-            const ULONG take = (room < 8) ? room : 8;
-            for (ULONG j = 0; j < take; ++j)
-                buf[i + j] = (unsigned char)(bits >> (j * 8));
-            i += take;
-        }
-        if (i == len)
-            return STATUS_SUCCESS;
-    }
-
-    /* GS-01: no RDRAND (or it stalled) — fill the rest from the kernel CSPRNG.
-     * SYS_RANDOM_BYTES returns the count written; a short count means the
-     * kernel rejected the buffer, in which case we fail rather than degrade. */
     while (i < len)
     {
         const unsigned long long room = (unsigned long long)(len - i);
