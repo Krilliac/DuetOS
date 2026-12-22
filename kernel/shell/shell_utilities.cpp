@@ -641,16 +641,17 @@ void CmdExpr(u32 argc, char** argv)
         return;
     }
     i64 r = 0;
+    bool overflow = false;
     switch (op[0])
     {
     case '+':
-        r = a + b;
+        overflow = __builtin_add_overflow(a, b, &r);
         break;
     case '-':
-        r = a - b;
+        overflow = __builtin_sub_overflow(a, b, &r);
         break;
     case '*':
-        r = a * b;
+        overflow = __builtin_mul_overflow(a, b, &r);
         break;
     case '/':
         if (b == 0)
@@ -687,6 +688,12 @@ void CmdExpr(u32 argc, char** argv)
     default:
         ShellSetExit(2);
         ConsoleWriteln("EXPR: BAD OPERATOR");
+        return;
+    }
+    if (overflow)
+    {
+        ShellSetExit(2);
+        ConsoleWriteln("EXPR: OVERFLOW");
         return;
     }
     WriteI64Dec(r);
