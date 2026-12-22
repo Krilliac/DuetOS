@@ -280,7 +280,11 @@ void TopStripSetTilingMode(bool bsp_enabled)
 
 bool TopStripIsMenuOpen()
 {
-    return g_open_menu_idx >= 0 && static_cast<u32>(g_open_menu_idx) < kTopStripGlobalMenuCount;
+    // Open means on the screen. The strip goes when the theme or the shell
+    // style changes; an open drop-down that is not painted would still take
+    // every press and key (overlay_surfaces.h).
+    return g_open_menu_idx >= 0 && static_cast<u32>(g_open_menu_idx) < kTopStripGlobalMenuCount &&
+           CurrentTopLayout().visible;
 }
 
 i32 TopStripOpenMenuIndex()
@@ -371,6 +375,7 @@ bool TopStripHandleClick(u32 x, u32 y)
     const TopStripLayout lay = CurrentTopLayout();
     if (!lay.visible || !FramebufferAvailable())
     {
+        TopStripCloseMenu();
         return false;
     }
     const auto info = FramebufferGet();
@@ -689,16 +694,15 @@ void TopStripRedraw()
 
 void TopStripMenuRedraw()
 {
-    if (!ShellTopStripEffective() || !FramebufferAvailable())
+    const TopStripLayout lay = CurrentTopLayout();
+    if (!lay.visible)
     {
+        // The strip went away with its drop-down open: it does not come back
+        // open. (This frame paints everything anew, no snapshot to drop.)
+        g_open_menu_idx = -1;
         return;
     }
     const auto info = FramebufferGet();
-    const TopStripLayout lay = TopStripComputeLayout(info.width, true, ShellStyleCurrent().workspace_strip_visible);
-    if (!lay.visible)
-    {
-        return;
-    }
     const bool light = (ThemeCurrentId() == ThemeId::DuetAeroLight);
     const ShellStyleConfig& style = ShellStyleCurrent();
     const u32 text_primary = light ? 0x000F172Au : 0x00E6EDF7u;
