@@ -84,14 +84,9 @@ struct Acl
         for (const Bytes& a : aces)
             total += a.size();
         bytes = static_cast<uint8_t*>(std::malloc(total));
-        const uint8_t header[8] = {4,
-                                   0,
-                                   static_cast<uint8_t>(total),
-                                   static_cast<uint8_t>(total >> 8),
-                                   static_cast<uint8_t>(aces.size()),
-                                   0,
-                                   0,
-                                   0};
+        const uint8_t header[8] = {
+            4, 0, static_cast<uint8_t>(total), static_cast<uint8_t>(total >> 8), static_cast<uint8_t>(aces.size()), 0,
+            0, 0};
         std::memcpy(bytes, header, sizeof(header));
         size_t off = 8;
         for (const Bytes& a : aces)
