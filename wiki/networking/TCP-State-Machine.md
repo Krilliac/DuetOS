@@ -248,7 +248,7 @@ silently.
 | SACK-permitted (RFC 2018) | SYN | Yes — `peer_supports_sack` captured both sides; SACK blocks emitted from the OoO reassembly queue on every ACK that carries OoO state. |
 | SACK (RFC 2018 / RFC 6675) | Any non-SYN ACK | Yes, both directions — RX emits up to 4 blocks per ACK, most-recent-first; TX consumes inbound blocks into the per-segment `sacked` bits + the RFC 6675 hole scoreboard that drives pipe-based fast recovery (see Congestion control below). |
 | Timestamps (RFC 7323) | SYN, every seg | Yes — drives RTT estimation + PAWS. |
-| ECN (RFC 3168) | SYN flag bits + IP TOS | Yes (negotiation **and** data plane) — connector sends SYN with ECE+CWR, listener echoes ECE; on `ecn_ok` connections data segments leave with ECT(0), an inbound CE mark schedules the ECE echo, and an inbound ECE halves cwnd through the CA hooks + announces CWR. AccECN (RFC 9768) is negotiated and carried too (see the `rfc9768 accecn` self-test). |
+| ECN (RFC 3168) | SYN flag bits + IP TOS | Yes (negotiation **and** data plane) — connector sends SYN with AE+CWR+ECE (AccECN offer); a classic RFC 3168 peer echoes ECE only and the connection falls back to classic ECN; on `ecn_ok` connections data segments leave with ECT(0), an inbound CE mark schedules the ECE echo, and an inbound ECE halves cwnd through the CA hooks + announces CWR. AccECN (RFC 9768) is negotiated and carried too (see the `rfc9768 accecn` self-test). |
 
 The selftest covers the option-encoder/decoder round-trip and
 explicitly asserts SACK block emission from the OoO queue,
@@ -374,4 +374,5 @@ while data is outstanding: the retransmit timer owns liveness then.
 
 - [Network Stack](Network-Stack.md) — overall stack overview.
 - [DRSH Remote Access](DRSH-Remote-Access.md) — the kernel's remote-shell protocol, now able to host multiple concurrent sessions on top of v1.
-- [Design Decisions](../reference/Design-Decisions.md) — why a TCB table over slot scaling, why CUBIC replaced Reno, etc.
+- [Design Decisions](../reference/Design-Decisions.md) — why a TCB table over
+  slot scaling, why CUBIC replaced Reno, etc.

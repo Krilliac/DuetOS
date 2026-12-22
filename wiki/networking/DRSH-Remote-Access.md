@@ -188,11 +188,12 @@ the guest reachable beyond loopback remains a separate operator decision.
 
 ## Threat model
 
-DRSH defends against an attacker on the wire — passive eavesdropping
-and active tampering — but **trusts the local host**. The kernel stores
-a SPAKE2+ verifier (random salt, w0, L), not the password; the plaintext
-is kept only while legacy v2 is enabled. The admin rotates it. A compromised admin shell trivially defeats this; that's
-outside the model and consistent with the way SSH treats `/etc/shadow`.
+DRSH defends against an attacker on the wire — passive eavesdropping and
+active tampering — but **trusts the local host**. The kernel stores a SPAKE2+
+verifier (random salt, w0, L), not the password; the plaintext is kept only
+while legacy v2 is enabled. The admin rotates it. A compromised admin shell
+trivially defeats this; that's outside the model and consistent with the way
+SSH treats `/etc/shadow`.
 
 Specifically, DRSH provides:
 
@@ -244,8 +245,9 @@ DRSH does **not** provide:
   eight session slots and gets its own worker task and TCB.
 - Each session's **channel loop** runs synchronously on its own worker: it
   drives the handshake, then services one channel at a time (shell or
-  desktop), accepting another `CHANNEL_OPEN` after a close. A bounded receive timeout lets stop request workers
-  without closing a socket from a foreign task.
+  desktop), accepting another `CHANNEL_OPEN` after a close. A bounded receive
+  timeout lets stop request workers without closing a socket from a foreign
+  task.
 - All socket I/O blocks in process context; nothing in DRSH runs from an
   IRQ handler. Session keys and counters live in per-connection slots;
   aggregate status and lockout state are protected by the DRSH state lock.
