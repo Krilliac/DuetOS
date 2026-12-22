@@ -456,8 +456,10 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   `CLOCK_REALTIME`, `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`; every other id is `-EINVAL`, also the two alarm
   clocks (no RTC wake alarm; `timer_create` answers the same). A `TFD_TIMER_ABSTIME` value is a time of that
   clock; one that has passed is readable at once, with every missed period counted. Setting the wall clock
-  re-maps armed absolute `CLOCK_REALTIME` timers (`LinuxTimerfdClockWasSet`). `TFD_TIMER_CANCEL_ON_SET` is
-  `-EINVAL`. Expiry has the resolution of the 10 ms scheduler tick. Host test: `linux_timerfd_clock`.
+  re-maps armed absolute `CLOCK_REALTIME` timers (`LinuxTimerfdClockWasSet`). The time is the one
+  `clock_gettime` reports, read before `g_async_lock` is taken (without a TSC it comes from the RTC, which
+  takes milliseconds); a count of clock changes shows whether the reading is still good.
+  `TFD_TIMER_CANCEL_ON_SET` is `-EINVAL`. Expiry has the resolution of the 10 ms scheduler tick. Host test: `linux_timerfd_clock`.
   An expiring timerfd wakes nobody: `epoll_wait`, `poll` and `select` shorten their 100 ms step to the nearest
   watched timer (`LinuxFdPollStepTicks`), and an io_uring wait with polls looks every tick.
   Host test: `linux_timerfd_poll_latency`.

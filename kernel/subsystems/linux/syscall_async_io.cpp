@@ -115,7 +115,7 @@ struct EpollWatch
     u32 source_fd;
     u32 events; // epoll_event.events as given, mode flags included
     u32 _pad2;
-    u64 user_data;        // epoll_event.data — opaque to us
+    u64 user_data;        // epoll_event.data, opaque to us
     EpollTrigger trigger; // used by EPOLLET / EPOLLONESHOT watches only
     core::LinuxFdAcquired acquired;
 };
@@ -422,22 +422,49 @@ void TimerfdAccrueExpirationsLocked(Timerfd& t, u64 now_ticks)
         t.abs_realtime_ns = LinuxTimerfdAdvanceAbsNs(t.abs_realtime_ns, missed, t.interval_ticks, kTickNs);
 }
 
-// What `clock` reads now, on the axis clock_gettime reports.
-u64 TimerfdClockNowNs(LinuxClockAxis clock)
+// Times the wall clock was set. Guarded by g_async_lock.
+u64 g_wall_clock_sets = 0;
+
+// What a timer's clock and the scheduler tick read at one moment.
+struct TimerfdClockReading
 {
+    u64 wall_clock_sets;
+    u64 now_ns; // on the axis clock_gettime reports
+    u64 now_tick;
+};
+
+// Never call this with g_async_lock held: without a TSC the wall clock comes
+// from the RTC, which takes milliseconds. Check the result with
+// TimerfdReadingIsCurrentLocked before use. The tick is read last, so a delay
+// in between makes a timer late, never early.
+TimerfdClockReading TimerfdReadClock(LinuxClockAxis clock)
+{
+    TimerfdClockReading reading{};
+    {
+        sync::SpinLockGuard guard(g_async_lock);
+        reading.wall_clock_sets = g_wall_clock_sets;
+    }
     if (clock == LinuxClockAxis::Wall)
-        return LinuxRealtimeNowNs();
-    const u64 mono = time::MonotonicNs();
-    return clock == LinuxClockAxis::Boottime ? mono + time::BoottimeOffsetNs() : mono;
+        reading.now_ns = LinuxRealtimeVdsoNowNs();
+    else
+        reading.now_ns = time::MonotonicNs() + (clock == LinuxClockAxis::Boottime ? time::BoottimeOffsetNs() : 0);
+    reading.now_tick = sched::SchedNowTicks();
+    return reading;
+}
+
+// False if the wall clock was set after the reading. A clock change that is
+// not counted yet re-arms every timer once it is (LinuxTimerfdClockWasSet).
+bool TimerfdReadingIsCurrentLocked(const TimerfdClockReading& reading)
+{
+    return reading.wall_clock_sets == g_wall_clock_sets;
 }
 
 // Arm for the absolute time `abs_ns` of the timer's clock. Times that have
-// passed count as expirations at once. Caller holds g_async_lock, which orders
-// the clock reading against LinuxTimerfdClockWasSet.
-void TimerfdArmAbsoluteLocked(Timerfd& t, u64 abs_ns, u64 now_tick)
+// passed count as expirations at once. Caller holds g_async_lock.
+void TimerfdArmAbsoluteLocked(Timerfd& t, u64 abs_ns, const TimerfdClockReading& reading)
 {
     const LinuxTimerfdSchedule next =
-        LinuxTimerfdScheduleAbs(abs_ns, TimerfdClockNowNs(t.clock), t.interval_ticks, now_tick, kTickNs);
+        LinuxTimerfdScheduleAbs(abs_ns, reading.now_ns, t.interval_ticks, reading.now_tick, kTickNs);
     t.next_expiry_tick = next.next_tick;
     t.expirations += next.expirations;
     t.expired_total += next.expirations;
@@ -676,8 +703,18 @@ i64 DoTimerfdSettime(u64 fd, u64 flags, u64 user_new, u64 user_old)
         return kEINVAL;
     }
     Itimerspec old_spec{};
-    const auto lock_flags = sync::SpinLockAcquire(g_async_lock);
     Timerfd& t = *pin.timer;
+    const bool absolute = first_ticks != 0 && (flags & kTfdTimerAbstime) != 0;
+    TimerfdClockReading reading{};
+    if (absolute)
+        reading = TimerfdReadClock(t.clock); // the pin keeps the clock as it is
+    auto lock_flags = sync::SpinLockAcquire(g_async_lock);
+    while (absolute && !TimerfdReadingIsCurrentLocked(reading))
+    {
+        sync::SpinLockRelease(g_async_lock, lock_flags);
+        reading = TimerfdReadClock(t.clock);
+        lock_flags = sync::SpinLockAcquire(g_async_lock);
+    }
     if (!t.in_use || t.closing)
     {
         sync::SpinLockRelease(g_async_lock, lock_flags);
@@ -699,8 +736,8 @@ i64 DoTimerfdSettime(u64 fd, u64 flags, u64 user_new, u64 user_old)
     else
     {
         t.interval_ticks = interval_ticks;
-        if ((flags & kTfdTimerAbstime) != 0)
-            TimerfdArmAbsoluteLocked(t, LinuxTimespecToNs(new_spec.it_value_sec, new_spec.it_value_nsec), now);
+        if (absolute)
+            TimerfdArmAbsoluteLocked(t, LinuxTimespecToNs(new_spec.it_value_sec, new_spec.it_value_nsec), reading);
         else
             t.next_expiry_tick = first_ticks > static_cast<u64>(-1) - now ? static_cast<u64>(-1) : now + first_ticks;
     }
@@ -721,20 +758,28 @@ i64 DoTimerfdSettime(u64 fd, u64 flags, u64 user_new, u64 user_old)
 // so its tick changes and it may be due now. Task context, no lock held.
 void LinuxTimerfdClockWasSet()
 {
+    {
+        sync::SpinLockGuard guard(g_async_lock);
+        ++g_wall_clock_sets;
+    }
+    const TimerfdClockReading reading = TimerfdReadClock(LinuxClockAxis::Wall);
     bool changed = false;
-    for (u32 i = 0; i < kTimerfdPoolCap; ++i)
+    bool current = true;
+    for (u32 i = 0; current && i < kTimerfdPoolCap; ++i)
     {
         TimerfdPin pin(i);
         if (!pin)
             continue;
         Timerfd& t = *pin.timer;
         const auto flags = sync::SpinLockAcquire(g_async_lock);
-        const u64 now = sched::SchedNowTicks();
-        TimerfdAccrueExpirationsLocked(t, now); // due before the change
-        const bool tied = t.abs_realtime_ns != 0;
+        // The clock was set again: that call re-arms every timer.
+        current = TimerfdReadingIsCurrentLocked(reading);
+        if (current)
+            TimerfdAccrueExpirationsLocked(t, sched::SchedNowTicks()); // due before the change
+        const bool tied = current && t.abs_realtime_ns != 0;
         if (tied)
         {
-            TimerfdArmAbsoluteLocked(t, t.abs_realtime_ns, now);
+            TimerfdArmAbsoluteLocked(t, t.abs_realtime_ns, reading);
             AdvanceStableSequenceLocked(&t.read_sequence);
         }
         sync::SpinLockRelease(g_async_lock, flags);
@@ -1156,7 +1201,7 @@ u32 LinuxFdEpollReady(const core::LinuxFdAcquired& acquired, u32 interest_mask, 
     }
     case 9: // epoll instance — never readable through epoll
         break;
-    case 10: // inotify — readable while events are queued
+    case 10: // inotify: readable while events are queued
     {
         u64 token = 0;
         if ((interest_mask & kEpollIn) != 0 && InotifyPollState(slot.first_cluster, &token))
@@ -1196,7 +1241,7 @@ EpollTokens LinuxFdPollTokens(const core::LinuxFdAcquired& acquired, core::Proce
     switch (slot.state)
     {
     case 2:
-        // GAP: ptys keep no count of their own, so any poll event in the system lets a ready one report again —
+        // GAP: ptys keep no count of their own, so any poll event in the system lets a ready one report again --
         // revisit when drivers/tty counts its transfers.
         if (LinuxDevPtsIsFd(slot))
             tokens.in = tokens.out = LinuxPollEventSequenceSnapshot();
