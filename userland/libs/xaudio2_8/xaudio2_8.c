@@ -126,11 +126,11 @@ typedef struct VoiceImpl
      * and continues into any post-loop tail instead of repeating. */
     UINT exit_loop;
     UINT destroyed;
-    struct VoiceImpl* next;      /* g_xa2_sources */
+    struct VoiceImpl* next;      /* g_xa2_sources or g_xa2_targets */
     struct VoiceImpl* dead_next; /* g_xa2_dead_voices */
 } VoiceImpl;
 
-/* Threads: the app's own and the engine thread. duet_ae_lock guards the three
+/* Threads: the app's own and the engine thread. duet_ae_lock guards the
  * lists below, every source voice's playing / queue / loop state, send_target
  * and mastering_voice, and the engine callback table. Volumes, matrices and
  * the frequency ratio are plain writes the engine picks up with its next
@@ -152,6 +152,7 @@ struct X2Impl
 };
 
 static VoiceImpl* g_xa2_sources = NULL;
+static VoiceImpl* g_xa2_targets = NULL; /* submix and mastering voices */
 static X2Impl* g_xa2_engines = NULL;
 /* Destroyed inside a callback: freed when the engine's turn is over. */
 static VoiceImpl* g_xa2_dead_voices = NULL;
@@ -300,7 +301,7 @@ static void voice_DestroyVoice(VoiceImpl* self)
     self->playing = 0u;
     if (self->engine && self->engine->mastering_voice == self)
         self->engine->mastering_voice = NULL;
-    for (VoiceImpl** link = &g_xa2_sources; *link; link = &(*link)->next)
+    for (VoiceImpl** link = self->kind == 0u ? &g_xa2_sources : &g_xa2_targets; *link; link = &(*link)->next)
     {
         if (*link == self)
         {
@@ -309,6 +310,9 @@ static void voice_DestroyVoice(VoiceImpl* self)
         }
     }
     for (VoiceImpl* v = g_xa2_sources; v; v = v->next)
+        if (v->send_target == self)
+            v->send_target = NULL;
+    for (VoiceImpl* v = g_xa2_targets; v; v = v->next)
         if (v->send_target == self)
             v->send_target = NULL;
     if (in_callback)
@@ -937,8 +941,9 @@ static ULONG x2_Release(X2Impl* self)
         v->engine = NULL;
         *link = v->next;
     }
-    if (self->mastering_voice)
-        self->mastering_voice->engine = NULL;
+    for (VoiceImpl* v = g_xa2_targets; v; v = v->next)
+        if (v->engine == self)
+            v->engine = NULL;
     const UINT holds = self->holds_engine;
     if (in_callback)
     {
@@ -1038,6 +1043,10 @@ static HRESULT x2_CreateSubmixVoice(X2Impl* self, void** voice, UINT input_chann
         v->sample_rate = input_sample_rate;
     if (sends)
         (void)voice_SetOutputVoices(v, sends);
+    duet_ae_lock();
+    v->next = g_xa2_targets;
+    g_xa2_targets = v;
+    duet_ae_unlock();
     *voice = v;
     return DX_S_OK;
 }
@@ -1061,12 +1070,12 @@ static HRESULT x2_CreateMasteringVoice(X2Impl* self, void** voice, UINT input_ch
         v->channels = input_channels;
     if (input_sample_rate > 0u)
         v->sample_rate = input_sample_rate;
+    duet_ae_lock();
+    v->next = g_xa2_targets;
+    g_xa2_targets = v;
     if (self)
-    {
-        duet_ae_lock();
         self->mastering_voice = v;
-        duet_ae_unlock();
-    }
+    duet_ae_unlock();
     *voice = v;
     return DX_S_OK;
 }

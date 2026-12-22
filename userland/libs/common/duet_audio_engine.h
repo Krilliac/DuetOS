@@ -152,6 +152,7 @@ typedef struct DuetAudioEngine
     DuetAeU32 seen_level;
     DuetAeU32 seen_ms;
     int stalled;
+    int refused;  /* the last write was not accepted at all */
     int dropping; /* no device: dropped_level counts down with the clock */
     DuetAeU32 dropped_level;
     DuetAeU32 dropped_ms;
@@ -187,7 +188,9 @@ static DuetAeU32 duet_ae_level(void)
     if (queued > 0)
     {
         level = (DuetAeU32)queued - 1u;
-        if (level == 0u || level != e->seen_level)
+        /* An empty queue is a stall too when the output takes nothing: HDMI can
+         * be reported as active without an open stream. */
+        if (level != e->seen_level || (level == 0u && !e->refused))
         {
             e->seen_level = level;
             e->seen_ms = now;
@@ -223,18 +226,24 @@ static void duet_ae_push(void)
 {
     DuetAudioEngine* e = &g_duet_ae;
     DuetAeU32 taken = e->pending_len;
-    if (e->dropping)
+    if (e->dropping && !e->refused)
     {
         e->dropped_level += taken;
     }
     else
     {
+        /* After a refusal every block is still offered first: that is how the
+         * engine notices that the output is back. */
         const long long got = duet_ae_sys_write(g_duet_ae_block + e->pending_at * 2u, e->pending_len * 4u);
-        if (got <= 0)
-            taken = 0u;
-        else if (got < (long long)taken)
+        e->refused = got <= 0;
+        if (got > 0 && got < (long long)taken)
             taken = (DuetAeU32)got;
-        e->seen_level += taken;
+        if (e->dropping)
+            e->dropped_level += e->refused ? taken : 0u;
+        else if (e->refused)
+            taken = 0u;
+        else
+            e->seen_level += taken;
     }
     e->pending_at += taken;
     e->pending_len -= taken;
