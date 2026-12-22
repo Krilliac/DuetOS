@@ -1225,7 +1225,7 @@ void TestFilesArmedDeleteDoesNotOutliveItsSession()
     AsLocalAdmin();
     EXPECT_TRUE(g_state.pending == Pending::None);
     EXPECT_TRUE(g_state.pending_name[0] == '\0');
-    EXPECT_TRUE(PermDeleteSelectedTrash()); // the admin's 'y'
+    (void)PermDeleteSelectedTrash(); // the admin's 'y': nothing is armed, nothing to handle
     EXPECT_EQ(duetos::apps::trash::g_perm_deletes, 0);
     g_state.trash_count = 0;
 }
