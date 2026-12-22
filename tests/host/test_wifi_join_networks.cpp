@@ -10,6 +10,7 @@
 #include "time/tick.h"
 
 #include <cstring>
+#include <initializer_list>
 
 // The hosted Rust staticlib names this symbol although it is built panic=abort.
 extern "C" void rust_eh_personality();
@@ -251,25 +252,23 @@ void DeliverBss(WirelessDevice* wdev, const Bss& bss)
     EXPECT_TRUE(WirelessDeliverBeacon(wdev, rx).has_value());
 }
 
-// CCMP-128 RSN element with one or two AKMs.
+// CCMP-128 RSN element with any number of AKMs.
 struct Rsn
 {
     u8 ie[128];
     u32 len;
 };
 
-Rsn MakeRsn(u16 capabilities, u8 akm, u8 akm2 = 0)
+Rsn MakeRsn(u16 capabilities, std::initializer_list<u8> akms)
 {
     Rsn r{};
     const u8 head[] = {kIeRsn, 0, 1, 0, 0, 0x0F, 0xAC, kCipherCcmp128, 1, 0, 0, 0x0F, 0xAC, kCipherCcmp128};
     std::memcpy(r.ie, head, sizeof(head));
     r.len = sizeof(head);
-    r.ie[r.len++] = akm2 != 0 ? 2 : 1;
+    r.ie[r.len++] = static_cast<u8>(akms.size());
     r.ie[r.len++] = 0;
-    for (const u8 a : {akm, akm2})
+    for (const u8 a : akms)
     {
-        if (a == 0)
-            continue;
         const u8 suite[4] = {0, 0x0F, 0xAC, a};
         std::memcpy(r.ie + r.len, suite, 4);
         r.len += 4;
@@ -278,6 +277,11 @@ Rsn MakeRsn(u16 capabilities, u8 akm, u8 akm2 = 0)
     r.ie[r.len++] = static_cast<u8>(capabilities >> 8u);
     r.ie[1] = static_cast<u8>(r.len - 2u);
     return r;
+}
+
+Rsn MakeRsn(u16 capabilities, u8 akm)
+{
+    return MakeRsn(capabilities, {akm});
 }
 
 void DeliverNamed(WirelessDevice* wdev, const char* ssid, u8 bssid_low, const Rsn* rsn, i32 rssi_dbm = 0)
@@ -379,7 +383,7 @@ void TestNoPskFallbackBesideWpa3OnlyAp()
 {
     const Rsn psk = MakeRsn(0, kAkmPsk);
     const Rsn sae = MakeRsn(kRsnCapMfpr | kRsnCapMfpc, kAkmSae);
-    const Rsn transition_mfpr = MakeRsn(kRsnCapMfpr | kRsnCapMfpc, kAkmPsk, kAkmSae);
+    const Rsn transition_mfpr = MakeRsn(kRsnCapMfpr | kRsnCapMfpc, {kAkmPsk, kAkmSae});
     const Rsn* const kWpa3Only[] = {&sae, &transition_mfpr};
     for (const Rsn* wpa3 : kWpa3Only)
     {
@@ -402,6 +406,61 @@ void TestNoPskFallbackBesideWpa3OnlyAp()
     // A WPA3 network of another name has no say.
     Rig& rig = FreshRig();
     DeliverNamed(&rig.wdev, "neighbour", 2, &sae);
+    DeliverNamed(&rig.wdev, "home", 1, &psk);
+    EXPECT_TRUE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
+    EXPECT_TRUE(JoinedBssid(rig.wdev, 1));
+}
+
+// The other WPA3-Personal AKMs, and SAE behind a long AKM list, name a WPA3
+// network just as well, also for a driver that could do plain SAE.
+constexpr u8 kSaeExtKey = 24;
+constexpr u8 kFtSaeExtKey = 25;
+
+void TestNoPskFallbackBesideOtherWpa3Akms()
+{
+    const u16 caps = kRsnCapMfpr | kRsnCapMfpc;
+    const Rsn psk = MakeRsn(0, kAkmPsk);
+    struct Case
+    {
+        Rsn wpa3;
+        bool usable_with_pmf;
+    };
+    const Case kCases[] = {
+        {MakeRsn(caps, kAkmFtSae), false},
+        {MakeRsn(caps, kSaeExtKey), false},
+        {MakeRsn(caps, kFtSaeExtKey), false},
+        {MakeRsn(caps, {kAkm8021x, kAkmFt8021x, kAkm8021xSha256, kAkmFt8021xSha384, kAkmFtSae}), false},
+        {MakeRsn(caps, {kAkm8021x, kAkmFt8021x, kAkm8021xSha256, kAkmFt8021xSha384, kAkmSae}), true},
+    };
+    for (const Case& c : kCases)
+    {
+        for (const bool pmf : {false, true})
+        {
+            Rig& rig = FreshRig();
+            rig.wdev.ops.verifies_mgmt_protection = pmf;
+            DeliverNamed(&rig.wdev, "home", 2, &c.wpa3);
+            DeliverNamed(&rig.wdev, "home", 1, &psk);
+            EXPECT_TRUE(rig.wdev.scan_results[0].security == WirelessSecurity::Wpa3 ||
+                        rig.wdev.scan_results[0].security == WirelessSecurity::Wpa3Ent);
+            auto r = MlmeConnect(&rig.wdev, JoinRequest("home", kPass));
+            EXPECT_EQ(rig.assoc_calls, 0u); // no association with the PSK twin
+            if (pmf && c.usable_with_pmf)
+            {
+                EXPECT_TRUE(r.has_value());
+                EXPECT_EQ(rig.wdev.active_akm, EapolAkmSuite::Sae);
+                EXPECT_TRUE(JoinedBssid(rig.wdev, 2));
+                continue;
+            }
+            EXPECT_FALSE(r.has_value());
+            if (!r.has_value())
+                EXPECT_EQ(r.error(), ErrorCode::Unsupported);
+        }
+    }
+
+    // An 802.1X access point with a long list is no WPA3-Personal network.
+    const Rsn enterprise = MakeRsn(0, {kAkm8021x, kAkmFt8021x, kAkm8021xSha256, kAkmFt8021xSha384, kAkmFils});
+    Rig& rig = FreshRig();
+    DeliverNamed(&rig.wdev, "home", 2, &enterprise);
     DeliverNamed(&rig.wdev, "home", 1, &psk);
     EXPECT_TRUE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
     EXPECT_TRUE(JoinedBssid(rig.wdev, 1));
@@ -468,22 +527,100 @@ void TestStrongerApOfSameNetworkIsJoined()
     EXPECT_TRUE(JoinedBssid(rig.wdev, 2));
 }
 
-Rsn g_scan_rsn;
-
-bool ScanComplete(WirelessDevice* wdev)
+// A later beacon of a stored access point must not make the table say less
+// than it did: the name, or that the network is a WPA3 one.
+void TestStoredEntryIsNotWeakened()
 {
-    // Dependent call: compiles, and reports false, while a driver has no way
-    // to say that its scan is over.
-    return [](auto* w)
+    const u16 caps = kRsnCapMfpr | kRsnCapMfpc;
+    const Rsn psk = MakeRsn(0, kAkmPsk);
+    const Rsn sae = MakeRsn(caps, kAkmSae);
+    const Rsn ft_sae = MakeRsn(caps, kAkmFtSae);
+    const u8 zeros[4] = {};
+    // Both ways to hide a name: no octets, or as many NULs as it has octets.
+    for (const u8 hidden_len : {u8{0}, u8{4}})
     {
-        if constexpr (requires { WirelessDeliverScanComplete(w); })
+        Rig& rig = FreshRig();
+        Bss hidden{};
+        hidden.ssid = zeros;
+        hidden.ssid_len = hidden_len;
+        hidden.bssid_low = 1;
+        hidden.rsn_ie = psk.ie;
+        hidden.rsn_ie_len = psk.len;
+        hidden.capability = kCapEss | kCapPrivacy;
+        hidden.rssi_dbm = -70;
+        DeliverBss(&rig.wdev, hidden);
+        EXPECT_TRUE(rig.wdev.scan_results[0].hidden_ssid);
+        DeliverNamed(&rig.wdev, "home", 1, &psk, -60); // probe response: now the name is known
+        DeliverBss(&rig.wdev, hidden);
+        EXPECT_EQ(rig.wdev.scan_result_count, 1u);
+        EXPECT_EQ(rig.wdev.scan_results[0].rssi_dbm, -70);
+        EXPECT_TRUE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
+        EXPECT_TRUE(JoinedBssid(rig.wdev, 1));
+    }
+
+    // Same access point and name, weaker security: the first claim stands.
+    {
+        Rig& rig = FreshRig();
+        DeliverNamed(&rig.wdev, "home", 1, &ft_sae);
+        DeliverNamed(&rig.wdev, "home", 1, &psk);
+        EXPECT_FALSE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
+        EXPECT_EQ(rig.assoc_calls, 0u);
+    }
+    {
+        Rig& rig = FreshRig();
+        rig.wdev.ops.verifies_mgmt_protection = true;
+        DeliverNamed(&rig.wdev, "home", 1, &sae);
+        DeliverNamed(&rig.wdev, "home", 1, &ft_sae);
+        EXPECT_TRUE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
+        EXPECT_EQ(rig.wdev.active_akm, EapolAkmSuite::Sae);
+    }
+
+    // A forged beacon with the real access point's address and another name,
+    // before or after the real one, must not hide it from the choice.
+    for (const bool forged_first : {false, true})
+    {
+        for (const Rsn* forged : {&psk, &sae})
         {
-            WirelessDeliverScanComplete(w);
-            return true;
+            Rig& rig = FreshRig();
+            rig.wdev.ops.verifies_mgmt_protection = true;
+            if (forged_first)
+                DeliverNamed(&rig.wdev, "zzz", 2, forged);
+            DeliverNamed(&rig.wdev, "home", 2, &sae);
+            if (!forged_first)
+                DeliverNamed(&rig.wdev, "zzz", 2, forged);
+            DeliverNamed(&rig.wdev, "home", 1, &psk);
+            EXPECT_TRUE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
+            EXPECT_EQ(rig.wdev.active_akm, EapolAkmSuite::Sae);
+            EXPECT_TRUE(JoinedBssid(rig.wdev, 2));
         }
+    }
+}
+
+Rsn g_scan_rsn;
+u32 g_scan_id;
+
+// What a driver keeps of a scan request to report its end later.
+void RememberScan(const WirelessScanRequest& req)
+{
+    // Dependent access: 0 while a scan has no number.
+    g_scan_id = [](const auto& r) -> u32
+    {
+        if constexpr (requires { r.scan_id; })
+            return r.scan_id;
         else
-            return false;
-    }(wdev);
+            return 0;
+    }(req);
+}
+
+void ScanComplete(WirelessDevice* wdev, u32 scan_id)
+{
+    [](auto* w, u32 id)
+    {
+        if constexpr (requires { WirelessDeliverScanComplete(w, id); })
+            WirelessDeliverScanComplete(w, id);
+        else
+            WirelessDeliverScanComplete(w);
+    }(wdev, scan_id);
 }
 
 // A scan for one network: its entry survives any number of stronger strangers
@@ -496,8 +633,9 @@ void TestDirectedScanKeepsWantedNetwork()
         g_scan_rsn = MakeRsn(0, kAkmPsk);
         static bool s_wanted_first;
         s_wanted_first = wanted_first;
-        rig.wdev.ops.Scan = [](WirelessDevice* w, const WirelessScanRequest&) -> core::Result<void>
+        rig.wdev.ops.Scan = [](WirelessDevice* w, const WirelessScanRequest& issued) -> core::Result<void>
         {
+            RememberScan(issued);
             if (s_wanted_first)
                 DeliverNamed(w, "home", 200, &g_scan_rsn, -85);
             for (u32 i = 0; i < 2u * kWdevMaxScanResults; ++i)
@@ -506,7 +644,7 @@ void TestDirectedScanKeepsWantedNetwork()
                 DeliverNamed(w, "home", 200, &g_scan_rsn, -85);
             // The same AP's beacon that hides the name adds nothing.
             DeliverNamed(w, "", 200, &g_scan_rsn, -85);
-            EXPECT_TRUE(ScanComplete(w));
+            ScanComplete(w, g_scan_id);
             return {};
         };
         WirelessScanRequest req{};
@@ -516,6 +654,27 @@ void TestDirectedScanKeepsWantedNetwork()
         time::g_host_tick_step = 0;
         time::g_host_ticks = 0;
         EXPECT_NE(FindEntry(rig.wdev, "home"), nullptr);
+    }
+}
+
+// The wanted network's WPA3 entry gets in, however weak, although a full table
+// holds stronger WPA2 entries of the same name: it is what rules those out.
+void TestDirectedScanKeepsEveryWpa3Akm()
+{
+    for (const u8 akm : {kAkmSae, kAkmFtSae, kSaeExtKey, kFtSaeExtKey})
+    {
+        Rig& rig = FreshRig();
+        const Rsn psk = MakeRsn(0, kAkmPsk);
+        const Rsn wpa3 = MakeRsn(kRsnCapMfpr | kRsnCapMfpc, akm);
+        WirelessScanRequest req{};
+        std::strcpy(req.ssid_filter, "home");
+        WirelessScanBegin(&rig.wdev, req);
+        for (u32 i = 0; i < kWdevMaxScanResults; ++i)
+            DeliverNamed(&rig.wdev, "home", static_cast<u8>(i), &psk, -30);
+        DeliverNamed(&rig.wdev, "home", 200, &wpa3, -85);
+        EXPECT_TRUE(HasBssid(rig.wdev, 200));
+        EXPECT_FALSE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
+        EXPECT_EQ(rig.assoc_calls, 0u);
     }
 }
 
@@ -530,8 +689,9 @@ void TestScanWaitsForTheWholeScan()
         Rig& rig = FreshRig();
         g_scan_rsn = MakeRsn(0, kAkmPsk);
         g_yields = 0;
-        rig.wdev.ops.Scan = [](WirelessDevice* w, const WirelessScanRequest&) -> core::Result<void>
+        rig.wdev.ops.Scan = [](WirelessDevice* w, const WirelessScanRequest& issued) -> core::Result<void>
         {
+            RememberScan(issued);
             DeliverNamed(w, "first", 1, &g_scan_rsn, -50);
             return {};
         };
@@ -543,7 +703,7 @@ void TestScanWaitsForTheWholeScan()
             if (g_yields == 5u)
                 DeliverNamed(&g_rig.wdev, "second", 2, &g_scan_rsn, -50);
             if (g_yields == 8u && s_completes)
-                EXPECT_TRUE(ScanComplete(&g_rig.wdev));
+                ScanComplete(&g_rig.wdev, g_scan_id);
         };
         time::g_host_tick_step = 1;
         EXPECT_TRUE(MlmeScanAndWait(&rig.wdev, WirelessScanRequest{}, 50).has_value());
@@ -558,6 +718,40 @@ void TestScanWaitsForTheWholeScan()
         else
             EXPECT_TRUE(g_yields > 8u);
     }
+}
+
+// A driver that reports the end of a scan we already gave up on must not end
+// the one that is running now.
+void TestLateCompletionOfAnEarlierScan()
+{
+    Rig& rig = FreshRig();
+    g_scan_rsn = MakeRsn(0, kAkmPsk);
+    rig.wdev.ops.Scan = [](WirelessDevice*, const WirelessScanRequest& issued) -> core::Result<void>
+    {
+        RememberScan(issued);
+        return {};
+    };
+    time::g_host_tick_step = 1;
+    EXPECT_TRUE(MlmeScanAndWait(&rig.wdev, WirelessScanRequest{}, 5).has_value()); // times out
+    static u32 s_first_scan;
+    s_first_scan = g_scan_id;
+    g_yields = 0;
+    g_on_yield = []
+    {
+        ++g_yields;
+        if (g_yields == 1u)
+            ScanComplete(&g_rig.wdev, s_first_scan);
+        if (g_yields == 5u)
+            DeliverNamed(&g_rig.wdev, "home", 1, &g_scan_rsn, -50);
+        if (g_yields == 8u)
+            ScanComplete(&g_rig.wdev, g_scan_id);
+    };
+    EXPECT_TRUE(MlmeScanAndWait(&rig.wdev, WirelessScanRequest{}, 50).has_value());
+    time::g_host_tick_step = 0;
+    time::g_host_ticks = 0;
+    g_on_yield = nullptr;
+    EXPECT_EQ(g_yields, 8u);
+    EXPECT_EQ(rig.wdev.scan_result_count, 1u);
 }
 
 // ---------------------------------------------------------------------------
@@ -641,10 +835,14 @@ int main()
     TestUnusableTwinIsSkipped();
     TestSaePreferredOverPsk();
     TestNoPskFallbackBesideWpa3OnlyAp();
+    TestNoPskFallbackBesideOtherWpa3Akms();
     TestStrongNetworkReplacesWeakest();
     TestStrongerApOfSameNetworkIsJoined();
+    TestStoredEntryIsNotWeakened();
     TestDirectedScanKeepsWantedNetwork();
+    TestDirectedScanKeepsEveryWpa3Akm();
     TestScanWaitsForTheWholeScan();
+    TestLateCompletionOfAnEarlierScan();
     TestNonAsciiNetworkIsJoined();
     TestControlBytesInName();
     return ::duetos_host_test::finish_main("wifi_join_networks");

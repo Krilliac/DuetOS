@@ -476,6 +476,16 @@ void TestGroupKeyMisuseRefused()
     EXPECT_FALSE(WNetifInjectDecrypted(ctx, wire, len).has_value());
     EXPECT_EQ(g_rx_calls, 1u);
 
+    // A key is good for one Key ID, the latest: the ID is not authenticated,
+    // so with two of them a frame would pass once under each.
+    len = ApFrame(cipher, kGtkA, 2u, kBroadcast, kGrpPeer, 12u, wire);
+    EXPECT_TRUE(WNetifInjectDecrypted(ctx, wire, len).has_value());
+    EXPECT_EQ(g_rx_calls, 2u);
+    wire[kWNetif80211Hdr + 3u] = static_cast<u8>((wire[kWNetif80211Hdr + 3u] & 0x3Fu) | (1u << 6));
+    EXPECT_FALSE(WNetifInjectDecrypted(ctx, wire, len).has_value());
+    EXPECT_EQ(g_rx_calls, 2u);
+    g_rx_calls = 1;
+
     // Key ID 0 is the pairwise key's, 4 does not exist.
     EXPECT_FALSE(InstallGtk(ctx, 0u, kGtkB, cipher, kZeroRsc));
     EXPECT_FALSE(InstallGtk(ctx, 4u, kGtkB, cipher, kZeroRsc));
