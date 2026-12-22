@@ -61,6 +61,7 @@ bool g_force_full_pending = false;
 int g_restore_without_force = 0;
 std::vector<std::string> g_drawn;
 std::string g_console;
+std::string g_console_shown; // the console text the last compose put on the screen
 std::string g_serial;
 SecureScreenPainter g_painter{};
 // The sign-in gate: up, or coming up while the prompt waits for the read with
@@ -72,6 +73,9 @@ int g_prompts_run = 0;
 // Sampled each time the prompt asks for the next key.
 std::vector<bool> g_secure_at_read;
 std::vector<std::string> g_mask_at_read; // what a compose would have painted in the field
+std::vector<std::string> g_shown_at_read; // text mode: what is on the screen
+int g_read_under_lock = 0;                // the reader would sleep with the compositor lock held
+int g_lock_twice = 0;                     // the lock does not nest: a deadlock in the kernel
 
 bool Drew(const char* text)
 {
@@ -99,6 +103,10 @@ void ResetDoubles()
     g_restore_without_force = 0;
     g_drawn.clear();
     g_console.clear();
+    g_console_shown.clear();
+    g_shown_at_read.clear();
+    g_read_under_lock = 0;
+    g_lock_twice = 0;
     g_serial.clear();
     g_painter = SecureScreenPainter{};
     g_secure_at_read.clear();
@@ -126,6 +134,8 @@ KeyEvent Ps2KeyboardReadEvent()
     // What another task's DesktopCompose would paint right now: while a
     // secure screen is up it repaints through the registered painter.
     g_secure_at_read.push_back(g_painter.paint != nullptr);
+    g_shown_at_read.push_back(g_console_shown);
+    g_read_under_lock += g_lock_depth != 0 ? 1 : 0;
     std::string field;
     if (g_painter.paint != nullptr)
     {
@@ -215,6 +225,7 @@ void FramebufferDrawString(u32, u32, const char* text, u32, u32)
 }
 void CompositorLock()
 {
+    g_lock_twice += g_lock_depth != 0 ? 1 : 0;
     ++g_lock_depth;
 }
 void CompositorUnlock()
@@ -226,6 +237,9 @@ void CursorShow() {}
 void DesktopCompose(u32, const char*)
 {
     ++g_desktop_composes;
+    if (g_lock_depth == 0)
+        ++g_paint_outside_lock;
+    g_console_shown = g_console;
     if (!g_force_full_pending)
         ++g_restore_without_force;
     g_force_full_pending = false;
@@ -239,6 +253,11 @@ void ConsoleWrite(const char* s)
 {
     g_console += s;
 }
+void ConsoleWriteScreen(const char* s)
+{
+    g_console += s;
+}
+void ConsoleSelectShell() {}
 } // namespace duetos::drivers::video
 
 namespace duetos::security
@@ -288,6 +307,7 @@ namespace
 bool g_prompt_saw_remote = false;
 
 #include "lg_bsp_pw_buf_size.inc"
+#include "lg_bsp_text_paint.inc"
 #include "lg_bsp_gui_prompt_view.inc"
 #include "lg_bsp_paint_gui_prompt.inc"
 #include "lg_bsp_paint_gui_prompt_thunk.inc"
@@ -599,6 +619,37 @@ void TestCliPromptSakRestarts()
     EXPECT_TRUE(g_painter.paint == nullptr); // no screen takeover in TTY mode
 }
 
+// sv6-1: the console is only a grid of characters until something composes it.
+// Whoever is asked, and for what, is on the screen before a key is read, and
+// so is everything that follows from a key before the next one.
+void TestCliPromptIsOnTheScreen()
+{
+    ResetDoubles();
+    Type("ab");
+    g_keys.push_back(Press(kKeySecureAttention));
+    Type("c");
+    g_keys.push_back(Press(kKeyEnter));
+    char pw[64] = {};
+    EXPECT_TRUE(DefaultPromptCli("FILE WRITE", "PID 7 EVIL.EXE", pw, sizeof(pw)));
+    EXPECT_EQ(g_shown_at_read.size(), std::size_t{5});
+    if (g_shown_at_read.size() == 5)
+    {
+        const auto ends = [](const std::string& s, const std::string& tail)
+        { return s.size() >= tail.size() && s.substr(s.size() - tail.size()) == tail; };
+        EXPECT_TRUE(g_shown_at_read[0].find("requested from PID 7 EVIL.EXE") != std::string::npos);
+        EXPECT_TRUE(ends(g_shown_at_read[0], "password required for FILE WRITE (esc to cancel): "));
+        EXPECT_TRUE(ends(g_shown_at_read[1], "cancel): *"));
+        EXPECT_TRUE(ends(g_shown_at_read[2], "cancel): **"));
+        EXPECT_TRUE(g_shown_at_read[3].find("[sak] secure attention") != std::string::npos);
+        EXPECT_TRUE(ends(g_shown_at_read[3], "cancel): "));
+        EXPECT_TRUE(ends(g_shown_at_read[4], "cancel): *"));
+    }
+    EXPECT_EQ(g_read_under_lock, 0);
+    EXPECT_EQ(g_lock_twice, 0);
+    EXPECT_EQ(g_lock_depth, 0);
+    EXPECT_EQ(g_paint_outside_lock, 0);
+}
+
 // sv4-2: the gate comes up (idle lock, a logout on another line) while the
 // prompt reads the keyboard. What is typed from then on is for the gate, which
 // is what the user sees: the prompt ends as cancelled and hands the key back.
@@ -714,5 +765,6 @@ int main()
     TestSecurePromptFromMenuIgnoresNonLocalKeys();
     TestSecurePromptPolicy();
     TestCliPromptSakRestarts();
+    TestCliPromptIsOnTheScreen();
     return ::duetos_host_test::finish_main("lg_broker_sak_prompt");
 }

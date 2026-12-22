@@ -9675,6 +9675,7 @@ host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void PaintGuiProm
 host_kernel_function_optional(lg_broker_sak_prompt security/broker.cpp "bool PromptYieldsToGate" lg_bsp_yields_to_gate)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool DefaultPromptGui" lg_bsp_default_prompt_gui)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool DefaultPromptCli" lg_bsp_default_prompt_cli)
+host_kernel_function_optional(lg_broker_sak_prompt security/secure_attention.cpp "void TextConsolePaint" lg_bsp_text_paint)
 # sv4-2: no prompt under the sign-in gate, and a gate that comes up ends one.
 fuvm_extract_span(lg_broker_sak_prompt security/broker.cpp "constexpr u32 kDeferredReasonMax" "DeferredSlot g_deferred{};" lg_bsp_deferred)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void ZeroBuf" lg_bsp_zero_buf)
@@ -12295,6 +12296,29 @@ host_kernel_function(login_text_mode_gate security/login.cpp "LoginMode GateMode
 host_kernel_function(login_text_mode_gate security/login.cpp "void ReopenGateIn" ltm_reopen_in)
 host_kernel_function(login_text_mode_gate security/login.cpp "void LoginLock" ltm_login_lock)
 host_kernel_function(login_text_mode_gate security/login.cpp "void LoginReopenGate" ltm_reopen)
+# What is on the screen in text mode, from the kernel's own console and its branch of DesktopCompose: the elevation
+# prompt and the Ctrl+Alt+Del notice before anyone has to answer them.
+add_host_test(text_mode_console)
+target_compile_definitions(test_text_mode_console PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(test_text_mode_console PRIVATE -Wno-unused-function)
+target_sources(
+    test_text_mode_console
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_capture.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp"
+)
+target_link_libraries(test_text_mode_console PRIVATE Threads::Threads)
+host_kernel_function(text_mode_console drivers/video/widget.cpp "void SetDisplayMode" tmc_set_display_mode)
+fuvm_extract_span(text_mode_console drivers/video/widget.cpp
+    "    if (g_display_mode == DisplayMode::Tty)" "        return;\n    }" tmc_compose)
+host_kernel_function_optional(text_mode_console security/secure_attention.cpp "void TextConsolePaint" tmc_text_paint)
+fuvm_extract_span(text_mode_console security/secure_attention.cpp
+    "    // take over. Say so, and run a waiting request's prompt right here.\n"
+    "        return SakResult::Returned;\n    }" tmc_sak_notice)
+host_kernel_function(text_mode_console security/broker.cpp "bool PromptYieldsToGate" tmc_yields_to_gate)
+host_kernel_function(text_mode_console security/broker.cpp "bool DefaultPromptCli" tmc_prompt_cli)
+host_kernel_function(text_mode_console security/broker.cpp "bool RunPrompt" tmc_run_prompt)
 # The same ink rule for the Quick Launcher's selected row on the flat themes.
 add_host_test(quick_launcher_row_ink)
 fuvm_extract_span(quick_launcher_row_ink drivers/video/quick_launcher.cpp
