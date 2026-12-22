@@ -5,7 +5,8 @@
 // (console.cpp, console_mux.cpp, console_capture.cpp), SetDisplayMode and the
 // text-mode branch of DesktopCompose (widget.cpp), the elevation prompt from
 // RunPrompt down (broker.cpp) and the Ctrl+Alt+Del notice
-// (secure_attention.cpp), and the shell's `console` command. The keyboard is a script that records the screen
+// (secure_attention.cpp), the shell's `console` command and ThemeApplyToAll
+// (theme.cpp). The keyboard is a script that records the screen
 // each time the kernel waits for a key; the framebuffer is a grid of
 // characters with a shadow frame.
 #include "host_test_helper.h"
@@ -13,11 +14,16 @@
 #include "arch/x86_64/serial.h"
 #include "crypto/wipe.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/video/calendar.h"
 #include "drivers/video/console.h"
 #include "drivers/video/console_mux.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/menu.h"
+#include "drivers/video/netpanel.h"
+#include "drivers/video/taskbar.h"
 #include "drivers/video/theme.h"
+#include "drivers/video/tray_flyout.h"
 #include "drivers/video/widget.h"
 #include "security/broker.h"
 #include "security/login.h"
@@ -47,6 +53,10 @@ int g_wrong_lock = 0; // taken twice, a compose without it, or a sleep with it
 
 std::deque<KeyEvent> g_keys;
 std::vector<std::string> g_screen_at_read;
+
+u32 g_console_ink = 0;   // the last character drawn
+u32 g_console_paper = 0; // and what it stands on
+duetos::drivers::video::Theme g_theme{};
 
 std::string& Target()
 {
@@ -122,8 +132,10 @@ void FramebufferFillRect(u32 x, u32 y, u32 w, u32 h, u32)
         }
     }
 }
-void FramebufferDrawChar(u32 x, u32 y, char ch, u32, u32)
+void FramebufferDrawChar(u32 x, u32 y, char ch, u32 fg, u32 bg)
 {
+    g_console_ink = fg;
+    g_console_paper = bg;
     if (x / 8 < kCols && y / 8 < kRows)
     {
         Target()[(y / 8) * kCols + x / 8] = ch;
@@ -156,8 +168,7 @@ void CompositorUnlock()
 }
 const Theme& ThemeCurrent()
 {
-    static const Theme theme{};
-    return theme;
+    return g_theme;
 }
 namespace
 {
@@ -168,6 +179,35 @@ DisplayMode GetDisplayMode()
     return g_display_mode;
 }
 #include "tmc_set_display_mode.inc"
+void ShellStyleResetForTheme(ThemeId) noexcept {}
+bool WindowIsAlive(WindowHandle)
+{
+    return false;
+}
+void WindowSetColours(WindowHandle, u32, u32, u32, u32) {}
+void WidgetRethemeAll(u32, u32, u32, u32) {}
+void TaskbarSetColours(u32, u32, u32, u32, u32) {}
+void CursorSetDesktopBackground(u32) {}
+void CursorSetColours(u32, u32) {}
+void FramebufferDropSnapshot() {}
+void MenuSetColours(u32, u32, u32, u32) {}
+void CalendarSetColours(u32, u32, u32, u32) {}
+void NetPanelSetColours(u32, u32, u32, u32, u32) {}
+void TrayFlyoutSetColours(u32, u32, u32, u32, u32, u32) {}
+ThemeId ThemeCurrentId()
+{
+    return ThemeId::Classic;
+}
+namespace
+{
+ThemeId g_current = ThemeId::Classic;
+ThemeId g_shell_style_theme = ThemeId::Classic;
+struct
+{
+    WindowHandle h[static_cast<u32>(ThemeRole::kCount)];
+} g_role_window{};
+} // namespace
+#include "tmc_theme_apply.inc"
 void DesktopCompose(u32, const char*)
 {
     g_wrong_lock += g_lock_depth != 1 ? 1 : 0;
@@ -384,6 +424,38 @@ void TestHidingTheConsoleKeepsTextMode()
     EXPECT_TRUE(Shows(g_screen, "console"));
 }
 
+// Ctrl+Alt+Y, Ctrl+Alt+1..9 and `theme`, used in text mode: the console keeps
+// the look text mode has when it is entered. On the desktop it is the theme's.
+void TestAThemeChangeKeepsTextModeColours()
+{
+    struct Colours
+    {
+        u32 fg;
+        u32 bg;
+        u32 ink; // in text mode
+    };
+    for (const Colours& c : {Colours{0x000F172A, 0x00F1F5F9, 0x00E8EDF2}, Colours{0x00FFA830, 0x00100800, 0x00FFA830}})
+    {
+        EnterTextMode();
+        video::ConsoleWrite("X");
+        g_theme.console_fg = c.fg;
+        g_theme.console_bg = c.bg;
+        video::CompositorLock();
+        video::ThemeApplyToAll();
+        video::DesktopCompose(0, nullptr);
+        video::CompositorUnlock();
+        EXPECT_EQ(g_console_ink, c.ink);
+        EXPECT_EQ(g_console_paper, 0u);
+
+        video::SetDisplayMode(video::DisplayMode::Desktop);
+        video::ConsoleSetPaintEnabled(true);
+        video::ThemeApplyToAll();
+        video::ConsoleRedraw();
+        EXPECT_EQ(g_console_ink, c.fg);
+        EXPECT_EQ(g_console_paper, c.bg);
+    }
+}
+
 } // namespace
 
 int main()
@@ -392,5 +464,6 @@ int main()
     TestThePromptIsSeen();
     TestTheSecureAttentionNoticeIsSeen();
     TestHidingTheConsoleKeepsTextMode();
+    TestAThemeChangeKeepsTextModeColours();
     return ::duetos_host_test::finish_main("text_mode_console");
 }

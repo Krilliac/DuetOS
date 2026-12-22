@@ -270,8 +270,8 @@ struct Fake
     bool stdin_owner = false;
     std::string stdin_line;
     bool console_tty = false;
-    u32 active = 1;              // WindowActive
-    u32 gone = ~u32{0};          // a window that has closed
+    u32 active = 1;     // WindowActive
+    u32 gone = ~u32{0}; // a window that has closed
 
     std::string toast;
     u32 toast_ttl = 0;
