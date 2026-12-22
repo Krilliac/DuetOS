@@ -127,12 +127,16 @@ and [Capabilities](../security/Capabilities.md).
 
 ### What still doesn't work?
 
-- Cross-process COM/RPC
+- DCOM, cross-process apartments and OBJREF marshalling
 - Real file pickers (`IFileOpenDialog::Show` returns `S_FALSE`)
-- GPU-accelerated rendering (D3D and Vulkan run on the CPU)
-- GDI outline fonts, common controls (ListView, TreeView, Toolbar,
-  Rebar)
-- Scroll-bar calls on PE32 (`user32_32` has no `SetScrollInfo`)
+- Geometry, hull, domain and compute shaders, D3D9 shaders, and
+  GPU-executed rendering (D3D11/D3D12 vertex and pixel shaders run in a
+  software VM)
+- Common controls (ListView, TreeView, Toolbar, Rebar), selecting an
+  outline font face, multi-threaded message queues
+- Menus and scroll-bar calls in 32-bit programs
+- Winsock: `getaddrinfo` returns IPv4 addresses only, and `WSAIoctl`
+  always fails
 
 Per-export status is in
 [Win32 Surface Status](../reference/Win32-Surface-Status.md).

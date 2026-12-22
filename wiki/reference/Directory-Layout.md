@@ -25,7 +25,7 @@ userland/
   shell/              command shell — planned
   tools/              native userland utilities — planned
   apps/               sample/test apps (native + PE)
-  libs/               userland Win32 DLLs (counts: Project Statistics in wiki/Home.md)
+  libs/               userland Win32 DLLs (counts: Project Statistics in wiki/Home.md; preload set: kPreloadTable in kernel/proc/spawn.cpp)
 third_party/          vendored dependencies (compiler-rt fragments, zlib, etc.)
 tools/
   build/              build helpers, image builders, initrd packer
@@ -102,7 +102,8 @@ win32/                flat-stubs page (legacy fallback), Win32 syscall handlers
 
 ## Userland DLLs (`userland/libs/`)
 
-DLL counts are in Project Statistics in [Home](../Home.md). See
+DLL counts are in Project Statistics in [Home](../Home.md); the preload
+set is `kPreloadTable` in `kernel/proc/spawn.cpp`. See
 [Win32 DLLs](../subsystems/Win32-DLLs.md) for the per-DLL list and
 [Win32-Surface-Status](Win32-Surface-Status.md) for the live
 implementation-status drilldown.

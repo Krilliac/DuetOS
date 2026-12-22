@@ -1135,8 +1135,7 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
 [PE Resources](../subsystems/PE-Resources.md), and
 [Win32 Surface Status](Win32-Surface-Status.md).)
 
-- **C++ EH & PE TLS residuals:** non-trivial copy-constructor catch objects
-  and `ESTypeList` in `__CxxFrameHandler3/4`; `DLL_THREAD_DETACH` /
+- **PE TLS residuals:** `DLL_THREAD_DETACH` /
   `DLL_PROCESS_DETACH` PE TLS callbacks. (unverified 2026-12-19: needs a run/hardware; backlog: `win32-subsystem:tls-backfill-race`)
 - **.NET spike (DEFERRED by owner, 2026-07-29):** see
   [.NET / CLR hosting](#net--clr-hosting--deferred-owner-acknowledged-2026-07-29).

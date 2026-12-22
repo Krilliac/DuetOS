@@ -61,8 +61,6 @@ When a slice ADDS a new DLL or new method:
   3 test fixtures (`comtest`, `customdll`, `customdll2`), and 67 PE64
   production DLLs (`ws2_32` is one of them: its name only happens to
   end `_32`).
-- **Approximate exports:** ~1100 across all shipping DLLs (as of 2026-05-26)
-- **Source LOC across `userland/libs/`:** ~40 000 (as of 2026-05-26)
 - **Live STUB / GAP markers** in user-mode + win32 subsystem: generated
   below from `git grep -nE "// (STUB|GAP):" -- userland/libs/ kernel/subsystems/win32/`
   by `tools/build/gen-wiki-auto.py`. Never hand-edit the number;
@@ -114,35 +112,32 @@ authoritative list.
 ### Pinned-offset convention (subsystem-NOOPs follow-on, 2026-05-11)
 
 The wiki auto-generator (`tools/build/gen-wiki-auto.py`)
-classifies each `thunks_table.inc` row by the kOff* it routes to.
-A row routed to one of the four generic NOOP sinks
-(`kOffReturnZero`, `kOffReturnOne`, `kOffCritSecNop`,
-`kOffGetProcessHeap`) shows up as **NOOP** in the per-DLL tables
-below. A row routed to any other named offset shows up as
-**REAL** — even when the offset's bytecode is the same `xor
-eax,eax; ret`.
+labels each `thunks_table.inc` row from the kOff* offset it routes
+to and, for STUB offsets only, from the DLL's
+`__declspec(dllexport)` names. The label does not say that the
+function works:
 
-The distinction is deliberate. A generic NOOP sink is the
-"haven't decided yet" landing pad. A named offset like
-`kOffPinReturn0`, `kOffPinReturn1`, `kOffPinVoidNop`,
-`kOffPinFiberZero`, `kOffPinFiberVoid`, `kOffPinBadPtrSafe`, or
-`kOffPinLcidEnUs` (declared in `kernel/subsystems/win32/thunks.cpp`,
-implemented as one of those three machine-code patterns in
-`thunks_bytecode.inc`) pins the v0 contract a reviewer
-accepted: "yes, the documented Windows behaviour for this
-import in our v0 environment is exactly this constant return."
+- **NOOP** means one of three offsets: `kOffReturnZero`,
+  `kOffReturnOne`, `kOffCritSecNop`.
+- **STUB** means `kOffMissLogger`, a `*Stub` or a `*NotImpl*`
+  offset. **DLL** means such a row whose name the DLL exports with
+  `__declspec(dllexport)`. The generator does not read `/export:`
+  aliases or `.def` files, so the `ntdll` STUB rows are names that
+  `ntdll.dll` does export as aliases.
+- **REAL** means every other offset. That includes constant returns
+  such as `kOffPinReturn0`, `kOffPinReturn1` and
+  `kOffReturnMinus1`.
 
-The pinned-offset retirement landed 414 previously-flagged
-NOOP rows into the REAL classification without changing
-runtime behaviour. The remaining handful of NOOP rows below
-are genuinely unfilled — they're the ones the next slice
-should grow real implementations for.
+A DLL export wins over its thunk row, so the row's offset matters
+only for a name the DLL does not export. When such a row routes to a
+constant, the program gets the constant and nothing else happens:
+out-parameters stay unwritten and no last error is set.
 
 ---
 
 ## 1. Foundation DLLs
 
-### ntdll.dll  (~6 480 LOC, ~600 exports)
+### ntdll.dll
 
 > **Status:** real backing for every primitive the Win32 NT layer
 > calls, plus a wide layer of `NtReturnNotImpl` aliases for the
@@ -181,7 +176,7 @@ calls have backing.
 - `RtlNtStatusToDosError`, `RtlInitUnicodeString`,
   `RtlEnterCriticalSection`, `RtlLeaveCriticalSection`,
   `RtlInitializeCriticalSection`,
-  `RtlGetVersion`, `RtlGetCurrentDirectory_U`
+  `RtlGetVersion`
 - `NtWriteFile` / `ZwWriteFile` accept zero- or sign-extended stdout (`-11`) and stderr
   (`-12`) handles. Both use `SYS_WRITE` on fd 1. Success, including a zero-length
   write, returns `STATUS_SUCCESS` and fills the optional `IO_STATUS_BLOCK` with
@@ -207,6 +202,15 @@ calls have backing.
   `NtAdjustGroupsToken` fail with `STATUS_NOT_IMPLEMENTED` (STUB) instead
   of reporting a token reduction they never made
   (`tests/host/test_w3s_e1_ntdll_access_check.c`).
+
+**MISSING:** `RtlGetCurrentDirectory_U`.
+
+**GAP:** `NtCreateEvent` and `NtCreateMutant` drop `ObjectAttributes`,
+so `NtOpenEvent` / `NtOpenMutant` of that name fail. `NtSetEvent`,
+`NtResetEvent` and `NtReleaseMutant` always report a previous state
+of 0. The x64 `NtAllocateVirtualMemory` does not write the
+page-rounded size back, and x64 free and protect write back neither
+base nor size.
 
 **Export routing:** The build script still aliases some NT entry points to
 `NtReturnNotImpl`. For create, open, read, write, device control, query
@@ -340,7 +344,7 @@ syscall routing shows up immediately.
 | `ZwYieldExecution` | REAL | `kOffPinVoidNop` |
 <!-- AUTO:thunks-by-dll END -->
 
-### kernel32.dll  (~5 080 LOC, ~320 exports)
+### kernel32.dll
 
 > **Status:** the most mature Win32 DLL. Thread / process /
 > file-handle / memory / timer / synchronization paths are real
@@ -371,10 +375,9 @@ syscall routing shows up immediately.
   `SetFilePointer{,Ex}`, `GetFileSize{,Ex}`, `GetFileAttributes{A,W}`,
   `CloseHandle`, `FindFirstFileA/W`, `FindNextFileA/W`, `FindClose`,
   `GetCurrentDirectoryA/W`, `SetCurrentDirectoryA/W`,
-  `GetFullPathNameA/W`, `GetDiskFreeSpaceA/W`,
-  `GetVolumeInformationA/W`,
-  `DeleteFileW`, `MoveFileExW`, `CopyFileW`,
-  `CreateDirectoryW`, `RemoveDirectoryW`, `GetTempPathW`,
+  `GetFullPathNameA/W`,
+  `DeleteFileW`, `MoveFileExW`,
+  `CreateDirectoryW`, `GetTempPathW`,
   `GetSystemDirectoryA/W`, `GetWindowsDirectoryW`
 - Process: `GetCurrentProcess`, `GetCurrentProcessId`,
   `GetCurrentThread`, `GetCurrentThreadId`, `ExitProcess`, `ExitThread`,
@@ -429,13 +432,17 @@ syscall routing shows up immediately.
   and shared `SleepConditionVariableSRW` wake) and hosted
   ASan+UBSan+TSan stress tests in
   `tests/host/test_win32_srw_and_xinput.cpp`. Named
-  Create with the same name returns the existing handle;
-  Open* succeeds for names registered in this process and
-  fails (NULL) otherwise. Cross-process named-namespace is
-  T6-04 follow-on.
+  objects live in one kernel table. Unprefixed and `Local\`
+  names are shared inside the caller's spawn-tree resource domain;
+  `Global\` names need `kCapDebug`; creating an initially owned
+  mutex needs `kCapSpawnThread`. Create with an existing name
+  returns that object. GAP: it does not set
+  `ERROR_ALREADY_EXISTS`.
 - TLS: `TlsAlloc`, `TlsFree`, `TlsGetValue`, `TlsSetValue`
 - Memory: `VirtualAlloc`, `VirtualFree`, `VirtualProtect`,
-  `VirtualQuery`, `HeapCreate`, `HeapDestroy`, `HeapAlloc`,
+  `HeapCreate`, `HeapDestroy`, `HeapAlloc` (x64 `HeapCreate`
+  GAP: a private heap does not grow; at most 16 heaps of 1 MiB
+  each per process; planned: a user-mode heap),
   <!-- 2026-07-28 -->
   **`VirtualProtect` covers every mapped user page**, not only
   `VirtualAlloc` regions. Until 2026-07-28 it resolved solely through
@@ -460,12 +467,13 @@ syscall routing shows up immediately.
   `STATUS_ACCESS_VIOLATION`, not only a write. Policy table:
   `kernel/subsystems/win32/win32_page_prot.h` (host test
   `win32_page_prot`); smoke: `guard_smoke` read-guard / noaccess cases
-  in the `ring3` profile. `VirtualQuery` reports such a page as
-  `MEM_COMMIT` + `PAGE_NOACCESS`.
+  in the `ring3` profile. `NtQueryVirtualMemory` and the 32-bit
+  `VirtualQuery` report such a page as `MEM_COMMIT` +
+  `PAGE_NOACCESS`.
   GAP: a kernel-mode access (a syscall reading or writing a buffer
   inside an armed guard page) fails the syscall without consuming the
   guard or raising `STATUS_GUARD_PAGE_VIOLATION`; Windows' probe clears
-  the guard. GAP: `VirtualQuery` reports an armed guard page as
+  the guard. GAP: the query reports an armed guard page as
   `PAGE_NOACCESS`, not `<base> | PAGE_GUARD`. GAP: the untracked
   cross-process `NtAllocateVirtualMemory` / `NtProtectVirtualMemory`
   path in `syscall.cpp` still maps `PAGE_NOACCESS` user-readable.
@@ -495,7 +503,8 @@ syscall routing shows up immediately.
   `fResume` succeeds with `ERROR_NOT_SUPPORTED` (no S3 wake). GAP:
   a wall-clock change does not move an armed absolute timer;
   `KiUserApcDispatcher` push delivery of kernel-queued APCs is a
-  separate surface. `CreateWaitableTimerExW` still NOOP.
+  separate surface. `CreateWaitableTimerExW` is REAL;
+  `dwDesiredAccess` is ignored.
 - Module: `LoadLibraryA/W`, `LoadLibraryExW`, `FreeLibrary`,
   `GetProcAddress`, `GetModuleHandleA/W`,
   `GetModuleFileNameA/W`, `GetModuleHandleExA/W`
@@ -577,10 +586,10 @@ syscall routing shows up immediately.
   authored on a Windows volume round-trips unchanged).
 - `FileTimeToLocalFileTime` subtracts the active zone bias and
   `LocalFileTimeToFileTime` adds it back.
-- `SystemTimeToTzSpecificLocalTime` applies `Bias + StandardBias`
-  exactly, over the caller's `TIME_ZONE_INFORMATION` or the active
-  one (GAP: DST transition rules are not evaluated, so the result
-  is always the zone's *standard* time).
+- `SystemTimeToTzSpecificLocalTime` converts with the caller's
+  `TIME_ZONE_INFORMATION` or the active one. DST transition rules
+  of the supplied zone are applied; the active zone is fixed
+  UTC.
 - `CompareStringOrdinal` — code-unit comparison with invariant
   upper-case folding. Ordinal is exactly the contract, so this one
   carries no collation caveat.
@@ -654,8 +663,10 @@ syscall routing shows up immediately.
   `STATUS_INVALID_PARAMETER`, a missing file `STATUS_OBJECT_NAME_NOT_FOUND`).
   `GetFileInformationByHandle` fills the size words from `SYS_FILE_FSTAT` and
   reports size zero if that query fails.
-- `GetCurrentDirectoryW` reports the fixed `X:\` root. `GetFullPathNameA/W` retain
-  drive-qualified input and expand unqualified paths on drive `X:`. A size probe includes
+- `GetCurrentDirectoryW` reports the directory last set (initially the `X:\`
+  root). `GetFullPathNameA/W` retain drive-qualified input and put `X:` or `X:\`
+  in front of anything else. GAP: they ignore the current directory and do not
+  collapse `.` or `..`. A size probe includes
   the terminator. Success returns the length excluding it and sets optional
   `lpFilePart` to the final component, or NULL when there is none. Relative file
   lookups such as `./name` resolve under `/disk/0`. Runtime DLL loading
@@ -680,19 +691,24 @@ syscall routing shows up immediately.
   into a trailing unquarantined free block) within the 80 MiB default heap cap
   (`kWin32MaxDefaultHeapPages = 20480`).
 
-- `GetFileInformationByHandleEx` — `FileStandardInfo` (sizes from
-  the real `GetFileSizeEx`), `FileBasicInfo`, and
-  `FileAttributeTagInfo` (`ReparseTag = 0`). Every other
+- `GetFileInformationByHandleEx` — nine classes: `FileBasicInfo`,
+  `FileStandardInfo` (sizes from the real `GetFileSizeEx`),
+  `FileNameInfo`, `FileStreamInfo`, `FileCompressionInfo`,
+  `FileAttributeTagInfo` (`ReparseTag = 0`), `FileStorageInfo`,
+  `FileAlignmentInfo` and `FileIdInfo`. Every other
   `FILE_INFO_BY_HANDLE_CLASS` fails with
   `ERROR_INVALID_PARAMETER` rather than returning zeroes a caller
-  would consume as data.
+  would consume as data. GAP: `FileBasicInfo` and
+  `FileAttributeTagInfo` always report `FILE_ATTRIBUTE_NORMAL`.
 - `SetFileInformationByHandle` — REAL for `FileAllocationInfo (5)` and
   `FileEndOfFileInfo (6)` via `SYS_FILE_TRUNCATE (232)` (with null,
   buffer-size, negative-length, and handle validation; forwarded from
-  `kernelbase.def`). Unbacked classes (`0..22` other than `5`/`6`,
-  such as set-times, rename-by-handle, and delete-on-close) return
-  FALSE + `ERROR_NOT_SUPPORTED` (`// GAP:`); unknown classes return
-  `ERROR_INVALID_PARAMETER`.
+  `kernelbase.def`). `FileBasicInfo` applies the timestamps only (GAP:
+  `FileAttributes` is ignored and the call still succeeds).
+  `FileDispositionInfo` / `FileDispositionInfoEx` succeed as a no-op when the
+  delete flag is clear and return `ERROR_NOT_SUPPORTED` when it is set.
+  Other classes `0..22` return FALSE + `ERROR_NOT_SUPPORTED`; unknown classes
+  return `ERROR_INVALID_PARAMETER`.
 - `ConvertFiberToThread` / `IsThreadAFiber` — REAL. `IsThreadAFiber`
   reflects live per-thread fiber state, and `ConvertFiberToThread`
   reverts the active fiber via `SYS_FIBER_DELETE (~0ULL)`
@@ -703,9 +719,10 @@ syscall routing shows up immediately.
 **STUB / GAP:**
 - `HeapSetInformation` — GAP. Both documented classes
   (`HeapCompatibilityInformation`,
-  `HeapEnableTerminationOnCorruption`) are accepted and recorded
-  nowhere; the heap has neither an LFH tier nor block-header
-  corruption detection. Unknown classes are refused.
+  `HeapEnableTerminationOnCorruption`) are stored and returned by
+  `HeapQueryInformation`, but change no heap behaviour: the heap has
+  neither an LFH tier nor block-header corruption detection. Unknown
+  classes are refused.
 - `GetProductInfo` — GAP. DuetOS has no edition concept; reports
   `PRODUCT_PROFESSIONAL`, consistent with the version
   `GetVersionExW` already reports.
@@ -717,21 +734,12 @@ syscall routing shows up immediately.
   `SuiteMask` (`VER_AND`/`VER_OR`), and `ProductType`; fails with
   `ERROR_OLD_WIN_VERSION` (`1150`) or `ERROR_INVALID_PARAMETER` (`87`).
   Verified by `tests/host/test_win32_verify_version.cpp`.
-- Deliberately **not** provided (absent is more honest than
-  present): `ResolveDelayLoadedAPI` / `DelayLoadFailureHook` —
-  resolution needs `GetProcAddress`, which lives only in the
-  kernel thunk page and is not linkable from `kernel32.dll`; a
-  version that loaded the library but could not bind the export
-  would hand back a bogus pointer and crash at the call site.
-  This costs nothing in practice: the PE loader binds
+- `ResolveDelayLoadedAPI` and `DelayLoadFailureHook` are not
+  exported. This costs nothing in practice: the PE loader binds
   `IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT` eagerly at load
   ([`PE-Loader.md`](../subsystems/PE-Loader.md#delay-load-imports)),
   so an image's own `__delayLoadHelper2` — the only caller these
   two entry points have — never runs.
-  `RtlUnwind` — the real unwinder is `ntdll!RtlUnwindEx`;
-  `kernel32.dll` links `/nodefaultlib` with no import table, so it
-  cannot forward, and a kernel32-local copy would be a second
-  divergent unwinder.
 - File: `LockFile`, `UnlockFile`, `LockFileEx`, `UnlockFileEx`
   return success without locking (no FS write contention in v0)
 - Process: `CreateProcessA/W` extracts a bounded quoted or unquoted executable
@@ -740,9 +748,10 @@ syscall routing shows up immediately.
   a bounded command line (384-byte buffer). Boot-time
   `peexec_args` uses a 256-byte argument buffer. In `proc_env.cpp` the child gets
   narrow and wide command lines and null-terminated argument vectors, up to 24
-  arguments subject to proc-env page space. Caller-supplied environment, current
-  directory and creation flags remain gaps. `STARTUPINFO` is
-  otherwise mostly ignored. `CreateProcessAsUserW` always fails (no token
+  arguments subject to proc-env page space. Current directory,
+  `CREATE_SUSPENDED` and `STARTF_USESTDHANDLES` redirection work.
+  GAP: `lpEnvironment`, the other creation flags and the rest of
+  `STARTUPINFO` are ignored. `CreateProcessAsUserW` always fails (no token
   impersonation).
 - IPC: anonymous pipes (`CreatePipe`) + named pipes
   (`CreateNamedPipeA/W`, `CreateFileA/W` against `\\.\pipe\NAME`,
@@ -769,13 +778,40 @@ syscall routing shows up immediately.
   accounting (class 8; I/O fields are currently zero). Handles carry a
   generation, and closing the last user handle does not sever live
   membership. Named Jobs, security attributes, `OpenJobObject`,
-  `SetInformationJobObject`, limits/kill-on-close, and nested Jobs remain
-  GAP. Child termination, 33-cycle member-slot reuse, and inherited
+  limits/kill-on-close, and nested Jobs remain GAP.
+  `SetInformationJobObject` is a STUB that returns TRUE and does nothing,
+  so `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` is not enforced. Child termination, 33-cycle member-slot reuse, and inherited
   child/grandchild membership still require the dedicated QEMU runtime
   profile in `userland/apps/jobobj_smoke/JOB_RUNTIME_QEMU_TODO.md`.
 - Fiber API (`CreateFiber`, `SwitchToFiber`, `DeleteFiber`)
-  is GAP: switches but no per-fiber FLS
+  — REAL, with 32 FLS slots per fiber.
 - Profiling (`QueryProcessCycleTime`, etc.) — STUB
+- `GetDiskFreeSpaceA/W` and `GetVolumeInformationA/W` — STUB: they
+  return fixed sizes, label, serial and file-system name; the volume
+  is not queried.
+- `CopyFileA/W/ExW` and `RemoveDirectoryA/W` — STUB: they do nothing,
+  return FALSE and set no last error. The 32-bit `kernel32.dll`
+  does not export them, so a 32-bit program that calls one exits.
+- x64 `VirtualQuery` — STUB: every address, NULL and freed memory
+  included, reads as one committed, private, read/write 4 KiB page.
+- x64 `MultiByteToWideChar` / `WideCharToMultiByte` — GAP: the code
+  page and flags are ignored and each unit is widened or cut to its
+  low byte, so UTF-8 comes out wrong. A short buffer returns a
+  truncated count instead of failing with
+  `ERROR_INSUFFICIENT_BUFFER`.
+- `CreateThread` and the CRT thread starts ignore
+  `CREATE_SUSPENDED`: the thread runs at once.
+- `GetModuleFileNameA/W` ignore `hModule` and return the EXE path.
+- x64 `GetSystemInfo` reports 1 processor (the 32-bit one reports 4).
+  `GetVersionExA/W` leave `szCSDVersion` and the `EX` fields unwritten.
+  `GetVersion` returns `0x4A6100AA`, whose major byte is 170, not 10.
+- x64 names with no `kernel32.dll` export that the thunk table binds
+  to something else: `CreateMutexExW` and `CreateEventExA` run the
+  non-`Ex` code with the arguments in the wrong places;
+  `GetDiskFreeSpaceExA` and `SetSystemTime` return TRUE and do
+  nothing; `VerifyVersionInfoA` always returns TRUE;
+  `GetComputerNameA` writes the UTF-16 name, which overruns a
+  16-byte buffer. `lstrcpynA/W` are MISSING.
 - DPI awareness — REAL as of 2026-12-20 (L09 C6). One kernel-held
   per-process value, `Process::win32_dpi_state`, seeded at spawn from
   the RT_MANIFEST (`dpiAware` / `dpiAwareness`; a non-unaware manifest
@@ -1184,27 +1220,30 @@ syscall routing shows up immediately.
 | `WriteProcessMemory` | REAL | `kOffPinReturn0` |
 <!-- AUTO:thunks-by-dll END -->
 
-### kernelbase.dll  (~17 LOC, single export)
+### kernelbase.dll
 
-Tiny shim — its real exports either forward to kernel32 (via the
-linker) or expose primitives the OS uses internally. Not the
-focus of any current slice.
+A `.def` forwarder to `kernel32.dll` with about 230 exports. It has
+no code of its own.
 
-### advapi32.dll  (~1 650 LOC, ~150 exports)
+### advapi32.dll
 
 `GetFileSecurityW` and `SetFileSecurityW` return FALSE with `ERROR_NOT_SUPPORTED`.
 The getter clears the optional required length. `IsTextUnicode` checks the
 requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
 
-> **Status:** real registry, real ACL bookkeeping, real services
-> facade. Auth crypto / LSA are stubs.
+> **Status:** real registry and ACL bookkeeping. Service control,
+> the event log and LSA are stubs.
 
 **Real implementations:**
 - Registry (Reg*): `RegOpenKeyExA/W`, `RegOpenKeyExA`,
   `RegCloseKey`, `RegQueryValueExA/W`, `RegSetValueExA/W`,
   `RegEnumKeyExA/W`, `RegEnumValueA/W`, `RegQueryInfoKeyA/W`,
   `RegCreateKeyExA/W`, `RegDeleteKeyW`, `RegDeleteValueW`,
-  `RegFlushKey`, `RegSaveKeyW`, `RegLoadKeyW`
+  `RegFlushKey`. GAP (x64): `RegQueryValueExW`, `RegEnumValueW` and
+  `RegGetValueW` return the stored bytes unconverted, and built-in
+  strings are stored as ANSI, so a wide caller reads them as garbage;
+  `RegSetValueExW` stores raw UTF-16, which an `A` reader sees as one
+  character. The 32-bit DLL converts both ways.
 - `RegGetValueW` — open + query + `RRF_RT_*` type check in one
   call, and it delivers the three guarantees `RegQueryValueExW`
   does not: an empty `lpSubKey` queries the key itself, returned
@@ -1228,9 +1267,14 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   `ERROR_ACCESS_DENIED` / `STATUS_ACCESS_DENIED` to a caller without
   `kCapFsWrite`.
 - Token / SID basics: `OpenProcessToken`,
-  `GetTokenInformation` (**TokenUser only** — returns a real
-  `TOKEN_USER` whose `Sid` points at a well-formed
-  `S-1-5-21-1-1-1-1000`; every other class is STUB, see below),
+  `GetTokenInformation` (`TokenUser` with SID `S-1-5-21-1-1-1-1000`,
+  `TokenGroups`, `TokenPrivileges`, `TokenOwner`, `TokenPrimaryGroup`,
+  `TokenDefaultDacl`, `TokenSessionId`, `TokenElevationType`,
+  `TokenElevation`, `TokenIntegrityLevel`; every other class fails
+  `ERROR_NOT_SUPPORTED`. GAP: the values come from a fixed user-mode
+  token, not from the kernel capability set), `SetTokenInformation`
+  (only `TokenSessionId` is stored; a NULL buffer fails
+  `ERROR_INVALID_PARAMETER`, anything else `ERROR_ACCESS_DENIED`),
   `OpenThreadToken` (FALSE + `ERROR_NO_TOKEN` — DuetOS never
   impersonates, which is the correct Win32 answer and puts callers
   on their `OpenProcessToken` fallback), `IsValidSid`, `EqualSid`,
@@ -1238,11 +1282,10 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   `GetSidLengthRequired`, `GetSidIdentifierAuthority`,
   `GetSidSubAuthority`, `GetSidSubAuthorityCount`, `CopySid`
 - `CreateWellKnownSid` — a well-known SID is a constant defined by
-  the spec, not a fact about the machine, so the 20-entry table
-  emits byte-for-byte the SIDs Windows emits (`S-1-1-0`,
-  `S-1-5-18`, `S-1-5-32-544`, …). GAP: the domain-relative types
-  (`>= WinAccountAdministratorSid`) are refused — DuetOS is not
-  domain-joined.
+  the spec, not a fact about the machine, so the table emits
+  byte-for-byte the SIDs Windows emits (`S-1-1-0`, `S-1-5-18`,
+  `S-1-5-32-544`, …). Domain-relative types are built from the
+  supplied `DomainSid`.
 - `LookupAccountSidW` / `LookupAccountNameW` — resolve the single
   local user and every well-known SID both directions, with the
   canonical `NT AUTHORITY` / `BUILTIN` domain names and
@@ -1278,16 +1321,14 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
 > safe. The corollary is the rule: **if a future slice makes the
 > kernel consult one of these structures, these functions stop
 > being facades and the parsing has to become real first.**
-- Event log facade: `RegisterEventSourceA/W`,
-  `DeregisterEventSource`, `ReportEventA/W` —
-  collect in serial log, no real EVTX.
-- Service control:
-  `OpenSCManagerA/W`, `CloseServiceHandle`,
-  `OpenServiceA/W`, `QueryServiceStatus{,Ex}`,
-  `EnumServicesStatusA/W`,
-  `StartServiceA/W`, `ControlService` —
-  read against the in-kernel service registry; writes log but
-  don't actually start services.
+- Event log — STUB: `RegisterEventSourceA/W`,
+  `DeregisterEventSource`; `ReportEventA/W` ignore every argument
+  and return TRUE, so nothing is logged.
+- Service control — STUB: calls fail closed and nothing reads the
+  kernel service registry. `OpenSCManagerA` returns NULL and
+  `OpenSCManagerW` a placeholder handle; `OpenServiceW` fails
+  `ERROR_FILE_NOT_FOUND`; `StartServiceW`, `ControlService` and
+  `QueryServiceStatusEx` fail `ERROR_INVALID_HANDLE`.
 - BCrypt-equivalents: `CryptAcquireContextA/W`,
   `CryptGenRandom`, `SystemFunction036` (`RtlGenRandom`) — fill from
   the kernel CSPRNG (`SYS_RANDOM_BYTES`, 212) in chunks of at most
@@ -1337,8 +1378,10 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   strings are refused, and hashing the plaintext through `hHash` is refused.
 
 **STUB / GAP:**
-- LSA: `LsaOpenPolicy`, `LsaQueryInformationPolicy`,
-  `LsaLookupSids`, `LsaLookupNames` — all STUB
+- LSA: `LsaOpenPolicy`, `LsaAddAccountRights` and `LsaClose` — STUB
+  that return success and do nothing (`LsaAddAccountRights` should
+  fail instead). `LsaQueryInformationPolicy`, `LsaLookupSids` and
+  `LsaLookupNames` are MISSING.
 - Security: the DLL's `AccessCheck` walks the DACL with the shared
   engine (`duet_security_acl.h`) against a fixed non-elevated token
   (GAP: not the live CapSet); the DLL exports no `PrivilegeCheck`. The
@@ -1350,35 +1393,26 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   `SecurityFallbacksFailClosed` (a `static_assert` in `thunks.cpp`) and
   `tests/host/test_thunk_retirement_policy.cpp` forbid success-returning
   fallbacks for access-decision and RNG APIs. The `GetSecurityInfo` /
-  `SetSecurityInfo` fallback rows still return `ERROR_SUCCESS` without
-  writing out-parameters — STUB. kCap* gating in the kernel stays the real
+  `SetSecurityInfo` fallback rows return `ERROR_SUCCESS` without
+  writing out-parameters — STUB. `advapi32.dll` exports neither, so these
+  two rows are what a PE64 program reaches, and it then reads or frees
+  pointers that were never written. kCap* gating in the kernel stays the real
   check.
 - Crypto containers: key containers, key export and signing
   (`CryptGetUserKey`, `CryptSignHashW`; i386 also `CryptExportKey`,
   `CryptEnumProvidersW`, `CryptGetProvParam`) — STUB, fail with
   `ERROR_NOT_SUPPORTED`; hashes beyond MD5/SHA-1/SHA-256 fail
   `NTE_BAD_ALGID`
-- Eventing: `EvtOpenLog`, `EvtNext`, etc. — STUB
-- WMI client: every Wmi* call — STUB
-- `GetTokenInformation` for **every class except TokenUser** —
-  STUB (fail-closed). Groups, privileges, integrity level and
-  elevation state are kernel-owned in DuetOS and have no Win32-token
-  projection; unhandled classes now fail closed with `FALSE` and
-  `ERROR_NOT_SUPPORTED` (`*used = 0`) instead of returning zeroes
-  with `TRUE`.
-- `SetTokenInformation` — STUB (fail-closed). Returns `FALSE` +
-  `ERROR_NOT_SUPPORTED`; process authority is immutable through the
-  Win32 facade.
-- `ConvertStringSecurityDescriptorToSecurityDescriptorW` — STUB
-  (fail-closed). Returns `FALSE` + `ERROR_NOT_SUPPORTED` with
-  `*SecurityDescriptor = NULL` (invalid parameters/revision return
-  `ERROR_INVALID_PARAMETER`) instead of allocating an empty NULL-DACL
-  `SECURITY_DESCRIPTOR`.
-- `SetEntriesInAclW` — STUB. Returns `ERROR_NOT_SUPPORTED` and a
-  NULL ACL. Deliberately the loud answer: a caller that checks the
-  return value learns its ACL was not built, rather than attaching
-  an empty ACL it believes carries its entries.
-- `RegNotifyChangeKeyValue` — REAL. Wired to `SYS_REGISTRY`
+- Eventing (`Evt*`) and the WMI client (`Wmi*`) — MISSING.
+- `RegSaveKeyW` and `RegLoadKeyW` — STUB: return
+  `ERROR_NOT_SUPPORTED`; no hive is saved or loaded.
+
+**Also REAL:**
+- `ConvertStringSecurityDescriptorToSecurityDescriptorW` (parses SDDL)
+  and `SetEntriesInAclW` (builds the ACL). The resulting descriptors
+  do not gate kernel access.
+- `RegNotifyChangeKeyValue` (64-bit only; the 32-bit `advapi32.dll`
+  does not export it) — REAL. Wired to `SYS_REGISTRY`
   `kOpNotifyChangeKey` (`12`), supporting both asynchronous `KEvent`
   signalling (`fAsynchronous = TRUE`) and synchronous waiting
   (`fAsynchronous = FALSE`), `bWatchSubtree`, and
@@ -1447,7 +1481,7 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
 | `SystemFunction036` | REAL | `kOffPinReturn0` |
 <!-- AUTO:thunks-by-dll END -->
 
-### msvcrt.dll  (~860 LOC, ~150 exports)
+### msvcrt.dll
 
 `_iob` is writable PE data with three 48-byte entries for stdin, stdout and
 stderr. `__iob_func` returns the first entry. The DLL implements `__getmainargs`
@@ -1476,32 +1510,43 @@ Additional names in the msvcrt export script (including compatibility entry poin
 **Real implementations:**
 - Lifecycle: `_initterm`, `_initterm_e`,
   `__C_specific_handler` (forwards to ntdll's real walker),
-  `_amsg_exit`, `_set_app_type`, `__wgetmainargs`,
+  `_amsg_exit`, `__wgetmainargs`,
   `__set_app_type`, `_cexit`, `exit`, `_exit`
 - Heap: `malloc`, `calloc`, `realloc`, `free`,
-  `_msize`, `_aligned_malloc`, `_aligned_free`
+  `_aligned_malloc`, `_aligned_free`
 - String: `strlen`, `strcmp`, `strncmp`, `strcpy`,
   `strncpy`, `strcat`, `strncat`, `strchr`, `strrchr`,
   `strstr`, `strpbrk`, `strspn`, `strcspn`,
   `wcslen`, `wcscmp`, `wcscpy`, `wcsstr`,
   `memcpy`, `memmove`, `memset`, `memcmp`, `memchr`
-- Conversion: `atoi`, `atol`, `atof`, `_atoi64`,
-  `strtol`, `strtoul`, `wcstol`, `wcstoul`,
-  `_itoa`, `_ltoa`, `_ultoa`, `_itow`,
-  `sprintf`, `_snprintf`, `_vsnprintf`, `swprintf`
+- Conversion: `atoi`, `atol`, `atof`,
+  `strtol`, `strtoul`, `wcstol`, `wcstoul`, `_vsnprintf`
 - File: `fopen`, `fclose`, `fread`, `fwrite`,
   `fseek`, `ftell`, `fprintf`, `fputs`, `fgets`
   (delegate to kernel32 file APIs)
-- Time: `time`, `clock`, `_strtime`, `_strdate`
-- Errno: `_errno`, `errno`, `_get_errno`
-- Math wrappers (forwards to ucrtbase math)
+- Time: `clock`
+- Errno: `_errno`
+- Math: `abs`, `labs`, `llabs`, `sqrt`, `sqrtf`, `pow`, `powf`,
+  `ceil`; `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`,
+  `log10`, `_hypot` and `_nextafter` are PE forwarders to ucrtbase
+- `_lock` / `_unlock` — a real lock
+- `std::exception` constructors and `what()`
+
+**MISSING** (no export and no thunk row): `sprintf`, `_snprintf`,
+`swprintf`, `wprintf`, `raise`, `_atoi64`, `_itoa`, `_ltoa`, `_ultoa`,
+`_itow`, `time`, `_strtime`, `_strdate`, `_get_errno`,
+`_set_app_type`, `sin`, `cos`, `exp`, `log`, `floor`, `fabs`, `atan2`.
 
 **STUB / GAP:**
 - Locale: `setlocale`, `localeconv`, the `_l`-suffixed family
   — STUB returning C locale
-- Wide-stdio: `_wfopen`, `wprintf`, `fwprintf` — GAP (UTF-16
+- Wide-stdio: `_wfopen`, `fwprintf` — GAP (UTF-16
   flow only — no MBCS conversion)
-- Signal: `signal`, `raise` — STUB
+- Signal: `signal` — STUB
+- x64 `_msize` — STUB: always 0, so code that grows a buffer by its
+  old size loses the data. The 32-bit CRTs report the real size.
+- x64 `atexit` / `_onexit` — STUB: `atexit` returns success and stores
+  nothing, `_onexit` returns NULL; no handler ever runs.
 - FPU status: `_clearfp`, `_statusfp` (and `_controlfp`) are pinned to
   return 0 (`kOffPinReturn0`), so the sticky INEXACT flag raised by
   `1.0/3.0` is never reported — STUB. The auto-table labels these REAL
@@ -1513,10 +1558,9 @@ Additional names in the msvcrt export script (including compatibility entry poin
   vcruntime140's real implementations (one engine, reachable from
   either import name); `__cxa_*` is still STUB
 
-**Reading the auto-table below.** Its REAL/NOOP classifier only
-flags the four bare generic sinks, so a *named* pin counts as REAL
-even when the contract behind it is deliberately partial. For the
-x64 CRT rows the honest split is:
+**Reading the auto-table below.** A REAL label does not say the
+function works (see [the label legend](#pinned-offset-convention-subsystem-noops-follow-on-2026-05-11)). For the
+x64 CRT rows the split is:
 
 - **Real** — `??3@YAXPEAX@Z` (operator delete → `free`),
   `?terminate@@YAXXZ`, `_purecall` (both abort, as on Windows),
@@ -1531,14 +1575,10 @@ x64 CRT rows the honest split is:
   previously returned `ExceptionContinueSearch` (silently: the
   handler claims "not my frame" and the exception walks past every
   catch block) or terminated.
-- **STUB** — the `exception` constructors leave the object
-  uninitialised and `?what@` always reports `""`. `_lock` /
-  `_unlock` provide no mutual exclusion, so concurrent CRT calls
-  race.
-- **GAP** — `_wcsicmp` / `_wcsnicmp` are ordinal (no case folding,
-  and `_wcsnicmp` ignores its length); `_amsg_exit` exits without
-  the CRT diagnostic; `_ismbblead` always answers "not a lead
-  byte", correct for every single-byte code page we expose.
+- **GAP** — `_wcsicmp` / `_wcsnicmp` fold ASCII case only;
+  `_amsg_exit` exits without the CRT diagnostic; `_ismbblead` always
+  answers "not a lead byte", correct for every single-byte code page
+  we expose.
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
@@ -1617,7 +1657,7 @@ x64 CRT rows the honest split is:
 | `wcslen` | REAL | `kOffWcslen` |
 <!-- AUTO:thunks-by-dll END -->
 
-### vcruntime140.dll  (~330 LOC)
+### vcruntime140.dll
 
 Stack-frame / SEH unwind primitives for MSVC-built code.
 `__CxxFrameHandler3`, `__CxxFrameHandler4`, `_CxxThrowException`,
@@ -1633,22 +1673,14 @@ ordering; `__CxxFrameHandler4` decodes compressed FH4 metadata
 continuation-index `TargetIp`, and `isCatch` `dispFrame`) via
 `fh4_decode.h` bounded against `pe_unwind_bounds.h`, with
 `[cxxeh-dbg]` logging gated off unless `DUETOS_CXXEH_DBG` is defined
-(verified by `tests/host/test_vcruntime_fh4.cpp`). Copy-ctor catch
-objects and ESTypeList remain explicit gaps.
+(verified by `tests/host/test_vcruntime_fh4.cpp`). Copy-constructed
+catch objects, ESTypeList and rethrow (`throw;`, including from a
+nested catch) are handled.
 
-**Rethrow (`throw;`) does not work** — the process dies on the
-unhandled path. The compiler emits it as
-`_CxxThrowException(NULL, NULL)`, leaving the runtime to supply both
-the in-flight object and the resume point. Recording the object is
-straightforward; the blocking half is that the re-raise's frame walk
-arrives back at the *same* function, whose `ControlPc` is still
-inside the inner `try`, so the search re-selects the catch it just
-left. MSVC resolves this from the tryblock the catch funclet belongs
-to, which has to be threaded through the dispatch rather than
-recovered from the PC. Verified 2026-07-28 by building the case:
-the re-raise faults with an `ACCESS_VIOLATION` at an address inside
-`.pdata` — a handler target decoded from a FuncInfo the funclet's
-`ControlPc` does not describe.
+GAP (x64): `__std_exception_copy` and `__std_exception_destroy` are
+empty, so a copied `std::exception` carrying a message, such as
+`std::runtime_error`, loses its `what()` text. The 32-bit
+`vcruntime140.dll` copies and frees it.
 
 The DLLs carrying the engine (`vcruntime140`, `ntdll`, `kernel32`)
 are compiled **with** unwind tables. Without `.pdata` a function
@@ -1660,22 +1692,19 @@ hand-written assembly for the same reason: it establishes `rbp` as a
 described frame register so the unwinder can recover `RSP` across
 its stack realignment.
 
-`/GS` stack-cookie facade (T9-02 v0): `__security_cookie`
-holds the documented MSVC default (`0x00002B992DDFA232`),
-`__security_init_cookie` is a no-op (no entropy source wired
-in), `__security_check_cookie` aborts on mismatch,
-`__report_gsfailure` / `__report_rangefailure` aborts.
-Per-image cookie randomisation needs the PE loader to read
-`IMAGE_LOAD_CONFIG_DIRECTORY.SecurityCookie` and stamp a
-fresh value at load time.
+`/GS` stack cookie: the PE loader stamps a fresh value into the
+program image's load-config `SecurityCookie` at map time (the DLL
+loader does not do this for DLLs). `__security_cookie` in
+`vcruntime140.dll` holds the MSVC default
+(`0x00002B992DDFA232`), `__security_init_cookie` is a no-op,
+`__security_check_cookie` aborts on mismatch and
+`__report_gsfailure` / `__report_rangefailure` abort.
 
-CFG / XFG facade (T9-03): `_guard_check_icall` /
-`_guard_xfg_check_icall` are no-op; `_guard_dispatch_icall`
-/ `_guard_xfg_dispatch_icall` live in
-`userland/libs/vcruntime140/guard_icall.S` — both are `jmpq
-*%rax` (trust-the-target). Bitmap enforcement is GAP — see
-the roadmap note. // GAP: per-image CFG/XFG bitmap walk —
-lands with the image-load-config slice.
+CFG / XFG: `_guard_check_icall` / `_guard_xfg_check_icall` are no-op.
+The dispatch helpers in
+`userland/libs/vcruntime140/guard_icall.S` range-check the target
+before jumping. A CFG bitmap hook exists but no bitmap is populated, so
+valid-target checking is a GAP.
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
@@ -1711,7 +1740,7 @@ lands with the image-load-config slice.
 | `memset` | REAL | `kOffMemset` |
 <!-- AUTO:thunks-by-dll END -->
 
-### msvcp140.dll  (~3,400 LOC across `msvcp140.c` + `msvcp140_throw.c`)
+### msvcp140.dll
 
 The C++ standard-library runtime. Template-heavy STL code (containers,
 algorithms, `std::string` members) runs inline in the PE; this DLL carries the
@@ -1848,7 +1877,7 @@ Importing `vcruntime140.dll` (`_CxxThrowException`, `__current_exception`),
 | `?widen@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADD@Z` | REAL | `kOffWiden` |
 <!-- AUTO:thunks-by-dll END -->
 
-### ucrtbase.dll  (~1 480 LOC, ~250 exports)
+### ucrtbase.dll
 
 The UCRT startup accessors expose narrow and wide argument and environment
 pointer chains from proc-env. Its `strftime` shares the formatter used by msvcrt.
@@ -1869,8 +1898,7 @@ The additional names in the UCRT export script include
 > **Status:** the modern UCRT split. Heap / stdio / formatting /
 > floating-point math implemented; locale / threading deferred.
 
-**Real:** the entire heap (`_malloc_base`, `_free_base`,
-`_msize_base`, `_calloc_base`, `_realloc_base`),
+**Real:** the heap (`malloc`, `calloc`, `realloc`, `free`),
 the printf/scanf family (vsnprintf with %d %s %x %f basics),
 str* / wcs* mirrors of msvcrt, fopen/fread/fwrite/fclose,
 math (sqrt, pow, exp, log, sin, cos, tan via Taylor series).
@@ -1884,7 +1912,8 @@ bounded fallbacks (STUB, ContinueSearch). Pinned by
 (`[seh_try_ucrt] RESULT PASS` in `smoke=pe-hello`).
 
 **STUB / GAP:**
-- Multi-byte conversion: `mbtowc`, `wctomb` — STUB ASCII passthrough
+- `mbtowc`, `wctomb` — MISSING
+- x64 `_msize` — STUB: always 0. The `_*_base` heap names are MISSING.
 - Locale-aware printf (`_l` family) — STUB returns same as non-_l
 - Threading: `_beginthread`, `_beginthreadex`, `_endthread`,
   `_endthreadex` — REAL via SYS_THREAD_CREATE / SYS_EXIT
@@ -1970,17 +1999,18 @@ bounded fallbacks (STUB, ContinueSearch). Pinned by
 | `wcslen` | REAL | `kOffWcslen` |
 <!-- AUTO:thunks-by-dll END -->
 
-### dbghelp.dll  (~490 LOC, ~30 exports)
+### dbghelp.dll
 
-> **Status:** symbol-table walker for the boot kernel's own
-> symbols. PE-side stack walks return canned data.
+> **Status:** there is no symbol engine.
 
-**Real:** `SymInitialize`, `SymCleanup`, `SymFromAddr`,
-`SymGetLineFromAddr64`, `MiniDumpWriteDump` (writes to
-SYS_MINIDUMP), `SymSetOptions`, `SymGetOptions`.
+**Real:** the `SymSetOptions` / `SymGetOptions` and search-path round
+trips, and the `ImageNtHeader` / `ImageRvaToVa` /
+`ImageDirectoryEntryToData` header helpers. `SymInitialize` and
+`SymCleanup` return TRUE.
 
-**STUB:** `StackWalk64`, `EnumerateLoadedModules64`, the
-WinDbg client API, `SymLoadModuleEx`.
+**STUB:** `SymFromAddr`, `SymGetLineFromAddr64`, `StackWalk64`,
+module enumeration, and `MiniDumpWriteDump` (returns FALSE and writes
+nothing). `SymLoadModuleEx` and the WinDbg client API are MISSING.
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
@@ -2011,13 +2041,45 @@ WinDbg client API, `SymLoadModuleEx`.
 
 ## 2. Windowing / GDI / theming
 
-### user32.dll  (~2 230 LOC, ~140 exports)
+### user32.dll
 
 > **Status:** core message pump + window lifecycle work; menus
 > / dialogs / clipboard real-but-narrow; common controls
 > (comctl32) are mostly stubs.
 
-**Real:**
+**Real (PE64; see the PE32 exceptions):**
+
+The authority for PE32 is `userland/libs/user32_32/user32_32.def`. Of
+the names in this section, these are MISSING there, and a 32-bit
+program that imports one exits with `0xDEAD0042` when it calls it:
+
+- Windows: `AdjustWindowRect`, `AdjustWindowRectEx`,
+  `AdjustWindowRectExForDpi`, `EnumWindows`, `IsWindowVisible`,
+  `FindWindowExA/W`, `GetClassInfoExW`, `CallWindowProcA/W`,
+  `SendNotifyMessageA/W`, `GetWindowLongPtrA/W`,
+  `SetWindowLongPtrA/W`
+- Input, display, sound: `ClipCursor`, `ShowCursor`, `Beep`,
+  `MessageBeep`, `MessageBoxExA/W`, `EnumDisplayMonitors`,
+  `GetMonitorInfoA/W`, `EnumDisplayDevicesW`, `EnumDisplaySettingsW`,
+  `GetDpiForSystem`, `GetDpiForWindow`
+- Menus: `CreateMenu`, `CreatePopupMenu`, `DestroyMenu`,
+  `AppendMenuA/W`, `InsertMenuA/W`, `ModifyMenuA/W`, `RemoveMenu`,
+  `DeleteMenu`, `EnableMenuItem`, `CheckMenuItem`, `GetSubMenu`,
+  `GetMenuItemCount`, `GetMenuItemID`, `GetMenuState`,
+  `TrackPopupMenu`, `TrackPopupMenuEx`, `GetMenu`, `SetMenu`,
+  `GetSystemMenu`, `DrawMenuBar`, `LoadMenuA/W`
+- Dialogs: `DialogBoxA/W`, `CreateDialogA/W`,
+  `DialogBoxIndirectParamA/W`, `CreateDialogIndirectParamA/W`,
+  `IsDialogMessageA/W`, `DefDlgProcA/W`, `MapDialogRect`
+- Other: `GetScrollInfo`, `SetScrollInfo`, `CreateAcceleratorTableW`,
+  `CopyAcceleratorTableW`, `SetWindowsHookExA/W`,
+  `UnhookWindowsHookEx`, `CallNextHookEx`, `DdeInitializeA/W`,
+  `DdeCreateStringHandleA/W`, `DdeFreeStringHandle`,
+  `DdeUninitialize`
+
+`FindWindowA/W`, `DialogBoxParamA/W` and `CreateDialogParamA/W` exist
+on both.
+
 - Lifecycle: `RegisterClassA/W`, `RegisterClassExA/W`,
   `UnregisterClassA/W`, `CreateWindowExA/W`,
   `DestroyWindow`, `ShowWindow`, `MoveWindow`,
@@ -2044,7 +2106,7 @@ WinDbg client API, `SymLoadModuleEx`.
 - Paint: `BeginPaint`, `EndPaint`, `GetDC`,
   `ReleaseDC`, `GetWindowDC`
 - Input: `GetAsyncKeyState`, `GetKeyState`,
-  `GetCursorPos`, `SetCursorPos`, `ShowCursor`,
+  `GetCursorPos`, `SetCursorPos`,
   `LoadCursorA/W`, `SetCursor`,
   `GetCapture`, `SetCapture`, `ReleaseCapture`,
   `GetFocus`, `SetFocus`,
@@ -2056,12 +2118,15 @@ WinDbg client API, `SymLoadModuleEx`.
   narrows text for drawing. `MessageBoxExA/W` delegate and ignore the language ID.
 - `CharLowerA/W` and `CharUpperA/W` also accept a single character encoded in
   the low word of the pointer argument.
-- `MapDialogRect` scales x by 3/2 and y by 13/8. `GetMonitorInfoA` reports a
-  fixed 1024×768 primary monitor. `SystemParametersInfoA/W` supply a 1024×728
-  work area for `SPI_GETWORKAREA` and return success for other actions.
-- `GetWindowTextLengthA/W` return zero. `DestroyIcon`, `CheckDlgButton` and
-  `CheckRadioButton` return success without updating state. `IsDlgButtonChecked`
-  returns zero.
+- `MapDialogRect` converts with the dialog's base units. `GetMonitorInfoA`
+  reports a fixed 1024×768 primary monitor. `SystemParametersInfoA/W`
+  read and write a preference store kept in the registry
+  (`user32_spi_core.h`); `SPI_GETWORKAREA` reports the whole screen, and an
+  unsupported action returns FALSE.
+- `GetWindowTextLengthA/W` return the text length. `CheckDlgButton` and
+  `CheckRadioButton` store the check state and tell the kernel;
+  `IsDlgButtonChecked` reads it back. `DestroyIcon` returns success and frees
+  nothing.
 - Caret: `CreateCaret`, `DestroyCaret`,
   `ShowCaret`, `HideCaret`, `SetCaretPos`,
   `SetCaretBlinkTime`, `GetCaretBlinkTime` (kernel-backed via
@@ -2075,13 +2140,15 @@ WinDbg client API, `SymLoadModuleEx`.
 - Beep: `Beep`, `MessageBeep`
 
 **STUB / GAP:**
+- `ShowCursor` — STUB: always returns 0, so the common loop
+  `while (ShowCursor(FALSE) >= 0);` never ends.
 - Clipboard: `OpenClipboard`, `CloseClipboard`,
   `EmptyClipboard`, `GetClipboardData`, `SetClipboardData`
   — GAP: format conversion is text-only, no CF_DIB / CF_HDROP
 - Accelerators: `LoadAcceleratorsA/W`, `TranslateAcceleratorA/W`
   — REAL. RT_ACCELERATOR tables loaded via pe_resources.h;
   TranslateAccelerator matches VK + modifiers and posts
-  WM_COMMAND. GAP: named (string) accelerator tables unsupported
+  WM_COMMAND.
 - Menus: `CreateMenu`, `CreatePopupMenu`, `DestroyMenu`,
   `AppendMenuA/W`, `InsertMenuA/W`, `RemoveMenu`, `DeleteMenu`,
   `EnableMenuItem`, `CheckMenuItem`, `ModifyMenuA/W`, `GetSubMenu`,
@@ -2107,7 +2174,8 @@ WinDbg client API, `SymLoadModuleEx`.
   `bRevert` destroys it) — REAL. `DrawMenuBar` triggers a real
   window redraw (`SYS_WIN_INVALIDATE`) but the compositor has no
   non-client menu band yet, so item glyphs aren't painted — GAP.
-  `LoadMenuW` — STUB (needs the `.rsrc` resource loader).
+  `LoadMenuA/W` — REAL on PE64 (`RT_MENU` by ordinal or name);
+  MISSING on PE32.
 - Dialog manager (in-memory templates): `DialogBoxIndirectParamA/W`,
   `CreateDialogIndirectParamA/W`, `EndDialog`, `IsDialogMessageA/W`,
   `GetDlgItem`, `GetDlgCtrlID`, `GetDlgItemTextA/W`,
@@ -2121,9 +2189,10 @@ WinDbg client API, `SymLoadModuleEx`.
   (0x0082), LISTBOX (0x0083), SCROLLBAR (0x0084), COMBOBOX (0x0085)
   use lightweight user-mode `WS_CHILD` records. The dialog paints child
   controls on its own surface.
-  GAP: dialog units are approximated (2x multiplier, no font metrics);
-  DS_SETFONT is accepted but font data is skipped; tab navigation
-  in IsDialogMessage handles VK_TAB only (no mnemonics).
+  Dialog units come from the base units of the dialog font (PE64).
+  `IsDialogMessage` handles Tab, arrow keys, Enter, Escape and
+  Alt+mnemonic. GAP: text is not drawn in the face the template asks
+  for.
 - Dialog manager (resource-based): `DialogBoxParamA/W`,
   `DialogBoxA/W`, `CreateDialogParamA/W`, `CreateDialogA/W` — REAL
   for numbered and named `RT_DIALOG` resources. The PE walker resolves
@@ -2144,15 +2213,15 @@ WinDbg client API, `SymLoadModuleEx`.
 - Subclassing: `SetWindowSubclass` lives in comctl32 — STUB
 - DDE: `DdeInitializeA/W`, `DdeCreateStringHandleA/W`,
   `DdeFreeStringHandle`, `DdeUninitialize` — STUB
-- Scrollbars (`SetScrollInfo` etc.) — STUB
+- Scrollbars: `Get/SetScrollInfo` — REAL on PE64 (per-window state,
+  clamped); MISSING on PE32.
 - `LoadStringW` / `LoadStringA` — REAL as of 2026-07-28, both
   bitnesses. Walks the module's real `RT_STRING` bundles via
   `userland/libs/common/pe_resources.h`, including the documented
   `cchBufferMax == 0` pointer-return form. Until that slice these
   returned a fixed `"DuetOS"` placeholder for **every** id, so a
   caption, a menu label and an error message all came back
-  identical. `LoadStringA` carries a GAP: narrowing is Latin-1
-  truncation, not a codepage conversion.
+  identical. `LoadStringA` narrows to Windows-1252.
 - `LoadIconA/W` — REAL. Decodes RT_GROUP_ICON -> RT_ICON from the
   PE's .rsrc section into BGRA pixels, creates a GDI bitmap via
   `SYS_GDI_CREATE_COMPAT_BITMAP` + `SYS_GDI_SET_DIBITS`, and
@@ -2183,16 +2252,18 @@ WinDbg client API, `SymLoadModuleEx`.
   implementation follows the same decode + syscall pair. NULL on any
   failure (Win32 has no system-bitmap fallback). Resources may be
   named as well as numbered — see the named-resource note below.
-  GAP: bitmaps larger than 128x128 are rejected (static decode
-  buffer).
+  GAP (PE64): bitmaps larger than 256x256 are rejected (static
+  decode buffer).
 - `LoadAcceleratorsA/W`, `TranslateAcceleratorA/W` — REAL.
   The kernel now posts Win32 VK codes in `WM_KEYDOWN`/`WM_KEYUP`
   `wParam` (translated from DuetOS `KeyCode` via
   `kernel/subsystems/win32/keycode_vk.h`). `LoadAcceleratorsA/W`
   parse `RT_ACCELERATOR` from the PE's `.rsrc` section via
   `duet_res_find`; `TranslateAcceleratorA/W` match VK + modifier
-  state and post `WM_COMMAND`. Tables are copied into a fixed pool of
-  four process-owned slots and reclaimed by `DestroyAcceleratorTable`.
+  state and post `WM_COMMAND`. PE64 tables come from a fixed pool of
+  four process-owned slots. GAP: `DestroyAcceleratorTable` does not
+  release a slot, so the fifth `LoadAccelerators` in a process returns
+  NULL.
 - **Named (string) resources — REAL on both bitnesses.**
   `LoadBitmapA/W`, `LoadIconA/W`, `LoadCursorA/W`, `LoadImageA/W`,
   `LoadAcceleratorsA/W`, and resource-based dialog creation accept a
@@ -2324,7 +2395,7 @@ WinDbg client API, `SymLoadModuleEx`.
 | `UpdateWindow` | REAL | `kOffWinUpdateWindow` |
 <!-- AUTO:thunks-by-dll END -->
 
-### gdi32.dll  (~830 LOC, ~50 exports)
+### gdi32.dll
 
 On compositor windows, GDI `TextOut` uses `FramebufferDrawStringTransparent`.
 Only glyph foreground pixels are drawn, preserving the window contents between strokes.
@@ -2350,12 +2421,12 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
 
 **Real:**
 - DC: `GetDC`, `ReleaseDC`, `CreateCompatibleDC`,
-  `DeleteDC`, `SaveDC`, `RestoreDC`, `GetWindowDC`
+  `DeleteDC`, `GetWindowDC`
 - Objects: `CreateSolidBrush`, `CreateBrushIndirect`,
   `CreatePen`, `CreateFontA/W`, `CreateFontIndirectA/W`,
   `CreateBitmap`, `CreateCompatibleBitmap`,
   `CreateDIBSection`, `CreateDIBitmap`, `GetStockObject`,
-  `SelectObject`, `DeleteObject`, `GetObjectA/W`
+  `SelectObject`, `DeleteObject`, `GetObjectA/W` (brushes only)
 - Off-screen surfaces: `CreateCompatibleBitmap`, `CreateBitmap`,
   `CreateDIBSection`, `CreateDIBitmap`, `SetDIBits`, `GetDIBits`,
   `BitBlt`, `StretchBlt`. Surfaces are kernel-owned BGRA8888
@@ -2366,7 +2437,7 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
 - Drawing: `FillRect`, `FrameRect`, `Rectangle`,
   `Ellipse`, `LineTo`, `MoveToEx`,
   `Polygon`, `Polyline`,
-  `SetPixel`, `SetPixelV`, `GetPixel`,
+  `SetPixel`, `SetPixelV`,
   `TextOutA/W`, `ExtTextOutA/W` (honours `ETO_CLIPPED` + the
   `lprc` clip-rect by trimming the (text, x) pair to the
   visible columns at the kernel font's 8 px cell width;
@@ -2379,8 +2450,7 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
   `// STUB:` in `userland/apps/gdi_smoke/gdi_smoke.c`); a window DC is
   covered by `surface_smoke` / `windowed_hello`. When the desktop DC
   becomes a draw target the three checks flip to TRUE.
-- State: `SetBkColor`, `SetBkMode`, `SetMapMode`,
-  `SetTextColor`, `SetTextAlign`
+- State: `SetBkColor`, `SetBkMode`, `SetTextColor`
 - Transfer mode: `SetROP2` / `GetROP2` — REAL. ROP2 is kernel per-DC
   state set via `SYS_GDI_SET_ROP2` (229). All 16 `R2_*` codes are
   implemented per-pixel on memory DCs by `Rop2Apply`
@@ -2435,7 +2505,16 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
 - `CreateDIBSection` ignores `section` / `offset` (no file-mapping
   backing store) — GAP. Its user-side pixels reach the kernel
   surface on the next `BitBlt` / `StretchBlt`, not on write.
-- `GetObjectA/W` returns 0 (no BITMAP/LOGBRUSH introspection) — STUB.
+- `GetObjectA/W` describes brushes only; `BITMAP`, pen and font are STUB.
+- x64 `LineTo`, `Rectangle`, `Ellipse`, `SetPixel` and `DrawTextA` need a
+  window DC and fail on a memory DC, so a program that draws off screen
+  with them and then calls `BitBlt` shows an empty image.
+- x64 `LineTo`, `Rectangle`, `Ellipse` and `TextOut` draw into a window in
+  black whatever pen or text colour is selected. `DrawTextA` ignores its
+  format flags and returns 8.
+- x64 `SaveDC` / `RestoreDC` save and restore nothing, `GetPixel` always
+  returns `CLR_INVALID`, `SetTextAlign` is ignored and `SetMapMode` only
+  records the number — all STUB. The 32-bit DLL implements them.
 - Path API: gdi32.c carries a real per-DC path recorder —
   `BeginPath`, `EndPath`, `CloseFigure`, `StrokePath`, `FillPath`,
   `StrokeAndFillPath`, `AbortPath`, `GetPath`, `PathToRegion` record
@@ -2458,9 +2537,9 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
   implicitly flatten recorded curves). GAP: fixed pools
   (`GDI_PATH_SLOTS` open paths, `GDI_PATH_MAX_PTS` points) fail the
   call on exhaustion.
-- Shape regions: `CreateRoundRectRgn`, `CreatePolygonRgn` — STUB
-  (`CreateEllipticRgn` is REAL, see above).
-- Metafiles: `CreateMetaFile`, `PlayMetaFile` — STUB
+- Shape regions: `CreatePolygonRgn` returns the bounding rectangle — GAP;
+  `CreateRoundRectRgn` is MISSING (`CreateEllipticRgn` is REAL, see above).
+- Metafiles: `CreateMetaFile`, `PlayMetaFile` — MISSING
 - **Font pipeline (v0):** `CreateFontA`/`CreateFontW` route through
   `SYS_GDI_CREATE_FONT` (225) to a kernel font registry with 3
   built-in bitmap fonts (System 8x8, Fixedsys 8x8, Terminal 8x16).
@@ -2475,12 +2554,11 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
   These DLL exports are resolved from the preloaded gdi32.dll EAT,
   not from the thunk table (the thunk table entries are dead
   fallbacks).
-- Outline / TrueType fonts: `EnumFontsW`, `GetGlyphOutline`
-  — STUB (no outline font rasteriser; the registry serves only
-  bitmap fonts)
-- `CreateFontIndirectA`/`CreateFontIndirectW` — STUB (return 0)
-- Color management: `SetICMMode`, `GetICMProfile` — STUB
-- Printer DC: `CreateDCW("WINSPOOL\\…")` — STUB
+- Outline / TrueType fonts: `EnumFontsW`, `GetGlyphOutline` — MISSING
+  (the registry serves only bitmap fonts)
+- Color management: `SetICMMode`, `GetICMProfile` — MISSING
+- Printer DC: `CreateDCA/W` return a memory DC for any device, printers
+  included.
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
@@ -2540,7 +2618,7 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
 | `TextOutW` | REAL | `kOffGdiTextOutW` |
 <!-- AUTO:thunks-by-dll END -->
 
-### comctl32.dll  (~430 LOC, ~50 exports)
+### comctl32.dll
 
 > **Status:** every common control is STUB. PEs that probe for
 > the controls' existence (which most do at startup) succeed;
@@ -2553,7 +2631,7 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
 `SetWindowSubclass` / `RemoveWindowSubclass` /
 `DefSubclassProc` — STUB but callable.
 
-### comdlg32.dll  (~160 LOC, ~20 exports)
+### comdlg32.dll
 
 > **Status:** every common dialog is STUB. Real dialogs need
 > the modal-dialog framework which we don't have.
@@ -2563,31 +2641,36 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
 `PrintDlgA/W`, `PageSetupDlgA/W`,
 `FindTextA/W`, `ReplaceTextA/W` — all STUB return FALSE.
 
-### dwmapi.dll  (~300 LOC, ~25 exports)
+### dwmapi.dll
 
 DWM (Desktop Window Manager) facade. Every export is STUB:
-`DwmIsCompositionEnabled` returns TRUE,
-`DwmFlush` is a no-op, `DwmGetWindowAttribute` zero-fills.
+`DwmIsCompositionEnabled` reports FALSE, `DwmFlush` is a no-op, and
+`DwmGetWindowAttribute` returns `S_OK` without writing the buffer, so the
+caller reads whatever was there.
 
-### uxtheme.dll  (~550 LOC, ~40 exports)
+### uxtheme.dll
 
 Theming facade. `OpenThemeData` returns a canned handle that
-every other call accepts. `IsThemeActive` returns TRUE.
-`DrawThemeBackground` / `DrawThemeText` — STUB no-op.
-`BufferedPaint*` — STUB but tracks paint scope.
+every other call accepts. `IsThemeActive` and `IsAppThemed` return
+FALSE. `DrawThemeBackground` / `DrawThemeText` — STUB no-op.
+`BeginBufferedPaint` returns NULL so callers paint directly.
 
 ---
 
 ## 3. Path / shell / version helpers
 
-### shlwapi.dll  (~840 LOC, ~44 exports)
+### shlwapi.dll
 
-> **Status:** path manipulation is REAL. String comparison /
-> regex (`PathMatchSpecW`) is REAL with limited glob support.
+> **Status (PE64 only):** most path and string helpers work.
+> `PathMatchSpecW` has limited glob support. The 32-bit
+> `shlwapi.dll` exports `PathAppendA` alone.
 
-`Path*`, `Str*`, `PathMatchSpecW` — all REAL for the v0
-inventory above. `PathCanonicalizeW` is GAP for `..` walks
-above the drive root.
+`Path*`, `Str*`, `PathMatchSpecW` — REAL on PE64, with these
+exceptions: `PathIsDirectoryW` returns FALSE for every path (STUB);
+`PathCanonicalizeW` leaves `.` and a trailing `\..` in place and has no
+`MAX_PATH` bound (GAP); `SHDeleteKeyW` returns success and deletes
+nothing (STUB). GAP: the 32-bit `PathAppendA` has no length limit and can
+write past a `MAX_PATH` buffer, where Windows returns FALSE.
 
 `wnsprintfA/W` — REAL bounded printf; shares the user32
 restricted-printf engine (`user32_wsprintf_core.h`, one format
@@ -2627,7 +2710,7 @@ hosted test `tests/host/test_kernel32_nls.cpp`.
 | `StrStrW` | REAL | `kOffPinReturn0` |
 <!-- AUTO:thunks-by-dll END -->
 
-### shell32.dll  (~640 LOC, ~14 exports)
+### shell32.dll
 
 `SHBrowseForFolderW` is a compatibility stub. It ignores the browse information
 and returns NULL without displaying a folder picker.
@@ -2643,16 +2726,13 @@ PROFILE / COMMON\_APPDATA (= ProgramData) and the Start-Menu /
 Recent / SendTo / Templates / Cookies / History / INetCache
 sub-trees, all rooted at `X:\Users\duetos` to match the
 USERPROFILE convention in `userenv.c`. Unrecognised CSIDLs
-fall through to the profile root. `SHGetKnownFolderPath` is
-still STUB — it returns `E_FAIL` because the API allocates
-the path through `CoTaskMemAlloc`, which shell32 doesn't
-import; modern callers should fall back to
-`SHGetFolderPathW`. `SHGetDesktopFolder` — GAP: returns a
-singleton IShellFolder COM object whose vtable methods all
-succeed with empty / sentinel results (zero-item enumeration,
-zero attributes, empty GetDisplayNameOf STRRET). Enough that
-callers see `S_OK` instead of `class-not-registered`; not
-enough to actually navigate the shell namespace.
+fall through to the profile root. GAP: `SHGetKnownFolderPath` resolves
+every known folder to `X:\` with `S_OK`. This paragraph is PE64 only:
+on PE32 `CommandLineToArgvW` returns a fixed argv (`a.exe`) and
+`SHGetFolderPathA` is STUB. `SHGetDesktopFolder` — GAP: returns a
+singleton IShellFolder whose `EnumObjects` returns `S_OK` with a NULL
+enumerator, so a caller that then calls it crashes; most other methods
+return `E_FAIL`.
 `ShellExecuteW`, `ShellExecuteExW`, `SHFileOperationW` — STUB.
 `ShellAboutW` / `ShellAboutA` — REAL (GUI): creates a real
 compositor-backed "About DuetOS" window via `SYS_WIN_CREATE` +
@@ -2697,8 +2777,10 @@ return real per-instance COM objects with `IUnknown` +
 `IModalWindow` + `IFileDialog` + `IFileOpenDialog` (or
 `IFileSaveDialog`) vtables. Per-method status:
 
-- `IModalWindow::Show` — REAL: returns `S_FALSE` so the caller's
-  "user cancelled" branch runs without a real picker UI.
+- `IModalWindow::Show` — STUB: returns `S_FALSE`, which `SUCCEEDED()`
+  accepts, so callers go on to use an empty result. Windows returns
+  `0x800704C7` (`HRESULT_FROM_WIN32(ERROR_CANCELLED)`) on cancel. Real
+  dialogs are planned.
 - `IFileDialog::SetOptions` / `SetTitle` / `SetFileName` /
   `SetFileTypes` / `SetFileTypeIndex` / `SetDefaultExtension` /
   `SetOkButtonLabel` / `SetFileNameLabel` / `SetDefaultFolder` /
@@ -2714,6 +2796,9 @@ return real per-instance COM objects with `IUnknown` +
 - `IFileSaveDialog::SetSaveAsItem` / `SetProperties` /
   `SetCollectedProperties` / `ApplyProperties` — REAL (silent
   S_OK); `GetProperties` — GAP (E_FAIL).
+- GAP: `IFileSaveDialog::SetSaveAsItem` and `SetProperties` write NULL
+  through their input pointer. `SetSaveAsItem(item)` clears the item's
+  vtable pointer, and the next `Release` crashes.
 
 A real picker UI requires the compositor's modal-input mode
 landing — see [`Compositor`](../subsystems/Compositor.md)
@@ -2745,42 +2830,48 @@ landing — see [`Compositor`](../subsystems/Compositor.md)
 | `StringFromCLSID` | REAL | `kOffPinHresultSOk` |
 <!-- AUTO:thunks-by-dll END -->
 
-### version.dll  (~290 LOC, ~16 exports)
+### version.dll
 
 `GetFileVersionInfoSizeW`, `GetFileVersionInfoW`, `VerQueryValueW`
-— REAL: parse the PE's VS_VERSION_INFO resource.
+— STUB: the file is never opened; every path gets the same built-in
+version, without StringFileInfo on 64-bit.
 `VerLanguageNameW`, `VerFindFileW`, `VerInstallFileW` — STUB.
 
-### setupapi.dll  (~470 LOC, ~50 exports)
+### setupapi.dll
 
 INF / device-installation API. `SetupOpenInfFileW`,
-`SetupFindFirstLineA`, `SetupGetLineByIndexA` — REAL for
-INI-style INFs. `SetupDi*` (device-info-set families) — STUB.
+`SetupFindFirstLineA`, `SetupGetLineByIndexA` — STUB: they fail
+without parsing anything. `SetupDi*` (device-info-set families) — STUB.
 `CM_*` (configuration manager) — STUB.
 
-### userenv.dll  (~300 LOC, ~30 exports)
+### userenv.dll
 
 `GetUserProfileDirectoryW`, `GetAllUsersProfileDirectoryW`,
-`CreateEnvironmentBlock`, `DestroyEnvironmentBlock` — REAL
-(thin wrappers over kernel32 env strings).
+`CreateEnvironmentBlock`, `DestroyEnvironmentBlock` — GAP: fixed
+built-in values, independent of the process environment.
 `LoadUserProfileW`, `RefreshPolicy`, `GetGPOListW` — STUB.
 
-### wtsapi32.dll  (~390 LOC, ~25 exports)
+### wtsapi32.dll
 
 Terminal Services facade. `WTSGetActiveConsoleSessionId` — REAL
 (returns 1). `WTSQuerySessionInformationA/W` — GAP (returns
 canned values for username / domain / station). The rest STUB.
 
-### psapi.dll  (~440 LOC, ~50 exports)
+### psapi.dll
 
-> **Status:** process / module enumeration REAL — backed by
-> the kernel's process table. Performance information is backed
-> by scheduler + frame-allocator counters. Working-set mutation/delta
-> queries are success-no-op facades.
+> **Status:** process / module enumeration and name queries in
+> psapi.dll are STUB. Performance
+> information is backed by scheduler + frame-allocator counters.
+> Working-set mutation/delta queries are success-no-op facades.
 
 `EnumProcesses`, `EnumProcessModules`, `GetModuleBaseNameW`,
 `GetModuleFileNameExW`, `GetProcessImageFileNameW`,
-`GetProcessMemoryInfo`, `QueryFullProcessImageNameW` — REAL.
+`GetProcessMemoryInfo`, `QueryFullProcessImageNameA/W` — STUB:
+`EnumProcesses` returns one placeholder PID (1). For any process, the
+name queries return the fixed base name `ring3` and the fixed path
+`C:\bin\ring3.exe` (`X:\bin\ring3.exe` from the A forms). Memory
+counters are not real. Only the kernel32 `K32*` name queries and
+`kernel32!QueryFullProcessImageNameW` return the real image path.
 `GetPerformanceInfo` — GAP (frame totals/free/peak plus process
 + thread counts are kernel-backed; cache, kernel-pool subtotal, and
 global handle totals remain zero until those ledgers exist).
@@ -2792,7 +2883,7 @@ exports per-process residency telemetry).
 
 ## 4. Networking
 
-### ws2_32.dll  (~660 LOC, ~50 exports)
+### ws2_32.dll
 
 > **Status:** synchronous BSD-socket subset is REAL; the
 > event/message async tier (`WSAEventSelect` family +
@@ -2836,10 +2927,18 @@ exports per-process residency telemetry).
   (no classful / octal / hex forms, no `AF_INET6` in
   `inet_pton`, which reports `WSAEAFNOSUPPORT`)
 
+**Overlapped I/O:** `WSARecv` and `WSASend` complete through the
+`OVERLAPPED` structure (a receive with no data is queued and returns
+`WSA_IO_PENDING`; a send runs at once). `WSARecvFrom` completes the
+`OVERLAPPED` only after its receive has finished. GAP: completion
+routines are ignored; a non-blocking socket with no data gets
+`WSAEWOULDBLOCK` and nothing is queued; a queued receive fills only
+the first buffer.
+
 **STUB:**
-- `WSARecv`, `WSASend`, `WSARecvFrom`, `WSASendTo` — STUB
-  (no overlapped I/O)
-- `WSAIoctl` — GAP (only SIO_GET_INTERFACE_LIST)
+- `WSAIoctl` — STUB: always returns `SOCKET_ERROR` and sets no error
+  code
+- `WSASendTo` — MISSING
 - IPv6: socket and bind work with `sockaddr_in6`; GAP: `getaddrinfo`
   returns `AF_INET` only
 - GAP: non-blocking recv on a *wire* TCP socket over-reports
@@ -2865,16 +2964,18 @@ exports per-process residency telemetry).
 | `WSAWaitForMultipleEvents` | REAL | `kOffPinReturn0` |
 <!-- AUTO:thunks-by-dll END -->
 
-### iphlpapi.dll  (~640 LOC, ~60 exports)
+### iphlpapi.dll
 
-> **Status:** read-side adapter / TCP / UDP enumeration REAL.
-> ICMP echo REAL via SYS_NET_PING. Modify-side (route / IP
+> **Status:** adapter, interface, address and network-parameter reads
+> are REAL. TCP / UDP tables and ICMP are STUB. Modify-side (route / IP
 > table mutation) STUB.
 
 `GetAdaptersInfo`, `GetAdaptersAddresses`, `GetIfTable`,
-`GetIpAddrTable`, `GetTcpTable`, `GetUdpTable`,
-`GetNetworkParams`, `IcmpSendEcho{,2}`, `IcmpCreateFile`,
-`Icmp6CreateFile`, `IcmpCloseHandle`, `SendARP` — REAL.
+`GetIpAddrTable`, `GetNetworkParams` — REAL.
+
+`GetTcpTable`, `GetUdpTable` — STUB: the tables are always empty.
+`IcmpSendEcho{,2}` and `SendARP` — STUB: they fail.
+
 `GetAdaptersInfo` / `GetAdaptersAddresses` use the x64
 `iptypes.h` offsets. The PE32 `GetAdaptersAddresses` is STUB and
 answers `ERROR_NO_DATA`.
@@ -2884,7 +2985,7 @@ answers `ERROR_NO_DATA`.
 `NotifyAddrChange`, `NotifyRouteChange`,
 `SetIpInterfaceEntry` — STUB.
 
-### wininet.dll  (~1700 LOC, ~50 exports)
+### wininet.dll
 
 > **Status:** plaintext HTTP/1.1 GET works end-to-end (browser_pe +
 > mini_browser PEs use it via WinInet and raw WinSock respectively).
@@ -2947,7 +3048,7 @@ HttpOnly / SameSite attributes are dropped — Set just stashes
 the triple. Cleared at process exit (no on-disk
 persistence).
 
-### winhttp.dll  (~690 LOC, ~35 exports)
+### winhttp.dll
 
 > **Status:** session / connect / open-request / send-request
 > / read-data REAL over plaintext HTTP. WebSocket / async I/O STUB.
@@ -2977,7 +3078,7 @@ read; its flags and property arguments are ignored.
 `WinHttpWebSocket*`, `WinHttpSetStatusCallback`,
 `WinHttpQueryAuthSchemes`, `WinHttpSetCredentials` — STUB.
 
-### crypt32.dll  (~1 330 LOC, ~50 exports)
+### crypt32.dll
 
 > **Status:** crypto helpers are real; everything certificate-shaped fails
 > closed. `CryptGenRandom` draws from the kernel CSPRNG
@@ -3015,12 +3116,12 @@ Benign success (nothing of that kind can exist): `CertCloseStore`,
 `CertDeleteCertificateFromStore`, `CryptMsgClose`, `CryptAcquireContextA/W`
 (sentinel handle), `CryptReleaseContext`.
 
-### secur32.dll  (~380 LOC, ~30 exports)
+### secur32.dll
 
 SSPI facade. `AcquireCredentialsHandleA/W`,
 `InitializeSecurityContextA/W`, `EncryptMessage`, `DecryptMessage`
-— STUB returning success but not actually wrapping data.
-`GetUserNameExA/W` — REAL (returns "DUETOS\admin").
+— STUB: SSPI calls fail closed with `SEC_E_UNSUPPORTED_FUNCTION`.
+`GetUserNameExA/W` — GAP (returns "duetos").
 `LsaLogonUser`, `LsaCallAuthenticationPackage` — STUB.
 
 ---
@@ -3034,7 +3135,7 @@ NULL buffer with a nonzero length. It tries RDRAND when available, then fills
 any remaining bytes with `SYS_RANDOM_BYTES` in chunks of at most 1 MiB. A
 short syscall result fails the request.
 
-### bcrypt.dll  (~870 LOC, ~10 exports)
+### bcrypt.dll
 
 > **Status:** REAL for the algorithm set most callers want.
 > Backed by the in-tree SHA-256 / SHA-384 / SHA-512 / SHA-1 / MD5 /
@@ -3043,11 +3144,9 @@ short syscall result fails the request.
 > kernel CSPRNG via **`SYS_RANDOM_BYTES`** (212) — cryptographically
 > strong on every CPU; it returns `STATUS_UNSUCCESSFUL` if the kernel
 > can't fill the buffer rather than degrading to a counter (audit
-> GS-01 / ulibs-net-2, CWE-338, fixed). **Known limit:** the 32-bit
-> `bcrypt_32.dll` `BCryptGenRandom` is still a v0 in-DLL LCG — wiring
-> it to `SYS_RANDOM_BYTES` is gated on verifying the i386 syscall
-> arg-passing ABI (the `_32` DLLs pass args in `ebx/ecx/edx`, which the
-> native dispatch does not yet remap to `rdi/rsi`).
+> GS-01 / ulibs-net-2, CWE-338, fixed). The 32-bit `bcrypt_32.dll`
+> `BCryptGenRandom` uses the kernel CSPRNG through `SYS_RANDOM_BYTES`
+> and fails closed.
 
 `BCryptOpenAlgorithmProvider`, `BCryptCloseAlgorithmProvider`,
 `BCryptCreateHash`, `BCryptHashData`, `BCryptFinishHash`,
@@ -3077,9 +3176,9 @@ require a 16-byte IV in CBC mode. Verified against FIPS 197
 Appendix B (AES-128 KAT) and NIST AES-256 KAT — both match
 on first-block + round-trip.
 
-GAP: `BCryptHashData` slots and the AES key slot are
-single-threaded (one global of each), so concurrent hashing
-or encryption breaks.
+64-bit `bcrypt.dll` holds 16 hash objects and 8 AES keys per process;
+slots are claimed atomically. GAP: only concurrent use of the same
+object is unsafe.
 
 Fail-closed contract (LSEC-sec-crypto): `SetProperty(ChainingMode)`
 accepts only the exact `ChainingModeCBC` / `ChainingModeECB` values;
@@ -3102,7 +3201,7 @@ import / sign / verify, key derivation (`BCryptDeriveKeyPBKDF2` etc.).
 
 ## 6. Multimedia
 
-### winmm.dll  (~250 LOC, ~10 exports)
+### winmm.dll
 
 `timeGetTime`, `timeBeginPeriod`, `timeEndPeriod`,
 `timeGetDevCaps` — REAL.
@@ -3121,7 +3220,9 @@ callback. `TIME_KILL_SYNCHRONOUS` makes `timeKillEvent` wait for a
 callback already running, one-shot timers included (a callback
 killing its own timer does not wait). Host test: `test_w3eg4_winmm`.
 `PlaySoundW` — STUB silent. `mciSendStringW` — STUB.
-`waveOut*` — STUB (T12-03 — needs HDA backend wiring).
+`waveOut*` / `waveIn*` — PCM moves through `SYS_AUDIO_WRITE` /
+`SYS_AUDIO_READ` to the HDA streams. GAP: `waveOutWrite` stamps
+`WHDR_DONE` at once and no completion callback is delivered.
 
 ### dsound.dll, ddraw.dll, xaudio2_8.dll, xinput1_4.dll
 
@@ -3133,11 +3234,15 @@ Covered under DirectX peripheral DLLs in §7.
 
 > **Status:** real COM-vtable shapes at canonical Win SDK ABI
 > slots; software rasterizer behind D3D9 / D3D11 / D3D12;
-> no real GPU; no shader execution; no Z-buffer.
+> no real GPU. D3D11 and D3D12 execute a DXBC SM4/SM5 subset for
+> vertex and pixel shaders in a software VM
+> (`userland/libs/dx_dxbc_vm.h`), with depth, blending and texture
+> sampling (stencil on D3D11 only), within the `DXBC_MAX_*` caps. No
+> geometry, hull, domain or compute shaders; no D3D9 shaders.
 > See [`wiki/subsystems/DirectX.md`](../subsystems/DirectX.md)
 > for the live narrative.
 
-### d3d9.dll  (~980 LOC) — `Direct3DCreate9{,Ex}`,
+### d3d9.dll — `Direct3DCreate9{,Ex}`,
                                   `DuetOS_D3D9_PeekBackBuffer`
 
 **IDirect3D9** vtable slots — REAL: 0..2 IUnknown, 4
@@ -3148,11 +3253,13 @@ GetAdapterIdentifier, 6..13, 15. `Direct3DCreate9Ex` returns
 instead of calling Ex slots past the 17-slot table.
 
 **IDirect3DDevice9** vtable slots (canonical d3d9.h order) —
-REAL: 0..2 IUnknown, 17 Present, 23 CreateTexture (BGRA8 backing
-storage), 26 CreateVertexBuffer, 27 CreateIndexBuffer, 41
+REAL: 0..2 IUnknown, 3 TestCooperativeLevel, 4
+GetAvailableTextureMem (a fixed 256 MiB), 7 GetDeviceCaps, 9
+GetCreationParameters, 15 GetNumberOfSwapChains, 16
+Reset, 17 Present, 23 CreateTexture (BGRA8 backing storage), 26 CreateVertexBuffer, 27 CreateIndexBuffer, 41
 BeginScene, 42 EndScene, 43 Clear, 44 SetTransform, 45
 GetTransform, 47 SetViewport, 57 SetRenderState, 58
-GetRenderState, 65 SetTexture (no-op), 81 DrawPrimitive,
+GetRenderState, 81 DrawPrimitive,
 82 DrawIndexedPrimitive, 83 DrawPrimitiveUP, 89 SetFVF, 90
 GetFVF, 100 SetStreamSource, 104 SetIndices. SetStreamSource /
 SetIndices hold a COM reference on the bound buffer; draws skip any
@@ -3161,9 +3268,18 @@ primitive whose vertex or index lies past the bound buffer's end
 `D3DERR_INVALIDCALL`). GAP: streams 1..15 are accepted and ignored.
 Host test: `test_w3eg4_d3d9`.
 
-STUB: every other slot (Reset, GetSwapChain, GetBackBuffer,
-SetMaterial, lighting, clip planes, vertex shaders 91..99,
-pixel shaders 106..114, queries 118).
+STUB / GAP:
+- 14 GetSwapChain and 18 GetBackBuffer return the device object itself
+  with `S_OK`, not a swap chain or a surface. A method called on the
+  result runs a device slot: surface `LockRect` lands on an
+  unimplemented slot, `ReleaseDC` lands on `Reset`, and swap-chain
+  `Present` lands on `TestCooperativeLevel`, so it returns success and
+  shows nothing.
+- 8 GetDisplayMode always reports 1280x720 at 60 Hz; 19
+  GetRasterStatus always reports scan line 0, not in vertical blank.
+- 20 SetDialogBoxMode and 65 SetTexture return success and do nothing.
+- Every other slot (SetMaterial, lighting, clip planes, vertex shaders
+  91..99, pixel shaders 106..114, queries 118).
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
@@ -3178,47 +3294,62 @@ pixel shaders 106..114, queries 118).
 | `Direct3DCreate9Ex` | REAL | `kOffPinHresultSOk` |
 <!-- AUTO:thunks-by-dll END -->
 
-### d3d11.dll  (~1 855 LOC) — `D3D11CreateDevice`, `D3D11CreateDeviceAndSwapChain`
+### d3d11.dll — `D3D11CreateDevice`, `D3D11CreateDeviceAndSwapChain`
 
 **ID3D11Device** vtable slots — REAL: 0..2 IUnknown, 3
-CreateBuffer, 5 CreateTexture2D, 9 CreateRenderTargetView,
-11 CreateInputLayout, 12 CreateVertexShader, 15
-CreatePixelShader, 20 CreateBlendState, 21
-CreateDepthStencilState, 22 CreateRasterizerState, 23
-CreateSamplerState, 29 CheckFormatSupport, 30
-CheckMultisampleQualityLevels, 33 CheckFeatureSupport, 37
+CreateBuffer, 5 CreateTexture2D, 7 CreateShaderResourceView
+(textures), 9 CreateRenderTargetView, 10 CreateDepthStencilView (textures), 11
+CreateInputLayout, 12 CreateVertexShader, 15 CreatePixelShader, 20
+CreateBlendState, 21 CreateDepthStencilState, 22
+CreateRasterizerState, 23 CreateSamplerState, 29 CheckFormatSupport,
+30 CheckMultisampleQualityLevels, 33 CheckFeatureSupport, 37
 GetFeatureLevel, 40 GetImmediateContext.
 
-STUB: 4 CreateTexture1D, 6 CreateTexture3D, 7
-CreateShaderResourceView, 8 CreateUnorderedAccessView,
-10 CreateDepthStencilView, 13 CreateGeometryShader,
-14 CreateGeometryShaderWithStreamOutput, 16 CreateHullShader,
-17 CreateDomainShader, 18 CreateComputeShader, 19
-CreateClassLinkage, 24 CreateQuery, 25 CreatePredicate, 26
-CreateCounter, 27 CreateDeferredContext, 28 OpenSharedResource.
+GAP: 4 CreateTexture1D and 6 CreateTexture3D return `S_OK` but ignore
+the initial data and the format, and clamp width and height to 1024. A
+3D texture keeps one 2D slice; the depth is dropped.
+
+STUB that succeeds with a dummy object: 8 CreateUnorderedAccessView,
+13 CreateGeometryShader, 14
+CreateGeometryShaderWithStreamOutput, 16 CreateHullShader, 17
+CreateDomainShader, 18 CreateComputeShader, 19 CreateClassLinkage,
+24..26 CreateQuery / CreatePredicate / CreateCounter, 27
+CreateDeferredContext, 28 OpenSharedResource. A program sees success,
+and nothing runs the object. The other slots up to 42 return an
+error.
 
 **ID3D11DeviceContext** (canonical d3d11.h order) — REAL: 0..2
-IUnknown, 9 PSSetShader, 11 VSSetShader, 12 DrawIndexed, 13
+IUnknown, 7 VSSetConstantBuffers, 8 PSSetShaderResources, 9
+PSSetShader, 10 PSSetSamplers, 11 VSSetShader, 12 DrawIndexed, 13
 Draw, 14 Map (validates `map_type` ∈ {READ, WRITE, READ\_WRITE,
 WRITE\_DISCARD, WRITE\_NO\_OVERWRITE}; routes WRITE\_NO\_OVERWRITE
 on buffers to the same backing storage; rejects
 WRITE\_NO\_OVERWRITE on textures with `E_INVALIDARG`; records
 the last map\_type per buffer for read-back via
-`DuetOS_D3D11_PeekBufferMapType`), 15 Unmap, 17
-IASetInputLayout, 18
-IASetVertexBuffers, 19 IASetIndexBuffer, 20
-DrawIndexedInstanced, 21 DrawInstanced, 24
+`DuetOS_D3D11_PeekBufferMapType`), 15 Unmap, 16
+PSSetConstantBuffers, 17 IASetInputLayout, 18 IASetVertexBuffers, 19
+IASetIndexBuffer, 20 DrawIndexedInstanced, 21 DrawInstanced, 24
 IASetPrimitiveTopology, 33 OMSetRenderTargets, 35
-OMSetBlendState (no-op), 36 OMSetDepthStencilState (no-op),
-43 RSSetState (no-op), 44 RSSetViewports, 45
-RSSetScissorRects (no-op), 48 UpdateSubresource, 50
-ClearRenderTargetView, 110 Flush, 113 GetType.
+OMSetBlendState, 36 OMSetDepthStencilState, 43 RSSetState, 44
+RSSetViewports, 45 RSSetScissorRects, 46 CopySubresourceRegion, 47
+CopyResource, 48 UpdateSubresource, 50 ClearRenderTargetView, 53
+ClearDepthStencilView, the state getters in 72..96, 110 ClearState,
+111 Flush, 112 GetType, 113 GetContextFlags. RSSetScissorRects clips
+software-rasterized draws when the bound rasterizer state sets
+`ScissorEnable`. GAP: a draw recorded on the Vulkan tape (a swap-chain
+draw with no DXBC shaders, VS constant buffer, depth, blending or
+texture) is not scissored.
 
-STUB: every other slot (constant buffers, shader resource
-views, samplers, predication, geometry/hull/domain stages,
-async queries, indirect draws, dispatch, copy operations,
-SOSetTargets, OMSetRenderTargetsAndUnorderedAccessViews,
-ClearUnorderedAccessView*, ClearState, ResolveSubresource).
+STUB: 29 GetData ignores the query object, zero-fills the caller's
+buffer and returns `S_OK`: an event query never reads TRUE, so a
+program that waits for one never ends, and an occlusion query always
+reads 0 samples. 27 Begin and 28 End do nothing.
+
+STUB: the other slots (VSSetShaderResources, VSSetSamplers,
+geometry/hull/domain/compute setters, predication, indirect draws,
+dispatch, SOSetTargets, OMSetRenderTargetsAndUnorderedAccessViews,
+ClearUnorderedAccessView*, GenerateMips, ResolveSubresource, command
+lists).
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
@@ -3235,7 +3366,7 @@ ClearUnorderedAccessView*, ClearState, ResolveSubresource).
 | `D3D11CreateDeviceAndSwapChain` | REAL | `kOffPinD3d11NoDevice` |
 <!-- AUTO:thunks-by-dll END -->
 
-### d3d12.dll  (~1 904 LOC) — `D3D12CreateDevice`, `D3D12GetDebugInterface`, `D3D12SerializeRootSignature`
+### d3d12.dll — `D3D12CreateDevice`, `D3D12GetDebugInterface`, `D3D12SerializeRootSignature`
 
 **ID3D12Device** (canonical d3d12.h order) — REAL: 0..2
 IUnknown, 7 GetNodeCount, 8 CreateCommandQueue, 9
@@ -3244,12 +3375,13 @@ CreateCommandAllocator, 10 CreateGraphicsPipelineState
 CreateComputePipelineState (topology-undef PSO), 12
 CreateCommandList, 13 CheckFeatureSupport, 14
 CreateDescriptorHeap, 15 GetDescriptorHandleIncrementSize,
-16 CreateRootSignature, 20 CreateRenderTargetView, 27
+16 CreateRootSignature, 18 CreateShaderResourceView, 20
+CreateRenderTargetView, 21 CreateDepthStencilView, 27
 CreateCommittedResource (BUFFER + TEXTURE2D dimensions),
 36 CreateFence, 37 GetDeviceRemovedReason.
 
-STUB: 17..19 CreateConstantBufferView / SRV / UAV, 21
-CreateDepthStencilView, 22 CreateSampler, 23..26
+STUB: 17 CreateConstantBufferView, 19
+CreateUnorderedAccessView, 22 CreateSampler, 23..26
 CopyDescriptors{,Simple} / GetResourceAllocationInfo /
 GetCustomHeapProperties, 28..35 CreateHeap /
 CreatePlacedResource / CreateReservedResource /
@@ -3271,23 +3403,26 @@ emitting one `[d3d12] ResourceBarrier StateBefore mismatch:
 recorded=… declared=… after=…` line via SYS_DEBUG_PRINT for
 the first three mismatches; ALIASING / UAV are no-op
 success), 29 SetComputeRootSignature (no-op),
-30 SetGraphicsRootSignature, 43 IASetIndexBuffer, 44
+30 SetGraphicsRootSignature, 32 SetGraphicsRootDescriptorTable,
+38 SetGraphicsRootConstantBufferView, 40
+SetGraphicsRootShaderResourceView, 43 IASetIndexBuffer, 44
 IASetVertexBuffers (walks `n` views from `start_slot`,
 populating each of the 32 IA slots independently so the
 PSO's per-element InputSlot can pick the right VB per
 attribute), 46 OMSetRenderTargets, 47
-ClearDepthStencilView (no-op), 48 ClearRenderTargetView.
+ClearDepthStencilView, 48 ClearRenderTargetView.
 
-STUB: every other slot (all root-table / root-32-bit /
-root-CBV/SRV/UAV setters at slots 31..42, ExecuteBundle,
+STUB: every other slot (the compute root setters, the root
+32-bit-constant and UAV setters, ExecuteBundle,
 SetDescriptorHeaps, every Begin/End-Query and predicate slot,
 ClearUnorderedAccessView*, DiscardResource, SetMarker,
 ExecuteIndirect, OMSetBlendFactor, OMSetStencilRef,
 SOSetTargets, the Dispatch / CopyBufferRegion / CopyResource /
 CopyTiles / ResolveSubresource family).
 
-**ID3D12CommandQueue** — REAL: ExecuteCommandLists, Signal, Wait,
-GetTimestampFrequency. STUB: UpdateTileMappings,
+**ID3D12CommandQueue** — REAL: ExecuteCommandLists, Signal,
+GetTimestampFrequency. `Wait` does nothing: the software queue
+finishes work at once. STUB: UpdateTileMappings,
 CopyTileMappings, GetClockCalibration, GetDesc.
 
 **ID3D12Resource** — REAL: Map, Unmap, GetDesc,
@@ -3318,7 +3453,7 @@ handles; QueryInterface + Release work; methods are STUB.
 | `D3D12SerializeRootSignature` | REAL | `kOffPinD3d12NoDevice` |
 <!-- AUTO:thunks-by-dll END -->
 
-### dxgi.dll  (~795 LOC) — `CreateDXGIFactory{,1,2}`, `DXGIGetDebugInterface{,1}`, `DXGIDeclareAdapterRemovalSupport`
+### dxgi.dll — `CreateDXGIFactory{,1,2}`, `DXGIGetDebugInterface{,1}`, `DXGIDeclareAdapterRemovalSupport`
 
 **IDXGIFactory / IDXGIFactory1 / IDXGIFactory2** — REAL:
 IUnknown, EnumAdapters, EnumAdapters1, CreateSwapChain,
@@ -3367,28 +3502,29 @@ GetFrameStatistics, GetLastPresentCount.
 | `CreateDXGIFactory2` | REAL | `kOffPinDxgiNoFactory` |
 <!-- AUTO:thunks-by-dll END -->
 
-### d2d1.dll  (~620 LOC) — `D2D1CreateFactory`
+### d2d1.dll — `D2D1CreateFactory`
 
-**ID2D1Factory** — REAL: CreateHwndRenderTarget. STUB:
-ReloadSystemMetrics, GetDesktopDpi, the rectangle / rounded-
-rectangle / ellipse / geometry / stroke-style factory methods,
+**ID2D1Factory** — REAL: CreateRoundedRectangleGeometry,
+CreateHwndRenderTarget. STUB: ReloadSystemMetrics, GetDesktopDpi,
+the rectangle / ellipse / path geometry / stroke-style factory
+methods,
 CreateDxgiSurfaceRenderTarget, CreateDCRenderTarget.
 
 **ID2D1HwndRenderTarget** — REAL, at the SDK `d2d1.h` slots (8
 CreateSolidColorBrush, 15..23 Draw/Fill primitives and geometry,
 27 DrawText, 30/31 Set/GetTransform, 45/46 axis-aligned clip, 47
 Clear, 48 BeginDraw, 49 EndDraw, 53 GetSize, 58 Resize, 59
-GetHwnd). Every other slot is an inert stub; the old v0 aliases
+GetHwnd). GAP: DrawText draws non-ASCII characters as `?`. Every
+other slot is an inert stub; the old v0 aliases
 at 26/27/28/29/32/38/57 (which ran a different method with a
 different signature) are gone. STUB: DrawTextLayout,
 DrawGlyphRun, DrawBitmap, FillMesh, every gradient brush, every
 bitmap method, layers. Host test: `test_w3eg4_d2d1_slots`.
 
-**ID2D1SolidColorBrush** — REAL: AddRef / Release / vtable
-shape. Brush colour mutate / opacity / transform are STUB
-(callers re-create the brush).
+**ID2D1SolidColorBrush** — REAL: AddRef / Release, SetColor /
+GetColor, SetOpacity / GetOpacity, SetTransform / GetTransform.
 
-### dwrite.dll  (~330 LOC) — `DWriteCreateFactory`
+### dwrite.dll — `DWriteCreateFactory`
 
 **IDWriteFactory** — REAL: CreateTextFormat, CreateTextLayout
 (returns object; doesn't actually shape glyphs). STUB:
@@ -3401,16 +3537,15 @@ default: DEFAULT / 0 / 0), 20 GetFontFamilyNameLength, 21
 GetFontFamilyName, 25 GetFontSize. The layout inherits the same
 slots. Host test: `test_w3eg4_dwrite_slots`.
 
-**IDWriteTextLayout** — REAL: GetMaxWidth (slot 42),
-GetMaxHeight (slot 43), GetMetrics (slot 60 — monospace
-approximation, fixed cell sizes derived from the requested
-font size), HitTestPoint (slot 64 — single-line monospace,
-returns column = floor(pointX / cell\_w), trailing-half flag,
-inside-bounds flag, and a populated DWRITE\_HIT\_TEST\_METRICS).
-STUB: GetClusterMetrics, HitTestTextPosition,
-HitTestTextRange, every range-property setter.
+**IDWriteTextLayout** — REAL: SetMaxWidth / SetMaxHeight (28, 29),
+GetMaxWidth / GetMaxHeight (42, 43), GetLineMetrics (59), GetMetrics
+(60), GetOverhangMetrics (61), DetermineMinWidth (63), HitTestPoint
+(64), HitTestTextPosition (65). A fixed-cell monospace approximation
+is the fallback when the kernel text measurement is unavailable.
+STUB: GetClusterMetrics, HitTestTextRange, every range-property
+setter.
 
-### dinput8.dll  (~790 LOC) — `DirectInput8Create`
+### dinput8.dll — `DirectInput8Create`
 
 **IDirectInput8W/A** (11 slots, dinput.h order) — REAL: `CreateDevice`
 (keyboard / mouse / 4-slot gamepad GUIDs via `GUID_SysKeyboard`,
@@ -3447,17 +3582,17 @@ so a caller that blocks on it without a timeout hangs. STUB (`DIERR_UNSUPPORTED`
 `RunControlPanel`, `Escape`, `SendDeviceData`, `EnumEffectsInFile`,
 `WriteEffectToFile`, `BuildActionMap`, `SetActionMap`, `GetImageInfo`.
 
-### xinput1_4.dll  (~127 LOC) — `XInputGetState`, `XInputSetState`, `XInputGetCapabilities`, `XInputGetBatteryInformation`, `XInputGetKeystroke`, `XInputEnable`
+### xinput1_4.dll — `XInputGetState`, `XInputSetState`, `XInputGetCapabilities`, `XInputGetBatteryInformation`, `XInputGetKeystroke`, `XInputEnable`
 
 **Bound to real hardware since 2026-08-05.** Every export issues
 `SYS_GAMEPAD_STATE` (230) with a slot index (0..3) and receives a
-44-byte kernel-owned wire snapshot of the `hid_gamepad` driver's
+kernel-owned wire snapshot (44 bytes, or 48 with battery fields) of the `hid_gamepad` driver's
 slot table. The DLL never hands the kernel report data — the
 kernel is the only writer of gamepad state, and the syscall has no
 write arm. The userland wire twin (`xinput_wire.h`) mirrors the
 kernel twin in `kernel/subsystems/win32/input_syscall.h`; both
-sides `static_assert` the 44-byte size, and the kernel rejects any
-`rdx` that is not exactly that.
+sides `static_assert` the sizes, and the kernel rejects any `rdx`
+that is not exactly 44 or 48.
 
 - `XInputGetState` — REAL. Maps the wire snapshot to
   `XINPUT_STATE`: packet number, button mask, both triggers, both
@@ -3469,17 +3604,16 @@ sides `static_assert` the 44-byte size, and the kernel rejects any
   kernel's 8-bit values to XInput's 16-bit range by `* 257`, so
   `0xFF` maps exactly to `0xFFFF`. The flags filter argument is
   ignored because every DuetOS slot is a gamepad.
-- `XInputSetState` — REAL. Validates `vibration != NULL` and slot bounds
-  (`ERROR_BAD_ARGUMENTS` = 160), queries slot connection
+- `XInputSetState` — REAL. Validates `vibration != NULL`
+  (`ERROR_BAD_ARGUMENTS` = 160), slot bounds and connection
   (`ERROR_DEVICE_NOT_CONNECTED` = 1167), honours the `XInputEnable` mute
   latch (driving `(0, 0)` while muted and restoring on re-enable), and
   dispatches motor speeds through `SYS_GAMEPAD_RUMBLE` (234, `kCapInput`)
   to the bound xHCI Interrupt-OUT / HID `SET_REPORT` sink (`xinput1_4.dll`
   and `xinput1_3.dll`; pinned by `tests/host/test_hid_rumble_ffb.cpp`).
-- `XInputGetBatteryInformation` — GAP: the connection state is
-  real, but every connected pad is reported `BATTERY_TYPE_WIRED` /
-  `BATTERY_LEVEL_FULL`. No battery level is plumbed through the
-  HID driver. Revisit with wireless receivers.
+- `XInputGetBatteryInformation` — REAL: battery type and level come
+  from the 48-byte snapshot, falling back to the 44-byte one. A pad
+  that reports no battery gets defaults.
 - `XInputGetKeystroke` — REAL. Per-slot (`0..3`) digital edge
   detection across all 14 buttons, 2 analog triggers (threshold
   30), and 2x8-way analog thumbsticks into a bounded `VK_PAD_*`
@@ -3503,7 +3637,7 @@ and `VK_PAD_*` keystroke queue are host-tested by
 PE fixture exercises the DLL in the ring-3 battery, where the codes
 it checks are the real connection state.
 
-### xaudio2_8.dll  (~315 LOC) — `XAudio2Create`, `CreateAudioReverb`, `CreateAudioVolumeMeter`
+### xaudio2_8.dll — `XAudio2Create`, `CreateAudioReverb`, `CreateAudioVolumeMeter`
 
 **IXAudio2** vtable — REAL: CreateMasteringVoice,
 CreateSourceVoice, StartEngine, StopEngine, RegisterForCallbacks /
@@ -3542,63 +3676,62 @@ inside `OnLoopEnd`). `Stop` pauses the voice without clearing a pending
 `FlushSourceBuffers` drops queued buffers and clears a pending `ExitLoop` when
 no buffer remains active. Host test: `test_w3eg4_xaudio2`.
 
-### dsound.dll  (~370 LOC) — `DirectSoundCreate{,8}`, `DirectSoundEnumerateA/W`, `GetDeviceID`
+### dsound.dll — `DirectSoundCreate{,8}`, `DirectSoundEnumerateA/W`, `GetDeviceID`
 
 **IDirectSound8** vtable — REAL: SetCooperativeLevel,
 CreateSoundBuffer. **IDirectSoundBuffer** — REAL: Lock, Unlock,
-Play, Stop, GetCurrentPosition. STUB: audio actually plays
-(same gating as XAudio2).
+Play, Stop, GetCurrentPosition. PCM is submitted to the kernel mixer
+on Play. GAP: `DSBPLAY_LOOPING` is ignored.
 
-### ddraw.dll  (~380 LOC) — `DirectDrawCreate{,Ex}`, `DirectDrawEnumerateA/W`
+### ddraw.dll — `DirectDrawCreate{,Ex}`, `DirectDrawEnumerateA/W`
 
 **IDirectDraw7** vtable — REAL: SetCooperativeLevel,
 SetDisplayMode (recorded but ignored), CreateSurface.
 **IDirectDrawSurface7** — REAL: Lock, Unlock, Blt (COLORFILL).
 STUB: hardware overlay, video memory paging, palette.
 
-### d3dcompiler.dll  (~1 771 LOC) — `D3DCompile`, `D3DCompile2`, `D3DCreateBlob`, `D3DReflect`, `D3DDisassemble`
+### d3dcompiler.dll — `D3DCompile`, `D3DCompile2`, `D3DCreateBlob`, `D3DReflect`, `D3DDisassemble`
 
 **Shipped and preloaded.** Front-ends a real in-process HLSL
-compiler. REAL: a recursive-descent lexer/parser over a small HLSL
-subset (struct decls, `cbuffer`, function defs, `+ - * /` /
-unary-`-` / parenthesised / field-access / call / type-constructor
-expressions) and a deterministic DXBC-shaped bytecode emitter
+compiler. REAL: a recursive-descent lexer/parser over an HLSL
+subset (structs, `cbuffer`, `Texture2D`, `SamplerState`, float vector
+and `float4x4` types, arithmetic, comparisons, swizzles, write masks,
+constructors, `mul` / `dot` / `lerp` / `saturate` / `Sample` / `clip`
+/ `discard` / math intrinsics, `if`/`else`) and a deterministic DXBC
+emitter
 (`DXBC` magic + FNV-1a hash + SHEX/ISGN/OSGN/STAT chunks). Blobs
 are wrapped in canonical `ID3DBlob` COM objects; a second compile
-of identical source is byte-exact; `D3DReflect` round-trips the
-blob; `DuetOS_D3DCompiler_PeekBlobMagic` exposes the magic for
+of identical source is byte-exact. GAP: source outside the subset that
+still looks like a shader compiles with `S_OK` to a placeholder blob
+with no shader instructions. `D3DReflect` ignores the
+requested interface and returns an `ID3DBlob` copy with `S_OK`, so a
+caller that asked for `ID3D11ShaderReflection` calls through the wrong
+vtable (STUB); `DuetOS_D3DCompiler_PeekBlobMagic` exposes the magic for
 smoke tests.
 
-GAP: the emitted bytecode is **not executed** by the d3d11/d3d12
-draw path — the rasterizer stays pass-through. STUB: texture /
-sampler grammar, control flow, intrinsic library, optimisation.
-`d3dcompiler_47.dll` (versioned alias) is not built today. See
+The d3d11/d3d12 draw paths execute the emitted vertex and pixel
+shaders (see the §7 status). GAP: HLSL outside the subset above, and
+no optimisation. `d3dcompiler_47.dll` is preloaded too. See
 [`wiki/subsystems/DirectX.md`](../subsystems/DirectX.md) for the
 HLSL-subset narrative.
 
-### vulkan-1.dll  (~1 043 LOC) — `vkGetInstanceProcAddr`, `vkCreateInstance`, `vkEnumeratePhysicalDevices`, …
+### vulkan-1.dll — `vkGetInstanceProcAddr`, `vkCreateInstance`, `vkEnumeratePhysicalDevices`, …
 
 **Shipped and preloaded.** Thin thunks over `SYS_VK_CALL`
 (syscall 211) into the in-kernel Vulkan ICD
-(`kernel/subsystems/graphics/graphics_vk.cpp`). REAL (v0 bind
-set): `vkCreateInstance` / `vkDestroyInstance`,
-`vkEnumeratePhysicalDevices`, `vkCreateDevice` /
-`vkDestroyDevice`, `vkGetDeviceQueue`, `vkDeviceWaitIdle` /
-`vkQueueWaitIdle`, `vkEnumerateInstanceVersion`, and the
-string→fn-ptr `vkGetInstanceProcAddr` / `vkGetDeviceProcAddr`
-lookup.
-
-STUB: buffer/memory/image creation (needs user-mappable shared
-memory), command-buffer record+submit, swapchain / surface / WSI,
-SPIR-V module create. These return `VK_ERROR_INITIALIZATION_FAILED`
-so a caller's `if (result != VK_SUCCESS) return;` early-exit works
-cleanly — many apps then fall back to D3D11.
+(`kernel/subsystems/graphics/graphics_vk.cpp`). REAL: the export
+list in `kernel/CMakeLists.txt` covers instance and device, buffers,
+images, memory allocation and mapping, command-buffer record and
+submit, pipelines and descriptors, shader-module creation, and
+surface / swapchain / present, all over the in-kernel software ICD.
+Which recorded commands move pixels is listed in
+[`Vulkan-ICD.md`](../subsystems/Vulkan-ICD.md).
 
 ---
 
 ## 8. COM / automation
 
-### ole32.dll  (~650 LOC, ~31 exports)
+### ole32.dll
 
 > **Status:** lightweight local COM runtime. `CoInitializeEx` /
 > `CoUninitialize` track per-thread apartment mode and init depth;
@@ -3626,16 +3759,18 @@ only for now; unknown CLSIDs return `REGDB_E_CLASSNOTREG`.
 `CoRegisterClassObject`, `CoRevokeClassObject` — REAL process-local
 factory table. `RegisterDragDrop`, `RevokeDragDrop`,
 `CoInitializeSecurity`, `CoSetProxyBlanket` — compatibility success
-facades. `CoGetMalloc`, `GetRunningObjectTable`,
-`CreateStreamOnHGlobal`, `GetHGlobalFromStream` — STUB.
+facades. `CoGetMalloc` and `CreateStreamOnHGlobal` are implemented;
+`GetRunningObjectTable` — STUB. `GetHGlobalFromStream` — GAP: the
+handle it returns is not the stream's data block, so `GlobalLock`
+reads internal stream data instead of the bytes written. Compound-file
+storage (`Stg*`) and file and item monikers exist.
 
-**MISSING entirely:** cross-process apartments, RPC marshalling,
-OBJREFs, monikers, structured storage (StgCreateStorageEx, etc.),
-persistent COM, classic OLE embedding, and a functional IFileDialog /
+**MISSING:** DCOM, cross-process apartments, RPC marshalling,
+OBJREFs, persistent COM, classic OLE embedding, and a functional IFileDialog /
 native picker method surface behind the FileOpenDialog/FileSaveDialog
 registrations.
 
-### oleaut32.dll  (~190 LOC, ~10 exports)
+### oleaut32.dll
 
 The export list in `kernel/CMakeLists.txt` fixes these import ordinals.
 
@@ -3649,6 +3784,7 @@ The export list in `kernel/CMakeLists.txt` fixes these import ordinals.
 | 8 | `VariantInit` |
 | 9 | `VariantClear` |
 | 10 | `VariantCopy` |
+| 12 | `VariantChangeType` |
 | 149 | `SysStringByteLen` |
 | 150 | `SysAllocStringByteLen` |
 
@@ -3661,14 +3797,20 @@ in `VariantCopy`).
 `SysStringLen`, `SysStringByteLen` — REAL.
 
 **MISSING:** type library API (LoadTypeLib, ITypeInfo),
-IDispatch interface support, safe-array API beyond basics.
+IDispatch interface support, the whole SafeArray API.
 
 ---
 
 ## 9. Major DLLs we don't ship at all
 
-A real Windows app reaches into far more DLLs than the 44 we
-ship. Here's what's *not* shipped — grouped by what would unlock
+A real Windows app reaches into far more DLLs than we ship. The
+shipped set is `kPreloadTable` in `kernel/proc/spawn.cpp` (32-bit:
+`kPreloadTablePe32`). `CanonicalizeDllAlias`
+(`kernel/loader/pe_loader.h`) also maps some other names onto shipped
+DLLs, among them `wsock32` to `ws2_32`, `xinput9_1_0` to
+`xinput1_4`, `sspicli` to `secur32`, `xaudio2_7` / `_9` to
+`xaudio2_8` and `d3dcompiler_43` / `_46` to `d3dcompiler_47`. A
+shipped DLL can still be mostly stubs. Here's what's *not* shipped — grouped by what would unlock
 if we did. PE imports of these names fail at PeLoad today. DLLs we
 **do** ship — including `vulkan-1.dll` and `d3dcompiler.dll` — are
 covered in [§7 (DirectX surface)](#7-directx-surface-peer-of-win32-7000-loc)
@@ -3686,10 +3828,6 @@ above and are deliberately absent from this list.
 - **d3d10.dll** / **d3d10core.dll** / **d3d10_1.dll** —
   Direct3D 10. Mostly subsumed by D3D11 callers but a few
   legacy apps still link these.
-- **d3dcompiler_47.dll** — versioned alias of the shipped
-  `d3dcompiler.dll` (see [§7](#7-directx-surface-peer-of-win32-7000-loc));
-  available by adding `d3dcompiler_47` to the duetos_stub_dll
-  list. Not built today.
 - **d3dx*.dll** (d3dx9_43, d3dx10_43, d3dx11_43) — utility
   helpers (mesh loaders, texture loaders, math helpers).
   Many older games still depend on a specific d3dx version.
@@ -3704,22 +3842,17 @@ above and are deliberately absent from this list.
 
 ### Audio / video runtime
 
-- **mmdevapi.dll** — modern audio device enumeration.
-- **avrt.dll** — AVRT / MMCSS for low-latency audio threads.
 - **api-ms-win-mediafoundation-*.dll** — MF API set.
 - **dxva2.dll** / **dxgi1_2..6** — newer DXGI revisions
   beyond what we wrap.
-- **xinput9_1_0.dll**, **xinput1_2.dll** — older XInput
-  revisions; we ship `xinput1_4.dll` and `xinput1_3.dll` (see §11c).
+- **xinput1_2.dll** — an older XInput revision; we ship
+  `xinput1_4.dll` and `xinput1_3.dll` (see §11c).
 
 ### Networking
 
 - **mswsock.dll** — Winsock SPI provider, completion-port
   primitives (AcceptEx, ConnectEx, TransmitFile).
 - **netapi32.dll** — SMB / NetBIOS / Net API.
-- **dnsapi.dll** — Win32 DNS resolver.
-- **wsock32.dll** — legacy Winsock 1.1.
-- **rpcrt4.dll** — RPC runtime. Without it COM is dead.
 - **fwpuclnt.dll** — Windows Filtering Platform.
 - **iertutil.dll**, **urlmon.dll** — IE / shell URL helpers.
 - **bits.dll** — Background Intelligent Transfer Service.
@@ -3765,7 +3898,7 @@ above and are deliberately absent from this list.
 ### Speech / accessibility / IME
 
 - **sapi.dll** — SAPI5.
-- **oleacc.dll**, **uiautomationcore.dll** — accessibility.
+- **oleacc.dll** — accessibility.
 - **msctf.dll** — Text Services Framework. (`imm32.dll` is now shipped; see §11c.)
 
 ### Storage / removable / device
@@ -3806,11 +3939,10 @@ above and are deliberately absent from this list.
 ### Foundational
 
 - **HLSL / DXC compiler** — `D3DCompile` / `D3DCompile2` are
-  real in `userland/libs/d3dcompiler/`: lex + parse + DXBC-
-  shaped blob emission. `D3DCompileFromFile` and the full DXIL
-  toolchain are still missing, and the d3d11/d3d12 draw path
-  still ignores the bytecode (closest the GPU gets is the
-  pass-through rasterizer in `dx_raster.h`).
+  real in `userland/libs/d3dcompiler/`: lex + parse + DXBC
+  emission for an HLSL subset, which the d3d11/d3d12 software VM
+  executes. `D3DCompileFromFile` and the full DXIL toolchain are
+  still missing.
 - **Real GPU drivers** — DXGK / WDDM, vendor-specific kernel
   miniports (NVIDIA, AMD, Intel). Our "GPU" is a CPU
   rasterizer.
@@ -3832,15 +3964,10 @@ above and are deliberately absent from this list.
 
 ### Graphics specifics
 
-- **Z-buffer** — D3D depth-stencil binding + test.
-- **Texture sampling** — D3D shader resource views,
-  sampler states applied in raster.
 - **Render-target formats beyond BGRA8** — no R8 / R16F /
   RGBA16F / depth formats.
 - **MSAA / anti-aliasing** — every triangle is integer-pixel
   fill.
-- **Blending** — `OMSetBlendState` is a no-op; alpha blending
-  not honoured by the rasterizer.
 - **Compute** — `Dispatch`, UAVs, structured buffers — STUB.
 - **Indirect draws** — `DrawInstancedIndirect` etc. — STUB.
 - **Multi-stream input layouts** — both D3D11 and D3D12 honour
@@ -3851,6 +3978,7 @@ above and are deliberately absent from this list.
   dx\_demo's `test_d3d12_multistream` covers POSITION on slot 0
   + COLOR on slot 3 end-to-end.
 - **Tessellation** — hull / domain / GS shaders not run.
+- **D3D9 shaders** — not executed.
 
 ### Process / threading
 
@@ -3934,8 +4062,9 @@ above and are deliberately absent from this list.
 
 ### Audio / video
 
-- **Real audio output** (HDA mixer) — STUB silent.
-- **Audio capture** — STUB.
+- **Audio output and capture** — PCM reaches the HDA streams
+  (`SYS_AUDIO_WRITE` / `SYS_AUDIO_READ`). GAP: no `waveOut`
+  completion callbacks; `PlaySoundW` is silent.
 - **MIDI** — STUB.
 - **Webcam / WIA / MediaCapture** — STUB.
 - **Hardware video decode** (DXVA2 / D3D11 video) — STUB.
@@ -3945,22 +4074,24 @@ above and are deliberately absent from this list.
 - **CLR runtime** — MISSING entirely. Managed PEs don't load.
 - **WinRT activation** — MISSING. UWP apps don't load.
 - **WinUI / XAML** — MISSING.
-- **API Sets** — partially: ucrtbase exists but the
-  api-ms-win-* forwarders don't.
+- **API Sets** — `api-ms-win-*` names resolve through the
+  loader's static table; a contract missing from it fails to
+  bind.
 
 ### Window manager / desktop
 
 - **Modal dialogs** — x64 user32 invokes the dialog procedure and pumps messages
-  until dismissal. Dialog-unit scaling, tab navigation and child control behavior
-  remain limited (see the user32 section).
+  until dismissal. Child control behavior remains limited (see the user32
+  section).
 - **Menus** — `CreatePopupMenu` / `AppendMenu` /
   `TrackPopupMenu` / `DestroyMenu` and the surrounding
-  property/state queries are REAL. `GetMenu` / `SetMenu`
+  property/state queries are REAL on PE64 and MISSING on PE32.
+  `GetMenu` / `SetMenu`
   (per-HWND HMENU store) and `GetSystemMenu` (synthesized +
   cached standard system menu) are now REAL; `DrawMenuBar`
   triggers a real window redraw but the compositor paints no
   non-client menu band yet (item glyphs unpainted — GAP).
-  `LoadMenu` remains a stub (needs the `.rsrc` loader).
+  `LoadMenuA/W` is REAL on PE64 and MISSING on PE32.
   Submenu marshaling, exclude-rect, and concurrent popups
   across PEs are documented v0 GAPs — see the Menus row in
   the per-method inventory above.
@@ -3969,8 +4100,9 @@ above and are deliberately absent from this list.
 - **Drag and drop** (`DoDragDrop`, IDropTarget) — STUB.
 - **Common controls v6** (ListView, TreeView, Toolbar,
   Rebar, etc.) — STUB.
-- **Real outline fonts / DirectWrite glyph runs** — STUB
-  (we render only the kernel's 8x8 bitmap font).
+- **Real outline fonts / DirectWrite glyph runs** — ASCII uses the
+  8x8 font; other code points use a TTF fallback; selecting an
+  outline face is a GAP.
 - **System tray / shell notification icons** — STUB.
 
 ### Identity / policy
@@ -4004,11 +4136,11 @@ The x64 Win32 runtime has the following memory and scheduling behavior.
 
 - The default heap starts at 64 pages (256 KiB), with 16-byte alignment. A
   cleanly exhausted heap grows by at least 64 pages per expansion, up to
-  `kWin32MaxDefaultHeapPages` (4096 pages, 16 MiB). Corrupt metadata stops
+  `kWin32MaxDefaultHeapPages` (20480 pages, 80 MiB). Corrupt metadata stops
   allocation without growth. Extra heaps keep their fixed mappings.
 - `Win32Vmap` manages the 256 MiB window `[0x40000000, 0x50000000)`. A large
   `MEM_RESERVE` can be populated by incremental sub-range `MEM_COMMIT` calls
-  of up to 16 MiB each. Regions of up to 32 pages retain exact per-page commit
+  of up to 16384 pages (64 MiB) each. Regions of up to 32 pages retain exact per-page commit
   and guard tracking.
 - Win32 threads have private TEBs. Stack growth updates the current TEB’s
   `NT_TIB.StackLimit` to the lowest committed address. The scheduler saves and
@@ -4021,17 +4153,17 @@ see [`wiki/subsystems/Win32-PE-Subsystem.md`](../subsystems/Win32-PE-Subsystem.m
 and the live counter:
 
 ```
-[win32] ntdll bedrock coverage: 50 / 292 (generated table = 50)
+[win32] ntdll bedrock coverage: 63 / 292 (generated table = 63)
 [win32] ntdll full-table entries: 489
 ```
 
 The 489 is "every NT syscall on the target Windows version";
-50 is the count of Nt* calls with real kernel-side routing
+63 is the count of Nt* calls with real kernel-side routing
 through `nt_coverage.cpp`. The rest return
 STATUS_NOT_IMPLEMENTED via `NtReturnNotImpl`.
 
 The split is intentional: every Nt* name resolves at PE load
-(import never fails), but only the 50 reach a real syscall
+(import never fails), but only the 63 reach a real syscall
 handler. Filling out NT coverage is a long-tail track —
 rolling rows from "STATUS_NOT_IMPLEMENTED" to "real" is what
 slowly closes the gap with real Windows.
@@ -4042,36 +4174,15 @@ slowly closes the gap with real Windows.
 
 The kernel preloads a parallel set of i386 (PE32, Machine=0x014C,
 OptHdrMagic=0x10B) DLLs into every PE32 process's address space.
-They are companions to the 44 PE32+ (x86_64) DLLs listed in section
-1; the file basenames inside the build tree differ
+They are companions to the PE32+ (x86_64) DLLs; the file basenames inside the build tree differ
 (`<dll>_32.dll` source, `<dll>.dll` output, set via
 `/out:` basename so the Export Directory's Name field matches the
 i386 importer's descriptor). Sources live in
 `userland/libs/<dll>_32/`.
 
-Today's i386 surface (539 exports, 13 DLLs) — counted from the
-`.def` EXPORTS sections, not estimated:
-
-| DLL          | Exports | Source                                |
-|--------------|---------|---------------------------------------|
-| kernel32     | 121     | `userland/libs/kernel32_32/`         |
-| msvcrt       | 80      | `userland/libs/msvcrt_32/`           |
-| user32       | 155     | `userland/libs/user32_32/`           |
-| gdi32        | 47      | `userland/libs/gdi32_32/`            |
-| advapi32     | 71      | `userland/libs/advapi32_32/`         |
-| comctl32     | 5       | `userland/libs/comctl32_32/`         |
-| comdlg32     | 1       | `userland/libs/comdlg32_32/`         |
-| crypt32      | 10      | `userland/libs/crypt32_32/`          |
-| iphlpapi     | 4       | `userland/libs/iphlpapi_32/`         |
-| shell32      | 2       | `userland/libs/shell32_32/`          |
-| shlwapi      | 1       | `userland/libs/shlwapi_32/`          |
-| ws2_32       | 41      | `userland/libs/ws2_32_32/`           |
-| bcrypt       | 1       | `userland/libs/bcrypt_32/`           |
-
-The set was sized to cover NetSurf 3.11's 446-import surface; the
-function-level audit lives in the git log entry for that slice.
-
-Most exports are safe-ignore stubs. The non-trivial real
+The i386 preload table (`kPreloadTablePe32` in
+`kernel/proc/spawn.cpp`) has 24 entries, and the `.def` files under
+`userland/libs/*_32/` list about 1,500 exports. The non-trivial real
 implementations:
 
 - `ws2_32_32` drives the kernel socket pool via SYS_SOCKET_OP
@@ -4094,9 +4205,11 @@ implementations:
   to its CRT): `OutputDebugStringA` (→ debug sink),
   `GetVersionExA` (XP/NT), `Tls{Alloc,Free,GetValue,SetValue}`,
   `GetACP`/`GetOEMCP`/`GetCPInfo`/`IsValidCodePage`,
-  `HeapCreate`/`HeapDestroy` (alias the process heap),
-  `GetEnvironmentVariableA`, `GetModuleFileNameA`,
-  `VirtualQuery` (synthetic MBI), `FlushInstructionCache`.
+  `HeapCreate`/`HeapDestroy` (a growable user-mode heap, with the
+  process heap as fallback; a heap with a maximum size is a fixed
+  arena of at most 1 MiB), `GetEnvironmentVariableA`,
+  `GetModuleFileNameA`, `VirtualQuery` (reports the real mappings),
+  `FlushInstructionCache`.
   Same slice fixed `GetModuleHandleA`, which had been wired to
   the wrong syscall (79 = SYS_WIN_SET_CURSOR instead of 172 =
   SYS_DLL_BASE_BY_NAME) and returned a garbage base — it now
@@ -4128,7 +4241,9 @@ implementations:
   `SYS_HEAP_ALLOC`/`FREE` pair, because only HEAPEX carries the heap
   handle the static MSVC CRT allocates through. `HeapSize` (was a
   hardcoded 0) and `HeapReAlloc` (allocated fresh and **did not copy**,
-  silently losing data on every CRT realloc) are real now too.
+  silently losing data on every CRT realloc) are real now too. GAP:
+  on the process heap, `HeapReAlloc` with `HEAP_ZERO_MEMORY` does not
+  zero the grown tail.
 
   Guarded by the `win32_syscall_numbers` hosted CTest — see below.
 - `kernel32_32` **file I/O is REAL** (added 2026-07-26, the next
@@ -4142,15 +4257,13 @@ implementations:
   `WriteFile` routes opaque kernel file handles (low tag 0x100..0x10F,
   generation bits 12..30) to
   SYS_FILE_WRITE (43) and `GetFileType` reports FILE_TYPE_DISK for
-  them. `CreateFile*` honours `dwCreationDisposition` against the
-  two primitives the kernel provides, which is more than the 64-bit
-  `CreateFileW` does today (it ignores the disposition and always
-  opens). Same slice fixed `CloseHandle`, which dispatched syscall
+  them. `CreateFile*` honours `dwCreationDisposition`, truncation
+  included. Same slice fixed `CloseHandle`, which dispatched syscall
   4 — SYS_STAT, not SYS_CLOSE (there is no SYS_CLOSE) — so every
   close stat'ed a wild pointer, returned FALSE, and leaked the
   handle slot until process exit; it is SYS_FILE_CLOSE (22) now.
-  Per-entry-point GAPs (truncation, 64-bit offsets, overlapped
-  I/O, UTF-16 transcode) are listed below and marked in-source.
+  Per-entry-point limits (overlapped I/O, UTF-16 paths) are listed
+  below.
 - `user32_32` and `gdi32_32` are **REAL** as of 2026-07-28 — the
   USER32 rung of the PE32 ladder. Before that slice, every export in
   both files returned a constant and **neither file issued a single
@@ -4178,10 +4291,8 @@ implementations:
   `BitBlt`, `StretchBlt`, and `CreateFont*` (wired onto kernel GDI
   syscalls `106..123`, `214`, `215`, `225` and `SYS_VIRTUAL_*`, with
   `user32_32`'s `DestroyIcon` freeing kernel `kGdiTagBitmap` handles
-  via `SYS_GDI_DELETE_OBJECT`). The remaining GDI32 STUBs — `Arc`,
-  `GetPixel`, `SetTextAlign`, `SetMapMode`, `GetObjectA/W`,
-  `CreateRectRgnIndirect`, and custom cursor destruction — are marked
-  in-source.
+  via `SYS_GDI_DELETE_OBJECT`). `DestroyCursor` also unregisters
+  custom cursors owned by the process.
 
   Three i386-specific traps this port had to get right, each a
   silent-corruption bug if missed:
@@ -4233,15 +4344,6 @@ implementations:
   inside `DoSetValue` / `DoDeleteValue`, so a sandboxed PE32 gets
   ERROR_ACCESS_DENIED rather than a silent write.
 
-  Note this deliberately does NOT follow the PE32+
-  `userland/libs/advapi32/advapi32.c`, which carries a private static
-  registry that `kernel/subsystems/win32/registry.cpp` is kept in sync
-  with by hand. CLAUDE.md's "one source of truth per resource" rule
-  and the kernel tree's extra capabilities (mutability, persistence,
-  cap-gating) both argue for the syscall; growing a third copy of the
-  tree would have been the wrong direction. Unifying the 64-bit
-  sibling onto SYS_REGISTRY is the obvious follow-on.
-
   Three limits, all marked in-source:
 
   1. **The kernel stores REG_SZ as NARROW ASCII** (`kRegKeys` spells
@@ -4274,8 +4376,8 @@ implementations:
   `__stdcall` 32-bit COM vtables with a 16-slot in-process class table
   (retaining `AddRef`/`Release` on registered factories) plus
   `HKCR\CLSID\{...}\InprocServer32` fallback over `SYS_REGISTRY (130)`
-  + `DllGetClassObject` (`GAP:` `REGCLS_SINGLEUSE` behaves as
-  `MULTIPLEUSE` and `REGCLS_SUSPENDED` is not honoured). Verified by
+  + `DllGetClassObject`. `REGCLS_SINGLEUSE` and `REGCLS_SUSPENDED`
+  are honoured. Verified by
   `tests/host/test_wow64_parity.cpp` and `pe32_smoke`.
 
   An i386 codegen trap is pinned in the source and is worth knowing
@@ -4297,16 +4399,12 @@ implementations:
   only directions it can move authority are "no change" and "less".
   `LookupPrivilegeValue` is a real name-to-LUID table whose values are
   the same ones `token_syscall.cpp`'s `LuidLowToCap` switches on.
-  (The PE32+ sibling's `AdjustTokenPrivileges` returns TRUE without
-  calling anything, and its `LookupPrivilegeValueW` returns LUID 1 for
-  every name; the 32-bit pair is the more honest of the two.)
 
-  Everything that would REPORT authority answers in the direction that
-  cannot be parlayed into any: `GetTokenInformation` fails closed
-  (`FALSE` + `ERROR_NOT_SUPPORTED`) on `TokenIntegrityLevel` and
-  unimplemented info classes while reporting not-elevated /
-  `TokenElevationTypeDefault` on elevation queries, and
-  `CheckTokenMembership` always reports not a member.
+  Token queries describe a synthetic, non-elevated, medium-integrity
+  token that is not read from the kernel capability set:
+  `GetTokenInformation` answers the classes listed under
+  `advapi32.dll` in §1 (others fail `ERROR_NOT_SUPPORTED`), and
+  `CheckTokenMembership` evaluates membership against that token.
   `OpenProcessToken` / `OpenThreadToken` fail closed with
   `ERROR_NOT_SUPPORTED` for non-self handles and hand back the same
   `0x1000` pseudo-token sentinel the 64-bit sibling uses for self. The SID and ACL builders
@@ -4315,10 +4413,10 @@ implementations:
   exact structure work on caller memory — nothing in DuetOS consumes a
   SID or an ACL to grant authority, so building one is a data
   operation, not a privilege operation. ETW (`EventRegister` /
-  `EventWriteTransfer` / …) succeeds and drops every event; there is
-  no trace sink.
+  `EventWriteTransfer` / …) records events in an in-process ring;
+  there is no system trace sink.
 - `user32_32` grew the **computation + window-query tier** in the same
-  2026-07-28 batch (155 exports, up from 87). Real: the `Char*`
+  2026-07-28 batch. Real: the `Char*`
   family, the whole RECT algebra (`PtInRect`, `IntersectRect`,
   `UnionRect`, …), `GetSysColor` / `GetSysColorBrush`, `IsWindow`,
   `GetWindow` (→ SYS_WIN_GET_RELATED), `FindWindowA/W` (→
@@ -4327,16 +4425,15 @@ implementations:
   `CreateWindowEx` now installs the real parent link instead of
   discarding its `hWndParent`.
 
-  `GetWindowText` / `GetClassName` / `GetDlgItem` are backed by a new
-  per-window record table, because the compositor stores a title but
-  exposes no read-back op and has no class concept at all. The table
+  `GetWindowText` reads the title from the kernel, which stores up to
+  63 bytes. `GetClassName` / `GetDlgItem` are backed by a per-window
+  record table, because the compositor has no class concept. The table
   also records a child's control id — `CreateWindowEx`'s `hMenu`
   argument under WS_CHILD — which makes the **dialog ITEM surface
   real**: `GetDlgItem`, `SetDlgItemText`, `GetDlgItemText`,
   `SendDlgItemMessage`, `CheckDlgButton`, `IsDlgButtonChecked`,
   `CheckRadioButton`, `SetDlgItemInt`, `GetDlgItemInt`,
-  `GetDlgCtrlID`. GAP: the records are per-process, so a title set by
-  another process reads back empty.
+  `GetDlgCtrlID`. GAP: the records are per-process.
 
   The PE32 dialog manager resolves numbered and named dialog templates.
   `DialogBoxParamA/W` run the modal path and `CreateDialogParamA/W` create
@@ -4426,24 +4523,14 @@ implementations:
     `tests/host/test_pe32_cxx_frame.cpp`. MISSING: `__RTDynamicCast`,
     `__RTtypeid`, user `terminate` handlers.
 
-  STUB (marked `// STUB:` in-tree, and deliberate — an import the
-  loader cannot bind is wired to a stub that SYS_EXITs on first
-  call, so a defined export that reports failure is what buys the
-  caller its own error branch):
-  - `kernel32_32::LoadResource` returns NULL — no PE
-    resource-directory walker on the i386 path.
-
   GAP (correct on the happy path, documented limit):
   - `QueryPerformanceCounter` reports nanoseconds with a 1 GHz
     frequency, matching the x86_64 sibling, but the i386 syscall
     return path is 32 bits wide: `exceptions.S` hands a compat-mode
     caller back only `eax`, so `SYS_NOW_NS`'s 64-bit counter arrives
     truncated and wraps every ~4.295 s. `kernel32_32_qpc.h` rebuilds
-    the high half in user space; the sequence is always monotonic
-    and exact while the caller polls faster than the wrap period,
-    but a process that lets more than ~4.295 s pass between two QPC
-    calls under-reports by 4.295 s per missed wrap. Host-tested:
-    `tests/host/test_kernel32_32_time.cpp`.
+    the high half in user space and counts missed wraps from a tick
+    hint. Host-tested: `tests/host/test_kernel32_32_time.cpp`.
   - `GetSystemTimeAsFileTime` avoids the same truncation by NOT
     using `SYS_GETTIME_FT` (17), whose whole payload is in `rax`.
     It goes through `SYS_GETTIME_ST` (40) + `SYS_ST_TO_FT` (41),
@@ -4451,26 +4538,13 @@ implementations:
     survive. This is the general rule for the i386 set: **a syscall
     that returns a 64-bit value in `rax` is unusable from PE32; use
     the out-pointer form or the value silently truncates.**
-  - Named semaphores are process-local on i386.
-    `SYS_NAMED_KOBJ_OPEN_OR_CREATE` (185) reads its `init` word as a
-    u64 and the semaphore encoding packs `maximum` in the HIGH half;
-    arg4 arrives zero-extended from `esi`, so a named semaphore
-    created that way would have `max_count == 0` and reject every
-    release. `CreateSemaphore*` therefore takes the unnamed
-    `SYS_SEM_CREATE` (51) path plus a 16-entry process-local name
-    table. Named mutexes and events (32-bit init words) do reach
-    the kernel namespace and are shared across processes correctly.
-  - `_controlfp` tracks the control word so the CRT's read-back is
-    coherent but does not reprogram the x87 / SSE registers;
-    `_XcptFilter` selects the caller's terminate path without
-    running any unhandled-exception reporting; `HeapSetInformation`
-    accepts known compatibility / corruption-termination classes and
-    rejects unknown classes with `ERROR_INVALID_PARAMETER`; `DebugBreak`
-    is a no-op (no
-    `int3` — the trap would be unhandled and kill the guest, which
-    is also what the x86_64 thunk table chose);
-    `_vsnwprintf` consumes
-    but does not render `%f` / `%e` / `%g`.
+  - Named semaphores use the kernel named table (through the
+    split-count form of `SYS_NAMED_KOBJ_OPEN_OR_CREATE`), like named
+    mutexes and events. If the kernel refuses the name, the caller
+    gets an unnamed object.
+  - `HeapSetInformation` accepts known compatibility /
+    corruption-termination classes and rejects unknown classes with
+    `ERROR_INVALID_PARAMETER`.
 
   **i386 struct-layout hazard, stated for the whole `_32` set.**
   Every caller-owned Win32 lock struct is half the size on i386
@@ -4483,10 +4557,10 @@ implementations:
   `kernel32_32_sync.c` is a 32-bit `int`. This is the same class as
   the `MSG` (28 vs 32) and `WNDCLASSEX` offset traps recorded for
   `user32_32` above.
-- `shlwapi_32::PathAppendA` walks the path and appends a
-  separator — the only non-stub in the rest of the surface.
+- `shlwapi_32` exports `PathAppendA` alone; it walks the path and
+  appends with a separator, with no length limit.
 - `advapi32_32::SystemFunction036` and `bcrypt_32::BCryptGenRandom`
-  return LCG entropy so consumers see non-zero bytes.
+  use the kernel CSPRNG through `SYS_RANDOM_BYTES` and fail closed.
 
 Live verification: `userland/apps/pe32_rich/pe32_rich.c` imports
 one or two functions from each i386 DLL and prints a per-DLL
@@ -4542,37 +4616,15 @@ build keep a stale DLL, which is a quieter failure than a link error.
 
 What's still GAP for the i386 set:
 
-- No 32-bit Win32 thunks page. Unresolved PE32 imports point at
-  the 64-bit catch-all VA (kWin32ThunksVa = 0x60000000), which
-  is **unmapped** in PE32 ASs — so the call faults visibly.
-  Adequate as a "loud fail" v0; a real 32-bit thunks page lets
-  PE32s survive their first unresolved import.
-- No 32-bit TEB. PE32 callers that dereference `fs:[0x18]` (TEB
-  self-pointer) / `fs:[0x30]` (PEB) fault — fs base is the
-  hidden GDT descriptor base, currently zero for PE32 user
-  data.
+- An unresolved PE32 import is bound to a stub that exits the
+  process with `0xDEAD0042` when it is called.
+- TEB32 and PEB32 exist but are minimal.
 - 32-bit `_chkstk` / `__chkstk` / `_alloca_probe` are REAL —
   `userland/libs/msvcrt_32/chkstk.S` walks ESP page by page,
   probes each page, then adjusts ESP per MSVC's canonical
   i386 chkstk algorithm.
-- `kernel32_32` file I/O is REAL (above); the remaining known
-  limits, each carrying a `// GAP:` marker in
-  `kernel32_32_fs.c`:
-  - **No truncation primitive.** `CREATE_ALWAYS` and
-    `TRUNCATE_EXISTING` open the existing file instead of zeroing
-    it, so a caller rewriting a shorter payload sees the old
-    tail. Needs a kernel `SYS_FILE_TRUNCATE` (or an O_TRUNC flag
-    on SYS_FILE_OPEN); the 64-bit path has the same hole.
-  - **Offsets limited to 0..INT_MAX.** The i386 `int $0x80`
-    wrapper returns a signed `int`, so a cursor with bit 31 set is
-    indistinguishable from negative errno. The argument registers also
-    cannot carry a 64-bit distance, so
-    `SetFilePointer` rejects a non-zero
-    `lpDistanceToMoveHigh` with ERROR_INVALID_PARAMETER and
-    returns the new position's high dword as 0.
-    `GetFileSize`/`GetFileSizeEx` are unaffected — the size comes
-    back through a caller-supplied u64 slot, not a register.
-    First bites on the multi-GB bundled-data rung.
+- `kernel32_32` file I/O is REAL (above), with 64-bit offsets and
+  truncation; the remaining known limits:
   - **File-backed overlapped I/O & IOCP.** `ReadFile` / `WriteFile` on a
     kernel file handle honour a non-NULL `lpOverlapped` with synchronous
     completion at `OVERLAPPED.Offset` (positional `SYS_FILE_READ_AT`), and a
@@ -4584,9 +4636,7 @@ What's still GAP for the i386 set:
     `GetOverlappedResult`, and `GetOverlappedResultEx` live in
     `kernel32_32_misc.c` / `kernel32_32.def`. GAP: no truly asynchronous
     transfer; completion is always synchronous.
-  - **UTF-16 paths narrow by low byte**, so a `CreateFileW` with
-    non-Latin-1 characters gets a mangled name and an honest
-    miss. Same as the 64-bit `CreateFileW`.
+  - **UTF-16 paths** with a character above 0xFF fail.
   - **`GetFileAttributes*` is FAT32-only**, because the kernel
     routes SYS_FILE_QUERY_ATTRIBUTES through
     `fs::routing::StatPathForProcess`. A ramfs path returns
@@ -4643,9 +4693,6 @@ short list:
    `process_smoke` print real source-line crash dumps.
 2. **`ws2_32!WSARecv` overlapped path** — landed (socket IOCP,
    `kernel/subsystems/win32/sock_iocp.cpp`); no longer a candidate.
-3. **`d2d1!DrawText`** — wire DWrite's monospace metrics
-   into the existing FillRect path so single-line text
-   renders.
 
 Each row is a small slice that flips one STUB / GAP to REAL
 and adds a smoke / dx_demo coverage probe.
@@ -4670,7 +4717,7 @@ The 'no path API' statement in the GDI section above is out of date: the per-DC 
 
 ## L21a: S3 sleep in Win32 tick and performance counters (2026-12-19)
 
-`SYS_PERF_COUNTER` (GetTickCount, GetTickCount64, the 32-bit QPC shim and NtQueryPerformanceCounter) adds the S3 sleep total (`time::BoottimeOffsetNs`, 1 s RTC grain), as Windows does: Microsoft Learn ("Acquiring high-resolution time stamps") says QueryPerformanceCounter counts time in standby, hibernate and connected standby. The KUSD `TickCountQuad` and `InterruptTime` include it too. GAP: 64-bit kernel32 `QueryPerformanceCounter` reads `SYS_NOW_NS` = `MonotonicNs`, which leaves S3 sleep out; see wiki/kernel/Time.md "Known Limits".
+`SYS_PERF_COUNTER` (GetTickCount, GetTickCount64, the 32-bit QPC shim and NtQueryPerformanceCounter) adds the S3 sleep total (`time::BoottimeOffsetNs`, 1 s RTC grain), as Windows does: Microsoft Learn ("Acquiring high-resolution time stamps") says QueryPerformanceCounter counts time in standby, hibernate and connected standby. The KUSD `TickCountQuad` and `InterruptTime` include it too. GAP: the 32-bit `QueryPerformanceCounter` takes its value from `SYS_NOW_NS` and uses `SYS_PERF_COUNTER` only to count 2^32 ns wraps, so it loses a sleep shorter than about 2.1 s (from reading the code, not run). GAP: 64-bit kernel32 `QueryPerformanceCounter` reads `SYS_NOW_NS` = `MonotonicNs`, which leaves S3 sleep out; see wiki/kernel/Time.md "Known Limits".
 
 ## Correction 2026-12-19: userland lib fixes (LG-win32-userland-libs)
 
@@ -4682,7 +4729,7 @@ The 'no path API' statement in the GDI section above is out of date: the per-DC 
 - vcruntime140_32 `_CxxThrowException` delivers the throw to the SEH chain. (Catching followed on 2026-12-21, see the correction below.)
 - OPEN: x64 `CreateProcess` returns the raw PID as `hProcess` (needs a kernel spawn change; `SYS_PROCESS_SPAWN_EX` cannot return a process handle and a thread handle together).
 
-- Cycle 2 (LG-win32-userland-libs): wininet `InternetWriteFile` and `HttpSendRequestExA/W` are STUB and now fail with `ERROR_CALL_NOT_IMPLEMENTED` instead of reporting success. PE32 `WriteFile` EOF append and PE32 `CreateFileW` / `LoadImageW` wide narrowing (code unit above 0xFF fails) are fixed in kernel32_32. OPEN: `kernel32_fs.c` `NormalizePathW` / `GetFileAttributesW` / `GetTempFileNameW` still narrow with `& 0xFF` (L23); `NtWriteFile` swaps FILE_WRITE_TO_END_OF_FILE and FILE_USE_FILE_POINTER_POSITION in `ntdll_token.c` (ntdll owner).
+- Cycle 2 (LG-win32-userland-libs): wininet `InternetWriteFile` and `HttpSendRequestExA/W` are STUB and now fail with `ERROR_CALL_NOT_IMPLEMENTED` instead of reporting success. PE32 `WriteFile` EOF append and PE32 `CreateFileW` / `LoadImageW` wide narrowing (code unit above 0xFF fails) are fixed in kernel32_32. `kernel32_fs.c` `NormalizePathW` / `GetFileAttributesW` / `GetTempFileNameW` fail with `ERROR_INVALID_NAME` or `ERROR_FILENAME_EXCED_RANGE` instead of narrowing. OPEN: `NtWriteFile` swaps FILE_WRITE_TO_END_OF_FILE and FILE_USE_FILE_POINTER_POSITION in `ntdll_token.c` (ntdll owner).
 
 ## Foreground lock 2026-12-19: activation rows
 

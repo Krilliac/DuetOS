@@ -4,10 +4,10 @@
 >
 > **Execution context:** Userland — DLLs run in the target process's user-mode context
 >
-> **Maturity:** production DLLs are preloaded on real hardware (counts:
-> Project Statistics in [Home](../Home.md)); entries marked
-> `essential=false` are skipped under `arch::IsEmulator()` to keep CI
-> runs short
+> **Maturity:** the preload set is `kPreloadTable` (32-bit:
+> `kPreloadTablePe32`) in `kernel/proc/spawn.cpp`; counts are in Project
+> Statistics in [Home](../Home.md). Under emulation a non-essential entry
+> loads only if the exe or a DLL beside it imports it
 
 ## Overview
 
@@ -18,6 +18,9 @@ kernel, one VFS, one registry, one window manager. The DLLs marshal
 Win32 calls into syscalls and trust the kernel's return.
 
 ## DLL Inventory
+
+The full list is `kPreloadTable` in `kernel/proc/spawn.cpp`. The core
+groups:
 
 | Group | DLLs |
 |-------|------|
@@ -30,37 +33,29 @@ Win32 calls into syscalls and trust the kernel's return.
 | DirectX surface | `d3d9`, `d3d11`, `d3d12`, `dxgi`, `d2d1`, `dwrite`, `dinput8`, `ddraw`, `d3dcompiler` |
 | Vulkan | `vulkan-1` |
 
-DLL and export counts are in Project Statistics in
-[Home](../Home.md). Two `customdll*` test fixtures serve the dev-time
-export-resolver
-smoke. For per-DLL drilldown, LOC, and per-method REAL / GAP /
+DLL and export counts are in Project Statistics in [Home](../Home.md).
+The table also holds 2 `customdll*` test fixtures used by the dev-time
+export-resolver smoke. For per-DLL drilldown and per-method REAL / GAP /
 STUB / MISSING status, see
 [`Win32-Surface-Status`](../reference/Win32-Surface-Status.md).
 
 ### PE32 (32-bit) variants
 
-Some DLLs ship a parallel 32-bit (`i386`) build under a `_32`
-suffix so a WoW64-shaped PE32 import table resolves against a
-matching PE32 image. They are alternate-arch builds of DLLs already
-in the list. Among them:
-
-`advapi32_32`, `bcrypt_32`, `comctl32_32`, `comdlg32_32`,
-`crypt32_32`, `gdi32_32`, `iphlpapi_32`, `kernel32_32`,
-`msvcrt_32`, `shell32_32`, `shlwapi_32`, `user32_32`, `ws2_32_32`.
+32-bit (`i386`) builds live under `_32`-suffixed directories so a
+PE32 import table resolves against a matching PE32 image. The kernel
+preloads them from `kPreloadTablePe32`.
 
 ## Load Time
 
-Every Win32-imports PE process preloads the production DLL set at
-spawn on real hardware. The PE loader maps each DLL into the new
-process's `AddressSpace`, applies relocations, and registers the DLL
-with the per-process DLL table. Per-process cost: ~96 frames for the
-default essential subset.
+Every Win32-imports PE process preloads the curated set at spawn on
+real hardware. The PE loader maps each DLL into the new process's
+`AddressSpace`, applies relocations, and registers the DLL with the
+per-process DLL table.
 
-Under `arch::IsEmulator()` the 9 entries in `preload_set[]` flagged
-`essential=false` (7 production DLLs + 2 customdll test fixtures)
-are skipped. Each skipped slot saves a page alloc + PE parse + EAT
-walk, which compounds to seconds of guest time per PE under
-TCG / oversubscribed-KVM. On real hardware everything preloads.
+Under `arch::IsEmulator()` an entry marked `essential=false` loads
+only when the .exe imports it (`ShouldPreloadCuratedEntryBeforeSxs`,
+`kernel/proc/spawn.h`). Each skipped entry saves a page alloc, PE
+parse and export walk. On real hardware everything preloads.
 
 This is a deliberate v0 simplification. Lazy
 (`LoadLibrary`-on-demand) loading would save frames for small PEs
@@ -71,30 +66,23 @@ trim today.
 
 The DLLs are not flat stubs. Real implementations land per slice:
 
-- **Registry** (`advapi32`): hand-curated static tree with
-  `HKLM\Software\Microsoft\Windows NT\CurrentVersion`, `HKCU\Volatile
-  Environment`, etc., plus 8 prefix entries
-  (`HKLM\Software\Microsoft`, `HKCU\Software\Microsoft\Windows`, …)
-  so a caller can walk the tree one component at a time. Real
-  case-insensitive `RegOpenKeyEx` / `RegQueryValueEx` with `REG_SZ`
-  / `REG_DWORD` and `ERROR_MORE_DATA`. Enumeration is real:
-  `RegEnumKey*` / `RegEnumValue*` / `RegQueryInfoKey*` walk the
-  static tree and report `MaxNameLen` / `MaxValueNameLen` /
-  `MaxValueDataLen` so callers can size buffers up-front.
+- **Registry** (`advapi32`): the `Reg*` calls drive the kernel-owned
+  registry through `SYS_REGISTRY`; it is writable and persistent. See
+  [Win32 Registry](Win32-Registry.md).
 - **File I/O** (`ucrtbase`): `fopen` / `fread` / `fseek` / `ftell` /
   `fgets` / `fgetc` / `fclose` wrap a `FILE*` around a real kernel
   handle and route through `SYS_FILE_*`.
 - **`printf` family** (`ucrtbase`): real `vsnprintf` + variants with
   `%d/%i/%u/%x/%X/%p/%s/%c/%%` + width + 0-pad + `l/ll/z` modifiers.
-- **Environment variables** (`kernel32`): 17-entry static block
-  (`PATH`, `TEMP`, `USERNAME`, `COMPUTERNAME`, `SYSTEMROOT`,
-  `WINDIR`, …).
+- **Environment variables** (`kernel32`): a writable 16-slot
+  per-process table seeded with defaults (`kernel32_env.c`).
 - **Time** (`kernel32`): `GetSystemTimeAsFileTime`,
   `QueryPerformanceCounter`, `GetTickCount{64}` — HPET-backed,
   100 Hz LAPIC timer.
 - **Heap** (`kernel32`, `ucrtbase`): `malloc` / `free` / `HeapAlloc` /
-  `HeapFree` route to `SYS_HEAP_*`, a real first-fit allocator with
-  O(1) free-prepend on a 64 KiB per-process arena.
+  `HeapFree` reach the kernel heap, a first-fit allocator with an
+  address-ordered, coalescing free list that grows to 80 MiB per
+  process.
 - **Atomics** (`kernel32`): full `Interlocked*` (32-bit and 64-bit)
   via `__atomic_*` intrinsics that compile to single `lock xadd` /
   `lock cmpxchg` / `xchg`.
@@ -151,15 +139,14 @@ do. See
 
 ## Known Limits / GAPs / STUBs
 
-The userland DLLs carry **zero** `// STUB:` / `// GAP:` markers in
-source today — this wiki and
-[`Win32-Surface-Status`](../reference/Win32-Surface-Status.md) are
-the authoritative stub inventory. The per-method REAL / GAP /
-STUB / MISSING breakdown lives there; consult it before assuming a
-named export is real. Page-level limits:
+Source markers are part of the inventory:
+`git grep -nE "(STUB|GAP):" -- userland/libs`. The per-method REAL /
+GAP / STUB / MISSING breakdown is in
+[`Win32-Surface-Status`](../reference/Win32-Surface-Status.md); consult
+it before assuming a named export is real. Page-level limits:
 
-- No lazy `LoadLibrary`-on-demand load — the whole production set
-  preloads at spawn (the emulator skip-list is the only trim).
+- The curated set preloads at spawn; the emulator trim is the only
+  skip.
 - No full writable TEB yet; `GetLastError` uses a scheduler slot.
 - Win32 privilege APIs are facades (see above); they do not gate.
 - Wave 22 wired ring-3 syscalls across `user32`/`comctl32`
@@ -183,11 +170,11 @@ named export is real. Page-level limits:
 
 ## Adding a New DLL
 
-1. Create `userland/libs/<name>/` with `CMakeLists.txt` and the
-   sources.
-2. Build target produces `<name>.dll` (PE32+, x86_64).
-3. Register the DLL in the preload set wired through
-   `kernel/loader/dll_loader.cpp` so every spawning PE picks it up.
+1. Create `userland/libs/<name>/<name>.c`.
+2. Add `tools/build/build-<name>-dll.sh` or a `duetos_stub_dll` entry,
+   and embed the DLL in `kernel/CMakeLists.txt`.
+3. Add a row to `kPreloadTable` (and `kPreloadTablePe32` for 32-bit) in
+   `kernel/proc/spawn.cpp`.
 4. Add to the DLL inventory in [Win32 PE Subsystem](Win32-PE-Subsystem.md)
    and refresh `docs/sync-wiki.sh` output.
 

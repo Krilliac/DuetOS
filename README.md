@@ -28,7 +28,7 @@ Not enough argument. Use -h for help.
 
 The default QEMU desktop boot does not print this. It ends at the login screen. Run `DUETOS_SMOKE_PROFILE=pe-winkill tools/qemu/run.sh build/x86_64-debug/duetos.iso` (raise `DUETOS_TIMEOUT`) to see the "Windows Kill" line. The `[reg-fopen-test]` lines appear only on bare metal.
 
-The "Windows Kill" line is **not ours**. It's `windows-kill.exe` — a third-party 80 KB MSVC-built PE with **100 imports across 12 DLLs**, downloaded as-shipped from its release page. Our PE loader maps it, our import resolver binds every call against the preloaded DLLs' export tables, and the program runs to a clean exit through our `ucrtbase` / `kernel32` / `ntdll` / `advapi32` surface. No source patches, no relinking, no recompile.
+The "Windows Kill" line is **not ours**. It's `windows-kill.exe` — a third-party 80 KB MSVC-built PE with **100 imports across 12 DLLs**, downloaded as-shipped from its release page. Our PE loader maps it, our import resolver binds every call against the preloaded DLLs' export tables, and the program runs to a clean exit through our `kernel32` / `advapi32` / `dbghelp` / `msvcp140` / `vcruntime140` / `ucrtbase` surface. No source patches, no relinking, no recompile.
 
 Windows binaries that open windows work too. `/bin/windowed_hello.exe` imports `CreateWindowExA`, `ShowWindow`, and `MessageBoxA` from our `user32.dll`, then issues `int 0x80` with `SYS_WIN_CREATE` (58) / `SYS_WIN_SHOW` (60) / `SYS_WIN_MSGBOX` (61); the kernel handlers land a real window in the compositor next to Calculator and Notepad. It starts by itself only on bare metal; under QEMU start it from the shell with `peexec /bin/windowed_hello.exe` (administrator only). See [`docs/screenshots/07-windowed-hello.png`](docs/screenshots/07-windowed-hello.png).
 
@@ -85,11 +85,11 @@ Toolchain: Clang 18+, lld, CMake 3.25+, Ninja, Python 3.11+ and rustup (`rust-to
 | Working today | Skeleton / not yet |
 |---|---|
 | Freestanding PEs (no CRT, direct `int 0x80`) | IPv6 results from `getaddrinfo`, overlapped `WSARecv`/`WSASend` edge cases (STUB, see Win32-Surface-Status ws2_32) |
-| Console PEs with CRT: threads, mutexes, events, atomics, `printf`, file I/O. Client-area GDI paint (`FillRect`/`Rectangle`/`TextOut`/`Line`/`Ellipse`/`Polygon`/`BitBlt`, `GetPixel` readback) | GDI advanced surface: 8x8 bitmap font only, no anti-aliasing, or outline fonts |
+| Console PEs with CRT: threads, mutexes, events, atomics, `printf`, file I/O. Client-area GDI paint (`FillRect`/`Rectangle`/`TextOut`/`Line`/`Ellipse`/`Polygon`/`BitBlt`; `GetPixel` readback on 32-bit only) | GDI advanced surface: 8x8 bitmap font only, no anti-aliasing, or outline fonts |
 | Registry queries against a real Win32-shaped hive | Scrollbar state calls on PE32, DDE (STUB) |
-| Windowing: `CreateWindowExA` / `ShowWindow` / `MessageBoxA` land in the compositor; per-window message queues with a real `GetMessage` / `PeekMessage` pump and keyboard VK codes in `WM_KEYDOWN` / `WM_KEYUP` | Fences, cross-DLL DXGI / D3D11/12 swap-chain marriage |
+| Windowing: `CreateWindowExA` / `ShowWindow` / `MessageBoxA` land in the compositor; per-window message queues with a real `GetMessage` / `PeekMessage` pump and keyboard VK codes in `WM_KEYDOWN` / `WM_KEYUP` | Geometry / compute and D3D9 shaders, D3D12 on a DXGI swap chain |
 | Winsock: synchronous BSD-socket subset (`socket`/`connect`/`send`/`recv`) plus event and IOCP tiers over the kernel TCP stack | `IModalWindow::Show` returns `S_FALSE` (no file-picker UI) |
-| `CoCreateInstance` returns real `IFileOpenDialog` / `IFileSaveDialog` objects | GPU-accelerated rendering |
+| `CoCreateInstance` returns real `IFileOpenDialog` / `IFileSaveDialog` objects | GPU-executed Vulkan and Direct3D (rendering is on the CPU) |
 | DirectX v0: `D3D11CreateDeviceAndSwapChain`, `ClearRenderTargetView`, `Present` BitBlt | |
 | D3D11 `Draw` / `DrawIndexed` with shaders and a software Vulkan ICD (`vulkan-1.dll`), both rendered on the CPU | |
 | Real third-party PE (`windows-kill.exe`, 100 imports across 12 DLLs) end-to-end | |
