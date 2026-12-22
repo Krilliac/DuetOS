@@ -8,10 +8,14 @@
 # than expected, this rig shows EXACTLY which pixels change between two idle
 # frames so the UI element is identifiable by location/shape.
 #
-# Boots an idle autologin ISO like gfx-frames-clean-smoke.sh but with the
-# animated wallpaper left on (no motion=off), uses the QEMU monitor
-# `screendump` (PPM), and a stdlib-only Python PPM->PNG + diff (no
-# ImageMagick / PIL dependency).
+# Boots an idle autologin ISO, uses the QEMU monitor `screendump` (PPM),
+# and a stdlib-only Python PPM->PNG + diff (no ImageMagick / PIL
+# dependency).
+#
+# NOT the smoke's desktop: this boots the default theme with the animated
+# wallpaper on, so the overlay also shows that theme's live CPU/FPS/task
+# readouts. To triage a smoke failure, add `motion=off theme=classic` to
+# the multiboot2 line below.
 #
 # USAGE: tools/test/desktop-frame-diff.sh [out_dir]
 # ENV:   DUETOS_PRESET (x86_64-release) DUETOS_GAP_MS (1500)

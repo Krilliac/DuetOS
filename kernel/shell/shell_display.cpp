@@ -218,7 +218,8 @@ void CmdGfxStats()
 {
     // Read-only frame counters: no address, pixel or device content.
     // The one format source for `gfx stats` and the head of `gfx`;
-    // tools/test/gfx-frames-clean-smoke.sh parses these two lines.
+    // tools/test/gfx-frames-clean-smoke.sh parses `frames composed:`,
+    // `(clean= partial= full=)` and `ui-ticker passes:`; do not reword them.
     const auto rs = duetos::drivers::video::RenderStatsRead();
     ConsoleWriteln("Render stats (since boot)");
     ConsoleWrite("  frames composed:   ");
