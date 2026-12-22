@@ -144,53 +144,52 @@ struct QuickLauncherCatalogSpec
 // (33 entries, covering all 18 ThemeRole apps, 4 bespoke viewers, 6 Settings
 // sub-panels, 4 interactive desktop applets, and the on-screen keyboard).
 inline constexpr QuickLauncherCatalogSpec kQuickLaunchBuiltInApps[] = {
-    {"Calculator", "Built-in App", "calc math arithmetic numbers", QuickLaunchCommand::OpenRoleApp, 0U, 100U},
-    {"Notes", "Built-in App", "notepad text editor write memo", QuickLaunchCommand::OpenRoleApp, 1U, 101U},
-    {"Task Manager", "System Tool", "taskman processes cpu kill memory", QuickLaunchCommand::OpenRoleApp, 2U, 102U},
-    {"Kernel Log", "System Tool", "klog logview dmesg diagnostics", QuickLaunchCommand::OpenRoleApp, 3U, 103U},
-    {"Files", "Built-in App", "file manager explorer disk ramfs trash folder", QuickLaunchCommand::OpenRoleApp, 4U,
-     104U},
-    {"Clock", "Built-in App", "time stopwatch timer alarm watch", QuickLaunchCommand::OpenRoleApp, 5U, 105U},
-    {"GFX Demo", "Built-in App", "graphics benchmark vulkan 3d render", QuickLaunchCommand::OpenRoleApp, 6U, 106U},
+    {"Calculator", "App", "calc math arithmetic numbers", QuickLaunchCommand::OpenRoleApp, 0U, 100U},
+    {"Notes", "App", "notepad text editor write memo", QuickLaunchCommand::OpenRoleApp, 1U, 101U},
+    {"Task Manager", "System tool", "taskman processes cpu kill memory", QuickLaunchCommand::OpenRoleApp, 2U, 102U},
+    {"Kernel Log", "System tool", "klog logview dmesg diagnostics", QuickLaunchCommand::OpenRoleApp, 3U, 103U},
+    {"Files", "App", "file manager explorer disk ramfs trash folder", QuickLaunchCommand::OpenRoleApp, 4U, 104U},
+    {"Clock", "App", "time stopwatch timer alarm watch", QuickLaunchCommand::OpenRoleApp, 5U, 105U},
+    {"GFX Demo", "App", "graphics benchmark vulkan 3d render", QuickLaunchCommand::OpenRoleApp, 6U, 106U},
     {"Settings", "Preferences", "preferences prefs config control panel theme", QuickLaunchCommand::OpenRoleApp, 7U,
      107U},
-    {"Image Viewer", "Built-in App", "picture photo bmp png tga viewer", QuickLaunchCommand::OpenRoleApp, 8U, 108U},
-    {"About DuetOS", "System Info", "about version os build credits", QuickLaunchCommand::OpenRoleApp, 9U, 109U},
+    {"Image Viewer", "App", "picture photo bmp png tga viewer", QuickLaunchCommand::OpenRoleApp, 8U, 108U},
+    {"About DuetOS", "System info", "about version os build credits", QuickLaunchCommand::OpenRoleApp, 9U, 109U},
     {"Help", "Documentation", "shortcuts manual docs guide f1", QuickLaunchCommand::OpenRoleApp, 10U, 110U},
-    {"Browser", "Built-in App", "web internet http html url surf", QuickLaunchCommand::OpenRoleApp, 11U, 111U},
-    {"Calendar", "Built-in App", "date month schedule events planner", QuickLaunchCommand::OpenRoleApp, 12U, 112U},
-    {"Notifications", "Built-in App", "notify alerts toast message center", QuickLaunchCommand::OpenRoleApp, 13U, 113U},
-    {"System Monitor", "System Tool", "sysmon performance perf cpu ram stats", QuickLaunchCommand::OpenRoleApp, 14U,
+    {"Browser", "App", "web internet http html url surf", QuickLaunchCommand::OpenRoleApp, 11U, 111U},
+    {"Calendar", "App", "date month schedule events planner", QuickLaunchCommand::OpenRoleApp, 12U, 112U},
+    {"Notifications", "App", "notify alerts toast message center", QuickLaunchCommand::OpenRoleApp, 13U, 113U},
+    {"System Monitor", "System tool", "sysmon performance perf cpu ram stats", QuickLaunchCommand::OpenRoleApp, 14U,
      114U},
     {"Hex Viewer", "Utility", "hex binary inspector dump bytes", QuickLaunchCommand::OpenRoleApp, 15U, 115U},
     {"Character Map", "Utility", "charmap glyph unicode ascii font", QuickLaunchCommand::OpenRoleApp, 16U, 116U},
-    {"Terminal", "System Tool", "shell console cli prompt command cmd term bash", QuickLaunchCommand::OpenRoleApp, 17U,
+    {"Terminal", "System tool", "shell console cli prompt command cmd term bash", QuickLaunchCommand::OpenRoleApp, 17U,
      117U},
-    {"Network Status", "System Tool", "netstatus ip dhcp ethernet wifi nic", QuickLaunchCommand::DispatchMenuActionId,
+    {"Network Status", "System tool", "netstatus ip dhcp ethernet wifi nic", QuickLaunchCommand::DispatchMenuActionId,
      60U, 60U},
-    {"Device Manager", "System Tool", "devicemgr hardware pci usb acpi", QuickLaunchCommand::DispatchMenuActionId, 61U,
+    {"Device Manager", "System tool", "devicemgr hardware pci usb acpi", QuickLaunchCommand::DispatchMenuActionId, 61U,
      61U},
     {"Firewall", "Security", "firewall rules packets ports filter", QuickLaunchCommand::DispatchMenuActionId, 62U, 62U},
     {"DuetOS Debugger", "Developer", "dbg inspect kernel memory registers", QuickLaunchCommand::DispatchMenuActionId,
      63U, 63U},
-    {"General Settings", "Settings Panel", "settings appearance theme opacity", QuickLaunchCommand::OpenSettingsPanel,
+    {"General Settings", "Settings panel", "settings appearance theme opacity", QuickLaunchCommand::OpenSettingsPanel,
      0U, 107U},
-    {"Display Settings", "Settings Panel", "settings resolution screen monitor dpms",
+    {"Display Settings", "Settings panel", "settings resolution screen monitor dpms",
      QuickLaunchCommand::OpenSettingsPanel, 1U, 107U},
-    {"Sound Settings", "Settings Panel", "settings audio speaker mute beep", QuickLaunchCommand::OpenSettingsPanel, 2U,
+    {"Sound Settings", "Settings panel", "settings audio speaker mute beep", QuickLaunchCommand::OpenSettingsPanel, 2U,
      107U},
-    {"Keyboard Settings", "Settings Panel", "settings typematic layout keymap repeat",
+    {"Keyboard Settings", "Settings panel", "settings typematic layout keymap repeat",
      QuickLaunchCommand::OpenSettingsPanel, 3U, 107U},
-    {"Mouse Settings", "Settings Panel", "settings cursor sensitivity double click",
+    {"Mouse Settings", "Settings panel", "settings cursor sensitivity double click",
      QuickLaunchCommand::OpenSettingsPanel, 4U, 107U},
-    {"Date & Time Settings", "Settings Panel", "settings rtc clock ntp timezone", QuickLaunchCommand::OpenSettingsPanel,
+    {"Date & Time Settings", "Settings panel", "settings rtc clock ntp timezone", QuickLaunchCommand::OpenSettingsPanel,
      5U, 107U},
     {"Magnifier", "Accessibility", "zoom loupe lens 2x accessibility", QuickLaunchCommand::ToggleMagnifier, 0U, 0U},
-    {"Volume Control", "Desktop Applet", "audio mixer slider mute speaker", QuickLaunchCommand::ToggleVolumeFlyout, 0U,
+    {"Volume Control", "Desktop applet", "audio mixer slider mute speaker", QuickLaunchCommand::ToggleVolumeFlyout, 0U,
      0U},
-    {"Network Flyout", "Desktop Applet", "wifi ethernet dhcp renew connection", QuickLaunchCommand::ToggleNetPanel, 0U,
+    {"Network Flyout", "Desktop applet", "wifi ethernet dhcp renew connection", QuickLaunchCommand::ToggleNetPanel, 0U,
      0U},
-    {"Calendar Popup", "Desktop Applet", "today month date quick glance", QuickLaunchCommand::ToggleCalendarPopup, 0U,
+    {"Calendar Popup", "Desktop applet", "today month date quick glance", QuickLaunchCommand::ToggleCalendarPopup, 0U,
      0U},
     // 51 = core::kMenuActionToggleOsk (menu_dispatch.h); this header is
     // freestanding, so the id is repeated here. Listed as an app so the
@@ -202,17 +201,17 @@ inline constexpr QuickLauncherCatalogSpec kQuickLaunchBuiltInApps[] = {
 
 // Quick system actions exposed in the command palette.
 inline constexpr QuickLauncherCatalogSpec kQuickLaunchSystemActions[] = {
-    {"Theme: Aurora Dark", "Quick Action", "appearance dark mode duet theme", QuickLaunchCommand::ThemeAuroraDark, 3U,
+    {"Theme: Aurora Dark", "Quick action", "appearance dark mode duet theme", QuickLaunchCommand::ThemeAuroraDark, 3U,
      0U},
-    {"Theme: Aurora Light", "Quick Action", "appearance light mode duetlight theme",
+    {"Theme: Aurora Light", "Quick action", "appearance light mode duetlight theme",
      QuickLaunchCommand::ThemeAuroraLight, 4U, 0U},
-    {"Theme: Classic", "Quick Action", "appearance classic win9x retro theme", QuickLaunchCommand::ThemeClassic, 0U,
+    {"Theme: Classic", "Quick action", "appearance classic win9x retro theme", QuickLaunchCommand::ThemeClassic, 0U,
      0U},
-    {"Show Desktop", "Quick Action", "minimize all windows toggle desktop", QuickLaunchCommand::ShowDesktop, 0U, 9U},
-    {"Screenshot", "Quick Action", "capture bmp image screen shot", QuickLaunchCommand::Screenshot, 0U, 50U},
-    {"Lock Screen", "Quick Action", "security lock session password", QuickLaunchCommand::LockScreen, 0U, 42U},
-    {"Tile Left", "Window Action", "snap left half window arrange", QuickLaunchCommand::TileLeft, 0U, 0U},
-    {"Tile Right", "Window Action", "snap right half window arrange", QuickLaunchCommand::TileRight, 0U, 0U},
+    {"Show Desktop", "Quick action", "minimize all windows toggle desktop", QuickLaunchCommand::ShowDesktop, 0U, 9U},
+    {"Screenshot", "Quick action", "capture bmp image screen shot", QuickLaunchCommand::Screenshot, 0U, 50U},
+    {"Lock Screen", "Quick action", "security lock session password", QuickLaunchCommand::LockScreen, 0U, 42U},
+    {"Tile Left", "Window action", "snap left half window arrange", QuickLaunchCommand::TileLeft, 0U, 0U},
+    {"Tile Right", "Window action", "snap right half window arrange", QuickLaunchCommand::TileRight, 0U, 0U},
 };
 
 inline constexpr u32 kQuickLaunchBuiltInAppCount =
@@ -226,16 +225,16 @@ inline constexpr u32 kQuickLaunchSystemActionCount =
 // (AddDrivePath, fed from drive_index.h), so the search never offers one
 // the volume does not have.
 inline constexpr QuickLauncherCatalogSpec kCommandPaletteShellCmds[] = {
-    {">uname", "Shell Command", "shell kernel version arch uname", QuickLaunchCommand::RunShellCommand, 0U, 0U},
-    {">ps", "Shell Command", "shell processes tasks pid abi ps", QuickLaunchCommand::RunShellCommand, 1U, 0U},
-    {">guard status", "Shell Command", "shell security guard enforcing status", QuickLaunchCommand::RunShellCommand, 2U,
+    {">uname", "Shell command", "shell kernel version arch uname", QuickLaunchCommand::RunShellCommand, 0U, 0U},
+    {">ps", "Shell command", "shell processes tasks pid abi ps", QuickLaunchCommand::RunShellCommand, 1U, 0U},
+    {">guard status", "Shell command", "shell security guard enforcing status", QuickLaunchCommand::RunShellCommand, 2U,
      0U},
-    {">wg status", "Shell Command", "shell wireguard vpn tunnel wg0 status", QuickLaunchCommand::RunShellCommand, 3U,
+    {">wg status", "Shell command", "shell wireguard vpn tunnel wg0 status", QuickLaunchCommand::RunShellCommand, 3U,
      0U},
-    {">tile bsp", "Shell Command", "shell layout bsp tiling window", QuickLaunchCommand::RunShellCommand, 4U, 0U},
-    {">theme duetaero", "Shell Command", "shell theme aero glass dark", QuickLaunchCommand::RunShellCommand, 5U, 0U},
-    {">mem", "Shell Command", "shell memory ram frames heap", QuickLaunchCommand::RunShellCommand, 6U, 0U},
-    {">uptime", "Shell Command", "shell uptime ticks boot clock", QuickLaunchCommand::RunShellCommand, 7U, 0U},
+    {">tile bsp", "Shell command", "shell layout bsp tiling window", QuickLaunchCommand::RunShellCommand, 4U, 0U},
+    {">theme duetaero", "Shell command", "shell theme aero glass dark", QuickLaunchCommand::RunShellCommand, 5U, 0U},
+    {">mem", "Shell command", "shell memory ram frames heap", QuickLaunchCommand::RunShellCommand, 6U, 0U},
+    {">uptime", "Shell command", "shell uptime ticks boot clock", QuickLaunchCommand::RunShellCommand, 7U, 0U},
 };
 
 inline constexpr QuickLauncherCatalogSpec kCommandPaletteExtraActions[] = {
@@ -243,7 +242,7 @@ inline constexpr QuickLauncherCatalogSpec kCommandPaletteExtraActions[] = {
      10U, 0U},
     {"Theme: Duet Aero Light", "Aero Studio", "appearance aero light daylight mica theme",
      QuickLaunchCommand::ThemeDuetAeroLight, 11U, 0U},
-    {"Toggle BSP Auto-Tiling", "Window Action", "bsp tile layout auto win+t floating",
+    {"Toggle BSP Auto-Tiling", "Window action", "bsp tile layout auto win+t floating",
      QuickLaunchCommand::ToggleBspTiling, 0U, 0U},
     {"Workspace 1", "Workspace", "workspace virtual desktop 1 win+1", QuickLaunchCommand::SwitchWorkspace, 0U, 0U},
     {"Workspace 2", "Workspace", "workspace virtual desktop 2 win+2", QuickLaunchCommand::SwitchWorkspace, 1U, 0U},
@@ -253,7 +252,7 @@ inline constexpr QuickLauncherCatalogSpec kCommandPaletteExtraActions[] = {
      QuickLaunchCommand::ToggleQuakeShell, 0U, 0U},
     {"Control Center", "Aero Studio", "control center mixer audio brightness guard",
      QuickLaunchCommand::ToggleControlCenter, 0U, 0U},
-    {"Sleep (ACPI S3)", "Power Action", "sleep suspend s3 power acpi", QuickLaunchCommand::SleepS3, 0U, 0U},
+    {"Sleep (ACPI S3)", "Power action", "sleep suspend s3 power acpi", QuickLaunchCommand::SleepS3, 0U, 0U},
 };
 
 inline constexpr u32 kCommandPaletteShellCmdCount =
@@ -1107,7 +1106,7 @@ class QuickLauncherCoreState
         detail::StrCopy(it.title, kQuickLauncherTitleCap, title);
         if (active && visible)
         {
-            detail::StrCopy(it.subtitle, kQuickLauncherSubtitleCap, "Active Window");
+            detail::StrCopy(it.subtitle, kQuickLauncherSubtitleCap, "Active window");
             detail::StrCopy(it.keywords, kQuickLauncherKeywordsCap, "window active current focus");
         }
         else if (!visible)
@@ -1117,7 +1116,7 @@ class QuickLauncherCoreState
         }
         else
         {
-            detail::StrCopy(it.subtitle, kQuickLauncherSubtitleCap, "Open Window - Jump");
+            detail::StrCopy(it.subtitle, kQuickLauncherSubtitleCap, "Open window");
             detail::StrCopy(it.keywords, kQuickLauncherKeywordsCap, "window open switch focus jump");
         }
         return true;
@@ -1136,7 +1135,7 @@ class QuickLauncherCoreState
         it.target = menu_action_id;
         it.menu_action_id = menu_action_id;
         detail::StrCopy(it.title, kQuickLauncherTitleCap, label);
-        detail::StrCopy(it.subtitle, kQuickLauncherSubtitleCap, "User Shortcut");
+        detail::StrCopy(it.subtitle, kQuickLauncherSubtitleCap, "User shortcut");
         detail::StrCopy(it.keywords, kQuickLauncherKeywordsCap, "user app shortcut manifest");
         return true;
     }
@@ -1307,7 +1306,7 @@ class QuickLauncherCoreState
             }
             title_buf[tpos] = '\0';
             detail::StrCopy(math_item_.title, kQuickLauncherTitleCap, title_buf);
-            detail::StrCopy(math_item_.subtitle, kQuickLauncherSubtitleCap, "Inline Math - Enter to Copy");
+            detail::StrCopy(math_item_.subtitle, kQuickLauncherSubtitleCap, "Result");
             matches_[match_count_++] = QuickLaunchMatch{kQuickLauncherMathSentinel, 1200, QuickLaunchKind::MathResult};
         }
 
@@ -1379,7 +1378,7 @@ class QuickLauncherCoreState
                     dynamic_shell_item_.kind = QuickLaunchKind::ShellCmd;
                     dynamic_shell_item_.cmd = QuickLaunchCommand::RunShellCommand;
                     detail::StrCopy(dynamic_shell_item_.title, kQuickLauncherTitleCap, &query_[qs]);
-                    detail::StrCopy(dynamic_shell_item_.subtitle, kQuickLauncherSubtitleCap, "Run Kernel Shell Cmd");
+                    detail::StrCopy(dynamic_shell_item_.subtitle, kQuickLauncherSubtitleCap, "Run command");
                     matches_[match_count_++] =
                         QuickLaunchMatch{kQuickLauncherShellSentinel, 960, QuickLaunchKind::ShellCmd};
                 }
@@ -1390,7 +1389,7 @@ class QuickLauncherCoreState
                 dynamic_path_item_.kind = QuickLaunchKind::Path;
                 dynamic_path_item_.cmd = QuickLaunchCommand::OpenPath;
                 detail::StrCopy(dynamic_path_item_.title, kQuickLauncherTitleCap, &query_[qs]);
-                detail::StrCopy(dynamic_path_item_.subtitle, kQuickLauncherSubtitleCap, "Open Path in Files");
+                detail::StrCopy(dynamic_path_item_.subtitle, kQuickLauncherSubtitleCap, "Open in Files");
                 matches_[match_count_++] = QuickLaunchMatch{kQuickLauncherPathSentinel, 950, QuickLaunchKind::Path};
             }
         }
