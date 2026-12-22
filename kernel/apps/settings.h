@@ -188,10 +188,49 @@ bool SettingsDisplaySelfTestPassed();
 /// MUST be called OUTSIDE a compose pass (it re-binds the framebuffer +
 /// drops the compose shadow), under the compositor lock — the UiTickerTask
 /// calls it after CompositorLock and before DesktopCompose. Windows are
-/// re-laid out here. Returns true iff the framebuffer geometry changed: the
-/// new surface is unpainted, so the caller must repaint whatever owns the
-/// screen (desktop, login panel, console).
+/// re-laid out here. Returns true iff the screen lost its picture (a new
+/// geometry, or a refused switch that was rolled back): the caller must then
+/// repaint whatever owns the screen (desktop, login panel, console).
 bool SettingsDisplayRevertTick();
+
+/// Only the first half of `SettingsDisplayRevertTick`: the return of a
+/// resolution that was applied and not confirmed within its 10 s. One load
+/// and a compare when nothing is pending. Same contract (CompositorLock,
+/// outside a compose pass, true iff the screen lost its picture and the
+/// caller must repaint). The win-timer task calls it on every pass and wakes for
+/// the deadline (`SettingsDisplayTrialNextDue`), because the UI ticker
+/// reaches the display only after its disk work (log flush, session save,
+/// drive walk) and a stalled disk must not keep a mode on screen that the
+/// user may be unable to read.
+bool SettingsDisplayTrialTick();
+
+/// True when Settings > Display wants a frame nothing else would give it;
+/// asking takes the request. Once after Settings changed the resolution
+/// (the new surface is black), and while a resolution is on trial each time
+/// its keep line would read differently: a whole second less, or the click
+/// guard ran out and the statement turns into the prompt. Also when the
+/// pointer went to another row of the list or onto or off its action line: a
+/// mouse packet composes only for hovers the reader knows of. Two loads when
+/// nothing is pending. Caller holds CompositorLock, is outside a compose
+/// pass, and composes the desktop if the desktop owns the screen. The
+/// win-timer task asks on every pass; the mouse reader asks at the end of a
+/// packet that composed nothing, so a click on Apply paints at once.
+bool SettingsDisplayTrialFrameDue();
+
+/// Tick (`arch::TimerTicks`) at which one of the two calls above has
+/// something to do next: the next whole second of the countdown, the end of
+/// the click guard or the return; 0 when a frame is owed now, and
+/// `drivers::video::kUiNoDeadline` when no resolution is on trial. The
+/// win-timer task sleeps until then. Apply arms it and wakes the task. Caller
+/// holds CompositorLock.
+duetos::u64 SettingsDisplayTrialNextDue();
+
+/// Keep the resolution that is on trial, as the K key on the Display panel
+/// does. False, and nothing done, when none is. `SettingsFeedChar` calls it
+/// for K on every panel: the trial and its 10 s do not stop when the user
+/// steps to another panel, and the toast said "Press K to keep it". Caller
+/// holds CompositorLock.
+bool SettingsDisplayKeepTrial();
 
 /// The resolution the user confirmed with Keep (or that the session file
 /// carried in), for SessionRestoreSave's `display.mode=WxH` line. False

@@ -919,6 +919,11 @@ bool SettingsFeedChar(char c)
         g_active_panel = static_cast<Panel>((static_cast<u32>(g_active_panel) + 1U) % static_cast<u32>(Panel::kCount));
         return true;
     }
+    // A resolution on trial is kept with K from every panel: the trial does
+    // not end when the panel changes, and its toast named the key. No panel
+    // but Display binds K, and without a trial the key goes on as before.
+    if ((c == 'k' || c == 'K') && SettingsDisplayKeepTrial())
+        return true;
     // A sub-panel that binds a digit (Keyboard layouts '1'..'7', Mouse
     // cursor shapes '1'..'9' and '0' reset) gets it before the panel
     // switcher does; otherwise those actions would be unreachable.

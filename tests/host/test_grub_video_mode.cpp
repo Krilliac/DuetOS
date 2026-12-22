@@ -88,6 +88,7 @@ struct BootState
 {
     std::string gfxmode;
     std::string gfxpayload;
+    std::string kernel_line; // the entry's `multiboot2 ...` statement
     bool multiboot_ran = false;
 };
 
@@ -118,6 +119,7 @@ struct GrubModel
             else if (StartsWith(st, "multiboot2 "))
             {
                 env.gfxpayload = kKernelTagPayload;
+                env.kernel_line = st;
                 env.multiboot_ran = true;
             }
             else if (st == "boot")
@@ -280,15 +282,27 @@ std::string BootAsmFallbackMode()
 void CheckBoots(const char* what, const std::vector<BootState>& boots, std::size_t want_entries)
 {
     EXPECT_EQ(boots.size(), want_entries);
+    std::size_t recovery_entries = 0;
     for (const BootState& b : boots)
     {
-        if (b.gfxpayload != kModeList || b.gfxmode != kModeList || !b.multiboot_ran)
-            std::fprintf(stderr, "  %s: at `boot` gfxpayload='%s' gfxmode='%s'\n", what, b.gfxpayload.c_str(),
-                         b.gfxmode.c_str());
+        // Safe Mode and Hardware Probe are what is left when the default
+        // mode shows nothing. On a PC BIOS, GRUB sets a named mode without
+        // asking the monitor, and the kernel cannot switch back on real
+        // hardware, so these two keep the conservative 1024x768 request
+        // (display-mode-4).
+        const bool recovery = b.kernel_line.find(" hw-safe=1") != std::string::npos ||
+                              b.kernel_line.find(" duetos-hw-probe=1") != std::string::npos;
+        recovery_entries += recovery ? 1u : 0u;
+        const std::string want = recovery ? std::string(kKernelTagPayload) : std::string(kModeList);
+        if (b.gfxpayload != want || b.gfxmode != kModeList || !b.multiboot_ran)
+            std::fprintf(stderr, "  %s: at `boot` gfxpayload='%s' gfxmode='%s' (%s)\n", what, b.gfxpayload.c_str(),
+                         b.gfxmode.c_str(), b.kernel_line.c_str());
         EXPECT_TRUE(b.multiboot_ran);
-        EXPECT_TRUE(b.gfxpayload == kModeList);
+        EXPECT_TRUE(b.gfxpayload == want);
         EXPECT_TRUE(b.gfxmode == kModeList);
     }
+    if (std::string(what) == "boot/grub/grub.cfg")
+        EXPECT_EQ(recovery_entries, 2u);
 }
 
 std::string Generate(const duetos::fs::boot_slot::State& state, const duetos::fs::boot_slot::GrubRootConfig* root)

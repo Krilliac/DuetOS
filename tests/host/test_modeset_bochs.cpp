@@ -215,8 +215,11 @@ void TestRollbacks()
         } dead;
         BochsVbeState st{};
         (void)BochsProbe(dead, st);
-        EXPECT_TRUE(BochsApplyMode(dead, st, 1920u, 1080u, nullptr) == DisplaySetModeResult::kFailed);
+        const DisplaySetModeResult res = BochsApplyMode(dead, st, 1920u, 1080u, nullptr);
         EXPECT_EQ(dead.set_mode_calls, 2u);
+        // r4-3: the memory was cleared on the way, so this is not the plain
+        // refusal that leaves the picture on the screen.
+        EXPECT_TRUE(res == DisplaySetModeResult::kFailedFrameLost);
     }
 }
 

@@ -92,7 +92,8 @@ enum class DisplaySetModeResult : u8
     kApplied,                // primary and mirrors committed at requested geometry
     kAppliedDegradedMirrors, // primary committed at requested geometry, mirror rebind degraded
     kRecoveredPrior,         // requested mode failed; display recovered at prior geometry
-    kFailed,                 // busy, unavailable, or scanout/framebuffer down
+    kFailed,                 // refused before the device was touched (busy, unavailable, out of range)
+    kFailedFrameLost,        // failed after it was touched, and the way back failed too: no picture any more
 };
 
 /// Change the live display resolution to (width, height) and return the

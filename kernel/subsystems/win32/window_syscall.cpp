@@ -3140,6 +3140,20 @@ constinit duetos::drivers::video::MenuItem g_tp_items[kTpMaxItems] = {};
 
 } // namespace
 
+// The popup's menu was closed and nothing was picked: the waiting
+// TrackPopupMenu returns 0. The menu calls this itself (MenuSetCancelNotify)
+// whoever closed it, because the wait below has no timeout and a closer that
+// forgot the popup left the program hung and every later popup refused.
+// Under the closer's CompositorLock; takes g_tp_lock, which no holder keeps
+// while it waits for the compositor.
+void TrackPopupMenuCancelled(u32 context)
+{
+    if (context == kTrackPopupSentinelCtx)
+    {
+        TrackPopupCompleteFromKernel(0);
+    }
+}
+
 void DoWinTrackPopup(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
@@ -3419,6 +3433,7 @@ void DoWinTrackPopup(arch::TrapFrame* frame)
     else if (ay > max_ay)
         ay = max_ay;
     MenuOpen(g_tp_items, req.root_count, static_cast<u32>(ax), static_cast<u32>(ay), kTrackPopupSentinelCtx);
+    MenuSetCancelNotify(&TrackPopupMenuCancelled);
     DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
     CompositorUnlock();
 
@@ -3511,8 +3526,9 @@ void TrackPopupCancelByOwner(u64 pid)
     if (need_close_menu)
     {
         // Close the kernel menu since its owner is gone. Done
-        // outside g_tp_lock to keep lock ordering simple
-        // (compositor lock vs. tp_lock — never both at once).
+        // outside g_tp_lock: the order is CompositorLock, then
+        // g_tp_lock (TrackPopupMenuCancelled takes it under the
+        // compositor lock), never the other way round.
         CompositorLock();
         if (MenuIsOpen() && MenuContext() == kTrackPopupSentinelCtx)
         {

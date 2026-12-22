@@ -223,6 +223,10 @@ bool DesktopOwnsScreen()
     ++g_passes;
     return g_desktop_visible;
 }
+DisplayMode GetDisplayMode()
+{
+    return DisplayMode::Desktop;
+}
 
 FramebufferInfo FramebufferGet()
 {
@@ -415,8 +419,40 @@ WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQue
 
 } // namespace duetos::sched
 
+// No resolution is on trial here; test_display_trial_return.cpp runs the
+// loop with one.
+namespace duetos::apps::settings
+{
+bool SettingsDisplayTrialTick()
+{
+    return false;
+}
+bool SettingsDisplayTrialFrameDue()
+{
+    return false;
+}
+u64 SettingsDisplayTrialNextDue()
+{
+    return duetos::drivers::video::kUiNoDeadline;
+}
+} // namespace duetos::apps::settings
+
 namespace duetos::core
 {
+enum class LoginMode : u8
+{
+    Gui,
+};
+bool LoginIsActive()
+{
+    return false;
+}
+LoginMode LoginCurrentMode()
+{
+    return LoginMode::Gui;
+}
+void LoginRepaint() {}
+
 #include "wtl_task.inc"
 } // namespace duetos::core
 

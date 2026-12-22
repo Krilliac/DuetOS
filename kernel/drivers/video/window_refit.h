@@ -18,6 +18,11 @@
  *     fully inside the work area.
  * No allocation, no state; every coordinate is computed in 64 bits and
  * clamped, so out-of-range input cannot wrap.
+ *
+ * The fit is one way: a window that was moved to fit a smaller screen stays
+ * where it is when the screen grows again. A resolution that is only on
+ * trial (Settings > Display, 10 s to confirm) must give the layout back with
+ * the mode, so `WindowTrialHold` remembers each window across it.
  */
 
 namespace duetos::drivers::video
@@ -99,6 +104,67 @@ enum class WindowPlacement : u8
         return rect;
     }
     return FitRectInWorkArea(rect, new_wa);
+}
+
+/// A window's placement, as much of it as a resolution change touches.
+struct WindowLayout
+{
+    WindowPlacement placement;
+    SnapRect rect;    // where the window is
+    SnapRect restore; // where Restore puts a maximized or snapped one; w == 0: none
+};
+
+[[nodiscard]] constexpr bool WindowLayoutEquals(const WindowLayout& a, const WindowLayout& b)
+{
+    return a.placement == b.placement && SnapRectEquals(a.rect, b.rect) && SnapRectEquals(a.restore, b.restore);
+}
+
+/// What one window looked like before a resolution went on trial, and what
+/// the relayouts since have made of it. `generation` names the window: its
+/// slot can be handed to another one during the trial.
+struct WindowTrialHold
+{
+    bool held;
+    u32 generation;
+    WindowLayout before; // when the trial began
+    WindowLayout trial;  // as the last relayout left it
+};
+
+/// The trial begins: remember `now`.
+constexpr void WindowTrialHoldTake(WindowTrialHold& h, u32 generation, const WindowLayout& now)
+{
+    h.held = true;
+    h.generation = generation;
+    h.before = now;
+    h.trial = now;
+}
+
+/// A relayout during the trial took the window from `was` to `now`. If
+/// `was` is not what the last relayout left, the user (or the program)
+/// placed the window meanwhile: that place is the one to keep, and the hold
+/// ends for this window.
+constexpr void WindowTrialHoldNote(WindowTrialHold& h, u32 generation, const WindowLayout& was, const WindowLayout& now)
+{
+    if (!h.held || h.generation != generation || !WindowLayoutEquals(was, h.trial))
+    {
+        h.held = false;
+        return;
+    }
+    h.trial = now;
+}
+
+/// The screen is back at the geometry the trial began on and the window is
+/// at `was`. True, with the layout to put back in `*out`, when the window
+/// is still where the trial's relayouts left it.
+[[nodiscard]] constexpr bool WindowTrialHoldGiveBack(const WindowTrialHold& h, u32 generation, const WindowLayout& was,
+                                                     WindowLayout* out)
+{
+    if (!h.held || h.generation != generation || !WindowLayoutEquals(was, h.trial))
+    {
+        return false;
+    }
+    *out = h.before;
+    return true;
 }
 
 } // namespace duetos::drivers::video

@@ -396,9 +396,10 @@ void UiTickerTask(void*)
         // under the compositor lock, so the framebuffer rebind +
         // compose-shadow drop they perform can't race a live compose.
         // No-op unless a change is past its 10 s Keep deadline or the
-        // saved resolution is still to be restored after boot. When it
-        // changed the geometry the new surface holds no frame yet, so
-        // whichever branch below owns the screen must paint this tick.
+        // saved resolution is still to be restored after boot. True
+        // when the screen lost its picture (a switch, or a refused one
+        // that put the old mode back), so whichever
+        // branch below owns the screen must paint this tick.
         const bool display_mode_changed = duetos::apps::settings::SettingsDisplayRevertTick();
         // Window rectangles saved for the kept resolution go on screen once
         // that resolution is live (one atomic load when none are held).
@@ -2399,7 +2400,8 @@ void KbdReaderTask(void*)
             const bool still_open = duetos::drivers::video::MenuIsOpen();
             if (fired != 0)
             {
-                duetos::drivers::video::MenuClose();
+                // The dispatch delivers the pick; a plain close reports "cancel".
+                duetos::drivers::video::MenuCloseAfterPick();
                 DispatchBootMenuActionOnItsLine(fired, ctx_before, window_identity_before, menu_remote);
             }
             else if (!still_open && ctx_before == duetos::subsystems::win32::kTrackPopupSentinelCtx)
@@ -4506,6 +4508,18 @@ void MouseReaderTask(void*)
                 SerialWrite("[ui] stale resize cancelled\n");
             }
         }
+        // A resolution change laid the windows out again (the return of an
+        // unconfirmed mode can land in the middle of a drag). The rectangle
+        // a border resize latched at its press is for the old screen, and
+        // re-applying it put the window back off screen. Asked on every
+        // packet, so a resize that begins later is not ended by it.
+        if (duetos::drivers::video::DesktopRelayoutTakeHappened() && resize.active)
+        {
+            resize.active = false;
+            resize.window_identity = 0;
+            resize.edge = duetos::drivers::video::WindowResizeEdge::None;
+            SerialWrite("[ui] resize cancelled: the screen changed\n");
+        }
         if (sb_drag.active)
         {
             sb_drag.hwnd = duetos::drivers::video::WindowResolvePublicHandle(sb_drag.window_identity);
@@ -5234,7 +5248,11 @@ void MouseReaderTask(void*)
             }
             else
             {
-                duetos::drivers::video::MenuClose();
+                // A pick is delivered by the dispatch; a plain close reports "cancel".
+                if (action != 0)
+                    duetos::drivers::video::MenuCloseAfterPick();
+                else
+                    duetos::drivers::video::MenuClose();
                 if (action != 0)
                 {
                     DispatchBootMenuActionOnItsLine(action, ctx, window_identity, menu_remote);
@@ -6335,10 +6353,13 @@ void MouseReaderTask(void*)
 
         // Single change-gated recompose for open overlays, hover transitions,
         // or deferred non-press updates (wheel volume, outside-flyout close).
+        // Last, and only when nothing else composed: a click in Settings
+        // changed the resolution, and the new surface holds no frame.
         if (!drag.active && !composed_this_iter &&
             (need_compose || alt_tab_hover_changed || quick_hover_changed || aero_start_hover_changed ||
              duet_start_hover_changed || top_strip_hover_changed || snap_grid_hover_changed || osk_hover_changed ||
-             (duetos::drivers::video::MenuIsOpen() && menu_hover_changed) || icon_hover_changed))
+             (duetos::drivers::video::MenuIsOpen() && menu_hover_changed) || icon_hover_changed ||
+             duetos::apps::settings::SettingsDisplayTrialFrameDue()))
         {
             duetos::drivers::video::CursorHide();
             duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
@@ -6413,9 +6434,10 @@ void MouseReaderTask(void*)
 // desktop that moves between composes - window tweens, the quake-console
 // slide, the tooltip delay, the caret blink and, with `motion=on`, the
 // wallpaper. It sleeps until the earliest deadline among them
-// (WindowCadenceNextDue) and is woken when an earlier one is armed, so an
-// idle desktop costs one wake-up a second. Everything it calls takes the
-// current tick: the number of passes says nothing about time.
+// (WindowCadenceNextDue, and SettingsDisplayTrialNextDue for a resolution on
+// trial) and is woken when an earlier one is armed, so an idle desktop costs
+// one wake-up a second. Everything it calls takes the current tick: the number
+// of passes says nothing about time.
 void WinTimerTickerTask(void*)
 {
     auto desktop_bg = []() { return duetos::drivers::video::ThemeCurrent().desktop_bg; };
@@ -6427,6 +6449,14 @@ void WinTimerTickerTask(void*)
     for (;;)
     {
         duetos::drivers::video::CompositorLock();
+        // A resolution on trial goes back from here when nobody confirmed
+        // it. Not from the UI ticker alone: that task does disk work before
+        // it reaches the display, this one takes no lock but this one.
+        // Outside a compose pass, as the switch requires.
+        const bool trial_returned = duetos::apps::settings::SettingsDisplayTrialTick();
+        // The keep line of a trial counts its seconds down. Nothing else
+        // composes while the pointer rests, so it asks for its frames here.
+        const bool trial_frame_due = duetos::apps::settings::SettingsDisplayTrialFrameDue();
         const bool desktop_visible = duetos::drivers::video::DesktopOwnsScreen();
         const duetos::u64 now = duetos::sched::SchedNowTicks();
         bool compose = duetos::drivers::video::WindowCadenceStep(now, desktop_visible);
@@ -6437,11 +6467,26 @@ void WinTimerTickerTask(void*)
             // False while the wallpaper on screen has nothing that moves.
             compose = duetos::drivers::video::WallpaperTick() || compose;
         }
-        if (compose)
+        if (desktop_visible && (compose || trial_returned || trial_frame_due))
         {
             // No CursorHide around it: DesktopCompose puts the pointer into the
             // frame, and hiding it would publish each frame without one.
             duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+        }
+        else if (trial_returned)
+        {
+            // The new surface holds no frame yet and the desktop is not what
+            // is on it: whoever owns the screen paints it now.
+            if (duetos::core::LoginIsActive() && duetos::core::LoginCurrentMode() == duetos::core::LoginMode::Gui)
+            {
+                duetos::core::LoginRepaint();
+            }
+            else
+            {
+                const bool is_tty =
+                    duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty;
+                duetos::drivers::video::DesktopCompose(is_tty ? 0x00000000u : desktop_bg(), nullptr);
+            }
         }
         const duetos::u64 sequence = duetos::drivers::video::WindowCadenceSequence();
         const duetos::u64 planned = duetos::sched::SchedNowTicks();
@@ -6450,6 +6495,7 @@ void WinTimerTickerTask(void*)
         {
             due = duetos::drivers::video::UiEarlier(due, wallpaper_due);
         }
+        due = duetos::drivers::video::UiEarlier(due, duetos::apps::settings::SettingsDisplayTrialNextDue());
         duetos::drivers::video::CompositorUnlock();
         duetos::drivers::video::WindowCadenceWait(sequence,
                                                   duetos::drivers::video::UiSleepTicks(planned, due, kMaxSleepTicks));

@@ -9323,6 +9323,8 @@ host_kernel_function(l07_overlay_line drivers/video/menu.cpp "u32 MenuStackDepth
 host_kernel_function(l07_overlay_line drivers/video/menu.cpp "u32 MenuContext" l07_menu_context)
 host_kernel_function(l07_overlay_line drivers/video/menu.cpp "u32 MenuWindowIdentity" l07_menu_window_identity)
 host_kernel_function(l07_overlay_line drivers/video/menu.cpp "void MenuClose" l07_menu_close)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "void MenuSetCancelNotify" l07_menu_set_cancel_notify)
+host_kernel_function(l07_overlay_line drivers/video/menu.cpp "void MenuCloseAfterPick" l07_menu_close_after_pick)
 host_kernel_function(l07_overlay_line drivers/video/menu.cpp "bool MenuNeedsRemoteLine" l07_menu_needs_remote_line)
 host_kernel_function(l07_overlay_line drivers/video/menu.cpp "bool MenuIsOpen" l07_menu_is_open)
 host_kernel_function(l07_overlay_line drivers/video/menu.cpp "u32 MenuItemAt" l07_menu_item_at)
@@ -12325,6 +12327,80 @@ add_test(NAME modeset_single_path_contract COMMAND "${Python3_EXECUTABLE}" "${CM
 
 # d-gpu: IA32_PAT is per-CPU, so AP bring-up and S3 resume both program it.
 add_test(NAME pat_every_cpu_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-pat-every-cpu-contract.py")
+
+# m-display: Settings > Display tries a resolution and takes it back. The real
+# apply / keep / return, the relayout, the menu close and the TrackPopupMenu
+# completion over a stand-in display: the return is on time and to the old
+# size, an open popup is answered, the windows come back, a double click does
+# not confirm, the session file does not record the trial layout, and the
+# return does not ride on the task that does the disk work.
+add_host_test(display_trial_return)
+target_compile_definitions(test_display_trial_return PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(display_trial_return apps/settings_display.cpp "void ApplySelectedResolutionMode" dtr_apply_selected)
+host_kernel_function(display_trial_return apps/settings_display.cpp "void KeepPendingResolutionMode" dtr_keep_pending)
+host_kernel_function(display_trial_return apps/settings_display.cpp "u64 KeepClickGuardTicks" dtr_keep_click_guard_ticks)
+host_kernel_function(display_trial_return apps/settings_display.cpp "u64 RevertSecondsLeft" dtr_revert_seconds_left)
+fuvm_extract_span(display_trial_return apps/settings_display.cpp "constexpr u32 kModeActionH = " "constexpr u32 kTrialTextInset = 12U;\n" dtr_mode_action_metrics)
+fuvm_extract_span(display_trial_return apps/settings_display.cpp "        const i64 act_sy_i = " "        cur_vy += kModeActionH;\n" dtr_action_line_paint)
+fuvm_extract_span(display_trial_return core/boot_tasks.cpp "        if (!drag.active && !composed_this_iter &&\n" "            composed_this_iter = true;\n        }\n" dtr_mouse_packet_compose)
+fuvm_extract_span(display_trial_return apps/settings_display.cpp "    if (g_hovered_mode != hit_mode)\n" "        g_hovered_mode_action = hit_mode_action;\n        changed = true;\n" dtr_hover_change)
+host_kernel_function(display_trial_return apps/settings_display.cpp "u32 ModeActionWidth" dtr_mode_action_width)
+host_kernel_function(display_trial_return apps/settings_display.cpp "void HitModeList" dtr_hit_mode_list)
+host_kernel_function(display_trial_return apps/settings_display.cpp "void RehitModeHover" dtr_rehit_mode_hover)
+host_kernel_function(display_trial_return apps/settings_display.cpp "bool SettingsDisplayRevertTick" dtr_revert_tick)
+host_kernel_function(display_trial_return apps/settings_display.cpp "bool SettingsDisplayTrialTick" dtr_trial_tick)
+host_kernel_function(display_trial_return apps/settings_display.cpp "bool SettingsDisplayTrialFrameDue" dtr_trial_frame_due)
+host_kernel_function(display_trial_return apps/settings_display.cpp "u64 SettingsDisplayTrialNextDue" dtr_trial_next_due)
+host_kernel_function(display_trial_return apps/settings_display.cpp "bool SettingsDisplayKeepTrial" dtr_keep_trial)
+fuvm_extract_span(display_trial_return apps/settings_display.cpp "        else if (hit_mode_action && was_mode_action)\n" "            changed = true;\n        }\n" dtr_action_click)
+host_kernel_function(display_trial_return drivers/video/widget.cpp "void RelayoutDesktopForGeometry" dtr_relayout_for_geometry)
+host_kernel_function(display_trial_return drivers/video/widget.cpp "WindowLayout WindowLayoutOf" dtr_window_layout_of)
+host_kernel_function(display_trial_return drivers/video/widget.cpp "void WindowLayoutPut" dtr_window_layout_put)
+host_kernel_function(display_trial_return drivers/video/widget.cpp "void DesktopLayoutHoldBegin" dtr_layout_hold_begin)
+host_kernel_function(display_trial_return drivers/video/widget.cpp "void DesktopLayoutHoldDrop" dtr_layout_hold_drop)
+host_kernel_function(display_trial_return drivers/video/widget.cpp "bool DesktopLayoutHoldActive" dtr_layout_hold_active)
+host_kernel_function(display_trial_return drivers/video/widget.cpp "bool DesktopRelayoutTakeHappened" dtr_relayout_take_happened)
+host_kernel_function(display_trial_return drivers/video/widget.cpp "void DesktopRelayoutAfterModeChange" dtr_relayout_after_mode_change)
+host_kernel_function(display_trial_return drivers/video/widget.cpp "gpu::DisplaySetModeResult DesktopSetResolution" dtr_desktop_set_resolution)
+host_kernel_function(display_trial_return drivers/video/menu.cpp "void MenuClose" dtr_menu_close)
+host_kernel_function(display_trial_return drivers/video/menu.cpp "void MenuSetCancelNotify" dtr_menu_set_cancel_notify)
+host_kernel_function(display_trial_return drivers/video/menu.cpp "void MenuCloseAfterPick" dtr_menu_close_after_pick)
+host_kernel_function(display_trial_return subsystems/win32/window_syscall.cpp "void TrackPopupMenuCancelled" dtr_tp_menu_cancelled)
+host_kernel_function(display_trial_return drivers/video/menu.cpp "u32 MenuContext" dtr_menu_context)
+host_kernel_function(display_trial_return drivers/video/menu.cpp "bool MenuIsOpen" dtr_menu_is_open)
+host_kernel_function(display_trial_return subsystems/win32/window_syscall.cpp "void TrackPopupCompleteFromKernel" dtr_tp_complete_from_kernel)
+fuvm_extract_span(display_trial_return subsystems/win32/window_syscall.cpp "    MenuOpen(g_tp_items, req.root_count," "    DesktopCompose(ThemeCurrent().desktop_bg, nullptr);\n" dtr_tp_open_menu)
+host_kernel_function(display_trial_return core/session_restore.cpp "void SessionRestoreSave" dtr_session_restore_save)
+fuvm_extract_span(display_trial_return core/session_restore.cpp "    const bool held = HeldWinArmed();\n" "        AppendU32(dst, &pos, cap, hgt);\n        Append(dst, &pos, cap, \"\\n\");\n    }\n" dtr_session_window_lines)
+host_kernel_function(display_trial_return drivers/video/widget.cpp "u32 DesktopLayoutHoldEpoch" dtr_layout_hold_epoch)
+host_kernel_function(display_trial_return drivers/video/widget.cpp "bool DesktopLayoutHoldBounds" dtr_layout_hold_bounds)
+host_kernel_function(display_trial_return core/boot_tasks.cpp "void StartMenuToggleLocked" dtr_start_menu_toggle_locked)
+host_kernel_function(display_trial_return core/boot_tasks.cpp "void WinTimerTickerTask" dtr_win_timer_ticker_task)
+fuvm_extract_span(display_trial_return core/boot_tasks.cpp "        if (resize.active)\n        {\n            resize.window = duetos::drivers::video::WindowResolvePublicHandle(resize.window_identity);" "        if (sb_drag.active)\n" dtr_stale_resize)
+
+# m-display (r3-2 of the looks review): a Bochs mode switch leaves black, DPMS
+# and the capability query keep the picture. The real register sequences over a
+# model of the controller.
+add_host_test(bochs_vbe_clear)
+fuvm_extract_span(bochs_vbe_clear drivers/gpu/bochs_vbe.cpp "constexpr u16 kVbeIndexPort" "    return (id & 0xFFF0) == 0xB0C0;\n}\n" bvc_registers)
+host_kernel_function(bochs_vbe_clear drivers/gpu/bochs_vbe.cpp "VbeCaps VbeQuery" bvc_query)
+host_kernel_function(bochs_vbe_clear drivers/gpu/bochs_vbe.cpp "bool VbeSetMode" bvc_set_mode)
+host_kernel_function(bochs_vbe_clear drivers/gpu/bochs_vbe.cpp "bool VbeSetEnabled" bvc_set_enabled)
+
+# m-display (video-core-4): a `framebuffer` driver-domain restart frees the
+# compose shadow and the presented snapshot instead of forgetting them.
+add_host_test(fb_restart_frames)
+target_compile_definitions(test_fb_restart_frames PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(fb_restart_frames drivers/video/framebuffer.cpp "void FramebufferTeardown" fbr_teardown)
+host_kernel_function(fb_restart_frames drivers/video/framebuffer.cpp "void FramebufferDropComposeBuffers" fbr_drop_compose_buffers)
+fuvm_extract_span(fb_restart_frames core/boot_bringup.cpp "            duetos::drivers::video::CompositorLock();\n            duetos::drivers::video::FramebufferTeardown();" "            duetos::drivers::video::CompositorUnlock();\n" fbr_restart_hook)
+
+# m-display (ux-1): the text of a bitmap-theme toast is readable on its panel
+# (High Contrast drew white on yellow).
+add_host_test(notify_toast_ink)
+target_compile_definitions(test_notify_toast_ink PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(notify_toast_ink drivers/video/notify.cpp "u32 KindPanelRgb" nti_kind_panel_rgb)
+fuvm_extract_span(notify_toast_ink drivers/video/notify.cpp "        const u32 panel_rgb = KindPanelRgb(g_toast.kind, th.taskbar_accent);\n" "\n        Compose compose_ctx{};\n" nti_bitmap_toast_colours)
 
 # LG-02: UI sound cues are raised under the compositor lock, so a caller must
 # never wait out the tone.

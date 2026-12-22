@@ -127,6 +127,12 @@ void DoWinTrackPopup(arch::TrapFrame* frame);
 /// cancel path. No-op if there is no in-flight popup.
 void TrackPopupCompleteFromKernel(u32 action_id);
 
+/// The cancel callback DoWinTrackPopup gives its menu
+/// (`MenuSetCancelNotify`): the popup's menu was closed and nothing was
+/// picked, so the waiting call returns 0. Called by the menu, under the
+/// closer's CompositorLock, for every close that is not a pick.
+void TrackPopupMenuCancelled(u32 context);
+
 /// Sentinel context value the mouse reader compares against to
 /// recognise that the open menu is owned by a PE TrackPopupMenu
 /// syscall (rather than the native desktop / window menus).

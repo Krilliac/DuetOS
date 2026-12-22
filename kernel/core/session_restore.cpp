@@ -74,6 +74,9 @@ constexpr u64 kPayloadCap = 2048;
 
 constinit char g_last_payload[kPayloadCap] = {};
 constinit u64 g_last_len = 0;
+// 0, or 1 + the Fat32ReplaceStatus the last save failed with: the autosave's
+// streak of equal failures warns once. Under g_session_mutex.
+constinit u8 g_save_failure_said = 0;
 
 // `display.brightness` as read from SESSION.CFG this boot (0..100), or
 // kNoSavedBrightness. BacklightPersistGet only reports a level once one was
@@ -330,6 +333,13 @@ void FormatPayload(char* dst, u64 cap, u64* len_out)
             // Not the live rectangle: it is the boot screen's clamp of this
             // one, and writing it would lose the layout for good.
             SessionHeldWinOverlay(g_held_win[i], &x, &y, &w, &hgt);
+        }
+        else
+        {
+            // A resolution on trial has moved the windows for a screen
+            // nobody confirmed (widget.h DesktopLayoutHoldBegin): the place
+            // the window had before it is the one a save records.
+            (void)v::DesktopLayoutHoldBounds(h, &x, &y, &w, &hgt);
         }
         Append(dst, &pos, cap, "win.");
         AppendU32(dst, &pos, cap, i);
@@ -1313,20 +1323,47 @@ void SessionRestoreSave()
     {
         return;
     }
+    // A resolution on trial has moved the windows for a screen the user has
+    // not confirmed. The save still happens: it carries the theme and every
+    // setting, and the last one runs at power-off. FormatPayload writes each
+    // window where it was before the trial. It reads the windows and that
+    // hold without the compositor lock, so a trial that begins or ends
+    // meanwhile could leave a payload with both layouts in it: format again.
     char buf[kPayloadCap];
     u64 len = 0;
-    FormatPayload(buf, kPayloadCap, &len);
+    for (u32 attempt = 0; attempt < 3u; ++attempt)
+    {
+        const u32 epoch = drivers::video::DesktopLayoutHoldEpoch();
+        FormatPayload(buf, kPayloadCap, &len);
+        if ((epoch & 1u) == 0 && epoch == drivers::video::DesktopLayoutHoldEpoch())
+        {
+            break;
+        }
+        len = 0; // a mixed payload is never written
+    }
     if (len == 0)
     {
         return;
     }
     if (BytewiseEqual(buf, len, g_last_payload, g_last_len))
     {
-        return; // unchanged; skip the FAT32 write
+        // Unchanged; skip the FAT32 write. Nothing is left to save, so a
+        // streak of refused saves ends here too: the change that failed was
+        // taken back, and the next refusal is a new one.
+        g_save_failure_said = 0;
+        return;
     }
     const fat::Fat32ReplaceStatus replace = fat::Fat32ReplaceAtPathPreservingOld(vol, kCfgPath, kStagingPath, buf, len);
     if (replace != fat::Fat32ReplaceStatus::Committed && replace != fat::Fat32ReplaceStatus::CommittedStagingRetained)
     {
+        // The autosave comes back every second. A save that keeps failing
+        // the same way (Safe Mode refuses every write) says so once.
+        const u8 failure = static_cast<u8>(1u + static_cast<u32>(replace));
+        if (failure == g_save_failure_said)
+        {
+            return;
+        }
+        g_save_failure_said = failure;
         if (replace == fat::Fat32ReplaceStatus::OldPreserved)
             KLOG_WARN("session", "SESSION.CFG save not staged; existing config preserved");
         else if (replace == fat::Fat32ReplaceStatus::RecoveryStaged)
@@ -1335,6 +1372,7 @@ void SessionRestoreSave()
             KLOG_WARN("session", "SESSION.CFG replacement rejected");
         return;
     }
+    g_save_failure_said = 0;
     if (replace == fat::Fat32ReplaceStatus::CommittedStagingRetained)
         KLOG_WARN("session", "SESSION.CFG committed; SESSION.TMP cleanup deferred");
     for (u64 i = 0; i < len; ++i)

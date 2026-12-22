@@ -6367,6 +6367,11 @@ bool WindowCadenceStep(u64 now_ticks, bool desktop_visible)
     return WindowCaretTick(now_ticks);
 }
 
+void WindowCadenceKick()
+{
+    CadenceKickLocked();
+}
+
 u64 WindowCadenceSequence()
 {
     return __atomic_load_n(&g_cadence_sequence, __ATOMIC_ACQUIRE);
@@ -6665,6 +6670,51 @@ void DesktopApplyBspTiling()
 namespace
 {
 
+// A resolution on trial (widget.h DesktopLayoutHoldBegin): every window as
+// it was before, by window slot, and the geometry that layout belongs to.
+// Written under CompositorLock. A session save reads the flag, the epoch and
+// the `before` rectangles without it (DesktopLayoutHoldBounds).
+constinit WindowTrialHold g_layout_hold[kMaxWindows] = {};
+constinit u32 g_layout_hold_fb_w = 0;
+constinit u32 g_layout_hold_fb_h = 0;
+constinit u8 g_layout_hold_active = 0;
+// Counts like a sequence lock: odd while a hold is beginning or ending, two
+// more once it has (DesktopLayoutHoldEpoch).
+constinit u32 g_layout_hold_epoch = 0;
+// Set by every relayout, taken by the mouse reader (DesktopRelayoutTakeHappened).
+constinit bool g_relayout_happened = false;
+
+WindowLayout WindowLayoutOf(const RegisteredWindow& w)
+{
+    const bool placed = w.maximized || w.snapped;
+    return WindowLayout{
+        w.maximized ? WindowPlacement::Maximized : (w.snapped ? WindowPlacement::Snapped : WindowPlacement::Normal),
+        SnapRect{w.chrome.x, w.chrome.y, w.chrome.w, w.chrome.h},
+        (placed && w.saved_w != 0u && w.saved_h != 0u) ? SnapRect{w.saved_x, w.saved_y, w.saved_w, w.saved_h}
+                                                       : SnapRect{0u, 0u, 0u, 0u}};
+}
+
+// Rectangles only: a layout is given back to a window whose placement
+// (maximized, snapped) did not change meanwhile.
+void WindowLayoutPut(RegisteredWindow& w, const WindowLayout& layout)
+{
+    if (!SnapRectEquals(SnapRect{w.chrome.x, w.chrome.y, w.chrome.w, w.chrome.h}, layout.rect))
+    {
+        w.chrome.x = layout.rect.x;
+        w.chrome.y = layout.rect.y;
+        w.chrome.w = layout.rect.w;
+        w.chrome.h = layout.rect.h;
+        w.dirty = true;
+    }
+    if (layout.restore.w != 0u)
+    {
+        w.saved_x = layout.restore.x;
+        w.saved_y = layout.restore.y;
+        w.saved_w = layout.restore.w;
+        w.saved_h = layout.restore.h;
+    }
+}
+
 // DesktopRelayoutAfterModeChange for a `fb_w` x `fb_h` screen. The size is
 // a parameter so the boot self-test can run the whole relayout on a boot
 // that has no framebuffer (the CI smoke).
@@ -6678,6 +6728,10 @@ void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
     const SnapRect new_wa = WorkAreaRectFor(fb_w, fb_h);
     const SnapRect old_wa =
         (old_fb_w != 0u && old_fb_h != 0u) ? WorkAreaRectFor(old_fb_w, old_fb_h) : SnapRect{0u, 0u, 0u, 0u};
+    // A resolution on trial: on the way back to the screen it began on, the
+    // windows get their old places instead of a second one-way fit.
+    const bool hold_active = DesktopLayoutHoldActive();
+    const bool back_home = hold_active && fb_w == g_layout_hold_fb_w && fb_h == g_layout_hold_fb_h;
 
     for (u32 h = 0u; h < kMaxWindows; ++h)
     {
@@ -6697,6 +6751,7 @@ void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
             }
         }
 
+        const WindowLayout was = WindowLayoutOf(w);
         const WindowPlacement placement =
             w.maximized ? WindowPlacement::Maximized : (w.snapped ? WindowPlacement::Snapped : WindowPlacement::Normal);
         const SnapRect cur{w.chrome.x, w.chrome.y, w.chrome.w, w.chrome.h};
@@ -6720,6 +6775,22 @@ void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
             w.saved_w = saved.w;
             w.saved_h = saved.h;
         }
+        if (hold_active)
+        {
+            WindowLayout before{};
+            if (!back_home)
+            {
+                WindowTrialHoldNote(g_layout_hold[h], w.generation, was, WindowLayoutOf(w));
+            }
+            else if (WindowTrialHoldGiveBack(g_layout_hold[h], w.generation, was, &before))
+            {
+                WindowLayoutPut(w, before);
+            }
+        }
+    }
+    if (back_home)
+    {
+        DesktopLayoutHoldDrop();
     }
     if (g_bsp_mgr.IsAutoBspEnabled())
     {
@@ -6729,15 +6800,125 @@ void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
     // Transient surfaces anchored at coordinates of the old screen.
     g_snap_popover = {};
     g_tooltip_widget = kWidgetInvalid;
+    g_tooltip_is_taskbar = false; // the taskbar tooltip has its own state
+    g_tooltip_text[0] = '\0';
     if (MenuIsOpen())
     {
         MenuClose();
     }
+    // These keep the anchor they were opened at. The tray flyout's close is
+    // the Control Center's too.
+    if (TrayFlyoutIsOpen())
+    {
+        TrayFlyoutClose();
+    }
+    // The dock moved from under the pointer; only a mouse packet over the
+    // chevron lights it again.
+    TaskbarChevronSetHover(false);
+    if (CalendarIsOpen())
+    {
+        CalendarClose();
+    }
+    if (NetPanelCurrentMode() != NetPanelMode::Closed)
+    {
+        NetPanelClose();
+    }
+    if (VolumeFlyoutIsOpen())
+    {
+        VolumeFlyoutClose();
+    }
     // A screen that shrank can leave the pointer outside it.
     CursorMove(0, 0);
+    // Rectangles latched before this point are for the old screen.
+    g_relayout_happened = true;
 }
 
 } // namespace
+
+bool DesktopRelayoutTakeHappened()
+{
+    const bool happened = g_relayout_happened;
+    g_relayout_happened = false;
+    return happened;
+}
+
+void DesktopLayoutHoldBegin()
+{
+    if (DesktopLayoutHoldActive() || !FramebufferAvailable())
+    {
+        return;
+    }
+    const auto info = FramebufferGet();
+    __atomic_fetch_add(&g_layout_hold_epoch, 1u, __ATOMIC_SEQ_CST); // odd: the table is being written
+    g_layout_hold_fb_w = info.width;
+    g_layout_hold_fb_h = info.height;
+    for (u32 h = 0u; h < kMaxWindows; ++h)
+    {
+        RegisteredWindow& w = g_windows[h];
+        g_layout_hold[h] = WindowTrialHold{};
+        if (!w.alive)
+        {
+            continue;
+        }
+        // The relayout lands a running tween before it looks at the window;
+        // the hold must remember the same rectangle.
+        for (u32 step = 0u; step < 256u && w.anim_active; ++step)
+        {
+            if (!WindowAnimateStepOne(w))
+            {
+                break;
+            }
+        }
+        WindowTrialHoldTake(g_layout_hold[h], w.generation, WindowLayoutOf(w));
+    }
+    __atomic_store_n(&g_layout_hold_active, static_cast<u8>(1), __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&g_layout_hold_epoch, 1u, __ATOMIC_SEQ_CST); // even: whole, and in force
+}
+
+void DesktopLayoutHoldDrop()
+{
+    // Only the holder of CompositorLock writes the flag.
+    if (!DesktopLayoutHoldActive())
+    {
+        return;
+    }
+    // Odd before the flag goes: a reader that has one window from the hold
+    // and finds the next one no longer in it sees the epoch moved, however
+    // long this task takes to get to the last line.
+    __atomic_fetch_add(&g_layout_hold_epoch, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_layout_hold_active, static_cast<u8>(0), __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&g_layout_hold_epoch, 1u, __ATOMIC_SEQ_CST);
+}
+
+u32 DesktopLayoutHoldEpoch()
+{
+    return __atomic_load_n(&g_layout_hold_epoch, __ATOMIC_SEQ_CST);
+}
+
+bool DesktopLayoutHoldBounds(WindowHandle h, u32* x_out, u32* y_out, u32* w_out, u32* h_out)
+{
+    if (!DesktopLayoutHoldActive() || h >= kMaxWindows)
+    {
+        return false;
+    }
+    const WindowTrialHold& hold = g_layout_hold[h];
+    const RegisteredWindow& w = g_windows[h];
+    // A window opened during the trial has no earlier place.
+    if (!hold.held || !w.alive || hold.generation != w.generation)
+    {
+        return false;
+    }
+    *x_out = hold.before.rect.x;
+    *y_out = hold.before.rect.y;
+    *w_out = hold.before.rect.w;
+    *h_out = hold.before.rect.h;
+    return true;
+}
+
+bool DesktopLayoutHoldActive()
+{
+    return __atomic_load_n(&g_layout_hold_active, __ATOMIC_ACQUIRE) != 0;
+}
 
 void DesktopRelayoutAfterModeChange(u32 old_fb_w, u32 old_fb_h)
 {
@@ -6837,7 +7018,30 @@ void DesktopRelayoutSelfTest()
         g_windows[snap].saved_w = far_corner.w;
         g_windows[snap].saved_h = far_corner.h;
 
+        // A menu somebody waits for (a Win32 TrackPopupMenu call has no
+        // timeout) is open across the change. The relayout closes it, and
+        // the menu must tell the waiter, once.
+        static constinit u32 s_waited_menu_cancels = 0;
+        static const MenuItem kWaitedMenu[] = {{"relayout-selftest", 1u, 0u, nullptr, 0u}};
+        constexpr u32 kWaitedMenuCtx = 0x52454C59u; // 'RELY'
+        s_waited_menu_cancels = 0;
+        MenuOpen(kWaitedMenu, 1u, 8u, 8u, kWaitedMenuCtx);
+        const bool waited_menu_open = MenuIsOpen();
+        MenuSetCancelNotify(
+            [](u32 context)
+            {
+                if (context == kWaitedMenuCtx)
+                {
+                    ++s_waited_menu_cancels;
+                }
+            });
+
         RelayoutDesktopForGeometry(new_w, new_h, old_w, old_h);
+        const bool waited_menu_told = !waited_menu_open || (s_waited_menu_cancels == 1u && !MenuIsOpen());
+        if (waited_menu_open)
+        {
+            SerialWrite("[desktop-relayout-selftest] waited-menu leg ran\n");
+        }
 
         const auto inside = [&new_wa](u32 x, u32 y, u32 w, u32 h)
         {
@@ -6882,6 +7086,11 @@ void DesktopRelayoutSelfTest()
             fail_code = 0x766u;
             fail_message = "[desktop-relayout-selftest] FAIL snapped window lost its half of the work area";
         }
+        else if (!waited_menu_told)
+        {
+            fail_code = 0x767u;
+            fail_message = "[desktop-relayout-selftest] FAIL the relayout closed a menu and its waiter was not told";
+        }
     }
 
     const WindowHandle scratch[] = {normal, maxed, snap};
@@ -6922,7 +7131,7 @@ void DesktopRelayoutSelfTest()
                      : "[desktop-relayout-selftest] PASS (synthetic 1024x768)\n");
 }
 
-gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_geometry_changed)
+gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_frame_lost)
 {
     const auto before = FramebufferGet();
     const gpu::DisplaySetModeResult result = gpu::DisplaySetModeDetailed(width, height);
@@ -6932,11 +7141,19 @@ gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_
     const bool changed = after.width != before.width || after.height != before.height;
     if (changed)
     {
+        // Black until somebody paints, whoever that is and whenever: a new
+        // virtio-gpu backing holds whatever its frames held, and other
+        // adapters may keep the old picture, now at the wrong pitch. (Bochs
+        // clears its memory with the switch.) The compose buffers are gone,
+        // so this goes to the live surface.
+        FramebufferClear(0x00000000u);
+        FramebufferPresent();
         DesktopRelayoutAfterModeChange(before.width, before.height);
     }
-    if (out_geometry_changed != nullptr)
+    if (out_frame_lost != nullptr)
     {
-        *out_geometry_changed = changed;
+        *out_frame_lost = changed || result == gpu::DisplaySetModeResult::kRecoveredPrior ||
+                          result == gpu::DisplaySetModeResult::kFailedFrameLost;
     }
     return result;
 }

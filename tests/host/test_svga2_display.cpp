@@ -782,7 +782,7 @@ void TestDoubleModeFailureKeepsTheScreenState()
     EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::Off));
     g_w.dev.Refresh();
     g_w.dev.red_mask = 0x000000FFu;
-    EXPECT_TRUE(gpu::DisplaySetModeDetailed(1024u, 768u) == gpu::DisplaySetModeResult::kFailed);
+    EXPECT_TRUE(gpu::DisplaySetModeDetailed(1024u, 768u) == gpu::DisplaySetModeResult::kFailedFrameLost);
     EXPECT_EQ(g_w.dev.enable, 0u);
     EXPECT_TRUE(gpu::DpmsGet() == gpu::DpmsState::Off);
     g_w.dev.Refresh();
@@ -795,9 +795,15 @@ void TestDoubleModeFailureKeepsTheScreenState()
     EXPECT_EQ(g_w.dev.width, 1280u);
     EXPECT_EQ(g_w.dev.height, 800u);
 
-    // A screen that was on is not switched off by the same failure.
+    // A screen that was on is not switched off by the same failure. The
+    // refused modes went over the shared memory, so the caller is told that
+    // the picture is gone (m-display r4-3), and the next compose cannot skip
+    // what it believes is still there.
     g_w.dev.red_mask = 0x000000FFu;
-    EXPECT_TRUE(gpu::DisplaySetModeDetailed(1024u, 768u) == gpu::DisplaySetModeResult::kFailed);
+    const u32 drops = g_w.drops;
+    const gpu::DisplaySetModeResult res = gpu::DisplaySetModeDetailed(1024u, 768u);
+    EXPECT_TRUE(res == gpu::DisplaySetModeResult::kFailedFrameLost);
+    EXPECT_EQ(g_w.drops, drops + 1u);
     EXPECT_EQ(g_w.dev.enable, 1u);
 }
 

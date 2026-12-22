@@ -234,7 +234,10 @@ aperture at the new geometry, with PAT write-combining re-enabled.
   driver-domain restart in progress), which is retried on the next call
   instead of disabling modeset for the whole boot.
 - A refused mode write or a failed re-bind puts the controller back on
-  the previous mode (`kRecoveredPrior`).
+  the previous mode (`kRecoveredPrior`). If that fails as well the result
+  is `kFailedFrameLost` (all backends): the device was touched and the
+  picture is gone, so the caller owes a frame. Plain `kFailed` means
+  nothing was touched.
 - The header is device-free (templates over a small backend), so
   `tests/host/test_modeset_bochs.cpp` runs the real probe, refusals,
   apply sequence and both rollbacks against a fake controller.
@@ -255,11 +258,20 @@ aperture at the new geometry, with PAT write-combining re-enabled.
   the low identity map, which SMP bring-up locks down, and re-reading it
   made a runtime `domain restart framebuffer` page-fault the kernel.
 
-GAP (virtio-gpu, not Bochs): after a runtime modeset a `framebuffer`
-domain restart leaves the framebuffer on the boot geometry while the
-scanout shows the new one, until the `drivers/gpu` domain restarts too
-(`BindFramebufferToScanout` refuses a geometry change) — revisit with
-the GPU-domain restart work.
+A restart frees the compose shadow and the presented snapshot
+(`FramebufferTeardown` calls `FramebufferDropComposeBuffers` when no
+compose is in flight); until 2026-12-22 each restart forgot both, about
+8 MiB of contiguous frames at 1280x800
+(`tests/host/test_fb_restart_frames.cpp`).
+
+GAP (virtio-gpu, not Bochs): every `framebuffer` domain restart freezes
+the picture until the `drivers/gpu` domain is restarted too. The
+teardown clears the present hook, the re-init binds the firmware
+surface, and `DisplayResyncFramebufferAfterRestart` returns early while
+a virtio scanout is ready; only the GPU init path binds the scanout and
+installs the hook again. After a runtime modeset the framebuffer is also
+left on the boot geometry (`BindFramebufferToScanout` refuses a geometry
+change) — revisit with the GPU-domain restart work.
 
 **Coordinator.** `DisplaySetMode(w, h)`
 (`kernel/drivers/gpu/modeset.{h,cpp}`) picks the backend, re-binds the
@@ -286,9 +298,19 @@ The relayout moves windows that would be off screen or have their title
 bar outside the work area (and shrinks one larger than the work area),
 makes maximized windows fill the new work area, keeps a snapped window's
 share of it, fits restore bounds, lands running tweens first, re-anchors
-the taskbar, dismisses an open menu and pulls the pointer back on
-screen. Gadgets and desktop icons place themselves from the framebuffer
-on every paint. The geometry rules are pure (`window_refit.h`,
+the taskbar, dismisses what was anchored at old-screen coordinates (an
+open menu, the snap popover, both tooltips, the calendar, the network
+panel, the volume flyout, the tray flyout and the Control Center) and
+pulls the pointer back on screen. The start menus, the quick launcher
+and the Alt-Tab HUD place themselves from the live screen on every paint
+and stay open. A Win32
+`TrackPopupMenu` popup that is closed this way is answered with
+"cancel": the menu itself reports a close that was not a pick to its
+opener (`MenuSetCancelNotify`, `kernel/drivers/video/menu.h`), so no
+closer can leave the waiting call hung. A border resize in progress ends
+(`DesktopRelayoutTakeHappened`): the rectangle it latched at its press is
+for the old screen. Gadgets and desktop icons place themselves from the
+framebuffer on every paint. The geometry rules are pure (`window_refit.h`,
 `tests/host/test_window_refit.cpp`); `DesktopRelayoutSelfTest` runs the
 whole function at boot on three scratch windows (normal with a running
 tween, maximized, snapped) and prints `[desktop-relayout-selftest] PASS`.
@@ -305,11 +327,82 @@ relayout.
 **Settings ▸ Display.** `,`/`.` select, `M` apply, `K` keep; with the
 mouse, click a row to select it, click the selected row (or the action
 line) to apply. A mandatory **revert-timeout** auto-reverts an applied
-mode after 10 s unless confirmed; the revert runs from
-`SettingsDisplayRevertTick()` in the `UiTickerTask` outside the compose
-pass (rebinding the FB mid-compose would corrupt the frame), and the
-ticker repaints whatever owns the screen (desktop, login panel or
-console) on the tick the geometry changed.
+mode after 10 s unless confirmed. The return runs from
+`SettingsDisplayTrialTick()` on the win-timer task (compositor lock
+only; it sleeps until `SettingsDisplayTrialNextDue()` or an earlier
+deadline of its own, and Apply wakes it), outside the compose pass (rebinding the FB mid-compose would
+corrupt the frame), and that task repaints whatever owns the screen
+(desktop, login panel or console) on the pass the screen lost its
+picture. The
+1 Hz `UiTickerTask` calls the same check after its disk work (log flush,
+session save, drive walk) and is no longer the only caller: a stalled
+disk must not keep an unreadable mode on screen.
+- **The windows come back with the mode.** Apply takes a layout hold
+  (`DesktopLayoutHoldBegin`, rule in `window_refit.h`): the relayout that
+  lands back on the old geometry gives every window its old rectangle
+  and restore bounds, unless the user moved or resized it during the
+  trial. Keep drops the hold. While it is active a session save still
+  writes the theme and every setting (the last save runs at power-off),
+  but each window where it was before the trial
+  (`DesktopLayoutHoldBounds`), so the trial layout never reaches
+  `SESSION.CFG`. The save runs without the compositor lock;
+  `DesktopLayoutHoldEpoch` is odd while a hold begins or ends, and a save
+  that saw an odd or a changed epoch is thrown away. A second Apply during the 10 s keeps the first mode as
+  the one to return to.
+- **A double click does not confirm.** The action line turns into
+  "Keep it?" under the pointer; a click there counts only
+  once the double-click time or one second, whichever is longer, has
+  passed since Apply, and until then the line is muted and states
+  "Checking the new resolution (N s)" instead of asking. `K` is not held
+  back, and it keeps the trial from every Settings panel
+  (`SettingsDisplayKeepTrial`, called by `SettingsFeedChar`): the trial
+  does not end when the panel changes. "Apply selected" offers `K` only
+  while there is something to keep.
+- **The trial asks for its frames.** The keep line shows the seconds
+  left, and nothing composes while the pointer rests.
+  `SettingsDisplayTrialFrameDue` says when the line would read
+  differently (a whole second less, or the click guard ran out), and
+  `SettingsDisplayTrialNextDue` when that is next; the win-timer task
+  sleeps until then and composes the desktop when the desktop owns the
+  screen. At most eleven frames a trial. The toast that names the key
+  lives as long as the trial (10 s, by time), on every Settings panel.
+  A pointer that goes to another row, or onto or off the action line,
+  asks through the same call, so the highlight appears with its packet.
+- **A switch leaves a black surface.** The Bochs mode set lets the
+  adapter clear the video memory (`NOCLEARMEM` is left out of that one
+  enable write; DPMS and the capability query keep it), so the old frame
+  never stands at the new pitch. The moment before, with the controller
+  off, is black as well (see [DPMS](#dpms-display-power-management)).
+  Other backends have no such clear:
+  `DesktopSetResolution` fills and presents black before it
+  returns; Settings notes that it owes a frame, and the mouse reader asks
+  for it at the end of the packet that applied (a mouse packet composes
+  only for changes it knows of).
+- **The keep line is read on every theme.** Its text takes the surface's
+  warning colour only where that reaches 4.5:1 on the fill it is drawn
+  on (the body, or the hover band), otherwise the body ink; a 3 px bar in
+  the warning colour on the leading edge marks it everywhere
+  (`contrast.h`). The hover band changes the fill and never the ink.
+- **The action line is one 24 px control.** Without a trial it is a
+  button as wide as its label and its key (`ModeActionWidth`); during one
+  it is the whole row. Shape and hit rectangle are the same
+  (`HitModeList`), with a 4 px gap above and below. High Contrast has no
+  fills: a 1 px outline, 2 px under the pointer. A pointer that rests on
+  the line while the layout or the scroll offset moves is hit-tested
+  again (`RehitModeHover`), so the highlight never claims a click that
+  would land elsewhere. `Draw` compares the scroll offset with the one it
+  drew last: a wheel packet composes before the panel sees the pointer.
+  A muted ink that does not reach 4.5:1 (the key on Amber) becomes the
+  ink of the text beside it, never a stronger one.
+- **The return says why.** The toast of the automatic return is a
+  warning and stays three times the default; on the bitmap-font themes a
+  toast keeps the theme's ink only where it reaches 4.5:1 on its panel
+  (`PickReadableInk`, `contrast.h`: High Contrast drew white on yellow,
+  Duet Classic white on teal at 1.86:1). The hover Settings latched is
+  forgotten when the windows move.
+- The whole path (apply, keep, return, relayout, popup, autosave,
+  double click, the task that carries the return) runs on the host over
+  the kernel's own functions: `tests/host/test_display_trial_return.cpp`.
 - A row acts on a click: the press latches the row and the release must
   land on the same row. Settings takes pointer input only while it is
   the visible, topmost window under the cursor (`SettingsMouseInput`); a
@@ -1054,7 +1147,14 @@ today (the third, VMware SVGA II, is described
 - **Bochs VBE** — `VbeSetEnabled(bool)` toggles the `ENABLE.ENABLED`
   bit via the legacy port pair (0x1CE / 0x1CF). Other ENABLE flags
   (LFB aperture, NO_CLEAR_MEM, 8BIT_DAC) are preserved across the
-  toggle so the framebuffer survives the blank.
+  toggle so the framebuffer survives the blank. A controller that is off
+  does not stop the scanout: the adapter falls back to its legacy VGA
+  decode of the same memory, one byte a pixel, which showed the desktop
+  as coloured stripes for as long as the display was "off". The 256-entry
+  palette of that decode is set to black before `ENABLE` goes to 0, in
+  `VbeSetMode` too; a 32-bpp mode never reads it. `VbeQuery`, which every
+  transition asks first, leaves a live controller on
+  (`tests/host/test_bochs_vbe_clear.cpp`).
 - **virtio-gpu** — `VirtioGpuSetScanoutEnabled(bool)` issues
   `SET_SCANOUT(scanout=0, resource_id=0, rect)` to detach; per
   virtio-gpu 1.0 §5.7.6.7.5 a zero `resource_id` makes the host

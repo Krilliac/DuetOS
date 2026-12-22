@@ -492,25 +492,28 @@ void FramebufferTeardown()
     g_info = FramebufferInfo{};
     g_color_layout = FramebufferDefaultBgrxLayout();
     g_wc_enabled = false;
-    // Compose state — drop the shadow buffer reference. The
-    // backing pages stay allocated (we don't free here either)
-    // but the next BeginCompose/EndCompose pair runs through the
-    // lazy-allocate path and re-creates the shadow at the new
-    // dimensions if Reinit picked a different mode.
+    // Compose state. With no compose in flight (the restart hook holds
+    // CompositorLock) the shadow and the presented snapshot go back to the
+    // frame allocator. A restart used to forget both: 2 x width x height
+    // x 4 bytes of contiguous frames each time. The next BeginCompose
+    // allocates them again for the geometry Reinit binds.
+    if (!g_compose_active)
+    {
+        FramebufferDropComposeBuffers();
+    }
     g_shadow_base = nullptr;
     g_shadow_pitch = 0;
     g_compose_active = false;
-    // Teardown leaks the shadow/snapshot pages (documented "cheap"),
-    // so clear the tracking so a later FramebufferDropComposeBuffers
-    // can't double-free a leaked-then-reused run.
+    // A teardown in the middle of a compose cannot free: the frame in
+    // flight still writes to the shadow. Those runs are forgotten, and
+    // the tracking is cleared so that a later
+    // FramebufferDropComposeBuffers cannot free a reused run.
     g_shadow_frames = 0;
     g_shadow_phys = 0;
     g_presented_phys = 0;
-    // Presented-frame snapshot — drop it too. Its backing pages
-    // leak with the shadow's (same documented "cheap" tradeoff);
-    // the next BeginCompose re-allocates at the new geometry, and
-    // g_presented_valid=false forces a full first present so the
-    // content-diff invariant rebuilds from scratch.
+    // Presented-frame snapshot: gone with the shadow. g_presented_valid
+    // = false forces a full first present so the content-diff invariant
+    // rebuilds from scratch.
     g_presented_base = nullptr;
     g_presented_valid = false;
     // Damage union + banded rect list + pending snapshot invalidations

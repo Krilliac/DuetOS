@@ -158,5 +158,67 @@ int main()
             SnapRectEquals(ComputeWindowRefit(WindowPlacement::Normal, empty, wa_1080, wa_768, 1024u, 768u), empty));
     }
 
+    // ----- A resolution on trial: there and back (WindowTrialHold) -----
+    {
+        using duetos::drivers::video::WindowLayout;
+        using duetos::drivers::video::WindowLayoutEquals;
+        using duetos::drivers::video::WindowTrialHold;
+        using duetos::drivers::video::WindowTrialHoldGiveBack;
+        using duetos::drivers::video::WindowTrialHoldNote;
+        using duetos::drivers::video::WindowTrialHoldTake;
+        const SnapRect none{0u, 0u, 0u, 0u};
+        const SnapRect wa_home = ComputeSnapWorkArea(1280u, 800u, 40u);
+        const SnapRect wa_trial = ComputeSnapWorkArea(1024u, 768u, 40u);
+        // 1280x800, a window whose right part is off the 1024x768 trial screen.
+        const WindowLayout home{WindowPlacement::Normal, SnapRect{700u, 100u, 500u, 300u}, none};
+        const WindowLayout fitted{
+            WindowPlacement::Normal,
+            ComputeWindowRefit(WindowPlacement::Normal, home.rect, wa_home, wa_trial, 1024u, 768u), none};
+        EXPECT_EQ(fitted.rect.x, 524u);
+        // The one-way fit alone does not bring it back.
+        EXPECT_EQ(ComputeWindowRefit(WindowPlacement::Normal, fitted.rect, wa_trial, wa_home, 1280u, 800u).x, 524u);
+
+        WindowTrialHold hold{};
+        WindowLayout out{};
+        EXPECT_FALSE(WindowTrialHoldGiveBack(hold, 7u, home, &out)); // nothing held
+        WindowTrialHoldTake(hold, 7u, home);
+        WindowTrialHoldNote(hold, 7u, home, fitted);
+        EXPECT_TRUE(WindowTrialHoldGiveBack(hold, 7u, fitted, &out));
+        EXPECT_TRUE(WindowLayoutEquals(out, home));
+
+        // A second trial mode on top: still the first layout that comes back.
+        const WindowLayout smaller{WindowPlacement::Normal, SnapRect{300u, 100u, 500u, 300u}, none};
+        WindowTrialHoldNote(hold, 7u, fitted, smaller);
+        EXPECT_FALSE(WindowTrialHoldGiveBack(hold, 7u, fitted, &out));
+        EXPECT_TRUE(WindowTrialHoldGiveBack(hold, 7u, smaller, &out));
+        EXPECT_TRUE(WindowLayoutEquals(out, home));
+
+        // Moved by the user during the trial: its new place stands.
+        const WindowLayout dragged{WindowPlacement::Normal, SnapRect{10u, 20u, 500u, 300u}, none};
+        EXPECT_FALSE(WindowTrialHoldGiveBack(hold, 7u, dragged, &out));
+        WindowTrialHoldNote(hold, 7u, dragged, dragged);
+        EXPECT_FALSE(hold.held);
+        EXPECT_FALSE(WindowTrialHoldGiveBack(hold, 7u, dragged, &out));
+
+        // Maximized during the trial: the placement changed, so not given back.
+        WindowTrialHoldTake(hold, 7u, home);
+        WindowTrialHoldNote(hold, 7u, home, fitted);
+        const WindowLayout maxed{WindowPlacement::Maximized, wa_trial, fitted.rect};
+        EXPECT_FALSE(WindowTrialHoldGiveBack(hold, 7u, maxed, &out));
+
+        // The slot went to another window (other generation).
+        EXPECT_FALSE(WindowTrialHoldGiveBack(hold, 8u, fitted, &out));
+        WindowTrialHoldNote(hold, 8u, fitted, fitted);
+        EXPECT_FALSE(hold.held);
+
+        // A maximized window: its Restore rectangle comes back too.
+        const WindowLayout max_home{WindowPlacement::Maximized, wa_home, SnapRect{600u, 100u, 650u, 500u}};
+        const WindowLayout max_trial{WindowPlacement::Maximized, wa_trial, SnapRect{374u, 100u, 650u, 500u}};
+        WindowTrialHoldTake(hold, 9u, max_home);
+        WindowTrialHoldNote(hold, 9u, max_home, max_trial);
+        EXPECT_TRUE(WindowTrialHoldGiveBack(hold, 9u, max_trial, &out));
+        EXPECT_TRUE(SnapRectEquals(out.restore, max_home.restore));
+    }
+
     return duetos_host_test::finish_main("window_refit");
 }

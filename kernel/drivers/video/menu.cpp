@@ -40,6 +40,8 @@ struct Panel
 constinit Panel g_panels[kMenuMaxStack] = {};
 constinit u32 g_panel_depth = 0; // 0 = closed; otherwise number of open panels
 constinit u32 g_context = 0;
+// Who is told when the open menu goes away without a pick (menu.h).
+constinit MenuCancelFn g_cancel_notify = nullptr;
 // Optional generation-tagged public HWND for window action menus. Kept
 // separate from g_context because Files menus encode a row index there and
 // TrackPopupMenu uses a sentinel.
@@ -108,6 +110,11 @@ void MenuSetColours(u32 body_rgb, u32 border_rgb, u32 ink_rgb, u32 accent_rgb)
 
 void MenuOpen(const MenuItem* items, u32 count, u32 ax, u32 ay, u32 context)
 {
+    // A menu with a waiter that is still up is replaced without a pick.
+    if (g_cancel_notify != nullptr)
+    {
+        MenuClose();
+    }
     g_popup_line.Open(input::CurrentDesktopInputSource());
     g_window_identity = 0;
     if (items == nullptr || count == 0)
@@ -252,8 +259,22 @@ u32 MenuWindowIdentity()
     return g_window_identity;
 }
 
+void MenuSetCancelNotify(MenuCancelFn fn)
+{
+    g_cancel_notify = (g_panel_depth != 0) ? fn : nullptr;
+}
+
+void MenuCloseAfterPick()
+{
+    g_cancel_notify = nullptr;
+    MenuClose();
+}
+
 void MenuClose()
 {
+    const MenuCancelFn cancelled = g_cancel_notify;
+    const u32 cancelled_context = g_context;
+    g_cancel_notify = nullptr;
     g_panel_depth = 0;
     g_context = 0;
     g_window_identity = 0;
@@ -269,6 +290,12 @@ void MenuClose()
     // move over the affected area, but free of the user
     // having to discover that workaround.
     FramebufferDropSnapshot();
+    // Last, with the menu closed: whoever waits for it learns that nothing
+    // was picked.
+    if (cancelled != nullptr)
+    {
+        cancelled(cancelled_context);
+    }
 }
 
 bool MenuNeedsRemoteLine()

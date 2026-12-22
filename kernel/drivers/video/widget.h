@@ -1198,8 +1198,9 @@ void WindowTimerTick(u64 now_ticks);
 // --- win-timer schedule ---
 //
 // The win-timer thread sleeps until the earliest deadline of the things it
-// drives: timers, window tweens, the quake-console slide, the tooltip delay
-// and the caret blink. Arming an earlier one wakes it (CompositorUnlock).
+// drives: timers, window tweens, the quake-console slide, the tooltip delay,
+// the caret blink and a resolution on trial (Settings > Display). Arming an
+// earlier one wakes it (CompositorUnlock).
 
 /// Serve everything due at `now_ticks`. True when the caller must compose.
 /// `desktop_visible` is DesktopOwnsScreen(); without it only timers and tween
@@ -1215,6 +1216,11 @@ u64 WindowCadenceNextDue(u64 now_ticks, bool desktop_visible);
 /// schedule changed since that read. [task context, no lock held for the wait]
 u64 WindowCadenceSequence();
 void WindowCadenceWait(u64 observed_sequence, u64 ticks);
+
+/// The caller armed a deadline the win-timer thread serves for it outside
+/// this file: run a pass as soon as the lock is dropped, so that the thread
+/// plans its sleep again. [compositor lock held]
+void WindowCadenceKick();
 
 /// True while DesktopCompose paints the desktop, i.e. no login gate, security
 /// prompt, Secure Attention screen or TTY has the framebuffer.
@@ -1495,13 +1501,19 @@ void DesktopApplyBspTiling();
 ///   2. when the live geometry is no longer what it was on entry (the new
 ///      mode, or a recovery that landed elsewhere),
 ///      `DesktopRelayoutAfterModeChange` with the geometry on entry.
-/// Returns the coordinator's result. `*out_geometry_changed` (optional) is
-/// true iff the geometry changed: the new surface holds no frame yet, so
-/// the caller must compose (or let the ui-ticker do it).
+/// Returns the coordinator's result. `*out_frame_lost` (optional) is true
+/// when the screen holds no picture any more, so the caller must paint
+/// whatever owns it: the geometry changed (the new surface was filled with
+/// black here), or the display refused the mode after it was touched and its
+/// memory was cleared (`kRecoveredPrior`: back on the old one, same size;
+/// `kFailedFrameLost`: the way back failed as well).
 /// Caller holds CompositorLock, is the only compositor user (true while it
-/// holds the lock) and is outside a compose pass. No allocation here; the
-/// next compose allocates its buffers at the new size.
-gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_geometry_changed);
+/// holds the lock) and is outside a compose pass. The compositor's own
+/// buffers are allocated by the next compose, at the new size. On
+/// virtio-gpu the switch itself allocates the new contiguous scanout
+/// backing here, under the lock (`VirtioGpuResetScanout`); Bochs does not
+/// allocate.
+gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_frame_lost);
 
 /// Lay the desktop out again after the framebuffer geometry changed.
 /// `DesktopSetResolution` above calls it; nothing else needs to.
@@ -1515,16 +1527,57 @@ gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_
 ///     (`ComputeWindowRefit`, window_refit.h);
 ///   - the taskbar is re-anchored now; gadgets and desktop icons place
 ///     themselves from the framebuffer on every paint;
-///   - an open menu, the snap popover and the tooltip are dismissed, and
-///     the pointer is pulled back on screen.
+///   - an open menu (a waiting TrackPopupMenu is answered with "cancel",
+///     menu.h), the snap popover, both tooltips, the calendar, the network
+///     panel, the volume flyout and the tray flyout (with the Control
+///     Center) are dismissed, and the pointer is pulled back on screen. The
+///     start menus, the quick launcher and the Alt-Tab HUD lay themselves
+///     out from the live screen on every paint and stay.
 /// Running tweens are landed first. Caller holds CompositorLock and is
 /// outside a compose pass. No allocation.
 void DesktopRelayoutAfterModeChange(u32 old_fb_w, u32 old_fb_h);
 
+/// True once after each relayout (and clears the note). The mouse reader asks
+/// on every packet: a border resize re-applies the rectangle it latched at
+/// its press, and after a relayout that rectangle belongs to the old screen,
+/// so the resize ends. Caller holds CompositorLock.
+bool DesktopRelayoutTakeHappened();
+
+/// A resolution is about to go on trial (Settings > Display: 10 s to confirm,
+/// then the old mode comes back). Remembers every window's rectangle and
+/// restore bounds for the live geometry. While the hold is active:
+///   - a relayout that lands back on that geometry gives each window its old
+///     place instead of fitting it a second time (the fit is one way: a
+///     window moved onto a smaller screen would stay there), unless the
+///     window was moved, resized, maximized or restored since the last
+///     relayout, in which case its new place stands; the hold then ends;
+///   - a session save writes each window where it was before the trial
+///     (`DesktopLayoutHoldBounds`), and everything else as it is now.
+/// A second call while a hold is active keeps the first layout. `Drop` ends
+/// the hold and restores nothing (Keep, or a return that failed). Caller
+/// holds CompositorLock, outside a compose pass (running tweens are landed).
+/// No allocation. `DesktopLayoutHoldActive` may be called without the lock.
+void DesktopLayoutHoldBegin();
+void DesktopLayoutHoldDrop();
+bool DesktopLayoutHoldActive();
+
+/// For the session save, which runs without CompositorLock (it does disk
+/// I/O and is also called under the lock, from Settings' power buttons).
+/// `Bounds`: true, with the rectangle window `h` had when the trial began,
+/// while a hold is active and `h` is a window it remembers; false (outputs
+/// untouched) otherwise, and the live rectangle is then the one to save.
+/// `Epoch` moves before and after a hold begins or ends, and is odd between.
+/// A reader takes it before and after its pass over the windows and throws
+/// the pass away when it was odd or moved: only then can it have read one
+/// window from before a trial and the next from during it, or a table that
+/// was being rewritten.
+bool DesktopLayoutHoldBounds(WindowHandle h, u32* x_out, u32* y_out, u32* w_out, u32* h_out);
+u32 DesktopLayoutHoldEpoch();
+
 /// Boot self-test of the relayout wiring: a normal window with a running
 /// tween, a maximized and a snapped scratch window laid out for a screen
-/// twice the size, then the relayout. Emits `[desktop-relayout-selftest]
-/// PASS` / `FAIL ...`. Runs before the UI tasks exist; restores every other
+/// twice the size, and a menu with a waiter open, then the relayout. Emits
+/// `[desktop-relayout-selftest] PASS` / `FAIL ...`. Runs before the UI tasks exist; restores every other
 /// window's rectangles and closes its scratch windows.
 void DesktopRelayoutSelfTest();
 

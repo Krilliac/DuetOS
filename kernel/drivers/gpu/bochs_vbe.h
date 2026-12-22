@@ -22,8 +22,10 @@
  *     via VBE_DISPI_GETCAPS. Reports whatever the hypervisor's
  *     build was compiled with — typically 2560×1600 or higher.
  *   - Program a new mode (width × height × 32 bpp linear
- *     framebuffer). The sequence is: disable → write width +
- *     height + bpp → enable with LFB + NO-CLEAR flags.
+ *     framebuffer). The sequence is: VGA palette to black →
+ *     disable → write width + height + bpp → enable with LFB,
+ *     which clears the visible video memory (the old picture has
+ *     the old pitch).
  *   - Log current + requested mode on every transition so the
  *     boot log documents every mode-set.
  *
@@ -67,18 +69,21 @@ VbeCaps VbeQuery();
 
 /// Program a new display mode. `width` × `height` in pixels,
 /// `bpp` is 8 / 15 / 16 / 24 / 32 (32 is what every compositor in
-/// this tree assumes). Returns true if the controller accepted
-/// the write AND read back the requested dimensions. Does NOT
+/// this tree assumes; an 8-bpp caller would have to load the VGA
+/// palette, which is black after this). Returns true if the
+/// controller accepted the write AND read back the requested
+/// dimensions. Either way the screen is black afterwards. Does NOT
 /// rebind the kernel framebuffer driver — caller is responsible
 /// for re-running the paint path against the new dimensions.
 bool VbeSetMode(u16 width, u16 height, u16 bpp);
 
 /// Toggle the controller's ENABLED bit. `enable == true` sets
 /// the LFB-enabled state (without changing mode / dimensions);
-/// `enable == false` clears it, which makes the BGA stop driving
-/// pixel data — the equivalent of a hardware blank for QEMU
-/// std-vga. Other ENABLE flags (LFB aperture, no-clear-mem) are
-/// preserved across the toggle. Returns true iff the controller
+/// `enable == false` clears it, which puts the adapter back on its
+/// legacy VGA decode of the same memory; the VGA palette is set to
+/// black first, so the screen goes dark. Other ENABLE flags (LFB
+/// aperture, no-clear-mem) are preserved across the toggle.
+/// Returns true iff the controller
 /// is present and the writeback observed the requested bit;
 /// silent + returns false if the BGA isn't decoded. The kernel
 /// framebuffer surface is *not* freed — the next `VbeSetEnabled
