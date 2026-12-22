@@ -19333,3 +19333,13 @@ state. Ruled out: claiming only on success (an unbounded number of attempts
 against a source that keeps failing) and dropping the later call (a machine the
 old, later attempt would have seeded would lose its sealed stores for the whole
 boot). The first-boot password drawn after a refused run stays flagged weak.
+
+### Overlapped socket calls ignore the socket timeouts (2026-12-22, m-storage-net)
+
+`SO_RCVTIMEO` and `SO_SNDTIMEO` bound blocking calls only. When the kernel reports a timeout to an overlapped
+`WSARecv` / `WSARecvFrom` / `WSASend`, `ws2_32.dll` asks again in place, and stops when `closesocket` ran for the
+handle since the operation was posted.
+
+Rejected:
+- Putting the operation back into its slot and going on with the next one: a second receive on the same socket would then get the data of the first.
+- Clearing the kernel timeout for the length of the call: a blocking `recv` on another thread would lose its limit.

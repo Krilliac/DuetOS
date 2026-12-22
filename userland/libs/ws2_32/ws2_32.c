@@ -6,7 +6,7 @@
  * the kernel arbitrates the gate (kCapNet) + the actual I/O.
  *
  * SOCKET = kernel socket pool index (small unsigned int). The
- * pool cap is 8; INVALID_SOCKET is 0xFFFFFFFF.
+ * pool cap is 256; INVALID_SOCKET is 0xFFFFFFFF.
  *
  * Errno mapping: SYS_SOCKET_OP returns negative Linux errno on
  * failure. We translate to Win32 Winsock codes (WSAExxx) and
@@ -192,6 +192,35 @@ static void ws2_set_nonblocking(SOCKET s, int on)
         g_ws2_nonblock_mask &= ~(1ULL << s);
 }
 
+/* How often closesocket ran per handle (kernel pool cap 256). The kernel gives
+ * a closed socket's number to the next one at once, so an overlapped operation
+ * compares the count before every kernel call and never goes on there. */
+#define WS2_SOCKET_CAP 256u
+static unsigned g_ws2_close_count[WS2_SOCKET_CAP];
+
+static unsigned ws2_close_count(SOCKET s)
+{
+    return s < WS2_SOCKET_CAP ? __atomic_load_n(&g_ws2_close_count[s], __ATOMIC_ACQUIRE) : 0u;
+}
+
+/* One send (op 6) or receive (op 7) of an overlapped operation posted when
+ * ws2_close_count(s) was `closes`. SO_SNDTIMEO and SO_RCVTIMEO bound blocking
+ * calls only, so a kernel timeout (-ETIMEDOUT) means "still pending": ask
+ * again, in place, so that operations on one socket keep their order. */
+static long long ws2_overlapped_op(long long op, SOCKET s, const void* buf, long long len, const void* addr,
+                                   long long cb, unsigned closes)
+{
+    long long rv = -9; /* -EBADF: closed since the operation was posted */
+    while (ws2_close_count(s) == closes)
+    {
+        rv = ws2_op(op, (long long)s, (long long)buf, len, (long long)addr, cb);
+        if (rv != -110)
+            return rv;
+        rv = -9;
+    }
+    return rv;
+}
+
 /* Defined further down (poll producer + WSAAsyncSelect registry); recv /
  * send / accept / connect above them need these for the non-blocking gate,
  * the re-arm hooks, and the FD_CONNECT completion post. */
@@ -266,6 +295,8 @@ __declspec(dllexport) INT closesocket(SOCKET s)
      * non-blocking bit would silently attach to the next socket that lands
      * on this index. */
     ws2_drop_socket_state(s);
+    if (s < WS2_SOCKET_CAP)
+        (void)__atomic_add_fetch(&g_ws2_close_count[s], 1u, __ATOMIC_RELEASE);
     long long rv = ws2_op(9 /* kSockOpClose */, (long long)s, 0, 0, 0, 0);
     if (rv < 0)
     {
@@ -350,18 +381,26 @@ static int ws2_send_would_block(SOCKET s)
     return 1;
 }
 
-__declspec(dllexport) INT send(SOCKET s, const void* buf, INT len, INT flags)
+/* Body of every send; `overlapped` says that SO_SNDTIMEO does not apply. */
+static INT ws2_send_to(SOCKET s, const void* buf, INT len, const void* addr, INT cb, int overlapped)
 {
-    (void)flags;
     if (ws2_send_would_block(s))
         return SOCKET_ERROR;
-    long long rv = ws2_op(6 /* kSockOpSendto */, (long long)s, (long long)buf, (long long)len, 0, 0);
+    const long long rv = overlapped ? ws2_overlapped_op(6 /* kSockOpSendto */, s, buf, (long long)len, addr,
+                                                        (long long)cb, ws2_close_count(s))
+                                    : ws2_op(6 /* kSockOpSendto */, (long long)s, (long long)buf, (long long)len,
+                                             (long long)addr, (long long)cb);
     if (rv < 0)
     {
         g_wsa_last_error = wsa_translate_errno(rv);
         return SOCKET_ERROR;
     }
     return (INT)rv;
+}
+__declspec(dllexport) INT send(SOCKET s, const void* buf, INT len, INT flags)
+{
+    (void)flags;
+    return ws2_send_to(s, buf, len, (const void*)0, 0, 0);
 }
 /* Shared non-blocking gate for recv / recvfrom. Calling either re-enables
  * FD_READ for an async-selected socket (Winsock re-arm contract: the next
@@ -384,46 +423,37 @@ static int ws2_recv_would_block(SOCKET s)
     return 1;
 }
 
-__declspec(dllexport) INT recv(SOCKET s, void* buf, INT len, INT flags)
+/* Body of every receive; `overlapped` says that SO_RCVTIMEO does not apply. */
+static INT ws2_recv_from(SOCKET s, void* buf, INT len, void* addr, INT* cb, int overlapped)
 {
-    (void)flags;
     if (ws2_recv_would_block(s))
         return SOCKET_ERROR;
-    long long rv = ws2_op(7 /* kSockOpRecvfrom */, (long long)s, (long long)buf, (long long)len, 0, 0);
+    const long long rv = overlapped ? ws2_overlapped_op(7 /* kSockOpRecvfrom */, s, buf, (long long)len, addr,
+                                                        (long long)cb, ws2_close_count(s))
+                                    : ws2_op(7 /* kSockOpRecvfrom */, (long long)s, (long long)buf, (long long)len,
+                                             (long long)addr, (long long)cb);
     if (rv < 0)
     {
         g_wsa_last_error = wsa_translate_errno(rv);
         return SOCKET_ERROR;
     }
     return (INT)rv;
+}
+
+__declspec(dllexport) INT recv(SOCKET s, void* buf, INT len, INT flags)
+{
+    (void)flags;
+    return ws2_recv_from(s, buf, len, (void*)0, (INT*)0, 0);
 }
 __declspec(dllexport) INT sendto(SOCKET s, const void* buf, INT len, INT flags, const void* addr, INT cb)
 {
     (void)flags;
-    if (ws2_send_would_block(s))
-        return SOCKET_ERROR;
-    long long rv =
-        ws2_op(6 /* kSockOpSendto */, (long long)s, (long long)buf, (long long)len, (long long)addr, (long long)cb);
-    if (rv < 0)
-    {
-        g_wsa_last_error = wsa_translate_errno(rv);
-        return SOCKET_ERROR;
-    }
-    return (INT)rv;
+    return ws2_send_to(s, buf, len, addr, cb, 0);
 }
 __declspec(dllexport) INT recvfrom(SOCKET s, void* buf, INT len, INT flags, void* addr, INT* cb)
 {
     (void)flags;
-    if (ws2_recv_would_block(s))
-        return SOCKET_ERROR;
-    long long rv =
-        ws2_op(7 /* kSockOpRecvfrom */, (long long)s, (long long)buf, (long long)len, (long long)addr, (long long)cb);
-    if (rv < 0)
-    {
-        g_wsa_last_error = wsa_translate_errno(rv);
-        return SOCKET_ERROR;
-    }
-    return (INT)rv;
+    return ws2_recv_from(s, buf, len, addr, cb, 0);
 }
 __declspec(dllexport) INT shutdown(SOCKET s, INT how)
 {
@@ -1596,8 +1626,9 @@ static void ws2_complete_overlapped(SOCKET s, void* ov, unsigned long long bytes
 /* Pending async WSARecv worker: when WSARecv is issued with non-NULL
  * LPWSAOVERLAPPED on a socket with no data yet, the call stamps STATUS_PENDING
  * and returns WSA_IO_PENDING; this worker wakes on a real kernel KEvent (zero
- * polling sleep), executes the blocking kernel recv, stamps OVERLAPPED, and
- * posts the genuine ipc::IocpCompletion packet via kSockOpCompleteIocp. */
+ * polling sleep), executes the blocking kernel recv (as often as SO_RCVTIMEO
+ * ends it), stamps OVERLAPPED, and posts the genuine ipc::IocpCompletion
+ * packet via kSockOpCompleteIocp. */
 #define WS2_OV_PENDING_MAX 16
 typedef struct
 {
@@ -1606,6 +1637,7 @@ typedef struct
     char* buf;
     DWORD len;
     void* ov;
+    unsigned closes; /* ws2_close_count(s) when it was posted */
 } WS2_OV_OP;
 
 static WS2_OV_OP g_ws2_ov_ops[WS2_OV_PENDING_MAX];
@@ -1629,10 +1661,12 @@ static void ws2_ov_worker_thread(void* arg)
             char* buf = g_ws2_ov_ops[i].buf;
             const DWORD len = g_ws2_ov_ops[i].len;
             void* ov = g_ws2_ov_ops[i].ov;
+            const unsigned closes = g_ws2_ov_ops[i].closes;
             __atomic_store_n(&g_ws2_ov_ops[i].state, 0, __ATOMIC_RELEASE);
             did_work = 1;
 
-            const long long rv = ws2_op(7 /* kSockOpRecvfrom */, (long long)s, (long long)buf, (long long)len, 0, 0);
+            const long long rv =
+                ws2_overlapped_op(7 /* kSockOpRecvfrom */, s, buf, (long long)len, (void*)0, 0, closes);
             if (rv < 0)
                 ws2_complete_overlapped(s, ov, 0ULL, WS2_STATUS_UNSUCCESSFUL);
             else
@@ -1707,6 +1741,7 @@ static int ws2_ov_enqueue_recv(SOCKET s, char* buf, DWORD len, void* ov)
             g_ws2_ov_ops[i].buf = buf;
             g_ws2_ov_ops[i].len = len;
             g_ws2_ov_ops[i].ov = ov;
+            g_ws2_ov_ops[i].closes = ws2_close_count(s);
             ws2_stamp_overlapped(ov, WS2_STATUS_PENDING, 0ULL);
             __atomic_store_n(&g_ws2_ov_ops[i].state, 1, __ATOMIC_RELEASE);
             ws2_event_set(wake_ev);
@@ -1722,6 +1757,7 @@ static int ws2_ov_enqueue_recv(SOCKET s, char* buf, DWORD len, void* ov)
 __declspec(dllexport) INT WSARecv(SOCKET s, void* buffers, DWORD buffer_count, DWORD* bytes_recvd, DWORD* flags,
                                   void* overlapped, void* completion)
 {
+    (void)flags;
     (void)completion;
     if (bytes_recvd != (DWORD*)0)
         *bytes_recvd = 0;
@@ -1731,7 +1767,6 @@ __declspec(dllexport) INT WSARecv(SOCKET s, void* buffers, DWORD buffer_count, D
         return SOCKET_ERROR;
     }
     WS2_WSABUF* bufs = (WS2_WSABUF*)buffers;
-    const INT in_flags = (flags != (DWORD*)0) ? (INT)*flags : 0;
 
     if (overlapped != (void*)0)
     {
@@ -1756,7 +1791,8 @@ __declspec(dllexport) INT WSARecv(SOCKET s, void* buffers, DWORD buffer_count, D
     {
         if (bufs[i].len == 0)
             continue;
-        const INT n = recv(s, bufs[i].buf, (INT)bufs[i].len, in_flags);
+        const INT n =
+            ws2_recv_from(s, bufs[i].buf, (INT)bufs[i].len, (void*)0, (INT*)0, overlapped != (void*)0);
         if (n == SOCKET_ERROR)
         {
             if (total > 0)
@@ -1783,6 +1819,7 @@ __declspec(dllexport) INT WSARecv(SOCKET s, void* buffers, DWORD buffer_count, D
 __declspec(dllexport) INT WSASend(SOCKET s, void* buffers, DWORD buffer_count, DWORD* bytes_sent, DWORD flags,
                                   void* overlapped, void* completion)
 {
+    (void)flags;
     (void)completion;
     if (bytes_sent != (DWORD*)0)
         *bytes_sent = 0;
@@ -1797,7 +1834,8 @@ __declspec(dllexport) INT WSASend(SOCKET s, void* buffers, DWORD buffer_count, D
     {
         if (bufs[i].len == 0)
             continue;
-        const INT n = send(s, bufs[i].buf, (INT)bufs[i].len, (INT)flags);
+        const INT n =
+            ws2_send_to(s, bufs[i].buf, (INT)bufs[i].len, (const void*)0, 0, overlapped != (void*)0);
         if (n == SOCKET_ERROR)
         {
             if (total > 0)
@@ -2235,6 +2273,7 @@ __declspec(dllexport) INT WSARecvFrom(SOCKET s, void* lpBuffers, DWORD dwBufferC
                                       DWORD* lpFlags, void* lpFrom, INT* lpFromlen, void* lpOverlapped,
                                       void* lpCompletionRoutine)
 {
+    (void)lpFlags;
     (void)lpCompletionRoutine;
     if (lpNumberOfBytesRecvd)
         *lpNumberOfBytesRecvd = 0;
@@ -2244,8 +2283,7 @@ __declspec(dllexport) INT WSARecvFrom(SOCKET s, void* lpBuffers, DWORD dwBufferC
         return SOCKET_ERROR;
     }
     WS2_WSABUF* bufs = (WS2_WSABUF*)lpBuffers;
-    INT flags = lpFlags ? (INT)*lpFlags : 0;
-    INT n = recvfrom(s, bufs[0].buf, (INT)bufs[0].len, flags, lpFrom, lpFromlen);
+    INT n = ws2_recv_from(s, bufs[0].buf, (INT)bufs[0].len, lpFrom, lpFromlen, lpOverlapped != (void*)0);
     if (n == SOCKET_ERROR)
     {
         if (lpOverlapped != (void*)0 && g_wsa_last_error != WSAEWOULDBLOCK)

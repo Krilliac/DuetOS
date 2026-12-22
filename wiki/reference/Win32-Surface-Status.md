@@ -2903,7 +2903,8 @@ exports per-process residency telemetry).
   `accept`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`
 - `setsockopt`, `getsockopt` (REAL for `SO_KEEPALIVE`, `SO_REUSEADDR`, `SO_RCVTIMEO`, `SO_SNDTIMEO`,
   `TCP_NODELAY` via `SYS_SOCKET_OP` `kSockOpSetOpt` / `kSockOpGetOpt`, same set in the PE32 DLL. In the
-  PE32+ DLL a `recv` / `recvfrom` or a stream `send` that outlives its timeout fails with `WSAETIMEDOUT`;
+  PE32+ DLL a `recv` / `recvfrom` or a stream `send` that outlives its timeout fails with `WSAETIMEDOUT`
+  (an overlapped `WSARecv` / `WSARecvFrom` / `WSASend` is not bounded by it and stays pending);
   in the PE32 DLL the call returns `SOCKET_ERROR` but `send` / `recv` / `sendto` / `recvfrom` do not set
   `WSAGetLastError`. Every other option is still accepted and ignored - STUB),
   `select`, `__WSAFDIsSet`,
