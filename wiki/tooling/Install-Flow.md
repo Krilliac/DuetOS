@@ -3,10 +3,11 @@
 > **Audience:** anyone who wants to drop a vendored Windows PE
 > (game, tool, library) onto DuetOS without rebuilding the kernel.
 >
-> **Status:** end-to-end pipeline working over HTTP today; HTTPS
-> negotiates TLS 1.3 (X25519, `TLS_AES_128_GCM_SHA256`) or TLS 1.2
-> ECDHE-ECDSA / ECDHE-RSA / RSA with a chain check against the embedded
-> root store — see [TLS Roadmap](../networking/TLS-Roadmap.md).
+> **Status:** end-to-end pipeline working over HTTP today. `wget` over
+> HTTPS speaks TLS 1.2 only (ECDHE-ECDSA / ECDHE-RSA / RSA with
+> AES-128-GCM) with a chain check against the embedded root store; a
+> TLS 1.3-only server is refused. See
+> [TLS Roadmap](../networking/TLS-Roadmap.md).
 
 ## The shape of the flow
 
@@ -50,22 +51,20 @@ loader sees it everywhere.
 
 ## Limits the user should know about
 
-- **HTTPS reach** — TLS 1.3 and TLS 1.2 ECDHE/RSA (AES-128-GCM only)
-  are supported; a server that offers no such suite, or a chain that
-  does not validate against the embedded root store, is refused. See
-  the [TLS Roadmap](../networking/TLS-Roadmap.md) for known limits.
-- **No SAN walk yet** — `wget https://...` verifies the leaf
-  cert's CN against the URL hostname. A cert that only carries
-  the hostname in a Subject Alternative Name extension (the
-  modern norm) fails verification. Test with hosts where the
-  CN matches.
+- **HTTPS reach** — `wget` speaks TLS 1.2 only (ECDHE-ECDSA /
+  ECDHE-RSA / RSA with AES-128-GCM). A TLS 1.3-only server, a server
+  that offers no such suite, or a chain that does not validate against
+  the embedded root store is refused. See the
+  [TLS Roadmap](../networking/TLS-Roadmap.md) for known limits.
+- **Host name check** — the URL's host name is checked against the
+  certificate's Subject Alternative Name (a leftmost `*.` wildcard is
+  allowed); the CN is used only when the certificate has no SAN. An IP
+  address matches only an IP entry in the SAN.
 - **DLL chains** — DuetOS's `DllLoad` does not yet walk the
   loaded DLL's own import table. A DLL with imports of its
   own loads OK but crashes when its first import is called.
   Vendoring large frameworks (Unity, Mono, .NET) is gated on
   this slice landing.
-- **No SAN wildcard** — `*.example.com` in the cert's CN does
-  not match `foo.example.com`. Exact-match only.
 - **FAT32 `/lib/` is volume 0** — the first mounted FAT32
   volume. Adding multi-volume support is a follow-on.
 - **Kernel-side DLL cache leaks** — disk-loaded DLL bytes are
