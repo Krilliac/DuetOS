@@ -183,6 +183,10 @@ bool DialogFeedChar(char c);
 /// Call it after CompositorUnlock on every input path that may
 /// have fed a dialog.
 ///
+/// Session: a dialog answers for the session that opened it. When another
+/// session has the slot by the time the callback would run, it runs with
+/// Cancel (and no text) instead.
+///
 /// Input line: a dialog that a non-Local line (a drsh desktop client)
 /// opened or fed (key, character, click) is drained only by a caller on a
 /// non-Local line; from the Local line this returns false and the dialog

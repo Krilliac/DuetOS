@@ -11,6 +11,7 @@
 #include "drivers/video/sound_cue.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
+#include "security/auth.h"
 #include "sync/spinlock.h"
 
 namespace duetos::drivers::video
@@ -47,6 +48,9 @@ struct State
     // Local line (DialogDrainResolved): the commit-point checks in the
     // callback (admin, session owner) must see the lower authority.
     bool remote;
+    // The session that opened the dialog (AuthSessionSnapshot::generation).
+    // Its answer runs only while that session still has the slot.
+    u64 session_generation;
 };
 
 struct PendingDialog
@@ -58,7 +62,8 @@ struct PendingDialog
     DialogResultFn cb;
     void* user;
     char input_buf[kDialogInputMax];
-    bool remote; // State::remote at resolve time
+    bool remote;            // State::remote at resolve time
+    u64 session_generation; // State::session_generation
 };
 
 constinit State g_state = {};
@@ -88,6 +93,7 @@ void ResetState()
     g_state.input_len = 0;
     g_state.focus_cancel = false;
     g_state.remote = false;
+    g_state.session_generation = 0;
 }
 
 bool CalledFromRemoteLine()
@@ -146,6 +152,7 @@ void Resolve(DialogResult r)
             g_pending.cb = g_state.cb;
             g_pending.user = g_state.user;
             g_pending.remote = g_state.remote;
+            g_pending.session_generation = g_state.session_generation;
             for (u32 i = 0; i < kDialogInputMax; ++i)
             {
                 g_pending.input_buf[i] = g_state.input_buf[i];
@@ -176,6 +183,7 @@ bool MessageBoxOpen(const char* title, const char* body, DialogResultFn cb, void
     g_state.input_len = 0;
     g_state.focus_cancel = false;
     g_state.remote = CalledFromRemoteLine();
+    g_state.session_generation = duetos::core::AuthCurrentSession().generation;
     StoreKind(DialogKind::Message);
     SoundCueChime();
     return true;
@@ -202,6 +210,7 @@ bool InputBoxOpen(const char* title, const char* prompt, const char* default_tex
     }
     g_state.input_buf[g_state.input_len] = '\0';
     g_state.remote = CalledFromRemoteLine();
+    g_state.session_generation = duetos::core::AuthCurrentSession().generation;
     StoreKind(DialogKind::Input);
     SoundCueChime();
     return true;
@@ -222,6 +231,7 @@ bool DialogDrainResolved()
 {
     // Read before the lock: the probe takes the auth lock.
     const bool on_remote_line = CalledFromRemoteLine();
+    const u64 session_now = duetos::core::AuthCurrentSession().generation;
     PendingDialog item{};
     {
         sync::SpinLockGuard guard(g_pending_lock);
@@ -237,6 +247,12 @@ bool DialogDrainResolved()
         g_pending.user = nullptr;
         g_pending.firing = (item.cb != nullptr);
     }
+    // Answered for the session that opened it. If another session has the
+    // slot now (a change that raised no gate and has not handed the desktop
+    // over yet), the opener hears Cancel: callbacks check authority against
+    // the session current when they run, which would be the wrong one.
+    if (item.session_generation != session_now)
+        item.result = DialogResult::Cancel;
     if (item.kind == DialogKind::Message && item.result == DialogResult::Cancel)
         SoundCueError();
     if (item.cb != nullptr)

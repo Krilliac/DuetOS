@@ -864,10 +864,12 @@ run yet becomes Cancel (the readers do not run callbacks while the gate is
 up), and the typed text is wiped from the dialog's buffers. The opener's
 callback still runs, with Cancel, on the next input event, so its own "a
 dialog of mine is open" state is cleared. A same-user unlock therefore finds
-the dialog gone and has to reopen it. Known limit: the callbacks themselves
-do not compare session generations (Calendar's does); they rely on the
-dialog having been cancelled. Behaviour test:
-`tests/host/test_overlay_input_order.cpp`.
+the dialog gone and has to reopen it. For a session change that reaches
+neither point before the answer (a sign-in on the serial console while the
+box is up; the desktop is handed over only at its next use), the dialog
+remembers the session generation it was opened in, and
+`DialogDrainResolved` turns the answer into Cancel when another session has
+the slot. Behaviour test: `tests/host/test_overlay_input_order.cpp`.
 
 Calendar events and browser bookmarks are per user on the FAT volume:
 `CALENDAR/<64 hex>.TXT` and `BOOKMARK/<64 hex>.TXT` (SHA-256 of the account
