@@ -60,7 +60,7 @@ void MouseInjectPacket(const MousePacket& p)
 {
     g_packets.push_back(p);
 }
-void KeyboardInjectEvent(const KeyEvent&) {}
+void HidKeyboardDeliverEvent(const KeyEvent&) {}
 void HidKeyboardBootReportStep(u8*, const u8*) {}
 KeyEvent HidKeyboardMakeEvent(u8, u8, bool)
 {

@@ -75,8 +75,15 @@ KeyEvent HidKeyboardMakeEvent(u8 usage, u8 hid_mod, bool is_release);
 /// are not trusted.
 u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32 max);
 
+/// Deliver one key event of a keyboard attached to this machine. While a
+/// kernel-modal prompt captures the keyboard a newly pressed ASCII key goes to
+/// the prompt only; everything else goes to `KeyboardInjectEvent` and the UI key
+/// hooks. Every local keyboard transport delivers through here. Remote input
+/// (DRSH, RDP) must not: it may never answer a prompt.
+void HidKeyboardDeliverEvent(const KeyEvent& ev);
+
 /// Diff `prev`→`curr` and push every resulting KeyEvent through
-/// `KeyboardInjectEvent`. This is the transport-neutral entry the
+/// `HidKeyboardDeliverEvent`. This is the transport-neutral entry the
 /// xHCI HID poll task and the Bluetooth HID path both call.
 void HidKeyboardDiffAndInject(const u8 prev[8], const u8 curr[8]);
 
