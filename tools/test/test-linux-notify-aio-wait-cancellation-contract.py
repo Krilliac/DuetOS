@@ -287,7 +287,10 @@ class LinuxNotifyAioWaitCancellationProductionTests(unittest.TestCase):
             "WaitForStableSequenceTimeout",
         )
         self.assertIn("e.generation != expected_generation", wait)
-        self.assertIn("step = remaining < 10 ? remaining : 10", wait)
+        # At most 10 ticks, less for a watched timerfd that is due earlier, and never past the deadline.
+        ordered(self, wait, "u64 step = 10;", "step = LinuxFdPollStepTicks(", "step = remaining < step ? remaining : step")
+        clamp = body(self.async_cpp, r"u64\s+LinuxFdPollStepTicks")
+        self.assertIn("return left < step ? left : step;", clamp)
         self.assertIn("WaitQueueBlockResult::Cancelled", wait)
         self.assertIn("return kEINTR", wait)
         self.assertNotIn("SchedSleepTicks", wait)
