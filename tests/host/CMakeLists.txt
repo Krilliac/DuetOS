@@ -11809,3 +11809,18 @@ if(NOT MSVC)
     target_compile_options(test_shadow_no_gap PRIVATE
         -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
 endif()
+
+# g-win-audio: the Win32 audio DLLs (winmm, winmm_32, xaudio2_8, mmdevapi, dsound) against a model of the kernel's
+# playback ring and a fake clock (duet_audio_fake_device.h). Each test compiles the shipping DLL source.
+if(NOT MSVC)
+    foreach(_gwa resampler)
+        add_executable(test_gwa_${_gwa} test_gwa_${_gwa}.c)
+        target_compile_options(test_gwa_${_gwa} PRIVATE
+            -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+            -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+            -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type)
+        target_link_libraries(test_gwa_${_gwa} PRIVATE Threads::Threads)
+        add_test(NAME gwa_${_gwa} COMMAND test_gwa_${_gwa})
+        set_tests_properties(gwa_${_gwa} PROPERTIES TIMEOUT 60)
+    endforeach()
+endif()
