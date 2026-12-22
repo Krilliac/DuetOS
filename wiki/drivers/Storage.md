@@ -245,10 +245,12 @@ core in `sdhci.cpp` / `sdhci_blk.cpp`.
 - **FAT32**: read path live. LFN walker validates the per-fragment
   checksum against the trailing SFN (orphaned LFN runs fall back to
   the 8.3 name).
-- **ext4**: read path live. Root-dir walk iterates every leaf-extent
-  block; depth>0 extent-tree walk still deferred (see
-  [Roadmap](../reference/Roadmap.md#ext4-leaf-extent-depth--0)).
-- **NTFS**: read-only tier in progress.
+- **ext4**: read path live, including multi-depth extent trees. Write
+  functions are driver-level only.
+- **NTFS**: read path live; ownership-gated write functions exist on
+  DuetOS-owned volumes.
+- Boot scans ext4 and NTFS volumes, but nothing mounts either in
+  production.
 - **ramfs**: in-memory tree used as the boot root and per-process
   jail.
 
@@ -326,7 +328,9 @@ destroy (every user is a boot self-test). Host test:
 
 ## Known Limits / GAPs
 
-- **ext4 is read-only; foreign NTFS is read-only** (ownership-gated scoped NTFS write on DuetOS-owned volumes landed as T7-04). ext4 write remains a separate future effort.
+- **No program reaches ext4 or NTFS writes.** The write functions are
+  driver-level only, ownership-gated to DuetOS-owned volumes, and nothing
+  mounts ext4 or NTFS in production. Foreign volumes are read-only.
 - **DuetFS Rust-side flush is not yet exposed.** The C ABI
   `Device` struct has `read`/`write` only; a `flush` callback is
   a follow-on (DuetFS already has a journal — the missing piece

@@ -93,9 +93,11 @@ filter.
 
 ## Capability / Privilege Surface
 
-Foreign NTFS mounts permit reads only (`kCapFsRead`); writes on DuetOS-owned
-NTFS volumes additionally require `kCapFsWrite` and pass `file_route.cpp` canary
-/ persistence / rate guards plus block ownership checks (`NtfsVolumeIsWritable`).
+No production code mounts an NTFS volume, so only the self-tests reach these
+gates. On a mounted volume a foreign one is read-only (`kCapFsRead` to open);
+writes on a DuetOS-owned volume additionally require `kCapFsWrite` and pass
+`file_route.cpp` canary / persistence / rate guards plus block ownership checks
+(`NtfsVolumeIsWritable`).
 
 ## Related Pages
 
