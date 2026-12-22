@@ -182,6 +182,57 @@ chain. Vendor classification (Intel iGPU / AMD GFX / NVIDIA) is by
 PCI vendor-ID bit pattern and used by [Graphics Drivers](Graphics-Drivers.md)
 to dispatch to the per-vendor probe.
 
+## Link Error Reporting (AER)
+
+`kernel/drivers/pci/pci_aer.{h,cpp}` reports PCIe errors. It does not
+recover from them: no link or device reset, no AER interrupts, and the
+mask, severity and Root Error Command registers are never written.
+
+- **Poll.** The heartbeat calls `PciAerPoll` once per beat (5 s). Every
+  function with the AER extended capability has its correctable and
+  uncorrectable status read; unmasked bits are counted and written back to
+  clear them. A clean function costs two config reads. Config space that
+  reads all-ones (a vanished or powered-off device) is neither counted nor
+  written.
+- **Baseline.** The first poll of a function clears what firmware and bus
+  enumeration left behind and counts nothing. The same happens after any PCI
+  cycle (Device Manager rescan, `pci` fault-domain restart), which re-probes
+  the bus: the poller watches `PciTableGeneration`, keeps its totals, and
+  skips a beat while a cycle is running. The discarded bits go to the log at
+  DEBUG, so a boot-time error can still be identified; a real error raised
+  between the last poll and a rescan is discarded the same way.
+- **Classes.** Corrected, non-fatal and fatal; the severity register splits
+  the uncorrectable bits.
+- **Bursts.** A burst is per function and class and ends after 30 s without
+  that class. It logs one `pci-aer` line and posts one FMA ereport
+  (`EreportClass::PcieError`) when it starts, so a board that floods
+  correctable errors logs once while every error is still counted. An
+  uncorrectable type not yet seen in the burst gets its own line and ereport.
+- **Log ring.** The ring (`dmesg`, the panic dump) keeps a line's message
+  pointer and no string value, so the device is part of the message. The
+  poller stores each distinct line once, up to 64; past that the ring loses
+  the device (serial still prints `dev=`).
+- **Counts.** `PciAerCountsFor` feeds Device Manager, whose status column
+  shows `N ERR` for a function that has reported errors. A count is one
+  error type seen by one poll: repeats within 5 s count once.
+- **Ownership.** An HEST AER entry with `FIRMWARE_FIRST`, or an HEST that
+  cannot be walked, leaves AER alone entirely.
+
+```text
+[W] pci-aer : corrected error: Bad TLP 01:00.0 8086:10d3
+```
+
+`tools/test/pcie-aer-smoke.sh` injects errors with QEMU's
+`pcie_aer_inject_error` and reads the guest's `dmesg`;
+`tests/host/test_pci_aer.cpp` covers the decoder, the all-ones read, the burst
+rule and the HEST walk, and `test_pci_aer_poll.cpp` runs the poller itself
+(ring line, baseline after a rescan).
+
+GAPs: `_OSC` is never evaluated (the AML interpreter has no
+`CreateDWordField`); any firmware-first HEST entry disables polling for all
+functions, not only the one it names; functions outside ECAM (legacy
+`0xCF8` only) have no extended config space and are not watched.
+
 ## Related Pages
 
 - [Driver Overview](Driver-Overview.md)

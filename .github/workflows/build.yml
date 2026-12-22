@@ -1370,6 +1370,8 @@ jobs:
     #     itself and gets a lease; the e1000e still answers afterwards.
     #   usb-tablet-smoke.sh: absolute positions put the cursor tip within two
     #     pixels of each point.
+    #   pcie-aer-smoke.sh: errors injected into an e1000e behind a root port
+    #     are logged once per burst with the device and class, then cleared.
     # installer-uefi-boot-smoke.sh needs a kernel built with
     # DUETOS_INSTALLER_KERNEL_EMBED=ON, so it has its own job below.
     # Every smoke exits 2 when a prerequisite is missing. This job installs
@@ -1409,6 +1411,7 @@ jobs:
           - usb-audio-isoch-smoke.sh
           - usb-net-hotplug-smoke.sh
           - usb-tablet-smoke.sh
+          - pcie-aer-smoke.sh
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/build-cache

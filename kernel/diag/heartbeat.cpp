@@ -3,6 +3,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
 #include "drivers/iommu/iommu.h"
+#include "drivers/pci/pci_aer.h"
 #include "drivers/storage/ahci.h"
 #include "drivers/storage/nvme.h"
 #include "drivers/usb/xhci.h"
@@ -594,6 +595,10 @@ void RegisterHeartbeatKstats()
         // and report them per device. Silent when clean; no-op without an
         // IOMMU.
         (void)::duetos::drivers::iommu::IommuFaultPoll();
+
+        // PCIe link errors: read, clear and count each function's AER status,
+        // one log line per burst. Silent when clean.
+        ::duetos::drivers::pci::PciAerPoll();
 
         // Sweep the storage controllers for surprise-removal: a SATA
         // drive or NVMe controller unplugged while idle never raises an

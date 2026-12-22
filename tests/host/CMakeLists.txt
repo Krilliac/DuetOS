@@ -12180,3 +12180,15 @@ target_sources(test_browser_assistant_fetch PRIVATE "${CMAKE_SOURCE_DIR}/../../k
 fuvm_extract_span(browser_assistant_fetch apps/browser.cpp "bool IsDisallowedRemoteLlmIp(" "    return parsed;\n}" fx_net_remote_llm_transport)
 host_kernel_function(browser_assistant_fetch net/tls_socket.cpp "i64 SocketTransportRead" fx_net_tls_socket_read)
 add_test(NAME browser_fetch_limits_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-browser-fetch-limits-contract.py")
+
+# c-pcie-aer: PCIe AER status decode, read/clear against a fake register
+# block, burst rate limiting and the HEST firmware-first check (header-only).
+add_host_test(pci_aer)
+# The poller TU itself, over a fake PCI table, config space and log ring.
+add_host_test(pci_aer_poll)
+target_sources(test_pci_aer_poll PRIVATE ../../kernel/drivers/pci/pci_aer.cpp)
+# klog's own ring and `dmesg` renderer, so the test reads what the shell prints.
+fuvm_extract_span(pci_aer_poll log/klog.cpp "struct LogEntry\n{" "\n};" aer_log_entry)
+host_kernel_function(pci_aer_poll log/klog.cpp "inline void PushEntry" aer_push_entry)
+host_kernel_function(pci_aer_poll log/klog.cpp "inline const char* LevelTag" aer_level_tag)
+host_kernel_function(pci_aer_poll log/klog.cpp "void DumpLogRingToFiltered" aer_dmesg)
