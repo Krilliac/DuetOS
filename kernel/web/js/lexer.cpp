@@ -944,6 +944,8 @@ Tok ScanOperator(Scanner& sc)
         }
         return Tok::Dot;
     case '?':
+        if (eat('?'))
+            return eat('=') ? Tok::NullishEq : Tok::Nullish;
         return Tok::Question;
     case '+':
         if (d == '+')
@@ -1030,11 +1032,11 @@ Tok ScanOperator(Scanner& sc)
         return eat('=') ? Tok::GtEq : Tok::Gt;
     case '&':
         if (eat('&'))
-            return Tok::AndAnd;
+            return eat('=') ? Tok::AndAndEq : Tok::AndAnd;
         return eat('=') ? Tok::AmpEq : Tok::Amp;
     case '|':
         if (eat('|'))
-            return Tok::OrOr;
+            return eat('=') ? Tok::OrOrEq : Tok::OrOr;
         return eat('=') ? Tok::PipeEq : Tok::Pipe;
     case '^':
         return eat('=') ? Tok::CaretEq : Tok::Caret;

@@ -728,6 +728,8 @@ BinInfo BinOpOf(Tok k)
 {
     switch (k)
     {
+    case Tok::Nullish:
+        return {Op::Nullish, 1};
     case Tok::OrOr:
         return {Op::Or, 2};
     case Tok::AndAnd:
@@ -2155,6 +2157,12 @@ AstNode* ParseUnary(Parser& p)
     return ParsePostfix(p);
 }
 
+// True for an `&&` / `||` expression that was not closed by parentheses.
+static bool IsBareAndOr(const Parser& p, const AstNode* n)
+{
+    return n->kind == Ast::Logical && n->op != Op::Nullish && n != p.parenExpr;
+}
+
 AstNode* ParseBinary(Parser& p, int minBp)
 {
     AstNode* lhs = ParseUnary(p);
@@ -2171,6 +2179,9 @@ AstNode* ParseBinary(Parser& p, int minBp)
             p.Fail("a unary operand of '**' needs parentheses");
             return nullptr;
         }
+        // ECMA-262 13.13: `??` does not mix with `&&` / `||` without parentheses.
+        // It binds loosest, so only its own operands can be the other kind.
+        const bool badMix = op == Op::Nullish && IsBareAndOr(p, lhs);
         p.Adv();
         AstNode* rhs = nullptr;
         if (op == Op::Pow)
@@ -2186,7 +2197,12 @@ AstNode* ParseBinary(Parser& p, int minBp)
         }
         if (!p.ok)
             return nullptr;
-        bool logical = (op == Op::And || op == Op::Or);
+        if (badMix || (op == Op::Nullish && IsBareAndOr(p, rhs)))
+        {
+            p.Fail("mixing '&&' or '||' with the nullish operator needs parentheses");
+            return nullptr;
+        }
+        bool logical = (op == Op::And || op == Op::Or || op == Op::Nullish);
         AstNode* n = p.arena.New<AstNode>();
         if (!n)
         {
@@ -2255,6 +2271,12 @@ Op AssignOpOf(Tok k)
         return Op::AssignShr;
     case Tok::UShrEq:
         return Op::AssignUShr;
+    case Tok::AndAndEq:
+        return Op::AssignAnd;
+    case Tok::OrOrEq:
+        return Op::AssignOr;
+    case Tok::NullishEq:
+        return Op::AssignNullish;
     default:
         return Op::None;
     }

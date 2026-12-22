@@ -32,7 +32,7 @@ enum class Ast : u8
     Unary,     // op + operand   (+ - ! typeof)
     Update,    // ++ / -- : a=lvalue operand, op=Add/Sub, boolVal=prefix?
     Binary,    // op + lhs + rhs (arith/compare/equality)
-    Logical,   // && ||  (short-circuit)
+    Logical,   // && || ??  (short-circuit)
     Assign,    // op + target(lhs) + value(rhs)
     Ternary,   // cond ? a : b
     Member,    // obj.prop          (lhs=obj, name=prop)
@@ -134,6 +134,10 @@ enum class Op : u8
     AssignShl,
     AssignShr,
     AssignUShr,
+    Nullish,   // `??`
+    AssignAnd, // `&&=`, `||=` and `??=` write only when the
+    AssignOr,  // right-hand side is evaluated
+    AssignNullish,
 };
 
 struct AstNode

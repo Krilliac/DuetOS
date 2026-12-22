@@ -844,6 +844,30 @@ Result<JsValue> EvalBinaryOp(Interp& I, Op op, JsValue a, JsValue b)
     return Err{ErrorCode::BadState};
 }
 
+static bool IsNullish(const JsValue& v)
+{
+    return v.type == JsType::Undefined || v.type == JsType::Null;
+}
+
+// Does `left` already decide `&&`, `||`, `??` or their assignment form?
+static bool LogicalStops(Op op, const JsValue& left)
+{
+    switch (op)
+    {
+    case Op::And:
+    case Op::AssignAnd:
+        return !ToBoolean(left);
+    case Op::Or:
+    case Op::AssignOr:
+        return ToBoolean(left);
+    case Op::Nullish:
+    case Op::AssignNullish:
+        return !IsNullish(left);
+    default:
+        return false;
+    }
+}
+
 Result<JsValue> EvalCompoundOp(Interp& I, Op assignOp, const JsValue& cur, const JsValue& rhs)
 {
     switch (assignOp)
@@ -872,6 +896,10 @@ Result<JsValue> EvalCompoundOp(Interp& I, Op assignOp, const JsValue& cur, const
         return EvalBinaryOp(I, Op::Shr, cur, rhs);
     case Op::AssignUShr:
         return EvalBinaryOp(I, Op::UShr, cur, rhs);
+    case Op::AssignAnd:
+    case Op::AssignOr:
+    case Op::AssignNullish:
+        return rhs; // the short-circuit was decided before `rhs` was evaluated
     default:
         return Err{ErrorCode::BadState};
     }
@@ -2220,7 +2248,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             else if (f.phase == 1)
             {
-                if ((n->op == Op::And && !ToBoolean(result)) || (n->op == Op::Or && ToBoolean(result)))
+                if (LogicalStops(n->op, result))
                     completeWith(result);
                 else
                 {
@@ -2300,6 +2328,11 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     {
                         f.valB = JsValue::Undefined();
                         EnvGet(env, target->str, target->strLen, f.valB);
+                        if (LogicalStops(n->op, f.valB))
+                        {
+                            completeWith(f.valB);
+                            break;
+                        }
                     }
                     f.phase = 10;
                     pushChildExpr(n->b, env);
@@ -2332,6 +2365,11 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                         break;
                     }
                     f.valB = cur.value();
+                    if (LogicalStops(n->op, f.valB))
+                    {
+                        completeWith(f.valB);
+                        break;
+                    }
                 }
                 f.phase = 11;
                 pushChildExpr(n->b, env);
@@ -2383,6 +2421,12 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                         break;
                     }
                     f.valB = cur.value();
+                    if (LogicalStops(n->op, f.valB))
+                    {
+                        I.argTop = f.argBase;
+                        completeWith(f.valB);
+                        break;
+                    }
                 }
                 f.phase = 12;
                 pushChildExpr(n->b, env);
