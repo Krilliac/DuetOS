@@ -747,13 +747,13 @@ void CmdIdleLock(u32 argc, char** argv)
     {
         if (!RequireAdmin("IDLELOCK SET"))
             return;
-        const i64 secs = ParseInt(argv[2]);
-        if (secs < 0 || secs > 86400)
+        u32 secs = 0;
+        if (!ParseU32Str(argv[2], &secs) || secs > 86400)
         {
             ConsoleWriteln("IDLELOCK: seconds out of range (0..86400; 0 disables)");
             return;
         }
-        IdleLockSetThresholdSeconds(static_cast<u32>(secs));
+        IdleLockSetThresholdSeconds(secs);
         ConsoleWrite("IDLELOCK: threshold set to ");
         WriteU64Dec(secs);
         ConsoleWriteln(" sec");
@@ -834,8 +834,8 @@ void CmdGuardExcept(u32 argc, char** argv)
             ConsoleWriteln("USAGE: GUARD EXCEPT DEL <index>");
             return;
         }
-        u64 idx = 0;
-        if (!ParseU64Str(argv[3], &idx) || !sec::GuardForgetException(static_cast<u32>(idx)))
+        u32 idx = 0;
+        if (!ParseU32Str(argv[3], &idx) || !sec::GuardForgetException(idx))
         {
             ConsoleWriteln("GUARD EXCEPT: NO SUCH INDEX");
             return;

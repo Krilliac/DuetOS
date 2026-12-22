@@ -694,7 +694,7 @@ void CmdIo(u32 argc, char** argv)
         return;
     }
     u64 val = 0;
-    if (!ParseBareHex64(argv[3], &val))
+    if (!ParseBareHex64(argv[3], &val) || val > (outb ? 0xFFull : 0xFFFFull))
     {
         ConsoleWriteln("IO: BAD VALUE (hex)");
         return;

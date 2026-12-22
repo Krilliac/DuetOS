@@ -491,8 +491,10 @@ const char* FatLeaf(const char* path);
 const char* DiskAliasPath(const char* path, char* buf, u32 cap);
 bool ParseU64Str(const char* s, u64* out);
 
+bool ParseU32Str(const char* s, u32* out);
+
 // *v = *v * base + digit. False, with *v unchanged, when that would exceed
-// `max`: every command that reads a number refuses or caps it, never wraps it.
+// `max`, so a digit loop can refuse or cap a long number instead of wrapping it.
 inline bool AccumulateDigit(u64* v, u32 base, u64 digit, u64 max)
 {
     if (digit > max || *v > (max - digit) / base)
@@ -500,6 +502,8 @@ inline bool AccumulateDigit(u64* v, u32 base, u64 digit, u64 max)
     *v = *v * base + digit;
     return true;
 }
+// 0 for anything that is not a number in i64. Only for a count where 0 means
+// "use the default"; where 0 is a value, use ParseU32Str and see its result.
 i64 ParseInt(const char* s);
 bool ParseI64(const char* s, i64* out);
 bool ParseU16Decimal(const char* s, u16* out);

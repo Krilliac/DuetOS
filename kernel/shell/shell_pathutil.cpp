@@ -152,6 +152,17 @@ bool ParseU64Str(const char* s, u64* out)
     return true;
 }
 
+// ParseU64Str for a value the caller keeps in a u32 or narrower. False, with
+// *out unchanged, past 2^32 - 1, so the caller's cast cannot wrap.
+bool ParseU32Str(const char* s, u32* out)
+{
+    u64 v = 0;
+    if (!ParseU64Str(s, &v) || v > 0xFFFFFFFFull)
+        return false;
+    *out = static_cast<u32>(v);
+    return true;
+}
+
 // Convenience integer parser used by commands that take a small
 // positive count (e.g. `crtrace show 64`). Returns the parsed
 // value on success; any parse failure or value above i64-max
