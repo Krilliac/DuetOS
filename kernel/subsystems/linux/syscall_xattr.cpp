@@ -198,6 +198,16 @@ i64 ResolvePath(core::Process* p, u64 user_path, bool follow, XattrTarget* out)
     return ResolveCanonical(p, canon, out);
 }
 
+// Does the path the descriptor was opened by now lead to another disk in the
+// same block handle? Handle, node id and node generation can all match that
+// disk, so only the block generation tells.
+bool DiskWasReplaced(core::Process* p, const core::Process::LinuxFd& file)
+{
+    fs::VfsBackendTarget mapped{};
+    return fs::VfsMapPathForProcess(p, file.path, 256, &mapped) && mapped.backend == fs::VfsBackend::DuetFs &&
+           mapped.handle == file.vfs_volume && mapped.expected_block_generation != file.vfs_block_gen;
+}
+
 // The file behind a descriptor. DuetFS takes attributes by path, so the path
 // the file was opened by must still name the same incarnation of the node.
 // GAP: EOPNOTSUPP for a file that was renamed or unlinked since the open, and
@@ -221,6 +231,10 @@ i64 ResolveFd(core::Process* p, u64 fd, XattrTarget* out)
         rc = ResolveCanonical(p, file.path, out);
         if (rc == kENOENT)
             rc = 0;
+        // EIO, as read and write answer. Asked after the device was pinned: a
+        // disk swapped in between is refused here or by the pinned device.
+        if (rc == 0 && DiskWasReplaced(p, file))
+            rc = kEIO;
         if (rc == 0 && out->stored)
             out->stored = out->handle == file.vfs_volume && out->node_id == file.first_cluster &&
                           duet::DuetFsNodeGeneration(out->handle, out->node_id) == file.vfs_generation;

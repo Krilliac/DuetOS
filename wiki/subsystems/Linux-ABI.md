@@ -610,7 +610,8 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   lists nothing. Programs get `user.*` names on regular files and directories; `trusted.*` and `security.*`
   are `-EPERM` to write and `-ENODATA` to read, any other name is `-EOPNOTSUPP`, and foreign names on a disk
   are not listed. GAP: the `f` forms answer `-EOPNOTSUPP` for a directory descriptor and for a file renamed or
-  unlinked since the open; ctime is not updated. Host test: `linux_xattr_identity`.
+  unlinked since the open; ctime is not updated. When the descriptor's path leads to another disk in the same
+  block slot, the `f` forms answer `-EIO`. Host test: `linux_xattr_identity`.
 - **openat2 `RESOLVE_NO_XDEV`** (`GAP:` in `syscall_file.cpp` `DoOpenat2`): refused with `-EINVAL`, the answer of a kernel that predates the flag, until the VFS exposes a mount identity per path component. The `RESOLVE_*` walk expands the same symlink set as the VFS resolver (RamVol and DuetFS).
 - Re-derive the live per-handler inventory with
   `git grep -nE "// (STUB|GAP):" kernel/subsystems/linux`.
