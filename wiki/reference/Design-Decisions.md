@@ -19128,4 +19128,3 @@ Rejected:
   big-integer long division for everything else, including every float.
   **Rules out** a table-driven Eisel-Lemire path: more code and data to verify
   for a CRT parser.
-
