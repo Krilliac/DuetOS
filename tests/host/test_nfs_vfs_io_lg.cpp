@@ -7,6 +7,9 @@
 //   BS26 NfsWriteFile does not count a chunk the server only committed UNSTABLE
 //        (the client asks FILE_SYNC; RFC 1813 3.3.7 requires FILE_SYNC back).
 //   BS27 NfsListDirStream keeps paging past 64 READDIRPLUS replies.
+//   d-rofs A server that never ends a listing cannot hold the mount: "." for
+//        ever, a cookie cycle, one new name per nearly-timed-out reply; and an
+//        unregister stops a running listing after the RPC in flight.
 
 #include "host_test_helper.h"
 
@@ -37,6 +40,19 @@ NfsFileHandle MakeFh(const char tag[9])
     return fh;
 }
 
+// The transport's clock is new with the listing time limit; the RED build has none.
+template <typename Transport> void SetClock(Transport& t, u64 (*fn)(void*))
+{
+    if constexpr (requires { t.monotonic_ticks; })
+    {
+        t.monotonic_ticks = fn;
+    }
+    else
+    {
+        (void)fn;
+    }
+}
+
 // Scripted NFSv3 server speaking unframed ONC-RPC (one request per write,
 // one reply per read). Serves one file for LOOKUP/READ/WRITE and a synthetic
 // directory with one READDIRPLUS entry per reply.
@@ -47,6 +63,15 @@ struct FakeNfsServer
     u32 unstable_write_call = 0u; // 1-based WRITE call answered committed=UNSTABLE (0 = never)
     u32 fail_read_call = 0u;      // 1-based READ call that fails (0 = never)
     u32 dir_entries = 0u;         // entries in the synthetic directory, one per page
+    bool dots_first = false;      // the first two entries are "." and ".."
+    u32 cookie_cycle = 0u;        // cookies repeat with this period and eof never comes (0 = off)
+    bool only_dots = false;       // with cookie_cycle: every entry is "."
+    u64 ticks_per_reply = 0u;     // clock advance per READDIRPLUS reply
+    u64 now = 1000u;              // the clock
+    u32 park_on_readdir = 0u;     // 1-based READDIRPLUS call that waits for `released` (0 = never)
+    std::atomic<bool> parked{false};
+    std::atomic<bool> released{false};
+    std::atomic<bool> finish{false}; // end the listing at the next reply
     std::vector<u8> file_data;    // READ source
     // Observed.
     u32 write_calls = 0u;
@@ -74,7 +99,12 @@ struct FakeNfsServer
         return n;
     }
 
-    NfsTransport Make() { return NfsTransport{&FakeNfsServer::Read, &FakeNfsServer::Write, this}; }
+    NfsTransport Make()
+    {
+        NfsTransport t{&FakeNfsServer::Read, &FakeNfsServer::Write, this};
+        SetClock(t, [](void* ctx) -> u64 { return static_cast<FakeNfsServer*>(ctx)->now; });
+        return t;
+    }
 
     void Handle(const u8* buf, u32 len)
     {
@@ -152,6 +182,15 @@ struct FakeNfsServer
             ok = XdrDecodeU64(&r, &cookie) && XdrDecodeFixedOpaque(&r, cverf, sizeof(cverf)) &&
                  XdrDecodeU32(&r, &dircount) && XdrDecodeU32(&r, &maxcount);
             ++readdir_calls;
+            now += ticks_per_reply;
+            if (readdir_calls == park_on_readdir)
+            {
+                parked = true;
+                while (!released)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
             const u8 dverf[kNfsCookieVerfBytes] = {'D', 'V', 'E', 'R', 'F', '0', '0', '1'};
             ok = ok && XdrEncodeU32(&w, kNfs3Ok) && XdrEncodeBool(&w, false) &&
                  XdrEncodeFixedOpaque(&w, dverf, sizeof(dverf));
@@ -159,10 +198,16 @@ struct FakeNfsServer
             {
                 char name[16] = {};
                 std::snprintf(name, sizeof(name), "e%05u", static_cast<unsigned>(cookie));
+                if (only_dots || (dots_first && cookie < 2u))
+                {
+                    std::snprintf(name, sizeof(name), "%s", (dots_first && cookie == 1u) ? ".." : ".");
+                }
+                const u64 next = (cookie_cycle == 0u) ? cookie + 1u : (cookie % cookie_cycle) + 1u;
                 ok = XdrEncodeBool(&w, true) && XdrEncodeU64(&w, 100u + cookie) && XdrEncodeString(&w, name, 255u) &&
-                     XdrEncodeU64(&w, cookie + 1u) && XdrEncodeBool(&w, false) && XdrEncodeBool(&w, false);
+                     XdrEncodeU64(&w, next) && XdrEncodeBool(&w, false) && XdrEncodeBool(&w, false);
             }
-            ok = ok && XdrEncodeBool(&w, false) && XdrEncodeBool(&w, cookie + 1u >= dir_entries);
+            const bool eof = finish || (cookie_cycle == 0u && cookie + 1u >= dir_entries);
+            ok = ok && XdrEncodeBool(&w, false) && XdrEncodeBool(&w, eof);
         }
         else
         {
@@ -282,6 +327,102 @@ void TestListDirPagesPast64()
     EXPECT_EQ(rc, 100);
     EXPECT_EQ(seen, 100u);
     EXPECT_TRUE(NfsUnregisterMount(mh));
+}
+
+// ---------------------------------------------------------------------------
+// d-rofs: a listing always ends.
+// ---------------------------------------------------------------------------
+bool CountEntry(const NfsDirEntry&, void* c)
+{
+    ++(*static_cast<std::atomic<u32>*>(c));
+    return true;
+}
+
+void TestListDirWithoutProgressStops()
+{
+    // "." in every reply, the cookie alternating between 1 and 2.
+    NfsResetMounts();
+    auto dots = std::make_unique<FakeNfsServer>();
+    dots->dir_entries = 1000u;
+    dots->cookie_cycle = 2u;
+    dots->only_dots = true;
+    u32 mh = RegisterFakeMount(dots.get(), "dots", "/nfs/dots");
+    std::atomic<u32> seen{0u};
+    EXPECT_EQ(NfsListDirStream(mh, "/", &CountEntry, &seen), -1);
+    std::printf("d-rofs nfs endless dots: %u requests (want <= 16)\n", dots->readdir_calls);
+    EXPECT_TRUE(dots->readdir_calls <= 16u);
+    EXPECT_TRUE(NfsUnregisterMount(mh));
+
+    // Real names, but the cookies run in a circle of three.
+    auto cycle = std::make_unique<FakeNfsServer>();
+    cycle->dir_entries = 1000u;
+    cycle->cookie_cycle = 3u;
+    mh = RegisterFakeMount(cycle.get(), "cycle", "/nfs/cycle");
+    EXPECT_EQ(NfsListDirStream(mh, "/", &CountEntry, &seen), -1);
+    std::printf("d-rofs nfs cookie cycle: %u requests (want <= 16)\n", cycle->readdir_calls);
+    EXPECT_TRUE(cycle->readdir_calls <= 16u);
+    EXPECT_TRUE(NfsUnregisterMount(mh));
+
+    // An honest server may send "." and ".." in replies of their own.
+    auto honest = std::make_unique<FakeNfsServer>();
+    honest->dir_entries = 5u;
+    honest->dots_first = true;
+    mh = RegisterFakeMount(honest.get(), "honest", "/nfs/honest");
+    seen = 0u;
+    EXPECT_EQ(NfsListDirStream(mh, "/", &CountEntry, &seen), 3);
+    EXPECT_EQ(seen.load(), 3u);
+    EXPECT_TRUE(NfsUnregisterMount(mh));
+}
+
+// One new name per reply, each reply just inside the 200-tick RPC timeout.
+void TestListDirHasAnOverallTimeLimit()
+{
+    NfsResetMounts();
+    auto slow = std::make_unique<FakeNfsServer>();
+    slow->dir_entries = 1000u;
+    slow->ticks_per_reply = 199u;
+    u32 mh = RegisterFakeMount(slow.get(), "slow", "/nfs/slow");
+    std::atomic<u32> seen{0u};
+    EXPECT_EQ(NfsListDirStream(mh, "/", &CountEntry, &seen), -1);
+    std::printf("d-rofs nfs slow server: %u requests (want <= 40)\n", slow->readdir_calls);
+    EXPECT_TRUE(slow->readdir_calls <= 40u);
+    EXPECT_TRUE(NfsUnregisterMount(mh));
+}
+
+void TestUnregisterStopsARunningListing()
+{
+    NfsResetMounts();
+    auto srv = std::make_unique<FakeNfsServer>();
+    srv->dir_entries = 1000u;
+    srv->park_on_readdir = 5u;
+    const u32 mh = RegisterFakeMount(srv.get(), "detach", "/nfs/detach");
+    std::atomic<u32> seen{0u};
+    std::atomic<i32> rc{-2};
+    std::thread lister([&] { rc = NfsListDirStream(mh, "/", &CountEntry, &seen); });
+    while (!srv->parked)
+    {
+        std::this_thread::yield();
+    }
+    std::atomic<bool> unregistered{false};
+    std::thread detacher([&] { unregistered = NfsUnregisterMount(mh); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    srv->released = true;
+    detacher.join();
+    lister.join();
+    std::printf("d-rofs nfs detach: unregistered=%d after %u requests, list rc=%d\n", unregistered.load() ? 1 : 0,
+                srv->readdir_calls, rc.load());
+    EXPECT_TRUE(unregistered.load());
+    EXPECT_EQ(rc.load(), -1);
+    EXPECT_EQ(srv->readdir_calls, 5u);
+    EXPECT_EQ(NfsMountCount(), 0u);
+
+    // The slot is usable again.
+    auto next = std::make_unique<FakeNfsServer>();
+    next->dir_entries = 3u;
+    const u32 mh2 = RegisterFakeMount(next.get(), "detach2", "/nfs/detach2");
+    EXPECT_NE(mh2, kNfsInvalidHandle);
+    EXPECT_EQ(NfsListDirStream(mh2, "/", &CountEntry, &seen), 3);
+    EXPECT_TRUE(NfsUnregisterMount(mh2));
 }
 
 // ---------------------------------------------------------------------------
@@ -458,6 +599,9 @@ int main()
     TestPartialReadReportsLandedBytes();
     TestUnstableCommitIsNotCountedDurable();
     TestListDirPagesPast64();
+    TestListDirWithoutProgressStops();
+    TestListDirHasAnOverallTimeLimit();
+    TestUnregisterStopsARunningListing();
     TestBusyMountCallerWaits();
     TestStaleHandleDoesNotReachReusedSlot();
     return duetos_host_test::finish_main("nfs_vfs_io_lg");
