@@ -310,16 +310,18 @@ void TestPickLevel()
 }
 
 // The compositor's own entry points. Shapes: too small for a section, one
-// band, several bands, one row longer than a band.
+// band, several bands, one row longer than a band. Copies start later.
 struct Shape
 {
     u32 w;
     u32 h;
-    u64 sections; // 0: scalar
+    u64 blend_sections; // 0: scalar
+    u64 copy_sections;
 };
 
-constexpr Shape kShapes[] = {{7, 40, 0},   {63, 1, 0},       {64, 1, 1},       {67, 5, 1},
-                             {333, 98, 1}, {333, 99, 2},     {1000, 131, 5},   {40000, 2, 2}};
+constexpr Shape kShapes[] = {{7, 700, 0, 0},   {255, 1, 0, 0},  {256, 1, 1, 0},    {67, 5, 1, 0},  {63, 65, 1, 0},
+                             {64, 64, 1, 1},   {333, 98, 1, 1}, {333, 99, 2, 2},   {1000, 131, 5, 5},
+                             {40000, 2, 2, 2}};
 
 void TestSurfaceRows(duetos_host_test::SimdHostLevel level, u64 granted)
 {
@@ -338,8 +340,9 @@ void TestSurfaceRows(duetos_host_test::SimdHostLevel level, u64 granted)
         }
         std::vector<u32> want = start;
         std::vector<u32> got = start;
-        const bool wide_enough = shape.sections != 0 && level != SimdHostLevel::None;
-        const u64 expect_sections = wide_enough ? std::min(shape.sections, granted) : 0;
+        const u64 available = (level == SimdHostLevel::None) ? 0 : granted;
+        const u64 expect_sections = std::min(shape.blend_sections, available);
+        const u64 expect_copy_sections = std::min(shape.copy_sections, available);
 
         SimdHostStatsReset();
         SimdHostSetLevel(level, granted);
@@ -367,7 +370,7 @@ void TestSurfaceRows(duetos_host_test::SimdHostLevel level, u64 granted)
             copy(got.data(), pitch_px * 4, src.data(), pitch_px * 4, shape.w, shape.h);
             SurfaceCopyScalar(want.data(), pitch_px * 4, src.data(), pitch_px * 4, shape.w, shape.h);
             EXPECT_TRUE(got == want);
-            EXPECT_EQ(SimdHostStatsRead().begins, expect_sections);
+            EXPECT_EQ(SimdHostStatsRead().begins, expect_copy_sections);
         }
     }
 

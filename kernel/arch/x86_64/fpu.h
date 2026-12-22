@@ -113,7 +113,8 @@ constexpr KernelSimdLevel KernelSimdPickLevel(u32 leaf1_edx, u32 leaf7_ebx, u64 
 /// Inside: do not sleep, do not return to user mode, only integer
 /// instructions of kernel_simd.S up to the returned level (no x87, no MXCSR
 /// change). Keep it short, preemption waits: 32K pixels at most.
-/// Cost: one XSAVE + XRSTOR pair, a few hundred cycles.
+/// Cost: one XSAVE + XRSTOR pair and a few RDMSR, about 0.6 us measured in a
+/// KVM guest. Not worth it for a handful of pixels.
 [[nodiscard]] KernelSimdLevel KernelSimdBegin();
 
 /// Close the section: put the saved state back, which also wipes the kernel's

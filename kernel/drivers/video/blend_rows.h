@@ -11,12 +11,12 @@
  *
  * The plain names use SSE2 or AVX2 rows inside kernel vector sections
  * (arch/x86_64/fpu.h) of at most `kSurfaceBandPixels` pixels each, because a
- * section holds off preemption. Where no section can be had (interrupt or
- * panic context, no vector unit) and on small areas they run the scalar
- * loops. Either way every pixel equals `BlendOver` (blend_math.h) and
+ * section holds off preemption. Where no section can be had (interrupt
+ * context, no vector unit) and on small areas they run the scalar loops.
+ * Either way every pixel equals `BlendOver` (blend_math.h) and
  * `BackdropBlurScalarEngine` bit for bit; tests/host/test_blend.cpp checks
- * that. The caller clips and owns both buffers. Pitches of a surface are in bytes, of a source bitmap in pixels,
- * as in framebuffer.h.
+ * that. The caller clips and owns both buffers. Pitches of a surface are in
+ * bytes, of a source bitmap in pixels, as in framebuffer.h.
  *
  * Context: any. No allocation, no lock.
  */
@@ -31,9 +31,12 @@ namespace duetos::drivers::video
 /// quarter of it.
 inline constexpr u32 kSurfaceBandPixels = 32768;
 
-/// Areas below this many pixels, or rows narrower than `kSurfaceVectorMinWidth`,
-/// cost less one pixel at a time than saving and restoring the registers.
-inline constexpr u32 kSurfaceVectorMinPixels = 64;
+/// Smaller areas, or rows narrower than `kSurfaceVectorMinWidth`, stay
+/// scalar. A section costs about 0.6 us (release kernel under KVM, the
+/// 64x1 row of `bench blend`), which vector rows win back after some 150
+/// blended or 3000 copied pixels.
+inline constexpr u32 kSurfaceBlendMinPixels = 256;
+inline constexpr u32 kSurfaceCopyMinPixels = 4096;
 inline constexpr u32 kSurfaceVectorMinWidth = 8;
 
 /// Blend `src_rgb` (0x00RRGGBB) at alpha `src_a` over `w` x `h` pixels.

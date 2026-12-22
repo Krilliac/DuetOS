@@ -27,9 +27,9 @@ inline const u32* RowAt(const u32* base, u64 pitch, u32 y)
 
 constexpr u32 kBlurBandPixels = kSurfaceBandPixels / 4;
 
-constexpr bool WorthVectorSection(u32 w, u32 h)
+constexpr bool WorthVectorSection(u32 w, u32 h, u32 min_pixels)
 {
-    return w >= kSurfaceVectorMinWidth && static_cast<u64>(w) * h >= kSurfaceVectorMinPixels;
+    return w >= kSurfaceVectorMinWidth && static_cast<u64>(w) * h >= min_pixels;
 }
 
 constexpr u32 BandRows(u32 w, u32 band_pixels)
@@ -179,7 +179,7 @@ void SurfaceBlendFill(u32* dst, u64 dst_pitch, u32 w, u32 h, u32 src_rgb, u8 src
     {
         return; // the rows would clear the unused top byte
     }
-    if (!WorthVectorSection(w, h))
+    if (!WorthVectorSection(w, h, kSurfaceBlendMinPixels))
     {
         SurfaceBlendFillScalar(dst, dst_pitch, w, h, src_rgb, src_a);
         return;
@@ -204,7 +204,7 @@ void SurfaceBlendFill(u32* dst, u64 dst_pitch, u32 w, u32 h, u32 src_rgb, u8 src
 
 u64 SurfaceBlendRgba(u32* dst, u64 dst_pitch, const u32* src, u64 src_pitch_px, u32 w, u32 h)
 {
-    if (!WorthVectorSection(w, h))
+    if (!WorthVectorSection(w, h, kSurfaceBlendMinPixels))
     {
         return SurfaceBlendRgbaScalar(dst, dst_pitch, src, src_pitch_px, w, h);
     }
@@ -231,7 +231,7 @@ u64 SurfaceBlendRgba(u32* dst, u64 dst_pitch, const u32* src, u64 src_pitch_px, 
 
 void SurfaceCopy(u32* dst, u64 dst_pitch, const u32* src, u64 src_pitch, u32 w, u32 h)
 {
-    if (!WorthVectorSection(w, h))
+    if (!WorthVectorSection(w, h, kSurfaceCopyMinPixels))
     {
         SurfaceCopyScalar(dst, dst_pitch, src, src_pitch, w, h);
         return;
@@ -241,7 +241,7 @@ void SurfaceCopy(u32* dst, u64 dst_pitch, const u32* src, u64 src_pitch, u32 w, 
 
 void SurfaceCopyToLive(u32* dst, u64 dst_pitch, const u32* src, u64 src_pitch, u32 w, u32 h)
 {
-    if (!WorthVectorSection(w, h))
+    if (!WorthVectorSection(w, h, kSurfaceCopyMinPixels))
     {
         SurfaceCopyScalar(dst, dst_pitch, src, src_pitch, w, h);
         return;
