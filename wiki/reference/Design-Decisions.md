@@ -19680,7 +19680,8 @@ Rejected:
 A PE32+ function import that nothing resolves is bound to a miss stub that
 returns 0. For NTSTATUS, SECURITY_STATUS and `WinVerifyTrust` 0 is success, so
 a signature check that never ran passed. Every function of `bcrypt.dll` and
-`ncrypt.dll`, `WinVerifyTrust` / `WinVerifyTrustEx`, and crypt32.dll's
+`ncrypt.dll` except `NCryptIsKeyHandle` (a BOOL), `WinVerifyTrust` /
+`WinVerifyTrustEx` / `WTHelperCertCheckValidSignature`, and crypt32.dll's
 `CertVerifyTimeValidity` / `CertVerifyCRLTimeValidity` (0 = "within the
 period") now get a second stub that logs the same line and returns
 `STATUS_NOT_SUPPORTED`.

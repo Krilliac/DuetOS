@@ -223,8 +223,9 @@ bool Win32ThunksLookupCatchAll(u64* out_va);
 
 /// Miss stub for one unresolved FUNCTION import, chosen by what 0 means to
 /// its caller. This is what the PE loader calls. Where 0 means success
-/// (bcrypt.dll, ncrypt.dll, WinVerifyTrust) the stub logs the same line but
-/// returns STATUS_NOT_SUPPORTED, so a check that never ran cannot pass.
+/// (ZeroMeansSuccess in thunks.cpp has the list: CNG and the signature and
+/// validity checks) the stub logs the same line but returns
+/// STATUS_NOT_SUPPORTED, so a check that never ran cannot pass.
 /// Everything else gets `Win32ThunksLookupCatchAll`.
 bool Win32ThunksLookupMiss(const char* dll, const char* func, u64* out_va);
 

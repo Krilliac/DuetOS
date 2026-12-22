@@ -33,8 +33,8 @@ volume mixer while it is speaking.
 
 - A drain with an audio cue is spoken. A drain without one (a toggle's own
   bookkeeping, self-tests) is not.
-- A new line cuts off the current one with a 5 ms fade. Speech is mixed at
-  most 60 ms ahead of the hardware on HD Audio, so that is how long the old
+- A new line cuts off the current one with a 5 ms fade. Speech is mixed up
+  to 70 ms ahead of the hardware on HD Audio, so that is how long the old
   line is still heard. On a USB device it is about 50 ms: a ring of 21 ms and
   the 20 to 30 ms that are already queued on the bus.
 - An ordinary line does not cut off an alert (assertive): it waits, and only

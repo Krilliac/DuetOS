@@ -194,9 +194,10 @@ constexpr u32 kUpsample = audio::kSampleRateHz / kSpeechRateHz;
 constexpr u32 kChunkOut = kChunk * kUpsample;
 static_assert(audio::kSampleRateHz % kSpeechRateHz == 0u);
 
-// How far ahead of the hardware speech is mixed. This is also how long the
-// old line is still heard after a cut, so it is as short as a task woken by a
-// 10 ms tick can keep up with. The ring itself holds 85 ms.
+// Another 10 ms chunk is mixed while the lead over the hardware is at most
+// this, so the lead reaches 70 ms. That is also how long the old line is still
+// heard after a cut, so it is as short as a task woken by a 10 ms tick can keep
+// up with. The ring itself holds 85 ms.
 constexpr u32 kAheadFrames = audio::kSampleRateHz * 60u / 1000u;
 static_assert(kAheadFrames + kChunkOut + audio::kDefaultLeadFrames < audio::kBufferFrames);
 

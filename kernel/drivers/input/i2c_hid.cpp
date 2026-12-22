@@ -23,6 +23,9 @@ constexpr u64 kIdleSleepTicks = 3u;         // then every 40 ms: the idle read s
 
 // Five fingers on a pad with one finger slot make 625 reports a second, 6.25
 // per tick. The rest is for catching up.
+// GAP: a pass that crosses a tick (ten reads of 1 ms or more, 25 us a byte for
+// 40 bytes) drops the rate to about 500 a second, too few for that one case -
+// revisit when a gesture uses five fingers.
 constexpr u32 kMaxReportsPerPass = 10u;
 
 void PutU16(u8* p, u16 v)

@@ -65,10 +65,14 @@ the right one with two fingers down.
 - While the pad is in use (until one second after the last report) a pass reads
   every pending report, up to 10, and waits for the bus with the CPU held:
   sleeping a tick per report would fall behind a pad that sends 125 frames a
-  second. Cost, computed by the host test for a 40-byte report at 400 kHz (0.8 ms
-  per read) and not measured on hardware: about 18 % of one CPU with one
-  finger, 27 % with two and 53 % with five fingers on a pad with a single
-  finger slot; a slower bus costs more. An untouched pad costs next to nothing.
+  second. Cost for a 40-byte report at 400 kHz (0.92 ms per read), scaled from
+  the host test, whose fake moves a byte in 20 us, and not measured on
+  hardware: about 20 % of one CPU with one finger, 31 % with two and 60 % with
+  five fingers on a pad with a single finger slot; a slower bus costs more. An
+  untouched pad costs next to nothing.
+- GAP: from about 1 ms per read a pass crosses a tick and at most about 500
+  reports a second get through. Five fingers on a pad with a single finger slot
+  send 625, so they lag there; one to four fingers keep up.
 - Controllers: Intel and AMD PCI functions, and the memory-mapped `AMDI0010`,
   `AMD0010`, `INT33C2/3`, `INT3432/3`.
 - Not done: the device's GPIO interrupt, three-finger and pinch gestures, a

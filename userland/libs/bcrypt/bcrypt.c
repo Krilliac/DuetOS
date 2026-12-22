@@ -7,8 +7,8 @@
  * refused with STATUS_NOT_SUPPORTED, never downgraded to plain CBC.
  * Unknown algorithms are refused (STATUS_NOT_FOUND /
  * STATUS_NOT_SUPPORTED), never served by a placeholder digest.
- * BCryptGenRandom is RDRAND-backed, otherwise the kernel CSPRNG
- * (SYS_RANDOM_BYTES).
+ * BCryptGenRandom takes every byte from the kernel CSPRNG
+ * (SYS_RANDOM_BYTES); this DLL never executes RDRAND.
  *
  * NOTE: kernel/crypto/sha256.cpp has a parallel implementation
  * for kernel-side hashing. They are kept separate intentionally —

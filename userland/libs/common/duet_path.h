@@ -5,10 +5,17 @@
  * duplicate exports. The PathCombine / PathAppend / PathCanonicalize contract takes a MAX_PATH buffer and no size, so
  * the DLL is the only place the limit can be enforced. Freestanding, no state.
  * Every output buffer here holds DUET_MAX_PATH units and is never written past.
- * Answers follow Windows 11's shlwapi, where only '\' separates segments, except:
- *  - ".." never changes what a path is relative to: "a\..\x" is "x" (Windows
- *    "\x"), "C:..\x" is "C:x" (Windows keeps the ".."), and a UNC path keeps
- *    its server name;
+ * Answers follow Windows 11's shlwapi, where only '\' separates segments.
+ * Known differences (found by comparing; there may be more):
+ *  - ".." never makes a relative path a rooted one: "a\..\x" is "x" (Windows
+ *    "\x"), and a UNC path keeps its server name;
+ *  - dot segments right after a bare drive are dropped: "C:..\x" and "C:.\x"
+ *    are "C:x" (Windows keeps them; the first then names another folder);
+ *  - "\\?\C:\..\b" is "\\?\b", without its drive (Windows "C:\b");
+ *  - a base that ends in '/' gets no '\' before the tail: "C:/a/" and "b" give
+ *    "C:/a/b" (Windows "C:/a/\b");
+ *  - a source of DUET_MAX_PATH or more characters is refused, also when the
+ *    result would fit;
  *  - a rooted tail on a base without a root is the tail (Windows fails);
  *  - a bare "C:" stays as it is (Windows "C:\");
  *  - a trailing '.' in a name stays (Windows drops it);
@@ -140,6 +147,9 @@ static inline int duet_path_combine(duet_wc* out, const duet_wc* base, const due
             for (keep = 2u; keep < bl; ++keep)
                 if (base[keep] == '\\' && ++seps == 2u)
                     break;
+            /* "\\srv\": the tail brings its own separator. */
+            if (keep == bl && keep > 2u && base[keep - 1u] == '\\')
+                --keep;
         }
         for (; n < keep; ++n)
             joined[n] = base[n];

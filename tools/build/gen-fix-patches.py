@@ -494,9 +494,11 @@ def _miss_stub(dll: str, fn: str) -> str:
     """
     dll = dll.lower()
     verdicts = {
-        "wintrust.dll": ("WinVerifyTrust", "WinVerifyTrustEx"),
+        "wintrust.dll": ("WinVerifyTrust", "WinVerifyTrustEx", "WTHelperCertCheckValidSignature"),
         "crypt32.dll": ("CertVerifyTimeValidity", "CertVerifyCRLTimeValidity"),
     }
+    if fn == "NCryptIsKeyHandle":  # BOOL: a status code would say TRUE
+        return "kOffMissLogger"
     if dll in ("bcrypt.dll", "ncrypt.dll") or fn in verdicts.get(dll, ()):
         return "kOffMissLoggerStatus"
     return "kOffMissLogger"

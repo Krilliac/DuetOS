@@ -3978,10 +3978,11 @@ above and are deliberately absent from this list.
 - **cryptui.dll**, **wintrust.dll** — Authenticode UI / cert
   trust verification (without wintrust, no signed-PE check).
   A PE32+ program that imports `WinVerifyTrust` or
-  `WinVerifyTrustEx` still loads; the call returns
+  `WinVerifyTrustEx` (or `WTHelperCertCheckValidSignature`) still loads; the call returns
   `STATUS_NOT_SUPPORTED`, so nothing is ever reported as trusted.
 - **ncrypt.dll** — CNG key storage. Every import returns
-  `STATUS_NOT_SUPPORTED`, never 0, which means success there.
+  `STATUS_NOT_SUPPORTED`, never 0, which means success there; only
+  `NCryptIsKeyHandle` (a BOOL) returns 0.
 - **mscoree.dll** — .NET Framework runtime entry. Without it
   no managed (CLR) executables run.
 - **clr.dll**, **mscorlib.dll**, **System.dll** — .NET BCL

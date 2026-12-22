@@ -114,26 +114,24 @@ bool IdMatches(const AmlValue& v, u64 eisa, const char* text, const char* alias 
     return StrEq(s, text) || (alias != nullptr && StrEq(s, alias));
 }
 
+bool IsHidOverI2cId(const AmlValue& id)
+{
+    return IdMatches(id, kEisaPnp0C50, "PNP0C50", "ACPI0C50");
+}
+
 bool IsHidOverI2c(const char* device)
 {
     AmlValue id{};
-    if (EvaluateChild(device, "_HID", &id) && IdMatches(id, kEisaPnp0C50, "PNP0C50", "ACPI0C50"))
+    if (EvaluateChild(device, "_HID", &id) && IsHidOverI2cId(id))
         return true;
     if (!EvaluateChild(device, "_CID", &id))
         return false;
     if (id.type != AmlType::Package)
-        return IdMatches(id, kEisaPnp0C50, "PNP0C50", "ACPI0C50");
+        return IsHidOverI2cId(id);
+    // A list of ids, each an integer or a string. Its elements died with the
+    // evaluation above, hence the second one.
     char path[kPathCap];
-    u64 ids[8] = {};
-    u32 count = 0;
-    if (!ChildPath(device, "_CID", path) || !acpi::AmlEvaluatePackageInts(path, ids, 8u, &count))
-        return false;
-    for (u32 i = 0; i < count; ++i)
-    {
-        if (ids[i] == kEisaPnp0C50)
-            return true;
-    }
-    return false;
+    return ChildPath(device, "_CID", path) && acpi::AmlPackageAnyElement(path, &IsHidOverI2cId);
 }
 
 // _STA bits 0 and 1: present and enabled. No _STA means both (ACPI 6.5, 6.3.7).
