@@ -334,6 +334,76 @@ void TestCacheBelongsToOneNetwork()
     EXPECT_EQ(TakeQueries().size(), 1u);
 }
 
+// An answer to a query from before a flush reaches its caller but is not remembered.
+void TestFlushWhileAQueryIsOut()
+{
+    Prepare();
+    const DnsQueryReceipt r = Ask("epoch.example");
+    const std::vector<Query> q = TakeQueries();
+    REQUIRE(q.size() == 1u);
+    NetDnsCacheFlush();
+    Deliver(q[0], Reply(q[0], {{{}, 600, {198, 51, 100, 9}}}));
+    EXPECT_EQ(Last(r), 9u);
+    EXPECT_EQ(Resolve("epoch.example", 10, 600), 1u);
+    EXPECT_EQ(Resolve("epoch.example", 10, 600), 0u);
+}
+
+// The transaction id of the last DHCP packet sent, or 0.
+u32 TakeDhcpXid()
+{
+    u32 xid = 0;
+    for (const Captured& c : g_frames)
+    {
+        const u8* b = c.bytes.data();
+        if (c.bytes.size() < 14 + 20 + 8 + 240 || b[12] != 0x08 || b[23] != 17 || b[36] != 0 || b[37] != 67)
+            continue;
+        const u8* id = b + 42 + 4;
+        xid = (u32(id[0]) << 24) | (u32(id[1]) << 16) | (u32(id[2]) << 8) | id[3];
+    }
+    g_frames.clear();
+    return xid;
+}
+
+void DeliverDhcp(u8 type, u32 xid)
+{
+    std::vector<u8> m(236, 0);
+    m[0] = 2;
+    m[1] = 1;
+    m[2] = 6;
+    for (u32 i = 0; i < 4; ++i)
+        m[4 + i] = u8(xid >> (24 - 8 * i));
+    std::memcpy(m.data() + 16, kHostIp.octets, 4);
+    std::memcpy(m.data() + 28, kHostMac.octets, 6);
+    const Ipv4Address& ip = kResolver; // server, router and resolver in one
+    m.insert(m.end(), {0x63, 0x82, 0x53, 0x63});
+    m.insert(m.end(), {53, 1, type, 54, 4, ip.octets[0], ip.octets[1], ip.octets[2], ip.octets[3]});
+    m.insert(m.end(), {1, 4, 255, 255, 255, 0, 3, 4, ip.octets[0], ip.octets[1], ip.octets[2], ip.octets[3]});
+    m.insert(m.end(), {6, 4, ip.octets[0], ip.octets[1], ip.octets[2], ip.octets[3], 51, 4, 0, 0, 14, 16, 255});
+    m.resize(304, 0);
+    NetUdpDispatch(0, kResolver, 67, 68, m.data(), m.size());
+}
+
+// The same address, resolver and interface binding after a new lease can still be another network.
+void TestNewLeaseEmptiesTheCache()
+{
+    Prepare();
+    EXPECT_EQ(Resolve("lease.example", 1, 3600), 1u);
+    EXPECT_EQ(Resolve("lease.example", 1, 3600), 0u);
+    const NetInterfaceBinding before = Ask("lease.example").binding;
+    REQUIRE(DhcpStart(0));
+    const u32 xid = TakeDhcpXid();
+    REQUIRE(xid != 0);
+    DeliverDhcp(2, xid);
+    EXPECT_FALSE(DhcpLeaseRead(0).valid);
+    DeliverDhcp(5, xid);
+    REQUIRE(DhcpLeaseRead(0).valid);
+    Advance(0);
+    g_frames.clear();
+    const DnsQueryReceipt again = Ask("lease.example");
+    EXPECT_TRUE(NetInterfaceBindingEqual(before, again.binding)); // nothing but the lease made the entry stale
+    EXPECT_EQ(TakeQueries().size(), 1u);
+}
+
 void TestOneProcessCannotEvictAnother()
 {
     Prepare();
@@ -520,6 +590,8 @@ int main()
     TestForgeriesNeverEnter();
     TestNoSuchNameIsRememberedBriefly();
     TestCacheBelongsToOneNetwork();
+    TestFlushWhileAQueryIsOut();
+    TestNewLeaseEmptiesTheCache();
     TestOneProcessCannotEvictAnother();
     TestSharedLookupSurvivesAFlood();
     TestProcessLeavesASharedLookup();
