@@ -20,6 +20,7 @@
 #include "debug/probes.h"
 #include "host_test_helper.h"
 #include "web/js/engine.h"
+#include "web/js/interp.h"
 #include "web/js/utf16.h"
 #include "web/js/value.h"
 
@@ -151,45 +152,115 @@ void TestFarIndexIsCharged()
                 ErrorCode::Timeout);
 }
 
-// t equals s; d has the same length and differs in the first character.
+// Every way a script compares two strings; '@' stands for the second one.
+const char* const kComparisons[] = {
+    "s===@;",
+    "s!==@;",
+    "s==@;",
+    "s!=@;",
+    "s<@;",
+    "s>@;",
+    "s<=@;",
+    "s>=@;",
+    "switch(s){case @: 1;}",
+    "Object.is(s,@);",
+    "[s].indexOf(@);",
+    "[s].includes(@);",
+    "[s,@].sort();",
+    "s.startsWith(@);",
+    "s.endsWith(@);",
+    "s.includes(@);",
+};
+
+// `head` defines s, t and d. Comparing s with t looks at 30,000 characters;
+// d differs from s in the first one.
+void ExpectLongComparisonsCharged(const std::string& head, const char* what)
+{
+    for (const char* expr : kComparisons)
+    {
+        std::string longWalk = head + expr;
+        std::string different = longWalk;
+        longWalk[longWalk.find('@')] = 't';
+        different[different.find('@')] = 'd';
+        const i64 extra = Cost(longWalk) - Cost(different);
+        if (extra < 300 || extra > 2000)
+            std::fprintf(stderr, "  %s, %s: %lld steps more than for a difference at the start\n", what, expr,
+                         static_cast<long long>(extra));
+        EXPECT_TRUE(extra >= 300);
+        EXPECT_TRUE(extra <= 2000);
+    }
+}
+
 void TestComparingIsChargedByLength()
 {
     for (const char* ch : {"x", "\xC3\xA9"})
     {
         const std::string body = std::string("'") + ch + "'.repeat(30000)";
         const std::string head = "var s=" + body + "+'yy',t=" + body + "+'yy',d='zz'+" + body + "; ";
-        const char* const exprs[] = {
-            "s===@;",
-            "s!==@;",
-            "s==@;",
-            "s!=@;",
-            "s<@;",
-            "s>=@;",
-            "switch(s){case @: 1;}",
-            "Object.is(s,@);",
-            "[s].indexOf(@);",
-            "[s].includes(@);",
-            "[s,@].sort();",
-            "s.startsWith(@);",
-            "s.endsWith(@);",
-            "s.includes(@);",
-        };
-        for (const char* expr : exprs)
-        {
-            std::string equal = head + expr;
-            std::string different = equal;
-            equal[equal.find('@')] = 't';
-            different[different.find('@')] = 'd';
-            const i64 extra = Cost(equal) - Cost(different);
-            if (extra < 300 || extra > 2000)
-                std::fprintf(stderr, "  %s on 30,000 equal \"%s\" costs %lld steps more than on different ones\n", expr,
-                             ch, static_cast<long long>(extra));
-            EXPECT_TRUE(extra >= 300);
-            EXPECT_TRUE(extra <= 2000);
-        }
+        ExpectLongComparisonsCharged(head, ch[0] == 'x' ? "equal ASCII" : "equal non-ASCII");
         // A difference at the start costs what a short string costs.
         EXPECT_TRUE(Cost(head + "s===d;") <= Cost(head + "s==='q';") + 2);
+        EXPECT_TRUE(Cost(head + "s<d;") <= Cost(head + "s<'q';") + 2);
     }
+}
+
+// Strings that share 30,000 ASCII characters and differ after them.
+void TestLateDifferenceIsCharged()
+{
+    const struct
+    {
+        const char* what;
+        const char* sTail;
+        const char* tTail;
+    } pairs[] = {
+        {"ASCII, last character differs", "a", "b"},
+        {"same with a non-ASCII tail", "a\xC3\xA9", "b\xC3\xA9"},
+        {"same with tails of different byte length", "a\xC3\xA9", "b"},
+        {"the non-ASCII character differs", "\xC3\xA9", "\xC3\xA8"},
+    };
+    for (const auto& p : pairs)
+    {
+        const std::string head =
+            std::string("var p='x'.repeat(30000),s=p+'") + p.sTail + "',t=p+'" + p.tTail + "',d='z'+p; ";
+        ExpectLongComparisonsCharged(head, p.what);
+    }
+}
+
+// The reported count covers the bytes two strings share, whatever ends the
+// comparison: ASCII, a sequence, half a sequence or the end of either string.
+void TestLookedCoversTheSharedBytes()
+{
+    std::vector<std::string> texts = {""};
+    for (size_t from = 0, depth = 0; depth < 3; ++depth)
+    {
+        const size_t to = texts.size();
+        for (; from < to; ++from)
+            for (const char* piece : {"a", "b", "\xC3\xA9", "\xE4\xB8\xAD", "\xF0\x9F\x98\x80", "\xE4", "\x80"})
+                texts.push_back(texts[from] + piece);
+    }
+    EXPECT_EQ(texts.size(), static_cast<size_t>(1 + 7 + 49 + 343));
+    for (const std::string& a : texts)
+        for (const std::string& b : texts)
+        {
+            JsString x{a.data(), static_cast<u32>(a.size()), 0, 0};
+            JsString y{b.data(), static_cast<u32>(b.size()), 0, 0};
+            u32 shared = 0;
+            while (shared < x.len && shared < y.len && a[shared] == b[shared])
+                ++shared;
+            // A difference inside a sequence may end the count at its start.
+            const u32 least = shared > 3u ? shared - 3u : 0u;
+            const bool ascii = JsStrIsAscii(&x) && JsStrIsAscii(&y);
+
+            u32 looked = 99;
+            const int order = CompareStringsUtf16(&x, &y, &looked);
+            EXPECT_EQ(order, CompareStringsUtf16(&x, &y));
+            EXPECT_TRUE(looked >= (ascii ? shared : least) && looked <= x.len);
+
+            looked = 99;
+            EXPECT_EQ(StrictEquals(JsValue::Str(&x), JsValue::Str(&y), &looked), order == 0);
+            // ASCII strings of different length differ without a look.
+            EXPECT_TRUE(looked >= (ascii ? (x.len == y.len ? shared : 0u) : least) && looked <= x.len);
+        }
 }
 
 void TestArraySearchIsChargedByLength()
@@ -360,6 +431,8 @@ int main()
 {
     TestFarIndexIsCharged();
     TestComparingIsChargedByLength();
+    TestLateDifferenceIsCharged();
+    TestLookedCoversTheSharedBytes();
     TestArraySearchIsChargedByLength();
     TestSplitIsChargedByLength();
     TestLoopsStayAsCheapAsAscii();
