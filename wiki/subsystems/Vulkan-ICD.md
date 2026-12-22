@@ -24,9 +24,10 @@ GPU-touching code path.
 
 The v0 ICD is **CPU-side only**. Command buffers record opcodes into a
 per-buffer tape. `vkQueueSubmit` replays the tape on the CPU: clears,
-copies, `Draw` and `DrawIndexed` (SPIR-V shader rasterizer, with a
-fixed-function fallback) and `Dispatch` (SPIR-V compute) all produce
-real results. Nothing is submitted to GPU hardware.
+copies, `Draw` (SPIR-V shader rasterizer, with a fixed-function
+fallback), `DrawIndexed` (fixed-function rasterizer only) and
+`Dispatch` (SPIR-V compute) all produce real results. Nothing is
+submitted to GPU hardware.
 
 What that buys us today:
 
@@ -92,8 +93,8 @@ state from "recording" to "executable."
 | `vkCmdClearColorImage` | Writes the clear colour to the image's backing memory. If the image is scanout-backed, the framebuffer's damage rect is widened. |
 | `vkCmdBindPipeline`, `vkCmdBindDescriptorSets`, `vkCmdBindIndexBuffer` | Update tape-local "current state" only. |
 | `vkCmdBindVertexBuffers` | Recorded; the binding-0 buffer + offset feed the software triangle rasterizer at `vkCmdDraw` replay time. |
-| `vkCmdDraw` | Software triangle rasterizer — paints flat-shaded triangles into the bound scanout-backed render target via the DuetOS v0 fixed vertex format (see below). Bumps `vk_triangles_drawn` by `vertex_count / 3` regardless of whether pixels reach the framebuffer. |
-| `vkCmdDrawIndexed` | Fetches indices and rasterizes like `vkCmdDraw`. |
+| `vkCmdDraw` | Tries the SPIR-V shader rasterizer first (triangle list, pipeline with a parsed VS and FS). Otherwise the fixed-function rasterizer draws the DuetOS v0/v1 vertex format (see below); only that path bumps `vk_triangles_drawn`. |
+| `vkCmdDrawIndexed` | Fixed-function rasterizer only: fetches indices and draws the DuetOS v0/v1 vertex format. No shaders run. |
 | `vkCmdDispatch` | Runs the compute shader in the SPIR-V interpreter. |
 | `vkCmdCopyBuffer`, `vkCmdCopyImage`, `vkCmdCopyBufferToImage` | Real `memcpy` between mapped backing buffers. |
 | `vkCmdPipelineBarrier`, `vkCmdSetViewport` | No-op (state recorded, not enforced). |
@@ -151,7 +152,7 @@ with the most-recent `vkCmdSetScissor` rect when it's
 non-empty. A zero-extent scissor disables enforcement.
 
 **Depth test:** when the vertex format is v1 AND
-`vkCmdSetDepthTestEnable(cb, 1)` has run AND the shared depth
+`vkCmdSetDepthTestEnable(cb, 1)` has run AND the target's depth
 surface allocates successfully:
 
 - Z is interpolated barycentrically per pixel using the same
@@ -160,8 +161,8 @@ surface allocates successfully:
   or `VkImage`), sized to the target extent, up to 64
   (`kMaxDepthSurfaces`). Lazy-allocated through `kheap` on the first
   Z-test draw; cleared to `0xFFFF` (far) at alloc and by
-  `vkCmdClearDepthStencilImage` (recognising the canonical
-  `0.0f` / `1.0f` bit patterns to avoid pulling in soft-float).
+  `vkCmdClearDepthStencilImage` (any depth value is clamped to
+  [0, 1] and scaled to 16 bits; NaN clears to far).
 - `vkCmdSetDepthCompareOp(cb, op)` honours every Vulkan
   compare op (Never / Less / Equal / LessOrEqual / Greater /
   NotEqual / GreaterOrEqual / Always). Default Less.
@@ -196,7 +197,7 @@ rasterizer at submit time:
 | `vkCmdSetPrimitiveTopology` | sets `topology` |
 | `vkCmdSetVertexFormatDuet` *(extension)* | sets `vertex_format` (0 = v0, 1 = v1) |
 | `vkCmdSetDepthTestEnable` / `SetDepthWriteEnable` / `SetDepthCompareOp` | gates depth |
-| `vkCmdClearDepthStencilImage` | lazy-allocates + clears the shared depth surface |
+| `vkCmdClearDepthStencilImage` | lazy-allocates + clears the target's depth surface |
 
 State is per-command-buffer; a secondary cb invoked via
 `vkCmdExecuteCommands` starts with fresh state in its own
@@ -219,22 +220,24 @@ culling at raster time. Cull modes: 0=None, 1=Front, 2=Back,
 triangles whose orientation matches the cull selection are
 dropped before the bbox walk. Default is "no culling".
 
+**Perspective-correct interpolation:** the shader-path rasterizer
+enables it automatically when every triangle vertex reports a
+positive `gl_Position.w` from the VS — each vertex's `1/w` is
+computed once, varyings are pre-divided by `w`, both `value/w` and
+`1/w` are interpolated linearly across the triangle, and a per-pixel
+divide recovers the correct attribute. Orthographic projections
+(`w == 0` or NaN) fall back to the affine path without producing
+artefacts. The fixed-function v0/v1 vertex format rasterizer remains
+affine — its inputs are pixel-space pre-projected, so perspective
+correction would be a no-op there anyway.
+
 Out of scope — deferred:
 
 - Texture sampling in the fixed-function rasterizer. It has no
   per-pixel sampler fetch path. The SPIR-V shader path does sample
   (see below).
-- Perspective-correct attribute interpolation. The shader-path
-  rasterizer enables it automatically when every triangle vertex
-  reports a positive `gl_Position.w` from the VS — each vertex's
-  `1/w` is computed once, varyings are pre-divided by `w`, both
-  `value/w` and `1/w` are interpolated linearly across the
-  triangle, and a per-pixel divide recovers the correct attribute.
-  Orthographic projections (`w == 0` or NaN) fall back to the
-  affine path without producing artefacts. The fixed-function
-  v0/v1 vertex format rasterizer remains affine — its inputs are
-  pixel-space pre-projected, so perspective correction would be a
-  no-op there anyway.
+- Shaders for indexed draws: `ShaderRasterizeDrawIndexed` returns
+  false, so `vkCmdDrawIndexed` always takes the fixed-function path.
 - Multi-binding vertex buffers — the fixed-function (DuetOS v0/v1
   vertex format) rasterizer reads only binding 0. The SPIR-V
   shader rasterizer honours per-attribute binding indices via
