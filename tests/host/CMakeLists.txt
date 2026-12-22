@@ -11666,7 +11666,7 @@ target_sources(test_domain_dump_replay PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel
 target_include_directories(test_domain_dump_replay PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
 # d-d3d: the shipping DirectX / OpenGL DLL sources compiled as C against dx_host_env.h, which replaces only their int-0x80 wrappers. Off MSVC because the sources use GNU attributes.
 if(NOT MSVC)
-    foreach(_dd3d d3d11_vk_tape gl_pixel_formats32 gl_pixel_formats64 d3d11_texture_storage)
+    foreach(_dd3d d3d11_vk_tape gl_pixel_formats32 gl_pixel_formats64 d3d11_texture_storage dx_present_crop)
         add_executable(test_${_dd3d} test_${_dd3d}.c)
         target_compile_options(
             test_${_dd3d}
