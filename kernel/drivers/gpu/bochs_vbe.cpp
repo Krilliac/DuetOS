@@ -113,15 +113,21 @@ bool VbeSetMode(u16 width, u16 height, u16 bpp)
     const u16 id = Read(kVbeIdxId);
     if (!IdIsBochs(id))
         return false;
-    // Disable → program → enable with LFB. The NOCLEARMEM bit
-    // preserves the existing framebuffer content across the
-    // mode change; without it every pixel goes black during
-    // the switch, which is visible as a flash.
+    // Disable → program → enable with LFB. NOCLEARMEM stays out of this
+    // one: the old picture at the new pitch is a screen of sheared stripes
+    // until the next compose, so the device clears its memory with the
+    // switch and black is the first thing the new mode shows. DPMS and the
+    // capability query toggle the same register and keep the picture.
     Write(kVbeIdxEnable, 0);
     Write(kVbeIdxXres, width);
     Write(kVbeIdxYres, height);
     Write(kVbeIdxBpp, bpp);
-    Write(kVbeIdxEnable, kVbeEnEnabled | kVbeEnLfb | kVbeEnNoClearMem);
+    Write(kVbeIdxEnable, kVbeEnEnabled | kVbeEnLfb);
+#ifndef DUETOS_HOST_TEST
+    // What the compositor presented last is gone, at the same size too (a
+    // refused mode and the rollback after it).
+    duetos::drivers::video::FramebufferDropSnapshot();
+#endif
 
     // Confirm the controller accepted the request. Bochs VBE
     // clips silently to its maximums rather than returning an

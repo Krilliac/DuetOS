@@ -188,16 +188,16 @@ bool SettingsDisplaySelfTestPassed();
 /// MUST be called OUTSIDE a compose pass (it re-binds the framebuffer +
 /// drops the compose shadow), under the compositor lock — the UiTickerTask
 /// calls it after CompositorLock and before DesktopCompose. Windows are
-/// re-laid out here. Returns true iff the framebuffer geometry changed: the
-/// new surface is unpainted, so the caller must repaint whatever owns the
-/// screen (desktop, login panel, console).
+/// re-laid out here. Returns true iff the screen lost its picture (a new
+/// geometry, or a refused switch that was rolled back): the caller must then
+/// repaint whatever owns the screen (desktop, login panel, console).
 bool SettingsDisplayRevertTick();
 
 /// Only the first half of `SettingsDisplayRevertTick`: the return of a
 /// resolution that was applied and not confirmed within its 10 s. One load
 /// and a compare when nothing is pending. Same contract (CompositorLock,
-/// outside a compose pass, true iff the geometry changed and the caller
-/// must repaint). The win-timer task calls it on every pass and wakes for
+/// outside a compose pass, true iff the screen lost its picture and the
+/// caller must repaint). The win-timer task calls it on every pass and wakes for
 /// the deadline (`SettingsDisplayTrialNextDue`), because the UI ticker
 /// reaches the display only after its disk work (log flush, session save,
 /// drive walk) and a stalled disk must not keep a mode on screen that the

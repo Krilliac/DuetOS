@@ -7123,7 +7123,7 @@ void DesktopRelayoutSelfTest()
                      : "[desktop-relayout-selftest] PASS (synthetic 1024x768)\n");
 }
 
-gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_geometry_changed)
+gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_frame_lost)
 {
     const auto before = FramebufferGet();
     const gpu::DisplaySetModeResult result = gpu::DisplaySetModeDetailed(width, height);
@@ -7133,18 +7133,18 @@ gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_
     const bool changed = after.width != before.width || after.height != before.height;
     if (changed)
     {
-        // The switch keeps the video memory (bochs_vbe.cpp: a mode set must
-        // not flash), and a new virtio-gpu backing holds whatever its frames
-        // held. Until the next compose that is the old picture at the new
-        // pitch. Black instead, whoever paints next and whenever. The compose
-        // buffers are gone, so this goes to the live surface.
+        // Black until somebody paints, whoever that is and whenever: a new
+        // virtio-gpu backing holds whatever its frames held, and other
+        // adapters may keep the old picture, now at the wrong pitch. (Bochs
+        // clears its memory with the switch.) The compose buffers are gone,
+        // so this goes to the live surface.
         FramebufferClear(0x00000000u);
         FramebufferPresent();
         DesktopRelayoutAfterModeChange(before.width, before.height);
     }
-    if (out_geometry_changed != nullptr)
+    if (out_frame_lost != nullptr)
     {
-        *out_geometry_changed = changed;
+        *out_frame_lost = changed || result == gpu::DisplaySetModeResult::kRecoveredPrior;
     }
     return result;
 }

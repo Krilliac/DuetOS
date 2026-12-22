@@ -411,12 +411,12 @@ void ApplySelectedResolutionMode()
     // The windows as they are now come back with the mode (widget.h).
     duetos::drivers::video::DesktopLayoutHoldBegin();
     // Switches and re-lays the windows out (widget.h).
-    bool geometry_changed = false;
+    bool frame_lost = false;
     const DisplaySetModeResult mode_res =
-        duetos::drivers::video::DesktopSetResolution(m.width, m.height, &geometry_changed);
+        duetos::drivers::video::DesktopSetResolution(m.width, m.height, &frame_lost);
     // The new surface is black until somebody composes. The key reader does
     // after every key; a mouse packet composes only for what it knows about.
-    g_trial_frame_owed = g_trial_frame_owed || geometry_changed;
+    g_trial_frame_owed = g_trial_frame_owed || frame_lost;
     // The win-timer task sleeps until the deadlines it knew when it last ran.
     duetos::drivers::video::WindowCadenceKick();
     const bool applied =
@@ -485,7 +485,7 @@ void KeepPendingResolutionMode()
 // The compositor side of the after-boot restore (settings_saved_mode.h).
 struct SavedModeBackend
 {
-    bool geometry_changed = false;
+    bool frame_lost = false;
 
     static bool DesktopOwnsScreen()
     {
@@ -501,14 +501,14 @@ struct SavedModeBackend
     bool SetMode(u32 width, u32 height)
     {
         using duetos::drivers::gpu::DisplaySetModeResult;
-        const DisplaySetModeResult res = duetos::drivers::video::DesktopSetResolution(width, height, &geometry_changed);
+        const DisplaySetModeResult res = duetos::drivers::video::DesktopSetResolution(width, height, &frame_lost);
         return res == DisplaySetModeResult::kApplied || res == DisplaySetModeResult::kAppliedDegradedMirrors;
     }
 };
 
 // Boot: bring back the resolution the last session kept. Runs from the
 // ui-ticker (CompositorLock held, outside a compose), once the desktop is
-// the visible surface. True iff the geometry changed.
+// the visible surface. True iff the screen lost its picture.
 bool RestoreSavedModeTick()
 {
     SavedModeBackend backend;
@@ -529,7 +529,7 @@ bool RestoreSavedModeTick()
     case SavedModeStep::kSettled:
         break;
     }
-    return backend.geometry_changed;
+    return backend.frame_lost;
 }
 
 // Seconds remaining until auto-revert, clamped to [0, kRevertSeconds].
@@ -2317,24 +2317,22 @@ bool SettingsDisplayRevertTick()
 
 bool SettingsDisplayTrialTick()
 {
-    bool geometry_changed = false;
     if (!g_pending)
-        return geometry_changed;
+        return false;
     if (::duetos::arch::TimerTicks() < g_revert_deadline_ticks)
-        return geometry_changed;
+        return false;
     // Confirm window lapsed without a Keep — revert to the previous
     // geometry. The caller guarantees we're OUTSIDE a compose pass +
     // hold the compositor lock, so the FB rebind + compose-buffer
     // drop inside DisplaySetMode are safe.
     g_pending = false;
     using duetos::drivers::gpu::DisplaySetModeResult;
-    bool revert_changed = false;
+    bool frame_lost = false;
     const DisplaySetModeResult revert_res =
-        duetos::drivers::video::DesktopSetResolution(g_prev_w, g_prev_h, &revert_changed);
+        duetos::drivers::video::DesktopSetResolution(g_prev_w, g_prev_h, &frame_lost);
     // The relayout gave the windows back and ended the hold. If the switch
     // did not get there, the trial layout is what stays on screen.
     duetos::drivers::video::DesktopLayoutHoldDrop();
-    geometry_changed = revert_changed || geometry_changed;
     if (revert_res == DisplaySetModeResult::kApplied || revert_res == DisplaySetModeResult::kAppliedDegradedMirrors)
     {
         g_sel = duetos::drivers::gpu::DisplayCurrentModeIndex();
@@ -2358,7 +2356,7 @@ bool SettingsDisplayTrialTick()
                                                   3U * duetos::drivers::video::kNotifyDefaultTtlTicks);
         KLOG_WARN("settings/display", "resolution revert failed; unconfirmed mode stays live");
     }
-    return geometry_changed;
+    return frame_lost;
 }
 
 bool SettingsDisplayTrialFrameDue()

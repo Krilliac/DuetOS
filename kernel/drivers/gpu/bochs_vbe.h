@@ -23,7 +23,8 @@
  *     build was compiled with — typically 2560×1600 or higher.
  *   - Program a new mode (width × height × 32 bpp linear
  *     framebuffer). The sequence is: disable → write width +
- *     height + bpp → enable with LFB + NO-CLEAR flags.
+ *     height + bpp → enable with LFB, which clears the
+ *     visible video memory (the old picture has the old pitch).
  *   - Log current + requested mode on every transition so the
  *     boot log documents every mode-set.
  *
@@ -68,7 +69,8 @@ VbeCaps VbeQuery();
 /// Program a new display mode. `width` × `height` in pixels,
 /// `bpp` is 8 / 15 / 16 / 24 / 32 (32 is what every compositor in
 /// this tree assumes). Returns true if the controller accepted
-/// the write AND read back the requested dimensions. Does NOT
+/// the write AND read back the requested dimensions. Either way
+/// the screen is black afterwards. Does NOT
 /// rebind the kernel framebuffer driver — caller is responsible
 /// for re-running the paint path against the new dimensions.
 bool VbeSetMode(u16 width, u16 height, u16 bpp);

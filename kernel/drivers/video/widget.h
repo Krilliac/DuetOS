@@ -1501,17 +1501,18 @@ void DesktopApplyBspTiling();
 ///   2. when the live geometry is no longer what it was on entry (the new
 ///      mode, or a recovery that landed elsewhere),
 ///      `DesktopRelayoutAfterModeChange` with the geometry on entry.
-/// Returns the coordinator's result. `*out_geometry_changed` (optional) is
-/// true iff the geometry changed: the new surface holds no frame yet (it
-/// was filled with black here), so the caller must compose (or let the
-/// ui-ticker do it).
+/// Returns the coordinator's result. `*out_frame_lost` (optional) is true
+/// when the screen holds no picture any more, so the caller must paint
+/// whatever owns it: the geometry changed (the new surface was filled with
+/// black here), or the display refused the mode and was put back on the old
+/// one (`kRecoveredPrior`, same size, and the device cleared its memory).
 /// Caller holds CompositorLock, is the only compositor user (true while it
 /// holds the lock) and is outside a compose pass. The compositor's own
 /// buffers are allocated by the next compose, at the new size. On
 /// virtio-gpu the switch itself allocates the new contiguous scanout
 /// backing here, under the lock (`VirtioGpuResetScanout`); Bochs does not
 /// allocate.
-gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_geometry_changed);
+gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_frame_lost);
 
 /// Lay the desktop out again after the framebuffer geometry changed.
 /// `DesktopSetResolution` above calls it; nothing else needs to.

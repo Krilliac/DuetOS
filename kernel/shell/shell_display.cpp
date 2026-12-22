@@ -793,11 +793,11 @@ void CmdVbe(u32 argc, char** argv)
     using duetos::drivers::gpu::DisplaySetModeResult;
     namespace video = duetos::drivers::video;
     video::CompositorLock();
-    bool geometry_changed = false;
-    const DisplaySetModeResult res = video::DesktopSetResolution(width, height, &geometry_changed);
-    if (geometry_changed)
+    bool frame_lost = false;
+    const DisplaySetModeResult res = video::DesktopSetResolution(width, height, &frame_lost);
+    if (frame_lost)
     {
-        // The new surface holds no frame yet.
+        // The surface holds no frame: whoever owns the screen paints one.
         if (video::GetDisplayMode() == video::DisplayMode::Tty)
         {
             video::DesktopCompose(0x00000000, nullptr);
