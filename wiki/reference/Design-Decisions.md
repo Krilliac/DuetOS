@@ -19009,3 +19009,9 @@ Rejected:
 - **Why:** blocks are charged by the syscall layer, which kernel writers bypass, so refunding their deletes wore down other users' counts, and holding them to uid 0's limit stopped the session and log writers.
 - **Rules out:** refunding a kernel task's FAT32 delete (nothing says it was ever charged); charging kernel tasks to uid 0; presenting uid quotas as per-account quotas.
 - **Revisit when:** FAT32 charges are recorded per file (persisted), or accounts get their own process uid.
+
+## 2026-12-22 - Disk quotas: a file unlinked while open counts until it closes, but is never saved (claude/c-quota second review)
+
+- **Decision:** FAT32 refunds blocks where the cluster chain is freed, to the uid recorded in the orphan row at unlink. While the file is open its blocks count against the limit; `/QUOTA.DAT` and the usage kept across an unmount leave them out.
+- **Why:** refunding at unlink leaked every later write for good, and saving the open file's blocks would leak them at each restart, because the orphan row is gone after it.
+- **Rules out:** refunding at unlink and not charging writes to an unlinked file (a program could then fill the disk past its limit); passing a volume pointer to the quota hooks without holding that volume's lock.

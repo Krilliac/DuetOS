@@ -331,7 +331,13 @@ the log and settings writers) are never charged or refused.
 - Inodes are charged by the mutator that creates the name, blocks by whoever
   grows the file (`VfsQuotaWriteGuard` on the Linux paths, the hooks of
   `fs/quota_hooks.h` on the Win32 routes and FAT32 `truncate`). Delete and
-  replace-rename refund both.
+  replace-rename refund the inode at once and the blocks when the space is
+  freed.
+- A file that is unlinked while open keeps its blocks, so it counts until its
+  last handle closes; writes and `ftruncate` in between are charged and
+  refunded as usual. FAT32 keeps the uid to refund in the orphan row
+  (`Fat32TrackReapLocked`). Such a file does not outlive the boot, so the saved
+  usage leaves it out (`Fat32OrphanBlocks`).
 - Who gets a refund: RamVol records the creator, so the refund goes there
   whoever deletes (a file the kernel created has no creator to refund). FAT32
   records nobody, so the refund goes to the deleting process, and a kernel
@@ -340,7 +346,11 @@ the log and settings writers) are never charged or refused.
   across reboots.
 - Limits and usage persist in `/QUOTA.DAT` on the system volume, a
   system-reserved name, saved every 5 s when changed and on an orderly
-  shutdown. Without a system volume they last one boot.
+  shutdown. While the file cannot be written the retries slow down to one in
+  5 minutes, with one warning per failure streak. With no quota configured the
+  `quota-flush` task blocks. Without a system volume the settings last one boot.
+- Mount and unmount reports carry `MountEntry::mount_seq`, so a remount that
+  overtakes the unmount before it keeps its quota.
 
 Known limits (`GAP:` in `fs/quota_policy.h`, `quota_hooks.h`,
 `quota_policy_kernel.cpp`):
