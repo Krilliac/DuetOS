@@ -676,6 +676,7 @@ void TestPluggingInTheCableStartsDhcp()
     NewInterface();
     g_nic_registry_state = NicRegistryState::Running;
     g_nic_count = 1;
+    g_nics[0].driver_online = true;
     g_nics[0].link_up = false;
     NetRegistrySetLinkState(0, true);
     EXPECT_EQ(CountOf(1), 1u);
@@ -683,6 +684,21 @@ void TestPluggingInTheCableStartsDhcp()
     EXPECT_EQ(CountOf(1), 1u);
     NetRegistrySetLinkState(0, false);
     EXPECT_EQ(CountOf(1), 1u);
+}
+
+// A NIC without packet I/O (the Intel I2xx probe driver) reports its link but
+// never binds its stack slot. A USB adapter can own the slot with that number,
+// and its lease has nothing to do with this cable.
+void TestALinkWithoutAStackBindingStartsNothing()
+{
+    NewInterface(); // slot 0 is bound, by someone else
+    g_nic_registry_state = NicRegistryState::Running;
+    g_nic_count = 1;
+    g_nics[0].driver_online = false;
+    g_nics[0].link_up = false;
+    NetRegistrySetLinkState(0, true);
+    EXPECT_EQ(CountOf(1), 0u);
+    EXPECT_TRUE(g_nics[0].link_up);
 }
 
 // USB adapters are not in this registry, and it may be stopped.
@@ -727,6 +743,7 @@ int main()
     TestRenewalDoesNotEnterATunnel();
     TestEndlessLeaseIsLeftAlone();
     duetos::drivers::net::TestPluggingInTheCableStartsDhcp();
+    duetos::drivers::net::TestALinkWithoutAStackBindingStartsNothing();
     duetos::drivers::net::TestHealthPollServesEveryInterface();
     if (g_binding.generation != 0)
         (void)NetStackUnbindInterface(g_binding, 100);
