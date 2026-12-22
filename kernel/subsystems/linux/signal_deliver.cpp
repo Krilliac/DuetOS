@@ -120,42 +120,10 @@ static_assert((sizeof(LinuxSignalFrame) % 16) == 0, "LinuxSignalFrame must be 16
 // signal_deliver.h. Guarded by g_signal_deliver_lock.
 LinuxAltStackTable g_altstack_table{};
 
-// Top-of-frame pointer recorded by Deliver and consumed by Restore.
-// Stored per-process in `Process::linux_signal_frame_va` (0 = no
-// delivery in flight) rather than a global pid-hashed slot table: a
-// pid-modular collision in the old `g_slots[pid % 64]` let one
-// process's signal frame VA overwrite another's, so the victim's
-// rt_sigreturn would CopyFromUser an attacker-controlled frame and
-// restore attacker-chosen rip/rsp/registers into its trap frame.
-// A BOUNDED STACK, not one slot. The old single-slot form carried the
-// comment "1-deep per process is adequate for v0 (no nested delivery)",
-// but nothing enforced that premise: no guard refuses delivery while a
-// handler is running, and LinuxSignalDeliver is reachable from kill(2),
-// tgkill(2) and pidfd_send_signal(2). A second signal overwrote the
-// saved frame VA, so the OUTER handler's rt_sigreturn found an empty
-// slot — which Restore reports as "caller invented an rt_sigreturn" and
-// the caller treats as fatal. Any process able to signal a target could
-// therefore kill it by signalling twice while it sat in a handler.
-//
-// Returns false when the stack is full. Deliver MUST honour that and
-// refuse the signal rather than proceed: dropping a signal is
-// recoverable, clobbering a live handler's return frame is not.
-// Each slot is tagged with the delivering thread's TID so sibling
-// CLONE_THREAD tasks cannot pop each other's saved signal frames.
-bool SlotPush(::duetos::core::Process* p, u64 tid, u64 frame_va)
-{
-    return LinuxSignalFrameSlotPush(p->linux_signal_frame_va, p->linux_signal_frame_tid, &p->linux_signal_frame_depth,
-                                    ::duetos::core::Process::kLinuxSignalFrameDepth, tid, frame_va);
-}
-
-// Pops the MOST RECENT frame belonging to `tid`. Handlers unwind
-// last-in-first-out per thread, so rt_sigreturn consumes only the
-// calling thread's innermost delivery.
-bool SlotTake(::duetos::core::Process* p, u64 tid, u64& out_frame_va)
-{
-    return LinuxSignalFrameSlotTake(p->linux_signal_frame_va, p->linux_signal_frame_tid, &p->linux_signal_frame_depth,
-                                    tid, &out_frame_va);
-}
+// The kernel keeps no list of live signal frames. Handlers do not have to
+// return, or return in order (siglongjmp, a fork inside a handler, coroutines
+// on several stacks), so any list goes stale. As on Linux, rt_sigreturn finds
+// its frame from the user stack pointer; see LinuxSignalRestoreFrame.
 
 constinit ::duetos::sync::SpinLock g_signal_deliver_lock = {
     .next_ticket = 0,
@@ -617,37 +585,13 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
         return false;
     }
 
-    // Push the frame BEFORE mutating the trap frame. If the nesting
-    // stack is full, DEFER exactly as the CopyToUser failures above do:
-    // restore the mask under the lock, re-pend the signal outside it,
-    // and leave the trap frame untouched so the interrupted code
-    // resumes normally. The signal is retried at the next delivery
-    // point, by which time an inner handler has usually returned and
-    // freed a slot.
-    //
-    // The old code could not fail here — it overwrote whatever was
-    // saved — which is precisely how an outer handler lost its return
-    // frame and got the process killed.
-    const ::duetos::sync::IrqFlags push_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
-    const bool pushed = SlotPush(p, tid, frame_va);
-    if (!pushed)
-    {
-        ::duetos::sched::SchedLinuxSigBlockedStore(self_task, prev_mask);
-    }
-    else
-    {
-        if ((sa_flags & kLinuxSaResethandFlag) != 0)
-            p->linux_sigactions[sig] = core::Process::LinuxSigAction{};
-        if (layout.used_altstack && (static_cast<u32>(alt_stack.ss_flags) & kLinuxSsAutodisarm) != 0)
-            LinuxAltStackDisarm(&g_altstack_table, p->pid, tid);
-    }
-    ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, push_flags);
-    if (!pushed)
-    {
-        LinuxUnclaimSignal(p, claimed);
-        ::duetos::arch::SerialWrite("[linux/signal] nesting depth exhausted; deferring sig\n");
-        return false;
-    }
+    // Nothing below can fail: the handler is entered.
+    const ::duetos::sync::IrqFlags commit_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
+    if ((sa_flags & kLinuxSaResethandFlag) != 0)
+        p->linux_sigactions[sig] = core::Process::LinuxSigAction{};
+    if (layout.used_altstack && (static_cast<u32>(alt_stack.ss_flags) & kLinuxSsAutodisarm) != 0)
+        LinuxAltStackDisarm(&g_altstack_table, p->pid, tid);
+    ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, commit_flags);
 
     // The handler starts with init FPU state (Linux fpu__clear_user_states);
     // rt_sigreturn reloads the saved image from uc_mcontext.fpstate.
@@ -734,28 +678,18 @@ bool LinuxSignalRestoreFrame(::duetos::arch::TrapFrame* frame)
     if (p == nullptr)
         return false;
 
-    // The user-mode trampoline (sa_restorer) issued `syscall
-    // rt_sigreturn` with rsp pointing at the LinuxSignalFrame
-    // we wrote above. Read it back from there. We trust the
-    // recorded slot's user_frame_va over frame->rsp because a
-    // misbehaving sa_restorer might have moved rsp; the recorded
-    // value is what we wrote and what the magic guards.
-    u64 frame_va = 0;
     const u64 tid = ::duetos::sched::CurrentTaskId();
     // User RSP at the rt_sigreturn syscall (inside the signal frame); the
     // altstack re-arm below checks "currently on the altstack" against it,
     // as Linux restore_altstack() uses current_user_stack_pointer().
     const u64 sigreturn_rsp = frame->rsp;
-    const ::duetos::sync::IrqFlags pop_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
-    const bool taken = SlotTake(p, tid, frame_va);
-    ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, pop_flags);
-    if (!taken)
-    {
-        // No saved frame — caller invented an rt_sigreturn.
-        // Caller treats this as fatal (the existing DoRtSigreturn
-        // already did that for the no-frame case).
+    // Delivery put the restorer's address right below the frame and the
+    // handler's `ret` popped it, so rsp is the frame. A wrong rsp is the
+    // program's own fault and gains it nothing: every field read from there is
+    // user memory it can write anyway, and is validated as such below.
+    const u64 frame_va = sigreturn_rsp;
+    if ((frame_va & (alignof(LinuxSignalFrame) - 1)) != 0 || !LinuxIsCanonicalUserVa(frame_va))
         return false;
-    }
 
     LinuxSignalFrame stage{};
     if (!::duetos::mm::CopyFromUser(&stage, reinterpret_cast<const void*>(frame_va), sizeof(stage)))
@@ -1024,12 +958,6 @@ void LinuxSignalResetForExec(core::Process* p)
     }
     ::duetos::sched::SchedLinuxSigSavedActiveStore(self, false);
     ::duetos::sched::SchedLinuxSigSavedBlockedStore(self, 0);
-    p->linux_signal_frame_depth = 0;
-    for (u64 i = 0; i < core::Process::kLinuxSignalFrameDepth; ++i)
-    {
-        p->linux_signal_frame_va[i] = 0;
-        p->linux_signal_frame_tid[i] = 0;
-    }
     LinuxAltStackClearProcess(&g_altstack_table, p->pid);
     ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, flags);
     // setpgid(2) on this process by its parent now fails with EACCES.

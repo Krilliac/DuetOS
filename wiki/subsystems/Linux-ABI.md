@@ -286,8 +286,13 @@ Host tests: `test_linux_vm_range_walks`, `test_linux_shared_pages`,
   (`FinalizeCurrentCancellation`) zeroes the word, wakes one futex waiter and
   drops the thread's `sigaltstack` row (`LinuxOnThreadExitClearTid`), so a
   killed thread can be joined. The last thread of a process writes nothing.
+- *Signal frames.* `rt_sigreturn` finds its frame from the user stack pointer.
+  The kernel keeps no list of live frames, so a handler may leave with
+  `siglongjmp`, fork, or nest without a limit. The frame must be 16-byte
+  aligned user memory with the frame magic, and its register, flag and FPU
+  values are validated; otherwise the process is killed.
 
-Host test: `test_linux_clear_tid_per_task`.
+Host tests: `test_linux_clear_tid_per_task`, `test_linux_signal_frame_from_rsp`.
 
 ## vDSO
 

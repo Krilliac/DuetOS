@@ -19125,3 +19125,15 @@ Rejected:
 - A periodic sweep: until it runs, `pipe()` and `socket()` fail for everyone.
 - Relying on the nesting limit to bound the release stack: a chain can also be
   built from its tail, where every single send looks shallow.
+
+## 2026-12-21 - rt_sigreturn finds its frame from the user stack pointer
+
+`LinuxSignalRestoreFrame` reads the frame at the user `rsp`, as Linux does, and
+the per-process list of live signal frames is gone. What protects the kernel is
+the validation of the frame's contents, not who wrote it: a program can only
+load registers it could have set itself.
+
+Rejected:
+- A longer list, or dropping rows below the current stack pointer: handlers can
+  run on several stacks, so no rule can tell a live frame from a dead one.
+- Copying the list at fork: it repairs one symptom and keeps the limit.
