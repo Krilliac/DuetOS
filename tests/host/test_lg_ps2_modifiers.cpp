@@ -111,6 +111,11 @@ void InitKeymap()
 
 } // namespace
 
+void KeyboardInjectEvent(const KeyEvent& ev)
+{
+    g_inject.push_back(ev);
+}
+
 // The blocking raw-byte source. A test that runs the script dry would block
 // forever in the kernel; here it is a test bug.
 u8 Ps2KeyboardRead()
