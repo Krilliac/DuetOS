@@ -4199,15 +4199,28 @@ __declspec(dllexport) BOOL CreateDirectoryExW(const wchar_t16* lpTemplateDirecto
 __declspec(dllexport) BOOL PeekNamedPipe(HANDLE hNamedPipe, void* lpBuffer, DWORD nBufferSize, DWORD* lpBytesRead,
                                          DWORD* lpTotalBytesAvail, DWORD* lpBytesLeftThisMessage)
 {
-    (void)hNamedPipe;
-    (void)lpBuffer;
-    (void)nBufferSize;
+    unsigned int state[4] = {0u, 0u, 0u, 0u};
+    if (kernel32_pipe_state(hNamedPipe, lpBuffer, nBufferSize, state) != 0 || state[0] != 3u)
+    {
+        SetLastError(6 /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    if ((state[1] & 1u) != 0u)
+    {
+        SetLastError(5 /* ERROR_ACCESS_DENIED: the write end */);
+        return 0;
+    }
+    if (state[2] == 0u && (state[1] & 2u) != 0u)
+    {
+        SetLastError(109 /* ERROR_BROKEN_PIPE */);
+        return 0;
+    }
     if (lpBytesRead != (DWORD*)0)
-        *lpBytesRead = 0u;
+        *lpBytesRead = state[3];
     if (lpTotalBytesAvail != (DWORD*)0)
-        *lpTotalBytesAvail = 0u;
+        *lpTotalBytesAvail = state[2];
     if (lpBytesLeftThisMessage != (DWORD*)0)
-        *lpBytesLeftThisMessage = 0u;
+        *lpBytesLeftThisMessage = 0u; /* byte pipes have no messages */
     return 1;
 }
 

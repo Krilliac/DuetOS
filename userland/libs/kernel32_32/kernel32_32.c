@@ -556,9 +556,11 @@ __declspec(dllexport) DWORD __stdcall GetFileType(HANDLE hFile)
     const unsigned h = (unsigned)(unsigned long)hFile;
     if (h == 0xFFFFFFF5u || h == 0xFFFFFFF4u || h == 0xFFFFFFF6u)
         return 0x2; /* FILE_TYPE_CHAR */
-    if (Duet32IsFileHandle(hFile))
-        return 0x1; /* FILE_TYPE_DISK */
-    return 0x0;     /* FILE_TYPE_UNKNOWN */
+    unsigned state[4];
+    if (Duet32IsFileHandle(hFile) && Duet32PipeState(h, (void*)0, 0u, state) == 0)
+        return state[0];
+    SetLastError(6 /* ERROR_INVALID_HANDLE */);
+    return 0x0; /* FILE_TYPE_UNKNOWN */
 }
 
 /* Critical sections, SRW locks, mutexes/events/semaphores, waits and

@@ -305,6 +305,46 @@ void Duet32OverlappedPostFile(unsigned h, void* ov, unsigned bytes)
                         bytes, 0u /* STATUS_SUCCESS */);
 }
 
+/* What the kernel says about a file handle: SYS_WIN32_EXT_OP op 15, out =
+ * {FILE_TYPE_* (1 disk, 2 terminal, 3 pipe), flags (1 write end, 2 nobody on
+ * the other side), bytes in the pipe, bytes copied to buf}. The copied bytes
+ * stay in the pipe. 0 on success, negative for a dead handle. */
+#ifndef DUETOS_K32_32_FS_HOST_TEST
+int Duet32PipeState(unsigned h, void* buf, unsigned cap, unsigned out[4])
+{
+    return duet_syscall5(240 /* SYS_WIN32_EXT_OP */, 15u, h, (unsigned)(unsigned long)out, (unsigned)(unsigned long)buf,
+                         cap);
+}
+#endif
+
+__declspec(dllexport) BOOL __stdcall PeekNamedPipe(HANDLE hPipe, void* buf, DWORD sz, DWORD* read, DWORD* avail,
+                                                   DWORD* left)
+{
+    unsigned int state[4] = {0u, 0u, 0u, 0u};
+    if (Duet32PipeState((unsigned)(unsigned long)hPipe, buf, sz, state) != 0 || state[0] != 3u)
+    {
+        SetLastError(6 /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    if ((state[1] & 1u) != 0u)
+    {
+        SetLastError(5 /* ERROR_ACCESS_DENIED: the write end */);
+        return 0;
+    }
+    if (state[2] == 0u && (state[1] & 2u) != 0u)
+    {
+        SetLastError(109 /* ERROR_BROKEN_PIPE */);
+        return 0;
+    }
+    if (read)
+        *read = state[3];
+    if (avail)
+        *avail = state[2];
+    if (left)
+        *left = 0u; /* byte pipes have no messages */
+    return 1;
+}
+
 /*
  * ReadFile — kernel file handles go to SYS_FILE_READ, which advances
  * the per-handle cursor and returns the byte count (0 at EOF).

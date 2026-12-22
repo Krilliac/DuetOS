@@ -149,6 +149,20 @@ static long long k32_io_sys_file_truncate(long long h, long long sz)
                      : "memory");
     return trunc_rv;
 }
+
+/* kWin32ExtPipeState: see kernel32_internal.h. */
+long long kernel32_pipe_state(HANDLE h, void* buf, DWORD cap, unsigned int out[4])
+{
+    long long rv;
+    register long long r10_buf __asm__("r10") = (long long)(UINT_PTR)buf;
+    register long long r8_cap __asm__("r8") = (long long)cap;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)240) /* SYS_WIN32_EXT_OP */, "D"((long long)15), "S"((long long)(UINT_PTR)h),
+                       "d"((long long)(UINT_PTR)out), "r"(r10_buf), "r"(r8_cap)
+                     : "memory");
+    return rv;
+}
 #endif /* !DUETOS_K32_IO_HOST_TEST */
 
 static BOOL kernel32_is_live_file_handle(HANDLE handle)
@@ -4434,13 +4448,10 @@ __declspec(dllexport) DWORD GetFileType(HANDLE h)
         return 2; /* FILE_TYPE_CHAR */
     if (h == DUETOS_PIPE_RD || h == DUETOS_PIPE_WR)
         return 3; /* FILE_TYPE_PIPE */
-    if (kernel32_is_file_handle(h_raw))
-    {
-        /* Query inherited/pipe/file handle via SYS_FILE_FSTAT (24): files succeed, pipes fail -> check tag/type */
-        if (kernel32_is_live_file_handle(h))
-            return 1; /* FILE_TYPE_DISK */
-        return 3;
-    }
+    unsigned int state[4];
+    if (kernel32_is_file_handle(h_raw) && kernel32_pipe_state(h, (void*)0, 0u, state) == 0)
+        return state[0];
+    SetLastError(ERROR_INVALID_HANDLE);
     return 0; /* FILE_TYPE_UNKNOWN */
 }
 

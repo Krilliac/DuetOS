@@ -2543,21 +2543,6 @@ __declspec(dllexport) HANDLE __stdcall OpenMutexA(DWORD desired, BOOL inherit, c
     return OpenMutexW(desired, inherit, w);
 }
 
-__declspec(dllexport) BOOL __stdcall PeekNamedPipe(HANDLE hPipe, void* buf, DWORD sz, DWORD* read, DWORD* avail,
-                                                   DWORD* left)
-{
-    (void)hPipe;
-    (void)buf;
-    (void)sz;
-    if (read)
-        *read = 0u;
-    if (avail)
-        *avail = 0u;
-    if (left)
-        *left = 0u;
-    return 1;
-}
-
 __declspec(dllexport) int __stdcall GetThreadPriority(HANDLE hThread)
 {
     (void)hThread;

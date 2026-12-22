@@ -759,7 +759,11 @@ syscall routing shows up immediately.
   rejected (sub-GAP — needs two pool slots). `ConnectNamedPipe`
   is a synchronous no-op that succeeds (no overlapped wait —
   sub-GAP). `PIPE_TYPE_MESSAGE` accepted but reads behave as
-  `PIPE_TYPE_BYTE` (no message framing — sub-GAP).
+  `PIPE_TYPE_BYTE` (no message framing — sub-GAP). `PeekNamedPipe` and
+  `GetFileType` ask the kernel (`SYS_WIN32_EXT_OP` op 15), in the PE32 DLL as
+  well. A pipe whose other side has gone reports `ERROR_BROKEN_PIPE`.
+  `WaitNamedPipe` looks the name up without connecting, and
+  `DisconnectNamedPipe` drops unread data and waits for the next client.
 - Job objects are a bounded v0 implementation. Unnamed
   `CreateJobObjectW`, `AssignProcessToJobObject`, `IsProcessInJob`,
   `TerminateJobObject`, `QueryInformationJobObject`, and Job
@@ -4110,8 +4114,7 @@ implementations:
   same cap-gated syscalls the 64-bit `kernel32_io.c` uses;
   `WriteFile` routes opaque kernel file handles (low tag 0x100..0x10F,
   generation bits 12..30) to
-  SYS_FILE_WRITE (43) and `GetFileType` reports FILE_TYPE_DISK for
-  them. `CreateFile*` honours `dwCreationDisposition` against the
+  SYS_FILE_WRITE (43) and `GetFileType` asks the kernel what they are. `CreateFile*` honours `dwCreationDisposition` against the
   two primitives the kernel provides, which is more than the 64-bit
   `CreateFileW` does today (it ignores the disposition and always
   opens). Same slice fixed `CloseHandle`, which dispatched syscall

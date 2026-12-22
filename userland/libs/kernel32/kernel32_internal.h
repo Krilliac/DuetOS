@@ -104,6 +104,11 @@ __declspec(dllexport) BOOL VirtualFree(void* lpAddress, SIZE_T dwSize, DWORD dwF
 __declspec(dllexport) BOOL VirtualProtect(void* lpAddress, SIZE_T dwSize, DWORD flNewProtect, DWORD* lpflOldProtect);
 
 /* Internal path helpers shared across kernel32 TUs (implemented in kernel32_fs.c). */
+/* What the kernel says about a file handle (kernel32_io.c). out = {FILE_TYPE_*
+ * (1 disk, 2 terminal, 3 pipe), flags (1 write end, 2 nobody on the other
+ * side), bytes in the pipe, bytes copied to buf}. The copied bytes stay in the
+ * pipe. 0 on success, negative for a dead handle. */
+long long kernel32_pipe_state(HANDLE h, void* buf, DWORD cap, unsigned int out[4]);
 int kernel32_path_has_dotdot(const char* s);
 int kernel32_make_disk0_fallback(const char* path, int path_len, char* out, int out_cap);
 int kernel32_collapse_dot_segments(char* path);
