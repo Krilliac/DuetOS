@@ -234,7 +234,10 @@ aperture at the new geometry, with PAT write-combining re-enabled.
   driver-domain restart in progress), which is retried on the next call
   instead of disabling modeset for the whole boot.
 - A refused mode write or a failed re-bind puts the controller back on
-  the previous mode (`kRecoveredPrior`).
+  the previous mode (`kRecoveredPrior`). If that fails as well the result
+  is `kFailedFrameLost` (all backends): the device was touched and the
+  picture is gone, so the caller owes a frame. Plain `kFailed` means
+  nothing was touched.
 - The header is device-free (templates over a small backend), so
   `tests/host/test_modeset_bochs.cpp` runs the real probe, refusals,
   apply sequence and both rollbacks against a fake controller.
@@ -368,7 +371,9 @@ disk must not keep an unreadable mode on screen.
 - **A switch leaves a black surface.** The Bochs mode set lets the
   adapter clear the video memory (`NOCLEARMEM` is left out of that one
   enable write; DPMS and the capability query keep it), so the old frame
-  never stands at the new pitch. Other backends have no such clear:
+  never stands at the new pitch. The moment before, with the controller
+  off, is black as well (see [DPMS](#dpms-display-power-management)).
+  Other backends have no such clear:
   `DesktopSetResolution` fills and presents black before it
   returns; Settings notes that it owes a frame, and the mouse reader asks
   for it at the end of the packet that applied (a mouse packet composes
@@ -385,7 +390,10 @@ disk must not keep an unreadable mode on screen.
   fills: a 1 px outline, 2 px under the pointer. A pointer that rests on
   the line while the layout or the scroll offset moves is hit-tested
   again (`RehitModeHover`), so the highlight never claims a click that
-  would land elsewhere.
+  would land elsewhere. `Draw` compares the scroll offset with the one it
+  drew last: a wheel packet composes before the panel sees the pointer.
+  A muted ink that does not reach 4.5:1 (the key on Amber) becomes the
+  ink of the text beside it, never a stronger one.
 - **The return says why.** The toast of the automatic return is a
   warning and stays three times the default; on the bitmap-font themes a
   toast keeps the theme's ink only where it reaches 4.5:1 on its panel
@@ -1131,7 +1139,14 @@ today (the third, VMware SVGA II, is described
 - **Bochs VBE** — `VbeSetEnabled(bool)` toggles the `ENABLE.ENABLED`
   bit via the legacy port pair (0x1CE / 0x1CF). Other ENABLE flags
   (LFB aperture, NO_CLEAR_MEM, 8BIT_DAC) are preserved across the
-  toggle so the framebuffer survives the blank.
+  toggle so the framebuffer survives the blank. A controller that is off
+  does not stop the scanout: the adapter falls back to its legacy VGA
+  decode of the same memory, one byte a pixel, which showed the desktop
+  as coloured stripes for as long as the display was "off". The 256-entry
+  palette of that decode is set to black before `ENABLE` goes to 0, in
+  `VbeSetMode` too; a 32-bpp mode never reads it. `VbeQuery`, which every
+  transition asks first, leaves a live controller on
+  (`tests/host/test_bochs_vbe_clear.cpp`).
 - **virtio-gpu** — `VirtioGpuSetScanoutEnabled(bool)` issues
   `SET_SCANOUT(scanout=0, resource_id=0, rect)` to detach; per
   virtio-gpu 1.0 §5.7.6.7.5 a zero `resource_id` makes the host
