@@ -11,6 +11,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <vector>
@@ -104,13 +105,22 @@ void* RunThread(void* arg)
 
 // Runs `body` on a kernel-sized stack of which `startDepth` bytes are in use,
 // and returns how many bytes stayed free above the guard page at the deepest
-// point. Negative: the kernel would have hit the guard page.
+// point. Negative: the kernel would have hit the guard page. The stack is
+// filled with a pattern first, so a frame that holds only zeros counts too;
+// one mapping serves every run, and only what a run used is filled again.
 i64 SpareBytes(u64 startDepth, const std::function<void()>& body)
 {
+    constexpr int kFill = 0xA5;
+    constexpr u64 kFillWord = 0xA5A5A5A5A5A5A5A5ULL;
     const u64 bytes = kSpill + kSlot;
-    void* map = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (map == MAP_FAILED)
-        std::abort();
+    static void* const map = []
+    {
+        void* p = mmap(nullptr, kSpill + kSlot, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED)
+            std::abort();
+        std::memset(p, kFill, kSpill + kSlot);
+        return p;
+    }();
     const u64 base = reinterpret_cast<uptr>(map);
     mm::kKernelStackArenaBase = base + kSpill;
 
@@ -124,9 +134,9 @@ i64 SpareBytes(u64 startDepth, const std::function<void()>& body)
 
     const u64* words = static_cast<const u64*>(map);
     u64 lowest = 0;
-    while (lowest < bytes / 8 && words[lowest] == 0)
+    while (lowest < bytes / 8 && words[lowest] == kFillWord)
         ++lowest;
-    munmap(map, bytes);
+    std::memset(static_cast<char*>(map) + lowest * 8, kFill, bytes - lowest * 8);
     return static_cast<i64>(lowest * 8) - static_cast<i64>(kSpill + kGuard);
 }
 

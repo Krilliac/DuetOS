@@ -12,9 +12,10 @@ WHY
     Debug builds.
 
     tests/host/test_web_js_native_stack.cpp measures the real stack use, built
-    with the same -O2. A new engine source that is missing from the kernel's
-    list would be measured optimised and shipped unoptimised; this check
-    catches that. The self-tests run on the boot stack only.
+    with the same -O2 and -fstack-protector-all. A new engine source that is
+    missing from the kernel's list would be measured optimised and shipped
+    unoptimised; this check catches that. The self-tests run on the boot stack
+    only.
 
 USAGE
     python3 tools/test/test-js-engine-stack-contract.py [--root DIR]
@@ -64,8 +65,9 @@ def main() -> int:
 
     host = code(root / "tests/host/CMakeLists.txt")
     options = re.search(r"target_compile_options\(\s*test_web_js_native_stack\s+PRIVATE([^)]*)\)", host)
-    if options is None or "-O2" not in options.group(1).split():
-        failures.append("tests/host/CMakeLists.txt: test_web_js_native_stack is not built with -O2")
+    for flag in ("-O2", "-fstack-protector-all"):
+        if options is None or flag not in options.group(1).split():
+            failures.append(f"tests/host/CMakeLists.txt: test_web_js_native_stack is not built with {flag}")
 
     for line in failures:
         print(f"FAIL: {line}")

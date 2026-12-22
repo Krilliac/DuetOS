@@ -12064,15 +12064,18 @@ add_host_test(dll_base_picker)
 
 # s-js-depth: the JS engine on a real 128 KiB kernel stack slot. The thread
 # stack is the thing measured, so AddressSanitizer, which moves locals off it
-# and pads the rest, stays out of these sources; -O2 is how the debug
-# kernel builds the engine (kernel/CMakeLists.txt), and release frames are smaller.
+# and pads the rest, stays out of these sources; -O2 and
+# -fstack-protector-all are how the debug kernel builds the engine
+# (kernel/CMakeLists.txt), and release frames are smaller. Another compiler
+# still lays out other frames: the kernel's own come from
+# tools/debug/native-recursion-report.py.
 if(UNIX)
     add_host_test(web_js_native_stack)
     target_include_directories(test_web_js_native_stack BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/kstack_shim")
     target_sources(test_web_js_native_stack PRIVATE ${DUETOS_HOST_WEB_JS_SOURCES})
     target_compile_options(
         test_web_js_native_stack
-        PRIVATE -O2 -fno-sanitize=address,thread -Wno-conversion -Wno-sign-conversion
+        PRIVATE -O2 -fstack-protector-all -fno-sanitize=address,thread -Wno-conversion -Wno-sign-conversion
     )
     target_link_libraries(test_web_js_native_stack PRIVATE Threads::Threads)
 endif()

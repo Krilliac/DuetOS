@@ -79,7 +79,9 @@ The margin must cover everything that runs between one check and the next:
   and a flex container takes 13 KiB, more than the margins leave.
 
 `tests/host/test_web_js_native_stack.cpp` runs the engine on a real 128 KiB
-stack slot, starting at every depth, and fails when a run passes the end.
+stack slot, starting at every depth, and fails when a run passes the end. It
+uses the debug kernel's `-O2 -fstack-protector-all`, but the host compiler's
+frames differ from the kernel's, so its spare bytes are no kernel figure.
 `tools/debug/native-recursion-report.py` lists the call cycles without a check
 and the measured frame sizes of a build.
 
