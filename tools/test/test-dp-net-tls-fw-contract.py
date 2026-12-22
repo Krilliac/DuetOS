@@ -196,6 +196,10 @@ class DpNetTlsFwContractTests(unittest.TestCase):
         self.assertRegex(function_body(linux, "DoSocketpair"), r"SocketPairUnix\([^;]*p->pid\b")
         for source in (native, code_only(linux)):
             self.assertNotRegex(source, r"\bSocketAlloc\(")
+        # The process's own cap is EMFILE to a Linux caller; ENFILE says the
+        # system table is full.
+        for name in ("DoSocket", "DoSocketpair"):
+            self.assertRegex(function_body(linux, name), r"kSocketAllocOwnerLimit\s*\?\s*kEMFILE\s*:\s*kENFILE")
 
 
 if __name__ == "__main__":
