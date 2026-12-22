@@ -19420,3 +19420,15 @@ Rejected:
 - `_CRS` before `_BBN` (the Linux order). The v0 interpreter has no `CreateWordField`, so a `_CRS` method that patches its template would report the unpatched range, usually bus 0. `_CRS` is read when `_BBN` is absent, unreadable or 0.
 - Treating a full namespace table as "root buses unknown" on a machine with one host bridge. Real firmware often declares more than 512 objects, and conventional slots on single-root boards would stop working under `iommu=strict`.
 - Root buses from the ECAM sweep (buses no bridge claims). A forged claim removes its victim from exactly that list.
+
+### TCP: 64-bit connection ids, own destination only, ACK checked before any state (2026-12-21, s-tcp-peer)
+
+- **`TcbId` is 64 bits, 48 of them generation.** The remote side decides how often a slot is reused, so the id must not come round while the machine runs.
+- **The destination address is checked in `tcp::OnSegment`**, against the interface snapshot that is also used for the lookup.
+- **An unacceptable ACK (RFC 5961 5) ends processing** before the peer MAC, `ts_recent`, keep-alive state, data or FIN. Replies are limited per connection. This extends entry 069, which gated on the sequence number only.
+
+Rejected:
+- Using the 23 spare bits of a 32-bit id: about four million short connections wrap it, which a fast link reaches in seconds to minutes.
+- Holding a slot until its last reference is gone: a program that ignores a dead socket would then keep a slot of the shared table.
+- One reply limit for the whole machine: its use can be measured from outside and reveals other connections.
+- Checking the destination before the firewall: the verdict would not change, and the check would be away from the address the lookup uses.

@@ -109,11 +109,13 @@ const char* StateName(State s);
 
 // -------------------------------------------------------------------
 // TcbId — a stable handle into the table. Packs (index | generation)
-// so a stale handle can't accidentally resurrect a freed slot.
+// so a stale handle can't accidentally resurrect a freed slot. A remote
+// peer decides how often a slot is reused, so the generation has 48 bits:
+// it does not come round while the machine runs.
 // 0 is reserved for "no TCB".
 // -------------------------------------------------------------------
 
-using TcbId = u32;
+using TcbId = u64;
 inline constexpr TcbId kInvalidTcbId = 0;
 
 // -------------------------------------------------------------------
@@ -306,10 +308,14 @@ bool SetKeepAlive(TcbId id, bool on);
 // IPv4 recv path threads it through so AccECN and classic ECN
 // connections observe every ECN marking. Callers without an ECN-capable
 // network layer leave the default (0 = Not-ECT).
+//
+// `dst_ip` is the destination in the IPv4 header. A segment for any other
+// address than the interface's own (another host, broadcast, multicast, or
+// an interface without an address) is dropped without an answer.
 // -------------------------------------------------------------------
 
-void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len,
-               u8 ip_ecn = 0);
+void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip, Ipv4Address dst_ip, const u8* tcp,
+               u64 tcp_len, u8 ip_ecn = 0);
 
 /// IPv6 TCP RX hook. Called from `Ipv6HandleIncoming` in `net/ipv6.cpp` after
 /// RFC 8200 fixed/extension header parsing, pseudo-header checksum validation,
