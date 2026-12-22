@@ -288,7 +288,8 @@ sealed `SourceImage`/`LoadPlan` KObject kinds in `duet_kobject_type` for
 A parked service costs no timer wake-ups and no engine storage: it frees the
 self-check engine with `duet_vm_free` and calls `duet_park_forever`, an
 infinite `SYS_WAIT_MULTI` on the current-process pseudo-handle. That wait is
-cancellable, so `svc stop` still ends the process.
+cancellable, so `kill <tid>` ends a parked service (`ps` and Task Manager list
+it). `svc stop` does not manage boot services: they are not in its manifest.
 
 ### Start order is not serving
 

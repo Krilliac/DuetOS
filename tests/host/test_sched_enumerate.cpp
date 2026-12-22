@@ -74,6 +74,8 @@ Task* g_sleep_head = nullptr;
 Task* g_zombies = nullptr;
 Task* g_all_tasks_head = nullptr;
 Task* g_current = nullptr;
+// The run, sleep and zombie lists are modelled too: a walk of them alone
+// compiles here and fails on the tasks that are on none.
 
 struct Seen
 {

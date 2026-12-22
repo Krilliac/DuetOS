@@ -1189,12 +1189,10 @@ struct SchedTaskInfo
     u32 mapped_pages;
 };
 
-/// Enumerate every known task — runqueues (Normal + Idle),
-/// sleep queue, zombie list, and the currently-running task.
-/// `cb` is invoked once per task with a snapshot; safe to call
-/// Console* / printf-equivalents from inside the callback.
-/// Internally brackets the walk with CLI to protect against
-/// the timer tick mutating the lists mid-visit.
+/// Enumerate every task in the registry, the currently-running one
+/// first. `cb` is invoked once per task with a snapshot. It runs
+/// under g_sched_lock, so it must copy and return: no blocking, no
+/// re-entry into the scheduler.
 using SchedEnumCb = void (*)(const SchedTaskInfo& info, void* cookie);
 void SchedEnumerate(SchedEnumCb cb, void* cookie);
 

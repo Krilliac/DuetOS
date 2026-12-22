@@ -19225,3 +19225,10 @@ Rejected:
   later real hang of the same thread would go unreported.
 - Skipping every user-mode wait: an event, semaphore or mutex that nobody
   signals is the deadlock the detector is there to name.
+
+Such a wait puts the task on no run, sleep or zombie list, so `SchedEnumerate`
+now walks the task registry instead of those lists. Ruled out: listing from the
+lists plus a second pass for untimed waits, which still misses tasks running on
+another CPU and needs another pass for each new list. (This also outdates the
+reason given in the w2r channel-binding entry, "`SchedEnumerate` misses Blocked
+tasks"; its ledger decision stands.)
