@@ -32,7 +32,7 @@ static const struct NtPathCase kNtPaths[] = {
     {"\\BaseNamedObjects\\Dir\\One", 0, 0xC000003Au},
     {"\\", 0, 0xC000003Au},
     /* kernel32 passes U+00FC as the byte 0xFC. */
-    {"\\BaseNamedObjects\\Gr\xFC" "n", "Gr\xFC" "n", 0u},
+    {"\\BaseNamedObjects\\Gr\xFC", "Gr\xFC", 0u},
 };
 
 /* The path as UTF-16 without a terminator; returns its length in characters. */
