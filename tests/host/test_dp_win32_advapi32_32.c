@@ -7,6 +7,7 @@
 #define DUETOS_ADVAPI32_32_REG_HOST_TEST 1
 
 static int g_set_calls = 0;
+static int g_reg3_calls = 0; /* delete-value and delete-key requests */
 static unsigned g_last_type = 0;
 static unsigned g_last_cb = 0;
 static char g_last_name[256];
@@ -35,8 +36,8 @@ static int duet_syscall2(unsigned nr, unsigned long long a1, unsigned long long 
 
 static int duet_syscall3(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3)
 {
-    (void)nr;
-    (void)a1;
+    if (nr == 130u && (a1 == 5u || a1 == 11u))
+        ++g_reg3_calls;
     (void)a2;
     (void)a3;
     return 0;
@@ -102,6 +103,7 @@ static int duet_syscall6(unsigned nr, unsigned long long op, unsigned long long 
 static void reset_mock(void)
 {
     g_set_calls = 0;
+    g_reg3_calls = 0;
     g_last_type = 0;
     g_last_cb = 0;
     g_last_name[0] = '\0';
@@ -159,8 +161,35 @@ static void test_reg_set_value_w_validation(void)
     W2A_EXPECT(g_last_cb == 3u && memcmp(g_last_data, "Hi\0", 3u) == 0);
 }
 
+/* Delete and lookup must not act on a shortened or masked name. */
+static void test_reg_wide_names_never_alias(void)
+{
+    static const wchar_t16 kBad[] = {0x0141u, 'p', 'p', 0};
+    wchar_t16 longName[71];
+    for (int i = 0; i < 70; ++i)
+        longName[i] = (wchar_t16)'n';
+    longName[70] = 0;
+
+    /* Cut at 63 characters this would delete the value named by the prefix. */
+    reset_mock();
+    W2A_EXPECT(RegDeleteValueW((HKEY)0x80000001u, longName) == 2);
+    W2A_EXPECT(RegDeleteValueW((HKEY)0x80000001u, kBad) == 2);
+    W2A_EXPECT(RegDeleteKeyW((HKEY)0x80000001u, kBad) == (LONG)ERROR_INVALID_PARAMETER);
+    W2A_EXPECT(g_reg3_calls == 0);
+
+    HKEY out = (HKEY)0x55;
+    DWORD type = 0;
+    DWORD cb = 0;
+    W2A_EXPECT(RegOpenKeyExW((HKEY)0x80000001u, kBad, 0, 0, &out) == 2);
+    W2A_EXPECT(out == (HKEY)0);
+    W2A_EXPECT(RegQueryValueExW((HKEY)0x80000001u, longName, 0, &type, 0, &cb) == 2);
+    W2A_EXPECT(RegGetValueW((HKEY)0x80000001u, kBad, longName, 0xFFFFu, &type, 0, &cb) == 2);
+    W2A_EXPECT(RegCreateKeyExW((HKEY)0x80000001u, kBad, 0, 0, 0, 0, 0, &out, 0) == (LONG)ERROR_INVALID_PARAMETER);
+}
+
 int main(void)
 {
+    test_reg_wide_names_never_alias();
     test_reg_set_value_w_validation();
     return w2a_finish("dp_win32_advapi32_32");
 }
