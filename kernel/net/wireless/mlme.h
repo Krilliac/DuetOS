@@ -102,7 +102,7 @@ inline constexpr u32 kMlmeAssocComebackMaxCount = 3u;
 
 struct MlmeConnectRequest
 {
-    char ssid[kSsidMaxBytes + 1];
+    char ssid[kSsidMaxBytes + 1]; // `ssid_len` octets of any value, as in the beacon
     u8 ssid_len;
     char passphrase[64];     // PSK / SAE passphrase; empty = open
     u8 desired_bssid[6];     // all-zero = pick best from scan results; else only this access point is considered

@@ -30,20 +30,6 @@ bool OuiMatches(const u8* oui3, const u8* expect3)
     return oui3[0] == expect3[0] && oui3[1] == expect3[1] && oui3[2] == expect3[2];
 }
 
-void CopySanitizedSsid(char* dst, const u8* src, u8 len)
-{
-    u8 i = 0;
-    for (; i < len && i < kSsidMaxBytes; ++i)
-    {
-        const u8 c = src[i];
-        // Hidden / probe-only beacons sometimes carry NUL bytes;
-        // collapse anything outside printable ASCII to '?' so the
-        // value is safe to forward to a log / picker UI.
-        dst[i] = (c >= 0x20 && c < 0x7F) ? static_cast<char>(c) : '?';
-    }
-    dst[i] = '\0';
-}
-
 void DeriveSecurity(BeaconParsed* p)
 {
     if (!p->rsn_present && !p->wpa1_present)
@@ -286,8 +272,11 @@ const char* WirelessSecurityName(WirelessSecurity s)
         switch (id)
         {
         case kIeSsid:
-            CopySanitizedSsid(parsed->ssid, payload, len);
             parsed->ssid_length = (len < kSsidMaxBytes) ? len : kSsidMaxBytes;
+            for (u32 i = 0; i < parsed->ssid_length; ++i)
+                parsed->ssid[i] = static_cast<char>(payload[i]);
+            parsed->ssid[parsed->ssid_length] = '\0';
+            SsidToDisplay(parsed->ssid, parsed->ssid_length, parsed->ssid_display);
             parsed->hidden_ssid = (len == 0);
             break;
         case kIeSupportedRates:
@@ -333,7 +322,7 @@ const char* WirelessSecurityName(WirelessSecurity s)
 void BeaconLog(const BeaconParsed& parsed)
 {
     arch::SerialWrite("[80211] beacon ssid=\"");
-    arch::SerialWrite(parsed.hidden_ssid ? "<hidden>" : parsed.ssid);
+    arch::SerialWrite(parsed.hidden_ssid ? "<hidden>" : parsed.ssid_display);
     arch::SerialWrite("\" channel=");
     arch::SerialWriteHex(parsed.channel);
     arch::SerialWrite(" sec=");

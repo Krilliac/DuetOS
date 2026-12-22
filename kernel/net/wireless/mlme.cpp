@@ -1438,9 +1438,11 @@ void ReportNoBss(const WirelessDevice& wdev, const MlmeConnectRequest& req, cons
             tag = "connect-sae-downgrade";
         }
     }
-    KLOG_WARN_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme", message, "ssid", req.ssid);
+    char shown[kSsidMaxBytes + 1];
+    SsidToDisplay(req.ssid, req.ssid_len, shown);
+    KLOG_WARN_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme", message, "ssid", shown);
     diag::RecordErr(diag::Layer::Mlme, tag, static_cast<u32>(BssError(c)), req.ssid_len, c.refused.rsn_capabilities,
-                    c.refused.rsn_akm_count, req.ssid);
+                    c.refused.rsn_akm_count, shown);
 }
 
 } // namespace
@@ -1463,8 +1465,10 @@ void ReportNoBss(const WirelessDevice& wdev, const MlmeConnectRequest& req, cons
         diag::RecordErr(diag::Layer::Mlme, "mlme-timer-unavailable",
                         static_cast<u32>(::duetos::core::ErrorCode::BadState), 0, 0, wdev->wdev_id);
     }
-    KLOG_INFO_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme", "connect starting", "ssid", req.ssid);
-    diag::RecordOk(diag::Layer::Mlme, "connect-start", req.ssid_len, req.desired_channel, wdev->wdev_id, req.ssid);
+    char shown_ssid[kSsidMaxBytes + 1];
+    SsidToDisplay(req.ssid, req.ssid_len, shown_ssid);
+    KLOG_INFO_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme", "connect starting", "ssid", shown_ssid);
+    diag::RecordOk(diag::Layer::Mlme, "connect-start", req.ssid_len, req.desired_channel, wdev->wdev_id, shown_ssid);
 
     const bool want_psk = req.passphrase[0] != '\0';
     if (req.require_wpa3 && !want_psk)
@@ -1496,7 +1500,7 @@ void ReportNoBss(const WirelessDevice& wdev, const MlmeConnectRequest& req, cons
         CopyBytes(wdev->bss_rsnxe, target->rsnxe_raw, target->rsnxe_raw_len);
         wdev->bss_rsnxe_len = target->rsnxe_raw_len;
         diag::RecordOk(diag::Layer::Mlme, "connect-akm", static_cast<u64>(rsn_akm), target->rsn_capabilities,
-                       wdev->wdev_id, req.ssid);
+                       wdev->wdev_id, shown_ssid);
     }
 
     // WPA3-SAE live path: Commit -> Confirm -> AssocReq (SAE RSN IE) -> AES-128-CMAC 4-way.
@@ -1666,7 +1670,7 @@ void ReportNoBss(const WirelessDevice& wdev, const MlmeConnectRequest& req, cons
         wdev->connected_channel = target->channel;
         wdev->active_akm = EapolAkmSuite::None;
         KLOG_INFO_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme", "open network — connected", "ssid",
-                     req.ssid);
+                     shown_ssid);
     }
     diag::RecordOk(diag::Layer::Mlme, "connect-handoff", 0, 0, wdev->wdev_id);
     return ::duetos::core::Result<void>{};

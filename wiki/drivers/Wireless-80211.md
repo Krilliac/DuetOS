@@ -92,6 +92,10 @@ Per-device state:
 - Up to 32 scan results. A full table gives up its weakest entry (the oldest
   of equally weak ones) for a stronger one; entries with the SSID named in
   `WirelessScanRequest::ssid_filter` are kept before all others.
+- An SSID is 0-32 arbitrary octets. `BeaconParsed::ssid` keeps them as sent
+  and is what matching, the PMK, SAE and the association request use;
+  `ssid_display` replaces everything outside printable ASCII with `?` and is
+  for logs and menus only.
 - A scan lasts until the driver calls `WirelessDeliverScanComplete` or the
   caller's timeout passes; the first beacon does not end it.
 - Up to 8 cipher suites + 8 AKM suites per BSS

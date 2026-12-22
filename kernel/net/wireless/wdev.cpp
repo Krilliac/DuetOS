@@ -356,15 +356,15 @@ void WirelessWipeSecurityState(WirelessDevice* wdev, bool preserve_failure_diag)
     switch (stored)
     {
     case ScanStore::Updated:
-        diag::RecordOk(diag::Layer::Rx, "beacon-dup", parsed.channel, index, wdev->wdev_id, parsed.ssid);
+        diag::RecordOk(diag::Layer::Rx, "beacon-dup", parsed.channel, index, wdev->wdev_id, parsed.ssid_display);
         break;
     case ScanStore::Added:
         KLOG_TRACE_AV(::duetos::core::LogArea::Wireless, "net/wireless/wdev", "scan-result added; channel",
                       static_cast<u64>(parsed.channel));
-        diag::RecordOk(diag::Layer::Rx, "beacon-new", parsed.channel, index, wdev->wdev_id, parsed.ssid);
+        diag::RecordOk(diag::Layer::Rx, "beacon-new", parsed.channel, index, wdev->wdev_id, parsed.ssid_display);
         break;
     case ScanStore::Replaced:
-        diag::RecordOk(diag::Layer::Rx, "beacon-replace", parsed.channel, index, wdev->wdev_id, parsed.ssid);
+        diag::RecordOk(diag::Layer::Rx, "beacon-replace", parsed.channel, index, wdev->wdev_id, parsed.ssid_display);
         break;
     case ScanStore::Dropped:
         KLOG_ONCE_WARN("net/wireless/wdev", "scan-result table full; dropping the weakest beacons");
