@@ -56,6 +56,8 @@ inline constexpr u32 kRxFrameError = 1u << 21;
 // Register map (Linux r8169_main.c / Realtek r8125/r8126 ABI).
 inline constexpr u32 kRegMac0 = 0x00;
 inline constexpr u32 kRegMac4 = 0x04;
+inline constexpr u32 kRegMar0 = 0x08; // multicast hash, low half
+inline constexpr u32 kRegMar4 = 0x0C; // multicast hash, high half
 inline constexpr u32 kRegTxDescLow = 0x20;
 inline constexpr u32 kRegTxDescHigh = 0x24;
 inline constexpr u32 kRegChipCmd = 0x37;
@@ -70,6 +72,26 @@ inline constexpr u32 kRegRxMaxSize = 0xDA;
 inline constexpr u32 kRegCpCmd = 0xE0;
 inline constexpr u32 kRegRxDescLow = 0xE4;
 inline constexpr u32 kRegRxDescHigh = 0xE8;
+
+// Offset 0x90 is a 16-bit register on this family, one bit per transmit queue.
+// The 0x40 of the older chips' 8-bit TxPoll register starts nothing here.
+inline constexpr u16 kTxDoorbellQueue0 = 1u << 0;
+
+// RxConfig: which frames to accept.
+inline constexpr u32 kRxAcceptPhysical = 1u << 1;
+inline constexpr u32 kRxAcceptMulticast = 1u << 2;
+inline constexpr u32 kRxAcceptBroadcast = 1u << 3;
+// RxConfig: how the chip moves them (Linux v6.12 rtl_init_rxcfg).
+inline constexpr u32 kRxDmaBurstUnlimited = 7u << 8;
+inline constexpr u32 kRxPauseSlot = 1u << 11;
+inline constexpr u32 kRxFetchDefault = 8u << 27;
+// TxConfig: unlimited DMA burst, standard interframe gap (Linux v6.12
+// rtl_set_tx_config_registers).
+inline constexpr u32 kTxConfigValue = (7u << 8) | (3u << 24);
+
+// GAP: every multicast group is accepted, because the stack has no group
+// membership filter to program the hash from -- revisit with e1000's MPE.
+inline constexpr u32 kMulticastHashAcceptAll = 0xFFFFFFFFu;
 
 // IMR0_8125 / ISR0_8125 interrupt bits.
 inline constexpr u32 kIntrRxOk = 1u << 0;
@@ -203,6 +225,23 @@ constexpr const char* ChipRevisionName(ChipRevision rev)
         return "RTL8126A";
     default:
         return "RTL8125-unknown";
+    }
+}
+
+/// RxConfig for `revision`, accept bits included.
+constexpr u32 RxConfigFor(ChipRevision revision)
+{
+    constexpr u32 kBase =
+        kRxFetchDefault | kRxDmaBurstUnlimited | kRxAcceptBroadcast | kRxAcceptMulticast | kRxAcceptPhysical;
+    switch (revision)
+    {
+    case ChipRevision::Rtl8125B:
+    case ChipRevision::Rtl8126A:
+        return kBase | kRxPauseSlot;
+    default:
+        // Linux v6.12 leaves the pause slot off on the 8125A and does not know
+        // the 8125BP and 8125D, so nothing here vouches for the bit on those.
+        return kBase;
     }
 }
 

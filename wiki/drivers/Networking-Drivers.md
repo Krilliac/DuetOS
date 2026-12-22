@@ -64,6 +64,14 @@ means no DHCP claim. RTL8125A firmware/link-management behavior
 and live Node1 traffic remain silicon-only gates; the host contract test does
 not claim those gates.
 
+Sending rings the 16-bit doorbell at `0x90` with bit 0 (queue 0). Bring-up
+programs the DMA burst, descriptor fetch, interframe gap and multicast hash
+from `rtl8125_contract.h`, in the order and with the values of Linux v6.12
+`r8169_main.c`; for the revisions Linux does not list (8125BP, 8125D, unknown)
+the pause-slot bit stays off. Not done here, and possibly needed on real cards:
+Linux's MAC-OCP writes in `rtl_hw_start_8125`, among them the one that turns the
+newer transmit descriptor format off.
+
 Address policy remains outside the driver. RTL8125 publishes `0.0.0.0` like
 the other DHCP-capable adapters; `NetStackBindInterfaceOwned` may substitute a
 validated `net.static` configuration for the selected interface before the

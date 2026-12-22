@@ -22,9 +22,6 @@ using namespace rtl8125::contract;
 constexpr u8 kCmdReset = 0x10;
 constexpr u8 kCmdRxEnable = 0x08;
 constexpr u8 kCmdTxEnable = 0x04;
-constexpr u32 kRxAcceptBroadcast = 1u << 3;
-constexpr u32 kRxAcceptMulticast = 1u << 2;
-constexpr u32 kRxAcceptPhysical = 1u << 1;
 
 bool SameAddress(const pci::DeviceAddress& left, const pci::DeviceAddress& right)
 {
@@ -391,7 +388,7 @@ bool StackTx(void* opaque, u32 iface, const void* frame, u64 len)
                 mm::DmaSyncForDevice(c->tx_ring_dma, desc_offset, sizeof(d.options1));
                 c->tx_cursor = (slot + 1) % kRingSlots;
                 ++c->tx_in_flight;
-                Write8(*c, kRegTxPoll8125, 0x40);
+                Write16(*c, kRegTxPoll8125, kTxDoorbellQueue0);
                 sent = true;
             }
         }
@@ -563,7 +560,6 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
     Write32(g_context, kRegRxDescLow, static_cast<u32>(g_context.rx_ring_dma.phys));
     Write32(g_context, kRegRxDescHigh, static_cast<u32>(g_context.rx_ring_dma.phys >> 32));
     Write16(g_context, kRegRxMaxSize, static_cast<u16>(kBufferBytes));
-    Write32(g_context, kRegRxConfig, kRxAcceptBroadcast | kRxAcceptMulticast | kRxAcceptPhysical);
 
     ConfigureInterrupts(g_context);
 
@@ -600,13 +596,19 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
         return false;
     }
     g_context.dma_armed = true;
+    // Linux programs these after it enables both directions (rtl_hw_start).
+    // The multicast hash goes in before RxConfig starts to accept frames.
+    Write8(g_context, kRegChipCmd, kCmdRxEnable | kCmdTxEnable);
+    Write32(g_context, kRegTxConfig, kTxConfigValue);
+    Write32(g_context, kRegMar4, kMulticastHashAcceptAll);
+    Write32(g_context, kRegMar0, kMulticastHashAcceptAll);
+    Write32(g_context, kRegRxConfig, RxConfigFor(g_context.chip_rev));
     if (!DriverOperationGateOpen(&g_context.operations))
     {
         g_context.quarantined = true;
         (void)Rtl8125QuiesceAll();
         return false;
     }
-    Write8(g_context, kRegChipCmd, kCmdRxEnable | kCmdTxEnable);
     __atomic_store_n(&g_context.online, true, __ATOMIC_RELEASE);
     if (g_context.irq_mode == InterruptMode::Msix)
         Write32(g_context, kRegImr0_8125, kIntrMaskDefault);
