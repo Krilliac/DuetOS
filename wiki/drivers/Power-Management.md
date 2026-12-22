@@ -568,7 +568,7 @@ Today:
 | Driver | Status |
 |---|---|
 | serial (16550) | participant — `SerialInit` on resume |
-| PS/2 keyboard, PS/2 mouse | participants — `Ps2KeyboardResume` / `Ps2MouseResume` re-run the 8042 bring-up and re-route the IOAPIC pin |
+| PS/2 keyboard and mouse | one participant — `Ps2InputSuspend` keeps keyboard commands back, `Ps2InputResume` re-runs the 8042 bring-up (keyboard, then mouse) and re-routes both IOAPIC pins |
 | block storage (NVMe / AHCI) | participants — `NvmeSuspendPrepare`/`Resume` (with BAR0 restore if PCI reset cleared it) and `AhciSuspendPrepare`/`Resume`, zero-`MapMmio` re-init with busy-I/O refusal rollback |
 | NIC (e1000/e1000e, PCnet, virtio-net) | participant — `NetSuspendPrepare`/`Resume` zero-`MapMmio` ring/controller re-init. Any other online NIC, such as RTL8125, refuses the suspend |
 | xHCI (PCI 0C/03/30) | S3-only veto — no save / re-init of the command, event and transfer rings |

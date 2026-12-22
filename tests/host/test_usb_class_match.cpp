@@ -22,6 +22,7 @@
 #include "drivers/usb/xhci.h"
 #include "drivers/usb/xhci_internal.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/widget.h"
 #include "log/klog.h"
 #include "net/ipv4_parse.h"
 #include "net/removable_iface.h"
@@ -58,10 +59,14 @@ std::vector<std::string> g_toasts;
 u32 g_tasks = 0;
 u32 g_wakes = 0;
 bool g_refuse_task = false;
+bool g_compositor_held = false;
+u64 g_now = 0;         // the tick counter
+u64 g_probe_ticks = 0; // how long a probe takes
 
 UsbClassBindResult Probe(UsbClassDriver driver, u64 token)
 {
     g_probes.emplace_back(driver, token);
+    g_now += g_probe_ticks;
     const auto it = g_result.find(token);
     return it == g_result.end() ? UsbClassBindResult::Failed : it->second;
 }
@@ -150,8 +155,20 @@ using namespace internal;
 
 namespace duetos::drivers::video
 {
+void CompositorLock()
+{
+    EXPECT_FALSE(g_compositor_held);
+    g_compositor_held = true;
+}
+void CompositorUnlock()
+{
+    EXPECT_TRUE(g_compositor_held);
+    g_compositor_held = false;
+}
+// The toast text and its history are plain data under the compositor lock.
 void NotifyShow(const char* text)
 {
+    EXPECT_TRUE(g_compositor_held);
     g_toasts.emplace_back(text);
 }
 } // namespace duetos::drivers::video
@@ -314,9 +331,16 @@ void Plug(const std::vector<Dev>& devices)
     }
 }
 
+u64 Scan(u64 now)
+{
+    g_now = now;
+    return UsbClassBindTestScan(now);
+}
+
 void Reset()
 {
     UsbClassBindTestReset();
+    g_probe_ticks = 0;
     Plug({});
     g_result.clear();
     g_probes.clear();
@@ -333,19 +357,20 @@ void BindsOnlyTheMatchingDevice()
     Plug({{1, UsbClassDriver::None}, {2, UsbClassDriver::Rndis}, {3, UsbClassDriver::Bluetooth}});
     g_result = {{Tok(2), UsbClassBindResult::Bound}, {Tok(3), UsbClassBindResult::Bound}};
     const u64 due = 1000;
-    EXPECT_EQ(UsbClassBindTestScan(due), u64(0));
+    EXPECT_EQ(Scan(due), u64(0));
     const std::vector<std::pair<UsbClassDriver, u64>> want = {{UsbClassDriver::Rndis, Tok(2)},
                                                               {UsbClassDriver::Bluetooth, Tok(3)}};
     EXPECT_TRUE(g_probes == want);
     EXPECT_EQ(g_toasts.size(), size_t(2));
     EXPECT_TRUE(g_toasts[0] == "USB network adapter ready"); // no lease yet
+    EXPECT_FALSE(g_compositor_held);
     // Bound: later passes leave it alone.
-    EXPECT_EQ(UsbClassBindTestScan(due + 5000), u64(0));
+    EXPECT_EQ(Scan(due + 5000), u64(0));
     EXPECT_EQ(g_probes.size(), size_t(2));
     // Re-plugged: a new token starts over.
     Plug({{12, UsbClassDriver::Rndis}});
     g_result = {{Tok(12), UsbClassBindResult::Bound}};
-    (void)UsbClassBindTestScan(due + 6000);
+    (void)Scan(due + 6000);
     EXPECT_EQ(g_probes.size(), size_t(3));
 }
 
@@ -357,10 +382,10 @@ void EnumerationKeepsTheDeviceToItself()
     g_result = {{Tok(4), UsbClassBindResult::Bound}};
     Plug({{4, UsbClassDriver::Rndis, false}});
     for (u64 now = 0; now < 1'000'000; now += 1000)
-        EXPECT_EQ(UsbClassBindTestScan(now), u64(0));
+        EXPECT_EQ(Scan(now), u64(0));
     EXPECT_TRUE(g_probes.empty());
     Plug({{4, UsbClassDriver::Rndis}});
-    EXPECT_EQ(UsbClassBindTestScan(1'000'000), u64(0));
+    EXPECT_EQ(Scan(1'000'000), u64(0));
     EXPECT_EQ(g_probes.size(), size_t(1));
 }
 
@@ -373,7 +398,7 @@ void FailureBacksOffAndEnds()
     u32 passes = 0;
     for (; passes < 50; ++passes)
     {
-        const u64 next = UsbClassBindTestScan(now);
+        const u64 next = Scan(now);
         if (next == 0)
             break;
         EXPECT_TRUE(next > now);
@@ -385,18 +410,34 @@ void FailureBacksOffAndEnds()
     EXPECT_TRUE(g_toasts.empty());
 }
 
+// A probe waits for a device that does not answer, longer than the first
+// gaps. The gap starts when it is over, or the next pass follows at once.
+void TheGapStartsAfterTheAttempt()
+{
+    for (const UsbClassBindResult result : {UsbClassBindResult::Failed, UsbClassBindResult::Busy})
+    {
+        Reset();
+        Plug({{7, UsbClassDriver::CdcEcm}});
+        g_result = {{Tok(7), result}};
+        g_probe_ticks = 700;
+        const u64 next = Scan(100);
+        EXPECT_TRUE(next >= g_now + 100);
+        EXPECT_TRUE(next <= g_now + 500);
+    }
+}
+
 void SecondDeviceTakesOverWhenTheFirstLeaves()
 {
     Reset();
     Plug({{1, UsbClassDriver::Rndis}, {2, UsbClassDriver::Rndis}});
     g_result = {{Tok(1), UsbClassBindResult::Bound}, {Tok(2), UsbClassBindResult::Busy}};
-    u64 now = UsbClassBindTestScan(0);
+    u64 now = Scan(0);
     for (int i = 0; i < 20; ++i) // far more than the failure limit
-        now = UsbClassBindTestScan(now);
+        now = Scan(now);
     EXPECT_TRUE(now != 0);
     Plug({{2, UsbClassDriver::Rndis}});
     g_result[Tok(2)] = UsbClassBindResult::Bound;
-    EXPECT_EQ(UsbClassBindTestScan(now), u64(0));
+    EXPECT_EQ(Scan(now), u64(0));
     EXPECT_EQ(g_toasts.size(), size_t(2));
 }
 
@@ -409,7 +450,7 @@ void WaitsForSignIn()
     u64 now = 1000;
     const auto pass = [&now]
     {
-        const u64 next = UsbClassBindTestScan(now);
+        const u64 next = Scan(now);
         now = next != 0 ? next : now + 10000;
         return next;
     };
@@ -452,7 +493,7 @@ void FindsTheAdapterBehindOtherDevices()
     devices.push_back({last, UsbClassDriver::Rndis});
     Plug(devices);
     g_result = {{Tok(last), UsbClassBindResult::Bound}};
-    EXPECT_EQ(UsbClassBindTestScan(1000), u64(0));
+    EXPECT_EQ(Scan(1000), u64(0));
     EXPECT_EQ(g_probes.size(), size_t(1));
 }
 
@@ -601,7 +642,7 @@ namespace duetos::sched
 {
 u64 SchedNowTicks()
 {
-    return 0;
+    return g_now;
 }
 void SchedSleepTicks(u64) {}
 void SchedExemptCurrentFromHungTask() {}
@@ -637,6 +678,7 @@ int main()
     BindsOnlyTheMatchingDevice();
     EnumerationKeepsTheDeviceToItself();
     FailureBacksOffAndEnds();
+    TheGapStartsAfterTheAttempt();
     SecondDeviceTakesOverWhenTheFirstLeaves();
     WaitsForSignIn();
     FindsTheAdapterBehindOtherDevices();

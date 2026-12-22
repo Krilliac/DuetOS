@@ -99,15 +99,9 @@ struct MousePacket
 void Ps2MouseInit();
 
 /// Tear down the PS/2 mouse IRQ route and clear init state so
-/// `RestartDriverDomain("drivers/input")` can cleanly re-run bring-up.
+/// `RestartDriverDomain("drivers/input")` and Ps2InputResume can cleanly
+/// re-run bring-up. Also runs with interrupts off.
 ::duetos::core::Result<void> Ps2MouseShutdown();
-
-/// Re-run the full controller bring-up after an ACPI S3 resume. The
-/// platform reset powered the 8042 down and IoApicInit rebuilt the
-/// redirection table masked, so both the device dialogue and the IRQ
-/// route have to be re-established. Panics if called before the
-/// matching Init — resume is a re-entry, not an alternative entry.
-void Ps2MouseResume();
 
 /// Block the calling task until a full 3-byte packet has been
 /// assembled from the IRQ stream, then return it decoded. Never

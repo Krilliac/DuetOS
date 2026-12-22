@@ -121,6 +121,19 @@ constinit ::duetos::sched::Mutex g_tx_mutex = {
 constinit ::duetos::sched::Mutex g_life_mutex = {
     .owner = nullptr, .waiters = {}, .class_id = ::duetos::sync::kLockClassUnclassified};
 
+// The device a bring-up or the retirement of a stale binding works on under
+// g_life_mutex, 0 = none. Read without the lock by MayInvolveDevice.
+constinit u64 g_life_token = 0u;
+
+class LifeTokenScope
+{
+  public:
+    explicit LifeTokenScope(u64 token) { gate_detail::Store(g_life_token, token); }
+    ~LifeTokenScope() { gate_detail::Store(g_life_token, 0u); }
+    LifeTokenScope(const LifeTokenScope&) = delete;
+    LifeTokenScope& operator=(const LifeTokenScope&) = delete;
+};
+
 bool ParseHexNibble(u8 c, u8& out)
 {
     if (c >= '0' && c <= '9')
@@ -549,7 +562,29 @@ bool HasFreeQuarantineSlotLocked()
 {
     for (const QuarantinedDma& q : g_state.quarantined)
     {
-        if (q.token == 0)
+        if (gate_detail::Load(q.token) == 0)
+            return true;
+    }
+    return false;
+}
+
+// False only when this driver has nothing to do with the device: a detach then
+// need not wait for g_life_mutex, which a bring-up holds for as long as its
+// device takes to answer. g_life_token is read on both sides of the gate: a
+// bring-up opens the gate before it clears the token, and a retirement sets
+// the token before it closes the gate.
+bool MayInvolveDevice(u64 device_token)
+{
+    if (gate_detail::Load(g_life_token) == device_token)
+        return true;
+    if (UsbClassGateIsOpen(g_gate) && UsbClassGateToken(g_gate) == device_token)
+        return true;
+    if (gate_detail::Load(g_life_token) == device_token || gate_detail::Load(g_state.buffers_pending_reclaim) != 0u ||
+        gate_detail::Load(g_state.net_unbind_pending) != 0u)
+        return true;
+    for (const QuarantinedDma& q : g_state.quarantined)
+    {
+        if (gate_detail::Load(q.token) == device_token)
             return true;
     }
     return false;
@@ -561,7 +596,7 @@ void ReclaimQuarantinedDmaLocked(u64 device_token)
         return;
     for (QuarantinedDma& q : g_state.quarantined)
     {
-        if (q.token != device_token)
+        if (gate_detail::Load(q.token) != device_token)
             continue;
         if (q.rx_phys != mm::kNullFrame)
         {
@@ -573,7 +608,7 @@ void ReclaimQuarantinedDmaLocked(u64 device_token)
             mm::FreeFrame(q.tx_phys);
             q.tx_phys = mm::kNullFrame;
         }
-        q.token = 0;
+        gate_detail::Store(q.token, 0u);
     }
 }
 
@@ -596,11 +631,11 @@ void ForgetDmaBuffers(bool free_frames, u64 owner_token = 0)
         {
             for (QuarantinedDma& q : g_state.quarantined)
             {
-                if (q.token == 0)
+                if (gate_detail::Load(q.token) == 0)
                 {
-                    q.token = owner_token;
                     q.rx_phys = g_state.rx_buf_phys;
                     q.tx_phys = g_state.tx_buf_phys;
+                    gate_detail::Store(q.token, owner_token);
                     break;
                 }
             }
@@ -653,9 +688,10 @@ void ReapRetiredBuffersLocked(bool allow_net_unbind)
         const u64 retired_token = g_state.device_token;
         if (duetos::net::NetInterfaceBindingIsValid(g_state.binding))
             gate_detail::Store(g_state.net_unbind_pending, 1u);
-        gate_detail::Store(g_state.buffers_pending_reclaim, 0u);
         g_state.buffers_dma_released = false;
         ForgetDmaBuffers(free_frames, retired_token);
+        // After the quarantine entry: MayInvolveDevice looks at both.
+        gate_detail::Store(g_state.buffers_pending_reclaim, 0u);
         g_state.slot_id = 0;
         g_state.device_token = 0;
     }
@@ -708,6 +744,7 @@ bool BringUp(u64 device_token)
     KLOG_TRACE_SCOPE("drivers/usb/cdc-ecm", "BringUp");
     if (device_token == 0)
         return false;
+    const LifeTokenScope life(device_token);
     const u8 slot_id = xhci::XhciDeviceSlotId(device_token);
     if (slot_id == 0)
         return false;
@@ -908,6 +945,7 @@ bool ProbeLocked(u64 only_token)
         // The device was reset under the binding without a detach callback
         // (xHCI shutdown / restart). Its slot is gone; whether the halted
         // controller released the buffers is unknown, so quarantine them.
+        const LifeTokenScope life(token);
         const UsbClassGateDrain drain = UsbClassGateCloseAndDrain(g_gate, token);
         if (drain != UsbClassGateDrain::NotBound)
             RetireBinding(/*dma_released=*/false, drain == UsbClassGateDrain::Drained);
@@ -982,6 +1020,8 @@ UsbClassBindResult CdcEcmProbeDevice(u64 device_token)
 
 bool CdcEcmDetachDevice(u64 device_token, bool dma_released)
 {
+    if (device_token == 0 || !MayInvolveDevice(device_token))
+        return false;
     ::duetos::sched::MutexLock(&g_life_mutex);
     ReapRetiredBuffersLocked(/*allow_net_unbind=*/true);
     const UsbClassGateDrain drain = UsbClassGateCloseAndDrain(g_gate, device_token);

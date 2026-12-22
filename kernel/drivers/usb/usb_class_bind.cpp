@@ -12,6 +12,7 @@
 #include "drivers/usb/rndis.h"
 #include "drivers/usb/xhci.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/widget.h"
 #include "log/klog.h"
 #include "sched/sched.h"
 #include "security/login.h"
@@ -91,9 +92,12 @@ Pending* FindOrAdd(u64 token, u64 now)
     return free_slot;
 }
 
-void Attempt(Pending& p, UsbClassDriver driver, u64 now)
+void Attempt(Pending& p, UsbClassDriver driver)
 {
-    switch (Bind(driver, p.token))
+    const UsbClassBindResult result = Bind(driver, p.token);
+    // The gap starts now: an attempt can wait for its device longer than that.
+    const u64 now = sched::SchedNowTicks();
+    switch (result)
     {
     case UsbClassBindResult::Bound:
     {
@@ -104,8 +108,10 @@ void Attempt(Pending& p, UsbClassDriver driver, u64 now)
             arch::SerialWrite(DriverName(driver));
             arch::SerialWrite(" online\n");
         }
+        video::CompositorLock();
         video::NotifyShow(driver == UsbClassDriver::Bluetooth ? "Bluetooth adapter ready"
                                                               : "USB network adapter ready");
+        video::CompositorUnlock();
         return;
     }
     case UsbClassBindResult::Busy:
@@ -150,7 +156,7 @@ u64 Scan(u64 now)
         if (p == nullptr || p->settled || ::duetos::core::LoginIsActive()) // UsbClassBindSignedIn wakes us
             continue;
         if (now >= p->due)
-            Attempt(*p, driver, now);
+            Attempt(*p, driver);
         if (!p->settled && (next == 0 || p->due < next))
             next = p->due;
     }

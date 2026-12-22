@@ -160,6 +160,17 @@ bool HidExtractMouseLayout(const u8* buf, u32 len, HidMouseLayout* out)
     return ok;
 }
 
+bool HidExtractKeyboardLayout(const u8* buf, u32 len, HidKeyboardLayout* out)
+{
+    if (out == nullptr)
+        return false;
+    DuetosUsbHidKeyboardLayout rust{};
+    const bool ok = duetos_usbhid_extract_keyboard_layout(buf, len, &rust);
+    *out = {rust.valid,         rust.has_report_ids, rust.key_report_id,   rust.led_present,
+            rust.led_report_id, rust.caps_lock_bit,  rust.led_report_bytes};
+    return ok;
+}
+
 // ---------------------------------------------------------------
 // Self-test.
 // ---------------------------------------------------------------

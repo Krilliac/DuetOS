@@ -321,6 +321,8 @@ bool ClaimExpectedEvent(const Trb& e, void* raw)
     return type == want->type && ptr == want->phys;
 }
 
+} // namespace
+
 void CpuRelax()
 {
 #if defined(_MSC_VER)
@@ -329,8 +331,6 @@ void CpuRelax()
     asm volatile("pause" : : : "memory");
 #endif
 }
-
-} // namespace
 
 void TrbEventCacheStash(u64 trb_phys, u32 completion_code, u32 residual, u32 trb_len)
 {

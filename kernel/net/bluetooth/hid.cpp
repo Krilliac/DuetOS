@@ -154,6 +154,7 @@ struct BtHidConnection
     u16 att_report_handle; // LeHogp: 0 = accept any
     u16 interrupt_cid;     // Classic
     u8 prev[8];            // last boot report, for press/release diffing
+    duetos::drivers::input::HeldKeys held_keys;
 
     // Per-connection L2CAP reassembly. Boot keyboard reports never
     // fragment in practice (≤ ~10 bytes, ATT_MTU ≥ 23) but a
@@ -288,8 +289,8 @@ void EmitReportLocked(BtHidConnection& c, const u8 report[8])
     if (g_capture_active)
     {
         duetos::drivers::input::KeyEvent evs[duetos::drivers::input::kHidKbMaxEventsPerDiff];
-        const u32 n = duetos::drivers::input::HidKeyboardDiffEvents(c.prev, report, evs,
-                                                                    duetos::drivers::input::kHidKbMaxEventsPerDiff);
+        const u32 n = duetos::drivers::input::HidKeyboardDiffEvents(
+            c.prev, report, evs, duetos::drivers::input::kHidKbMaxEventsPerDiff, &c.held_keys);
         for (u32 i = 0; i < n; ++i)
         {
             const u32 cap = sizeof(g_capture_buf) / sizeof(g_capture_buf[0]);
@@ -299,7 +300,7 @@ void EmitReportLocked(BtHidConnection& c, const u8 report[8])
     }
     else
     {
-        duetos::drivers::input::HidKeyboardDiffAndInject(c.prev, report);
+        duetos::drivers::input::HidKeyboardDiffAndInject(c.prev, report, &c.held_keys);
     }
     // An ErrorRollOver report yields no events above; keep the last trusted
     // report as the diff base so held keys are not pressed again after it.

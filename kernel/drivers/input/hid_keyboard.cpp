@@ -203,6 +203,27 @@ KeyEvent HidKeyboardMakeEvent(u8 usage, u8 hid_mod, bool is_release)
     return ev;
 }
 
+KeyEvent HidKeyboardKeyEvent(HeldKeys* held, u8 usage, u8 hid_mod, bool is_release)
+{
+    KeyEvent ev = HidKeyboardMakeEvent(usage, hid_mod, is_release);
+    if (held == nullptr)
+        return ev;
+    if (is_release)
+    {
+        const u16 pressed = held->Release(usage);
+        if (pressed != kKeyNone)
+            ev.code = pressed;
+    }
+    else if (ev.code != kKeyNone)
+    {
+        // A HID press is an edge, never a repeat: an entry it finds is one
+        // whose release got lost.
+        (void)held->Release(usage);
+        (void)held->Press(usage, ev.code);
+    }
+    return ev;
+}
+
 bool HidKeyboardReportIsRollover(const u8 report[8])
 {
     if (report == nullptr)
@@ -215,7 +236,7 @@ bool HidKeyboardReportIsRollover(const u8 report[8])
     return false;
 }
 
-u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32 max)
+u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32 max, HeldKeys* held)
 {
     if (prev == nullptr || curr == nullptr || out == nullptr || max == 0)
         return 0;
@@ -244,7 +265,7 @@ u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32
             continue;
         if (UsageInReport(u, curr))
             continue;
-        out[n++] = HidKeyboardMakeEvent(u, curr_mod, true);
+        out[n++] = HidKeyboardKeyEvent(held, u, curr_mod, true);
     }
     // Press edges — usages in curr that weren't in prev.
     for (u32 i = 2; i < 8 && n < max; ++i)
@@ -254,15 +275,15 @@ u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32
             continue;
         if (UsageInReport(u, prev))
             continue;
-        out[n++] = HidKeyboardMakeEvent(u, curr_mod, false);
+        out[n++] = HidKeyboardKeyEvent(held, u, curr_mod, false);
     }
     return n;
 }
 
-void HidKeyboardDiffAndInject(const u8 prev[8], const u8 curr[8])
+void HidKeyboardDiffAndInject(const u8 prev[8], const u8 curr[8], HeldKeys* held)
 {
     KeyEvent evs[kHidKbMaxEventsPerDiff];
-    const u32 n = HidKeyboardDiffEvents(prev, curr, evs, kHidKbMaxEventsPerDiff);
+    const u32 n = HidKeyboardDiffEvents(prev, curr, evs, kHidKbMaxEventsPerDiff, held);
     for (u32 i = 0; i < n; ++i)
     {
 #if !defined(DUETOS_HOST_TEST)
@@ -280,13 +301,13 @@ void HidKeyboardDiffAndInject(const u8 prev[8], const u8 curr[8])
     }
 }
 
-void HidKeyboardBootReportStep(u8 prev[8], const u8 curr[8])
+void HidKeyboardBootReportStep(u8 prev[8], const u8 curr[8], HeldKeys* held)
 {
     if (prev == nullptr || curr == nullptr)
         return;
     if (HidKeyboardReportIsRollover(curr))
         return; // keep the last trusted report as the diff base
-    HidKeyboardDiffAndInject(prev, curr);
+    HidKeyboardDiffAndInject(prev, curr, held);
     for (u32 i = 0; i < 8; ++i)
         prev[i] = curr[i];
 }

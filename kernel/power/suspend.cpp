@@ -167,14 +167,17 @@ void ResumeSerial()
     arch::SerialInit();
 }
 
-void ResumePs2Keyboard()
+// One participant for both PS/2 devices: S0ix and a rolled-back suspend resume
+// in reverse order, and the keyboard's start-up switches the mouse port off.
+SuspendVerdict PreparePs2()
 {
-    drivers::input::Ps2KeyboardResume();
+    drivers::input::Ps2InputSuspend();
+    return SuspendVerdict::Ready;
 }
 
-void ResumePs2Mouse()
+void ResumePs2()
 {
-    drivers::input::Ps2MouseResume();
+    drivers::input::Ps2InputResume();
 }
 
 // Re-establish the interrupt controllers and time sources the CPU lost
@@ -868,8 +871,7 @@ void PowerSuspendInit()
     // Serial first: it is the only participant whose failure would
     // hide every other participant's failure.
     PowerSuspendRegister("serial", nullptr, &ResumeSerial);
-    PowerSuspendRegister("ps2kbd", nullptr, &ResumePs2Keyboard);
-    PowerSuspendRegister("ps2mouse", nullptr, &ResumePs2Mouse);
+    PowerSuspendRegister("ps2", &PreparePs2, &ResumePs2);
 }
 
 void PowerSuspendSelfTest(bool run_live_cycle)

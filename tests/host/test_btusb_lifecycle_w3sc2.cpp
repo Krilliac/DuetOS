@@ -185,6 +185,11 @@ std::atomic<bool> g_park_is_alive{false};
 std::atomic<bool> g_in_is_alive{false};
 std::atomic<bool> g_release_is_alive{false};
 
+// Parks a retirement between closing the gate and writing the quarantine entry.
+std::atomic<bool> g_park_retire{false};
+std::atomic<bool> g_in_retire{false};
+std::atomic<bool> g_release_retire{false};
+
 std::mutex g_sched_mutex_map_lock;
 std::unordered_map<duetos::sched::Mutex*, std::unique_ptr<std::mutex>> g_sched_mutexes;
 std::mutex& HostMutexFor(duetos::sched::Mutex* m)
@@ -364,6 +369,13 @@ core::Result<u32> BluetoothDiagRegisterAdapter(BluetoothTransport)
 }
 void BluetoothDiagUnregisterAdapter(u32)
 {
+    if (g_park_retire.exchange(false))
+    {
+        g_in_retire.store(true);
+        while (!g_release_retire.load())
+            std::this_thread::yield();
+        g_in_retire.store(false);
+    }
     ++g_diag_unregistered;
 }
 void BluetoothDiagStampLocalVersion(u32, const HciReadLocalVersion&) {}
@@ -1712,6 +1724,54 @@ void TestRefusedHostAttachStaysOfflineAndBlocksCrossAdapterHijack()
     EXPECT_EQ(g_bad_frees, 0u);
 }
 
+// The adapter is unplugged while the probe retires its binding: the gate is
+// closed already, the quarantine entry is not written yet. The detach has to
+// wait for that entry, or nobody ever hears that the DMA pages are free.
+void DetachDuringRetirement(u64 retired)
+{
+    g_park_retire.store(true);
+    g_release_retire.store(false);
+    std::thread prober([] { (void)BtusbProbe(); });
+    EXPECT_TRUE(WaitForFlag(g_in_retire));
+
+    std::atomic<bool> detached{false};
+    std::thread unplug(
+        [&]
+        {
+            (void)BtusbDetachDevice(retired, /*dma_released=*/true);
+            detached.store(true);
+        });
+    EXPECT_FALSE(WaitForFlag(detached, 200));
+    EXPECT_FALSE(BtusbDetachDevice(retired + 77u, /*dma_released=*/true)); // another device does not wait
+    g_release_retire.store(true);
+    prober.join();
+    unplug.join();
+}
+
+void TestUnplugDuringRetirementReleasesTheBuffers()
+{
+    const u32 base = FramesInUse();
+
+    // The host stack refuses the new adapter.
+    const u64 refused = g_token.load() + 1u;
+    g_token.store(refused);
+    g_host_attach_result = false;
+    DetachDuringRetirement(refused);
+    g_host_attach_result = true;
+    EXPECT_EQ(FramesInUse(), base);
+
+    // The adapter was reset under its binding.
+    const u64 stale = g_token.load() + 1u;
+    g_token.store(stale);
+    EXPECT_TRUE(BtusbProbe());
+    const u64 live = stale + 1u;
+    g_token.store(live);
+    DetachDuringRetirement(stale);
+    EXPECT_TRUE(BtusbDetachDevice(live, /*dma_released=*/true));
+    EXPECT_EQ(FramesInUse(), base);
+    EXPECT_EQ(g_bad_frees, 0u);
+}
+
 void TestDetachUnderInFlightTxDoesNotDeadlock()
 {
     const u32 base = FramesInUse();
@@ -1782,5 +1842,6 @@ int main()
     TestHciCmdSyncEventLimitFiresProbe();
     TestRefusedHostAttachStaysOfflineAndBlocksCrossAdapterHijack();
     TestDetachUnderInFlightTxDoesNotDeadlock();
+    TestUnplugDuringRetirementReleasesTheBuffers();
     return duetos_host_test::finish_main("btusb_lifecycle_w3sc2");
 }

@@ -61,8 +61,12 @@ void MouseInjectPacket(const MousePacket& p)
     g_packets.push_back(p);
 }
 void KeyboardInjectEvent(const KeyEvent&) {}
-void HidKeyboardBootReportStep(u8*, const u8*) {}
+void HidKeyboardBootReportStep(u8*, const u8*, HeldKeys*) {}
 KeyEvent HidKeyboardMakeEvent(u8, u8, bool)
+{
+    return {};
+}
+KeyEvent HidKeyboardKeyEvent(HeldKeys*, u8, u8, bool)
 {
     return {};
 }
@@ -76,7 +80,7 @@ DeviceState* DeviceOpAcquireByToken(u64)
     return nullptr;
 }
 void DeviceOpRelease(DeviceState&) {}
-bool XhciSendHidOutputReportByToken(u64, u8, u8, u8, const u8*, u32)
+bool XhciSendHidOutputReportByToken(u64, u8, u8, u8, const u8*, u32, u32*)
 {
     return false;
 }

@@ -4,6 +4,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
 #include "core/panic.h"
+#include "drivers/input/held_keys.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/net/wireless_watch.h"
@@ -143,6 +144,7 @@ struct InputState
     bool caps_lock;
     bool num_lock;
     bool scroll_lock;
+    input::HeldKeys held_keys; // by evdev code
     // Pointer accumulator. dx/dy/dz collect EV_REL deltas within a
     // frame and reset on flush; buttons hold level state (evdev
     // reports a button only on its press/release edge). EV_ABS axes
@@ -518,13 +520,28 @@ void TranslateRecord(const virtio_input_event& e, InputState& dev = g_inputs[0])
         return;
     }
 
-    const u16 kc = EvdevToKeyCode(dev, e.code);
+    u16 kc = EvdevToKeyCode(dev, e.code);
+    KeyEvent ev{};
+    ev.is_release = is_release;
+    const u8 key = e.code <= 0xFFu ? static_cast<u8>(e.code) : u8(0);
+    if (is_release)
+    {
+        const u16 pressed = dev.held_keys.Release(key);
+        kc = pressed != u16(input::kKeyNone) ? pressed : kc;
+    }
+    else if (kc != u16(input::kKeyNone))
+    {
+        const u16 other = dev.held_keys.Press(key, kc);
+        if (other != u16(input::kKeyNone))
+        {
+            kc = other;
+            ev.is_release = true;
+        }
+    }
     if (kc == u16(input::kKeyNone))
         return;
-    KeyEvent ev{};
     ev.code = kc;
     ev.modifiers = ModMask(dev);
-    ev.is_release = is_release;
     EmitEvent(ev);
 }
 
@@ -860,6 +877,7 @@ bool VirtioInputProbe(const VirtioPciLayout& L)
     const u8 cur_leds = __atomic_load_n(&g_shared_led_mask, __ATOMIC_ACQUIRE);
     dev.led_mask = cur_leds;
     dev.shift = dev.ctrl = dev.alt = dev.meta = false;
+    dev.held_keys = {};
     dev.caps_lock = (cur_leds & virtio_irq_contract::kLedBitCapsLock) != 0;
     dev.num_lock = (cur_leds & virtio_irq_contract::kLedBitNumLock) != 0;
     dev.scroll_lock = (cur_leds & virtio_irq_contract::kLedBitScrollLock) != 0;
@@ -1003,6 +1021,7 @@ void VirtioInputQuiesceSlot(u32 s)
     FreeEvtBuf(dev);
     dev.led_mask = 0;
     dev.shift = dev.ctrl = dev.alt = dev.meta = false;
+    dev.held_keys = {};
     dev.caps_lock = dev.num_lock = dev.scroll_lock = false;
     dev.ptr_dx = dev.ptr_dy = dev.ptr_dz = 0;
     dev.ptr_buttons = 0;
@@ -1093,6 +1112,7 @@ void VirtioInputSelfTest()
 {
     g_cap_active = true;
     g_input.shift = g_input.ctrl = g_input.alt = g_input.meta = g_input.caps_lock = false;
+    g_input.held_keys = {};
 
     // Press 'a' (evdev KEY_A = 30) → lower 'a', no mods.
     g_cap_count = 0;
@@ -1115,7 +1135,17 @@ void VirtioInputSelfTest()
     TranslateRecord(MkKey(30, 1));
     Expect(g_cap_count == 1 && g_cap_buf[0].code == u16('A'), "shifted 'a' is 'A'");
     Expect((g_cap_buf[0].modifiers & input::kKeyModShift) != 0, "press carries shift");
-    TranslateRecord(MkKey(kKeyLeftShift, 0)); // release shift, clear state
+    // Shift goes up first: the release still names the key that was pressed.
+    TranslateRecord(MkKey(30, 0));
+    TranslateRecord(MkKey(kKeyLeftShift, 1));
+    g_cap_count = 0;
+    TranslateRecord(MkKey(3, 1)); // KEY_2
+    const u16 shifted_two = g_cap_buf[0].code;
+    TranslateRecord(MkKey(kKeyLeftShift, 0));
+    g_cap_count = 0;
+    TranslateRecord(MkKey(3, 0));
+    Expect(g_cap_count == 1 && g_cap_buf[0].code == shifted_two && g_cap_buf[0].is_release,
+           "a release names the pressed key");
 
     // Enter (evdev KEY_ENTER = 28) → kKeyEnter via the PS/2 map.
     g_cap_count = 0;
@@ -1246,9 +1276,11 @@ void VirtioInputSelfTest()
     // Teardown: leave decoder state pristine for production.
     __atomic_store_n(&g_shared_led_mask, 0, __ATOMIC_RELEASE);
     g_input.shift = g_input.ctrl = g_input.alt = g_input.meta = g_input.caps_lock = false;
+    g_input.held_keys = {};
     g_input.num_lock = g_input.scroll_lock = false;
     g_input.led_mask = 0;
     slot1.shift = slot1.ctrl = slot1.alt = slot1.meta = slot1.caps_lock = false;
+    slot1.held_keys = {};
     slot1.num_lock = slot1.scroll_lock = false;
     slot1.led_mask = 0;
     g_input.ptr_dx = g_input.ptr_dy = g_input.ptr_dz = 0;

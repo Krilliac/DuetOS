@@ -21,6 +21,7 @@
 #include "drivers/input/ps2kbd.h"
 
 #include "drivers/input/caps_lock.h"
+#include "drivers/input/held_keys.h"
 #include "drivers/input/keyboard_leds.h"
 #include "drivers/input/keymaps.h"
 #include "drivers/input/ps2_modifiers.h"
@@ -35,12 +36,14 @@
 #include "arch/x86_64/traps.h"
 #include "core/init.h"
 #include "core/panic.h"
+#include "cpu/percpu.h"
 #include "drivers/input/ps2mouse.h"
 #include "log/klog.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "security/driver_domain.h"
 #include "security/login.h"
+#include "time/timekeeper.h"
 #include "util/saturating.h"
 
 // Defined in exceptions.S — the stub for vector 0x21 that pushes a zero
@@ -134,6 +137,15 @@ constinit u8 g_command_reply = 0;
 constexpr u8 kKbdAck = 0xFA;
 constexpr u8 kKbdResend = 0xFE;
 
+// The keyboard, the mouse and the controller answer through one data port, and
+// their start-up polls it: a byte sent to the keyboard meanwhile puts its
+// acknowledgement where the mouse's answer is expected. Held by whoever talks
+// to the controller while the system runs: a restart, shutdown or sleep of the
+// two drivers, and the "kbd-cmd" task for one whole command, so that none is
+// cut off between its two bytes. No other sleeping lock is taken under it.
+constinit sched::Mutex g_controller_mutex{
+    .owner = nullptr, .waiters = {}, .class_id = ::duetos::sync::kLockClassUnclassified};
+
 // External key-event injection ring. KeyboardInjectEvent pushes
 // pre-cooked events here; Ps2KeyboardReadEvent serves this ring in
 // turn with the scancode ring (g_inject_served_last). Kept small — the HID
@@ -214,6 +226,7 @@ constinit const Keymap* g_keymap = &kKeymapDefault;
 // decoders below, which run on the single keyboard-reader task.
 constinit Ps2ModifierState g_mods{};
 constinit bool g_extended_pending = false;
+constinit HeldKeys g_held_keys{}; // reader task only, by scan code
 
 // Secure Attention Key reservation (secure_attention_key.h): every KeyEvent
 // Ps2KeyboardReadEvent returns that can be a Delete key goes through this
@@ -381,6 +394,24 @@ bool KbdSendAndAck(u8 byte)
     return acked;
 }
 
+// The self-test result a keyboard sends after the 0xFF reset. It takes most of
+// a second on real hardware and is instant in QEMU. A time limit, not a poll
+// count: one port read is a microsecond on hardware and ten or more in a VM.
+bool WaitDeviceSelfTest()
+{
+    constexpr u64 kSelfTestLimitNs = 2'000'000'000;
+    const time::SpinDeadline deadline = time::SpinDeadlineAfterNs(kSelfTestLimitNs);
+    while ((Inb(kStatusPort) & kStatusOutputFull) == 0)
+    {
+        if (time::SpinDeadlineExpired(deadline))
+            return false;
+    }
+    const u8 st = Inb(kDataPort);
+    if (st != 0xAA)
+        core::LogWithValue(core::LogLevel::Warn, "drivers/ps2kbd", "device self-test unexpected response", st);
+    return true;
+}
+
 void ControllerInit()
 {
     // Step 1: disable both channels so no IRQ fires mid-configuration.
@@ -437,29 +468,19 @@ void ControllerInit()
     // 0xFA (ACK) immediately followed by 0xAA (self-test pass)
     // after a short delay. Many USB-legacy emulated keyboards
     // don't support this — log and continue on any failure so
-    // the port stays usable.
-    if (!KbdSendAndAck(0xFF))
+    // the port stays usable. No result after the ACK can mean that
+    // the keyboard was waiting for the second byte of a command
+    // that was cut off and took 0xFF for it: ask once more.
+    for (u32 attempt = 0; attempt < 2; ++attempt)
     {
-        KLOG_WARN("drivers/ps2kbd", "device RESET (0xFF) not ACKed — likely USB-legacy emulator; continuing");
-    }
-    else
-    {
-        // Wait for the post-reset self-test byte. ~500 ms on real
-        // hardware, instant in QEMU. Use an extended spin cap and
-        // log anything that isn't 0xAA so firmware bugs show up.
-        for (u64 i = 0; i < kPollSpinLimit * 10; ++i)
+        if (!KbdSendAndAck(0xFF))
         {
-            if ((Inb(kStatusPort) & kStatusOutputFull) != 0)
-            {
-                const u8 st = Inb(kDataPort);
-                if (st != 0xAA)
-                {
-                    core::LogWithValue(core::LogLevel::Warn, "drivers/ps2kbd", "device self-test unexpected response",
-                                       st);
-                }
-                break;
-            }
+            KLOG_WARN("drivers/ps2kbd", "device RESET (0xFF) not ACKed — likely USB-legacy emulator; continuing");
+            break;
         }
+        if (WaitDeviceSelfTest())
+            break;
+        KLOG_WARN_V("drivers/ps2kbd", "no self-test result after device RESET, attempt", attempt + 1);
     }
 
     // Step 8: force scan code set 1 explicitly. Firmware default is
@@ -583,23 +604,66 @@ void IrqHandler()
 
 } // namespace
 
-// Set by Ps2KeyboardInit, cleared only by Ps2KeyboardResume. At
-// namespace scope rather than function-local so the resume path can
-// reset it — see Ps2KeyboardResume below.
+// Set by Ps2KeyboardInit, cleared by Ps2InputResume and
+// Ps2KeyboardShutdown. At namespace scope rather than function-local so
+// both can reset it.
 static constinit bool s_kbd_initialised = false;
 
-void Ps2KeyboardInit();
-
-void Ps2KeyboardResume()
+namespace
 {
-    // Re-entry after ACPI S3. The controller lost power and IoApicInit
-    // has already rebuilt an all-masked redirection table, so the full
-    // bring-up has to run again — this is not the accidental second
-    // init the guard exists to catch.
-    KASSERT(s_kbd_initialised, "drivers/ps2kbd", "Ps2KeyboardResume before Ps2KeyboardInit");
-    s_kbd_initialised = false;
-    Ps2KeyboardInit();
-    KeyboardLedsRefresh(); // the device reset turned the light off
+
+// Keeps the task on this CPU. Ps2KeyboardInit routes IRQ 1 to the CPU it runs
+// on, and Ps2MouseInit holds IRQ 1 off with a local Cli: on two CPUs the
+// keyboard's handler would take the mouse's answers.
+class StayOnThisCpu
+{
+  public:
+    StayOnThisCpu() : m_task(sched::CurrentTask()), m_mask(sched::SchedGetAffinityMask(m_task))
+    {
+        constexpr u64 kRflagsIf = 1ULL << 9;
+        const bool irqs_were_on = (arch::ReadRflags() & kRflagsIf) != 0;
+        arch::Cli(); // no move between reading the CPU and pinning to it
+        (void)sched::SchedSetAffinity(m_task, cpu::CurrentCpuIdOrBsp());
+        if (irqs_were_on)
+            arch::Sti();
+    }
+    ~StayOnThisCpu() { (void)sched::SchedSetAffinityMask(m_task, m_mask); }
+    StayOnThisCpu(const StayOnThisCpu&) = delete;
+    StayOnThisCpu& operator=(const StayOnThisCpu&) = delete;
+
+  private:
+    sched::Task* m_task;
+    u32 m_mask;
+};
+
+} // namespace
+
+void Ps2InputSuspend()
+{
+    sched::MutexLock(&g_controller_mutex);
+}
+
+void Ps2InputResume()
+{
+    const bool running = s_kbd_initialised; // false: the module was stopped
+    if (running)
+    {
+        // Re-entry after a sleep. After S3 the controller lost power and
+        // IoApicInit has already rebuilt an all-masked redirection table, so
+        // the full bring-up has to run again — this is not the accidental
+        // second init the guard exists to catch. After S0ix or a refused
+        // suspend both routes are still live: mask them, or a handler takes
+        // the answers ControllerInit polls for.
+        const StayOnThisCpu pin;
+        (void)Ps2MouseShutdown();
+        arch::IoApicMask(acpi::IsaIrqToGsi(kKbdIsaIrq));
+        s_kbd_initialised = false;
+        Ps2KeyboardInit();
+        Ps2MouseInit();
+    }
+    sched::MutexUnlock(&g_controller_mutex);
+    if (running)
+        KeyboardPs2WasReset();
 }
 
 void Ps2KeyboardInit()
@@ -612,7 +676,7 @@ void Ps2KeyboardInit()
     // An S3 resume is the one legitimate re-entry: the platform reset
     // wiped the 8042 AND the IOAPIC redirection table, so the pin
     // genuinely has to be re-routed. That path goes through
-    // Ps2KeyboardResume, which clears the flag deliberately.
+    // Ps2InputResume, which clears the flag deliberately.
     KASSERT(!s_kbd_initialised, "drivers/ps2kbd", "Ps2KeyboardInit called twice");
     s_kbd_initialised = true;
 
@@ -1030,9 +1094,24 @@ KeyEvent Ps2KeyboardReadEvent()
         // Ps2KeyboardReadChar so the two APIs stay consistent
         // when fed the same physical keypresses.
         const char glyph = KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), CapsLockOn());
-        if (glyph != 0)
+        u16 key = static_cast<u8>(glyph);
+        if (released)
         {
-            ev.code = static_cast<u16>(static_cast<u8>(glyph));
+            const u16 pressed = g_held_keys.Release(code);
+            key = pressed != kKeyNone ? pressed : key;
+        }
+        else if (key != kKeyNone)
+        {
+            const u16 other = g_held_keys.Press(code, key);
+            if (other != kKeyNone)
+            {
+                key = other;
+                ev.is_release = true;
+            }
+        }
+        if (key != kKeyNone)
+        {
+            ev.code = key;
             ev.modifiers = CurrentModifiers();
             return ev;
         }
@@ -1180,12 +1259,18 @@ bool Ps2KeyboardSetTypematic(u8 rate_idx, u8 delay_idx)
 
 bool Ps2KeyboardSendTypematic(u8 encoded)
 {
-    return KbdCommand(0xF3) && KbdCommand(encoded);
+    sched::MutexLock(&g_controller_mutex);
+    const bool sent = KbdCommand(0xF3) && KbdCommand(encoded);
+    sched::MutexUnlock(&g_controller_mutex);
+    return sent;
 }
 
 bool Ps2KeyboardSendLeds(u8 mask)
 {
-    return KbdCommand(0xED) && KbdCommand(mask);
+    sched::MutexLock(&g_controller_mutex);
+    const bool sent = KbdCommand(0xED) && KbdCommand(mask);
+    sched::MutexUnlock(&g_controller_mutex);
+    return sent;
 }
 
 ::duetos::core::Result<void> Ps2KeyboardShutdown()
@@ -1211,16 +1296,24 @@ namespace
         "drivers/input",
         []() -> ::duetos::core::Result<void>
         {
-            Ps2KeyboardInit();
-            Ps2MouseInit();
+            sched::MutexLock(&g_controller_mutex);
+            {
+                const StayOnThisCpu pin;
+                Ps2KeyboardInit();
+                Ps2MouseInit();
+            }
+            sched::MutexUnlock(&g_controller_mutex);
+            KeyboardPs2WasReset();
             return {};
         },
         []() -> ::duetos::core::Result<void>
         {
-            auto mouse_res = Ps2MouseShutdown();
-            if (!mouse_res.has_value())
-                return mouse_res;
-            return Ps2KeyboardShutdown();
+            sched::MutexLock(&g_controller_mutex);
+            auto res = Ps2MouseShutdown();
+            if (res.has_value())
+                res = Ps2KeyboardShutdown();
+            sched::MutexUnlock(&g_controller_mutex);
+            return res;
         });
     return {};
 }

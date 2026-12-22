@@ -19869,3 +19869,11 @@ Rejected:
 - A limit per hash group with "corrupt" beyond it: such names are valid, and any program that may write to a volume could make a directory unreadable.
 - A second, unkeyed hash: it only moves the collision.
 - Keeping all names in memory: up to 1.8 MiB per listing.
+
+### A key's release names its press; EP0 is recovered on the spot (2026-12-22, m-usb-input)
+
+- **Every keyboard decoder remembers the code each held key sent** (`HeldKeys`) and releases that code. Ruled out: releasing every key when a modifier changes (a game loses the held key) and translating the release with the modifiers of the press (the layout or Caps Lock can change too).
+- **A failed control transfer recovers EP0 before it returns**, whoever asked. Ruled out: recovery in the callers (the next caller finds a halted endpoint) and a port reset (it drops the device's other interfaces).
+- **A STALL on the LED report is an answer, not a failure**: that interface is not asked again until it is plugged in again. A timeout keeps its retries.
+- **One mutex owns the 8042 while the system runs**; a keyboard command waits for a restart or a sleep to finish. Ruled out: a "busy" flag that makes the command give up (a Caps Lock press during a restart would leave the light wrong, and a check before the write still races) and telling keyboard and mouse bytes apart by the status register's aux bit (some emulated controllers do not set it).
+- **The PS/2 keyboard and mouse are one suspend participant.** S0ix and a refused suspend resume in reverse order, and the keyboard's start-up switches the mouse port off.

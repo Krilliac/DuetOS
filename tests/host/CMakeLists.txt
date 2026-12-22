@@ -12385,6 +12385,24 @@ host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool KbdCommand" le
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool Ps2KeyboardSendTypematic" leds_send_typematic)
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool Ps2KeyboardSendLeds" leds_send_leds)
 host_kernel_function(keyboard_leds drivers/usb/xhci_input.cpp "bool XhciKeyboardsSetLeds" leds_xhci_set)
+host_kernel_function(keyboard_leds drivers/usb/xhci_enum.cpp "void ApplyHidKeyboardLayout" leds_apply_layout)
+
+# m-usb-input: a restart of the "drivers/input" domain and a wake from sleep
+# while the kbd-cmd task has a command for the keyboard (whole drivers).
+add_host_test(ps2_restart)
+target_compile_definitions(test_ps2_restart PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(test_ps2_restart BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/ps2_restart_shim")
+target_sources(
+    test_ps2_restart
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/keymaps.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/keyboard_leds.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ps2kbd.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ps2mouse.cpp"
+)
+target_link_libraries(test_ps2_restart PRIVATE Threads::Threads)
+fuvm_extract_span(ps2_restart power/suspend.cpp "void ResumeSerial()" "// Re-establish the interrupt controllers" ps2r_participants)
+host_kernel_function(ps2_restart power/suspend.cpp "void PowerSuspendInit" ps2r_suspend_init)
 
 # c-pe32-cxx: the PE32 (i386) C++ exception personality (duet_cxx_frame32.h)
 # on hand-built FuncInfo / ThrowInfo tables.
@@ -12929,4 +12947,56 @@ endforeach()
 host_kernel_function(exfat_stale_device fs/mount.cpp "MountId VfsMountForeignExfatReadOnly" exfat_stale_mount_foreign)
 if(TARGET test_dp_fat32_security)
     host_kernel_function(dp_fat32_security fs/mount.cpp "MountId VfsMountForeignFat32ReadOnly" dp_fat32_mount_foreign)
+endif()
+
+# m-usb-input: toasts are raised under the compositor lock, in every kernel file.
+add_test(NAME notify_lock_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-notify-lock-contract.py")
+
+# m-usb-input: keyboards from the port scan to the Caps Lock report on a model
+# xHCI controller whose endpoint 0 halts on a STALL.
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    add_host_test(xhci_keyboard_ep0)
+    target_compile_definitions(test_xhci_keyboard_ep0 PRIVATE DUETOS_HOST_TEST=1)
+    target_include_directories(
+        test_xhci_keyboard_ep0 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/hid_rust/include"
+    )
+    target_sources(
+        test_xhci_keyboard_ep0
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/keymaps.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/hid_descriptor.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_context.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_control.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_descparse.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_enum.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ep_recover.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_input.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_speed.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp"
+    )
+    host_kernel_function(xhci_keyboard_ep0 drivers/usb/xhci_ring.cpp "bool AllocZeroPageForAc64" xke_alloc_ac64)
+    host_kernel_function(xhci_keyboard_ep0 drivers/usb/xhci_ring.cpp "bool AllocZeroPage" xke_alloc)
+    host_kernel_function(xhci_keyboard_ep0 drivers/usb/xhci_ring.cpp "bool PollUntil" xke_poll_until)
+    host_kernel_function(xhci_keyboard_ep0 drivers/usb/xhci_ring.cpp "u64 EnqueueRingTrb" xke_enqueue)
+    host_kernel_function(xhci_keyboard_ep0 drivers/usb/xhci_ring.cpp "u64 SubmitCmd" xke_submit)
+    host_kernel_function(xhci_keyboard_ep0 drivers/usb/xhci_ring.cpp "void AdvanceEventRing" xke_advance)
+    add_dependencies(test_xhci_keyboard_ep0 duetos_usbhid_host_rust)
+    target_link_libraries(test_xhci_keyboard_ep0 PRIVATE "${DUETOS_USBHID_HOST_STATICLIB}")
+    set_property(TARGET test_xhci_keyboard_ep0 APPEND PROPERTY LINK_DEPENDS "${DUETOS_USBHID_HOST_STATICLIB}")
+endif()
+
+# m-usb-input: an expired SO_RCVTIMEO is EAGAIN for a Linux program.
+add_host_test(linux_socket_timeout)
+target_compile_definitions(test_linux_socket_timeout PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function_optional(linux_socket_timeout subsystems/linux/syscall_socket.cpp "i64 SocketTimeoutToEagain" lst_result)
+host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "i64 SocketFdRead" lst_fd_read)
+host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "i64 SocketFdWrite" lst_fd_write)
+host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "static i64 RecvFromSocket" lst_recv_from)
+host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "static i64 RecvMsgSocket" lst_recv_msg)
+host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "static i64 SendBufferToSocket" lst_send_buffer)
+fuvm_extract_span(linux_socket_timeout subsystems/linux/syscall_socket.cpp "constexpr i64 kEAfNoSupport" "    i32 cmsg_type;\n};" lst_types)
+if(NOT MSVC)
+    target_compile_options(test_linux_socket_timeout PRIVATE -Wno-unused-const-variable -Wno-unused-function)
 endif()
