@@ -83,6 +83,7 @@ struct FakeBochs
         fb = BochsFramebuffer{phys, w, h, pitch};
         return true;
     }
+    void BlankSurface() {}
     void EnableWriteCombining() { ++wc_calls; }
     void DropComposeBuffers() { ++drop_calls; }
     void Log(const char* line) { log.emplace_back(line); }
@@ -215,8 +216,12 @@ void TestRollbacks()
         } dead;
         BochsVbeState st{};
         (void)BochsProbe(dead, st);
-        EXPECT_TRUE(BochsApplyMode(dead, st, 1920u, 1080u, nullptr) == DisplaySetModeResult::kFailed);
+        const DisplaySetModeResult res = BochsApplyMode(dead, st, 1920u, 1080u, nullptr);
         EXPECT_EQ(dead.set_mode_calls, 2u);
+        EXPECT_TRUE(res != DisplaySetModeResult::kApplied && res != DisplaySetModeResult::kRecoveredPrior);
+        // r4-3: the memory was cleared on the way, so this is not the plain
+        // refusal that leaves the picture on the screen.
+        EXPECT_TRUE(res != DisplaySetModeResult::kFailed);
     }
 }
 

@@ -11,10 +11,17 @@
 // touches the same register (DPMS off and on, the capability query) must
 // leave the picture alone. Whoever clears the memory also tells the
 // compositor that the frame it presented last is gone.
+//
+// Between the write that switches the controller off and the one that switches
+// it on in the new mode the adapter falls back to its legacy VGA decode of the
+// same memory: the old picture as stripes. BochsApplyMode (modeset_bochs.h)
+// therefore runs here over the real VbeSetMode, and the model notes what was
+// in the visible memory when the controller went off.
 
 #include "host_test_helper.h"
 
 #include "drivers/gpu/bochs_vbe.h"
+#include "drivers/gpu/modeset_bochs.h"
 
 #include <algorithm>
 #include <vector>
@@ -34,6 +41,8 @@ struct Controller
     u16 regs[10] = {0xB0C5, 1280, 800, 32, 0x41, 0, 1280, 800, 0, 0};
     std::vector<u32> vram = std::vector<u32>(static_cast<size_t>(kMaxX) * kMaxY, 0x00ABCDEFu);
     u32 clears = 0;
+    u32 offs = 0;              // ENABLED went from 1 to 0
+    u32 offs_with_picture = 0; // ... while the visible memory held a picture
 };
 Controller g_dev;
 u32 g_snapshot_drops = 0;
@@ -62,6 +71,11 @@ void Outw(u16 port, u16 value)
     }
     EXPECT_EQ(port, 0x01CF);
     constexpr u16 kEnable = 4;
+    if (g_dev.index == kEnable && (value & 0x01) == 0 && (g_dev.regs[kEnable] & 0x01) != 0)
+    {
+        ++g_dev.offs;
+        g_dev.offs_with_picture += VisibleIsBlack() ? 0u : 1u;
+    }
     if (g_dev.index == kEnable && (value & 0x01) != 0 && (g_dev.regs[kEnable] & 0x01) == 0 && (value & 0x80) == 0)
     {
         const size_t pixels = static_cast<size_t>(g_dev.regs[1]) * g_dev.regs[2];
@@ -109,8 +123,93 @@ namespace
 
 using namespace duetos::drivers::gpu;
 
+namespace
+{
+constexpr duetos::u64 kBar0 = 0xFD000000ull;
+
+// The kernel's Bochs backend (modeset.cpp) over the model: the real VbeSetMode
+// and VbeQuery, a framebuffer that is the start of the video memory.
+struct ModelBackend
+{
+    BochsFramebuffer fb{kBar0, 1280u, 800u, 1280u * 4u};
+    u32 fail_rebind_on = 0; // the Nth call fails
+    u32 rebinds = 0;
+    u32 blanks = 0;
+
+    static bool ModesetBlocked() { return false; }
+    static BochsPciBar FindPci() { return BochsPciBar{BochsPciStatus::kFound, kBar0, 32ull << 20}; }
+    static VbeCaps QueryCaps() { return VbeQuery(); }
+    BochsFramebuffer Framebuffer() const { return fb; }
+    void BlankSurface()
+    {
+        ++blanks;
+        std::fill_n(g_dev.vram.begin(), static_cast<size_t>(fb.pitch / 4u) * fb.height, 0u);
+    }
+    static bool SetMode(u16 w, u16 h) { return VbeSetMode(w, h, 32u); }
+    bool Rebind(duetos::u64 phys, u32 w, u32 h, u32 pitch)
+    {
+        if (++rebinds == fail_rebind_on)
+            return false;
+        fb = BochsFramebuffer{phys, w, h, pitch};
+        return true;
+    }
+    static void EnableWriteCombining() {}
+    static void DropComposeBuffers() {}
+    static void Log(const char*) {}
+};
+
+void PaintPicture()
+{
+    std::fill(g_dev.vram.begin(), g_dev.vram.end(), 0x00ABCDEFu);
+    g_dev.offs = 0;
+    g_dev.offs_with_picture = 0;
+}
+
+// r4-1: the controller never goes off over a picture, whatever becomes of the
+// switch, and a request that is turned down before the device is touched
+// leaves the picture alone.
+void TestTheControllerGoesOffOverBlack()
+{
+    g_dev = Controller{};
+    ModelBackend be;
+    BochsVbeState st{};
+    EXPECT_TRUE(BochsProbe(be, st).available);
+
+    const u16 modes[][2] = {{1280, 720}, {1280, 800}, {800, 600}, {1920, 1080}, {kMaxX, kMaxY}, {1, 1}};
+    for (const auto& mode : modes)
+    {
+        PaintPicture();
+        EXPECT_TRUE(BochsApplyMode(be, st, mode[0], mode[1], nullptr) == DisplaySetModeResult::kApplied);
+        EXPECT_EQ(g_dev.offs, 1u);
+        EXPECT_EQ(g_dev.offs_with_picture, 0u);
+        EXPECT_TRUE(VisibleIsBlack());
+    }
+
+    // Programmed, then the framebuffer cannot follow: off twice, black twice.
+    PaintPicture();
+    be.fail_rebind_on = be.rebinds + 1u;
+    EXPECT_TRUE(BochsApplyMode(be, st, 1024, 768, nullptr) == DisplaySetModeResult::kRecoveredPrior);
+    EXPECT_EQ(g_dev.offs, 2u);
+    EXPECT_EQ(g_dev.offs_with_picture, 0u);
+
+    // Already there, or beyond the controller: nothing is painted over.
+    (void)BochsApplyMode(be, st, 1280, 800, nullptr);
+    PaintPicture();
+    const u32 blanks = be.blanks;
+    EXPECT_TRUE(BochsApplyMode(be, st, 1280, 800, nullptr) == DisplaySetModeResult::kApplied);
+    EXPECT_TRUE(BochsApplyMode(be, st, kMaxX + 1u, 800, nullptr) == DisplaySetModeResult::kFailed);
+    EXPECT_TRUE(BochsApplyMode(be, st, 0, 0, nullptr) == DisplaySetModeResult::kFailed);
+    EXPECT_EQ(be.blanks, blanks);
+    EXPECT_EQ(g_dev.offs, 0u);
+    EXPECT_TRUE(PictureIsIntact());
+}
+} // namespace
+
 int main()
 {
+    TestTheControllerGoesOffOverBlack();
+    g_dev = Controller{};
+
     // A switch, smaller and larger, and back.
     const u16 modes[][2] = {{800, 600}, {1920, 1080}, {1280, 800}, {kMaxX, kMaxY}};
     for (const auto& mode : modes)

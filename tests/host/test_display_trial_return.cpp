@@ -70,6 +70,7 @@ u32 g_fb_w = 1280;
 u32 g_fb_h = 800;
 bool g_set_mode_fails = false;
 bool g_set_mode_rolls_back = false; // refused after the device was touched
+bool g_set_mode_dies = false;       // ... and the way back failed as well
 u32 g_set_mode_calls = 0;
 std::string g_last_toast;
 bool g_last_toast_is_warning = false;
@@ -96,6 +97,7 @@ struct ActionLinePaint
     u32 text_y = 0;
     bool body_role = false;
     std::string key;    // the right-aligned key hint
+    u32 key_ink = 0;
     u32 key_right = 0;  // where it ends
     bool band = false;  // a filled shape behind the text
     bool round = false; // with round corners
@@ -200,9 +202,25 @@ bool DisplayModesetAvailable()
 {
     return true;
 }
+// The result for "refused, and the picture is gone", where there is one.
+template <class R> constexpr R LostResult(R plain_failure)
+{
+    if constexpr (requires { R::kFailedFrameLost; })
+    {
+        return R::kFailedFrameLost;
+    }
+    else
+    {
+        return plain_failure;
+    }
+}
 DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
 {
     ++g_set_mode_calls;
+    if (g_set_mode_dies)
+    {
+        return LostResult(DisplaySetModeResult::kFailed);
+    }
     if (g_set_mode_fails)
     {
         return DisplaySetModeResult::kFailed;
@@ -271,6 +289,7 @@ void ChromeTextDraw(ChromeTextRole role, u32 x, u32 y, const char* text, u32 fg,
     {
         g_action_paint.key = text;
         g_action_paint.key_right = x + ChromeTextMeasure(role, text);
+        g_action_paint.key_ink = fg;
         return;
     }
     g_action_paint.text = text;
@@ -852,6 +871,7 @@ struct SurfaceStandIn
 constexpr u32 kAccent = 0x002DD4BFu;
 constexpr u32 kActionLineY = 100u + 60u; // body top + cur_vy
 constexpr u32 kModeRowW = 320;
+u32 g_panel_scroll = 0; // how far the panel is scrolled
 void DrawActionLine(u32 bg, u32 fg, u32 dim, u32 warn_fg)
 {
     using duetos::drivers::video::BlendOver;
@@ -866,7 +886,7 @@ void DrawActionLine(u32 bg, u32 fg, u32 dim, u32 warn_fg)
     const u32 mode_row_w = kModeRowW;
     const u32 body_y0 = 100;
     const u32 body_y1 = 500;
-    const u32 scroll_y = 0;
+    const u32 scroll_y = g_panel_scroll;
     u32 cur_vy = 60;
     char line[96];
     u32 o = 0;
@@ -874,6 +894,10 @@ void DrawActionLine(u32 bg, u32 fg, u32 dim, u32 warn_fg)
     g_action_paint = ActionLinePaint{};
 #include "dtr_action_line_paint.inc"
     (void)cur_vy;
+}
+u32 HoveredRow()
+{
+    return g_hovered_mode;
 }
 ActionLinePaint PaintActionLine(u32 bg, u32 fg, u32 dim, u32 warn_fg, bool hovered)
 {
@@ -928,6 +952,7 @@ void ResetSettings()
     g_hovered_mode = 0xFFFFFFFFU;
     g_hovered_mode_action = false;
     g_mode_hover_stale = false;
+    g_panel_scroll = 0;
     g_sel = 0;
     g_pending = false;
     g_revert_deadline_ticks = 0;
@@ -1164,6 +1189,7 @@ void ResetAll()
     g_fb_h = 800;
     g_set_mode_fails = false;
     g_set_mode_rolls_back = false;
+    g_set_mode_dies = false;
     g_set_mode_calls = 0;
     g_last_toast.clear();
     g_toast_expire_tick = 0;
@@ -1990,6 +2016,18 @@ void TestAMouseApplyPaintsAtOnce()
     core::MouseReaderEndOfPacket();
     EXPECT_EQ(g_desktop_composes, 1u);
 
+    // r4-3: refused, and the old mode did not come back either. The device
+    // was touched twice, so this owes a frame as well.
+    ResetAll();
+    st::SelectMode(kMode1024);
+    g_set_mode_dies = true;
+    (void)st::ClickAction();
+    EXPECT_FALSE(st::TrialPending());
+    core::MouseReaderEndOfPacket();
+    EXPECT_EQ(g_desktop_composes, 1u);
+    core::MouseReaderEndOfPacket();
+    EXPECT_EQ(g_desktop_composes, 1u);
+
     for (const bool gate : {false, true})
     {
         ResetAll();
@@ -2092,6 +2130,27 @@ void TestTheKeepLineCanBeRead()
     EXPECT_TRUE(lit.band_rgb != p.band_rgb);
     EXPECT_EQ(lit.ink, p.ink);
     EXPECT_TRUE(readable(lit));
+
+    // r4-4: the key is the quieter of the two, also where the muted ink is
+    // too dark to be read on the button (Amber).
+    const auto ratio = [](const ActionLinePaint& q, u32 ink) { return video::ContrastRatioX1000(ink, q.fill); };
+    for (const bool hovered : {false, true})
+    {
+        p = st::PaintActionLine(0x00100800u, 0x00F5B73Au, 0x00705010u, kWarnOnDark, hovered);
+        EXPECT_TRUE(ratio(p, 0x00705010u) < video::kContrastTextMinX1000);
+        EXPECT_TRUE(ratio(p, p.key_ink) >= video::kContrastTextMinX1000);
+        EXPECT_TRUE(ratio(p, p.key_ink) <= ratio(p, p.ink));
+        // Where the muted ink reads, it stays.
+        p = st::PaintActionLine(0x000E1218u, 0x00EEF3F9u, 0x00A0A8B4u, kWarnOnDark, hovered);
+        EXPECT_EQ(p.key_ink, 0x00A0A8B4u);
+    }
+    // The same for the line of a trial that does not ask yet.
+    ResetAll();
+    ApplyMode(kMode1024);
+    p = st::PaintActionLine(0x00100800u, 0x00F5B73Au, 0x00705010u, kWarnOnDark, false);
+    EXPECT_TRUE(p.text.find("Checking") == 0u);
+    EXPECT_TRUE(readable(p));
+    EXPECT_TRUE(ratio(p, p.ink) <= ratio(p, 0x00F5B73Au));
 }
 
 // r3-6: the bitmap themes have no round corners, and High Contrast tells
@@ -2211,6 +2270,41 @@ void TestTheKeepLineSeesARestingPointer()
     EXPECT_EQ(hit(left, 499u, 0xFFFFFFFFu), st::kNoModeRow);
 }
 
+// r4-2: the wheel moves the list under a pointer that rests, and the packet
+// composes before it hands the pointer to the panel. The frame it paints
+// already shows the row that is now under the pointer.
+void TestTheHoverFollowsTheWheel()
+{
+    ResetAll();
+    const u32 rows_top = 100u + 8u + 12u;
+    g_pointer_x = st::kActionLineX + 30u;
+    g_pointer_y = rows_top + 5u;
+    (void)st::HoverPacket(0u, false);
+    st::RedrawActionLine();
+    EXPECT_EQ(st::HoveredRow(), 0u);
+    st::g_panel_scroll = 12u; // down one row
+    st::RedrawActionLine();
+    EXPECT_EQ(st::HoveredRow(), 1u);
+    st::g_panel_scroll = 40u; // the button, a gap below the last row
+    st::RedrawActionLine();
+    EXPECT_EQ(st::HoveredRow(), st::kNoModeRow);
+    EXPECT_TRUE(g_action_paint.text == "Apply selected");
+    EXPECT_TRUE(st::AnythingHovered());
+    st::g_panel_scroll = 200u; // past the list
+    st::RedrawActionLine();
+    EXPECT_FALSE(st::AnythingHovered());
+    st::g_panel_scroll = 0u;
+    st::RedrawActionLine();
+    EXPECT_EQ(st::HoveredRow(), 0u);
+
+    // Another window under the pointer: the wheel lights nothing up.
+    ResetAll();
+    g_window_under_pointer = 7u;
+    st::g_panel_scroll = 12u;
+    st::RedrawActionLine();
+    EXPECT_FALSE(st::AnythingHovered());
+}
+
 } // namespace
 
 int main()
@@ -2238,5 +2332,6 @@ int main()
     TestTheKeepLineCanBeRead();
     TestTheActionLineOnBitmapThemes();
     TestTheKeepLineSeesARestingPointer();
+    TestTheHoverFollowsTheWheel();
     return duetos_host_test::finish_main("display_trial_return");
 }
