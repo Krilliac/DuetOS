@@ -56,7 +56,7 @@ Overlaps to merge into one owner (OBSOLETE 2026-12-19: waves 2-4 merged; kept as
 **Security**
 - DONE (58a80fd12): E-S10: RtlGenRandom/CryptGenRandom are predictable. Use SYS_RANDOM_BYTES 212.
 - DONE (f4308b774): E-S5/S5b: Task Manager and live-update pass a PID as a TID.
-- PARTIAL: A-S7/B-S4: microphone read is now gated by kCapInput (fb97c1b97, d091b0c50); a dedicated capability is still open (backlog: ledger-deep-pass:mic-shares-kcapinput).
+- DONE: A-S7/B-S4: microphone read is gated by its own capability, kCapAudioCapture.
 - DONE (603203d7a): C-S1: Intel GPU dangling `g_intel_info`.
 - DONE (3820d94d0): D-S2: SMB2 is not signed after login.
 - DONE (ab0284645): A-S3: admin/admin and a passwordless guest. Autologin in release is tracked separately (backlog: core-diag-util:autologin-in-release).
