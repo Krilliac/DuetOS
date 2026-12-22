@@ -521,6 +521,7 @@ struct DirEntry
 struct Volume
 {
     u32 block_handle;
+    u32 block_generation; // BlockDeviceGeneration at mount; every transfer checks it
     u64 partition_offset_bytes;
     u64 volume_length_sectors;
     u32 fat_offset_sectors;

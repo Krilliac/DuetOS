@@ -237,6 +237,14 @@ position and the allocation hints are guarded by `g_exfat_mutex` through
 `ExfatGuard`: a sleeping mutex, re-entrant for nested calls, bypassed only
 before the scheduler runs.
 
+A volume keeps the block generation it was mounted on
+(`Volume::block_generation`) and every read, write and flush names it. After
+the device behind the handle was detached or replaced, the volume only
+returns I/O errors, as FAT32 and DuetFS do; the caches are keyed by the
+generation too. It keeps its slot until it is unmounted, and mounting the
+handle again reads the new disk into another slot
+(`tests/host/test_exfat_stale_device.cpp`).
+
 ## Capability / Privilege Surface
 
 Write functions are driver-level and used only by self-tests and host
