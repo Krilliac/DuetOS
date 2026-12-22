@@ -269,7 +269,7 @@ struct Fake
     u32 interrupts = 0;
     bool stdin_owner = false;
     std::string stdin_line;
-    bool console_paints = false; // the desktop keeps the kernel console hidden
+    bool console_tty = false;
     u32 active = 1;              // WindowActive
     u32 gone = ~u32{0};          // a window that has closed
 
@@ -914,13 +914,9 @@ ControlCenterAction ControlCenterTakePendingAction()
     return act;
 }
 // widget.cpp: SetDisplayMode.
-bool ConsoleIsPaintEnabled()
+void ConsoleSetTextMode(bool on)
 {
-    return g.console_paints;
-}
-void ConsoleSetPaintEnabled(bool enabled)
-{
-    g.console_paints = enabled;
+    g.console_tty = on;
 }
 namespace
 {
@@ -3570,19 +3566,16 @@ void TestTextModeKeysAreTheConsoles()
     EXPECT_TRUE(g.interrupts == 0 && g.stdin_line == "\x03");
 }
 
-// Text mode shows the console, also when the desktop keeps it hidden.
+// Text mode shows the console, also when the desktop keeps it hidden
+// (test_text_mode_console has the screen).
 void TestTextModePaintsTheConsole()
 {
-    for (const bool on_desktop : {false, true})
-    {
-        g.console_paints = on_desktop;
-        video::SetDisplayMode(video::DisplayMode::Tty);
-        EXPECT_TRUE(g.console_paints);
-        video::SetDisplayMode(video::DisplayMode::Tty); // chosen again from a menu
-        EXPECT_TRUE(g.console_paints);
-        video::SetDisplayMode(video::DisplayMode::Desktop);
-        EXPECT_EQ(g.console_paints, on_desktop);
-    }
+    video::SetDisplayMode(video::DisplayMode::Tty);
+    EXPECT_TRUE(g.console_tty);
+    video::SetDisplayMode(video::DisplayMode::Tty); // chosen again from a menu
+    EXPECT_TRUE(g.console_tty);
+    video::SetDisplayMode(video::DisplayMode::Desktop);
+    EXPECT_FALSE(g.console_tty);
     // On black: dark ink of a light theme becomes light, any other stays.
     EXPECT_TRUE(video::TextModeInk(0x000F172Au) == 0x00E8EDF2u && video::TextModeInk(0u) == 0x00E8EDF2u);
     EXPECT_TRUE(video::TextModeInk(0x00FFA830u) == 0x00FFA830u && video::TextModeInk(0x0080F088u) == 0x0080F088u);

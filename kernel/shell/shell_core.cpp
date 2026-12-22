@@ -18,6 +18,7 @@
 #include "arch/x86_64/rtc.h"
 #include "core/panic.h"
 #include "drivers/video/console.h"
+#include "drivers/video/widget.h"
 #include "sched/loadavg.h"
 #include "sched/sched.h"
 
@@ -116,7 +117,9 @@ void CmdConsole(u32 argc, char** argv)
         }
     }
     duetos::drivers::video::ConsoleSetPaintEnabled(target_state);
-    ConsoleWrite("console paint -> ");
+    // Text mode always shows the console: there it is the desktop's setting.
+    const bool text_mode = duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty;
+    ConsoleWrite(text_mode ? "console paint on the desktop -> " : "console paint -> ");
     ConsoleWriteln(target_state ? "visible" : "hidden");
 }
 

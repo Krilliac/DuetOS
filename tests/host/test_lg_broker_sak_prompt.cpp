@@ -72,7 +72,7 @@ std::vector<KeyEvent> g_handed_back;
 int g_prompts_run = 0;
 // Sampled each time the prompt asks for the next key.
 std::vector<bool> g_secure_at_read;
-std::vector<std::string> g_mask_at_read; // what a compose would have painted in the field
+std::vector<std::string> g_mask_at_read;  // what a compose would have painted in the field
 std::vector<std::string> g_shown_at_read; // text mode: what is on the screen
 int g_read_under_lock = 0;                // the reader would sleep with the compositor lock held
 int g_lock_twice = 0;                     // the lock does not nest: a deadlock in the kernel

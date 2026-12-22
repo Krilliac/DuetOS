@@ -3920,15 +3920,7 @@ void SetDisplayMode(DisplayMode mode)
 {
     // Text mode is the console, so it paints there, also when the desktop
     // keeps it hidden behind the wallpaper (the default).
-    static constinit bool s_paints_on_desktop = false;
-    if (mode != g_display_mode)
-    {
-        if (mode == DisplayMode::Tty)
-        {
-            s_paints_on_desktop = ConsoleIsPaintEnabled();
-        }
-        ConsoleSetPaintEnabled(mode == DisplayMode::Tty || s_paints_on_desktop);
-    }
+    ConsoleSetTextMode(mode == DisplayMode::Tty);
     g_display_mode = mode;
 }
 

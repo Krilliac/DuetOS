@@ -96,6 +96,8 @@ constinit u32 g_shell_serial_mirror = 0;
 // OFF so the 80x40 region is reclaimed for the desktop. Bytes
 // keep flowing into the buffer + the mirror regardless.
 constinit bool g_paint_enabled = true;
+// Text mode is on: painted whatever the toggle says.
+constinit bool g_text_mode = false;
 
 // Mirror callback for shell-slot writes. Single slot — a future
 // fan-out (if multiple terminals or a log scope want copies) just
@@ -426,7 +428,7 @@ void ConsoleWriteKlog(const char* s)
 
 void ConsoleRedraw()
 {
-    if (!__atomic_load_n(&g_paint_enabled, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&g_paint_enabled, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_text_mode, __ATOMIC_ACQUIRE))
     {
         return;
     }
@@ -442,6 +444,11 @@ void ConsoleRedraw()
 void ConsoleSetPaintEnabled(bool enabled)
 {
     __atomic_store_n(&g_paint_enabled, enabled, __ATOMIC_RELEASE);
+}
+
+void ConsoleSetTextMode(bool on)
+{
+    __atomic_store_n(&g_text_mode, on, __ATOMIC_RELEASE);
 }
 
 bool ConsoleIsPaintEnabled()

@@ -159,6 +159,9 @@ void ConsoleEnableSerialMirror(bool on);
 // ---------------------------------------------------------------
 
 void ConsoleSetPaintEnabled(bool enabled);
+/// Text mode shows nothing but the console, so while it is on the toggle above
+/// is only the desktop's setting. Set by SetDisplayMode (widget.cpp).
+void ConsoleSetTextMode(bool on);
 bool ConsoleIsPaintEnabled();
 
 // ---------------------------------------------------------------
