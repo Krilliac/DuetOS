@@ -50,6 +50,8 @@
 #include "syscall/syscall.h"
 #include "drivers/audio/pcspk.h"
 #include "drivers/input/ps2mouse.h"
+#include "drivers/video/aero_start_menu.h"
+#include "drivers/video/duet_start_menu.h"
 #include "drivers/video/font8x8.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/gui_send_service.h"
@@ -3326,18 +3328,22 @@ void DoWinTrackPopup(arch::TrapFrame* frame)
     for (u32 i = 0; i < req.count; ++i)
     {
         const TpItemWire& w = req.items[i];
-        for (u32 c = 0; c < kTpLabelMax; ++c)
+        for (u32 c = 0, tabs = 0; c < kTpLabelMax; ++c)
         {
             char ch = w.label[c];
             // Sanitise: replace non-printable / non-ASCII with
             // '?' so the menu renderer doesn't trip on stray
-            // bytes. Spaces and printable ASCII pass through.
+            // bytes. Spaces and printable ASCII pass through, and so
+            // does the first TAB: it splits "Label\tShortcut"
+            // (menu_layout.h draws the shortcut right-aligned).
             if (ch == '\0')
             {
                 g_tp_labels[i][c] = '\0';
                 break;
             }
-            if (ch < 0x20 || static_cast<unsigned char>(ch) > 0x7E)
+            if (ch == '\t' && tabs == 0)
+                ++tabs;
+            else if (ch < 0x20 || static_cast<unsigned char>(ch) > 0x7E)
                 ch = '?';
             g_tp_labels[i][c] = ch;
         }
@@ -3409,6 +3415,13 @@ void DoWinTrackPopup(arch::TrapFrame* frame)
         ay = 0;
     else if (ay > max_ay)
         ay = max_ay;
+    // An open start menu takes the first press and the keys, and the popup
+    // is drawn on its layer (menu.cpp: never open together), so a popup a
+    // program raises over one would be dead. The start menu goes.
+    if (DuetStartMenuIsOpen())
+        DuetStartMenuClose();
+    if (AeroStartMenuIsOpen())
+        AeroStartMenuClose();
     MenuOpen(g_tp_items, req.root_count, static_cast<u32>(ax), static_cast<u32>(ay), kTrackPopupSentinelCtx);
     DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
     CompositorUnlock();
