@@ -78,8 +78,8 @@ identity in a reserved root file, `SYSVOL.DAT` (64 bytes: magic, roles
 System / Esp, identity kind, partition GUID, a random install id shared by
 the ESP and system volume of one install, CRC32). The system volume is the
 one writable owned non-RAM volume whose record names its own GPT partition
-GUID. Probe order and removable vs fixed play no part: DuetOS may run from
-USB.
+GUID. Probe order plays no part. Only fixed, non-USB disks present at boot
+can hold the system volume; a volume on USB is treated as foreign.
 
 A selection, from the records or by legacy adoption, is only made at the
 end of a probe-all pass, which sees every registered block device. A single
@@ -117,9 +117,10 @@ selection (`SystemVolumeFreezeSelection`) and becomes the hotplug watcher
 - Every second (`kSystemVolumeHotplugPollTicks`) the watcher compares the
   non-RAM block registry fingerprint (handles plus generations) and, when it
   moved, runs `SystemVolumeLateStoragePass` under the storage-pass mutex: a
-  GPT probe of new whole disks, then `Fat32ProbeNewBlockDevices`. A
-  re-attached NVMe / AHCI disk or a USB stick gets its partition views and
-  FAT32 volumes.
+  GPT probe of new whole disks, then `Fat32ProbeNewBlockDevices`. A disk or
+  stick attached later gets its partition views, but its FAT32 volumes are
+  refused as foreign, even on a re-attached DuetOS disk. Mount them
+  read-only with `mount -t fat32`.
 - GAP: those volumes are not mounted under `/disk/N`; the hot-plug
   auto-mount policy (including `/disk/N` slot naming) is not wired.
 

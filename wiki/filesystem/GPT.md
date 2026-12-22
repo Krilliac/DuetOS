@@ -14,8 +14,9 @@ identification.
 
 ## Validation
 
-1. **Protective MBR**: read sector 0, expect a single partition entry
-   of type `0xEE` covering the disk.
+1. **Protective MBR**: read sector 0, require the `0x55AA` signature and
+   at least one of the four entries with type `0xEE`. Its start and length
+   are not checked, so a hybrid MBR is accepted.
 2. **Primary GPT header**: read sector 1, validate signature
    (`EFI PART`), header CRC, header size, my-LBA == 1.
 3. **Partition entry array**: read the entry array starting at the
@@ -57,9 +58,9 @@ when `last_usable_lba` reaches the backup entry array at the disk tail. Host pro
   re-attached disk again, which brings its `<parent>pN` views back. A
   full registry reuses the highest stale slot that no newer live record
   of the same handle follows ("newest record wins" holds).
-  `GptFindCrashDumpRegion` searches newest-first but does not check the
-  generation (it runs at panic time and must not take the block-registry
-  lock). The re-probe only happens while the late storage pass runs (the
+  `GptFindCrashDumpRegion` takes the handle's live generation from a
+  lock-free panic-safe read and accepts only the newest record with that
+  generation; a stale record fails closed. The re-probe only happens while the late storage pass runs (the
   settle window after the last block-registry change, see
   `fs/system_volume.h`); a disk re-attached after that window closes
   shows no partitions until the next probe-all. Host test:
@@ -68,15 +69,13 @@ when `last_usable_lba` reaches the backup entry array at the disk tail. Host pro
   `kernel/fs/installer.{h,cpp}` +
   `kernel/shell/shell_storage.cpp::CmdInstall`). The
   `install <handle> INSTALL` shell command lays down a 3-partition
-  layout (ESP, system, crash-dump) backed by `GptInitDisk`,
+  layout (ESP, system, crash-dump) backed by `GptInitDiskForGeneration`,
   formats ESP + system with `Fat32Format`, and mounts the result.
   Crash-dump partition uses `kDuetCrashDumpTypeGuid` so the
   panic-time NVMe / AHCI dump path discovers it via
-  `GptFindCrashDumpRegion` next boot. **Bootloader-bytes copy**
-  (writing real `BOOTX64.EFI` + `duetos-kernel.elf` into the
-  freshly-formatted ESP) is the residual — see
-  [`Daily-Driver-Readiness`](../reference/Daily-Driver-Readiness.md)
-  Tier 0 for the path forward.
+  `GptFindCrashDumpRegion` next boot. The installer then stages the GRUB
+  EFI image, both slot kernels and `grub.cfg` on the ESP; see
+  [Boot Slots, Installer Integration](Boot-Slots.md#installer-integration).
 
 ## Capability / Privilege Surface
 
