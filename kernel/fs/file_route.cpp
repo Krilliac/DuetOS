@@ -3147,9 +3147,20 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
             return false;
         if (::duetos::security::PersistenceCheck(rv_abs, "truncate"))
             return false;
+        const ::duetos::fs::quota::QuotaHookResize quota_file(
+            true, {::duetos::fs::quota::QuotaHookBackend::RamVol, 0u, nullptr},
+            [&rv_abs]
+            {
+                duetos::u64 size = 0;
+                return duetos::fs::RamVolStat(rv_abs, &size, nullptr, nullptr) ? size : duetos::u64(0);
+            });
+        ::duetos::fs::quota::QuotaHookReservation growth(quota_file.Target(), 0u, quota_file.Old(),
+                                                         quota_file.GrownTo(new_size));
         duetos::u64 ram_node = 0;
-        if (!duetos::fs::RamVolTruncate(rv_abs, new_size, &ram_node))
+        if (!growth.Ok() || !duetos::fs::RamVolTruncate(rv_abs, new_size, &ram_node))
             return false;
+        growth.Keep();
+        quota_file.ShrunkTo(new_size);
         PageCacheNoteBackingTruncate(BackingIdentityOf(::duetos::core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
                                      rv_abs, new_size);
         ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::RamVol, 0), rv_abs,
@@ -3169,6 +3180,18 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
     const fat32::Volume* vol = fat32::Fat32Volume(disk_idx);
     if (vol == nullptr)
         return false;
+    const ::duetos::fs::quota::QuotaHookResize quota_file(
+        true, {::duetos::fs::quota::QuotaHookBackend::Fat32, disk_idx, nullptr},
+        [vol, &disk_rest]
+        {
+            fat32::DirEntry now{};
+            return fat32::Fat32LookupPath(vol, disk_rest, &now) ? static_cast<duetos::u64>(now.size_bytes)
+                                                                : duetos::u64(0);
+        });
+    ::duetos::fs::quota::QuotaHookReservation growth(quota_file.Target(), 0u, quota_file.Old(),
+                                                     quota_file.GrownTo(new_size));
+    if (!growth.Ok())
+        return false; // over the disk quota
     // Identity captured under the same volume-lock hold as the truncate.
     fat32::DirEntry before{};
     bool trunc_ok = false;
@@ -3181,6 +3204,8 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
     }
     if (!trunc_ok)
         return false;
+    growth.Keep();
+    quota_file.ShrunkTo(new_size);
     PageCacheNoteBackingTruncate(BackingIdentityFat32(disk_idx, before), disk_rest, new_size);
     ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Fat32, disk_idx), disk_rest,
                                          ::duetos::fs::FsWatchMask::kModify);
