@@ -12,11 +12,12 @@
 // leave the picture alone. Whoever clears the memory also tells the
 // compositor that the frame it presented last is gone.
 //
-// Between the write that switches the controller off and the one that switches
-// it on in the new mode the adapter falls back to its legacy VGA decode of the
-// same memory: the old picture as stripes. BochsApplyMode (modeset_bochs.h)
-// therefore runs here over the real VbeSetMode, and the model notes what was
-// in the visible memory when the controller went off.
+// While the controller is off the adapter falls back to its legacy VGA decode:
+// the same memory, one byte a pixel, through the 256-entry palette. That is the
+// picture as a screen of stripes, for the moment of a mode switch and for as
+// long as DPMS keeps the display off. The model notes every time the
+// controller goes off and that decode shows anything but black. BochsApplyMode
+// (modeset_bochs.h) runs here over the real VbeSetMode.
 
 #include "host_test_helper.h"
 
@@ -41,8 +42,11 @@ struct Controller
     u16 regs[10] = {0xB0C5, 1280, 800, 32, 0x41, 0, 1280, 800, 0, 0};
     std::vector<u32> vram = std::vector<u32>(static_cast<size_t>(kMaxX) * kMaxY, 0x00ABCDEFu);
     u32 clears = 0;
+    // The palette as the firmware leaves it: any entry may be a colour.
+    std::vector<u16> palette = std::vector<u16>(256u * 3u, 0x2Au);
+    u32 palette_at = 0;
     u32 offs = 0;              // ENABLED went from 1 to 0
-    u32 offs_with_picture = 0; // ... while the visible memory held a picture
+    u32 offs_with_picture = 0; // ... and the legacy decode showed something
 };
 Controller g_dev;
 u32 g_snapshot_drops = 0;
@@ -58,10 +62,28 @@ bool PictureIsIntact()
     return std::all_of(g_dev.vram.begin(), g_dev.vram.end(), [](u32 px) { return px == 0x00ABCDEFu; });
 }
 
+// What the adapter shows while the controller is off.
+bool LegacyDecodeIsBlack()
+{
+    return VisibleIsBlack() ||
+           std::all_of(g_dev.palette.begin(), g_dev.palette.end(), [](u16 level) { return level == 0u; });
+}
+
 } // namespace
 
 namespace duetos::arch
 {
+void Outb(u16 port, duetos::u8 value)
+{
+    if (port == 0x3C8)
+    {
+        g_dev.palette_at = value * 3u;
+        return;
+    }
+    EXPECT_EQ(port, 0x3C9);
+    g_dev.palette[g_dev.palette_at] = value;
+    g_dev.palette_at = (g_dev.palette_at + 1u) % (256u * 3u);
+}
 void Outw(u16 port, u16 value)
 {
     if (port == 0x01CE)
@@ -74,7 +96,7 @@ void Outw(u16 port, u16 value)
     if (g_dev.index == kEnable && (value & 0x01) == 0 && (g_dev.regs[kEnable] & 0x01) != 0)
     {
         ++g_dev.offs;
-        g_dev.offs_with_picture += VisibleIsBlack() ? 0u : 1u;
+        g_dev.offs_with_picture += LegacyDecodeIsBlack() ? 0u : 1u;
     }
     if (g_dev.index == kEnable && (value & 0x01) != 0 && (g_dev.regs[kEnable] & 0x01) == 0 && (value & 0x80) == 0)
     {
@@ -134,17 +156,11 @@ struct ModelBackend
     BochsFramebuffer fb{kBar0, 1280u, 800u, 1280u * 4u};
     u32 fail_rebind_on = 0; // the Nth call fails
     u32 rebinds = 0;
-    u32 blanks = 0;
 
     static bool ModesetBlocked() { return false; }
     static BochsPciBar FindPci() { return BochsPciBar{BochsPciStatus::kFound, kBar0, 32ull << 20}; }
     static VbeCaps QueryCaps() { return VbeQuery(); }
     BochsFramebuffer Framebuffer() const { return fb; }
-    void BlankSurface()
-    {
-        ++blanks;
-        std::fill_n(g_dev.vram.begin(), static_cast<size_t>(fb.pitch / 4u) * fb.height, 0u);
-    }
     static bool SetMode(u16 w, u16 h) { return VbeSetMode(w, h, 32u); }
     bool Rebind(duetos::u64 phys, u32 w, u32 h, u32 pitch)
     {
@@ -195,19 +211,44 @@ void TestTheControllerGoesOffOverBlack()
     // Already there, or beyond the controller: nothing is painted over.
     (void)BochsApplyMode(be, st, 1280, 800, nullptr);
     PaintPicture();
-    const u32 blanks = be.blanks;
     EXPECT_TRUE(BochsApplyMode(be, st, 1280, 800, nullptr) == DisplaySetModeResult::kApplied);
     EXPECT_TRUE(BochsApplyMode(be, st, kMaxX + 1u, 800, nullptr) == DisplaySetModeResult::kFailed);
     EXPECT_TRUE(BochsApplyMode(be, st, 0, 0, nullptr) == DisplaySetModeResult::kFailed);
-    EXPECT_EQ(be.blanks, blanks);
     EXPECT_EQ(g_dev.offs, 0u);
     EXPECT_TRUE(PictureIsIntact());
+}
+
+// The same decode shows for as long as DPMS keeps the display off, and in the
+// middle of a capability query (every DPMS change asks one first).
+void TestADisplayThatIsOffIsBlack()
+{
+    g_dev = Controller{};
+    PaintPicture();
+    EXPECT_TRUE(VbeQuery().enabled);
+    EXPECT_EQ(g_dev.offs, 0u); // it asks without switching anything off
+    EXPECT_TRUE(VbeSetEnabled(false));
+    EXPECT_EQ(g_dev.offs, 1u);
+    EXPECT_EQ(g_dev.offs_with_picture, 0u);
+    EXPECT_TRUE(LegacyDecodeIsBlack());
+    // Off already: a query neither wakes it nor claims it is on.
+    EXPECT_FALSE(VbeQuery().enabled);
+    EXPECT_EQ(g_dev.regs[4] & 0x01, 0);
+    EXPECT_TRUE(VbeSetEnabled(true));
+    EXPECT_TRUE(PictureIsIntact());
+
+    // A driver-domain restart or another owner of the DAC loads the palette
+    // again: the next time the display goes off it is black all the same.
+    g_dev.palette.assign(256u * 3u, 0x3Fu);
+    EXPECT_TRUE(VbeSetEnabled(false));
+    EXPECT_EQ(g_dev.offs_with_picture, 0u);
+    EXPECT_TRUE(VbeSetEnabled(true));
 }
 } // namespace
 
 int main()
 {
     TestTheControllerGoesOffOverBlack();
+    TestADisplayThatIsOffIsBlack();
     g_dev = Controller{};
 
     // A switch, smaller and larger, and back.
