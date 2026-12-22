@@ -234,8 +234,9 @@ void FeInv(Fe* r, const Fe& a)
     Fe acc = kFeOneMont;
     for (u32 w = 0u; w < 8u; ++w)
     {
-        for (u32 bit = 32u; bit-- > 0u;)
+        for (u32 n = 32u; n > 0u; --n)
         {
+            const u32 bit = n - 1u;
             FeMul(&acc, acc, acc);
             if (((kPMinus2Be[w] >> bit) & 1u) != 0u)
                 FeMul(&acc, acc, a);

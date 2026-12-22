@@ -16,7 +16,8 @@ void Inc32(u8 ctr[16])
 {
     for (u32 i = 16; i-- > 12;)
     {
-        ++ctr[i];
+        // Truncated by the cast: ++ on a byte is an implicit conversion, which -fsanitize=integer reports.
+        ctr[i] = static_cast<u8>(ctr[i] + 1u);
         if (ctr[i] != 0)
             return;
     }

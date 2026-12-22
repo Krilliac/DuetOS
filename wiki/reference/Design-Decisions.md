@@ -20210,3 +20210,10 @@ Rejected:
 Rejected:
 - Making `Saturating<T>` itself atomic. Most of its counters are bumped under a lock, some on every frame allocation, and would pay a locked instruction for nothing.
 - Taking `g_kheap_lock` for the count. The slab route exists to stay out of that lock.
+
+### GHASH block intermediates live in the object (2026-12-22, n-ghash-san)
+
+- **Decision:** the fourteen words `Ghash::Block` computes are a member of `Ghash`. The wipe on destruction covers them.
+- **Why:** they are functions of the subkey H, and the multiplication before ctmul64 wiped its intermediates. A wipe inside `Block` costs speed on the AEAD path (host, GHASH alone, best of many, ns/byte at 16 KiB: 1.39 without a wipe, 2.19 with `VolatileZero` per block, 1.67 with a word-wise volatile wipe per block, 1.38 with the member). The object is wiped word by word: byte by byte, the larger object cost about 16 % on 64-byte inputs (1.70 against 1.98; word by word 1.75).
+- **Rules out:** a per-block wipe; claiming that nothing of H stays on the stack. Compiler temporaries and the helpers' frames are outside what C++ can wipe, above all under `-O0` with UBSan.
+- **Revisit when:** `Ghash` objects start to live longer than one record, so that the last block's intermediates stay in memory for long.

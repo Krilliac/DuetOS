@@ -73,7 +73,8 @@ void Prf(const u8* key, u32 key_len, const char* label, const u8* seed, u32 seed
         for (u32 i = 0; i < take; ++i)
             out[produced + i] = mac[i];
         produced += take;
-        ++counter;
+        // The 256th block, the last one allowed, takes the counter back to zero.
+        counter = static_cast<u8>(counter + 1u);
     }
 }
 

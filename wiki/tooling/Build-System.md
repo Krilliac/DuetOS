@@ -108,7 +108,9 @@ make the build unbootable or unusable rather than more-checked:
   …) this is *thousands* of false-positive incidents per boot —
   enough to prevent the boot from completing inside the QEMU
   smoke window. Lives in `x86_64-debug-san` for targeted
-  conversion/truncation hunts.
+  conversion/truncation hunts. The host test `ubsan_integer_kat`
+  (clang only) runs the crypto self-tests and a few wrapping
+  kernel functions under the same family with every report fatal.
 - `-Wconversion` / `-Wsign-conversion` as a build-floor gate. Same
   reason as the integer sanitizer above: the kernel narrows
   deliberately and pervasively (network header fields are `u16`,
