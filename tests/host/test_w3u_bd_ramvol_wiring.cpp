@@ -343,6 +343,13 @@ bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBacken
         std::strncpy(out->backend_path, path[cut] == '\0' ? "/" : path + cut, sizeof(out->backend_path) - 1);
         return true;
     }
+    if (UnderMount(path, "/exfat"))
+    {
+        out->backend = VfsBackend::Exfat;
+        out->read_only = true;
+        std::strncpy(out->backend_path, path + 6, sizeof(out->backend_path) - 1);
+        return true;
+    }
     if (std::strncmp(path, "/tmp/", 5) == 0 || std::strcmp(path, "/tmp") == 0)
     {
         out->backend = VfsBackend::RamVol;
@@ -385,6 +392,11 @@ VfsNode VfsResolveForProcess(const core::Process*, const char* path, u64)
         std::strncpy(n.backend_path, path[4] == '\0' ? "/" : path + 4, sizeof(n.backend_path) - 1);
         return n;
     }
+    if (UnderMount(path, "/exfat"))
+    {
+        n.backend = VfsBackend::Exfat;
+        return n;
+    }
     if (path != nullptr && (std::strncmp(path, "/duet/", 6) == 0 || std::strncmp(path, "/duetro/", 8) == 0))
     {
         n.backend = VfsBackend::DuetFs;
@@ -399,7 +411,7 @@ VfsNode VfsResolveForProcess(const core::Process*, const char* path, u64)
 
 bool VfsNodeIsValid(const VfsNode& n)
 {
-    return n.backend == VfsBackend::Smb2 || n.backend == VfsBackend::Nfs3;
+    return n.backend == VfsBackend::Smb2 || n.backend == VfsBackend::Nfs3 || n.backend == VfsBackend::Exfat;
 }
 bool VfsNodeIsDir(const VfsNode& n)
 {
@@ -1110,6 +1122,18 @@ void TestLinuxNetworkMounts()
     EXPECT_EQ(li::OpenCanonicalPath(&proc, "/fatro/a.txt", 0x200u, true, 0), li::kEROFS);
     EXPECT_EQ(g_fat0_calls, 0);
     EXPECT_EQ(li::OpenCanonicalPath(&proc, "/fatro/a.txt", 0, true, 0), 5);
+    // Access mode 3 is neither O_WRONLY nor O_RDWR, but write() takes it for one
+    // that may write (Linux asks for read and write permission).
+    EXPECT_EQ(li::OpenCanonicalPath(&proc, "/fatro/a.txt", 0x3u, true, 0), li::kEROFS);
+    EXPECT_EQ(li::OpenCanonicalPath(&proc, "/exfat/a.txt", 0x3u, true, 0), li::kEROFS);
+    EXPECT_EQ(li::OpenCanonicalPath(&proc, "/exfat/a.txt", 0x2u, true, 0), li::kEROFS);
+    EXPECT_EQ(li::OpenCanonicalPath(&proc, "/exfat/a.txt", 0, true, 0), 7);
+    // A DuetFS volume mounted read-only on a writable device: write() does not
+    // look at the mount, so open must refuse.
+    for (const u64 mode : {0x1u, 0x2u, 0x3u})
+        EXPECT_EQ(li::OpenCanonicalPath(&proc, "/duetro/f", mode, true, 0), li::kEROFS);
+    EXPECT_EQ(li::OpenCanonicalPath(&proc, "/duetro/f", 0, true, 0), 7);
+    EXPECT_EQ(li::OpenCanonicalPath(&proc, "/duet/f", 0x2u, true, 0), 7);
     // A path no mount covers still reaches volume 0.
     g_fat0_calls = 0;
     EXPECT_EQ(li::OpenCanonicalPath(&proc, "/docs/a.txt", kCreate, true, 0), 5);

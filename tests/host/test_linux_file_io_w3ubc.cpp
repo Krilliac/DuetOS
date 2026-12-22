@@ -75,6 +75,7 @@ struct FakeFd
 
 duetos::core::Process g_proc{};
 FakeFd g_fds[16];
+int g_fat_writes = 0; // writes that reached a FAT32 volume
 std::string g_ram;    // the RamVol file
 std::string g_duet;   // the DuetFS file
 std::string g_memfd;  // the memfd
@@ -509,6 +510,7 @@ bool Fat32LookupPath(const Volume*, const char*, DirEntry*)
 }
 i64 Fat32WriteInPlace(const Volume*, const DirEntry*, u64, const void*, u64)
 {
+    ++g_fat_writes;
     return -1;
 }
 i64 Fat32CreateAtPath(const Volume*, const char*, const void*, u64)
@@ -517,6 +519,7 @@ i64 Fat32CreateAtPath(const Volume*, const char*, const void*, u64)
 }
 i64 Fat32AppendAtPath(const Volume*, const char*, const void*, u64)
 {
+    ++g_fat_writes;
     return -1;
 }
 i64 Fat32AppendAtSlot(const Volume*, u64, u64, const void*, u64)
@@ -879,6 +882,33 @@ void OpenDuetFs(u32 fd, u32 flags, u32 size_mirror)
     g_fds[fd].size = size_mirror;
     g_fds[fd].status_flags = flags;
     g_fds[fd].path = "/mnt/f";
+}
+
+// Lane d-rofs: a descriptor on a tier the Linux ABI cannot write (ext4, NTFS,
+// exFAT) never writes, whatever its access mode says. open(path, 3) used to give
+// one with access mode 3, and write() then took its volume index and first
+// cluster for ones on a FAT32 volume: for exFAT volume 0 the system disk.
+void TestWriteToReadOnlyTierNeverReachesFat32()
+{
+    for (const u8 backing : {core::Process::kLinuxFdBackingExt4, core::Process::kLinuxFdBackingNtfs,
+                             core::Process::kLinuxFdBackingExfat})
+    {
+        for (const u32 mode : {0x1u, 0x2u, 0x3u})
+        {
+            Reset();
+            g_fat_writes = 0;
+            g_fds[3].state = 2;
+            g_fds[3].backing = backing;
+            g_fds[3].first_cluster = 5;
+            g_fds[3].size = 2; // two bytes in place, the rest an append
+            g_fds[3].status_flags = mode;
+            g_fds[3].path = "/f";
+            EXPECT_EQ(DoWrite(3, Addr("AAAA"), 4), kEROFS);
+            g_fds[3].size = 0;
+            EXPECT_EQ(DoWrite(3, Addr("AAAA"), 4), kEROFS);
+            EXPECT_EQ(g_fat_writes, 0);
+        }
+    }
 }
 
 // B19: another description's append lands inside our size-probe window.
@@ -1458,6 +1488,7 @@ void TestWriteStampsMtime()
 
 int main()
 {
+    TestWriteToReadOnlyTierNeverReachesFat32();
     TestWritePublishesModify();
     TestWriteStampsMtime();
     TestAppendRaceRamVol();

@@ -6021,6 +6021,7 @@ host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "
 host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 RenameCanonical" lmg_rename)
 host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 LinuxDuetFsReadOnlyCreateError" lmg_ro_create_error)
 host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 DoTruncate" lmg_do_truncate)
+host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 DoSymlinkat" lmg_do_symlinkat)
 host_kernel_function(linux_mount_gate_rofs subsystems/linux/syscall_pathutil.cpp "const char* StripFatPrefix" lmg_strip_fat_prefix)
 host_kernel_function_optional(linux_mount_gate_rofs subsystems/linux/syscall_fs_mut.cpp "i64 RefusalAfterLookup" lmg_refusal_after_lookup)
 

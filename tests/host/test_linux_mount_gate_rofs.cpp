@@ -23,6 +23,7 @@
 #include "fs/page_cache_identity.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
+#include "mm/paging.h"
 #include "proc/process.h"
 #include "security/canary.h"
 #include "subsystems/linux/cgroup_linux.h"
@@ -32,6 +33,7 @@
 #include "subsystems/linux/linux_mount_gate.h"
 #endif
 
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <string>
@@ -54,6 +56,7 @@ struct FakeMount
     fs::VfsBackend backend;
     bool read_only; // of the mount entry
     Covered state;
+    u32 handle = 0; // FAT32 volume index or DuetFS block handle
 };
 
 FakeMount g_mounts_fake[] = {
@@ -66,7 +69,10 @@ FakeMount g_mounts_fake[] = {
     {"/gone", fs::FsType::Fat32, fs::VfsBackend::Fat32, false, Covered::Stale},
     {"/fatro", fs::FsType::Fat32, fs::VfsBackend::Fat32, true, Covered::Mapped},
     {"/disk/0", fs::FsType::Fat32, fs::VfsBackend::Fat32, false, Covered::Mapped},
-    {"/duetro", fs::FsType::DuetFs, fs::VfsBackend::DuetFs, true, Covered::Mapped},
+    {"/usb", fs::FsType::Fat32, fs::VfsBackend::Fat32, false, Covered::Mapped, 1},
+    {"/duetro", fs::FsType::DuetFs, fs::VfsBackend::DuetFs, true, Covered::Mapped, 3},
+    {"/duet", fs::FsType::DuetFs, fs::VfsBackend::DuetFs, false, Covered::Mapped, 4},
+    {"/tmp", fs::FsType::RamVol, fs::VfsBackend::RamVol, false, Covered::Mapped},
 };
 
 const FakeMount* FindMount(const char* path, const char** sub)
@@ -86,7 +92,8 @@ const FakeMount* FindMount(const char* path, const char** sub)
 std::map<std::string, bool> g_fat; // volume 0: path without leading '/' -> is directory
 int g_fat_mutations = 0;
 int g_duet_mutations = 0;
-fs::fat32::Volume g_volume{};
+int g_ram_mutations = 0;
+fs::fat32::Volume g_volumes[2]{};
 core::Process g_proc{};
 bool g_remote_exists = false; // what stat says about a path on a mount
 } // namespace
@@ -167,6 +174,7 @@ bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBacken
         return false;
     out->backend = m != nullptr ? m->backend : VfsBackend::Ramfs;
     out->read_only = m != nullptr ? m->read_only : true;
+    out->handle = m != nullptr ? m->handle : 0;
     out->expected_block_generation = 1;
     std::strncpy(out->backend_path, sub, sizeof(out->backend_path) - 1);
     return true;
@@ -176,7 +184,7 @@ u32 FsWatchNewCookie()
 {
     return 1;
 }
-// No path in this test maps to RamVol.
+// RamVol (/tmp) is only an endpoint of a rename to another mount.
 bool RamVolStat(const char*, u64*, bool*, bool*)
 {
     return false;
@@ -193,6 +201,11 @@ bool RamVolRmdir(const char*)
 {
     return false;
 }
+bool RamVolSymlink(const char*, const char*)
+{
+    ++g_ram_mutations;
+    return true;
+}
 bool RamVolStatWithNode(const char*, u64*, bool*, bool*, u64*)
 {
     return false;
@@ -203,6 +216,7 @@ bool RamVolTruncateNode(u64, u64, i64*, u64*)
 }
 RamVolRenameStatus RamVolRenameEx(const char*, const char*, RamVolRenameMode)
 {
+    ++g_ram_mutations;
     return RamVolRenameStatus::NotFound;
 }
 
@@ -241,6 +255,12 @@ void Rename(const FileTimesKey&, const FileTimesKey&, bool, u64) {}
 
 namespace duetos::mm
 {
+UserStringCopyResult CopyUserCString(char* dst, u64 cap, const void* src)
+{
+    std::strncpy(dst, static_cast<const char*>(src), cap - 1);
+    dst[cap - 1] = '\0';
+    return UserStringCopyResult{UserStringCopyStatus::Ok, std::strlen(dst)};
+}
 void PageCacheNoteFileTruncate(const PageCacheFileIdentity&, u64) {}
 } // namespace duetos::mm
 
@@ -275,6 +295,13 @@ u32 DuetFsRenameTracked(const Device*, u32, const u8*, usize, const u8*, usize)
 extern "C" u32 duetfs_lookup(const Device*, const u8* path, usize, LookupResult* out)
 {
     *out = LookupResult{};
+    if (std::strstr(reinterpret_cast<const char*>(path), "new") != nullptr)
+        return kStatusNotFound;
+    if (std::strcmp(reinterpret_cast<const char*>(path), "/") == 0)
+    {
+        out->kind = kKindDir;
+        return kStatusOk;
+    }
     out->node_id = 7;
     out->kind = std::strstr(reinterpret_cast<const char*>(path), "dir") != nullptr ? kKindDir : kKindFile;
     return kStatusOk;
@@ -284,6 +311,11 @@ extern "C" u32 duetfs_lookup_follow(const Device* dev, const u8* path, usize n, 
     return duetfs_lookup(dev, path, n, out);
 }
 extern "C" u32 duetfs_create_path_mode(const Device*, const u8*, usize, u32, u32, u32*)
+{
+    ++g_duet_mutations;
+    return kStatusOk;
+}
+extern "C" u32 duetfs_create_symlink(const Device*, const u8*, usize, const u8*, usize, u32*)
 {
     ++g_duet_mutations;
     return kStatusOk;
@@ -304,11 +336,11 @@ namespace duetos::fs::fat32
 {
 u32 Fat32VolumeCount()
 {
-    return 1;
+    return 2;
 }
 const Volume* Fat32Volume(u32 index)
 {
-    return index == 0 ? &g_volume : nullptr;
+    return index < 2 ? &g_volumes[index] : nullptr;
 }
 bool Fat32VolumeIsReadOnly(const Volume*)
 {
@@ -404,6 +436,10 @@ i64 CopyAndCanonicalizeLinuxPath(core::Process*, u64 user_path, char (&out)[256]
     out[sizeof(out) - 1] = '\0';
     return 0;
 }
+i64 CopyAndCanonicalizeLinuxPathAt(core::Process* p, i64, u64 user_path, char (&out)[256], bool follow)
+{
+    return CopyAndCanonicalizeLinuxPath(p, user_path, out, follow);
+}
 #include "lmg_strip_fat_prefix.inc"
 
 namespace
@@ -438,6 +474,7 @@ constexpr i64 kRenameEBUSY = -16;
 } // namespace
 #include "lmg_ro_create_error.inc"
 #include "lmg_do_truncate.inc"
+#include "lmg_do_symlinkat.inc"
 } // namespace duetos::subsystems::linux::internal
 
 namespace duetos::core
@@ -469,12 +506,18 @@ void Reset()
     g_fat["docs/a.txt"] = false;
     g_fat_mutations = 0;
     g_duet_mutations = 0;
+    g_ram_mutations = 0;
     g_remote_exists = false;
 }
 
 i64 Truncate(const std::string& path)
 {
     return DoTruncate(reinterpret_cast<u64>(path.c_str()), 0);
+}
+
+i64 Symlink(const std::string& path)
+{
+    return DoSymlinkat(reinterpret_cast<u64>("target"), -100, reinterpret_cast<u64>(path.c_str()));
 }
 
 // Every mutator refuses, with `err` (truncate and mkdir look the name up first).
@@ -537,6 +580,28 @@ void TestRenameAcrossMounts()
     EXPECT_EQ(g_fat_mutations, 0);
 }
 
+// `mv` copies and deletes only on EXDEV, so every pair of different mounts
+// answers that, RamVol (/tmp) and DuetFS included; "" is the system disk.
+void TestRenameBetweenEveryPairOfMounts()
+{
+    Reset();
+    const char* const roots[] = {"", "/tmp", "/duet", "/duetro", "/usb", "/fatro", "/smb", "/nfs", "/exfat", "/gone"};
+    for (const char* from : roots)
+    {
+        for (const char* to : roots)
+        {
+            if (from == to)
+                continue;
+            const i64 rc = RenameCanonical(&g_proc, (std::string(from) + "/a.txt").c_str(),
+                                           (std::string(to) + "/b.txt").c_str(), 0);
+            if (rc != kExdev)
+                std::printf("rename %s/a.txt -> %s/b.txt: %lld\n", from, to, static_cast<long long>(rc));
+            EXPECT_EQ(rc, kExdev);
+        }
+    }
+    EXPECT_EQ(g_fat_mutations + g_duet_mutations + g_ram_mutations, 0);
+}
+
 // A DuetFS volume mounted `-o ro` on a writable device.
 void TestReadOnlyDuetFsMount()
 {
@@ -545,8 +610,14 @@ void TestReadOnlyDuetFsMount()
     EXPECT_EQ(RmdirCanonical(&g_proc, "/duetro/dir"), kEROFS);
     EXPECT_EQ(RenameCanonical(&g_proc, "/duetro/a.txt", "/duetro/b.txt", 0), kEROFS);
     EXPECT_EQ(Truncate("/duetro/a.txt"), kEROFS);
+    EXPECT_EQ(Symlink("/duetro/new"), kEROFS);
+    // As for mkdir, the name is looked up first.
+    EXPECT_EQ(Symlink("/duetro/a.txt"), kEEXIST);
+    EXPECT_EQ(Symlink("/duetro/newdir/x"), kENOENT);
     EXPECT_EQ(g_duet_mutations, 0);
     EXPECT_EQ(g_fat_mutations, 0);
+    EXPECT_EQ(Symlink("/duet/new"), 0);
+    EXPECT_EQ(g_duet_mutations, 1);
 }
 
 // Unmounted paths, /fat/... and /disk/0/... keep reaching volume 0.
@@ -573,6 +644,7 @@ int main()
     TestMkdirOfAnExistingName();
     TestTruncateOfAMissingName();
     TestRenameAcrossMounts();
+    TestRenameBetweenEveryPairOfMounts();
     TestReadOnlyDuetFsMount();
     TestVolumeZeroStillReachable();
     return duetos_host_test::finish_main("linux_mount_gate_rofs");
