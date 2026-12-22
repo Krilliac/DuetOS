@@ -11703,3 +11703,8 @@ target_compile_definitions(
     PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 DUETOS_RANDOM_HOST_CPU_STUB=1
 )
 target_link_libraries(test_random_request_key PRIVATE Threads::Threads)
+
+# linux-getrandom-contract: DoGetRandom, compiled verbatim.
+add_host_test(linux_getrandom_contract)
+target_compile_definitions(test_linux_getrandom_contract PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_getrandom_contract subsystems/linux/syscall_misc.cpp "i64 DoGetRandom" lgr_do_getrandom)
