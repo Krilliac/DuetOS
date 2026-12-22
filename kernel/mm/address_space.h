@@ -609,8 +609,9 @@ bool AddressSpaceUnmapBorrowedRangeExpected(AddressSpace* as, u64 virt, const Ph
 /// when every present PTE still names the corresponding frame in
 /// `expected_frames` and obeys sticky W^X (refuses granting execute on a
 /// currently or previously writable page). Refuses overlapping reservations or
-/// active write leases without partial mutation. Broadcasts TLB shootdown
-/// before returning true.
+/// active write leases without partial mutation. The pages stay borrowed (the
+/// bits of kPageUserSoftPolicyMask are kept). Broadcasts TLB shootdown before
+/// returning true.
 bool AddressSpaceProtectBorrowedRangeExpected(AddressSpace* as, u64 virt, const PhysAddr* expected_frames, u64 count,
                                               u64 new_flags);
 

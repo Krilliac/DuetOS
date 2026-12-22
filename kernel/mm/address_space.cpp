@@ -3991,7 +3991,11 @@ bool AddressSpaceProtectBorrowedRangeExpected(AddressSpace* as, u64 virt, const 
                 for (;;)
                 {
                     const u64 frame = observed & kAddrMask;
-                    const u64 merged = UserPteMergedFlagsForProtect(observed, new_flags);
+                    // The policy bits say whose page this is, which a new
+                    // protection does not change: without kPageUserBorrowed
+                    // madvise and futex would take it for private memory.
+                    const u64 merged = (UserPteMergedFlagsForProtect(observed, new_flags) & ~kPageUserSoftPolicyMask) |
+                                       (observed & kPageUserSoftPolicyMask);
                     const u64 desired = frame | merged | kPagePresent;
                     if (__atomic_compare_exchange_n(pte, &observed, desired, /*weak=*/false, __ATOMIC_ACQ_REL,
                                                     __ATOMIC_ACQUIRE))
@@ -5192,6 +5196,16 @@ void AddressSpaceSelfTest()
     if (AddressSpaceProtectUserPage(a, kBorrowedVa, kPagePresent | kPageUser | kPageNoExecute))
     {
         PanicAs("self-test: owned-page protect accepted borrowed mapping", kBorrowedVa);
+    }
+    // Its owner may narrow and widen it; the pages stay borrowed.
+    if (!AddressSpaceProtectBorrowedRangeExpected(a, kBorrowedVa, borrowed_frames, 3,
+                                                  kPagePresent | kPageUser | kPageNoExecute) ||
+        !AddressSpaceProtectBorrowedRangeExpected(a, kBorrowedVa, borrowed_frames, 3,
+                                                  kPagePresent | kPageWritable | kPageUser | kPageNoExecute) ||
+        !AddressSpaceLookupUserFutexPage(a, kBorrowedVa).is_borrowed ||
+        !AddressSpaceLookupUserFutexPage(a, kBorrowedVa + 2 * kPageSize).is_borrowed)
+    {
+        PanicAs("self-test: borrowed-range protect lost the borrowed mark", kBorrowedVa);
     }
     const PhysAddr wrong_frames[3] = {borrowed_frames[1], borrowed_frames[0], borrowed_frames[2]};
     if (AddressSpaceUnmapBorrowedRangeExpected(a, kBorrowedVa, wrong_frames, 3))
