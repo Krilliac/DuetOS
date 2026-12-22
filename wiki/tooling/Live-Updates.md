@@ -54,7 +54,11 @@ Every changed path is sorted into one of four buckets:
 | `KERNEL-IMAGE` | `kernel/`, `boot/`, `drivers/`, `subsystems/`, `userland/`, `CMakeLists.txt`, `CMakePresets.json`, `cmake/`, `Cargo.*`, `rust-toolchain.toml`, `tools/build/embed-blob.py`, `tools/build/gen-firmware-ramfs.py`, `tools/build/build-*.sh`, `tools/firmware/` | **Rebuild + reboot QEMU.** |
 
 Classification is conservative: any path not explicitly recognised as
-host-only is treated as `KERNEL-IMAGE`. An unnecessary rebuild costs a
+host-only is treated as `KERNEL-IMAGE`. GAP: two kernel inputs sit under
+host-only paths and are misclassified as `HOST-TOOLS`:
+`tools/pkg/tests/fixtures/package_basic.toml` (embedded in the kernel
+image) and `tools/release/dev-release-keys.txt` (release keys). After a
+change to either, rebuild and reboot. An unnecessary rebuild costs a
 few minutes; a missed rebuild costs a confusing debugging session where
 your change appears to do nothing because it never reached the kernel.
 

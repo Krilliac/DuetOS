@@ -75,7 +75,9 @@ symlink + register pipeline as the remote install — minus the
 signature step (the operator passing a path is the trust gate;
 a loud stderr warning surfaces the choice). The recipe
 `Builder` in `src/build/builder.{hpp,cpp}` parses
-`recipe.toml`, downloads + verifies the source tarball, runs
+`recipe.toml`, downloads the source tarball (verified only when the
+recipe sets `source_sha256`; without it the download is not checked and
+no warning is printed), runs
 the build system (`cmake | make | script`) into a staging
 prefix, packages staging into a `.tar.gz`, and hands the
 result to `InstallLocal`. The CLI's `install-local` and
