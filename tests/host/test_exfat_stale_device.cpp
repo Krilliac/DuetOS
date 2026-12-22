@@ -7,6 +7,7 @@
 #include "arch/x86_64/serial.h"
 #include "drivers/storage/block.h"
 #include "fs/exfat.h"
+#include "fs/mount.h"
 #include "host_test_helper.h"
 #include "log/klog.h"
 #include "sched/sched.h"
@@ -159,6 +160,28 @@ char Utf16CpToSafeAscii(u32 cp)
     return (cp >= 0x20u && cp <= 0x7Eu) ? static_cast<char>(cp) : '?';
 }
 } // namespace duetos::util
+
+// VfsMountForeignExfatReadOnly from kernel/fs/mount.cpp, with a mount table that is
+// full: every backend mount has to be rolled back.
+namespace duetos::fs
+{
+namespace
+{
+bool ValidMountPoint(const char* p)
+{
+    return p != nullptr && p[0] == '/';
+}
+MountId MountPinnedImpl(const char*, FsType, u32, u32, u64, bool)
+{
+    return kInvalidMountId;
+}
+} // namespace
+const MountEntry* VfsMountFind(const char*)
+{
+    return nullptr;
+}
+#include "exfat_stale_mount_foreign.inc"
+} // namespace duetos::fs
 
 namespace
 {
@@ -359,6 +382,32 @@ void WriteAfterSwap()
     EXPECT_EQ(g_disk.flushes, 0u);
 }
 
+u32 UsedSlots()
+{
+    u32 used = 0;
+    for (u32 i = 0; i < kMaxVolumes; ++i)
+        used += ExfatVolumeByIndex(i) != nullptr ? 1u : 0u;
+    return used;
+}
+
+// A mount that fails after the volume was taken gives back the slot it took,
+// also while a volume of the previous disk still sits on the same handle, and
+// leaves a volume alone that was there before.
+void FailedMountFreesItsSlot()
+{
+    MakeDiskWithFile(1);
+    u32 old_idx = 0;
+    EXPECT_TRUE(ExfatMountForeignReadOnly(0, &old_idx));
+    EXPECT_EQ(UsedSlots(), 1u);
+    EXPECT_EQ(fs::VfsMountForeignExfatReadOnly("/mnt/x", 0), fs::kInvalidMountId);
+    EXPECT_EQ(UsedSlots(), 1u); // same disk: the volume was not this call's
+
+    SwapDisk(512);
+    EXPECT_EQ(fs::VfsMountForeignExfatReadOnly("/mnt/x", 0), fs::kInvalidMountId);
+    EXPECT_EQ(UsedSlots(), 1u);
+    EXPECT_TRUE(ExfatVolumeByIndex(old_idx) != nullptr);
+}
+
 } // namespace
 
 int main()
@@ -368,5 +417,6 @@ int main()
     ReadAfterRemoval();
     RemountAfterSwap();
     WriteAfterSwap();
+    FailedMountFreesItsSlot();
     return ::duetos_host_test::finish_main("exfat_stale_device");
 }

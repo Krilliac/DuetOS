@@ -20,6 +20,7 @@
 #include "drivers/storage/block.h"
 #include "fs/fat32.h"
 #include "fs/fat32_internal.h"
+#include "fs/mount.h"
 #include "fs/system_reserved.h"
 #include "host_test_helper.h"
 #include "log/klog.h"
@@ -308,6 +309,28 @@ void LogAWith2Values(LogLevel, LogArea, const char*, const char*, const char*, u
 {
 }
 } // namespace duetos::core
+
+// VfsMountForeignFat32ReadOnly from kernel/fs/mount.cpp, with a mount table that is
+// full: every backend mount has to be rolled back.
+namespace duetos::fs
+{
+namespace
+{
+bool ValidMountPoint(const char* p)
+{
+    return p != nullptr && p[0] == '/';
+}
+MountId MountPinnedImpl(const char*, FsType, u32, u32, u64, bool)
+{
+    return kInvalidMountId;
+}
+} // namespace
+const MountEntry* VfsMountFind(const char*)
+{
+    return nullptr;
+}
+#include "dp_fat32_mount_foreign.inc"
+} // namespace duetos::fs
 
 namespace
 {
@@ -790,6 +813,26 @@ void TestFileOperationsRefuseDirectory()
     }
 }
 
+// ---------------------------------------------------------------------------
+// 8. A foreign mount that fails gives back the volume slot it took
+// ---------------------------------------------------------------------------
+void TestFailedForeignMountFreesItsSlot()
+{
+    ResetAll();
+    const u32 h = MakeDisk(0u, kBpbSectors);
+    EXPECT_TRUE(Fat32Format(h, kBpbSectors));
+    u32 idx = 0;
+    EXPECT_TRUE(Fat32MountForeignReadOnly(h, &idx));
+    EXPECT_EQ(duetos::fs::VfsMountForeignFat32ReadOnly("/mnt/x", h), duetos::fs::kInvalidMountId);
+    EXPECT_TRUE(Fat32Volume(idx) != nullptr); // same disk: the volume was not this call's
+
+    // Another disk on the same handle. Its volume belongs to the failed call.
+    g_disks[h].generation += 2u;
+    EXPECT_EQ(duetos::fs::VfsMountForeignFat32ReadOnly("/mnt/x", h), duetos::fs::kInvalidMountId);
+    for (u32 i = 0; i < kMaxVolumes; ++i)
+        EXPECT_TRUE(Fat32Volume(i) == nullptr);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -811,6 +854,8 @@ int main(int argc, char** argv)
         TestAuditLogSystemReserved();
     if (want("file_op_on_directory"))
         TestFileOperationsRefuseDirectory();
+    if (want("failed_foreign_mount"))
+        TestFailedForeignMountFreesItsSlot();
 
     return duetos_host_test::finish_main("dp_fat32_security");
 }
