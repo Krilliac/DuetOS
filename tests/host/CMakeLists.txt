@@ -12460,3 +12460,35 @@ target_link_libraries(test_vk_draw_scope PRIVATE Threads::Threads)
 add_host_test(win_msgbox_console)
 target_compile_definitions(test_win_msgbox_console PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(win_msgbox_console subsystems/win32/window_syscall.cpp "void DoWinMsgBox" win_msgbox_console_handler)
+
+# g-svga2: VMware SVGA II display driver through GpuInit, the modeset
+# coordinator, the present hook and DPMS, against a register + FIFO model.
+if(NOT MSVC)
+    add_host_test(svga2_display)
+    target_compile_definitions(test_svga2_display PRIVATE DUETOS_HOST_TEST=1 DUETOS_HOST_TEST_SVGA2=1)
+    target_sources(
+        test_svga2_display
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/gpu.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/svga2.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/modeset.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_power.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/dpms.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/gpu_domain.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_connector.cpp"
+    )
+    target_link_libraries(test_svga2_display PRIVATE Threads::Threads)
+endif()
+
+# g-svga2: pointer motion between composes reaches a host that shows only
+# presented rectangles (present-hook adapters). Real cursor.cpp.
+add_host_test(cursor_present)
+target_sources(test_cursor_present PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/cursor.cpp")
+
+# g-svga2: the guard prompt and the boot splash draw outside the compositor
+# and must tell a present-hook adapter themselves.
+add_host_test(direct_draw_present)
+target_compile_definitions(test_direct_draw_present PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_direct_draw_present PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/splash.cpp")
+host_kernel_function(direct_draw_present security/guard.cpp "void DrawModal" ddp_draw_modal)
+host_kernel_function(direct_draw_present security/guard.cpp "void DrawModalDecision" ddp_draw_modal_decision)

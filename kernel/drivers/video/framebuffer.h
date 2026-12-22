@@ -1190,6 +1190,14 @@ using FramebufferPresentFn = void (*)(const DamageRect& damage);
 void FramebufferSetPresentHook(FramebufferPresentFn fn);
 void FramebufferPresent();
 
+/// Send one rectangle of the live surface to the present hook now, outside
+/// the compositor's damage accounting. For writers that draw on the live
+/// surface between composes: the mouse pointer, the security guard's prompt.
+/// No-op without a hook (firmware framebuffer, Bochs VBE) and during a
+/// compose, whose pixels are not on the live surface yet. The caller owns
+/// the live surface (CompositorLock, or the guard's exclusive prompt).
+void FramebufferPresentRect(u32 x, u32 y, u32 w, u32 h);
+
 /// Manually extend the damage union by `(x, y, w, h)`. Called
 /// internally by every pixel-write primitive after it clips its
 /// rect to the surface; advanced callers (a backend that paints

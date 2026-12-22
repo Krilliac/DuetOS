@@ -7,8 +7,8 @@
  * WHAT
  *   Walks the PCI device list for class 0x03 (display) and
  *   matches each device against the per-vendor probe chain
- *   (Intel iGPU, AMD Radeon, NVIDIA GeForce, virtio-gpu, Bochs
- *   VBE). The first matching vendor probe takes ownership;
+ *   (Intel iGPU, AMD Radeon, NVIDIA GeForce, virtio-gpu, VMware
+ *   SVGA II, Bochs VBE). The first matching vendor probe takes ownership;
  *   non-matching devices stay unattached.
  *
  * HOW
@@ -31,6 +31,7 @@
 #include "drivers/gpu/gpu_domain.h"
 #include "drivers/gpu/intel_gpu.h"
 #include "drivers/gpu/nvidia_gpu.h"
+#include "drivers/gpu/svga2.h"
 #include "drivers/gpu/virtio_gpu.h"
 #include "drivers/pci/pci.h"
 #include "drivers/video/framebuffer.h"
@@ -390,7 +391,8 @@ void RunVendorProbe(GpuInfo& g)
     {
         // Safe mode (`nomodeset` / `hw-safe=1`): skip Bochs VBE and
         // virtio-gpu bringup/rebind so UEFI GOP stays completely intact.
-        if (g.vendor_id == kVendorQemuBochs || (g.vendor_id == kVendorRedHatVirt && g.device_id == 0x1050))
+        if (g.vendor_id == kVendorQemuBochs || (g.vendor_id == kVendorRedHatVirt && g.device_id == 0x1050) ||
+            (g.vendor_id == kVendorVmware && g.device_id == kSvga2DeviceId))
         {
             arch::SerialWrite("[gpu] safe-mode active (nomodeset/hw-safe): skipping display bringup (GOP fallback)\n");
         }
@@ -412,6 +414,15 @@ void RunVendorProbe(GpuInfo& g)
         // BAR0 is the framebuffer; on bochs-display the register bank
         // is BAR2. VbeSelfTest is the canonical, correct entry point.)
         VbeSelfTest();
+    }
+    if (g.vendor_id == kVendorVmware && g.device_id == kSvga2DeviceId)
+    {
+        // Logs its own outcome; on failure the firmware framebuffer stays.
+        pci::DeviceAddress addr = {};
+        addr.bus = g.bus;
+        addr.device = g.device;
+        addr.function = g.function;
+        (void)Svga2BringUp(addr);
     }
     if (g.vendor_id == kVendorRedHatVirt && g.device_id == 0x1050)
     {
@@ -631,6 +642,8 @@ void GpuInit()
         KLOG_WARN("drivers/gpu", "shutdown: virtio-gpu did not complete its reset; GPU records kept");
         return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
     }
+    // SVGA II keeps showing its mode; the next GpuInit takes it over again.
+    Svga2Shutdown();
 #if !defined(DUETOS_HOST_TEST)
     // If the device does not come back, the next head sync drops its
     // connectors from the topology instead of advertising dead outputs.

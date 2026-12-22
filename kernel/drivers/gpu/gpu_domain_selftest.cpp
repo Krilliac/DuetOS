@@ -14,6 +14,7 @@
 #include "drivers/gpu/dpms.h"
 #include "drivers/gpu/gpu.h"
 #include "drivers/gpu/modeset.h"
+#include "drivers/gpu/svga2.h"
 #include "drivers/gpu/virtio_gpu.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/widget.h"
@@ -163,19 +164,63 @@ void StressLineAppendHex(char* buf, u32 cap, u32* len, u64 v)
     buf[*len] = '\0';
 }
 
+// The display under stress: a virtio-gpu scanout, or an SVGA II adapter
+// (`-vga vmware`, tools/test/svga2-smoke.sh).
+struct StressDisplay
+{
+    bool ready;
+    bool svga2;
+    bool enabled;
+    u32 width;
+    u32 height;
+    void* backing_va; // virtio only; SVGA II draws into its own aperture
+};
+
+bool StressDisplaySnapshot(StressDisplay* out)
+{
+    *out = StressDisplay{};
+    VirtioScanoutInfo sc{};
+    if (!VirtioGpuScanoutSnapshot(&sc))
+        return false;
+    if (sc.ready)
+    {
+        *out = StressDisplay{true, false, VirtioGpuScanoutEnabled(), sc.width, sc.height, sc.backing_va};
+        return true;
+    }
+    Svga2Info sv{};
+    if (!Svga2Snapshot(&sv))
+        return false;
+    if (sv.ready)
+        *out = StressDisplay{true, true, sv.enabled, sv.width, sv.height, nullptr};
+    return true;
+}
+
+// Send the whole screen; true only when the backend took it. The caller
+// holds CompositorLock, or is alone.
+bool StressFlush(const StressDisplay& d)
+{
+    if (!d.svga2)
+    {
+        const u64 before = VirtioGpuCompletedFlushes();
+        return VirtioGpuFlushScanout(0, 0, d.width, d.height) && VirtioGpuCompletedFlushes() > before;
+    }
+    Svga2Info before{};
+    Svga2Info after{};
+    if (!Svga2Snapshot(&before) || !before.ready)
+        return false;
+    ::duetos::drivers::video::FramebufferPresentRect(0, 0, d.width, d.height);
+    return Svga2Snapshot(&after) && after.ready && after.updates > before.updates;
+}
+
 void StressFlushTask(void*)
 {
     __atomic_fetch_add(&g_stress_helpers_ready, 1u, __ATOMIC_RELEASE);
     while (!StressStopped())
     {
         ::duetos::drivers::video::CompositorLock();
-        VirtioScanoutInfo sc{};
-        if (VirtioGpuScanoutSnapshot(&sc) && sc.ready)
-        {
-            const u64 before = VirtioGpuCompletedFlushes();
-            if (VirtioGpuFlushScanout(0, 0, sc.width, sc.height) && VirtioGpuCompletedFlushes() > before)
-                __atomic_fetch_add(&g_stress_flush_ok, 1u, __ATOMIC_RELAXED);
-        }
+        StressDisplay sc{};
+        if (StressDisplaySnapshot(&sc) && sc.ready && StressFlush(sc))
+            __atomic_fetch_add(&g_stress_flush_ok, 1u, __ATOMIC_RELAXED);
         ::duetos::drivers::video::CompositorUnlock();
         GpuInfo snap{};
         (void)GpuSnapshot(0, &snap);
@@ -195,13 +240,13 @@ void StressModeTask(void*)
     while (!StressStopped())
     {
         ::duetos::drivers::video::CompositorLock();
-        VirtioScanoutInfo before_sc{};
-        const bool had_before = VirtioGpuScanoutSnapshot(&before_sc) && before_sc.ready;
+        StressDisplay before_sc{};
+        const bool had_before = StressDisplaySnapshot(&before_sc) && before_sc.ready;
         const DisplayMode& m = (had_before && before_sc.width == a.width && before_sc.height == a.height) ? b : a;
         if (DisplaySetMode(m.width, m.height))
         {
-            VirtioScanoutInfo after_sc{};
-            if (had_before && VirtioGpuScanoutSnapshot(&after_sc) && after_sc.ready &&
+            StressDisplay after_sc{};
+            if (had_before && StressDisplaySnapshot(&after_sc) && after_sc.ready &&
                 (after_sc.width != before_sc.width || after_sc.height != before_sc.height))
             {
                 __atomic_fetch_add(&g_stress_modesets, 1u, __ATOMIC_RELAXED);
@@ -225,16 +270,16 @@ void StressRestartTask(void*)
     // Never restart the domain before the boot's own GPU detection has
     // run: GpuInit is once per (re)start, so an early restart would use up
     // the boot's init against an empty PCI table. Wait for its scanout.
-    VirtioScanoutInfo initial_sc{};
+    StressDisplay initial_sc{};
     for (u32 look = 0; look < kStressScanoutWaitLooks; ++look)
     {
-        if (VirtioGpuScanoutSnapshot(&initial_sc) && initial_sc.ready)
+        if (StressDisplaySnapshot(&initial_sc) && initial_sc.ready)
             break;
         ::duetos::sched::SchedSleepTicks(kStressScanoutWaitTicks);
     }
     if (!initial_sc.ready)
     {
-        arch::SerialWrite("[gpu-restart-stress] SKIP no virtio-gpu scanout came up; nothing restarted\n");
+        arch::SerialWrite("[gpu-restart-stress] SKIP no virtio-gpu or svga2 display came up; nothing restarted\n");
         return;
     }
     ::duetos::sched::SchedSleepTicks(kStressSettleTicks);
@@ -292,17 +337,17 @@ void StressRestartTask(void*)
     // restart errors, the scanout is back, DPMS is On, the framebuffer draws
     // into its backing at its geometry, the controlq is healthy, and a final
     // flush actually completes on the host.
-    VirtioScanoutInfo sc{};
-    const bool sc_ok = VirtioGpuScanoutSnapshot(&sc);
+    StressDisplay sc{};
+    const bool sc_ok = StressDisplaySnapshot(&sc);
     const auto fb = ::duetos::drivers::video::FramebufferGet();
     bool ok = spawned && online_cpus >= 2u && !hard_error && rounds >= kStressRestartRounds &&
               __atomic_load_n(&g_stress_helpers_done, __ATOMIC_ACQUIRE) == 2 && !GpuDomainLockForTest().Held() &&
-              wake_ok && DpmsGet() == DpmsState::On && VirtioGpuScanoutEnabled() && VirtioGpuControlqHealthy();
+              wake_ok && DpmsGet() == DpmsState::On && sc.enabled && (sc.svga2 || VirtioGpuControlqHealthy());
     if (had_scanout)
     {
-        const u64 flushes_before = VirtioGpuCompletedFlushes();
-        ok = ok && sc_ok && sc.ready && fb.virt == sc.backing_va && fb.width == sc.width && fb.height == sc.height;
-        ok = ok && VirtioGpuFlushScanout(0, 0, sc.width, sc.height) && VirtioGpuCompletedFlushes() > flushes_before;
+        ok = ok && sc_ok && sc.ready && (sc.svga2 || fb.virt == sc.backing_va) && fb.width == sc.width &&
+             fb.height == sc.height && sc.svga2 == initial_sc.svga2;
+        ok = ok && StressFlush(sc);
         // A storm in which no acknowledged transfer, no real geometry change,
         // or no DPMS transition succeeded proves nothing about overlap.
         ok = ok && __atomic_load_n(&g_stress_flush_ok, __ATOMIC_RELAXED) != 0 &&
@@ -326,7 +371,8 @@ void StressRestartTask(void*)
     StressLineAppendHex(line, sizeof(line), &len, __atomic_load_n(&g_stress_modesets, __ATOMIC_RELAXED));
     StressLineAppend(line, sizeof(line), &len, " dpms=");
     StressLineAppendHex(line, sizeof(line), &len, __atomic_load_n(&g_stress_dpms_ok, __ATOMIC_RELAXED));
-    StressLineAppend(line, sizeof(line), &len, had_scanout ? " scanout=virtio\n" : " scanout=none\n");
+    StressLineAppend(line, sizeof(line), &len,
+                     !had_scanout ? " scanout=none\n" : (sc.svga2 ? " scanout=svga2\n" : " scanout=virtio\n"));
     arch::SerialWrite(line);
     if (!ok)
         KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x6752u /* 'gR' */);

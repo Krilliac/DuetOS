@@ -135,8 +135,9 @@ the rectangle as the current scanout image. EDID parsing, CVT
 timing, and CEA-861 extension blocks are decoded; mode-set
 negotiation against a vendor-specific (Intel/AMD/NVIDIA) GPU driver
 is roadmap work, but **runtime resolution change** works on virtio-gpu
-(2026-06-08, F-029) and on Bochs VBE, QEMU's default VGA (2026-12) —
-see [Runtime modeset](#runtime-modeset-virtio-gpu-and-bochs-vbe-f-029).
+(2026-06-08, F-029), on Bochs VBE, QEMU's default VGA (2026-12), and on
+VMware SVGA II (2026-12) —
+see [Runtime modeset](#runtime-modeset-virtio-gpu-vmware-svga-ii-and-bochs-vbe-f-029).
 
 ### virtio-gpu multi-head
 
@@ -170,7 +171,7 @@ topology (`display_connector.cpp`, `modeset.h`) from the device:
   `-device virtio-vga,max_outputs=2` and expects `heads=2 connected=1`
   (a headless QEMU enables one output; a live second head needs a QEMU UI).
 
-### Runtime modeset (virtio-gpu and Bochs VBE, F-029)
+### Runtime modeset (virtio-gpu, VMware SVGA II and Bochs VBE, F-029)
 
 **Boot default.** The ISO and installed disks boot at **1280x800x32**,
 falling back to 1280x720x32 and then 1024x768x32, on BIOS and UEFI
@@ -216,6 +217,9 @@ re-bind also fails, or either command times out (controlq faulted),
 the scanout is marked down: `ready = false`, the resource's UNREF is
 queued for the next setup, and the old backing stays allocated
 because the CPU framebuffer still maps it.
+
+**VMware SVGA II** (PCI `15AD:0405`): see
+[VMware SVGA II](#vmware-svga-ii) below.
 
 **Bochs VBE** (QEMU `-vga std`, PCI `1234:1111`;
 `kernel/drivers/gpu/modeset_bochs.h`). The mode is programmed through
@@ -336,6 +340,54 @@ A backend that cannot switch reports `DisplayModesetAvailable() == false`
 and the panel falls back to the read-only info it always showed. See
 [Design Decisions](../reference/Design-Decisions.md) (F-029 entry and
 "Default video mode is set after `multiboot2`").
+
+## VMware SVGA II
+
+`kernel/drivers/gpu/svga2.{h,cpp}` drives PCI `15AD:0405`: the display of
+VMware Workstation / Fusion / ESXi, VirtualBox with the VMSVGA
+controller, and QEMU `-vga vmware`. Written from VMware's public SVGA
+Device Developer Kit.
+
+- **Takeover.** `GpuInit` negotiates `SVGA_ID_2`, maps the command FIFO
+  (BAR2) and programs the live framebuffer's own size, so nothing
+  resizes at boot. Every size and offset the device reports is checked
+  against its BARs. If the live framebuffer is not in this adapter's
+  memory or a check fails, the registers go back and the firmware
+  framebuffer stays in use. Safe mode and `nomodeset` skip it.
+- **Drawing.** The CPU draws into the linear framebuffer (BAR1). The
+  present hook queues one `SVGA_CMD_UPDATE` per dirty rectangle. The
+  driver keeps its own write position and validates the read position
+  the device publishes. A FIFO the host stops reading costs one bounded
+  wait; updates are then dropped until there is room, and the next one
+  covers the whole screen.
+- **Mode setting.** `DisplaySetMode` goes through `Svga2ApplyMode`,
+  limited by the device's maximum size and its video memory; a refused
+  mode puts the previous one back.
+- **DPMS.** Off clears `SVGA_REG_ENABLE`, which hands the screen to the
+  adapter's VGA half; that half's palette is set to black first, or it
+  would decode the desktop's pixels as VGA memory. On programs the mode
+  again and sends the whole screen. The next `Svga2Poll` then has the
+  compositor blit every pixel again: the VGA half owned the video memory
+  in between, and an idle desktop has no damage of its own. QEMU's adapter
+  answers the Bochs VBE ports too, for its VGA half, and
+  `display_power.cpp` drives both; the Bochs path asks for the same
+  repaint, so only the host test shows whether this one works.
+- **After a mode write** QEMU drops the updates it read before its first
+  refresh. The driver sends the whole screen once more when the host has
+  refreshed, from the next present or from `Svga2Poll` on the ui-ticker.
+- **Evidence.** Boot log: `[svga2] online mode=... first-update=done`
+  (the host consumed the first command). `gpu` in the shell prints the
+  mode, the updates queued and lost, and the bytes the host has not read
+  yet. A QEMU `screendump` reads video memory directly and does not
+  prove that updates arrive.
+- **Proofs.** `tests/host/test_svga2_display.cpp` runs the driver
+  against a device model, with and without the extended FIFO;
+  `tools/test/svga2-smoke.sh` runs the restart stress under
+  `-vga vmware`.
+- **Not verified:** VMware and VirtualBox themselves.
+- **GAP:** no hardware pointer (`SVGA_CMD_DEFINE_ALPHA_CURSOR`).
+  `cursor.cpp` has no backend hook and QEMU does not implement the
+  command, so the pointer is drawn in software.
 
 ## GPU Discovery
 
@@ -695,6 +747,18 @@ invalidate — doing so would ask for a forced blit + snapshot re-sync +
 backend upload of the cursor rect on every single compose and destroy
 the idle-frame elision.
 
+**The writer also presents its own pixels.** Between composes nothing
+else tells a present-hook backend about them, so on virtio-gpu and
+SVGA II the pointer used to move on the host screen only when something
+else on the desktop changed, and the security guard's prompt and the
+boot splash were not shown at all. `FramebufferPresentRect(x, y, w, h)`
+hands one live rectangle to the hook; it does nothing without a hook or
+during a compose. `cursor.cpp` calls it once the sprite is complete (one
+rectangle for a normal move, two for a jump, none from `CursorHide`),
+the guard after drawing its prompt; the splash calls
+`FramebufferPresent`. Tests: `test_cursor_present`,
+`test_direct_draw_present`.
+
 The list holds 8 rects between composes (overflow merges into the
 nearest existing rect), is drained by every `EndCompose`, and is
 cleared by `FramebufferTeardown` / `FramebufferDropComposeBuffers` —
@@ -759,7 +823,7 @@ the per-pixel inner loops, so the per-frame cost is constant.
 `Query()` that bundles framebuffer geometry, owning GPU
 identification (vendor / family / tier / arch / BAR0), and
 present-backend classification (`direct` / `virtio-gpu` /
-`none`) into one struct. Used by the `gfx` shell command and
+`svga2` / `none`) into one struct. Used by the `gfx` shell command and
 by the Vulkan ICD's `vkGetPhysicalDeviceProperties` /
 `vkGetPhysicalDeviceMemoryProperties` queries (it's the
 source of truth for vendorID, deviceName, framebuffer-sized
@@ -973,8 +1037,9 @@ Suspend / Off) plus a single-hook integration seam that drivers
 register against.
 
 `kernel/drivers/gpu/display_power.{h,cpp}` is the canonical hook
-implementation that drives the two emulated backends DuetOS ships
-today:
+implementation that drives the emulated backends DuetOS ships
+today (the third, VMware SVGA II, is described
+[above](#vmware-svga-ii)):
 
 - **Bochs VBE** — `VbeSetEnabled(bool)` toggles the `ENABLE.ENABLED`
   bit via the legacy port pair (0x1CE / 0x1CF). Other ENABLE flags

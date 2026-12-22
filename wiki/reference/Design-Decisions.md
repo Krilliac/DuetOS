@@ -19513,3 +19513,17 @@ Rejected:
 - Keeping a ring that executes stores but no fills: nothing else submits to it.
   Revisit when a second user exists or the fills move to the blitter ring.
 - A new attempt on every restart: it would arm the ring that just failed.
+
+### VMware SVGA II is driven through its registers and UPDATE commands (2026-12-21, g-svga2)
+
+- **Decision:** `kernel/drivers/gpu/svga2.cpp` programs the legacy mode registers, keeps the CPU drawing into the adapter's linear framebuffer and queues one `SVGA_CMD_UPDATE` per dirty rectangle. Each FIFO word is published as soon as it is written.
+- **Why:** this subset exists on every product that offers the adapter (VMware, VirtualBox VMSVGA, QEMU). Publishing word by word needs neither the reserve capability nor a bounce buffer at the wrap, and the commands are five words long.
+- **Decision:** a writer that draws on the live framebuffer between composes presents its own rectangle (`FramebufferPresentRect`).
+- **Rules out:** relying on the next compose to show such pixels: on a present-hook backend there may be no next compose.
+
+Rejected:
+- Screen objects and guest memory regions: QEMU does not have them, and the framebuffer path would still be needed.
+- Blanking with `SVGA_REG_ENABLE = 0` alone: the VGA half then shows video memory as garbage. Its palette is set to black first; the attribute controller's blank bit is not enough, because QEMU repaints for it only sometimes.
+- Blanking by painting the framebuffer black: composes keep drawing into it, and a host window that is redrawn shows them.
+- Changing resolution at bring-up: `GpuInit` runs without the compositor lock, and the compose buffers have the firmware mode's size.
+- A hardware pointer in this driver alone: it needs the backend hook the virtio-gpu cursor queue also needs, and QEMU cannot test it.

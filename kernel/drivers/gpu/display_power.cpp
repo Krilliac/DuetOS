@@ -11,6 +11,7 @@
 #include "debug/probes.h"
 #include "drivers/gpu/bochs_vbe.h"
 #include "drivers/gpu/dpms.h"
+#include "drivers/gpu/svga2.h"
 #include "drivers/gpu/virtio_gpu.h"
 #include "log/klog.h"
 
@@ -57,6 +58,13 @@ BackendResult ApplyVirtio(bool enable)
     return VirtioGpuSetScanoutEnabled(enable) ? BackendResult::Applied : BackendResult::Failed;
 }
 
+BackendResult ApplySvga2(bool enable)
+{
+    if (!Svga2Ready())
+        return BackendResult::Absent;
+    return Svga2SetEnabled(enable) ? BackendResult::Applied : BackendResult::Failed;
+}
+
 bool BackendHook(DpmsState from, DpmsState to, void* ctx)
 {
     (void)ctx;
@@ -78,8 +86,11 @@ bool BackendHook(DpmsState from, DpmsState to, void* ctx)
     // PCI enumeration order.
     const BackendResult vbe = ApplyVbe(enable);
     const BackendResult virtio = ApplyVirtio(enable);
+    // QEMU's SVGA II adapter answers the Bochs ports too, for its VGA half.
+    // Both go off: with the VBE mode left on, that half shows the desktop.
+    const BackendResult svga2 = ApplySvga2(enable);
 
-    if (vbe == BackendResult::Failed || virtio == BackendResult::Failed)
+    if (vbe == BackendResult::Failed || virtio == BackendResult::Failed || svga2 == BackendResult::Failed)
     {
         // Primary SET_SCANOUT(enable) transport failure leaves the virtio-gpu
         // scanout in an uncertain (possibly illuminated) state on a faulted
@@ -114,6 +125,11 @@ bool BackendHook(DpmsState from, DpmsState to, void* ctx)
                 KLOG_WARN("drivers/gpu/display-power", "virtio-gpu rollback after a vetoed transition failed");
                 rollback_failed = true;
             }
+            if (svga2 == BackendResult::Applied && !Svga2SetEnabled(was_enabled))
+            {
+                KLOG_WARN("drivers/gpu/display-power", "SVGA II rollback after a vetoed transition failed");
+                rollback_failed = true;
+            }
         }
         if (enable && rollback_failed)
         {
@@ -129,7 +145,7 @@ bool BackendHook(DpmsState from, DpmsState to, void* ctx)
     // No live backend at all (headless serial-only run): still
     // commit, so shell commands and the settings app that surface
     // `DpmsGet()` track the operator's request.
-    if (vbe == BackendResult::Absent && virtio == BackendResult::Absent)
+    if (vbe == BackendResult::Absent && virtio == BackendResult::Absent && svga2 == BackendResult::Absent)
     {
         // Debug-gated breadcrumb so a headless boot doesn't litter
         // the log with "no backend" warnings on every transition.
@@ -147,7 +163,7 @@ void DpmsRegisterBackendHook()
         return;
     DpmsRegisterHook(BackendHook, nullptr);
     g_hook_registered = true;
-    arch::SerialWrite("[gpu/display-power] DPMS backend hook registered (Bochs VBE + virtio-gpu)\n");
+    arch::SerialWrite("[gpu/display-power] DPMS backend hook registered (Bochs VBE + virtio-gpu + SVGA II)\n");
 }
 
 void DisplayPowerSelfTest()

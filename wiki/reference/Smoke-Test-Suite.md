@@ -299,6 +299,7 @@ hand or from a lane; they are not part of `ctest-boot-smoke.sh`.
 |---|---|
 | `tools/test/gpu-restart-stress-smoke.sh` | cmdline `gpu-restart-stress=1`: 16 `drivers/gpu` domain restarts while one task flushes under `CompositorLock` and another switches mode and DPMS. Expects `[gpu-domain-selftest] PASS (... DPMS replayed ...)` and `[gpu-restart-stress] PASS ... scanout=virtio`; fails on `controlq poisoned`, a panic, or a FAIL / SKIP line. |
 | `tools/test/virtio-gpu-multihead-smoke.sh` | `-device virtio-vga,max_outputs=2`: expects `[display] heads=2 connected=1 primary=virtio-0`. A headless QEMU enables one output, so the second head's connect / mirror path is host-tested only. |
+| `tools/test/svga2-smoke.sh` | `-vga vmware` with `gpu-restart-stress=1`: the VMware SVGA II driver comes up and the host reads its command FIFO (`first-update=done`), a mode switch goes through it, and `[gpu-restart-stress] PASS ... scanout=svga2`. |
 
 ## Adding a New Smoke
 

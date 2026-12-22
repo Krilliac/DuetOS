@@ -35,6 +35,7 @@
 #   DUETOS_QEMU_SMP          vCPU count (default 4: the race needs real parallelism)
 #   DUETOS_EXPECT            newline-separated fixed strings that must all appear
 #   DUETOS_FORBID            extended regex that must not appear
+#   DUETOS_FIRMWARE          uefi (default, OVMF) or bios (QEMU's own SeaBIOS)
 #   DUETOS_SMOKE_TAG         file-name tag for the ISO / log (default gpu-restart-stress)
 #   DUETOS_OVMF_CODE / DUETOS_OVMF_VARS  OVMF firmware overrides
 #
@@ -58,6 +59,7 @@ EXPECT="${DUETOS_EXPECT:-[gpu-domain-selftest] PASS (snapshot, flush, modeset fa
 [gpu-restart-stress] PASS
 scanout=virtio}"
 FORBID="${DUETOS_FORBID:-controlq poisoned|controlq faulted|timeout waiting for used ring|scanout restore failed|scanout down after reset|RECOVERY FAILED|\[gpu-restart-stress\] (FAIL|SKIP)|\[gpu-domain-selftest\] FAIL|PANIC|Kernel panic|kernel panic|DUETOS CRASH|triple fault}"
+FIRMWARE="${DUETOS_FIRMWARE:-uefi}"
 OVMF_CODE="${DUETOS_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 OVMF_VARS_TEMPLATE="${DUETOS_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
 
@@ -86,15 +88,21 @@ GRUBCFG
 grub-mkrescue --compress=xz -o "${SMOKE_ISO}" "${STAGE}" >/dev/null 2>&1
 [[ -f "${SMOKE_ISO}" ]] || { echo "error: smoke ISO build failed" >&2; exit 1; }
 
-cp "${OVMF_VARS_TEMPLATE}" "${OVMF_VARS_COPY}"
+FIRMWARE_ARGS=()
+if [[ "${FIRMWARE}" != bios ]]; then
+    cp "${OVMF_VARS_TEMPLATE}" "${OVMF_VARS_COPY}"
+    FIRMWARE_ARGS=(
+        -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}"
+        -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}"
+    )
+fi
 python3 "${SCRIPT_DIR}/../qemu/make-gpt-image.py" "${NVME_IMAGE}"
 python3 "${SCRIPT_DIR}/../qemu/make-gpt-image.py" "${SATA_IMAGE}"
 rm -f "${SERIAL_LOG}"
 
 # shellcheck disable=SC2086 # DISPLAY_ARGS is a deliberate word list
 qemu-system-x86_64 \
-    -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
-    -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}" \
+    "${FIRMWARE_ARGS[@]}" \
     -machine q35 -cpu max -m 512M -smp "${SMP}" \
     ${DISPLAY_ARGS} \
     -display none \
@@ -139,7 +147,7 @@ if [[ "${RC}" == 0 ]] && grep -aqE -- "${FORBID}" "${SERIAL_LOG}"; then
 fi
 
 echo "serial log: ${SERIAL_LOG}"
-grep -anE "gpu-restart-stress|gpu-domain-selftest|\[display\]|virtio-gpu\] restore|controlq poisoned" "${SERIAL_LOG}" | tail -30 || true
+grep -anE "gpu-restart-stress|gpu-domain-selftest|\[display\]|\[svga2\]|\[modeset\]|virtio-gpu\] restore|controlq poisoned" "${SERIAL_LOG}" | tail -30 || true
 case "${RC}" in
 0) echo "PASS: ${TAG} (every expected line seen, no forbidden line)" ;;
 2)
