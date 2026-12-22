@@ -3600,7 +3600,7 @@ registrations for StdComponentCategoriesMgr / FileOpenDialog /
 FileSaveDialog; built-in instances expose safe `IUnknown` identity
 only for now; unknown CLSIDs return `REGDB_E_CLASSNOTREG`.
 `CoRegisterClassObject`, `CoRevokeClassObject` — REAL process-local
-factory table. `RegisterDragDrop`, `RevokeDragDrop`,
+factory table that holds its own reference (AddRef / Release pair). `RegisterDragDrop`, `RevokeDragDrop`,
 `CoInitializeSecurity`, `CoSetProxyBlanket` — compatibility success
 facades. `CoGetMalloc` — REAL (size-tracking `IMalloc`).
 `GetRunningObjectTable` — STUB.

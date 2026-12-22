@@ -304,11 +304,36 @@ typedef struct RegisteredFactory
     void* factory;
     DWORD context;
     DWORD flags;
+    DWORD users; /* activations calling into the factory right now */
+    int revoked; /* revoked while in use: the last user releases it */
 } RegisteredFactory;
 
 static ComThreadState g_com_threads[COM_THREAD_SLOTS];
 static RegisteredFactory g_factories[COM_FACTORY_SLOTS];
 static DWORD g_next_cookie = 0xC0DE0001u;
+
+/* Guards g_factories and g_next_cookie only. Never held across a call into a
+ * factory, which may register or revoke from there. */
+#ifndef DUETOS_OLE32_HOST_TEST
+static int g_factories_lock;
+
+static void factories_lock(void)
+{
+    while (__atomic_exchange_n(&g_factories_lock, 1, __ATOMIC_ACQUIRE) != 0)
+    {
+        long long discard;
+        __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)3) /* SYS_YIELD */ : "memory");
+    }
+}
+
+static void factories_unlock(void)
+{
+    __atomic_store_n(&g_factories_lock, 0, __ATOMIC_RELEASE);
+}
+#else
+static void factories_lock(void) {}
+static void factories_unlock(void) {}
+#endif
 
 static ComThreadState* current_com_state(int create)
 {
@@ -853,17 +878,60 @@ static void* find_builtin_factory(const struct Guid* clsid)
     return (void*)0;
 }
 
-static void* find_registered_factory(const struct Guid* clsid, DWORD context)
+static void factory_addref(void* factory)
 {
+    IClassFactoryLike* cf = (IClassFactoryLike*)factory;
+    (void)cf->lpVtbl->AddRef(cf);
+}
+
+static void factory_release(void* factory)
+{
+    IClassFactoryLike* cf = (IClassFactoryLike*)factory;
+    (void)cf->lpVtbl->Release(cf);
+}
+
+/* Find a live registration and pin it: the table's reference on the returned factory
+ * stays until unpin_factory, even if it is revoked meanwhile. */
+static void* pin_registered_factory(const struct Guid* clsid, DWORD context, int* slot)
+{
+    void* factory = (void*)0;
     if (!clsid)
-        return (void*)0;
+        return factory;
+    factories_lock();
     for (int i = 0; i < COM_FACTORY_SLOTS; ++i)
     {
-        if (g_factories[i].cookie != 0 && guid_equal(&g_factories[i].clsid, clsid) &&
+        if (g_factories[i].cookie != 0 && !g_factories[i].revoked && guid_equal(&g_factories[i].clsid, clsid) &&
             (context == 0 || (g_factories[i].context & context) != 0))
-            return g_factories[i].factory;
+        {
+            ++g_factories[i].users;
+            factory = g_factories[i].factory;
+            *slot = i;
+            break;
+        }
     }
-    return (void*)0;
+    factories_unlock();
+    return factory;
+}
+
+/* Empty a slot (lock held) and hand back the factory whose reference must go. */
+static void* factory_slot_take(RegisteredFactory* f)
+{
+    void* factory = f->factory;
+    f->factory = (void*)0;
+    f->cookie = 0;
+    f->revoked = 0;
+    return factory;
+}
+
+static void unpin_factory(int slot)
+{
+    void* gone = (void*)0;
+    factories_lock();
+    if (--g_factories[slot].users == 0 && g_factories[slot].revoked)
+        gone = factory_slot_take(&g_factories[slot]);
+    factories_unlock();
+    if (gone)
+        factory_release(gone);
 }
 
 /*
@@ -962,12 +1030,17 @@ __declspec(dllexport) HRESULT CoGetClassObject(const void* rclsid, DWORD dwClsCt
     if (!rclsid || !riid)
         return E_INVALIDARG;
     /* 1. Process-local registered factories (CoRegisterClassObject). */
-    void* factory = find_registered_factory((const struct Guid*)rclsid, dwClsCtx ? dwClsCtx : CLSCTX_INPROC_SERVER);
-    if (!factory)
+    int slot = -1;
+    void* factory = pin_registered_factory((const struct Guid*)rclsid, dwClsCtx ? dwClsCtx : CLSCTX_INPROC_SERVER, &slot);
+    if (factory)
     {
-        /* 2. Built-in static factories (FileOpenDialog, etc). */
-        factory = find_builtin_factory((const struct Guid*)rclsid);
+        IClassFactoryLike* cf = (IClassFactoryLike*)factory;
+        const HRESULT hr = cf->lpVtbl->QueryInterface(cf, (const struct Guid*)riid, ppv);
+        unpin_factory(slot);
+        return hr;
     }
+    /* 2. Built-in static factories (FileOpenDialog, etc). */
+    factory = find_builtin_factory((const struct Guid*)rclsid);
     if (factory)
     {
         IClassFactoryLike* cf = (IClassFactoryLike*)factory;
@@ -1361,14 +1434,18 @@ __declspec(dllexport) HRESULT CoGetMalloc(DWORD context, void** ppMalloc)
     return S_OK;
 }
 
-/* CoRegisterClassObject / CoRevokeClassObject — process-local
- * class-factory table. The caller owns the factory lifetime; we keep
- * the raw pointer and hand it back via CoGetClassObject. */
+/* CoRegisterClassObject / CoRevokeClassObject — process-local class-factory table.
+ * The two form an AddRef / Release pair, so the registrant may release its own
+ * reference right after registering. */
 __declspec(dllexport) HRESULT CoRegisterClassObject(const void* rclsid, void* unk, DWORD context, DWORD flags,
                                                     DWORD* cookie)
 {
     if (!rclsid || !unk || !cookie)
         return E_INVALIDARG;
+    /* Before publishing, so a racing revoke cannot release an unheld reference. */
+    factory_addref(unk);
+    HRESULT hr = E_OUTOFMEMORY;
+    factories_lock();
     for (int i = 0; i < COM_FACTORY_SLOTS; ++i)
     {
         if (g_factories[i].cookie == 0)
@@ -1382,26 +1459,39 @@ __declspec(dllexport) HRESULT CoRegisterClassObject(const void* rclsid, void* un
             g_factories[i].flags = flags ? flags : REGCLS_MULTIPLEUSE;
             g_factories[i].cookie = g_next_cookie++;
             *cookie = g_factories[i].cookie;
-            return S_OK;
+            hr = S_OK;
+            break;
         }
     }
-    return E_OUTOFMEMORY;
+    factories_unlock();
+    if (hr != S_OK)
+        factory_release(unk);
+    return hr;
 }
 
 __declspec(dllexport) HRESULT CoRevokeClassObject(DWORD cookie)
 {
     if (cookie == 0)
         return E_INVALIDARG;
+    HRESULT hr = REGDB_E_CLASSNOTREG;
+    void* gone = (void*)0;
+    factories_lock();
     for (int i = 0; i < COM_FACTORY_SLOTS; ++i)
     {
-        if (g_factories[i].cookie == cookie)
+        if (g_factories[i].cookie == cookie && !g_factories[i].revoked)
         {
-            g_factories[i].cookie = 0;
-            g_factories[i].factory = (void*)0;
-            return S_OK;
+            if (g_factories[i].users != 0)
+                g_factories[i].revoked = 1;
+            else
+                gone = factory_slot_take(&g_factories[i]);
+            hr = S_OK;
+            break;
         }
     }
-    return REGDB_E_CLASSNOTREG;
+    factories_unlock();
+    if (gone)
+        factory_release(gone);
+    return hr;
 }
 
 __declspec(dllexport) HRESULT CoResumeClassObjects(void)
