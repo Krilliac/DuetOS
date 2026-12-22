@@ -833,7 +833,7 @@ static void test_closes_past_kernel32_leave_the_tables_usable(void)
     W2A_EXPECT(m != (HANDLE)0);
     W2A_EXPECT(CloseHandle(m) && CloseHandle(f) && CloseHandle(dup) && io_open_handles() == 0);
 
-    /* The same for completion ports: 16 associations, each file closed. */
+    /* The same for completion ports, which know 16 files at a time. */
     g_iocp[0].in_use = 1;
     g_iocp[0].refs = 1;
     int unbound = 0;
@@ -847,6 +847,16 @@ static void test_closes_past_kernel32_leave_the_tables_usable(void)
             (void)CloseHandle(file);
     }
     W2A_EXPECT(unbound == 0);
+    /* A handle closed long ago does not take the place of an open one. */
+    const HANDLE now = open_rw("C:\\many.bin");
+    const HANDLE before = (HANDLE)((unsigned long long)(size_t)now - 0x1000ULL);
+    (void)CreateIoCompletionPort(now, (HANDLE)0x8000, 7u, 0u);
+    (void)CreateIoCompletionPort(before, (HANDLE)0x8000, 7u, 0u);
+    W2A_EXPECT(win32_iocp_lookup_binding(now) >= 0);
+    W2A_EXPECT(DuplicateHandle((HANDLE)-1, now, (HANDLE)-1, &dup, 0, 0, 0x2u));
+    (void)DuplicateHandle((HANDLE)-1, before, (HANDLE)-1, &dup, 0, 0, 0x2u);
+    W2A_EXPECT(CloseHandle(now) && ih_slot((long long)now) >= 0);
+    W2A_EXPECT(CloseHandle(now) && ih_slot((long long)now) < 0);
     W2A_EXPECT(CloseHandle((HANDLE)0x8000));
 }
 
@@ -877,15 +887,30 @@ static void test_failed_mapping_keeps_no_handle(void)
     g_io_fail_reads = 0;
 
     /* The process has no file handle left: refused at once, not lost later. */
-    while (ialloc_h(0, 0xC0000000u, 0u) > 0)
-    {
-    }
+    long long last = 0;
+    for (long long h; (h = ialloc_h(0, 0xC0000000u, 0u)) > 0;)
+        last = h;
     g_w2a_last_error = 0u;
     W2A_EXPECT(CreateFileMappingW(f, (void*)0, 0x04u, 0u, 5000u, (const WCHAR_t*)0) == (HANDLE)0);
     W2A_EXPECT(g_w2a_last_error == 8u && g_ifiles[0].size == 4);
     /* A read-only mapping has read all it needs and takes no handle. */
     const HANDLE m = CreateFileMappingW(f, (void*)0, 0x02u /* PAGE_READONLY */, 0u, 0u, (const WCHAR_t*)0);
     W2A_EXPECT(m != (HANDLE)0 && CloseHandle(m));
+
+    /* One handle is enough, also for the file in the last slot. */
+    W2A_EXPECT((last & 0xFFFLL) == 0x10FLL && CloseHandle(f));
+    f = (HANDLE)last;
+    const HANDLE own = CreateFileMappingW(f, (void*)0, 0x04u, 0u, 0u, (const WCHAR_t*)0);
+    W2A_EXPECT(own != (HANDLE)0 && io_open_handles() == 16);
+    W2A_EXPECT(CloseHandle(own) && io_open_handles() == 15);
+    HANDLE dup = (HANDLE)0;
+    W2A_EXPECT(DuplicateHandle((HANDLE)-1, f, (HANDLE)-1, &dup, 0, 0, 0x2u));
+    W2A_EXPECT(CloseHandle(f) && io_open_handles() == 15);
+    W2A_EXPECT(CloseHandle(dup) && io_open_handles() == 14);
+    /* A closed handle cannot be mapped. */
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(CreateFileMappingW(f, (void*)0, 0x04u, 0u, 4u, (const WCHAR_t*)0) == (HANDLE)0);
+    W2A_EXPECT(g_w2a_last_error == 6u && io_open_handles() == 14);
 }
 
 /* A flush saves at once, writes only what changed, and reports a failure. */

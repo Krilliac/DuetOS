@@ -189,7 +189,7 @@ the closest existing smoke before adding a new one.
 
 | Smoke | What it checks |
 |-------|----------------|
-| `fs_smoke`, `fs2_smoke`, `fs3_smoke` | `CreateFile`, `ReadFile`, `WriteFile`, `SetFilePointer` |
+| `fs_smoke`, `fs2_smoke`, `fs3_smoke` | `CreateFile`, `ReadFile`, `WriteFile`, `SetFilePointer`; a file mapping saves after its file handle was closed |
 | `find_smoke` | `FindFirstFile`, `FindNextFile`, `FindClose` |
 
 ### GDI, User, Windows

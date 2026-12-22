@@ -20618,3 +20618,13 @@ Rejected:
 - Keeping the build time of the last configure while commit, branch and options are the same: with uncommitted edits the commit does not move, and a kernel with new code would name an old time.
 - A stamp file for the Rust check: Cargo can run again for a reason that is not an input of the stamp (its output was deleted), and would then start unchecked.
 - Leaving a contract test that fails next to others red: the verdict of the run alone is the one the suite always gave. The `NOTE` line keeps the finding visible.
+
+### A file mapping owns a kernel handle to its file (2026-12-22, n-rv-filemap)
+
+- `CreateFileMapping` of both kernel32 DLLs duplicates the file handle inside the process (`SYS_WIN32_EXT_OP` op 21, `FileDuplicate`, through the code that child processes inherit files with). The last of mapping handle and views closes the duplicate. It has the access and share mode of the source and no new right. PE32+ does this for `PAGE_READWRITE` only, because it reads the file when the mapping is made; PE32 reads it per view and does it for every file mapping.
+- kernel32's notes about file handles (access, aliases, completion port) have one entry per kernel file slot, so the note of a file that was closed past kernel32 is replaced and never fills a table.
+
+Rejected:
+- Counting the mapping's use of the file in kernel32 only: the C runtimes and `NtClose` close with the system call. The file was gone at the write-back, and the entry of the closed handle stayed taken.
+- Sending `_close`, `fclose` and `NtClose` through a counted close in kernel32: it holds only until the next caller that does not know of it.
+- A kernel duplicate for `DuplicateHandle` too: a duplicate has its own file position, and on Windows the two handles share one. It needs a counted open-file object in the kernel first.

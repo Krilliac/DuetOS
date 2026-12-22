@@ -211,6 +211,20 @@ static BOOL kernel32_is_live_overlapped_handle(HANDLE handle)
 /* GetFileAttributesA/W live further down — they use SYS_FILE_QUERY_ATTRIBUTES
  * directly. Skipping our placeholder definitions here avoids duplicates. */
 
+/* The kernel's file table: a handle is 0x100 + slot, with a generation above
+ * the low 12 bits that only grows. */
+#define DUETOS_KERNEL_FILE_SLOTS 16
+
+/* Kernel slot of a file handle, or -1. */
+static int kernel32_file_slot(HANDLE h)
+{
+    const unsigned long long raw = (unsigned long long)(UINT_PTR)h;
+    return kernel32_is_file_handle(raw) ? (int)((raw & 0xFFFULL) - 0x100ULL) : -1;
+}
+
+/* What kernel32 knows about open file handles, one entry per kernel slot. The
+ * C runtimes and NtClose close a file with the system call, so an entry may
+ * name a handle that is gone; the next handle in its slot replaces it. */
 typedef struct
 {
     int in_use;
@@ -219,35 +233,17 @@ typedef struct
     int refs;
 } DUETOS_FILE_META;
 
-#define DUETOS_FILE_META_MAX 64
-static DUETOS_FILE_META g_file_meta[DUETOS_FILE_META_MAX];
+static DUETOS_FILE_META g_file_meta[DUETOS_KERNEL_FILE_SLOTS];
 
 static int file_meta_find(HANDLE h)
 {
-    for (int i = 0; i < DUETOS_FILE_META_MAX; ++i)
-    {
-        if (g_file_meta[i].in_use && g_file_meta[i].handle == h)
-            return i;
-    }
-    return -1;
+    const int idx = kernel32_file_slot(h);
+    return idx >= 0 && g_file_meta[idx].in_use && g_file_meta[idx].handle == h ? idx : -1;
 }
 
 static void file_meta_record(HANDLE h, DWORD desired_access)
 {
-    if (!kernel32_is_file_handle((unsigned long long)(UINT_PTR)h))
-        return;
-    int idx = file_meta_find(h);
-    if (idx < 0)
-    {
-        for (int i = 0; i < DUETOS_FILE_META_MAX; ++i)
-        {
-            if (!g_file_meta[i].in_use)
-            {
-                idx = i;
-                break;
-            }
-        }
-    }
+    const int idx = kernel32_file_slot(h);
     if (idx >= 0)
     {
         g_file_meta[idx].in_use = 1;
@@ -302,10 +298,10 @@ typedef struct
     unsigned long long alloc_size;
     DWORD protect;
     void* base;
-    /* Set only for a PAGE_READWRITE mapping of a file: the handle its changes
-     * are written through (one g_file_meta reference is held on it, so the
-     * program may close its own), and one hash per page of the bytes the file
-     * is known to hold. */
+    /* Set only for a PAGE_READWRITE mapping of a file: the kernel handle its
+     * changes are written through (the mapping's own, so the program may close
+     * its handle in any way), and one hash per page of the bytes the file is
+     * known to hold. */
     HANDLE file;
     unsigned long long* page_hash;
     char name[260]; /* MAX_PATH, including the NUL */
@@ -414,7 +410,17 @@ static int dfm_name_eq(const char* a, const char* b)
     return a[i] == 0 && b[i] == 0;
 }
 
-__declspec(dllexport) BOOL CloseHandle(HANDLE h);
+/* Give back what a mapping owns, or what a failed CreateFileMappingW got so
+ * far; each may be NULL. */
+static void dfm_free(void* base, unsigned long long* page_hash, HANDLE file)
+{
+    if (base != (void*)0)
+        (void)VirtualFree(base, 0, 0x8000u /* MEM_RELEASE */);
+    if (page_hash != (unsigned long long*)0)
+        (void)VirtualFree(page_hash, 0, 0x8000u /* MEM_RELEASE */);
+    if (file != (HANDLE)0)
+        (void)NtClose(file);
+}
 
 static void dfm_maybe_release(int slot)
 {
@@ -422,12 +428,7 @@ static void dfm_maybe_release(int slot)
         return;
     if (g_filemappings[slot].handle_refs <= 0 && g_filemappings[slot].view_refs <= 0)
     {
-        if (g_filemappings[slot].base != (void*)0)
-            (void)VirtualFree(g_filemappings[slot].base, 0, 0x8000u /* MEM_RELEASE */);
-        if (g_filemappings[slot].page_hash != (unsigned long long*)0)
-            (void)VirtualFree(g_filemappings[slot].page_hash, 0, 0x8000u /* MEM_RELEASE */);
-        if (g_filemappings[slot].file != (HANDLE)0)
-            (void)CloseHandle(g_filemappings[slot].file);
+        dfm_free(g_filemappings[slot].base, g_filemappings[slot].page_hash, g_filemappings[slot].file);
         g_filemappings[slot].page_hash = (unsigned long long*)0;
         g_filemappings[slot].file = (HANDLE)0;
         g_filemappings[slot].base = (void*)0;
@@ -546,22 +547,29 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
 
     const int writes_back = is_file_backed && base_prot == 0x04u /* PAGE_READWRITE */;
     unsigned long long* page_hash = (unsigned long long*)0;
+    HANDLE own_file = (HANDLE)0;
     if (writes_back)
     {
         const unsigned long long pages = alloc_size / DFM_PAGE_BYTES;
         page_hash = (unsigned long long*)VirtualAlloc((void*)0, pages * sizeof(*page_hash), 0x3000u, 0x04u);
-        if (page_hash == (unsigned long long*)0)
+        /* Windows keeps the file open until the mapping is gone. The program
+         * may close its handle past kernel32, so a count here is not enough.
+         * GAP: this takes one of the 16 file handles of the process - revisit
+         * when that table grows. */
+        const long long dup =
+            page_hash != (unsigned long long*)0 ? kernel32_pipe_ext_op(21 /* kWin32ExtFileDuplicate */, fh_raw, 0) : -1;
+        if (dup <= 0)
         {
-            (void)VirtualFree(mem, 0, 0x8000u /* MEM_RELEASE */);
+            dfm_free(mem, page_hash, (HANDLE)0);
             SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
             return (HANDLE)0;
         }
+        own_file = (HANDLE)(UINT_PTR)dup;
         /* The file takes the size of the mapping at once: a positional write
          * may not start past its end. */
         if (total > file_bytes && k32_io_sys_file_truncate((long long)fh_raw, (long long)total) != 0)
         {
-            (void)VirtualFree(page_hash, 0, 0x8000u);
-            (void)VirtualFree(mem, 0, 0x8000u);
+            dfm_free(mem, page_hash, own_file);
             SetLastError(112 /* ERROR_DISK_FULL */);
             return (HANDLE)0;
         }
@@ -590,8 +598,7 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
         {
             /* Zeros stand where the file could not be read; they must never
              * be written over it. */
-            (void)VirtualFree(page_hash, 0, 0x8000u);
-            (void)VirtualFree(mem, 0, 0x8000u);
+            dfm_free(mem, page_hash, own_file);
             SetLastError(30 /* ERROR_READ_FAULT */);
             return (HANDLE)0;
         }
@@ -611,19 +618,12 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
     g_filemappings[slot].protect = protect;
     g_filemappings[slot].base = mem;
     g_filemappings[slot].page_hash = page_hash;
-    g_filemappings[slot].file = (HANDLE)0;
+    g_filemappings[slot].file = own_file;
     if (writes_back)
     {
         for (unsigned long long page = 0; page * DFM_PAGE_BYTES < total; ++page)
             page_hash[page] = dfm_hash((const unsigned char*)mem + page * DFM_PAGE_BYTES,
                                        dfm_page_bytes(&g_filemappings[slot], page));
-        /* Windows keeps the file open until the mapping is gone. */
-        if (file_meta_find(hFile) < 0)
-            file_meta_record(hFile, 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */);
-        const int midx = file_meta_find(hFile);
-        if (midx >= 0)
-            g_file_meta[midx].refs += 1;
-        g_filemappings[slot].file = hFile;
     }
     for (int ni = 0; ni < (int)sizeof(nbuf); ++ni)
         g_filemappings[slot].name[ni] = nbuf[ni];
@@ -873,7 +873,8 @@ typedef struct
 #define DUETOS_IOCP_MAX 4
 static DuetosIocp g_iocp[DUETOS_IOCP_MAX];
 
-#define DUETOS_IOCP_BINDING_SLOTS 16
+/* One per kernel file slot, so the entry of a closed file is taken over. */
+#define DUETOS_IOCP_BINDING_SLOTS DUETOS_KERNEL_FILE_SLOTS
 typedef struct
 {
     int in_use;
@@ -1099,16 +1100,9 @@ __declspec(dllexport) HANDLE CreateIoCompletionPort(HANDLE fileHandle, HANDLE ex
                 SetLastError(ERROR_INVALID_PARAMETER);
                 return (HANDLE)0;
             }
-            int target = -1;
-            for (int i = 0; i < DUETOS_IOCP_BINDING_SLOTS; ++i)
-            {
-                if (!g_iocp_bindings[i].in_use)
-                {
-                    target = i;
-                    break;
-                }
-            }
-            if (target >= 0)
+            /* An older generation than the noted one is closed for certain. */
+            const int target = kernel32_file_slot(fileHandle);
+            if (!g_iocp_bindings[target].in_use || fh_raw > (UINT_PTR)g_iocp_bindings[target].file_handle)
             {
                 g_iocp_bindings[target].in_use = 1;
                 g_iocp_bindings[target].file_handle = fileHandle;
@@ -2477,10 +2471,14 @@ __declspec(dllexport) BOOL DuplicateHandle(HANDLE src_proc, HANDLE src, HANDLE d
             }
             else
             {
-                file_meta_record(src, 0x80000000u /* GENERIC_READ */);
-                midx = file_meta_find(src);
-                if (midx >= 0)
+                /* Opened past kernel32; the kernel knows its access. An older
+                 * generation than the noted one is closed for certain. */
+                midx = kernel32_file_slot(src);
+                if (!g_file_meta[midx].in_use || (UINT_PTR)src > (UINT_PTR)g_file_meta[midx].handle)
+                {
+                    file_meta_record(src, 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */);
                     g_file_meta[midx].refs += 1;
+                }
             }
         }
     }

@@ -652,9 +652,13 @@ syscall routing shows up immediately.
   value, which is not valid in the target process. The backing is
   freed after both counts reach zero.
   A `PAGE_READWRITE` mapping of a file saves its changes: on `FlushViewOfFile`,
-  when the last view is unmapped and in `ExitProcess`. The mapping holds its own
-  reference to the file handle, so the program may close its handle first. The
-  file is extended at create when the mapping is larger. Only pages that differ
+  when the last view is unmapped and in `ExitProcess`. The mapping has a kernel
+  handle of its own to the file (`SYS_WIN32_EXT_OP` op 21, `FileDuplicate`), so
+  the program may close its handle first, with `CloseHandle`, `NtClose`, `_close`
+  or `fclose`. GAP: that handle takes one of the 16 file handles of a process;
+  with none left `CreateFileMapping` fails with `ERROR_NOT_ENOUGH_MEMORY`. The
+  PE32 kernel32 keeps such a handle for every mapping of a file, also a read-only one.
+  The file is extended at create when the mapping is larger. Only pages that differ
   from what was loaded or last saved are written; a failed write returns FALSE
   with `ERROR_WRITE_FAULT`. `FILE_MAP_COPY` views have a private copy, and
   `FILE_MAP_WRITE` on a read-only or copy-on-write mapping is

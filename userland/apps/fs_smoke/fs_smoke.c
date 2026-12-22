@@ -89,9 +89,11 @@ static int CheckMapping(HANDLE f, const char* bytes, DWORD count)
 }
 
 /* Changes made in a view must be in the file after the last unmap, also when
- * the program closed its file handle first. */
-static int CheckMappingSave(void)
+ * the program closed its file handle first. `past_kernel32` closes it with
+ * NtClose, which like the C runtimes' _close does not go through kernel32. */
+static int CheckMappingSave(int past_kernel32)
 {
+    typedef LONG(NTAPI * NtCloseFn)(HANDLE);
     static const WCHAR path[] = L"/tmp/fs_smoke_map.tmp";
     const char* why = NULL;
     HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -105,7 +107,14 @@ static int CheckMappingSave(void)
         why = "[fs_smoke] FAIL mapping save: seed write\r\n";
     HANDLE m = why ? NULL : CreateFileMappingW(f, NULL, PAGE_READWRITE, 0, 5000, NULL);
     char* view = m ? MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, 0) : NULL;
-    CloseHandle(f);
+    if (past_kernel32)
+    {
+        NtCloseFn nt_close = (NtCloseFn)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtClose");
+        if (!nt_close || nt_close(f) != 0)
+            why = "[fs_smoke] FAIL mapping save: NtClose\r\n";
+    }
+    else
+        CloseHandle(f);
     if (!why && !view)
         why = "[fs_smoke] FAIL mapping save: map\r\n";
     if (view)
@@ -137,7 +146,8 @@ static int CheckMappingSave(void)
     if (why)
         SmokeFail(why);
     else
-        SmokeOut("[fs_smoke] save through a mapping     = PASS\r\n");
+        SmokeOut(past_kernel32 ? "[fs_smoke] mapping save after NtClose = PASS\r\n"
+                               : "[fs_smoke] save through a mapping     = PASS\r\n");
     return why == NULL;
 }
 
@@ -211,7 +221,8 @@ void __cdecl mainCRTStartup(void)
         all_ok = 0;
     }
     all_ok &= CheckMapping(f, buf, got);
-    all_ok &= CheckMappingSave();
+    all_ok &= CheckMappingSave(0);
+    all_ok &= CheckMappingSave(1);
 
     HANDLE dup = NULL;
     LARGE_INTEGER sz2;

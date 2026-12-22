@@ -234,7 +234,8 @@ struct HandleStreamState
 /// negative value for a dead handle or a killed caller.
 [[nodiscard]] i64 PipeFlushForProcess(::duetos::core::Process* proc, u64 handle);
 
-/// Duplicate one inheritable Win32 file handle into an unpublished child.
+/// Duplicate one inheritable Win32 file handle into an unpublished child, or
+/// into the running process itself (`child == parent`).
 /// Parent row validation, snapshot, and pipe-end retain are atomic with
 /// respect to CloseForProcess; child publication uses the generation-checked
 /// reserve/publish protocol. Returns 0 on failure, otherwise the child handle.
