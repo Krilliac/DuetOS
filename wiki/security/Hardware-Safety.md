@@ -307,7 +307,7 @@ External damage taxonomy and mitigations behind the pre-landing table:
 ## See also
 
 - [Subsystem Isolation](../kernel/Subsystem-Isolation.md) — why a guest can never flip a physical-state capability
-- [IOMMU (VT-d + AMD-Vi)](../drivers/IOMMU.md) — DMA-remapping driver (present, off by default)
+- [IOMMU (VT-d + AMD-Vi)](../drivers/IOMMU.md) — DMA-remapping driver (on by default, strict policy)
 - [ME / PSP Mitigation](ME-PSP-Mitigation.md) — the coprocessor config-write fence
 - [Wireless-Regulatory](../drivers/Wireless-Regulatory.md) — TX-power clamp domain
 - [Roadmap → Hardware safety](../reference/Roadmap.md) — the open work items this page anchors
