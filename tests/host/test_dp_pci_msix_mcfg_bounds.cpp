@@ -24,7 +24,9 @@
 #include "drivers/pci/pci.h"
 #include "mm/multiboot2.h"
 
+#include <atomic>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 using duetos::u16;
@@ -723,6 +725,96 @@ void TestBarSetPublishedOnlyWhenComplete()
     EXPECT_EQ(pci::g_enum_bar_set_count, 1u);
 }
 
+void TestEnumerationTableEdges()
+{
+    // A 64-bit BAR takes two slots (5 probes), and the multi-function bit in
+    // the header type does not hide an endpoint. A type-2 header has no BARs.
+    pci::ResetPciGlobals();
+    AddFakeFunction(2u, 0x1041u, pci::Bar{0xC000000000ULL, 0x4000ULL, false, true, true, false}, pci::Bar{});
+    AddFakeFunction(3u, 0x1042u, Mem32(0xFEB10000ULL, 0x4000ULL), pci::Bar{});
+    AddFakeFunction(4u, 0x1043u, Mem32(0xFEB20000ULL, 0x4000ULL), pci::Bar{});
+    g_fake_bus[1].header_type = 0x80u;
+    g_fake_bus[2].header_type = 0x02u;
+    pci::EnumerateHoldingCycle();
+    EXPECT_EQ(g_fake_bus[0].bar_reads, 5u);
+    EXPECT_EQ(g_fake_bus[1].bar_reads, 6u);
+    EXPECT_EQ(g_fake_bus[2].bar_reads, 0u);
+
+    // An empty bus records nothing.
+    pci::ResetPciGlobals();
+    pci::EnumerateHoldingCycle();
+    EXPECT_EQ(pci::g_enum_bar_set_count, 0u);
+
+    // Every slot taken, then one function is swapped: there is no room for
+    // the new one, so it is never sized, on any walk, printed or not.
+    pci::ResetPciGlobals();
+    for (u32 i = 0u; i < pci::kMaxDevices; ++i)
+    {
+        AddFakeFunction(static_cast<u8>(i), 0x1041u, Mem32(0xD0000000ULL + i * 0x4000ULL, 0x4000ULL), pci::Bar{});
+    }
+    pci::EnumerateHoldingCycle();
+    EXPECT_EQ(pci::g_enum_bar_set_count, pci::kMaxEnumerationBarSets);
+    g_fake_bus[7].device = 0x1042u;
+    g_fake_bus[7].bar_reads = 0u;
+    Rescan();
+    g_trace = true;
+    pci::g_logged_device_count = 0; // make the next walk print
+    Rescan();
+    EXPECT_EQ(g_device_lines, static_cast<u32>(pci::kMaxDevices));
+    EXPECT_EQ(g_fake_bus[7].bar_reads, 0u);
+    EXPECT_EQ(g_fake_bus[0].bar_reads, 6u);
+    EXPECT_EQ(pci::g_enum_bar_set_count, pci::kMaxEnumerationBarSets);
+}
+
+void TestValidateRacesHotAdd()
+{
+    // One CPU binds MSI-X while another walks the bus and records functions.
+    // The last function's BAR0 covers the table: refused as soon as it shows.
+    constexpr u8 kFunctions = 100u;
+    const MmapSpec map[] = {
+        {0x0000000000100000ULL, 0x000000001FF00000ULL, mm::kMmapTypeAvailable},
+    };
+    BuildMb2Snapshot(map, 1u);
+    pci::ResetPciGlobals();
+    pci::EnsurePhysicalMemoryMapLoaded();
+    const u64 last = 0xD0000000ULL + kFunctions * 0x4000ULL;
+    pci::MsixInfo info{};
+    info.table_bir = 1u;
+    info.table_size = 4u;
+    const pci::DeviceAddress own{.bus = 1, .device = 0, .function = 0, ._pad = 0};
+
+    std::atomic<bool> done{false};
+    bool accepted_after_refusal = false;
+    bool refused = false;
+    std::thread binder(
+        [&]
+        {
+            for (;;)
+            {
+                const bool final_pass = done.load(std::memory_order_acquire);
+                u64 phys = 0;
+                u64 bytes = 0;
+                const bool ok = pci::PciValidateMsixBar(own, info, Mem32(last, 0x4000ULL), &phys, &bytes);
+                accepted_after_refusal = accepted_after_refusal || (ok && refused);
+                refused = refused || !ok;
+                if (final_pass)
+                {
+                    return;
+                }
+            }
+        });
+    for (u8 i = 1u; i <= kFunctions; ++i)
+    {
+        AddFakeFunction(i, 0x1041u, Mem32(0xD0000000ULL + i * 0x4000ULL, 0x4000ULL), pci::Bar{});
+        Rescan();
+    }
+    done.store(true, std::memory_order_release);
+    binder.join();
+    EXPECT_TRUE(refused);
+    EXPECT_FALSE(accepted_after_refusal);
+    EXPECT_EQ(pci::g_enum_bar_set_count, static_cast<u32>(kFunctions));
+}
+
 } // namespace
 
 int main()
@@ -734,5 +826,7 @@ int main()
     TestFirstEnumerationSizesWhateverTheLogLevel();
     TestMsixTableInPeerBarRefusedWithTraceOff();
     TestBarSetPublishedOnlyWhenComplete();
+    TestEnumerationTableEdges();
+    TestValidateRacesHotAdd();
     return ::duetos_host_test::finish_main("test_dp_pci_msix_mcfg_bounds");
 }

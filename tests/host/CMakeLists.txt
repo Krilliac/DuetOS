@@ -10795,6 +10795,7 @@ host_kernel_function(dp_a64_sched_join_uaf arch/aarch64/hw/sched.cpp "extern \"C
 
 add_host_test(dp_pci_msix_mcfg_bounds)
 target_compile_definitions(test_dp_pci_msix_mcfg_bounds PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_dp_pci_msix_mcfg_bounds PRIVATE Threads::Threads)
 host_kernel_function_optional(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "void EnsurePhysicalMemoryMapLoaded" dppci_ensure_mmap)
 host_kernel_function_optional(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "bool PciValidateEcamRange" dppci_validate_ecam_range)
 host_kernel_function_optional(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "bool PciValidateMsixBar" dppci_validate_msix_bar)
