@@ -4,10 +4,11 @@
 > (game, tool, library) onto DuetOS without rebuilding the kernel.
 >
 > **Status:** single files up to 256 KiB can be fetched and run today;
-> the zip step works only for archives of at most 512 bytes. HTTPS
-> negotiates TLS 1.3 (X25519, `TLS_AES_128_GCM_SHA256`) or TLS 1.2
-> ECDHE-ECDSA / ECDHE-RSA / RSA with a chain check against the embedded
-> root store — see [TLS Roadmap](../networking/TLS-Roadmap.md).
+> the zip step works only for archives of at most 512 bytes. `wget` over
+> HTTPS speaks TLS 1.2 only (ECDHE-ECDSA / ECDHE-RSA / RSA with
+> AES-128-GCM) with a chain check against the embedded root store; a
+> TLS 1.3-only server is refused. See
+> [TLS Roadmap](../networking/TLS-Roadmap.md).
 
 ## The shape of the flow
 
@@ -24,7 +25,7 @@ vendored binary blob.
 
 | Step | Command | Notes |
 |------|---------|-------|
-| Fetch | `wget http://host/myapp.exe /apps/myapp.exe` <br> `wget http://host/some.dll /lib/some.dll` (or put the DLL beside the .exe) | HTTP works. HTTPS works (TLS 1.3, or TLS 1.2 ECDHE/RSA). `wget` keeps at most 256 KiB of response, headers included; a larger file is truncated and still reported as saved. Decodes `Transfer-Encoding: chunked`, surfaces `Location:` on 3xx without auto-following. |
+| Fetch | `wget http://host/myapp.exe /apps/myapp.exe` <br> `wget http://host/some.dll /lib/some.dll` (or put the DLL beside the .exe) | HTTP works. HTTPS works over TLS 1.2 (ECDHE/RSA) only; a TLS 1.3-only server fails. `wget` keeps at most 256 KiB of response, headers included; a larger file is truncated and still reported as saved. Decodes `Transfer-Encoding: chunked`, surfaces `Location:` on 3xx without auto-following. |
 | Verify | `sha256sum /apps/myapp.exe` <br> `crc32 /apps/myapp.exe` | SHA-256 is the canonical published hash; CRC-32 is fast sanity. |
 | Extract | `unzip /fat/downloads/foo.zip` | Entries land at `/unzip/<entry-path>` on FAT32 vol 0; intermediate directories are created. Archive max 512 bytes (a larger one is reported as `NOT A ZIP / OPEN FAILED`), entry max 1 MiB. |
 | Install | (no copy step) | `cp` writes only to `/tmp/<name>`, so fetch DLLs straight into `/lib/`. Any `.dll` under FAT32 `/lib/` is auto-preloaded into every PE process. |
@@ -53,10 +54,15 @@ loader sees it everywhere.
 
 ## Limits the user should know about
 
-- **HTTPS reach** — TLS 1.3 and TLS 1.2 ECDHE/RSA (AES-128-GCM only)
-  are supported; a server that offers no such suite, or a chain that
-  does not validate against the embedded root store, is refused. See
-  the [TLS Roadmap](../networking/TLS-Roadmap.md) for known limits.
+- **HTTPS reach** — `wget` speaks TLS 1.2 only (ECDHE-ECDSA /
+  ECDHE-RSA / RSA with AES-128-GCM). A TLS 1.3-only server, a server
+  that offers no such suite, or a chain that does not validate against
+  the embedded root store is refused. See the
+  [TLS Roadmap](../networking/TLS-Roadmap.md) for known limits.
+- **Host name check** — the URL's host name is checked against the
+  certificate's Subject Alternative Name (a leftmost `*.` wildcard is
+  allowed); the CN is used only when the certificate has no SAN. An IP
+  address matches only an IP entry in the SAN.
 - **Download size** — `wget` keeps at most 256 KiB of response,
   headers included.
 - **Side-by-side DLLs** — DLLs are also loaded from the .exe's own
