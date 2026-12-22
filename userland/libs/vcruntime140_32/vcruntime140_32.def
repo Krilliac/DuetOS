@@ -16,6 +16,7 @@ EXPORTS
     _except_handler4_common
     __CxxFrameHandler3
     _CxxThrowException
+    __std_terminate
     _purecall
     __report_gsfailure
     __std_exception_copy

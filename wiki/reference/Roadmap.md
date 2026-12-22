@@ -775,7 +775,10 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md).)
   DuetFS system partition, GRUB stub, real `BOOTX64.EFI` stamped
   to the spec-mandated removable path, opt-in kernel-ELF embed
   via `DUETOS_INSTALLER_KERNEL_EMBED`) is all in tree and the
-  layout math runs a boot self-test every boot.
+  layout math runs a boot self-test every boot. The installed `grub.cfg`
+  carries the GRUB 2.12 EFI heap-headroom line and the video setup, and a
+  failed partition step rolls its partitions back
+  ([Boot Slots](../filesystem/Boot-Slots.md)).
 
 ### System updater — production signing ops & bare-metal A/B soak (residual)
 
@@ -1241,7 +1244,7 @@ disk quotas, and NFSv3 client have all landed — see owning pages under
 
 ### Tier 5 — networking
 
-(TLS 1.3 + mTLS/PSK/OCSP, dual-stack IPv6 + NDP/SLAAC, and `http_pool` have landed; WireGuard is wired to a UDP transport (`wg up`, off by default; live interop against a reference peer and a two-node QEMU smoke are PROOF pending); DoQ, DoH, and mDNS are wired into name resolution (`resolver`: `.local` via one-shot mDNS, opt-in strict DoQ over real QUIC v1 / TLS 1.3 / X.509 (`resolver doq`), opt-in strict DoH, opt-in mDNS responder; AAAA in `NetDnsQueryA`, a boot-time TLS verifier for DoH, and live internet DoQ interop remain open); the RDP TCP listener exists, off by default, behind an access-key pre-handshake (server-side TLS/CredSSP and stock-client interop remain open) — see [Network Stack](../networking/Network-Stack.md) and [WireGuard](../networking/WireGuard.md).)
+(TLS 1.3 + PSK/OCSP (mTLS is in `tls13.cpp` with host tests only; no kernel caller uses it), dual-stack IPv6 + NDP/SLAAC, and `http_pool` have landed; WireGuard is wired to a UDP transport (`wg up`, off by default; live interop against a reference peer and a two-node QEMU smoke are PROOF pending); DoQ, DoH, and mDNS are wired into name resolution (`resolver`: `.local` via one-shot mDNS, opt-in strict DoQ over real QUIC v1 / TLS 1.3 / X.509 (`resolver doq`), opt-in strict DoH, opt-in mDNS responder; AAAA in `NetDnsQueryA`, a boot-time TLS verifier for DoH, and live internet DoQ interop remain open); the RDP TCP listener exists, off by default, behind an access-key pre-handshake (server-side TLS/CredSSP and stock-client interop remain open) — see [Network Stack](../networking/Network-Stack.md) and [WireGuard](../networking/WireGuard.md).)
 
 - **IPv6 deferred items:** MLD multicast and IPv6 fragment reassembly.
 - **NAT + bridging.** (The firewall / packet filter and WPA3-SAE
@@ -1391,7 +1394,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 ### Win32 userland follow-ups (LG-win32-userland-libs, added 2026-12-19)
 
 - **CreateProcess hProcess is a raw PID (triage-E B10).** `CreateProcessA/W` (`userland/libs/kernel32/kernel32_fs.c`) store the child PID in `PROCESS_INFORMATION.hProcess`, so `WaitForSingleObject`, `GetExitCodeProcess`, `TerminateProcess` and `CloseHandle` act on a number, not a handle. Fix: `kernel/subsystems/win32/spawn_syscall.cpp` already returns a process handle alone (`kProcessSpawnFlagOutProcess`, `spawn_syscall.h`) or a thread handle alone, but CreateProcess needs both together and it rejects `OutThread | OutProcess` (`spawn_syscall.cpp` around line 616), and the kernel32 wait/exit-code paths need a process-handle branch. Exit: a host or QEMU test that waits on `hProcess` and reads the child exit code. **Owner:** kernel Win32 subsystem (`spawn_syscall.cpp`) plus kernel32 (`kernel32_fs.c`, L23's file); no 2026-12-19 lane owns it.
-- **PE32 C++ catch (B34 rest).** `__CxxFrameHandler3` in `userland/libs/vcruntime140_32/vcruntime140_32.c` returns ExceptionContinueSearch (`// GAP:`), so a 0xE06D7363 throw is never caught and `__scrt_common_main_seh`'s `_seh_filter_exe` exits the app. Exit: an MSVC-built PE32 fixture with try/catch that returns from its catch block.
+- **32-bit C++ runtime leftovers (c-pe32-cxx).** Catching works (`duet_cxx_frame32.h`); still missing around it: `vcruntime140_32` exports no `__RTDynamicCast` / `__RTtypeid`, so a program using `dynamic_cast` or `typeid` binds them to the unresolved-import stub, which ends the process with `0xDEAD0042`; `terminate` handlers are never called (`__std_terminate` exits with code 3); an uncaught C++ exception ends the process without asking `SetUnhandledExceptionFilter`; `kernel32_32` lacks what the static CRT of a /MT program calls at start-up (`FlsAlloc`, `FlsFree`, `FlsGetValue`, `FlsSetValue`, `InitializeSListHead`, `EncodePointer`, `DecodePointer`, `FindFirstFileExW`, `FindNextFileW`, `GetConsoleOutputCP`). With those ten supplied by a shim, an MSVC /MT build of `pe32_cxxeh` passes on DuetOS. Exit: that build passes without the shim, and a `dynamic_cast` case is added to the fixture.
 - **Remaining `& 0xFF` name narrowing.** These still mask UTF-16 code units, so distinct names can alias. Known name and path sites: `kernel32_32_sync.c` (named PE32 sync objects), `kernel32_32.c` (`GetModuleHandleW`), `advapi32.c` (`reg_w_to_a`, registry subkey and value names), `user32.c` (the `LoadImageW` `LR_LOADFROMFILE` path and `RegisterClassW`), `msvcrt.c` / `ucrtbase.c` (`_wopen` and siblings), `ws2_32.c` (`ws2_w2a`), `wininet.c` (`wininet_w2a`), `shlwapi.c` (`PathFileExistsW`) and `vcruntime140.c` (`__vcrt_GetModuleHandleW`). The list is not exhaustive; `git grep -nE '\(char\) ?\(.*& ?0x[Ff][Ff]u?\)' -- userland/libs` shows the candidates. Route them through `Win32WidePathToNarrow` / `Duet32WideToAscii` and fail on a code unit above 0xFF.
 
 ### ResourceDomain frame + tick charging
@@ -1438,3 +1441,10 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - **`displayd`:** revocable `DisplayMaster` hardware/compositor lease and transferable surface/input KObject kinds.
 - **`execd`:** sealed `SourceImage` and `LoadPlan` KObject kinds in `duet_kobject_type` plus replay-ledger commit wiring (`kernel/loader/execd_protocol.h` forbids inlining 18 KiB `LoadPlan` payloads over the 4 KiB endpoint frame cap).
 - **`serviced`:** authenticated `LifecycleBroker` manifest-snapshot, lifecycle-event, and reconciliation command ingress replacing the process-private `kDormantManifest` fixture.
+
+### Start menu and shell chrome follow-ups (fx-shell)
+
+- **File search beyond the main drive.** The start menu and the Quick Launcher find folders and files of `/duetfs` by name (`drive_index.{h,cpp}`: 32 names, breadth-first, refreshed once a second by the UI ticker). FAT (`/disks/...`) and ramfs names are not indexed and `FilesOpenPath` cannot walk to them; file contents are not searched. Needs a per-volume index and a Files entry point that takes a path on any volume.
+- **Recently used and pinned apps are not persisted or editable.** The recent list (`DuetStartMenuState::NoteLaunched`) lives for one boot; the pinned set is the fixed `kAeroStartPinnedApps`. Persist both in `SESSION.CFG` and add a pin / unpin gesture.
+- **Switch to TTY has no pointer path.** The classic Start menu's SYSTEM submenu carried it; it is Ctrl+Alt+T only now.
+- **Aero start menu still has its own app list and executor** (`AeroStartMenuState`, `ExecuteAeroStartAction`) beside the Quick Launcher catalog the Duet start menu uses; its "Recent & open" section lists hidden boot-time app windows as open and hands their titles to `FilesOpenPath` as if they were paths (refused with a toast). Move it onto `QuickLauncherCoreState` too, so those rows focus their window.

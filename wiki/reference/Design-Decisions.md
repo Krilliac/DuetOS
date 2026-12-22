@@ -9159,6 +9159,8 @@ endpoint.
   `HidPollEntry` and regresses the e1000 DHCP path until the
   TRB-dispatch slice lands. This reuses the existing documented
   decision rather than inventing a second probe-timing model.
+  (Superseded 2026-12-21: adapters bind when enumerated, see
+  "USB class drivers start on arrival".)
 - **Deliberate stop at the connection-manager frontier.** btusb
   brings the controller up, pumps ACL into the HID stack, and
   processes HCI events (diag stamping, Disconnection_Complete →
@@ -17630,7 +17632,7 @@ Rejected:
 
 **Overlapped append (B11).** An `OVERLAPPED` with Offset = OffsetHigh = 0xFFFFFFFF resolves to the file size (`SYS_FILE_FSTAT`) and writes with `SYS_FILE_WRITE_AT`. GAP: the size read and the write are not atomic, so two concurrent appenders can pick the same EOF.
 
-**PE32 `_CxxThrowException` (B34).** It raises 0xE06D7363 through the fs:[0] SEH chain (`duet_cxx_throw32.h`) instead of exiting. The `__CxxFrameHandler3` catch/unwind personality is still absent (GAP in `vcruntime140_32.c`).
+**PE32 `_CxxThrowException` (B34).** It raises 0xE06D7363 through the fs:[0] SEH chain (`duet_cxx_throw32.h`) instead of exiting. The `__CxxFrameHandler3` catch/unwind personality followed on 2026-12-21 (c-pe32-cxx, below).
 
 **HTTP request framing (U24 follow-up).** The POST/PUT body is only sent after a complete header block. wininet measures the request line + headers before any socket exists and fails `HttpSendRequestA/W` (and the lazy send in `InternetReadFile`) with `ERROR_INSUFFICIENT_BUFFER`, not sticky, when they need more than 2048 bytes; caller header blocks in `HttpSendRequestA/W`, `HttpAddRequestHeadersA/W`, `InternetOpenUrlA/W` and the WinHTTP `WinHttpSendRequest` / `WinHttpAddRequestHeaders` copies are taken whole or refused the same way, and an unterminated last header line gets its own CRLF before the blank line.
 
@@ -19139,3 +19141,137 @@ Rejected:
 - No limit: one leaking or hostile caller could take every frame, and programs could no longer start. 128 MiB is what every machine had before, so nothing that fitted then is refused by the limit now.
 - Mapping scattered frames into a separate virtual range: it would avoid the need for contiguous runs, but heap pointers are passed to `VirtToPhys` for DMA, which needs the direct map and physically contiguous blocks.
 - Returning every free segment at once: a load that crosses a segment edge would take and poison 8 MiB on each call. One spare segment is kept until memory pressure.
+
+### Duet start menu, popup restyle, island dock surface, no frame rate in the chrome, no hex band (2026-12-21, fx-shell)
+
+- **The Start menu is an overlay, not a popup-menu tree.** Every theme that is not Duet Aero opens `duet_start_menu` from the Start button and Ctrl+Esc: a search field focused on open, a pinned grid, a recently-used-first app list, a power section. `menu.{h,cpp}` is the context-menu / `TrackPopupMenu` primitive only; the `APPS / UTILITIES / SYSTEM / USER APPS / POWER` tables in `boot_tasks.cpp` are deleted, along with `MenuIsStartMenuOpen`.
+- **It reuses the Quick Launcher's search and launch core.** The catalog and scoring are `QuickLauncherCoreState`; an activation is a `QuickLaunchAction` run through `ExecuteQuickLaunchActionOnItsLine`. The menu keeps its own `OverlayLineTaint`, fed by every key, character, click, wheel step and highlight-changing hover, so an action still runs on the line of its least trusted input. "Recently used" records only launches no Remote line touched.
+- **The on-screen keyboard is an app in the launcher catalog** (`quick_launcher_index.h`, action 51), which is what puts it in the start menu's pointer-reachable app list; the list has page buttons because a touch pointer has no wheel.
+- **Popup menu geometry is one pure header** (`menu_layout.h`): variable row heights (28 px rows, 9 px separators), theme-derived corner radius, `Label\tShortcut` labels. Kernel-authored labels are sentence case at the source.
+- **Chrome text is centred on the cap height read from the font** (`ChromeTextCenterY`), not by a per-call pixel offset.
+- **No chrome surface shows frames per second.** The dock pill shows `MEM nn%`, the Kernel gadget shows uptime. The compositor repaints on change, so the true idle figure (0.4 to 7) reads as a fault to anyone who is not thinking about damage tracking. `RenderFpsSample` stays in `render_stats` for diagnostics; `gfx stats` in the shell is its caller.
+- **The Aurora wallpaper does not paint the hex-dump band** (design layer 4). At 1024x768 it sat under the second row of desktop icons, in the 8x8 bitmap font, and the owner read it as a rendering glitch.
+- **The island dock's shadow and gloss follow its rounded outline** (`taskbar_island.h`), and dock / tray / start-menu icons come from one 2-px anti-aliased set (`shell_icons`).
+- **"Is a shell overlay up?" has one answer, `ShellOverlayIsOpen()`** (`widget.h`): popup menu, Quick Launcher, Alt+Tab HUD, Duet and Aero start menu. Tooltips and the PE mouse routing ask it. Both kept their own three-name list, and the Duet start menu was on neither, so a dock tooltip painted over the open menu and pointer motion reached the Win32 window under it.
+- **The search prompt names only what the search finds.** A chosen `/duetfs/...` path walks Files to that folder (`FilesOpenPath`). The prompt said "apps, windows and settings" until the file-name index of the next entry existed; the contract test ties the word "files" to that index.
+
+Rejected:
+- Restyling the classic popup into a better Start menu: it has no text input, a 12-row panel cap and no icons, and a nested-submenu tree cannot show search results.
+- A second search index for the start menu: two catalogs drift (the Aero menu's own app list already lacks entries the launcher has), and a second executor would need its own copy of the input-line rule.
+- Rendering ALL CAPS labels in sentence case at paint time: it would also rewrite labels a Win32 app passes to `TrackPopupMenu` ("OK", "PDF").
+- Moving the hex band clear of the icons: the icon grid grows to 16 cells across several columns and the gadget column owns the right edge, which leaves the band only the middle of the screen, behind the arcs watermark and every window. Softening it in place keeps it under the icons.
+- Keeping FPS with a caption ("repaints on change") or showing "idle" below a threshold: both keep a number on screen whose normal value looks like a failure.
+- Adding `DuetStartMenuIsOpen()` to each existing overlay list: that is the per-call-site whitelist that missed it in the first place.
+- Offsetting a rounded soft shadow downward for a drop-shadow look: `RenderSoftShadowRounded` paints only outside the rect it is given, so an offset opens an unshaded gap under the surface.
+
+### Shell overlays are session state; file search reads a published index (2026-12-21, fx-shell review 2)
+
+- **An overlay that takes typed text belongs to the session that typed it.** The Duet start menu, the Quick Launcher and the Aero start menu each have a `*ResetForLogout` row in `kDesktopScrubHooks`, and `LoginStart` calls `ShellOverlaysCloseForGate` so every gate (lock, logout, switch user, idle lock, TTY) closes every overlay. Found live: 'user' typed `>whoami` into the start menu and locked; admin signed in to an open menu and one Enter ran it. Two layers because they cover different paths: the gate close also covers a same-user unlock (nothing reset, nothing left open), the scrub also covers a session change with no gate (`su` in the Terminal).
+- **File names come from a table the UI ticker publishes** (`drive_index.{h,cpp}`): a bounded breadth-first walk of the boot DuetFS volume once a second with no compositor lock held, then a short copy under it. The overlays read only the table when they open. The fixed `/duetfs/...` folder list is gone: five of its eight folders do not exist on the boot volume.
+- **A path row is exact or absent.** The row's title is the path the executor hands to Files, so a path that does not fit a row, or lies deeper than `FilesOpenPath` walks, is left out and the index says it is incomplete.
+- **`FilesOpenPath` reports its own outcome.** Folder opened, file selected in its folder, name not found, not a main-drive path: one toast each, shown by Files. Both executors (Quick Launcher / Duet menu, Aero menu) call it and add nothing; the Aero one used to discard the result and show the path as if it had opened.
+- **A hidden window is "minimized" only on evidence** (`QuickLaunchListsWindow`): the Alt+Tab minimized set says the user minimized it, or a ring-3 program owns it. A kernel app window hidden since boot is an app in the catalog. The previous rule (skip hidden windows that have a ThemeRole) missed the three viewers registered without one.
+
+Rejected:
+- Walking the volume when the menu opens: every open path holds the compositor lock, and the walk reads the volume.
+- Refreshing the index on a request flag set at open: the first open after a change would still search the old table.
+- Clearing the overlays only in the lock paths of `boot_tasks.cpp`: the menu dispatcher, Settings, the shell `logout`, the idle lock and switch-user raise the gate too; `LoginStart` is the one place they share.
+- Keeping the fixed folder list and filtering it against the volume: it would still miss every folder the list does not name.
+- Returning an enum from `FilesOpenPath` for each caller to turn into a toast: two callers had already drifted apart on a bool.
+
+
+### A soft shadow's rect is the object that casts it (2026-12-21, fx-bar-shadow)
+
+- **Decision:** `RenderSoftShadow*` take the rect of the surface that is painted on top, with its corner radius. A shadow that falls to one side goes through `RenderShadowProfile` (`offset_y`): the ring is drawn around the object made `offset_y` rows taller on that side, and the rows the object uncovers are filled at the ring's inner strength. The taskbar passes its own rect through `DrawTaskbarShadow`.
+- **Why:** the painter fills only what lies outside its rect. The taskbar passed a 6 px strip above the bar, and the Aero profile moved the window's rect down by the offset; both left rows of clean background with a dark outline around them (the half-transparent bar above the taskbar, a light strip under every Aero window) and blended shadow under glass chrome.
+- **Rules out:** passing a strip beside the object, and adding an offset to the rect by hand at a call site.
+
+Rejected:
+- Moving the whole ring by the offset and filling only the gap: the ring would then start weaker on the far side and the walk outward from the object would not start at the inner strength on all four sides, which is the property `tests/host/test_shadow_no_gap.cpp` pins.
+
+### HTTP client framing and socket timeouts (2026-12-21, a-win32-net DP-03)
+
+- `winhttp.dll` and `wininet.dll` share one response-head parser and body decoder
+  (`userland/libs/common/duet_http_framing.h`). A connection that ends before the declared
+  `Content-Length` or the last chunk is an error, never a short success.
+- `SO_RCVTIMEO` / `SO_SNDTIMEO` are socket-layer state (`SocketSetRecvTimeout` / `SocketSetSendTimeout`),
+  set through `kSockOpSetOpt` in milliseconds; an expired wait returns `-ETIMEDOUT`. Connect and resolve
+  keep their fixed kernel limits.
+- WinINet starts with 30 s send and receive timeouts, the value WinHTTP documents.
+- A timeout value is a DWORD (`kernel/net/socket_timeout.h`): 0 and `0xFFFFFFFF` mean none, and
+  `getsockopt` reports at most `0xFFFFF000` so a PE32 caller cannot read it as `-errno`.
+- A WinHTTP / WinINet call that finds, on return from `recv`, that another thread closed its handle fails
+  with `ERROR_*_OPERATION_CANCELLED` (a per-slot generation count). The check covers the `recv` return path
+  only, so it narrows the cross-thread close race and does not close it. The kernel has already copied any
+  received bytes into slot memory when the check runs (a reused slot can receive them), a close between
+  the check and the slot writes goes unseen, and failed connects and sends have no check: they close the
+  slot's current socket and store a sticky error in it. These stay open until slots are reference counted.
+
+Rejected:
+- Per-DLL framing code: WinINet's chunk decoder and WinHTTP's single-read header scan had already drifted apart.
+- A user-mode poll loop for timeouts: it would leave `ws2_32` callers, which share the kernel socket, unbounded.
+- Infinite WinINet defaults: a silent server would hang every program that sets no timeout.
+- Reading a timeout value as signed: it refused `INFINITE`.
+
+### DuetFS mount state is kept between calls, in one slot, and only after a clean finish (2026-12-21, b1-exfat-duetfs)
+
+- Every DuetFS FFI call used to mount the volume again (about 35 reads on a full-size one). `kernel/fs/duetfs/src/mount_cache.rs` keeps the validated state for the medium named by `Device::cache_id` (block handle and generation). A call moves the state out of the slot and moves it back only after a clean finish, so every error path, including one added later, costs a mount and never leaves stale metadata behind.
+- `Device` also gained `read_many` / `write_many`; file data moves in 64 KiB runs, metadata and the journal do not.
+- File writes are staged in a private buffer that both the checksum and the device read (`WriteStage`). Code that formats a block device as something else calls `duetfs_forget_mounts()`.
+
+Rejected:
+- Keeping the state in place and invalidating it on failure: one forgotten error path would write stale bitmaps or checksums to disk.
+- One slot per volume: two handles can name the same medium, and each would then trust its own copy. A second slot needs a medium identity that does not depend on the handle.
+- Checksumming and writing straight from the caller's buffer, which saves one copy: page-cache writeback passes the live page of a shared mapping, so a store between the two would commit a checksum that does not match the block.
+- Caching memory images: they have no generation, their reads are memory copies, and the self-tests edit them directly.
+- A pool of bounce buffers for file data: the metadata lock admits one DuetFS call at a time, so a second buffer would never be used.
+
+### Scheduler balancing, idle-CPU wakes and tick passes (2026-12-21, a-sched)
+
+- **Balancer on every CPU:** `BalanceOnTick` runs from both tick paths and compares balance period numbers, because an AP samples the boot CPU's tick count and may see a value twice or miss one.
+- **Wakes go to an idle CPU, in any cluster:** `load::PickIdleCpu` prefers the last CPU, then the nearest idle one. A CPU counts as idle by what it runs, not by its queue length.
+- **A yielding task stays on its CPU:** only wakes and preempted tasks look for an idle CPU (`load::YieldStaysOnCpu`).
+- **A tick enters the scheduler only when that could change something:** `load::TickWantsPass`, with a safety pass every 10 ticks.
+
+Rejected:
+- Testing for one exact tick (`(now + cpu_id) % period == 0`) on the APs: with a doubled or skipped sample it runs twice or never.
+- Keeping wakes inside the cluster when another cluster has an idle CPU: that CPU steals the task at its next tick anyway, after letting it wait.
+- Skipping the idle task on `SchedYield` too: polling loops built on it would spin at full speed, and their retry counts would run out far sooner.
+- Placing a yielding task like a woken one: its own CPU still counts as busy, so a lone polling task hopped to another idle CPU on every yield, about 14000 times a second instead of 340.
+- Dropping the safety pass: a lost reschedule request would then stall a task until some unrelated interrupt.
+
+### USB class drivers start on arrival; absolute pointers, AltGr and keyboard lights (2026-12-21, b1-usb-input-net)
+
+- **USB class drivers start on arrival:** enumeration matches the configuration descriptor it already holds and the `usb-bind` task probes only the matching device. The earlier rule (probe by hand, because a probe inside USB init stopped e1000 reception) is retired: events are routed by TRB now, and `usb-net-hotplug-smoke.sh` pins the e1000e in both plug orders.
+- **Route metric is the interface slot:** PCI NICs fill slots from 0 and USB NICs from the top, so a wired PCI lease keeps the default route and DNS. The slot alone does not cover a USB lease that claims a public range as its own subnet, so while a built-in NIC has a gateway a USB NIC only gets private-range neighbours, never the built-in NIC's own gateway or DNS server, and the DHCP client refuses leases wider than /8 (OD-24).
+- **Enumeration owns a device until it says so:** one flag per device, set where enumeration ends, gates the class drivers, the keyboard lights and every public control transfer.
+- **Nothing new starts at the sign-in screen (OD-23):** whoever plugs something into an unattended PC gets no network path. The cost is that a Bluetooth keyboard cannot type the first password.
+- **Absolute pointers carry a position, not a delta:** the packet keeps the 16-bit position and the mouse reader resolves it against the live cursor.
+- **Right Alt is AltGr only on layouts with a third level** (German, French, Spanish): there it picks a glyph and is not reported as Alt, except for a Delete key, so Ctrl+AltGr+Del is still the Secure Attention chord. Left Alt is always Alt (`VK_MENU`).
+- **One Caps Lock latch for local keyboards, one task that talks to them:** decoders toggle the latch; `kbd-cmd` waits for the PS/2 acknowledgement, which the interrupt handler separates from scan codes, and for the USB transfers.
+
+Rejected:
+- A fixed delay between enumeration and the first probe: one stalled transfer behind a hub takes 4 s.
+- Longest-prefix routing: a USB lease inside the LAN's range would beat the LAN.
+- Probing every device from the bind task: control transfers to keyboards, sticks and cameras for nothing, and NCM adapters would match the ECM parser.
+- A delta against the last absolute position: it drifts at screen edges, under the sensitivity setting and with a second pointer.
+- Falling back to the US glyph for an AltGr key without a third level: types a character the key does not carry.
+- Sending the light command from the keyboard interrupt or the reader: both would wait for the keyboard, and polling for the acknowledgement loses to the interrupt handler on another CPU.
+
+### A running 32-bit catch is a node on the SEH chain (2026-12-21, c-pe32-cxx)
+
+- **Decision:** while a catch body of an i386 program runs, `vcruntime140_32` keeps a `DUET32_CXX_CATCH_GUARD` on the fs:[0] chain, in front of the function's own registration node (`userland/libs/common/duet_cxx_frame32.h`). `throw;`, the ownership of the exception object, `std::current_exception` and `std::uncaught_exceptions` are all answered by walking that chain. The fs:[0] dispatcher (`duet_seh32.h`) now also links a node of its own while it calls handlers, and follows chains of up to 65536 frames.
+- **Why:** on i386 everything about a frame that can catch is already on that chain, per thread and per fiber, and a `longjmp` that leaves a catch body drops the record along with the frames. The C++ runtime linked into /MT programs assumes the dispatcher's node: without it the catching function's node is linked to itself. The old limit of 64 frames ended a program whose recursion was deeper than that, without a message.
+- **Checked against:** Windows 11's 32-bit `vcruntime140.dll`. `pe32_cxxeh` gives the same output there and on DuetOS, built by MSVC 19.44 and by clang.
+- **Revisit when:** a compiler emits the compressed FH4 tables for x86 (today MSVC uses them on x64 only).
+
+Rejected:
+- The x64 design, a table of active catches keyed by thread ID (`cxx_rethrow.h`): it needs a system call per lookup, a limit on threads and a way to reclaim the slots of dead threads, all to recover what the chain gives for free here. x64 has no such chain.
+- Thread-local storage for "the current exception", as Microsoft's runtime does: the DLL has no TLS slot and no thread-detach hook, and fibers would share one value.
+- Forwarding msvcrt's names in `msvcrt_32.def`: lld 18 writes `_vcruntime140.` as the target of an i386 `.def` forwarder, which the loader cannot find. They are `/export:` options in `build-msvcrt-32-dll.sh`.
+
+### CUBIC with a NewReno floor is the default TCP congestion control (2026-12-21, e-docs-fs-net)
+
+CUBIC replaced Reno as the default; each TCB keeps a NewReno floor and a kill
+switch (`t.cubic.enabled`, `kernel/net/tcp.cpp`). This supersedes the CUBIC
+and SACK deferrals in the TCP v1 entry: SACK recovery (RFC 6675) is also live.

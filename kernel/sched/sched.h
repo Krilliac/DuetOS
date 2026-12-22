@@ -16,6 +16,11 @@ namespace duetos::arch
 struct TrapFrame; // forward decl; defined in kernel/arch/x86_64/traps.h
 }
 
+namespace duetos::cpu
+{
+struct SchedCpuCounters; // forward decl; defined in kernel/cpu/percpu.h
+}
+
 namespace duetos::core
 {
 struct Process;        // forward decl; defined in kernel/proc/process.h
@@ -533,6 +538,12 @@ void Schedule();
 /// Flag set by the timer IRQ (or any preemption source) to request that
 /// the IRQ dispatcher call Schedule() before iretq.
 void SetNeedResched();
+
+/// Last step of every CPU's timer tick: request a scheduler pass if one could
+/// change what the CPU runs (sched_load_policy.h, TickWantsPass). Timer IRQ
+/// context, no locks; reads peers' queue lengths without one, so an answer can
+/// be one tick late.
+void SchedTickRequestPass();
 bool TakeNeedResched(); // read-and-clear
 
 /// Timer IRQ hook. Called exactly once per timer tick from interrupt
@@ -778,6 +789,10 @@ enum class AffinityResult : u8
     InvalidMask,
 };
 
+/// CPU the task was last placed on or ran on, ~0 if there is no such live task.
+/// A snapshot: the task may move as soon as this returns.
+u32 SchedLastCpuByTid(u64 target_tid);
+
 /// Set/get affinity by immutable TID while holding the scheduler lifetime
 /// lock across lookup and Task access. The setter intersects `mask` with
 /// online CPUs and returns InvalidMask if the effective set is empty. The
@@ -834,6 +849,12 @@ void DumpCurrentTaskSyscallTrail();
 /// reads). Called from kernel_main alongside the other diag
 /// self-tests when DUETOS_BOOT_SELFTESTS is on.
 void SyscallTrailSelfTest();
+
+/// Read the final CPU topology into the sets wake placement works with (threads
+/// of one core, clusters, E-cores). Call once, on the boot CPU, right after
+/// cpu::TopologyAssignClusters. Takes g_sched_lock. Until then every CPU is
+/// treated as a core of its own.
+void SchedPlacementInit();
 
 /// Boot-time check: verify the periodic-balance decision function
 /// against synthetic per-CPU queue lengths. Saves and restores
@@ -976,6 +997,36 @@ void SchedReaperRaceSelfTest();
 /// VirtualBox boot.
 void SchedApTickSelfTest();
 
+/// Boot self-test: active balancing on the application processors, with real
+/// tasks. Passes when every online CPU ran a periodic pass within 40 ticks, a
+/// forced request was consumed by every CPU, and a busy AP pulled a task from a
+/// busier peer. Sleeps; needs SMP online (Phase::Userland). Non-panicking;
+/// emits one `[sched-apbalance-selftest] PASS`/`FAIL`/`SKIP` line.
+void SchedApBalanceSelfTest();
+
+/// Which CPUs could take a wake right now, bit N = CPU N, read in one step under
+/// g_sched_lock. `*marked` is the set wake placement uses. `*halted` is worked
+/// out afresh from what each CPU runs and has queued, to check the first
+/// against. A CPU whose queued task was just stolen is halted but not marked
+/// until its next scheduler pass. Diagnostic; both pointers must be non-null.
+void SchedIdleCpuSnapshot(u32* marked, u32* halted);
+
+/// Boot self-test: a task woken by a busy CPU goes to an idle one instead of
+/// waiting behind the waker. Same context and verdict rules as above;
+/// `[sched-wakeidle-selftest]`, SKIPs below 3 CPUs.
+void SchedWakeIdleSelfTest();
+
+/// Boot self-test: the timer tick does not enter the scheduler while one task
+/// has a CPU to itself, and still shares the CPU evenly between two.
+/// Same context and verdict rules; `[sched-tickpass-selftest]`.
+void SchedTickPassSelfTest();
+
+/// Boot self-test: a task that polls with SchedYield on an idle machine rests
+/// between two looks instead of hopping to another idle CPU and running on.
+/// Same context and verdict rules; `[sched-yieldrest-selftest]`, SKIPs below
+/// 3 CPUs.
+void SchedYieldRestSelfTest();
+
 /// Verifies the MWAIT-idle feature gate: the cached MONITOR
 /// feature bit must agree with a fresh CPUID.1:ECX[3], and
 /// CpuInfo must be initialised. Emits one
@@ -1102,6 +1153,11 @@ bool SchedStatsLatestSample(SchedStatsSample* out);
 /// returns false, to build a per-core display.
 bool SchedStatsReadCpu(u32 cpu_id, u64* total_ticks, u64* idle_ticks);
 
+/// Copy CPU `cpu_id`'s lifetime scheduler event counts into `*out`. Same
+/// return value and staleness rules as SchedStatsReadCpu: false (and `*out`
+/// untouched) for an unknown CPU, no lock, a peer's count may be one behind.
+bool SchedCpuCountersRead(u32 cpu_id, cpu::SchedCpuCounters* out);
+
 /// Runtime power/performance bias for the scheduler. A hint, not a
 /// correctness input: it only scales how often the *active* load
 /// balancer fires (PowerSave balances less aggressively → fewer
@@ -1142,6 +1198,10 @@ const char* SchedPowerBiasName(PowerBias b);
 /// pass is purely additive). Cheap and lock-free (one relaxed atomic
 /// store); safe from any task context.
 void SchedRequestActiveBalance();
+
+/// CPUs that still owe the pass asked for by SchedRequestActiveBalance (bit N =
+/// CPU N). Diagnostics only.
+u32 SchedActiveBalancePending();
 
 // `SchedTaskInfo::abi` values. A u8 rather than an enum class so the
 // struct's layout stays a plain POD snapshot (it is memcpy'd into

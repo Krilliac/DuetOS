@@ -222,6 +222,19 @@ bool FilesPaste();
 /// lock.
 void FilesResetForLogout();
 
+/// Show the main-drive view at `path` ("/duetfs" or "/duetfs/a/b"), as
+/// the start menus and the Quick Launcher ask when a path is chosen.
+/// True when the view shows what the path names: every folder entered,
+/// or, when the last name is a file, its folder open with the file
+/// selected. False for a path outside /duetfs (or one files_path.h
+/// refuses), which leaves Files as it was, and for a name that does not
+/// exist, which leaves the view in the deepest folder that does (the
+/// drive root at worst). Each of the four outcomes shows its own toast,
+/// so no caller reports the path as opened when it was not.
+/// Context: compositor lock held, like every Files input handler. Reads
+/// the boot DuetFS volume (a RAM image) synchronously; no allocation.
+bool FilesOpenPath(const char* path);
+
 /// Dispatch a Files-app context-menu action. Called from the
 /// shared menu dispatcher in main.cpp once the menu fires. The
 /// action ids span 30..39 (FAT32 + generic non-FAT verbs) and

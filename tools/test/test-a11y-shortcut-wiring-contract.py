@@ -182,13 +182,24 @@ def main() -> int:
         re.search(r"case\s+kMenuActionToggleOsk\s*:[^}]*?OskToggleWithNotice\(", dispatch, re.S) is not None,
         "menu_dispatch.cpp: no `case kMenuActionToggleOsk` that calls OskToggleWithNotice",
     )
+    # Two pointer-only ways in: the desktop right-click menu, and the app
+    # list of the Duet start menu (fed by the Quick Launcher catalog).
     need(
-        len(re.findall(r'\{"ON-SCREEN KEYBOARD",\s*duetos::core::kMenuActionToggleOsk\b', boot)) >= 2,
-        "boot_tasks.cpp: ON-SCREEN KEYBOARD row missing from the Start menu root or the desktop menu",
+        re.search(r'\{"On-screen keyboard(?:\\t[^"]*)?",\s*duetos::core::kMenuActionToggleOsk\b', boot) is not None,
+        "boot_tasks.cpp: On-screen keyboard row missing from the desktop menu",
     )
     m = re.search(r"kMenuActionToggleOsk\s*=\s*(\d+)", code("kernel/core/menu_dispatch.h"))
     need(m is not None, "menu_dispatch.h: kMenuActionToggleOsk not defined")
     if m is not None:
+        need(
+            re.search(
+                r'\{"On-Screen Keyboard",[^}]*?QuickLaunchCommand::DispatchMenuActionId,\s*' + m.group(1) + r"U,\s*" + m.group(1) + r"U\}",
+                code("kernel/drivers/video/quick_launcher_index.h"),
+                re.S,
+            )
+            is not None,
+            f"quick_launcher_index.h: no On-Screen Keyboard app entry with action {m.group(1)} (the Duet start menu's app list)",
+        )
         need(
             re.search(r'AddInstalledMenuApp\("On-Screen Keyboard",[^;]*?\b' + m.group(1) + r"u\b", aero, re.S)
             is not None,

@@ -2,8 +2,10 @@
 
 #include "drivers/input/input_source.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/video/alt_tab_hud.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/drive_index.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/start_menu_apps.h"
@@ -191,7 +193,9 @@ void QuickLauncherOpen()
     g_launcher.ResetCatalog();
 
     // Index currently live windows so users can jump straight to open
-    // or minimized windows (including ring-3 user windows).
+    // or minimized windows (including ring-3 user windows). A kernel app
+    // window that is hidden because nobody opened it is not a minimized
+    // window (QuickLaunchListsWindow); the app list already has the app.
     const u32 win_count = WindowRegistryCount();
     const WindowHandle active = WindowActive();
     for (u32 h = 0; h < win_count; ++h)
@@ -202,11 +206,13 @@ void QuickLauncherOpen()
         }
         const char* title = WindowTitle(h);
         const u32 pub = WindowPublicHandle(h);
-        if (title != nullptr && title[0] != '\0' && pub != 0)
+        const bool vis = WindowIsVisible(h);
+        if (title == nullptr || title[0] == '\0' || pub == 0 ||
+            !QuickLaunchListsWindow(vis, AltTabHudIsMinimized(pub), WindowOwnerPid(h) != 0))
         {
-            const bool vis = WindowIsVisible(h);
-            g_launcher.AddWindowEntry(title, pub, vis, vis && (h == active));
+            continue;
         }
+        g_launcher.AddWindowEntry(title, pub, vis, vis && (h == active));
     }
 
     // Include discovered /APPS user manifest shortcuts.
@@ -222,6 +228,16 @@ void QuickLauncherOpen()
     }
 
     g_launcher.AddCommandPaletteExtras();
+
+    // Folders and files of the main drive, last so a full catalog drops a
+    // path and never a command. The table is the UI ticker's last walk
+    // (drive_index.cpp); the volume is not read under the compositor lock.
+    const DriveIndex& drive = DriveIndexPublished();
+    for (u32 i = 0; i < drive.count; ++i)
+    {
+        (void)g_launcher.AddDrivePath(drive.entries[i].path, drive.entries[i].is_dir);
+    }
+
     g_launcher.FinalizeOpen();
     SyncLauncherOpenAtomic();
 }
@@ -239,6 +255,18 @@ void QuickLauncherClose()
 {
     const bool was_open = g_launcher.IsOpen();
     g_launcher.Close(true);
+    SyncLauncherOpenAtomic();
+    if (was_open)
+    {
+        FramebufferDropSnapshot();
+    }
+}
+
+void QuickLauncherResetForLogout()
+{
+    const bool was_open = g_launcher.IsOpen();
+    g_launcher.ResetForLogout();
+    g_launcher_line = {};
     SyncLauncherOpenAtomic();
     if (was_open)
     {

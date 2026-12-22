@@ -240,7 +240,7 @@ rows and the dispatcher's branches differ.
 | `date` | Wall time + date from CMOS RTC | `HH:MM:SS YYYY-MM-DD` |
 | `cal` | Current month grid via the RTC | |
 | `whoami` | Active session user | "(no session)" if logged out |
-| `pwd` | Current directory (always `/` in v0) | No per-process cwd yet |
+| `pwd` | Current directory (always `/` in v0) | The shell has no current directory yet |
 | `hostname` | `$HOSTNAME` or default `duetos` | |
 | `windows` | Registered window list + alive flag | |
 | `mode` | Current display mode (TTY vs Desktop) | Toggle: Ctrl+Alt+T |
@@ -424,7 +424,7 @@ All write-side FAT operations are admin-gated.
 | `fstrim` | Issue TRIM / discard across mounted block volumes (admin) |
 | `fbdump [scaled]` | Dump 32-bpp framebuffer as base64 PPM over serial in bounded 1020-px strips (admin; ^C aborts) |
 | `gfx` | Graphics-stack overview (ICD counters + display info + render stats) (admin; except `gfx stats`) |
-| `gfx stats` | Read-only frame counters (`frames composed`, `frames presented`, clean/partial/full); ungated, so a COM1 line can read them. Used by `tools/test/gfx-frames-clean-smoke.sh` |
+| `gfx stats` | Frame counters (`frames composed`, `frames presented`, clean/partial/full) and the present rate since the previous reading; ungated, so a COM1 line can read them. Used by `tools/test/gfx-frames-clean-smoke.sh` |
 | `gfx reset` | Reset render-stats counters (frames composed/presented, dirty pixels) (admin) |
 | `vbe [W H [32]]` | Query the Bochs VBE controller, or set W x H x 32 the way Settings > Display does (windows re-laid out; not saved) (admin) |
 | `dpms [on\|standby\|suspend\|off]` | Query / set VESA monitor power state (admin) |
@@ -455,7 +455,7 @@ All write-side FAT operations are admin-gated.
 | `nslookup <name> [resolver_ip]` | DNS A-record lookup | Default: the DNS server of the active interface |
 | `ntp [ip]` | NTP query (default 216.239.35.0) | |
 | `http <ip> [port [path]]` | TCP connect + GET, prints 16 lines | |
-| `net up\|status\|test\|ipv6\|nfs\|print` | Bring up / status / end-to-end smoke / IPv6, NFS and print-spooler views (admin) | |
+| `net <up\|status\|test\|ipv6\|nfs\|print>` | Bring up / status / end-to-end smoke / IPv6, NFS and print-spooler views (admin) | |
 | `firewall <sub>` | Rule table / stats / denial log / conntrack / default policy. Whole verb gated on `kCapNetAdmin` | |
 | `firewall except [<seq>\|add <spec>]` | Allow a logged denial (`<seq>` from `firewall log`), or install a spec `<in\|out>:<proto>:<addr>/<mask>:<port>`. See [Security Exceptions](../security/Security-Exceptions.md) | |
 | `usbnet [args...]` | USB-network helpers | |
@@ -508,7 +508,7 @@ All write-side FAT operations are admin-gated.
 | `flushtlb`, `flush-tlb` | Reload CR3 (admin) | |
 | `perf <args>` | Perf-counter shell front-end (`perf dump`; admin) | |
 | `loadtest`, `stress` | Stress CPU and/or kernel heap to test stability under load (admin) | Subcommands: `spin [SECS]`, `cpu [SECS] [N]`, `mem [MIB] [SECS]`, `mix [SECS] [N] [MIB]`, `status`. Defaults SECS=5, N=2, MIB=4; no caps (KMalloc / SchedCreate failure is the ceiling). ^C aborts. One cpu/mix run at a time (shared with the boot stress driver): a second is refused with `$?`=1. Each run's bookkeeping is reference-counted by its workers, so a worker still stopping after the cleanup wait frees it on exit. |
-| `bench` | Microbenchmark kernel hot paths — cycles/op, ns/op, ops/sec (admin) | Subcommands: `kmalloc [ITERS]` (KMalloc(64) round-trip), `kmalloc-scan [ITERS]` (KMalloc(256) after 64 too-small freelist holes), `mutex [ITERS]` (uncontended `sched::Mutex`), `syscall [ITERS]` (`SyscallDispatch(SYS_GETPID)` — measures dispatcher path minus trap entry/exit), `wakeup [ITERS]` (`KEvent` set/wait, worker pinned to peer CPU on SMP; same-CPU on UP). `bench all [ITERS]` runs every benchmark. ns/op reads 0 if TSC calibration didn't run at boot — header line warns. Complement to `loadtest`: stress vs measure. |
+| `bench` | Microbenchmark kernel hot paths — cycles/op, ns/op, ops/sec (admin) | Subcommands: `kmalloc [ITERS]` (KMalloc(64) round-trip), `kmalloc-scan [ITERS]` (KMalloc(256) after 64 too-small freelist holes), `mutex [ITERS]` (uncontended `sched::Mutex`), `syscall [ITERS]` (`SyscallDispatch(SYS_GETPID)` — measures dispatcher path minus trap entry/exit), `wakeup [ITERS]` (`KEvent` set/wait, worker pinned to peer CPU on SMP; same-CPU on UP), `sched [SECS]` (idle context switches per second, wake latency, a 4-task load; 3 s by default, 60 s at most). `bench all [ITERS]` runs every benchmark except `sched`. ns/op reads 0 if TSC calibration didn't run at boot — header line warns. Complement to `loadtest`: stress vs measure. |
 
 ## Security & accounts
 

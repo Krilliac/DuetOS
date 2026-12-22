@@ -11,11 +11,12 @@
  *   1. linear-gradient(158deg, --bg-2, --bg-1 52%, --bg-0)
  *   2. three radial accent blobs (teal 34% / amber 22% / teal 14%)
  *   3. 60 px hairline grid, radial-masked toward the centre
- *   4. hex-dump band, diagonally masked so it fades out to the right
+ *   4. hex-dump band (not painted: it read as stray debug text under
+ *      the desktop icons; see Design-Decisions)
  *   5. counter-rotating arcs watermark
  *   6. vignette
  *
- * Layers 1-4 and 6 are static for a given (framebuffer size, palette)
+ * Layers 1-3 and 6 are static for a given (framebuffer size, palette)
  * pair, and cost ~800 k per-pixel blends to produce. Recomputing them
  * on every DesktopCompose would roughly triple the compose cost, so
  * they are generated once into a full-screen RGB cache and blitted.
@@ -37,7 +38,7 @@ namespace duetos::drivers::video
 /// caller must then fall back to its flat painter so the desktop
 /// never ends up unpainted.
 /// `light` selects the design's light-mode token column (README
-/// "Light"): a near-white gradient, dark hairlines and hex ink, and a
+/// "Light"): a near-white gradient, dark hairlines, and a
 /// cooler, weaker vignette.
 bool AuroraWallpaperPaint(u32 accent_native, u32 accent_peer, bool light);
 

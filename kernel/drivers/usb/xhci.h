@@ -57,6 +57,11 @@
  * time self-tests log.
  */
 
+namespace duetos::drivers::usb
+{
+enum class UsbClassDriver : u8; // usb_class_bind.h
+}
+
 namespace duetos::drivers::usb::xhci
 {
 
@@ -389,14 +394,26 @@ u64 XhciDeviceToken(u8 slot_id);
 /// Lock-free snapshot of the device table; task context.
 bool XhciDeviceDetachPending(u64 token);
 
+/// Room for the token of every device the driver can hold.
+inline constexpr u32 kMaxDeviceTokens = 48;
+
 /// Enumerate every live (in-use, not gone) device's globally unique token
 /// across all xHCI controllers (distinguishes identical slot IDs on different
 /// controllers). Returns count written.
 u32 XhciEnumerateDeviceTokens(u64* out, u32 max);
 
+/// The network or Bluetooth driver that can run the live device `token`, as
+/// enumeration read it from the configuration descriptor. None for other
+/// devices and while enumeration still talks to the device.
+UsbClassDriver XhciDeviceClassDriver(u64 token);
+
 /// True when `token` names a live (in-use, not gone) device on a live
 /// controller.
 bool XhciDeviceIsAlive(u64 token);
+
+/// True when `token` names a live device that enumeration has finished with.
+/// Control transfers to any other device are refused.
+bool XhciDeviceIsEnumerated(u64 token);
 
 /// True when `token` names a live device whose host controller advertises
 /// 64-bit DMA addressing (HCCPARAMS1.AC64). Returns false on unknown/gone
@@ -587,6 +604,11 @@ inline constexpr u32 kXhciMaxHidOutputReportBytes = 256;
 /// call from process context with no spinlock held. Fails fast
 /// (returns false) once the controller or device has been marked gone.
 bool XhciSendHidOutputReport(u8 slot_id, u8 iface_num, u8 int_out_ep, u8 report_id, const u8* data, u32 len);
+
+/// Send the HID keyboard light mask (keyboard_leds.h) to every live USB
+/// keyboard. False when any of them refused; no keyboard is success. Waits
+/// for each transfer: task context, no lock held.
+bool XhciKeyboardsSetLeds(u8 mask);
 
 // ---- Isochronous endpoints (xhci_isoch.cpp) ----
 

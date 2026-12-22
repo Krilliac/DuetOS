@@ -806,9 +806,9 @@ void ProbeAllLocked()
         const bool in_retry = CheckRetryBackoff(token, &retry_ready);
         if (in_retry && !retry_ready)
             continue;
-        // Bind on the second scan that sees a new device (>= 1 s after
-        // enumeration flagged it), so the enumerator has finished any
-        // composite (HID) SET_CONFIGURATION before config_set is read.
+        // Bind on the second scan that sees a new device (>= 1 s later), to
+        // give a stick time to settle. Enumeration has finished with it: the
+        // probe above does not name a device before that.
         if (!in_retry && !PendingTake(token))
         {
             seen[seen_count++] = token;

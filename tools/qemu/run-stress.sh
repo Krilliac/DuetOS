@@ -4,7 +4,8 @@
 #
 # Usage:
 #   tools/qemu/run-stress.sh <mode> [secs] [workers] [mib]
-#     mode    : cpu | mem | mix | spin
+#     mode    : cpu | mem | mix | spin | sched (scheduler benchmark:
+#               `[sched-bench]` lines, secs = idle and load window)
 #     secs    : run window in seconds (default 10)
 #     workers : CPU worker count for cpu/mix (default 8)
 #     mib     : MiB to allocate for mem/mix (default 32)
@@ -33,7 +34,7 @@ readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 if [[ $# -lt 1 ]]; then
-    echo "usage: $0 <cpu|mem|mix|spin> [secs] [workers] [mib]" >&2
+    echo "usage: $0 <cpu|mem|mix|spin|sched> [secs] [workers] [mib]" >&2
     exit 2
 fi
 
@@ -43,8 +44,8 @@ WORKERS="${3:-8}"
 MIB="${4:-32}"
 
 case "${MODE}" in
-    cpu|mem|mix|spin) ;;
-    *) echo "error: bad mode '${MODE}' (expected cpu|mem|mix|spin)" >&2; exit 2 ;;
+    cpu|mem|mix|spin|sched) ;;
+    *) echo "error: bad mode '${MODE}' (expected cpu|mem|mix|spin|sched)" >&2; exit 2 ;;
 esac
 
 PRESET="${DUETOS_PRESET:-x86_64-release}"

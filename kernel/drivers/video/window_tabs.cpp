@@ -272,9 +272,11 @@ void SnapGridRenderPopover(u32 max_btn_x, u32 max_btn_y, u32 max_btn_w, u32 max_
         return;
     }
 
-    const ShadowProfile sp = SelectAeroShadowProfile(true, light_surface);
-    RenderSoftShadow(static_cast<i32>(pop_rect.x), static_cast<i32>(pop_rect.y) + sp.offset_y, pop_rect.w, pop_rect.h,
-                     18u, sp.opacity, sp.colour);
+    constexpr u32 kRadius = 8u;
+    ShadowProfile sp = SelectAeroShadowProfile(true, light_surface);
+    sp.radius = 18u;
+    sp.corner_radius = kRadius;
+    RenderShadowProfile(static_cast<i32>(pop_rect.x), static_cast<i32>(pop_rect.y), pop_rect.w, pop_rect.h, sp);
 
     const u32 bg_rgb = light_surface ? 0x00E4EFFAu : 0x00101828u;
     const u8 bg_alpha = light_surface ? u8{232u} : u8{235u};
@@ -287,7 +289,6 @@ void SnapGridRenderPopover(u32 max_btn_x, u32 max_btn_y, u32 max_btn_w, u32 max_
     const u32 cell_idle_border = light_surface ? 0x0094B0D0u : 0x003E5578u;
     const u32 cell_hover = light_surface ? 0x000EA5E9u : 0x002DD4BFu;
     const u32 cell_hover_border = light_surface ? 0x000284C7u : 0x005EEAD4u;
-    constexpr u32 kRadius = 8u;
 
     FramebufferApplyBackdropBlur(pop_rect.x, pop_rect.y, pop_rect.w, pop_rect.h, 4u, 2u,
                                  (static_cast<u32>(bg_alpha) << 24) | bg_rgb, kRadius);

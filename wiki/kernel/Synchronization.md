@@ -273,8 +273,9 @@ reclaim. Two halves:
   bracket blocks; nothing in the bracket touches a writer-managed pointer
   past a `RcuRead()` exit.
 - **Reclaim**: `RcuCall(ptr, free_fn)` queues a callback to fire after every
-  currently-executing read-side critical section has finished. The
-  draining itself runs from the heartbeat thread (`RcuTick()`).
+  currently-executing read-side critical section has finished.
+  `RcuTick()` tracks that on every CPU's timer tick; the idle task of the
+  CPU that queued the callback then runs it (`RcuReclaimLocal()`).
 
 Used for: capability tables, the syscall name index, anything where a writer
 swaps a pointer and the old value's lifetime is the union of all in-flight
@@ -371,6 +372,12 @@ late-boot crash doesn't poison subsequent test runs.
 - **RCU grace-period detection**: `RcuTick()` is a single counter advanced
   on the heartbeat. A true tree-RCU is overkill for the current core count;
   revisit when SMP scales past 8 CPUs.
+- **RCU reclaim needs an idle moment**: only the idle task drains a CPU's
+  callback queue (`RcuReclaimLocal` in `IdleMain`). A task that keeps a CPU
+  to itself never lets the idle task in, so callbacks queued there wait, and
+  once 64 are queued `RcuCall` returns false. Nothing outside the RCU
+  self-test calls `RcuCall` today; before something does, drain the queues
+  from a kernel worker too (`RcuReclaim`).
 
 ## Related Pages
 

@@ -407,6 +407,7 @@ fn ffi_link_rename_readdir_roundtrip() {
         read: Some(vec_read_cb),
         write: Some(vec_write_cb),
         flush: Some(crate::test_support::noop_flush),
+        ..DuetFsDevice::NONE
     };
     let alpha = c"/alpha".to_bytes_with_nul();
     let beta = c"/beta".to_bytes_with_nul();
@@ -490,6 +491,7 @@ fn duetfs_node_size_tracks_live_writes_and_truncates() {
         read: Some(vec_read_cb),
         write: Some(vec_write_cb),
         flush: Some(crate::test_support::noop_flush),
+        ..DuetFsDevice::NONE
     };
     unsafe {
         assert_eq!(duetfs_mkfs(&desc), 0);
@@ -559,6 +561,7 @@ fn duetfs_write_at_no_hole_refuses_past_live_eof_atomically() {
         read: Some(vec_read_cb),
         write: Some(vec_write_cb),
         flush: Some(crate::test_support::noop_flush),
+        ..DuetFsDevice::NONE
     };
     unsafe {
         assert_eq!(duetfs_mkfs(&desc), 0);

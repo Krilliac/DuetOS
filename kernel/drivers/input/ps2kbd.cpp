@@ -15,13 +15,14 @@
  *   IRQ handler is a thin "read scancode, push to ring, EOI";
  *   all decoding (modifier tracking, dead-key handling,
  *   layout) happens in the consumer thread to keep the IRQ
- *   path short. Layout table lives at the top of the file —
- *   v0 is US ANSI; non-US layouts are an additional table
- *   away.
+ *   path short. Layout tables live in keymaps.cpp.
  */
 
 #include "drivers/input/ps2kbd.h"
 
+#include "drivers/input/caps_lock.h"
+#include "drivers/input/keyboard_leds.h"
+#include "drivers/input/keymaps.h"
 #include "drivers/input/ps2_modifiers.h"
 #include "drivers/input/secure_attention_key.h"
 
@@ -125,6 +126,14 @@ constinit util::SatU64 g_irqs_seen = 0;
 constinit util::SatU64 g_bytes_buffered = 0;
 constinit util::SatU64 g_bytes_dropped = 0;
 
+// One command byte to the keyboard while its interrupt is live: KbdCommand
+// (task) raises g_command_waiting, IrqHandler hands it the acknowledgement
+// and keeps every other byte in the ring. 0 = no answer yet.
+constinit bool g_command_waiting = false;
+constinit u8 g_command_reply = 0;
+constexpr u8 kKbdAck = 0xFA;
+constexpr u8 kKbdResend = 0xFE;
+
 // External key-event injection ring. KeyboardInjectEvent pushes
 // pre-cooked events here; Ps2KeyboardReadEvent serves this ring in
 // turn with the scancode ring (g_inject_served_last). Kept small — the HID
@@ -170,8 +179,8 @@ bool InjectRingPop(KeyEvent* out)
 // preserving the existing "lossless raw path" for any consumer that
 // needs un-translated scan codes (debuggers, alt keymap consumers).
 //
-// v0 scope:
-//   - US QWERTY, no alt layouts.
+// Scope:
+//   - Layout tables and the lower / upper / AltGr choice: keymaps.h.
 //   - Tracks LShift / RShift (press + release) and Caps Lock (toggle
 //     on press, ignore release). Letters XOR shift and capslock;
 //     number-row and symbols only respect shift.
@@ -186,170 +195,10 @@ constexpr u8 kScanBreakBit = 0x80;
 constexpr u8 kScanLShift = 0x2A;
 constexpr u8 kScanRShift = 0x36;
 constexpr u8 kScanCapsLock = 0x3A;
-constexpr u64 kKeymapSize = 128;
 
-// NOTE: indexed by scan code (0..127); 0 means "no ASCII mapping —
-// caller re-polls." Only keys in the main alphanumeric block are
-// mapped; specials (Esc, F1..F12, numlock, numpad, arrows) are 0.
-constinit const char kKeymapLowerUS[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '1', '2', '3', '4', '5', '6', '7',  '8', '9', '0',  '-',  '=', '\b', '\t',
-    /* 0x10 */ 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o',  'p', '[', ']',  '\n', 0,   'a',  's',
-    /* 0x20 */ 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0,   '\\', 'z',  'x', 'c',  'v',
-    /* 0x30 */ 'b', 'n', 'm', ',', '.', '/', 0,   '*', 0,    ' ', 0,   0,    0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,
-};
-
-constinit const char kKeymapUpperUS[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_',  '+', '\b', '\t',
-    /* 0x10 */ 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n', 0,   'A',  'S',
-    /* 0x20 */ 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~', 0,   '|', 'Z',  'X', 'C',  'V',
-    /* 0x30 */ 'B', 'N', 'M', '<', '>', '?', 0,   '*', 0,   ' ', 0,   0,   0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-};
-
-// UK QWERTY — differences from US:
-//   `2` shifted is `"` not `@`
-//   `3` shifted is `£` (no ASCII; we leave as 0)
-//   `'` shifted is `@` not `"`
-//   `\` shifted is `|` (same)
-//   `#` is on the right of `'` (we don't have a separate key; leave US-ish)
-// Lower row deltas from US shown explicitly — most chars match.
-constinit const char kKeymapLowerUK[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '1', '2', '3', '4', '5', '6', '7',  '8', '9', '0', '-',  '=', '\b', '\t',
-    /* 0x10 */ 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o',  'p', '[', ']', '\n', 0,   'a',  's',
-    /* 0x20 */ 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0,   '#', 'z',  'x', 'c',  'v',
-    /* 0x30 */ 'b', 'n', 'm', ',', '.', '/', 0,   '*', 0,    ' ', 0,   0,   0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,   0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,   0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,   0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,   0,    0,   0,    0,
-};
-
-constinit const char kKeymapUpperUK[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '!', '"', 0,   '$', '%', '^', '&', '*', '(', ')', '_',  '+', '\b', '\t',
-    /* 0x10 */ 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n', 0,   'A',  'S',
-    /* 0x20 */ 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '@', '~', 0,   '~', 'Z',  'X', 'C',  'V',
-    /* 0x30 */ 'B', 'N', 'M', '<', '>', '?', 0,   '*', 0,   ' ', 0,   0,   0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-};
-
-// Dvorak — re-orders the alphabetic keys; punctuation stays
-// in the QWERTY positions (Programmer Dvorak diverges further;
-// we ship classic Dvorak Simplified).
-constinit const char kKeymapLowerDvorak[kKeymapSize] = {
-    /* 0x00 */ 0,    0,   '1', '2', '3', '4', '5', '6', '7', '8', '9', '0',  '[',  ']', '\b', '\t',
-    /* 0x10 */ '\'', ',', '.', 'p', 'y', 'f', 'g', 'c', 'r', 'l', '/', '=',  '\n', 0,   'a',  'o',
-    /* 0x20 */ 'e',  'u', 'i', 'd', 'h', 't', 'n', 's', '-', '`', 0,   '\\', ';',  'q', 'j',  'k',
-    /* 0x30 */ 'x',  'b', 'm', 'w', 'v', 'z', 0,   '*', 0,   ' ', 0,   0,    0,    0,   0,    0,
-    /* 0x40 */ 0,    0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,   0,    0,
-    /* 0x50 */ 0,    0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,   0,    0,
-    /* 0x60 */ 0,    0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,   0,    0,
-    /* 0x70 */ 0,    0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,   0,    0,
-};
-
-constinit const char kKeymapUpperDvorak[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '{',  '}', '\b', '\t',
-    /* 0x10 */ '"', '<', '>', 'P', 'Y', 'F', 'G', 'C', 'R', 'L', '?', '+', '\n', 0,   'A',  'O',
-    /* 0x20 */ 'E', 'U', 'I', 'D', 'H', 'T', 'N', 'S', '_', '~', 0,   '|', ':',  'Q', 'J',  'K',
-    /* 0x30 */ 'X', 'B', 'M', 'W', 'V', 'Z', 0,   '*', 0,   ' ', 0,   0,   0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-};
-
-// German QWERTZ — Y/Z swapped vs US, umlauts collapse to base
-// ASCII (no Unicode dead-key support yet). Punctuation cluster
-// reshuffled per the published Microsoft DE layout; ß / ä / ö /
-// ü return 0 (caller re-polls — sees no insert).
-constinit const char kKeymapLowerDE[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', 0,    '\'', '\b', '\t',
-    /* 0x10 */ 'q', 'w', 'e', 'r', 't', 'z', 'u', 'i', 'o', 'p', 0,   '+', '\n', 0,    'a',  's',
-    /* 0x20 */ 'd', 'f', 'g', 'h', 'j', 'k', 'l', 0,   0,   '^', 0,   '#', 'y',  'x',  'c',  'v',
-    /* 0x30 */ 'b', 'n', 'm', ',', '.', '-', 0,   '*', 0,   ' ', 0,   0,   0,    0,    0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,    0,
-};
-
-constinit const char kKeymapUpperDE[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '!', '"', 0,   '$', '%', '&', '/', '(', ')', '=',  '?',  '`', '\b', '\t',
-    /* 0x10 */ 'Q', 'W', 'E', 'R', 'T', 'Z', 'U', 'I', 'O', 'P', 0,   '*',  '\n', 0,   'A',  'S',
-    /* 0x20 */ 'D', 'F', 'G', 'H', 'J', 'K', 'L', 0,   0,   0,   0,   '\'', 'Y',  'X', 'C',  'V',
-    /* 0x30 */ 'B', 'N', 'M', ';', ':', '_', 0,   '*', 0,   ' ', 0,   0,    0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,    0,   0,    0,
-};
-
-// French AZERTY — top row swaps Q/A and W/Z; number row is
-// shifted-letters-by-default. Diacritics return 0; the
-// punctuation cluster matches Microsoft FR layout where
-// ASCII has a counterpart, else 0.
-constinit const char kKeymapLowerFR[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '&', 0,   '"', '\'', '(', '-', 0,   '_', 0,   0,   ')',  '=', '\b', '\t',
-    /* 0x10 */ 'a', 'z', 'e', 'r', 't', 'y',  'u', 'i', 'o', 'p', '^', '$', '\n', 0,   'q',  's',
-    /* 0x20 */ 'd', 'f', 'g', 'h', 'j', 'k',  'l', 'm', 0,   0,   0,   '*', 'w',  'x', 'c',  'v',
-    /* 0x30 */ 'b', 'n', ',', ';', ':', '!',  0,   '*', 0,   ' ', 0,   0,   0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,    0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,    0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,    0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,    0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-};
-
-constinit const char kKeymapUpperFR[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', 0,    '+', '\b', '\t',
-    /* 0x10 */ 'A', 'Z', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', 0,   0,   '\n', 0,   'Q',  'S',
-    /* 0x20 */ 'D', 'F', 'G', 'H', 'J', 'K', 'L', 'M', '%', 0,   0,   '|', 'W',  'X', 'C',  'V',
-    /* 0x30 */ 'B', 'N', '?', '.', '/', 0,   0,   '*', 0,   ' ', 0,   0,   0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-};
-
-// Colemak — modern ergonomic ASCII-only layout. Reorders
-// letters; punctuation matches QWERTY. Same physical-key
-// scancodes as QWERTY (DK / SE / NO Colemak diverge on
-// non-letters).
-constinit const char kKeymapLowerColemak[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '1', '2', '3', '4', '5', '6', '7',  '8', '9', '0',  '-',  '=', '\b', '\t',
-    /* 0x10 */ 'q', 'w', 'f', 'p', 'g', 'j', 'l', 'u', 'y',  ';', '[', ']',  '\n', 0,   'a',  'r',
-    /* 0x20 */ 's', 't', 'd', 'h', 'n', 'e', 'i', 'o', '\'', '`', 0,   '\\', 'z',  'x', 'c',  'v',
-    /* 0x30 */ 'b', 'k', 'm', ',', '.', '/', 0,   '*', 0,    ' ', 0,   0,    0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,
-};
-
-constinit const char kKeymapUpperColemak[kKeymapSize] = {
-    /* 0x00 */ 0,   0,   '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_',  '+', '\b', '\t',
-    /* 0x10 */ 'Q', 'W', 'F', 'P', 'G', 'J', 'L', 'U', 'Y', ':', '{', '}', '\n', 0,   'A',  'R',
-    /* 0x20 */ 'S', 'T', 'D', 'H', 'N', 'E', 'I', 'O', '"', '~', 0,   '|', 'Z',  'X', 'C',  'V',
-    /* 0x30 */ 'B', 'K', 'M', '<', '>', '?', 0,   '*', 0,   ' ', 0,   0,   0,    0,   0,    0,
-    /* 0x40 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x50 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x60 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-    /* 0x70 */ 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,    0,   0,    0,
-};
-
-// Active layout pointers — swappable at runtime via
-// Ps2KeyboardSetLayout. Default to US.
-constinit const char* g_keymap_lower = kKeymapLowerUS;
-constinit const char* g_keymap_upper = kKeymapUpperUS;
-constinit u8 g_layout_id = 0; // KeyboardLayout::US
+// Active layout (keymaps.h): one pointer, so a layout switch on another CPU
+// is seen whole. Swappable at runtime via Ps2KeyboardSetLayout.
+constinit const Keymap* g_keymap = &kKeymapDefault;
 
 // Translator state is per-driver, not per-reader: any reader that
 // calls Ps2KeyboardReadChar shares the same modifier view. That's
@@ -364,7 +213,6 @@ constinit u8 g_layout_id = 0; // KeyboardLayout::US
 // right Windows keys (0xE0 0x5B / 0xE0 0x5C). Written only by the
 // decoders below, which run on the single keyboard-reader task.
 constinit Ps2ModifierState g_mods{};
-constinit bool g_capslock_on = false;
 constinit bool g_extended_pending = false;
 
 // Secure Attention Key reservation (secure_attention_key.h): every KeyEvent
@@ -699,6 +547,14 @@ void IrqHandler()
         }
         const u8 byte = Inb(kDataPort);
 
+        // The answer to a command in flight; without one these values are
+        // the release codes of two rare keys and stay in the ring.
+        if ((byte == kKbdAck || byte == kKbdResend) && __atomic_exchange_n(&g_command_waiting, false, __ATOMIC_ACQ_REL))
+        {
+            __atomic_store_n(&g_command_reply, byte, __ATOMIC_RELEASE);
+            continue;
+        }
+
         // Ring is full iff (head - tail) == size. In that case the
         // Drop the incoming byte rather than advancing tail: the IRQ is
         // the sole producer and the reader is the sole consumer, so
@@ -743,6 +599,7 @@ void Ps2KeyboardResume()
     KASSERT(s_kbd_initialised, "drivers/ps2kbd", "Ps2KeyboardResume before Ps2KeyboardInit");
     s_kbd_initialised = false;
     Ps2KeyboardInit();
+    KeyboardLedsRefresh(); // the device reset turned the light off
 }
 
 void Ps2KeyboardInit()
@@ -862,7 +719,7 @@ char Ps2KeyboardReadChar()
         {
             if (!released)
             {
-                g_capslock_on = !g_capslock_on;
+                CapsLockToggle();
             }
             continue;
         }
@@ -876,22 +733,11 @@ char Ps2KeyboardReadChar()
             continue; // outside our mapped range (F1..F12 etc.)
         }
 
-        const char lower = g_keymap_lower[code];
-        if (lower == 0)
+        const char resolved = KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), CapsLockOn());
+        if (resolved == 0)
         {
-            continue; // explicitly-unmapped slot
+            continue; // no glyph at this level
         }
-
-        // Letters toggle on (shift XOR capslock); everything else
-        // respects shift alone. Caps Lock on a digit or punctuation
-        // key does NOT shift it — matches standard PC behaviour.
-        const bool is_letter = (lower >= 'a' && lower <= 'z');
-        const bool use_upper = is_letter ? (g_mods.Shift() != g_capslock_on) : g_mods.Shift();
-        const char resolved = use_upper ? g_keymap_upper[code] : lower;
-
-        // Upper half of a letter keymap is always populated when the
-        // lower half is; any 0 here would be a keymap table bug.
-        KASSERT(resolved != 0, "drivers/ps2kbd", "keymap inconsistency");
         return resolved;
     }
 }
@@ -931,22 +777,14 @@ char Ps2KeyboardTryReadChar()
     if (code == kScanCapsLock)
     {
         if (!released)
-            g_capslock_on = !g_capslock_on;
+            CapsLockToggle();
         return 0;
     }
     if (released || code >= kKeymapSize)
     {
         return 0;
     }
-    const char lower = g_keymap_lower[code];
-    if (lower == 0)
-    {
-        return 0;
-    }
-    const bool is_letter = (lower >= 'a' && lower <= 'z');
-    const bool use_upper = is_letter ? (g_mods.Shift() != g_capslock_on) : g_mods.Shift();
-    const char resolved = use_upper ? g_keymap_upper[code] : lower;
-    return resolved;
+    return KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), CapsLockOn());
 }
 
 bool Ps2KeyboardRawPending()
@@ -964,13 +802,22 @@ u8 CurrentModifiers()
         m |= kKeyModShift;
     if (g_mods.Ctrl())
         m |= kKeyModCtrl;
-    if (g_mods.Alt())
+    // Right Alt is AltGr on a layout with a third level: it picks a glyph and
+    // is not the Alt modifier, so Alt shortcuts stay on the left key.
+    if (g_mods.LeftAlt() || (g_mods.RightAlt() && g_keymap->altgr == nullptr))
         m |= kKeyModAlt;
     if (g_mods.Meta())
         m |= kKeyModMeta;
-    if (g_capslock_on)
+    if (CapsLockOn())
         m |= kKeyModCapsLock;
     return m;
+}
+
+// Modifiers of a Delete key. Either Alt key completes the Secure Attention
+// chord on every layout, AltGr included.
+u8 DeleteModifiers()
+{
+    return static_cast<u8>(CurrentModifiers() | (g_mods.Alt() ? kKeyModAlt : 0));
 }
 
 u16 TranslateExtendedScan(u8 code)
@@ -1096,7 +943,7 @@ KeyEvent Ps2KeyboardReadEvent()
                 continue; // unmapped extended key — drop
             }
             ev.code = extended;
-            ev.modifiers = CurrentModifiers();
+            ev.modifiers = (extended == kKeyDelete) ? DeleteModifiers() : CurrentModifiers();
             // Ctrl+Alt+Del is the Secure Attention Key, never a Delete key.
             return g_sak.Apply(ev);
         }
@@ -1127,7 +974,7 @@ KeyEvent Ps2KeyboardReadEvent()
         {
             if (!released)
             {
-                g_capslock_on = !g_capslock_on;
+                CapsLockToggle();
             }
             ev.code = kKeyNone;
             ev.modifiers = CurrentModifiers();
@@ -1175,26 +1022,19 @@ KeyEvent Ps2KeyboardReadEvent()
         if (code == kScanKeypadDel && (released ? g_sak.SwallowsDeleteRelease() : (g_mods.Ctrl() && g_mods.Alt())))
         {
             ev.code = kKeyDelete;
-            ev.modifiers = CurrentModifiers();
+            ev.modifiers = DeleteModifiers();
             return g_sak.Apply(ev);
         }
 
-        // Printable-ASCII fall-through via the existing US QWERTY
-        // keymap. Use the same shift / caps-lock logic as
+        // Printable-ASCII fall-through via the active keymap. Use the same shift / caps-lock logic as
         // Ps2KeyboardReadChar so the two APIs stay consistent
         // when fed the same physical keypresses.
-        if (code < kKeymapSize)
+        const char glyph = KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), CapsLockOn());
+        if (glyph != 0)
         {
-            const char lower = g_keymap_lower[code];
-            if (lower != 0)
-            {
-                const bool is_letter = (lower >= 'a' && lower <= 'z');
-                const bool use_upper = is_letter ? (g_mods.Shift() != g_capslock_on) : g_mods.Shift();
-                const char resolved = use_upper ? g_keymap_upper[code] : lower;
-                ev.code = static_cast<u16>(resolved);
-                ev.modifiers = CurrentModifiers();
-                return ev;
-            }
+            ev.code = static_cast<u16>(static_cast<u8>(glyph));
+            ev.modifiers = CurrentModifiers();
+            return ev;
         }
 
         // Unmapped — loop for the next scan code rather than
@@ -1241,112 +1081,87 @@ void KeyboardInjectEvent(const KeyEvent& ev)
 
 bool Ps2KeyboardSetLayout(KeyboardLayout layout)
 {
-    switch (layout)
-    {
-    case KeyboardLayout::US:
-        g_keymap_lower = kKeymapLowerUS;
-        g_keymap_upper = kKeymapUpperUS;
-        g_layout_id = 0;
-        return true;
-    case KeyboardLayout::UK:
-        g_keymap_lower = kKeymapLowerUK;
-        g_keymap_upper = kKeymapUpperUK;
-        g_layout_id = 1;
-        return true;
-    case KeyboardLayout::Dvorak:
-        g_keymap_lower = kKeymapLowerDvorak;
-        g_keymap_upper = kKeymapUpperDvorak;
-        g_layout_id = 2;
-        return true;
-    case KeyboardLayout::DE:
-        g_keymap_lower = kKeymapLowerDE;
-        g_keymap_upper = kKeymapUpperDE;
-        g_layout_id = 3;
-        return true;
-    case KeyboardLayout::FR:
-        g_keymap_lower = kKeymapLowerFR;
-        g_keymap_upper = kKeymapUpperFR;
-        g_layout_id = 4;
-        return true;
-    case KeyboardLayout::Colemak:
-        g_keymap_lower = kKeymapLowerColemak;
-        g_keymap_upper = kKeymapUpperColemak;
-        g_layout_id = 5;
-        return true;
-    default:
+    const Keymap* map = KeymapForLayout(layout);
+    if (map == nullptr)
         return false;
-    }
+    __atomic_store_n(&g_keymap, map, __ATOMIC_RELEASE);
+    return true;
 }
 
-bool Ps2KeyboardLayoutMaps(KeyboardLayout layout, const char** lower_out, const char** upper_out)
+bool Ps2KeyboardLayoutMaps(KeyboardLayout layout, const char** lower_out, const char** upper_out,
+                           const char** altgr_out)
 {
-    const char* lower = nullptr;
-    const char* upper = nullptr;
-    switch (layout)
-    {
-    case KeyboardLayout::US:
-        lower = kKeymapLowerUS;
-        upper = kKeymapUpperUS;
-        break;
-    case KeyboardLayout::UK:
-        lower = kKeymapLowerUK;
-        upper = kKeymapUpperUK;
-        break;
-    case KeyboardLayout::Dvorak:
-        lower = kKeymapLowerDvorak;
-        upper = kKeymapUpperDvorak;
-        break;
-    case KeyboardLayout::DE:
-        lower = kKeymapLowerDE;
-        upper = kKeymapUpperDE;
-        break;
-    case KeyboardLayout::FR:
-        lower = kKeymapLowerFR;
-        upper = kKeymapUpperFR;
-        break;
-    case KeyboardLayout::Colemak:
-        lower = kKeymapLowerColemak;
-        upper = kKeymapUpperColemak;
-        break;
-    default:
+    const Keymap* map = KeymapForLayout(layout);
+    if (map == nullptr)
         return false;
-    }
     if (lower_out != nullptr)
-        *lower_out = lower;
+        *lower_out = map->lower;
     if (upper_out != nullptr)
-        *upper_out = upper;
+        *upper_out = map->upper;
+    if (altgr_out != nullptr)
+        *altgr_out = map->altgr;
     return true;
+}
+
+const Keymap& Ps2KeyboardActiveKeymap()
+{
+    return *__atomic_load_n(&g_keymap, __ATOMIC_ACQUIRE);
 }
 
 const char* Ps2KeyboardActiveLowerMap()
 {
-    return g_keymap_lower;
+    return Ps2KeyboardActiveKeymap().lower;
 }
 
 const char* Ps2KeyboardActiveUpperMap()
 {
-    return g_keymap_upper;
+    return Ps2KeyboardActiveKeymap().upper;
 }
 
 KeyboardLayout Ps2KeyboardLayout()
 {
-    switch (g_layout_id)
-    {
-    case 1:
-        return KeyboardLayout::UK;
-    case 2:
-        return KeyboardLayout::Dvorak;
-    case 3:
-        return KeyboardLayout::DE;
-    case 4:
-        return KeyboardLayout::FR;
-    case 5:
-        return KeyboardLayout::Colemak;
-    case 0:
-    default:
-        return KeyboardLayout::US;
-    }
+    return Ps2KeyboardActiveKeymap().layout;
 }
+
+namespace
+{
+
+// Send one byte to the running keyboard and wait for its answer. The wait
+// sleeps and the interrupt handler sorts the bytes, so keys pressed meanwhile
+// are not lost. A resend request repeats the byte, twice at most. Task context
+// of the "kbd-cmd" task only: one command is in flight at a time. A machine
+// without an 8042 reads 0xFF from the status port and fails the first check.
+bool KbdCommand(u8 byte)
+{
+    constexpr u32 kAttempts = 3;
+    constexpr u32 kWaitTicks = 5; // 100 Hz; the keyboard answers within 20 ms
+    if (!s_kbd_initialised)
+        return false;
+    for (u32 attempt = 0; attempt < kAttempts; ++attempt)
+    {
+        for (u32 tick = 0; (Inb(kStatusPort) & kStatusInputFull) != 0; ++tick)
+        {
+            if (tick == kWaitTicks)
+                return false;
+            duetos::sched::SchedSleepTicks(1);
+        }
+        __atomic_store_n(&g_command_reply, u8(0), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_command_waiting, true, __ATOMIC_RELEASE);
+        Outb(kDataPort, byte);
+        u8 reply = 0;
+        for (u32 tick = 0; tick < kWaitTicks && reply == 0; ++tick)
+        {
+            duetos::sched::SchedSleepTicks(1);
+            reply = __atomic_load_n(&g_command_reply, __ATOMIC_ACQUIRE);
+        }
+        __atomic_store_n(&g_command_waiting, false, __ATOMIC_RELEASE);
+        if (reply != kKbdResend)
+            return reply == kKbdAck;
+    }
+    return false;
+}
+
+} // namespace
 
 bool Ps2KeyboardSetTypematic(u8 rate_idx, u8 delay_idx)
 {
@@ -1357,11 +1172,20 @@ bool Ps2KeyboardSetTypematic(u8 rate_idx, u8 delay_idx)
     if (rate_idx > 31 || delay_idx > 3)
         return false;
     const u8 encoded = static_cast<u8>(((delay_idx & 0x3) << 5) | (rate_idx & 0x1F));
-    if (!KbdSendAndAck(0xF3))
+    if (!s_kbd_initialised)
         return false;
-    if (!KbdSendAndAck(encoded))
-        return false;
+    KeyboardRequestTypematic(encoded);
     return true;
+}
+
+bool Ps2KeyboardSendTypematic(u8 encoded)
+{
+    return KbdCommand(0xF3) && KbdCommand(encoded);
+}
+
+bool Ps2KeyboardSendLeds(u8 mask)
+{
+    return KbdCommand(0xED) && KbdCommand(mask);
 }
 
 ::duetos::core::Result<void> Ps2KeyboardShutdown()

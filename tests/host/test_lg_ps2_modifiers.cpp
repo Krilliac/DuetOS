@@ -51,10 +51,9 @@ std::deque<u8> g_script;
 
 char g_test_lower[kKeymapSize] = {};
 char g_test_upper[kKeymapSize] = {};
-const char* g_keymap_lower = g_test_lower;
-const char* g_keymap_upper = g_test_upper;
+Keymap g_test_keymap{KeyboardLayout::US, g_test_lower, g_test_upper, nullptr};
+const Keymap* g_keymap = &g_test_keymap;
 
-bool g_capslock_on = false;
 bool g_extended_pending = false;
 Ps2ModifierState g_mods{};
 SakFilter g_sak{};
@@ -80,7 +79,7 @@ void ResetDecoder()
 {
     g_script.clear();
     g_inject.clear();
-    g_capslock_on = false;
+    CapsLockSet(false);
     g_extended_pending = false;
     g_mods = Ps2ModifierState{};
     g_sak = SakFilter{};
@@ -117,6 +116,7 @@ u8 Ps2KeyboardRead()
 namespace
 {
 #include "lg_ps2_current_modifiers.inc"
+#include "lg_ps2_delete_modifiers.inc"
 #include "lg_ps2_translate_ext.inc"
 #include "lg_ps2_translate_fkey.inc"
 } // namespace

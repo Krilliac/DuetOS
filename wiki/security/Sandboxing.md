@@ -53,9 +53,11 @@ See [Capabilities](Capabilities.md).
 ### 3. VFS namespace jail — `core::Process::root`
 
 Every process has a `root` pointer into the ramfs tree. Path
-resolution **always** starts here. No ambient global root. No
-per-process cwd — every path is root-relative. `..` is rejected
-outright.
+resolution **always** starts here. No ambient global root. The VFS
+walker and native / Win32 file calls take root-relative paths and
+reject `..`. The Linux ABI keeps a per-process cwd and resolves
+relative paths and `..` inside the process root before calling the
+walker.
 
 The boot-time VFS self-test asserts that a sandbox root cannot
 resolve `/etc/version`. On a regression it prints `[fs/vfs-selftest] FAIL ...`

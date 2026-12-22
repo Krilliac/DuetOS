@@ -1,6 +1,7 @@
 #include "diag/stress_driver.h"
 
 #include "arch/x86_64/serial.h"
+#include "diag/sched_bench.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
@@ -31,6 +32,7 @@ enum class Mode : u32
     Mem = 2,
     Mix = 3,
     Spin = 4,
+    Sched = 5,
 };
 
 struct Config
@@ -150,6 +152,9 @@ bool ParseU32(const char* s, u32* out)
     case Mode::Spin:
         StressDriverSpin(g_cfg.secs);
         break;
+    case Mode::Sched:
+        (void)SchedBenchRun(g_cfg.secs, &SerialWrite);
+        break;
     case Mode::None:
         // Unreachable: Arm() only spawns when mode != None.
         break;
@@ -198,9 +203,13 @@ void StressDriverStageMode(const char* cmdline)
     {
         g_cfg.mode = Mode::Spin;
     }
+    else if (StrEqual(value, "sched"))
+    {
+        g_cfg.mode = Mode::Sched;
+    }
     else
     {
-        arch::SerialWrite("[stress] unknown mode (expected cpu|mem|mix|spin): ");
+        arch::SerialWrite("[stress] unknown mode (expected cpu|mem|mix|spin|sched): ");
         arch::SerialWrite(value);
         arch::SerialWrite("\n");
         return;
@@ -237,7 +246,7 @@ void StressDriverArm(const char* cmdline)
 {
     // Re-parse the cmdline only if the early stage hook didn't run
     // (older callers that haven't been migrated, or unit-test paths
-    // that drive Arm directly). When mode is already Cpu/Mem/Mix/Spin
+    // that drive Arm directly). When mode is already Cpu/Mem/Mix/Spin/Sched
     // the stage parse above already populated g_cfg; we just spawn.
     StressDriverStageMode(cmdline);
 
@@ -246,11 +255,12 @@ void StressDriverArm(const char* cmdline)
         return;
     }
 
-    const char* mode_name = (g_cfg.mode == Mode::Cpu)    ? "cpu"
-                            : (g_cfg.mode == Mode::Mem)  ? "mem"
-                            : (g_cfg.mode == Mode::Mix)  ? "mix"
-                            : (g_cfg.mode == Mode::Spin) ? "spin"
-                                                         : "?";
+    const char* mode_name = (g_cfg.mode == Mode::Cpu)     ? "cpu"
+                            : (g_cfg.mode == Mode::Mem)   ? "mem"
+                            : (g_cfg.mode == Mode::Mix)   ? "mix"
+                            : (g_cfg.mode == Mode::Spin)  ? "spin"
+                            : (g_cfg.mode == Mode::Sched) ? "sched"
+                                                          : "?";
     {
         arch::SerialLineGuard guard;
         arch::SerialWrite("[stress] arming driver — mode=");

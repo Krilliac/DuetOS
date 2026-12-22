@@ -11,6 +11,7 @@
 
 namespace duetos::time
 {
+inline constexpr u64 kTickHz = 100;
 inline u64 g_w2i_test_ticks = 0;
 
 inline u64 TickCount()

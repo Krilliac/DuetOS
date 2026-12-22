@@ -271,10 +271,11 @@ void TimerHandler()
         }
     }
 
-    // Request a reschedule on every tick. The IRQ dispatcher consults this
-    // flag (and clears it) AFTER sending EOI, so we don't context-switch
-    // away with the LAPIC in-service bit still set for this vector.
-    sched::SetNeedResched();
+    // Ask for a scheduler pass if one could change what this CPU runs. The IRQ
+    // dispatcher consumes the request AFTER sending EOI, so we don't
+    // context-switch away with the LAPIC in-service bit still set for this
+    // vector.
+    sched::SchedTickRequestPass();
 }
 
 // Spin until the PIT channel 2 OUT line goes high (terminal count reached
@@ -790,7 +791,12 @@ void LapicTimerStartOnCurrent()
 
 void MarkInitComplete()
 {
-    g_init_complete = true;
+    __atomic_store_n(&g_init_complete, true, __ATOMIC_RELEASE);
+}
+
+bool InitIsComplete()
+{
+    return __atomic_load_n(&g_init_complete, __ATOMIC_ACQUIRE);
 }
 
 void SetInitWedgePanicThreshold(u32 silent_heartbeats)

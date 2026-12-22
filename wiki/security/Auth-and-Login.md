@@ -815,9 +815,18 @@ state: the cookie jar and browser HTTP state, then one row per desktop app in
 and scrollback rings, byte-wise), Calculator (display, expression, memory),
 the notification history and toast, the clipboard and its history ring, and the
 Browser (all tabs but one start page, history, in-RAM bookmarks, links,
-image-cache URLs, assistant text, in-flight navigation). The scrubs use
-volatile stores. `LoginDesktopScrubSelfTest` pins the row names so a dropped
-hook fails the boot self-test.
+image-cache URLs, assistant text, in-flight navigation), and the three shell
+overlays that take typed text: the Duet start menu, the Quick Launcher and the
+Aero start menu (closed; query, pending action, recent apps, window titles and
+signed-in name gone). The app scrubs use volatile stores.
+`LoginDesktopScrubSelfTest` pins the row names so a dropped hook fails the
+boot self-test.
+
+The gate itself closes every shell overlay when it comes up: `LoginStart`
+calls `ShellOverlaysCloseForGate` (boot_tasks.cpp), so a query or a highlighted
+menu row does not wait behind the sign-in screen for the next person's Enter.
+A same-user unlock finds the overlays closed and nothing else changed. See
+[Start-Menu](../kernel/Start-Menu.md), "A user switch".
 
 Calendar events and browser bookmarks are per user on the FAT volume:
 `CALENDAR/<64 hex>.TXT` and `BOOKMARK/<64 hex>.TXT` (SHA-256 of the account
