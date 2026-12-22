@@ -108,6 +108,19 @@ void FramebufferPresent()
     ++g_present_calls;
 }
 
+#ifndef DUETOS_HOST_SIMD_ROWS
+// blend_rows.cpp needs kernel_simd.S, which only a GNU-syntax x86_64
+// toolchain assembles.
+void SurfaceCopy(u32* dst, u64 dst_pitch, const u32* src, u64 src_pitch, u32 w, u32 h)
+{
+    for (u32 y = 0; y < h; ++y)
+    {
+        std::memcpy(reinterpret_cast<u8*>(dst) + y * dst_pitch, reinterpret_cast<const u8*>(src) + y * src_pitch,
+                    w * sizeof(u32));
+    }
+}
+#endif
+
 // FramebufferBlit harness state.
 static bool g_available = true;
 static FramebufferInfo g_info{};

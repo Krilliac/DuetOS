@@ -900,15 +900,9 @@ inline void BlitShadowRectToLive(u32 bx, u32 by, u32 bx_end, u32 by_end)
     auto* dst_bytes = reinterpret_cast<u8*>(g_info.virt);
     if (g_color_layout.is_native_bgrx)
     {
-        for (u32 yi = by; yi < by_end; ++yi)
-        {
-            const auto* src_row = reinterpret_cast<const u32*>(src_bytes + static_cast<u64>(yi) * g_shadow_pitch);
-            auto* dst_row = reinterpret_cast<volatile u32*>(dst_bytes + static_cast<u64>(yi) * g_info.pitch);
-            for (u32 xi = bx; xi < bx_end; ++xi)
-            {
-                dst_row[xi] = src_row[xi];
-            }
-        }
+        SurfaceCopyToLive(reinterpret_cast<u32*>(dst_bytes + static_cast<u64>(by) * g_info.pitch) + bx, g_info.pitch,
+                          reinterpret_cast<const u32*>(src_bytes + static_cast<u64>(by) * g_shadow_pitch) + bx,
+                          g_shadow_pitch, bx_end - bx, by_end - by);
         return;
     }
     if (g_info.bpp == 32U)
@@ -1307,7 +1301,7 @@ bool FramebufferApplyBackdropBlur(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 pa
 
     const u32 pitch_px = g_shadow_pitch / 4U;
     RoundedCornerUnderlay* corner_buf = (corner_radius > 1U) ? &g_blur_corner_scratch : nullptr;
-    const BackdropBlurRectResult res = BackdropBlurAndTintRect(
+    const BackdropBlurRectResult res = BackdropBlurAndTintRect<SurfaceBlurEngine>(
         reinterpret_cast<u32*>(g_shadow_base), g_info.width, g_info.height, pitch_px, clip_x, clip_y, clip_w, clip_h,
         radius, passes, tint_argb, g_blur_line_scratch, kBackdropBlurMaxLine, corner_radius, corner_buf);
     if (!res.applied)

@@ -4,6 +4,7 @@
 
 #include "drivers/video/blend_rows.h"
 
+#include "drivers/video/backdrop_blur.h"
 #include "drivers/video/blend_math.h"
 
 namespace duetos::drivers::video
@@ -84,6 +85,21 @@ u64 SurfaceBlendRgba(u32* dst, u64 dst_pitch, const u32* src, u64 src_pitch_px, 
 void SurfaceCopy(u32* dst, u64 dst_pitch, const u32* src, u64 src_pitch, u32 w, u32 h)
 {
     SurfaceCopyScalar(dst, dst_pitch, src, src_pitch, w, h);
+}
+
+void SurfaceCopyToLive(u32* dst, u64 dst_pitch, const u32* src, u64 src_pitch, u32 w, u32 h)
+{
+    SurfaceCopyScalar(dst, dst_pitch, src, src_pitch, w, h);
+}
+
+void SurfaceBlurEngine::Blur(u32* roi, u64 stride, u32 w, u32 h, u32 r, u32 passes, u32* line_scratch)
+{
+    BackdropBlurScalarEngine::Blur(roi, stride, w, h, r, passes, line_scratch);
+}
+
+void SurfaceBlurEngine::Tint(u32* roi, u64 stride, u32 w, u32 h, u32 tint_rgb, u8 tint_a)
+{
+    BackdropBlurScalarEngine::Tint(roi, stride, w, h, tint_rgb, tint_a);
 }
 
 } // namespace duetos::drivers::video

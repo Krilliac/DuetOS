@@ -11575,11 +11575,13 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
         COMMENT "Assembling kernel/arch/x86_64/kernel_simd.S for the host tests"
         VERBATIM
     )
-    target_sources(test_blend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/kernel_simd_host.cpp" "${_c_simd_obj}")
-    target_compile_definitions(test_blend PRIVATE DUETOS_HOST_SIMD_ROWS=1)
+    # test_dp_present_overflow includes the FramebufferBlit body, which calls
+    # SurfaceCopy (drivers/video/blend_rows.cpp).
+    foreach(_c_simd_target test_blend test_dp_present_overflow)
+        target_sources(${_c_simd_target} PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/blend_rows.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/kernel_simd_host.cpp"
+            "${_c_simd_obj}")
+        target_compile_definitions(${_c_simd_target} PRIVATE DUETOS_HOST_SIMD_ROWS=1)
+    endforeach()
 endif()
-
-# The FramebufferBlit fixture calls the compositor's RAM row loops
-# (drivers/video/blend_rows.cpp), so it links the real ones.
-target_sources(test_dp_present_overflow PRIVATE
-    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/blend_rows.cpp")
