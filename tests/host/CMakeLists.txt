@@ -11567,3 +11567,7 @@ endif()
 add_host_test(cpu_idle_policy)
 find_package(Threads REQUIRED)
 target_link_libraries(test_cpu_idle_policy PRIVATE Threads::Threads)
+
+# c-cpu-power: `cpufreq=auto` (kernel/arch/x86_64/cpufreq_policy.h) against
+# recorded CPUID and MSR tables; every register access is logged.
+add_host_test(cpufreq_policy)
