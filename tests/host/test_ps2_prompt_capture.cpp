@@ -9,6 +9,8 @@
 //      the head, and the interrupt handler then drops every key for good.
 //   3. A byte that arrives while the reader goes to sleep wakes it.
 //   4. A modifier released at the prompt is up for the reader.
+//   5. So is any other key that the reader saw go down: it gets the release,
+//      at once, and nothing else of what happens at the prompt.
 #include "host_test_helper.h"
 
 #include "drivers/input/ps2_modifiers.h"
@@ -258,10 +260,78 @@ void ModifiersReleasedAtThePromptAreUp()
     EXPECT_EQ(Ps2KeyboardTryReadChar(), 0);
     Ps2Irq({kE0, static_cast<u8>(kLCtrl | kUp)}); // still queued at the end
     Ps2KeyboardCaptureEnd();
-    Ps2Irq({kA});
-    const KeyEvent ev = Ps2KeyboardReadEvent();
+    Ps2Irq({kA, static_cast<u8>(kA | kUp)});
+    KeyEvent ev = Ps2KeyboardReadEvent();
+    while (ev.code == kKeyNone) // the modifiers going up
+        ev = Ps2KeyboardReadEvent();
     EXPECT_EQ(ev.code, u16{'a'});
     EXPECT_EQ(ev.modifiers, 0);
+    EXPECT_TRUE(Ps2KeyboardReadEvent().is_release);
+}
+
+constexpr u8 kEnter = 0x1C;
+constexpr u8 kArrowUp = 0x48; // after 0xE0
+constexpr u8 kF5 = 0x3F;
+
+void ReaderGets(u16 code, bool release, u8 modifiers)
+{
+    const KeyEvent ev = Ps2KeyboardReadEvent();
+    std::printf("reader: code 0x%x %s, modifiers %u\n", ev.code, ev.is_release ? "up" : "down", ev.modifiers);
+    EXPECT_EQ(ev.code, code);
+    EXPECT_EQ(ev.is_release, release);
+    EXPECT_EQ(ev.modifiers, modifiers);
+}
+// The reader has nothing to read: it would block, and this wakes it.
+void ReaderGetsNothing()
+{
+    duetos::sched::g_on_block = [] { Inject('#'); };
+    ReaderGets('#', false, 0);
+    duetos::sched::g_on_block = nullptr;
+}
+
+void KeysHeldWhenThePromptOpensAreLetGo()
+{
+    duetos::sched::g_on_block = [] { Inject('#'); };
+    // Enter started the program; Up, F5, 'a' and left Ctrl are down as well.
+    Ps2Irq({kEnter, kE0, kArrowUp, kF5, kA, kLCtrl});
+    ReaderGets(kKeyEnter, false, 0);
+    ReaderGets(kKeyArrowUp, false, 0);
+    ReaderGets(kKeyF5, false, 0);
+    ReaderGets('a', false, 0);
+    ReaderGets(kKeyNone, false, kKeyModCtrl);
+    Ps2KeyboardCaptureBegin();
+    Ps2Irq({static_cast<u8>(kEnter | kUp)});
+    EXPECT_EQ(Ps2KeyboardTryReadChar(), 0);
+    ReaderGets(kKeyEnter, true, kKeyModCtrl); // while the prompt is up
+    // The answer is the prompt's alone, its releases too. 'a' repeats.
+    Ps2Irq({kA, kN, static_cast<u8>(kN | kUp), kEnter, static_cast<u8>(kEnter | kUp)});
+    for (const char want : {'a', 'n', '\0'})
+        EXPECT_EQ(Ps2KeyboardTryReadChar(), want);
+    (void)Ps2KeyboardTryReadChar();
+    (void)Ps2KeyboardTryReadChar();
+    Ps2Irq({static_cast<u8>(kLCtrl | kUp), kE0, static_cast<u8>(kArrowUp | kUp)});
+    for (int i = 0; i < 3; ++i)
+        EXPECT_EQ(Ps2KeyboardTryReadChar(), 0);
+    ReaderGets(kKeyNone, true, 0);
+    ReaderGets(kKeyArrowUp, true, 0);
+    ReaderGetsNothing();
+    duetos::sched::g_on_block = [] { Inject('#'); };
+    Ps2Irq({static_cast<u8>(kF5 | kUp)}); // still queued when the prompt ends
+    Ps2KeyboardCaptureEnd();
+    ReaderGets(kKeyF5, true, 0);
+    ReaderGetsNothing();
+    // 'a' is still down: its release comes the usual way, once.
+    Ps2Irq({static_cast<u8>(kA | kUp)});
+    ReaderGets('a', true, 0);
+    ReaderGetsNothing();
+    // A key whose press was dropped with the ring was never down for the reader.
+    Ps2Irq({kN});
+    Ps2KeyboardCaptureBegin();
+    Ps2Irq({static_cast<u8>(kN | kUp)});
+    while (Ps2KeyboardRawPending())
+        (void)Ps2KeyboardTryReadChar();
+    Ps2KeyboardCaptureEnd();
+    ReaderGetsNothing();
 }
 } // namespace
 } // namespace duetos::drivers::input
@@ -275,5 +345,6 @@ int main()
     PromptEndsWhileTheReaderGoesToSleep();
     TwoCpusPop();
     ModifiersReleasedAtThePromptAreUp();
+    KeysHeldWhenThePromptOpensAreLetGo();
     return ::duetos_host_test::finish_main("ps2_prompt_capture");
 }
