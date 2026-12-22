@@ -957,6 +957,18 @@ not done.
   `HKLM\SOFTWARE\Microsoft\.NET*`). COM (LANDED 2026-07-29) and SxS manifests
   (LANDED 2026-07-30) are no longer dependencies; see the Win32 backlog.
 
+### VMware SVGA II: hardware pointer and a run in VMware / VirtualBox
+
+- **Status:** the driver ([Graphics Drivers](../drivers/Graphics-Drivers.md#vmware-svga-ii))
+  sets modes, sends damage and blanks; live-tested under QEMU `-vga vmware`.
+- **Left:** `SVGA_CMD_DEFINE_ALPHA_CURSOR` and the cursor registers. Needs a
+  backend hook in `kernel/drivers/video/cursor.cpp`, shared with the
+  virtio-gpu cursor queue. QEMU does not implement the command, so it can
+  only be tested in VMware or VirtualBox.
+- **Left:** a boot, a resolution change and a DPMS cycle in VMware
+  Workstation and in VirtualBox (VMSVGA). Only their extended-FIFO doorbell
+  path is host-tested today.
+
 ### GPU compute — real GPU driver, Vulkan compute, then PyTorch Vulkan
 
 - **Status:** no hardware compute path exists.

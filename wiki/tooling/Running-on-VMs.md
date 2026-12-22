@@ -31,7 +31,7 @@ GRUB + Multiboot2 kernel handoff.
 | Storage | **AHCI/SATA**, **NVMe** | LSI Logic SCSI, VMware PVSCSI, virtio-blk-as-boot |
 | NIC | **e1000/e1000e** (Intel) | vmxnet3, virtio-net-as-only-NIC* |
 | USB | **xHCI** + USB HID; **PS/2** kbd/mouse | EHCI/UHCI-only setups |
-| Display | **UEFI GOP** linear FB on UEFI; Bochs VBE on BIOS; Intel/AMD/NVIDIA (real HW) | accelerated VMware SVGA-II / VBox VBVA (classified `tier3-vm`, software FB only) |
+| Display | **UEFI GOP** linear FB on UEFI; Bochs VBE on BIOS; **VMware SVGA II** and **virtio-gpu** (mode setting, damage updates, DPMS); Intel/AMD/NVIDIA (real HW) | SVGA II 3D and hardware pointer; VirtualBox VBoxVGA / VBoxSVGA (PCI `80EE:BEEF`, firmware framebuffer only) |
 | Firmware | **UEFI or BIOS**, both through GRUB + Multiboot2; UEFI is the preferred VM profile | direct `BOOTX64.EFI` kernel handoff (experimental, incomplete) |
 | Entropy/mem | virtio-rng, virtio-balloon (QEMU) | (optional; absent elsewhere is harmless) |
 
@@ -65,13 +65,20 @@ header). Required settings:
   channel every analysis rig consumes; without it you are blind
 - **vCPUs:** `numvcpus = "4"` for real SMP scaling (VMware uses
   hardware virt, so this measures true scaling — unlike QEMU/TCG)
+- **Display:** `svga.present = "TRUE"` (the generator writes it) gives
+  the SVGA II adapter; the log shows `[svga2] online mode=...` and
+  Settings -> Display can switch resolution. The driver is live-tested
+  under QEMU `-vga vmware` only, not yet inside a VMware product
 
 ### VirtualBox
 
 `VBoxManage modifyvm <vm> --firmware efi --nic1 nat
 --nictype1 82540EM --storagectl "SATA" --add sata
 --uartmode1 file <path>`; attach the ISO to the SATA controller.
-82540EM/82545EM = the Intel e1000 the driver matches.
+82540EM/82545EM = the Intel e1000 the driver matches. Add
+`--graphicscontroller vmsvga` for the SVGA II adapter (runtime
+resolution change; not yet tested inside VirtualBox). With `vboxvga` or
+`vboxsvga` the desktop stays on the firmware framebuffer.
 
 ### Bare metal
 
