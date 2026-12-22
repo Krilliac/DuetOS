@@ -19111,3 +19111,24 @@ Rejected:
 - W1C of EventOverflow in the drain (the old code): the unit stays stopped and
   nothing records that it needs a restart.
 - Forcing EventLogEn=0 while EventLogRun=1: the spec gives no such step.
+
+## 2026-12-21 - The JS lexer scans twice; `arguments` is a flagged array
+
+Tokens cost 72 bytes per source byte of worst case, which let a 6 KB script
+fail in a 256 KiB tab arena. The lexer now counts first and then fills an exact
+array at the top end of the arena, released after parsing.
+
+`arguments` is a `JsObject` with array storage and `isArguments` set. It exists
+only in functions whose text spells the word.
+
+Rejected:
+- Lexing on demand from the parser: arrow detection scans ahead to the matching
+  `)`, and a `/` needs the previous token to tell a regex from a division, so
+  every lookahead would have to save and restore the lexer.
+- Tokens at the bottom of the arena: the tree is allocated after them, so the
+  bump pointer could not rewind past them.
+- Pointing the tree at the DOM's own script text: a page that rewrites its
+  `<script>` would rename the variables of callbacks that are still registered.
+- `arguments` as a plain object with index properties: about 700 bytes per
+  eight entries, and spread, `apply` and `[].slice.call` would each need a
+  second path.
