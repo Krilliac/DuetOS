@@ -960,6 +960,86 @@ void TestVkSubmitStopsForPendingKill()
     fx.Teardown();
 }
 
+// vk-command-tape-charge-and-error (a): command tapes are kernel heap that one
+// process can pin, so they carry a per-process bound that is refunded on free.
+void TestVkCommandTapesAreCharged()
+{
+    HostProcess p(404u);
+    VkFixture fx{};
+    fx.Init();
+    constexpr u32 kBuffers = 256u;
+    constexpr u64 kProcessCap = 16ull * 1024 * 1024;
+
+    std::vector<gfx::VkCommandBuffer> cbs(kBuffers, 0);
+    const auto record_until_refused = [&]() -> u32
+    {
+        EXPECT_EQ(gfx::VkAllocateCommandBuffers(fx.dev, fx.cpool, kBuffers, cbs.data()), gfx::VkResult::Success);
+        u32 recorded = 0u;
+        for (const gfx::VkCommandBuffer cb : cbs)
+        {
+            EXPECT_EQ(gfx::VkBeginCommandBuffer(cb), gfx::VkResult::Success);
+            for (u32 i = 0u; i < 1024u; ++i)
+            {
+                const gfx::VkResult r = gfx::VkCmdDraw(cb, 3u, 1u, 0u, 0u);
+                if (r != gfx::VkResult::Success)
+                {
+                    EXPECT_EQ(r, gfx::VkResult::ErrorOutOfHostMemory);
+                    return recorded;
+                }
+                ++recorded;
+            }
+        }
+        return recorded;
+    };
+
+    const u64 bytes_before = g_live_kmalloc_bytes;
+    const u32 first = record_until_refused();
+    EXPECT_TRUE(first < kBuffers * 1024u);
+    EXPECT_TRUE(first >= 1024u);
+    EXPECT_TRUE(g_live_kmalloc_bytes - bytes_before <= kProcessCap);
+
+    // Freeing refunds the charge: the same amount fits again.
+    EXPECT_EQ(gfx::VkFreeCommandBuffers(fx.dev, fx.cpool, kBuffers, cbs.data()), gfx::VkResult::Success);
+    EXPECT_EQ(g_live_kmalloc_bytes, bytes_before);
+    EXPECT_EQ(record_until_refused(), first);
+
+    // So does the reap of an exited process.
+    (void)gfx::VkReapByOwner(p.proc->pid);
+    EXPECT_EQ(g_live_kmalloc_bytes, bytes_before);
+    fx = VkFixture{};
+    fx.Init();
+    EXPECT_EQ(record_until_refused(), first);
+    (void)gfx::VkReapByOwner(p.proc->pid);
+    EXPECT_TRUE(gfx::internal::LeakCheckHandlePools());
+}
+
+// vk-command-tape-charge-and-error (b): vkCmd* returns void to the program, so a
+// refused command has to surface in vkEndCommandBuffer.
+void TestVkEndReportsRefusedCommand()
+{
+    VkFixture fx{};
+    fx.Init();
+    gfx::VkCommandBuffer cb = 0;
+    EXPECT_EQ(gfx::VkAllocateCommandBuffers(fx.dev, fx.cpool, 1u, &cb), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkBeginCommandBuffer(cb), gfx::VkResult::Success);
+    for (u32 i = 0u; i < 1024u; ++i)
+        EXPECT_EQ(gfx::VkCmdDraw(cb, 3u, 1u, 0u, 0u), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkCmdDraw(cb, 3u, 1u, 0u, 0u), gfx::VkResult::ErrorOutOfHostMemory);
+    EXPECT_EQ(gfx::VkEndCommandBuffer(cb), gfx::VkResult::ErrorOutOfHostMemory);
+
+    // An incomplete buffer is not executable.
+    const u32 replayed = gfx::internal::CommandReplayedCount();
+    (void)gfx::VkQueueSubmit(fx.queue, 1u, &cb, 0u);
+    EXPECT_EQ(gfx::internal::CommandReplayedCount(), replayed);
+
+    // Begin and Reset both forget the error.
+    EXPECT_EQ(gfx::VkBeginCommandBuffer(cb), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkCmdDraw(cb, 3u, 1u, 0u, 0u), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkEndCommandBuffer(cb), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkFreeCommandBuffers(fx.dev, fx.cpool, 1u, &cb), gfx::VkResult::Success);
+    fx.Teardown();
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -979,6 +1059,10 @@ int main(int argc, char** argv)
         TestVkFreeWithRefusedUnmapIsRetried();
     if (want("submit_kill"))
         TestVkSubmitStopsForPendingKill();
+    if (want("tape_charge"))
+        TestVkCommandTapesAreCharged();
+    if (want("end_error"))
+        TestVkEndReportsRefusedCommand();
 
     return duetos_host_test::finish_main("dp_vk_concurrency_uaf");
 }
