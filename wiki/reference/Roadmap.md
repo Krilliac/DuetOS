@@ -1253,7 +1253,8 @@ TRIM/discard, multi-namespace NVMe, software RAID, `fs_watch`, SMB2/3 client,
 disk quotas, and NFSv3 client have all landed — see owning pages under
 `wiki/filesystem/` and `wiki/networking/`.)
 
-- **In-place FAT32 folder move.** Files renames and moves a folder by copying the whole tree and then removing the source (`trash.cpp` `DirMove`), so it costs time and free space in proportion to the folder and leaves both trees if interrupted; copies carry no timestamps or attribute bits; trees deeper than 16 levels or folders with 128 or more entries are refused; a folder rename that changes letter case only is refused (`GAP:` in `files.cpp` `TrashJobWorker`). An in-place directory-entry move with a `..` rewrite in `kernel/fs/fat32` would make it constant-time (`GAP:` in `trash.cpp` above `TreeWork`). Also open: ImageView opening images from memory (RAM / DuetFS / Trash images open in HexView).
+- **Folder rename through the Linux and Win32 calls on FAT32.** Files renames and moves folders in place (`Fat32RenameDirAtPath`), but `rename(2)` and `MoveFile` on a FAT32 folder are refused: those callers check two paths, not the canary / persistence rules for every entry inside (`trash::DirMove` does). Give them that walk first.
+- **Folder copies lose times and attributes; bounds.** A Files folder copy carries no timestamps or attribute bits (`GAP:` in `trash.cpp` above `TreeWork`), and copy / delete refuse trees deeper than 16 levels or folders with 128 or more entries. ImageView cannot open images from memory (RAM / DuetFS / Trash images open in HexView).
 - **Notes save off the compositor lock.** `notes_persist.cpp` `SaveConfirmed` / `NotesSave` make FAT32 calls under the compositor lock, and those wait for the volume without a bound; while the Files worker holds the volume for a folder-tree copy / move / delete, Ctrl+S in Notes freezes every window until the job ends. Run the save on a worker like the Files job (or take a short bounded volume hold, which needs the save path's serial lines moved out of the hold); a single-file Files copy / move is also screened before the volume hold, not under it (`files.cpp` `TrashJobWorker`).
 - **Memory-mapped file completeness (residual).** Past-EOF revocation ->
   `SIGBUS` landed in L11 (`PageCacheMappingCallbacks` + `truncate_seq` TOCTOU
@@ -1373,6 +1374,10 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - Linux `write(2)`/`pwrite(2)` on a slot-identified FAT32 fd (`syscall_io.cpp`)
   should use `Fat32WriteAtSlot` so a racing truncate extends instead of EIO
   (ledger FL-65).
+- `Fat32ReleaseChain` (delete, shrink) frees one cluster at a time, four disk
+  commands each, and stops after 65536 clusters. `WriteFatExtents` can free whole
+  runs, as `FreeClusterChain` does; keep "leak from the first unreadable link on"
+  and the flush before the first freed entry.
 
 ### KASLR on the supported GRUB/Multiboot2 boot path
 

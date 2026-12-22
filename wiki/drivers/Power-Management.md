@@ -97,6 +97,7 @@ phase order, then registration order within a phase:
 | `Filesystem` | `session-restore` | `SessionRestoreSave()` (was a per-menu-entry call) |
 | `Filesystem` | `klog-persist` | `KlogPersistFlush()`, retried while another writer holds it |
 | `BlockFlush` | `block-flush` | `BlockDeviceFlush` on every live whole device (partitions and RAM disks skipped) |
+| `ControllerOff` | `fat32-clean` | `Fat32FreezeForShutdown`: every writable FAT32 volume is made durable, marked clean and turned read-only ([FAT32](../filesystem/FAT32.md#crash-consistency-durable-ordering)). In this phase, not `Filesystem`, because S3 runs that one too |
 | `ControllerOff` | `nvme-shn` | `NvmeShutdownPrepare`: takes the controllers offline, drains in-flight I/O (2 s), writes CC.SHN=01b and waits for CSTS.SHST=10b |
 | `ControllerOff` | `ahci-standby` | `AhciShutdownPrepare`: per online port, FLUSH CACHE EXT, then STANDBY IMMEDIATE on power-off only, then the port engine stops |
 

@@ -574,6 +574,34 @@ void TestForeignForgetLeavesSystemSlot()
     (void)Fat32Shutdown();
 }
 
+// A writable volume that was turned read-only later (shutdown freeze, a folder
+// move that could not be finished) is not a foreign mount: the foreign calls
+// must neither hand out its slot nor drop it.
+void TestFrozenVolumeIsNotAForeignMount()
+{
+    Reset();
+    Format(0);
+    Format(1);
+    u32 i0 = 99u;
+    u32 i1 = 99u;
+    EXPECT_TRUE(Fat32Probe(0u, &i0));
+    EXPECT_TRUE(Fat32Probe(1u, &i1));
+    EXPECT_EQ(i1, 1u);
+    (void)Fat32FreezeForShutdown();
+    const Volume* own = Fat32Volume(i1);
+    EXPECT_TRUE(own != nullptr && own->read_only);
+    EXPECT_FALSE(Fat32ForgetVolumeAt(i1));
+    EXPECT_TRUE(Fat32Volume(i1) == own);
+    u32 k = 99u;
+    EXPECT_TRUE(Fat32MountForeignReadOnly(1u, &k));
+    EXPECT_TRUE(k != i1);
+    EXPECT_TRUE(Fat32ForgetVolumeAt(k));
+    u32 again = 99u;
+    EXPECT_TRUE(Fat32Probe(1u, &again));
+    EXPECT_EQ(again, i1);
+    (void)Fat32Shutdown();
+}
+
 } // namespace
 
 namespace
@@ -1884,6 +1912,7 @@ int main()
     TestGenerationAndRamDisk();
     TestTrailingDotSpaceReserved();
     TestForeignForgetLeavesSystemSlot();
+    TestFrozenVolumeIsNotAForeignMount();
     TestFat32SameHandleReplacementRetiresStaleVolume();
     TestFat32SameSlotReuseRejectsStaleEntry();
     TestFat32DeadSlotSweepExceedsMaxVolumesWithoutRegistryFull();

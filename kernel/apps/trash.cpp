@@ -288,6 +288,7 @@ enum class Why : u8
     VerifyFailed,
     SourceDeleteFailed,
     RemoveIncomplete,
+    BothNames,
     DirOpFailed,
     Blocked,
     TooBig,
@@ -317,7 +318,7 @@ const char* WhyText(Why w)
     case Why::NotEmpty:
         return "folder is not empty";
     case Why::DirOpFailed:
-        return "folder remove FAILED";
+        return "folder operation FAILED";
     case Why::Blocked:
         return "refused: a protected entry is inside, or the folder is /TRASH";
     case Why::TooBig:
@@ -345,7 +346,9 @@ const char* WhyText(Why w)
     case Why::SourceDeleteFailed:
         return "copy verified but source delete FAILED (both live)";
     case Why::RemoveIncomplete:
-        return "folder remove stopped part-way (some entries are gone; a move's copy is complete)";
+        return "folder remove stopped part-way (some entries are gone)";
+    case Why::BothNames:
+        return "device error: the folder shows under both names, volume now read-only";
     case Why::OkRename:
         return "OK (rename)";
     case Why::OkStream:
@@ -373,7 +376,7 @@ MoveResult ResultOf(Why w)
         return MoveResult::TooBig;
     if (w == Why::IntoItself)
         return MoveResult::IntoItself;
-    if (w == Why::RemoveIncomplete)
+    if (w == Why::RemoveIncomplete || w == Why::BothNames)
         return MoveResult::Partial;
     return MoveResult::Failed;
 }
@@ -511,13 +514,14 @@ Why MoveRegularHeld(const fat::Volume* v, const char* src_path, const char* dst_
     Why why = Why::Busy;
     if (!ScreenRegularHeld(v, src_path, dst_path, expect, &src, &why))
         return why;
-    // Cheap path first: Fat32RenameAtPath uses a 64 KiB bounce buffer.
+    // Cheap path first: Fat32RenameAtPath moves the record, the data stays put.
     if (src.size_bytes <= 64 * 1024 && fat::Fat32RenameAtPath(v, src_path, dst_path))
         return Why::OkRename;
-    // Streaming path. Required for files > 64 KiB (e.g. 1024x768
-    // screenshots ~ 3 MiB) and as a fallback when the rename path's
-    // bounce-buffer alloc fails. The source is deleted only after the
-    // copy verified.
+    // Files over 64 KiB, and the fallback when the rename is refused. The
+    // source is deleted only after the copy verified.
+    // GAP: the rename has no size cap any more, so large files could move in
+    // place too - revisit together with the self-test and host tests that
+    // reach the streamed move through this limit.
     return CopyThenDeleteSource(v, src, src_path, dst_path);
 }
 
@@ -560,13 +564,14 @@ Why DirRemoveHeld(const fat::Volume* v, const char* path, const fat::DirEntry* e
 }
 
 // ---- folder trees --------------------------------------------------------
-// GAP: a folder move / rename copies the whole tree and then removes the
-// source (time and free space grow with the folder; both trees stay if it
-// is interrupted), and a copy carries no timestamps or attribute bits -
-// revisit when fs/fat32 grows an in-place directory-entry move with a ".."
-// rewrite.
+// GAP: a folder copy carries no timestamps or attribute bits - revisit when
+// fs/fat32 can create an entry with them.
 constexpr u32 kTreePathCap = 1280;
 constexpr u32 kTreeRemoveBudget = 1u << 22; // steps; every step removes or descends
+// A move only looks at the tree, so it takes any folder size and far deeper
+// nesting; the entry bound ends the walk of a damaged, cyclic tree.
+constexpr u32 kTreeScreenDepth = 128;
+constexpr u32 kTreeScreenEntries = 1u << 20;
 
 // Work area of one folder verb (KMalloc'd: too large for a task stack).
 // `src` / `dst` hold the path of the entry being visited; the marks are
@@ -578,11 +583,13 @@ struct TreeWork
     u32 src_len;
     u32 dst_len;
     bool has_dst;
-    u32 idx[kTreeMaxDepth];
-    u32 cluster[kTreeMaxDepth];
-    u32 count[kTreeMaxDepth];
-    u32 src_mark[kTreeMaxDepth];
-    u32 dst_mark[kTreeMaxDepth];
+    bool paged;                 // list folders in pages, bounds as for a move
+    u64 page[kTreeScreenDepth]; // first record of the page being visited
+    u32 idx[kTreeScreenDepth];
+    u32 cluster[kTreeScreenDepth];
+    u32 count[kTreeScreenDepth];
+    u32 src_mark[kTreeScreenDepth];
+    u32 dst_mark[kTreeScreenDepth];
     fat::DirEntry list[kTreeListCap];
 };
 
@@ -616,6 +623,17 @@ bool TreeAppend(char* path, u32* len, const char* name)
         path[(*len)++] = name[j];
     path[*len] = '\0';
     return true;
+}
+
+// Can the FAT32 calls still change an entry of the folder w->dst? They take a
+// folder path of at most fat::kParentPathCap bytes, lookups take any: past the
+// limit an entry would show but could not be written, renamed or deleted.
+bool TreeDstChangeable(const TreeWork& w)
+{
+    u32 lead = 0;
+    while (w.dst[lead] == '/')
+        ++lead;
+    return w.dst_len - lead < fat::kParentPathCap;
 }
 
 // A listed name is usable as a path component only when it is whole (one
@@ -653,20 +671,36 @@ void TreeCut(TreeWork* w, u32 d)
 // paths are back at the root; on a stop they are left where it happened.
 template <typename Visit> Why TreeWalkHeld(const fat::Volume* v, TreeWork* w, u32 root_cluster, Visit visit)
 {
+    const u32 max_depth = w->paged ? kTreeScreenDepth : kTreeMaxDepth;
     u32 d = 0;
     u32 n = 0;
+    u32 seen = 0;
+    u64 next_page = 0;
+    bool last_page = true;
     bool relist = true;
     bool first_list = true;
     w->idx[0] = 0;
+    w->page[0] = 0;
     w->cluster[0] = root_cluster;
     for (;;)
     {
         if (relist)
         {
-            if (!fat::Fat32ListDirByClusterChecked(v, w->cluster[d], w->list, kTreeListCap, &n))
-                return Why::DirOpFailed; // unreadable folder: fail closed, never an end of listing
-            if (n >= kTreeListCap)
-                return Why::TooBig; // a full buffer may be a cut listing
+            if (w->paged)
+            {
+                const i64 got = fat::Fat32ListDirWindow(v, w->cluster[d], w->page[d], w->list, kTreeListCap, &next_page,
+                                                        &last_page);
+                if (got < 0)
+                    return Why::DirOpFailed;
+                n = static_cast<u32>(got);
+            }
+            else
+            {
+                if (!fat::Fat32ListDirByClusterChecked(v, w->cluster[d], w->list, kTreeListCap, &n))
+                    return Why::DirOpFailed; // unreadable folder: fail closed, never an end of listing
+                if (n >= kTreeListCap)
+                    return Why::TooBig; // a full buffer may be a cut listing
+            }
             if (!first_list && n != w->count[d])
                 return Why::ListChanged;
             w->count[d] = n;
@@ -674,6 +708,14 @@ template <typename Visit> Why TreeWalkHeld(const fat::Volume* v, TreeWork* w, u3
         }
         if (w->idx[d] >= n)
         {
+            if (!last_page)
+            {
+                w->page[d] = next_page;
+                w->idx[d] = 0;
+                relist = true;
+                first_list = true;
+                continue;
+            }
             if (d == 0)
                 return Why::OkDir;
             --d;
@@ -683,15 +725,17 @@ template <typename Visit> Why TreeWalkHeld(const fat::Volume* v, TreeWork* w, u3
             first_list = false;
             continue;
         }
+        if (w->paged && ++seen > kTreeScreenEntries)
+            return Why::TooBig;
         const fat::DirEntry& e = w->list[w->idx[d]];
-        if (!TreeNameUsable(e))
+        if (!TreeNameUsable(e) || (w->has_dst && !TreeDstChangeable(*w)))
             return Why::PathTooLong;
         w->src_mark[d] = w->src_len;
         w->dst_mark[d] = w->dst_len;
         if (!TreeAppend(w->src, &w->src_len, e.name) || (w->has_dst && !TreeAppend(w->dst, &w->dst_len, e.name)))
             return Why::PathTooLong;
         const bool is_dir = (e.attributes & 0x10) != 0;
-        if (is_dir && (d + 1 >= kTreeMaxDepth || e.first_cluster < 2))
+        if (is_dir && (d + 1 >= max_depth || e.first_cluster < 2))
             return Why::TooBig;
         Why why = Why::OkDir;
         if (!visit(e, is_dir, &why))
@@ -700,6 +744,7 @@ template <typename Visit> Why TreeWalkHeld(const fat::Volume* v, TreeWork* w, u3
         {
             ++d;
             w->idx[d] = 0;
+            w->page[d] = 0;
             w->cluster[d] = e.first_cluster;
             relist = true;
             first_list = true;
@@ -712,43 +757,18 @@ template <typename Visit> Why TreeWalkHeld(const fat::Volume* v, TreeWork* w, u3
     }
 }
 
-// True when `mirror_root` + `suffix` exists as the same kind of entry
-// (and, for a file, the same size). `mirror` is a kTreePathCap buffer
-// holding the mirror root in its first `mirror_len` bytes.
-bool TreeMirrorHas(const fat::Volume* v, const char* suffix, char* mirror, u32 mirror_len, bool want_dir, u32 size)
-{
-    u32 n = mirror_len;
-    bool fits = true;
-    for (u32 i = 0; suffix[i] != '\0'; ++i)
-    {
-        if (n + 1 >= kTreePathCap)
-        {
-            fits = false;
-            break;
-        }
-        mirror[n++] = suffix[i];
-    }
-    mirror[n] = '\0';
-    fat::DirEntry m;
-    const bool ok = fits && fat::Fat32LookupPath(v, mirror, &m) && ((m.attributes & 0x10) != 0) == want_dir &&
-                    (want_dir || m.size_bytes == size);
-    mirror[mirror_len] = '\0';
-    return ok;
-}
-
 // Remove the folder whose path fills path[0..base_len) and everything in
 // it: take the folder's first entry, delete it (a file) or step into it (a
 // folder), remove a folder once it lists empty, until the root is gone.
-// Needs no listing buffer and no depth limit beyond the path buffer. With
-// `mirror` (a moved tree's destination root) every entry is removed only
-// after its counterpart was found there. A file is unlinked by identity.
+// Needs no listing buffer and no depth limit beyond the path buffer. A file
+// is unlinked by identity.
 // With `screen` every entry (and the folder itself) is offered to it once
 // more right before it is removed; a refusal stops the pass (Blocked).
 // On failure whatever was not yet removed stays. `attempts` (optional)
 // counts the removals that were started, successful or not: while it is 0
 // the pass has changed nothing on the volume.
-Why TreeRemoveHeld(const fat::Volume* v, char* path, u32 base_len, char* mirror, u32 mirror_len,
-                   TreeScreenFn screen = nullptr, void* screen_ctx = nullptr, u32* attempts = nullptr)
+Why TreeRemoveHeld(const fat::Volume* v, char* path, u32 base_len, TreeScreenFn screen = nullptr,
+                   void* screen_ctx = nullptr, u32* attempts = nullptr)
 {
     u32 len = base_len;
     for (u32 budget = kTreeRemoveBudget; budget != 0; --budget)
@@ -762,8 +782,6 @@ Why TreeRemoveHeld(const fat::Volume* v, char* path, u32 base_len, char* mirror,
             return Why::DirOpFailed; // unreadable folder: never treated as empty
         if (found == 0)
         {
-            if (mirror != nullptr && !TreeMirrorHas(v, path + base_len, mirror, mirror_len, true, 0))
-                return Why::SourceDeleteFailed;
             if (screen != nullptr && screen(path, nullptr, screen_ctx))
                 return Why::Blocked;
             if (attempts != nullptr)
@@ -784,8 +802,6 @@ Why TreeRemoveHeld(const fat::Volume* v, char* path, u32 base_len, char* mirror,
             return Why::PathTooLong;
         if ((e.attributes & 0x10) != 0)
             continue;
-        if (mirror != nullptr && !TreeMirrorHas(v, path + base_len, mirror, mirror_len, false, e.size_bytes))
-            return Why::SourceDeleteFailed;
         if (screen != nullptr && screen(path, nullptr, screen_ctx))
             return Why::Blocked;
         if (attempts != nullptr)
@@ -798,13 +814,31 @@ Why TreeRemoveHeld(const fat::Volume* v, char* path, u32 base_len, char* mirror,
     return Why::DirOpFailed;
 }
 
+// Does `path` spell /TRASH (any letter case, leading slashes)?
+bool IsTrashDirPath(const char* path)
+{
+    while (*path == '/')
+        ++path;
+    u32 i = 0;
+    for (; kTrashDir[i] != '\0'; ++i)
+    {
+        const char c = path[i];
+        if ((c >= 'a' && c <= 'z' ? static_cast<char>(c - 32) : c) != kTrashDir[i])
+            return false;
+    }
+    return path[i] == '\0';
+}
+
 // Resolve the folder (the listed incarnation when `expect` has an
 // identity; never the volume root), load both paths into `w` and refuse a
 // destination that exists or lies inside the source. The inside test
-// compares clusters, not names, so a short-name alias cannot slip past.
+// compares records, not names, so a short-name alias cannot slip past.
+// With `respell` the destination may be the folder itself under another
+// spelling of its name (letter case).
 Why TreeBeginHeld(const fat::Volume* v, TreeWork* w, const char* src_path, const fat::DirEntry* expect,
-                  const char* dst_path, bool refuse_trash, fat::DirEntry* root)
+                  const char* dst_path, bool refuse_trash, fat::DirEntry* root, bool respell = false)
 {
+    w->paged = false;
     w->has_dst = dst_path != nullptr;
     w->dst_len = 0;
     w->dst[0] = '\0';
@@ -819,7 +853,10 @@ Why TreeBeginHeld(const fat::Volume* v, TreeWork* w, const char* src_path, const
         return Why::IdentityMismatch;
     if (refuse_trash)
     {
+        // By name first: a failed lookup must not let the trash itself through.
         fat::DirEntry bin;
+        if (IsTrashDirPath(w->src))
+            return Why::Blocked;
         if (fat::Fat32LookupPath(v, kTrashDir, &bin) && bin.slot_pos == root->slot_pos)
             return Why::Blocked;
     }
@@ -833,13 +870,21 @@ Why TreeBeginHeld(const fat::Volume* v, TreeWork* w, const char* src_path, const
         fat::DirEntry up;
         const bool found = fat::Fat32LookupPath(v, w->dst, &up);
         w->dst[i] = '/';
-        if (found && up.slot_pos == root->slot_pos)
+        if (!found)
+            return Why::DirOpFailed; // missing, or unreadable: it could be the source
+        if (up.slot_pos == root->slot_pos)
             return Why::IntoItself;
     }
     fat::DirEntry probe;
-    if (fat::Fat32LookupPath(v, w->dst, &probe))
-        return probe.slot_pos == root->slot_pos ? Why::IntoItself : Why::Collision;
-    return Why::OkDir;
+    if (!fat::Fat32LookupPath(v, w->dst, &probe))
+        return Why::OkDir;
+    if (probe.slot_pos != root->slot_pos)
+        return Why::Collision;
+    const char* const leaf = LeafOf(w->dst);
+    u32 i = 0;
+    while (leaf[i] != '\0' && leaf[i] == root->name[i])
+        ++i;
+    return respell && leaf[i] != root->name[i] ? Why::OkDir : Why::IntoItself;
 }
 
 // Check the whole tree before anything is changed: the screen veto, the
@@ -910,7 +955,7 @@ Why TreeCopyHeld(const fat::Volume* v, TreeWork* w, u32 root_cluster, u32 expect
     // folder can stay on disk unlisted until the next refresh. No source
     // entry and no freed cluster is involved - revisit with a MoveResult
     // that makes Files list again without saying the copy is complete.
-    (void)TreeRemoveHeld(v, w->dst, dst_root, nullptr, 0);
+    (void)TreeRemoveHeld(v, w->dst, dst_root);
     w->dst[dst_root] = '\0';
     return why;
 }
@@ -1143,19 +1188,18 @@ MoveResult DirMove(const fat::Volume* v, const char* src_path, const fat::DirEnt
                    {
                        fat::DirEntry root;
                        u32 entries = 0;
-                       Why why = TreeBeginHeld(v, w, src_path, expect, dst_path, true, &root);
+                       Why why = TreeBeginHeld(v, w, src_path, expect, dst_path, true, &root, true);
+                       w->paged = true;
                        if (IsOk(why))
                            why = TreeScreenHeld(v, w, root.first_cluster, screen, screen_ctx, &entries);
-                       if (IsOk(why))
-                           why = TreeCopyHeld(v, w, root.first_cluster, entries);
                        if (!IsOk(why))
                            return why;
-                       // The copy verified file by file; the source goes entry by
-                       // entry, each only once its copy is found at the destination.
-                       // A stop here leaves the whole copy and a source that may
-                       // have lost entries: the caller must list both again.
-                       return IsOk(TreeRemoveHeld(v, w->src, w->src_len, w->dst, w->dst_len)) ? Why::OkStream
-                                                                                              : Why::RemoveIncomplete;
+                       if (fat::Fat32RenameDirAtPath(v, w->src, w->dst))
+                           return Why::OkRename;
+                       fat::DirEntry now;
+                       const bool both = fat::Fat32LookupPath(v, w->dst, &now) && now.slot_pos != root.slot_pos &&
+                                         now.first_cluster == root.first_cluster;
+                       return both ? Why::BothNames : Why::DirOpFailed;
                    });
 }
 
@@ -1179,7 +1223,7 @@ MoveResult DirRemoveTree(const fat::Volume* v, const char* path, const fat::DirE
                        // the screen, or its name unusable) changed nothing and
                        // keeps its own reason; any later stop is "part-way".
                        u32 attempts = 0;
-                       why = TreeRemoveHeld(v, w->src, w->src_len, nullptr, 0, screen, screen_ctx, &attempts);
+                       why = TreeRemoveHeld(v, w->src, w->src_len, screen, screen_ctx, &attempts);
                        if (IsOk(why))
                            return Why::OkDir;
                        return attempts == 0 ? why : Why::RemoveIncomplete;

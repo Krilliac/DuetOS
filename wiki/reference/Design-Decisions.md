@@ -19575,3 +19575,43 @@ Rejected:
 ### No flush elision in the block layer (2026-12-21, a-disk-dma)
 
 Skipping a device flush when nothing was written since the last one was measured first and dropped: in a boot, a login, 30 s idle, ten FAT32 shell operations and a shutdown, 0 of 218 NVMe flushes had no write before them (counted from QEMU's `-trace pci_nvme_io_cmd` log). FAT32's barriers already sit between writes. The bookkeeping would add a way to lose data and save nothing. Fewer barriers per operation (a FAT32 create issues 5 to 9) is where the time is. Revisit only if a workload shows redundant flushes, such as repeated `fsync` with no writes.
+
+### FAT32 clusters over 4 KiB are moved in scratch-sized pieces (2026-12-21, a-fat32)
+
+`Fat32Format` chose 8 to 32 KiB clusters above 8 GiB while the mount path refused a cluster larger than its 4 KiB scratch, so the installer erased such a disk and then failed. Volumes with clusters up to 64 KiB now mount. All cluster contents go through `NextClusterPiece` (`fat32_geometry.h`), whose result cannot exceed the staging buffer in use (the 4 KiB scratch, or a heap block of up to 64 KiB, see below); the three hand-written "whole cluster" copies in append, in-place write and offset write became one pair of helpers, `StoreRun` and `StoreInChain`. `Fat32Format` runs the mount path's geometry check before its first write.
+
+Rejected:
+- A 64 KiB scratch per volume: 1 MiB of static memory for 16 slots, and a one-byte update would read and write 64 KiB. The piece loop touches only the sectors involved.
+- Capping the formatter at 4 KiB clusters: hides the installer failure, but FAT32 media formatted elsewhere stay unreadable and the FAT grows to 16 MiB per 16 GiB.
+- Letting a directory grow to the 64-cluster search bound: past 2 MiB every walk fails (FAT limit), which would hide all of its entries.
+
+### FAT32 folders are renamed by moving one record; `..` settles a torn move (2026-12-21, a-fat32)
+
+Files used to rename a folder by copying the tree and deleting the original. `Fat32RenameDirAtPath` plants the new record, rewrites `..` if the parent changed, then retires the old record, with a flush after each step. After a power cut with both records on disk, the mount scan keeps the record in the directory that `..` names.
+
+Rejected:
+- Rewriting `..` last: a cut before it leaves one record and a wrong `..`, a damaged volume that no duplicate scan would notice.
+- Retiring the old record first: a cut leaves neither name.
+- Letting `Fat32RenameAtPath` take folders: the Linux and Win32 rename calls use it and check only two paths, so a program could prepare a tree and move it over protected paths. They stay refused until they check every entry.
+- Carrying on after the device failed both the move and its undo: two records own one folder, and deleting either empties the other. The volume turns read-only until it is mounted again.
+
+### FAT32 file data is staged in a heap block of up to 64 KiB (2026-12-21, a-fat32)
+
+Reads used one disk command per 4 KiB. Clusters that are adjacent on disk are now read with one command of up to 64 KiB, through a heap block that lives as long as the call (`StagingBuffer`), with the 4 KiB volume scratch as the fallback when the heap is full. The FAT cache holds a 4 KiB window instead of one sector.
+
+FAT32 does not know the disk's own command limit: each block driver splits a request that is too long for one command. NVMe drives may allow less than 64 KiB (MDTS), so `NvmeDoIo` must split there instead of refusing.
+
+Rejected:
+- Reading straight into the caller's buffer: saves one memory copy, but a stack or vmap buffer is bounced by the block layer anyway, and an odd address would go to AHCI, whose data address must be even.
+- A permanent 64 KiB buffer per volume: 1 MiB of static memory for 16 slots, almost always idle.
+- Commands over 64 KiB: that is the block layer's bounce size and what the NVMe driver stages in one command; the gain beyond it is small.
+
+### FAT32 growth writes data into free clusters before it marks them (2026-12-21, a-fat32)
+
+An append marked, zeroed, linked and filled each new cluster on its own, about 11 commands per cluster. `Fat32BuildChain` now takes free clusters in runs, writes the data first, then all marks and links per FAT sector, and only then does the caller flush, link the chain to the file, flush and store the size. The two invariants (I1, I2) are unchanged.
+
+Rejected:
+- Marks before data (the old order): a failed data write then has marks to take back. Under the volume lock nobody else can take a free cluster, so data first is safe, and a power cut leaves only bytes in free clusters.
+- Linking the tail in the same write as the new marks: one flush less, but when the marks span FAT sectors a power cut can keep the link and lose a mark, and the file then leads to a free cluster that another file may get.
+- Skipping the flush when only the first new cluster shares the tail's FAT sector: the same fault, for the clusters behind the first.
+- Zeroing every new cluster before the data: doubles the writes; only the part of the last cluster behind the data can show old contents.

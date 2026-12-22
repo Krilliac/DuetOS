@@ -266,13 +266,6 @@ bool ReadSector(u32 handle, u64 lba)
 {
     return drivers::storage::BlockDeviceRead(handle, lba, 1, g_scratch) == 0;
 }
-bool ReadCluster(const Volume& v, u32 cluster)
-{
-    if (cluster < 2)
-        return false;
-    const u64 lba = static_cast<u64>(v.data_start_sector) + static_cast<u64>(cluster - 2) * v.sectors_per_cluster;
-    return drivers::storage::BlockDeviceRead(v.block_handle, lba, v.sectors_per_cluster, g_scratch) == 0;
-}
 void Fat32InvalidateFatCache()
 {
     Fat32InvalidateClusterCursorCache();

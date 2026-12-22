@@ -150,8 +150,8 @@ bool CheckExistingDocOwner(const char* path, const char* expected_user);
 ///   3. Write and verify `tmp` before touching `dst`.
 ///   4. Move `dst` -> `.BAK`, rename `tmp` -> `dst`, rolling `.BAK` -> `dst`
 ///      back on failure, and delete `.BAK` only once `dst` is confirmed live.
-///      For documents larger than FAT32's 64 KiB rename bounce buffer, falls
-///      back to `Fat32ReplaceAtPathPreservingOld`.
+///      Documents over 64 KiB go through
+///      `Fat32ReplaceAtPathPreservingOld` instead.
 /// False (with a serial note) on any failure.
 bool FatWriteAtomic(const char* tmp, const char* dst, const char* data, u32 len);
 

@@ -60,7 +60,9 @@ std::map<duetos::u64, std::vector<duetos::u8>> g_sectors;
 bool g_fail_armed = false;
 duetos::u64 g_fail_lba = ~duetos::u64{0};
 bool g_disarm_on_fat_write = false;
-bool g_fail_once = false; // disarm after the first failed read (a transient error)
+// Disarm after the first failed read of the sector alone (a transient error).
+// The driver reads a FAT window first and falls back to the one sector it needs.
+bool g_fail_once = false;
 duetos::u64 g_fat_lo = 0;
 duetos::u64 g_fat_hi = 0;
 duetos::u32 g_failed_reads = 0;
@@ -113,7 +115,7 @@ i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
     if (g_fail_armed && g_fail_lba >= lba && g_fail_lba - lba < count)
     {
         ++g_failed_reads;
-        if (g_fail_once)
+        if (g_fail_once && count == 1u)
             g_fail_armed = false;
         return -1;
     }
@@ -864,8 +866,8 @@ void TestReleaseChainLeaksPastAFailedLink()
     REQUIRE(v != nullptr);
     ArmOnce(FatSector(kFileT + 1)); // FAT[9600]; FAT[9599] (sector 74) reads fine
     const bool deleted = Fat32DeleteAtPath(v, "/T.BIN");
+    EXPECT_FALSE(g_fail_armed); // the fault hit
     Disarm();
-    EXPECT_EQ(g_failed_reads, 1u);
     EXPECT_TRUE(deleted);
     EXPECT_EQ(GetFat(kFileT), 0u);
     EXPECT_EQ(GetFat(kFileT + 1), kFileT + 2);
@@ -888,8 +890,8 @@ void TestRollbackFreeLeaksPastAFailedLink()
         internal::Fat32VolumeGuard guard(v);
         freed = internal_write::FreeClusterChain(*v, kRollback);
     }
+    EXPECT_FALSE(g_fail_armed); // the fault hit
     Disarm();
-    EXPECT_EQ(g_failed_reads, 1u);
     EXPECT_FALSE(freed);
     EXPECT_EQ(GetFat(kRollback), 0u);
     EXPECT_EQ(GetFat(kRollback + 1), kRollback + 2);
