@@ -143,7 +143,8 @@ bool AhciHandlePortDetach(u32 port_idx);
 bool AhciReattachPort(u32 port_idx);
 
 /// Live hotplug poll: detaches vanished ports and re-attaches detached or
-/// newly-plugged SATA ports whose link has come back up. Safe no-op during
+/// newly-plugged SATA ports whose link has come back up. Spins up offline ports
+/// that a reset or a power loss left without PxCMD.SUD/POD. Safe no-op during
 /// S3 suspend or before `AhciInit`.
 void AhciHotplugPoll();
 

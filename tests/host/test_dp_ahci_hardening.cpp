@@ -445,6 +445,7 @@ bool AhciDmaReachable(const Port&, mm::PhysAddr, u64)
     return true;
 }
 void SpinUpPortIfNeeded(volatile u8*, u32) {}
+void SpinUpOfflinePort(volatile u8*) {}
 const char* SignatureName(u32)
 {
     return "other";

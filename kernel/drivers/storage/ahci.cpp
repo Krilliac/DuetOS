@@ -745,6 +745,23 @@ void SpinUpPortIfNeeded(volatile u8* port, u32 hba_cap)
     }
 }
 
+// Hotplug-poll half of the spin-up: an HBA reset and a power loss clear
+// PxCMD.SUD on an HBA with staggered spin-up and PxCMD.POD on a port with cold
+// presence detection (AHCI 1.3.1 sec 10.4.3), and without them no drive ever
+// raises the link the poll looks for. Both bits read 1 everywhere else. Does not
+// wait: the link comes up by a later poll. The port must be offline; the bits
+// may only change while PxCMD.ST is clear (sec 5.3.2.3).
+void SpinUpOfflinePort(volatile u8* port)
+{
+    constexpr u32 kSpunUp = kCmdSud | kCmdPod;
+    const u32 cmd = Reg(port, kPortRegCmd);
+    if (cmd == kMmioGone || (cmd & kCmdSt) != 0u || (cmd & kSpunUp) == kSpunUp)
+    {
+        return;
+    }
+    Reg(port, kPortRegCmd) = (cmd & ~kCmdIccMask) | kCmdIccActive | kSpunUp;
+}
+
 // PxCLB/PxFB must be programmed and PxCMD.CR/FR clear. FRE goes on before the
 // wait: after a reset PxTFD reads busy until the drive's first register FIS
 // arrives, and QEMU's HBA takes no FIS while FRE is off. On failure FRE stays
@@ -2007,6 +2024,8 @@ bool EnableBusMasterUnlessStuck(u32 ctrl_idx)
 // offline and idle. False if GHC.HR does not clear within the 1 s the spec
 // allows: then nothing is known about the engines. Polls MMIO for up to 1 s.
 // PxSIG reads all ones afterwards, until StartSataPort receives the signature.
+// The links are down, and with staggered spin-up they stay down until the caller
+// spins the ports up (BringUpPort, SpinUpOfflinePort).
 bool ResetHba(CachedCtrl& cc)
 {
     volatile u8* hba = cc.mmio;
@@ -3115,8 +3134,8 @@ bool ReattachPortLocked(Port& p)
 }
 
 // Hotplug-poll half of StopStuckHbaDma: the HBA lost its bus mastering to an
-// engine that no port reset stops, so reset the HBA. The poll then reattaches
-// the ports as it does any offline port with a link. Every port is detached
+// engine that no port reset stops, so reset the HBA. The poll then spins up and
+// reattaches the ports as it does any offline port. Every port is detached
 // first; a busy port lock means a command is still running out its budget, and
 // the next poll tries again. The caller holds the lifecycle lock, so no port can
 // come online in between. An HBA that does not finish the reset costs the 1 s
@@ -3276,6 +3295,10 @@ void AhciHotplugPoll()
             if (!port_guard.Acquired() || p.regs == nullptr)
                 continue;
             const bool was_online = __atomic_load_n(&p.online, __ATOMIC_ACQUIRE);
+            if (!was_online)
+            {
+                SpinUpOfflinePort(p.regs);
+            }
             const u32 ssts = Reg(p.regs, kPortRegSsts);
             const u32 serr = (ssts == kMmioGone) ? kMmioGone : Reg(p.regs, kPortRegSerr);
             const u32 in_flight = (ssts == kMmioGone) ? 0u : (Reg(p.regs, kPortRegCi) | Reg(p.regs, kPortRegSact));
@@ -3334,6 +3357,7 @@ void AhciHotplugPoll()
             if (tracked)
                 continue;
             volatile u8* port_regs = g_ctrls[c].mmio + kHbaPortsBase + static_cast<u64>(pi_idx) * kHbaPortStride;
+            SpinUpOfflinePort(port_regs);
             const u32 ssts = Reg(port_regs, kPortRegSsts);
             if (SignatureWorthWaiting(c, pi_idx, ssts, Reg(port_regs, kPortRegSig)))
                 (void)BringUpPort(g_ctrls[c].mmio, pi_idx, c);

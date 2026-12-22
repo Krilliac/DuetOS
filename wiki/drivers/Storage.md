@@ -179,12 +179,13 @@ needed for "files survive a power cut" — that bar is cleared.
   memory, so a command whose engine will not halt (PxCMD.CR stays set
   after a COMRESET) must not outlive the request. `StopStuckHbaDma`
   clears PCI bus mastering before `IssueSlot0` returns and takes the
-  HBA's other ports offline. The next hotplug poll (heartbeat) resets the
-  HBA (GHC.HR, `RecoverCutHba`), turns bus mastering back on and
-  reattaches every drive. Requests to all drives of that HBA fail in
-  between. If a sibling's command is still running, the reset waits for it
-  (30 s at most); if the HBA does not finish the reset, DMA stays off and
-  its drives stay offline.
+  HBA's other ports offline. The next hotplug poll (heartbeat, every 5 s)
+  resets the HBA (GHC.HR, `RecoverCutHba`), turns bus mastering back on and
+  spins the ports up. Each drive is reattached by the first poll that sees
+  its link, so a link that still trains after the reset costs one more poll.
+  Requests to all drives of that HBA fail in between. If a sibling's command
+  is still running, the reset waits for it (30 s at most); if the HBA does
+  not finish the reset, DMA stays off and its drives stay offline.
 - **Stuck on driver memory.** IDENTIFY, flush, standby and TRIM name only
   the port's scratch page, which is kept while the engine is stuck. They
   cost that one drive, never its siblings, at boot or later. No HBA reset
@@ -192,6 +193,12 @@ needed for "files survive a power cut" — that bar is cleared.
   practice until a reboot.
 - **Known limit.** A drive that wedges its engine on every read costs its
   HBA a reset each time; nothing locks it out.
+- **Spin-up after a reset.** GHC.HR and an S3 power loss clear PxCMD.SUD on an
+  HBA with staggered spin-up (CAP.SSS) and PxCMD.POD on a port with cold
+  presence detection (AHCI 1.3.1 sec 10.4.3). The link then stays down until
+  software sets them. The hotplug poll does so for every offline or empty
+  implemented port (`SpinUpOfflinePort`) before it looks at the link. Proven on
+  the model HBA only: QEMU's HBA reports no staggered spin-up.
 - **Signature after a reset.** GHC.HR, a COMRESET and an S3 power loss leave
   PxSIG at all ones and PxTFD busy until the drive's first register FIS.
   QEMU's HBA takes that FIS only with PxFB set and PxCMD.FRE on, so

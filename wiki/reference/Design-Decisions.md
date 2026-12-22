@@ -18971,6 +18971,7 @@ Rejected:
 - Polling before the sleep: the wait no longer loses wake-ups, and no measurement showed a gain that would pay for the CPU time.
 - Trusting `ctrl.faulted` after a failed direct transfer: another thread's `QuiesceController` sets it before the reset has taken effect.
 - Resetting the AHCI HBA from the failing request itself: that needs every port's lock, and a sibling may hold its own for 30 s. The poll only try-locks and comes back.
+- Spinning the ports up (PxCMD.SUD/POD) only right after that HBA reset: S3 clears the same bits, also on ports that were offline or empty when the machine went to sleep. The hotplug poll sets them on every offline port, without waiting for the link.
 - Quarantining the caller's pages when DMA cannot be stopped: the driver does not own them, and the block layer has no way to take them away from the caller.
 
 ### xHCI bulk chains end at the Link TRB (2026-12-21, a-disk-dma)
