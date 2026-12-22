@@ -5918,17 +5918,9 @@ constexpr u64 kLinuxFdKFileRights =
 // ServiceEndpointIngress / ObjectTransferExport cannot outlive `owner`.
 constexpr u64 kLinuxFdOwnerBoundKFileRights = ::duetos::ipc::kHandleRightDuplicate | ::duetos::ipc::kHandleRightDestroy;
 
-bool LinuxFdKFileIsOwnerBound(const ::duetos::ipc::KObject* obj)
-{
-    if (obj == nullptr || obj->type != ::duetos::ipc::KObjectType::File)
-        return false;
-    const auto* kf = reinterpret_cast<const ::duetos::ipc::KFile*>(obj);
-    return kf->owner != nullptr || kf->kind == ::duetos::ipc::KFileKind::DirSnapshot;
-}
-
 u64 LinuxFdRightsForKFile(const ::duetos::ipc::KObject* obj)
 {
-    return LinuxFdKFileIsOwnerBound(obj) ? kLinuxFdOwnerBoundKFileRights : kLinuxFdKFileRights;
+    return ::duetos::ipc::KFileIsOwnerBound(obj) ? kLinuxFdOwnerBoundKFileRights : kLinuxFdKFileRights;
 }
 
 bool LinuxFdKFileAllowedInProcess(const ::duetos::ipc::KObject* obj, const Process* destination)

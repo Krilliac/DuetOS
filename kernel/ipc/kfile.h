@@ -215,6 +215,18 @@ struct KFile
 /// non-pidfd, or structurally invalid KFile.
 ::duetos::core::Process* KFileAcquirePidfdTarget(const KFile* f);
 
+/// True for a file whose backing storage belongs to one Process (a directory
+/// snapshot, or any KFile with an owner). Another process cannot use such a
+/// file, so no path may hand it over or store it beyond its owner's own table.
+/// The caller holds a reference on `obj`.
+inline bool KFileIsOwnerBound(const KObject* obj)
+{
+    if (obj == nullptr || obj->type != KObjectType::File)
+        return false;
+    const auto* f = reinterpret_cast<const KFile*>(obj);
+    return f->owner != nullptr || f->kind == KFileKind::DirSnapshot;
+}
+
 /// Read accessors — diagnostic only.
 u64 KFilePosition(const KFile* f);
 u32 KFileFlagsRead(const KFile* f);

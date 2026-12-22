@@ -836,6 +836,14 @@ static i64 SendMsgSocket(core::Process* p, u32 idx, u64 user_msg, u64 flags, boo
                     return kEBADF;
                 }
                 ++scm_count;
+                // A directory's snapshot belongs to this process; the receiver
+                // could never use it. Refuse before anything is sent.
+                if (::duetos::ipc::KFileIsOwnerBound(scm_transfers[i].kfile_ref))
+                {
+                    for (u32 j = 0; j < scm_count; ++j)
+                        core::LinuxFdTransferRelease(&scm_transfers[j]);
+                    return kEINVAL;
+                }
             }
             if (mh.msg_name != 0 && mh.msg_namelen > 0)
             {
