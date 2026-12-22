@@ -98,6 +98,12 @@ i64 PipeWrite(u32 idx, u64 user_src, u64 len);
 i64 PipeReadKernel(u32 idx, u8* dst, u64 len);
 i64 PipeWriteKernel(u32 idx, const u8* src, u64 len);
 
+/// PipeReadKernel that waits at most about `ticks` scheduler ticks for the
+/// first byte and returns `kPipeErrWouldBlock` when none came. For a reader
+/// that has something else to check now and then. Data, EOF and cancellation
+/// end the wait at once.
+i64 PipeReadKernelTimeout(u32 idx, u8* dst, u64 len, u64 ticks);
+
 /// Non-blocking twins of the four calls above. Identical results, except that
 /// where the blocking call would park (read: ring empty with writers left;
 /// write: ring full with readers left) they return `kPipeErrWouldBlock`. EOF

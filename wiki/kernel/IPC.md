@@ -206,7 +206,9 @@ same kernel object.
   `PipeTryWrite` / `PipeTryReadKernel` / `PipeTryWriteKernel` /
   `PipeTrySpliceFromPipe` / `PipeTryTeeFromPipe` return
   `kPipeErrWouldBlock` (-EAGAIN) exactly where the blocking twin would park;
-  EOF and EPIPE still win. Linux O_NONBLOCK `read`/`write`/`sendfile`,
+  EOF and EPIPE still win. `PipeReadKernelTimeout` returns it when no byte came
+  within its tick limit; the kernel shell reads a child's output with it, so
+  that it can look for Ctrl+C in between. Linux O_NONBLOCK `read`/`write`/`sendfile`,
   `splice`/`tee`/`vmsplice` with `SPLICE_F_NONBLOCK`, and non-blocking
   loopback stream sockets use them. `PipeReadReady` / `PipeWriteReady` are
   advisory poll/epoll snapshots only: probing them and then calling a
