@@ -1143,17 +1143,6 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   queue), signalling the `SetEventNotification` handle, the action-map family
   (`BuildActionMap`/`SetActionMap`/`EnumDevicesBySemantics`/`ConfigureDevices`),
   `.ffe` effect files and device images (all honest `DIERR_UNSUPPORTED` stubs).
-- **Content-diff frame elision smoke is stale.** `tools/test/gfx-frames-clean-smoke.sh`
-  (idle virtio-gpu desktop under OVMF; `frames_composed` and `frames_clean`
-  must both climb) fails on main: the COM1 shell answers its `gfx` with
-  `DENIED: GFX REQUIRES ADMIN` (the smoke never logs in as admin; seen on a
-  local KVM debug boot). Past that, the desktop wallpaper animates by default
-  (History 6.20), so an idle recompose repaints a dirty rect and is likely
-  counted as partial, not clean (not yet measured). Fix: a read-only counter
-  path the smoke can read without admin (or an admin login in the smoke),
-  boot the smoke with `motion=off`, then a CI job. Until then the
-  smoke is the one `PENDING_FIX` entry in `tools/test/test-tool-test-wiring.py`;
-  the change that wires it deletes that entry. PROOF: the smoke passes in CI.
 
 ### Tier 3 — hardware needed to be a daily driver
 

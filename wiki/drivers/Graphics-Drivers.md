@@ -485,6 +485,14 @@ phase change) produces an empty diff — the blit and the
 virtio-gpu round-trip are both skipped, and the snapshot already
 mirrors the screen.
 
+The ui-ticker composes only when something changed, and lifting the
+pointer around its compose leaves a forced rect, so its own frames are
+rarely `clean`. To check the elision, `gfx recompose [N]` composes the
+unchanged desktop N times under one lock hold: all but the first should be
+`clean`. The default theme's live CPU / FPS / task readouts change while a
+slow (TCG) burst runs, so `tools/test/gfx-frames-clean-smoke.sh` boots
+`theme=classic`, which has none.
+
 The decision is **content-derived**, so it cannot freeze: a
 paint path can never "forget" to mark itself dirty, because a
 pixel that genuinely changed is found by the compare and one that
@@ -539,11 +547,13 @@ a pending rect there names the old geometry.
 counters that the `gfx` shell command surfaces:
 
 - `frames_composed` / `frames_presented` — totals.
+- `ui_ticker_passes` — 1 Hz ui-ticker passes, composed or not; the sign
+  that the ticker still runs on a desktop where nothing changes.
 - `frames_clean` — present passes that skipped the flush because
   the compositor wrote nothing **or** the content-diff found the
-  recompose pixel-identical to the presented frame. On an idle
-  desktop this climbs ~once/second — the runtime signal that the
-  flicker-elision is working.
+  recompose pixel-identical to the presented frame. An idle desktop
+  need not climb it: the ui-ticker composes only on a change (see
+  "Content-diff frame elision").
 - `frames_full` / `frames_partial` — split by ≥95% surface
   coverage. Heavy chrome frames (full window redraw) land in
   "full"; cursor / clock / hover frames in "partial". The split

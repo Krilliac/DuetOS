@@ -416,7 +416,8 @@ All write-side FAT operations are admin-gated.
 | `fstrim` | Issue TRIM / discard across mounted block volumes (admin) |
 | `fbdump [scaled]` | Dump 32-bpp framebuffer as base64 PPM over serial in bounded 1020-px strips (admin; ^C aborts) |
 | `gfx` | Graphics-stack overview (ICD counters + display info + render stats) |
-| `gfx stats` | Read-only frame counters (`frames composed`, `frames presented`, clean/partial/full); ungated, so a COM1 line can read them. Used by `tools/test/gfx-frames-clean-smoke.sh` |
+| `gfx stats` | Read-only frame counters (`frames composed`, `frames presented`, clean/partial/full) and `ui-ticker passes`; ungated, so a COM1 line can read them. Used by `tools/test/gfx-frames-clean-smoke.sh` |
+| `gfx recompose [N]` | Compose the unchanged desktop N times (1..16, default 1) and print what those composes counted, then the `gfx stats` block; ungated like `gfx stats`, refused while the login screen is up |
 | `gfx reset` | Reset render-stats counters (frames composed/presented, dirty pixels) |
 | `vbe [W H [B]]` | Query / set Bochs VBE display mode |
 | `dpms [on\|standby\|suspend\|off]` | Query / set VESA monitor power state |
