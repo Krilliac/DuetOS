@@ -5,8 +5,9 @@
 /*
  * DuetOS - scheduler load decisions, as pure functions.
  *
- * When a CPU runs its balance pass, which idle CPU a woken task goes to, and
- * whether a timer tick has to enter the scheduler. No kernel state, no locks, no libc:
+ * When a CPU runs its balance pass, which idle CPU a woken task goes to, whether
+ * a yielding task stays where it is, and whether a timer tick has to enter the
+ * scheduler. No kernel state, no locks, no libc:
  * sched.cpp feeds these from per-CPU data and tests/host/test_sched_load_policy.cpp
  * drives them with tables.
  */
@@ -92,6 +93,17 @@ constexpr u32 PickIdleCpu(const WakePlacement& w)
         }
     }
     return kNoIdleCpu;
+}
+
+/// True when a task that gives up the CPU by yielding is queued on that same CPU
+/// again, without a look for an idle one. Its CPU still counts as busy at that
+/// point, so the look would send a lone yielding task to another CPU on every
+/// yield, where it runs at once: polling loops would spin instead of resting.
+/// A CPU parking for S3 keeps nothing, and neither does one the task may no
+/// longer use.
+constexpr bool YieldStaysOnCpu(bool is_yield, bool cpu_parking, bool cpu_allowed)
+{
+    return is_yield && !cpu_parking && cpu_allowed;
 }
 
 /// Ticks after which a tick enters the scheduler whatever the state says. It

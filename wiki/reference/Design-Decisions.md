@@ -18965,10 +18965,12 @@ Rejected:
 
 - **Balancer on every CPU:** `BalanceOnTick` runs from both tick paths and compares balance period numbers, because an AP samples the boot CPU's tick count and may see a value twice or miss one.
 - **Wakes go to an idle CPU, in any cluster:** `load::PickIdleCpu` prefers the last CPU, then the nearest idle one. A CPU counts as idle by what it runs, not by its queue length.
+- **A yielding task stays on its CPU:** only wakes and preempted tasks look for an idle CPU (`load::YieldStaysOnCpu`).
 - **A tick enters the scheduler only when that could change something:** `load::TickWantsPass`, with a safety pass every 10 ticks.
 
 Rejected:
 - Testing for one exact tick (`(now + cpu_id) % period == 0`) on the APs: with a doubled or skipped sample it runs twice or never.
 - Keeping wakes inside the cluster when another cluster has an idle CPU: that CPU steals the task at its next tick anyway, after letting it wait.
 - Skipping the idle task on `SchedYield` too: polling loops built on it would spin at full speed, and their retry counts would run out far sooner.
+- Placing a yielding task like a woken one: its own CPU still counts as busy, so a lone polling task hopped to another idle CPU on every yield, about 14000 times a second instead of 340.
 - Dropping the safety pass: a lost reschedule request would then stall a task until some unrelated interrupt.

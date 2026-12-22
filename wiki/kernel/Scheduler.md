@@ -95,7 +95,16 @@ MLFQ demotion, SCHED_RR expiry, the RT budget and the CPU-time budget
 request their own pass. A pass that finds nothing queued keeps the
 current task instead of switching to the idle task and back. `SchedYield`
 still lets the idle task in, because kernel code that polls with it
-relies on the CPU resting between two looks.
+relies on the CPU resting between two looks. A yielding task is queued on
+the CPU it runs on (`load::YieldStaysOnCpu`), without the idle-CPU search
+of a wake. It goes on when that CPU next enters the scheduler or when
+another idle CPU steals it, mostly at a tick. A lone polling task on four
+CPUs so gets 300 to 500 looks per second, and often changes CPU by such a
+steal.
+
+`IdleMain` is also what drains a CPU's RCU callbacks, so a CPU that one
+task keeps for itself does not drain them. See the limits in
+[Synchronization](Synchronization.md#known-limits--gaps).
 
 The soft-lockup detector counts ticks on which it sees the same task. A
 task alone on a CPU is seen on every tick without being stuck, so the
@@ -381,11 +390,14 @@ verifies the balancer decision function — same-cluster scoping, margin
 threshold, UP short-circuit. `sched-apbalance-selftest` runs real tasks
 on two APs: every CPU must run a periodic pass and consume a forced one,
 and a busy AP must pull a task from a busier peer.
-`sched-wakeidle-selftest` wakes a task from a busy CPU 20 times; of the
-wakes that had an idle CPU to go to, 9 in 10 must take it. It SKIPs below
-3 CPUs, or when no CPU was idle at any wake.
+`sched-wakeidle-selftest` wakes a task from a busy CPU up to 60 times; of the
+wakes that had an idle CPU to go to, all but one in ten (at least one)
+must take it. It SKIPs below 3 CPUs, or when fewer than 5 wakes had an
+idle CPU.
 `sched-tickpass-selftest` pins one hog to a CPU and expects almost no
-tick passes, then adds a second and expects an even split. The pure decisions
+tick passes, then adds a second and expects an even split.
+`sched-yieldrest-selftest` lets one unpinned task poll with `SchedYield`
+on an idle machine and bounds how often it runs. The pure decisions
 are tabled in `tests/host/test_sched_load_policy.cpp`. `smt-placement-selftest` verifies the
 `EffectiveLoad` sibling penalty, that `PickClusterPlacement` prefers a
 fully-idle physical core over an SMT sibling of a busy core, the

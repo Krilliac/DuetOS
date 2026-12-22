@@ -1022,7 +1022,7 @@ void SchedWakeIdleSelfTest();
 void SchedTickPassSelfTest();
 
 /// Boot self-test: a task that polls with SchedYield on an idle machine rests
-/// between two looks, and does not hop to another idle CPU on every yield.
+/// between two looks instead of hopping to another idle CPU and running on.
 /// Same context and verdict rules; `[sched-yieldrest-selftest]`, SKIPs below
 /// 3 CPUs.
 void SchedYieldRestSelfTest();

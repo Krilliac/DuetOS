@@ -5102,8 +5102,8 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
     // Nothing else is queued here and the current task may go on: keep it. The
     // pop below would hand back this CPU's idle task, and a task alone on a CPU
     // would then lose every other tick to it. A yield does let the idle task
-    // in: callers that poll with SchedYield count on the CPU resting between
-    // two looks.
+    // in, and the requeue below keeps the yielding task on this CPU: callers
+    // that poll with SchedYield count on a rest between two looks.
     if (next == nullptr && !is_yield && !is_s3_ap_parking && park_self != nullptr && park_self->runq_normal_len == 0)
     {
         Task* cur = Current();
@@ -5338,7 +5338,16 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
                                               TaskRtOrderKey(prev, park_self) > 0u && !prev->linux_rt_rr_expired &&
                                               TaskPreemptsRunning(next, prev, park_self));
             prev->linux_rt_rr_expired = false;
-            RunqueueOrSuspendPush(prev, prefer_head_requeue);
+            if (prev->suspend_count == 0 && prev->fork_quiesce_count == 0 && park_self != nullptr &&
+                load::YieldStaysOnCpu(is_yield, is_s3_ap_parking, TaskAllowedOn(prev, park_self->cpu_id)))
+            {
+                prev->state = TaskState::Ready;
+                RunqueuePushOn(park_self, prev, /*preserve_wait_age=*/false, prefer_head_requeue);
+            }
+            else
+            {
+                RunqueueOrSuspendPush(prev, prefer_head_requeue);
+            }
         }
     }
     // Dead tasks are NOT re-enqueued; their Task struct + stack live on

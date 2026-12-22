@@ -234,12 +234,23 @@ void TestRunsAloneByChoice()
     EXPECT_EQ(LongestStreak(1000, true, true), 1000u);
 }
 
+void TestYieldStaysOnCpu()
+{
+    EXPECT_TRUE(load::YieldStaysOnCpu(true, false, true));
+    // A preempted task is placed like a woken one: an idle CPU may take it.
+    EXPECT_FALSE(load::YieldStaysOnCpu(false, false, true));
+    // Queued on a parking CPU, or one it may not use, it would never run.
+    EXPECT_FALSE(load::YieldStaysOnCpu(true, true, true));
+    EXPECT_FALSE(load::YieldStaysOnCpu(true, false, false));
+}
+
 } // namespace
 
 int main()
 {
     TestBalanceCadence();
     TestPickIdleCpu();
+    TestYieldStaysOnCpu();
     TestTickWantsPass();
     TestRunsAloneByChoice();
     return duetos_host_test::finish_main("sched_load_policy");
