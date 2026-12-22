@@ -453,7 +453,7 @@ bool ControlInActualForDevice(DeviceState* dev, u8 bmRequestType, u8 bRequest, u
 }
 
 bool ControlOutForDevice(DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, const void* buf,
-                         u16 len)
+                         u16 len, u32* out_code = nullptr)
 {
     if ((bmRequestType & 0x80) != 0 || len > mm::kPageSize)
     {
@@ -482,7 +482,7 @@ bool ControlOutForDevice(DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wV
     {
         return false;
     }
-    return ControlOutWithData(rt, dev, bmRequestType, bRequest, wValue, wIndex, buf, len, "user-control-OUT");
+    return ControlOutWithData(rt, dev, bmRequestType, bRequest, wValue, wIndex, buf, len, "user-control-OUT", out_code);
 }
 
 bool ConfigureBulkEndpointForDevice(DeviceState* dev, u8 ep_addr, u16 max_packet)
@@ -1428,9 +1428,11 @@ bool InterruptOutPollPinned(DeviceState* dev, u8 ep_addr, u64 trb_phys, u32* out
     return false;
 }
 
-bool SendHidOutputReportPinned(DeviceState* dev, u64 device_token, u32 expected_gen, u8 iface_num, u8 int_out_ep,
-                               u8 report_id, const u8* data, u32 len)
+bool SendHidOutputReportPinned(DeviceState* dev, u32 expected_gen, u8 iface_num, u8 int_out_ep, u8 report_id,
+                               const u8* data, u32 len, u32* out_code = nullptr)
 {
+    if (out_code != nullptr)
+        *out_code = 0;
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
         return false;
     if (expected_gen != 0 && AtomicLoadAcquireU32(&dev->device_gen) != expected_gen)
@@ -1512,15 +1514,10 @@ bool SendHidOutputReportPinned(DeviceState* dev, u64 device_token, u32 expected_
         return false;
 
     // No interrupt-OUT endpoint (or latched off): HID class SET_REPORT(Output)
-    // on EP0 via exact device_token so multi-controller equal-slot setups stay
-    // isolated.
-    const bool ok =
-        device_token != 0u
-            ? XhciControlOutByToken(device_token, kHidReqTypeSetReport, kHidReqSetReport,
-                                    u16(u16(u16(kHidReportTypeOutput) << 8) | u16(report_id)), u16(iface_num), data,
-                                    u16(len))
-            : XhciControlOut(dev->slot_id, kHidReqTypeSetReport, kHidReqSetReport,
-                             u16(u16(u16(kHidReportTypeOutput) << 8) | u16(report_id)), u16(iface_num), data, u16(len));
+    // on EP0 of the pinned device.
+    const bool ok = ControlOutForDevice(dev, kHidReqTypeSetReport, kHidReqSetReport,
+                                        u16(u16(u16(kHidReportTypeOutput) << 8) | u16(report_id)), u16(iface_num), data,
+                                        u16(len), out_code);
     if (g_hid_recover_fn != nullptr)
         g_hid_recover_fn(rt);
     return ok;
@@ -1570,8 +1567,10 @@ namespace internal
 {
 
 bool XhciSendHidOutputReportByToken(u64 device_token, u8 iface_num, u8 int_out_ep, u8 report_id, const u8* data,
-                                    u32 len)
+                                    u32 len, u32* out_code)
 {
+    if (out_code != nullptr)
+        *out_code = 0;
     if (device_token == 0u || data == nullptr || len == 0 || len > kXhciMaxHidOutputReportBytes)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "SendHidOutputReportByToken: bad args, len",
@@ -1579,8 +1578,8 @@ bool XhciSendHidOutputReportByToken(u64 device_token, u8 iface_num, u8 int_out_e
         return false;
     }
     DeviceOpScope pin(DeviceOpAcquireByToken(device_token));
-    return SendHidOutputReportPinned(pin.Get(), device_token, static_cast<u32>(device_token & 0xFFFFFFFFu), iface_num,
-                                     int_out_ep, report_id, data, len);
+    return SendHidOutputReportPinned(pin.Get(), static_cast<u32>(device_token & 0xFFFFFFFFu), iface_num, int_out_ep,
+                                     report_id, data, len, out_code);
 }
 
 bool XhciSendHidOutputReportChecked(u8 slot_id, u32 expected_gen, u8 iface_num, u8 int_out_ep, u8 report_id,
@@ -1598,8 +1597,7 @@ bool XhciSendHidOutputReportChecked(u8 slot_id, u32 expected_gen, u8 iface_num, 
     DeviceState* dev = pin.Get();
     if (dev == nullptr)
         return false;
-    const u64 tok = XhciMakeDeviceToken(static_cast<u32>(dev - g_devices), AtomicLoadAcquireU32(&dev->device_gen));
-    return SendHidOutputReportPinned(dev, tok, expected_gen, iface_num, int_out_ep, report_id, data, len);
+    return SendHidOutputReportPinned(dev, expected_gen, iface_num, int_out_ep, report_id, data, len);
 }
 
 } // namespace internal
@@ -1653,6 +1651,35 @@ u32 IssueEpRecoverCmd(void* raw, eprecover::Cmd cmd)
         return eprecover::kCmdNoCompletion;
     return (status >> 24) & 0xFFu;
 }
+
+} // namespace
+
+namespace internal
+{
+
+bool RecoverControlEndpoint(Runtime& rt, DeviceState* dev)
+{
+    dev->ep0_recovery_needed = true;
+    if (XhciIsControllerGone(rt) || XhciIsDeviceGone(*dev))
+        return false;
+    // The device ends its own side of a refused control transfer with the
+    // next SETUP, so nothing is sent to it (USB 2.0 8.5.3.4).
+    EpRecoverCtx ctx{&rt, dev->slot_id, /*dci=*/1u,
+                     eprecover::SetTrDequeueParam(dev->ep0_ring_phys, dev->ep0_idx, dev->ep0_cycle)};
+    const eprecover::Outcome outcome = eprecover::Run(IssueEpRecoverCmd, &ctx);
+    if (!eprecover::Succeeded(outcome))
+    {
+        KLOG_WARN_S("drivers/usb/xhci", "control endpoint reclaim failed", "step", eprecover::OutcomeName(outcome));
+        return false;
+    }
+    dev->ep0_recovery_needed = false;
+    return true;
+}
+
+} // namespace internal
+
+namespace
+{
 
 // The next TRB the driver will write on the ring carrying `ep_addr`, with
 // the producer cycle bit as DCS: Set TR Dequeue there skips every TD queued

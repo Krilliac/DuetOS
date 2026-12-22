@@ -606,8 +606,10 @@ inline constexpr u32 kXhciMaxHidOutputReportBytes = 256;
 bool XhciSendHidOutputReport(u8 slot_id, u8 iface_num, u8 int_out_ep, u8 report_id, const u8* data, u32 len);
 
 /// Send the HID keyboard light mask (keyboard_leds.h) to every live USB
-/// keyboard. False when any of them refused; no keyboard is success. Waits
-/// for each transfer: task context, no lock held.
+/// keyboard that has a Caps Lock light and does not show it yet. False when a
+/// report did not get through and is worth another try; a keyboard that
+/// refuses its report is not asked again. Waits for each transfer: task
+/// context, no lock held.
 bool XhciKeyboardsSetLeds(u8 mask);
 
 // ---- Isochronous endpoints (xhci_isoch.cpp) ----

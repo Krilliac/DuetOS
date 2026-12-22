@@ -293,14 +293,21 @@ bool XhciKeyboardsSetLeds(u8 mask)
             report[0] = light.report_id;
             if (caps)
                 report[prefix + light.caps_bit / 8u] |= static_cast<u8>(1u << (light.caps_bit % 8u));
-            if (!XhciSendHidOutputReportByToken(token, iface, /*int_out_ep=*/0u, light.report_id, report,
-                                                prefix + light.bytes))
+            u32 code = 0u;
+            const bool ok = XhciSendHidOutputReportByToken(token, iface, /*int_out_ep=*/0u, light.report_id, report,
+                                                           prefix + light.bytes, &code);
+            const bool refused = !ok && code == kCompletionCodeStall;
+            if (!ok && !refused)
             {
                 all_ok = false;
                 continue;
             }
             DeviceOpScope pin(DeviceOpAcquireByToken(token));
-            if (pin.Get() != nullptr)
+            if (pin.Get() == nullptr)
+                break;
+            if (refused)
+                pin.Get()->hid_eps[k].kbd_light.present = false; // asking again changes nothing
+            else
                 pin.Get()->hid_eps[k].kbd_light.lit = caps;
         }
     }

@@ -241,6 +241,7 @@ inline constexpr u32 kPortScRw1cMask = (1u << 1) | (0x7Fu << 17);
 // Command Completion event: status bits 31:24 carry a completion
 // code; 1 = success.
 inline constexpr u32 kCompletionCodeSuccess = 1;
+inline constexpr u32 kCompletionCodeStall = 6;
 // Transfer Event completion codes (§6.4.5).
 inline constexpr u32 kCompletionCodeShortPacket = 13;
 inline constexpr u32 kCompletionCodeRingUnderrun = 14;
@@ -403,7 +404,7 @@ struct HidRumbleTransport
 // The Caps Lock light of a keyboard interface, from its report descriptor.
 struct HidKeyboardLight
 {
-    bool present;
+    bool present; // declared, and never refused
     u8 report_id; // 0 = the report has no ID byte
     u8 bytes;     // report length without the ID byte
     u16 caps_bit; // in those bytes
@@ -599,6 +600,9 @@ struct DeviceState
     // Set by XhciEnumerationFinished. Until then enumeration alone owns EP0, the
     // scratch page and the input context; its transfers do not take Ep0Scope.
     bool enumerated;
+    // EP0 is Halted or still owns old TRBs: RecoverControlEndpoint before the
+    // next transfer. Written under the EP0 claim.
+    bool ep0_recovery_needed;
     // Bitmask indexed by DCI (bits 1..31): set when ResetEndpoint succeeded on
     // a Halted endpoint whose SetTrDequeue or CLEAR_FEATURE(ENDPOINT_HALT)
     // failed, cleared only once CLEAR_FEATURE(ENDPOINT_HALT) succeeds.
@@ -750,6 +754,9 @@ EventRouteResult EventRingPopRouted(Runtime& rt, EventClaimFn claim, void* ctx, 
 // the matching TRB by value. Returns false on timeout / controller gone.
 bool WaitEvent(Runtime& rt, u64 expect_phys, u32 expect_type, Trb* out, u64 iters);
 
+// One pause of a polling loop.
+void CpuRelax();
+
 // WaitEvent specialised for command-completion events. 4M iter cap.
 bool WaitCmdCompletion(Runtime& rt, u64 expect_phys, u32* out_status, u8* out_slot_id);
 
@@ -864,9 +871,16 @@ bool DoControlNoData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bReques
 
 // USB control-OUT with optional data payload. Used by class
 // drivers to push small bulk-class control requests (e.g. CDC-ECM
-// SET_ETHERNET_MULTICAST_FILTERS).
+// SET_ETHERNET_MULTICAST_FILTERS). `out_code` gets the completion code of
+// the transfer, 0 when none came; kCompletionCodeStall = the device refused.
 bool ControlOutWithData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex,
-                        const void* buf, u16 len, const char* diag);
+                        const void* buf, u16 len, const char* diag, u32* out_code = nullptr);
+
+// Make EP0 usable after a failed transfer: Stop / Reset Endpoint, then Set TR
+// Dequeue past the TRBs it left. False when that did not work either; EP0
+// then stays marked (ep0_recovery_needed). Caller holds the EP0 claim and has
+// nothing in flight on EP0. Task context (waits for the commands).
+bool RecoverControlEndpoint(Runtime& rt, DeviceState* dev);
 
 // =====================================================================
 // Slot/endpoint accessors (xhci_xfer.cpp + xhci.cpp callers)
@@ -1124,8 +1138,9 @@ bool XhciSendHidOutputReportChecked(u8 slot_id, u32 expected_gen, u8 iface_num, 
 
 // Multi-controller-safe token-addressed HID output report helper (interrupt-OUT
 // submission + polling + EP0 SET_REPORT fallback all pinned by device_token).
+// `out_code`: see ControlOutWithData; 0 when the report did not go out on EP0.
 bool XhciSendHidOutputReportByToken(u64 device_token, u8 iface_num, u8 int_out_ep, u8 report_id, const u8* data,
-                                    u32 len);
+                                    u32 len, u32* out_code = nullptr);
 
 // Hook run after an EP0 control transfer issued on behalf of the HID
 // output path (SET_REPORT fallback). Control-transfer completion waits

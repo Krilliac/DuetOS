@@ -58,7 +58,7 @@ bool DoControlInActual(Runtime&, DeviceState*, u8, u8, u16, u16, u16, const char
 {
     return false;
 }
-bool ControlOutWithData(Runtime&, DeviceState*, u8, u8, u16, u16, const void*, u16, const char*)
+bool ControlOutWithData(Runtime&, DeviceState*, u8, u8, u16, u16, const void*, u16, const char*, u32*)
 {
     return false;
 }

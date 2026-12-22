@@ -227,7 +227,7 @@ DeviceState* DeviceOpAcquireByToken(u64 token)
     return nullptr;
 }
 void DeviceOpRelease(DeviceState&) {}
-bool XhciSendHidOutputReportByToken(u64 token, u8 iface, u8 int_out_ep, u8 report_id, const u8* data, u32 len)
+bool XhciSendHidOutputReportByToken(u64 token, u8 iface, u8 int_out_ep, u8 report_id, const u8* data, u32 len, u32*)
 {
     EXPECT_EQ(int_out_ep, 0u);
     if (g_usb_refuses)
