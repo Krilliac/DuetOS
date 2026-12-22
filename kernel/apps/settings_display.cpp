@@ -2374,6 +2374,14 @@ bool SettingsDisplayTrialFrameDue()
     return true;
 }
 
+bool SettingsDisplayKeepTrial()
+{
+    if (!g_pending)
+        return false;
+    KeepPendingResolutionMode();
+    return true;
+}
+
 bool SettingsDisplaySavedMode(duetos::u32* width, duetos::u32* height)
 {
     return SavedModeGet(g_saved, width, height);

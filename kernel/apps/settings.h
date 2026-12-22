@@ -211,6 +211,13 @@ bool SettingsDisplayTrialTick();
 /// packet that composed nothing, so a click on Apply paints at once.
 bool SettingsDisplayTrialFrameDue();
 
+/// Keep the resolution that is on trial, as the K key on the Display panel
+/// does. False, and nothing done, when none is. `SettingsFeedChar` calls it
+/// for K on every panel: the trial and its 10 s do not stop when the user
+/// steps to another panel, and the toast said "Press K to keep it". Caller
+/// holds CompositorLock.
+bool SettingsDisplayKeepTrial();
+
 /// The resolution the user confirmed with Keep (or that the session file
 /// carried in), for SessionRestoreSave's `display.mode=WxH` line. False
 /// when there is none; a mode that was applied but not confirmed is never

@@ -647,6 +647,7 @@ bool RestoreSavedModeTick()
 #include "dtr_revert_tick.inc"
 #include "dtr_trial_tick.inc"
 #include "dtr_trial_frame_due.inc"
+#include "dtr_keep_trial.inc"
 
 namespace
 {
@@ -713,7 +714,7 @@ void ApplySelected()
 }
 void KeepByKey()
 {
-    KeepPendingResolutionMode();
+    (void)SettingsDisplayKeepTrial(); // what K reaches from every panel
 }
 bool ClickAction()
 {
