@@ -43,9 +43,9 @@ coverage)**. Handlers are split across 22 `syscall_*.cpp` TUs.
 
 Linux ELF spawn is not a sketch: the self-test spawners in
 `kernel/subsystems/linux/ring3_smoke.cpp` (`SpawnSynxTestElf`,
-`SpawnSynfsElf`, `SpawnSynetElf`, `SpawnSynfullElf` and
+`SpawnSynfsElf`, `SpawnSynprocElf`, `SpawnSynetElf`, `SpawnSynfullElf` and
 `SpawnRing3LinuxElfSmoke`) call `SpawnElfLinux`. `synxtest`, `synfs`,
-`synet` and `synfull` run with `smoke=linux` (for example
+`synproc`, `synet` and `synfull` run with `smoke=linux` (for example
 `DUETOS_SMOKE_PROFILE=linux tools/qemu/run.sh`) or on bare metal with no
 smoke profile; `linux-elf-smoke` runs only in the bare-metal case. A
 default QEMU boot starts none of them. Real signal delivery is wired —
