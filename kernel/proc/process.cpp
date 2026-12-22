@@ -2593,6 +2593,16 @@ Process* QueueLinuxParentExit(Process* child)
         return nullptr;
     }
 
+    // A parent that ignores SIGCHLD, or set SA_NOCLDWAIT, will not wait: the
+    // child leaves no zombie (Linux do_notify_parent). Read before the relation
+    // lock is taken, because the signal lock must not nest inside it.
+    constexpr u32 kSigChld = 17;
+    constexpr u64 kSigIgn = 1;
+    constexpr u64 kSaNoCldWait = 0x2;
+    Process::LinuxSigAction action{};
+    ::duetos::subsystems::linux::internal::LinuxSignalExchangeAction(parent, kSigChld, nullptr, &action);
+    const bool autoreap = action.handler_va == kSigIgn || (action.flags & kSaNoCldWait) != 0;
+
     bool published = false;
     {
         sync::SpinLockGuard child_guard(parent->linux_child_exit_lock);
@@ -2606,6 +2616,14 @@ Process* QueueLinuxParentExit(Process* child)
             // Every thread is gone: a group status nobody published comes
             // from the last thread-only exit(2) (0 if none).
             LinuxFinalizeGroupExit(child);
+            if (autoreap)
+            {
+                // Its CPU time is not added to the parent's children totals:
+                // nobody waited for it.
+                ClearLinuxChildRelationLocked(parent, relation);
+                published = true;
+                break;
+            }
             const LinuxGroupExitStatus status = ProcessLinuxGroupExitStatus(child);
             relation.exit.exit_code = status.exit_code;
             relation.exit.was_signaled = status.was_signaled;

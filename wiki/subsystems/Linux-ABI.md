@@ -291,8 +291,13 @@ Host tests: `test_linux_vm_range_walks`, `test_linux_shared_pages`,
   `siglongjmp`, fork, or nest without a limit. The frame must be 16-byte
   aligned user memory with the frame magic, and its register, flag and FPU
   values are validated; otherwise the process is killed.
+- *Children nobody waits for.* With `SIGCHLD` set to `SIG_IGN`, or
+  `SA_NOCLDWAIT`, an exiting child leaves no zombie: its row is freed at once,
+  `wait4` returns `-ECHILD` when none is left, and its CPU time is not added to
+  the parent's children totals. A handler with `SA_NOCLDWAIT` still runs.
 
-Host tests: `test_linux_clear_tid_per_task`, `test_linux_signal_frame_from_rsp`.
+Host tests: `test_linux_clear_tid_per_task`, `test_linux_signal_frame_from_rsp`,
+`test_linux_sigchld_ignore`.
 
 ## vDSO
 
