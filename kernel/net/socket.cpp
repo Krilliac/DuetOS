@@ -296,10 +296,11 @@ bool ListenerBacklogPending(tcp::TcbId tcb, tcp::TcbId tcb6)
 
 // Caller holds g_sock_lock. A stream socket that already listens, is
 // connected (wire or loopback pair) or holds a TCB must not start a new
-// connect or listen: committing a second TCB would overwrite the first
-// without tcp::Release, pinning its port and table slot forever (EISCONN /
-// EINVAL in POSIX terms). Checked before the TCP call and again before the
-// commit, because the pool lock is dropped across the TCP call.
+// connect or listen: committing a second TCB (or loopback pipe pair) would
+// overwrite the first without releasing it, pinning its port and table slot
+// (or pipes) forever (EISCONN / EINVAL in POSIX terms). Checked before the TCP
+// or pipe call and again before the commit, because the pool lock is dropped
+// across that call.
 bool StreamSocketBusyLocked(const Socket& s)
 {
     return s.listening || s.connected || s.loopback_paired || s.tcb != tcp::kInvalidTcbId ||
@@ -2922,7 +2923,10 @@ bool SocketConnectUnix(u32 idx, const char* path, u32 path_len)
         sync::SpinLockRelease(g_sock_lock, flags);
         return true;
     }
-    if (!g_pool[target_idx].listening || g_pool[target_idx].loopback_pending_accept_idx != -1)
+    // A second pair would overwrite the pipe indices of the first and strand
+    // its ends in the pipe pool (EISCONN / EINVAL, see StreamSocketBusyLocked).
+    if (StreamSocketBusyLocked(s) || !g_pool[target_idx].listening ||
+        g_pool[target_idx].loopback_pending_accept_idx != -1)
     {
         sync::SpinLockRelease(g_sock_lock, flags);
         return false;
@@ -2950,7 +2954,8 @@ bool SocketConnectUnix(u32 idx, const char* path, u32 path_len)
     }
 
     flags = sync::SpinLockAcquire(g_sock_lock);
-    if (!g_pool[idx].in_use || g_pool[idx].closing || !g_pool[target_idx].in_use || g_pool[target_idx].closing ||
+    if (!g_pool[idx].in_use || g_pool[idx].closing || StreamSocketBusyLocked(g_pool[idx]) ||
+        !g_pool[target_idx].in_use || g_pool[target_idx].closing ||
         g_pool[target_idx].family != kSocketDomainUnix || g_pool[target_idx].generation != target_gen ||
         !g_pool[target_idx].listening || g_pool[target_idx].loopback_pending_accept_idx != -1)
     {

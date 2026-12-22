@@ -476,9 +476,10 @@ throughput display.
   another IPv4-reachable listener already serves the port, and a wire
   listener cannot take a port a TCB-less listener serves. A stream socket that listens, is
   connected or holds a TCB refuses a further `connect()` / `listen()`, so no
-  TCB is ever overwritten and leaked; `listen()` reports EINVAL as POSIX
-  does, but the bool `SocketConnect{,V6}` result makes `connect()` report
-  ENETDOWN / ECONNREFUSED instead of EISCONN (GAP). `SocketConnectV6` runs
+  TCB is ever overwritten and leaked; an `AF_UNIX` stream `connect()` refuses
+  the same way, so no pipe pair is lost either. `listen()` reports EINVAL as
+  POSIX does, but the bool `SocketConnect{,V6,Unix}` result makes `connect()`
+  report ENETDOWN / ECONNREFUSED instead of EISCONN (GAP). `SocketConnectV6` runs
   `tcp::ConnectV6` for non-loopback peers (GAP: the bound IPv6 address does
   not pin the source; IPv6 uses the first bound NIC because there is no IPv6
   route table). Blocking `accept()` on a dual-stack listener with both
