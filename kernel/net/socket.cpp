@@ -1651,6 +1651,7 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
         }
         const u16 listener_family = g_pool[listener_idx].family;
         const u64 listener_charge = g_slot_charge[listener_idx];
+        const u64 listener_gen = g_pool[listener_idx].generation;
         // SocketAlloc / PipeAlloc both allocate, so the lock has to go
         // before either; the pairing below re-validates both ends.
         sync::SpinLockRelease(g_sock_lock, flags);
@@ -1674,6 +1675,7 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
         flags = sync::SpinLockAcquire(g_sock_lock);
         if (!g_pool[idx].in_use || g_pool[idx].closing || StreamSocketBusyLocked(g_pool[idx]) ||
             !g_pool[listener_idx].in_use || g_pool[listener_idx].closing ||
+            g_pool[listener_idx].generation != listener_gen || !g_pool[listener_idx].listening ||
             g_pool[listener_idx].loopback_pending_accept_idx != -1)
         {
             // Either end went away, the connector connected or listened
@@ -3504,6 +3506,7 @@ bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port)
             return false;
         }
         const u64 listener_charge = g_slot_charge[listener_idx];
+        const u64 listener_gen = g_pool[listener_idx].generation;
         sync::SpinLockRelease(g_sock_lock, flags);
 
         const i32 accepted_idx = SocketAllocForOwner(kSocketDomainInet6, kSocketTypeStream, listener_charge);
@@ -3527,6 +3530,7 @@ bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port)
         flags = sync::SpinLockAcquire(g_sock_lock);
         if (!g_pool[idx].in_use || g_pool[idx].closing || StreamSocketBusyLocked(g_pool[idx]) ||
             !g_pool[listener_idx].in_use || g_pool[listener_idx].closing ||
+            g_pool[listener_idx].generation != listener_gen || !g_pool[listener_idx].listening ||
             g_pool[listener_idx].loopback_pending_accept_idx != -1)
         {
             sync::SpinLockRelease(g_sock_lock, flags);
