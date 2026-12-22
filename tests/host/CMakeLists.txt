@@ -12146,90 +12146,50 @@ function(host_kernel_span_optional target source begin_marker end_marker output)
         fuvm_extract_span(${target} ${source} "${begin_marker}" "${end_marker}" ${output})
     endif()
 endfunction()
-# The mouse and keyboard readers' own overlay blocks (verbatim spans of kernel/core/boot_tasks.cpp), the start-menu
-# toggle and the overlay closer, over stand-in surfaces that record who got what.
+# The mouse reader's state and whole loop body and the keyboard reader's overlay branches (verbatim spans of
+# kernel/core/boot_tasks.cpp), the start-menu toggle and the overlay closer, over stand-in surfaces that record who
+# got what: a table of every surface times every input, made from the kernel's own list
+# (drivers/video/overlay_surfaces.h). The spans that name the rule are optional, so the fixture also builds against
+# a tree without it, and fails there at run time.
 add_host_test(overlay_input_order)
-fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
-    "        // Modal-dialog gate: if a MessageBox / InputBox is up,"
-    "duetos::drivers::video::OskHandleMouse(cx, cy, press_edge, release_edge))\n        {\n            need_compose = true;\n            menu_handled = true;\n        }"
-    oio_press_chain)
-host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
-    "        const bool shell_press_withheld =" ";" oio_press_latch)
-host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
-    "        const bool below_keeps_press =" ";" oio_below_latch)
-# The right button's chain up to its last "dismiss what is open" branch, and the PE windows' gate (the fixture
-# supplies what lies under them: a context menu for the desktop, one PE window).
-fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
-    "        if (right_press)\n        {\n"
-    "                duetos::drivers::video::MenuClose();\n            }"
-    oio_right_chain)
-host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
-    "            if (duetos::drivers::video::MenuIsOpen() && duetos::drivers::video::QuakeShellIsOpen())"
-    "QuakeShellClose();\n            }"
-    oio_right_console)
-fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
-    "        if (!drag.active && !menu_handled &&"
-    "!duetos::drivers::video::VolumeFlyoutIsDragging())"
-    oio_pe_gate)
-# Round 2 of the review: the gate for a press on a flyout (rv2-1, sv2-2), the popup-layer blocks that run after
-# the keyboard's, the calendar flyout's block and the condition of the window-chrome block; the right button's
-# owner (rv2-3) and what each button and the wheel may reach under the overlays (rv2-2). The new lines are
-# optional so the fixture also builds against a tree without them, and fails there at run time.
-host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
-    "        const bool overlay_owns_press =" "            menu_handled = true;\n        }" oio_overlay_gate)
-fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
-    "        if (press_edge && !menu_handled && duetos::drivers::video::QuickLauncherIsOpen())"
-    "                need_compose = true;\n            }\n            menu_handled = true;\n        }"
-    oio_popup_blocks)
-fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
-    "        // Clicking inside an open calendar drives"
-    "                duetos::drivers::video::CalendarClose();\n                need_compose = true;\n            }\n        }"
-    oio_calendar_block)
-fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
-    "        else if (press_edge && !drag.active && !menu_handled)" "!menu_handled)" oio_chrome_gate)
-host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
-    "            (void)shell_right_press.Update("
-    "            (void)below_right_press.Update(true, right_down, pe_right_skip);" oio_right_latch_set)
-host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
-    "        const bool shell_right_withheld =" "below_right_press.Update(false, right_down, false);"
-    oio_right_latch)
-host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
-    "        const bool below_hidden =" ";" oio_below_hidden)
-host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
-    "        const bool left_reaches_below =" ";" oio_left_reaches)
-host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
-    "        const bool right_reaches_below =" ";" oio_right_reaches)
-host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
-    "        const bool moves_reach_below =" ";" oio_moves_reach)
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/core/boot_tasks.cpp" _oio_reader)
-string(FIND "${_oio_reader}" "        const bool right_reaches_below =" _oio_per_button)
-if(NOT _oio_per_button LESS 0)
-    target_compile_definitions(test_overlay_input_order PRIVATE OIO_HAS_PER_BUTTON=1)
+# The readers are kernel code, which is not built with these.
+target_compile_options(test_overlay_input_order PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/drivers/video/overlay_order.cpp")
+    target_sources(test_overlay_input_order
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/drivers/video/overlay_order.cpp")
 endif()
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "inline constexpr duetos::u32 kMenuCtxTaskbarTab" "kMenuActionCycleTheme = 77u;" oio_menu_ids)
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "    struct DragState\n" "    static PendingMousePacket pending" oio_reader_state)
+host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
+    "            continue;\n        }\n\n        // Apply primary/secondary button swap if enabled."
+    "        line_arbiter.desktop.Deliver(p.source, p.buttons);"
+    oio_reader_buttons)
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "        // In TTY mode the cursor is hidden and windows aren't"
+    "            ExecuteTopStripAction(top_strip_mouse_action);\n        }"
+    oio_reader_body)
 # UX2-2: the tail of DesktopCompose, for where the on-screen keyboard is painted while a dialog is up.
 host_kernel_span_optional(overlay_input_order drivers/video/widget.cpp
     "    const bool osk_over_scrim" "    DialogComposeBox();" oio_compose_tail)
-# The keyboard reader's modal-dialog branch and the on-screen keyboard chord (UX-2).
+# The keyboard reader, from the drag-and-drop branch to the app chords, and the on-screen keyboard chord (UX-2).
+host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
+    "        using duetos::drivers::video::OverlaySurface;\n        const OverlaySurface keys" "            continue;\n        }"
+    oio_key_owner)
 fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
-    "        (void)DrainResolvedDialogOnItsLine();\n        if (duetos::drivers::video::DialogIsActive()"
-    "            continue;\n        }"
-    oio_key_dialog)
+    "        // DnD active: Esc cancels the drag, every other"
+    "        // Ctrl+C / Ctrl+X / Ctrl+V in the Files disk view"
+    oio_key_chain)
 fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
     "        if (ctrl && alt && !shift && !meta && (ev.code == 'o' || ev.code == 'O'))"
     "            continue;\n        }"
     oio_osk_chord)
 fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
-    "        else if (!menu_handled &&"
-    "line_arbiter.apps.Deliver(p.source, p.buttons);\n            }\n        }"
-    oio_native_gate)
-fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
-    "        if (duetos::drivers::video::AeroStartMenuIsOpen() && !ctrl && !alt && !meta"
-    "                if (consumed)\n                {\n                    continue;\n                }\n            }\n        }"
-    oio_key_chain)
-fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
     "\n        if (meta && !alt && !ctrl && (ev.code == '`' || ev.code == '~'))"
     "quake-shell toggle\\n\");\n            continue;\n        }"
     oio_quake_hotkey)
+host_kernel_function_optional(overlay_input_order core/boot_tasks.cpp "bool CloseFlyoutsExceptLocked" oio_close_flyouts)
 host_kernel_function(overlay_input_order core/boot_tasks.cpp "void CloseOverlaysForQuickLauncher" oio_close_overlays)
 host_kernel_function_optional(overlay_input_order core/boot_tasks.cpp "void QuakeShellToggleExclusive" oio_quake_toggle_exclusive)
 host_kernel_function(overlay_input_order core/boot_tasks.cpp "void StartMenuToggleLocked" oio_start_menu_toggle)
