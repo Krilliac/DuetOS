@@ -161,6 +161,10 @@ bool Fat32OwnedRegistryContains(u32 block_handle);
 /// refuses volumes where this is true.
 bool Fat32VolumeIsReadOnly(const Volume* v);
 
+/// Guarded read of `mounted_read_only` (false if null or not live). Unlike
+/// Fat32VolumeIsReadOnly it stays false for a writable volume stopped later.
+bool Fat32VolumeMountedReadOnly(const Volume* v);
+
 /// Probe a block-device handle for a DuetOS-owned FAT32 volume. On
 /// success: validates BPB geometry (`ValidateGeometry`), verifies
 /// `Fat32VolumeIsDuetOsOwned`, fills the volume registry, registers
