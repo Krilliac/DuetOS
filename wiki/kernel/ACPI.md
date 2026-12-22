@@ -251,7 +251,9 @@ name each other, a method that calls itself, a package that holds itself, a
 computed region whose offset is one of its own fields. The limits that end
 this belong to the whole evaluation (`Arena` in `aml_eval.cpp`, numbers
 [above](#overview)). Hitting one fails the whole evaluation: no partial value
-comes out, also when the object sat inside a `Package`. An `Alias` is never
+comes out, also when the object sat inside a `Package`. On a task's stack the
+stack limit can end a call chain before the 12th call: how many calls fit
+depends on what each method nests around its call. An `Alias` is never
 followed. Covered by `tests/host/test_aml_eval_recursion.cpp` and
 `tests/fuzz/fuzz_aml_eval`.
 

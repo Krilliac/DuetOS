@@ -38,7 +38,7 @@ void MouseInjectPacket(const MousePacket& p)
     g_last = p;
     ++g_packets;
 }
-void KeyboardInjectEvent(const KeyEvent&) {}
+void HidKeyboardDeliverEvent(const KeyEvent&) {}
 const char* Ps2KeyboardActiveLowerMap()
 {
     return kKeymapDefault.lower;
