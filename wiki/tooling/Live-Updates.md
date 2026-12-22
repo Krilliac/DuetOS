@@ -54,7 +54,11 @@ Every changed path is sorted into one of four buckets:
 | `KERNEL-IMAGE` | `kernel/`, `boot/`, `drivers/`, `subsystems/`, `userland/`, `CMakeLists.txt`, `CMakePresets.json`, `cmake/`, `Cargo.*`, `rust-toolchain.toml`, `tools/build/embed-blob.py`, `tools/build/gen-firmware-ramfs.py`, `tools/build/build-*.sh`, `tools/firmware/` | **Rebuild + reboot QEMU.** |
 
 Classification is conservative: any path not explicitly recognised as
-host-only is treated as `KERNEL-IMAGE`. An unnecessary rebuild costs a
+host-only is treated as `KERNEL-IMAGE`. GAP: two kernel inputs sit under
+host-only paths and are misclassified as `HOST-TOOLS`:
+`tools/pkg/tests/fixtures/package_basic.toml` (embedded in the kernel
+image) and `tools/release/dev-release-keys.txt` (release keys). After a
+change to either, rebuild and reboot. An unnecessary rebuild costs a
 few minutes; a missed rebuild costs a confusing debugging session where
 your change appears to do nothing because it never reached the kernel.
 
@@ -89,7 +93,9 @@ without rebooting. Most kernel surfaces (drivers, subsystem
 dispatch, baked-in DLLs) still require a full reboot — what `live-
 update kernel-patch` covers is the narrow but powerful "redirect
 one function to a different one" primitive, plus a bulk auto-apply
-path for sets of patches registered in source.
+path for sets of patches registered in source. Kernel patching is refused
+once a second CPU has started, so it needs a uniprocessor boot (see
+[What's still missing](#whats-still-missing-and-why)).
 
 The command is admin-gated:
 
@@ -320,10 +326,11 @@ out of the box. The full round-trip is verified at boot by
   the first 5 bytes don't match the multi-byte NOP sentinel —
   overlaying real instruction bytes would clip whatever
   instruction starts at offset 4 and crash any in-flight execution.
-- **Single-CPU patch window.** The PTE flip + 5-byte write isn't
-  atomic against another CPU fetching from the same page mid-flip.
-  The boot self-test runs before SMP bring-up (trivially safe);
-  operator-driven patches are admin-gated. The
+- **Uniprocessor only.** The PTE flip + 5-byte write isn't atomic
+  against another CPU fetching from the same page mid-flip, so live
+  kernel patching is refused (`SmpUnsupported`) for the rest of the boot
+  once any second CPU has started. It works only on a uniprocessor boot,
+  for example `DUETOS_SMP=1 tools/qemu/run.sh`. The
   [Kernel Modularization](../security/Kernel-Modularization.md)
   roadmap covers turning this into a real CPU-quiesce + IPI dance.
 - **Replacement signature must match.** A wrong-signature
@@ -343,7 +350,8 @@ has two of the three:
    ✅ Works today.
 2. **Kernel function-level hot patch** — `live-update
    kernel-patch[es]` / `kernel-auto-patch` / `kernel-auto-revert`.
-   ✅ Works today, with the v0 single-CPU contract documented above.
+   ✅ Works on a uniprocessor boot only; refused (`SmpUnsupported`) once a
+   second CPU has started.
 3. **Kernel module reload** (`rmmod` / `insmod`). DuetOS does not
    yet have a loadable-module ABI — every driver and subsystem
    links into the kernel ELF. This is the planned
@@ -356,12 +364,13 @@ Above and below those, the iteration loop is:
 - **For host-only changes (docs / dev tools / hosted tests):** the
   host script reports "hot reload applied" and you just re-open the
   page / re-run the script. No QEMU touch.
-- **For userland source changes:** rebuild + reboot, then
-  `kernel-auto-patch` and `reload-all` to skip further reboots
-  for the same source files.
+- **For userland source changes:** rebuild and reboot every time.
+  `reload-all` respawns the image already baked into the running kernel.
 - **For kernel function changes that carry `KHOTPATCH_REGISTER_PAIR`:**
+  on a uniprocessor boot (for example `DUETOS_SMP=1 tools/qemu/run.sh`),
   rebuild + reboot once, then iterate via `kernel-auto-patch` /
-  `kernel-auto-revert` against the running kernel.
+  `kernel-auto-revert` against the running kernel. With more than one
+  CPU, rebuild + reboot.
 - **Everything else (kernel core / drivers / boot / scheduler):**
   the host script reports `RESTART REQUIRED`; rebuild + reboot is
   the only path until the modularization story lands.

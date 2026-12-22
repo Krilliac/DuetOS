@@ -3,18 +3,24 @@
 Two gates in DuetOS can refuse something an operator actually wants: the
 **image guard** (`kernel/security/guard.cpp`) blocks a PE or ELF whose
 static analysis looks like injection tooling, and the **firewall**
-(`kernel/net/firewall.cpp`) drops a packet no rule permits. Both now
-offer the same escape hatch — an *exception* — and both keep the same
-property that makes the gate worth having: **nothing is allowed unless
-someone explicitly said so.**
+(`kernel/net/firewall.cpp`) drops a packet that a Deny rule or a deny
+default matches. Both offer the same escape hatch: an *exception*.
 
 ## The rule that does not bend
 
-An image or packet with no matching exception, on a boot with nobody at
-the console, is **denied**. The guard prompt default-denies on timeout;
-the firewall drops on its default policy. There is no permissive mode,
-no "allow on timeout" switch, and no blanket allow-everything token.
-Every widening of the gate is per-item, explicit, and logged.
+An image with a Warn or Deny verdict and nobody at the console is
+**denied**: the guard prompt default-denies on timeout, and there is no
+"allow on timeout" switch. Only an operator can weaken the guard:
+
+- `guard=advisory` at boot
+- `guard advisory|off` or `policy set lab` from an admin line (the Lab
+  profile sets the guard to Advisory)
+- the Control Center guard toggle, with a local admin session (it switches
+  between Enforce and Advisory)
+
+The firewall is different. It ships with default **allow** in both
+directions and drops only what a Deny rule matches, until an operator sets
+`firewall default <in|out> deny`.
 
 ## Image guard boot mode
 
@@ -32,7 +38,7 @@ mode comes from `GuardResolveBootMode` in
 
 There is no cmdline route to `Off`. The last `guard=` token wins. The
 runtime switches need the same authority: the shell `guard
-advisory|enforce|off` needs `kCapDebug`, and the Control Center guard
+advisory|enforce|off` needs an admin line (`RequireAdmin`), and the Control Center guard
 toggle needs an admin session (`AuthIsAdmin`).
 `[guard-default-mode-selftest] PASS` proves a Deny verdict is enforced in
 the default mode (it prints SKIP on an operator `guard=advisory` boot).
@@ -162,19 +168,6 @@ consulted only by self-tests, so a rule changed nothing.
   `ExploitGuardAdmitsLoadSet` out of `pe_loader.cpp` and
   `SxsExploitGuardAdmits` out of `sxs_dll.cpp`.
 
-Not wired yet, and marked `// GAP:` in `guard.cpp`:
-`GuardValidateIndirectCallTarget` (CFG) has no caller because the loader
-does not publish a CFG target bitmap from `GuardCFFunctionTable` (and
-the 4096-target bitmap is too small for real images).
-`GuardCheckStackPivot` has no caller because its hook point is the
-native/NT syscall dispatcher in `kernel/syscall/`. Stack bounds are
-recorded for the PE main thread (`Process::stack`, `user_stack_va`)
-and for Win32 threads (`user_stack_va`, `stack_slot_lo`). Linux
-`clone()` threads run on stacks the caller supplies, with no recorded
-range, and Win32 fibers legitimately move RSP onto heap stacks. A check
-therefore needs a per-task record of the current stack that fiber
-switches update.
-
 ### CFG and stack-pivot enforcement (L08, 2026-12-20)
 
 `hardened` and `strict` rules enforce two more checks, opt-in per image (the default rule is `permissive`). One default applies to system images: a host that lives in the kernel's read-only image and that no rule names gets the stack-pivot check (a rule for it, even `permissive`, overrides this). CFG is not defaulted: missing GuardCF metadata fails closed.
@@ -203,7 +196,7 @@ cost this accepts (an updated binary must be re-approved).
 | Route | Who can use it | When |
 |---|---|---|
 | Answer `a` + Enter at the prompt | an authenticated **admin** session, login gate / lock screen down | Enforce mode, Warn or Deny verdict |
-| `guard except add <sha256>` | `kCapDebug` | any time |
+| `guard except add <sha256>` | an admin line (`RequireAdmin`) | any time |
 | `guard-allow=<sha256>[,...]` boot token | whoever sets the cmdline | boot, unattended |
 
 The prompt reads raw COM1, the PS/2 ring and a kernel-owned USB / Bluetooth HID capture queue, so who may answer it is checked first
@@ -262,8 +255,8 @@ being asked.
 ```
 guard                         status, incl. exception count and how many were seeded at boot
 guard except                  list exceptions (unprivileged — an allowlist is configuration, not a secret)
-guard except add <sha256>     add one            (kCapDebug)
-guard except del <index>      revoke one         (kCapDebug)
+guard except add <sha256>     add one            (admin line)
+guard except del <index>      revoke one         (admin line)
 ```
 
 ### Unattended boots
@@ -306,8 +299,10 @@ pinned in `tests/host/test_image_guard_preauth.cpp` (exercising
 authoritative store for the running system.
 
 **On-disk (cross-reboot):** exceptions are also persisted to `GUARD.DAT`
-on the DuetOS-owned FAT32 volume (identified by BPB serial
-`kDuetOsVolumeId` + label "DUETOS"; see [Hardware-Safety](Hardware-Safety.md)).
+on the system volume chosen from the install record (`SYSVOL.DAT`; see
+[FAT32](../filesystem/FAT32.md#system-volume-selection-install-record)).
+When no unique recorded volume exists, disk exceptions are neither loaded
+nor saved.
 The file format is simple binary: raw 32-byte SHA-256 digests
 concatenated, no header. File size is always a multiple of 32.
 
@@ -409,8 +404,8 @@ guard-allow=e6420b2efd342cd736b57fe1570f04cf5d9c6ff4dc095fad2261bc5a1ebdefa8
 ## Can a guest reach any of this?
 
 No, and this is the reviewable signal for the slice. Every route in is
-either a kernel-side console command behind a capability
-(`kCapDebug` for the guard, `kCapNetAdmin` for the firewall), a
+either a kernel-side console command behind a gate
+(an admin line for the guard, `kCapNetAdmin` for the firewall), a
 physical-presence prompt, or a boot token set before any guest exists. A
 PE or ELF has no syscall that adds an exception for itself, so it cannot
 do anything a native DuetOS process could not — the property

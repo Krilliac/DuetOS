@@ -29,14 +29,11 @@ GRUB + Multiboot2 kernel handoff.
 | Class | DuetOS has | DuetOS does NOT have |
 |---|---|---|
 | Storage | **AHCI/SATA**, **NVMe** | LSI Logic SCSI, VMware PVSCSI, virtio-blk-as-boot |
-| NIC | **e1000/e1000e** (Intel) | vmxnet3, virtio-net-as-only-NIC* |
+| NIC | Intel **82540EM** (8086:100E) and **82574L** (8086:10D3), AMD **PCnet** (1022:2000), modern **virtio-net** (1AF4:1041), Realtek **RTL8125** (exact tested profile) | vmxnet3, transitional virtio-net (1AF4:1000), 82545EM and other Intel parts (inventory only) |
 | USB | **xHCI** + USB HID; **PS/2** kbd/mouse | EHCI/UHCI-only setups |
 | Display | **UEFI GOP** linear FB on UEFI; Bochs VBE on BIOS; Intel/AMD/NVIDIA (real HW) | accelerated VMware SVGA-II / VBox VBVA (classified `tier3-vm`, software FB only) |
-| Firmware | **UEFI or BIOS**, both through GRUB + Multiboot2; UEFI is the preferred VM profile | direct `BOOTX64.EFI` kernel handoff (experimental, incomplete) |
+| Firmware | **UEFI or BIOS**, both through GRUB + Multiboot2; UEFI is the preferred VM profile | direct `BOOTX64.EFI` kernel handoff (experimental, not a CI gate) |
 | Entropy/mem | virtio-rng, virtio-balloon (QEMU) | (optional; absent elsewhere is harmless) |
-
-\* virtio-net *is* driven and drained, but the boot harness pairs it
-with e1000e; on a non-QEMU VM give it an e1000e for the supported path.
 
 ## Per-hypervisor config
 
@@ -71,14 +68,16 @@ header). Required settings:
 `VBoxManage modifyvm <vm> --firmware efi --nic1 nat
 --nictype1 82540EM --storagectl "SATA" --add sata
 --uartmode1 file <path>`; attach the ISO to the SATA controller.
-82540EM/82545EM = the Intel e1000 the driver matches.
+82540EM is the e1000 the driver matches; do not pick 82545EM.
 
 ### Bare metal
 
 Boot the hybrid ISO through its GRUB path (UEFI preferred; BIOS supported).
 This is not the experimental direct `BOOTX64.EFI` loader. It works if storage is
-AHCI/NVMe and NIC is a supported Intel part; this is the project's
-actual target (commodity Intel/AMD/NVIDIA). Capture COM1 with a
+AHCI/NVMe; this is the project's actual target (commodity
+Intel/AMD/NVIDIA). Networking needs a NIC from the table above; modern
+Intel wired NICs (igb, igc, I219) are detected but carry no traffic
+yet. Capture COM1 with a
 USB-UART for the same post-mortem flow.
 
 ## Getting the boot log out (the part that matters for debugging)

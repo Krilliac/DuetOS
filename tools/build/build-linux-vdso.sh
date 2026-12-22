@@ -91,7 +91,9 @@ if [[ -z "${READELF:-}" ]]; then
         exit 1
     fi
 fi
-if "${READELF}" -r "${BIN}" | grep -Eq 'R_X86_64_'; then
+# Not `readelf | grep -q`: with pipefail an early match can end as "no match", and the check would pass.
+RELOCS="$("${READELF}" -r "${BIN}")"
+if grep -Eq 'R_X86_64_' <<<"${RELOCS}"; then
     echo "build-linux-vdso.sh: vDSO has dynamic relocations; it must be position-independent without them" >&2
     "${READELF}" -r "${BIN}" >&2
     exit 1

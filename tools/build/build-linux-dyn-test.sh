@@ -117,15 +117,18 @@ mkdir -p "${STAGE}/lib" "${STAGE}/etc" "${STAGE}/usr/bin" "${STAGE}/usr/lib"
 COMMON=(-O2 -Wall -Wextra -Werror -fno-stack-protector)
 "${CC_ARGS[@]}" "${COMMON[@]}" -shared -fPIC -o "${STAGE}/usr/lib/libdynplugin.so" "${SRC_DIR}/dyn_plugin.c"
 "${CC_ARGS[@]}" "${COMMON[@]}" -pie -fPIE -o "${STAGE}/usr/bin/dyn_main" "${SRC_DIR}/dyn_main.c"
-if ! readelf -rW "${STAGE}/usr/lib/libdynplugin.so" | grep -E 'JUMP_SLOT|GLOB_DAT' | grep -q 'strlen'; then
+# Into variables first: with pipefail, `readelf | grep -q` fails when grep finds its match before readelf is done.
+PLUGIN_RELOCS="$(readelf -rW "${STAGE}/usr/lib/libdynplugin.so")"
+MAIN_DYNAMIC="$(readelf -dW "${STAGE}/usr/bin/dyn_main")"
+if ! grep -qE '(JUMP_SLOT|GLOB_DAT).*strlen' <<<"${PLUGIN_RELOCS}"; then
     echo "error: libdynplugin.so has no JUMP_SLOT/GLOB_DAT for strlen (call folded away?)" >&2
     exit 1
 fi
-if ! readelf -rW "${STAGE}/usr/lib/libdynplugin.so" | grep -q 'RELATIVE'; then
+if ! grep -q 'RELATIVE' <<<"${PLUGIN_RELOCS}"; then
     echo "error: libdynplugin.so has no R_X86_64_RELATIVE relocations" >&2
     exit 1
 fi
-if ! readelf -dW "${STAGE}/usr/bin/dyn_main" | grep -q 'NEEDED.*libc\.so'; then
+if ! grep -q 'NEEDED.*libc\.so' <<<"${MAIN_DYNAMIC}"; then
     echo "error: dyn_main has no DT_NEEDED libc.so (linked statically?)" >&2
     exit 1
 fi

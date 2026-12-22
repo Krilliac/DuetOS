@@ -7,11 +7,9 @@
 > non-kernel code executes
 >
 > **Maturity:** v0 — host-side MMIO fence + AMT network blocks online;
-> the IOMMU (VT-d and AMD-Vi) is on by default with the strict policy, so,
-> on a platform that has one, a BDF that no driver claims reaches only its
-> firmware unity regions (see
-> [IOMMU](../drivers/IOMMU.md)); not validated on bare metal, and there is
-> no dedicated deny-all domain for ME/PSP
+> with an active Strict [IOMMU](../drivers/IOMMU.md) (the default policy) the
+> fenced PCI functions can reach only firmware unity regions. Not validated
+> on bare metal; AMD-Vi is implemented but unverified on hardware
 
 ## What this is
 
@@ -38,19 +36,21 @@ does not, and how to verify the posture on a given platform.
 | Attack | Mitigated by DuetOS? | How |
 |---|---|---|
 | Userland process re-maps the MEI / PSP MMIO BAR and pokes at it | **Yes** | MapMmio deny-list, registered by the kernel-internal probe |
-| Compromised in-tree driver opportunistically `ioremap`s the management interface | **Yes** | Same MapMmio deny-list — kernel internals share the gate |
+| In-tree driver maps the management interface | **Only through the kernel APIs** | `MapMmio` and the AML evaluator refuse the recorded range. `mm::MapPage` has no such check, so hostile ring-0 code can still map it |
 | Win32 / Linux subsystem mediates access to the BAR | **Yes** | Subsystems never reach the BAR; they call kernel APIs that go through the same gate |
-| Compromised driver reaches in via legacy 0xCF8/0xCFC and rewrites BARs, IRQs, capabilities | **Yes** | `PciConfigWrite32` consults the guard's BDF deny-list and refuses |
+| In-tree driver rewrites BARs, IRQs or capabilities in config space | **Only through the kernel APIs** | `PciConfigWrite32` consults the guard's BDF deny-list and refuses. Ring-0 code can still write ports 0xCF8/0xCFC itself |
 | Coprocessor DMAs into host RAM via the standard PCIe BME path | **Yes** | Bus Master Enable is cleared on the fenced BDF at probe time |
-| Coprocessor DMAs into host RAM via its own private chipset-internal route | **Not proven** | Under the strict [IOMMU](../drivers/IOMMU.md) policy an unclaimed ME/PSP BDF reaches only its firmware unity regions, but a private route that bypasses the IOMMU is not covered, and none of this is validated on bare metal. See "Deferred" below |
+| Coprocessor DMAs into host RAM via its own private chipset-internal route | **No** | The [IOMMU](../drivers/IOMMU.md) confines the fenced PCI function, not DMA the coprocessor makes through its own route |
 | Remote attacker connects to AMT web UI / RAS over the host network stack | **Yes** | Kernel firewall drops AMT / vPro / IPMI ports in both directions |
 | Operator can't tell if `me_cleaner` actually nerfed the chip | **Yes** | HFS1 register decoded at boot; `mode=DISABLED-HAP` is the success signal |
 | ME / PSP receives traffic delivered to it below the OS (transparent NIC interception) | **No** | Architecturally impossible at OS level — the coprocessor sees the wire before the host stack does |
 | ME firmware compromised at flash (vendor compromise, BadUSB-style flash attack) | **No** | Out of scope — the OS only sees what the platform exposes |
 
-The honest summary: this module shrinks the OS-visible attack surface to
-zero, but cannot fix the architectural fact that the coprocessor sits
-below the OS. For platforms that need stronger guarantees, the
+The fence stops accidental or well-behaved kernel callers, and user code
+cannot reach any of these paths. It does not stop hostile ring-0 code. It
+also covers only the range each probe records, which is BAR0: other memory
+BARs and the function's ECAM page are not registered. And it cannot fix
+the architectural fact that the coprocessor sits below the OS. For platforms that need stronger guarantees, the
 established options are physical disabling at flash time
 (`me_cleaner` for Intel chipsets that honour the HAP bit) or choosing
 hardware without these coprocessors (e.g. Talos II / Raptor POWER9,
@@ -62,8 +62,8 @@ some RISC-V dev boards).
 
 | Layer | What it does | Stops |
 |---|---|---|
-| MMIO deny-list (§1) | Refuses every `MapMmio` whose physical range overlaps a fenced device's BAR | Drivers / userland / subsystems reaching the register file after the one legitimate probe map |
-| PCI config-write deny-list (§5) | Refuses every `PciConfigWrite32` whose BDF matches a fenced device | The legacy 0xCF8/0xCFC backdoor for re-enabling BARs, rerouting IRQs, flipping capabilities |
+| MMIO deny-list (§1) | Refuses every `MapMmio` whose physical range overlaps a fenced device's BAR0 | Kernel callers of `MapMmio` reaching the register file after the one legitimate probe map |
+| PCI config-write deny-list (§5) | Refuses every `PciConfigWrite32` whose BDF matches a fenced device | Kernel callers of the PCI helpers re-enabling BARs, rerouting IRQs, flipping capabilities |
 | Bus-Master clear at probe (§6) | Clears the BME bit on the fenced device's PCI Command register | The standard PCIe DMA-initiator path the device uses |
 | AMT firewall blocks (§2) | Drops AMT / vPro / IPMI ports in both directions on every interface | Remote operators reaching AMT through the host network stack |
 | HFS observation (§7) | Decodes the ME's own state from HFS1 at probe time | Operators not being able to tell if `me_cleaner` worked |
@@ -80,7 +80,8 @@ and the PSP probe ([`kernel/drivers/psp/psp.cpp`](../../kernel/drivers/psp/psp.c
 *after* each probe has done its own single mapping. From that point on,
 `mm::MapMmio(phys, bytes)` consults the table on every call; an overlap
 returns `nullptr` and logs `[me-psp] WARN MapMmio refused phys=…` at
-WARN level.
+WARN level. `MapMmioShared` and the AML evaluator make the same check;
+`mm::MapPage` does not.
 
 Why "register after own map" rather than "block everything always":
 the kernel-internal probe needs to see the BAR exists (size probe, role
@@ -153,16 +154,17 @@ The kernel shell exposes `mepsp` (alias `vpro`, `amt`). It prints:
   signal — log who tried and why).
 - Active AMT firewall rule count and total lifetime hits (hits are an
   intrusion signal — something on the wire is trying to reach AMT).
-- A fixed line `IOMMU DMA fencing: NOT YET ACTIVE`. The text is not
-  computed: it prints even when strict isolation is active.
+- An IOMMU line. It is a fixed text that always says DMA fencing is not
+  yet active, whatever the real state is. Use the `[iommu]` boot lines and
+  the `iommu_strict=` field of the `[psp]` boot line instead.
 
 ### 5. PCI config-write deny-list
 
 `mm::MapMmio` is the kernel's chokepoint for MMIO, but the legacy
 0xCF8/0xCFC config port pair and the MMCONFIG ECAM aperture are a
 separate path that lets any kernel caller reach into a device's
-config space without going through MMIO at all. A compromised driver
-that knows the fenced BDF could otherwise use `PciConfigWrite32` to:
+config space without going through MMIO at all. A driver that knows the
+fenced BDF could otherwise use `PciConfigWrite32` to:
 
 - Re-enable Bus Master Enable (re-opening the DMA initiator path we
   closed at probe time).
@@ -176,7 +178,8 @@ The guard's BDF deny-list ([`PciConfigWrite32`](../../kernel/drivers/pci/pci.cpp
 refuses every config-space write whose `(bus, device, function)` matches
 a fenced device. Reads remain unconditionally allowed — they only
 observe, and a real attacker already knows the device exists from
-PCI enumeration.
+PCI enumeration. The check is in the PCI helpers: code in ring 0 that
+writes the ports or the ECAM page directly is not stopped.
 
 The MEI and PSP probes deliberately call us BEFORE registering with
 the guard, so they can do the one-time BME-clear (§6) and capture
@@ -196,9 +199,10 @@ BDF. A device with BME=0 cannot initiate memory-write transactions
 on the bus.
 
 What this does NOT stop: ME and PSP have private DMA routes through
-the chipset that bypass the standard PCI device's BME bit. Those
-need IOMMU to fence; see "Deferred". The clear is the front door;
-IOMMU is the back door.
+the chipset that bypass the standard PCI device's BME bit. An active
+Strict IOMMU backs up the clear for the PCI function itself (it can then
+reach only firmware unity regions), but does not cover the private routes
+either.
 
 The `bme_cleared=yes/NO` field in the `mei` and `psp` shell command
 output reports whether the read-back confirmed the clear took. On
@@ -253,25 +257,17 @@ the fence.
 
 ## Deferred
 
-These are real gaps. They are out of scope for v0 because the
-prerequisites are not in the tree yet, not because they are unimportant.
+These are real gaps.
 
-- **Dedicated IOMMU deny domain for the ME / PSP BDFs.** Under the
-  default strict policy ([IOMMU](../drivers/IOMMU.md), VT-d or AMD-Vi) no
-  driver attaches the ME / PSP functions, so they stay in the default
-  domain, which maps only firmware unity regions (RMRR / IVMD). What is
-  still missing is a `MePspGuardDmaQuarantine(bdf)` call that installs a
-  deny-all domain for the fenced BDFs, and bare-metal validation.
-  `dma_quarantine` is set only on the `PspInit` path, from
-  `IommuStrictIsolationActive()`.
-- **HAP (Intel "High Assurance Platform") bit detection.** The HAP
-  bit lives in the ME firmware region on SPI flash; it tells the ME
-  to halt after BRINGUP. We cannot toggle it (it is set with
-  `me_cleaner` or `flashrom`), but we can *observe* it indirectly via
-  the HFS register on the MEI BAR — if the ME reports the "HAP
-  acknowledged" state, the operator has a vendor-independent attestation
-  that an external pre-OS step disabled it. Adding this needs the
-  existing MEI map to read HFS, which is mechanically cheap.
+- **Dedicated deny-all IOMMU domain.** The default domain still maps the
+  firmware unity regions (RMRR / IVMD) for the fenced BDFs. No domain
+  denies them everything, and the confinement has not been validated on
+  bare metal.
+- **`dma_quarantine` for the MEI devices.** No driver attaches to the
+  fenced functions, so under an active Strict IOMMU they stay in the
+  unity-only default domain. The PSP probe records that state in
+  `dma_quarantine`; the MEI probe does not set the field yet.
+- **Fence every memory BAR and the ECAM page.** Only BAR0 is registered.
 - **PSP fuses / fTPM disable.** AMD fuses are platform-final and set
   by AGESA before the OS ever runs. The OS can only observe what was
   fused. Out of scope.
@@ -286,9 +282,10 @@ prerequisites are not in the tree yet, not because they are unimportant.
 2. `grep -E '^\[me-psp\]|\[mei\]|\[psp\]|me-psp-selftest' <log>`
 3. From the kernel shell: `mepsp` — should show the same device count
    as the boot log, zero `MapMmio refused`, sixteen active AMT rules.
-4. From the shell, attempt a connection to AMT: `nc 127.0.0.1 16992`.
-   The firewall denial counter should tick up; `firewall log` will
-   record the deny.
+4. From another machine, connect to port 16992 of this host's address
+   (for example `nc <host> 16992`), then check `mepsp` and `firewall log`
+   here. Loopback traffic never reaches the firewall hook, so a local
+   connection does not test it.
 5. Force-trip the MMIO guard from a debug shell command (planned —
    currently exercised only by the selftest). The refusal counter
    should increment and a WARN line should land on the serial console.

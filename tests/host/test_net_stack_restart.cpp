@@ -308,6 +308,12 @@ int main()
     Ipv4InterfaceConfig active_config{};
     assert(!ActiveIpv4ConfigRead(&active_iface, &active_config));
 
+    // The boot self-test must pass against the handler as it is (it rejects a
+    // reply that is not addressed to the interface), or the cache-insert path
+    // goes untested on every boot.
+    assert(ArpCacheSelfTest());
+    assert(InterfaceCount() == 0);
+
     const MacAddress mac_a{{0x02, 0, 0, 0, 0, 1}};
     const Ipv4Address ip_a{{10, 0, 0, 1}};
     TxContext context_a{};

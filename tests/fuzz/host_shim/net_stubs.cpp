@@ -50,6 +50,16 @@ bool WaitQueueBlockTimeout(WaitQueue*, u64)
 {
     return false;
 }
+// Sequence-checked park (tcp.cpp / socket.cpp stream waits). A test that models the check-to-park window
+// (test_tcp_stream_wait) defines DUETOS_NET_STUBS_EXTERNAL_WAIT and supplies its own.
+#if !defined(DUETOS_NET_STUBS_EXTERNAL_WAIT)
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQueue*, const u64* sequence, u64 observed,
+                                                                         u64)
+{
+    return __atomic_load_n(sequence, __ATOMIC_ACQUIRE) != observed ? WaitQueueBlockResult::SequenceChanged
+                                                                   : WaitQueueBlockResult::TimedOut;
+}
+#endif // !DUETOS_NET_STUBS_EXTERNAL_WAIT
 Task* WaitQueueWakeOne(WaitQueue*)
 {
     return nullptr;

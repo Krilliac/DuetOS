@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/serial.h"
+#include "core/boot_optins.h"
 #include "drivers/usb/cdc_ecm.h"
 #include "drivers/usb/rndis.h"
 #include "log/klog.h"
@@ -9,6 +10,7 @@
 #include "net/stack.h"
 #include "net/tcp.h"
 #include "sched/sched.h"
+#include "util/build_config.h"
 
 namespace duetos::net
 {
@@ -101,8 +103,7 @@ DnsLookupResult DoDnsLookup(u32 iface_index, Ipv4Address resolver, const char* n
     }
     for (u32 i = 0; i < timeout_ticks; ++i)
     {
-        duetos::sched::SchedSleepTicks(1);
-        const auto r = NetDnsResultRead(receipt);
+        const auto r = NetDnsResultWait(receipt, 1);
         if (r.resolved)
         {
             out_ip = r.ip;
@@ -359,26 +360,21 @@ void NetSmokeEntry(void*)
 
 } // namespace
 
-void NetSmokeTestStart(bool force_on_emulator)
+void NetSmokeTestStart(bool force)
 {
     if (g_started)
         return;
     g_started = true;
-    // Under a hypervisor the network path may have neither DHCP nor an
-    // explicit static route, and even when configured the smoke task burns up
-    // to 15 s of kernel time on its sequence of timeouts: 5 s route wait,
-    // 2 s ICMP echo,
-    // 3 s DNS lookup, 5 s HTTP GET. None of that output is on the
-    // boot-smoke critical path, so skip the spawn entirely under
-    // emulation. Bare metal boots get the full coverage as before.
-    // The `netsmoke=force` cmdline flag opts in deliberately.
-    if (arch::IsEmulator() && !force_on_emulator)
+    // The probe resolves and contacts public hosts, so a release boot never
+    // runs it unasked. Test builds run it on bare metal; under a hypervisor
+    // the path may have no route, and the task then burns up to 15 s on its
+    // timeouts, so they need `netsmoke=force` there (core/boot_optins.h).
+    if (!core::BootNetSmokeEnabled(core::kBootSelfTests, arch::IsEmulator(), force))
     {
-        arch::SerialWrite("[net-smoke] emulator detected — skipping (would burn ~15s on route/DNS/TCP timeouts; pass "
-                          "netsmoke=force to override)\n");
+        KLOG_INFO("net-smoke", "live network probe skipped; boot with netsmoke=force to run it");
         return;
     }
-    if (arch::IsEmulator() && force_on_emulator)
+    if (arch::IsEmulator())
     {
         arch::SerialWrite("[net-smoke] emulator detected but netsmoke=force set — running live probe\n");
     }

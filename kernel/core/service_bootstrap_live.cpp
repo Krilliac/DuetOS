@@ -1,4 +1,5 @@
 #include "core/service_bootstrap_live.h"
+#include "core/boot_optins.h"
 #include "core/service_bootstrap_activation.h"
 #include "core/service_control_platform.h"
 
@@ -9,6 +10,7 @@
 #include "sched/sched.h"
 #include "service-package/generated_boot_service_package_data.h"
 #include "time/timekeeper.h"
+#include "util/build_config.h"
 #endif
 
 namespace duetos::core
@@ -698,17 +700,27 @@ constexpr const char* ServiceBootNotStartedWarning(ServiceBootBlockReason reason
         return "service not started: activation failed";
     case ServiceBootBlockReason::PassAborted:
         return "service not started: activation pass aborted";
+    case ServiceBootBlockReason::TestOnly:
+        return "service not started: test service, not autostarted in this build";
     }
     return "service not started: corrupt block reason";
+}
+
+// NUL-terminated copy of the manifest name, which is not NUL-terminated.
+void CopyServiceName(const ServiceManifestServiceV1& row, char (&out)[kServiceManifestServiceNameCapacity + 1])
+{
+    u32 index = 0;
+    for (; index < row.name_length && index < kServiceManifestServiceNameCapacity; ++index)
+        out[index] = static_cast<char>(row.name[index]);
+    out[index] = '\0';
 }
 
 void WarnServiceNotStarted(const ServiceManifestServiceV1& row, ServiceBootBlockReason reason)
 {
     // LogWithString writes the value immediately and keeps no pointer to it,
-    // so a stack copy of the (not NUL-terminated) manifest name is safe.
+    // so a stack copy of the name is safe.
     char service_name[kServiceManifestServiceNameCapacity + 1] = {};
-    for (u32 index = 0; index < row.name_length && index < kServiceManifestServiceNameCapacity; ++index)
-        service_name[index] = static_cast<char>(row.name[index]);
+    CopyServiceName(row, service_name);
     KLOG_WARN_S("svcboot", ServiceBootNotStartedWarning(reason), "name", service_name);
 }
 
@@ -832,6 +844,7 @@ void ServiceBootstrapLiveActivateAllV1()
     ServiceBootBlockReason blocked[kServiceBootstrapLiveServiceCapacityV1] = {};
     bool stalled[kServiceBootstrapLiveServiceCapacityV1] = {};
     u32 started = 0;
+    u32 test_only = 0;
     for (u32 topo_index = 0; topo_index < manifest_plan.topological_count; ++topo_index)
     {
         const u64 service_id = manifest_plan.topological_identities[topo_index];
@@ -850,6 +863,20 @@ void ServiceBootstrapLiveActivateAllV1()
             break;
         }
 
+        // The same test-build gate ServiceManagerStartAll applies: the demo
+        // echo daemon opens a listener, so a release boot does not start it
+        // even though the manifest carries it. `svc start` still does.
+        char service_name[kServiceManifestServiceNameCapacity + 1] = {};
+        CopyServiceName(manifest_plan.document.services[row_index], service_name);
+        if (!BootServiceAutostartEnabled(service_name, kBootSelfTests))
+        {
+            KLOG_INFO_S("svcboot", ServiceBootNotStartedWarning(ServiceBootBlockReason::TestOnly), "name",
+                        service_name);
+            blocked[row_index] = ServiceBootBlockReason::TestOnly;
+            ++test_only;
+            continue;
+        }
+
         if (inspect.snapshot.dependency_mask != 0)
         {
             const ServiceBootBlockReason wait = WaitForDependencies(authority.lifecycle, stage.service_count,
@@ -863,6 +890,7 @@ void ServiceBootstrapLiveActivateAllV1()
             case ServiceBootBlockReason::DependencyTimeout:
             case ServiceBootBlockReason::ActivationFailed:
             case ServiceBootBlockReason::PassAborted:
+            case ServiceBootBlockReason::TestOnly:
                 WarnServiceNotStarted(manifest_plan.document.services[row_index], wait);
                 blocked[row_index] = wait;
                 continue;
@@ -891,7 +919,7 @@ void ServiceBootstrapLiveActivateAllV1()
     if (!WaitForStartedServicesToSettle(authority.lifecycle, stage.service_count, blocked, stalled))
         KLOG_WARN("svcboot", "a started service did not declare readiness before the report");
     EmitBootReport(authority, blocked);
-    if (started == manifest_plan.topological_count)
+    if (started + test_only == manifest_plan.topological_count)
         KLOG_INFO("svcboot", "all boot services activated");
     else
         KLOG_INFO_V("svcboot", "boot services activated (rest blocked or failed; see report)", started);
@@ -919,7 +947,7 @@ bool ServiceBootstrapLiveReportRowAtV1(u32 index, ServiceBootReportRow* out)
     if (row.status != ServiceLifecycleStatus::Ok)
         return false;
     const u8 raw_block = g_service_bootstrap_live.boot_block_reasons[index];
-    if (raw_block > static_cast<u8>(ServiceBootBlockReason::PassAborted))
+    if (raw_block > static_cast<u8>(ServiceBootBlockReason::TestOnly))
         return false;
     *out = ServiceBootReportRow{reinterpret_cast<const char*>(document.services[index].name),
                                 document.services[index].name_length, row.snapshot.phase, row.snapshot.readiness,

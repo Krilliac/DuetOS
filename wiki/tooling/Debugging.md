@@ -44,7 +44,8 @@ panic dumps interactively.
 The kernel shell also exposes ~15 `inspect *` subcommands that read
 cheap counter accessors across every subsystem (sched / mm / fs /
 net / sync / lockdep / event-trace / perf / nmi-watchdog), plus
-`domain list` / `domain restart` for live driver-domain control,
+`module status/start/stop/restart/dump` for live driver-domain control
+(`domain` is a deprecated alias),
 `cpufeatures` rollup, and `tracer dump|kind|reset` / `perf dump` /
 `lockdep panic on|off`.
 
@@ -52,8 +53,10 @@ net / sync / lockdep / event-trace / perf / nmi-watchdog), plus
 
 `kernel/debug/breakpoints.cpp` exposes a kernel-mode breakpoint
 subsystem with hardware DR gates. Phase 4 added static `KBP_PROBE`
-macros that compile to a single `int3` if the matching breakpoint is
-armed; today there are sites at `panic.enter`, `sandbox.denial`,
+macros. `KBP_PROBE` calls `ProbeFire`: a disarmed probe costs one byte
+load and compare; an armed one counts, adds a ring entry and logs. It
+does not trap. To stop in GDB, set a breakpoint on
+`duetos::debug::ProbeFire`. Today there are sites at `panic.enter`, `sandbox.denial`,
 `win32.stub_miss`, `mm.kernel_pagefault`, `trap.kernel_gpf`,
 `trap.kernel_ud`, `mm.heap_alloc_fail`, `mm.phys_alloc_fail`,
 `smp.ap_online`, `ring3.spawn`, `proc.create`, `proc.destroy`,
@@ -61,7 +64,7 @@ armed; today there are sites at `panic.enter`, `sandbox.denial`,
 `sched.context_switch`, plus 8 `KBP_PROBE` sites covering kernel-fault,
 OOM, SMP, loader, and exit edges.
 
-`SYS_DEBUG` is gated by `kCapDebug`.
+`SYS_BP_INSTALL` and `SYS_BP_REMOVE` are gated by `kCapDebug`.
 
 ### Runtime Invariant Checker
 
@@ -77,7 +80,15 @@ OOM, SMP, loader, and exit edges.
   full `.text`; the spot hash covers `kernel_main`-anchored hot
   windows; both must match)
 
-A violation raises a panic with the failing invariant named.
+The response depends on the finding:
+
+- **Heal:** IDT, GDT, syscall MSRs, CR0.WP, CR4.SMEP/SMAP, EFER.NXE.
+- **Isolate** (task killed): task stack overflow, RSP out of range.
+- **Panic:** zero stack canary, modified `.text`, FeatureControl
+  unlocked, heap pool mismatch or underflow, frame overflow.
+
+Everything else is only logged and counted, including
+`KernelFnTableModified`, `TaskStackRipCorrupt` and `KernelPteWxFlipped`.
 
 ## Off-target Tooling
 
@@ -215,7 +226,7 @@ The crash dump path lives in `kernel/diag/` (`diag_decode.cpp`,
 - Decodes register bits (CR0, CR4, EFER, RFLAGS).
 - Symbolizes RIP, RSP, RBP, CR2 against the embedded symbol table.
 - Tags VA regions (cr2/rsp/rbp/rip vs known mm regions).
-- Prints peer-CPU NMI snapshots (when SMP lands).
+- Prints peer-CPU NMI snapshots.
 - Prints per-CPU held-locks.
 - Prints the last N klog ring entries inline.
 - Snapshots Architectural LBR (when CPU supports it).

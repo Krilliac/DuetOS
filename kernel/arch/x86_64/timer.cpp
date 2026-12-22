@@ -16,6 +16,7 @@
 #include "debug/probes.h"
 #include "diag/boot_observe.h"
 #include "diag/fix_journal.h"
+#include "core/boot_optins.h"
 #include "log/klog.h"
 #include "sched/sched.h"
 
@@ -196,6 +197,7 @@ void TimerHandler()
         // so the delta we measure excludes the heartbeat itself.
         const u64 byte_count_before = SerialBytesWritten();
 
+        if (core::BootTickHeartbeatDue(g_ticks, kTickFrequencyHz, core::SerialTraceEnabled()))
         {
             // One SerialLineGuard for the whole line. Without it this is
             // three separate lock acquisitions, and a peer CPU's guarded

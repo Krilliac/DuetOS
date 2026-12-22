@@ -70,9 +70,10 @@ report **no** IOMMU — add `-device intel-iommu` to exercise the VT-d path.
 
 ## Build Flags
 
-Translation is **ON by default** with the strict policy. Boot with
-`iommu=off` to disable it; `hw-safe=1` also disables it unless an `iommu=`
-policy is given.
+Translation is **ON by default** with the strict policy. `iommu=off` on the
+kernel command line skips it for one boot; `hw-safe=1` also disables it
+unless an `iommu=` policy is given. `-DDUETOS_IOMMU_ENABLE=OFF` builds
+without it:
 
 | Flag | Effect | Accessor |
 |------|--------|----------|

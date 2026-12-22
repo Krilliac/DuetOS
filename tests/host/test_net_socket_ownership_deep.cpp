@@ -290,8 +290,8 @@ void TestDnsReceiptIsolation()
     const Ipv4Address dns_server{{10, 0, 0, 53}};
     ArpInsert(0, dns_server, MacAddress{{0x52, 0x54, 0, 0, 0, 53}});
 
-    // Process A starts a lookup; process B's lookup supersedes it before
-    // A's poll completes; B's answer arrives.
+    // Processes A and B look up different names at the same time; B's answer
+    // arrives first.
     DnsQueryReceipt receipt_a = kInvalidDnsQueryReceipt;
     CHECK(NetDnsQueryA(0, dns_server, "a.example", kPidA, &receipt_a));
     CHECK(DnsQueryReceiptIsValid(receipt_a));
@@ -306,10 +306,10 @@ void TestDnsReceiptIsolation()
     OutboundDatagram query_b{};
     CHECK(PopDatagram(tx, query_b));
 
-    // Before B's answer: A is told it was superseded, B is pending.
+    // Before any answer both are pending.
     DnsResult a_result = NetDnsResultRead(receipt_a);
     CHECK(!a_result.resolved);
-    CHECK(a_result.superseded);
+    CHECK(!a_result.superseded);
     DnsResult b_result = NetDnsResultRead(receipt_b);
     CHECK(!b_result.resolved);
     CHECK(!b_result.superseded);
@@ -319,7 +319,7 @@ void TestDnsReceiptIsolation()
     // A never reads B's answer; B does.
     a_result = NetDnsResultRead(receipt_a);
     CHECK(!a_result.resolved);
-    CHECK(a_result.superseded);
+    CHECK(!a_result.superseded);
     CHECK(a_result.ip.octets[3] == 0);
     b_result = NetDnsResultRead(receipt_b);
     CHECK(b_result.resolved);
@@ -331,10 +331,10 @@ void TestDnsReceiptIsolation()
     const DnsResult forged_result = NetDnsResultRead(forged);
     CHECK(!forged_result.resolved);
 
-    // A's late reply (its port was unbound when B superseded it) changes
-    // nothing for either receipt.
+    // A's reply decides A's receipt and leaves B's alone.
     DispatchDnsAnswer(query_a, 11);
-    CHECK(!NetDnsResultRead(receipt_a).resolved);
+    a_result = NetDnsResultRead(receipt_a);
+    CHECK(a_result.resolved && a_result.ip.octets[3] == 11);
     b_result = NetDnsResultRead(receipt_b);
     CHECK(b_result.resolved && b_result.ip.octets[3] == 22);
 
@@ -347,7 +347,7 @@ void TestDnsReceiptIsolation()
     DispatchDnsAnswer(query_k, 33);
     const DnsResult k_result = NetDnsResultRead(kernel_receipt);
     CHECK(k_result.resolved && k_result.ip.octets[3] == 33);
-    CHECK(NetDnsResultRead(receipt_b).superseded);
+    CHECK(NetDnsResultRead(receipt_b).ip.octets[3] == 22);
 }
 
 } // namespace

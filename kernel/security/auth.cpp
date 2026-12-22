@@ -408,11 +408,11 @@ u64 NowNs()
 
 // Set the (possibly empty) password on an account slot. Empty
 // password => has_password = false and the record is zeroed; the
-// account can be logged into by supplying an empty password (the
-// guest seed relies on this). Non-empty password => a fresh
-// Argon2id record is derived (V2 default; see password_hash.cpp's
-// PasswordHashCreateV2). PBKDF2 fallback fires only when Argon2id
-// can't run (KMalloc exhaustion under heavy heap pressure).
+// account can be logged into by supplying an empty password.
+// Non-empty password => a fresh Argon2id record is derived (V2
+// default; see password_hash.cpp's PasswordHashCreateV2). PBKDF2
+// fallback fires only when Argon2id can't run (KMalloc exhaustion
+// under heavy heap pressure).
 //
 // Must be called OUTSIDE g_auth_lock (PasswordHashCreateV2 allocates
 // Argon2id scratch via KMalloc).
@@ -473,8 +473,8 @@ Account* FindAccountLocked(const char* username)
 //
 // There is no well-known default credential. `admin` is seeded with a
 // random one-time password written to the local console and shown on
-// the local login screen; `guest` is seeded disabled (random password
-// nobody is told). Boot self-test builds seed `admin` with
+// the local login screen; `guest` is seeded disabled (a record no password
+// matches). Boot self-test builds seed `admin` with
 // kAuthBootSelfTestPassword for the in-kernel self-tests and rotate it
 // to a one-time password when AuthEndBootSelfTestWindow runs.
 //
@@ -492,8 +492,6 @@ constexpr u32 kFirstBootPasswordChars = 16;
 // 32 symbols (5 bits each, no 'l'/'1'/'0'/'8' look-alikes): 16 chars = 80 bits.
 constexpr char kFirstBootAlphabet[] = "abcdefghijkmnopqrstuvwxyz2345679";
 static_assert(sizeof(kFirstBootAlphabet) - 1u == 32u, "alphabet must be 32 symbols (5-bit mask)");
-constexpr u32 kDisabledPasswordChars = 48;
-static_assert(kDisabledPasswordChars < kAuthPasswordMax, "disabled password must fit the password cap");
 
 constinit char g_first_boot_pw[kFirstBootPasswordChars + 1] = {};
 constinit bool g_first_boot_pw_active = false;
@@ -502,6 +500,18 @@ constinit bool g_selftest_window_open = false;
 constinit bool g_selftest_window_closed = false;
 constinit bool g_selftest_rotating = false;
 
+// Make `a` a disabled account: it holds a record no password derives to (the
+// decoy's shape: random salt and tag, the same algorithm and cost as a real
+// record). A refused login costs the same as any other, and creating it runs
+// no KDF. It also does not depend on the RNG's quality: a predicted tag
+// still cannot be turned into a password, while a predicted random password
+// could simply be typed. Call OUTSIDE g_auth_lock.
+void SetDisabledAccountRecord(Account* a)
+{
+    duetos::security::PasswordHashCreateDecoyV2(&a->record);
+    a->has_password = true;
+}
+
 // Fill `out[0..n)` with random alphabet symbols and NUL-terminate at out[n].
 // Returns true when the pool is seeded from hardware (core::RandomIsSeeded:
 // >= 32 credited RDSEED/RDRAND/TPM/virtio-rng bytes), the same predicate
@@ -509,15 +519,16 @@ constinit bool g_selftest_rotating = false;
 // CPU RNG that answers the probe but fails while seeding leaves only a
 // TSC seed, which a local attacker can partly model, so the caller marks
 // the credential weak. AuthInit runs before TPM / virtio-rng bring-up, so
-// there is no other entropy source to wait for; we still draw it and the
-// forced change at first login replaces it.
+// the only other source to wait for is the TSC-jitter collector, which the
+// boot runs first (BootBringupDesktop); if that fails too we still draw the
+// password and the forced change at first login replaces it.
 bool RandomPasswordInto(char* out, u32 n)
 {
     const bool hardware = duetos::core::RandomIsSeeded();
-    u8 raw[kDisabledPasswordChars];
-    if (n > kDisabledPasswordChars)
+    u8 raw[kFirstBootPasswordChars];
+    if (n > kFirstBootPasswordChars)
     {
-        n = kDisabledPasswordChars;
+        n = kFirstBootPasswordChars;
     }
     duetos::core::RandomFillBytes(raw, n);
     for (u32 i = 0; i < n; ++i)
@@ -677,8 +688,8 @@ bool AdminHoldsSelfTestCredential()
 }
 
 // A store written by an older build may carry a passwordless guest, which
-// VerifyPasswordOnAccount would accept with an empty password. Give it a
-// random password nobody is told (disabled), like a freshly seeded guest.
+// VerifyPasswordOnAccount would accept with an empty password. Disable it,
+// like a freshly seeded guest.
 void DisablePasswordlessGuest()
 {
     bool passwordless = false;
@@ -696,11 +707,8 @@ void DisablePasswordlessGuest()
     {
         return;
     }
-    char pw[kDisabledPasswordChars + 1];
-    (void)RandomPasswordInto(pw, kDisabledPasswordChars);
     Account fresh{};
-    SetAccountPassword(&fresh, pw);
-    SecureZero(pw, sizeof(pw));
+    SetDisabledAccountRecord(&fresh);
     bool installed = false;
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
@@ -717,7 +725,7 @@ void DisablePasswordlessGuest()
     if (installed)
     {
         (void)AuthSavePersisted();
-        KLOG_WARN("auth", "restored store had a passwordless guest: disabled it (random password)");
+        KLOG_WARN("auth", "restored store had a passwordless guest: disabled it");
     }
 }
 
@@ -1161,11 +1169,6 @@ void AuthInit()
     {
         admin_pw_weak = !RandomPasswordInto(admin_pw, kFirstBootPasswordChars);
     }
-    // Guest is disabled: a random password that is never stored anywhere
-    // else or shown to anyone.
-    char guest_pw[kDisabledPasswordChars + 1];
-    (void)RandomPasswordInto(guest_pw, kDisabledPasswordChars);
-
     // Prepare the built-in admin/guest seeds OUTSIDE g_auth_lock because
     // PasswordHashCreateV2 allocates Argon2id scratch via KMalloc.
     Account default_admin{};
@@ -1182,10 +1185,9 @@ void AuthInit()
     Account default_guest{};
     default_guest.in_use = true;
     default_guest.role = AuthRole::Guest;
-    SetAccountPassword(&default_guest, guest_pw);
+    SetDisabledAccountRecord(&default_guest);
     StrCopy(default_guest.name, "guest", kAuthNameMax);
     default_guest.created_ns = NowNs();
-    SecureZero(guest_pw, sizeof(guest_pw));
 
     // Seed default admin/guest FIRST so the live table always starts from a
     // clean fail-closed baseline before probing persisted sealed storage.

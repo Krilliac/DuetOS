@@ -4,7 +4,7 @@
 >
 > **Execution context:** Userland (D3D DLLs) -> kernel Vulkan ICD (D3D11) or shared software rasterizer (D3D9/12) -> SYS_GDI_BITBLT -> compositor
 >
-> **Maturity:** v0.2 — `D3D{9,11,12}CreateDevice` -> `Clear` + `Draw*` -> `Present` works on the canonical Win SDK ABI. D3D11 swap chains record Clear/Draw as real VkOps replayed by the kernel ICD; D3D9/D3D12 stay on the userland software rasterizer. No real GPU. Bound VS/PS DXBC runs in a userland VM (D3D11 and D3D12).
+> **Maturity:** v0.2 — `D3D{9,11,12}CreateDevice` -> `Clear` + `Draw*` -> `Present` works on the canonical Win SDK ABI. D3D11 swap chains record Clear/Draw as real VkOps replayed by the kernel ICD; D3D9/D3D12 stay on the userland software rasterizer. No real GPU. D3D11 and D3D12 vertex and pixel shaders run in a software VM; D3D9 has no app shaders, depth test or texture sampling.
 
 ## Overview
 
@@ -89,19 +89,27 @@ The userland `d3dcompiler.dll` (source:
 `D3DReflect` / `D3DDisassemble`. The compiler is real but the
 HLSL subset is small:
 
-- Lexer recognises the `float`/`floatN`/`int`/`uint`/`half`/
-  `Texture2D`/`SamplerState` keyword set, identifiers, decimal
-  numbers (with optional `f` / `h` suffix), line + block
-  comments, and the punctuation needed for the supported
-  grammar. `for` is lexed but not parsed: there are no loops.
-- Parser is recursive-descent over a top-level grammar of
-  struct declarations, `cbuffer` blocks, and function
-  definitions; statements are `return`, local-decl with
-  optional initialiser, `if` / `else`, `discard`, and
-  expression-statements; expressions are arithmetic with
-  `+ - * /`, comparisons, unary `-`, parenthesisation, field
-  access (`.xyzw`), function calls (`Sample` and a set of math
-  intrinsics), and type constructors (`float4(x, y, z, w)`).
+- Lexer recognises the type keywords (`float`/`floatN`,
+  `float4x4`/`matrix`, `int`/`uint`/`half`/`bool`, `Texture2D`,
+  `SamplerState`), identifiers, decimal numbers (with optional `f` /
+  `h` suffix), comments, and the punctuation of the grammar below.
+  There is no preprocessor: `#` lines are skipped, and the `defines`
+  and include handler arguments are ignored.
+- Parser is recursive-descent over struct declarations, `cbuffer`
+  blocks, texture and sampler globals and functions. Statements are
+  blocks, local declarations with an optional initialiser,
+  expression statements, `if`/`else`, `discard` and `return`. There
+  are no loops.
+- Expressions are `+ - * /`, the comparisons `< > <= >= == !=`,
+  assignment (with a write mask), unary `-`, parentheses, field access
+  and swizzles, type constructors, `tex.Sample`, and the intrinsics
+  `mul`, `dot`, `lerp`, `saturate`, `abs`, `clip`, `min`, `max`,
+  `clamp`, `sin`, `cos`, `normalize`, `length`, `sqrt`, `rsqrt`,
+  `frac`, `floor`, `ceil`, `trunc`, `round`, `log2` and `exp2`. No
+  logical operators, `?:` or `%`.
+- GAP: source outside this subset that still looks like a shader
+  compiles with `S_OK` to a placeholder blob with no shader
+  instructions.
 - Bytecode emitter produces a deterministic DXBC-shaped blob:
   `DXBC` magic + 16-byte FNV-1a-derived hash + reserved + total
   size + chunk directory pointing at SHEX (executable opcode
@@ -109,28 +117,30 @@ HLSL subset is small:
   and STAT (node + token totals).
 
 The blob is wrapped in an `ID3DBlob` with the canonical COM
-shape (IUnknown + GetBufferPointer + GetBufferSize).
-`d3d11.dll` and `d3d12.dll` decode bound VS/PS bytecode and run
-it at draw time in the userland DXBC VM
-(`userland/libs/dx_dxbc_vm.h`), with depth test and texture
-sampling in `dx_raster.h`. `d3d9.dll` runs no app shaders.
-
-The compiler also guarantees that:
+shape (IUnknown + GetBufferPointer + GetBufferSize). D3D11 and
+D3D12 run the bytecode in the software VM
+(`userland/libs/dx_dxbc_vm.h`), and:
 
 - A second compile of identical source produces a byte-exact
   blob (deterministic hash).
-- `D3DReflect` round-trips the blob (echoes the source bytes
-  in a refcounted blob the caller can poke directly).
+- STUB: `D3DReflect` ignores the requested interface ID and returns
+  an `ID3DBlob` copy of the input with `S_OK`, so a caller that asked
+  for `ID3D11ShaderReflection` calls through the wrong vtable.
 - `DuetOS_D3DCompiler_PeekBlobMagic(blob)` returns the `DXBC`
   magic for smoke tests.
 
-## What Returns E_NOTIMPL
+## What Is Not Implemented
 
-- Geometry / hull / domain / compute shaders never run. D3D11's
-  `Create*Shader` for these stages still returns `S_OK` with a
-  placeholder object.
-- Cross-DLL DXGI <-> D3D11/12 swap-chain marriage (each DLL's
-  swap chain is self-contained today).
+D3D11 and D3D12 execute a DXBC SM4/SM5 subset for vertex and pixel
+shaders in a software VM, with depth testing, blending and texture
+sampling (D3D11 also stencil), within the `DXBC_MAX_*` caps in
+`dx_dxbc_vm.h`. Without:
+
+- Geometry, hull, domain or compute shaders. On D3D11 their create
+  calls still return `S_OK`, with an object that is never run.
+- D3D9 app shaders, depth test and texture sampling.
+- D3D12 on a DXGI swap chain. With D3D11 it works: `GetBuffer` hands out
+  a bridge object that D3D11 accepts as a render target and as a texture.
 - Fence-driven GPU sync beyond software-immediate completion.
 - D3D9 fixed-function lighting / texture stages.
 
@@ -250,11 +260,10 @@ and [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 
 The D3D and DXGI DLL sources carry only a few `// STUB:` /
 `// GAP:` markers — this page is the fuller limit inventory. See
-[What Returns E_NOTIMPL](#what-returns-e_notimpl) above for the
-per-feature list (no cross-DLL DXGI marriage, no fixed-function D3D9
-lighting). When VS/PS DXBC is bound, D3D11 and D3D12 run it in the
-userland VM (`userland/libs/dx_dxbc_vm.h`), not on a GPU; the Vulkan
-back end's own pipeline is fixed-function pass-through.
+[What Is Not Implemented](#what-is-not-implemented) above for the
+per-feature list. `d3dcompiler.dll` compiles a small HLSL subset to
+DXBC, which the D3D11/D3D12 software VM runs; the Vulkan path itself is
+fixed-function pass-through.
 
 D3D9 limits:
 

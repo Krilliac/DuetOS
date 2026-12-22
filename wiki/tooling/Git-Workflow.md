@@ -130,9 +130,9 @@ tools/parallel/release.sh <sub>                   # push the session branch when
 tools/parallel/release.sh <sub> --merge           # ...and merge to main (explicit opt-in)
 ```
 
-- **`claim.sh`** rebases on `origin/main`, registers this session as
-  owning the named subsystem + file globs, warns on already-claimed
-  files, and keeps you on your `claude/*` session branch. Session
+- **`claim.sh`** never rebases. It checks that the remote session branch
+  is an ancestor of `HEAD`, refuses a claim whose scope overlaps an
+  active one, then commits and pushes the claim. Session
   identity defaults to host-PID; override with `CLAUDE_SESSION_ID`.
 - **`status.sh`** prints each session block and flags the real conflict:
   two live (🟢) claims owning the same path. Completed (✅) claims have

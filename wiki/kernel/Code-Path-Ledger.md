@@ -176,9 +176,7 @@ duetos::diag::FixJournalInit();
 DUETOS_BOOT_SELFTEST(duetos::diag::FixJournalSelfTest());
 
 duetos::diag::KPathInit();
-duetos::core::InitcallRegisterOrPanic(
-    duetos::core::Phase::Earlycon, "kpath-selftest",
-    []() { return duetos::diag::KPathSelfTest(); });
+DUETOS_BOOT_SELFTEST(duetos::diag::KPathSelfTest());
 ```
 
 `KPathInit` is idempotent. The counters are `.bss`-zeroed, so any
@@ -196,7 +194,7 @@ duetos::diag::KPathPersistInstall();
 
 ## Self-test
 
-`KPathSelfTest()` (registered as `Phase::Earlycon` initcall):
+`KPathSelfTest()` (called through `DUETOS_BOOT_SELFTEST` in `boot_bringup.cpp`):
 
 1. Fires a `KPATH(SelfTest, "kpath.selftest.site")` macro 1000 times,
    asserts the counter rose by exactly 1000.
@@ -205,7 +203,7 @@ duetos::diag::KPathPersistInstall();
 3. Bumps `KPathHitSyscall(0xFE)` and `KPathHitVector(0xFD)` once each;
    asserts the deltas equal 1.
 
-Emits `[smoke] kpath=ok sites_visited=<n>` via `KLOG_INFO` on pass.
+Writes `[smoke] kpath=ok sites=<n>` to raw serial (`SerialWrite`) on pass.
 On failure, fires `kBootSelftestFail` with a per-check value so an
 attached GDB can `b duetos::debug::ProbeFire` and halt at the exact
 mismatch.

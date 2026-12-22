@@ -884,6 +884,9 @@ void LogEntry(const DirEntry& e)
     HostSerialWriteHex(static_cast<u64>(e.attributes));
     HostSerialWriteFatAttr(static_cast<u64>(e.attributes));
 #else
+    // A directory listing of the user's files: trace only.
+    if (!::duetos::core::SerialTraceEnabled())
+        return;
     using arch::SerialWrite;
     using arch::SerialWriteHex;
     SerialWrite("[fs/fat32]   - ");

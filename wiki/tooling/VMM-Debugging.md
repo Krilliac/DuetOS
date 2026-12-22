@@ -128,7 +128,7 @@ If you want kernel breakpoints in the VS editor UI instead of the gdb TUI, the [
 
 ### After connect (either flow)
 
-1. **Set kernel breakpoints.** In the gdb TUI: `b kernel_main`, `b kernel/sched/sched.cpp:42`. In VS editor: click the gutter. They're real breakpoints — the GDB stub plants `0xCC` at the resolved guest VA.
+1. **Set kernel breakpoints.** In the gdb TUI: `b kernel_main`, `b kernel/sched/sched.cpp:42`. In VS editor: click the gutter. They're real breakpoints — the GDB stub plants `0xCC` at the resolved guest VA. GAP: the VA must resolve when the breakpoint is planted. Before the guest turns paging on (including the initial stop) the stub drops the breakpoint but still answers `OK`, so gdb believes it is set and the guest runs past it. There is no pending list.
 2. Continue: `c` in gdb, F5 in VS. The guest runs until a breakpoint fires.
 3. When stopped:
    - **Call stack:** `bt` (gdb) or VS's Call Stack window.
@@ -164,6 +164,13 @@ These also work without VS — any gdb client (Eclipse, CLion, command-line gdb)
 ## Path B — Native attach + bridge (host VMM + guest data in one window)
 
 This is what you use when you want VS to drive `duetos-vmm.exe` as the debuggee — seeing host VMM C++ (the `Vmm` class, `GuestMemory`, exit handlers) — and ALSO be able to inspect or modify guest kernel state from the same window via the bridge surface.
+
+**GAP: as built, Path B cannot halt at a guest breakpoint.** With the
+default arguments (`--gdb 1234 --break`), `Run()` waits for a gdb client
+before the guest starts. Without `--gdb` the partition is created without
+debug exits, so guest `#BP` / `#DB` never reach the bridge. `Bp` also
+returns false until the guest turns paging on. The breakpoint steps below
+describe the intended flow.
 
 ### What you get
 
@@ -365,7 +372,7 @@ See [Windows-VMM.md](Windows-VMM.md) for the full flag list. The debugger-releva
 
 ### "I want to step through `kernel_main` start to finish."
 
-Path A. F5 the *Attach (in-house VMM)* config, set F9 at the first line of `kernel_main` in the kernel source, F5 to continue from the GDB-stub's auto-halt. When it hits, F10/F11.
+Path A. F5 the *Attach (in-house VMM)* config, set F9 at the first line of `kernel_main` in the kernel source, F5 to continue from the GDB-stub's auto-halt. When it hits, F10/F11. GAP: the auto-halt is before paging is on, where the stub drops breakpoints (see "After connect"), so this one does not fire.
 
 ### "I want to know what `g_ticks` is right now."
 
@@ -453,7 +460,7 @@ This happens if `Claim()` was called and not `Release()`'d before instance #2 (G
 
 ### GDB stub session can't read kernel memory until paging is up
 
-Both the GDB stub's `m`/`M` packets and the bridge's `Bp`/`ReadQ` use `Partition::TranslateGva` which requires guest paging to be set up. Before the kernel enables paging (which happens in the very first instructions of `boot.S` before `kernel_main`), guest VAs don't resolve. The GDB stub will return `E14`; bridge reads return 0. This is normal. Use addresses, not symbols, during pre-paging boot — or just set your breakpoint after `kernel_main`.
+Both the GDB stub's `m`/`M` packets and the bridge's `Bp`/`ReadQ` use `Partition::TranslateGva` which requires guest paging to be set up. Before the kernel enables paging (which happens in the very first instructions of `boot.S` before `kernel_main`), guest VAs don't resolve. The GDB stub returns `E14` for memory reads; bridge reads return 0. A `Z0` breakpoint planted then is dropped while the stub still answers `OK`, and bridge `Bp` returns false. Plant breakpoints only once paging is on.
 
 ### `gdb.exe` not found / can't attach via Path A
 

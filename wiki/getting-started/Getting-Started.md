@@ -21,6 +21,13 @@ DuetOS targets a Linux dev host. The compiler/build baseline is:
 - **CMake 3.25+**
 - **lld** (preferred kernel linker; `clang -fuse-ld=lld`)
 - **GNU assembler** via clang for `.S` files (Intel syntax)
+- **Ninja** (the presets use it)
+- **Python 3.11+**
+- **rustup**: `rust-toolchain.toml` pins `nightly-2026-01-15` with
+  `rust-src` and the `x86_64-unknown-none` target; configure fails
+  without `cargo`
+- `lld-link` and `llvm-objcopy` on `PATH` without a version suffix, and
+  `llvm-dlltool`
 - **NASM 2.16+** is reserved for hand-written boot ASM if/when it lands; not
   required today
 
@@ -33,6 +40,8 @@ sudo apt-get install -y \
     qemu-system-x86 grub-common grub-pc-bin grub-efi-amd64-bin \
     xorriso mtools ovmf
 ```
+
+Run `tools/dev/doctor.sh` before configuring.
 
 ## Build
 
@@ -63,22 +72,23 @@ the installer ships it.
 DUETOS_TIMEOUT=30 tools/qemu/run.sh build/x86_64-debug/duetos.iso
 ```
 
-A healthy boot ends with something like:
+The default boot ends at the login screen of the Duet desktop. The
+serial log reaches the `bringup-complete` metrics line and the login gate
+message. A host without KVM can need much more than 30 s.
 
-```
-[ring3] registered 0x26 DLL(s) pid=0x13
-[reg-fopen-test] ProductName="DuetOS" (type=1, size=7)
-[reg-fopen-test] /bin/hello.exe first two bytes: 0x4d 0x5a
-[reg-fopen-test] all checks passed
-Windows Kill 1.1.4 | Windows Kill Library 3.1.3
-Not enough argument. Use -h for help.
-[I] sys : exit rc val=0x1234
+To see a third-party PE run, select its smoke profile (raise
+`DUETOS_TIMEOUT` on a slow host):
+
+```bash
+DUETOS_SMOKE_PROFILE=pe-winkill tools/qemu/run.sh build/x86_64-debug/duetos.iso
 ```
 
-That last block is a real MSVC-built third-party Windows PE
-(`windows-kill.exe`) printing to our serial console after going through
-our PE loader, our production userland DLLs (counts in `wiki/Home.md`), our
-scheduler, and our syscalls.
+It prints `Windows Kill 1.1.4 | Windows Kill Library 3.1.3`. That is a
+real MSVC-built third-party Windows PE (`windows-kill.exe`) printing to
+our serial console after going through our PE loader, our production
+userland DLLs (counts in `wiki/Home.md`), our scheduler, and our
+syscalls. The `[reg-fopen-test]` self-test lines appear only on bare
+metal.
 
 ## Run the Hosted Tests
 

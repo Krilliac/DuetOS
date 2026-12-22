@@ -117,7 +117,8 @@ bool ParsePort(const char* s, u16* out)
 
 void PrintUsage()
 {
-    OutLn("RESOLVER: usage: resolver status | lookup NAME | mdns on|off | mdns respond on [LABEL]|off |");
+    OutLn(
+        "RESOLVER: usage: resolver status | lookup NAME | cache | flush | mdns on|off | mdns respond on [LABEL]|off |");
     OutLn("          doh on IPV4 HOST [PORT] [fallback] | doh off | doq on IPV4 HOST [PORT] [fallback] | doq off");
 }
 
@@ -267,9 +268,10 @@ void CmdLookup(const char* name)
         SetExit(1);
         return;
     }
+    bool no_such_name = false;
     for (u32 i = 0; i <= kLookupWaitTicks; ++i)
     {
-        const net::DnsResult r = net::NetDnsResultRead(receipt);
+        const net::DnsResult r = net::NetDnsResultWait(receipt, 1);
         if (r.resolved)
         {
             Out("RESOLVER LOOKUP OK ");
@@ -283,15 +285,47 @@ void CmdLookup(const char* name)
             return;
         }
         if (r.superseded)
+        {
+            no_such_name = r.no_such_name;
             break;
-        duetos::sched::SchedSleepTicks(1);
+        }
     }
     Out("RESOLVER LOOKUP FAIL ");
     Out(name);
     Out(" (via ");
     Out(RouteName(route));
-    OutLn(": no answer)");
+    OutLn(no_such_name ? ": no such name)" : ": no answer)");
     SetExit(1);
+}
+
+void CmdCacheList()
+{
+    namespace net = duetos::net;
+    u32 slots = 0;
+    u32 listed = 0;
+    net::DnsCacheView view{};
+    (void)net::NetDnsCacheRead(0, &view, &slots);
+    for (u32 i = 0; i < slots; ++i)
+    {
+        if (!net::NetDnsCacheRead(i, &view, nullptr))
+            continue;
+        ++listed;
+        Out(view.name);
+        for (u32 a = 0; a < view.addr_count; ++a)
+        {
+            Out(" ");
+            OutIpv4(view.addrs[a].octets);
+        }
+        if (view.addr_count == 0)
+            Out(" (no such name)");
+        Out(" ttl=");
+        OutDec(view.ttl_secs);
+        OutLn("s");
+    }
+    Out("RESOLVER CACHE: ");
+    OutDec(listed);
+    OutLn(" names");
+    SetExit(0);
 }
 
 } // namespace
@@ -314,6 +348,27 @@ void CmdResolver(u32 argc, char** argv)
             return;
         }
         CmdLookup(argv[2]);
+        return;
+    }
+    if (TokEq(sub, "cache") || TokEq(sub, "flush"))
+    {
+        // The names tell which sites other users and programs visited.
+        if (!RequireAdmin())
+            return;
+        if (argc != 2)
+        {
+            PrintUsage();
+            SetExit(2);
+            return;
+        }
+        if (TokEq(sub, "cache"))
+        {
+            CmdCacheList();
+            return;
+        }
+        duetos::net::NetDnsCacheFlush();
+        OutLn("RESOLVER: cache flushed");
+        SetExit(0);
         return;
     }
     if (TokEq(sub, "mdns"))

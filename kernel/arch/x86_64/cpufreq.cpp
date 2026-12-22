@@ -3,6 +3,7 @@
 #include "arch/x86_64/cpu_info.h"
 #include "arch/x86_64/cpu_sensor_math.h"
 #include "arch/x86_64/cpufreq_msr.h"
+#include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/msr_safe.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
@@ -252,7 +253,10 @@ void CpuFreqProbe()
 
     if (!r.valid)
     {
-        KLOG_WARN("arch/cpufreq", "no readable frequency interface - reporting unsupported, not 0 MHz");
+        // Expected in a VM, which answers no frequency MSR; a warning on real hardware.
+        const core::LogLevel level = arch::IsEmulator() ? core::LogLevel::Info : core::LogLevel::Warn;
+        core::Log(level, "arch/cpufreq", "no readable frequency interface - reporting unsupported, not 0 MHz", __FILE__,
+                  __LINE__);
         SerialLineGuard unsupported_guard;
         SerialWrite("[cpufreq] source=none freq=unsupported control=");
         SerialWrite(CpuFreqMechanismName(caps.mechanism));

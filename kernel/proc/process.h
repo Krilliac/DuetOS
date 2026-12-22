@@ -2050,6 +2050,7 @@ struct Process
     // returns 0 in that case, matching real Win32's "no module
     // for the EXE" semantics for non-Win32 callers.
     u64 pe_image_base;
+    u64 pe_image_size; // SizeOfImage of the EXE; runtime DLL placement keeps out of it
 
     // Per-process stdin ring buffer. Producer is the kbd-reader
     // task in core/main.cpp's keyboard dispatch (after login is
