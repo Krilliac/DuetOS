@@ -12066,3 +12066,14 @@ add_host_test(dll_base_picker)
 add_host_test(virtio_blk_selftest_scratch)
 target_compile_definitions(test_virtio_blk_selftest_scratch PRIVATE DUETOS_HOST_TEST=1)
 add_test(NAME vblk_scratch_marker COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-vblk-scratch-marker.py")
+
+# s-disk-safety: the real exfat.cpp against a disk that is swapped under a
+# mount.
+foreach(exfat_case exfat_stale_device)
+    add_host_test(${exfat_case})
+    target_compile_definitions(test_${exfat_case} PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(test_${exfat_case} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat.cpp")
+    add_dependencies(test_${exfat_case} duetos_exfat_host_rust)
+    target_link_libraries(test_${exfat_case} PRIVATE "${DUETOS_EXFAT_HOST_STATICLIB}")
+    set_property(TARGET test_${exfat_case} APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}")
+endforeach()
