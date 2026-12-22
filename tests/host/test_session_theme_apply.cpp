@@ -11,6 +11,7 @@
 // keep the colours that were last published to them.
 
 #include "accessibility/a11y_compositor.h"
+#include "accessibility/speech_output.h"
 #include "apps/calculator.h"
 #include "apps/imageview.h"
 #include "apps/settings.h"
@@ -89,6 +90,12 @@ u32 g_cursor_calls = 0;
 // The one file on the fake volume. Empty: no saved session.
 std::string g_session_cfg;
 std::string g_console;
+
+// What reached the narrator voice; 0 calls = the key was ignored.
+u32 g_speech_rate = 0;
+u32 g_speech_rate_calls = 0;
+u32 g_speech_volume = 0;
+u32 g_speech_volume_calls = 0;
 
 constexpr duetos::drivers::video::WindowHandle kSettingsWindow = 3u;
 
@@ -289,6 +296,19 @@ A11yCompositorBridge& GlobalA11yCompositor() noexcept
 {
     std::abort(); // no payload here turns the screen reader on
 }
+namespace speech
+{
+void SpeechSetRate(u32 pct)
+{
+    g_speech_rate = pct;
+    ++g_speech_rate_calls;
+}
+void SpeechSetVolume(u32 pct)
+{
+    g_speech_volume = pct;
+    ++g_speech_volume_calls;
+}
+} // namespace speech
 } // namespace duetos::accessibility
 
 namespace duetos::arch
@@ -537,6 +557,40 @@ void TestNothingToRepublish()
     }
 }
 
+// The narrator's saved voice reaches it. A value out of range is ignored, not
+// clamped: the file is damaged, and the default voice is the safe one.
+void TestSpeechSettingsAreRestored()
+{
+    struct Case
+    {
+        const char* rate;
+        const char* volume;
+        bool taken;
+        u32 rate_pct;
+        u32 volume_pct;
+    };
+    constexpr Case kCases[] = {
+        {"50", "0", true, 50, 0},      {"300", "100", true, 300, 100}, {"175", "40", true, 175, 40},
+        {"49", "101", false, 0, 0},    {"301", "101", false, 0, 0},    {"0", "4294967296", false, 0, 0},
+        {"fast", "loud", false, 0, 0}, {"", "", false, 0, 0},          {"-60", "-1", false, 0, 0},
+    };
+    for (const Case& c : kCases)
+    {
+        BootWithTheme(v::ThemeId::Duet);
+        g_speech_rate = g_speech_rate_calls = g_speech_volume = g_speech_volume_calls = 0;
+        g_session_cfg = std::string("theme=duetlight\na11y.speech_rate=") + c.rate +
+                        "\na11y.speech_volume=" + c.volume + "\n";
+        duetos::core::SessionRestoreApply();
+        EXPECT_EQ(g_speech_rate_calls, c.taken ? 1u : 0u);
+        EXPECT_EQ(g_speech_volume_calls, c.taken ? 1u : 0u);
+        EXPECT_EQ(g_speech_rate, c.rate_pct);
+        EXPECT_EQ(g_speech_volume, c.volume_pct);
+        // Neither value disturbs the theme in the same file.
+        ExpectPublished(v::ThemeId::DuetLight);
+        EXPECT_EQ(g_compose_count, 1u);
+    }
+}
+
 void TypeTheme(const char* name)
 {
     char cmd[] = "theme";
@@ -580,6 +634,7 @@ int main()
     TestEveryThemeIsRestoredWhole();
     TestTextModeBootComposesTheConsole();
     TestNothingToRepublish();
+    TestSpeechSettingsAreRestored();
     TestThemeCommandRepairsCurrentTheme();
     return ::duetos_host_test::finish_main(__FILE__);
 }
