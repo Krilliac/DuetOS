@@ -31,14 +31,14 @@ single-volume write-heavy profile warrants it.
 
 ## Capability / Privilege Surface
 
-FAT32 writes are gated by `kCapFsWrite` and reads by `kCapFsRead`.
-The gate is enforced in the **syscall layer**, not in `kernel/fs/`:
-the Linux ABI checks it in
-`kernel/subsystems/linux/syscall_io.cpp`,
-`kernel/subsystems/linux/syscall_fs_mut.cpp`, and
-`kernel/subsystems/linux/syscall_file.cpp`; the Win32 ABI gates it
-centrally through `SyscallGate` (`cap_table.def`). The FS backend
-trusts that the gate already ran. See
+FAT32 access is gated in the **syscall layer**, not in `kernel/fs/`; the
+FS backend trusts that the gate already ran. The Linux ABI checks it in
+`kernel/subsystems/linux/syscall_io.cpp`, `syscall_fs_mut.cpp` and
+`syscall_file.cpp`. For Win32, `SYS_FILE_OPEN` checks `kCapFsRead` and
+`SYS_FILE_UNLINK` checks `kCapFsWrite` in the handler, `SYS_FILE_WRITE`
+checks `kCapFsWrite` in the file router, `SYS_FILE_READ` has no
+capability check (the open handle is the authority), and the other file
+calls are rows in `cap_table.def` checked by `SyscallGate`. See
 [`security/Capabilities.md`](../security/Capabilities.md).
 
 ### System-reserved paths (enforced inside the mutators)
@@ -394,9 +394,8 @@ other mount point uses it (`kernel/shell/shell_netfs_mount.cpp`). Both helpers:
   `test_w3u_bd_fs_metadata` (`TestFatChmodChownQuiet`, `TestQuietIsFatOnly`).
 - **No FAT16 / FAT12 fallback.** FAT32 only.
 - **exFAT lives in [`kernel/fs/exfat.{h,cpp}`](../../kernel/fs/exfat.h)**
-  as a sibling backend — probe + root-directory walk are wired
-  today. See the [exFAT page](exFAT.md) for that backend's scope
-  and limits.
+  as a sibling backend, mounted read-only with subdirectory lookup.
+  See the [exFAT page](exFAT.md) for that backend's scope and limits.
 - **Cross-volume rename rejected** by `Fat32RenameAtPath` and the
   file-route layer — the operation has no atomic primitive within
   one volume's FAT, so cross-volume rename would require copy +

@@ -9,7 +9,8 @@
 > recursive subdirectories up to depth 32: `mkdir` / `create` /
 > `in-place` / `append` / `truncate`). VFS-mounted read-only at
 > `/disk/exfat<N>` with multi-component path resolution for volumes the
-> ownership gate admits.
+> ownership gate admits. The write functions are driver-level: only
+> self-tests and host tests call them.
 
 ## Overview
 
@@ -203,32 +204,18 @@ clear.
 
 ## Threading & Locking Model
 
-All ops run in process context, polling-synchronous, and do not
-sleep across DMA. The read/write paths share three file-static
-scratch buffers: `g_scratch` (boot-sector probe only),
-`g_dir_scratch` (root-directory walk, used by probe and by the
-post-mutation snapshot refresh), and `g_write_scratch` (everything
-else — `ExfatReadAt` and the whole mutation API). `g_write_scratch`
-is serialised by `g_exfat_mutex` / the `ExfatGuard` RAII lock
-(`fs/exfat.cpp`) — a direct mirror of `fs/fat32.cpp`'s
-`g_fat32_mutex` / `Fat32Guard`: a sleep-capable `sched::Mutex`
-(class `kLockClassExfat`), recursive re-entry (the write path's
-internal nested calls, e.g. `ExfatAppendInRoot` → `ExfatWriteInPlace`),
-and a pre-scheduler bypass for `ExfatProbe`/`ExfatScanAll`, which run
-before the scheduler is online. This was added once `VfsBackend::Exfat`
-made `ExfatReadAt` reachable from concurrent ring-3 readers; before
-that, exFAT's only caller was the single-threaded boot self-test.
-`g_scratch` and `g_dir_scratch` are NOT guarded — both are still only
-touched from single-threaded boot-time contexts (`ExfatProbe` /
-`ExfatScanAll` / `ExfatRefreshVolume`), none of which run concurrently
-with each other today.
+All ops run in process context, polling-synchronous, and do not sleep
+across DMA. Three scratch buffers (`g_dir_scratch`, `g_set_scratch`,
+`g_write_scratch`) and the volume registry are guarded by
+`g_exfat_mutex` through `ExfatGuard`: a sleeping mutex, re-entrant for
+nested calls, bypassed only before the scheduler runs.
 
 ## Capability / Privilege Surface
 
-exFAT writes are gated by `kCapFsWrite`, reads by `kCapFsRead`. As
-with FAT32, the gate is enforced in the **syscall layer** — not in
-`kernel/fs/` — by `kernel/subsystems/linux/syscall_io.cpp`,
-`syscall_fs_mut.cpp`, `syscall_file.cpp`, and the Win32 `SyscallGate`.
+Write functions are driver-level and used only by self-tests and host
+tests; every ABI sees these volumes read-only. Programs reach them
+through the Linux ABI only (the kernel shell can also read them); a Win32
+`CreateFile` on an exFAT file fails.
 See [`security/Capabilities.md`](../security/Capabilities.md).
 
 ## Reference
@@ -242,7 +229,8 @@ strings, and triad ordering.
 
 - [FAT32](FAT32.md) — sibling backend for ≤ 32 GiB volumes.
 - [VFS](VFS.md) — `VfsBackend::Exfat` is wired into the per-FsType
-  lookup vtable; reads dispatch through `ExfatReadAt`, root dir only.
+  lookup vtable; reads dispatch through `ExfatReadAt`, and subdirectory
+  paths resolve.
 - [Mount Registry](Mount-Registry.md) — `FsType::Exfat` volumes
   auto-mount at `/disk/exfat<N>` (read-only) once the boot-tail
   `ExfatScanAll` probe admits them.

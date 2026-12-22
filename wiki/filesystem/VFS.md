@@ -9,16 +9,19 @@
 ## Overview
 
 The DuetOS VFS routes path operations through a single namespace. Each
-process holds a `Process::root` pointer into the VFS tree; **every
-path is root-relative**. There is no per-process cwd, no ambient global
-root, and `..` is rejected outright (allowing it would break any jail
-whose root is embedded inside a larger tree).
+process holds a `Process::root` pointer into the VFS tree. The VFS
+walker and native / Win32 file calls take root-relative paths and reject
+`..` (allowing it would break any jail whose root is embedded inside a
+larger tree). The Linux ABI keeps a per-process cwd and resolves relative
+paths and `..` inside the process root before calling the walker. There
+is no ambient global root.
 
 ## Files
 
 - `kernel/fs/vfs.{h,cpp}` — VFS API + path walker
 - `kernel/fs/ramfs.{h,cpp}` — in-memory tree used as boot root + jails
-- `kernel/fs/tmpfs.{h,cpp}` — writable in-RAM tier mounted at `/tmp`
+- `kernel/fs/tmpfs.{h,cpp}` — the kernel shell's private `/tmp` table
+  (tmpfs) and RamVol, the writable RAM volume at `/run` and `/tmp`
 - `kernel/fs/mount.{h,cpp}` — mount registry + per-FsType lookup vtable
 - `kernel/fs/file_route.{h,cpp}` — syscall-path routing layer used
   by `kernel/subsystems/win32/` and `kernel/subsystems/linux/` (see
@@ -52,13 +55,11 @@ Ramfs component lookups go through a 128-slot direct-mapped **dentry
 cache** keyed on `(parent, name)`. Both resolved *and* not-found
 results are memoized — negative caching kills the repeated-absent-name
 probe storm (loader / DLL-search / shell-completion) that otherwise
-re-pays an O(children) linear scan every call. Because the ramfs tree
-topology is immutable for the kernel's lifetime (`RamfsInit` is a
-no-op; `RamfsTeardown` only rewinds /proc·/sys snapshot sizes, never
-adds/removes/renames a node), negative entries need **no invalidation
-or generation counter**. A future mutable-ramfs slice must flush this
-cache — the in-code `CONTRACT` comment in `vfs.cpp` pins the
-invariant.
+re-pays an O(children) linear scan every call. The built-in trees are
+immutable. `/scratch` is a small writable directory (32 files, 64-byte
+names, 512 bytes each) used by kernel code. Every create, unlink or
+teardown bumps `RamfsGeneration()`, and the dentry cache flushes itself
+when the number changes.
 
 ## Syscall Path Routing
 
@@ -69,7 +70,9 @@ WRITE / STAT` stay generic. It:
 - **Routes by prefix.** Paths under `/bin/` resolve to the embedded
   ramfs (binaries baked into the kernel image at build time);
   everything else routes to the active mount at the longest
-  matching prefix (FAT32 / ext4 / tmpfs / ramfs / DuetFS).
+  matching prefix. Win32 and native opens reach FAT32 / DuetFS / NTFS /
+  RamVol / ramfs. exFAT and ext4 are readable from the Linux ABI and the
+  kernel shell only. No production code mounts an ext4 or NTFS volume.
 - **Normalises before any FS sees the path.** Leading-`/`
   enforcement and `..`-escape rejection happen here, so a guest
   binary can't climb out of its mount via `..` regardless of which
@@ -83,11 +86,12 @@ WRITE / STAT` stay generic. It:
 
 | Backend | Path | Status |
 |---------|------|--------|
-| ramfs | `kernel/fs/ramfs.{h,cpp}` | Read-only constinit tree + mutable `/proc` snapshots |
-| tmpfs | `kernel/fs/tmpfs.{h,cpp}` | Writable flat `/tmp` (16 slots × 512 B) |
+| ramfs | `kernel/fs/ramfs.{h,cpp}` | Read-only constinit tree + mutable `/proc` snapshots + small writable `/scratch` |
+| tmpfs | `kernel/fs/tmpfs.{h,cpp}` | Kernel-shell private `/tmp` (flat, 16 slots × 512 B) |
+| RamVol | `kernel/fs/tmpfs.{h,cpp}` | Writable RAM volume at `/run` and `/tmp` |
 | FAT32 | `kernel/fs/fat32.{h,cpp}` + `fat32_*.cpp` | Read + write (in-place / append / create / delete / rename); LFN-validated |
-| exFAT | `kernel/fs/exfat.{h,cpp}` + `exfat_rust/` | Read + bounded root-dir write (in-place / append / create / truncate); first-cluster enumeration. VFS-mounted read-only at `/disk/exfat<N>`, root dir only |
-| ext4 | `kernel/fs/ext4.{h,cpp}` + `ext4_rust/` | Read + ownership-gated scoped write on DuetOS-owned journal-free volumes (foreign/journaled/64-bit strictly read-only); HTree + multi-depth extents |
+| exFAT | `kernel/fs/exfat.{h,cpp}` + `exfat_rust/` | Mounted read-only at `/disk/exfat<N>`; subdirectory paths resolve. The driver also has root and subdirectory write functions, but nothing outside the driver and its tests calls them |
+| ext4 | `kernel/fs/ext4.{h,cpp}` + `ext4_rust/` | Read; HTree + multi-depth extents. The driver has ownership-gated write functions, used only by self-tests and host tests; every ABI sees these volumes read-only |
 | NTFS | `kernel/fs/ntfs.{h,cpp}` + `ntfs_rust/` | Read + ownership-gated scoped write on DuetOS-owned volumes (`kDuetOsVolumeSerial`, foreign strictly read-only); `$I30` B-tree, multi-run/sparse `$DATA`, `$LogFile` commit journal |
 | DuetFS | `kernel/fs/duetfs.{h,cpp}` + `duetfs/` | Native Rust FS; v9, multi-block CRCs (128 MiB), journaled CoW, `DEXT`/`DDIR`, AES-XTS + Argon2id, LZ4, snapshots, `root=duetfs` boot pivot |
 | GPT | `kernel/fs/gpt.{h,cpp}` | Partition discovery |
@@ -219,8 +223,8 @@ Win32 handle semantics in `file_route.cpp` (deep pass, 2026-12-13):
 - **`SetEndOfFile`** resizes NTFS, FAT32, RamVol and DuetFS handles.
 - **`SYS_FILE_CREATE` is create-new on every backend**: an existing RamVol
   name fails and is left untouched, and a failed create rolls back only
-  the node it created. `// GAP:` the RamVol check is check-then-create
-  until RamVol has an exclusive create.
+  the node it created. RamVol uses
+  `RamVolCreateExclusive`, one lock hold for the check and the create.
 - **Inherited handles start at the parent's position.** `// GAP:` the
   position is copied, not shared (Windows shares one file-object offset).
 - **Seeking a pipe handle** reports position 0 and leaves it alone (a pipe
@@ -235,16 +239,20 @@ Win32 handle semantics in `file_route.cpp` (deep pass, 2026-12-13):
 
 ## Capability Surface
 
-- `kCapFsRead` — `SYS_FILE_OPEN` (RO), `SYS_FILE_READ`, `SYS_STAT`
-- `kCapFsWrite` — `SYS_FILE_WRITE` and the create/delete/rename/
-  truncate mutators (on-disk write paths are live)
+`SYS_FILE_OPEN` checks `kCapFsRead` and `SYS_FILE_UNLINK` checks
+`kCapFsWrite` in the handler; `SYS_FILE_WRITE` checks `kCapFsWrite` in
+the file router (pipes and PTYs exempt). `SYS_FILE_READ` has no
+capability check: an open handle is the authority, so an inherited handle
+can be read without `kCapFsRead`. The other file and directory calls
+(`SYS_STAT`, `FSTAT`, `CREATE`, `RENAME`, `TRUNCATE`, `WRITE_AT`,
+`MKDIR`, `SYS_DIR_*`) are rows in `cap_table.def`, checked by
+`SyscallGate`.
 
-The gate is enforced in the **syscall layer**, not in `kernel/fs/`:
+The gates are in the **syscall layer**, not in `kernel/fs/`'s backends:
 the Linux ABI checks `kCapFsWrite` in
 `kernel/subsystems/linux/syscall_io.cpp`, `syscall_fs_mut.cpp`, and
-`syscall_file.cpp`; the Win32 ABI gates it centrally through
-`SyscallGate` (`cap_table.def`). The FS backends trust the gate has
-already run. See [Capabilities](../security/Capabilities.md).
+`syscall_file.cpp`. The FS backends trust the gate has already run. See
+[Capabilities](../security/Capabilities.md).
 
 ## Known Limits / GAPs
 
@@ -266,10 +274,9 @@ already run. See [Capabilities](../security/Capabilities.md).
 - **DuetFS symlinks/hard links live; on FAT32 / ext4 / NTFS they
   are not surfaced.** DuetFS resolves symlinks with cycle detection
   capped at 8 hops.
-- **No file caching layer** between VFS and FS backends. Each
-  backend serialises against the block device directly. Tracked
-  in [Roadmap.md](../reference/Roadmap.md) — Haiku-style
-  transactional `block_cache` is the next slice.
+- **No cache for ordinary reads and writes** between the VFS and the
+  backends. File-backed mappings use the page cache
+  (`kernel/mm/page_cache.h`), which file writes keep up to date.
 
 ## Durability path (2026-05-27)
 
@@ -293,10 +300,11 @@ test device, partition views (which forward to the parent), and
 read-only mounts.
 
 `BlockDeviceDiscard` rounds out the SSD-friendly tier:
-`Fat32Delete*`/`Fat32Truncate*`/`FreeClusterChain` all hand the
+`Fat32Delete*`/`Fat32Truncate*`/`Fat32ReleaseChain` all hand the
 freed-cluster LBAs to the block layer, which dispatches via
 NVMe DSM Deallocate / AHCI DSM TRIM / virtio-blk DISCARD. The
-`fstrim <volume>` shell command exposes the batch path.
+`fstrim <volume>` shell command exposes the batch path. Rollback frees
+skip the discard; `fstrim` recovers those clusters.
 
 ## Related Pages
 

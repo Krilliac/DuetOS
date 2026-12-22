@@ -25,7 +25,7 @@ The byte-parsing layer is Rust:
 **production crate** (no_std), not a scaffold — it owns the
 boot-sector probe, the MFT record header decode, the resident
 `$FILE_NAME` walk, and the runlist (mapping-pairs) decode, all in
-safe slice traversal (`ntfs.cpp:222`). The C++ wrapper keeps block
+safe slice traversal. The C++ wrapper keeps block
 I/O, scratch buffers, the per-volume registry, the attribute-list
 walk for `$DATA` / `$INDEX_ROOT`, and the UTF-16 → ASCII glyph
 filter.
@@ -38,7 +38,7 @@ filter.
   sectors-per-cluster, MFT LCN, and the signed byte at offset 0x40
   that encodes either clusters-per-MFT-record (positive) or
   log2(bytes-per-record) (negative).
-- **Update-sequence-array fixup.** `ApplyFixup` (`ntfs.cpp:257`)
+- **Update-sequence-array fixup.** `ApplyUsaFixup` (`ntfs.cpp`)
   applies the full USA fixup to every multi-sector record before
   the bytes are trusted, so reads larger than 512 bytes are safe.
 - **$MFT system-record walk.** Walks the system records — `$MFT`,
@@ -74,6 +74,8 @@ filter.
   Win32/kernel routing (`FsBackingKind::Ntfs` in `file_route.cpp`), and directory
   snapshots (`dir_snapshot.cpp`), verified by `[ntfs-selftest] PASS`,
   `[fs/route-ntfs-selftest] PASS`, and `tests/host/test_ntfs_write.cpp`.
+  Win32 routing has an NTFS arm, but no production code mounts an NTFS
+  volume, so only the self-tests reach it.
 
 ## Known Limits / Out of Scope
 
