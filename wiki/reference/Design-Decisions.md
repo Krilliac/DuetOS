@@ -19143,3 +19143,17 @@ Rejected:
   fill the event list with every commit and build.
 - Bait files placed by the kernel under such names, matched by file identity:
   sound, but nothing creates bait files today; the sentinels stay until then.
+
+## 2026-12-21 - A withdrawn elevation prompt keeps the keyboard while the user types
+
+An elevation request is withdrawn when its program is killed or after two
+minutes. The prompt closes with it, except when a key was typed in the last ten
+seconds: then it stays until Enter, Esc or ten quiet seconds, and uses nothing.
+
+Rejected:
+- Closing at once in every case: a program could end its own request while the
+  password is being typed and read the rest in its focused window.
+- Restarting the two minutes at each key: the asker's wait would then depend on
+  the prompt, and a stuck key would hold the slot for ever.
+- Handing the open prompt to the next request: the text was typed for another
+  program's name and right.

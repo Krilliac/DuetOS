@@ -44,13 +44,14 @@ enum class BrokerOutcome : u8
     Granted = 0,    ///< Authority already effective or a bounded lease was installed.
     Denied,         ///< Role table refused (no role grants this cap).
     BadPassword,    ///< Verify failed N times; broker gives up.
-    Cancelled,      ///< User pressed Escape.
+    Cancelled,      ///< User pressed Escape, the login gate is up, nobody answered in time, or the caller was killed.
     NotInteractive, ///< No keyboard ready (e.g. headless boot smoke).
     NoSession,      ///< No user is currently logged in.
     InvalidCap,     ///< Bad cap argument (kCapNone, out of range).
     NoLease,        ///< Zero-grace policy cannot back an ambient grant.
     CeilingDenied,  ///< Process permanently removed this capability.
     RateLimited,    ///< Same pid cancelled / failed a prompt recently; no prompt shown.
+    Busy,           ///< Another task's request is waiting for the keyboard; no prompt shown.
 };
 
 /// Bytes the broker keeps of BrokerRequest::origin (including NUL) when a
@@ -146,9 +147,11 @@ void BrokerSetPromptHook(BrokerPromptHook hook);
 // reader IS the legal Ps2KeyboardReadEvent consumer) and wakes the
 // blocked broker task.
 //
-// v0 is single-flight: a second concurrent deferred request returns
-// false immediately. The shell `elevate` path still uses the
-// direct-read fast path (no mailbox traversal).
+// Single-flight: a second concurrent deferred request returns Busy
+// immediately. A request ends by itself: it is withdrawn when its task is
+// killed and after two minutes without an answer, and its prompt closes with
+// it. The local shell's `elevate` uses the direct-read fast path (no mailbox
+// traversal).
 // --------------------------------------------------------------------
 
 /// Record the kbd-reader task ID so the broker can pick fast-path

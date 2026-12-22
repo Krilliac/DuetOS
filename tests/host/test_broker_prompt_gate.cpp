@@ -32,6 +32,7 @@
 #include "security/secure_attention.h"
 #include "security/secure_attention_policy.h"
 #include "sync/spinlock.h"
+#include "time/tick.h"
 #include "time/timekeeper.h"
 
 #include <atomic>

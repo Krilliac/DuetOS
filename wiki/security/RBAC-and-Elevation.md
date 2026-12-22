@@ -223,11 +223,23 @@ The broker resolves this by picking the path at call time:
    consumer), stores the password in the slot, sets `completed`,
    and wakes the waiter.
 
-State is guarded by `arch::Cli/Sti` only (no spinlock), mirroring
-the existing `Process::StdinRing` discipline. Single-flight for v0:
-a second concurrent deferred request returns `false` immediately
-and the caller falls through to the legacy denial branch
-(`NOT_ALL_ASSIGNED` for Win32 callers).
+State is guarded by `g_deferred_lock`. Single-flight: a second concurrent
+deferred request returns `BrokerOutcome::Busy` at once (`NOT_ALL_ASSIGNED`
+for Win32 callers, "another request is waiting" from `elevate`) and arms no
+cooldown.
+
+A request always ends, so no program can hold the only slot:
+
+- The wait is cancellable. Killing the program that asked withdraws the
+  request.
+- After two minutes without an answer the request is withdrawn
+  (`Cancelled`).
+- Every request has an id. A prompt whose request was withdrawn closes by
+  itself, and its answer can never reach a later request.
+- If the user was typing when the request was withdrawn, the prompt says so
+  and keeps the keyboard until Enter or Esc (or ten seconds without a key),
+  and uses nothing. Closing at once would send the rest of the password to
+  the focused window, which can be the asking program's.
 
 ### The login gate owns the keyboard
 

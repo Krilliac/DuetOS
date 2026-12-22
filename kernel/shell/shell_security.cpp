@@ -1273,7 +1273,7 @@ void CmdElevate(u32 argc, char** argv)
             // First non-Granted that isn't a cache miss is a hard
             // stop — bail so we don't spam N password prompts.
             if (o == duetos::security::BrokerOutcome::Cancelled || o == duetos::security::BrokerOutcome::BadPassword ||
-                o == duetos::security::BrokerOutcome::NoSession)
+                o == duetos::security::BrokerOutcome::NoSession || o == duetos::security::BrokerOutcome::Busy)
                 break;
         }
         if (!ElevationSessionUnchanged(session))
@@ -1299,6 +1299,10 @@ void CmdElevate(u32 argc, char** argv)
         ConsoleWrite(" — cap ");
         ConsoleWrite(duetos::core::CapName(target.cap));
         ConsoleWriteln(" held for grace window");
+    }
+    else if (outcome == duetos::security::BrokerOutcome::Busy)
+    {
+        ConsoleWriteln(" - ANOTHER REQUEST IS WAITING AT THE LOCAL KEYBOARD; TRY AGAIN");
     }
     else
     {
