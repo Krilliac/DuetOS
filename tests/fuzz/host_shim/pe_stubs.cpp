@@ -285,6 +285,14 @@ bool Gate(const ImageDescriptor&)
 {
     Trap("security::Gate");
 }
+void GuardSummarizePeImports(const u8*, u64, u64, PeImportReadFn, void*, PeImportSummary*)
+{
+    Trap("security::GuardSummarizePeImports");
+}
+u32 GuardInjectionApis(const char*)
+{
+    Trap("security::GuardInjectionApis");
+}
 // Load-time Exploit Guard admission (security/guard.cpp). Only
 // PeLoadInternal calls these, never the validate/report path.
 bool GuardAdmitHostImage(const ExploitGuardHostId&, const u8*, u64)

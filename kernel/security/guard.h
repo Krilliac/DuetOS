@@ -118,6 +118,10 @@ struct ImageDescriptor
 void GuardSummarizePeImports(const u8* prefix, u64 prefix_len, u64 file_len, PeImportReadFn read_at, void* ctx,
                              PeImportSummary* out);
 
+/// The injection-family APIs an imported function's name stands for: the same
+/// bits as PeImportSummary::api_mask. Pure.
+u32 GuardInjectionApis(const char* function_name);
+
 /// Scan an image and produce a Report. Pure function — no side
 /// effects, no prompts, no state changes. Always safe to call
 /// regardless of mode (Inspect runs even in Off mode if callers

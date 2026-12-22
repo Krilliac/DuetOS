@@ -19129,6 +19129,17 @@ Rejected:
 - Allowing a streamed image whose tables cannot be read: a damaged table would
   be the way past the check.
 
+The binder reads the names later, from the mapped image, after relocation. It
+collects the injection-family names it bound, and the guard is asked again when
+one of them was not in the summary.
+
+Rejected:
+- Following the relocation table in the guard's walk and refusing every target
+  in the import data: relocations can rewrite the relocation table too, and the
+  binder's own writes into address tables would need the same treatment.
+- Judging only after binding: a file the guard refuses would be mapped in full
+  first.
+
 ## 2026-12-21 - The canary wall lists only names no ordinary program writes
 
 A match fails the call and ends the program in every mode, so the list holds
@@ -19147,13 +19158,15 @@ Rejected:
 ## 2026-12-21 - A withdrawn elevation prompt keeps the keyboard while the user types
 
 An elevation request is withdrawn when its program is killed or after two
-minutes. The prompt closes with it, except when a key was typed in the last ten
-seconds: then it stays until Enter, Esc or ten quiet seconds, and uses nothing.
-Only an internal wake closes it, never a key press.
+minutes. The prompt closes with it, except when it opened or a key was typed in
+the last ten seconds: then it stays until Enter, Esc or ten quiet seconds, and
+uses nothing. Only an internal wake closes it, never a key press.
 
 Rejected:
 - Closing at once in every case: a program could end its own request while the
   password is being typed and read the rest in its focused window.
+- Closing at once when nothing was typed yet: the program could end its request
+  just before the first key and read all of it.
 - Restarting the two minutes at each key: the asker's wait would then depend on
   the prompt, and a stuck key would hold the slot for ever.
 - Handing the open prompt to the next request: the text was typed for another

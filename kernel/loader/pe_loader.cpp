@@ -3708,8 +3708,10 @@ bool SeedSecurityCookieFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders&
     return true;
 }
 
+// Both mapped-image resolvers add the injection-family names they come across
+// to `bound_apis` (security::GuardInjectionApis), see GuardAdmitsBoundImports.
 bool ResolveImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders& h, duetos::mm::AddressSpace* as,
-                                const DllImage* preloaded_dlls, u64 preloaded_dll_count)
+                                const DllImage* preloaded_dlls, u64 preloaded_dll_count, u32& bound_apis)
 {
     using arch::SerialLineGuard;
     using arch::SerialWrite;
@@ -3776,6 +3778,7 @@ bool ResolveImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders& h, 
             char name_buf[256] = {};
             if (!DecodeThunkSymbolFromMappedAs(as, h, ent, name_buf, import_ordinal, fn_name))
                 return false;
+            bound_apis |= ::duetos::security::GuardInjectionApis(fn_name);
 
             const u64 iat_slot_off = u64(first_thunk) + u64(fn_idx) * ent_bytes;
             if (!loader::ImageRangeInBounds(iat_slot_off, ent_bytes, h.image_size))
@@ -3806,7 +3809,7 @@ bool ResolveImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders& h, 
 }
 
 bool ResolveDelayImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders& h, duetos::mm::AddressSpace* as,
-                                     const DllImage* preloaded_dlls, u64 preloaded_dll_count)
+                                     const DllImage* preloaded_dlls, u64 preloaded_dll_count, u32& bound_apis)
 {
     using namespace ::duetos::loader::delayimp;
     using arch::SerialLineGuard;
@@ -3911,6 +3914,7 @@ bool ResolveDelayImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders
             char name_buf[256] = {};
             if (!DecodeThunkSymbolFromMappedAs(as, h, ent, name_buf, import_ordinal, fn_name))
                 return false;
+            bound_apis |= ::duetos::security::GuardInjectionApis(fn_name);
             const bool is_ordinal_import = (ent & ordinal_flag) != 0;
 
             const u64 slot_off = u64(desc.iat_rva) + u64(fn_idx) * ent_bytes;
@@ -4617,6 +4621,23 @@ bool ExploitGuardAdmitsLoadSet(const duetos::security::ExploitGuardHostId& host,
         }
     }
     return true;
+}
+
+// The guard judged a streamed image by the import names in its file. The
+// binder read them from the mapped image, after relocation and with the
+// addresses of earlier imports already written, so a crafted file can swap a
+// name in between. No linker makes such a file; when the program got an
+// injection-family API that the guard has not seen, ask it again with the
+// names that were bound, before any of the image's code runs. False: refused.
+bool GuardAdmitsBoundImports(duetos::security::ImageDescriptor& gd, duetos::security::PeImportSummary& judged,
+                             u32 bound_apis)
+{
+    if ((bound_apis & ~judged.api_mask) == 0)
+        return true;
+    judged.api_mask |= bound_apis;
+    gd.pe_imports = &judged;
+    arch::SerialWrite("[pe-loader] bound import names differ from the ones in the file: asking the guard again\n");
+    return duetos::security::Gate(gd);
 }
 
 PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* stream_src, duetos::mm::AddressSpace* as,
@@ -5406,6 +5427,7 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     // R-X. `Win32ThunksPopulate` writes the full `sizeof(kThunksBytes)`
     // into the direct-map window; any trailing bytes in the second
     // page beyond the stub table stay zeroed from the pre-clear.
+    u32 bound_apis = 0; // of a streamed image, see GuardAdmitsBoundImports
     if (!h.is_pe32 && has_imports)
     {
         auto stubs_frame_r = AllocateContiguousFrames(2);
@@ -5452,9 +5474,9 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
         if (!guard.Track(win32::kWin32ThunksVa + kPageSize))
             return r;
 
-        const bool imp_ok = streaming
-                                ? ResolveImportsFromMappedAs(file, file_len, h, as, preloaded_dlls, preloaded_dll_count)
-                                : ResolveImports(file, file_len, h, as, preloaded_dlls, preloaded_dll_count);
+        const bool imp_ok = streaming ? ResolveImportsFromMappedAs(file, file_len, h, as, preloaded_dlls,
+                                                                   preloaded_dll_count, bound_apis)
+                                      : ResolveImports(file, file_len, h, as, preloaded_dlls, preloaded_dll_count);
         if (!imp_ok)
         {
             SerialWrite("[pe-load] FAIL ResolveImports\n");
@@ -5466,9 +5488,10 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
         // ladder, right after the static IAT so the thunks page and
         // proc-env landing pads the binder may point at already
         // exist.
-        const bool delay_ok =
-            streaming ? ResolveDelayImportsFromMappedAs(file, file_len, h, as, preloaded_dlls, preloaded_dll_count)
-                      : ResolveDelayImports(file, file_len, h, as, preloaded_dlls, preloaded_dll_count);
+        const bool delay_ok = streaming
+                                  ? ResolveDelayImportsFromMappedAs(file, file_len, h, as, preloaded_dlls,
+                                                                    preloaded_dll_count, bound_apis)
+                                  : ResolveDelayImports(file, file_len, h, as, preloaded_dlls, preloaded_dll_count);
         if (!delay_ok)
         {
             SerialWrite("[pe-load] FAIL ResolveDelayImports\n");
@@ -5507,9 +5530,9 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
         if (!guard.Track(win32::kWin32Thunks32Va))
             return r;
 
-        const bool imp_ok = streaming
-                                ? ResolveImportsFromMappedAs(file, file_len, h, as, preloaded_dlls, preloaded_dll_count)
-                                : ResolveImports(file, file_len, h, as, preloaded_dlls, preloaded_dll_count);
+        const bool imp_ok = streaming ? ResolveImportsFromMappedAs(file, file_len, h, as, preloaded_dlls,
+                                                                   preloaded_dll_count, bound_apis)
+                                      : ResolveImports(file, file_len, h, as, preloaded_dlls, preloaded_dll_count);
         if (!imp_ok)
         {
             SerialWrite("[pe-load] FAIL ResolveImports (pe32)\n");
@@ -5517,14 +5540,21 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
         }
         SerialWrite("[pe-load] step5 pe32 imports resolved\n");
 
-        const bool delay_ok =
-            streaming ? ResolveDelayImportsFromMappedAs(file, file_len, h, as, preloaded_dlls, preloaded_dll_count)
-                      : ResolveDelayImports(file, file_len, h, as, preloaded_dlls, preloaded_dll_count);
+        const bool delay_ok = streaming
+                                  ? ResolveDelayImportsFromMappedAs(file, file_len, h, as, preloaded_dlls,
+                                                                    preloaded_dll_count, bound_apis)
+                                  : ResolveDelayImports(file, file_len, h, as, preloaded_dlls, preloaded_dll_count);
         if (!delay_ok)
         {
             SerialWrite("[pe-load] FAIL ResolveDelayImports (pe32)\n");
             return r;
         }
+    }
+
+    if (streaming && !GuardAdmitsBoundImports(gd, import_summary, bound_apis))
+    {
+        SerialWrite("[pe-loader] security guard blocked PE load (names bound)\n");
+        return r;
     }
 
     // 4b'. Static TLS + TLS callbacks + SxS DllMain startup trampoline

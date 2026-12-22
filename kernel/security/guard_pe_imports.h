@@ -20,10 +20,16 @@
  * The walk follows the loader (pe_loader.cpp ResolveImports and the
  * *FromMappedAs twins): same tables, same choice of name table, same limits
  * (loader/pe_import_limits.h).
- * Where the two could see different data the summary says `readable = false`,
- * and the guard must not allow on it: an address covered by two sections or by
- * none, a table that runs past its section's file data, set reserved bits, a
- * table longer than the loader's limit, or more work than the ceiling.
+ * Where the file alone does not show what the loader will find the summary
+ * says `readable = false`, and the guard must not allow on it: an address
+ * covered by two sections or by none, a table or a name that runs past its
+ * section's file data, set reserved bits, a table longer than the loader's
+ * limit, or more work than the ceiling.
+ *
+ * What the loader itself writes into the mapped image first (relocations, the
+ * addresses it binds) is not followed here. It reports the names it bound
+ * (PeImportNameMask again) and asks the guard once more when one of them is
+ * not in this summary (pe_loader.cpp GuardAdmitsBoundImports).
  *
  * Context: any the callback allows. Thread-safety: pure.
  */
@@ -75,6 +81,36 @@ inline u32 PeImpLe(const u8* p, u32 bytes)
         v |= static_cast<u32>(p[i]) << (8 * i);
     return v;
 }
+
+} // namespace detail
+
+/// Bit i: the function name `name` contains names[i] (at most 32). Stops at
+/// the NUL, or after `len` or detail::kPeImportNameBytes characters.
+inline u32 PeImportNameMask(const char* name, u32 len, const char* const* names, u32 name_count)
+{
+    u32 mask = 0;
+    u32 end = 0;
+    while (end < len && end < detail::kPeImportNameBytes && name[end] != '\0')
+        ++end;
+    for (u32 n = 0; n < name_count && n < 32; ++n)
+    {
+        for (u32 at = 0; at < end; ++at)
+        {
+            u32 k = 0;
+            while (names[n][k] != '\0' && at + k < end && name[at + k] == names[n][k])
+                ++k;
+            if (names[n][k] == '\0')
+            {
+                mask |= 1u << n;
+                break;
+            }
+        }
+    }
+    return mask;
+}
+
+namespace detail
+{
 
 class PeImportWalker
 {
@@ -202,14 +238,24 @@ class PeImportWalker
         return Read32(m_opt + m_dirs + index * 8, rva) && Read32(m_opt + m_dirs + index * 8 + 4, size);
     }
 
-    // File offset of `rva` and how many bytes of its section's file data
-    // follow it. False unless exactly one section covers the address.
-    bool Locate(u64 rva, u64* offset, u64* available)
+    // Where the bytes at an address lie in the file.
+    struct Place
+    {
+        u64 offset;
+        u64 available;   // file data from there on that no other section covers
+        bool zero_after; // the byte behind it is zero in memory
+    };
+
+    // False unless exactly one section covers the address.
+    bool Locate(u64 rva, Place* out)
     {
         if (m_sectionCount > kPeImportMaxSectionSteps - m_sectionSteps)
             return false;
         m_sectionSteps += m_sectionCount;
         bool found = false;
+        u64 backed = 0;     // bytes from `rva` to the end of its section's file data
+        u64 mapped = 0;     // the same to the end of the section
+        u64 next = ~u64{0}; // distance to the next section
         for (u32 i = 0; i < m_sectionCount; ++i)
         {
             u8 sec[40];
@@ -220,44 +266,30 @@ class PeImportWalker
             const u32 raw_size = PeImpLe(sec + 16, 4);
             const u32 raw_off = PeImpLe(sec + 20, 4);
             const u32 extent = virt_size != 0 ? virt_size : raw_size;
+            if (rva < va && extent != 0 && va - rva < next)
+                next = va - rva;
             if (rva < va || rva - va >= extent)
                 continue;
             if (found)
                 return false;
             found = true;
             const u64 delta = rva - va;
-            const u64 backed = extent < raw_size ? extent : raw_size;
-            if (delta >= backed)
+            const u64 in_file = extent < raw_size ? extent : raw_size;
+            if (delta >= in_file)
                 return false; // zero-filled in memory, other bytes in the file
-            *offset = raw_off + delta;
-            *available = backed - delta;
+            out->offset = raw_off + delta;
+            backed = in_file - delta;
+            mapped = extent - delta;
         }
+        out->available = backed < next ? backed : next;
+        out->zero_after = backed < mapped && backed < next;
         return found;
     }
 
     bool ReadAt(u64 rva, void* dst, u64 len, Window which)
     {
-        u64 offset = 0;
-        u64 available = 0;
-        return Locate(rva, &offset, &available) && len <= available && Read(offset, dst, len, which);
-    }
-
-    void MatchName(const char* name, u32 len, u32* mask) const
-    {
-        for (u32 n = 0; n < m_nameCount && n < 32; ++n)
-        {
-            for (u32 at = 0; at < len; ++at)
-            {
-                u32 k = 0;
-                while (m_names[n][k] != '\0' && at + k < len && name[at + k] == m_names[n][k])
-                    ++k;
-                if (m_names[n][k] == '\0')
-                {
-                    *mask |= 1u << n;
-                    break;
-                }
-            }
-        }
+        Place at{};
+        return Locate(rva, &at) && len <= at.available && Read(at.offset, dst, len, which);
     }
 
     // One DLL's name table. `vc6` entries hold addresses, not RVAs.
@@ -281,18 +313,20 @@ class PeImportWalker
             if (entry > 0x7FFFFFFFu)
                 return false; // reserved bits: must be zero
             // IMAGE_IMPORT_BY_NAME: a u16 hint, then the name.
-            u64 offset = 0;
-            u64 available = 0;
-            if (!Locate(entry + 2, &offset, &available))
+            Place at{};
+            if (!Locate(entry + 2, &at))
                 return false;
             char name[kPeImportNameBytes];
-            const u32 take = available < sizeof(name) ? static_cast<u32>(available) : static_cast<u32>(sizeof(name));
-            if (!Read(offset, name, take, kNames))
+            const u32 take =
+                at.available < sizeof(name) ? static_cast<u32>(at.available) : static_cast<u32>(sizeof(name));
+            if (!Read(at.offset, name, take, kNames))
                 return false;
             u32 len = 0;
             while (len < take && name[len] != '\0')
                 ++len;
-            MatchName(name, len, mask);
+            if (len == take && take < sizeof(name) && !at.zero_after)
+                return false; // the loader reads on in the next section
+            *mask |= PeImportNameMask(name, len, m_names, m_nameCount);
         }
         return false; // the loader stops here; the program would not
     }

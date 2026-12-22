@@ -1840,6 +1840,11 @@ void GuardSummarizePeImports(const u8* prefix, u64 prefix_len, u64 file_len, PeI
     mm::KFree(scratch);
 }
 
+u32 GuardInjectionApis(const char* function_name)
+{
+    return PeImportNameMask(function_name, detail::kPeImportNameBytes, kSuspiciousApis, kSuspiciousApiCount);
+}
+
 Report Inspect(const ImageDescriptor& desc)
 {
     Report r;

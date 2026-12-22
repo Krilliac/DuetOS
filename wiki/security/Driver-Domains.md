@@ -143,12 +143,17 @@ For trust, two adjacent primitives complement domains:
   Modes: `Enforce` (boot default, prompts on Warn / Deny and refuses when
   nobody answers), `Advisory` (scans and logs). A PE over 16 MiB is loaded
   with only a 64 KiB prefix in memory; its import and delay-import tables
-  are read from the file (`guard_pe_imports.h`), so its size changes the
-  verdict in neither direction. The walk stops after 16 MiB of reads, 65536
+  are read from the file (`guard_pe_imports.h`), so an ordinary program is
+  judged the same at any size. The walk stops after 16 MiB of reads, 65536
   functions or 4 Mi section-header look-ups and the tables then count as
   unreadable (Warn): it runs before the guard has decided anything, and
-  descriptors can share one table. GAP: names such a file holds only as
-  strings (for `GetProcAddress`) are not seen; in a smaller file they are.
+  descriptors can share one table. A table or a name that runs from one
+  section into the next is unreadable too. The loader binds names from the
+  mapped image, which relocations have changed by then, so it reports the
+  injection-family names it bound; when the file did not show one of them the
+  guard is asked again before any code of the image runs
+  (`GuardAdmitsBoundImports`). GAP: names such a file holds only as strings
+  (for `GetProcAddress`) are not seen; in a smaller file they are.
 - **`canary.h`** — filesystem self-defense walls. Registered canary
   paths + per-boot randomised honeypot file names. Touches fire
   `CanaryTouch` events into the security event ring. The

@@ -312,8 +312,7 @@ bool Resolve(bool delay, bool mapped, bool pe32)
     u32 bound = 0;
     if (mapped)
         return ResolveMapped(delay, h, &as, bound);
-    return delay ? ResolveDelayImports(file, len, h, &as, nullptr, 0)
-                 : ResolveImports(file, len, h, &as, nullptr, 0);
+    return delay ? ResolveDelayImports(file, len, h, &as, nullptr, 0) : ResolveImports(file, len, h, &as, nullptr, 0);
 }
 
 void TestEveryFunctionOfALargeDllIsBound()
