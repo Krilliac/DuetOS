@@ -83,15 +83,19 @@ calls in the `DUETOS_ATTACK_SIM` path.
 ## Pentest Suite (Ring 3 Adversarial)
 
 [`kernel/proc/ring3_smoke.cpp`](../../kernel/proc/ring3_smoke.cpp) spawns
-ring-3 probes that a malicious user process might attempt. The admin shell
-command `attack <name>` runs one of them:
+ring-3 probes that try what a malicious user process might. They run by
+themselves on every bare-metal boot; a boot under a hypervisor (QEMU, CI)
+skips them. The admin shell command `spawn <kind>` runs one on demand:
 
-- **`jail`** — attempt to escape the per-process VFS root
-- **`nx`** — attempt to execute on an NX page
-- **`priv`** — attempt a privileged syscall without the cap
-- **`badint`** — issue an unmapped interrupt vector
-- **`kread`** — attempt to read kernel memory from ring 3 (SMAP)
-- **`crosspid`** — verify cross-PID gate denial
+- **`jail`** — write to its own R-X code page (page fault)
+- **`nx`** — jump into its NX stack page (page fault)
+- **`priv`** — execute the privileged instruction `cli` (#GP)
+- **`badint`** — issue `int 0x81`, a vector with no gate
+- **`kread`** — read a kernel address; the page has no user bit
+- **`crosspid`** — call `SYS_PROCESS_OPEN` on pid 1 without `kCapDebug`
+
+The first five end in a `[task-kill]`. `crosspid` is denied on every call
+and is killed after 100 denials.
 
 ## Security Team Colours — DuetOS Map
 
@@ -111,12 +115,12 @@ steps + escalation, 22 entries): it prints the text on COM1 and records
 every EventKind has an entry or is on the opt-out list (mode changes and
 bookkeeping kinds).
 
-The runbook is emitted only for sandbox-denial, tick-budget and
-FS-write-rate kills, canary touches, persistence drops and image-guard
-verdicts. The other entries exist but have no emitter yet: an account
-lockout publishes its event without runbook text, and the runtime
-checker's findings (IDT, GDT, `.text`, boot sector, control bits) publish
-neither.
+The runbook is emitted only for sandbox-denial and FS-write-rate kills,
+canary touches, persistence drops and image-guard verdicts. The other
+entries exist but have no emitter yet: an account lockout publishes its
+event without runbook text. A tick-budget kill (`TickBudgetKill`) and the
+runtime checker's findings (IDT, GDT, `.text`, boot sector, control bits)
+publish neither.
 
 ## Purple-Team Scorecard
 
