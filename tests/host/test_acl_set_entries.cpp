@@ -151,6 +151,20 @@ void ObjectAndCallbackAcesSurviveWhole()
     EXPECT_EQ(revision, 4u);
 }
 
+// AceSize may exceed what mask and SID need; an ACE that stays keeps those
+// bytes too.
+void PlainAceKeepsItsTrailingBytes()
+{
+    const Bytes users = Sid("BU");
+    const Bytes padded = MaskSidAce(DUET_ACCESS_ALLOWED_ACE_TYPE, 0x1u, users, {1, 2, 3, 4});
+    const Acl old_acl({padded});
+
+    const std::vector<Bytes> aces = Apply(old_acl, DUET_GRANT_ACCESS, Sid("SY"));
+    EXPECT_EQ(aces.size(), static_cast<size_t>(2));
+    if (aces.size() == 2)
+        EXPECT_TRUE(aces[0] == padded);
+}
+
 void SetAndRevokeFindTheSidOfAnObjectAce()
 {
     const Bytes everyone = Sid("WD");
@@ -188,6 +202,7 @@ void ShortAceAtTheEndStaysInBounds()
 int main()
 {
     ObjectAndCallbackAcesSurviveWhole();
+    PlainAceKeepsItsTrailingBytes();
     SetAndRevokeFindTheSidOfAnObjectAce();
     ShortAceAtTheEndStaysInBounds();
     return ::duetos_host_test::finish_main("acl_set_entries");
