@@ -19420,3 +19420,12 @@ Rejected:
 - `_CRS` before `_BBN` (the Linux order). The v0 interpreter has no `CreateWordField`, so a `_CRS` method that patches its template would report the unpatched range, usually bus 0. `_CRS` is read when `_BBN` is absent, unreadable or 0.
 - Treating a full namespace table as "root buses unknown" on a machine with one host bridge. Real firmware often declares more than 512 objects, and conventional slots on single-root boards would stop working under `iommu=strict`.
 - Root buses from the ECAM sweep (buses no bridge claims). A forged claim removes its victim from exactly that list.
+
+### Counters shared by several CPUs are `SatAtomicU64` (2026-12-22, n-tsan)
+
+- **Decision:** a saturating counter that no single lock or CPU owns is declared `util::SatAtomicU64`; its operators are one relaxed compare-exchange each. `SatU64` stays the plain load, add and store, for counters under one lock.
+- **Why:** `++` on a `SatU64` lost counts in `KMalloc` / `KFree`, which count routed objects outside `g_kheap_lock`, and the boot self-test compares those counters exactly. The type at the declaration decides, so no call site can forget it.
+
+Rejected:
+- Making `Saturating<T>` itself atomic. Most of its counters are bumped under a lock, some on every frame allocation, and would pay a locked instruction for nothing.
+- Taking `g_kheap_lock` for the count. The slab route exists to stay out of that lock.
