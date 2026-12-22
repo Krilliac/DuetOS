@@ -711,6 +711,24 @@ static bool ParseRadixInt(const char* s, u32 start, u32 end, u32 radix, bool& is
     return true;
 }
 
+// num / den rounded once, to nearest even. `num` must not be 0 and `den` is at
+// most 10^9, so the result is always a normal number.
+static Sf32 DivideRounded(u64 num, u32 den)
+{
+    i32 exp = 0;
+    for (; (num >> 63) == 0; --exp)
+        num <<= 1;
+    u64 q = num / den;
+    u32 sticky = (num % den) != 0 ? 1u : 0u;
+    for (; (q >> 32) != 0; ++exp)
+    {
+        sticky |= static_cast<u32>(q & 1u);
+        q >>= 1;
+    }
+    // q keeps 32 bits; Sf32FromU32 rounds them, and a power of two scales exactly.
+    return Sf32Mul(Sf32FromU32(static_cast<u32>(q) | sticky), Sf32FromBits(static_cast<u32>(127 + exp) << 23));
+}
+
 bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
 {
     if (!s)
@@ -857,8 +875,7 @@ bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
     {
         // One division of the whole decimal while it is exact as an integer.
         if (!intOverflow && intPart <= (kSafeMax - fracNum) / fracDen)
-            val = Sf32Div(NumberToSf32(JsValue::Int(static_cast<i64>(intPart * fracDen + fracNum))),
-                          Sf32FromU32(fracDen));
+            val = DivideRounded(intPart * fracDen + fracNum, fracDen);
         else
             val = Sf32Add(baseInt, Sf32Div(Sf32FromU32(fracNum), Sf32FromU32(fracDen)));
     }

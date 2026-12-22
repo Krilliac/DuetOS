@@ -144,6 +144,9 @@ JsValue NumNeg(const JsValue& a)
 
 JsValue NumPow(const JsValue& base, const JsValue& exp)
 {
+    // An exponent of +0 or -0 gives 1 for every base, NaN included.
+    if (exp.IsNumber() && (exp.as.num.isInt ? exp.as.num.ival == 0 : Sf32IsZero(exp.as.num.fval)))
+        return JsValue::Int(1);
     // Exact integer path for small non-negative exponents, promoting to Sf32
     // when the product would exceed JS's safe-integer range (2^53 - 1).
     if (base.IsNumber() && base.as.num.isInt && exp.IsNumber() && exp.as.num.isInt && exp.as.num.ival >= 0 &&
