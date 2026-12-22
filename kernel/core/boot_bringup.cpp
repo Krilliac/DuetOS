@@ -3134,12 +3134,12 @@ void BootBringupDevices(bool force_net_smoke)
         DUETOS_BOOT_SELFTEST(duetos::fs::gpt::GptSelfTest());
     }
 
-    // virtio-blk IRQ-completion + multi-in-flight self-test. Runs
-    // AFTER GptProbe so a partitioned virtio disk is recognisably
-    // foreign (the test goes read-only on one); needs the
-    // scheduler (spawns worker lanes) + the virtio-blk probe,
-    // both long since up. Quiet no-op without a virtio-blk device
-    // or in polling mode.
+    // virtio-blk IRQ-completion + multi-in-flight self-test. It
+    // writes only to a disk whose sector 0 carries the scratch
+    // marker (VirtioBlkSelfTestMayWrite); every other disk is only
+    // read. Needs the scheduler (spawns worker lanes) + the
+    // virtio-blk probe, both long since up. Quiet no-op without a
+    // virtio-blk device or in polling mode.
     DUETOS_BOOT_SELFTEST(duetos::drivers::virtio::VirtioBlkSelfTest());
 
     // MSI-X table windows of every routed device must be reusable
