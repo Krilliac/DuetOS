@@ -351,7 +351,7 @@ syscall table and are not checked against their handlers.
 | 22 | `SYS_FILE_CLOSE` | `rdi` = handle | 0 on success or no-op (closing an already-closed / never-opened handle is a d... |
 | 23 | `SYS_FILE_SEEK` | `rdi` = handle; `rsi` = signed offset; `rdx` = whence (0 = SET | the new cursor position (relative to file start) on success, or u64(-1) on fa... |
 | 24 | `SYS_FILE_FSTAT` | `rdi` = handle; `rsi` = user pointer to a u64 output slot that receives the file ... | 0 on success, u64(-1) on bad handle / bad user pointer |
-| 25 | `SYS_MUTEX_CREATE` | `rdi` = bInitialOwner (0 or 1) | a Win32 pseudo-handle (Process::kWin32MutexBase + slot_idx, i |
+| 25 | `SYS_MUTEX_CREATE` | `rdi` = bInitialOwner (0 or 1) | a positive generation-tagged opaque handle (low tag 0x201..0x23F, generation in bits 12..30), u64(-1) on failure |
 | 26 | `SYS_MUTEX_WAIT` | `rdi` = mutex handle; `rsi` = timeout in ms (0xFFFFFFFF = INFINITE) | 0 (WAIT_OBJECT_0), 0x102 (WAIT_TIMEOUT), u64(-1) (WAIT_FAILED) |
 | 27 | `SYS_MUTEX_RELEASE` | `rdi` = mutex handle | 0 on success, u64(-1) on bad handle or non-owner release (ERROR_NOT_OWNER) |
 | 28 | `SYS_VMAP` | `rdi` = byte size (rounded up to next page) | the base VA of the allocation on success, or 0 on failure (arena exhausted / ... |
@@ -371,13 +371,13 @@ syscall table and are not checked against their handlers.
 | 42 | `SYS_FT_TO_ST` | `rdi` = user pointer to an input FILETIME; `rsi` = user pointer to an output SYSTEMTIME | — |
 | 43 | `SYS_FILE_WRITE` | `rdi` = opaque positive Win32 file handle with low tag 0x100 thro...; `rsi` = user pointer to source bytes; `rdx` = byte count | bytes written (0 |
 | 44 | `SYS_FILE_CREATE` | `rdi` = user pointer to NUL-terminated ASCII path; `rsi` = path-buffer cap (bytes); `rdx` = user pointer to initial bytes (may be 0/null for empty file); `r10` = initial byte count | an opaque positive Win32 file handle with low tag 0x100 through 0x10F and non... |
-| 45 | `SYS_THREAD_CREATE` | `rdi` = user-mode start VA (thread proc); `rsi` = user-mode parameter; `rdx` = requested stack reserve in bytes (0 = default) | a Win32 pseudo-handle (kWin32ThreadBase + slot_idx, i |
+| 45 | `SYS_THREAD_CREATE` | `rdi` = user-mode start VA (thread proc); `rsi` = user-mode parameter; `rdx` = requested stack reserve in bytes (0 = default) | a thread handle (0x400..0x417, a slot with no generation), u64(-1) on failure (bad start VA, thread table full, stack arena exhausted, task creation failed) |
 | 46 | `SYS_DEBUG_PRINT` | `rdi` = user pointer to NUL-terminated ASCII string | — |
 | 47 | `SYS_MEM_STATUS` | `rdi` = user pointer to a 64-byte Win32 MEMORYSTATUSEX struct | — |
 | 48 | `SYS_WAIT_MULTI` | `rdi` = count; `rsi` = user pointer to handle array; `rdx` = 0 any, 1 all, bit 30 = alertable (count 0 then sleeps); `r10` = timeout_ms | WAIT_OBJECT_0+i / WAIT_ABANDONED_0+i / WAIT_IO_COMPLETION / STATUS_ALERTED / WAIT_TIMEOUT / WAIT_FAILED |
 | 49 | `SYS_SYSTEM_INFO` | `rdi` = user pointer to Win32 SYSTEM_INFO (48 bytes) | — |
 | 50 | `SYS_DEBUG_PRINTW` | `rdi` = user pointer to NUL-terminated UTF-16LE string | — |
-| 51 | `SYS_SEM_CREATE` | `rdi` = initial count; `rsi` = max count | Win32SemaphoreHandle (0x500 |
+| 51 | `SYS_SEM_CREATE` | `rdi` = initial count; `rsi` = max count | a positive generation-tagged opaque handle (low tag 0x501..0x53F, generation in bits 12..30), u64(-1) on failure |
 | 52 | `SYS_SEM_RELEASE` | `rdi` = handle; `rsi` = release count | PREVIOUS count on success |
 | 53 | `SYS_SEM_WAIT` | `rdi` = handle; `rsi` = timeout_ms | 0 (WAIT_OBJECT_0) |
 | 54 | `SYS_THREAD_WAIT` | `rdi` = thread handle (0x400; `rsi` = timeout_ms | — |
@@ -434,7 +434,7 @@ syscall table and are not checked against their handlers.
 | 105 | `SYS_GDI_FILL_RECT_USER` | `rdi` = HWND (biased) rsi = user VA of RECT { i32 left; `rdx` = colour (treated as RGB u32 | — |
 | 106 | `SYS_GDI_CREATE_COMPAT_DC` | `rdi` = hdc_src (ignored in v0) | — |
 | 107 | `SYS_GDI_CREATE_COMPAT_BITMAP` | `rdi` = hdc (ignored); `rsi` = width; `rdx` = height | — |
-| 108 | `SYS_GDI_CREATE_SOLID_BRUSH` | `rdi` = COLORREF (0x00BBGGRR Win32 layout) | — |
+| 108 | `SYS_GDI_CREATE_SOLID_BRUSH` | `rdi` = COLORREF (0x00BBGGRR Win32 layout) | HBRUSH, 0 on failure |
 | 109 | `SYS_GDI_GET_STOCK_OBJECT` | `rdi` = stock index (0-5 brushes, 6-8 pens, SYSTEM_FONT, SYSTEM_FIXED_FONT) | stable GDI handle, 0 otherwise |
 | 110 | `SYS_GDI_SELECT_OBJECT` | `rdi` = HDC; `rsi` = HGDIOBJ | previously-selected object in rax |
 | 111 | `SYS_GDI_DELETE_DC` | `rdi` = HDC | 1 (no-op on window DCs or invalid handles), 0 on failure |
@@ -509,7 +509,7 @@ syscall table and are not checked against their handlers.
 | 184 | `SYS_SYSTEM_PERFORMANCE_INFO` | `rdi` = user SystemPerformanceInfo* rsi = byte capacity | 0 on success, -1 on bad pointer / short buffer |
 | 185 | `SYS_NAMED_KOBJ_OPEN_OR_CREATE` | `rdi` = type (0 mutex, 1 event, 2 semaphore, 3 split-count semaphore); `rsi` = name; `rdx` = name length cap; `r10` = initial state or owner (per type); `r8` = open-only; `r9` = maximum count (type 3) | handle on success, u64(-1) on failure |
 | 186 | `SYS_WIN32_CREATE_PIPE` | `rdi` = user u64* read_handle_out  — caller-allocated rsi = user ... | 0 on success, (u64)-1 on table-full / pipe-pool-full |
-| 187 | `SYS_QUEUE_USER_APC` | `rdi` = u64 target_tid          // 0 / -2 / current tid = self rs... | 0 on success, (u64)-1 on table-full / cross-process / unknown tid |
+| 187 | `SYS_QUEUE_USER_APC` | `rdi` = target thread (TID or thread handle; 0, -1 or -2 = self); `rsi` = PAPCFUNC VA; `rdx` = data (NormalContext); `r10` = SystemArgument1; `r8` = SystemArgument2 | 0 on success, u64(-1) on failure (queue full, unknown thread, bad function VA, no kCapSpawnThread, or another process without kCapDebug) |
 | 188 | `SYS_DRAIN_USER_APC` | `rdi` = u64* user out_pfn        // VA written on success rsi = u... | 1 if an APC was drained, 0 if the queue was empty for the caller, (u64)-1 on ... |
 | 189 | `SYS_PRIORITY_CLASS` | `rdi` = 1 to set, else get; `rsi` = new class (set only) | the class after the call (a raise above NORMAL without kCapSchedPriority is ignored) |
 | 190 | `SYS_PROCESS_SPAWN_EX` | `rdi` = path; `rsi` = flags bits 0-6 (command line, suspended, cwd, out-thread, out-process, least-privilege, Linux ABI); `rdx` = stdio bundle or 0; `r10` = command line; `r8` = current directory; `r9` = out handle pointer | new pid or -1; -13 without kCapFsRead and kCapSpawnThread |
@@ -519,9 +519,9 @@ syscall table and are not checked against their handlers.
 | 194 | `SYS_HEAPEX_ALLOC` | `rdi` = u64 heap_handle (0 = default) rsi = u64 size Returns user... | user VA or 0 on OOM |
 | 195 | `SYS_HEAPEX_FREE` | `rdi` = u64 heap_handle rsi = u64 ptr Returns 0 | 0 |
 | 196 | `SYS_HEAPEX_SIZE` | `rdi` = u64 heap_handle rsi = u64 ptr | bytes or 0 on bad handle / pointer |
-| 197 | `SYS_HEAPEX_REALLOC` | `rdi` = u64 heap_handle rsi = u64 ptr        (0 = alloc) rdx = u6... | the new VA or 0 on failure |
+| 197 | `SYS_HEAPEX_REALLOC` | `rdi` = heap handle; `rsi` = block pointer (0 = allocate); `rdx` = new size (0 = free) | the new VA or 0 on failure |
 | 198 | `SYS_AUDIO_DEVICE_INFO` | `rdi` = u64 op 0 = number of HDA-class output devices (typically ... | the queried value, 0 for a bad op or no device; ops 4-7 and 9 also return 0 without kCapAudioCapture |
-| 210 | `SYS_AUDIO_WRITE` | `rdi` = const i16* user pointer to PCM samples [L; `rsi` = u64 byte length of the PCM buffer The kernel bounded-copi... | the number of frames accepted, or 0 if no audio backend is active / bad argum... |
+| 210 | `SYS_AUDIO_WRITE` | `rdi` = user pointer to interleaved S16LE stereo PCM; `rsi` = byte length (capped at the backend ring size) | the number of frames accepted, or 0 if no audio backend is active / bad argum... |
 | 199 | `SYS_VIRTUAL_ALLOC` | `rdi` = size in bytes; `rsi` = MEM_RESERVE / MEM_COMMIT; `rdx` = PAGE_* protection; `r10` = hint VA (0 = kernel picks) | region base VA (a commit into a prior reservation returns the same base), 0 on failure |
 | 200 | `SYS_VIRTUAL_FREE` | `rdi` = u64 base_va rsi = u64 size_bytes        // 0 with MEM_REL... | 1 on success, 0 on bad VA / size / type mix |
 | 201 | `SYS_VIRTUAL_PROTECT` | `rdi` = u64 base_va rsi = u64 size_bytes rdx = u64 new_protection... | 1 on success, 0 on miss / W^X violation |
@@ -535,12 +535,12 @@ syscall table and are not checked against their handlers.
 | 209 | `SYS_WAKE_BY_ADDRESS` | `rdi` = user VA; `rsi` = 0 for WakeByAddressSingle (best effort) | — |
 | 211 | `SYS_VK_CALL` | — | is the per-op return value |
 | 212 | `SYS_RANDOM_BYTES` | `rdi` = user buffer VA; `rsi` = length | the number of bytes written (== length on success, a short count if the copy ... |
-| 213 | `SYS_IOCP_POST` | `rdi` = u64 IOCP handle (kWin32IocpBase range; `rsi` = u64 dwNumberOfBytesTransferred rdx = u64 dwCompletionKey ... | — |
+| 213 | `SYS_IOCP_POST` | `rdi` = IOCP handle (low tag 0xB01..0xB3F, generation in bits 12..30); `rsi` = bytes transferred; `rdx` = completion key; `r10` = lpOverlapped (returned on dequeue, never dereferenced) | 0 on success, u64(-1) on a bad handle, a missing Write right, or a full or closed port |
 | 214 | `SYS_GDI_SET_DIBITS` | `rdi` = HBITMAP (owner-checked); `rsi` = user DIB pixels; `rdx` = width; `r10` = height (negative = top-down); `r8` = bits per pixel (16, 24, 32) in the low 16 bits; `r9` = buffer size in bytes | rows transferred, 0 on refusal |
 | 215 | `SYS_GDI_GET_DIBITS` | — | — |
 | 216 | `SYS_FIBER_CONVERT` | `rdi` = fiber_data (arbitrary user pointer stored at TEB+0x20) | — |
-| 217 | `SYS_FIBER_CREATE` | `rdi` = start_address (user VA of the fiber entry function); `rsi` = fiber_data (arbitrary user pointer); `rdx` = stack_size (0 = default 64 KiB | — |
-| 218 | `SYS_FIBER_SWITCH` | `rdi` = target fiber address (as returned by CONVERT or CREATE) | via iretq — execution resumes in the target fiber's context |
+| 217 | `SYS_FIBER_CREATE` | `rdi` = fiber entry VA; `rsi` = fiber data; `rdx` = stack size (0 = 64 KiB; rounded up to pages, capped at 256 KiB) | non-zero fiber address, 0 on failure (caller is not a fiber, bad entry VA, fiber table full, no stack memory) |
+| 218 | `SYS_FIBER_SWITCH` | `rdi` = target fiber address (as returned by CONVERT or CREATE) | no return value; on success execution resumes in the target fiber, on a bad or refused target it continues in the caller |
 | 219 | `SYS_FIBER_DELETE` | `rdi` = fiber address | 0 on success, u64(-1) on bad address |
 | 220 | `SYS_FLS_ALLOC` | `rdi` = cleanup callback VA (0 = no callback) | the slot index (0 |
 | 221 | `SYS_FLS_FREE` | `rdi` = slot index | 0 on success, u64(-1) on bad index / unallocated |
