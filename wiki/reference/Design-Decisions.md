@@ -19122,8 +19122,10 @@ Rejected:
 - **Socket pool quota.** The per-process share is counted by scanning the 256
   slots under the pool lock. **Rules out** a separate per-process counter,
   which every teardown path would have to keep in step.
-- **Text to floating point.** One big-integer long-division path
-  (`duet_strtod.h`) for every input. **Rules out** a table-driven
-  Eisel-Lemire path: more code and data to verify for a CRT parser that is
-  not a hot path.
+- **Text to floating point.** `duet_strtod.h` has two paths: one exact double
+  operation for a double of at most 15 digits with a power of ten within 22
+  (only where `FLT_EVAL_METHOD` is 0 and, on i386, doubles are SSE2), and
+  big-integer long division for everything else, including every float.
+  **Rules out** a table-driven Eisel-Lemire path: more code and data to verify
+  for a CRT parser.
 
