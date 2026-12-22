@@ -376,7 +376,6 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
         return -1;
 
     u8* const scratch = VolumeScratch(v);
-    const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
 
     // Decide which directory-entry layout to use: plain SFN (fast
     // path for clean 8.3 uppercase names) or LFN sequence + SFN
@@ -426,55 +425,10 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
         return -1;
 
     // Allocate + populate content clusters.
-    u32 first_cluster = 0;
-    if (len > 0)
-    {
-        first_cluster = AllocateFreeCluster(*v);
-        if (first_cluster == 0)
-            return -1;
-        if (!ZeroCluster(*v, first_cluster))
-        {
-            // Allocation marks the cluster EOC immediately; reclaim it
-            // if initialization fails before it is linked.
-            (void)FreeClusterChain(*v, first_cluster);
-            return -1;
-        }
-        u32 tail = first_cluster;
-        u64 written = 0;
-        const auto* src = static_cast<const u8*>(buf);
-        while (written < len)
-        {
-            const u64 remain = len - written;
-            const u64 chunk = (remain < cluster_bytes) ? remain : cluster_bytes;
-            if (!StoreInCluster(*v, tail, 0, src + written, chunk, /*rest_is_zero=*/true))
-            {
-                FreeClusterChain(*v, first_cluster);
-                return -1;
-            }
-            written += chunk;
-            if (written == len)
-                break;
-            const u32 fresh = AllocateFreeCluster(*v);
-            if (fresh == 0)
-            {
-                (void)FreeClusterChain(*v, first_cluster);
-                return -1;
-            }
-            if (!ZeroCluster(*v, fresh))
-            {
-                (void)FreeClusterChain(*v, fresh);
-                (void)FreeClusterChain(*v, first_cluster);
-                return -1;
-            }
-            if (!WriteFatEntry(*v, tail, fresh))
-            {
-                (void)FreeClusterChain(*v, fresh);
-                (void)FreeClusterChain(*v, first_cluster);
-                return -1;
-            }
-            tail = fresh;
-        }
-    }
+    FreshChain content{};
+    if (len > 0 && !Fat32BuildChain(*v, static_cast<const u8*>(buf), len, &content))
+        return -1;
+    const u32 first_cluster = content.first;
 
     // I1: the data clusters, their FAT marks and chain links are durable
     // before the record that publishes them is written (a write cache may

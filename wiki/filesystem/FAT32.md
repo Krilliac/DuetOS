@@ -314,8 +314,8 @@ than the buffer in use by construction (`NextClusterPiece`, `fat32_geometry.h`):
 |---|---|
 | `Fat32ReadFile`, `Fat32ReadAt`, `Fat32ReadFileStream` | `ReadChain` (runs, see below) |
 | `WalkDirChainFrom`, `SystemVolumeLookupRootFile` | `ReadClusterPiece` (reads only the sectors asked for) |
-| create, append, `Fat32WriteInPlace`, `Fat32WriteAtPath` | `StoreInCluster` |
-| new file / directory clusters | `ZeroCluster` |
+| create, append, `Fat32WriteInPlace`, `Fat32WriteAtPath` | `StoreRun` / `StoreInChain` (runs, see below) |
+| new directory clusters | `ZeroCluster` |
 | FAT links, directory records, the clean bit | one sector at a time |
 
 Until 2026-12 the mount path refused any cluster over 4 KiB while the
@@ -368,6 +368,35 @@ cluster and 4 KiB per call, and the callback may use the volume.
 (`Fat32ReadAt` with a cold FAT cache; `Fat32ReadFile` adds one for the directory
 record.) Host test: `test_fat32_read_runs` counts the commands and compares
 fragmented, damaged and unreadable files with a model, with and without heap.
+
+**Writes.** `StoreRun` writes one run and reads only the edge sectors that keep
+old bytes. New clusters come from `Fat32BuildChain` (`fat32_write.cpp`), used by
+create, append, write past the end and growing truncate. Per round of up to 32
+free runs it (1) finds them (`FindFreeExtents`), (2) writes the data into the
+clusters while they are still free, and zeros behind it in the last one, and
+(3) marks and links them (`WriteFatExtents`: one read and one write per group of
+adjacent FAT sectors and FAT copy). Until the caller links it, nothing leads to
+the chain.
+
+`AppendAtLoc` finds the end of the file by its size, not by the last cluster: a
+power cut between link and size leaves clusters behind the end, and the next
+append uses them. A growing truncate is one append of zeros. So an append, a
+growing truncate or a create on a full disk changes nothing.
+
+| Commands for 1 MiB, contiguous (reads and writes) | 512 B clusters | 4 KiB | 16 KiB | 64 KiB |
+|---|---|---|---|---|
+| append before | 22537 | 2825 | 1097 | 665 |
+| append now | 43 | 33 | 33 | 33 |
+| create before | 22530 | 2818 | 1090 | 658 |
+| create now | 37 | 27 | 27 | 27 |
+
+GAP: `Fat32ReleaseChain` and `FreeClusterChain` still free one cluster at a time
+(four commands each). Files over 65536 clusters cannot be appended to, because
+the delete walk stops there.
+
+Host test: `test_fat32_batched_append` counts the commands, cuts the power
+after every write of ten kinds of growth, fails every write and flush once, and
+grows the file again after each. With a barrier taken out it fails.
 
 ## Geometry Validation & Foreign-FAT Read-Only Interop Mount
 
@@ -512,7 +541,7 @@ W = write, F = flush:
 | Operation | Order | A crash leaves |
 |---|---|---|
 | Create | data + FAT marks -> F -> record | nothing (+ leak) or the whole file |
-| Append / extend | (first cluster: F -> record) ; each link from the tail: F (skipped when tail and new cluster share a FAT sector) -> link ; F -> size | old or new file |
+| Append / extend | data, then marks and links of the new chain ; F (skipped when the tail and all new clusters share a FAT sector) -> link from the tail ; F -> size. Empty file: chain ; F -> first cluster and size in one write | old or new file |
 | Delete | W record 0xE5 -> F -> FAT zeros -> F -> discard | intact file, or gone + leak |
 | Truncate to 0 | W record (first 0, size 0) -> F -> zeros -> F -> discard | old, or empty + leak |
 | Shrink | W size -> F -> W FAT[last kept] = EOC -> F -> zeros -> F -> discard | old, new, or new + leak |

@@ -18988,3 +18988,13 @@ Rejected:
 - Reading straight into the caller's buffer: saves one memory copy, but a stack or vmap buffer is bounced by the block layer anyway, and an odd address would go to AHCI, whose data address must be even.
 - A permanent 64 KiB buffer per volume: 1 MiB of static memory for 16 slots, almost always idle.
 - Commands over 64 KiB: that is the block layer's bounce size and what the NVMe driver stages in one command; the gain beyond it is small.
+
+### FAT32 growth writes data into free clusters before it marks them (2026-12-21, a-fat32)
+
+An append marked, zeroed, linked and filled each new cluster on its own, about 11 commands per cluster. `Fat32BuildChain` now takes free clusters in runs, writes the data first, then all marks and links per FAT sector, and only then does the caller flush, link the chain to the file, flush and store the size. The two invariants (I1, I2) are unchanged.
+
+Rejected:
+- Marks before data (the old order): a failed data write then has marks to take back. Under the volume lock nobody else can take a free cluster, so data first is safe, and a power cut leaves only bytes in free clusters.
+- Linking the tail in the same write as the new marks: one flush less, but when the marks span FAT sectors a power cut can keep the link and lose a mark, and the file then leads to a free cluster that another file may get.
+- Skipping the flush when only the first new cluster shares the tail's FAT sector: the same fault, for the clusters behind the first.
+- Zeroing every new cluster before the data: doubles the writes; only the part of the last cluster behind the data can show old contents.

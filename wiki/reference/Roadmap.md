@@ -1341,6 +1341,10 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - Linux `write(2)`/`pwrite(2)` on a slot-identified FAT32 fd (`syscall_io.cpp`)
   should use `Fat32WriteAtSlot` so a racing truncate extends instead of EIO
   (ledger FL-65).
+- `Fat32ReleaseChain` (delete, shrink) and the rollback `FreeClusterChain` free
+  one cluster at a time, four disk commands each, and stop after 65536 clusters.
+  `WriteFatExtents` can free whole runs; keep "leak from the first unreadable
+  link on" and the flush before the first freed entry.
 
 ### KASLR on the supported GRUB/Multiboot2 boot path
 

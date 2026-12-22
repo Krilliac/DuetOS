@@ -34,13 +34,21 @@ u32 AllocateFreeCluster(const Volume& v);
 bool ZeroCluster(const Volume& v, u32 cluster);
 bool FreeClusterChain(const Volume& v, u32 first_cluster);
 
-// Store src[0, len) at byte `offset` of data cluster `cluster`; the caller
-// keeps [offset, offset + len) inside the cluster (false otherwise). Moves the
-// data in scratch-sized pieces, so any cluster size works. Bytes around the
-// range that share its sectors are kept, or written as zeros without a read
-// when `rest_is_zero` (a cluster ZeroCluster has just cleared). `src` must not
-// be the volume scratch. On false, part of the range may be on disk.
-bool StoreInCluster(const Volume& v, u32 cluster, u64 offset, const u8* src, u64 len, bool rest_is_zero);
+// A chain that no record and no other chain leads to yet.
+struct FreshChain
+{
+    u32 first = 0;
+    u32 lowest = 0xFFFFFFFFu; // lowest and highest cluster number in it
+    u32 highest = 0;
+};
+
+// Allocate a chain for `len` (> 0) bytes, fill it with `src` (zeros when null)
+// and the rest of its last cluster with zeros. Clusters are found, filled and
+// marked in runs, not one by one. Nothing is flushed: the caller owes a
+// Fat32Barrier before it publishes the chain (I1), and FreeClusterChain if it
+// gives up before that. `src` must not be the volume scratch. On false (full
+// disk, I/O error) every cluster is free again, or was reported leaked.
+bool Fat32BuildChain(const Volume& v, const u8* src, u64 len, FreshChain* out);
 
 // Rollback after a FAILED write that would have referenced `first_cluster`
 // from a published structure (record, size, FAT link): a failed write may
