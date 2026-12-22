@@ -23,6 +23,8 @@ silently drop a parser from coverage.
 | `fuzz_iwl_fw` | `IwlFirmwareParse(blob, size, &out)` — Intel iwlwifi TLV envelope walker |
 | `fuzz_rtl_fw` | `RtlFirmwareParse(blob, size, &out)` — Realtek rtlwifi/rtw88/rtw89 32-byte header |
 | `fuzz_bcm_fw` | `BcmFirmwareParse(blob, size, &out)` — Broadcom b43 record stream |
+| `fuzz_nvidia_gsp_fw` | Every parser of `drivers/gpu/nvidia_gsp_fw.cpp`: the GSP container (`duetos_nvidia_gsp_fw` Rust crate), the ELF64 RISC-V image in it with its `.fwimage` / `.fwsignature_*` sections, and the high-security header v2. Reads every span handed back. |
+| `fuzz_amd_gfx_fw` | Every parser of `drivers/gpu/amd_gfx_fw.cpp`: gfx v1 (`duetos_amd_gfx_fw` Rust crate) and v2, PSP table of contents, PSP firmware header, DMCUB, SDMA v1-v3. Reads every span handed back. |
 | `fuzz_pe` | `PeValidate` / `PeReport` / `PeIsPe32` / `PeIsDynamicBase` / `PePreferredBaseOf` / `PeImageSizeOf` / `PeQuickSummaryTo` — the PE/COFF loader's pure parse/validate/diagnostic walkers (`pe_loader.cpp` + `pe_exports.cpp`), plus the `duetos_exec_meta` Rust prefix/image validator it delegates to |
 | `fuzz_elf` | `ElfValidate` / `ElfEntry` / `ElfProgramHeaderInfo` / `ElfForEachPtLoad` — the ELF64 loader's pure header + PT_LOAD walkers (`elf_loader.cpp`), plus the `duetos_exec_meta` Rust ELF validator. Reuses the PE harness's Rust staticlib + stub TU (ElfLoad's mm deps overlap PeLoad's). |
 | `fuzz_gpt` | `GptProbe` (`fs/gpt.cpp`): protective MBR, primary and backup header, CRC32 of header and entry array, entry / LBA-range loop. The input is served as a disk by `host_shim/drivers/storage/block.h`; the mutator repairs both CRCs and the disk registry is emptied after every input (`gpt.cpp` is `#include`d for that). Asserts that every published partition lies inside the disk. |
@@ -52,6 +54,7 @@ silently drop a parser from coverage.
 | `fuzz_spirv` | `spirv::Parse` + `ExecuteEntryPointReportKill` / `ExecuteComputeWorkgroup` / `ExecuteFragmentQuad` (`subsystems/graphics/graphics_vk_spirv_parse.cpp` + `graphics_vk_spirv_exec.cpp` + `util/soft_float.cpp`) — the kernel SPIR-V module parser (id table, type graph, constants, variables, decorations, basic blocks) and interpreter, fed the word stream `VkCreateShaderModule` receives from ring 3. The magic word is forced so every input reaches the passes; seeded with valid fragment / vertex / compute modules (`seeds/gen_spirv_seeds.py`). Real kernel headers (no `host_shim/`); the harness defines the KMalloc/texel/counter symbols the two TUs reach. **On the pre-fix code a 60 s run hits a stack overflow: a self-referential type sent `ComputeByteSize` into unbounded recursion. That and the u32 `n * 4u` composite-size wrap (vector/array counts) that overran the SSA heap are fixed in the parser/interpreter; `tests/host/test_spirv_type_bounds.cpp` pins both.** |
 | `fuzz_aml_eval` | The AML interpreter (`acpi/aml_eval.cpp`): `fuzz_aml.cpp` built with `DUETOS_FUZZ_AML_EVAL` builds the namespace from a DSDT (+ SSDT) and then runs every method and name with `AmlEvaluate` / `AmlEvaluatePackageInts`; region handlers and an MMIO page answer the field accesses. |
 | `fuzz_webimg` | The browser's own image decoders: `web::PngDecode` and APNG frames (`web/png.cpp`), `web::JpegDecode` baseline and progressive (`web/jpeg.cpp`), and the ICO / BMP / PNG favicon decoder (`apps/browser/favicon.cpp`). Separate code from `util/png` and `util/jpeg`, and the bytes come from any page. The mutator repairs chunk CRCs and the Adler-32 of stored-block streams. |
+| `fuzz_duetfs` | DuetFS, the native filesystem, through the C ABI the kernel uses (`fs/duetfs/include/duetfs.h`). Every block carries a CRC, so an input is a script on a volume the crate formatted itself: damage a field and repair the checksums, call the read / write / name / xattr / snapshot / fsck functions, cut the power after N writes, or run the heap dry. On volumes the script never damaged it also checks that fsck stays clean, files read back what was written, and an interrupted call leaves no shared block and no block in use marked free. Built by cargo (`Cargo.lock` versions), so the first build needs the crates.io packages. |
 | `fuzz_fwtables` | Boot-time firmware tables: ACPI DMAR (`duetos_dmar`) and IVRS (`duetos_ivrs`), SMBIOS entry points and table walk (`duetos_smbios`), Multiboot2 boot information (`duetos_multiboot2`). Byte 0 selects the parser; the mutator repairs lengths and checksums. |
 
 `fuzz_pe` links the real no_std `duetos_exec_meta` Rust crate (built as
@@ -103,7 +106,7 @@ Rust crates; the harnesses link the real crates so a Rust panic
 sudo apt-get install -y clang libclang-rt-dev   # clang ≥ 14 + libFuzzer/ASan rt
 # fuzz_pe additionally needs `rustc` (the PE prefix/image gate is the
 # no_std duetos_exec_meta Rust crate); the workspace's pinned nightly
-# is fine.
+# is fine. fuzz_duetfs needs `cargo` as well.
 make -C tests/fuzz                # build every C++ harness (incl. fuzz_pe)
 make -C tests/fuzz run-eapol      # fuzz one for 60 s
 make -C tests/fuzz run-iwl_fw

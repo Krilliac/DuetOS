@@ -338,6 +338,12 @@ that no node owns a free or shared block. It also covers the read-only
 cases, the fsck rule above, and the stale-metadata refusal; the boot self-test checks the read-only view
 of an injected committed transaction.
 
+`tests/fuzz/fuzz_duetfs.cpp` fuzzes the C ABI: damaged fields with repaired
+checksums, power cuts after N writes, and a kernel heap that runs dry, on five
+prepared volumes. A volume that was only interrupted, never damaged (including
+in the middle of a snapshot create, a restore or an fsck repair), must open
+with no shared block and no block in use marked free.
+
 **Known limits (v8):**
 
 - Up to 8 inline extents per file (no indirect blocks). Files that need a 9th extent fail with `kStatusNoSpaceExtents`.
