@@ -117,6 +117,49 @@ std::vector<u8> BuildValidAmdGfxV1Ucode()
     return b;
 }
 
+// A CP that follows the ring the way the hardware registers describe it. The
+// offsets are literals from Linux v6.12 gc_9_0_offset.h (seg0 = 0x2000), not the
+// driver's constants. It executes PACKET3(WRITE_DATA) and publishes RPTR.
+u8* g_amd_cp_bar = nullptr;
+
+u8* DmaBytesAt(u64 phys)
+{
+    for (const DmaEntry& e : g_dma_log)
+    {
+        if (!e.freed && phys >= e.phys && phys - e.phys < e.bytes)
+            return static_cast<u8*>(e.virt) + (phys - e.phys);
+    }
+    return nullptr;
+}
+
+void RunFakeCp(u8* bar)
+{
+    const u64 ring_phys = (static_cast<u64>(LoadLe32(bar + 0xC100u)) << 8u) |
+                          (static_cast<u64>(LoadLe32(bar + 0xC2C4u) & 0xFFu) << 40u);
+    const u8* ring = DmaBytesAt(ring_phys);
+    const u32 wptr = LoadLe32(bar + 0xC150u);
+    u32 rptr = LoadLe32(bar + 0x8700u);
+    if (ring == nullptr)
+        return;
+    while (rptr != wptr)
+    {
+        const u32 header = LoadLe32(ring + rptr * 4u);
+        const u32 total = ((header >> 16u) & 0x3FFFu) + 2u;
+        if ((header >> 30u) != 3u || rptr + total > 1024u)
+            return; // not a packet this model knows: hang, as a CP would
+        if (((header >> 8u) & 0xFFu) == 0x37u)
+        {
+            const u64 dst = static_cast<u64>(LoadLe32(ring + (rptr + 2u) * 4u)) |
+                            (static_cast<u64>(LoadLe32(ring + (rptr + 3u) * 4u)) << 32u);
+            u8* target = DmaBytesAt(dst);
+            if (target != nullptr)
+                StoreLe32(target, LoadLe32(ring + (rptr + 4u) * 4u));
+        }
+        rptr = (rptr + total) % 1024u;
+    }
+    StoreLe32(bar + 0x8700u, rptr);
+}
+
 void ResetDmaLog()
 {
     for (DmaEntry& e : g_dma_log)
@@ -235,6 +278,8 @@ namespace duetos::time
 
 u64 MonotonicNs()
 {
+    if (g_amd_cp_bar != nullptr)
+        RunFakeCp(g_amd_cp_bar);
     using namespace duetos::drivers::gpu::intel;
     if (g_intel_bar != nullptr && !g_intel_stall_head)
     {
@@ -718,6 +763,49 @@ void TestAmdUcodeLandsInGcBlock()
     g_serve_mock_ucode = false;
 }
 
+// A working CP: the ring test must see the read pointer move and the cookie land.
+void TestAmdRingProbeFollowsReadPointer()
+{
+    using namespace duetos::drivers::gpu;
+    using namespace duetos::drivers::gpu::amd;
+
+    ResetDmaLog();
+    amd::ResetStateForTest();
+    g_mock_ucode_blob = BuildValidAmdGfxV1Ucode();
+    g_serve_mock_ucode = true;
+    std::vector<u8> bar(512u * 1024u, 0u);
+    // Stale firmware state above bit 39 of the ring base: Bringup must clear it.
+    StoreLe32(bar.data() + 0xC2C4u, 0x7Fu);
+    StoreLe32(bar.data() + 0x3B100u, 0x00C0FFEEu); // RLC_GPM_STAT, GFX9
+    g_amd_bar5 = bar.data();
+    g_amd_bar5_size = static_cast<u64>(bar.size());
+    g_ns_step = 1000ULL;
+
+    GpuInfo g{};
+    g.vendor_id = kVendorAmd;
+    g.device_id = 0x687Fu;
+    g.family = "gfx9-vega";
+    g.bus = 5u;
+    g_crypto_serial.clear();
+    amd::Probe(g);
+    EXPECT_TRUE(g_crypto_serial.find("C0FFEE") != std::string::npos ||
+                g_crypto_serial.find("c0ffee") != std::string::npos);
+    EXPECT_TRUE(amd::Bringup(g).has_value());
+    EXPECT_TRUE(amd::GetCommandRingState().microcode_loaded);
+
+    g_amd_cp_bar = bar.data();
+    EXPECT_EQ(amd::AmdCpWriteDataProbe(0xC0DEC0DEu), 0xC0DEC0DEu);
+    EXPECT_TRUE(amd::IsBroughtUp());
+    EXPECT_EQ(amd::QuarantinedDmaCountForTest(), 0u);
+    g_amd_cp_bar = nullptr;
+
+    g_amd_bar5 = nullptr;
+    g_amd_bar5_size = 0u;
+    g_serve_mock_ucode = false;
+    amd::ResetStateForTest();
+    ResetDmaLog();
+}
+
 // GFX10 / GFX10.3 fetch CP microcode from memory (CP_*_IC_BASE). Streaming a
 // whole image into the data ports is the GFX9 protocol and must not happen.
 void TestAmdGfx10DirectUploadRefused()
@@ -771,6 +859,8 @@ int main(int argc, char** argv)
         TestAmdUcodeMissingWritesNothing();
     if (want("amd_ucode_offsets"))
         TestAmdUcodeLandsInGcBlock();
+    if (want("amd_ring_rptr"))
+        TestAmdRingProbeFollowsReadPointer();
     if (want("amd_ucode_gfx10"))
         TestAmdGfx10DirectUploadRefused();
 
