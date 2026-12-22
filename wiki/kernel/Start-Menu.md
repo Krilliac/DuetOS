@@ -35,7 +35,7 @@ top), 500 px wide, the same size whether or not a query is typed:
 | [Calc] [Sett] [SysM] [Help]                |
 | All apps                    1-5 of 24  ^ v |  recently used first, then every app
 |  o Terminal                        Recent  |
-|  o Calculator                Built-in App  |
+|  o Calculator                         App  |
 |--------------------------------------------|
 | (a) ada   Lock Log out Sleep Restart Shut  |  user chip + power section
 +--------------------------------------------+
@@ -91,13 +91,25 @@ top), 500 px wide, the same size whether or not a query is typed:
 The Quick Launcher (Ctrl+Space, Alt+Space, the dock's search pill) paints
 the same catalog as a centred palette. Its colours are resolved once per
 paint by `QuickLauncherInkResolve` (`quick_launcher_ink.h`, pure and
-constexpr), each against the fill it lands on:
+constexpr), each against the fill it lands on. One case is left to the
+theme table: on #0078D7 (Slate 10, Duet Blue with tactility off) neither
+on-accent ink reaches 4.5:1, and white stands at 4.4996.
 
 - **Selected row.** Glass themes wash the row with the accent and keep
-  the ink; the right-hand text is promoted from muted to ink. Bitmap
-  themes fill the row with the accent and write title, right-hand text,
-  icon and marker in the on-accent ink (near-black when the accent's
-  Rec. 601 luma is above 140, else white). Never a fixed white.
+  the ink; the right-hand text is promoted from muted to ink. The 3 px
+  marker is the accent where it has 3:1 on the wash, else the accent
+  blended halfway to the ink (Duet Light, Aero Light). Bitmap themes, and
+  any theme with tactility off, fill the row with the accent and write
+  title, right-hand text, icon and marker in the on-accent ink: whichever
+  of near-black `#0B0E13` and white has the higher contrast ratio on the
+  accent (`QuickInkOnAccent`). Never a fixed white, and not a luma
+  threshold: that picked white at 4.13:1 on Duet Light's teal.
+- **Hovered row.** A glass row under the pointer that is not the selected
+  one (hover, then Home or End) gets an ink wash; its right-hand text
+  steps from muted toward the ink where muted misses 4.5:1 on the wash
+  (Aero Light). The wash alphas are constants of the header
+  (`kQuickSelWashAlpha`, `kQuickHoverWashAlpha`), used by the painter and
+  by the resolver.
 - **Muted ink** on bitmap themes is ink at alpha 166, or 200 where 166
   misses 4.5:1 on the panel or in the search field (Amber).
 - **Search field.** Outline, magnifier and caret use the accent when it
@@ -105,8 +117,16 @@ constexpr), each against the fill it lands on:
   menu's wording, the longest of three that fits, 5 px right of the caret.
 - **Rows** start with the 16 px shell icon of their kind
   (`DuetStartIconFor`) in the row's ink; there is no text tag.
-- **Footer.** "Enter to open", and the range ("1-8 of 60") only when the
-  list overflows. The count is not shown anywhere else.
+- **Footer.** What Enter does to the selected row, by its kind: "Enter to
+  open" (app, path), "Enter to switch" (window), "Enter to run" (action,
+  shell command), "Enter to copy" (calculation); nothing when no row
+  matches, because Enter does nothing then. The range ("1-8 of 60") shows
+  only when the list overflows. The count is not shown anywhere else.
+- **Right-hand texts** are sentence case and whole words ("App", "Open
+  window", "Run command", "Result").
+- **One name per app.** A role app's window is titled as the catalog
+  lists it (`tools/test/test-app-window-title-contract.py`), so an open
+  app's window row and its app row agree: "Notes", not "Notepad".
 - **Shadow.** None on bitmap themes. Glass themes cast the popup shadow
   (blur 16, 4 px down, opacity 112, 44 on a light panel) from the panel's
   own rect and radius through `RenderShadowProfile`.

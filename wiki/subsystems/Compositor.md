@@ -544,11 +544,15 @@ caption the flat palettes use does not, and an untruncated label ran
 into the next column's.
 
 When the caption is the 8x8 font (`!ChromeTextUsesTtf()`) the name is
-drawn with `FramebufferDrawStringTransparent`: a one-pixel shadow, then
-the ink, each twice one pixel apart for the bold weight. Nothing opaque
-is painted behind it; `ChromeTextDraw` would stamp a cell behind every
+drawn with `FramebufferDrawStringTransparent`: a one-pixel outline of the
+opposite pole on all eight neighbours, then the ink, once. The outline
+makes the name independent of what the wallpaper painted there (white on
+Duet Classic's teal was 3.97:1 with a shadow on two sides only); a second
+ink pass for bold closed the counters of M and n. Nothing opaque is
+painted behind it; `ChromeTextDraw` would stamp a cell behind every
 glyph, and a bar under each name read as four selected icons. Only the
-hovered icon gets a bar, in the accent with the on-accent ink. Pinned by
+hovered icon gets a bar: the accent, 12 px high with 4 px at each end,
+and the on-accent ink (`QuickInkOnAccent`). Pinned by
 `tests/host/test_desktop_icon_labels.cpp`.
 
 Aurora tiles are 40 × 40 at radius 10: a translucent accent wash
