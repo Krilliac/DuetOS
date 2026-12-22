@@ -12077,6 +12077,23 @@ fuvm_extract_span(
     calendar_persist_ctrl_s
 )
 
+# Calendar date selection at the first and last month (grid click, Shift+arrow), cut from calendar.cpp.
+add_host_test(calendar_dates)
+fuvm_extract_span(
+    calendar_dates
+    apps/calendar.cpp
+    "constexpr u32 kCellW = 36;"
+    "\"NOVEMBER\", \"DECEMBER\",\n};"
+    cal_dates_layout
+)
+fuvm_extract_span(calendar_dates apps/calendar.cpp "struct State\n" "false, 0, 0, 0};" cal_dates_state)
+host_kernel_function(calendar_dates apps/calendar.cpp "u32 DayOfWeek" cal_dates_day_of_week)
+host_kernel_function(calendar_dates apps/calendar.cpp "u32 DaysInMonth" cal_dates_days_in_month)
+host_kernel_function(calendar_dates apps/calendar.cpp "void Step" cal_dates_step)
+host_kernel_function_optional(calendar_dates apps/calendar.cpp "bool CellDate" cal_dates_cell)
+host_kernel_function(calendar_dates apps/calendar.cpp "bool CalendarOnClick" cal_dates_click)
+host_kernel_function(calendar_dates apps/calendar.cpp "void StepSelectionByDays" cal_dates_step_days)
+
 # LG-05: the hung-task detector keeps running while the heartbeat is stuck in
 # block I/O.
 add_host_test(hung_task_watch)
