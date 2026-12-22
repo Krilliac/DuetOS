@@ -16,15 +16,20 @@
 # sign-in screen repainted without the pointer, it was gone until the mouse
 # moved again (CI, 2026-12-22).
 #
+# A person sees a pointer that hangs for seconds, so one that comes late fails
+# too: a lost wake-up that the next tick makes up for looks like that.
+#
 # On a failure the script says what the guest did (crashed, stood still, the
-# pointer never came, never left, was not drawn) and keeps the picture taken
-# at the point and one taken after the pointer was sent away, next to the log.
+# pointer came late, never came, never left, was not drawn) and keeps the
+# picture taken at the point and one taken after the pointer was sent away,
+# next to the log.
 #
 # Usage:   tools/test/usb-tablet-smoke.sh
 # Env:     DUETOS_PRESET        build preset to boot (default x86_64-debug)
 #          TABLET_BOOT_TIMEOUT  secs until the desktop or sign-in screen (default 240)
 #          TABLET_SETTLE        secs for the first screen to settle (default 15)
-#          TABLET_COME_TIMEOUT  secs for the pointer to reach a point (default 5)
+#          TABLET_COME_TIMEOUT  secs for the pointer to reach a point (default 2;
+#                               raise it on a slow host without KVM)
 #          TABLET_STAY          secs the pointer has to stay at the last point (default 8)
 #          TABLET_QMP           host:port of a running guest's QMP to measure instead
 #          TABLET_LOG           guest log path (default: mktemp)
@@ -65,8 +70,9 @@ from pointer_pictures import Picture, find_pointer, panic_lines, pointer_near, s
 remote = os.environ.get("TABLET_QMP", "")
 boot_timeout = int(os.environ.get("TABLET_BOOT_TIMEOUT", "240"))
 settle = float(os.environ.get("TABLET_SETTLE", "15"))
-come_timeout = float(os.environ.get("TABLET_COME_TIMEOUT", "5"))
+come_timeout = float(os.environ.get("TABLET_COME_TIMEOUT", "2"))
 stay = float(os.environ.get("TABLET_STAY", "8"))
+LATE = 5  # secs a failure waits for a pointer that is only late
 TOLERANCE = 2
 POINTS = ((0.20, 0.55), (0.45, 0.80), (0.62, 0.30), (0.33, 0.42))
 AWAY = (0.05, 0.93)
@@ -131,9 +137,10 @@ def look(qmp, scratch, place, seconds):
         time.sleep(0.1)
 
 
-def explain(qmp, scratch, what, pixel, picture):
-    """Raise Fail with what the guest did, and keep both pictures."""
+def explain(qmp, scratch, what, place, pixel, picture, since):
+    """Raise Fail with what the guest did since the pointer was due at `place`, and keep both pictures."""
     size, began = (log_path.stat().st_size if log_path else 0), time.monotonic()
+    late = time.monotonic() - since if look(qmp, scratch, place, LATE)[0] else None
     qmp.point(AWAY)
     time.sleep(3)
     after = screenshot(qmp, scratch)
@@ -143,7 +150,7 @@ def explain(qmp, scratch, what, pixel, picture):
     said = verdict(pixel, find_pointer(picture, SHAPES), find_pointer(after, SHAPES),
                    panics=panic_lines(log_path.read_bytes()) if log_path else [],
                    run_state=qmp.run("query-status")["status"],
-                   log_growth=log_path.stat().st_size - size if log_path else None, seconds=time.monotonic() - began)
+                   log_growth=log_path.stat().st_size - size if log_path else None, seconds=time.monotonic() - began, late=late)
     raise Fail(f"{what} ({pixel[0]},{pixel[1]}) on {picture.width}x{picture.height}: {said}; pictures: {keep}-there.png, {keep}-away.png")
 
 
@@ -165,22 +172,24 @@ try:
     with tempfile.TemporaryDirectory() as scratch:
         for place in POINTS:
             # From elsewhere every time, so an old picture of the pointer cannot pass.
+            began = time.monotonic()
             qmp.point(AWAY)
             tip, pixel, picture = look(qmp, scratch, AWAY, come_timeout)
             if tip is None:
-                explain(qmp, scratch, "away from the points, at", pixel, picture)
+                explain(qmp, scratch, "away from the points, at", AWAY, pixel, picture, began)
             began = time.monotonic()
             qmp.point(place)
             tip, pixel, picture = look(qmp, scratch, place, come_timeout)
             if tip is None:
-                explain(qmp, scratch, "pointed at", pixel, picture)
+                explain(qmp, scratch, "pointed at", place, pixel, picture, began)
             say(f"pointed at ({pixel[0]},{pixel[1]}), cursor tip at {tip} within {time.monotonic() - began:.1f}s")
         end, seen = time.monotonic() + stay, 0
         while time.monotonic() < end:
             # One more look within a second: a desktop repaint takes the pointer off for its own duration.
+            began = time.monotonic()
             tip, pixel, picture = look(qmp, scratch, POINTS[-1], 1)
             if tip is None:
-                explain(qmp, scratch, f"after {seen} pictures nobody moved the pointer from", pixel, picture)
+                explain(qmp, scratch, f"after {seen} pictures nobody moved the pointer from", POINTS[-1], pixel, picture, began)
             seen += 1
             time.sleep(0.2)
         say(f"the pointer stayed there in {seen} pictures over {stay:.0f}s")

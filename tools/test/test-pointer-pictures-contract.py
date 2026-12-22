@@ -89,6 +89,7 @@ class Verdict(unittest.TestCase):
         self.assertIn("7 bytes of log", self.say(None, None))
         self.assertIn("was at (1, 1), then at (5, 90)", self.say((1, 1), (5, 90)))
         self.assertIn("stands still", self.say((50, 60), (50, 60), log_growth=0))
+        self.assertEqual("the pointer was there only after 3.1 s", self.say((5, 90), (5, 90), late=3.14))
         self.assertNotIn("log", self.say(None, None, log_growth=None))
         self.assertIn("QEMU says 'shutdown'", self.say(None, None, run_state="shutdown"))
         self.assertEqual("the guest crashed: ** PANIC here", self.say(None, None, panics=panic_lines(b"ok\n** PANIC here\r\nx")))

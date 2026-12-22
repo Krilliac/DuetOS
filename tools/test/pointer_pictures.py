@@ -99,12 +99,16 @@ def find_pointer(picture: Picture, shapes: dict[str, list[list[int]]]) -> tuple[
 
 
 def verdict(want: tuple[int, int], first: tuple[int, int] | None, last: tuple[int, int] | None, *,
-            panics: list[bytes], run_state: str, log_growth: int | None, seconds: float) -> str:
-    """What the guest did. `first`: the pointer when it should have been at `want`; `last`: after it was sent away."""
+            panics: list[bytes], run_state: str, log_growth: int | None, seconds: float,
+            late: float | None = None) -> str:
+    """What the guest did. `first`: the pointer when it should have been at `want`; `last`: after it was sent away.
+    `late`: the seconds after which it was at `want` after all."""
     if panics:
         return "the guest crashed: " + panics[0].decode("utf-8", "replace").strip()
     if run_state != "running":
         return f"the guest does not run, QEMU says {run_state!r}"
+    if late is not None:
+        return f"the pointer was there only after {late:.1f} s"
     if log_growth == 0:
         return f"the guest stands still: no byte in its log for {seconds:.0f} s"
     alive = "" if log_growth is None else f" (the guest runs: {log_growth} bytes of log in {seconds:.0f} s)"

@@ -301,10 +301,11 @@ at a screen edge, under the sensitivity setting or next to a second mouse;
 sensitivity does not apply to it. Coalescing keeps the last position.
 
 Host test: `test_hid_absolute_pointer`. `tools/test/usb-tablet-smoke.sh`
-finds the cursor's sprite on screen at several points (tolerance 2 pixels) and
-then checks that it stays there while the screen repaints by itself. On a
-failure it names what the guest did (crashed, stood still, cursor never came,
-never left, not drawn) and keeps two pictures beside its log.
+finds the cursor's sprite on screen at several points (tolerance 2 pixels,
+within 2 s, `TABLET_COME_TIMEOUT`) and then checks that it stays there while
+the screen repaints by itself. On a failure it names what the guest did
+(crashed, stood still, cursor came late, never came, never left, not drawn)
+and keeps two pictures beside its log.
 
 Every pass that composes a whole frame has to put the cursor into it with
 `CursorOverlayInCompose()` before `FramebufferEndCompose()`: `DesktopCompose`,
