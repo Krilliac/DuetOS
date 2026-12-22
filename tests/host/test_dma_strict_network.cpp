@@ -552,6 +552,10 @@ void CheckPcnet(pn::PcnetCtx& c, const mm::DmaDevice& dev)
 {
     namespace contract = ::duetos::drivers::net::pcnet_contract;
     EXPECT_TRUE(Reachable(dev, c.init_dma.phys, sizeof(contract::PcnetInitBlock))); // CSR1/CSR2 address
+    // An all-zero hash filter makes the chip drop every multicast frame:
+    // Router Advertisements, Neighbor Solicitations, mDNS.
+    EXPECT_EQ(c.init_block->logical_filter_low, 0xFFFFFFFFu);
+    EXPECT_EQ(c.init_block->logical_filter_high, 0xFFFFFFFFu);
     EXPECT_TRUE(
         Reachable(dev, c.init_block->rx_ring_address, contract::kRxRingSlots * sizeof(contract::PcnetDescriptor)));
     EXPECT_TRUE(
