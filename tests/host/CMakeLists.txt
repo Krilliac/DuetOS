@@ -8518,6 +8518,7 @@ foreach(_jmode 1 2 3 4)
         "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/random_jitter.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
     )
     target_compile_definitions("test_${_jtgt}" PRIVATE
         DUETOS_HOST_TEST=1
@@ -11686,3 +11687,19 @@ foreach(_rng_dll bcryptprimitives_prng bcrypt32_genrandom)
     )
     add_test(NAME ${_rng_dll} COMMAND test_${_rng_dll})
 endforeach()
+
+# rng-request-key-outside-lock: RandomFillBytes with a scripted CPU RNG.
+add_host_test(random_request_key)
+target_sources(
+    test_random_request_key
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
+)
+target_include_directories(test_random_request_key PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+target_compile_definitions(
+    test_random_request_key
+    PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 DUETOS_RANDOM_HOST_CPU_STUB=1
+)
+target_link_libraries(test_random_request_key PRIVATE Threads::Threads)

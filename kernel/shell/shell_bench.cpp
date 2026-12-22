@@ -27,6 +27,9 @@
  *                               row is labelled `wakeup-same-cpu` so
  *                               the operator reads the number
  *                               correctly.
+ *   bench rand    [ITERS]     — RandomFillBytes(4096), and
+ *                               RandomFillBytes(32), the longest time a
+ *                               request holds the RNG lock
  *   bench all     [ITERS]     — runs every benchmark and prints a
  *                               formatted table.
  *
@@ -62,6 +65,7 @@
 #include "sched/sched.h"
 #include "syscall/syscall.h"
 #include "time/timekeeper.h"
+#include "util/random.h"
 #include "util/result.h"
 
 namespace duetos::core::shell::internal
@@ -85,6 +89,7 @@ constexpr u64 kDefaultKmallocScanIters = 50'000;
 constexpr u64 kDefaultMutexIters = 100'000;
 constexpr u64 kDefaultSyscallIters = 100'000;
 constexpr u64 kDefaultWakeupIters = 10'000;
+constexpr u64 kDefaultRandIters = 2'000;
 constexpr u64 kKmallocSize = 64;
 constexpr u64 kKmallocScanLiveSlots = 128;
 constexpr u64 kKmallocScanSize = 256;
@@ -297,6 +302,28 @@ BenchResult RunMutex(u64 iters)
 }
 
 // ------------------------------------------------------------------
+// rand bench — one request of `bytes` (at most 4096) per operation.
+// ------------------------------------------------------------------
+BenchResult RunRand(const char* name, u64 iters, u64 bytes)
+{
+    BenchResult r{name, iters, 0, 0};
+    static u8 s_buf[4096];
+    if (iters == 0 || bytes > sizeof(s_buf))
+    {
+        return r;
+    }
+    const u64 t0 = ::duetos::time::ReadTsc();
+    for (u64 i = 0; i < iters; ++i)
+    {
+        ::duetos::core::RandomFillBytes(s_buf, bytes);
+    }
+    const u64 t1 = ::duetos::time::ReadTsc();
+    r.total_cycles = t1 - t0;
+    r.ns_per_op = ::duetos::time::TscToNanos(r.total_cycles) / iters;
+    return r;
+}
+
+// ------------------------------------------------------------------
 // syscall bench — call core::SyscallDispatch with a synthetic
 // TrapFrame holding rax=SYS_GETPID. This measures the dispatcher's
 // prologue (trail guard, log/trace stubs, cap gate, switch arm)
@@ -485,6 +512,7 @@ void PrintUsage()
     ConsoleWriteln("  bench mutex   [ITERS]       — uncontended sched::Mutex acq/rel");
     ConsoleWriteln("  bench syscall [ITERS]       — SyscallDispatch(SYS_GETPID)");
     ConsoleWriteln("  bench wakeup  [ITERS]       — KEvent set/wait, worker on peer CPU");
+    ConsoleWriteln("  bench rand    [ITERS]       — RandomFillBytes, 4096 and 32 bytes");
     ConsoleWriteln("  bench all     [ITERS]       — run every benchmark, print table");
     ConsoleWrite("  defaults: kmalloc/mutex/syscall=");
     WriteDecPadded(kDefaultKmallocIters, 0);
@@ -595,6 +623,22 @@ void CmdBench(u32 argc, char** argv)
         EmitSummary(r);
         return;
     }
+    if (StrEq(sub, "rand"))
+    {
+        const u64 iters = resolve_iters(kDefaultRandIters);
+        if (iters == 0)
+        {
+            return;
+        }
+        PrintHeader();
+        const BenchResult rows[2] = {RunRand("rand-4096", iters, 4096), RunRand("rand-32", iters, 32)};
+        for (const auto& r : rows)
+        {
+            PrintRow(r);
+            EmitSummary(r);
+        }
+        return;
+    }
     if (StrEq(sub, "all"))
     {
         const u64 iters_short = resolve_iters(kDefaultKmallocIters);
@@ -608,7 +652,7 @@ void CmdBench(u32 argc, char** argv)
         const u64 iters_long = (argc >= 3) ? (iters_short / 10 + 1) : kDefaultWakeupIters;
 
         PrintHeader();
-        BenchResult rows[5];
+        BenchResult rows[7];
         rows[0] = RunKmalloc(iters_short);
         PrintRow(rows[0]);
         rows[1] = RunKmallocScan((argc >= 3) ? (iters_short / 2 + 1) : kDefaultKmallocScanIters);
@@ -619,6 +663,11 @@ void CmdBench(u32 argc, char** argv)
         PrintRow(rows[3]);
         rows[4] = RunWakeup(iters_long);
         PrintRow(rows[4]);
+        const u64 iters_rand = (argc >= 3) ? (iters_short / 50 + 1) : kDefaultRandIters;
+        rows[5] = RunRand("rand-4096", iters_rand, 4096);
+        PrintRow(rows[5]);
+        rows[6] = RunRand("rand-32", iters_rand, 32);
+        PrintRow(rows[6]);
         for (const auto& r : rows)
         {
             EmitSummary(r);
