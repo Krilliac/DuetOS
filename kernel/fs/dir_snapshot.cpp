@@ -847,14 +847,10 @@ void DirSnapshotClose(core::Process* proc, u32 slot)
 
 void DirSnapshotCloseAll(core::Process* proc)
 {
-    for (u32 i = 0; i < core::Process::kWin32DirCap; ++i)
-    {
-        if (proc->win32_dirs[i].entries != nullptr)
-        {
-            mm::KFree(proc->win32_dirs[i].entries);
-            proc->win32_dirs[i].entries = nullptr;
-        }
-    }
+    // Through the locked close: a descriptor's KFile that another process
+    // still holds for a moment can close its slot at the same time.
+    for (u32 slot = 0; slot < core::Process::kWin32DirCap; ++slot)
+        DirSnapshotClose(proc, slot);
 }
 
 } // namespace duetos::fs
