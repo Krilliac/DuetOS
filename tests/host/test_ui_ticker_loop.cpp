@@ -26,6 +26,7 @@
 #include "drivers/usb/xhci.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/cursor.h"
+#include "drivers/video/drive_index.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/netpanel.h"
 #include "drivers/video/notify.h"
@@ -65,6 +66,7 @@ u64 g_end = 0;
 bool g_locked = false;
 u64 g_stall = 0; // the next log flush takes this long
 bool g_net_panel_open = false;
+bool g_display_mode_changes = false; // the next pass changes the resolution
 u32 g_fb_w = 1024;
 
 struct Event
@@ -206,7 +208,9 @@ namespace duetos::apps::settings
 {
 bool SettingsDisplayRevertTick()
 {
-    return false;
+    const bool changed = g_display_mode_changes;
+    g_display_mode_changes = false;
+    return changed;
 }
 } // namespace duetos::apps::settings
 namespace duetos::apps::terminal
@@ -322,6 +326,7 @@ DisplayMode GetDisplayMode()
 {
     return DisplayMode::Desktop;
 }
+void DriveIndexRefresh() {}
 void CursorHide() {}
 void CursorShow() {}
 void CompositorLock()
@@ -358,6 +363,7 @@ bool KlogPersistFlush()
     return true;
 }
 void SessionRestoreSave() {}
+void SessionRestoreApplyHeldWindows() {}
 bool LoginIsActive()
 {
     return false;
@@ -552,6 +558,15 @@ int main()
         RunAfterFirstPass(2000, {{g_now + 330, Speak}});
         EXPECT_TRUE(g_frames.size() == 2);
         g_fb_w = 1024;
+    }
+
+    // A resolution change leaves a surface without a frame: the pass that made
+    // it paints it, once.
+    {
+        Reset();
+        const u64 at = g_now + 330;
+        RunAfterFirstPass(1050, {{at, [] { g_display_mode_changes = true; }}});
+        EXPECT_TRUE(g_frames.size() == 1 && g_frames[0].at <= at + kPass);
     }
 
     // The open network panel shows link and lease state.

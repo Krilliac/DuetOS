@@ -313,16 +313,24 @@ is eligible (Intel, `iommu=off`, failed enable).
   again after releasing (bounded passes). A record logged mid-drain is
   neither lost nor replayed. The raw `AmdViDrainEventsOnMmio` is for
   synthetic windows only.
-- The drain acknowledges EventLogInt/EventOverflow before reading the tail,
-  so an event logged after the snapshot signals again.
+- The drain acknowledges EventLogInt before reading the tail, so an event
+  logged after the snapshot signals again.
+- **Overflow.** A full log sets EventOverflow and the unit stops logging
+  until EventLogEn goes 0 -> 1. The next `AmdViPollEvents` drains the ring
+  and follows the restart procedure of AMD spec 48882 section 2.5.1: wait for
+  EventLogRun=0, clear EventLogEn, W1C EventOverflow, set EventLogEn
+  (EventIntEn is left as it was). The IRQ drain leaves the bit latched, since
+  the wait spins. Faults raised while logging was stopped are lost; a unit
+  that still reports EventLogRun=1 is left alone and retried. Modelled in
+  `tests/host/test_amdvi_event_irq.cpp` only: QEMU and real AMD hardware have
+  not exercised it.
 - The IRQ path writes no serial. I/O page faults go to the fault ring;
   other events are kept and printed by the next `AmdViPollEvents`
   (`(drained at irq ...)`), together with a one-shot
   `[amdvi] event irq delivered vector=..` sentinel and, once the handler
   has drained a page fault record, a one-shot
   `[amdvi] event irq drained fault records=<n>` line.
-- The IRQ captures into the fault ring (no hardware event-log overflow);
-  reporting stays at heartbeat cadence, same as VT-d, and ring-lap drops
+- The IRQ captures into the fault ring; reporting stays at heartbeat cadence, same as VT-d, and ring-lap drops
   stay counted.
 - `AmdViDisableOnMmio` clears EventIntEn with the other enables.
 - **Rate limit.** The MSI is pinned to the BSP and a device that keeps

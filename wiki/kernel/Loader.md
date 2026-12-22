@@ -38,6 +38,8 @@ to. None of them executes code on its own — they construct an
 | [`pe_exports.h`](../../kernel/loader/pe_exports.h) | PE export table walker (used by both DLL resolution and runtime `GetProcAddress` thunks) |
 | [`elf_loader.h`](../../kernel/loader/elf_loader.h) / `.cpp` | ELF64 validate + PT_LOAD segment load into an `AddressSpace` (`ElfLoad`) |
 | [`dll_loader.h`](../../kernel/loader/dll_loader.h) / `.cpp` | DLL loader + export resolver |
+| [`dll_base_picker.h`](../../kernel/loader/dll_base_picker.h) | Pure choice of a DLL load base (host-tested) |
+| `dll_place.cpp` | `DllLoadAtFreeBase` -- picker + address-space query + `DllLoad` |
 | `dll_loader_selftest.cpp` | KAT-style boot test of name + ordinal resolution |
 | [`firmware_loader.h`](../../kernel/loader/firmware_loader.h) / `.cpp` | Firmware blob loader + trace ring |
 | [`firmware_package.h`](../../kernel/loader/firmware_package.h) / `.cpp` | Firmware package format parser |
@@ -302,6 +304,43 @@ Two loader-facing syscalls reach this surface from user mode:
 loader, and `SYS_COMPAT_QUERY` (206) exposes the per-image compat /
 API-set policy state to a caller. See [Syscalls](Syscalls.md).
 
+## How a DLL gets its address
+
+Every loader that maps a DLL into a process (the curated preload and the
+`/lib` auto-preload in `proc/spawn.cpp`, the side-by-side loader, and the
+runtime `LoadLibrary` syscall) goes through `core::DllLoadAtFreeBase`. It
+asks `loader::PickDllBase` for a base and then calls `DllLoad` there.
+
+| Image | Where it goes |
+|-------|---------------|
+| `DYNAMICBASE` | 32 random rolls above the origin: 4 KiB steps within 1 MiB for curated and `/lib` DLLs, 64 KiB steps within 64 MiB for side-by-side DLLs |
+| `DYNAMICBASE`, all rolls collide | 64 KiB steps from a random slot between the origin and `0x20000000` (or origin + 256 MiB for an origin higher up), wrapping; then on upwards through user space |
+| no `DYNAMICBASE` | the preferred base, or nothing |
+
+The origin is the preferred base. If the image does not fit between it and the
+next keep-out range (below), the origin is the end of that range instead, so a
+DLL linked at `0x30000000` or `0x6xxxxxxx` still gets a random base (from
+`0x80000000`) and not the first one past the range. ImageBase 0 counts as
+`0x10000`: the first 64 KiB are never used, and without `DYNAMICBASE` such a
+DLL is refused. An image whose headers the PE parser cannot read is not mapped.
+
+A base is never below the preferred one (the relocation delta is unsigned),
+never in the Win32 subsystem block `[0x50000000, 0x80000000)`, and below
+4 GiB for PE32. It is clear of the EXE image, of every DLL already loaded and
+of anything else mapped or reserved in the address space
+(`mm::AddressSpaceUserOccupantEnd`: owned pages, borrowed section views,
+reservations, file VMAs). Relocatable images also stay out of
+`[0x20000000, 0x50000000)` (automatic mappings, then `VirtualAlloc`) and out
+of the 64-bit `VirtualAlloc` arena, so that a later allocation is not handed
+pages a DLL already holds.
+
+With no base, runtime `LoadLibrary` returns NULL with
+`ERROR_NOT_ENOUGH_MEMORY` (8) and logs
+`[dll-load] DllLoad FAIL status=MapFailed reason=no free base` (the
+side-by-side path logs `no room in the address space`). A DLL that was found
+but is malformed or of the wrong bitness gives `ERROR_BAD_EXE_FORMAT` (193)
+on both paths.
+
 ## Threading and Locking
 
 - The loader is **per-image stateless**: every call takes the image's
@@ -312,6 +351,12 @@ API-set policy state to a caller. See [Syscalls](Syscalls.md).
 
 ## Known Limits / GAPs
 
+- **Huge images.** A DLL whose `SizeOfImage` is above 65534 pages (just
+  under 256 MiB) gets no base: the address-space query cannot vet a longer
+  range.
+- **Fixed-base DLLs and `VirtualAlloc` reserves.** A DLL without
+  `DYNAMICBASE` may sit in a mapping arena. A `MEM_RESERVE` region with no
+  committed page is not visible to the address space, so it is not seen.
 - **Fixed v0 stack VA.** `ElfLoad` maps a single stack page at a fixed
   low-canonical VA (`0x7FFFE000`) rather than a per-process stack arena;
   stacks are neither growable nor TLS-aware yet.

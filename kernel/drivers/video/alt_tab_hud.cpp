@@ -347,9 +347,10 @@ void AltTabHudRedraw()
     const u8 atlas_opacity = tactility ? ThemeIntensityEffective(theme.shadow_intensity_active) : u8{0};
     if (aero_mode && tactility)
     {
-        const ShadowProfile sp = SelectAeroShadowProfile(true, aero_light);
-        RenderSoftShadow(static_cast<i32>(layout.panel_x), static_cast<i32>(layout.panel_y) + sp.offset_y,
-                         layout.panel_w, layout.panel_h, sp.radius, sp.opacity, sp.colour);
+        ShadowProfile sp = SelectAeroShadowProfile(true, aero_light);
+        sp.corner_radius = radius;
+        RenderShadowProfile(static_cast<i32>(layout.panel_x), static_cast<i32>(layout.panel_y), layout.panel_w,
+                            layout.panel_h, sp);
     }
     else if (atlas_opacity > 0)
     {

@@ -59,6 +59,7 @@ fn desc_for(dev: &SharedDev, block_count: u32) -> DuetFsDevice {
         read: Some(shared_read_cb),
         write: Some(shared_write_cb),
         flush: Some(crate::test_support::noop_flush),
+        ..DuetFsDevice::NONE
     }
 }
 

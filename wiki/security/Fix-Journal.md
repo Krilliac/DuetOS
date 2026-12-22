@@ -175,7 +175,7 @@ For each unique record:
 
 Patch files are unified diffs ready for `git apply`. Re-running after applying is safe — the script doesn't re-emit a patch for a row that already exists. Optional `--apply` runs `git apply` on each patch with a y/n prompt; `--yes` skips the prompts (use only in CI). Marker-manifest generation is deliberately conservative: it only auto-inserts macros into indented, in-function kernel source markers where the macro is a valid statement. Header comments, userland DLL code, and namespace-scope declarations are surfaced as notes instead of risking an invalid patch.
 
-**Instrumentation recognition.** A marker counts as already-wired (`has_macro` in the manifest) when the lookahead window holds *either* a `FIX_NOTE_STUB` / `FIX_NOTE_GAP` macro *or* a direct `FixJournalRecord*(... FixDetector::StubMarker / GapMarker ...)` call. The direct-call form is what a site uses when it needs to attach detector-specific `ctx_a` / `ctx_b` (e.g. `kernel/drivers/virtio/virtio.cpp` records the unprobed `cls_idx` / `device_id`) — the parameterless macro can't carry that. Recognising both forms stops the generator emitting a redundant double-instrumentation patch over a site that is already observable.
+**Instrumentation recognition.** A marker counts as already-wired (`has_macro` in the manifest) when the lookahead window holds *either* a `FIX_NOTE_STUB` / `FIX_NOTE_GAP` macro *or* a direct `FixJournalRecord*(... FixDetector::StubMarker / GapMarker ...)` call. The direct-call form is what a site uses when it needs to attach detector-specific `ctx_a` / `ctx_b` — the parameterless macro can't carry that. Recognising both forms stops the generator emitting a redundant double-instrumentation patch over a site that is already observable.
 
 **Runtime-fault → modified-code patch (the `soft_fault_recov` fault-react path).** When the journal shows the fault-react dispatcher took a recovery decision (`RetryNow` / `RestartDomain` / `KillProcess`) for a *detected runtime fault* — an exception, a driver fault, a memory-corruption / page-fault that decayed to a Class-C kill — the generator emits a candidate patch with modified code, not just a brief. The patch is **additive observability only**: it adds `ProbeId::kFaultReactRecover` to `probes.h`, the matching `kProbeTable` row to `probes.cpp` (keeping the size `static_assert` balanced), and a `KBP_PROBE_V(...)` next to each of the three `FixJournalRecordSev` recovery records in `fault_react.cpp`, plus the `debug/probes.h` include. After it is applied, the *next* fault-react recovery of any kind is GDB-breakable (`b duetos::debug::ProbeFire`) and leaves a `[probe]` line — exactly the discipline CLAUDE.md "Diagnostic Logging — Keep It, Gate It, Probe It" prescribes for a recurring fault path.
 
@@ -185,16 +185,14 @@ This is the *only* mechanically-sound shape of "emit a fix patch in response to 
 
 **Documented comment-only markers** carry a precise rationale instead of the generic "likely namespace scope" guess. `gen-fix-patches.py`'s `_MARKER_SKIP_REASONS` pins the *why* for each marker that is intentionally never auto-instrumented (DMA hot-path cache maintenance, the `virtio_pci` transport-only DRIVER_OK design boundary, the `fault_inject` namespace-scope assumption note, and the `NtQueryDefaultLocale` / `NtQueryDefaultUILanguage` GAPs that annotate their absent `NtSet*` counterparts rather than the complete Query function they sit in). A reviewer reading the plan sees the real reason, not a heuristic stand-in.
 
-Current in-tree marker coverage is intentionally source-aware rather than blanket. The journal is fed from the actual runtime branches of:
+**No source site uses the marker detectors today.** The macros and the direct-call form exist, the generator can insert them, and the self-test exercises them, but a search of `kernel/` finds no `FIX_NOTE_STUB`, `FIX_NOTE_GAP`, `StubMarker` or `GapMarker` record outside the journal itself. What feeds the journal at runtime:
 
-- GPU bring-up — `nvidia_gpu` GSP channel, Intel GSC manufacturing partitions.
-- DuetFS emulator probe gating.
-- iwlwifi legacy RBD encoding + TFD DMA upload.
-- virtio transport — unprobed scsi/input/socket device classes (carries `cls_idx`/`device_id` as ctx), virtio-blk single-in-flight request assumption, virtio-balloon inflate/deflate dispatch.
-- Security — RBAC role/membership tables that re-seed every boot (persistence pending a writable system FS).
-- Linux subsystem — `DoOpen` read-only / non-mount-aware FAT32 path.
-- NT translation — `NtSetInformationThread` (TLS-slot / exit-status classes ignored) and `NtTestAlert` (no alertable-wait drain).
-- DRSH desktop — client-side resize-ack negotiation.
+- `UnknownSyscall`: the native dispatcher's default arm (`syscall/syscall.cpp`); `InferredGap`: `syscall/inferred_gap.cpp`.
+- `UnmappedThunk` and `LoaderReject`: the PE loader (`loader/pe_loader.cpp`).
+- `CapDenial`: `security/cap_audit.cpp`.
+- `SoftFaultRecov`: trap recovery, `diag/fault_react.cpp`, `diag/recovery.h`, the frame allocator, the kernel heap and process teardown.
+- `TrapCapture` and `UserFault`: `arch/x86_64/traps.cpp`; `KassertFail`: `core/panic.cpp`.
+- `AutonomicProposal`: `env/autonomic.cpp` and `env/config_proposal.cpp`.
 
 Comment-only-on-purpose (a journal call here would be noise or mis-attributed, not a real gap signal):
 
@@ -267,7 +265,7 @@ git push -u origin <branch>
 2. **Open the source pin.** `path:Function` → open the file. `dll!fn` → check `wiki/reference/Win32-Surface-Status.md` for the DLL's REAL/STUB/GAP/MISSING table.
 3. **Decide the fix.** Implement the missing path; route through an existing primitive; or accept the gap.
 4. **Land the source change** as a normal commit on a feature branch. The journal is observational — it does not commit anything to the tree.
-5. **Mark the record audited** so future `dfix list` calls don't re-surface it: `dfix mark-done <seq>`. The audited bit also persists into the next FAT32 flush.
+5. **Mark the record audited** so future `dfix list` calls don't re-surface it: `dfix mark-done <seq>`. The audited bit also persists into the next FAT32 flush. The 1 Hz sink rewrites KERNEL.FIX only when something changed: a new record, a repeat-count bump, or a newly set audited bit.
 
 ## Anti-bloat decisions made on purpose
 

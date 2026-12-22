@@ -1092,6 +1092,9 @@ void CmdHeap(u32 argc, char** argv)
     ConsoleWrite("POOL BYTES:       ");
     WriteU64Dec(s.pool_bytes);
     ConsoleWriteChar('\n');
+    ConsoleWrite("LIMIT BYTES:      ");
+    WriteU64Dec(s.limit_bytes);
+    ConsoleWriteChar('\n');
     ConsoleWrite("USED BYTES:       ");
     WriteU64Dec(s.used_bytes);
     ConsoleWriteChar('\n');

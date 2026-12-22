@@ -166,14 +166,13 @@ def main():
             hmp("mouse_button 0")
             time.sleep(1.4)
             return
-        # Built-in Start menu (kernel/core/boot_tasks.cpp StartMenuRebuildAndOpen):
-        # Root row 1 = UTILITIES, submenu row 2 = TERMINAL.
+        # Start menu (duet_start_menu_core.h): Ctrl+Esc focuses the search
+        # field; type the app's name, Enter launches the top result.
         key("ctrl-esc")
         time.sleep(0.4)
-        key("down", 1)
-        key("right")
+        for ch in "terminal":
+            key(ch)
         time.sleep(0.4)
-        key("down", 2)
         key("ret")
         time.sleep(1.4)
 

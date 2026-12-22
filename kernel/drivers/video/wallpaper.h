@@ -80,18 +80,24 @@ void WallpaperPaint(u32 desktop_rgb);
 /// safe to call from any boot phase after `FramebufferInit`.
 void WallpaperSvgInit();
 
-/// Per-frame ambient motion tick. Called at 25 FPS by the win-timer
-/// thread while `motion=on` (ThemeMotionRequested), and per boot stage
-/// by the splash; a still wallpaper is the default. Mutates internal motion state (arc rotation
-/// phase, pulse phase, topo drift offset) and marks the corresponding
-/// dirty rects on the framebuffer so the compositor recomposes only
-/// the moving regions. Cheap when `ThemeEffectiveMotionIntensity() == 0`
-/// (early return — no math, no dirty marks). Caller holds compositor
-/// lock.
-void WallpaperTick();
+/// Ambient motion tick. Called at 25 FPS by the win-timer thread
+/// (`WinTimerTickerTask`) while `motion=on` (ThemeMotionRequested), and
+/// once per boot stage by the splash; a still wallpaper is the default.
+/// Advances the motion state (pulse phase, topo drift offset; the arcs are
+/// drawn at a fixed angle) and, on a wallpaper that draws those, marks the
+/// regions they change as damaged.
+///
+/// Returns true when the next `WallpaperPaint` would look different, so
+/// the caller should recompose. Returns false when nothing visible
+/// changed: motion is off (`ThemeEffectiveMotionIntensity() == 0`, an
+/// early return with no math and no marks), there is no framebuffer, or
+/// the last paint drew the Aurora backdrop, which shows neither motion.
+/// Caller holds the compositor lock.
+bool WallpaperTick();
 
-/// Boot self-test: validates motion phase math over 240 simulated ticks
-/// (16 s @ 15 FPS). Emits `[wallpaper-motion-selftest] PASS` on success
+/// Boot self-test of the motion phase math: the pulse stays in bounds
+/// over one period (sampled every 50 ms) and the topo drift wraps at the
+/// screen width. Emits `[wallpaper-motion-selftest] PASS` on success
 /// or a FAIL line + ProbeFire on failure. Does NOT actually paint —
 /// runs against the inline phase helpers only.
 void WallpaperMotionSelfTest();

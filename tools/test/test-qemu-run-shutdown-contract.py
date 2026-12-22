@@ -63,6 +63,16 @@ class QemuRunShutdownEndToEnd(unittest.TestCase):
         self.assertNotIn("-no-shutdown", res.argv)
         self.assertIn("vfio-pci,host=0000:03:00.0,id=vfio0", res.argv)
 
+    def test_failed_iso_build_says_why_and_never_boots(self) -> None:
+        reason = "xorriso : FAILURE : No space left on device"
+        for env in ({"DUETOS_AUTOLOGIN": "1"}, {"DUETOS_SMOKE_PROFILE": "bringup"}):
+            with self.subTest(env=env):
+                res = launch(self, [], {**env, "DUETOS_TEST_GRUB_FAIL": reason})
+                self.assertNotEqual(res.proc.returncode, 0)
+                self.assertIn("ISO build failed", res.proc.stderr)
+                self.assertIn(reason, res.proc.stderr)
+                self.assertIsNone(res.argv)
+
 
 if __name__ == "__main__":
     unittest.main()

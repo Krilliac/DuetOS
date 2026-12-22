@@ -39,6 +39,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
 #include "debug/probes.h"
+#include "drivers/gpu/modeset.h"
 #include "drivers/input/input_source.h"
 #include "drivers/input/ps2mouse.h"
 #include "sched/sched.h"
@@ -57,6 +58,7 @@
 #include "drivers/video/dialog.h"
 #include "i18n/live_ui_hooks.h"
 #include "drivers/video/dnd.h"
+#include "drivers/video/duet_start_menu.h"
 #include "drivers/video/font8x8.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/gui_send_service.h"
@@ -80,6 +82,7 @@
 #include "drivers/video/volume_flyout.h"
 #include "drivers/video/wallpaper.h"
 #include "drivers/video/wallpaper_aurora.h"
+#include "drivers/video/window_refit.h"
 #include "drivers/video/window_tabs.h"
 #include "mm/kheap.h"
 #include "security/guard.h"
@@ -460,9 +463,14 @@ u32 PurgeWidgetsForOwner(WindowHandle owner)
 
 } // namespace
 
+bool ShellOverlayIsOpen()
+{
+    return MenuIsOpen() || QuickLauncherIsOpen() || AltTabHudIsOpen() || DuetStartMenuIsOpen() || AeroStartMenuIsOpen();
+}
+
 void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
 {
-    if (MenuIsOpen() || QuickLauncherIsOpen() || AltTabHudIsOpen())
+    if (ShellOverlayIsOpen())
     {
         g_tooltip_widget = kWidgetInvalid;
         g_tooltip_is_taskbar = false;
@@ -516,7 +524,7 @@ void WidgetTooltipRender()
 {
     g_tooltip_painted = false;
     g_tooltip_due_tick = kUiNoDeadline;
-    if (MenuIsOpen() || QuickLauncherIsOpen() || AltTabHudIsOpen())
+    if (ShellOverlayIsOpen())
         return;
     const char* label = nullptr;
     if (g_tooltip_is_taskbar)
@@ -2745,16 +2753,23 @@ void SnapshotRestorableBoundsIfNormal(RegisteredWindow& w)
     }
 }
 
-SnapRect CurrentWorkAreaRect()
+// The work area a `fb_w` x `fb_h` screen has under the current theme and
+// dock. Takes the size so a mode change can ask about the screen it left.
+SnapRect WorkAreaRectFor(u32 fb_w, u32 fb_h)
 {
-    const auto info = FramebufferGet();
     const u32 top_h = ShellTopStripHeight();
     const bool tb_top = (TaskbarGetDock() == TaskbarDock::Top);
     if (top_h > 0u || (IsDuetAeroTheme(ThemeCurrentId()) && tb_top))
     {
-        return ComputeAeroWorkArea(info.width, info.height, top_h, TaskbarHeight(), tb_top);
+        return ComputeAeroWorkArea(fb_w, fb_h, top_h, TaskbarHeight(), tb_top);
     }
-    return ComputeSnapWorkArea(info.width, info.height, TaskbarHeight());
+    return ComputeSnapWorkArea(fb_w, fb_h, TaskbarHeight());
+}
+
+SnapRect CurrentWorkAreaRect()
+{
+    const auto info = FramebufferGet();
+    return WorkAreaRectFor(info.width, info.height);
 }
 
 void WindowSnapToRect(WindowHandle h, const SnapRect& rect)
@@ -6648,6 +6663,285 @@ void DesktopApplyBspTiling()
         g_windows[h].chrome.h = slots[i].rect.h;
         g_windows[h].dirty = true;
     }
+}
+
+namespace
+{
+
+// DesktopRelayoutAfterModeChange for a `fb_w` x `fb_h` screen. The size is
+// a parameter so the boot self-test can run the whole relayout on a boot
+// that has no framebuffer (the CI smoke).
+void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
+{
+    // Dock first: it only re-anchors when it is painted, and hit-tests
+    // between now and the next compose must already see the new position.
+    // Gadgets and desktop icons derive their place from the framebuffer
+    // and the taskbar on every paint, so they follow without help.
+    TaskbarReanchor();
+    const SnapRect new_wa = WorkAreaRectFor(fb_w, fb_h);
+    const SnapRect old_wa =
+        (old_fb_w != 0u && old_fb_h != 0u) ? WorkAreaRectFor(old_fb_w, old_fb_h) : SnapRect{0u, 0u, 0u, 0u};
+
+    for (u32 h = 0u; h < kMaxWindows; ++h)
+    {
+        RegisteredWindow& w = g_windows[h];
+        if (!w.alive)
+        {
+            continue;
+        }
+        // Land any tween first: its start and target rects were computed
+        // for the old screen. A minimize tween ends hidden, back on its
+        // pre-minimize rect, which is the rect that needs fitting.
+        for (u32 step = 0u; step < 256u && w.anim_active; ++step)
+        {
+            if (!WindowAnimateStepOne(w))
+            {
+                break;
+            }
+        }
+
+        const WindowPlacement placement =
+            w.maximized ? WindowPlacement::Maximized : (w.snapped ? WindowPlacement::Snapped : WindowPlacement::Normal);
+        const SnapRect cur{w.chrome.x, w.chrome.y, w.chrome.w, w.chrome.h};
+        const SnapRect next = ComputeWindowRefit(placement, cur, old_wa, new_wa, fb_w, fb_h);
+        if (!SnapRectEquals(cur, next))
+        {
+            w.chrome.x = next.x;
+            w.chrome.y = next.y;
+            w.chrome.w = next.w;
+            w.chrome.h = next.h;
+            w.dirty = true;
+        }
+        // The rect Restore goes back to has to be on the new screen too.
+        if ((w.maximized || w.snapped) && w.saved_w != 0u && w.saved_h != 0u)
+        {
+            const SnapRect saved =
+                ComputeWindowRefit(WindowPlacement::Normal, SnapRect{w.saved_x, w.saved_y, w.saved_w, w.saved_h},
+                                   old_wa, new_wa, fb_w, fb_h);
+            w.saved_x = saved.x;
+            w.saved_y = saved.y;
+            w.saved_w = saved.w;
+            w.saved_h = saved.h;
+        }
+    }
+    if (g_bsp_mgr.IsAutoBspEnabled())
+    {
+        DesktopApplyBspTiling();
+    }
+
+    // Transient surfaces anchored at coordinates of the old screen.
+    g_snap_popover = {};
+    g_tooltip_widget = kWidgetInvalid;
+    if (MenuIsOpen())
+    {
+        MenuClose();
+    }
+    // A screen that shrank can leave the pointer outside it.
+    CursorMove(0, 0);
+}
+
+} // namespace
+
+void DesktopRelayoutAfterModeChange(u32 old_fb_w, u32 old_fb_h)
+{
+    if (!FramebufferAvailable())
+    {
+        return;
+    }
+    const auto info = FramebufferGet();
+    RelayoutDesktopForGeometry(info.width, info.height, old_fb_w, old_fb_h);
+}
+
+// Boot self-test: three scratch windows laid out for a screen twice the
+// size (one normal with a tween still running towards the far corner, one
+// maximized, one snapped to the left half), then the relayout for the
+// smaller screen. The pure geometry has its own host test
+// (test_window_refit.cpp); this is the wiring around it: tweens landed,
+// placement flags honoured, restore bounds fitted.
+void DesktopRelayoutSelfTest()
+{
+    using duetos::arch::SerialWrite;
+
+    // The live screen when there is one (so no real window is disturbed:
+    // they already fit it), else a synthetic one.
+    const auto info = FramebufferGet();
+    const bool live = FramebufferAvailable() && info.width >= 640u && info.height >= 480u;
+    const u32 new_w = live ? info.width : 1024u;
+    const u32 new_h = live ? info.height : 768u;
+    const u32 old_w = new_w * 2u;
+    const u32 old_h = new_h * 2u;
+    const SnapRect old_wa = WorkAreaRectFor(old_w, old_h);
+    const SnapRect new_wa = WorkAreaRectFor(new_w, new_h);
+
+    // Every other window gets its rectangles back afterwards: without a
+    // framebuffer the synthetic screen may be smaller than what they were
+    // laid out for.
+    struct KeptRects
+    {
+        u32 x, y, w, h, saved_x, saved_y, saved_w, saved_h;
+    };
+    static KeptRects kept[kMaxWindows];
+    for (u32 h = 0u; h < kMaxWindows; ++h)
+    {
+        const RegisteredWindow& w = g_windows[h];
+        kept[h] = KeptRects{w.chrome.x, w.chrome.y, w.chrome.w, w.chrome.h, w.saved_x, w.saved_y, w.saved_w, w.saved_h};
+    }
+    const WindowHandle saved_active = g_active_window;
+
+    WindowChrome chrome{};
+    chrome.w = 300u;
+    chrome.h = 200u;
+    chrome.title_height = 18u;
+    const WindowHandle normal = WindowRegister(chrome, "relayout-selftest-normal");
+    const WindowHandle maxed = WindowRegister(chrome, "relayout-selftest-max");
+    const WindowHandle snap = WindowRegister(chrome, "relayout-selftest-snap");
+    const bool fixtures = normal != kWindowInvalid && maxed != kWindowInvalid && snap != kWindowInvalid;
+    const char* fail_message = nullptr;
+    u32 fail_code = 0u;
+
+    if (!fixtures)
+    {
+        fail_code = 0x760u;
+        fail_message = "[desktop-relayout-selftest] FAIL could not register scratch windows";
+    }
+    else
+    {
+        const auto place = [](WindowHandle h, const SnapRect& r)
+        {
+            RegisteredWindow& w = g_windows[h];
+            // Keeps the closed scratch slot reusable (a native-raw slot
+            // retires for good, and there are only kMaxWindows of them).
+            w.ring3_generation = true;
+            w.anim_active = false;
+            w.chrome.x = r.x;
+            w.chrome.y = r.y;
+            w.chrome.w = r.w;
+            w.chrome.h = r.h;
+        };
+        // Normal: on the old screen, tweening to its far corner.
+        const SnapRect far_corner{old_wa.x + old_wa.w - 300u, old_wa.y + old_wa.h - 200u, 300u, 200u};
+        place(normal, SnapRect{old_wa.x + 40u, old_wa.y + 40u, 300u, 200u});
+        WindowAnimate(normal, far_corner.x, far_corner.y, far_corner.w, far_corner.h, kWindowAnimDefaultTicks);
+        const bool tween_started = g_windows[normal].anim_active;
+        // Maximized on the old screen; Restore would go to the far corner.
+        place(maxed, old_wa);
+        g_windows[maxed].maximized = true;
+        g_windows[maxed].snapped = false;
+        g_windows[maxed].saved_x = far_corner.x;
+        g_windows[maxed].saved_y = far_corner.y;
+        g_windows[maxed].saved_w = far_corner.w;
+        g_windows[maxed].saved_h = far_corner.h;
+        // Snapped to the left half of the old work area.
+        place(snap, SnapRect{old_wa.x, old_wa.y, old_wa.w / 2u, old_wa.h});
+        g_windows[snap].snapped = true;
+        g_windows[snap].maximized = false;
+        g_windows[snap].saved_x = far_corner.x;
+        g_windows[snap].saved_y = far_corner.y;
+        g_windows[snap].saved_w = far_corner.w;
+        g_windows[snap].saved_h = far_corner.h;
+
+        RelayoutDesktopForGeometry(new_w, new_h, old_w, old_h);
+
+        const auto inside = [&new_wa](u32 x, u32 y, u32 w, u32 h)
+        {
+            return x >= new_wa.x && y >= new_wa.y && static_cast<u64>(x) + w <= static_cast<u64>(new_wa.x) + new_wa.w &&
+                   static_cast<u64>(y) + h <= static_cast<u64>(new_wa.y) + new_wa.h;
+        };
+        const WindowChrome& n = g_windows[normal].chrome;
+        const WindowChrome& m = g_windows[maxed].chrome;
+        const WindowChrome& sn = g_windows[snap].chrome;
+        if (!tween_started)
+        {
+            fail_code = 0x761u;
+            fail_message = "[desktop-relayout-selftest] FAIL fixture: the tween did not start";
+        }
+        else if (g_windows[normal].anim_active || g_windows[maxed].anim_active || g_windows[snap].anim_active)
+        {
+            fail_code = 0x762u;
+            fail_message = "[desktop-relayout-selftest] FAIL a tween for the old screen is still running";
+        }
+        else if (!inside(n.x, n.y, n.w, n.h) || n.w != 300u || n.h != 200u)
+        {
+            fail_code = 0x763u;
+            fail_message = "[desktop-relayout-selftest] FAIL normal window not moved into the work area at its size";
+        }
+        else if (m.x != new_wa.x || m.y != new_wa.y || m.w != new_wa.w || m.h != new_wa.h ||
+                 !g_windows[maxed].maximized)
+        {
+            fail_code = 0x764u;
+            fail_message = "[desktop-relayout-selftest] FAIL maximized window does not fill the new work area";
+        }
+        else if (!inside(g_windows[maxed].saved_x, g_windows[maxed].saved_y, g_windows[maxed].saved_w,
+                         g_windows[maxed].saved_h) ||
+                 !inside(g_windows[snap].saved_x, g_windows[snap].saved_y, g_windows[snap].saved_w,
+                         g_windows[snap].saved_h))
+        {
+            fail_code = 0x765u;
+            fail_message = "[desktop-relayout-selftest] FAIL restore bounds left outside the new work area";
+        }
+        else if (sn.x != new_wa.x || sn.y != new_wa.y || sn.h != new_wa.h || sn.w + 1u < new_wa.w / 2u ||
+                 sn.w > new_wa.w / 2u + 1u || !g_windows[snap].snapped)
+        {
+            fail_code = 0x766u;
+            fail_message = "[desktop-relayout-selftest] FAIL snapped window lost its half of the work area";
+        }
+    }
+
+    const WindowHandle scratch[] = {normal, maxed, snap};
+    for (const WindowHandle h : scratch)
+    {
+        if (WindowValid(h))
+        {
+            g_windows[h].ring3_generation = true;
+            WindowClose(h);
+        }
+    }
+    for (u32 h = 0u; h < kMaxWindows; ++h)
+    {
+        if (h == normal || h == maxed || h == snap)
+        {
+            continue;
+        }
+        RegisteredWindow& w = g_windows[h];
+        w.chrome.x = kept[h].x;
+        w.chrome.y = kept[h].y;
+        w.chrome.w = kept[h].w;
+        w.chrome.h = kept[h].h;
+        w.saved_x = kept[h].saved_x;
+        w.saved_y = kept[h].saved_y;
+        w.saved_w = kept[h].saved_w;
+        w.saved_h = kept[h].saved_h;
+    }
+    g_active_window = saved_active;
+
+    if (fail_message != nullptr)
+    {
+        SerialWrite(fail_message);
+        SerialWrite("\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, fail_code);
+        return;
+    }
+    SerialWrite(live ? "[desktop-relayout-selftest] PASS (live geometry)\n"
+                     : "[desktop-relayout-selftest] PASS (synthetic 1024x768)\n");
+}
+
+gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_geometry_changed)
+{
+    const auto before = FramebufferGet();
+    const gpu::DisplaySetModeResult result = gpu::DisplaySetModeDetailed(width, height);
+    // Compared against the live framebuffer, not derived from `result`: a
+    // failed switch can still end on another geometry than it started on.
+    const auto after = FramebufferGet();
+    const bool changed = after.width != before.width || after.height != before.height;
+    if (changed)
+    {
+        DesktopRelayoutAfterModeChange(before.width, before.height);
+    }
+    if (out_geometry_changed != nullptr)
+    {
+        *out_geometry_changed = changed;
+    }
+    return result;
 }
 
 void DesktopSetActiveWorkspace(u32 ws)

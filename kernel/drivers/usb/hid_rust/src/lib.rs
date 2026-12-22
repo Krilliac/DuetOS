@@ -32,6 +32,7 @@ const MAIN_END_COLLECTION: u8 = 0xC;
 
 const GLOBAL_USAGE_PAGE: u8 = 0x0;
 const GLOBAL_LOGICAL_MIN: u8 = 0x1;
+const GLOBAL_LOGICAL_MAX: u8 = 0x2;
 const GLOBAL_REPORT_SIZE: u8 = 0x7;
 const GLOBAL_REPORT_ID: u8 = 0x8;
 const GLOBAL_REPORT_COUNT: u8 = 0x9;
@@ -131,7 +132,10 @@ pub struct DuetosUsbHidMouseField {
     pub present: bool,
     pub is_signed: bool,
     pub bit_size: u8,
+    pub is_absolute: bool,
     pub bit_offset: u32,
+    pub logical_min: i32,
+    pub logical_max: i32,
 }
 
 #[repr(C)]
@@ -153,6 +157,23 @@ struct GlobalState {
     report_size: u32,
     report_count: u32,
     report_id: u32,
+    logical_min: i32,
+    logical_max: i32,
+    // The Logical Maximum item's data without sign extension.
+    logical_max_unsigned: u32,
+}
+
+impl GlobalState {
+    // A device whose Logical Minimum is not negative often encodes a large
+    // maximum in too few bytes (26 FF FF for 65535), which sign-extends to a
+    // negative number. Read it as unsigned then.
+    fn effective_logical_max(&self) -> i32 {
+        if self.logical_min >= 0 && self.logical_max < self.logical_min {
+            i32::try_from(self.logical_max_unsigned).unwrap_or(i32::MAX)
+        } else {
+            self.logical_max
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -424,6 +445,18 @@ pub unsafe extern "C" fn duetos_usbhid_parse_descriptor(
     out.parse_ok
 }
 
+// Record one axis (first declaration wins). `input_flags` is the Input item's
+// data: bit 2 set means Relative (HID 1.11 6.2.2.5).
+fn record_axis(field: &mut DuetosUsbHidMouseField, bit_offset: u32, bit_size: u8, gs: &GlobalState, input_flags: u32) {
+    if field.present {
+        return;
+    }
+    record_field(field, bit_offset, bit_size, gs.logical_min < 0);
+    field.is_absolute = (input_flags & 0x04) == 0;
+    field.logical_min = gs.logical_min;
+    field.logical_max = gs.effective_logical_max();
+}
+
 fn record_field(field: &mut DuetosUsbHidMouseField, bit_offset: u32, bit_size: u8, is_signed: bool) {
     if field.present {
         return;
@@ -471,7 +504,6 @@ pub unsafe extern "C" fn duetos_usbhid_extract_mouse_layout(
     let mut locals = LocalUsageList::default();
     let mut usage_min_page = 0u32;
     let mut have_usage_min = false;
-    let mut logical_min = 0i32;
     let mut in_mouse_collection = false;
     let mut mouse_app_depth = 0u32;
     let mut coll_depth = 0u32;
@@ -504,7 +536,11 @@ pub unsafe extern "C" fn duetos_usbhid_extract_mouse_layout(
         if item_type == TYPE_GLOBAL {
             match tag {
                 GLOBAL_USAGE_PAGE => gs.usage_page = data_u as u16,
-                GLOBAL_LOGICAL_MIN => logical_min = data_s,
+                GLOBAL_LOGICAL_MIN => gs.logical_min = data_s,
+                GLOBAL_LOGICAL_MAX => {
+                    gs.logical_max = data_s;
+                    gs.logical_max_unsigned = data_u;
+                }
                 GLOBAL_REPORT_SIZE => gs.report_size = data_u,
                 GLOBAL_REPORT_COUNT => gs.report_count = cap_report_count(data_u),
                 GLOBAL_REPORT_ID => {
@@ -584,7 +620,6 @@ pub unsafe extern "C" fn duetos_usbhid_extract_mouse_layout(
                         let bits = next_cursor - bit_cursor;
                         if !is_constant && gs.report_size > 0 && gs.report_size <= 32 {
                             let size = gs.report_size;
-                            let is_axis_signed = logical_min < 0;
                             if have_usage_min && usage_min_page == u32::from(USAGE_PAGE_BUTTON) {
                                 let button_bits = if bits > 32 { 32 } else { bits } as u8;
                                 record_field(&mut out.buttons, bit_cursor, button_bits, false);
@@ -603,16 +638,16 @@ pub unsafe extern "C" fn duetos_usbhid_extract_mouse_layout(
                                     let sub_offset = bit_cursor.saturating_add(field_index.saturating_mul(size));
                                     if field_page == u32::from(USAGE_PAGE_GENERIC) {
                                         if field_usage == USAGE_GENERIC_X {
-                                            record_field(&mut out.x, sub_offset, size as u8, is_axis_signed);
+                                            record_axis(&mut out.x, sub_offset, size as u8, &gs, data_u);
                                         } else if field_usage == USAGE_GENERIC_Y {
-                                            record_field(&mut out.y, sub_offset, size as u8, is_axis_signed);
+                                            record_axis(&mut out.y, sub_offset, size as u8, &gs, data_u);
                                         } else if field_usage == USAGE_GENERIC_WHEEL {
-                                            record_field(&mut out.wheel, sub_offset, size as u8, is_axis_signed);
+                                            record_axis(&mut out.wheel, sub_offset, size as u8, &gs, data_u);
                                         }
                                     } else if field_page == u32::from(USAGE_PAGE_CONSUMER)
                                         && field_usage == USAGE_CONSUMER_AC_PAN
                                     {
-                                        record_field(&mut out.h_tilt, sub_offset, size as u8, is_axis_signed);
+                                        record_axis(&mut out.h_tilt, sub_offset, size as u8, &gs, data_u);
                                     }
                                 }
                             }
@@ -751,6 +786,46 @@ mod tests {
         ];
         let (parsed, _) = summarize(&desc);
         assert!(!parsed);
+    }
+
+    // One Input item with X and Y (16 bits each); `flags` is its data byte.
+    fn xy_pointer(logical_max: [u8; 2], flags: u8) -> [u8; 22] {
+        [
+            0x05, 0x01, // Usage Page (Generic Desktop)
+            0x09, 0x02, // Usage (Mouse)
+            0xA1, 0x01, // Collection (Application)
+            0x09, 0x30, // Usage (X)
+            0x09, 0x31, // Usage (Y)
+            0x15, 0x00, // Logical Minimum (0)
+            0x26, logical_max[0], logical_max[1], // Logical Maximum
+            0x75, 0x10, // Report Size (16)
+            0x95, 0x02, // Report Count (2)
+            0x81, flags, // Input
+            0xC0, // End Collection
+        ]
+    }
+
+    #[test]
+    fn relative_bit_and_logical_range_are_recorded() {
+        let abs = xy_pointer([0xFF, 0x7F], 0x02);
+        let (ok, out) = extract(&abs);
+        assert!(ok);
+        assert!(out.x.is_absolute && out.y.is_absolute);
+        assert!(!out.x.is_signed);
+        assert_eq!((out.x.logical_min, out.x.logical_max), (0, 0x7FFF));
+
+        let rel = xy_pointer([0xFF, 0x7F], 0x06);
+        let (ok, out) = extract(&rel);
+        assert!(ok);
+        assert!(!out.x.is_absolute && !out.y.is_absolute);
+    }
+
+    #[test]
+    fn logical_max_in_too_few_bytes_is_unsigned() {
+        let desc = xy_pointer([0xFF, 0xFF], 0x02);
+        let (ok, out) = extract(&desc);
+        assert!(ok);
+        assert_eq!(out.x.logical_max, 0xFFFF);
     }
 
     #[test]

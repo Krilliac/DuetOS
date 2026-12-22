@@ -427,7 +427,7 @@ static void expect_system_error_throw(void (*fn)(int), int arg, int want_posix, 
 
     /* Verify catch-by-value copy function (exc_copy40) preserves err, cat, and what(). */
     const CatchableType* ct0 = (const CatchableType*)from_rva(ca->types[0]);
-    typedef ExcObj* (*CopyFn)(ExcObj*, const ExcObj*);
+    typedef void* (*CopyFn)(void*, const void*);
     ExcObj copy;
     memset(&copy, 0xA5, sizeof(copy));
     ((CopyFn)from_rva(ct0->copy_function))(&copy, &g_thrown_obj);
@@ -624,6 +624,102 @@ static void test_eptr_oom_bad_alloc(void)
     g_current_exc = (void*)0;
 }
 
+/* current_exception() on a live C++ throw copy-constructs the object into the
+ * control block and runs ~T() on the last release, both through the ThrowInfo
+ * RVAs. UBSan checks each call against the function's real type. */
+static void fill_cxx_record(ExRecord* rec, const void* object, const ThrowInfo* ti)
+{
+    memset(rec, 0, sizeof(*rec));
+    rec->code = CXX_EXCEPTION_CODE;
+    rec->flags = 1;
+    rec->num_params = 4;
+    rec->info[0] = 0x19930522u;
+    rec->info[1] = (u64)object;
+    rec->info[2] = (u64)ti;
+    rec->info[3] = (u64)&__ImageBase;
+}
+
+static void test_eptr_copies_and_destroys_the_thrown_object(void)
+{
+    eh_ensure();
+    ExcObj sample;
+    memset(&sample, 0, sizeof(sample));
+    sample.vptr = &g_vt[CLS_RUNTIME_ERROR][1];
+    sample.what = dup_cstr("heap message");
+    sample.do_free = 1;
+
+    ExRecord rec;
+    fill_cxx_record(&rec, &sample, &g_ti[CLS_RUNTIME_ERROR]);
+    g_current_exc = &rec;
+
+    u64 ep[2] = {0, 0};
+    msvcp_eptr_current(ep);
+    g_current_exc = (void*)0;
+    W2A_EXPECT(msvcp_eptr_to_bool(ep) == 1);
+    const ExcObj* copy = (const ExcObj*)eptr_block_object((EptrBlock*)ep[1]);
+    W2A_EXPECT(copy != &sample);
+    W2A_EXPECT(copy->what != sample.what && strcmp(copy->what, "heap message") == 0);
+    exc_dtor(&sample);
+    msvcp_eptr_destroy(ep); /* ~T() frees the copy's message, then the block */
+    W2A_EXPECT(g_alloc_live == 0);
+}
+
+/* A compiler-generated copy constructor takes the hidden "most derived" flag
+ * only when CatchableType says the class has virtual bases (ehdata_values.h
+ * CT_HasVirtualBase 0x4). */
+static int g_vbase_flag = -1;
+static int g_plain_copies = 0;
+
+static void* copy_with_vbases(void* self, const void* src, int most_derived)
+{
+    g_vbase_flag = most_derived;
+    memcpy(self, src, sizeof(u64));
+    return self;
+}
+
+static void* copy_without_vbases(void* self, const void* src)
+{
+    ++g_plain_copies;
+    memcpy(self, src, sizeof(u64));
+    return self;
+}
+
+static void capture_and_drop(u32 properties, void* copy_fn)
+{
+    static CatchableType ct;
+    static CatchableArray ca;
+    static ThrowInfo ti;
+    memset(&ct, 0, sizeof(ct));
+    ct.properties = properties;
+    ct.pdisp = -1;
+    ct.size_or_offset = (i32)sizeof(u64);
+    ct.copy_function = rva_of(copy_fn);
+    ca.count = 1;
+    ca.types[0] = rva_of(&ct);
+    memset(&ti, 0, sizeof(ti));
+    ti.catchable_array = rva_of(&ca);
+
+    u64 object = 0x1122334455667788ull;
+    ExRecord rec;
+    fill_cxx_record(&rec, &object, &ti);
+    g_current_exc = &rec;
+    u64 ep[2] = {0, 0};
+    msvcp_eptr_current(ep);
+    g_current_exc = (void*)0;
+    W2A_EXPECT(msvcp_eptr_to_bool(ep) == 1);
+    W2A_EXPECT(*(const u64*)eptr_block_object((EptrBlock*)ep[1]) == object);
+    msvcp_eptr_destroy(ep);
+}
+
+static void test_eptr_copy_constructor_arguments(void)
+{
+    capture_and_drop(0x4u, (void*)copy_with_vbases);
+    W2A_EXPECT(g_vbase_flag == 1);
+    W2A_EXPECT(g_plain_copies == 0);
+    capture_and_drop(0u, (void*)copy_without_vbases);
+    W2A_EXPECT(g_plain_copies == 1);
+}
+
 int main(void)
 {
     test_err_maps_and_messages();
@@ -632,6 +728,8 @@ int main(void)
     test_throw_c_and_cpp_errors();
     test_regex_error_messages();
     test_eptr_oom_bad_alloc();
+    test_eptr_copies_and_destroys_the_thrown_object();
+    test_eptr_copy_constructor_arguments();
     W2A_EXPECT(g_alloc_live == 0);
     W2A_EXPECT(g_local_live == 0);
     return w2a_finish("msvcp140_system_error_w4");

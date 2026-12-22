@@ -1,76 +1,15 @@
 #include "crypto/aes_gcm.h"
 
 #include "arch/x86_64/serial.h"
-#include "crypto/block_loop.h"
+#include "crypto/ghash.h"
 #include "crypto/wipe.h"
 #include "debug/probes.h"
-#include "util/compiler.h"
 
 namespace duetos::crypto
 {
 
 namespace
 {
-
-inline void Xor16(u8* dst, const u8* a, const u8* b)
-{
-    for (u32 i = 0; i < 16; ++i)
-        dst[i] = a[i] ^ b[i];
-}
-
-// GF(2^128) multiplication used by GHASH. Field is defined by
-// the polynomial x^128 + x^7 + x^2 + x + 1. Bit ordering
-// follows NIST SP 800-38D (the "big-endian" convention) — bit 0
-// of byte 0 is the highest-order coefficient.
-//
-// Algorithm: walk Y bit-by-bit from MSB to LSB. Maintain V as
-// X (initially) and Z as 0; for each bit of Y, if set then
-// Z ^= V; then advance V by one bit (right-shift across the
-// 16-byte big-endian word, XOR with R = 0xE100... when the
-// shifted-out bit was 1).
-DUETOS_NO_SANITIZE_WRAP void GfMul(u8 Z[16], const u8 X[16], const u8 Y[16])
-{
-    u8 V[16];
-    ScopeWipe wipe_v{V, sizeof(V)};
-    for (u32 i = 0; i < 16; ++i)
-    {
-        Z[i] = 0;
-        V[i] = X[i];
-    }
-    for (u32 byte = 0; byte < 16; ++byte)
-    {
-        for (u32 bit = 0; bit < 8; ++bit)
-        {
-            // Examine MSB-first without secret-dependent branches (Y is the
-            // GHASH subkey H = AES(K, 0^128)).
-            const u8 y_bit = static_cast<u8>((Y[byte] >> (7 - bit)) & 1u);
-            const u8 y_mask = ConstTimeBarrierU8(static_cast<u8>(0u - y_bit));
-            for (u32 i = 0; i < 16; ++i)
-                Z[i] = static_cast<u8>(Z[i] ^ (V[i] & y_mask));
-            // V <<<-shift by 1 bit (NIST big-endian: bit 0 of
-            // byte 0 is the most-significant coefficient, so
-            // "shift right" in this convention means low-bit
-            // out of byte 15 lands in high-bit of next byte +
-            // branchless reduction).
-            const u8 v_lsb = static_cast<u8>(V[15] & 1u);
-            for (u32 i = 16; i-- > 1;)
-                V[i] = static_cast<u8>((V[i] >> 1) | ((V[i - 1] & 1u) << 7));
-            V[0] >>= 1;
-            const u8 r_mask = ConstTimeBarrierU8(static_cast<u8>(0u - v_lsb));
-            V[0] = static_cast<u8>(V[0] ^ (0xE1u & r_mask));
-        }
-    }
-}
-
-void GhashBlock(u8 Y[16], const u8 H[16], const u8 X[16])
-{
-    Xor16(Y, Y, X);
-    u8 tmp[16];
-    ScopeWipe wipe_tmp{tmp, sizeof(tmp)};
-    GfMul(tmp, Y, H);
-    for (u32 i = 0; i < 16; ++i)
-        Y[i] = tmp[i];
-}
 
 // Increment the low 32 bits (big-endian) of a 16-byte counter.
 void Inc32(u8 ctr[16])
@@ -107,44 +46,13 @@ void Ctr32(const AesCtx& ctx, const u8 J0[16], const u8* in, u32 n, u8* out)
     }
 }
 
-// Big-endian 64-bit write into `dst[0..8)`.
-void StoreU64Be(u8 dst[8], u64 v)
+// GHASH over (AAD || CT) and their bit lengths.
+void GhashTag(const u8 H[16], const u8* aad, u32 aad_len, const u8* ct, u32 ct_len, u8 out[16])
 {
-    for (u32 i = 0; i < 8; ++i)
-        dst[i] = static_cast<u8>((v >> ((7 - i) * 8)) & 0xFF);
-}
-
-// Compute the GHASH over (AAD || CT) with the length block
-// appended: [len(AAD) in bits as u64-BE | len(CT) in bits as u64-BE].
-void Ghash(const u8 H[16], const u8* aad, u32 aad_len, const u8* ct, u32 ct_len, u8 out[16])
-{
-    u8 Y[16] = {0};
-    ScopeWipe wipe_y{Y, sizeof(Y)};
-    auto consume = [&](const u8* data, u32 n)
-    {
-        u32 off = 0;
-        while (HasFullBlock(off, n, 16))
-        {
-            GhashBlock(Y, H, data + off);
-            off += 16;
-        }
-        if (off < n)
-        {
-            u8 padded[16] = {0};
-            ScopeWipe wipe_pad{padded, sizeof(padded)};
-            for (u32 i = 0; i < n - off; ++i)
-                padded[i] = data[off + i];
-            GhashBlock(Y, H, padded);
-        }
-    };
-    consume(aad, aad_len);
-    consume(ct, ct_len);
-    u8 len_block[16] = {0};
-    StoreU64Be(len_block + 0, u64(aad_len) * 8);
-    StoreU64Be(len_block + 8, u64(ct_len) * 8);
-    GhashBlock(Y, H, len_block);
-    for (u32 i = 0; i < 16; ++i)
-        out[i] = Y[i];
+    Ghash ghash{H};
+    ghash.Update(aad, aad_len);
+    ghash.Update(ct, ct_len);
+    ghash.Finish(aad_len, ct_len, out);
 }
 
 } // namespace
@@ -183,7 +91,7 @@ bool AesGcm128Encrypt(const u8 key[kAes128KeyBytes], const u8 iv[kGcmIvBytes], c
     // C = CTR32(K, inc32(J0), P)
     Ctr32(ctx, J0, pt, pt_len, ct);
     // S = GHASH(H, AAD || C || len(AAD) || len(C))
-    Ghash(H, aad, aad_len, ct, pt_len, S);
+    GhashTag(H, aad, aad_len, ct, pt_len, S);
     // T = MSB_128(E_K(J0) XOR S)
     AesEncryptBlock(ctx, J0, ej0);
     for (u32 i = 0; i < 16; ++i)
@@ -224,7 +132,7 @@ bool AesGcm128Decrypt(const u8 key[kAes128KeyBytes], const u8 iv[kGcmIvBytes], c
     J0[15] = 1;
     // Compute tag BEFORE writing plaintext so we don't leak a
     // partial pt on failure.
-    Ghash(H, aad, aad_len, ct, ct_len, S);
+    GhashTag(H, aad, aad_len, ct, ct_len, S);
     AesEncryptBlock(ctx, J0, ej0);
     for (u32 i = 0; i < 16; ++i)
         expected_tag[i] = ej0[i] ^ S[i];

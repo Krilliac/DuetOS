@@ -231,6 +231,7 @@ int main()
     DeviceState& dev = g_devices[0];
     dev = {};
     dev.in_use = true;
+    dev.enumerated = true;
     dev.slot_id = 1;
     dev.port_num = 1;
     dev.ctrlr_idx = 0;

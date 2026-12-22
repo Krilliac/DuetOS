@@ -56,10 +56,11 @@ ResmonSnapshot ResmonSample()
     // --- Memory: kernel heap ---
     const auto heap = duetos::mm::KernelHeapStatsRead();
     s.heap_pool_bytes = heap.pool_bytes;
+    s.heap_limit_bytes = heap.limit_bytes;
     s.heap_used_bytes = heap.used_bytes;
     s.heap_free_bytes = heap.free_bytes;
     s.heap_largest_run = heap.largest_free_run;
-    s.heap_used_pct = (heap.pool_bytes > 0) ? (heap.used_bytes * 100u / heap.pool_bytes) : 0;
+    s.heap_used_pct = (heap.limit_bytes > 0) ? (heap.used_bytes * 100u / heap.limit_bytes) : 0;
 
     // --- Box rollup ---
     s.tasks_live = sched.tasks_live;

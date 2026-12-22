@@ -56,10 +56,9 @@ def typestr(text):
 drain()
 time.sleep(1.0)
 shot("00-desktop")
-# Start menu -> APPS submenu (auto-hovers row 0) -> down 5 -> BROWSER -> Enter.
+# Start menu (search field focused on open) -> type "browser" -> Enter.
 key("ctrl-esc"); time.sleep(0.5); shot("00-menu")
-key("right"); time.sleep(0.5); shot("00-apps-submenu")
-key("down", 5)
+typestr("browser"); time.sleep(0.5); shot("00-search")
 key("ret"); time.sleep(2.0); shot("01-browser-open")
 
 for i, site in enumerate(SITES, start=1):

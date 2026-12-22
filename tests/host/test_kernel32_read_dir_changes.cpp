@@ -4,6 +4,7 @@
 
 #include "host_test_helper.h"
 
+#include "ipc/handle_table.h"
 #include "kernel32_dir_notify.h"
 #include "subsystems/win32/dir_notify_match.h"
 
@@ -152,8 +153,8 @@ void TestSynchronousAndErrorPaths()
 
 void TestOverlappedEventAndCompletionRoutine()
 {
-    // 1. Overlapped without completion routine signals hEvent UNMASKED,
-    // preserving bit 0 for odd-slot DuetOS KEvent handles (e.g. 0x1301, 0x1303).
+    // 1. Overlapped without completion routine signals hEvent. Event handles
+    // are even; bit 0 is the caller's "no completion packet" tag.
     {
         MockNotifyState st{};
         st.next_rv = 36;
@@ -163,21 +164,21 @@ void TestOverlappedEventAndCompletionRoutine()
 
         kernel32_dir_write_u64(ov, KERNEL32_DIR_OV_OFF_INTERNAL, 0x103ULL);
         kernel32_dir_write_u64(ov, KERNEL32_DIR_OV_OFF_INTERNAL_HIGH, 0ULL);
-        kernel32_dir_write_u64(ov, KERNEL32_DIR_OV_OFF_HEVENT, 0x1301ULL);
+        kernel32_dir_write_u64(ov, KERNEL32_DIR_OV_OFF_HEVENT, 0x1302ULL);
 
         EXPECT_EQ(kernel32_read_directory_changes_core(0xA02ULL, buf, sizeof(buf), 0, 0x3u, nullptr, ov, nullptr, &ops),
                   1);
         EXPECT_EQ(kernel32_dir_read_u64(ov, KERNEL32_DIR_OV_OFF_INTERNAL), 0ULL);
         EXPECT_EQ(kernel32_dir_read_u64(ov, KERNEL32_DIR_OV_OFF_INTERNAL_HIGH), 36ULL);
         EXPECT_EQ(st.event_set_calls, 1);
-        EXPECT_EQ(st.signalled_event, 0x1301ULL);
+        EXPECT_EQ(st.signalled_event, 0x1302ULL);
         EXPECT_EQ(st.completion_calls, 0);
 
-        kernel32_dir_write_u64(ov, KERNEL32_DIR_OV_OFF_HEVENT, 0x1303ULL);
+        kernel32_dir_write_u64(ov, KERNEL32_DIR_OV_OFF_HEVENT, 0x1305ULL);
         EXPECT_EQ(kernel32_read_directory_changes_core(0xA02ULL, buf, sizeof(buf), 0, 0x3u, nullptr, ov, nullptr, &ops),
                   1);
         EXPECT_EQ(st.event_set_calls, 2);
-        EXPECT_EQ(st.signalled_event, 0x1303ULL);
+        EXPECT_EQ(st.signalled_event, 0x1304ULL);
     }
 
     // 2. When lpCompletionRoutine is supplied, hEvent is caller-owned context
@@ -192,7 +193,7 @@ void TestOverlappedEventAndCompletionRoutine()
 
         kernel32_dir_write_u64(ov, KERNEL32_DIR_OV_OFF_INTERNAL, 0x103ULL);
         kernel32_dir_write_u64(ov, KERNEL32_DIR_OV_OFF_INTERNAL_HIGH, 0ULL);
-        kernel32_dir_write_u64(ov, KERNEL32_DIR_OV_OFF_HEVENT, 0x1301ULL);
+        kernel32_dir_write_u64(ov, KERNEL32_DIR_OV_OFF_HEVENT, 0x1302ULL);
 
         EXPECT_EQ(kernel32_read_directory_changes_core(0xA02ULL, buf, sizeof(buf), 0, 0x3u, nullptr, ov,
                                                        &MockCompletionRoutine, &ops),
@@ -280,37 +281,25 @@ void TestDirNotifyPathMatching()
 
 void TestUnmaskOverlappedEventAndPendingWait()
 {
-    // Genuine DuetOS 0x300-band KEvent handles (low tag 0x301..0x33F, non-zero
-    // generation in bits 12..30) must keep bit 0 intact so odd slots (1, 3, ...)
-    // are never corrupted to 0x1300 or cross-routed to slot - 1 (0x1302).
-    EXPECT_EQ(kernel32_unmask_overlapped_event(0x1301ULL), 0x1301ULL);
-    EXPECT_EQ(kernel32_unmask_overlapped_event(0x1302ULL), 0x1302ULL);
-    EXPECT_EQ(kernel32_unmask_overlapped_event(0x1303ULL), 0x1303ULL);
-    EXPECT_EQ(kernel32_unmask_overlapped_event(0x233FULL), 0x233FULL);
-
-    // Non-KEvent / synthetic handles still clear low IOCP-suppression bit 0.
-    EXPECT_EQ(kernel32_unmask_overlapped_event(0x401ULL), 0x400ULL);
-    EXPECT_EQ(kernel32_unmask_overlapped_event(0x1300ULL), 0x1300ULL);
-    EXPECT_EQ(kernel32_unmask_overlapped_event(0x1341ULL), 0x1340ULL);
+    // Every event handle the kernel can hand out is even, so clearing the tag
+    // bit gives the handle back for each slot, tagged or not.
+    for (unsigned slot = 1; slot < duetos::ipc::kHandleTableCapacity; ++slot)
+    {
+        duetos::u64 event = 0;
+        EXPECT_TRUE(duetos::ipc::HandleEncodeTagged(duetos::ipc::HandleEncode(slot, 3),
+                                                    duetos::ipc::kHandleEventTagBase, &event));
+        EXPECT_EQ(event & 1u, 0u);
+        EXPECT_EQ(kernel32_unmask_overlapped_event(event), event);
+        EXPECT_EQ(kernel32_unmask_overlapped_event(event | 1u), event);
+    }
     EXPECT_EQ(kernel32_unmask_overlapped_event(0x0ULL), 0x0ULL);
 
-    // Simulate STATUS_PENDING GetOverlappedResult(hDir, &ov, &bytes, TRUE)
-    // extracting OVERLAPPED::hEvent through kernel32_unmask_overlapped_event
-    // before calling WaitForSingleObjectEx on odd-slot KEvents 0x1301 / 0x1303.
-    const unsigned long long odd_events[2] = {0x1301ULL, 0x1303ULL};
-    for (unsigned long long expected_ev : odd_events)
-    {
-        alignas(8) unsigned char ov[32] = {};
-        kernel32_dir_write_u64(ov, KERNEL32_DIR_OV_OFF_INTERNAL, 0x103ULL /* STATUS_PENDING */);
-        kernel32_dir_write_u64(ov, KERNEL32_DIR_OV_OFF_INTERNAL_HIGH, 0ULL);
-        kernel32_dir_write_u64(ov, KERNEL32_DIR_OV_OFF_HEVENT, expected_ev);
-
-        const unsigned long long wait_ev =
-            kernel32_unmask_overlapped_event(kernel32_dir_read_u64(ov, KERNEL32_DIR_OV_OFF_HEVENT));
-        EXPECT_EQ(wait_ev, expected_ev);
-        // Must stay inside DuetOS valid KEvent band (low_tag > 0x300), never 0x1300 or slot - 1.
-        EXPECT_TRUE((wait_ev & 0xFFFULL) > 0x300ULL && (wait_ev & 0xFFFULL) < 0x340ULL);
-    }
+    // GetOverlappedResult(hDir, &ov, &bytes, TRUE) on a pending operation waits
+    // on the event behind a tagged hEvent.
+    alignas(8) unsigned char ov[32] = {};
+    kernel32_dir_write_u64(ov, KERNEL32_DIR_OV_OFF_INTERNAL, 0x103ULL /* STATUS_PENDING */);
+    kernel32_dir_write_u64(ov, KERNEL32_DIR_OV_OFF_HEVENT, 0x1303ULL);
+    EXPECT_EQ(kernel32_unmask_overlapped_event(kernel32_dir_read_u64(ov, KERNEL32_DIR_OV_OFF_HEVENT)), 0x1302ULL);
 }
 
 } // namespace

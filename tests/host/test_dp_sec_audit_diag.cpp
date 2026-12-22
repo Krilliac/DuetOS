@@ -192,6 +192,14 @@ u64 FixJournalSnapshotPanicSafe(FixRecord* out, u64 cap)
 {
     return FixJournalSnapshot(out, cap);
 }
+// The sink's dirty check: one interned record per ring entry, no dedup hits.
+FixJournalStats FixJournalGetStats()
+{
+    FixJournalStats st{};
+    st.records_recorded = g_ring.size();
+    st.records_unique = g_ring.size();
+    return st;
+}
 } // namespace duetos::diag
 
 namespace duetos::fs

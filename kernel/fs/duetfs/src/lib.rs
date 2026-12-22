@@ -39,6 +39,7 @@ mod journal;
 mod kheap_alloc;
 mod meta_lock;
 mod mkfs;
+mod mount_cache;
 mod ops;
 mod ops_dir;
 mod path;
@@ -61,6 +62,10 @@ mod indirect_tests;
 mod layout_tests;
 #[cfg(test)]
 mod mode_tests;
+#[cfg(test)]
+mod mount_cache_tests;
+#[cfg(test)]
+mod multiblock_tests;
 #[cfg(test)]
 mod test_support;
 

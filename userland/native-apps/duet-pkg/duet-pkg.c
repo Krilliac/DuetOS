@@ -14,9 +14,10 @@
  *     verify <path> <sha256-hex>    — read a local file and verify its
  *                                     SHA-256 against an exact 64-hex pin.
  *     install <src> <sha256> <dest> — verify <src> against <sha256>, then
- *                                     write <dest>.part and atomically
- *                                     rename it to <dest>. Never touches
- *                                     <dest> on pin or hash failure.
+ *                                     write <dest>.<pid>.part and
+ *                                     atomically rename it to <dest>.
+ *                                     Never touches <dest> on pin or hash
+ *                                     failure.
  *     version | --version | -V
  *     help    | --help | -h
  *
@@ -176,25 +177,51 @@ static int LoadVerified(const char* path, const char* expected_hex, uint8_t** ou
     return 0;
 }
 
-/* Atomically install `data[0..len)` at `dest_path` by creating `<dest>.part`,
- * writing all bytes, closing, and renaming `<dest>.part` -> `<dest>`.
- * Any failure unlinks `<dest>.part` and leaves any existing `<dest>` untouched. */
+/* Build "<dest>.<pid>.part" into `out[0..DUETPKG_PATH_BUF_CAP)`. PID-scoped
+ * so the leftover of a killed install cannot make CREATE fail, and so one
+ * install never deletes or publishes another's half-written file.
+ * GAP: a killed install's temp file stays on disk - remove it here once
+ * libc wraps SYS_DIR_OPEN/SYS_DIR_NEXT. */
+static int BuildTempPath(const char* dest_path, char* out)
+{
+    const size_t dest_len = StrLenLocal(dest_path);
+    char digits[10];
+    size_t n_digits = 0u;
+    unsigned int pid = (unsigned int)getpid();
+    do
+    {
+        digits[n_digits++] = (char)('0' + (pid % 10u));
+        pid /= 10u;
+    } while (pid != 0u);
+
+    const char suffix[] = ".part";
+    if (dest_len == 0u || dest_len + 1u + n_digits + sizeof(suffix) > DUETPKG_PATH_BUF_CAP)
+        return -1;
+
+    size_t o = 0u;
+    for (; o < dest_len; ++o)
+        out[o] = dest_path[o];
+    out[o++] = '.';
+    while (n_digits > 0u)
+        out[o++] = digits[--n_digits];
+    for (size_t i = 0u; i < sizeof(suffix); ++i)
+        out[o + i] = suffix[i];
+    return 0;
+}
+
+/* Atomically install `data[0..len)` at `dest_path` by creating a temp file,
+ * writing all bytes, closing, and renaming it over `dest_path`.
+ * Any failure unlinks the temp and leaves any existing `<dest>` untouched. */
 static int WriteWholeFileAtomic(const char* dest_path, const uint8_t* data, size_t len)
 {
     if (dest_path == NULL || (data == NULL && len > 0u))
         return -1;
-    const size_t dest_len = StrLenLocal(dest_path);
-    const char suffix[] = ".part";
-    const size_t suffix_len = 5u;
-    if (dest_len == 0u || dest_len + suffix_len >= DUETPKG_PATH_BUF_CAP)
+    char tmp[DUETPKG_PATH_BUF_CAP];
+    if (BuildTempPath(dest_path, tmp) != 0)
         return -1;
 
-    char tmp[DUETPKG_PATH_BUF_CAP];
-    for (size_t i = 0u; i < dest_len; ++i)
-        tmp[i] = dest_path[i];
-    for (size_t i = 0u; i <= suffix_len; ++i)
-        tmp[dest_len + i] = suffix[i];
-
+    /* PIDs restart after a reboot: a leftover under our own name is dead. */
+    (void)duet_file_unlink(tmp);
     const unsigned long h = duet_file_create(tmp);
     if (h == 0UL)
         return -1;
@@ -441,7 +468,6 @@ static int SelftestFileVerify(void)
     const char* fixture = DUETPKG_FIXTURE_PATH;
     const char* pin = DUETPKG_FIXTURE_PIN;
     const char* dst_ok = "/tmp/duet-pkg-selftest.toml";
-    const char* dst_ok_part = "/tmp/duet-pkg-selftest.toml.part";
     const char* dst_bad = "/tmp/duet-pkg-tamper.toml";
 
     char bad_pin[DUETPKG_SHA256_HEX_LEN + 1u];
@@ -464,7 +490,6 @@ static int SelftestFileVerify(void)
 
     /* 3. Atomic local install to /tmp + re-verify installed copy. */
     (void)duet_file_unlink(dst_ok);
-    (void)duet_file_unlink(dst_ok_part);
     (void)duet_file_unlink(dst_bad);
 
     char sub_install[] = "install";

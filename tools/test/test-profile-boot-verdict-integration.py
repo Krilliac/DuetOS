@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -38,10 +39,13 @@ esac
 if [[ "${FAKE_MODE:-pass}" == "forged-exit" ]]; then
     printf '%s\n' 'smoke: qemu_rc=33 exit_class=pass exit_phase=n/a'
 fi
+if [[ -n "${FAKE_SERIAL_LINES:-}" ]]; then
+    cat "${FAKE_SERIAL_LINES}"
+fi
 if [[ "${FAKE_MODE:-pass}" == "truncated" ]]; then
-    printf '%s' '[smoke] profile=bringup complete'
+    printf '%s' "[smoke] profile=${FAKE_PROFILE:-bringup} complete"
 else
-    printf '%s\n' '[smoke] profile=bringup complete'
+    printf '%s\n' "[smoke] profile=${FAKE_PROFILE:-bringup} complete"
 fi
 exit "${FAKE_QEMU_RC:-33}"
 """
@@ -82,6 +86,8 @@ class ProfileBootVerdictIntegrationTests(unittest.TestCase):
     def run_profile(
         self,
         *,
+        profile: str = "bringup",
+        extra_env: dict[str, str] | None = None,
         expected_cpus: int | str,
         observed_cpus: int = 2,
         observed_total: int | None = None,
@@ -101,11 +107,15 @@ class ProfileBootVerdictIntegrationTests(unittest.TestCase):
                 "PATH": str(self.root / "bin") + os.pathsep + env.get("PATH", ""),
             }
         )
+        for name in ("CI", "GITHUB_ACTIONS", "FAKE_SERIAL_LINES"):
+            env.pop(name, None)
+        env["FAKE_PROFILE"] = profile
+        env.update(extra_env or {})
         return subprocess.run(
             [
                 str(BASH),
                 self._bash_path(self.root / "tools/test/profile-boot-smoke.sh"),
-                "bringup",
+                profile,
                 self._bash_path(self.build),
             ],
             check=False,
@@ -163,6 +173,54 @@ class ProfileBootVerdictIntegrationTests(unittest.TestCase):
                 self.assertEqual(1, completed.returncode)
                 self.assertIn("invalid DUETOS_EXPECTED_CPUS", completed.stderr)
                 self.assertFalse(self.capture.exists())
+
+    @staticmethod
+    def _ring3_signatures() -> list[str]:
+        script = PROFILE_RUNNER.read_text(encoding="utf-8")
+        block = script.split("    ring3)\n        scenario=(\n", 1)[1].split("\n        )\n", 1)[0]
+        return shlex.split(block, comments=True)
+
+    def run_ring3(
+        self,
+        *,
+        not_built: tuple[str, ...] = (),
+        omit_prefixes: tuple[str, ...] = (),
+        ci: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        lines = [f"[pe-compat-smoke] not built: {label}" for label in not_built]
+        lines += [sig for sig in self._ring3_signatures() if not sig.startswith(omit_prefixes)]
+        serial = self.root / "serial-lines.txt"
+        serial.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        extra = {"FAKE_SERIAL_LINES": self._bash_path(serial)}
+        if ci:
+            extra["CI"] = "true"
+        return self.run_profile(profile="ring3", expected_cpus=2, extra_env=extra)
+
+    PE32_SMOKE = ("[pe32] ",)
+    PE32_SEH = ("[pe32_seh] ", "[ring3-pe32-seh] ")
+    PE32_BOTH = ("ring3-pe32-smoke", "ring3-pe32-seh")
+
+    def test_ring3_with_every_signature_passes(self) -> None:
+        completed = self.run_ring3()
+        self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
+
+    def test_unbuilt_pe32_fixtures_are_skipped_out_loud(self) -> None:
+        completed = self.run_ring3(not_built=self.PE32_BOTH, omit_prefixes=self.PE32_SMOKE + self.PE32_SEH)
+        self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
+        self.assertEqual(12, completed.stdout.count("SKIP (fixture ring3-pe32-"), completed.stdout)
+
+    def test_missing_pe32_lines_from_a_built_fixture_fail(self) -> None:
+        completed = self.run_ring3(omit_prefixes=self.PE32_SMOKE)
+        self.assertEqual(1, completed.returncode, completed.stdout + completed.stderr)
+        # One fixture being absent excuses only its own lines.
+        completed = self.run_ring3(not_built=("ring3-pe32-seh",), omit_prefixes=self.PE32_SMOKE + self.PE32_SEH)
+        self.assertEqual(1, completed.returncode, completed.stdout + completed.stderr)
+
+    def test_ci_never_skips_pe32_signatures(self) -> None:
+        completed = self.run_ring3(
+            not_built=self.PE32_BOTH, omit_prefixes=self.PE32_SMOKE + self.PE32_SEH, ci=True
+        )
+        self.assertEqual(1, completed.returncode, completed.stdout + completed.stderr)
 
 
 if __name__ == "__main__":

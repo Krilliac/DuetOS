@@ -101,8 +101,7 @@ DnsLookupResult DoDnsLookup(u32 iface_index, Ipv4Address resolver, const char* n
     }
     for (u32 i = 0; i < timeout_ticks; ++i)
     {
-        duetos::sched::SchedSleepTicks(1);
-        const auto r = NetDnsResultRead(receipt);
+        const auto r = NetDnsResultWait(receipt, 1);
         if (r.resolved)
         {
             out_ip = r.ip;

@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Contract: the heartbeat watchdog can never block on the filesystem.
+"""Contract: storage can neither block the heartbeat nor silence the hung-task detector.
 
 WHY
-    HungTaskTick() is called from inside the heartbeat beat
-    (kernel/diag/heartbeat.cpp). So any filesystem I/O the heartbeat performs
-    can silence the detector whose entire purpose is to report I/O hangs.
+    HungTaskTick() runs on its own task, `khungtask` (HungTaskWatchMain in
+    kernel/diag/heartbeat.cpp), which only sleeps and ticks. The heartbeat
+    reads block devices (boot-slot record, boot-sector health scan), and a
+    read that never returns must not stop the detector that reports it.
 
-    On 2026-08-03 that happened. A FAT32 write wedged while holding the
+    The heartbeat itself must still not wait on the volume lock: it also
+    confirms the boot slot and runs the health scans.
+
+    On 2026-08-03 the detector still ran from the heartbeat beat, and that happened. A FAT32 write wedged while holding the
     volume lock; the heartbeat then blocked acquiring it inside
     PersistBootSlotState and emitted its last beat at t=18231ms. The boot ran
     to t=473480ms — 455 seconds with no heartbeat — so the hung-task detector
@@ -14,13 +18,16 @@ WHY
     and the failure reached CI as an opaque `qemu_timeout` on a rotating set
     of smoke profiles.
 
-    A watchdog the watched subsystem can block is not a watchdog.
+    A watchdog the watched subsystem can block is not a watchdog. Bounded
+    acquires cover the lock; only a separate task covers a device read that
+    never completes.
 
     The same applies to KPathPersistFlush, which runs between the smoke
     profile's sleep and the "[smoke] profile=<name> complete" sentinel that
     authorises QEMU exit: a diagnostic TSV must never gate that sentinel.
 
-    Pins the invariant, not the wording: both diagnostic writers acquire the
+    Pins the invariant, not the wording: the detector has its own task with no
+    filesystem or block call in it, and both diagnostic writers acquire the
     volume lock with a bound and SKIP on failure rather than falling through
     into blocking Fat32 calls.
 """
@@ -37,6 +44,7 @@ KPATH = (ROOT / "kernel/diag/kpath_persist.cpp").read_text(encoding="utf-8")
 FAT32_H = (ROOT / "kernel/fs/fat32.h").read_text(encoding="utf-8")
 FAT32_C = (ROOT / "kernel/fs/fat32.cpp").read_text(encoding="utf-8")
 INSTALLER_C = (ROOT / "kernel/fs/installer.cpp").read_text(encoding="utf-8")
+HUNG_TASK_C = (ROOT / "kernel/diag/hung_task.cpp").read_text(encoding="utf-8")
 
 COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 
@@ -149,6 +157,35 @@ def validate_no_volume_handled(fn_code: str) -> None:
         raise AssertionError("BootSlotNoVolumeHandled must bind Fat32TryStatus::Ok directly to Fat32EndBestEffortForVolume")
 
 
+def validate_hung_task_watch(heartbeat_src: str, hung_task_src: str) -> None:
+    """Verify HungTaskTick runs on khungtask only, and nothing on that path can wait on storage."""
+    beat = clean_body(heartbeat_src, "[[noreturn]] void HeartbeatMain(")
+    if re.search(r"\bHungTaskTick\b", beat):
+        raise AssertionError("HeartbeatMain must not call HungTaskTick: a stuck block read would silence it")
+
+    watch = clean_body(heartbeat_src, "[[noreturn]] void HungTaskWatchMain(")
+    watch = watch[watch.index("{") :]
+    calls = set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", watch)) - {"for", "while", "if"}
+    # An allow-list: any other call could reach a filesystem or block device.
+    if calls != {"SchedSleepTicks", "HungTaskTick"}:
+        raise AssertionError(f"HungTaskWatchMain must only sleep and call HungTaskTick, found {sorted(calls)}")
+
+    start = clean_body(heartbeat_src, "void StartHeartbeatThread()")
+    if not re.search(r'\bSchedCreate\s*\(\s*&HungTaskWatchMain\s*,[^;]*"khungtask"', start):
+        raise AssertionError("StartHeartbeatThread must spawn khungtask running HungTaskWatchMain")
+
+    detector = strip_comments(hung_task_src)
+    fs_calls = set(re.findall(r"\b(Fat32\w*|BlockDevice\w*)\s*\(", detector))
+    # Fat32DriverLockOwner is a seqlock read used to name the lock holder.
+    if fs_calls - {"Fat32DriverLockOwner"}:
+        raise AssertionError(f"the detector must not call into storage, found {sorted(fs_calls)}")
+
+
+class HungTaskWatchIsIndependent(unittest.TestCase):
+    def test_detector_has_its_own_task_off_the_heartbeat(self) -> None:
+        validate_hung_task_watch(HEARTBEAT, HUNG_TASK_C)
+
+
 class BestEffortApiExists(unittest.TestCase):
     def test_bounded_acquire_is_declared(self) -> None:
         hdr = strip_comments(FAT32_H)
@@ -239,11 +276,6 @@ class HeartbeatNeverBlocks(unittest.TestCase):
     def test_no_volume_handler_is_also_bounded(self) -> None:
         validate_no_volume_handled(body(HEARTBEAT, "bool BootSlotNoVolumeHandled("))
 
-    def test_hung_task_tick_still_runs_from_the_beat(self) -> None:
-        # If this moves, the rationale above changes and this contract
-        # should be revisited rather than silently kept.
-        self.assertRegex(strip_comments(HEARTBEAT), r"\bHungTaskTick\s*\(")
-
 
 class KpathFlushNeverBlocks(unittest.TestCase):
     def test_flush_takes_the_bounded_path(self) -> None:
@@ -302,6 +334,26 @@ class NegativeControlSelfTests(unittest.TestCase):
         )
         with self.assertRaises(AssertionError):
             validate_no_volume_handled(mutated)
+
+    def test_rejects_detector_back_on_the_beat(self) -> None:
+        mutated = HEARTBEAT.replace("RuntimeCheckerTick();", "::duetos::diag::HungTaskTick();", 1)
+        self.assertNotEqual(mutated, HEARTBEAT)
+        with self.assertRaises(AssertionError):
+            validate_hung_task_watch(mutated, HUNG_TASK_C)
+
+    def test_rejects_storage_call_in_watch_task(self) -> None:
+        mutated = HEARTBEAT.replace(
+            "::duetos::diag::HungTaskTick();", "::duetos::diag::HungTaskTick();\n        AhciHealthPoll();", 1
+        )
+        self.assertNotEqual(mutated, HEARTBEAT)
+        with self.assertRaises(AssertionError):
+            validate_hung_task_watch(mutated, HUNG_TASK_C)
+
+    def test_rejects_unspawned_watch_task(self) -> None:
+        mutated = HEARTBEAT.replace("sched::SchedCreate(&HungTaskWatchMain", "// sched::SchedCreate(&HungTaskWatchMain", 1)
+        self.assertNotEqual(mutated, HEARTBEAT)
+        with self.assertRaises(AssertionError):
+            validate_hung_task_watch(mutated, HUNG_TASK_C)
 
     def test_ignores_harmless_comment_mentioning_unbounded_helper(self) -> None:
         commented = body(HEARTBEAT, "bool BootSlotStep(").replace(

@@ -174,7 +174,8 @@ else
     has "ui-ticker spawned" && fail "ui-ticker already spawned before early device_del (missed early-boot window)"
 fi
 del_line=$(wc -l < "${LOG}" 2>/dev/null || echo 0)
-has_after() { tail -n "+$((del_line + 1))" "${LOG}" 2>/dev/null | grep -qF -- "$1"; }
+# A string, not a pipe: with pipefail, grep -q leaves at the first match and tail's SIGPIPE would look like "absent".
+has_after() { grep -qF -- "$1" <<<"$(tail -n "+$((del_line + 1))" "${LOG}" 2>/dev/null | tr -d '\0')"; }
 source "${REPO_ROOT}/tools/qemu/qmp-env.sh"
 duetos_resolve_qmp_sock "${REPO_ROOT}"
 python3 - "${DUETOS_QMP_RESOLVED_SOCK}" <<'PY' || fail "QMP device_del failed"

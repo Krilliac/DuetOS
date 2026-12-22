@@ -4,8 +4,14 @@
 
 namespace duetos::time
 {
+inline constexpr u64 kTickHz = 100;
+// Frozen at 0 unless a test sets a step: then every read advances the clock,
+// so a deadline loop under test terminates without a real timer.
+inline u64 g_host_ticks = 0;
+inline u64 g_host_tick_step = 0;
 inline u64 TickCount()
 {
-    return 0;
+    g_host_ticks += g_host_tick_step;
+    return g_host_ticks;
 }
 } // namespace duetos::time

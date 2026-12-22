@@ -92,6 +92,7 @@ constinit bool g_back_off_logged = false;
 // dfix flush, self-test) set g_force_next_write so they always persist.
 constinit u64 g_last_flushed_recorded = 0;
 constinit u64 g_last_flushed_unique = 0;
+constinit u64 g_last_flushed_audit_marks = 0;
 constinit bool g_has_flushed_once = false;
 constinit bool g_force_next_write = false;
 
@@ -191,7 +192,7 @@ bool WriteRingSnapshot(const fs::fat32::Volume* v)
 
     const FixJournalStats cur_stats = FixJournalGetStats();
     if (g_has_flushed_once && !g_force_next_write && cur_stats.records_recorded == g_last_flushed_recorded &&
-        cur_stats.records_unique == g_last_flushed_unique)
+        cur_stats.records_unique == g_last_flushed_unique && cur_stats.audit_marks == g_last_flushed_audit_marks)
     {
         return true;
     }
@@ -249,6 +250,7 @@ bool WriteRingSnapshot(const fs::fat32::Volume* v)
     }
     g_last_flushed_recorded = cur_stats.records_recorded;
     g_last_flushed_unique = cur_stats.records_unique;
+    g_last_flushed_audit_marks = cur_stats.audit_marks;
     g_has_flushed_once = true;
     g_force_next_write = false;
     return true;

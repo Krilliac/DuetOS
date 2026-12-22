@@ -72,7 +72,9 @@ if(MSVC AND DUETOS_HOST_TESTS_TSAN)
 endif()
 if(NOT MSVC)
     if(DUETOS_HOST_TESTS_SANITIZERS)
-        add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+        # UBSan recovers by default: it prints the report and the test still
+        # exits 0. Make every report fatal (test_ubsan_reports_are_fatal).
+        add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
         add_link_options(-fsanitize=address,undefined)
     elseif(DUETOS_HOST_TESTS_TSAN)
         add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
@@ -422,6 +424,14 @@ set_tests_properties(host_test_helper_selftest PROPERTIES WILL_FAIL TRUE)
 # the define. D9025 is a command-line warning that /WX does not promote: cl
 # 19.44 and clang-cl 22 both compile `/W4 /WX /DNDEBUG /UNDEBUG` with NDEBUG
 # undefined.
+# Guard for -fno-sanitize-recover=undefined above: the program commits signed
+# overflow and returns 0, so it "passes" WILL_FAIL only if UBSan stopped it.
+if(NOT MSVC AND DUETOS_HOST_TESTS_SANITIZERS)
+    add_executable(test_ubsan_reports_are_fatal test_ubsan_reports_are_fatal.cpp)
+    add_test(NAME ubsan_reports_are_fatal COMMAND test_ubsan_reports_are_fatal)
+    set_tests_properties(ubsan_reports_are_fatal PROPERTIES WILL_FAIL TRUE)
+endif()
+
 add_host_test(host_asserts_live)
 target_compile_definitions(test_host_asserts_live PRIVATE NDEBUG)
 add_host_test(drsh_desktop_wire)
@@ -937,6 +947,7 @@ target_sources(
     test_net_stack_restart
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -984,6 +995,7 @@ target_sources(
     test_net_protocol_state_smp
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -1256,6 +1268,7 @@ target_sources(
     test_tcp_ecn_acceptability
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -1388,6 +1401,7 @@ target_sources(
     test_net_security_hardening
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -1708,6 +1722,7 @@ target_sources(
     test_net_dns_nic_hardening
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -1749,6 +1764,7 @@ set_property(
 add_library(
     duetos_host_exploit_net STATIC
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -1895,6 +1911,13 @@ foreach(_s IN LISTS _tlsrev_shards)
     list(APPEND _tlsrev_tests tls_revocation_${_s})
 endforeach()
 set_tests_properties(tls_revocation ${_tlsrev_tests} PROPERTIES TIMEOUT 300 COST 100)
+
+# The kernel's fetcher for revocation data: how it looks a host name up.
+add_host_test(tls_revocation_fetch)
+target_compile_definitions(test_tls_revocation_fetch PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(test_tls_revocation_fetch BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+target_sources(test_tls_revocation_fetch PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_revocation_net.cpp")
+
 # Guard: the shard list above must equal k_shards in test_tls_revocation.cpp
 # (binary's `list` argument), so a shard added on one side only fails here
 # instead of being silently unrun or an unknown-case error.
@@ -2180,6 +2203,7 @@ host_kernel_function(fpu_task_area sched/sched.cpp "bool AllocFpuState" alloc_fp
 
 add_host_test(sxs_reloc)
 host_kernel_function(sxs_reloc loader/sxs_dll.cpp "u64 MapAndAppend" sxs_map_and_append)
+target_sources(test_sxs_reloc PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/dll_place.cpp")
 add_host_test(fat32_write_bounds)
 add_host_test(fat32_geometry)
 add_host_test(owned_write_registry)
@@ -2201,6 +2225,7 @@ add_host_test(ttf_raster_alignment)
 target_sources(test_ttf_raster_alignment PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf_raster.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/glyph_cache.cpp"
 )
 target_compile_definitions(test_ttf_raster_alignment PRIVATE
     DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
@@ -4229,6 +4254,7 @@ if(NOT MSVC)
         test_net_ipv6_http_wave23
         PRIVATE
             "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -5658,6 +5684,7 @@ target_sources(
     test_net_socket_ownership_deep
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -5920,6 +5947,7 @@ target_sources(
     test_tcp_w2i_close_mss_accept
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -5943,6 +5971,59 @@ set_property(
     TARGET test_tcp_w2i_close_mss_accept
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
 )
+endif()
+
+# Tests that drive the real TCP / socket / stack TUs through tests/host/tcp_wire_harness.h with a controllable tick
+# clock. Extra arguments are compile definitions.
+if(NOT MSVC)
+function(add_tcp_wire_test name)
+    add_host_test(${name})
+    target_compile_definitions(test_${name} PRIVATE DUETOS_HOST_TEST=1 ${ARGN})
+    target_compile_options(
+        test_${name}
+        PRIVATE
+            -Wno-conversion
+            -Wno-sign-conversion
+            -Wno-unused-variable
+            -Wno-unused-parameter
+    )
+    target_include_directories(
+        test_${name}
+        BEFORE
+        PRIVATE "${CMAKE_SOURCE_DIR}/w2i_tick_shim" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+    )
+    target_include_directories(test_${name} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include")
+    target_sources(
+        test_${name}
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+            "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
+            "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+    )
+    add_dependencies(test_${name} duetos_net_parsers_host_rust)
+    target_link_libraries(test_${name} PRIVATE Threads::Threads "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
+    set_property(TARGET test_${name} APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
+endfunction()
+
+# Blocking connect / send / recv use the TCB's sequence-checked wait, never a tick-long sleep.
+add_tcp_wire_test(tcp_stream_wait DUETOS_NET_STUBS_EXTERNAL_SCHED=1 DUETOS_NET_STUBS_EXTERNAL_WAIT=1)
+
+# Receive window scaling, buffer growth, and reassembly over the whole window.
+add_tcp_wire_test(tcp_rwin_scale)
+
+# DNS answer cache and parallel lookups, over the same wire harness.
+add_tcp_wire_test(net_dns_cache)
+set_tests_properties(net_dns_cache PROPERTIES TIMEOUT 60)
 endif()
 
 # w2h (U7): HPET disable paths zero the period with the MMIO window, and the
@@ -6959,7 +7040,20 @@ add_test(
 # w3a-h10: KEvent auto-reset ResetEvent (B28) against the shipping kevent.cpp; advapi32 + advapi32_32 ignore_etw (U26).
 add_host_test(kevent_reset_auto)
 target_compile_definitions(test_kevent_reset_auto PRIVATE DUETOS_HOST_TEST=1)
-target_sources(test_kevent_reset_auto PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kevent.cpp")
+target_sources(
+    test_kevent_reset_auto PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kevent.cpp"
+                                   "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kwait_list.cpp"
+)
+# a-waits: SYS_WAIT_MULTI's engine and the objects it waits on, against threads as tasks.
+add_host_test(kwait_multi)
+target_compile_definitions(test_kwait_multi PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_kwait_multi
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kwait_multi.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kwait_list.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kevent.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/ipc/ksemaphore.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kmutex.cpp"
+)
+target_link_libraries(test_kwait_multi PRIVATE Threads::Threads)
 if(NOT MSVC)
     add_executable(test_w2a_advapi32_ignore_etw test_w2a_advapi32_ignore_etw.c)
     target_compile_options(
@@ -7157,11 +7251,13 @@ host_kernel_function(linux_pipe_try_callsites subsystems/linux/pidfd_splice.cpp 
 # net_loopback_pipe_try links the hosted Rust parser staticlib (defined only off MSVC): Unix/Clang only.
 if(NOT MSVC)
 add_host_test(net_loopback_pipe_try)
+# A lost socket deadline must fail the test, not hang the suite.
+set_tests_properties(net_loopback_pipe_try PROPERTIES TIMEOUT 60)
 target_compile_definitions(test_net_loopback_pipe_try PRIVATE DUETOS_HOST_TEST=1 DUETOS_NET_STUBS_EXTERNAL_PIPES=1)
 target_compile_options(test_net_loopback_pipe_try PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-variable -Wno-unused-parameter)
 target_include_directories(test_net_loopback_pipe_try BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
 target_include_directories(test_net_loopback_pipe_try PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include")
-target_sources(test_net_loopback_pipe_try PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp")
+target_sources(test_net_loopback_pipe_try PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp")
 add_dependencies(test_net_loopback_pipe_try duetos_net_parsers_host_rust)
 target_link_libraries(test_net_loopback_pipe_try PRIVATE Threads::Threads "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
 set_property(TARGET test_net_loopback_pipe_try APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
@@ -7473,6 +7569,8 @@ add_host_test(sched_rt_order_l11)
 target_compile_definitions(test_sched_rt_order_l11 PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_sched_rt_order_l11 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/sched/rt_policy.cpp")
 add_test(NAME sched_rt_order_wiring_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-sched-rt-order-wiring-contract.py")
+# Balance cadence, wake placement and tick decisions (kernel/sched/sched_load_policy.h).
+add_host_test(sched_load_policy)
 # L11 C7 (B22): truncate -> SIGBUS past-EOF page revocation & truncate_seq TOCTOU.
 if(NOT MSVC)
     add_host_test(page_cache_truncate_sigbus_l11)
@@ -7719,8 +7817,10 @@ target_compile_definitions(test_mm_kheap_bins_w3ua2 PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "inline u32 BinIndexForChunkSize" w3ua2_kheap_bin_index)
 host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "inline u64 RoundUp" w3ua2_kheap_round_up)
 host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "inline bool ChunkAdjacent" w3ua2_kheap_chunk_adjacent)
-host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "void FreelistInsertAndCoalesce" w3ua2_kheap_freelist_insert)
+host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "ChunkHeader* FreelistInsertAndCoalesce" w3ua2_kheap_freelist_insert)
 host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "bool DrainBinsLocked" w3ua2_kheap_drain_bins)
+host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "inline ChunkHeader* FirstChunk" w3ua2_kheap_first_chunk)
+host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "void* AllocChunkLocked" w3ua2_kheap_alloc_chunk)
 host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "void* KMalloc" w3ua2_kheap_kmalloc)
 # w3u-bd: Linux fs-mutation + RamVol (triage-B group D: B22 exclusive create, B23 frame rollback, B45 chmod/chown/utimensat); real tmpfs.cpp + syscall_fs_mut.cpp handlers verbatim. New helpers optional so a RED build against the pre-fix TU still configures.
 add_host_test(w3u_bd_fs_metadata)
@@ -7901,7 +8001,7 @@ if(NOT MSVC)
     target_compile_options(test_net_socket_w3u_d2 PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-variable -Wno-unused-parameter)
     target_include_directories(test_net_socket_w3u_d2 BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
     target_include_directories(test_net_socket_w3u_d2 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include")
-    target_sources(test_net_socket_w3u_d2 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6_wire.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp")
+    target_sources(test_net_socket_w3u_d2 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6_wire.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp")
     add_dependencies(test_net_socket_w3u_d2 duetos_net_parsers_host_rust)
     target_link_libraries(test_net_socket_w3u_d2 PRIVATE Threads::Threads "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
     set_property(TARGET test_net_socket_w3u_d2 APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
@@ -8039,6 +8139,7 @@ target_sources(
     test_tcp_nagle_keepalive
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -8750,6 +8851,7 @@ add_host_test(ttf_fallback_l06)
 target_sources(test_ttf_fallback_l06 PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf_raster.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/glyph_cache.cpp"
 )
 target_compile_definitions(test_ttf_fallback_l06 PRIVATE
     DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
@@ -8771,6 +8873,16 @@ target_sources(test_crypto_kat_ct_lg PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+)
+
+# GHASH: published AES-GCM vectors, 100k blocks against the former bit-by-bit code, and a 5x speed floor over it.
+# Optimised like the kernel, or the ratio would measure the compiler.
+add_host_test(ghash_ct)
+target_compile_definitions(test_ghash_ct PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(test_ghash_ct PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/O2,-O2>)
+target_sources(test_ghash_ct PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
 )
 
 # LG-iommu-hardening: iommu=off last-token-wins, REQUIRE fail-closed on rejected DMAR/IVRS, VT-d base map honours SLLPS 1 GiB.
@@ -8943,8 +9055,9 @@ add_test(NAME l07_desktop_input_wiring_contract COMMAND ${Python3_EXECUTABLE} "$
 # press is never completed by a Local packet; also pins the coalescer's never-fold-across-lines rule.
 add_host_test(pointer_line_guard)
 
-# L07 fix cycle 5: an overlay action (Quick Launcher, Aero start menu) runs on the Remote line when Remote input opened
-# or fed the overlay, even when a Local Enter activates it. Lifts the real wrappers and the reader's line-binding step.
+# L07 fix cycle 5: an overlay action (Quick Launcher, Aero start menu, Duet start menu) runs on the Remote line when
+# Remote input opened or fed the overlay, even when a Local Enter activates it. Lifts the real wrappers and the reader's
+# line-binding step.
 add_host_test(l07_overlay_line)
 target_compile_definitions(test_l07_overlay_line PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(l07_overlay_line drivers/video/quick_launcher.cpp "void SyncLauncherOpenAtomic" l07_ql_sync_open_atomic)
@@ -8960,6 +9073,16 @@ host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "bool Ae
 host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "bool AeroStartMenuFeedChar" l07_as_feed_char)
 host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "AeroStartAction AeroStartMenuTakePendingAction" l07_as_take_pending)
 host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "bool AeroStartMenuNeedsRemoteLine" l07_as_needs_remote_line)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "void DuetSyncOpen" l07_ds_sync_open)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "void DuetAfterInput" l07_ds_after_input)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "void DuetStartMenuOpen" l07_ds_open)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "bool DuetStartMenuIsOpen" l07_ds_is_open)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "bool DuetStartMenuHandleMouse" l07_ds_handle_mouse)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "bool DuetStartMenuWheel" l07_ds_wheel)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "bool DuetStartMenuFeedKey" l07_ds_feed_key)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "bool DuetStartMenuFeedChar" l07_ds_feed_char)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "QuickLaunchAction DuetStartMenuTakePendingAction" l07_ds_take_pending)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "bool DuetStartMenuNeedsRemoteLine" l07_ds_needs_remote_line)
 host_kernel_function(l07_overlay_line core/boot_tasks.cpp "void ExecuteQuickLaunchActionOnItsLine" l07_exec_quick_on_its_line)
 host_kernel_function(l07_overlay_line core/boot_tasks.cpp "void ExecuteAeroStartActionOnItsLine" l07_exec_start_on_its_line)
 host_kernel_function(l07_overlay_line drivers/video/menu.cpp "u32 PanelHeightFor" l07_menu_panel_height_for)
@@ -9265,6 +9388,7 @@ target_sources(
     test_net_stack_hooks
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -9316,6 +9440,7 @@ function(duetos_add_wg_rig_test name)
         test_${name}
         PRIVATE
             "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -9381,6 +9506,7 @@ target_sources(
     PRIVATE
         $<TARGET_OBJECTS:tls_revocation_kernel_objs>
         "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -9480,9 +9606,10 @@ add_host_test(lg_ps2_modifiers)
 if(NOT MSVC)
     target_compile_options(test_lg_ps2_modifiers PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function)
 endif()
-fuvm_extract_span(lg_ps2_modifiers drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u64 kKeymapSize = 128;" lg_ps2_scan_consts_a)
+fuvm_extract_span(lg_ps2_modifiers drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u8 kScanCapsLock = 0x3A;" lg_ps2_scan_consts_a)
 fuvm_extract_span(lg_ps2_modifiers drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" lg_ps2_scan_consts_b)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u8 CurrentModifiers" lg_ps2_current_modifiers)
+host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u8 DeleteModifiers" lg_ps2_delete_modifiers)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" lg_ps2_translate_ext)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u16 TranslateFKey" lg_ps2_translate_fkey)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "char Ps2KeyboardReadChar" lg_ps2_read_char)
@@ -9550,12 +9677,13 @@ add_host_test(lg_ps2_inject_fairness)
 if(NOT MSVC)
     target_compile_options(test_lg_ps2_inject_fairness PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function)
 endif()
-fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u64 kKeymapSize = 128;" lg_fair_scan_consts_a)
+fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u8 kScanCapsLock = 0x3A;" lg_fair_scan_consts_a)
 fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" lg_fair_scan_consts_b)
 fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u64 kRingSize = 64;" "constinit u64 g_ring_tail = 0; // read cursor (task)" lg_fair_scan_ring)
 fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u64 kInjectRingSize = 32;" "    ++g_inject_tail;\n    return true;\n}" lg_fair_inject_ring)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u8 Ps2KeyboardRead" lg_fair_ps2_read)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u8 CurrentModifiers" lg_fair_current_modifiers)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u8 DeleteModifiers" lg_fair_delete_modifiers)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" lg_fair_translate_ext)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 TranslateFKey" lg_fair_translate_fkey)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" lg_fair_read_event)
@@ -10344,6 +10472,89 @@ target_sources(
 )
 target_link_libraries(test_dp_browser_logout_tsan PRIVATE Threads::Threads)
 
+# The navigation worker renders only a buffer it owns, with the fetch token and
+# CompositorLock held after the logout-epoch check (DoFetch's publish block and
+# FetchWorker, lifted), and the real parser keeps no pointer into that buffer.
+add_host_test(browser_fetch_publish)
+target_sources(
+    test_browser_fetch_publish
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/dom.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/entities.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/html.cpp"
+)
+fuvm_extract_span(
+    browser_fetch_publish
+    apps/browser.cpp
+    "    // Everything the worker writes from here to the end of the navigation is"
+    "FetchAndStoreActiveTabFavicon(epoch, effective_url);"
+    browser_fetch_publish_span
+)
+host_kernel_function(browser_fetch_publish apps/browser.cpp "void FetchWorker" browser_fetch_worker)
+
+# AssistantWorker commits its reply only under CompositorLock after the logout
+# epoch check of that same hold.
+add_host_test(browser_assistant_commit)
+fuvm_extract_span(
+    browser_assistant_commit
+    apps/browser.cpp
+    "constexpr u32 kAssistRemotePromptCap"
+    "    sched::SchedExit();\n}"
+    browser_assistant_worker
+)
+
+# Shell submit from the palette, the quake dropdown and the Terminal app never
+# runs with CompositorLock held (commands take it themselves).
+add_host_test(compositor_submit_unlocked)
+fuvm_extract_span(
+    compositor_submit_unlocked
+    core/boot_tasks.cpp
+    "    case QuickLaunchCommand::RunShellCommand:\n    {"
+    "SerialWrite(\"[ui] palette run-shell\\n\");\n        break;\n    }"
+    submit_palette_case
+)
+fuvm_extract_span(
+    compositor_submit_unlocked
+    core/boot_tasks.cpp
+    "        if (duetos::drivers::video::QuakeShellIsTargetOpen())\n        {"
+    "                if (consumed)\n                {\n                    continue;\n                }\n            }\n        }"
+    submit_quake_block
+)
+fuvm_extract_span(
+    compositor_submit_unlocked
+    core/boot_tasks.cpp
+    "                if (active == duetos::apps::terminal::TerminalWindow())\n                {"
+    "return duetos::apps::terminal::TerminalFeedChar(ch);\n                }"
+    submit_terminal_route
+)
+fuvm_extract_span(
+    compositor_submit_unlocked
+    core/boot_tasks.cpp
+    "            duetos::drivers::video::CompositorUnlock();\n            if (defer_terminal_submit)"
+    "(void)duetos::apps::terminal::TerminalFeedChar('\\n');\n            }"
+    submit_terminal_after_unlock
+)
+
+# A task waiting on its own console-stdin queue is not reported as hung; every
+# other wait still is.
+add_host_test(sched_hung_task_stdin_exempt)
+target_compile_definitions(test_sched_hung_task_stdin_exempt PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(sched_hung_task_stdin_exempt sched/sched.cpp "u64 SchedSnapshotBlockedTasks" sched_snapshot_blocked)
+
+# KERNEL.FIX is rewritten by the 1 Hz tick only when the journal changed,
+# including the audited bit (real journal + sink over an in-memory FAT32).
+if(NOT MSVC)
+add_host_test(fix_journal_dirty_skip)
+target_compile_definitions(test_fix_journal_dirty_skip PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_fix_journal_dirty_skip
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/diag/fix_journal.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/diag/fix_journal_persist.cpp"
+)
+target_compile_options(test_fix_journal_dirty_skip PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
 # L10b (flock-noop): pure fs/locks rules + OFD final-release hook + TSan, plus
 # handler-level DoFlock / DoFcntl / linux_file_locks.cpp compiled verbatim.
 add_host_test(linux_file_locks)
@@ -10416,6 +10627,7 @@ if(NOT MSVC)
         test_dp_net_tls_fw
         PRIVATE
             "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
             "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
@@ -10795,7 +11007,7 @@ if(NOT MSVC)
     if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         list(APPEND _dp_win32_c_flags -Wno-builtin-declaration-mismatch)
     endif()
-    foreach(_dpw advapi32 advapi32_32 ntdll_32 winhttp kernel32_32 steam steam_32
+    foreach(_dpw advapi32 advapi32_32 ntdll_32 winhttp wininet kernel32_32 steam steam_32
                  kernel32_sync kernel32_locale kernel32_io kernel32_fs kernel32_core kernel32_mod)
         add_executable(test_dp_win32_${_dpw} test_dp_win32_${_dpw}.c)
         target_compile_options(test_dp_win32_${_dpw} PRIVATE ${_dp_win32_c_flags})
@@ -10822,6 +11034,17 @@ if(NOT MSVC)
     add_executable(test_dp_win32_ucrtbase_32 test_dp_win32_ucrtbase_32.c dp_win32_ucrtbase_32_unit.c)
     target_compile_options(test_dp_win32_ucrtbase_32 PRIVATE ${_dp_win32_c_flags})
     add_test(NAME dp_win32_ucrtbase_32 COMMAND test_dp_win32_ucrtbase_32)
+
+    # DP-02: network byte order, localhost matching and the PE32 Winsock /
+    # IP Helper layouts, on both ws2_32 sources.
+    foreach(_dpn ws2_32_addr ws2_32_32_layout)
+        add_executable(test_dp_${_dpn} test_dp_${_dpn}.c)
+        target_compile_options(test_dp_${_dpn} PRIVATE ${_dp_win32_c_flags})
+        add_test(NAME dp_${_dpn} COMMAND test_dp_${_dpn})
+    endforeach()
+    # DP-03: the handle-allocation cases run threads.
+    target_link_libraries(test_dp_win32_winhttp PRIVATE Threads::Threads)
+    target_link_libraries(test_dp_win32_wininet PRIVATE Threads::Threads)
 endif()
 
 # Wave 9 LG-native-libc (B36/U18 + B39/U16/U17): kernel ProcessExitTimeSnapshot,
@@ -11458,3 +11681,482 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/screen_reader.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/a11y_compositor.cpp"
 )
+
+# fx-aa-glyph: glyph cache behaviour through the text entry points and the
+# real fonts (review item VAA-1).
+add_host_test(glyph_cache)
+target_sources(test_glyph_cache PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf_raster.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/glyph_cache.cpp"
+)
+target_compile_definitions(test_glyph_cache PRIVATE
+    DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)
+
+# fx-aa-glyph: the glyph cache data structure on its own: bounded memory,
+# first-in first-out eviction, exact contents across arena wraps.
+add_host_test(glyph_cache_unit)
+target_sources(test_glyph_cache_unit PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/glyph_cache.cpp"
+)
+
+# fx-aa-glyph: pixels of the line / path / arc strokes and of the wallpaper
+# arcs (VAA-3, VAA-5, VAA-6). The production bodies are compiled verbatim; a
+# helper that a tree does not have extracts as an empty fragment.
+add_host_test(aa_line_pixels)
+host_kernel_function(aa_line_pixels drivers/video/framebuffer.cpp "void FramebufferDrawLine" aa_fb_draw_line)
+host_kernel_function_optional(aa_line_pixels drivers/video/framebuffer.cpp "void StampThick" aa_fb_stamp_thick)
+host_kernel_function(aa_line_pixels drivers/video/framebuffer.cpp "void StrokeThickLine" aa_fb_stroke_thick_line)
+host_kernel_function(aa_line_pixels drivers/video/framebuffer.cpp "void FlattenCubic" aa_fb_flatten_cubic)
+host_kernel_function(aa_line_pixels drivers/video/framebuffer.cpp "void FramebufferStrokePath" aa_fb_stroke_path)
+
+add_host_test(aa_arc_pixels)
+host_kernel_function_optional(aa_arc_pixels drivers/video/framebuffer.cpp "i32 NormalizeDeg" aa_arc_normalize_deg)
+host_kernel_function_optional(aa_arc_pixels drivers/video/framebuffer.cpp "i32 SinDegQ16" aa_arc_sin_deg)
+host_kernel_function_optional(aa_arc_pixels drivers/video/framebuffer.cpp "i32 CosDegQ16" aa_arc_cos_deg)
+host_kernel_function_optional(aa_arc_pixels drivers/video/framebuffer.cpp "static double SinDegF" aa_arc_sin_deg_f)
+host_kernel_function_optional(aa_arc_pixels drivers/video/framebuffer.cpp "static double CosDegF" aa_arc_cos_deg_f)
+host_kernel_function(aa_arc_pixels drivers/video/framebuffer.cpp "void FramebufferStrokeArc" aa_arc_stroke_arc)
+host_kernel_function_optional(aa_arc_pixels drivers/video/framebuffer.cpp "void FramebufferStrokeArcFloat" aa_arc_stroke_arc_float)
+host_kernel_function(aa_arc_pixels drivers/video/wallpaper.cpp "u32 LightenRgb" aa_arc_wp_lighten)
+host_kernel_function(aa_arc_pixels drivers/video/wallpaper.cpp "u32 DarkenRgb" aa_arc_wp_darken)
+host_kernel_function(aa_arc_pixels drivers/video/wallpaper.cpp "u32 AmbientStrokeRgb" aa_arc_wp_ambient)
+host_kernel_function(aa_arc_pixels drivers/video/wallpaper.cpp "void PaintDuetArcs" aa_arc_wp_duet_arcs)
+host_kernel_function(aa_arc_pixels drivers/video/wallpaper.cpp "void PaintAuroraArcs" aa_arc_wp_aurora_arcs)
+
+# fx-aa-glyph: a text field's body follows its rounded focus ring (VAA-2).
+add_host_test(field_frame_corners)
+target_sources(test_field_frame_corners PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_input.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/field_frame.cpp"
+)
+
+# fx-aa-glyph: soft-shadow pixels, real shadow.cpp against the baked atlas
+# (VAA-4, VAA-6). The atlas header is baked here the way the kernel build
+# bakes it.
+add_host_test(shadow_edge_join)
+set(_fx_aa_shadow_atlas_dir "${CMAKE_CURRENT_BINARY_DIR}/fx_aa_shadow_atlas")
+file(MAKE_DIRECTORY "${_fx_aa_shadow_atlas_dir}")
+execute_process(
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/../../tools/build/gen_shadow_atlas.py"
+            "${_fx_aa_shadow_atlas_dir}/generated_shadow_atlas.h"
+    RESULT_VARIABLE _fx_aa_shadow_atlas_rc
+)
+if(NOT _fx_aa_shadow_atlas_rc EQUAL 0)
+    message(FATAL_ERROR "gen_shadow_atlas.py failed (${_fx_aa_shadow_atlas_rc})")
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/../../tools/build/gen_shadow_atlas.py")
+target_sources(test_shadow_edge_join PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/shadow.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
+)
+target_include_directories(test_shadow_edge_join PRIVATE "${_fx_aa_shadow_atlas_dir}")
+
+# fx-aa-glyph: what WallpaperTick reports to the UI ticker and which regions
+# it marks (AAG-3). The tick returned nothing before it reported; the fragment
+# for the signature a tree does not have is empty.
+add_host_test(wallpaper_tick_damage)
+host_kernel_function(wallpaper_tick_damage drivers/video/wallpaper.cpp "inline double PulseAlphaBoost" wp_tick_pulse_boost)
+host_kernel_function(wallpaper_tick_damage drivers/video/wallpaper.cpp "inline i32 TopoDriftOffsetPx" wp_tick_topo_drift)
+host_kernel_function_optional(wallpaper_tick_damage drivers/video/wallpaper.cpp "void WallpaperTick" wp_tick_void)
+host_kernel_function_optional(wallpaper_tick_damage drivers/video/wallpaper.cpp "bool WallpaperTick" wp_tick_bool)
+
+# The fixtures above compile kernel bodies that the kernel build checks with
+# its own warning set; the host harness's extra conversion / shadow warnings
+# are relaxed for them, as for the other verbatim-body fixtures.
+if(NOT MSVC)
+    foreach(_fx_aa_target test_aa_line_pixels test_aa_arc_pixels test_field_frame_corners test_shadow_edge_join
+            test_wallpaper_tick_damage)
+        target_compile_options(${_fx_aa_target} PRIVATE
+            -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
+    endforeach()
+endif()
+
+# fx-modeset (M5): the Bochs VBE runtime-modeset logic
+# (kernel/drivers/gpu/modeset_bochs.h) against a fake controller: probe,
+# caps and VRAM refusals, apply, both rollbacks, the framebuffer-in-BAR
+# check (M3) and the probe that must not cache a busy GPU table (M8).
+add_host_test(modeset_bochs)
+target_compile_definitions(test_modeset_bochs PRIVATE DUETOS_HOST_TEST=1)
+
+# fx-modeset (M1, T6): the video mode the kernel is handed, from the order
+# of statements in boot/grub/grub.cfg and in the grub.cfg the real
+# kernel/fs/boot_slot.cpp generator writes for installed disks.
+add_host_test(grub_video_mode)
+target_sources(test_grub_video_mode PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/boot_slot.cpp")
+target_compile_definitions(
+    test_grub_video_mode
+    PRIVATE
+        FXM_GRUB_CFG="${CMAKE_SOURCE_DIR}/../../boot/grub/grub.cfg"
+        FXM_BOOT_S="${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/boot.S"
+)
+target_link_libraries(test_grub_video_mode PRIVATE Threads::Threads)
+
+# fx-modeset (M6): where windows go when the screen geometry changes
+# (kernel/drivers/video/window_refit.h, DesktopRelayoutAfterModeChange).
+add_host_test(window_refit)
+
+# fx-modeset (appux-08): SESSION.CFG `display.mode=WxH` value parser and the
+# mode-list rule session restore applies to a saved resolution.
+add_host_test(session_display_mode)
+target_compile_definitions(test_session_display_mode PRIVATE DUETOS_HOST_TEST=1)
+
+# fx-modeset (appux-08): the saved-resolution rules Settings > Display runs
+# (kernel/apps/settings_saved_mode.h): Keep saves, an unlisted mode is
+# dropped, the after-boot restore waits / retries / applies once and forgets
+# a mode that fails to apply.
+add_host_test(settings_saved_mode)
+target_compile_definitions(test_settings_saved_mode PRIVATE DUETOS_HOST_TEST=1)
+
+# fx-modeset: a runtime resolution change has one way in (DesktopSetResolution),
+# so no caller can skip the window relayout or the compositor lock.
+add_test(NAME modeset_single_path_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-modeset-single-path-contract.py")
+
+# LG-02: UI sound cues are raised under the compositor lock, so a caller must
+# never wait out the tone.
+add_host_test(sound_cue)
+target_sources(test_sound_cue PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/sound_cue.cpp")
+target_include_directories(test_sound_cue PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+
+# LG-03: the per-user calendar file survives interrupted saves and is never
+# replaced while it holds something the event table does not.
+add_host_test(calendar_persist)
+target_sources(
+    test_calendar_persist
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/user_scope.cpp"
+)
+target_include_directories(test_calendar_persist PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+host_kernel_function(calendar_persist apps/calendar.cpp "bool ValidDate" calendar_persist_valid_date)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool CalendarAddEvent" calendar_persist_add_event)
+fuvm_extract_span(
+    calendar_persist
+    apps/calendar.cpp
+    "constexpr const char kUserCalendarDir[]"
+    "constexpr u32 kFileBufCap = kMaxEvents * (kLineMax + 1) + 16;"
+    calendar_persist_constants
+)
+host_kernel_function(calendar_persist apps/calendar.cpp "void EmitU32" calendar_persist_emit)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool ParseU32" calendar_persist_parse_u32)
+host_kernel_function(calendar_persist apps/calendar.cpp "u32 SerialiseEvents" calendar_persist_serialise)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool SaveToPaths" calendar_persist_save_paths)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool ReadDocument" calendar_persist_read_document)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool ParseDocument" calendar_persist_parse_document)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool LoadFromPath" calendar_persist_load_path)
+fuvm_extract_span(calendar_persist apps/calendar.cpp "struct StoredEvent" "};" calendar_persist_stored_event)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool CalendarFirstEventText" calendar_persist_first_event_text)
+host_kernel_function(calendar_persist apps/calendar.cpp "void ScrubSlot" calendar_persist_scrub_slot)
+host_kernel_function(calendar_persist apps/calendar.cpp "void RefreshFooterText" calendar_persist_footer)
+host_kernel_function(calendar_persist apps/calendar.cpp "void CalendarResetForLogout" calendar_persist_reset)
+host_kernel_function_optional(calendar_persist apps/calendar.cpp "bool KeptAsideName" calendar_persist_aside_name)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool SetAside" calendar_persist_set_aside)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool PrepareSave" calendar_persist_prepare_save)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool CalendarSave" calendar_persist_save)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool CalendarLoad" calendar_persist_load)
+host_kernel_function(calendar_persist apps/calendar.cpp "void CalendarAnnounceSave" calendar_persist_announce)
+fuvm_extract_span(
+    calendar_persist
+    core/boot_tasks.cpp
+    "if (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::calendar::CalendarWindow())"
+    "[ui] ^S calendar save FAILED\\n\");"
+    calendar_persist_ctrl_s
+)
+
+# LG-05: the hung-task detector keeps running while the heartbeat is stuck in
+# block I/O.
+add_host_test(hung_task_watch)
+target_include_directories(test_hung_task_watch PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+host_kernel_function(hung_task_watch diag/heartbeat.cpp "void StartHeartbeatThread" hung_task_watch_start)
+host_kernel_function(hung_task_watch diag/heartbeat.cpp "[[noreturn]] void HungTaskWatchMain" hung_task_watch_main)
+
+# LG-09: a replayed domain dump ends where its own record ends.
+add_host_test(domain_dump_replay)
+target_sources(test_domain_dump_replay PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/domain_dump.cpp")
+target_include_directories(test_domain_dump_replay PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+
+# a-memory: hosted runs of the kernel's own frame allocator / heap / slab code
+# (mm_host_world.h). The kernel image bounds are absolute symbols, hence no PIE;
+# the kernel sources use the GNU asm dialect, hence GCC/Clang on x86-64 only.
+function(host_mm_world name)
+    add_host_test(${name})
+    target_compile_definitions(test_${name} PRIVATE DUETOS_HOST_TEST=1)
+    target_compile_options(test_${name} PRIVATE -fno-pie -include "${CMAKE_CURRENT_SOURCE_DIR}/mm_host_cpu_shim.h")
+    target_include_directories(test_${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/mm/multiboot2_rust/include")
+    target_link_options(test_${name} PRIVATE -no-pie)
+    target_link_libraries(test_${name} PRIVATE Threads::Threads)
+    foreach(source ${ARGN})
+        target_sources(test_${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/mm/${source}")
+    endforeach()
+endfunction()
+if(UNIX AND NOT MSVC)
+    # MEM-01: total/free frames describe RAM that exists and can be handed out.
+    host_mm_world(mm_ram_accounting frame_allocator.cpp)
+    # MEM-10: page fills happen outside the frame lock and are never skipped.
+    host_mm_world(mm_frame_fill frame_allocator.cpp)
+    # MEM-17: empty slab blocks go back to the kernel heap.
+    host_mm_world(mm_slab_trim frame_allocator.cpp kheap.cpp slab.cpp)
+    # MEM-03: the kernel heap grows on demand and gives memory back.
+    host_mm_world(mm_kheap_growth frame_allocator.cpp kheap.cpp slab.cpp)
+endif()
+
+# MEM-06: Win32 memory-status functions report the kernel's figures (32/64-bit).
+add_host_test(win32_memory_status)
+host_kernel_function(win32_memory_status ../userland/libs/kernel32/kernel32_sync.c "__declspec(dllexport) BOOL GlobalMemoryStatusEx" wms_ex64)
+host_kernel_function(win32_memory_status ../userland/libs/kernel32/kernel32_io.c "__declspec(dllexport) BOOL GetPhysicallyInstalledSystemMemory" wms_installed64)
+host_kernel_function(win32_memory_status ../userland/libs/kernel32_32/kernel32_32_misc.c "__declspec(dllexport) BOOL __stdcall GlobalMemoryStatusEx" wms_ex32)
+host_kernel_function(win32_memory_status ../userland/libs/kernel32_32/kernel32_32_misc.c "__declspec(dllexport) void __stdcall GlobalMemoryStatus" wms_legacy32)
+
+# fx-shell: the Duet start menu's pure state machine and layout (open, type to find apps / windows / settings / paths,
+# arrows, Enter, Esc, mouse, power section, paging the app list with the pointer alone, recently used).
+add_host_test(duet_start_menu)
+
+# fx-shell: popup menu geometry and label split, cap-height text centring, the island dock's gloss / shadow geometry,
+# and the memory / uptime readouts that replaced the FPS figure.
+add_host_test(shell_chrome_layout)
+
+# fx-shell review: no hover tooltip arms or paints while a shell overlay (popup menu, Quick Launcher, Alt+Tab HUD, Duet or
+# Aero start menu) is up. Compiles the kernel's own WidgetTooltipTrack / WidgetTooltipRender against recording stand-ins.
+add_host_test(shell_overlay_guard)
+host_kernel_function_optional(shell_overlay_guard drivers/video/widget.cpp "bool ShellOverlayIsOpen" sog_shell_overlay_is_open)
+host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void CadenceKickLocked" sog_cadence_kick)
+host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void TooltipSchedule" sog_tooltip_schedule)
+host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTooltipTrack" sog_tooltip_track)
+host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTooltipRender" sog_tooltip_render)
+
+# fx-shell review: a path chosen in the start menu or the Quick Launcher is split into the folder names Files walks
+# (kernel/apps/files_path.h); anything the breadcrumb cannot hold exactly is refused. The walk is the kernel's own
+# FilesOpenPath and its helpers, run over a fake volume served through duetfs_readdir.
+add_host_test(files_open_path)
+host_kernel_function(files_open_path apps/files.cpp "void RescanDuetFs" fop_rescan_duetfs)
+host_kernel_function(files_open_path apps/files.cpp "void EnterDriveRoot" fop_enter_drive_root)
+host_kernel_function(files_open_path apps/files.cpp "bool DuetFsEnter" fop_duetfs_enter)
+host_kernel_function(files_open_path apps/files.cpp "bool FilesOpenPath" fop_files_open_path)
+
+# fx-shell review 2: the start menus and the Quick Launcher across a user switch (the gate closes them, the desktop
+# handover resets them: a query staged by one user must not run on the next user's Enter), and which hidden windows
+# their catalogs offer as minimized. The kernel's own overlay wrappers, LoginStart and the scrub table run over
+# stand-ins; a function the tree lacks extracts empty and the behaviour fails at run time.
+add_host_test(shell_overlay_handover)
+target_compile_definitions(test_shell_overlay_handover PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "void SyncLauncherOpenAtomic" soh_ql_sync_open_atomic)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "void QuickLauncherOpen" soh_ql_open)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "void QuickLauncherOpenPalette" soh_ql_open_palette)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "void QuickLauncherClose" soh_ql_close)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "bool QuickLauncherIsOpen" soh_ql_is_open)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "bool QuickLauncherFeedKey" soh_ql_feed_key)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "bool QuickLauncherFeedChar" soh_ql_feed_char)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "QuickLaunchAction QuickLauncherTakePendingAction" soh_ql_take_pending)
+host_kernel_function_optional(shell_overlay_handover drivers/video/quick_launcher.cpp "void QuickLauncherResetForLogout" soh_ql_reset_for_logout)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "void AeroStartMenuOpen" soh_as_open)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "void AeroStartMenuClose" soh_as_close)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "bool AeroStartMenuIsOpen" soh_as_is_open)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "bool AeroStartMenuFeedKey" soh_as_feed_key)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "bool AeroStartMenuFeedChar" soh_as_feed_char)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "AeroStartAction AeroStartMenuTakePendingAction" soh_as_take_pending)
+host_kernel_function_optional(shell_overlay_handover drivers/video/aero_start_menu.cpp "void AeroStartMenuResetForLogout" soh_as_reset_for_logout)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetSyncOpen" soh_ds_sync_open)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetAfterInput" soh_ds_after_input)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetStartMenuOpen" soh_ds_open)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetStartMenuClose" soh_ds_close)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "bool DuetStartMenuIsOpen" soh_ds_is_open)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "bool DuetStartMenuFeedKey" soh_ds_feed_key)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "bool DuetStartMenuFeedChar" soh_ds_feed_char)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "QuickLaunchAction DuetStartMenuTakePendingAction" soh_ds_take_pending)
+host_kernel_function_optional(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetStartMenuResetForLogout" soh_ds_reset_for_logout)
+host_kernel_function(shell_overlay_handover core/boot_tasks.cpp "void CloseOverlaysForQuickLauncher" soh_close_overlays)
+host_kernel_function_optional(shell_overlay_handover core/boot_tasks.cpp "void ShellOverlaysCloseForGate" soh_overlays_close_for_gate)
+host_kernel_function(shell_overlay_handover security/login.cpp "void LoginActiveStore" soh_login_active_store)
+host_kernel_function(shell_overlay_handover security/login.cpp "void ClearField" soh_login_clear_field)
+host_kernel_function(shell_overlay_handover security/login.cpp "void LoginStart" soh_login_start)
+fuvm_extract_span(shell_overlay_handover security/login.cpp "struct DesktopScrubHook\n{" "\n};" soh_scrub_hook_struct)
+fuvm_extract_span(shell_overlay_handover security/login.cpp "constexpr DesktopScrubHook kDesktopScrubHooks[] = {" "\n};" soh_scrub_hook_table)
+host_kernel_function(shell_overlay_handover security/login.cpp "void ScrubDesktopAppState" soh_scrub_app_state)
+
+# fx-shell review 2: the main-drive name index behind the start menu / Quick Launcher file search (bounded breadth-first
+# walk, never a cut path, nothing deeper than Files walks), its catalog rows, and which hidden windows a catalog lists.
+add_host_test(drive_index)
+
+# fx-shell: static guard that the kernel still calls the pieces above (start routing and its input line, popup, dock,
+# stats, wallpaper, the shared overlay predicate, FilesOpenPath). Runs without a build.
+add_test(NAME shell_first_impression_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-shell-first-impression-contract.py")
+
+# fx-bar-shadow: no gap between an object and its soft shadow. Real
+# shadow.cpp against the baked atlas (shared with shadow_edge_join), and the
+# taskbar's own shadow call lifted out of taskbar.cpp.
+add_host_test(shadow_no_gap)
+target_sources(test_shadow_no_gap PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/shadow.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
+)
+target_include_directories(test_shadow_no_gap PRIVATE "${_fx_aa_shadow_atlas_dir}")
+host_kernel_function(shadow_no_gap drivers/video/taskbar.cpp "void DrawTaskbarShadow" taskbar_shadow)
+if(NOT MSVC)
+    target_compile_options(test_shadow_no_gap PRIVATE
+        -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
+endif()
+
+# b1-exfat-duetfs: exFAT cluster allocator cost, bounds and reuse. Same real
+# driver + Rust parser as exfat_multisector (target duetos_exfat_host_rust).
+add_host_test(exfat_allocator)
+target_compile_definitions(test_exfat_allocator PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_exfat_allocator
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat.cpp"
+)
+add_dependencies(test_exfat_allocator duetos_exfat_host_rust)
+target_link_libraries(
+    test_exfat_allocator
+    PRIVATE
+        "${DUETOS_EXFAT_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_exfat_allocator
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
+)
+
+# b1-exfat-duetfs: laying another filesystem over a block device makes DuetFS
+# forget the mount state it keeps.
+add_host_test(duetfs_foreign_format)
+target_compile_definitions(
+    test_duetfs_foreign_format
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)
+host_kernel_function(duetfs_foreign_format shell/shell_storage.cpp "void CmdMkfs" b1_cmd_mkfs)
+
+# b1-usb-input-net: USB absolute pointers, AltGr layouts, keyboard LEDs and
+# USB class auto-bind. The real usbhid Rust crate is built once (same rlib +
+# panic=abort staticlib recipe as duetos_exfat above).
+set(DUETOS_USBHID_RLIB "${DUETOS_HOST_RUST_DIR}/libusbhid.rlib")
+set(DUETOS_USBHID_HOST_STATICLIB "${DUETOS_HOST_RUST_DIR}/usbhid_host${CMAKE_STATIC_LIBRARY_SUFFIX}")
+set(DUETOS_USBHID_SOURCE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/hid_rust/src/lib.rs")
+set(DUETOS_USBHID_HOST_SHIM "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/usbhid_fuzz_shim.rs")
+add_custom_command(
+    OUTPUT "${DUETOS_USBHID_RLIB}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${DUETOS_HOST_RUST_DIR}"
+    COMMAND "${DUETOS_HOST_RUSTC_EXECUTABLE}" --edition=2021 -C panic=abort --crate-type=rlib --crate-name usbhid -O
+            "${DUETOS_USBHID_SOURCE}" -o "${DUETOS_USBHID_RLIB}"
+    DEPENDS "${DUETOS_USBHID_SOURCE}"
+    COMMENT "Building hosted usbhid rlib"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${DUETOS_USBHID_HOST_STATICLIB}"
+    COMMAND "${DUETOS_HOST_RUSTC_EXECUTABLE}" --edition=2021 -C panic=abort --crate-type=staticlib
+            --extern "usbhid=${DUETOS_USBHID_RLIB}" "${DUETOS_USBHID_HOST_SHIM}" -o "${DUETOS_USBHID_HOST_STATICLIB}"
+    DEPENDS "${DUETOS_USBHID_HOST_SHIM}" "${DUETOS_USBHID_RLIB}"
+    COMMENT "Building hosted usbhid static library"
+    VERBATIM
+)
+add_custom_target(duetos_usbhid_host_rust DEPENDS "${DUETOS_USBHID_HOST_STATICLIB}")
+
+# hw-usb-abs-pointer: QEMU usb-tablet positions through the real descriptor
+# walk, HidMouseInjectWithLayout and the packet coalescer.
+add_host_test(hid_absolute_pointer)
+target_compile_definitions(test_hid_absolute_pointer PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(
+    test_hid_absolute_pointer PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/hid_rust/include"
+)
+target_sources(
+    test_hid_absolute_pointer
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/hid_descriptor.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_input.cpp"
+)
+add_dependencies(test_hid_absolute_pointer duetos_usbhid_host_rust)
+target_link_libraries(test_hid_absolute_pointer PRIVATE "${DUETOS_USBHID_HOST_STATICLIB}")
+set_property(TARGET test_hid_absolute_pointer APPEND PROPERTY LINK_DEPENDS "${DUETOS_USBHID_HOST_STATICLIB}")
+# The Rust crate's own unit tests (descriptor fields, limits).
+add_test(
+    NAME usbhid_rust_unit
+    COMMAND "${CMAKE_COMMAND}" -E chdir "${DUETOS_HOST_RUST_DIR}" "${CMAKE_COMMAND}"
+            "-DRUSTC=${DUETOS_HOST_RUSTC_EXECUTABLE}" "-DSRC=${DUETOS_USBHID_SOURCE}"
+            -P "${CMAKE_SOURCE_DIR}/run_rust_unit_tests.cmake"
+)
+
+# x-a11y-03-altgr-iso-key: the real layout tables, the PS/2 event decoder and
+# the HID decoder: AltGr level, the key next to left Shift, right Alt as AltGr.
+add_host_test(keyboard_altgr_layouts)
+target_compile_definitions(test_keyboard_altgr_layouts PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(
+        test_keyboard_altgr_layouts PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function
+    )
+endif()
+target_sources(
+    test_keyboard_altgr_layouts
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/keymaps.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
+)
+fuvm_extract_span(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u8 kScanCapsLock = 0x3A;" altgr_scan_consts_a)
+fuvm_extract_span(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" altgr_scan_consts_b)
+host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "u8 CurrentModifiers" altgr_current_modifiers)
+host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "u8 DeleteModifiers" altgr_delete_modifiers)
+host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" altgr_translate_ext)
+host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "u16 TranslateFKey" altgr_translate_fkey)
+host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" altgr_read_event)
+
+# hw-usb-net-bt-autobind: the matcher over configuration descriptors, the bind
+# task's pass, and the route choice between a PCI and a USB NIC.
+add_host_test(usb_class_match)
+target_compile_definitions(test_usb_class_match PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_usb_class_match PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_class_bind.cpp"
+)
+host_kernel_function(usb_class_match net/stack.cpp "bool ActiveIpv4ConfigRead" ucm_active_config)
+host_kernel_function(usb_class_match net/stack.cpp "bool Ipv4ConfigForTargetRead" ucm_target_config)
+host_kernel_function(usb_class_match drivers/usb/xhci_admin.cpp "u32 XhciEnumerateDeviceTokens" ucm_device_tokens)
+host_kernel_function(usb_class_match drivers/usb/xhci_admin.cpp "UsbClassDriver XhciDeviceClassDriver" ucm_device_class_driver)
+host_kernel_function(usb_class_match security/login.cpp "bool LoginActiveLoad" ucm_login_active_load)
+host_kernel_function(usb_class_match security/login.cpp "void LoginActiveStore" ucm_login_active_store)
+host_kernel_function(usb_class_match security/login.cpp "bool LoginIsActive" ucm_login_is_active)
+if(TARGET test_xhci_lifecycle_w3sc2)
+    host_kernel_function(xhci_lifecycle_w3sc2 drivers/usb/xhci_admin.cpp "UsbClassDriver XhciDeviceClassDriver" xlc_device_class_driver)
+endif()
+
+# hw-keyboard-leds: Caps Lock from any keyboard, its light on PS/2 and USB, and
+# scan codes that arrive around the keyboard's acknowledgement.
+add_host_test(keyboard_leds)
+target_compile_definitions(test_keyboard_leds PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(
+        test_keyboard_leds PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function
+    )
+endif()
+target_sources(
+    test_keyboard_leds
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/keymaps.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/keyboard_leds.cpp"
+)
+fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u16 kDataPort = 0x60;" "constexpr u16 kStatusPort = 0x64;" leds_ports)
+fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u8 kStatusOutputFull = 1U << 0;" "constexpr u8 kStatusMouseData = 1U << 5;" leds_status)
+fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u64 kRingSize = 64;" "constinit u64 g_ring_tail = 0; // read cursor (task)" leds_ring)
+fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u8 kScanCapsLock = 0x3A;" leds_scan_consts_a)
+fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" leds_scan_consts_b)
+fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constinit bool g_command_waiting = false;" "constexpr u8 kKbdResend = 0xFE;" leds_command_state)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "void IrqHandler" leds_irq_handler)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "u8 CurrentModifiers" leds_current_modifiers)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "u8 DeleteModifiers" leds_delete_modifiers)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" leds_translate_ext)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "u16 TranslateFKey" leds_translate_fkey)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" leds_read_event)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool KbdCommand" leds_kbd_command)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool Ps2KeyboardSendTypematic" leds_send_typematic)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool Ps2KeyboardSendLeds" leds_send_leds)
+host_kernel_function(keyboard_leds drivers/usb/xhci_input.cpp "bool XhciKeyboardsSetLeds" leds_xhci_set)
+
+# c-pe32-cxx: the PE32 (i386) C++ exception personality (duet_cxx_frame32.h)
+# on hand-built FuncInfo / ThrowInfo tables.
+add_host_test(pe32_cxx_frame)
+target_compile_definitions(test_pe32_cxx_frame PRIVATE DUETOS_HOST_TEST=1)
+
+# fx-dll-base: the shared DLL base picker (kernel/loader/dll_base_picker.h).
+add_host_test(dll_base_picker)

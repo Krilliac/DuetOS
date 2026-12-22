@@ -269,6 +269,13 @@ struct Device {
     header = GATE.parse_header_callbacks_text("kernel/fs/duetfs", Path("duetfs.h"), mismatched)
     assert GATE.compare_callbacks(rust[0], header[0]) == ["parameter 3 Rust=*mut u8 C=*const u8"]
 
+    # An optional callback with a default is still a field, and still compared.
+    for source, mismatches in ((header_source, 0), (mismatched, 1)):
+        defaulted = source.replace("read;", "read = nullptr;")
+        header = GATE.parse_header_callbacks_text("kernel/fs/duetfs", Path("duetfs.h"), defaulted)
+        assert len(header) == 1
+        assert len(GATE.compare_callbacks(rust[0], header[0])) == mismatches
+
 
 def test_duetfs_callback_linkage_rejects_literal_and_preprocessor_decoys() -> None:
     linked = '''extern "C" {

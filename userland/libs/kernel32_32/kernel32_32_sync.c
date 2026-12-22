@@ -58,10 +58,13 @@ static Duet32ApcSlot g_apc32_queue[DUET32_APC_QUEUE_SLOTS];
 
 static int duet32_is_kobject_handle(unsigned handle, unsigned tag_base)
 {
+    /* Event handles take two values per slot: bit 0 stays clear for the
+     * OVERLAPPED.hEvent tag (kHandleEventTagBase in the kernel). */
+    const unsigned span = WIN32_HANDLE_CAP_PER_TYPE * (tag_base == 0x300u ? 2u : 1u);
     const unsigned low_tag = handle & DUET_KOBJECT_TAG_MASK;
     const unsigned generation = handle >> 12;
     return handle != 0 && handle <= DUET_KOBJECT_POSITIVE_MAX && generation != 0 && low_tag > tag_base &&
-           low_tag < tag_base + WIN32_HANDLE_CAP_PER_TYPE;
+           low_tag < tag_base + span;
 }
 
 static inline unsigned duet32_tid(void)
@@ -376,6 +379,30 @@ __declspec(dllexport) BOOL __stdcall ReleaseSemaphore(HANDLE h, long releaseCoun
  * Waits — dispatch by handle band, matching the x86_64 sibling
  * ------------------------------------------------------------------ */
 
+__declspec(dllexport) DWORD __stdcall GetTickCount(void);
+
+#define DUET32_WAIT_FAILED 0xFFFFFFFFu
+#define DUET32_WAIT_MODE_ALERTABLE 0x40000000u /* kWaitModeAlertable in kernel wait_syscall.h */
+
+/* Process handles (0x700 band, generation-tagged), handles to threads of
+ * other processes (0x800 band) and the GetCurrentProcess / GetCurrentThread
+ * pseudo-handles have no single-object wait syscall. */
+static int duet32_is_multi_only_handle(unsigned handle)
+{
+    if (handle >= 0xFFFFFFFEu)
+        return 1;
+    const unsigned low_tag = handle & DUET_KOBJECT_TAG_MASK;
+    return (handle <= DUET_KOBJECT_POSITIVE_MAX && (handle >> 12) != 0 && low_tag >= 0x700u && low_tag < 0x708u) ||
+           (handle >= 0x800u && handle < 0x808u);
+}
+
+/* SYS_WAIT_MULTI reads a PE32 caller's array as 4-byte handles. `mode` is 0
+ * (any), 1 (all) or DUET32_WAIT_MODE_ALERTABLE with bit 0 for all. */
+static DWORD duet32_wait_multi(DWORD count, const HANDLE* handles, unsigned mode, DWORD timeout_ms)
+{
+    return (DWORD)duet_syscall4(48 /* SYS_WAIT_MULTI */, count, (unsigned)(unsigned long)handles, mode, timeout_ms);
+}
+
 __declspec(dllexport) DWORD __stdcall WaitForSingleObject(HANDLE h, DWORD timeout_ms)
 {
     const unsigned handle = (unsigned)(unsigned long)h;
@@ -388,9 +415,15 @@ __declspec(dllexport) DWORD __stdcall WaitForSingleObject(HANDLE h, DWORD timeou
         syscall_num = 53; /* SYS_SEM_WAIT */
     else if (handle >= 0x400u && handle < 0x400u + WIN32_HANDLE_CAP_PER_TYPE)
         syscall_num = 54; /* SYS_THREAD_WAIT */
+    else if (duet32_is_multi_only_handle(handle))
+        syscall_num = 48; /* SYS_WAIT_MULTI */
     else
         return WAIT_OBJECT_0; /* Unknown handle — pseudo-signal, as on x86_64. */
-    return (DWORD)duet_syscall2(syscall_num, handle, timeout_ms);
+    const DWORD rv = syscall_num == 48 ? duet32_wait_multi(1u, &h, 0u, timeout_ms)
+                                       : (DWORD)duet_syscall2(syscall_num, handle, timeout_ms);
+    if (rv == DUET32_WAIT_FAILED)
+        SetLastError(6u /* ERROR_INVALID_HANDLE */);
+    return rv;
 }
 
 /* QueueUserAPC — 32-bit PE32 parity with kernel32_sync.c.
@@ -466,84 +499,104 @@ static unsigned int duet32_drain_apc_queue(void)
     return fired;
 }
 
-/* WaitForSingleObjectEx — honours bAlertable by draining queued user-APCs via
- * SYS_DRAIN_USER_APC (188) and chunking finite/infinite waits into 10 ms
- * slices, returning WAIT_IO_COMPLETION (0xC0) when an APC executes. */
-__declspec(dllexport) DWORD __stdcall WaitForSingleObjectEx(HANDLE h, DWORD timeout_ms, BOOL bAlertable)
+static int duet32_apc_overflow_pending(unsigned self_tid)
 {
-    if (!bAlertable)
-        return WaitForSingleObject(h, timeout_ms);
-    if (duet32_drain_apc_queue() > 0)
-        return WAIT_IO_COMPLETION;
-    if (timeout_ms == 0u)
-    {
-        const DWORD rv = WaitForSingleObject(h, 0u);
-        if (rv != WAIT_TIMEOUT)
-            return rv;
-        if (duet32_drain_apc_queue() > 0)
-            return WAIT_IO_COMPLETION;
-        return WAIT_TIMEOUT;
-    }
+    for (int i = 0; i < DUET32_APC_QUEUE_SLOTS; ++i)
+        if (g_apc32_queue[i].in_use && g_apc32_queue[i].target_tid == self_tid)
+            return 1;
+    return 0;
+}
+
+/* Alertable wait on `count` objects, or an alertable sleep when count is 0.
+ * Same rules as win32_wait_alertable in the x86_64 kernel32: the kernel blocks
+ * once, a signaled object wins over a pending APC, and there is no slicing. */
+static DWORD duet32_wait_alertable(DWORD count, const HANDLE* handles, int wait_all, DWORD timeout_ms)
+{
+    const unsigned mode = DUET32_WAIT_MODE_ALERTABLE | (wait_all ? 1u : 0u);
+    const unsigned self_tid = duet32_tid();
+    const DWORD start = GetTickCount();
     DWORD remaining = timeout_ms;
-    const DWORD kSliceMs = 10u;
     for (;;)
     {
-        DWORD chunk = kSliceMs;
-        if (timeout_ms != 0xFFFFFFFFu)
+        /* The kernel cannot see this DLL's overflow queue: with an APC in it,
+         * only test the objects. */
+        const int overflow = duet32_apc_overflow_pending(self_tid);
+        const DWORD rv = duet32_wait_multi(count, handles, mode, overflow ? 0u : remaining);
+        if (rv == WAIT_IO_COMPLETION || (overflow && rv == WAIT_TIMEOUT))
         {
-            if (remaining == 0u)
-                return WAIT_TIMEOUT;
-            if (remaining < kSliceMs)
-                chunk = remaining;
+            if (duet32_drain_apc_queue() > 0)
+                return WAIT_IO_COMPLETION;
         }
-        const DWORD rv = WaitForSingleObject(h, chunk);
-        if (rv != WAIT_TIMEOUT)
+        else if (rv != 0x101u /* STATUS_ALERTED: NtAlertThread does not end a Win32 wait */)
+        {
             return rv;
-        if (duet32_drain_apc_queue() > 0)
-            return WAIT_IO_COMPLETION;
+        }
         if (timeout_ms != 0xFFFFFFFFu)
         {
-            if (remaining <= chunk)
-                remaining = 0u;
-            else
-                remaining -= chunk;
+            const DWORD spent = GetTickCount() - start;
+            remaining = spent >= timeout_ms ? 0u : timeout_ms - spent;
         }
     }
 }
 
-/* SleepEx — alertable sleep for 32-bit PE32 callers. Mirrors kernel32_sync.c:
- * chunks alertable sleeps in 10 ms slices via SYS_SLEEP_MS (19), draining
- * queued user-APCs between slices and returning WAIT_IO_COMPLETION (0xC0) when
- * any APC runs. */
+__declspec(dllexport) DWORD __stdcall WaitForMultipleObjectsEx(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
+                                                               DWORD dwMilliseconds, BOOL bAlertable)
+{
+    const int wait_all = bWaitAll != 0;
+    DWORD rv = DUET32_WAIT_FAILED;
+    if (nCount != 0u && lpHandles != (const HANDLE*)0)
+        rv = bAlertable ? duet32_wait_alertable(nCount, lpHandles, wait_all, dwMilliseconds)
+                        : duet32_wait_multi(nCount, lpHandles, wait_all ? 1u : 0u, dwMilliseconds);
+    if (rv != DUET32_WAIT_FAILED)
+        return rv;
+
+    /* Name the reason: a bad count or a repeated handle is a bad parameter,
+     * anything else is a handle the kernel would not wait on. */
+    DWORD error = 6u; /* ERROR_INVALID_HANDLE */
+    if (nCount == 0u || nCount > 64u || lpHandles == (const HANDLE*)0)
+        error = 87u; /* ERROR_INVALID_PARAMETER */
+    for (DWORD i = 1; error == 6u && wait_all && i < nCount; ++i)
+        for (DWORD j = 0; j < i; ++j)
+            if (lpHandles[i] == lpHandles[j])
+                error = 87u;
+    SetLastError(error);
+    return rv;
+}
+
+__declspec(dllexport) DWORD __stdcall WaitForMultipleObjects(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
+                                                             DWORD dwMilliseconds)
+{
+    return WaitForMultipleObjectsEx(nCount, lpHandles, bWaitAll, dwMilliseconds, 0);
+}
+
+__declspec(dllexport) DWORD __stdcall WaitForSingleObjectEx(HANDLE h, DWORD timeout_ms, BOOL bAlertable)
+{
+    const unsigned handle = (unsigned)(unsigned long)h;
+    const int waitable = duet32_is_kobject_handle(handle, 0x200u) || duet32_is_kobject_handle(handle, 0x300u) ||
+                         duet32_is_kobject_handle(handle, 0x500u) ||
+                         (handle >= 0x400u && handle < 0x400u + WIN32_HANDLE_CAP_PER_TYPE) ||
+                         duet32_is_multi_only_handle(handle);
+    if (!bAlertable || !waitable)
+        return WaitForSingleObject(h, timeout_ms);
+    const DWORD rv = duet32_wait_alertable(1u, &h, 0, timeout_ms);
+    if (rv == DUET32_WAIT_FAILED)
+        SetLastError(6u /* ERROR_INVALID_HANDLE */);
+    return rv;
+}
+
+/* SleepEx - as on x86_64: an APC queued by another thread ends the sleep at
+ * once; SleepEx(0, TRUE) drains, yields, and drains again. */
 __declspec(dllexport) DWORD __stdcall SleepEx(DWORD dwMilliseconds, BOOL bAlertable)
 {
+    if (bAlertable && dwMilliseconds != 0u)
+        return duet32_wait_alertable(0u, (const HANDLE*)0, 0, dwMilliseconds) == WAIT_IO_COMPLETION ? WAIT_IO_COMPLETION
+                                                                                                    : 0u;
     if (bAlertable && duet32_drain_apc_queue() > 0)
         return WAIT_IO_COMPLETION;
-    if (!bAlertable)
-    {
-        (void)duet_syscall1(19 /* SYS_SLEEP_MS */, dwMilliseconds);
-        return 0u;
-    }
-    DWORD remaining = dwMilliseconds;
-    const DWORD kSliceMs = 10u;
-    for (;;)
-    {
-        if (duet32_drain_apc_queue() > 0)
-            return WAIT_IO_COMPLETION;
-        if (remaining == 0u && dwMilliseconds != 0xFFFFFFFFu)
-            return 0u;
-        DWORD chunk = kSliceMs;
-        if (dwMilliseconds != 0xFFFFFFFFu && remaining < kSliceMs)
-            chunk = remaining;
-        (void)duet_syscall1(19 /* SYS_SLEEP_MS */, chunk);
-        if (dwMilliseconds != 0xFFFFFFFFu)
-        {
-            if (remaining <= chunk)
-                remaining = 0u;
-            else
-                remaining -= chunk;
-        }
-    }
+    (void)duet_syscall1(19 /* SYS_SLEEP_MS */, dwMilliseconds);
+    if (bAlertable && duet32_drain_apc_queue() > 0)
+        return WAIT_IO_COMPLETION;
+    return 0u;
 }
 
 /* ------------------------------------------------------------------

@@ -474,8 +474,8 @@ struct Theme
     bool cursor_microshadow_enabled;
 
     // Motion intensity (0..255, where 255 means "full motion per the
-    // Pass B spec"). Scales arc rotation speed, pulse alpha amplitude,
-    // and topo drift speed. Gated by tactility_enabled — if tactility
+    // Pass B spec"). Scales the pulse alpha amplitude and the topo
+    // drift speed. Gated by tactility_enabled — if tactility
     // is off, motion is off regardless of this value.
     //
     // See docs/superpowers/specs/2026-05-24-duetos-pass-b-design.md §7.

@@ -52,7 +52,7 @@ translator over the existing raw byte ring. `Ps2KeyboardReadChar`
 drains scan codes in task context, handles make/break edges, tracks
 LShift/RShift + Caps Lock, consumes 0xE0-prefixed extended scans
 silently, and returns only on a real press resolving to a printable
-US-QWERTY character. Modifier state is kept per physical key
+character of the active layout. Modifier state is kept per physical key
 (`Ps2ModifierState`, `kernel/drivers/input/ps2_modifiers.h`: left and
 right Shift, Ctrl, Alt, Meta each have a bit), so releasing one Shift
 while the other is still held leaves Shift on (B43; host test
@@ -85,6 +85,43 @@ keys: typing "peek" fast came out "PEK", and a multi-press start-menu
 nav landed rows short and opened the wrong app. The fix gates the whole
 suppressor on `arch::HypervisorInfoGet().kind == HypervisorKind::VirtualBox`
 (`vbox_auto_repeat`). Everywhere else, every press is delivered verbatim.
+
+### Layouts, AltGr and the ISO key
+
+`kernel/drivers/input/keymaps.{h,cpp}` holds the tables: US, UK, Dvorak,
+German, French, Colemak and Spanish, picked with `1`..`7` in Settings >
+Keyboard and kept across sessions. `KeymapGlyph` picks the character for PS/2,
+USB and Bluetooth keys alike.
+
+- German, French and Spanish have a third level: right Alt is AltGr there,
+  picks the glyph (`@ \ | { } [ ] ~`) and is not reported as Alt. A key
+  without a third-level character types nothing. On the other layouts right
+  Alt stays Alt. Left Alt is always Alt.
+- For a Delete key either Alt counts, so Ctrl+AltGr+Del is still the Secure
+  Attention Key.
+- Scan code `0x56` (HID usage `0x64`), the key next to left Shift on European
+  keyboards, is mapped on every layout.
+- Characters are ASCII: accented letters and dead keys are not typed yet.
+
+Host test: `test_keyboard_altgr_layouts`.
+
+### Caps Lock and keyboard lights
+
+`caps_lock.h` is the one latch every local keyboard toggles and reads.
+Virtio-input, the on-screen keyboard and remote sessions keep their own.
+`keyboard_leds.{h,cpp}` runs the `kbd-cmd` task, which sends the light to the
+PS/2 keyboard (`0xED` and the mask) and to every USB keyboard (a one-byte
+output report), again when a keyboard is plugged in or the PS/2 controller
+wakes from sleep with Caps Lock on. The Settings repeat rate (`0xF3`) goes
+through the same task.
+
+A PS/2 command waits asleep. While one byte is in flight, `IrqHandler` hands
+`0xFA` / `0xFE` to the task and keeps every other byte in the ring, so keys
+pressed around the acknowledgement are typed. A resend request repeats the
+byte, twice at most; a silent keyboard ends the command after 50 ms.
+
+Host test: `test_keyboard_leds`. Bluetooth keyboards toggle the latch but get
+no light yet.
 
 ## USB HID Boot Keyboard
 
@@ -219,8 +256,8 @@ a link is up the ACL→keystroke path is live and self-tested.
 
 ## Mouse
 
-PS/2 mouse handling is wired alongside the keyboard. USB HID mouse is
-planned but not yet implemented.
+PS/2 mouse handling is wired alongside the keyboard. USB mice and absolute
+pointers feed the same packet ring from `kernel/drivers/usb/xhci_input.cpp`.
 
 The mouse is a **producer/consumer pipeline with bounded
 backpressure**. The IRQ handler (`kernel/drivers/input/ps2mouse.cpp`)
@@ -255,6 +292,18 @@ longer overflows the ring. Regression harness:
 `tools/test/mouse-menu-lag-repro.sh` (asserts the ring once-warn
 never appears under sustained menu-hover motion).
 
+### Absolute pointers
+
+A tablet reports where it points, not how far it moved. Its `MousePacket` has
+`absolute` set and carries the position as 0..65535 across the screen
+(`abs_x`, `abs_y`). The mouse reader turns it into a move against the live
+cursor (`pointer_abs.h`, `ResolvePointerPacket`), so the pointer cannot drift
+at a screen edge, under the sensitivity setting or next to a second mouse;
+sensitivity does not apply to it. Coalescing keeps the last position.
+
+Host test: `test_hid_absolute_pointer`. `tools/test/usb-tablet-smoke.sh`
+measures the cursor on screen against several points (tolerance 2 pixels).
+
 ## Compositor Routing
 
 The compositor's focused window receives keyboard + mouse events
@@ -277,19 +326,17 @@ Chrome Interactions" for the full chrome-press dispatch.
 
 ## Known Limits / GAPs
 
-- **No USB HID mouse driver yet.**
 - **No raw input** API (`Win32 GetRawInputData`) — the few PEs that
   use it fall back to the message-pump path.
 - **Bluetooth connection manager not yet implemented** — the
-  btusb transport driver (`bt probe`) brings up the controller,
+  btusb transport driver brings up the controller,
   pumps ACL into the keyboard stack, and processes HCI events
   (identity stamping, disconnect teardown). What is missing is LE
   scan/connect + SMP pairing + GATT-HOGP discovery, so a real BT
   keyboard can't yet associate on its own — a deliberate SMP-gated
   frontier. Once a link is up the full ACL→keystroke decode is
   live and self-tested. See [Bluetooth](Bluetooth.md#hid-keyboard).
-- **No IME / non-Latin layouts** — PS/2 + xHCI HID drivers
-  hardcode US layout. See
+- **No IME / non-Latin layouts** — every layout types ASCII only. See
   [Roadmap](../reference/Roadmap.md#ime--non-latin-input).
 
 ## Related Pages

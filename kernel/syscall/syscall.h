@@ -56,6 +56,15 @@ struct SystemPerformanceInfo
 };
 static_assert(sizeof(SystemPerformanceInfo) == 104, "x64 PERFORMANCE_INFORMATION-compatible size");
 
+// The same snapshot followed by figures PERFORMANCE_INFORMATION has no field
+// for. A caller asks for it by passing its size; new fields go at the end.
+struct SystemPerformanceInfoEx
+{
+    SystemPerformanceInfo base;
+    u64 InstalledPages; // all RAM fitted; PhysicalTotal is the usable part
+};
+static_assert(sizeof(SystemPerformanceInfoEx) == 112, "published ABI size");
+
 enum SyscallNumber : u64
 {
     SYS_EXIT = 0,
@@ -538,9 +547,12 @@ enum SyscallNumber : u64
     SYS_MEM_STATUS = 47,
 
     // SYS_WAIT_MULTI: rdi = count, rsi = user pointer to handle
-    // array, rdx = bWaitAll, r10 = timeout_ms. Returns
-    // WAIT_OBJECT_0+i / WAIT_TIMEOUT / WAIT_FAILED.
-    // Backs Win32 WaitForMultipleObjects.
+    // array, rdx = mode (bWaitAll, or an alertable mode), r10 =
+    // timeout_ms. Blocks without polling. Returns WAIT_OBJECT_0+i /
+    // WAIT_ABANDONED_0+i / WAIT_IO_COMPLETION / STATUS_ALERTED /
+    // WAIT_TIMEOUT / WAIT_FAILED. Full ABI in
+    // subsystems/win32/wait_syscall.h. Backs Win32
+    // WaitForMultipleObjects(Ex).
     SYS_WAIT_MULTI = 48,
 
     // SYS_SYSTEM_INFO: rdi = user pointer to Win32 SYSTEM_INFO
@@ -1827,7 +1839,8 @@ enum SyscallNumber : u64
     // SYS_SYSTEM_PERFORMANCE_INFO — fills SystemPerformanceInfo
     // with kernel-owned scheduler + frame-allocator counters.
     //   rdi = user SystemPerformanceInfo*
-    //   rsi = byte capacity, must be >= sizeof(SystemPerformanceInfo)
+    //   rsi = byte capacity, must be >= sizeof(SystemPerformanceInfo);
+    //         with room for SystemPerformanceInfoEx that is written instead
     // Returns 0 on success, -1 on bad pointer / short buffer.
     SYS_SYSTEM_PERFORMANCE_INFO = 184,
 
@@ -2893,8 +2906,10 @@ inline constexpr u64 kSockOpGetLease = 13;
 inline constexpr u64 kSockOpPollEvents = 14;
 // kSockOpSetOpt / kSockOpGetOpt: Winsock socket options. rsi = sock idx, rdx = level, r10 = option name (Winsock
 // numbering: SOL_SOCKET 0xFFFF, IPPROTO_TCP 6), r8 = i32 value (SetOpt only). Mapped options: SO_KEEPALIVE (0x0008),
-// SO_REUSEADDR (0x0004) at SOL_SOCKET and TCP_NODELAY (0x0001) at IPPROTO_TCP. SetOpt returns 0; GetOpt returns 0 or 1.
-// Unmapped options return 0 (accepted and ignored). Ops 15-18 are the sock_iocp ops, so these take 19 and 20.
+// SO_REUSEADDR (0x0004), SO_SNDTIMEO (0x1005) and SO_RCVTIMEO (0x1006) at SOL_SOCKET and TCP_NODELAY (0x0001) at
+// IPPROTO_TCP. SetOpt returns 0; GetOpt returns 0 or 1, or the timeout in milliseconds (0 = none). A timeout is a
+// DWORD: 0 and 0xFFFFFFFF mean none, and GetOpt reports at most 0xFFFFF000. Unmapped options return 0 (accepted and
+// ignored). Ops 15-18 are the sock_iocp ops, so these take 19 and 20.
 inline constexpr u64 kSockOpSetOpt = 19;
 inline constexpr u64 kSockOpGetOpt = 20;
 // kSockOpAcceptFlags: accept with explicit flags in r8 (keeps kSockOpAccept's

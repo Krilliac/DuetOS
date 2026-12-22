@@ -165,6 +165,7 @@ void ResetAll(u32 ctx_bytes = 32u, u8 speed = 1u)
         g_devices[i] = {};
     DeviceState& dev = g_devices[0];
     dev.in_use = true;
+    dev.enumerated = true;
     dev.slot_id = 3u;
     dev.port_num = 2u;
     dev.speed = speed;

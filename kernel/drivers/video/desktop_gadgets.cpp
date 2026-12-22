@@ -6,8 +6,8 @@
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
-#include "drivers/video/render_stats.h"
 #include "drivers/video/shadow.h"
+#include "drivers/video/shell_stats_text.h"
 #include "drivers/video/taskbar.h"
 #include "drivers/video/theme.h"
 #include "mm/frame_allocator.h"
@@ -37,8 +37,6 @@ constexpr u32 kPadX = 16;
 constexpr u32 kDialR = 18;
 constexpr u32 kKernelSparkW = 46;
 constexpr u32 kKernelSparkH = 18;
-
-constinit RenderFpsWindow g_gadget_fps_window{};
 
 // Sine of 6*k degrees in Q10, k = 0..15 (0..90 degrees). A minute hand
 // needs 60 distinct directions, so a 12-entry hour table won't do; the
@@ -145,45 +143,6 @@ void FormatCpuPct(char* dst, u32 cap, u32 pct)
     if (at + 1U < cap)
     {
         dst[at++] = '%';
-    }
-    dst[at] = '\0';
-}
-
-void FormatFps(char* dst, u32 cap, RenderFps fps)
-{
-    if (cap == 0)
-    {
-        return;
-    }
-    if (!fps.valid)
-    {
-        u32 at = 0;
-        Append(dst, &at, cap, "--.-");
-        return;
-    }
-    u32 whole = fps.fps_x10 / 10U;
-    const u32 frac = fps.fps_x10 % 10U;
-    u32 at = 0;
-    if (whole >= 100U && at + 1U < cap)
-    {
-        dst[at++] = static_cast<char>('0' + whole / 100U);
-        whole %= 100U;
-    }
-    if (whole >= 10U && at + 1U < cap)
-    {
-        dst[at++] = static_cast<char>('0' + whole / 10U);
-    }
-    if (at + 1U < cap)
-    {
-        dst[at++] = static_cast<char>('0' + whole % 10U);
-    }
-    if (at + 1U < cap)
-    {
-        dst[at++] = '.';
-    }
-    if (at + 1U < cap)
-    {
-        dst[at++] = static_cast<char>('0' + frac);
     }
     dst[at] = '\0';
 }
@@ -390,7 +349,7 @@ void DesktopGadgetsPaint()
     char sleep_val[16];
     char block_val[16];
     char ctx_val[22];
-    char fps_val[8];
+    char up_val[16];
     FormatCpuPct(cpu_val, sizeof(cpu_val), cpu_pct);
     {
         // The read walks the heap free list under the heap lock, so it runs at
@@ -414,9 +373,10 @@ void DesktopGadgetsPaint()
     FormatU64(sleep_val, sizeof(sleep_val), sleeping);
     FormatU64(block_val, sizeof(block_val), blocked);
     FormatU64(ctx_val, sizeof(ctx_val), ctxsw);
-    const RenderFps fps =
-        RenderFpsSample(g_gadget_fps_window, arch::TimerTicks(), static_cast<u32>(arch::kTickFrequencyHz));
-    FormatFps(fps_val, sizeof(fps_val), fps);
+    // Uptime beside the sparkline. This slot used to show frames per
+    // second, which is low by design on a desktop that only repaints on
+    // change and read as a fault; time since boot is true at any rate.
+    (void)FormatUptime(up_val, sizeof(up_val), arch::TimerTicks() / arch::kTickFrequencyHz);
 
     const u32 row_step = ChromeTextRoleHeight(ChromeTextRole::Caption) + 3U;
     u32 row_y = kernel_y + 54U;
@@ -431,12 +391,21 @@ void DesktopGadgetsPaint()
     DrawMetricRow(px + kPadX, row_y, "block", block_val, pal, pal.ink_rgb);
     row_y += row_step;
     DrawMetricRow(px + kPadX, row_y, "ctx", ctx_val, pal, pal.ink_rgb);
-    ChromeTextDraw(ChromeTextRole::Caption, px + kPadX + 118U, kernel_y + 32U, fps_val, peer_accent, pal.surface_rgb,
-                   ChromeTextWeight::Bold);
-    ChromeTextDraw(ChromeTextRole::Caption,
-                   px + kPadX + 118U + ChromeTextMeasure(ChromeTextRole::Caption, fps_val, ChromeTextWeight::Bold) +
-                       ChromeTextMeasure(ChromeTextRole::Caption, " "),
-                   kernel_y + 32U, "FPS", pal.ink_rgb, pal.surface_rgb);
+    // Right-aligned on the sparkline's row: "up" in muted ink, the value
+    // in the secondary accent.
+    {
+        const u32 val_w = ChromeTextMeasure(ChromeTextRole::Caption, up_val, ChromeTextWeight::Bold);
+        const u32 right = px + kColW - kPadX;
+        const u32 val_x = (right > val_w) ? right - val_w : px;
+        const u32 label_w = ChromeTextMeasure(ChromeTextRole::Caption, "up ");
+        ChromeTextDraw(ChromeTextRole::Caption, val_x, kernel_y + 32U, up_val, peer_accent, pal.surface_rgb,
+                       ChromeTextWeight::Bold);
+        if (val_x > px + kPadX + kKernelSparkW + label_w + 8U)
+        {
+            ChromeTextDraw(ChromeTextRole::Caption, val_x - label_w, kernel_y + 32U, "up", pal.muted_ink_rgb,
+                           pal.surface_rgb);
+        }
+    }
 
     const u32 abi_y = kernel_y + kKernelH + kPanelGap;
     DrawGlassPanel(px, abi_y, kColW, kAbiH, theme, pal);

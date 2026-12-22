@@ -217,6 +217,8 @@ inline void RcuReadUnlock()
 /// scheduler tick has elapsed". Returns false if the queue is
 /// full (caller must retry or panic — losing a callback is a
 /// memory leak).
+// GAP: only the idle task drains a CPU's queue, so a CPU one task keeps for
+// itself never does - drain from a kernel worker before RcuCall gets a user.
 bool RcuCall(RcuCallback cb, void* arg);
 
 /// Signal a quiescent state on the calling CPU. Called from

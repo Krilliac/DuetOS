@@ -17,10 +17,14 @@
  * callbacks, and a later device bound to the same slot gets a fresh
  * generation that delayed work from the old one cannot reach.
  *
+ * The binding is marked removable: its lease cannot take public
+ * addresses away from a built-in NIC (net/removable_iface.h).
+ *
  * Context: task context (driver bring-up). Thread-safe to the extent
  * NetStackBindInterfaceOwned is.
  */
 
+#include "net/removable_iface.h"
 #include "net/stack.h"
 #include "util/types.h"
 
@@ -37,7 +41,10 @@ inline bool UsbNetBindFreeInterface(const net::MacAddress& mac, net::NetTxContex
     {
         if (!net::InterfaceIsBound(slot) &&
             net::NetStackBindInterfaceOwned(slot, mac, unassigned, tx, driver_context, out_binding))
+        {
+            net::InterfaceMarkRemovable(*out_binding); // it has no address yet, so no route used it
             return true;
+        }
     }
     *out_binding = net::kInvalidNetInterfaceBinding;
     return false;

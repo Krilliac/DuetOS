@@ -226,6 +226,16 @@ void HandleTableSelfTest()
     Expect(HandleDecodeTagged(public_mutex, 0x200, &round_trip) && round_trip == old_handle,
            "tagged handle round-trip failed");
     Expect(!HandleDecodeTagged(0x201, 0x200, &round_trip), "generation-zero public handle accepted");
+    for (u32 slot = 1; slot < kHandleTableCapacity; ++slot)
+    {
+        u64 event = 0;
+        Expect(HandleEncodeTagged(HandleEncode(slot, 1), kHandleEventTagBase, &event) && (event & 1) == 0 &&
+                   (event & kHandleSlotMask) < 0x400,
+               "event handle uses the OVERLAPPED tag bit or leaves its band");
+        Expect(HandleDecodeTagged(event, kHandleEventTagBase, &round_trip) && round_trip == HandleEncode(slot, 1),
+               "event handle does not round-trip");
+        Expect(!HandleDecodeTagged(event | 1, kHandleEventTagBase, &round_trip), "tagged event handle accepted");
+    }
     Expect(!HandleDecodeTagged(public_mutex, 0x300, &round_trip), "cross-type public handle accepted");
     Expect(!HandleDecodeTagged(0x80001201ULL, 0x200, &round_trip), "negative PE32 handle accepted");
     Expect(!HandleDecodeTagged(0x100001201ULL, 0x200, &round_trip), "upper-32-bit handle accepted");

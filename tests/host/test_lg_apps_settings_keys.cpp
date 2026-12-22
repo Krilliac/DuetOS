@@ -171,10 +171,10 @@ void TestGeneralDigitsSwitch()
 void TestKeyboardLayoutKeysReachable()
 {
     ResetAll();
-    const KeyboardLayout want[7] = {KeyboardLayout::US,     KeyboardLayout::US, KeyboardLayout::UK,
-                                    KeyboardLayout::Dvorak, KeyboardLayout::DE, KeyboardLayout::FR,
-                                    KeyboardLayout::Colemak};
-    for (char c = '1'; c <= '6'; ++c)
+    const KeyboardLayout want[8] = {KeyboardLayout::US,      KeyboardLayout::US, KeyboardLayout::UK,
+                                    KeyboardLayout::Dvorak,  KeyboardLayout::DE, KeyboardLayout::FR,
+                                    KeyboardLayout::Colemak, KeyboardLayout::ES};
+    for (char c = '1'; c <= '7'; ++c)
     {
         g_active_panel = Panel::Keyboard;
         const int before = g_layout_sets;
@@ -192,7 +192,7 @@ void TestKeyboardLayoutKeysReachable()
     EXPECT_TRUE(SettingsFeedChar('0'));
     EXPECT_TRUE(g_active_panel == Panel::General);
     EXPECT_TRUE(g_general_chars == "0");
-    EXPECT_EQ(g_layout_sets, 6);
+    EXPECT_EQ(g_layout_sets, 7);
 }
 
 // E-B43: on the Mouse panel the shape keys and the '0' reset reach the panel.

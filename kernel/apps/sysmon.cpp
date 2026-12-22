@@ -201,9 +201,9 @@ Sample CollectSample()
     }
 
     const auto h = mm::KernelHeapStatsRead();
-    if (h.pool_bytes > 0)
+    if (h.limit_bytes > 0)
     {
-        const u64 pct = (h.used_bytes * 100ULL) / h.pool_bytes;
+        const u64 pct = (h.used_bytes * 100ULL) / h.limit_bytes;
         s.heap_used_pct = static_cast<u8>(pct > 100 ? 100 : pct);
     }
     // Fragmentation proxy: more freelist nodes = more
@@ -561,6 +561,14 @@ void RefreshSysmonHeader()
     AppendStr(g_header_text, &lp, sizeof(g_header_text), "M  AVAIL ");
     AppendU64(g_header_text, &lp, sizeof(g_header_text), mem.available_bytes >> 20);
     AppendStr(g_header_text, &lp, sizeof(g_header_text), "M");
+    if (mem.installed_bytes > mem.total_bytes)
+    {
+        // The machine has RAM the kernel cannot use yet: say so, or the
+        // total above looks like a mistake.
+        AppendStr(g_header_text, &lp, sizeof(g_header_text), "  FITTED ");
+        AppendU64(g_header_text, &lp, sizeof(g_header_text), mem.installed_bytes >> 20);
+        AppendStr(g_header_text, &lp, sizeof(g_header_text), "M");
+    }
     g_header_text[(lp < sizeof(g_header_text)) ? lp : sizeof(g_header_text) - 1] = '\0';
 }
 
@@ -576,7 +584,7 @@ void RefreshSysmonDetail()
     AppendStr(g_detail_text, &lp, sizeof(g_detail_text), "M  HEAP ");
     AppendBytes(g_detail_text, &lp, sizeof(g_detail_text), h.used_bytes);
     AppendStr(g_detail_text, &lp, sizeof(g_detail_text), "/");
-    AppendBytes(g_detail_text, &lp, sizeof(g_detail_text), h.pool_bytes);
+    AppendBytes(g_detail_text, &lp, sizeof(g_detail_text), h.limit_bytes);
     AppendStr(g_detail_text, &lp, sizeof(g_detail_text), " (");
     AppendU64(g_detail_text, &lp, sizeof(g_detail_text), latest.heap_used_pct);
     AppendStr(g_detail_text, &lp, sizeof(g_detail_text), "%)  FRAG ");

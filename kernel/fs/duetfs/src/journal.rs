@@ -60,7 +60,7 @@
 
 use alloc::vec::Vec;
 
-use crate::block_dev::{BlockBuf, BlockDevice, BlockError, BlockResult};
+use crate::block_dev::{run_lbas, BlockBuf, BlockDevice, BlockError, BlockResult};
 use crate::crc32::crc32;
 use crate::format::{
     DiskLayout, BLOCK_SIZE, JOURNAL_DESCRIPTOR_MAGIC, JOURNAL_STATE_COMMITTED, JOURNAL_STATE_EMPTY, MAX_JOURNAL_OPS,
@@ -433,7 +433,6 @@ impl<D: BlockDevice> ReplayView<D> {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn overlaid_blocks(&self) -> usize {
         self.overlay.len()
     }
@@ -464,6 +463,24 @@ impl<D: BlockDevice> BlockDevice for ReplayView<D> {
 
     fn write_block(&mut self, lba: u32, src: &[u8]) -> BlockResult<()> {
         self.inner.write_block(lba, src)
+    }
+
+    fn read_blocks(&self, lba: u32, dst: &mut [u8]) -> BlockResult<()> {
+        let run = run_lbas(lba, dst.len())?;
+        self.inner.read_blocks(lba, dst)?;
+        // Overlaid blocks replace what the device holds; a later op for the
+        // same LBA wins, as in read_block.
+        for (payload, target) in self.overlay.iter().zip(self.overlay_targets) {
+            if run.contains(&target) {
+                let at = (target - lba) as usize * BLOCK_SIZE;
+                dst[at..at + BLOCK_SIZE].copy_from_slice(&**payload);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_blocks(&mut self, lba: u32, src: &[u8]) -> BlockResult<()> {
+        self.inner.write_blocks(lba, src)
     }
 
     fn flush(&mut self) -> BlockResult<()> {

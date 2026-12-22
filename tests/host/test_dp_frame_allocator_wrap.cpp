@@ -91,6 +91,7 @@ namespace
 {
 sync::DummyLock g_frame_lock{};
 u64 g_bitmap_frames = 0ULL;
+u64 g_alloc_ceiling_frames = 0ULL;
 std::vector<u8> g_bitmap_storage;
 u8* g_bitmap = nullptr;
 u64 g_free_count = 0ULL;
@@ -103,6 +104,7 @@ u8 g_numa_node_count = 0u;
 void ResetBitmap(u64 frames, bool init_used)
 {
     g_bitmap_frames = frames;
+    g_alloc_ceiling_frames = frames;
     const u64 bytes = (frames >> 3u) + (((frames & 7ULL) != 0ULL) ? 1ULL : 0ULL);
     g_bitmap_storage.assign(static_cast<usize>(bytes), init_used ? 0xFFu : 0x00u);
     g_bitmap = g_bitmap_storage.data();

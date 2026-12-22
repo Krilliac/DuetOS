@@ -47,6 +47,7 @@ struct Stop
 // What the loop did.
 bool g_desktop_visible = true;
 bool g_motion = false;
+bool g_wallpaper_moves = true; // false: the Aurora backdrop, which stands still
 u64 g_compose_cost = 0;
 u32 g_passes = 0;
 u32 g_wallpaper_frames = 0;
@@ -194,15 +195,7 @@ const char* TaskbarHoverTooltipText(u32, u32)
 {
     return nullptr;
 }
-bool MenuIsOpen()
-{
-    return false;
-}
-bool QuickLauncherIsOpen()
-{
-    return false;
-}
-bool AltTabHudIsOpen()
+bool ShellOverlayIsOpen()
 {
     return false;
 }
@@ -220,9 +213,10 @@ bool ThemeMotionRequested()
 {
     return g_motion;
 }
-void WallpaperTick()
+bool WallpaperTick()
 {
     ++g_wallpaper_frames;
+    return g_wallpaper_moves;
 }
 bool DesktopOwnsScreen()
 {
@@ -618,6 +612,23 @@ int main()
         std::printf("motion for 10 s: %u wallpaper frames\n", g_wallpaper_frames);
         EXPECT_TRUE(g_wallpaper_frames >= 249 && g_wallpaper_frames <= 252);
         EXPECT_TRUE(g_composes.size() == g_wallpaper_frames);
+
+        // A wallpaper with nothing that moves costs no compose, and does not
+        // swallow the compose that something else asked for.
+        Reset();
+        g_motion = true;
+        g_wallpaper_moves = false;
+        Run(1000);
+        EXPECT_TRUE(g_wallpaper_frames >= 249 && g_composes.empty());
+        Reset();
+        g_motion = true;
+        const u64 armed = g_now + 30;
+        g_events = {{armed, [] { WindowAnimate(1, 300, 200, 200, 100, 20); }}};
+        Run(300);
+        EXPECT_FALSE(g_windows[1].anim_active);
+        std::printf("tween over a still wallpaper: %zu composes\n", g_composes.size());
+        EXPECT_TRUE(g_composes.size() >= 15 && g_composes.size() <= 21);
+        g_wallpaper_moves = true;
     }
 
     // The pointer is part of each frame. Hiding it around a compose publishes a

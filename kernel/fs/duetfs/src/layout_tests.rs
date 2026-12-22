@@ -617,6 +617,7 @@ fn ffi_journal_helpers_use_superblock_layout() {
         read: Some(vec_read),
         write: Some(vec_write),
         flush: Some(crate::test_support::noop_flush),
+        ..crate::ffi::DuetFsDevice::NONE
     };
     let l = DiskLayout::for_total_blocks(BIG as u32).unwrap();
     let payload = [0x99u8; BLOCK_SIZE];
@@ -654,6 +655,7 @@ fn ffi_journal_helpers_use_superblock_layout() {
         read: Some(vec_read),
         write: Some(vec_write),
         flush: Some(crate::test_support::noop_flush),
+        ..crate::ffi::DuetFsDevice::NONE
     };
     unsafe {
         assert_eq!(crate::ffi::duetfs_probe(&desc), 0);
@@ -704,6 +706,7 @@ fn ffi_probe_reads_only_block_zero_and_fast_rejects_blank() {
         read: Some(counting_read),
         write: Some(counting_write),
         flush: Some(crate::test_support::noop_flush),
+        ..crate::ffi::DuetFsDevice::NONE
     };
     unsafe {
         assert_eq!(crate::ffi::duetfs_probe(&desc_blank), 0);
@@ -720,6 +723,7 @@ fn ffi_probe_reads_only_block_zero_and_fast_rejects_blank() {
         read: Some(counting_read),
         write: Some(counting_write),
         flush: Some(crate::test_support::noop_flush),
+        ..crate::ffi::DuetFsDevice::NONE
     };
     unsafe {
         assert_eq!(crate::ffi::duetfs_probe(&desc_tiny), 0);

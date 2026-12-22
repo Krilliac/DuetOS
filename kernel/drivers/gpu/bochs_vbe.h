@@ -27,12 +27,13 @@
  *   - Log current + requested mode on every transition so the
  *     boot log documents every mode-set.
  *
+ * This file only programs the controller. Re-binding the
+ * video::Framebuffer driver to the new geometry, the checks around it
+ * and the rollback are the modeset coordinator's job (modeset_bochs.h,
+ * driven by DisplaySetMode); a bare VbeSetMode leaves the framebuffer
+ * driver on the old geometry.
+ *
  * Scope (future):
- *   - Re-bind the video::Framebuffer driver to the new linear FB
- *     base so the existing compositor paints at the new
- *     resolution. Today the set-mode call happens but the
- *     framebuffer driver keeps pointing at the original
- *     firmware-handoff buffer.
  *   - Virtual scrolling via VIRT_WIDTH / Y_OFFSET (for
  *     hardware-accelerated scroll without redrawing every pixel).
  *   - Bank-switching for pre-VBE3 devices (we don't boot on

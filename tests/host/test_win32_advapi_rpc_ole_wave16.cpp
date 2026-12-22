@@ -1207,14 +1207,25 @@ void TestIphlpapiMibAndRoutes()
     void* next_aa = *reinterpret_cast<void**>(aa_buf.data() + 8u);
     EXPECT_TRUE(next_aa != nullptr);
     EXPECT_EQ(iphlp_rd32(static_cast<uint8_t*>(next_aa) + 4u), IPHLP_IF_INDEX_LOOPBACK);
+    // Real x64 IP_ADAPTER_ADDRESSES_LH: FirstWinsServerAddress at 200,
+    // FirstGatewayAddress at 208, Luid at 224.
+    EXPECT_TRUE(*reinterpret_cast<void**>(aa_buf.data() + 192u) == nullptr); // ReceiveLinkSpeed
+    EXPECT_TRUE(*reinterpret_cast<void**>(aa_buf.data() + 200u) == nullptr); // no WINS server
+    EXPECT_TRUE(*reinterpret_cast<void**>(aa_buf.data() + 208u) != nullptr);
+    EXPECT_EQ(iphlp_rd64(aa_buf.data() + 224u), iphlp_make_luid(IPHLP_IF_INDEX_ETH0));
 
     // GetAdaptersInfo
     ULONG ai_len = 0;
     EXPECT_EQ(GetAdaptersInfo(nullptr, &ai_len), ERROR_BUFFER_OVERFLOW);
+    // Real x64 IP_ADAPTER_INFO (iptypes.h): 704 bytes, IpAddressList at 440
+    // (string at +8), GatewayList at 488. Two adapters.
+    EXPECT_EQ(ai_len, 2u * 704u);
     std::vector<uint8_t> ai_buf(ai_len);
     EXPECT_EQ(GetAdaptersInfo(ai_buf.data(), &ai_len), NO_ERROR);
-    EXPECT_STREQ(reinterpret_cast<const char*>(ai_buf.data() + 436u + 8u), "192.168.10.42");
-    EXPECT_STREQ(reinterpret_cast<const char*>(ai_buf.data() + 476u + 8u), "192.168.10.1");
+    EXPECT_STREQ(reinterpret_cast<const char*>(ai_buf.data() + 448u), "192.168.10.42");
+    EXPECT_STREQ(reinterpret_cast<const char*>(ai_buf.data() + 464u), "255.255.255.0");
+    EXPECT_STREQ(reinterpret_cast<const char*>(ai_buf.data() + 496u), "192.168.10.1");
+    EXPECT_TRUE(*reinterpret_cast<uint8_t**>(ai_buf.data()) == ai_buf.data() + 704u);
 
     // GetIfTable & GetIfTable2
     ULONG if_len = 0;
