@@ -1009,6 +1009,14 @@ void ApplyHidKeyboardLayout(HidEndpoint* ep, const hid::HidKeyboardLayout& layou
 
 bool FetchHidReportDescriptorRaw(Runtime& rt, DeviceState* dev, const HidInterfaceRecord& iface, u16* out_len);
 
+// Who decodes the reports of a HID interrupt-IN endpoint.
+enum class HidRoute : u8
+{
+    Keyboard,
+    Mouse,
+    Gamepad,
+};
+
 // Shared tail of every HID interrupt-IN bring-up (keyboard, mouse,
 // gamepad): allocate the transfer ring + report buffer, build +
 // submit the Configure Endpoint command, seed the first Normal TRB,
@@ -1016,8 +1024,10 @@ bool FetchHidReportDescriptorRaw(Runtime& rt, DeviceState* dev, const HidInterfa
 // claimed by AllocHidEndpoint — a composite device runs several of
 // these concurrently behind one slot, so nothing here may touch
 // device-wide HID state. The per-controller polling task picks up
-// from the primed TRB.
-bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, const HidInterfaceRecord& iface)
+// from the primed TRB. `route` says who decodes its reports;
+// `gamepad_slot` counts for a gamepad only.
+bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, const HidInterfaceRecord& iface,
+                             HidRoute route, u32 gamepad_slot = 0)
 {
     if (dev == nullptr || ep == nullptr || (iface.ep_addr & kEpAddrNumberMask) == 0u)
         return false;
@@ -1059,7 +1069,6 @@ bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, con
     ep->ep_xhci_idx = EndpointDci(iface.ep_addr);
     ep->ep_max_packet = xfer_mps;
     ep->iface_num = iface.interface_num;
-    ep->is_mouse = (iface.kind == HidIfaceKind::BootMouse);
 
     // Configure Endpoint command — uses the command ring, not EP0.
     // Raise the slot's context-entries high-water first so adding a
@@ -1138,6 +1147,13 @@ bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, con
     for (u32 i = 0; i < 8; ++i)
         ep->prev[i] = 0;
     ep->held_keys = {};
+    // The kind before `ready`: a report claimed with neither flag set is typed
+    // as keyboard input. Only here, past the last failure: a teardown releases
+    // the gamepad slot of an endpoint flagged as one, and on failure the
+    // caller does that itself.
+    ep->is_mouse = route == HidRoute::Mouse;
+    ep->is_gamepad = route == HidRoute::Gamepad;
+    ep->gamepad_slot = gamepad_slot;
     // Ready before the doorbell: a report that completes at once must find an
     // endpoint the poll task can claim, or it waits in the side cache.
     __atomic_store_n(&ep->ready, true, __ATOMIC_RELEASE);
@@ -1214,7 +1230,8 @@ bool BringUpHidKeyboard(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface
         ApplyHidKeyboardLayout(ep, layout, report_protocol);
     }
 
-    if (!ConfigureHidInterruptIn(rt, dev, ep, iface))
+    const HidRoute route = iface.kind == HidIfaceKind::BootMouse ? HidRoute::Mouse : HidRoute::Keyboard;
+    if (!ConfigureHidInterruptIn(rt, dev, ep, iface, route))
     {
         ReleaseHidEndpoint(dev, ep);
         return false;
@@ -1303,13 +1320,11 @@ bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
                     (void)DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetProtocol,
                                           kUsbHidProtocolReport, u16(iface.interface_num),
                                           "HID SET_PROTOCOL(Report,non-boot-mouse)");
-                    if (!ConfigureHidInterruptIn(rt, dev, ep, iface))
+                    if (!ConfigureHidInterruptIn(rt, dev, ep, iface, HidRoute::Mouse))
                     {
                         ReleaseHidEndpoint(dev, ep);
                         return false;
                     }
-                    ep->is_mouse = true;
-                    ep->is_gamepad = false;
                     iface.bound = true;
                     port.hid_mouse = true;
                     return true;
@@ -1330,13 +1345,11 @@ bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
                 ApplyHidKeyboardLayout(ep, kbd_layout, /*report_protocol=*/true);
                 (void)DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetProtocol, kUsbHidProtocolReport,
                                       u16(iface.interface_num), "HID SET_PROTOCOL(Report,nkro)");
-                if (!ConfigureHidInterruptIn(rt, dev, ep, iface))
+                if (!ConfigureHidInterruptIn(rt, dev, ep, iface, HidRoute::Keyboard))
                 {
                     ReleaseHidEndpoint(dev, ep);
                     return false;
                 }
-                ep->is_mouse = false;
-                ep->is_gamepad = false;
                 iface.bound = true;
                 port.hid_keyboard = true;
                 return true;
@@ -1398,7 +1411,7 @@ bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
         }
     }
 
-    if (!ConfigureHidInterruptIn(rt, dev, ep, iface))
+    if (!ConfigureHidInterruptIn(rt, dev, ep, iface, HidRoute::Gamepad, slot))
     {
         // Roll back the input-driver registration so the connected
         // mask never advertises a pad whose endpoint isn't feeding it,
@@ -1409,8 +1422,6 @@ bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
         return false;
     }
 
-    ep->is_gamepad = true;
-    ep->gamepad_slot = slot;
     iface.bound = true;
 
     // Rumble transport: the interface's interrupt-OUT endpoint when
