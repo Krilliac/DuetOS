@@ -56,8 +56,9 @@ bool IdleC1Forced();
 /// that every round finished, that stores really replaced interrupts, and
 /// that every stored wake was consumed by its CPU and, with MWAIT, ended the
 /// wait at once (`late`). There every other 50 rounds poll too: late wakes
-/// among those are the machine's noise. One `[idle-wake-selftest]` line. SKIPs
-/// with one CPU.
+/// among those are the machine's noise. In a guest every fifth block of 50
+/// rounds waits before it answers, so that the other CPU is really idle.
+/// One `[idle-wake-selftest]` line. SKIPs with one CPU.
 void IdleWakeSelfTest();
 
 } // namespace duetos::sched

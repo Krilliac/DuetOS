@@ -273,11 +273,13 @@ constexpr u64 IdleLateWakesAllowed(u64 late_polls)
 constexpr u64 kIdleWakeTestBlockRounds = 50;
 
 /// Whether each side holds the ball for a moment in this round (0-based), so
-/// that the other CPU has reached its wait before the answer comes.
+/// that the other CPU has reached its wait before the answer comes. Always with
+/// MWAIT under test. A guest polls: every fifth block gives twice the stored
+/// wakes that IdleWakeTestPassed asks for even if half of its waits miss, and
+/// the rest stays quick (40 us a round).
 constexpr bool IdleWakeTestHolds(bool mwait, u64 round)
 {
-    (void)round;
-    return mwait;
+    return mwait || (round / kIdleWakeTestBlockRounds) % 5u == 0u;
 }
 
 /// Boot work shares both CPUs, so some hand-offs meet a busy CPU and use the

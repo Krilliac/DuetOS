@@ -487,7 +487,11 @@ machine. `slow` (rounds over half a tick) and `stranded` (waits skipped for a
 queued task) are only printed.
 
 Under a hypervisor all rounds poll. That says nothing about MWAIT, so the line
-reads `wait=poll late=unmeasured`. To run the real MWAIT path in a guest, boot
+reads `wait=poll late=unmeasured`. An immediate answer can arrive before the
+other CPU has gone idle, more often on a busy host, so every fifth block of 50
+rounds holds the ball for 20 us there too (`IdleWakeTestHolds`).
+
+To run the real MWAIT path in a guest, boot
 under KVM with `-overcommit cpu-pm=on` and
 `DUETOS_CPU=host,-hypervisor,+monitor`; the log then says `[idle] wait=mwait
 wake=store`. Such a guest is less strict than bare metal: every host interrupt
