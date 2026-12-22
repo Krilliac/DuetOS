@@ -345,6 +345,44 @@ bit vs a fresh CPUID, CpuInfo initialised) and reports the selected
 idle path; it PASSes on every guest (no SKIP). Each emits one
 `[<name>] PASS` (or `SKIP`) line so CI can grep for it.
 
+## Idle Wait
+
+The idle task waits in `kernel/sched/idle.cpp`; the decisions are the pure
+functions of `kernel/sched/idle_policy.h`.
+
+- **Wake by store.** On bare metal whose MWAIT can end on a masked interrupt
+  (`CPUID.05H:ECX[1:0]`), an idle CPU waits with IF=0 on a cache line of its
+  own. `SmpSendReschedIpi` stores to that line instead of sending an
+  interrupt when it finds the CPU waiting. The line is open only between
+  publish and retire, both with IF=0, so no interrupt can switch tasks while
+  a waker still sees "waiting". Other interrupts (tick, TLB shootdown,
+  function calls) end the wait as before.
+- **Depth.** The hint follows the shorter of the last idle and the running
+  average: C1 below 20 us, C1E below 800 us, C6 from there. C1E and C6 need an
+  Intel part with ARAT and an invariant TSC; C6 also a named model from
+  Skylake on. AMD's MWAIT reaches C1 only.
+- **Everything else keeps the plain wait** (`sti; mwait` hint 0, or `sti;
+  hlt`, woken by interrupts): every hypervisor, parts whose MONITOR misses
+  stores (Goldmont, Lunar Lake) or needs a CLFLUSH first, and `idle=c1` on the
+  boot command line.
+- **A queued task comes first.** A late reschedule interrupt can make the
+  scheduler switch from a running task to idle and leave that task queued.
+  Before it opens the line, the idle task asks for one pass if anything is
+  queued on its CPU. The plain wait does not check and leaves this to the tick.
+- The 100 Hz tick still runs on every idle CPU, so no idle lasts longer than
+  10 ms.
+
+`idle-wake-selftest` plays 10,000 rounds of ping-pong between two pinned tasks.
+It passes when every round finished, at least a tenth as many wakes went by
+store, and every stored wake was consumed. `slow` (rounds over half a tick) and
+`stranded` (waits skipped for a queued task) are only printed. Under a
+hypervisor the two CPUs poll the line for the length of the test. To run the
+real MWAIT path in a guest, boot under KVM with `-overcommit cpu-pm=on` and
+`DUETOS_CPU=host,-hypervisor,+monitor`; the log then says `[idle] wait=mwait
+wake=store`.
+`cpufreq` prints the policy, the entries per state and the stored wakes. Host
+test: `tests/host/test_cpu_idle_policy.cpp`.
+
 ## Blocking Primitives (sister doc)
 
 `SchedSleepTicks`, `WaitQueue`, and `Mutex` were added on top of the
