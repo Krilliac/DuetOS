@@ -183,7 +183,7 @@ same kernel object.
 
 ### Kernel Pipe Pool ([`pipe_pool.h`](../../kernel/ipc/pipe_pool.h))
 
-- Kernel-owned 16-slot pool of 4 KiB byte-stream ring buffers under
+- Kernel-owned 256-slot pool of 4 KiB byte-stream ring buffers under
   `namespace duetos::ipc` (`kernel/ipc/pipe_pool.{h,cpp}`), shared by
   Linux `pipe(2)` / `pipe2(2)` / `splice(2)` / `tee(2)` / `vmsplice(2)`,
   Win32 `CreatePipe` / `CreateNamedPipe`, kernel VFS pipe routing
@@ -197,6 +197,10 @@ same kernel object.
   `sync::kLockClassPipePool`). Canonical lock order:
   `named_pipes::g_table_lock → kLockClassPipePool → kLockClassSched`;
   never held across heap allocation/free, user copies, or blocking waits.
+- Quotas: 32 pipes per process, 64 per spawn tree (resource domain), 8 slots
+  kept for the kernel. The slot is reserved before the ring is allocated, so a
+  refused caller never reaches the heap; the scan of 256 small records runs only
+  when a pipe is made. A loopback TCP connection takes two pipes.
 - `PipeAlloc` initialises `read_refs = 1` and `write_refs = 1`. Blocking
   and copy paths acquire an internal `PipePin` so slot teardown waits
   until in-flight operations unwind; waits use monotonic predicate epochs
@@ -341,7 +345,7 @@ fault-domain helper, not recurse.
   `SpinLock`. Cross-process duplicate takes both locks in canonical
   address order to avoid the symmetric-deadlock pair.
 - **Pipe-pool lock**: `g_pipe_lock` (`kernel/ipc/pipe_pool.cpp`,
-  `sync::kLockClassPipePool`) serialises the 16-slot shared pipe pool.
+  `sync::kLockClassPipePool`) serialises the 256-slot shared pipe pool.
   `named_pipes::g_table_lock → kLockClassPipePool → kLockClassSched` is
   the only legal nesting order.
 - **Object-internal locks**: each primitive owns its own mutex /

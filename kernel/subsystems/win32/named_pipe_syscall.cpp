@@ -130,9 +130,8 @@ void DoNamedPipeCreate(arch::TrapFrame* frame)
         return;
     }
 
-    // Allocate the pipe pool slot attributed to this process (enforcing
-    // per-owner quota and kernel reserve). read_refs = write_refs = 1.
-    const i32 pool_idx = ::duetos::ipc::PipeAllocForOwner(proc->pid);
+    // Charged to this process and its spawn tree. read_refs = write_refs = 1.
+    const i32 pool_idx = ::duetos::ipc::PipeAlloc();
     if (pool_idx < 0)
     {
         ::duetos::core::ProcessAbortWin32FileHandle(proc, reservation);

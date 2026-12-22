@@ -229,7 +229,7 @@ struct Pipe
     u32 head;
     u32 tail;
     u32 count;
-    u64 owner_id;
+    PipeOwner owner;
     // Monotonic predicate epochs bridge g_pipe_lock to scheduler enqueue.
     // Producers publish the matching epoch before waking the queue; consumers
     // snapshot it while holding g_pipe_lock and revalidate under g_sched_lock.
@@ -284,7 +284,7 @@ u8* TakePipeFreeLocked(Pipe& p)
     p.head = 0;
     p.tail = 0;
     p.count = 0;
-    p.owner_id = 0;
+    p.owner = {};
     p.read_sequence = 0;
     p.write_sequence = 0;
     return b;
@@ -349,100 +349,95 @@ bool PipeWaitCancellable(WaitQueue* wq, const u64* sequence, u64 observed_sequen
 namespace detail
 {
 
-i32 PipeAlloc(u64 owner_id)
+// A free slot that `owner` may take, or kPipePoolCap. Caller holds g_pipe_lock.
+// One pass over 256 small records, only when a pipe is made; counters per owner
+// would have to stay right on every path that frees a slot.
+u32 PickSlotLocked(const PipeOwner& owner)
 {
-    // Fast quota pre-check before touching the heap so a saturated caller
-    // cannot churn KMalloc/KFree on repeated failing syscalls.
-    if (owner_id != 0)
+    u32 free_slot = kPipePoolCap;
+    u32 live = 0;
+    u32 process_live = 0;
+    u32 domain_live = 0;
+    for (u32 i = 0; i < kPipePoolCap; ++i)
+    {
+        const Pipe& p = g_pipe_pool[i];
+        if (!p.in_use)
+        {
+            if (free_slot == kPipePoolCap)
+                free_slot = i;
+            continue;
+        }
+        ++live;
+        if (p.owner.process == owner.process)
+            ++process_live;
+        if (owner.domain_generation != 0 && p.owner.domain_slot == owner.domain_slot &&
+            p.owner.domain_generation == owner.domain_generation)
+            ++domain_live;
+    }
+    if (owner.process != 0 && (process_live >= kPipePoolPerOwnerCap || domain_live >= kPipePoolPerDomainCap ||
+                               live >= kPipePoolCap - kPipePoolKernelReserve))
+        return kPipePoolCap;
+    return free_slot;
+}
+
+i32 PipeAlloc(const PipeOwner& owner)
+{
+    // Take the slot first, so that a caller over its quota never gets to the
+    // heap. While `closing` is set nobody can pin, retain or release it.
+    u32 slot = kPipePoolCap;
     {
         PipeLockGuard guard(g_pipe_lock);
-        u32 total_live = 0;
-        u32 owner_live = 0;
-        for (u32 i = 0; i < kPipePoolCap; ++i)
-        {
-            if (!g_pipe_pool[i].in_use)
-                continue;
-            ++total_live;
-            if (g_pipe_pool[i].owner_id == owner_id)
-                ++owner_live;
-        }
-        if (owner_live >= kPipePoolPerOwnerCap || total_live >= kPipePoolCap - kPipePoolKernelReserve)
+        slot = PickSlotLocked(owner);
+        if (slot == kPipePoolCap)
             return -1;
+        Pipe& p = g_pipe_pool[slot];
+        p.in_use = true;
+        p.closing = true;
+        p.owner = owner;
     }
 
     u8* b = AllocPipeBuf();
+    PipeLockGuard guard(g_pipe_lock);
+    Pipe& p = g_pipe_pool[slot];
     if (b == nullptr)
+    {
+        (void)TakePipeFreeLocked(p); // no references yet, and no ring to free
         return -1;
-    auto flags = LockAcquire(g_pipe_lock);
-    if (owner_id != 0)
-    {
-        u32 total_live = 0;
-        u32 owner_live = 0;
-        for (u32 i = 0; i < kPipePoolCap; ++i)
-        {
-            if (!g_pipe_pool[i].in_use)
-                continue;
-            ++total_live;
-            if (g_pipe_pool[i].owner_id == owner_id)
-                ++owner_live;
-        }
-        if (owner_live >= kPipePoolPerOwnerCap || total_live >= kPipePoolCap - kPipePoolKernelReserve)
-        {
-            LockRelease(g_pipe_lock, flags);
-            FreePipeBuf(b);
-            return -1;
-        }
     }
-    for (u32 i = 0; i < kPipePoolCap; ++i)
-    {
-        if (g_pipe_pool[i].in_use)
-            continue;
-        Pipe& p = g_pipe_pool[i];
-        p.buf = b;
-        p.in_use = true;
-        p.closing = false;
-        p.read_busy = false;
-        p.read_refs = 1;
-        p.write_refs = 1;
-        p.pins = 0;
-        p.head = 0;
-        p.tail = 0;
-        p.count = 0;
-        p.owner_id = owner_id;
-        p.read_sequence = 1;
-        p.write_sequence = 1;
-        WaitQueueInit(&p.read_wq);
-        WaitQueueInit(&p.write_wq);
-        LockRelease(g_pipe_lock, flags);
-        return static_cast<i32>(i);
-    }
-    LockRelease(g_pipe_lock, flags);
-    FreePipeBuf(b);
-    return -1;
+    p.buf = b;
+    p.closing = false;
+    p.read_busy = false;
+    p.read_refs = 1;
+    p.write_refs = 1;
+    p.pins = 0;
+    p.head = 0;
+    p.tail = 0;
+    p.count = 0;
+    p.read_sequence = 1;
+    p.write_sequence = 1;
+    WaitQueueInit(&p.read_wq);
+    WaitQueueInit(&p.write_wq);
+    return static_cast<i32>(slot);
 }
 
 } // namespace detail
 
 } // namespace
 
-i32 PipeAllocForOwner(u64 owner_id)
-{
-    return detail::PipeAlloc(owner_id);
-}
-
 i32 PipeAllocForOwner(const PipeOwner& owner)
 {
-    return detail::PipeAlloc(owner.process);
+    return detail::PipeAlloc(owner);
 }
 
 i32 PipeAlloc()
 {
 #if defined(DUETOS_HOST_TEST)
-    return detail::PipeAlloc(0);
+    return detail::PipeAlloc({});
 #else
     const ::duetos::core::Process* proc = ::duetos::core::CurrentProcess();
-    const u64 owner_id = (proc != nullptr) ? proc->pid : 0u;
-    return detail::PipeAlloc(owner_id);
+    if (proc == nullptr)
+        return detail::PipeAlloc({});
+    return detail::PipeAlloc({proc->pid, proc->resource_domain.slot, proc->resource_domain.generation});
 #endif
 }
 
@@ -974,7 +969,7 @@ void PipePoolHostReset()
             p.head = 0;
             p.tail = 0;
             p.count = 0;
-            p.owner_id = 0;
+            p.owner = {};
             p.read_sequence = 0;
             p.write_sequence = 0;
             p.buf = nullptr;

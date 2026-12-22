@@ -459,8 +459,8 @@ int TestH5NamedPipeIsolationAndQuotas()
 
     // Domain A registers "app_ipc": Domain B cannot open it, and Domain B can register
     // its own independent "app_ipc" without name-squatting collisions.
-    const i32 pool_a = PipeAllocForOwner(10);
-    const i32 pool_b = PipeAllocForOwner(20);
+    const i32 pool_a = PipeAllocForOwner({10});
+    const i32 pool_b = PipeAllocForOwner({20});
     ASSERT_TRUE(pool_a >= 0 && pool_b >= 0);
 
     u32 gen_a = 0;
@@ -494,7 +494,7 @@ int TestH5NamedPipeIsolationAndQuotas()
     u32 extra_gens[kNamedPipePerScopeCap] = {};
     for (u32 i = 0; i < kNamedPipePerScopeCap - 1; ++i)
     {
-        extra_pools[i] = PipeAllocForOwner(10);
+        extra_pools[i] = PipeAllocForOwner({10});
         ASSERT_TRUE(extra_pools[i] >= 0);
         char nm[16] = "pipe_a_0";
         nm[7] = static_cast<char>('0' + i);
@@ -502,7 +502,7 @@ int TestH5NamedPipeIsolationAndQuotas()
             NamedPipeRegisterServerScoped(dom_a, nm, static_cast<u32>(extra_pools[i]), false, &extra_gens[i]);
         ASSERT_TRUE(extra_slots[i] >= 0);
     }
-    const i32 over_pool = PipeAllocForOwner(10);
+    const i32 over_pool = PipeAllocForOwner({10});
     ASSERT_TRUE(over_pool >= 0);
     u32 over_gen = 0;
     EXPECT_EQ(NamedPipeRegisterServerScoped(dom_a, "pipe_a_over", static_cast<u32>(over_pool), false, &over_gen), -1);
@@ -510,7 +510,7 @@ int TestH5NamedPipeIsolationAndQuotas()
     PipeReleaseWrite(static_cast<u32>(over_pool));
 
     // Domain B still has quota headroom.
-    const i32 b2_pool = PipeAllocForOwner(20);
+    const i32 b2_pool = PipeAllocForOwner({20});
     ASSERT_TRUE(b2_pool >= 0);
     u32 b2_gen = 0;
     const i32 b2_slot = NamedPipeRegisterServerScoped(dom_b, "pipe_b_2", static_cast<u32>(b2_pool), false, &b2_gen);
@@ -536,46 +536,38 @@ int TestH5PipePoolPerOwnerQuotaAndKernelReserve()
 {
     PipePoolHostReset();
 
-    // Owner 100 is capped at kPipePoolPerOwnerCap (8).
-    std::vector<u32> owner1;
+    // One process stops at kPipePoolPerOwnerCap.
+    std::vector<u32> user;
     for (u32 i = 0; i < kPipePoolPerOwnerCap; ++i)
     {
-        const i32 idx = PipeAllocForOwner(100);
+        const i32 idx = PipeAllocForOwner({100});
         ASSERT_TRUE(idx >= 0);
-        owner1.push_back(static_cast<u32>(idx));
+        user.push_back(static_cast<u32>(idx));
     }
-    EXPECT_EQ(PipeAllocForOwner(100), -1);
+    EXPECT_EQ(PipeAllocForOwner({100}), -1);
 
-    // Owner 200 can allocate up to the global user ceiling (kPipePoolCap - kPipePoolKernelReserve = 14 total).
-    const u32 remaining_user = (kPipePoolCap - kPipePoolKernelReserve) - kPipePoolPerOwnerCap;
-    std::vector<u32> owner2;
-    for (u32 i = 0; i < remaining_user; ++i)
+    // More processes fill the user share.
+    for (u64 process = 200; user.size() < kPipePoolCap - kPipePoolKernelReserve; process += user.size() % 8 == 0)
     {
-        const i32 idx = PipeAllocForOwner(200);
+        const i32 idx = PipeAllocForOwner({process});
         ASSERT_TRUE(idx >= 0);
-        owner2.push_back(static_cast<u32>(idx));
+        user.push_back(static_cast<u32>(idx));
     }
     // User owners are blocked from consuming the kernel reserve.
-    EXPECT_EQ(PipeAllocForOwner(200), -1);
-    EXPECT_EQ(PipeAllocForOwner(300), -1);
+    EXPECT_EQ(PipeAllocForOwner({300}), -1);
 
-    // Kernel (owner_id == 0) can still claim the reserved slots.
+    // The kernel (process 0) can still claim the reserved slots.
     std::vector<u32> kernel_slots;
     for (u32 i = 0; i < kPipePoolKernelReserve; ++i)
     {
-        const i32 idx = PipeAllocForOwner(0);
+        const i32 idx = PipeAllocForOwner({0});
         ASSERT_TRUE(idx >= 0);
         kernel_slots.push_back(static_cast<u32>(idx));
     }
     EXPECT_EQ(PipePoolHostLiveCount(), kPipePoolCap);
-    EXPECT_EQ(PipeAllocForOwner(0), -1);
+    EXPECT_EQ(PipeAllocForOwner({0}), -1);
 
-    for (u32 s : owner1)
-    {
-        PipeReleaseRead(s);
-        PipeReleaseWrite(s);
-    }
-    for (u32 s : owner2)
+    for (u32 s : user)
     {
         PipeReleaseRead(s);
         PipeReleaseWrite(s);
@@ -649,7 +641,7 @@ void TestH5NamedPipeConcurrentStress()
                 const u64 owner_id = 1000u + t;
                 for (u32 iter = 0; iter < 50; ++iter)
                 {
-                    const i32 pool = PipeAllocForOwner(owner_id);
+                    const i32 pool = PipeAllocForOwner({owner_id});
                     if (pool < 0)
                         continue;
                     u32 gen = 0;

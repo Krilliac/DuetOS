@@ -58,11 +58,16 @@ namespace duetos::ipc
 {
 
 inline constexpr u32 kPipeBufBytes = 4096;
-inline constexpr u32 kPipePoolCap = 16;
-// Per-process ceiling and kernel reserve so no single untrusted process can
-// exhaust all 16 pipe-pool slots (which also back loopback stream sockets).
-inline constexpr u32 kPipePoolPerOwnerCap = 8;
-inline constexpr u32 kPipePoolKernelReserve = 2;
+inline constexpr u32 kPipePoolCap = 256;
+// Ceilings per process and per spawn tree (resource domain), so that neither a
+// program nor a program with its children can use up the slots, which also back
+// the loopback stream sockets (two per connection). The ring of a live pipe is
+// heap memory: at most 256 KiB for one tree.
+inline constexpr u32 kPipePoolPerOwnerCap = 32;
+inline constexpr u32 kPipePoolPerDomainCap = 64;
+inline constexpr u32 kPipePoolKernelReserve = 8;
+static_assert(kPipePoolPerOwnerCap <= kPipePoolPerDomainCap &&
+              kPipePoolPerDomainCap * 2 <= kPipePoolCap - kPipePoolKernelReserve);
 
 // Canonical negative error codes returned by pipe pool I/O operations.
 // These match the POSIX/Linux negative-errno encoding consumed directly
@@ -85,13 +90,12 @@ struct PipeOwner
 /// Claim a fresh pipe pool slot. Initialises both refcounts to 1 (one for
 /// the read end, one for the write end) so callers can hand each end off
 /// without further refcount bumps. Returns the pool index (>= 0) on success,
-/// -1 on pool exhaustion, per-owner quota exhaustion, or OOM.
+/// -1 on pool exhaustion, a full process or spawn-tree quota, or OOM.
 ///
-/// In kernel builds, `PipeAlloc()` attributes the slot to `CurrentProcess()`
-/// (0 for kernel tasks); `PipeAllocForOwner(owner_id)` allows explicit owner
-/// attribution (owner_id == 0 is kernel/unscoped and may use reserved slots).
+/// In kernel builds, `PipeAlloc()` charges `CurrentProcess()` and its resource
+/// domain (nobody for kernel tasks, which may use the reserved slots);
+/// `PipeAllocForOwner` names the owner.
 i32 PipeAlloc();
-i32 PipeAllocForOwner(u64 owner_id);
 i32 PipeAllocForOwner(const PipeOwner& owner);
 
 /// User-buffer read / write. Pin live pool entries across cancellable waits

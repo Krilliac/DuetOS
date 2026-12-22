@@ -19134,3 +19134,13 @@ Rejected:
   would depend on one of its users, and every test that links it as well.
 - An unnamed object when the kernel refuses the name (the PE32 DLL did this): a
   private lock that both programs believe they share.
+
+## 2026-12-21 - Pipes are charged to the process and to its spawn tree
+
+`PipeOwner` carries both identities; a pipe is refused when the process holds 32
+or its resource domain 64 of the 256 slots.
+
+Rejected: a cap per process only (a program with one child took every user slot
+of the old 16) and one integer mixed from PID and domain (it can only count one
+of the two). Live counters per owner were not worth it: every path that frees a
+slot would have to keep them right, to save a short scan when a pipe is made.
