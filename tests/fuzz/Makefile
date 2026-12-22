@@ -584,7 +584,8 @@ $(BIN)/fuzz_acpi: fuzz_acpi.cpp $(BIN)/libduetos_acpi_fuzz.a | $(BIN)
 # fuzzes the real integrated C++ orchestration + Rust walker path; a
 # Rust-side bounds/overflow aborts as a libFuzzer crash. Compiled
 # with -DDUETOS_FIX_JOURNAL_OFF so the FIX_NOTE_GAP markers no-op
-# (no fix-journal sink to link).
+# (no fix-journal sink to link). aml_eval.cpp, the evaluator, is linked
+# too: the harness asks every Device for its _HID, _CID and _CRS.
 AML_RUST := $(KERNEL)/acpi/aml_rust
 
 $(BIN)/libduetos_aml.rlib: $(AML_RUST)/src/lib.rs | $(BIN)
@@ -596,7 +597,7 @@ $(BIN)/libduetos_aml_fuzz.a: host_shim/aml_fuzz_shim.rs \
 	$(RUSTC) --edition $(RUST_EDITION) -C panic=abort --crate-type staticlib \
 		--extern duetos_aml=$(BIN)/libduetos_aml.rlib $< -o $@
 
-$(BIN)/fuzz_aml: fuzz_aml.cpp $(KERNEL)/acpi/aml.cpp \
+$(BIN)/fuzz_aml: fuzz_aml.cpp $(KERNEL)/acpi/aml.cpp $(KERNEL)/acpi/aml_eval.cpp \
 		$(BIN)/libduetos_aml_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -DDUETOS_FIX_JOURNAL_OFF $^ -o $@
 

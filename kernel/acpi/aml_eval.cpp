@@ -636,7 +636,17 @@ constexpr u64 kStackBudget = 256u * 1024u;
 
 #if defined(DUETOS_HOST_TEST)
 constinit u64 g_host_stack_floor = 0;
+constinit u32 g_host_max_steps = kMaxSteps;
 #endif
+
+u32 MaxSteps()
+{
+#if defined(DUETOS_HOST_TEST)
+    return g_host_max_steps;
+#else
+    return kMaxSteps;
+#endif
+}
 
 // Lowest frame address at which the evaluation starting here may still recurse.
 u64 StackFloor()
@@ -671,7 +681,7 @@ struct Arena
     // Asked before every term and statement.
     bool Proceed()
     {
-        if (++steps > kMaxSteps || web::CurrentStackFrameAddr() < stack_floor)
+        if (++steps > MaxSteps() || web::CurrentStackFrameAddr() < stack_floor)
             refused = true;
         return !refused;
     }
@@ -2133,6 +2143,18 @@ void AmlRegionSelfTest()
 void AmlSetHostStackFloor(u64 lowest_frame)
 {
     g_host_stack_floor = lowest_frame;
+}
+
+void AmlSetHostMaxSteps(u32 steps)
+{
+    g_host_max_steps = steps;
+}
+
+void AmlResetHostNameStores()
+{
+    NameOverlayGuard g;
+    for (NameOverlaySlot& slot : g_name_overlay)
+        slot.used = false;
 }
 
 void AmlSetHostMmioHooks(AmlHostMapPageFn map_fn, AmlHostRemapPageFn remap_fn, void* ctx)

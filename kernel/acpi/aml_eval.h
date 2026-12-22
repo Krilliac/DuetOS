@@ -167,6 +167,11 @@ struct AmlHostMmioCacheStats
 // The lowest frame address at which an evaluation may still recurse, in place
 // of the one taken from the kernel stack arena. 0 = the evaluator's own rule.
 void AmlSetHostStackFloor(u64 lowest_frame);
+// Terms one evaluation may run, in place of the kernel's million: a sanitizer
+// build needs seconds for that many.
+void AmlSetHostMaxSteps(u32 steps);
+// Forget every value stored to a Name, as after a boot.
+void AmlResetHostNameStores();
 void AmlSetHostMmioHooks(AmlHostMapPageFn map_fn, AmlHostRemapPageFn remap_fn, void* ctx);
 void AmlSetHostRegionExprHook(AmlHostRegionExprFn fn, void* ctx);
 void AmlResetHostMmioCache();

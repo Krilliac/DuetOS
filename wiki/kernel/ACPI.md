@@ -195,13 +195,32 @@ EC region read — that is the job of the AML method interpreter
 
 The interpreter is hardened against malformed firmware tables (a crafted
 DSDT/SSDT delivered via modified firmware or a hostile VM): `EvalTermArg`
-carries a recursion-depth guard (in addition to the existing per-method
-`InvokeMethod` cap) so deeply nested operand expressions can't overflow the
-kernel stack (ML-04, CWE-674), and `Package` element slots are reserved
+carries a recursion-depth guard so deeply nested operand expressions can't
+overflow the kernel stack (ML-04, CWE-674), and `Package` element slots are reserved
 contiguously before evaluation so a nested-`Package` element no longer
 mis-resolves into a neighbour's arena slot (ML-08, CWE-682). Both are
 covered by the `[acpi/aml-eval]` boot self-test (incl. a nested-package
 case). (Security audit, 2026-06-07.)
+
+An object can also lead back to itself: `Name (_HID, _HID)`, two names that
+name each other, a method that calls itself, a package that holds itself, a
+computed region whose offset is one of its own fields. The limits that end
+this belong to the whole evaluation (`Arena` in `aml_eval.cpp`):
+
+| Limit | Value |
+|---|---|
+| A Name that is needed for its own value | refused at once |
+| Objects evaluated at the same time (methods, names, region expressions) | 13 |
+| Stack left free on a task's 128 KiB stack | 24 KiB |
+| Stack used on the boot stack, below the start of the evaluation | 256 KiB |
+| Terms and statements run | 1,000,000 |
+
+Hitting one fails the whole evaluation: no partial value comes out, also when
+the object sat inside a `Package`. An `Alias` is never followed. Measured in
+the debug kernel, which has the largest frames, with an SSDT of such objects:
+13 nested methods take 101 KiB, so on a task's stack it is the stack limit
+that ends them, with 22 KiB still free. Covered by
+`tests/host/test_aml_eval_recursion.cpp` and `tests/fuzz/fuzz_aml`.
 
 ## Rust Decoders
 

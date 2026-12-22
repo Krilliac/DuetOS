@@ -25,11 +25,23 @@
 // Rust walker aborts as a libFuzzer crash (panic=abort staticlib
 // shim), while ASan/UBSan guard the C++ orchestration + the offset
 // slicers (PkgLength / field-width math in AmlMethodBody etc.).
+//
+// Then every Device is asked for its _HID, _CID and _CRS, as the EC and
+// PCI bring-up do at boot. That runs the evaluator (aml_eval.cpp) over the
+// same bytes: names, methods, fields and computed regions. An object that
+// leads back to itself must be refused; a stack overflow is a crash and a
+// loop without end is a timeout. SystemMemory regions land in one page here,
+// port and EC regions have no backend.
 
 #include "acpi/aml.h"
+#include "acpi/aml_eval.h"
+#include "mm/page.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
 
 // The panic=abort Rust staticlib references the unwinder personality
 // routine; it is never called under panic=abort, but the symbol must
@@ -41,7 +53,16 @@ namespace
 {
 const duetos::u8* g_table = nullptr;
 duetos::u32 g_table_len = 0;
+alignas(4096) duetos::u8 g_page[4096] = {};
 } // namespace
+
+namespace duetos::mm
+{
+void* PhysToVirt(PhysAddr)
+{
+    return g_page;
+}
+} // namespace duetos::mm
 
 // --- ACPI table accessors the AML walker links against ----------
 //
@@ -115,6 +136,28 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         const u8* nval = nullptr;
         u32 nval_len = 0;
         (void)AmlNameValue(e, &nval, &nval_len);
+    }
+    AmlSetHostMaxSteps(20'000);
+    AmlSetHostMmioHooks([](void*, duetos::u64) -> void* { return g_page; }, nullptr, nullptr);
+    AmlSetHostRegionExprHook([](void*, const AmlRegionInfo* ri, const u8** bytes, u32* len)
+                             { return AmlRegionExprBytes(ri, bytes, len); }, nullptr);
+    AmlResetHostNameStores();
+    AmlResetHostMmioCache();
+    std::memset(g_page, 0, sizeof(g_page));
+    for (u32 i = 0, left = 32; i < n && left != 0; ++i)
+    {
+        const AmlNamespaceEntry* e = AmlNamespaceEntryAt(i);
+        if (e == nullptr || e->kind != AmlObjectKind::Device)
+            continue;
+        --left;
+        for (const char* leaf : {"_HID", "_CID", "_CRS"})
+        {
+            char path[sizeof(e->path) + 8];
+            std::snprintf(path, sizeof(path), "%s.%s", e->path, leaf);
+            AmlValue v;
+            (void)AmlEvaluate(path, nullptr, 0, &v);
+            (void)AmlPackageAnyElement(path, [](const AmlValue&) { return false; });
+        }
     }
     (void)AmlRegionCount();
     (void)AmlFieldCount();

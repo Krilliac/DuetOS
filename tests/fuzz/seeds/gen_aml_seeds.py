@@ -132,6 +132,36 @@ def main() -> None:
     rich = scope(bytes([0x5C]) + nameseg("_SB"), inner) + s5_package()
     seeds["rich_tree.bin"] = build(rich)
 
+    # Objects the evaluator is asked for: names and methods that need
+    # themselves, and a computed region whose offset is its own field.
+    def hid(body: bytes) -> bytes:
+        return bytes([0x08]) + nameseg("_HID") + body
+
+    def sb(body: bytes) -> bytes:
+        return scope(bytes([0x5C]) + nameseg("_SB"), body)
+
+    def path(dev: str) -> bytes:  # \\_SB_.<dev>._HID
+        return bytes([0x5C, 0x2F, 0x03]) + nameseg("_SB") + nameseg(dev) + nameseg("_HID")
+
+    seeds["hid_int.bin"] = build(sb(device("PCI0", hid(bytes([0x0C, 0x41, 0xD0, 0x0A, 0x03])))))
+    seeds["hid_self.bin"] = build(sb(device("PCI0", hid(nameseg("_HID")))))
+    seeds["hid_pair.bin"] = build(sb(device("DEVA", hid(path("DEVB"))) + device("DEVB", hid(path("DEVA")))))
+    seeds["hid_package.bin"] = build(sb(device("PCI0", hid(bytes([0x12]) + pkg(bytes([0x02]) + nameseg("_HID") * 2)))))
+    seeds["hid_method.bin"] = build(
+        sb(device("PCI0", method("_HID", 0, bytes([0xA4, 0x72]) + nameseg("_HID") * 2 + bytes([0x00]))))
+    )
+    seeds["hid_while.bin"] = build(
+        sb(device("PCI0", method("_HID", 0, bytes([0xA2]) + pkg(bytes([0x01, 0xA2]) + pkg(bytes([0x01, 0x75, 0x60]))))))
+    )
+    region = bytes([0x5B, 0x80]) + nameseg("REGN") + bytes([0x00]) + nameseg("FLDN") + bytes([0x0A, 0x04])
+    seeds["crs_region.bin"] = build(
+        sb(
+            device("PCI0", method("_CRS", 0, bytes([0xA4]) + nameseg("FLDN")))
+            + region
+            + field("REGN", 0x01, nameseg("FLDN") + bytes([0x08]))
+        )
+    )
+
     for name, data in seeds.items():
         open(os.path.join(out, name), "wb").write(data)
     print(f"seeded {out}: {len(os.listdir(out))} files")
