@@ -95,19 +95,27 @@ class DesktopInputWiring(unittest.TestCase):
         self.assertNotIn("Ps2MouseReadPacket", reader)
         acquire = reader.index("AcquireArbitratedPacket(")
         bind = reader.index("DesktopInputLine input_line(")
-        deliver = reader.index("line_arbiter.desktop.Deliver(p.source, p.buttons);")
-        edge = reader.index("const bool release_edge = !left_down && prev_left;")
+        deliver = reader.index("line_arbiter.desktop.Deliver(p.source, buttons_eff);")
+        # The one place that finds the button edges, for every surface.
+        edge = reader.index("pointer.Step(duetos::drivers::video::OverlaySurfaceAt(cx, cy), left_down, right_down);")
         self.assertLess(acquire, bind)
         self.assertLess(bind, deliver)
         self.assertLess(deliver, edge)
+        # Asked before the packet is recorded: a button that was down already is no press of an app.
+        self.assertLess(reader.index("const u8 apps_buttons = line_arbiter.AppsButtons(buttons_eff);"), deliver)
+        self.assertEqual(reader.count("duetos::u8 app_mask = apps_buttons;"), 1)
         # The display-mode skip drops the packet waiting behind a cancel packet too.
-        tty = reader[reader.index("DisplayMode::Tty") : deliver]
+        tty = reader[reader.index("DisplayMode::Tty") : edge]
         self.assertRegex(tty, r"if\s*\(cancel_packet\)\s*line_deferred\.valid\s*=\s*false;\s*continue;")
         # The widget table and the app handlers are fed only inside route_to_apps.
         lam = reader[reader.index("auto route_to_apps = [&]") :]
         lam = lam[: lam.index("\n        };\n")]
         outside = reader.replace(lam, "")
-        self.assertEqual(lam.count("MouseInput(cx, cy, raw_mask);"), 18)
+        # Each app with its window, and only the one on top is told where the pointer is.
+        rows = re.findall(r"\{&(duetos::apps::\w+::\w+)Window,\s*&(duetos::apps::\w+::\w+)MouseInput\}", lam)
+        self.assertEqual(len(rows), 18)
+        self.assertTrue(all(window == mouse for window, mouse in rows), rows)
+        self.assertEqual(lam.count("app.mouse_input(on_top ? cx : ~0u, on_top ? cy : ~0u, raw_mask);"), 1)
         self.assertEqual(lam.count("WidgetRouteMouse(cx, cy, eff_mask)"), 1)
         # (DbgMouseInput(cx, cy, true) is a press-edge call with no held state.)
         self.assertFalse("MouseInput(cx, cy, p.buttons" in outside, "an app handler is fed outside route_to_apps")
@@ -122,9 +130,8 @@ class DesktopInputWiring(unittest.TestCase):
         )
         self.assertRegex(
             outside,
-            r"if\s*\(!apps_served\s*&&\s*!line_arbiter\.apps\.NeedsCancel\(p\.source\)\)\s*\{\s*"
-            r"route_to_apps\(apps_buttons, effective_buttons\(apps_buttons\)\);\s*"
-            r"line_arbiter\.apps\.Deliver\(p\.source, apps_buttons\);",
+            r"if\s*\([^{}]*!apps_served\s*&&\s*!line_arbiter\.apps\.NeedsCancel\(p\.source\)\)\s*\{[^{}]*"
+            r"route_to_apps\(app_mask, app_mask\);\s*line_arbiter\.apps\.Deliver\(p\.source, app_mask\);",
         )
         # The cancel is delivered after the gate branch returned.
         gate = outside.index("duetos::core::LoginFocusUsername();")
@@ -212,7 +219,7 @@ class DesktopInputWiring(unittest.TestCase):
         calls = set(re.findall(r"duetos::core::(Login\w+)\(", reader))
         self.assertEqual(
             calls,
-            {"LoginIsActive", "LoginCurrentMode", "LoginHitTestSignInButton", "LoginFeedKey",
+            {"LoginIsActive", "LoginHitTestSignInButton", "LoginFeedKey",
              "LoginHitTestPasswordField", "LoginFocusPassword", "LoginHitTestUsernameField", "LoginFocusUsername"},
         )
 
@@ -528,9 +535,15 @@ class DesktopInputWiring(unittest.TestCase):
             inject_mouse.index("pk.source = input::InputSource::Remote;"),
             inject_mouse.index("input::MouseInjectPacket(pk);"),
         )
-        # The broker's wake is the no-op sentinel, not a key.
+        # The broker's wake is the no-op sentinel, not a key. Its prompt, ended by the login gate, hands the event it
+        # read back (KeyboardUnreadEvent, above).
         broker = (ROOT / "kernel" / "security" / "broker.cpp").read_text(encoding="utf-8")
         self.assertEqual(broker.count("KeyboardInjectEvent("), 1)
+        self.assertRegex(
+            broker,
+            r"bool PromptYieldsToGate\(const duetos::drivers::input::KeyEvent& ev,[^)]*\)\s*\{[^{}]*"
+            r"duetos::drivers::input::KeyboardUnreadEvent\(ev\);",
+        )
         self.assertRegex(
             broker,
             r"wake\.code = duetos::drivers::input::kKeyNone;\s*wake\.is_release = false;\s*"

@@ -52,7 +52,7 @@ class RunStressTimeout(unittest.TestCase):
             (root / "tools/qemu").mkdir(parents=True)
             shutil.copy(SCRIPT, root / "tools/qemu/run-stress.sh")
             fake_run = root / "tools/qemu/run.sh"
-            fake_run.write_text('#!/bin/sh\necho "limit=${DUETOS_TIMEOUT}"\necho "[stress] done"\n', newline="\n")
+            fake_run.write_text('#!/bin/sh\necho "limit=${DUETOS_TIMEOUT}"\necho "[sched-bench] done"\necho "[stress] done"\n', newline="\n")
             fake_run.chmod(0o755)
             fake_bin = root / "bin"
             fake_bin.mkdir()

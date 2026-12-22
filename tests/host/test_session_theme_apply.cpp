@@ -465,7 +465,7 @@ void ExpectPublished(v::ThemeId id)
     EXPECT_EQ(g_pub.button_fill, t.taskbar_tab_inactive);
     EXPECT_EQ(g_pub.button_border, t.window_border);
     EXPECT_EQ(g_pub.window_border, t.window_border);
-    EXPECT_EQ(g_pub.console_bg, t.console_bg);
+    EXPECT_EQ(g_pub.console_bg, g_tty ? 0u : t.console_bg); // text mode stays black
     EXPECT_EQ(g_pub.cursor_desktop, t.desktop_bg);
 }
 

@@ -5459,7 +5459,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     {
         duetos::drivers::video::SetDisplayMode(duetos::drivers::video::DisplayMode::Tty);
         duetos::drivers::video::ConsoleSetOrigin(16, 16);
-        duetos::drivers::video::ConsoleSetColours(theme0.console_fg, 0x00000000);
+        duetos::drivers::video::ConsoleSetColours(duetos::drivers::video::TextModeInk(theme0.console_fg), 0x00000000);
         duetos::drivers::video::DesktopCompose(0x00000000, nullptr);
         duetos::diag::BootMarkFirstCompose();
     }

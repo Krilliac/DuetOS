@@ -197,6 +197,11 @@ def main() -> int:
         need("RenderFps" not in src, f"{rel}: samples the present rate")
         need(re.search(r'"[^"\n]*\bFPS\b[^"\n]*"', src) is None, f"{rel}: draws an FPS label")
     need('"MEM"' in taskbar and "MemoryUsedPercent(" in taskbar, "taskbar.cpp: the stats pill shows no memory figure")
+    # A heap figure is a walk of every free chunk under the heap lock: once a
+    # second in UiTickerTask, never in a repaint (up to 100 a second).
+    for path in sorted((ROOT / "kernel/drivers/video").glob("*.cpp")):
+        rel = path.relative_to(ROOT).as_posix()
+        need(re.search(r"\b(?:SystemMemory|KernelHeap)StatsRead\(", code(rel)) is None, f"{rel}: walks the kernel heap while painting")
     need("FormatUptime(" in gadgets, "desktop_gadgets.cpp: the Kernel gadget shows no uptime")
 
     # --- 5. wallpaper hex band -------------------------------------------
@@ -207,24 +212,31 @@ def main() -> int:
     widget = code("kernel/drivers/video/widget.cpp")
     shell_display = code("kernel/shell/shell_display.cpp")
 
-    # One predicate answers "is a shell overlay up?", and it knows both
-    # start menus. The readers that must stand down under an overlay ask
-    # it instead of naming overlays one by one (the Duet start menu was
-    # missing from two such lists: tooltips painted over it, and pointer
-    # motion reached the PE window hidden under it).
-    overlay = function_body(widget, "bool ShellOverlayIsOpen(")
-    need(overlay is not None, "widget.cpp: no ShellOverlayIsOpen()")
-    for probe in ("MenuIsOpen()", "QuickLauncherIsOpen()", "AltTabHudIsOpen()", "DuetStartMenuIsOpen()", "AeroStartMenuIsOpen()"):
-        need(probe in (overlay or ""), f"widget.cpp: ShellOverlayIsOpen does not ask {probe}")
-    for sig in ("void WidgetTooltipTrack(", "void WidgetTooltipRender("):
-        need("ShellOverlayIsOpen()" in (function_body(widget, sig) or ""), f"widget.cpp: {sig[5:-1]} does not stand down under a shell overlay")
-    pe_guard = re.search(r"if \(([^{};]*)\)\s*\{\s*const auto captured = duetos::drivers::video::WindowGetCapture\(\);", boot)
-    need(pe_guard is not None, "boot_tasks.cpp: the PE mouse-routing guard was not found (check ran on nothing)")
-    if pe_guard is not None:
-        need(
-            "!duetos::drivers::video::ShellOverlayIsOpen()" in pe_guard.group(1),
-            "boot_tasks.cpp: pointer motion still reaches a PE window under an open shell overlay",
+    # One function answers "what is topmost here", from one list that has both
+    # start menus (the Duet one was missing from two hand-kept lists:
+    # tooltips painted over it, and pointer motion reached the PE window
+    # hidden under it). Behaviour: tests/host/test_overlay_input_order.cpp;
+    # completeness of the list: test-overlay-paint-order-contract.py.
+    for sig in ("bool WidgetTooltipTrack(", "void WidgetTooltipRender("):
+        need("OverlaySurfaceAt(" in (function_body(widget, sig) or ""), f"widget.cpp: {sig[5:-1]} does not ask what is topmost there")
+    need(
+        "pointer.Step(duetos::drivers::video::OverlaySurfaceAt(cx, cy), left_down, right_down);" in boot,
+        "boot_tasks.cpp: the mouse reader does not decide who gets the packet (check ran on nothing)",
+    )
+    need(
+        "const bool moves_reach_below = pointer.BelowSeesMoves();" in boot
+        and re.search(
+            r"if \(moves_reach_below \|\| wheel_reaches_below\)\s*\{\s*const auto captured = duetos::drivers::video::WindowGetCapture\(\);",
+            boot,
         )
+        is not None,
+        "boot_tasks.cpp: pointer motion still reaches a PE window under an open shell overlay",
+    )
+    need(
+        re.search(r"if \(\(moves_reach_below \|\| line_arbiter\.apps\.Held\(\)\)[^{}]*\)\s*\{[^{}]*route_to_apps\(app_mask, app_mask\);", boot)
+        is not None,
+        "boot_tasks.cpp: a native app still gets the pointer under an open shell overlay",
+    )
 
     # The search field promises only what the catalog finds. It may say
     # "files" exactly when the menu reads the main drive's name index.
@@ -264,6 +276,8 @@ def main() -> int:
         ("start-menu", "DuetStartMenuResetForLogout"),
         ("quick-launcher", "QuickLauncherResetForLogout"),
         ("aero-start", "AeroStartMenuResetForLogout"),
+        ("dialog", "DialogCancelForSessionChange"),
+        ("console", "ConsoleResetForLogout"),
     ):
         need(
             table is not None and f'"{row}"' in table.group(1) and hook in table.group(1),
@@ -278,6 +292,18 @@ def main() -> int:
     need(
         "CloseOverlaysForQuickLauncher();" in gate_close and "QuickLauncherClose();" in gate_close,
         "boot_tasks.cpp: ShellOverlaysCloseForGate does not close every overlay",
+    )
+    # The modal dialog and the drop-down console are overlays too: an input
+    # box one user filled in must not wait for the next user's Enter.
+    # Behaviour: tests/host/test_overlay_input_order.cpp.
+    need(
+        "DialogCancelForSessionChange();" in gate_close,
+        "boot_tasks.cpp: ShellOverlaysCloseForGate leaves an open dialog behind the gate",
+    )
+    need(
+        "QuakeShellClose();" in (function_body(boot, "bool CloseFlyoutsExceptLocked(") or "")
+        and "CloseFlyoutsExceptLocked(OverlaySurface::Desktop)" in (function_body(boot, "void CloseOverlaysForQuickLauncher(") or ""),
+        "boot_tasks.cpp: the overlay closer leaves the drop-down console open",
     )
 
     # File names: the 1 Hz ticker walks the main drive off the compositor
@@ -297,14 +323,11 @@ def main() -> int:
     aero_open = case_body(boot, "case AeroStartActionKind::OpenPath:")
     need("NotifyShow(" not in aero_open, "boot_tasks.cpp: the Aero start menu toasts a path whatever Files did with it")
 
-    # The Aero snap grid stands down under any shell overlay.
+    # The Aero snap grid pops only where the title bar itself is topmost.
     snap = re.search(r"snap_grid_hover_enabled\s*&&([^{};]*)\)\s*\{", boot)
     need(snap is not None, "boot_tasks.cpp: the snap-grid hover guard was not found (check ran on nothing)")
     if snap is not None:
-        need(
-            "!duetos::drivers::video::ShellOverlayIsOpen()" in snap.group(1),
-            "boot_tasks.cpp: the snap grid can pop under an open start menu",
-        )
+        need("on <= OverlaySurface::SnapGrid" in snap.group(1), "boot_tasks.cpp: the snap grid can pop under an open start menu")
 
     # The dock's CPU figure is formatted like the memory one ("7%", not
     # "07%"; the hand-rolled two digits also broke at 100).

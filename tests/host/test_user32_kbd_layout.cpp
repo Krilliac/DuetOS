@@ -95,7 +95,10 @@ void TestHklMapping()
     EXPECT_EQ(user32_kl_layout_for_hkl(0x08090809u), USER32_KL_UK);
     EXPECT_EQ(user32_kl_layout_for_hkl(0x04070407u), USER32_KL_DE);
     EXPECT_EQ(user32_kl_layout_for_hkl(0x040C040Cu), USER32_KL_FR);
+    // es-ES is the kernel's layout 6 (keymaps.h KeyboardLayout::ES, KLID 0000040A).
+    EXPECT_EQ(USER32_KL_ES, 6);
     EXPECT_EQ(user32_kl_layout_for_hkl(0x040A040Au), USER32_KL_ES);
+    EXPECT_EQ(user32_kl_layout_for_hkl(0x0000040Au), USER32_KL_ES);
     EXPECT_EQ(user32_kl_layout_for_hkl(0x0C0A0C0Au), USER32_KL_ES); // es-ES, modern sort
     EXPECT_EQ(user32_kl_layout_for_hkl(0xF0020409u), USER32_KL_DVORAK);
     EXPECT_EQ(user32_kl_layout_for_hkl(0x00010409u), USER32_KL_DVORAK);

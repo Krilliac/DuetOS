@@ -1057,14 +1057,52 @@ bool UiGetCachedImeOverlay(ImeOverlayState* out)
     return out->visible;
 }
 
+namespace
+{
+
+// Where the last compose painted the candidate box and the caption strip;
+// w == 0 while they are not up. Under g_live_hooks_lock.
+struct PaintedBox
+{
+    u32 x = 0u;
+    u32 y = 0u;
+    u32 w = 0u;
+    u32 h = 0u;
+};
+PaintedBox g_ime_overlay_box{};
+PaintedBox g_caption_box{};
+
+void SetPaintedBox(PaintedBox& slot, const PaintedBox& box)
+{
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    slot = box;
+}
+
+bool PaintedBoxContains(const PaintedBox& slot, u32 x, u32 y)
+{
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    return x >= slot.x && x - slot.x < slot.w && y >= slot.y && y - slot.y < slot.h;
+}
+
+} // namespace
+
+bool UiImeOverlayContains(u32 x, u32 y)
+{
+    return PaintedBoxContains(g_ime_overlay_box, x, y);
+}
+
+bool UiNarrationCaptionContains(u32 x, u32 y)
+{
+    return PaintedBoxContains(g_caption_box, x, y);
+}
+
 bool UiRenderCachedImeOverlay(u32 fb_w, u32 fb_h)
 {
     ImeOverlayState snap{};
-    if (!UiGetCachedImeOverlay(&snap))
-    {
-        return false;
-    }
-    return UiRenderImeCandidateOverlay(fb_w, fb_h, snap);
+    const bool cached = UiGetCachedImeOverlay(&snap);
+    const ImeOverlayRect r = cached ? ComputeImeOverlayRect(fb_w, fb_h, snap) : ImeOverlayRect{};
+    SetPaintedBox(g_ime_overlay_box, r.valid ? PaintedBox{r.x, r.y, r.w, r.h} : PaintedBox{});
+    return cached && UiRenderImeCandidateOverlay(fb_w, fb_h, snap);
 }
 
 u32 UiDrainNarrationsToCue(bool emit_audio_cue)
@@ -1187,6 +1225,7 @@ u32 UiNarrationCaptionFitBytes(const char* text, u32 max_cells) noexcept
 
 bool UiRenderNarrationCaption(u32 fb_w, u32 fb_h, u32 bottom_reserve)
 {
+    SetPaintedBox(g_caption_box, {});
     char text[accessibility::kUtteranceTextCap] = {};
     u32 seq = 0u;
     const bool live = UiGetNarrationCaption(text, accessibility::kUtteranceTextCap, &seq);
@@ -1206,6 +1245,7 @@ bool UiRenderNarrationCaption(u32 fb_w, u32 fb_h, u32 bottom_reserve)
     {
         return false;
     }
+    SetPaintedBox(g_caption_box, {r.x, r.y, r.w, r.h});
     // Cut the text to the cells that fit, on a code-point boundary.
     text[UiNarrationCaptionFitBytes(text, r.cells)] = '\0';
 #if !defined(DUETOS_HOST_TEST)

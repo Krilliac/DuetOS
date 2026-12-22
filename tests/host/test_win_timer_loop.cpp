@@ -13,6 +13,7 @@
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/gui_message_queue.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/quake_shell.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/ui_cadence.h"
@@ -195,9 +196,9 @@ const char* TaskbarHoverTooltipText(u32, u32)
 {
     return nullptr;
 }
-bool ShellOverlayIsOpen()
+OverlaySurface OverlaySurfaceAt(u32, u32)
 {
-    return false;
+    return OverlaySurface::Desktop;
 }
 
 static Theme g_theme{};

@@ -143,16 +143,100 @@ paint order is:
 12. Quake shell
 13. Notifications
 14. Magnifier
-15. On-screen keyboard
+15. On-screen keyboard (while a modal dialog is up: between the dialog's dim layer and its box)
 16. Drag-drop preview
 17. Tooltips
 18. Modal dialog
-19. Caret and caption overlays
+19. Caption overlays
 20. Cursor
+
+The text caret is painted right after the windows, before item 9: a program
+chooses its place and size, so nothing of the shell may be under it.
 
 The order is **fixed**: changing it requires a corresponding update
 to every documented hit-test assumption. The compositor flushes the
 union of every damage rect at the end of the pass.
+
+### Input follows the paint order
+
+What is painted last at a point is what the user sees there, so it gets the
+press, the release, the wheel, the hover and the pointer's shape, and nothing
+under it does. `kernel/drivers/video/overlay_surfaces.h` lists every surface
+painted over the windows, lowest first; `overlay_order.h` makes from it:
+
+- `OverlaySurfaceAt(x, y)`: the topmost surface at a point.
+- `OverlayKeyboardOwner()`: the topmost surface that is up and takes keys.
+- `OverlayCursorFor(surface, &x, &y)`: the pointer as far as a surface may
+  paint a hover state for it.
+
+The rows, top row first:
+
+| Surface | Shell | Has the pointer | Takes keys |
+|---|---|---|---|
+| Sign-in gate, guard prompt, Secure Attention, elevation prompt, text mode | all | whole screen; the desktop is not repainted | yes |
+| Caption strip, IME box | all | its box | no |
+| Modal dialog | all | whole screen, except a key of the on-screen keyboard that the box does not cover | yes |
+| Drag-and-drop, keyboard Move / Size | all | whole screen: the next left press ends it | yes |
+| On-screen keyboard | all | its panel | no: it types into whatever does |
+| Toast | all | its box; a press takes it down | no |
+| Quake shell | all | its panel | yes |
+| Tray flyout or Control Center, volume, network panel, calendar | all (Control Center: Aero) | its panel | yes (not the network hover preview) |
+| Quick Launcher, Alt+Tab HUD, popup menu | all | whole screen while open: a press beside it dismisses it | yes |
+| Duet start menu | all but Aero | whole screen while open | yes |
+| Aero start menu, top strip drop-down | Aero | whole screen while open | yes |
+| Window preview card | Aero | its card | no |
+| Taskbar, top strip (Aero) | all | its bar | no |
+| Snap grid | all | its popover | no |
+| Desktop: windows, icons, widgets | all | the rest | yes |
+
+Marks nobody can press (tooltip, magnifier, drag preview, text caret) are the
+"glass" list of the same file.
+
+A surface is up only while it is painted: a predicate that says "open" while
+the painter leaves the surface out blocks the screen with nothing to see. A
+theme without a top strip therefore has no open drop-down.
+
+Every place that takes input asks that list:
+
+| Input | Where | Rule |
+|---|---|---|
+| Left and right press, release | `MouseReaderTask`: `OverlayPointer::Step`, before any early return | The press belongs to the surface it landed on until that button comes up. The buttons are independent. A window that got the press gets the release, also over an overlay or the dock |
+| A whole-screen surface | `if (OverlayTakesScreen(on))`, the one early return for all of them | Only the sign-in gate acts on the press; a window drag in progress ends; an on-screen key held before is let go; a tooltip or lit desktop icon goes out |
+| Move, hover | `pointer.BelowSeesMoves()`; painters: `OverlayCursorFor` | Windows and apps see moves only while the desktop is topmost, or while they hold the button |
+| Native apps | `route_to_apps` | Every app sees every packet, but only the one whose window is on top is told where the pointer is (the others get a point outside every rectangle). While a button is held that is the window the press landed on. An app needs no check of its own |
+| Wheel | `on` | To the topmost surface, never part of a held gesture |
+| Pointer shape, tooltip | `on`; `WidgetTooltipTrack` | A window's shapes only where the desktop is topmost; a tooltip only for a control that is |
+| Window drag, resize, scrollbar | begin only on a press of the desktop layer | End with that button's release, wherever it is |
+| Press beside a flyout | `CloseFlyoutsExceptLocked(on)` | Either button closes it, and still does what it does where it landed |
+| Keys | `KbdReaderTask`: `OverlayKeyboardOwner()` after the sign-in gate | The owner's block; what it does not use is dropped, except the shell's own chords. A Win or Ctrl+Alt chord nobody has is dropped too while an overlay has the keys. Esc closes a flyout. A dialog lets only Ctrl+Alt+O (on-screen keyboard) and Ctrl+Alt+K (lock) through |
+| Key releases | `WindowHeldKeys` (`window_held_keys.h`) | `WM_KEYUP` / `WM_SYSKEYUP` go to the window that got that key's press, once: when the key comes up, or as soon as anything else takes the keyboard. A program hears nothing of a key it did not get |
+| Text mode | `KbdReaderTask`, same owner | Keys go to the shell that has the console (the user's, else the kernel's), Ctrl+C included, never to the hidden active window. Of the chords only those whose effect shows there go on: Ctrl+Alt+T (leave), K (lock), F1 / F2 (which console), F5 / F6 (brightness), P (picture), Y and 1-9 (theme), Ctrl+Shift+N. F1 prints its text and raises no Help window. Win chords and the rest are dropped. Text mode shows the console also when the desktop hides it: `console hide` typed there changes only what the desktop does. It stays light text on black through a theme change |
+| Text mode, locked or logged out | `GateModeForDisplay` | The graphical gate, which covers the console ([Auth and Login](../security/Auth-and-Login.md)). It takes the keyboard only: text mode has no pointer |
+| Ctrl+Alt+Del, Ctrl+Shift+Esc | keyboard reader, before all of it | Never blocked by an overlay |
+| `TrackPopupMenu` | `OverlayAllowsProgramPopup` | Refused (returns 0) while the user has anything of the shell's open |
+
+One of the shell's panels is open at a time: every opener goes through
+`CloseOverlaysForQuickLauncher`.
+
+A new surface is one row in `overlay_surfaces.h`.
+`tests/host/test_overlay_input_order.cpp` runs every row times every input
+through the readers' own code and does not compile while a row has no
+expectations; `tools/test/test-overlay-paint-order-contract.py` fails when
+`DesktopCompose` paints something the file does not name, or in another order.
+
+Known limits:
+
+- An app's own hover highlight stays lit when the pointer moves from its
+  window onto an overlay: the app is not told that the pointer left.
+- Toasts, menus and flyouts are not placed clear of the on-screen keyboard.
+  What opens under it cannot be pressed until it is hidden (Ctrl+Alt+O).
+- A Win32 window that holds the button when a whole-screen surface comes up
+  gets no `WM_LBUTTONUP`.
+- Text mode shows the kernel's console. While the user's shell has the keys,
+  its echo and output are on the serial line only.
+- On a layout where Shift changes a key's virtual-key code, letting go of
+  Shift before that key delays the key's `WM_KEYUP` until something else
+  takes the keyboard.
 
 ## Input Routing
 
@@ -165,20 +249,19 @@ flows:
             v
        (cursor moves)
             |
-       WindowTopmostAt(x, y)
+       OverlaySurfaceAt(x, y)
             |
-   +--------+--------+--------+--------+
-   v        v        v        v        v
- Window  Widget   Taskbar   Menu    Dialog
-                                     (modal — eats everything if shown)
+   +--------+---------+
+   v                  v
+ the surface       Desktop:
+ painted on top    WindowTopmostAt(x, y),
+ there             widgets, icons
 ```
 
-Hit-test precedence: dialog > tooltip > drag-drop preview > cursor >
-widget > taskbar > window. A click that does not hit any chrome is
-delivered to the topmost window as a client-area event.
-
-The keyboard reader offers a key first to a live modal gesture
-(`modal_input.h`), then to an open dialog, then to the active window.
+Which surface that is, and which one has the keys (`OverlayKeyboardOwner`),
+is the table in [Input follows the paint order](#input-follows-the-paint-order).
+On the desktop layer a click that does not hit any chrome is delivered to the
+topmost window as a client-area event.
 
 ## Theming
 

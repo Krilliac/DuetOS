@@ -257,6 +257,14 @@ bool NotifyNeedsCompose();
 /// later calls are no-ops; the ui-ticker composes for that.
 void NotifyRedraw();
 
+/// True when the toast on the screen covers (x, y): the box the last
+/// NotifyRedraw painted. Compositor lock held.
+bool NotifyContains(u32 x, u32 y);
+
+/// Take the live toast off the screen (a press on it). Its history row
+/// stays. Compositor lock held.
+void NotifyDismiss();
+
 /// One-shot self-test: shows + dismisses a toast through the
 /// public API and asserts state transitions match, then drives
 /// a synthetic Paint through the Pass D WidgetGroup chain
@@ -296,6 +304,14 @@ NotifyKind NotifyHistoryGetKind(u32 idx);
 /// or wait for the TTL. After this call `NotifyHistoryCount()`
 /// returns 0.
 void NotifyHistoryClear();
+
+/// Toasts the task `task_id` raises go nowhere: neither on the screen nor in
+/// the history, and what is there stays. 0 ends it. For a caller that runs
+/// another one's callback and tells the user itself: dialog.cpp, when a session
+/// change ended a dialog and its Cancel callback would speak for a user who did
+/// not cancel. Toasts of other tasks are not touched. One task at a time (the
+/// pending-dialog slot has one drainer). Any context.
+void NotifyMuteTask(u64 task_id);
 
 /// Desktop handover scrub: drop the history ring AND the live toast, and
 /// zero every text byte (NotifyHistoryClear only empties the entries).

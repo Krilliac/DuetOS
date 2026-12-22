@@ -152,12 +152,21 @@ if gui:
         fails.append("broker.cpp: DefaultPromptGui must paint through SecureScreenPaintComposed")
     swap_back = body.find("(void)SecureScreenSwapPainter(prev);")
     force = body.find("SecureScreenForceFullRepaint();", swap_back)
-    restore = body.find("DesktopCompose(", swap_back)
-    if swap_back < 0 or force < 0 or restore < 0 or force > restore:
+    if swap_back < 0 or force < 0:
         fails.append("broker.cpp: the prompt must force a full repaint before it hands the secure screen back")
+    # RunPrompt then gives the screen to its next owner, for every way out of the prompt.
+    runner = re.search(r"\nPromptResult RunPrompt\(.*?\n}\n", brk, re.S)
+    body = runner.group(0) if runner else ""
+    panel_down = body.find("__atomic_store_n(&g_gui_prompt_active, false")
+    order = [body.find("DefaultPromptGui(reason"), panel_down, body.find("DesktopCompose(", panel_down)]
+    if min(order) < 0 or order != sorted(order):
+        fails.append("broker.cpp: RunPrompt must compose the next screen once the panel is down")
 
-gate = re.search(r"if \(duetos::security::SecureAttentionScreenActive\(\)\)\n\s*\{(.*?)continue;", tasks, re.S)
-if not gate or "OskHandleMouse(cx, cy, false, true)" not in gate.group(1) or "release_edge" not in gate.group(1):
+# The release is handed over before the one early return that keeps every
+# whole-screen surface's packets from the desktop.
+release = tasks.find("osk_released = duetos::drivers::video::OskHandleMouse(cx, cy, false, true);")
+screen_return = tasks.find("if (duetos::drivers::video::OverlayTakesScreen(on))")
+if release < 0 or screen_return < release or "if (release_edge && pointer.left.HeldBy(OverlaySurface::Osk)" not in tasks[:release]:
     fails.append("boot_tasks.cpp: with the secure screen up, a button release must still reach the on-screen keyboard")
 
 # --- 2. nothing logs under g_input_lock --------------------------------------

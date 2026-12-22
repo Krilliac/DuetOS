@@ -93,9 +93,13 @@ its own status line), the refusal logs at DEBUG and nothing changes. A
 login landing after the snapshot survives the same way (`log out refused:
 session changed; nothing ended`). With no session open the gate goes up
 (GUI) and nothing is ended. `LoginLock` (quick-launch lock, menu LOCK,
-idle auto-lock) raises the gate in the mode of the display (GUI on the
-desktop, TTY on the full-screen console) for the same reason, and so
-does shell `logout` (`LoginReopenGate`).
+idle auto-lock) and shell `logout` (`LoginReopenGate`) raise the GUI gate
+too, on the desktop for the same reason and in text mode because the
+console there holds what the session typed and read: the TTY form is only
+appended to that console, so the locked session stayed readable
+(`GateModeForDisplay`). The TTY form is the gate of a `boot=tty` boot,
+before anyone has signed in, and of a machine without a framebuffer. It
+is painted when it comes up and after every key.
 
 **Desktop state follows the session (E-S7).** The per-user desktop state
 (Notes document, undo ring and find query; the browser cookie jar)
@@ -864,7 +868,10 @@ Browser (all tabs but one start page, history, in-RAM bookmarks, links,
 image-cache URLs, assistant text, in-flight navigation), and the three shell
 overlays that take typed text: the Duet start menu, the Quick Launcher and the
 Aero start menu (closed; query, pending action, recent apps, window titles and
-signed-in name gone). The app scrubs use volatile stores.
+signed-in name gone). The app scrubs use volatile stores. The `console` row
+(`ConsoleResetForLogout`) clears the kernel console's grid and output ring,
+which text mode and Ctrl+Alt+Shift+C show, whichever console session is
+active. The kernel log console (Ctrl+Alt+F2) belongs to no user and stays.
 `LoginDesktopScrubSelfTest` pins the row names so a dropped hook fails the
 boot self-test.
 
@@ -873,6 +880,34 @@ calls `ShellOverlaysCloseForGate` (boot_tasks.cpp), so a query or a highlighted
 menu row does not wait behind the sign-in screen for the next person's Enter.
 A same-user unlock finds the overlays closed and nothing else changed. See
 [Start-Menu](../kernel/Start-Menu.md), "A user switch".
+
+A modal dialog (input box, confirm box) belongs to the session that opened
+it. Files opens RENAME, NEW TEXT FILE and NEW FOLDER without an admin check
+and checks only in the callback, against the session current at that time, so
+a box one user filled in could be committed by the next user's Enter with
+that user's rights. `DialogCancelForSessionChange` (dialog.cpp) ends it at
+both points where the session changes: the gate calls it through
+`ShellOverlaysCloseForGate`, and the desktop handover has a `dialog` row in
+`kDesktopScrubHooks` for a change that raises no gate (`su`). The dialog
+closes as Cancel, an answer that was already given but whose callback has not
+run yet becomes Cancel (the readers do not run callbacks while the gate is
+up), and the typed text is wiped from the dialog's buffers. The opener's
+callback still runs, with Cancel, as soon as the gate comes down (the reader
+that admitted the user runs it after it dropped the compositor lock), so its
+own "a dialog of mine is open" state is cleared. A same-user unlock therefore
+finds the dialog gone and has to reopen it; in place of the opener's own
+"cancelled" toast they read one notice, `<Title> was closed when the
+screen locked`, and no error cue plays. The same holds for the account that locked
+from the keyboard (Ctrl+Alt+Del, L logs out, so it returns in a new session):
+`HandDesktopTo` sees the desktop's owner sign in again and tells the dialog
+(`DialogOpenerCameBack`). Another user is shown no notice. Files'
+two-step delete prompt (Del, then `y`) is the same kind of leftover:
+`FilesResetForLogout` disarms it at the handover. For a session change that reaches
+neither point before the answer (a sign-in on the serial console while the
+box is up; the desktop is handed over only at its next use), the dialog
+remembers the session generation it was opened in, and
+`DialogDrainResolved` turns the answer into Cancel when another session has
+the slot. Behaviour test: `tests/host/test_overlay_input_order.cpp`.
 
 Calendar events and browser bookmarks are per user on the FAT volume:
 `CALENDAR/<64 hex>.TXT` and `BOOKMARK/<64 hex>.TXT` (SHA-256 of the account

@@ -51,6 +51,7 @@
 #include "drivers/video/duet_start_menu.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/menu.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/start_menu_apps.h"
 #include "drivers/video/taskbar.h"
@@ -183,6 +184,20 @@ void NotifyCenterResetForLogout()
 namespace duetos::drivers::video
 {
 
+// The closer also closes the drop-down console, and the gate and the scrub
+// table cancel an open dialog; both have their own test
+// (test_overlay_input_order.cpp).
+bool QuakeShellIsTargetOpen()
+{
+    return false;
+}
+void QuakeShellClose() {}
+bool DesktopSnapGridIsOpen()
+{
+    return false;
+}
+void DialogCancelForSessionChange() {}
+
 // ---- the window registry -------------------------------------------------
 u32 WindowRegistryCount()
 {
@@ -242,6 +257,10 @@ const DriveIndex& DriveIndexPublished()
 void StartMenuAppsAppendTo(MenuItem*, u32*, u32) {}
 void FramebufferDropSnapshot() {}
 void WindowClipboardClear()
+{
+    ++g_other_hooks_run;
+}
+void ConsoleResetForLogout()
 {
     ++g_other_hooks_run;
 }
@@ -417,10 +436,12 @@ void GuiRepaint()
     ++g_gate_paints;
 }
 void TtyPrintBanner() {}
+void LoginRepaint() {}
 #define KLOG_INFO(subsys, msg) ((void)0)
 
 // ---- the kernel's code ---------------------------------------------------
 void CloseOverlaysForQuickLauncher();
+#include "soh_close_flyouts.inc"
 #include "soh_close_overlays.inc"
 #include "soh_overlays_close_for_gate.inc"
 
@@ -546,8 +567,8 @@ void TestHandoverResetsTheDuetStartMenu()
     EXPECT_TRUE(std::strcmp(video::g_duet.UserLabel(), "alice") != 0);
     EXPECT_TRUE(WindowEntry(video::g_duet.Search(), "Payroll.txt - Notes") == nullptr);
     EXPECT_FALSE(DuetPress(video::kQuickKeyEnter).IsValid());
-    // The table's other rows still ran: seven apps and the clipboard.
-    EXPECT_EQ(g_other_hooks_run, 8u);
+    // The table's other rows still ran: seven apps, the clipboard, the console.
+    EXPECT_EQ(g_other_hooks_run, 9u);
 
     // The next open is the new user's own: empty field, no recent rows.
     video::DuetStartMenuOpen();

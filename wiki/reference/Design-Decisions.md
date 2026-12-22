@@ -19246,7 +19246,7 @@ Rejected:
 - **No chrome surface shows frames per second.** The dock pill shows `MEM nn%`, the Kernel gadget shows uptime. The compositor repaints on change, so the true idle figure (0.4 to 7) reads as a fault to anyone who is not thinking about damage tracking. `RenderFpsSample` stays in `render_stats` for diagnostics; `gfx stats` in the shell is its caller.
 - **The Aurora wallpaper does not paint the hex-dump band** (design layer 4). At 1024x768 it sat under the second row of desktop icons, in the 8x8 bitmap font, and the owner read it as a rendering glitch.
 - **The island dock's shadow and gloss follow its rounded outline** (`taskbar_island.h`), and dock / tray / start-menu icons come from one 2-px anti-aliased set (`shell_icons`).
-- **"Is a shell overlay up?" has one answer, `ShellOverlayIsOpen()`** (`widget.h`): popup menu, Quick Launcher, Alt+Tab HUD, Duet and Aero start menu. Tooltips and the PE mouse routing ask it. Both kept their own three-name list, and the Duet start menu was on neither, so a dock tooltip painted over the open menu and pointer motion reached the Win32 window under it.
+- **"Is a shell overlay up?" has one answer** (then `ShellOverlayIsOpen()`, since replaced by `OverlaySurfaceAt`, see "One list of surfaces"): popup menu, Quick Launcher, Alt+Tab HUD, Duet and Aero start menu. Tooltips and the PE mouse routing ask it. Both kept their own three-name list, and the Duet start menu was on neither, so a dock tooltip painted over the open menu and pointer motion reached the Win32 window under it.
 - **The search prompt names only what the search finds.** A chosen `/duetfs/...` path walks Files to that folder (`FilesOpenPath`). The prompt said "apps, windows and settings" until the file-name index of the next entry existed; the contract test ties the word "files" to that index.
 
 Rejected:
@@ -20816,3 +20816,140 @@ Rejected:
 - Sleeping in the prompt instead of polling: a gate can run on the boot task, which must not leave its CPU.
 - A limit per process or per digest (the broker's `PromptCooldownTable`): a child process with a changed file is new to both.
 - Ctrl+Alt+Del ending the prompt with a deny: the keys belong to the prompt's task, which cannot raise the secure screen, and the limit already gives the user the console back.
+
+### Overlay input follows the paint order; a session change cancels the modal dialog (2026-12-22, m-overlays)
+
+`kernel/drivers/video/overlay_order.h` is the one place that says which shell
+overlay is above which, in the order `DesktopCompose` paints them. A reader
+block of a lower overlay asks it before it acts on a press, the wheel, a hover
+or a key, and PE windows and native apps share one gate
+(`OverlayHidesPointAt`) plus a latch that keeps a press the shell took away
+from them until the button comes up. Ruled out:
+
+- Reordering the reader blocks to match the paint order. It fixes today's
+  pairs and leaves the order implicit in two long functions, where the next
+  overlay is again added wherever it fits.
+- Making every pair of overlays exclusive and nothing else. The on-screen
+  keyboard has to stay up over the start menu and the console (it types into
+  them), so an order is needed anyway. The console and the launchers are
+  exclusive in addition, because the console covers the menu's search field.
+- Letting a press that dismisses a menu fall through to the window below. A
+  click that closes a menu is not a click on what was behind it.
+
+The sign-in gate and the desktop handover cancel an open input or confirm box
+(`DialogCancelForSessionChange`). Ruled out:
+
+- `DialogDismiss` (no callback): the opener's own state stays stuck, and Files
+  then refuses every later rename with "dialog already active".
+- Keeping the dialog for a same-user unlock: the gate does not know who will
+  sign in, and the box would be on screen behind it for the wrong person.
+- Running the Cancel callback inside the gate: the compositor lock is held
+  there and callbacks take locks of their own. It runs on the next input
+  event instead; until then no new dialog can open.
+- Only comparing session generations in each callback: every new dialog
+  would have to remember to, and the text the first user typed would still be
+  shown to the next one.
+
+Review round 2 (same lane) widened both rules instead of adding checks per
+panel. The order now names every layer the readers ask before the on-screen
+keyboard (snap grid, flyouts with the Control Center), the right button asks
+it too, and the gesture rule runs both ways: a window that holds the button
+keeps it over an overlay. Ruled out:
+
+- Hiding the on-screen keyboard while a flyout or the Control Center is open:
+  the keyboard is the only input device on some desks, and the order is
+  needed for the start menu anyway.
+- Making the modal dialog give way to everything drawn beside it. Only the
+  on-screen keyboard passes, because it types into the box; every other
+  press outside the box stays swallowed.
+- A new `DialogResult` for "closed by a session change": every callback
+  switches on Ok/Cancel today and would treat a third value as one of them by
+  accident. The dialog keeps the reason to itself, skips the error cue, runs
+  the callback with Cancel as soon as the gate comes down, and replaces the
+  opener's "cancelled" toast with one notice for the user who came back.
+
+Review round 3 (same lane) closed what the first two rounds left to single
+blocks. A left press at a point an overlay covers is decided once, after the
+Quake shell and the keyboard had their turn, and set aside for the flyouts'
+own blocks; the modal dialog is part of `OverlayCoveredAt`, so the right
+button, the wheel and the moves stop at it without a check of their own; the
+right button has the same owner latches as the left. Ruled out:
+
+- A check in each block that runs after the keyboard's (popup menu, Quick
+  Launcher, clock, desktop icons, tray cells, Start, scrollbar, resize,
+  chrome): fifteen places to keep in step, and the next block added there
+  starts wrong. The single gate sits where the flyouts are in the paint
+  order.
+- Closing the flyouts whenever a context menu opens: `TrackPopupMenu` and
+  later openers would each need the same line, and a flyout's body would
+  still pass presses to the window under it.
+- `TrackPopupMenu` closing the Quake shell (round 2 did that). Admission only
+  asks for the active window, which the shell does not change, so any program
+  with the active window could take the shell down and have the rest of a
+  command or password typed into its popup and then its window. The call is
+  refused while the shell is open.
+- One latch for both buttons: the shell holding one button would keep the
+  other one's release from a window that is waiting for it.
+- Painting the keyboard under the dialog's dim layer with a cut-out: the dim
+  fill is one blend over the whole screen, and the box must still win where
+  the two overlap, so the order is dim layer, keyboard, box.
+
+### One list of surfaces decides who gets the pointer and the keys (2026-12-22, m-overlays)
+
+Three review rounds each found one more overlay that let a press through to
+what it hid. The layers of the entry above (`OverlayCoveredAt`,
+`OverlayHidesPointAt`, `OverlayDialogTakesPressAt`, `ShellPressLatch`,
+`ShellOverlayIsOpen`) are replaced by one list in paint order,
+`overlay_surfaces.h`, and one answer made from it (`OverlaySurfaceAt`,
+`OverlayKeyboardOwner`), taken once per packet or key before any early
+return. Table and rules: UI-Toolkit.md, "Input follows the paint order".
+
+- An open menu, start menu, launcher or drop-down has the whole screen for
+  the pointer. The press that dismisses it does nothing else, so opening
+  another menu from the bar takes a second click. A flyout is a panel: the
+  press beside it closes it and still does its own work.
+- `TrackPopupMenu` is refused while the user has anything of the shell's
+  open, not only the Quake shell. It used to close an open start menu, which
+  let any active program take the menu down and receive the keys typed next.
+- A dialog that a session change ended runs its callback muted
+  (`NotifyMuteTask`), by task id.
+- Windows over windows follow the same rule in one place: `route_to_apps`
+  gives a native app the pointer's position only while its window is on top.
+  A click on one window used to press the control of another one behind it.
+- A key's release goes to the window that got its press (`WindowHeldKeys`),
+  not to the active window. Releases used to skip the list, so the active
+  program read passwords typed into the shell without `kCapInput`. Dropping
+  releases while an overlay is up was ruled out: a key held across the
+  change would stay down in the program.
+
+Ruled out:
+
+- A `WindowTopmostAt` check in each native app: one of the eighteen had it.
+- Another check in the block that let the press through: that was rounds one
+  to three.
+- A z-order kept at run time by the surfaces themselves: the paint order is
+  fixed in `DesktopCompose`, and a second copy of it can disagree. A contract
+  test compares the list with the painter instead.
+- Drawing the elevation, guard and Secure Attention screens as dialogs: they
+  replace the desktop, so nothing of it may be painted or answer beside them.
+- Counting the callback's history rows and dropping as many afterwards: a push
+  into a full ring does not change the count.
+
+### A lock in text mode raises the graphical gate (2026-12-22, m-overlays)
+
+Text mode paints the kernel console since this lane. The idle lock and shell
+`logout` raised the TTY sign-in form there, which appends its prompt to that
+console: the locked session's commands and output stayed on the screen.
+`GateModeForDisplay` now gives the GUI gate wherever there is a framebuffer,
+as Ctrl+Alt+K already did. The console's text is session state and is
+cleared when the desktop goes to another session (`ConsoleResetForLogout`).
+
+- A serial user of a `boot=tty` machine gets no text prompt after `logout`,
+  as on the desktop: the gate takes their keys, and the log says it is up.
+
+Ruled out:
+
+- Clearing the console when the lock comes up: the owner who unlocks the same
+  session would lose what was on it.
+- A third console for the TTY form: a second gate to keep opaque, for a
+  screen that already has one.

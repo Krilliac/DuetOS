@@ -5698,6 +5698,10 @@ void FilesResetForLogout()
     g_clip.session_generation = 0;
     g_clip.cut = false;
     g_clip.live = false;
+    // An armed two-step delete belongs to the user who armed it. Arming has
+    // no admin check and the confirm checks only the session current then,
+    // so one left behind the gate was committed by the next user's first 'y'.
+    ClearPending();
 }
 
 namespace

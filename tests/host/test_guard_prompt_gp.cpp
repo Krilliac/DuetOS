@@ -306,16 +306,16 @@ void Log(LogLevel, const char*, const char*, const char*, u32) {}
 struct Process
 {
     u64 pid;
-    u64 ticks_used;
-    u64 tick_budget;
+    u64 charged_ticks;
+    u64 budget_ticks;
 };
 AuthorizationActionResult ProcessChargeExecutionTicks(Process* process, u64 ticks)
 {
-    process->ticks_used += ticks;
-    const bool over = process->ticks_used >= process->tick_budget;
+    process->charged_ticks += ticks;
+    const bool over = process->charged_ticks >= process->budget_ticks;
     return AuthorizationActionResult{true,  false,
                                      false, over ? AuthorizationAction::TickBudgetExceeded : AuthorizationAction::None,
-                                     0,     process->ticks_used};
+                                     0,     process->charged_ticks};
 }
 } // namespace duetos::core
 namespace duetos::cpu
@@ -577,6 +577,19 @@ DisplayMode GetDisplayMode()
 {
     return g_display_mode;
 }
+struct Theme
+{
+    u32 desktop_bg;
+};
+Theme ThemeCurrent()
+{
+    return {};
+}
+void CompositorLock() {}
+void CompositorUnlock() {}
+void CursorHide() {}
+void CursorShow() {}
+void DesktopCompose(u32, const char*) {}
 } // namespace duetos::drivers::video
 namespace duetos::sched
 {
@@ -602,6 +615,8 @@ namespace
 using BrokerPromptHook = bool (*)(const char*, char*, u32);
 constinit BrokerPromptHook g_prompt_hook = nullptr;
 u64 g_kbd_reader_tid = 5;
+constinit bool g_gui_prompt_active = false;
+void TextConsolePaint() {}
 void (*g_password_typed)() = nullptr; // what happens while the password is typed
 enum class PromptResult : u8
 {
@@ -1144,7 +1159,7 @@ void TestTheWaitIsNotTheProgramsTime()
         g_interrupts = false; // a system call
         EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
         EXPECT_TRUE(OutHas("[guard] prompt timeout: default-deny"));
-        EXPECT_EQ(duetos::sched::g_program.ticks_used, 0u);
+        EXPECT_EQ(duetos::sched::g_program.charged_ticks, 0u);
         EXPECT_EQ(duetos::sched::g_budget_kills, 0u);
 
         // A late 'allow' does not kill the program that the user allowed.
@@ -1152,14 +1167,14 @@ void TestTheWaitIsNotTheProgramsTime()
         AsProgram(kTickBudgetSandbox);
         Type(kPs2, "y\r", 990);
         EXPECT_TRUE(RunPrompt() == PromptChoice::AllowOnce);
-        EXPECT_EQ(duetos::sched::g_program.ticks_used, 0u);
+        EXPECT_EQ(duetos::sched::g_program.charged_ticks, 0u);
         EXPECT_EQ(duetos::sched::g_budget_kills, 0u);
 
         // Afterwards its time counts again.
-        const u64 before = duetos::sched::g_program.ticks_used;
+        const u64 before = duetos::sched::g_program.charged_ticks;
         for (int i = 0; i < 1000; ++i)
             (void)duetos::arch::TimerTicks();
-        EXPECT_EQ(duetos::sched::g_program.ticks_used, before + 1000);
+        EXPECT_EQ(duetos::sched::g_program.charged_ticks, before + 1000);
         EXPECT_EQ(duetos::sched::g_budget_kills, 1u);
     }
     AsProgram(0);

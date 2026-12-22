@@ -110,6 +110,11 @@ void WindowClipboardClear()
 {
     ++g_scrub_hook_calls;
 }
+// Its behaviour: test_login_text_mode_gate.cpp.
+void ConsoleResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
 // The shell overlays' rows (start menus, Quick Launcher); their behaviour is
 // covered by test_shell_overlay_handover.cpp.
 void DuetStartMenuResetForLogout()
@@ -121,6 +126,11 @@ void QuickLauncherResetForLogout()
     ++g_scrub_hook_calls;
 }
 void AeroStartMenuResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
+void DialogOpenerCameBack() {}
+void DialogCancelForSessionChange()
 {
     ++g_scrub_hook_calls;
 }
@@ -947,9 +957,12 @@ enum class Mode : u8
     Fat32,
     Trash,
 };
+#include "w3s_e3_files_pending_enum.inc"
 struct FilesState
 {
     Mode mode;
+    Pending pending;
+    char pending_ramfs_name[64];
     duetos::fs::fat32::DirEntry fat_entries[kFatMax];
     u32 fat_count;
     u32 fat_depth;
@@ -1120,6 +1133,7 @@ namespace duetos::apps::files
 #include "w3s_e3_files_paste.inc"
 #include "w3s_e3_files_copy_selection.inc"
 #include "w3s_e3_files_pub_paste.inc"
+#include "w3s_e3_files_clear_pending.inc"
 #include "w3s_e3_files_reset_logout.inc"
 #include "w3s_e3_files_empty_trash.inc"
 #include "w3s_e3_files_perm_delete.inc"
@@ -1192,6 +1206,35 @@ void TestFilesPermDeleteNeedsAdmin()
     g_state.pending_idx = 5;
     EXPECT_TRUE(PermDeleteSelectedTrash());
     EXPECT_EQ(duetos::apps::trash::g_perm_deletes, 0);
+}
+
+// rv-4: the two-step delete prompt is armed without an admin check, and its
+// confirm checks only the session current at that moment. Armed by one user
+// and left behind the gate, it was committed by the next user's first 'y'.
+void TestFilesArmedDeleteDoesNotOutliveItsSession()
+{
+    using namespace duetos::apps::files;
+    ResetCommon();
+    duetos::apps::trash::g_perm_deletes = 0;
+    g_state.trash_count = 1;
+    g_state.trash_selection = 0;
+    g_state.pending = Pending::PermDeleteFromTrash;
+    g_state.pending_idx = 0;
+    g_state.pending_mode = Mode::Trash;
+    g_state.trash_entries[0].slot_pos = 42;
+    g_state.trash_entries[0].slot_gen = 7;
+    g_state.pending_slot_pos = 42;
+    g_state.pending_slot_gen = 7;
+    std::strcpy(g_state.pending_name, "OLD.TXT");
+    std::strcpy(g_state.trash_entries[0].name, "OLD.TXT");
+    AsGuest();
+    FilesResetForLogout(); // the desktop is handed to the next user
+    AsLocalAdmin();
+    EXPECT_TRUE(g_state.pending == Pending::None);
+    EXPECT_TRUE(g_state.pending_name[0] == '\0');
+    (void)PermDeleteSelectedTrash(); // the admin's 'y': nothing is armed, nothing to handle
+    EXPECT_EQ(duetos::apps::trash::g_perm_deletes, 0);
+    g_state.trash_count = 0;
 }
 
 void TestFilesCreateNeedsAdmin()
@@ -3527,6 +3570,7 @@ int main()
     TestFilesWorkerScreensFolderVerbsAndRestore();
     TestFilesWorkerScreensSingleFileAgain();
     TestFilesClipScrub();
+    TestFilesArmedDeleteDoesNotOutliveItsSession();
     TestFilesClipAndPasteRules();
     TestRemoteUnlockScrubsLocalDesktop();
     TestNotesSavesPerUser();

@@ -1,162 +1,237 @@
-// tests/host/test_notify_toast_ink.cpp
+// The flat toast picks its ink by contrast against its own fill.
 //
-// On the bitmap-font themes a toast is a filled panel with text on it. The
-// panel is the theme's accent (Info) or a fixed swatch (Success, Warning,
-// Error); the text was always the theme's banner ink. Nothing ties those two
-// together: on High Contrast that is white on yellow, 1.07:1, and the toast
-// that says why the screen jumped back to the old resolution could not be
-// read (m-display ux-1).
+// On the themes without the frosted card the toast is a filled box: the
+// theme's accent for a plain notice, a fixed swatch for a warning, an error
+// or a success. Its text was always drawn in the theme's banner ink, which is
+// light. On High Contrast the accent is yellow, so the notice was white on
+// yellow at 1.07:1 and could not be read ("Rename was closed when the screen
+// locked", "on-screen keyboard off"); on the amber theme it was amber on
+// orange. The theme's ink stays where it reads at 4.5:1; a luma difference is
+// not that test (white on Duet Classic's teal is 1.86:1, m-display r2-1).
 //
-// This runs the colour lines of that branch of NotifyRedraw, compiled
-// verbatim from kernel/drivers/video/notify.cpp via fuvm_extract_span(),
-// with the real KindPanelRgb, and measures what they hand to the panel.
-
+// Compiled verbatim from kernel/drivers/video/notify.cpp: KindPanelRgb and
+// the lines of NotifyRedraw that hand the box its fill, border and ink.
+//
+// Also the history ring, and the mute (sv2-5, sv3-2): a dialog that a session
+// change ended runs its Cancel callback muted, so the next account neither
+// sees nor finds listed "rename cancelled" for a box that was never theirs.
 #include "host_test_helper.h"
 
 #include "drivers/video/contrast.h"
 #include "drivers/video/notify.h"
+#include "util/types.h"
 
 #include <cmath>
+#include <initializer_list>
 
-using duetos::u32;
+namespace
+{
+duetos::u64 g_task = 1;
+}
+namespace duetos::sched
+{
+u64 CurrentTaskId()
+{
+    return g_task;
+}
+} // namespace duetos::sched
+
+namespace duetos::arch
+{
+constexpr u64 kTickFrequencyHz = 100;
+u64 TimerTicks()
+{
+    return 500;
+}
+} // namespace duetos::arch
 
 namespace duetos::drivers::video
 {
 namespace
 {
-// The three theme colours the branch reads.
-struct ThemeColours
+
+#include "nti_kind_panel.inc"
+#include "nti_history.inc"
+struct Toast
+{
+    NotifyKind kind = NotifyKind::Info;
+    char text[kNotifyMaxText + 1] = {};
+    u32 len = 0;
+    u32 ttl = 0;
+    u64 expire_tick = 0;
+};
+Toast g_toast;
+u64 g_muted_task = 0;
+u32 StrLenCapped(const char* s, u32 cap)
+{
+    u32 n = 0;
+    while (s[n] != '\0' && n < cap)
+    {
+        ++n;
+    }
+    return n;
+}
+void FramebufferDropSnapshot() {}
+void SoundCueError() {}
+void SoundCueChime() {}
+struct FakeTheme
 {
     u32 taskbar_accent;
     u32 window_border;
     u32 banner_fg;
 };
-struct ToastStandIn
-{
-    NotifyKind kind;
-};
-ToastStandIn g_toast{NotifyKind::Info};
-u32 g_bound_panel = 0;
-u32 g_bound_ink = 0;
-
-void BindNotifyOnce() {}
-void RebindNotifyBounds(u32, u32, u32, u32, u32, u32, u32, u32, u32 panel_rgb, u32, u32 fg_rgb)
-{
-    g_bound_panel = panel_rgb;
-    g_bound_ink = fg_rgb;
-}
+// NotifyRedraw's paint context; a destructor keeps the unused local quiet.
 struct Compose
 {
+    ~Compose() {}
 };
+u32 g_fill = 0;
+u32 g_ink = 0;
+void BindNotifyOnce() {}
+void RebindNotifyBounds(u32, u32, u32, u32, u32, u32, u32, u32, u32 fill, u32, u32 ink)
+{
+    g_fill = fill;
+    g_ink = ink;
+}
 
-#include "nti_kind_panel_rgb.inc"
-
-void PaintColours(NotifyKind kind, const ThemeColours& th)
+void PaintFlatToast(const FakeTheme& th, NotifyKind kind)
 {
     g_toast.kind = kind;
-    const u32 box_x = 0;
-    const u32 box_y = 0;
-    const u32 box_w = 120;
-    const u32 box_h = 20;
-    const u32 padding_x = 12;
+    const u32 box_x = 800;
+    const u32 box_y = 700;
+    const u32 box_w = 200;
+    const u32 box_h = 28;
+    const u32 padding_x = 8;
     const u32 padding_y = 6;
-    const u32 text_w = 96;
-#include "nti_bitmap_toast_colours.inc"
-    (void)compose_ctx;
+    const u32 text_w = 184;
+#include "nti_flat_bind.inc"
 }
-} // namespace
 
-// WCAG 2 contrast ratio of the ink on the panel the branch bound for `kind`.
-double ToastContrast(NotifyKind kind, u32 accent, u32 banner_fg)
+// WCAG 2 contrast ratio of two 0x00RRGGBB colours.
+double Channel(u32 v)
 {
-    PaintColours(kind, ThemeColours{accent, 0x00808080u, banner_fg});
-    const auto channel = [](u32 c)
+    const double s = static_cast<double>(v) / 255.0;
+    return (s <= 0.03928) ? s / 12.92 : std::pow((s + 0.055) / 1.055, 2.4);
+}
+double Luminance(u32 rgb)
+{
+    return 0.2126 * Channel((rgb >> 16) & 0xFFu) + 0.7152 * Channel((rgb >> 8) & 0xFFu) + 0.0722 * Channel(rgb & 0xFFu);
+}
+double Contrast(u32 a, u32 b)
+{
+    const double la = Luminance(a);
+    const double lb = Luminance(b);
+    return (la > lb) ? (la + 0.05) / (lb + 0.05) : (lb + 0.05) / (la + 0.05);
+}
+
+void TestTheToastTextReadsOnItsFill()
+{
+    // theme.cpp: High Contrast (yellow accent, white ink), the amber theme
+    // (orange accent, amber ink), the classic theme (blue accent, white ink).
+    const FakeTheme high_contrast{0x00FFFF00u, 0x00FFFFFFu, 0x00FFFFFFu};
+    const FakeTheme amber{0x00FF9020u, 0x00FFB040u, 0x00FFB040u};
+    const FakeTheme classic{0x00406090u, 0x00FFFFFFu, 0x00FFFFFFu};
+    // Duet Classic (teal), Slate 10 (light grey on blue) and a light theme's
+    // dark ink, which the fixed swatches do not follow.
+    const FakeTheme duet_classic{0x002DD4BFu, 0x00808080u, 0x00FFFFFFu};
+    const FakeTheme slate{0x000078D7u, 0x00808080u, 0x00DDDDE2u};
+    const FakeTheme duet_light{0x000F8C80u, 0x00808080u, 0x00161A20u};
+    for (const FakeTheme& th : {high_contrast, amber, classic, duet_classic, slate, duet_light})
     {
-        const double v = static_cast<double>(c & 0xFFu) / 255.0;
-        return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
-    };
-    const auto luminance = [&](u32 rgb)
-    { return 0.2126 * channel(rgb >> 16) + 0.7152 * channel(rgb >> 8) + 0.0722 * channel(rgb); };
-    const double a = luminance(g_bound_panel);
-    const double b = luminance(g_bound_ink);
-    return (a > b ? a + 0.05 : b + 0.05) / (a > b ? b + 0.05 : a + 0.05);
+        for (const NotifyKind kind : {NotifyKind::Info, NotifyKind::Success, NotifyKind::Warning, NotifyKind::Error})
+        {
+            PaintFlatToast(th, kind);
+            EXPECT_TRUE(Contrast(g_ink, g_fill) >= 4.5);
+        }
+    }
+    // The accessibility theme: AAA.
+    PaintFlatToast(high_contrast, NotifyKind::Info);
+    EXPECT_TRUE(Contrast(g_ink, g_fill) >= 7.0);
+    // A theme ink that reads is kept.
+    for (const NotifyKind kind : {NotifyKind::Info, NotifyKind::Success, NotifyKind::Warning, NotifyKind::Error})
+    {
+        PaintFlatToast(classic, kind);
+        EXPECT_EQ(g_ink, classic.banner_fg);
+    }
+    PaintFlatToast(high_contrast, NotifyKind::Warning);
+    EXPECT_EQ(g_ink, high_contrast.banner_fg);
+    // The fill is still the theme's accent for a plain notice.
+    PaintFlatToast(high_contrast, NotifyKind::Info);
+    EXPECT_EQ(g_fill, 0x00FFFF00u);
 }
-u32 ToastInk(NotifyKind kind, u32 accent, u32 banner_fg)
-{
-    PaintColours(kind, ThemeColours{accent, 0x00808080u, banner_fg});
-    return g_bound_ink;
-}
-} // namespace duetos::drivers::video
 
+} // namespace
+#include "nti_mute.inc"
+#include "nti_show.inc"
 namespace
 {
-namespace video = duetos::drivers::video;
-using video::NotifyKind;
 
-// Accent and banner ink of the themes that take this branch (theme.cpp).
-constexpr u32 kHighContrastAccent = 0x00FFFF00u;
-constexpr u32 kHighContrastInk = 0x00FFFFFFu;
-constexpr u32 kAmberAccent = 0x00FF9020u;
-constexpr u32 kAmberInk = 0x00FFB040u;
-constexpr u32 kClassicAccent = 0x00406090u;
-constexpr u32 kClassicInk = 0x00FFFFFFu;
-constexpr u32 kDuetClassicAccent = 0x002DD4BFu;
-constexpr u32 kDuetClassicInk = 0x00FFFFFFu;
-constexpr u32 kSlateAccent = 0x000078D7u;
-constexpr u32 kSlateInk = 0x00DDDDE2u;
-
-void TestHighContrastToastCanBeRead()
+void Push(const char* text)
 {
-    // The accessibility theme: AAA, not just "better than before".
-    EXPECT_TRUE(video::ToastContrast(NotifyKind::Info, kHighContrastAccent, kHighContrastInk) >= 7.0);
+    u32 len = 0;
+    while (text[len] != '\0')
+    {
+        ++len;
+    }
+    (void)HistoryPush(text, len, NotifyKind::Info);
+}
+bool RowIs(u32 idx, const char* text)
+{
+    const HistorySlot& row = g_history[idx];
+    u32 i = 0;
+    for (; text[i] != '\0'; ++i)
+    {
+        if (i >= row.len || row.text[i] != text[i])
+        {
+            return false;
+        }
+    }
+    return row.len == i;
 }
 
-void TestAmberToastCanBeRead()
+// A dialog that a session change ended runs its Cancel callback with this
+// task muted (dialog.cpp): the callback's toast is neither shown nor listed,
+// what another task says meanwhile is, and a live toast stays.
+void TestAMutedTasksToastsGoNowhere()
 {
-    EXPECT_TRUE(video::ToastContrast(NotifyKind::Info, kAmberAccent, kAmberInk) >= 4.5);
+    g_history_count = 0;
+    g_task = 7;
+    NotifyShowKindFor("wifi connected", NotifyKind::Info, 3);
+    NotifyMuteTask(7);
+    NotifyShowKindFor("rename cancelled", NotifyKind::Info, 3);
+    NotifyShowKindFor(nullptr, NotifyKind::Info, 0); // nor does it take the live one down
+    EXPECT_EQ(g_history_count, 1u);
+    EXPECT_TRUE(RowIs(0, "wifi connected"));
+    EXPECT_EQ(g_toast.ttl, 3u);
+    EXPECT_EQ(g_toast.expire_tick, duetos::u64{800});
+    EXPECT_TRUE(g_toast.text[0] == 'w');
+    g_task = 8;
+    NotifyShowKindFor("battery low", NotifyKind::Warning, 3);
+    EXPECT_EQ(g_history_count, 2u);
+    // A full ring keeps its rows: counting them and taking the difference back
+    // did not, because a push into a full ring does not change the count.
+    char text[] = "row A";
+    for (u32 i = 0; i < kNotifyHistoryCap; ++i)
+    {
+        text[4] = static_cast<char>('A' + i);
+        Push(text);
+    }
+    g_task = 7;
+    NotifyShowKindFor("rename cancelled", NotifyKind::Info, 3);
+    EXPECT_EQ(g_history_count, kNotifyHistoryCap);
+    EXPECT_TRUE(RowIs(0, "row P"));
+    EXPECT_TRUE(RowIs(kNotifyHistoryCap - 1u, "row A"));
+    NotifyMuteTask(0);
+    NotifyShowKindFor("rename cancelled", NotifyKind::Info, 3);
+    EXPECT_TRUE(RowIs(0, "rename cancelled"));
 }
 
-// r2-1: a luma difference is not a readability test. White on Duet
-// Classic's teal differs by 96 of 255 and measures 1.86:1 on screen; Slate
-// 10's light grey on its blue differs by 127 and measures 3.32:1. Both
-// passed the rule of 72. The toast of the resolution trial ("Press K to keep
-// it.") is an Info toast on exactly these panels.
-void TestDuetClassicToastCanBeRead()
-{
-    EXPECT_TRUE(video::ToastContrast(NotifyKind::Info, kDuetClassicAccent, kDuetClassicInk) >= 4.5);
-}
-
-void TestSlateToastCanBeRead()
-{
-    EXPECT_TRUE(video::ToastContrast(NotifyKind::Info, kSlateAccent, kSlateInk) >= 4.5);
-}
-
-void TestAThemeInkThatReadsIsKept()
-{
-    EXPECT_EQ(video::ToastInk(NotifyKind::Info, kClassicAccent, kClassicInk), kClassicInk);
-    // The fixed swatches are dark; a light theme ink stays on them.
-    EXPECT_EQ(video::ToastInk(NotifyKind::Warning, kHighContrastAccent, kHighContrastInk), kHighContrastInk);
-    EXPECT_EQ(video::ToastInk(NotifyKind::Error, kClassicAccent, kClassicInk), kClassicInk);
-    EXPECT_EQ(video::ToastInk(NotifyKind::Success, kClassicAccent, kClassicInk), kClassicInk);
-}
-
-void TestADarkThemeInkOnTheFixedSwatches()
-{
-    // A light theme's ink is dark, and the swatches do not follow the theme.
-    constexpr u32 kDarkInk = 0x00161A20u;
-    EXPECT_TRUE(video::ToastContrast(NotifyKind::Warning, 0x000F8C80u, kDarkInk) >= 4.5);
-    EXPECT_TRUE(video::ToastContrast(NotifyKind::Error, 0x000F8C80u, kDarkInk) >= 4.5);
-    EXPECT_TRUE(video::ToastContrast(NotifyKind::Success, 0x000F8C80u, kDarkInk) >= 4.5);
-}
 } // namespace
+} // namespace duetos::drivers::video
 
 int main()
 {
-    TestHighContrastToastCanBeRead();
-    TestAmberToastCanBeRead();
-    TestDuetClassicToastCanBeRead();
-    TestSlateToastCanBeRead();
-    TestAThemeInkThatReadsIsKept();
-    TestADarkThemeInkOnTheFixedSwatches();
-    return duetos_host_test::finish_main("notify_toast_ink");
+    duetos::drivers::video::TestTheToastTextReadsOnItsFill();
+    duetos::drivers::video::TestAMutedTasksToastsGoNowhere();
+    return ::duetos_host_test::finish_main("notify_toast_ink");
 }

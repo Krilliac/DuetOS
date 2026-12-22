@@ -72,7 +72,10 @@ int g_gate_after_reads = -1;       // raise the gate just before this read retur
 int g_gate_after_checks = -1;      // raise the gate just after this LoginIsActive() returned
 std::function<void()> g_on_no_key; // the reader is about to sleep on an empty ring
 int g_paints = 0;
+int g_composes = 0; // DesktopCompose: the desktop takes the screen back
 std::string g_console;
+std::string g_console_shown; // what the last TextConsolePaint put on the screen
+std::string g_shown_at_read;
 bool g_tty = false;
 int g_verify_calls = 0;
 int g_leases = 0;
@@ -180,6 +183,7 @@ namespace duetos::drivers::input
 {
 KeyEvent Ps2KeyboardReadEvent()
 {
+    g_shown_at_read = g_console_shown;
     if (g_gate_after_reads == 0)
         g_gate_up.store(true);
     if (g_gate_after_reads >= 0)
@@ -245,7 +249,11 @@ void CompositorLock() {}
 void CompositorUnlock() {}
 void CursorHide() {}
 void CursorShow() {}
-void DesktopCompose(u32, const char*) {}
+void DesktopCompose(u32, const char*)
+{
+    ++g_composes;
+    EXPECT_FALSE(duetos::security::BrokerPromptActive()); // else the kernel's leaves the panel up
+}
 DisplayMode GetDisplayMode()
 {
     return g_tty ? DisplayMode::Tty : DisplayMode::Desktop;
@@ -255,7 +263,7 @@ const Theme& ThemeCurrent()
     static const Theme theme{};
     return theme;
 }
-void ConsoleWrite(const char* s)
+void ConsoleWriteScreen(const char* s)
 {
     g_console += s;
 }
@@ -319,6 +327,10 @@ bool AuthVerify(const char*, const char* password)
 
 namespace duetos::security
 {
+void TextConsolePaint()
+{
+    g_console_shown = g_console;
+}
 bool GuardPromptActive()
 {
     EXPECT_EQ(g_guard_hold_offs, 1); // the guard opens no other prompt from here on
@@ -397,7 +409,10 @@ void Reset()
     g_gate_after_checks = -1;
     g_on_no_key = nullptr;
     g_paints = 0;
+    g_composes = 0;
     g_console.clear();
+    g_console_shown.clear();
+    g_shown_at_read.clear();
     g_tty = false;
     g_verify_calls = 0;
     g_leases = 0;
@@ -484,6 +499,45 @@ void TestPromptWorksWithoutGate()
         EXPECT_EQ(g_leases, 1);
         EXPECT_EQ(LocalKeysLeft(), std::size_t{0});
     }
+}
+
+// While the panel is up the desktop is held back, and a compose for another
+// reason (a mode change, a restarted driver) paints the panel again. When the
+// prompt is over, however it ended, the desktop takes the screen once. In text
+// mode the question and the outcome are on the screen.
+void TestTheScreenDuringAndAfterThePrompt()
+{
+    for (const bool tty : {false, true})
+        for (const bool gate : {false, true})
+        {
+            Reset();
+            g_tty = tty;
+            bool seen = false;
+            g_on_no_key = [&]
+            {
+                seen = true;
+                EXPECT_EQ(duetos::security::BrokerPromptActive(), !tty);
+                const int before = g_paints;
+                duetos::security::BrokerPromptRepaint();
+                EXPECT_EQ(g_paints, before + (tty ? 0 : 1));
+                if (gate)
+                    g_gate_up.store(true);
+                Type("secret\n");
+            };
+            UserAnswersWith("");
+            EXPECT_TRUE(RequestAsGuest() == (gate ? BrokerOutcome::Cancelled : BrokerOutcome::Granted));
+            EXPECT_TRUE(seen);
+            EXPECT_FALSE(duetos::security::BrokerPromptActive());
+            const int after = g_paints;
+            duetos::security::BrokerPromptRepaint();
+            EXPECT_EQ(g_paints, after);
+            EXPECT_EQ(g_composes, tty ? 0 : 1);
+            if (tty)
+            {
+                EXPECT_TRUE(g_shown_at_read.find("password required for") != std::string::npos);
+                EXPECT_EQ(g_console_shown, g_console);
+            }
+        }
 }
 
 // The screen is locked when the program asks: no prompt, no key taken.
@@ -1040,6 +1094,7 @@ void TestBusyOnRetryArmsTheCooldown()
 int main()
 {
     TestPromptWorksWithoutGate();
+    TestTheScreenDuringAndAfterThePrompt();
     TestNoPromptOverTheGate();
     TestHookAnswersBehindTheGate();
     TestPumpLeavesKeysToTheGate();

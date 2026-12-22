@@ -11,6 +11,7 @@
 
 #include "host_test_helper.h"
 
+#include "drivers/video/overlay_order.h"
 #include "util/types.h"
 
 #include <string>
@@ -101,6 +102,11 @@ WindowHandle TerminalWindow()
     return 7u;
 }
 } // namespace apps::terminal
+namespace core
+{
+// Ctrl+C in the console; no case here presses it.
+void ShellInterruptLine() {}
+} // namespace core
 } // namespace duetos
 
 namespace
@@ -110,6 +116,7 @@ using duetos::u32;
 using duetos::u8;
 using duetos::drivers::video::CompositorLock;
 using duetos::drivers::video::CompositorUnlock;
+using duetos::drivers::video::OverlaySurface;
 using duetos::drivers::video::QuakeShellIsTargetOpen;
 using duetos::drivers::video::QuakeShellOpen;
 
@@ -118,6 +125,12 @@ void compose_desktop_locked()
     duetos::drivers::video::DesktopCompose(0u, nullptr);
 }
 void SerialWrite(const char*) {}
+// boot_tasks.cpp's exclusive open (it closes the other overlays first): the
+// palette case calls it only while the console is not up, so it opens.
+void QuakeShellToggleExclusive()
+{
+    QuakeShellOpen();
+}
 u32 desktop_bg()
 {
     return 0u;
@@ -155,6 +168,8 @@ void QuakeKey(u16 code)
     const bool meta = false;
     const bool alt = false;
     const bool ctrl = false;
+    const bool shift = false;
+    const OverlaySurface keys = QuakeShellIsTargetOpen() ? OverlaySurface::QuakeShell : OverlaySurface::Desktop;
     for (int once = 0; once < 1; ++once)
     {
 #include "submit_quake_block.inc"

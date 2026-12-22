@@ -116,6 +116,13 @@ set -o pipefail
 # The sentinel is emitted exactly once by the driver-completion
 # path, so an unanchored match is unambiguous.
 if grep -q "\[stress\] done" "${SERIAL_LOG}"; then
+    # The driver prints its sentinel whatever the scheduler benchmark
+    # returned; a benchmark that could not create a worker task says
+    # "[sched-bench] INCOMPLETE" and never "[sched-bench] done".
+    if [[ "${MODE}" == "sched" ]] && ! grep -q "\[sched-bench\] done" "${SERIAL_LOG}"; then
+        echo "[run-stress] FAIL — the scheduler benchmark did not finish ('[sched-bench] done' not seen in ${SERIAL_LOG})" >&2
+        exit 1
+    fi
     echo "[run-stress] OK — stress driver completed cleanly"
     exit 0
 fi

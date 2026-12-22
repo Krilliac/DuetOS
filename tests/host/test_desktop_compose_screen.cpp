@@ -77,6 +77,7 @@ void ResetInput()
     g_on_pass = nullptr;
     g_dark_with_enter = false;
     g_login_active = false;
+    g_broker_prompt = false;
     g_dpms = duetos::drivers::gpu::DpmsState::On;
     g_top_window = nullptr;
     g_answer_from = ~0ULL;
@@ -130,6 +131,33 @@ void TextModeLeavesNothing()
     std::printf("text mode changed %u px; 100 desktop composes later %u px of it are left\n", tty, left);
     EXPECT_TRUE(tty > 700000);
     EXPECT_EQ(left, 0u);
+}
+
+// The elevation prompt's panel is up: a compose paints the panel again and
+// nothing else, the direct painters stay out, and the login gate and the image
+// guard's prompt still come first.
+void ElevationPromptKeepsTheScreen()
+{
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    Composes(2);
+    const Picture desktop = Shot(s);
+    EXPECT_TRUE(DesktopOwnsScreen());
+    g_broker_prompt = true;
+    EXPECT_FALSE(DesktopOwnsScreen());
+    g_top_window = [] { FramebufferFillRect(0, 0, 1024, 768, 0x00FF0000); };
+    Composes(2);
+    EXPECT_EQ(Differ(desktop, Shot(s)), 380u * 146u);
+    const u32 gates = g_login_paints;
+    g_login_active = true;
+    Compose();
+    EXPECT_EQ(g_login_paints, gates + 1);
+    g_login_active = false;
+    g_top_window = nullptr;
+    g_broker_prompt = false;
+    FramebufferDropSnapshot();
+    Compose();
+    EXPECT_EQ(Differ(desktop, Shot(s)), 0u);
 }
 
 void PromptLeavesNothing(u32 w, u32 h, Mode mode, int fail_allocs)
@@ -941,6 +969,7 @@ int main()
 {
     duetos_host_test::SimdHostSetLevel(duetos_host_test::SimdHostLevel::Sse2, ~0ULL);
     TextModeLeavesNothing();
+    ElevationPromptKeepsTheScreen();
     PromptLeavesNothing(1024, 768, kNative, 0);
     PromptLeavesNothing(1024, 768, kNative, 2); // no snapshot
     PromptLeavesNothing(1024, 768, kNative, 3); // no compose buffers

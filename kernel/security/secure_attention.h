@@ -84,6 +84,11 @@ void SecureScreenPaintComposed(void (*paint)(void* ctx), void* ctx);
 /// screen can stay on the display. Caller holds the compositor lock.
 void SecureScreenForceFullRepaint();
 
+/// Text mode: show what was written to the shell console. Writing only fills
+/// its grid, and the kernel log may be what is on the screen (Ctrl+Alt+F2).
+/// Task context; takes the compositor lock, which does not nest.
+void TextConsolePaint();
+
 /// Paint the frame every secure screen shares: full-framebuffer background,
 /// title bar, and the line that tells the user why the screen can be trusted.
 /// Returns the y coordinate where the owner's content starts. Caller holds

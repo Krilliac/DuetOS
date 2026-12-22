@@ -122,17 +122,19 @@ PromptRequest PromptRequestState(const duetos::drivers::input::KeyEvent& ev, u64
 // While the login gate is up every key is input to the gate, never to a
 // password prompt: the unlock password must not answer a program's request,
 // nor its user name count as a wrong password. True when an open prompt has
-// to end for that reason; the event it just read is handed back so the gate
-// gets it, ahead of the keys behind it. Not handed back: Ctrl+Alt+Del (the
-// prompt repaints the gate itself) and the internal wake events, which are not
-// keys.
-bool PromptYieldsToGate(const duetos::drivers::input::KeyEvent& ev)
+// to end for that reason: what was typed so far is wiped, and the event it just
+// read is handed back so the gate gets it, ahead of the keys behind it. Not
+// handed back: Ctrl+Alt+Del (the prompt repaints the gate itself) and the
+// internal wake events, which are not keys.
+bool PromptYieldsToGate(const duetos::drivers::input::KeyEvent& ev, char* out_pw, u32 out_pw_cap)
 {
     if (!duetos::core::LoginIsActive())
         return false;
+    duetos::crypto::VolatileZero(out_pw, out_pw_cap);
     if (ev.code != duetos::drivers::input::kKeySecureAttention &&
         ev.source != duetos::drivers::input::kKeySourceInternal)
         duetos::drivers::input::KeyboardUnreadEvent(ev);
+    duetos::arch::SerialWrite("[broker] prompt cancelled: the sign-in gate is up\n");
     return true;
 }
 
@@ -141,23 +143,25 @@ bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 
     using namespace duetos::drivers::video;
     if (origin != nullptr && origin[0] != '\0')
     {
-        ConsoleWrite("[elevate] requested from ");
-        ConsoleWrite(origin);
-        ConsoleWrite("\n");
+        ConsoleWriteScreen("[elevate] requested from ");
+        ConsoleWriteScreen(origin);
+        ConsoleWriteScreen("\n");
     }
-    ConsoleWrite("[elevate] password required for ");
-    ConsoleWrite(reason != nullptr ? reason : "(unknown)");
-    ConsoleWrite(" (esc to cancel): ");
+    ConsoleWriteScreen("[elevate] password required for ");
+    ConsoleWriteScreen(reason != nullptr ? reason : "(unknown)");
+    ConsoleWriteScreen(" (esc to cancel): ");
 
     u32 pos = 0;
     u64 last_key_ns = duetos::time::MonotonicNs();
     bool told_ended = false;
     for (;;)
     {
+        // Before every key: the question, then what the last key did to it.
+        TextConsolePaint();
         const auto ev = duetos::drivers::input::Ps2KeyboardReadEvent();
-        if (PromptYieldsToGate(ev))
+        if (PromptYieldsToGate(ev, out_pw, out_pw_cap))
         {
-            ConsoleWrite("\n[elevate] cancelled: the screen was locked\n");
+            ConsoleWriteScreen("\n[elevate] cancelled: the screen was locked\n");
             return false;
         }
         // Checked on every event: a withdrawal is announced by an internal
@@ -165,13 +169,13 @@ bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 
         const PromptRequest request = PromptRequestState(ev, request_id, last_key_ns);
         if (request == PromptRequest::Close)
         {
-            ConsoleWrite("\n[elevate] the request has ended\n");
+            ConsoleWriteScreen("\n[elevate] the request has ended\n");
             return false;
         }
         if (request == PromptRequest::Ended && !told_ended)
         {
             told_ended = true;
-            ConsoleWrite("\n[elevate] the request has ended; press esc\n");
+            ConsoleWriteScreen("\n[elevate] the request has ended; press esc\n");
         }
         // Record a remote-tagged key first (owner-authority prompts refuse a
         // password any remote key touched), then drop it: the prompt belongs
@@ -191,21 +195,21 @@ bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 
             // again so nothing typed before the check is used.
             duetos::crypto::VolatileZero(out_pw, out_pw_cap);
             pos = 0;
-            ConsoleWrite("\n[sak] secure attention: this prompt is drawn by the kernel. entry restarted.\n");
-            ConsoleWrite("[elevate] password required for ");
-            ConsoleWrite(reason != nullptr ? reason : "(unknown)");
-            ConsoleWrite(" (esc to cancel): ");
+            ConsoleWriteScreen("\n[sak] secure attention: this prompt is drawn by the kernel. entry restarted.\n");
+            ConsoleWriteScreen("[elevate] password required for ");
+            ConsoleWriteScreen(reason != nullptr ? reason : "(unknown)");
+            ConsoleWriteScreen(" (esc to cancel): ");
             duetos::arch::SerialWrite("[sak] elevation prompt verified (tty)\n");
             continue;
         }
         if (ev.code == duetos::drivers::input::kKeyEsc)
         {
-            ConsoleWrite("\n[elevate] cancelled\n");
+            ConsoleWriteScreen("\n[elevate] cancelled\n");
             return false;
         }
         if (ev.code == duetos::drivers::input::kKeyEnter)
         {
-            ConsoleWrite("\n");
+            ConsoleWriteScreen("\n");
             if (pos < out_pw_cap)
                 out_pw[pos] = '\0';
             else
@@ -215,14 +219,17 @@ bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 
         if (ev.code == duetos::drivers::input::kKeyBackspace)
         {
             if (pos > 0)
+            {
                 --pos;
+                ConsoleWriteScreen("\b");
+            }
             continue;
         }
         if (ev.code >= 0x20 && ev.code <= 0x7E && pos + 1 < out_pw_cap)
         {
             out_pw[pos++] = static_cast<char>(ev.code);
             // Echo a single mask char so the user sees they typed.
-            ConsoleWrite("*");
+            ConsoleWriteScreen("*");
         }
     }
 }
@@ -301,6 +308,12 @@ void PaintGuiPromptThunk(void* ctx)
     PaintGuiPrompt(*static_cast<const GuiPromptView*>(ctx));
 }
 
+// The panel DesktopCompose repaints (BrokerPromptRepaint): a mode change or a
+// driver restart moves the screen to a surface that has no frame. Set only
+// while DefaultPromptGui runs, with the compositor lock held; it points into
+// that function's stack frame.
+constinit GuiPromptView* g_gui_prompt_view = nullptr;
+
 bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 out_pw_cap, u64 request_id = 0)
 {
     using namespace duetos::drivers::video;
@@ -325,6 +338,7 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
         prev = SecureScreenSwapPainter(SecureScreenPainter{&PaintGuiPromptThunk, &view});
         owns_secure_screen = true;
     }
+    g_gui_prompt_view = &view;
     CursorHide();
     SecureScreenPaintComposed(&PaintGuiPromptThunk, &view);
     CursorShow();
@@ -340,7 +354,7 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
     for (;;)
     {
         const auto ev = duetos::drivers::input::Ps2KeyboardReadEvent();
-        if (PromptYieldsToGate(ev))
+        if (PromptYieldsToGate(ev, out_pw, out_pw_cap))
         {
             repaint = true;
             break;
@@ -446,27 +460,20 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
         }
     }
 
+    // RunPrompt gives the screen to its next owner. That one repaints every
+    // pixel: none of this prompt's secure screen may stay on the display.
+    CompositorLock();
+    g_gui_prompt_view = nullptr;
+    if (owns_secure_screen)
+        (void)SecureScreenSwapPainter(prev);
     if (owns_secure_screen || repaint)
-    {
-        // Hand the framebuffer back: to the secure screen's menu if the
-        // prompt came from it, else to the desktop, or to the login gate when
-        // it came up under the prompt (DesktopCompose paints the gate then).
-        CompositorLock();
-        if (owns_secure_screen)
-            (void)SecureScreenSwapPainter(prev);
-        // The next owner repaints every pixel: none of this prompt's secure
-        // screen may stay on the display.
         SecureScreenForceFullRepaint();
-        CursorHide();
-        if (prev.paint != nullptr)
-            SecureAttentionRepaint();
-        else
-            DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
-        CursorShow();
-        CompositorUnlock();
-    }
+    CompositorUnlock();
     return ok;
 }
+
+// See BrokerPromptActive (broker.h).
+constinit bool g_gui_prompt_active = false;
 
 // `request_id`: the deferred request the keyboard reader is answering, 0 for a
 // caller that wants a prompt of its own.
@@ -501,9 +508,30 @@ PromptResult RunPrompt(const char* reason, const char* origin, char* out_pw, u32
         KLOG_DEBUG("broker", "prompt refused: the login gate is up");
         return PromptResult::GateUp;
     }
-    const bool ok = duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty
-                        ? DefaultPromptCli(reason, origin, out_pw, cap, request_id)
-                        : DefaultPromptGui(reason, origin, out_pw, cap, request_id);
+    using namespace duetos::drivers::video;
+    bool ok = false;
+    if (GetDisplayMode() == DisplayMode::Tty)
+    {
+        ok = DefaultPromptCli(reason, origin, out_pw, cap, request_id);
+        TextConsolePaint(); // how it ended
+    }
+    else
+    {
+        // While the panel is up the desktop is not composed over it
+        // (DesktopCompose asks BrokerPromptActive) and the pointer has nothing
+        // under it.
+        __atomic_store_n(&g_gui_prompt_active, true, __ATOMIC_RELEASE);
+        ok = DefaultPromptGui(reason, origin, out_pw, cap, request_id);
+        __atomic_store_n(&g_gui_prompt_active, false, __ATOMIC_RELEASE);
+        // Give the screen back: to the desktop, with whatever was held back
+        // meanwhile, to the secure screen's menu if the prompt came from it,
+        // or to the login gate when it came up under the prompt.
+        CompositorLock();
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+        CompositorUnlock();
+    }
     GuardPromptHoldOffEnd();
     return ok ? PromptResult::Answered : PromptResult::Cancelled;
 }
@@ -690,6 +718,17 @@ void BrokerSetKbdReaderTid(u64 tid)
     __atomic_store_n(&g_kbd_reader_tid, tid, __ATOMIC_RELEASE);
 }
 
+bool BrokerPromptActive()
+{
+    return __atomic_load_n(&g_gui_prompt_active, __ATOMIC_ACQUIRE);
+}
+
+void BrokerPromptRepaint()
+{
+    if (g_gui_prompt_view != nullptr)
+        SecureScreenPaintComposed(&PaintGuiPromptThunk, g_gui_prompt_view);
+}
+
 bool BrokerKbdReaderPumpDeferred()
 {
     char reason_local[kDeferredReasonMax] = {};
@@ -720,7 +759,10 @@ bool BrokerKbdReaderPumpDeferred()
         request_id = g_deferred.id;
     }
 
-    // Run the prompt — we're the legal Ps2KeyboardReadEvent consumer.
+    // Run the prompt — we're the legal Ps2KeyboardReadEvent consumer. Not
+    // while the sign-in gate is up: the gate is on the screen, and what the
+    // user types into it must not answer a request they cannot see. The
+    // request ends as cancelled.
     char pw_local[kPwBufSize] = {};
     const PromptResult result = RunPrompt(reason_local, origin_local, pw_local, sizeof(pw_local), request_id);
     const bool ok = result == PromptResult::Answered;

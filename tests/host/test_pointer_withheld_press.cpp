@@ -142,12 +142,13 @@ void TestSwappedButtons()
     r.Local(kR, true); // the primary button of a left-handed mouse
     r.Local(kR);
     EXPECT_EQ(r.widget_left, 0u);
-    EXPECT_EQ(r.app_right, 0u);
+    EXPECT_EQ(r.app_left, 0u);
     r.Local(0);
     g_now += 100;
     r.Local(kR);
     EXPECT_EQ(r.widget_left, 1u);
-    EXPECT_EQ(r.app_right, 1u);
+    EXPECT_EQ(r.app_left, 1u); // an app's primary button is the hand's, as a widget's is
+    EXPECT_EQ(r.app_right, 0u);
     mouse_reader::g_swap = false;
 }
 

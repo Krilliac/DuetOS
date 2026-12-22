@@ -4,8 +4,6 @@
 #include "arch/x86_64/timer.h"
 #include "drivers/net/net.h"
 #include "drivers/power/power.h"
-#include "mm/frame_allocator.h"
-#include "mm/kheap.h"
 #include "net/stack.h"
 #include "sched/sched.h"
 #include "subsystems/audio/audio_backend.h"
@@ -17,6 +15,7 @@
 #include "drivers/video/duet_start_menu.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/menu.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/shell_icons.h"
@@ -24,6 +23,7 @@
 #include "drivers/video/taskbar_island.h"
 #include "drivers/video/taskbar_start.h"
 #include "drivers/video/theme.h"
+#include "drivers/video/top_strip.h"
 #include "drivers/video/wallpaper_aurora.h"
 #include "drivers/video/widget.h"
 
@@ -732,7 +732,7 @@ void DrawAeroHoverPreviewCard(WindowHandle h, const AeroHoverPreviewLayout& lay,
     // Close (`x`) button.
     u32 cx = 0u;
     u32 cy = 0u;
-    CursorPosition(&cx, &cy);
+    OverlayCursorFor(OverlaySurface::TaskbarPreview, &cx, &cy);
     const bool close_hov = lay.close_btn.Contains(cx, cy);
     if (close_hov)
     {
@@ -849,7 +849,7 @@ void DrawAeroTaskbar()
 
     u32 cur_x = 0u;
     u32 cur_y = 0u;
-    CursorPosition(&cur_x, &cur_y);
+    OverlayCursorFor(OverlaySurface::TaskbarPreview, &cur_x, &cur_y);
 
     // 1. Concept D 36px Circular Start Orb.
     const bool orb_hovered = lay.orb.Contains(cur_x, cur_y);
@@ -1410,7 +1410,7 @@ void TaskbarRedraw()
 
     u32 start_cursor_x = 0;
     u32 start_cursor_y = 0;
-    CursorPosition(&start_cursor_x, &start_cursor_y);
+    OverlayCursorFor(OverlaySurface::Taskbar, &start_cursor_x, &start_cursor_y);
     const bool start_hovered = start_rect.Contains(start_cursor_x, start_cursor_y);
     const bool start_menu_open = DuetStartMenuIsOpen();
     const bool is_duet_family = IsDuetFamily(ThemeCurrentId());
@@ -1513,7 +1513,7 @@ void TaskbarRedraw()
         const bool launcher_open = QuickLauncherIsOpen();
         u32 scx = 0;
         u32 scy = 0;
-        CursorPosition(&scx, &scy);
+        OverlayCursorFor(OverlaySurface::Taskbar, &scx, &scy);
         const bool search_hovered = RectContains(scx, scy, sx, sy, kSearchW, sh);
 
         const u32 well_argb = launcher_open
@@ -1603,7 +1603,7 @@ void TaskbarRedraw()
     WindowHandle roster[kMaxTabs] = {};
     u32 tab_cursor_x = 0;
     u32 tab_cursor_y = 0;
-    CursorPosition(&tab_cursor_x, &tab_cursor_y);
+    OverlayCursorFor(OverlaySurface::Taskbar, &tab_cursor_x, &tab_cursor_y);
     const u32 peer_rgb = (ThemeCurrent().accent_peer != 0U) ? ThemeCurrent().accent_peer : 0x00FFC046U;
 
     const u32 count = BuildButtonRoster(roster, kMaxTabs);
@@ -2126,7 +2126,7 @@ void TaskbarRedraw()
     // Compact and recessed (`taskbar_tab_inactive` body, strip-border
     // outline). Both numbers are live and mean the same thing at any
     // repaint rate: CPU busy share from the scheduler's sample ring,
-    // memory in use from the frame allocator. The right half used to
+    // memory in use from the once-a-second telemetry. The right half used to
     // show frames per second; the compositor repaints on change, so an
     // idle desktop honestly read 0.4-7 FPS, which looked like a failing
     // machine rather than an efficient one.
@@ -2149,9 +2149,10 @@ void TaskbarRedraw()
             char cpu_txt[8];
             (void)FormatPercent(cpu_txt, sizeof(cpu_txt), cpu_pct);
 
-            const auto mem = ::duetos::mm::SystemMemoryStatsRead();
+            const TopStripTelemetry tel = TopStripTelemetryRead();
             char mem_txt[8];
-            (void)FormatPercent(mem_txt, sizeof(mem_txt), MemoryUsedPercent(mem.active_used_bytes, mem.total_bytes));
+            const u32 mem_pct = MemoryUsedPercent(u64{tel.ram_used_mb} << 20, u64{tel.ram_total_mb} << 20);
+            (void)FormatPercent(mem_txt, sizeof(mem_txt), mem_pct);
 
             // Widths come from ChromeTextMeasure so the pill tracks the
             // rendered advances under both TTF and bitmap themes. Each

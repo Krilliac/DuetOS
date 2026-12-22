@@ -22,7 +22,8 @@ enum class CtrlCTarget : u8
     Process,  // a window of a ring-3 program
 };
 
-/// By the window that has the focus now. Lock-free: two aligned loads, whose
+/// By the window that has the focus now. For a chord no overlay has taken
+/// (OverlayKeyboardOwner, video/overlay_order.h). Lock-free: two aligned loads, whose
 /// answer can be one focus change old. Any task.
 CtrlCTarget CtrlCTargetNow();
 

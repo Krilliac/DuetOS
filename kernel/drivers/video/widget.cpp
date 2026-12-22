@@ -68,6 +68,7 @@
 #include "drivers/video/netpanel.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/osk.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/quake_shell.h"
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/shadow.h"
@@ -86,6 +87,7 @@
 #include "drivers/video/window_refit.h"
 #include "drivers/video/window_tabs.h"
 #include "mm/kheap.h"
+#include "security/broker.h"
 #include "security/guard_prompt_screen.h"
 #include "security/login.h"
 #include "security/secure_attention.h"
@@ -198,7 +200,7 @@ void PaintButton(const ButtonWidget& b)
     }
     u32 cur_x = 0;
     u32 cur_y = 0;
-    CursorPosition(&cur_x, &cur_y);
+    OverlayCursorFor(OverlaySurface::Desktop, &cur_x, &cur_y);
     const bool hovered = PointInButton(b, cur_x, cur_y);
     const bool active_control = b.pressed || hovered;
     const Theme& theme = ThemeCurrent();
@@ -462,14 +464,15 @@ u32 PurgeWidgetsForOwner(WindowHandle owner)
 
 } // namespace
 
-bool ShellOverlayIsOpen()
+bool WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
 {
-    return MenuIsOpen() || QuickLauncherIsOpen() || AltTabHudIsOpen() || DuetStartMenuIsOpen() || AeroStartMenuIsOpen();
-}
-
-void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
-{
-    if (ShellOverlayIsOpen())
+    // What this returns once the tooltip on the screen no longer belongs to
+    // what is under the pointer: the caller composes in this packet. (When it
+    // cannot, the schedule below has the win-timer do it.)
+    const bool dropped = g_tooltip_painted;
+    // A widget or a dock control under an overlay is not under the pointer.
+    const OverlaySurface on = OverlaySurfaceAt(cx, cy);
+    if (on != OverlaySurface::Desktop && on != OverlaySurface::Taskbar)
     {
         g_tooltip_widget = kWidgetInvalid;
         g_tooltip_is_taskbar = false;
@@ -478,13 +481,15 @@ void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
         g_tooltip_cursor_x = cx;
         g_tooltip_cursor_y = cy;
         TooltipSchedule(false);
-        return;
+        return dropped;
     }
-    const u32 hit = FindWidgetAt(cx, cy);
+    const u32 hit = (on == OverlaySurface::Desktop) ? FindWidgetAt(cx, cy) : kWidgetInvalid;
     if (hit != kWidgetInvalid)
     {
+        bool changed = false;
         if (g_tooltip_is_taskbar || hit != g_tooltip_widget)
         {
+            changed = dropped;
             g_tooltip_is_taskbar = false;
             g_tooltip_text[0] = '\0';
             g_tooltip_widget = hit;
@@ -493,13 +498,15 @@ void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
         }
         g_tooltip_cursor_x = cx;
         g_tooltip_cursor_y = cy;
-        return;
+        return changed;
     }
-    const char* tb_tip = TaskbarHoverTooltipText(cx, cy);
+    const char* tb_tip = (on == OverlaySurface::Taskbar) ? TaskbarHoverTooltipText(cx, cy) : nullptr;
     if (tb_tip != nullptr && tb_tip[0] != '\0')
     {
+        bool changed = false;
         if (!g_tooltip_is_taskbar || !TooltipTextsEqual(g_tooltip_text, tb_tip))
         {
+            changed = dropped;
             CopyTooltipText(g_tooltip_text, sizeof(g_tooltip_text), tb_tip);
             g_tooltip_is_taskbar = true;
             g_tooltip_widget = kWidgetInvalid;
@@ -508,7 +515,7 @@ void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
         }
         g_tooltip_cursor_x = cx;
         g_tooltip_cursor_y = cy;
-        return;
+        return changed;
     }
     g_tooltip_widget = kWidgetInvalid;
     g_tooltip_is_taskbar = false;
@@ -517,13 +524,16 @@ void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
     g_tooltip_cursor_x = cx;
     g_tooltip_cursor_y = cy;
     TooltipSchedule(false);
+    return dropped;
 }
 
 void WidgetTooltipRender()
 {
     g_tooltip_painted = false;
     g_tooltip_due_tick = kUiNoDeadline;
-    if (ShellOverlayIsOpen())
+    // Something may have opened over the control since the pointer last moved.
+    if (OverlaySurfaceAt(g_tooltip_cursor_x, g_tooltip_cursor_y) !=
+        (g_tooltip_is_taskbar ? OverlaySurface::Taskbar : OverlaySurface::Desktop))
         return;
     const char* label = nullptr;
     if (g_tooltip_is_taskbar)
@@ -1690,7 +1700,7 @@ void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover,
         {
             u32 hover_x = 0;
             u32 hover_y = 0;
-            CursorPosition(&hover_x, &hover_y);
+            OverlayCursorFor(OverlaySurface::Desktop, &hover_x, &hover_y);
             const u8 eff_hover_lift = glass ? ThemeIntensityEffective(theme.hover_lift_alpha) : 0U;
 
             auto paint_ctrl_bg = [&](const TitlebarRect& r, const TitlebarButtonVisual& vis)
@@ -3485,7 +3495,7 @@ void WindowDrawAllOrdered()
 
         u32 hover_cur_x = 0;
         u32 hover_cur_y = 0;
-        CursorPosition(&hover_cur_x, &hover_cur_y);
+        OverlayCursorFor(OverlaySurface::Desktop, &hover_cur_x, &hover_cur_y);
         const bool allow_hover = (WindowTopmostAt(hover_cur_x, hover_cur_y) == h);
         const bool blur_body = (g_windows[h].content_fn == nullptr);
         WindowDrawInternal(drawn, is_active, allow_hover, blur_body, g_windows[h].maximized);
@@ -3769,7 +3779,7 @@ bool DesktopOwnsScreen()
         return false;
     }
     return !duetos::security::GuardPromptOwnsScreen() && !duetos::security::SecureAttentionScreenActive() &&
-           g_display_mode != DisplayMode::Tty;
+           !duetos::security::BrokerPromptActive() && g_display_mode != DisplayMode::Tty;
 }
 
 namespace
@@ -3819,11 +3829,25 @@ void CaretComposePaint()
     g_caret_paint = p;
 }
 
-// The IME bar and the narrator strip are painted after the caret. If one of
-// them covers it, a direct flip would draw through it.
+// Every overlay is painted after the caret. If one of them covers it, a direct
+// flip would draw through it. The pixels alone do not tell: a black panel looks
+// like the caret.
 void CaretComposeCheckCovered()
 {
     const CaretPaint& p = g_caret_paint;
+    constexpr u32 kStep = 16; // no overlay is smaller
+    for (u32 y = 0; p.valid && p.direct && y < p.h + kStep - 1; y += kStep)
+    {
+        for (u32 x = 0; x < p.w + kStep - 1; x += kStep)
+        {
+            const u32 at_x = p.x + (x < p.w ? x : p.w - 1);
+            const u32 at_y = p.y + (y < p.h ? y : p.h - 1);
+            if (OverlaySurfaceAt(at_x, at_y) != OverlaySurface::Desktop)
+            {
+                g_caret_paint.direct = false;
+            }
+        }
+    }
     for (u32 i = 0; p.valid && p.direct && i < p.w * p.h; ++i)
     {
         const u32 want = p.on ? kCaretRgb : g_caret_underlay[i];
@@ -3918,6 +3942,16 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         return;
     }
 
+    // The elevation prompt's panel has the screen: nothing is composed over
+    // it, and it is painted again in case the screen moved to a surface that
+    // has no frame yet. Its owner composes the desktop when it is done. (Moved
+    // onto the secure screen, it is repainted above.)
+    if (duetos::security::BrokerPromptActive())
+    {
+        duetos::security::BrokerPromptRepaint();
+        return;
+    }
+
     if (g_display_mode == DisplayMode::Tty)
     {
         // TTY mode: fullscreen console, no windows / cursor /
@@ -3925,11 +3959,12 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         // reads like a Linux VT. The caller is responsible for
         // re-anchoring the console (ConsoleSetOrigin to (0, 0)
         // or similar) before switching modes.
+        // A composed frame, so the next desktop frame knows which
+        // pixels are the console's and paints all of them over.
+        FramebufferBeginCompose();
         FramebufferClear(0x00000000);
         ConsoleRedraw();
-        // Both went straight to the live surface: the first desktop frame
-        // after text mode has to repaint every pixel.
-        FramebufferDropSnapshot();
+        FramebufferEndCompose();
         // Push the freshly-painted console to the active backend
         // (virtio-gpu flush). Without this the host display stays
         // at whatever the GPU init painted and the user never
@@ -3948,8 +3983,11 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     //      (each inactive window gets a 10% dim overlay)
     //   5. Freestanding widgets (float on top of windows for v0)
     //   6. Banner (desktop-level label)
-    //   7. Taskbar
-    //   8. Menu (popup, on top of everything)
+    //   7. The bars, then every overlay, in the order of
+    //      overlay_surfaces.h. That list also decides who gets the
+    //      pointer and the keys: a surface painted here after the
+    //      windows has to be in it, at the same place
+    //      (tools/test/test-overlay-paint-order-contract.py).
     // The pointer goes on top of all this: CursorOverlayInCompose puts
     // it into the frame at the end, so callers need no CursorHide /
     // CursorShow. Hiding it first shows a frame without a pointer.
@@ -4018,6 +4056,11 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         TopStripSetActiveWindow("Desktop", static_cast<u8>(ShellAbiKind::Duet));
     }
     WindowDrawAllOrdered();
+    // Caret - part of its window, so painted before the first overlay: a
+    // program chooses its place and size, and over a dialog it could black
+    // out the question or a button's label. Its blink between composes is
+    // WindowCaretTick.
+    CaretComposePaint();
     for (u32 i = 0; i < g_widget_count; ++i)
     {
         if (g_widgets[i].owner == kWindowInvalid)
@@ -4056,6 +4099,7 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     }
     TopStripRedraw();
     TaskbarRedraw();
+    TopStripMenuRedraw();
     if (AeroStartMenuIsOpen())
     {
         AeroStartMenuRedraw();
@@ -4068,7 +4112,15 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     QuakeShellRedraw();
     NotifyRedraw();
     MagnifierRedraw();
-    OskPaint();
+    // The on-screen keyboard is how a desk without a hardware keyboard
+    // answers a modal dialog, and it takes presses while one is up
+    // (overlay_order.h). What can be pressed is not dimmed: with a dialog
+    // up it is painted over the dialog's dim layer and under the box.
+    const bool osk_over_scrim = DialogIsActive();
+    if (!osk_over_scrim)
+    {
+        OskPaint();
+    }
     // DnD ghost — paints just below the cursor during an
     // active drag. Sits under the tooltip + dialogs so a
     // hovered tooltip / open dialog doesn't get visually
@@ -4078,12 +4130,14 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     WidgetTooltipRender();
     // Modal dialog (MessageBox / InputBox) — drawn AFTER every
     // other surface so the panel + dim overlay land on top of
-    // windows, taskbar, menus, notifications. Only the caret, the
-    // IME / narrator overlays and the pointer come after it.
-    DialogCompose();
-    // Caret — painted last so it overlays everything, including the
-    // taskbar. Its blink between composes is WindowCaretTick.
-    CaretComposePaint();
+    // windows, taskbar, menus, notifications. Only the IME / narrator
+    // overlays and the pointer come after it.
+    DialogComposeScrim();
+    if (osk_over_scrim)
+    {
+        OskPaint();
+    }
+    DialogComposeBox();
     {
         const auto fb = FramebufferGet();
         (void)duetos::i18n::UiRenderCachedImeOverlay(fb.width, fb.height);
@@ -4129,6 +4183,9 @@ DisplayMode GetDisplayMode()
 
 void SetDisplayMode(DisplayMode mode)
 {
+    // Text mode is the console, so it paints there, also when the desktop
+    // keeps it hidden behind the wallpaper (the default).
+    ConsoleSetTextMode(mode == DisplayMode::Tty);
     g_display_mode = mode;
 }
 
@@ -6804,7 +6861,9 @@ void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
         DesktopApplyBspTiling();
     }
 
-    // Transient surfaces anchored at coordinates of the old screen.
+    // Transient surfaces anchored at coordinates of the old screen. The
+    // flyouts keep the point they were opened at and never clamp: left
+    // open, one could sit outside a smaller screen and still take Esc.
     g_snap_popover = {};
     g_tooltip_widget = kWidgetInvalid;
     g_tooltip_is_taskbar = false; // the taskbar tooltip has its own state
@@ -6834,6 +6893,9 @@ void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
     {
         VolumeFlyoutClose();
     }
+    // The on-screen keyboard moved with the screen; the key it had
+    // highlighted is not under the pointer any more.
+    OskClearHover();
     // A screen that shrank can leave the pointer outside it.
     CursorMove(0, 0);
     // Rectangles latched before this point are for the old screen.
@@ -7436,6 +7498,19 @@ void DesktopSnapGridUpdateHover(u32 cx, u32 cy)
                                                     g_snap_popover.btn_h, fb_w, fb_h);
     const SnapGridPopoverLayout lay = ComputeSnapGridCellRects(pop);
     g_snap_popover.hover_cell = HitTestSnapGridPopover(lay, cx, cy);
+}
+
+bool DesktopSnapGridContains(u32 cx, u32 cy)
+{
+    if (!DesktopSnapGridIsOpen())
+    {
+        return false;
+    }
+    const auto info = FramebufferGet();
+    const SnapRect pop = ComputeSnapGridPopoverRect(g_snap_popover.btn_x, g_snap_popover.btn_y, g_snap_popover.btn_w,
+                                                    g_snap_popover.btn_h, info.width ? info.width : 1024u,
+                                                    info.height ? info.height : 768u);
+    return cx >= pop.x && cx < pop.x + pop.w && cy >= pop.y && cy < pop.y + pop.h;
 }
 
 bool DesktopSnapGridHandleClick(u32 cx, u32 cy)

@@ -17,6 +17,7 @@
 #include "drivers/input/ps2_modifiers.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/secure_attention_key.h"
+#include "drivers/video/overlay_order.h"
 #include "sync/spinlock.h"
 
 #include <initializer_list>
@@ -156,6 +157,11 @@ u64 WindowOwnerPid(WindowHandle h)
 {
     return h == kProgram ? 42 : 0;
 }
+OverlaySurface g_overlay = OverlaySurface::Desktop; // which one has the keys
+OverlaySurface OverlayKeyboardOwner()
+{
+    return g_overlay;
+}
 std::string g_console;
 void ConsoleWriteln(const char* line)
 {
@@ -269,6 +275,7 @@ void Reset()
     CapsLockSet(false);
     sched::g_task = sched::kReader;
     drivers::video::g_active = drivers::video::kTerminal;
+    drivers::video::g_overlay = drivers::video::OverlaySurface::Desktop;
     drivers::video::g_console.clear();
     core::g_login = false;
     security::g_guard_prompt = false;
@@ -480,9 +487,31 @@ void TestCtrlCOfSomeoneElseIsLeftAlone()
         EXPECT_TRUE(ReaderGets() == "^c");
     }
     Reset();
-    video::g_active = video::kNone; // text mode
+    video::g_active = video::kNone;
     KeyboardInjectEvent(Key('c', kKeyModCtrl));
     EXPECT_TRUE(Poll());
+
+    // Text mode and the drop-down console are the shell's, whatever window has
+    // the focus behind them. Any other overlay has the keys to itself, also
+    // over the Terminal.
+    for (const video::OverlaySurface shell : {video::OverlaySurface::Tty, video::OverlaySurface::QuakeShell})
+    {
+        Reset();
+        video::g_overlay = shell;
+        video::g_active = video::kNotes;
+        KeyboardInjectEvent(Key('c', kKeyModCtrl));
+        EXPECT_TRUE(Poll());
+    }
+    for (const video::OverlaySurface other :
+         {video::OverlaySurface::Calendar, video::OverlaySurface::Dialog, video::OverlaySurface::SignInGate})
+    {
+        Reset();
+        video::g_overlay = other;
+        KeyboardInjectEvent(Key('c', kKeyModCtrl));
+        EXPECT_FALSE(Poll());
+        EndLine();
+        EXPECT_TRUE(ReaderGets() == "^c");
+    }
 
     Reset();
     core::g_login = true;

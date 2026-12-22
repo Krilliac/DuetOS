@@ -50,10 +50,15 @@
 #include "syscall/syscall.h"
 #include "drivers/audio/pcspk.h"
 #include "drivers/input/ps2mouse.h"
+#include "drivers/video/aero_start_menu.h"
+#include "drivers/video/duet_start_menu.h"
 #include "drivers/video/font8x8.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/gui_send_service.h"
 #include "drivers/video/menu.h"
+#include "drivers/video/menu_layout.h"
+#include "drivers/video/netpanel.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
 #include "mm/address_space.h"
@@ -3070,14 +3075,11 @@ constexpr u32 kTpFlagRightAlign = 0x0008;  // matches Win32 TPM_RIGHTALIGN
 constexpr u32 kTpFlagVCenterAlign = 0x0010; // matches Win32 TPM_VCENTERALIGN
 constexpr u32 kTpFlagBottomAlign = 0x0020;  // matches Win32 TPM_BOTTOMALIGN
 
-// Menu primitive geometry mirrors `kernel/drivers/video/menu.cpp` —
-// 240 px fixed width, 22 px per row, +4 px for the 2-px border on
-// top and bottom. Aligning the menu against (x, y) needs these
-// before we open, since the menu primitive itself only takes a
-// top-left anchor.
-constexpr u32 kMenuWidth = 240;
-constexpr u32 kMenuRowHeight = 22;
-constexpr u32 kMenuVPadding = 4;
+// The menu primitive only takes a top-left anchor, so aligning the popup
+// against (x, y) needs its size before it opens. That size comes from
+// `kernel/drivers/video/menu_layout.h` (kMenuPanelWidth, MenuPanelHeightFor),
+// the same helpers the menu paints and hit-tests with: a private copy of the
+// row height here went stale when the rows grew.
 
 // Wire format the userland TrackPopupMenu thunk packs onto the
 // caller's stack and passes via rdi. Fixed-size to keep the
@@ -3349,18 +3351,22 @@ void DoWinTrackPopup(arch::TrapFrame* frame)
     for (u32 i = 0; i < req.count; ++i)
     {
         const TpItemWire& w = req.items[i];
-        for (u32 c = 0; c < kTpLabelMax; ++c)
+        for (u32 c = 0, tabs = 0; c < kTpLabelMax; ++c)
         {
             char ch = w.label[c];
             // Sanitise: replace non-printable / non-ASCII with
             // '?' so the menu renderer doesn't trip on stray
-            // bytes. Spaces and printable ASCII pass through.
+            // bytes. Spaces and printable ASCII pass through, and so
+            // does the first TAB: it splits "Label\tShortcut"
+            // (menu_layout.h draws the shortcut right-aligned).
             if (ch == '\0')
             {
                 g_tp_labels[i][c] = '\0';
                 break;
             }
-            if (ch < 0x20 || static_cast<unsigned char>(ch) > 0x7E)
+            if (ch == '\t' && tabs == 0)
+                ++tabs;
+            else if (ch < 0x20 || static_cast<unsigned char>(ch) > 0x7E)
                 ch = '?';
             g_tp_labels[i][c] = ch;
         }
@@ -3407,13 +3413,13 @@ void DoWinTrackPopup(arch::TrapFrame* frame)
     //   TPM_BOTTOMALIGN  → menu bottom edge at screen_y (shift up by h)
     // Anchor math uses the root panel's height — submenus open
     // adjacent to their parent rows and don't grow the root.
-    const u32 menu_h = req.root_count * kMenuRowHeight + kMenuVPadding;
+    const u32 menu_h = MenuPanelHeightFor(g_tp_items, req.root_count);
     i64 ax = static_cast<i64>(req.screen_x);
     i64 ay = static_cast<i64>(req.screen_y);
     if ((req.flags & kTpFlagCenterAlign) != 0)
-        ax -= static_cast<i64>(kMenuWidth / 2);
+        ax -= static_cast<i64>(kMenuPanelWidth / 2);
     else if ((req.flags & kTpFlagRightAlign) != 0)
-        ax -= static_cast<i64>(kMenuWidth);
+        ax -= static_cast<i64>(kMenuPanelWidth);
     if ((req.flags & kTpFlagVCenterAlign) != 0)
         ay -= static_cast<i64>(menu_h / 2);
     else if ((req.flags & kTpFlagBottomAlign) != 0)
@@ -3432,9 +3438,27 @@ void DoWinTrackPopup(arch::TrapFrame* frame)
         ay = 0;
     else if (ay > max_ay)
         ay = max_ay;
-    MenuOpen(g_tp_items, req.root_count, static_cast<u32>(ax), static_cast<u32>(ay), kTrackPopupSentinelCtx);
-    MenuSetCancelNotify(&TrackPopupMenuCancelled);
-    DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+    if (!OverlayAllowsProgramPopup(OverlayKeyboardOwner()))
+    {
+        // The user has something of the shell's open: the console (it has the
+        // keys, a password prompt's included), a start menu, the launcher, a
+        // flyout, a dialog. Admission above only asks for the active window,
+        // which opening those does not change, so a program must not be able
+        // to take one down, or to put a popup under it, and collect what the
+        // user types next. The popup is refused: the call returns 0, as for
+        // an owner that is not eligible. (A context menu that the user's own
+        // right press opens does close a flyout: boot_tasks.cpp.)
+        TrackPopupCompleteFromKernel(0);
+    }
+    else
+    {
+        // Not a panel the user opened, only the pointer resting on the dock.
+        if (NetPanelCurrentMode() == NetPanelMode::Preview)
+            NetPanelClose();
+        MenuOpen(g_tp_items, req.root_count, static_cast<u32>(ax), static_cast<u32>(ay), kTrackPopupSentinelCtx);
+        MenuSetCancelNotify(&TrackPopupMenuCancelled);
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+    }
     CompositorUnlock();
 
     SerialWrite("[win32/menu] track_popup hwnd=");

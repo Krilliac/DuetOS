@@ -8,10 +8,13 @@
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/modal_input.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/sound_cue.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
+#include "sched/sched.h"
+#include "security/auth.h"
 #include "sync/spinlock.h"
 
 namespace duetos::drivers::video
@@ -51,6 +54,9 @@ struct State
     // DialogRequirePause: no answer counts until the user has paused.
     bool needs_pause;
     u64 last_input_tick; // when needs_pause: the last press or key, or the opening
+    // The session that opened the dialog (AuthSessionSnapshot::generation).
+    // Its answer runs only while that session still has the slot.
+    u64 session_generation;
 };
 
 struct PendingDialog
@@ -62,7 +68,11 @@ struct PendingDialog
     DialogResultFn cb;
     void* user;
     char input_buf[kDialogInputMax];
-    bool remote; // State::remote at resolve time
+    bool remote;            // State::remote at resolve time
+    u64 session_generation; // State::session_generation
+    const char* title;      // State::title (a string literal of the opener)
+    bool session_cancelled; // closed by DialogCancelForSessionChange, not by the user
+    bool opener_returned;   // DialogOpenerCameBack: the next session is the opener's account again
 };
 
 constinit State g_state = {};
@@ -94,6 +104,7 @@ void ResetState()
     g_state.remote = false;
     g_state.needs_pause = false;
     g_state.last_input_tick = 0;
+    g_state.session_generation = 0;
 }
 
 bool CalledFromRemoteLine()
@@ -167,6 +178,10 @@ void Resolve(DialogResult r)
             g_pending.cb = g_state.cb;
             g_pending.user = g_state.user;
             g_pending.remote = g_state.remote;
+            g_pending.session_generation = g_state.session_generation;
+            g_pending.title = g_state.title;
+            g_pending.session_cancelled = false;
+            g_pending.opener_returned = false;
             for (u32 i = 0; i < kDialogInputMax; ++i)
             {
                 g_pending.input_buf[i] = g_state.input_buf[i];
@@ -197,6 +212,7 @@ bool MessageBoxOpen(const char* title, const char* body, DialogResultFn cb, void
     g_state.input_len = 0;
     g_state.focus_cancel = false;
     g_state.remote = CalledFromRemoteLine();
+    g_state.session_generation = duetos::core::AuthCurrentSession().generation;
     StoreKind(DialogKind::Message);
     SoundCueChime();
     return true;
@@ -223,6 +239,7 @@ bool InputBoxOpen(const char* title, const char* prompt, const char* default_tex
     }
     g_state.input_buf[g_state.input_len] = '\0';
     g_state.remote = CalledFromRemoteLine();
+    g_state.session_generation = duetos::core::AuthCurrentSession().generation;
     StoreKind(DialogKind::Input);
     SoundCueChime();
     return true;
@@ -266,17 +283,74 @@ bool DialogDrainResolved()
         g_pending.user = nullptr;
         g_pending.firing = (item.cb != nullptr);
     }
-    if (item.kind == DialogKind::Message && item.result == DialogResult::Cancel)
+    // Answered for the session that opened it. If another session has the
+    // slot now (a change that raised no gate and has not handed the desktop
+    // over yet), the opener hears Cancel: callbacks check authority against
+    // the session current when they run, which would be the wrong one.
+    // The session is read here, right before the callback and outside
+    // g_pending_lock (the probe takes the auth lock), so a change between
+    // the entry of this function and the callback is seen too.
+    const bool other_session = item.session_generation != duetos::core::AuthCurrentSession().generation;
+    if (other_session)
+        item.result = DialogResult::Cancel;
+    // Nobody pressed Cancel when the session ended the dialog: no error cue.
+    const bool ended_by_session = other_session || item.session_cancelled;
+    if (item.kind == DialogKind::Message && item.result == DialogResult::Cancel && !ended_by_session)
         SoundCueError();
     if (item.cb != nullptr)
     {
+        // The opener's own toast ("rename cancelled") would read as if the
+        // user had cancelled, and its history row would be listed for the next
+        // account: the handover scrub ran before it. The notice below says
+        // what happened instead.
+        if (ended_by_session)
+            NotifyMuteTask(duetos::sched::CurrentTaskId());
         const char* text =
             (item.result == DialogResult::Ok && item.kind == DialogKind::Input) ? item.input_buf : nullptr;
         item.cb(item.result, text, item.user);
+        if (ended_by_session)
+            NotifyMuteTask(0);
         sync::SpinLockGuard guard(g_pending_lock);
         g_pending.firing = false;
     }
+    if (ended_by_session)
+    {
+        // The user who locked the screen and came back
+        // is told once what happened to the box; the next user is told
+        // nothing about a box that was never theirs. "Came back" is the
+        // same session (idle lock) or the same account in a new one (the
+        // keyboard lock logs out; the gate's admission says so).
+        // The notice is a sentence (titles are written in capitals), and
+        // it stays longer than a default toast: it comes up right behind
+        // the sign-in screen. The notification history keeps it as well.
+        constexpr u32 kClosedNoticeTtlTicks = 8;
+        const bool told = item.session_cancelled && (!other_session || item.opener_returned);
+        char notice[kDialogInputMax + 40];
+        u32 n = 0;
+        if (told && item.title != nullptr)
+        {
+            for (u32 i = 0; item.title[i] != '\0' && n < kDialogInputMax; ++i)
+            {
+                const char ch = item.title[i];
+                notice[n++] = (i != 0 && ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+            }
+            for (const char* tail = " was closed when the screen locked"; *tail != '\0'; ++tail)
+                notice[n++] = *tail;
+        }
+        notice[n] = '\0';
+        if (n != 0)
+        {
+            CompositorLock();
+            NotifyShowFor(notice, kClosedNoticeTtlTicks);
+            CompositorUnlock();
+        }
+    }
     return true;
+}
+
+bool DialogContains(u32 x, u32 y)
+{
+    return LoadKind() != DialogKind::None && CurrentLayout().panel.Contains(x, y);
 }
 
 bool DialogFeedKey(u16 keycode, bool is_release, u8 /*modifiers*/)
@@ -589,9 +663,23 @@ const char* VisibleInputSlice(u32 max_px, bool use_chrome, u32* text_px_out)
 
 } // namespace
 
-void DialogCompose()
+void DialogComposeScrim()
 {
     ModalInputCompose();
+    if (LoadKind() == DialogKind::None)
+        return;
+    const auto fb = FramebufferGet();
+    if (fb.virt == nullptr || fb.width == 0u || fb.height == 0u)
+        return;
+    // One dim layer for both looks: the glass themes dim less on a light
+    // palette, the flat themes keep the F-014 value.
+    const OverlayFrostedPalette pal = ComputeOverlayFrostedPalette(BuildDialogThemeInput(ThemeCurrent()));
+    const u32 scrim_alpha = (pal.aurora_glass && pal.is_light) ? 0x44U : 0x66U;
+    FramebufferBlendFill(0, 0, fb.width, fb.height, (scrim_alpha << 24) | 0x00080810U);
+}
+
+void DialogComposeBox()
+{
     const DialogKind kind = LoadKind();
     if (kind == DialogKind::None)
         return;
@@ -604,7 +692,7 @@ void DialogCompose()
 
     u32 cur_x = 0u;
     u32 cur_y = 0u;
-    CursorPosition(&cur_x, &cur_y);
+    OverlayCursorFor(OverlaySurface::Dialog, &cur_x, &cur_y);
     const bool hover_ok = lay.ok_btn.Contains(cur_x, cur_y);
     const bool hover_cancel = lay.cancel_btn.Contains(cur_x, cur_y);
     const bool focus_ok = (kind == DialogKind::Input) ? false : !g_state.focus_cancel;
@@ -612,10 +700,6 @@ void DialogCompose()
 
     if (pal.aurora_glass)
     {
-        const u32 scrim_alpha = pal.is_light ? 0x44U : 0x66U;
-        const u32 scrim_argb = (scrim_alpha << 24) | 0x00080810U;
-        FramebufferBlendFill(0, 0, fb.width, fb.height, scrim_argb);
-
         const u8 base = ThemeIntensityEffective(th.shadow_intensity_active);
         const u8 opacity = static_cast<u8>((static_cast<u32>(base) * 3U) / 4U);
         if (opacity > 0u)
@@ -682,9 +766,6 @@ void DialogCompose()
     }
 
     // Flat / Classic theme path — preserves F-014 opaque light panel look.
-    constexpr u32 kDimArgb = (0x66U << 24) | 0x00080810U;
-    FramebufferBlendFill(0, 0, fb.width, fb.height, kDimArgb);
-
     constexpr u32 kPanelBg = 0x00F0F0E8U;
     const u32 panel_bg = kPanelBg;
     const u32 title_bg = th.taskbar_accent;
@@ -748,6 +829,44 @@ void DialogDismiss()
         return;
     ResetState();
     FramebufferDropSnapshot();
+}
+
+void DialogCancelForSessionChange()
+{
+    // An open dialog resolves as Cancel. Its callback still runs (from the
+    // next drain) so the opener clears its own "a dialog of mine is up"
+    // state, but nothing is confirmed.
+    Resolve(DialogResult::Cancel);
+    {
+        // An answer that was given but has not run yet becomes Cancel too:
+        // the readers do not drain while the gate is up, so an OK pressed
+        // just before the lock would otherwise run in the next session.
+        sync::SpinLockGuard guard(g_pending_lock);
+        if (g_pending.pending)
+        {
+            g_pending.result = DialogResult::Cancel;
+            g_pending.session_cancelled = true;
+        }
+        for (u32 i = 0; i < kDialogInputMax; ++i)
+        {
+            g_pending.input_buf[i] = '\0';
+        }
+    }
+    // ResetState only cuts the string; the typed text itself goes as well.
+    for (u32 i = 0; i < kDialogInputMax; ++i)
+    {
+        g_state.input_buf[i] = '\0';
+    }
+    g_state.input_len = 0;
+}
+
+void DialogOpenerCameBack()
+{
+    sync::SpinLockGuard guard(g_pending_lock);
+    if (g_pending.pending && g_pending.session_cancelled)
+    {
+        g_pending.opener_returned = true;
+    }
 }
 
 } // namespace duetos::drivers::video

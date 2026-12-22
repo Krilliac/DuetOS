@@ -15,6 +15,7 @@
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/titlebar_buttons.h"
@@ -208,6 +209,11 @@ void CursorPosition(u32* x_out, u32* y_out)
 {
     *x_out = g_fix_cursor_x;
     *y_out = g_fix_cursor_y;
+}
+// Nothing lies over the windows here.
+void OverlayCursorFor(OverlaySurface, u32* x_out, u32* y_out)
+{
+    CursorPosition(x_out, y_out);
 }
 
 void ChromeTextDraw(ChromeTextRole, u32 x, u32 y, const char*, u32 fg, u32 bg, ChromeTextWeight)

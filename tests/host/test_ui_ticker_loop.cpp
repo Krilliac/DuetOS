@@ -121,6 +121,10 @@ void SpinLockRelease(SpinLock&, IrqFlags) {}
 
 namespace duetos::sched
 {
+u64 CurrentTaskId()
+{
+    return 1;
+}
 u64 SchedNowTicks()
 {
     return g_now;

@@ -7841,6 +7841,9 @@ host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool FilesCopySelectio
 host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "bool FilesPaste" w3s_e3_files_pub_paste)
 # L05 fix cycle 3: the worker's screen predicates are called through the recording fakes; the logout scrub of the Files clip, Notes undo-past-an-open and the own-temp save refusal run on the real functions.
 host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "void FilesResetForLogout" w3s_e3_files_reset_logout)
+# rv-4: an armed two-step delete is scrubbed with the clip. The real Pending enum and ClearPending.
+fuvm_extract_span(w3s_e3_desktop_authz apps/files.cpp "enum class Pending : u8\n{" "\n};" w3s_e3_files_pending_enum)
+host_kernel_function(w3s_e3_desktop_authz apps/files.cpp "void ClearPending" w3s_e3_files_clear_pending)
 host_kernel_function(w3s_e3_desktop_authz apps/notes.cpp "bool NotesUndo" w3s_e3_notes_undo)
 host_kernel_function(w3s_e3_desktop_authz apps/notes_persist.cpp "bool SameVolumePath" w3s_e3_notes_same_volume_path)
 host_kernel_function(w3s_e3_desktop_authz apps/notes.cpp "void PushUndo" w3s_e3_notes_push_undo)
@@ -9909,6 +9912,16 @@ fuvm_extract_span(lg_broker_sak_prompt security/broker.cpp "enum class PromptReq
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool PromptYieldsToGate" lg_bsp_prompt_yields_to_gate)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool DefaultPromptGui" lg_bsp_default_prompt_gui)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool DefaultPromptCli" lg_bsp_default_prompt_cli)
+fuvm_extract_span(lg_broker_sak_prompt security/broker.cpp "enum class PromptResult : u8" "};" lg_bsp_prompt_result)
+host_kernel_function(lg_broker_sak_prompt security/broker.cpp "PromptResult RunPrompt" lg_bsp_run_prompt)
+host_kernel_function_optional(lg_broker_sak_prompt security/secure_attention.cpp "void TextConsolePaint" lg_bsp_text_paint)
+# sv4-2: no prompt under the sign-in gate, and a gate that comes up ends one.
+fuvm_extract_span(lg_broker_sak_prompt security/broker.cpp "constexpr u32 kDeferredReasonMax" "DeferredSlot g_deferred{};" lg_bsp_deferred)
+host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void ZeroBuf" lg_bsp_zero_buf)
+host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void StrCopyBounded" lg_bsp_str_copy)
+host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool BrokerKbdReaderPumpDeferred" lg_bsp_pump)
+fuvm_extract_span(lg_broker_sak_prompt core/boot_tasks.cpp
+    "        if (duetos::security::BrokerKbdReaderPumpDeferred())" "            continue;\n        }" lg_bsp_reader_pump)
 
 # LG-input-keyboard (RBAC v1 Secure Attention Key, review fix): the on-screen
 # keyboard is pointer-driven (the mouse queue has no provenance), so its
@@ -10815,7 +10828,7 @@ fuvm_extract_span(
 fuvm_extract_span(
     compositor_submit_unlocked
     core/boot_tasks.cpp
-    "        if (duetos::drivers::video::QuakeShellIsTargetOpen())\n        {"
+    "        if (keys == OverlaySurface::QuakeShell)\n        {"
     "                if (consumed)\n                {\n                    continue;\n                }\n            }\n        }"
     submit_quake_block
 )
@@ -11781,9 +11794,11 @@ fuvm_extract_span(
     dp_sec_win32_cfg_input
     core/boot_tasks.cpp
     "        // Track async keyboard state BEFORE the early"
-    "                    duetos::drivers::video::CompositorUnlock();\n                }\n            }\n            continue;\n        }"
+    "        // Software auto-repeat suppression"
     dp_sec_boot_kbd_span
 )
+host_kernel_function(dp_sec_win32_cfg_input core/boot_tasks.cpp "void PostKeyUpLocked" dp_sec_boot_key_up)
+host_kernel_function(dp_sec_win32_cfg_input core/boot_tasks.cpp "void LetGoWindowKeysLocked" dp_sec_boot_keys_let_go)
 
 add_test(
     NAME dp_sec_core_diag_contract
@@ -12005,7 +12020,7 @@ add_host_test(win_timer_loop)
 host_kernel_function(win_timer_loop core/boot_tasks.cpp "void WinTimerTickerTask" wtl_task)
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "void CadenceKickLocked" wtl_kick)
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "void TooltipSchedule" wtl_tooltip_schedule)
-host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WidgetTooltipTrack" wtl_tooltip_track)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WidgetTooltipTrack" wtl_tooltip_track)
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WidgetTooltipRender" wtl_tooltip_render)
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WindowAnimate" wtl_animate)
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WindowAnimateStepOne" wtl_animate_step_one)
@@ -12401,6 +12416,7 @@ host_kernel_function(display_trial_return core/session_restore.cpp "void Session
 fuvm_extract_span(display_trial_return core/session_restore.cpp "    const bool held = HeldWinArmed();\n" "        AppendU32(dst, &pos, cap, hgt);\n        Append(dst, &pos, cap, \"\\n\");\n    }\n" dtr_session_window_lines)
 host_kernel_function(display_trial_return drivers/video/widget.cpp "u32 DesktopLayoutHoldEpoch" dtr_layout_hold_epoch)
 host_kernel_function(display_trial_return drivers/video/widget.cpp "bool DesktopLayoutHoldBounds" dtr_layout_hold_bounds)
+host_kernel_function(display_trial_return core/boot_tasks.cpp "void CloseOverlaysForQuickLauncher" dtr_close_overlays)
 host_kernel_function(display_trial_return core/boot_tasks.cpp "void StartMenuToggleLocked" dtr_start_menu_toggle_locked)
 host_kernel_function(display_trial_return core/boot_tasks.cpp "void WinTimerTickerTask" dtr_win_timer_ticker_task)
 fuvm_extract_span(display_trial_return core/boot_tasks.cpp "        if (resize.active)\n        {\n            resize.window = duetos::drivers::video::WindowResolvePublicHandle(resize.window_identity);" "        if (sb_drag.active)\n" dtr_stale_resize)
@@ -12421,13 +12437,6 @@ target_compile_definitions(test_fb_restart_frames PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(fb_restart_frames drivers/video/framebuffer.cpp "void FramebufferTeardown" fbr_teardown)
 host_kernel_function(fb_restart_frames drivers/video/framebuffer.cpp "void FramebufferDropComposeBuffers" fbr_drop_compose_buffers)
 fuvm_extract_span(fb_restart_frames core/boot_bringup.cpp "            duetos::drivers::video::CompositorLock();\n            duetos::drivers::video::FramebufferTeardown();" "            duetos::drivers::video::CompositorUnlock();\n" fbr_restart_hook)
-
-# m-display (ux-1): the text of a bitmap-theme toast is readable on its panel
-# (High Contrast drew white on yellow).
-add_host_test(notify_toast_ink)
-target_compile_definitions(test_notify_toast_ink PRIVATE DUETOS_HOST_TEST=1)
-host_kernel_function(notify_toast_ink drivers/video/notify.cpp "u32 KindPanelRgb" nti_kind_panel_rgb)
-fuvm_extract_span(notify_toast_ink drivers/video/notify.cpp "        const u32 panel_rgb = KindPanelRgb(g_toast.kind, th.taskbar_accent);\n" "\n        Compose compose_ctx{};\n" nti_bitmap_toast_colours)
 
 # LG-02: UI sound cues are raised under the compositor lock, so a caller must
 # never wait out the tone.
@@ -12603,13 +12612,11 @@ add_host_test(duet_start_menu)
 # and the memory / uptime readouts that replaced the FPS figure.
 add_host_test(shell_chrome_layout)
 
-# fx-shell review: no hover tooltip arms or paints while a shell overlay (popup menu, Quick Launcher, Alt+Tab HUD, Duet or
-# Aero start menu) is up. Compiles the kernel's own WidgetTooltipTrack / WidgetTooltipRender against recording stand-ins.
+# fx-shell review: no hover tooltip arms or paints under any surface of the overlay list (overlay_surfaces.h). Compiles the kernel's own WidgetTooltipTrack / WidgetTooltipRender against recording stand-ins.
 add_host_test(shell_overlay_guard)
-host_kernel_function_optional(shell_overlay_guard drivers/video/widget.cpp "bool ShellOverlayIsOpen" sog_shell_overlay_is_open)
 host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void CadenceKickLocked" sog_cadence_kick)
 host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void TooltipSchedule" sog_tooltip_schedule)
-host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTooltipTrack" sog_tooltip_track)
+host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "bool WidgetTooltipTrack" sog_tooltip_track)
 host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTooltipRender" sog_tooltip_render)
 
 # fx-shell review: a path chosen in the start menu or the Quick Launcher is split into the folder names Files walks
@@ -12652,6 +12659,7 @@ host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "b
 host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "bool DuetStartMenuFeedChar" soh_ds_feed_char)
 host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "QuickLaunchAction DuetStartMenuTakePendingAction" soh_ds_take_pending)
 host_kernel_function_optional(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetStartMenuResetForLogout" soh_ds_reset_for_logout)
+host_kernel_function(shell_overlay_handover core/boot_tasks.cpp "bool CloseFlyoutsExceptLocked" soh_close_flyouts)
 host_kernel_function(shell_overlay_handover core/boot_tasks.cpp "void CloseOverlaysForQuickLauncher" soh_close_overlays)
 host_kernel_function_optional(shell_overlay_handover core/boot_tasks.cpp "void ShellOverlaysCloseForGate" soh_overlays_close_for_gate)
 host_kernel_function(shell_overlay_handover security/login.cpp "void LoginActiveStore" soh_login_active_store)
@@ -12672,6 +12680,9 @@ target_sources(test_drive_index_refresh PRIVATE "${CMAKE_SOURCE_DIR}/../../kerne
 # fx-shell: static guard that the kernel still calls the pieces above (start routing and its input line, popup, dock,
 # stats, wallpaper, the shared overlay predicate, FilesOpenPath). Runs without a build.
 add_test(NAME shell_first_impression_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-shell-first-impression-contract.py")
+
+# What DesktopCompose paints over the windows is in overlay_surfaces.h, in the same order.
+add_test(NAME overlay_paint_order_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-overlay-paint-order-contract.py")
 
 # fx-bar-shadow: no gap between an object and its soft shadow. Real
 # shadow.cpp against the baked atlas (shared with shadow_edge_join), and the
@@ -13758,6 +13769,7 @@ add_test(NAME guest_log_reading_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_
 # n-usb-smokes: the sign-in screen's own repaint keeps the mouse pointer.
 add_host_test(login_cursor)
 target_compile_definitions(test_login_cursor PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(login_cursor security/login.cpp "void GuiPaintFrame" login_cursor_gui_paint)
 host_kernel_function(login_cursor security/login.cpp "void GuiRepaint" login_cursor_gui_repaint)
 add_test(NAME pointer_pictures_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-pointer-pictures-contract.py")
 
@@ -14462,14 +14474,27 @@ target_sources(test_hid_keyboard_nav_keys PRIVATE "${CMAKE_SOURCE_DIR}/../../ker
 # MouseReaderTask's own steps from a packet to the apps (tests/host/mouse_reader_steps.h).
 function(mouse_reader_steps target)
     fuvm_extract_span(${target} core/boot_tasks.cpp
-        "        // Apply primary/secondary button swap if enabled." "// a mouse press voids banked foreground grants"
+        "        // Apply primary/secondary button swap if enabled." "line_arbiter.desktop.Deliver(p.source, buttons_eff);"
         ${target}_steps/mrs_mask)
     fuvm_extract_span(${target} core/boot_tasks.cpp
-        "        if (press_edge && menu_handled && !composed_this_iter)"
+        "        using duetos::drivers::video::OverlaySurface;\n        pointer.Step("
+        "// a mouse press voids banked foreground grants"
+        ${target}_steps/mrs_edges)
+    fuvm_extract_span(${target} core/boot_tasks.cpp
+        "        const auto pressed_on = [&](OverlaySurface surface)" "pointer.left.PressedOn(surface); };"
+        ${target}_steps/mrs_pressed_on)
+    fuvm_extract_span(${target} core/boot_tasks.cpp
+        "        if (pressed_on(OverlaySurface::Desktop))\n        {\n            const auto hit ="
         "hit != duetos::drivers::video::kWindowInvalid)\n            {"
         ${target}_steps/mrs_window)
     fuvm_extract_span(${target} core/boot_tasks.cpp
-        "            if (!apps_served && !line_arbiter.apps.NeedsCancel(p.source))" "\n            }\n"
+        "        if (press_edge && menu_handled)\n        {\n            pointer.left.shell = true;" "\n        }"
+        ${target}_steps/mrs_shell)
+    fuvm_extract_span(${target} core/boot_tasks.cpp
+        "        const bool moves_reach_below = " "pointer.BelowSeesMoves();"
+        ${target}_steps/mrs_moves)
+    fuvm_extract_span(${target} core/boot_tasks.cpp
+        "        if ((moves_reach_below || line_arbiter.apps.Held()) && !apps_served" "\n        }"
         ${target}_steps/mrs_route)
     target_include_directories(test_${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/${target}_steps")
 endfunction()
@@ -14771,3 +14796,195 @@ host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "u8 TryReadScan
 host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "KeyEvent ReadKeyRings" ppc_read_key_rings)
 host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" ppc_read_event)
 host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "void KeyboardInjectEvent" ppc_inject_event)
+
+# m-overlays: the overlay that is drawn on top gets the keys and the clicks, and nothing below sees the pointer.
+# A span or function the tree does not have yet extracts as an empty fragment, so each fixture builds and the missing
+# behaviour fails at run time.
+function(host_kernel_span_optional target source begin_marker end_marker output)
+    set(path "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/${source}")
+    file(READ "${path}" contents)
+    string(FIND "${contents}" "${begin_marker}" start)
+    if(start LESS 0)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${output}.inc" CONTENT "\n")
+        target_include_directories(test_${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    else()
+        fuvm_extract_span(${target} ${source} "${begin_marker}" "${end_marker}" ${output})
+    endif()
+endfunction()
+# The mouse reader's state and whole loop body and the keyboard reader's overlay branches (verbatim spans of
+# kernel/core/boot_tasks.cpp), the start-menu toggle and the overlay closer, over stand-in surfaces that record who
+# got what: a table of every surface times every input, made from the kernel's own list
+# (drivers/video/overlay_surfaces.h). The spans that name the rule are optional, so the fixture also builds against
+# a tree without it, and fails there at run time.
+add_host_test(overlay_input_order)
+# The readers are kernel code, which is not built with these.
+target_compile_options(test_overlay_input_order PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/drivers/video/overlay_order.cpp")
+    target_sources(test_overlay_input_order
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/drivers/video/overlay_order.cpp")
+endif()
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "inline constexpr duetos::u32 kMenuCtxTaskbarTab" "kMenuActionCycleTheme = 77u;" oio_menu_ids)
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "    struct DragState\n" "    static PendingMousePacket pending" oio_reader_state)
+host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
+    "            continue;\n        }\n\n        // Apply primary/secondary button swap if enabled."
+    "        line_arbiter.desktop.Deliver(p.source, buttons_eff);"
+    oio_reader_buttons)
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "        // In TTY mode the cursor is hidden and windows aren't"
+    "            ExecuteTopStripAction(top_strip_mouse_action);\n        }"
+    oio_reader_body)
+# UX2-2: the tail of DesktopCompose, for where the on-screen keyboard is painted while a dialog is up.
+host_kernel_span_optional(overlay_input_order drivers/video/widget.cpp
+    "    const bool osk_over_scrim" "    DialogComposeBox();" oio_compose_tail)
+# The keyboard reader, from the drag-and-drop branch to the app chords, and the on-screen keyboard chord (UX-2).
+host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
+    "        using duetos::drivers::video::OverlaySurface;\n        const OverlaySurface keys" "            continue;\n        }"
+    oio_key_owner)
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "        // DnD active: Esc cancels the drag, every other"
+    "        // Ctrl+C / Ctrl+X / Ctrl+V in the Files disk view"
+    oio_key_chain)
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "        if (ctrl && alt && !shift && !meta && (ev.code == 'o' || ev.code == 'O'))"
+    "            continue;\n        }"
+    oio_osk_chord)
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "\n        if (meta && !alt && !ctrl && (ev.code == '`' || ev.code == '~'))"
+    "quake-shell toggle\\n\");\n            continue;\n        }"
+    oio_quake_hotkey)
+# Both edges of a key (sv4-1): the reader's release branch and the messages for the active window's program.
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "        if (ev.is_release && ev.code != kKeyNone)\n        {\n            last_release_code = ev.code;"
+    "        // Software auto-repeat suppression" oio_key_release)
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "        // PE-routed keystrokes. When the active window belongs"
+    "        // App-routed keystrokes. When the active window is an" oio_key_to_window)
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "        if (!ctrl && !alt && ev.code == kKeyF1)" "            continue;\n        }" oio_f1)
+host_kernel_function_optional(overlay_input_order core/boot_tasks.cpp "void PostKeyUpLocked" oio_key_up)
+host_kernel_function_optional(overlay_input_order core/boot_tasks.cpp "void LetGoWindowKeysLocked" oio_keys_let_go)
+host_kernel_function(overlay_input_order drivers/video/widget.cpp "void SetDisplayMode" oio_set_display_mode)
+# The top strip's drop-down is open only while it is on the screen (rv4-1): the strip's own predicate and press.
+host_kernel_function(overlay_input_order drivers/video/top_strip.cpp "TopStripLayout CurrentTopLayout" oio_strip_layout)
+host_kernel_function(overlay_input_order drivers/video/top_strip.cpp "bool TopStripIsMenuOpen" oio_strip_is_open)
+host_kernel_function(overlay_input_order drivers/video/top_strip.cpp "void TopStripCloseMenu" oio_strip_close)
+host_kernel_function(overlay_input_order drivers/video/top_strip.cpp "bool TopStripHandleClick" oio_strip_click)
+host_kernel_function_optional(overlay_input_order core/boot_tasks.cpp "bool CloseFlyoutsExceptLocked" oio_close_flyouts)
+host_kernel_function(overlay_input_order core/boot_tasks.cpp "void CloseOverlaysForQuickLauncher" oio_close_overlays)
+host_kernel_function_optional(overlay_input_order core/boot_tasks.cpp "void QuakeShellToggleExclusive" oio_quake_toggle_exclusive)
+host_kernel_function(overlay_input_order core/boot_tasks.cpp "void StartMenuToggleLocked" oio_start_menu_toggle)
+# The modal dialog is the top of that order and belongs to the session that opened it: the gate and the desktop
+# handover end it (rest-1, kernel-core-1). The dialog's own state machine, the gate and the scrub table, verbatim.
+fuvm_extract_span(overlay_input_order drivers/video/dialog.cpp
+    "enum class DialogKind : u8"
+    "    return g_pending.pending || g_pending.firing;\n}"
+    oio_dialog_state)
+host_kernel_function(overlay_input_order drivers/video/dialog.cpp "void Resolve" oio_dialog_resolve)
+host_kernel_function(overlay_input_order drivers/video/dialog.cpp "bool InputBoxOpen" oio_dialog_input_box_open)
+host_kernel_function(overlay_input_order drivers/video/dialog.cpp "bool MessageBoxOpen" oio_dialog_message_box_open)
+host_kernel_function(overlay_input_order drivers/video/dialog.cpp "bool DialogIsActive" oio_dialog_is_active)
+host_kernel_function(overlay_input_order drivers/video/dialog.cpp "bool DialogDrainResolved" oio_dialog_drain)
+host_kernel_function(overlay_input_order drivers/video/dialog.cpp "bool DialogFeedKey" oio_dialog_feed_key)
+host_kernel_function(overlay_input_order drivers/video/dialog.cpp "bool DialogFeedChar" oio_dialog_feed_char)
+host_kernel_function(overlay_input_order drivers/video/dialog.cpp "bool DialogOnPress" oio_dialog_on_press)
+host_kernel_function_optional(overlay_input_order drivers/video/dialog.cpp "bool DialogContains" oio_dialog_contains)
+host_kernel_function_optional(overlay_input_order drivers/video/dialog.cpp "void DialogCancelForSessionChange" oio_dialog_cancel_for_session_change)
+host_kernel_function(overlay_input_order core/boot_tasks.cpp "void ShellOverlaysCloseForGate" oio_overlays_close_for_gate)
+host_kernel_function(overlay_input_order security/login.cpp "void LoginActiveStore" oio_login_active_store)
+host_kernel_function(overlay_input_order security/login.cpp "void ClearField" oio_login_clear_field)
+host_kernel_function(overlay_input_order security/login.cpp "void LoginStart" oio_login_start)
+fuvm_extract_span(overlay_input_order security/login.cpp "struct DesktopScrubHook\n{" "\n};" oio_scrub_hook_struct)
+fuvm_extract_span(overlay_input_order security/login.cpp "constexpr DesktopScrubHook kDesktopScrubHooks[] = {" "\n};" oio_scrub_hook_table)
+host_kernel_function(overlay_input_order security/login.cpp "void ScrubDesktopAppState" oio_scrub_app_state)
+# UX-3: the gate's admission itself, for "the same account comes back after a keyboard lock" (a new session).
+host_kernel_function(overlay_input_order security/login.cpp "void HandDesktopTo" oio_hand_desktop)
+host_kernel_function_optional(overlay_input_order drivers/video/dialog.cpp "void DialogOpenerCameBack" oio_dialog_opener_came_back)
+# video-ui-4: TrackPopupMenu aligns against the popup's real size (menu_layout.h), not a private copy of the old
+# 22 px rows. The syscall's own alignment lines over the real layout helpers.
+add_host_test(track_popup_align)
+fuvm_extract_span(track_popup_align subsystems/win32/window_syscall.cpp
+    "constexpr u32 kTpFlagCenterAlign = 0x0004;" "constexpr u32 kTpFlagBottomAlign = 0x0020;" tpa_flags)
+host_kernel_span_optional(track_popup_align subsystems/win32/window_syscall.cpp
+    "constexpr u32 kMenuWidth = 240;" "constexpr u32 kMenuVPadding = 4;" tpa_private_geometry)
+fuvm_extract_span(track_popup_align subsystems/win32/window_syscall.cpp
+    "    const u32 menu_h =" "        ay -= static_cast<i64>(menu_h);" tpa_align)
+# video-ui-7: one TAB survives the syscall's label sanitiser, so "Copy\tCtrl+C" reaches the shortcut column.
+fuvm_extract_span(track_popup_align subsystems/win32/window_syscall.cpp
+    "\n        for (u32 c = 0" "        g_tp_labels[i][kTpLabelMax] = '\\0';" tpa_label_sanitise)
+# sv2-3: a program may not take the kernel console down with a popup; the syscall's own opening lines.
+fuvm_extract_span(track_popup_align subsystems/win32/window_syscall.cpp
+    "    else if (ay > max_ay)" "    CompositorUnlock();" tpa_open)
+# The sign-in gate covers the desktop on the themes whose wallpaper does not fill the frame.
+add_host_test(login_gate_opaque)
+fuvm_extract_span(login_gate_opaque security/login.cpp
+    "    FramebufferBeginCompose();\n\n    // 1. Backdrop" "    WallpaperPaint(ThemeCurrent().desktop_bg);" lgo_backdrop)
+# The gate in text mode hides the session's console and is painted itself; the console belongs to the session. The
+# gate's own code over the real console.
+add_host_test(login_text_mode_gate)
+target_compile_definitions(test_login_text_mode_gate PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(test_login_text_mode_gate PRIVATE -Wno-unused-function)
+target_sources(
+    test_login_text_mode_gate
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_capture.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp"
+)
+target_link_libraries(test_login_text_mode_gate PRIVATE Threads::Threads)
+fuvm_extract_span(login_text_mode_gate security/login.cpp "struct State\n{" "\n};" ltm_state)
+host_kernel_function(login_text_mode_gate security/login.cpp "void LoginActiveStore" ltm_active_store)
+host_kernel_function(login_text_mode_gate security/login.cpp "void ClearField" ltm_clear_field)
+host_kernel_function(login_text_mode_gate security/login.cpp "void ScrubText" ltm_scrub_text)
+fuvm_extract_span(login_text_mode_gate security/login.cpp
+    "void ScrubConsoleOtp()\n{" "// GUI login UI" ltm_console_to_text_form)
+host_kernel_function(login_text_mode_gate security/login.cpp "bool GuiTrySubmit" ltm_gui_try_submit)
+host_kernel_function(login_text_mode_gate security/login.cpp "bool GuiFeedKey" ltm_gui_feed_key)
+host_kernel_function(login_text_mode_gate security/login.cpp "void LoginStart" ltm_login_start)
+host_kernel_function(login_text_mode_gate security/login.cpp "void LoginRepaint" ltm_login_repaint)
+host_kernel_function(login_text_mode_gate security/login.cpp "bool FeedKeyImpl" ltm_feed_key)
+host_kernel_function(login_text_mode_gate security/login.cpp "LoginMode GateModeForDisplay" ltm_gate_mode)
+host_kernel_function(login_text_mode_gate security/login.cpp "void ReopenGateIn" ltm_reopen_in)
+host_kernel_function(login_text_mode_gate security/login.cpp "void LoginLock" ltm_login_lock)
+host_kernel_function(login_text_mode_gate security/login.cpp "void LoginReopenGate" ltm_reopen)
+# What is on the screen in text mode, from the kernel's own console and its branch of DesktopCompose: the elevation
+# prompt and the Ctrl+Alt+Del notice before anyone has to answer them.
+add_host_test(text_mode_console)
+target_compile_definitions(test_text_mode_console PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(test_text_mode_console PRIVATE -Wno-unused-function)
+target_sources(
+    test_text_mode_console
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_capture.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp"
+)
+target_link_libraries(test_text_mode_console PRIVATE Threads::Threads)
+host_kernel_function(text_mode_console drivers/video/widget.cpp "void SetDisplayMode" tmc_set_display_mode)
+fuvm_extract_span(text_mode_console drivers/video/widget.cpp
+    "    if (g_display_mode == DisplayMode::Tty)" "        return;\n    }" tmc_compose)
+host_kernel_function_optional(text_mode_console security/secure_attention.cpp "void TextConsolePaint" tmc_text_paint)
+fuvm_extract_span(text_mode_console security/secure_attention.cpp
+    "    // take over. Say so, and run a waiting request's prompt right here.\n"
+    "        return SakResult::Returned;\n    }" tmc_sak_notice)
+host_kernel_function(text_mode_console security/broker.cpp "bool PromptYieldsToGate" tmc_yields_to_gate)
+host_kernel_function(text_mode_console security/broker.cpp "bool DefaultPromptCli" tmc_prompt_cli)
+fuvm_extract_span(text_mode_console security/broker.cpp "enum class PromptResult : u8" "};" tmc_prompt_result)
+fuvm_extract_span(text_mode_console security/broker.cpp "enum class PromptRequest : u8" "return PromptRequest::Ended;\n}" tmc_prompt_request)
+host_kernel_function(text_mode_console security/broker.cpp "PromptResult RunPrompt" tmc_run_prompt)
+host_kernel_function(text_mode_console shell/shell_core.cpp "void CmdConsole" tmc_cmd_console)
+host_kernel_function(text_mode_console drivers/video/theme.cpp "void ThemeApplyToAll" tmc_theme_apply)
+# UX2-3: the flat toast's text is drawn in an ink that reads on the toast's own fill (white on High Contrast's
+# yellow measured 1.07:1; m-display ux-1). KindPanelRgb and the lines of NotifyRedraw that bind fill, border and ink.
+add_host_test(notify_toast_ink)
+target_compile_definitions(test_notify_toast_ink PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(notify_toast_ink drivers/video/notify.cpp "u32 KindPanelRgb" nti_kind_panel)
+fuvm_extract_span(notify_toast_ink drivers/video/notify.cpp
+    "        const u32 panel_rgb = KindPanelRgb(" "        Compose compose_ctx{};" nti_flat_bind)
+# sv2-5, sv3-2: the history ring, and the mute a dialog ended by a session change puts on its Cancel callback.
+fuvm_extract_span(notify_toast_ink drivers/video/notify.cpp
+    "struct HistorySlot\n{" "        ++g_history_count;\n    return true;\n}" nti_history)
+host_kernel_function(notify_toast_ink drivers/video/notify.cpp "void NotifyMuteTask" nti_mute)
+host_kernel_function(notify_toast_ink drivers/video/notify.cpp "void NotifyShowKindFor" nti_show)

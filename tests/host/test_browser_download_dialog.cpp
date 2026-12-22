@@ -26,6 +26,9 @@ u32 g_double_click_ticks = 50;
 u32 g_saved = 0;
 u32 g_freed = 0;
 char g_said[96] = {};
+u64 g_session = 7;      // its generation
+bool g_muted = false;   // toasts of this task go nowhere
+u32 g_closed_notes = 0; // "... was closed when the screen locked"
 u8 g_payload[16] = {};
 } // namespace
 
@@ -36,6 +39,26 @@ u64 TimerTicks()
     return g_now;
 }
 } // namespace duetos::arch
+
+namespace duetos::sched
+{
+u64 CurrentTaskId()
+{
+    return 3;
+}
+} // namespace duetos::sched
+
+namespace duetos::core
+{
+struct SessionStandIn
+{
+    u64 generation;
+};
+SessionStandIn AuthCurrentSession()
+{
+    return {g_session};
+}
+} // namespace duetos::core
 
 namespace duetos::sync
 {
@@ -69,6 +92,14 @@ FramebufferInfo FramebufferGet()
     return FramebufferInfo{1024, 768};
 }
 void FramebufferDropSnapshot() {}
+void NotifyMuteTask(u64 task)
+{
+    g_muted = task != 0;
+}
+void NotifyShowFor(const char*, u32)
+{
+    ++g_closed_notes;
+}
 void SoundCueChime() {}
 void SoundCueError() {}
 void CompositorLock() {}
@@ -289,6 +320,22 @@ void TestEscapeAlwaysLeaves()
     EXPECT_EQ(g_saved, 0u);
 }
 
+// Save was pressed, and the session changed before the answer was acted on: the
+// download was not the new user's to save, and they are told nothing about it.
+void TestAnotherSessionDoesNotSave()
+{
+    Lands();
+    g_now += 60;
+    const video::DialogRect b = video::DialogComputeLayout(1024, 768).ok_btn;
+    EXPECT_TRUE(video::DialogOnPress(b.x + 5, b.y + 5));
+    ++g_session;
+    EXPECT_TRUE(video::DialogDrainResolved());
+    EXPECT_EQ(g_saved, 0u);
+    EXPECT_FALSE(video::DialogIsActive());
+    EXPECT_FALSE(g_muted);
+    EXPECT_EQ(g_closed_notes, 0u);
+}
+
 u32 g_answers = 0;
 void OnAnswer(video::DialogResult r, const char*, void*)
 {
@@ -351,6 +398,7 @@ int main()
     TestAKeyMeantForSomethingElseDoesNotSave();
     TestThePauseIsAtLeastADoubleClick();
     TestEscapeAlwaysLeaves();
+    TestAnotherSessionDoesNotSave();
     TestOtherDialogsAnswerAtOnce();
     TestADoubleClickOnTheDialogStaysWithIt();
     return ::duetos_host_test::finish_main("test_browser_download_dialog");

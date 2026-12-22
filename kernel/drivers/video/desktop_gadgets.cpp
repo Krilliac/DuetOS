@@ -10,8 +10,7 @@
 #include "drivers/video/shell_stats_text.h"
 #include "drivers/video/taskbar.h"
 #include "drivers/video/theme.h"
-#include "mm/frame_allocator.h"
-#include "mm/kheap.h"
+#include "drivers/video/top_strip.h"
 #include "sched/sched.h"
 #include "sched/sched_sample_ring.h"
 
@@ -352,21 +351,12 @@ void DesktopGadgetsPaint()
     char up_val[16];
     FormatCpuPct(cpu_val, sizeof(cpu_val), cpu_pct);
     {
-        // The read walks the heap free list under the heap lock, so it runs at
-        // most once a second and not on every compose of a drag.
-        static mm::SystemMemoryStats mem{};
-        static u64 mem_tick = 0;
-        const u64 now = arch::TimerTicks();
-        if (mem.total_bytes == 0 || now - mem_tick >= arch::kTickFrequencyHz)
-        {
-            mem = mm::SystemMemoryStatsRead();
-            mem_tick = now;
-        }
+        const TopStripTelemetry tel = TopStripTelemetryRead();
         u32 rat = 0;
         ram_val[0] = '\0';
-        AppendU64(ram_val, &rat, sizeof(ram_val), mem.active_used_bytes >> 20);
+        AppendU64(ram_val, &rat, sizeof(ram_val), tel.ram_used_mb);
         Append(ram_val, &rat, sizeof(ram_val), "/");
-        AppendU64(ram_val, &rat, sizeof(ram_val), mem.total_bytes >> 20);
+        AppendU64(ram_val, &rat, sizeof(ram_val), tel.ram_total_mb);
         Append(ram_val, &rat, sizeof(ram_val), "M");
     }
     FormatU64(live_val, sizeof(live_val), live);

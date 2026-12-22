@@ -7,12 +7,13 @@
 // it was covered; the menu that replaced it was not.
 //
 // This compiles the kernel's own WidgetTooltipTrack, WidgetTooltipRender and
-// the TooltipSchedule they plan the next compose with
-// (lifted from kernel/drivers/video/widget.cpp by host_kernel_function, with
-// ShellOverlayIsOpen when the kernel has one) against recording stand-ins
-// and drives them with each overlay open in turn.
+// the TooltipSchedule they plan the next compose with (lifted from
+// kernel/drivers/video/widget.cpp by host_kernel_function) against recording
+// stand-ins and drives them with every surface of the kernel's list
+// (drivers/video/overlay_surfaces.h) under the pointer in turn.
 #include "host_test_helper.h"
 
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/ui_cadence.h"
 #include "util/types.h"
 
@@ -32,37 +33,8 @@ duetos::u64 TimerTicks()
 namespace duetos::drivers::video
 {
 
-// ---- which overlay is up ----------------------------------------------
-struct OpenOverlays
-{
-    bool popup_menu;
-    bool quick_launcher;
-    bool alt_tab_hud;
-    bool duet_start;
-    bool aero_start;
-};
-OpenOverlays g_open{};
-
-bool MenuIsOpen()
-{
-    return g_open.popup_menu;
-}
-bool QuickLauncherIsOpen()
-{
-    return g_open.quick_launcher;
-}
-bool AltTabHudIsOpen()
-{
-    return g_open.alt_tab_hud;
-}
-bool DuetStartMenuIsOpen()
-{
-    return g_open.duet_start;
-}
-bool AeroStartMenuIsOpen()
-{
-    return g_open.aero_start;
-}
+// ---- which overlay is under the pointer --------------------------------
+OverlaySurface g_overlay = OverlaySurface::Desktop;
 
 // ---- the slice of widget.cpp the two functions read ----------------------
 using WindowHandle = u32;
@@ -91,6 +63,16 @@ bool g_cadence_kick_pending = false;
 u32 g_widget_under_pointer = kWidgetInvalid;
 const char* g_taskbar_tip_under_pointer = nullptr;
 
+// overlay_order.cpp: what is topmost there. test_overlay_input_order.cpp has
+// that function itself.
+OverlaySurface OverlaySurfaceAt(u32, u32)
+{
+    if (g_overlay != OverlaySurface::Desktop)
+    {
+        return g_overlay;
+    }
+    return g_taskbar_tip_under_pointer != nullptr ? OverlaySurface::Taskbar : OverlaySurface::Desktop;
+}
 u32 FindWidgetAt(u32, u32)
 {
     return g_widget_under_pointer;
@@ -189,7 +171,6 @@ template <typename... Args> void ChromeTextDraw(ChromeTextRole, u32, u32, const 
 }
 
 // ---- the kernel's code ---------------------------------------------------
-#include "sog_shell_overlay_is_open.inc"
 #include "sog_cadence_kick.inc"
 #include "sog_tooltip_schedule.inc"
 #include "sog_tooltip_render.inc"
@@ -205,20 +186,35 @@ using duetos::u32;
 struct OverlayCase
 {
     const char* name;
-    OpenOverlays open;
+    OverlaySurface open;
 };
 
-// One entry per overlay that covers part of the desktop and owns the
-// pointer while it is up.
-const OverlayCase kOverlays[] = {
-    {"popup menu", {true, false, false, false, false}},      {"Quick Launcher", {false, true, false, false, false}},
-    {"Alt+Tab HUD", {false, false, true, false, false}},     {"Duet start menu", {false, false, false, true, false}},
-    {"Aero start menu", {false, false, false, false, true}},
+// Every surface but the two that have tooltips of their own.
+#define SOG_CASE(name, painter, covers, has_keys) {#name, OverlaySurface::name},
+const OverlayCase kAllSurfaces[] = {DUETOS_OVERLAY_SURFACES(SOG_CASE)};
+#undef SOG_CASE
+struct Overlays
+{
+    OverlayCase cases[kOverlaySurfaceCount] = {};
+    u32 count = 0;
+    Overlays()
+    {
+        for (const OverlayCase& c : kAllSurfaces)
+        {
+            if (c.open != OverlaySurface::Desktop && c.open != OverlaySurface::Taskbar)
+            {
+                cases[count++] = c;
+            }
+        }
+    }
+    const OverlayCase* begin() const { return cases; }
+    const OverlayCase* end() const { return cases + count; }
 };
+const Overlays kOverlays;
 
 void ResetWorld()
 {
-    g_open = {};
+    g_overlay = OverlaySurface::Desktop;
     g_tooltip_widget = kWidgetInvalid;
     g_tooltip_is_taskbar = false;
     g_tooltip_text[0] = '\0';
@@ -273,7 +269,7 @@ void TestNoDockTooltipArmsUnderAnOverlay()
     for (const OverlayCase& c : kOverlays)
     {
         ResetWorld();
-        g_open = c.open;
+        g_overlay = c.open;
         g_taskbar_tip_under_pointer = "Files (Pinned)";
         WidgetTooltipTrack(300, 740, duetos::arch::g_test_ticks);
         if (g_tooltip_is_taskbar || g_tooltip_text[0] != '\0')
@@ -292,7 +288,7 @@ void TestNoWidgetTooltipArmsUnderAnOverlay()
     for (const OverlayCase& c : kOverlays)
     {
         ResetWorld();
-        g_open = c.open;
+        g_overlay = c.open;
         g_widget_under_pointer = 0u; // a button of the window under the overlay
         WidgetTooltipTrack(200, 200, duetos::arch::g_test_ticks);
         if (g_tooltip_widget != kWidgetInvalid)
@@ -316,7 +312,7 @@ void TestArmedTooltipIsNotPaintedOnceAnOverlayOpens()
         g_taskbar_tip_under_pointer = "Files (Pinned)";
         WidgetTooltipTrack(300, 740, duetos::arch::g_test_ticks);
         EXPECT_TRUE(g_tooltip_is_taskbar);
-        g_open = c.open;
+        g_overlay = c.open;
         RestAndPaint();
         if (g_paint_calls != 0u)
         {
@@ -328,10 +324,38 @@ void TestArmedTooltipIsNotPaintedOnceAnOverlayOpens()
         EXPECT_TRUE(g_tooltip_due_tick == kUiNoDeadline);
 
         // Closing the overlay gives the tooltip back.
-        g_open = {};
+        g_overlay = OverlaySurface::Desktop;
         WidgetTooltipRender();
         EXPECT_TRUE(g_paint_calls > 0u);
     }
+}
+
+// A tooltip on the screen whose control the pointer has left: the reader is
+// told until it has composed. Without that the label stayed until the next
+// repaint, over the panel the click had just opened.
+void TestTheReaderHearsThatATooltipIsStale()
+{
+    ResetWorld();
+    g_taskbar_tip_under_pointer = "Files (Pinned)";
+    EXPECT_FALSE(WidgetTooltipTrack(300, 740, duetos::arch::g_test_ticks));
+    EXPECT_FALSE(WidgetTooltipTrack(301, 740, duetos::arch::g_test_ticks)); // armed, not on the screen yet
+    RestAndPaint();
+    EXPECT_FALSE(WidgetTooltipTrack(302, 740, duetos::arch::g_test_ticks)); // still the same control
+    g_overlay = OverlaySurface::Calendar;
+    EXPECT_TRUE(WidgetTooltipTrack(302, 740, duetos::arch::g_test_ticks));
+    EXPECT_TRUE(WidgetTooltipTrack(302, 740, duetos::arch::g_test_ticks)); // a drag kept it from composing
+    WidgetTooltipRender();
+    EXPECT_FALSE(WidgetTooltipTrack(302, 740, duetos::arch::g_test_ticks));
+    // From one control to the next, and to nothing.
+    ResetWorld();
+    g_widget_under_pointer = 0u;
+    WidgetTooltipTrack(200, 200, duetos::arch::g_test_ticks);
+    RestAndPaint();
+    g_widget_under_pointer = 1u;
+    EXPECT_TRUE(WidgetTooltipTrack(210, 200, duetos::arch::g_test_ticks));
+    RestAndPaint();
+    g_widget_under_pointer = kWidgetInvalid;
+    EXPECT_TRUE(WidgetTooltipTrack(400, 400, duetos::arch::g_test_ticks));
 }
 
 } // namespace
@@ -342,5 +366,6 @@ int main()
     TestNoDockTooltipArmsUnderAnOverlay();
     TestNoWidgetTooltipArmsUnderAnOverlay();
     TestArmedTooltipIsNotPaintedOnceAnOverlayOpens();
+    TestTheReaderHearsThatATooltipIsStale();
     return ::duetos_host_test::finish_main("shell_overlay_guard");
 }

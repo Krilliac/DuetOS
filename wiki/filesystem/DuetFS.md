@@ -314,8 +314,8 @@ boundary stays safe:
   transaction's CRCs or frees, so `Fs::meta_stale` is set and every later
   metadata write (node writes, commits, block allocation and frees, data
   block writes, `sync`) refuses with `kStatusIo` until the next mount.
-  A state with `meta_stale` set is never kept between calls, so this lasts
-  one call: the next one mounts from the device.
+  A state with `meta_stale` set is never kept between calls (see *Kept mount
+  state* below), so this lasts one call: the next one mounts from the device.
 - **A pending committed transaction blocks new ones.** `journal::apply`
   reads the descriptor first and refuses (`kStatusIo`) while a COMMITTED
   transaction is still pending (an earlier apply failed after its commit

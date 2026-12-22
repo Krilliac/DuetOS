@@ -181,8 +181,18 @@ void FieldFramePaint(u32 x, u32 y, u32 w, u32 h, const FieldFrameColours& colour
 }
 } // namespace duetos::drivers::video
 
+namespace duetos::security
+{
+// The image guard's prompt is not up here (test_desktop_compose_screen.cpp).
+bool GuardPromptComposeGate()
+{
+    return false;
+}
+} // namespace duetos::security
+
 namespace gate
 {
+#include "login_cursor_gui_paint.inc"
 #include "login_cursor_gui_repaint.inc"
 } // namespace gate
 

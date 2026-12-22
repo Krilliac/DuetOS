@@ -36,6 +36,7 @@ inline std::atomic<u32> g_answer_sent{0};
 inline std::mutex g_compositor;
 inline std::atomic<std::thread::id> g_compositor_owner{};
 inline u32 g_login_paints = 0;
+inline bool g_broker_prompt = false; // the elevation prompt's panel is up
 inline std::atomic<duetos::drivers::gpu::DpmsState> g_dpms{duetos::drivers::gpu::DpmsState::On};
 inline std::atomic<u64> g_dpms_transitions{0};
 inline void SetDpms(duetos::drivers::gpu::DpmsState s)
@@ -186,6 +187,18 @@ bool SecureAttentionScreenActive()
     return false;
 }
 void SecureAttentionRepaint() {}
+bool BrokerPromptActive()
+{
+    return fbtest::g_broker_prompt;
+}
+void BrokerPromptRepaint()
+{
+    using namespace duetos::drivers::video;
+    FramebufferBeginCompose();
+    FramebufferFillRect(322, 311, 380, 146, 0x00181820);
+    FramebufferEndCompose();
+    FramebufferPresent();
+}
 } // namespace duetos::security
 namespace duetos::drivers::gpu
 {
@@ -303,6 +316,7 @@ DCF_NOP(ChromeTextDraw)
 DCF_NOP(SnapPreviewCompose)
 DCF_NOP(SnapGridRenderPopover)
 DCF_NOP(TopStripRedraw)
+DCF_NOP(TopStripMenuRedraw)
 DCF_NOP(AeroStartMenuRedraw)
 DCF_NOP(MenuRedraw)
 DCF_NOP(CalendarRedraw)
@@ -315,7 +329,9 @@ DCF_NOP(MagnifierRedraw)
 DCF_NOP(OskPaint)
 DCF_NOP(DndCompose)
 DCF_NOP(WidgetTooltipRender)
-DCF_NOP(DialogCompose)
+DCF_NOP(DialogComposeScrim)
+DCF_NOP(DialogComposeBox)
+DCF_NOP(ConsoleSetTextMode)
 DCF_NOP(CaretComposePaint)
 DCF_NOP(CaretComposeCheckCovered)
 DCF_NOP(CursorOverlayInCompose)
@@ -351,6 +367,10 @@ OskRect OskPanelRect()
     return {};
 }
 bool AeroStartMenuIsOpen()
+{
+    return false;
+}
+bool DialogIsActive()
 {
     return false;
 }

@@ -9,6 +9,7 @@
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
@@ -676,7 +677,7 @@ void ControlCenterRedraw()
 
     u32 cur_x = 0u;
     u32 cur_y = 0u;
-    CursorPosition(&cur_x, &cur_y);
+    OverlayCursorFor(OverlaySurface::TrayFlyout, &cur_x, &cur_y);
 
     // Header.
     ChromeTextDraw(ChromeTextRole::Body, lay.panel.x + 12u, lay.panel.y + 12u, "Control Center", ink, body_bg,

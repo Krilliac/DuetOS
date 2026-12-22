@@ -63,7 +63,11 @@ This slice adds:
    `kCapFsWrite = 30 min` is the canonical long-grace example.
 3. **CLI trusted path:** the broker prompt (`DefaultPromptCli`) reads
    `Ps2KeyboardReadEvent` itself on the keyboard-reader task and drops keys
-   not marked Local.
+   not marked Local. In text mode the console is composed before each key is
+   read (`TextConsolePaint`), so the requester line and the question are on
+   the screen before a key can answer them. The text goes past a pipe and past
+   another Terminal tab (`ConsoleWriteScreen`), and a screen that showed the
+   kernel log (Ctrl+Alt+F2) goes back to the shell console.
 4. **GUI trusted path:** small modal drawn under the compositor lock.
    Same discipline as `LoginStart` (compositor lock + framebuffer
    primitives). Ctrl+Alt+Del is the Secure Attention Key: it moves the
@@ -446,9 +450,11 @@ Limits:
   the chord held on one keyboard, a key event from a second keyboard that
   shows Ctrl or Alt up re-arms the filter and the held key's next repeat
   is a second SAK (the secure screen repaints).
-- A login gate raised by another task while a broker prompt is open ends the
-  prompt at the next key event, not at once: the panel can stay on the gate
-  until a key is pressed. That key and all later ones go to the gate (see
+- No elevation prompt runs under the login gate: a request made while the
+  gate is up ends as cancelled. A gate raised by another task while a prompt
+  is open covers it, and the prompt ends as cancelled at the next key event.
+  That key and all later ones go to the gate, and what was typed into the
+  prompt is wiped (see
   [The login gate owns the keyboard](#the-login-gate-owns-the-keyboard)).
 - "No injector can swallow the key" holds in full for the PS/2 keyboard
   only. `Ps2KeyboardReadEvent` serves the PS/2 scan-code ring in turn with

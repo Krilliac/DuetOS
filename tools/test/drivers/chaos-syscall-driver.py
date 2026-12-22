@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """chaos-syscall-driver.py - live syscall/API & resource abuse. Opens the
-DuetOS terminal via the built-in Start menu (UTILITIES -> TERMINAL; no
+DuetOS terminal from the Start menu (Ctrl+Esc, type its name, Enter; no
 Terminal desktop icon exists in the 2x2 Aurora/Classic icon grid) and issues
 a storm of shell diag/stress commands with malformed and boundary args,
 watching the serial log for panic/W^X/OOB markers. Pairs with the host

@@ -11,9 +11,8 @@
 #include "drivers/input/pointer_line_guard.h"
 #include "drivers/input/ps2mouse.h"
 
-#if __has_include("drivers/input/press_series.h")
 #include "drivers/input/press_series.h"
-#endif
+#include "drivers/video/overlay_order.h"
 
 #include <functional>
 
@@ -23,6 +22,8 @@ inline bool g_swap = false;
 // What is under the pointer in the window there: its title bar, or a button of it.
 inline bool g_on_title = false;
 inline bool g_on_close_box = false;
+// The sign-in screen is painted instead of the desktop (Reader::gate).
+inline bool g_gate = false;
 } // namespace mouse_reader
 
 namespace duetos::core
@@ -61,9 +62,10 @@ inline bool DesktopWindowPointInTabAddBox(u32, u32, u32)
 {
     return false;
 }
-inline void CursorHide() {}
-inline void CursorShow() {}
-inline void DesktopCompose(u32, const void*) {}
+inline OverlaySurface OverlaySurfaceAt(u32, u32)
+{
+    return mouse_reader::g_gate ? OverlaySurface::SignInGate : OverlaySurface::Desktop;
+}
 } // namespace duetos::drivers::video
 
 namespace mouse_reader
@@ -82,10 +84,8 @@ struct Reader
     using InputSource = duetos::drivers::input::InputSource;
 
     duetos::drivers::input::PointerLineArbiter line_arbiter{};
-#if __has_include("drivers/input/press_series.h")
     duetos::drivers::input::PressSeries press_series{};
-#endif
-    bool prev_left = false;
+    duetos::drivers::video::OverlayPointer pointer{};
     u32 cx = 0;
     u32 cy = 0;
 
@@ -103,18 +103,17 @@ struct Reader
     {
         const Packet p{buttons, source};
         const bool apps_served = false;
-        bool composed_this_iter = false;
-        const struct
-        {
-            bool active;
-        } drag{false};
-        auto desktop_bg = []() { return 0u; };
+        mouse_reader::g_gate = gate;
         auto route_to_apps = [&](u8 raw_mask, u8 eff_mask) { apps(raw_mask, eff_mask); };
 #include "mrs_mask.inc"
+#include "mrs_edges.inc"
         (void)release_edge;
-        if (gate)
+        (void)right_press;
+        (void)right_release;
+        if (duetos::drivers::video::OverlayTakesScreen(on))
             return;
         bool menu_handled = taken;
+#include "mrs_pressed_on.inc"
         if (press_edge && !menu_handled && in_front())
             menu_handled = true;
             // The span ends with the opening brace that is closed below.
@@ -123,12 +122,10 @@ struct Reader
                 on_window(hit);
             }
         }
-// clang-format on
-(void)composed_this_iter;
-if (!menu_handled)
-{
+#include "mrs_shell.inc"
+#include "mrs_moves.inc"
 #include "mrs_route.inc"
-}
+// clang-format on
 }
 
 void Click(u32 x, u32 y)

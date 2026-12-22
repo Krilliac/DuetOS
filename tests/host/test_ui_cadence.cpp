@@ -31,6 +31,14 @@ u64 TimerTicks()
 }
 } // namespace duetos::arch
 
+namespace duetos::sched
+{
+u64 CurrentTaskId()
+{
+    return 1;
+}
+} // namespace duetos::sched
+
 namespace duetos::drivers::video
 {
 

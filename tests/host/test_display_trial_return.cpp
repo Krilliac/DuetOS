@@ -40,6 +40,7 @@
 #include "drivers/video/blend_math.h"
 #include "drivers/video/contrast.h"
 #include "drivers/video/menu.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/ui_cadence.h"
 #include "drivers/video/window_refit.h"
 #include "subsystems/win32/window_syscall.h"
@@ -569,6 +570,22 @@ bool QuickLauncherIsOpen()
     return false;
 }
 void QuickLauncherClose() {}
+void OskClearHover() {}
+bool AltTabHudIsOpen()
+{
+    return false;
+}
+void AltTabHudClose() {}
+void AeroStartMenuClose() {}
+bool TopStripIsMenuOpen()
+{
+    return false;
+}
+void TopStripCloseMenu() {}
+bool AeroStartMenuIsOpen()
+{
+    return false;
+}
 bool DuetStartMenuIsOpen()
 {
     return false;
@@ -1054,7 +1071,12 @@ bool BytewiseEqual(const char* a, u64 a_len, const char* b, u64 b_len)
     return a_len == b_len && std::memcmp(a, b, static_cast<size_t>(a_len)) == 0;
 }
 
-void CloseOverlaysForQuickLauncher() {}
+// The other overlays are closed here.
+bool CloseFlyoutsExceptLocked(drivers::video::OverlaySurface)
+{
+    return false;
+}
+#include "dtr_close_overlays.inc"
 } // namespace
 
 enum class LoginMode : u8
@@ -1129,6 +1151,7 @@ void MouseReaderEndOfPacket()
     const bool osk_hover_changed = false;
     const bool menu_hover_changed = false;
     const bool icon_hover_changed = false;
+    const bool tooltip_dropped = false;
 #include "dtr_mouse_packet_compose.inc"
     (void)composed_this_iter;
 }
