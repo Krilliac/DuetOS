@@ -46,8 +46,9 @@ constinit TrapMailbox<PendingFault> g_pending[kPolicySlotCount] = {};
 // context on any CPU, so via SatAtomicAdd on the raw word.
 constinit u64 g_pending_overwrites = 0;
 
-constinit util::SatU64 g_dispatch_count = 0;
-constinit util::SatU64 g_reaction_counts[5] = {}; // indexed by FaultReaction
+// Atomic: any CPU may report a fault while another one does.
+constinit util::SatAtomicU64 g_dispatch_count = 0;
+constinit util::SatAtomicU64 g_reaction_counts[5] = {}; // indexed by FaultReaction
 
 bool StrStartsWith(const char* s, const char* prefix)
 {

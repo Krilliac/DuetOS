@@ -143,7 +143,8 @@ template <typename T> [[nodiscard]] DUETOS_NO_SANITIZE_WRAP inline T SatMul(T a,
 //   The wrapper Saturating<T> + the free SatAdd helpers above are
 //   single-threaded — wrapping a counter that real kernel code
 //   touches with `__atomic_add_fetch` would silently strip the
-//   atomicity. Wrap with SatAtomicAdd instead: a CAS loop loads
+//   atomicity. Use SatAtomicAdd, or declare the counter as
+//   AtomicSaturating<T> (below), instead: a CAS loop loads
 //   the current value, computes the saturated sum, and commits
 //   atomically. On overflow it clamps to type-max and emits the
 //   same SatLogClamp WARN as the single-threaded path.
@@ -284,6 +285,51 @@ using SatU8 = Saturating<u8>;
 using SatU16 = Saturating<u16>;
 using SatU32 = Saturating<u32>;
 using SatU64 = Saturating<u64>;
+
+// ---------------------------------------------------------------
+// The same for a counter that several CPUs change without one common
+// lock: every operator is a single atomic step (SatAtomicAdd), so no
+// CPU's count is lost. Saturating<T> loads, adds and stores; keep it
+// for counters that one lock or one CPU owns, it is cheaper.
+//
+// Relaxed order: the counter publishes nothing but itself. A shared
+// cache line still moves between the CPUs, so a counter bumped at
+// interrupt rate belongs in a per-CPU array instead.
+// ---------------------------------------------------------------
+
+template <typename T> struct AtomicSaturating
+{
+    T value;
+
+    constexpr AtomicSaturating() = default;
+    constexpr AtomicSaturating(T v) : value(v) {}
+    AtomicSaturating(const AtomicSaturating&) = delete;
+    AtomicSaturating& operator=(const AtomicSaturating&) = delete;
+
+    operator T() const
+    {
+#if defined(_MSC_VER)
+        return std::atomic_ref<T>(const_cast<T&>(value)).load(std::memory_order_relaxed);
+#else
+        return __atomic_load_n(&value, __ATOMIC_RELAXED);
+#endif
+    }
+    AtomicSaturating& operator=(T v)
+    {
+#if defined(_MSC_VER)
+        std::atomic_ref<T>(value).store(v, std::memory_order_relaxed);
+#else
+        __atomic_store_n(&value, v, __ATOMIC_RELAXED);
+#endif
+        return *this;
+    }
+    // Both return the new value: reading the counter again could already
+    // see another CPU's step.
+    T operator+=(T rhs) { return SatAtomicAdd<T>(&value, rhs); }
+    T operator++() { return SatAtomicAdd<T>(&value, static_cast<T>(1)); }
+};
+
+using SatAtomicU64 = AtomicSaturating<u64>;
 
 /// Boot-time self-test. Asserts add/sub/mul clamp correctly for
 /// u32 and u64 edges, ++ saturates at max, -- saturates at 0,

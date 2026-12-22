@@ -19877,3 +19877,12 @@ Rejected:
 - **A STALL on the LED report is an answer, not a failure**: that interface is not asked again until it is plugged in again. A timeout keeps its retries.
 - **One mutex owns the 8042 while the system runs**; a keyboard command waits for a restart or a sleep to finish. Ruled out: a "busy" flag that makes the command give up (a Caps Lock press during a restart would leave the light wrong, and a check before the write still races) and telling keyboard and mouse bytes apart by the status register's aux bit (some emulated controllers do not set it).
 - **The PS/2 keyboard and mouse are one suspend participant.** S0ix and a refused suspend resume in reverse order, and the keyboard's start-up switches the mouse port off.
+
+### Counters shared by several CPUs are `SatAtomicU64` (2026-12-22, n-tsan)
+
+- **Decision:** a saturating counter that no single lock or CPU owns is declared `util::SatAtomicU64`; its operators are one relaxed compare-exchange each. `SatU64` stays the plain load, add and store, for counters under one lock.
+- **Why:** `++` on a `SatU64` lost counts in `KMalloc` / `KFree`, which count routed objects outside `g_kheap_lock`, and the boot self-test compares those counters exactly. The type at the declaration decides, so no call site can forget it.
+
+Rejected:
+- Making `Saturating<T>` itself atomic. Most of its counters are bumped under a lock, some on every frame allocation, and would pay a locked instruction for nothing.
+- Taking `g_kheap_lock` for the count. The slab route exists to stay out of that lock.

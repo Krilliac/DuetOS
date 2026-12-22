@@ -163,7 +163,7 @@ void KptiNoteUserTlbFlush() {}
 
 namespace mm
 {
-struct Cr3SwitchCounter // stands in for util::SatU64 (only ++ is used)
+struct Cr3SwitchCounter // stands in for util::SatAtomicU64 (only ++ is used)
 {
     u64 value;
     void operator++() { ++value; }
