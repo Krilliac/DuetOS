@@ -201,6 +201,14 @@ bool DrainAndHoldConsumersImpl(DeviceState& dev, bool allow_quarantined, bool no
         }
         return false;
     };
+    // No report of this incarnation is taken any more, so nobody else will
+    // release the keys it holds. First, because the drain below may give up.
+    if (acquire_bounded(dev.hid_busy))
+    {
+        for (u32 e = 0u; e < kMaxHidInterfacesPerPort; ++e)
+            HidKeyboardReleaseAll(dev.hid_eps[e]);
+        __atomic_store_n(&dev.hid_busy, 0u, __ATOMIC_RELEASE);
+    }
     if (!wait_op_drained())
     {
         MarkDeviceDrainQuarantined(dev, pre_bump_token);

@@ -117,7 +117,13 @@ NKRO, Bluetooth, virtio-input) remembers it in a `HeldKeys` table
 (`held_keys.h`). A PS/2 or virtio key that repeats as another character
 releases the first one before it presses the next.
 
-Host tests: `test_keyboard_altgr_layouts`, `test_xhci_keyboard_ep0`.
+A keyboard that is unplugged, or whose controller is reset, with keys down
+cannot report their release. Its driver sends it, once per key: USB in the
+device teardown (`HidKeyboardReleaseAll`, after the last report was taken),
+virtio-input after its worker has stopped, Bluetooth when the link drops.
+
+Host tests: `test_keyboard_altgr_layouts`, `test_xhci_keyboard_ep0`,
+`test_virtio_input_unplug`.
 
 ### Caps Lock and keyboard lights
 

@@ -545,6 +545,22 @@ void TranslateRecord(const virtio_input_event& e, InputState& dev = g_inputs[0])
     EmitEvent(ev);
 }
 
+// The device goes away: nobody reports the release of what is still down.
+// Caller owns the decoder state (its worker is gone).
+void ReleaseHeldInput(InputState& dev)
+{
+    const bool modifiers = dev.shift || dev.ctrl || dev.alt || dev.meta;
+    dev.shift = dev.ctrl = dev.alt = dev.meta = false;
+    KeyEvent ev{};
+    ev.code = u16(input::kKeyNone);
+    ev.modifiers = ModMask(dev);
+    if (modifiers)
+        EmitEvent(ev);
+    ev.is_release = true;
+    while ((ev.code = dev.held_keys.ReleaseAny()) != u16(input::kKeyNone))
+        EmitEvent(ev);
+}
+
 // Release the event/status page: unmapped from the DMA domain it was
 // allocated in first (leaked if that unmap fails). Device must be quiesced.
 void FreeEvtBuf(InputState& dev)
@@ -1009,6 +1025,7 @@ void VirtioInputQuiesceSlot(u32 s)
         KLOG_ERROR_V("drivers/virtio/input", "poll worker join timed out; DMA retained for slot", static_cast<u64>(s));
         return;
     }
+    ReleaseHeldInput(dev);
     if (!quiescent)
     {
         KLOG_WARN_V("drivers/virtio/input", "device stop unconfirmed; DMA retained for slot", static_cast<u64>(s));
@@ -1020,8 +1037,6 @@ void VirtioInputQuiesceSlot(u32 s)
     VirtioQueueTeardown(&dev.stsq);
     FreeEvtBuf(dev);
     dev.led_mask = 0;
-    dev.shift = dev.ctrl = dev.alt = dev.meta = false;
-    dev.held_keys = {};
     dev.caps_lock = dev.num_lock = dev.scroll_lock = false;
     dev.ptr_dx = dev.ptr_dy = dev.ptr_dz = 0;
     dev.ptr_buttons = 0;

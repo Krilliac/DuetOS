@@ -293,6 +293,9 @@ void HidMouseInjectWithLayout(const u8* report, u32 len, const void* layout);
 // Report-ID-prefixed boot reports, and NKRO bitmap reports (>6 keys).
 struct HidEndpoint;
 void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len);
+// Release every key `ep` still holds; again does nothing. For a device that
+// goes away: caller owns hid_busy and no later claim can succeed.
+void HidKeyboardReleaseAll(HidEndpoint& ep);
 
 // MMIO accessors. xHCI registers are word- or qword-sized and
 // require strict-aliased volatile access so the compiler doesn't

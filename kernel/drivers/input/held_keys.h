@@ -72,6 +72,18 @@ struct HeldKeys
         return kKeyNone;
     }
 
+    /// For a keyboard that goes away: forgets one key and returns the code its
+    /// press sent, kKeyNone when no key is left.
+    constexpr u16 ReleaseAny()
+    {
+        for (u32 i = 0; i < kMaxKeys; ++i)
+        {
+            if (key[i] != 0)
+                return Release(key[i]);
+        }
+        return kKeyNone;
+    }
+
   private:
     static constexpr u16 FoldCase(u16 c) { return c >= 'A' && c <= 'Z' ? static_cast<u16>(c + 0x20) : c; }
 };
