@@ -458,6 +458,10 @@ bool WaitQueueBlockIfSequenceUnchanged(WaitQueue*, const u64*, u64)
 {
     return true;
 }
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeout(WaitQueue*, const u64*, u64, u64)
+{
+    return WaitQueueBlockResult::TimedOut;
+}
 WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedCancellable(WaitQueue*, const u64* sequence, u64 seen)
 {
     std::unique_lock<std::mutex> hold(g_wake_lock);

@@ -13,6 +13,7 @@
 #include "drivers/input/pointer_abs.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
+#include "drivers/irq_poll_gate.h"
 #include "drivers/net/wireless_watch.h"
 #include "drivers/virtio/virtio.h"
 #include "drivers/virtio/virtio_pci.h"

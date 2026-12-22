@@ -20656,5 +20656,5 @@ Rejected:
 Rejected:
 - Only raising the call depth for a Name: the operand, block and call limits still multiply to several times a task's stack, and a graph without a loop can run for years.
 - One depth limit small enough for the worst frame: the cost per level differs by a factor of five between the operators and between debug and release, so it would refuse real tables.
-- A list of the Names being evaluated, to refuse a loop at once: the depth and stack limits end it as well, and they also end what is deep without a loop.
+- Leaving a Name that needs itself to the depth limits: a `Package` that holds itself fills the arena first, and came out as a value with holes.
 - Giving up only on the object that hit the limit: a `Package` would hand out a value with a hole in it.

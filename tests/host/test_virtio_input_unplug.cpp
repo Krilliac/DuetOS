@@ -46,7 +46,6 @@ namespace duetos
 {
 namespace sched
 {
-void WaitQueueWakeAll(int*) {}
 void SchedSleepTicks(u64) {}
 } // namespace sched
 namespace arch
@@ -54,6 +53,14 @@ namespace arch
 void IrqFreeVector(u8) {}
 } // namespace arch
 } // namespace duetos
+
+namespace irq_poll
+{
+struct Gate
+{
+};
+void GateSignal(Gate&) {}
+} // namespace irq_poll
 
 // The members the extracted functions use.
 struct InputState
@@ -70,7 +77,7 @@ struct InputState
     bool abs_seen_x, abs_seen_y;
     int layout, evtq, stsq;
     sync::SpinLock vq_lock;
-    int poll_wait;
+    irq_poll::Gate poll_gate;
     driver_lifetime::DriverWorkerLease poll_worker;
     u32 stsq_inflight;
     u64 events_seen, status_sent, irq_notifications;
