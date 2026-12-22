@@ -140,6 +140,11 @@ through `crypto/hmac_parts.h` (header-only HMAC over a gather list) rather than
 copying into a bounded scratch array. `Pbkdf2HmacSha1/256` and
 `HkdfSha256Extract` return `bool` (false = invalid arguments, output untouched).
 
+PBKDF2 hashes the inner and outer HMAC key pads once per call and copies those
+two hash states for every iteration: two compressions each instead of four, so
+a WPA2 PMK takes 16,390 instead of 32,768
+(`tests/host/test_pbkdf2_midstates.cpp` counts them).
+
 ## Threading and Locking
 
 - All primitives are **stateless** at the call surface. The state lives
