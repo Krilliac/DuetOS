@@ -35,14 +35,12 @@ namespace duetos::security
 namespace
 {
 
-// Canary path / leaf-name registry. v0 list is a mix of:
-//   - High-value-looking filenames a ransomware enumerator is
-//     likely to prioritise ("wallet.dat", "passwords.txt").
-//   - DuetOS-native sentinel paths nothing legitimate ever
-//     touches ("/canary/", "DUETOS_CANARY.DAT").
-//   - System-ish names that any ransomware blindly walking
-//     directories would hit before getting deep into user data
-//     ("DO_NOT_DELETE.txt", "boot.ini.bak", etc).
+// Canary path / leaf-name registry: DuetOS's own sentinel names, which no
+// program has a reason to write ("/canary/", "DUETOS_CANARY.DAT",
+// "DO_NOT_DELETE.TXT"). A match ends the caller, whatever the directory, so a
+// name people use for their own files (id_rsa, backup.zip, important.docx)
+// must not be listed however tempting it is as bait: nothing here can tell
+// the user's editor saving it from ransomware rewriting it.
 //
 // Match rules: a string matches if (a) it equals a full-path
 // entry verbatim, (b) its basename equals a leaf entry, or
@@ -58,20 +56,6 @@ constexpr const char* kCanaryPaths[] = {
     "/canary/",
     "DUETOS_CANARY.DAT",
     "DO_NOT_DELETE.TXT",
-    // Common ransomware-bait names — short enough to fit FAT32
-    // 8.3 plus a few longer-form duplicates.
-    "WALLET.DAT",
-    "PASSWORDS.TXT",
-    "PASSWORD.TXT",
-    "BACKUP.ZIP",
-    "ID_RSA",
-    "PAYROLL.XLS",
-    "INVOICES.PDF",
-    "SECRET.TXT",
-    // ~/Documents/IMPORTANT.* style
-    "IMPORTANT.DOC",
-    "IMPORTANT.DOCX",
-    "IMPORTANT.TXT",
     // Sentinel-only: a path nothing legitimate writes to.
     "DUETOS_HONEY",
 };
@@ -80,17 +64,18 @@ constexpr u32 kCanaryPathCount = sizeof(kCanaryPaths) / sizeof(kCanaryPaths[0]);
 
 // Suspicious extensions — the trailing `.<ext>` substring of a
 // path the canary wall treats as "this is a ransomware encrypt-
-// output file". List sourced from observed real-world
-// ransomware families (Locky, WannaCry, Crysis, Maze, ...) —
-// the common pattern is a non-standard extension that
-// legitimate apps never emit.
+// output file". Sourced from observed ransomware families
+// (Locky, WannaCry, Crysis, Maze, ...), but only the suffixes no
+// ordinary program writes. ".lock" (git, Cargo, package managers),
+// ".enc", ".aes" and ".rsa" (encryption tools, keys), ".pay" and
+// ".crypto" are ordinary and stay out: a match ends the caller.
 //
 // Lower-case (matcher is case-insensitive). Each entry includes
 // the leading dot so a full-path match against "boot.ini" never
 // trips ".ini" by accident — only the explicit suffix forms.
 constexpr const char* kCanarySuspiciousExtensions[] = {
-    ".locked", ".encrypted", ".crypto", ".crypt", ".crypted", ".enc", ".encrypt", ".lock",    ".ransom",
-    ".wcry",   ".wncry",     ".cerber", ".thor",  ".aes",     ".rsa", ".pay",     ".paymrts", ".doxxed",
+    ".locked", ".encrypted", ".encrypt", ".crypt", ".crypted", ".ransom",
+    ".wcry",   ".wncry",     ".cerber",  ".thor",  ".paymrts", ".doxxed",
 };
 
 constexpr u32 kCanaryExtCount = sizeof(kCanarySuspiciousExtensions) / sizeof(kCanarySuspiciousExtensions[0]);
@@ -230,7 +215,7 @@ u64 NormalizeMatchPath(const char* raw, char* out, u64 cap)
 }
 
 // Return a pointer to the basename inside `path` — skipping trailing
-// '/' or '\\' so "/disk/0/wallet.dat/" still resolves to "wallet.dat".
+// '/' or '\\' so "/disk/0/duetos_canary.dat/" still resolves to "duetos_canary.dat".
 const char* PathBasenameNoTrailingSlash(const char* path, char* scratch, u64 scratch_cap)
 {
     if (path == nullptr || scratch == nullptr || scratch_cap == 0)
@@ -390,7 +375,7 @@ bool CanaryMatchesPath(const char* path)
             continue;
         // Whole-path / whole-leaf compare (covers absolute
         // canaries like "/canary/" used as full path AND short
-        // 8.3 leaf forms like "WALLET.DAT").
+        // 8.3 leaf forms like "DUETOS_CANARY.DAT").
         if (StrEqIcase(norm, entry) || (leaf[0] != '\0' && StrEqIcase(leaf, entry)))
             return true;
         // Prefix compare (e.g. "/canary/" prefix matches

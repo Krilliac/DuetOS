@@ -19986,3 +19986,86 @@ Rejected:
   `scan_completed_tick` as the end-of-scan signal, and telling entries apart by BSSID alone (one forged beacon with
   another name would remove a network).
 - **Revisit when:** a hardware `WirelessDevice` exists; the wait can then sleep on an event instead of yielding.
+
+## 2026-12-21 - The image guard judges a streamed PE by its import tables
+
+For a PE of which only the header prefix is in memory, `GateStreamedPe`
+reads the import and delay-import tables through the loader's byte source.
+Import data that cannot be followed is a Warn, never an Allow. An image held
+whole keeps the text search for injection names and gets a descriptor count in
+place of the search for ".dll".
+
+Rejected:
+- Judging names from the tables for every image: the text search also finds
+  names a small program passes to `GetProcAddress`, so this would weaken it.
+- Scanning the whole streamed file as text while it is hashed: large ordinary
+  programs (browsers, engines, debuggers) carry these names as strings, and
+  the scan would refuse them again for being large.
+- Allowing a streamed image whose tables cannot be read: a damaged table would
+  be the way past the check.
+
+The binder reads the names later, from the mapped image, after relocation. It
+collects the injection-family names it bound, and the guard is asked again when
+one of them was not in the summary.
+
+Rejected:
+- Following the relocation table in the guard's walk and refusing every target
+  in the import data: relocations can rewrite the relocation table too, and the
+  binder's own writes into address tables would need the same treatment.
+- Judging only after binding: a file the guard refuses would be mapped in full
+  first.
+
+"Allow always" answers the question on the screen, so the exception for a
+streamed image is stored only after `GateBoundPeImports` passed, and the last
+answer is the one that counts. An exception from an earlier start therefore
+covers the bound names as well, and such a start reads no tables.
+
+Rejected:
+- Storing the exception at once and ignoring it for the second question only:
+  when the admin refuses that one, the next start would pass without a word.
+- Asking about the bound names in spite of an exception from an earlier start:
+  the admin has already answered with those names on the screen.
+
+## 2026-12-21 - The canary wall lists only names no ordinary program writes
+
+A match fails the call and ends the program in every mode, so the list holds
+DuetOS's own sentinels, the per-boot random names and ransomware-only
+extensions. `wallet.dat`, `id_rsa`, `important.docx` and the like, and `.lock`,
+`.enc`, `.aes`, `.rsa`, `.pay` and `.crypto`, are gone.
+
+Rejected:
+- Keeping the bait names and exempting trusted programs: the wall cannot tell a
+  trusted program saving a file from one that was taken over.
+- Logging instead of ending the program for ordinary names: git and Cargo would
+  fill the event list with every commit and build.
+- Bait files placed by the kernel under such names, matched by file identity:
+  sound, but nothing creates bait files today; the sentinels stay until then.
+
+## 2026-12-21 - A withdrawn elevation prompt keeps the keyboard while the user types
+
+An elevation request is withdrawn when its program is killed or after two
+minutes. The prompt closes with it, except when it opened or a key was typed in
+the last ten seconds: then it stays until Enter, Esc or ten quiet seconds, and
+uses nothing. Only an internal wake closes it, never a key press.
+
+Rejected:
+- Closing at once in every case: a program could end its own request while the
+  password is being typed and read the rest in its focused window.
+- Closing at once when nothing was typed yet: the program could end its request
+  just before the first key and read all of it.
+- Restarting the two minutes at each key: the asker's wait would then depend on
+  the prompt, and a stuck key would hold the slot for ever.
+- Handing the open prompt to the next request: the text was typed for another
+  program's name and right.
+
+## 2026-12-21 - A stored login lockout is bounded when it is loaded
+
+The deadline is a time on the since-boot clock, so it means nothing after a
+reboot. Loading the store bounds it to 60 s from now; a lockout that is over is
+stored as none.
+
+Rejected:
+- Dropping every lockout at boot: a restart would then buy five more guesses.
+- Storing wall-clock time: the clock can be set, and can be wrong at boot.
+- Storing the time left: it is only right if the store is rewritten while the
+  lockout runs.

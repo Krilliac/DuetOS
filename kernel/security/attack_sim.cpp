@@ -733,7 +733,7 @@ void AttackCanaryTouch()
 {
     // Pick a path that the registry knows. The matcher is
     // case-insensitive, so any exact-form is fine.
-    constexpr const char* kProbePath = "WALLET.DAT";
+    constexpr const char* kProbePath = "DUETOS_CANARY.DAT";
     if (!::duetos::security::CanaryMatchesPath(kProbePath))
     {
         arch::SerialWrite("[attacksim]   canary: registry miss for known canary?\n");

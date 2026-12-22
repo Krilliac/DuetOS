@@ -60,6 +60,8 @@ Ps2ModifierState g_mods{};
 HeldKeys g_held_keys{};
 SakFilter g_sak{};
 bool g_inject_served_last = false;
+KeyEvent g_unread_event{};
+bool g_unread_pending = false;
 
 constexpr u64 kRingMask = 63;
 u8 g_ring[64] = {};

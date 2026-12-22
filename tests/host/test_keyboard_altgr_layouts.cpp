@@ -51,6 +51,8 @@ Ps2ModifierState g_mods{};
 HeldKeys g_held_keys{};
 SakFilter g_sak{};
 bool g_inject_served_last = false;
+KeyEvent g_unread_event{};
+bool g_unread_pending = false;
 u64 g_ring_head = 0;
 u64 g_ring_tail = 0;
 

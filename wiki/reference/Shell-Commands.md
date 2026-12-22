@@ -536,8 +536,8 @@ All write-side FAT operations are admin-gated.
 | `exploit-selftest` | Exploit-regression and boundary suite (admin) | |
 | `guard [sub]` | Security guard: status / on / enforce / off / test | |
 | `guard except [list\|add <sha256>\|del <idx>]` | Image-load exceptions, keyed on SHA-256. List is unprivileged; add/del and the mode changes need an admin line. See [Security Exceptions](../security/Security-Exceptions.md) | |
-| `secevents`, `events <args>` | Security event ring | |
-| `policy <args>` | Security policy view / edit | |
+| `secevents`, `events [COUNT] [kind=NAME]` | Newest security events, all kinds or one (admin) | Default 32, `0` = all 256 the ring holds. Printed on the calling console, with a copy on COM1. An unknown kind lists the valid names |
+| `policy [show\|set PROFILE]` | Security policy view / edit (set: admin) | `show` prints the modes in force and `(modified)` when they are not the profile's; `set` fails when a mode did not take effect |
 | `purple`, `purpleteam` | Purple-team scenario runner (admin) | |
 
 ## System control

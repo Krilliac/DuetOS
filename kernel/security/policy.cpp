@@ -109,10 +109,23 @@ PolicySnapshot PolicyResolve(PolicyProfile profile)
     return SampleCurrentSubsystems(PolicyProfile::Default, 0);
 }
 
+// The stored record says which profile was chosen, when and by whom. The modes
+// come from the subsystems: the `guard` command, the Control Center toggle and
+// the runtime checker change them without going through PolicySet.
 PolicySnapshot PolicyCurrent()
 {
+    PolicySnapshot live = SampleCurrentSubsystems(PolicyProfile::Default, 0);
     sync::SpinLockGuard guard{g_lock};
-    return g_snapshot;
+    live.profile = g_snapshot.profile;
+    live.applied_at_uptime_ns = g_snapshot.applied_at_uptime_ns;
+    live.applied_by_pid = g_snapshot.applied_by_pid;
+    return live;
+}
+
+bool PolicyModesMatch(const PolicySnapshot& got, const PolicySnapshot& want)
+{
+    return got.guard_mode == want.guard_mode && got.persistence_mode == want.persistence_mode &&
+           got.write_guard_mode == want.write_guard_mode && got.owned_write_mode == want.owned_write_mode;
 }
 
 PolicyProfile PolicyCurrentProfileHint()
@@ -135,11 +148,9 @@ void PolicyInit()
 
 void PolicySet(PolicyProfile profile, u32 actor_pid)
 {
-    PolicySnapshot before;
-    {
-        sync::SpinLockGuard guard{g_lock};
-        before = g_snapshot;
-    }
+    // Compared against the modes in force: a stored copy would skip the setter
+    // of every subsystem that was changed directly since the last PolicySet.
+    const PolicySnapshot before = PolicyCurrent();
 
     if (profile == PolicyProfile::Default)
     {
@@ -213,17 +224,6 @@ void PolicySet(PolicyProfile profile, u32 actor_pid)
     arch::SerialWrite("\n");
 }
 
-namespace
-{
-
-bool MatchesTarget(const PolicySnapshot& got, const PolicySnapshot& want)
-{
-    return got.guard_mode == want.guard_mode && got.persistence_mode == want.persistence_mode &&
-           got.write_guard_mode == want.write_guard_mode && got.owned_write_mode == want.owned_write_mode;
-}
-
-} // namespace
-
 void PolicySelfTest()
 {
     const PolicySnapshot original = PolicyCurrent();
@@ -235,7 +235,7 @@ void PolicySelfTest()
         PolicySet(p, 0);
         const PolicySnapshot after = PolicyCurrent();
         const PolicySnapshot want = PolicyResolve(p);
-        if (!MatchesTarget(after, want) || after.profile != p)
+        if (!PolicyModesMatch(after, want) || after.profile != p)
         {
             arch::SerialWrite("[policy] self-test FAIL on profile=");
             arch::SerialWrite(PolicyProfileName(p));

@@ -157,6 +157,13 @@ constexpr u64 kInjectRingMask = kInjectRingSize - 1;
 constinit KeyEvent g_inject_ring[kInjectRingSize] = {};
 constinit u64 g_inject_head = 0;
 constinit u64 g_inject_tail = 0;
+// KeyboardWakeReaderAfter: the scheduler tick at which the reader is due an
+// internal wake; 0 = none. Set and used by the reader task only.
+constinit u64 g_reader_wake_tick = 0;
+// KeyboardUnreadEvent: the event the reader gets next, ahead of both rings.
+// Set and used by the reader task only.
+constinit KeyEvent g_unread_event{};
+constinit bool g_unread_pending = false;
 // Several producers push (HID poll task, Bluetooth HID, one drsh desktop task
 // per session, the broker wake): head/tail and the slot are written under
 // this lock, so a torn slot can never carry a stale `source`. The reader pops
@@ -727,6 +734,21 @@ u8 Ps2KeyboardRead()
     // the sentinel by looping back to the inject-ring drain.
     while (g_ring_head == g_ring_tail && InjectRingEmpty())
     {
+        if (g_reader_wake_tick != 0)
+        {
+            const u64 now = duetos::sched::SchedNowTicks();
+            if (now < g_reader_wake_tick)
+            {
+                (void)duetos::sched::WaitQueueBlockTimeout(&g_readers, g_reader_wake_tick - now);
+                continue;
+            }
+            g_reader_wake_tick = 0;
+            KeyEvent wake{};
+            wake.code = kKeyNone;
+            wake.source = kKeySourceInternal;
+            KeyboardInjectEvent(wake);
+            continue;
+        }
         duetos::sched::WaitQueueBlock(&g_readers);
         // When we come back, interrupts are still disabled (we never
         // Sti'd), and a byte MAY be available. Could also have been a
@@ -930,6 +952,12 @@ u16 TranslateFKey(u8 code)
 
 KeyEvent Ps2KeyboardReadEvent()
 {
+    if (g_unread_pending)
+    {
+        // As it was read before, so not through the key filter again.
+        g_unread_pending = false;
+        return g_unread_event;
+    }
     for (;;)
     {
         // Injected events (USB / Bluetooth HID, virtio-input, remote
@@ -1156,6 +1184,17 @@ void KeyboardInjectEvent(const KeyEvent& ev)
         duetos::core::InputActivityStamp();
     }
     duetos::sched::WaitQueueWakeOne(&g_readers);
+}
+
+void KeyboardUnreadEvent(const KeyEvent& ev)
+{
+    g_unread_event = ev;
+    g_unread_pending = true;
+}
+
+void KeyboardWakeReaderAfter(u64 ticks)
+{
+    g_reader_wake_tick = duetos::sched::SchedNowTicks() + ticks;
 }
 
 bool Ps2KeyboardSetLayout(KeyboardLayout layout)

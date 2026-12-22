@@ -440,6 +440,14 @@ TaskCreateResult SchedCreate(TaskEntry entry, void*, const char*, TaskPriority)
     return r;
 }
 void WaitQueueBlock(WaitQueue*) {}
+bool WaitQueueBlockTimeout(WaitQueue*, u64)
+{
+    return false;
+}
+u64 SchedNowTicks()
+{
+    return 0;
+}
 Task* WaitQueueWakeOne(WaitQueue*)
 {
     std::lock_guard<std::mutex> hold(g_wake_lock);

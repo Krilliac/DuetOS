@@ -116,6 +116,8 @@ Ps2ModifierState g_mods{};
 HeldKeys g_held_keys{};
 SakFilter g_sak{};
 bool g_inject_served_last = false;
+KeyEvent g_unread_event{};
+bool g_unread_pending = false;
 std::deque<KeyEvent> g_injected;
 
 bool InjectRingPop(KeyEvent* out)

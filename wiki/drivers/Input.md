@@ -159,6 +159,12 @@ xHCI interrupt-IN poll (`kernel/drivers/usb/xhci_init.cpp`
 - `Ps2KeyboardReadEvent` serves the inject ring and the PS/2 scan-code
   ring in turn while both hold data, so neither source can hold off the
   other (host test `tests/host/test_lg_ps2_inject_fairness.cpp`).
+- `KeyboardWakeReaderAfter` gives the reader task one internal wake event
+  after a set time without input (same host test). The elevation prompt uses
+  it to close by itself.
+- `KeyboardUnreadEvent` puts one event back: one slot, reader task only.
+  `Ps2KeyboardReadEvent` returns it ahead of both rings and does not pass it
+  through the Secure Attention filter again.
 
 ## USB HID Gamepad
 

@@ -199,6 +199,11 @@ cost this accepts (an updated binary must be re-approved).
 | `guard except add <sha256>` | an admin line (`RequireAdmin`) | any time |
 | `guard-allow=<sha256>[,...]` boot token | whoever sets the cmdline | boot, unattended |
 
+For a program over 16 MiB the exception is stored only once its imports are
+bound: the guard may ask a second time then, about the names the program really
+got, and only the last answer counts (`GateBoundPeImports`,
+[Driver Domains](Driver-Domains.md)).
+
 The prompt reads raw COM1, the PS/2 ring and a kernel-owned USB / Bluetooth HID capture queue, so who may answer it is checked first
 (`GuardPromptAuthorized` in `kernel/security/guard_boot_policy.h`). With
 no session, a non-admin session, or the login gate or lock screen up,

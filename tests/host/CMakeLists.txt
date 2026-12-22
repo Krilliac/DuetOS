@@ -9745,6 +9745,8 @@ lg_shell_kernel_line(lg_broker_sak_prompt security/broker.cpp kPwBufSize lg_bsp_
 fuvm_extract_span(lg_broker_sak_prompt security/broker.cpp "struct GuiPromptView" "bool secure = false;\n};" lg_bsp_gui_prompt_view)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void PaintGuiPrompt" lg_bsp_paint_gui_prompt)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void PaintGuiPromptThunk" lg_bsp_paint_gui_prompt_thunk)
+fuvm_extract_span(lg_broker_sak_prompt security/broker.cpp "enum class PromptRequest : u8" "return PromptRequest::Ended;\n}" lg_bsp_prompt_request)
+host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool PromptYieldsToGate" lg_bsp_prompt_yields_to_gate)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool DefaultPromptGui" lg_bsp_default_prompt_gui)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool DefaultPromptCli" lg_bsp_default_prompt_cli)
 
@@ -9788,6 +9790,8 @@ host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 Transl
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 TranslateFKey" lg_fair_translate_fkey)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" lg_fair_read_event)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void KeyboardInjectEvent" lg_fair_inject_event)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void KeyboardWakeReaderAfter" lg_fair_wake_after)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void KeyboardUnreadEvent" lg_fair_unread_event)
 
 # rdbs: the runtime checker's boot-sector baseline/scan skip RAM-backed block
 # devices (the exFAT self-test disk "ramexfat" keeps its FAT at LBA 1); a real
@@ -13169,3 +13173,81 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
 )
+
+# d-security: the elevation broker's prompt against the login gate and against
+# a requester that is killed or never answered. The whole request part of
+# broker.cpp, verbatim, against a scripted keyboard and scheduler wait.
+add_host_test(broker_prompt_gate)
+target_compile_definitions(test_broker_prompt_gate PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_broker_prompt_gate PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_broker_prompt_gate PRIVATE Threads::Threads)
+fuvm_extract_span(broker_prompt_gate security/broker.cpp "BrokerPromptHook g_prompt_hook = nullptr;" "return LocalAdminResult::BadPassword;\n}" bpg_broker_requests)
+
+# d-security: the image guard's import check judges the import directory of
+# the whole file, also when only a header prefix is in memory.
+add_host_test(guard_pe_imports)
+target_compile_definitions(test_guard_pe_imports PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_guard_pe_imports PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-function)
+endif()
+fuvm_extract_span(guard_pe_imports security/guard.cpp "constexpr const char* kSuspiciousApis[] = {" "constexpr u32 kSuspiciousApiCount = sizeof(kSuspiciousApis) / sizeof(kSuspiciousApis[0]);" gpi_apis)
+host_kernel_function(guard_pe_imports security/guard.cpp "bool BytesContain" gpi_bytes_contain)
+host_kernel_function(guard_pe_imports security/guard.cpp "void AppendFinding" gpi_append_finding)
+host_kernel_function(guard_pe_imports security/guard.cpp "Verdict CheckPeImports" gpi_check_pe_imports)
+host_kernel_function_optional(guard_pe_imports security/guard.cpp "void SummarizePeImports" gpi_summarize)
+
+# d-security: one load of a streamed PE through the guard: what "allow always"
+# covers, and when its import tables are read at all.
+add_host_test(guard_streamed_pe)
+target_compile_definitions(test_guard_streamed_pe PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_guard_streamed_pe PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-function)
+endif()
+fuvm_extract_span(guard_streamed_pe security/guard.cpp "constexpr const char* kSuspiciousApis[] = {" "constexpr u32 kSuspiciousApiCount = sizeof(kSuspiciousApis) / sizeof(kSuspiciousApis[0]);" gsp_apis)
+fuvm_extract_span(guard_streamed_pe security/guard.cpp "bool DescriptorDigest(const ImageDescriptor& desc, u8 (&out)[32])\n{" "\n}" gsp_digest)
+host_kernel_function(guard_streamed_pe security/guard.cpp "bool BytesContain" gsp_bytes_contain)
+host_kernel_function(guard_streamed_pe security/guard.cpp "void AppendFinding" gsp_append_finding)
+host_kernel_function(guard_streamed_pe security/guard.cpp "Verdict CheckPeImports" gsp_check_pe_imports)
+fuvm_extract_span(guard_streamed_pe security/guard.cpp "struct GateOptions\n{" "\n};" gsp_gate_options)
+host_kernel_function(guard_streamed_pe security/guard.cpp "bool PromptAndApply" gsp_prompt_and_apply)
+host_kernel_function(guard_streamed_pe security/guard.cpp "Mode EffectiveMode" gsp_effective_mode)
+host_kernel_function(guard_streamed_pe security/guard.cpp "void WriteImageName" gsp_write_image_name)
+host_kernel_function(guard_streamed_pe security/guard.cpp "bool AdmittedUnseen" gsp_admitted_unseen)
+host_kernel_function(guard_streamed_pe security/guard.cpp "bool JudgeImage" gsp_judge_image)
+host_kernel_function(guard_streamed_pe security/guard.cpp "void SummarizePeImports" gsp_summarize)
+host_kernel_function(guard_streamed_pe security/guard.cpp "bool GateStreamedPe" gsp_gate_streamed)
+host_kernel_function(guard_streamed_pe security/guard.cpp "bool GateBoundPeImports" gsp_gate_bound)
+
+# d-security: the loader binds every function of a DLL with thousands of
+# imports, and refuses a file whose descriptors share one long table.
+add_host_test(pe_import_limits)
+if(NOT MSVC)
+    target_compile_options(test_pe_import_limits PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-function -Wno-unused-variable)
+endif()
+host_kernel_function(pe_import_limits loader/pe_loader.cpp "const char* BoundedCString" pil_bounded_cstring)
+host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool DecodeThunkSymbol" pil_decode_thunk)
+host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool DecodeThunkSymbolFromMappedAs" pil_decode_thunk_mapped)
+host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool ResolveImports" pil_resolve_imports)
+host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool ResolveImportsFromMappedAs" pil_resolve_imports_mapped)
+host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool ResolveDelayImports" pil_resolve_delay)
+host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool ResolveDelayImportsFromMappedAs" pil_resolve_delay_mapped)
+# Names bound after relocation go back to the guard.
+fuvm_extract_span(pe_import_limits security/guard.cpp "constexpr const char* kSuspiciousApis[] = {" "constexpr u32 kSuspiciousApiCount = sizeof(kSuspiciousApis) / sizeof(kSuspiciousApis[0]);" pil_guard_apis)
+host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool ApplyRelocationsFromMappedAs" pil_relocate_mapped)
+host_kernel_function(pe_import_limits security/guard.cpp "u32 GuardInjectionApis" pil_guard_api_mask)
+host_kernel_function(pe_import_limits security/guard.cpp "bool GateBoundPeImports" pil_gate_bound)
+
+# d-security: a policy profile is applied against the modes in force, not the
+# ones the last `policy set` left behind.
+add_host_test(policy_live_modes)
+target_compile_definitions(test_policy_live_modes PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_policy_live_modes PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/policy.cpp")
+host_kernel_function(policy_live_modes shell/shell_security.cpp "void CmdPolicy" plm_cmd_policy)
+
+# d-security: `secevents` prints outside the event ring's spinlock.
+add_host_test(security_event_dump)
+target_compile_definitions(test_security_event_dump PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_security_event_dump PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/event_ring.cpp")
+host_kernel_function(security_event_dump shell/shell_security.cpp "void CmdSecEvents" sed_cmd_secevents)
