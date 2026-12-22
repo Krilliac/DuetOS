@@ -1271,7 +1271,11 @@ void SessionRestoreSave()
     }
     if (BytewiseEqual(buf, len, g_last_payload, g_last_len))
     {
-        return; // unchanged; skip the FAT32 write
+        // Unchanged; skip the FAT32 write. Nothing is left to save, so a
+        // streak of refused saves ends here too: the change that failed was
+        // taken back, and the next refusal is a new one.
+        g_save_failure_said = 0;
+        return;
     }
     const fat::Fat32ReplaceStatus replace = fat::Fat32ReplaceAtPathPreservingOld(vol, kCfgPath, kStagingPath, buf, len);
     if (replace != fat::Fat32ReplaceStatus::Committed && replace != fat::Fat32ReplaceStatus::CommittedStagingRetained)
