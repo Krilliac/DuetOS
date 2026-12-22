@@ -231,7 +231,7 @@ static BOOL QueryPerformanceSnapshot(void* info, DWORD cb)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"(SYS_SYSTEM_PERFORMANCE_INFO), "D"(info), "S"((unsigned long long)cb)
+                     : "a"(SYS_SYSTEM_PERFORMANCE_INFO), "D"(info), "S"(sizeof(DUET_PERFORMANCE_INFORMATION))
                      : "memory");
     return rv == 0 ? 1 : 0;
 }

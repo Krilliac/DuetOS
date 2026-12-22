@@ -425,8 +425,8 @@ u32 DrawMitigationsLine(u32 x, u32 y, u32 fg, u32 bg)
     return y + kLineH;
 }
 
-// Memory + free-frame snapshot. Heap is a single 2 MiB pool today
-// so used/free reads in KiB.
+// Memory + free-frame snapshot. used/free describe the memory the heap holds
+// right now; it grows on demand, so a small "free" is not an exhausted heap.
 u32 DrawMemoryLine(u32 x, u32 y, u32 fg, u32 bg)
 {
     // Never block here (B56): a CPU the panic NMI-halted may hold the heap

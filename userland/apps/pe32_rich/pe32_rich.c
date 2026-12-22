@@ -43,6 +43,22 @@ __declspec(dllimport) DWORD __stdcall GetFileType(HANDLE);
 __declspec(dllimport) BOOL __stdcall CloseHandle(HANDLE);
 __declspec(dllimport) DWORD __stdcall GetLastError(void);
 
+/* kernel32 memory status */
+typedef struct
+{
+    DWORD dwLength;
+    DWORD dwMemoryLoad;
+    unsigned long long ullTotalPhys;
+    unsigned long long ullAvailPhys;
+    unsigned long long ullTotalPageFile;
+    unsigned long long ullAvailPageFile;
+    unsigned long long ullTotalVirtual;
+    unsigned long long ullAvailVirtual;
+    unsigned long long ullAvailExtendedVirtual;
+} MEMORYSTATUSEX;
+__declspec(dllimport) BOOL __stdcall GlobalMemoryStatusEx(MEMORYSTATUSEX*);
+__declspec(dllimport) void __stdcall GlobalMemoryStatus(DWORD*);
+
 /* msvcrt */
 __declspec(dllimport) unsigned __cdecl strlen(const char*);
 __declspec(dllimport) int __cdecl atoi(const char*);
@@ -176,6 +192,40 @@ static int FileIoProbe(void)
     if (GetLastError() != ERROR_INVALID_PARAMETER)
         return 14;
 
+    return 0;
+}
+
+/*
+ * Memory-status probe: both calls must repeat what the kernel reports
+ * (SYS_MEM_STATUS, 47) and give a 32-bit address space. They used to answer
+ * 512 MiB and 1 GiB on every machine.
+ *
+ * Returns 0 on success, or the number of the step that failed.
+ */
+static int MemStatusProbe(void)
+{
+    MEMORYSTATUSEX native;
+    MEMORYSTATUSEX ex;
+    DWORD old[8];
+    int rv;
+
+    native.dwLength = sizeof(native);
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"(47), "b"(&native) : "memory");
+    if (rv != 0 || native.ullTotalPhys == 0)
+        return 1;
+    ex.dwLength = sizeof(ex);
+    if (!GlobalMemoryStatusEx(&ex) || ex.ullTotalPhys != native.ullTotalPhys)
+        return 2;
+    if (ex.ullTotalVirtual > 0x80000000u || ex.ullAvailVirtual >= ex.ullTotalVirtual)
+        return 3;
+    ex.dwLength = 32;
+    if (GlobalMemoryStatusEx(&ex) || GetLastError() != ERROR_INVALID_PARAMETER)
+        return 4;
+    GlobalMemoryStatus(old);
+    if (old[0] != sizeof(old))
+        return 5;
+    if (old[2] != (native.ullTotalPhys > 0x7FFFFFFFu ? 0x7FFFFFFFu : (DWORD)native.ullTotalPhys))
+        return 6;
     return 0;
 }
 
@@ -472,6 +522,19 @@ void __cdecl mainCRTStartup(void)
             ExitProcess(1);
         }
         say("[pe32-rich] kernel32-heaptime ok\r\n");
+    }
+
+    {
+        const int step = MemStatusProbe();
+        if (step != 0)
+        {
+            char msg[] = "[pe32-rich] kernel32-memstatus FAIL step=N\r\n";
+            msg[sizeof(msg) - 4] = (char)('0' + step);
+            say(msg);
+            say("[ring3-pe32-rich] FAIL kernel32-memstatus\r\n");
+            ExitProcess(1);
+        }
+        say("[pe32-rich] kernel32-memstatus ok\r\n");
     }
 
     /* kernel32 file I/O — the only block here that asserts real

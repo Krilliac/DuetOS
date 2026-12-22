@@ -82,7 +82,7 @@ u64 g_memory_next_gen = 1;
 constexpr u64 kMaxUserDeviceMemoryBytes = mm::kMaxBorrowedRangePages * mm::kPageSize; // 16 MiB
 constexpr u64 kMaxUserVkBytesPerProcess = 64ull * 1024 * 1024;                        // 64 MiB
 constexpr u64 kMaxUserVkBytesGlobal = 128ull * 1024 * 1024;                           // 128 MiB
-constexpr u64 kMaxKernelDeviceMemoryBytes = mm::kKernelHeapBytes;                     // 128 MiB
+constexpr u64 kMaxKernelDeviceMemoryBytes = mm::kKernelHeapMinLimitBytes;             // 128 MiB
 
 // Shader-module kheap quotas. Each module keeps a code copy (up to 1 MiB)
 // plus a spirv::Program in the kernel heap, and g_shader_pool is global:

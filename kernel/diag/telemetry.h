@@ -181,7 +181,7 @@ struct TelemetryMemory
     u64 heap_pool_bytes;
     u64 heap_used_bytes;
     u64 heap_free_bytes;
-    u8 heap_used_pct;
+    u8 heap_used_pct; ///< Of the most the heap may grow to.
 
     // --- per-module (SMBIOS Type 17) ---
     /// False when the firmware published no SMBIOS at all. A UI must

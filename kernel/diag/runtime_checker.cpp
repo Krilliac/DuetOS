@@ -306,10 +306,14 @@ constexpr u64 kEferNxe = 1ULL << 11;
 // long before it DoS's the allocator.
 constexpr u64 kSchedTasksLiveCap = 256;
 
-// Heap fragmentation ceiling. More than 256 distinct free
-// chunks with 2 MiB pool means the freelist has worn into
-// splinters — probably a miscoalescing bug or a workload that
-// churns many odd-sized allocations. Flag for investigation.
+// Heap fragmentation ceiling. It counts free chunks, so it does not
+// scale with the heap's size (16 MiB at boot, 128 MiB or more when
+// grown): objects up to 512 B live in the slab caches, chunks parked
+// in the bins are not counted, neighbours merge on free, and each
+// 8 MiB growth step adds one chunk of its own. More than 256 means the
+// freelist has worn into splinters (a merge bug, or a workload with
+// many odd-sized blocks), and every first-fit search and stats read
+// walks all of them with interrupts off. Flag for investigation.
 constexpr u64 kHeapFreelistFragmentationCap = 256;
 
 // IRQ nesting ceiling. Set high enough that exception-path
@@ -707,7 +711,7 @@ bool CheckHeap()
         Report(HealthIssue::HeapUnderflow);
         ok = false;
     }
-    if (s.free_chunk_count == 0 && s.used_bytes < s.pool_bytes)
+    if (s.free_chunk_count == 0 && s.binned_chunk_count == 0 && s.used_bytes < s.pool_bytes)
     {
         Report(HealthIssue::HeapFreelistEmpty);
         ok = false;

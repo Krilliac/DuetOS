@@ -19111,3 +19111,31 @@ Rejected:
 - W1C of EventOverflow in the drain (the old code): the unit stays stopped and
   nothing records that it needs a restart.
 - Forcing EventLogEn=0 while EventLogRun=1: the spec gives no such step.
+
+### Total RAM means usable RAM; fitted RAM is a separate figure (2026-12-21, a-memory)
+
+`TotalFrames()` used to be the bitmap size, an address bound that spans the PCI hole (4 GiB fitted read as 6 GiB), and `FreeFramesCount()` included RAM above the 1 GiB direct map that no allocation can return. Pressure checks compare the two, so they could not fire on a machine with more than 1 GiB. Both now describe only RAM the allocator manages, and `InstalledFrames()` reports what is fitted. Windows (`GlobalMemoryStatusEx` against `GetPhysicallyInstalledSystemMemory`) and Linux (`MemTotal`) make the same split.
+
+Rejected:
+- Reporting all fitted RAM as the total: programs size caches and pools from it and would plan for memory they can never get, and `total - free` would show gigabytes "in use" on an idle machine.
+- Leaving unreachable frames marked free and clamping in each reader: about 15 callers read the pair, and one missed clamp brings the wrong pressure figure back.
+
+### Page zeroing and freed-page poison run outside the frame lock (2026-12-21, a-memory)
+
+Each allocation zeroed 4 KiB, and each free poisoned 4 KiB, with the one global frame lock held and interrupts off. Both fills now run with the lock dropped, through `memset` (`rep stosb`). A free takes the lock twice: once to validate the run before anything is written and to record it in a small table of runs being freed, once to remove that record and give the run back. Any free that overlaps a recorded run panics as a double free. If the table is full, the free is done in one critical section.
+
+Rejected:
+- Checking "not free" again after the fill instead of recording the run: a second free can finish in between and the frame can go to a new owner. The first free then poisons that owner's page, finds it "in use", and hands it out a second time.
+- One record per CPU: a free can be preempted between its two lock holds, and the next free on that CPU would need the same record.
+- A per-CPU pool of frames zeroed ahead of time by the idle task: a free frame would then hold zeros instead of the `0xDE` poison, and a use-after-free read would look like valid empty data.
+- Poisoning before the ownership checks to save a lock round trip: a bad free would overwrite a live page table or another owner's page before the panic.
+- Skipping the zero fill for callers that overwrite the page: one wrong caller leaks another process's memory.
+
+### The kernel heap grows in segments, up to a quarter of RAM (2026-12-21, a-memory)
+
+Boot carved out 128 MiB, a quarter of a 512 MiB machine, for a heap that uses about 1 MiB on an idle desktop, and a load that needed more got null with hundreds of megabytes free. The heap now starts at 16 MiB, adds contiguous segments on demand and returns the unused ones, up to the larger of 128 MiB and a quarter of usable RAM.
+
+Rejected:
+- No limit: one leaking or hostile caller could take every frame, and programs could no longer start. 128 MiB is what every machine had before, so nothing that fitted then is refused by the limit now.
+- Mapping scattered frames into a separate virtual range: it would avoid the need for contiguous runs, but heap pointers are passed to `VirtToPhys` for DMA, which needs the direct map and physically contiguous blocks.
+- Returning every free segment at once: a load that crosses a segment edge would take and poison 8 MiB on each call. One spare segment is kept until memory pressure.

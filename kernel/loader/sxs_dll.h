@@ -117,8 +117,8 @@ inline constexpr u64 kSxsMaxDllBytes = 64ull * 1024 * 1024;
 /// When a new load would exceed the budget (or all cache slots are
 /// full), unreferenced (`ref_count == 0`) entries are evicted in LRU
 /// order before refusing the load. Bounded to 80 MiB inside the 128 MiB
-/// `kKernelHeapBytes` pool so boot state plus a concurrent ~24 MiB
-/// `peexec_buf` read never OOM `KMalloc`.
+/// (`kKernelHeapMinLimitBytes`) every machine's heap may reach, so boot
+/// state plus a concurrent ~24 MiB `peexec_buf` read stay under the limit.
 inline constexpr u64 kSxsCacheBudgetBytes = 80ull * 1024 * 1024;
 
 /// Derive the search directory from the path an image was read

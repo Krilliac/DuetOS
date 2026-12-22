@@ -7743,8 +7743,10 @@ target_compile_definitions(test_mm_kheap_bins_w3ua2 PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "inline u32 BinIndexForChunkSize" w3ua2_kheap_bin_index)
 host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "inline u64 RoundUp" w3ua2_kheap_round_up)
 host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "inline bool ChunkAdjacent" w3ua2_kheap_chunk_adjacent)
-host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "void FreelistInsertAndCoalesce" w3ua2_kheap_freelist_insert)
+host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "ChunkHeader* FreelistInsertAndCoalesce" w3ua2_kheap_freelist_insert)
 host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "bool DrainBinsLocked" w3ua2_kheap_drain_bins)
+host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "inline ChunkHeader* FirstChunk" w3ua2_kheap_first_chunk)
+host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "void* AllocChunkLocked" w3ua2_kheap_alloc_chunk)
 host_kernel_function(mm_kheap_bins_w3ua2 mm/kheap.cpp "void* KMalloc" w3ua2_kheap_kmalloc)
 # w3u-bd: Linux fs-mutation + RamVol (triage-B group D: B22 exclusive create, B23 frame rollback, B45 chmod/chown/utimensat); real tmpfs.cpp + syscall_fs_mut.cpp handlers verbatim. New helpers optional so a RED build against the pre-fix TU still configures.
 add_host_test(w3u_bd_fs_metadata)
@@ -11664,3 +11666,35 @@ host_kernel_function(hung_task_watch diag/heartbeat.cpp "[[noreturn]] void HungT
 add_host_test(domain_dump_replay)
 target_sources(test_domain_dump_replay PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/domain_dump.cpp")
 target_include_directories(test_domain_dump_replay PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+
+# a-memory: hosted runs of the kernel's own frame allocator / heap / slab code
+# (mm_host_world.h). The kernel image bounds are absolute symbols, hence no PIE;
+# the kernel sources use the GNU asm dialect, hence GCC/Clang on x86-64 only.
+function(host_mm_world name)
+    add_host_test(${name})
+    target_compile_definitions(test_${name} PRIVATE DUETOS_HOST_TEST=1)
+    target_compile_options(test_${name} PRIVATE -fno-pie -include "${CMAKE_CURRENT_SOURCE_DIR}/mm_host_cpu_shim.h")
+    target_include_directories(test_${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/mm/multiboot2_rust/include")
+    target_link_options(test_${name} PRIVATE -no-pie)
+    target_link_libraries(test_${name} PRIVATE Threads::Threads)
+    foreach(source ${ARGN})
+        target_sources(test_${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/mm/${source}")
+    endforeach()
+endfunction()
+if(UNIX AND NOT MSVC)
+    # MEM-01: total/free frames describe RAM that exists and can be handed out.
+    host_mm_world(mm_ram_accounting frame_allocator.cpp)
+    # MEM-10: page fills happen outside the frame lock and are never skipped.
+    host_mm_world(mm_frame_fill frame_allocator.cpp)
+    # MEM-17: empty slab blocks go back to the kernel heap.
+    host_mm_world(mm_slab_trim frame_allocator.cpp kheap.cpp slab.cpp)
+    # MEM-03: the kernel heap grows on demand and gives memory back.
+    host_mm_world(mm_kheap_growth frame_allocator.cpp kheap.cpp slab.cpp)
+endif()
+
+# MEM-06: Win32 memory-status functions report the kernel's figures (32/64-bit).
+add_host_test(win32_memory_status)
+host_kernel_function(win32_memory_status ../userland/libs/kernel32/kernel32_sync.c "__declspec(dllexport) BOOL GlobalMemoryStatusEx" wms_ex64)
+host_kernel_function(win32_memory_status ../userland/libs/kernel32/kernel32_io.c "__declspec(dllexport) BOOL GetPhysicallyInstalledSystemMemory" wms_installed64)
+host_kernel_function(win32_memory_status ../userland/libs/kernel32_32/kernel32_32_misc.c "__declspec(dllexport) BOOL __stdcall GlobalMemoryStatusEx" wms_ex32)
+host_kernel_function(win32_memory_status ../userland/libs/kernel32_32/kernel32_32_misc.c "__declspec(dllexport) void __stdcall GlobalMemoryStatus" wms_legacy32)

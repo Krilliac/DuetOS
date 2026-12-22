@@ -1143,7 +1143,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
         const u64 used_frames = (total_frames >= free_frames) ? (total_frames - free_frames) : 0;
         const auto sched_stats = sched::SchedStatsRead();
 
-        SystemPerformanceInfo info{};
+        SystemPerformanceInfoEx ex{};
+        ex.InstalledPages = mm::InstalledFrames();
+        SystemPerformanceInfo& info = ex.base;
         info.cb = static_cast<u32>(sizeof(SystemPerformanceInfo));
         info.CommitTotal = used_frames;
         info.CommitLimit = total_frames;
@@ -1162,7 +1164,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
         info.ProcessCount = static_cast<u32>(ProcessLiveCount());
         info.ThreadCount = static_cast<u32>(sched_stats.tasks_live);
 
-        if (!mm::CopyToUser(reinterpret_cast<void*>(frame->rdi), &info, sizeof(info)))
+        const u64 out_bytes = (frame->rsi >= sizeof(ex)) ? sizeof(ex) : sizeof(info);
+        if (!mm::CopyToUser(reinterpret_cast<void*>(frame->rdi), &ex, out_bytes))
         {
             frame->rax = static_cast<u64>(-1);
             return;

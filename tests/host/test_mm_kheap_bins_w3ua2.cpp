@@ -119,7 +119,12 @@ struct KheapIrqOff // the real one does cli/sti; non-trivial so the guard counts
     KheapIrqOff() {}
     ~KheapIrqOff() {}
 };
-constinit u64 g_pool_bytes = 0;
+struct HeapSegment
+{
+    u64 words[4];
+};
+constinit HeapSegment* g_spare_segment = nullptr;
+constinit u64 g_limit_bytes = 0;
 constinit ChunkHeader* g_freelist = nullptr;
 constinit sync::SpinLock g_kheap_lock{};
 constinit u64 g_alloc_count = 0;
@@ -138,6 +143,19 @@ constinit util::SatU64 g_routed_alloc_count = 0;
 #include "w3ua2_kheap_chunk_adjacent.inc"
 #include "w3ua2_kheap_freelist_insert.inc"
 #include "w3ua2_kheap_drain_bins.inc"
+#include "w3ua2_kheap_first_chunk.inc"
+#include "w3ua2_kheap_alloc_chunk.inc"
+
+// No growth here: test_mm_kheap_growth covers it with the real frame allocator.
+u64 ReserveGrowthLocked(u64)
+{
+    return 0;
+}
+HeapSegment* NewSegment(u64, u64)
+{
+    return nullptr;
+}
+void AddSegmentLocked(HeapSegment*, u64) {}
 } // namespace
 
 #include "w3ua2_kheap_kmalloc.inc"
@@ -163,7 +181,7 @@ ChunkHeader* FreeChunkAt(u64 offset, u64 size)
 void Reset()
 {
     std::memset(g_pool, 0, sizeof(g_pool));
-    g_pool_bytes = sizeof(g_pool);
+    g_limit_bytes = sizeof(g_pool);
     g_freelist = nullptr;
     for (u32 b = 0; b < kBinCount; ++b)
     {
@@ -207,7 +225,7 @@ void TestEmptyFreelistDrainsBinsForOtherSize()
 void TestUninitialisedPoolRefuses()
 {
     Reset();
-    g_pool_bytes = 0;
+    g_limit_bytes = 0;
     EXPECT_TRUE(KMalloc(16) == nullptr);
     EXPECT_TRUE(KMalloc(0) == nullptr);
 }
