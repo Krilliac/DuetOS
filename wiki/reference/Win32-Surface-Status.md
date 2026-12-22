@@ -2158,7 +2158,8 @@ WinDbg client API, `SymLoadModuleEx`.
   (existing behaviour). PE hInstance decodes RT_GROUP_CURSOR ->
   RT_CURSOR from .rsrc and registers via `SYS_GDI_CREATE_CURSOR_RGBA`
   (syscall 224), which nearest-neighbour samples to the 12x20
-  internal sprite. Cursors up to 64x64 are decoded.
+  internal sprite. Cursors up to 64x64 are decoded; the size comes from
+  the RT_CURSOR bitmap header, as the CURSORDIR entry has its own layout.
 - `LoadImageA/W` — REAL. Dispatches by `IMAGE_ICON` / `IMAGE_CURSOR`
   / `IMAGE_BITMAP` to LoadIcon / LoadCursor / LoadBitmap —
   `IMAGE_BITMAP` reaches the real RT_BITMAP decoder. `LR_DEFAULTSIZE`
