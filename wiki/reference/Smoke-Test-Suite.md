@@ -78,8 +78,13 @@ column):
 | `browser` | `smoke=browser` | `browser_pe.exe` + `mini_browser.exe` |
 | `cancellation-smp` | `smoke=cancellation-smp` | the four SMP cancellation races |
 | `bringup` | `smoke=bringup` | nothing (boots to desktop) |
+| `ring3` | `smoke=ring3` | `ring3-smoke-A/B/sandbox` and the ring-3 fixtures the script names |
+| `pe-threads` | `smoke=pe-threads` | the thread, wait and syscall-stress PEs |
+| `domain-fault` | `smoke=domain-fault` | no program; injects a kernel fault into a test domain (needs a `DUETOS_INJECT_DOMAIN_FAULT=ON` build) |
+| `hw-passthrough` | `smoke=bringup` | nothing; host-only profile that needs `DUETOS_VFIO` devices |
 
-To boot without the verdict:
+To boot without the verdict (`hw-passthrough` is not a kernel token; use
+`bringup`):
 
 ```
 DUETOS_SMOKE_PROFILE=<profile> tools/qemu/run.sh build/x86_64-debug/duetos.iso
