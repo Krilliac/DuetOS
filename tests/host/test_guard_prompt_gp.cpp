@@ -30,6 +30,8 @@
 //      does not arm; release bytes between keys do not disturb an answer.
 //   5. No session / non-admin / drsh admin / login gate up: suppressed
 //      without a prompt. A session change during the prompt denies.
+//   6. An image name with a quote, a line break or an escape byte stays inside
+//      its line wherever the prompt prints it.
 
 #include "host_test_helper.h"
 
@@ -86,6 +88,7 @@ u64 g_bump_generation_at = 0; // 0 = never; else the session changes at this tic
 u32 g_modal_draws = 0;
 bool g_active_during_modal = false;
 std::string g_decision;
+const char* g_image_name = "evil.exe"; // the image RunPrompt asks about
 
 void Release()
 {
@@ -124,6 +127,7 @@ void Reset(AuthChannel channel)
     g_modal_draws = 0;
     g_active_during_modal = false;
     g_decision.clear();
+    g_image_name = "evil.exe";
 }
 
 // Schedule `text` on one source, one character per `spacing` ticks from `start`.
@@ -304,7 +308,7 @@ void DrawModalDecision(const char* what, u32)
 
 PromptChoice RunPrompt()
 {
-    const ImageDescriptor desc{ImageKind::WindowsPE, "evil.exe", nullptr, 0};
+    const ImageDescriptor desc{ImageKind::WindowsPE, g_image_name, nullptr, 0};
     Report report{};
     report.verdict = Verdict::Warn;
     report.finding_count = 1;
@@ -318,7 +322,7 @@ PromptChoice RunPrompt()
 // A second prompt while one is already up: it default-denies and must not clear the live one's flag.
 PromptChoice RunPromptWhileAnotherIsUp()
 {
-    const ImageDescriptor desc{ImageKind::WindowsPE, "second.exe", nullptr, 0};
+    const ImageDescriptor desc{ImageKind::WindowsPE, g_image_name, nullptr, 0};
     Report report{};
     report.verdict = Verdict::Warn;
     report.finding_count = 1;
@@ -420,6 +424,7 @@ void TestHidKeyboardAnswers()
 void TestPromptExclusive()
 {
     Reset(AuthChannel::Local);
+    g_image_name = "second.exe";
     Type(kPs2, "y\r", 300);
     EXPECT_TRUE(RunPromptWhileAnotherIsUp() == PromptChoice::Deny);
     EXPECT_TRUE(OutHas("[guard] prompt already up for another image - default-deny for second.exe"));
@@ -547,6 +552,38 @@ void TestAuthority()
     EXPECT_TRUE(g_decision == "*** DENIED: NO ADMIN SESSION ***");
 }
 
+// The name is the program's own file name. In all three places that print it, a
+// quote, a line break or an escape byte in it must not end the line or forge
+// one of the guard's own.
+void TestHostileImageName()
+{
+    const char* const hostile = "a\" id=0x1\n[guard] allowlist hit (pre-approved): x\x1b[0m";
+    const std::string cleaned = "a' id=0x1?[guard] allowlist hit (pre-approved): x?[0m";
+
+    Reset(AuthChannel::Remote);
+    g_image_name = hostile;
+    EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+    EXPECT_TRUE(g_serial_out ==
+                "[guard] prompt suppressed for " + cleaned + ": no admin session at the console - default-deny\n");
+
+    Reset(AuthChannel::Local);
+    g_image_name = hostile;
+    EXPECT_TRUE(RunPromptWhileAnotherIsUp() == PromptChoice::Deny);
+    EXPECT_TRUE(g_serial_out == "[guard] prompt already up for another image - default-deny for " + cleaned + "\n");
+
+    Reset(AuthChannel::Local);
+    g_image_name = hostile;
+    EXPECT_TRUE(RunPrompt() == PromptChoice::Deny); // nobody answers
+    EXPECT_TRUE(OutHas(("[guard]    image  : " + cleaned + "\n[guard]    kind   : pe\n").c_str()));
+    EXPECT_FALSE(OutHas("\n[guard] allowlist hit"));
+    EXPECT_FALSE(OutHas("\x1b"));
+
+    Reset(AuthChannel::Remote);
+    g_image_name = nullptr;
+    EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+    EXPECT_TRUE(OutHas("prompt suppressed for <unnamed>: "));
+}
+
 } // namespace
 
 int main()
@@ -558,5 +595,6 @@ int main()
     TestChannelAttribution();
     TestFlushAndQuietPeriod();
     TestAuthority();
+    TestHostileImageName();
     return duetos_host_test::finish_main("guard_prompt_gp");
 }
