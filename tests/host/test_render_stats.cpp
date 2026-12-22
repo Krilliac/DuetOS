@@ -46,6 +46,7 @@ using duetos::drivers::video::RenderFpsSample;
 using duetos::drivers::video::RenderFpsWindow;
 using duetos::drivers::video::RenderStats;
 using duetos::drivers::video::RenderStatsOnComposeEnd;
+using duetos::drivers::video::RenderStatsOnComposeTime;
 using duetos::drivers::video::RenderStatsOnPresent;
 using duetos::drivers::video::RenderStatsRead;
 using duetos::drivers::video::RenderStatsReset;
@@ -88,6 +89,7 @@ int main()
     // ----- baseline: reset clears every counter ---------------------
     {
         // First seed some non-zero state, then reset.
+        RenderStatsOnComposeTime(700);
         RenderStatsOnComposeEnd();
         RenderStatsOnPresent(MakeRect(0, 0, 100, 100), 10000, 1, kSurfaceW, kSurfaceH);
         RenderStatsReset();
@@ -103,12 +105,27 @@ int main()
         EXPECT_EQ(rs.presents_banded, 0ull);
         EXPECT_EQ(rs.presents_coalesced, 0ull);
         EXPECT_EQ(rs.max_band_count, 0u);
+        EXPECT_EQ(rs.compose_ns_total, 0ull);
+        EXPECT_EQ(rs.compose_ns_last, 0ull);
+        EXPECT_EQ(rs.compose_ns_max, 0ull);
         EXPECT_EQ(rs.last_damage_x, 0u);
         EXPECT_EQ(rs.last_damage_y, 0u);
         EXPECT_EQ(rs.last_damage_w, 0u);
         EXPECT_EQ(rs.last_damage_h, 0u);
         EXPECT_EQ(rs.last_rect_count, 0u);
         EXPECT_FALSE(rs.last_damage_valid);
+    }
+
+    // ----- compose time: sum, newest and slowest ---------------------
+    {
+        RenderStatsReset();
+        RenderStatsOnComposeTime(3000);
+        RenderStatsOnComposeTime(9000);
+        RenderStatsOnComposeTime(5000);
+        const RenderStats rs = RenderStatsRead();
+        EXPECT_EQ(rs.compose_ns_total, 17000ull);
+        EXPECT_EQ(rs.compose_ns_last, 5000ull);
+        EXPECT_EQ(rs.compose_ns_max, 9000ull);
     }
 
     // ----- clean present: only frames_presented + frames_clean tick -

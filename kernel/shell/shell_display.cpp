@@ -244,6 +244,14 @@ void CmdGfxStats()
     ConsoleWrite(" full=");
     WriteU64Dec(rs.frames_full);
     ConsoleWrite(")\n");
+    // BeginCompose to EndCompose: paint, content diff and blit.
+    ConsoleWrite("  compose time us:   avg=");
+    WriteU64Dec(rs.frames_composed != 0 ? rs.compose_ns_total / rs.frames_composed / 1000 : 0);
+    ConsoleWrite(" last=");
+    WriteU64Dec(rs.compose_ns_last / 1000);
+    ConsoleWrite(" max=");
+    WriteU64Dec(rs.compose_ns_max / 1000);
+    ConsoleWriteChar('\n');
     // TrueType raster work. Divide a delta by the frames-composed delta for
     // the cost of one compose.
     const auto ts = duetos::drivers::video::TtfRasterStatsRead();

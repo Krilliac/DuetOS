@@ -1364,6 +1364,8 @@ jobs:
     #     ui-ticker starts) retires it via MscDetachDevice.
     #   usb-msc-early-unplug-smoke.sh: unplugs a usb-storage stick early before
     #     ui-ticker and verifies clean detach/reclaim without leak or panic.
+    #   kernel-simd-smoke.sh: simd_probe=1; on every CPU a ring-3 task checks
+    #     its xmm/ymm registers while a kernel task blends in vector sections.
     #   xhci-restart-smoke.sh: bringup profile + xhci-restart-selftest; one
     #     XhciRestart returns every controller-wide DMA frame and re-enumerates.
     #   usb-net-hotplug-smoke.sh: a usb-net adapter added after boot binds by
@@ -1408,6 +1410,7 @@ jobs:
           - usb-msc-smoke.sh
           - usb-msc-early-unplug-smoke.sh
           - xhci-restart-smoke.sh
+          - kernel-simd-smoke.sh
           - usb-audio-isoch-smoke.sh
           - usb-net-hotplug-smoke.sh
           - usb-tablet-smoke.sh

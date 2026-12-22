@@ -19364,3 +19364,16 @@ Rejected:
 - Enabling AER interrupts and error reporting on root ports: it changes device state and needs ownership that has not been negotiated.
 - A log line per error: some boards raise correctable errors continuously.
 - Making the klog ring copy string values so the device could stay in `dev=`: it grows every entry of every subsystem for one caller. The poller keeps its few distinct lines in its own table instead.
+
+### Kernel vector code runs in short sections, only from assembly (2026-12-21, c-simd)
+
+- **Decision:** the kernel may use SSE2 / AVX2 only between `KernelSimdBegin` and `KernelSimdEnd` (`kernel/arch/x86_64/fpu.h`), and only through the routines in `kernel_simd.S`. Begin saves the live registers into a per-CPU buffer and turns preemption off; End restores them. Interrupt, NMI and nested use is refused, and every caller keeps a scalar path with the same result. First user: the compositor's blend, copy and blur rows (`kernel/drivers/video/blend_rows.cpp`).
+- **Why:** blending was the largest avoidable cost of a compose. On a release kernel under KVM with AVX2, 1000 pixels of constant-colour blend went from 4.1 us to 0.23 us and of per-pixel alpha from 5.9 us to 0.43 us; with SSE2 alone the gain is 5 to 6 times.
+- **Cost:** a section takes about 0.6 us, so blends under 256 pixels and copies under 4096 stay scalar, and a section holds off preemption for at most 32768 blended or copied pixels, or 8192 blurred ones (one row if a row is longer). A section that blurs columns stops after the block of 8 columns that reaches 8192, so it can take 8192 pixels plus one such block.
+- **Revisit when:** something needs vectors in interrupt context, or the scheduler stops saving FPU state eagerly (Begin could then skip the save for a kernel thread).
+
+Rejected:
+- Dropping `-mgeneral-regs-only` for some files: the compiler may then use vector registers anywhere in them, also outside a section and in code inlined from headers.
+- Saving into the Task instead of a per-CPU buffer: the scheduler writes that area on a switch, and a section must not be visible there.
+- Allowing nesting or interrupt use with a stack of buffers: no caller needs it, and an XSAVE per interrupt would cost more than the short loops there.
+- 32-byte or VEX stores to the live framebuffer: a hypervisor that traps the access has to emulate the instruction, and an emulator may not know VEX encodings.

@@ -445,6 +445,16 @@ dedicated script:
   [KPTI](../security/KPTI.md)) is the older probe of this kind; no smoke
   script runs it yet.
 
+### Kernel vector section stress (`simd_probe=1`)
+
+`tools/test/kernel-simd-smoke.sh` boots the `bringup` profile with
+`simd_probe=1`. For 2 s every CPU runs a ring-3 task that keeps a pattern in
+xmm/ymm0-15 and a kernel task that blends in vector sections while it keeps
+a pattern of its own (`kernel/arch/x86_64/kernel_simd_probe.cpp`). Any changed
+register or wrong pixel fails the run. The probe also prints the throughput
+of the compositor's row loops. `DUETOS_CPU=qemu64 DUETOS_SIMD_LEVEL=sse2`
+covers the FXSAVE and SSE2 path. CI: the `tool-smokes` matrix.
+
 ## Known Limits / GAPs
 
 - **Most battery rows are `BareMetal`.** Their counted verdicts gate only

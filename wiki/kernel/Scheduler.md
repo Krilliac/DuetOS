@@ -62,6 +62,36 @@ target is whatever quad is on top of the new stack — either the
 previous `Schedule()` return address (for a resumed task) or
 `SchedTaskTrampoline` (for a fresh task).
 
+## Kernel Vector Sections
+
+Each task's x87 / SSE / AVX state is saved and restored eagerly around
+`ContextSwitch`, so the registers always hold the current task's values,
+also while the kernel runs. The kernel is compiled with
+`-mgeneral-regs-only` and never touches them, with one exception:
+`KernelSimdSection` (`kernel/arch/x86_64/fpu.h`).
+
+- `KernelSimdBegin` turns preemption off, saves the live state into a
+  buffer of this CPU and returns the level the caller may use: `Sse2`,
+  `Avx2`, or `None`. `KernelSimdEnd` restores the state, which also
+  removes the kernel's values, and turns preemption back on. Interrupts
+  stay enabled.
+- `None` means: use the scalar code. That happens in interrupt, NMI and
+  machine-check context, inside another section, before the per-CPU areas exist,
+  and on a CPU without a usable vector unit. Every caller needs a scalar
+  path that gives the same result.
+- The level is the lowest of all online CPUs, from CPUID, XCR0 and the
+  size of the XSAVE area.
+- A section costs about 0.6 us (KVM guest), so small jobs stay scalar.
+- Keep a section short (at most 32768 blended pixels): it delays the
+  scheduler on this CPU. Do not sleep or take a mutex inside.
+- Vector instructions live only in `.S` files
+  (`kernel/arch/x86_64/kernel_simd.S`). Do not change compiler flags to
+  get them from C++.
+
+Tests: the boot self-test `[kernel-simd-selftest]` compares the whole
+register image across a section, and `tools/test/kernel-simd-smoke.sh`
+runs ring-3 tasks and kernel sections against each other on every CPU.
+
 ## EOI-then-Schedule Ordering (critical)
 
 The IRQ dispatcher's order is fixed:

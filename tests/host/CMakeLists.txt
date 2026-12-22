@@ -12192,3 +12192,27 @@ fuvm_extract_span(pci_aer_poll log/klog.cpp "struct LogEntry\n{" "\n};" aer_log_
 host_kernel_function(pci_aer_poll log/klog.cpp "inline void PushEntry" aer_push_entry)
 host_kernel_function(pci_aer_poll log/klog.cpp "inline const char* LevelTag" aer_level_tag)
 host_kernel_function(pci_aer_poll log/klog.cpp "void DumpLogRingToFiltered" aer_dmesg)
+
+# c-simd: the vector row kernels of the compositor. test_blend runs the
+# kernel's own kernel_simd.S (GNU assembler syntax, SysV calls) against
+# BlendOver; kernel_simd_host.cpp stands in for the vector sections of
+# arch/x86_64/fpu.cpp.
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set(_c_simd_obj "${CMAKE_CURRENT_BINARY_DIR}/c_simd_kernel_simd.o")
+    add_custom_command(
+        OUTPUT "${_c_simd_obj}"
+        COMMAND "${CMAKE_C_COMPILER}" -c "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/kernel_simd.S" -o "${_c_simd_obj}"
+        DEPENDS "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/kernel_simd.S"
+        COMMENT "Assembling kernel/arch/x86_64/kernel_simd.S for the host tests"
+        VERBATIM
+    )
+    # test_dp_present_overflow includes the FramebufferBlit body, which calls
+    # SurfaceCopy (drivers/video/blend_rows.cpp).
+    foreach(_c_simd_target test_blend test_dp_present_overflow)
+        target_sources(${_c_simd_target} PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/blend_rows.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/kernel_simd_host.cpp"
+            "${_c_simd_obj}")
+        target_compile_definitions(${_c_simd_target} PRIVATE DUETOS_HOST_SIMD_ROWS=1)
+    endforeach()
+endif()

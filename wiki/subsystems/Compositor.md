@@ -763,6 +763,16 @@ over dst" + `ScaleAlpha(argb, scale)` modulator. Pure - no kernel
 deps - so `tests/host/test_blend.cpp` exercises the rounding +
 fast-path math without a QEMU boot.
 
+**Row loops** over RAM surfaces live in
+`kernel/drivers/video/blend_rows.{h,cpp}`: blend fill, per-pixel-alpha
+blend, copy, and the box blur behind glass. They run SSE2 or AVX2 rows
+inside [kernel vector sections](../kernel/Scheduler.md#kernel-vector-sections)
+and fall back to one pixel at a time for small areas and where no section
+can be had. Every path gives the pixels of `BlendOver` bit for bit
+(`tests/host/test_blend.cpp`). The live framebuffer gets 16-byte stores at
+most. `bench blend` measures the loops; the `compose time us` line of
+`gfx stats` shows what one compose costs.
+
 **Atlas-based shadow renderer** lives in
 `kernel/drivers/video/shadow.{h,cpp}`. Reads the 32 x 32
 quadratic-falloff atlas baked at configure time
