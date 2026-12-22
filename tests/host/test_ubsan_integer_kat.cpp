@@ -267,8 +267,8 @@ void TestSackOptionLimits()
 {
     using net::tcp::internal::BuildOptionsWithAccEcn;
     using net::tcp::internal::kFlagAck;
-    using net::tcp::kReassRangesMax;
     using net::tcp::internal::Tcb;
+    using net::tcp::kReassRangesMax;
     static Tcb t{};
     t.peer_supports_sack = true;
     t.oo_count = kReassRangesMax;
