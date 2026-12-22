@@ -106,8 +106,8 @@ u64 g_ramvol_write_node_id = 0x4242ull;
 // DuetFS-only paths the extracted functions can reach (LinuxDuetFsOpenCreate,
 // DuetFsNodeModeOr). Every RamVol test keeps this 0.
 int g_unexpected_duetfs_calls = 0;
-u64 g_volume_mount = 5; // of the volume in FAT32 / exFAT slot 1
-u32 g_fat_root = 2;     // first cluster of its root directory
+u64 g_volume_mount = 5;                     // of the volume in FAT32 / exFAT slot 1
+u32 g_fat_root = 2;                         // first cluster of its root directory
 bool g_replace_fat_after_next_call = false; // the next FAT32 call is the last one that sees mount 5
 int g_fat_truncates = 0;
 bool g_duet_dev_ro = false;
@@ -217,9 +217,10 @@ void KObjectRelease(KObject*) {}
 
 namespace duetos::mm
 {
+bool g_no_memory = false;
 void* KMalloc(u64 bytes)
 {
-    return std::malloc(bytes);
+    return g_no_memory ? nullptr : std::malloc(bytes);
 }
 void KFree(void* p)
 {
@@ -874,33 +875,10 @@ u64 Fat32StDevForVolume(u32 vol_idx)
 {
     return vol_idx + 1u;
 }
-struct StrBuilder
-{
-    char* out;
-    u64 cap;
-    u64 len;
-    void PutChar(char c)
-    {
-        if (len + 1 < cap)
-            out[len++] = c;
-    }
-    void PutStr(const char* t)
-    {
-        while (*t != '\0')
-            PutChar(*t++);
-    }
-    void PutU64(u64 v) { PutStr(std::to_string(v).c_str()); }
-    u64 Finish()
-    {
-        out[len] = '\0';
-        return len;
-    }
-};
 constexpr u32 LinuxOpenStatusFlags(u64)
 {
     return 0;
 }
-#include "w3ubd_wire_dir_path.inc"
 #include "w3ubd_wire_dirfd_release.inc"
 #include "w3ubd_wire_open_dir_fd.inc"
 i64 BindSimpleRegularFd(core::Process*, const core::Process::LinuxFd& payload, u64)
@@ -1331,6 +1309,34 @@ void TestLinuxOpenDirVolumeReplaced()
         EXPECT_EQ(rc, kENOENT);
         EXPECT_EQ(g_volume_mount, 6u);
     }
+
+    // No memory on a volume that is still there keeps its own error.
+    g_volume_mount = 5;
+    mm::g_no_memory = true;
+    EXPECT_EQ(OpenCanonicalPath(&proc, "/mnt/fat/DIR", 0, true, 0), kENOMEM);
+    mm::g_no_memory = false;
+
+    // An open without a mapped mount (the /fat fallback) takes the mount from
+    // the entry it finds.
+    g_replace_fat_after_next_call = true;
+    EXPECT_EQ(OpenOnFat32Volume(&proc, 1, 0, "DIR", "/fat/DIR", 0), kENOENT);
+    EXPECT_EQ(OpenOnFat32Volume(&proc, 1, 0, "DIR", "/fat/DIR", 0), 9);
+    fs::DirSnapshotClose(&proc, static_cast<u32>(core::g_bound_fd.first_cluster));
+
+    // So does a node that carries no pin of its own.
+    fs::VfsNode node{};
+    node.backend = fs::VfsBackend::Fat32;
+    node.fat32_volume_idx = 1;
+    g_volume_mount = 5;
+    EXPECT_TRUE(fs::fat32::Fat32LookupPath(fs::fat32::Fat32Volume(1), "/", &node.fat32_entry));
+    fs::fat32::DirEntry* entries = nullptr;
+    u32 count = 0;
+    EXPECT_EQ(fs::DirSnapshotCollectNode(node, entries, count), fs::kDirSnapshotOk);
+    fs::DirSnapshotFreeEntries(entries);
+    entries = nullptr;
+    g_volume_mount = 6;
+    EXPECT_EQ(fs::DirSnapshotCollectNode(node, entries, count), fs::kDirSnapshotFailed);
+    fs::DirSnapshotFreeEntries(entries);
 
     // stat of the mount point: this disk's root cluster or an error.
     g_volume_mount = 5;

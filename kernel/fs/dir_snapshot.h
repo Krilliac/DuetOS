@@ -47,6 +47,11 @@ i32 DirSnapshotOpen(core::Process* proc, const char* path);
 /// every entry with stable indices. A larger directory is refused (-1).
 i32 DirSnapshotOpenFull(core::Process* proc, const char* path);
 
+/// `DirSnapshotOpenFull` for a directory the caller has already resolved: it
+/// lists `dir` itself, tied to the mount `dir` came from, instead of looking a
+/// path up again. Refused (-1) once that volume is gone.
+i32 DirSnapshotOpenFullNode(core::Process* proc, const VfsNode& dir);
+
 /// Peek the next entry from `slot` without holding `win32_file_lock`
 /// across a subsequent `CopyToUser`. Returns `1` if an entry was copied
 /// into `*out_entry`, `0` at end-of-iteration, or `-1` on invalid slot.

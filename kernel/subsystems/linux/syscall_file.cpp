@@ -575,9 +575,12 @@ u64 RenderVirtualProcBytes(const core::Process* p, u8 subkind, char* buf, u64 ca
     }
 }
 
-i64 OpenDirSnapshotFd(core::Process* p, const char* dir_snapshot_path, const char* canonical_dir_path, u64 flags)
+// `resolved` = the directory when the caller has looked it up (it is listed as
+// found, not looked up again); nullptr = resolve `canonical_dir_path`.
+i64 OpenDirSnapshotFd(core::Process* p, const fs::VfsNode* resolved, const char* canonical_dir_path, u64 flags)
 {
-    const i32 dslot_res = ::duetos::fs::DirSnapshotOpenFull(p, dir_snapshot_path);
+    const i32 dslot_res = (resolved != nullptr) ? ::duetos::fs::DirSnapshotOpenFullNode(p, *resolved)
+                                                : ::duetos::fs::DirSnapshotOpenFull(p, canonical_dir_path);
     if (dslot_res < 0)
         return kENOMEM;
     const u32 dslot = static_cast<u32>(dslot_res);
@@ -623,20 +626,6 @@ i64 BindSimpleRegularFd(core::Process* p, const core::Process::LinuxFd& payload,
     return static_cast<i64>(fd);
 }
 
-void BuildFat32DirSnapshotPath(u8 vol_idx, const char* leaf, char* out, u64 cap)
-{
-    StrBuilder sb{out, cap, 0};
-    sb.PutStr("/disk/");
-    sb.PutU64(vol_idx);
-    sb.PutChar('/');
-    const char* lc = leaf;
-    while (lc != nullptr && *lc == '/')
-        ++lc;
-    if (lc != nullptr)
-        sb.PutStr(lc);
-    (void)sb.Finish();
-}
-
 // One open attempt. Sets `*retry` (and returns 0) when the O_TRUNC
 // identity-checked truncate found that `leaf` no longer names the file looked
 // up at the start of this attempt: nothing was truncated, so the caller can
@@ -653,20 +642,11 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, u64 expected_mount, cons
 
     fs::fat32::DirEntry entry{};
     const bool is_vol_root = (leaf == nullptr || leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'));
-    bool exists = false;
-    if (is_vol_root)
-    {
-        exists = true;
-        entry.attributes = 0x10;
-        entry.first_cluster = v->root_cluster;
-        entry.size_bytes = 0;
-    }
-    else
-    {
-        exists = fs::fat32::Fat32LookupPath(v, leaf, &entry);
-    }
+    const bool exists = fs::fat32::Fat32LookupPath(v, is_vol_root ? "/" : leaf, &entry);
+    if (is_vol_root && !exists)
+        return kENOENT; // unmounted
     // A found entry says which mount it is from.
-    const u64 mount = (exists && !is_vol_root) ? entry.mount_incarnation : fs::fat32::Fat32VolumeMountIncarnation(v);
+    const u64 mount = exists ? entry.mount_incarnation : fs::fat32::Fat32VolumeMountIncarnation(v);
     if (expected_mount != 0u && mount != expected_mount)
         return kENOENT;
 
@@ -699,11 +679,19 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, u64 expected_mount, cons
         const u64 acc = flags & kO_ACCMODE;
         if (acc == kO_WRONLY || acc == kO_RDWR)
             return kEISDIR;
-        if (core::ProcessHasCustomVfsRoot(p) || fs::VfsHasGlobalRootOverride())
-            return OpenDirSnapshotFd(p, canon, canon, flags);
-        char dir_path[256];
-        BuildFat32DirSnapshotPath(vol_idx, is_vol_root ? "" : leaf, dir_path, sizeof(dir_path));
-        return OpenDirSnapshotFd(p, dir_path, canon, flags);
+        fs::VfsNode dir{};
+        dir.backend = fs::VfsBackend::Fat32;
+        dir.fat32_volume_idx = vol_idx;
+        dir.fat32_entry = entry;
+        dir.expected_mount_incarnation = entry.mount_incarnation;
+        if (!fs::VfsJoinSubtreePath("/", is_vol_root ? "/" : leaf, sizeof(dir.backend_path), dir.backend_path,
+                                    sizeof(dir.backend_path)))
+            return kENAMETOOLONG;
+        const i64 fd = OpenDirSnapshotFd(p, &dir, canon, flags);
+        // Say "gone", not "no memory", when the volume left before the listing.
+        if (fd == kENOMEM && fs::fat32::Fat32VolumeMountIncarnation(v) != entry.mount_incarnation)
+            return kENOENT;
+        return fd;
     }
 
     if ((flags & kO_DIRECTORY) != 0)
@@ -794,17 +782,16 @@ i64 StatFat32Path(u8 vol_idx, u64 expected_mount, const char* leaf, u8* out_stat
     const fs::fat32::Volume* v = fs::fat32::Fat32Volume(vol_idx);
     if (v == nullptr)
         return kENOENT;
-    if (leaf == nullptr || leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'))
-    {
-        if (expected_mount != 0u && fs::fat32::Fat32VolumeMountIncarnation(v) != expected_mount)
-            return kENOENT;
-        FillStatRaw(out_stat_144, v->root_cluster, 0x41EDu, 0, 0, Fat32StDevForVolume(vol_idx));
-        return 0;
-    }
+    const bool is_vol_root = (leaf == nullptr || leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'));
     fs::fat32::DirEntry entry{};
-    if (!fs::fat32::Fat32LookupPath(v, leaf, &entry) ||
+    if (!fs::fat32::Fat32LookupPath(v, is_vol_root ? "/" : leaf, &entry) ||
         (expected_mount != 0u && entry.mount_incarnation != expected_mount))
         return kENOENT;
+    if (is_vol_root)
+    {
+        FillStatRaw(out_stat_144, entry.first_cluster, 0x41EDu, 0, 0, Fat32StDevForVolume(vol_idx));
+        return 0;
+    }
     FillStatFromEntry(entry, out_stat_144, vol_idx);
     return 0;
 }
@@ -1805,7 +1792,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 const u64 acc = flags & kO_ACCMODE;
                 if (acc == kO_WRONLY || acc == kO_RDWR)
                     return kEISDIR;
-                return OpenDirSnapshotFd(p, canon, canon, flags);
+                return OpenDirSnapshotFd(p, nullptr, canon, flags);
             }
             if ((flags & kO_DIRECTORY) != 0)
                 return kENOTDIR;
@@ -1907,7 +1894,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                     const u64 acc = flags & kO_ACCMODE;
                     if (acc == kO_WRONLY || acc == kO_RDWR)
                         return kEISDIR;
-                    return OpenDirSnapshotFd(p, canon, canon, flags);
+                    return OpenDirSnapshotFd(p, nullptr, canon, flags);
                 }
                 if ((flags & kO_DIRECTORY) != 0)
                     return kENOTDIR;
@@ -1991,7 +1978,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 const u64 acc = flags & kO_ACCMODE;
                 if (acc == kO_WRONLY || acc == kO_RDWR)
                     return kEISDIR;
-                return OpenDirSnapshotFd(p, canon, canon, flags);
+                return OpenDirSnapshotFd(p, nullptr, canon, flags);
             }
             if ((flags & kO_DIRECTORY) != 0)
                 return kENOTDIR;
@@ -2091,7 +2078,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
         const u64 acc = flags & kO_ACCMODE;
         if (acc == kO_WRONLY || acc == kO_RDWR)
             return kEISDIR;
-        return OpenDirSnapshotFd(p, canon, canon, flags);
+        return OpenDirSnapshotFd(p, nullptr, canon, flags);
     }
 
     // 7. Fallback: FAT32 volume 0 (handles "/HELLO.TXT", "/fat/...", "/lib64/...").

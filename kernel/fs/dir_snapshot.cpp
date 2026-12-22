@@ -443,8 +443,9 @@ i64 FillNode(const VfsNode& dir, u32 cap, fat32::DirEntry*& out_entries, u32& ou
         const auto* v = fat32::Fat32Volume(dir.fat32_volume_idx);
         if (v == nullptr)
             return -1;
-        const u64 inc = (dir.expected_mount_incarnation != 0u) ? dir.expected_mount_incarnation
-                                                               : fat32::Fat32VolumeMountIncarnation(v);
+        // An unpinned node still says in its entry which mount it is from.
+        const u64 inc =
+            (dir.expected_mount_incarnation != 0u) ? dir.expected_mount_incarnation : dir.fat32_entry.mount_incarnation;
         if (inc == 0u)
             return -1;
         fat32::Fat32PinnedVolumeGuard pin(v, drivers::storage::kBlockHandleInvalid, dir.expected_block_generation, inc);
@@ -610,8 +611,9 @@ namespace
 // Shared open. `allow_window` = FAT32 directories publish as one window with a
 // resume cookie (Win32 DIR_NEXT refills); false = the whole directory is
 // collected up to kDirSnapshotEntryMax (Linux dirfds: getdents reads the
-// published array directly and never refills).
-i32 OpenImpl(core::Process* proc, const char* path, bool allow_window)
+// published array directly and never refills). `node` = the directory when the
+// caller has resolved it; `path` then only labels the slot.
+i32 OpenImpl(core::Process* proc, const char* path, const VfsNode* node, bool allow_window)
 {
     if (proc == nullptr || path == nullptr)
         return -1;
@@ -634,9 +636,10 @@ i32 OpenImpl(core::Process* proc, const char* path, bool allow_window)
     bool is_disk = false;
     u32 volume_idx = 0;
     const bool has_custom_root = core::ProcessHasCustomVfsRoot(proc);
-    const char* rest = (!has_custom_root && !VfsHasGlobalRootOverride() && !VfsPathHasTraversal(path, 256))
-                           ? StripDiskPrefix(path, volume_idx, is_disk)
-                           : nullptr;
+    const char* rest =
+        (node == nullptr && !has_custom_root && !VfsHasGlobalRootOverride() && !VfsPathHasTraversal(path, 256))
+            ? StripDiskPrefix(path, volume_idx, is_disk)
+            : nullptr;
     if (is_disk)
     {
         char mount_point[16] = {};
@@ -692,13 +695,12 @@ i32 OpenImpl(core::Process* proc, const char* path, bool allow_window)
     }
     else
     {
-        const VfsNode resolved = VfsResolveForProcess(proc, path, 256);
+        const VfsNode resolved = (node != nullptr) ? *node : VfsResolveForProcess(proc, path, 256);
         if (allow_window && VfsNodeIsValid(resolved) && VfsNodeIsDir(resolved) && resolved.backend == VfsBackend::Fat32)
         {
             const auto* v = fat32::Fat32Volume(resolved.fat32_volume_idx);
-            const u64 pin_inc = (resolved.expected_mount_incarnation != 0u)
-                                    ? resolved.expected_mount_incarnation
-                                    : (v != nullptr ? fat32::Fat32VolumeMountIncarnation(v) : 0u);
+            const u64 pin_inc = (resolved.expected_mount_incarnation != 0u) ? resolved.expected_mount_incarnation
+                                                                            : resolved.fat32_entry.mount_incarnation;
             if (v != nullptr && pin_inc != 0u)
             {
                 fat32::Fat32PinnedVolumeGuard pin(v, drivers::storage::kBlockHandleInvalid,
@@ -755,12 +757,17 @@ i32 OpenImpl(core::Process* proc, const char* path, bool allow_window)
 
 i32 DirSnapshotOpen(core::Process* proc, const char* path)
 {
-    return OpenImpl(proc, path, true);
+    return OpenImpl(proc, path, nullptr, true);
 }
 
 i32 DirSnapshotOpenFull(core::Process* proc, const char* path)
 {
-    return OpenImpl(proc, path, false);
+    return OpenImpl(proc, path, nullptr, false);
+}
+
+i32 DirSnapshotOpenFullNode(core::Process* proc, const VfsNode& dir)
+{
+    return OpenImpl(proc, dir.backend_path, &dir, false);
 }
 
 i32 DirSnapshotPeek(core::Process* proc, u32 slot, DirSnapshotEntry* out_entry, u32* out_expected_index,

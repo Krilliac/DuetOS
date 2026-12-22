@@ -1534,9 +1534,20 @@ bool VfsMapPathFromNode(const VfsNode& root_node, const char* path, u64 path_max
                 return false;
             }
         }
-        const char* base = (root_node.backend_path[0] == '/')
-                               ? root_node.backend_path
-                               : ((root_node.fat32_entry.first_cluster == vol->root_cluster) ? "/" : nullptr);
+        const char* base = (root_node.backend_path[0] == '/') ? root_node.backend_path : nullptr;
+        if (base == nullptr)
+        {
+            // The root entry is copied together with its mount, under the
+            // volume lock: an unmount may be rewriting `*vol` right now.
+            fat32::DirEntry vol_root{};
+            if (fat32::Fat32LookupPath(vol, "/", &vol_root) &&
+                vol_root.first_cluster == root_node.fat32_entry.first_cluster &&
+                (root_node.expected_mount_incarnation == 0u ||
+                 vol_root.mount_incarnation == root_node.expected_mount_incarnation))
+            {
+                base = "/";
+            }
+        }
         if (base == nullptr)
         {
             return false;

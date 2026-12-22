@@ -851,12 +851,11 @@ bool StatIsFat32Node(const fs::fat32::Volume* v, u32 vol_idx, const char* leaf, 
         return false;
     const u64 dev = StatU64At(st, 0);
     const u64 ino = StatU64At(st, 8);
-    if (leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'))
-        return dev == static_cast<u64>(vol_idx) + 1 && ino == v->root_cluster;
-    if (dev != kStatDevFat32Entry)
+    const bool is_vol_root = leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0');
+    if (dev != (is_vol_root ? static_cast<u64>(vol_idx) + 1 : kStatDevFat32Entry))
         return false;
     fs::fat32::DirEntry entry{};
-    return fs::fat32::Fat32LookupPath(v, leaf, &entry) && ino == entry.first_cluster;
+    return fs::fat32::Fat32LookupPath(v, is_vol_root ? "/" : leaf, &entry) && ino == entry.first_cluster;
 }
 
 // FAT32 and exFAT have no field for a POSIX owner or permission bits, so

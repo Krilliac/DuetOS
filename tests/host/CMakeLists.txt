@@ -8136,7 +8136,6 @@ host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "i64
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "i64 OpenOnFat32Volume" w3ubd_wire_open_fat32)
 target_sources(test_w3u_bd_ramvol_wiring PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/dir_snapshot.cpp")
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "void DirfdReleaseOwnerAware" w3ubd_wire_dirfd_release)
-host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "void BuildFat32DirSnapshotPath" w3ubd_wire_dir_path)
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "i64 OpenDirSnapshotFd" w3ubd_wire_open_dir_fd)
 host_kernel_function(w3u_bd_ramvol_wiring fs/vfs.cpp "bool VfsMapPathFromNode" w3ubd_wire_map_path_from_node)
 host_kernel_function(w3u_bd_ramvol_wiring fs/file_route.cpp "u64 CreateForProcess" w3ubd_wire_create_for_process)
