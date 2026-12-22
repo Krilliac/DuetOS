@@ -2844,6 +2844,19 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp"
 )
 
+# Work, sleep and recursion bounds of one AML evaluation (found by
+# fuzz_aml_eval): nested loops, call fan-out, self-referring names.
+add_host_test(aml_eval_bounds)
+# The sanitizers' frames are several times the kernel's: half of the 8 MiB host
+# stack here stands for the share of the boot stack an evaluation may use.
+target_compile_definitions(test_aml_eval_bounds PRIVATE DUETOS_HOST_TEST=1
+    "DUETOS_AML_UNKNOWN_STACK_BUDGET=(4096u*1024u)")
+target_sources(test_aml_eval_bounds PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp")
+# One run per case as well: a hang or a stack overflow ends the process.
+foreach(case RANGE 1 11)
+    add_test(NAME aml_eval_bounds_case${case} COMMAND test_aml_eval_bounds ${case})
+endforeach()
+
 # Phase 3 desktop/app/GUI hardening: dbg_core SafeReadKernel + WatchRefresh
 # unlocked reads + INT64_MIN, desktop_icons admin RBAC + Aurora Light contrast,
 # DnD Z-order/deferred drain, start_menu_apps manifest/sanitization,
@@ -13753,7 +13766,9 @@ target_sources(
 # the evaluator has to stay inside a kernel stack all the same.
 if(NOT MSVC)
     add_host_test(aml_eval_stack)
-    target_compile_definitions(test_aml_eval_stack PRIVATE DUETOS_HOST_TEST=1)
+    # The host stack is no kernel stack; let the evaluator think it is small.
+    target_compile_definitions(test_aml_eval_stack PRIVATE DUETOS_HOST_TEST=1
+        "DUETOS_AML_UNKNOWN_STACK_BUDGET=(96u*1024u)")
     target_sources(test_aml_eval_stack PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp")
 endif()
 

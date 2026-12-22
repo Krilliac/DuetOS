@@ -50,15 +50,17 @@ cd "${FUZZ_DIR}" || { echo "fuzz-all: no ${FUZZ_DIR}" >&2; exit 2; }
 # binaries needs no network: drop it for every harness below.
 unset DEBUGINFOD_URLS
 
+# Logs and exit codes of this run only: with fixed names a second run at the
+# same time overwrote the exit code of a failed harness. Kept when a harness
+# fails, removed otherwise.
+RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/fuzz-all.XXXXXX")" || exit 2
+
 echo "== fuzz-all: building every harness =="
-if ! make all >/tmp/fuzz-all-build.log 2>&1; then
-    echo "fuzz-all: build FAILED — see /tmp/fuzz-all-build.log" >&2
-    tail -20 /tmp/fuzz-all-build.log >&2
+if ! make all >"${RUN_DIR}/build.log" 2>&1; then
+    echo "fuzz-all: build FAILED — see ${RUN_DIR}/build.log" >&2
+    tail -20 "${RUN_DIR}/build.log" >&2
     exit 2
 fi
-
-# Stale exit-status files from an earlier run must not vouch for this one.
-rm -f /tmp/fuzz-all-*.rc
 
 mapfile -t HARNESSES < <(find build -maxdepth 1 -type f -name 'fuzz_*' -perm -u+x -printf '%f\n' | sort)
 if [ "${#HARNESSES[@]}" -eq 0 ]; then
@@ -76,7 +78,7 @@ maxlen_for() {
         fuzz_ext4)  echo 1048576 ;;
         fuzz_pe)    echo 131072  ;;
         fuzz_gpt|fuzz_fat32|fuzz_exfat|fuzz_ntfs) echo 262144 ;;
-        fuzz_aml)   echo 262144  ;;
+        fuzz_aml|fuzz_aml_eval) echo 262144 ;;
         fuzz_net)   echo 2048    ;;
         fuzz_acpi|fuzz_nfs) echo 65536 ;;
         fuzz_ipp|fuzz_rdp)  echo 8192  ;;
@@ -87,6 +89,7 @@ maxlen_for() {
         fuzz_pe_exports)    echo 131072 ;;
         fuzz_iwl_fw|fuzz_rtl_fw|fuzz_bcm_fw) echo 262144 ;;
         fuzz_vmm|fuzz_sdhci|fuzz_usb4) echo 8192 ;;
+        fuzz_webimg)        echo 16384 ;;
         *)          echo 4096    ;;
     esac
 }
@@ -99,14 +102,14 @@ run_one() {
     # empty, would otherwise drop this harness to unseeded fuzzing while
     # the gate stays green. Record a non-zero status and skip the run.
     if [ -f "${gen}" ]; then
-        if ! python3 "${gen}" "${corpus}" >"/tmp/fuzz-all-${name}.log" 2>&1; then
-            echo "fuzz-all: seed generator failed: ${gen}" >>"/tmp/fuzz-all-${name}.log"
-            echo 3 >"/tmp/fuzz-all-${name}.rc"
+        if ! python3 "${gen}" "${corpus}" >"${RUN_DIR}/${name}.log" 2>&1; then
+            echo "fuzz-all: seed generator failed: ${gen}" >>"${RUN_DIR}/${name}.log"
+            echo 3 >"${RUN_DIR}/${name}.rc"
             return 0
         fi
         if [ -z "$(find "${corpus}" -maxdepth 1 -type f -size +0c -print -quit)" ]; then
-            echo "fuzz-all: seed generator left an empty corpus: ${gen}" >>"/tmp/fuzz-all-${name}.log"
-            echo 3 >"/tmp/fuzz-all-${name}.rc"
+            echo "fuzz-all: seed generator left an empty corpus: ${gen}" >>"${RUN_DIR}/${name}.log"
+            echo 3 >"${RUN_DIR}/${name}.rc"
             return 0
         fi
     fi
@@ -121,11 +124,11 @@ run_one() {
         -max_len="$(maxlen_for "${h}")" \
         -timeout=20 \
         -artifact_prefix="art/${name}/" \
-        "../${corpus}" >"/tmp/fuzz-all-${name}.log" 2>&1 )
+        "../${corpus}" >"${RUN_DIR}/${name}.log" 2>&1 )
     # Keep the exit status: a harness that dies without writing an
     # artifact (UBSan abort under -fno-sanitize-recover, a startup
     # failure, a signal libFuzzer could not catch) must still fail.
-    echo "$?" >"/tmp/fuzz-all-${name}.rc"
+    echo "$?" >"${RUN_DIR}/${name}.rc"
 }
 
 # Throttle to FUZZ_JOBS concurrent harnesses.
@@ -151,7 +154,7 @@ for h in "${HARNESSES[@]}"; do
         printf '%-14s %-8s %s\n' "${name}" "FAIL" "artifact: ${art}"
         fail=1
         failed+=("${name}")
-    elif ! rc=$(cat "/tmp/fuzz-all-${name}.rc" 2>/dev/null) || [ -z "${rc}" ]; then
+    elif ! rc=$(cat "${RUN_DIR}/${name}.rc" 2>/dev/null) || [ -z "${rc}" ]; then
         # run_one writes the .rc last; none means the harness (or its
         # subshell) was killed before it could, which is not a pass.
         printf '%-14s %-8s %s\n' "${name}" "FAIL" "no exit status"
@@ -162,7 +165,7 @@ for h in "${HARNESSES[@]}"; do
         fail=1
         failed+=("${name}")
     else
-        stats=$(grep -hoE 'cov: [0-9]+ ft: [0-9]+' "/tmp/fuzz-all-${name}.log" 2>/dev/null | tail -1)
+        stats=$(grep -hoE 'cov: [0-9]+ ft: [0-9]+' "${RUN_DIR}/${name}.log" 2>/dev/null | tail -1)
         printf '%-14s %-8s %s\n' "${name}" "ok" "${stats:-ran}"
     fi
 done
@@ -174,7 +177,7 @@ if [ "${fail}" -ne 0 ]; then
     # capped) and keep the full log next to its artifact so CI's
     # upload of build/art/** carries the stack trace with the input.
     for name in "${failed[@]}"; do
-        log="/tmp/fuzz-all-${name}.log"
+        log="${RUN_DIR}/${name}.log"
         echo "== fuzz-all: ${name} sanitizer log (${log}) ==" >&2
         if [ ! -f "${log}" ]; then
             echo "(no log)" >&2
@@ -195,5 +198,6 @@ if [ "${fail}" -ne 0 ]; then
     echo "Replay: tests/fuzz/build/fuzz_<name> tests/fuzz/build/art/<name>/<artifact>" >&2
     exit 1
 fi
+rm -rf "${RUN_DIR}"
 echo "fuzz-all: PASS — every harness survived ${FUZZ_SECONDS}s clean."
 exit 0

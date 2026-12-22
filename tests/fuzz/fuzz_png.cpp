@@ -9,10 +9,22 @@
 // the real util/gzip + util/deflate + util/crc32 + util/adler32,
 // so this harness also re-exercises those on PNG-shaped input).
 
+#include "fuzz_fixup.h"
 #include "util/png.h"
 
 #include <cstddef>
 #include <cstdint>
+
+// IHDR and every other chunk are CRC-checked before they are used, and the
+// inflated scanlines are Adler-checked: repair both after a mutation, or no
+// changed image ever gets past the first chunk.
+extern "C" size_t LLVMFuzzerCustomMutator(uint8_t* data, size_t size, size_t max_size, unsigned int seed)
+{
+    const size_t n = LLVMFuzzerMutate(data, size, max_size);
+    if ((seed & 15u) != 0)
+        fuzzfix::FixPng(data, n);
+    return n;
+}
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
 {

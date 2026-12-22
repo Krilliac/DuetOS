@@ -39,6 +39,15 @@ ACPI on DuetOS is two things:
    `AmlEvaluateInteger(...)`. A boot self-test
    (`AmlEvalSelfTest`) drives synthetic bytecode and emits
    `[acpi/aml-eval] selftest PASS`.
+   One evaluation is bounded as a whole, across every method call and Name
+   lookup it makes: 64 nested operands, 12 nested calls, 416 nested blocks (32
+   for each method of the longest call chain; every `ElseIf` and `Case` is one),
+   2 million steps (one loop of 100000 passes, 20 steps each), 10 s of `Stall` +
+   `Sleep`, and the stack: 24 KiB stay free above the guard page of a kernel
+   (kstack) stack, and on the 1 MiB boot stack one evaluation may use 640 KiB.
+   Past a bound the evaluation fails with `Unsupported`,
+   stores and notifies nothing more, and logs one WARN. Fuzzed by
+   `tests/fuzz/fuzz_aml.cpp` (`fuzz_aml_eval`), pinned by `aml_eval_bounds`.
 
 Full ACPICA parity (real Mutex object
 semantics, GPIO / GenericSerialBus / IPMI region spaces,
@@ -229,8 +238,7 @@ EC region read — that is the job of the AML method interpreter
 The interpreter is hardened against malformed firmware tables (a crafted
 DSDT/SSDT delivered via modified firmware or a hostile VM): every recursion
 (`EvalTermArg`, `ExecTermList`, `InvokeMethod`) checks a depth cap and the
-stack that is left (`StackHasRoom`: 24 KiB must remain of a task's stack; on
-the boot stack one evaluation may use 96 KiB). Too deep fails the evaluation
+stack that is left (`StackHasRoom`, limits above). Too deep fails the evaluation
 instead of overflowing the kernel stack (ML-04, CWE-674; host test
 `aml_eval_stack`), and `Package` element slots are reserved
 contiguously before evaluation so a nested-`Package` element no longer

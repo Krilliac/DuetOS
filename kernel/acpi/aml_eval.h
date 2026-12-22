@@ -164,6 +164,8 @@ struct AmlHostMmioCacheStats
 void AmlSetHostMmioHooks(AmlHostMapPageFn map_fn, AmlHostRemapPageFn remap_fn, void* ctx);
 void AmlSetHostRegionExprHook(AmlHostRegionExprFn fn, void* ctx);
 void AmlResetHostMmioCache();
+// Forgets every value a Store() left in a Name, as a reboot does.
+void AmlResetHostNameOverlay();
 AmlHostMmioCacheStats AmlGetHostMmioCacheStats();
 #endif
 

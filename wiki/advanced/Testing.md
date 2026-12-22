@@ -113,13 +113,30 @@ CI do not exercise them. See [Attack Simulation](../security/Attack-Simulation.m
   ends in `BadChunk` at EOF) also stay green without it. `test_http_chunk_cap_l14` pins it:
   an over-cap size delivers no bytes, and a size above 4 GiB is not truncated to u32 and
   framed as a small chunk (the mutant accepts that response).
-  The seed generators for the Rust-backed harnesses (`fuzz_vt`, `fuzz_iwl_fw`,
-  `fuzz_rtl_fw`, `fuzz_bcm_fw`) cannot show a coverage gain: the parsers are
-  uninstrumented Rust, so the C++ edge count (6-15) does not move with the seeds. Their
-  constants were checked by hand against the parsers instead.
+  The Rust crates are built with libFuzzer's coverage instrumentation, so seeds for a
+  Rust-backed harness show up in the edge count like any other.
   `tools/test/test-fuzz-seed-generators-contract.py` fails when a `HARNESSES` entry has
   no `gen_<name>_seeds.py` or a generator writes nothing, and `fuzz-all.sh` fails a
-  harness whose generator exits non-zero or leaves an empty corpus.
+  harness whose generator exits non-zero or leaves an empty corpus. The same contract
+  runs two `fuzz-all.sh` side by side: each run keeps its logs and exit codes in its own
+  temporary directory, so one cannot vouch for a harness that failed in the other.
+
+  A harness must get past the gates a mutated file never passes. The disk targets
+  (`fuzz_fat32`, `fuzz_exfat`, `fuzz_ntfs`, `fuzz_ext4`) take an image plus a short
+  operation script (`host_shim/fuzz_disk.h`) and run it through the write API on a
+  private copy; short `fuzz_ntfs` inputs are a script on a volume the kernel's own
+  formatter made. Mutators repair CRCs, additive checksums and the firmware digest
+  (`host_shim/fuzz_fixup.h`); one input in 16 stays unrepaired so the refusals are
+  tested too. A parser with a registry has to be reset after every input: exFAT and
+  GPT hold eight volumes, and the old harnesses stopped testing after the eighth.
+  The same goes for state that only colours the next input, as the values
+  `fuzz_aml_eval` stored in Names: with it a finding does not replay from its file.
+  `fuzz_webimg` covers the browser's own PNG / APNG / JPEG / ICO decoders,
+  `fuzz_fwtables` the DMAR, IVRS, SMBIOS and Multiboot2 crates, and `fuzz_aml_eval`
+  runs the methods of a mutated DSDT in the AML interpreter. `fuzz_duetfs` takes a
+  script instead of an image: every DuetFS block carries a CRC, so the harness damages
+  fields of a volume it formatted, repairs the checksums, and calls the C ABI with
+  power cuts and allocation failures in between.
 
 ## Host-test sanitizers
 

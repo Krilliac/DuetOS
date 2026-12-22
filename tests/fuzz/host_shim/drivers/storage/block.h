@@ -16,6 +16,10 @@ namespace duetos::fuzz
 extern const duetos::u8* g_fuzz_block_img;
 extern duetos::u64 g_fuzz_block_len;
 inline constexpr duetos::u32 kFuzzSectorSize = 512;
+// A harness that also drives the write paths points this at a private,
+// writable copy of the image (g_fuzz_block_len bytes): the disk is then
+// writable and reads see earlier writes. Null (the default) = read-only disk.
+inline duetos::u8* g_fuzz_block_rw = nullptr;
 } // namespace duetos::fuzz
 
 namespace duetos::drivers::storage
@@ -75,7 +79,7 @@ inline u64 BlockDeviceSectorCount(u32)
 
 inline bool BlockDeviceIsWritable(u32)
 {
-    return false;
+    return ::duetos::fuzz::g_fuzz_block_rw != nullptr;
 }
 
 // Real contract: returns 0 on success, non-zero on failure. The
@@ -91,9 +95,11 @@ inline i32 BlockDeviceRead(u32, u64 lba, u32 count, void* buf)
         return -1;
     if (start + bytes > ::duetos::fuzz::g_fuzz_block_len)
         return -1;
+    const u8* const src =
+        ::duetos::fuzz::g_fuzz_block_rw != nullptr ? ::duetos::fuzz::g_fuzz_block_rw : ::duetos::fuzz::g_fuzz_block_img;
     auto* dst = static_cast<u8*>(buf);
     for (u64 i = 0; i < bytes; ++i)
-        dst[i] = ::duetos::fuzz::g_fuzz_block_img[start + i];
+        dst[i] = src[start + i];
     return 0;
 }
 
@@ -105,14 +111,25 @@ inline i32 BlockDeviceReadForGeneration(u32 handle, u32 expected_generation, u64
     return BlockDeviceRead(handle, lba, count, buf);
 }
 
-inline i32 BlockDeviceWrite(u32, u64, u32, const void*)
+inline i32 BlockDeviceWrite(u32, u64 lba, u32 count, const void* buf)
 {
-    return -1; // read-only fuzz disk; GptInitDisk is not fuzzed
+    if (::duetos::fuzz::g_fuzz_block_rw == nullptr)
+        return -1; // read-only fuzz disk
+    const u64 sectors = ::duetos::fuzz::g_fuzz_block_len / ::duetos::fuzz::kFuzzSectorSize;
+    if (count == 0 || lba >= sectors || count > sectors - lba)
+        return -1;
+    const auto* src = static_cast<const u8*>(buf);
+    u8* const dst = ::duetos::fuzz::g_fuzz_block_rw + lba * ::duetos::fuzz::kFuzzSectorSize;
+    for (u64 i = 0; i < static_cast<u64>(count) * ::duetos::fuzz::kFuzzSectorSize; ++i)
+        dst[i] = src[i];
+    return 0;
 }
 
-inline i32 BlockDeviceWriteForGeneration(u32, u32, u64, u32, const void*)
+inline i32 BlockDeviceWriteForGeneration(u32 handle, u32 expected_generation, u64 lba, u32 count, const void* buf)
 {
-    return -1;
+    if (expected_generation != 0u && BlockDeviceGeneration(handle) != expected_generation)
+        return -1;
+    return BlockDeviceWrite(handle, lba, count, buf);
 }
 
 // Real contract: 0 when every completed write is durable,

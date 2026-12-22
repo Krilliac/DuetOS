@@ -93,7 +93,7 @@ roll back, instead of being zero-filled as if it were a hole.
 - **Directory names of 128+ bytes are not listed.** `Ext4DirEntry::name`
   holds 127 bytes, so `Ext4ListDir` skips longer names (`// GAP:` in
   `ext4.h`). The listing walk is bounded at 4096 directory blocks and
-  reports `Overflow` past it.
+  reports `Overflow` past it; create and mkdir refuse such a directory.
 - **No VFS-level symlink traversal.** `Ext4ReadSymlink` decodes symlink
   targets safely; automatic multi-hop VFS symlink following remains
   unwired.

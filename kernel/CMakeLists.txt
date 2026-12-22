@@ -135,6 +135,8 @@ set_source_files_properties(
 # Debug kernel builds (matching tests/host/CMakeLists.txt). Keeps KASAN, UBSan,
 # -fstack-protector-all, KASSERT, and real OD #7 64 MiB / 16 MiB KDF costs active
 # while cutting single-vCPU TCG boot-selftest time back inside CI smoke budgets.
+# acpi/aml_eval.cpp: at -O0 one operand level takes a 12.5 KiB frame (0.8 KiB
+# optimised), so firmware methods a few calls deep would not fit the stack.
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     set_property(SOURCE
         security/argon2id.cpp
@@ -142,6 +144,7 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         crypto/pbkdf2.cpp
         crypto/hmac.cpp
         crypto/sha256.cpp
+        acpi/aml_eval.cpp
         APPEND PROPERTY COMPILE_OPTIONS -O2
     )
 endif()
