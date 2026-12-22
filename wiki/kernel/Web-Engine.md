@@ -245,7 +245,8 @@ live path.
   special-cased path: there is no `Array.prototype` or `String.prototype`
   object, so `Array.prototype.slice.call(x)` fails while `[].slice.call(x)`
   works. `new String(x)` / `new Number(x)` / `new Boolean(x)` give the
-  primitive. `arguments` is not linked to the parameters. Reading
+  primitive. `arguments` is not linked to the parameters, and writing past its
+  end raises its `length`. Reading
   `undefined` always gives the value undefined, even where a parameter has
   that name. `(a?.b)()` calls with `this` undefined. No generators, `async`
   functions or `#private` names. `toFixed` rounds half-away and carries only
@@ -255,7 +256,8 @@ live path.
   `s` (dotAll), `u` (unicode — UTF-8 code-point matching, `\u{H...}`,
   surrogate-pair combining, bounded `ReUnicodeRange` classes, strict
   identity-escape validation; without `u`, `\xHH` / `\uXXXX` match the character
-  too, but a class such as `[\u4e00-\u9fa5]` still matches single bytes), and `y` (sticky — strict `lastIndex`
+  too, but a class such as `[\u4e00-\u9fa5]` still matches single bytes, so
+  `[\xA0]` also matches the second byte of U+00E0), and `y` (sticky — strict `lastIndex`
   anchoring across `exec`/`test`/`String.match`/`replace`/`split`/`search`,
   pinned by `selftest.cpp` 70b–70f and `tests/host/test_js_regexp_uy.cpp`);
   Wave 12 added positive/negative lookahead & lookbehind, numeric backreferences
