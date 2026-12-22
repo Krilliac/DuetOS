@@ -100,7 +100,7 @@ The two **don't-do-it** rules:
 `tests/host/wycheproof_vectors.h` is a committed subset of Project
 Wycheproof (ECDSA P-256 and P-384 as certificate signatures, X25519,
 AES-128-GCM, AES key wrap), with the upstream commit and each tcId.
-`tools/test/gen-wycheproof-vectors.py` makes it; nothing is downloaded at
+`tools/test/gen-wycheproof-header.py` makes it; nothing is downloaded at
 build time.
 
 ## Known-Answer Tests at Boot
