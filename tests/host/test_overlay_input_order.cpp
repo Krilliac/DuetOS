@@ -853,6 +853,8 @@ void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
         g.app_releases += (!app_left && g.app_prev_left) ? 1u : 0u;
         g.app_prev_left = app_left;
     };
+    // The spans below open and close braces of their own.
+    // clang-format off
 #include "oio_right_chain.inc"
         else
         {
@@ -891,6 +893,7 @@ void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
     (void)aero_start_mouse_action;
     (void)duet_start_mouse_action;
 }
+// clang-format on
 
 // One key through the keyboard reader's modal-dialog branch, its start-menu
 // and console blocks, the Win+` hotkey and the on-screen keyboard chord.
@@ -1169,9 +1172,9 @@ void TestAKeyOverTheSwitcherOrTheSnapGridIsTheKeyboards()
     EXPECT_EQ(g.hud_switches, 0u);
     EXPECT_TRUE(g.alttab_open);
     Packet(250, 500, 0);
-    Packet(900, 600, 1); // a key beside the HUD: it is not dismissed
+    Packet(850, 600, 1); // a key beside the HUD: it is not dismissed
     EXPECT_TRUE(g.alttab_open);
-    Packet(900, 600, 0);
+    Packet(850, 600, 0);
     g.osk_visible = false;
     Packet(250, 500, 1);
     EXPECT_EQ(g.hud_switches, 1u);
@@ -1248,7 +1251,7 @@ void TestAWindowKeepsItsPressOverAnOverlay()
     Packet(400, 600, 0);
     EXPECT_EQ(g.pe_downs, 1u);
     EXPECT_EQ(g.pe_ups, 1u);
-    EXPECT_EQ(g.pe_moves, 3u);
+    EXPECT_EQ(g.pe_moves, 4u); // the approach and the three held moves
     EXPECT_EQ(g.osk_presses, 0u);
     // The gesture is over: the window is hidden there again.
     const u32 moves_seen = g.pe_moves;

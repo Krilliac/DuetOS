@@ -193,6 +193,12 @@ bool DialogFeedChar(char c);
 /// stays pending. The input readers bind the Remote line around the drain
 /// when DialogPendingNeedsRemoteLine() says so, so its callback's authority
 /// checks see Remote, never the local console.
+///
+/// A dialog that a session change ended (DialogCancelForSessionChange, or
+/// the session differs here) plays no error cue, and the toast its callback
+/// raised is replaced: by "<TITLE>: closed when the screen locked" for the
+/// session that opened it, by none for another session. Takes the
+/// compositor lock for that, after the callback returned.
 bool DialogDrainResolved();
 
 /// True when a resolved dialog is waiting whose callback must run on the
@@ -204,6 +210,11 @@ bool DialogPendingNeedsRemoteLine();
 /// (panel or its OK / Cancel buttons) — caller suppresses its
 /// normal click routing in that case.
 bool DialogOnPress(u32 cx, u32 cy);
+
+/// True when a dialog is open and its panel covers (cx, cy). Outside the
+/// panel only the dim layer is drawn (see overlay_order.h for who gets a
+/// press there). Any context the framebuffer query runs in.
+bool DialogContains(u32 cx, u32 cy);
 
 /// Render the dialog (dim overlay + panel + buttons + caret)
 /// into the framebuffer. Called by `DesktopCompose` after the

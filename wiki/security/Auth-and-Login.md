@@ -862,9 +862,14 @@ both points where the session changes: the gate calls it through
 closes as Cancel, an answer that was already given but whose callback has not
 run yet becomes Cancel (the readers do not run callbacks while the gate is
 up), and the typed text is wiped from the dialog's buffers. The opener's
-callback still runs, with Cancel, on the next input event, so its own "a
-dialog of mine is open" state is cleared. A same-user unlock therefore finds
-the dialog gone and has to reopen it. For a session change that reaches
+callback still runs, with Cancel, as soon as the gate comes down (the reader
+that admitted the user runs it after it dropped the compositor lock), so its
+own "a dialog of mine is open" state is cleared. A same-user unlock therefore
+finds the dialog gone and has to reopen it; in place of the opener's own
+"cancelled" toast they read one notice, `<TITLE>: closed when the screen
+locked`, and no error cue plays. Another user is shown no notice. Files'
+two-step delete prompt (Del, then `y`) is the same kind of leftover:
+`FilesResetForLogout` disarms it at the handover. For a session change that reaches
 neither point before the answer (a sign-in on the serial console while the
 box is up; the desktop is handed over only at its next use), the dialog
 remembers the session generation it was opened in, and

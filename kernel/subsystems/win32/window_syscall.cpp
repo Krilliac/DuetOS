@@ -57,6 +57,7 @@
 #include "drivers/video/gui_send_service.h"
 #include "drivers/video/menu.h"
 #include "drivers/video/menu_layout.h"
+#include "drivers/video/quake_shell.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
 #include "mm/address_space.h"
@@ -3422,6 +3423,10 @@ void DoWinTrackPopup(arch::TrapFrame* frame)
         DuetStartMenuClose();
     if (AeroStartMenuIsOpen())
         AeroStartMenuClose();
+    // The console is drawn over the popup layer and is never left up with
+    // another overlay (boot_tasks.cpp CloseOverlaysForQuickLauncher).
+    if (QuakeShellIsOpen())
+        QuakeShellClose();
     MenuOpen(g_tp_items, req.root_count, static_cast<u32>(ax), static_cast<u32>(ay), kTrackPopupSentinelCtx);
     DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
     CompositorUnlock();

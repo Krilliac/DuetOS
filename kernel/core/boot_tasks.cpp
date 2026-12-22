@@ -2058,6 +2058,19 @@ void KbdReaderTask(void*)
                 }
             }
             duetos::drivers::video::CompositorUnlock();
+            // The gate came down. A dialog it cancelled when it came up still
+            // owes its opener the Cancel callback: run it now, so the notice
+            // about the closed box shows on the desktop the user returns to
+            // and not beside whatever their next key opens.
+            if (!still_active && DrainResolvedDialogOnItsLine() &&
+                duetos::drivers::video::GetDisplayMode() != duetos::drivers::video::DisplayMode::Tty)
+            {
+                duetos::drivers::video::CompositorLock();
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+                duetos::drivers::video::CompositorUnlock();
+            }
             continue;
         }
 
@@ -2136,7 +2149,11 @@ void KbdReaderTask(void*)
         // packet; this covers a desk where only the keyboard is used. No lock
         // is held here, and nothing is pending on almost every key.
         (void)DrainResolvedDialogOnItsLine();
-        if (duetos::drivers::video::DialogIsActive())
+        if (duetos::drivers::video::DialogIsActive() &&
+            // One chord passes: Ctrl+Alt+O (handled further down) shows the
+            // on-screen keyboard, the only way to answer the box on a desk
+            // without a hardware keyboard.
+            !(ctrl && alt && !shift && !meta && (ev.code == 'o' || ev.code == 'O')))
         {
             duetos::drivers::video::CompositorLock();
             duetos::drivers::video::DialogFeedKey(static_cast<duetos::u16>(ev.code), ev.is_release, ev.modifiers);
@@ -2702,6 +2719,10 @@ void KbdReaderTask(void*)
                         duetos::drivers::video::CompositorUnlock();
                     },
                     nullptr);
+                // Paint the box now: it has the keys from this moment on.
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
                 duetos::drivers::video::CompositorUnlock();
                 continue;
             }
@@ -4345,6 +4366,7 @@ void MouseReaderTask(void*)
     static bool prev_left = false;
     static bool prev_right = false;
     static duetos::drivers::video::ShellPressLatch shell_press;
+    static duetos::drivers::video::ShellPressLatch below_press;
     auto desktop_bg = []() { return duetos::drivers::video::ThemeCurrent().desktop_bg; };
 
     // Menu item sets — static so their label pointers outlive
@@ -4588,8 +4610,12 @@ void MouseReaderTask(void*)
         // highlighted row actually moved, not on every cursor
         // jiggle within a row (the cursor sprite itself is
         // already repainted by CursorMove above).
-        const bool alt_tab_hover_changed = duetos::drivers::video::AltTabHudTrackHover(cx, cy);
-        const bool quick_hover_changed = duetos::drivers::video::QuickLauncherIsOpen() &&
+        // Hover, like a press, is not for a surface an overlay is drawn over
+        // at this point (overlay_order.h).
+        const bool popup_layer_covered =
+            duetos::drivers::video::OverlayCoveredAt(duetos::drivers::video::OverlayLayer::PopupLayer, cx, cy);
+        const bool alt_tab_hover_changed = !popup_layer_covered && duetos::drivers::video::AltTabHudTrackHover(cx, cy);
+        const bool quick_hover_changed = duetos::drivers::video::QuickLauncherIsOpen() && !popup_layer_covered &&
                                          duetos::drivers::video::QuickLauncherFeedMouse(cx, cy, false);
         // Not through an overlay drawn over the menu (overlay_order.h).
         const bool aero_start_hover_changed =
@@ -4841,6 +4867,11 @@ void MouseReaderTask(void*)
                 }
             }
             duetos::drivers::video::CompositorUnlock();
+            // Signed in by a click: the same drain as the keyboard reader's.
+            if (press_edge && !duetos::core::LoginIsActive())
+            {
+                (void)DrainResolvedDialogOnItsLine();
+            }
             continue;
         }
 
@@ -4919,7 +4950,15 @@ void MouseReaderTask(void*)
         bool pe_right_skip = false;
         if (right_press)
         {
-            if (duetos::drivers::video::QuickLauncherIsOpen())
+            if (duetos::drivers::video::OverlayCoveredAt(duetos::drivers::video::OverlayLayer::PopupLayer, cx, cy))
+            {
+                // A flyout, the console or the on-screen keyboard is drawn
+                // over this point (overlay_order.h). None of them has a
+                // right-button action, and the press is neither one on the
+                // window or desktop hidden under it nor a reason to dismiss
+                // a menu.
+            }
+            else if (duetos::drivers::video::QuickLauncherIsOpen())
             {
                 duetos::drivers::video::QuickLauncherClose();
                 SerialWrite("[ui] quick-launcher dismiss (rclick)\n");
@@ -4927,6 +4966,11 @@ void MouseReaderTask(void*)
             else if (duetos::drivers::video::DuetStartMenuIsOpen())
             {
                 duetos::drivers::video::DuetStartMenuClose();
+                SerialWrite("[ui] start menu dismiss (rclick)\n");
+            }
+            else if (duetos::drivers::video::AeroStartMenuIsOpen())
+            {
+                duetos::drivers::video::AeroStartMenuClose();
                 SerialWrite("[ui] start menu dismiss (rclick)\n");
             }
             else if (duetos::drivers::video::AltTabHudIsOpen())
@@ -5029,6 +5073,12 @@ void MouseReaderTask(void*)
                     SerialWrite("[ui] right-click target=desktop\n");
                 }
             }
+            // The console is never left up with another overlay: a context
+            // menu that opened beside it closes it, as a left press there does.
+            if (duetos::drivers::video::MenuIsOpen() && duetos::drivers::video::QuakeShellIsOpen())
+            {
+                duetos::drivers::video::QuakeShellClose();
+            }
             duetos::drivers::video::CursorHide();
             duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
             duetos::drivers::video::CursorShow();
@@ -5088,8 +5138,10 @@ void MouseReaderTask(void*)
         // Modal-dialog gate: if a MessageBox / InputBox is up,
         // route press edges into it and consume the click.
         // The dialog runs OK / Cancel hit-tests + dismiss
-        // logic itself.
-        if (press_edge && duetos::drivers::video::DialogIsActive())
+        // logic itself. One press passes on: a key of the on-screen keyboard
+        // that the box does not cover (overlay_order.h), so the box can be
+        // answered without a hardware keyboard.
+        if (press_edge && duetos::drivers::video::OverlayDialogTakesPressAt(cx, cy))
         {
             duetos::drivers::video::DialogOnPress(cx, cy);
             duetos::drivers::video::CursorHide();
@@ -5103,7 +5155,8 @@ void MouseReaderTask(void*)
         }
         // Aurora Alt+Tab HUD mouse click: click a card to switch, click outside
         // to dismiss; consume clicks over the overlay padding cleanly.
-        if (press_edge && !menu_handled && duetos::drivers::video::AltTabHudIsOpen())
+        if (press_edge && !menu_handled && duetos::drivers::video::AltTabHudIsOpen() &&
+            !duetos::drivers::video::OverlayCoveredAt(duetos::drivers::video::OverlayLayer::PopupLayer, cx, cy))
         {
             const duetos::i32 card = duetos::drivers::video::AltTabHudHitTest(cx, cy);
             if (card >= 0)
@@ -5123,7 +5176,8 @@ void MouseReaderTask(void*)
             }
             menu_handled = true;
         }
-        if (press_edge && !menu_handled && duetos::drivers::video::DesktopSnapGridIsOpen())
+        if (press_edge && !menu_handled && duetos::drivers::video::DesktopSnapGridIsOpen() &&
+            !duetos::drivers::video::OverlayCoveredAt(duetos::drivers::video::OverlayLayer::SnapGrid, cx, cy))
         {
             if (duetos::drivers::video::DesktopSnapGridHandleClick(cx, cy))
             {
@@ -5131,7 +5185,13 @@ void MouseReaderTask(void*)
                 menu_handled = true;
             }
         }
-        if (!menu_handled && duetos::drivers::video::ControlCenterIsOpen())
+        // A press the Control Center does not own (an overlay drawn over it
+        // covers the point) neither acts on it nor closes it. Packets without
+        // a press edge still go in: they only continue or end a slider drag
+        // that began with a press on the panel itself.
+        if (!menu_handled && duetos::drivers::video::ControlCenterIsOpen() &&
+            !(press_edge &&
+              duetos::drivers::video::OverlayCoveredAt(duetos::drivers::video::OverlayLayer::Flyouts, cx, cy)))
         {
             if (duetos::drivers::video::ControlCenterFeedMouse(cx, cy, press_edge, release_edge, left_down))
             {
@@ -5195,7 +5255,10 @@ void MouseReaderTask(void*)
             need_compose = true;
             menu_handled = true;
         }
-        if ((press_edge || release_edge) && !menu_handled && duetos::drivers::video::OskIsVisible() &&
+        // Not the release of a press that a window under the overlays holds:
+        // that release is the window's, wherever the pointer is by then.
+        if ((press_edge || (release_edge && !below_press.held)) && !menu_handled &&
+            duetos::drivers::video::OskIsVisible() &&
             duetos::drivers::video::OskHandleMouse(cx, cy, press_edge, release_edge))
         {
             need_compose = true;
@@ -5485,7 +5548,8 @@ void MouseReaderTask(void*)
             }
 
             if (p.dz != 0 && !menu_handled && duetos::drivers::video::VolumeFlyoutIsOpen() &&
-                duetos::drivers::video::VolumeFlyoutContains(cx, cy))
+                duetos::drivers::video::VolumeFlyoutContains(cx, cy) &&
+                !duetos::drivers::video::OverlayCoveredAt(duetos::drivers::video::OverlayLayer::Flyouts, cx, cy))
             {
                 if (duetos::drivers::video::VolumeFlyoutOnWheel(static_cast<duetos::i32>(p.dz)))
                 {
@@ -6031,6 +6095,10 @@ void MouseReaderTask(void*)
         // up: neither a PE window nor a native app may read the held button
         // of the following packets as a press of its own (overlay_order.h).
         const bool shell_press_withheld = shell_press.Update(press_edge, left_down, menu_handled);
+        // And the other way round: a press that went to what lies under the
+        // overlays is theirs until the button comes up, over an overlay too.
+        const bool below_keeps_press = below_press.Update(
+            press_edge, left_down, !menu_handled && !duetos::drivers::video::OverlayHidesPointAt(cx, cy));
 
         // Mouse-message routing to PE windows. Posts
         // WM_MOUSEMOVE / WM_LBUTTONDOWN / WM_LBUTTONUP to the
@@ -6041,12 +6109,13 @@ void MouseReaderTask(void*)
         // compositor-owned states (a shell overlay open - either
         // start menu included, or plain motion inside its panel
         // would reach the window hidden under it - mid-drag, over
-        // the taskbar / calendar). Close-box presses on a PE
-        // re-route to WM_CLOSE (already handled below).
+        // the taskbar / a flyout). A window that holds the button
+        // keeps its moves and its WM_LBUTTONUP over an overlay.
+        // Close-box presses on a PE re-route to WM_CLOSE (already
+        // handled below).
         if (!drag.active && !menu_handled && !shell_press_withheld &&
-            !duetos::drivers::video::OverlayHidesPointAt(cx, cy) && !duetos::drivers::video::TaskbarContains(cx, cy) &&
-            !duetos::drivers::video::CalendarContains(cx, cy) &&
-            !duetos::drivers::video::VolumeFlyoutContains(cx, cy) && !duetos::drivers::video::VolumeFlyoutIsDragging())
+            (!duetos::drivers::video::OverlayHidesPointAt(cx, cy) || below_keeps_press) &&
+            !duetos::drivers::video::TaskbarContains(cx, cy) && !duetos::drivers::video::VolumeFlyoutIsDragging())
         {
             const auto captured = duetos::drivers::video::WindowGetCapture();
             const auto pe_hit = (captured != duetos::drivers::video::kWindowInvalid)
@@ -6334,12 +6403,14 @@ void MouseReaderTask(void*)
             composed_this_iter = true;
         }
         else if (!menu_handled && !shell_press_withheld &&
-                 (!duetos::drivers::video::OverlayHidesPointAt(cx, cy) || (line_arbiter.apps.Held() && !left_down)))
+                 (!duetos::drivers::video::OverlayHidesPointAt(cx, cy) || below_keeps_press ||
+                  (line_arbiter.apps.Held() && !left_down)))
         {
             // Same gate as the PE windows above: nothing under an open
             // overlay sees the pointer, a start menu included. One exception,
-            // so no app is left holding a press: an app that got its press
-            // before the overlay opened still gets the release.
+            // so no app is left holding a press: an app that got the press
+            // keeps the gesture over an overlay, and any held button still
+            // gets its release.
             // Non-drag path: route clicks + motion through the
             // widget table as before. Only reachable when the
             // cursor is NOT pinning a window move; this keeps

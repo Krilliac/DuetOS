@@ -64,6 +64,8 @@ struct PendingDialog
     char input_buf[kDialogInputMax];
     bool remote;            // State::remote at resolve time
     u64 session_generation; // State::session_generation
+    const char* title;      // State::title (a string literal of the opener)
+    bool session_cancelled; // closed by DialogCancelForSessionChange, not by the user
 };
 
 constinit State g_state = {};
@@ -153,6 +155,8 @@ void Resolve(DialogResult r)
             g_pending.user = g_state.user;
             g_pending.remote = g_state.remote;
             g_pending.session_generation = g_state.session_generation;
+            g_pending.title = g_state.title;
+            g_pending.session_cancelled = false;
             for (u32 i = 0; i < kDialogInputMax; ++i)
             {
                 g_pending.input_buf[i] = g_state.input_buf[i];
@@ -231,7 +235,6 @@ bool DialogDrainResolved()
 {
     // Read before the lock: the probe takes the auth lock.
     const bool on_remote_line = CalledFromRemoteLine();
-    const u64 session_now = duetos::core::AuthCurrentSession().generation;
     PendingDialog item{};
     {
         sync::SpinLockGuard guard(g_pending_lock);
@@ -251,9 +254,15 @@ bool DialogDrainResolved()
     // slot now (a change that raised no gate and has not handed the desktop
     // over yet), the opener hears Cancel: callbacks check authority against
     // the session current when they run, which would be the wrong one.
-    if (item.session_generation != session_now)
+    // The session is read here, right before the callback and outside
+    // g_pending_lock (the probe takes the auth lock), so a change between
+    // the entry of this function and the callback is seen too.
+    const bool other_session = item.session_generation != duetos::core::AuthCurrentSession().generation;
+    if (other_session)
         item.result = DialogResult::Cancel;
-    if (item.kind == DialogKind::Message && item.result == DialogResult::Cancel)
+    // Nobody pressed Cancel when the session ended the dialog: no error cue.
+    const bool ended_by_session = other_session || item.session_cancelled;
+    if (item.kind == DialogKind::Message && item.result == DialogResult::Cancel && !ended_by_session)
         SoundCueError();
     if (item.cb != nullptr)
     {
@@ -263,7 +272,32 @@ bool DialogDrainResolved()
         sync::SpinLockGuard guard(g_pending_lock);
         g_pending.firing = false;
     }
+    if (ended_by_session)
+    {
+        // The opener's own toast ("rename cancelled") would read as if the
+        // user had cancelled. The user who locked the screen and came back
+        // is told once what happened to the box; the next user is told
+        // nothing about a box that was never theirs.
+        char notice[kDialogInputMax + 40];
+        u32 n = 0;
+        if (!other_session && item.title != nullptr)
+        {
+            for (u32 i = 0; item.title[i] != '\0' && n < kDialogInputMax; ++i)
+                notice[n++] = item.title[i];
+            for (const char* tail = ": closed when the screen locked"; *tail != '\0'; ++tail)
+                notice[n++] = *tail;
+        }
+        notice[n] = '\0';
+        CompositorLock();
+        NotifyShow(n != 0 ? notice : nullptr);
+        CompositorUnlock();
+    }
     return true;
+}
+
+bool DialogContains(u32 x, u32 y)
+{
+    return LoadKind() != DialogKind::None && CurrentLayout().panel.Contains(x, y);
 }
 
 bool DialogFeedKey(u16 keycode, bool is_release, u8 /*modifiers*/)
@@ -745,6 +779,7 @@ void DialogCancelForSessionChange()
         if (g_pending.pending)
         {
             g_pending.result = DialogResult::Cancel;
+            g_pending.session_cancelled = true;
         }
         for (u32 i = 0; i < kDialogInputMax; ++i)
         {

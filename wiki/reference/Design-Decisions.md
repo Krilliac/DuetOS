@@ -19366,3 +19366,21 @@ The sign-in gate and the desktop handover cancel an open input or confirm box
 - Only comparing session generations in each callback: every new dialog
   would have to remember to, and the text the first user typed would still be
   shown to the next one.
+
+Review round 2 (same lane) widened both rules instead of adding checks per
+panel. The order now names every layer the readers ask before the on-screen
+keyboard (snap grid, flyouts with the Control Center), the right button asks
+it too, and the gesture rule runs both ways: a window that holds the button
+keeps it over an overlay. Ruled out:
+
+- Hiding the on-screen keyboard while a flyout or the Control Center is open:
+  the keyboard is the only input device on some desks, and the order is
+  needed for the start menu anyway.
+- Making the modal dialog give way to everything drawn beside it. Only the
+  on-screen keyboard passes, because it types into the box; every other
+  press outside the box stays swallowed.
+- A new `DialogResult` for "closed by a session change": every callback
+  switches on Ok/Cancel today and would treat a third value as one of them by
+  accident. The dialog keeps the reason to itself, skips the error cue, runs
+  the callback with Cancel as soon as the gate comes down, and replaces the
+  opener's "cancelled" toast with one notice for the user who came back.

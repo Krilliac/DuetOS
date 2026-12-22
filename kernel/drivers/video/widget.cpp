@@ -6367,6 +6367,9 @@ void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
     NetPanelClose();
     VolumeFlyoutClose();
     TrayFlyoutClose();
+    // The on-screen keyboard moved with the screen; the key it had
+    // highlighted is not under the pointer any more.
+    OskClearHover();
     // A screen that shrank can leave the pointer outside it.
     CursorMove(0, 0);
 }
