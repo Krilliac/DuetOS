@@ -274,6 +274,18 @@ void PressPs2(u8 scan)
     IrqHandler();
 }
 
+// The reader compares this count before it sleeps: without it, a key that
+// arrives between its look at the ring and its sleep waits for the next one.
+void TheInterruptCountsAsAnEvent()
+{
+    Reset();
+    const u64 before = g_reader_events;
+    g_output.push_back(kScanA);
+    IrqHandler();
+    EXPECT_EQ(g_ring_head - g_ring_tail, u64(1));
+    EXPECT_EQ(g_reader_events, before + 1);
+}
+
 std::string ReadAll()
 {
     std::string typed;
@@ -463,6 +475,7 @@ int main()
     Ps2LightFollowsCapsLock();
     KeysAroundTheAcknowledgementSurvive();
     ResendAndSilence();
+    TheInterruptCountsAsAnEvent();
     UsbLightsFollowCapsLock();
     OneTaskAndNoNeedlessTraffic();
     return duetos_host_test::finish_main("keyboard_leds");
