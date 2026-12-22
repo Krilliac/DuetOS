@@ -90,7 +90,14 @@ class Ghash
         m_h_lo_rev = ghash_detail::ReverseBits(m_h_lo);
         m_h_mid_rev = m_h_hi_rev ^ m_h_lo_rev;
     }
-    ~Ghash() { VolatileZero(this, sizeof(*this)); }
+    ~Ghash()
+    {
+        // Word by word: every member is a u64, and a byte-wise wipe of this many shows on short records.
+        static_assert(sizeof(Ghash) % sizeof(u64) == 0 && alignof(Ghash) == alignof(u64));
+        volatile u64* words = reinterpret_cast<volatile u64*>(this);
+        for (u32 i = 0; i < sizeof(Ghash) / sizeof(u64); ++i)
+            words[i] = 0;
+    }
     Ghash(const Ghash&) = delete;
     Ghash& operator=(const Ghash&) = delete;
 
