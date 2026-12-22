@@ -4,8 +4,9 @@
 Runs the real userland/apps/build-smokes.sh and cmake/DuetOSSmokePes.cmake in a
 small CMake project with three programs: which steps does a build run after a
 change, and does a table that does not match the sources stop the build
-with the name of the program? A stand-in compiler is enough for that. Where the
-mingw compiler is installed, one real program is also linked twice, in different
+with the name of the program? A stand-in compiler is enough for that, and it
+shows that every link is told to leave the time stamp out. Where the mingw
+compiler is installed, one real program is also linked twice, in different
 seconds, and must come out byte-identical.
 """
 
@@ -171,6 +172,13 @@ class SmokeBuildSteps(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertRegex(done.stderr, r"(?m)^error:.*\bbeta\b")
         self.assertNotIn("All smoke PEs built", done.stdout)
+
+    def test_every_link_is_told_to_leave_the_time_stamp_out(self) -> None:
+        # The test below proves the effect, but skips on a host without mingw, as in the CI host-tests job.
+        self.built_once()
+        for name in ("alpha", "beta", "gamma"):
+            flags = (self.tmp / "build" / "pes" / name / f"{name}.exe").read_text().splitlines()
+            self.assertIn("-Wl,--no-insert-timestamp", flags, name)
 
     def test_two_links_of_a_real_program_are_identical(self) -> None:
         if not shutil.which("x86_64-w64-mingw32-gcc"):
