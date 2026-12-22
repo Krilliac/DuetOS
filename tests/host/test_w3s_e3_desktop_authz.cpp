@@ -24,8 +24,10 @@
 //
 // E-S6 / E-S13 / E-S8: the shell gates reboot / shutdown and the FAT
 // mutators on admin, but Settings and Files did the same things for any
-// desktop user. A Guest desktop must not reach KernelReboot, RtcWrite or a
-// FAT32 mutation; a local admin must.
+// desktop user. A Guest desktop must not reach RtcWrite or a FAT32 mutation;
+// a local admin must. Reboot / shut down belong to whoever is signed in at
+// the machine (owner decision 2026-12-22); a COM1 or drsh session gives the
+// desktop no power right.
 // E-S7: the next user inherited the previous user's Notes buffer and
 // cookie jar, and Notes saved every user's text to one shared NOTES.TXT.
 // The state belongs to one auth session: a shell `su` in the desktop
@@ -198,6 +200,13 @@ bool AuthLocalConsoleIsAdmin()
 {
     return g_session.active && g_session.channel == AuthChannel::Local && g_session.role == AuthRole::Admin;
 }
+// security/auth.h AuthSnapshotMayPowerOnLine on the Local line: any session
+// opened at the machine, never a COM1 or drsh one (test_auth_snapshot_as runs
+// the real rule).
+bool AuthLocalConsoleMayPower()
+{
+    return g_session.active && g_session.channel == AuthChannel::Local;
+}
 AuthSessionSnapshot AuthCurrentSession()
 {
     return g_session;
@@ -368,29 +377,33 @@ void DoReboot()
 
 namespace
 {
-void TestSettingsPowerNeedsAdmin()
+void TestSettingsPowerNeedsLocalSession()
 {
     using namespace duetos::apps::settings;
     ResetCommon();
     g_reboots = 0;
     g_shutdowns = 0;
-    AsGuest();
+    // A COM1 admin session does not give the desktop power rights.
+    AsSerialAdmin();
     DoRebootShim();
     DoShutdownShim();
     EXPECT_EQ(g_reboots, 0);
     EXPECT_EQ(g_shutdowns, 0);
     EXPECT_EQ(duetos::drivers::video::g_notes_shown.size(), static_cast<size_t>(2));
 
-    // A COM1 admin session does not give the desktop power rights.
-    AsSerialAdmin();
-    DoRebootShim();
-    EXPECT_EQ(g_reboots, 0);
-
-    AsLocalAdmin();
+    // Signed in at the machine is enough; no admin role needed.
+    AsGuest();
     DoRebootShim();
     DoShutdownShim();
     EXPECT_EQ(g_reboots, 1);
     EXPECT_EQ(g_shutdowns, 1);
+
+    AsLocalAdmin();
+    DoRebootShim();
+    DoShutdownShim();
+    EXPECT_EQ(g_reboots, 2);
+    EXPECT_EQ(g_shutdowns, 2);
+    EXPECT_EQ(duetos::drivers::video::g_notes_shown.size(), static_cast<size_t>(2));
 }
 } // namespace
 
@@ -3453,7 +3466,7 @@ void TestShortKeyReasonIsPerTask()
 
 // ---------------------------------------------------------------
 // E-S6 (menu_dispatch.cpp): Start menu / Aero REBOOT and SHUT DOWN
-// require AuthLocalConsoleIsAdmin.
+// require AuthLocalConsoleMayPower.
 // ---------------------------------------------------------------
 namespace duetos::core
 {
@@ -3478,7 +3491,7 @@ void KernelHalt()
 
 namespace
 {
-void TestMenuPowerNeedsAdmin()
+void TestMenuPowerNeedsLocalSession()
 {
     using namespace duetos::core;
     ResetCommon();
@@ -3486,7 +3499,8 @@ void TestMenuPowerNeedsAdmin()
     g_menu_reboots = 0;
     g_menu_halts = 0;
 
-    AsGuest();
+    // A COM1 admin session grants the desktop menu no power rights.
+    AsSerialAdmin();
     MenuReboot();
     MenuShutdown();
     EXPECT_EQ(g_menu_session_saves, 0);
@@ -3494,12 +3508,12 @@ void TestMenuPowerNeedsAdmin()
     EXPECT_EQ(g_menu_halts, 0);
     EXPECT_EQ(duetos::drivers::video::g_notes_shown.size(), static_cast<size_t>(2));
 
-    // A COM1 admin session grants the desktop menu no power rights.
-    AsSerialAdmin();
+    // Signed in at the machine is enough; no admin role needed.
+    AsGuest();
     MenuReboot();
     MenuShutdown();
-    EXPECT_EQ(g_menu_reboots, 0);
-    EXPECT_EQ(g_menu_halts, 0);
+    EXPECT_EQ(g_menu_reboots, 1);
+    EXPECT_EQ(g_menu_halts, 1);
 
     AsLocalAdmin();
     MenuReboot();
@@ -3507,8 +3521,8 @@ void TestMenuPowerNeedsAdmin()
     // The menu no longer saves the session itself: KernelReboot / KernelHalt
     // run the "session-restore" shutdown hook (power/shutdown_hooks.cpp, L03).
     EXPECT_EQ(g_menu_session_saves, 0);
-    EXPECT_EQ(g_menu_reboots, 1);
-    EXPECT_EQ(g_menu_halts, 1);
+    EXPECT_EQ(g_menu_reboots, 2);
+    EXPECT_EQ(g_menu_halts, 2);
 }
 
 // A screen unlock typed over the drsh desktop channel opens a Remote session,
@@ -3557,8 +3571,8 @@ void TestScrubWarnsOnCookieJarSaveFailure()
 
 int main()
 {
-    TestSettingsPowerNeedsAdmin();
-    TestMenuPowerNeedsAdmin();
+    TestSettingsPowerNeedsLocalSession();
+    TestMenuPowerNeedsLocalSession();
     TestRtcSetNeedsAdmin();
     TestClockKeysNeedAdmin();
     TestFilesFatMutationNeedsAdmin();
