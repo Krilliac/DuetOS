@@ -12319,6 +12319,7 @@ fuvm_extract_span(text_mode_console security/secure_attention.cpp
 host_kernel_function(text_mode_console security/broker.cpp "bool PromptYieldsToGate" tmc_yields_to_gate)
 host_kernel_function(text_mode_console security/broker.cpp "bool DefaultPromptCli" tmc_prompt_cli)
 host_kernel_function(text_mode_console security/broker.cpp "bool RunPrompt" tmc_run_prompt)
+host_kernel_function(text_mode_console shell/shell_core.cpp "void CmdConsole" tmc_cmd_console)
 # The same ink rule for the Quick Launcher's selected row on the flat themes.
 add_host_test(quick_launcher_row_ink)
 fuvm_extract_span(quick_launcher_row_ink drivers/video/quick_launcher.cpp

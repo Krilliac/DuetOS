@@ -5,7 +5,7 @@
 // (console.cpp, console_mux.cpp, console_capture.cpp), SetDisplayMode and the
 // text-mode branch of DesktopCompose (widget.cpp), the elevation prompt from
 // RunPrompt down (broker.cpp) and the Ctrl+Alt+Del notice
-// (secure_attention.cpp). The keyboard is a script that records the screen
+// (secure_attention.cpp), and the shell's `console` command. The keyboard is a script that records the screen
 // each time the kernel waits for a key; the framebuffer is a grid of
 // characters with a shadow frame.
 #include "host_test_helper.h"
@@ -218,6 +218,13 @@ SakResult SakInTextMode(bool pending)
 }
 } // namespace duetos::security
 
+namespace duetos::core::shell::internal
+{
+using duetos::drivers::video::ConsoleWrite;
+using duetos::drivers::video::ConsoleWriteln;
+#include "tmc_cmd_console.inc"
+} // namespace duetos::core::shell::internal
+
 namespace
 {
 namespace video = duetos::drivers::video;
@@ -331,6 +338,52 @@ void TestTheSecureAttentionNoticeIsSeen()
     EXPECT_TRUE(Shows(g_screen_at_read[0], "an elevation request is waiting; its prompt follows."));
 }
 
+// `console`, `console hide` and `console show`, typed in text mode, are about
+// the desktop: text mode has nothing else to show and stays readable.
+void TestHidingTheConsoleKeepsTextMode()
+{
+    using duetos::core::shell::internal::CmdConsole;
+    char name[] = "console";
+    char hide[] = "hide";
+    char show[] = "show";
+    const auto compose = []()
+    {
+        video::CompositorLock();
+        video::DesktopCompose(0, nullptr);
+        video::CompositorUnlock();
+    };
+    const auto run = [&](char* arg)
+    {
+        char* argv[] = {name, arg};
+        CmdConsole(arg != nullptr ? 2u : 1u, argv);
+    };
+    for (char* arg : {static_cast<char*>(nullptr), hide})
+    {
+        EnterTextMode();
+        run(show);
+        run(arg); // the toggle: from shown to hidden
+        video::ConsoleWrite("STILL HERE");
+        compose();
+        EXPECT_TRUE(Shows(g_screen, "STILL HERE"));
+        // Chosen again from a menu, and by a chord.
+        video::SetDisplayMode(video::DisplayMode::Tty);
+        compose();
+        EXPECT_TRUE(Shows(g_screen, "STILL HERE"));
+        // The desktop does what was asked, and only the desktop.
+        video::SetDisplayMode(video::DisplayMode::Desktop);
+        EXPECT_FALSE(video::ConsoleIsPaintEnabled());
+        g_screen.assign(g_screen.size(), ' ');
+        video::ConsoleRedraw();
+        EXPECT_FALSE(Shows(g_screen, "STILL HERE"));
+    }
+    EnterTextMode();
+    run(show);
+    video::SetDisplayMode(video::DisplayMode::Desktop);
+    EXPECT_TRUE(video::ConsoleIsPaintEnabled());
+    video::ConsoleRedraw();
+    EXPECT_TRUE(Shows(g_screen, "console"));
+}
+
 } // namespace
 
 int main()
@@ -338,5 +391,6 @@ int main()
     video::ConsoleInit(16, 400, 0x00FFFFFF, 0);
     TestThePromptIsSeen();
     TestTheSecureAttentionNoticeIsSeen();
+    TestHidingTheConsoleKeepsTextMode();
     return ::duetos_host_test::finish_main("text_mode_console");
 }
