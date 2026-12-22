@@ -126,8 +126,9 @@ The compiler also guarantees that:
 
 ## What Returns E_NOTIMPL
 
-- Geometry / hull / domain / compute shaders.
-- Multi-stream input (only slot 0 of `IASetVertexBuffers` honoured).
+- Geometry / hull / domain / compute shaders never run. D3D11's
+  `Create*Shader` for these stages still returns `S_OK` with a
+  placeholder object.
 - Cross-DLL DXGI <-> D3D11/12 swap-chain marriage (each DLL's
   swap chain is self-contained today).
 - Fence-driven GPU sync beyond software-immediate completion.
@@ -247,8 +248,8 @@ and [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 
 ## Known Limits / GAPs / STUBs
 
-The DirectX DLLs carry **zero** `// STUB:` / `// GAP:` markers in
-source — this page is the authoritative limit inventory. See
+The D3D and DXGI DLL sources carry only a few `// STUB:` /
+`// GAP:` markers — this page is the fuller limit inventory. See
 [What Returns E_NOTIMPL](#what-returns-e_notimpl) above for the
 per-feature list (no cross-DLL DXGI marriage, no fixed-function D3D9
 lighting). When VS/PS DXBC is bound, D3D11 and D3D12 run it in the
@@ -262,6 +263,8 @@ D3D9 limits:
 - **No app shaders** — the vertex and pixel shader slots are stubs.
 - **No texture sampling** — `SetTexture` is a no-op.
 - **Render states are stored, not applied** — so no blending.
+- **One vertex stream** — `SetStreamSource` accepts streams 1..15
+  and ignores them; draws read stream 0.
 
 D3D11 Vulkan back-end limits (v0):
 
@@ -286,6 +289,10 @@ D3D11 Vulkan back-end limits (v0):
   shaders, a VS constant buffer, a depth view, depth/stencil test,
   blending or an SRV in PS slot 0 goes to the software rasterizer,
   which does sample.
+- **No rasterizer state on the Vulkan back end** — a draw that
+  records on the tape is not culled or scissored, whatever
+  `RSSetState` / `RSSetScissorRects` set. A rasterizer state alone
+  does not send a draw to the software rasterizer.
 - **Pixel sync copy** — the kernel-painted image backing is copied
   into the user-heap back buffer at flush, because
   `SYS_GDI_BITBLT` (correctly) rejects kernel-half pointers. One

@@ -501,7 +501,7 @@ call sites remain in `kernel/`).
   [Vulkan ICD](../subsystems/Vulkan-ICD.md)) plus coverage of unsupported
   opcodes (backlog: `drivers-gpu-graphics:wait-fences-nonblocking` for the
   related Vulkan fence residual), geometry/hull/domain/compute shaders,
-  multi-stream input, D3D9 fixed-function lighting,
+  D3D9 multi-stream input, D3D9 fixed-function lighting,
   real GPU command-ring submission.
 - **Blocks on:** per-vendor GPU drivers landing real
   command-ring submission; DXBC→SPIR-V transpile for app HLSL.
