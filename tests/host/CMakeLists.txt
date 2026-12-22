@@ -11833,3 +11833,11 @@ endif()
 # presented rectangles (present-hook adapters). Real cursor.cpp.
 add_host_test(cursor_present)
 target_sources(test_cursor_present PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/cursor.cpp")
+
+# g-svga2: the guard prompt and the boot splash draw outside the compositor
+# and must tell a present-hook adapter themselves.
+add_host_test(direct_draw_present)
+target_compile_definitions(test_direct_draw_present PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_direct_draw_present PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/splash.cpp")
+host_kernel_function(direct_draw_present security/guard.cpp "void DrawModal" ddp_draw_modal)
+host_kernel_function(direct_draw_present security/guard.cpp "void DrawModalDecision" ddp_draw_modal_decision)
