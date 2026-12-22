@@ -3,8 +3,9 @@
 // Covers:
 //   - the known-answer self-test of every crypto TU the kernel has one for (kernel/crypto, kernel/security,
 //     kernel/net/ec.cpp, kernel/net/x509_verify.cpp, kernel/net/wireless/{ccmp,gcmp}.cpp);
-//   - NewestRange in kernel/net/tcp_segment.cpp, whose sequence arithmetic wraps by design;
-//   - CheckRunNotFree in kernel/mm/frame_allocator.cpp, which every frame free runs.
+//   - NewestRange and the option writer in kernel/net/tcp_segment.cpp;
+//   - CheckRunNotFree in kernel/mm/frame_allocator.cpp, which every frame free runs;
+//   - kernel/sched/sched_load_policy.h and the bucket hash of kernel/drivers/video/glyph_cache.cpp.
 // Each check runs in its own child process, so that one report does not hide the next. Clang only.
 
 #include <cstdio>
@@ -43,6 +44,7 @@ int main()
 #include "crypto/sha384.h"
 #include "crypto/sha512.h"
 #include "crypto/x509.h"
+#include "drivers/video/glyph_cache.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "net/ec.h"
@@ -50,6 +52,7 @@ int main()
 #include "net/wireless/ccmp.h"
 #include "net/wireless/gcmp.h"
 #include "net/x509_verify.h"
+#include "sched/sched_load_policy.h"
 #include "security/blake2b.h"
 #include "security/chacha20_poly1305.h"
 #include "util/compiler.h"
@@ -72,7 +75,13 @@ void SchedYield() {}
 
 namespace duetos::net::tcp::internal
 {
+u64 NowTicks()
+{
+    return 0x1234;
+}
+#include "ubsan_kat_put_be32.inc"
 #include "ubsan_kat_newest_range.inc"
+#include "ubsan_kat_build_options.inc"
 } // namespace duetos::net::tcp::internal
 
 // The state CheckRunNotFree reads, with the kernel's own two record types.
@@ -150,6 +159,7 @@ void SelfTest(const char* name, void (*run)())
 // Without this the whole file would pass with the sanitizer switched off.
 void TestSanitizerIsLive()
 {
+    std::puts("expected: one unsigned-overflow report, from the canary");
     const int status = StatusOf(
         []
         {
@@ -217,6 +227,72 @@ void TestNewestRange()
           });
 }
 
+// The SACK blocks of an ACK: the run of the newest segment first, then the others from the highest down.
+void TestSackOption()
+{
+    using net::tcp::internal::BuildOptionsWithAccEcn;
+    using net::tcp::internal::kFlagAck;
+    using net::tcp::internal::Tcb;
+    const auto leftEdge = [](const u8* p) { return u32(p[0]) << 24 | u32(p[1]) << 16 | u32(p[2]) << 8 | p[3]; };
+    // Every run count up to the four that fit, with the newest segment in every run. The walk down the runs must end
+    // both by having filled its blocks and by running out of runs.
+    for (u32 runs = 1; runs <= 4; ++runs)
+    {
+        for (u32 newest = 0; newest < runs; ++newest)
+        {
+            Check("tcp sack option",
+                  [runs, newest, leftEdge]
+                  {
+                      static Tcb t{};
+                      t.peer_supports_sack = true;
+                      t.oo_count = runs;
+                      for (u32 i = 0; i < runs; ++i)
+                          t.oo_ranges[i] = {100 + 200 * i, 200 + 200 * i};
+                      t.oo_newest = 100 + 200 * newest;
+                      u8 opts[40] = {};
+                      const u32 n = BuildOptionsWithAccEcn(t, kFlagAck, opts, sizeof(opts), nullptr);
+                      bool ok = n == 4 + 8 * runs && leftEdge(opts + 4) == 100 + 200 * newest;
+                      u32 block = 1;
+                      for (u32 i = runs; i > 0; --i)
+                          if (i - 1 != newest)
+                              ok = ok && leftEdge(opts + 4 + 8 * block++) == 100 + 200 * (i - 1);
+                      return ok;
+                  });
+        }
+    }
+}
+
+void TestNextCpuAfter()
+{
+    Check("sched next cpu",
+          []
+          {
+              // Every previous CPU, against every single-CPU mask and the full one.
+              for (u32 after = 0; after < 32; ++after)
+              {
+                  for (u32 bit = 0; bit < 32; ++bit)
+                      if (sched::load::NextCpuAfter(1u << bit, after) != bit)
+                          return false;
+                  if (sched::load::NextCpuAfter(0xFFFFFFFFu, after) != (after + 1) % 32)
+                      return false;
+              }
+              return sched::load::NextCpuAfter(1u, 0xFFFFFFFFu) == 0;
+          });
+}
+
+void TestGlyphHash()
+{
+    Check("glyph cache hash",
+          []
+          {
+              static drivers::video::GlyphCache cache;
+              static const u8 face[4] = {};
+              const drivers::video::GlyphCacheKey key{face, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFF};
+              drivers::video::GlyphCacheBitmap out{};
+              return !cache.Find(key, &out);
+          });
+}
+
 void TestCheckRunNotFree()
 {
     // A pooled frame below the run being freed, which every free on a warm CPU meets.
@@ -253,6 +329,9 @@ int main()
     TestSanitizerIsLive();
     TestCryptoSelfTests();
     TestNewestRange();
+    TestSackOption();
+    TestNextCpuAfter();
+    TestGlyphHash();
     TestCheckRunNotFree();
     std::printf("%u checks\n", g_checks);
     return ::duetos_host_test::finish_main("ubsan_integer_kat");

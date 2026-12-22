@@ -12384,7 +12384,7 @@ host_kernel_function(aml_namespace_ready acpi/aml.cpp "void AmlNamespaceBuild" a
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "::duetos::core::Result<void> AmlNamespaceShutdown" anr_shutdown)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "bool AmlNamespaceReady" anr_ready)
 
-# n-ghash-san: the crypto known-answer tests (and two kernel functions that wrap or used to) built the way the
+# n-ghash-san: the crypto known-answer tests (and kernel functions that wrap or used to) built the way the
 # x86_64-debug-san kernel is, with every integer report fatal. Clang only; elsewhere the test reports SKIPPED.
 add_host_test(ubsan_integer_kat)
 set_tests_properties(ubsan_integer_kat PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
@@ -12398,7 +12398,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
             crypto/hkdf.cpp crypto/hmac.cpp crypto/pbkdf2.cpp crypto/prf.cpp crypto/rsa.cpp crypto/sha1.cpp
             crypto/sha256.cpp crypto/sha384.cpp crypto/sha512.cpp crypto/x25519.cpp crypto/x509.cpp
             net/ec.cpp net/x509_verify.cpp net/wireless/ccmp.cpp net/wireless/gcmp.cpp
-            security/blake2b.cpp security/chacha20_poly1305.cpp util/datetime.cpp)
+            security/blake2b.cpp security/chacha20_poly1305.cpp util/datetime.cpp drivers/video/glyph_cache.cpp)
         target_sources(test_ubsan_integer_kat PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/${source}")
     endforeach()
     # NewestRange with whatever annotation stands before it, on the same line or the one above.
@@ -12415,6 +12415,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
     math(EXPR ubsan_kat_length "${ubsan_kat_end} + 2")
     string(SUBSTRING "${ubsan_kat_tail}" 0 ${ubsan_kat_length} ubsan_kat_body)
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ubsan_kat_newest_range.inc" CONTENT "${ubsan_kat_body}\n")
+    host_kernel_function(ubsan_integer_kat net/tcp_segment.cpp "static void PutBe32" ubsan_kat_put_be32)
+    host_kernel_function(ubsan_integer_kat net/tcp_segment.cpp "static u32 BuildOptionsWithAccEcn" ubsan_kat_build_options)
     host_kernel_function(ubsan_integer_kat mm/frame_allocator.cpp "void CheckRunNotFree" ubsan_kat_check_run_not_free)
     fuvm_extract_span(ubsan_integer_kat mm/frame_allocator.cpp "struct FramePool\n" "};" ubsan_kat_frame_pool)
     fuvm_extract_span(ubsan_integer_kat mm/frame_allocator.cpp "struct FreeingRun\n" "};" ubsan_kat_freeing_run)
