@@ -92,6 +92,7 @@
 #include "drivers/gpu/intel_gpu.h"
 #include "drivers/gpu/intel_gpu_cmds.h"
 #include "drivers/gpu/intel_gsc_fw.h"
+#include "drivers/gpu/modeset.h"
 #include "drivers/gpu/nvidia_gpu.h"
 #include "drivers/gpu/nvidia_gsp_fw.h"
 #include "drivers/input/hid_gamepad.h"
@@ -292,6 +293,7 @@
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/osk.h"
 #include "drivers/video/shadow.h"
+#include "drivers/video/sound_cue.h"
 #include "drivers/video/svg.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/app_widgets/app_palette.h"
@@ -1196,22 +1198,38 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
         });
     // Linear framebuffer — the firmware-handoff direct-pixel
     // surface every console / splash / compositor path lowers
-    // onto. Restart is useful after a virtio-gpu mode-set
-    // attempt left the surface in a half-configured state, or
-    // when an operator wants to re-snapshot the boot-time
-    // baseline without a reboot.
+    // onto. Restart is useful after a mode-set attempt left the
+    // surface in a half-configured state.
+    //
+    // Like "pci" below, the init hook is the whole cycle and the
+    // teardown hook is a deliberate no-op: teardown, re-init and
+    // the modeset resync run under one CompositorLock hold, so no
+    // compose is in flight when the surface goes away and none
+    // ever sees it offline or at the wrong geometry (its shadow
+    // would be sized for the wrong surface).
+    //
+    // FramebufferReinit brings back the boot-time geometry. After
+    // a runtime Bochs modeset the controller is in another mode,
+    // so the re-init alone would shear the screen and leave
+    // Settings comparing against a geometry nothing displays;
+    // DisplayResyncFramebufferAfterRestart binds the framebuffer
+    // back to the mode the controller shows.
+    //
+    // The restart runs in task context with the lock free: shell
+    // commands are submitted outside it, and the boot probe runs
+    // before the UI threads exist.
     duetos::security::RegisterDriverDomain(
         "framebuffer",
         []() -> ::duetos::core::Result<void>
         {
+            duetos::drivers::video::CompositorLock();
+            duetos::drivers::video::FramebufferTeardown();
             duetos::drivers::video::FramebufferReinit();
+            (void)duetos::drivers::gpu::DisplayResyncFramebufferAfterRestart();
+            duetos::drivers::video::CompositorUnlock();
             return {};
         },
-        []() -> ::duetos::core::Result<void>
-        {
-            duetos::drivers::video::FramebufferTeardown();
-            return {};
-        });
+        []() -> ::duetos::core::Result<void> { return {}; });
     // PCI bus enumeration — the parent of every PCIe device
     // driver in the tree. Restart is useful after the operator
     // hot-plugs a device through QEMU's monitor (or a real
@@ -1298,6 +1316,14 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     SerialWrite("  total frames : ");
     SerialWriteHex(TotalFrames());
     SerialWrite("\n");
+    if (InstalledFrames() > TotalFrames())
+    {
+        // GAP: RAM above the 1 GiB direct map is not used; revisit with the
+        // full physical map (MEM-02).
+        SerialWrite("  installed    : ");
+        SerialWriteHex(InstalledFrames());
+        SerialWrite(" (only the total above is usable)\n");
+    }
     SerialWrite("  free frames  : ");
     SerialWriteHex(FreeFramesCount());
     SerialWrite("\n");
@@ -2183,6 +2209,8 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // load-bearing on the first slice to gate behind kBootSelfTests.
     duetos::time::CyclicInstall();
     duetos::time::CyclicSelfTest();
+    // UI sound cues end their notes from a cyclic timer.
+    duetos::drivers::video::SoundCueInit();
 
     // Security self-tests that need a live lease clock and a scheduled boot
     // task. The security block in BootBringupDesktop runs before HPET/timekeeper
@@ -3361,7 +3389,7 @@ void BootBringupDevices(bool force_net_smoke)
     // still toggle back with M (memory).
     duetos::apps::files::FilesPromoteToDisk();
 
-    // The Calendar table is per user (CALENDAR/<8 hex>.TXT): there is no
+    // The Calendar table is per user (CALENDAR/<64 hex>.TXT): there is no
     // desktop session yet, so it is loaded when the login gate hands the
     // desktop to a session (login.cpp HandDesktopTo), not here.
 
@@ -4364,6 +4392,9 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::WindowDisplayListSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::WindowMessageIdentitySelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::WindowForegroundLockSelfTest());
+    // Windows stay reachable when the resolution changes: the relayout
+    // every mode change runs (DesktopSetResolution), on scratch windows.
+    DUETOS_BOOT_SELFTEST(duetos::drivers::video::DesktopRelayoutSelfTest());
     // Pass D — app-widget framework. AppWidgetsSelfTest constructs
     // each concrete widget (button/listrow/label/panel), drives
     // synthetic mouse events, and verifies state-flag transitions

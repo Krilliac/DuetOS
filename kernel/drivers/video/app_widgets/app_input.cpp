@@ -4,9 +4,9 @@
 #include "drivers/video/app_widgets/app_widget_math.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/field_frame.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
-#include "drivers/video/widget.h"
 
 namespace duetos::drivers::video::app_widgets
 {
@@ -24,25 +24,12 @@ void AppInput::PaintSelf(Compose& /*c*/) const
     const u32 fg = pal.aurora ? pal.ink : (AppLuma(bg) > 128U ? kAppInkLight : 0x00FFFFFFU);
     const u32 caret_rgb = pal.aurora ? pal.accent : fg;
 
-    FramebufferFillRect(bounds.x, bounds.y, bounds.w, bounds.h, bg);
-
-    if (focused)
-    {
-        if (ThemeTactilityEffective() && theme.focus_glow_colour != 0U)
-        {
-            WindowPaintFocusGlow(bounds.x, bounds.y, bounds.w, bounds.h, /*is_pe_window=*/false);
-        }
-        else
-        {
-            FramebufferDrawRect(bounds.x, bounds.y, bounds.w, bounds.h, theme.role_title[0], 2U);
-        }
-    }
-    else
-    {
-        const u32 base_border = pal.aurora ? pal.line : theme.window_border;
-        const u32 border = hovered ? BlendOver(base_border, pal.aurora ? pal.accent : 0x00FFFFFFU, 96U) : base_border;
-        FramebufferDrawRect(bounds.x, bounds.y, bounds.w, bounds.h, border, 1U);
-    }
+    // Body and outline together, so the body's corners follow the rounded
+    // focus ring instead of poking out past it.
+    const u32 base_border = pal.aurora ? pal.line : theme.window_border;
+    const u32 border = hovered ? BlendOver(base_border, pal.aurora ? pal.accent : 0x00FFFFFFU, 96U) : base_border;
+    FieldFramePaint(bounds.x, bounds.y, bounds.w, bounds.h, FieldFrameColours{bg, border, theme.role_title[0]},
+                    focused);
 
     const u32 lh = ChromeTextRoleHeight(ChromeTextRole::Body);
     const u32 ty = bounds.y + (bounds.h > lh ? (bounds.h - lh) / 2 : 0);

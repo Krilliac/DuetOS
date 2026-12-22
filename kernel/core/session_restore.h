@@ -33,6 +33,10 @@
  *   kbd.delay=1       ; PS/2 typematic delay idx (0..3)
  *   kbd.layout=us     ; us / uk / dvorak / de / fr / colemak
  *   sound.cues=1      ; SoundCueIsEnabled (0|1)
+ *   display.mode=1920x1080 ; resolution the user confirmed with Keep in
+ *                          ; Settings > Display (only emitted once one was
+ *                          ; kept); applied after boot when the mode list
+ *                          ; offers it and a runtime-modeset backend exists
  *   tz.minutes=-330   ; signed UTC offset in minutes
  *   calc.mem=42       ; calculator M register (only emitted when set)
  *   calc.memset=1     ; matching memset flag
@@ -71,6 +75,23 @@ void SessionRestoreApply();
 /// autosave doesn't beat the FAT mirror). Safe to call when no
 /// FAT32 volume is mounted (no-op).
 void SessionRestoreSave();
+
+/// Apply the window rectangles SESSION.CFG saved for the kept resolution.
+///
+/// `win.*` lines are written on the screen the user worked on. With a kept
+/// resolution (`display.mode=`) larger than the boot mode, SessionRestoreApply
+/// can only place the windows on the boot screen, clamped to it, and the
+/// ui-ticker switches to the kept mode afterwards. So while Settings still
+/// owes that switch (`SettingsDisplaySavedModeRestorePending`), the
+/// rectangles from the file are held: SessionRestoreSave keeps writing them
+/// (not the clamped live ones), and this function applies them, size first,
+/// as soon as the switch happened or was given up for this boot.
+///
+/// Called by the ui-ticker every tick, right after
+/// `SettingsDisplayRevertTick`, with CompositorLock held and outside a
+/// compose pass. One atomic load when nothing is held. Takes no lock and
+/// does no I/O.
+void SessionRestoreApplyHeldWindows();
 
 /// Boot self-test. Exercises the parser/formatter in memory without changing
 /// SESSION.CFG. The FAT32 format self-test separately verifies stage-first
@@ -220,6 +241,45 @@ inline constexpr i32 kSessionTzMinutesMax = 14 * 60;
     return true;
 }
 
+/// Parse the value of `display.mode=` ("1920x1080"): two strict decimal
+/// numbers in 1..65535 joined by exactly one lowercase 'x', nothing else.
+/// Whether the display can show the mode is the caller's question (the
+/// Settings mode list), not this parser's.
+[[nodiscard]] inline bool SessionParseDisplayMode(const char* val, u32* out_w, u32* out_h)
+{
+    if (val == nullptr || out_w == nullptr || out_h == nullptr)
+    {
+        return false;
+    }
+    u32 sep = 0u;
+    while (val[sep] != '\0' && val[sep] != 'x')
+    {
+        ++sep;
+    }
+    if (val[sep] != 'x')
+    {
+        return false;
+    }
+    u32 tail = 0u;
+    while (val[sep + 1u + tail] != '\0')
+    {
+        ++tail;
+    }
+    u32 w = 0u;
+    u32 h = 0u;
+    if (!SessionParseU32(val, sep, &w) || !SessionParseU32(val + sep + 1u, tail, &h))
+    {
+        return false;
+    }
+    if (w == 0u || h == 0u || w > 0xFFFFu || h > 0xFFFFu)
+    {
+        return false;
+    }
+    *out_w = w;
+    *out_h = h;
+    return true;
+}
+
 /// Parse a `win.<role>.<axis>` key (axis in {'x','y','w','h'}) with strict
 /// overflow checking on `<role>` and upper bound `role_count`.
 [[nodiscard]] inline bool SessionParseWinRoleKey(const char* key, u32 role_count, u32* out_role, char* out_axis)
@@ -255,6 +315,73 @@ inline constexpr i32 kSessionTzMinutesMax = 14 * 60;
     *out_role = role;
     *out_axis = axis;
     return true;
+}
+
+/// One window's rectangle as SESSION.CFG gave it, held back while the kept
+/// resolution is not live yet (see SessionRestoreApplyHeldWindows). An axis
+/// the file did not carry is not held. Plain data; zero means nothing held.
+struct SessionHeldWinRect
+{
+    u32 x = 0u;
+    u32 y = 0u;
+    u32 w = 0u;
+    u32 h = 0u;
+    u8 have = 0u; // kSessionHeld* bits
+};
+
+inline constexpr u8 kSessionHeldX = 1u;
+inline constexpr u8 kSessionHeldY = 2u;
+inline constexpr u8 kSessionHeldW = 4u;
+inline constexpr u8 kSessionHeldH = 8u;
+
+/// Remember `value` for `axis` ('x', 'y', 'w' or 'h'; anything else is
+/// ignored). A later line for the same axis replaces the earlier one, as it
+/// does when the lines are applied directly.
+constexpr void SessionHeldWinRecord(SessionHeldWinRect& r, char axis, u32 value)
+{
+    switch (axis)
+    {
+    case 'x':
+        r.x = value;
+        r.have |= kSessionHeldX;
+        break;
+    case 'y':
+        r.y = value;
+        r.have |= kSessionHeldY;
+        break;
+    case 'w':
+        r.w = value;
+        r.have |= kSessionHeldW;
+        break;
+    case 'h':
+        r.h = value;
+        r.have |= kSessionHeldH;
+        break;
+    default:
+        break;
+    }
+}
+
+/// Replace the live values of the held axes with the held ones: what a save
+/// must write for this window while its rectangle is held.
+constexpr void SessionHeldWinOverlay(const SessionHeldWinRect& r, u32* x, u32* y, u32* w, u32* h)
+{
+    if ((r.have & kSessionHeldX) != 0u && x != nullptr)
+    {
+        *x = r.x;
+    }
+    if ((r.have & kSessionHeldY) != 0u && y != nullptr)
+    {
+        *y = r.y;
+    }
+    if ((r.have & kSessionHeldW) != 0u && w != nullptr)
+    {
+        *w = r.w;
+    }
+    if ((r.have & kSessionHeldH) != 0u && h != nullptr)
+    {
+        *h = r.h;
+    }
 }
 
 /// Validate a bare filename persisted in `imageview.last=`: printable ASCII

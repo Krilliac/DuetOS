@@ -45,6 +45,25 @@ Remaining scalability/portability follow-ons:
   out of `arch::TimerInit` into `time::TimerConfigure(hz)` once an ARM64 /
   generic-timer backend justifies the abstraction.
 
+### RAM above 1 GiB (MEM-02)
+
+Only the first 1 GiB of physical memory can be handed out, because the boot
+direct map (`kDirectMapBytes`, `kernel/mm/page.h`) ends there. A 4 GiB machine
+reports 4091 MiB fitted and 1023 MiB usable. What the full map has to change:
+
+- `g_alloc_ceiling_frames` (`kernel/mm/frame_allocator.cpp`) is the only cap in
+  the allocator; `TotalFrames()` and `InstalledFrames()` then agree by themselves.
+- `g_heap_pages` and `InsidePool` (`kernel/mm/kheap.cpp`) are sized by
+  `kDirectMapBytes`. The heap limit follows `TotalFrames()`.
+- Heap memory is used for DMA through `VirtToPhys`; devices limited to 32-bit
+  addresses need a zone for heap growth once frames above 4 GiB exist.
+
+### Win32 system information — memory figures from `NtQuerySystemInformation`
+
+`userland/libs/ntdll/ntdll_info.c`: `SystemBasicInformation` reports 0 physical
+pages and `SystemPerformanceInformation` returns fixed figures. The kernel32 and
+psapi memory calls already repeat the kernel's numbers; use the same source.
+
 ### Topology — cluster-scoped IPI fan-out
 
 - **Residual:** the *cluster-scoped* fan-out (one ICR write to
@@ -641,6 +660,27 @@ Pass A, Pass B, and Pass C are landed and documented in
 
 - **Residual:** VirtualBox boot verification only (LAPIC / GS-base
   differences from QEMU have caught real bugs before). (unverified 2026-12-19: needs a run/hardware)
+
+### Compositor text and strokes - residual
+
+The glyph cache, the anti-aliased line / path / arc strokes and the static
+wallpaper arcs are landed and documented in
+[`Compositor`](../subsystems/Compositor.md#glyph-cache-and-anti-aliased-strokes).
+
+- **Wallpaper arcs:** they are stroked on every compose and do not move.
+  Bake the Aurora watermark into the cached backdrop
+  (`wallpaper_aurora.cpp`). Rotation can return, with a fractional-angle
+  arc entry point, once a compose can repaint just the arcs' region at
+  10 Hz or more.
+- **Stroke joints:** fringe pixels shared by two pieces of a stroked path
+  are blended twice (`// GAP:` at `StrokeThickLine`); needs a per-path
+  coverage pass.
+- **Glyph cache hit path:** a cached glyph still costs a face resolve and
+  a cmap lookup per draw; a per-string or per-code-point shortcut would
+  remove them.
+- **Dialog input box and buttons** (`dialog.cpp`) fill with a fixed 6 px
+  radius under a focus ring that uses `Theme::window_radius`; move them to
+  `FieldFramePaint` or pass the ring a radius.
 
 ### App widgets (Pass D) - residual
 
@@ -1430,3 +1470,10 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - **`displayd`:** revocable `DisplayMaster` hardware/compositor lease and transferable surface/input KObject kinds.
 - **`execd`:** sealed `SourceImage` and `LoadPlan` KObject kinds in `duet_kobject_type` plus replay-ledger commit wiring (`kernel/loader/execd_protocol.h` forbids inlining 18 KiB `LoadPlan` payloads over the 4 KiB endpoint frame cap).
 - **`serviced`:** authenticated `LifecycleBroker` manifest-snapshot, lifecycle-event, and reconciliation command ingress replacing the process-private `kDormantManifest` fixture.
+
+### Start menu and shell chrome follow-ups (fx-shell)
+
+- **File search beyond the main drive.** The start menu and the Quick Launcher find folders and files of `/duetfs` by name (`drive_index.{h,cpp}`: 32 names, breadth-first, refreshed once a second by the UI ticker). FAT (`/disks/...`) and ramfs names are not indexed and `FilesOpenPath` cannot walk to them; file contents are not searched. Needs a per-volume index and a Files entry point that takes a path on any volume.
+- **Recently used and pinned apps are not persisted or editable.** The recent list (`DuetStartMenuState::NoteLaunched`) lives for one boot; the pinned set is the fixed `kAeroStartPinnedApps`. Persist both in `SESSION.CFG` and add a pin / unpin gesture.
+- **Switch to TTY has no pointer path.** The classic Start menu's SYSTEM submenu carried it; it is Ctrl+Alt+T only now.
+- **Aero start menu still has its own app list and executor** (`AeroStartMenuState`, `ExecuteAeroStartAction`) beside the Quick Launcher catalog the Duet start menu uses; its "Recent & open" section lists hidden boot-time app windows as open and hands their titles to `FilesOpenPath` as if they were paths (refused with a toast). Move it onto `QuickLauncherCoreState` too, so those rows focus their window.

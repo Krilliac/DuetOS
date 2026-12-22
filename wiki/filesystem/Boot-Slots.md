@@ -274,8 +274,10 @@ edited at the GRUB prompt to name the pending slot is therefore still
 believed (a `// GAP:` in `ResolveRunningSlot`).
 
 Both steps take the FAT32 best-effort lock and retry on the next beat
-if it is contended, so the hung-task watchdog never blocks on the
-filesystem; the confirm step never runs before the attempt was charged.
+if it is contended; the confirm step never runs before the attempt was
+charged. The reads made under that lock can still wedge (USB mass storage
+has no timeout on its session lock), so the hung-task detector does not
+run on the heartbeat: it has its own task (`khungtask`).
 With no volume that has the ESP `/boot` layout (dev boots) or a
 read-only ESP, the transition is applied in RAM only; the no-layout
 case is logged once at INFO. A write failure is retried on up to three
@@ -339,10 +341,10 @@ the state file (GRUB script can't tokenise key=value text); instead
 the cfg is regenerated on every persist:
 
 ```
-insmod all_video         # video setup, copied from boot/grub/grub.cfg
-set gfxmode=1024x768x32
-set gfxpayload=keep
-function duetos_heap_headroom { ... }   # GRUB 2.12 EFI 1 MiB heap pad
+insmod all_video         # video setup, the same statements as boot/grub/grub.cfg
+set gfxmode=1280x800x32,1280x720x32,1024x768x32,1024x768,auto
+function duetos_heap_headroom { ... }   # after multiboot2: set gfxpayload=<the same list>,
+                                        # then the GRUB 2.12 EFI 1 MiB heap pad
 set timeout=3
 set default=0            # active slot (pending only via the grubenv counter)
 set fallback="2"         # legacy only; the counter branch puts a granted
@@ -371,7 +373,16 @@ entry. Without it GRUB x86_64-efi can call through the NULL
 `SystemTable->BootServices` after `ExitBootServices` (OVMF `#UD` at RIP
 ~0x2129, no kernel banner), depending on the kernel image's size; the ISO
 config already carried the fix, the installed disk's generator did not.
-`kGrubVideoSetup` keeps the framebuffer request. Single source of truth:
+The same function assigns the default video mode list to `gfxpayload`
+(1280x800x32, 1280x720x32, then GRUB's own `1024x768x32,1024x768,auto`,
+whose generic tail keeps a framebuffer on a BIOS VBE without 32-bpp
+modes): GRUB's `multiboot2` command
+overwrites `gfxpayload` with the kernel's 1024x768 framebuffer request, so
+an assignment anywhere before it has no effect
+(`tests/host/test_grub_video_mode.cpp` runs the generator's output and the
+ISO config through the same model of that order and compares them).
+`kGrubVideoSetup` loads the video drivers and names the list as `gfxmode`.
+Single source of truth:
 `kGrubHeapHeadroomFn`, `kGrubVideoSetup` and `kGrubEntryTail` in
 `boot_slot.cpp`; `tools/test/test-grub-heap-headroom-contract.py` decodes them
 against the ISO config's pad and refuses a second kernel generator, and

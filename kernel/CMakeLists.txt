@@ -740,6 +740,7 @@ if(MINGW_W64_GCC)
         COMMAND "${CMAKE_COMMAND}" -E touch "${DUETOS_SMOKE_PE_STAMP}"
         DEPENDS "${DUETOS_SMOKE_PE_BUILD_SCRIPT}" ${DUETOS_SMOKE_PE_SOURCES}
                 "${CMAKE_SOURCE_DIR}/userland/apps/smoke_common.h"
+                "${CMAKE_SOURCE_DIR}/userland/apps/wait_smoke/wait_tests.h"
         COMMENT "Compiling source-built Win32 smoke PE fixtures"
         VERBATIM)
 else()
@@ -759,6 +760,30 @@ else()
     message(STATUS "  After installing, re-run cmake configure (or rebuild with --fresh) to pick it up.")
 endif()
 add_custom_target(duetos-smoke-pes DEPENDS "${DUETOS_SMOKE_PE_STAMP}")
+
+# pe32_wait.exe - the WaitForMultipleObjects checks of wait_smoke, built as
+# i386 so the PE32 kernel32 path is graded by the same assertions. Built with
+# clang + lld, so it needs only the mingw-w64 headers, not the i686 compiler.
+if(MINGW_W64_GCC)
+    duetos_embed_blob(generated_pe32_wait_pe.h
+        SCRIPT     "${CMAKE_SOURCE_DIR}/tools/build/build-pe32-wait.sh"
+        SRC        "${CMAKE_SOURCE_DIR}/userland/apps/pe32_wait/pe32_wait.c"
+        EXTRA_DEPS
+            "${CMAKE_SOURCE_DIR}/userland/apps/pe32_wait/kernel32_x86.def"
+            "${CMAKE_SOURCE_DIR}/userland/apps/smoke_common.h"
+            "${CMAKE_SOURCE_DIR}/userland/apps/wait_smoke/wait_tests.h"
+        COMMENT    "Compiling + embedding pe32_wait.exe (i386 WaitForMultipleObjects)")
+else()
+    add_custom_command(
+        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated_pe32_wait_pe.h"
+        COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}" --empty
+                "${CMAKE_CURRENT_BINARY_DIR}/generated_pe32_wait_pe.h"
+                kBinPe32WaitBytes --namespace "duetos::fs::generated"
+        DEPENDS "${DUETOS_EMBED_BLOB_SCRIPT}"
+        COMMENT "Emitting pe32_wait PE stub (mingw-w64 headers absent)"
+        VERBATIM)
+    list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/generated_pe32_wait_pe.h")
+endif()
 
 # Side-by-side DLL fixture (SXSTEST.EXE + SXSLIB.DLL). Unlike every
 # other PE fixture here these are deliberately NOT embedded into the
@@ -1318,6 +1343,7 @@ duetos_embed_smoke_pe(paths2_smoke   kBinPaths2SmokeBytes)
 duetos_embed_smoke_pe(advapi_smoke   kBinAdvapiSmokeBytes)
 duetos_embed_smoke_pe(heap3_smoke    kBinHeap3SmokeBytes)
 duetos_embed_smoke_pe(thread3_smoke  kBinThread3SmokeBytes)
+duetos_embed_smoke_pe(wait_smoke     kBinWaitSmokeBytes)
 duetos_embed_smoke_pe(wstr_smoke     kBinWstrSmokeBytes)
 duetos_embed_smoke_pe(intl_smoke     kBinIntlSmokeBytes)
 duetos_embed_smoke_pe(disp_smoke     kBinDispSmokeBytes)
@@ -1838,6 +1864,9 @@ macro(duetos_stub_dll name base_va exports)
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_capi_hash.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_aes.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h")
+    elseif("${name}" MATCHES "^(winhttp|wininet)$")
+        # HTTP response framing shared by the two clients.
+        list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_http_framing.h")
     elseif("${name}" STREQUAL "bcrypt")
         # MD5 / SHA-1 / SHA-256 cores shared with advapi32.dll; AES shared with the CryptoAPI core.
         list(APPEND _extra_stub_deps

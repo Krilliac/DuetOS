@@ -265,7 +265,7 @@ TelemetryMemory TelemetryMemorySample()
     out.heap_pool_bytes = heap.pool_bytes;
     out.heap_used_bytes = heap.used_bytes;
     out.heap_free_bytes = heap.free_bytes;
-    out.heap_used_pct = tm::UsedPercent(heap.used_bytes, heap.pool_bytes);
+    out.heap_used_pct = tm::UsedPercent(heap.used_bytes, heap.limit_bytes);
 
     // Per-DIMM inventory. `modules_available` tracks whether SMBIOS
     // exists at all, so a caller can tell "no firmware data" from

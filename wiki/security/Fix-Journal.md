@@ -267,7 +267,7 @@ git push -u origin <branch>
 2. **Open the source pin.** `path:Function` → open the file. `dll!fn` → check `wiki/reference/Win32-Surface-Status.md` for the DLL's REAL/STUB/GAP/MISSING table.
 3. **Decide the fix.** Implement the missing path; route through an existing primitive; or accept the gap.
 4. **Land the source change** as a normal commit on a feature branch. The journal is observational — it does not commit anything to the tree.
-5. **Mark the record audited** so future `dfix list` calls don't re-surface it: `dfix mark-done <seq>`. The audited bit also persists into the next FAT32 flush.
+5. **Mark the record audited** so future `dfix list` calls don't re-surface it: `dfix mark-done <seq>`. The audited bit also persists into the next FAT32 flush. The 1 Hz sink rewrites KERNEL.FIX only when something changed: a new record, a repeat-count bump, or a newly set audited bit.
 
 ## Anti-bloat decisions made on purpose
 

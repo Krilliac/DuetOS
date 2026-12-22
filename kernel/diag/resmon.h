@@ -44,10 +44,11 @@ struct ResmonSnapshot
     u64 phys_free_kib;    // free frames, in KiB
     u64 phys_peak_kib;    // high-water used frames, in KiB
     u64 phys_used_pct;    // phys_used * 100 / phys_total
-    u64 heap_pool_bytes;  // total kernel-heap pool size
+    u64 heap_pool_bytes;  // memory the kernel heap holds now
+    u64 heap_limit_bytes; // most the kernel heap may grow to
     u64 heap_used_bytes;  // sum of live allocations (incl. headers)
     u64 heap_free_bytes;  // sum of free chunks
-    u64 heap_used_pct;    // heap_used * 100 / heap_pool
+    u64 heap_used_pct;    // heap_used * 100 / heap_limit
     u64 heap_largest_run; // largest contiguous free chunk (fragmentation)
 
     // --- Box (system rollup) ---

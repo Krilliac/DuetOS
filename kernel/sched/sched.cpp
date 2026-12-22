@@ -4884,6 +4884,11 @@ void RestoreResumedUserSegmentBases()
         {
             refused_gs = (cur->user_gs_base_override != 0) ? cur->user_gs_base_override : process_gs;
         }
+        // DS/ES/FS are per-CPU too, and no trap path restores them. A CPU that
+        // never entered 32-bit user mode still has the kernel selector there;
+        // IRETQ nulls it, and a migrated PE32 task faults on its next load.
+        if (cur->process != nullptr && cur->process->user_is_pe32)
+            arch::LoadPe32DataSegments();
         arch::WriteMsr(kMsrFsBaseRestore, cur->fs_base);
         arch::WriteMsr(kMsrKernelGsBase, gs);
     }
@@ -11225,6 +11230,8 @@ bool DriveServiceRuntimeMaintenance()
                     // wakes. No scheduler lock or VM transaction is held here.
                     core::ProcessCompleteExitFromReaper(dead_process);
                 }
+                // Other processes may wait on this thread or this process.
+                ipc::KWaitListSignal(&dead_process->exit_waiters);
                 core::ProcessRelease(dead_process);
             }
             else
@@ -12496,6 +12503,38 @@ bool MutexTryLock(Mutex* m)
         ::duetos::sync::LockdepAfterAcquire(m->class_id);
     }
     return ok;
+}
+
+bool MutexTryLockAll(Mutex* const* mutexes, u32 count)
+{
+    KASSERT(mutexes != nullptr || count == 0, "sched", "MutexTryLockAll null array");
+    Task* caller = CurrentTask();
+    if (caller == nullptr || caller->state == TaskState::Dead)
+    {
+        return false;
+    }
+
+    {
+        sync::SpinLockGuard guard(g_sched_lock);
+        Task* self = Current();
+        for (u32 i = 0; i < count; ++i)
+        {
+            if (mutexes[i]->owner != nullptr)
+            {
+                return false;
+            }
+        }
+        for (u32 i = 0; i < count; ++i)
+        {
+            MutexOwnerInstallLocked(mutexes[i], self);
+        }
+    }
+    for (u32 i = 0; i < count; ++i)
+    {
+        ::duetos::sync::LockdepBeforeAcquire(mutexes[i]->class_id);
+        ::duetos::sync::LockdepAfterAcquire(mutexes[i]->class_id);
+    }
+    return true;
 }
 
 bool MutexLockTimed(Mutex* m, u64 ticks)

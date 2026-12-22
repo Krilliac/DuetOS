@@ -96,6 +96,7 @@ void KEventSet(KEvent* e)
         sched::CondvarSignal(&e->cv);
     }
     sched::MutexUnlock(&e->inner);
+    KWaitListSignal(&e->waiters);
 }
 
 void KEventReset(KEvent* e)
@@ -278,16 +279,6 @@ bool KEventIsSignaled(KEvent* e)
     const bool s = e->signaled;
     sched::MutexUnlock(&e->inner);
     return s;
-}
-
-void KEventClearAutoReset(KEvent* e)
-{
-    sched::MutexLock(&e->inner);
-    if (!e->manual_reset)
-    {
-        e->signaled = false;
-    }
-    sched::MutexUnlock(&e->inner);
 }
 
 void KEventSelfTest()

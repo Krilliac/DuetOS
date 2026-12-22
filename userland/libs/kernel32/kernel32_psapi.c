@@ -327,7 +327,7 @@ __declspec(dllexport) BOOL K32GetPerformanceInfo(void* info, DWORD cb)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"(SYS_SYSTEM_PERFORMANCE_INFO), "D"(info), "S"((unsigned long long)cb)
+                     : "a"(SYS_SYSTEM_PERFORMANCE_INFO), "D"(info), "S"(sizeof(DUET_K32_PERFORMANCE_INFORMATION))
                      : "memory");
     return rv == 0 ? 1 : 0;
 }

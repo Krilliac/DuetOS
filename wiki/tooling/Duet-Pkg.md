@@ -225,7 +225,7 @@ Subcommands today:
 | `selftest` | Runs FIPS 180-4 SHA-256 NIST KATs, streaming-update parity, 64-hex pin verify/tamper rejection, live `/bin/duet-pkg-fixture.toml` verification, and atomic local install to `/tmp/duet-pkg-selftest.toml`. Emits `[duet-pkg-selftest] PASS (sha256 vectors + streaming parity + pin verify + tamper reject + file verify + local install)` on success. Run automatically when spawned with no argv. |
 | `hash <string>` | Prints SHA-256 of an argv string. |
 | `verify <path> <sha256-hex>` | Reads a local file (up to 4 MiB, 3-way overflow probe) and verifies its SHA-256 in constant time against an exact 64-hex pin. |
-| `install <src> <sha256-hex> <dest>` | Verifies `<src>` against `<sha256-hex>` before touching `<dest>`, then writes `<dest>.part` and atomically renames it to `<dest>` (unlinking `.part` on error). |
+| `install <src> <sha256-hex> <dest>` | Verifies `<src>` against `<sha256-hex>` before touching `<dest>`, then writes `<dest>.<pid>.part` and atomically renames it over `<dest>` (unlinking the temp on error). A killed install leaves its temp behind; it does not block later installs. |
 | `version` / `--version` / `-V` | Prints version + tagline. |
 | `help` / `--help` / `-h` | Lists subcommands. |
 

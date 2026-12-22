@@ -1213,6 +1213,27 @@ bool AmdViEnqueueCommand(AmdViIommuInfo& info, const amdvi::AmdViCommand& cmd)
 namespace
 {
 
+// AMD IOMMU spec 48882 section 2.5.1: an overflow stops event logging until
+// EventLogEn goes 0 -> 1. The caller has drained the ring. Process context
+// only (spins on EventLogRun); takes g_ctrl_lock. Returns false, leaving
+// EventOverflow latched for the next poll, while the log still reports
+// running or once the unit was disabled.
+bool RestartEventLog(void* mmio)
+{
+    using namespace amdvi;
+    if (!SpinUntilReg64(mmio, kRegStatus, kStatusEventLogRun, 0ULL))
+        return false;
+    CtrlLockGuard guard(g_ctrl_lock);
+    const u64 ctrl = ReadReg64(mmio, kRegControl);
+    constexpr u64 kLive = kCtrlIommuEn | kCtrlEventLogEn;
+    if ((ctrl & kLive) != kLive)
+        return false;
+    WriteReg64(mmio, kRegControl, ctrl & ~kCtrlEventLogEn);
+    WriteReg64(mmio, kRegStatus, kStatusEventOverflow);
+    WriteReg64(mmio, kRegControl, ctrl);
+    return true;
+}
+
 // `defer_non_fault`: keep the last non-page-fault event for the next
 // AmdViPollEvents to print (only the IRQ drain, which writes no serial).
 u32 DrainEventsImpl(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bool* overflow_out, bool log_serial,
@@ -1230,10 +1251,11 @@ u32 DrainEventsImpl(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bool* ove
     // Acknowledge before reading the tail: an event logged after the tail
     // snapshot sets EventLogInt again (and signals again when EventIntEn is
     // set) instead of being cleared unseen by a write-back after the drain.
-    const u64 clear_bits = status & (kStatusEventOverflow | kStatusEventLogInt);
-    if (clear_bits != 0ULL)
+    // EventOverflow stays latched until RestartEventLog, so a process-context
+    // drain still sees it after the IRQ drained the ring.
+    if ((status & kStatusEventLogInt) != 0ULL)
     {
-        WriteReg64(info.register_mmio, kRegStatus, clear_bits);
+        WriteReg64(info.register_mmio, kRegStatus, kStatusEventLogInt);
     }
 
     u32 head = static_cast<u32>(ReadReg64(info.register_mmio, kRegEventHead) & kRingPtrMask);
@@ -1294,6 +1316,24 @@ u32 DrainEventsImpl(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bool* ove
         WriteReg64(info.register_mmio, kRegEventHead, static_cast<u64>(head));
     }
 
+    // The ring has room again. Not from the IRQ (the only deferring drainer):
+    // the restart spins, and the next AmdViPollEvents does it.
+    if (has_overflow && !defer_non_fault)
+    {
+        const bool restarted = RestartEventLog(info.register_mmio);
+#if !defined(DUETOS_HOST_TEST)
+        if (log_serial)
+        {
+            if (restarted)
+                KLOG_WARN("iommu/amdvi", "event log overflowed; faults were lost, logging restarted");
+            else
+                KLOG_WARN("iommu/amdvi", "event log overflowed and could not restart; retrying next poll");
+        }
+#else
+        (void)restarted;
+#endif
+    }
+
     return drained;
 }
 
@@ -1324,7 +1364,7 @@ u32 DrainUnitSerialized(u32 idx, bool from_irq)
                 AtomicAddU64(&g_events_drained_total, n);
                 StoreLastEvent(last);
             }
-            if (overflow)
+            if (overflow && !from_irq) // the IRQ leaves the bit for the poll
                 AtomicAddU64(&g_event_overflows_total, 1ULL);
         }
         __atomic_store_n(&g_event_drain_busy[idx], false, __ATOMIC_SEQ_CST);

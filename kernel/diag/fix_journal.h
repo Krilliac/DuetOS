@@ -191,6 +191,7 @@ struct FixJournalStats
     u64 dedup_hits;       // intern calls that bumped repeat_count instead of allocating
     u64 trap_deferred;    // trap-context records posted (FixJournalRecordFromTrap*)
     u64 trap_dropped;     // trap records lost: replaced before a drain, or a nested post on one CPU
+    u64 audit_marks;      // records newly marked audited; the KERNEL.FIX sink's dirty check needs it
 };
 
 /// One-time init. Zeroes the ring, resets stats, sets the boot

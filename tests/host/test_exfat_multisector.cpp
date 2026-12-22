@@ -90,9 +90,19 @@ long g_fail_flush_at = -1;
 long g_flushes_seen = 0;
 long g_land_fail_write_at = -1;
 long g_writes_seen = 0;
+// Run I/O tests: read commands issued, a per-command sector limit (a
+// controller with a small transfer limit refuses longer ones; 0 = none) and
+// one LBA that fails every read / write covering it.
+duetos::u64 g_read_calls = 0;
+duetos::u32 g_max_cmd_sectors = 0;
+duetos::u64 g_bad_read_lba = ~0ull;
+duetos::u64 g_bad_write_lba = ~0ull;
 
 void ResetDisks()
 {
+    g_max_cmd_sectors = 0;
+    g_bad_read_lba = ~0ull;
+    g_bad_write_lba = ~0ull;
     for (duetos::u32 i = 0; i < kMaxTestDisks; ++i)
     {
         g_disks[i].bytes.clear();
@@ -167,6 +177,11 @@ i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
     const RamDisk& d = g_disks[handle];
     if (lba > d.sector_count || count > d.sector_count - lba)
         return -1;
+    ++g_read_calls;
+    if (g_max_cmd_sectors != 0 && count > g_max_cmd_sectors)
+        return -1;
+    if (g_bad_read_lba >= lba && g_bad_read_lba - lba < count)
+        return -1;
     const std::size_t off = static_cast<std::size_t>(lba * d.sector_size);
     const std::size_t len = static_cast<std::size_t>(static_cast<u64>(count) * d.sector_size);
     std::memcpy(buf, d.bytes.data() + off, len);
@@ -195,6 +210,10 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
     if (handle == g_vcache_handle && g_write_budget > 0)
         --g_write_budget;
     ++g_write_calls;
+    if (g_max_cmd_sectors != 0 && count > g_max_cmd_sectors)
+        return -1;
+    if (g_bad_write_lba >= lba && g_bad_write_lba - lba < count)
+        return -1;
     if (handle == g_vcache_handle && g_vcache.on)
     {
         g_vcache.sector_bytes = d.sector_size;
@@ -1737,6 +1756,316 @@ void TestUnwrittenTailReadsAsZeros()
     }
 }
 
+// ---------------------------------------------------------------------------
+// Run I/O: file data moves in contiguous runs, not one sector per command
+// ---------------------------------------------------------------------------
+
+u8 PatternByte(u64 pos, u32 salt)
+{
+    return static_cast<u8>((pos * 131u) ^ (pos >> 9) ^ salt);
+}
+
+std::vector<u8> PatternBytes(u64 len, u32 salt)
+{
+    std::vector<u8> out(static_cast<std::size_t>(len));
+    for (u64 i = 0; i < len; ++i)
+        out[static_cast<std::size_t>(i)] = PatternByte(i, salt);
+    return out;
+}
+
+// Point a synthetic file at `chain` (raw FAT links, bitmap untouched) and
+// write its contents straight to the media; the caller remounts afterwards.
+DirEntry PlantRawFile(const ExfatLayout& lay, const std::vector<u32>& chain, const std::vector<u8>& data)
+{
+    const std::size_t cb = static_cast<std::size_t>(lay.bps) * lay.spc;
+    for (std::size_t i = 0; i < chain.size(); ++i)
+    {
+        RawWriteFat(lay, chain[i], i + 1 < chain.size() ? chain[i + 1] : 0xFFFFFFFFu);
+        const std::size_t off = static_cast<std::size_t>(lay.heap_lba + (chain[i] - 2u) * lay.spc) * lay.bps;
+        for (std::size_t b = 0; b < cb && i * cb + b < data.size(); ++b)
+            g_disks[lay.handle].bytes[off + b] = data[i * cb + b];
+    }
+    DirEntry e{};
+    e.attributes = 0x20;
+    e.first_cluster = chain.front();
+    e.size_bytes = data.size();
+    e.valid_data_len = data.size();
+    return e;
+}
+
+void TestContiguousTransfersUseRuns()
+{
+    constexpr u64 kMiB = 1024u * 1024u;
+    ResetDisks();
+    const ExfatLayout lay = BuildExfatDisk(9, 3, 1024); // 4 KiB clusters
+    Volume vol{};
+    REQUIRE(ExfatRemount(lay, &vol));
+    std::vector<u8> data = PatternBytes(kMiB, 1);
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "BIG.BIN", data.data(), data.size()), static_cast<i64>(kMiB));
+    const DirEntry* found = ExfatFindInRoot(&vol, "BIG.BIN");
+    REQUIRE(found != nullptr);
+    DirEntry chained = *found;
+    DirEntry contiguous = chained;
+    contiguous.no_fat_chain = true;
+
+    alignas(8) static u8 out[kMiB];
+    for (const DirEntry* e : {&chained, &contiguous})
+    {
+        std::memset(out, 0, sizeof(out));
+        u64 before = g_read_calls;
+        EXPECT_EQ(ExfatReadAt(&vol, e, 0, out, kMiB), static_cast<i64>(kMiB));
+        const u64 reads = g_read_calls - before;
+        EXPECT_TRUE(std::memcmp(out, data.data(), kMiB) == 0);
+
+        data = PatternBytes(kMiB, 7 + e->no_fat_chain);
+        before = g_read_calls + g_write_calls;
+        EXPECT_EQ(ExfatWriteInPlace(&vol, e, 0, data.data(), kMiB), static_cast<i64>(kMiB));
+        const u64 cmds = g_read_calls + g_write_calls - before;
+        EXPECT_EQ(ExfatReadAt(&vol, e, 0, out, kMiB), static_cast<i64>(kMiB));
+        EXPECT_TRUE(std::memcmp(out, data.data(), kMiB) == 0);
+        std::printf("run-io: no_fat_chain=%d 1 MiB read=%llu cmds, in-place write=%llu cmds\n", e->no_fat_chain ? 1 : 0,
+                    static_cast<unsigned long long>(reads), static_cast<unsigned long long>(cmds));
+        EXPECT_TRUE(reads <= 40u);
+        EXPECT_TRUE(cmds <= 40u);
+    }
+
+    // Sequential 4 KiB reads do not re-walk the chain from the start.
+    const u64 before = g_read_calls;
+    for (u64 off = 0; off < kMiB; off += 4096u)
+        EXPECT_EQ(ExfatReadAt(&vol, &chained, off, out + off, 4096u), 4096);
+    const u64 seq = g_read_calls - before;
+    std::printf("run-io: 256 sequential 4 KiB reads=%llu cmds\n", static_cast<unsigned long long>(seq));
+    EXPECT_TRUE(seq <= 256u + 8u);
+    EXPECT_TRUE(std::memcmp(out, data.data(), kMiB) == 0);
+
+    // The chain position a read left behind must not outlive a chain change:
+    // shrink, let another file take the tail, grow the first one again.
+    REQUIRE(ExfatRemount(lay, &vol));
+    chained = *ExfatFindInRoot(&vol, "BIG.BIN");
+    EXPECT_EQ(ExfatReadAt(&vol, &chained, kMiB - 4096u, out, 4096u), 4096);
+    EXPECT_EQ(ExfatTruncateInRoot(&vol, "BIG.BIN", 8192), 8192);
+    const std::vector<u8> other = PatternBytes(64u * 1024u, 99);
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "OTHER.BIN", other.data(), other.size()), static_cast<i64>(other.size()));
+    const std::vector<u8> tail = PatternBytes(kMiB - 8192u, 55);
+    EXPECT_EQ(ExfatAppendInRoot(&vol, "BIG.BIN", tail.data(), tail.size()), static_cast<i64>(tail.size()));
+    chained = *ExfatFindInRoot(&vol, "BIG.BIN");
+    EXPECT_EQ(ExfatReadAt(&vol, &chained, kMiB - 4096u, out, 4096u), 4096);
+    EXPECT_TRUE(std::memcmp(out, tail.data() + tail.size() - 4096u, 4096u) == 0);
+    EXPECT_EQ(ExfatReadAt(&vol, ExfatFindInRoot(&vol, "OTHER.BIN"), 0, out, other.size()),
+              static_cast<i64>(other.size()));
+    EXPECT_TRUE(std::memcmp(out, other.data(), other.size()) == 0);
+}
+
+// Byte-exact against a plain model for every sector size, over a chain that
+// mixes runs, single clusters and backward jumps, at unaligned offsets,
+// lengths and buffer addresses.
+void TestRunTransfersAreByteExact()
+{
+    for (const u32 bps_shift : {9u, 12u})
+    {
+        for (const u32 cmd_limit : {0u, 8u, 1u})
+        {
+            ResetDisks();
+            const ExfatLayout lay = BuildExfatDisk(bps_shift, 1, 256);
+            const u32 cb = lay.bps * lay.spc;
+            std::vector<u32> chain;
+            for (u32 c = 40; c < 60; ++c)
+                chain.push_back(c);
+            for (u32 c = 30; c > 24; --c)
+                chain.push_back(c);
+            for (u32 c = 100; c < 180; ++c)
+                chain.push_back(c);
+            chain.push_back(10);
+            std::vector<u8> model = PatternBytes(static_cast<u64>(chain.size()) * cb - 77u, 3);
+            const DirEntry e = PlantRawFile(lay, chain, model);
+            Volume vol{};
+            REQUIRE(ExfatRemount(lay, &vol));
+            g_max_cmd_sectors = cmd_limit;
+
+            const u64 size = model.size();
+            std::vector<u8> buf(static_cast<std::size_t>(size) + 64u);
+            u64 rng = 0x9E3779B97F4A7C15ull + bps_shift;
+            auto next = [&rng](u64 bound)
+            {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                return rng % bound;
+            };
+            for (u32 iter = 0; iter < 400u; ++iter)
+            {
+                const u64 off = next(4) == 0 ? next(size / lay.bps) * lay.bps : next(size);
+                u64 len = 1u + (next(3) == 0 ? next(size) : next(3u * cb));
+                const std::size_t skew = static_cast<std::size_t>(next(9));
+                u8* p = buf.data() + skew;
+                if (iter % 2u == 0u)
+                {
+                    std::memset(buf.data(), 0xEE, buf.size());
+                    const u64 want = len < size - off ? len : size - off; // clamped at EOF
+                    REQUIRE(ExfatReadAt(&vol, &e, off, p, want) == static_cast<i64>(want));
+                    REQUIRE(std::memcmp(p, model.data() + off, static_cast<std::size_t>(want)) == 0);
+                    REQUIRE(p[want] == 0xEE); // nothing past the request
+                    REQUIRE(skew == 0 || p[-1] == 0xEE);
+                }
+                else
+                {
+                    if (len > size - off)
+                        len = size - off;
+                    for (u64 i = 0; i < len; ++i)
+                        p[i] = PatternByte(off + i, iter);
+                    REQUIRE(ExfatWriteInPlace(&vol, &e, off, p, len) == static_cast<i64>(len));
+                    std::memcpy(model.data() + off, p, static_cast<std::size_t>(len));
+                }
+            }
+            // EOF: a read past the end is clamped, one at the end is empty, a
+            // write past it is refused.
+            EXPECT_EQ(ExfatReadAt(&vol, &e, size - 5u, buf.data(), 50u), 5);
+            EXPECT_EQ(ExfatReadAt(&vol, &e, size, buf.data(), 1u), 0);
+            EXPECT_EQ(ExfatWriteInPlace(&vol, &e, size - 5u, buf.data(), 6u), -1);
+            // The media holds exactly the model, and the slack after EOF is
+            // untouched (zero).
+            for (std::size_t i = 0; i < chain.size(); ++i)
+            {
+                const std::size_t at = static_cast<std::size_t>(lay.heap_lba + (chain[i] - 2u) * lay.spc) * lay.bps;
+                for (u32 b = 0; b < cb; ++b)
+                {
+                    const std::size_t pos = i * cb + b;
+                    REQUIRE(g_disks[lay.handle].bytes[at + b] == (pos < model.size() ? model[pos] : 0u));
+                }
+            }
+        }
+    }
+}
+
+// Error semantics: a bad sector fails the call; a write leaves everything
+// before that sector written and everything from it on untouched. A chain
+// shorter than the size fails the read instead of looking like EOF.
+void TestRunTransferErrors()
+{
+    ResetDisks();
+    const ExfatLayout lay = BuildExfatDisk(9, 3, 256);
+    std::vector<u32> chain;
+    for (u32 c = 20; c < 60; ++c)
+        chain.push_back(c);
+    const std::vector<u8> old_data = PatternBytes(static_cast<u64>(chain.size()) * 4096u, 3);
+    DirEntry e = PlantRawFile(lay, chain, old_data);
+    Volume vol{};
+    REQUIRE(ExfatRemount(lay, &vol));
+    std::vector<u8> buf(old_data.size() + 4096u);
+
+    const u64 base_lba = lay.heap_lba + (20u - 2u) * lay.spc;
+    g_bad_read_lba = base_lba + 133u;
+    EXPECT_EQ(ExfatReadAt(&vol, &e, 0, buf.data(), old_data.size()), -1);
+    EXPECT_EQ(ExfatReadAt(&vol, &e, 0, buf.data(), 133u * 512u), 133 * 512);
+    EXPECT_EQ(ExfatReadAt(&vol, &e, 134u * 512u, buf.data(), 512u), 512);
+    g_bad_read_lba = ~0ull;
+
+    g_bad_write_lba = base_lba + 133u;
+    const std::vector<u8> new_data = PatternBytes(old_data.size(), 200);
+    EXPECT_EQ(ExfatWriteInPlace(&vol, &e, 0, new_data.data(), new_data.size()), -1);
+    g_bad_write_lba = ~0ull;
+    REQUIRE(ExfatReadAt(&vol, &e, 0, buf.data(), old_data.size()) == static_cast<i64>(old_data.size()));
+    EXPECT_TRUE(std::memcmp(buf.data(), new_data.data(), 133u * 512u) == 0);
+    EXPECT_TRUE(std::memcmp(buf.data() + 133u * 512u, old_data.data() + 133u * 512u, old_data.size() - 133u * 512u) ==
+                0);
+
+    e.size_bytes = old_data.size() + 4096u; // one cluster more than the chain holds
+    e.valid_data_len = e.size_bytes;        // and written, so not a tail of zeros
+    EXPECT_EQ(ExfatReadAt(&vol, &e, 0, buf.data(), e.size_bytes), -1);
+    EXPECT_EQ(ExfatReadAt(&vol, &e, 4096u, buf.data(), 4096u), 4096);
+    // A contiguous stream may not run off the end of the volume.
+    e.no_fat_chain = true;
+    e.first_cluster = 255u; // clusters 255..257 exist, the size needs more
+    EXPECT_EQ(ExfatReadAt(&vol, &e, 0, buf.data(), 5u * 4096u), -1);
+}
+
+// DP-17 on the run path: a read that crosses ValidDataLength takes the written
+// part in runs and never touches the disk past it; an append zeroes the old
+// unwritten tail in runs too, over a chain that jumps, on a controller with any
+// transfer limit.
+void TestUnwrittenTailOnRunPath()
+{
+    constexpr u32 kSize = 1024u * 1024u;
+    for (const u32 bps_shift : {9u, 12u})
+    {
+        ResetDisks();
+        const ExfatLayout lay = BuildExfatDisk(bps_shift, 12u - bps_shift, 1024); // 4 KiB clusters
+        std::vector<u32> chain;
+        for (u32 c = 20; c < 20u + kSize / 4096u; ++c)
+            chain.push_back(c);
+        const std::vector<u8> stale = PatternBytes(kSize, 11);
+        DirEntry chained = PlantRawFile(lay, chain, stale);
+        const u32 valid = 40u * 4096u + 100u;
+        chained.valid_data_len = valid;
+        DirEntry contiguous = chained;
+        contiguous.no_fat_chain = true;
+        Volume vol{};
+        REQUIRE(ExfatRemount(lay, &vol));
+        std::vector<u8> want(stale.begin(), stale.begin() + valid);
+        want.resize(kSize, 0);
+
+        std::vector<u8> out(kSize + 8u);
+        // The first sector that holds no written byte must not be read.
+        g_bad_read_lba = lay.heap_lba + (20u - 2u) * lay.spc + valid / lay.bps + 1u;
+        for (const DirEntry* e : {&chained, &contiguous})
+        {
+            for (const std::size_t skew : {0u, 1u})
+            {
+                std::memset(out.data(), 0xEE, out.size());
+                const u64 before = g_read_calls;
+                EXPECT_EQ(ExfatReadAt(&vol, e, 0, out.data() + skew, kSize), static_cast<i64>(kSize));
+                if (skew == 0)
+                    EXPECT_TRUE(g_read_calls - before <= 8u); // 3 data runs, the partial sector, the FAT
+                EXPECT_TRUE(std::memcmp(out.data() + skew, want.data(), kSize) == 0);
+                EXPECT_EQ(static_cast<u32>(out[kSize + skew]), 0xEEu);
+            }
+            const u64 before = g_read_calls;
+            EXPECT_EQ(ExfatReadAt(&vol, e, valid, out.data(), kSize), static_cast<i64>(kSize - valid));
+            EXPECT_EQ(g_read_calls, before);
+        }
+        g_bad_read_lba = ~0ull;
+
+        for (const u32 cmd_limit : {0u, 1u})
+        {
+            // Two files grown in turns: A.BIN's chain jumps every 64 KiB.
+            ResetDisks();
+            const ExfatLayout mix = BuildExfatDisk(bps_shift, 12u - bps_shift, 1024);
+            REQUIRE(ExfatRemount(mix, &vol));
+            constexpr u32 kPiece = 64u * 1024u;
+            // The last cluster keeps some room: the short tail fits without an
+            // allocation (which needs 4 KiB commands), the long one does not.
+            constexpr u32 kOld = kSize - 3000u;
+            REQUIRE(ExfatCreateInRoot(&vol, "A.BIN", stale.data(), kPiece) == static_cast<i64>(kPiece));
+            REQUIRE(ExfatCreateInRoot(&vol, "B.BIN", stale.data(), kPiece) == static_cast<i64>(kPiece));
+            for (u32 at = kPiece; at < kSize; at += kPiece)
+            {
+                const u32 n = kOld - at < kPiece ? kOld - at : kPiece;
+                REQUIRE(ExfatAppendInRoot(&vol, "A.BIN", stale.data() + at, n) == static_cast<i64>(n));
+                REQUIRE(ExfatAppendInRoot(&vol, "B.BIN", stale.data() + at, n) == static_cast<i64>(n));
+            }
+            REQUIRE(RawSetValidDataLength(mix, valid));
+            REQUIRE(ExfatRemount(mix, &vol));
+            g_max_cmd_sectors = cmd_limit;
+            const std::vector<u8> tail = PatternBytes(cmd_limit == 0 ? 5000 : 2000, 77);
+            const u64 before = g_write_calls;
+            EXPECT_EQ(ExfatAppendInRoot(&vol, "A.BIN", tail.data(), tail.size()), static_cast<i64>(tail.size()));
+            if (cmd_limit == 0)
+                EXPECT_TRUE(g_write_calls - before <= (kSize - valid) / 4096u + 32u);
+            g_max_cmd_sectors = 0;
+            REQUIRE(ExfatRemount(mix, &vol));
+            const std::string a = ExfatReadAll(&vol, "A.BIN");
+            REQUIRE(a.size() == kOld + tail.size());
+            EXPECT_TRUE(std::memcmp(a.data(), want.data(), kOld) == 0);
+            EXPECT_TRUE(std::memcmp(a.data() + kOld, tail.data(), tail.size()) == 0);
+            const std::string b = ExfatReadAll(&vol, "B.BIN");
+            EXPECT_TRUE(b.size() == kOld && std::memcmp(b.data(), stale.data(), kOld) == 0);
+            std::string why;
+            EXPECT_TRUE(ExfatFsck(mix, &why));
+            EXPECT_EQ(why, std::string());
+        }
+    }
+}
+
 int main()
 {
     TestPureSlotAndChecksumHelpers();
@@ -1753,5 +2082,9 @@ int main()
     TestLandedFailedPublishLeaks(/*mkdir=*/true);
     TestNoFlushDeviceProceeds();
     TestUnwrittenTailReadsAsZeros();
+    TestContiguousTransfersUseRuns();
+    TestRunTransfersAreByteExact();
+    TestRunTransferErrors();
+    TestUnwrittenTailOnRunPath();
     return ::duetos_host_test::finish_main("exfat_multisector");
 }

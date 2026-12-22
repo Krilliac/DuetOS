@@ -241,6 +241,8 @@
 #include "generated_paths2_smoke_pe.h"
 #include "generated_reg2_smoke_pe.h"
 #include "generated_thread3_smoke_pe.h"
+#include "generated_wait_smoke_pe.h"
+#include "generated_pe32_wait_pe.h"
 #include "generated_console3_smoke_pe.h"
 #include "generated_console4_smoke_pe.h"
 #include "generated_disp_smoke_pe.h"
@@ -2302,8 +2304,8 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     // PE32 (i386) recognition trio — always on, including under
     // emulator: tiny images, microseconds of CPU, and CI catches any
     // regression in the Layer 1..3 PE32 recognition path.
-    //   pe32_smoke — loader rejects with Pe32ExecutionNotReady by
-    //                design (no verdict line; counts as skipped).
+    //   pe32_smoke - registry / environment / COM / WoW64 checks; prints
+    //                [pe32] lines but no verdict line (counts as skipped).
     //   pe32_rich  — one import per preloaded i386 DLL; runs for real.
     //   pe32_miss  — deliberately exits 0xDEAD0042 through an
     //                unresolved-import thunk (no verdict line).
@@ -2477,6 +2479,8 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     PE_COMPAT("ring3-advapi-smoke", kBinAdvapiSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-heap3-smoke", kBinHeap3SmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-thread3-smoke", kBinThread3SmokeBytes, BareMetal, true),
+    PE_COMPAT("ring3-wait-smoke", kBinWaitSmokeBytes, BareMetal, true),
+    PE_COMPAT("ring3-pe32-wait", kBinPe32WaitBytes, BareMetal, true),
     PE_COMPAT("ring3-wstr-smoke", kBinWstrSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-intl-smoke", kBinIntlSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-disp-smoke", kBinDispSmokeBytes, BareMetal, true),
@@ -3443,6 +3447,12 @@ void StartRing3SmokeTask()
             SpawnPeFile("ring3-thread3-smoke", fs::generated::kBinThread3SmokeBytes,
                         fs::generated::kBinThread3SmokeBytes_len, CapSetTrusted(), fs::RamfsTrustedRoot(),
                         mm::kFrameBudgetTrusted, kTickBudgetTrusted);
+            // WaitForMultipleObjects contract, 64-bit and 32-bit builds of
+            // the same checks.
+            SpawnPeFile("ring3-wait-smoke", fs::generated::kBinWaitSmokeBytes, fs::generated::kBinWaitSmokeBytes_len,
+                        CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
+            SpawnPeFile("ring3-pe32-wait", fs::generated::kBinPe32WaitBytes, fs::generated::kBinPe32WaitBytes_len,
+                        CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
         }
         // Syscall-stress PE: coverage — OutputDebugStringA,
         // ExitThread, GetProcessTimes/GetThreadTimes/GetSystemTimes,
@@ -3533,6 +3543,15 @@ void StartRing3SmokeTask()
             const bool gate_on = PeCompatRowEnabled(entry.gate, disk_sourced, run_ctx);
             if (!gate_on || (!disk_sourced && entry.len == 0))
             {
+                if (gate_on)
+                {
+                    // Structural sentinel: profile-boot-smoke.sh skips a
+                    // fixture's signatures only when this kernel says so.
+                    arch::SerialLineGuard guard;
+                    arch::SerialWrite("[pe-compat-smoke] not built: ");
+                    arch::SerialWrite(entry.label);
+                    arch::SerialWrite("\n");
+                }
                 __atomic_store_n(&g_pe_compat_state[i], static_cast<u8>(PeCompatState::Skipped), __ATOMIC_RELEASE);
                 continue;
             }

@@ -223,9 +223,6 @@ namespace
 
 namespace duetos::arch
 {
-void SerialWrite(const char*) {}
-void SerialWriteHex(u64) {}
-
 namespace
 {
 struct SerialLockScope
@@ -269,6 +266,15 @@ void WriteBytesRaw(const char* data, u64 len)
 
 #include "iow_serial_write_n.inc"
 #include "iow_serial_write_from_task.inc"
+
+// One hold for the whole string, like the real one.
+void SerialWrite(const char* text)
+{
+    const SerialLockScope s = EnterSerialCritical();
+    g_holds.back().append(text);
+    LeaveSerialCritical(s);
+}
+void SerialWriteHex(u64) {}
 } // namespace duetos::arch
 
 // ---- syscall.cpp SYS_WRITE handler ------------------------------------------
@@ -306,6 +312,21 @@ const char* CapName(Cap)
 namespace
 {
 #include "iow_sys_write.inc"
+
+// The output part of SYS_DEBUG_PRINT and SYS_DEBUG_PRINTW, after the copy-in.
+constexpr u64 kSyscallDebugPrintMax = 256;
+struct DebugPrintFrame
+{
+    u64 rax;
+};
+void DebugPrintOutput(DebugPrintFrame* frame, const char* kbuf)
+{
+#include "iow_debug_print.inc"
+}
+void DebugPrintWOutput(DebugPrintFrame* frame, const char* abuf, u64 n)
+{
+#include "iow_debug_printw.inc"
+}
 } // namespace
 } // namespace duetos::core
 
@@ -378,6 +399,32 @@ void TestSysWriteOpensInterruptWindows()
     g_if = true;
     EXPECT_EQ(arch::g_holds.size(), 16u);
     EXPECT_EQ(arch::g_gaps_if_off, 0);
+}
+
+// OutputDebugString text is program bytes too: 256 newlines are 512 on the wire.
+void TestDebugPrintIsSliced()
+{
+    const std::string newlines(core::kSyscallDebugPrintMax, '\n');
+    for (const bool wide : {false, true})
+    {
+        arch::g_holds.clear();
+        g_if = false;
+        core::DebugPrintFrame frame{1};
+        if (wide)
+            core::DebugPrintWOutput(&frame, newlines.c_str(), newlines.size());
+        else
+            core::DebugPrintOutput(&frame, newlines.c_str());
+        EXPECT_FALSE(g_if);
+        g_if = true;
+        EXPECT_EQ(frame.rax, 0u);
+        std::string all;
+        for (const std::string& h : arch::g_holds)
+        {
+            EXPECT_TRUE(WireBytes(h) <= kMaxHold);
+            all += h;
+        }
+        EXPECT_TRUE(all == (wide ? "[odbgw] " : "[odbg] ") + newlines);
+    }
 }
 
 // The window must stay shut wherever an interrupt could do harm.
@@ -548,6 +595,7 @@ int main()
     TestSerialHoldsAreBounded();
     TestWindowStaysShutWhenUnsafe();
     TestSysWriteOpensInterruptWindows();
+    TestDebugPrintIsSliced();
     TestRamVolGrowsOutsideTheLock();
     TestRamVolOpensInterruptWindows();
     return ::duetos_host_test::finish_main("irq_off_windows");

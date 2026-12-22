@@ -8,6 +8,7 @@
 #include "cpu/percpu.h"
 #include "debug/probes.h"
 #include "drivers/gpu/intel_gpu.h"
+#include "drivers/video/aa_stroke.h"
 #include "drivers/video/backdrop_blur.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/font8x8.h"
@@ -36,11 +37,23 @@ constinit bool g_init_called = false;
 constinit FramebufferInfo g_info{};
 constinit FramebufferColorLayout g_color_layout = FramebufferDefaultBgrxLayout();
 constinit bool g_wc_enabled = false;
-// Multiboot2 info physical address captured by the first call to
-// FramebufferInit. Re-used by FramebufferReinit so a driver fault-
-// domain restart can find the framebuffer tag again without
-// thread-ing the address through every call site.
-constinit uptr g_saved_mb_info = 0;
+// The boot surface as the Multiboot2 tag described it, copied when the
+// first FramebufferInit binds it. FramebufferReinit binds from this copy
+// and never reads the Multiboot2 info again: that block is reachable only
+// through the low identity map, which SMP bring-up locks down
+// (arch::LockDownBootLowIdentityMap). Re-reading it from a runtime
+// "framebuffer" domain restart page-faulted the kernel in FramebufferInit.
+struct BootSurface
+{
+    bool valid;
+    u64 phys;
+    u32 width;
+    u32 height;
+    u32 pitch;
+    u8 bpp;
+    FramebufferColorLayout layout;
+};
+constinit BootSurface g_boot_surface = {false, 0, 0, 0, 0, 0, FramebufferDefaultBgrxLayout()};
 // Forward decl — the storage lives further down the TU next to the
 // hook accessor pair, but FramebufferTeardown needs to clear it.
 extern FramebufferPresentFn g_present_hook;
@@ -354,10 +367,6 @@ void FramebufferInit(uptr multiboot_info_phys)
         return; // idempotent
     }
     g_init_called = true;
-    // Stash for FramebufferReinit. Done before any early-return so
-    // a re-init after teardown still has the multiboot pointer
-    // even if the first call ended up disabled (no tag, etc.).
-    g_saved_mb_info = multiboot_info_phys;
 
     if (multiboot_info_phys == 0)
     {
@@ -438,6 +447,7 @@ void FramebufferInit(uptr multiboot_info_phys)
     g_color_layout = layout;
     g_wc_enabled = false;
     g_available = true;
+    g_boot_surface = BootSurface{true, tag->addr, tag->width, tag->height, tag->pitch, tag->bpp, layout};
 
     SerialWrite("[video/fb] online phys=");
     SerialWriteHex(tag->addr);
@@ -548,13 +558,35 @@ void FramebufferDropComposeBuffers()
 
 void FramebufferReinit()
 {
-    // Driver fault-domain init lambdas take no args, so the saved
-    // multiboot info phys (captured on the first FramebufferInit)
-    // gets threaded through here. If the first init never ran
-    // (boot took a path that disabled the framebuffer entirely),
-    // g_saved_mb_info stays 0 and FramebufferInit handles that
-    // case the same way it does at boot — log + leave disabled.
-    FramebufferInit(g_saved_mb_info);
+    // Driver fault-domain init hooks take no arguments, and by the time one
+    // runs the Multiboot2 info may be unreadable (see g_boot_surface), so
+    // the surface comes back from the copy the first FramebufferInit took.
+    if (g_init_called)
+    {
+        return; // idempotent, like FramebufferInit
+    }
+    g_init_called = true;
+    if (!g_boot_surface.valid)
+    {
+        // Boot found no usable framebuffer; a restart cannot conjure one.
+        SerialWrite("[video/fb] reinit: no boot surface recorded -- staying on serial\n");
+        return;
+    }
+    // Shared arena window: this gets the boot mapping back, no new arena.
+    if (!FramebufferRebind(g_boot_surface.phys, g_boot_surface.width, g_boot_surface.height, g_boot_surface.pitch,
+                           g_boot_surface.bpp))
+    {
+        return;
+    }
+    g_color_layout = g_boot_surface.layout;
+    if (core::BootIsSafeMode())
+    {
+        SerialWrite("[video/fb] hw-safe=1 active — keeping framebuffer UC (skipping PAT WC)\n");
+    }
+    else
+    {
+        (void)FramebufferEnableWriteCombining();
+    }
 }
 
 bool FramebufferAvailable()
@@ -2224,9 +2256,9 @@ void FramebufferBlendRoundRect(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 argb)
     }
 }
 
-// Safety cap on the per-line iteration count so a malicious caller
-// passing absurd endpoints can't spin the compositor. 8K covers any
-// plausible diagonal at 4K resolution; anything larger is a bug.
+// Cap on one axis-aligned run of FramebufferDrawLine (the run is already
+// clipped to the surface; 8K covers a 4K-wide row). Sloped lines go through
+// AaStrokeLine, which walks only the visible part.
 constexpr u32 kFbMaxLinePixels = 8192;
 
 void FramebufferDrawLine(i32 x0, i32 y0, i32 x1, i32 y1, u32 rgb)
@@ -2297,62 +2329,14 @@ void FramebufferDrawLine(i32 x0, i32 y0, i32 x1, i32 y1, u32 rgb)
         return;
     }
 
-    // Integer Q16.16 Xiaolin Wu anti-aliased line (zero FPU, exact area
-    // conservation a0 + a1 == 255 at every step along the major axis).
-    const i64 adx = (x1 >= x0) ? (static_cast<i64>(x1) - x0) : (static_cast<i64>(x0) - x1);
-    const i64 ady = (y1 >= y0) ? (static_cast<i64>(y1) - y0) : (static_cast<i64>(y0) - y1);
-    const bool steep = ady > adx;
-    i64 ax0 = steep ? y0 : x0;
-    i64 ay0 = steep ? x0 : y0;
-    i64 ax1 = steep ? y1 : x1;
-    i64 ay1 = steep ? x1 : y1;
-    if (ax0 > ax1)
-    {
-        const i64 tx = ax0;
-        const i64 ty = ay0;
-        ax0 = ax1;
-        ay0 = ay1;
-        ax1 = tx;
-        ay1 = ty;
-    }
-    const i64 major = ax1 - ax0;
-    if (major <= 0)
-    {
-        return;
-    }
-    const i64 grad_q16 = ((ay1 - ay0) * 65536LL) / major;
-    i64 minor_q16 = ay0 * 65536LL;
-
-    auto plot_aa = [&](i64 px, i64 py, u8 alpha)
-    {
-        if (alpha == 0U || px < 0 || py < 0 || px >= sw || py >= sh)
-        {
-            return;
-        }
-        FramebufferBlendPixel(static_cast<u32>(px), static_cast<u32>(py), (static_cast<u32>(alpha) << 24) | rgb24);
-    };
-
-    const i64 max_steps =
-        (major < static_cast<i64>(kFbMaxLinePixels)) ? major : static_cast<i64>(kFbMaxLinePixels - 1U);
-    for (i64 step = 0; step <= max_steps; ++step)
-    {
-        const i64 maj = ax0 + step;
-        const i64 min_i = minor_q16 >> 16;
-        const u8 frac = static_cast<u8>((minor_q16 >> 8) & 0xFFLL);
-        const u8 a0 = static_cast<u8>(255U - frac);
-        const u8 a1 = frac;
-        if (steep)
-        {
-            plot_aa(min_i, maj, a0);
-            plot_aa(min_i + 1, maj, a1);
-        }
-        else
-        {
-            plot_aa(maj, min_i, a0);
-            plot_aa(maj, min_i + 1, a1);
-        }
-        minor_q16 += grad_q16;
-    }
+    // Any other slope: a one-pixel anti-aliased stroke. Coverage comes from
+    // each pixel's distance to the segment, so an exact diagonal gets the
+    // same soft fringe as every other angle. (A Wu line has no fractional
+    // part to work with at 45 degrees and draws a hard staircase there:
+    // the window close X, the chevrons, the top-strip diamond.)
+    const auto blend = [rgb24](i32 px, i32 py, u8 cov)
+    { FramebufferBlendPixel(static_cast<u32>(px), static_cast<u32>(py), (static_cast<u32>(cov) << 24) | rgb24); };
+    AaStrokeLine(x0, y0, x1, y1, 1U, sw, sh, blend);
 }
 
 void FramebufferDrawCircle(i32 cx, i32 cy, u32 radius, u32 rgb)
@@ -2647,301 +2631,32 @@ void FramebufferPunchCorners(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 punch_r
     }
 }
 
-namespace
-{
-
-// Q16.16 sin values for [0°, 90°]. Generated offline from
-// `sin(d * π / 180) * 65536`, rounded to nearest. 91 entries
-// is enough for full-circle work via quadrant mirroring.
-constexpr i32 kSinDegQ16[91] = {
-    0,     1144,  2287,  3430,  4572,  5712,  6850,  7987,  9121,  10252, 11380, 12505, 13626, 14742, 15855, 16962,
-    18064, 19161, 20252, 21336, 22415, 23486, 24550, 25607, 26656, 27697, 28729, 29753, 30767, 31772, 32768, 33754,
-    34729, 35693, 36647, 37590, 38521, 39441, 40348, 41243, 42126, 42995, 43852, 44695, 45525, 46341, 47143, 47930,
-    48703, 49461, 50203, 50931, 51643, 52339, 53020, 53684, 54332, 54963, 55578, 56175, 56756, 57319, 57865, 58393,
-    58903, 59396, 59870, 60326, 60764, 61183, 61584, 61966, 62328, 62672, 62997, 63303, 63589, 63856, 64104, 64332,
-    64540, 64729, 64898, 65048, 65177, 65287, 65376, 65446, 65496, 65526, 65536,
-};
-
-// Reduce `deg` to the canonical range [0, 360).
-i32 NormalizeDeg(i32 deg)
-{
-    deg %= 360;
-    if (deg < 0)
-        deg += 360;
-    return deg;
-}
-
-// Q16.16 sin / cos via quadrant mirroring of the [0, 90°] table.
-// Inputs are integer degrees; results are i32 in Q16.16.
-i32 SinDegQ16(i32 deg)
-{
-    deg = NormalizeDeg(deg);
-    if (deg <= 90)
-        return kSinDegQ16[deg];
-    if (deg <= 180)
-        return kSinDegQ16[180 - deg];
-    if (deg <= 270)
-        return -kSinDegQ16[deg - 180];
-    return -kSinDegQ16[360 - deg];
-}
-
-i32 CosDegQ16(i32 deg)
-{
-    return SinDegQ16(deg + 90);
-}
-
-} // namespace
-
-// Fractional-degree sin/cos using linear interpolation of the existing
-// Q16.16 integer table. Input is any double in degrees; output is a
-// double in [-1, +1]. Error vs true sin/cos < 0.5 LSB of the table
-// (< 0.0015 rad), well below any visible arc-rotation artefact at the
-// ±5° sweep range PaintDuetArcs uses.
-//
-// File-scope static — not in the anonymous namespace so
-// FramebufferStrokeArcFloat (a public function) can call it without an
-// internal-linkage violation. Does not pull in any math library header.
-static double SinDegF(double deg)
-{
-    // Reduce to [0, 360).
-    while (deg < 0.0)
-        deg += 360.0;
-    while (deg >= 360.0)
-        deg -= 360.0;
-    // Lerp between the two nearest integer-degree entries.
-    const i32 d0 = static_cast<i32>(deg);
-    const i32 d1 = (d0 + 1) % 360;
-    const double frac = deg - static_cast<double>(d0);
-    const double s0 = static_cast<double>(SinDegQ16(d0)) / 65536.0;
-    const double s1 = static_cast<double>(SinDegQ16(d1)) / 65536.0;
-    return s0 + frac * (s1 - s0);
-}
-
-static double CosDegF(double deg)
-{
-    return SinDegF(deg + 90.0);
-}
-
 void FramebufferStrokeArc(i32 cx, i32 cy, i32 radius, i32 start_deg, i32 sweep_deg, u32 thickness, u32 rgb)
 {
     if (!g_available || radius <= 0 || thickness == 0U)
     {
         return;
     }
-    const u32 max_dim = (g_info.width > g_info.height) ? g_info.width : g_info.height;
-    if (static_cast<u32>(radius) > max_dim)
-    {
-        radius = static_cast<i32>(max_dim);
-    }
-    if (thickness > 64U)
-    {
-        thickness = 64U;
-    }
     const u32 rgb24 = rgb & 0x00FFFFFFU;
-
-    // Normalize sweep to a positive clockwise interval [a0, a0 + sweep].
-    i32 a0 = start_deg;
-    i32 sweep = sweep_deg;
-    if (sweep < 0)
-    {
-        a0 += sweep;
-        sweep = -sweep;
-    }
-    if (sweep == 0)
-    {
-        return;
-    }
-    const bool full_circle = (sweep >= 360);
-    const i32 u0x = full_circle ? 0 : CosDegQ16(a0);
-    const i32 u0y = full_circle ? 0 : SinDegQ16(a0);
-    const i32 u1x = full_circle ? 0 : CosDegQ16(a0 + sweep);
-    const i32 u1y = full_circle ? 0 : SinDegQ16(a0 + sweep);
-
-    // Integer SDF ring coverage + anti-aliased angular end caps (zero FPU).
-    const u32 half_t_q8 = thickness << 7;
-    const u32 r_mid_q8 = (static_cast<u32>(radius) << 8) + (((thickness & 1U) == 0U) ? 128U : 0U);
-    const u32 outer_q8 = r_mid_q8 + half_t_q8 + 128U;
-    const u32 inner_q8 = (r_mid_q8 > half_t_q8 + 128U) ? (r_mid_q8 - half_t_q8 - 128U) : 0U;
-    const i32 outer_px = static_cast<i32>((outer_q8 + 255U) >> 8);
-    const u64 outer_px_sq = static_cast<u64>(outer_px) * static_cast<u64>(outer_px);
-    const u64 inner_px = static_cast<u64>(inner_q8 >> 8);
-    const u64 inner_px_sq = inner_px * inner_px;
-
-    const i32 sw = static_cast<i32>(g_info.width);
-    const i32 sh = static_cast<i32>(g_info.height);
-    i32 x0 = cx - outer_px;
-    i32 y0 = cy - outer_px;
-    i32 x1 = cx + outer_px;
-    i32 y1 = cy + outer_px;
-    if (x0 < 0)
-    {
-        x0 = 0;
-    }
-    if (y0 < 0)
-    {
-        y0 = 0;
-    }
-    if (x1 >= sw)
-    {
-        x1 = sw - 1;
-    }
-    if (y1 >= sh)
-    {
-        y1 = sh - 1;
-    }
-    if (x0 > x1 || y0 > y1)
-    {
-        return;
-    }
-
-    for (i32 py = y0; py <= y1; ++py)
-    {
-        const i64 dy = static_cast<i64>(py - cy);
-        const u64 dy_sq = static_cast<u64>(dy * dy);
-        for (i32 px = x0; px <= x1; ++px)
-        {
-            const i64 dx = static_cast<i64>(px - cx);
-            const u64 d2 = static_cast<u64>(dx * dx) + dy_sq;
-            if (d2 > outer_px_sq || (inner_px > 0ULL && d2 < inner_px_sq))
-            {
-                continue;
-            }
-            const u32 d_q8 = AaIsqrtU64(d2 << 16);
-            const u32 dist_from_mid = (d_q8 >= r_mid_q8) ? (d_q8 - r_mid_q8) : (r_mid_q8 - d_q8);
-            const u32 band_outer = half_t_q8 + 128U;
-            if (dist_from_mid >= band_outer)
-            {
-                continue;
-            }
-            u32 cov = 255U;
-            if (dist_from_mid + 128U > half_t_q8)
-            {
-                cov = ((band_outer - dist_from_mid) * 255U + 128U) >> 8;
-                if (cov > 255U)
-                {
-                    cov = 255U;
-                }
-            }
-            if (cov == 0U)
-            {
-                continue;
-            }
-            if (!full_circle)
-            {
-                // Signed Q8 perpendicular distance inside start & end sector rays.
-                const i64 cap0_q8 = (static_cast<i64>(u0x) * dy - static_cast<i64>(u0y) * dx) >> 8;
-                const i64 cap1_q8 = (static_cast<i64>(u1y) * dx - static_cast<i64>(u1x) * dy) >> 8;
-                const i64 cap_q8 = (sweep <= 180) ? ((cap0_q8 < cap1_q8) ? cap0_q8 : cap1_q8)
-                                                  : ((cap0_q8 > cap1_q8) ? cap0_q8 : cap1_q8);
-                if (cap_q8 <= -128)
-                {
-                    continue;
-                }
-                if (cap_q8 < 128)
-                {
-                    const u32 cap_cov = static_cast<u32>(((cap_q8 + 128) * 255 + 128) >> 8);
-                    cov = (cov * cap_cov + 127U) / 255U;
-                    if (cov == 0U)
-                    {
-                        continue;
-                    }
-                }
-            }
-            FramebufferBlendPixel(static_cast<u32>(px), static_cast<u32>(py), (cov << 24) | rgb24);
-        }
-    }
-}
-
-void FramebufferStrokeArcFloat(i32 cx, i32 cy, i32 radius, double start_deg, double sweep_deg, u32 thickness, u32 rgb)
-{
-    if (!g_available || radius <= 0 || thickness == 0)
-        return;
-    // Step size: ~1 pixel of arc length at this radius.
-    // `step = 180 / (π * r)` degrees ≈ `57.3 / r`. Clamped to [0.1°, 1.0°]
-    // so tiny radii don't explode the loop and huge radii stay gapless.
-    double step = 57.3 / static_cast<double>(radius);
-    if (step > 1.0)
-        step = 1.0;
-    if (step < 0.1)
-        step = 0.1;
-
-    // Walk the sweep in fractional-degree steps. A negative sweep
-    // walks backward; cap magnitude at 360° so a full revolution is
-    // the maximum.
-    double walk = sweep_deg;
-    double sign = 1.0;
-    if (walk < 0.0)
-    {
-        walk = -walk;
-        sign = -1.0;
-    }
-    if (walk > 360.0)
-        walk = 360.0;
-
-    const i32 half = static_cast<i32>(thickness / 2);
-    double d = 0.0;
-    while (d <= walk)
-    {
-        const double angle = start_deg + sign * d;
-        const double c = CosDegF(angle);
-        const double s = SinDegF(angle);
-        for (u32 t = 0; t < thickness; ++t)
-        {
-            const i32 r = radius - half + static_cast<i32>(t);
-            if (r <= 0)
-                continue;
-            const i32 px = cx + static_cast<i32>(c * static_cast<double>(r) + 0.5);
-            const i32 py = cy + static_cast<i32>(s * static_cast<double>(r) + 0.5);
-            if (px >= 0 && py >= 0 && static_cast<u32>(px) < g_info.width && static_cast<u32>(py) < g_info.height)
-            {
-                FramebufferPutPixel(static_cast<u32>(px), static_cast<u32>(py), rgb);
-            }
-        }
-        d += step;
-    }
+    const auto blend = [rgb24](i32 px, i32 py, u8 cov)
+    { FramebufferBlendPixel(static_cast<u32>(px), static_cast<u32>(py), (static_cast<u32>(cov) << 24) | rgb24); };
+    AaStrokeArc(cx, cy, radius, start_deg, sweep_deg, thickness, static_cast<i32>(g_info.width),
+                static_cast<i32>(g_info.height), blend);
 }
 
 namespace
 {
 
-// Stamp a `thickness x thickness` square centred on (x, y).
-// Pixels outside the framebuffer are clipped per-pixel because
-// `FramebufferFillRect` takes unsigned coords; we test before
-// computing top-left.
-void StampThick(i32 x, i32 y, u32 thickness, u32 rgb)
-{
-    if (thickness == 0)
-        return;
-    if (thickness == 1)
-    {
-        if (x >= 0 && y >= 0 && static_cast<u32>(x) < g_info.width && static_cast<u32>(y) < g_info.height)
-        {
-            FramebufferPutPixel(static_cast<u32>(x), static_cast<u32>(y), rgb);
-        }
-        return;
-    }
-    const i32 half = static_cast<i32>(thickness / 2);
-    const i32 left = x - half;
-    const i32 top = y - half;
-    // Clamp to fb bounds without dropping the entire stamp.
-    i32 x0 = (left < 0) ? 0 : left;
-    i32 y0 = (top < 0) ? 0 : top;
-    i32 x1 = left + static_cast<i32>(thickness);
-    i32 y1 = top + static_cast<i32>(thickness);
-    if (x1 > static_cast<i32>(g_info.width))
-        x1 = static_cast<i32>(g_info.width);
-    if (y1 > static_cast<i32>(g_info.height))
-        y1 = static_cast<i32>(g_info.height);
-    if (x0 >= x1 || y0 >= y1)
-        return;
-    FramebufferFillRect(static_cast<u32>(x0), static_cast<u32>(y0), static_cast<u32>(x1 - x0),
-                        static_cast<u32>(y1 - y0), rgb);
-}
-
-// Bresenham line walk with a thickness stamp at each pixel.
-// Adjacent stamps overlap by (thickness - 1) so the visual is a
-// continuous thick line. For thickness 1, falls through to the
-// existing Bresenham primitive.
+// One straight piece of a stroked path.
+//
+// Axis-aligned pieces are a crisp rectangle: `thickness` across and running
+// half a thickness past each end, the footprint a `thickness`-square pen
+// leaves (for an even thickness the extra pixel is on the top / left).
+// Every other slope is an anti-aliased stroke with round caps, so the
+// pieces of a flattened curve join without gaps.
+// GAP: where two anti-aliased pieces meet, the fringe pixels both of them
+// touch are blended twice and come out slightly heavier than the rest of the
+// edge -- revisit with a per-path coverage pass if a stroke shows beading.
 void StrokeThickLine(i32 x0, i32 y0, i32 x1, i32 y1, u32 thickness, u32 rgb)
 {
     if (thickness <= 1)
@@ -2949,32 +2664,47 @@ void StrokeThickLine(i32 x0, i32 y0, i32 x1, i32 y1, u32 thickness, u32 rgb)
         FramebufferDrawLine(x0, y0, x1, y1, rgb);
         return;
     }
-    const i32 dx = (x1 > x0) ? (x1 - x0) : (x0 - x1);
-    const i32 dy = (y1 > y0) ? (y1 - y0) : (y0 - y1);
-    const i32 sx = (x0 < x1) ? 1 : -1;
-    const i32 sy = (y0 < y1) ? 1 : -1;
-    i32 err = (dx > dy ? dx : -dy) / 2;
-    i32 x = x0;
-    i32 y = y0;
-    // Hard cap to mirror DrawLine's `kFbMaxLinePixels` runaway-input guard.
-    constexpr i32 kMaxSteps = 8192;
-    for (i32 step = 0; step <= kMaxSteps; ++step)
+    if (thickness > kAaMaxStrokeThickness)
     {
-        StampThick(x, y, thickness, rgb);
-        if (x == x1 && y == y1)
-            return;
-        const i32 e2 = err;
-        if (e2 > -dx)
-        {
-            err -= dy;
-            x += sx;
-        }
-        if (e2 < dy)
-        {
-            err += dx;
-            y += sy;
-        }
+        thickness = kAaMaxStrokeThickness;
     }
+    const i32 sw = static_cast<i32>(g_info.width);
+    const i32 sh = static_cast<i32>(g_info.height);
+    if (x0 == x1 || y0 == y1)
+    {
+        const i64 half = static_cast<i64>(thickness / 2U);
+        i64 left = static_cast<i64>((x0 < x1) ? x0 : x1) - half;
+        i64 top = static_cast<i64>((y0 < y1) ? y0 : y1) - half;
+        i64 right = static_cast<i64>((x0 < x1) ? x1 : x0) - half + thickness;
+        i64 bottom = static_cast<i64>((y0 < y1) ? y1 : y0) - half + thickness;
+        if (left < 0)
+        {
+            left = 0;
+        }
+        if (top < 0)
+        {
+            top = 0;
+        }
+        if (right > sw)
+        {
+            right = sw;
+        }
+        if (bottom > sh)
+        {
+            bottom = sh;
+        }
+        if (left >= right || top >= bottom)
+        {
+            return;
+        }
+        FramebufferFillRect(static_cast<u32>(left), static_cast<u32>(top), static_cast<u32>(right - left),
+                            static_cast<u32>(bottom - top), rgb);
+        return;
+    }
+    const u32 rgb24 = rgb & 0x00FFFFFFU;
+    const auto blend = [rgb24](i32 px, i32 py, u8 cov)
+    { FramebufferBlendPixel(static_cast<u32>(px), static_cast<u32>(py), (static_cast<u32>(cov) << 24) | rgb24); };
+    AaStrokeLine(x0, y0, x1, y1, thickness, sw, sh, blend);
 }
 
 // Adaptive de Casteljau cubic Bézier flattener. Subdivides at

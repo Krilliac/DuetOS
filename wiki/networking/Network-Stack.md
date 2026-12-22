@@ -130,7 +130,7 @@ translates Winsock onto the same op table. Defined in
 | 12 | `kSockOpResolveA` | Blocking A-record lookup |
 | 13 | `kSockOpGetLease` | Snapshot the active IPv4 configuration and source (legacy op name) |
 | 14 | `kSockOpPollEvents` | Non-blocking readiness probe (FD_READ / FD_WRITE / FD_ACCEPT / FD_CLOSE), backs the Winsock event surface (`net::SocketPollEvents`) |
-| 19 | `kSockOpSetOpt` | Set Winsock socket option (`SO_KEEPALIVE`, `SO_REUSEADDR`, `TCP_NODELAY`) |
+| 19 | `kSockOpSetOpt` | Set Winsock socket option (`SO_KEEPALIVE`, `SO_REUSEADDR`, `TCP_NODELAY`, `SO_RCVTIMEO`, `SO_SNDTIMEO`; timeouts in DWORD milliseconds, 0 or `0xFFFFFFFF` = none, expiry returns `-ETIMEDOUT`) |
 | 20 | `kSockOpGetOpt` | Query Winsock socket option |
 | 21 | `kSockOpAcceptFlags` | Accept with explicit `r8` flags (`kSockAcceptNonblock = 0x1` -> `-EAGAIN` when no connection is queued; unknown bits -> `-EINVAL`) |
 

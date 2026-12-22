@@ -11,7 +11,7 @@
  *   arch::HypervisorInfoGet()        — hypervisor kind / bare-metal
  *   arch::CpuInfoGet()               — vendor / features
  *   acpi::CpuCount() + smp::*Online  — logical-CPU census
- *   mm::TotalFrames()                — physical RAM size
+ *   mm::InstalledFrames()            — physical RAM size
  *   acpi::srat::*                    — NUMA presence / node count
  *   drivers::power::PowerSnapshot*   — AC / battery / lid / thermal
  *   cpu::TopologyForCpu()            — hybrid (P/E) core presence

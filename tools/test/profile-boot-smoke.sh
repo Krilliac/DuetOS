@@ -573,6 +573,12 @@ case "${PROFILE}" in
             "[thread3_smoke] foreign close/reuse      = PASS"
             "[thread3_smoke] exited context quiescent= PASS"
             "[ring3-thread3-smoke] PASS"
+            'pe spawn name="ring3-wait-smoke"'
+            "[wait_smoke] infinite-wait-uses-no-cpu = PASS"
+            "[ring3-wait-smoke] PASS"
+            'pe spawn name="ring3-pe32-wait"'
+            "[pe32_wait] any-second-handle = PASS"
+            "[ring3-pe32-wait] PASS"
             'pe spawn name="ring3-syscall-stress"'
             "[syscall-stress] main: FreeLibraryAndExitThread(childB)"
             "[syscall-stress] main: PASS"
@@ -688,6 +694,27 @@ if [[ " ${DUETOS_EXTRA_CMDLINE:-} " == *" kpti=on "* ]]; then
     fi
 fi
 forbidden+=("[kpti-selftest] FAIL")
+
+# The PE32 fixtures need i686-w64-mingw32-gcc. A kernel built without one
+# says "[pe-compat-smoke] not built: <label>" at boot, and only then is that
+# fixture's output skipped, out loud. CI installs the compiler and never skips,
+# so a CI kernel that lost a fixture fails on the missing lines.
+if [[ "${PROFILE}" == "ring3" && -z "${CI:-}" && -z "${GITHUB_ACTIONS:-}" ]]; then
+    kept=()
+    for sig in "${scenario[@]}"; do
+        case "${sig}" in
+            "[pe32] "*) fixture="ring3-pe32-smoke" ;;
+            "[pe32_seh] "* | "[ring3-pe32-seh] "*) fixture="ring3-pe32-seh" ;;
+            *) fixture="" ;;
+        esac
+        if [[ -n "${fixture}" ]] && grep -aqF -- "[pe-compat-smoke] not built: ${fixture}" "${SERIAL_LOG}"; then
+            echo "SKIP (fixture ${fixture} not built: no i686-w64-mingw32-gcc): ${sig}"
+            continue
+        fi
+        kept+=("${sig}")
+    done
+    scenario=("${kept[@]}")
+fi
 expected=("${common_expected[@]}" "${scenario[@]}")
 
 # Boot-banner sniff — selftest pass-marker signatures

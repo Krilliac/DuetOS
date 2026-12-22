@@ -318,7 +318,10 @@ void CmdMkfs(u32 argc, char** argv)
     ConsoleWrite(" (");
     WriteHexCol(sectors, 0);
     ConsoleWriteln(" sectors) as FAT32...");
-    if (!fat::Fat32Format(handle, sectors))
+    const bool formatted = fat::Fat32Format(handle, sectors);
+    // Even a failed format may have erased a DuetFS volume that was here.
+    (void)duetos::fs::duetfs::duetfs_forget_mounts();
+    if (!formatted)
     {
         ConsoleWriteln("mkfs: Fat32Format failed (see klog)");
         return;

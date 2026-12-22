@@ -56,6 +56,10 @@ done
 if [[ -n "${DUETOS_TEST_GRUB_CALLED:-}" ]]; then
     printf 'called\\n' >> "${DUETOS_TEST_GRUB_CALLED}"
 fi
+if [[ -n "${DUETOS_TEST_GRUB_FAIL:-}" ]]; then
+    printf '%s\\n' "${DUETOS_TEST_GRUB_FAIL}" >&2
+    exit 1
+fi
 if [[ -n "${DUETOS_TEST_GRUB_CFG_OUT:-}" && -n "${stage}" && -f "${stage}/boot/grub/grub.cfg" ]]; then
     cp "${stage}/boot/grub/grub.cfg" "${DUETOS_TEST_GRUB_CFG_OUT}"
 fi
