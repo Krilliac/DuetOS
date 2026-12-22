@@ -226,8 +226,11 @@ u64 OpPresent(arch::TrapFrame* frame)
     // FramebufferPresent on the swapchain image; the simplified v0
     // syscall just fires the present hook directly so a userland
     // PE that wrote pixels via DuetOS_Vk_ClearFramebufferRgba can
-    // hand them off to the compositor for display.
+    // hand them off to the compositor for display. Present takes the damage
+    // of the frame, so it must not run beside a compose.
+    ::duetos::drivers::video::CompositorLock();
     ::duetos::drivers::video::FramebufferPresent();
+    ::duetos::drivers::video::CompositorUnlock();
     return 1;
 }
 
@@ -1023,8 +1026,8 @@ u64 OpPresentClient(arch::TrapFrame* frame)
         else
             mm::KFree(to_free);
     }
-    if (ok)
-        drivers::video::FramebufferPresent();
+    // DesktopCompose has presented the frame. A second present here, without
+    // the lock, would take the damage of a compose on another CPU.
     return ok ? 1 : 0;
 }
 
@@ -1043,8 +1046,13 @@ u64 OpClearFramebufferRgba(arch::TrapFrame* frame)
     const auto di = ::duetos::drivers::video::Query();
     if (!di.available || di.width == 0 || di.height == 0)
         return 0;
+    // Straight to the live surface: under the compositor's lock, and the next
+    // desktop frame has to repaint every pixel.
+    ::duetos::drivers::video::CompositorLock();
     ::duetos::drivers::video::FramebufferFillRect(0, 0, di.width, di.height, argb);
     ::duetos::drivers::video::FramebufferAddDamage(0, 0, di.width, di.height);
+    ::duetos::drivers::video::FramebufferDropSnapshot();
+    ::duetos::drivers::video::CompositorUnlock();
     return 1;
 }
 
