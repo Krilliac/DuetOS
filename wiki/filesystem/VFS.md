@@ -347,13 +347,15 @@ the log and settings writers) are never charged or refused.
 - Limits and usage persist in `/QUOTA.DAT` on the system volume, a
   system-reserved name, saved every 5 s when changed and on an orderly
   shutdown. While the file cannot be written the retries slow down to one in
-  5 minutes, with one warning per failure streak. With no quota configured the
+  5 minutes, with one warning per failure streak; any save that works (an
+  admin's `quota set`, say) ends the slow-down. With no quota configured the
   `quota-flush` task blocks. Without a system volume the settings last one boot.
 - Mount and unmount reports carry `MountEntry::mount_seq`, so a remount that
-  overtakes the unmount before it keeps its quota.
+  overtakes the unmount before it keeps its quota, also when it arrives in the
+  middle of an older mount's report.
 
 Known limits (`GAP:` in `fs/quota_policy.h`, `quota_hooks.h`,
-`quota_policy_kernel.cpp`):
+`quota_policy.cpp`, `quota_policy_kernel.cpp`):
 
 - Two users cannot be limited separately (see the table above).
 - FAT32 stores no owner. A file a program wrote and Files or Trash deletes
@@ -363,7 +365,12 @@ Known limits (`GAP:` in `fs/quota_policy.h`, `quota_hooks.h`,
   (capped at what that uid has charged).
 - RamVol: blocks a program writes into another creator's file are refunded to
   the creator, or to nobody when the kernel created it.
-- A crash or power cut loses the last few seconds of charges.
+- A crash or power cut loses the last few seconds of charges. After a streak of
+  failed writes it loses everything since the last save that worked, and the
+  next retry can be up to 5 minutes after the disk recovers.
+- When the last handle of an unlinked file closes at the very moment its volume
+  is mounted, unmounted or gets its quota, the usage of its user can end up
+  wrong by that file (too low after an unmount, too high otherwise).
 - DuetFS has no quota. `chown` needs no transfer: no backend stores an owner,
   so giving a file to another user is refused.
 - Over-quota creates fail with the backend's generic error, not `EDQUOT`.
