@@ -154,7 +154,8 @@ void __cdecl mainCRTStartup(void)
         unsigned char one_shot[32];
         for (int i = 0; i < 32; ++i)
             one_shot[i] = 0xA5;
-        s = BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, (PUCHAR) "abc", 3, one_shot, sizeof(one_shot));
+        /* 0x41 is BCRYPT_SHA256_ALG_HANDLE, which older mingw headers lack. */
+        s = BCryptHash((BCRYPT_ALG_HANDLE)(ULONG_PTR)0x41, NULL, 0, (PUCHAR) "abc", 3, one_shot, sizeof(one_shot));
         int untouched = 1;
         for (int i = 0; i < 32; ++i)
             untouched &= one_shot[i] == 0xA5;
