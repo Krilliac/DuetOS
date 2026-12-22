@@ -122,9 +122,10 @@ retrofitted after. See
 verdict matrix. (Classes E, M, N, O, CC, FF, GG, II-scaffolding
 landed.)
 
-- **Class D — COW / `fork()`.** Dirty-bit clear-and-fault must be
-  atomic w.r.t. any region-shrink primitive (`madvise(DONTNEED)`).
-  Mirror Linux's `FOLL_WRITE` gate in the v0 design.
+- **Class D — COW / `fork()`.** `fork`/COW and `MADV_DONTNEED` have landed, so
+  the Class D re-audit is due now. The invariant: dirty-bit clear-and-fault must
+  be atomic w.r.t. any region-shrink primitive (`madvise(DONTNEED)`), mirroring
+  Linux's `FOLL_WRITE` gate.
 - **Class C — zero-copy sendmsg / IPsec.** Every externally-backed
   skb fragment carries an ownership marker; every in-place
   transform refuses to operate on a marked fragment. Bake into
@@ -135,14 +136,12 @@ landed.)
 - **Class I — Bluetooth upper stack.** L2CAP / RFCOMM / SDP
   parser invariants per class C (Wave 19 L2CAP/RFCOMM/SDP/GATT/A2DP are in
   `kernel/net/bluetooth/`, bounds and standalone-link safety checked; keep
-  enforcing on any extension). The `Linux-CVE-Audit` Class I row still reads
-  *Absent* and is stale.
+  enforcing on any extension).
 - **Class L — IPv6 reassembly.** Every fragment length/offset
   comparison uses `len > end - off` form (never `end - len`).
 - **Class K — FS write paths.** Re-audit when ext4 write / NTFS
   directory parsing / any write-remount path lands. (Ownership-gated ext4/NTFS
-  write paths are now live, so this re-audit trigger has fired; the
-  `Linux-CVE-Audit` Class K row still says "ext4/NTFS RO".)
+  write paths are now live, so this re-audit is due.)
 - **Class V — programmable kernel filters.** Do **not** adopt an
   unprivileged-JIT BPF-equivalent; gate any programmable filter
   behind a capability or a formally-verified interpreter.

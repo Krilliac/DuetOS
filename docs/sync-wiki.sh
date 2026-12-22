@@ -106,9 +106,9 @@ collect_inventory() {
     CAP_LIST=""
     if [ -f "$PROJECT_ROOT/kernel/proc/process.h" ]; then
         CAP_LIST=$(grep -oE '\bkCap[A-Za-z0-9_]+[[:space:]]*=[[:space:]]*[0-9]+' "$PROJECT_ROOT/kernel/proc/process.h" 2>/dev/null \
-            | sed -E 's/[[:space:]]*=.*//' \
-            | grep -vE '^kCap(None|Count)$' \
-            | sort -u)
+            | sed -E 's/^(kCap[A-Za-z0-9_]+)[[:space:]]*=[[:space:]]*([0-9]+)$/\2 \1/' \
+            | grep -vE ' kCap(None|Count)$' \
+            | sort -n -u)
     fi
     CAP_COUNT=$(echo "$CAP_LIST" | grep -c 'kCap' || true)
 
@@ -322,8 +322,10 @@ sync_caps_page() {
 
     local body
     body=$(printf '| # | Capability |\n|---|------------|\n'
-        echo "$CAP_LIST" | grep -v '^$' | nl -ba -w1 -s' ' | while read -r idx name; do
-            printf '| %s | `%s` |\n' "$idx" "$name"
+        # Each CAP_LIST line is "<enum value> <name>": cap numbers are ABI, so
+        # the page shows the real value and not a position in a sorted list.
+        echo "$CAP_LIST" | grep -v '^$' | while read -r value name; do
+            printf '| %s | `%s` |\n' "$value" "$name"
         done)
 
     update_auto_section "$page" "cap_list" "$body"

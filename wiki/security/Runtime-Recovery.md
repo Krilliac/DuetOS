@@ -1,6 +1,6 @@
 # Runtime Recovery Strategy — Halt vs. Restart vs. Retry vs. Reject
 
-_Last updated: 2026-05-05_
+_Last updated: 2026-12-21_
 
 > **See also:** [Kernel Modularization](Kernel-Modularization.md) —
 > the operator-visible side of the recovery story (lifecycle states,
@@ -25,7 +25,7 @@ live bugs / active attacks."
 This doc is the **source of truth** for the question "when X happens,
 what does the kernel do?" Individual subsystems may defer to it with
 a one-line reference; deviations must be justified per-subsystem and
-logged in `design-decisions-log.md`.
+logged in [Design-Decisions](../reference/Design-Decisions.md).
 
 ## Governing principles
 
@@ -43,11 +43,11 @@ logged in `design-decisions-log.md`.
 
 3. **Security posture beats availability posture at the kernel
    boundary.** This kernel has anti-malware hard-stop as a stated
-   goal (see `security-malware-hard-stop-plan.md`). Self-healing
-   patterns are exactly what sophisticated rootkits exploit to evade
-   detection — e.g. corrupting a capability table and counting on
-   the kernel to "fix" it to a permissive default. No self-heal on
-   security-relevant state.
+   goal (see [Malware-Hard-Stop-Plan](Malware-Hard-Stop-Plan.md)).
+   Permissive state is never adopted: descriptor tables, syscall MSRs and
+   protection bits are restored from the boot baseline and logged, and a
+   failed restore escalates. A tamper that was healed does not halt the
+   machine; see "What the runtime checker does" below.
 
 4. **Recovery is appropriate at fault-isolation boundaries we
    already trust.** Process ≠ kernel. Driver ≠ kernel (future). A
@@ -81,15 +81,27 @@ logged in `design-decisions-log.md`.
 - IOAPIC / LAPIC MMIO writes that don't round-trip (hardware lying).
 
 **Response:** `core::Panic(subsystem, message)`. Serial dump of
-relevant state, halt the CPU. On SMP, broadcast an NMI to peer CPUs
-and halt them too (future — see SMP work).
+relevant state, halt the CPU. On SMP, the panic path also halts the peer
+CPUs by NMI.
 
 **Rationale:** We cannot prove corruption is bounded. Continuing
 risks cascading failure and masks the root cause. A halt captures
 the state when the invariant first broke, which is the only
 debuggable moment.
 
-### Class B — Driver fault (RESTART — future)
+### What the runtime checker does
+
+The periodic runtime checker (`kernel/diag/runtime_checker.cpp`) picks one
+response per finding:
+
+| Response | Findings |
+|----------|----------|
+| Heal: restore from the boot baseline, log, keep running | IDT modified, GDT modified, syscall MSRs changed, CR0.WP cleared, CR4.SMEP cleared, CR4.SMAP cleared, EFER.NXE cleared |
+| Isolate the task | task stack overflow, task RSP out of range |
+| Panic | stack canary zero, kernel text modified, feature-control MSR unlocked, heap pool mismatch, heap underflow, frame-count overflow |
+| Log only | everything else, including a changed kernel function table, a corrupt saved RIP on a task stack, and a kernel page that lost its W^X bits |
+
+### Class B — Driver fault (RESTART)
 
 **Scope:** in-kernel device drivers that misbehave.
 
@@ -118,11 +130,13 @@ kernel lost an invariant — and it escalates to Panic. This is why
 drivers must document what locks they hold in each code path (see
 `CLAUDE.md` "Thread safety rules").
 
-**Nothing actionable today** — we have PS/2, which has no fault path.
-The `kernel/diag/recovery.h` module defines the API shape for when
-the first real driver arrives.
+Today there are two ways to restart. `module restart` runs teardown and
+init at once in the caller's context. Code that reports a fault itself
+only marks the domain, and the heartbeat performs that restart. No
+production driver recovers from a trap automatically. See
+[Kernel Modularization](Kernel-Modularization.md).
 
-### Class C — Process / task fault (KILL — future, post-ring-3)
+### Class C — Process / task fault (KILL)
 
 **Scope:** user-mode processes that crash.
 
@@ -143,10 +157,6 @@ the first real driver arrives.
    whether to respawn.
 6. Kernel continues normally.
 
-**Nothing actionable today until ring 3 lands.** But the reaper
-piece IS actionable — we already leak `Dead` tasks (see
-`sched-blocking-primitives-v0.md` Notes). Closing that leak is the
-first real recovery path in the codebase.
 
 ### Class D — Transient hardware / peer error (RETRY)
 
@@ -169,14 +179,13 @@ first real recovery path in the codebase.
 sensitive paths; 10 retries / 1 s total for background work.
 Specific subsystems override per known device characteristics.
 
-**Actionable today:** small helper in `kernel/diag/recovery.h` —
-`RetryWithBackoff(Fn, Policy)`. Usable when we have an I/O path
-that needs it; costs one API surface now, zero call sites.
+`RetryWithBackoff(Fn, Policy)` in `kernel/diag/recovery.h` implements
+this. It has no caller today; drivers that retry do so in their own code.
 
 ### Class E — Bad input across trust boundary (REJECT)
 
 **Scope:** anything crossing into the kernel from a less-trusted
-caller — user-mode syscalls (future), untrusted IPC peers, parsing
+caller — user-mode syscalls, untrusted IPC peers, parsing
 external data.
 
 - Syscall argument out of range.
@@ -187,17 +196,14 @@ external data.
 **Response:**
 1. Reject at the boundary. Never touch the invalid value past
    validation.
-2. Return a typed error to the caller (future `Result<T, E>` ABI).
+2. Return an error to the caller.
 3. `klog::Warn` (not Error — bad input is normal at this boundary).
 4. Rate-limit identical errors to avoid log flooding by a hostile
    caller.
-5. Security subsystem gets an event — see `security-malware-hard-
-   stop-plan.md` §3.A, the Security Policy Engine exec gate is
-   exactly this.
+5. For an executable, the image guard is this gate; see
+   [Security Exceptions](Security-Exceptions.md).
 
-**Nothing actionable today until we have a trust boundary** — PS/2
-driver is fully kernel-resident. First real use is the syscall
-surface when ring 3 lands.
+This is active at the syscall boundary and in the image loaders.
 
 ### Class F — Well-bounded object state (RESET + AUDIT)
 
@@ -263,10 +269,10 @@ written down first.
 | Class | Status | Notes |
 |-------|--------|-------|
 | A HALT | **Active** | `core::Panic` + `KASSERT` landed. |
-| B Driver RESTART | **API only** | `kernel/diag/recovery.h` shell; no driver uses it yet. |
-| C Process KILL | **Partial — task reaper** | Dead-task reaper closes the known leak. Full process-kill semantics arrive with ring 3. |
-| D RETRY | **API only** | `RetryWithBackoff` helper; no I/O path uses it yet. |
-| E REJECT | **Deferred** | Requires a trust boundary. Arrives with syscalls. |
+| B Driver RESTART | **Active** | Operator and heartbeat restart; no production driver has automatic trap recovery. |
+| C Process KILL | **Active** | A ring-3 fault ends the process; the reaper frees its tasks. |
+| D RETRY | **API only** | `RetryWithBackoff` has no caller. |
+| E REJECT | **Active** | At the syscall boundary and in the image loaders. |
 | F Object RESET | **Deferred** | Case-by-case; no subsystem opted in yet. |
 
 ## Anti-patterns to avoid
@@ -292,15 +298,10 @@ written down first.
 
 ## Revisit when
 
-- Drivers with real fault paths arrive (NVMe / xHCI / GPU) — pressure-
-  test the Class B API surface. Expect to tune the retry counts.
-- Ring 3 + first user processes — flesh out Class C.
-- The first network / storage I/O path — flesh out Class D retry
-  policies with real numbers.
-- Security Policy Engine lands — hook Class E + Class F audit events
-  into the SPE event stream.
-- SMP bring-up — Class A halt on one CPU must broadcast-halt peers
-  (NMI-IPI); don't leave other CPUs running on corrupt shared state.
+- A driver gets a domain-bound recovery region — write down its fault
+  model and tune the restart counts.
+- An I/O path adopts `RetryWithBackoff` — set its Class D policy from real
+  numbers.
 - A subsystem proposes Class F recovery — review the bounded-ness
   argument before accepting.
 
@@ -309,7 +310,9 @@ written down first.
 Governing principle 5 ("every recovery emits an audit event") has an
 operator-facing companion: the blue-team incident-response runbook in
 [`kernel/security/ir_runbook.cpp`](../../kernel/security/ir_runbook.cpp).
-For every wall trip / detector fire it emits a short
+When the image guard, the canary and persistence detectors, or the
+sandbox-denial and FS-write-rate kills in `process.cpp` report an event,
+it emits a short
 "what just happened + what to check next + escalation lever" stanza to
 the serial console and publishes an `IrRunbookEmitted` event so the
 purple-team scorecard (see
@@ -320,16 +323,13 @@ The data is a `constexpr` table indexed by `EventKind`; each entry
 carries a one-line summary, a forensic narrative, an ordered list of
 shell commands to run (`secevents`, `imagelog`, `guard show`, …), and a
 policy escalation lever. Adding a new `EventKind` without a matching
-runbook entry trips `IrRunbookSelfTest` at boot — so detectors can't
-slide in without follow-up guidance. Bookkeeping kinds
+runbook entry trips `IrRunbookSelfTest` in a self-test build. Not every
+detector calls the runbook yet. Bookkeeping kinds
 (`PolicyChanged`, `AttackSimRun`, `IrRunbookEmitted`, …) are explicitly
 opted out, since emitting a runbook for them would be circular.
 
 ## See also
 
-- `security-malware-hard-stop-plan.md` — the security posture Class
-  A / E / F defend.
-- `design-decisions-log.md` entry 018 (this doc's inaugural entry).
-- `sched-blocking-primitives-v0.md` — the "Dead tasks leak" note
-  that motivated Class C's first concrete implementation (the
-  reaper).
+- [Malware-Hard-Stop-Plan](Malware-Hard-Stop-Plan.md) — the security
+  posture Class A / E / F defend.
+- [Design-Decisions](../reference/Design-Decisions.md) — logged deviations.
