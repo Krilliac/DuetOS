@@ -9,6 +9,7 @@
  *    ERROR_WRITE_FAULT on writeback failure. */
 #include "w2a_c_check.h"
 
+#include <setjmp.h>
 #include <stdlib.h>
 
 #define DUETOS_K32_32_HOST_TEST 1
@@ -143,8 +144,21 @@ static BOOL VirtualProtect(void* addr, unsigned sz, DWORD np, DWORD* op)
     return 1;
 }
 
+/* The last SYS_EXIT (0) or SYS_PROCESS_TERMINATE (145), which do not return. */
+static jmp_buf g_exit_back;
+static unsigned g_exit_nr = ~0u;
+static unsigned g_exit_a1 = 0;
+static unsigned g_exit_a2 = 0;
+
 static int mock_syscall(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3)
 {
+    if (nr == 0u || nr == 145u)
+    {
+        g_exit_nr = nr;
+        g_exit_a1 = (unsigned)a1;
+        g_exit_a2 = (unsigned)a2;
+        longjmp(g_exit_back, 1);
+    }
     if (nr == 180u /* SYS_FILE_MKDIR */)
     {
         ++g_mkdir_calls;
@@ -366,8 +380,17 @@ static void test_file_mapping_writeback_and_guards(void)
     k32_32_close_mapping((unsigned)(unsigned long)hrw);
 }
 
+/* A fatal application error ends the program, not only the calling thread. */
+static void test_fatal_app_exit_ends_the_process(void)
+{
+    if (setjmp(g_exit_back) == 0)
+        FatalAppExitA(0, (const char*)0);
+    W2A_EXPECT(g_exit_nr == 145u && g_exit_a1 == 0xFFFFFFFFu && g_exit_a2 == 1u);
+}
+
 int main(void)
 {
+    test_fatal_app_exit_ends_the_process();
     test_unified_drive_paths_and_overflow();
     test_file_mapping_writeback_and_guards();
     return w2a_finish("dp_win32_kernel32_32");

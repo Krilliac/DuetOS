@@ -4,7 +4,9 @@
  *
  * SYS_EXIT (0) and SYS_PROCESS_TERMINATE (145) are recorded and longjmp to
  * g_int80_back; SYS_WRITE (2) takes at most 4096 bytes, as the kernel does;
- * any other number returns g_int80_reply to the caller.
+ * any other number returns g_int80_reply to the caller, and so does 145 while
+ * g_int80_terminate_returns is set (a handle to another process).
+ * g_int80_a0/a1 are the x64 argument registers, g_int80_b/c the i386 ones.
  * Single-threaded test use only. Needs _GNU_SOURCE before the first include. */
 #ifndef DUETOS_DP_WIN32_INT80_TRAP_H
 #define DUETOS_DP_WIN32_INT80_TRAP_H
@@ -28,6 +30,9 @@ static sigjmp_buf g_int80_back;
 static volatile long long g_int80_nr = -1;
 static volatile long long g_int80_a0 = 0;
 static volatile long long g_int80_a1 = 0;
+static volatile unsigned int g_int80_b = 0;
+static volatile unsigned int g_int80_c = 0;
+static volatile int g_int80_terminate_returns = 0;
 static long long g_int80_reply = 0;
 /* Calls that returned to the caller (not an exit). */
 static volatile long long g_int80_returned = 0;
@@ -60,6 +65,13 @@ static void dp_int80_handler(int sig, siginfo_t* info, void* raw)
     g_int80_nr = info->si_syscall;
     g_int80_a0 = uc->uc_mcontext.gregs[REG_RDI];
     g_int80_a1 = uc->uc_mcontext.gregs[REG_RSI];
+    g_int80_b = (unsigned int)uc->uc_mcontext.gregs[REG_RBX];
+    g_int80_c = (unsigned int)uc->uc_mcontext.gregs[REG_RCX];
+    if (info->si_syscall == DP_SYS_PROCESS_TERMINATE && g_int80_terminate_returns)
+    {
+        uc->uc_mcontext.gregs[REG_RAX] = g_int80_reply;
+        return;
+    }
     siglongjmp(g_int80_back, 1);
 }
 

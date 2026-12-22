@@ -3,6 +3,8 @@
  *
  *   CreateProcessA of /bin/thread_stress.exe: the handle must be waitable,
  *   carry the exit code and terminate the child, without SeDebugPrivilege
+ *   CreateProcessA of /bin/pe32_exit.exe: a 32-bit child that calls ExitProcess
+ *   with a waveOut stream open must end, all threads included
  *   OpenProcess (on self PID)
  *   TerminateProcess (skipped)
  *   GetCommandLineW (already in process_smoke; cross-check)
@@ -102,6 +104,32 @@ static void CheckChildProcessHandle(void)
     CloseHandle(doomed.hProcess);
 }
 
+/* waveOutOpen gave the child a second thread that nothing but its exit ends. */
+static void CheckPe32ExitWithSoundOpen(void)
+{
+    STARTUPINFOA si = {0};
+    PROCESS_INFORMATION pi = {0};
+    DWORD code = 0;
+    si.cb = sizeof(si);
+    const BOOL started = CreateProcessA("/bin/pe32_exit.exe", NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    const DWORD waited = started ? WaitForSingleObject(pi.hProcess, 10000) : WAIT_FAILED;
+    if (started)
+        GetExitCodeProcess(pi.hProcess, &code);
+    PrintHex("[proc3_smoke] 32-bit child wait      = ", waited);
+    PrintHex("[proc3_smoke] 32-bit child exit code = ", code);
+    if (waited == WAIT_OBJECT_0 && code == 0x33)
+        SmokeOut("[proc3_smoke] 32-bit exit, no sound device: a thread of its own ended = PASS\r\n");
+    else
+        SmokeExpect(waited == WAIT_OBJECT_0 && code == 0x32, "[proc3_smoke] 32-bit exit with sound open = PASS\r\n",
+                    "[proc3_smoke] 32-bit exit with sound open = FAIL\r\n");
+    if (!started)
+        return;
+    if (waited != WAIT_OBJECT_0)
+        TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+}
+
 void __cdecl mainCRTStartup(void)
 {
     SmokeOut("[proc3_smoke] starting\r\n");
@@ -131,6 +159,7 @@ void __cdecl mainCRTStartup(void)
     }
 
     CheckChildProcessHandle();
+    CheckPe32ExitWithSoundOpen();
 
     SmokeOut("[proc3_smoke] done\r\n");
     SmokeFinish("ring3-proc3-smoke");

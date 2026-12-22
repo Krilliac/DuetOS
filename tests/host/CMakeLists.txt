@@ -11320,6 +11320,17 @@ if(NOT MSVC)
         target_compile_options(test_dp_win32_fatal_exit PRIVATE ${_dp_win32_c_flags} -ffunction-sections -fdata-sections)
         target_link_options(test_dp_win32_fatal_exit PRIVATE -Wl,--gc-sections)
         add_test(NAME dp_win32_fatal_exit COMMAND test_dp_win32_fatal_exit)
+
+        # The same for every PE32 way out (loader-2-1).
+        set(_pe32_exit_srcs test_pe32_process_exit_dlls.c)
+        foreach(_pe32u kernel32 kernel32_sync msvcrt ucrtbase ntdll vcruntime)
+            list(APPEND _pe32_exit_srcs pe32_exit_${_pe32u}_unit.c)
+        endforeach()
+        add_executable(test_pe32_process_exit_dlls ${_pe32_exit_srcs})
+        target_compile_options(test_pe32_process_exit_dlls PRIVATE ${_dp_win32_c_flags} -Wno-undefined-internal
+                               -Wno-invalid-noreturn -ffunction-sections -fdata-sections)
+        target_link_options(test_pe32_process_exit_dlls PRIVATE -Wl,--gc-sections)
+        add_test(NAME pe32_process_exit_dlls COMMAND test_pe32_process_exit_dlls)
     endif()
 
     # DP-02: network byte order, localhost matching and the PE32 Winsock /
@@ -14125,3 +14136,11 @@ host_kernel_function(mm_protect_ledger_cost mm/address_space.cpp "bool ProtectOw
 host_kernel_function(mm_protect_ledger_cost mm/address_space.cpp "bool AddressSpaceMarkJitPage" mpl_mark_jit_page)
 host_kernel_function(mm_protect_ledger_cost mm/address_space.cpp "bool AddressSpaceProtectBorrowedRangeExpected" mpl_protect_borrowed_range)
 host_kernel_function(mm_protect_ledger_cost mm/address_space.cpp "bool AddressSpaceFlipJitPage" mpl_flip_jit_page)
+
+# n-rv-pe32 (loader-2-1): SYS_PROCESS_TERMINATE knows the 32-bit self handle,
+# and the page behind an unresolved PE32 import uses it.
+add_host_test(pe32_process_exit)
+target_compile_definitions(test_pe32_process_exit PRIVATE DUETOS_HOST_TEST=1)
+fuvm_extract_span(pe32_process_exit syscall/syscall.cpp "constexpr u64 kStatusSuccess = 0;" "constexpr u64 kStatusProcessIsTerminating = 0xC000010AULL;" pe32_exit_status_constants)
+fuvm_extract_case(pe32_process_exit SYS_PROCESS_TERMINATE pe32_exit_case_process_terminate)
+fuvm_extract_span(pe32_process_exit subsystems/win32/thunks.cpp "constexpr u8 kThunks32Bytes[] = {" "};" pe32_exit_thunks32)

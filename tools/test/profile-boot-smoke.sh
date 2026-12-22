@@ -455,6 +455,9 @@ case "${PROFILE}" in
             # pipe_smoke and proc3_smoke, spawned next to it: the battery skips
             # them under QEMU.
             "[ring3-pipe-smoke] PASS"
+            # A 32-bit child that exits with a waveOut stream open (QEMU has a
+            # sound device, so the line for a machine without one is no pass).
+            "[proc3_smoke] 32-bit exit with sound open = PASS"
             "[ring3-proc3-smoke] PASS"
         )
         ;;
