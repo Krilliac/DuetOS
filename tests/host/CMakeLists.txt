@@ -11827,3 +11827,8 @@ if(NOT MSVC)
     )
     target_link_libraries(test_svga2_display PRIVATE Threads::Threads)
 endif()
+
+# g-svga2: pointer motion between composes reaches a host that shows only
+# presented rectangles (present-hook adapters). Real cursor.cpp.
+add_host_test(cursor_present)
+target_sources(test_cursor_present PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/cursor.cpp")
