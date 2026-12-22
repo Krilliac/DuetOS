@@ -176,6 +176,41 @@ void TestRandomRoundTrips()
     EXPECT_EQ(bad, 0);
 }
 
+// Short decimals take the one-operation path (15 digits, exponent up to 22);
+// compare on both sides of each limit.
+void TestExactPathLimits()
+{
+    const char* const cases[] = {"999999999999999e22",
+                                 "999999999999999e-22",
+                                 "999999999999999e23",
+                                 "1e22",
+                                 "1e23",
+                                 "1e-22",
+                                 "1e-23",
+                                 "9007199254740993",
+                                 "1234567890123456e-5",
+                                 "-0.000000000000000000000000001",
+                                 "0.000001",
+                                 "-123456.789e3"};
+    int bad = 0;
+    for (const char* text : cases)
+        bad += Matches(text) ? 0 : 1;
+    uint64_t state = 0x2545F4914F6CDD1DULL;
+    for (int i = 0; i < 100000; ++i)
+    {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        uint64_t mantissa = state % 1000000000000000ULL;
+        for (uint64_t cut = state >> 60; cut > 0; --cut) // shorter mantissas too
+            mantissa /= 10;
+        const std::string text =
+            std::to_string(mantissa) + "e" + std::to_string(static_cast<int>((state >> 50) % 47) - 23);
+        bad += Matches(text) ? 0 : 1;
+    }
+    EXPECT_EQ(bad, 0);
+}
+
 void TestWideInput()
 {
     // Longer than the old 127-character copy.
@@ -199,6 +234,7 @@ int main()
     TestEndPointers();
     TestRangeErrors();
     TestRandomRoundTrips();
+    TestExactPathLimits();
     TestWideInput();
     return duetos_host_test::finish_main("crt_strtod");
 }

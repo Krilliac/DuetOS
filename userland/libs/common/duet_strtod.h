@@ -9,9 +9,10 @@
  * even. `range_error` (may be NULL) is set to 1 when a finite input overflows
  * to infinity or a non-zero one underflows to zero.
  *
- * The exact path holds the digits as a big integer and long-divides it by the
- * power of ten, so there is one algorithm for every magnitude, denormals
- * included. It uses about 1.1 KiB of stack.
+ * The general path holds the digits as a big integer and long-divides it by
+ * the power of ten, so there is one algorithm for every magnitude, denormals
+ * included. It uses about 1.1 KiB of stack. Short decimals ("0.3", "1500")
+ * take one multiply or divide of two exact doubles instead.
  *
  * GAP: hexadecimal floating text ("0x1p4") reads as 0 - add when a program
  * needs it.
@@ -214,6 +215,27 @@ static inline int duet_strtod_word(const void* s, int wide, int i, const char* w
     return 1;
 }
 
+/* A number of at most 15 digits and a power of ten up to 10^22 are both exact
+ * doubles, so one IEEE operation on them rounds correctly. Only where double
+ * arithmetic is evaluated in double precision: x87 (i386 without SSE2) would
+ * round twice. */
+#if defined(__FLT_EVAL_METHOD__) && __FLT_EVAL_METHOD__ == 0
+#define DUET_STRTOD_HAS_EXACT_PATH 1
+static inline unsigned long long duet_strtod_exact(const duet_bignum* num, int exp10)
+{
+    static const double pow10[23] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+                                     1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+    /* 32-bit halves: no 64-bit conversion helper on i386. */
+    double value = (double)num->limb[0];
+    if (num->n > 1)
+        value += (double)num->limb[1] * 4294967296.0;
+    value = exp10 < 0 ? value / pow10[-exp10] : value * pow10[exp10];
+    unsigned long long bits;
+    __builtin_memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+#endif
+
 /* Parse the subject sequence of C17 7.22.1.3 and return the IEEE bit pattern.
  * `*consumed` is the number of characters used, 0 when nothing converts. */
 static inline unsigned long long duet_strtod_bits(const void* s, int wide, int precision, int max_exp, int* consumed,
@@ -343,6 +365,11 @@ static inline unsigned long long duet_strtod_bits(const void* s, int wide, int p
     }
     else if (digits + exp10 < -325)
         range = 1;
+#ifdef DUET_STRTOD_HAS_EXACT_PATH
+    /* Not for float: rounding to double first would round twice. */
+    else if (precision == 53 && digits <= 15 && exp10 >= -22 && exp10 <= 22)
+        bits = duet_strtod_exact(&num, (int)exp10);
+#endif
     else
         bits = duet_big_round(&num, (int)exp10, precision, max_exp, &range);
     if (range_error)
