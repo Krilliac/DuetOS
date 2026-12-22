@@ -2966,7 +2966,9 @@ STUB (fail closed: FALSE or NULL with `SetLastError`, never a fake success):
 queries. `CertVerifyCertificateChainPolicy` reports `CERT_E_UNTRUSTEDROOT` in
 the policy status and returns FALSE with `NTE_NOT_SUPPORTED`; it never reports
 a chain as trusted. `CryptVerifyCertificateSignature{,Ex}` fail closed the same
-way. GAP: real chain building and signature verification; revisit with an
+way. `CertVerifyTimeValidity` and `CertVerifyCRLTimeValidity` are not exported;
+a PE32+ import of them returns a negative status, never 0 ("valid"). GAP: real
+chain building and signature verification; revisit with an
 ASN.1/RSA/ECDSA verifier.
 
 STUB: `CryptProtectData` / `CryptUnprotectData` (DPAPI) return FALSE with

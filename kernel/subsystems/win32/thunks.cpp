@@ -786,12 +786,16 @@ bool AsciiEqual(const char* a, const char* b)
 // function of bcrypt.dll (NTSTATUS) and ncrypt.dll (SECURITY_STATUS) is such
 // a function. Of wintrust.dll only the two verdict calls are: its helpers
 // return pointers and BOOLs, where a status code would be used as a pointer.
+// The same holds for the two validity checks of crypt32.dll (LONG, 0 = "now
+// is within the period"); a negative value there reads as "not yet valid".
 // The ".dll" is optional in an import name, as on Windows.
 bool ZeroMeansSuccess(const char* dll, const char* func)
 {
     if (AsciiCaseEqual(dll, "bcrypt.dll") || AsciiCaseEqual(dll, "ncrypt.dll") || AsciiCaseEqual(dll, "bcrypt") ||
         AsciiCaseEqual(dll, "ncrypt"))
         return true;
+    if (AsciiCaseEqual(dll, "crypt32.dll") || AsciiCaseEqual(dll, "crypt32"))
+        return AsciiEqual(func, "CertVerifyTimeValidity") || AsciiEqual(func, "CertVerifyCRLTimeValidity");
     return (AsciiCaseEqual(dll, "wintrust.dll") || AsciiCaseEqual(dll, "wintrust")) &&
            (AsciiEqual(func, "WinVerifyTrust") || AsciiEqual(func, "WinVerifyTrustEx"));
 }

@@ -2699,7 +2699,9 @@ bool BindImportSymbol(const PeHeaders& h, const char* dll_name, const char* fn_n
     {
         // Unresolved import. Two flavours land here:
         //   - Functions -> miss-logger thunk (R-X). Called,
-        //     logs a `[win32-miss]` line + returns 0.
+        //     logs a `[win32-miss]` line + returns 0, or a
+        //     failure status where 0 would mean success
+        //     (Win32ThunksLookupMiss).
         //   - Data (e.g. `?cout@std@@3V...`) -> data-miss
         //     landing pad in the proc-env page (RW, zeros).
         //     Dereferenced as a pointer, reads 0 cleanly.

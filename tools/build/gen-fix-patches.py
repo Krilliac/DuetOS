@@ -488,11 +488,16 @@ def parse_syscall_pin(pin: str) -> int | None:
 
 
 def _miss_stub(dll: str, fn: str) -> str:
-    """The miss stub the PE loader binds this import to: ZeroMeansSuccess in thunks.cpp."""
+    """The miss stub the PE loader binds this import to: ZeroMeansSuccess in thunks.cpp.
+
+    `dll` comes from parse_thunk_pin, so it always ends in `.dll`.
+    """
     dll = dll.lower()
-    if dll in ("bcrypt.dll", "ncrypt.dll") or (
-        dll == "wintrust.dll" and fn in ("WinVerifyTrust", "WinVerifyTrustEx")
-    ):
+    verdicts = {
+        "wintrust.dll": ("WinVerifyTrust", "WinVerifyTrustEx"),
+        "crypt32.dll": ("CertVerifyTimeValidity", "CertVerifyCRLTimeValidity"),
+    }
+    if dll in ("bcrypt.dll", "ncrypt.dll") or fn in verdicts.get(dll, ()):
         return "kOffMissLoggerStatus"
     return "kOffMissLogger"
 
