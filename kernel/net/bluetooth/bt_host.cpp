@@ -144,13 +144,6 @@ bool AclTransportSend(void*, const u8* pkt, u32 len)
     return g_transport.send_acl != nullptr && g_transport.send_acl(g_transport.ctx, pkt, len);
 }
 
-// L2CAP mux TX: LeAclFlow fragments the B-frame to the controller's LE
-// ACL packet length and sends as buffer credits allow (queues the rest).
-bool MuxTx(void*, u16 acl_handle, const u8* pdu, u32 len)
-{
-    return g_acl.Send(acl_handle, pdu, len);
-}
-
 HostLink* LinkFor(u16 handle)
 {
     for (u32 i = 0u; i < kLeMaxConnections; ++i)
@@ -165,6 +158,14 @@ HostLink* LinkFor(u16 handle)
 bool HandleIsLive(u16 handle)
 {
     return LinkFor(handle) != nullptr || g_ssp.HasLink(handle);
+}
+
+// L2CAP mux TX: LeAclFlow fragments the B-frame to the controller's LE
+// ACL packet length and sends as buffer credits allow (queues the rest).
+// Never for a handle without a link: its credits would not come back.
+bool MuxTx(void*, u16 acl_handle, const u8* pdu, u32 len)
+{
+    return HandleIsLive(acl_handle) && g_acl.Send(acl_handle, pdu, len);
 }
 
 // ---- Scanning and automatic reconnect ----------------------------------------

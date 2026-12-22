@@ -1019,7 +1019,7 @@ bool FetchHidReportDescriptorRaw(Runtime& rt, DeviceState* dev, const HidInterfa
 // from the primed TRB.
 bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, const HidInterfaceRecord& iface)
 {
-    if (dev == nullptr || ep == nullptr || iface.ep_addr == 0)
+    if (dev == nullptr || ep == nullptr || (iface.ep_addr & kEpAddrNumberMask) == 0u)
         return false;
 
     const u16 xfer_mps = XhciSanitizeInterruptMaxPacket(iface.ep_max_packet);
@@ -1464,7 +1464,7 @@ bool ConfigureHubSlotContext(Runtime& rt, DeviceState* hub_dev, u8 int_ep_addr, 
     mm::PhysAddr ring_phys = 0;
     Trb* ring = nullptr;
     u8 dci = 0u;
-    if (int_ep_addr != 0u && int_mps != 0u)
+    if ((int_ep_addr & kEpAddrNumberMask) != 0u && int_mps != 0u)
     {
         void* ring_virt = nullptr;
         if (!AllocZeroPageForAc64(rt.ac64, &ring_phys, &ring_virt))
@@ -1647,6 +1647,8 @@ void EnumerateHubDownstream(Runtime& rt, ControllerInfo& info, PortRecord& hub_p
                               /*wIndex=*/0u, "HUB SET_HUB_DEPTH");
     }
 
+    // It answered its descriptor: an optional request it ignored before does not count.
+    hub_dev->ep0_timeouts = 0u;
     hub_dev->topology.is_hub = true;
     hub_dev->topology.hub_num_ports = hub_info.num_ports;
     hub_dev->topology.hub_ttt = hub_info.tt_think_time;

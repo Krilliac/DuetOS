@@ -722,6 +722,19 @@ void TestRefusingHubIsWalkedToTheEnd()
     EXPECT_EQ(CountRequests(ctrl, 0xA3, kReqGetStatus), u32(kHubPorts));
 }
 
+// An optional request it left unanswered before its descriptor costs a hub nothing.
+void TestHubThatAnswersAgainIsWalked()
+{
+    Runtime& rt = ResetWorld(/*enumerated=*/false);
+    g_devices[0].ep0_timeouts = 1;
+    bool past = false;
+    FakeController ctrl([&](const Setup& s)
+                        { return past ? Answer{Answer::Kind::Ok, {0, 0, 0, 0}} : HubDescriptors(s, &past); });
+    PortRecord hub_port{};
+    EnumerateHubDownstream(rt, g_controllers[0], hub_port, &g_devices[0], /*depth=*/0);
+    EXPECT_EQ(CountRequests(ctrl, 0xA3, kReqGetStatus), u32(kHubPorts));
+}
+
 // ---- a wait ends with the device ----
 
 // Slows every look at the event ring down, so that a wait which runs to its
@@ -809,6 +822,7 @@ int main()
     TestSilentDeviceIsGivenUp();
     TestSilentHubStopsTheWalk();
     TestRefusingHubIsWalkedToTheEnd();
+    TestHubThatAnswersAgainIsWalked();
     TestDetachIsNotHeldUpByAWait(); // last: a failed drain quarantines the record for good
     return duetos_host_test::finish_main("xhci_ep0_robust");
 }
