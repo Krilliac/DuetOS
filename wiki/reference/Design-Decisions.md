@@ -19016,3 +19016,98 @@ Rejected:
 - Applying the `win.*` rectangles only after the mode switch (not at all at boot): with no backend, a console boot or a refused mode the windows would keep their compiled-in positions until the restore gave up. They are applied at once for the boot screen and again, unclamped, when the kept mode is live.
 - Saving nothing while the kept mode is owed (a blanket autosave pause): theme, volume and every other key changed in that window would be lost on a crash. Only the `win.*` values are held.
 - Following the framebuffer with the controller after a `framebuffer` restart (re-programming VBE to the boot mode): it would silently drop the resolution the user chose and needs a window relayout from a driver-restart hook.
+
+## 2026-12-21 - UI sound cues are timed by a cyclic timer, not by a waiting task (LG-02)
+
+`SoundCue*` gates the PC speaker on (`PcSpeakerStart`) and returns; a 1-tick
+`Lock`-level cyclic ends each note. One cue sounds at a time and later ones are
+dropped. Before `SoundCueInit` there is no timer, so cues are silent rather
+than played synchronously.
+
+Rejected:
+- A worker task that plays queued cues with the blocking `PcSpeakerBeep`: it
+  needs a task, a queue and a wake path to do what a deadline check does, and a
+  queue would replay a burst of toasts as a long run of beeps.
+- A synchronous fallback for cues raised before the timer exists: it brings back
+  the stall on exactly the paths that cannot be seen to be early.
+
+`PcSpeakerBeep` stays blocking: the shell `beep` command and Win32 `Beep` are
+synchronous by contract.
+
+## 2026-12-21 - A calendar save never replaces a file the table does not hold (LG-03)
+
+`CalendarSave` overwrites `CALENDAR/<hash>.TXT` only when the in-memory table
+was read whole from it (or written to it), it still parses whole and its SHA-256
+is still the one read or written, so an edit made in Files or Notes is kept.
+Anything else is renamed to a `.BD0`..`.BD9` sibling first; with no free name, or a
+failed rename, the save is refused. An orphaned `.TMP` from an interrupted
+first save is set aside the same way, so it cannot block later saves.
+
+A power cut or a failed write after the rename leaves neither `.TXT` nor `.BAK`.
+A load that finds no document lists every kept `.BDn` in the window footer.
+
+Rejected:
+- Setting the file aside at load time: a transient read error would move a good
+  calendar out of sight although nothing was about to replace it.
+- Refusing every save after a bad load: the user could then never save again
+  without repairing the file by hand.
+- Promoting the orphaned `.TMP` to the document: `FatWriteAtomic` treats a temp
+  with no document as unverified, and it can be a partial write.
+- Staging the new document before setting the old one aside: it needs a hook
+  inside `FatWriteAtomic` and still has a moment with no document.
+- A toast from the load: the welcome toast replaces it at the first sign-in.
+- Naming one "newest" `.BDn` in the footer: a deleted name is reused, so the
+  digit records no order, and a write-time comparison would rest on the RTC.
+- Keeping the loaded document to compare byte for byte: a 4 KiB copy of the
+  user's events that logout would also have to scrub.
+
+## 2026-12-21 - The hung-task detector has its own task, off the heartbeat (LG-05)
+
+`HungTaskTick` runs on `khungtask`, which only sleeps and ticks. `kheartbeat`
+reads block devices (the ESP boot-slot record, LBA 0/1 of every disk in the
+health scan), and a wedged USB stick can hold such a read for ever.
+
+Rejected:
+- Moving only the boot-slot step to a worker task: the health scan's sector
+  reads stay on the heartbeat, so the detector could still be silenced, and the
+  next disk-touching heartbeat duty would reopen the hole.
+- A timeout on the USB mass-storage session lock alone: it bounds one driver,
+  not the detector's dependence on whatever the heartbeat calls.
+
+## 2026-12-21 - PE32 smoke signatures are skipped only on the booted kernel's word (LG-06)
+
+The kernel prints `[pe-compat-smoke] not built: <label>` for an empty fixture
+blob, and `profile-boot-smoke.sh ring3` drops that fixture's lines with a SKIP
+line each, except under `CI` / `GITHUB_ACTIONS`.
+
+Rejected:
+- A marker written by CMake into the build tree: the CI smoke job re-runs
+  `cmake --preset` on a runner without mingw around a prebuilt kernel, so the
+  marker would describe the wrong kernel.
+- Dropping the signatures whenever the host has no mingw: it describes the host
+  running the test, not the kernel under it.
+
+## 2026-12-21 - duet-pkg temp files are named per process (LG-08)
+
+`duet-pkg install` stages into `<dest>.<pid>.part`, so the leftover of a killed
+install cannot make `CREATE_NEW` fail on every retry.
+
+Rejected:
+- Unlinking a fixed `<dest>.part` before create: two installs of one
+  destination could then delete each other's temp, and the first would rename
+  the second's half-written file over `<dest>` after verifying only its own
+  buffer.
+
+## 2026-12-21 - AMD-Vi event-log restart runs from the poll, in spec order (LG-11)
+
+After an overflow the next `AmdViPollEvents` restarts logging as AMD spec 48882
+(rev 3.11) section 2.5.1 orders it: EventLogRun=0, EventLogEn=0, W1C
+EventOverflow, EventLogEn=1. EventOverflow stays latched until then.
+
+Rejected:
+- Restarting from the event-log IRQ: the EventLogRun wait is a bounded spin of
+  uncached reads, too long for interrupt context, and a faulting device could
+  make it recur.
+- W1C of EventOverflow in the drain (the old code): the unit stays stopped and
+  nothing records that it needs a restart.
+- Forcing EventLogEn=0 while EventLogRun=1: the spec gives no such step.

@@ -293,6 +293,7 @@
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/osk.h"
 #include "drivers/video/shadow.h"
+#include "drivers/video/sound_cue.h"
 #include "drivers/video/svg.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/app_widgets/app_palette.h"
@@ -2200,6 +2201,8 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // load-bearing on the first slice to gate behind kBootSelfTests.
     duetos::time::CyclicInstall();
     duetos::time::CyclicSelfTest();
+    // UI sound cues end their notes from a cyclic timer.
+    duetos::drivers::video::SoundCueInit();
 
     // Security self-tests that need a live lease clock and a scheduled boot
     // task. The security block in BootBringupDesktop runs before HPET/timekeeper
@@ -3378,7 +3381,7 @@ void BootBringupDevices(bool force_net_smoke)
     // still toggle back with M (memory).
     duetos::apps::files::FilesPromoteToDisk();
 
-    // The Calendar table is per user (CALENDAR/<8 hex>.TXT): there is no
+    // The Calendar table is per user (CALENDAR/<64 hex>.TXT): there is no
     // desktop session yet, so it is loaded when the login gate hands the
     // desktop to a session (login.cpp HandDesktopTo), not here.
 

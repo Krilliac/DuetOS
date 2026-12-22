@@ -274,8 +274,10 @@ edited at the GRUB prompt to name the pending slot is therefore still
 believed (a `// GAP:` in `ResolveRunningSlot`).
 
 Both steps take the FAT32 best-effort lock and retry on the next beat
-if it is contended, so the hung-task watchdog never blocks on the
-filesystem; the confirm step never runs before the attempt was charged.
+if it is contended; the confirm step never runs before the attempt was
+charged. The reads made under that lock can still wedge (USB mass storage
+has no timeout on its session lock), so the hung-task detector does not
+run on the heartbeat: it has its own task (`khungtask`).
 With no volume that has the ESP `/boot` layout (dev boots) or a
 read-only ESP, the transition is applied in RAM only; the no-layout
 case is logged once at INFO. A write failure is retried on up to three

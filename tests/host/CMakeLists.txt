@@ -11601,3 +11601,66 @@ target_compile_definitions(test_settings_saved_mode PRIVATE DUETOS_HOST_TEST=1)
 # fx-modeset: a runtime resolution change has one way in (DesktopSetResolution),
 # so no caller can skip the window relayout or the compositor lock.
 add_test(NAME modeset_single_path_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-modeset-single-path-contract.py")
+
+# LG-02: UI sound cues are raised under the compositor lock, so a caller must
+# never wait out the tone.
+add_host_test(sound_cue)
+target_sources(test_sound_cue PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/sound_cue.cpp")
+target_include_directories(test_sound_cue PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+
+# LG-03: the per-user calendar file survives interrupted saves and is never
+# replaced while it holds something the event table does not.
+add_host_test(calendar_persist)
+target_sources(
+    test_calendar_persist
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/user_scope.cpp"
+)
+target_include_directories(test_calendar_persist PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+host_kernel_function(calendar_persist apps/calendar.cpp "bool ValidDate" calendar_persist_valid_date)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool CalendarAddEvent" calendar_persist_add_event)
+fuvm_extract_span(
+    calendar_persist
+    apps/calendar.cpp
+    "constexpr const char kUserCalendarDir[]"
+    "constexpr u32 kFileBufCap = kMaxEvents * (kLineMax + 1) + 16;"
+    calendar_persist_constants
+)
+host_kernel_function(calendar_persist apps/calendar.cpp "void EmitU32" calendar_persist_emit)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool ParseU32" calendar_persist_parse_u32)
+host_kernel_function(calendar_persist apps/calendar.cpp "u32 SerialiseEvents" calendar_persist_serialise)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool SaveToPaths" calendar_persist_save_paths)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool ReadDocument" calendar_persist_read_document)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool ParseDocument" calendar_persist_parse_document)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool LoadFromPath" calendar_persist_load_path)
+fuvm_extract_span(calendar_persist apps/calendar.cpp "struct StoredEvent" "};" calendar_persist_stored_event)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool CalendarFirstEventText" calendar_persist_first_event_text)
+host_kernel_function(calendar_persist apps/calendar.cpp "void ScrubSlot" calendar_persist_scrub_slot)
+host_kernel_function(calendar_persist apps/calendar.cpp "void RefreshFooterText" calendar_persist_footer)
+host_kernel_function(calendar_persist apps/calendar.cpp "void CalendarResetForLogout" calendar_persist_reset)
+host_kernel_function_optional(calendar_persist apps/calendar.cpp "bool KeptAsideName" calendar_persist_aside_name)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool SetAside" calendar_persist_set_aside)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool PrepareSave" calendar_persist_prepare_save)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool CalendarSave" calendar_persist_save)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool CalendarLoad" calendar_persist_load)
+host_kernel_function(calendar_persist apps/calendar.cpp "void CalendarAnnounceSave" calendar_persist_announce)
+fuvm_extract_span(
+    calendar_persist
+    core/boot_tasks.cpp
+    "if (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::calendar::CalendarWindow())"
+    "[ui] ^S calendar save FAILED\\n\");"
+    calendar_persist_ctrl_s
+)
+
+# LG-05: the hung-task detector keeps running while the heartbeat is stuck in
+# block I/O.
+add_host_test(hung_task_watch)
+target_include_directories(test_hung_task_watch PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+host_kernel_function(hung_task_watch diag/heartbeat.cpp "void StartHeartbeatThread" hung_task_watch_start)
+host_kernel_function(hung_task_watch diag/heartbeat.cpp "[[noreturn]] void HungTaskWatchMain" hung_task_watch_main)
+
+# LG-09: a replayed domain dump ends where its own record ends.
+add_host_test(domain_dump_replay)
+target_sources(test_domain_dump_replay PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/domain_dump.cpp")
+target_include_directories(test_domain_dump_replay PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")

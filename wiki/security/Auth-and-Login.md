@@ -820,8 +820,8 @@ volatile stores. `LoginDesktopScrubSelfTest` pins the row names so a dropped
 hook fails the boot self-test.
 
 Calendar events and browser bookmarks are per user on the FAT volume:
-`CALENDAR/<8 hex>.TXT` and `BOOKMARK/<8 hex>.TXT` (FNV-1a 32 of the account
-name, the Notes scheme; `kernel/apps/user_scope.h`). They are loaded when the
+`CALENDAR/<64 hex>.TXT` and `BOOKMARK/<64 hex>.TXT` (SHA-256 of the account
+name; `kernel/apps/user_scope.h`). They are loaded when the
 desktop is handed to a session and refuse to save without a Local session or
 after the session changed. The pre-per-user root `CALENDAR.TXT` and
 `BOOKMARK.TXT` are never read again (their owner is unknown) and stay on disk;

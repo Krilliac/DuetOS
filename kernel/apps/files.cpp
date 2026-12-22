@@ -1271,10 +1271,7 @@ void RefreshFat32OutsideLock(const char* notify_msg)
 // AuthLocalConsoleIsAdmin. Checked at the commit point of every mutation,
 // not when a dialog opens, because the session can change while it is up.
 // `locked` says whether the caller already holds the compositor lock
-// (key and menu handlers) or not (dialog and drop callbacks). The refusal
-// buzz plays only when unlocked: SoundCueError blocks for 150 ms and must
-// not run under the compositor lock (sound_cue.h), so a locked caller's
-// refusal is the warning toast alone.
+// (key and menu handlers) or not (dialog and drop callbacks).
 bool FatMutationAllowed(bool locked)
 {
     if (duetos::core::AuthLocalConsoleIsAdmin())
@@ -1284,10 +1281,10 @@ bool FatMutationAllowed(bool locked)
     duetos::drivers::video::NotifyShowKind("files: changing the disk requires admin",
                                            duetos::drivers::video::NotifyKind::Warning);
     if (!locked)
-    {
         duetos::drivers::video::CompositorUnlock();
-        duetos::drivers::video::SoundCueError();
-    }
+    // The warning toast buzzes only the first time its text is pushed; a
+    // repeated refusal needs its own buzz. Cues coalesce, so never two.
+    duetos::drivers::video::SoundCueError();
     return false;
 }
 
