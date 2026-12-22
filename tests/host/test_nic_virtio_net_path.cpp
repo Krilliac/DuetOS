@@ -22,11 +22,21 @@ namespace
 duetos::u32 g_marked_offline = 0;
 
 // Guest memory. The bus address of a page is its hosted address.
+std::vector<void*> g_dma_pages;
+
 void* DmaPages(duetos::u64 bytes)
 {
     void* const memory = std::aligned_alloc(4096, (bytes + 4095u) & ~duetos::u64{4095u});
     std::memset(memory, 0, (bytes + 4095u) & ~duetos::u64{4095u});
+    g_dma_pages.push_back(memory);
     return memory;
+}
+
+void FreeDmaPages()
+{
+    for (void* const memory : g_dma_pages)
+        std::free(memory);
+    g_dma_pages.clear();
 }
 } // namespace
 
@@ -153,7 +163,8 @@ void ResetState(NetState& state)
     state.layout.notify_off_multiplier = 4;
     g_rx_ring.Attach(state.rxq, 0, contract::kRxSlots);
     g_tx_ring.Attach(state.txq, 1, kVirtqDefaultSize);
-    EXPECT_TRUE(AllocatePacketBuffers(state)); // leaked: the test is short
+    FreeDmaPages();
+    EXPECT_TRUE(AllocatePacketBuffers(state));
     EXPECT_TRUE(driver_lifetime::DriverOperationGateOpen(&state.operations));
     for (u16 slot = 0; slot < contract::kRxSlots; ++slot)
         PostRxDescriptor(state, slot);
@@ -343,5 +354,6 @@ int main()
     TestFullRingRefusesUntilOneSendCompletes();
     TestForgedCompletionFaultsTheDevice();
     TestVanishedDeviceIsReportedOffline();
+    FreeDmaPages();
     return ::duetos_host_test::finish_main("nic_virtio_net_path");
 }
