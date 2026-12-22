@@ -246,7 +246,8 @@ portable `IoUringEngine` runs the ring:
   mapping, its `map_refs` and the frames stay as they were and `munmap` returns
   `-EBUSY`, as it does for a memfd mapping. At process exit such a mapping is
   dropped after the address space is destroyed. `execve` unmaps every ring of the
-  caller together with its memfd mappings.
+  caller together with its memfd mappings, and so does the native `SYS_EXECVE`
+  (which refuses to run with memfd mappings).
 
 Host coverage: `tests/host/test_iouring_nodrop_link_w3be.cpp`,
 `test_iouring_b2_wave16.cpp`, `test_iouring_refused_unmap.cpp` (refused unmap,

@@ -393,8 +393,8 @@ struct AddressSpace
     // Same protocol: set when a reservation release finds a live lease in its
     // range and leaves the row `closing` for the lease release to finish.
     u8 deferred_reservation_release;
-    // Set (release) once the last owner has begun the final release:
-    // AddressSpaceTryRetain refuses from then on.
+    // Set once the last owner has begun the final release
+    // (AddressSpaceBeginLastRelease): AddressSpaceTryRetain refuses from then on.
     u8 retiring;
     u8 _pad_acm;
 
@@ -969,8 +969,8 @@ void AddressSpaceRetain(AddressSpace* as);
 /// Non-panicking checked retain used by weak observers (such as page-cache
 /// truncate revocation). Atomically increments `as->refcount` iff it is
 /// strictly greater than zero and unsaturated; returns false when teardown has
-/// already started (refcount == 0, or AddressSpaceReleaseAsLastOwner is
-/// waiting).
+/// already started (refcount == 0, or the last owner called
+/// AddressSpaceBeginLastRelease).
 bool AddressSpaceTryRetain(AddressSpace* as);
 
 /// Drop a reference. When the last reference goes away, walks the
@@ -982,10 +982,25 @@ bool AddressSpaceTryRetain(AddressSpace* as);
 /// context because teardown takes mutation_lock and may sleep.
 void AddressSpaceRelease(AddressSpace* as);
 
+/// How long a reference that should last a moment may hold up a process exit
+/// before the log says so, and how often it says so again (100 Hz ticks).
+inline constexpr u64 kAddressSpaceRefStallTicks = 100;
+inline constexpr u64 kAddressSpaceRefStallRepeatTicks = 3000;
+
+/// Ask to give up the owner's reference: AddressSpaceTryRetain hands out no new
+/// ones from here on. Returns true when the owner's is the only one left; it
+/// stays the only one, so AddressSpaceReleaseAsLastOwner will not wait. False:
+/// somebody still holds a short reference, call again later. Any context, never
+/// sleeps. The caller owns a reference and no task may run on `as` any more.
+bool AddressSpaceBeginLastRelease(AddressSpace* as);
+
 /// Drop the owner's reference and return only when `as` is destroyed: no PTE is
 /// left, so frames that were borrowed into it may be freed. Short references of
 /// others (a truncate revoking pages, a debugger read) are waited for, and
-/// AddressSpaceTryRetain gives out no new ones. Task context, may sleep; the
+/// AddressSpaceTryRetain gives out no new ones. A holder can take long (it may be
+/// suspended, or a truncate may first revoke pages of other address spaces), so
+/// the reaper calls this only after AddressSpaceBeginLastRelease returned true;
+/// a wait of over a second is logged. Task context, may sleep; the
 /// caller must hold no lock that such a reference holder could need, and no
 /// task may still run on `as`. nullptr is a no-op.
 void AddressSpaceReleaseAsLastOwner(AddressSpace* as);

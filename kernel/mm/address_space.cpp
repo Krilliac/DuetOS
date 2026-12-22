@@ -37,6 +37,7 @@
 #include "cpu/critical.h"
 #include "cpu/ipi_call.h"
 #include "cpu/percpu.h"
+#include "debug/probes.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
 #include "mm/kpti_roots.h"
@@ -4689,10 +4690,19 @@ bool AddressSpaceTryRetain(AddressSpace* as)
             return false;
         }
         const u64 next = cur + 1;
-        if (__atomic_compare_exchange_n(&as->refcount.value, &cur, next, /*weak=*/false, __ATOMIC_ACQ_REL,
+        if (__atomic_compare_exchange_n(&as->refcount.value, &cur, next, /*weak=*/false, __ATOMIC_SEQ_CST,
                                         __ATOMIC_ACQUIRE))
         {
-            return true;
+            // The last owner stores `retiring`, then reads the count; this
+            // raises the count, then reads `retiring`. One of the two sees the
+            // other, so the owner never misses a reference that lasts.
+            if (__atomic_load_n(&as->retiring, __ATOMIC_SEQ_CST) == 0)
+            {
+                return true;
+            }
+            // Cannot reach zero: the owner claims its reference only at 1.
+            __atomic_sub_fetch(&as->refcount.value, 1, __ATOMIC_ACQ_REL);
+            return false;
         }
     }
 }
@@ -4703,14 +4713,25 @@ namespace
 void DestroyAddressSpace(AddressSpace* as);
 } // namespace
 
+bool AddressSpaceBeginLastRelease(AddressSpace* as)
+{
+    if (as == nullptr)
+    {
+        return true;
+    }
+    __atomic_store_n(&as->retiring, u8{1}, __ATOMIC_SEQ_CST);
+    return __atomic_load_n(&as->refcount.value, __ATOMIC_SEQ_CST) == 1;
+}
+
 void AddressSpaceReleaseAsLastOwner(AddressSpace* as)
 {
     if (as == nullptr)
     {
         return;
     }
-    __atomic_store_n(&as->retiring, u8{1}, __ATOMIC_RELEASE);
-    for (;;)
+    (void)AddressSpaceBeginLastRelease(as);
+    u64 next_report = kAddressSpaceRefStallTicks;
+    for (u64 waited = 0;; ++waited)
     {
         // Claim 1 -> 0 in one step: a TryRetain that passed the `retiring`
         // check before the store above either raised the count already (and is
@@ -4724,6 +4745,12 @@ void AddressSpaceReleaseAsLastOwner(AddressSpace* as)
         if (refs == 0)
         {
             PanicAs("AddressSpaceReleaseAsLastOwner on AS with refcount==0", reinterpret_cast<u64>(as));
+        }
+        if (waited == next_report)
+        {
+            KLOG_WARN_V("mm/as", "release waits for an address-space reference that stays; refcount", refs);
+            KBP_PROBE_V(::duetos::debug::ProbeId::kAsReleaseStalled, refs);
+            next_report += kAddressSpaceRefStallRepeatTicks;
         }
         sched::SchedSleepTicks(1);
     }

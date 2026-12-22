@@ -298,11 +298,17 @@ the rest to the next reservation, exec or the destruction of the address space.
 Host test: `test_as_reservation_lease`.
 
 A process owns the only lasting reference on its address space; a truncate of a
-mapped file and a debugger read hold one for a moment. Process exit therefore
-drops its reference with `AddressSpaceReleaseAsLastOwner`: it hands out no new
-short references, waits for the ones that exist, and returns once the page
-tables are gone. Only then does exit release section and memfd frames whose exact
-unmap was refused. Host test: `test_exit_as_shared_ref`.
+mapped file and a debugger read hold one for a moment. Process exit first calls
+`AddressSpaceBeginLastRelease`: no new short references are handed out, and if
+one exists the reaper puts this exit aside and retries it every tick, because the
+holder may be suspended inside the kernel and the one reaper serves every process
+(see [Process Model](Process-Model.md)). `AddressSpaceReleaseAsLastOwner` then
+drops the owner's reference and returns once the page tables are gone. Only after
+that does exit release section and memfd frames whose exact unmap was refused.
+An aborted process creation has no reaper to hold up and waits in
+`AddressSpaceReleaseAsLastOwner` itself. Either wait logs a warning with the
+reference count and fires the probe `mm.as_release_stalled` after one second, then
+every 30 seconds. Host test: `test_exit_as_shared_ref`.
 
 ## File Page Cache
 

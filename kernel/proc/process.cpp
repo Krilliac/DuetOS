@@ -9,6 +9,7 @@
 #include "core/sys_checkpoint_livepatch.h"
 #include "ipc/kfile.h"
 #include "ipc/kobject.h"
+#include "ipc/kwait_list.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "diag/fix_journal.h"
@@ -2836,8 +2837,9 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     // Drop the AS reference we took at create. Tasks retain Process rather
     // than its AddressSpace, so Process remains the sole owner even when it
     // has multiple tasks. Others hold a reference only for a moment (a truncate
-    // of a mapped file, a debugger read); this waits for them, so the AS is
-    // destroyed when it returns: user-half tables freed, backing frames
+    // of a mapped file, a debugger read). The reaper comes here only once they
+    // are gone (ProcessDeferExitFromReaper); a creator abort waits for them. The
+    // AS is destroyed when this returns: user-half tables freed, backing frames
     // returned, PML4 frame returned.
     // An aborted private fork child may already have released its sole-owned
     // AddressSpace inline during memfd rollback, leaving `p->as == nullptr`.
@@ -3332,6 +3334,53 @@ void ProcessCompleteExitFromReaper(Process* process)
     ::duetos::fs::locks::ReleasePosixOwner(process->pid);
     ::duetos::subsystems::linux::internal::LinuxVforkRelease(process->pid);
     ::duetos::subsystems::linux::internal::LinuxPidfdExitWake();
+}
+
+namespace
+{
+// Exits held up by an address-space reference. Only the reaper touches the
+// list, so it has no lock.
+Process* g_deferred_exits = nullptr;
+} // namespace
+
+bool ProcessDeferExitFromReaper(Process* process)
+{
+    if (mm::AddressSpaceBeginLastRelease(process->as))
+        return false;
+    ProcessRetain(process);
+    process->exit_deferred_report_tick = sched::SchedNowTicks() + mm::kAddressSpaceRefStallTicks;
+    process->exit_deferred_next = g_deferred_exits;
+    g_deferred_exits = process;
+    return true;
+}
+
+bool ProcessRetryDeferredExitsFromReaper()
+{
+    Process** link = &g_deferred_exits;
+    while (*link != nullptr)
+    {
+        Process* process = *link;
+        if (mm::AddressSpaceBeginLastRelease(process->as))
+        {
+            *link = process->exit_deferred_next;
+            process->exit_deferred_next = nullptr;
+            ProcessCompleteExitFromReaper(process);
+            ipc::KWaitListSignal(&process->exit_waiters);
+            ProcessRelease(process);
+            continue;
+        }
+        const u64 now = sched::SchedNowTicks();
+        if (now >= process->exit_deferred_report_tick)
+        {
+            const u64 refs = __atomic_load_n(&process->as->refcount.value, __ATOMIC_RELAXED);
+            KLOG_WARN_2V("core/process", "exit waits for an address-space reference that stays", "pid", process->pid,
+                         "refcount", refs);
+            KBP_PROBE_V(::duetos::debug::ProbeId::kAsReleaseStalled, refs);
+            process->exit_deferred_report_tick = now + mm::kAddressSpaceRefStallRepeatTicks;
+        }
+        link = &process->exit_deferred_next;
+    }
+    return g_deferred_exits != nullptr;
 }
 
 void ProcessRelease(Process* p)

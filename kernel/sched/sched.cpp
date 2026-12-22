@@ -11245,6 +11245,7 @@ bool DriveServiceRuntimeMaintenance()
         arch::Sti();
 
         const bool service_runtime_work_pending = DriveServiceRuntimeMaintenance();
+        const bool exits_deferred = core::ProcessRetryDeferredExitsFromReaper();
 
         // Detach the entire zombie list. `SchedFinishTaskSwitch`
         // adds new zombies under `g_sched_lock` (the SMP-safe
@@ -11264,7 +11265,7 @@ bool DriveServiceRuntimeMaintenance()
         sync::IrqFlags wait_flags = sync::SpinLockAcquire(g_sched_lock);
         if (g_zombies == nullptr)
         {
-            if (service_runtime_work_pending)
+            if (service_runtime_work_pending || exits_deferred)
             {
                 // Never poll while holding g_sched_lock. A one-tick park gives
                 // a peer resumed by terminal ChannelCore close a fair chance
@@ -11541,7 +11542,12 @@ bool DriveServiceRuntimeMaintenance()
                     // runtime drain, cycle-breaking hooks, observer queueing,
                     // release publication of Exited, and post-publication
                     // wakes. No scheduler lock or VM transaction is held here.
-                    core::ProcessCompleteExitFromReaper(dead_process);
+                    // An exit that would have to wait for somebody else's
+                    // address-space reference is retried on a later pass.
+                    if (!core::ProcessDeferExitFromReaper(dead_process))
+                    {
+                        core::ProcessCompleteExitFromReaper(dead_process);
+                    }
                 }
                 // Other processes may wait on this thread or this process.
                 ipc::KWaitListSignal(&dead_process->exit_waiters);

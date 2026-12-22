@@ -41,7 +41,10 @@ context switch remains a single pointer load.
    `ProcessRelease` on each task death.
 4. **Exiting**: at last-task exit, `TeardownProcessRuntimeResources`
    releases the handle tables, sockets and address space. The AS destructor
-   unmaps every user-half page and returns frames.
+   unmaps every user-half page and returns frames. If another task still holds
+   a short reference on the address space, the reaper leaves the process Exiting
+   with its resources, keeps reaping others, and retries on each pass
+   (`ProcessDeferExitFromReaper`, `ProcessRetryDeferredExitsFromReaper`).
 5. **Exited**: the `Process` record stays for waiters and other handle
    holders until the last reference drops; then `ProcessRelease` frees it.
 

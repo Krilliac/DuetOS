@@ -195,7 +195,7 @@ class ServiceProcessEndpointTeardownContract(unittest.TestCase):
             "arch::Sti()",
             "DriveServiceRuntimeMaintenance()",
             "SpinLockAcquire(g_sched_lock)",
-            "if (service_runtime_work_pending)",
+            "if (service_runtime_work_pending || exits_deferred)",
             "SpinLockRelease(g_sched_lock, wait_flags)",
             "SchedSleepTicks(1)",
             "WaitQueueBlockCurrentLocked(&g_reaper_wq)",
