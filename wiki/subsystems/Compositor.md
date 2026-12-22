@@ -1377,6 +1377,15 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
 - **Concurrent `TrackPopupMenu` from two PE processes**: serialise
   on the single-instance kernel menu — the second caller cancels
   with action_id = 0 and returns immediately.
+- **A closed popup always answers its caller.** The call waits without a
+  timeout, so the popup's menu is opened with a cancel callback
+  (`MenuSetCancelNotify`, `TrackPopupMenuCancelled`): whatever closes it
+  without a pick (a click outside, Esc, another overlay or menu, the
+  start key, a resolution change) completes the call with 0. The two
+  reader branches that deliver a pick close with `MenuCloseAfterPick`.
+  Until 2026-12-22 each closer had to complete the popup itself; the
+  mode-change relayout and the start key on the Aero themes did not, the
+  program hung and every later popup was refused.
 - **PE `SetCursor`**: live. Win32 PEs request a cursor shape via
   `user32!SetCursor(LoadCursor(NULL, IDC_*))`, which marshals
   through `SYS_GDI_SET_CURSOR` (174). The handler stamps the
