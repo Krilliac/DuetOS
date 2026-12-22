@@ -15,6 +15,8 @@
 //      next press of the key is a press.
 //   7. A keyboard that is reset sends no releases: the reader gives them once,
 //      and the prompt's bookkeeping forgets the keys with it.
+//   8. A modifier or a prefix that one of the two takes while the other is
+//      between its pop and its decode is not lost and not stale.
 #include "host_test_helper.h"
 
 #include "drivers/input/held_keys.h"
@@ -43,9 +45,12 @@ IrqFlags SpinLockAcquire(SpinLock&)
     g_lock.lock();
     return IrqFlags{0};
 }
+thread_local void (*g_after_release)() = nullptr; // another CPU, right after the next release
 void SpinLockRelease(SpinLock&, IrqFlags)
 {
     g_lock.unlock();
+    if (g_after_release != nullptr)
+        std::exchange(g_after_release, nullptr)();
 }
 } // namespace duetos::sync
 
@@ -425,6 +430,114 @@ void ResetWithKeysDown()
     ReaderGetsNothing();
 }
 
+// The prompt opens on another CPU right after the reader's next pop, takes the
+// rest of the ring and closes, all before the reader decodes its byte.
+void PromptTakesTheRestAfterTheNextPop()
+{
+    g_inject_served_last = false; // the reader looks at the injected events first
+    duetos::sync::g_after_release = []
+    {
+        duetos::sync::g_after_release = []
+        {
+            Ps2KeyboardCaptureBegin();
+            Ps2KeyboardCaptureEnd();
+        };
+    };
+}
+
+void PromptOpensBetweenPopAndDecode()
+{
+    constexpr u8 kLShift = 0x2A;
+    duetos::sched::g_on_block = [] { Inject('#'); };
+    // Shift goes down at the reader and up at the prompt.
+    Ps2Irq({kLShift, static_cast<u8>(kLShift | kUp)});
+    PromptTakesTheRestAfterTheNextPop();
+    ReaderGets(kKeyNone, false, kKeyModShift);
+    EXPECT_FALSE(Ps2KeyboardRawPending());
+    ReaderGets(kKeyNone, true, 0);
+    Ps2Irq({kA, static_cast<u8>(kA | kUp)});
+    ReaderGets('a', false, 0);
+    ReaderGets('a', true, 0);
+
+    // Right Ctrl goes down: the reader has the prefix, the prompt the key.
+    Ps2Irq({kE0, kLCtrl});
+    PromptTakesTheRestAfterTheNextPop();
+    bool empty = false;
+    (void)ReadKeyRings(&empty);
+    EXPECT_TRUE(empty);
+    EXPECT_FALSE(Ps2KeyboardRawPending());
+    Ps2Irq({kA, static_cast<u8>(kA | kUp), kE0, static_cast<u8>(kLCtrl | kUp)});
+    ReaderGets('a', false, kKeyModCtrl);
+    ReaderGets('a', true, kKeyModCtrl);
+    ReaderGets(kKeyNone, true, 0);
+    ReaderGetsNothing();
+}
+
+// The keyboard is reset at the prompt with Shift down: it is up for the prompt
+// and the programs. Shift pressed after the reset stays down for both.
+void ResetAtThePromptWithShiftDown()
+{
+    constexpr u8 kLShift = 0x2A;
+    duetos::sched::g_on_block = [] { Inject('#'); };
+    Ps2Irq({kLShift});
+    ReaderGets(kKeyNone, false, kKeyModShift);
+    Ps2KeyboardCaptureBegin();
+    g_reset_at = g_ring_head;
+    Ps2Irq({kA, static_cast<u8>(kA | kUp), kLShift});
+    EXPECT_EQ(Ps2KeyboardTryReadChar(), 'a');
+    Ps2KeyboardCaptureEnd();
+    Ps2Irq({kA, static_cast<u8>(kA | kUp), static_cast<u8>(kLShift | kUp)});
+    ReaderGets('A', false, kKeyModShift);
+    ReaderGets('A', true, kKeyModShift);
+    ReaderGets(kKeyNone, true, 0);
+    ReaderGetsNothing();
+}
+
+// The reader decodes on one CPU while a prompt decodes on the other. Every
+// modifier that goes down goes up again, so none is down at the end.
+void TwoCpusDecode()
+{
+    u32 stuck = 0;
+    for (int round = 0; round < 300; ++round)
+    {
+        for (int i = 0; i < 10; ++i)
+            Ps2Irq({0x2A, kE0, kLCtrl, 0xAA, kE0, static_cast<u8>(kLCtrl | kUp)});
+        std::atomic<int> ready{0};
+        const auto start = [&]
+        {
+            ++ready;
+            while (ready != 2)
+                std::this_thread::yield();
+        };
+        std::thread prompt(
+            [&]
+            {
+                start();
+                while (Ps2KeyboardRawPending())
+                    (void)Ps2KeyboardTryReadChar();
+            });
+        std::thread reader(
+            [&]
+            {
+                start();
+                while (Ps2KeyboardRawPending())
+                {
+                    bool empty = false;
+                    (void)ReadKeyRings(&empty);
+                }
+            });
+        prompt.join();
+        reader.join();
+        stuck += g_mods.held != 0;
+        KeyEvent ev{};
+        while (InjectRingPop(&ev))
+        {
+        }
+    }
+    std::printf("two CPUs decode: a modifier is stuck after %u of 300 rounds\n", stuck);
+    EXPECT_EQ(stuck, 0u);
+}
+
 // A look at the keyboard (KeyboardLookAhead) while the prompt has the scan
 // codes: an injected event is found although a scan code waits in the ring.
 void ALookFindsInjectedKeysWhileCaptured()
@@ -448,6 +561,7 @@ int main()
 {
     using namespace duetos::drivers::input;
     g_test_lower[kA] = 'a';
+    g_test_upper[kA] = 'A';
     g_test_lower[kN] = 'n';
     g_test_lower[0x02] = '1';
     g_test_upper[0x02] = '!';
@@ -459,5 +573,8 @@ int main()
     TheReleaseNamesTheKeyThatWasPressed();
     ResetWithKeysDown();
     ALookFindsInjectedKeysWhileCaptured();
+    PromptOpensBetweenPopAndDecode();
+    ResetAtThePromptWithShiftDown();
+    TwoCpusDecode();
     return ::duetos_host_test::finish_main("ps2_prompt_capture");
 }
