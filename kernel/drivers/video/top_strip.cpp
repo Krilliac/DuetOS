@@ -697,9 +697,12 @@ void TopStripMenuRedraw()
     const TopStripLayout lay = CurrentTopLayout();
     if (!lay.visible)
     {
-        // The strip went away with its drop-down open: it does not come back
-        // open. (This frame paints everything anew, no snapshot to drop.)
+        // The strip went away: it does not come back with its drop-down open
+        // or a header lit. (This frame paints everything anew, no snapshot to
+        // drop.)
         g_open_menu_idx = -1;
+        g_hover_kind = TopStripHitKind::None;
+        g_hover_index = 0u;
         return;
     }
     const auto info = FramebufferGet();

@@ -945,6 +945,11 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
             CloseOverlaysForQuickLauncher();
             duetos::u32 vx = 0, vy = 0, vw = 0, vh = 0;
             TaskbarVolumeBounds(&vx, &vy, &vw, &vh);
+            if (vw == 0u)
+            {
+                // The Aero dock has the Control Center pill in this place.
+                TaskbarControlCenterBounds(&vx, &vy, &vw, &vh);
+            }
             const duetos::u32 fw = VolumeFlyoutWidth();
             const duetos::u32 fh = VolumeFlyoutHeight();
             const duetos::u32 ax = (vx + vw > fw) ? (vx + vw - fw) : 0u;
@@ -968,6 +973,11 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
             CloseOverlaysForQuickLauncher();
             duetos::u32 nx = 0, ny = 0, nw = 0, nh = 0;
             TaskbarNetCellBounds(&nx, &ny, &nw, &nh);
+            if (nw == 0u)
+            {
+                // The Aero dock has the Control Center pill in this place.
+                TaskbarControlCenterBounds(&nx, &ny, &nw, &nh);
+            }
             constexpr duetos::u32 kFullW = 320u;
             NetPanelOpen(0u, 0u, NetPanelMode::Full);
             const duetos::u32 fh = NetPanelHeight();
@@ -2561,7 +2571,12 @@ void KbdReaderTask(void*)
         {
             if (ctrl && !shift && (ev.code == 'c' || ev.code == 'C'))
             {
-                duetos::core::ShellInterruptLine();
+                // Like the plain keys below: for the user's shell while it has
+                // the console, else for the kernel's.
+                if (duetos::core::ProcessFeedStdinFocusChar('\x03'))
+                    duetos::core::ShellInterrupt();
+                else
+                    duetos::core::ShellInterruptLine();
                 SerialWrite("[ui] ^C console\n");
                 continue;
             }
