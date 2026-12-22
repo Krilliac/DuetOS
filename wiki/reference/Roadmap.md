@@ -1280,7 +1280,10 @@ disk quotas, and NFSv3 client have all landed — see owning pages under
   into `stack.cpp` ingress/egress or call `FwEvaluatePacket` there. No bridge
   code exists in `kernel/net`.)
 - **Wi-Fi depth** — roaming, the group key handshake (after an AP rekeys its
-  GTK, broadcast frames are lost) and first real hardware `WirelessDevice` driver
+  GTK, broadcast frames are lost), scans that name the network to join in
+  `ssid_filter` and profiles that remember a WPA3 network (until then a flood of
+  32 or more stronger forged beacons can hide the WPA3 entry, and a WPA2-PSK
+  fake of the same name collects a handshake) and first real hardware `WirelessDevice` driver
   (`ath9k_htc` HTC/WMI or `iwlwifi` live rings; software CCMP-128 default +
   GCMP-128 data plane, WPA3-SAE, and iwlwifi firmware load landed).
   (backlog: `ledger-roadmap:tier5-roadmap-claims-landed-features-open`,

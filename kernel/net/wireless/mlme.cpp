@@ -201,6 +201,24 @@ u32 MlmeBuildPskRsnIe(EapolAkmSuite akm, u8* out, u32 cap, bool mfp_capable)
     return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
 }
 
+namespace
+{
+// Message 3 of the 4-way handshake must repeat the RSN element and the RSNXE
+// byte for byte; without a complete copy that check cannot be made.
+bool RsnElementsCaptured(const BeaconParsed& bss)
+{
+    return bss.rsn_ie_raw_len != 0u && !bss.rsn_ie_raw_overflow && !bss.rsnxe_raw_overflow;
+}
+} // namespace
+
+bool MlmeWpa3RulesOutPsk(const BeaconParsed& bss, bool driver_verifies_mgmt_protection)
+{
+    if (!BeaconOffersWpa3Personal(bss))
+        return false;
+    const auto akm = MlmeSelectRsnAkm(bss, driver_verifies_mgmt_protection, false);
+    return !akm.has_value() || akm.value() == EapolAkmSuite::Sae || !RsnElementsCaptured(bss);
+}
+
 u32 MlmeBuildSaeRsnIe(const u8* pmkid_or_null, u8* out, u32 cap)
 {
     const bool has_pmkid = (pmkid_or_null != nullptr);
@@ -1310,9 +1328,7 @@ BssVerdict JudgeBss(const BeaconParsed& bss, const MlmeConnectRequest& req, bool
     auto akm = MlmeSelectRsnAkm(bss, driver_verifies_mgmt_protection, req.require_wpa3);
     if (!akm.has_value())
         return RefuseBss(BssRefusal::NoUsableAkm, akm.error());
-    // Message 3 of the 4-way handshake must repeat these elements byte for
-    // byte; without a complete copy that check cannot be made.
-    if (bss.rsn_ie_raw_len == 0u || bss.rsn_ie_raw_overflow || bss.rsnxe_raw_overflow)
+    if (!RsnElementsCaptured(bss))
         return RefuseBss(BssRefusal::RsnElementMissing, ErrorCode::Unsupported);
     if (!have_passphrase)
         return RefuseBss(BssRefusal::NeedsPassphrase, ErrorCode::InvalidArgument);
@@ -1349,7 +1365,11 @@ struct BssChoice
 // and then a PSK entry of the same name may be a fake set up to collect a
 // handshake for guessing the passphrase offline. A caller that wants exactly
 // that access point names it in `desired_bssid`, which leaves the others out of
-// the decision.
+// the decision. A forged beacon with the address of the WPA3 access point itself
+// is dealt with in the scan table, which keeps the stricter element.
+//
+// GAP: only what the scan table holds is seen; see ScanKeepRank in wdev.cpp -
+// revisit when saved profiles can remember that a network was WPA3.
 //
 // Equally good entries are told apart by signal strength.
 void ChooseBss(const WirelessDevice& wdev, const MlmeConnectRequest& req, BssChoice* choice)
