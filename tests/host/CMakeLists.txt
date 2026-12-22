@@ -11417,6 +11417,20 @@ host_kernel_function(win_timer_loop drivers/video/widget.cpp "u64 WindowCadenceN
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WindowCadenceStep" wtl_step)
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "u64 WindowCadenceSequence" wtl_sequence)
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WindowCadenceWait" wtl_wait)
+# fx-ticker: what makes the 1 Hz ui-ticker compose, with the real narrator code.
+add_host_test(ui_ticker_loop)
+target_compile_definitions(test_ui_ticker_loop PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(ui_ticker_loop core/boot_tasks.cpp "void UiTickerTask" utl_task)
+target_sources(
+    test_ui_ticker_loop
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/live_ui_hooks.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/locale_table.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/ime_input_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ime.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/screen_reader.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/a11y_compositor.cpp"
+)
 add_host_test(cursor_compose)
 target_compile_definitions(test_cursor_compose PRIVATE DUETOS_HOST_TEST=1)
 add_host_test(gfxdemo_cycle)
