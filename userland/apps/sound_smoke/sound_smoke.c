@@ -9,6 +9,7 @@
  *   waveOutOpen / PrepareHeader / Write / Reset / Close
  *
  * The waveOut part plays 200 ms and wants WOM_DONE at about that time. The
+ * callback uses 256 KB of stack, as one that decodes sound may. The
  * program ends with a second stream open and playing, as many programs do.
  */
 #include "smoke_common.h"
@@ -39,6 +40,16 @@ static void OutDec(unsigned long v)
 static volatile LONG g_done = 0;
 static short g_pcm[9600 * 2]; /* 200 ms at 48 kHz stereo */
 
+static __attribute__((noinline)) int UseStack(int frames)
+{
+    volatile char part[2048]; /* less than a page: the stack grows page by page */
+    part[0] = (char)frames;
+    part[sizeof(part) - 1] = 1;
+    return frames == 0 ? part[0] : UseStack(frames - 1) + part[sizeof(part) - 1];
+}
+
+static volatile LONG g_stack_parts = 0;
+
 static void CALLBACK OnWave(HWAVEOUT h, UINT msg, DWORD_PTR user, DWORD_PTR p1, DWORD_PTR p2)
 {
     (void)h;
@@ -46,7 +57,10 @@ static void CALLBACK OnWave(HWAVEOUT h, UINT msg, DWORD_PTR user, DWORD_PTR p1, 
     (void)p1;
     (void)p2;
     if (msg == WOM_DONE)
+    {
+        g_stack_parts = UseStack(128);
         g_done = 1;
+    }
 }
 
 static void PlayWave(void)
@@ -75,6 +89,8 @@ static void PlayWave(void)
     SmokeOut("\r\n[sound_smoke] waveOut WOM_DONE     = ");
     SmokeExpect(r == MMSYSERR_NOERROR && !early && g_done != 0 && ms >= 150 && (first.dwFlags & WHDR_DONE) != 0,
                 "PASS\r\n", "FAIL\r\n");
+    SmokeOut("[sound_smoke] 256 KB in callback   = ");
+    SmokeExpect(g_stack_parts == 128, "PASS\r\n", "FAIL\r\n");
     if (h)
     {
         r = waveOutUnprepareHeader(h, &first, sizeof(first));
