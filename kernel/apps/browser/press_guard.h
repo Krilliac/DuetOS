@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/input/press_series.h"
 #include "util/types.h"
 
 /*
@@ -10,6 +11,11 @@
  * now, which the user has not aimed at: a bookmark, a link the page put there,
  * the button of a dialog. So a press that follows another one closely in time
  * and place is taken only by the thing the series started on.
+ *
+ * This is about what the browser shows inside its own window. A press that a
+ * desktop dialog, a menu or another window took never gets here; the mouse
+ * reader keeps the presses that continue it away too (PressSeries,
+ * drivers/input/press_series.h).
  *
  * Pure state, no clock and no lock of its own: the caller passes the time and
  * holds the compositor lock.
@@ -22,7 +28,7 @@ namespace duetos::apps::browser
 enum class PressTarget : duetos::u8
 {
     None = 0,
-    Bars,      // tab strip and toolbar: never covered, never moved
+    Bars,      // tab strip and toolbar: one spot, see PressSpotAt
     ArmDialog, // the modal "Arm access" dialog, wherever the press is
     Ribbon,    // the armed-mode warning ribbon
     Library,
@@ -47,27 +53,15 @@ struct PressSpot
 
 struct PressGuard
 {
-    // A hand that double-clicks moves the pointer by a few pixels.
-    static constexpr duetos::u32 kSlackPx = 8;
-
-    PressSpot first{}; // what the current series started on
-    duetos::u32 x = 0; // the last press, admitted or not
-    duetos::u32 y = 0;
-    duetos::u64 tick = 0;
-
-    constexpr bool Continues(duetos::u32 cx, duetos::u32 cy, duetos::u64 now, duetos::u64 window) const
-    {
-        const duetos::u32 dx = (cx > x) ? cx - x : x - cx;
-        const duetos::u32 dy = (cy > y) ? cy - y : y - cy;
-        return first.target != PressTarget::None && now - tick <= window && dx <= kSlackPx && dy <= kSlackPx;
-    }
+    PressSpot first{};                          // what the current series started on
+    duetos::drivers::input::PressTrail trail{}; // the last press, admitted or not
 
     // Is a press on `spot` one more on what the series started on? Asked
     // before the press itself is recorded.
     constexpr bool Repeats(const PressSpot& spot, duetos::u32 cx, duetos::u32 cy, duetos::u64 now,
                            duetos::u64 window) const
     {
-        return Continues(cx, cy, now, window) && first == spot;
+        return trail.Continues(cx, cy, now, window) && first == spot;
     }
 
     // Record a press. False: it belongs to a series that started on something
@@ -75,12 +69,10 @@ struct PressGuard
     // of a triple-click does not count either.
     constexpr bool Admit(const PressSpot& spot, duetos::u32 cx, duetos::u32 cy, duetos::u64 now, duetos::u64 window)
     {
-        const bool foreign = Continues(cx, cy, now, window) && !(first == spot);
+        const bool foreign = trail.Continues(cx, cy, now, window) && !(first == spot);
         if (!foreign)
             first = spot;
-        x = cx;
-        y = cy;
-        tick = now;
+        trail.Record(cx, cy, now);
         return !foreign;
     }
 };

@@ -117,8 +117,8 @@ struct Reader
         bool menu_handled = taken;
         if (press_edge && !menu_handled && in_front())
             menu_handled = true;
-        // The span ends with the opening brace that is closed below.
-        // clang-format off
+            // The span ends with the opening brace that is closed below.
+            // clang-format off
 #include "mrs_window.inc"
                 on_window(hit);
             }

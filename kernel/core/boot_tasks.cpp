@@ -36,6 +36,7 @@
 #include "drivers/input/hid_keyboard.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/pointer_line_guard.h"
+#include "drivers/input/press_series.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/iommu/iommu.h"
 #include "drivers/net/net.h"
@@ -4417,6 +4418,9 @@ void MouseReaderTask(void*)
     static duetos::drivers::input::PointerLineArbiter line_arbiter{};
     static duetos::drivers::input::DeferredPointerPacket<duetos::drivers::input::MousePacket> line_deferred{};
 
+    // A double-click belongs to what its first press hit (press_series.h).
+    static duetos::drivers::input::PressSeries press_series{};
+
     for (;;)
     {
         duetos::drivers::input::MousePacket arbitrated{};
@@ -4764,6 +4768,10 @@ void MouseReaderTask(void*)
         const bool press_edge = left_down && !prev_left;
         const bool release_edge = !left_down && prev_left;
         prev_left = left_down;
+        // Taken by something in front until it is handed to a window below, so
+        // that every early way out of this loop counts as that.
+        if (press_edge)
+            press_series.Press(cx, cy, duetos::arch::TimerTicks(), duetos::drivers::video::WindowDoubleClickTicks());
         if (press_edge)
             duetos::core::ProcessNoteUserInput(); // a mouse press voids banked foreground grants
 
@@ -5731,7 +5739,20 @@ void MouseReaderTask(void*)
         else if (press_edge && !drag.active && !menu_handled)
         {
             const auto hit = duetos::drivers::video::WindowTopmostAt(cx, cy);
-            if (hit != duetos::drivers::video::kWindowInvalid)
+            const bool on_frame = hit != duetos::drivers::video::kWindowInvalid &&
+                                  (duetos::drivers::video::WindowPointInTitle(hit, cx, cy) ||
+                                   duetos::drivers::video::WindowPointInCloseBox(hit, cx, cy) ||
+                                   duetos::drivers::video::WindowPointInMaxBox(hit, cx, cy) ||
+                                   duetos::drivers::video::WindowPointInMinBox(hit, cx, cy) ||
+                                   duetos::drivers::video::DesktopWindowPointInTabAddBox(hit, cx, cy));
+            // The second press of a double-click on a dialog's button, a menu
+            // item or a window that has closed is not for the window that is
+            // under the pointer now.
+            const bool counts = press_series.ReachesWindow(on_frame, duetos::drivers::video::WindowPublicHandle(hit));
+            // A press on a title bar ends here: when it closes the window, the
+            // one behind it must not get the same press below.
+            menu_handled = on_frame || !counts;
+            if (counts && hit != duetos::drivers::video::kWindowInvalid)
             {
                 if (duetos::drivers::video::WindowPointInCloseBox(hit, cx, cy))
                 {

@@ -6503,6 +6503,9 @@ PressSpot PressSpotAt(u32 cx, u32 cy)
     if (g_priv_confirm)
         return PressSpot{PressTarget::ArmDialog, 0U};
     const u32 bars = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH;
+    // Nothing covers the bars, and a press acts on the control that is there
+    // now: pressing a tab's X twice closes two tabs, because the next one slides
+    // under the pointer, as in other browsers.
     if (cy < client_y + bars)
         return PressSpot{PressTarget::Bars, 0U};
     const u32 top_band = bars + PrivRibbonH();
