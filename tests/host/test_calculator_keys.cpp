@@ -136,6 +136,28 @@ void TestSignedLimits()
     Check(sums);
 }
 
+// Seeded random key strings, every key the calculator accepts: the sanitizers
+// see no overflow and the display stays inside its buffer.
+void TestRandomKeyStrings()
+{
+    const char keys[] = "0123456789999999...+-*/=eE%n_\bmslabqxy!r&|^<>~cC";
+    duetos::u64 x = 0x2545F4914F6CDD1Dull;
+    for (int run = 0; run < 4000; ++run)
+    {
+        HandleMemClear();
+        HandleClear();
+        for (int i = 0; i < 200; ++i)
+        {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            DispatchKeyCore(keys[x % (sizeof(keys) - 1)]);
+            (void)ReadDisplayAsI64();
+            EXPECT_TRUE(g_state.display_len <= kDisplayCap && g_state.display[g_state.display_len] == '\0');
+        }
+    }
+}
+
 #if defined(__SIZEOF_INT128__)
 __extension__ typedef __int128 Wide;
 
@@ -205,6 +227,7 @@ int main()
     bool overflow = false;
     ExpectIntegerReadReportsOverflow(&overflow);
     TestSignedLimits();
+    TestRandomKeyStrings();
 #if defined(__SIZEOF_INT128__)
     TestMulDivAgainstWideArithmetic();
     TestFixedSqrt();

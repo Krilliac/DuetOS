@@ -120,6 +120,39 @@ void ClickOnACellOutsideTheCalendarSelectsNothing()
     EXPECT_TRUE(Selected(9999, 12, 31));
 }
 
+// In every month the cells name consecutive days: each one that has a date is
+// its distance from the 1st, and only the two ends of the calendar have none.
+void EveryCellNamesItsOwnDate()
+{
+    auto serial = [](u32 y, u32 m, u32 d)
+    {
+        i64 days = d;
+        for (u32 k = 1; k < m; ++k)
+            days += DaysInMonth(y, k);
+        const i64 p = static_cast<i64>(y) - 1;
+        return days + p * 365 + p / 4 - p / 100 + p / 400;
+    };
+    u32 wrong = 0;
+    u32 without_date = 0;
+    // Both ends, the years around 2000..2030, and every seventh year between.
+    for (u32 y = 1; y <= 9999u; y += (y >= 9990u || (y > 1998u && y < 2030u)) ? 1u : 7u)
+        for (u32 m = 1; m <= 12u; ++m)
+            for (u32 cell = 0; cell < kGridRows * kCols; ++cell)
+            {
+                u32 cy = 0, cm = 0, cd = 0;
+                if (!CellDate(y, m, cell, &cy, &cm, &cd))
+                {
+                    ++without_date;
+                    wrong += ((y == 1u && m == 1u) || (y == 9999u && m == 12u)) ? 0u : 1u;
+                    continue;
+                }
+                const i64 want = serial(y, m, 1) + static_cast<i64>(cell) - static_cast<i64>(DayOfWeek(y, m, 1));
+                wrong += (cd >= 1 && cd <= DaysInMonth(cy, cm) && serial(cy, cm, cd) == want) ? 0u : 1u;
+            }
+    EXPECT_EQ(wrong, 0u);
+    EXPECT_EQ(without_date, 9u); // one leading cell of 0001-01, eight trailing ones of 9999-12
+}
+
 void ShiftArrowStopsAtTheFirstAndLastDay()
 {
     Select(2026, 12, 31);
@@ -153,6 +186,7 @@ int main()
 {
     ClickOnAGreyedCellSelectsThatDayOfTheNeighbourMonth();
     ClickOnACellOutsideTheCalendarSelectsNothing();
+    EveryCellNamesItsOwnDate();
     ShiftArrowStopsAtTheFirstAndLastDay();
     return duetos_host_test::finish_main("calendar_dates");
 }
