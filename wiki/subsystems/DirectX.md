@@ -89,18 +89,27 @@ The userland `d3dcompiler.dll` (source:
 `D3DReflect` / `D3DDisassemble`. The compiler is real but the
 HLSL subset is small:
 
-- Lexer recognises the `float`/`floatN`/`int`/`uint`/`half`/
-  `Texture2D`/`SamplerState` keyword set, identifiers, decimal
-  numbers (with optional `f` / `h` suffix), line + block
-  comments, and the punctuation needed for the supported
-  grammar.
-- Parser is recursive-descent over a top-level grammar of
-  struct declarations, `cbuffer` blocks, and function
-  definitions; statements are `return`, local-decl with
-  optional initialiser, and expression-statements; expressions
-  are arithmetic with `+ - * /`, unary `-`, parenthesisation,
-  field access (`.xyzw`), function calls, and type
-  constructors (`float4(x, y, z, w)`).
+- Lexer recognises the type keywords (`float`/`floatN`,
+  `float4x4`/`matrix`, `int`/`uint`/`half`/`bool`, `Texture2D`,
+  `SamplerState`), identifiers, decimal numbers (with optional `f` /
+  `h` suffix), comments, and the punctuation of the grammar below.
+  There is no preprocessor: `#` lines are skipped, and the `defines`
+  and include handler arguments are ignored.
+- Parser is recursive-descent over struct declarations, `cbuffer`
+  blocks, texture and sampler globals and functions. Statements are
+  blocks, local declarations with an optional initialiser,
+  expression statements, `if`/`else`, `discard` and `return`. There
+  are no loops.
+- Expressions are `+ - * /`, the comparisons `< > <= >= == !=`,
+  assignment (with a write mask), unary `-`, parentheses, field access
+  and swizzles, type constructors, `tex.Sample`, and the intrinsics
+  `mul`, `dot`, `lerp`, `saturate`, `abs`, `clip`, `min`, `max`,
+  `clamp`, `sin`, `cos`, `normalize`, `length`, `sqrt`, `rsqrt`,
+  `frac`, `floor`, `ceil`, `trunc`, `round`, `log2` and `exp2`. No
+  logical operators, `?:` or `%`.
+- GAP: source outside this subset that still looks like a shader
+  compiles with `S_OK` to a placeholder blob with no shader
+  instructions.
 - Bytecode emitter produces a deterministic DXBC-shaped blob:
   `DXBC` magic + 16-byte FNV-1a-derived hash + reserved + total
   size + chunk directory pointing at SHEX (executable opcode
@@ -114,8 +123,9 @@ D3D12 run the bytecode in the software VM
 
 - A second compile of identical source produces a byte-exact
   blob (deterministic hash).
-- `D3DReflect` round-trips the blob (echoes the source bytes
-  in a refcounted blob the caller can poke directly).
+- STUB: `D3DReflect` ignores the requested interface ID and returns
+  an `ID3DBlob` copy of the input with `S_OK`, so a caller that asked
+  for `ID3D11ShaderReflection` calls through the wrong vtable.
 - `DuetOS_D3DCompiler_PeekBlobMagic(blob)` returns the `DXBC`
   magic for smoke tests.
 

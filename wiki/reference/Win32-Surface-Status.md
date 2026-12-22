@@ -3176,9 +3176,9 @@ Covered under DirectX peripheral DLLs in §7.
 > slots; software rasterizer behind D3D9 / D3D11 / D3D12;
 > no real GPU. D3D11 and D3D12 execute a DXBC SM4/SM5 subset for
 > vertex and pixel shaders in a software VM
-> (`userland/libs/dx_dxbc_vm.h`), with depth/stencil, blending and
-> texture sampling, within the `DXBC_MAX_*` caps. No geometry, hull,
-> domain or compute shaders; no D3D9 shaders.
+> (`userland/libs/dx_dxbc_vm.h`), with depth, blending and texture
+> sampling (stencil on D3D11 only), within the `DXBC_MAX_*` caps. No
+> geometry, hull, domain or compute shaders; no D3D9 shaders.
 > See [`wiki/subsystems/DirectX.md`](../subsystems/DirectX.md)
 > for the live narrative.
 
@@ -3194,13 +3194,12 @@ instead of calling Ex slots past the 17-slot table.
 
 **IDirect3DDevice9** vtable slots (canonical d3d9.h order) —
 REAL: 0..2 IUnknown, 3 TestCooperativeLevel, 4
-GetAvailableTextureMem, 7 GetDeviceCaps, 8 GetDisplayMode, 9
-GetCreationParameters, 14 GetSwapChain, 15 GetNumberOfSwapChains, 16
-Reset, 17 Present, 18 GetBackBuffer, 19 GetRasterStatus, 20
-SetDialogBoxMode, 23 CreateTexture (BGRA8 backing storage), 26 CreateVertexBuffer, 27 CreateIndexBuffer, 41
+GetAvailableTextureMem (a fixed 256 MiB), 7 GetDeviceCaps, 9
+GetCreationParameters, 15 GetNumberOfSwapChains, 16
+Reset, 17 Present, 23 CreateTexture (BGRA8 backing storage), 26 CreateVertexBuffer, 27 CreateIndexBuffer, 41
 BeginScene, 42 EndScene, 43 Clear, 44 SetTransform, 45
 GetTransform, 47 SetViewport, 57 SetRenderState, 58
-GetRenderState, 65 SetTexture (no-op), 81 DrawPrimitive,
+GetRenderState, 81 DrawPrimitive,
 82 DrawIndexedPrimitive, 83 DrawPrimitiveUP, 89 SetFVF, 90
 GetFVF, 100 SetStreamSource, 104 SetIndices. SetStreamSource /
 SetIndices hold a COM reference on the bound buffer; draws skip any
@@ -3209,8 +3208,18 @@ primitive whose vertex or index lies past the bound buffer's end
 `D3DERR_INVALIDCALL`). GAP: streams 1..15 are accepted and ignored.
 Host test: `test_w3eg4_d3d9`.
 
-STUB: every other slot (SetMaterial, lighting, clip planes, vertex shaders 91..99,
-pixel shaders 106..114, queries 118).
+STUB / GAP:
+- 14 GetSwapChain and 18 GetBackBuffer return the device object itself
+  with `S_OK`, not a swap chain or a surface. A method called on the
+  result runs a device slot: surface `LockRect` lands on an
+  unimplemented slot, `ReleaseDC` lands on `Reset`, and swap-chain
+  `Present` lands on `TestCooperativeLevel`, so it returns success and
+  shows nothing.
+- 8 GetDisplayMode always reports 1280x720 at 60 Hz; 19
+  GetRasterStatus always reports scan line 0, not in vertical blank.
+- 20 SetDialogBoxMode and 65 SetTexture return success and do nothing.
+- Every other slot (SetMaterial, lighting, clip planes, vertex shaders
+  91..99, pixel shaders 106..114, queries 118).
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
@@ -3262,8 +3271,11 @@ OMSetBlendState, 36 OMSetDepthStencilState, 43 RSSetState, 44
 RSSetViewports, 45 RSSetScissorRects, 46 CopySubresourceRegion, 47
 CopyResource, 48 UpdateSubresource, 50 ClearRenderTargetView, 53
 ClearDepthStencilView, the state getters in 72..96, 110 ClearState,
-111 Flush, 112 GetType, 113 GetContextFlags. GAP: scissor rectangles
-are recorded but not applied to draws.
+111 Flush, 112 GetType, 113 GetContextFlags. RSSetScissorRects clips
+software-rasterized draws when the bound rasterizer state sets
+`ScissorEnable`. GAP: a draw recorded on the Vulkan tape (a swap-chain
+draw with no DXBC shaders, VS constant buffer, depth, blending or
+texture) is not scissored.
 
 STUB: the other slots (VSSetShaderResources, VSSetSamplers,
 geometry/hull/domain/compute setters, predication, indirect draws,
@@ -3621,7 +3633,9 @@ constructors, `mul` / `dot` / `lerp` / `saturate` / `Sample` / `clip`
 emitter
 (`DXBC` magic + FNV-1a hash + SHEX/ISGN/OSGN/STAT chunks). Blobs
 are wrapped in canonical `ID3DBlob` COM objects; a second compile
-of identical source is byte-exact; `D3DReflect` ignores the
+of identical source is byte-exact. GAP: source outside the subset that
+still looks like a shader compiles with `S_OK` to a placeholder blob
+with no shader instructions. `D3DReflect` ignores the
 requested interface and returns an `ID3DBlob` copy with `S_OK`, so a
 caller that asked for `ID3D11ShaderReflection` calls through the wrong
 vtable (STUB); `DuetOS_D3DCompiler_PeekBlobMagic` exposes the magic for
