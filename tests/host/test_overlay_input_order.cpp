@@ -1048,6 +1048,22 @@ void TestTheHandoverEndsAnOpenDialog()
     EXPECT_TRUE(g_dialog_log.text == "REPORT.TXT.HACKED");
 }
 
+// A session change that neither raised the gate nor handed the desktop over
+// yet (a sign-in on the serial console while the box is up): the dialog
+// itself knows which session opened it.
+void TestAnAnswerRunsOnlyInTheSessionThatOpenedTheDialog()
+{
+    DialogReset();
+    AliceFillsInARenameBox();
+    ++g_generation;
+    DialogKey(kKeyEnter);
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.ok, 0u);
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+    EXPECT_TRUE(g_dialog_log.text.empty());
+    EXPECT_FALSE(g_dialog_log.owner_busy);
+}
+
 } // namespace
 } // namespace duetos::core
 
@@ -1061,5 +1077,6 @@ int main()
     TestTheGateEndsAnOpenDialog();
     TestTheGateCancelsAnAnswerThatHasNotRunYet();
     TestTheHandoverEndsAnOpenDialog();
+    TestAnAnswerRunsOnlyInTheSessionThatOpenedTheDialog();
     return ::duetos_host_test::finish_main("overlay_input_order");
 }
