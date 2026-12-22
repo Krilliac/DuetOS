@@ -390,24 +390,25 @@ struct FakeTransport
     }
 };
 
-// Reassemble outbound ACL frames from FakeTransport into L2CAP SDU packets on CID 0x0006.
-std::vector<std::vector<u8>> ExtractSmpPdus(FakeTransport& t, usize* cursor)
+// Reassemble outbound ACL frames from FakeTransport, from `*cursor` on, into the
+// L2CAP SDUs sent on `cid` (optionally for one ACL handle only).
+constexpr u16 kAnyHandle = 0xFFFFu;
+std::vector<std::vector<u8>> ExtractPdus(FakeTransport& t, usize* cursor, u16 cid, u16 only_handle = kAnyHandle)
 {
-    std::vector<std::vector<u8>> out;
-    BtAclReassembler reasm{};
     struct Cap
     {
-        std::vector<std::vector<u8>>* out;
-    } cap{&out};
-    auto on_bframe = [](void* ctx, u16, const u8* pdu, u32 len)
+        std::vector<std::vector<u8>> out;
+        u16 cid;
+        u16 only_handle;
+    } cap{{}, cid, only_handle};
+    BtAclReassembler reasm{};
+    auto on_bframe = [](void* ctx, u16 handle, const u8* pdu, u32 len)
     {
         auto* c = static_cast<Cap*>(ctx);
-        if (len >= 4u)
-        {
-            const u16 cid = static_cast<u16>(static_cast<u32>(pdu[2]) | (static_cast<u32>(pdu[3]) << 8u));
-            if (cid == kL2capCidSmp)
-                c->out->emplace_back(pdu + 4u, pdu + len);
-        }
+        if (len < 4u || (c->only_handle != kAnyHandle && c->only_handle != handle))
+            return;
+        if (static_cast<u16>(static_cast<u32>(pdu[2]) | (static_cast<u32>(pdu[3]) << 8u)) == c->cid)
+            c->out.emplace_back(pdu + 4u, pdu + len);
     };
     std::vector<std::vector<u8>> batch;
     {
@@ -417,7 +418,12 @@ std::vector<std::vector<u8>> ExtractSmpPdus(FakeTransport& t, usize* cursor)
     }
     for (const auto& pkt : batch)
         (void)reasm.FeedAclPacket(pkt.data(), static_cast<u32>(pkt.size()), on_bframe, &cap);
-    return out;
+    return cap.out;
+}
+
+std::vector<std::vector<u8>> ExtractSmpPdus(FakeTransport& t, usize* cursor)
+{
+    return ExtractPdus(t, cursor, kL2capCidSmp);
 }
 
 // Complete LE Secure Connections Just Works pairing with user confirmation so
@@ -989,6 +995,43 @@ void TestSpoofedReconnectBacksOff()
     BtHostDetach(t.Make());
 }
 
+// One PDU of 250 unknown 4-byte commands must not fill the send queue that all
+// links share.
+void TestSignallingFloodStaysOnItsLink()
+{
+    FakeTransport t;
+    const u8 bd[6] = {0x81u, 0x82u, 0x83u, 0x84u, 0x85u, 0x86u};
+    const LeAddress a{0u, {0xC1u, 0xC2u, 0xC3u, 0xC4u, 0xC5u, 0xC6u}};
+    const LeAddress b{0u, {0xC7u, 0xC2u, 0xC3u, 0xC4u, 0xC5u, 0xC6u}};
+    EXPECT_TRUE(BtHostAttach(t.Make()));
+    t.AckQueuedCommands(bd);
+    std::vector<u8> flood;
+    for (u32 i = 0u; i < 250u; ++i)
+        flood.insert(flood.end(), {0x7Fu, static_cast<u8>(1u + (i % 255u)), 0x00u, 0x00u});
+
+    // A classic link gets one Command Reject: signalling MTU exceeded, ours is 48.
+    usize cursor = 0u;
+    t.EmitL2cap(0x0077u, kL2capCidSignaling, flood);
+    auto rejects = ExtractPdus(t, &cursor, kL2capCidSignaling, 0x0077u);
+    EXPECT_EQ(rejects.size(), static_cast<usize>(1u));
+    const std::vector<u8> want = {0x01u, 0x01u, 0x04u, 0x00u, 0x01u, 0x00u, 0x30u, 0x00u};
+    EXPECT_TRUE(!rejects.empty() && rejects[0] == want);
+    t.EmitEvent({kEvtNumberOfCompletedPackets, 5u, 1u, 0x77u, 0x00u, 0x10u, 0x00u});
+
+    // LE has no such channel (its signalling is CID 0x0005): no answer at all, and a
+    // second link can still start pairing.
+    EmitConnectionComplete(t, 0x00u, 0x0047u, a);
+    (void)ExtractPdus(t, &cursor, kL2capCidSmp);
+    t.EmitL2cap(0x0047u, kL2capCidSignaling, flood);
+    EXPECT_TRUE(ExtractPdus(t, &cursor, kL2capCidSignaling).empty());
+    EmitConnectionComplete(t, 0x00u, 0x0048u, b);
+    t.AckQueuedCommands(bd);
+    const auto smp = ExtractPdus(t, &cursor, kL2capCidSmp, 0x0048u);
+    EXPECT_TRUE(!smp.empty() && smp[0][0] == kSmpPairingRequest);
+    EXPECT_FALSE(t.SawDisconnect(0x0048u, kHciReasonAuthFailure));
+    BtHostDetach(t.Make());
+}
+
 } // namespace
 
 int main()
@@ -998,6 +1041,7 @@ int main()
     TestConnectAttemptTimesOut();
     TestBondedDevicesReconnect();
     TestSpoofedReconnectBacksOff();
+    TestSignallingFloodStaysOnItsLink();
     TestConcurrentAttachDetachAndEventsTsan();
     return ::duetos_host_test::finish_main("bt_host_security");
 }
