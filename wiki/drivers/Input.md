@@ -164,9 +164,13 @@ A keyboard that is unplugged, or whose controller is reset, with keys down
 cannot report their release. Its driver sends it, once per key: USB in the
 device teardown (`HidKeyboardReleaseAll`, after the last report was taken),
 virtio-input after its worker has stopped, Bluetooth when the link drops. A PS/2 keyboard
-is reset by every bring-up (boot, driver restart, wake from sleep): the reader
-task then releases what its table holds and forgets the modifiers before it
-decodes the next scan code.
+is reset by every bring-up (boot, driver restart, wake from sleep). The bring-up
+notes where the bytes of the reset keyboard start in the scan-code ring. The
+reader task still decodes what was typed before the reset and not read yet;
+before the first scan code after that position it releases what its table holds
+(character keys, arrows, Enter and the other named keys) and forgets the
+modifiers and a pending `0xE0` prefix. Until that scan code arrives, programs
+still see those keys as down.
 
 Host tests: `test_keyboard_altgr_layouts`, `test_xhci_keyboard_ep0`,
 `test_virtio_input_unplug`, `test_ps2_restart`.

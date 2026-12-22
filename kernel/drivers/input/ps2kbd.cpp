@@ -235,11 +235,17 @@ constinit Ps2ModifierState g_mods{};
 constinit bool g_extended_pending = false;
 constinit HeldKeys g_held_keys{}; // reader task only, by scan code
 
-// Raised by every bring-up of the keyboard, taken by the reader task: a reset
-// keyboard never sends the releases of the keys that were down. g_scan_again
-// is the reader's: the scan code (0 = none) that waits until those keys have
-// been released.
-constinit bool g_keyboard_was_reset = false;
+// A reset keyboard never sends the releases of the keys that were down. Every
+// bring-up records in g_reset_at where its bytes start in the scan-code ring.
+// The reader task still decodes the bytes before that position, typed before
+// the reset, and releases what is held before the first byte after them.
+// g_reset_done is the reader's: the position it has dealt with. g_scan_again
+// too: the scan code (0 = none) that waits for those releases.
+// GAP: a second bring-up before the reader is past the first one's position
+// replaces it, so keys typed between the two are decoded with the older state
+// - revisit if resets can follow each other that closely.
+constinit u64 g_reset_at = 0;
+constinit u64 g_reset_done = 0;
 constinit u8 g_scan_again = 0;
 
 // Secure Attention Key reservation (secure_attention_key.h): every KeyEvent
@@ -693,8 +699,6 @@ void Ps2KeyboardInit()
     // Ps2InputResume, which clears the flag deliberately.
     KASSERT(!s_kbd_initialised, "drivers/ps2kbd", "Ps2KeyboardInit called twice");
     s_kbd_initialised = true;
-    // Before IRQ 1 is routed: the flag is up when a byte of the reset keyboard arrives.
-    __atomic_store_n(&g_keyboard_was_reset, true, __ATOMIC_RELEASE);
 
     // Full 8042 bring-up: disable both channels, flush stale data,
     // self-test the controller, enable port 1 + its IRQ. Leaves the
@@ -704,6 +708,10 @@ void Ps2KeyboardInit()
     // path for an interactive console, so silent degradation is
     // worse than halting.
     ControllerInit();
+
+    // IRQ 1 is still masked: what the ring holds was typed before this reset,
+    // what follows the route below comes from the reset keyboard.
+    __atomic_store_n(&g_reset_at, __atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
 
     // Install the handler in BOTH tables: the low-level IDT stub for
     // vector 0x21, and the IRQ dispatcher's per-vector slot. The IDT
@@ -998,10 +1006,11 @@ KeyEvent Ps2KeyboardReadEvent()
             continue;
         }
 
-        // Looked at after the read: the reset can come while the reader
-        // sleeps. Nothing is decoded until every held key is released, one
-        // per call.
-        if (__atomic_load_n(&g_keyboard_was_reset, __ATOMIC_ACQUIRE))
+        // This byte is from a reset keyboard: nothing more is decoded until
+        // every held key is released, one per call. Looked at after the read,
+        // because the reset can come while the reader sleeps.
+        const u64 reset_at = __atomic_load_n(&g_reset_at, __ATOMIC_ACQUIRE);
+        if (reset_at != g_reset_done && g_ring_tail > reset_at)
         {
             g_mods = {};
             g_extended_pending = false;
@@ -1015,7 +1024,7 @@ KeyEvent Ps2KeyboardReadEvent()
                 release.modifiers = CurrentModifiers();
                 return g_sak.Apply(release);
             }
-            __atomic_store_n(&g_keyboard_was_reset, false, __ATOMIC_RELAXED);
+            g_reset_done = reset_at;
         }
 
         if (sc == kScanExtendedPrefix)
@@ -1064,6 +1073,8 @@ KeyEvent Ps2KeyboardReadEvent()
             {
                 continue; // unmapped extended key — drop
             }
+            // Bit 7, which a key's own code never has, tells it from the keypad key with the same code.
+            g_held_keys.Track(static_cast<u8>(code | kScanBreakBit), extended, released);
             ev.code = extended;
             ev.modifiers = (extended == kKeyDelete) ? DeleteModifiers() : CurrentModifiers();
             // Ctrl+Alt+Del is the Secure Attention Key, never a Delete key.
@@ -1105,35 +1116,19 @@ KeyEvent Ps2KeyboardReadEvent()
 
         // Named non-ASCII keys first so they don't slip past into
         // the printable-ASCII path below.
+        u16 named = TranslateFKey(code);
         if (code == kScanEscape)
+            named = kKeyEsc;
+        else if (code == kScanBackspace)
+            named = kKeyBackspace;
+        else if (code == kScanTab)
+            named = kKeyTab;
+        else if (code == kScanEnter)
+            named = kKeyEnter;
+        if (named != kKeyNone)
         {
-            ev.code = kKeyEsc;
-            ev.modifiers = CurrentModifiers();
-            return ev;
-        }
-        if (code == kScanBackspace)
-        {
-            ev.code = kKeyBackspace;
-            ev.modifiers = CurrentModifiers();
-            return ev;
-        }
-        if (code == kScanTab)
-        {
-            ev.code = kKeyTab;
-            ev.modifiers = CurrentModifiers();
-            return ev;
-        }
-        if (code == kScanEnter)
-        {
-            ev.code = kKeyEnter;
-            ev.modifiers = CurrentModifiers();
-            return ev;
-        }
-
-        const u16 fkey = TranslateFKey(code);
-        if (fkey != kKeyNone)
-        {
-            ev.code = fkey;
+            g_held_keys.Track(code, named, released);
+            ev.code = named;
             ev.modifiers = CurrentModifiers();
             return ev;
         }
@@ -1347,11 +1342,9 @@ bool Ps2KeyboardSendLeds(u8 mask)
     if (!s_kbd_initialised)
         return {};
     const u32 gsi = acpi::IsaIrqToGsi(kKbdIsaIrq);
+    // The ring stays as it is: the tail belongs to the reader, which may be
+    // about to advance it on another CPU, and what was typed is still read.
     arch::IoApicMask(gsi);
-    arch::Cli();
-    g_ring_head = 0;
-    g_ring_tail = 0;
-    arch::Sti();
     s_kbd_initialised = false;
     return {};
 }
