@@ -12079,3 +12079,27 @@ host_kernel_function(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "
 host_kernel_function(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "void PaintFilledEllipseOnBitmapRop" rop2_scope_bitmap_fill_ellipse)
 host_kernel_function(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "void PaintEllipseOutlineOnBitmapRop" rop2_scope_bitmap_ellipse)
 host_kernel_function(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "bool PaintWindowDcWithRop2" rop2_scope_paint)
+
+# s-draw-scope: a submitted command buffer draws into its owner's images only
+# and does a bounded amount of work.
+add_host_test(vk_draw_scope)
+target_compile_definitions(
+    test_vk_draw_scope PRIVATE DUETOS_HOST_TEST=1 DUETOS_VK_REPLAY_WORK_PER_SUBMIT=0x400000
+)
+target_sources(
+    test_vk_draw_scope
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_commands.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_depth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_descriptors.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_misc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_raster.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_shaderraster.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_parse.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_exec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_wsi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/vk_depth_rt.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)
+target_link_libraries(test_vk_draw_scope PRIVATE Threads::Threads)
