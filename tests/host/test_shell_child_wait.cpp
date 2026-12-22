@@ -51,7 +51,8 @@ struct World
 
 i64 ReadPipe(u8* dst, u64 len, bool may_wait)
 {
-    if (may_wait && !g_world.Exited() && (g_world.tick < g_world.prints_at || g_world.read_pos == g_world.output.size()))
+    if (may_wait && !g_world.Exited() &&
+        (g_world.tick < g_world.prints_at || g_world.read_pos == g_world.output.size()))
     {
         // A blocking read sleeps until the child prints or exits, and a
         // Ctrl+C does not wake it.
