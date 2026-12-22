@@ -123,8 +123,31 @@ class DriverWorkerLifecycleContractTests(unittest.TestCase):
         self.assertIn("E1000AbortUnstartedBringUp", bring_up)
         self.assertIn("worker == nullptr", bring_up)
         self.assertNotIn("TaskCreateResult", bring_up)
-        self.assertNotIn("PciMsixBindSimple", bring_up)
-        self.assertNotIn("kE1000RegIvar", self.net)
+
+    def test_e1000_interrupt_vector_outlives_the_device_that_signals_it(self) -> None:
+        # Rings exist and bus mastering is still off when the vector is bound.
+        ordered(
+            function_body(self.net, "E1000BringUp"),
+            "E1000SetupRxRing",
+            "E1000BindMsix",
+            "E1000EnableDatapath",
+            "SchedCreate",
+        )
+        # Every teardown returns the vector, after the device is off (an MSI-X
+        # message is a bus-master write) and before the storage goes. A failed
+        # disable returns early and keeps both.
+        for teardown in ("E1000QuiesceOne", "E1000AbortUnstartedBringUp"):
+            body = function_body(self.net, teardown)
+            ordered(body, "E1000DisableHardware", "E1000ReleaseMsix", "E1000FreeDmaStorage", "E1000ClearRuntimeFields")
+            between = body[body.index("E1000DisableHardware") : body.index("E1000ReleaseMsix")]
+            self.assertIn("return", between)
+        self.assertIn("!ctx.dma_armed", function_body(self.net, "E1000ReleaseMsix"))
+        # The function is masked before the command word is put back.
+        ordered(
+            function_body(self.net, "E1000DisableHardware"),
+            "PciMsixFunctionMask",
+            "E1000DisableBusMaster",
+        )
 
     def test_shutdown_joins_worker_and_pins_before_dma_free(self) -> None:
         quiesce = function_body(self.net, "E1000QuiesceOne")
