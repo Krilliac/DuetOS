@@ -13,9 +13,10 @@
 // Real kernel code under test, taken verbatim from kernel/loader/pe_loader.cpp
 // by host_kernel_function(): the four import resolvers (import and
 // delay-import table, whole file and mapped image), the thunk decoder and the
-// mapped image's relocation pass; from security/guard.cpp the name match. The
-// address space is one flat buffer that is the file and the mapped image at
-// once; symbol lookup, logging and the page-table write are doubles.
+// mapped image's relocation pass; from security/guard.cpp the name match
+// and the second question. The address space is one flat buffer that is the
+// file and the mapped image at once; symbol lookup, logging, the page-table
+// write and the guard's judgement are doubles.
 #include "host_test_helper.h"
 
 #include "loader/pe_delay_import.h"
@@ -23,6 +24,7 @@
 #include "loader/pe_import_limits.h"
 #endif
 #include "loader/pe_reloc_block.h"
+#include "security/exception_id.h"
 #include "security/guard.h"
 #include "util/types.h"
 
@@ -113,16 +115,31 @@ namespace duetos::security
 int g_gate_calls = 0;
 u32 g_gate_apis = 0; // the mask the guard was asked about last
 bool g_gate_answer = false;
-bool Gate(const ImageDescriptor& desc)
+void GuardRememberAllow(const u8*) {}
+namespace
+{
+u64 g_scan_count = 0;
+struct GateOptions
+{
+    bool* always_out = nullptr;
+};
+Mode EffectiveMode(const GateOptions&)
+{
+    return Mode::Enforce;
+}
+bool JudgeImage(const ImageDescriptor& desc, const GateOptions&, Mode)
 {
     ++g_gate_calls;
     g_gate_apis = desc.pe_imports->api_mask;
     return g_gate_answer;
 }
-namespace
+bool DescriptorDigest(const ImageDescriptor&, u8 (&)[32])
 {
+    return false;
+}
 #include "pil_guard_apis.inc"
 }
+#include "pil_gate_bound.inc"
 #include "pil_guard_api_mask.inc"
 } // namespace duetos::security
 
@@ -222,7 +239,6 @@ bool BindImportSymbol(const PeHeaders&, const char*, const char*, bool, u32, con
 #include "pil_resolve_imports.inc"
 #include "pil_resolve_imports_mapped.inc"
 #include "pil_relocate_mapped.inc"
-#include "pil_guard_admits_bound.inc"
 } // namespace
 } // namespace duetos::core
 
@@ -292,15 +308,6 @@ template <class Headers> bool ResolveMapped(bool delay, const Headers& h, duetos
     else
         return delay ? ResolveDelayImportsFromMappedAs(file, len, h, as, none, u64{0})
                      : ResolveImportsFromMappedAs(file, len, h, as, none, u64{0});
-}
-
-// May the image go on loading? A loader that never asks again always may.
-template <class Summary> bool StillAdmitted(duetos::security::ImageDescriptor& desc, Summary& judged, u32 bound)
-{
-    if constexpr (requires { GuardAdmitsBoundImports(desc, judged, bound); })
-        return GuardAdmitsBoundImports(desc, judged, bound);
-    else
-        return true;
 }
 
 bool Resolve(bool delay, bool mapped, bool pe32)
@@ -383,13 +390,13 @@ struct Relocated
 bool AdmittedAfter(const Relocated& image, u32 seen_in_file, bool gate_answer)
 {
     namespace sec = duetos::security;
-    sec::PeImportSummary judged{true, false, 1, seen_in_file};
-    sec::ImageDescriptor desc{sec::ImageKind::WindowsPE, "big.exe", g_image.data(), 0x400};
-    desc.pe_imports = &judged;
+    sec::StreamedPeJudgement judgement{};
+    judgement.imports = sec::PeImportSummary{true, false, 1, seen_in_file};
+    const sec::ImageDescriptor desc{sec::ImageKind::WindowsPE, "big.exe", g_image.data(), 0x400};
     sec::g_gate_calls = 0;
     sec::g_gate_apis = 0;
     sec::g_gate_answer = gate_answer;
-    return StillAdmitted(desc, judged, image.bound);
+    return sec::GateBoundPeImports(desc, image.bound, judgement);
 }
 
 void TestNamesBoundAfterRelocationAreJudged()

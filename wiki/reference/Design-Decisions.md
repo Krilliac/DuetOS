@@ -19114,7 +19114,7 @@ Rejected:
 
 ## 2026-12-21 - The image guard judges a streamed PE by its import tables
 
-For a PE of which only the header prefix is in memory, `GuardSummarizePeImports`
+For a PE of which only the header prefix is in memory, `GateStreamedPe`
 reads the import and delay-import tables through the loader's byte source.
 Import data that cannot be followed is a Warn, never an Allow. An image held
 whole keeps the text search for injection names and gets a descriptor count in
@@ -19139,6 +19139,17 @@ Rejected:
   binder's own writes into address tables would need the same treatment.
 - Judging only after binding: a file the guard refuses would be mapped in full
   first.
+
+"Allow always" answers the question on the screen, so the exception for a
+streamed image is stored only after `GateBoundPeImports` passed, and the last
+answer is the one that counts. An exception from an earlier start therefore
+covers the bound names as well, and such a start reads no tables.
+
+Rejected:
+- Storing the exception at once and ignoring it for the second question only:
+  when the admin refuses that one, the next start would pass without a word.
+- Asking about the bound names in spite of an exception from an earlier start:
+  the admin has already answered with those names on the screen.
 
 ## 2026-12-21 - The canary wall lists only names no ordinary program writes
 

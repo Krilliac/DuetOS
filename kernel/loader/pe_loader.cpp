@@ -3709,7 +3709,7 @@ bool SeedSecurityCookieFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders&
 }
 
 // Both mapped-image resolvers add the injection-family names they come across
-// to `bound_apis` (security::GuardInjectionApis), see GuardAdmitsBoundImports.
+// to `bound_apis` (security::GuardInjectionApis), see security::GateBoundPeImports.
 bool ResolveImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders& h, duetos::mm::AddressSpace* as,
                                 const DllImage* preloaded_dlls, u64 preloaded_dll_count, u32& bound_apis)
 {
@@ -4623,23 +4623,6 @@ bool ExploitGuardAdmitsLoadSet(const duetos::security::ExploitGuardHostId& host,
     return true;
 }
 
-// The guard judged a streamed image by the import names in its file. The
-// binder read them from the mapped image, after relocation and with the
-// addresses of earlier imports already written, so a crafted file can swap a
-// name in between. No linker makes such a file; when the program got an
-// injection-family API that the guard has not seen, ask it again with the
-// names that were bound, before any of the image's code runs. False: refused.
-bool GuardAdmitsBoundImports(duetos::security::ImageDescriptor& gd, duetos::security::PeImportSummary& judged,
-                             u32 bound_apis)
-{
-    if ((bound_apis & ~judged.api_mask) == 0)
-        return true;
-    judged.api_mask |= bound_apis;
-    gd.pe_imports = &judged;
-    arch::SerialWrite("[pe-loader] bound import names differ from the ones in the file: asking the guard again\n");
-    return duetos::security::Gate(gd);
-}
-
 PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* stream_src, duetos::mm::AddressSpace* as,
                             const char* program_name, u64 aslr_delta, const DllImage* preloaded_dlls,
                             u64 preloaded_dll_count, const char* cmdline, const char* guard_host_name)
@@ -4697,15 +4680,13 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     duetos::security::ImageDescriptor gd{duetos::security::ImageKind::WindowsPE,
                                          program_name != nullptr ? program_name : "(pe)", file, file_len,
                                          have_hash ? host_sha : nullptr};
-    // The import data of a streamed image lies outside the prefix in memory.
-    duetos::security::PeImportSummary import_summary{};
-    if (streaming)
-    {
-        duetos::security::GuardSummarizePeImports(file, file_len, total_file_len, stream_src->read_at, stream_src->ctx,
-                                                  &import_summary);
-        gd.pe_imports = &import_summary;
-    }
-    if (!duetos::security::Gate(gd))
+    // The import data of a streamed image lies outside the prefix in memory:
+    // the guard reads it from the file, and judges the bound names below.
+    duetos::security::StreamedPeJudgement streamed_judgement{};
+    const bool admitted = streaming ? duetos::security::GateStreamedPe(gd, total_file_len, stream_src->read_at,
+                                                                       stream_src->ctx, streamed_judgement)
+                                    : duetos::security::Gate(gd);
+    if (!admitted)
     {
         arch::SerialWrite("[pe-loader] security guard blocked PE load\n");
         return r;
@@ -5427,7 +5408,7 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     // R-X. `Win32ThunksPopulate` writes the full `sizeof(kThunksBytes)`
     // into the direct-map window; any trailing bytes in the second
     // page beyond the stub table stay zeroed from the pre-clear.
-    u32 bound_apis = 0; // of a streamed image, see GuardAdmitsBoundImports
+    u32 bound_apis = 0; // of a streamed image, for GateBoundPeImports
     if (!h.is_pe32 && has_imports)
     {
         auto stubs_frame_r = AllocateContiguousFrames(2);
@@ -5551,7 +5532,7 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
         }
     }
 
-    if (streaming && !GuardAdmitsBoundImports(gd, import_summary, bound_apis))
+    if (streaming && !duetos::security::GateBoundPeImports(gd, bound_apis, streamed_judgement))
     {
         SerialWrite("[pe-loader] security guard blocked PE load (names bound)\n");
         return r;

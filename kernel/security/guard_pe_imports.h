@@ -28,8 +28,8 @@
  *
  * What the loader itself writes into the mapped image first (relocations, the
  * addresses it binds) is not followed here. It reports the names it bound
- * (PeImportNameMask again) and asks the guard once more when one of them is
- * not in this summary (pe_loader.cpp GuardAdmitsBoundImports).
+ * (PeImportNameMask again), and the guard judges the image once more when one
+ * of them is not in this summary (guard.h GateBoundPeImports).
  *
  * Context: any the callback allows. Thread-safety: pure.
  */

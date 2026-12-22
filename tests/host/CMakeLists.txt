@@ -11691,7 +11691,7 @@ fuvm_extract_span(guard_pe_imports security/guard.cpp "constexpr const char* kSu
 host_kernel_function(guard_pe_imports security/guard.cpp "bool BytesContain" gpi_bytes_contain)
 host_kernel_function(guard_pe_imports security/guard.cpp "void AppendFinding" gpi_append_finding)
 host_kernel_function(guard_pe_imports security/guard.cpp "Verdict CheckPeImports" gpi_check_pe_imports)
-host_kernel_function_optional(guard_pe_imports security/guard.cpp "void GuardSummarizePeImports" gpi_summarize)
+host_kernel_function_optional(guard_pe_imports security/guard.cpp "void SummarizePeImports" gpi_summarize)
 
 # d-security: one load of a streamed PE through the guard: what "allow always"
 # covers, and when its import tables are read at all.
@@ -11707,14 +11707,12 @@ host_kernel_function(guard_streamed_pe security/guard.cpp "void AppendFinding" g
 host_kernel_function(guard_streamed_pe security/guard.cpp "Verdict CheckPeImports" gsp_check_pe_imports)
 fuvm_extract_span(guard_streamed_pe security/guard.cpp "struct GateOptions\n{" "\n};" gsp_gate_options)
 host_kernel_function(guard_streamed_pe security/guard.cpp "bool PromptAndApply" gsp_prompt_and_apply)
-host_kernel_function_optional(guard_streamed_pe security/guard.cpp "bool AdmittedUnseen" gsp_admitted_unseen)
-host_kernel_function_optional(guard_streamed_pe security/guard.cpp "bool JudgeImage" gsp_judge_image)
-host_kernel_function(guard_streamed_pe security/guard.cpp "bool GateWithOptions" gsp_gate_with_options)
-host_kernel_function(guard_streamed_pe security/guard.cpp "bool Gate" gsp_gate)
-host_kernel_function(guard_streamed_pe security/guard.cpp "void GuardSummarizePeImports" gsp_summarize)
-host_kernel_function_optional(guard_streamed_pe security/guard.cpp "bool GateStreamedPe" gsp_gate_streamed)
-host_kernel_function_optional(guard_streamed_pe security/guard.cpp "bool GateBoundPeImports" gsp_gate_bound)
-host_kernel_function_optional(guard_streamed_pe loader/pe_loader.cpp "bool GuardAdmitsBoundImports" gsp_loader_admits_bound)
+host_kernel_function(guard_streamed_pe security/guard.cpp "Mode EffectiveMode" gsp_effective_mode)
+host_kernel_function(guard_streamed_pe security/guard.cpp "bool AdmittedUnseen" gsp_admitted_unseen)
+host_kernel_function(guard_streamed_pe security/guard.cpp "bool JudgeImage" gsp_judge_image)
+host_kernel_function(guard_streamed_pe security/guard.cpp "void SummarizePeImports" gsp_summarize)
+host_kernel_function(guard_streamed_pe security/guard.cpp "bool GateStreamedPe" gsp_gate_streamed)
+host_kernel_function(guard_streamed_pe security/guard.cpp "bool GateBoundPeImports" gsp_gate_bound)
 
 # d-security: the loader binds every function of a DLL with thousands of
 # imports, and refuses a file whose descriptors share one long table.
@@ -11733,7 +11731,7 @@ host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool ResolveDelayImp
 fuvm_extract_span(pe_import_limits security/guard.cpp "constexpr const char* kSuspiciousApis[] = {" "constexpr u32 kSuspiciousApiCount = sizeof(kSuspiciousApis) / sizeof(kSuspiciousApis[0]);" pil_guard_apis)
 host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool ApplyRelocationsFromMappedAs" pil_relocate_mapped)
 host_kernel_function(pe_import_limits security/guard.cpp "u32 GuardInjectionApis" pil_guard_api_mask)
-host_kernel_function(pe_import_limits loader/pe_loader.cpp "bool GuardAdmitsBoundImports" pil_guard_admits_bound)
+host_kernel_function(pe_import_limits security/guard.cpp "bool GateBoundPeImports" pil_gate_bound)
 
 # d-security: a policy profile is applied against the modes in force, not the
 # ones the last `policy set` left behind.

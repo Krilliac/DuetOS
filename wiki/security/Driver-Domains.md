@@ -151,8 +151,11 @@ For trust, two adjacent primitives complement domains:
   section into the next is unreadable too. The loader binds names from the
   mapped image, which relocations have changed by then, so it reports the
   injection-family names it bound; when the file did not show one of them the
-  guard is asked again before any code of the image runs
-  (`GuardAdmitsBoundImports`). GAP: names such a file holds only as strings
+  guard judges and reports the image again before any code of it runs
+  (`GateBoundPeImports`), whatever the admin answered to the first question.
+  "Allow always" is stored only after that step. With the guard off, or for a
+  program that had an exception before this start, the tables are not read and
+  there is no second question. GAP: names such a file holds only as strings
   (for `GetProcAddress`) are not seen; in a smaller file they are.
 - **`canary.h`** — filesystem self-defense walls. Registered canary
   paths + per-boot randomised honeypot file names. Touches fire

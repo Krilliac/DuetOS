@@ -106,17 +106,19 @@ struct ImageDescriptor
     // Allowlist hits, the hash deny list and "always" exceptions key on it, so
     // a header prefix never stands in for the image.
     const u8* full_sha256 = nullptr;
-    // What the whole PE file imports (GuardSummarizePeImports), required when
-    // `bytes` is only a prefix; nullptr means `bytes`/`size` is the whole image.
+    // What the whole PE file imports, set by GateStreamedPe when `bytes` is
+    // only a prefix; nullptr means `bytes`/`size` is the whole image.
     const PeImportSummary* pe_imports = nullptr;
 };
 
-/// Fill `out` for a PE of which only the first `prefix_len` bytes are in
-/// memory; `read_at` reads the rest. When the import data cannot be read (or
-/// there is no memory for the read buffer) the summary says so and Gate does
-/// not allow the image on it. Task context: reads the file.
-void GuardSummarizePeImports(const u8* prefix, u64 prefix_len, u64 file_len, PeImportReadFn read_at, void* ctx,
-                             PeImportSummary* out);
+/// What the guard keeps between its two questions about one streamed PE load.
+/// Lives on the loading task's stack; not shared.
+struct StreamedPeJudgement
+{
+    PeImportSummary imports{}; ///< the names judged so far
+    bool unseen = false;       ///< guard off, or the file had an exception before this load
+    bool remember = false;     ///< the admin answered "always"; not stored yet
+};
 
 /// The injection-family APIs an imported function's name stands for: the same
 /// bits as PeImportSummary::api_mask. Pure.
@@ -136,6 +138,24 @@ Report Inspect(const ImageDescriptor& desc);
 /// true even on Deny — findings are logged so operators can see
 /// what the guard would have done.
 bool Gate(const ImageDescriptor& desc);
+
+/// Gate for a PE of which only a header prefix is in memory (`desc.bytes`, with
+/// `desc.full_sha256` set). Reads the import tables through `read_at`, unless
+/// the guard is off or has an exception for the file. `desc.pe_imports` then
+/// points into `j`, which must outlive it. An "always" answer is held in `j`:
+/// the exception is stored by GateBoundPeImports, so a load that ends before
+/// that stores none. Task context: reads the file, may prompt.
+bool GateStreamedPe(ImageDescriptor& desc, u64 file_len, PeImportReadFn read_at, void* ctx, StreamedPeJudgement& j);
+
+/// Second half of GateStreamedPe, for the same `desc` and `j`: call it after
+/// the imports are bound and before any code of the image runs. The guard
+/// judged the names in the file; the binder reads them from the mapped image,
+/// after relocation and with the addresses of earlier imports already written,
+/// so a crafted file can swap a name in between. No linker makes such a file.
+/// When `bound_apis` (GuardInjectionApis bits) holds one the guard has not seen,
+/// the image is judged and reported again, whatever was answered before. False:
+/// refuse the load.
+bool GateBoundPeImports(const ImageDescriptor& desc, u32 bound_apis, StreamedPeJudgement& j);
 
 /// Mode control. `SetGuardMode` logs the transition.
 Mode GuardMode();

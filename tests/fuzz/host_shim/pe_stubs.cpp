@@ -285,9 +285,13 @@ bool Gate(const ImageDescriptor&)
 {
     Trap("security::Gate");
 }
-void GuardSummarizePeImports(const u8*, u64, u64, PeImportReadFn, void*, PeImportSummary*)
+bool GateStreamedPe(ImageDescriptor&, u64, PeImportReadFn, void*, StreamedPeJudgement&)
 {
-    Trap("security::GuardSummarizePeImports");
+    Trap("security::GateStreamedPe");
+}
+bool GateBoundPeImports(const ImageDescriptor&, u32, StreamedPeJudgement&)
+{
+    Trap("security::GateBoundPeImports");
 }
 u32 GuardInjectionApis(const char*)
 {

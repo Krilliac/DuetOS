@@ -290,7 +290,7 @@ Verdict GateStreamed(const std::vector<u8>& f, u64* bytes_read = nullptr, u64 fa
     ImageDescriptor desc{ImageKind::WindowsPE, "big.exe", prefix.data(), prefix.size()};
 #if HAVE_IMPORT_SUMMARY
     duetos::security::PeImportSummary summary{};
-    duetos::security::GuardSummarizePeImports(prefix.data(), prefix.size(), f.size(), &ReadFile, &file, &summary);
+    duetos::security::SummarizePeImports(prefix.data(), prefix.size(), f.size(), &ReadFile, &file, &summary);
     desc.pe_imports = &summary;
 #endif
     Report r{};

@@ -1003,6 +1003,9 @@ struct GateOptions
     bool override_mode = false;
     Mode mode = Mode::Enforce;    // read only when override_mode is set
     u64 prompt_timeout_ticks = 0; // 0 => production kPromptTimeoutSecs * kTickHz
+    // Set when the admin answers "always", in place of storing the exception:
+    // the caller has not asked its last question about the image yet.
+    bool* always_out = nullptr;
 };
 
 // Quiet period (no key at all) required before a lone `y`/`a` can arm the
@@ -1234,13 +1237,18 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
 // Run the prompt and apply the operator's choice. Shared by the
 // Warn and Deny legs so the two can never drift apart on what
 // "allow" stores.
-bool PromptAndApply(const ImageDescriptor& desc, const Report& r, u64 timeout_ticks_override)
+bool PromptAndApply(const ImageDescriptor& desc, const Report& r, const GateOptions& opts)
 {
-    const PromptChoice choice = PromptUser(desc, r, timeout_ticks_override);
+    const PromptChoice choice = PromptUser(desc, r, opts.prompt_timeout_ticks);
     if (choice == PromptChoice::Deny)
         return false;
 
-    if (choice == PromptChoice::AllowAlways)
+    if (choice == PromptChoice::AllowAlways && opts.always_out != nullptr)
+    {
+        *opts.always_out = true;
+        arch::SerialWrite("[guard] the exception is stored once the image's imports are bound\n");
+    }
+    else if (choice == PromptChoice::AllowAlways)
     {
         u8 h[kImageDigestBytes];
         if (DescriptorDigest(desc, h))
@@ -1311,13 +1319,15 @@ void MakeSuspiciousPe(u8* pe, u32 len, u8 tag)
         pe[128 + i] = static_cast<u8>(wpm[i]);
 }
 
-bool GateWithOptions(const ImageDescriptor& desc, const GateOptions& opts)
+Mode EffectiveMode(const GateOptions& opts)
 {
-    ++g_scan_count;
+    return opts.override_mode ? opts.mode : static_cast<Mode>(__atomic_load_n(&g_mode_raw, __ATOMIC_ACQUIRE));
+}
 
-    const Mode effective_mode =
-        opts.override_mode ? opts.mode : static_cast<Mode>(__atomic_load_n(&g_mode_raw, __ATOMIC_ACQUIRE));
-
+// True when the image loads without being looked at: the guard is off, or
+// there is an exception for this very file.
+bool AdmittedUnseen(const ImageDescriptor& desc, Mode effective_mode)
+{
     if (effective_mode == Mode::Off)
     {
         ++g_allow_count;
@@ -1346,7 +1356,13 @@ bool GateWithOptions(const ImageDescriptor& desc, const GateOptions& opts)
             return true;
         }
     }
+    return false;
+}
 
+// Inspect the image, report what was found and decide. Exceptions are not
+// looked at here (AdmittedUnseen).
+bool JudgeImage(const ImageDescriptor& desc, const GateOptions& opts, Mode effective_mode)
+{
     const Report r = Inspect(desc);
     CopyReport(g_last_report, r);
     LogReport(desc, r);
@@ -1391,13 +1407,37 @@ bool GateWithOptions(const ImageDescriptor& desc, const GateOptions& opts)
         return true;
 
     case GateAction::Prompt:
-        return PromptAndApply(desc, r, opts.prompt_timeout_ticks);
+        return PromptAndApply(desc, r, opts);
 
     case GateAction::Deny:
     default:
         // Fail closed on any unexpected verdict or mode value.
         return false;
     }
+}
+
+bool GateWithOptions(const ImageDescriptor& desc, const GateOptions& opts)
+{
+    ++g_scan_count;
+    const Mode effective_mode = EffectiveMode(opts);
+    return AdmittedUnseen(desc, effective_mode) || JudgeImage(desc, opts, effective_mode);
+}
+
+// Fill `out` for a PE of which only the first `prefix_len` bytes are in
+// memory; `read_at` reads the rest. When the import data cannot be read (or
+// there is no memory for the read buffer) the summary says so and
+// CheckPeImports does not allow the image on it.
+void SummarizePeImports(const u8* prefix, u64 prefix_len, u64 file_len, PeImportReadFn read_at, void* ctx,
+                        PeImportSummary* out)
+{
+    constexpr u64 kScratchBytes = 64 * 1024;
+    *out = PeImportSummary{};
+    auto* scratch = static_cast<u8*>(mm::KMalloc(kScratchBytes));
+    if (scratch == nullptr)
+        return;
+    const PeImportSource src{prefix, prefix_len, file_len, read_at, ctx, scratch, kScratchBytes};
+    *out = PeSummarizeImports(src, kSuspiciousApis, kSuspiciousApiCount);
+    mm::KFree(scratch);
 }
 
 // A-S13 load-time Exploit Guard body over `table` (defined after the public
@@ -1827,19 +1867,6 @@ void MitigationSelfTest()
 // Public API.
 // ---------------------------------------------------------------
 
-void GuardSummarizePeImports(const u8* prefix, u64 prefix_len, u64 file_len, PeImportReadFn read_at, void* ctx,
-                             PeImportSummary* out)
-{
-    constexpr u64 kScratchBytes = 64 * 1024;
-    *out = PeImportSummary{};
-    auto* scratch = static_cast<u8*>(mm::KMalloc(kScratchBytes));
-    if (scratch == nullptr)
-        return;
-    const PeImportSource src{prefix, prefix_len, file_len, read_at, ctx, scratch, kScratchBytes};
-    *out = PeSummarizeImports(src, kSuspiciousApis, kSuspiciousApiCount);
-    mm::KFree(scratch);
-}
-
 u32 GuardInjectionApis(const char* function_name)
 {
     return PeImportNameMask(function_name, detail::kPeImportNameBytes, kSuspiciousApis, kSuspiciousApiCount);
@@ -2113,6 +2140,48 @@ bool GuardAdmitDllImage(const ExploitGuardHostId& host, const char* dll_name, co
 bool Gate(const ImageDescriptor& desc)
 {
     return GateWithOptions(desc, GateOptions{});
+}
+
+bool GateStreamedPe(ImageDescriptor& desc, u64 file_len, PeImportReadFn read_at, void* ctx, StreamedPeJudgement& j)
+{
+    j = StreamedPeJudgement{};
+    ++g_scan_count;
+    GateOptions opts{};
+    opts.always_out = &j.remember;
+    const Mode mode = EffectiveMode(opts);
+    j.unseen = AdmittedUnseen(desc, mode);
+    if (j.unseen)
+        return true;
+    SummarizePeImports(desc.bytes, desc.size, file_len, read_at, ctx, &j.imports);
+    desc.pe_imports = &j.imports;
+    return JudgeImage(desc, opts, mode);
+}
+
+bool GateBoundPeImports(const ImageDescriptor& desc, u32 bound_apis, StreamedPeJudgement& j)
+{
+    if (j.unseen)
+        return true;
+    if ((bound_apis & ~j.imports.api_mask) != 0)
+    {
+        arch::SerialWrite("[guard] bound import names differ from the ones in the file: judging the image again\n");
+        j.imports.api_mask |= bound_apis;
+        ImageDescriptor bound = desc;
+        bound.pe_imports = &j.imports;
+        // Only this answer counts now: it was given with the real names on the
+        // screen. An exception is not looked up, one stored since the first
+        // question was given without them.
+        j.remember = false;
+        ++g_scan_count;
+        GateOptions opts{};
+        opts.always_out = &j.remember;
+        if (!JudgeImage(bound, opts, EffectiveMode(opts)))
+            return false;
+    }
+    u8 h[kImageDigestBytes];
+    if (j.remember && DescriptorDigest(desc, h))
+        GuardRememberAllow(h);
+    j.remember = false;
+    return true;
 }
 
 bool GateThread(ImageKind kind, const char* name)

@@ -147,15 +147,13 @@ Report Inspect(const ImageDescriptor& desc)
 namespace
 {
 #include "gsp_prompt_and_apply.inc"
+#include "gsp_effective_mode.inc"
 #include "gsp_admitted_unseen.inc"
 #include "gsp_judge_image.inc"
-#include "gsp_gate_with_options.inc"
-} // namespace
-#include "gsp_gate.inc"
 #include "gsp_summarize.inc"
+} // namespace
 #include "gsp_gate_streamed.inc"
 #include "gsp_gate_bound.inc"
-#include "gsp_loader_admits_bound.inc"
 } // namespace duetos::security
 
 namespace
@@ -243,12 +241,10 @@ bool Start(std::vector<u8> file, u32 bound_apis, bool binds = true)
     const std::vector<u8> prefix(file.begin(), file.begin() + kPrefix);
     const u8 sha[32] = {1, 2, 3};
     ImageDescriptor desc{ImageKind::WindowsPE, "big.exe", prefix.data(), prefix.size(), sha};
-    PeImportSummary summary{};
-    GuardSummarizePeImports(prefix.data(), prefix.size(), file.size(), &ReadFile, &file, &summary);
-    desc.pe_imports = &summary;
-    if (!Gate(desc) || !binds)
+    StreamedPeJudgement judgement{};
+    if (!GateStreamedPe(desc, file.size(), &ReadFile, &file, judgement) || !binds)
         return false;
-    return GuardAdmitsBoundImports(desc, summary, bound_apis);
+    return GateBoundPeImports(desc, bound_apis, judgement);
 }
 
 bool Published(EventKind kind)
