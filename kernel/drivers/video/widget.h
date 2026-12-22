@@ -1198,8 +1198,9 @@ void WindowTimerTick(u64 now_ticks);
 // --- win-timer schedule ---
 //
 // The win-timer thread sleeps until the earliest deadline of the things it
-// drives: timers, window tweens, the quake-console slide, the tooltip delay
-// and the caret blink. Arming an earlier one wakes it (CompositorUnlock).
+// drives: timers, window tweens, the quake-console slide, the tooltip delay,
+// the caret blink and a resolution on trial (Settings > Display). Arming an
+// earlier one wakes it (CompositorUnlock).
 
 /// Serve everything due at `now_ticks`. True when the caller must compose.
 /// `desktop_visible` is DesktopOwnsScreen(); without it only timers and tween
@@ -1215,6 +1216,11 @@ u64 WindowCadenceNextDue(u64 now_ticks, bool desktop_visible);
 /// schedule changed since that read. [task context, no lock held for the wait]
 u64 WindowCadenceSequence();
 void WindowCadenceWait(u64 observed_sequence, u64 ticks);
+
+/// The caller armed a deadline the win-timer thread serves for it outside
+/// this file: run a pass as soon as the lock is dropped, so that the thread
+/// plans its sleep again. [compositor lock held]
+void WindowCadenceKick();
 
 /// True while DesktopCompose paints the desktop, i.e. no login gate, security
 /// prompt, Secure Attention screen or TTY has the framebuffer.

@@ -6365,6 +6365,11 @@ bool WindowCadenceStep(u64 now_ticks, bool desktop_visible)
     return WindowCaretTick(now_ticks);
 }
 
+void WindowCadenceKick()
+{
+    CadenceKickLocked();
+}
+
 u64 WindowCadenceSequence()
 {
     return __atomic_load_n(&g_cadence_sequence, __ATOMIC_ACQUIRE);

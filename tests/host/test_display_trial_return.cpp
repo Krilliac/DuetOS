@@ -716,6 +716,7 @@ bool RestoreSavedModeTick()
 #include "dtr_revert_tick.inc"
 #include "dtr_trial_tick.inc"
 #include "dtr_trial_frame_due.inc"
+#include "dtr_trial_next_due.inc"
 #include "dtr_keep_trial.inc"
 
 namespace

@@ -197,10 +197,11 @@ bool SettingsDisplayRevertTick();
 /// resolution that was applied and not confirmed within its 10 s. One load
 /// and a compare when nothing is pending. Same contract (CompositorLock,
 /// outside a compose pass, true iff the geometry changed and the caller
-/// must repaint). The win-timer task calls it at 20 Hz, because the UI
-/// ticker reaches the display only after its disk work (log flush, session
-/// save, drive walk) and a stalled disk must not keep a mode on screen that
-/// the user may be unable to read.
+/// must repaint). The win-timer task calls it on every pass and wakes for
+/// the deadline (`SettingsDisplayTrialNextDue`), because the UI ticker
+/// reaches the display only after its disk work (log flush, session save,
+/// drive walk) and a stalled disk must not keep a mode on screen that the
+/// user may be unable to read.
 bool SettingsDisplayTrialTick();
 
 /// True when Settings > Display wants a frame nothing else would give it;
@@ -210,9 +211,17 @@ bool SettingsDisplayTrialTick();
 /// guard ran out and the statement turns into the prompt. Two loads when
 /// nothing is pending. Caller holds CompositorLock, is outside a compose
 /// pass, and composes the desktop if the desktop owns the screen. The
-/// win-timer task asks at 20 Hz; the mouse reader asks at the end of a
+/// win-timer task asks on every pass; the mouse reader asks at the end of a
 /// packet that composed nothing, so a click on Apply paints at once.
 bool SettingsDisplayTrialFrameDue();
+
+/// Tick (`arch::TimerTicks`) at which one of the two calls above has
+/// something to do next: the next whole second of the countdown, the end of
+/// the click guard or the return; 0 when a frame is owed now, and
+/// `drivers::video::kUiNoDeadline` when no resolution is on trial. The
+/// win-timer task sleeps until then. Apply arms it and wakes the task. Caller
+/// holds CompositorLock.
+duetos::u64 SettingsDisplayTrialNextDue();
 
 /// Keep the resolution that is on trial, as the K key on the Display panel
 /// does. False, and nothing done, when none is. `SettingsFeedChar` calls it

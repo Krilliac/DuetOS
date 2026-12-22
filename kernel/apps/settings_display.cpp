@@ -18,6 +18,7 @@
 #include "drivers/video/notify.h"
 #include "drivers/video/osk.h"
 #include "drivers/video/theme.h"
+#include "drivers/video/ui_cadence.h"
 #include "drivers/video/widget.h"
 #include "i18n/ime_input_bridge.h"
 #include "i18n/live_ui_hooks.h"
@@ -416,6 +417,8 @@ void ApplySelectedResolutionMode()
     // The new surface is black until somebody composes. The key reader does
     // after every key; a mouse packet composes only for what it knows about.
     g_trial_frame_owed = g_trial_frame_owed || geometry_changed;
+    // The win-timer task sleeps until the deadlines it knew when it last ran.
+    duetos::drivers::video::WindowCadenceKick();
     const bool applied =
         mode_res == DisplaySetModeResult::kApplied || mode_res == DisplaySetModeResult::kAppliedDegradedMirrors;
     if (applied)
@@ -439,16 +442,14 @@ void ApplySelectedResolutionMode()
         g_pending = true;
         g_revert_deadline_ticks = ::duetos::arch::TimerTicks() + kRevertSeconds * ::duetos::arch::kTickFrequencyHz;
         g_keep_click_from_ticks = ::duetos::arch::TimerTicks() + KeepClickGuardTicks();
-        // A toast lives for a number of compose passes, and the trial brings
-        // one for each of its seconds (SettingsDisplayTrialFrameDue): at the
-        // default three this one was gone after two. It names the key for a
-        // user who is not looking at the keep line, so it outlasts the
-        // trial's own frames. Keep and the return put theirs in its place.
+        // It names the key for a user who is not looking at the keep line,
+        // so it stays as long as the trial does. Every way out of the trial
+        // puts its own toast in its place.
         duetos::drivers::video::NotifyShowKindFor(mode_res == DisplaySetModeResult::kAppliedDegradedMirrors
                                                       ? "Resolution applied (mirror degraded). Press K to keep it."
                                                       : "Resolution applied. Press K to keep it.",
                                                   duetos::drivers::video::NotifyKind::Info,
-                                                  static_cast<u32>(kRevertSeconds) + 2U);
+                                                  static_cast<u32>(kRevertSeconds));
     }
     else
     {
@@ -2343,8 +2344,7 @@ bool SettingsDisplayTrialTick()
         g_hovered_mode = 0xFFFFFFFFU;
         g_hovered_mode_action = false;
         // The only thing that says why the screen jumped back, for someone
-        // who looked away: a warning, and for longer than the default (the
-        // time counts compose passes, and the return adds some).
+        // who looked away: a warning, and for longer than the default.
         duetos::drivers::video::NotifyShowKindFor("Resolution not confirmed. The earlier one is back.",
                                                   duetos::drivers::video::NotifyKind::Warning,
                                                   3U * duetos::drivers::video::kNotifyDefaultTtlTicks);
@@ -2379,6 +2379,24 @@ bool SettingsDisplayTrialFrameDue()
     g_trial_frame_seconds = seconds;
     g_trial_frame_click_live = click_live;
     return true;
+}
+
+u64 SettingsDisplayTrialNextDue()
+{
+    if (g_trial_frame_owed)
+        return 0;
+    if (!g_pending)
+        return duetos::drivers::video::kUiNoDeadline;
+    // Worked out from what the keep line read when a frame was last asked
+    // for, not from the clock: a compose can run past the next second, and
+    // that frame is then due at once instead of skipped.
+    if (g_trial_frame_seconds > kRevertSeconds)
+        return 0; // not asked for this trial yet
+    const u64 left_after = g_trial_frame_seconds == 0 ? 0 : g_trial_frame_seconds - 1;
+    u64 due = g_revert_deadline_ticks - left_after * ::duetos::arch::kTickFrequencyHz;
+    if (!g_trial_frame_click_live)
+        due = duetos::drivers::video::UiEarlier(due, g_keep_click_from_ticks);
+    return due;
 }
 
 bool SettingsDisplayKeepTrial()

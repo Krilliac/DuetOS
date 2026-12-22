@@ -6388,9 +6388,10 @@ void MouseReaderTask(void*)
 // desktop that moves between composes - window tweens, the quake-console
 // slide, the tooltip delay, the caret blink and, with `motion=on`, the
 // wallpaper. It sleeps until the earliest deadline among them
-// (WindowCadenceNextDue) and is woken when an earlier one is armed, so an
-// idle desktop costs one wake-up a second. Everything it calls takes the
-// current tick: the number of passes says nothing about time.
+// (WindowCadenceNextDue, and SettingsDisplayTrialNextDue for a resolution on
+// trial) and is woken when an earlier one is armed, so an idle desktop costs
+// one wake-up a second. Everything it calls takes the current tick: the number
+// of passes says nothing about time.
 void WinTimerTickerTask(void*)
 {
     auto desktop_bg = []() { return duetos::drivers::video::ThemeCurrent().desktop_bg; };
@@ -6448,6 +6449,7 @@ void WinTimerTickerTask(void*)
         {
             due = duetos::drivers::video::UiEarlier(due, wallpaper_due);
         }
+        due = duetos::drivers::video::UiEarlier(due, duetos::apps::settings::SettingsDisplayTrialNextDue());
         duetos::drivers::video::CompositorUnlock();
         duetos::drivers::video::WindowCadenceWait(sequence,
                                                   duetos::drivers::video::UiSleepTicks(planned, due, kMaxSleepTicks));

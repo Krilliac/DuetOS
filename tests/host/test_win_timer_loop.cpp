@@ -431,6 +431,10 @@ bool SettingsDisplayTrialFrameDue()
 {
     return false;
 }
+u64 SettingsDisplayTrialNextDue()
+{
+    return duetos::drivers::video::kUiNoDeadline;
+}
 } // namespace duetos::apps::settings
 
 namespace duetos::core
