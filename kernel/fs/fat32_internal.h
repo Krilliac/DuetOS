@@ -5,7 +5,7 @@
 // primitives below:
 //
 //   fat32.cpp        — volume registry, per-volume lock & scratch
-//                      storage, mount-table lock, FAT sector cache,
+//                      storage, mount-table lock, FAT window cache,
 //                      and BPB/probe primitives.
 //   fat32_dir.cpp    — directory entry decoding & cluster-chain walk.
 //   fat32_lookup.cpp — per-volume seqlock path cache & path resolver.
@@ -28,8 +28,6 @@
 #include <atomic>
 #include <cstring>
 #include <new>
-#else
-#include "util/string.h"
 #endif
 
 namespace duetos::fs::fat32::internal
@@ -457,13 +455,24 @@ inline i32 VolumeBlockDiscard(const Volume& v, u64 lba, u32 count)
 // One-sector read into an explicit caller-provided direct-mapped buffer.
 bool ReadSectorInto(u32 handle, u64 lba, u8* dst);
 
-// memcpy for non-overlapping buffers (kernel: util/string.h).
+// memcpy (non-overlapping) and memset. The kernel branch takes the compiler
+// builtins, not util/string.h: a host test that includes this header without
+// DUETOS_HOST_TEST also has the C library's declarations.
 inline void CopyBytes(void* dst, const void* src, u64 n)
 {
 #ifdef DUETOS_HOST_TEST
     std::memcpy(dst, src, static_cast<std::size_t>(n));
 #else
-    memcpy(dst, src, n);
+    __builtin_memcpy(dst, src, n);
+#endif
+}
+
+inline void ZeroBytes(void* dst, u64 n)
+{
+#ifdef DUETOS_HOST_TEST
+    std::memset(dst, 0, static_cast<std::size_t>(n));
+#else
+    __builtin_memset(dst, 0, n);
 #endif
 }
 
