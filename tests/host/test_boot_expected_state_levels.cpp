@@ -1,6 +1,7 @@
 // Hosted test (boot-12): a sensor or counter a VM does not provide is expected
 // there and logs at Info; on real hardware the same result is a warning. A
-// blank disk is expected; a populated LBA 0 without 0x55AA is a warning.
+// blank disk and the marked scratch disk are expected; any other populated
+// LBA 0 without 0x55AA is a warning.
 //
 // Compiles the real ThermalProbe, CpuFreqProbe and ValidateProtectiveMbr with
 // scripted probes; only the log level each one picks is observed.
@@ -14,6 +15,7 @@
 #include "host_test_helper.h"
 #include "log/klog.h"
 
+#include <cstring>
 #include <initializer_list>
 
 namespace
@@ -142,6 +144,21 @@ int main()
     g_infos = 0;
     EXPECT_FALSE(fs::gpt::ValidateProtectiveMbr(sector, sizeof(sector)));
     EXPECT_EQ(g_warns, 1u);
+
+    // The disk tools/qemu/make-scratch-disk.sh makes: a marker, nothing else.
+    const char marker[] = "DUETOS-SCRATCH-DISK-V1";
+    std::memcpy(sector, marker, sizeof(marker));
+    g_warns = 0;
+    g_infos = 0;
+    EXPECT_FALSE(fs::gpt::ValidateProtectiveMbr(sector, sizeof(sector)));
+    EXPECT_EQ(g_warns, 0u);
+    EXPECT_EQ(g_infos, 1u);
+    // Only the whole marker counts.
+    sector[sizeof(marker) - 2] = '2';
+    g_infos = 0;
+    EXPECT_FALSE(fs::gpt::ValidateProtectiveMbr(sector, sizeof(sector)));
+    EXPECT_EQ(g_warns, 1u);
+    EXPECT_EQ(g_infos, 0u);
 
     return duetos_host_test::finish_main("boot_expected_state_levels");
 }
