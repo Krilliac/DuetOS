@@ -1632,14 +1632,14 @@ i64 DoTruncate(u64 user_path, u64 length)
     // truncate, so it always names the file that was actually truncated.
     fs::fat32::DirEntry before{};
     // Disk quota: growth is charged first and refunded if the truncate fails.
-    const fs::quota::QuotaHookResize quota_file(true, {fs::quota::QuotaHookBackend::Fat32, 0u, v},
-                                                [v, &leaf]
-                                                {
-                                                    fs::fat32::DirEntry now{};
-                                                    return fs::fat32::Fat32LookupPath(v, leaf, &now)
-                                                               ? static_cast<u64>(now.size_bytes)
-                                                               : 0ull;
-                                                });
+    // By volume index: the volume lock is not held here (fs/quota_hooks.h).
+    const fs::quota::QuotaHookResize quota_file(
+        true, {fs::quota::QuotaHookBackend::Fat32, Fat32VolumeIndexOf(v), nullptr},
+        [v, &leaf]
+        {
+            fs::fat32::DirEntry now{};
+            return fs::fat32::Fat32LookupPath(v, leaf, &now) ? static_cast<u64>(now.size_bytes) : 0ull;
+        });
     fs::quota::QuotaHookReservation growth(quota_file.Target(), 0u, quota_file.Old(), quota_file.GrownTo(length));
     if (!growth.Ok())
         return -122; // -EDQUOT
