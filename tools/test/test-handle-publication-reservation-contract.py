@@ -49,7 +49,7 @@ class HandlePublicationReservationContract(unittest.TestCase):
         lock = publish.index("sync::SpinLockGuard guard(table.lock);")
         live = publish.index("slot.state = HandleSlotState::Live;")
         success_return = publish.index("if (published)")
-        rollback_handle = publish.index("KObjectReleaseHandle(obj);")
+        rollback_handle = publish.index("KObjectDropHandle(obj);")
         self.assertLess(acquire_handle, lock)
         self.assertLess(lock, live)
         self.assertLess(live, success_return)

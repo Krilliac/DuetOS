@@ -374,7 +374,7 @@ __declspec(dllexport) NTSTATUS NtReleaseMutant(HANDLE h, long* previous_count)
  * UNICODE_STRING / OBJECT_ATTRIBUTES layouts are inlined here so
  * this helper can live above the full typedefs further down in the
  * TU; field order matches the Win32 ABI exactly. */
-// GAP: an NT path ("\\BaseNamedObjects\\X") is taken as it is and does not meet the Win32 name "X" - revisit with an object directory
+// GAP: an NT path ("\BaseNamedObjects\X") is taken as it is and does not meet the Win32 name "X" - revisit with an object directory
 static int ntdll_object_name(void* object_attributes, char name[64], unsigned long* attributes)
 {
     typedef struct
