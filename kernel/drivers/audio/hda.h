@@ -454,6 +454,11 @@ void HdaHostTestEnableMockDma(bool enable);
 /// Current count of live host-test mock DMA allocations (for leak checks).
 u32 HdaHostTestLiveDmaAllocs();
 
+/// Called whenever the driver is about to read `bytes` of controller-written
+/// DMA memory at `region` (RIRB, position buffer). Null removes the hook.
+using HdaHostTestCpuSyncFn = void (*)(void* region, u64 bytes);
+void HdaHostTestSetCpuSyncHook(HdaHostTestCpuSyncFn hook);
+
 /// Allocate/free a host-test mock DMA buffer when mock DMA is enabled.
 bool HdaHostTestAllocDma(u64 bytes, void** out_virt, u64* out_phys);
 void HdaHostTestFreeDma(void* virt);
