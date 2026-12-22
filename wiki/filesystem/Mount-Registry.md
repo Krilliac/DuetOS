@@ -41,7 +41,7 @@ struct MountEntry {
     bool     in_use;
     bool     read_only;         read-only view, whatever the volume allows
     u32      expected_block_generation;    non-zero: pinned generation (FAT32 / DuetFS)
-    u64      expected_mount_incarnation;   non-zero: pinned FAT32 mount incarnation
+    u64      expected_mount_incarnation;   non-zero: pinned FAT32 mount incarnation / exFAT mount epoch
 };
 ```
 
@@ -71,7 +71,7 @@ treating either zero or all-ones as universally absent.
 |-----------------------------------|--------------------------------------------------------------------------------------|
 | `VfsMount(path, fs, handle)`      | Register a new mount. Rejects mounting on top of an existing mount.                  |
 | `VfsMountReadOnly(path, fs, handle)` | As `VfsMount`, with `MountEntry::read_only` set whatever the volume allows (a read-only view of a writable volume). Self-test caller only today (GAP). |
-| `VfsMountPinned(path, fs, handle, gen, incarnation)` | As `VfsMount`, pinned to a block generation and FAT32 mount incarnation; a replaced device fails closed. |
+| `VfsMountPinned(path, fs, handle, gen, incarnation)` | As `VfsMount`, pinned to a block generation and FAT32 mount incarnation or exFAT mount epoch; a replaced device fails closed. |
 | `VfsMountForeignFat32ReadOnly(path, handle)` | Probe a foreign FAT32 device and mount it strictly read-only. |
 | `VfsMountForeignExfatReadOnly(path, handle)` | The same for exFAT. |
 | `VfsMountSmb2Share(path, handle, ro)` | Mount a connected SMB2 share. |

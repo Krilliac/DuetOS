@@ -687,9 +687,15 @@ bool FillTargetFromMount(const MountEntry* me, const char* sub, VfsBackendTarget
         {
             return false;
         }
+        if (me->expected_mount_incarnation != 0u &&
+            exfat::ExfatVolumeEpoch(me->block_handle - 1u) != me->expected_mount_incarnation)
+        {
+            return false;
+        }
         out_target->backend = VfsBackend::Exfat;
         out_target->handle = me->block_handle - 1u;
         out_target->read_only = true;
+        out_target->expected_mount_incarnation = me->expected_mount_incarnation;
         return VfsJoinSubtreePath("/", sub, 4096u, out_target->backend_path, sizeof(out_target->backend_path));
     case FsType::Smb2:
         if (me->block_handle == net::smb2::kSmb2InvalidHandle)
@@ -1566,20 +1572,22 @@ bool VfsMapPathFromNode(const VfsNode& root_node, const char* path, u64 path_max
     }
     if (root_node.backend == VfsBackend::Exfat)
     {
-        const exfat::Volume* vol = exfat::ExfatVolumeByIndex(root_node.exfat_volume_idx);
-        if (vol == nullptr)
+        exfat::VolumeInfo info{};
+        if (root_node.expected_mount_incarnation == 0u ||
+            !exfat::ExfatVolumeInfo(root_node.exfat_volume_idx, root_node.expected_mount_incarnation, &info))
         {
             return false;
         }
         const char* base = (root_node.backend_path[0] == '/')
                                ? root_node.backend_path
-                               : ((root_node.exfat_entry.first_cluster == vol->first_cluster_of_root) ? "/" : nullptr);
+                               : ((root_node.exfat_entry.first_cluster == info.first_cluster_of_root) ? "/" : nullptr);
         if (base == nullptr)
         {
             return false;
         }
         out_target->handle = root_node.exfat_volume_idx;
         out_target->read_only = true;
+        out_target->expected_mount_incarnation = root_node.expected_mount_incarnation;
         return VfsJoinSubtreePath(base, path, path_max, out_target->backend_path, sizeof(out_target->backend_path));
     }
     if (root_node.backend == VfsBackend::Ext4)

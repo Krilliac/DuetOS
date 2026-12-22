@@ -81,15 +81,17 @@ boot sector first and dispatch by signature.
 | `ExfatProbe(handle)`        | Sniff a block device; on `EXFAT` signature, parse the boot sector and root. |
 | `ExfatVolumeCount()`        | Live volume count.                                                          |
 | `ExfatVolumeByIndex(i)`     | Stable pointer to the `Volume` record for inspection.                       |
+| `ExfatVolumeInfo(i, epoch, out)` | Copy the mount epoch, block identity, root cluster and read-only flag of slot `i` under the driver lock. Epoch 0 takes the current mount. |
+| `Exfat{FindByPath,ReadAt,ReadPath,ListDir}Pinned(i, epoch, ...)` | The calls the VFS uses: they fail once slot `i` holds another mount. |
 | `ExfatScanAll()`            | Iterate every registered block handle and call `ExfatProbe`.               |
 | `ExfatRefreshVolume(index)` | Re-walk the root directory for registry slot `index` in place. Needed after mutating a volume through a caller-owned working copy (the mutation API takes `Volume*`, but `ExfatVolumeByIndex` only hands out `const Volume*`) — resyncs the registry's own cached listing before a reader (e.g. the VFS path) goes through it. |
 | `ExfatFindInRoot(v, name)`  | Look up a root entry by name; returns the cached `DirEntry` or nullptr.     |
-| `ExfatReadAt(v, e, off, out, len)` | Offset-aware read-only access (mirrors `fat32::Fat32ReadAt`); the VFS read-dispatch entry point. Fails closed (-1) on corrupt metadata — nonzero size with no valid first cluster, or a FAT chain that ends before `size_bytes` is satisfied — rather than returning something that looks like EOF or a short read. |
+| `ExfatReadAt(v, e, off, out, len)` | Offset-aware read-only access (mirrors `fat32::Fat32ReadAt`); for a volume the caller keeps mounted. Fails closed (-1) on corrupt metadata — nonzero size with no valid first cluster, or a FAT chain that ends before `size_bytes` is satisfied — rather than returning something that looks like EOF or a short read. |
 | `ExfatWriteInPlace(...)`    | Write `len` bytes at `offset` within an existing root file (FAT chain walk + flush). |
 | `ExfatAppendInRoot(...)`    | Append to a root file, extending the FAT chain, then flush.                 |
 | `ExfatCreateInRoot(...)`    | Create a new root file from a byte buffer, then flush.                      |
 | `ExfatTruncateInRoot(...)`  | Grow / shrink a root file's logical size (zero-fill on grow), then flush.   |
-| `ExfatFindByPath(v, path, out)` | Recursive case-insensitive path lookup across nested subdirectories (depth ≤ 32, cycle-checked, supports both FAT-chained and contiguous `NoFatChain=1` dirs). Backed directly by VFS `ExfatLookup`. |
+| `ExfatFindByPath(v, path, out)` | Recursive case-insensitive path lookup across nested subdirectories (depth ≤ 32, cycle-checked, supports both FAT-chained and contiguous `NoFatChain=1` dirs). |
 | `ExfatListDir(v, path, out, max)` | Enumerate root (`""`/`"/"`) or nested subdirectory entries across full multi-cluster chains. |
 | `ExfatMkdir(v, path)`       | Create a subdirectory on a DuetOS-owned writable volume (allocates/zeros cluster, updates parent StreamExtension on growth, rolls back on failure). |
 | `Exfat{Create,Append,Truncate}AtPath(...)` | Path-addressed file create, append, and truncate inside root or nested subdirectories (with `NoFatChain=1` FAT materialization on growth). |
@@ -252,6 +254,12 @@ generation too. It keeps its slot until it is unmounted, and mounting the
 handle again reads the new disk into another slot
 (`tests/host/test_exfat_stale_device.cpp`).
 
+An unmount empties the slot and the next mount can take it. Every mount draws a
+new epoch (`ExfatVolumeEpoch`); a resolved `VfsNode` carries it in
+`expected_mount_incarnation`, and every lookup, read and listing of that node
+fails when the slot has another epoch
+(`tests/host/test_vfs_remount_read.cpp`).
+
 ## Capability / Privilege Surface
 
 Write functions are driver-level and used only by self-tests and host
@@ -271,7 +279,7 @@ strings, and triad ordering.
 
 - [FAT32](FAT32.md) — sibling backend for ≤ 32 GiB volumes.
 - [VFS](VFS.md) — `VfsBackend::Exfat` is wired into the per-FsType
-  lookup vtable; reads dispatch through `ExfatReadAt`, and subdirectory
+  lookup vtable; reads dispatch through `ExfatReadAtPinned`, and subdirectory
   paths resolve.
 - [Mount Registry](Mount-Registry.md) — `FsType::Exfat` volumes
   auto-mount at `/disk/exfat<N>` (read-only) once the boot-tail

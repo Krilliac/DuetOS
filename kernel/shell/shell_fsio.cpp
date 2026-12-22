@@ -154,17 +154,10 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
     }
     if (v.backend == VfsBackend::Exfat)
     {
-        // exFAT read-only: the VfsNode already carries a snapshotted
-        // root-dir DirEntry (re-resolved on every VfsResolve call), so
-        // no re-derivation step is needed — just stream through the FAT
-        // chain via ExfatReadAt clamped to `cap`.
-        namespace exf = duetos::fs::exfat;
-        const exf::Volume* vol = exf::ExfatVolumeByIndex(v.exfat_volume_idx);
-        if (vol == nullptr)
-        {
-            return static_cast<u32>(-1);
-        }
-        const i64 got = exf::ExfatReadAt(vol, &v.exfat_entry, 0, buf, cap);
+        // The node carries the DirEntry and the mount it came from: a disk
+        // mounted into the slot since then is refused.
+        const i64 got = duetos::fs::exfat::ExfatReadAtPinned(v.exfat_volume_idx, v.expected_mount_incarnation,
+                                                             &v.exfat_entry, 0, buf, cap);
         if (got < 0)
         {
             return static_cast<u32>(-1);

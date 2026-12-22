@@ -381,11 +381,8 @@ bool ReadResolvedVfsFile(const fs::VfsNode& v, u8** out_buf, u64* out_len, u64 m
     }
     else if (v.backend == VfsBackend::Exfat)
     {
-        const fs::exfat::Volume* vol = fs::exfat::ExfatVolumeByIndex(v.exfat_volume_idx);
-        if (vol != nullptr)
-        {
-            ok = (fs::exfat::ExfatReadAt(vol, &v.exfat_entry, 0, buf, sz) == static_cast<i64>(sz));
-        }
+        ok = (fs::exfat::ExfatReadAtPinned(v.exfat_volume_idx, v.expected_mount_incarnation, &v.exfat_entry, 0, buf,
+                                           sz) == static_cast<i64>(sz));
     }
 
     if (!ok)

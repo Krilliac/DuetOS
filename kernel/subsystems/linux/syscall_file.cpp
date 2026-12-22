@@ -2020,9 +2020,14 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 payload.vfs_backing = core::Process::kLinuxFdBackingExfat;
                 payload.vfs_volume = vnode.exfat_volume_idx;
                 payload.first_cluster = vnode.exfat_entry.first_cluster;
-                // exFAT is path-keyed; the generation is the volume's mount
-                // epoch (a remount or any mutation retires every identity).
-                payload.vfs_generation = fs::exfat::ExfatVolumeEpoch(vnode.exfat_volume_idx);
+                // exFAT is path-keyed; the generation is the mount epoch the
+                // path was resolved under. A mount that came in between the
+                // two resolves is not the one the path below names.
+                if (mapped.backend != fs::VfsBackend::Exfat || mapped.handle != vnode.exfat_volume_idx ||
+                    (mapped.expected_mount_incarnation != 0u &&
+                     mapped.expected_mount_incarnation != vnode.expected_mount_incarnation))
+                    return kEIO;
+                payload.vfs_generation = vnode.expected_mount_incarnation;
             }
             CopyCStringBounded(payload.path, sizeof(payload.path), mapped.backend_path);
             CopyCStringBounded(payload.times_path, sizeof(payload.times_path), canon);

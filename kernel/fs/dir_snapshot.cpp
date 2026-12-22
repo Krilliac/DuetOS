@@ -349,22 +349,23 @@ i64 SnapshotExt4(u32 block_handle, u32 dir_inode, u32 cap, fat32::DirEntry*& out
 i64 SnapshotExfat(const VfsNode& node, u32 cap, fat32::DirEntry*& out_entries, u32& out_count)
 {
     using fat32::DirEntry;
-    const exfat::Volume* v = exfat::ExfatVolumeByIndex(node.exfat_volume_idx);
-    if (v == nullptr)
+    const u64 epoch = node.expected_mount_incarnation;
+    exfat::VolumeInfo info{};
+    if (epoch == 0u || !exfat::ExfatVolumeInfo(node.exfat_volume_idx, epoch, &info))
         return -1;
     // The node's canonical volume-relative path names the directory; a
     // synthetic root node may carry none.
     const char* rel = nullptr;
     if (node.backend_path[0] == '/')
         rel = node.backend_path;
-    else if (node.exfat_entry.first_cluster == v->first_cluster_of_root)
+    else if (node.exfat_entry.first_cluster == info.first_cluster_of_root)
         rel = "/";
     if (rel == nullptr)
         return -1;
     auto* raw = static_cast<exfat::DirEntry*>(mm::KMalloc(sizeof(exfat::DirEntry) * cap));
     if (raw == nullptr)
         return -1;
-    const i32 n = exfat::ExfatListDir(v, rel, raw, cap);
+    const i32 n = exfat::ExfatListDirPinned(node.exfat_volume_idx, epoch, rel, raw, cap);
     if (n < 0)
     {
         mm::KFree(raw);
