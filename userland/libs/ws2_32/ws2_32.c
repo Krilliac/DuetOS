@@ -210,15 +210,13 @@ static unsigned ws2_close_count(SOCKET s)
 static long long ws2_overlapped_op(long long op, SOCKET s, const void* buf, long long len, const void* addr,
                                    long long cb, unsigned closes)
 {
-    long long rv = -9; /* -EBADF: closed since the operation was posted */
     while (ws2_close_count(s) == closes)
     {
-        rv = ws2_op(op, (long long)s, (long long)buf, len, (long long)addr, cb);
+        const long long rv = ws2_op(op, (long long)s, (long long)buf, len, (long long)addr, cb);
         if (rv != -110)
             return rv;
-        rv = -9;
     }
-    return rv;
+    return -9; /* -EBADF: closed since the operation was posted */
 }
 
 /* Defined further down (poll producer + WSAAsyncSelect registry); recv /
