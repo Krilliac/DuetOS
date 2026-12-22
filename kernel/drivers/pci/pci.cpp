@@ -100,8 +100,9 @@ constexpr u32 kPciSnapshotTries = 64u;
 // PciDmaAlias logs a full device table once per boot.
 constinit bool g_dma_alias_full_table_logged = false;
 // Root buses of segment 0, read from ACPI by the first PCI cycle that finds
-// the namespace built and constant afterwards (PciDmaAlias reads them inside
-// its table generation). Until then the list counts as incomplete.
+// the namespace built and constant afterwards. Until then the list counts as
+// incomplete. PciDmaAlias reads count and complete inside its table
+// generation, the array after it: a complete list is never written again.
 constinit u8 g_root_buses[::duetos::acpi::kMaxPciRootBuses] = {};
 constinit u32 g_root_bus_count = 0;
 constinit bool g_root_buses_complete = false;
@@ -975,6 +976,7 @@ PciDmaAliasResult PciDmaAlias(DeviceAddress addr, DeviceAddress* alias_out)
         }
         bridges[count++] = PciDescribeDmaAliasBridge(d.addr);
     }
+    const DmaAliasRootBuses roots{g_root_buses, g_root_bus_count, g_root_buses_complete};
     if (!detail::PciTableReadValid(g_pci_table_seq, table_gen))
     {
         // A cycle started (or completed) during the walk: the table above is
@@ -983,7 +985,6 @@ PciDmaAliasResult PciDmaAlias(DeviceAddress addr, DeviceAddress* alias_out)
     }
     const u16 own = DmaAliasEncodeBdf(addr.bus, addr.device, addr.function);
     u16 alias = own;
-    const DmaAliasRootBuses roots{g_root_buses, g_root_bus_count, g_root_buses_complete};
     if (DmaAliasResolve(own, bridges, count, roots, &alias) != DmaAliasStatus::Resolved)
     {
         return PciDmaAliasResult::Untrusted;
@@ -1613,7 +1614,8 @@ void LoadRootBuses()
     }
     if (!g_root_buses_complete)
     {
-        KLOG_WARN("drivers/pci", "a PCI host bridge has no readable bus number: iommu=strict refuses devices "
+        // The reason was logged by acpi/pci-roots.
+        KLOG_WARN("drivers/pci", "the list of PCI root buses is incomplete: iommu=strict refuses devices "
                                  "behind bridges that rewrite the requester id");
     }
 }
