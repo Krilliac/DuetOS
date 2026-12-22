@@ -654,16 +654,28 @@ int Vmm::Run()
             break;
 
         case WHvRunVpExitReasonMemoryAccess:
-            if (m_ioapic.Handles(exit.MemoryAccess.Gpa))
+        {
+            const uint64_t gpa = exit.MemoryAccess.Gpa;
+            MmioDevice* dev = nullptr;
+            if (m_ioapic.Handles(gpa))
             {
-                EmulateMmio(m_part, 0, exit.MemoryAccess, m_ioapic);
+                dev = &m_ioapic;
+            }
+            else if (m_absentTpm.Handles(gpa))
+            {
+                dev = &m_absentTpm;
+            }
+            if (dev != nullptr)
+            {
+                EmulateMmio(m_part, 0, exit.MemoryAccess, *dev);
                 haltSpins = 0;
                 break;
             }
-            std::printf("\n[vmm] unhandled MMIO @ 0x%llx rip=%s\n", (unsigned long long)exit.MemoryAccess.Gpa,
+            std::printf("\n[vmm] unhandled MMIO @ 0x%llx rip=%s\n", (unsigned long long)gpa,
                         m_symbols.Symbolize(exit.VpContext.Rip).c_str());
             dumpFatal();
             return 1;
+        }
 
         case WHvRunVpExitReasonX64Halt:
             // The LAPIC timer (WHP-emulated) or an IOAPIC-routed

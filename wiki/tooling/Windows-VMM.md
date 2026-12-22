@@ -56,8 +56,8 @@ hardware.
 | Slice | What it delivers |
 |---|---|
 | 1 | WHP partition + 1 vCPU; ELF loader (honours `p_paddr`/LMA); synthesised Multiboot2 (cmdline/meminfo/mmap/ACPI-new/end) + ACPI (RSDP→XSDT→{FADT,MADT,DSDT,FACS} — the kernel **panics** without an RSDP, so this is load-bearing; MADT advertises 1 LAPIC → clean single-vCPU boot); 16550 COM1 → boots to the serial banner |
-| 2 | IOAPIC MMIO emulator (WHP has no MMIO emulator — a focused MOV decoder scoped to clang's `volatile u32*` codegen); PIT (channel-2 modelled against the real host clock so LAPIC calibration is correct; channel-0 fallback); COM1 RX + IRQ4; HLT-resume; opt-in idle watchdog |
-| 3 | Host-side GDB remote: `target.xml` (amd64 core regs), `g/G`, `m/M` via `WHvTranslateGva`, `Z0/z0` software breakpoints, `c/s` with the breakpoint step-off dance; `launch.vs.json` attach config |
+| 2 | IOAPIC MMIO emulator (WHP has no MMIO emulator — a focused MOV decoder scoped to clang's `volatile u32*` codegen); an absent TPM (`0xFED40000` reads all ones, so the kernel's probe finds none; MMIO anywhere else ends the run with `unhandled MMIO`); PIT (channel-2 modelled against the real host clock so LAPIC calibration is correct; channel-0 fallback); COM1 RX + IRQ4; HLT-resume; opt-in idle watchdog |
+| 3 | Host-side GDB remote: `target.xml` (amd64 core regs), `g/G`, `m/M` via `WHvTranslateGva` and the loaded ELF segments, `Z0/z0` software breakpoints, `c/s` with the breakpoint step-off dance; `launch.vs.json` attach config |
 | 4 | ELF-symbol introspection + always-on 256-entry vmexit ring, via gdb `monitor` (`sym`/`lookup`/`read`/`rip`/`trace`); symbolized auto-dump on a fatal exit |
 | 5 | Record / replay of host-origin inputs (serial RX, IOAPIC line raises, PIT-cal edge) keyed by vmexit sequence |
 | 6 | `tools/vmm/vs-start-vmm.ps1` starter + documented `tasks.vs.json` snippet → one-F5 Visual Studio attach |
@@ -121,7 +121,8 @@ duetos-vmm.exe --kernel <duetos-kernel.elf>
 
 Guest COM1 streams to stdout; stdin is fed to COM1 RX. `--gdb` stops
 the guest before the first instruction (like QEMU `-S`) so a client
-can plant boot breakpoints.
+can plant boot breakpoints. They hold, although the guest has paging
+off at that stop.
 
 `--idle` is **off by default** so an interactive shell parked at a
 prompt is never killed; headless/CI runs pass a positive value to

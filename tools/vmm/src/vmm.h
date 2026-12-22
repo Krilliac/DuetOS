@@ -16,6 +16,7 @@
 #include "debug/guest_view.h"
 #include "debug/host_stop.h"
 #include "debug/record.h"
+#include "devices/absent_tpm.h"
 #include "devices/ioapic.h"
 #include "devices/pit8254.h"
 #include "devices/ps2_i8042.h"
@@ -135,6 +136,7 @@ private:
     Serial16550                    m_com1;
     Pit8254                        m_pit;
     IoApic                         m_ioapic;
+    AbsentTpm                      m_absentTpm;
     Ps2I8042                       m_ps2{[this](uint32_t irq) { RaiseGuestLine(irq); }};
 
     std::unique_ptr<GdbServer> m_gdb;
