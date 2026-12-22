@@ -5,6 +5,7 @@
 #include "host_test_helper.h"
 
 #include "arch/x86_64/serial.h"
+#include "security/auth.h"
 #include "security/event_ring.h"
 #include "sync/spinlock.h"
 #include "time/timekeeper.h"
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <functional>
 #include <string>
+#include <vector>
 
 using duetos::u32;
 using duetos::u64;
@@ -86,6 +88,40 @@ u64 MonotonicNs()
     return 77;
 }
 } // namespace duetos::time
+
+// The `secevents` command itself, verbatim from shell_security.cpp.
+namespace duetos::core
+{
+AuthChannel g_line = AuthChannel::Local;
+bool g_admin = true;
+} // namespace duetos::core
+namespace duetos::core::shell::internal
+{
+std::string g_console;
+int g_exit = 0;
+void ConsoleWrite(const char* s)
+{
+    g_console += s;
+}
+void ConsoleWriteln(const char* s)
+{
+    g_console += s;
+    g_console += '\n';
+}
+void ShellSetExit(int code)
+{
+    g_exit = code;
+}
+bool RequireAdmin(const char*)
+{
+    return g_admin;
+}
+AuthChannel ShellLineChannel()
+{
+    return g_line;
+}
+#include "sed_cmd_secevents.inc"
+} // namespace duetos::core::shell::internal
 
 namespace
 {
@@ -179,11 +215,9 @@ void TestPublishDuringTheDump()
     int budget = 5000;
     g_on_write = [&budget]
     {
-        if (budget > 0)
-        {
-            --budget;
+        // Faster than the dump, so it is overtaken.
+        for (int i = 0; i < 3 && budget > 0; ++i, --budget)
             EventRingPublishKind(EventKind::ImageWarned, 0, 0, 0, "late");
-        }
     };
     EventRingDumpRecent(256);
     g_on_write = nullptr;
@@ -196,8 +230,9 @@ void TestPublishDuringTheDump()
     // One write per line: at most 256 lines plus header and trailer, so the
     // late events cannot extend the dump.
     EXPECT_TRUE(CountOf(g_serial, " tag=\"") <= 256);
-    if (CountOf(g_serial, " tag=\"ev") < 256)
-        EXPECT_TRUE(g_serial.find("overwritten") != std::string::npos);
+    EXPECT_TRUE(CountOf(g_serial, " tag=\"ev") < 256);
+    EXPECT_TRUE(g_serial.find("overwritten") != std::string::npos);
+    EXPECT_EQ(CountOf(g_serial, "late"), std::size_t{0});
 }
 
 // kind= on the command line.
@@ -222,10 +257,63 @@ template <typename Kind> void TestKindByName(Kind)
         EXPECT_TRUE(false);
     }
 }
+
+std::string RunCommand(std::vector<std::string> args)
+{
+    namespace shell = duetos::core::shell::internal;
+    args.insert(args.begin(), "secevents");
+    std::vector<char*> argv;
+    for (std::string& a : args)
+        argv.push_back(a.data());
+    shell::g_console.clear();
+    shell::g_exit = 0;
+    g_serial.clear();
+    shell::CmdSecEvents(static_cast<u32>(argv.size()), argv.data());
+    return shell::g_console;
+}
+
+void TestCommand()
+{
+    using duetos::core::AuthChannel;
+    namespace shell = duetos::core::shell::internal;
+    Fill(256); // 64 of them AuthLoginFailure
+    EXPECT_EQ(CountOf(RunCommand({}), " tag=\"ev"), std::size_t{32});
+    EXPECT_EQ(CountOf(g_serial, " tag=\"ev"), std::size_t{32});
+    EXPECT_EQ(CountOf(RunCommand({"kind=AuthLoginFailure", "5"}), " kind=AuthLoginFailure "), std::size_t{5});
+    EXPECT_EQ(CountOf(shell::g_console, " tag=\"ev"), std::size_t{5});
+    EXPECT_EQ(CountOf(RunCommand({"0", "kind=AuthLoginFailure"}), " tag=\"ev"), std::size_t{64});
+
+    // On a COM1 shell the console is COM1: one copy.
+    duetos::core::g_line = AuthChannel::Serial;
+    EXPECT_EQ(CountOf(RunCommand({"3"}), " tag=\"ev"), std::size_t{3});
+    EXPECT_TRUE(g_serial.empty());
+    duetos::core::g_line = AuthChannel::Local;
+
+    // Mistakes are errors, not a default dump.
+    EXPECT_TRUE(RunCommand({"kind=Nope"}).find("  AuthLoginFailure\n") != std::string::npos);
+    EXPECT_EQ(shell::g_exit, 1);
+    for (const char* bad : {"5x", "", "AuthLoginFailure", "99999999999999999999999"})
+    {
+        EXPECT_TRUE(RunCommand({bad}).find("USAGE") != std::string::npos);
+        EXPECT_EQ(shell::g_exit, 1);
+    }
+
+    // The lines name accounts.
+    duetos::core::g_admin = false;
+    EXPECT_TRUE(RunCommand({"3"}).empty());
+    EXPECT_TRUE(g_serial.empty());
+    duetos::core::g_admin = true;
+
+    // A tag cannot carry terminal control bytes.
+    Fill(0);
+    EventRingPublishKind(EventKind::CanaryTouch, 0, 0, 0, "a\x1b[2J\nb");
+    EXPECT_TRUE(RunCommand({}).find("tag=\"a?[2J?b\"") != std::string::npos);
+}
 } // namespace
 
 int main()
 {
+    TestCommand();
     TestNoSerialOutputUnderTheLock();
     TestBatchedCopy(EventKind::AuthLoginFailure);
     TestPublishDuringTheDump();

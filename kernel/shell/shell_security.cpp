@@ -959,35 +959,48 @@ void CmdAttackSim()
 void CmdSecEvents(u32 argc, char** argv)
 {
     namespace sec = duetos::security;
+    // The lines name accounts, programs and file names.
+    if (!RequireAdmin("SECEVENTS"))
+        return;
     u64 n = 32;
-    if (argc >= 2)
+    sec::EventKind kind = sec::EventKind::Count; // any
+    for (u32 a = 1; a < argc; ++a)
     {
-        // Parse a small unsigned decimal. Bad input falls back to default.
-        u64 parsed = 0;
-        bool any = false;
-        for (const char* p = argv[1]; *p != '\0'; ++p)
+        const char* arg = argv[a];
+        if (arg[0] == 'k' && arg[1] == 'i' && arg[2] == 'n' && arg[3] == 'd' && arg[4] == '=')
         {
-            if (*p < '0' || *p > '9')
+            if (sec::EventKindFromName(arg + 5, &kind))
+                continue;
+            ShellSetExit(1);
+            ConsoleWrite("SECEVENTS: UNKNOWN KIND '");
+            ConsoleWrite(arg + 5);
+            ConsoleWriteln("'. KINDS:");
+            for (u32 i = 1; i < static_cast<u32>(sec::EventKind::Count); ++i)
             {
-                any = false;
-                break;
+                ConsoleWrite("  ");
+                ConsoleWriteln(sec::EventKindName(static_cast<sec::EventKind>(i)));
             }
-            parsed = parsed * 10 + static_cast<u64>(*p - '0');
-            any = true;
+            return;
         }
-        if (any)
-            n = parsed;
+        u64 parsed = 0;
+        bool ok = arg[0] != '\0';
+        for (const char* p = arg; *p != '\0' && ok; ++p)
+        {
+            ok = *p >= '0' && *p <= '9' && parsed < 1000000;
+            parsed = parsed * 10 + static_cast<u64>(*p - '0');
+        }
+        if (!ok)
+        {
+            ShellSetExit(1);
+            ConsoleWriteln("SECEVENTS: USAGE: SECEVENTS [COUNT] [kind=NAME]");
+            return;
+        }
+        n = parsed;
     }
-    const auto stats = sec::EventRingStatsRead();
-    ConsoleWrite("SECEVENTS: published=");
-    WriteU64Dec(stats.published_total);
-    ConsoleWrite(" dropped_oldest=");
-    WriteU64Dec(stats.dropped_oldest);
-    ConsoleWrite(" capacity=");
-    WriteU64Dec(stats.capacity);
-    ConsoleWriteln("");
-    ConsoleWriteln("(detailed event lines on COM1)");
-    sec::EventRingDumpRecent(n);
+    sec::EventRingDumpRecent(n, kind, [](const char* line, void*) { ConsoleWrite(line); });
+    // A copy on COM1, unless this shell's console is COM1.
+    if (ShellLineChannel() != duetos::core::AuthChannel::Serial)
+        sec::EventRingDumpRecent(n, kind);
 }
 
 void CmdPolicy(u32 argc, char** argv)

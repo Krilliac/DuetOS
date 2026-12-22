@@ -11701,3 +11701,4 @@ host_kernel_function(policy_live_modes shell/shell_security.cpp "void CmdPolicy"
 add_host_test(security_event_dump)
 target_compile_definitions(test_security_event_dump PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_security_event_dump PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/event_ring.cpp")
+host_kernel_function(security_event_dump shell/shell_security.cpp "void CmdSecEvents" sed_cmd_secevents)

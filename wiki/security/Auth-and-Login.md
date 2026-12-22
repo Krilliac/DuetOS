@@ -752,7 +752,7 @@ of commands). `elevations` lists currently-active grants.
 | `elevate <cap>` | acquire cap for the grace window | broker prompt |
 | `elevations` | list current grants | open |
 | `roles`, `roleadd`, `roledel` | role bundle management | `kCapUserAdmin` |
-| `secevents` | dump security event ring (filtered) | `kCapAudit` |
+| `secevents [COUNT] [kind=NAME]` | print the newest security events, all or one kind | admin |
 | `caplog` | dump recent cap denials | `kCapAudit` |
 | `idlelock` | configure / trigger idle lock | self: open; settings: `kCapUserAdmin` |
 
@@ -773,7 +773,10 @@ elevation prompt fires a structured event into the security event ring
 - `BrokerElevationGranted` — pid, cap, role
 - `BrokerElevationDenied` — pid, cap, reason
 
-`secevents` filters by kind for an operator dashboard.
+`secevents kind=AuthLoginFailure` shows one kind. It copies a few events at a
+time under the ring lock and prints them without it, so a slow serial port
+does not hold up a CPU that publishes an event; events overwritten meanwhile
+are reported as `overwritten while printing`.
 
 ## Idle Lock
 

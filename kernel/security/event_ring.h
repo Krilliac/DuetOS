@@ -88,6 +88,10 @@ enum class EventKind : u16
 
 const char* EventKindName(EventKind k);
 
+/// The kind with that name, ASCII case ignored. False, `*out` untouched, when
+/// there is none. `None` is not a kind an event can have.
+bool EventKindFromName(const char* name, EventKind* out);
+
 inline constexpr u32 kEventTagLen = 24;
 
 struct Event
@@ -135,9 +139,28 @@ void EventRingForEach(EventVisitor visitor, void* cookie);
 /// rules as EventRingForEach.
 void EventRingForEachKind(EventKind kind, EventVisitor visitor, void* cookie);
 
-/// Pretty-print the most recent `n` events (newest at the bottom).
-/// Capped internally to the ring capacity. Emits to COM1 / klog.
-void EventRingDumpRecent(u64 n);
+struct EventRingCopyResult
+{
+    u32 copied;   // events written to `out`
+    u64 lost;     // events from `from_seq` on that were overwritten already
+    u64 next_seq; // pass as `from_seq` to continue
+};
+
+/// Copy up to `cap` events of `kind` (EventKind::Count: any kind), oldest
+/// first, starting at sequence number `from_seq` (0: the oldest there is).
+/// The ring lock is held for the copy only, so use this, not
+/// EventRingForEach, for anything slow such as printing. `copied == 0` means
+/// nothing is left. Safe where EventRingPublishKind is.
+EventRingCopyResult EventRingCopyRecent(u64 from_seq, EventKind kind, Event* out, u32 cap);
+
+/// Receives one NUL-terminated line, '\n' included. Called without any lock.
+using EventLineSink = void (*)(const char* line, void* cookie);
+
+/// Print the most recent `n` events of `kind` (Count: any kind), newest at
+/// the bottom; `n == 0` or more than the ring holds means all of them. Goes
+/// to COM1 when `sink` is null. Task context: printing is slow.
+void EventRingDumpRecent(u64 n, EventKind kind = EventKind::Count, EventLineSink sink = nullptr,
+                         void* cookie = nullptr);
 
 /// Boot-time self-test. Publishes a few synthetic events, walks
 /// them back, asserts seq monotonicity + correct ordering.

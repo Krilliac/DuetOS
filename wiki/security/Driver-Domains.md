@@ -166,7 +166,7 @@ Every domain state transition fires a structured event:
 - `domain.rate_throttled` — `(name, count, window_ns)`
 - `domain.cleared` — `(name)`
 
-The shell's `secevents` command can filter to `domain.*`.
+They are not part of the security event ring: `secevents` does not show them.
 
 ## Per-Domain Crash Dump
 

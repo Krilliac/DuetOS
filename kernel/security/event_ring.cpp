@@ -14,6 +14,7 @@
 #include "arch/x86_64/serial.h"
 #include "sync/spinlock.h"
 #include "time/timekeeper.h"
+#include "util/string.h"
 
 namespace duetos::security
 {
@@ -104,6 +105,19 @@ const char* EventKindName(EventKind k)
         return "<bad-kind>";
     }
     return kEventKindNames[i];
+}
+
+bool EventKindFromName(const char* name, EventKind* out)
+{
+    for (u32 i = 1; i < static_cast<u32>(EventKind::Count); ++i)
+    {
+        if (core::StrEqualCaseInsensitive(name, kEventKindNames[i]))
+        {
+            *out = static_cast<EventKind>(i);
+            return true;
+        }
+    }
+    return false;
 }
 
 void EventRingInit()
@@ -209,62 +223,184 @@ void EventRingForEachKind(EventKind kind, EventVisitor visitor, void* cookie)
     EventRingForEach(static_cast<EventVisitor>(trampoline), &filter);
 }
 
+EventRingCopyResult EventRingCopyRecent(u64 from_seq, EventKind kind, Event* out, u32 cap)
+{
+    EventRingCopyResult r{0, 0, from_seq};
+    if (out == nullptr || cap == 0)
+    {
+        return r;
+    }
+    sync::SpinLockGuard guard{g_lock};
+
+    // The event with sequence number s is in slot (s - 1) % capacity while it
+    // is one of the newest kRingCapacity.
+    const u64 newest = g_ring.published_total;
+    const u64 oldest = newest > kRingCapacity ? newest - kRingCapacity + 1 : 1;
+    u64 seq = from_seq;
+    if (seq < oldest)
+    {
+        r.lost = seq == 0 ? 0 : oldest - seq;
+        seq = oldest;
+    }
+    for (; seq <= newest && r.copied < cap; ++seq)
+    {
+        const Event& e = g_ring.slots[(seq - 1) % kRingCapacity];
+        if (kind == EventKind::Count || e.kind == kind)
+        {
+            out[r.copied] = e;
+            ++r.copied;
+        }
+    }
+    r.next_seq = seq;
+    return r;
+}
+
 namespace
 {
 
-struct DumpCookie
+// The last `n` events of `kind` (Count: any) that exist now: the first one's
+// sequence number, the newest event's, and how many match in between.
+struct DumpRange
 {
-    u64 want;       // remaining lines to print
-    u64 total_seen; // events visited so far
-    u64 valid;      // events that exist (head or capacity)
+    u64 first;
+    u64 last;
+    u64 matches;
 };
 
-void DumpVisitor(const Event& e, void* cookie)
+DumpRange FindRecent(EventKind kind, u64 n)
 {
-    auto* d = static_cast<DumpCookie*>(cookie);
-    ++d->total_seen;
-    // Skip until we reach the tail of the "last want" window.
-    if (d->total_seen + d->want <= d->valid)
+    sync::SpinLockGuard guard{g_lock};
+    const u64 newest = g_ring.published_total;
+    const u64 oldest = newest > kRingCapacity ? newest - kRingCapacity + 1 : 1;
+    DumpRange r{newest + 1, newest, 0};
+    for (u64 seq = newest; seq >= oldest && r.matches < n; --seq)
     {
-        return;
+        const EventKind have = g_ring.slots[(seq - 1) % kRingCapacity].kind;
+        if (kind == EventKind::Count || have == kind)
+        {
+            r.first = seq;
+            ++r.matches;
+        }
     }
-    arch::SerialWrite("[secevents]   seq=");
-    arch::SerialWriteHex(e.seq);
-    arch::SerialWrite(" t=");
-    arch::SerialWriteHex(e.uptime_ns);
-    arch::SerialWrite("ns pid=");
-    arch::SerialWriteHex(static_cast<u64>(e.actor_pid));
-    arch::SerialWrite(" kind=");
-    arch::SerialWrite(EventKindName(e.kind));
-    arch::SerialWrite(" tag=\"");
-    arch::SerialWrite(e.tag[0] == '\0' ? "-" : e.tag);
-    arch::SerialWrite("\" aux1=");
-    arch::SerialWriteHex(e.aux1);
-    arch::SerialWrite(" aux2=");
-    arch::SerialWriteHex(e.aux2);
-    arch::SerialWrite("\n");
+    return r;
+}
+
+// One output line, cut off at the end of the buffer.
+struct LineBuilder
+{
+    char text[224];
+    u32 len;
+
+    void Char(char c)
+    {
+        if (len + 1 < sizeof(text))
+        {
+            text[len++] = c;
+            text[len] = '\0';
+        }
+    }
+    void Str(const char* s)
+    {
+        for (; *s != '\0'; ++s)
+        {
+            Char(*s);
+        }
+    }
+    // A tag can be part of a path a program chose: no control characters or
+    // escape sequences reach the terminal.
+    void Tag(const char* s)
+    {
+        for (; *s != '\0'; ++s)
+        {
+            Char(*s >= 0x20 && *s < 0x7F ? *s : '?');
+        }
+    }
+    void Hex(u64 v)
+    {
+        Str("0x");
+        for (int shift = 60; shift >= 0; shift -= 4)
+        {
+            Char("0123456789abcdef"[(v >> shift) & 0xF]);
+        }
+    }
+};
+
+void FormatEvent(const Event& e, LineBuilder* line)
+{
+    line->len = 0;
+    line->Str("[secevents]   seq=");
+    line->Hex(e.seq);
+    line->Str(" t=");
+    line->Hex(e.uptime_ns);
+    line->Str("ns pid=");
+    line->Hex(static_cast<u64>(e.actor_pid));
+    line->Str(" kind=");
+    line->Str(EventKindName(e.kind));
+    line->Str(" tag=\"");
+    line->Tag(e.tag[0] == '\0' ? "-" : e.tag);
+    line->Str("\" aux1=");
+    line->Hex(e.aux1);
+    line->Str(" aux2=");
+    line->Hex(e.aux2);
+    line->Str("\n");
+}
+
+void SerialLineSink(const char* line, void* /*cookie*/)
+{
+    arch::SerialWrite(line);
 }
 
 } // namespace
 
-void EventRingDumpRecent(u64 n)
+void EventRingDumpRecent(u64 n, EventKind kind, EventLineSink sink, void* cookie)
 {
-    EventRingStats s = EventRingStatsRead();
-    const u64 valid = (s.tail == 0 && s.dropped_oldest == 0) ? s.head : s.capacity;
-    const u64 want = (n == 0 || n > valid) ? valid : n;
+    if (sink == nullptr)
+    {
+        sink = SerialLineSink;
+    }
+    const EventRingStats s = EventRingStatsRead();
+    const DumpRange range = FindRecent(kind, n == 0 ? kRingCapacity : n);
 
-    arch::SerialWrite("[secevents] ring: published=");
-    arch::SerialWriteHex(s.published_total);
-    arch::SerialWrite(" dropped_oldest=");
-    arch::SerialWriteHex(s.dropped_oldest);
-    arch::SerialWrite(" capacity=");
-    arch::SerialWriteHex(s.capacity);
-    arch::SerialWrite(" -- showing last ");
-    arch::SerialWriteHex(want);
-    arch::SerialWrite("\n");
+    LineBuilder line{};
+    line.Str("[secevents] ring: published=");
+    line.Hex(s.published_total);
+    line.Str(" dropped_oldest=");
+    line.Hex(s.dropped_oldest);
+    line.Str(" capacity=");
+    line.Hex(s.capacity);
+    line.Str(" -- showing last ");
+    line.Hex(range.matches);
+    line.Str("\n");
+    sink(line.text, cookie);
 
-    DumpCookie c{want, 0, valid};
-    EventRingForEach(DumpVisitor, &c);
+    // Copy a few events under the lock, print them without it: a line takes
+    // milliseconds on a serial port, and every publisher needs this lock.
+    // Events published meanwhile are past `last` and not shown; events they
+    // overwrote before their turn are counted.
+    constexpr u32 kBatch = 8;
+    Event batch[kBatch];
+    u64 seq = range.first;
+    u64 lost = 0;
+    while (seq <= range.last)
+    {
+        const EventRingCopyResult got = EventRingCopyRecent(seq, kind, batch, kBatch);
+        const u64 remaining = range.last + 1 - seq;
+        lost += got.lost < remaining ? got.lost : remaining;
+        for (u32 i = 0; i < got.copied && batch[i].seq <= range.last; ++i)
+        {
+            FormatEvent(batch[i], &line);
+            sink(line.text, cookie);
+        }
+        seq = got.next_seq;
+    }
+    if (lost != 0)
+    {
+        line.len = 0;
+        line.Str("[secevents] overwritten while printing: ");
+        line.Hex(lost);
+        line.Str("\n");
+        sink(line.text, cookie);
+    }
 }
 
 void EventRingSelfTest()
