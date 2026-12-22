@@ -605,8 +605,8 @@ static Result<JsValue> BoundFnName(Interp& I, const JsFunction* fn)
         fn = target;
     } while (fn->fnKind == kFnBound && fn->nativeCtx && !(fn->props && ObjFindOwn(fn->props, "name", 4, meter)));
     JS_TRY_ASSIGN(JsValue name, GetMember(I, JsValue::Fn(target), "name", 4));
-    JS_TRY_ASSIGN(const JsString* text, ToJsStringResult(I, name));
-    const u32 nameLen = text->len;
+    // Only a String names it; anything else is the empty name, unconverted.
+    const u32 nameLen = name.type == JsType::String ? name.as.str->len : 0u;
     const u64 total = levels * 6u + nameLen;
     if (total > 0xFFFFFFFEULL)
         return Err{ErrorCode::OutOfMemory};
@@ -618,7 +618,7 @@ static Result<JsValue> BoundFnName(Interp& I, const JsFunction* fn)
     for (u64 i = 0; i < levels; ++i)
         memcpy(buf + i * 6u, "bound ", 6);
     if (nameLen != 0)
-        memcpy(buf + levels * 6u, text->data, nameLen);
+        memcpy(buf + levels * 6u, name.as.str->data, nameLen);
     js->data = buf;
     js->len = static_cast<u32>(total);
     return JsValue::Str(js);

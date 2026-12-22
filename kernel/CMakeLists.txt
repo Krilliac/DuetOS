@@ -243,6 +243,14 @@ list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_FIRMWARE_RAMFS_HEADER}")
 #       [EXTRA_DEPS dep1 ...])    # additional deps appended verbatim
 #
 # The output header lives at ${CMAKE_CURRENT_BINARY_DIR}/<header>.
+#
+# No DLL rule writes a depfile. Any header under userland/libs therefore
+# rebuilds every DLL: a rule that names its headers one by one goes stale with
+# the next #include, and the kernel then embeds the old DLL without a word
+# (tools/test/test-dll-header-deps-contract.py).
+file(GLOB DUETOS_DLL_HEADERS CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/userland/libs/*.h"
+    "${CMAKE_SOURCE_DIR}/userland/libs/*/*.h")
 function(duetos_embed_blob header_name)
     cmake_parse_arguments(EB
         ""                              # no boolean opts
@@ -255,12 +263,16 @@ function(duetos_embed_blob header_name)
     if(EB_DEFS_DIR)
         file(GLOB _defs CONFIGURE_DEPENDS "${EB_DEFS_DIR}/*.def")
     endif()
+    set(_dll_headers "")
+    if(EB_SRC MATCHES "/userland/libs/")
+        set(_dll_headers ${DUETOS_DLL_HEADERS})
+    endif()
 
     add_custom_command(
         OUTPUT  "${_header}"
         COMMAND "${EB_SCRIPT}" "${CMAKE_SOURCE_DIR}" "${_header}"
         DEPENDS "${EB_SRC}" "${EB_SCRIPT}" "${DUETOS_EMBED_BLOB_SCRIPT}"
-                ${_defs} ${EB_EXTRA_DEPS}
+                ${_defs} ${_dll_headers} ${EB_EXTRA_DEPS}
         COMMENT "${EB_COMMENT}"
         VERBATIM
     )
@@ -1704,7 +1716,7 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
         OUTPUT "${_hdr}"
         COMMAND "${CMAKE_SOURCE_DIR}/tools/build/build-stub-32-dll.sh"
                 "${CMAKE_SOURCE_DIR}" "${_hdr}" "${name}" "${base_va}" "${symbol}"
-        DEPENDS ${_srcs} "${_def}" ${_extra_32_deps}
+        DEPENDS ${_srcs} "${_def}" ${_extra_32_deps} ${DUETOS_DLL_HEADERS}
                 "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_process_exit.h"
                 "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_syscall.h"
                 "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_random.h"
@@ -1981,7 +1993,7 @@ macro(duetos_stub_dll name base_va exports)
         OUTPUT "${_header}"
         COMMAND "${DUETOS_STUB_DLL_SCRIPT}"
                 "${CMAKE_SOURCE_DIR}" "${_header}" "${name}" "${base_va}" "${exports}" ${_extra_args}
-        DEPENDS "${_src}" ${_extra_stub_deps} "${DUETOS_STUB_DLL_SCRIPT}" "${DUETOS_EMBED_BLOB_SCRIPT}"
+        DEPENDS "${_src}" ${_extra_stub_deps} ${DUETOS_DLL_HEADERS} "${DUETOS_STUB_DLL_SCRIPT}" "${DUETOS_EMBED_BLOB_SCRIPT}"
         COMMENT "Compiling + embedding ${name}.dll"
         VERBATIM
     )
