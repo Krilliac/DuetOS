@@ -11809,3 +11809,22 @@ if(NOT MSVC)
     target_compile_options(test_shadow_no_gap PRIVATE
         -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
 endif()
+
+# fx-toolbar-launcher: an app toolbar paints inside its own rectangle and ends
+# in a hairline. Real app_toolbar.cpp, app_palette.cpp and shadow.cpp (baked
+# atlas shared with shadow_edge_join) on a pixel buffer, over the twelve
+# palettes lifted out of theme.cpp.
+add_host_test(app_toolbar_paint)
+target_sources(test_app_toolbar_paint PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_toolbar.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_palette.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/shadow.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
+)
+target_include_directories(test_app_toolbar_paint PRIVATE "${_fx_aa_shadow_atlas_dir}")
+fuvm_extract_span(app_toolbar_paint drivers/video/theme.cpp
+    "constexpr Theme kClassic = {" "constinit ThemeId g_current = ThemeId::Duet;" tb_theme_tables)
+if(NOT MSVC)
+    target_compile_options(test_app_toolbar_paint PRIVATE
+        -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
+endif()
