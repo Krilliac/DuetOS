@@ -316,17 +316,21 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
 
 ### Intel iGPU command submission (GGTT batch + 2D BLT)
 
-- **Today (re-derived 2026-12-19):** the RCS ring at MMIO 0x2000 is
-  programmed and a boot self-test issues `MI_STORE_DWORD_IMM` with a
-  read-back. The Intel and AMD ring paths have never run on a real GPU;
-  under QEMU the tests skip, and real Intel or AMD graphics use the
-  firmware framebuffer with CPU drawing.
+- **Today (re-derived 2026-12-21):** the RCS ring at MMIO 0x2000 is
+  programmed through the GGTT and `intel::Bringup` verifies
+  `MI_STORE_DWORD_IMM` read-back, a batch and a 2D fill; the `intel_ring_live` host test runs it all
+  against a fake GT. The Intel and AMD ring paths have never run on a real
+  GPU; under QEMU they are skipped, and real Intel or AMD graphics use the
+  firmware framebuffer with CPU drawing. The fills are queued on the RCS; Linux (v6.12
+  `i915_cmd_parser.c`) accepts 2D commands on the blitter ring only, so on a
+  real part expect the BLT probe to fail. The ring is then stopped, forcewake
+  is released and fills stay on the CPU until they move to the BCS (slice 4).
   Forcewake (`intel_forcewake`), the GGTT manager (`intel_ggtt`, `GgttMap*`),
   batch/PIPE_CONTROL and `XY_COLOR_BLT`/`XY_SRC_COPY_BLT` encoders
   (`intel_gpu_cmds`) and GMBUS EDID (`intel_display`) are in tree, all
   unverified on silicon. The only live BLT consumer is the compositor fill
-  (`TryIntelComposeFill` in `framebuffer.cpp`, gated on the boot self-test
-  verifying the BLT); GDI `FillRect`/`BitBlt` and copy blits are not
+  (`TryIntelComposeFill` in `framebuffer.cpp`, gated on bring-up having
+  verified the BLT); GDI `FillRect`/`BitBlt` and copy blits are not
   accelerated, and no primary-plane reprogram exists. The connector HPD
   topology layer (`display_connector.cpp`) is fed by virtio-gpu heads
   only; no Intel display path drives it.
@@ -960,6 +964,18 @@ not done.
   `HKLM\SOFTWARE\Microsoft\.NET*`). COM (LANDED 2026-07-29) and SxS manifests
   (LANDED 2026-07-30) are no longer dependencies; see the Win32 backlog.
 
+### VMware SVGA II: hardware pointer and a run in VMware / VirtualBox
+
+- **Status:** the driver ([Graphics Drivers](../drivers/Graphics-Drivers.md#vmware-svga-ii))
+  sets modes, sends damage and blanks; live-tested under QEMU `-vga vmware`.
+- **Left:** `SVGA_CMD_DEFINE_ALPHA_CURSOR` and the cursor registers. Needs a
+  backend hook in `kernel/drivers/video/cursor.cpp`, shared with the
+  virtio-gpu cursor queue. QEMU does not implement the command, so it can
+  only be tested in VMware or VirtualBox.
+- **Left:** a boot, a resolution change and a DPMS cycle in VMware
+  Workstation and in VirtualBox (VMSVGA). Only their extended-FIFO doorbell
+  path is host-tested today.
+
 ### GPU compute — real GPU driver, Vulkan compute, then PyTorch Vulkan
 
 - **Status:** no hardware compute path exists.
@@ -1055,7 +1071,7 @@ Syscall numbers are ABI — do not reuse retired numbers.
 
 | ID | Scope | Pri | Task | Acceptance |
 | --- | --- | --- | --- | --- |
-| T4-03 | gfx | P2 | Intel iGPU Gen9+/Xe driver basics: GTT setup, command ring, 2D blitter acceleration (PCI probe + register peek + software fallback landed; GGTT, forcewake and BLT encoders landed, silicon-unverified; compose solid fills route through `XY_COLOR_BLT` when the boot self-test verifies it, while copy blits and BitBlt-heavy GDI paths are not accelerated). | BitBlt-heavy paths use the Intel blitter instead of software fills. |
+| T4-03 | gfx | P2 | Intel iGPU Gen9+/Xe driver basics: GTT setup, command ring, 2D blitter acceleration (PCI probe + register peek + software fallback landed; GGTT, forcewake and BLT encoders landed, silicon-unverified; compose solid fills route through `XY_COLOR_BLT` when bring-up verifies it, while copy blits and BitBlt-heavy GDI paths are not accelerated). | BitBlt-heavy paths use the Intel blitter instead of software fills. |
 
 ---
 

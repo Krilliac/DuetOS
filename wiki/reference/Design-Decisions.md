@@ -19420,3 +19420,110 @@ Rejected:
 - `_CRS` before `_BBN` (the Linux order). The v0 interpreter has no `CreateWordField`, so a `_CRS` method that patches its template would report the unpatched range, usually bus 0. `_CRS` is read when `_BBN` is absent, unreadable or 0.
 - Treating a full namespace table as "root buses unknown" on a machine with one host bridge. Real firmware often declares more than 512 objects, and conventional slots on single-root boards would stop working under `iommu=strict`.
 - Root buses from the ECAM sweep (buses no bridge claims). A forged claim removes its victim from exactly that list.
+
+### Raster ops on a window DC live in the display list (2026-12-21, s-draw-scope)
+
+- `PatBlt` and `Ellipse` with an op that keeps the destination are recorded with that op; the replay combines them with the window's own content, in order. GDI code never reads the framebuffer.
+
+Rejected:
+- Sampling the screen under the window: what is visible there can belong to another process or to the sign-in screen, and a covered or moved window would keep those pixels.
+- Replaying the window into a staging buffer and recording the result as a blit: up to 4 MiB per call against a 256 KiB payload pool, so larger areas were silently dropped.
+
+### A Vulkan submit has one work budget (2026-12-21, s-draw-scope)
+
+- Everything a `vkQueueSubmit` replays charges one budget; when it is used up or the task is being killed, the submit ends with `VK_ERROR_DEVICE_LOST` and a signalled fence. See [Vulkan ICD](../subsystems/Vulkan-ICD.md).
+- Only command buffers owned by the kernel draw to the screen. A draw without an image is a screen draw for them and nothing for a program.
+- SPIR-V steps count the length of an instruction, not only the instruction.
+
+Rejected:
+- A cap on each draw or dispatch: a command buffer holds many of them, and each could stay below the cap.
+- A wall-clock limit: the same frame would pass or fail with the load of the machine.
+- Dropping the fence with the rest of the submit: another thread may wait for it without a timeout.
+- A capability that lets a program draw to the screen: windows and the two gated framebuffer calls already cover that need.
+
+### Program text on the kernel console (2026-12-21, s-draw-scope)
+
+- The message box trace needs `kCapSerialConsole`, like `SYS_WRITE` to the console. Text a program chose is written with `arch::SerialWriteUntrusted`, which keeps it printable and inside its quotes.
+
+Rejected:
+- Counting a missing capability as a sandbox denial: the program asked for a message box, not for the console, and 100 denials end a process.
+- Cleaning inside `SerialWrite`: kernel lines, colour codes and the capability-gated `SYS_WRITE` need the raw bytes.
+
+## 2026-12-21 - AMD CP microcode: files first, GFX9 only
+
+`AmdCpLoadMicrocode` loads and parses PFP, CE and ME before its first register
+write and touches the RLC only when an RLC image is present. The register-pair
+stream runs on GFX9 only.
+
+Rejected:
+- Halting the CP first and leaving it halted on a partial set (the old code):
+  the default install has no firmware files, so every boot stopped a CP that
+  the platform firmware had set up.
+- Streaming the GFX9 way on GFX10/GFX10.3: those parts fetch the images from
+  memory through `CP_*_IC_BASE` and take only a jump table through the data
+  port (Linux v6.12 `gfx_v10_0.c`). It needs a GPU-visible buffer first.
+
+## 2026-12-21 - virtio-gpu: time budget per command, and the driver requests its own restart
+
+A control-queue command gets 500 ms of `MonotonicNs` time. A timeout still
+poisons the queue (the device may own the DMA buffers) and now marks the
+`drivers/gpu` fault domain, also when the fault happens during a restart. The
+fault-domain throttle (5 restarts in 60 s) bounds the retries.
+
+Rejected:
+- A loop count (the old 1,000,000 PAUSEs): it is 10 to 50 ms depending on the
+  CPU, less than an ordinary host hiccup.
+- Reusing the queue after a timeout: a late completion would write into the
+  buffers of the next command.
+- A rate limiter inside the driver: the fault domain already has one.
+
+## 2026-12-21 - IA32_PAT: publish the boot CPU's value, load it on every other path
+
+The CPU that programs write-combining publishes its `IA32_PAT`; AP bring-up and
+S3 resume load that value.
+
+Rejected:
+- Enabling write-combining only after the APs are up: the boot screen would be
+  painted uncached, and S3 would still lose it.
+- Each CPU encoding slot 6 on its own: two places could then disagree, which is
+  the failure this prevents.
+
+## 2026-12-21 - Intel render ring: GGTT mapping required, no physical fallback
+
+`intel::Bringup` maps the ring into the GGTT and refuses without a mapping.
+Ring, store target and batch are all GGTT addresses, and every PTE update
+writes `GFX_FLSH_CNTL_GEN6`.
+
+Rejected:
+- A physical `RING_START` when the GGTT is not up (the old code): the engine has
+  no physical mode, so it would fetch commands from a firmware-mapped page.
+- One flush after the last PTE of a surface: mappings are made once and cached,
+  so the extra uncached writes cost nothing that repeats.
+
+## 2026-12-22 - Intel render ring: verified inside bring-up, kept only for a verified fill
+
+`intel::Bringup` runs the store, batch and 2D fill probes itself and returns
+with the ring armed only if the fill was verified. Otherwise the ring is stopped
+and forcewake released. A ring given up, then or later, is not tried again in
+the same boot, also not by a `drivers/gpu` restart.
+
+Rejected:
+- Probing from the boot self-test (the old code): release builds have none, so
+  the ring held the GT awake there and fills were never enabled.
+- Keeping a ring that executes stores but no fills: nothing else submits to it.
+  Revisit when a second user exists or the fills move to the blitter ring.
+- A new attempt on every restart: it would arm the ring that just failed.
+
+### VMware SVGA II is driven through its registers and UPDATE commands (2026-12-21, g-svga2)
+
+- **Decision:** `kernel/drivers/gpu/svga2.cpp` programs the legacy mode registers, keeps the CPU drawing into the adapter's linear framebuffer and queues one `SVGA_CMD_UPDATE` per dirty rectangle. Each FIFO word is published as soon as it is written.
+- **Why:** this subset exists on every product that offers the adapter (VMware, VirtualBox VMSVGA, QEMU). Publishing word by word needs neither the reserve capability nor a bounce buffer at the wrap, and the commands are five words long.
+- **Decision:** a writer that draws on the live framebuffer between composes presents its own rectangle (`FramebufferPresentRect`).
+- **Rules out:** relying on the next compose to show such pixels: on a present-hook backend there may be no next compose.
+
+Rejected:
+- Screen objects and guest memory regions: QEMU does not have them, and the framebuffer path would still be needed.
+- Blanking with `SVGA_REG_ENABLE = 0` alone: the VGA half then shows video memory as garbage. Its palette is set to black first; the attribute controller's blank bit is not enough, because QEMU repaints for it only sometimes.
+- Blanking by painting the framebuffer black: composes keep drawing into it, and a host window that is redrawn shows them.
+- Changing resolution at bring-up: `GpuInit` runs without the compositor lock, and the compose buffers have the firmware mode's size.
+- A hardware pointer in this driver alone: it needs the backend hook the virtio-gpu cursor queue also needs, and QEMU cannot test it.

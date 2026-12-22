@@ -54,6 +54,7 @@ enum class CpuhpState : u16
     StartingGsBase = 220,      // WriteMsrGsBase / KernelGsBase
     StartingIdt = 230,         // IdtLoadForCurrent
     StartingCr4 = 240,         // EnableKernelProtectionBitsForThisCpu
+    StartingPat = 245,         // PatApplyToThisCpu (needs this CPU's IDT)
     StartingSyscallMsrs = 250, // ProgramSyscallMsrsForCurrentCpu
     StartingLapic = 260,       // LAPIC EN + LapicSendIcr setup
     StartingTopology = 270,    // TopologyInitAp

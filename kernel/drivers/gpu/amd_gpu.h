@@ -26,8 +26,8 @@
  *
  * Current scope:
  *   - `Probe(GpuInfo&)` — opportunistically map BAR5, read
- *     `mmGRBM_STATUS` (0x8010, dword) and `mmRLC_GPM_STAT`
- *     (0xC400 / 4) to confirm the GFX engine is alive, log
+ *     `mmGRBM_STATUS` and (GFX9 / GFX10 only)
+ *     `mmRLC_GPM_STAT` to confirm the GFX engine is alive, log
  *     the architecture identifier, and store the BAR5 pointer
  *     in a per-driver record so a future Bringup can reuse it.
  *     Also probes for the AMD GFX microcode files
@@ -40,14 +40,15 @@
  *     (Command Processor) ring buffer in Zone::Dma32, program
  *     `mmCP_RB0_BASE` / `mmCP_RB0_BASE_HI` (split the 4 KiB-
  *     aligned ring base >> 8) and `mmCP_RB0_CNTL` (encodes
- *     log2(ring_dwords)-1 + RPTR_WR_ENA so software can manage
- *     RPTR without firmware), then read every register back to
+ *     log2(ring_dwords)-1 and the block size), then read every
+ *     register back to
  *     verify the writes stuck. On success the ring buffer is
  *     retained for the lifetime of the boot and `g_brought_up`
- *     flips to true; GFX9/GFX10 parts then attempt the direct
+ *     flips to true; GFX9 parts then attempt the direct
  *     PFP/CE/ME microcode path. A complete upload enables a bounded
- *     PM4 WRITE_DATA cookie probe; incomplete firmware keeps the CP
- *     halted. GFX11+ remains PSP-gated.
+ *     PM4 WRITE_DATA cookie probe; incomplete firmware leaves the CP
+ *     untouched. GFX10 needs the memory (IC_BASE) path, and GFX11+
+ *     remains PSP-gated.
  *
  * Out of scope:
  *   - PSP-mediated GFX11+ firmware, compute MEC submission, and SDMA.
@@ -89,51 +90,67 @@ void SetSafeMode(bool enabled);
 /// True iff AMD-local or global GPU safe mode is active.
 bool IsSafeMode();
 
-// AMD GFX9+ MMIO register offsets (byte addressing, BAR5 base).
+// AMD GFX9 / GFX10 MMIO register offsets (byte addressing, BAR5 base), from
+// Soc15Byte (amd_cp_ucode.h). The GFX10 dwords and segment 0 base both differ
+// from GFX9, but every address below comes out the same on both; the
+// static_asserts hold the two header sets against each other (Linux v6.12
+// gc_9_0_offset.h, gc_10_1_0_offset.h, gc_10_3_0_offset.h).
 //
-//   mmGRBM_STATUS     0x8010 — GRaphics Block Manager status
-//                              (CP_BUSY, GFX_BUSY, etc.). 0x40000000
-//                              when idle on RDNA2.
-//   mmRLC_GPM_STAT    0xC400 — RLC graphics-power-management state
-//   mmCP_RB0_CNTL     0xC100 — CP ring buffer 0 control
-//                              (size, block, RPTR_WR_ENA)
-//   mmCP_RB0_BASE     0xC104 — ring base, bits [39:8] of phys addr
-//   mmCP_RB0_BASE_HI  0xC108 — ring base, bits [47:40]
-//   mmCP_RB0_RPTR     0xC10C — ring read pointer (advanced by PFP
-//                              when firmware is loaded; software-
-//                              writable when RPTR_WR_ENA is set)
-//   mmCP_RB0_WPTR     0xC114 — ring write pointer (host bumps this
-//                              past each submitted packet)
-// BAR5 byte offset = (GC_segment_base_dword + reg_dword_offset) * 4
-// (SOC15 addressing; Vega10 GC seg0=0x2000, seg1=0xA000). Verified
-// against gc_9_0_offset.h on 2026-05-29.
+//   mmGRBM_STATUS     GRaphics Block Manager status (CP_BUSY, GFX_BUSY,
+//                     etc.). 0x40000000 when idle on RDNA2.
+//   mmCP_RB0_BASE     ring base, bits [39:8]
+//   mmCP_RB0_CNTL     CP ring buffer 0 control (size, block, RPTR_WR_ENA)
+//   mmCP_RB0_BASE_HI  ring base, bits [47:40]
+//   mmCP_RB0_RPTR     ring read pointer, advanced by the PFP
+//   mmCP_RB0_WPTR     ring write pointer (host bumps this past each
+//                     submitted packet)
 //
-// CORRECTION (2026-05-29): the original CNTL/BASE pair below was
-// SWAPPED and WPTR was wrong. gc_9_0_offset.h: CP_RB0_BASE=dword 0x1040
-// → 0xC100, CP_RB0_CNTL=dword 0x1041 → 0xC104, CP_RB0_WPTR=dword 0x1054
-// → 0xC150 (the old 0xC114 = dword 0x1045 is the RPTR_ADDR region, not
-// WPTR). GRBM_STATUS=0x8010 and BASE_HI=0xC108 already matched.
-// All unverified on silicon (no AMD model in QEMU) but now spec-correct.
-inline constexpr u64 kAmdRegGrbmStatus = 0x8010;
-inline constexpr u64 kAmdRegRlcGpmStat = 0xC400;
-inline constexpr u64 kAmdRegCpRb0Base = 0xC100;   // dword 0x1040
-inline constexpr u64 kAmdRegCpRb0Cntl = 0xC104;   // dword 0x1041
-inline constexpr u64 kAmdRegCpRb0BaseHi = 0xC108; // dword 0x1042
-inline constexpr u64 kAmdRegCpRb0Rptr = 0xC10C;   // dword 0x1043
-inline constexpr u64 kAmdRegCpRb0Wptr = 0xC150;   // dword 0x1054
+// The dwords right after CP_RB0_CNTL are CP_RB_RPTR_WR and CP_RB0_RPTR_ADDR
+// (a write-back address), not BASE_HI and RPTR.
+// Unverified on silicon (no AMD model in QEMU).
+inline constexpr u64 kAmdRegGrbmStatus = Soc15Byte(kAmdGcSeg0Gfx9, 0x0004);
+inline constexpr u64 kAmdRegCpRb0Base = Soc15Byte(kAmdGcSeg0Gfx9, 0x1040);
+inline constexpr u64 kAmdRegCpRb0Cntl = Soc15Byte(kAmdGcSeg0Gfx9, 0x1041);
+inline constexpr u64 kAmdRegCpRb0BaseHi = Soc15Byte(kAmdGcSeg0Gfx9, 0x10B1);
+inline constexpr u64 kAmdRegCpRb0Rptr = Soc15Byte(kAmdGcSeg0Gfx9, 0x01C0);
+inline constexpr u64 kAmdRegCpRb0Wptr = Soc15Byte(kAmdGcSeg0Gfx9, 0x1054);
 
-// CP_RB0_CNTL bitfields (GFX9..GFX11 stable layout).
-//   RB_SIZE         [5:0]   log2(ring_size_in_dwords) - 1
+static_assert(kAmdRegGrbmStatus == 0x8010 && kAmdRegGrbmStatus == Soc15Byte(kAmdGcSeg0Gfx10, 0x0DA4));
+static_assert(kAmdRegCpRb0Base == 0xC100 && kAmdRegCpRb0Base == Soc15Byte(kAmdGcSeg0Gfx10, 0x1DE0));
+static_assert(kAmdRegCpRb0Cntl == 0xC104 && kAmdRegCpRb0Cntl == Soc15Byte(kAmdGcSeg0Gfx10, 0x1DE1));
+static_assert(kAmdRegCpRb0BaseHi == 0xC2C4 && kAmdRegCpRb0BaseHi == Soc15Byte(kAmdGcSeg0Gfx10, 0x1E51));
+static_assert(kAmdRegCpRb0Rptr == 0x8700 && kAmdRegCpRb0Rptr == Soc15Byte(kAmdGcSeg0Gfx10, 0x0F60));
+static_assert(kAmdRegCpRb0Wptr == 0xC150 && kAmdRegCpRb0Wptr == Soc15Byte(kAmdGcSeg0Gfx10, 0x1DF4));
+
+/// mmRLC_GPM_STAT (RLC graphics-power-management state) moved between GFX9
+/// (0x3B100) and GFX10 (0x3B9B8). 0 for a generation whose address this driver
+/// does not know; the caller then skips the read.
+constexpr u64 AmdRlcGpmStatOffset(AmdAsicGen asic)
+{
+    switch (asic)
+    {
+    case AmdAsicGen::Gfx9:
+        return Soc15Byte(kAmdGcSeg1, 0x4C40);
+    case AmdAsicGen::Gfx10:
+    case AmdAsicGen::Gfx10_3:
+        return Soc15Byte(kAmdGcSeg1, 0x4E6E);
+    default:
+        return 0u;
+    }
+}
+static_assert(AmdRlcGpmStatOffset(AmdAsicGen::Gfx9) == 0x3B100 && AmdRlcGpmStatOffset(AmdAsicGen::Gfx10) == 0x3B9B8);
+
+// CP_RB0_CNTL bitfields (gc_9_0_sh_mask.h, gc_10_1_0_sh_mask.h).
+//   RB_BUFSZ        [5:0]   log2(ring_size_in_dwords) - 1
 //                           1024 dwords → 9
 //   RB_BLKSZ        [13:8]  log2(block_size_in_dwords) - 1
 //                           16 dwords block → 3
-//   RB_RPTR_WR_ENA  [16]    1 = software writes to RPTR succeed;
-//                           required when no PFP firmware is loaded
-//                           or the ring is being inspected by a
-//                           non-microcode owner.
+//   RB_RPTR_WR_ENA  [31]    1 = writes to CP_RB_RPTR_WR set the read pointer.
+//                           Left clear, as gfx_v9_0_cp_gfx_resume does: the CP
+//                           owns RPTR. (Bit 16 is BUF_SWAP on GFX10.)
 inline constexpr u32 kAmdCpRbCntlSizeFor4KiB = 9u; // log2(1024) - 1
 inline constexpr u32 kAmdCpRbCntlBlkszFor16Dw = 3u << 8;
-inline constexpr u32 kAmdCpRbCntlRptrWrEna = 1u << 16;
+inline constexpr u32 kAmdCpRbCntlRptrWrEna = 1u << 31;
 
 // Cap the BAR5 map at 1 MiB. Real register files on GFX9+ are
 // ~256 KiB; 1 MiB is plenty of headroom and keeps MMIO arena

@@ -163,6 +163,12 @@ LAPIC/IOAPIC/HPET) and probes that unmap straight away (AMD BAR5/VRAM-tail
 probes, SMBus/I2C, the TPM event log) stay on `MapMmio`; the latter still
 spend VA per call, since `UnmapMmio` frees page tables only.
 
+The write-combining type of the framebuffer comes from PAT slot 6, and
+`IA32_PAT` is per-CPU. `FramebufferEnableWriteCombining` programs the online
+CPUs and publishes the value (`arch/x86_64/pat.h`); an AP loads it in the
+`StartingPat` hotplug step and the boot CPU reloads it on S3 resume. The boot
+self-test `[pat-selftest]` compares the MSR on every CPU.
+
 Proof: `tools/test/mmio-restart-smoke.sh` boots with
 `mmio-restart-probe=1` (`kernel/security/mmio_restart_probe.cpp`), which
 restarts each BAR-owning driver domain and prints

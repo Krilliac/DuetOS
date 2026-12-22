@@ -272,6 +272,11 @@ u64 MonotonicNs()
 namespace duetos::sched
 {
 
+bool SchedCurrentTaskKillPending()
+{
+    return false;
+}
+
 void SchedYield()
 {
     std::this_thread::yield();

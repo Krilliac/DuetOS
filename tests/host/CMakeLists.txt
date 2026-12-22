@@ -5765,6 +5765,20 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_guc.cpp"
 )
 
+# d-gpu: the Intel render ring, forcewake and GGTT together, against a fake GT.
+if(NOT MSVC)
+add_host_test(intel_ring_live)
+target_compile_definitions(test_intel_ring_live PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_intel_ring_live
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_gpu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_guc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_ggtt.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_forcewake.cpp"
+)
+endif()
+
 # w2d (C-S5): virtio-gpu mode reset must not free the scanout backing the CPU
 # framebuffer still maps. Links the real virtio_gpu.cpp against a fake
 # controlq (VirtioGpuInstallTestControlq seam) and a never-reusing fake frame
@@ -5777,6 +5791,18 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/virtio_gpu.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_power.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/dpms.cpp"
+)
+target_link_libraries(test_virtio_gpu_scanout_lifetime PRIVATE Threads::Threads)
+
+# d-gpu: with two virtio-gpu functions a drivers/gpu restart must leave the
+# live desktop alone. Real GpuInit / GpuShutdown over the real driver.
+add_host_test(virtio_gpu_second_function)
+target_compile_definitions(test_virtio_gpu_second_function PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_virtio_gpu_second_function
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/gpu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/virtio_gpu.cpp"
 )
 
 # w2d (C-S4): virtio-balloon PFN batches the device never acknowledged keep
@@ -9910,6 +9936,7 @@ target_link_libraries(test_gpu_domain_lock PRIVATE Threads::Threads)
 # one instance (host branch: thread tokens, steady clock).
 foreach(_l17_domain_user IN ITEMS
         virtio_gpu_scanout_lifetime
+        virtio_gpu_second_function
         display_power_veto
         gpu_safety_wave23
         amd_ip_pm4_sdma_wave24
@@ -11896,6 +11923,9 @@ target_compile_definitions(test_settings_saved_mode PRIVATE DUETOS_HOST_TEST=1)
 # so no caller can skip the window relayout or the compositor lock.
 add_test(NAME modeset_single_path_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-modeset-single-path-contract.py")
 
+# d-gpu: IA32_PAT is per-CPU, so AP bring-up and S3 resume both program it.
+add_test(NAME pat_every_cpu_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-pat-every-cpu-contract.py")
+
 # LG-02: UI sound cues are raised under the compositor lock, so a caller must
 # never wait out the tone.
 add_host_test(sound_cue)
@@ -12385,3 +12415,82 @@ add_host_test(aml_namespace_ready)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "void AmlNamespaceBuild" anr_build)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "::duetos::core::Result<void> AmlNamespaceShutdown" anr_shutdown)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "bool AmlNamespaceReady" anr_ready)
+
+# s-draw-scope: a program draws only into its own windows and reads no others.
+# A window DC raster op combines with the window's own display list.
+add_host_test(gdi_window_dc_rop2_scope)
+target_compile_definitions(test_gdi_window_dc_rop2_scope PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_gdi_window_dc_rop2_scope PRIVATE -Wno-unused-function -Wno-unused-const-variable)
+endif()
+fuvm_extract_span(gdi_window_dc_rop2_scope drivers/video/widget.cpp "struct RegisteredWindow\n{" "constinit RegisteredWindow g_windows[kMaxWindows] = {};" rop2_scope_window_struct)
+fuvm_extract_span(gdi_window_dc_rop2_scope drivers/video/widget.cpp "struct GdiShapeRec\n{" "// High-water mark over g_windows." rop2_scope_replay)
+fuvm_extract_span(gdi_window_dc_rop2_scope drivers/video/widget.cpp "/// Reserve `bytes` of payload pool" "void WindowClearDisplayList(WindowHandle h)" rop2_scope_record)
+host_kernel_function(gdi_window_dc_rop2_scope drivers/video/widget.cpp "void WindowClearDisplayList" rop2_scope_clear_list)
+host_kernel_function(gdi_window_dc_rop2_scope drivers/video/widget.cpp "bool WindowGetClientRect" rop2_scope_client_rect)
+host_kernel_function_optional(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "bool ClipRectToClient" rop2_scope_clip)
+host_kernel_function(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "void GdiPaintRectOnBitmapRop" rop2_scope_bitmap_rect)
+host_kernel_function(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "void PaintFilledEllipseOnBitmapRop" rop2_scope_bitmap_fill_ellipse)
+host_kernel_function(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "void PaintEllipseOutlineOnBitmapRop" rop2_scope_bitmap_ellipse)
+host_kernel_function(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "bool PaintWindowDcWithRop2" rop2_scope_paint)
+
+# s-draw-scope: a submitted command buffer draws into its owner's images only
+# and does a bounded amount of work.
+add_host_test(vk_draw_scope)
+target_compile_definitions(
+    test_vk_draw_scope PRIVATE DUETOS_HOST_TEST=1 DUETOS_VK_REPLAY_WORK_PER_SUBMIT=0x400000
+)
+target_sources(
+    test_vk_draw_scope
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_commands.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_depth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_descriptors.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_misc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_raster.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_shaderraster.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_parse.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_exec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_wsi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/vk_depth_rt.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)
+target_link_libraries(test_vk_draw_scope PRIVATE Threads::Threads)
+
+# s-draw-scope: the console line of a message box.
+add_host_test(win_msgbox_console)
+target_compile_definitions(test_win_msgbox_console PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(win_msgbox_console subsystems/win32/window_syscall.cpp "void DoWinMsgBox" win_msgbox_console_handler)
+
+# g-svga2: VMware SVGA II display driver through GpuInit, the modeset
+# coordinator, the present hook and DPMS, against a register + FIFO model.
+if(NOT MSVC)
+    add_host_test(svga2_display)
+    target_compile_definitions(test_svga2_display PRIVATE DUETOS_HOST_TEST=1 DUETOS_HOST_TEST_SVGA2=1)
+    target_sources(
+        test_svga2_display
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/gpu.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/svga2.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/modeset.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_power.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/dpms.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/gpu_domain.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_connector.cpp"
+    )
+    target_link_libraries(test_svga2_display PRIVATE Threads::Threads)
+endif()
+
+# g-svga2: pointer motion between composes reaches a host that shows only
+# presented rectangles (present-hook adapters). Real cursor.cpp.
+add_host_test(cursor_present)
+target_sources(test_cursor_present PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/cursor.cpp")
+
+# g-svga2: the guard prompt and the boot splash draw outside the compositor
+# and must tell a present-hook adapter themselves.
+add_host_test(direct_draw_present)
+target_compile_definitions(test_direct_draw_present PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_direct_draw_present PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/splash.cpp")
+host_kernel_function(direct_draw_present security/guard.cpp "void DrawModal" ddp_draw_modal)
+host_kernel_function(direct_draw_present security/guard.cpp "void DrawModalDecision" ddp_draw_modal_decision)

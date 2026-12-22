@@ -1,6 +1,7 @@
 #include "drivers/video/framebuffer.h"
 
 #include "arch/x86_64/msr_safe.h"
+#include "arch/x86_64/pat.h"
 #include "arch/x86_64/serial.h"
 #include "core/boot_safety_policy.h"
 #include "core/panic.h"
@@ -716,6 +717,21 @@ void FramebufferSetPresentHook(FramebufferPresentFn fn)
     __atomic_store_n(&g_present_hook, fn, __ATOMIC_RELEASE);
 }
 
+void FramebufferPresentRect(u32 x, u32 y, u32 w, u32 h)
+{
+    const FramebufferPresentFn present_hook = __atomic_load_n(&g_present_hook, __ATOMIC_ACQUIRE);
+    if (present_hook == nullptr || !g_available || g_compose_active || w == 0 || h == 0 || x >= g_info.width ||
+        y >= g_info.height)
+        return;
+    DamageRect rect{};
+    rect.x = x;
+    rect.y = y;
+    rect.w = (w > g_info.width - x) ? (g_info.width - x) : w;
+    rect.h = (h > g_info.height - y) ? (g_info.height - y) : h;
+    rect.valid = true;
+    present_hook(rect);
+}
+
 void FramebufferPresent()
 {
     const DamageRect d = FramebufferReadDamage();
@@ -1253,6 +1269,8 @@ bool FramebufferEnableWriteCombining()
         SerialWrite("[video/fb] IA32_PAT WC unavailable on VM/CPU — staying UC\n");
         return false;
     }
+    // The APs usually start after this, and S3 resets the register.
+    arch::PatPublishFromThisCpu();
 
     const u64 page_off = va & (mm::kPageSize - 1ULL);
     const u64 base_va = va & ~(mm::kPageSize - 1ULL);

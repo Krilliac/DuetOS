@@ -418,22 +418,29 @@ void DoWinMsgBox(arch::TrapFrame* frame)
     duetos::core::Process* proc = duetos::core::CurrentProcess();
     const u64 pid = (proc != nullptr) ? proc->pid : 0;
 
+    // IDOK per Win32 convention: every MessageBox caller that
+    // branches on the return code takes the "OK" path.
+    frame->rax = 1;
+
+    // The record is a trace, not the box itself (user32 draws that), so a
+    // program that may not write to the console only loses the record. Not a
+    // sandbox denial: a hundred ordinary message boxes would end the process.
+    if (!duetos::core::ProcessHasCap(proc, duetos::core::kCapSerialConsole))
+        return;
+
     char text[duetos::core::kWinMsgBoxTextMax + 1];
     char caption[duetos::core::kWinTitleMax + 1];
     const bool have_text = CopyUserString(text, sizeof(text), frame->rdi);
     const bool have_cap = CopyUserString(caption, sizeof(caption), frame->rsi);
 
+    const duetos::arch::SerialLineGuard line;
     duetos::arch::SerialWrite("[msgbox] pid=");
     duetos::arch::SerialWriteHex(pid);
     duetos::arch::SerialWrite(" caption=\"");
-    duetos::arch::SerialWrite(have_cap ? caption : "MessageBox");
+    duetos::arch::SerialWriteUntrusted(have_cap ? caption : "MessageBox");
     duetos::arch::SerialWrite("\" text=\"");
-    duetos::arch::SerialWrite(have_text ? text : "");
+    duetos::arch::SerialWriteUntrusted(have_text ? text : "");
     duetos::arch::SerialWrite("\"\n");
-
-    // IDOK per Win32 convention: every MessageBox caller that
-    // branches on the return code takes the "OK" path.
-    frame->rax = 1;
 }
 
 namespace

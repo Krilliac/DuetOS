@@ -72,6 +72,7 @@
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/lbr.h"
 #include "arch/x86_64/nmi_watchdog.h"
+#include "arch/x86_64/pat.h"
 #include "arch/x86_64/pic.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
@@ -770,6 +771,10 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     {
         DUETOS_BOOT_SELFTEST(duetos::power::PowerSuspendSelfTest(true));
     }
+
+    // Every CPU must read the shared page tables with the same memory types.
+    // After the s3test=smp block, so that boot also covers the resume path.
+    DUETOS_BOOT_SELFTEST(duetos::arch::PatSelfTest());
 
     // Controllers whose driver has no S3 restore path (xHCI, HDA, display,
     // virtio-blk, IOMMU) veto S3 from here on, so UI Sleep refuses and names

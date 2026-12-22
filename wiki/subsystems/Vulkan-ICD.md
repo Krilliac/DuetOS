@@ -200,8 +200,9 @@ rasterizer at submit time:
 | `vkCmdClearDepthStencilImage` | lazy-allocates + clears the target's depth surface |
 
 State is per-command-buffer; a secondary cb invoked via
-`vkCmdExecuteCommands` starts with fresh state in its own
-recursion of the replay walker.
+`vkCmdExecuteCommands` starts with fresh state in its own pass of the
+replay walker. Only a primary can record `vkCmdExecuteCommands`,
+and the replay skips one found in a secondary, so replay is one level deep.
 
 **Counters** — `vk_triangles_drawn` ticks per dispatched
 triangle (TriangleList: `vertex_count / 3`; strip/fan:
@@ -370,13 +371,32 @@ moved onto this path yet; it still paints in userland.
   to a `VkQueue`.
 - Boot self-test runs single-threaded.
 
+## Work Budget
+
+Replay runs on the submitting thread, so its length is bounded per submit
+(`ReplayWork` in `graphics_vk_internal.h`, `kReplayWorkPerSubmit` = 2^32
+units; one unit is about a pixel, a copied word or a shader step).
+
+- One budget covers all command buffers of a `vkQueueSubmit`, secondaries
+  included. Every op, primitive, pixel row, shader run and compute workgroup
+  charges it.
+- The replay looks at the task's kill flag every 65536 units.
+- When the budget is used up or the task is being killed, the rest of the
+  submit is dropped, the fence is signalled and `vkQueueSubmit` returns
+  `VK_ERROR_DEVICE_LOST`. The next submit starts with a full budget.
+- The fixed-function rasterizer cuts draw counts to the vertices and indices
+  the bound buffers hold. A shader draw runs its full count, because a vertex
+  shader need not read a buffer; only the budget limits it.
+
 ## Capability Gates
 
 `DoVkCall` (`kernel/syscall/syscall_vk.cpp`) refuses every op unless
 the process holds `kCapSerialConsole` or `kCapDebug`.
 `DuetOS_Vk_Present` and `ClearFramebufferRgba`, which touch the
 scanout, also need `kCapDebug` or `kCapServiceControl` and return 0
-otherwise. See [Capabilities](../security/Capabilities.md).
+otherwise. Clears, copies, blits and draws reach the scanout only when the
+kernel itself owns the command buffer (pid 0); a program's draw needs an
+image of its own as target. See [Capabilities](../security/Capabilities.md).
 
 ## SPIR-V interpreter (v1)
 
@@ -432,7 +452,8 @@ semantics. 63-vector boot self-test validates the implementation.
 | Function call | `OpFunctionCall` — real call: positional arg→`OpFunctionParameter` binding, callee block execution, `OpReturnValue`→result copy |
 | Extended | `OpExtInst` against `GLSL.std.450`: `Sqrt`, `Sin`, `Cos`, `Pow`, `FMin`, `FMax`, `FClamp`, `FMix`, `Step`, `Length`, `Normalize`, `Cross` |
 
-Per-shader step budget (`kStepBudget = 32768`) caps runaway loops.
+Per-shader step budget (`kStepBudget = 32768`) caps runaway loops. An
+instruction costs one step plus one for every 16 words of its length.
 
 **Function calls** are real, not inlined-away by assumption: a
 front-end (DXC especially) that leaves helper functions as

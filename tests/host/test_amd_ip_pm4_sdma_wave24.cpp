@@ -818,7 +818,7 @@ void TestReadOnlyProbeHwProbeLogging()
     // Fill BAR5 with a known pattern + idle GRBM_STATUS, then snapshot it to prove ZERO writes!
     std::memset(g_mock.bar5_mem, 0xA5, sizeof(g_mock.bar5_mem));
     StoreLe32(g_mock.bar5_mem + kAmdRegGrbmStatus, 0x40000000u);
-    StoreLe32(g_mock.bar5_mem + kAmdRegRlcGpmStat, 0x00000001u);
+    StoreLe32(g_mock.bar5_mem + AmdRlcGpmStatOffset(AmdAsicGen::Gfx10_3), 0x00000001u);
     std::vector<u8> bar5_snapshot(g_mock.bar5_mem, g_mock.bar5_mem + kBar5Size);
 
     // Build RX 9060 XT (GFX12) IP Discovery blob in the VRAM-tail 4 KiB window.

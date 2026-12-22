@@ -144,6 +144,15 @@ bool ForcewakeGetForRing(const GpuInfo& g)
     return false;
 }
 
+void ForcewakePutForRing(const GpuInfo& g)
+{
+    const ForcewakeProfile prof = IntelForcewakeProfile(g.device_id);
+    if (!prof.verified_gen) // ForcewakeGetForRing requested nothing
+        return;
+    ForcewakePut(g, prof.gt);
+    ForcewakePut(g, prof.render);
+}
+
 void IntelRingUnstop(const GpuInfo& g)
 {
     if (!IsLiveIntelBar0(g))
