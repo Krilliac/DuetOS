@@ -177,6 +177,11 @@ inline constexpr u32 kMaxHandshakeRsaWork = 65536;
 /// VerifyOcspResponseEx call.
 u32 LastVerifySigChecks();
 
+/// True when `der` is a certificate whose RSA modulus is shorter than 2048
+/// bits. Every Verify* call refuses such a leaf, intermediate, responder or
+/// anchor; this lets a caller say why.
+bool CertificateRsaKeyTooShort(const u8* der, u32 der_len);
+
 #if defined(DUETOS_HOST_TEST)
 /// Host-test hook: when non-zero, overrides the `server_distrust_after` cutoff
 /// on embedded trust-store anchors that carry a distrust-after date so host

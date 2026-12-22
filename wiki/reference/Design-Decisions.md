@@ -19189,3 +19189,14 @@ Certificates, CRLs and OCSP answers share it.
 Rejected: tolerating the BER forms for old issuers. The Baseline Requirements
 call for DER, and one certificate with many valid byte strings breaks every
 check that compares or hashes certificates.
+
+## 2026-12-21 - RSA certificate keys below 2048 bits are refused everywhere
+
+A leaf, intermediate, OCSP responder or trust anchor with an RSA modulus under
+2048 bits (real bit length) does not verify. The browser names the reason. The
+limit is certificate policy, so it sits in `x509_verify.cpp`; `rsa.cpp` still
+does the arithmetic for any size.
+
+There is no exception for a user-installed anchor: a private CA with an old
+short key has to reissue. A per-anchor exception would be one more setting to
+get wrong, for keys that can be factored.

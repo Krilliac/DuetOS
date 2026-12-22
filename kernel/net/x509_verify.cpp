@@ -1961,7 +1961,8 @@ bool VerifyRawSigEc(const u8* tbs, u32 tbs_len, CertSigAlgo sig_algo, const u8* 
     // SEQUENCE fills the BIT STRING, and r and s fill the SEQUENCE.
     using namespace duetos::crypto::asn1;
     Element sig_seq{};
-    if (!ReadStrict(sig, sig_len, &sig_seq) || sig_seq.tag != kTagSequence || sig_seq.header_len + sig_seq.len != sig_len)
+    if (!ReadStrict(sig, sig_len, &sig_seq) || sig_seq.tag != kTagSequence ||
+        sig_seq.header_len + sig_seq.len != sig_len)
         return false;
     Element r_int{};
     if (!ReadStrict(sig_seq.value, sig_seq.len, &r_int))
@@ -2025,9 +2026,31 @@ bool VerifyRawSignature(const u8* tbs, u32 tbs_len, CertSigAlgo sig_algo, const 
     }
 }
 
+u32 BigIntBitLengthLocal(const crypto::BigInt& x)
+{
+    if (x.used == 0u)
+        return 0u;
+    u32 top = x.limbs[x.used - 1u];
+    u32 bits = (x.used - 1u) * 32u;
+    while (top != 0u)
+    {
+        ++bits;
+        top >>= 1u;
+    }
+    return bits;
+}
+
+// CA/Browser Forum Baseline Requirements 6.1.5: an RSA modulus of at least 2048 bits, leading zeros not counted.
+constexpr u32 kMinRsaModulusBits = 2048;
+
+bool RsaKeyTooShort(const ParsedCert& c)
+{
+    return c.base.subject_rsa_present && BigIntBitLengthLocal(c.base.subject_rsa.n) < kMinRsaModulusBits;
+}
+
 bool HasUsableKey(const ParsedCert& c)
 {
-    return c.base.subject_rsa_present || c.ec_present || c.base.subject_ed25519_present;
+    return (c.base.subject_rsa_present && !RsaKeyTooShort(c)) || c.ec_present || c.base.subject_ed25519_present;
 }
 
 bool DnEquals(const u8* a, u32 alen, const u8* b, u32 blen)
@@ -2062,20 +2085,6 @@ struct VerifyBudgetRecorder
     VerifyBudgetRecorder(const VerifyBudgetRecorder&) = delete;
     VerifyBudgetRecorder& operator=(const VerifyBudgetRecorder&) = delete;
 };
-
-u32 BigIntBitLengthLocal(const crypto::BigInt& x)
-{
-    if (x.used == 0u)
-        return 0u;
-    u32 top = x.limbs[x.used - 1u];
-    u32 bits = (x.used - 1u) * 32u;
-    while (top != 0u)
-    {
-        ++bits;
-        top >>= 1u;
-    }
-    return bits;
-}
 
 bool ChargeSignatureBudget(CertSigAlgo sig_algo, const ParsedCert& issuer, VerifyBudget* budget)
 {
@@ -3159,6 +3168,8 @@ bool VerifyWithOptionalAnchor(const u8* leaf_der, u32 leaf_len, const u8* const*
         return finish(false);
     if (!EkuPermits(leaf, purpose))
         return finish(false);
+    if (RsaKeyTooShort(leaf))
+        return finish(false);
 
     // Path A (depth 1): leaf signed directly by a trusted root.
     if (AnchorVerifiesWithOverride(leaf, leaf, now_unix, 0, explicit_anchor, purpose, &budget))
@@ -3177,6 +3188,12 @@ bool VerifyWithOptionalAnchor(const u8* leaf_der, u32 leaf_len, const u8* const*
 u64 g_host_test_distrust_after_override = 0;
 #endif
 } // namespace
+
+bool CertificateRsaKeyTooShort(const u8* der, u32 der_len)
+{
+    ParsedCert cert{};
+    return der != nullptr && ParseOne(der, der_len, &cert) && RsaKeyTooShort(cert);
+}
 
 u32 LastVerifySigChecks()
 {

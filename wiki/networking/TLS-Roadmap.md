@@ -251,7 +251,8 @@ Sourced from live `// GAP:` markers — re-derive with
   and `id-Ed25519` (`1.3.101.112`, RFC 8410 absent parameters enforced),
   with strict RFC 5280 inner TBS == outer `signatureAlgorithm` equality
   and RSA public-key sanity enforcement (odd modulus, odd `e >= 3`,
-  `e < n`, RFC 8017 padding floors).
+  `e < n`, RFC 8017 padding floors). An RSA key under 2048 bits is refused
+  in every certificate of the path, and an ECDSA signature must be exact DER.
   - `x509_verify.cpp` (`ParseEcSpki`) — curves other than NIST P-256 /
     P-384 / P-521 are not supported.
   - `x509_verify.cpp` (`VerifySig` / `IssuerSigns`) — legacy SHA-1
