@@ -2805,9 +2805,10 @@ exports per-process residency telemetry).
 - `socket`, `closesocket`, `bind`, `listen`, `connect`,
   `accept`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`
 - `setsockopt`, `getsockopt` (REAL for `SO_KEEPALIVE`, `SO_REUSEADDR`, `SO_RCVTIMEO`, `SO_SNDTIMEO`,
-  `TCP_NODELAY` via `SYS_SOCKET_OP` `kSockOpSetOpt` / `kSockOpGetOpt`, same set in the PE32 DLL; a recv or
-  send that outlives its timeout fails with `WSAETIMEDOUT`. Every other option is still accepted and
-  ignored - STUB),
+  `TCP_NODELAY` via `SYS_SOCKET_OP` `kSockOpSetOpt` / `kSockOpGetOpt`, same set in the PE32 DLL. In the
+  PE32+ DLL a `recv` / `recvfrom` or a stream `send` that outlives its timeout fails with `WSAETIMEDOUT`;
+  in the PE32 DLL the call returns `SOCKET_ERROR` but `send` / `recv` / `sendto` / `recvfrom` do not set
+  `WSAGetLastError`. Every other option is still accepted and ignored - STUB),
   `select`, `__WSAFDIsSet`,
   `ioctlsocket` (`FIONBIO` tracks a real per-socket
   non-blocking bit, emulated DLL-side via the poll mask),
@@ -2912,6 +2913,10 @@ only ever sees the entity body — matching the Win32 contract. This
 is exercised live: real google.com / example.com `200` responses
 are chunked, and the `smoke=browser` profile verifies the decoded
 first body line is HTML, not a chunk-size header.
+`InternetReadFileExA/W` fill `lpvBuffer` and return the byte count in
+`dwBufferLength` (x64 `INTERNET_BUFFERS`); flags, context and the `Next`
+chain are ignored. The PE32 `wininet.dll` is a separate stub source whose
+`InternetReadFileExA` returns FALSE without touching the structure.
 
 `HttpQueryInfoA/W` — REAL for `STATUS_CODE`, `STATUS_TEXT`,
 `RAW_HEADERS`, `RAW_HEADERS_CRLF`, `CONTENT_TYPE`, `CONTENT_LENGTH`,
@@ -2961,6 +2966,8 @@ fails with 12030 instead of ending cleanly. `WinHttpSetTimeouts` and the
 `SEND_TIMEOUT` / `RECEIVE_TIMEOUT` options reach the socket (defaults
 30 s, expiry = 12002). CR / LF in a host, verb or path is refused (87).
 GAP: resolve / connect timeouts are accepted and ignored.
+`WinHttpReadDataEx` returns `ERROR_SUCCESS` or the error of the failed
+read; its flags and property arguments are ignored.
 
 `WinHttpWebSocket*`, `WinHttpSetStatusCallback`,
 `WinHttpQueryAuthSchemes`, `WinHttpSetCredentials` — STUB.
