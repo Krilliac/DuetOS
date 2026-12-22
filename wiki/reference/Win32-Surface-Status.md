@@ -2049,16 +2049,36 @@ nothing). `SymLoadModuleEx` and the WinDbg client API are MISSING.
 
 **Real (PE64; see the PE32 exceptions):**
 
-On PE32 these names are MISSING, and a 32-bit program that imports one
-exits with `0xDEAD0042` when it calls it: `AdjustWindowRect*`,
-`CreateMenu`, `CreatePopupMenu`, `AppendMenu*`, `TrackPopupMenu*`,
-`GetMenu`, `SetMenu`, `LoadMenu*`, `DialogBoxIndirectParam*`,
-`CreateDialogIndirectParam*`, `DialogBoxA/W`, `IsDialogMessage*`,
-`CallWindowProc*`, `EnumWindows`, `SetWindowLongPtr*`,
-`IsWindowVisible`, `ShowCursor`, `EnumDisplayMonitors`,
-`GetMonitorInfo*`, `MessageBoxEx*`, `MapDialogRect`,
-`Get/SetScrollInfo`. `FindWindowA/W` and `DialogBoxParamA/W` exist on
-both.
+The authority for PE32 is `userland/libs/user32_32/user32_32.def`. Of
+the names in this section, these are MISSING there, and a 32-bit
+program that imports one exits with `0xDEAD0042` when it calls it:
+
+- Windows: `AdjustWindowRect`, `AdjustWindowRectEx`,
+  `AdjustWindowRectExForDpi`, `EnumWindows`, `IsWindowVisible`,
+  `FindWindowExA/W`, `GetClassInfoExW`, `CallWindowProcA/W`,
+  `SendNotifyMessageA/W`, `GetWindowLongPtrA/W`,
+  `SetWindowLongPtrA/W`
+- Input, display, sound: `ClipCursor`, `ShowCursor`, `Beep`,
+  `MessageBeep`, `MessageBoxExA/W`, `EnumDisplayMonitors`,
+  `GetMonitorInfoA/W`, `EnumDisplayDevicesW`, `EnumDisplaySettingsW`,
+  `GetDpiForSystem`, `GetDpiForWindow`
+- Menus: `CreateMenu`, `CreatePopupMenu`, `DestroyMenu`,
+  `AppendMenuA/W`, `InsertMenuA/W`, `ModifyMenuA/W`, `RemoveMenu`,
+  `DeleteMenu`, `EnableMenuItem`, `CheckMenuItem`, `GetSubMenu`,
+  `GetMenuItemCount`, `GetMenuItemID`, `GetMenuState`,
+  `TrackPopupMenu`, `TrackPopupMenuEx`, `GetMenu`, `SetMenu`,
+  `GetSystemMenu`, `DrawMenuBar`, `LoadMenuA/W`
+- Dialogs: `DialogBoxA/W`, `CreateDialogA/W`,
+  `DialogBoxIndirectParamA/W`, `CreateDialogIndirectParamA/W`,
+  `IsDialogMessageA/W`, `DefDlgProcA/W`, `MapDialogRect`
+- Other: `GetScrollInfo`, `SetScrollInfo`, `CreateAcceleratorTableW`,
+  `CopyAcceleratorTableW`, `SetWindowsHookExA/W`,
+  `UnhookWindowsHookEx`, `CallNextHookEx`, `DdeInitializeA/W`,
+  `DdeCreateStringHandleA/W`, `DdeFreeStringHandle`,
+  `DdeUninitialize`
+
+`FindWindowA/W`, `DialogBoxParamA/W` and `CreateDialogParamA/W` exist
+on both.
 
 - Lifecycle: `RegisterClassA/W`, `RegisterClassExA/W`,
   `UnregisterClassA/W`, `CreateWindowExA/W`,
@@ -3243,14 +3263,17 @@ STUB / GAP:
 ### d3d11.dll — `D3D11CreateDevice`, `D3D11CreateDeviceAndSwapChain`
 
 **ID3D11Device** vtable slots — REAL: 0..2 IUnknown, 3
-CreateBuffer, 4 CreateTexture1D, 5 CreateTexture2D, 6
-CreateTexture3D, 7 CreateShaderResourceView, 9
-CreateRenderTargetView, 10 CreateDepthStencilView (textures), 11
+CreateBuffer, 5 CreateTexture2D, 7 CreateShaderResourceView
+(textures), 9 CreateRenderTargetView, 10 CreateDepthStencilView (textures), 11
 CreateInputLayout, 12 CreateVertexShader, 15 CreatePixelShader, 20
 CreateBlendState, 21 CreateDepthStencilState, 22
 CreateRasterizerState, 23 CreateSamplerState, 29 CheckFormatSupport,
 30 CheckMultisampleQualityLevels, 33 CheckFeatureSupport, 37
 GetFeatureLevel, 40 GetImmediateContext.
+
+GAP: 4 CreateTexture1D and 6 CreateTexture3D return `S_OK` but ignore
+the initial data and the format, and clamp width and height to 1024. A
+3D texture keeps one 2D slice; the depth is dropped.
 
 STUB that succeeds with a dummy object: 8 CreateUnorderedAccessView,
 13 CreateGeometryShader, 14
@@ -3272,7 +3295,7 @@ the last map\_type per buffer for read-back via
 `DuetOS_D3D11_PeekBufferMapType`), 15 Unmap, 16
 PSSetConstantBuffers, 17 IASetInputLayout, 18 IASetVertexBuffers, 19
 IASetIndexBuffer, 20 DrawIndexedInstanced, 21 DrawInstanced, 24
-IASetPrimitiveTopology, 29 GetData, 33 OMSetRenderTargets, 35
+IASetPrimitiveTopology, 33 OMSetRenderTargets, 35
 OMSetBlendState, 36 OMSetDepthStencilState, 43 RSSetState, 44
 RSSetViewports, 45 RSSetScissorRects, 46 CopySubresourceRegion, 47
 CopyResource, 48 UpdateSubresource, 50 ClearRenderTargetView, 53
@@ -3282,6 +3305,11 @@ software-rasterized draws when the bound rasterizer state sets
 `ScissorEnable`. GAP: a draw recorded on the Vulkan tape (a swap-chain
 draw with no DXBC shaders, VS constant buffer, depth, blending or
 texture) is not scissored.
+
+STUB: 29 GetData ignores the query object, zero-fills the caller's
+buffer and returns `S_OK`: an event query never reads TRUE, so a
+program that waits for one never ends, and an occlusion query always
+reads 0 samples. 27 Begin and 28 End do nothing.
 
 STUB: the other slots (VSSetShaderResources, VSSetSamplers,
 geometry/hull/domain/compute setters, predication, indirect draws,
@@ -4023,7 +4051,8 @@ above and are deliberately absent from this list.
   section).
 - **Menus** — `CreatePopupMenu` / `AppendMenu` /
   `TrackPopupMenu` / `DestroyMenu` and the surrounding
-  property/state queries are REAL. `GetMenu` / `SetMenu`
+  property/state queries are REAL on PE64 and MISSING on PE32.
+  `GetMenu` / `SetMenu`
   (per-HWND HMENU store) and `GetSystemMenu` (synthesized +
   cached standard system menu) are now REAL; `DrawMenuBar`
   triggers a real window redraw but the compositor paints no
