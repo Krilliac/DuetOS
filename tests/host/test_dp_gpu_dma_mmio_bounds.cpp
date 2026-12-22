@@ -64,6 +64,7 @@ struct DmaEntry
 std::vector<DmaEntry> g_dma_log;
 u64 g_next_phys = 0x10000000ULL;
 
+constexpr u64 kIntelBarBytes = 4u * 1024u * 1024u;
 u8* g_intel_bar = nullptr;
 bool g_intel_stall_head = false;
 u64 g_fake_ns = 1000ULL;
@@ -158,6 +159,44 @@ void RunFakeCp(u8* bar)
         rptr = (rptr + total) % 1024u;
     }
     StoreLe32(bar + 0x8700u, rptr);
+}
+
+// Dword at a GGTT address: the page table fills the upper half of BAR0.
+u32* IntelGpuDword(u64 ggtt)
+{
+    const u64 pte_offset = kIntelBarBytes / 2u + (ggtt >> 12u) * 8u;
+    if (pte_offset + 8u > kIntelBarBytes)
+        return nullptr;
+    const u64 pte =
+        LoadLe32(g_intel_bar + pte_offset) | (static_cast<u64>(LoadLe32(g_intel_bar + pte_offset + 4u)) << 32u);
+    if ((pte & 1u) == 0u)
+        return nullptr;
+    return reinterpret_cast<u32*>(DmaBytesAt((pte & 0x00003FFFFFFFF000ull) | (ggtt & 0xFFFu)));
+}
+
+// Bringup keeps the ring only when a store and a 2D fill land, so the fake
+// executes those two (the fill's one row) and steps over everything else.
+void RunFakeIntelRing()
+{
+    using namespace duetos::drivers::gpu::intel;
+    u32 dw = LoadLe32(g_intel_bar + kIntelRcsHead) / 4u;
+    const u32 tail = LoadLe32(g_intel_bar + kIntelRcsTail);
+    const u32* ring = IntelGpuDword(LoadLe32(g_intel_bar + kIntelRcsStart));
+    while (ring != nullptr && dw < tail / 4u)
+    {
+        const u32* c = ring + dw;
+        const u32 op = (c[0] >> 23u) & 0x3Fu;
+        const bool is_2d = (c[0] >> 29u) == 2u;
+        if (is_2d || op == 0x20u)
+        {
+            const u32 at = is_2d ? 4u : 1u; // first address dword
+            u32* dst = IntelGpuDword(c[at] | (static_cast<u64>(c[at + 1u]) << 32u));
+            for (u32 x = 0u; dst != nullptr && x < (is_2d ? c[3] & 0xFFFFu : 1u); ++x)
+                dst[x] = is_2d ? c[7] : c[3];
+        }
+        dw += is_2d ? (c[0] & 0xFFu) + 2u : (op < 0x10u ? 1u : (c[0] & 0x3Fu) + 2u);
+    }
+    StoreLe32(g_intel_bar + kIntelRcsHead, tail);
 }
 
 void ResetDmaLog()
@@ -282,10 +321,7 @@ u64 MonotonicNs()
         RunFakeCp(g_amd_cp_bar);
     using namespace duetos::drivers::gpu::intel;
     if (g_intel_bar != nullptr && !g_intel_stall_head)
-    {
-        const u32 tail = LoadLe32(g_intel_bar + kIntelRcsTail);
-        StoreLe32(g_intel_bar + kIntelRcsHead, tail);
-    }
+        RunFakeIntelRing();
     g_fake_ns += g_ns_step;
     return g_fake_ns;
 }
@@ -451,7 +487,7 @@ void TestIntelProbeTimeoutQuarantine()
     ResetDmaLog();
     intel::ResetStateForTest();
     GgttResetForTest();
-    std::vector<u8> bar0_4m(4u * 1024u * 1024u, 0u);
+    std::vector<u8> bar0_4m(kIntelBarBytes, 0u);
     g_intel_bar = bar0_4m.data();
     g_intel_stall_head = true;
     g_ns_step = 60ULL * 1000ULL * 1000ULL;

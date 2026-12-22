@@ -28,12 +28,10 @@
  *   - `Bringup(GpuInfo&)` — allocate a 4 KiB DMA-coherent ring
  *     buffer for the Render Command Streamer (RCS, MMIO 0x2000),
  *     program the ring head/tail/start, fire a NOOP MI command
- *     into the ring as a sanity check, and stop. The ring is left
- *     armed; the only workload path below is gated behind the
- *     offscreen BLT proof and a kernel-owned surface descriptor.
- *     Bring-up exits early with `Unsupported` until the register
- *     pokes have been validated on real silicon.
- *   - `IntelBltColorFill(...)` â€” after the offscreen BLT probe has
+ *     into the ring as a sanity check, then prove a store, a batch and
+ *     an offscreen 2D fill. The ring stays armed only when the fill is
+ *     verified; otherwise it is stopped and forcewake is released.
+ *   - `IntelBltColorFill(...)` — after the offscreen BLT probe has
  *     verified execution, synchronously fill a validated, kernel-owned
  *     contiguous compose surface. The compositor keeps its CPU path as
  *     the fallback; firmware scanout and unowned BitBlt sources remain
@@ -160,8 +158,7 @@ inline constexpr u32 kIntelMiStoreDwordImm = (0x20u << 23) | kIntelMiUseGgtt | (
 /// failure / scratch unavailable / poll timeout).
 ///
 /// Idempotent — the scratch buffer is allocated on first call
-/// and retained for the boot. Safe to invoke from the boot
-/// self-test, the `gpu` shell command, or a CI smoke harness.
+/// and retained for the boot. Bringup's first verification step.
 u32 IntelRcsStoreImmProbe(u32 value);
 
 /// True iff the operator passed `intel_safe` or `intel_safe=1` on the
@@ -260,9 +257,13 @@ void Probe(GpuInfo& g);
 /// mapping it returns `Unsupported` and leaves the ring alone), programs
 /// RCS_HEAD / RCS_TAIL / RCS_START / RCS_CTL, writes a short
 /// stream of `MI_NOOP` instructions, and bounded-polls RCS_HEAD
-/// until it catches up to RCS_TAIL. On success `g_brought_up`
-/// flips to true, the ring buffer is retained for the lifetime
-/// of the boot, and `[gpu/intel/rcs] ring online …` is logged.
+/// until it catches up to RCS_TAIL, then logs
+/// `[gpu/intel/rcs] ring online …`. A live ring is verified on the
+/// spot, in every build: store, batch and offscreen 2D fill. Only a
+/// verified fill keeps it; otherwise the ring is stopped, forcewake
+/// is released and `Unsupported` is returned. A ring given up here or
+/// by a later timeout stays given up for the boot: every later call
+/// returns `Unsupported` without a register write.
 /// On timeout the ring is stopped and quiesced; if MODE_IDLE is not
 /// confirmed, the ring buffer is quarantined for the boot instead of
 /// freed. A `kGpuRingBringupFail` probe fires (carrying the last-seen
@@ -272,22 +273,21 @@ void Probe(GpuInfo& g);
 /// engine again.
 ::duetos::core::Result<void> Bringup(GpuInfo& g);
 
-/// True iff a successful Bringup has run on at least one
-/// Intel display controller this boot. Drivers / self-tests
-/// gate "do we have a real GPU ring to dispatch to?" against
-/// this. Cleared by `GpuShutdown` -> intel-specific reset path
-/// when one is added; for v0 the flag stays set for the boot.
+/// True while a ring that Bringup verified is live. A submission
+/// that times out gives the ring up and clears it. It survives a
+/// drivers/gpu restart, as the ring does.
 bool IsBroughtUp();
 
-/// Boot self-test. Walks the GPU records discovered by
-/// `gpu::GpuInit`; if an Intel display controller is present
-/// and `IsBroughtUp()` returned true, emits the structural
-/// sentinel `[gpu/intel/rcs] selftest PASS (...)` line CI greps
-/// for. If no Intel controller is present (typical QEMU smoke),
-/// emits `[gpu/intel/rcs] no Intel device — skipped`. If an
-/// Intel controller IS present but bring-up did NOT succeed,
-/// emits a WARN + fires `kBootSelftestFail` so a regression
-/// gets caught on the next clean-boot grep. Never panics —
+/// Boot self-test. Reports what Bringup's verification read back; it
+/// submits nothing itself. Walks the GPU records discovered by
+/// `gpu::GpuInit`; if an Intel display controller is present and the
+/// store landed, emits the structural sentinel
+/// `[gpu/intel/rcs] selftest PASS (...)`, then one line each for the
+/// batch and the 2D fill. If no Intel controller is present (typical
+/// QEMU smoke), emits `[gpu/intel/rcs] no Intel device — skipped`. If
+/// an Intel controller IS present but the ring never came online or
+/// dropped the store, emits a FAIL line + fires `kBootSelftestFail` so
+/// a regression gets caught on the next clean-boot grep. Never panics —
 /// hardware that doesn't expose a working RCS today is a
 /// documented limitation, not a kernel bug.
 void IntelRcsRingSelfTest();

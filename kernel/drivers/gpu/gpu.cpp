@@ -636,10 +636,11 @@ void GpuInit()
     // connectors from the topology instead of advertising dead outputs.
     VirtioGpuHeadsRequestResync();
 #endif
-    // GAP: Intel RCS ring, GGTT window and forcewake (intel::Bringup) and
-    // the AMD / NVIDIA backends stay live across a restart; their Bringup
+    // GAP: a verified Intel RCS ring with its GGTT window and forcewake, and
+    // the AMD / NVIDIA backends, stay live across a restart; their Bringup
     // is once per boot (AlreadyExists / BDF guard) and the next GpuInit
-    // reuses that state, so nothing dangles. BAR0 stays mapped: the next
+    // reuses that state, so nothing dangles. An Intel ring that was given up
+    // stays given up (Unsupported). BAR0 stays mapped: the next
     // GpuInit gets the same window back from mm::MapMmioShared, so a
     // restart costs no MMIO arena. Revisit when a backend gains a
     // teardown path.

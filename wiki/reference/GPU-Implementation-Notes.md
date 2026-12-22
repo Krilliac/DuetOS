@@ -22,7 +22,7 @@ has no Intel / AMD / NVIDIA model.
 
 | Area | In tree | Next gate |
 |---|---|---|
-| Intel iGPU (Gen9-Xe2) | Forcewake + GT init (`intel_forcewake.cpp`), GGTT PTE programming (`intel_ggtt.cpp`), RCS ring kept for the whole boot with an `MI_STORE_DWORD_IMM` read-back self-test, BLT colour fill routed from the compositor fill (`framebuffer.cpp`), GuC CTB/ADS contracts (plan only), GMBUS / DP-AUX display detect (`intel_display.cpp`, probe/plan only). | Batch-buffer execution through the GGTT, then accelerated 2D copy for the compositor/GDI (T4-03). GuC/HuC firmware push (`IntelRingGucDoorbell` returns `Unsupported`). DDI / pipe programming for a real modeset. `intel_gsc_fw` is diagnostic only; HECI (`kernel/drivers/mei`) is not implemented. |
+| Intel iGPU (Gen9-Xe2) | Forcewake + GT init (`intel_forcewake.cpp`), GGTT PTE programming (`intel_ggtt.cpp`), RCS ring verified during bring-up in every build (`MI_STORE_DWORD_IMM`, batch, offscreen 2D fill) and kept only if the fill was verified; otherwise, and after any later timeout, it is stopped for the boot and forcewake is released. BLT colour fill routed from the compositor fill (`framebuffer.cpp`), GuC CTB/ADS contracts (plan only), GMBUS / DP-AUX display detect (`intel_display.cpp`, probe/plan only). | Batch-buffer execution through the GGTT, then accelerated 2D copy for the compositor/GDI (T4-03). GuC/HuC firmware push (`IntelRingGucDoorbell` returns `Unsupported`). DDI / pipe programming for a real modeset. `intel_gsc_fw` is diagnostic only; HECI (`kernel/drivers/mei`) is not implemented. |
 | AMD (GFX9+) | CP_RB0 ring bring-up with a PM4 `WRITE_DATA` self-test, GFX9 PFP/CE/ME and RLC-GPM microcode push (`amd_cp_ucode.cpp`), IP discovery, GPUVM PTE encoders (self-test only). | GFX10 CP microcode (needs the `CP_*_IC_BASE` memory path); GFX11/12 are PSP-mediated and return `Unsupported` with no MMIO write; MEC firmware push; a live GPUVM. |
 | NVIDIA (Turing-Blackwell) | `PMC_BOOT_0` decode, GSP firmware staging and validation, bounded RPC ring model (`nvidia_gsp_rpc.cpp`). | `nvidia::Bringup` stops at its `// STUB:` (no GSP boot) and returns `Unsupported`; it never writes SEC2 / GSP / PFIFO. Booting GSP needs the signed SEC2/FWSEC booter; then PFIFO/HOST submission. |
 | virtio-gpu | 2D scanout, runtime modeset, driver-domain restart serialised by the drivers/gpu domain lock, DPMS replayed after a restart or modeset, multi-head mirror + hot-plug + EDID (`virtio_gpu_heads.cpp`). | Extended (span) desktop: per-head framebuffer and compositor outputs. Event-driven hot-plug (config-change IRQ instead of the 50 ms poll). |
@@ -37,7 +37,7 @@ Roadmap. Do not bring back a standalone handoff prompt.
 ## Intel iGPU — from MI_STORE_DWORD_IMM to accelerated 2D (Gen9–Gen12)
 
 The Render ring at MMIO 0x2000 is already programmed (CTL / HEAD /
-TAIL / START) and the boot self-test verifies `MI_STORE_DWORD_IMM`
+TAIL / START) and its bring-up verifies `MI_STORE_DWORD_IMM`
 read-back. The next gate is **batch-buffer execution via the Global
 GTT**, not GuC. GuC submission is optional on Gen9–Gen12 and mandatory
 only on Xe-HP+ (DG2 / Meteor Lake / Lunar Lake); bare-ring submission

@@ -296,18 +296,18 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
 ### Intel iGPU command submission (GGTT batch + 2D BLT)
 
 - **Today (re-derived 2026-12-21):** the RCS ring at MMIO 0x2000 is
-  programmed through the GGTT and the boot self-test verifies
-  `MI_STORE_DWORD_IMM` read-back; the `intel_ring_live` host test runs it all
+  programmed through the GGTT and `intel::Bringup` verifies
+  `MI_STORE_DWORD_IMM` read-back, a batch and a 2D fill; the `intel_ring_live` host test runs it all
   against a fake GT. The fills are queued on the RCS; Linux (v6.12
   `i915_cmd_parser.c`) accepts 2D commands on the blitter ring only, so on a
-  real part expect the BLT probe to fail and fills to stay on the CPU until
-  they move to the BCS (slice 4).
+  real part expect the BLT probe to fail. The ring is then stopped, forcewake
+  is released and fills stay on the CPU until they move to the BCS (slice 4).
   Forcewake (`intel_forcewake`), the GGTT manager (`intel_ggtt`, `GgttMap*`),
   batch/PIPE_CONTROL and `XY_COLOR_BLT`/`XY_SRC_COPY_BLT` encoders
   (`intel_gpu_cmds`) and GMBUS EDID (`intel_display`) are in tree, all
   unverified on silicon. The only live BLT consumer is the compositor fill
-  (`TryIntelComposeFill` in `framebuffer.cpp`, gated on the boot self-test
-  verifying the BLT); GDI `FillRect`/`BitBlt` and copy blits are not
+  (`TryIntelComposeFill` in `framebuffer.cpp`, gated on bring-up having
+  verified the BLT); GDI `FillRect`/`BitBlt` and copy blits are not
   accelerated, and no primary-plane reprogram exists. The connector HPD
   topology layer (`display_connector.cpp`) is fed by virtio-gpu heads
   only; no Intel display path drives it.

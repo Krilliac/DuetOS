@@ -6,7 +6,7 @@
 >
 > **Maturity:** virtio-gpu v0 scanout; Intel Render Command Streamer
 > ring bring-up wired (MI_NOOP submission proven, MI_STORE_DWORD_IMM
-> read-back verified on the boot self-test — concrete proof the
+> read-back checked during bring-up — concrete proof the
 > engine executes real opcodes, not just MI_NOOPs); AMD CP_RB0
 > register file programmed + read-back verified (firmware push is
 > the next gate); NVIDIA Turing+ diagnostic probe + GSP firmware
@@ -360,13 +360,19 @@ Each tier-1 vendor now has a dedicated driver TU under
   RCS_CTL=length|enable`, walks `RCS_TAIL` past 64 `MI_NOOP`
   instructions, then bounded-polls `RCS_HEAD` (100 ms wall-clock
   OR 1 Mi iterations, whichever first) until head catches tail.
-  On success the ring buffer is retained for the lifetime of the
-  boot and `[gpu/intel/rcs] ring online …` is emitted. On
+  When it does, `[gpu/intel/rcs] ring online …` is emitted. On
   timeout the ring is disabled (CTL←0), a `kGpuRingBringupFail`
-  probe fires with the last-seen `RCS_HEAD`, the buffer is freed,
-  and one `KLOG_WARN` summarises the failure. Every path that gives
-  the ring up (this one, a probe timeout, a store that never lands)
-  releases render and GT forcewake, so the GT can enter RC6.
+  probe fires with the last-seen `RCS_HEAD`, the buffer is freed
+  (quarantined if the engine does not confirm it is idle),
+  and one `KLOG_WARN` summarises the failure.
+  A live ring is verified at once, still inside `Bringup` and so in
+  release builds too: a store, a batch, an offscreen 2D fill. The
+  compositor's fills are the ring's only user, so **the ring is kept
+  only if the fill was verified**. Otherwise, and when a later
+  submission times out, the ring is stopped and stays given up for the
+  boot: after a `drivers/gpu` restart `Bringup` returns `Unsupported`
+  before any register write. Every path that gives the ring up releases
+  render and GT forcewake, so the GT can enter RC6.
   `RCS_HEAD` carries a wrap count in bits 31:21, so every comparison with
   `RCS_TAIL` goes through `RingHeadReached`. The
   `intel_ring_live` host test drives all of this against a fake GT;
@@ -380,8 +386,9 @@ Each tier-1 vendor now has a dedicated driver TU under
   proof that the engine is executing the opcode stream — not
   merely advancing past `MI_NOOP`s, which a wedged engine could
   do without honouring real work.
-  `IntelRcsRingSelfTest` hooked to `DUETOS_BOOT_SELFTEST` emits a
-  structural sentinel — `[gpu/intel/rcs] selftest PASS (ring
+  `IntelRcsRingSelfTest`, hooked to `DUETOS_BOOT_SELFTEST`, submits
+  nothing: it reports what `Bringup` read back, as a structural
+  sentinel — `[gpu/intel/rcs] selftest PASS (ring
   online, MI_STORE_DWORD_IMM verified, scratch=0xC0DEFACE)`,
   `selftest FAIL …`, or `no Intel device — skipped` — that CI
   greps for. QEMU's emulated `-vga std` / `-vga virtio` boots
@@ -1042,7 +1049,7 @@ recompose. Four themes ship:
 - **Intel RCS executes `MI_NOOP` + `MI_STORE_DWORD_IMM`.** The
   Render Command Streamer ring is programmed, alive (head catches
   tail after a 64-NOOP batch), AND verified to actually execute
-  by the boot self-test's `MI_STORE_DWORD_IMM` probe (writes a
+  by `Bringup`'s `MI_STORE_DWORD_IMM` probe (writes a
   cookie value into a DMA-coherent scratch dword and reads it
   back). Real workloads still need `MI_BATCH_BUFFER_START` + a
   populated GTT, plus GuC/HuC firmware push (the firmware files

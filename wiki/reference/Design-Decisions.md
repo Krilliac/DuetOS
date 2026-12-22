@@ -19162,3 +19162,17 @@ Rejected:
   no physical mode, so it would fetch commands from a firmware-mapped page.
 - One flush after the last PTE of a surface: mappings are made once and cached,
   so the extra uncached writes cost nothing that repeats.
+
+## 2026-12-22 - Intel render ring: verified inside bring-up, kept only for a verified fill
+
+`intel::Bringup` runs the store, batch and 2D fill probes itself and returns
+with the ring armed only if the fill was verified. Otherwise the ring is stopped
+and forcewake released. A ring given up, then or later, is not tried again in
+the same boot, also not by a `drivers/gpu` restart.
+
+Rejected:
+- Probing from the boot self-test (the old code): release builds have none, so
+  the ring held the GT awake there and fills were never enabled.
+- Keeping a ring that executes stores but no fills: nothing else submits to it.
+  Revisit when a second user exists or the fills move to the blitter ring.
+- A new attempt on every restart: it would arm the ring that just failed.

@@ -34,10 +34,26 @@ namespace
 {
 
 bool g_brought_up = false;
-// Sticky for the lifetime of the boot. The probe only reports verified
-// hardware execution after the CPU read-back matches the submitted
-// colour; failed or unavailable probes leave it false.
+// Set when the ring is given up. Bringup runs again on every drivers/gpu
+// restart, and a ring that failed once must not be armed again.
+bool g_ring_retired = false;
+// Set by the BLT probe once the CPU read-back matches the submitted
+// colour; cleared for good when the ring is given up.
 bool g_blt_color_fill_verified = false;
+
+// What the engine is told to write by the probes that verify a new ring, and
+// what the CPU read back. IntelRcsRingSelfTest reports it.
+constexpr u32 kStoreImmCookie = 0xC0DEFACEu;
+constexpr u32 kBatchCookie = 0xBA7C0DE5u;
+constexpr u32 kBltProbeColor = 0xFF00FF00u;
+struct RingCheck
+{
+    bool ran;
+    u32 store;
+    u32 batch;
+    u32 fill;
+};
+RingCheck g_ring_check = {};
 
 // The RCS ring buffer is owned for the lifetime of the boot on
 // success — we retain the DmaBuffer here so the controller's
@@ -220,10 +236,36 @@ bool StopAndQuiesceRcsRing(const GpuInfo& g)
 // refuse every later submission. The ring pages stay allocated.
 void RetireRcsRing(const GpuInfo& g)
 {
+    // First: a fill can time out while a restart runs Bringup, which must never
+    // see the ring gone but not retired.
+    g_ring_retired = true;
     (void)StopAndQuiesceRcsRing(g);
     ForcewakePutForRing(g);
     g_brought_up = false;
     g_blt_color_fill_verified = false;
+}
+
+// Prove the ring Bringup just started: a store, a batch, a 2D fill. A fill is
+// the only thing the kernel uses the ring for, so without a verified one the
+// ring is given up instead of holding the GT awake for nobody.
+bool VerifyRcsRing(const GpuInfo& g)
+{
+    g_ring_check = {true, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    g_ring_check.store = IntelRcsStoreImmProbe(kStoreImmCookie);
+    if (g_ring_check.store == kStoreImmCookie)
+    {
+        g_ring_check.batch = IntelBatchExecProbe(kBatchCookie);
+        g_ring_check.fill = IntelBltColorFillProbe(kBltProbeColor);
+    }
+    if (g_blt_color_fill_verified)
+        return true;
+    if (g_brought_up) // a probe that timed out has retired it already
+        RetireRcsRing(g);
+    KLOG_WARN("drivers/gpu/intel", "RCS ring: no verified 2D fill; ring stopped, fills stay on the CPU");
+    KLOG_DEBUG_V("drivers/gpu/intel", "RCS verify store readback", g_ring_check.store);
+    KLOG_DEBUG_V("drivers/gpu/intel", "RCS verify batch readback", g_ring_check.batch);
+    KLOG_DEBUG_V("drivers/gpu/intel", "RCS verify fill readback", g_ring_check.fill);
+    return false;
 }
 
 // Allocate the scratch page and map it for the engine, once per boot.
@@ -664,6 +706,11 @@ void Probe(GpuInfo& g)
     KLOG_TRACE_SCOPE("drivers/gpu/intel", "Bringup");
     if (g_brought_up)
         return ::duetos::core::Err{::duetos::core::ErrorCode::AlreadyExists};
+    if (g_ring_retired)
+    {
+        KLOG_INFO("drivers/gpu/intel", "RCS ring was given up earlier this boot; left alone");
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    }
     if (g.vendor_id != kVendorIntel || g.mmio_virt == nullptr || !g.mmio_live)
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
     if (IntelSafeModeEnabled())
@@ -716,9 +763,10 @@ void Probe(GpuInfo& g)
     // block, so hold forcewake on RENDER+GT (the two domains the RCS
     // 0x2000 block straddles) and un-stop the ring before programming
     // it — otherwise the writes below are dropped on metal. Held while the
-    // ring lives; every path that gives it up releases both. Reached only on a live Intel BAR0 (QEMU never gets
-    // here), and on a forcewake-ack miss the HEAD poll below still
-    // reports the failure uniformly, so we don't early-return.
+    // ring lives; every path that gives it up releases both. Reached only on
+    // a live Intel BAR0 (QEMU never gets here), and on a forcewake-ack miss
+    // the HEAD poll below still reports the failure uniformly, so we don't
+    // early-return.
     ForcewakeGetForRing(g);
     IntelRingUnstop(g);
 
@@ -811,6 +859,8 @@ void Probe(GpuInfo& g)
     arch::SerialWrite(" ggtt=");
     arch::SerialWriteHex(ring_va);
     arch::SerialWrite("\n");
+    if (!VerifyRcsRing(g_intel_info_storage))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
     return {};
 }
 
@@ -1170,62 +1220,41 @@ void IntelRcsRingSelfTest()
         return;
     }
 
-    if (IsBroughtUp())
+    // Bringup ran the probes, because a build without self-tests needs their
+    // verdict too. This only reports what they found.
+    if (g_ring_check.ran)
     {
-        // Fire one MI_STORE_DWORD_IMM through the ring and verify
-        // the scratch dword reads back the value. This goes beyond
-        // the MI_NOOP-only liveness check: a wedged-but-running
-        // engine could advance HEAD on MI_NOOPs without actually
-        // executing meaningful work, but it cannot store a chosen
-        // value to a chosen address without honouring the opcode.
-        constexpr u32 kStoreImmCookie = 0xC0DEFACEu;
-        const u32 readback = IntelRcsStoreImmProbe(kStoreImmCookie);
-        if (readback == kStoreImmCookie)
+        if (g_ring_check.store != kStoreImmCookie)
         {
-            arch::SerialWrite("[gpu/intel/rcs] selftest PASS (ring online, MI_STORE_DWORD_IMM verified, "
-                              "scratch=0xC0DEFACE)\n");
-            // Escalation rung 3 (real-HW only): dispatch a GGTT-mapped
-            // batch via MI_BATCH_BUFFER_START. Informational — batch
-            // execution has never been proven on silicon, so a miss is
-            // "not yet working", not a regression; we don't fail the
-            // boot on it (unlike the store-imm rung, which a wedged
-            // engine genuinely regressing would trip).
-            constexpr u32 kBatchCookie = 0xBA7C0DE5u;
-            const u32 batch_rb = IntelBatchExecProbe(kBatchCookie);
-            if (batch_rb == kBatchCookie)
-                arch::SerialWrite("[gpu/intel/cmds] batch-exec PASS (GGTT MI_BATCH_BUFFER_START + store, "
-                                  "scratch=0xBA7C0DE5)\n");
-            else
-            {
-                arch::SerialWrite("[gpu/intel/cmds] batch-exec readback=");
-                arch::SerialWriteHex(batch_rb);
-                arch::SerialWrite(" (GGTT batch dispatch unverified on this part)\n");
-            }
-            // Escalation rung 4 (real-HW only): the first ACCELERATED
-            // workload — XY_COLOR_BLT into an offscreen surface, read
-            // the pixel back. Informational (never proven on silicon).
-            constexpr u32 kBltColor = 0xFF00FF00u;
-            const u32 blt_rb = IntelBltColorFillProbe(kBltColor);
-            if (blt_rb == kBltColor)
-                arch::SerialWrite("[gpu/intel/cmds] blt-fill PASS (XY_COLOR_BLT offscreen, pixel=0xFF00FF00)\n");
-            else
-            {
-                arch::SerialWrite("[gpu/intel/cmds] blt-fill readback=");
-                arch::SerialWriteHex(blt_rb);
-                arch::SerialWrite(" (2D BLT unverified on this part)\n");
-            }
+            // The engine accepts MI_NOOP but refuses or drops the store: a
+            // regression worth flagging on real Intel hardware.
+            KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, g_ring_check.store);
+            arch::SerialWrite("[gpu/intel/rcs] selftest FAIL (ring online but MI_STORE_DWORD_IMM readback=");
+            arch::SerialWriteHex(g_ring_check.store);
+            arch::SerialWrite(")\n");
             return;
         }
-        // The bring-up succeeded but the store-imm didn't land.
-        // On real Intel hardware that's a regression worth flagging
-        // (engine accepts NOOP, refuses or silently drops STORE).
-        // On QEMU / virtio (which we already filtered out via the
-        // "no Intel device" path earlier) we never get here.
-        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, readback);
-        arch::SerialWrite("[gpu/intel/rcs] selftest FAIL (ring online but MI_STORE_DWORD_IMM readback=");
-        arch::SerialWriteHex(readback);
-        arch::SerialWrite(")\n");
-        RetireRcsRing(*g_intel_info); // nothing may submit to a ring that drops commands
+        arch::SerialWrite("[gpu/intel/rcs] selftest PASS (ring online, MI_STORE_DWORD_IMM verified, "
+                          "scratch=0xC0DEFACE)\n");
+        // Batch dispatch and the BLT have never been proven on silicon, so a
+        // miss there is "not yet working", not a failed boot.
+        if (g_ring_check.batch == kBatchCookie)
+            arch::SerialWrite("[gpu/intel/cmds] batch-exec PASS (GGTT MI_BATCH_BUFFER_START + store, "
+                              "scratch=0xBA7C0DE5)\n");
+        else
+        {
+            arch::SerialWrite("[gpu/intel/cmds] batch-exec readback=");
+            arch::SerialWriteHex(g_ring_check.batch);
+            arch::SerialWrite(" (GGTT batch dispatch unverified on this part)\n");
+        }
+        if (g_ring_check.fill == kBltProbeColor)
+            arch::SerialWrite("[gpu/intel/cmds] blt-fill PASS (XY_COLOR_BLT offscreen, pixel=0xFF00FF00)\n");
+        else
+        {
+            arch::SerialWrite("[gpu/intel/cmds] blt-fill readback=");
+            arch::SerialWriteHex(g_ring_check.fill);
+            arch::SerialWrite(" (2D BLT unverified on this part; ring stopped)\n");
+        }
         return;
     }
 
@@ -1243,6 +1272,8 @@ void IntelRcsRingSelfTest()
 void ResetStateForTest()
 {
     g_brought_up = false;
+    g_ring_retired = false;
+    g_ring_check = {};
     g_blt_color_fill_verified = false;
     g_rcs_ring = {};
     g_rcs_scratch = {};
