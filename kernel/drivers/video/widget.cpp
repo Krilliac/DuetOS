@@ -6593,7 +6593,30 @@ void DesktopRelayoutSelfTest()
         g_windows[snap].saved_w = far_corner.w;
         g_windows[snap].saved_h = far_corner.h;
 
+        // A menu somebody waits for (a Win32 TrackPopupMenu call has no
+        // timeout) is open across the change. The relayout closes it, and
+        // the menu must tell the waiter, once.
+        static constinit u32 s_waited_menu_cancels = 0;
+        static const MenuItem kWaitedMenu[] = {{"relayout-selftest", 1u, 0u, nullptr, 0u}};
+        constexpr u32 kWaitedMenuCtx = 0x52454C59u; // 'RELY'
+        s_waited_menu_cancels = 0;
+        MenuOpen(kWaitedMenu, 1u, 8u, 8u, kWaitedMenuCtx);
+        const bool waited_menu_open = MenuIsOpen();
+        MenuSetCancelNotify(
+            [](u32 context)
+            {
+                if (context == kWaitedMenuCtx)
+                {
+                    ++s_waited_menu_cancels;
+                }
+            });
+
         RelayoutDesktopForGeometry(new_w, new_h, old_w, old_h);
+        const bool waited_menu_told = !waited_menu_open || (s_waited_menu_cancels == 1u && !MenuIsOpen());
+        if (waited_menu_open)
+        {
+            SerialWrite("[desktop-relayout-selftest] waited-menu leg ran\n");
+        }
 
         const auto inside = [&new_wa](u32 x, u32 y, u32 w, u32 h)
         {
@@ -6637,6 +6660,11 @@ void DesktopRelayoutSelfTest()
         {
             fail_code = 0x766u;
             fail_message = "[desktop-relayout-selftest] FAIL snapped window lost its half of the work area";
+        }
+        else if (!waited_menu_told)
+        {
+            fail_code = 0x767u;
+            fail_message = "[desktop-relayout-selftest] FAIL the relayout closed a menu and its waiter was not told";
         }
     }
 
