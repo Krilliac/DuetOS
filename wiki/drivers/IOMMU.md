@@ -502,7 +502,10 @@ resolved over the device table by `pci::PciDmaAlias`).
   refuses every function whose id a bridge rewrites. With one host bridge
   found the machine is treated as single-root even when the table is full (it
   only logs `AML namespace table full: a PCI host bridge may be missing`), so
-  there a hostile bridge on bus 0 could still claim an unlisted root bus.
+  there a hostile bridge on bus 0 could still claim an unlisted root bus. A
+  host bridge whose `_HID` / `_CID` method the interpreter cannot run is also
+  missing, without a log line; ids given as integers, strings or a list of
+  either are all read.
 - **AMD event-log interrupt: segment 0, compatibility MSI only.** Units on
   a non-zero PCI segment, XT-interrupt-only units and a BSP APIC id above
   0xFF stay heartbeat-polled (`[amdvi] event irq unavailable ...`). The MSI

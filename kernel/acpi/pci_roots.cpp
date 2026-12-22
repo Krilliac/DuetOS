@@ -56,6 +56,16 @@ bool IsHostBridgeString(const u8* s)
     return (s[6] == '3' || s[6] == '8') && s[7] == 0u;
 }
 
+// One id, in either form ACPI allows: an EISA integer or a string.
+bool IsHostBridgeId(const AmlValue& id)
+{
+    if (id.type == AmlType::Integer)
+    {
+        return id.integer == kPnp0a03EisaId || id.integer == kPnp0a08EisaId;
+    }
+    return id.type == AmlType::String && IsHostBridgeString(id.bytes);
+}
+
 // `leaf` (_HID or _CID) of `device` names a PCI or PCIe host bridge.
 bool IdIsHostBridge(const char* device, const char* leaf)
 {
@@ -65,33 +75,14 @@ bool IdIsHostBridge(const char* device, const char* leaf)
     {
         return false;
     }
-    if (id.type == AmlType::Integer)
-    {
-        return id.integer == kPnp0a03EisaId || id.integer == kPnp0a08EisaId;
-    }
-    if (id.type == AmlType::String)
-    {
-        return IsHostBridgeString(id.bytes);
-    }
     if (id.type == AmlType::Package)
     {
         // A _CID list (a CXL host bridge has _HID ACPI0016 and both PNP ids
-        // here). Its elements die with the evaluation, hence the flattener.
-        u64 ids[kAmlPkgCap] = {};
-        u32 n = 0u;
-        if (!AmlEvaluatePackageInts(path, ids, kAmlPkgCap, &n))
-        {
-            return false;
-        }
-        for (u32 i = 0u; i < n; ++i)
-        {
-            if (ids[i] == kPnp0a03EisaId || ids[i] == kPnp0a08EisaId)
-            {
-                return true;
-            }
-        }
+        // here). Its elements died with the evaluation above, hence the
+        // second one.
+        return AmlPackageAnyElement(path, &IsHostBridgeId);
     }
-    return false;
+    return IsHostBridgeId(id);
 }
 
 enum class Leaf : u8

@@ -19,8 +19,9 @@
  *
  * GAP: the namespace table holds kMaxAmlNsEntries objects and the walker stops
  * a TermList at an opcode it does not know (If at table level). A host bridge
- * in a part that was not indexed is missing here; a full table is logged --
- * revisit when the namespace table grows.
+ * in a part that was not indexed is missing here (a full table is logged). So is
+ * one whose _HID / _CID method the interpreter cannot run: it is not known to
+ * be a host bridge -- revisit when the namespace table grows.
  *
  * Context: process context, after AmlNamespaceBuild (evaluates AML).
  */

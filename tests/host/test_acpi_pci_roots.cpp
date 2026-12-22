@@ -324,8 +324,7 @@ void TestCidListOfStrings()
         Add(dev + "._CID", kind, cid);
         Add(dev + "._BBN", AmlObjectKind::Name, {0x0A, bus});
     };
-    with_cid_list("CXL0", 0x80, AmlObjectKind::Name,
-                  Packaged(0x12, Concat({{0x02}, Str("PNP0A08"), Str("PNP0A03")})));
+    with_cid_list("CXL0", 0x80, AmlObjectKind::Name, Packaged(0x12, Concat({{0x02}, Str("PNP0A08"), Str("PNP0A03")})));
     with_cid_list("CXL1", 0xA0, AmlObjectKind::Name,
                   Packaged(0x12, Concat({{0x02}, Int(0x12345678u), Str("PNP0A03")})));
     with_cid_list("CXL2", 0xC0, AmlObjectKind::Method,
