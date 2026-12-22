@@ -1741,7 +1741,7 @@ valid-target checking is a GAP.
 | `memset` | REAL | `kOffMemset` |
 <!-- AUTO:thunks-by-dll END -->
 
-### msvcp140.dll  (~3,400 LOC across `msvcp140.c` + `msvcp140_throw.c`)
+### msvcp140.dll
 
 The C++ standard-library runtime. Template-heavy STL code (containers,
 algorithms, `std::string` members) runs inline in the PE; this DLL carries the
@@ -2042,13 +2042,25 @@ nothing). `SymLoadModuleEx` and the WinDbg client API are MISSING.
 
 ## 2. Windowing / GDI / theming
 
-### user32.dll  (~2 230 LOC, ~140 exports)
+### user32.dll
 
 > **Status:** core message pump + window lifecycle work; menus
 > / dialogs / clipboard real-but-narrow; common controls
 > (comctl32) are mostly stubs.
 
-**Real:**
+**Real (PE64 only):**
+
+On PE32 these names are MISSING, and a 32-bit program that imports one
+exits with `0xDEAD0042` when it calls it: `AdjustWindowRect*`,
+`CreateMenu`, `CreatePopupMenu`, `AppendMenu*`, `TrackPopupMenu*`,
+`GetMenu`, `SetMenu`, `LoadMenu*`, `DialogBoxIndirectParam*`,
+`CreateDialogIndirectParam*`, `DialogBoxA/W`, `IsDialogMessage*`,
+`CallWindowProc*`, `EnumWindows`, `SetWindowLongPtr*`,
+`IsWindowVisible`, `ShowCursor`, `EnumDisplayMonitors`,
+`GetMonitorInfo*`, `MessageBoxEx*`, `MapDialogRect`,
+`Get/SetScrollInfo`. `FindWindowA/W` and `DialogBoxParamA/W` exist on
+both.
+
 - Lifecycle: `RegisterClassA/W`, `RegisterClassExA/W`,
   `UnregisterClassA/W`, `CreateWindowExA/W`,
   `DestroyWindow`, `ShowWindow`, `MoveWindow`,
@@ -2075,7 +2087,7 @@ nothing). `SymLoadModuleEx` and the WinDbg client API are MISSING.
 - Paint: `BeginPaint`, `EndPaint`, `GetDC`,
   `ReleaseDC`, `GetWindowDC`
 - Input: `GetAsyncKeyState`, `GetKeyState`,
-  `GetCursorPos`, `SetCursorPos`, `ShowCursor`,
+  `GetCursorPos`, `SetCursorPos`,
   `LoadCursorA/W`, `SetCursor`,
   `GetCapture`, `SetCapture`, `ReleaseCapture`,
   `GetFocus`, `SetFocus`,
@@ -2087,12 +2099,13 @@ nothing). `SymLoadModuleEx` and the WinDbg client API are MISSING.
   narrows text for drawing. `MessageBoxExA/W` delegate and ignore the language ID.
 - `CharLowerA/W` and `CharUpperA/W` also accept a single character encoded in
   the low word of the pointer argument.
-- `MapDialogRect` scales x by 3/2 and y by 13/8. `GetMonitorInfoA` reports a
-  fixed 1024×768 primary monitor. `SystemParametersInfoA/W` supply a 1024×728
+- `MapDialogRect` converts with the dialog's base units. `GetMonitorInfoA`
+  reports a fixed 1024×768 primary monitor. `SystemParametersInfoA/W` supply a 1024×728
   work area for `SPI_GETWORKAREA` and return success for other actions.
-- `GetWindowTextLengthA/W` return zero. `DestroyIcon`, `CheckDlgButton` and
-  `CheckRadioButton` return success without updating state. `IsDlgButtonChecked`
-  returns zero.
+- `GetWindowTextLengthA/W` return the text length. `CheckDlgButton` and
+  `CheckRadioButton` store the check state and tell the kernel;
+  `IsDlgButtonChecked` reads it back. `DestroyIcon` returns success and frees
+  nothing.
 - Caret: `CreateCaret`, `DestroyCaret`,
   `ShowCaret`, `HideCaret`, `SetCaretPos`,
   `SetCaretBlinkTime`, `GetCaretBlinkTime` (kernel-backed via
@@ -2106,13 +2119,15 @@ nothing). `SymLoadModuleEx` and the WinDbg client API are MISSING.
 - Beep: `Beep`, `MessageBeep`
 
 **STUB / GAP:**
+- `ShowCursor` — STUB: always returns 0, so the common loop
+  `while (ShowCursor(FALSE) >= 0);` never ends.
 - Clipboard: `OpenClipboard`, `CloseClipboard`,
   `EmptyClipboard`, `GetClipboardData`, `SetClipboardData`
   — GAP: format conversion is text-only, no CF_DIB / CF_HDROP
 - Accelerators: `LoadAcceleratorsA/W`, `TranslateAcceleratorA/W`
   — REAL. RT_ACCELERATOR tables loaded via pe_resources.h;
   TranslateAccelerator matches VK + modifiers and posts
-  WM_COMMAND. GAP: named (string) accelerator tables unsupported
+  WM_COMMAND.
 - Menus: `CreateMenu`, `CreatePopupMenu`, `DestroyMenu`,
   `AppendMenuA/W`, `InsertMenuA/W`, `RemoveMenu`, `DeleteMenu`,
   `EnableMenuItem`, `CheckMenuItem`, `ModifyMenuA/W`, `GetSubMenu`,
@@ -2138,7 +2153,8 @@ nothing). `SymLoadModuleEx` and the WinDbg client API are MISSING.
   `bRevert` destroys it) — REAL. `DrawMenuBar` triggers a real
   window redraw (`SYS_WIN_INVALIDATE`) but the compositor has no
   non-client menu band yet, so item glyphs aren't painted — GAP.
-  `LoadMenuW` — STUB (needs the `.rsrc` resource loader).
+  `LoadMenuA/W` — REAL on PE64 (`RT_MENU` by ordinal or name);
+  MISSING on PE32.
 - Dialog manager (in-memory templates): `DialogBoxIndirectParamA/W`,
   `CreateDialogIndirectParamA/W`, `EndDialog`, `IsDialogMessageA/W`,
   `GetDlgItem`, `GetDlgCtrlID`, `GetDlgItemTextA/W`,
@@ -2152,9 +2168,10 @@ nothing). `SymLoadModuleEx` and the WinDbg client API are MISSING.
   (0x0082), LISTBOX (0x0083), SCROLLBAR (0x0084), COMBOBOX (0x0085)
   use lightweight user-mode `WS_CHILD` records. The dialog paints child
   controls on its own surface.
-  GAP: dialog units are approximated (2x multiplier, no font metrics);
-  DS_SETFONT is accepted but font data is skipped; tab navigation
-  in IsDialogMessage handles VK_TAB only (no mnemonics).
+  Dialog units come from the base units of the dialog font (PE64).
+  `IsDialogMessage` handles Tab, arrow keys, Enter, Escape and
+  Alt+mnemonic. GAP: text is not drawn in the face the template asks
+  for.
 - Dialog manager (resource-based): `DialogBoxParamA/W`,
   `DialogBoxA/W`, `CreateDialogParamA/W`, `CreateDialogA/W` — REAL
   for numbered and named `RT_DIALOG` resources. The PE walker resolves
@@ -2175,15 +2192,15 @@ nothing). `SymLoadModuleEx` and the WinDbg client API are MISSING.
 - Subclassing: `SetWindowSubclass` lives in comctl32 — STUB
 - DDE: `DdeInitializeA/W`, `DdeCreateStringHandleA/W`,
   `DdeFreeStringHandle`, `DdeUninitialize` — STUB
-- Scrollbars (`SetScrollInfo` etc.) — STUB
+- Scrollbars: `Get/SetScrollInfo` — REAL on PE64 (per-window state,
+  clamped); MISSING on PE32.
 - `LoadStringW` / `LoadStringA` — REAL as of 2026-07-28, both
   bitnesses. Walks the module's real `RT_STRING` bundles via
   `userland/libs/common/pe_resources.h`, including the documented
   `cchBufferMax == 0` pointer-return form. Until that slice these
   returned a fixed `"DuetOS"` placeholder for **every** id, so a
   caption, a menu label and an error message all came back
-  identical. `LoadStringA` carries a GAP: narrowing is Latin-1
-  truncation, not a codepage conversion.
+  identical. `LoadStringA` narrows to Windows-1252.
 - `LoadIconA/W` — REAL. Decodes RT_GROUP_ICON -> RT_ICON from the
   PE's .rsrc section into BGRA pixels, creates a GDI bitmap via
   `SYS_GDI_CREATE_COMPAT_BITMAP` + `SYS_GDI_SET_DIBITS`, and
@@ -2214,16 +2231,18 @@ nothing). `SymLoadModuleEx` and the WinDbg client API are MISSING.
   implementation follows the same decode + syscall pair. NULL on any
   failure (Win32 has no system-bitmap fallback). Resources may be
   named as well as numbered — see the named-resource note below.
-  GAP: bitmaps larger than 128x128 are rejected (static decode
-  buffer).
+  GAP (PE64): bitmaps larger than 256x256 are rejected (static
+  decode buffer).
 - `LoadAcceleratorsA/W`, `TranslateAcceleratorA/W` — REAL.
   The kernel now posts Win32 VK codes in `WM_KEYDOWN`/`WM_KEYUP`
   `wParam` (translated from DuetOS `KeyCode` via
   `kernel/subsystems/win32/keycode_vk.h`). `LoadAcceleratorsA/W`
   parse `RT_ACCELERATOR` from the PE's `.rsrc` section via
   `duet_res_find`; `TranslateAcceleratorA/W` match VK + modifier
-  state and post `WM_COMMAND`. Tables are copied into a fixed pool of
-  four process-owned slots and reclaimed by `DestroyAcceleratorTable`.
+  state and post `WM_COMMAND`. PE64 tables come from a fixed pool of
+  four process-owned slots. GAP: `DestroyAcceleratorTable` does not
+  release a slot, so the fifth `LoadAccelerators` in a process returns
+  NULL.
 - **Named (string) resources — REAL on both bitnesses.**
   `LoadBitmapA/W`, `LoadIconA/W`, `LoadCursorA/W`, `LoadImageA/W`,
   `LoadAcceleratorsA/W`, and resource-based dialog creation accept a
@@ -2355,7 +2374,7 @@ nothing). `SymLoadModuleEx` and the WinDbg client API are MISSING.
 | `UpdateWindow` | REAL | `kOffWinUpdateWindow` |
 <!-- AUTO:thunks-by-dll END -->
 
-### gdi32.dll  (~830 LOC, ~50 exports)
+### gdi32.dll
 
 On compositor windows, GDI `TextOut` uses `FramebufferDrawStringTransparent`.
 Only glyph foreground pixels are drawn, preserving the window contents between strokes.
@@ -2381,12 +2400,12 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
 
 **Real:**
 - DC: `GetDC`, `ReleaseDC`, `CreateCompatibleDC`,
-  `DeleteDC`, `SaveDC`, `RestoreDC`, `GetWindowDC`
+  `DeleteDC`, `GetWindowDC`
 - Objects: `CreateSolidBrush`, `CreateBrushIndirect`,
   `CreatePen`, `CreateFontA/W`, `CreateFontIndirectA/W`,
   `CreateBitmap`, `CreateCompatibleBitmap`,
   `CreateDIBSection`, `CreateDIBitmap`, `GetStockObject`,
-  `SelectObject`, `DeleteObject`, `GetObjectA/W`
+  `SelectObject`, `DeleteObject`, `GetObjectA/W` (brushes only)
 - Off-screen surfaces: `CreateCompatibleBitmap`, `CreateBitmap`,
   `CreateDIBSection`, `CreateDIBitmap`, `SetDIBits`, `GetDIBits`,
   `BitBlt`, `StretchBlt`. Surfaces are kernel-owned BGRA8888
@@ -2397,7 +2416,7 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
 - Drawing: `FillRect`, `FrameRect`, `Rectangle`,
   `Ellipse`, `LineTo`, `MoveToEx`,
   `Polygon`, `Polyline`,
-  `SetPixel`, `SetPixelV`, `GetPixel`,
+  `SetPixel`, `SetPixelV`,
   `TextOutA/W`, `ExtTextOutA/W` (honours `ETO_CLIPPED` + the
   `lprc` clip-rect by trimming the (text, x) pair to the
   visible columns at the kernel font's 8 px cell width;
@@ -2410,8 +2429,7 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
   `// STUB:` in `userland/apps/gdi_smoke/gdi_smoke.c`); a window DC is
   covered by `surface_smoke` / `windowed_hello`. When the desktop DC
   becomes a draw target the three checks flip to TRUE.
-- State: `SetBkColor`, `SetBkMode`, `SetMapMode`,
-  `SetTextColor`, `SetTextAlign`
+- State: `SetBkColor`, `SetBkMode`, `SetTextColor`
 - Transfer mode: `SetROP2` / `GetROP2` — REAL. ROP2 is kernel per-DC
   state set via `SYS_GDI_SET_ROP2` (229). All 16 `R2_*` codes are
   implemented per-pixel on memory DCs by `Rop2Apply`
@@ -2466,7 +2484,16 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
 - `CreateDIBSection` ignores `section` / `offset` (no file-mapping
   backing store) — GAP. Its user-side pixels reach the kernel
   surface on the next `BitBlt` / `StretchBlt`, not on write.
-- `GetObjectA/W` returns 0 (no BITMAP/LOGBRUSH introspection) — STUB.
+- `GetObjectA/W` describes brushes only; `BITMAP`, pen and font are STUB.
+- x64 `LineTo`, `Rectangle`, `Ellipse`, `SetPixel` and `DrawTextA` need a
+  window DC and fail on a memory DC, so a program that draws off screen
+  with them and then calls `BitBlt` shows an empty image.
+- x64 `LineTo`, `Rectangle`, `Ellipse` and `TextOut` draw into a window in
+  black whatever pen or text colour is selected. `DrawTextA` ignores its
+  format flags and returns 8.
+- x64 `SaveDC` / `RestoreDC` save and restore nothing, `GetPixel` always
+  returns `CLR_INVALID`, `SetTextAlign` is ignored and `SetMapMode` only
+  records the number — all STUB. The 32-bit DLL implements them.
 - Path API: gdi32.c carries a real per-DC path recorder —
   `BeginPath`, `EndPath`, `CloseFigure`, `StrokePath`, `FillPath`,
   `StrokeAndFillPath`, `AbortPath`, `GetPath`, `PathToRegion` record
@@ -2489,9 +2516,9 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
   implicitly flatten recorded curves). GAP: fixed pools
   (`GDI_PATH_SLOTS` open paths, `GDI_PATH_MAX_PTS` points) fail the
   call on exhaustion.
-- Shape regions: `CreateRoundRectRgn`, `CreatePolygonRgn` — STUB
-  (`CreateEllipticRgn` is REAL, see above).
-- Metafiles: `CreateMetaFile`, `PlayMetaFile` — STUB
+- Shape regions: `CreatePolygonRgn` returns the bounding rectangle — GAP;
+  `CreateRoundRectRgn` is MISSING (`CreateEllipticRgn` is REAL, see above).
+- Metafiles: `CreateMetaFile`, `PlayMetaFile` — MISSING
 - **Font pipeline (v0):** `CreateFontA`/`CreateFontW` route through
   `SYS_GDI_CREATE_FONT` (225) to a kernel font registry with 3
   built-in bitmap fonts (System 8x8, Fixedsys 8x8, Terminal 8x16).
@@ -2506,12 +2533,11 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
   These DLL exports are resolved from the preloaded gdi32.dll EAT,
   not from the thunk table (the thunk table entries are dead
   fallbacks).
-- Outline / TrueType fonts: `EnumFontsW`, `GetGlyphOutline`
-  — STUB (no outline font rasteriser; the registry serves only
-  bitmap fonts)
-- `CreateFontIndirectA`/`CreateFontIndirectW` — STUB (return 0)
-- Color management: `SetICMMode`, `GetICMProfile` — STUB
-- Printer DC: `CreateDCW("WINSPOOL\\…")` — STUB
+- Outline / TrueType fonts: `EnumFontsW`, `GetGlyphOutline` — MISSING
+  (the registry serves only bitmap fonts)
+- Color management: `SetICMMode`, `GetICMProfile` — MISSING
+- Printer DC: `CreateDCA/W` return a memory DC for any device, printers
+  included.
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
@@ -2571,7 +2597,7 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
 | `TextOutW` | REAL | `kOffGdiTextOutW` |
 <!-- AUTO:thunks-by-dll END -->
 
-### comctl32.dll  (~430 LOC, ~50 exports)
+### comctl32.dll
 
 > **Status:** every common control is STUB. PEs that probe for
 > the controls' existence (which most do at startup) succeed;
@@ -2584,7 +2610,7 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
 `SetWindowSubclass` / `RemoveWindowSubclass` /
 `DefSubclassProc` — STUB but callable.
 
-### comdlg32.dll  (~160 LOC, ~20 exports)
+### comdlg32.dll
 
 > **Status:** every common dialog is STUB. Real dialogs need
 > the modal-dialog framework which we don't have.
@@ -2594,31 +2620,36 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
 `PrintDlgA/W`, `PageSetupDlgA/W`,
 `FindTextA/W`, `ReplaceTextA/W` — all STUB return FALSE.
 
-### dwmapi.dll  (~300 LOC, ~25 exports)
+### dwmapi.dll
 
 DWM (Desktop Window Manager) facade. Every export is STUB:
-`DwmIsCompositionEnabled` returns TRUE,
-`DwmFlush` is a no-op, `DwmGetWindowAttribute` zero-fills.
+`DwmIsCompositionEnabled` reports FALSE, `DwmFlush` is a no-op, and
+`DwmGetWindowAttribute` returns `S_OK` without writing the buffer, so the
+caller reads whatever was there.
 
-### uxtheme.dll  (~550 LOC, ~40 exports)
+### uxtheme.dll
 
 Theming facade. `OpenThemeData` returns a canned handle that
-every other call accepts. `IsThemeActive` returns TRUE.
-`DrawThemeBackground` / `DrawThemeText` — STUB no-op.
-`BufferedPaint*` — STUB but tracks paint scope.
+every other call accepts. `IsThemeActive` and `IsAppThemed` return
+FALSE. `DrawThemeBackground` / `DrawThemeText` — STUB no-op.
+`BeginBufferedPaint` returns NULL so callers paint directly.
 
 ---
 
 ## 3. Path / shell / version helpers
 
-### shlwapi.dll  (~840 LOC, ~44 exports)
+### shlwapi.dll
 
-> **Status:** path manipulation is REAL. String comparison /
-> regex (`PathMatchSpecW`) is REAL with limited glob support.
+> **Status (PE64 only):** most path and string helpers work.
+> `PathMatchSpecW` has limited glob support. The 32-bit
+> `shlwapi.dll` exports `PathAppendA` alone.
 
-`Path*`, `Str*`, `PathMatchSpecW` — all REAL for the v0
-inventory above. `PathCanonicalizeW` is GAP for `..` walks
-above the drive root.
+`Path*`, `Str*`, `PathMatchSpecW` — REAL on PE64, with these
+exceptions: `PathIsDirectoryW` returns FALSE for every path (STUB);
+`PathCanonicalizeW` leaves `.` and a trailing `\..` in place and has no
+`MAX_PATH` bound (GAP); `SHDeleteKeyW` returns success and deletes
+nothing (STUB). GAP: the 32-bit `PathAppendA` has no length limit and can
+write past a `MAX_PATH` buffer, where Windows returns FALSE.
 
 `wnsprintfA/W` — REAL bounded printf; shares the user32
 restricted-printf engine (`user32_wsprintf_core.h`, one format
@@ -2658,7 +2689,7 @@ hosted test `tests/host/test_kernel32_nls.cpp`.
 | `StrStrW` | REAL | `kOffPinReturn0` |
 <!-- AUTO:thunks-by-dll END -->
 
-### shell32.dll  (~640 LOC, ~14 exports)
+### shell32.dll
 
 `SHBrowseForFolderW` is a compatibility stub. It ignores the browse information
 and returns NULL without displaying a folder picker.
@@ -2674,16 +2705,13 @@ PROFILE / COMMON\_APPDATA (= ProgramData) and the Start-Menu /
 Recent / SendTo / Templates / Cookies / History / INetCache
 sub-trees, all rooted at `X:\Users\duetos` to match the
 USERPROFILE convention in `userenv.c`. Unrecognised CSIDLs
-fall through to the profile root. `SHGetKnownFolderPath` is
-still STUB — it returns `E_FAIL` because the API allocates
-the path through `CoTaskMemAlloc`, which shell32 doesn't
-import; modern callers should fall back to
-`SHGetFolderPathW`. `SHGetDesktopFolder` — GAP: returns a
-singleton IShellFolder COM object whose vtable methods all
-succeed with empty / sentinel results (zero-item enumeration,
-zero attributes, empty GetDisplayNameOf STRRET). Enough that
-callers see `S_OK` instead of `class-not-registered`; not
-enough to actually navigate the shell namespace.
+fall through to the profile root. GAP: `SHGetKnownFolderPath` resolves
+every known folder to `X:\` with `S_OK`. This paragraph is PE64 only:
+on PE32 `CommandLineToArgvW` returns a fixed argv (`a.exe`) and
+`SHGetFolderPathA` is STUB. `SHGetDesktopFolder` — GAP: returns a
+singleton IShellFolder whose `EnumObjects` returns `S_OK` with a NULL
+enumerator, so a caller that then calls it crashes; most other methods
+return `E_FAIL`.
 `ShellExecuteW`, `ShellExecuteExW`, `SHFileOperationW` — STUB.
 `ShellAboutW` / `ShellAboutA` — REAL (GUI): creates a real
 compositor-backed "About DuetOS" window via `SYS_WIN_CREATE` +
@@ -2728,8 +2756,10 @@ return real per-instance COM objects with `IUnknown` +
 `IModalWindow` + `IFileDialog` + `IFileOpenDialog` (or
 `IFileSaveDialog`) vtables. Per-method status:
 
-- `IModalWindow::Show` — REAL: returns `S_FALSE` so the caller's
-  "user cancelled" branch runs without a real picker UI.
+- `IModalWindow::Show` — STUB: returns `S_FALSE`, which `SUCCEEDED()`
+  accepts, so callers go on to use an empty result. Windows returns
+  `0x800704C7` (`HRESULT_FROM_WIN32(ERROR_CANCELLED)`) on cancel. Real
+  dialogs are planned.
 - `IFileDialog::SetOptions` / `SetTitle` / `SetFileName` /
   `SetFileTypes` / `SetFileTypeIndex` / `SetDefaultExtension` /
   `SetOkButtonLabel` / `SetFileNameLabel` / `SetDefaultFolder` /
@@ -2745,6 +2775,9 @@ return real per-instance COM objects with `IUnknown` +
 - `IFileSaveDialog::SetSaveAsItem` / `SetProperties` /
   `SetCollectedProperties` / `ApplyProperties` — REAL (silent
   S_OK); `GetProperties` — GAP (E_FAIL).
+- GAP: `IFileSaveDialog::SetSaveAsItem` and `SetProperties` write NULL
+  through their input pointer. `SetSaveAsItem(item)` clears the item's
+  vtable pointer, and the next `Release` crashes.
 
 A real picker UI requires the compositor's modal-input mode
 landing — see [`Compositor`](../subsystems/Compositor.md)
@@ -2776,42 +2809,45 @@ landing — see [`Compositor`](../subsystems/Compositor.md)
 | `StringFromCLSID` | REAL | `kOffPinHresultSOk` |
 <!-- AUTO:thunks-by-dll END -->
 
-### version.dll  (~290 LOC, ~16 exports)
+### version.dll
 
 `GetFileVersionInfoSizeW`, `GetFileVersionInfoW`, `VerQueryValueW`
-— REAL: parse the PE's VS_VERSION_INFO resource.
+— STUB: the file is never opened; every path gets the same built-in
+version, without StringFileInfo on 64-bit.
 `VerLanguageNameW`, `VerFindFileW`, `VerInstallFileW` — STUB.
 
-### setupapi.dll  (~470 LOC, ~50 exports)
+### setupapi.dll
 
 INF / device-installation API. `SetupOpenInfFileW`,
-`SetupFindFirstLineA`, `SetupGetLineByIndexA` — REAL for
-INI-style INFs. `SetupDi*` (device-info-set families) — STUB.
+`SetupFindFirstLineA`, `SetupGetLineByIndexA` — STUB: they fail
+without parsing anything. `SetupDi*` (device-info-set families) — STUB.
 `CM_*` (configuration manager) — STUB.
 
-### userenv.dll  (~300 LOC, ~30 exports)
+### userenv.dll
 
 `GetUserProfileDirectoryW`, `GetAllUsersProfileDirectoryW`,
-`CreateEnvironmentBlock`, `DestroyEnvironmentBlock` — REAL
-(thin wrappers over kernel32 env strings).
+`CreateEnvironmentBlock`, `DestroyEnvironmentBlock` — GAP: fixed
+built-in values, independent of the process environment.
 `LoadUserProfileW`, `RefreshPolicy`, `GetGPOListW` — STUB.
 
-### wtsapi32.dll  (~390 LOC, ~25 exports)
+### wtsapi32.dll
 
 Terminal Services facade. `WTSGetActiveConsoleSessionId` — REAL
 (returns 1). `WTSQuerySessionInformationA/W` — GAP (returns
 canned values for username / domain / station). The rest STUB.
 
-### psapi.dll  (~440 LOC, ~50 exports)
+### psapi.dll
 
-> **Status:** process / module enumeration REAL — backed by
-> the kernel's process table. Performance information is backed
-> by scheduler + frame-allocator counters. Working-set mutation/delta
-> queries are success-no-op facades.
+> **Status:** process / module enumeration is STUB. Performance
+> information is backed by scheduler + frame-allocator counters.
+> Working-set mutation/delta queries are success-no-op facades.
 
 `EnumProcesses`, `EnumProcessModules`, `GetModuleBaseNameW`,
 `GetModuleFileNameExW`, `GetProcessImageFileNameW`,
-`GetProcessMemoryInfo`, `QueryFullProcessImageNameW` — REAL.
+`GetProcessMemoryInfo` — STUB: `EnumProcesses` returns one placeholder
+PID (1); module and name queries describe only the caller's EXE; memory
+counters are not real.
+`QueryFullProcessImageNameW` — REAL.
 `GetPerformanceInfo` — GAP (frame totals/free/peak plus process
 + thread counts are kernel-backed; cache, kernel-pool subtotal, and
 global handle totals remain zero until those ledgers exist).
@@ -2823,7 +2859,7 @@ exports per-process residency telemetry).
 
 ## 4. Networking
 
-### ws2_32.dll  (~660 LOC, ~50 exports)
+### ws2_32.dll
 
 > **Status:** synchronous BSD-socket subset is REAL; the
 > event/message async tier (`WSAEventSelect` family +
@@ -2888,7 +2924,7 @@ exports per-process residency telemetry).
 | `WSAWaitForMultipleEvents` | REAL | `kOffPinReturn0` |
 <!-- AUTO:thunks-by-dll END -->
 
-### iphlpapi.dll  (~640 LOC, ~60 exports)
+### iphlpapi.dll
 
 > **Status:** read-side adapter / TCP / UDP enumeration REAL.
 > ICMP echo REAL via SYS_NET_PING. Modify-side (route / IP
@@ -2904,7 +2940,7 @@ exports per-process residency telemetry).
 `NotifyAddrChange`, `NotifyRouteChange`,
 `SetIpInterfaceEntry` — STUB.
 
-### wininet.dll  (~1700 LOC, ~50 exports)
+### wininet.dll
 
 > **Status:** plaintext HTTP/1.1 GET works end-to-end (browser_pe +
 > mini_browser PEs use it via WinInet and raw WinSock respectively).
@@ -2957,7 +2993,7 @@ HttpOnly / SameSite attributes are dropped — Set just stashes
 the triple. Cleared at process exit (no on-disk
 persistence).
 
-### winhttp.dll  (~690 LOC, ~35 exports)
+### winhttp.dll
 
 > **Status:** session / connect / open-request / send-request
 > / read-data REAL over plaintext HTTP. WebSocket / async I/O STUB.
@@ -2977,7 +3013,7 @@ no synthesized response. Header lengths are honoured; a resend keeps
 `WinHttpWebSocket*`, `WinHttpSetStatusCallback`,
 `WinHttpQueryAuthSchemes`, `WinHttpSetCredentials` — STUB.
 
-### crypt32.dll  (~1 330 LOC, ~50 exports)
+### crypt32.dll
 
 > **Status:** crypto helpers are real; everything certificate-shaped fails
 > closed. `CryptGenRandom` draws from the kernel CSPRNG
@@ -3015,7 +3051,7 @@ Benign success (nothing of that kind can exist): `CertCloseStore`,
 `CertDeleteCertificateFromStore`, `CryptMsgClose`, `CryptAcquireContextA/W`
 (sentinel handle), `CryptReleaseContext`.
 
-### secur32.dll  (~380 LOC, ~30 exports)
+### secur32.dll
 
 SSPI facade. `AcquireCredentialsHandleA/W`,
 `InitializeSecurityContextA/W`, `EncryptMessage`, `DecryptMessage`
@@ -3034,7 +3070,7 @@ NULL buffer with a nonzero length. It tries RDRAND when available, then fills
 any remaining bytes with `SYS_RANDOM_BYTES` in chunks of at most 1 MiB. A
 short syscall result fails the request.
 
-### bcrypt.dll  (~870 LOC, ~10 exports)
+### bcrypt.dll
 
 > **Status:** REAL for the algorithm set most callers want.
 > Backed by the in-tree SHA-256 / SHA-384 / SHA-512 / SHA-1 / MD5 /
@@ -3102,7 +3138,7 @@ import / sign / verify, key derivation (`BCryptDeriveKeyPBKDF2` etc.).
 
 ## 6. Multimedia
 
-### winmm.dll  (~250 LOC, ~10 exports)
+### winmm.dll
 
 `timeGetTime`, `timeBeginPeriod`, `timeEndPeriod`,
 `timeGetDevCaps` — REAL.
@@ -3137,7 +3173,7 @@ Covered under DirectX peripheral DLLs in §7.
 > See [`wiki/subsystems/DirectX.md`](../subsystems/DirectX.md)
 > for the live narrative.
 
-### d3d9.dll  (~980 LOC) — `Direct3DCreate9{,Ex}`,
+### d3d9.dll — `Direct3DCreate9{,Ex}`,
                                   `DuetOS_D3D9_PeekBackBuffer`
 
 **IDirect3D9** vtable slots — REAL: 0..2 IUnknown, 4
@@ -3178,7 +3214,7 @@ pixel shaders 106..114, queries 118).
 | `Direct3DCreate9Ex` | REAL | `kOffPinHresultSOk` |
 <!-- AUTO:thunks-by-dll END -->
 
-### d3d11.dll  (~1 855 LOC) — `D3D11CreateDevice`, `D3D11CreateDeviceAndSwapChain`
+### d3d11.dll — `D3D11CreateDevice`, `D3D11CreateDeviceAndSwapChain`
 
 **ID3D11Device** vtable slots — REAL: 0..2 IUnknown, 3
 CreateBuffer, 5 CreateTexture2D, 9 CreateRenderTargetView,
@@ -3235,7 +3271,7 @@ ClearUnorderedAccessView*, ClearState, ResolveSubresource).
 | `D3D11CreateDeviceAndSwapChain` | REAL | `kOffPinD3d11NoDevice` |
 <!-- AUTO:thunks-by-dll END -->
 
-### d3d12.dll  (~1 904 LOC) — `D3D12CreateDevice`, `D3D12GetDebugInterface`, `D3D12SerializeRootSignature`
+### d3d12.dll — `D3D12CreateDevice`, `D3D12GetDebugInterface`, `D3D12SerializeRootSignature`
 
 **ID3D12Device** (canonical d3d12.h order) — REAL: 0..2
 IUnknown, 7 GetNodeCount, 8 CreateCommandQueue, 9
@@ -3318,7 +3354,7 @@ handles; QueryInterface + Release work; methods are STUB.
 | `D3D12SerializeRootSignature` | REAL | `kOffPinD3d12NoDevice` |
 <!-- AUTO:thunks-by-dll END -->
 
-### dxgi.dll  (~795 LOC) — `CreateDXGIFactory{,1,2}`, `DXGIGetDebugInterface{,1}`, `DXGIDeclareAdapterRemovalSupport`
+### dxgi.dll — `CreateDXGIFactory{,1,2}`, `DXGIGetDebugInterface{,1}`, `DXGIDeclareAdapterRemovalSupport`
 
 **IDXGIFactory / IDXGIFactory1 / IDXGIFactory2** — REAL:
 IUnknown, EnumAdapters, EnumAdapters1, CreateSwapChain,
@@ -3367,7 +3403,7 @@ GetFrameStatistics, GetLastPresentCount.
 | `CreateDXGIFactory2` | REAL | `kOffPinDxgiNoFactory` |
 <!-- AUTO:thunks-by-dll END -->
 
-### d2d1.dll  (~620 LOC) — `D2D1CreateFactory`
+### d2d1.dll — `D2D1CreateFactory`
 
 **ID2D1Factory** — REAL: CreateHwndRenderTarget. STUB:
 ReloadSystemMetrics, GetDesktopDpi, the rectangle / rounded-
@@ -3388,7 +3424,7 @@ bitmap method, layers. Host test: `test_w3eg4_d2d1_slots`.
 shape. Brush colour mutate / opacity / transform are STUB
 (callers re-create the brush).
 
-### dwrite.dll  (~330 LOC) — `DWriteCreateFactory`
+### dwrite.dll — `DWriteCreateFactory`
 
 **IDWriteFactory** — REAL: CreateTextFormat, CreateTextLayout
 (returns object; doesn't actually shape glyphs). STUB:
@@ -3410,7 +3446,7 @@ inside-bounds flag, and a populated DWRITE\_HIT\_TEST\_METRICS).
 STUB: GetClusterMetrics, HitTestTextPosition,
 HitTestTextRange, every range-property setter.
 
-### dinput8.dll  (~790 LOC) — `DirectInput8Create`
+### dinput8.dll — `DirectInput8Create`
 
 **IDirectInput8W/A** (11 slots, dinput.h order) — REAL: `CreateDevice`
 (keyboard / mouse / 4-slot gamepad GUIDs via `GUID_SysKeyboard`,
@@ -3447,7 +3483,7 @@ so a caller that blocks on it without a timeout hangs. STUB (`DIERR_UNSUPPORTED`
 `RunControlPanel`, `Escape`, `SendDeviceData`, `EnumEffectsInFile`,
 `WriteEffectToFile`, `BuildActionMap`, `SetActionMap`, `GetImageInfo`.
 
-### xinput1_4.dll  (~127 LOC) — `XInputGetState`, `XInputSetState`, `XInputGetCapabilities`, `XInputGetBatteryInformation`, `XInputGetKeystroke`, `XInputEnable`
+### xinput1_4.dll — `XInputGetState`, `XInputSetState`, `XInputGetCapabilities`, `XInputGetBatteryInformation`, `XInputGetKeystroke`, `XInputEnable`
 
 **Bound to real hardware since 2026-08-05.** Every export issues
 `SYS_GAMEPAD_STATE` (230) with a slot index (0..3) and receives a
@@ -3503,7 +3539,7 @@ and `VK_PAD_*` keystroke queue are host-tested by
 PE fixture exercises the DLL in the ring-3 battery, where the codes
 it checks are the real connection state.
 
-### xaudio2_8.dll  (~315 LOC) — `XAudio2Create`, `CreateAudioReverb`, `CreateAudioVolumeMeter`
+### xaudio2_8.dll — `XAudio2Create`, `CreateAudioReverb`, `CreateAudioVolumeMeter`
 
 **IXAudio2** vtable — REAL: CreateMasteringVoice,
 CreateSourceVoice, StartEngine, StopEngine, RegisterForCallbacks /
@@ -3542,21 +3578,21 @@ inside `OnLoopEnd`). `Stop` pauses the voice without clearing a pending
 `FlushSourceBuffers` drops queued buffers and clears a pending `ExitLoop` when
 no buffer remains active. Host test: `test_w3eg4_xaudio2`.
 
-### dsound.dll  (~370 LOC) — `DirectSoundCreate{,8}`, `DirectSoundEnumerateA/W`, `GetDeviceID`
+### dsound.dll — `DirectSoundCreate{,8}`, `DirectSoundEnumerateA/W`, `GetDeviceID`
 
 **IDirectSound8** vtable — REAL: SetCooperativeLevel,
 CreateSoundBuffer. **IDirectSoundBuffer** — REAL: Lock, Unlock,
 Play, Stop, GetCurrentPosition. STUB: audio actually plays
 (same gating as XAudio2).
 
-### ddraw.dll  (~380 LOC) — `DirectDrawCreate{,Ex}`, `DirectDrawEnumerateA/W`
+### ddraw.dll — `DirectDrawCreate{,Ex}`, `DirectDrawEnumerateA/W`
 
 **IDirectDraw7** vtable — REAL: SetCooperativeLevel,
 SetDisplayMode (recorded but ignored), CreateSurface.
 **IDirectDrawSurface7** — REAL: Lock, Unlock, Blt (COLORFILL).
 STUB: hardware overlay, video memory paging, palette.
 
-### d3dcompiler.dll  (~1 771 LOC) — `D3DCompile`, `D3DCompile2`, `D3DCreateBlob`, `D3DReflect`, `D3DDisassemble`
+### d3dcompiler.dll — `D3DCompile`, `D3DCompile2`, `D3DCreateBlob`, `D3DReflect`, `D3DDisassemble`
 
 **Shipped and preloaded.** Front-ends a real in-process HLSL
 compiler. REAL: a recursive-descent lexer/parser over a small HLSL
@@ -3576,7 +3612,7 @@ sampler grammar, control flow, intrinsic library, optimisation.
 [`wiki/subsystems/DirectX.md`](../subsystems/DirectX.md) for the
 HLSL-subset narrative.
 
-### vulkan-1.dll  (~1 043 LOC) — `vkGetInstanceProcAddr`, `vkCreateInstance`, `vkEnumeratePhysicalDevices`, …
+### vulkan-1.dll — `vkGetInstanceProcAddr`, `vkCreateInstance`, `vkEnumeratePhysicalDevices`, …
 
 **Shipped and preloaded.** Thin thunks over `SYS_VK_CALL`
 (syscall 211) into the in-kernel Vulkan ICD
@@ -3598,7 +3634,7 @@ cleanly — many apps then fall back to D3D11.
 
 ## 8. COM / automation
 
-### ole32.dll  (~650 LOC, ~31 exports)
+### ole32.dll
 
 > **Status:** lightweight local COM runtime. `CoInitializeEx` /
 > `CoUninitialize` track per-thread apartment mode and init depth;
@@ -3635,7 +3671,7 @@ persistent COM, classic OLE embedding, and a functional IFileDialog /
 native picker method surface behind the FileOpenDialog/FileSaveDialog
 registrations.
 
-### oleaut32.dll  (~190 LOC, ~10 exports)
+### oleaut32.dll
 
 The export list in `kernel/CMakeLists.txt` fixes these import ordinals.
 
