@@ -11664,3 +11664,14 @@ host_kernel_function(hung_task_watch diag/heartbeat.cpp "[[noreturn]] void HungT
 add_host_test(domain_dump_replay)
 target_sources(test_domain_dump_replay PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/domain_dump.cpp")
 target_include_directories(test_domain_dump_replay PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+
+# d-security: the elevation broker's prompt against the login gate and against
+# a requester that is killed or never answered. The whole request part of
+# broker.cpp, verbatim, against a scripted keyboard and scheduler wait.
+add_host_test(broker_prompt_gate)
+target_compile_definitions(test_broker_prompt_gate PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_broker_prompt_gate PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_broker_prompt_gate PRIVATE Threads::Threads)
+fuvm_extract_span(broker_prompt_gate security/broker.cpp "BrokerPromptHook g_prompt_hook = nullptr;" "return LocalAdminResult::BadPassword;\n}" bpg_broker_requests)
