@@ -12061,3 +12061,21 @@ target_compile_definitions(test_pe32_cxx_frame PRIVATE DUETOS_HOST_TEST=1)
 
 # fx-dll-base: the shared DLL base picker (kernel/loader/dll_base_picker.h).
 add_host_test(dll_base_picker)
+
+# s-draw-scope: a program draws only into its own windows and reads no others.
+# A window DC raster op combines with the window's own display list.
+add_host_test(gdi_window_dc_rop2_scope)
+target_compile_definitions(test_gdi_window_dc_rop2_scope PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_gdi_window_dc_rop2_scope PRIVATE -Wno-unused-function -Wno-unused-const-variable)
+endif()
+fuvm_extract_span(gdi_window_dc_rop2_scope drivers/video/widget.cpp "struct RegisteredWindow\n{" "constinit RegisteredWindow g_windows[kMaxWindows] = {};" rop2_scope_window_struct)
+fuvm_extract_span(gdi_window_dc_rop2_scope drivers/video/widget.cpp "struct GdiShapeRec\n{" "// High-water mark over g_windows." rop2_scope_replay)
+fuvm_extract_span(gdi_window_dc_rop2_scope drivers/video/widget.cpp "/// Reserve `bytes` of payload pool" "void WindowClearDisplayList(WindowHandle h)" rop2_scope_record)
+host_kernel_function(gdi_window_dc_rop2_scope drivers/video/widget.cpp "void WindowClearDisplayList" rop2_scope_clear_list)
+host_kernel_function(gdi_window_dc_rop2_scope drivers/video/widget.cpp "bool WindowGetClientRect" rop2_scope_client_rect)
+host_kernel_function_optional(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "bool ClipRectToClient" rop2_scope_clip)
+host_kernel_function(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "void GdiPaintRectOnBitmapRop" rop2_scope_bitmap_rect)
+host_kernel_function(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "void PaintFilledEllipseOnBitmapRop" rop2_scope_bitmap_fill_ellipse)
+host_kernel_function(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "void PaintEllipseOutlineOnBitmapRop" rop2_scope_bitmap_ellipse)
+host_kernel_function(gdi_window_dc_rop2_scope subsystems/win32/gdi_objects.cpp "bool PaintWindowDcWithRop2" rop2_scope_paint)
