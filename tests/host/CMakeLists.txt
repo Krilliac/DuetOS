@@ -12546,6 +12546,18 @@ target_sources(
 )
 host_kernel_function(pci_rescan_gate drivers/pci/pci.cpp "void LoadRootBuses" pcirg_load_root_buses)
 
+# Firmware AML that leads the evaluator back into itself: one test per way in.
+add_host_test(aml_eval_recursion)
+target_compile_definitions(test_aml_eval_recursion PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_aml_eval_recursion PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp")
+target_link_libraries(test_aml_eval_recursion PRIVATE Threads::Threads)
+set_tests_properties(aml_eval_recursion PROPERTIES TIMEOUT 120)
+foreach(_aml_case name_self name_pair package_self method_self name_method alias_self region_self name_chain
+        method_chain fan_out nested_loops deepest)
+    add_test(NAME aml_eval_recursion_${_aml_case} COMMAND test_aml_eval_recursion ${_aml_case})
+    set_tests_properties(aml_eval_recursion_${_aml_case} PROPERTIES TIMEOUT 60)
+endforeach()
+
 # c-dma-alias (review SV-2): the namespace counts as ready when its tables have
 # been walked, not when the walk starts.
 add_host_test(aml_namespace_ready)
