@@ -11809,3 +11809,6 @@ if(NOT MSVC)
     target_compile_options(test_shadow_no_gap PRIVATE
         -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
 endif()
+
+# g-native-small: SetEntriesInAcl carries object and callback ACEs over whole.
+add_host_test(acl_set_entries)
