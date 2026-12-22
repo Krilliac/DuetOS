@@ -221,6 +221,9 @@ struct Socket
 /// pool full / OOM.
 i32 SocketAlloc(u16 domain, u16 type);
 
+/// SocketAlloc on behalf of process `owner` (0 = the kernel).
+i32 SocketAllocForOwner(u16 domain, u16 type, u64 owner);
+
 /// Increment refs (dup / fork-inherit). Idempotent on bad idx.
 void SocketRetain(u32 idx);
 

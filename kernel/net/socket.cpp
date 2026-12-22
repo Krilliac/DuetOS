@@ -1032,6 +1032,12 @@ i32 SocketAlloc(u16 domain, u16 type)
     return static_cast<i32>(slot);
 }
 
+i32 SocketAllocForOwner(u16 domain, u16 type, u64 owner)
+{
+    (void)owner;
+    return SocketAlloc(domain, type);
+}
+
 void SocketRetain(u32 idx)
 {
     if (idx >= kSocketPoolCap)

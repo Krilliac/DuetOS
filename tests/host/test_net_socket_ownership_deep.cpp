@@ -11,6 +11,7 @@
 //   D-S7  a DNS answer is readable only through the receipt (transaction +
 //         owner) of the query it answers; a superseded query is told so.
 
+#include "mm/kheap.h"
 #include "net/socket.h"
 #include "net/stack.h"
 
@@ -192,6 +193,106 @@ void TestGenerationTagsNeverAliasRecycledSlot()
     SocketRelease(static_cast<u32>(a));
 }
 
+// -------------------------------------------------------------- Quota ---
+
+u64 g_inflight_pid = 0;
+i32 g_inflight_nested = -1;
+
+void AllocWhileInFlight()
+{
+    mm::g_host_kmalloc_hook = nullptr; // one shot
+    g_inflight_nested = SocketAllocForOwner(kSocketDomainInet, kSocketTypeStream, g_inflight_pid);
+}
+
+// Allocate stream sockets for `owner` until refused; returns how many.
+u32 FillFor(u64 owner, std::array<i32, kSocketPoolCap>& out)
+{
+    u32 n = 0;
+    while (n < kSocketPoolCap)
+    {
+        const i32 idx = SocketAllocForOwner(kSocketDomainInet, kSocketTypeStream, owner);
+        if (idx < 0)
+            break;
+        out[n++] = idx;
+    }
+    return n;
+}
+
+void ReleaseAll(const std::array<i32, kSocketPoolCap>& held, u32 n)
+{
+    for (u32 i = 0; i < n; ++i)
+        SocketRelease(static_cast<u32>(held[i]));
+}
+
+// One process may not take the whole pool.
+void TestOneProcessCannotExhaustThePool()
+{
+    std::array<i32, kSocketPoolCap> hog{};
+    const u32 hogged = FillFor(kPidA, hog);
+    CHECK(hogged > 0);
+    CHECK(hogged < kSocketPoolCap);
+    const i32 other = SocketAllocForOwner(kSocketDomainInet, kSocketTypeStream, kPidB);
+    CHECK(other >= 0);
+    const i32 kernel = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    CHECK(kernel >= 0);
+    if (other >= 0)
+        SocketRelease(static_cast<u32>(other));
+    if (kernel >= 0)
+        SocketRelease(static_cast<u32>(kernel));
+
+    // Releasing one of its own lets it allocate again.
+    if (hogged > 0)
+    {
+        SocketRelease(static_cast<u32>(hog[0]));
+        hog[0] = SocketAllocForOwner(kSocketDomainInet, kSocketTypeStream, kPidA);
+        CHECK(hog[0] >= 0);
+    }
+    ReleaseAll(hog, hogged);
+}
+
+// Several processes together still leave the kernel a reserve.
+void TestKernelReserveSurvivesSeveralProcesses()
+{
+    std::array<i32, kSocketPoolCap> first{};
+    std::array<i32, kSocketPoolCap> second{};
+    std::array<i32, kSocketPoolCap> third{};
+    const u32 n1 = FillFor(kPidA, first);
+    const u32 n2 = FillFor(kPidB, second);
+    const u32 n3 = FillFor(3003, third);
+    CHECK(n1 + n2 + n3 < kSocketPoolCap);
+    const i32 kernel = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    CHECK(kernel >= 0);
+    if (kernel >= 0)
+        SocketRelease(static_cast<u32>(kernel));
+    ReleaseAll(first, n1);
+    ReleaseAll(second, n2);
+    ReleaseAll(third, n3);
+}
+
+// A datagram socket still being built (its RX ring allocation is running
+// outside the lock) already counts against its process.
+void TestInFlightDatagramIsCounted()
+{
+    std::array<i32, kSocketPoolCap> hog{};
+    const u32 cap = FillFor(kPidA, hog);
+    CHECK(cap > 1);
+    if (cap <= 1)
+        return;
+    SocketRelease(static_cast<u32>(hog[cap - 1])); // exactly one left
+    g_inflight_pid = kPidA;
+    g_inflight_nested = -1;
+    mm::g_host_kmalloc_hook = AllocWhileInFlight;
+    const i32 dgram = SocketAllocForOwner(kSocketDomainInet, kSocketTypeDgram, kPidA);
+    mm::g_host_kmalloc_hook = nullptr;
+    CHECK(dgram >= 0);
+    CHECK(g_inflight_nested < 0);
+    if (g_inflight_nested >= 0)
+        SocketRelease(static_cast<u32>(g_inflight_nested));
+    if (dgram >= 0)
+        SocketRelease(static_cast<u32>(dgram));
+    ReleaseAll(hog, cap - 1);
+}
+
 // ---------------------------------------------------------------- DNS ---
 
 struct OutboundDatagram
@@ -359,6 +460,9 @@ int main()
     TestRepeatedCloseCannotStealReference();
     TestInheritedSocketSurvivesOwnerExit();
     TestGenerationTagsNeverAliasRecycledSlot();
+    TestOneProcessCannotExhaustThePool();
+    TestKernelReserveSurvivesSeveralProcesses();
+    TestInFlightDatagramIsCounted();
     TestDnsReceiptIsolation();
     if (g_failures != 0)
     {
