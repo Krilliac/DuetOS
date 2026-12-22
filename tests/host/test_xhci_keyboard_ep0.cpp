@@ -476,8 +476,8 @@ void RingDoorbell(Runtime&, u32 db_index, u32 target, u32)
         for (const HidEndpoint& ep : g_devices[0].hid_eps)
         {
             if (ep.ep_xhci_idx == target)
-                g_primed.push_back({__atomic_load_n(&ep.ready, __ATOMIC_ACQUIRE), ep.is_mouse, ep.is_gamepad,
-                                    ep.gamepad_slot});
+                g_primed.push_back(
+                    {__atomic_load_n(&ep.ready, __ATOMIC_ACQUIRE), ep.is_mouse, ep.is_gamepad, ep.gamepad_slot});
         }
     }
 }

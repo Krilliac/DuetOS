@@ -615,7 +615,8 @@ inline u32 ChainRunLength(const Volume& v, u32 cluster, u64 limit)
 {
     u32 n = 1;
     u32 next = 0;
-    while (n < limit && n < kMaxRunClusters && ReadFatLink(v, cluster + n - 1u, &next) == FatLink::Next && next == cluster + n)
+    while (n < limit && n < kMaxRunClusters && ReadFatLink(v, cluster + n - 1u, &next) == FatLink::Next &&
+           next == cluster + n)
         ++n;
     return n;
 }
