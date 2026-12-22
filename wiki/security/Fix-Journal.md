@@ -34,7 +34,7 @@ Source: `kernel/diag/fix_journal.h` — the on-disk record format. These values 
 | 1 | `StubMarker` | `// STUB:` site reached; behaviour known incomplete |
 | 2 | `GapMarker` | `// GAP:` site reached; happy path ok, edge missing |
 | 3 | `UnknownSyscall` | syscall.cpp default arm fired with no GapFill match |
-| 4 | `UnmappedThunk` | Win32ThunksLookupCatchAll hit (kOffMissLogger) |
+| 4 | `UnmappedThunk` | Win32ThunksLookupMiss hit (`kOffMissLogger`, `kOffMissLoggerStatus`) |
 | 5 | `SoftFaultRecov` | RetryWithBackoff success after >=1 retry, page-fault |
 | 6 | `LoaderReject` | PE/ELF loader rejected an image |
 | 7 | `CapDenial` | SyscallGate cap-set check denied a syscall. |

@@ -19111,3 +19111,19 @@ Rejected:
 - W1C of EventOverflow in the drain (the old code): the unit stays stopped and
   nothing records that it needs a restart.
 - Forcing EventLogEn=0 while EventLogRun=1: the spec gives no such step.
+
+## 2026-12-21 - An unresolved crypto import reports failure, not 0
+
+A PE32+ function import that nothing resolves is bound to a miss stub that
+returns 0. For NTSTATUS, SECURITY_STATUS and `WinVerifyTrust` 0 is success, so
+a signature check that never ran passed. Every function of `bcrypt.dll` and
+`ncrypt.dll`, and `WinVerifyTrust` / `WinVerifyTrustEx`, now get a second stub
+that logs the same line and returns `STATUS_NOT_SUPPORTED`.
+
+Rejected:
+- Failing the load: programs that import one of these and never call it, or
+  handle the error, would stop starting.
+- A failure status for every unresolved import: BOOL and pointer functions
+  would then read it as TRUE or use it as a pointer.
+- A list of function names per DLL: the next unlisted name would be success
+  again. Only wintrust.dll needs names, because its helpers return pointers.

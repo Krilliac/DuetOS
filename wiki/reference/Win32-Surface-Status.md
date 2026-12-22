@@ -3744,6 +3744,11 @@ above and are deliberately absent from this list.
 - **cabinet.dll** — CAB compression.
 - **cryptui.dll**, **wintrust.dll** — Authenticode UI / cert
   trust verification (without wintrust, no signed-PE check).
+  A PE32+ program that imports `WinVerifyTrust` or
+  `WinVerifyTrustEx` still loads; the call returns
+  `STATUS_NOT_SUPPORTED`, so nothing is ever reported as trusted.
+- **ncrypt.dll** — CNG key storage. Every import returns
+  `STATUS_NOT_SUPPORTED`, never 0, which means success there.
 - **mscoree.dll** — .NET Framework runtime entry. Without it
   no managed (CLR) executables run.
 - **clr.dll**, **mscorlib.dll**, **System.dll** — .NET BCL

@@ -58,7 +58,7 @@ enum class FixDetector : u8
     StubMarker = 1,         // `// STUB:` site reached; behaviour known incomplete
     GapMarker = 2,          // `// GAP:` site reached; happy path ok, edge missing
     UnknownSyscall = 3,     // syscall.cpp default arm fired with no GapFill match
-    UnmappedThunk = 4,      // Win32ThunksLookupCatchAll hit (kOffMissLogger)
+    UnmappedThunk = 4,      // Win32ThunksLookupMiss hit (kOffMissLogger*)
     SoftFaultRecov = 5,     // RetryWithBackoff success after >=1 retry, page-fault
                             // fixup recovered, OOM-after-evict succeeded, etc.
     LoaderReject = 6,       // PE/ELF loader rejected an image

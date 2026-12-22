@@ -97,7 +97,8 @@ constexpr u32 kOffGetTickCount = 0x213;                      // 12 bytes (shared
 constexpr u32 kOffHeapSize = 0x21F;                          // 11 bytes
 constexpr u32 kOffHeapRealloc = 0x22A;                       // 16 bytes
 constexpr u32 kOffRealloc = 0x23A;                           // 16 bytes
-constexpr u32 kOffMissLogger = 0x24A;                        // 41 bytes
+constexpr u32 kOffMissLogger = 0x24A;                        // 19 bytes
+constexpr u32 kOffMissLoggerStatus = 0x25D;                  // 22 bytes (same report, returns a failure status)
 constexpr u32 kOffPArgc = 0x273;                             // 6 bytes
 constexpr u32 kOffPArgv = 0x279;                             // 6 bytes
 constexpr u32 kOffPCommode = 0x27F;                          // 6 bytes
@@ -781,6 +782,20 @@ bool AsciiEqual(const char* a, const char* b)
     return *a == 0 && *b == 0;
 }
 
+// Does a caller of this import read a returned 0 as "it worked"? Every
+// function of bcrypt.dll (NTSTATUS) and ncrypt.dll (SECURITY_STATUS) is such
+// a function. Of wintrust.dll only the two verdict calls are: its helpers
+// return pointers and BOOLs, where a status code would be used as a pointer.
+// The ".dll" is optional in an import name, as on Windows.
+bool ZeroMeansSuccess(const char* dll, const char* func)
+{
+    if (AsciiCaseEqual(dll, "bcrypt.dll") || AsciiCaseEqual(dll, "ncrypt.dll") || AsciiCaseEqual(dll, "bcrypt") ||
+        AsciiCaseEqual(dll, "ncrypt"))
+        return true;
+    return (AsciiCaseEqual(dll, "wintrust.dll") || AsciiCaseEqual(dll, "wintrust")) &&
+           (AsciiEqual(func, "WinVerifyTrust") || AsciiEqual(func, "WinVerifyTrustEx"));
+}
+
 #if defined(DUETOS_WIN32_THUNKS_VALIDATE_LINEAR)
 bool Win32ThunksLookupLinear(const char* dll, const char* func, u64* out_va, bool* out_is_noop)
 {
@@ -919,9 +934,14 @@ bool Win32ThunksLookupCatchAll(u64* out_va)
     return true;
 }
 
-bool Win32ThunksLookupMiss(const char* /*dll*/, const char* /*func*/, u64* out_va)
+bool Win32ThunksLookupMiss(const char* dll, const char* func, u64* out_va)
 {
-    return Win32ThunksLookupCatchAll(out_va);
+    if (out_va == nullptr)
+        return false;
+    if (!ZeroMeansSuccess(dll, func))
+        return Win32ThunksLookupCatchAll(out_va);
+    *out_va = kWin32ThunksVa + kOffMissLoggerStatus;
+    return true;
 }
 
 bool Win32ThunksLookupDataCatchAll(u64* out_va)
