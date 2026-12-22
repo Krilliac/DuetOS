@@ -69,13 +69,13 @@ void PaintColours(NotifyKind kind, const ThemeColours& th)
 double ToastContrast(NotifyKind kind, u32 accent, u32 banner_fg)
 {
     PaintColours(kind, ThemeColours{accent, 0x00808080u, banner_fg});
-    const auto channel = [](u32 c) {
+    const auto channel = [](u32 c)
+    {
         const double v = static_cast<double>(c & 0xFFu) / 255.0;
         return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
     };
-    const auto luminance = [&](u32 rgb) {
-        return 0.2126 * channel(rgb >> 16) + 0.7152 * channel(rgb >> 8) + 0.0722 * channel(rgb);
-    };
+    const auto luminance = [&](u32 rgb)
+    { return 0.2126 * channel(rgb >> 16) + 0.7152 * channel(rgb >> 8) + 0.0722 * channel(rgb); };
     const double a = luminance(g_bound_panel);
     const double b = luminance(g_bound_ink);
     return (a > b ? a + 0.05 : b + 0.05) / (a > b ? b + 0.05 : a + 0.05);
