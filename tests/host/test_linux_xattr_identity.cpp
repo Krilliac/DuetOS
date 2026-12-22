@@ -56,6 +56,7 @@ std::map<u32, Volume> g_volumes;
 std::map<std::pair<u32, u32>, u64> g_generations;
 core::Process::LinuxFd g_fd{}; // descriptor 3
 u32 g_attrib_events = 0;
+u32 g_block_gen = 1; // generation of the disk every volume is mounted on
 int g_locked = 0;
 bool g_unlink_f_on_lock = false; // another program deletes /f in between
 
@@ -87,6 +88,7 @@ void Reset()
     g_fd = {};
     g_caps = true;
     g_attrib_events = 0;
+    g_block_gen = 1;
     g_current = &g_procs[0];
     for (const u32 volume : {5u, 7u, 8u})
         Add(volume, "/", duet::kKindDir);
@@ -282,7 +284,7 @@ bool VfsMapPathForProcess(const core::Process* p, const char* path, u64, VfsBack
     {
         out->backend = VfsBackend::DuetFs;
         out->handle = volume;
-        out->expected_block_generation = 1;
+        out->expected_block_generation = g_block_gen;
         out->read_only = g_volumes[volume].read_only;
     }
     else
@@ -300,7 +302,7 @@ namespace duetos::fs::duetfs
 Device DeviceForMountHandleForGeneration(u32 handle, u32 generation)
 {
     Device dev{};
-    if (generation != 1)
+    if (generation != g_block_gen)
         return dev;
     dev.cookie = reinterpret_cast<void*>(static_cast<usize>(handle));
     dev.read = [](void*, u32, u8*) -> i32 { return 0; };
@@ -479,6 +481,34 @@ void TestANewFileStartsClean()
     EXPECT_EQ(li::DoFgetxattr(4, U("user.a"), U(buf), 8), -9);
 }
 
+// The disk under the path was replaced: same block handle, same path, same node
+// id and a node generation that never moved. Only the block generation differs.
+void TestAReplacedDiskIsNotReached()
+{
+    Reset();
+    const u32 id = Add(5, "/f");
+    g_fd.state = 2;
+    g_fd.vfs_backing = core::Process::kLinuxFdBackingDuetFs;
+    g_fd.vfs_volume = 5;
+    g_fd.vfs_block_gen = 1;
+    g_fd.first_cluster = id;
+    std::strcpy(g_fd.path, "/duet/f");
+
+    g_block_gen = 2;
+    Find(5, "/f")->xattrs["user.a"] = "other disk";
+    constexpr i64 kIo = -5;
+    char buf[64] = {};
+    EXPECT_EQ(li::DoFgetxattr(3, U("user.a"), U(buf), sizeof(buf)), kIo);
+    EXPECT_EQ(li::DoFsetxattr(3, U("user.b"), U("x"), 1, 0), kIo);
+    EXPECT_EQ(li::DoFlistxattr(3, U(buf), sizeof(buf)), kIo);
+    EXPECT_EQ(li::DoFremovexattr(3, U("user.a")), kIo);
+    EXPECT_TRUE(Get("/duet/f", "user.a") == "other disk");
+    EXPECT_TRUE(Get("/duet/f", "user.b") == "errno 61");
+    // Also when the other disk has no file under that name.
+    Unlink(5, "/f");
+    EXPECT_EQ(li::DoFsetxattr(3, U("user.b"), U("x"), 1, 0), kIo);
+}
+
 void TestFlagsSizesAndErrors()
 {
     Reset();
@@ -540,6 +570,7 @@ int main()
     TestSandboxesDoNotShare();
     TestOneFileManySpellings();
     TestANewFileStartsClean();
+    TestAReplacedDiskIsNotReached();
     TestMissingFilesTakeNoSpace();
     TestFlagsSizesAndErrors();
     return duetos_host_test::finish_main("linux_xattr_identity");
