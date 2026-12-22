@@ -315,7 +315,10 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
 ### Intel iGPU command submission (GGTT batch + 2D BLT)
 
 - **Today (re-derived 2026-12-19):** the RCS ring at MMIO 0x2000 is
-  programmed and the boot self-test verifies `MI_STORE_DWORD_IMM` read-back.
+  programmed and a boot self-test issues `MI_STORE_DWORD_IMM` with a
+  read-back. The Intel and AMD ring paths have never run on a real GPU;
+  under QEMU the tests skip, and real Intel or AMD graphics use the
+  firmware framebuffer with CPU drawing.
   Forcewake (`intel_forcewake`), the GGTT manager (`intel_ggtt`, `GgttMap*`),
   batch/PIPE_CONTROL and `XY_COLOR_BLT`/`XY_SRC_COPY_BLT` encoders
   (`intel_gpu_cmds`) and GMBUS EDID (`intel_display`) are in tree, all
@@ -335,7 +338,9 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
      `RING_MI_MODE`.
   2. **GGTT manager** — encode 64-bit PTEs (`phys | present`, LM=0),
      write through the BAR0 GTTMMADR upper-half alias, scratch-fill
-     all slots, allocate GPU-VA above the GMADR aperture.
+     only the driver's own window (the top 1/8 of the GGTT, never the
+     low slots that hold the firmware framebuffer), allocate GPU-VA
+     from that window.
   3. **Batch submission + breadcrumb** — `MI_BATCH_BUFFER_START`
      (full 48-bit lo/hi addr) from a GGTT batch, `wmb` before the
      `RING_TAIL` doorbell, PIPE_CONTROL post-sync seqno + poll.

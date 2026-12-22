@@ -22,12 +22,12 @@ has no Intel / AMD / NVIDIA model.
 
 | Area | In tree | Next gate |
 |---|---|---|
-| Intel iGPU (Gen9-Xe2) | Forcewake + GT init (`intel_forcewake.cpp`), GGTT PTE programming (`intel_ggtt.cpp`), RCS ring kept for the whole boot with an `MI_STORE_DWORD_IMM` read-back self-test, BLT colour fill routed from the compositor fill (`framebuffer.cpp`), GuC CTB/ADS contracts (plan only), GMBUS / DP-AUX display detect (`intel_display.cpp`, probe/plan only). | Batch-buffer execution through the GGTT, then accelerated 2D copy for the compositor/GDI (T4-03). GuC/HuC firmware push (`IntelRingGucDoorbell` returns `Unsupported`). DDI / pipe programming for a real modeset. `intel_gsc_fw` is diagnostic only; HECI (`kernel/drivers/mei`) is not implemented. |
+| Intel iGPU (Gen9-Xe2) | Forcewake + GT init (`intel_forcewake.cpp`), GGTT PTE programming (`intel_ggtt.cpp`), RCS ring kept for the whole boot with an `MI_STORE_DWORD_IMM` read-back self-test, BLT colour fill routed from the compositor fill (`framebuffer.cpp`), GGTT batch dispatch probe, GuC CTB/ADS contracts (plan only), GMBUS / DP-AUX display detect (`intel_display.cpp`, probe/plan only). | Real-hardware proof, then accelerated 2D copy for the compositor/GDI (T4-03). GuC/HuC firmware push (`IntelRingGucDoorbell` returns `Unsupported`). DDI / pipe programming for a real modeset. `intel_gsc_fw` is diagnostic only; HECI (`kernel/drivers/mei`) is not implemented. |
 | AMD (GFX9+) | CP_RB0 ring bring-up with a PM4 `WRITE_DATA` self-test, GFX9/GFX10 PFP/CE/ME and RLC-GPM microcode push (`amd_cp_ucode.cpp`), IP discovery, GPUVM PTE encoders (self-test only). | GFX11/12 are PSP-mediated and return `Unsupported` with no MMIO write; MEC firmware push; a live GPUVM. |
 | NVIDIA (Turing-Blackwell) | `PMC_BOOT_0` decode, GSP firmware staging and validation, bounded RPC ring model (`nvidia_gsp_rpc.cpp`). | `nvidia::Bringup` stops at its `// STUB:` (no GSP boot) and returns `Unsupported`; it never writes SEC2 / GSP / PFIFO. Booting GSP needs the signed SEC2/FWSEC booter; then PFIFO/HOST submission. |
 | virtio-gpu | 2D scanout, runtime modeset, driver-domain restart serialised by the drivers/gpu domain lock, DPMS replayed after a restart or modeset, multi-head mirror + hot-plug + EDID (`virtio_gpu_heads.cpp`). | Extended (span) desktop: per-head framebuffer and compositor outputs. Event-driven hot-plug (config-change IRQ instead of the 50 ms poll). |
-| Display topology | Connector / HPD topology (`display_connector.cpp`), EDID preferred-mode selection, DP/HDMI signal planning (`modeset.h`), fed live by virtio-gpu heads. | No real GPU feeds HPD events; `DisplaySetMode` is virtio-gpu only; per-head modeset waits on a vendor display engine. |
-| Vulkan ICD | CPU-only: tape replay, CPU rasterizer, SPIR-V subset interpreter (`graphics_vk_spirv_exec.cpp`, `graphics_vk_shaderraster.cpp`); fences and semaphores carry real bits and `VkWaitForFences` waits with a timeout. | `VkQueueSubmit` has no GPU routing. Waits are polled: see [Vulkan WSI](#vulkan-wsi--real-sync-primitives) for the u64-timeline primitive that should back fences, semaphores and acquire. DXBC -> SPIR-V translation. |
+| Display topology | Connector / HPD topology (`display_connector.cpp`), EDID preferred-mode selection, DP/HDMI signal planning (`modeset.h`), fed live by virtio-gpu heads. | No real GPU feeds HPD events; `DisplaySetMode` covers virtio-gpu and Bochs VBE; there is no resolution change on Intel, AMD or NVIDIA hardware. Per-head modeset waits on a vendor display engine. |
+| Vulkan ICD | CPU-only: tape replay, CPU rasterizer, SPIR-V subset interpreter (`graphics_vk_spirv_exec.cpp`, `graphics_vk_shaderraster.cpp`); fences and semaphores carry real bits and `VkWaitForFences` waits with a timeout. | `VkQueueSubmit` has no GPU routing. Waits are polled: see [Vulkan WSI](#vulkan-wsi--real-sync-primitives) for the u64-timeline primitive that should back fences, semaphores and acquire. DXBC -> SPIR-V translation (needed only for GPU-side shaders). |
 | Cross-cutting | — | MSI / MSI-X for GPU devices (none in `kernel/drivers/gpu`). A `kCapGpuSubmit`-style capability before any userland submission path exists. |
 
 When a gate lands, edit its row here, the owning
@@ -38,8 +38,13 @@ Roadmap. Do not bring back a standalone handoff prompt.
 
 The Render ring at MMIO 0x2000 is already programmed (CTL / HEAD /
 TAIL / START) and the boot self-test verifies `MI_STORE_DWORD_IMM`
-read-back. The next gate is **batch-buffer execution via the Global
-GTT**, not GuC. GuC submission is optional on Gen9–Gen12 and mandatory
+read-back. The Intel and AMD ring paths are written and have boot
+self-tests, but have never run on a real GPU; under QEMU the tests
+skip. On real Intel or AMD graphics DuetOS uses the firmware
+framebuffer with CPU drawing. Slices 1-3 below and the blitter colour
+fill are in tree but unproven on silicon. Open: real-hardware proof,
+copy blits, GDI wiring and display modeset. The path is batch-buffer
+execution via the Global GTT, not GuC. GuC submission is optional on Gen9–Gen12 and mandatory
 only on Xe-HP+ (DG2 / Meteor Lake / Lunar Lake); bare-ring submission
 works on every Gen9–Gen12 part DuetOS will see on commodity hardware.
 
@@ -97,8 +102,10 @@ sequence is unproven on metal.
   PTE write to flush the WC buffer.
 - **Install:** `pte_index = gpu_va >> 12; writeq(pte, gsm_base +
   pte_index*8)`. **Init:** allocate one scratch page, encode
-  `scratch_phys | PRESENT`, write it into **every** slot first so
-  stray GPU accesses hit a benign page, then install real PTEs.
+  `scratch_phys | PRESENT`, scratch-fill only the driver's own window
+  (the top 1/8 of the GGTT) so stray GPU accesses there hit a benign
+  page, then install real PTEs. Never overwrite the low slots, which
+  hold the firmware framebuffer.
 - **Safe GPU-VA:** pick a 4 KiB-aligned window **above `mappable_end`**
   (the top of the BAR2/GMADR aperture), growing down from 4 GiB. The
   low aperture region holds the firmware framebuffer + stolen memory —
@@ -178,7 +185,7 @@ QEMU has **no Intel-iGPU model**, so every path above is real-HW-only.
   NVIDIA-Optimus / AMD-switchable laptops for v0.
 - **Non-destructive proof ladder** (read back over serial UART before
   advancing): (1) MMIO liveness reads; (2) `MI_STORE_DWORD_IMM` cookie
-  to a GGTT scratch page — *we have this*; (3) the same store executed
+  to a GGTT scratch page — written, unproven, and the scratch page is not yet mapped through the GGTT; (3) the same store executed
   from a **GGTT batch buffer** (proves GGTT + batch dispatch); (4)
   `XY_COLOR_BLT` filling an **offscreen** (not scanned-out) surface,
   pixels read back over serial; (5) **only then** blit to the live
@@ -192,7 +199,7 @@ QEMU has **no Intel-iGPU model**, so every path above is real-HW-only.
   (PR #6277), OpenBSD/illumos `inteldrm` (smaller i915 port for ring/
   hangcheck logic), OSDev "Native Intel graphics".
 
-### Proposed slice order
+### Slice order (1-3 and the colour fill are in tree)
 
 1. **Forcewake + GT-init** (§1) — un-blocks reliable real-HW MMIO; extends the current scaffold, no new subsystem.
 2. **GGTT manager** (§2) — PTE encode + BAR-alias map + scratch fill + a VA allocator above the aperture.
@@ -261,10 +268,9 @@ Primary sources: [amdgpu gfx_v9_0.c](https://github.com/torvalds/linux/blob/mast
 [KFD PM4 opcodes](https://github.com/Xilinx/linux-xlnx/blob/master/drivers/gpu/drm/amd/amdkfd/kfd_pm4_opcodes.h),
 [soc15d PM4 macros](https://raw.githubusercontent.com/torvalds/linux/master/drivers/gpu/drm/amd/amdgpu/soc15d.h).
 
-## NVIDIA Turing+ — GSP boot is no longer "no public docs"
+## NVIDIA Turing+ — GSP boot is publicly documented
 
-The Graphics-Drivers page's "multi-month with no public docs"
-framing is stale. NVIDIA's `open-gpu-kernel-modules` (2022) and
+NVIDIA's `open-gpu-kernel-modules` (2022) and
 nouveau's GSP-RM support (mainlined Linux 6.7+) both publish the
 boot sequence and the RPC schema. Estimate is now **~7 sessions
 (~2.4 kLOC)** matching nouveau's nova-core v4/v5 patches that
@@ -285,15 +291,11 @@ Once GSP is ready the host writes PM4-equivalent methods directly
 to USERD channel ring buffers — GSP only mediates the control
 plane.
 
-**Status (this branch):** Step 1 (firmware container parser) landed.
-`drivers/gpu/nvidia_gsp_fw.{h,cpp}` parses the outer `nvfw_bin_hdr`
-container, classifies the inner descriptor as TU10x/GA100 (76 bytes)
-or GA102+ (84 bytes), surfaces the GSP payload as a (data, size)
-view, and pins the parse + 7 reject paths via `NvidiaGspFwSelfTest`
-at boot. `nvidia::Probe` runs the parser on each blob the firmware
-loader returns. Steps 2–7 (WPR layout / FWSEC / Booter / mailbox-kick
-/ queues / sequencer / INIT_DONE) remain — those need real Turing+
-hardware to validate, and most are real-HW-only.
+**Status:** Steps 1, 2 and 6 exist as software models (container
+parser in `nvidia_gsp_fw.{h,cpp}`, WPR layout, message queues),
+unproven on silicon. FWSEC, Booter, the RISC-V kick, the sequencer and
+INIT_DONE are not implemented, so GSP never boots and NVIDIA cards run
+on the firmware framebuffer.
 
 Primary sources: [NVIDIA open-gpu-kernel-modules](https://github.com/NVIDIA/open-gpu-kernel-modules),
 [nouveau nvkm GSP](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/rpc.c),
@@ -315,10 +317,6 @@ work; CLAMP_TO_BORDER's border colour is transparent black in v0.
 
 Open gates for the next slice:
 
-- **Bilinear math correction.** Current path scales by `W-1`;
-  spec convention is `u*W - 0.5` for centre-of-texel sampling.
-  Behavior change — coordinate with any self-tests that assume
-  the W-1 convention.
 - **Explicit LOD / mipmap chains.** `OpImageSampleExplicitLod`
   ignores the Lod operand because there's no mip chain. Image
   views need a per-level array; `VkCreateImageView` needs to take
@@ -328,10 +326,6 @@ Open gates for the next slice:
   the interpreter runs invocations serially. When the dispatcher
   parallelises (real GPU back-end or work-stealing across CPUs),
   these need actual atomic intrinsics.
-- **Real derivatives for fragment shaders.** `OpDPdx` / `OpDPdy` /
-  `OpFwidth` return zero. Real values need 2×2-quad fragment
-  execution — invocations sharing per-quad context so finite
-  differences become meaningful.
 - **GLSL.std.450 has no texture functions** — `textureGrad`,
   `textureLod`, `textureGather`, `texelFetch` all lower to core
   SPIR-V `OpImageSample*Grad/Lod` and `OpImageGather/Fetch`.
@@ -343,12 +337,13 @@ Primary sources: [Vulkan 1.3 spec — Image Operations](https://docs.vulkan.org/
 
 ## DXBC → SPIR-V transpiler — the D3D11 path forward
 
-D3D11 (SM4/SM5) emits DXBC bytecode. The `userland/libs/d3d11` and
-`userland/libs/d3d12` DLLs currently return `E_FAIL` because they
-don't translate draws into VkCmd*. A minimal in-kernel DXBC→SPIR-V
-transpiler unblocks the "textured spinning quad" demo — ~1.5–2.5
-kLOC of C++, plausible single-session bringup for a passthrough
-VS + sampled FS:
+D3D11 (SM4/SM5) emits DXBC bytecode. D3D11 records clears and
+triangle draws as Vulkan ops for the CPU ICD, D3D9 and D3D12 use the
+shared software rasterizer, and app shaders run in a userland DXBC VM
+(`userland/libs/dx_dxbc_vm.h`). DXBC to SPIR-V is needed only for
+GPU-side shaders. A minimal in-kernel DXBC→SPIR-V transpiler for
+that path is ~1.5–2.5 kLOC of C++, plausible single-session bringup
+for a passthrough VS + sampled FS:
 
 | DXBC | SPIR-V |
 |------|--------|

@@ -4,7 +4,7 @@
 >
 > **Execution context:** Userland (D3D DLLs) -> kernel Vulkan ICD (D3D11) or shared software rasterizer (D3D9/12) -> SYS_GDI_BITBLT -> compositor
 >
-> **Maturity:** v0.2 — `D3D{9,11,12}CreateDevice` -> `Clear` + `Draw*` -> `Present` works on the canonical Win SDK ABI. D3D11 swap chains record Clear/Draw as real VkOps replayed by the kernel ICD; D3D9/D3D12 stay on the userland software rasterizer. No real GPU, no app-shader execution, no Z-buffer.
+> **Maturity:** v0.2 — `D3D{9,11,12}CreateDevice` -> `Clear` + `Draw*` -> `Present` works on the canonical Win SDK ABI. D3D11 swap chains record Clear/Draw as real VkOps replayed by the kernel ICD; D3D9/D3D12 stay on the userland software rasterizer. No real GPU. Bound VS/PS DXBC runs in a userland VM (D3D11 and D3D12).
 
 ## Overview
 
@@ -122,18 +122,11 @@ compiler is real enough that:
 
 ## What Returns E_NOTIMPL
 
-- HLSL bytecode is **compiled** by `d3dcompiler.dll` but
-  **not executed** by the d3d11 / d3d12 draw path — the
-  rasterizer always uses pass-through position + per-vertex
-  colour.
-- Texture sampling (SRVs, samplers).
 - Geometry / hull / domain / compute shaders.
 - Multi-stream input (only slot 0 of `IASetVertexBuffers` honoured).
 - Cross-DLL DXGI <-> D3D11/12 swap-chain marriage (each DLL's
   swap chain is self-contained today).
 - Fence-driven GPU sync beyond software-immediate completion.
-- Z-buffer / depth test (the rasterizer paints in submission
-  order — no `OMSetDepthStencilState` effect).
 - D3D9 fixed-function lighting / texture stages.
 
 Each of those is its own multi-slice implementation track. The
@@ -253,12 +246,10 @@ and [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 The DirectX DLLs carry **zero** `// STUB:` / `// GAP:` markers in
 source — this page is the authoritative limit inventory. See
 [What Returns E_NOTIMPL](#what-returns-e_notimpl) above for the
-per-feature list (no shader execution, no texture sampling, no
-Z-buffer, no cross-DLL DXGI marriage, no fixed-function D3D9
-lighting). `d3dcompiler.dll` compiles a small HLSL subset to a
-DXBC-shaped blob, but the d3d11/d3d12 draw path ignores the
-bytecode on BOTH back ends — the Vulkan path is fixed-function
-pass-through too (app HLSL is still not executed).
+per-feature list (no cross-DLL DXGI marriage, no fixed-function D3D9
+lighting). When VS/PS DXBC is bound, D3D11 and D3D12 run it in the
+userland VM (`userland/libs/dx_dxbc_vm.h`), not on a GPU; the Vulkan
+back end's own pipeline is fixed-function pass-through.
 
 D3D11 Vulkan back-end limits (v0):
 
