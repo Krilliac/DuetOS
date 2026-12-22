@@ -389,7 +389,7 @@ Each tier-1 vendor now has a dedicated driver TU under
   policy), and on `Bringup` allocates a 4 KiB DMA-coherent CP
   ring buffer (Zone::Dma32) + programs `mmCP_RB0_BASE` /
   `mmCP_RB0_BASE_HI` / `mmCP_RB0_CNTL` (encoded as
-  `log2(ring_dwords)-1` | `block-size` | `RPTR_WR_ENA`). Each
+  `log2(ring_dwords)-1` | `block-size`; the CP owns RPTR). Each
   register is read back; a readback mismatch fires
   `kGpuRingBringupFail` (carrying a packed which-register-
   mismatched bitmap as `value`), drops a `KLOG_WARN`, frees the

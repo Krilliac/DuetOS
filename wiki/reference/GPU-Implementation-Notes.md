@@ -232,7 +232,11 @@ Register addresses are `Soc15Byte(segment, dword) = (segment + dword) * 4`
 with GC seg0 = 0x2000 (GFX9) or 0x1260 (GFX10) and seg1 = 0xA000: PFP
 0x3E050/54, ME 0x3E058/5C, CE 0x3E060/64, RLC_CNTL 0x3B000, RLC_GPM_UCODE
 0x3E0F0/F4 on GFX9. (Until 2026-12-21 the seg1 values were computed with
-0x10000 and landed in the UMC and CLK ranges.)
+0x10000 and landed in the UMC and CLK ranges.) CP_RB0 is BASE 0xC100, CNTL
+0xC104, BASE_HI 0xC2C4, RPTR 0x8700, WPTR 0xC150 on both generations;
+RLC_GPM_STAT is 0x3B100 on GFX9 and 0x3B9B8 on GFX10. The ring base is still a
+system physical address where amdgpu programs a GPU address, and amdgpu sends
+CP start packets first, so a completed packet on a real card is unproven.
 
 Sequence: load and parse PFP, CE and ME first; if one is missing or
 malformed, write nothing and leave the CP as the platform firmware set it.

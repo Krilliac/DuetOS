@@ -987,7 +987,7 @@ void TestIpDiscoveryRingPlanSummaryAndUcodePostInit()
         constexpr u64 kBar5Size = 512ULL * 1024ULL;
         g_mock.bar5_phys = 0xFCA00000ULL;
         StoreLe32(g_mock.bar5_mem + kAmdRegGrbmStatus, 0x40000000u);
-        StoreLe32(g_mock.bar5_mem + kAmdRegRlcGpmStat, 0x00000001u);
+        StoreLe32(g_mock.bar5_mem + AmdRlcGpmStatOffset(AmdAsicGen::Gfx10_3), 0x00000001u);
 
         const std::vector<SyntheticDieSpec> rx9060_dies = {
             SyntheticDieSpec{0u,
@@ -1067,7 +1067,7 @@ void TestIpDiscoveryRingPlanSummaryAndUcodePostInit()
         constexpr u64 kBar5Size = 1024ULL * 1024ULL;
         g_mock.bar5_phys = 0xFAA00000ULL;
         StoreLe32(g_mock.bar5_mem + kAmdRegGrbmStatus, 0x40000000u);
-        StoreLe32(g_mock.bar5_mem + kAmdRegRlcGpmStat, 0x00000001u);
+        StoreLe32(g_mock.bar5_mem + AmdRlcGpmStatOffset(AmdAsicGen::Gfx10_3), 0x00000001u);
 
         const std::vector<SyntheticDieSpec> navi21_dies = {
             SyntheticDieSpec{0u,
