@@ -707,7 +707,7 @@ to a `kCap*` mask. The built-in bundles:
 
 | Role | Caps |
 |------|------|
-| **root** | all caps; short 30-second sensitive lease on `kCapNetAdmin` |
+| **root** | all caps; short 30-second sensitive lease on `kCapNetAdmin` and `kCapPowerTune` |
 | **developer** | `kCapFsRead`, `kCapFsWrite`, `kCapSpawnThread`, `kCapDebug`, `kCapSerialConsole`, `kCapInput`; 30-minute grace on `kCapFsWrite` |
 | **netop** | `kCapNet`, `kCapNetAdmin`, `kCapFsRead`; short 30-second sensitive lease on `kCapNetAdmin` |
 | **auditor** | `kCapFsRead`, `kCapSerialConsole`, `kCapInput` |
@@ -739,9 +739,10 @@ The broker ([`broker.h`](../../kernel/security/broker.h)) handles
    outcome and later privileged syscalls remain denied.
 
 The grace cache is in-memory metadata only — 64 slots, linear scan,
-evict earliest-deadline on full. Expiry and eviction cannot revoke or
-extend authority; the Process lease deadline is authoritative. Process
-IDs are monotonic, so stale metadata cannot attach to a later process.
+evict earliest-deadline on full. A row that is evicted, or whose session or
+role ends, takes its Process lease with it; the lease deadline ends it in
+any case. Process IDs are monotonic, so stale metadata cannot attach to a
+later process.
 
 Shell command: `elevate <cap>` prompts for elevation up-front (used
 when an operator wants to acquire the cap before running a sequence

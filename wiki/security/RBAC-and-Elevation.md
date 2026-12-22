@@ -5,8 +5,8 @@
 > **Execution context:** Kernel — broker runs in the calling task's context,
 > prompts under the compositor lock
 >
-> **Maturity:** v0 — broker + CLI prompt + grace cache shipping; GUI overlay
-> path reserved; Argon2id alongside PBKDF2; persistence pending
+> **Maturity:** v1 — broker, CLI and GUI prompts, grace leases, Argon2id and
+> the sealed RBAC store are in use
 
 ## What problem this solves
 
@@ -61,9 +61,9 @@ This slice adds:
    generation, the account and the Process that was approved. A zero duration
    cannot back ambient authority and fails closed with `NoLease`;
    `kCapFsWrite = 30 min` is the canonical long-grace example.
-3. **CLI trusted path:** reuse `LoginFeedKey`. Add `LoginMode::Elevate`
-   alongside `Tty` / `Gui` — kernel-trusted keystroke routing already
-   exists, no new input path needed.
+3. **CLI trusted path:** the broker prompt (`DefaultPromptCli`) reads
+   `Ps2KeyboardReadEvent` itself on the keyboard-reader task and drops keys
+   not marked Local.
 4. **GUI trusted path:** small modal drawn under the compositor lock.
    Same discipline as `LoginStart` (compositor lock + framebuffer
    primitives). Ctrl+Alt+Del is the Secure Attention Key: it moves the
@@ -130,7 +130,7 @@ must use an explicit trusted elevation surface first.
 | Grace leases              | REAL — Process deadline authority + metadata-only fixed cache   |
 | Role table + memberships   | REAL — in-memory; `admin`→`root`, `guest`→`sandbox` seeded     |
 | `elevate <cap>`            | REAL — single-cap prompt + grant                               |
-| `elevate role <name>`      | REAL — one prompt, grants every cap in the role bundle         |
+| `elevate role <name>`      | REAL — asks for the password once per cap that is not already held, and stops at the first cancel or wrong password |
 | `elevate off`              | REAL — drops every active grant on the shell pseudo-process    |
 | `roles` / `roles me`       | REAL — list all roles / list the active user's memberships     |
 | `roleadd` / `roledel`      | REAL — admin-gated membership management                       |
@@ -195,7 +195,9 @@ non-discoverable UX trapped users in "denied" loops.
 
 Migrated sites:
   - `firewall` / `fwpolicy` → `kCapNetAdmin`
-  - `guard mode advisory|enforce|off` → `kCapDebug`
+  - `fault-inject` → `kCapDiag`
+  - `cpufreq set` / `cpufreq epb` → `kCapPowerTune`
+  - file-read commands → `kCapFsRead`
   - Everything else still goes through `RequireAdmin` (admin role only).
   Sites can migrate one at a time as their natural cap becomes
   clear.
@@ -223,8 +225,7 @@ The broker resolves this by picking the path at call time:
    consumer), stores the password in the slot, sets `completed`,
    and wakes the waiter.
 
-State is guarded by `arch::Cli/Sti` only (no spinlock), mirroring
-the existing `Process::StdinRing` discipline. Single-flight for v0:
+The slot is guarded by `g_deferred_lock`. Single-flight for v0:
 a second concurrent deferred request returns `false` immediately
 and the caller falls through to the legacy denial branch
 (`NOT_ALL_ASSIGNED` for Win32 callers).
@@ -240,7 +241,7 @@ and the caller falls through to the legacy denial branch
 | `kernel/security/grace.h`         | Metadata lookup / lease publish / metadata expiry |
 | `kernel/security/grace.cpp`       | Fixed-size prompt-suppression metadata table      |
 | `kernel/proc/process.{h,cpp}`      | Locked durable caps, leases, deadlines, ceiling   |
-| `kernel/security/login.{h,cpp}`   | **extended** with `LoginMode::Elevate`            |
+| `kernel/security/login.{h,cpp}`   | Boot login gate (`LoginMode::Tty` / `Gui`); not used by the broker |
 | `kernel/syscall/cap_gate.cpp`     | Effective-snapshot syscall enforcement            |
 | `kernel/security/password_hash.*` | **extended** with Argon2id variant                |
 | `kernel/shell/shell_security.cpp` | **extended** with `elevate` / `roles` commands    |
@@ -249,7 +250,7 @@ and the caller falls through to the legacy denial branch
 
 | Role          | Cap bundle                                                       | Grace override            |
 |---------------|------------------------------------------------------------------|---------------------------|
-| `root`        | every `kCap*` bit                                                | `kCapNetAdmin = 30 sec`   |
+| `root`        | every `kCap*` bit                                                | `kCapNetAdmin = 30 sec`, `kCapPowerTune = 30 sec` |
 | `developer`   | FsRead, FsWrite, SpawnThread, Debug, SerialConsole, Input        | `kCapFsWrite = 30 min`    |
 | `netop`       | Net, NetAdmin, FsRead                                            | `kCapNetAdmin = 30 sec`   |
 | `auditor`     | FsRead, SerialConsole, Input                                     | default 5 min             |
@@ -257,31 +258,25 @@ and the caller falls through to the legacy denial branch
 
 `AudioCapture` (`kCapAudioCapture = 14`, microphone capture) is held only by `root` (and `CapSetTrusted()`); `developer`, `auditor`, `netop`, `sandbox`, and `ServiceManifest v1` do not receive it. Existing v2 `RBAC.DUE` snapshots (14 grace slots) still import under snapshot format v3 with slot 14 defaulted to `RolePolicy::kUseDefault` and no `cap_mask` widening.
 
-The role table is in-memory v0; persistence is a follow-up tied to a
-writable system filesystem (see *Persistence* below). Adding a role
-at runtime: `RoleRegister(name, cap_mask, grace_overrides)` —
-admin-only via shell.
+The role table is saved in `RBAC.DUE` on an installed system (see
+*Persistence* below). Kernel code adds a role with
+`RbacRegisterRole(name, policy)`. No shell command creates a role:
+`roleadd <user> <role>` only gives an existing role to a user.
 
 `kCapNetAdmin` uses a deliberately short positive lease for the
-built-in `root` and `netop` roles. A zero-duration override is reserved
+built-in `root` and `netop` roles, and `kCapPowerTune` does for `root`. A zero-duration override is reserved
 for policies that intentionally deny ambient elevation; it cannot
 authorize even a momentary capability because the broker fails closed
 rather than publishing an immediately expired lease.
 
 ## Anti-spoofing — CLI v0
 
-The CLI prompt is safe by construction because the keyboard reader
-demultiplexes keystrokes at the input ring level
-(`kernel/core/main.cpp` kbd-reader loop). When `LoginIsActive()`
-returns true (because the broker called `LoginStartElevate()`), every
-keystroke routes through `LoginFeedKey` directly. No user-mode process
-sees the password — the path is keyboard driver → input ring → reader
-thread → login gate (in-kernel). The same path the boot login uses.
+The prompt runs on the keyboard-reader task, the only reader of the key
+ring, and ignores keys not marked Local. No user process can read them.
 
-A malicious PE *could* draw a fake prompt to the framebuffer, but
-nothing it does can read the keystrokes when the gate is active.
-Worst case: the PE prints "Enter your password" and waits forever for
-input that never arrives, because the kernel ate the bytes.
+A malicious PE *could* draw a fake prompt in its own window. Keys typed
+there go to that window like any other key, so check a doubtful prompt with
+Ctrl+Alt+Del (see *Secure Attention Key* below).
 
 ## Anti-spoofing — GUI v1 (this slice)
 
@@ -471,28 +466,23 @@ and none of either may remain after each dismissal or on the login gate.
   clears live durable/leased bits, `SE_PRIVILEGE_REMOVED` lowers the
   monotonic ceiling, and enable-on-miss calls the broker. PreviousState
   reports the pre-request effective snapshot.
-- `RtlAdjustPrivilege` — same.
+- `RtlAdjustPrivilege` — MISSING (no export).
 - `OpenProcessToken` / `LookupPrivilegeValue` — cosmetic facade, no
   broker call. They return believable handles; the actual gate fires
   at the next privileged NT syscall.
 
 A mapped token-enable request triggers a real broker prompt drawn by
 the broker (not the PE's UI), with the calling account's password. If
-granted, the calling Process receives a temporary lease. Cache eviction
-does not revoke it; the Process deadline does. Child processes inherit
+granted, the calling Process receives a temporary lease. Eviction from the
+grace cache, logout, role removal and expiry end it. Child processes inherit
 durable caps and the ceiling, never lease bits.
 
 ## Persistence
 
-Out of scope for this slice — gated on a writable system filesystem.
-Today the role table and account table both seed from
-`AuthInit()` / `RbacInit()` at boot. A follow-up will add
-`/system/secrets/` (encrypted at rest, TPM-sealed once the TPM driver
-lands) and an installer-driven first-boot flow that replaces the
-hardcoded seeding.
-
-Tracked as a GAP marker in `kernel/security/rbac.cpp` and a row in
-[`wiki/reference/Roadmap.md`](../reference/Roadmap.md).
+On an installed system with a TPM or a boot passphrase, roles and
+memberships are saved in `RBAC.DUE`, encrypted under a subkey of the
+install root key. Otherwise they are kept in RAM and lost at reboot. See
+[Sealed Auth Store](Sealing.md) and [Persistence](Persistence.md).
 
 ## Argon2id rollout
 
