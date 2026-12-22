@@ -251,6 +251,19 @@ u32 SendFreeBytes(TcbId id);
 /// report orderly EOF after the RX buffer is drained.
 bool PeerClosed(TcbId id);
 
+/// Change tokens for edge-triggered polling. `in` differs from an earlier
+/// sample iff bytes, a FIN or (on a listener) a connection arrived or bytes
+/// were read since; `out` iff bytes were queued by Send or moved out of the
+/// send buffer. `peer_finished`: the peer's FIN arrived or the TCB is gone,
+/// whether or not bytes are still queued.
+struct PollTokens
+{
+    u64 in;
+    u64 out;
+    bool peer_finished;
+};
+PollTokens PollTokensRead(TcbId id);
+
 /// Endpoint accessors. Either out pointer may be null.
 bool GetLocalEndpoint(TcbId id, Ipv4Address* out_ip, u16* out_port);
 bool GetPeerEndpoint(TcbId id, Ipv4Address* out_ip, u16* out_port);

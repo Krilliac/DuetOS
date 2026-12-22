@@ -12684,3 +12684,31 @@ if(NOT MSVC)
     target_compile_options(test_session_theme_apply PRIVATE
         -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
 endif()
+
+# g-linux-events: the whole syscall_async_io.cpp (epoll, timerfd, signalfd) over the real pipe and eventfd pools,
+# with a fake fd table and clocks (linux_async_io_rig.h).
+function(add_linux_async_io_test name)
+    add_host_test(${name})
+    target_compile_definitions(test_${name} PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(test_${name} PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/pipe_pool.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/syscall_pipe.cpp")
+    target_compile_options(test_${name} PRIVATE -Wno-sign-conversion)
+endfunction()
+if(NOT MSVC)
+    add_linux_async_io_test(linux_epoll_trigger_modes)
+    add_linux_async_io_test(linux_timerfd_clock)
+    host_kernel_function(linux_timerfd_clock subsystems/linux/syscall_time.cpp "void SetRealtimeOffsetNs" ltfd_set_realtime_offset)
+    add_linux_async_io_test(linux_timerfd_poll_latency)
+    host_kernel_function(linux_timerfd_poll_latency subsystems/linux/syscall_misc.cpp "u64 MsToTicksCeil" ltip_ms_to_ticks)
+    host_kernel_function(linux_timerfd_poll_latency subsystems/linux/syscall_misc.cpp "i64 SleepPollTimeoutMs" ltip_sleep)
+    host_kernel_function(linux_timerfd_poll_latency subsystems/linux/syscall_misc.cpp "i64 DoSelectCommon" ltip_select)
+    host_kernel_function(linux_timerfd_poll_latency subsystems/linux/syscall_misc.cpp "i64 DoPoll" ltip_poll)
+endif()
+if(NOT MSVC)
+    add_host_test(linux_posix_timer_clock)
+    target_compile_definitions(test_linux_posix_timer_clock PRIVATE DUETOS_HOST_TEST=1)
+endif()
+add_host_test(linux_xattr_identity)
+target_compile_definitions(test_linux_xattr_identity PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_linux_xattr_identity PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/syscall_xattr.cpp")

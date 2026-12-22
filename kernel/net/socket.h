@@ -168,7 +168,7 @@ struct Socket
     u32 udp_head;
     u32 udp_tail;
     u32 udp_count;
-    u32 _pad2;
+    u32 poll_arrivals;   // datagrams and loopback connections ever queued (SocketPollStateRead)
     SocketDgram* udp_rx; // KMalloc'd kSocketUdpRxQueueCap * sizeof(SocketDgram)
 
     // SOCK_STREAM — a handle into the TCB table (net/tcp.cpp). 0
@@ -350,6 +350,18 @@ bool SocketHasPendingAccept(u32 idx);
 bool SocketStreamReadReady(u32 idx);
 bool SocketStreamWriteReady(u32 idx);
 bool SocketPeerClosed(u32 idx);
+
+/// What an edge-triggered or EPOLLRDHUP poll needs beside the ready probes
+/// above. The tokens behave like tcp::PollTokens / ipc::PipePollTokens;
+/// `peer_finished` is true once a connected stream's peer has stopped sending,
+/// even while its last bytes are still unread. False for an invalid slot.
+struct SocketPollState
+{
+    u64 in;
+    u64 out;
+    bool peer_finished;
+};
+bool SocketPollStateRead(u32 idx, SocketPollState* out);
 i32 SocketUnixPeerOf(u32 idx);
 i32 SocketFindUnixBound(const char* path, u32 path_len, u16 type);
 

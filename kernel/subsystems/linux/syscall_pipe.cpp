@@ -252,6 +252,14 @@ bool EventfdReady(u32 idx)
     return e.in_use && !e.closing && e.counter > 0;
 }
 
+u64 EventfdPollToken(u32 idx)
+{
+    if (idx >= kEventfdPoolCap)
+        return 0;
+    sync::SpinLockGuard guard(g_eventfd_lock);
+    return WaitSequenceSnapshotLocked(&g_eventfd_pool[idx].read_sequence);
+}
+
 i64 EventfdWrite(u32 idx, u64 user_src, u64 len)
 {
     if (idx >= kEventfdPoolCap || len < 8)

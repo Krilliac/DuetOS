@@ -19625,3 +19625,41 @@ Rejected:
 - Publishing in the `theme=` branch of `ApplyOne`: the boot self-test feeds that branch a theme and puts only the id back, so its colours would stay on screen; it also runs with the session mutex held, and the session self-checks take the compositor lock first.
 - Publishing inside `ThemeSet`: it is called from self-tests and from callers that do not hold the compositor lock.
 - Publishing without a frame and leaving it to the ui-ticker's first compose: the boot theme's desktop is already on screen and the publish repaints the pointer at once, so the two themes were mixed for 1.4 to 1.7 s at every such boot.
+
+### epoll edges come from per-object change tokens (2026-12-21, g-linux-events)
+
+`EPOLLET` compares two tokens per object (readable side, writable side) that change with every arrival and every
+transfer that leaves the object ready. A watch keeps the tokens of its last report under the epoll table lock.
+
+Rejected:
+- Reporting only a 0 to 1 change of the ready bits: data that arrives before the old data is read, or between a
+  program's draining read and its next `epoll_wait`, would never be reported and the program would hang.
+- Treating every wake of the shared poll queue as an edge: one busy descriptor would make every idle one report.
+- Linux's exact rule (arrivals only): `read` and `write` move at most one staging buffer here, so programs that
+  take a short count for "drained" (tokio, mio) would wait for an event that never comes.
+- Accepting `EPOLLEXCLUSIVE` and ignoring it: a program cannot tell; after `-EINVAL` it registers plainly.
+
+### Linux extended attributes live in the file system or nowhere (2026-12-21, g-linux-events)
+
+The Linux xattr calls store in DuetFS and answer `EOPNOTSUPP` on every other backend.
+
+Rejected:
+- A kernel table with a share per process, keyed by backend, volume, object and generation: every unlink and
+  overwriting rename of six backends would have to drop entries, values would vanish at reboot although the call
+  succeeded, and programs already handle `EOPNOTSUPP`.
+- Passing `system.*`, `security.*` and `trusted.*` names through to the disk: nothing here enforces them, but
+  another system that mounts the disk would, so a sandboxed program could plant file capabilities or ACLs.
+
+### Absolute Linux timers ask the clock programs read (2026-12-22, g-linux-events)
+
+An absolute time from a program is compared with `LinuxClockAxisNowNs`, the reading `clock_gettime` and the vDSO give.
+An absolute timerfd sleeps to a tick and then reads that clock again before it expires.
+The wall clock has one writer (`SetRealtimeOffsetNs`): it lets the timers the old time has reached expire, then steps.
+
+Rejected:
+- `time::MonotonicNs()` for `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`: its rate is calibrated apart from the vDSO
+  page's, and boots of one machine were up to 1657 ppm apart, seconds per hour of uptime.
+- Telling after a clock step by ticks which timers the old time had reached: after an hour of 1000 ppm drift that is
+  wrong by 3.6 s, so a timer expires early or loses an expiry.
+- One tick more on every absolute timer: it hides the running tick, but not the drift, and makes every timer later.
+- Reading the clock again under `g_async_lock`: without a TSC that is the RTC, milliseconds with interrupts off.

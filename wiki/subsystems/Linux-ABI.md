@@ -153,7 +153,7 @@ syscall table:
 | keyrings | [`keyrings.cpp`](../../kernel/subsystems/linux/keyrings.cpp) | `add_key` / `request_key` / `keyctl` key-management calls. |
 | SysV IPC | [`sysv_ipc.cpp`](../../kernel/subsystems/linux/sysv_ipc.cpp) | `shmget`/`shmat`, `semget`/`semop`, `msgget`/`msgsnd` System V IPC. |
 | POSIX mqueues | [`msg_queues.cpp`](../../kernel/subsystems/linux/msg_queues.cpp) | `mq_open` / `mq_timedsend` / `mq_timedreceive` message queues. |
-| async I/O | [`syscall_async_io.cpp`](../../kernel/subsystems/linux/syscall_async_io.cpp) | `io_setup` / `io_submit` (Linux AIO). |
+| epoll, timerfd, signalfd | [`syscall_async_io.cpp`](../../kernel/subsystems/linux/syscall_async_io.cpp) | `epoll_ctl` / `epoll_wait` (see "epoll modes" below), `timerfd_*`, `signalfd4`. |
 | io_uring | [`extra_syscalls.cpp`](../../kernel/subsystems/linux/extra_syscalls.cpp) → [`fs/io_uring.cpp`](../../kernel/fs/io_uring.cpp), engine in [`fs/io_uring_engine.h`](../../kernel/fs/io_uring_engine.h) | `io_uring_setup` / `io_uring_enter` / `io_uring_register` (425-427); contract below. |
 | pidfd / splice | [`pidfd_splice.cpp`](../../kernel/subsystems/linux/pidfd_splice.cpp) | `pidfd_open` / `pidfd_send_signal` / `pidfd_getfd` plus `splice` / `tee` / `vmsplice`. |
 
@@ -301,7 +301,11 @@ never steps back) and CLOCK_REALTIME advances by the time asleep. POSIX timers
 on CLOCK_BOOTTIME keep their own kind (`kLinuxTimerClockBoottime`): their
 deadlines live on the monotonic axis and a `TIMER_ABSTIME` value (read from
 `clock_gettime(CLOCK_BOOTTIME)`) has `BoottimeOffsetNs()` subtracted
-(`LinuxTimerAbsBoottimeToMono`), so `clock_gettime(7) + X` fires X later.
+(`LinuxTimerAbsBoottimeToMono`), so `clock_gettime(7) + X` fires X later. Every
+`TIMER_ABSTIME` value is converted from the reading `clock_gettime` gives
+(`LinuxClockAxisNowNs`), not from `time::MonotonicNs()` or the RTC, when the timer is
+armed. GAP: drift between the two while the timer runs is not followed. Host test:
+`linux_posix_timer_clock`.
 GAP: a BOOTTIME timer still pending across an S3 sleep is not pulled earlier
 by that sleep (relative arms, and absolute arms converted before it).
 `clock_nanosleep(CLOCK_BOOTTIME, TIMER_ABSTIME)` re-reads the BOOTTIME clock
@@ -455,6 +459,40 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   second thread. Host tests: `test_linux_membarrier_rules`,
   `test_linux_membarrier_handler_l10b`. Smokes: `VFORK-OK`, `MEMBAR-OK`.
 - **Clocks, sleeps, signal waits (w3u-bh)** — clock ids are classified once (`linux_time_rules.h`, `LinuxClassifyPosixClock`): ids 10, 12 and up, clock fds and the alarm clocks (8, 9; no RTC wake alarm) are `-EINVAL` for `clock_gettime` / `clock_getres`; `CLOCK_TAI` reads `CLOCK_REALTIME` plus the adjtimex TAI offset; per-thread CPU clocks work only inside the caller's thread group (a foreign tid is `-EINVAL`, like a missing one). `clock_nanosleep` follows upstream: no nsleep op (`MONOTONIC_RAW`, the `COARSE` clocks, `THREAD_CPUTIME_ID`, clock fds, the alarm clocks) is `-EOPNOTSUPP` before the request is read; a dynamic per-thread clock naming pid 0 or the caller's own tid is `-EINVAL`; `PROCESS_CPUTIME_ID` and valid dynamic process / sibling-thread CPU clocks sleep in rate-bounded wall steps (`LinuxCpuSleepLoop`), re-reading terminal process counters after observing `Exited` and registering active sibling-thread CPU sleepers in an intrusive stack-owned scheduler waiter list (`exited_task_cpu_table.h`, backed by a 64-entry recent-exit ring) so a deadline met right before exit still returns 0 even across ring wrap with no fixed waiter cap. GAP: a forward `CLOCK_REALTIME` step during an absolute sleep is seen only when the current tick step ends. `TIMER_ABSTIME` is honoured (a passed deadline returns 0 at once, `rem` is never written). Requests saturate instead of wrapping. `rt_sigaction` / `rt_sigprocmask` / `rt_sigsuspend` / `epoll_pwait` / `ppoll` / `pselect6` need sigsetsize 8; `rt_sigpending` copies up to 8 bytes. `rt_sigtimedwait` takes one pending signal of the set (thread set first, never `SIGKILL` / `SIGSTOP`) with its siginfo, `-EAGAIN` on timeout, `-EINTR` for a handled signal outside the set. `epoll_pwait` / `epoll_pwait2` / `ppoll` / `pselect6` install the sigmask for the wait (GAP: one saved-mask slot per process); `epoll_wait` returns `-EINTR` for a pending handled signal, and a sent signal wakes poll / select / epoll waiters at once. `syslog` is `-EPERM` (`dmesg_restrict` model; GAP: no privileged reader), `acct` is `-ENOSYS`, `seccomp(GET_ACTION_AVAIL)` is `-EOPNOTSUPP` (no filter engine). Host tests: `test_linux_time_sig_w3ubh`, `test_linux_clone_w3ubh`.
+- **epoll modes** (`epoll_trigger.h`, `syscall_async_io.cpp`): level-triggered by default, `EPOLLET`,
+  `EPOLLONESHOT` and `EPOLLRDHUP`. `EPOLLEXCLUSIVE` is `-EINVAL`. An edge is a change of the object's poll
+  tokens (`ipc::PipePollTokens`, `net::SocketPollStateRead`, `EventfdPollToken`, `InotifyPollState`, the
+  timerfd expiry count, the process signal sequence) or a newly set ready bit, so data that arrives on an
+  already readable descriptor is a new event and an idle writable connection is reported once. Differs from
+  Linux: a read or write that leaves the descriptor ready reports it once more, because one call moves at
+  most a staging buffer (256 bytes on a pipe, 1500 on a stream socket) and a short count does not mean
+  "drained". Of several threads in `epoll_wait` one gets the event. GAP: a pty has no token of its own; any
+  poll event in the system lets a ready one report again. An inotify descriptor is pollable.
+  Host tests: `linux_epoll_trigger_modes`, `net_socket_w3u_d2`, `net_loopback_pipe_try`.
+- **timerfd clocks** (`LinuxTimerfdScheduleAbs`, `linux_time_rules.h`): `timerfd_create` takes
+  `CLOCK_REALTIME`, `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`; every other id is `-EINVAL`, also the two alarm
+  clocks (no RTC wake alarm; `timer_create` answers the same). A `TFD_TIMER_ABSTIME` value is a time of that
+  clock; one that has passed is readable at once, with every missed period counted. Setting the wall clock
+  re-maps armed absolute `CLOCK_REALTIME` timers (`LinuxTimerfdClockWasSet`). The time is the one
+  `clock_gettime` reports (`LinuxClockAxisNowNs`; the vDSO page and `time::MonotonicNs()` drift apart), read
+  before `g_async_lock` is taken (without a TSC it comes from the RTC, which takes milliseconds); a count of
+  clock changes shows whether the reading is still good. When the tick of an absolute timer comes, the clock is
+  read again (`TimerfdAskClock`), so it never expires before its clock has reached the time. Before the wall
+  clock is set, the timers it has reached expire (`LinuxTimerfdClockWillBeSet`); ticks could not tell, they drift.
+  GAP: ticks stand still in S3, so a pending `CLOCK_BOOTTIME` or absolute `CLOCK_REALTIME` timerfd is late by the
+  time asleep; a clock that runs faster than the ticks makes an absolute one late by the drift. A relative timer
+  counts ticks, the running one included, and can be up to a tick short, like `nanosleep`.
+  `TFD_TIMER_CANCEL_ON_SET` is `-EINVAL`. Expiry has the resolution of the 10 ms scheduler tick. Host test: `linux_timerfd_clock`.
+  An expiring timerfd wakes nobody: `epoll_wait`, `poll` and `select` shorten their 100 ms step to the nearest
+  watched timer (`LinuxFdPollStepTicks`), and an io_uring wait with polls looks every tick.
+  Host test: `linux_timerfd_poll_latency`.
+- **Extended attributes** (`syscall_xattr.cpp`): the twelve calls resolve the file like `open` does (root,
+  working directory, symlinks; the `l` forms take the link itself) and keep the attributes in DuetFS, one 4 KiB
+  block per file and 1024 bytes per value (`-ENOSPC` above). GAP: every other backend answers `-EOPNOTSUPP` and
+  lists nothing. Programs get `user.*` names on regular files and directories; `trusted.*` and `security.*`
+  are `-EPERM` to write and `-ENODATA` to read, any other name is `-EOPNOTSUPP`, and foreign names on a disk
+  are not listed. GAP: the `f` forms answer `-EOPNOTSUPP` for a directory descriptor and for a file renamed or
+  unlinked since the open; ctime is not updated. Host test: `linux_xattr_identity`.
 - **openat2 `RESOLVE_NO_XDEV`** (`GAP:` in `syscall_file.cpp` `DoOpenat2`): refused with `-EINVAL`, the answer of a kernel that predates the flag, until the VFS exposes a mount identity per path component. The `RESOLVE_*` walk expands the same symlink set as the VFS resolver (RamVol and DuetFS).
 - Re-derive the live per-handler inventory with
   `git grep -nE "// (STUB|GAP):" kernel/subsystems/linux`.

@@ -301,7 +301,7 @@ class PidfdStrongIdentityTests(unittest.TestCase):
             "acquired.kfile_ref == nullptr",
             "ScopedProcessRef target(LinuxPidfdAcquireTarget(acquired))",
             "target && core::ProcessLifecycleLoad(target.Get()) == core::ProcessLifecycleState::Exited",
-            "ready |= kEPOLLIN",
+            "ready |= kEpollIn",
         )
         self.assertNotIn("SchedProcessAlive", pidfd)
         self.assertNotIn("first_cluster", pidfd)

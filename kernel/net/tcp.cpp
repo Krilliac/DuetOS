@@ -1144,6 +1144,20 @@ bool PeerClosed(TcbId id)
     return (t->peer_fin_seen || t->state == State::Closed) && t->rcvbuf_count == 0;
 }
 
+PollTokens PollTokensRead(TcbId id)
+{
+    using namespace internal;
+    sync::SpinLockGuard guard(g_tcb_lock);
+    const Tcb* t = TcbFromId(id);
+    if (t == nullptr)
+        return {0, 0, true};
+    if (t->is_listener)
+        return {t->backlog_arrivals, 0, false};
+    // Stream positions: received up to / read up to, and sent up to / queued up to.
+    return {(u64(t->rcv_nxt) << 32) | u32(t->rcv_nxt - t->rcvbuf_count),
+            (u64(t->snd_nxt) << 32) | u32(t->snd_nxt + t->sndbuf_count), t->peer_fin_seen || t->state == State::Closed};
+}
+
 bool GetLocalEndpoint(TcbId id, Ipv4Address* out_ip, u16* out_port)
 {
     using namespace internal;
