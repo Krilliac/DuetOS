@@ -3,6 +3,7 @@
 
 #include "drivers/video/display_info.h"
 #include "drivers/video/framebuffer.h"
+#include "sched/sched.h"
 
 /*
  * DuetOS — Vulkan ICD software rasterizer.
@@ -551,6 +552,8 @@ void RasterizeOne(const VertexV0& v0, const VertexV0& v1, const VertexV0& v2, co
 
     for (i32 py = bb.min_y; py <= bb.max_y; ++py)
     {
+        if (sched::SchedCurrentTaskKillPending())
+            return;
         for (i32 px = bb.min_x; px <= bb.max_x; ++px)
         {
             // Edge functions at this pixel — barycentric weights
@@ -710,10 +713,27 @@ bool ResolveVertexBuffer(const RasterState& st, const u8*& base_out, u64& size_o
     return true;
 }
 
+// How many of `count` elements starting at `first` a buffer of `available`
+// elements can supply. The count is the program's number: without the clamp a
+// draw of 0xFFFFFFFF vertices would step through all of them.
+u32 ClampDrawCount(u32 first, u32 count, u64 available)
+{
+    if (first >= available)
+        return 0;
+    const u64 left = available - first;
+    return (count < left) ? count : static_cast<u32>(left);
+}
+
 } // namespace
 
 void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count)
 {
+    const u8* vb_base = nullptr;
+    u64 vb_size = 0;
+    const bool have_vb = ResolveVertexBuffer(st, vb_base, vb_size);
+    if (have_vb)
+        vertex_count =
+            ClampDrawCount(first_vertex, vertex_count, vb_size / ((st.vertex_format == 1) ? kStrideV1 : kStrideV0));
     if (vertex_count == 0)
         return;
 
@@ -760,9 +780,7 @@ void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count
     RasterTarget tgt{};
     if (!ResolveRenderTarget(st, tgt))
         return;
-    const u8* vb_base = nullptr;
-    u64 vb_size = 0;
-    if (!ResolveVertexBuffer(st, vb_base, vb_size))
+    if (!have_vb)
         return;
     if (tgt.scanout)
     {
@@ -782,6 +800,8 @@ void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count
     {
         for (u32 i = 0; i < vertex_count; ++i)
         {
+            if (sched::SchedCurrentTaskKillPending())
+                return;
             VertexV0 v;
             if (!fetch(first_vertex + i, v))
                 continue;
@@ -794,6 +814,8 @@ void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count
         const u32 line_count = vertex_count / 2u;
         for (u32 i = 0; i < line_count; ++i)
         {
+            if (sched::SchedCurrentTaskKillPending())
+                return;
             VertexV0 a, b;
             if (!fetch(first_vertex + i * 2u, a) || !fetch(first_vertex + i * 2u + 1u, b))
                 continue;
@@ -805,6 +827,8 @@ void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count
     {
         for (u32 i = 0; i + 1u < vertex_count; ++i)
         {
+            if (sched::SchedCurrentTaskKillPending())
+                return;
             VertexV0 a, b;
             if (!fetch(first_vertex + i, a) || !fetch(first_vertex + i + 1u, b))
                 continue;
@@ -815,6 +839,8 @@ void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count
 
     for (u32 t = 0; t < tri_count; ++t)
     {
+        if (sched::SchedCurrentTaskKillPending())
+            return;
         VertexV0 verts[3] = {};
         switch (st.topology)
         {
@@ -861,6 +887,16 @@ void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count
 
 void RasterizeDuetDrawIndexed(const RasterState& st, u32 first_index, u32 index_count, i32 vertex_offset)
 {
+    if (st.has_index_buffer)
+    {
+        BufferRecord ib{};
+        if (SnapshotBufferRecord(st.index_buffer, CurrentOwnerPid(), &ib) && ib.backing != nullptr)
+        {
+            const u64 bytes = (st.index_offset < ib.size) ? ib.size - st.index_offset : 0u;
+            index_count =
+                ClampDrawCount(first_index, index_count, bytes / ((st.index_type == VkIndexType::Uint32) ? 4u : 2u));
+        }
+    }
     if (index_count == 0)
         return;
 
@@ -925,6 +961,8 @@ void RasterizeDuetDrawIndexed(const RasterState& st, u32 first_index, u32 index_
     {
         for (u32 i = 0; i < index_count; ++i)
         {
+            if (sched::SchedCurrentTaskKillPending())
+                return;
             VertexV0 v;
             if (!fetch_vert_at_index(first_index + i, v))
                 continue;
@@ -937,6 +975,8 @@ void RasterizeDuetDrawIndexed(const RasterState& st, u32 first_index, u32 index_
         const u32 line_count = index_count / 2u;
         for (u32 i = 0; i < line_count; ++i)
         {
+            if (sched::SchedCurrentTaskKillPending())
+                return;
             VertexV0 a, b;
             if (!fetch_vert_at_index(first_index + i * 2u, a) || !fetch_vert_at_index(first_index + i * 2u + 1u, b))
                 continue;
@@ -948,6 +988,8 @@ void RasterizeDuetDrawIndexed(const RasterState& st, u32 first_index, u32 index_
     {
         for (u32 i = 0; i + 1u < index_count; ++i)
         {
+            if (sched::SchedCurrentTaskKillPending())
+                return;
             VertexV0 a, b;
             if (!fetch_vert_at_index(first_index + i, a) || !fetch_vert_at_index(first_index + i + 1u, b))
                 continue;
@@ -958,6 +1000,8 @@ void RasterizeDuetDrawIndexed(const RasterState& st, u32 first_index, u32 index_
 
     for (u32 t = 0; t < tri_count; ++t)
     {
+        if (sched::SchedCurrentTaskKillPending())
+            return;
         VertexV0 verts[3] = {};
         switch (st.topology)
         {

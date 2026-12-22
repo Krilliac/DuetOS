@@ -92,7 +92,7 @@ state from "recording" to "executable."
 | `vkCmdClearColorImage` | Writes the clear colour to the image's backing memory. If the image is scanout-backed, the framebuffer's damage rect is widened. |
 | `vkCmdBindPipeline`, `vkCmdBindDescriptorSets`, `vkCmdBindIndexBuffer` | Update tape-local "current state" only. |
 | `vkCmdBindVertexBuffers` | Recorded; the binding-0 buffer + offset feed the software triangle rasterizer at `vkCmdDraw` replay time. |
-| `vkCmdDraw` | Software triangle rasterizer — paints flat-shaded triangles into the bound scanout-backed render target via the DuetOS v0 fixed vertex format (see below). Bumps `vk_triangles_drawn` by `vertex_count / 3` regardless of whether pixels reach the framebuffer. |
+| `vkCmdDraw` | Software triangle rasterizer — paints flat-shaded triangles into the bound scanout-backed render target via the DuetOS v0 fixed vertex format (see below). Bumps `vk_triangles_drawn` by the triangles it walks (see "Long submits and killed programs"), whether or not pixels reach the framebuffer. |
 | `vkCmdDrawIndexed`, `vkCmdDispatch` | Bump a counter. No pixels move (no index-buffer fetch in the rasterizer yet; no shader to run for compute). |
 | `vkCmdCopyBuffer`, `vkCmdCopyImage`, `vkCmdCopyBufferToImage` | Real `memcpy` between mapped backing buffers. |
 | `vkCmdPipelineBarrier`, `vkCmdSetViewport`, `vkCmdSetScissor` | No-op (state recorded, not enforced). |
@@ -107,6 +107,21 @@ the frames are kept, because the program can still reach them. The owner's next
 `vkAllocateMemory` or submit tries again, and so does `VkReapByOwner` at process
 exit. Nothing is refunded or freed before the mapping is gone
 (`BeginMemoryTeardownLocked` / `FinishMemoryTeardown`).
+
+### Long submits and killed programs
+
+A submit replays on the calling thread, inside the syscall, and cancellation is
+cooperative. The replay therefore looks at `SchedCurrentTaskKillPending()` once
+per tape op, triangle, raster row, shaded pixel (or 2x2 quad), blit row and
+compute workgroup. When a kill is pending it unwinds normally, so shader locks,
+pins and deferred frees are released, and `vkQueueSubmit` returns
+`VK_ERROR_DEVICE_LOST`. There is no time budget for a live program: it spends
+its own CPU time.
+
+Fixed-function draws walk only the vertices or indices that the bound buffer
+holds past the start index, whatever count the program passes; `g_triangles_drawn`
+counts the clamped number. Only a primary command buffer may record
+`vkCmdExecuteCommands`, so the replay nests one level deep at most.
 
 ## Software triangle rasterizer (v1)
 

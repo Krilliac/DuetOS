@@ -2978,6 +2978,14 @@ VkResult VkCmdExecuteCommands(VkCommandBuffer cb, u32 count, const VkCommandBuff
     const u64 caller = CurrentOwnerPid();
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        // Only a primary may execute others. A secondary that could would be
+        // able to name itself, and the replay recurses on the kernel stack.
+        if (!HandleInRange(cb, kCmdBufBase) || !PoolIsLiveForCaller(g_cmdbuf_pool, SlotOf(cb, kCmdBufBase), caller) ||
+            g_cmdbuf_data[SlotOf(cb, kCmdBufBase)].is_secondary)
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return VkResult::ErrorInitializationFailed;
+        }
         for (u32 i = 0; i < count; ++i)
         {
             if (!HandleInRange(secondaries[i], kCmdBufBase) ||
@@ -3398,6 +3406,8 @@ void ReplayBlitImage(const CmdRecord& op, u64 owner_pid)
 
     for (u32 dy = 0; dy < dh; ++dy)
     {
+        if (sched::SchedCurrentTaskKillPending())
+            return;
         for (u32 dx = 0; dx < dw; ++dx)
         {
             u32 rgba[4]{};
@@ -3732,6 +3742,11 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid)
 
     for (u32 i = 0; i < op_count; ++i)
     {
+        // The replay runs on the submitting thread, inside its syscall, and
+        // cancellation is cooperative: without this look a killed program
+        // would keep its core until the whole tape is through.
+        if (sched::SchedCurrentTaskKillPending())
+            return;
         CmdRecord op{};
         {
             const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
@@ -4030,6 +4045,9 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
 
     for (u32 i = 0; i < cb_count; ++i)
         ReplayCommandBufferWithOwner(cbs[i], caller);
+    // A replay cut short by a pending kill unwinds like a finished one (pins,
+    // deferred frees and the fence below), but must not claim success.
+    const bool cut_short = sched::SchedCurrentTaskKillPending();
 
     // Unpin all slots and drain any deferred teardowns (including memory or
     // shader objects allocated and freed mid-submit while this submit was
@@ -4102,7 +4120,7 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
         if (has_mem_td)
             (void)FinishMemoryTeardown(mem_td);
     }
-    return VkResult::Success;
+    return cut_short ? VkResult::ErrorDeviceLost : VkResult::Success;
 }
 
 // -------------------------------------------------------------------

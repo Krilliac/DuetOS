@@ -3,6 +3,7 @@
 
 #include "drivers/video/framebuffer.h"
 #include "mm/kheap.h"
+#include "sched/sched.h"
 #include "util/soft_float.h"
 
 /*
@@ -544,6 +545,8 @@ DUET_VK_NOINLINE void PaintTriangleQuad(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, 
             if (!any_pass)
                 continue;
 
+            if (sched::SchedCurrentTaskKillPending())
+                return;
             spirv::QuadFragmentOutputs quad_out[4]{};
             if (!spirv::ExecuteFragmentQuad(fs, "main", quad_in, quad_out))
                 continue;
@@ -890,6 +893,10 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
                     }
                 }
             }
+            // One invocation may take kStepBudget interpreter steps, so a row
+            // is too long to go without a look at a pending kill.
+            if (sched::SchedCurrentTaskKillPending())
+                return;
             u32 color_bits[4]{};
             bool killed = false;
             if (!RunFragmentShader(fs, pixel_xy, interp, varying_n, derivs, color_bits, &killed))
@@ -2429,6 +2436,10 @@ bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_cou
 
     for (u32 t = 0; t < tri_count; ++t)
     {
+        // vertex_count is the program's number and a shader need not read a
+        // buffer, so nothing else ends this loop early.
+        if (sched::SchedCurrentTaskKillPending())
+            break;
         u32 pos[3][4]{};
         for (u32 v = 0; v < 3; ++v)
         {
@@ -2591,7 +2602,7 @@ bool ShaderDispatchCompute(const RasterState& st, u32 group_count_x, u32 group_c
         {
             for (u32 gx = 0; gx < group_count_x; ++gx)
             {
-                if (executed + wg_invocations > cap)
+                if (executed + wg_invocations > cap || sched::SchedCurrentTaskKillPending())
                 {
                     clear_cs_buffers();
                     return executed > 0;
