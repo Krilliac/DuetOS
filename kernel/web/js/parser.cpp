@@ -1799,8 +1799,8 @@ AstNode* ParsePrimary(Parser& p)
             return nullptr;
         n->str = tk.strData;
         n->strLen = tk.strLen;
-        n->reFlags = tk.reFlags;
-        n->reFlagsLen = tk.reFlagsLen;
+        n->reFlags = RegexFlags(tk);
+        n->reFlagsLen = RegexFlagsLen(tk);
         p.Adv();
         return n;
     }
@@ -3019,6 +3019,43 @@ ParseResult Parse(const TokenStream& toks, Arena& arena)
 
     r.program = prog;
     r.ok = true;
+    return r;
+}
+
+ParseResult ParseScript(const char* src, u32 len, Arena& arena, bool copySource)
+{
+    ParseResult r{};
+    const u64 top = arena.TopMark();
+    const u64 mark = arena.Mark();
+    const u64 saved = arena.ScopeBegin();
+    const char* text = src;
+    if (copySource && len != 0)
+    {
+        char* own = static_cast<char*>(arena.Alloc(len, 1));
+        if (own)
+            memcpy(own, src, len);
+        text = own;
+    }
+    if (text || len == 0)
+    {
+        const TokenStream toks = Lex(text, len, arena);
+        if (toks.ok)
+            r = Parse(toks, arena);
+        else
+        {
+            r.errMsg = toks.errMsg;
+            r.errLine = toks.errLine;
+        }
+    }
+    else
+    {
+        r.errMsg = "out of memory for the script text";
+    }
+    arena.ReleaseTop(top);
+    if (r.ok)
+        arena.ScopeAbandon(saved);
+    else
+        arena.ScopeEnd(mark, saved);
     return r;
 }
 

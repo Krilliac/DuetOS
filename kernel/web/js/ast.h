@@ -199,4 +199,10 @@ struct ParseResult
 
 ParseResult Parse(const struct TokenStream& toks, Arena& arena);
 
+// Lex and parse one script. The tokens are released before this returns, and
+// a script that is rejected leaves nothing in the arena. The tree points into
+// the source text; pass `copySource` when that text may change or go away
+// while the tree lives (a page can rewrite its own <script> element).
+ParseResult ParseScript(const char* src, u32 len, Arena& arena, bool copySource);
+
 } // namespace duetos::web::js

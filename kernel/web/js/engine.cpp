@@ -4,14 +4,13 @@
 #include "web/js/ast.h"
 #include "web/js/builtins.h"
 #include "web/js/interp.h"
-#include "web/js/lexer.h"
 #include "web/js/object.h"
 #include "web/js/promise.h"
 
 /*
  * DuetOS — kernel/web/js: public eval entry point.
  *
- * Pipeline: Lex -> Parse -> InstallBuiltins -> iterative VM walk. The
+ * Pipeline: ParseScript (Lex -> Parse) -> InstallBuiltins -> iterative VM walk. The
  * whole pipeline (including the dynamic call-frame stack) runs off a
  * single bump arena so teardown is O(1) with zero heap leaks. The step
  * budget bounds runtime; the arena cap bounds memory; EvalConfig::maxDepth
@@ -43,11 +42,7 @@ Result<void> JsEval(const char* src, u32 len, JsValue* out, char* console_out, u
     if (console_out && console_cap)
         console_out[0] = '\0';
 
-    TokenStream toks = Lex(src, len, arena);
-    if (!toks.ok)
-        return Err{ErrorCode::InvalidArgument};
-
-    ParseResult pr = Parse(toks, arena);
+    ParseResult pr = ParseScript(src, len, arena, false);
     if (!pr.ok)
         return Err{ErrorCode::InvalidArgument};
 

@@ -319,7 +319,7 @@ JsValue EndCallScope(Interp& I, u64 mark, u64 saved, JsValue ret)
         if (!s || (!a.InReleasable(s, mark) && !a.InReleasable(s->data, mark)))
             break;
         const u64 need = sizeof(JsString) + static_cast<u64>(s->len) + 1;
-        if (!a.CanRelease(mark) || a.Capacity() - a.Used() < need + 16)
+        if (!a.CanRelease(mark) || a.Available() < need + 16)
         {
             a.ScopeAbandon(saved);
             return ret;

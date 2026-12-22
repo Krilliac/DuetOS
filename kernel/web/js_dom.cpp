@@ -6,10 +6,10 @@
 #include "web/css.h"
 #include "web/display_list.h"
 #include "web/html.h"
+#include "web/js/ast.h"
 #include "web/js/builtins.h"
 #include "web/js/engine.h"
 #include "web/js/interp.h"
-#include "web/js/lexer.h"
 #include "web/js/object.h"
 #include "web/js/promise.h"
 #include "web/priv_binding.h"
@@ -3140,6 +3140,17 @@ void ResetContextSlot(JsDomContext& c, u8* arenaBuf, u32 arenaBytes)
     c.consoleOutCap = 0;
 }
 
+// Mirror the (cumulative) console output into the caller's buffer.
+void MirrorConsole(JsDomContext& c)
+{
+    if (!c.consoleOut || !c.consoleOutCap)
+        return;
+    const u32 n = c.console.len < c.consoleOutCap ? c.console.len : c.consoleOutCap - 1;
+    for (u32 i = 0; i < n; ++i)
+        c.consoleOut[i] = c.consoleBuf[i];
+    c.consoleOut[n] = '\0';
+}
+
 // Wire a freshly (re)constructed context's interpreter: install the
 // language builtins and the live `document` binding. Returns the status;
 // on failure the context is left not-live.
@@ -3325,17 +3336,30 @@ Result<void> JsDomContextRunScript(JsDomContext* ctx, const char* script, u32 le
 
     Interp& I = ctx->interp;
 
-    // Lex + parse this script's AST into the RETAINED JS arena. (The AST
-    // is reachable only during this eval, but it shares the arena with the
-    // persistent listeners/closures — which is fine: the arena is reset
-    // only by the next Create, and the AST simply becomes dead space until
-    // then. A page runs a bounded number of <script> blocks.)
-    js::TokenStream toks = js::Lex(script, len, ctx->jsArena);
-    if (!toks.ok)
-        return Err{ErrorCode::InvalidArgument};
-    js::ParseResult pr = js::Parse(toks, ctx->jsArena);
+    // Parse this script into the RETAINED JS arena: its closures (listeners,
+    // timers) run the tree later. The source is copied there too, because
+    // `script` is usually the <script> element's own text, which page code can
+    // overwrite in place. The arena is reset only by the next Create.
+    js::ParseResult pr = js::ParseScript(script, len, ctx->jsArena, true);
     if (!pr.ok)
+    {
+        ctx->console.PutZ("[web] script error, line ");
+        char digits[10];
+        u32 nd = 0;
+        u32 line = pr.errLine;
+        do
+        {
+            digits[nd++] = static_cast<char>('0' + line % 10u);
+            line /= 10u;
+        } while (line != 0);
+        while (nd != 0)
+            ctx->console.PutC(digits[--nd]);
+        ctx->console.PutZ(": ");
+        ctx->console.PutZ(pr.errMsg ? pr.errMsg : "syntax error");
+        ctx->console.PutC('\n');
+        MirrorConsole(*ctx);
         return Err{ErrorCode::InvalidArgument};
+    }
 
     // Each RunScript gets a fresh step budget and starts from the normal
     // flow state; the global env + DomCtx (listeners) carry over.
@@ -3362,14 +3386,7 @@ Result<void> JsDomContextRunScript(JsDomContext* ctx, const char* script, u32 le
         }
     }
 
-    // Mirror the (cumulative) console output into the caller's buffer.
-    if (ctx->consoleOut && ctx->consoleOutCap)
-    {
-        u32 n = ctx->console.len < ctx->consoleOutCap ? ctx->console.len : ctx->consoleOutCap - 1;
-        for (u32 i = 0; i < n; ++i)
-            ctx->consoleOut[i] = ctx->consoleBuf[i];
-        ctx->consoleOut[n] = '\0';
-    }
+    MirrorConsole(*ctx);
 
     if (!r)
         return Err{r.error()};
