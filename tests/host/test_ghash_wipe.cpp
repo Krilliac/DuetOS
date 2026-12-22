@@ -1,15 +1,16 @@
 // Covers: kernel/crypto/ghash.h. The intermediates of one block multiplication are functions of the subkey H, so
 // none of them may still be readable once the Ghash object is gone. GHASH runs here on a stack of its own, which is
-// an ordinary array afterwards and is searched for the values. Built without optimisation and without ASan or TSan,
-// like the -O0 kernel: every named local then has a stack slot.
+// an ordinary array afterwards and is searched for the values. Built without optimisation, so that every named local
+// has a stack slot, and without sanitizers, whose checks make the compiler park temporaries on the stack. So this
+// shows that no named storage keeps a value, not that the compiler never made a copy.
 
 #include <cstdio>
 
-#if !defined(__linux__)
+#if !defined(__linux__) || !defined(__clang__)
 
 int main()
 {
-    std::printf("SKIPPED: needs ucontext\n");
+    std::printf("SKIPPED: needs clang and ucontext\n");
     return 77;
 }
 

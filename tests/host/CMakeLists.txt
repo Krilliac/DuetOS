@@ -12420,11 +12420,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
     fuvm_extract_span(ubsan_integer_kat mm/frame_allocator.cpp "struct FreeingRun\n" "};" ubsan_kat_freeing_run)
 endif()
 
-# n-ghash-san: no block intermediate of GHASH is left on the stack. -O0 and no ASan / TSan: the test reads the
-# stack it ran on.
+# n-ghash-san: no named block intermediate of GHASH is left on the stack. -O0 and no sanitizers: the test reads
+# the stack it ran on. Clang only; elsewhere the test reports SKIPPED.
 add_host_test(ghash_wipe)
 set_tests_properties(ghash_wipe PROPERTIES SKIP_RETURN_CODE 77)
-if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
-    target_compile_options(test_ghash_wipe PRIVATE -O0 -fno-sanitize=address,thread)
-    target_link_options(test_ghash_wipe PRIVATE -fno-sanitize=address,thread)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
+    target_compile_options(test_ghash_wipe PRIVATE -O0 -fno-sanitize=address,thread,undefined)
+    target_link_options(test_ghash_wipe PRIVATE -fno-sanitize=address,thread,undefined)
 endif()

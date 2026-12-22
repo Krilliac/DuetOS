@@ -17,6 +17,9 @@
  * same time for all operands, which holds for x86-64 and for current arm64 cores.
  *
  * Header-only: the block loop inlines into its caller. No allocation, no locks; an object belongs to one thread.
+ *
+ * Bits are shifted out of unsigned words on purpose, so the functions that do it carry DUETOS_NO_SANITIZE_UWRAP
+ * for the x86_64-debug-san preset.
  */
 
 namespace duetos::crypto
@@ -33,7 +36,7 @@ inline u64 LoadBe64(const u8* p)
     return v;
 }
 
-inline void StoreBe64(u8* p, u64 v)
+DUETOS_NO_SANITIZE_UWRAP inline void StoreBe64(u8* p, u64 v)
 {
     for (u32 i = 8; i-- > 0; v >>= 8)
         p[i] = static_cast<u8>(v);
@@ -60,7 +63,7 @@ DUETOS_NO_SANITIZE_WRAP inline u64 ClMulLow(u64 x, u64 y)
 }
 
 /// The bits of x in reverse order. Reversing both factors reverses their product, which gives the high half.
-inline u64 ReverseBits(u64 x)
+DUETOS_NO_SANITIZE_UWRAP inline u64 ReverseBits(u64 x)
 {
     x = ((x & 0x5555555555555555ULL) << 1) | ((x >> 1) & 0x5555555555555555ULL);
     x = ((x & 0x3333333333333333ULL) << 2) | ((x >> 2) & 0x3333333333333333ULL);
@@ -72,7 +75,9 @@ inline u64 ReverseBits(u64 x)
 
 } // namespace ghash_detail
 
-/// One GHASH computation under the subkey H = E_K(0^128). Key-derived state is wiped on destruction.
+/// One GHASH computation under the subkey H = E_K(0^128). Key-derived state, the block intermediates included, is
+/// kept in the object and wiped on destruction. Copies in registers, compiler spills (many under -O0 with UBSan) and
+/// the frames of the helpers are out of reach of C++ and are not wiped.
 class Ghash
 {
   public:
@@ -115,43 +120,53 @@ class Ghash
     }
 
   private:
+    /// Intermediates of Block. A member so that one wipe per object covers them; a wipe per block costs speed.
+    struct Scratch
+    {
+        u64 hi, lo, hi_rev, lo_rev;
+        u64 ll, hh, mid, ll_rev, hh_rev, mid_rev;
+        u64 v0, v1, v2, v3;
+    };
+
     /// Y = (Y xor X) * H.
-    void Block(u64 x_hi, u64 x_lo)
+    DUETOS_NO_SANITIZE_UWRAP void Block(u64 x_hi, u64 x_lo)
     {
         using ghash_detail::ClMulLow;
         using ghash_detail::ReverseBits;
-        const u64 hi = m_y_hi ^ x_hi;
-        const u64 lo = m_y_lo ^ x_lo;
-        const u64 hi_rev = ReverseBits(hi);
-        const u64 lo_rev = ReverseBits(lo);
+        Scratch& s = m_scratch;
+        s.hi = m_y_hi ^ x_hi;
+        s.lo = m_y_lo ^ x_lo;
+        s.hi_rev = ReverseBits(s.hi);
+        s.lo_rev = ReverseBits(s.lo);
 
         // Karatsuba: three products for the low halves, three on reversed operands for the high halves.
-        const u64 ll = ClMulLow(lo, m_h_lo);
-        const u64 hh = ClMulLow(hi, m_h_hi);
-        const u64 mid = ClMulLow(hi ^ lo, m_h_mid) ^ ll ^ hh;
-        const u64 ll_rev = ClMulLow(lo_rev, m_h_lo_rev);
-        const u64 hh_rev = ClMulLow(hi_rev, m_h_hi_rev);
-        const u64 mid_rev = ClMulLow(hi_rev ^ lo_rev, m_h_mid_rev) ^ ll_rev ^ hh_rev;
+        s.ll = ClMulLow(s.lo, m_h_lo);
+        s.hh = ClMulLow(s.hi, m_h_hi);
+        s.mid = ClMulLow(s.hi ^ s.lo, m_h_mid) ^ s.ll ^ s.hh;
+        s.ll_rev = ClMulLow(s.lo_rev, m_h_lo_rev);
+        s.hh_rev = ClMulLow(s.hi_rev, m_h_hi_rev);
+        s.mid_rev = ClMulLow(s.hi_rev ^ s.lo_rev, m_h_mid_rev) ^ s.ll_rev ^ s.hh_rev;
 
         // The 255-bit product, v3 highest.
-        u64 v0 = ll;
-        u64 v1 = (ReverseBits(ll_rev) >> 1) ^ mid;
-        u64 v2 = hh ^ (ReverseBits(mid_rev) >> 1);
-        u64 v3 = ReverseBits(hh_rev) >> 1;
+        s.v0 = s.ll;
+        s.v1 = (ReverseBits(s.ll_rev) >> 1) ^ s.mid;
+        // The call stands first: -O0 would otherwise park a copy of hh on the stack around it.
+        s.v2 = (ReverseBits(s.mid_rev) >> 1) ^ s.hh;
+        s.v3 = ReverseBits(s.hh_rev) >> 1;
 
         // GCM numbers bits from the other end, which leaves the product one bit too low.
-        v3 = (v3 << 1) | (v2 >> 63);
-        v2 = (v2 << 1) | (v1 >> 63);
-        v1 = (v1 << 1) | (v0 >> 63);
-        v0 = v0 << 1;
+        s.v3 = (s.v3 << 1) | (s.v2 >> 63);
+        s.v2 = (s.v2 << 1) | (s.v1 >> 63);
+        s.v1 = (s.v1 << 1) | (s.v0 >> 63);
+        s.v0 = s.v0 << 1;
 
         // Reduce by x^128 + x^7 + x^2 + x + 1, one word at a time.
-        v2 ^= v0 ^ (v0 >> 1) ^ (v0 >> 2) ^ (v0 >> 7);
-        v1 ^= (v0 << 63) ^ (v0 << 62) ^ (v0 << 57);
-        v3 ^= v1 ^ (v1 >> 1) ^ (v1 >> 2) ^ (v1 >> 7);
-        v2 ^= (v1 << 63) ^ (v1 << 62) ^ (v1 << 57);
-        m_y_hi = v3;
-        m_y_lo = v2;
+        s.v2 ^= s.v0 ^ (s.v0 >> 1) ^ (s.v0 >> 2) ^ (s.v0 >> 7);
+        s.v1 ^= (s.v0 << 63) ^ (s.v0 << 62) ^ (s.v0 << 57);
+        s.v3 ^= s.v1 ^ (s.v1 >> 1) ^ (s.v1 >> 2) ^ (s.v1 >> 7);
+        s.v2 ^= (s.v1 << 63) ^ (s.v1 << 62) ^ (s.v1 << 57);
+        m_y_hi = s.v3;
+        m_y_lo = s.v2;
     }
 
     u64 m_h_hi;
@@ -162,6 +177,7 @@ class Ghash
     u64 m_h_mid_rev;
     u64 m_y_hi = 0;
     u64 m_y_lo = 0;
+    Scratch m_scratch = {};
 };
 
 } // namespace duetos::crypto
