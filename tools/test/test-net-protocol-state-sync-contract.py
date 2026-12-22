@@ -409,7 +409,7 @@ class NetProtocolStateSyncContractTests(unittest.TestCase):
             "snapshot.stage == DhcpState::Stage::Requesting",
             "!IpEq(server_id, snapshot.server_ip)",
             "!IpEq(yiaddr, snapshot.offered_ip)",
-            "current.stage != DhcpState::Stage::Requesting",
+            "current.stage != snapshot.stage",
             "!IpEq(current.server_ip, snapshot.server_ip)",
             "!IpEq(current.offered_ip, snapshot.offered_ip)",
         ):

@@ -176,7 +176,11 @@ class PcnetRestartContract(unittest.TestCase):
         )
         stop = function_body(SOURCE, "StopHardwareAndDisarm")
         ordered(stop, "WriteCsr(ctx, 0, contract::kCsr0Stop)", "DisableBusMaster", "RestoreSafePciCommand")
-        self.assertLess(stop.index("bus_master_disabled"), stop.index("ctx.dma_published = false"))
+        # The only other way out is an empty slot; dead registers are not enough.
+        absent, proven = stop.split("return true;", 1)
+        ordered(absent, "if (PciFunctionAbsent(ctx.pci_address))", "ctx.dma_published = false")
+        self.assertEqual(absent.count("ctx.dma_published = false"), 1)
+        self.assertLess(proven.index("bus_master_disabled"), proven.index("ctx.dma_published = false"))
         abort = function_body(SOURCE, "AbortUnstartedBringUp")
         ordered(abort, "worker_released", "worker_released && StopHardwareAndDisarm")
 

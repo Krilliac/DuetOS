@@ -58,7 +58,7 @@ bool RecordTx(void*, u32, const void* frame, u64 length)
         return true;
     const u8* const d = f + 42;
     Sent sent{};
-    sent.tick = time::g_shim_ticks;
+    sent.tick = time::g_host_ticks;
     sent.xid = (u32(d[4]) << 24) | (u32(d[5]) << 16) | (u32(d[6]) << 8) | d[7];
     std::memcpy(sent.source.octets, f + 26, 4);
     std::memcpy(sent.target.octets, f + 30, 4);
@@ -152,8 +152,8 @@ void Wait(u64 seconds)
 {
     for (u64 i = 0; i < seconds; ++i)
     {
-        time::g_shim_ticks += kSecond;
-        DhcpTick(time::g_shim_ticks);
+        time::g_host_ticks += kSecond;
+        DhcpTick(time::g_host_ticks);
     }
 }
 
@@ -164,7 +164,7 @@ void NewInterface()
     g_binding = kInvalidNetInterfaceBinding;
     g_sent.clear();
     g_link_accepts = true;
-    time::g_shim_ticks += 1000 * kSecond;
+    time::g_host_ticks += 1000 * kSecond;
     EXPECT_TRUE(NetStackBindInterfaceOwned(0, kOurMac, kNone, RecordTx, nullptr, &g_binding));
 }
 
@@ -244,7 +244,7 @@ void TestUserCanAskAgain()
     NewInterface();
     EXPECT_TRUE(DhcpStart(0));
     EXPECT_FALSE(DhcpStart(0));
-    time::g_shim_ticks += 5 * kSecond;
+    time::g_host_ticks += 5 * kSecond;
     EXPECT_TRUE(DhcpStart(0));
     EXPECT_EQ(CountOf(1), 2u);
 }
@@ -344,7 +344,7 @@ void TestRenewalDoesNotEnterATunnel()
 void TestEndlessLeaseIsLeftAlone()
 {
     Lease(0xFFFFFFFFu);
-    time::g_shim_ticks += 0xFFFFFFFFull * kSecond;
+    time::g_host_ticks += 0xFFFFFFFFull * kSecond;
     Wait(5);
     EXPECT_TRUE(g_sent.empty());
     EXPECT_TRUE(DhcpLeaseRead(0).valid);
@@ -399,7 +399,7 @@ void TestHealthPollServesEveryInterface()
     EXPECT_TRUE(DhcpStart(0));
     for (u32 i = 0; i < 10; ++i)
     {
-        time::g_shim_ticks += kSecond;
+        time::g_host_ticks += kSecond;
         NetHealthPoll();
     }
     EXPECT_TRUE(CountOf(1) >= 2u);
