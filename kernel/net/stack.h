@@ -903,11 +903,11 @@ struct DhcpLease
 /// creating DHCP state when the interface is statically configured.
 bool DhcpStart(u32 iface_index);
 
-/// Do what is due at tick `now` (time::TickCount) on every interface: resend
+/// Do what is due now on every interface: resend
 /// after 4, 8, 16, 32, 64 s; start over when a REQUEST got no answer three
-/// times; renew at T1, rebind at T2, drop the address at expiry. Task context,
-/// one caller, about once a second (NetHealthPoll).
-void DhcpTick(u64 now);
+/// times; renew at T1, rebind at T2, drop the address at expiry. Time asleep in
+/// S3 counts. Task context, one caller, about once a second (NetHealthPoll).
+void DhcpTick();
 
 /// Active lease across all interfaces: the first valid lease scanning
 /// from iface 0 upward (so the wired NIC wins when it has one). For

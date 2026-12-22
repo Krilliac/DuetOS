@@ -1902,7 +1902,7 @@ void NetRegistrySetLinkState(u32 iface_index, bool link_up)
 void NetHealthPoll()
 {
     // First: USB adapters use DHCP too and are not in this registry.
-    ::duetos::net::DhcpTick(::duetos::time::TickCount());
+    ::duetos::net::DhcpTick();
     {
         sync::SpinLockGuard guard(g_nic_registry_lock);
         if (g_nic_registry_state != NicRegistryState::Running)

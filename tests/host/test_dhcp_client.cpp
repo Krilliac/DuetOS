@@ -171,7 +171,7 @@ void Wait(u64 seconds)
     for (u64 i = 0; i < seconds; ++i)
     {
         time::g_host_ticks += kSecond;
-        DhcpTick(time::g_host_ticks);
+        DhcpTick();
     }
 }
 

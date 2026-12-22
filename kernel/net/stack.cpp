@@ -51,6 +51,7 @@
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
 #include "time/realtime_floor.h"
+#include "time/timekeeper.h"
 #include "util/string.h"
 #include "util/compiler.h"
 #include "util/random.h"
@@ -699,7 +700,7 @@ struct DhcpState
     u32 acked_xid;
     bool arp_seed_pending;
     DhcpLease lease; // valid while the address may be used, renewal included
-    // Ticks. DhcpTick acts on them.
+    // DhcpNowTicks(). DhcpTick acts on them.
     u32 sends; // of the current message
     u64 started_tick;
     u64 last_tx_tick;
@@ -2638,6 +2639,14 @@ void DhcpBuildPayload(u8* buf, u64 cap, u8 msg_type, u32 xid, const MacAddress& 
 
 constexpr u64 kDhcpHz = ::duetos::arch::kTickFrequencyHz;
 constexpr u64 kDhcpNever = ~u64(0);
+
+// The clock of every DHCP deadline. TickCount() stands still in S3; the server
+// goes on counting, so the time asleep belongs to the lease.
+u64 DhcpNowTicks()
+{
+    return NowTicks() + ::duetos::time::BoottimeOffsetNs() / (1000000000ull / kDhcpHz);
+}
+
 constexpr u32 kDhcpEndlessLease = 0xFFFFFFFFu;
 // A REQUEST nobody answers this often (28 s): the server that made the offer is
 // gone or never was one. Start over, so that another server gets a chance.
@@ -2894,7 +2903,7 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
             // must not get us to answer at wire speed.
             if (extends)
                 refused.expiry_tick = 0;
-            DhcpDiscoverLocked(refused, iface_index, snapshot.binding_generation, NowTicks(), random);
+            DhcpDiscoverLocked(refused, iface_index, snapshot.binding_generation, DhcpNowTicks(), random);
         }
         sync::SpinLockRelease(g_dhcp_lock, state_flags);
         if (current_exchange && extends)
@@ -2925,7 +2934,7 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
         current.server_ip = server_id;
         current.stage = DhcpState::Stage::Requesting;
         current.sends = 0;
-        DhcpNoteSendLocked(current, NowTicks(), random);
+        DhcpNoteSendLocked(current, DhcpNowTicks(), random);
         const DhcpTxSnapshot request = DhcpSnapshotLocked(current);
         sync::SpinLockRelease(g_dhcp_lock, state_flags);
 
@@ -3090,7 +3099,7 @@ bool DhcpStart(u32 iface_index)
 
     const u64 random = ::duetos::core::RandomU64();
     const u64 jitter = ::duetos::core::RandomU64();
-    const u64 now = NowTicks();
+    const u64 now = DhcpNowTicks();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_dhcp_lock);
     DhcpState& state = g_dhcp[iface_index];
     const bool asking = state.stage == DhcpState::Stage::Discovering || state.stage == DhcpState::Stage::Requesting;
@@ -3174,8 +3183,9 @@ void DhcpTickInterface(u32 iface_index, u64 now)
 
 } // namespace
 
-void DhcpTick(u64 now)
+void DhcpTick()
 {
+    const u64 now = DhcpNowTicks();
     for (u32 i = 0; i < kMaxInterfaces; ++i)
         DhcpTickInterface(i, now);
 }

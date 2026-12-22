@@ -121,6 +121,9 @@ static boot is tested directly instead of being misreported as a DHCP failure.
   renew. At 7/8 (or option 59) it asks every server. When the lease runs out, or
   the server refuses the renewal, the address, gateway and DNS server are taken
   off the interface and the search starts again.
+- Time asleep in S3 counts towards all of this: `DhcpNowTicks` is the tick count
+  plus `BoottimeOffsetNs()`. An address whose lease ran out while the machine
+  slept goes at the first poll after the resume.
 - DHCP never enters a tunnel, the unicast renewal included.
 
 `DhcpStart` (shell `dhcp renew`, the network panel) replaces a transaction older

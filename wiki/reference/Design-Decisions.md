@@ -19146,3 +19146,6 @@ Rejected:
   identifier is whatever it writes into option 54.
 - Keeping an address after its lease ran out until a new one arrives: the server
   may have given it to somebody else (RFC 2131 4.4.5).
+- `TickCount()` as the clock of the deadlines: it stands still in S3, so an
+  address that ran out overnight stayed in use. Moving the deadlines in
+  `NetSuspendResume` instead would need a second place that knows them all.
