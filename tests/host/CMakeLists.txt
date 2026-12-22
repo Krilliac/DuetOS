@@ -12083,4 +12083,13 @@ endfunction()
 if(UNIX AND NOT MSVC)
     # A reservation given back while a kernel write lease covers part of it.
     host_as_world(as_reservation_lease)
+    # Process exit while a truncate holds a reference on the address space.
+    host_as_world(exit_as_shared_ref)
+    fuvm_extract_span(
+        exit_as_shared_ref
+        proc/process.cpp
+        "    // Drop the AS reference we took at create."
+        "arch::SerialWrite(\"[proc] release: post-AS\\n\");"
+        eas_teardown_as_step
+    )
 endif()
