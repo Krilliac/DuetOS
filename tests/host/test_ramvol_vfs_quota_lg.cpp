@@ -1909,7 +1909,8 @@ void TestFc1CommitErrorLoggedAndReturned()
     EXPECT_EQ(fs::VfsQuotaReserveLocked(&g_proc, 0u, 4096u, &st), 0);
     EXPECT_TRUE(st.active);
     g_quota_warn_logs.store(0u);
-    const i64 rc = fs::VfsQuotaFinishWrite(&st, true, 0u, 4096ull * 100ull);
+    // 100 blocks written against a reservation of one: the late charge passes the limit.
+    const i64 rc = fs::VfsQuotaFinishWrite(&st, true, 4096ull * 100ull, 0u);
     EXPECT_TRUE(rc < 0);
     EXPECT_FALSE(st.lock_held);
     EXPECT_FALSE(st.active);

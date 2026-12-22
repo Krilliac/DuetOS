@@ -20953,3 +20953,17 @@ Ruled out:
   session would lose what was on it.
 - A third console for the TTY form: a second gate to keep opaque, for a
   screen that already has one.
+
+## 2026-12-22: a truncate refunds at most what the uid has charged
+
+A file older than the quota was never charged, and `QuotaRelease` refuses a
+refund larger than the charge, so emptying such a file refunded nothing and
+left the user at the hard limit. `QuotaReleaseCapped` releases a write's
+reservation exactly and caps the rest, under one lock hold; the truncate and
+delete routes both use it.
+
+Ruled out:
+
+- Making `QuotaRelease` cap: its `UnderflowBlocked` finds accounting bugs.
+- Reading the usage and then releasing: two shrinks between the two steps ask
+  for the same blocks and one refund is lost.

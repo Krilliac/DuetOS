@@ -530,6 +530,37 @@ void TestQuotaSelfTestAndHelpers()
 
 } // namespace
 
+// The capped release: the exact part is strict, the rest stops at what the uid
+// is still charged, and a uid without an entry gets nothing back.
+void TestReleaseCapped()
+{
+    QuotaResetAll();
+    EXPECT_EQ(QuotaReleaseCapped(1u, 10u, 0ull, 1ull, 0ull), QuotaStatus::NotTracked);
+    EXPECT_EQ(QuotaInitVolume(1u, 100ull, 100ull, 60ull, 60ull), QuotaStatus::Ok);
+    EXPECT_EQ(QuotaReleaseCapped(1u, 10u, 0ull, 5ull, 5ull), QuotaStatus::Ok);
+    EXPECT_EQ(QuotaReleaseCapped(1u, 10u, 1ull, 0ull, 0ull), QuotaStatus::UnderflowBlocked);
+    EXPECT_EQ(QuotaCharge(1u, 10u, 4ull, 2ull, 1ull), QuotaStatus::Ok);
+    EXPECT_EQ(QuotaCharge(1u, 11u, 7ull, 1ull, 1ull), QuotaStatus::Ok);
+
+    // More exact blocks than charged: nothing moves, whatever the capped part.
+    EXPECT_EQ(QuotaReleaseCapped(1u, 10u, 5ull, 1ull, 1ull), QuotaStatus::UnderflowBlocked);
+    QuotaEntry e{};
+    EXPECT_EQ(QuotaQuery(1u, 10u, &e), QuotaStatus::Ok);
+    EXPECT_EQ(e.blocks_used, 4ull);
+    EXPECT_EQ(e.inodes_used, 2ull);
+
+    // The largest capped part neither wraps nor touches the other uid.
+    EXPECT_EQ(QuotaReleaseCapped(1u, 10u, 3ull, ~0ull, ~0ull), QuotaStatus::Ok);
+    EXPECT_EQ(QuotaQuery(1u, 10u, &e), QuotaStatus::Ok);
+    EXPECT_EQ(e.blocks_used, 0ull);
+    EXPECT_EQ(e.inodes_used, 0ull);
+    QuotaVolume v{};
+    EXPECT_EQ(QuotaQueryVolume(1u, &v), QuotaStatus::Ok);
+    EXPECT_EQ(v.used_blocks, 7ull);
+    EXPECT_EQ(v.used_inodes, 1ull);
+    QuotaResetAll();
+}
+
 int main()
 {
     TestVolumeInitAndTeardown();
@@ -541,5 +572,6 @@ int main()
     TestEntryTableSaturation();
     TestConcurrentSpinlockIntegrity();
     TestQuotaSelfTestAndHelpers();
+    TestReleaseCapped();
     return duetos_host_test::finish_main("disk_quotas_wave20");
 }

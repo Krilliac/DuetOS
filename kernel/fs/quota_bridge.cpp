@@ -78,16 +78,6 @@ constinit sync::SpinLock g_bridge_lock = {};
 using BridgeLockGuard = sync::SpinLockGuard;
 #endif
 
-constexpr bool CheckedAddU64(u64 lhs, u64 rhs, u64* out)
-{
-    if (rhs > kU64Max - lhs)
-    {
-        return false;
-    }
-    *out = lhs + rhs;
-    return true;
-}
-
 class BufWriter
 {
   public:
@@ -764,16 +754,9 @@ QuotaStatus QuotaCommitWrite(QuotaReservation* res, u64 final_size_bytes, u64 ol
     }
     else
     {
-        const u64 shrunk_blocks = old_blocks - final_blocks;
-        u64 total_release = 0ull;
-        if (!CheckedAddU64(reserved, shrunk_blocks, &total_release))
-        {
-            return QuotaStatus::UnderflowBlocked;
-        }
-        if (total_release > 0ull)
-        {
-            st = QuotaRelease(res->volume_id, res->uid, total_release, 0ull);
-        }
+        // The reservation was charged; the shrunk part may never have been (a file
+        // older than the quota), so it only takes what the uid is still charged.
+        st = QuotaReleaseCapped(res->volume_id, res->uid, reserved, old_blocks - final_blocks, 0ull);
     }
 
     if (st != QuotaStatus::Ok)

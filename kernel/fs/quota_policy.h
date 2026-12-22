@@ -37,8 +37,8 @@
  * (RamVol: the recorded creator), capped at what that user has charged. A
  * file a program wrote and the desktop (Files, Trash) deletes stays counted
  * until `quota off` then `on`; a file the kernel wrote, or one older than the
- * quota, and a program deletes is refunded though never charged - revisit
- * with a filesystem that stores owners.
+ * quota, and a program deletes or truncates is refunded though never charged -
+ * revisit with a filesystem that stores owners.
  *
  * Context: boot and task context, never IRQ (a spinlock guards the table;
  * the /QUOTA.DAT calls sleep on their own mutex and need the scheduler).
