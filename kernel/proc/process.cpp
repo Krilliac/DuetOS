@@ -21,6 +21,7 @@
 #include "drivers/video/cursor.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
+#include "fs/dir_snapshot.h"
 #include "fs/file_route.h"
 #include "fs/io_uring.h"
 #include "fs/locks.h"
@@ -3004,15 +3005,8 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     // Free any directory-iteration snapshots the process leaked
     // by exiting without CloseHandle on its FindFirstFile pairs.
     // Idempotent — slots already freed by a dirfd KFile destroy
-    // (above) are skipped via the entries-null guard.
-    for (u64 i = 0; i < Process::kWin32DirCap; ++i)
-    {
-        if (p->win32_dirs[i].entries != nullptr)
-        {
-            mm::KFree(p->win32_dirs[i].entries);
-            p->win32_dirs[i].entries = nullptr;
-        }
-    }
+    // (above) are skipped.
+    fs::DirSnapshotCloseAll(p);
 
     if (observable_exit)
         arch::SerialWrite("[proc] release: post-win32_dirs\n");

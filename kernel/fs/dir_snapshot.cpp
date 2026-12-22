@@ -845,4 +845,16 @@ void DirSnapshotClose(core::Process* proc, u32 slot)
     DirSnapshotFreeEntries(detached);
 }
 
+void DirSnapshotCloseAll(core::Process* proc)
+{
+    for (u32 i = 0; i < core::Process::kWin32DirCap; ++i)
+    {
+        if (proc->win32_dirs[i].entries != nullptr)
+        {
+            mm::KFree(proc->win32_dirs[i].entries);
+            proc->win32_dirs[i].entries = nullptr;
+        }
+    }
+}
+
 } // namespace duetos::fs

@@ -76,4 +76,7 @@ void DirSnapshotFreeEntries(void* entries);
 /// snapshot entries array. Safe on already-closed slots.
 void DirSnapshotClose(core::Process* proc, u32 slot);
 
+/// Close every snapshot `proc` still has. Runs when the process exits.
+void DirSnapshotCloseAll(core::Process* proc);
+
 } // namespace duetos::fs
