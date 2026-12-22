@@ -258,6 +258,7 @@ void CmdLookup(const char* name)
         return;
     }
     net::DnsQueryReceipt receipt = net::kInvalidDnsQueryReceipt;
+    const net::DnsQueryHold hold(receipt); // given back on every way out
     if (!net::NetDnsQueryA(iface, cfg.dns, name, &receipt))
     {
         Out("RESOLVER LOOKUP FAIL ");
@@ -268,7 +269,7 @@ void CmdLookup(const char* name)
         SetExit(1);
         return;
     }
-    bool no_such_name = false;
+    const char* why = ": no answer)";
     for (u32 i = 0; i <= kLookupWaitTicks; ++i)
     {
         const net::DnsResult r = net::NetDnsResultWait(receipt, 1);
@@ -286,7 +287,10 @@ void CmdLookup(const char* name)
         }
         if (r.superseded)
         {
-            no_such_name = r.no_such_name;
+            if (r.no_such_name)
+                why = ": no such name)";
+            else if (r.server_failed)
+                why = ": the server could not answer)";
             break;
         }
     }
@@ -294,7 +298,7 @@ void CmdLookup(const char* name)
     Out(name);
     Out(" (via ");
     Out(RouteName(route));
-    OutLn(no_such_name ? ": no such name)" : ": no answer)");
+    OutLn(why);
     SetExit(1);
 }
 
@@ -304,10 +308,10 @@ void CmdCacheList()
     u32 slots = 0;
     u32 listed = 0;
     net::DnsCacheView view{};
-    (void)net::NetDnsCacheRead(0, &view, &slots);
+    (void)net::resolver::CacheRead(0, &view, &slots);
     for (u32 i = 0; i < slots; ++i)
     {
-        if (!net::NetDnsCacheRead(i, &view, nullptr))
+        if (!net::resolver::CacheRead(i, &view, nullptr))
             continue;
         ++listed;
         Out(view.name);

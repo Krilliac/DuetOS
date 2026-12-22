@@ -2393,6 +2393,7 @@ bool ResolveHost(const char* host, net::Ipv4Address* out)
     // superseded receipt never completes; net/dns_retry.h decides when to
     // re-issue it, when to re-send a lost datagram and when to give up.
     net::DnsQueryReceipt receipt = net::kInvalidDnsQueryReceipt;
+    const net::DnsQueryHold hold(receipt); // given back on every way out
     if (!net::NetDnsQueryA(iface_index, config.dns, host, &receipt))
         return false;
     net::DnsRetryState retry{};

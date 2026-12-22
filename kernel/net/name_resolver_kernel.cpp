@@ -274,12 +274,15 @@ void EncryptedLeave()
 constinit u64 g_session_seen = 0; // auth session generation the DNS cache was filled under
 
 // The names in the cache say what the last user looked up: a new login session starts with an empty one. Checked on
-// every lookup, because the single auth session-change hook belongs to security/grace.cpp.
+// every lookup and listing, because the single auth session-change hook belongs to security/grace.cpp.
 void FlushOnSessionChange()
 {
     const u64 generation = core::AuthCurrentSession().generation;
-    if (__atomic_exchange_n(&g_session_seen, generation, __ATOMIC_ACQ_REL) != generation)
-        NetDnsCacheFlush();
+    if (__atomic_load_n(&g_session_seen, __ATOMIC_ACQUIRE) == generation)
+        return;
+    // Emptied before it counts as seen: a second caller meanwhile must not find the old names either.
+    NetDnsCacheFlush();
+    __atomic_store_n(&g_session_seen, generation, __ATOMIC_RELEASE);
 }
 
 DnsRoute RouteHook(const char* name, u64 /*owner*/)
@@ -476,6 +479,12 @@ ResolverCounters CountersRead()
 {
     const sync::SpinLockGuard guard(g_lock);
     return g_counters;
+}
+
+bool CacheRead(u32 index, DnsCacheView* out, u32* out_slots)
+{
+    FlushOnSessionChange();
+    return NetDnsCacheRead(index, out, out_slots);
 }
 
 #if defined(DUETOS_HOST_TEST)

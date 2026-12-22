@@ -3,11 +3,18 @@
 //   - several lookups run at once, identical ones share a packet, and each receipt reads only its own answer;
 //   - nothing that fails the transaction checks (source, port, id, question) can complete a lookup or be cached;
 //   - one process cannot push another one's lookup out, not even one it shares, and cannot lock the kernel out.
+// and kernel/net/dns_resolve.cpp (n-dns-bounds): a lookup nobody waits for any more gives its place back at once,
+// whether its caller timed out, was killed or got a server failure; a full table means "try again".
 
+#include "net/dns_resolve.h"
+#include "sched/sched.h"
 #include "tcp_wire_harness.h"
 #include "time/tick.h" // w2i_tick_shim: controllable TickCount()
+#include "util/random.h"
 
+#include <functional>
 #include <string>
+#include <utility>
 
 namespace duetos::net
 {
@@ -36,6 +43,10 @@ const Ipv4Address kOtherResolver{{10, 0, 0, 21}};
         if (!ok_)                                                                                                      \
             return;                                                                                                    \
     } while (false)
+
+// Runs once per tick that a blocking call sleeps: the resolver, or another thread.
+std::function<void()> g_each_tick;
+bool g_killed = false;
 
 struct Query
 {
@@ -158,6 +169,8 @@ void Prepare()
     ResetStack();
     ArpInsert(0, kOtherResolver, kPeerMac);
     g_frames.clear();
+    g_each_tick = nullptr;
+    g_after_tx = nullptr;
 }
 
 // Resolve `name` through one packet; returns the number of packets it took.
@@ -312,12 +325,6 @@ void TestNoSuchNameIsRememberedBriefly()
     EXPECT_TRUE(NetDnsResultRead(cached).superseded);
     Advance(6 * kSecond);
     EXPECT_EQ(Resolve("missing.example", 3, 60), 1u);
-    // A server failure says nothing about the name.
-    const DnsQueryReceipt f = Ask("failing.example");
-    const std::vector<Query> fq = TakeQueries();
-    REQUIRE(fq.size() == 1u);
-    Deliver(fq[0], Reply(fq[0], {}, 2));
-    EXPECT_FALSE(NetDnsResultRead(f).superseded);
 }
 
 void TestCacheBelongsToOneNetwork()
@@ -567,6 +574,498 @@ void TestFreshAnswerOutlivesOlderOnes()
     EXPECT_EQ(Last(mine), 77u);
 }
 
+// ---- blocking lookups for a process (dns_resolve.cpp) --------------------------------------------------------------
+
+struct Lookup
+{
+    DnsResolveStatus status;
+    u32 last = 0;
+    u64 ticks = 0;
+};
+
+Lookup Resolved(const char* name, u64 owner, u64 budget = 3 * kSecond)
+{
+    Lookup out{};
+    Ipv4Address ip{};
+    const u64 start = duetos::time::g_w2i_test_ticks;
+    out.status = NetDnsResolveA(0, kResolver, name, owner, budget, &ip);
+    out.last = ip.octets[3];
+    out.ticks = duetos::time::g_w2i_test_ticks - start;
+    return out;
+}
+
+// From now on the resolver answers every query one tick later: with `last`, or with a bare rcode.
+void Answering(u8 last, u8 rcode = 0)
+{
+    g_each_tick = [last, rcode]
+    {
+        for (const Query& q : TakeQueries())
+            Deliver(q, rcode != 0 ? Reply(q, {}, rcode) : Reply(q, {{{}, 60, {198, 51, 100, last}}}));
+    };
+}
+
+// Two programs ask, one name after another, for names nobody answers. They hold nothing once their calls returned.
+void TestDeadNamesHoldNoPlace()
+{
+    Prepare();
+    for (u32 i = 0; i < 6; ++i)
+    {
+        const Lookup dead = Resolved(("dead" + std::to_string(i) + ".example").c_str(), i % 2 ? kPidA : kPidB, kSecond);
+        EXPECT_TRUE(dead.status == DnsResolveStatus::TimedOut);
+        EXPECT_TRUE(dead.ticks <= kSecond + 1);
+    }
+    EXPECT_EQ(TakeQueries().size(), 6u); // still unanswered
+    Answering(7);
+    const Lookup good = Resolved("good.example", kPidC);
+    EXPECT_TRUE(good.status == DnsResolveStatus::Ok);
+    EXPECT_EQ(good.last, 7u);
+    EXPECT_TRUE(good.ticks < 5);
+}
+
+// The same for a caller that is killed while it waits, and it stops waiting at once.
+void TestKilledCallersHoldNoPlace()
+{
+    Prepare();
+    for (u32 i = 0; i < 6; ++i)
+    {
+        g_each_tick = [] { g_killed = true; };
+        const Lookup dead = Resolved(("dead" + std::to_string(i) + ".example").c_str(), i % 2 ? kPidA : kPidB);
+        EXPECT_TRUE(dead.status != DnsResolveStatus::Ok);
+        EXPECT_TRUE(dead.ticks <= 2);
+        g_killed = false;
+    }
+    EXPECT_EQ(TakeQueries().size(), 6u); // still unanswered
+    Answering(7);
+    EXPECT_TRUE(Resolved("good.example", kPidC).status == DnsResolveStatus::Ok);
+}
+
+// All receipts of a process for one name are the same. A thread that gives up must not end the wait of another one.
+void TestOneThreadGivesUp()
+{
+    Prepare();
+    DnsQueryReceipt other = Ask("both.example", kPidA);
+    std::vector<Query> q = TakeQueries();
+    REQUIRE(q.size() == 1u);
+    EXPECT_TRUE(Resolved("both.example", kPidA, kSecond / 2).status == DnsResolveStatus::TimedOut);
+    EXPECT_TRUE(Waiting(other));
+    Deliver(q[0], Reply(q[0], {{{}, 60, {198, 51, 100, 9}}}));
+    EXPECT_EQ(Last(other), 9u);
+    DnsQueryReceipt copy = other; // giving up after the answer takes it from nobody
+    NetDnsQueryCancel(&copy);
+    EXPECT_FALSE(DnsQueryReceiptIsValid(copy));
+    EXPECT_EQ(Last(other), 9u);
+}
+
+// The query ends with the last of all who wait for it, whoever that is, and not before.
+void TestLastOneOutEndsTheQuery()
+{
+    Prepare();
+    DnsQueryReceipt a1 = Ask("shared.example", kPidA);
+    DnsQueryReceipt a2 = Ask("shared.example", kPidA);
+    DnsQueryReceipt b = Ask("shared.example", kPidB);
+    DnsQueryReceipt k = Ask("shared.example");
+    const std::vector<Query> q = TakeQueries();
+    REQUIRE(q.size() == 1u);
+    DnsQueryReceipt forged = b; // not the owner of that place
+    forged.owner = kPidC;
+    NetDnsQueryCancel(&forged);
+    const DnsQueryReceipt b_copy = b;
+    NetDnsQueryCancel(&a1);
+    NetDnsQueryCancel(&a1); // twice is once
+    EXPECT_TRUE(Waiting(a2));
+    NetDnsQueryCancel(&b);
+    EXPECT_TRUE(NetDnsResultRead(b_copy).superseded);
+    EXPECT_TRUE(Waiting(a2));
+    EXPECT_TRUE(Waiting(k));
+    NetDnsQueryCancel(&k);
+    // Asking again with the receipt in hand keeps the query, its id and its port.
+    Advance(kSecond + 1);
+    EXPECT_TRUE(NetDnsQueryA(0, kResolver, "shared.example", kPidA, &a2));
+    const std::vector<Query> again = TakeQueries();
+    REQUIRE(again.size() == 1u);
+    EXPECT_EQ(again[0].id, q[0].id);
+    EXPECT_EQ(again[0].port, q[0].port);
+    const DnsQueryReceipt last = a2;
+    NetDnsQueryCancel(&a2);
+    EXPECT_TRUE(NetDnsResultRead(last).superseded);
+    // Off the wire: a late answer is not believed.
+    Deliver(q[0], Reply(q[0], {{{}, 60, {198, 51, 100, 66}}}));
+    (void)Ask("shared.example");
+    EXPECT_EQ(TakeQueries().size(), 1u);
+}
+
+// Four more names from other threads of the process push a lookup out. It comes back once they had time to finish,
+// instead of pushing the oldest of them out in turn.
+void TestPushedOutByItsOwnProcess()
+{
+    Prepare();
+    DnsQueryReceipt rivals[4];
+    u32 ticks = 0;
+    g_each_tick = [&]
+    {
+        ++ticks;
+        if (ticks == 3)
+            for (u32 i = 0; i < 4; ++i)
+                rivals[i] = Ask(("rival" + std::to_string(i) + ".example").c_str(), kPidA);
+        if (ticks < 10)
+            return;
+        for (const Query& q : TakeQueries())
+            Deliver(q, Reply(q, {{{}, 60, {198, 51, 100, 4}}}));
+    };
+    const Lookup mine = Resolved("mine.example", kPidA);
+    EXPECT_TRUE(mine.status == DnsResolveStatus::Ok);
+    EXPECT_TRUE(mine.ticks < 30);
+    for (const DnsQueryReceipt& rival : rivals)
+        EXPECT_EQ(Last(rival), 4u);
+}
+
+// The same while the packet is still being sent: the lookup went out and was pushed out, it was not refused.
+void TestPushedOutWhileItIsSent()
+{
+    Prepare();
+    DnsQueryReceipt rivals[4];
+    const auto push_out = [&]
+    {
+        g_after_tx = nullptr;
+        for (u32 i = 0; i < 4; ++i)
+            rivals[i] = Ask(("rival" + std::to_string(i) + ".example").c_str(), kPidA);
+    };
+    g_after_tx = push_out;
+    DnsQueryReceipt mine = kInvalidDnsQueryReceipt;
+    EXPECT_TRUE(NetDnsQueryA(0, kResolver, "mine.example", kPidA, &mine));
+    EXPECT_TRUE(NetDnsResultRead(mine).superseded);
+
+    // So the blocking lookup waits before it asks again, and pushes none of the others out in turn.
+    Prepare();
+    g_after_tx = push_out;
+    u32 ticks = 0;
+    g_each_tick = [&]
+    {
+        if (++ticks < 5)
+            return;
+        for (const Query& q : TakeQueries())
+            Deliver(q, Reply(q, {{{}, 60, {198, 51, 100, 4}}}));
+    };
+    const Lookup asked = Resolved("mine.example", kPidA);
+    EXPECT_TRUE(asked.status == DnsResolveStatus::Ok);
+    EXPECT_TRUE(asked.ticks < 30);
+    for (const DnsQueryReceipt& rival : rivals)
+        EXPECT_EQ(Last(rival), 4u);
+}
+
+u32 g_routed = 0;
+DnsRouteKind g_route = DnsRouteKind::Udp;
+
+DnsRoute CountingRoute(const char*, u64)
+{
+    ++g_routed;
+    return DnsRoute{.kind = g_route};
+}
+
+// The policy decides once per lookup where it goes: asking again must not count, or start an encrypted exchange, again.
+void TestRouteIsDecidedOncePerLookup()
+{
+    Prepare();
+    NetDnsSetRouteHook(CountingRoute);
+    for (u32 i = 0; i < 6; ++i)
+        (void)Ask(("held" + std::to_string(i) + ".example").c_str(), i % 2 ? kPidA : kPidB);
+    g_routed = 0;
+    EXPECT_TRUE(Resolved("full.example", kPidC).status == DnsResolveStatus::TryAgain);
+    EXPECT_EQ(g_routed, 1u);
+
+    Prepare();
+    g_routed = 0;
+    g_route = DnsRouteKind::Refused;
+    const Lookup refused = Resolved("refused.example", kPidC);
+    EXPECT_TRUE(refused.status == DnsResolveStatus::NotSent);
+    EXPECT_EQ(g_routed, 1u);
+    EXPECT_EQ(TakeQueries().size(), 0u);
+    g_route = DnsRouteKind::Udp;
+    NetDnsSetRouteHook(nullptr);
+}
+
+u64 g_route_ticks = 0;
+
+// A policy that asks an encrypted resolver first: it takes its time, then has the address or allows plain DNS.
+DnsRoute SlowRoute(const char*, u64)
+{
+    Advance(g_route_ticks);
+    return DnsRoute{.kind = g_route, .answer = {{198, 51, 100, 77}}};
+}
+
+// The budget is for the answer to the query. The time the policy took before it does not count: a dead encrypted
+// resolver must not keep the fallback query from being sent, and an address that came late is still the address.
+void TestPolicyTimeIsNotTheAnswersTime()
+{
+    NetDnsSetRouteHook(SlowRoute);
+    for (const u64 ticks : {0u, 1u, 299u, 300u, 301u, 450u, 1200u})
+    {
+        g_route_ticks = ticks;
+        g_route = DnsRouteKind::Udp;
+        Prepare();
+        Answering(7);
+        const Lookup fallback = Resolved("slow.example", kPidA);
+        EXPECT_TRUE(fallback.status == DnsResolveStatus::Ok);
+        EXPECT_EQ(fallback.last, 7u);
+        EXPECT_TRUE(fallback.ticks < ticks + 5);
+
+        // Nobody answers the query either: it was sent, and waited for as long as without a policy.
+        Prepare();
+        const Lookup silent = Resolved("slow.example", kPidA);
+        EXPECT_TRUE(silent.status == DnsResolveStatus::TimedOut);
+        EXPECT_EQ(TakeQueries().size(), 1u);
+        EXPECT_TRUE(silent.ticks >= ticks + 3 * kSecond && silent.ticks <= ticks + 3 * kSecond + 1);
+
+        g_route = DnsRouteKind::Answered;
+        for (const u64 budget : {u64(1), 3 * kSecond})
+        {
+            Prepare();
+            const Lookup answered = Resolved("slow.example", kPidA, budget);
+            EXPECT_TRUE(answered.status == DnsResolveStatus::Ok);
+            EXPECT_EQ(answered.last, 77u);
+            EXPECT_EQ(answered.ticks, ticks);
+            EXPECT_EQ(TakeQueries().size(), 0u);
+        }
+
+        g_route = DnsRouteKind::Refused;
+        Prepare();
+        EXPECT_TRUE(Resolved("slow.example", kPidA).status == DnsResolveStatus::NotSent);
+        EXPECT_EQ(TakeQueries().size(), 0u);
+    }
+    g_route = DnsRouteKind::Udp;
+    NetDnsSetRouteHook(nullptr);
+}
+
+// The next query draws `port`. The stub generator steps s = s * a + c, and a query draws its id, then its port.
+void NextQueryDraws(u16 port)
+{
+    const auto step = [](u64 s) { return s * 6364136223846793005ull + 1442695040888963407ull; };
+    while (49152 + step(step(duetos::core::RandomU64())) % 16384 != port)
+    {
+    }
+}
+
+int g_locks_held = 0;
+u32 g_releases = 0;             // how often the last held spinlock was released
+u32 g_act_at = 0;               // the release after which ...
+std::function<void()> g_action; // ... this runs once: another CPU between two critical sections
+
+// A lookup may draw the port of one that is just ending. It must not end up with a binding that is about to go.
+void TestPortOfAnEndingLookup()
+{
+    for (const bool answered : {false, true}) // given up, or its port collected by the next lookup
+    {
+        bool acted = true;
+        u32 same_port = 0;
+        u32 other_port = 0;
+        for (u32 at = 1; acted; ++at)
+        {
+            Prepare();
+            DnsQueryReceipt ending = Ask("ending.example", kPidA);
+            const std::vector<Query> q = TakeQueries();
+            REQUIRE(q.size() == 1u);
+            if (answered)
+                Deliver(q[0], Reply(q[0], {{{}, 60, {198, 51, 100, 1}}}));
+            DnsQueryReceipt other = kInvalidDnsQueryReceipt;
+            acted = false;
+            g_action = [&]
+            {
+                acted = true;
+                NextQueryDraws(q[0].port);
+                other = Ask("other.example", kPidB);
+            };
+            g_act_at = g_releases + at;
+            if (answered)
+                (void)Ask("next.example", kPidC);
+            else
+                NetDnsQueryCancel(&ending);
+            g_action = nullptr;
+            if (!acted)
+                break;
+            u32 found = 0;
+            for (const Query& sent : TakeQueries())
+            {
+                if (sent.question[1] != 'o')
+                    continue;
+                ++found;
+                (sent.port == q[0].port ? same_port : other_port) += 1;
+                Deliver(sent, Reply(sent, {{{}, 60, {198, 51, 100, 5}}}));
+            }
+            EXPECT_EQ(found, 1u);
+            EXPECT_EQ(Last(other), 5u);
+        }
+        EXPECT_TRUE(same_port != 0);
+        EXPECT_TRUE(other_port != 0);
+    }
+}
+
+// "I cannot answer" from the resolver we asked ends the wait. It passes the same checks as an answer, says nothing
+// about the name, and is not remembered.
+void TestServerFailureEndsTheWait()
+{
+    for (const u8 rcode : {u8(2), u8(5)})
+    {
+        Prepare();
+        const DnsQueryReceipt r = Ask("failing.example", kPidA);
+        const std::vector<Query> q = TakeQueries();
+        REQUIRE(q.size() == 1u);
+        Query wrong = q[0];
+        wrong.id ^= 1;
+        Deliver(wrong, Reply(wrong, {}, rcode));
+        wrong = q[0];
+        wrong.port ^= 1;
+        Deliver(wrong, Reply(wrong, {}, rcode));
+        wrong = q[0];
+        wrong.question = Wire("tailing.example");
+        wrong.question.insert(wrong.question.end(), {0, 1, 0, 1});
+        Deliver(wrong, Reply(wrong, {}, rcode));
+        Deliver(q[0], Reply(q[0], {}, rcode), kOtherResolver);
+        std::vector<u8> no_question = Reply(q[0], {}, rcode);
+        no_question.resize(12);
+        no_question[5] = 0;
+        Deliver(q[0], no_question);
+        EXPECT_TRUE(Waiting(r));
+
+        Deliver(q[0], Reply(q[0], {}, rcode));
+        const DnsResult failed = NetDnsResultRead(r);
+        EXPECT_FALSE(failed.resolved);
+        EXPECT_TRUE(failed.superseded);
+        EXPECT_FALSE(failed.no_such_name);
+        EXPECT_EQ(Resolve("failing.example", 3, 60), 1u);
+
+        Prepare();
+        Answering(0, rcode);
+        const Lookup asked = Resolved("failing.example", kPidA);
+        EXPECT_TRUE(asked.status == DnsResolveStatus::TryAgain);
+        EXPECT_TRUE(asked.ticks < 5);
+    }
+}
+
+// Anything the network can put in a failure reply: every rcode, every length, and records behind the question.
+void TestOddFailureReplies()
+{
+    for (u8 rcode = 0; rcode < 16; ++rcode)
+    {
+        Prepare();
+        const DnsQueryReceipt r = Ask("odd.example", kPidA);
+        const std::vector<Query> q = TakeQueries();
+        REQUIRE(q.size() == 1u);
+        const std::vector<u8> whole = Reply(q[0], {}, rcode);
+        for (size_t len = 0; len < whole.size(); ++len)
+            Deliver(q[0], std::vector<u8>(whole.begin(), whole.begin() + std::ptrdiff_t(len)));
+        std::vector<u8> bad = whole;
+        bad[2] &= 0x7F; // a query, not a response
+        Deliver(q[0], bad);
+        bad = whole;
+        bad[2] |= 0x02; // truncated
+        Deliver(q[0], bad);
+        EXPECT_TRUE(Waiting(r));
+        Deliver(q[0], whole);
+        const DnsResult d = NetDnsResultRead(r);
+        EXPECT_FALSE(d.resolved);
+        EXPECT_EQ(d.superseded, rcode == 0 || rcode == 2 || rcode == 3 || rcode == 5);
+        EXPECT_EQ(d.no_such_name, rcode == 0 || rcode == 3);
+        EXPECT_EQ(d.server_failed, rcode == 2 || rcode == 5);
+    }
+    // A failure that carries an address is still a failure.
+    Prepare();
+    const DnsQueryReceipt r = Ask("odd.example", kPidA);
+    const std::vector<Query> q = TakeQueries();
+    REQUIRE(q.size() == 1u);
+    Deliver(q[0], Reply(q[0], {{{}, 60, {203, 0, 113, 66}}}, 2));
+    EXPECT_TRUE(NetDnsResultRead(r).server_failed);
+    EXPECT_EQ(Resolve("odd.example", 3, 60), 1u);
+}
+
+// Budgets, names and receipts at their limits.
+void TestLimits()
+{
+    Prepare();
+    EXPECT_TRUE(Resolved("zero.example", kPidA, 0).status != DnsResolveStatus::Ok);
+    EXPECT_EQ(TakeQueries().size(), 0u);
+    const Lookup one = Resolved("one.example", kPidA, 1);
+    EXPECT_TRUE(one.status == DnsResolveStatus::TimedOut && one.ticks == 1);
+    EXPECT_EQ(TakeQueries().size(), 1u);
+    g_killed = true;
+    EXPECT_TRUE(Resolved("killed.example", kPidA).status != DnsResolveStatus::Ok);
+    g_killed = false;
+    EXPECT_EQ(TakeQueries().size(), 0u);
+
+    const std::string label(63, 'a');
+    const std::string longest = label + "." + label + "." + label + "." + std::string(61, 'b');
+    REQUIRE(longest.size() == kDnsMaxName);
+    EXPECT_TRUE(Resolved(longest.c_str(), kPidA, 1).status == DnsResolveStatus::TimedOut);
+    EXPECT_TRUE(Resolved((longest + "b").c_str(), kPidA).status == DnsResolveStatus::NotSent);
+    EXPECT_TRUE(Resolved("", kPidA).status == DnsResolveStatus::NotSent);
+
+    NetDnsQueryCancel(nullptr);
+    DnsQueryReceipt none = kInvalidDnsQueryReceipt;
+    NetDnsQueryCancel(&none);
+    // A receipt from before the interface went away ends nothing.
+    DnsQueryReceipt before = Ask("again.example", kPidA);
+    Prepare();
+    const DnsQueryReceipt after = Ask("again.example", kPidA);
+    NetDnsQueryCancel(&before);
+    EXPECT_TRUE(Waiting(after));
+}
+
+void TestNoSuchNameIsNotATimeout()
+{
+    Prepare();
+    Answering(0, 3);
+    const Lookup asked = Resolved("missing.example", kPidA);
+    EXPECT_TRUE(asked.status == DnsResolveStatus::NoSuchName);
+    EXPECT_TRUE(asked.ticks < 5);
+}
+
+// A process that finds the table full waits for a place as long as it would wait for an answer.
+void TestFullTableMeansTryAgain()
+{
+    Prepare();
+    for (u32 i = 0; i < 4; ++i)
+        (void)Ask(("a" + std::to_string(i) + ".example").c_str(), kPidA);
+    (void)Ask("b0.example", kPidB);
+    (void)Ask("b1.example", kPidB);
+    const std::vector<Query> held = TakeQueries();
+    REQUIRE(held.size() == 6u);
+    const Lookup full = Resolved("c.example", kPidC);
+    EXPECT_TRUE(full.status == DnsResolveStatus::TryAgain);
+    EXPECT_TRUE(full.ticks >= 3 * kSecond && full.ticks <= 3 * kSecond + 1);
+    EXPECT_EQ(TakeQueries().size(), 0u);
+
+    const u64 release = duetos::time::g_w2i_test_ticks + 2 * kSecond;
+    g_each_tick = [&]
+    {
+        if (duetos::time::g_w2i_test_ticks < release)
+            return;
+        Deliver(held[0], Reply(held[0], {{{}, 60, {198, 51, 100, 1}}}));
+        for (const Query& q : TakeQueries())
+            Deliver(q, Reply(q, {{{}, 60, {198, 51, 100, 43}}}));
+    };
+    const Lookup late = Resolved("c.example", kPidC);
+    EXPECT_TRUE(late.status == DnsResolveStatus::Ok);
+    EXPECT_EQ(late.last, 43u);
+
+    // Not every refusal is a full table: a name that cannot be asked for is refused at once.
+    Prepare();
+    const Lookup bad = Resolved("bad..example", kPidC);
+    EXPECT_TRUE(bad.status == DnsResolveStatus::NotSent);
+    EXPECT_TRUE(bad.ticks < 5);
+}
+
+// Lookups that are over their time do not count against the processes' share when a process joins a kernel lookup.
+void TestExpiredLookupsDoNotCount()
+{
+    Prepare();
+    for (u32 i = 0; i < 6; ++i)
+        (void)Ask(("old" + std::to_string(i) + ".example").c_str(), i % 2 ? kPidA : kPidB);
+    Advance(5 * kSecond);
+    (void)Ask("crl.example");
+    EXPECT_TRUE(Refused("crl.example", kPidC));
+    Advance(6 * kSecond);
+    EXPECT_TRUE(Waiting(Ask("crl.example", kPidC)));
+}
+
 void TestManyNames()
 {
     Prepare();
@@ -579,6 +1078,49 @@ void TestManyNames()
 }
 
 } // namespace
+
+void duetos::sync::HostSpinHook(int held)
+{
+    g_locks_held += held;
+    if (g_locks_held == 0 && ++g_releases == g_act_at && g_action)
+        std::exchange(g_action, nullptr)();
+}
+
+namespace duetos::sched
+{
+TaskCreateResult SchedCreate(TaskEntry, void*, const char*, TaskPriority)
+{
+    return TaskCreateResult{false, 0};
+}
+bool SchedCurrentTaskKillPending()
+{
+    return g_killed;
+}
+// Like the kernel's: a killed task does not sleep any more.
+void SchedSleepTicks(u64 ticks)
+{
+    for (u64 i = 0; i < ticks && !g_killed; ++i)
+    {
+        Advance(1);
+        if (g_each_tick)
+            g_each_tick();
+    }
+}
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQueue*, const u64* sequence, u64 observed,
+                                                                         u64 ticks)
+{
+    for (u64 i = 0;; ++i)
+    {
+        if (g_killed)
+            return WaitQueueBlockResult::Cancelled;
+        if (__atomic_load_n(sequence, __ATOMIC_ACQUIRE) != observed)
+            return i == 0 ? WaitQueueBlockResult::SequenceChanged : WaitQueueBlockResult::Woken;
+        if (i == ticks)
+            return WaitQueueBlockResult::TimedOut;
+        SchedSleepTicks(1);
+    }
+}
+} // namespace duetos::sched
 
 int main()
 {
@@ -600,5 +1142,20 @@ int main()
     TestManyPrincipalsOnOneName();
     TestFreshAnswerOutlivesOlderOnes();
     TestManyNames();
+    TestDeadNamesHoldNoPlace();
+    TestKilledCallersHoldNoPlace();
+    TestOneThreadGivesUp();
+    TestLastOneOutEndsTheQuery();
+    TestPushedOutByItsOwnProcess();
+    TestPushedOutWhileItIsSent();
+    TestRouteIsDecidedOncePerLookup();
+    TestPolicyTimeIsNotTheAnswersTime();
+    TestPortOfAnEndingLookup();
+    TestServerFailureEndsTheWait();
+    TestOddFailureReplies();
+    TestLimits();
+    TestNoSuchNameIsNotATimeout();
+    TestFullTableMeansTryAgain();
+    TestExpiredLookupsDoNotCount();
     return ::duetos_host_test::finish_main("net_dns_cache");
 }

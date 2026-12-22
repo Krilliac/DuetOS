@@ -8,13 +8,14 @@
 
 #define DUETOS_DNSAPI_HOST_TEST 1
 static int g_resolve_calls = 0;
+static long long g_resolve_rv = -1;
 static long long dns_sock_op(long long op, long long a1, long long a2)
 {
     (void)a1;
     (void)a2;
     if (op == 12)
         ++g_resolve_calls;
-    return -1;
+    return g_resolve_rv;
 }
 static void* dns_alloc(unsigned long long bytes)
 {
@@ -67,8 +68,22 @@ static void test_non_a_query_has_no_records(void)
     }
 }
 
+static void test_failures_are_told_apart(void)
+{
+    static const long long kCases[][2] = {
+        {-2, 9003 /* NAME_ERROR */}, {-11, 9002 /* SERVER_FAILURE */}, {-110, 1460 /* ERROR_TIMEOUT */}};
+    for (unsigned i = 0; i < sizeof(kCases) / sizeof(kCases[0]); ++i)
+    {
+        void* res = (void*)1;
+        g_resolve_rv = kCases[i][0];
+        W2A_EXPECT(DnsQuery_A("busy.example", 1, 0, (void*)0, &res, (void*)0) == (long)kCases[i][1]);
+        W2A_EXPECT(res == (void*)0);
+    }
+}
+
 int main(void)
 {
+    test_failures_are_told_apart();
     test_a_query_gets_a_record();
     test_any_query_is_typed_a();
     test_non_a_query_has_no_records();

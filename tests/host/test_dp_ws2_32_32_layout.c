@@ -180,8 +180,21 @@ static void test_iphlpapi(void)
     W2A_EXPECT(size == 0);
 }
 
+static void test_name_lookup_failures(void)
+{
+    static const int kCases[][2] = {{-11, 11002}, {-110, 11002}, {-2, 11001}, {-22, 11001}};
+    for (unsigned i = 0; i < sizeof(kCases) / sizeof(kCases[0]); ++i)
+    {
+        g_next_rv = kCases[i][0];
+        g_wsa_last_error = 0;
+        W2A_EXPECT(gethostbyname("busy.example") == (void*)0);
+        W2A_EXPECT(g_wsa_last_error == kCases[i][1]);
+    }
+}
+
 int main(void)
 {
+    test_name_lookup_failures();
     test_wsadata();
     test_inet();
     test_fd_isset();

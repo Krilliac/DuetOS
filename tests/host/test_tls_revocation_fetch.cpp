@@ -98,6 +98,11 @@ bool ActiveIpv4ConfigRead(u32* out_iface_index, Ipv4InterfaceConfig* out_config,
     return true;
 }
 
+void NetDnsQueryCancel(DnsQueryReceipt* receipt)
+{
+    *receipt = kInvalidDnsQueryReceipt;
+}
+
 bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver, const char* name, DnsQueryReceipt* out_receipt)
 {
     EXPECT_TRUE(std::strcmp(name, "crl.example") == 0);

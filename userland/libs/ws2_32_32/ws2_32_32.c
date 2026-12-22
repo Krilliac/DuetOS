@@ -475,7 +475,11 @@ __declspec(dllexport) void* __stdcall gethostbyname(const char* n)
     g_host_name[i] = 0;
     int rv = ws2op2(12 /* kSockOpResolveA */, (int)(unsigned long)g_host_name, (int)(unsigned long)&g_addr_be);
     if (rv < 0)
+    {
+        /* No answer (-ETIMEDOUT) and a busy or failing resolver (-EAGAIN) say nothing about the name. */
+        g_wsa_last_error = (rv == -11 || rv == -110) ? 11002 /* WSATRY_AGAIN */ : 11001 /* WSAHOST_NOT_FOUND */;
         return 0;
+    }
     g_addr_list[0] = (char*)&g_addr_be;
     g_addr_list[1] = 0;
     g_hostent.h_name = g_host_name;

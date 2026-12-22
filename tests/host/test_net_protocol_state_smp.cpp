@@ -13,6 +13,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <thread>
 
 namespace duetos::net
@@ -732,14 +733,58 @@ int main()
     firewall_admin.join();
     firewall_evaluator.join();
     result_reader.join();
+    const u64 counted_dns_responses = g_dns_responses.load(std::memory_order_relaxed);
+
+    // Lookups are started, joined, answered, flushed and given up on several CPUs at once, by two threads of one
+    // process among others. Whoever waits is told something, and at the end no place is still taken.
+    const auto dns_client = [&](u64 owner, u32 seed)
+    {
+        const char* const names[] = {"one.example", "two.example", "three.example"};
+        for (u32 i = 0; i < 400; ++i)
+        {
+            DnsQueryReceipt receipt = kInvalidDnsQueryReceipt;
+            const DnsQueryHold hold(receipt);
+            if (!NetDnsQueryA(0, dns_server, names[(i + seed) % 3], owner, &receipt))
+            {
+                assert(!DnsQueryReceiptIsValid(receipt));
+                std::this_thread::yield();
+                continue;
+            }
+            if (((i * 7 + seed) & 3) != 0)
+                assert(WaitUntil(
+                    [&receipt]
+                    {
+                        const DnsResult result = NetDnsResultRead(receipt);
+                        return result.resolved || result.superseded;
+                    }));
+            if ((i & 7) == 0)
+                NetDnsCacheFlush();
+        }
+    };
+    std::thread dns_clients[] = {std::thread(dns_client, 41, 0), std::thread(dns_client, 41, 1),
+                                 std::thread(dns_client, 42, 2), std::thread(dns_client, kDnsOwnerKernel, 3)};
+    for (std::thread& client : dns_clients)
+        client.join();
 
     responder_stop.store(true, std::memory_order_release);
     tx_context.ready.notify_all();
     responder.join();
 
+    NetDnsCacheFlush();
+    DnsQueryReceipt last_dns[6];
+    for (u32 i = 0; i < 6; ++i)
+    {
+        const std::string name = "last" + std::to_string(i) + ".example";
+        last_dns[i] = kInvalidDnsQueryReceipt;
+        const bool asked = NetDnsQueryA(0, dns_server, name.c_str(), 43 + (i % 2), &last_dns[i]);
+        assert(asked);
+    }
+    for (DnsQueryReceipt& receipt : last_dns)
+        NetDnsQueryCancel(&receipt);
+
     assert(NetUdpBindRx(kStressPort, nullptr));
     assert(g_stress_rx_calls.load(std::memory_order_relaxed) != 0);
-    assert(g_dns_responses.load(std::memory_order_relaxed) == 51);
+    assert(counted_dns_responses == 51);
     assert(g_ntp_responses.load(std::memory_order_relaxed) == 51);
     assert(g_dhcp_offers.load(std::memory_order_relaxed) == 54);
     assert(g_dhcp_acks.load(std::memory_order_relaxed) == 54);

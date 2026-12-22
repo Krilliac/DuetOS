@@ -649,6 +649,8 @@ PingResult NetPingRead();
 // kDnsSlots queries run at once and identical ones share a packet.
 // `NetDnsResultRead(receipt)` reads exactly the caller's own lookup
 // and `NetDnsResultWait(receipt, ticks)` sleeps until it is decided.
+// A receipt holds a place in a small table that everybody shares, so
+// whoever stops waiting gives it back (`DnsQueryHold`).
 // -------------------------------------------------------------------
 
 inline constexpr u32 kDnsMaxName = 253;
@@ -664,6 +666,8 @@ struct DnsResult
     bool superseded;
     // With `superseded`: the resolver said that the name has no address.
     bool no_such_name = false;
+    // With `superseded`: the resolver said that it cannot answer (SERVFAIL, REFUSED). Nothing is known about the name.
+    bool server_failed = false;
 };
 
 /// Owner tag for kernel-internal DNS callers (shell, smoke, TLS revocation).
@@ -682,6 +686,7 @@ enum class DnsReceiptKind : u8
     Query = 0,  ///< the answer is, or will be, in the query slot of `transaction`
     Answered,   ///< `answer` is final
     NoSuchName, ///< cached "no such name"
+    Busy,       ///< not a receipt: refused because all places are taken. The same call may succeed a moment later.
 };
 
 struct DnsQueryReceipt
@@ -715,8 +720,12 @@ inline constexpr bool DnsQueryReceiptIsValid(DnsQueryReceipt receipt)
 /// Receipt-bearing DNS query start on behalf of `owner` (a PID, or
 /// kDnsOwnerKernel). `*out_receipt` is invalidated first and receives the
 /// exact interface generation + transaction + owner only if the UDP binding
-/// is live, TX succeeds, and the transaction was not concurrently
-/// superseded. This is the required form for concurrent/restartable callers.
+/// is live and TX succeeds. It may already read superseded: the owner's other
+/// lookups can push it out at any time.
+///
+/// `*out_receipt` must be initialised: a receipt still in it is given up, as by
+/// NetDnsQueryCancel, once the new one is taken. After false, its `kind` is
+/// `Busy` if only the lack of a free place was in the way.
 bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, DnsQueryReceipt* out_receipt);
 
 /// Receipt-bearing DNS query start for a kernel-internal caller
@@ -738,8 +747,17 @@ struct DnsRoute
     Ipv4Address answer{};
 };
 
-/// Called once per NetDnsQueryA, in the caller's task context, before any packet is built. May
-/// block (a DoH exchange). `owner` is the query's principal (a PID or kDnsOwnerKernel).
+/// The two halves of NetDnsQueryA, for a caller that may ask more than once for one lookup (NetDnsResolveA): the route
+/// is decided once, so a retry neither counts nor starts an encrypted exchange again. May block, see DnsRouteFn.
+DnsRoute NetDnsRouteFor(const char* name, u64 owner);
+/// `route` must come from NetDnsRouteFor for the same name and lookup: a made-up one would bypass the policy, so only
+/// NetDnsResolveA may call this (tools/test/check-resolver-wiring.sh).
+bool NetDnsQueryRouted(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, const DnsRoute& route,
+                       DnsQueryReceipt* out_receipt);
+
+/// Called in the caller's task context, before any packet is built: once per NetDnsResolveA, and on every
+/// NetDnsQueryA, so a caller that repeats that one asks again. May block (a DoH or DoQ exchange). `owner` is the
+/// query's principal (a PID or kDnsOwnerKernel).
 using DnsRouteFn = DnsRoute (*)(const char* name, u64 owner);
 
 /// Install (or clear with nullptr) the route hook. With no hook every lookup is `Udp`.
@@ -754,6 +772,25 @@ DnsResult NetDnsResultRead(DnsQueryReceipt receipt);
 /// NetDnsResultRead that first waits up to `max_ticks` for the lookup to be
 /// decided. Task context, no locks held. Returns early if the task is killed.
 DnsResult NetDnsResultWait(DnsQueryReceipt receipt, u64 max_ticks);
+
+/// The holder of `*receipt` stops waiting; the receipt becomes invalid. The query ends, and its place is free for
+/// others at once, when nobody else waits for it: another principal, or another receipt of the same one. No effect on
+/// an answer that is already in. Task context, no locks held; may sleep.
+void NetDnsQueryCancel(DnsQueryReceipt* receipt);
+
+/// Gives up whatever receipt the variable holds when the scope ends, so that no way out of a wait loop leaves a lookup
+/// behind. A killed task in a system call unwinds through it too.
+class DnsQueryHold
+{
+  public:
+    explicit DnsQueryHold(DnsQueryReceipt& receipt) : m_receipt(receipt) {}
+    ~DnsQueryHold() { NetDnsQueryCancel(&m_receipt); }
+    DnsQueryHold(const DnsQueryHold&) = delete;
+    DnsQueryHold& operator=(const DnsQueryHold&) = delete;
+
+  private:
+    DnsQueryReceipt& m_receipt;
+};
 
 /// Forget every cached answer. Answers to queries already on the wire still
 /// reach their callers but are not cached. Called when the network
@@ -770,6 +807,7 @@ struct DnsCacheView
 };
 
 /// Copy cache slot `index`; false when it holds nothing. `*out_slots` (optional) receives the number of slots.
+/// Does not look at the login session: to show names to a user, call resolver::CacheRead (net/name_resolver.h).
 bool NetDnsCacheRead(u32 index, DnsCacheView* out, u32* out_slots);
 
 // -------------------------------------------------------------------

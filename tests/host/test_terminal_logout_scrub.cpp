@@ -80,8 +80,13 @@ int main()
               "premise: osc_buf holds secret bytes");
     }
 
+    // The painter and Ctrl+Shift+C read a copy of the screen. It must not outlive the session either.
+    (void)CopyViewport(s);
+    Check(!AllZero(g_viewport.cells, sizeof(g_viewport.cells)), "premise: the screen copy holds text");
+
     TerminalResetForLogout();
 
+    Check(AllZero(&g_viewport, sizeof(g_viewport)), "screen copy bytes are zero");
     for (u32 i = 0; i < kMaxTerminalSessions; ++i)
     {
         Check(AllZero(g_sessions[i].scrollback, sizeof(g_sessions[i].scrollback)), "scrollback ring bytes are zero");

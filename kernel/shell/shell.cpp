@@ -466,6 +466,8 @@ void ShellSubmit()
     u64 submit_wipe_gen = 0;
     bool line_from_serial = false;
     bool line_from_remote = false;
+    // A Ctrl+C from before this Enter was meant for the prompt or for an earlier command, not for this line's.
+    (void)ShellInterruptRequested();
     {
         duetos::sync::SpinLockGuard guard(g_history_lock);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitHoldStart);
@@ -793,16 +795,16 @@ void ShellHistoryNext()
 // alongside the public ShellTabComplete entry point.
 void ShellInterrupt()
 {
-    g_interrupt = true;
+    __atomic_store_n(&g_interrupt, true, __ATOMIC_RELEASE);
 }
 
 void ShellInterruptLine()
 {
     // Discard any partially-typed input and show "^C" on the current
     // line, then draw a fresh prompt — readline / bash Ctrl+C
-    // behaviour. Also latches g_interrupt so a command that happens
-    // to start executing in the same tick also sees the signal.
-    g_interrupt = true;
+    // behaviour. Also latches g_interrupt for a command that another
+    // task (COM1) is running; the next ShellSubmit drops it.
+    __atomic_store_n(&g_interrupt, true, __ATOMIC_RELEASE);
     // Drop the line AND its origin mark in one g_history_lock hold, mark
     // first. COM1 edits never take g_history_lock, so one can land anywhere
     // inside the hold; clearing the mark after the drop let a complete edit
@@ -845,12 +847,7 @@ void ShellInterruptLine()
 
 bool ShellInterruptRequested()
 {
-    if (g_interrupt)
-    {
-        g_interrupt = false;
-        return true;
-    }
-    return false;
+    return __atomic_exchange_n(&g_interrupt, false, __ATOMIC_ACQ_REL);
 }
 
 // The active session was closed externally and the mux fell back to session
