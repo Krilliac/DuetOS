@@ -556,8 +556,10 @@ address copied in the Browser.
 Known limits (GAP):
 
 - The clipboard mark is used only by the Terminal PASTE item. Notes pastes
-  the text as plain text, and the Win32 read syscall returns it to any
-  process with the input capability, whoever wrote it.
+  the text as plain text, the Browser pastes it into its address bar or the
+  Assistant's question line (printable ASCII only; a paste never submits,
+  Enter does), and the Win32 read syscall returns it to any process with the
+  input capability, whoever wrote it.
 - The Files copy / cut choice (which file a later PASTE moves) is not tracked
   per line; it is a selection, covered by the next item.
 
