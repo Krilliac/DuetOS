@@ -186,5 +186,6 @@ WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQue
 int main()
 {
     core::SerialInputStart();
-    return 1;
+    EXPECT_EQ(g_step, 4u); // only reached when no pump task was started
+    return ::duetos_host_test::finish_main("serial_input_interrupt");
 }
