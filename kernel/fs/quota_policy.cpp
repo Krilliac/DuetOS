@@ -179,6 +179,12 @@ Slot* LookupSlot(const char* mp)
 
 // Policy lock not held. Slots are static, so `s` stays valid; the caller checks
 // again what it describes once it holds the lock.
+//
+// GAP: the count and the caller's lock hold are two steps. When the last handle
+// of an unlinked file closes in between, a detach subtracts blocks that were
+// refunded already (the kept usage is too low by that file) and an attach
+// charges blocks nobody refunds any more (too high) - revisit when usage can be
+// recounted from per-file owners.
 OpenOrphans OrphansOn(const Slot* s)
 {
     OpenOrphans open{};
@@ -707,41 +713,52 @@ void QuotaPolicyOnMount(const char* mount_point, FsType fs_type, u32 block_handl
         return;
     }
     const u64 wall = QuotaPolicyWallSeconds();
-    OpenOrphans open{};
-    bool replaces = false;
-    u32 replaced_seq = 0;
+    // Again from the start whenever another report got in between the two holds
+    // of the lock; each further round needs one more mount.
+    for (;;)
     {
+        OpenOrphans open{};
+        bool replaces = false;
+        u32 replaced_seq = 0;
+        {
+            QUOTA_POLICY_GUARD(guard);
+            if (const Slot* s = FindSlot(mount_point))
+            {
+                replaces = s->mounted && s->mount_seq != mount_seq;
+                replaced_seq = s->mount_seq;
+                NoteUsers(*s, &open);
+            }
+        }
+        if (replaces)
+        {
+            if (static_cast<i32>(mount_seq - replaced_seq) < 0)
+            {
+                return; // overtaken by a newer mount
+            }
+            QuotaPolicyOnUmount(mount_point, replaced_seq);
+            continue;
+        }
+        if (fs_type == FsType::Fat32)
+        {
+            CountOrphans(block_handle, &open);
+        }
         QUOTA_POLICY_GUARD(guard);
-        if (const Slot* s = FindSlot(mount_point))
+        Slot* s = FindOrAddSlot(mount_point);
+        if (s == nullptr)
         {
-            replaces = s->mounted && s->mount_seq != mount_seq;
-            replaced_seq = s->mount_seq;
-            NoteUsers(*s, &open);
+            return;
         }
-    }
-    if (replaces)
-    {
-        if (static_cast<i32>(mount_seq - replaced_seq) < 0)
+        if (s->mounted && s->mount_seq != mount_seq)
         {
-            return; // overtaken by a newer mount
+            continue; // reported while the orphans were counted
         }
-        QuotaPolicyOnUmount(mount_point, replaced_seq);
-    }
-    if (fs_type == FsType::Fat32)
-    {
-        CountOrphans(block_handle, &open);
-    }
-    QUOTA_POLICY_GUARD(guard);
-    Slot* s = FindOrAddSlot(mount_point);
-    if (s == nullptr)
-    {
+        s->mounted = true;
+        s->fs_type = fs_type;
+        s->handle = block_handle;
+        s->mount_seq = mount_seq;
+        (void)Attach(*s, wall, open);
         return;
     }
-    s->mounted = true;
-    s->fs_type = fs_type;
-    s->handle = block_handle;
-    s->mount_seq = mount_seq;
-    (void)Attach(*s, wall, open);
 }
 
 void QuotaPolicyOnUmount(const char* mount_point, u32 mount_seq)

@@ -272,9 +272,10 @@ void Remount()
     UnmountFirst();
     MountOtherVolume();
 }
+u32 g_older_seq = 0u;
 void ReportOlderMount()
 {
-    QuotaPolicyOnMount("/disk/0", dfs::FsType::Fat32, 0u, 5u);
+    QuotaPolicyOnMount("/disk/0", dfs::FsType::Fat32, 0u, g_older_seq);
 }
 
 // A mount point is unmounted and mounted again by two tasks at once: the
@@ -311,17 +312,23 @@ void TestRemountRace()
     EXPECT_FALSE(Write(QuotaHookBackend::Fat32, 1u, 0u, 4097u));
     EXPECT_TRUE(Write(QuotaHookBackend::Fat32, 0u, 0u, 65536u));
 
-    // The replaced mount is reported in the middle of the newer one's report.
-    Reboot();
-    EXPECT_EQ(QuotaPolicyEnable("/disk/0"), QuotaPolicyStatus::Ok);
-    EXPECT_EQ(QuotaPolicySetLimit("/disk/0", 1000u, 0u, 4096u, 0u, 0u), QuotaPolicyStatus::Ok);
-    g_during_count = &ReportOlderMount;
-    QuotaPolicyOnMount("/disk/0", dfs::FsType::Fat32, 1u, 6u);
-    EXPECT_TRUE(g_during_count == nullptr);
-    QuotaPolicyOnUmount("/disk/0", 5u);
-    EXPECT_EQ(QuotaBridgeMountCount(), 1u);
-    EXPECT_FALSE(Write(QuotaHookBackend::Fat32, 1u, 0u, 4097u));
-    EXPECT_TRUE(Write(QuotaHookBackend::Fat32, 0u, 0u, 65536u));
+    // The replaced mount is reported in the middle of the newer one's report,
+    // also when the mount numbers wrap in between (0 is never used).
+    for (const u32 older : {5u, 0xFFFFFFFFu})
+    {
+        const u32 newer = (older == 5u) ? 6u : 1u;
+        Reboot();
+        EXPECT_EQ(QuotaPolicyEnable("/disk/0"), QuotaPolicyStatus::Ok);
+        EXPECT_EQ(QuotaPolicySetLimit("/disk/0", 1000u, 0u, 4096u, 0u, 0u), QuotaPolicyStatus::Ok);
+        g_older_seq = older;
+        g_during_count = &ReportOlderMount;
+        QuotaPolicyOnMount("/disk/0", dfs::FsType::Fat32, 1u, newer);
+        EXPECT_TRUE(g_during_count == nullptr);
+        QuotaPolicyOnUmount("/disk/0", older);
+        EXPECT_EQ(QuotaBridgeMountCount(), 1u);
+        EXPECT_FALSE(Write(QuotaHookBackend::Fat32, 1u, 0u, 4097u));
+        EXPECT_TRUE(Write(QuotaHookBackend::Fat32, 0u, 0u, 65536u));
+    }
 }
 
 void TestDefaultOff()
