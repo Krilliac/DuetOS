@@ -328,13 +328,16 @@ itself, at boot and on hot-plug:
   from 0, USB NICs from the top, and the lowest slot with a lease carries the
   default route and DNS. A USB NIC is the way out only while no PCI NIC has a
   lease.
-- **A USB lease cannot capture routes:** a neighbour match beats every gateway,
-  and whoever plugs the adapter in runs its DHCP server. While a built-in NIC
-  has a gateway, a USB NIC is therefore chosen only for targets that are both in
-  its subnet and in a private (10/8, 172.16/12, 192.168/16), link-local or
-  carrier-grade NAT range (`net/removable_iface.h`, `Ipv4ConfigForTargetRead`).
-  This includes a USB NIC with a static public address. The DHCP client refuses
-  a lease wider than /8 on every NIC.
+- **What a USB lease can and cannot capture:** a neighbour match beats every
+  gateway, and whoever plugs the adapter in runs its DHCP server. While a
+  built-in NIC has a gateway, a USB NIC (with a static address too) is therefore
+  chosen only for targets that are both in its subnet and in a private (10/8,
+  172.16/12, 192.168/16), link-local or carrier-grade NAT range
+  (`net/removable_iface.h`, `Ipv4ConfigForTargetRead`). The built-in NIC's own
+  gateway and DNS server are never among them, so name lookups stay on the
+  built-in network. The DHCP client refuses a lease wider than /8 on every NIC.
+  Limit: any other private address behind the built-in gateway, such as a file
+  server in another office subnet, goes to the USB NIC when its lease covers it.
 
 GAP: a device that also has an audio, HID or storage function is not bound
 automatically, because that function already selected the configuration.

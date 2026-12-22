@@ -1359,14 +1359,19 @@ bool Ipv4ConfigForTargetRead(Ipv4Address target, u32* out_iface_index, Ipv4Inter
     *out_config = {};
     const u64 count = InterfaceCount();
     bool built_in_gateway = false;
+    bool built_in_server = false; // `target` is the gateway or DNS server of a built-in NIC
     for (u32 i = 0; i < count; ++i)
     {
         if (!InterfaceIsBound(i) || InterfaceIsRemovable(i, InterfaceGenerationRead(i)))
             continue;
         const Ipv4InterfaceConfig built_in = InterfaceIpv4ConfigRead(i);
-        built_in_gateway =
-            built_in_gateway || (built_in.source != Ipv4ConfigSource::None && !Ipv4AddressIsZero(built_in.address) &&
-                                 !Ipv4AddressIsZero(built_in.gateway));
+        if (built_in.source == Ipv4ConfigSource::None || Ipv4AddressIsZero(built_in.address))
+            continue;
+        const bool has_gateway = !Ipv4AddressIsZero(built_in.gateway);
+        built_in_gateway = built_in_gateway || has_gateway;
+        if ((has_gateway || built_in.prefix_length == 0) &&
+            (Ipv4AddressEqual(target, built_in.gateway) || Ipv4AddressEqual(target, built_in.dns)))
+            built_in_server = true;
     }
     for (u32 pass = 0; pass < 3; ++pass)
     {
@@ -1384,8 +1389,8 @@ bool Ipv4ConfigForTargetRead(Ipv4Address target, u32* out_iface_index, Ipv4Inter
             if ((pass == 0 && !on_link) || (pass == 1 && (!has_gateway || on_link)) ||
                 (pass == 2 && (!unknown_prefix || on_link || has_gateway)))
                 continue;
-            // A USB adapter's lease must not pull public addresses off the built-in network.
-            if (built_in_gateway && !(on_link && Ipv4IsPrivateRange(target)) &&
+            // A USB adapter's lease must not pull public addresses or the servers off the built-in network.
+            if ((built_in_server || (built_in_gateway && !(on_link && Ipv4IsPrivateRange(target)))) &&
                 InterfaceIsRemovable(i, InterfaceGenerationRead(i)))
                 continue;
             *out_iface_index = i;

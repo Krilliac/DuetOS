@@ -6,7 +6,8 @@
  *
  * Whoever plugs an adapter in also runs its DHCP server, and an on-link match
  * beats every gateway. So while a built-in NIC has a gateway, a removable one
- * is chosen only for private-range neighbours (Ipv4ConfigForTargetRead).
+ * is chosen only for private-range neighbours, and never for the built-in
+ * NIC's own gateway or DNS server (Ipv4ConfigForTargetRead).
  *
  * The mark is the binding's generation: it ends with the binding, and a
  * built-in NIC that takes the slot later is not affected.
