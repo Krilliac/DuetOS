@@ -181,12 +181,10 @@ and detach live in `kernel/shell/shell_netfs_mount.cpp`.
 - **Ext4 / NTFS are never mounted in normal use.** Nothing outside the
   boot self-tests mounts `FsType::Ext4` or `FsType::Ntfs`, and `mount -t`
   accepts neither, so files on those volumes are not reachable by path.
-- **No per-process mount visibility mask.** Every mount is visible
-  to every process. Per-process namespaces would extend
-  `MountEntry` with an owning-process or visibility set; the
-  file-route layer already consults `Process::root` for ramfs
-  isolation, so extending the same scheme to mounts is a one-slice
-  change when a real consumer asks for it.
+- **Mount visibility follows the process root.** Mounts are visible to
+  processes with the trusted root. A sandboxed or custom root sees a
+  mount only when its own tree contains the mount-point directory
+  (`VfsMountVisibleFromRoot`). There is no finer per-process mask.
 
 ## Related Pages
 
