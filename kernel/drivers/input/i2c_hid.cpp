@@ -19,7 +19,11 @@ constexpr u32 kLostAfterFailures = 50u; // about half a second of failed polls
 constexpr u32 kCommandCap = 3u;         // opcode word plus the extended report id
 
 constexpr u64 kActiveTicks = time::kTickHz; // keep polling every tick for 1 s after a report
-constexpr u64 kIdlePollTicks = 4u;          // then every 40 ms
+constexpr u64 kIdleSleepTicks = 3u;         // then every 40 ms: the idle read sleeps a tick itself
+
+// Five fingers on a pad with one finger slot make 625 reports a second, 6.25
+// per tick. The rest is for catching up.
+constexpr u32 kMaxReportsPerPass = 10u;
 
 void PutU16(u8* p, u16 v)
 {
@@ -167,69 +171,71 @@ I2cHidPollResult I2cHidTouchpad::Poll(MousePacket (&out)[TouchpadPointer::kMaxPa
         *count = 0u;
     if (!m_started || count == nullptr)
         return I2cHidPollResult::Lost;
-    // A pad with fewer finger slots than fingers sends one frame as several
-    // reports. They are read in one go: one per tick would fall behind.
-    bool partial = false;
-    for (u8 reads = 0u; reads < kMaxTouchpadContacts; ++reads)
+    if (!m_bus.transfer(m_bus.ctx, nullptr, 0u, m_scratch, m_desc.max_input_length))
     {
-        if (!m_bus.transfer(m_bus.ctx, nullptr, 0u, m_scratch, m_desc.max_input_length))
-        {
-            if (++m_failures < kLostAfterFailures)
-                return I2cHidPollResult::BusError;
-            m_started = false;
-            return I2cHidPollResult::Lost;
-        }
-        m_failures = 0u;
-
-        // Without the interrupt line, a read with nothing pending is normal: the
-        // device answers with length 0, or leaves the bus at 0xFFFF. Neither may
-        // reach the bridge, which takes a length of 0 for a completed reset and
-        // would drop the touch in progress.
-        const u32 wire = static_cast<u32>(m_scratch[0]) | (static_cast<u32>(m_scratch[1]) << 8u);
-        if (wire == 0u || wire == 0xFFFFu)
-            break;
-
-        TouchpadEvent event{};
-        CompositorGestureAction action{};
-        TouchpadFrame frame{};
-        const I2cHidStatus st =
-            m_bridge.IngestInputPacket(m_scratch, m_desc.max_input_length, &event, &action, nullptr, &frame);
-        if (st == I2cHidStatus::Ok)
-        {
-            *count = m_pointer.Translate(action, frame, out);
-            return I2cHidPollResult::Report;
-        }
-        if (st != I2cHidStatus::FramePartial)
-            break; // another report id, or a damaged report; the bridge counts them
-        partial = true;
+        if (++m_failures < kLostAfterFailures)
+            return I2cHidPollResult::BusError;
+        m_started = false;
+        return I2cHidPollResult::Lost;
     }
-    return partial ? I2cHidPollResult::Report : I2cHidPollResult::Idle;
+    m_failures = 0u;
+
+    // Without the interrupt line, a read with nothing pending is normal: the
+    // device answers with length 0, or leaves the bus at 0xFFFF. Neither may
+    // reach the bridge, which takes a length of 0 for a completed reset and
+    // would drop the touch in progress.
+    const u32 wire = static_cast<u32>(m_scratch[0]) | (static_cast<u32>(m_scratch[1]) << 8u);
+    if (wire == 0u || wire == 0xFFFFu)
+        return I2cHidPollResult::Idle;
+
+    TouchpadEvent event{};
+    CompositorGestureAction action{};
+    TouchpadFrame frame{};
+    const I2cHidStatus st =
+        m_bridge.IngestInputPacket(m_scratch, m_desc.max_input_length, &event, &action, nullptr, &frame);
+    if (st == I2cHidStatus::FramePartial)
+        return I2cHidPollResult::Report;
+    if (st != I2cHidStatus::Ok)
+        return I2cHidPollResult::Other; // the bridge counts them
+    *count = m_pointer.Translate(action, frame, out);
+    return I2cHidPollResult::Report;
 }
 
 bool I2cHidTouchpad::Run(const I2cHidLoopOps& ops)
 {
-    bool lost = false;
+    I2cHidPollResult r = I2cHidPollResult::Idle;
     u64 last_report = ops.now_ticks(ops.ctx);
-    while (!lost && !ops.stop_wanted(ops.ctx))
+    while (r != I2cHidPollResult::Lost && !ops.stop_wanted(ops.ctx))
     {
         const u64 now = ops.now_ticks(ops.ctx);
-        MousePacket packets[TouchpadPointer::kMaxPackets] = {};
-        u32 count = 0u;
-        const I2cHidPollResult r = Poll(packets, &count);
-        for (u32 i = 0u; i < count; ++i)
-            ops.emit(ops.ctx, packets[i]);
-        if (r == I2cHidPollResult::Report)
-            last_report = now;
-        lost = r == I2cHidPollResult::Lost;
-        // A transfer that slept has used up this tick already; sleep_until then
-        // only yields.
-        if (!lost)
-            ops.sleep_until(ops.ctx, now + (now - last_report < kActiveTicks ? 1u : kIdlePollTicks));
+        ops.set_in_use(ops.ctx, now - last_report < kActiveTicks);
+        for (u32 reads = 0u; reads < kMaxReportsPerPass; ++reads)
+        {
+            MousePacket packets[TouchpadPointer::kMaxPackets] = {};
+            u32 count = 0u;
+            r = Poll(packets, &count);
+            for (u32 i = 0u; i < count; ++i)
+                ops.emit(ops.ctx, packets[i]);
+            if (r == I2cHidPollResult::Report)
+            {
+                last_report = now;
+                ops.set_in_use(ops.ctx, true);
+            }
+            else if (r != I2cHidPollResult::Other)
+            {
+                break;
+            }
+        }
+        // Counted from the end of the pass: a device that always has a report
+        // must not keep the CPU for itself.
+        if (r != I2cHidPollResult::Lost)
+            ops.sleep_until(ops.ctx,
+                            ops.now_ticks(ops.ctx) + (now - last_report < kActiveTicks ? 1u : kIdleSleepTicks));
     }
     MousePacket release{};
     if (Stop(&release))
         ops.emit(ops.ctx, release);
-    return lost;
+    return r == I2cHidPollResult::Lost;
 }
 
 bool I2cHidTouchpad::Stop(MousePacket* out)

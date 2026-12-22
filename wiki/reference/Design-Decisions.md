@@ -19000,11 +19000,13 @@ Rejected:
 - **Decision:** the kernel's only I2C master refuses every address that its caller did not allow, and the only caller allows one address: the `_CRS` address of a present HID-over-I2C device. The protected SMBus ranges (SPD, PMIC, thermal) cannot be allowed at all, not even by firmware tables.
 - **Why:** one stray write on such a bus can brick a memory module or change a voltage. A wrong or hostile table must cost a touchpad, not the machine.
 - **Unknown input clock:** timing counts come from the firmware (`FMCN` / `SSCN`); without them they are computed for 216 MHz, the fastest clock in use. On a slower clock the bus only runs slower.
-- **Polled:** the device is read every 10 ms in use and every 40 ms when idle. An interrupt needs a GPIO controller driver first.
+- **Polled:** the device is read every 10 ms in use and every 40 ms when idle. An interrupt needs a GPIO controller driver first. In use, a pass reads all pending reports and spins through each read (about 1 ms); idle, the read sleeps.
 - **Revisit when:** a GPIO driver lands, or a second I2C client needs the master.
 
 Rejected:
 - Scanning the bus for a touchpad: a scan is a series of transfers to unknown devices.
 - A table of known laptop models with their addresses: it ages, and it would be a second source of truth beside ACPI.
 - Using `AMDI0019` and `80860F41` controllers without their semaphore: the firmware uses the same bus, and a collision there hits the security processor or the power controller.
+- Sleeping a scheduler tick per read while the pad is in use: 100 reports a second at most, and a pad sends 125 frames a second, some of them in several reports. The pointer would lag more the longer the finger stays down.
+- Yielding inside a read instead of spinning: beside a busy task each yield can cost a whole time slice, which brings the same lag back.
 - Assuming a typical clock (133 MHz) when the firmware names none: on a 216 MHz part the bus would run beyond its rated speed.

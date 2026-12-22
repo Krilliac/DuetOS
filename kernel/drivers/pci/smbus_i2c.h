@@ -395,10 +395,11 @@ struct DwI2cMasterOps
     u32 (*read32)(void* ctx, u32 offset) = nullptr;
     void (*write32)(void* ctx, u32 offset, u32 value) = nullptr;
     u64 (*now_us)(void* ctx) = nullptr;
-    /// Called once per polling pass. `may_sleep` is true when the controller
-    /// has every command it needs, so the caller may give up the CPU for a
-    /// scheduler tick; otherwise the wait must be a few microseconds.
-    void (*pause)(void* ctx, bool may_sleep) = nullptr;
+    /// Called once per polling pass. `quiet_us` is about how long the bus still
+    /// needs without anything from this side: a caller may give up the CPU for
+    /// that time, or longer if it does not mind the delay. 0: the wait must be
+    /// a few microseconds.
+    void (*pause)(void* ctx, u32 quiet_us) = nullptr;
 };
 
 /// Bus speed and SCL counts (in controller clock cycles).

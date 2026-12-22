@@ -6,6 +6,7 @@
 // punish: setup registers written while enabled, a FIFO overrun, a read of an
 // empty FIFO.
 
+#include "drivers/input/i2c_hid.h"
 #include "drivers/pci/smbus_i2c.h"
 #include "util/types.h"
 
@@ -227,6 +228,7 @@ class FakeController
     u64 clock_us = 0;
     u64 spin_us = 0;                  // waited with the CPU held
     std::function<void()> on_advance; // time went on: a test may feed the device
+    bool in_use = false;              // the loop's `set_in_use`
     u32 long_sleeps = 0;
     u32 aborts = 0;
     bool enabled = false;
@@ -239,7 +241,11 @@ class FakeController
         o.read32 = [](void* c, u32 off) { return static_cast<FakeController*>(c)->Read(off); };
         o.write32 = [](void* c, u32 off, u32 v) { static_cast<FakeController*>(c)->Write(off, v); };
         o.now_us = [](void* c) { return static_cast<FakeController*>(c)->clock_us; };
-        o.pause = [](void* c, bool may_sleep) { static_cast<FakeController*>(c)->Advance(may_sleep); };
+        o.pause = [](void* c, u32 quiet_us)
+        {
+            auto* f = static_cast<FakeController*>(c);
+            f->Advance(drivers::input::I2cHidWaitBySleeping(quiet_us, f->in_use)); // as the kernel task does
+        };
         return o;
     }
 

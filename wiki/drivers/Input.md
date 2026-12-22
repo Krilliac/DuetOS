@@ -48,7 +48,7 @@ Unverified on silicon: no emulator models such a device. Host tests
 | `pci/smbus_i2c.cpp` (`DwI2cMaster`) | Polled DesignWare I2C master with an address allow-list ([Hardware Safety](../security/Hardware-Safety.md)) |
 | `input/i2c_hid.cpp` | Descriptor, power on, reset, report descriptor, finger-report mode, input reports |
 | `input/touchpad_pointer.cpp` | Gesture actions and the pad's button to mouse packets; not tied to a bus |
-| `input/i2c_hid_task.cpp` | The `i2c-touchpad` task: opens the controller, polls every 10 ms in use and every 40 ms when idle, parks for suspend |
+| `input/i2c_hid_task.cpp` | The `i2c-touchpad` task: opens the controller, polls every 10 ms in use and every 40 ms when idle, parks for suspend. The loop itself is `I2cHidTouchpad::Run` |
 
 One finger moves the pointer, a tap is a left click and a two-finger tap a
 right click, two fingers scroll. Pressing the pad holds the left button, or
@@ -62,6 +62,13 @@ the right one with two fingers down.
   pad sends one frame as several reports with the same scan time (hybrid
   reporting). `PtpFrameAssembler` (`input/touchpad_hid.h`) puts them together;
   gestures see complete frames only, and a frame that lost a report is dropped.
+- While the pad is in use (until one second after the last report) a pass reads
+  every pending report, up to 10, and waits for the bus with the CPU held:
+  sleeping a tick per report would fall behind a pad that sends 125 frames a
+  second. Cost, computed by the host test for a 40-byte report at 400 kHz (0.8 ms
+  per read) and not measured on hardware: about 18 % of one CPU with one
+  finger, 27 % with two and 53 % with five fingers on a pad with a single
+  finger slot; a slower bus costs more. An untouched pad costs next to nothing.
 - Controllers: Intel and AMD PCI functions, and the memory-mapped `AMDI0010`,
   `AMD0010`, `INT33C2/3`, `INT3432/3`.
 - Not done: the device's GPIO interrupt, three-finger and pinch gestures, a

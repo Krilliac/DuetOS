@@ -169,6 +169,12 @@ void TestTransferErrors()
         EXPECT_TRUE(rig->ctl.clock_us - t0 < 250'000u);
         EXPECT_EQ(rig->ctl.aborts, 1u);
         rig->ExpectNoFaults();
+        // While the pad is in use as well, a wait that turns out long leaves
+        // the CPU to others.
+        rig->ctl.in_use = true;
+        rig->ctl.spin_us = 0;
+        EXPECT_TRUE(FailedWith(rig->master.Transfer(0x2C, b, 2, b, 4), ErrorCode::Timeout));
+        EXPECT_TRUE(rig->ctl.spin_us <= 11'000u);
     }
     { // another master never lets go: nothing is reprogrammed under it
         auto rig = std::make_unique<Rig>();
@@ -583,6 +589,7 @@ struct LoopRig : HybridRig
     u64 next_frame = 0;
     u32 frames = 0;
     bool lifted = false;
+    Bytes endless;         // when set, the device always has this report
     usize max_backlog = 0; // reports waiting whenever the loop goes to sleep
 
     LoopRig(u32 slot_count, u32 finger_count) : HybridRig(slot_count), fingers(finger_count) {}
@@ -596,6 +603,8 @@ struct LoopRig : HybridRig
     }
     void Feed()
     {
+        if (!endless.empty() && dev.input.empty())
+            dev.input.push_back(endless);
         while (!lifted && ctl.clock_us >= next_frame)
         {
             lifted = next_frame >= touch_until;
@@ -630,6 +639,7 @@ struct LoopRig : HybridRig
             r->max_backlog = r->dev.input.size() > r->max_backlog ? r->dev.input.size() : r->max_backlog;
             r->ctl.SleepUntilTick(tick);
         };
+        ops.set_in_use = [](void* c, bool in_use) { static_cast<LoopRig*>(c)->ctl.in_use = in_use; };
         ops.emit = [](void* c, const MousePacket& p)
         {
             auto* r = static_cast<LoopRig*>(c);
@@ -662,7 +672,36 @@ void TestLoopKeepsUpWithThePad()
         EXPECT_TRUE(rig->max_backlog <= 2u * per_frame);
         EXPECT_TRUE(rig->dev.input.size() <= 2u * per_frame);
         EXPECT_EQ(rig->pad.Stats().decode_failures, 0u);
+        // One finger on an ordinary pad: about two reads per 10 ms, the last one
+        // to learn that nothing is left.
+        if (c.slots == 5u && c.fingers == 1u)
+            EXPECT_TRUE(rig->ctl.spin_us * 4u <= rig->end);
         rig->ExpectNoFaults();
+    }
+}
+
+void TestOnePassReadsAWholeFrame()
+{
+    auto rig = std::make_unique<LoopRig>(1u, 2u);
+    rig->RunFor(0, 1, 1); // one frame of two reports is waiting when the loop starts
+    EXPECT_EQ(rig->max_backlog, static_cast<usize>(0));
+    EXPECT_EQ(rig->pad.Stats().frames_decoded, 1u);
+}
+
+void TestLoopSharesTheCpuWithABrokenPad()
+{
+    // A device that never runs out of reports, first with touches, then with
+    // reports of another kind.
+    for (const bool touch : {true, false})
+    {
+        auto rig = std::make_unique<LoopRig>(5u, 1u);
+        rig->endless = touch ? TouchReport({{true, 1, 1500, 1200}}, 10, false, 5u, 1u) : Bytes{0x05, 0x00, 0x09, 1, 2};
+        rig->RunFor(0, 0, 5000);
+        const u64 spun = rig->ctl.spin_us;
+        std::fprintf(stderr, "endless: cpu %llu us of 5000000\n", static_cast<unsigned long long>(spun));
+        EXPECT_TRUE(spun <= 4'500'000u);
+        // Without touches the pad counts as unused after a second.
+        EXPECT_TRUE(touch || spun <= 1'100'000u);
     }
 }
 
@@ -681,6 +720,7 @@ void TestLoopWakesFromIdle()
     auto rig = std::make_unique<LoopRig>(5u, 1u);
     rig->RunFor(20'000, 0, 0);
     EXPECT_TRUE(rig->ctl.long_sleeps > 0u);
+    EXPECT_TRUE(rig->ctl.spin_us * 50u <= rig->end); // the first second counts as in use
     std::fprintf(stderr, "idle: cpu %llu us of %llu\n", static_cast<unsigned long long>(rig->ctl.spin_us),
                  static_cast<unsigned long long>(rig->end));
 
@@ -733,7 +773,7 @@ void TestDamagedReportsAndLoss()
     for (const Bytes& bad : {Bytes{0xF0, 0x01, 0x01}, Bytes{0x05, 0x00, 0x09, 0x01, 0x02}, Bytes{0x01, 0x00}})
     {
         rig->dev.input.push_back(bad);
-        EXPECT_TRUE(rig->pad.Poll(out, &n) == I2cHidPollResult::Idle);
+        EXPECT_TRUE(rig->pad.Poll(out, &n) == I2cHidPollResult::Other);
         EXPECT_EQ(n, 0u);
     }
     // The button is down when the device disappears.
@@ -799,6 +839,8 @@ int main()
     TestHybridThreeFingersOnTwoSlots();
     TestHybridLostHeadIsNotALift();
     TestLoopKeepsUpWithThePad();
+    TestOnePassReadsAWholeFrame();
+    TestLoopSharesTheCpuWithABrokenPad();
     TestLoopScrollsWithoutLag();
     TestLoopWakesFromIdle();
     TestHybridThroughTheManager();

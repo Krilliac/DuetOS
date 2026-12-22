@@ -585,6 +585,8 @@ constexpr u64 kDwDisableLimitUs = 25'000u;  // the block finishes the current by
 constexpr u64 kDwAbortLimitUs = 1'000u;     // STOP goes out within a byte time
 constexpr u64 kDwTransferBaseUs = 100'000u; // room for clock stretching and scheduler ticks
 constexpr u64 kDwTransferByteUs = 250u;     // 9 bits at 36 kHz
+constexpr u32 kDwFastByteUs = 23u;          // 9 bits at 400 kHz
+constexpr u32 kDwStandardByteUs = 90u;      // 9 bits at 100 kHz
 
 } // namespace
 
@@ -665,7 +667,7 @@ template <typename Done> Result<void> DwI2cMaster::WaitFor(u64 limit_us, Done do
     {
         if (m_ops.now_us(m_ops.ctx) - start > limit_us)
             return Err{ErrorCode::Timeout};
-        m_ops.pause(m_ops.ctx, false);
+        m_ops.pause(m_ops.ctx, 0u);
     }
     return {};
 }
@@ -730,6 +732,7 @@ Result<void> DwI2cMaster::Run(const u8* wr, u32 wr_len, u8* rd, u32 rd_len) cons
 {
     const u32 total = wr_len + rd_len;
     const u64 limit = kDwTransferBaseUs + static_cast<u64>(total) * kDwTransferByteUs;
+    const u32 byte_us = m_timing.speed == DwI2cSpeed::Fast400k ? kDwFastByteUs : kDwStandardByteUs;
     const u64 start = m_ops.now_us(m_ops.ctx);
     u32 queued = 0u;
     u32 received = 0u;
@@ -752,7 +755,8 @@ Result<void> DwI2cMaster::Run(const u8* wr, u32 wr_len, u8* rd, u32 rd_len) cons
         for (u32 n = Read(dw_i2c_reg::kIcRxflr); n > 0u && received < rd_len; --n)
             rd[received++] = static_cast<u8>(Read(dw_i2c_reg::kIcDataCmd) & dw_i2c_reg::kDataCmdDataMask);
 
-        for (u32 used = Read(dw_i2c_reg::kIcTxflr); used < m_tx_depth && queued < total; ++used, ++queued)
+        u32 waiting = Read(dw_i2c_reg::kIcTxflr); // commands the bus has not got to yet
+        for (; waiting < m_tx_depth && queued < total; ++waiting, ++queued)
         {
             const bool last = queued + 1u == total;
             if (queued < wr_len)
@@ -768,12 +772,24 @@ Result<void> DwI2cMaster::Run(const u8* wr, u32 wr_len, u8* rd, u32 rd_len) cons
 
         if (queued == total && received == rd_len && (intr & dw_i2c_reg::kIntrStopDet) != 0u)
             return {};
-        if (m_ops.now_us(m_ops.ctx) - start > limit)
+        const u64 elapsed = m_ops.now_us(m_ops.ctx) - start;
+        if (elapsed > limit)
         {
             AbortTransfer();
             return Err{ErrorCode::Timeout};
         }
-        m_ops.pause(m_ops.ctx, queued == total && total > 1u);
+        // With everything queued, what is left is those commands and the byte
+        // on the wire. The receive FIFO has room for all of it. A device that
+        // holds the clock makes that estimate useless: then expect as long
+        // again as it has taken so far.
+        u32 quiet_us = 0u;
+        if (queued == total)
+        {
+            quiet_us = (waiting + 1u) * byte_us;
+            if (elapsed > quiet_us)
+                quiet_us = static_cast<u32>(elapsed); // below `limit`
+        }
+        m_ops.pause(m_ops.ctx, quiet_us);
     }
 }
 

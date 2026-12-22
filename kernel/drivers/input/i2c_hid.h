@@ -3,6 +3,7 @@
 #include "drivers/input/ps2mouse.h"
 #include "drivers/input/touchpad_pointer.h"
 #include "drivers/input/touchpad_ptp.h"
+#include "time/tick.h"
 #include "util/types.h"
 
 /*
@@ -56,19 +57,31 @@ const char* I2cHidStartResultName(I2cHidStartResult r);
 
 enum class I2cHidPollResult : u8
 {
-    Report = 0, // something arrived; the packets, if any, are in `out`
-    Idle,       // nothing to report
+    Report = 0, // a touch report arrived; the packets, if any, are in `out`
+    Other,      // a report that says nothing about touch, or a damaged one
+    Idle,       // the device has nothing to report
     BusError,   // this read failed
     Lost,       // many reads in a row failed: start the device again
 };
+
+/// Whether to sleep a scheduler tick, not spin, while the bus works for another
+/// `quiet_us`. A report takes the bus about 1 ms. While the pad is in use a
+/// whole tick for each would fall behind: a pad sends 125 frames a second, with
+/// few finger slots several reports each. While nobody touches it, being late
+/// by a tick costs nothing and the CPU stays free.
+constexpr bool I2cHidWaitBySleeping(u32 quiet_us, bool in_use)
+{
+    return quiet_us >= (in_use ? 1'000'000u / static_cast<u32>(time::kTickHz) : 100u);
+}
 
 /// What the polling loop needs from the kernel. All callbacks are needed.
 struct I2cHidLoopOps
 {
     void* ctx = nullptr;
     bool (*stop_wanted)(void* ctx) = nullptr;
-    u64 (*now_ticks)(void* ctx) = nullptr;              // scheduler ticks (`time::kTickHz`)
-    void (*sleep_until)(void* ctx, u64 tick) = nullptr; // a tick in the past only yields
+    u64 (*now_ticks)(void* ctx) = nullptr;                // scheduler ticks (`time::kTickHz`)
+    void (*sleep_until)(void* ctx, u64 tick) = nullptr;   // a tick in the past only yields
+    void (*set_in_use)(void* ctx, bool in_use) = nullptr; // for `I2cHidWaitBySleeping`
     void (*emit)(void* ctx, const MousePacket& p) = nullptr;
 };
 
@@ -83,12 +96,13 @@ class I2cHidTouchpad
     /// for up to about six seconds (the time a device may take to reset).
     I2cHidStartResult Start(const I2cHidTransport& bus, u16 descriptor_register, u8* scratch, u32 scratch_len);
 
-    /// Read one touch frame: one input report, or the several that a pad with
-    /// few finger slots needs. `*count` packets are written to `out`.
+    /// Read one input report. `*count` packets are written to `out`: none while
+    /// a frame that takes several reports is incomplete.
     I2cHidPollResult Poll(MousePacket (&out)[touchpad::TouchpadPointer::kMaxPackets], u32* count);
 
     /// Poll a started device and emit its packets until it is lost (true) or
-    /// `stop_wanted` (false). A held button is released on return.
+    /// `stop_wanted` (false). Each pass reads all that is pending, up to a
+    /// bound, then sleeps. A held button is released on return.
     bool Run(const I2cHidLoopOps& ops);
 
     /// The device is going away (lost, suspend). True, with a packet, when a

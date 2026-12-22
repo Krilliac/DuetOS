@@ -42,6 +42,7 @@ struct Bus
     volatile u8* regs = nullptr;
     u64 waited_us = 0u; // time spent in Pause: advances even if the clock does not
     u16 address = 0u;
+    bool in_use = false; // the pad is being touched: do not sleep through short transfers
     pci::DwI2cMaster master{};
 };
 
@@ -79,10 +80,10 @@ u64 NowUs(void* ctx)
 {
     return static_cast<Bus*>(ctx)->waited_us;
 }
-void Pause(void* ctx, bool may_sleep)
+void Pause(void* ctx, u32 quiet_us)
 {
     auto* bus = static_cast<Bus*>(ctx);
-    if (may_sleep)
+    if (I2cHidWaitBySleeping(quiet_us, bus->in_use))
     {
         sched::SchedSleepTicks(1);
         bus->waited_us += kTickUs;
@@ -219,6 +220,7 @@ bool OpenBus(const I2cHidAcpiDevice& dev, Bus* bus)
 {
     bus->regs = nullptr;
     bus->address = dev.address;
+    bus->in_use = false;
     const bool open = dev.controller.site == I2cControllerSite::Pci ? OpenPciController(dev.controller, bus)
                                                                     : OpenMemoryController(dev.controller, bus);
     if (!open)
@@ -240,6 +242,7 @@ void RunTouchpad(I2cHidTouchpad& pad)
     ops.stop_wanted = [](void*) { return Flag(g_park_wanted); };
     ops.now_ticks = [](void*) { return sched::SchedNowTicks(); };
     ops.sleep_until = [](void*, u64 tick) { sched::SchedSleepUntil(tick); };
+    ops.set_in_use = [](void*, bool in_use) { g_bus.in_use = in_use; };
     ops.emit = [](void*, const MousePacket& p) { MouseInjectPacket(p); };
     if (pad.Run(ops))
         KLOG_WARN("drivers/i2c-hid", "touchpad stopped answering");
