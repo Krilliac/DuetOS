@@ -34,6 +34,7 @@ static const DxGuid kIID_IDirectSoundBuffer = {
 
 #define DSB_VTBL_SLOTS 21
 
+#ifndef DUETOS_DSOUND_HOST_TEST
 static long long ds_audio_info(unsigned long long op)
 {
     long long rv;
@@ -55,6 +56,8 @@ static long long ds_audio_write(const void* pcm, DWORD byte_len)
                      : "memory");
     return rv;
 }
+
+#endif /* !DUETOS_DSOUND_HOST_TEST */
 
 typedef struct DsBufferImpl
 {
