@@ -12,8 +12,14 @@
 
 namespace duetos::mm
 {
+// Test seam: runs inside an allocation, so a test can act while a caller's
+// allocation is still in flight. Null outside such a test.
+inline void (*g_host_kmalloc_hook)() = nullptr;
+
 inline void* KMalloc(u64 bytes)
 {
+    if (g_host_kmalloc_hook != nullptr)
+        g_host_kmalloc_hook();
     return std::malloc(bytes);
 }
 inline void KFree(void* ptr)

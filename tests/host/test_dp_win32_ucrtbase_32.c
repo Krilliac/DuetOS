@@ -40,6 +40,7 @@ extern int dp_u32_swprintf(unsigned short* buf, unsigned cap, const unsigned sho
 extern int dp_u32_snwprintf_s(unsigned short* buf, unsigned cap, unsigned maxc, const unsigned short* fmt, ...);
 
 static int g_use_fs = 0;
+extern unsigned long dp_u32_strftime(char* dst, unsigned long cap, const char* fmt, const int* tm);
 
 static int64_t g_pos = 0;
 static int64_t g_size = 0x200000000LL; /* 8 GiB virtual file */
@@ -409,10 +410,21 @@ static void test_bounded_printf(void)
     W2A_EXPECT(wide[0] == 'q' && wide[1] == 'q' && wide[2] == 0);
 }
 
+/* strftime formats the caller's struct tm, not a fixed string. */
+static void test_strftime_uses_format_and_tm(void)
+{
+    /* sec, min, hour, mday, mon, year, wday, yday, isdst */
+    static const int tm[9] = {9, 5, 13, 5, 0, 126, 1, 4, 0};
+    char buf[32];
+    unsigned long n = dp_u32_strftime(buf, sizeof(buf), "%Y", tm);
+    W2A_EXPECT(n == 4u && buf[0] == '2' && buf[1] == '0' && buf[2] == '2' && buf[3] == '6');
+}
+
 int main(void)
 {
     /* Unbuffered so failed expectations survive a sanitizer abort. */
     setvbuf(stdout, (char*)0, _IONBF, 0);
+    test_strftime_uses_format_and_tm();
     test_64bit_seek_and_chsize_guard();
     test_open_stat_rename_remove();
     test_drive_letters_pick_the_volume();

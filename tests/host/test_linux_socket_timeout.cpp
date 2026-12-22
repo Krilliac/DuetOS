@@ -1,8 +1,9 @@
-// Host test (m-usb-input): what a Linux program reads when SO_RCVTIMEO runs
+// Host test (m-usb-input): what a Linux program reads when SO_SNDTIMEO runs
 // out. The socket layer says -110 to every caller (Winsock turns it into
-// WSAETIMEDOUT); recv(2) and send(2) say EAGAIN. The bodies of read, write,
-// recvfrom, recvmsg and the shared send are compiled verbatim from
-// syscall_socket.cpp.
+// WSAETIMEDOUT); send(2) says EAGAIN. The bodies of write and the shared send
+// are compiled verbatim from syscall_socket.cpp. The receive side, where
+// SO_RCVTIMEO ends read, recvfrom and recvmsg the same way, runs on the whole
+// file in test_linux_recv_flags.
 
 #include "host_test_helper.h"
 
@@ -50,14 +51,6 @@ u16 SocketFamilyOf(u32)
 {
     return g_family;
 }
-SocketRef SocketRefOf(u32)
-{
-    return kInvalidSocketRef;
-}
-i64 SocketRecvDgramExV6(u32, u8*, u32, u32*, Ipv6Address*, u16*, bool)
-{
-    return g_result;
-}
 i64 SocketSendDgram(u32, Ipv4Address, u16, const u8*, u32)
 {
     return g_result;
@@ -78,28 +71,7 @@ i64 SocketSendStreamNonblocking(u32, const u8*, u32)
 {
     return g_result;
 }
-i64 SocketRecvDgramEx(u32, u8*, u32, u32*, Ipv4Address*, u16*, char*, u32*, bool)
-{
-    return g_result;
-}
-i64 SocketRecvStream(u32, u8*, u32)
-{
-    return g_result;
-}
-i64 SocketRecvStreamNonblocking(u32, u8*, u32)
-{
-    return g_result;
-}
 } // namespace duetos::net
-
-namespace duetos::core
-{
-void LinuxFdTransferRelease(LinuxFdTransfer*) {}
-i32 LinuxFdImportLowest(Process*, u32, LinuxFdTransfer*, bool)
-{
-    return -1;
-}
-} // namespace duetos::core
 
 namespace duetos::subsystems::linux::internal
 {
@@ -110,15 +82,7 @@ bool ReadSockaddrIn(u64, u64, ::duetos::net::Ipv4Address&, u16&)
 {
     return true;
 }
-bool WriteSockaddrIn(u64, u64, ::duetos::net::Ipv4Address, u16)
-{
-    return true;
-}
 bool ReadSockaddrIn6(u64, u64, ::duetos::net::Ipv6Address&, u16&)
-{
-    return true;
-}
-bool WriteSockaddrIn6(u64, u64, const ::duetos::net::Ipv6Address&, u16)
 {
     return true;
 }
@@ -126,29 +90,13 @@ bool ReadSockaddrUn(u64, u64, char*, u32*)
 {
     return true;
 }
-bool WriteSockaddrUn(u64, u64, const char*, u32)
-{
-    return true;
-}
-u32 DequeueScmRights(::duetos::net::SocketRef, core::LinuxFdTransfer*, u32)
-{
-    return 0;
-}
 #include "lst_result.inc"
 } // namespace
-#include "lst_fd_read.inc"
 #include "lst_fd_write.inc"
-#include "lst_recv_from.inc"
-#include "lst_recv_msg.inc"
 #include "lst_send_buffer.inc"
 
 namespace
 {
-i64 RecvMsg()
-{
-    LinuxMsghdr header{};
-    return RecvMsgSocket(nullptr, 1, reinterpret_cast<u64>(&header), 0, false);
-}
 i64 Send()
 {
     const u8 data[4] = {};
@@ -160,24 +108,17 @@ i64 Write()
     return SocketFdWrite(1, reinterpret_cast<u64>(data), sizeof(data), false);
 }
 
-// Every call that can wait, for one kind of socket.
-void Check(u16 type, u16 family)
+// Only a stream send waits for the other side.
+void Check(u16 family)
 {
-    g_type = type;
+    g_type = static_cast<u16>(::duetos::net::kSocketTypeStream);
     g_family = family;
     for (const i64 result : {-110, -11, -107, 0, 4})
     {
         g_result = result;
         const i64 want = result == -110 ? -11 : result;
-        EXPECT_EQ(SocketFdRead(1, 0x1000, 64, false), want);
-        EXPECT_EQ(RecvFromSocket(1, 0x1000, 64, 0, 0, 0, false), want);
-        EXPECT_EQ(RecvMsg(), want);
-        // Only a stream send waits for the other side.
-        if (type == ::duetos::net::kSocketTypeStream)
-        {
-            EXPECT_EQ(Send(), want);
-            EXPECT_EQ(Write(), want);
-        }
+        EXPECT_EQ(Send(), want);
+        EXPECT_EQ(Write(), want);
     }
 }
 } // namespace
@@ -186,10 +127,7 @@ void CheckAll()
 {
     using namespace ::duetos::net;
     for (const u16 family : {kAfInet, kAfInet6, kAfUnix})
-    {
-        Check(static_cast<u16>(kSocketTypeDgram), family);
-        Check(static_cast<u16>(kSocketTypeStream), family);
-    }
+        Check(family);
 }
 } // namespace duetos::subsystems::linux::internal
 

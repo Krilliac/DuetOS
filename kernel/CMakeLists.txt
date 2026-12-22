@@ -585,6 +585,13 @@ duetos_embed_blob(generated_synfull_elf.h
     SRC     "${CMAKE_SOURCE_DIR}/userland/apps/synfull/synfull.c"
     COMMENT "Compiling + embedding /bin/synfull.elf (Linux-ABI exhaustive exerciser)")
 
+# /bin/synproc.elf - process, signal and memory behaviour checked from ring 3
+# (shared memory, brk, handlers that do not return, thread end, SIGCHLD).
+duetos_embed_blob(generated_synproc_elf.h
+    SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-synproc.sh"
+    SRC     "${CMAKE_SOURCE_DIR}/userland/apps/synproc/synproc.c"
+    COMMENT "Compiling + embedding /bin/synproc.elf (Linux-ABI process probes)")
+
 # PE <-> ELF kernel-pipe interop fixtures (Tier 7 differentiator):
 #   - elf_producer + pe_consumer: Linux ELF64 stdout -> KPipe -> Windows PE64 stdin
 #   - pe_producer + elf_consumer: Windows PE64 stdout -> KPipe -> Linux ELF64 stdin
@@ -1562,6 +1569,8 @@ duetos_embed_blob(generated_msvcrt_32_dll.h
     EXTRA_DEPS
         ${_msvcrt_32_srcs}
         "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt_32/msvcrt_32.def"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/crt_strftime.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_strtod.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt_32/chkstk.S"
     COMMENT "Compiling + embedding msvcrt_32.dll (i386 PE32 companion)")
@@ -1602,15 +1611,19 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
         list(APPEND _extra_32_deps ${_user32_core_hdrs}
             "${CMAKE_SOURCE_DIR}/userland/libs/kernel32_32/kernel32_32_paths.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gui_send.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_gdi_abi.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/pe_resources.h")
     elseif("${name}" STREQUAL "gdi32")
         list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_gdi_abi.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gdi32_32_helpers.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi_ext_abi.h")
     elseif("${name}" STREQUAL "ucrtbase")
         list(APPEND _extra_32_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/kernel32_32/kernel32_32_paths.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_strtod.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/crt_strftime.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_checked_mul.h")
     elseif("${name}" STREQUAL "winmm")
         list(APPEND _extra_32_deps
@@ -1834,6 +1847,7 @@ duetos_embed_blob(generated_ucrtbase_dll.h
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/ucrtbase/ucrtbase.c"
     EXTRA_DEPS
         "${CMAKE_SOURCE_DIR}/userland/libs/common/crt_strftime.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_strtod.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_process_exit.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h"

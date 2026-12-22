@@ -99,8 +99,6 @@ namespace duetos::subsystems::linux
 
 namespace internal
 {
-void LinuxOnThreadExitClearTid();
-void LinuxClearChildTidForExec(u64 tid);
 void LinuxSignalResetForExec(core::Process* p);
 void PosixMqClearNotifyForProcess(u64 owner_pid);
 } // namespace internal
@@ -988,7 +986,7 @@ i64 DoLinuxExecve(arch::TrapFrame* frame, i64 dirfd, u64 user_path, u64 user_arg
     core::LinuxFdCloseOnExec(caller);
     PosixMqClearNotifyForProcess(caller->pid);
     LinuxMsealReleaseProcess(caller->pid);
-    LinuxClearChildTidForExec(sched::CurrentTaskId());
+    sched::SchedLinuxClearChildTidStore(sched::CurrentTask(), 0);
     LinuxSignalResetForExec(caller);
     sched::SchedDropCurrentOwnedUserStack();
     caller->stack = {};
@@ -2473,15 +2471,14 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
     frame->rax = static_cast<u64>(rv);
 
     // Thread/process exit hooks placed post-switch so `case kSysExit` /
-    // `case kSysExitGroup` keep their exact cooperative-unwind shape:
-    //   1. Clear *clear_child_tid and futex-wake 1 waiter (pthread_join).
-    //   2. The sole remaining task detaches io_uring early.
+    // `case kSysExitGroup` keep their exact cooperative-unwind shape. The sole
+    // remaining task detaches io_uring early. *clear_child_tid is zeroed at the cancellation boundary (sched.cpp
+    // FinalizeCurrentCancellation), which a killed thread passes too.
     // SIGCHLD is not raised here: the kernel's final reap
     // (core::ProcessCompleteExitFromReaper) raises it once every thread of
     // the group is gone, for voluntary exits and signal kills alike.
     if (nr == kSysExit || nr == kSysExitGroup)
     {
-        LinuxOnThreadExitClearTid();
         LinuxSchedOnTaskExit(sched::CurrentTaskId());
         // Only the sole remaining task may tear down process-wide state
         // early. exit_group's siblings are flagged but may still be running
@@ -2527,6 +2524,23 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
     // to ring 3 run the same pair (LinuxExitToUserMode, linux_exit_work.h).
     (void)sched::SchedCurrentTaskTakeUserWork();
     LinuxAlarmCheckAndRaise(const_cast<core::Process*>(proc));
+
+    // SA_RESTART: a read or receive that a signal ended before any data came
+    // runs again after the handler. Back up over the two-byte `syscall`; the
+    // argument registers are untouched and rax gets the number back. The frame
+    // saved for the handler then resumes at the call itself.
+    // GAP: other interrupted calls (accept, connect, send, futex, wait4) return -EINTR although Linux restarts them - revisit when a program without its own retry loop needs one.
+    if (rv == kEINTR && proc != nullptr)
+    {
+        constexpr u64 kSyscallInsnBytes = 2;
+        const bool restartable = nr == kSysRead || nr == kSysReadv || nr == kSysRecvfrom || nr == kSysRecvmsg;
+        auto* self = const_cast<core::Process*>(proc);
+        if (restartable && !SocketFdHasReceiveTimeout(self, frame->rdi) && LinuxPendingSignalRestarts(self))
+        {
+            frame->rip -= kSyscallInsnBytes;
+            frame->rax = nr;
+        }
+    }
 
     // Pending-signal check — if a user-installed handler is due,
     // mutate the trap frame so iretq lands at the handler instead

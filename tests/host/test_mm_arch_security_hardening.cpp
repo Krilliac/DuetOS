@@ -283,13 +283,16 @@ void TestLinuxMmHardeningContracts()
     EXPECT_TRUE(domprotect.find("return kEACCES;") != std::string::npos);
 
     const std::string domadvise = ExtractFunctionBlock(mm_sc, "i64 DoMadvise(");
-    EXPECT_TRUE(domadvise.find("kMaxMadviseClearBytes") != std::string::npos);
-    EXPECT_TRUE(domadvise.find("AddressSpaceTrySnapshotUserRegionSummary") != std::string::npos);
+    // Unprivileged ranges are bounded by what is mapped, never walked by length.
+    EXPECT_TRUE(domadvise.find("AddressSpaceNextPresentPage") != std::string::npos);
+    EXPECT_TRUE(domadvise.find("page_va += kPageSize") == std::string::npos);
     EXPECT_TRUE(domadvise.find("AddressSpaceProbePteRaw") != std::string::npos);
 
     const std::string domunmap = ExtractFunctionBlock(mm_sc, "i64 DoMunmap(");
     EXPECT_TRUE(domunmap.find("AddressSpaceTrySnapshotUserRegionSummary") != std::string::npos);
-    EXPECT_TRUE(domunmap.find("kMaxMunmapSpan") != std::string::npos);
+    EXPECT_TRUE(domunmap.find("UnmapOwnedPages") != std::string::npos);
+    const std::string unmap_owned = ExtractFunctionBlock(mm_sc, "u64 UnmapOwnedPages(");
+    EXPECT_TRUE(unmap_owned.find("AddressSpaceUnmapOwnedRange") != std::string::npos);
 
     const std::string fiber = ReadRepoFile("kernel/subsystems/win32/fiber_syscall.cpp");
     const std::string dofiber = ExtractFunctionBlock(fiber, "void DoFiberCreate(");

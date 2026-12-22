@@ -15,6 +15,7 @@
 #include "host_test_helper.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -402,7 +403,7 @@ void TestSddlRoundTripAndAliases()
     EXPECT_EQ(std::memcmp(sd, sd2, sd_size), 0);
 
     // Check additional aliases (AU, IU, CO, LS, NS).
-    const char* alias_sddl = "O:LUG:NSD:(A;;GR;;;AU)(A;;GR;;;IU)(A;;GA;;;CO)(A;;GR;;;LS)(A;;GR;;;NS)";
+    const char* alias_sddl = "O:QQG:NSD:(A;;GR;;;AU)(A;;GR;;;IU)(A;;GA;;;CO)(A;;GR;;;LS)(A;;GR;;;NS)";
     void* bad_sd = nullptr;
     EXPECT_FALSE(duet_sec_sddl_to_sd_a(alias_sddl, DUET_SDDL_REVISION_1, &bad_sd, nullptr, &kHostSecOps, &err));
     EXPECT_EQ(bad_sd, nullptr);
@@ -1864,8 +1865,74 @@ void TestIphlpapiMibAndRoutes()
 
 } // namespace
 
+// Every SID string code with a fixed SID (Microsoft Learn "SID Strings"; RIDs
+// as in winnt.h), plus LA/LG on the local machine SID the token code uses.
+void test_sddl_fixed_sid_aliases()
+{
+    struct Alias
+    {
+        const char* code;
+        const char* sid;
+    };
+    static const Alias kAliases[] = {
+        {"AC", "S-1-15-2-1"},         {"AO", "S-1-5-32-548"},       {"SO", "S-1-5-32-549"},
+        {"PO", "S-1-5-32-550"},       {"BO", "S-1-5-32-551"},       {"RE", "S-1-5-32-552"},
+        {"RU", "S-1-5-32-554"},       {"RD", "S-1-5-32-555"},       {"NO", "S-1-5-32-556"},
+        {"MU", "S-1-5-32-558"},       {"LU", "S-1-5-32-559"},       {"IS", "S-1-5-32-568"},
+        {"CY", "S-1-5-32-569"},       {"ER", "S-1-5-32-573"},       {"CD", "S-1-5-32-574"},
+        {"RA", "S-1-5-32-575"},       {"ES", "S-1-5-32-576"},       {"HA", "S-1-5-32-578"},
+        {"AA", "S-1-5-32-579"},       {"RM", "S-1-5-32-580"},       {"MS", "S-1-5-32-577"},
+        {"SH", "S-1-5-32-585"},       {"HO", "S-1-5-32-584"},       {"ED", "S-1-5-9"},
+        {"WR", "S-1-5-33"},           {"AS", "S-1-18-1"},           {"SS", "S-1-18-2"},
+        {"MP", "S-1-16-8448"},        {"UD", "S-1-5-84-0-0-0-0-0"}, {"LA", "S-1-5-21-1-1-1-500"},
+        {"LG", "S-1-5-21-1-1-1-501"}, {"AG", "S-1-5-32-586"},
+    };
+    uint32_t err = 0;
+    void* ace_sd = nullptr;
+    EXPECT_TRUE(duet_sec_sddl_to_sd_a("D:(A;;GA;;;AC)", DUET_SDDL_REVISION_1, &ace_sd, nullptr, &kHostSecOps, &err));
+    HostSecFree(ace_sd);
+    for (const Alias& a : kAliases)
+    {
+        const std::string by_code = std::string("O:") + a.code;
+        const std::string by_sid = std::string("O:") + a.sid;
+        void* sd_code = nullptr;
+        void* sd_sid = nullptr;
+        uint32_t code_size = 0;
+        uint32_t sid_size = 0;
+        const bool parsed =
+            duet_sec_sddl_to_sd_a(by_code.c_str(), DUET_SDDL_REVISION_1, &sd_code, &code_size, &kHostSecOps, &err) != 0;
+        EXPECT_TRUE(parsed);
+        EXPECT_TRUE(
+            duet_sec_sddl_to_sd_a(by_sid.c_str(), DUET_SDDL_REVISION_1, &sd_sid, &sid_size, &kHostSecOps, &err));
+        if (!parsed)
+        {
+            std::fprintf(stderr, "  alias %s refused\n", a.code);
+            HostSecFree(sd_sid);
+            continue;
+        }
+        EXPECT_EQ(code_size, sid_size);
+        EXPECT_EQ(std::memcmp(sd_code, sd_sid, code_size), 0);
+        char* text = nullptr;
+        uint32_t text_len = 0;
+        EXPECT_TRUE(duet_sec_sd_to_sddl_a(sd_code, DUET_SDDL_REVISION_1, DUET_OWNER_SECURITY_INFORMATION, &text,
+                                          &text_len, &kHostSecOps, &err));
+        EXPECT_TRUE(text != nullptr && by_code == text);
+        HostSecFree(text);
+        HostSecFree(sd_code);
+        HostSecFree(sd_sid);
+    }
+    // Domain-relative codes stay refused: there is no domain to take a SID
+    // from. Windows refuses RS on a machine outside a domain too.
+    for (const char* code : {"O:DA", "O:DU", "O:DG", "O:EA", "O:RS", "O:QQ"})
+    {
+        void* none = nullptr;
+        EXPECT_FALSE(duet_sec_sddl_to_sd_a(code, DUET_SDDL_REVISION_1, &none, nullptr, &kHostSecOps, &err));
+    }
+}
+
 int main()
 {
+    test_sddl_fixed_sid_aliases();
     TestSddlRoundTripAndAliases();
     TestSetEntriesInAclAndAccessCheck();
     TestTokenInformationAndMembership();

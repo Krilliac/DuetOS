@@ -149,6 +149,11 @@ i64 PipeTryWriteKernel(u32 idx, const u8* src, u64 len);
 /// end the wait at once.
 i64 PipeReadKernelTimeout(u32 idx, u8* dst, u64 len, u64 ticks);
 
+/// Copy bytes to a kernel pointer without consuming them, starting `skip`
+/// bytes past the ring head (MSG_PEEK on a loopback stream socket). With no
+/// byte past `skip` it returns 0 at EOF and `kPipeErrWouldBlock` otherwise.
+i64 PipeTryPeekKernel(u32 idx, u64 skip, u8* dst, u64 len);
+
 /// Release one read-end or write-end reference. Wakes opposite-end waiters
 /// when an end count reaches 0, and frees the ring + slot once both end
 /// counts and all in-flight pins drop to 0.

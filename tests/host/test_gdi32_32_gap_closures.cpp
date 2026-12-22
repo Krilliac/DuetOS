@@ -21,6 +21,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "../../userland/libs/common/duet32_gdi_abi.h"
+
 namespace g32
 {
 #define DUETOS_WAVE25_HOST_TEST 1
@@ -733,10 +735,26 @@ void test_map_modes()
     EXPECT_EQ(g32::gdi32_32_map_scale(DUET_GDI32_MM_HIENGLISH, nullptr, nullptr), 1);
 }
 
+// The HBRUSH forms a fill call may receive: Microsoft Learn (FillRect) allows
+// a system colour index plus one, and the NULL brush paints nothing.
+void test_fill_brush_resolution()
+{
+    unsigned value = 0xAAu;
+    EXPECT_EQ(Duet32ResolveFillBrush(reinterpret_cast<const void*>(uintptr_t{6}), &value), DUET32_BRUSH_SYSCOLOR);
+    EXPECT_EQ(value, 5u); // COLOR_WINDOW
+    EXPECT_EQ(Duet32ResolveFillBrush(reinterpret_cast<const void*>(uintptr_t{0x00010005u}), &value), DUET32_BRUSH_NONE);
+    EXPECT_EQ(Duet32ResolveFillBrush(reinterpret_cast<const void*>(uintptr_t{0xB00000FFu}), &value),
+              DUET32_BRUSH_SOLID);
+    EXPECT_EQ(value, 0x000000FFu);
+    EXPECT_EQ(Duet32ResolveFillBrush(nullptr, &value), DUET32_BRUSH_FOREIGN);
+    EXPECT_EQ(value, 0u);
+}
+
 } // namespace
 
 int main()
 {
+    test_fill_brush_resolution();
     test_rop3_named_codes();
     test_rop3_operand_dependence();
     test_dash_patterns();

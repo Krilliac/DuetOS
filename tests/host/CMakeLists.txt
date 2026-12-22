@@ -2187,6 +2187,9 @@ target_sources(test_createprocess_cmdline PRIVATE "../../kernel/subsystems/win32
 add_host_test(crt_strftime)
 target_include_directories(test_crt_strftime PRIVATE "../..")
 
+add_host_test(crt_strtod)
+target_include_directories(test_crt_strtod PRIVATE "../..")
+
 # These kernel TUs mix pure decisions with hardware, the scheduler, and VM.
 # Compile the named production functions in hosted fixtures with controlled
 # dependencies. A top-level closing brace is flush left in the kernel style.
@@ -5701,7 +5704,7 @@ host_kernel_function(diag_minidump_emit_serialise diag/minidump.cpp "void EmitMi
 # (GNU builtins / inline asm), so like net_stack_restart it is Unix/Clang only.
 if(NOT MSVC)
 add_host_test(net_socket_ownership_deep)
-target_compile_definitions(test_net_socket_ownership_deep PRIVATE DUETOS_HOST_TEST=1)
+target_compile_definitions(test_net_socket_ownership_deep PRIVATE DUETOS_HOST_TEST=1 DUETOS_NET_STUBS_EXTERNAL_PIPES=1)
 target_compile_options(
     test_net_socket_ownership_deep
     PRIVATE
@@ -6202,7 +6205,7 @@ host_kernel_function_optional(linux_mount_gate_rofs subsystems/linux/syscall_fs_
 # DLL TUs keeps them off MSVC; production code is LLP64 Win32 C, so the strict
 # host conversion/pedantic warnings are relaxed as for the w2a targets.
 if(NOT MSVC)
-    foreach(_w2n dxgi d3d11 d3d9 d3d12 dsound)
+    foreach(_w2n dxgi d3d11 d3d9 d3d12 dsound mmdevapi)
         add_executable(test_w2n_${_w2n} test_w2n_${_w2n}.c)
         target_compile_options(
             test_w2n_${_w2n}
@@ -7617,6 +7620,7 @@ add_host_test(linux_munmap_uring_seal_w3s)
 target_compile_definitions(test_linux_munmap_uring_seal_w3s PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(linux_munmap_uring_seal_w3s subsystems/linux/syscall_mm.cpp "u64 PageUp" lmus_page_up)
 host_kernel_function(linux_munmap_uring_seal_w3s subsystems/linux/syscall_mm.cpp "void ReleaseJitPages" lmus_release_jit_pages)
+host_kernel_function(linux_munmap_uring_seal_w3s subsystems/linux/syscall_mm.cpp "u64 UnmapOwnedPages" lmus_unmap_owned_pages)
 host_kernel_function(linux_munmap_uring_seal_w3s subsystems/linux/syscall_mm.cpp "i64 DoMunmap" lmus_do_munmap)
 # w3s-b3: memfd_create rejects unknown MFD_* bits (no longer fed to the OFD as O_* flags), accepts Linux-length names (<= 249), and a fresh memfd is empty; real extra_syscalls.cpp functions.
 add_host_test(linux_memfd_create_w3sb3)
@@ -10824,6 +10828,12 @@ host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clon
 host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clone.cpp "void VforkFree" lmb_vfork_free)
 host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clone.cpp "void LinuxVforkRelease" lmb_vfork_release)
 
+# The CRT's one-operation strtod path is compiled out where doubles are x87.
+add_test(
+    NAME crt_strtod_guard_contract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-crt-strtod-guard-contract.py"
+)
+
 # Deep Pass FIX-dp-net-tls-fw: gm:s29:00 (deferred firewall toasts), gm:s31:00/s38:00
 # (fail-closed TLS 1.2 + wget X.509 verification), gm:s33:00 (no synthetic fixture roots
 # in production X.509 trust store), gm:s31:01 (loopback pipe pin across SocketShutdown),
@@ -11260,6 +11270,11 @@ if(NOT MSVC)
     add_executable(test_kernel32_32_pipe test_kernel32_32_pipe.c)
     target_compile_options(test_kernel32_32_pipe PRIVATE ${_dp_win32_c_flags})
     add_test(NAME kernel32_32_pipe COMMAND test_kernel32_32_pipe)
+
+    # The Windows end of the "Linux ELF | Windows PE" boot smoke, on a mock kernel32.
+    add_executable(test_interop_pe_consumer test_interop_pe_consumer.c)
+    target_compile_options(test_interop_pe_consumer PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME interop_pe_consumer COMMAND test_interop_pe_consumer)
 
     add_executable(
         test_dp_win32_ntdll
@@ -13323,14 +13338,11 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     set_property(TARGET test_xhci_keyboard_ep0 APPEND PROPERTY LINK_DEPENDS "${DUETOS_USBHID_HOST_STATICLIB}")
 endif()
 
-# m-usb-input: an expired SO_RCVTIMEO is EAGAIN for a Linux program.
+# m-usb-input: an expired SO_SNDTIMEO is EAGAIN for a Linux program (SO_RCVTIMEO: linux_recv_flags).
 add_host_test(linux_socket_timeout)
 target_compile_definitions(test_linux_socket_timeout PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function_optional(linux_socket_timeout subsystems/linux/syscall_socket.cpp "i64 SocketTimeoutToEagain" lst_result)
-host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "i64 SocketFdRead" lst_fd_read)
 host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "i64 SocketFdWrite" lst_fd_write)
-host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "static i64 RecvFromSocket" lst_recv_from)
-host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "static i64 RecvMsgSocket" lst_recv_msg)
 host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "static i64 SendBufferToSocket" lst_send_buffer)
 fuvm_extract_span(linux_socket_timeout subsystems/linux/syscall_socket.cpp "constexpr i64 kEAfNoSupport" "    i32 cmsg_type;\n};" lst_types)
 if(NOT MSVC)
@@ -14040,3 +14052,76 @@ add_test(NAME rust_check_step_contract
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-rust-check-step-contract.py")
 add_test(NAME build_info_contract
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-build-info-contract.py")
+# d-linux-proc: AF_UNIX sockets queued in sockets (bounded release, collection of unreachable ones, nesting limit) on the real socket syscall TU.
+if(NOT MSVC)
+    function(add_linux_socket_tu_test name)
+        add_host_test(${name})
+        target_compile_definitions(test_${name} PRIVATE DUETOS_HOST_TEST=1 DUETOS_NET_STUBS_EXTERNAL_PIPES=1 DUETOS_NET_STUBS_EXTERNAL_WAIT=1)
+        target_compile_options(test_${name} PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-variable -Wno-unused-parameter)
+        target_include_directories(test_${name} BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+        target_include_directories(test_${name} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include" "${CMAKE_CURRENT_BINARY_DIR}")
+        foreach(tu ipc/kfile ipc/pipe_pool net/stack net/dns_cache net/firewall net/socket net/tcp net/tcp_segment net/tcp_timer net/tcp_cubic net/tcp_bbr net/tcp_sack net/ipv6 net/ipv6_wire util/string)
+            target_sources(test_${name} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/${tu}.cpp")
+        endforeach()
+        target_sources(test_${name} PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp")
+        add_dependencies(test_${name} duetos_net_parsers_host_rust)
+        target_link_libraries(test_${name} PRIVATE Threads::Threads "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
+        set_property(TARGET test_${name} APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
+    endfunction()
+    add_linux_socket_tu_test(linux_scm_rights_lifetime)
+    # recv(2) flags: MSG_PEEK, MSG_WAITALL, MSG_TRUNC and the msg_flags result.
+    add_linux_socket_tu_test(linux_recv_flags)
+    # The rig's extracted functions, generated once for every test above.
+    host_kernel_function(linux_scm_rights_lifetime ipc/kobject.cpp "bool KObjectAcquire" lsr_kobject_acquire)
+    host_kernel_function(linux_scm_rights_lifetime ipc/kobject.cpp "void KObjectInit" lsr_kobject_init)
+    host_kernel_function(linux_scm_rights_lifetime ipc/kobject.cpp "u32 KObjectRefcount" lsr_kobject_refcount)
+    host_kernel_function(linux_scm_rights_lifetime ipc/kobject.cpp "void KObjectRelease" lsr_kobject_release)
+    host_kernel_function(linux_scm_rights_lifetime proc/process.cpp "void LinuxFdConsumeTransfer" lsr_consume_transfer)
+    host_kernel_function(linux_scm_rights_lifetime proc/process.cpp "void LinuxFdAcquiredRelease" lsr_acquired_release)
+    host_kernel_function(linux_scm_rights_lifetime proc/process.cpp "void LinuxFdDetachedRelease" lsr_detached_release)
+    host_kernel_function(linux_scm_rights_lifetime proc/process.cpp "bool LinuxFdExport" lsr_export)
+    host_kernel_function(linux_scm_rights_lifetime proc/process.cpp "void LinuxFdTransferRelease" lsr_transfer_release)
+endif()
+# d-linux-proc: the real Linux memory syscalls (whole syscall_mm.cpp) on a model address space.
+if(NOT MSVC)
+    foreach(name linux_vm_range_walks linux_shared_pages linux_brk_shrink)
+        add_host_test(${name})
+        target_compile_definitions(test_${name} PRIVATE DUETOS_HOST_TEST=1)
+        target_sources(test_${name} PRIVATE linux_mm_rig_absent.cpp)
+    endforeach()
+endif()
+# d-linux-proc: futex words in shared pages wake waiters of other processes.
+if(NOT MSVC)
+    add_host_test(linux_futex_shared)
+    target_link_libraries(test_linux_futex_shared PRIVATE Threads::Threads)
+    fuvm_extract_span(linux_futex_shared subsystems/linux/syscall_misc.cpp "constexpr u64 kFutexMaxWaiters" "u64 MsToTicksCeil" lfs_waiter_pool)
+    host_kernel_function(linux_futex_shared subsystems/linux/syscall_misc.cpp "u64 NsToTicksCeil" lfs_ns_to_ticks)
+    host_kernel_function(linux_futex_shared subsystems/linux/syscall_misc.cpp "i32 SignExtend12" lfs_sign_extend12)
+    fuvm_extract_span(linux_futex_shared subsystems/linux/syscall_misc.cpp "i64 LinuxFutexWakeAddress(core::Process* proc, u64 uaddr, u32 max_wake, u32 bitset)" "\n}\n" lfs_wake_address)
+    host_kernel_function(linux_futex_shared subsystems/linux/syscall_misc.cpp "i64 DoFutex" lfs_do_futex)
+endif()
+# d-linux-proc: clear_child_tid is zeroed and woken for a thread that is killed too.
+add_host_test(linux_clear_tid_per_task)
+host_kernel_function(linux_clear_tid_per_task subsystems/linux/syscall_misc.cpp "void LinuxOnThreadExitClearTid" lct_on_thread_exit)
+host_kernel_function(linux_clear_tid_per_task subsystems/linux/syscall_misc.cpp "i64 DoSetTidAddress" lct_set_tid_address)
+host_kernel_function(linux_clear_tid_per_task sched/sched.cpp "[[noreturn]] void FinalizeCurrentCancellation" lct_finalize)
+# d-linux-proc: signal frames are found from the user stack pointer (whole signal_deliver.cpp).
+if(NOT MSVC)
+    add_host_test(linux_signal_frame_from_rsp)
+endif()
+# d-linux-proc: SIGCHLD set to SIG_IGN or SA_NOCLDWAIT leaves no zombie row.
+add_host_test(linux_sigchld_ignore)
+host_kernel_function(linux_sigchld_ignore proc/process.cpp "void ClearLinuxChildRelationLocked" lsi_clear_relation)
+host_kernel_function(linux_sigchld_ignore proc/process.cpp "LinuxChildWaitResult ProcessClaimLinuxChild" lsi_claim)
+host_kernel_function(linux_sigchld_ignore proc/process.cpp "void LinuxFinalizeGroupExit" lsi_finalize)
+host_kernel_function(linux_sigchld_ignore proc/process.cpp "LinuxGroupExitStatus ProcessLinuxGroupExitStatus" lsi_group_exit_status)
+host_kernel_function(linux_sigchld_ignore proc/process.cpp "bool ProcessLinuxPublishGroupExit" lsi_publish)
+host_kernel_function(linux_sigchld_ignore proc/process.cpp "Process* QueueLinuxParentExit" lsi_queue_exit)
+host_kernel_function(linux_sigchld_ignore proc/process.cpp "bool ProcessRegisterLinuxChildRelation" lsi_register)
+# d-linux-proc: a page protection change reads no rows of the owned-page ledger.
+add_host_test(mm_protect_ledger_cost)
+target_compile_definitions(test_mm_protect_ledger_cost PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(mm_protect_ledger_cost mm/address_space.cpp "bool ProtectOwnedUserLeaf" mpl_protect_owned_leaf)
+host_kernel_function(mm_protect_ledger_cost mm/address_space.cpp "bool AddressSpaceMarkJitPage" mpl_mark_jit_page)
+host_kernel_function(mm_protect_ledger_cost mm/address_space.cpp "bool AddressSpaceProtectBorrowedRangeExpected" mpl_protect_borrowed_range)
+host_kernel_function(mm_protect_ledger_cost mm/address_space.cpp "bool AddressSpaceFlipJitPage" mpl_flip_jit_page)

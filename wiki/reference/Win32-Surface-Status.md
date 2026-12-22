@@ -1480,9 +1480,12 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   `ERROR_NOT_SUPPORTED`; no hive is saved or loaded.
 
 **Also REAL:**
-- `ConvertStringSecurityDescriptorToSecurityDescriptorW` (parses SDDL)
-  and `SetEntriesInAclW` (builds the ACL). The resulting descriptors
-  do not gate kernel access.
+- `ConvertStringSecurityDescriptorToSecurityDescriptorW` / `A` (parses
+  SDDL) and `SetEntriesInAclW` (builds the ACL), both through
+  `userland/libs/common/duet_security_acl.h`. SID codes with a fixed SID
+  are accepted (`LA` / `LG` on the local machine SID); domain-relative
+  codes (the domain groups, and `RS`) are refused, as there is no
+  domain. The resulting descriptors do not gate kernel access.
 - `RegNotifyChangeKeyValue` (64-bit only; the 32-bit `advapi32.dll`
   does not export it) — REAL. Wired to `SYS_REGISTRY`
   `kOpNotifyChangeKey` (`12`), supporting both asynchronous `KEvent`
@@ -1560,6 +1563,17 @@ stderr. `__iob_func` returns the first entry. The DLL implements `__getmainargs`
 and `__wgetmainargs` using the narrow and wide proc-env pointer chains.
 Both CRTs implement `strftime` through the freestanding `duet_strftime_format`
 in `userland/libs/common/crt_strftime.h`.
+`strftime` covers the `#` flag and `%g %G %r %U %V %W`; the 32-bit CRTs
+format the caller's `struct tm` too (their `mktime` / `localtime` /
+`gmtime` conversions are still fixed-value stubs).
+The wave, DirectSound, WASAPI and XAudio2 open paths take PCM 8/16/24/32
+and 32-bit float only and refuse other formats (no ADPCM, A-law or mu-law
+decoding); `WAVE_FORMAT_QUERY` opens nothing and
+`IAudioClient::IsFormatSupported` gives the same answer as `Initialize`,
+with no closest match.
+The `strtod` family of `ucrtbase` (64 and 32 bit) and `msvcrt_32` is the
+correctly rounding parser in `userland/libs/common/duet_strtod.h` (ERANGE on
+overflow and on underflow to zero); hexadecimal floating text is not parsed.
 
 Additional names in the msvcrt export script (including compatibility entry points) include
 `__p___argc`, `__p___argv`, `__p___wargv`, `__p__commode`, `__p__fmode`, `atexit`,
@@ -2304,7 +2318,8 @@ on both.
   (existing behaviour). PE hInstance decodes RT_GROUP_CURSOR ->
   RT_CURSOR from .rsrc and registers via `SYS_GDI_CREATE_CURSOR_RGBA`
   (syscall 224), which nearest-neighbour samples to the 12x20
-  internal sprite. Cursors up to 64x64 are decoded.
+  internal sprite. Cursors up to 64x64 are decoded; the size comes from
+  the RT_CURSOR bitmap header, as the CURSORDIR entry has its own layout.
 - `LoadImageA/W` — REAL. Dispatches by `IMAGE_ICON` / `IMAGE_CURSOR`
   / `IMAGE_BITMAP` to LoadIcon / LoadCursor / LoadBitmap —
   `IMAGE_BITMAP` reaches the real RT_BITMAP decoder. `LR_DEFAULTSIZE`
@@ -4525,6 +4540,15 @@ implementations:
      handle ABI in `userland/libs/common/duet32_gdi_abi.h` — one
      definition of the HDC / brush / pen encodings, because both
      sides mint AND consume them.
+     `user32_32` forwards `FillRect`, `FrameRect`, `DrawTextA` and
+     `DrawTextW` to the `gdi32_32` twins when gdi32 is loaded, so the
+     DC's text colour, clip and memory DCs apply; a brush may be
+     `COLOR_x + 1` or `NULL_BRUSH`. The default text colour is black,
+     and `BeginPaint` erases through `WM_ERASEBKGND` with the class
+     `hbrBackground` (a class with none keeps the dark client, where
+     default black text is hard to read). Limits: hatch and pattern
+     brushes fill a memory DC solid, and window DCs start with a
+     TRANSPARENT background mode.
 
   The WndProc callback needs no kernel mechanism, despite what
   `window_syscall.cpp`'s file header used to claim: the kernel stores
