@@ -1362,6 +1362,8 @@ jobs:
     #     ui-ticker and verifies clean detach/reclaim without leak or panic.
     #   xhci-restart-smoke.sh: bringup profile + xhci-restart-selftest; one
     #     XhciRestart returns every controller-wide DMA frame and re-enumerates.
+    #   pcie-aer-smoke.sh: errors injected into an e1000e behind a root port
+    #     are logged once per burst with the device and class, then cleared.
     # installer-uefi-boot-smoke.sh needs a kernel built with
     # DUETOS_INSTALLER_KERNEL_EMBED=ON, so it has its own job below.
     # Every smoke exits 2 when a prerequisite is missing. This job installs
@@ -1399,6 +1401,7 @@ jobs:
           - usb-msc-early-unplug-smoke.sh
           - xhci-restart-smoke.sh
           - usb-audio-isoch-smoke.sh
+          - pcie-aer-smoke.sh
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/build-cache
