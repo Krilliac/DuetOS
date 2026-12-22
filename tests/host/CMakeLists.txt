@@ -12362,6 +12362,9 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
             "${_c_simd_obj}")
         target_compile_definitions(${_c_simd_target} PRIVATE DUETOS_HOST_SIMD_ROWS=1)
     endforeach()
+    # test_blend watches which copy row blend_rows.cpp calls.
+    target_link_options(test_blend PRIVATE
+        "LINKER:--wrap=KernelSimdCopySse2" "LINKER:--wrap=KernelSimdCopyAvx2")
 endif()
 
 # c-dma-alias (LG-14): the root buses the ACPI host bridges declare, read with

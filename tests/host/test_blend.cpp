@@ -31,6 +31,34 @@ using duetos::drivers::video::BlendOver;
 
 #ifdef DUETOS_HOST_SIMD_ROWS
 
+// Which copy row blend_rows.cpp picked: test_blend links with --wrap for both,
+// so every call from another object lands here first. Without AVX2 on this CPU
+// the SSE2 row does the AVX2 row's work, and the choice is still checked.
+namespace
+{
+duetos::u64 g_copy_rows_sse2 = 0;
+duetos::u64 g_copy_rows_avx2 = 0;
+} // namespace
+
+extern "C"
+{
+    void __real_KernelSimdCopySse2(u32* dst, const u32* src, duetos::u64 count);
+    void __real_KernelSimdCopyAvx2(u32* dst, const u32* src, duetos::u64 count);
+
+    void __wrap_KernelSimdCopySse2(u32* dst, const u32* src, duetos::u64 count)
+    {
+        ++g_copy_rows_sse2;
+        __real_KernelSimdCopySse2(dst, src, count);
+    }
+
+    void __wrap_KernelSimdCopyAvx2(u32* dst, const u32* src, duetos::u64 count)
+    {
+        ++g_copy_rows_avx2;
+        auto* const row = __builtin_cpu_supports("avx2") ? &__real_KernelSimdCopyAvx2 : &__real_KernelSimdCopySse2;
+        row(dst, src, count);
+    }
+}
+
 namespace
 {
 
@@ -442,6 +470,43 @@ void TestSurfaces()
     }
 }
 
+// A hypervisor that traps a framebuffer access has to emulate the instruction,
+// so the live copy stays on SSE2 rows even where the CPU would take AVX2.
+void TestLiveCopyNeverUsesAvx2()
+{
+    using namespace duetos::drivers::video;
+    using duetos_host_test::SimdHostLevel;
+    constexpr u32 kW = 512;
+    constexpr u32 kH = 128; // two vector sections
+    static_assert(kW * kH > kSurfaceBandPixels);
+    struct Case
+    {
+        void (*copy)(u32*, u64, const u32*, u64, u32, u32);
+        SimdHostLevel level;
+        u64 sse2_rows;
+        u64 avx2_rows;
+    };
+    for (const Case& c : {Case{&SurfaceCopy, SimdHostLevel::Avx2, 0, kH},
+                          Case{&SurfaceCopyToLive, SimdHostLevel::Avx2, kH, 0},
+                          Case{&SurfaceCopy, SimdHostLevel::Sse2, kH, 0},
+                          Case{&SurfaceCopyToLive, SimdHostLevel::Sse2, kH, 0}})
+    {
+        std::vector<u32> src(static_cast<std::size_t>(kW) * kH);
+        for (u32& p : src)
+        {
+            p = Random();
+        }
+        std::vector<u32> dst(src.size(), kGuard);
+        g_copy_rows_sse2 = 0;
+        g_copy_rows_avx2 = 0;
+        duetos_host_test::SimdHostSetLevel(c.level, ~0ULL);
+        c.copy(dst.data(), kW * 4, src.data(), kW * 4, kW, kH);
+        EXPECT_TRUE(dst == src);
+        EXPECT_EQ(g_copy_rows_sse2, c.sse2_rows);
+        EXPECT_EQ(g_copy_rows_avx2, c.avx2_rows);
+    }
+}
+
 void TestVectorRows()
 {
     TestPickLevel();
@@ -470,6 +535,7 @@ int main()
 #ifdef DUETOS_HOST_SIMD_ROWS
     TestVectorRows();
     TestSurfaces();
+    TestLiveCopyNeverUsesAvx2();
 #endif
 
     // ----- blend alpha=0 keeps dst -----
