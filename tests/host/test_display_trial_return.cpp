@@ -37,6 +37,8 @@
 #include "host_test_helper.h"
 
 #include "apps/settings_saved_mode.h"
+#include "drivers/video/blend_math.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/menu.h"
 #include "drivers/video/window_refit.h"
 #include "subsystems/win32/window_syscall.h"
@@ -72,6 +74,26 @@ u32 g_condvar_signals = 0;
 u32 g_desktop_composes = 0;
 u32 g_login_repaints = 0;
 u32 g_sleeps_left = 0;
+u32 g_double_click_ticks = 50; // 500 ms, the kernel's default
+bool g_login_gate_up = false;
+// A mode switch keeps the video memory: until something paints, the new
+// surface shows the old frame at the new pitch.
+bool g_old_frame_on_screen = false;
+bool g_black_fill_waits = false;
+u32 g_black_presents = 0;
+// What Draw() put on the action line under the resolution list.
+struct ActionLinePaint
+{
+    std::string text;
+    u32 text_x = 0;
+    u32 ink = 0;
+    u32 fill = 0;
+    bool band = false;
+    u32 band_h = 0;
+    bool bar = false;
+    u32 bar_rgb = 0;
+};
+ActionLinePaint g_action_paint;
 struct StopTask
 {
 };
@@ -159,6 +181,7 @@ DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
     {
         return DisplaySetModeResult::kFailed;
     }
+    g_old_frame_on_screen = g_old_frame_on_screen || width != g_fb_w || height != g_fb_h;
     g_fb_w = width;
     g_fb_h = height;
     return DisplaySetModeResult::kApplied;
@@ -184,6 +207,45 @@ bool FramebufferAvailable()
     return true;
 }
 void FramebufferDropSnapshot() {}
+void FramebufferClear(u32 rgb)
+{
+    g_black_fill_waits = rgb == 0u;
+}
+void FramebufferPresent()
+{
+    if (g_black_fill_waits)
+    {
+        g_black_fill_waits = false;
+        g_old_frame_on_screen = false;
+        ++g_black_presents;
+    }
+}
+// The paint calls of the action line in Settings > Display.
+enum class ChromeTextRole : u8
+{
+    Body,
+    Caption,
+};
+void ChromeTextDraw(ChromeTextRole, u32 x, u32, const char* text, u32 fg, u32 bg)
+{
+    g_action_paint.text = text;
+    g_action_paint.text_x = x;
+    g_action_paint.ink = fg;
+    g_action_paint.fill = bg;
+}
+void FramebufferFillRoundRect(u32, u32, u32, u32 h, u32, u32)
+{
+    g_action_paint.band = true;
+    g_action_paint.band_h = h;
+}
+void FramebufferFillRect(u32, u32, u32 w, u32, u32 rgb)
+{
+    if (w <= 4u)
+    {
+        g_action_paint.bar = true;
+        g_action_paint.bar_rgb = rgb;
+    }
+}
 inline constexpr u32 kNotifyDefaultTtlTicks = 3; // compose passes, as in notify.h
 enum class NotifyKind : u8
 {
@@ -204,7 +266,7 @@ void NotifyShow(const char* text)
 }
 u32 WindowDoubleClickTicks()
 {
-    return 50u; // 500 ms, the kernel's default
+    return g_double_click_ticks;
 }
 
 inline constexpr u32 kMaxWindows = 40;
@@ -390,6 +452,7 @@ void CompositorUnlock() {}
 void DesktopCompose(u32, void*)
 {
     ++g_desktop_composes;
+    g_old_frame_on_screen = false;
 }
 const Theme& ThemeCurrent()
 {
@@ -534,6 +597,7 @@ namespace duetos::apps::settings
 namespace
 {
 constexpr u64 kRevertSeconds = 10;
+constexpr u32 kActionLineX = 40; // where the test has Draw() put the line
 u32 g_sel = 0;
 bool g_selftest_mode_rows = false;
 bool g_pending = false;
@@ -546,6 +610,18 @@ SavedDisplayMode g_saved{};
 [[maybe_unused]] u32 g_hovered_mode = 0xFFFFFFFFU;
 [[maybe_unused]] bool g_hovered_mode_action = false;
 #include "dtr_keep_click_guard_ticks.inc"
+#include "dtr_revert_seconds_left.inc"
+void AppendStr(char* out, u32 cap, u32* o, const char* s)
+{
+    while (*s != '\0' && *o + 1u < cap)
+    {
+        out[(*o)++] = *s++;
+    }
+}
+void AppendDec(char* out, u32 cap, u32* o, u64 v)
+{
+    AppendStr(out, cap, o, std::to_string(v).c_str());
+}
 } // namespace
 
 bool SettingsDisplayTrialTick();
@@ -581,6 +657,34 @@ bool ClickActionLine()
     return changed;
 }
 } // namespace
+
+// The lines of Draw() that paint the action line under the resolution list,
+// on a body `bg` whose ink is `fg` and whose muted ink is `dim`.
+struct SurfaceStandIn
+{
+    u32 warn_fg;
+    u32 header_fg;
+};
+ActionLinePaint PaintActionLine(u32 bg, u32 fg, u32 dim, u32 warn_fg, bool hovered)
+{
+    using duetos::drivers::video::BlendOver;
+    using duetos::drivers::video::ChromeTextDraw;
+    using duetos::drivers::video::ChromeTextRole;
+    const SurfaceStandIn surf{warn_fg, fg};
+    const u32 x = kActionLineX;
+    const u32 mode_row_w = 320;
+    const u32 body_y0 = 100;
+    const u32 body_y1 = 500;
+    const u32 scroll_y = 0;
+    u32 cur_vy = 60;
+    char line[96];
+    u32 o = 0;
+    g_hovered_mode_action = hovered;
+    g_action_paint = ActionLinePaint{};
+#include "dtr_action_line_paint.inc"
+    (void)cur_vy;
+    return g_action_paint;
+}
 
 bool TrialPending()
 {
@@ -739,7 +843,7 @@ enum class LoginMode : u8
 };
 bool LoginIsActive()
 {
-    return false;
+    return g_login_gate_up;
 }
 LoginMode LoginCurrentMode()
 {
@@ -769,6 +873,11 @@ struct ResizeState
     duetos::drivers::video::WindowResizeEdge edge;
 };
 ResizeState resize{};
+struct DragStandIn
+{
+    bool active = false;
+};
+DragStandIn drag{};
 struct ScrollbarDragStandIn
 {
     bool active = false;
@@ -781,6 +890,26 @@ void MouseReaderStaleChecks()
 #include "dtr_stale_resize.inc"
     {
     }
+}
+
+// The end of one mouse packet in MouseReaderTask: the compose it does only
+// when the packet changed something. Nothing else changed here.
+void MouseReaderEndOfPacket()
+{
+    auto desktop_bg = []() { return 0u; };
+    bool composed_this_iter = false;
+    const bool need_compose = false;
+    const bool alt_tab_hover_changed = false;
+    const bool quick_hover_changed = false;
+    const bool aero_start_hover_changed = false;
+    const bool duet_start_hover_changed = false;
+    const bool top_strip_hover_changed = false;
+    const bool snap_grid_hover_changed = false;
+    const bool osk_hover_changed = false;
+    const bool menu_hover_changed = false;
+    const bool icon_hover_changed = false;
+#include "dtr_mouse_packet_compose.inc"
+    (void)composed_this_iter;
 }
 
 void BeginBorderResize(u32 slot)
@@ -832,6 +961,11 @@ void ResetAll()
     g_last_toast.clear();
     g_desktop_composes = 0;
     g_login_repaints = 0;
+    g_double_click_ticks = 50;
+    g_login_gate_up = false;
+    g_old_frame_on_screen = false;
+    g_black_fill_waits = false;
+    g_black_presents = 0;
     g_session_writes = 0;
     g_session_written.clear();
     core::g_last_len = 0;
@@ -1197,6 +1331,27 @@ void TestARefusedSaveIsSaidOnce()
     core::SessionRestoreSave();
     core::SessionRestoreSave();
     EXPECT_EQ(g_klog_warns - before, 2u);
+
+    // So does a change that was taken back (mdr2-1). The refused save is
+    // said; the setting goes back to what is on disk, so nothing is left to
+    // write; a later change that is refused the same way is a new failure,
+    // not more of the old one.
+    ResetAll();
+    PutWindow(0, 700, 100, 500, 300);
+    core::SessionRestoreSave();
+    EXPECT_EQ(g_session_writes, 1u);
+    g_disk_refuses_writes = true;
+    const unsigned before_second = g_klog_warns;
+    video::g_windows[0].chrome.x = 600;
+    core::SessionRestoreSave();
+    EXPECT_EQ(g_klog_warns - before_second, 1u);
+    video::g_windows[0].chrome.x = 700; // back to what the file holds
+    core::SessionRestoreSave();
+    video::g_windows[0].chrome.x = 500; // later: another change
+    core::SessionRestoreSave();
+    core::SessionRestoreSave();
+    EXPECT_EQ(g_klog_warns - before_second, 2u);
+    EXPECT_EQ(g_session_writes, 1u);
 }
 
 // display-mode-2: "Apply selected" turns into "Keep it?"
@@ -1372,6 +1527,165 @@ void TestBorderResizeEndsWhenTheScreenChanges()
     EXPECT_TRUE(core::resize.active);
 }
 
+// r2-2: the keep line shows the seconds that are left, and it was only as
+// fresh as the last compose. With the pointer still nothing composed, and
+// the line read "(8 s)" one second before the screen went back. The trial
+// asks for its own frames: one for each whole second, and one when the click
+// guard runs out and the line turns from a statement into the prompt.
+void TestTheCountdownAsksForItsFrames()
+{
+    ResetAll();
+    ApplyMode(kMode1024);
+    g_desktop_composes = 0;
+    for (u32 second = 0; second < 10u; ++second)
+    {
+        const u32 before = g_desktop_composes;
+        for (u32 pass = 0; pass < 20u; ++pass)
+        {
+            WinTimerPass(); // 20 Hz, no input of any kind
+            Advance(5);
+        }
+        EXPECT_EQ(g_desktop_composes - before, 1u);
+        EXPECT_TRUE(st::TrialPending());
+    }
+    WinTimerPass();
+    EXPECT_FALSE(st::TrialPending());
+    EXPECT_EQ(g_fb_w, 1280u);
+
+    // A click guard that ends inside a second gets a frame of its own: the
+    // line changes there.
+    ResetAll();
+    g_double_click_ticks = 150;
+    ApplyMode(kMode1024);
+    g_desktop_composes = 0;
+    for (u32 pass = 0; pass < 40u; ++pass)
+    {
+        WinTimerPass();
+        Advance(5);
+    }
+    EXPECT_EQ(g_desktop_composes, 3u); // at 0 s, at 1 s, at 1.5 s
+
+    // Kept: nothing counts down any more.
+    st::KeepByKey();
+    g_desktop_composes = 0;
+    for (u32 pass = 0; pass < 40u; ++pass)
+    {
+        WinTimerPass();
+        Advance(5);
+    }
+    EXPECT_EQ(g_desktop_composes, 0u);
+
+    // Behind the sign-in screen the desktop is not painted for a countdown.
+    ResetAll();
+    ApplyMode(kMode1024);
+    g_login_gate_up = true;
+    g_desktop_composes = 0;
+    for (u32 pass = 0; pass < 60u; ++pass)
+    {
+        WinTimerPass();
+        Advance(5);
+    }
+    EXPECT_EQ(g_desktop_composes, 0u);
+    EXPECT_EQ(g_login_repaints, 0u);
+}
+
+// r2-3: a mode switch keeps the video memory, so until the next compose the
+// screen showed the old frame at the new pitch; after Apply by mouse that
+// was up to 0.9 s, because the mouse reader composes only for what it knows
+// changed. The switch leaves a black surface, and the packet that applied
+// composes.
+void TestAMouseApplyPaintsAtOnce()
+{
+    ResetAll();
+    st::SelectMode(kMode1024);
+    EXPECT_TRUE(st::ClickAction());
+    EXPECT_EQ(g_fb_w, 1024u);
+    EXPECT_FALSE(g_old_frame_on_screen); // before anything composed
+    EXPECT_EQ(g_black_presents, 1u);
+    EXPECT_EQ(g_desktop_composes, 0u);
+    core::MouseReaderEndOfPacket();
+    EXPECT_EQ(g_desktop_composes, 1u);
+    core::MouseReaderEndOfPacket(); // a packet that changed nothing
+    EXPECT_EQ(g_desktop_composes, 1u);
+
+    // The way back is a switch too.
+    Advance(1000);
+    WinTimerPass();
+    EXPECT_EQ(g_fb_w, 1280u);
+    EXPECT_EQ(g_black_presents, 2u);
+
+    // A switch that did not happen leaves the picture alone.
+    ResetAll();
+    g_set_mode_fails = true;
+    ApplyMode(kMode1024);
+    EXPECT_EQ(g_fb_w, 1280u);
+    EXPECT_EQ(g_black_presents, 0u);
+}
+
+// r2-4, r2-6, r2-7: the keep line. Its ink was the surface's warning colour
+// whatever it was drawn on. Measured on screen: 3.12:1 on Duet Classic's
+// grey body and 3.78:1 on Duet Light's hover band.
+constexpr u32 kWarnOnLight = 0x009A5600u; // settings.h, light surfaces
+constexpr u32 kWarnOnDark = 0x00F5B73Au;
+static_assert(video::ContrastRatioX1000(kWarnOnLight, 0x00C0C0C0u) < video::kContrastTextMinX1000);
+static_assert(video::ContrastRatioX1000(kWarnOnLight, 0x00D1D3D7u) < video::kContrastTextMinX1000);
+
+void TestTheKeepLineCanBeRead()
+{
+    const auto readable = [](const ActionLinePaint& p)
+    { return video::ContrastRatioX1000(p.ink, p.fill) >= video::kContrastTextMinX1000; };
+
+    ResetAll();
+    ApplyMode(kMode1024);
+    Advance(200); // past the click guard: the line asks
+
+    // Duet Classic, at rest: grey body, dark ink.
+    ActionLinePaint p = st::PaintActionLine(0x00C0C0C0u, 0x00202830u, 0x00485058u, kWarnOnLight, false);
+    EXPECT_EQ(p.fill, 0x00C0C0C0u);
+    EXPECT_TRUE(readable(p));
+    EXPECT_TRUE(p.text.find("Keep it?") == 0u);
+    EXPECT_TRUE(p.text.find("(8 s)") != std::string::npos);
+    // The warning is carried by a bar on the leading edge, also where the
+    // text cannot have the colour.
+    EXPECT_TRUE(p.bar);
+    EXPECT_EQ(p.bar_rgb, kWarnOnLight);
+    EXPECT_TRUE(p.text_x >= st::kActionLineX + 8u); // clear of the bar
+
+    // Duet Light, hovered: the band is darker than the body.
+    p = st::PaintActionLine(0x00EDEFF2u, 0x00111A24u, 0x004B5765u, kWarnOnLight, true);
+    EXPECT_TRUE(p.band);
+    EXPECT_TRUE(p.fill != 0x00EDEFF2u);
+    EXPECT_TRUE(readable(p));
+    EXPECT_TRUE(p.bar);
+    EXPECT_TRUE(p.band_h >= 14u); // the 13 px text with its descenders
+
+    // Where the warning colour reads, the text keeps it.
+    p = st::PaintActionLine(0x000E1218u, 0x00EEF3F9u, 0x00A0A8B4u, kWarnOnDark, false);
+    EXPECT_EQ(p.ink, kWarnOnDark);
+    EXPECT_TRUE(p.bar);
+    // Amber: every line has the warning's colour. The bar marks this one.
+    p = st::PaintActionLine(0x00100800u, 0x00F5B73Au, 0x00B08020u, kWarnOnDark, false);
+    EXPECT_TRUE(p.bar);
+    EXPECT_TRUE(readable(p));
+
+    // Inside the click guard nothing can be answered by a click: the line
+    // says what is going on, it does not ask, and it does not light up.
+    ResetAll();
+    ApplyMode(kMode1024);
+    p = st::PaintActionLine(0x00C0C0C0u, 0x00202830u, 0x00485058u, kWarnOnLight, true);
+    EXPECT_TRUE(p.text.find('?') == std::string::npos);
+    EXPECT_TRUE(p.text.find("(10 s)") != std::string::npos);
+    EXPECT_FALSE(p.band);
+    EXPECT_TRUE(readable(p));
+
+    // No trial: there is nothing K could keep, so the line does not offer it.
+    ResetAll();
+    p = st::PaintActionLine(0x00C0C0C0u, 0x00202830u, 0x00485058u, kWarnOnLight, false);
+    EXPECT_TRUE(p.text.find("Apply selected") == 0u);
+    EXPECT_TRUE(p.text.find('K') == std::string::npos);
+    EXPECT_FALSE(p.bar);
+}
+
 } // namespace
 
 int main()
@@ -1392,5 +1706,8 @@ int main()
     TestHoverDoesNotOutliveTheLayout();
     TestTheReturnToastStays();
     TestBorderResizeEndsWhenTheScreenChanges();
+    TestTheCountdownAsksForItsFrames();
+    TestAMouseApplyPaintsAtOnce();
+    TestTheKeepLineCanBeRead();
     return duetos_host_test::finish_main("display_trial_return");
 }

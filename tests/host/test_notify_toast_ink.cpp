@@ -99,6 +99,10 @@ constexpr u32 kAmberAccent = 0x00FF9020u;
 constexpr u32 kAmberInk = 0x00FFB040u;
 constexpr u32 kClassicAccent = 0x00406090u;
 constexpr u32 kClassicInk = 0x00FFFFFFu;
+constexpr u32 kDuetClassicAccent = 0x002DD4BFu;
+constexpr u32 kDuetClassicInk = 0x00FFFFFFu;
+constexpr u32 kSlateAccent = 0x000078D7u;
+constexpr u32 kSlateInk = 0x00DDDDE2u;
 
 void TestHighContrastToastCanBeRead()
 {
@@ -109,6 +113,21 @@ void TestHighContrastToastCanBeRead()
 void TestAmberToastCanBeRead()
 {
     EXPECT_TRUE(video::ToastContrast(NotifyKind::Info, kAmberAccent, kAmberInk) >= 4.5);
+}
+
+// r2-1: a luma difference is not a readability test. White on Duet
+// Classic's teal differs by 96 of 255 and measures 1.86:1 on screen; Slate
+// 10's light grey on its blue differs by 127 and measures 3.32:1. Both
+// passed the rule of 72. The toast of the resolution trial ("Press K to keep
+// it.") is an Info toast on exactly these panels.
+void TestDuetClassicToastCanBeRead()
+{
+    EXPECT_TRUE(video::ToastContrast(NotifyKind::Info, kDuetClassicAccent, kDuetClassicInk) >= 4.5);
+}
+
+void TestSlateToastCanBeRead()
+{
+    EXPECT_TRUE(video::ToastContrast(NotifyKind::Info, kSlateAccent, kSlateInk) >= 4.5);
 }
 
 void TestAThemeInkThatReadsIsKept()
@@ -134,6 +153,8 @@ int main()
 {
     TestHighContrastToastCanBeRead();
     TestAmberToastCanBeRead();
+    TestDuetClassicToastCanBeRead();
+    TestSlateToastCanBeRead();
     TestAThemeInkThatReadsIsKept();
     TestADarkThemeInkOnTheFixedSwatches();
     return duetos_host_test::finish_main("notify_toast_ink");
