@@ -434,6 +434,62 @@ void TestPinDestinations()
     ExpectHas("pins", pins.c_str(), kDocsUrl, true);
 }
 
+// Review F4: at a narrow window the row of tiles was drawn across the right
+// border. Every tile that is shown lies inside the content rectangle, a click
+// lands on the tile under it, and a tile that is not shown cannot be clicked.
+void TestStartTilesStayInsideANarrowWindow()
+{
+    StartPage sp;
+    sp.InitDefault();
+    u32 outside = 0;    // shown tiles that leave the content rectangle
+    u32 firstBadW = 0;  // the first width that happened at
+    u32 misrouted = 0;  // clicks on a shown tile that did not reach it
+    u32 ghostHits = 0;  // clicks that reached a tile that is not shown
+    u32 crowded = 0;    // slivers and overlaps
+    const u32 heights[] = {100U, 200U, 420U};
+    for (u32 h : heights)
+    {
+        for (u32 w = 0U; w <= 420U; ++w)
+        {
+            const Rect content{40U, 96U, w, h};
+            Rect prev{0U, 0U, 0U, 0U};
+            for (u32 i = 0; i < sp.tileCount; ++i)
+            {
+                const Rect t = sp.TileRect(i, content);
+                if (t.w == 0U || t.h == 0U)
+                {
+                    const StartHit none = sp.HitTest(content, t.x, t.y);
+                    ghostHits += (none.kind == StartHitKind::Tile && none.index == i) ? 1U : 0U;
+                    continue;
+                }
+                const bool inside = t.x >= content.x && t.y >= content.y && t.x + t.w <= content.x + content.w &&
+                                    t.y + t.h <= content.y + content.h;
+                if (!inside && outside++ == 0U)
+                    firstBadW = w;
+                const StartHit hit = sp.HitTest(content, t.x + t.w / 2U, t.y + t.h / 2U);
+                misrouted += (hit.kind == StartHitKind::Tile && hit.index == i) ? 0U : 1U;
+                crowded += (t.w < 40U || (prev.w != 0U && prev.x + prev.w > t.x)) ? 1U : 0U;
+                prev = t;
+            }
+        }
+    }
+    if (outside != 0U)
+        std::fprintf(stderr, "a tile first leaves the content area at width %u\n", firstBadW);
+    EXPECT_EQ(outside, 0U);
+    EXPECT_EQ(misrouted, 0U);
+    EXPECT_EQ(ghostHits, 0U);
+    EXPECT_EQ(crowded, 0U);
+
+    // Room for all of them: nothing shrinks, moves or disappears.
+    const Rect wide{0U, 0U, 640U, 400U};
+    for (u32 i = 0; i < sp.tileCount; ++i)
+    {
+        EXPECT_EQ(sp.TileRect(i, wide).w, kTileW);
+    }
+    EXPECT_EQ(sp.TileRect(0U, wide).x, 153U);
+    EXPECT_EQ(sp.TileRect(1U, wide).x, 222U);
+}
+
 } // namespace
 
 int main()
@@ -449,6 +505,7 @@ int main()
     TestTruthfulText();
     TestChipLabelsFit();
     TestPinDestinations();
+    TestStartTilesStayInsideANarrowWindow();
     // Last: without the fix this one stops the run on a signed overflow under UBSan.
     TestExpressionValues();
     return ::duetos_host_test::finish_main("browser_assistant_fixes");

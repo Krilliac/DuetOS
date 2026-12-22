@@ -11386,6 +11386,61 @@ add_host_test(text_edit_core)
 # Browser key routing and chrome text fitting (appux-01-browser-omnibox-editing).
 add_host_test(browser_omnibox_keys)
 
+# What the address bar shows and where Enter / Esc / Back / Reload / copy take it:
+# the real functions out of apps/browser.cpp over a small stand-in state.
+add_host_test(browser_address_bar)
+target_sources(test_browser_address_bar PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/tab_strip.cpp"
+)
+host_kernel_function(browser_address_bar apps/browser.cpp "u32 StrLen" ab_str_len)
+host_kernel_function(browser_address_bar apps/browser.cpp "bool StrEqI" ab_str_eqi)
+host_kernel_function(browser_address_bar apps/browser.cpp "void StrCopyCap" ab_str_copy_cap)
+host_kernel_function(browser_address_bar apps/browser.cpp "void HistoryPush" ab_history_push)
+host_kernel_function(browser_address_bar apps/browser.cpp "duetos::apps::LineEdit& UrlBar" ab_url_bar)
+host_kernel_function(browser_address_bar apps/browser.cpp "void UrlBarCommit" ab_url_bar_commit)
+host_kernel_function(browser_address_bar apps/browser.cpp "void EnterUrlEdit" ab_enter_url_edit)
+host_kernel_function(browser_address_bar apps/browser.cpp "void NavigateBackForward" ab_nav_back_forward)
+host_kernel_function(browser_address_bar apps/browser.cpp "void SubmitUrlBar" ab_submit_url_bar)
+host_kernel_function(browser_address_bar apps/browser.cpp "void CancelUrlBar" ab_cancel_url_bar)
+host_kernel_function(browser_address_bar apps/browser.cpp "void UrlBarCopy" ab_url_bar_copy)
+host_kernel_function(browser_address_bar apps/browser.cpp "void UrlBarPaste" ab_url_bar_paste)
+host_kernel_function(browser_address_bar apps/browser.cpp "bool RunKeyRoute" ab_run_key_route)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "const char* ActiveTabAddress" ab_active_tab_address)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "void SetMode" ab_set_mode)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "void ForgetQueuedNavigation" ab_forget_queued)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "void NavigateTo" ab_navigate_to)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "void QueueNavigation" ab_queue_navigation)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "bool StartQueuedNavigationLocked" ab_start_queued)
+# Reload and SyncActiveTabFromState have forward declarations, so they are cut by span.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "void Reload()\n{"
+    "    StartFetch(tmp);\n}"
+    ab_reload
+)
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "void SyncActiveTabFromState(const char* title_override)\n{"
+    "    g_tabs.tabs[g_tabs.active].live = true;\n}"
+    ab_sync_active_tab
+)
+# StartFetch: the lines that say what the bar and the tab show for a new navigation.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    StrCopyCap(g_state.url, kUrlCap, url);"
+    "    StrCopyCap(g_state.fetch_url, kUrlCap, url);"
+    ab_start_fetch_span
+)
+# DoFetch: the lines that commit the address a response landed on.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    const char* effective_url = (final_url[0] != '\\0') ? final_url : url;"
+    "        SyncActiveTabFromState(nullptr);\n    }"
+    ab_landing_span
+)
+# BrowserMouseInput: a press outside the toolbar while the bar has the keyboard.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "        // Clicking outside the omnibox exits UrlEdit cleanly."
+    "        // Armed warning ribbon band"
+    ab_click_away_span
+)
+
 # The colour behind a web page: white by default, <html>/<body> backgrounds, light-dark().
 add_host_test(browser_page_canvas)
 target_sources(
