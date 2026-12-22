@@ -4,7 +4,7 @@
 >
 > **Execution context:** Userland (D3D DLLs) -> kernel Vulkan ICD (D3D11) or shared software rasterizer (D3D9/12) -> SYS_GDI_BITBLT -> compositor
 >
-> **Maturity:** v0.2 — `D3D{9,11,12}CreateDevice` -> `Clear` + `Draw*` -> `Present` works on the canonical Win SDK ABI. D3D11 swap chains record Clear/Draw as real VkOps replayed by the kernel ICD; D3D9/D3D12 stay on the userland software rasterizer. No real GPU, no app-shader execution, no Z-buffer.
+> **Maturity:** v0.2 — `D3D{9,11,12}CreateDevice` -> `Clear` + `Draw*` -> `Present` works on the canonical Win SDK ABI. D3D11 swap chains record Clear/Draw as real VkOps replayed by the kernel ICD; D3D9/D3D12 stay on the userland software rasterizer. D3D11 and D3D12 run app vertex/pixel shaders on a userland DXBC VM with texture sampling and a Z-buffer; D3D9 has neither shader execution nor a Z-buffer. No real GPU.
 
 ## Overview
 
@@ -28,7 +28,10 @@ and triangle `Draw*` record real VkOps into the kernel command tape;
 `Present` submits it and the **kernel** rasterizer
 (`kernel/subsystems/graphics/graphics_vk_raster.cpp`) paints the
 pixels, which are then synced into the user-heap back buffer for the
-existing BitBlt present. Driver types NULL / SOFTWARE / WARP — and
+existing BitBlt present. A draw with an app vertex or pixel shader
+bound does not go on the tape: the DLL flushes the tape and runs the
+shader on the userland DXBC VM (see
+[Shader execution](#shader-execution)). Driver types NULL / SOFTWARE / WARP — and
 any vk-setup failure (one `[d3d11] vk backend unavailable; software
 fallback` debug line) — keep the software path. The
 `DuetOS_D3D11_PeekBackendKind(swapchain)` export reports which back
@@ -90,17 +93,18 @@ The userland `d3dcompiler.dll` (source:
 HLSL subset is small:
 
 - Lexer recognises the `float`/`floatN`/`int`/`uint`/`half`/
-  `Texture2D`/`SamplerState` keyword set, identifiers, decimal
+  `Texture2D`/`SamplerState`/`if`/`else`/`discard` keyword set, identifiers, decimal
   numbers (with optional `f` / `h` suffix), line + block
   comments, and the punctuation needed for the supported
   grammar.
 - Parser is recursive-descent over a top-level grammar of
   struct declarations, `cbuffer` blocks, and function
-  definitions; statements are `return`, local-decl with
-  optional initialiser, and expression-statements; expressions
-  are arithmetic with `+ - * /`, unary `-`, parenthesisation,
-  field access (`.xyzw`), function calls, and type
-  constructors (`float4(x, y, z, w)`).
+  definitions; statements include `return`, local-decl with
+  optional initialiser, expression-statements, `if`/`else` and
+  `discard`; expressions cover arithmetic, comparisons, unary
+  `-`, parenthesisation, swizzles (`.xyzw`), the `mul` / `dot` /
+  `lerp` / `saturate` / `Sample` / `clip` and math intrinsics, and
+  type constructors (`float4(x, y, z, w)`). Loops are not parsed.
 - Bytecode emitter produces a deterministic DXBC-shaped blob:
   `DXBC` magic + 16-byte FNV-1a-derived hash + reserved + total
   size + chunk directory pointing at SHEX (executable opcode
@@ -108,10 +112,9 @@ HLSL subset is small:
   and STAT (node + token totals).
 
 The blob is wrapped in an `ID3DBlob` with the canonical COM
-shape (IUnknown + GetBufferPointer + GetBufferSize). v0
-downstream code in `d3d11.dll` still ignores the bytecode at
-draw time — the rasterizer remains pass-through —  but the
-compiler is real enough that:
+shape (IUnknown + GetBufferPointer + GetBufferSize). The blob is
+executable SM4/SM5 bytecode that `d3d11.dll` and `d3d12.dll` run at
+draw time. Also:
 
 - A second compile of identical source produces a byte-exact
   blob (deterministic hash).
@@ -120,20 +123,28 @@ compiler is real enough that:
 - `DuetOS_D3DCompiler_PeekBlobMagic(blob)` returns the `DXBC`
   magic for smoke tests.
 
+## Shader execution
+
+SM4/SM5 vertex and pixel shaders run on the userland DXBC VM
+(`userland/libs/dx_dxbc_vm.h`, driven by `dx_raster.h`).
+
+- **D3D11:** `CreateVertexShader` / `CreatePixelShader` decode the
+  bytecode. A draw with a decoded shader bound runs it, with constant
+  buffers, shader resource views, samplers, blend state and a Z-buffer.
+  Bytecode that does not decode leaves that stage without a program.
+- **D3D12:** the graphics pipeline state carries the VS / PS programs
+  to the same rasterizer, with root CBVs, SRVs and depth state.
+  Samplers are fixed (bilinear, wrap).
+- **D3D9:** no programmable shaders, texture sampling or Z-buffer.
+
 ## What Returns E_NOTIMPL
 
-- HLSL bytecode is **compiled** by `d3dcompiler.dll` but
-  **not executed** by the d3d11 / d3d12 draw path — the
-  rasterizer always uses pass-through position + per-vertex
-  colour.
-- Texture sampling (SRVs, samplers).
 - Geometry / hull / domain / compute shaders.
-- Multi-stream input (only slot 0 of `IASetVertexBuffers` honoured).
+- D3D9 multi-stream input (streams 1..15 are accepted and ignored).
 - Cross-DLL DXGI <-> D3D11/12 swap-chain marriage (each DLL's
   swap chain is self-contained today).
 - Fence-driven GPU sync beyond software-immediate completion.
-- Z-buffer / depth test (the rasterizer paints in submission
-  order — no `OMSetDepthStencilState` effect).
+- D3D9 depth test (triangles paint in submission order).
 - D3D9 fixed-function lighting / texture stages.
 
 Each of those is its own multi-slice implementation track. The
@@ -250,15 +261,14 @@ and [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 
 ## Known Limits / GAPs / STUBs
 
-The DirectX DLLs carry **zero** `// STUB:` / `// GAP:` markers in
-source — this page is the authoritative limit inventory. See
+The DirectX DLLs carry only a few `// STUB:` / `// GAP:` markers in
+source — this page is the fuller limit inventory. See
 [What Returns E_NOTIMPL](#what-returns-e_notimpl) above for the
-per-feature list (no shader execution, no texture sampling, no
-Z-buffer, no cross-DLL DXGI marriage, no fixed-function D3D9
-lighting). `d3dcompiler.dll` compiles a small HLSL subset to a
-DXBC-shaped blob, but the d3d11/d3d12 draw path ignores the
-bytecode on BOTH back ends — the Vulkan path is fixed-function
-pass-through too (app HLSL is still not executed).
+per-feature list (no geometry / hull / domain / compute shaders, no
+cross-DLL DXGI marriage, no D3D9 shaders, texture sampling,
+Z-buffer or fixed-function lighting). `d3dcompiler.dll` compiles a
+small HLSL subset. The kernel Vulkan rasterizer behind D3D11 is
+pass-through only: it does not run app shaders.
 
 D3D11 Vulkan back-end limits (v0):
 
@@ -277,7 +287,8 @@ D3D11 Vulkan back-end limits (v0):
   (~2730 triangles) and the kernel's 32-op command tape. Overflow
   submits what's recorded and finishes the draw in software (kept
   ordering-correct by the flush-then-sync step).
-- **No texture sampling / SRVs** on either back end.
+- **No texture sampling on the tape** — textured draws need a bound
+  shader, which takes the userland VM.
 - **Pixel sync copy** — the kernel-painted image backing is copied
   into the user-heap back buffer at flush, because
   `SYS_GDI_BITBLT` (correctly) rejects kernel-half pointers. One
