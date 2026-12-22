@@ -10364,6 +10364,8 @@ fuvm_extract_span(
     browser_fetch_publish_span
 )
 host_kernel_function(browser_fetch_publish apps/browser.cpp "void FetchWorker" browser_fetch_worker)
+host_kernel_function(browser_fetch_publish apps/browser.cpp "bool StrEqI" browser_fetch_str_eqi)
+host_kernel_function(browser_fetch_publish apps/browser.cpp "duetos::apps::LineEdit& UrlBar" browser_fetch_url_bar)
 
 # AssistantWorker commits its reply only under CompositorLock after the logout
 # epoch check of that same hold.
