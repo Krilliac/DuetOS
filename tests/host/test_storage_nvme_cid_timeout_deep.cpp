@@ -199,16 +199,22 @@ struct PciCfgWrite
 std::vector<PciCfgWrite> g_pci_writes;
 duetos::u32 g_pci_cmd = 0x0006u; // MMIO + bus master
 bool g_pci_cmd_stuck = false;    // config writes to Command are ignored
+duetos::u8 g_pci_disk_slot = 0;  // the disk's PCI device number; 0 = as Setup leaves pci_addr
 } // namespace
 
 namespace duetos::drivers::pci
 {
-u32 PciConfigRead32(DeviceAddress, u8 offset)
+// Only the disk's own function answers; any other one is not a bus master.
+u32 PciConfigRead32(DeviceAddress addr, u8 offset)
 {
+    if (addr.device != g_pci_disk_slot)
+        return 0u;
     return offset == 0x04 ? g_pci_cmd : 0u;
 }
-void PciConfigWrite32(DeviceAddress, u8 offset, u32 value)
+void PciConfigWrite32(DeviceAddress addr, u8 offset, u32 value)
 {
+    if (addr.device != g_pci_disk_slot)
+        return;
     g_pci_writes.push_back({offset, value});
     if (offset == 0x04 && !g_pci_cmd_stuck)
         g_pci_cmd = value;
@@ -247,6 +253,10 @@ bool BlockBufferIsDmaDirect(const void*, u64)
     return g_buffer_is_direct;
 }
 duetos::u32 g_unregistered_handles = 0;
+u32 BlockDeviceReattach(u32, const BlockDesc&)
+{
+    return kBlockHandleInvalid;
+}
 bool BlockDeviceUnregister(u32)
 {
     ++g_unregistered_handles;
@@ -329,10 +339,32 @@ struct Queue
     sched::Mutex lock;
 };
 
+struct NvmeNsCookie
+{
+    u32 ctrl_idx;
+    u32 slot_idx;
+    u32 nsid;
+};
+
 struct Controller
 {
     u32 index;
     volatile u8* mmio;
+    u64 cap;
+    u32 version;
+    u32 max_queue_entries;
+    u32 mps_min;
+    u32 mps_max;
+    u16 pci_vendor_id;
+    u16 pci_device_id;
+    bool bar0_is_64bit;
+    NvmeNsCookie ns_cookies[kNvmeMaxNamespaces];
+    NvmeControllerCaps id_caps;
+    NvmeCmbInfo cmb;
+    NvmeQuirkMatch quirks;
+    NvmeSmartLog last_smart;
+    bool id_caps_valid;
+    u32 held_buffers;
     u64 cap_to_ms;
     u32 admin_queue_entries;
     u32 io_queue_entries;
@@ -375,6 +407,8 @@ struct Controller
 };
 
 Controller g_ctrls[1];
+u32 g_ctrl_count = 1;
+bool g_nvme_init_done = true;
 constinit bool g_panic_write_active = false;
 constinit bool g_resume_polled_active = false;
 constinit bool g_panic_write_lock_busy = false;
@@ -563,11 +597,18 @@ mm::PhysAddr AllocZeroedPage()
 // ---- ResumeController dependencies ------------------------------------------
 struct CachedNvmeCtrl
 {
-    u32 unused;
+    volatile u8* mmio;
 };
 CachedNvmeCtrl g_cached_ctrls[1];
 void RestoreCachedBar0(Controller&, const CachedNvmeCtrl&) {}
-void EnablePciBusMaster(pci::DeviceAddress) {}
+[[maybe_unused]] void EnablePciDecode(pci::DeviceAddress addr)
+{
+    pci::PciConfigWrite32(addr, 0x04, pci::PciConfigRead32(addr, 0x04) | 0x2u);
+}
+void EnablePciBusMaster(pci::DeviceAddress addr)
+{
+    pci::PciConfigWrite32(addr, 0x04, pci::PciConfigRead32(addr, 0x04) | 0x6u);
+}
 void ZeroFrame(mm::PhysAddr phys)
 {
     ModelZeroFrame(phys);
@@ -664,7 +705,40 @@ enum class NvmeDirectResult : u8
 #include "nvc_panic_write_chunked.inc"
 #include "nvc_resume_controller.inc"
 #include "nvc_handle_detach.inc"
+
+// ReattachController and the teardown. The steps after the reset are not under
+// test: no queue page is allocated and IDENTIFY fails.
+constexpr u64 kRegCap = 0x00;
+constexpr u32 kAdminQueueEntriesCap = 8;
+constexpr u32 kIoQueueEntriesCap = 64;
+constexpr const char* kNvmeNsNames[kMaxNvmeControllers][kNvmeMaxNamespaces] = {};
+constexpr BlockOps kNvmeBlockOps{};
+bool QueueInit(Controller&, Queue&, u32, u32)
+{
+    return false;
+}
+bool IdentifyController(Controller&)
+{
+    return false;
+}
+bool EnumerateNamespaces(Controller&)
+{
+    return false;
+}
+int g_dma_stops = 0;
+void StopControllerDma(Controller&)
+{
+    ++g_dma_stops;
+}
+void FreeControllerDmaResources(Controller&) {}
+void NvmeDmaDetach(Controller& ctrl)
+{
+    ctrl.dma = nullptr;
+}
+#include "storage_io_nvme_reattach.inc"
+#include "storage_io_nvme_teardown_ctrl.inc"
 } // namespace
+#include "storage_io_nvme_teardown.inc"
 
 // ---- fake controller --------------------------------------------------------
 enum class Mode
@@ -1019,6 +1093,9 @@ void Setup(u32 ss)
     c.dma = &g_dma_dev;
     g_buffer_is_direct = true;
     g_pci_cmd_stuck = false;
+    g_pci_disk_slot = 0;
+    g_ctrl_count = 1;
+    g_nvme_init_done = true;
     g_prp_errors = 0;
     c.online = true;
     c.has_pci_addr = false;
@@ -1898,6 +1975,27 @@ void TestNoDmaAfterTimeoutReturns()
     EXPECT_EQ(g_big[0], 0xEEu);
 }
 
+// ...and it stays that way when the hotplug poll tries to bring the disk back:
+// bus mastering returns only after the reset is confirmed.
+void TestReattachWaitsForTheResetBeforeDma()
+{
+    SetupBig(512);
+    Reg32(C(), 0x00) = 63u;  // CAP.MQES
+    Reg32(C(), 0x04) = 0u;   // CAP: DSTRD 0, 4 KiB pages
+    g_m.io_mode = Mode::Hold;
+    g_m.honor_abort = false;
+    g_m.ready_drops = false;
+    EXPECT_EQ(TDoIo(false, 3, 128, g_big), -1);
+    EXPECT_FALSE(ReattachController(C()));
+    EXPECT_FALSE(LateDeviceWrite());
+    EXPECT_EQ(g_big[0], 0xEEu);
+    // The reset completes late: now DMA may be on again.
+    g_m.pending.clear();
+    Reg32(C(), kRegCsts) = 0u;
+    EXPECT_FALSE(ReattachController(C())); // no queue pages in this model
+    EXPECT_NE(g_pci_cmd & 0x4u, 0u);
+}
+
 // Another command's fault already marked the controller faulted, but its reset
 // has not taken effect: this transfer must not trust that alone.
 void TestFaultedElsewhereStillStopsDma()
@@ -1934,12 +2032,46 @@ void TestUnstoppableControllerKeepsTheBuffer()
     EXPECT_EQ(g_nvme_in_flight, 0u);
 }
 
+// The driver is restarted while a request holds on to its buffer: the teardown
+// must leave that controller alone, or the request looks at the wrong device
+// and gives the buffer back.
+bool g_teardown_in_sleep = false;
+void TestTeardownKeepsAHeldBuffer()
+{
+    SetupBig(512);
+    g_pci_disk_slot = 4;
+    C().pci_addr.device = 4;
+    g_m.io_mode = Mode::Hold;
+    g_m.honor_abort = false;
+    g_m.ready_drops = false;
+    g_pci_cmd_stuck = true;
+    g_sleeps = 0;
+    g_stop_after_sleeps = 3;
+    g_dma_stops = 0;
+    g_teardown_in_sleep = true;
+    EXPECT_EQ(TDoIo(false, 3, 128, g_big), -1);
+    g_teardown_in_sleep = false;
+    EXPECT_EQ(g_sleeps, 3); // held until the controller really stopped
+    EXPECT_FALSE(LateDeviceWrite());
+    EXPECT_EQ(g_big[0], 0xEEu);
+    EXPECT_EQ(g_dma_stops, 0);
+    EXPECT_TRUE(g_nvme_init_done);
+    // Nothing is held any more: the teardown goes through.
+    NvmeTeardown();
+    EXPECT_EQ(g_dma_stops, 1);
+    EXPECT_FALSE(g_nvme_init_done);
+    EXPECT_TRUE(C().mmio == nullptr);
+    EXPECT_EQ(g_mutex_depth, 0);
+}
+
 void OnSleepTick()
 {
+    if (g_teardown_in_sleep && g_sleeps == 0)
+        NvmeTeardown();
     ++g_sleeps;
     g_locks_held_in_sleep += g_mutex_depth;
     g_in_flight_in_sleep = g_nvme_in_flight;
-    if (g_sleeps >= g_stop_after_sleeps)
+    if (g_sleeps >= g_stop_after_sleeps && C().mmio != nullptr)
     {
         Reg32(C(), kRegCsts) = Reg32(C(), kRegCsts) & ~kCstsReady;
         g_m.pending.clear();
@@ -1972,6 +2104,8 @@ int main()
     TestNoDmaAfterTimeoutReturns();
     TestFaultedElsewhereStillStopsDma();
     TestUnstoppableControllerKeepsTheBuffer();
+    TestReattachWaitsForTheResetBeforeDma();
+    TestTeardownKeepsAHeldBuffer();
     TestFailedCommandStopsTransfer();
     TestS3ResumeTakesNoQueueMutex();
     TestResumeKeepsSuspendedAndScopesBypass();

@@ -31,6 +31,9 @@ if(NOT MSVC)
     host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool NvmeDirectPhys" storage_io_nvme_direct_phys)
     host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool NvmeDmaSeenStopped" storage_io_nvme_dma_stopped)
     host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "NvmeDirectResult NvmeDoIoDirect" storage_io_nvme_do_io_direct)
+    host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool ReattachController" storage_io_nvme_reattach)
+    host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "void TeardownController" storage_io_nvme_teardown_ctrl)
+    host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "void NvmeTeardown" storage_io_nvme_teardown)
     # The whole AHCI driver on a model HBA. Only the register accessor's body is
     # replaced, so a write can have its hardware effect.
     add_host_test(storage_ahci_stuck_engine)
