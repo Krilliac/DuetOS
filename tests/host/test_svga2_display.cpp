@@ -355,6 +355,7 @@ struct World
 };
 
 World g_w;
+u32 g_svga_warns = 0u;
 
 void Reset()
 {
@@ -961,6 +962,48 @@ void TestDriverRestarts()
     EXPECT_TRUE(g_w.hook != nullptr);
 }
 
+// A present that cannot have the drivers/gpu domain within its budget is lost.
+// The compositor has already counted that damage as shown, so the driver must
+// send the whole screen as soon as it gets the domain again, idle or not.
+void TestBusyDomainDropIsRepaired()
+{
+    constexpr u64 kForeign = 0x5A5Au;
+    for (const bool idle : {true, false})
+    {
+        Reset();
+        Boot();
+        gpu::GpuDomainTestSetBudgetCap(1000000ull);
+        const u32 warns = g_svga_warns;
+        EXPECT_TRUE(gpu::GpuDomainLockForTest().TryAcquireNoRecurse(kForeign));
+        Present(10u, 20u, 30u, 40u);
+        Present(100u, 20u, 30u, 40u);
+        gpu::Svga2Poll();
+        EXPECT_TRUE(gpu::GpuDomainLockForTest().Release(kForeign));
+        gpu::GpuDomainTestSetBudgetCap(0u);
+        g_w.dev.Refresh();
+        EXPECT_TRUE(g_w.dev.updates.empty());
+        EXPECT_EQ(g_svga_warns, warns + 1u); // said once, not once per rectangle
+
+        if (idle)
+            gpu::Svga2Poll();
+        else
+            Present(500u, 500u, 5u, 5u);
+        g_w.dev.Refresh();
+        EXPECT_EQ(g_w.dev.updates.size(), size_t(1));
+        if (!g_w.dev.updates.empty())
+            EXPECT_TRUE((g_w.dev.updates[0] == Update{0u, 0u, 1280u, 800u}));
+
+        // Repaired once: nothing more is owed.
+        g_w.dev.updates.clear();
+        gpu::Svga2Poll();
+        Present(1u, 2u, 3u, 4u);
+        g_w.dev.Refresh();
+        EXPECT_EQ(g_w.dev.updates.size(), size_t(1));
+        if (!g_w.dev.updates.empty())
+            EXPECT_TRUE((g_w.dev.updates[0] == Update{1u, 2u, 3u, 4u}));
+    }
+}
+
 } // namespace
 
 // ---- Kernel services the linked TUs reference -------------------------------
@@ -977,7 +1020,11 @@ SerialLineGuard::~SerialLineGuard() {}
 
 namespace duetos::core
 {
-void Log(LogLevel, const char*, const char*, const char*, u32) {}
+void Log(LogLevel level, const char* subsystem, const char*, const char*, u32)
+{
+    if (level == LogLevel::Warn && std::string(subsystem) == "drivers/gpu/svga2")
+        ++g_svga_warns;
+}
 void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
 void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
 void InitcallAutoRegister(Phase, const char*, InitcallFn) {}
@@ -1262,5 +1309,6 @@ int main()
     TestWakeSurvivesTheDroppedUpdate();
     TestWakeRepaintsLostMemory();
     TestDriverRestarts();
+    TestBusyDomainDropIsRepaired();
     return ::duetos_host_test::finish_main("svga2_display");
 }
