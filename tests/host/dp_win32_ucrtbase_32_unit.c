@@ -86,3 +86,8 @@ int dp_u32_chsize_s(int fd, long long size)
 {
     return _chsize_s(fd, size);
 }
+
+unsigned long dp_u32_strftime(char* dst, unsigned long cap, const char* fmt, const int* tm)
+{
+    return (unsigned long)strftime(dst, cap, fmt, tm);
+}

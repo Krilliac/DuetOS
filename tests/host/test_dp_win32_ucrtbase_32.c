@@ -13,6 +13,7 @@ extern long long dp_u32_lseeki64(int fd, long long off, int origin);
 extern int dp_u32_fseeki64(void* f, long long off, int whence);
 extern long long dp_u32_ftelli64(void* f);
 extern int dp_u32_chsize_s(int fd, long long size);
+extern unsigned long dp_u32_strftime(char* dst, unsigned long cap, const char* fmt, const int* tm);
 
 static int64_t g_pos = 0;
 static int64_t g_size = 0x200000000LL; /* 8 GiB virtual file */
@@ -87,8 +88,19 @@ static void test_64bit_seek_and_chsize_guard(void)
     W2A_EXPECT(g_truncate_calls == 1 && g_last_truncate_sz == 4096u);
 }
 
+/* strftime formats the caller's struct tm, not a fixed string. */
+static void test_strftime_uses_format_and_tm(void)
+{
+    /* sec, min, hour, mday, mon, year, wday, yday, isdst */
+    static const int tm[9] = {9, 5, 13, 5, 0, 126, 1, 4, 0};
+    char buf[32];
+    unsigned long n = dp_u32_strftime(buf, sizeof(buf), "%Y", tm);
+    W2A_EXPECT(n == 4u && buf[0] == '2' && buf[1] == '0' && buf[2] == '2' && buf[3] == '6');
+}
+
 int main(void)
 {
+    test_strftime_uses_format_and_tm();
     test_64bit_seek_and_chsize_guard();
     return w2a_finish("dp_win32_ucrtbase_32");
 }
