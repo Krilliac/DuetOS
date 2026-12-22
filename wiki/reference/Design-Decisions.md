@@ -19433,6 +19433,11 @@ return. Table and rules: UI-Toolkit.md, "Input follows the paint order".
 - Windows over windows follow the same rule in one place: `route_to_apps`
   gives a native app the pointer's position only while its window is on top.
   A click on one window used to press the control of another one behind it.
+- A key's release goes to the window that got its press (`WindowHeldKeys`),
+  not to the active window. Releases used to skip the list, so the active
+  program read passwords typed into the shell without `kCapInput`. Dropping
+  releases while an overlay is up was ruled out: a key held across the
+  change would stay down in the program.
 
 Ruled out:
 

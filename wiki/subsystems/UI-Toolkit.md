@@ -147,8 +147,11 @@ paint order is:
 16. Drag-drop preview
 17. Tooltips
 18. Modal dialog
-19. Caret and caption overlays
+19. Caption overlays
 20. Cursor
+
+The text caret is painted right after the windows, before item 9: a program
+chooses its place and size, so nothing of the shell may be under it.
 
 The order is **fixed**: changing it requires a corresponding update
 to every documented hit-test assumption. The compositor flushes the
@@ -186,8 +189,12 @@ The rows, top row first:
 | Snap grid | all | its popover | no |
 | Desktop: windows, icons, widgets | all | the rest | yes |
 
-Marks that follow the pointer (tooltip, magnifier, drag preview, caret) are
-the "glass" list of the same file: nothing on them can be pressed.
+Marks nobody can press (tooltip, magnifier, drag preview, text caret) are the
+"glass" list of the same file.
+
+A surface is up only while it is painted: a predicate that says "open" while
+the painter leaves the surface out blocks the screen with nothing to see. A
+theme without a top strip therefore has no open drop-down.
 
 Every place that takes input asks that list:
 
@@ -201,7 +208,9 @@ Every place that takes input asks that list:
 | Pointer shape, tooltip | `on`; `WidgetTooltipTrack` | A window's shapes only where the desktop is topmost; a tooltip only for a control that is |
 | Window drag, resize, scrollbar | begin only on a press of the desktop layer | End with that button's release, wherever it is |
 | Press beside a flyout | `CloseFlyoutsExceptLocked(on)` | Either button closes it, and still does what it does where it landed |
-| Keys | `KbdReaderTask`: `OverlayKeyboardOwner()` after the sign-in gate | The owner's block; what it does not use is dropped, except the shell's own chords. Esc closes a flyout. A dialog lets only Ctrl+Alt+O (on-screen keyboard) and Ctrl+Alt+K (lock) through |
+| Keys | `KbdReaderTask`: `OverlayKeyboardOwner()` after the sign-in gate | The owner's block; what it does not use is dropped, except the shell's own chords. A Win or Ctrl+Alt chord nobody has is dropped too while an overlay has the keys. Esc closes a flyout. A dialog lets only Ctrl+Alt+O (on-screen keyboard) and Ctrl+Alt+K (lock) through |
+| Key releases | `WindowHeldKeys` (`window_held_keys.h`) | `WM_KEYUP` / `WM_SYSKEYUP` go to the window that got that key's press, once: when the key comes up, or as soon as anything else takes the keyboard. A program hears nothing of a key it did not get |
+| Text mode | `KbdReaderTask`, same owner | Keys go to the console, never to the hidden active window; Ctrl+C interrupts the line there. Text mode shows the console also when the desktop hides it |
 | Ctrl+Alt+Del, Ctrl+Shift+Esc | keyboard reader, before all of it | Never blocked by an overlay |
 | `TrackPopupMenu` | `OverlayAllowsProgramPopup` | Refused (returns 0) while the user has anything of the shell's open |
 
@@ -222,6 +231,9 @@ Known limits:
   What opens under it cannot be pressed until it is hidden (Ctrl+Alt+O).
 - A Win32 window that holds the button when a whole-screen surface comes up
   gets no `WM_LBUTTONUP`.
+- On a layout where Shift changes a key's virtual-key code, letting go of
+  Shift before that key delays the key's `WM_KEYUP` until something else
+  takes the keyboard.
 
 ## Input Routing
 

@@ -403,9 +403,10 @@ Limits:
   the chord held on one keyboard, a key event from a second keyboard that
   shows Ctrl or Alt up re-arms the filter and the held key's next repeat
   is a second SAK (the secure screen repaints).
-- GAP: a login gate raised by another task while a broker GUI prompt is
-  on the keyboard reader (not the SAK menu) still leaves the prompt
-  reading keys under the visible gate until the prompt ends.
+- No elevation prompt runs under the login gate: a request made while the
+  gate is up ends as cancelled. A gate raised while a prompt is on the
+  keyboard reader ends the prompt as cancelled at the next key press; that
+  press goes to the gate, and what was typed into the prompt is wiped.
 - "No injector can swallow the key" holds in full for the PS/2 keyboard
   only. `Ps2KeyboardReadEvent` serves the PS/2 scan-code ring in turn with
   the inject ring (after an injected event, a waiting scan-code byte goes
