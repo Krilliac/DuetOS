@@ -18994,3 +18994,11 @@ Rejected:
 - **Why:** Win32 defines bit 0 of `OVERLAPPED.hEvent` as "do not post a completion packet". With one value per slot, every event in an odd slot looked tagged: its I/O never reached the completion port, and clearing the tag of an even one hit the wrong event.
 - **Rules out:** guessing in user mode whether bit 0 is a tag or part of the handle, and more than 127 event slots in this band (the thread band starts at 0x400).
 - **Revisit when:** `kHandleTableCapacity` grows past 127.
+
+## 2026-12-21 - Disk quotas: keyed by mount point, charged through a header-only hook table (claude/c-quota)
+
+- **Decision:** quota settings are keyed by mount point and applied by the mount registry; FAT32 and RamVol mutators charge inodes and refund deletes through `fs/quota_hooks.h`; usage persists in the system-reserved `/QUOTA.DAT`.
+- **Why:** a block handle changes across boots; hooking each front end would miss the next one; a header-only table adds no link dependency to the many host tests that compile the mutators.
+- **Rules out:** keying limits by block handle; quotas on a backend whose delete path does not refund (usage would only grow); storing the settings where a limited user can write them.
+- **Revisit when:** a filesystem stores file owners (usage can then be recounted at mount instead of saved).
+

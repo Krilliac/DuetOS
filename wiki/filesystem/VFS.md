@@ -156,13 +156,8 @@ and `kernel/net/nfs.cpp`. Both follow the same rules:
   logging non-`Ok` commit/abort statuses via `KLOG_WARN_V`, and releasing
   blocks on short write or shrink. Pinned FAT32 fds (`vfs_object != 0`) never
   fall back to `Fat32LookupPath` on a retired slot (`-ENOENT`).
-  `GAP:` RamVol and FAT32 carry no per-file owner UID so quota charges and
-  releases bill the calling process's `fs_uid` (`uid 0` when unavailable);
-  `QuotaBridgeRegisterMount` still has no boot-time/shell provisioning caller
-  outside `QuotaBridgeSelfTest`; `DoTruncate` DuetFS/FAT32 branches and Win32
-  `file_route.cpp` write/truncate paths are not yet wired; and
-  create/unlink/chown inode hooks (`QuotaPreCreate`/`QuotaOnUnlink`/
-  `QuotaOnChown`) remain unwired.
+  Provisioning, the other hooks and their limits are in
+  [Disk quotas](#disk-quotas).
 - NFS writes ask for `FILE_SYNC` and count a chunk only when the reply's
   `committed` is `FILE_SYNC` (RFC 1813 3.3.7 requires it); an `UNSTABLE` or
   `DATA_SYNC` reply ends the write there.
@@ -309,3 +304,31 @@ NVMe DSM Deallocate / AHCI DSM TRIM / virtio-blk DISCARD. The
 - [Storage (NVMe + AHCI)](../drivers/Storage.md)
 - [Capabilities](../security/Capabilities.md)
 - [Sandboxing](../security/Sandboxing.md)
+
+## Disk quotas
+
+Off until an administrator enables one on a mount point:
+`quota on MOUNT`, `quota set MOUNT UID SOFT-KIB HARD-KIB [SOFT-FILES HARD-FILES]`,
+`quota off MOUNT`, `quota` to report. FAT32 and RamVol (`/run` and `/tmp` are
+one RamVol) are supported; other backends are refused.
+
+- `fs/quota_policy` keys settings by mount point. The mount registry reports
+  each mount and unmount to it, and it binds the volume in `fs/quota_bridge`.
+- Inodes are charged by the mutator that creates the name, blocks by whoever
+  grows the file (`VfsQuotaWriteGuard` on the Linux paths, the hooks of
+  `fs/quota_hooks.h` on the Win32 routes and FAT32 `truncate`). Delete and
+  replace-rename refund both.
+- Limits and usage persist in `/QUOTA.DAT` on the system volume, a
+  system-reserved name, saved every 5 s when changed. Without a system volume
+  they last one boot.
+
+Known limits (`GAP:` in `fs/quota_policy.h`, `quota_hooks.h`,
+`quota_policy_kernel.cpp`):
+
+- FAT32 and RamVol store no owner the system agrees on: a refund goes to the
+  deleter (RamVol: the creator), capped at what that user has charged. Files
+  older than the quota are not counted.
+- In-kernel desktop apps write FAT32 directly and are not charged blocks.
+- DuetFS has no quota. `chown` needs no transfer: no backend stores an owner,
+  so giving a file to another user is refused.
+- Over-quota creates fail with the backend's generic error, not `EDQUOT`.
