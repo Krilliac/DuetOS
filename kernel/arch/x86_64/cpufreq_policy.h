@@ -72,34 +72,137 @@ inline constexpr u32 kMsrAmdCppcCap1 = 0xC00102B0;
 inline constexpr u32 kMsrAmdCppcEnable = 0xC00102B1;
 inline constexpr u32 kMsrAmdCppcRequest = 0xC00102B3;
 
+/// The bits mean something only on their own vendor's parts. HWP without the
+/// preference field is left alone: writing bits 31:24 would fault there.
 constexpr Mechanism PolicyMechanism(const PolicyCpuid& c)
 {
-    (void)c;
+    constexpr u32 kHwpWithPreference = (1u << 7) | (1u << 10);
+    if (c.intel && (c.leaf6_eax & kHwpWithPreference) == kHwpWithPreference)
+        return Mechanism::IntelHwp;
+    if (c.amd && (c.leaf80000008_ebx & (1u << 27)) != 0u)
+        return Mechanism::AmdCppc;
     return Mechanism::None;
 }
 
+/// The preference byte, same scale on both vendors. Linux calls these
+/// `performance`, `balance_performance` and `balance_power`; its lowest step
+/// (255) costs too much responsiveness for something the system picks itself.
 constexpr u8 PolicyEpp(EnergyPolicy policy)
 {
-    (void)policy;
+    switch (policy)
+    {
+    case EnergyPolicy::Performance:
+        return 0x00;
+    case EnergyPolicy::PowerSave:
+        return 0xC0;
+    case EnergyPolicy::Balanced:
+        break;
+    }
     return 0x80;
+}
+
+constexpr u8 RequestEpp(u64 request)
+{
+    return static_cast<u8>((request >> 24) & 0xFFu); // bits 31:24 on both vendors
 }
 
 /// Read one CPU's state. Never writes.
 template <typename Msr> PolicyState PolicyRead(Msr& msr, const PolicyCpuid& cpuid)
 {
-    (void)msr;
     PolicyState s{};
     s.mechanism = PolicyMechanism(cpuid);
+    if (s.mechanism == Mechanism::None)
+        return s;
+
+    const bool intel = s.mechanism == Mechanism::IntelHwp;
+    u64 enable = 0;
+    if (!msr.Read(intel ? kMsrPmEnable : kMsrAmdCppcEnable, &enable))
+        return s;
+    s.enabled = (enable & 1u) != 0u;
+    // Intel's other HWP registers fault until HWP is on.
+    if (intel && !s.enabled)
+        return s;
+    u64 caps = 0;
+    u64 request = 0;
+    if (!msr.Read(intel ? kMsrHwpCapabilities : kMsrAmdCppcCap1, &caps) ||
+        !msr.Read(intel ? kMsrHwpRequest : kMsrAmdCppcRequest, &request))
+        return s;
+    // Intel: highest 7:0, lowest 31:24. AMD: the other way round.
+    const u8 low_byte = static_cast<u8>(caps & 0xFFu);
+    const u8 high_byte = static_cast<u8>((caps >> 24) & 0xFFu);
+    s.lowest = intel ? high_byte : low_byte;
+    s.highest = intel ? low_byte : high_byte;
+    s.epp = RequestEpp(request);
+    s.readable = true;
     return s;
 }
 
-/// Bring the calling CPU to `policy`. Touches no register unless `flag_on`.
+namespace detail
+{
+
+/// Write and read back. An unchanged register is left alone.
+template <typename Msr> Outcome WriteChecked(Msr& msr, u32 reg, u64 current, u64 want)
+{
+    if (current == want)
+        return Outcome::Applied;
+    if (!msr.Write(reg, want))
+        return Outcome::WriteFailed;
+    u64 now = 0;
+    if (!msr.Read(reg, &now) || now != want)
+        return Outcome::NotVerified;
+    return Outcome::Applied;
+}
+
+} // namespace detail
+
+/// Bring the calling CPU to `policy`: switch the mechanism on if firmware left
+/// it off, then set the preference byte. The only registers written are the
+/// two enables and the two requests, and none without `flag_on`. The enables
+/// stay set until reset, so everything that can be checked first is.
 template <typename Msr> Outcome PolicyApply(Msr& msr, const PolicyCpuid& cpuid, EnergyPolicy policy, bool flag_on)
 {
-    (void)msr;
-    (void)cpuid;
-    (void)policy;
-    return flag_on ? Outcome::Unsupported : Outcome::FlagOff;
+    if (!flag_on)
+        return Outcome::FlagOff;
+    const Mechanism mechanism = PolicyMechanism(cpuid);
+    if (mechanism == Mechanism::None)
+        return Outcome::Unsupported;
+
+    const bool intel = mechanism == Mechanism::IntelHwp;
+    const u32 enable_reg = intel ? kMsrPmEnable : kMsrAmdCppcEnable;
+    const u32 request_reg = intel ? kMsrHwpRequest : kMsrAmdCppcRequest;
+
+    u64 enable = 0;
+    if (!msr.Read(enable_reg, &enable))
+        return Outcome::ReadFailed;
+
+    u8 lowest = 0;
+    u8 highest = 0;
+    if (!intel)
+    {
+        // Readable with CPPC off, so a part that reports no usable window is
+        // refused before the enable.
+        u64 caps = 0;
+        if (!msr.Read(kMsrAmdCppcCap1, &caps))
+            return Outcome::ReadFailed;
+        lowest = static_cast<u8>(caps & 0xFFu);
+        highest = static_cast<u8>((caps >> 24) & 0xFFu);
+        if (lowest == 0u || highest <= lowest)
+            return Outcome::ReadFailed;
+    }
+
+    const Outcome enabled = detail::WriteChecked(msr, enable_reg, enable, enable | 1u);
+    if (enabled != Outcome::Applied)
+        return enabled;
+
+    u64 request = 0;
+    if (!msr.Read(request_reg, &request))
+        return Outcome::ReadFailed;
+    u64 want = (request & ~(0xFFull << 24)) | (static_cast<u64>(PolicyEpp(policy)) << 24);
+    // AMD: 7:0 maximum, 15:8 minimum. After reset both are 0, which would hold
+    // the core at its slowest; open the part's own full window, desired 0.
+    if (!intel && (request & 0xFFu) == 0u)
+        want = (want & ~0xFFFFFFull) | highest | (static_cast<u64>(lowest) << 8);
+    return detail::WriteChecked(msr, request_reg, request, want);
 }
 
 } // namespace duetos::arch::cpufreq_policy

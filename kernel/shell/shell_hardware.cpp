@@ -1672,6 +1672,33 @@ static void PrintCpuFreqCaps(const duetos::arch::CpuFreqControlCaps& caps)
     }
 }
 
+// Autonomous half of `cpufreq`: what HWP / CPPC says on this CPU.
+static void PrintCpuFreqAuto()
+{
+    namespace policy = duetos::arch::cpufreq_policy;
+    const policy::PolicyState s = duetos::arch::CpuFreqAutoRead();
+    ConsoleWrite("AUTO MODE:    ");
+    ConsoleWrite(duetos::arch::CpuFreqAutoEnabled() ? "on (booted with cpufreq=auto), "
+                                                    : "off (boot with cpufreq=auto), ");
+    if (s.mechanism == policy::Mechanism::None)
+    {
+        ConsoleWriteln("no HWP or CPPC on this part");
+        return;
+    }
+    ConsoleWrite(duetos::arch::CpuFreqAutoMechanismName(s.mechanism));
+    ConsoleWriteln(s.enabled ? " active" : " available, not active");
+    if (s.readable)
+    {
+        ConsoleWrite("AUTO WINDOW:  ");
+        WriteU64Dec(s.lowest);
+        ConsoleWrite(" .. ");
+        WriteU64Dec(s.highest);
+        ConsoleWrite("  preference ");
+        WriteU64Dec(s.epp);
+        ConsoleWriteln(" (0=performance .. 255=power-save)");
+    }
+}
+
 // Idle half of `cpufreq`: how CPU 0 waits, and what all CPUs did so far.
 static void PrintIdleStates()
 {
@@ -1725,6 +1752,7 @@ void CmdCpuFreq(u32 argc, char** argv)
                                                       : "off (boot with cpufreq=tune to unlock writes)");
 
     PrintIdleStates();
+    PrintCpuFreqAuto();
 
     // EPB is independent of the P-state window (it also exists where no
     // ratio control does), so it is shown and dispatched first.

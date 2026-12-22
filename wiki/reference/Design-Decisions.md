@@ -18994,3 +18994,24 @@ Rejected:
 - **Why:** Win32 defines bit 0 of `OVERLAPPED.hEvent` as "do not post a completion packet". With one value per slot, every event in an odd slot looked tagged: its I/O never reached the completion port, and clearing the tag of an even one hit the wrong event.
 - **Rules out:** guessing in user mode whether bit 0 is a tag or part of the handle, and more than 127 event slots in this band (the thread band starts at 0x400).
 - **Revisit when:** `kHandleTableCapacity` grows past 127.
+
+### Idle CPUs wait on a line of their own, with interrupts masked (2026-12-21, c-cpu-power)
+
+- **Decision:** On bare metal with MWAIT's "masked interrupt ends the wait" extension, the idle task publishes, monitors and retires a per-CPU wake line with IF=0. `SmpSendReschedIpi` stores to an open line instead of sending an interrupt. The MWAIT hint is C1, C1E or C6 from the shorter of the last and the average idle length.
+- **Why IF=0:** with interrupts on, the tick can switch to another task while the line still says "waiting"; the next waker then stores to a CPU that is not looking, and its task waits for the following tick.
+- **Rules out:** wake by store without `CPUID.05H:ECX[1:0]`, and under a hypervisor (QEMU TCG advertises the extension and faults on it). Those keep the plain wait.
+
+Rejected:
+- Monitoring `need_resched` itself: it shares a line with fields the owner writes all the time, and a remote store to it would race the owner's read-and-clear.
+- C8 and deeper: up to 0.9 ms to wake, and the 10 ms tick keeps idles too short to pay for it.
+- A per-model latency table like Linux's intel_idle: one conservative break-even (800 us, the largest among the named models) needs no upkeep and cannot pick a state too early.
+
+### HWP and CPPC behind their own switch (2026-12-21, c-cpu-power)
+
+- **Decision:** `cpufreq=auto` lets the hardware pick the frequency and sets only its energy preference from the scheduler's power bias. It is separate from `cpufreq=tune` and off by default. It answers the question the 2026-07-29 entry left to "a future EPP / idle-governor slice": HWP may be enabled, but only when the person booting asks for it.
+- **Why not the default:** the enable bits cannot be cleared until reset, and no real part has run this code. Turning it on by default needs the owner's decision after a bare-metal measurement.
+- **Rules out:** writing the preference on a part whose CPUID does not offer the field, enabling CPPC before its capabilities read back as a usable window, and a policy that overwrites an operating point set by hand.
+
+Rejected:
+- Applying it once at boot: APs come up later, the power policy changes with AC and battery, and S3 resets the registers. The environment monitor's tick covers all three.
+- 255 as the power-save preference: the system chooses this step by itself, so it must not make the desktop feel slow.

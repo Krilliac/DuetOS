@@ -1617,6 +1617,10 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // window the part itself advertises. Never voltage, never a guest.
     if (CmdlineContains(cmdline, "cpufreq=tune"))
         duetos::arch::CpuFreqTuneEnable();
+    // A switch of its own: let HWP / CPPC pick the frequency and set only the
+    // energy preference. Applied by the environment monitor, on every CPU.
+    if (CmdlineContains(cmdline, "cpufreq=auto"))
+        duetos::arch::CpuFreqAutoEnable();
 
     // `idle=c1`: every CPU keeps the shallow idle state and interrupt wakes.
     if (CmdlineContains(cmdline, "idle=c1"))

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "arch/x86_64/cpufreq_policy.h"
 #include "util/types.h"
 
 /*
@@ -273,6 +274,37 @@ CpuFreqEpbInfo CpuFreqEpbRead();
 /// with or without HWP. CALLER OBLIGATION: kCapPowerTune, exactly as for
 /// CpuFreqSetTarget; never expose through a syscall.
 CpuFreqSetStatus CpuFreqSetEnergyPerfBias(u32 epb);
+
+// ---------------------------------------------------------------------
+// Autonomous policy (`cpufreq=auto`, implemented in cpufreq_ctl.cpp)
+// ---------------------------------------------------------------------
+//
+// A second, separate boot switch. The hardware picks the frequency (Intel
+// HWP, AMD CPPC) and the kernel sets only its energy preference, from the
+// power policy the environment monitor derives. Without the switch no
+// register is read or written for it. Turning HWP or CPPC on lasts until the
+// next reset. cpufreq_policy.h holds the logic and the register list.
+
+/// Boot-time switch, called once when the cmdline carries `cpufreq=auto`.
+void CpuFreqAutoEnable();
+bool CpuFreqAutoEnabled();
+
+/// Keep every online CPU at `policy`. Applies on the first call, on a change
+/// of policy or of the number of online CPUs, and when the hardware lost its
+/// setting (S3); otherwise it only looks. A part that refused is not asked
+/// again until something changes. Stops for good after a successful `cpufreq
+/// set`: an operating point chosen by hand wins.
+///
+/// Context: task, interrupts on (it broadcasts with IpiCallEach). One caller:
+/// the environment monitor's tick. Never expose through a syscall.
+void CpuFreqAutoPoll(cpufreq_policy::EnergyPolicy policy);
+
+/// Short names for the log line and the shell.
+const char* CpuFreqAutoMechanismName(cpufreq_policy::Mechanism mechanism);
+const char* CpuFreqAutoOutcomeName(cpufreq_policy::Outcome outcome);
+
+/// What the calling CPU's hardware says now. Reads only, any boot.
+cpufreq_policy::PolicyState CpuFreqAutoRead();
 
 /// Boot self-test of the control half: the refuse-don't-clamp admission
 /// window, both MSR read-modify-write splices, the "unsupported caps

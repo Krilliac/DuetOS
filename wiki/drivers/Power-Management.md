@@ -394,10 +394,10 @@ Landed 2026-07-29. Until then cpufreq was read-only because
 **What is never written:** `MSR_PSTATE_DEF` itself (its `CpuVid` field
 would couple a voltage to the ratio — the whole reason AMD control is
 index selection), the OC mailbox `0x150`, RAPL power limits, and
-PROCHOT / thermal-throttle bits. DuetOS also never *enables* HWP:
+PROCHOT / thermal-throttle bits. The tune path also never *enables* HWP:
 `IA32_PM_ENABLE` bit 0 is write-once until reset and switching the
 platform into hardware-managed P-states is a larger commitment than
-setting one operating point.
+setting one operating point. Only the separate switch below does that.
 
 **Safety of the write itself.** Every write goes through
 `WriteMsrSafe`, so a `#GP` on a part that declines the MSR is a
@@ -420,6 +420,38 @@ amplifier.
 <n> [epp]` applies across all online CPUs and then reports a 200 ms
 APERF/MPERF *delivered* frequency, which is a different claim from "the
 request register holds what we wrote."
+
+### Autonomous policy (`cpufreq=auto`)
+
+A second boot switch, independent of `cpufreq=tune` and off by default.
+The hardware picks the frequency; the kernel sets only how it weighs
+energy against performance (`kernel/arch/x86_64/cpufreq_policy.h`, wired
+in `cpufreq_ctl.cpp`).
+
+- **Which parts:** Intel with HWP *and* its preference field
+  (`CPUID.06H:EAX[7]` and `[10]`), AMD with CPPC in MSRs
+  (`CPUID 0x80000008 EBX[27]`). Anything else reports `unsupported` once
+  and is left alone.
+- **What is written:** `IA32_PM_ENABLE` / `IA32_HWP_REQUEST`, or
+  `CPPC_ENABLE` (0xC00102B1) / `CPPC_REQ` (0xC00102B3). Of the request only
+  bits 31:24 change, except when an AMD request still holds its reset value:
+  a maximum of 0 would pin the core at its slowest, so the part's own window
+  from `CPPC_CAP1` goes in, with desired 0 (hardware chooses). Never a fixed
+  ratio, never a voltage. The enables last until the next reset, so what can
+  be checked is checked first.
+- **Preference:** 0x00 for the performance bias, 0x80 balanced, 0xC0 power
+  save. It follows `sched::SchedPowerBias()`, which the environment monitor
+  derives from AC, battery, heat and form factor.
+- **When:** `CpuFreqAutoPoll` runs on the environment monitor's tick. It
+  writes on every online CPU at the first tick, on a policy change, when the
+  number of online CPUs changes, and when the registers no longer hold the
+  setting (S3 resets them); otherwise it only reads. A successful `cpufreq
+  set` stops it for the rest of the boot.
+- **Boot log:** `[cpufreq] auto mechanism=<hwp|cppc|none> result=<...>
+  preference=<n> cpus=<n>`. The bare `cpufreq` command shows the same state
+  on any boot, without the switch, reads only.
+- **Proof:** `tests/host/test_cpufreq_policy.cpp` runs the logic against
+  recorded CPUID / MSR tables and logs every access. No real part has run it.
 
 **Thermal & battery policy:** [`drivers/power/thermal_battery_policy.h`](../../kernel/drivers/power/thermal_battery_policy.h)
 evaluates `ThermalBand` (`Normal`/`Warm`/`Hot`/`Critical`) and
@@ -449,13 +481,17 @@ window=<lo>..<hi> tune=<on|off>` on every boot;
   nothing about delivered frequency. First-boot-on-real-hardware should
   check `cpufreq` reports a plausible window, then `cpufreq set` and
   confirm the reported APERF/MPERF *delivered* MHz moved.
-- **HWP is never enabled by DuetOS.** On a part where firmware left
-  `IA32_PM_ENABLE` bit 0 clear, control falls back to legacy
-  `IA32_PERF_CTL` (and `CpuFreqSetTargetWithEpp` refuses with
-  `Unsupported`). Enabling HWP is write-once until reset; the decision
-  belongs with idle-governor work.
-- **No idle governor / C-state selection.** Idle stays at firmware
-  default.
+- **HWP and CPPC stay as firmware left them by default.** Only
+  `cpufreq=auto` turns them on. On a tune boot without it, control falls
+  back to legacy `IA32_PERF_CTL` (and `CpuFreqSetTargetWithEpp` refuses with
+  `Unsupported`).
+- **`cpufreq=auto` and the deep idle states are silicon-unverified.** QEMU
+  offers neither. The first bare-metal run should compare package watts
+  (`hwmon`) at idle with and without `idle=c1`, and effective MHz plus watts
+  under one load with and without `cpufreq=auto`.
+- **AMD idles in C1.** Its deeper states are entered through the ACPI `_CST`
+  I/O port, which is not evaluated. Intel stops at core C6; package C8 and
+  deeper are not asked for. See [Scheduler](../kernel/Scheduler.md#idle-wait).
 - **RAPL is still read-only.** Raising a power limit is a separate,
   unapproved surface — the P-state slice did not open it.
 - **No EC region writes / thermtrip overrides.** ACPI `_BST`/`_BIF`/`_PSR`/`_LID`
