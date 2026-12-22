@@ -1589,17 +1589,17 @@ typedef struct DuetStatStg
 #define STGTY_LOCKBYTES 3u
 #define STATFLAG_NONAME 1u
 
-/* Shared growable byte buffer (backing HGlobal streams & ILockBytes). */
-#define OLE_MEMBUF_MAGIC 0x4D454D42u
-
+/* Shared growable byte buffer (backing HGlobal streams, ILockBytes and compound-file
+ * streams). The header is private to ole32 and is only reached through our own objects:
+ * an HGLOBAL a program hands in is its content, never a header. */
 typedef struct OleMemBuf
 {
-    uint32_t magic;
     ULONG refs;
     uint8_t* data;
     size_t size;
     size_t cap;
     BOOL delete_on_release;
+    int is_hglobal; /* data is a raw SYS_HEAP_ALLOC block: the HGLOBAL itself */
 } OleMemBuf;
 
 static int ole_membuf_ensure(OleMemBuf* mb, size_t need)
@@ -1609,14 +1609,31 @@ static int ole_membuf_ensure(OleMemBuf* mb, size_t need)
     const size_t max_cap = ((size_t)-1) / 2u;
     if (need > max_cap)
         return 0;
-    size_t ncap = (mb->cap > 0u && mb->cap <= max_cap / 2u) ? mb->cap * 2u : 512u;
-    if (ncap < mb->cap)
-        ncap = max_cap;
-    while (ncap < need)
-        ncap = (ncap <= max_cap / 2u) ? (ncap * 2u) : max_cap;
-    uint8_t* n = (uint8_t*)CoTaskMemRealloc(mb->data, ncap);
-    if (!n)
-        return 0;
+    uint8_t* n = (uint8_t*)0;
+    size_t ncap = need;
+    if (mb->is_hglobal)
+    {
+        /* Exact, not doubled: GlobalSize of the handle is how a program learns the length. */
+        // GAP: HGLOBALs are fixed pointers, so growth can move the block; a holder of the old
+        // handle (or a second wrapper over it) goes stale - revisit with movable handles.
+        n = (uint8_t*)ole_sys_heap_realloc(mb->data, need);
+        if (!n)
+            return 0;
+        const size_t got = (size_t)ole_sys_heap_size(n);
+        if (got > ncap)
+            ncap = got;
+    }
+    else
+    {
+        ncap = (mb->cap > 0u && mb->cap <= max_cap / 2u) ? mb->cap * 2u : 512u;
+        if (ncap < mb->cap)
+            ncap = max_cap;
+        while (ncap < need)
+            ncap = (ncap <= max_cap / 2u) ? (ncap * 2u) : max_cap;
+        n = (uint8_t*)CoTaskMemRealloc(mb->data, ncap);
+        if (!n)
+            return 0;
+    }
     ole_zero(n + mb->cap, ncap - mb->cap);
     mb->data = n;
     mb->cap = ncap;
@@ -1632,10 +1649,53 @@ static void ole_membuf_release(OleMemBuf* mb)
     if (mb->refs == 0)
     {
         if (mb->delete_on_release)
-            CoTaskMemFree(mb->data);
-        mb->magic = 0;
+        {
+            if (mb->is_hglobal)
+                ole_sys_heap_free(mb->data);
+            else
+                CoTaskMemFree(mb->data);
+        }
         CoTaskMemFree(mb);
     }
+}
+
+/* Wrap a caller's HGLOBAL (its current GlobalSize bytes are the content), or a fresh
+ * empty block when hglobal is NULL. */
+static HRESULT ole_membuf_for_hglobal(void* hglobal, BOOL delete_on_release, OleMemBuf** out)
+{
+    size_t len = 0;
+    if (hglobal)
+    {
+        len = (size_t)ole_sys_heap_size(hglobal);
+        if (len == 0u)
+            return E_INVALIDARG; /* not a heap block: never resize or free it */
+    }
+    OleMemBuf* mb = (OleMemBuf*)CoTaskMemAlloc(sizeof(OleMemBuf));
+    if (!mb)
+        return E_OUTOFMEMORY;
+    ole_zero(mb, sizeof(*mb));
+    mb->refs = 1;
+    mb->delete_on_release = delete_on_release;
+    mb->is_hglobal = 1;
+    if (hglobal)
+    {
+        mb->data = (uint8_t*)hglobal;
+        mb->size = len;
+        mb->cap = len;
+    }
+    else
+    {
+        mb->data = (uint8_t*)ole_sys_heap_alloc(1u);
+        if (!mb->data)
+        {
+            CoTaskMemFree(mb);
+            return E_OUTOFMEMORY;
+        }
+        mb->cap = (size_t)ole_sys_heap_size(mb->data);
+        ole_zero(mb->data, mb->cap);
+    }
+    *out = mb;
+    return S_OK;
 }
 
 /* ---- ILockBytes on HGlobal ---- */
@@ -1725,6 +1785,8 @@ static HRESULT __stdcall lkb_write_at(OleLockBytesObj* self, uint64_t off, const
     const size_t end = (size_t)off + (size_t)cb;
     if (!ole_membuf_ensure(self->mb, end))
         return STG_E_INSUFFICIENTMEMORY;
+    if (cb > 0 && (size_t)off > self->mb->size)
+        ole_zero(self->mb->data + self->mb->size, (size_t)off - self->mb->size);
     if (cb > 0)
         ole_copy(self->mb->data + (size_t)off, pv, cb);
     if (end > self->mb->size)
@@ -1775,36 +1837,9 @@ static HRESULT __stdcall lkb_stat(OleLockBytesObj* self, DuetStatStg* st, DWORD 
 static const OleLockBytesVtbl g_lockbytes_vtbl = {lkb_qi,    lkb_addref,   lkb_release, lkb_read_at, lkb_write_at,
                                                   lkb_flush, lkb_set_size, lkb_lock,    lkb_lock,    lkb_stat};
 
-__declspec(dllexport) HRESULT CreateILockBytesOnHGlobal(void* hglobal, BOOL delete_on_release, void** pplkbyt)
+/* Takes over one reference on mb, also on failure. */
+static HRESULT ole_lockbytes_wrap(OleMemBuf* mb, void** pplkbyt)
 {
-    if (!pplkbyt)
-        return E_INVALIDARG;
-    *pplkbyt = (void*)0;
-    OleMemBuf* mb = (OleMemBuf*)0;
-    if (hglobal && ((OleMemBuf*)hglobal)->magic == OLE_MEMBUF_MAGIC)
-    {
-        mb = (OleMemBuf*)hglobal;
-        ++mb->refs;
-    }
-    else
-    {
-        mb = (OleMemBuf*)CoTaskMemAlloc(sizeof(OleMemBuf));
-        if (!mb)
-            return E_OUTOFMEMORY;
-        ole_zero(mb, sizeof(*mb));
-        mb->magic = OLE_MEMBUF_MAGIC;
-        mb->refs = 1;
-        mb->delete_on_release = delete_on_release;
-        if (hglobal)
-        {
-            const SIZE_T sz = imalloc_get_size(&g_imalloc, hglobal);
-            if (sz != (SIZE_T)-1 && sz > 0 && ole_membuf_ensure(mb, (size_t)sz))
-            {
-                ole_copy(mb->data, hglobal, (size_t)sz);
-                mb->size = (size_t)sz;
-            }
-        }
-    }
     OleLockBytesObj* obj = (OleLockBytesObj*)CoTaskMemAlloc(sizeof(OleLockBytesObj));
     if (!obj)
     {
@@ -1818,14 +1853,40 @@ __declspec(dllexport) HRESULT CreateILockBytesOnHGlobal(void* hglobal, BOOL dele
     return S_OK;
 }
 
+/* Scratch image for a file-backed compound document: no program ever sees its handle,
+ * so it can grow geometrically. */
+static HRESULT ole_lockbytes_private(void** pplkbyt)
+{
+    *pplkbyt = (void*)0;
+    OleMemBuf* mb = (OleMemBuf*)CoTaskMemAlloc(sizeof(OleMemBuf));
+    if (!mb)
+        return E_OUTOFMEMORY;
+    ole_zero(mb, sizeof(*mb));
+    mb->refs = 1;
+    mb->delete_on_release = 1;
+    return ole_lockbytes_wrap(mb, pplkbyt);
+}
+
+__declspec(dllexport) HRESULT CreateILockBytesOnHGlobal(void* hglobal, BOOL delete_on_release, void** pplkbyt)
+{
+    if (!pplkbyt)
+        return E_INVALIDARG;
+    *pplkbyt = (void*)0;
+    OleMemBuf* mb = (OleMemBuf*)0;
+    const HRESULT hr = ole_membuf_for_hglobal(hglobal, delete_on_release, &mb);
+    if (hr != S_OK)
+        return hr;
+    return ole_lockbytes_wrap(mb, pplkbyt);
+}
+
 __declspec(dllexport) HRESULT GetHGlobalFromILockBytes(void* plkbyt, void** phglobal)
 {
     if (!plkbyt || !phglobal)
         return E_INVALIDARG;
     OleLockBytesObj* obj = (OleLockBytesObj*)plkbyt;
-    if (obj->lpVtbl != &g_lockbytes_vtbl)
+    if (obj->lpVtbl != &g_lockbytes_vtbl || !obj->mb->is_hglobal)
         return E_INVALIDARG;
-    *phglobal = (void*)obj->mb;
+    *phglobal = (void*)obj->mb->data;
     return S_OK;
 }
 
@@ -1939,6 +2000,8 @@ static HRESULT __stdcall stm_write(OleStreamObj* self, const void* pv, ULONG cb,
         return STG_E_INSUFFICIENTMEMORY;
     if (cb > 0)
     {
+        if (self->pos > self->mb->size)
+            ole_zero(self->mb->data + self->mb->size, self->pos - self->mb->size);
         ole_copy(self->mb->data + self->pos, pv, cb);
         self->pos = end;
         if (end > self->mb->size)
@@ -2107,30 +2170,9 @@ __declspec(dllexport) HRESULT CreateStreamOnHGlobal(void* hglobal, BOOL delete_o
         return E_INVALIDARG;
     *stream = (void*)0;
     OleMemBuf* mb = (OleMemBuf*)0;
-    if (hglobal && ((OleMemBuf*)hglobal)->magic == OLE_MEMBUF_MAGIC)
-    {
-        mb = (OleMemBuf*)hglobal;
-        ++mb->refs;
-    }
-    else
-    {
-        mb = (OleMemBuf*)CoTaskMemAlloc(sizeof(OleMemBuf));
-        if (!mb)
-            return E_OUTOFMEMORY;
-        ole_zero(mb, sizeof(*mb));
-        mb->magic = OLE_MEMBUF_MAGIC;
-        mb->refs = 1;
-        mb->delete_on_release = delete_on_release;
-        if (hglobal)
-        {
-            const SIZE_T sz = imalloc_get_size(&g_imalloc, hglobal);
-            if (sz != (SIZE_T)-1 && sz > 0 && ole_membuf_ensure(mb, (size_t)sz))
-            {
-                ole_copy(mb->data, hglobal, (size_t)sz);
-                mb->size = (size_t)sz;
-            }
-        }
-    }
+    const HRESULT hr = ole_membuf_for_hglobal(hglobal, delete_on_release, &mb);
+    if (hr != S_OK)
+        return hr;
     OleStreamObj* obj = (OleStreamObj*)CoTaskMemAlloc(sizeof(OleStreamObj));
     if (!obj)
     {
@@ -2152,9 +2194,9 @@ __declspec(dllexport) HRESULT GetHGlobalFromStream(void* stream, void** hglobal)
     if (!stream || !hglobal)
         return E_INVALIDARG;
     OleStreamObj* obj = (OleStreamObj*)stream;
-    if (obj->lpVtbl != &g_stream_vtbl)
+    if (obj->lpVtbl != &g_stream_vtbl || !obj->mb->is_hglobal)
         return E_INVALIDARG;
-    *hglobal = (void*)obj->mb;
+    *hglobal = (void*)obj->mb->data;
     return S_OK;
 }
 
@@ -2242,7 +2284,6 @@ static CfbNode* cfb_node_create(const wchar_t16* name, uint8_t obj_type, CfbNode
             return (CfbNode*)0;
         }
         ole_zero(n->stream_buf, sizeof(OleMemBuf));
-        n->stream_buf->magic = OLE_MEMBUF_MAGIC;
         n->stream_buf->refs = 1;
         n->stream_buf->delete_on_release = 1;
     }
@@ -3565,7 +3606,7 @@ __declspec(dllexport) HRESULT StgCreateDocfile(const wchar_t16* pwcsName, DWORD 
         return STG_E_INVALIDPOINTER;
     *ppstg = (void*)0;
     void* lkb = (void*)0;
-    HRESULT hr = CreateILockBytesOnHGlobal((void*)0, 1, &lkb);
+    HRESULT hr = ole_lockbytes_private(&lkb);
     if (hr != S_OK)
         return hr;
     CfbDoc* doc = cfb_doc_new((OleLockBytesObj*)lkb);
@@ -3613,7 +3654,7 @@ __declspec(dllexport) HRESULT StgOpenStorage(const wchar_t16* pwcsName, void* ps
     if (fd < 0)
         return STG_E_FILENOTFOUND;
     void* lkb = (void*)0;
-    HRESULT hr = CreateILockBytesOnHGlobal((void*)0, 1, &lkb);
+    HRESULT hr = ole_lockbytes_private(&lkb);
     if (hr != S_OK)
     {
         ole_sys_file_close(fd);

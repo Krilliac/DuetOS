@@ -3590,12 +3590,19 @@ only for now; unknown CLSIDs return `REGDB_E_CLASSNOTREG`.
 `CoRegisterClassObject`, `CoRevokeClassObject` — REAL process-local
 factory table. `RegisterDragDrop`, `RevokeDragDrop`,
 `CoInitializeSecurity`, `CoSetProxyBlanket` — compatibility success
-facades. `CoGetMalloc`, `GetRunningObjectTable`,
-`CreateStreamOnHGlobal`, `GetHGlobalFromStream` — STUB.
+facades. `CoGetMalloc` — REAL (size-tracking `IMalloc`).
+`GetRunningObjectTable` — STUB.
+`CreateStreamOnHGlobal`, `CreateILockBytesOnHGlobal`,
+`GetHGlobalFromStream`, `GetHGlobalFromILockBytes` — REAL: the stream is
+the `GlobalAlloc` block itself (`GlobalSize` bytes of content, grown with
+`SYS_HEAP_REALLOC`, freed only with `fDeleteOnRelease`). HGLOBALs here
+are fixed pointers, so growth can move the block: re-query
+`GetHGlobalFrom*` after writing.
+Compound files (`StgCreateDocfile`, `StgOpenStorage`, `IStorage`) and
+file / item / composite monikers — implemented in-process.
 
 **MISSING entirely:** cross-process apartments, RPC marshalling,
-OBJREFs, monikers, structured storage (StgCreateStorageEx, etc.),
-persistent COM, classic OLE embedding, and a functional IFileDialog /
+OBJREFs, persistent COM, classic OLE embedding, and a functional IFileDialog /
 native picker method surface behind the FileOpenDialog/FileSaveDialog
 registrations.
 
