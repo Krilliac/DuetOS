@@ -1050,6 +1050,16 @@ void FramebufferEndCompose()
         g_invalidation_count = 0;
     }
 
+    // Cut the damage to the surface. The primitives clip what they add, so
+    // this changes nothing as long as every painter holds the compositor
+    // lock; it is here because the copies below work on buffers that end at
+    // the last pixel, and a torn rectangle must not turn into a write past them.
+    g_damage.x = (g_damage.x < g_info.width) ? g_damage.x : g_info.width;
+    g_damage.y = (g_damage.y < g_info.height) ? g_damage.y : g_info.height;
+    g_damage.w = (g_damage.w < g_info.width - g_damage.x) ? g_damage.w : (g_info.width - g_damage.x);
+    g_damage.h = (g_damage.h < g_info.height - g_damage.y) ? g_damage.h : (g_info.height - g_damage.y);
+    g_damage.valid = g_damage.valid && g_damage.w != 0 && g_damage.h != 0;
+
     // Nothing was painted at all this pass — leave the screen as-is.
     // `g_damage.valid == false` also makes FramebufferPresent skip
     // the backend round-trip, so an idle tick costs nothing. Clear the
