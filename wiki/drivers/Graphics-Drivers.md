@@ -334,13 +334,35 @@ disk must not keep an unreadable mode on screen.
 - **A double click does not confirm.** The action line turns into
   "Keep it?" under the pointer; a click there counts only
   once the double-click time or one second, whichever is longer, has
-  passed since Apply, and until then the line is muted and does not say
-  "Click here". `K` is not held back.
+  passed since Apply, and until then the line is muted and states
+  "Checking the new resolution (N s)" instead of asking. `K` is not held
+  back, and it keeps the trial from every Settings panel
+  (`SettingsDisplayKeepTrial`, called by `SettingsFeedChar`): the trial
+  does not end when the panel changes. "Apply selected" offers `K` only
+  while there is something to keep.
+- **The trial asks for its frames.** The keep line shows the seconds
+  left, and nothing composes while the pointer rests.
+  `SettingsDisplayTrialFrameDue` says when the line would read
+  differently (a whole second less, or the click guard ran out); the
+  win-timer task asks at 20 Hz and composes the desktop when the desktop
+  owns the screen. At most eleven frames a trial.
+- **A switch leaves a black surface.** The mode set keeps the video
+  memory, so the old frame stood at the new pitch until the next
+  compose. `DesktopSetResolution` fills and presents black before it
+  returns; Settings notes that it owes a frame, and the mouse reader asks
+  for it at the end of the packet that applied (a mouse packet composes
+  only for changes it knows of).
+- **The keep line is read on every theme.** Its text takes the surface's
+  warning colour only where that reaches 4.5:1 on the fill it is drawn
+  on (the body, or the hover band), otherwise the body ink; a 3 px bar in
+  the warning colour on the leading edge marks it everywhere
+  (`contrast.h`). Band, pitch and hit rectangle share `kModeActionH`.
 - **The return says why.** The toast of the automatic return is a
   warning and stays three times the default; on the bitmap-font themes a
-  toast's ink is checked against its panel (`OverlayReadableInk`,
-  `notify.h`: High Contrast drew white on yellow). The hover Settings
-  latched is forgotten when the windows move.
+  toast keeps the theme's ink only where it reaches 4.5:1 on its panel
+  (`PickReadableInk`, `contrast.h`: High Contrast drew white on yellow,
+  Duet Classic white on teal at 1.86:1). The hover Settings latched is
+  forgotten when the windows move.
 - The whole path (apply, keep, return, relayout, popup, autosave,
   double click, the task that carries the return) runs on the host over
   the kernel's own functions: `tests/host/test_display_trial_return.cpp`.
