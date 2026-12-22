@@ -81,9 +81,18 @@ syscall path.
 
 ## Command Buffer Tape
 
-`vkBeginCommandBuffer` allocates a fresh tape; every `vkCmd*` call
-appends an opcode + parameters. `vkEndCommandBuffer` flips the buffer
-state from "recording" to "executable."
+`vkBeginCommandBuffer` rewinds the buffer's tape; every `vkCmd*` call
+appends an opcode + parameters. The tape is kernel heap: it starts at 32
+commands on the first `vkCmd*`, grows to at most 1024, and stays with the
+buffer until that is freed. `vkEndCommandBuffer` flips the buffer state from
+"recording" to "executable."
+
+Tape bytes are charged to the owning process before they are allocated (16 MiB
+per process, 48 MiB for all) and refunded when the tape is replaced or the
+buffer is freed or reaped. `vkCmd*` returns nothing to the program, so a command
+that is refused (tape full, charge or heap exhausted) is remembered in the buffer
+and `vkEndCommandBuffer` returns `VK_ERROR_OUT_OF_HOST_MEMORY`. That buffer does
+not become executable; `vkBeginCommandBuffer` and the resets clear the error.
 
 `vkQueueSubmit` walks the tape. Today's opcodes:
 

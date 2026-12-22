@@ -4587,14 +4587,7 @@ u32 VkReapByOwner(u64 pid)
             {
                 if (PoolIsLive(g_cmdbuf_pool, s) && g_cmdbuf_pool.owner_pid[s] == pid)
                 {
-                    auto& rec = g_cmdbuf_data[s];
-                    ops_to_free = rec.ops;
-                    rec.state = CbState::Initial;
-                    rec.is_secondary = false;
-                    rec.op_count = 0;
-                    rec.op_capacity = 0;
-                    rec.ops = nullptr;
-                    ++rec.generation;
+                    ops_to_free = DetachCmdBufferLocked(s);
                     (void)PoolFree(g_cmdbuf_pool, s);
                     ++reaped;
                     if (ops_to_free != nullptr)
