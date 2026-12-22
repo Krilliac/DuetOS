@@ -320,7 +320,8 @@ u32 WirelessDeviceCount();
 WirelessDevice* WirelessDeviceAt(u32 index);
 
 /// Driver delivers a received beacon / probe response. wdev
-/// stores it in the scan-results table (deduping by BSSID). A full
+/// stores it in the scan-results table (one entry per BSSID and
+/// name; a hidden name does not make an entry of its own). A full
 /// table gives up its weakest entry (the oldest of equally weak
 /// ones) for a stronger one; entries with the SSID the scan asked
 /// for outrank all others. Caller must hold the frame alive only

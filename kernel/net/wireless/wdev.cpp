@@ -73,9 +73,18 @@ bool NameEqual(const BeaconParsed& a, const BeaconParsed& b)
     return true;
 }
 
-// How much an entry matters to the scan that is running. Entries of the wanted
-// network that offer SAE come first: MlmeConnect relies on seeing them to
-// refuse a WPA2-PSK access point that borrows the name.
+// What an entry says about its network being a WPA3-Personal one. The AKM the
+// station can do counts most, but any of them rules out WPA2-PSK.
+u32 Wpa3Rank(const BeaconParsed& b)
+{
+    if (BeaconOffersAkm(b, kAkmSae))
+        return 2;
+    return BeaconOffersWpa3Personal(b) ? 1 : 0;
+}
+
+// How much an entry matters to the scan that is running. WPA3 entries of the
+// wanted network come first: MlmeConnect relies on seeing them to refuse a
+// WPA2-PSK access point that borrows the name.
 u32 ScanKeepRank(const WirelessDevice& wdev, const BeaconParsed& b)
 {
     u32 wanted_len = 0;
@@ -86,20 +95,25 @@ u32 ScanKeepRank(const WirelessDevice& wdev, const BeaconParsed& b)
     for (u32 i = 0; i < wanted_len; ++i)
         if (b.ssid[i] != wdev.scan_wanted_ssid[i])
             return 0;
-    return BeaconOffersAkm(b, kAkmSae) ? 2 : 1;
+    return 1 + Wpa3Rank(b);
 }
 
-// True when a further beacon of the same BSSID says less than the entry we
-// have: the name is hidden (beacon after a probe response), the wanted network
-// would disappear, or SAE is suddenly not offered any more. Then only signal
-// and time are taken over.
-bool KeepsStoredEntry(const WirelessDevice& wdev, const BeaconParsed& stored, const BeaconParsed& heard)
+// An entry is one BSSID with one name. Were it the BSSID alone, a forged
+// beacon with another name would take a network out of the table. A hidden name
+// may be any, so it matches the entry whose name we know.
+bool SameNetwork(const BeaconParsed& a, const BeaconParsed& b)
+{
+    return MacEqual(a.bssid, b.bssid) && (a.hidden_ssid || b.hidden_ssid || NameEqual(a, b));
+}
+
+// True when a further beacon of a stored entry says less than the entry does:
+// the name is hidden (beacon after a probe response), or WPA3 is suddenly not
+// offered any more. Then only signal and time are taken over.
+bool KeepsStoredEntry(const BeaconParsed& stored, const BeaconParsed& heard)
 {
     if (heard.hidden_ssid && !stored.hidden_ssid)
         return true;
-    if (ScanKeepRank(wdev, heard) < ScanKeepRank(wdev, stored))
-        return true;
-    return NameEqual(stored, heard) && BeaconOffersAkm(stored, kAkmSae) && !BeaconOffersAkm(heard, kAkmSae);
+    return NameEqual(stored, heard) && Wpa3Rank(heard) < Wpa3Rank(stored);
 }
 
 enum class ScanStore : u8
@@ -116,10 +130,10 @@ ScanStore StoreScanResult(WirelessDevice& wdev, const BeaconParsed& heard, u32* 
     for (u32 i = 0; i < wdev.scan_result_count; ++i)
     {
         BeaconParsed& stored = wdev.scan_results[i];
-        if (!MacEqual(stored.bssid, heard.bssid))
+        if (!SameNetwork(stored, heard))
             continue;
         *index = i;
-        if (KeepsStoredEntry(wdev, stored, heard))
+        if (KeepsStoredEntry(stored, heard))
         {
             stored.rssi_dbm = heard.rssi_dbm;
             stored.last_seen_tick = heard.last_seen_tick;

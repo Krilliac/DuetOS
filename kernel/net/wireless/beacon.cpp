@@ -39,14 +39,14 @@ void DeriveSecurity(BeaconParsed* p)
     }
     if (p->rsn_present)
     {
-        // WPA3 if ANY AKM is SAE / FT-SAE / OWE; WPA2-Ent if 802.1X
+        // WPA3 if ANY AKM is of the SAE family or OWE; WPA2-Ent if 802.1X
         // family; WPA2 if PSK; otherwise still WPA2.
-        bool has_sae = false;
+        bool has_sae = BeaconOffersWpa3Personal(*p);
         bool has_ent = false;
         for (u32 i = 0; i < p->rsn_akm_count; ++i)
         {
             const u8 type = static_cast<u8>(p->rsn_akm_suites[i] & 0xFFu);
-            if (type == kAkmSae || type == kAkmFtSae || type == kAkmOwe)
+            if (type == kAkmOwe)
                 has_sae = true;
             else if (type == kAkm8021x || type == kAkm8021xSha256 || type == kAkmFt8021x || type == kAkmFt8021xSha384 ||
                      type == kAkmFils)
@@ -123,6 +123,7 @@ void ParseRsnIe(const u8* ie_payload, u8 ie_len, BeaconParsed* p)
     off += 2;
     u8 akm_recorded = 0;
     u32 akm_buf[kBeaconMaxAkmSuites] = {};
+    u32 akm_types = 0;
     for (u16 i = 0; i < akm_count; ++i)
     {
         if (off + 4 > ie_len)
@@ -130,6 +131,8 @@ void ParseRsnIe(const u8* ie_payload, u8 ie_len, BeaconParsed* p)
             ++p->rsn_truncated_ies;
             return;
         }
+        if (OuiMatches(ie_payload + off, kRsnOui) && ie_payload[off + 3] < 32u)
+            akm_types |= 1u << ie_payload[off + 3];
         if (akm_recorded < kBeaconMaxAkmSuites)
         {
             akm_buf[akm_recorded] = PackSuite(ie_payload + off, ie_payload[off + 3]);
@@ -148,6 +151,7 @@ void ParseRsnIe(const u8* ie_payload, u8 ie_len, BeaconParsed* p)
     p->rsn_akm_count = akm_recorded;
     for (u8 i = 0; i < akm_recorded; ++i)
         p->rsn_akm_suites[i] = akm_buf[i];
+    p->rsn_akm_types = akm_types;
     p->rsn_capabilities = (off + 2 <= ie_len) ? ReadLe16(ie_payload, off) : static_cast<u16>(0);
     // Keep the element byte-exact for the 4-way message 3 comparison.
     p->rsn_ie_raw_overflow =
@@ -273,11 +277,15 @@ const char* WirelessSecurityName(WirelessSecurity s)
         {
         case kIeSsid:
             parsed->ssid_length = (len < kSsidMaxBytes) ? len : kSsidMaxBytes;
+            // An AP hides its name by sending no octets or as many NULs.
+            parsed->hidden_ssid = true;
             for (u32 i = 0; i < parsed->ssid_length; ++i)
+            {
                 parsed->ssid[i] = static_cast<char>(payload[i]);
+                parsed->hidden_ssid = parsed->hidden_ssid && payload[i] == 0;
+            }
             parsed->ssid[parsed->ssid_length] = '\0';
             SsidToDisplay(parsed->ssid, parsed->ssid_length, parsed->ssid_display);
-            parsed->hidden_ssid = (len == 0);
             break;
         case kIeSupportedRates:
         case kIeExtendedSupportedRates:

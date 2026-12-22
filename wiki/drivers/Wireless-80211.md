@@ -89,7 +89,8 @@ Per-device state:
   EU / JP — see [Wireless Regulatory](Wireless-Regulatory.md)) but is
   **not yet consumed** by the MLME scan / channel-selection / TX path,
   so per-region frequency and EIRP gating is not enforced here yet.
-- Up to 32 scan results. A full table gives up its weakest entry (the oldest
+- Up to 32 scan results, one per BSSID and name (a beacon that hides the
+  name, empty or all NULs, only refreshes the entry it belongs to). A full table gives up its weakest entry (the oldest
   of equally weak ones) for a stronger one; entries with the SSID named in
   `WirelessScanRequest::ssid_filter` are kept before all others.
 - An SSID is 0-32 arbitrary octets. `BeaconParsed::ssid` keeps them as sent
@@ -98,7 +99,8 @@ Per-device state:
   for logs and menus only.
 - A scan lasts until the driver calls `WirelessDeliverScanComplete` or the
   caller's timeout passes; the first beacon does not end it.
-- Up to 8 cipher suites + 8 AKM suites per BSS
+- Up to 4 cipher suites + 4 AKM suites listed per BSS; `BeaconOffersAkm` also
+  knows the AKMs further down a longer list
 - State machine: `Down → Idle → Scanning → Authenticating →
   Associating → Handshaking → Connected | Failed | Disconnecting`
 
@@ -131,7 +133,7 @@ The `WirelessSecurity` enum classifies the BSS:
 | `WEP` | Legacy WEP (Privacy bit only) |
 | `WPA` | WPA-1 vendor IE present |
 | `WPA2` | RSN with PSK AKM |
-| `WPA3` | RSN with SAE AKM |
+| `WPA3` | RSN with an SAE-family AKM (8, 9, 24, 25) or OWE |
 | `Wpa2Ent` | RSN with 802.1X AKM |
 | `Wpa3Ent` | RSN with SAE-EAP AKM |
 
@@ -147,8 +149,9 @@ the full sequence:
    BSSID). Entries this station cannot use (802.1X-only, WEP, Open although a
    passphrase was given, an RSN element too long to check message 3 against)
    are skipped; WPA3-SAE is preferred over WPA2-PSK, then the
-   stronger signal. An entry that offers SAE
-   but cannot be used rules out WPA2-PSK entries of the same name, because
+   stronger signal. An entry with a WPA3-Personal AKM (SAE, FT-SAE or their
+   EXT-KEY forms; this station does plain SAE only)
+   that cannot be used rules out WPA2-PSK entries of the same name, because
    such an entry may be a fake that collects handshakes for offline guessing;
    naming its BSSID overrides that.
 2. **Derive PMK** — for WPA2-PSK: PBKDF2-HMAC-SHA1(passphrase, ssid,

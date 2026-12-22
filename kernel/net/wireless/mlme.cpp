@@ -1325,7 +1325,7 @@ struct BssRefused
     bool present;
     BssRefusal refusal;
     ::duetos::core::ErrorCode error;
-    bool offers_sae;
+    bool is_wpa3; // WPA3-Personal, also with an AKM we cannot do
     u16 rsn_capabilities;
     u8 rsn_akm_count;
 };
@@ -1336,18 +1336,19 @@ struct BssChoice
     BeaconParsed target; // copy: the scan table may change under us
     EapolAkmSuite akm;
     BssRefused refused;  // what to report without a target; not present = no entry has the name
-    bool sae_blocks_psk; // a usable PSK entry was turned down beside an SAE one
+    bool sae_blocks_psk; // a usable PSK entry was turned down beside a WPA3 one
 };
 
 // The best entry for the request. Entries this station cannot use are skipped,
 // so an access point that merely borrows the name cannot block the join; only
 // when none is usable is the first refusal reported.
 //
-// One refusal does end the search for a PSK network: an entry that offers SAE
-// and cannot be used says that the network is a WPA3 one, and then a PSK entry
-// of the same name may be a fake set up to collect a handshake for guessing the
-// passphrase offline. A caller that wants exactly that access point names it in
-// `desired_bssid`, which leaves the others out of the decision.
+// One refusal does end the search for a PSK network: an entry with any
+// WPA3-Personal AKM that cannot be used says that the network is a WPA3 one,
+// and then a PSK entry of the same name may be a fake set up to collect a
+// handshake for guessing the passphrase offline. A caller that wants exactly
+// that access point names it in `desired_bssid`, which leaves the others out of
+// the decision.
 //
 // Equally good entries are told apart by signal strength.
 void ChooseBss(const WirelessDevice& wdev, const MlmeConnectRequest& req, BssChoice* choice)
@@ -1355,7 +1356,7 @@ void ChooseBss(const WirelessDevice& wdev, const MlmeConnectRequest& req, BssCho
     BssChoice& c = *choice;
     c = {};
     BssRank best = BssRank::Unusable;
-    BssRefused unusable_sae{};
+    BssRefused unusable_wpa3{};
     BeaconParsed bss;
     for (u32 i = 0; WirelessScanResultAt(wdev, i, &bss); ++i)
     {
@@ -1367,14 +1368,14 @@ void ChooseBss(const WirelessDevice& wdev, const MlmeConnectRequest& req, BssCho
         if (v.rank == BssRank::Unusable)
         {
             const BssRefused refused{
-                true, v.refusal, v.error, BeaconOffersAkm(bss, kAkmSae), bss.rsn_capabilities, bss.rsn_akm_count};
+                true, v.refusal, v.error, BeaconOffersWpa3Personal(bss), bss.rsn_capabilities, bss.rsn_akm_count};
             // A missing capability says more than "that one was a downgrade".
             const auto is_downgrade = [](BssRefusal r)
             { return r == BssRefusal::OpenDowngrade || r == BssRefusal::Wpa3Downgrade; };
             if (!c.refused.present || (is_downgrade(c.refused.refusal) && !is_downgrade(v.refusal)))
                 c.refused = refused;
-            if (!unusable_sae.present && refused.offers_sae)
-                unusable_sae = refused;
+            if (!unusable_wpa3.present && refused.is_wpa3)
+                unusable_wpa3 = refused;
             continue;
         }
         if (v.rank > best || (v.rank == best && bss.rssi_dbm > c.target.rssi_dbm))
@@ -1385,10 +1386,10 @@ void ChooseBss(const WirelessDevice& wdev, const MlmeConnectRequest& req, BssCho
             c.akm = v.akm;
         }
     }
-    if (c.found && best != BssRank::Sae && req.passphrase[0] != '\0' && unusable_sae.present)
+    if (c.found && best != BssRank::Sae && req.passphrase[0] != '\0' && unusable_wpa3.present)
     {
         c.found = false;
-        c.refused = unusable_sae;
+        c.refused = unusable_wpa3;
         c.sae_blocks_psk = true;
     }
 }
@@ -1405,7 +1406,7 @@ void ReportNoBss(const WirelessDevice& wdev, const MlmeConnectRequest& req, cons
     const char* tag = "connect-no-bss";
     if (c.refused.present)
     {
-        const bool sae_no_pmf = c.refused.offers_sae && !wdev.ops.verifies_mgmt_protection;
+        const bool sae_no_pmf = c.refused.is_wpa3 && !wdev.ops.verifies_mgmt_protection;
         switch (c.refused.refusal)
         {
         case BssRefusal::Wpa3Downgrade:

@@ -66,7 +66,7 @@ struct BeaconParsed
     char ssid[kSsidMaxBytes + 1];
     u8 ssid_length;
     char ssid_display[kSsidMaxBytes + 1]; // SsidToDisplay(ssid)
-    bool hidden_ssid;                     // SSID IE was present but length was 0.
+    bool hidden_ssid;                     // SSID IE was present but empty, or nothing but NULs
 
     // Channel: from DS Parameter Set on 2.4 GHz, or HT Operation
     // on 5 GHz. 0 if neither IE was present.
@@ -85,6 +85,10 @@ struct BeaconParsed
     u8 rsn_pairwise_count;
     u32 rsn_akm_suites[kBeaconMaxAkmSuites];
     u8 rsn_akm_count;
+    // Bit n: AKM 00-0F-AC:n (n < 32) is in the element, wherever it stands.
+    // The list above keeps only the first kBeaconMaxAkmSuites; ask
+    // BeaconOffersAkm, so that a long list cannot hide SAE.
+    u32 rsn_akm_types;
     u16 rsn_capabilities;
     // The RSN element exactly as advertised (ID + length + body), recorded
     // together with the fields above. The 4-way handshake requires message 3
@@ -158,12 +162,22 @@ inline bool BeaconOffersAkm(const BeaconParsed& b, u8 type)
 {
     if (!b.rsn_present)
         return false;
+    if (type < 32u && (b.rsn_akm_types & (1u << type)) != 0u)
+        return true;
     const u32 want = (static_cast<u32>(kRsnOui[0]) << 24) | (static_cast<u32>(kRsnOui[1]) << 16) |
                      (static_cast<u32>(kRsnOui[2]) << 8) | static_cast<u32>(type);
     for (u32 i = 0; i < b.rsn_akm_count && i < kBeaconMaxAkmSuites; ++i)
         if (b.rsn_akm_suites[i] == want)
             return true;
     return false;
+}
+
+/// True if the RSN element belongs to a WPA3-Personal network, whether or not
+/// this station can do the AKM it lists. MlmeSelectRsnAkm decides what we can.
+inline bool BeaconOffersWpa3Personal(const BeaconParsed& b)
+{
+    return BeaconOffersAkm(b, kAkmSae) || BeaconOffersAkm(b, kAkmFtSae) || BeaconOffersAkm(b, kAkmSaeExtKey) ||
+           BeaconOffersAkm(b, kAkmFtSaeExtKey);
 }
 
 ::duetos::core::Result<void> BeaconParse(const u8* frame, u32 frame_size, BeaconParsed* parsed);

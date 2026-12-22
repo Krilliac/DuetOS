@@ -19214,8 +19214,8 @@ Rejected:
 ### Wi-Fi: choosing between access points of one name (2026-12-21, g-wifi)
 
 - **Decision:** `MlmeConnect` judges every scan entry with the wanted SSID, skips the ones this station cannot use
-  and takes the best of the rest (SAE before WPA2-PSK). An entry that offers SAE and cannot be used blocks WPA2-PSK
-  entries of the same name; `desired_bssid` is the explicit way around it.
+  and takes the best of the rest (SAE before WPA2-PSK). An entry with any WPA3-Personal AKM (00-0F-AC:8, 9, 24, 25)
+  that cannot be used blocks WPA2-PSK entries of the same name; `desired_bssid` is the explicit way around it.
 - **Why:** ending the search at the first unusable entry let any access point with a borrowed name block a join.
   Skipping an unusable WPA3 entry and joining a WPA2-PSK one instead would let the same attacker obtain a handshake
   for offline passphrase guessing.
@@ -19227,9 +19227,10 @@ Rejected:
 
 - **Decision:** a driver ends its scan with `WirelessDeliverScanComplete`; `MlmeScanAndWait` waits for that or for its
   timeout. When the 32-entry table is full, a new entry replaces the weakest one if it is stronger; the SSID named in
-  `ssid_filter` outranks all others, and its WPA3 entries outrank its other ones.
+  `ssid_filter` outranks all others, and its WPA3 entries outrank its other ones. An entry is one BSSID with one name.
 - **Why:** the first beacon used to end the wait, so networks on later channels were never found, and the first 32
   beacons kept every later one out.
-- **Rules out:** drivers that never report completion (each scan would take the full timeout), and using
-  `scan_completed_tick` as the end-of-scan signal.
+- **Rules out:** drivers that never report completion (each scan would take the full timeout), using
+  `scan_completed_tick` as the end-of-scan signal, and telling entries apart by BSSID alone (one forged beacon with
+  another name would remove a network).
 - **Revisit when:** a hardware `WirelessDevice` exists; the wait can then sleep on an event instead of yielding.

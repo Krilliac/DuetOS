@@ -138,8 +138,9 @@ struct MlmeParsedSaeAuth
 /// Scan entries this station cannot use (802.1X-only, WEP, Open with a
 /// passphrase, ...) are skipped; SAE is preferred over WPA2-PSK. With none
 /// usable the first refusal is returned (NotFound: no entry has the name).
-/// An unusable entry that offers SAE rules out a WPA2-PSK entry of the same
-/// name (Unsupported) unless `desired_bssid` names that entry.
+/// An unusable entry with any WPA3-Personal AKM (SAE, FT-SAE and their
+/// EXT-KEY forms) rules out a WPA2-PSK entry of the same name (Unsupported)
+/// unless `desired_bssid` names that entry.
 ::duetos::core::Result<void> MlmeConnect(WirelessDevice* wdev, const MlmeConnectRequest& req);
 
 /// User-level disconnect. Sends Deauthentication and tears down.
