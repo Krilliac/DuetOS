@@ -19330,6 +19330,7 @@ Rejected:
 - **Finding a UTF-16 index in non-ASCII text costs one step per 64 units walked.** Each string remembers the character it looked up last and walks from there, forwards or backwards, or from the start when that is nearer. A loop that stays near one place, in either direction, costs what it costs over ASCII. One that keeps jumping between two distant places of the same text pays for every jump.
 - **Comparing strings costs one step per 64 bytes compared.** This holds for equality, ordering, `startsWith`, `endsWith`, the default sort and array searches. The charge follows the bytes looked at, not the length, so strings that differ early stay cheap.
 - **Turning text into a number costs one step per 64 characters**, wherever a script can do it: operators, loose equality, `isNaN`, `parseInt`, `parseFloat`, `JSON.parse`, `Date.parse`. Digits that can no longer change the result (the value is infinite, or the digit is too far behind the point) are only checked, not calculated, so 64 of them really are as cheap as a step.
+- **There is one charge function, `Interp::ChargeBulk`, and it carries the remainder.** Rounding each call down made any number of short comparisons or conversions free.
 
 Rejected:
 - A larger margin for Debug builds only: it would need about 45 of the 128 KiB, and the two flavours would then stop a page at different depths.

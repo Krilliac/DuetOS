@@ -86,12 +86,13 @@ frames differ from the kernel's, so its spare bytes are no kernel figure.
 and the measured frame sizes of a build.
 
 The step budget also pays for work on text whose size the script chose, one
-step per 64 characters (`Interp::Charge`): searches, comparisons, the walk to a
+step per 64 characters (`Interp::ChargeBulk`; what is left over counts towards
+the next call): searches, comparisons, the walk to a
 UTF-16 index in non-ASCII text, and parsing (text to number in operators and
 `parseInt`/`parseFloat`, `JSON.parse`, `Date.parse`, `RegExp` patterns), `trim`,
-`console.log`, and `replace`/`replaceAll` (the replacement once per match, and
-the result). New natives that loop over a string or an array must call `Tick()`
-or `Charge()` too. The other natives and operators that copy text or arrays,
+`console.log`, `split`, and `replace`/`replaceAll` (the replacement once per
+match, and the result). New natives that loop over a string or an array must call `Tick()`
+or `ChargeBulk()` too. The other natives and operators that copy text or arrays,
 DOM calls that take or return text, and property lookups are not counted yet;
 see the [Roadmap](../reference/Roadmap.md).
 

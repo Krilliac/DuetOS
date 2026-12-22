@@ -547,7 +547,7 @@ bool StrictEqualsCharged(Interp& I, const JsValue& a, const JsValue& b)
 {
     u32 looked = 0;
     const bool equal = StrictEquals(a, b, &looked);
-    I.Charge(looked);
+    I.ChargeBulk(looked);
     return equal;
 }
 
@@ -555,7 +555,7 @@ int CompareStringsCharged(Interp& I, const JsString* a, const JsString* b)
 {
     u32 looked = 0;
     const int order = CompareStringsUtf16(a, b, &looked);
-    I.Charge(looked);
+    I.ChargeBulk(looked);
     return order;
 }
 
@@ -894,7 +894,7 @@ static JsValue StringToNumberValue(Interp& I, const JsString* str)
         return JsValue::Int(0);
     const char* s = str->data;
     const u32 len = str->len;
-    I.Charge(len);
+    I.ChargeBulk(len);
     u32 i = 0;
     u32 e = len;
     TrimJsSpace(s, len, i, e);

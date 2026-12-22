@@ -171,6 +171,9 @@ struct Interp
     JsValue pendingThrow;
     bool hasPendingThrow = false;
 
+    // Items handled by engine loops since the last whole step (0..63).
+    u32 bulkItems = 0;
+
     Interp(Arena& a, ConsoleBuf& c) : arena(a), console(c), global(nullptr) {}
 
     bool Tick()
@@ -181,13 +184,18 @@ struct Interp
         return true;
     }
 
-    // Pay for work whose size the script chose: one step per 64 characters.
-    // The budget stops at 0 and the next Tick() raises the Timeout, so a caller
-    // that loops over such work must look at `stepBudget` itself.
-    void Charge(u32 characters)
+    // Charge work an engine loop does on behalf of the page: 1 step per 64
+    // items, remainder carried over, so a script cannot buy a long scan for
+    // the price of one call. Returns false when the budget is spent. The
+    // budget saturates at 0, so a caller whose single pass is short may ignore
+    // the result: the next Tick() raises the Timeout.
+    bool ChargeBulk(u64 items)
     {
-        const u64 steps = characters / 64u;
+        const u64 total = items + bulkItems;
+        bulkItems = static_cast<u32>(total & 63u);
+        const u64 steps = total / 64u;
         stepBudget = steps < stepBudget ? stepBudget - steps : 0;
+        return stepBudget != 0;
     }
 };
 
