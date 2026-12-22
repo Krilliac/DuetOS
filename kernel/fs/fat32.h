@@ -664,6 +664,11 @@ i64 Fat32WriteAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 offset, co
 /// nothing is tracked (one relaxed load). Task context, no spinlock held.
 void Fat32ReapUnreferenced(const Volume* v);
 
+/// Disk space, in `block_bytes` units rounded up per file, of the unlinked but
+/// still open files on `v` that a quota counts against `uid`. 0 when `v` is
+/// null. Takes the volume lock when anything is tracked; task context.
+u64 Fat32OrphanBlocks(const Volume* v, u32 uid, u32 block_bytes);
+
 /// True iff `pred` holds for the live incarnation (`slot_pos`, `slot_gen`)
 /// itself or for an older identity a rename forward maps to it (a holder
 /// keeps the identity it opened, so after a rename it is known only by the

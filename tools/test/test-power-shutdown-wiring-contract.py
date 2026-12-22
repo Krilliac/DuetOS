@@ -163,6 +163,7 @@ class ShutdownWiringContract(unittest.TestCase):
         init = function_body(hooks, r"void\s+PowerShutdownInit\s*\(\s*\)")
         for needle in (
             r"ShutdownPhase::Filesystem\s*,\s*&SessionRestoreHook",
+            r"ShutdownPhase::Filesystem\s*,\s*&QuotaSaveHook",
             r"ShutdownPhase::Filesystem\s*,\s*&KlogPersistHook",
             r"ShutdownPhase::BlockFlush\s*,\s*&BlockFlushAllHook",
             r"ShutdownPhase::ControllerOff\s*,\s*&Fat32CleanHook",
@@ -173,6 +174,8 @@ class ShutdownWiringContract(unittest.TestCase):
             self.assertRegex(init, needle)
         self.assertRegex(function_body(hooks, r"void\s+SessionRestoreHook\s*\("), r"SessionRestoreSave\s*\(")
         self.assertRegex(function_body(hooks, r"void\s+KlogPersistHook\s*\("), r"KlogPersistFlush\s*\(")
+        # Usage is otherwise saved every 5 s: an orderly reboot must not lose it.
+        self.assertRegex(function_body(hooks, r"void\s+QuotaSaveHook\s*\("), r"QuotaPolicyFlush\s*\(")
         self.assertRegex(function_body(hooks, r"void\s+BlockFlushAllHook\s*\("), r"BlockDeviceFlush\s*\(")
         # The clean mark is the last file system write: after the flush phase (which S3 also runs, so it
         # must not be in it) and before the first controller goes offline.

@@ -19886,3 +19886,24 @@ Rejected:
 Rejected:
 - Making `Saturating<T>` itself atomic. Most of its counters are bumped under a lock, some on every frame allocation, and would pay a locked instruction for nothing.
 - Taking `g_kheap_lock` for the count. The slab route exists to stay out of that lock.
+
+## 2026-12-21 - Disk quotas: keyed by mount point, charged through a header-only hook table (claude/c-quota)
+
+- **Decision:** quota settings are keyed by mount point and applied by the mount registry; FAT32 and RamVol mutators charge inodes and refund deletes through `fs/quota_hooks.h`; usage persists in the system-reserved `/QUOTA.DAT`.
+- **Why:** a block handle changes across boots; hooking each front end would miss the next one; a header-only table adds no link dependency to the many host tests that compile the mutators.
+- **Rules out:** keying limits by block handle; quotas on a backend whose delete path does not refund (usage would only grow); storing the settings where a limited user can write them.
+- **Revisit when:** a filesystem stores file owners (usage can then be recounted at mount instead of saved).
+
+
+## 2026-12-21 - Disk quotas: per uid, kernel tasks outside them (claude/c-quota review)
+
+- **Decision:** a task with no `Process` is never charged, refused or refunded as a deleter. RamVol refunds the recorded creator; FAT32 refunds the deleting process. Soft-limit grace is saved as a wall-clock end time. Quotas stay keyed on the process `fs_uid` and are documented as such: today that limits uid 0 (system services and what they start), because user-started programs (65534) see no mounted volume.
+- **Why:** blocks are charged by the syscall layer, which kernel writers bypass, so refunding their deletes wore down other users' counts, and holding them to uid 0's limit stopped the session and log writers.
+- **Rules out:** refunding a kernel task's FAT32 delete (nothing says it was ever charged); charging kernel tasks to uid 0; presenting uid quotas as per-account quotas.
+- **Revisit when:** FAT32 charges are recorded per file (persisted), or accounts get their own process uid.
+
+## 2026-12-22 - Disk quotas: a file unlinked while open counts until it closes, but is never saved (claude/c-quota second review)
+
+- **Decision:** FAT32 refunds blocks where the cluster chain is freed, to the uid recorded in the orphan row at unlink. While the file is open its blocks count against the limit; `/QUOTA.DAT` and the usage kept across an unmount leave them out.
+- **Why:** refunding at unlink leaked every later write for good, and saving the open file's blocks would leak them at each restart, because the orphan row is gone after it.
+- **Rules out:** refunding at unlink and not charging writes to an unlinked file (a program could then fill the disk past its limit); passing a volume pointer to the quota hooks without holding that volume's lock.

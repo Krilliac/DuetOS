@@ -35,6 +35,7 @@
 #include "fs/page_cache_identity.h"
 #include "fs/quota.h"
 #include "fs/quota_bridge.h"
+#include "fs/quota_policy.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
 #include "log/klog.h"
@@ -271,6 +272,10 @@ Process* CurrentProcess()
 {
     return &g_proc;
 }
+bool ProcessHasCustomVfsRoot(const Process*)
+{
+    return false;
+}
 bool ProcessHasCap(const Process*, Cap)
 {
     return true;
@@ -499,6 +504,10 @@ u64 RamfsFileSize(const RamfsNode*)
 u64 VfsNodeSize(const VfsNode&)
 {
     return 0;
+}
+bool VfsHasGlobalRootOverride()
+{
+    return false;
 }
 bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBackendTarget* out)
 {
@@ -830,6 +839,39 @@ constinit sched::Mutex g_vfs_quota_locks[kVfsQuotaLockBuckets] = {};
 // Real RamVol (kernel/fs/tmpfs.cpp) verbatim.
 #include "../../kernel/fs/tmpfs.cpp"
 
+// The quota policy's kernel services.
+namespace
+{
+bool g_system_write_active = false; // some task is inside a SystemFileWriteScope
+} // namespace
+namespace duetos::fs::quota
+{
+u32 QuotaPolicyCallerUid()
+{
+    return g_test_uid;
+}
+u64 QuotaPolicyNow()
+{
+    return 100u;
+}
+u64 QuotaPolicyWallSeconds()
+{
+    return 1800000000u;
+}
+u32 QuotaPolicyFat32Index(const void*)
+{
+    return 0u;
+}
+bool QuotaPolicySystemWrite(const void*)
+{
+    return g_system_write_active;
+}
+u64 QuotaPolicyOrphanBlocks(u32, u32)
+{
+    return 0u;
+}
+} // namespace duetos::fs::quota
+
 namespace duetos::subsystems::linux
 {
 bool LinuxCgroupHasActiveIoRules()
@@ -891,6 +933,11 @@ i64 OpenDirSnapshotFd(core::Process*, const char*, const char*, u64)
 i64 OpenOnFat32Volume(core::Process*, u8, const char*, const char*, u64)
 {
     return -1;
+}
+void BuildFat32DirSnapshotPath(u8, const char*, char* out, u64 cap)
+{
+    if (cap != 0u)
+        out[0] = '\0';
 }
 i64 LinuxDuetFsOpenCreate(core::Process*, const fs::VfsBackendTarget&, u64, u64, fs::VfsNode*)
 {
@@ -966,9 +1013,12 @@ bool ResolveDuetFsForMutation(core::Process*, const char*, u32*, char*, bool*, u
 {
     return false;
 }
-const fs::fat32::Volume* ResolveFat32ForMutation(core::Process*, const char*, char*)
+const fs::fat32::Volume* ResolveFat32ForMutation(core::Process*, const char* canon, char* leaf)
 {
-    return nullptr;
+    if (std::strncmp(canon, "/disk/0/", 8) != 0)
+        return nullptr;
+    std::strcpy(leaf, canon + 8);
+    return &g_fat_vol;
 }
 i64 RamVolChmodErrno(const char* path, u64 mode)
 {
@@ -1122,6 +1172,7 @@ i64 EnforceCgroupIoThrottle(const core::Process*, const core::Process::LinuxFd&,
 #include "rvq_fill_stat_snap.inc"
 #include "rvq_read_backing.inc"
 #include "rvq_open_canon.inc"
+#include "rvq_open_fat32_once.inc"
 #include "rvq_write_regular.inc"
 #include "rvq_do_lseek.inc"
 #include "rvq_do_fallocate.inc"
@@ -1674,6 +1725,26 @@ void TestFc1CommitErrorLoggedAndReturned()
     ResetQuotaWorld();
 }
 
+// A kernel task has no Process: the VFS write guard neither charges nor
+// refuses it, even with uid 0 at its limit.
+void TestKernelCallerNotCharged()
+{
+    ResetQuotaWorld();
+    EXPECT_EQ(fs::quota::QuotaInitVolume(101u, 100u, 100u, 60u, 60u), fs::quota::QuotaStatus::Ok);
+    EXPECT_EQ(fs::quota::QuotaSetLimit(101u, 0u, 0u, 1u, 0u, 0u), fs::quota::QuotaStatus::Ok);
+    EXPECT_EQ(fs::quota::QuotaBridgeRegisterMount(fs::VfsBackend::RamVol, 0u, 101u, 4096u, true, "/tmp"),
+              fs::quota::QuotaStatus::Ok);
+    fs::VfsQuotaWriteState st{};
+    EXPECT_TRUE(fs::VfsQuotaLockForWrite(fs::VfsBackend::RamVol, 0u, &st));
+    EXPECT_EQ(fs::VfsQuotaReserveLocked(nullptr, 0u, 8192u, &st), 0);
+    EXPECT_FALSE(st.active);
+    (void)fs::VfsQuotaFinishWrite(&st, true, 8192u, 0u);
+    fs::quota::QuotaEntry e{};
+    EXPECT_EQ(fs::quota::QuotaQuery(101u, 0u, &e), fs::quota::QuotaStatus::Ok);
+    EXPECT_EQ(e.blocks_used, 0u);
+    ResetQuotaWorld();
+}
+
 void TestFc1Fat32RetiredPinnedSlotFailsClosed()
 {
     ResetFds();
@@ -1910,6 +1981,113 @@ void TestDualS22ExfatReadPathPinned()
     EXPECT_EQ(fs::exfat::g_exfat_unpinned_calls, 0u);
 }
 
+// truncate(2) on FAT32 while another task is inside a system-file write (the
+// quota file's own flush, say): that write's exemption is not the caller's.
+void TestTruncateDuringSystemWrite()
+{
+    namespace q = fs::quota;
+    ResetQuotaWorld();
+    g_test_uid = 1000u;
+    EXPECT_EQ(q::QuotaPolicyEnable("/disk/0"), q::QuotaPolicyStatus::Ok);
+    q::QuotaPolicyOnMount("/disk/0", fs::FsType::Fat32, 0u, 1u);
+    EXPECT_EQ(q::QuotaPolicySetLimit("/disk/0", 1000u, 0u, 8192u, 0u, 0u), q::QuotaPolicyStatus::Ok);
+    const auto used = []() -> u64
+    {
+        q::QuotaPolicyMount m{};
+        EXPECT_TRUE(q::QuotaPolicyGet(0u, &m));
+        return m.users[0].blocks_used;
+    };
+    g_system_write_active = true;
+    const u64 path = reinterpret_cast<u64>("/disk/0/qs");
+    EXPECT_EQ(DoTruncate(path, 8192u), 0);
+    EXPECT_EQ(used(), 2u);
+    EXPECT_EQ(DoTruncate(path, 8193u), -122);
+    EXPECT_EQ(g_fat_file.size(), std::size_t{8192});
+    EXPECT_EQ(DoTruncate(path, 0u), 0);
+    EXPECT_EQ(used(), 0u);
+    g_system_write_active = false;
+    q::QuotaPolicyResetAll();
+    q::g_quota_hooks = nullptr;
+    ResetQuotaWorld();
+}
+
+// LG-13: the backend mutators report creates and deletes to the quota hooks.
+struct QuotaTally
+{
+    long long files = 0;
+    long long freed_bytes = 0;
+    bool refuse = false;
+};
+QuotaTally g_tally;
+
+bool TallyActive(const duetos::fs::quota::QuotaHookTarget&)
+{
+    return true;
+}
+bool TallyCharge(const duetos::fs::quota::QuotaHookTarget&, duetos::u32 inodes, duetos::u64, duetos::u64, duetos::u32*)
+{
+    if (g_tally.refuse)
+        return false;
+    g_tally.files += inodes;
+    return true;
+}
+void TallyRelease(const duetos::fs::quota::QuotaHookTarget&, duetos::u32, duetos::u32 inodes, duetos::u64 old_bytes,
+                  duetos::u64 new_bytes)
+{
+    g_tally.files -= inodes;
+    g_tally.freed_bytes += static_cast<long long>(old_bytes - new_bytes);
+}
+constexpr duetos::fs::quota::QuotaHookTable kTallyTable = {&TallyActive, &TallyCharge, &TallyRelease};
+
+void TestRamVolQuotaHooks()
+{
+    g_tally = QuotaTally{};
+    fs::quota::g_quota_hooks = &kTallyTable;
+    const char data[100] = {};
+
+    EXPECT_TRUE(fs::RamVolMkdir("/tmp/qh"));
+    EXPECT_EQ(fs::RamVolWrite("/tmp/qh/a", 0, data, 100u), 100);
+    EXPECT_EQ(fs::RamVolWrite("/tmp/qh/b", 0, data, 40u), 40);
+    EXPECT_EQ(g_tally.files, 3);
+    // A rename over a file frees the replaced one.
+    EXPECT_TRUE(fs::RamVolRename("/tmp/qh/b", "/tmp/qh/a"));
+    EXPECT_EQ(g_tally.files, 2);
+    EXPECT_EQ(g_tally.freed_bytes, 100);
+    EXPECT_TRUE(fs::RamVolUnlink("/tmp/qh/a"));
+    EXPECT_TRUE(fs::RamVolRmdir("/tmp/qh"));
+    EXPECT_EQ(g_tally.files, 0);
+    EXPECT_EQ(g_tally.freed_bytes, 140);
+    // A symlink is charged a file and no blocks, so removing one frees none.
+    EXPECT_TRUE(fs::RamVolSymlink("/tmp/qh-link", "/tmp/a-rather-long-target-name"));
+    EXPECT_TRUE(fs::RamVolUnlink("/tmp/qh-link"));
+    EXPECT_EQ(g_tally.files, 0);
+    EXPECT_EQ(g_tally.freed_bytes, 140);
+    g_tally.refuse = true;
+    EXPECT_FALSE(fs::RamVolMkdir("/tmp/qh2"));
+    EXPECT_FALSE(fs::RamVolCreate("/tmp/c", nullptr));
+    EXPECT_FALSE(fs::RamVolStat("/tmp/c", nullptr, nullptr, nullptr));
+
+    // truncate(2) by path on FAT32 is refused over quota before it touches the
+    // volume, and refunds what a shrink frees.
+    ResetQuotaWorld();
+    g_fat_file.assign(10u, 'x');
+    EXPECT_EQ(DoTruncate(reinterpret_cast<u64>("/disk/0/qh"), 8192u), -122);
+    EXPECT_EQ(g_fat_trunc_checked_calls.load(), 0u);
+    g_tally = QuotaTally{};
+    EXPECT_EQ(DoTruncate(reinterpret_cast<u64>("/disk/0/qh"), 0u), 0);
+    EXPECT_EQ(g_tally.freed_bytes, 10);
+
+    // open(O_TRUNC) on FAT32 frees the file's blocks.
+    g_fat_file.assign(10u, 'x');
+    g_tally = QuotaTally{};
+    bool retry = false;
+    EXPECT_TRUE(OpenOnFat32VolumeOnce(&g_proc, 0u, "qh", "/disk/0/qh", kO_WRONLY | kO_TRUNC, &retry) >= 0);
+    EXPECT_FALSE(retry);
+    EXPECT_EQ(g_tally.freed_bytes, 10);
+
+    fs::quota::g_quota_hooks = nullptr;
+}
+
 } // namespace
 
 int main()
@@ -1928,5 +2106,8 @@ int main()
     TestFc2Fat32PendingCreateQuota();
     TestConcurrentRamVolNodeAndQuotaStress();
     TestDualS22ExfatReadPathPinned();
+    TestRamVolQuotaHooks();
+    TestTruncateDuringSystemWrite();
+    TestKernelCallerNotCharged();
     return duetos_host_test::finish_main("ramvol_vfs_quota_lg");
 }

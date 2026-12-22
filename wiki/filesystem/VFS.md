@@ -160,13 +160,8 @@ and `kernel/net/nfs.cpp`. Both follow the same rules:
   logging non-`Ok` commit/abort statuses via `KLOG_WARN_V`, and releasing
   blocks on short write or shrink. Pinned FAT32 fds (`vfs_object != 0`) never
   fall back to `Fat32LookupPath` on a retired slot (`-ENOENT`).
-  `GAP:` RamVol and FAT32 carry no per-file owner UID so quota charges and
-  releases bill the calling process's `fs_uid` (`uid 0` when unavailable);
-  `QuotaBridgeRegisterMount` still has no boot-time/shell provisioning caller
-  outside `QuotaBridgeSelfTest`; `DoTruncate` DuetFS/FAT32 branches and Win32
-  `file_route.cpp` write/truncate paths are not yet wired; and
-  create/unlink/chown inode hooks (`QuotaPreCreate`/`QuotaOnUnlink`/
-  `QuotaOnChown`) remain unwired.
+  Provisioning, the other hooks and their limits are in
+  [Disk quotas](#disk-quotas).
 - NFS writes ask for `FILE_SYNC` and count a chunk only when the reply's
   `committed` is `FILE_SYNC` (RFC 1813 3.3.7 requires it); an `UNSTABLE` or
   `DATA_SYNC` reply ends the write there.
@@ -320,3 +315,75 @@ skip the discard; `fstrim` recovers those clusters.
 - [Storage (NVMe + AHCI)](../drivers/Storage.md)
 - [Capabilities](../security/Capabilities.md)
 - [Sandboxing](../security/Sandboxing.md)
+
+## Disk quotas
+
+Off until an administrator enables one on a mount point:
+`quota on MOUNT`, `quota set MOUNT UID SOFT-KIB HARD-KIB [SOFT-FILES HARD-FILES]`,
+`quota off MOUNT`, `quota` to report. FAT32 and RamVol (`/run` and `/tmp` are
+one RamVol) are supported; other backends are refused.
+
+**A quota is per uid, not per signed-in account.** Accounts have no uid of
+their own, and a process has one of two:
+
+| UID | Who |
+|-----|-----|
+| 0 | Programs on the trusted root: system services and what they start |
+| 65534 | Programs on the sandbox root: what a user starts from Files, the menus or the Terminal, whichever account is signed in |
+
+The sandbox root shows no mounted volume, so **today only a limit on uid 0 has
+an effect**: a sandboxed program cannot reach `/disk/0` or `/tmp` to use up a
+quota there. A limit on any other uid never applies. Kernel tasks (the
+desktop's own apps, including Notes, Files and the Terminal's own commands, and
+the log and settings writers) are never charged or refused.
+
+- `fs/quota_policy` keys settings by mount point. The mount registry reports
+  each mount and unmount to it, and it binds the volume in `fs/quota_bridge`.
+- Inodes are charged by the mutator that creates the name, blocks by whoever
+  grows the file (`VfsQuotaWriteGuard` on the Linux paths, the hooks of
+  `fs/quota_hooks.h` on the Win32 routes and FAT32 `truncate`). Delete and
+  replace-rename refund the inode at once and the blocks when the space is
+  freed.
+- A file that is unlinked while open keeps its blocks, so it counts until its
+  last handle closes; writes and `ftruncate` in between are charged and
+  refunded as usual. FAT32 keeps the uid to refund in the orphan row
+  (`Fat32TrackReapLocked`). Such a file does not outlive the boot, so the saved
+  usage leaves it out (`Fat32OrphanBlocks`).
+- Who gets a refund: RamVol records the creator, so the refund goes there
+  whoever deletes (a file the kernel created has no creator to refund). FAT32
+  records nobody, so the refund goes to the deleting process, and a kernel
+  task's delete refunds nobody.
+- A soft limit's 7-day grace is saved as a wall-clock end time, so it runs
+  across reboots.
+- Limits and usage persist in `/QUOTA.DAT` on the system volume, a
+  system-reserved name, saved every 5 s when changed and on an orderly
+  shutdown. While the file cannot be written the retries slow down to one in
+  5 minutes, with one warning per failure streak; any save that works (an
+  admin's `quota set`, say) ends the slow-down. With no quota configured the
+  `quota-flush` task blocks. Without a system volume the settings last one boot.
+- Mount and unmount reports carry `MountEntry::mount_seq`, so a remount that
+  overtakes the unmount before it keeps its quota, also when it arrives in the
+  middle of an older mount's report.
+
+Known limits (`GAP:` in `fs/quota_policy.h`, `quota_hooks.h`,
+`quota_policy.cpp`, `quota_policy_kernel.cpp`):
+
+- Two users cannot be limited separately (see the table above).
+- FAT32 stores no owner. A file a program wrote and Files or Trash deletes
+  stays counted: the admin clears the count with `quota off MOUNT`, `quota on
+  MOUNT` and the limits again. A file the kernel wrote, or one older than the
+  quota, and a program deletes is refunded although it was never charged
+  (capped at what that uid has charged).
+- RamVol: blocks a program writes into another creator's file are refunded to
+  the creator, or to nobody when the kernel created it.
+- A crash or power cut loses the last few seconds of charges. After a streak of
+  failed writes it loses everything since the last save that worked, and the
+  next retry can be up to 5 minutes after the disk recovers.
+- When the last handle of an unlinked file closes at the very moment its volume
+  is mounted, unmounted or gets its quota, the usage of its user can end up
+  wrong by that file (too low after an unmount, too high otherwise). When an
+  open file is unlinked at the moment of an unmount, its blocks stay counted
+  (too high).
+- DuetFS has no quota. `chown` needs no transfer: no backend stores an owner,
+  so giving a file to another user is refused.
+- Over-quota creates fail with the backend's generic error, not `EDQUOT`.

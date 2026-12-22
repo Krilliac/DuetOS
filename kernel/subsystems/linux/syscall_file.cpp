@@ -738,6 +738,8 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
         }
         if (st != fs::fat32::Fat32CheckedStatus::Ok)
             return kEIO;
+        fs::quota::QuotaHookRelease({fs::quota::QuotaHookBackend::Fat32, vol_idx, nullptr}, fs::quota::kQuotaCallerUid,
+                                    0u, entry.size_bytes, 0u);
         fs::PageCacheNoteBackingTruncate(fs::BackingIdentityFat32(vol_idx, entry), leaf, 0);
         entry = truncated;
     }

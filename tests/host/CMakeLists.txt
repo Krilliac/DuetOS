@@ -13000,3 +13000,67 @@ fuvm_extract_span(linux_socket_timeout subsystems/linux/syscall_socket.cpp "cons
 if(NOT MSVC)
     target_compile_options(test_linux_socket_timeout PRIVATE -Wno-unused-const-variable -Wno-unused-function)
 endif()
+
+# LG-13: disk quotas applied by the mount registry (fs/quota_policy.cpp), with
+# the mount / unmount bodies sliced from fs/mount.cpp.
+add_host_test(quota_mount_policy)
+target_compile_definitions(test_quota_mount_policy PRIVATE DUETOS_HOST_TEST=1)
+# The sliced mount.cpp narrows StrLen to u32 as the kernel build allows.
+target_compile_options(test_quota_mount_policy PRIVATE $<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wno-shorten-64-to-32>)
+target_sources(
+    test_quota_mount_policy
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy.cpp"
+)
+host_kernel_function(quota_mount_policy fs/mount.cpp "void StrCopyCapped" qmp_str_copy_capped)
+host_kernel_function(quota_mount_policy fs/mount.cpp "bool ValidMountPoint" qmp_valid_mount_point)
+host_kernel_function(quota_mount_policy fs/mount.cpp "MountId MountPinnedImpl" qmp_mount_pinned_impl)
+host_kernel_function(quota_mount_policy fs/mount.cpp "bool VfsUmount" qmp_vfs_umount)
+
+# c-quota review: the real quota policy under the FAT32 mutators, with the
+# caller's uid sliced from fs/quota_policy_kernel.cpp (CQ-1, CQ-3).
+target_sources(
+    test_fat32_concurrency_wave14
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy.cpp"
+)
+host_kernel_function(fat32_concurrency_wave14 fs/quota_policy_kernel.cpp "u32 QuotaPolicyCallerUid" cq_caller_uid)
+
+# c-quota review: the Win32 routes' charges and refunds under the real quota
+# policy (CQ-7, CQ-10).
+target_sources(
+    test_dp_file_route_security
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy.cpp"
+)
+
+# c-quota review: open(O_TRUNC) on FAT32 refunds the freed blocks (CQ-7).
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "i64 OpenOnFat32VolumeOnce" rvq_open_fat32_once)
+
+# c-quota second review: the volume lookup and the system-write mark under the
+# unlinked-while-open quota cases are the kernel's own.
+host_kernel_function(fat32_concurrency_wave14 fs/quota_policy_kernel.cpp "u32 QuotaPolicyFat32Index" cq_fat32_index)
+host_kernel_function(fat32_concurrency_wave14 fs/quota_policy_kernel.cpp "bool QuotaPolicySystemWrite" cq_system_write)
+host_kernel_function(fat32_concurrency_wave14 fs/quota_policy_kernel.cpp "u64 QuotaPolicyOrphanBlocks" cq_orphan_blocks)
+
+# truncate(2) on FAT32 under the real quota policy.
+target_sources(test_ramvol_vfs_quota_lg PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy.cpp")
+
+# The /QUOTA.DAT flush task: retry back-off, one warning per failure streak, and
+# idle once there is nothing left to keep.
+add_host_test(quota_flush_task)
+target_compile_definitions(test_quota_flush_task PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_quota_flush_task
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy_kernel.cpp"
+)
