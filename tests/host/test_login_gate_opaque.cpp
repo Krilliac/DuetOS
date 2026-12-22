@@ -36,7 +36,7 @@ std::vector<u32> g_pixels;
 FakeTheme g_theme;
 bool g_wallpaper_fills = false;
 
-Frame FramebufferGet()
+[[maybe_unused]] Frame FramebufferGet()
 {
     return {};
 }
@@ -85,5 +85,5 @@ int main()
     EXPECT_EQ(SecretPixelsLeft(0x00102030, true), 0u);
     EXPECT_EQ(SecretPixelsLeft(0x00102030, false), 0u);
     EXPECT_EQ(SecretPixelsLeft(0x00000000, false), 0u);
-    return ::duetos::host_test::finish_main("login_gate_opaque");
+    return ::duetos_host_test::finish_main("login_gate_opaque");
 }
