@@ -40,8 +40,8 @@ ACPI on DuetOS is two things:
    `[acpi/aml-eval] selftest PASS`.
 
 Full ACPICA parity (CreateField/CreateByteField, real Mutex object
-semantics, GPIO / GenericSerialBus / IPMI region spaces, computed
-OperationRegion bounds, >256-byte Buffers) is **not** in scope for v0
+semantics, GPIO / GenericSerialBus / IPMI region spaces,
+>256-byte Buffers) is **not** in scope for v0
 — these are the marked `// GAP:` boundaries in `aml_eval.cpp`. The
 EC driver registers an EmbeddedControl region handler via
 `AmlRegisterRegionHandler` so `_BIF` / `_BST` / `_Qxx` can run.
@@ -78,34 +78,41 @@ Sources:
 
 `AcpiInit()` runs in the early boot phase. It:
 
-1. Looks for the RSDP in the EBDA (`0x9FC00..0xA0000`) and BIOS ROM
-   (`0xE0000..0x100000`) using the canonical 8-byte signature `RSD PTR `.
+1. Takes the RSDP from the Multiboot2 ACPI tags (the new tag is preferred
+   over the old one) and panics if neither is present. There is no
+   EBDA / BIOS ROM scan.
 2. Uses the RSDP revision to pick XSDT (v2+) over RSDT (v1).
-3. Walks the SDT pointer array, checksums each table, and dispatches by
-   4-byte signature: `APIC` → MADT, `HPET` → HPET, `MCFG` → MCFG, `SRAT`
-   → SRAT, `DSDT`/`SSDT` cached for `aml.cpp` to walk later.
+3. Walks the SDT pointer array and looks tables up by 4-byte signature:
+   `APIC` (MADT), `FACP` (FADT), `HPET`, `MCFG`, `SRAT`, `ECDT`, and
+   `SSDT` (cached for `aml.cpp` to walk later). The DSDT comes from the FADT.
 
-A table that fails its checksum fires the `kAcpiMcfgTruncated` probe (or
-the per-table equivalent) and is skipped — the kernel keeps booting on
-the tables that did checksum. The FADT-referenced DSDT passes the same
-gate once it is mapped in full (`DsdtTableValid`: `DSDT` signature +
-checksum); a DSDT that fails it is ignored with a WARN, exactly like a
-corrupt SSDT, so the AML namespace is built only from verified bytes.
+What a bad table does depends on the table:
+
+- A bad XSDT or RSDT, a missing or bad MADT, and a present FADT, HPET or
+  MCFG with a bad checksum panic the boot. An HPET too short for the
+  fields read, or an MCFG shorter than its header, panics too.
+- A FADT shorter than the struct is skipped with a WARN.
+- DSDT, SSDT, SRAT, SLIT and ECDT are skipped when bad. The FADT-referenced
+  DSDT is checked once it is mapped in full (`DsdtTableValid`: `DSDT`
+  signature + checksum), so the AML namespace is built only from verified
+  bytes.
+- `kAcpiMcfgTruncated` fires only for an MCFG too short to hold one entry.
 
 ## Public Read APIs
 
 ```cpp
 acpi::LocalApicAddress();                  // u64 phys
-acpi::IoApicCount();                       // u32
-acpi::IoApicRecords();                     // span<IoApicRecord>
-acpi::CpuCount();                          // u32, from MADT LAPIC entries
-acpi::IsaIrqToGsi(u8 isa_irq, ...);        // resolves ISA → GSI overrides
-acpi::Pm1aControlPort();                   // u16 I/O port for shutdown
-acpi::Pm1bControlPort();                   // u16
-acpi::HpetAddress();                       // PhysAddr or 0
-acpi::McfgAddress();                       // PhysAddr or 0 (ECAM base)
-acpi::DsdtAddress() / .DsdtLength();       // for AML walker
-acpi::SsdtAddress(i) / .SsdtLength(i);     // per-SSDT
+acpi::IoApicCount();                       // u64
+acpi::IoApic(u64 index);                   // const IoApicRecord&
+acpi::CpuCount();                          // u64, from MADT LAPIC entries
+acpi::IsaIrqToGsi(u8 isa_irq);             // resolves ISA → GSI overrides
+acpi::Pm1aControlPort();                   // u32 I/O port for shutdown
+acpi::Pm1bControlPort();                   // u32
+acpi::HpetAddress();                       // u64 phys, or 0
+acpi::McfgAddress();                       // u64 phys, or 0 (ECAM base)
+acpi::DsdtAddress(); acpi::DsdtLength();   // for AML walker
+acpi::SsdtCount();                         // u64
+acpi::SsdtAddress(i); acpi::SsdtLength(i); // per-SSDT
 acpi::AcpiReset();                         // writes RESET_REG if present
 acpi::AcpiShutdown();                      // S5: _PTS(5)/_GTS(5) then PM1 SLP_TYP
 ```
@@ -119,11 +126,9 @@ The MADT (Multiple APIC Description Table) is the source of truth for:
 - CPU count (one local APIC entry per logical CPU)
 - IOAPIC base + GSI base per IOAPIC
 - ISA → GSI overrides (the classic "IRQ 0 is actually GSI 2" PIT remap)
-- NMI source list
 
-The scheduler reads `CpuCount()` to size its per-CPU array
-([`kernel/cpu/percpu.cpp`](../../kernel/cpu/percpu.cpp)). The interrupt
-router reads `IoApicRecords()` to know which IOAPIC owns which GSI range.
+NMI source entries are accepted but not cached. The interrupt router uses
+`IoApicCount()` / `IoApic(i)` to know which IOAPIC owns which GSI range.
 
 `ParseMadt` checks each entry twice before reading its body: the
 declared length must fit the table (a violation panics as a malformed
@@ -140,16 +145,18 @@ See [CPU Topology](CPU-Topology.md) for the consumer side.
 ## HPET, MCFG, SRAT
 
 - **HPET** — the HPET base address feeds the
-  [time](Time.md#clocksource-selection) clocksource layer. If
-  `HpetAddress()` returns 0 the kernel boots on calibrated TSC; if
-  neither is available the boot panics.
+  [time](Time.md#clocksource-selection) clocksource layer. Without an
+  HPET the TSC is the clocksource, with its rate from CPUID, the
+  hypervisor leaf or the ACPI PM timer. Only if none of these gives a rate
+  is the clocksource deferred to `TimekeeperAdoptLateTscRate`, and
+  `MonotonicNs()` reads 0 until then. The boot does not panic.
 - **MCFG** — the PCI Express Enhanced Configuration Access Mechanism
   base. [`kernel/drivers/pci/pci.cpp`](../../kernel/drivers/pci/pci.cpp)
   uses it to do MMIO config-space reads instead of falling back to
   CF8/CFC port I/O. See [PCIe Enumeration](../drivers/PCIe-Enumeration.md).
 - **SRAT** — System Resource Affinity Table. NUMA memory ranges parsed
-  by [`srat.cpp`](../../kernel/acpi/srat.cpp). Currently advisory; the
-  frame allocator does not yet honour NUMA-local preference.
+  by [`srat.cpp`](../../kernel/acpi/srat.cpp). `AllocateFrame` prefers
+  frames of the calling CPU's SRAT node and falls back to any node.
 
 ## AML Namespace Walker
 
@@ -161,11 +168,11 @@ questions like "does `\_SB.PCI0.BAT0` exist?" or "what bytes follow the
 Public surface:
 
 ```cpp
-bool aml::AmlContainsName(const char* qualified_name);
-size_t aml::AmlNamespaceBuild();   // returns entry count
-size_t aml::AmlNamespaceCount();
+bool acpi::AmlContainsName(const char* name4);
+void aml::AmlNamespaceBuild();
+u32  aml::AmlNamespaceCount();
 const char* aml::AmlObjectKindName(AmlObjectKind k);
-ResultStruct aml::AmlReadS5();     // extracts the SLP_TYPx values from _S5_
+bool aml::AmlReadS5(u8* slp_typa, u8* slp_typb); // SLP_TYPx values from _S5_
 ```
 
 The walker recognises a handful of opcodes (Name, Scope, Method, Device,
@@ -243,10 +250,6 @@ gates; see [Capabilities](../security/Capabilities.md).
 
 ## Known Limits / GAPs
 
-- **No computed OperationRegion bounds.** The namespace walker decodes
-  constant region offsets/lengths only; a region whose base or length
-  is a computed expression is not resolved
-  ([`aml.cpp:622`](../../kernel/acpi/aml.cpp)).
 - **64-bit FADT pointers and >1 GiB SystemMemory regions supported.**
   `ResolveFadtPointers` (`acpi_fadt_resolve.h`) prefers `X_FIRMWARE_CTRL`
   and `X_DSDT` when FADT revision >= 2 with cached >=1 GiB mapping
@@ -254,11 +257,8 @@ gates; see [Capabilities](../security/Capabilities.md).
   OpRegions above the 1 GiB direct map through a bounded 16-slot LRU
   `AmlMmioPageCache` (64 KiB max MMIO VA footprint, `MePspGuard`
   enforcement, page-straddle pinning, `tests/host/test_acpi_wave7.cpp`).
-- **No NUMA-aware allocation.** SRAT is parsed but the frame allocator
-  is a single global pool; per-node pools land when SMP scaling
-  demands them.
-- **No ACPICA-style namespace mutation.** Object lookup is read-only;
-  there is no `_INI` walker, no GPE binding.
+- **No ACPICA-style namespace mutation.** Object lookup is read-only.
+  Device `_INI` methods are not run.
 
 ## Related Pages
 

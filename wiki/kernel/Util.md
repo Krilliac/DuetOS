@@ -68,9 +68,9 @@ rule (no `-1` / `nullptr` / `false` sentinels in new code).
 
 | File | Purpose |
 |------|---------|
-| [`string.h`](../../kernel/util/string.h) + `.cpp` | `StringLength`, `StringCat`, `StringEq`, `StringSplit`, format helpers. Kernel-safe — no syscalls. |
+| [`string.h`](../../kernel/util/string.h) + `.cpp` | `StrLen`, `StrEqual`, `StrEqualCaseInsensitive`, `AppendStr`, `MemcpyChecked` / `MemsetChecked` / `MemmoveChecked`. Kernel-safe — no syscalls. |
 | [`unicode.h`](../../kernel/util/unicode.h) + `.cpp` | UTF-8 ↔ UTF-32 encode/decode, validation. Used by every path that touches PE paths, file paths, registry strings. |
-| [`symbols.h`](../../kernel/util/symbols.h) / `symbols.cpp` / `symbols_stub.cpp` | Kernel symbol table lookup (`SymbolForAddress`, `AddressForSymbol`). Used by stack walkers, the inspect tool, GDB server. |
+| [`symbols.h`](../../kernel/util/symbols.h) / `symbols.cpp` / `symbols_stub.cpp` | Kernel symbol table lookup, address to symbol only (`ResolveAddress`, `WriteResolvedAddress`, `WriteAddressWithSymbol`). Used by stack walkers, the inspect tool, GDB server. |
 | [`datetime.h`](../../kernel/util/datetime.h) + `.cpp` | Gregorian ↔ Julian; ISO-8601 format/parse; broken-down time. Used by the clock app and log timestampers. |
 
 ### Compression and Image Codecs
@@ -80,21 +80,22 @@ rule (no `-1` / `nullptr` / `false` sentinels in new code).
 | [`deflate.h`](../../kernel/util/deflate.h) + `.cpp` | Raw DEFLATE inflate (RFC 1951). The base of PNG IDAT and gzip. |
 | [`gzip.h`](../../kernel/util/gzip.h) + `.cpp` | gzip + zlib container parsers wrapping DEFLATE. |
 | [`zip.h`](../../kernel/util/zip.h) + `.cpp` | In-memory ZIP reader (stored + deflate entries). `ZipExtractEntry` checks each entry's CRC-32 against the central directory and returns `CrcMismatch` on corruption; the self-test archive writer stores real CRCs (triage S18, 2026-12-19). |
-| [`png.h`](../../kernel/util/png.h) + `.cpp` | PNG decoder — palette + truecolour, 8/16-bit, alpha, interlace. Used by `imageview` + wallpaper loader. |
-| [`jpeg.h`](../../kernel/util/jpeg.h) + `.cpp` | JPEG baseline decoder. |
+| [`png.h`](../../kernel/util/png.h) + `.cpp` | PNG decoder — palette + truecolour, 8/16-bit, alpha, interlace. Used only by its self-test; `imageview` and the browser use `kernel/web/png`. |
+| [`jpeg.h`](../../kernel/util/jpeg.h) + `.cpp` | JPEG baseline decoder. Used only by its self-test; `imageview` and the browser use `kernel/web/jpeg`. |
 | [`bmp.h`](../../kernel/util/bmp.h) + `.cpp` | BMP decoder + encoder (encoder used by `screenshot`). |
-| [`tga.h`](../../kernel/util/tga.h) + `.cpp` | TGA decoder, for the small set of legacy assets that ship in TGA. |
+| [`tga.h`](../../kernel/util/tga.h) + `.cpp` | TGA decoder + 32-bit encoder (`TgaEncode32`). |
 
-All codecs decode into a caller-provided `Image{width, height, bpp,
-pixels}` buffer. None of them allocate; if the caller's buffer is too
-small the decoder returns `Err{ErrorCode::Overflow}`. Selection guide:
+Each codec has its own signature and error type (see its header); there
+is no shared image struct. Output goes into a caller-provided buffer, and
+a too-small buffer gives `BufferTooSmall` (`GzipInflate` returns a `u32`
+length and ZIP returns a `ZipStatus`). Selection guide:
 
 | Want | Use |
 |------|-----|
-| Decode any PNG / JPEG / BMP / TGA the user threw at us | `imageview` does the format detection wrapper |
-| Encode a framebuffer snapshot | `Bmp` (the only format with an encoder) |
+| Decode user images (PNG / JPEG) | `kernel/web/png` and `kernel/web/jpeg`; `imageview` does the format detection |
+| Encode a framebuffer snapshot | `Bmp` or `Tga` (the formats with an encoder) |
 | Decompress a gzip blob (e.g. fonts) | `Gzip` |
-| Decompress an in-memory PNG | `Png` (calls `Deflate` internally) |
+| Decompress an in-memory PNG | `kernel/web/png` |
 
 ### Hashes / Checksums
 
@@ -175,7 +176,8 @@ If the helper:
 
 None. Every helper here is pure arithmetic / parsing / formatting. The
 capability gates live at the subsystems that *use* the helpers (e.g.
-the screenshot syscall is gated on `kCapFsWrite`, not on `Bmp::Encode`).
+`SYS_FILE_CREATE` is gated on `kCapFsWrite`, not the `Bmp` encoder that
+produces the bytes).
 
 ## Threading and Locking
 
@@ -187,7 +189,7 @@ the screenshot syscall is gated on `kCapFsWrite`, not on `Bmp::Encode`).
 | Codecs (PNG / JPEG / BMP / TGA) | Stateless; reentrant. |
 | `Crc32`, `Adler32`, `Base64` | Stateless. |
 | `Datetime` | Stateless. |
-| `Symbols` | RWLock-guarded — read fast path. |
+| `Symbols` | Read-only generated table; no lock is needed. |
 | `Random` | Spinlock-guarded pool. |
 
 ## Known Limits / GAPs
@@ -197,9 +199,8 @@ the screenshot syscall is gated on `kCapFsWrite`, not on `Bmp::Encode`).
 - **No JPEG encoder.** Decoder only.
 - **Datetime is integer-second only.** Sub-second precision lives in
   [`timekeeper`](Time.md), not here.
-- **String formatting is not printf-compatible.** Use the kernel-native
-  `Format()` helpers; printf-style strings are intentionally absent
-  to keep the binary small.
+- **No format-string helper.** `string.h` has no `printf`-style
+  formatting; it is intentionally absent to keep the binary small.
 
 ## Related Pages
 

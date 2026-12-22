@@ -6,7 +6,7 @@
 > `env-monitor` task and the SCI handler run later (task and IRQ
 > context respectively)
 >
-> **Maturity:** v0, slices 1–3 complete — boot-time aggregation + canonical banner + query API + the `env-monitor` runtime poller + the ACPI SCI power-event path (power button → graceful shutdown, SCI-driven monitor wake). Known limits below: GPE `_Qxx` (lid/AC via EC) is acked but not yet evaluated, and the idle-path C-state reaction stays deferred (no safe lever exists yet). See [Roadmap](../reference/Roadmap.md).
+> **Maturity:** v0, slices 1–3 complete — boot-time aggregation + canonical banner + query API + the `env-monitor` runtime poller + the ACPI SCI power-event path (power button → graceful shutdown, SCI-driven monitor wake). The env-monitor thread evaluates EC `_Qxx` and GPE `_Lxx` / `_Exx` methods. Known limit below: the idle-path C-state reaction stays deferred (no safe lever exists yet). See [Roadmap](../reference/Roadmap.md).
 
 ## What this is
 
@@ -30,10 +30,10 @@ It **never re-detects anything** — the owning subsystems remain the single sou
 `EnvironmentInit()` emits exactly one line via raw `arch::SerialWrite` — a structural sentinel (like `[smoke] …`) that survives klog level demotion so `tools/test/boot-log-analyze.sh` can grep it:
 
 ```
-[env] platform=QEMU/TCG cpu=1/4 ram=510MiB mem=UMA form=desktop pwr=online batt=n/a temp=n/a policy=balanced
+[env] platform=QEMU/TCG cpu=1/4 ram=510MiB mem=UMA form=desktop pwr=online batt=n/a temp=unsupported policy=balanced
 ```
 
-`platform=` prints `bare-metal` on real hardware, otherwise the hypervisor name. `cpu=online/total` (with `(hybrid)` appended on P/E parts). `mem=UMA` or `NUMA(nN)`. `batt=n/a` when no battery; `temp=n/a` when MSR thermal is unavailable (QEMU TCG).
+`platform=` prints `bare-metal` on real hardware, otherwise the hypervisor name. `cpu=online/total` (with `(hybrid)` appended on P/E parts). `mem=UMA` or `NUMA(nN)`. `batt=n/a` when no battery; `temp=unsupported` when no CPU temperature can be read (QEMU TCG).
 
 ## Power-policy derivation
 
@@ -45,7 +45,7 @@ It **never re-detects anything** — the owning subsystems remain the single sou
 4. **Bare-metal laptop on AC** → `Balanced` (thermals/fan noise still matter).
 5. **Bare-metal server/desktop on AC** → `Performance`.
 
-Today the policy is constant after boot. Slice 2 makes it react; slice 2's idle-path consumer reads `EnvironmentPowerPolicy()`.
+The env-monitor recomputes the policy on every poll (see below).
 
 ## Query API
 
@@ -83,9 +83,9 @@ The reactive payoff of slice 2 is that **cached state is live, not frozen at boo
 3. clears stale `PWRBTN_STS` and arms `PWRBTN_EN`;
 4. `IoApicRoute` + `arch::IrqInstall` the SCI vector (`0x20 + SCI_INT`, MADT override honoured) and emits the raw `[acpi/sci] armed` milestone.
 
-The handler runs in **IRQ context** — no AML, no allocation: it read-/write-1-clears PM1 + GPE status, latches what fired into `SciPending`, and `WaitQueueWakeOne(&g_env_wq)`. The `env-monitor` task blocks on that WaitQueue (`WaitQueueBlockTimeout`, 2 s fallback); on wake it `AcpiSciTakePending()`, and on `power_button` it logs the raw `[env/sci]` sentinels and calls `acpi::AcpiShutdown()` (legal in task context). AC/lid/thermal still come through `EnvironmentRecompose()`.
+The handler runs in **IRQ context** — no AML, no allocation: it read-/write-1-clears PM1 + GPE status, latches what fired into `SciPending`, and `WaitQueueWakeOne(&g_env_wq)`. The `env-monitor` task blocks on that WaitQueue (`WaitQueueBlockTimeout`, 2 s fallback); on wake it `AcpiSciTakePending()`, and on `power_button` it logs the raw `[env/sci]` sentinels and calls `core::KernelHalt()`, which flushes storage and then evaluates `\_S5` (legal in task context). AC/lid/thermal still come through `EnvironmentRecompose()`.
 
-**GAP — GPE `_Qxx` not evaluated.** GPE status is acked (so a level-triggered SCI can't stay asserted) and the GPE is masked, but the per-GPE `_Qxx` AML query method is *not* run — that needs the AML interpreter in process context plus an EC `_Qxx` path that does not exist (`ec.h`). Power-button (the event QEMU can exercise) is fully handled; lid/AC via EC `_Qxx` remain a documented limit tracked by the "Battery + ACPI suspend" roadmap entry.
+EC `_Qxx` and GPE `_Lxx` / `_Exx` methods are evaluated by the env-monitor thread, which then re-arms the GPE (see [ACPI](ACPI.md#threading-and-locking)). The power button goes through `core::KernelHalt()`.
 
 ### Idle-path C-state reaction: still deferred (honest status)
 
@@ -110,16 +110,16 @@ stubs:
 | 1 MemPressure | free frames < 10 % (`mm::FreeFramesCount`/`TotalFrames`) | `KernelHeapDrainBins` + `FrameAllocatorDrainPools` |
 | 2 ThermalPower | `thermal_throttle` rising edge | `FrameAllocatorDrainPools` + forced health scan |
 | 3 SecurityIntegrity | `RuntimeCheckerStatusRead().issues_found_total` rose | `SetGuardMode(Enforce)` + `PolicySet(Production)` |
-| 4 CpuSaturation | 1-min loadavg > online-CPU count (rising) | `RuntimeCheckerScan()` |
+| 4 CpuSaturation | 1-min loadavg > online-CPU count (rising) | `RuntimeCheckerScan()` + `SchedRebalanceNow` |
 | 5 PowerTransition | `EnvPowerPolicy` changed | `SchedSetPowerBias()` — a real [scheduler lever](Scheduler.md#runtime-power-bias) |
 
 Rules are **rising-edge** latched (a held condition does not
 re-fire; a contended box does not flood). The decision —
 `AutonomicEvaluate(state, inputs)` — is **pure** (no kernel calls,
 fully unit-tested by `AutonomicSelfTest` against synthetic inputs;
-the self-test never performs a real `AutonomicApply`). That purity
-is deliberate: it is the exact seam a future NPU-backed learned
-policy replaces, without touching the actuators. Every action fires
+the self-test never performs a real `AutonomicApply`). A learned
+policy exists with Off, Shadow and Live modes; see
+[Autonomic-Policy](Autonomic-Policy.md). Every action fires
 a `kAutonomicAction` ArmedLog probe + an `[autonomic]` KLOG line; a
 clean idle boot stays silent. `AutonomicInit()` primes the edge
 state and aligns the scheduler bias to the boot-derived policy
@@ -136,4 +136,4 @@ real memory / security / scheduler levers.
 
 ## Boot wiring
 
-`EnvironmentInit()` runs inside `BootBringupDevices()` immediately after `drivers::power::PowerInit()` — so AC/battery/thermal are live — and after SMP AP bring-up, so the online census is final. `EnvironmentMonitorStart()` is called immediately after (scheduler is online by the devices phase, and the first snapshot is published); the monitor task then runs `AcpiSciInit`. The self-test is `DUETOS_BOOT_SELFTEST`-gated (debug/self-test builds only); `AcpiSciSelfTest` (`[acpi/sci-selftest] PASS`) runs in the ACPI bring-up block, `EnvironmentSelfTest` (`[env-selftest] PASS`) in the devices block.
+`EnvironmentInit()` runs inside `BootBringupDevices()` immediately after `drivers::power::PowerInit()` — so AC/battery/thermal are live. It runs before `SmpStartAps`, so the banner is a pre-SMP snapshot (one CPU online). The env-monitor thread refreshes the count after the APs are up. `EnvironmentMonitorStart()` is called immediately after (scheduler is online by the devices phase, and the first snapshot is published); the monitor task then runs `AcpiSciInit`. The self-test is `DUETOS_BOOT_SELFTEST`-gated (debug/self-test builds only); `AcpiSciSelfTest` (`[acpi/sci-selftest] PASS`) runs in the ACPI bring-up block, `EnvironmentSelfTest` (`[env-selftest] PASS`) in the devices block.

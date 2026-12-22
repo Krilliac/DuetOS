@@ -630,7 +630,9 @@ syscall routing shows up immediately.
   available. `OpenFileMappingW` and `MapViewOfFile` acquire process-local handle
   and view references. `DuplicateHandle` refcounts intra-process duplicates of
   tracked file handles and file-mapping handles (honouring `DUPLICATE_CLOSE_SOURCE`),
-  and `CloseHandle`/`UnmapViewOfFile` release them independently. The backing is
+  and `CloseHandle`/`UnmapViewOfFile` release them independently. Cross-process
+  duplication is not implemented: the call still returns TRUE, with the source
+  value, which is not valid in the target process. The backing is
   freed after both counts reach zero. File changes are not written back.
 - Synchronous `ReadFile` and `WriteFile` on disk file handles loop over the
   kernel's 4 KiB staging syscall so requests larger than 4 KiB complete in a
