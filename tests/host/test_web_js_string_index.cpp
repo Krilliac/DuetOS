@@ -364,6 +364,25 @@ void TestNumberParsingIsChargedByLength()
     EXPECT_TRUE(Run(many, 50'000).err == ErrorCode::InvalidArgument);
 }
 
+// Natives that read a whole text and keep nothing of it, so that the memory a
+// tab has does not limit them either.
+void TestReadingIsChargedByLength()
+{
+    const std::string head = "var s=' '.repeat(30000),q=' '; ";
+    for (const std::string use :
+         {"@.trim();", "@.trimStart();", "@.trimEnd();", "console.log(@);", "console.log(1,@);"})
+    {
+        const size_t at = use.find('@');
+        const i64 extra = Cost(head + use.substr(0, at) + "s" + use.substr(at + 1)) -
+                          Cost(head + use.substr(0, at) + "q" + use.substr(at + 1));
+        if (extra < 300 || extra > 2000)
+            std::fprintf(stderr, "  %s: %lld steps more than for a short text\n", use.c_str(),
+                         static_cast<long long>(extra));
+        EXPECT_TRUE(extra >= 300);
+        EXPECT_TRUE(extra <= 2000);
+    }
+}
+
 void TestNumbersFromLongText()
 {
     const struct
@@ -537,6 +556,7 @@ int main()
     TestArraySearchIsChargedByLength();
     TestSplitIsChargedByLength();
     TestNumberParsingIsChargedByLength();
+    TestReadingIsChargedByLength();
     TestNumbersFromLongText();
     TestLoopsStayAsCheapAsAscii();
     TestAnyOrderGivesTheSameAnswer();
