@@ -28,6 +28,12 @@ static int duet_syscall4(int nr, unsigned long long a1, unsigned long long a2, u
 {
     return dp_m32_syscall((unsigned)nr, a1, a2, a3, a4);
 }
+static int duet_syscall5(int nr, unsigned long long a1, unsigned long long a2, unsigned long long a3,
+                         unsigned long long a4, unsigned long long a5)
+{
+    (void)a5;
+    return dp_m32_syscall((unsigned)nr, a1, a2, a3, a4);
+}
 
 /* Symbols msvcrt_32_ext.c expects from the DLL's other TUs. Renamed so the
  * 32-bit size_t prototypes never bind to the host C library. */

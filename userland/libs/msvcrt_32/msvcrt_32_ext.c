@@ -178,6 +178,9 @@ static int m32_write_all(int nr, unsigned target, const void* buf, unsigned cnt)
     return (int)done;
 }
 
+/* Kind of the handle as SYS_WIN32_EXT_OP op 15 reports it; see _read. */
+#define M32_FILE_TYPE_DISK 1u
+
 __declspec(dllexport) int _read(int fd, void* buf, unsigned cnt)
 {
     if (fd < 0 || fd >= 32 || !buf)
@@ -186,6 +189,7 @@ __declspec(dllexport) int _read(int fd, void* buf, unsigned cnt)
         return 0;
     if (g_m32_fds[fd] == 0)
         return -1;
+    int is_disk = 0;
     unsigned done = 0;
     while (done < cnt)
     {
@@ -195,11 +199,21 @@ __declspec(dllexport) int _read(int fd, void* buf, unsigned cnt)
         if (rv < 0)
             return done > 0 ? (int)done : rv;
         done += (unsigned)rv;
-        /* Short: end of file, or all a stream had.
-         * GAP: a pipe holding an exact multiple of 4096 bytes blocks for more
-         * -- revisit when the CRT can ask a handle's type. */
+        /* Short: end of file, or all a stream had. */
         if ((unsigned)rv < want)
             break;
+        /* A whole chunk: a file may have more, but a pipe or terminal that is
+         * empty now would make the next read wait for the other side. */
+        if (done < cnt && !is_disk)
+        {
+            unsigned state[4] = {0u, 0u, 0u, 0u}; /* kind, flags, bytes waiting, bytes copied */
+            if (duet_syscall5(240 /* SYS_WIN32_EXT_OP */, 15u /* PipeState */, g_m32_fds[fd],
+                              (m32_uarg_t)(unsigned long)state, 0u, 0u) != 0)
+                break;
+            is_disk = state[0] == M32_FILE_TYPE_DISK;
+            if (!is_disk && state[2] == 0u)
+                break;
+        }
     }
     return (int)done;
 }

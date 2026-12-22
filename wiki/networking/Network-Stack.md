@@ -722,8 +722,9 @@ records in the message are ignored. The TTL is the shortest of the chain, clampe
 is not cached; "no such name" lasts 5 s. mDNS, DoH and DoQ answers are never cached, and the cache
 is consulted only after the policy chose plain DNS, so it cannot answer around strict DoH.
 
-It is emptied by a DHCP lease, an interface unbind, any `resolver` policy change, a change of login
-session (checked at the next lookup), and `resolver flush`. A query on the wire at that moment still
+It is emptied by a new DHCP lease, a leased address that is dropped, an interface unbind, any
+`resolver` policy change, a change of login session (checked at the next lookup), and `resolver
+flush`. A renewed lease keeps it while address, router and DNS server stay the same. A query on the wire at that moment still
 reaches its caller but is not cached. `resolver cache` lists the names; both commands need the admin
 role, because the names tell which sites other users visited. Processes share the cache, so a
 process with network access can tell by timing that a name was looked up recently, not by whom.

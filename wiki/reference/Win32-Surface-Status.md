@@ -4383,9 +4383,9 @@ implementations:
   `msvcrt` do (D: is `/disk/1`); a name on no volume (relative, or
   rooted without a drive) is retried under `/disk/0`. The kernel moves
   at most 4096 bytes per read or write call, so `_read` / `_write` in
-  both DLLs repeat until the count, end of file or an error (GAP: a
-  pipe holding an exact multiple of 4096 bytes makes `_read` wait for
-  more). The x64 CRTs' `fwrite`, `puts` and `_cputs` do the same for the
+  both DLLs repeat until the count, end of file or an error; on a pipe
+  or terminal `_read` stops when nothing more is waiting
+  (`SYS_WIN32_EXT_OP` op 15). The x64 CRTs' `fwrite`, `puts` and `_cputs` do the same for the
   console. `_open` honours `_O_TRUNC` (with write access), `_O_EXCL` and
   `_O_APPEND` in all four CRTs (GAP: `_O_APPEND` positions once).
   `msvcrt_32` printf consumes `%lld` / `%I64d` as 64-bit arguments.

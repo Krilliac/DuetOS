@@ -148,7 +148,9 @@ struct Stats
     u64 keepalive_probes; // keepalive probes sent
     u64 persist_probes;   // zero-window persist probes sent
     u64 paws_drops;       // segments dropped by PAWS (RFC 7323)
-    // Segments no genuine peer sends. Growing numbers point at a middlebox that rewrites ACK numbers, or at spoofing.
+    // Segments dropped before they reach a connection. Some are normal: peers keep sending to our old address after it
+    // changed, and one that rebooted can send an ACK that does not fit. Numbers that keep growing without that point at
+    // a middlebox that rewrites ACK numbers, or at spoofing.
     u64 dst_not_ours;           // IPv4 destination is not the interface's address
     u64 ack_missing;            // synchronized state, no ACK flag
     u64 ack_unacceptable;       // ACK outside RFC 5961's range, or not for our SYN+ACK

@@ -32,8 +32,9 @@ inline IrqFlags SpinLockAcquire(SpinLock& lock)
 #if defined(DUETOS_HOST_TEST)
     // Hosted whole-TU tests are multithreaded. Use the mirrored ticket words
     // as real atomics so their production critical sections remain serialized
-    // and ThreadSanitizer can observe the acquire/release edge. LibFuzzer does
-    // not define DUETOS_HOST_TEST and keeps the cheaper single-threaded shim.
+    // and ThreadSanitizer can observe the acquire/release edge. The fuzz
+    // harnesses define DUETOS_HOST_TEST too (tests/fuzz/Makefile) and get the
+    // same lock; without the macro this is a no-op for one thread.
 #if defined(_MSC_VER) && !defined(__clang__)
     static_assert(sizeof(lock.next_ticket) == sizeof(long), "SpinLock ticket width");
     const u32 ticket =

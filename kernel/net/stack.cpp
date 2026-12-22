@@ -2787,8 +2787,10 @@ void DhcpDropAddress(u32 iface_index, u64 generation, u64 lease_transaction, con
         ifc.dns = {};
     }
     sync::SpinLockRelease(g_interface_lock, flags);
-    if (ours)
-        core::LogWithValue(core::LogLevel::Warn, "net/dhcp", why, iface_index);
+    if (!ours)
+        return;
+    NetDnsCacheFlush(); // the next address can come from another network
+    core::LogWithValue(core::LogLevel::Warn, "net/dhcp", why, iface_index);
 }
 
 bool DhcpSendDiscover(const DhcpTxSnapshot& state)
@@ -3046,6 +3048,9 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
         Interface& ifc = g_interfaces[iface_index];
         const bool rebound = ifc.bound && InterfaceGenerationRead(iface_index) == snapshot.binding_generation &&
                              interface_lifetime::IsOpen(ifc.operations) && ifc.ipv4_source != Ipv4ConfigSource::Static;
+        // The lease in use goes on, with nothing about it changed.
+        const bool same_network = extends && ifc.ipv4_source == Ipv4ConfigSource::Dhcp && IpEq(ifc.ip, yiaddr) &&
+                                  IpEq(ifc.gateway, lease.router) && IpEq(ifc.dns, lease.dns);
         if (rebound)
         {
             ifc.ip = yiaddr;
@@ -3085,8 +3090,10 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
         sync::SpinLockRelease(g_dhcp_lock, state_flags);
         if (!rebound)
             return;
-        // A lease can mean another network behind the same addresses.
-        NetDnsCacheFlush();
+        // A new lease can mean another network behind the same addresses. A
+        // renewed one does not, and comes at every half of the lease time.
+        if (!same_network)
+            NetDnsCacheFlush();
 
         {
             arch::SerialLineGuard line;

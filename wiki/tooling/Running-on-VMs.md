@@ -29,7 +29,7 @@ GRUB + Multiboot2 kernel handoff.
 | Class | DuetOS has | DuetOS does NOT have |
 |---|---|---|
 | Storage | **AHCI/SATA**, **NVMe** | LSI Logic SCSI, VMware PVSCSI, virtio-blk-as-boot |
-| NIC | Intel **82540EM** (8086:100E), **82545EM** (8086:100F) and **82574L** (8086:10D3), AMD **PCnet** (1022:2000), modern **virtio-net** (1AF4:1041), Realtek **RTL8125** (exact tested profile) | vmxnet3, transitional virtio-net (1AF4:1000), other Intel parts (inventory only) |
+| NIC | Intel **82540EM** (8086:100E), **82545EM** (8086:100F) and **82574L** (8086:10D3), AMD **PCnet** (1022:2000), modern **virtio-net** (1AF4:1041), Realtek **RTL8125** / **RTL8126** (any board-vendor subsystem; not proven on real silicon) | vmxnet3, transitional virtio-net (1AF4:1000), other Intel parts (inventory only) |
 | USB | **xHCI** + USB HID; **PS/2** kbd/mouse | EHCI/UHCI-only setups |
 | Display | **UEFI GOP** linear FB on UEFI; Bochs VBE on BIOS; **VMware SVGA II** and **virtio-gpu** (mode setting, damage updates, DPMS); Intel/AMD/NVIDIA (real HW) | SVGA II 3D and hardware pointer; VirtualBox VBoxVGA / VBoxSVGA (PCI `80EE:BEEF`, firmware framebuffer only) |
 | Firmware | **UEFI or BIOS**, both through GRUB + Multiboot2; UEFI is the preferred VM profile | direct `BOOTX64.EFI` kernel handoff (experimental, not a CI gate) |
