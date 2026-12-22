@@ -93,44 +93,6 @@ inline constexpr bool LinuxValidateSigreturnAddresses(u64 saved_rip, u64 saved_r
     return LinuxIsCanonicalUserVa(saved_rip) && LinuxIsCanonicalUserVa(saved_rsp);
 }
 
-// Per-TID bounded signal frame stack. Under CLONE_THREAD, sibling threads share
-// the Process struct; tagging each saved frame VA with the owning thread's TID
-// prevents one thread's rt_sigreturn from popping and hijacking another thread's
-// frame.
-inline constexpr bool LinuxSignalFrameSlotPush(u64* frame_vas, u64* frame_tids, u32* depth, u32 cap, u64 tid,
-                                               u64 frame_va)
-{
-    if (frame_vas == nullptr || frame_tids == nullptr || depth == nullptr || *depth >= cap)
-        return false;
-    frame_vas[*depth] = frame_va;
-    frame_tids[*depth] = tid;
-    ++(*depth);
-    return true;
-}
-
-inline constexpr bool LinuxSignalFrameSlotTake(u64* frame_vas, u64* frame_tids, u32* depth, u64 tid, u64* out_frame_va)
-{
-    if (frame_vas == nullptr || frame_tids == nullptr || depth == nullptr || out_frame_va == nullptr || *depth == 0)
-        return false;
-    for (u32 idx = *depth; idx > 0; --idx)
-    {
-        const u32 slot = idx - 1;
-        if (frame_tids[slot] != tid)
-            continue;
-        *out_frame_va = frame_vas[slot];
-        for (u32 shift = slot; shift + 1 < *depth; ++shift)
-        {
-            frame_vas[shift] = frame_vas[shift + 1];
-            frame_tids[shift] = frame_tids[shift + 1];
-        }
-        --(*depth);
-        frame_vas[*depth] = 0;
-        frame_tids[*depth] = 0;
-        return true;
-    }
-    return false;
-}
-
 inline constexpr bool LinuxVmspliceIovAddress(u64 user_iov, u64 index, u64 nr_segs, u64* out_addr)
 {
     if (out_addr == nullptr || nr_segs > kLinuxVmspliceMaxSegs || index >= nr_segs)

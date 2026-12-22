@@ -642,6 +642,18 @@ case "${PROFILE}" in
             "[l11-cgroup-mem-smoke] PASS"
             "[l11-cgroup-io-smoke] PASS"
             "[l11-truncate-sigbus-smoke] PASS"
+            "[synproc] shared-memory PASS"
+            "[synproc] shared-futex PASS"
+            "[synproc] memfd-protect PASS"
+            "[synproc] big-munmap PASS"
+            "[synproc] brk-shrink PASS"
+            "[synproc] siglongjmp PASS"
+            "[synproc] fork-in-handler PASS"
+            "[synproc] sigchld-ignore PASS"
+            "[synproc] recv-flags PASS"
+            "[synproc] recv-signal PASS"
+            "[synproc] scm-rights-cycle PASS"
+            "[synproc] clear-tid PASS"
             # Tier 7 differentiator: bidirectional Linux ELF64 <-> Windows PE64
             # communication over a single DuetOS kernel pipe (KPipe) with clean
             # EOF propagation and zero leaked handles/tasks.

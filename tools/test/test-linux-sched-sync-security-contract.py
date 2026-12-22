@@ -251,12 +251,14 @@ class LinuxSchedSyncSecurityContract(unittest.TestCase):
         self.assertGreater(guard_open, 0)
         self.assertGreater(klog_pos, guard_open)
 
-    def test_h2_signal_frame_tid_isolation_and_locked_signal_state(self) -> None:
-        self.assertIn("u64 linux_signal_frame_tid[kLinuxSignalFrameDepth];", self.process_h)
-        self.assertIn("LinuxSignalFrameSlotPush", self.signal_deliver)
-        self.assertIn("LinuxSignalFrameSlotTake", self.signal_deliver)
-        self.assertIn("CurrentTaskId()", function_body(self.signal_deliver, r"bool\s+LinuxSignalCheckAndDeliver"))
-        self.assertIn("CurrentTaskId()", function_body(self.signal_deliver, r"bool\s+LinuxSignalRestoreFrame"))
+    def test_h2_signal_frame_from_rsp_and_locked_signal_state(self) -> None:
+        # No per-process list of frames: a sibling's or a stale frame cannot be
+        # taken, because rt_sigreturn reads the caller's own stack pointer.
+        self.assertNotIn("linux_signal_frame", self.process_h)
+        self.assertIn("const u64 sigreturn_rsp = frame->rsp;",
+                      function_body(self.signal_deliver, r"bool\s+LinuxSignalRestoreFrame"))
+        self.assertIn("const u64 frame_va = sigreturn_rsp;",
+                      function_body(self.signal_deliver, r"bool\s+LinuxSignalRestoreFrame"))
 
         sig_code = code_only(self.syscall_sig)
         self.assertNotIn("linux_sigactions", sig_code)

@@ -96,6 +96,10 @@
 namespace duetos::subsystems::linux
 {
 void LinuxSchedOnTaskExit(u64 tid);
+namespace internal
+{
+void LinuxOnThreadExitClearTid();
+} // namespace internal
 } // namespace duetos::subsystems::linux
 
 namespace duetos::sched
@@ -227,6 +231,9 @@ struct Task
     // Mask a sigsuspend-style wait restores on the way out. Never inherited.
     u64 linux_sig_saved_blocked;
     bool linux_sig_saved_active;
+    // User word zeroed and futex-woken when this thread ends, exit or kill.
+    // Owning thread only. Never inherited.
+    u64 linux_clear_child_tid;
     Mutex* pi_waiting_mutex;
     Mutex* pi_owned_head;
 
@@ -4179,6 +4186,7 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
     t->linux_sig_blocked = 0;
     t->linux_sig_saved_blocked = 0;
     t->linux_sig_saved_active = false;
+    t->linux_clear_child_tid = 0;
     t->win32_last_error = 0; // ERROR_SUCCESS, per-thread Win32 slot
     t->fs_base = 0;
     t->user_gs_base_override = 0;
@@ -4800,6 +4808,13 @@ bool PublishKillIntent(Task* task, KillReason reason, u32 exit_code)
     KASSERT_WITH_VALUE(task->owned_internal_mutex_count == 0, "sched",
                        "cancellation finalized while owning internal mutexes", task->owned_internal_mutex_count);
     KASSERT(!task->cancellation_finalizing, "sched", "recursive cancellation finalization");
+
+    // Tell user space the thread is gone while its address space is live and
+    // the task may still sleep. The deferral keeps a sleep in there from
+    // finalizing this task a second time.
+    ++task->cancellation_defer_depth;
+    ::duetos::subsystems::linux::internal::LinuxOnThreadExitClearTid();
+    --task->cancellation_defer_depth;
     task->cancellation_finalizing = true;
 
     // Every ring-3 exit passes through here, a clean ExitProcess included
@@ -10961,6 +10976,17 @@ void SchedLinuxSigBlockedStore(Task* task, u64 mask)
 {
     if (task != nullptr)
         __atomic_store_n(&task->linux_sig_blocked, mask, __ATOMIC_RELEASE);
+}
+
+u64 SchedLinuxClearChildTid(const Task* task)
+{
+    return (task == nullptr) ? 0 : task->linux_clear_child_tid;
+}
+
+void SchedLinuxClearChildTidStore(Task* task, u64 user_ptr)
+{
+    if (task != nullptr)
+        task->linux_clear_child_tid = user_ptr;
 }
 
 u64 SchedLinuxSigSavedBlocked(const Task* task)

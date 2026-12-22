@@ -582,6 +582,13 @@ duetos_embed_blob(generated_synfull_elf.h
     SRC     "${CMAKE_SOURCE_DIR}/userland/apps/synfull/synfull.c"
     COMMENT "Compiling + embedding /bin/synfull.elf (Linux-ABI exhaustive exerciser)")
 
+# /bin/synproc.elf - process, signal and memory behaviour checked from ring 3
+# (shared memory, brk, handlers that do not return, thread end, SIGCHLD).
+duetos_embed_blob(generated_synproc_elf.h
+    SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-synproc.sh"
+    SRC     "${CMAKE_SOURCE_DIR}/userland/apps/synproc/synproc.c"
+    COMMENT "Compiling + embedding /bin/synproc.elf (Linux-ABI process probes)")
+
 # PE <-> ELF kernel-pipe interop fixtures (Tier 7 differentiator):
 #   - elf_producer + pe_consumer: Linux ELF64 stdout -> KPipe -> Windows PE64 stdin
 #   - pe_producer + elf_consumer: Windows PE64 stdout -> KPipe -> Linux ELF64 stdin

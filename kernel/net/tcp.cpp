@@ -922,7 +922,7 @@ void GrowRcvBuffer(TcbId id, u32 new_cap)
 
 } // namespace
 
-i32 RecvNonblocking(TcbId id, u8* out, u32 cap)
+i32 RecvNonblocking(TcbId id, u8* out, u32 cap, i32 peek_at)
 {
     using namespace internal;
     if (cap > kRecvCopyMaxBytes)
@@ -936,7 +936,8 @@ i32 RecvNonblocking(TcbId id, u8* out, u32 cap)
         sync::SpinLockRelease(g_tcb_lock, flags);
         return -1;
     }
-    if (t->rcvbuf_count == 0)
+    const u32 skip = (peek_at > 0) ? static_cast<u32>(peek_at) : 0;
+    if (t->rcvbuf_count <= skip)
     {
         // Peer FIN consumed and buffer drained → orderly EOF.
         if (t->peer_fin_seen)
@@ -952,9 +953,15 @@ i32 RecvNonblocking(TcbId id, u8* out, u32 cap)
         sync::SpinLockRelease(g_tcb_lock, flags);
         return -2; // would block
     }
-    const u32 take = (cap < t->rcvbuf_count) ? cap : t->rcvbuf_count;
+    const u32 available = t->rcvbuf_count - skip;
+    const u32 take = (cap < available) ? cap : available;
     if (take > 0)
-        RingRead(t->rcvbuf, t->rcvbuf_cap, t->rcvbuf_tail, out, take);
+        RingRead(t->rcvbuf, t->rcvbuf_cap, RingAdvance(t->rcvbuf_tail, skip, t->rcvbuf_cap), out, take);
+    if (peek_at >= 0)
+    {
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        return i32(take);
+    }
     t->rcvbuf_tail = RingAdvance(t->rcvbuf_tail, take, t->rcvbuf_cap);
     t->rcvbuf_count -= take;
     // Tell the peer about the space only when it matters (RFC 9293 3.8.6.2.2): at least a segment more, and either the

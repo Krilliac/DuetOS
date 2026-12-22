@@ -68,13 +68,35 @@ for fn_sig in ("i64 TryMmapMemfd(", "i64 DoMmap(", "i64 DoMremap("):
             )
 
 # B5(r3): PrepareFixedTargetRange and DoMunmap must fail closed when AddressSpaceUnmapFileRange < 0.
+# Both release owned pages through UnmapOwnedPages, whose result is the exact
+# number of pages this call took out of the page tables.
+owned_fn = body_of(mm, "u64 UnmapOwnedPages(")
+if owned_fn is None:
+    fails.append("syscall_mm.cpp: UnmapOwnedPages missing")
+else:
+    if "unmapped = mm::AddressSpaceUnmapOwnedRange(p->as, begin, end," not in owned_fn or "return unmapped;" not in owned_fn:
+        fails.append("syscall_mm.cpp UnmapOwnedPages must return the page count of AddressSpaceUnmapOwnedRange")
+# That count goes up only after a page was detached; a leased page is skipped before.
+aspace = read("kernel/mm/address_space.cpp")
+range_fn = body_of(aspace, "u64 UnmapOwnedPagesInRangeMutationLocked(")
+if range_fn is None:
+    fails.append("address_space.cpp: UnmapOwnedPagesInRangeMutationLocked missing")
+else:
+    pos_lease = range_fn.find("if (RangeOverlapsWriteLease(as, retired.virt,")
+    pos_detach = range_fn.rfind("DetachUserPageByIndexLocked(as, scan)")
+    pos_count = range_fn.find("++retired_count;")
+    if pos_lease < 0 or "continue;" not in range_fn[pos_lease : pos_lease + 160] or not pos_lease < pos_detach < pos_count:
+        fails.append("address_space.cpp UnmapOwnedPagesInRangeMutationLocked must count only detached pages")
+    if range_fn.count("++retired_count;") != 1:
+        fails.append("address_space.cpp UnmapOwnedPagesInRangeMutationLocked must count each page once")
+
 prep_fn = body_of(mm, "bool PrepareFixedTargetRange(")
 if prep_fn is None:
     fails.append("syscall_mm.cpp: PrepareFixedTargetRange missing")
 else:
     pos_file = prep_fn.find("AddressSpaceUnmapFileRange(")
-    pos_unmap = prep_fn.find("AddressSpaceUnmapUserPage(")
-    if "(void)mm::AddressSpaceUnmapFileRange(" in prep_fn or pos_file < 0 or pos_unmap < 0 or "file_rc < 0" not in prep_fn:
+    pos_unmap = prep_fn.find("UnmapOwnedPages(")
+    if "(void)mm::AddressSpaceUnmapFileRange(" in prep_fn or pos_file < 0 or pos_unmap < pos_file or "file_rc < 0" not in prep_fn:
         fails.append("syscall_mm.cpp PrepareFixedTargetRange must fail closed when AddressSpaceUnmapFileRange < 0")
 
 munmap = body_of(mm, "i64 DoMunmap(")
@@ -83,12 +105,12 @@ if munmap is None:
 else:
     if "AddressSpaceUserPageCount(" in munmap:
         fails.append("syscall_mm.cpp DoMunmap must not uncharge via global AddressSpaceUserPageCount")
-    if "LinuxCgroupUnchargePidMemoryClamped(" not in munmap or "++owned_unmapped;" not in munmap:
+    if "LinuxCgroupUnchargePidMemoryClamped(" not in munmap or "owned_unmapped = UnmapOwnedPages(" not in munmap:
         fails.append("syscall_mm.cpp DoMunmap must uncharge strictly owned_unmapped pages")
     pos_file_err = munmap.find("if (file_freed < 0)")
-    pos_unmap_loop = munmap.find("AddressSpaceUnmapUserPage(")
+    pos_unmap_loop = munmap.find("UnmapOwnedPages(")
     if pos_file_err < 0 or pos_unmap_loop < 0 or pos_file_err >= pos_unmap_loop or "return kENOMEM;" not in munmap[pos_file_err : pos_file_err + 80]:
-        fails.append("syscall_mm.cpp DoMunmap must return kENOMEM when AddressSpaceUnmapFileRange < 0 before AddressSpaceUnmapUserPage")
+        fails.append("syscall_mm.cpp DoMunmap must return kENOMEM when AddressSpaceUnmapFileRange < 0 before UnmapOwnedPages")
 
 if "LinuxCgroupUnchargePidMemoryClamped(" not in sysc or "LinuxCgroupChargePidMemoryChecked(" not in sysc:
     fails.append("syscall.cpp: execve must uncharge old image and charge replacement image pages")

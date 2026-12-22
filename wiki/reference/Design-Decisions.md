@@ -19877,3 +19877,58 @@ Rejected:
 - **A STALL on the LED report is an answer, not a failure**: that interface is not asked again until it is plugged in again. A timeout keeps its retries.
 - **One mutex owns the 8042 while the system runs**; a keyboard command waits for a restart or a sleep to finish. Ruled out: a "busy" flag that makes the command give up (a Caps Lock press during a restart would leave the light wrong, and a check before the write still races) and telling keyboard and mouse bytes apart by the status register's aux bit (some emulated controllers do not set it).
 - **The PS/2 keyboard and mouse are one suspend participant.** S0ix and a refused suspend resume in reverse order, and the keyboard's start-up switches the mouse port off.
+
+## 2026-12-21 - Unreachable in-flight sockets are found on drop, not by a sweeper
+
+Dropping a reference to a socket that is itself in a queue checks whether queued
+`SCM_RIGHTS` messages now hold the only references left, and releases what nobody
+can receive any more (`FindUnreachable`, `scm_rights_queue.h`). No other drop can
+make a queue unreachable, so an unread message does not slow down the sockets of
+other programs. A send that queues a socket checks too, because the last
+descriptor may have been closed before the transfer was queued. References are
+compared with the number of queued transfers under the queue lock, so the
+answer cannot go stale while it is acted on.
+
+Rejected:
+- Refusing to send AF_UNIX sockets at all: passing sockets is a normal use.
+- A periodic sweep: until it runs, `pipe()` and `socket()` fail for everyone.
+- Relying on the nesting limit to bound the release stack: a chain can also be
+  built from its tail, where every single send looks shallow.
+
+## 2026-12-21 - rt_sigreturn finds its frame from the user stack pointer
+
+`LinuxSignalRestoreFrame` reads the frame at the user `rsp`, as Linux does, and
+the per-process list of live signal frames is gone. What protects the kernel is
+the validation of the frame's contents, not who wrote it: a program can only
+load registers it could have set itself.
+
+Rejected:
+- A longer list, or dropping rows below the current stack pointer: handlers can
+  run on several stacks, so no rule can tell a live frame from a dead one.
+- Copying the list at fork: it repairs one symptom and keeps the limit.
+
+## 2026-12-22 - A futex in a shared page is keyed by its physical address
+
+The kind of page decides the key (`FutexKeyFromPte`): physical address for
+shared and borrowed pages, address space plus virtual address for the rest.
+Frames get reused, so a waiter only matches while its own page table still maps
+the frame.
+
+Rejected:
+- The physical address for every word: a copy-on-write break moves a private
+  page and would strand its waiters.
+- Pinning the frame for the length of the wait: `munmap` and exit would then
+  have to wait for, or hand the frame over to, the futex table.
+- Moving a waiter of another process in `FUTEX_REQUEUE`: its address for the
+  second word is unknown, so its key could not be checked later. It is woken.
+
+## 2026-12-22 - SA_RESTART re-executes the syscall instruction
+
+The dispatcher sets `rip` back to the `syscall` instruction and `rax` to the
+number before the signal frame is built, so the handler returns into the call.
+
+Rejected:
+- A loop around the handler inside the kernel: the handler runs in ring 3 and
+  may leave with `siglongjmp`.
+- Restarting every interrupted call: a call that sleeps for a relative time
+  would start its time again. The list holds reads and receives only.

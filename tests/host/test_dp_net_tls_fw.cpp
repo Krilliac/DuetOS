@@ -26,6 +26,7 @@
 #include "sched/sched.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -249,6 +250,11 @@ i64 PipeWriteKernel(u32 idx, const u8* src, u64 len)
 i64 PipeTryReadKernel(u32 idx, u8* dst, u64 len)
 {
     return PipeReadKernel(idx, dst, len);
+}
+
+i64 PipeTryPeekKernel(u32, u64, u8*, u64)
+{
+    std::abort(); // nothing here uses MSG_PEEK
 }
 
 i64 PipeTryWriteKernel(u32 idx, const u8* src, u64 len)

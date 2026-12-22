@@ -740,6 +740,14 @@ void PipeConsumeLocked(Pipe& p, u64 n)
     WakeFlushersLocked(p);
 }
 
+// How PipeReadTake treats the bytes it copied.
+enum class PipeReadMode : u8
+{
+    Consume,
+    Reserve,
+    Peek,
+};
+
 // Shared bodies for the blocking and PipeTry* entry points. `nonblocking` is
 // decided under g_pipe_lock at the exact point the blocking variant would
 // park, so an O_NONBLOCK caller can never be parked by a competitor that
@@ -747,9 +755,9 @@ void PipeConsumeLocked(Pipe& p, u64 n)
 // (triage B26).
 //
 // PipeReadTake copies up to `len` bytes from the ring head of the pinned pipe
-// `p` into `dst`. With `reserve == false` it consumes them under g_pipe_lock
-// (a kernel destination; the copy cannot fault). With `reserve == true` it
-// only peeks: the bytes stay in the ring, `read_busy` is set, and the caller
+// `p` into `dst`. Consume takes them off the ring under g_pipe_lock
+// (a kernel destination; the copy cannot fault). Reserve only copies them:
+// the bytes stay in the ring, `read_busy` is set, and the caller
 // must call PipeReadFinish exactly once after its user copy, with the `drops`
 // it got here. Consuming before
 // the copy-out lost the bytes whenever the copy faulted (triage S14); Linux
@@ -760,7 +768,12 @@ void PipeConsumeLocked(Pipe& p, u64 n)
 // read_wq, the PipeTry* form returns kEAGAIN. `read_busy` implies the
 // reserved bytes are still counted, so `count == 0` never coexists with it.
 // Tee does not consume, so it may copy reserved bytes.
-i64 PipeReadTake(Pipe& p, u32 session, u8* dst, u64 len, bool nonblocking, bool reserve, u64* drops)
+//
+// Peek copies from `skip` bytes past the head and changes
+// nothing; like every reader it waits behind a reservation, which may be about
+// to consume those bytes.
+i64 PipeReadTake(Pipe& p, u32 session, u8* dst, u64 len, bool nonblocking, PipeReadMode mode, u64* drops = nullptr,
+                 u64 skip = 0)
 {
     while (true)
     {
@@ -770,9 +783,9 @@ i64 PipeReadTake(Pipe& p, u32 session, u8* dst, u64 len, bool nonblocking, bool 
             LockRelease(g_pipe_lock, flags);
             return 0;
         }
-        if (p.count == 0 || p.read_busy)
+        if (p.count <= skip || p.read_busy)
         {
-            if (p.count == 0 && WritersGone(p))
+            if (p.count <= skip && WritersGone(p))
             {
                 LockRelease(g_pipe_lock, flags);
                 return 0;
@@ -789,14 +802,23 @@ i64 PipeReadTake(Pipe& p, u32 session, u8* dst, u64 len, bool nonblocking, bool 
                 return kEINTR;
             continue;
         }
-        const u64 to_read = (len < p.count) ? len : p.count;
-        u32 cursor = p.tail;
+        const u64 available = p.count - skip;
+        const u64 to_read = (len < available) ? len : available;
+        u32 cursor = static_cast<u32>((p.tail + skip) % kPipeBufBytes);
         for (u64 i = 0; i < to_read; ++i)
         {
             dst[i] = p.buf[cursor];
             cursor = (cursor + 1) % kPipeBufBytes;
         }
-        if (reserve)
+        if (mode == PipeReadMode::Peek)
+        {
+            // The write that woke this task woke no other reader, and its
+            // bytes are still here: pass the wake on.
+            PipeSignalLocked(p);
+            LockRelease(g_pipe_lock, flags);
+            return static_cast<i64>(to_read);
+        }
+        if (mode == PipeReadMode::Reserve)
         {
             // No signal: the ring is unchanged and every other reader would
             // only find read_busy set. PipeReadFinish passes the wake on.
@@ -812,7 +834,7 @@ i64 PipeReadTake(Pipe& p, u32 session, u8* dst, u64 len, bool nonblocking, bool 
     }
 }
 
-// Ends a PipeReadTake(reserve == true) reservation of `n` bytes: consume
+// Ends a PipeReadTake(PipeReadMode::Reserve) reservation of `n` bytes: consume
 // them when the copy-out succeeded (`commit`), leave them at the ring head
 // for the next read when it faulted. Readers that parked behind the
 // reservation are released by the B6 cascade when bytes remain, and all at
@@ -847,7 +869,7 @@ i64 PipeReadKernelImpl(u32 idx, u8* dst, u64 len, bool nonblocking)
     PipePin pin(idx);
     if (!pin)
         return 0;
-    return PipeReadTake(*pin.pipe, pin.session, dst, len, nonblocking, /*reserve=*/false, nullptr);
+    return PipeReadTake(*pin.pipe, pin.session, dst, len, nonblocking, PipeReadMode::Consume);
 }
 
 i64 PipeWriteKernelImpl(u32 idx, const u8* src, u64 len, bool nonblocking)
@@ -911,7 +933,7 @@ i64 PipeReadUserImpl(u32 idx, u64 user_dst, u64 len, bool nonblocking)
     u64 drops = 0;
     u8 stage[256];
     const u64 to_read = (len < sizeof(stage)) ? len : sizeof(stage);
-    const i64 got = PipeReadTake(*pin.pipe, pin.session, stage, to_read, nonblocking, /*reserve=*/true, &drops);
+    const i64 got = PipeReadTake(*pin.pipe, pin.session, stage, to_read, nonblocking, PipeReadMode::Reserve, &drops);
     if (got <= 0)
         return got;
     const bool copied = CopyPipeToUser(user_dst, stage, static_cast<u64>(got));
@@ -962,6 +984,16 @@ i64 PipeReadKernel(u32 idx, u8* dst, u64 len)
 i64 PipeTryReadKernel(u32 idx, u8* dst, u64 len)
 {
     return PipeReadKernelImpl(idx, dst, len, true);
+}
+
+i64 PipeTryPeekKernel(u32 idx, u64 skip, u8* dst, u64 len)
+{
+    if (idx >= kPipePoolCap || len == 0 || dst == nullptr)
+        return 0;
+    PipePin pin(idx);
+    if (!pin)
+        return 0;
+    return PipeReadTake(*pin.pipe, pin.session, dst, len, /*nonblocking=*/true, PipeReadMode::Peek, nullptr, skip);
 }
 
 i64 PipeWriteKernel(u32 idx, const u8* src, u64 len)

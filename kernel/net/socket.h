@@ -360,6 +360,10 @@ i32 SocketFindUnixBound(const char* path, u32 path_len, u16 type);
 SocketRef SocketUnixPeerRef(u32 idx);
 SocketRef SocketFindUnixBoundRef(const char* path, u32 path_len, u16 type);
 
+/// Slot of the connection waiting in listener `idx`'s backlog, or ~0u.
+/// Nothing but the listener refers to that socket until accept().
+u32 SocketPendingAcceptOf(u32 idx);
+
 /// Create a connected AF_UNIX socketpair (SOCK_STREAM or SOCK_DGRAM).
 bool SocketPairUnix(u16 type, i32* out_a, i32* out_b);
 
@@ -371,12 +375,15 @@ void SocketGetUnixLocal(u32 idx, char* out, u32 cap, u32* out_len);
 void SocketGetUnixPeer(u32 idx, char* out, u32 cap, u32* out_len);
 
 /// Extended DGRAM recv (optional nonblocking and AF_UNIX source path).
+/// `peek` (MSG_PEEK) leaves the datagram at the head of the queue.
 i64 SocketRecvDgramEx(u32 idx, u8* out, u32 cap, u32* out_len, Ipv4Address* out_src_ip, u16* out_src_port,
-                      char* out_unix_path, u32* out_unix_path_len, bool nonblocking);
+                      char* out_unix_path, u32* out_unix_path_len, bool nonblocking, bool peek = false);
 
 /// Non-blocking stream send/recv (returns -11 / -EAGAIN when would block).
 i64 SocketSendStreamNonblocking(u32 idx, const u8* data, u32 len);
-i64 SocketRecvStreamNonblocking(u32 idx, u8* out, u32 cap);
+/// MSG_PEEK: `peek_at` >= 0 copies from that many bytes into the queued data
+/// and leaves all of it queued; tcp::kRecvTake consumes.
+i64 SocketRecvStreamNonblocking(u32 idx, u8* out, u32 cap, i32 peek_at = tcp::kRecvTake);
 
 /// Socket option getters/setters.
 void SocketSetReuseAddr(u32 idx, bool enable);
@@ -421,8 +428,9 @@ i64 SocketSendtoV6(u32 idx, const Ipv6Address& dst_ip6, u16 dst_port, const u8* 
 
 /// SOCK_DGRAM recv on an AF_INET6 socket. Populates `*out_src_ip6` (mapping
 /// IPv4 senders to `::ffff:a.b.c.d` on dual-stack sockets) and `*out_src_port`.
+/// `peek` leaves the datagram queued.
 i64 SocketRecvDgramExV6(u32 idx, u8* out, u32 cap, u32* out_len, Ipv6Address* out_src_ip6, u16* out_src_port,
-                        bool nonblocking);
+                        bool nonblocking, bool peek = false);
 
 /// Get local / peer IPv6 endpoints for an AF_INET6 (or dual-stack) socket.
 void SocketGetSockNameV6(u32 idx, Ipv6Address* out_ip6, u16* out_port);

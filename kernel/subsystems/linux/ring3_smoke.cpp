@@ -31,6 +31,7 @@
 #include "generated_synet_elf.h"
 #include "generated_synfs_elf.h"
 #include "generated_synfull_elf.h"
+#include "generated_synproc_elf.h"
 #include "generated_synxtest_elf.h"
 #include "cpu/percpu.h"
 #include "fs/ramfs.h"
@@ -918,6 +919,24 @@ void SpawnSynfullElf()
     {
         arch::SerialWrite("[linux] queued synfull: exhaustive 0..462 exerciser, expect [full] lines\n");
     }
+}
+
+void SpawnSynprocElf()
+{
+    KLOG_TRACE_SCOPE("linux/smoke", "SpawnSynprocElf");
+
+    // fork + clone, socketpair; stdout reaches COM1 only with kCapSerialConsole.
+    core::CapSet caps = core::CapSetEmpty();
+    core::CapSetAdd(caps, core::kCapSpawnThread);
+    core::CapSetAdd(caps, core::kCapNet);
+    core::CapSetAdd(caps, core::kCapSerialConsole);
+    const u64 pid =
+        core::SpawnElfLinux("synproc", fs::generated::kBinSynprocElfBytes, fs::generated::kBinSynprocElfBytes_len, caps,
+                            fs::RamfsTrustedRoot(), /*frame_budget=*/128, core::kTickBudgetSandbox * 6);
+    if (pid == 0)
+        arch::SerialWrite("[linux] SpawnElfLinux FAILED for synproc\n");
+    else
+        arch::SerialWrite("[linux] queued synproc: process probes, expect [synproc] lines\n");
 }
 
 // Translation-unit exerciser. Three syscalls that the primary
