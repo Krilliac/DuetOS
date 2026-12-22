@@ -511,6 +511,64 @@ int DumpFor(const char* path, u64 gib)
     return ::duetos_host_test::finish_main("fat32_large_clusters (image)");
 }
 
+// HUGE.BIN has `size` bytes in one run of adjacent clusters. The clusters are
+// all zero, which the sparse disk does not store, so 4 GiB files are cheap.
+void ExpectOneRun(const Volume* v, u32 size)
+{
+    const u64 cb = u64(v->sectors_per_cluster) * v->bytes_per_sector;
+    DirEntry e{};
+    REQUIRE(Fat32LookupPath(v, "HUGE.BIN", &e));
+    EXPECT_EQ(e.size_bytes, size);
+    const std::vector<u32> chain = RawVolume(g_disk.media).Chain(e.first_cluster);
+    REQUIRE(!chain.empty());
+    EXPECT_EQ(chain.size(), static_cast<std::size_t>((size + cb - 1u) / cb));
+    EXPECT_EQ(chain.back() - chain.front(), static_cast<u32>(chain.size() - 1u));
+    u8 tail[5] = {1, 1, 1, 1, 1};
+    const std::size_t n = size < sizeof(tail) ? size : sizeof(tail);
+    EXPECT_EQ(Fat32ReadAt(v, &e, size - n, tail, n), static_cast<i64>(n));
+    EXPECT_TRUE(std::all_of(tail, tail + n, [](u8 b) { return b == 0; }));
+}
+
+// Rewrite the size in HUGE.BIN's record, keeping its chain.
+const Volume* ShrinkRecordOnly(u32 size)
+{
+    (void)Fat32ForgetVolume(0);
+    const RawVolume raw(g_disk.media);
+    u8 b[512];
+    fat32_sparse::LoadSector(g_disk.media, raw.ClusterLba(raw.root), b);
+    for (u32 off = 0; off < 512u; off += 32u)
+    {
+        if (std::memcmp(b + off, "HUGE    BIN", 11) == 0)
+            fat32_sparse::PutLe(b + off + 28, size, 4);
+    }
+    fat32_sparse::StoreSector(g_disk.media, raw.ClusterLba(raw.root), b);
+    return Mount();
+}
+
+// A new file takes adjacent clusters on an empty volume; with 64 KiB clusters a
+// file close to 4 GiB is a run of exactly 2^32 bytes.
+void GrowCloseToFourGiB()
+{
+    for (u32 size : {0x40000000u, 0x40000001u, 0xFFFF0000u, 0xFFFF0001u, 0xFFFFFFFFu})
+    {
+        std::printf("grow to 0x%x\n", size);
+        fat32_sparse::ResetDisk(5u * kGiB);
+        REQUIRE(Fat32Format(0, g_disk.sectors));
+        PatchSectorsPerCluster(128);
+        const Volume* v = Mount();
+        REQUIRE(v != nullptr);
+        REQUIRE(Fat32CreateAtPath(v, "HUGE.BIN", nullptr, 0) == 0);
+        EXPECT_EQ(Fat32TruncateAtPath(v, "HUGE.BIN", size), static_cast<i64>(size));
+        ExpectOneRun(v, size);
+    }
+    // The same run already in the file's chain, to be filled in place (a chain
+    // longer than the size, as a cut append leaves it).
+    const Volume* v = ShrinkRecordOnly(1);
+    REQUIRE(v != nullptr);
+    EXPECT_EQ(Fat32TruncateAtPath(v, "HUGE.BIN", 0xFFFFFFFFu), i64{0xFFFFFFFF});
+    ExpectOneRun(v, 0xFFFFFFFFu);
+    EXPECT_EQ(g_disk.bad_transfers, 0u);
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -529,5 +587,6 @@ int main(int argc, char** argv)
     for (u32 spc : {8u, 16u, 64u, 128u})
         FullVolumeSaysNoSpace(spc);
     FormatAcceptsOnlyWhatMounts();
+    GrowCloseToFourGiB();
     return ::duetos_host_test::finish_main("fat32_large_clusters");
 }
