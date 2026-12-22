@@ -12397,10 +12397,18 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
             crypto/asn1.cpp crypto/bigint.cpp crypto/blake2s.cpp crypto/chacha20_poly1305.cpp crypto/ed25519.cpp
             crypto/hkdf.cpp crypto/hmac.cpp crypto/pbkdf2.cpp crypto/prf.cpp crypto/rsa.cpp crypto/sha1.cpp
             crypto/sha256.cpp crypto/sha384.cpp crypto/sha512.cpp crypto/x25519.cpp crypto/x509.cpp
+            crypto/p256.cpp crypto/spake2plus.cpp
             net/ec.cpp net/x509_verify.cpp net/wireless/ccmp.cpp net/wireless/gcmp.cpp
-            security/blake2b.cpp security/chacha20_poly1305.cpp util/datetime.cpp drivers/video/glyph_cache.cpp)
+            net/tls.cpp net/tls13.cpp net/drsh/drsh_auth.cpp net/drsh/drsh_crypto.cpp net/bluetooth/smp_crypto.cpp
+            security/argon2id.cpp security/blake2b.cpp security/chacha20_poly1305.cpp security/password_hash.cpp
+            drivers/tpm/tpm_crb.cpp drivers/tpm/tpm_crb_fde.cpp util/datetime.cpp drivers/video/glyph_cache.cpp)
         target_sources(test_ubsan_integer_kat PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/${source}")
     endforeach()
+    # The TLS code parses with the Rust crate.
+    target_include_directories(test_ubsan_integer_kat PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_rust/include")
+    add_dependencies(test_ubsan_integer_kat duetos_tls13_host_rust)
+    target_link_libraries(test_ubsan_integer_kat PRIVATE "${DUETOS_TLS13_HOST_STATICLIB}")
+    set_property(TARGET test_ubsan_integer_kat APPEND PROPERTY LINK_DEPENDS "${DUETOS_TLS13_HOST_STATICLIB}")
     # NewestRange with whatever annotation stands before it, on the same line or the one above.
     set(ubsan_kat_tcp "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ubsan_kat_tcp}")

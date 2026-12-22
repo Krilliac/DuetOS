@@ -1,11 +1,17 @@
 // The x86_64-debug-san kernel is built with -fsanitize=integer, and CI allows it no report at all. This builds the
 // same sources the same way, with reports fatal, so a missing annotation fails here and not after a boot.
 // Covers:
-//   - the known-answer self-test of every crypto TU the kernel has one for (kernel/crypto, kernel/security,
-//     kernel/net/ec.cpp, kernel/net/x509_verify.cpp, kernel/net/wireless/{ccmp,gcmp}.cpp);
+//   - the known-answer self-tests of kernel/crypto, of argon2id, blake2b, chacha20_poly1305 and password_hash in
+//     kernel/security, of kernel/net/{ec,x509_verify,tls,tls13}.cpp, of kernel/net/wireless/{ccmp,gcmp}.cpp, of the
+//     SPAKE2+ handshake in kernel/net/drsh and of kernel/drivers/tpm/tpm_crb_fde.cpp;
+//   - the inputs those tests leave out: messages long enough to carry a block counter past one byte, the longest PRF
+//     expansion, and the Bluetooth P-256 code, which has no self-test;
 //   - NewestRange and the option writer in kernel/net/tcp_segment.cpp;
 //   - CheckRunNotFree in kernel/mm/frame_allocator.cpp, which every frame free runs;
 //   - kernel/sched/sched_load_policy.h and the bucket hash of kernel/drivers/video/glyph_cache.cpp.
+// Not covered: the self-tests of the protocol code around these primitives (kernel/net/tls_socket.cpp,
+// kernel/net/wireless/{eapol,fourway,wnetif}.cpp, kernel/security/auth.cpp), which need sockets, a driver or the
+// account store.
 // Each check runs in its own child process, so that one report does not hide the next. Clang only.
 
 #include <cstdio>
@@ -36,29 +42,83 @@
 #include "crypto/sha384.h"
 #include "crypto/sha512.h"
 #include "crypto/x509.h"
+#include "drivers/tpm/tpm_crb_fde.h"
 #include "drivers/video/glyph_cache.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
+#include "mm/kheap.h"
+#include "net/bluetooth/smp_crypto.h"
+#include "net/drsh/drsh_internal.h"
 #include "net/ec.h"
 #include "net/tcp_internal.h"
+#include "net/tls.h"
+#include "net/tls13.h"
 #include "net/wireless/ccmp.h"
 #include "net/wireless/gcmp.h"
 #include "net/x509_verify.h"
 #include "sched/sched_load_policy.h"
+#include "security/argon2id.h"
 #include "security/blake2b.h"
 #include "security/chacha20_poly1305.h"
+#include "security/password_hash.h"
 #include "util/compiler.h"
+#include "util/random.h"
 
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
+
+namespace duetos::arch
+{
+bool IsEmulator()
+{
+    return true;
+}
+} // namespace duetos::arch
 
 namespace duetos::core
 {
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
+
+// Fixed bytes: the self-tests compare results with each other, never with fresh randomness.
+u64 RandomU64()
+{
+    static u64 state = 0x9E3779B97F4A7C15ULL;
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return state;
+}
+void RandomFillBytes(void* buf, u64 len)
+{
+    static u8 next = 1;
+    for (u64 i = 0; i < len; ++i)
+    {
+        static_cast<u8*>(buf)[i] = next;
+        next = static_cast<u8>((next * 5u + 1u) & 0xFFu);
+    }
+}
+bool RandomIsSeeded()
+{
+    return true;
+}
 } // namespace duetos::core
+
+namespace duetos::mm
+{
+void* KMalloc(u64 bytes)
+{
+    return bytes == 0 ? nullptr : std::malloc(static_cast<std::size_t>(bytes));
+}
+void KFree(void* ptr)
+{
+    std::free(ptr);
+}
+} // namespace duetos::mm
 
 namespace duetos::sched
 {
@@ -190,6 +250,105 @@ void TestCryptoSelfTests()
     SelfTest("ccmp", net::wireless::CcmpSelfTest);
     SelfTest("blake2b", security::Blake2bSelfTest);
     SelfTest("security-chacha20", security::ChaCha20Poly1305SelfTest);
+    SelfTest("argon2id", security::Argon2idSelfTest);
+    SelfTest("password-hash", security::PasswordHashSelfTest);
+    SelfTest("password-hash-v2", security::PasswordHashV2SelfTest);
+    SelfTest("tls12", net::tls::TlsSelfTest);
+    SelfTest("tls13", net::tls::Tls13SelfTest);
+    Check("drsh spake2+", net::drsh::internal::RunSpake2pSelfTest);
+    SelfTest("tpm-crb-fde", drivers::tpm::crb::TpmCrbFdeSelfTest);
+}
+
+// Seals `msg` and opens it again with the given pair of functions.
+u8 g_long_msg[5000];
+u8 g_long_ct[sizeof(g_long_msg)];
+u8 g_long_back[sizeof(g_long_msg)];
+u8 g_long_prf[256 * 20]; // the most Prf gives: 256 HMAC-SHA1 blocks
+
+bool RoundTripped()
+{
+    return std::memcmp(g_long_msg, g_long_back, sizeof(g_long_msg)) == 0;
+}
+
+// What the known answers leave out: messages long enough to carry a block counter past one byte, and the longest
+// PRF expansion.
+void TestLongInputs()
+{
+    static constexpr u8 kKey[32] = {1, 2, 3};
+    static constexpr u8 kNonce[12] = {4, 5, 6};
+    constexpr u32 n = sizeof(g_long_msg);
+    for (u32 i = 0; i < n; ++i)
+        g_long_msg[i] = static_cast<u8>(i % 251u);
+
+    Check("aes-gcm long record",
+          []
+          {
+              u8 tag[16];
+              return crypto::AesGcm128Encrypt(kKey, kNonce, nullptr, 0, g_long_msg, n, g_long_ct, tag) &&
+                     crypto::AesGcm128Decrypt(kKey, kNonce, nullptr, 0, g_long_ct, n, tag, g_long_back) &&
+                     RoundTripped();
+          });
+    Check("tpm fde gcm long",
+          []
+          {
+              u8 tag[16];
+              return drivers::tpm::crb::FdeAesGcm256Encrypt(kKey, kNonce, nullptr, 0, g_long_msg, n, g_long_ct, tag) &&
+                     drivers::tpm::crb::FdeAesGcm256Decrypt(kKey, kNonce, nullptr, 0, g_long_ct, n, tag, g_long_back) &&
+                     RoundTripped();
+          });
+    Check("aes-ccm long",
+          []
+          {
+              u8 tag[16];
+              return crypto::AesCcm128Encrypt(kKey, kNonce, 12, nullptr, 0, g_long_msg, n, g_long_ct, tag, 16) &&
+                     crypto::AesCcm128Decrypt(kKey, kNonce, 12, nullptr, 0, g_long_ct, n, tag, 16, g_long_back) &&
+                     RoundTripped();
+          });
+    Check("chacha20-poly1305 long",
+          []
+          {
+              u8 tag[16];
+              return crypto::ChaCha20Poly1305Seal(kKey, kNonce, nullptr, 0, g_long_msg, n, g_long_ct, tag) &&
+                     crypto::ChaCha20Poly1305Open(kKey, kNonce, nullptr, 0, g_long_ct, n, tag, g_long_back) &&
+                     RoundTripped();
+          });
+    Check("prf longest",
+          []
+          {
+              crypto::Prf(kKey, sizeof(kKey), "label", g_long_msg, 76, sizeof(g_long_prf) * 8, g_long_prf);
+              return true;
+          });
+    Check("hashes and macs long",
+          []
+          {
+              u8 digest[64];
+              crypto::Sha1Hash(g_long_msg, n, digest);
+              crypto::Sha256Hash(g_long_msg, n, digest);
+              crypto::Sha384Hash(g_long_msg, n, digest);
+              crypto::Sha512Hash(g_long_msg, n, digest);
+              crypto::HmacSha1(kKey, sizeof(kKey), g_long_msg, n, digest);
+              crypto::HmacSha256(kKey, sizeof(kKey), g_long_msg, n, digest);
+              crypto::AesCmac128(kKey, g_long_msg, n, digest);
+              return crypto::Blake2sHash(g_long_msg, n, digest);
+          });
+}
+
+// The Bluetooth LE secure-connections key agreement, which runs on every pairing.
+void TestSmpP256()
+{
+    Check("bt smp p-256",
+          []
+          {
+              namespace smp = net::bluetooth;
+              static constexpr u8 kPrivA[32] = {0x11, 0x22, 0x33};
+              static constexpr u8 kPrivB[32] = {0x44, 0x55, 0x66};
+              smp::P256PublicKey a{};
+              smp::P256PublicKey b{};
+              u8 ab[32];
+              u8 ba[32];
+              return smp::P256DerivePublicKey(kPrivA, &a) && smp::P256DerivePublicKey(kPrivB, &b) &&
+                     smp::P256Ecdh(kPrivA, b, ab) && smp::P256Ecdh(kPrivB, a, ba) && std::memcmp(ab, ba, 32) == 0;
+          });
 }
 
 void TestNewestRange()
@@ -349,6 +508,8 @@ int main()
 #if defined(__clang__) && defined(DUETOS_UBSAN)
     TestSanitizerIsLive();
     TestCryptoSelfTests();
+    TestLongInputs();
+    TestSmpP256();
     TestNewestRange();
     TestSackOption();
     TestSackOptionLimits();
