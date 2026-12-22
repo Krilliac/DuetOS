@@ -283,11 +283,15 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
     {
         return kInvalidMountId;
     }
+    // A volume of the disk that was on this handle before does not count: the
+    // mount below takes a new slot then, which a failure has to give back.
+    const u32 live_generation = drivers::storage::BlockDeviceGeneration(block_handle);
     bool already_mounted_ro = false;
     for (u32 i = 1; i < fat32::kMaxVolumes; ++i)
     {
         const fat32::Volume* existing = fat32::Fat32Volume(i);
-        if (existing != nullptr && existing->block_handle == block_handle && existing->read_only)
+        if (existing != nullptr && existing->block_handle == block_handle &&
+            existing->block_generation == live_generation && existing->read_only)
         {
             already_mounted_ro = true;
             break;
@@ -334,11 +338,15 @@ MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, 
     {
         return kInvalidMountId;
     }
+    // A volume of the disk that was on this handle before does not count: the
+    // mount below takes a new slot then, which a failure has to give back.
+    const u32 live_generation = drivers::storage::BlockDeviceGeneration(block_handle);
     bool already_mounted_ro = false;
     for (u32 i = 1u; i < exfat::kMaxVolumes; ++i)
     {
         const exfat::Volume* existing = exfat::ExfatVolumeByIndex(i);
-        if (existing != nullptr && existing->block_handle == block_handle && existing->read_only)
+        if (existing != nullptr && existing->block_handle == block_handle &&
+            existing->block_generation == live_generation && existing->read_only)
         {
             already_mounted_ro = true;
             break;
